@@ -989,12 +989,50 @@ fn rows_are_what_a_plain_list_would_be() {
     alone("rows_are_what_a_plain_list_would_be", || {
         once(SMALL, |cx| {
             tries(cx, &mut Vec::new());
-            // So many that they'd need too much of the stack, if each were dropped inside the one before it.
-            let mut many = Rows::<u8, u32, Fake>::new();
-            for nr in 0..if cfg!(miri) { 100 } else { 5_000 } {
-                many.adds(1, Lone::new(&mut cx.at, nr).expect("room"))
+            let mut gone = Loose::<u8, u32, Fake>::new();
+            for nr in 0..3 {
+                let mut one = Lone::new(&mut cx.at, 0).expect("room");
+                *one += nr;
+                gone.adds(one)
             }
-            drop(many);
+            let went: BTreeSet<u32> = iter::from_fn(|| gone.takes().map(|one| *one)).collect();
+            let all = BTreeSet::from([0, 1, 2]);
+            assert_eq!(went, all, "what goes isn't all on one heap");
+            cx.drain();
+            nothing_is_out(cx, "all rows")
+        })
+    })
+}
+/// A lock may be held for so many steps only, and then a check stops the kernel. So the way to a key counts, and so does each value that is
+/// dropped. One more, the first one out and a whole row out are none, however long the row is. The values are so many that they'd need
+/// more than the stack has, if each were dropped inside the one before it.
+#[test]
+fn rows_count_their_steps() {
+    const MANY: u64 = 30_000;
+    alone("rows_count_their_steps", || {
+        once(SMALL, |cx| {
+            let mut rows = Rows::<u8, u64, Fake>::new();
+            for nr in 0..MANY {
+                rows.adds(2, Lone::new(&mut cx.at, nr).expect("room"))
+            }
+            for key in [0, 1] {
+                rows.adds(key, Lone::new(&mut cx.at, 0).expect("room"))
+            }
+            let more = [2, 0].map(|key| (key, Lone::new(&mut cx.at, MANY).expect("room")));
+            for (key, one) in more {
+                let ((), steps) = OneEach::steps_of(|| rows.adds(key, one));
+                assert_eq!(steps, u64::from(key), "a step for each lower key")
+            }
+            let (first, steps) = OneEach::steps_of(|| rows.takes(&2));
+            assert_eq!((first.map(|one| *one), steps), (Some(0), 2));
+            let mut gone = Loose::new();
+            let ((), steps) = OneEach::steps_of(|| rows.loses(&2, &mut gone));
+            assert_eq!(steps, 2, "a whole row is as fast as one value");
+            let ((), steps) = OneEach::steps_of(|| drop(gone));
+            assert_eq!(steps, MANY, "a step for each that goes");
+            // Two of key 0 and one of key 1, and a step for each key.
+            let ((), steps) = OneEach::steps_of(|| drop(rows));
+            assert_eq!(steps, 3 + 2, "a step for each that goes");
             cx.drain();
             nothing_is_out(cx, "all rows")
         })

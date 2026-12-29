@@ -2,7 +2,10 @@
 //! Linux's real-time signals are 33, and 65,536 of one may wait.
 //!
 //! Each value has a piece of the heap of its own, which somebody takes before any lock ([`Lone::new`]). Nothing else here wants memory.
-//! What goes is put on a [`Loose`], and whoever has that can pause between two of them.
+//! What goes is put on a [`Loose`], and whoever has that can pause between two of them. Each of those is a step, so a check notices whoever
+//! drops many of them while a lock is held.
+//!
+//! This isn't many of a [`Row`](super::Row), which numbers things without a gap for a [`Map`](super::Map).
 use super::Own;
 use crate::{NoMemory, Sys};
 use carrick_sync::{At, MayAllocate};
@@ -87,7 +90,9 @@ impl<K: Ord, T, S: Sys> Rows<K, T, S> {
     fn place_of(&mut self, key: &K) -> (&mut Link<K, T, S>, bool) {
         let mut place = &mut self.top;
         while place.as_ref().is_some_and(|row| row.head().key < *key) {
-            S::step();
+            if !wrong!(TheWayToARowIsntCounted) {
+                S::step()
+            }
             place = &mut must(place.as_mut(), "it was just there").head_mut().below
         }
         let is_there = place.as_ref().is_some_and(|row| row.head().key == *key);
@@ -148,7 +153,7 @@ impl<K: Ord, T, S: Sys> Rows<K, T, S> {
         }
     }
     /// Everything goes. That is a step for each key.
-    pub fn loses_all(&mut self, gone: &mut Loose<K, T, S>) {
+    fn loses_all(&mut self, gone: &mut Loose<K, T, S>) {
         while self.top.is_some() {
             S::step();
             Self::first_row_goes(&mut self.top, gone)
@@ -186,12 +191,15 @@ impl<K: Ord, T, S: Sys> Loose<K, T, S> {
         self.top.is_none()
     }
     pub fn adds(&mut self, mut one: Lone<K, T, S>) {
-        one.0.next = mem::take(&mut self.top);
+        one.0.next = mem::take(&mut self.top).filter(|_| !wrong!(OneMoreHidesTheOthers));
         self.top = Some(one.0)
     }
     /// Any one of them.
     pub fn takes(&mut self) -> Option<Lone<K, T, S>> {
         let mut one = self.top.take()?;
+        if !wrong!(WhatGoesIsntCounted) {
+            S::step()
+        }
         self.top = one.next.take();
         Some(Lone(one))
     }
@@ -204,6 +212,9 @@ impl<K: Ord, T, S: Sys> Default for Loose<K, T, S> {
 impl<K: Ord, T, S: Sys> Drop for Loose<K, T, S> {
     /// As for [`Rows`].
     fn drop(&mut self) {
+        if wrong!(EachGoesInsideTheOneBefore) {
+            return;
+        }
         while let Some(one) = self.takes() {
             drop(one)
         }

@@ -219,6 +219,14 @@ carrick_wire::mistakes! {
     ARowTakesThoseBelow => ["carrick-ladder rows_are_what_a_plain_list_would_be" says "a row isn't what it should be"];
     /// A whole row goes where others wait to be dropped, and only the row is still found there.
     ALooseRowHidesOthers => ["carrick-ladder rows_are_what_a_plain_list_would_be" says "what goes isn't all on one heap"];
+    /// One more goes where others wait to be dropped, and those are lost.
+    OneMoreHidesTheOthers => ["carrick-ladder rows_are_what_a_plain_list_would_be" says "what goes isn't all on one heap"];
+    /// Thousands of values go while a lock is held, and the check for that sees none of them.
+    WhatGoesIsntCounted => ["carrick-ladder rows_count_their_steps" says "a step for each that goes"];
+    /// A key is behind many others, and nobody counts the way to it.
+    TheWayToARowIsntCounted => ["carrick-ladder rows_count_their_steps" says "a step for each lower key"];
+    /// Each value of a long row is dropped inside the one before it. A kernel stack has room for a few of those.
+    EachGoesInsideTheOneBefore => ["carrick-ladder rows_count_their_steps" says "has overflowed its stack"];
     /// Something has changed at the end of a way into a map, and only the last entry before it hears of that.
     TheWayUpEndsEarly => ["carrick-ladder a_map_keeps_its_order" says "a map isn't level"];
     /// What was between an entry and the one that goes on top of it is lost.
