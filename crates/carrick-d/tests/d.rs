@@ -3,7 +3,7 @@ use carrick_d::{
     Answer, ByteLimit, DurationNs, Known, Limits, PLACES, RowLimit, Script, Seen, ThreadRounds,
     VARS, WhyNot, help, parse, run,
 };
-use carrick_inspect::{Call, Cut, KernelId, Stack, StackEnd};
+use carrick_inspect::{Call, Cut, KernelId, NoWay, Stack, StackEnd};
 use carrick_look::{KernelThread, Look, Looks, Lost, RoundsASecond, State, Watch, Why};
 use carrick_machine::{CpuId, KernelVa, Missed, Ticks};
 use std::{
@@ -124,7 +124,7 @@ fn whole(wanted: &str) -> String {
     format!(
         "{wanted}\n\
          basis: CPU samples=6, 10.0 rounds a second of 10\n\
-         basis: thread samples: sleeping=6, ready=3, 10.0 rounds a second of 10\n\
+         basis: thread samples: sleeping=6, ready=3, on a CPU=0, 10.0 rounds a second of 10\n\
          basis: length=0.300s, kernel={zeros}"
     )
 }
@@ -399,6 +399,16 @@ fn no_share_of_what_nobody_counted() {
             Why::ListChanged,
             "1 rounds in which their list changed",
         ),
+        (
+            "a damaged list",
+            Why::ListUnreadable(NoWay::NotMapped),
+            "1 rounds in which their list was damaged",
+        ),
+        (
+            "no list",
+            Why::NoList,
+            "1 rounds in a kernel without a list of them",
+        ),
     ] {
         let mut looks = by_hand();
         looks.lost = vec![lost(100, Why::Moved(KernelThread(40))), lost(200, why)];
@@ -410,6 +420,34 @@ fn no_share_of_what_nobody_counted() {
         assert!(says.contains(&wanted), "{what}: {says}");
         assert!(!says.contains('%'), "{what}: {says}");
     }
+}
+
+/// Threads 7 and 8 have a CPU in the first two rounds. The look at that CPU says where they are, so no clause runs for them a second time, and they
+/// are in the answer all the same. They are of a round, as anybody else.
+#[test]
+fn whoever_has_a_cpu_is_only_counted() {
+    let mut looks = by_hand();
+    let away = [(100, 7), (200, 8)].map(|(ms, thread)| {
+        let mut look = Look::new(Ticks(ms * MS), State::HasACpu, Stack::NONE);
+        look.thread = Some(KernelThread(thread));
+        look
+    });
+    looks.seen.extend(away.clone());
+    looks.lost = vec![lost(200, Why::Moved(KernelThread(40)))];
+    let text = "threads:::* { @[probename] = count(); }";
+    let answer = runs(text, &looks, threads(10, 3), &Limits::default());
+    let says = narrow(&answer.to_text());
+    let rows = "@\nready-10 3\nwaits-10 6\nmissed: 1 of 12 thread samples (8.3%)";
+    assert!(says.starts_with(rows), "threads on no CPU: {says}");
+    let counted = "sleeping=6, ready=3, on a CPU=2,";
+    assert!(says.contains(counted), "who had a CPU: {says}");
+    let json: serde_json::Value = serde_json::from_str(&answer.to_json()).unwrap();
+    assert_eq!(json["threads"]["on_a_cpu"], 2);
+
+    let mut only_these = by_hand();
+    only_these.seen = away.to_vec();
+    let says = refused(text, &only_these, threads(10, 1));
+    assert!(says.contains("threads of 2 rounds"), "their rounds: {says}");
 }
 
 /// Whoever asks was held up, and notices it at 700 ms: four rounds were due since 300 ms.
@@ -556,7 +594,7 @@ fn each_rate_is_said() {
     // Three rounds in 0.3 s, and 40 a second were wanted. The threads had six, at a rate of their own.
     let cpus = "warning: more than 5% fewer rounds than wanted\nbasis: CPU samples=6, 10.0 rounds a second of 40";
     assert!(says.contains(cpus), "the rate that was reached: {says}");
-    let own = "basis: thread samples: sleeping=6, ready=3, 20.0 rounds a second of 20";
+    let own = "basis: thread samples: sleeping=6, ready=3, on a CPU=0, 20.0 rounds a second of 20";
     assert!(says.contains(own), "the threads' own rate: {says}");
     let answer = runs(text, &looks, threads(20, 3), &Limits::default());
     let says = narrow(&answer.to_text());
@@ -646,7 +684,7 @@ fn looks_without_a_clock_say_what_isnt_known() {
     );
     let wanted = "@\n0 3\n1 3\n\
         basis: CPU samples=6, rounds a second not known (nobody looked by a clock)\n\
-        basis: thread samples: sleeping=6, ready=3, rounds a second not known (nobody looked by a clock)\n\
+        basis: thread samples: sleeping=6, ready=3, on a CPU=0, rounds a second not known (nobody looked by a clock)\n\
         basis: length=not known (nobody looked by a clock), kernel=";
     let says = narrow(&answer.to_text());
     assert!(says.starts_with(wanted), "{says}");
@@ -783,7 +821,7 @@ fn looks_that_cant_answer_are_refused() {
         "{says}"
     );
     assert!(
-        says.contains("sleeping=0, ready=0, 10.0 rounds a second of 10"),
+        says.contains("sleeping=0, ready=0, on a CPU=0, 10.0 rounds a second of 10"),
         "{says}"
     );
 }

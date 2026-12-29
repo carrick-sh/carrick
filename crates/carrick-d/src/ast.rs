@@ -133,6 +133,20 @@ pub struct Script {
     /// Clauses in the order they appear in the script.
     pub(crate) clauses: Vec<Clause>,
 }
+impl Script {
+    /// Whether it wants to know of threads that are on no CPU. Whoever looks for it has to go to them, apart from the CPUs.
+    pub fn asks_for_threads(&self) -> bool {
+        let mut probes = self.clauses.iter().flat_map(|clause| &clause.probes);
+        probes.any(|probe| {
+            matches!(
+                probe,
+                ProbeSpec::ThreadsWaits { .. }
+                    | ProbeSpec::ThreadsReady { .. }
+                    | ProbeSpec::ThreadsAll
+            )
+        })
+    }
+}
 
 /// One `probe_list /predicate/ { body }` clause.
 #[derive(Clone, Debug, PartialEq, Eq)]

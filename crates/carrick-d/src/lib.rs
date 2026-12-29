@@ -1,6 +1,7 @@
 //! A small part of DTrace's language D, for looks at a kernel from the host (#5429).
 //!
 //! A script runs on what somebody has seen: [`carrick_look::Looks`]. It needs no machine, and nothing in the kernel.
+//! `where-it-waits` in `carrick-ladder` is the command: it starts a machine, runs one program there, looks at the kernel, and runs a script on that.
 //!
 //! **A person can trust each answer.** It is right, or it says what isn't known, or the script is refused before it runs, with a sentence that says
 //! why. Four things hold that:

@@ -299,8 +299,11 @@ impl Answer {
                     line("warning: more than 5% fewer rounds of threads than wanted".into());
                 }
                 let (sleeping, ready) = (threads.sleeping, threads.ready);
+                let on_a_cpu = threads.on_a_cpu;
                 let rate = rate(&threads.rate);
-                format!("thread samples: sleeping={sleeping}, ready={ready}, {rate}")
+                format!(
+                    "thread samples: sleeping={sleeping}, ready={ready}, on a CPU={on_a_cpu}, {rate}"
+                )
             }
             Known::Not(why) => format!("thread samples: {why}"),
         };
@@ -355,6 +358,7 @@ impl Answer {
             object(&[
                 ("sleeping", threads.sleeping.to_string()),
                 ("ready", threads.ready.to_string()),
+                ("on_a_cpu", threads.on_a_cpu.to_string()),
                 ("wanted_a_second", rounds(&threads.rate.wanted)),
                 ("reached_a_second", reached(&threads.rate.reached)),
                 ("missed", missed(&threads.missed)),

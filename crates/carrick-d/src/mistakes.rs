@@ -55,6 +55,10 @@ carrick_wire::mistakes! {
     TheLengthGoesOnAfterTheEnd => ["carrick-d what_is_lost_after_the_end_doesnt_count" says "the length until exit()"];
     /// There were more threads than anybody counted, and a share is shown all the same.
     AShareOfWhatNobodyCounted => ["carrick-d no_share_of_what_nobody_counted" says "too many threads"];
+    /// A list of threads that is damaged is said to have changed.
+    ADamagedListHasChanged => ["carrick-d no_share_of_what_nobody_counted" says "a damaged list"];
+    /// A thread that has a CPU counts as one that waits for it.
+    WhoeverHasACpuIsReady => ["carrick-d whoever_has_a_cpu_is_only_counted" says "threads on no CPU"];
     /// CPUs that were too late are called "not running".
     LateCpusArentRunning => ["carrick-d each_kind_has_its_own_share" says "why CPUs were lost"];
     /// Whoever reads a text that was cut isn't told.

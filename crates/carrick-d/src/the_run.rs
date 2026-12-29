@@ -70,6 +70,8 @@ pub struct ThreadLooks {
     pub sleeping: usize,
     /// And so many of one that waited for a CPU.
     pub ready: usize,
+    /// So many had a CPU then, or hadn't been started. No clause runs for them, because only the CPU could say where they were.
+    pub on_a_cpu: usize,
     /// How often somebody looked.
     pub rate: Rate,
     /// Threads that weren't seen.
@@ -160,14 +162,16 @@ fn moment(Ticks(ticks): Ticks, hz: NonZeroU64) -> Moment {
     Moment(u64::try_from(ns).unwrap_or(u64::MAX))
 }
 
-/// Which clauses run for it.
-pub(crate) fn place_of(state: State) -> Place {
-    match state {
+/// Which clauses run for it. `None` for a thread of which nobody can say what it did: a look at the CPUs has that.
+pub(crate) fn place_of(state: State) -> Option<Place> {
+    Some(match state {
         State::Idle | State::InAProgram | State::InTheKernel => Place::Cpu,
         State::Ready if wrong!(ReadyThreadsSleep) => Place::Sleeping,
         State::Sleeps => Place::Sleeping,
+        State::HasACpu if wrong!(WhoeverHasACpuIsReady) => Place::Ready,
         State::Ready => Place::Ready,
-    }
+        State::HasACpu => return None,
+    })
 }
 /// One look, and whether that CPU waits for a spinlock.
 #[derive(Clone, Copy)]
@@ -244,14 +248,16 @@ pub(crate) fn more(count: &mut usize) {
 impl Pass<'_> {
     fn all(&self, limit: DurationNs) -> TheRun {
         let looks = self.seen.looks;
-        let (mut cpus, mut in_the_kernel, mut sleeping, mut ready) = (0, 0, 0, 0);
+        let (mut cpus, mut in_the_kernel) = (0, 0);
+        let (mut sleeping, mut ready, mut on_a_cpu) = (0, 0, 0);
         let mut waits = LockWaits::default();
         let came = self.samples.all.iter().take(self.came);
         for (sample, number) in came.zip(1usize..) {
             match place_of(sample.look.state) {
-                Place::Sleeping => more(&mut sleeping),
-                Place::Ready => more(&mut ready),
-                Place::Begin | Place::End | Place::Tick | Place::Cpu | Place::LockWaits => {
+                None => more(&mut on_a_cpu),
+                Some(Place::Sleeping) => more(&mut sleeping),
+                Some(Place::Ready) => more(&mut ready),
+                Some(Place::Begin | Place::End | Place::Tick | Place::Cpu | Place::LockWaits) => {
                     more(&mut cpus)
                 }
             }
@@ -305,6 +311,7 @@ impl Pass<'_> {
                 ThreadRounds::Some { wanted, rounds } => Known::Is(ThreadLooks {
                     sleeping,
                     ready,
+                    on_a_cpu,
                     rate: Rate {
                         wanted,
                         reached: self.reached(rounds.get()),
@@ -360,7 +367,7 @@ impl Pass<'_> {
         }
     }
     /// How many looks there were at these before the end, with all of the last round, whoever in it the script still got.
-    fn looked(&self, at: impl Fn(Place) -> bool) -> usize {
+    fn looked(&self, at: impl Fn(Option<Place>) -> bool) -> usize {
         let looks = self.seen.looks.seen.iter();
         let these = looks.filter(|look| at(place_of(look.state)) && self.before(look.asked));
         these.count()
@@ -381,7 +388,8 @@ impl Pass<'_> {
         let missed = [late, not_running, refused]
             .into_iter()
             .fold(0, usize::saturating_add);
-        let seen = self.looked(|place| place == Place::Cpu || wrong!(OneShareForCpusAndThreads));
+        let seen =
+            self.looked(|place| place == Some(Place::Cpu) || wrong!(OneShareForCpusAndThreads));
         Missed {
             missed,
             of: Known::Is(missed.saturating_add(seen)),
@@ -394,17 +402,22 @@ impl Pass<'_> {
     }
     fn threads_missed(&self) -> Missed {
         let lost = self.seen.looks.lost.iter();
-        let (mut moved, mut changed, mut too_many) = (0usize, 0, 0);
+        let (mut moved, mut changed, mut too_many) = (0usize, 0usize, 0usize);
+        let (mut damaged, mut no_list) = (0usize, 0usize);
         for lost in lost.filter(|lost| self.before(lost.asked)) {
             match &lost.why {
                 Why::Moved(_) => more(&mut moved),
                 Why::ListChanged => more(&mut changed),
                 Why::TooManyThreads => more(&mut too_many),
+                Why::ListUnreadable(_) if wrong!(ADamagedListHasChanged) => more(&mut changed),
+                Why::ListUnreadable(_) => more(&mut damaged),
+                Why::NoList => more(&mut no_list),
                 Why::Cpu(..) | Why::LeftOut(_) => {}
             }
         }
-        let seen = self.looked(|place| place != Place::Cpu);
-        let can_count = (changed == 0 && too_many == 0) || wrong!(AShareOfWhatNobodyCounted);
+        let seen = self.looked(|place| place != Some(Place::Cpu));
+        let uncounted = [changed, too_many, damaged, no_list];
+        let can_count = uncounted == [0; 4] || wrong!(AShareOfWhatNobodyCounted);
         Missed {
             missed: moved,
             of: if can_count {
@@ -416,6 +429,8 @@ impl Pass<'_> {
                 ("moved meanwhile", moved),
                 ("rounds in which their list changed", changed),
                 ("rounds with too many of them", too_many),
+                ("rounds in which their list was damaged", damaged),
+                ("rounds in a kernel without a list of them", no_list),
             ],
         }
     }

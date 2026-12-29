@@ -123,10 +123,16 @@ fn fits(seen: Seen<'_>, clock: Clock) -> Result<(), Refused> {
             ));
         }
     }
-    let of_a_thread =
-        |why: &Why| matches!(why, Why::Moved(_) | Why::ListChanged | Why::TooManyThreads);
+    let of_a_thread = |why: &Why| match why {
+        Why::Moved(_)
+        | Why::ListChanged
+        | Why::TooManyThreads
+        | Why::ListUnreadable(_)
+        | Why::NoList => true,
+        Why::Cpu(..) | Why::LeftOut(_) => false,
+    };
     let seen_then = looks.seen.iter();
-    let seen_then = seen_then.filter(|look| place_of(look.state) != Place::Cpu);
+    let seen_then = seen_then.filter(|look| place_of(look.state) != Some(Place::Cpu));
     let lost_then = looks.lost.iter().filter(|lost| of_a_thread(&lost.why));
     let moments = seen_then.map(|look| look.asked);
     let moments: BTreeSet<Ticks> = moments.chain(lost_then.map(|lost| lost.asked)).collect();
@@ -325,9 +331,11 @@ impl Knows for Here<'_> {
             Var::Tid => of_the_look(|look| {
                 let why = match look.state {
                     State::Idle => WhyNot::NoThread,
-                    State::InAProgram | State::InTheKernel | State::Sleeps | State::Ready => {
-                        WhyNot::NobodyCouldSay
-                    }
+                    State::InAProgram
+                    | State::InTheKernel
+                    | State::Sleeps
+                    | State::Ready
+                    | State::HasACpu => WhyNot::NobodyCouldSay,
                 };
                 let thread = look.thread.map(|thread| Value::Uint(thread.0));
                 if thread.is_none() && wrong!(NoThreadIsNumberZero) {
@@ -573,7 +581,9 @@ impl<'a> Run<'a> {
         }
     }
     fn sample(&mut self, sample: &Sample<'a>, names: &SampleNames) {
-        let place = place_of(sample.look.state);
+        let Some(place) = place_of(sample.look.state) else {
+            return;
+        };
         let name = match place {
             Place::Sleeping => &names.sleeping,
             Place::Ready => &names.ready,

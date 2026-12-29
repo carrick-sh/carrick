@@ -210,6 +210,8 @@ mod at_the_cpus {
     use carrick_machine::Sees;
     use carrick_sync::{FamilyL, Level, is_apart};
     use std::num::{NonZeroU32, NonZeroUsize};
+    #[cfg(target_os = "linux")]
+    use std::{path::Path, process::Command};
 
     fn jams() -> LaunchSpec {
         let host = TargetArch::host().expect("one of our two CPUs");
@@ -245,11 +247,15 @@ mod at_the_cpus {
     /// Two programs that want the kernel's lock at once: from now on, one has it for good, and the other waits.
     fn one_waits(all: &Watched) -> [impl Sized; 2] {
         let programs = [(); 2].map(|()| all.machine.run(jams()).expect("a launch"));
-        // The second one goes to `wants_the_lock` only when the first one has the lock. Whoever is there and doesn't wait yet isn't enough.
+        // The second one goes to `wants_the_lock` only when the first one has the lock. Whoever is there and doesn't wait yet isn't enough. Whether
+        // `waiters` gives it the right name is for the test to say. If that were asked here, a wrong name would only look like a long wait.
         all.until(|| {
-            let found = waiters(&all.at_cpus(), &all.names, 1);
-            let mut by = found.by.keys();
-            by.any(|by| short(&by.callers) == ["wants_the_lock"])
+            let looks = all.at_cpus();
+            let is_there = looks.seen.iter().any(|look| {
+                let functions = functions(&all.names, look);
+                short(&functions).contains(&"wants_the_lock")
+            });
+            is_there && waiters(&looks, &all.names, 1).waited == 1
         });
         programs
     }
@@ -289,6 +295,10 @@ mod at_the_cpus {
     /// Scripts of `carrick-d` on looks at a machine that runs. Both CPUs are in the kernel for good, one with its lock and the other one waiting for it.
     /// So whoever counts them by other means has to come to the same numbers.
     #[test]
+    #[cfg_attr(
+        all(target_os = "linux", target_arch = "aarch64"),
+        ignore = "the soft CPU can't say where it is yet"
+    )]
     fn scripts_say_who_waits_on_a_running_machine() {
         const ROUNDS: usize = 20;
         // One round comes right after the other. No machine answers as often as this, so it's no lie that somebody wanted more.
@@ -365,5 +375,45 @@ mod at_the_cpus {
             let threads = asks("threads:::waits-1000000 { @ = count(); }");
             assert_eq!(rows(&threads), [(vec![], sleep)], "threads that sleep");
         })
+    }
+
+    /// The one command: a program's name and a script, and the answer stands on a machine that it started itself. Without a script it says who waits for
+    /// a lock. On a Mac nobody has signed that program, so it gets no machine there.
+    #[test]
+    #[cfg(target_os = "linux")]
+    #[cfg_attr(
+        target_arch = "aarch64",
+        ignore = "the soft CPU can't say where it is yet"
+    )]
+    fn one_command_says_where_the_kernel_waits() {
+        let ours = "carrick-kernel-linux";
+        let file = Path::new(env!("CARGO_TARGET_TMPDIR")).join("where-it-waits.kernel");
+        let kernel = build_kernel_with_names("release", ours, ours);
+        std::fs::write(&file, kernel).expect("the kernel's file");
+        let scripts = Path::new(env!("CARGO_MANIFEST_DIR")).join("../carrick-d/scripts");
+        let asks = |more: &str| {
+            let mut asks = Command::new(env!("CARGO_BIN_EXE_where-it-waits"));
+            asks.args(["pairs-1", "--cpus=2", more])
+                .arg(format!("--kernel={}", file.display()));
+            let said = asks.output().expect("it runs");
+            let text = [said.stdout, said.stderr].map(|text| String::from_utf8(text).unwrap());
+            assert!(said.status.success(), "{more}: {text:?}");
+            text[0].clone()
+        };
+        let script = |name: &str| asks(&format!("--script={}", scripts.join(name).display()));
+        let threads = script("thread-waits.d");
+        for wanted in ["\n@sleeps", "\nbasis: thread samples: sleeping="] {
+            assert!(threads.contains(wanted), "{wanted:?}: {threads}");
+        }
+        let locks = script("lock-waiters.d");
+        for wanted in [
+            "\n@waiters",
+            "\nbasis: lock_waits=",
+            "\nbasis: thread samples: nobody looked",
+        ] {
+            assert!(locks.contains(wanted), "{wanted:?}: {locks}");
+        }
+        let without = asks("--runs=1");
+        assert!(without.contains("by who wanted it:"), "{without}");
     }
 }
