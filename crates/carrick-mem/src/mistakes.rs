@@ -1271,8 +1271,8 @@ carrick_wire::mistakes! {
     ACloseForgetsWhatComes => ["carrick-kernel model::memory::many::a_cpu_still_has_the_space" says "no memory, and a space was on its way",
         "carrick-kernel model::memory::ships::a_cpu_still_has_the_space" says "no memory, and a space was on its way"];
     /// The space of a memory that ends never says that it has gone. So the line waits for ever.
-    ASpaceStaysOpen => ["carrick-kernel model::memory::many::a_cpu_still_has_the_space" says "a thread sleeps for ever",
-        "carrick-kernel model::memory::ships::a_cpu_still_has_the_space" says "a thread sleeps for ever"];
+    ASpaceStaysOpen => ["carrick-kernel model::memory::many::a_cpu_still_has_the_space" says "a memory goes, and a program of it hasn't closed",
+        "carrick-kernel model::memory::ships::a_cpu_still_has_the_space" says "a memory goes, and a program of it hasn't closed"];
     /// No memory is left that could end, and nobody says so to the first in line.
     NobodySaysThatNobodyIsLeft => ["carrick-kernel model::memory::many::nobody_could_end" says "a thread sleeps for ever",
         "carrick-kernel model::memory::ships::nobody_could_end" says "a thread sleeps for ever"];
