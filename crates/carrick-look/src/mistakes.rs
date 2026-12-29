@@ -35,6 +35,15 @@ carrick_wire::mistakes! {
     /// A look had no answer, or was never asked for, and nobody says so. Then every share is too large.
     WhatIsMissedVanishes => ["carrick-look looker::tests::whatever_is_missed_is_said"
         says "what was missed"];
+    /// The list of threads changed under a look, and nobody says so. So whoever wasn't met seems not to be there.
+    AChangedListIsWhole => ["carrick-look looker::tests::a_look_at_all_threads_says_what_it_missed"
+        says "the list ended so: Changed"];
+    /// A thread got a CPU while somebody read its stack. It is among neither those that were seen nor those that were missed.
+    WhoeverMovedVanishes => ["carrick-look looker::tests::a_look_at_all_threads_says_what_it_missed"
+        says "the list ended so: Whole"];
+    /// Whoever takes the looks doesn't hear what was missed.
+    WhatWasLostStaysBehind => ["carrick-look looker::tests::whoever_takes_the_looks_gets_what_was_missed_too"
+        says "one was missed"];
     /// A CPU is shown with the thread of its neighbour.
     TheNextCpusThreadIsNamed => ["carrick-look looker::tests::each_cpu_has_its_own_thread"
         says "who runs where"];

@@ -58,9 +58,26 @@ impl Seeing {
             });
             self.done.extend(away)
         }
-        let moved = threads.moved.into_iter().map(Why::Moved);
-        let lost = moved.chain(Why::of_the_list(all.end));
-        lost.for_each(|why| self.misses(asked, why))
+        if !wrong!(WhoeverMovedVanishes) {
+            for thread in threads.moved {
+                self.misses(asked, Why::Moved(thread))
+            }
+        }
+        match Why::of_the_list(all.end) {
+            Some(Why::ListChanged) if wrong!(AChangedListIsWhole) => {}
+            Some(why) => self.misses(asked, why),
+            None => {}
+        }
+    }
+    /// All of it. `followed` makes a look of whoever only stood there.
+    fn looks(self, mut looks: Looks, followed: impl Fn(&Stood) -> Look) -> Looks {
+        let Seeing { done, stood, lost } = self;
+        looks.seen = done;
+        looks.seen.extend(stood.iter().map(followed));
+        if !wrong!(WhatWasLostStaysBehind) {
+            looks.lost = lost
+        }
+        looks
     }
 }
 struct Stood {
@@ -105,12 +122,9 @@ impl Looker {
     }
     /// All that it has seen since the last time.
     pub fn taken(&self) -> Looks {
-        let Seeing { done, stood, lost } = take(&mut *self.seen());
-        let mut seen = done;
-        seen.extend(stood.into_iter().map(|stood| self.followed(&stood)));
-        let mut looks = Looks::new(self.kernel, self.counter_hz);
-        (looks.seen, looks.lost) = (seen, lost);
-        looks
+        let seeing = take(&mut *self.seen());
+        let looks = Looks::new(self.kernel, self.counter_hz);
+        seeing.looks(looks, |stood| self.followed(stood))
     }
     fn followed(&self, stood: &Stood) -> Look {
         let Stood { asked, cpu, .. } = *stood;
@@ -193,7 +207,7 @@ impl Sees for Looker {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use carrick_inspect::{Found, ListEnd, NoWay, OffCpu};
+    use carrick_inspect::{Found, KernelId, ListEnd, NoWay, OffCpu};
     use carrick_machine::{Missed, RAM_BASE};
 
     /// One look at all threads, for each way in which it can end. Two of them sleep or are ready, one has a CPU, and one moved. Three more were met in a
@@ -259,6 +273,35 @@ mod tests {
         }
         let wanted = all.map(|why| Lost { asked, why });
         assert_eq!(seen.lost, wanted, "what was missed");
+    }
+    /// Whoever takes the looks gets those that were ready, those whose stack nobody had followed yet, and what was missed.
+    #[test]
+    fn whoever_takes_the_looks_gets_what_was_missed_too() {
+        let look = |cpu| Look {
+            asked: Ticks(5),
+            cpu: Some(CpuId(cpu)),
+            thread: None,
+            state: State::Idle,
+            stack: Stack::NONE,
+        };
+        let mut seen = Seeing::default();
+        seen.done.push(look(0));
+        seen.stood.push(Stood {
+            asked: Ticks(5),
+            cpu: CpuId(1),
+            thread: None,
+            registers: Registers::at(KernelVa(0)),
+            stack: StackCopy::unread(KernelVa(0)),
+        });
+        seen.misses(Ticks(5), Why::ListChanged);
+        let looks = Looks::new(KernelId([0; 32]), NonZeroU64::MIN);
+        let looks = seen.looks(looks, |stood| look(stood.cpu.0));
+        assert_eq!(looks.seen, [look(0), look(1)]);
+        let lost = Lost {
+            asked: Ticks(5),
+            why: Why::ListChanged,
+        };
+        assert_eq!(looks.lost, [lost], "one was missed");
     }
     #[test]
     fn each_cpu_has_its_own_thread() {
