@@ -7,6 +7,7 @@
 //! - `waits_for_signals` asks what a signal does that somebody waits for.
 //! - `waits_for_signals two` asks who gets a signal if two threads wait.
 //! - `waits_for_signals rows` asks what becomes of a signal for the process that one of its threads waits for, blocks, or neither.
+//! - `waits_for_signals last` asks who gets a signal if one of two waiting threads has got the process's last one.
 //! - `waits_for_signals stops` asks what becomes of the wait if its process stops.
 
 use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering::SeqCst};
@@ -22,9 +23,31 @@ const SIGQUIT: u64 = 3;
 const SIGTSTP: u64 = 20;
 const REAL_TIME: u64 = 40;
 
-/// Until one of these comes, however long that takes.
+/// Until one of these comes, however long that takes, or until something else ends the call. Without it, this program can't go on:
+/// somebody waits until this thread sleeps in it.
+#[track_caller]
 fn wait(set: u64) -> i64 {
-    call(RT_SIGTIMEDWAIT, [&raw const set as u64, 0, 0, SET_LEN])
+    let got = call(RT_SIGTIMEDWAIT, [&raw const set as u64, 0, 0, SET_LEN]);
+    if got < 0 && got != EINTR {
+        stop(b"  it can't wait for a signal: ", got)
+    }
+    got
+}
+/// Whether this thread sleeps in the call. If it has gone, it never will.
+#[track_caller]
+fn sleeps_in_it(process: u64, thread: u64) -> bool {
+    match sleeps_in(process, thread) {
+        Ok(which) => which == Some(RT_SIGTIMEDWAIT),
+        Err(why) => stop(b"  somebody who should wait has gone: ", why),
+    }
+}
+/// A child has ended with this, and nobody has lost it. It ends by itself with 0, or by a signal that it got.
+#[track_caller]
+fn is_no_loss(status: u32) {
+    let by = u64::from(status & 0x7f);
+    if status != 0 && (by == 0 || by == SIGKILL) {
+        stop(b"  a child has ended with the status ", status.into())
+    }
 }
 /// One that waits already, if there is one.
 fn take(set: u64) -> i64 {
@@ -35,7 +58,7 @@ fn take(set: u64) -> i64 {
 /// Until this child sleeps in the call.
 #[track_caller]
 fn until_it_waits(child: u64) {
-    until(|| sleeps_in(child, child) == Ok(Some(RT_SIGTIMEDWAIT)))
+    until(|| sleeps_in_it(child, child))
 }
 
 /// A child waits for a signal, and gets it. Then the last signal of all comes, which it blocks and waits for too. So if the first one
@@ -64,6 +87,7 @@ fn what_it_does() {
             must(call(KILL, [child, signal]));
             must(call(KILL, [child, LAST_SIGNAL]));
             let status = end_of(child);
+            is_no_loss(status);
             if status != 0 {
                 say(words, status.into());
                 title(b"    is how its process has ended");
@@ -80,7 +104,8 @@ static MAY_WAIT: AtomicBool = AtomicBool::new(false);
 extern "C" fn waits(which: u64) {
     let which = which as usize;
     until(|| MAY_WAIT.load(SeqCst) || which == 1);
-    // When one of them gets a signal, Linux now and then wakes the other one too, with EINTR, and no handler has run. That is luck.
+    // When one of them gets a signal, Linux may wake the other one too, with EINTR, and no handler has run: every time on 7.0, and now and
+    // then on 6.12.
     let got = retried(|| wait(SETS[which].load(SeqCst)));
     GOT[which].store(got, SeqCst)
 }
@@ -98,8 +123,7 @@ impl Both {
             place.store(0, SeqCst)
         }
         MAY_WAIT.store(older_first, SeqCst);
-        let sleeps =
-            |thread: &Thread| until(|| sleeps_in(me, thread.id) == Ok(Some(RT_SIGTIMEDWAIT)));
+        let sleeps = |thread: &Thread| until(|| sleeps_in_it(me, thread.id));
         let older = Thread::new(waits, 0);
         if older_first {
             sleeps(&older)
@@ -127,6 +151,9 @@ impl Both {
     }
 }
 /// Two threads wait. The first thread blocks everything, and sends.
+///
+/// **If two signals come at once, the record shows only how that ends.** Whether the older thread was told of both and passes one on, or
+/// Linux gives the second one straight to the other thread, is luck, and no program can force it. The model `signals` makes that meeting.
 fn two() {
     block_only(EVERY_ONE);
     let usr1 = only(SIGUSR1);
@@ -204,6 +231,8 @@ extern "C" fn has_a_row(signal: u64) {
 /// A thread for each row: it lets a signal through or blocks it, and waits for it or not. The first thread blocks everything, and
 /// sends. The signal comes to this thread alone, or beside an older one that waits for it and for SIGUSR1. That one gets SIGUSR1 and is
 /// gone, and then it says what has become of the signal. Each row is a process of its own, because some signals end it.
+///
+/// Here too the record shows only the end, and not whether the older thread has passed the signal on: see [`two`].
 fn rows() {
     for (words, signal, action) in [
         (
@@ -247,6 +276,7 @@ fn rows() {
                     exit(0)
                 }
                 let status = end_of(child);
+                is_no_loss(status);
                 if status != 0 {
                     say(b"    its process has ended with ", status.into())
                 }
@@ -257,7 +287,7 @@ fn rows() {
 fn a_row(signal: u64, older: bool) {
     block_only(EVERY_ONE);
     let me = must(call(GETPID, []));
-    let sleeps = |thread: &Thread| until(|| sleeps_in(me, thread.id) == Ok(Some(RT_SIGTIMEDWAIT)));
+    let sleeps = |thread: &Thread| until(|| sleeps_in_it(me, thread.id));
     SETS[0].store(only(SIGUSR1) | only(signal), SeqCst);
     MAY_WAIT.store(true, SeqCst);
     let older = older.then(|| Thread::new(waits, 0));
@@ -332,10 +362,71 @@ fn stops() {
     }
 }
 
+/// Which of two threads may make its next call, how many signals each of them has got, and which one is the last.
+static MAY_CALL: [AtomicBool; 2] = [const { AtomicBool::new(false) }; 2];
+static HAS_GOT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// It gets SIGUSR1 as often as it may call for it, and goes with SIGUSR2.
+extern "C" fn gets_many(which: u64) {
+    let which = which as usize;
+    loop {
+        until(|| MAY_CALL[which].swap(false, SeqCst));
+        if retried(|| wait(only(SIGUSR1) | only(SIGUSR2))) == SIGUSR2 as i64 {
+            break;
+        }
+        HAS_GOT[which].fetch_add(1, SeqCst);
+    }
+}
+/// signal(7) says that the kernel chooses any thread, and sigtimedwait(2) that nobody knows which one. Real Linux begins with the thread
+/// that got the last signal of the process.
+fn last() {
+    block_only(EVERY_ONE);
+    let me = must(call(GETPID, []));
+    let threads = [0, 1].map(|which| Thread::new(gets_many, which));
+    let calls = |which: usize| {
+        MAY_CALL[which].store(true, SeqCst);
+        until(|| !MAY_CALL[which].load(SeqCst) && sleeps_in_it(me, threads[which].id))
+    };
+    let count = || HAS_GOT.each_ref().map(|has| has.load(SeqCst));
+    // Who has got the one that is sent now.
+    let gets = || {
+        let before = count();
+        send(SIGUSR1);
+        until_some(|| {
+            let now = count();
+            (now != before).then(|| u64::from(now[1] != before[1]))
+        })
+    };
+    for (words, which) in [
+        (&b"the older one waits alone, and gets one"[..], 0),
+        (b"the other one waits alone, and gets one", 1),
+        (b"the older one again", 0),
+        (b"the other one again", 1),
+    ] {
+        title(words);
+        calls(which);
+        must(gets().cast_signed());
+        [0, 1].into_iter().for_each(&calls);
+        say(b"  both wait. The next one goes to ", gets().cast_signed());
+        // Whoever is left there gets one too, and then nobody waits.
+        gets();
+    }
+    for thread in &threads {
+        must(call(TGKILL, [me, thread.id, SIGUSR2]));
+    }
+    MAY_CALL.each_ref().map(|may| may.store(true, SeqCst));
+    threads.map(Thread::join);
+}
+
 fn main(start: Start) {
+    // Whoever can't look there would wait for ever until somebody sleeps.
+    let me = must(call(GETPID, []));
+    if let Err(why) = state_of(me, me) {
+        stop(b"  it can't see what a thread does: ", why)
+    }
     match start.part {
         b"" => what_it_does(),
         b"two" => two(),
+        b"last" => last(),
         b"rows" => rows(),
         b"stops" => stops(),
         _ => no_such_part(),

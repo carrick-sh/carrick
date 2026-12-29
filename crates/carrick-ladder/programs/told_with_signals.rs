@@ -255,7 +255,11 @@ fn full() {
         ));
         title(words);
         say_waiting(child);
-        must(call(WAIT4, [child, 0, __WALL]));
+        let mut status = 0u32;
+        must(call(WAIT4, [child, &raw mut status as u64, __WALL]));
+        if status != 6 << 8 {
+            stop(b"  a child has ended with the status ", status.into())
+        }
     }
     title(b"whose limit it is");
     for (words, sender_has_room) in [

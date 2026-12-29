@@ -32,6 +32,18 @@ pub const PROGRAM: Program = Program::manual(
         },
         Facts {
             case: Case {
+                name: "waits_for_signals-last",
+                args: &["last"],
+                ..WAITS.case
+            },
+            lacks: Some(Missing {
+                place: Lacks::Everywhere,
+                why: "carrick begins with the thread that was made first, on purpose, and Linux with the one that got the last signal",
+            }),
+            ..WAITS
+        },
+        Facts {
+            case: Case {
                 name: "waits_for_signals-stops",
                 args: &["stops"],
                 ..WAITS.case
