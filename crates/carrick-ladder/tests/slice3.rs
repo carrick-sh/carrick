@@ -12,7 +12,7 @@
 use carrick::{Counts, Machine, Output, Stdio, System};
 use carrick_bare::{HangLimit, build_kernel};
 use carrick_ladder::{
-    early::{Image, RUN_ALREADY, SLICES, verdict},
+    early::{Image, RUN_ALREADY, RunsOn, SLICES, hangs_after, verdict},
     facts::cases,
     named,
     native::{Conversation, Linux, NativeRecord, RunDigest, compare_run, early_record_of},
@@ -32,7 +32,7 @@ use std::{
 static KERNEL: LazyLock<Vec<u8>> = LazyLock::new(|| build_kernel("carrick-ladder", "kernel-test"));
 /// Far longer than any test takes.
 const LIMIT: HangLimit = HangLimit::secs(300);
-/// Far longer than one program takes.
+/// Far longer than a machine takes to start, or one round of `restarts`. A case of its own has [`hangs_after`].
 const HANGS: Duration = Duration::from_secs(60);
 
 /// A whole machine for this case: what it has said, and what the kernel has counted. Or what went wrong.
@@ -61,7 +61,7 @@ fn alone_in_a_machine(
     });
     let (tell, ended) = channel();
     let waits = thread::spawn(move || tell.send(running.wait_with_output()));
-    let Ok(output) = ended.recv_timeout(HANGS) else {
+    let Ok(output) = ended.recv_timeout(hangs_after(case, RunsOn::HERE)) else {
         return Err(format!("it hasn't ended\n{}", machine.give_up()));
     };
     waits.join().expect("it has told us").expect("we listen");

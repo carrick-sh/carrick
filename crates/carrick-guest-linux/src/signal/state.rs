@@ -945,6 +945,17 @@ impl<S: Sys> Signals<S> {
         let is_one = nth <= ahead.last || wrong!(AWalkFollowsNewThreads);
         is_one.then_some((nth, one))
     }
+    /// Whoever leaves holds everything back. Of those behind `nth`, this is the last one, or it's `nth` itself. Only a planted mistake asks.
+    fn last_that_leaves(&self, nth: Nth) -> Nth {
+        let (mut last, mut next) = (nth, nth.after());
+        while let Some((&who, one)) = next.and_then(|from| self.each.starting_at(&from)) {
+            if one.held_back == SignalSet::EVERY {
+                last = who
+            }
+            next = who.after()
+        }
+        last
+    }
     /// Takes these from the first of those, and says who comes behind it. `None` if there is nobody any more.
     fn clears_one(&mut self, ahead: Ahead, gone: SignalSet) -> Option<Ahead> {
         let (nth, _) = self.first_of(ahead)?;
@@ -1196,6 +1207,20 @@ impl<S: Sys> Signals<S> {
             slot.handler = SigAction::DEFAULT;
         }
         action
+    }
+    /// This thread holds these back from now on. Is there one that it has to look at? And which ones wait for the process, and may have been this
+    /// thread's to take until now? Somebody else has to hear of those.
+    fn holds_back(&mut self, nth: Nth, these: SignalSet) -> (bool, SignalSet) {
+        let for_process = self.for_process;
+        let one = self.one_mut(nth);
+        let before = mem::replace(&mut one.held_back, these);
+        let looks = one.has_any_after_mask(for_process) && !wrong!(UnblockDoesntLook);
+        let orphan = if wrong!(NobodyAnswersAfterABlock) {
+            SignalSet::EMPTY
+        } else {
+            for_process.and(these.without(before))
+        };
+        (looks, orphan)
     }
     /// The next signal that does something for this thread. Whatever would come before it and does nothing is gone.
     fn takes(&mut self, nth: Nth) -> Next {
@@ -1589,7 +1614,10 @@ impl<S: Sys> OfProcess<S> {
             let Some(one) = all.each.get_mut(&nth) else {
                 return Phase::Over;
             };
-            let before = mem::replace(&mut one.held_back, SignalSet::EVERY);
+            let before = one.held_back;
+            if !wrong!(TheDeadStillAnswer) {
+                one.held_back = SignalSet::EVERY
+            }
             let orphan = all.for_process.without(before);
             all.passes_on(at, nth, orphan, budget)
         });
@@ -1619,6 +1647,11 @@ impl<S: Sys> OfProcess<S> {
     /// A leaving thread's signal state goes, once it has [handed over](Self::hands_over) what it had.
     pub(crate) fn thread_goes(&self, at: &mut At<'_, impl Level>, nth: Nth, numbered: Numbered) {
         let gone = self.all.with(at, |all, at| {
+            let nth = if wrong!(TheLastToLeaveGoes) {
+                all.last_that_leaves(nth)
+            } else {
+                nth
+            };
             let gone = all.each.remove(&nth);
             if let Some(gone) = &gone
                 && numbered == Numbered::AsItsProcess
@@ -2213,17 +2246,14 @@ impl<S: Sys> OfProcess<S> {
         thread: &Thread<S>,
     ) -> SignalSet {
         let (old, orphan) = self.all.with(at, |all, at| {
-            let for_process = all.for_process;
-            let one = all.one_mut(nth);
-            let old = one.held_back;
+            let old = all.one_mut(nth).held_back;
             let mut orphan = SignalSet::EMPTY;
             if let Some((how, these)) = change {
-                let next = how.of(old, these);
-                one.held_back = next;
-                if one.has_any_after_mask(for_process) && !wrong!(UnblockDoesntLook) {
+                let looks;
+                (looks, orphan) = all.holds_back(nth, how.of(old, these));
+                if looks {
                     thread.post(at, SIGNAL)
                 }
-                orphan = for_process.and(next.without(old));
             }
             (old, orphan)
         });

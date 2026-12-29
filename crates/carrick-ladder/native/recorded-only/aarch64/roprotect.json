@@ -1,0 +1,37 @@
+{
+  "program": "roprotect",
+  "arch": "aarch64",
+  "program_sha256": "5464d972ead7179a17ab691381bdf450e3bd84c228a557988c8e2ef576757aa0",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 598,
+  "stdout_sha256": "e7b321b6531c6410ed5df54eb34b2f95365f4d5dce287bc120d68aa0f7998976",
+  "stdout": "mmapro_write_faults=true\nmmapro_write_si_code=2\nmmapro_write_addr_match=true\nmmapro_write_after=true\nmprotect_rw_precheck=true\nmprotectro_write_faults=true\nmprotectro_write_si_code=2\nmprotectro_write_addr_match=true\nmprotect_rw_restore_ok=true\nprotnone_read_faults=true\nprotnone_read_si_code=2\nprotnone_read_addr_match=true\nprotnone_write_faults=true\nprotnone_write_si_code=2\nprotnone_write_addr_match=true\nsharedro_write_faults=true\nsharedro_write_si_code=2\nsharedro_write_addr_match=true\nsharedro_write_after=true\nrodata_write_faults=true\nrodata_write_si_code=2\nrodata_write_addr_match=true\nDONE\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "6facfbfaa43afb03cfd012cc64052a8f71d13282446bcf6f6bec3c6061290855",
+    "noticed": [
+      64,
+      73,
+      134,
+      222,
+      226
+    ],
+    "unnoticed": [
+      96,
+      132,
+      135,
+      214,
+      215
+    ]
+  }
+}

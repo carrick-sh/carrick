@@ -373,6 +373,11 @@ carrick_wire::mistakes! {
     /// Whoever has opened the lock still does something with it. By then it may be gone.
     TouchesAnOpenLock => ["carrick-sync whoever_is_too_late_gets_in_line"
         says "it touches a lock that it has opened"];
+    /// The word that those in line write lies on the cache line that all others look at.
+    NextLiesBesideTheState => [
+        "carrick-sync the_words_of_a_busy_lock_lie_apart" says "a word shares its line",
+        "carrick-ladder sysinfo_counts_threads_not_processes"
+            says "LOCK: a word of the kernel's one lock shares its line"];
     /// A requeue whose two words share a gate.
     LocksOneGateTwice => ["carrick-sync model::threads::many::requeue_same_gate"
         says "a thread sleeps for ever"];

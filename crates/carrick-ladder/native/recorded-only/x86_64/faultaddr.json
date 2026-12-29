@@ -1,0 +1,37 @@
+{
+  "program": "faultaddr",
+  "arch": "x86_64",
+  "program_sha256": "5ac829a02614a3f2033d7e696909f0fbdc64a5d9f06d27fb9d460ea73d86b9ec",
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 46,
+  "stdout_sha256": "7363a3f2a68b63315fa78ef8e51976599dc9fa207dc086cede3294f86cd5c0ec",
+  "stdout": "si_addr_match=true\nfault_addr_match=true\nDONE\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "783c7de420156b72f1ce89dd2429aa6c1b322b49d0c6d603ea9e9a7cd1beaa60",
+    "noticed": [
+      1,
+      7,
+      9,
+      10,
+      13,
+      158
+    ],
+    "unnoticed": [
+      12,
+      14,
+      131,
+      218
+    ]
+  }
+}
