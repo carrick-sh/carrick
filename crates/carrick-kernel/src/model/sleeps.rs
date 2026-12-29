@@ -6,7 +6,7 @@ use super::{
     linux_family::{Got, Wants},
     machine::{beside, join_all, reach, run_the_last, wait_for},
     platform::{Loom, whole},
-    signal::{Next, Nth, Numbered, TakenInfo, Then, To, WaitSignal, until_a_signal},
+    signal::{Message, Next, Nth, Numbered, TakenInfo, Then, To, WaitSignal, until_a_signal},
 };
 use crate::Cx;
 use carrick_linux_abi::{
@@ -181,10 +181,11 @@ fn two_wait_only_fatal_and_one_pauses<const SHIPS: bool>() {
         let sender = its.gets_a_sibling(cx, |cx, its| {
             wait_for::<SHIPS>(1);
             let process = cx.process().clone();
-            let _ = its
-                .member()
-                .signals
-                .gets(&mut cx.at, &process, Signal::SIGUSR1, To::Process);
+            let _ = its.member().signals.gets(
+                &mut cx.at,
+                &process,
+                Message::of_process_1(Signal::SIGUSR1, To::Process),
+            );
             cx.end_thread(Status::Exited(ExitCode::new(0).expect("a small one")).into())
         });
         (0..2).for_each(|_| beside::<SHIPS>(run_the_last::<SHIPS>));
@@ -218,10 +219,11 @@ fn all_wait_only_fatal_first_out_takes_it<const SHIPS: bool>() {
         }
         let sender = its.gets_a_sibling(cx, |cx, its| {
             let process = cx.process().clone();
-            let _ = its
-                .member()
-                .signals
-                .gets(&mut cx.at, &process, Signal::SIGUSR1, To::Process);
+            let _ = its.member().signals.gets(
+                &mut cx.at,
+                &process,
+                Message::of_process_1(Signal::SIGUSR1, To::Process),
+            );
             cx.end_thread(Status::Exited(ExitCode::new(0).expect("a small one")).into())
         });
         beside::<SHIPS>(run_the_last::<SHIPS>);

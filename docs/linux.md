@@ -972,11 +972,11 @@ Nobody has chosen these for good. Don't rely on them.
 - **`pthread_cancel`.** Don't rely on it: nobody has tried it here. What it needs is there only in part. A C library
   sends the thread a signal of its own, 32 or 33 (signal(7)). Such a signal reaches that one thread, can have a
   handler, and ends the waits in the table under "What a handler does to a call that waits", and a sleep at a futex.
-  But the handler doesn't hear who has sent it: `siginfo_t` says `SI_USER` and process 1, and on Linux it says
-  `SI_TKILL` and the program's own number. A library that checks this may take the signal for a stranger's.
+  The handler hears who has sent it, `SI_TKILL` and the program's own number, as on Linux *(record: `who_sent`)*.
 
 - **Signals.** A program can catch the signals that others send, hold them back and ignore them.
-  Handlers for faults, stopping, real-time queues and who has sent a signal are not there yet.
+  Its handler hears who has sent it. Handlers for faults, stopping and real-time queues are not there yet. How long a
+  child has run is 0 in the `siginfo_t` of its SIGCHLD.
 
 - **Time.** A program can ask what time it is and how long it has worked, and it can sleep. There are no
   timers that send a signal.
