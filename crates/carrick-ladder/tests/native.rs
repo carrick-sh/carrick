@@ -1089,6 +1089,84 @@ fn without_a_container_a_run_that_was_ended_never_begins() {
     }
 }
 
+/// `on-linux kill` opens a pidfd first, checks membership in the run's cgroup, and signals through the pidfd.
+/// A process that has gone, or one outside the run's cgroup, is an error and nobody else is hit.
+#[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "needs Linux")]
+fn without_a_container_kill_one_refuses_outside_or_gone() {
+    #[cfg(target_os = "linux")]
+    {
+        use carrick_ladder::{
+            directly::{self, Unpacked},
+            native::Linux,
+            programs::TargetArch,
+        };
+        use std::{
+            io::{BufRead, BufReader},
+            process::{Command, Stdio},
+        };
+        if !directly::is_possible() {
+            return eprintln!(
+                "NOT CHECKED: only GitHub's machines run a program without a container"
+            );
+        }
+        let arch = TargetArch::host().expect("supported Linux architecture");
+        let linux = Linux::new(arch).expect("our programs");
+        let unpacked = Unpacked::new(arch, |to| linux.export(to)).expect("its files");
+        let name = format!("carrick-ladder-{}-kill-one", std::process::id());
+        // Keep a run alive in its cgroup while we ask. `asks` prints getpid to stderr, then sleeps forever in ppoll.
+        let words: Vec<String> = match arch {
+            TargetArch::X86_64 => ["/asks", "call:27", "call:10f"],
+            TargetArch::Aarch64 => ["/asks", "call:ac", "call:49"],
+        }
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        let mut live = unpacked
+            .starts(&name, None, &words)
+            .expect("a command")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("start asks");
+        let mut line = String::new();
+        let mut stderr = BufReader::new(live.stderr.take().expect("piped stderr"));
+        let read = stderr.read_line(&mut line).expect("read first line");
+        if read == 0 {
+            let status = live.wait().expect("wait for asks");
+            panic!("asks ended before printing ({status}): {line}");
+        }
+        // A separate child so that a mistake skipping the cgroup check never kills the test itself.
+        let mut outsider = Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .expect("start sleep");
+        let mut gone_child = Command::new("true").spawn().expect("start true");
+        let gone = gone_child.id();
+        assert!(gone_child.wait().expect("wait for true").success());
+        let gone_res = unpacked.kill_one(&name, gone);
+        let outside_res = unpacked.kill_one(&name, outsider.id());
+        let outsider_alive = outsider.try_wait().expect("check outsider").is_none();
+        let init_res = unpacked.kill_one(&name, 1);
+        let _ = outsider.kill();
+        let _ = outsider.wait();
+        let _ = unpacked.end(&name);
+        let _ = live.wait();
+        gone_res.expect_err("a process that has gone is an error");
+        let outside = outside_res.expect_err("a live process outside the run's cgroup is refused");
+        assert!(
+            outside.to_string().contains("is not in cgroup"),
+            "unexpected error for outsider: {outside}"
+        );
+        assert!(
+            outsider_alive,
+            "outsider was killed despite not being in the cgroup"
+        );
+        init_res.expect_err("number 1 is always refused");
+    }
+}
+
 /// Waits for it, and says how long CPUs were busy for it and for all that it has waited for: getrusage(2).
 #[cfg(target_os = "linux")]
 fn busy(child: std::process::Child) -> std::time::Duration {
@@ -1944,6 +2022,23 @@ fn who_listens_can_take_something_away() {
         let time = whole.of_others + 1000;
         let (run, heard) = runs(Does::Kills { time });
         assert_eq!((run, heard.hit), (plain, None));
+        // Also try one case that stays in a container on GitHub, so `docker exec /kills_one` stays exercised.
+        let container_case = Case::plain("subshell");
+        assert!(
+            carrick_ladder::directly::needs_a_container(&container_case).is_some(),
+            "subshell must stay in a container to exercise docker exec /kills_one"
+        );
+        let (_, heard) = linux
+            .run_but(
+                &container_case,
+                Does::Kills { time: 1 },
+                std::time::Duration::from_secs(60),
+            )
+            .expect("it ends");
+        assert!(
+            heard.hit.is_some(),
+            "child in container was killed: {heard:?}"
+        );
     }
 }
 
