@@ -195,6 +195,10 @@ carrick_wire::mistakes! {
     ClearIsFreeInBudget => [
         "carrick-guest-linux signal::state::tests::sigcont_stays_within_hold_budget" says "SIGCONT hold exceeded budget",
         "carrick-guest-linux family::tests::kill_past_others_stays_within_hold_budget" says "kill hold exceeded budget"];
+    /// A hold looks at fewer threads than it has time for. Nothing goes wrong, and a signal to many threads takes the lock more often.
+    AHoldLooksAtFewer => [
+        "carrick-guest-linux signal::state::tests::portioned_delivery_keeps_holds_short" says "200 threads, and 64 looks in a hold",
+        "carrick-guest-linux signal::state::tests::the_last_of_a_thousand_threads_is_found" says "1,000 threads, and 64 looks in a hold"];
     /// A process has very many threads, and SIGCONT clears their stop signals again and again. `kill` never comes back.
     AClearingBeginsAgain => [
         "carrick-guest-linux signal::state::tests::each_walk_comes_to_its_end" says "a walk gets on with each step",

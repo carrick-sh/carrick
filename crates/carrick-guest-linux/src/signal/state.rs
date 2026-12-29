@@ -38,7 +38,17 @@ pub(crate) struct Budget<S: Sys> {
 }
 impl<S: Sys> Budget<S> {
     pub(crate) fn of_one_hold() -> Self {
-        Budget::with(PORTION)
+        Budget::with(Self::looks_of_one_hold())
+    }
+    /// Bare: a count of looks.
+    fn looks_of_one_hold() -> usize {
+        /// A quarter less, for a mistake.
+        const FEWER: usize = PORTION - PORTION / 4;
+        if wrong!(AHoldLooksAtFewer) {
+            FEWER
+        } else {
+            PORTION
+        }
     }
     fn with(looks: usize) -> Self {
         Budget {
@@ -58,7 +68,7 @@ impl<S: Sys> Budget<S> {
         most: AtMost,
         brings: Brings,
     ) {
-        self.looks = PORTION;
+        self.looks = Self::looks_of_one_hold();
         if needs == Needs::NoRoom {
             return;
         }
@@ -1761,7 +1771,7 @@ impl<S: Sys> OfProcess<S> {
     ) -> Result<(), Unwritten> {
         while !walk.is_over() {
             between(at);
-            budget.looks = PORTION;
+            budget.looks = Budget::<S>::looks_of_one_hold();
             walk = self.goes_on(at, process, walk, budget)?
         }
         Ok(())
