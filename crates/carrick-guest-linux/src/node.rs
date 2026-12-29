@@ -10,7 +10,7 @@ use crate::{
 };
 pub(crate) use carrick_files::Shown;
 use carrick_files::{
-    Asker, Attr, BadImage, FileEnd, FileId, Key, Listed, ListedEnd, MadeUp, Mark, More, Name,
+    Asker, Attr, BadImage, FileEnd, FileId, Key, Listed, ListedEnd, MadeUp, Mark, Name,
     PlaceCalled, ReadEnd, TreeSize, Writable,
 };
 use carrick_linux_abi::Errno;
@@ -57,21 +57,29 @@ impl<S: Sys> Place<S> {
     pub(crate) fn is_made(&self) -> bool {
         self.0.node().is_made()
     }
+    pub(crate) fn is_image(&self) -> bool {
+        self.0.node().is_image()
+    }
     pub(crate) fn tree<T: MadeUp<S>>(&self) -> Option<(&T, Key)> {
         self.0.node().tree::<T>()
     }
-    /// Generates text for a made-up file.
-    ///
-    /// Bare: generated text bytes.
-    pub(crate) fn text<W: AtWait<S>>(
+    /// Checks whether a made-up node's backing entity still exists.
+    pub(crate) fn alive<W: AtWait<S>>(
         &self,
         at: &mut W,
         me: &LinuxThread<S>,
-        after: Mark,
-        to: &mut carrick_mem::Array<u8, S>,
-    ) -> Result<More, NodeEnd> {
+    ) -> Result<(), NodeEnd> {
+        wait_file(at, me, |tok, asker, _until| self.0.node().alive(tok, asker))
+    }
+    /// Generates the full text of a made-up file into `shown`, swapping atomically on success.
+    pub(crate) fn fill<W: AtWait<S>>(
+        &self,
+        at: &mut W,
+        me: &LinuxThread<S>,
+        shown: &mut Shown<S>,
+    ) -> Result<(), NodeEnd> {
         wait_file(at, me, |tok, asker, _until| {
-            self.0.node().text(tok, asker, after, to)
+            shown.fill(self.0.node(), tok, asker)
         })
     }
     pub(crate) fn into_node(self) -> Node<S> {
@@ -205,16 +213,6 @@ impl<S: Sys> Mounts<S> {
                         name,
                     })
                 })
-        })
-    }
-    pub(crate) fn parent<W: AtWait<S>>(
-        &self,
-        at: &mut W,
-        me: &LinuxThread<S>,
-        folder: &Place<S>,
-    ) -> Result<Place<S>, NodeEnd> {
-        wait_file(at, me, |tok, asker, until| {
-            self.0.parent(tok, asker, &folder.0, until).map(Place)
         })
     }
 }

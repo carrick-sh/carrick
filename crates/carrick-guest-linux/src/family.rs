@@ -67,6 +67,7 @@ impl<S: Sys> Families<S> {
         let about = Ref::new(at, &self.abouts, About::first(memory))?;
         self.member(at, family, Pid::FIRST, signals, about)
     }
+    #[inline(never)]
     fn member(
         &'static self,
         at: &mut At<'_, Top>,
@@ -367,17 +368,17 @@ const AND_THEN: u32 = 300;
 const IS_A_NUMBER: &str = "a number is from 1 to the highest";
 
 impl<S: Sys> Known<S> {
-    /// The next one that nobody has, and no group and no session either. `None` if all are taken.
+    /// Allocates the next monotonic birth number.
     ///
-    /// It's one way down the map, or two after the highest number, however many are taken. Every CPU may be waiting meanwhile.
-    /// Allocates the next monotonic process birth number.
-    ///
-    /// Bare: process birth number.
+    /// Bare: process/thread birth number.
     fn alloc_birth(&mut self) -> NonZeroU64 {
         let n = self.next_birth;
         self.next_birth = self.next_birth.saturating_add(1).max(1);
         must(NonZeroU64::new(n), "birth counter is non-zero")
     }
+    /// The next one that nobody has, and no group and no session either. `None` if all are taken.
+    ///
+    /// It's one way down the map, or two after the highest number, however many are taken. Every CPU may be waiting meanwhile.
     fn takes_a_number(&mut self, place: Vacant<Pid, Number<S>, S, Row<Pid>>) -> Option<Pid> {
         let free_from = |number: Pid| {
             let free = if wrong!(TwoHaveOneNumber) {
@@ -2571,10 +2572,13 @@ impl<S: Sys> Member<S> {
     pub(crate) fn waited_for(&self, at: &mut At<'_, Top>) -> Spent {
         self.children.with(at, |all, _| all.waited_for)
     }
-    /// The number is free again.
     /// The family (PID namespace) this process belongs to.
     pub(crate) fn family(&self) -> Ref<Family<S>> {
         self.family.clone()
+    }
+    /// Whether this process belongs to `other` (same PID namespace).
+    pub(crate) fn same_family(&self, other: &Family<S>) -> bool {
+        core::ptr::eq(&*self.family, other)
     }
     /// Planted mistake `ABirthEndsAtExec`: replaces this process's birth on same-thread `execve`.
     pub(crate) fn bump_birth_for_planted(&self, at: &mut At<'_, Top>) {
@@ -2587,6 +2591,7 @@ impl<S: Sys> Member<S> {
             });
         }
     }
+    /// The number is free again.
     fn forgets(&self, at: &mut At<'_, Top>, pid: Pid) {
         drop((self.family.known).with(at, |known, _| known.forgets(pid)))
     }
@@ -4025,6 +4030,9 @@ impl<S: Sys> Family<S> {
     }
 
     /// Resolves `/proc/<nr>` (a living process, zombie, or sibling thread) in this namespace.
+    ///
+    /// The returned `birth` is always the birth of `nr` itself (the process's birth for a leader,
+    /// or the thread's own birth for a sibling thread).
     pub(crate) fn proc_find_root(&self, at: &mut At<'_, Drain>, nr: Pid) -> Option<ProcTarget> {
         self.known.with(at, |known, _| {
             let entry = known.people.get(&nr)?;
@@ -4035,11 +4043,11 @@ impl<S: Sys> Family<S> {
                     birth: entry.birth?,
                 }),
                 Person::Thread { of, .. } => {
-                    let owner = known.people.get(of)?;
+                    let _owner = known.people.get(of)?;
                     Some(ProcTarget {
                         process: *of,
                         thread: Tid::first_of(nr),
-                        birth: owner.birth?,
+                        birth: entry.birth?,
                     })
                 }
                 Person::Comes | Person::OnlyAName(_) => None,
@@ -4047,59 +4055,86 @@ impl<S: Sys> Family<S> {
         })
     }
 
-    /// Whether `pid` still exists in this namespace with the expected `birth`.
+    /// Resolves `<tid>` inside `/proc/<pid>/task`, returning the thread's own birth.
     ///
-    /// Bare: process birth number.
-    pub(crate) fn proc_check_process(
+    /// Bare: thread birth number.
+    pub(crate) fn proc_find_task(
         &self,
         at: &mut At<'_, Drain>,
         pid: Pid,
-        birth: Option<NonZeroU64>,
-    ) -> bool {
+        tid: Tid,
+    ) -> Option<NonZeroU64> {
         self.known.with(at, |known, _| {
-            let Some(entry) = known.people.get(&pid) else {
-                return false;
-            };
-            let alive_or_zombie =
-                matches!(entry.person, Person::Lives { .. } | Person::Left { .. });
-            alive_or_zombie && (wrong!(ANumberIsSomebody) || entry.birth == birth)
+            let owner = known.people.get(&pid)?;
+            if !matches!(owner.person, Person::Lives { .. } | Person::Left { .. }) {
+                return None;
+            }
+            if tid == Tid::first_of(pid) {
+                return owner.birth;
+            }
+            let tid_pid = Pid::new(tid.get())?;
+            let entry = known.people.get(&tid_pid)?;
+            match entry.person {
+                Person::Thread { of, .. } if of == pid => entry.birth,
+                Person::Comes
+                | Person::Lives { .. }
+                | Person::Left { .. }
+                | Person::Thread { .. }
+                | Person::OnlyAName(_) => None,
+            }
         })
     }
 
-    /// Whether `(pid, tid)` still exists in this namespace with the expected `birth`.
+    /// Checks whether `(pid, tid)` still exists with `tid`'s expected `birth`.
+    /// Returns the owning process's birth on success.
     ///
-    /// Bare: process birth number.
+    /// Bare: thread birth number, returning owning process birth number.
     pub(crate) fn proc_check_thread(
         &self,
         at: &mut At<'_, Drain>,
         pid: Pid,
         tid: Tid,
         birth: Option<NonZeroU64>,
-    ) -> bool {
+    ) -> Option<NonZeroU64> {
         self.known.with(at, |known, _| {
-            let Some(owner) = known.people.get(&pid) else {
-                return false;
-            };
-            if !wrong!(ANumberIsSomebody) && owner.birth != birth {
-                return false;
+            let owner = known.people.get(&pid)?;
+            if !matches!(owner.person, Person::Lives { .. } | Person::Left { .. }) {
+                return None;
             }
+            let owner_birth = owner.birth?;
             if tid == Tid::first_of(pid) {
-                return matches!(owner.person, Person::Lives { .. } | Person::Left { .. });
+                if !wrong!(ANumberIsSomebody) && owner.birth != birth {
+                    return None;
+                }
+                return Some(owner_birth);
             }
-            let Some(tid_pid) = Pid::new(tid.get()) else {
-                return false;
-            };
-            matches!(
-                known.people.get(&tid_pid).map(|n| &n.person),
-                Some(Person::Thread { of, .. }) if *of == pid
-            )
+            let tid_pid = Pid::new(tid.get())?;
+            let entry = known.people.get(&tid_pid)?;
+            match entry.person {
+                Person::Thread { of, .. } if of == pid => {
+                    let ignore = wrong!(ANumberIsSomebody);
+                    let ignore_thread = wrong!(AThreadLookIgnoresBirth);
+                    if !ignore && !ignore_thread && entry.birth != birth {
+                        return None;
+                    }
+                    Some(owner_birth)
+                }
+                Person::Comes
+                | Person::Lives { .. }
+                | Person::Left { .. }
+                | Person::Thread { .. }
+                | Person::OnlyAName(_) => None,
+            }
         })
     }
 
     /// Single-hold snapshot of `(pid, tid)` under `FamilyL -> SignalsL` (or `FamilyL` alone for a
     /// zombie). Never wakes, stops, or waits for any thread.
     ///
-    /// Bare: process birth number.
+    /// `birth` is the birth of `tid` itself (the process's birth for the leader, or the sibling
+    /// thread's own birth).
+    ///
+    /// Bare: thread birth number.
     pub(crate) fn proc_stat(
         &self,
         at: &mut At<'_, Drain>,
@@ -4112,7 +4147,8 @@ impl<S: Sys> Family<S> {
         }
         self.known.with(at, |known, at| {
             let owner = known.people.get(&pid)?;
-            if !wrong!(ANumberIsSomebody) && owner.birth != birth {
+            let is_leader = tid == Tid::first_of(pid);
+            if is_leader && !wrong!(ANumberIsSomebody) && owner.birth != birth {
                 return None;
             }
             match &owner.person {
@@ -4122,7 +4158,7 @@ impl<S: Sys> Family<S> {
                     name,
                     ..
                 } => {
-                    if tid != Tid::first_of(pid) {
+                    if !is_leader {
                         return None;
                     }
                     Some(ProcStat {
@@ -4142,12 +4178,17 @@ impl<S: Sys> Family<S> {
                     main,
                     ..
                 } => {
-                    let is_leader = tid == Tid::first_of(pid);
                     let nth = if is_leader {
                         *main
                     } else {
                         let tid_pid = Pid::new(tid.get())?;
-                        match known.people.get(&tid_pid)?.person {
+                        let entry = known.people.get(&tid_pid)?;
+                        let ignore = wrong!(ANumberIsSomebody);
+                        let ignore_thread = wrong!(AThreadLookIgnoresBirth);
+                        if !ignore && !ignore_thread && entry.birth != birth {
+                            return None;
+                        }
+                        match entry.person {
                             Person::Thread { of, nth, .. } if of == pid => nth,
                             Person::Comes
                             | Person::Lives { .. }
@@ -4194,7 +4235,11 @@ impl<S: Sys> Family<S> {
 
     /// Planted mistake `ProcLooksInTwoHolds` helper.
     ///
-    /// Bare: process birth number.
+    /// Deliberately handles zombies (`Person::Left`) in Hold 1 so that a test of a pre-existing
+    /// zombie passes; only a process that exits *between* Hold 1 (`FamilyL`) and Hold 2
+    /// (`SignalsL`) exposes the race.
+    ///
+    /// Bare: thread birth number.
     #[inline(never)]
     fn proc_stat_two_holds(
         &self,
@@ -4203,12 +4248,36 @@ impl<S: Sys> Family<S> {
         tid: Tid,
         birth: Option<NonZeroU64>,
     ) -> Option<ProcStat> {
-        let found = self.known.with(at, |known, _| {
+        let is_leader = tid == Tid::first_of(pid);
+        enum First<S: Sys> {
+            Zombie(ProcStat),
+            Living(Ref<Member<S>>, Option<Pid>, Belongs, Nth, Nth),
+        }
+        let first = self.known.with(at, |known, _| {
             let owner = known.people.get(&pid)?;
-            if !wrong!(ANumberIsSomebody) && owner.birth != birth {
+            if is_leader && !wrong!(ANumberIsSomebody) && owner.birth != birth {
                 return None;
             }
             match &owner.person {
+                Person::Left {
+                    parent,
+                    belongs,
+                    name,
+                    ..
+                } => {
+                    if !is_leader {
+                        return None;
+                    }
+                    Some(First::Zombie(ProcStat {
+                        tid,
+                        name: *name,
+                        state: ThreadState::Zombie,
+                        ppid: *parent,
+                        pgrp: belongs.group,
+                        session: belongs.session,
+                        num_threads: 1,
+                    }))
+                }
                 Person::Lives {
                     member,
                     parent,
@@ -4216,11 +4285,17 @@ impl<S: Sys> Family<S> {
                     main,
                     ..
                 } => {
-                    let nth = if tid == Tid::first_of(pid) {
+                    let nth = if is_leader {
                         *main
                     } else {
                         let tid_pid = Pid::new(tid.get())?;
-                        match known.people.get(&tid_pid)?.person {
+                        let entry = known.people.get(&tid_pid)?;
+                        let ignore = wrong!(ANumberIsSomebody);
+                        let ignore_thread = wrong!(AThreadLookIgnoresBirth);
+                        if !ignore && !ignore_thread && entry.birth != birth {
+                            return None;
+                        }
+                        match entry.person {
                             Person::Thread { of, nth, .. } if of == pid => nth,
                             Person::Comes
                             | Person::Lives { .. }
@@ -4229,15 +4304,17 @@ impl<S: Sys> Family<S> {
                             | Person::OnlyAName(_) => return None,
                         }
                     };
-                    Some((member.clone(), *parent, *belongs, nth, *main))
+                    Some(First::Living(member.clone(), *parent, *belongs, nth, *main))
                 }
-                Person::Comes
-                | Person::Left { .. }
-                | Person::Thread { .. }
-                | Person::OnlyAName(_) => None,
+                Person::Comes | Person::Thread { .. } | Person::OnlyAName(_) => None,
             }
         })?;
-        let (member, parent, belongs, nth, main) = found;
+        let (member, parent, belongs, nth, main) = match first {
+            First::Zombie(z) => return Some(z),
+            First::Living(member, parent, belongs, nth, main) => {
+                (member, parent, belongs, nth, main)
+            }
+        };
         let ts = member.signals.proc_thread_stat(at, nth, main)?;
         let state = if ts.waiting {
             ThreadState::Sleeping
@@ -4279,9 +4356,10 @@ impl<S: Sys> Family<S> {
                     return;
                 };
                 scanned = scanned.saturating_add(1);
-                if matches!(entry.person, Person::Lives { .. } | Person::Left { .. })
-                    && let Some(slot) = batch.items.get_mut(batch.len)
-                {
+                let include = matches!(entry.person, Person::Lives { .. } | Person::Left { .. })
+                    || (wrong!(ProcListsThreadsToo)
+                        && matches!(entry.person, Person::Thread { .. }));
+                if include && let Some(slot) = batch.items.get_mut(batch.len) {
                     *slot = pid.get();
                     batch.len = batch.len.saturating_add(1);
                 }
@@ -4298,13 +4376,14 @@ impl<S: Sys> Family<S> {
     }
 
     /// Lists thread TIDs of process `pid` >= `after` in one bounded `FamilyL` hold.
-    /// Returns `None` if `pid` no longer exists with `birth`.
+    /// Returns `None` if `(pid, tid)` no longer exists with `birth`.
     ///
-    /// Bare: process birth number and starting TID cursor mark.
+    /// Bare: thread birth number and starting TID cursor mark.
     pub(crate) fn proc_list_tasks(
         &self,
         at: &mut At<'_, Drain>,
         pid: Pid,
+        tid: Tid,
         birth: Option<NonZeroU64>,
         after: u64,
     ) -> Option<ProcBatch> {
@@ -4315,11 +4394,31 @@ impl<S: Sys> Family<S> {
         };
         self.known.with(at, |known, _| {
             let owner = known.people.get(&pid)?;
-            if !wrong!(ANumberIsSomebody) && owner.birth != birth {
-                return None;
-            }
             if !matches!(owner.person, Person::Lives { .. } | Person::Left { .. }) {
                 return None;
+            }
+            let ignore_any = wrong!(ANumberIsSomebody);
+            let ignore_task = wrong!(ATaskListIgnoresBirth);
+            let check_birth = !ignore_any && !ignore_task;
+            if tid == Tid::first_of(pid) {
+                if check_birth && owner.birth != birth {
+                    return None;
+                }
+            } else {
+                let tid_pid = Pid::new(tid.get())?;
+                let entry = known.people.get(&tid_pid)?;
+                match entry.person {
+                    Person::Thread { of, .. } if of == pid => {
+                        if check_birth && !wrong!(AThreadLookIgnoresBirth) && entry.birth != birth {
+                            return None;
+                        }
+                    }
+                    Person::Comes
+                    | Person::Lives { .. }
+                    | Person::Left { .. }
+                    | Person::Thread { .. }
+                    | Person::OnlyAName(_) => return None,
+                }
             }
             if after > u64::from(HIGHEST) {
                 return Some(batch);

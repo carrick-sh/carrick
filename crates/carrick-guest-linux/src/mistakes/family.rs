@@ -580,7 +580,7 @@ carrick_wire::mistakes! {
         "carrick-guest-linux family::tests::each_thread_of_a_child_may_ask_for_a_signal"
             says "what a child gets"];
     /// `/proc/.../stat` reads `FamilyL` and `SignalsL` in two separate holds instead of one.
-    ProcLooksInTwoHolds => ["carrick-guest-linux family::tests::proc_stat_two_holds_sees_zombie_as_gone" says "zombie"];
+    ProcLooksInTwoHolds => ["carrick-guest-linux family::tests::proc_stat_never_sees_unreaped_child_as_gone" says "unreaped"];
     /// `/proc/<pid>/task` skips an entry when continuing a listing across portions.
     TaskListSkipsOnPortion => ["carrick-guest-linux family::tests::proc_task_list_portions" says "all threads listed"];
     /// `/proc/<pid>` ignores the process's birth number and speaks of a reused PID.
@@ -589,4 +589,14 @@ carrick_wire::mistakes! {
     ABirthEndsAtExec => ["carrick-ladder programs_from_the_manuals" says "proc_walk: not as on Linux"];
     /// A container's `/proc` / `Family` ring is never broken on exit, leaking objects.
     AProcessKeepsItsProc => ["carrick-ladder proc_containers_leave_nothing_behind" says "objects left"];
+    /// Listing `/proc` includes sibling threads instead of only process leaders.
+    ProcListsThreadsToo => ["carrick-guest-linux family::tests::proc_root_lists_only_processes" says "sibling thread"];
+    /// Listing `/proc/<pid>/task` ignores the process's birth number.
+    ATaskListIgnoresBirth => ["carrick-guest-linux family::tests::proc_task_list_checks_birth" says "reused pid"];
+    /// Looking up or reading a sibling thread in `/proc` ignores the thread's own birth number.
+    AThreadLookIgnoresBirth => ["carrick-guest-linux family::tests::proc_thread_birth_rejects_reused_tid" says "reused tid"];
+    /// Listing `/proc/<pid>/task` drops entries that do not fit in one `Portion`.
+    TaskListLosesTail => ["carrick-guest-linux family::tests::proc_task_list_across_portions_keeps_all" says "all threads"];
+    /// `/proc/self` always points to process 1 instead of the caller's own PID.
+    ProcSelfAlwaysLeadsToOne => ["carrick-guest-linux read::tests::proc_child_sees_own_self" says "child pid"];
 }

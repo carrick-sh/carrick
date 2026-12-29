@@ -25,18 +25,14 @@ use core::ffi::CStr;
 
 /// Synthetic tree id for `/proc` nodes (distinct from packed image trees `1..=8192`).
 const PROC_TREE: TreeId = TreeId::new(0x1_0000);
-/// `st_dev` for `/proc` entries.
-pub(crate) const PROC_DEVICE: Device = Device::unnamed(0xfe);
 /// Non-zero timestamp shown for `/proc` entries (`proc_walk` checks `atime/mtime/ctime > 0`).
 const PROC_TIME: WallTime = WallTime(1_000_000_000);
 
 const ROW_ROOT: RowNr = RowNr::new(0);
 const ROW_SELF: RowNr = RowNr::new(1);
 const ROW_PID: RowNr = RowNr::new(2);
-const ROW_STAT: RowNr = RowNr::new(3);
 const ROW_TASK: RowNr = RowNr::new(4);
 const ROW_TID: RowNr = RowNr::new(5);
-const ROW_TID_STAT: RowNr = RowNr::new(6);
 
 type TextFn<S> = fn(
     &Proc<S>,
@@ -62,8 +58,7 @@ enum Is<S: Sys> {
 
 struct Row<S: Sys> {
     name: &'static CStr,
-    #[expect(dead_code, reason = "documents the tree structure for every row")]
-    above: RowNr,
+    above: Option<RowNr>,
     rights: Mode,
     is: Is<S>,
 }
@@ -72,47 +67,60 @@ fn rows<S: Sys>() -> &'static [Row<S>] {
     &[
         Row {
             name: c"",
-            above: ROW_ROOT,
+            above: None,
             rights: Mode(0o040_555),
             is: Is::Processes,
         },
         Row {
             name: c"self",
-            above: ROW_ROOT,
+            above: Some(ROW_ROOT),
             rights: Mode(0o120_777),
             is: Is::Link(write_self_link),
         },
         Row {
             name: c"",
-            above: ROW_ROOT,
+            above: Some(ROW_ROOT),
             rights: Mode(0o040_555),
             is: Is::Folder,
         },
         Row {
             name: c"stat",
-            above: ROW_PID,
+            above: Some(ROW_PID),
             rights: Mode(0o100_444),
-            is: Is::File(write_pid_stat),
+            is: Is::File(write_stat_row),
         },
         Row {
             name: c"task",
-            above: ROW_PID,
+            above: Some(ROW_PID),
             rights: Mode(0o040_555),
             is: Is::Threads,
         },
         Row {
             name: c"",
-            above: ROW_TASK,
+            above: Some(ROW_TASK),
             rights: Mode(0o040_555),
             is: Is::Folder,
         },
         Row {
             name: c"stat",
-            above: ROW_TID,
+            above: Some(ROW_TID),
             rights: Mode(0o100_444),
-            is: Is::File(write_tid_stat),
+            is: Is::File(write_stat_row),
         },
     ]
+}
+
+/// Finds a static named child row of `parent_row` in [`rows`].
+///
+/// Bare: raw path component bytes.
+fn static_child<S: Sys>(parent_row: RowNr, name: &[u8]) -> Option<RowNr> {
+    for (idx, row) in rows::<S>().iter().enumerate() {
+        let row_name = row.name.to_bytes();
+        if row.above == Some(parent_row) && !row_name.is_empty() && row_name == name {
+            return u32::try_from(idx).ok().map(RowNr::new);
+        }
+    }
+    None
 }
 
 /// One `/proc` tree per container (bound to its PID namespace [`Family`]).
@@ -134,11 +142,14 @@ impl<S: Sys> Proc<S> {
     pub(crate) fn root_node(this: Ref<Proc<S>>) -> Node<S> {
         Node::made(as_dyn!(this, dyn MadeUp<S>), Key::row(ROW_ROOT))
     }
-    /// `statfs` / `fstatfs` answer for `/proc`.
+    /// `statfs` / `fstatfs` answer for `/proc` (same device number as `stat`).
     pub(crate) fn file_system() -> FileSystem {
         FileSystem {
             kind: FileSystemKind::Proc,
-            device: PROC_DEVICE,
+            device: crate::attributes::device_of(FileId {
+                tree: PROC_TREE,
+                nr: 0,
+            }),
             bytes: 0,
             files: 0,
         }
@@ -153,6 +164,21 @@ impl<S: Sys> Proc<S> {
     fn tid_of(key: Key) -> Result<Tid, FileEnd> {
         let nr = if key.inside != 0 { key.inside } else { key.of };
         Pid::new(nr).map(Tid::first_of).ok_or(FileEnd::Gone)
+    }
+    /// Verifies that the process/thread referenced by `key` still exists with `key.birth`,
+    /// returning the owning process's birth on success.
+    ///
+    /// Bare: owning process birth number.
+    fn check_alive(
+        &self,
+        at: &mut At<'_, Drain>,
+        key: Key,
+    ) -> Result<core::num::NonZeroU64, FileEnd> {
+        let pid = Self::pid_of(key)?;
+        let tid = Self::tid_of(key)?;
+        self.family
+            .proc_check_thread(at, pid, tid, key.birth)
+            .ok_or(FileEnd::Gone)
     }
 }
 
@@ -181,6 +207,38 @@ fn file_nr(key: Key) -> u64 {
 }
 
 impl<S: Sys> Proc<S> {
+    /// Lists static named child rows of `key` starting at 0-based row index `after`.
+    /// Returns `More::Yes(Mark(idx))` if `to` filled up, or `More::No` when all static rows
+    /// have been emitted.
+    ///
+    /// Bare: 0-based row index cursor.
+    fn list_static(key: Key, after: u64, to: &mut Portion) -> More {
+        let table = rows::<S>();
+        let start = usize::try_from(after).unwrap_or(table.len());
+        for (idx, row) in table.iter().enumerate().skip(start) {
+            let row_name = row.name.to_bytes();
+            if row.above != Some(key.row) || row_name.is_empty() {
+                continue;
+            }
+            let Some(row_nr) = u32::try_from(idx).ok().map(RowNr::new) else {
+                continue;
+            };
+            let name = must(Name::new(row_name).ok(), "row name is valid");
+            let child_key = Key { row: row_nr, ..key };
+            let next = Mark(idx.saturating_add(1) as u64);
+            if !to.push(
+                name,
+                file_nr(child_key),
+                kind_of(&row.is),
+                owner_bytes(row.rights),
+                next,
+            ) {
+                return More::Yes(Mark(idx as u64));
+            }
+        }
+        More::No
+    }
+
     #[inline(never)]
     fn list_processes(
         &self,
@@ -188,20 +246,16 @@ impl<S: Sys> Proc<S> {
         after: Mark,
         to: &mut Portion,
     ) -> Result<More, FileEnd> {
-        let dir_owner = owner_bytes(Mode(0o040_555));
-        let link_owner = owner_bytes(Mode(0o120_777));
-        if after.0 == 0 {
-            let self_name = must(Name::new(b"self").ok(), "self is a valid name");
-            let _ = to.push(
-                self_name,
-                file_nr(Key::row(ROW_SELF)),
-                Kind::Link,
-                link_owner,
-                Mark(1),
-            );
-            return Ok(More::Yes(Mark(1)));
+        let static_end = rows::<S>().len() as u64;
+        if after.0 < static_end {
+            match Self::list_static(Key::row(ROW_ROOT), after.0, to) {
+                More::Yes(next) => return Ok(More::Yes(next)),
+                More::No => return Ok(More::Yes(Mark(static_end))),
+            }
         }
-        let batch = self.family.proc_list_processes(at, after.0);
+        let pid_after = after.0.saturating_sub(static_end);
+        let dir_owner = owner_bytes(Mode(0o040_555));
+        let batch = self.family.proc_list_processes(at, pid_after);
         let mut tmp = [0u8; 16];
         for &pid in batch.items.get(..batch.len).unwrap_or(&[]) {
             let s = format_u32(pid, &mut tmp);
@@ -212,58 +266,27 @@ impl<S: Sys> Proc<S> {
                 inside: pid,
                 birth: None,
             };
-            let next = u64::from(pid).saturating_add(1);
+            let next = static_end.saturating_add(u64::from(pid)).saturating_add(1);
             if !to.push(name, file_nr(k), Kind::Folder, dir_owner, Mark(next)) {
-                return Ok(More::Yes(Mark(u64::from(pid))));
+                return Ok(More::Yes(Mark(static_end.saturating_add(u64::from(pid)))));
             }
         }
         Ok(match batch.next_mark {
-            Some(next) => More::Yes(Mark(next)),
+            Some(next) => More::Yes(Mark(static_end.saturating_add(next))),
             None => More::No,
         })
     }
 
     #[inline(never)]
-    fn list_pid_dir(
+    fn list_folder(
         &self,
         at: &mut At<'_, Drain>,
         key: Key,
         after: Mark,
         to: &mut Portion,
     ) -> Result<More, FileEnd> {
-        let dir_owner = owner_bytes(Mode(0o040_555));
-        let file_owner = owner_bytes(Mode(0o100_444));
-        let pid = Self::pid_of(key)?;
-        if !self.family.proc_check_process(at, pid, key.birth) {
-            return Err(FileEnd::Gone);
-        }
-        if after.0 == 0 {
-            let stat_name = must(Name::new(b"stat").ok(), "stat is valid");
-            let _ = to.push(
-                stat_name,
-                file_nr(Key {
-                    row: ROW_STAT,
-                    ..key
-                }),
-                Kind::File,
-                file_owner,
-                Mark(1),
-            );
-        }
-        if after.0 <= 1 {
-            let task_name = must(Name::new(b"task").ok(), "task is valid");
-            let _ = to.push(
-                task_name,
-                file_nr(Key {
-                    row: ROW_TASK,
-                    ..key
-                }),
-                Kind::Folder,
-                dir_owner,
-                Mark(2),
-            );
-        }
-        Ok(More::No)
+        let _ = self.check_alive(at, key)?;
+        Ok(Self::list_static(key, after.0, to))
     }
 
     #[inline(never)]
@@ -276,58 +299,35 @@ impl<S: Sys> Proc<S> {
     ) -> Result<More, FileEnd> {
         let dir_owner = owner_bytes(Mode(0o040_555));
         let pid = Self::pid_of(key)?;
-        let Some(batch) = self.family.proc_list_tasks(at, pid, key.birth, after.0) else {
+        let tid = Self::tid_of(key)?;
+        let Some(batch) = self
+            .family
+            .proc_list_tasks(at, pid, tid, key.birth, after.0)
+        else {
             return Err(FileEnd::Gone);
         };
         let mut tmp = [0u8; 16];
-        for &tid in batch.items.get(..batch.len).unwrap_or(&[]) {
-            let s = format_u32(tid, &mut tmp);
+        for &entry_tid in batch.items.get(..batch.len).unwrap_or(&[]) {
+            let s = format_u32(entry_tid, &mut tmp);
             let name = must(Name::new(s).ok(), "tid is a valid name");
             let k = Key {
                 row: ROW_TID,
                 of: key.of,
-                inside: tid,
+                inside: entry_tid,
                 birth: key.birth,
             };
-            let next = u64::from(tid).saturating_add(1);
+            let next = u64::from(entry_tid).saturating_add(1);
             if !to.push(name, file_nr(k), Kind::Folder, dir_owner, Mark(next)) {
-                return Ok(More::Yes(Mark(u64::from(tid))));
+                if wrong!(TaskListLosesTail) {
+                    break;
+                }
+                return Ok(More::Yes(Mark(u64::from(entry_tid))));
             }
         }
         Ok(match batch.next_mark {
             Some(next) => More::Yes(Mark(next)),
             None => More::No,
         })
-    }
-
-    #[inline(never)]
-    fn list_tid_dir(
-        &self,
-        at: &mut At<'_, Drain>,
-        key: Key,
-        after: Mark,
-        to: &mut Portion,
-    ) -> Result<More, FileEnd> {
-        let file_owner = owner_bytes(Mode(0o100_444));
-        let pid = Self::pid_of(key)?;
-        let tid = Self::tid_of(key)?;
-        if !self.family.proc_check_thread(at, pid, tid, key.birth) {
-            return Err(FileEnd::Gone);
-        }
-        if after.0 == 0 {
-            let stat_name = must(Name::new(b"stat").ok(), "stat is valid");
-            let _ = to.push(
-                stat_name,
-                file_nr(Key {
-                    row: ROW_TID_STAT,
-                    ..key
-                }),
-                Kind::File,
-                file_owner,
-                Mark(1),
-            );
-        }
-        Ok(More::No)
     }
 }
 
@@ -354,6 +354,14 @@ impl<S: Sys> MadeUp<S> for Proc<S> {
         })
     }
 
+    fn alive(&self, at: &mut At<'_, Drain>, by: &Asker<'_, S>, key: Key) -> Result<(), FileEnd> {
+        let _row = self.may_look(by, key)?;
+        if key.row == ROW_ROOT || key.row == ROW_SELF {
+            return Ok(());
+        }
+        self.check_alive(at, key).map(|_| ())
+    }
+
     fn above(
         &self,
         at: &mut At<'_, Drain>,
@@ -361,50 +369,35 @@ impl<S: Sys> MadeUp<S> for Proc<S> {
         key: Key,
         name: &mut NameBuf,
     ) -> Result<Option<Key>, FileEnd> {
-        let _row = self.may_look(by, key)?;
-        match key.row {
-            ROW_ROOT => Ok(None),
-            ROW_PID => {
-                let pid = Self::pid_of(key)?;
-                if !self.family.proc_check_process(at, pid, key.birth) {
-                    return Err(FileEnd::Gone);
-                }
-                let shown = if key.inside != 0 { key.inside } else { key.of };
-                let mut tmp = [0u8; 16];
-                let s = format_u32(shown, &mut tmp);
-                let _ = name.set(s);
-                Ok(Some(Key::row(ROW_ROOT)))
-            }
-            ROW_TASK => {
-                let pid = Self::pid_of(key)?;
-                if !self.family.proc_check_process(at, pid, key.birth) {
-                    return Err(FileEnd::Gone);
-                }
-                let _ = name.set(b"task");
-                Ok(Some(Key {
-                    row: ROW_PID,
-                    of: key.of,
-                    inside: key.of,
-                    birth: key.birth,
-                }))
-            }
-            ROW_TID => {
-                let pid = Self::pid_of(key)?;
-                let tid = Self::tid_of(key)?;
-                if !self.family.proc_check_thread(at, pid, tid, key.birth) {
-                    return Err(FileEnd::Gone);
-                }
-                let mut tmp = [0u8; 16];
-                let s = format_u32(tid.get(), &mut tmp);
-                let _ = name.set(s);
-                Ok(Some(Key {
-                    row: ROW_TASK,
-                    of: key.of,
-                    inside: 0,
-                    birth: key.birth,
-                }))
-            }
-            _ => Err(FileEnd::OtherKind),
+        let row = self.may_look(by, key)?;
+        if kind_of(&row.is) != Kind::Folder {
+            return Err(FileEnd::OtherKind);
+        }
+        let Some(parent_row) = row.above else {
+            return Ok(None);
+        };
+        let owner_birth = self.check_alive(at, key)?;
+        let row_name = row.name.to_bytes();
+        if !row_name.is_empty() {
+            let _ = name.set(row_name);
+            return Ok(Some(Key {
+                row: parent_row,
+                ..key
+            }));
+        }
+        let shown = if key.inside != 0 { key.inside } else { key.of };
+        let mut tmp = [0u8; 16];
+        let s = format_u32(shown, &mut tmp);
+        let _ = name.set(s);
+        if parent_row == ROW_ROOT {
+            Ok(Some(Key::row(ROW_ROOT)))
+        } else {
+            Ok(Some(Key {
+                row: parent_row,
+                of: key.of,
+                inside: key.of,
+                birth: Some(owner_birth),
+            }))
         }
     }
 
@@ -416,15 +409,27 @@ impl<S: Sys> MadeUp<S> for Proc<S> {
         name: Name<'_>,
     ) -> Result<Option<Key>, FileEnd> {
         let row = self.may_look(by, key)?;
+        if kind_of(&row.is) != Kind::Folder {
+            return Err(FileEnd::OtherKind);
+        }
+        if key.row != ROW_ROOT && self.check_alive(at, key).is_err() {
+            // On Linux (`proc_walk`), looking up a child inside a gone `task/<tid>` directory
+            // returns ENOENT (unlike `/proc/<tid>`, which returns ESRCH).
+            return if key.row == ROW_TID {
+                Ok(None)
+            } else {
+                Err(FileEnd::Gone)
+            };
+        }
         let bytes = name.bytes();
+        if let Some(child_row) = static_child::<S>(key.row, bytes) {
+            return Ok(Some(Key {
+                row: child_row,
+                ..key
+            }));
+        }
         match row.is {
             Is::Processes => {
-                if rows::<S>()
-                    .get(ROW_SELF.get() as usize)
-                    .is_some_and(|r| bytes == r.name.to_bytes())
-                {
-                    return Ok(Some(Key::row(ROW_SELF)));
-                }
                 let Some(nr) = parse_pid(bytes) else {
                     return Ok(None);
                 };
@@ -438,65 +443,24 @@ impl<S: Sys> MadeUp<S> for Proc<S> {
                     birth: Some(target.birth),
                 }))
             }
-            Is::Folder if key.row == ROW_PID => {
-                let pid = Self::pid_of(key)?;
-                if !self.family.proc_check_process(at, pid, key.birth) {
-                    return Err(FileEnd::Gone);
-                }
-                if bytes == b"stat" {
-                    return Ok(Some(Key {
-                        row: ROW_STAT,
-                        of: key.of,
-                        inside: key.inside,
-                        birth: key.birth,
-                    }));
-                }
-                if bytes == b"task" {
-                    return Ok(Some(Key {
-                        row: ROW_TASK,
-                        of: key.of,
-                        inside: 0,
-                        birth: key.birth,
-                    }));
-                }
-                Ok(None)
-            }
             Is::Threads => {
                 let pid = Self::pid_of(key)?;
-                if !self.family.proc_check_process(at, pid, key.birth) {
-                    return Err(FileEnd::Gone);
-                }
                 let Some(nr) = parse_pid(bytes) else {
                     return Ok(None);
                 };
                 let tid = Tid::first_of(nr);
-                if !self.family.proc_check_thread(at, pid, tid, key.birth) {
+                let Some(tid_birth) = self.family.proc_find_task(at, pid, tid) else {
                     return Ok(None);
-                }
+                };
                 Ok(Some(Key {
                     row: ROW_TID,
                     of: key.of,
                     inside: tid.get(),
-                    birth: key.birth,
+                    birth: Some(tid_birth),
                 }))
             }
-            Is::Folder if key.row == ROW_TID => {
-                let pid = Self::pid_of(key)?;
-                let tid = Self::tid_of(key)?;
-                if !self.family.proc_check_thread(at, pid, tid, key.birth) {
-                    return Err(FileEnd::Gone);
-                }
-                if bytes == b"stat" {
-                    return Ok(Some(Key {
-                        row: ROW_TID_STAT,
-                        of: key.of,
-                        inside: key.inside,
-                        birth: key.birth,
-                    }));
-                }
-                Ok(None)
-            }
-            Is::Folder | Is::File(_) | Is::Link(_) => Err(FileEnd::OtherKind),
+            Is::Folder => Ok(None),
+            Is::File(_) | Is::Link(_) => Err(FileEnd::OtherKind),
         }
     }
 
@@ -511,10 +475,9 @@ impl<S: Sys> MadeUp<S> for Proc<S> {
         let row = self.may_look(by, key)?;
         match row.is {
             Is::Processes => self.list_processes(at, after, to),
-            Is::Folder if key.row == ROW_PID => self.list_pid_dir(at, key, after, to),
+            Is::Folder => self.list_folder(at, key, after, to),
             Is::Threads => self.list_tasks(at, key, after, to),
-            Is::Folder if key.row == ROW_TID => self.list_tid_dir(at, key, after, to),
-            Is::Folder | Is::File(_) | Is::Link(_) => Err(FileEnd::OtherKind),
+            Is::File(_) | Is::Link(_) => Err(FileEnd::OtherKind),
         }
     }
 
@@ -539,7 +502,7 @@ impl<S: Sys> MadeUp<S> for Proc<S> {
 
 /// Bare: generated symlink target bytes.
 fn write_self_link<S: Sys>(
-    _proc: &Proc<S>,
+    proc: &Proc<S>,
     at: &mut At<'_, ChangeL>,
     by: &Asker<'_, S>,
     _key: Key,
@@ -548,33 +511,21 @@ fn write_self_link<S: Sys>(
     let Some(thread) = by.who.downcast_ref::<LinuxThread<S>>() else {
         return Err(FileEnd::Gone);
     };
-    let pid = thread.process.family.member.pid().get();
+    if !thread.process.family.member.same_family(&proc.family) {
+        return Err(FileEnd::Gone);
+    }
+    let pid = if wrong!(ProcSelfAlwaysLeadsToOne) {
+        1
+    } else {
+        thread.process.family.member.pid().get()
+    };
     let mut tmp = [0u8; 16];
     let s = format_u32(pid, &mut tmp);
     push_bytes(at, to, s)
 }
 
-/// Bare: generated `/proc/<pid>/stat` bytes.
-fn write_pid_stat<S: Sys>(
-    proc: &Proc<S>,
-    at: &mut At<'_, ChangeL>,
-    _by: &Asker<'_, S>,
-    key: Key,
-    to: &mut Array<u8, S>,
-) -> Result<(), FileEnd> {
-    let pid = Proc::<S>::pid_of(key)?;
-    let tid = Proc::<S>::tid_of(key)?;
-    let Some(snap) = proc
-        .family
-        .proc_stat(&mut at.lend::<Drain>(), pid, tid, key.birth)
-    else {
-        return Err(FileEnd::Gone);
-    };
-    write_stat(at, &snap, to)
-}
-
-/// Bare: generated `/proc/<pid>/task/<tid>/stat` bytes.
-fn write_tid_stat<S: Sys>(
+/// Bare: generated `/proc/<pid>/stat` or `/proc/<pid>/task/<tid>/stat` bytes.
+fn write_stat_row<S: Sys>(
     proc: &Proc<S>,
     at: &mut At<'_, ChangeL>,
     _by: &Asker<'_, S>,

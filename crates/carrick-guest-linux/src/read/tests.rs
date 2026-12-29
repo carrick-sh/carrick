@@ -782,3 +782,111 @@ fn a_close_beside_a_read() {
         stop(host)
     })
 }
+
+/// System calls on `/proc` on the fake CPU: partial reads at a memory hole (and position
+/// advance), `read` of 0 bytes on a gone process, `chdir`/`stat`/`open`/`fchdir`/`getcwd`/
+/// `getdents64` on a gone process folder, `access(W_OK)`, `O_WRONLY`, and `O_CREAT` on `/proc`.
+#[test]
+fn proc_syscalls_on_fake_cpu() {
+    alone("read::tests::proc_syscalls_on_fake_cpu", || {
+        let mut t = Texts::default();
+        let stat = t.at("/proc/self/stat");
+        let kid = t.at("/proc/2");
+        let kidstat = t.at("/proc/2/stat");
+        let dot = t.at(".");
+        let rel = t.at("stat");
+        let new = t.at("/proc/xyz");
+        let end = DATA + 2 * PAGE as u32;
+        let buf = DATA + 2048;
+        let esrch = no(Errno::ESRCH);
+        let enoent = no(Errno::ENOENT);
+        let parent = [
+            call(SYS_OPEN, [stat, 0]),                // [2] fd 3
+            call(SYS_READ, [3, end - 10, 100]),       // [3] 10 (hole after 10 bytes)
+            call(SYS_LSEEK, [3, 0, CUR]),             // [4] 10
+            call(SYS_PREAD64, [3, end - 10, 100, 0]), // [5] 10
+            call(SYS_OPEN, [kidstat, 0]),             // [6] fd 4
+            call(SYS_OPEN, [kid, 0]),                 // [7] fd 5
+            call(SYS_CHDIR, [kid]),                   // [8] 0
+            call(SYS_WAIT4, [u32::MAX, 0, 0, 0]),     // [9] 2
+            call(SYS_READ, [4, buf, 0]),              // [10] 0 (0-byte read on gone)
+            call(SYS_CHDIR, [dot]),                   // [11] -ESRCH
+            call(SYS_STAT, [dot, buf]),               // [12] -ESRCH
+            call(SYS_OPEN, [dot, O_PATH]),            // [13] -ESRCH
+            call(SYS_OPEN, [dot, 0]),                 // [14] -ESRCH
+            call(SYS_OPEN, [rel, 0]),                 // [15] -ESRCH
+            call(SYS_FCHDIR, [5]),                    // [16] -ESRCH
+            call(SYS_GETCWD, [buf, 100]),             // [17] -ENOENT
+            call(SYS_GETDENTS64, [5, buf, 512]),      // [18] -ENOENT
+            call(SYS_READ, [4, buf, 512]),            // [19] -ESRCH
+            call(SYS_ACCESS, [stat, 2]),              // [20] 0 (W_OK on /proc)
+            call(SYS_OPEN, [stat, 1]),                // [21] fd 6 (O_WRONLY on /proc)
+            call(SYS_OPEN, [new, 0o101, 0o600]),      // [22] -ENOENT (O_CREAT on /proc)
+            call(SYS_LSEEK, [3, 0, SET]),             // [23] 0
+            call(SYS_READ, [3, buf, 512]),            // [24] > 0
+            call(SYS_WRITE, [1, buf, 100]),           // [25] 100
+        ];
+        let steps = forks(&[], &parent);
+        let program = file_with(&steps, &t.0, 2 * PAGE);
+        let program = linux_files(Features::default(), &[File::unnamed(&program)]);
+        let mut host = boot_on(1);
+        let (out, answers) = runs_in(&mut host, numbers(8), 1, &program);
+        assert_eq!(answers[2], 3, "open /proc/self/stat");
+        assert_eq!(answers[3], 10, "read before hole returns 10 bytes");
+        assert_eq!(answers[4], 10, "position advances by 10");
+        assert_eq!(answers[5], 10, "pread64 before hole returns 10 bytes");
+        assert_eq!(answers[6], 4, "open /proc/2/stat");
+        assert_eq!(answers[7], 5, "open /proc/2");
+        assert_eq!(answers[8], 0, "chdir /proc/2");
+        assert_eq!(answers[9], 2, "wait4 reaped child 2");
+        assert_eq!(answers[10], 0, "0-byte read on gone process returns 0");
+        assert_eq!(answers[11], esrch, "chdir . in gone /proc/2");
+        assert_eq!(answers[12], esrch, "stat . in gone /proc/2");
+        assert_eq!(answers[13], esrch, "open . O_PATH in gone /proc/2");
+        assert_eq!(answers[14], esrch, "open . in gone /proc/2");
+        assert_eq!(answers[15], esrch, "open stat in gone /proc/2");
+        assert_eq!(answers[16], esrch, "fchdir gone /proc/2");
+        assert_eq!(answers[17], enoent, "getcwd in gone /proc/2");
+        assert_eq!(answers[18], enoent, "getdents64 on gone /proc/2");
+        assert_eq!(answers[19], esrch, "read on gone /proc/2/stat");
+        assert_eq!(answers[20], 0, "access W_OK on /proc/self/stat");
+        assert!(answers[21] >= 0, "open O_WRONLY on /proc/self/stat");
+        assert_eq!(answers[22], enoent, "open O_CREAT on /proc/xyz");
+        assert_eq!(answers[23], 0, "lseek 0");
+        assert!(answers[24] > 0, "read stat after lseek 0");
+        assert!(
+            core::str::from_utf8(&out)
+                .unwrap_or("")
+                .starts_with("1 (it) R "),
+            "stat output: {:?}",
+            core::str::from_utf8(&out)
+        );
+        stop(host);
+    })
+}
+
+/// A child process (PID 2) reading `/proc/self` sees its own PID `"2"`, not PID 1.
+#[test]
+fn proc_child_sees_own_self() {
+    alone("read::tests::proc_child_sees_own_self", || {
+        let mut t = Texts::default();
+        let self_link = t.at("/proc/self");
+        let buf = DATA + 2048;
+        let child = [
+            call(SYS_READLINK, [self_link, buf, 32]),
+            call(SYS_WRITE, [1, buf, 1]),
+        ];
+        let parent = [call(SYS_WAIT4, [u32::MAX, 0, 0, 0])];
+        let steps = forks(&child, &parent);
+        let program = file_with(&steps, &t.0, 2 * PAGE);
+        let program = linux_files(Features::default(), &[File::unnamed(&program)]);
+        let mut host = boot_on(1);
+        let (out, _answers) = runs_in(&mut host, numbers(8), 1, &program);
+        assert_eq!(
+            out.as_slice(),
+            b"2",
+            "child pid must be seen through /proc/self"
+        );
+        stop(host);
+    })
+}

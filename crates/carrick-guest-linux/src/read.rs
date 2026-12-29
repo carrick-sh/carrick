@@ -14,7 +14,7 @@ use crate::{
     signal,
     write::{behind, split},
 };
-use carrick_files::{Attr, Mark};
+use carrick_files::Attr;
 use carrick_kernel::Cx;
 use carrick_linux_abi::{ByteCount, ControlNumber, Errno, Fd, Offset, Position, Whence};
 use carrick_mem::{Sys, Transfer, UserRange};
@@ -118,7 +118,10 @@ fn read_text<S: Sys>(
     len: usize,
     buffers: impl Iterator<Item = UserRange> + Clone,
 ) -> Result<ByteCount, Early> {
-    in_turn(cx, me, state, |state, mut turn| {
+    if len == 0 {
+        return Ok(ByteCount::capped(0));
+    }
+    let (done, end) = in_turn(cx, me, state, |state, mut turn| {
         let mut refresh = state.pos.0 == Position::START;
         if wrong!(ASeekBackShowsTheOldText) {
             refresh = false;
@@ -126,64 +129,34 @@ fn read_text<S: Sys>(
         if wrong!(ATextIsMadeAtOpen) {
             refresh = false;
         }
-        let needs_text = state.shown.bytes().is_none() || refresh;
-        if needs_text {
-            state.shown.anew(|buf| {
-                file.text(&mut turn, me, Mark(0), buf)
-                    .map(|_| ())
-                    .map_err(|why| why.into_early(Errno::EINVAL))
-            })?;
+        if state.shown.bytes().is_none() || refresh {
+            file.fill(&mut turn, me, &mut state.shown)
+                .map_err(|why| why.into_early(Errno::EINVAL))?;
         }
         let slice = state.shown.bytes().unwrap_or(&[]);
-        let copied = copy_text_slice(&mut turn, slice, state.pos.0, len, buffers)?;
-        state.pos.0 = state.pos.0.behind(copied as u64).unwrap_or(state.pos.0);
-        Ok(ByteCount::capped(copied))
-    })?
+        let (done, end) = copy_text_slice(&mut turn, slice, state.pos.0, len, buffers);
+        state.pos.0 = state.pos.0.behind(done as u64).unwrap_or(state.pos.0);
+        Ok::<_, Early>((done, end))
+    })??;
+    so_far(done, end.map_err(|why| not_copied(cx, why).into()))
 }
 
 /// Copies a slice of a generated text buffer into user memory starting at `from`.
 ///
-/// Bare: `slice` is generated text bytes, `len` is the requested byte count.
+/// Bare: `slice` is generated text bytes, `len` is the requested byte count, returning
+/// `(bytes_copied, transfer_result)`.
 fn copy_text_slice<S: Sys>(
     turn: &mut crate::folders::Turn<'_, '_, S>,
     slice: &[u8],
     from: Position,
     len: usize,
     buffers: impl Iterator<Item = UserRange>,
-) -> Result<usize, Early> {
+) -> (usize, Result<(), carrick_mem::AccessError>) {
     let start = usize::try_from(from.get()).unwrap_or(slice.len());
     let rest = slice.get(start..).unwrap_or(&[]);
     let want = rest.len().min(len);
     let to_copy = rest.get(..want).unwrap_or(&[]);
-    if to_copy.is_empty() {
-        return Ok(0);
-    }
-    let mut done = 0usize;
-    let mut left = to_copy;
-    for range in buffers {
-        if left.is_empty() {
-            break;
-        }
-        let some = left.len().min(range.len());
-        let (head, tail) = left.split_at_checked(some).unwrap_or((left, &[]));
-        match turn.put_bytes(range, head) {
-            Ok(()) => {
-                done = done.saturating_add(some);
-                left = tail;
-            }
-            Err(why) => {
-                if done > 0 {
-                    return Ok(done);
-                }
-                return Err(match why {
-                    carrick_mem::AccessError::NoMemory => Errno::ENOMEM.into(),
-                    carrick_mem::AccessError::Fault { .. } => Errno::EFAULT.into(),
-                    carrick_mem::AccessError::Killed(_) => Early::Dying,
-                });
-            }
-        }
-    }
-    Ok(done)
+    turn.put_pieces(buffers, to_copy)
 }
 
 /// Sequential read of an in-place (image) file, cutting the stretch at `attr.size`.
@@ -371,20 +344,26 @@ fn pread_text<S: Sys>(
     asked: usize,
     all: UserRange,
 ) -> Result<ByteCount, Early> {
-    in_turn(cx, me, state, |state, mut turn| {
+    if asked == 0 {
+        return Ok(ByteCount::capped(0));
+    }
+    let (done, end) = in_turn(cx, me, state, |state, mut turn| {
         let needs_text = state.shown.bytes().is_none()
             || (from == Position::START && !wrong!(ASeekBackShowsTheOldText));
         if needs_text {
-            state.shown.anew(|buf| {
-                file.text(&mut turn, me, Mark(0), buf)
-                    .map(|_| ())
-                    .map_err(|why| why.into_early(Errno::EINVAL))
-            })?;
+            file.fill(&mut turn, me, &mut state.shown)
+                .map_err(|why| why.into_early(Errno::EINVAL))?;
         }
         let slice = state.shown.bytes().unwrap_or(&[]);
-        let copied = copy_text_slice(&mut turn, slice, from, asked, iter::once(all))?;
-        Ok(ByteCount::capped(copied))
-    })?
+        Ok::<_, Early>(copy_text_slice(
+            &mut turn,
+            slice,
+            from,
+            asked,
+            iter::once(all),
+        ))
+    })??;
+    so_far(done, end.map_err(|why| not_copied(cx, why).into()))
 }
 
 /// Positional read of an in-place (image) file, cutting the stretch at `attr.size`.

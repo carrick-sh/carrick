@@ -167,16 +167,21 @@ pub(crate) struct Turn<'a, 'c, S: Sys> {
     thread: &'a Thread<S>,
 }
 impl<S: Sys> Turn<'_, '_, S> {
-    /// Copies `bytes` into `range` in the caller's address space.
+    /// Copies `bytes` into `buffers` in the caller's address space, returning `(copied, result)`.
     ///
-    /// Bare: raw bytes to copy to user memory.
-    pub(crate) fn put_bytes(
+    /// Bare: raw bytes to copy to user memory, and count of bytes copied before any fault.
+    pub(crate) fn put_pieces(
         &mut self,
-        range: carrick_mem::UserRange,
+        buffers: impl Iterator<Item = carrick_mem::UserRange>,
         bytes: &[u8],
-    ) -> Result<(), AccessError> {
-        let mut transfer = carrick_mem::Transfer::new(self.space, range);
-        transfer.put_bytes(self.at, self.me, bytes)
+    ) -> (usize, Result<(), AccessError>) {
+        if bytes.is_empty() {
+            return (0, Ok(()));
+        }
+        let mut transfer = Transfer::of_pieces(self.space, buffers, bytes.len());
+        let end = transfer.put_bytes(self.at, self.me, bytes);
+        let copied = bytes.len().saturating_sub(transfer.left());
+        (copied, end)
     }
 }
 impl<S: Sys> AtWait<S> for Turn<'_, '_, S> {

@@ -4333,32 +4333,90 @@ fn proc_stat_zombie_ppid_is_bounded() {
     })
 }
 
-/// `/proc/.../stat` reads `FamilyL` and `SignalsL` in one hold so a zombie stays visible.
+/// `/proc/.../stat` reads `FamilyL` and `SignalsL` in one hold, so an unreaped child that exits
+/// concurrently is never seen as gone (either still running or already a zombie).
 #[test]
-fn proc_stat_two_holds_sees_zombie_as_gone() {
-    alone("family::tests::proc_stat_two_holds_sees_zombie_as_gone", || {
-        first_process(|at, first| {
-            let child = has_a_child(at, first);
-            let target = first
-                .family
-                .proc_find_root(&mut at.lend(), child.pid)
-                .expect("target");
-            goes(&child, &mut at.lend(), end_of(child.pid));
-            let snap = first
-                .family
-                .proc_stat(
-                    &mut at.lend(),
-                    child.pid,
-                    Tid::first_of(child.pid),
-                    Some(target.birth),
-                )
-                .expect("zombie stat must be visible");
-            assert_eq!(snap.state, ThreadState::Zombie);
-            let _ = first
-                .children
-                .with(at, |all, _| all.take(&(), &just(child.pid)));
-            first.forgets(at, child.pid);
-        })
+fn proc_stat_never_sees_unreaped_child_as_gone() {
+    alone("family::tests::proc_stat_never_sees_unreaped_child_as_gone", || {
+        static ALL: LazyLock<Families<Fake>> = LazyLock::new(Families::new);
+        let setup = Setup {
+            cpus: 2,
+            ram: 32 << 20,
+            drain: own_errands,
+        };
+        let first_slot: Mutex<Option<Ref<Member<Fake>>>> = Mutex::new(None);
+        let child_slot: Mutex<Option<Ref<Member<Fake>>>> = Mutex::new(None);
+        let meeting = Barrier::new();
+        Fake::run(setup, |cpu, at, _| {
+            if cpu.0 == 0 {
+                let first = ALL.first(at).expect("memory");
+                Member::begins(&first, at);
+                let child = has_a_child(at, &first);
+                let target = first
+                    .family
+                    .proc_find_root(&mut at.lend(), child.pid)
+                    .expect("target");
+                *first_slot.lock().unwrap() = Some(first.clone());
+                *child_slot.lock().unwrap() = Some(child.clone());
+                come(&meeting);
+                let family_ptr = &*first.family as *const Family<Fake>;
+                let meet = || {
+                    if Fake::holds_one_in(family_ptr) {
+                        return false;
+                    }
+                    come(&meeting);
+                    come(&meeting);
+                    true
+                };
+                let snap = Fake::during_if(Place::Opens, meet, || {
+                    first.family.proc_stat(
+                        &mut at.lend(),
+                        child.pid,
+                        Tid::first_of(child.pid),
+                        Some(target.birth),
+                    )
+                });
+                come(&meeting);
+                assert!(
+                    snap.is_some(),
+                    "unreaped child must never vanish from proc_stat"
+                );
+                let zombie = first
+                    .family
+                    .proc_stat(
+                        &mut at.lend(),
+                        child.pid,
+                        Tid::first_of(child.pid),
+                        Some(target.birth),
+                    )
+                    .expect("zombie stat must remain visible");
+                assert_eq!(zombie.state, ThreadState::Zombie);
+                let _ = first
+                    .children
+                    .with(at, |all, _| all.take(&(), &just(child.pid)));
+                first.forgets(at, child.pid);
+                *first_slot.lock().unwrap() = None;
+                *child_slot.lock().unwrap() = None;
+                Member::never_ran(&first, &mut at.lend());
+                drop(child);
+                drop(first);
+                own_errands(&mut at.lend());
+            } else {
+                come(&meeting);
+                let child = child_slot.lock().unwrap().clone().unwrap();
+                come(&meeting);
+                let main = Called::new(child.pid, Nth::FIRST);
+                assert_eq!(
+                    child.thread_goes(&mut at.lend(), &main, Goes::ItAlone),
+                    Ok(())
+                );
+                while !child.sorts(&mut at.lend(), main.row()) {}
+                goes(&child, &mut at.lend(), end_of(child.pid));
+                come(&meeting);
+                drop(child);
+                come(&meeting);
+            }
+        });
     })
 }
 
@@ -4394,7 +4452,13 @@ fn proc_task_list_portions() {
             loop {
                 let batch = first
                     .family
-                    .proc_list_tasks(&mut at.lend(), parent.pid, Some(target.birth), after)
+                    .proc_list_tasks(
+                        &mut at.lend(),
+                        parent.pid,
+                        Tid::first_of(parent.pid),
+                        Some(target.birth),
+                        after,
+                    )
                     .expect("task list");
                 listed.extend_from_slice(&batch.items[..batch.len]);
                 match batch.next_mark {
@@ -4445,9 +4509,15 @@ fn proc_birth_rejects_reused_pid() {
             assert_ne!(old_birth, new_birth, "fresh process has a new birth");
 
             assert!(
-                !first
+                first
                     .family
-                    .proc_check_process(&mut at.lend(), reused_pid, Some(old_birth)),
+                    .proc_check_thread(
+                        &mut at.lend(),
+                        reused_pid,
+                        Tid::first_of(reused_pid),
+                        Some(old_birth),
+                    )
+                    .is_none(),
                 "reused pid must not match old birth"
             );
             assert!(
@@ -4465,7 +4535,13 @@ fn proc_birth_rejects_reused_pid() {
             assert!(
                 first
                     .family
-                    .proc_check_process(&mut at.lend(), reused_pid, Some(new_birth)),
+                    .proc_check_thread(
+                        &mut at.lend(),
+                        reused_pid,
+                        Tid::first_of(reused_pid),
+                        Some(new_birth),
+                    )
+                    .is_some(),
                 "fresh birth must match"
             );
 
@@ -4521,6 +4597,7 @@ fn proc_task_list_with_full_table_of_other_processes() {
                         first.family.proc_list_tasks(
                             &mut at.lend(),
                             target_proc.pid,
+                            Tid::first_of(target_proc.pid),
                             Some(target.birth),
                             after,
                         )
@@ -4560,6 +4637,350 @@ fn proc_task_list_with_full_table_of_other_processes() {
                 pids.push(target_proc.pid);
                 pids.extend(others.iter().map(|c| c.pid));
                 gets_all(at, first, &pids);
+            })
+        },
+    )
+}
+
+fn with_proc_machine(
+    test: impl Fn(&mut At<'_, Top>, &carrick_sync::Current<'_, Fake>, &Ref<Member<Fake>>) + Sync,
+) {
+    static ALL: LazyLock<Families<Fake>> = LazyLock::new(Families::new);
+    let setup = Setup {
+        cpus: 1,
+        ram: 64 << 20,
+        drain: own_errands,
+    };
+    Fake::run(setup, |_, at, me| {
+        let first = ALL.first(at).expect("memory");
+        Member::begins(&first, at);
+        test(at, me, &first);
+        Member::never_ran(&first, &mut at.lend());
+        drop(first);
+    });
+}
+
+fn enter_named_thread(
+    at: &mut At<'_, Top>,
+    p: &Member<Fake>,
+    tid: Tid,
+    name: &[u8],
+) -> Called<Fake> {
+    let nth = p.find(at, tid).expect("there").nth.expect("living");
+    p.signals.enters(at, nth, SignalSet::EMPTY, None);
+    p.signals.is_called(at, nth, ThreadName::new(name));
+    Called::new(pid(tid.get()), nth)
+}
+
+/// Thread keys carry the thread's own birth: once a sibling thread exits, `/proc/<tid>` and
+/// `/proc/<pid>/task/<tid>` report `Gone` for `find`, `list`, `above`, `alive`, and `text`,
+/// even after the same TID is reused by a new thread in the same process.
+/// Also checks `/proc/<tid>/task` preserves `<tid>` in `above` and matches `d_ino` == `st_ino`.
+#[test]
+fn proc_thread_birth_rejects_reused_tid() {
+    use crate::proc::Proc;
+    use carrick_files::{Asker, FileEnd, Key, MadeUp, Mark, Name, NameBuf, Portion, RowNr};
+    use carrick_mem::Array;
+    use std::string::ToString;
+
+    alone("family::tests::proc_thread_birth_rejects_reused_tid", || {
+        with_proc_machine(|at, me, first| {
+            let by = Asker::nobody(me);
+            let p = has_a_child(at, first);
+            let tid = has_a_thread(at, &p);
+            let one = enter_named_thread(at, &p, tid, b"old-one");
+            let proc = Proc::new(first.family());
+            let find = |at: &mut At<'_, Top>, k: Key, n: &str| {
+                MadeUp::find(&proc, &mut at.lend(), &by, k, Name::new(n.as_bytes()).unwrap())
+            };
+            let root = Key::row(RowNr::new(0));
+            let dir = find(at, root, &p.pid.get().to_string()).unwrap().unwrap();
+            let task = find(at, dir, "task").unwrap().unwrap();
+            let in_task = find(at, task, &tid.get().to_string()).unwrap().unwrap();
+            let stat = find(at, in_task, "stat").unwrap().unwrap();
+            let by_tid = find(at, root, &tid.get().to_string()).unwrap().unwrap();
+            let by_tid_task = find(at, by_tid, "task").unwrap().unwrap();
+
+            // P1.4: /proc/<tid>/task keeps <tid> in `above` and matches `d_ino == st_ino`.
+            let mut nb = NameBuf::new();
+            let above_tid_task =
+                MadeUp::above(&proc, &mut at.lend(), &by, by_tid_task, &mut nb).unwrap();
+            assert_eq!(nb.as_bytes(), b"task");
+            assert_eq!(above_tid_task, Some(by_tid));
+            let mut po = Portion::new();
+            let _ = MadeUp::list(&proc, &mut at.lend(), &by, by_tid, Mark(0), &mut po).unwrap();
+            let task_d_ino = po
+                .iter()
+                .find(|e| e.name.bytes() == b"task")
+                .expect("task entry")
+                .nr;
+            assert_eq!(
+                task_d_ino,
+                MadeUp::id(&proc, by_tid_task).nr,
+                "d_ino of /proc/<tid>/task must equal st_ino"
+            );
+
+            let mut buf = Array::new();
+            MadeUp::text(&proc, &mut at.lend(), &by, stat, Mark(0), &mut buf).unwrap();
+            assert!(
+                core::str::from_utf8(&buf).unwrap().contains("(old-one)"),
+                "before exit must see old-one"
+            );
+
+            assert_eq!(p.thread_goes(&mut at.lend(), &one, Goes::ItAlone), Ok(()));
+            while !p.sorts(&mut at.lend(), one.row()) {}
+
+            assert!(
+                matches!(
+                    MadeUp::text(&proc, &mut at.lend(), &by, stat, Mark(0), &mut Array::new()),
+                    Err(FileEnd::Gone)
+                ),
+                "gone thread stat must be Gone"
+            );
+            assert_eq!(find(at, in_task, "stat").ok(), Some(None));
+            assert!(matches!(find(at, by_tid, "stat"), Err(FileEnd::Gone)));
+            assert!(matches!(
+                MadeUp::above(&proc, &mut at.lend(), &by, by_tid, &mut nb),
+                Err(FileEnd::Gone)
+            ));
+            po.clear();
+            assert!(matches!(
+                MadeUp::list(&proc, &mut at.lend(), &by, by_tid, Mark(0), &mut po),
+                Err(FileEnd::Gone)
+            ));
+            assert!(matches!(
+                MadeUp::alive(&proc, &mut at.lend(), &by, by_tid),
+                Err(FileEnd::Gone)
+            ));
+            assert!(matches!(
+                MadeUp::alive(&proc, &mut at.lend(), &by, in_task),
+                Err(FileEnd::Gone)
+            ));
+            po.clear();
+            assert!(matches!(
+                MadeUp::list(&proc, &mut at.lend(), &by, by_tid_task, Mark(0), &mut po),
+                Err(FileEnd::Gone)
+            ));
+
+            // Reuse the same TID in the same process.
+            first.gave_out_last(at, pid(tid.get() - 1));
+            let again = has_a_thread(at, &p);
+            assert_eq!(again.get(), tid.get(), "TID was reused");
+            let two = enter_named_thread(at, &p, again, b"stranger");
+
+            assert!(
+                matches!(
+                    MadeUp::text(&proc, &mut at.lend(), &by, stat, Mark(0), &mut Array::new()),
+                    Err(FileEnd::Gone)
+                ),
+                "reused tid must not match old thread birth"
+            );
+            assert!(
+                matches!(
+                    MadeUp::alive(&proc, &mut at.lend(), &by, by_tid),
+                    Err(FileEnd::Gone)
+                ),
+                "reused tid folder must not match old thread birth"
+            );
+
+            assert_eq!(p.thread_goes(&mut at.lend(), &two, Goes::ItAlone), Ok(()));
+            while !p.sorts(&mut at.lend(), two.row()) {}
+            drop(proc);
+            goes(&p, &mut at.lend(), end_of(p.pid));
+            gets_all(at, first, &[p.pid]);
+        })
+    })
+}
+
+/// Listing `/proc` itself emits `"self"` and process PIDs only, never sibling thread TIDs.
+#[test]
+fn proc_root_lists_only_processes() {
+    use crate::proc::Proc;
+    use carrick_files::{Asker, Key, MadeUp, Mark, More, Portion, RowNr};
+    use std::string::{String, ToString};
+
+    alone("family::tests::proc_root_lists_only_processes", || {
+        with_proc_machine(|at, me, first| {
+            let by = Asker::nobody(me);
+            let p = has_a_child(at, first);
+            let t1 = has_a_thread(at, &p);
+            let t2 = has_a_thread(at, &p);
+            let c1 = enter_named_thread(at, &p, t1, b"sib1");
+            let c2 = enter_named_thread(at, &p, t2, b"sib2");
+            let proc = Proc::new(first.family());
+            let root = Key::row(RowNr::new(0));
+            let mut names: Vec<String> = Vec::new();
+            let mut mark = Mark(0);
+            let mut po = Portion::new();
+            loop {
+                po.clear();
+                let more = MadeUp::list(&proc, &mut at.lend(), &by, root, mark, &mut po).unwrap();
+                for e in po.iter() {
+                    names.push(core::str::from_utf8(e.name.bytes()).unwrap().to_string());
+                }
+                match more {
+                    More::Yes(next) => mark = next,
+                    More::No => break,
+                }
+            }
+            assert!(names.contains(&"self".to_string()));
+            assert!(names.contains(&"1".to_string()));
+            assert!(names.contains(&p.pid.get().to_string()));
+            assert!(
+                !names.contains(&t1.get().to_string()),
+                "sibling thread {} must not appear in /proc root listing: {names:?}",
+                t1.get()
+            );
+            assert!(
+                !names.contains(&t2.get().to_string()),
+                "sibling thread {} must not appear in /proc root listing: {names:?}",
+                t2.get()
+            );
+
+            for c in [c1, c2] {
+                assert_eq!(p.thread_goes(&mut at.lend(), &c, Goes::ItAlone), Ok(()));
+                while !p.sorts(&mut at.lend(), c.row()) {}
+            }
+            drop(proc);
+            goes(&p, &mut at.lend(), end_of(p.pid));
+            gets_all(at, first, &[p.pid]);
+        })
+    })
+}
+
+/// Listing `/proc/<pid>/task` checks the process's birth and rejects a reused PID.
+#[test]
+fn proc_task_list_checks_birth() {
+    use crate::proc::Proc;
+    use carrick_files::{Asker, FileEnd, Key, MadeUp, Mark, Name, Portion, RowNr};
+    use std::string::ToString;
+
+    alone("family::tests::proc_task_list_checks_birth", || {
+        with_proc_machine(|at, me, first| {
+            let by = Asker::nobody(me);
+            first.gave_out_last(at, pid(HIGHEST - 1));
+            let high = has_a_child(at, first);
+            let old = has_a_child(at, first);
+            let reused_pid = old.pid;
+            let proc = Proc::new(first.family());
+            let root = Key::row(RowNr::new(0));
+            let old_dir = MadeUp::find(
+                &proc,
+                &mut at.lend(),
+                &by,
+                root,
+                Name::new(reused_pid.get().to_string().as_bytes()).unwrap(),
+            )
+            .unwrap()
+            .unwrap();
+            let old_task = MadeUp::find(
+                &proc,
+                &mut at.lend(),
+                &by,
+                old_dir,
+                Name::new(b"task").unwrap(),
+            )
+            .unwrap()
+            .unwrap();
+
+            goes(&old, &mut at.lend(), end_of(reused_pid));
+            let _ = first
+                .children
+                .with(at, |all, _| all.take(&(), &just(reused_pid)));
+            first.forgets(at, reused_pid);
+
+            first.gave_out_last(at, pid(HIGHEST - 1));
+            let fresh = has_a_child(at, first);
+            assert_eq!(fresh.pid, reused_pid, "PID was reused");
+
+            let mut po = Portion::new();
+            assert!(
+                matches!(
+                    MadeUp::list(&proc, &mut at.lend(), &by, old_task, Mark(0), &mut po),
+                    Err(FileEnd::Gone)
+                ),
+                "reused pid task list must reject old birth"
+            );
+
+            drop(proc);
+            goes(&fresh, &mut at.lend(), end_of(fresh.pid));
+            goes(&high, &mut at.lend(), end_of(high.pid));
+            gets_all(at, first, &[high.pid, fresh.pid]);
+        })
+    })
+}
+
+/// Listing `/proc/<pid>/task` through `Portion` (capacity 12) when a process has > 16 threads
+/// keeps every thread across multiple portions without dropping the tail of a batch.
+#[test]
+fn proc_task_list_across_portions_keeps_all() {
+    use crate::proc::Proc;
+    use carrick_files::{Asker, Key, MadeUp, Mark, More, Name, Portion, RowNr};
+    use std::string::ToString;
+
+    const EXTRA: usize = 20;
+    alone(
+        "family::tests::proc_task_list_across_portions_keeps_all",
+        || {
+            with_proc_machine(|at, me, first| {
+                let by = Asker::nobody(me);
+                let p = has_a_child(at, first);
+                let mut expected = Vec::with_capacity(EXTRA + 1);
+                expected.push(p.pid.get());
+                let mut threads = Vec::with_capacity(EXTRA);
+                for _ in 0..EXTRA {
+                    let tid = has_a_thread(at, &p);
+                    threads.push(enter_named_thread(at, &p, tid, b"w"));
+                    expected.push(tid.get());
+                }
+                expected.sort_unstable();
+
+                let proc = Proc::new(first.family());
+                let root = Key::row(RowNr::new(0));
+                let dir = MadeUp::find(
+                    &proc,
+                    &mut at.lend(),
+                    &by,
+                    root,
+                    Name::new(p.pid.get().to_string().as_bytes()).unwrap(),
+                )
+                .unwrap()
+                .unwrap();
+                let task = MadeUp::find(
+                    &proc,
+                    &mut at.lend(),
+                    &by,
+                    dir,
+                    Name::new(b"task").unwrap(),
+                )
+                .unwrap()
+                .unwrap();
+
+                let mut listed = Vec::new();
+                let mut mark = Mark(0);
+                let mut po = Portion::new();
+                loop {
+                    po.clear();
+                    let more =
+                        MadeUp::list(&proc, &mut at.lend(), &by, task, mark, &mut po).unwrap();
+                    for e in po.iter() {
+                        let s = core::str::from_utf8(e.name.bytes()).unwrap();
+                        listed.push(s.parse::<u32>().unwrap());
+                    }
+                    match more {
+                        More::Yes(next) => mark = next,
+                        More::No => break,
+                    }
+                }
+                assert_eq!(listed, expected, "all threads listed through Portion");
+
+                for one in threads {
+                    assert_eq!(p.thread_goes(&mut at.lend(), &one, Goes::ItAlone), Ok(()));
+                    while !p.sorts(&mut at.lend(), one.row()) {}
+                }
+                drop(proc);
+                goes(&p, &mut at.lend(), end_of(p.pid));
+                gets_all(at, first, &[p.pid]);
             })
         },
     )

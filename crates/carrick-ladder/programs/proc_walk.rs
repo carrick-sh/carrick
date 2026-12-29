@@ -84,6 +84,14 @@ fn path_pid_task(pid: u64) -> PathBuf {
     p.push(b"/proc/");
     p
 }
+fn path_pid_task_tid(pid: u64, tid: u64) -> PathBuf {
+    let mut p = PathBuf::new();
+    p.push_num(tid);
+    p.push(b"/task/");
+    p.push_num(pid);
+    p.push(b"/proc/");
+    p
+}
 fn path_pid_task_tid_stat(pid: u64, tid: u64) -> PathBuf {
     let mut p = PathBuf::new();
     p.push(b"/stat");
@@ -642,6 +650,134 @@ fn idle_after_exec() {
     exit(0);
 }
 
+static GONE_SIB_READY_WR: AtomicU64 = AtomicU64::new(0);
+static GONE_SIB_GO_RD: AtomicU64 = AtomicU64::new(0);
+
+extern "C" fn short_sibling(_: u64) {
+    let tid = must(call(GETTID, []));
+    let wr = GONE_SIB_READY_WR.load(Ordering::Acquire);
+    must(call(WRITE, [wr, &raw const tid as u64, 8]));
+    let rd = GONE_SIB_GO_RD.load(Ordering::Acquire);
+    let mut b = 0u64;
+    let _ = call(READ, [rd, &raw mut b as u64, 8]);
+    call(EXIT_THREAD, [0]);
+}
+
+fn check_thread_gone() {
+    title(b"sibling thread folder and stat after thread exits");
+    let mut ready_fds = [0u32; 2];
+    let mut go_fds = [0u32; 2];
+    let mut done_fds = [0u32; 2];
+    must(call(PIPE2, [ready_fds.as_mut_ptr() as u64, 0]));
+    must(call(PIPE2, [go_fds.as_mut_ptr() as u64, 0]));
+    must(call(PIPE2, [done_fds.as_mut_ptr() as u64, 0]));
+
+    let child = fork();
+    if child == 0 {
+        must(call(CLOSE, [u64::from(ready_fds[0])]));
+        must(call(CLOSE, [u64::from(go_fds[1])]));
+        must(call(CLOSE, [u64::from(done_fds[1])]));
+        GONE_SIB_READY_WR.store(u64::from(ready_fds[1]), Ordering::Release);
+        GONE_SIB_GO_RD.store(u64::from(go_fds[0]), Ordering::Release);
+        let _thread = Thread::new(short_sibling, 0);
+        let mut b = 0u64;
+        let _ = call(READ, [u64::from(done_fds[0]), &raw mut b as u64, 8]);
+        exit(0);
+    }
+    must(call(CLOSE, [u64::from(ready_fds[1])]));
+    must(call(CLOSE, [u64::from(go_fds[0])]));
+    must(call(CLOSE, [u64::from(done_fds[0])]));
+
+    let mut sib_tid = 0u64;
+    let n = must(call(
+        READ,
+        [u64::from(ready_fds[0]), &raw mut sib_tid as u64, 8],
+    ));
+    if n != 8 {
+        exit(1);
+    }
+
+    // While sibling is alive, /proc/<tid>/task preserves <tid> in getcwd and ..
+    let tid_dir_path = path_pid(sib_tid);
+    let tid_task_path = path_pid_task(sib_tid);
+    let tid_stat_path = path_pid_stat(sib_tid);
+    let task_tid_dir_path = path_pid_task_tid(child, sib_tid);
+    let task_tid_stat_path = path_pid_task_tid_stat(child, sib_tid);
+
+    let mut cwd = [0u8; 128];
+    must(call(CHDIR, [tid_task_path.as_cstr().as_ptr() as u64]));
+    say(
+        b"  cwd /proc/<tid>/task ",
+        (getcwd_bytes(&mut cwd) == Ok(tid_task_path.as_bytes())).into(),
+    );
+    must(call(CHDIR, [c"..".as_ptr() as u64]));
+    say(
+        b"  cwd .. from /proc/<tid>/task ",
+        (getcwd_bytes(&mut cwd) == Ok(tid_dir_path.as_bytes())).into(),
+    );
+
+    let fd_tid_dir = must(open(tid_dir_path.as_cstr(), 0));
+    let fd_tid_stat = must(open(tid_stat_path.as_cstr(), 0));
+    let fd_task_tid_dir = must(open(task_tid_dir_path.as_cstr(), 0));
+    let fd_task_tid_stat = must(open(task_tid_stat_path.as_cstr(), 0));
+
+    // Release the sibling thread and wait until /proc/<child>/task/<tid> disappears.
+    must(call(CLOSE, [u64::from(go_fds[1])]));
+    while Stat::of(AT_FDCWD, task_tid_dir_path.as_cstr(), 0).is_ok() {
+        must(call(SCHED_YIELD, []));
+    }
+
+    let mut buf = [0u8; 512];
+    say(
+        b"  read gone /proc/<tid>/stat ",
+        call(READ, [fd_tid_stat, buf.as_mut_ptr() as u64, 512]),
+    );
+    say(
+        b"  read gone task/<tid>/stat ",
+        call(READ, [fd_task_tid_stat, buf.as_mut_ptr() as u64, 512]),
+    );
+    say(
+        b"  openat stat in /proc/<tid> ",
+        call(OPENAT, [fd_tid_dir, c"stat".as_ptr() as u64, 0, 0]),
+    );
+    say(
+        b"  openat stat in task/<tid> ",
+        call(OPENAT, [fd_task_tid_dir, c"stat".as_ptr() as u64, 0, 0]),
+    );
+    say(
+        b"  getdents64 gone /proc/<tid> ",
+        call(GETDENTS64, [fd_tid_dir, buf.as_mut_ptr() as u64, 512]),
+    );
+    say(
+        b"  getcwd gone /proc/<tid> ",
+        call(GETCWD, [cwd.as_mut_ptr() as u64, cwd.len() as u64]),
+    );
+    say(
+        b"  chdir . gone /proc/<tid> ",
+        call(CHDIR, [c".".as_ptr() as u64]),
+    );
+    say(
+        b"  stat . gone /proc/<tid> ",
+        match Stat::of(AT_FDCWD, c".", 0) {
+            Ok(_) => 0,
+            Err(e) => e,
+        },
+    );
+    say(
+        b"  open . O_PATH gone /proc/<tid> ",
+        call(OPENAT, [AT_FDCWD, c".".as_ptr() as u64, O_PATH, 0]),
+    );
+
+    must(call(CHDIR, [c"/".as_ptr() as u64]));
+    must(call(CLOSE, [fd_tid_dir]));
+    must(call(CLOSE, [fd_tid_stat]));
+    must(call(CLOSE, [fd_task_tid_dir]));
+    must(call(CLOSE, [fd_task_tid_stat]));
+    must(call(CLOSE, [u64::from(ready_fds[0])]));
+    must(call(CLOSE, [u64::from(done_fds[1])]));
+    ended(child, 0);
+}
+
 fn main(start: Start) {
     match start.part {
         b"" => {
@@ -651,6 +787,7 @@ fn main(start: Start) {
             check_metadata_and_ops();
             check_gone_cwd();
             check_leader_gone_task();
+            check_thread_gone();
         }
         b"idle" => idle_after_exec(),
         _ => no_such_part(),
