@@ -885,13 +885,15 @@ fn a_map_keeps_its_order() {
             }
         }
     }
-    fn agree(map: &Map<usize, usize, Fake>, there: &BTreeSet<usize>) {
+    fn agree(map: &mut Map<usize, usize, Fake>, there: &BTreeSet<usize>) {
         for key in 0..KEYS {
             let below = there.range(..=key).next_back().map(|k| (*k, k * 3));
             let above = there.range(key..).next().map(|k| (*k, k * 3));
             let near = [map.up_to(&key), map.starting_at(&key)].map(|e| e.map(|(k, v)| (*k, *v)));
             let value = there.contains(&key).then_some(key * 3);
-            let right = near == [below, above] && map.get(&key).copied() == value;
+            let to_change = map.starting_at_mut(&key).map(|(k, v)| (*k, *v));
+            let right =
+                near == [below, above] && to_change == above && map.get(&key).copied() == value;
             assert!(right, "a map isn't what it should be");
         }
     }
@@ -904,13 +906,13 @@ fn a_map_keeps_its_order() {
                     let room = Vacant::new(&mut cx.at).expect("room");
                     assert_eq!(map.insert(room, key, key * 3), None);
                     there.insert(key);
-                    agree(&map, &there);
+                    agree(&mut map, &there);
                 }
                 // They go in the order that came just before this one, so each is tried here too.
                 for key in mem::replace(&mut last, order.to_vec()) {
                     assert_eq!(map.remove(&key), Some(key * 3));
                     there.remove(&key);
-                    agree(&map, &there);
+                    agree(&mut map, &there);
                 }
                 drop(map);
                 cx.drain();

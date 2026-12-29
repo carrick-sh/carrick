@@ -542,6 +542,23 @@ fn the_last_of_a_thousand_threads_is_found() {
         });
     })
 }
+/// Whoever has a signal ignored clears 64 threads in one hold, and that is the longest that a signal has. Each look goes down the tree of threads
+/// once: that is 10 steps at most with 1,000 of them.
+#[test]
+fn the_longest_hold_fits_a_thousand_threads() {
+    const THREADS: u64 = 1_000;
+    const DEEPEST: u64 = 10;
+    alone("signal::state::tests::the_longest_hold_fits_a_thousand_threads", || {
+        Fake::run(SETUP, |_, at, _| {
+            let usr2 = Signal::SIGUSR2;
+            let it = with_threads(at, THREADS, usr2.into());
+            let (_, steps) = Fake::longest_hold(|| it.wants(at, usr2, ignores()));
+            drop(it);
+            own_errands(&mut at.lend());
+            assert!(steps <= PORTION as u64 * DEEPEST, "a look goes down once: {steps} steps")
+        });
+    })
+}
 /// SIG_IGN is still clearing the threads behind the 64th, and another thread sets a handler and sends one.
 #[test]
 fn a_signal_after_a_later_handler_stays() {

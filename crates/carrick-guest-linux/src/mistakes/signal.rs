@@ -159,6 +159,9 @@ carrick_wire::mistakes! {
     AThreadKeepsItsOldNumber => [
         "carrick-guest-linux family::tests::only_another_thread_gets_the_name" says "the number that the thread itself knows",
         "carrick-guest-linux names::ships::a_name_beside_a_fork_elsewhere" says "a thread leaves, and its number is somebody else's"];
+    /// Whoever takes a signal back looks for the next thread, and then goes down the tree once more to change it. With many threads and full
+    /// rows such a hold would be too long.
+    ALookGoesDownTwice => ["carrick-guest-linux signal::state::tests::the_longest_hold_fits_a_thousand_threads" says "a look goes down once"];
     /// A walk also goes to threads that came after it had begun. If they come fast enough, it never ends.
     AWalkFollowsNewThreads => [
         "carrick-guest-linux signal::state::tests::new_threads_hold_no_walk_up" says "still goes after threads that came later"];

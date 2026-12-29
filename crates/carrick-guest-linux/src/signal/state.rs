@@ -120,11 +120,14 @@ struct Ahead {
     last: Nth,
 }
 impl Ahead {
+    /// Whether this one was there as the walk began.
+    fn has(self, nth: Nth) -> bool {
+        nth <= self.last || wrong!(AWalkFollowsNewThreads)
+    }
     /// Those behind this one. `None` if there can't be any.
     fn behind(self, nth: Nth) -> Option<Ahead> {
         let next = nth.after()?;
-        let is_one = next <= self.last || wrong!(AWalkFollowsNewThreads);
-        is_one.then_some(Ahead { next, ..self })
+        self.has(next).then_some(Ahead { next, ..self })
     }
 }
 /// What a [`Walk`] does now, and with whom.
@@ -993,8 +996,7 @@ impl<S: Sys> Signals<S> {
     /// The first of those, if there is one.
     fn first_of(&self, ahead: Ahead) -> Option<(Nth, &OfOne<S>)> {
         let (&nth, one) = self.each.starting_at(&ahead.next)?;
-        let is_one = nth <= ahead.last || wrong!(AWalkFollowsNewThreads);
-        is_one.then_some((nth, one))
+        ahead.has(nth).then_some((nth, one))
     }
     /// Whoever leaves holds everything back. Of those behind `nth`, this is the last one, or it's `nth` itself. Only a planted mistake asks.
     fn last_that_leaves(&self, nth: Nth) -> Nth {
@@ -1009,8 +1011,13 @@ impl<S: Sys> Signals<S> {
     }
     /// Takes these from the first of those, and says who comes behind it. `None` if there is nobody any more.
     fn clears_one(&mut self, ahead: Ahead, gone: SignalSet) -> Option<Ahead> {
-        let (nth, _) = self.first_of(ahead)?;
-        let one = must(self.each.get_mut(&nth), "it was just there");
+        if wrong!(ALookGoesDownTwice) {
+            self.first_of(ahead)?;
+        }
+        let (&nth, one) = self.each.starting_at_mut(&ahead.next)?;
+        if !ahead.has(nth) {
+            return None;
+        }
         one.for_thread = one.for_thread.without(gone);
         ahead.behind(nth)
     }
