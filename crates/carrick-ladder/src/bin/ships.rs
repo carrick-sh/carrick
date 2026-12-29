@@ -2,7 +2,7 @@
 //! which can't pass there and why. It then tries each of those too, or an old reason would stay for ever.
 use carrick_bare::KERNEL;
 use carrick_ladder::{
-    ships::{NEEDS_CHECKS, NeedsChecks, Part, programs},
+    ships::{NEEDS_CHECKS, NeedsChecks, Part, plan},
     sources::{Program, only_with, tests_in},
 };
 use std::{
@@ -38,14 +38,8 @@ fn main() -> ExitCode {
         let said = end.unwrap_or_else(|why| format!("RED: {why}"));
         lines.push(format!("{name}: {said}, {:.1?}", since.elapsed()));
     };
-    for (idx, (package, of)) in programs(&root)
-        .expect("our own files")
-        .into_iter()
-        .enumerate()
-    {
-        if part.is_some_and(|p| !p.takes(idx)) {
-            continue;
-        }
+    let plan = plan(&root, part).expect("our own files");
+    for (package, of) in plan.programs {
         let (which, name) = match of {
             Program::Tests(name) => (format!("--test={name}"), name),
             Program::Library | Program::Binary => ("--lib".to_owned(), "itself".to_owned()),
@@ -67,10 +61,7 @@ fn main() -> ExitCode {
         };
         note(&format!("{package} {name}"), since, end)
     }
-    for (idx, needs) in NEEDS_CHECKS.iter().enumerate() {
-        if part.is_some_and(|p| !p.takes(idx)) {
-            continue;
-        }
+    for needs in plan.needs_checks {
         let NeedsChecks { test, why, .. } = needs;
         let (package, path) = test.split_once(' ').expect("`package test::path`");
         let which = only_with(&tests, test);

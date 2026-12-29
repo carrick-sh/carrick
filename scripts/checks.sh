@@ -4,10 +4,11 @@
 #   checks.sh parts     the names of all parts, as CI wants them
 #   checks.sh PART      the tests of that part
 # Three of them have the ladder's files of tests with these names, and `ladder` has whatever else the ladder has. `kernel` and `guests`
-# have crates, and `others` has whatever crate is in no other part, and the examples in the documentation of all crates. `models` has
-# the kernel's models with the locks as the kernel has them, by their names, and `turns` those of the scheduler that aren't there.
-# `kernel` leaves out exactly these two. How long the models take differs a lot from one of GitHub's machines to the next: `turns` and
-# `kernel` as one part took 11 minutes, and on another machine over 15 with the same code.
+# have crates, and `others` has whatever crate is in no other part, and the examples in the documentation of all crates. `pages` has
+# the kernel's memory, pieces and pockets models, `turns` has the sleeps and scheduler-turn models, and `models` has the models with
+# the locks as the kernel has them, by their names. `kernel` leaves out all six of these words. How long the models take differs a lot
+# from one of GitHub's machines to the next: `turns` and `kernel` as one part took 11 minutes, and on another machine over 15 with the
+# same code.
 # So whatever cargo knows is in one of them, also a new crate or a new file of tests, and a new part needs no change of the workflow. If
 # cargo doesn't know a file of tests, `no_file_of_tests_is_lost` says so. The job `sync` has the crate that is left out here. If `limits`
 # says that a part comes close to its limit, move something from it, or add one.
@@ -48,13 +49,13 @@ part_of() {
     case " $programs " in *" $1 "*) echo programs; return ;; esac
     echo ladder
 }
-# Checks that each part of the kernel's tests has at least one: those with the first word, and of the rest those with the second one.
+# Checks that each part of the kernel's tests has at least one: each of the six split words in order, and the rest.
 has_tests() {
     what=$1
     shift
     listed=$(cargo test --locked -p "$kernel" --all-targets -- --list "$@") || { red=1; return; }
     echo "$listed" | grep -q ': test$' || {
-        echo "checks.sh splits $kernel by \"$models\" and \"$turns\", and $what" >&2
+        echo "checks.sh splits $kernel by \"$pages1\", \"$pages2\", \"$pages3\", \"$sleeps\", \"$turns\", \"$models\", and $what" >&2
         exit 1
     }
 }

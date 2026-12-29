@@ -38,9 +38,53 @@ impl Part {
     }
 }
 
+/// What one `ships` invocation runs: its filtered test programs and `NEEDS_CHECKS` entries.
+#[derive(Debug)]
+pub struct Plan {
+    pub programs: Vec<(String, Program)>,
+    pub needs_checks: Vec<&'static NeedsChecks>,
+}
+
+/// Builds the exact list of programs and `NEEDS_CHECKS` entries that `ships` runs for `part`
+/// (`None` runs everything). `bin/ships.rs` executes this list without filtering of its own.
+///
+/// # Errors
+/// If a file below `root` can't be read.
+pub fn plan(root: &Path, part: Option<Part>) -> io::Result<Plan> {
+    let programs = programs(root)?
+        .into_iter()
+        .enumerate()
+        .filter(|&(idx, _)| part.is_none_or(|p| p.takes(idx)))
+        .map(|(_, item)| item)
+        .collect();
+    let needs_checks = NEEDS_CHECKS
+        .iter()
+        .enumerate()
+        .filter(|&(idx, _)| part.is_none_or(|p| p.takes(idx)))
+        .map(|(_, item)| item)
+        .collect();
+    Ok(Plan {
+        programs,
+        needs_checks,
+    })
+}
+
 /// Checks that a workflow's `ships` job runs every program and every `NEEDS_CHECKS` entry,
-/// either whole (`--bin ships`) or split across a complete `1/N..=N/N` matrix.
+/// either whole (`--bin ships`) or split across a complete `1/N..=N/N` matrix, without
+/// `exclude:` or `continue-on-error:`.
 pub fn check_ships_job(job: &str) -> Result<(), String> {
+    for line in job.lines().map(str::trim) {
+        if line.starts_with('#') {
+            continue;
+        }
+        let clean = line.trim_start_matches("- ");
+        if clean.starts_with("continue-on-error:") {
+            return Err(format!("`ships` job has `{line}`"));
+        }
+        if clean.starts_with("exclude:") {
+            return Err(format!("`ships` matrix has `{line}`"));
+        }
+    }
     if job.contains("\n      - run: cargo run --locked -p carrick-ladder --bin ships\n") {
         return Ok(());
     }
@@ -381,7 +425,9 @@ mod tests {
         }
     }
 
-    /// No mistake: checks `Part::parse` and `Part::takes` directly on valid and invalid inputs.
+    /// No mistake: checks `Part::parse` and `ships::plan` directly on valid and invalid inputs,
+    /// ensuring the two halves partition both `programs` and `NEEDS_CHECKS` with no drops or
+    /// duplicates (#5540 P1).
     #[test]
     fn part_parse_and_partition_cover_everything() {
         let p1 = Part::parse("1/2").expect("1/2");
@@ -389,28 +435,47 @@ mod tests {
         for bad in ["", "1", "0/2", "3/2", "1/0", "a/2", "1/b"] {
             assert!(Part::parse(bad).is_err(), "`{bad}` must be refused");
         }
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let all = programs(&root).expect("our own files");
-        let n1 = (0..all.len()).filter(|&i| p1.takes(i)).count();
-        let n2 = (0..all.len()).filter(|&i| p2.takes(i)).count();
+        let root = root();
+        let whole = plan(&root, None).expect("whole plan");
+        let first = plan(&root, Some(p1)).expect("part 1/2 plan");
+        let second = plan(&root, Some(p2)).expect("part 2/2 plan");
+
         assert_eq!(
-            n1 + n2,
-            all.len(),
+            first.programs.len() + second.programs.len(),
+            whole.programs.len(),
             "programs split loses or duplicates items"
         );
-        assert!((0..all.len()).all(|i| p1.takes(i) ^ p2.takes(i)));
+        for item in &whole.programs {
+            let in1 = first.programs.contains(item);
+            let in2 = second.programs.contains(item);
+            assert!(
+                in1 ^ in2,
+                "program {item:?} must be in exactly one half (in1={in1}, in2={in2})"
+            );
+        }
 
-        let c1 = (0..NEEDS_CHECKS.len()).filter(|&i| p1.takes(i)).count();
-        let c2 = (0..NEEDS_CHECKS.len()).filter(|&i| p2.takes(i)).count();
         assert_eq!(
-            c1 + c2,
-            NEEDS_CHECKS.len(),
+            first.needs_checks.len() + second.needs_checks.len(),
+            whole.needs_checks.len(),
             "NEEDS_CHECKS split loses or duplicates items"
         );
-        assert!((0..NEEDS_CHECKS.len()).all(|i| p1.takes(i) ^ p2.takes(i)));
+        assert!(
+            !first.needs_checks.is_empty() && !second.needs_checks.is_empty(),
+            "both halves must carry NEEDS_CHECKS entries"
+        );
+        for item in &whole.needs_checks {
+            let in1 = first.needs_checks.iter().any(|it| it.test == item.test);
+            let in2 = second.needs_checks.iter().any(|it| it.test == item.test);
+            assert!(
+                in1 ^ in2,
+                "NEEDS_CHECKS {} must be in exactly one half (in1={in1}, in2={in2})",
+                item.test
+            );
+        }
     }
 
-    /// No mistake: tests `check_ships_job` directly on valid and broken workflow snippets.
+    /// No mistake: tests `check_ships_job` directly on valid and broken workflow snippets,
+    /// including missing part, bad condition, matrix `exclude:`, and `continue-on-error:` (#5540 P1).
     #[test]
     fn check_ships_job_catches_missing_part_or_bad_condition() {
         let good = "\n    strategy:\n      matrix:\n        part: ['1/2', '2/2']\n    steps:\n      - run: cargo run --locked -p carrick-ladder --bin ships -- ${{ matrix.part }}\n      - if: matrix.part == '2/2'\n        run: echo ok\n";
@@ -419,6 +484,27 @@ mod tests {
         assert!(check_ships_job(&missing).is_err());
         let bad_cond = good.replace("matrix.part == '2/2'", "matrix.part == '3/2'");
         assert!(check_ships_job(&bad_cond).is_err());
+        let excluded = good.replace(
+            "part: ['1/2', '2/2']",
+            "part: ['1/2', '2/2']\n        exclude:\n          - part: '2/2'",
+        );
+        assert!(
+            check_ships_job(&excluded).is_err(),
+            "matrix exclude must be refused"
+        );
+        let job_coe = format!("\n    continue-on-error: true{good}");
+        assert!(
+            check_ships_job(&job_coe).is_err(),
+            "job-level continue-on-error must be refused"
+        );
+        let step_coe = good.replace(
+            "run: echo ok",
+            "continue-on-error: true\n        run: echo ok",
+        );
+        assert!(
+            check_ships_job(&step_coe).is_err(),
+            "step-level continue-on-error must be refused"
+        );
     }
 
     #[test]
