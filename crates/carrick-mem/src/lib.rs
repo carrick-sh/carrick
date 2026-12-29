@@ -15,6 +15,7 @@ mod list;
 mod live;
 #[cfg(carrick_planted)]
 pub mod mistakes;
+mod most;
 mod object;
 mod owners;
 mod ref_;
@@ -22,6 +23,7 @@ mod soon;
 mod space;
 mod stacks;
 mod tables;
+mod tally;
 mod transfer;
 
 pub use collections::*;
@@ -33,6 +35,7 @@ pub use ref_::*;
 pub use space::*;
 pub use stacks::*;
 pub use tables::*;
+pub use tally::*;
 pub use transfer::*;
 
 use carrick_arch::{Arch, Pages};
@@ -64,8 +67,8 @@ pub trait Sys: Platform {
     /// CPU has let go of, and not after the wait. It says nothing of a kill: whoever goes on looks for one.
     fn pauses(at: &mut At<'_, ChangeL>);
     /// Lends `f` the running thread, which may have to wait until memory comes back. `None` if none runs on this CPU, as while
-    /// the machine boots, and then nobody waits. With it comes its [`Note`], if its program ends unless there is memory.
-    fn with_me<R>(_: impl FnOnce(&Current<'_, Self>, Option<&Note<Self>>) -> R) -> Option<R> {
+    /// the machine boots, and then nobody waits.
+    fn with_me<R>(_: impl FnOnce(&Current<'_, Self>) -> R) -> Option<R> {
         None
     }
     /// What the running thread is about from now on, for tests that try each place of that:

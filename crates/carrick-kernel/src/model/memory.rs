@@ -4,17 +4,17 @@
 //! And a fork beside another thread's touch (#4821): a page that maybe nobody has used never has two owners. `space/unused.rs` has that rule.
 use super::{
     machine::{
-        beside, enable_pockets, faults, has_a_fault, have_pages, idle_until_wake, join_all,
-        nothing_is_left, on_before_claim, on_before_pocket_fill, on_claim, on_count, on_pause,
-        reach, register_wake, runs, start_with, take_wake, wait_for, wake_cpu,
+        beside, enable_pockets, have_pages, idle_until_wake, join_all, nothing_is_left,
+        on_before_claim, on_before_pocket_fill, on_claim, on_count, on_pause, reach, register_wake,
+        runs, start_with, take_wake, wait_for, wake_cpu,
     },
     platform::{Loom, World, top, whole},
 };
 use crate::drain_here;
 use carrick_arch::{Access, CpuId, PAGE, Pages, Rights, UserVa, VaRange};
 use carrick_mem::{
-    Allowed, Buffer, Bytes, Counted, Goes, Leaves, MapError, Mapped, Mark, NewMapping, Note,
-    PocketCpus, Ref, Space, Sys, Transfer, UserRange,
+    Allowed, Buffer, Bytes, Counted, Goes, Leaves, MapError, Mapped, Mark, NewMapping, PocketCpus,
+    Ref, Space, Sys, Transfer, UserRange,
 };
 use carrick_wire::{Count, Racy};
 use loom::sync::atomic::{AtomicBool, AtomicU32, Ordering::AcqRel};
@@ -66,17 +66,11 @@ scenarios! {
     a_refill_beside_a_look = pocket_refill_beside_look::<SHIPS>, Some(2), Some(2);
     own_pocket_is_emptied_before_wait = own_pocket_emptied_before_wait::<SHIPS>, None, None;
     a_long_run_asks_pockets = pocket_long_run::<SHIPS>, Some(2), Some(2);
-    a_program_ends_with_pockets = pocket_program_ends::<SHIPS>, Some(2), Some(2);
+    a_refusal_beside_pockets = pocket_program_ends::<SHIPS>, Some(2), Some(2);
 }
 pub(super) type Frame<const SHIPS: bool> = Counted<Loom<SHIPS>>;
-/// For a page that this CPU's program touches, if it does.
 pub(super) fn take<const SHIPS: bool>() -> Option<Frame<SHIPS>> {
-    let frames = &Loom::<SHIPS>::memory().frames;
-    if has_a_fault() {
-        frames.take_needed(&mut top()).ok()
-    } else {
-        frames.take(&mut top()).ok()
-    }
+    Loom::<SHIPS>::memory().frames.take(&mut top()).ok()
 }
 /// So many CPUs with a thread each. `n` frames are free, and somebody has all others. This CPU is the first.
 pub(super) fn with_free<const SHIPS: bool>(n: usize) -> (&'static World<SHIPS>, Vec<Frame<SHIPS>>) {
@@ -175,8 +169,8 @@ struct Has<const SHIPS: bool> {
 }
 impl<const SHIPS: bool> Has<SHIPS> {
     /// A program lets go of the space, and closes.
-    fn lets_go(&self, note: Option<&Note<Loom<SHIPS>>>) {
-        self.space.lets_go(&mut top(), note);
+    fn lets_go(&self) {
+        self.space.lets_go(&mut top());
         self.space.owners().closes(&mut top())
     }
     fn goes(self) {
@@ -184,8 +178,8 @@ impl<const SHIPS: bool> Has<SHIPS> {
         drop(self.space)
     }
 }
-/// Two programs are in one space, both have to go, and nobody has a free frame. This CPU's program is refused a page.
-fn refused<const SHIPS: bool>() -> (Vec<Frame<SHIPS>>, Has<SHIPS>, &'static Note<Loom<SHIPS>>) {
+/// Two programs have one memory, which ends as a whole, and nobody has a free frame.
+fn ends_as_a_whole<const SHIPS: bool>() -> (Vec<Frame<SHIPS>>, Has<SHIPS>) {
     let (_, mut all) = with_free::<SHIPS>(2);
     let space = Space::<Loom<SHIPS>>::new(&mut top());
     let space = space.expect("one for its root, and one to cut");
@@ -194,51 +188,39 @@ fn refused<const SHIPS: bool>() -> (Vec<Frame<SHIPS>>, Has<SHIPS>, &'static Note
         space.owners().has_to_go(&mut top())
     }
     all.extend(iter::from_fn(take::<SHIPS>));
-    let note = Box::leak(Box::default());
-    faults(note);
-    assert!(take::<SHIPS>().is_none(), "somebody has all frames");
     assert!(
-        note.is_here(),
-        "it was refused a page, and doesn't end of it"
+        space.owners().ends_as_a_whole(&mut top()),
+        "two programs have it"
     );
     let seen = Box::leak(Box::new(AtomicU32::new(0)));
-    (all, Has { space, seen }, note)
+    (all, Has { space, seen })
 }
-/// The thread of the refused program has gone, and its CPU gives back what is left of it. This CPU's next one has a fault too.
-fn has_gone<const SHIPS: bool>(note: &Note<Loom<SHIPS>>) {
-    note.goes();
-    drain_here::<Loom<SHIPS>>(&mut top().lend());
-    faults::<SHIPS>(Box::leak(Box::default()))
-}
-/// Both let go at the same moment, and one of them had been refused a page. Exactly one of the two is the last: the space itself looks
-/// when it goes. And whoever wants frames afterwards gets what the space had, and then hears that there is none.
+/// Both let go at the same moment. Exactly one of the two is the last: the space itself looks when it goes. Whoever wants frames meanwhile
+/// waits until the memory has ended, gets what the space had, and then hears that there is none.
 fn two_let_go<const SHIPS: bool>() {
-    let (all, space, note) = refused::<SHIPS>();
+    let (all, space) = ends_as_a_whole::<SHIPS>();
     let theirs = space.clone();
     beside::<SHIPS>(move || {
-        theirs.lets_go(None);
+        theirs.lets_go();
         theirs.goes()
     });
-    space.lets_go(Some(note));
+    space.lets_go();
     space.goes();
-    has_gone(note);
-    join_all::<SHIPS>();
-    // If the note were still there, the last of these would wait for ever.
+    // If the memory never ended, the last of these would wait for ever.
     let its: Vec<_> = iter::from_fn(take::<SHIPS>).collect();
     assert!(!its.is_empty(), "no memory, and a space has gone");
     drop(its);
     over(all)
 }
-/// The other program has let go before, and the refused one is the last. But a CPU still has a count on the space, and drops it only
-/// now. Whoever is next in line waits for that, and gets a frame.
+/// Both programs have closed. But a CPU still has a count on the space, and drops it only now. Whoever stands in line waits for that, and gets a
+/// frame.
 fn is_the_last<const SHIPS: bool>() {
-    let (all, space, note) = refused::<SHIPS>();
+    let (all, space) = ends_as_a_whole::<SHIPS>();
     let of_a_cpu = space.clone();
-    space.lets_go(None);
+    space.lets_go();
+    space.lets_go();
     beside::<SHIPS>(move || of_a_cpu.goes());
-    space.lets_go(Some(note));
     space.goes();
-    has_gone(note);
     let frame = take::<SHIPS>();
     assert!(frame.is_some(), "no memory, and a space was on its way");
     drop(frame);
@@ -476,7 +458,7 @@ fn first_of<'s, const SHIPS: bool>(
 }
 /// This CPU's thread touches a page, and writes this number there.
 fn writes<const SHIPS: bool>(space: &Space<Loom<SHIPS>>, n: u64, number: u8) {
-    let done = Loom::<SHIPS>::with_me(|me, _| {
+    let done = Loom::<SHIPS>::with_me(|me| {
         first_of(space, n).put(&mut top(), me, &Racy::of(&mut [number]))
     });
     let done = done.expect("a thread");
@@ -484,9 +466,8 @@ fn writes<const SHIPS: bool>(space: &Space<Loom<SHIPS>>, n: u64, number: u8) {
 }
 fn reads<const SHIPS: bool>(space: &Space<Loom<SHIPS>>, n: u64) -> u8 {
     let mut byte = [0];
-    let done = Loom::<SHIPS>::with_me(|me, _| {
-        first_of(space, n).get(&mut top(), me, &Racy::of(&mut byte))
-    });
+    let done =
+        Loom::<SHIPS>::with_me(|me| first_of(space, n).get(&mut top(), me, &Racy::of(&mut byte)));
     let done = done.expect("a thread");
     assert!(done.is_ok(), "there is memory");
     byte[0]
@@ -501,7 +482,7 @@ fn touches_beside_a_fork<const SHIPS: bool>() {
     let world = unsafe { &*std::sync::Arc::into_raw(World::<SHIPS>::new()) };
     runs(world.me(0));
     let space = Space::<Loom<SHIPS>>::new(&mut top()).expect("there is memory");
-    let done = Loom::<SHIPS>::with_me(|me, _| {
+    let done = Loom::<SHIPS>::with_me(|me| {
         let new = NewMapping {
             rights: Some(Rights {
                 write: true,
@@ -531,7 +512,7 @@ fn touches_beside_a_fork<const SHIPS: bool>() {
         writes(&theirs.space, NEXT, 2);
         theirs.goes()
     });
-    let child = Loom::<SHIPS>::with_me(|me, _| {
+    let child = Loom::<SHIPS>::with_me(|me| {
         let child = space.duplicate(&mut top(), me, |_| Goes::Too);
         child.map_err(|_| "it was refused")
     });
@@ -1185,9 +1166,8 @@ fn pocket_long_run<const SHIPS: bool>() {
     pocket_over(all);
 }
 
-/// A faulting program with a `Note` is NOT ended while free frames sit in CPU 1's pocket. Once
-/// those frames are also taken, a faulting program IS refused and sets its `Note`, and dropping
-/// the frames unblocks the next waiter cleanly.
+/// Nobody is refused while free frames sit in CPU 1's pocket. Once those frames are also taken, the
+/// next one is, and dropping the frames unblocks whoever comes after it.
 fn pocket_program_ends<const SHIPS: bool>() {
     let (world, all) = with_pocket_12::<SHIPS>(4);
     let done = Arc::new(AtomicBool::new(false));
@@ -1215,36 +1195,23 @@ fn pocket_program_ends<const SHIPS: bool>() {
     let filler = take_filler_after_refill::<SHIPS>();
     reach::<SHIPS>(2);
 
-    let note_saved: &'static Note<Loom<SHIPS>> = Box::leak(Box::default());
-    faults(note_saved);
     let first_saved = take::<SHIPS>();
     assert!(
         first_saved.is_some(),
         "program missed frames in CPU 1's pocket"
     );
-    assert!(
-        !note_saved.is_here(),
-        "program ended while free frames were in a pocket"
-    );
     // Drain the remaining 2 frames from CPU 1's emptied pocket onto `saved`.
     let second_saved = take::<SHIPS>().expect("second frame from pocket");
     let third_saved = take::<SHIPS>().expect("third frame from pocket");
-    assert!(!note_saved.is_here(), "program ended with frames left");
 
-    // Now no free frames remain anywhere: a fault must set `note_end` cleanly.
-    let note_end: &'static Note<Loom<SHIPS>> = Box::leak(Box::default());
-    faults(note_end);
+    // Now no free frames remain anywhere.
     assert!(take::<SHIPS>().is_none(), "no frame remained");
-    assert!(note_end.is_here(), "refused program did not set its note");
 
-    // End the refused program cleanly and verify the next waiter succeeds.
-    note_end.goes();
+    // The next one succeeds once some are back.
     drop((first_saved, second_saved, third_saved));
     drain_here::<Loom<SHIPS>>(&mut top().lend());
-    let next_note: &'static Note<Loom<SHIPS>> = Box::leak(Box::default());
-    faults(next_note);
     let after = take::<SHIPS>();
-    assert!(after.is_some(), "next waiter stuck after program ended");
+    assert!(after.is_some(), "no memory, and three frames were back");
     drop((after, filler));
     done.store(true, loom::sync::atomic::Ordering::SeqCst);
     wake_cpu(1);

@@ -1,6 +1,6 @@
 //! Everything that one launch has started: its first process, and all that came from a fork in it.
 use crate::{AllIdle, Finding, Kill, Process, Thread, ThreadId, process::ProcessId};
-use carrick_mem::{Map, Nr, Owners, Pooled, Ref, Sys, TakeError, Vacant};
+use carrick_mem::{Map, Nr, Owners, Pooled, Ref, Sys, TakeError, Tally, Vacant};
 use carrick_sync::{At, ContainerL, Current, Drain, Ended, Gate, State, Top, Until};
 use carrick_wire::{End, StartError, check, must, stop, wrong};
 
@@ -16,6 +16,8 @@ pub struct ContainerNr(Nr);
 pub struct Container<S: Sys> {
     pub(crate) census: Gate<Census<S>, ContainerL, S>,
     nr: ContainerNr,
+    /// How much memory it uses.
+    tally: Ref<Tally<S>>,
 }
 /// So many threads are killed in one hold of the lock, or a few more: the last process may bring as many as an end
 /// [tells at once](crate::process::AT_ONCE). Every other CPU may be waiting for that: for 16 µs if they
@@ -38,7 +40,7 @@ impl<S: Sys> Places<S> {
 
 impl<S: Sys> Container<S> {
     /// Nobody is in it yet.
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new(tally: Ref<Tally<S>>) -> Self {
         Container {
             census: Gate::new(Census {
                 all: Map::new(),
@@ -46,7 +48,12 @@ impl<S: Sys> Container<S> {
                 ended: None,
             }),
             nr: ContainerNr(Nr::new::<S>()),
+            tally,
         }
+    }
+    /// For whoever holds frames for a program in here, and for whoever asks how many that are.
+    pub fn tally(&self) -> &Ref<Tally<S>> {
+        &self.tally
     }
     /// Tells this container from all others, as long as the machine lives.
     pub fn number(&self) -> ContainerNr {

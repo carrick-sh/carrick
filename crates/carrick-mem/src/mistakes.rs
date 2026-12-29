@@ -126,7 +126,7 @@ carrick_wire::mistakes! {
             says "another CPU didn't see the published entry",
         // Nobody will publish it any more. Without the second one, a CPU that a test holds would count as one that still may.
         "carrick-ladder vfork::two_programs_do_what_they_want_in_one_memory" says "a fault that never ends",
-        "carrick-ladder vfork::a_refused_borrower_ends_alone" says "a fault that never ends"];
+        "carrick-ladder vfork::a_borrower_ends_with_its_lender" says "a fault that never ends"];
     /// `Tables::look` loads the leaf page-table entry `Relaxed`, so another CPU under `LayoutLock::read`
     /// can see a new entry before seeing the slot claim that preceded it.
     ALookLoadsEntryRelaxed => [
@@ -168,30 +168,6 @@ carrick_wire::mistakes! {
     /// A CPU has given all back, and there was no frame. Whoever waits for one doesn't hear of that.
     NobodySaysThatAllIsBack => ["carrick-ladder a_touch_waits_for_nobody_who_comes_later"
         says "nothing is on its way that it could wait for"];
-    /// A program is refused a page, and ends of it. Before it has a CPU again, the next one in line is refused too, and one of the two
-    /// would have been enough.
-    NobodyWaitsForItsEnd => ["carrick-ladder one_program_ends_where_one_is_enough"
-        says "left: Some((2, Ended(End { how: OutOfMemory"];
-    /// A program that was refused a page has gone, with all its memory, and nobody says so. Whoever comes after it waits for ever.
-    NobodySaysThatItsGone => ["carrick-ladder one_ends_after_the_other" says "left: Some((2, Loaded))"];
-    /// A program was refused a page, and another one still has its space. Whoever is next in line waits until that has gone too.
-    TheNoteWaitsForASharedSpace => ["carrick-ladder vfork::nobody_waits_for_a_memory_that_lives_on"
-        says "left: Some((2, Loaded))"];
-    /// A program was refused a page, and nobody else has its space. But a CPU hasn't let go of that yet, and whoever is next in line
-    /// doesn't wait for it.
-    TheLastKeepsTheNote => ["carrick-kernel model::memory::many::a_cpu_still_has_the_space"
-        says "no memory, and a space was on its way",
-        "carrick-kernel model::memory::ships::a_cpu_still_has_the_space"
-            says "no memory, and a space was on its way"];
-    /// A program was refused a page, and is alone in its space. The space has the only note, and the program's stack comes back a moment
-    /// after that.
-    TheThreadPassesItsNoteOn => ["carrick-ladder an_end_waits_for_the_stack_too" says "a stack was on its way back"];
-    /// A refused program's thread and its space say in the same place that they have gone. If both do before a list is empty, only one
-    /// note is struck out, and whoever is next in line waits for ever.
-    OneNoteHidesTheOther => ["carrick-kernel model::memory::many::two_programs_let_go_of_a_space"
-        says "a thread sleeps for ever",
-        "carrick-kernel model::memory::ships::two_programs_let_go_of_a_space"
-            says "a thread sleeps for ever"];
     /// A program that has gone on to another memory with `execve` still counts as one that hasn't closed here. If it lives long, the memory
     /// that ends seems to end for as long, and nobody else is picked meanwhile.
     AnExecStaysOpenBehindIt => ["carrick-kernel model::ends::ships::an_exec_out_of_a_memory_that_ends"
@@ -205,11 +181,6 @@ carrick_wire::mistakes! {
         says "LEAVE: a space goes, and a program still has it",
         "carrick-kernel model::memory::ships::two_programs_let_go_of_a_space"
             says "LEAVE: a space goes, and a program still has it"];
-    /// A program is refused a frame for a piece of the heap, and then finds a piece. It goes on, and still counts as one that ends.
-    WhoGoesOnStaysNoted => ["carrick-ladder a_refused_program_finds_a_piece"
-        says "PAGE: a program that ends for want of memory asks for more",
-        "carrick-ladder a_refused_child_finds_a_piece"
-            says "PAGE: a program that ends for want of memory asks for more"];
     /// Neighbouring frames begin anywhere, and not at a multiple of their size.
     RunNotAligned => ["carrick-ladder neighbouring_frames_or_no_memory" says "aren't aligned"];
     /// A buffer of the wanted length or none at all, even if there is memory for a shorter one.
@@ -1176,7 +1147,7 @@ carrick_wire::mistakes! {
     /// A leaving thread's wait on `Space::change` still ends on its kill instead of staying until
     /// the in-progress change finishes.
     LeavingWaitsEndOnKill => [
-        "carrick-ladder robust::a_killed_owner_marks_its_lock_beside_a_fork"
+        "carrick-ladder robust::a_killed_owner_with_private_lock_first_beside_a_fork"
             says "the other process still waits for the lock",
         "carrick-ladder robust::a_killed_owner_ends_behind_computing_programs"
             says "killed owner did not finish behind computing programs",
@@ -1255,4 +1226,59 @@ carrick_wire::mistakes! {
             says "unused pages were taken back while pockets held free frames",
         "carrick-kernel model::memory::ships::unused_pages_stay_until_pockets_are_empty"
             says "unused pages were taken back while pockets held free frames"];
+    /// A new page table is none of a program's memory. One with few pages, each far from the next, seems small.
+    ATableIsntCounted => ["carrick-ladder a_container_knows_how_much_it_uses" says "ten pages and the tables for them"];
+    /// Page tables go, and count for their program all the same.
+    ATableThatWentCounts => ["carrick-ladder a_container_knows_how_much_it_uses" says "the pages and their tables are gone"];
+    /// Only what a program can reach without a fault counts. Then pages without rights seem to be gone, and so do those that only a child has.
+    OnlyWhatHasAnEntryIsHeld => ["carrick-ladder a_page_counts_until_its_frame_comes_back" says "pages with other rights"];
+    /// A child begins with what its parent has, and nobody tells it how much that is.
+    AChildHoldsNothing => ["carrick-ladder a_container_knows_how_much_it_uses" says "children that have what their parent has"];
+    /// A list of pages lies in a frame of its own, and that counts for nobody.
+    AListsFrameIsntHeld => ["carrick-ladder a_container_knows_how_much_it_uses" says "ten pages and the tables for them"];
+    /// A program reads a file's page in the image, and that counts as memory. Its frame never comes back.
+    AnImagesPageIsHeld => ["carrick-ladder uses::an_exec_brings_a_memory_that_counts" says "a list and two page tables, and no page of the image"];
+    /// Pages come into a list, and the next fork goes by what somebody counted there before.
+    AListKnowsAnOldNumber => ["carrick-ladder a_page_counts_until_its_frame_comes_back" says "a second child"];
+    /// Whoever adds up what a container uses looks at one memory, and not at the others.
+    OnlyTheNewestIsAsked => ["carrick-ladder a_container_knows_how_much_it_uses" says "children that have what their parent has"];
+    /// A second walk over all memories adds to what the first one has found.
+    AWalkGoesOnWithAnOldSum => ["carrick-ladder a_container_knows_how_much_it_uses" says "nobody has touched a page yet",
+        "carrick-ladder uses::a_lent_memory_counts_once" says "the other program has gone"];
+    /// A program gets a new memory, and that counts for no container.
+    ANewMemoryIsNobodys => ["carrick-ladder a_container_knows_how_much_it_uses" says "a stack and the first table",
+        "carrick-ladder uses::an_exec_brings_a_memory_that_counts" says "the other program has a memory"];
+    /// A pipe goes with all that's in it, and its container seems to hold that for ever.
+    WhatIsHeldStaysCounted => ["carrick-ladder a_container_knows_how_much_it_uses" says "nobody holds anything any more",
+        "carrick-guest-linux pipe::tests::its_pages_count_for_its_container" says "the pipe has gone"];
+    /// A thread leaves, and the page of its lock is there. But its space has no entry for it, so it wants memory for page tables first.
+    AFarewellNeedsAnEntry => [
+        "carrick-ladder robust::a_mark_takes_no_memory_if_the_page_is_there" says "a child without memory is killed, and the first one hears so",
+        "carrick-ladder robust::a_killed_owner_marks_its_lock_beside_a_fork" says "who has gone on while child is mid-fork"];
+    /// Memory runs out, and the largest program ends, though another container uses more with three smaller ones.
+    TheLargestProgramEnds => ["carrick-ladder most::the_largest_of_the_largest_container_ends" says "three use more than one"];
+    /// Memory runs out, and the oldest program ends, however small it is.
+    TheLastOneEnds => ["carrick-ladder most::the_largest_of_the_largest_container_ends" says "three use more than one"];
+    /// A fork makes a memory and needs one more frame. That memory ends, which nobody hears, and the fork waits for ever.
+    AHalfMadeMemoryEnds => ["carrick-ladder most::a_memory_that_is_half_made_stays" says "it's nobody's yet"];
+    /// All programs of a memory were killed, and a larger one ends all the same.
+    ThePickerPassesOverWhoGoesAnyway => ["carrick-ladder most::whoever_goes_anyway_comes_first" says "both have to go"];
+    /// A memory ends, and whoever looks at the line doesn't see that. So the next one ends too, and one of the two would have been enough.
+    NobodyWaitsForAnEnd => ["carrick-ladder one_program_ends_where_one_is_enough"
+        says "how the parent ended"];
+    /// The last program of a memory closes, and nobody notes that its pages are on their way. The first in line stood there before that, so
+    /// one more memory ends.
+    ACloseForgetsWhatComes => ["carrick-ladder TBD" says "TBD"];
+    /// The space of a memory that ends never says that it has gone. So the line waits for ever.
+    ASpaceStaysOpen => ["carrick-ladder one_ends_after_the_other" says "TBD"];
+    /// No memory is left that could end, and nobody says so to the first in line.
+    NobodySaysThatNobodyIsLeft => ["carrick-ladder TBD" says "TBD"];
+    /// The picker marks what it has chosen without another look. Meanwhile memory has come, so a program ends for nothing.
+    TheMarkDoesntLookAgain => ["carrick-ladder TBD" says "TBD"];
+    /// A memory ends, though there are pages that only came along with others and that nobody has used.
+    ThePickerDoesntLook => ["carrick-ladder TBD" says "TBD"];
+    /// The picker has chosen, and goes by what the first in line noted before that. What came on its way since then isn't waited for.
+    ThePickerGoesByOldNotes => ["carrick-ladder TBD" says "TBD"];
+    /// Whoever needs a page and finds none is told so, as before there was a picker. So its program ends, however small it is.
+    WhoeverAsksEnds => ["carrick-ladder TBD" says "TBD"];
 }

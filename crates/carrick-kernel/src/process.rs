@@ -6,8 +6,8 @@ use crate::{
     drain::{drain_here, drain_quietly},
     worked::Account,
 };
-use carrick_arch::Pages;
-use carrick_mem::{Map, Owner, Owners, Pooled, Ref, Space, Sys, Vacant};
+use carrick_arch::{KernelStack, Pages};
+use carrick_mem::{Held, Map, Owner, Owners, Pooled, Ref, Space, Sys, Tally, Vacant, gives_soon};
 use carrick_sync::{
     At, ContainerL, Current, Drain, Ended, Gate, Killed, Level, Locked, MembersL, ObjectL, Spin,
     State, Top, Until,
@@ -106,6 +106,7 @@ impl<S: Sys> Process<S> {
                 phase: Phase::Open,
                 load,
                 all: Map::new(),
+                stacks: Held::nothing(container.tally().clone()),
                 stay: 0,
                 own: None,
                 told: ThreadId::NONE,
@@ -206,6 +207,10 @@ impl<S: Sys> Process<S> {
     ///
     /// Exactly one of them hears that it is the last. It needn't be the one that was the last to say that it [goes](Self::goes).
     pub(crate) fn retires(&self, at: &mut At<'_, Top>, me: ThreadId) -> Goes {
+        // Another thread may close the process right after this, and this one's stack is still on its way.
+        if !wrong!(OnlyTheLastOneSaysThatItGives) {
+            gives_soon::<S>()
+        }
         // In a hold of its own, and the other one may do the same just now.
         let sees_another =
             wrong!(NobodyIsTheLast) && (self.members).with(at, |members, _| !members.has_only(me));
@@ -252,10 +257,18 @@ impl<S: Sys> Process<S> {
         how: Result<(), StartError>,
     ) -> Result<(), StartError> {
         self.members.with(at, |members, at| {
-            let how = if members.phase == Phase::Open || wrong!(LoadHidesTheKill) {
-                how
-            } else {
-                Err(StartError::Killed)
+            let how = match members.phase {
+                Phase::Open => how,
+                _ if wrong!(LoadHidesTheKill) => how,
+                // Its memory was the best one to end while it still loaded.
+                Phase::Ending(end)
+                    if end.how == How::OutOfMemory && !wrong!(ALaunchHidesWhyItEnded) =>
+                {
+                    Err(StartError::NoMemory)
+                }
+                Phase::Narrowing(_) | Phase::Ending(_) | Phase::Closed(_) => {
+                    Err(StartError::Killed)
+                }
             };
             members.load = Some(how);
             if let Err(why) = how
@@ -379,11 +392,7 @@ impl<S: Sys> Process<S> {
                 now.space.take()
             });
             if let Some(space) = space {
-                let note = Some(&thread.note).filter(|_| !wrong!(TheSpaceGetsNoNote));
-                space.lets_go(&mut at, note);
-                if wrong!(TheNoteGoesWithTheSpace) {
-                    thread.note.goes()
-                }
+                space.lets_go(&mut at)
             }
             if let Some(loan) = loan {
                 loan.release(&mut at)
@@ -414,12 +423,13 @@ impl<S: Sys> Process<S> {
             self.closes(&mut at)
         }
         self.container.leave(&mut at, number, end);
-        if wrong!(TheNoteGoesBeforeTheStack) {
-            thread.note.goes();
+        if wrong!(ADrainBeforeTheStack) {
             drain_quietly::<S>(&mut at.lend())
         }
     }
+    /// This thread's stack comes on its CPU's list a little later. Whoever hears that the process has closed waits for that: [`gives_soon`].
     fn closes(&self, at: &mut At<'_, Top>) {
+        gives_soon::<S>();
         // The lock is open when the count goes.
         drop(self.members.with(at, |members, at| members.close(at)))
     }
@@ -584,8 +594,11 @@ impl<S: Sys> Kernel<S> {
         let kind = self.kinds.find(what.personality);
         let kind = kind.ok_or(StartError::NoPersonality)?;
         let Roles { process, thread } = kind.admit(at, &what)?;
-        let container = Ref::new(at, self.containers, Container::new())?;
-        let space = Space::new(at)?;
+        let container = {
+            let tally = Tally::new(at)?;
+            Ref::new(at, self.containers, Container::new(tally))?
+        };
+        let space = Space::new_for(at, container.tally())?;
         let places = Places::new(at)?;
         // Not before the container is there: `end_all`.
         let id = self.id_for_a_launch(at).ok_or(StartError::Killed)?;
@@ -618,24 +631,30 @@ impl<S: Sys> Kernel<S> {
         let closed = self.start_no_more(at);
         self.end_each(at, &closed)
     }
-    /// There is no memory left. This ends every program that has this one, and returns once each of their threads has been told. False if none has it any more, or if it
-    /// ends already.
+    /// This memory ends as a whole, and its programs with it. False if all of it has gone, or if it ends already.
     ///
-    /// It's marked first, and from then on nobody joins it: whoever would make one more thread or child there hears that it has to go. So
+    /// The [picker](crate::picker) marks one in its own hold.
+    #[cfg(test)]
+    pub(crate) fn ends_memory(&self, at: &mut At<'_, Top>, memory: &Owners<S>) -> bool {
+        let is_news = memory.ends_as_a_whole(at);
+        if is_news {
+            self.tells_its_programs(at, memory)
+        }
+        is_news
+    }
+    /// This memory ends as a whole. So each program that has it ends, and each of their threads is told once this returns.
+    ///
+    /// It's marked, so nobody joins it any more: whoever would make one more thread or child there hears that it has to go. So
     /// the list only gets shorter meanwhile. A child that is there by then has a higher number than its parent, and this goes by the
     /// numbers. A program that has gone on to another memory lives on, because that one has nothing of it any more.
     ///
     /// Not under any lock, as for [`Container::end`].
-    pub fn ends_memory(&self, at: &mut At<'_, Top>, memory: &Owners<S>) -> bool {
-        if !memory.ends_as_a_whole(at) {
-            return false;
-        }
+    pub(crate) fn tells_its_programs(&self, at: &mut At<'_, Top>, memory: &Owners<S>) {
         let mut last = None;
         while let Some(container) = self.containers.after(&mut at.lend(), last.as_ref()) {
             container.ends_with_a_memory(at, memory);
             last = Some(container)
         }
-        true
     }
     /// Ends all that are there. That's all of them only if nothing starts any more: one that comes just after the
     /// last look at the list would get away.
@@ -692,6 +711,8 @@ pub(crate) struct Members<S: Sys> {
     load: Option<Result<(), StartError>>,
     /// All that have come and not gone. Each has a count on the process too, so it takes itself out at the end.
     all: Map<ThreadId, Ref<Thread<S>>, S>,
+    /// The stacks of all those.
+    stacks: Held<S>,
     /// So many of them haven't said yet that they go.
     ///
     /// Bare: a count of threads.
@@ -731,6 +752,7 @@ impl<S: Sys> Members<S> {
     }
     fn add(&mut self, place: Vacant<ThreadId, Ref<Thread<S>>, S>, thread: &Ref<Thread<S>>) {
         self.stay += 1;
+        self.stacks.more(Pages(KernelStack::PAGES));
         let twice = self.all.insert(place, thread.id(), thread.clone());
         check(twice.is_none(), "two threads have the same number")
     }
@@ -870,6 +892,9 @@ impl<S: Sys> Members<S> {
             self.all.remove(&me),
             "LEAVE: a thread leaves a process that it isn't in",
         );
+        if !wrong!(AStackCountsForEver) {
+            self.stacks.fewer(Pages(KernelStack::PAGES))
+        }
         if !wrong!(WhoLeavesTellsNobody) {
             self.tells_more(at);
         }

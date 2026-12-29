@@ -280,7 +280,8 @@ where
     }
     let mut strings = Again::new(lists, own);
     strings.leaves_out(chain.takes_away());
-    let space = Space::new(&mut by.cx.at)?;
+    let tally = by.cx.process().container().tally().clone();
+    let space = Space::new_for(&mut by.cx.at, &tally)?;
     let start = chain.enter(&space, by, stack, &mut strings);
     let start = start.map_err(|why| not_entered(by.cx, why))?;
     Ok((space, start))

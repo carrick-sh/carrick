@@ -1162,7 +1162,7 @@ impl Personality<Machine> for Probe {
         if kind == ADMIT_AFTER_OPEN {
             // Ring the already-queued `Open` requests and sleep until the host has answered them and released `WAKE_ADMIT`.
             drain_here::<Machine>(&mut at.lend());
-            let waited = Machine::with_me(|me, _| admit_go().wait(at, me, (), Until::default()));
+            let waited = Machine::with_me(|me| admit_go().wait(at, me, (), Until::default()));
             assert!(
                 matches!(waited, Some(Ok(()))),
                 "control thread waited for Open before admit fails"

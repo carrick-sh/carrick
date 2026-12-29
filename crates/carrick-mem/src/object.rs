@@ -1,6 +1,6 @@
 //! What a space can map beside pages of its own: a file's, or memory that several programs share.
 use crate::{
-    ImageBytes, Map, PageNr, PageRef, Pooled, Ref, Singles, Sys, TakeError, Vacant,
+    Counted, ImageBytes, Map, PageNr, PageRef, Pooled, Ref, Singles, Sys, TakeError, Vacant,
     frames::{Need, Nr},
     list::List,
     space::{BlockNr, Shows},
@@ -254,6 +254,20 @@ impl<S: Sys> Source<S> {
     /// Whether the page behind so many of these is in memory.
     pub(crate) fn is_there<H: Level>(&self, at: &mut At<'_, H>, before: Pages) -> bool {
         self.object.is_there(at, self.first.behind(before))
+    }
+    /// The page behind so many of these, for one more, if it's everybody's and somebody has touched it. It brings none.
+    pub(crate) fn everybodys_if_there<H: Level>(
+        &self,
+        at: &mut At<'_, H>,
+        before: Pages,
+    ) -> Option<Counted<S>> {
+        let Below::Everybodys(page) = self.object.page(self.first.behind(before)) else {
+            return None;
+        };
+        let (block, place) = BlockNr::of_page(page.nr);
+        page.touched.with(at, |Touched(all), _| {
+            all.get(&block)?.slots().get(place)?.for_one_more()
+        })
     }
     fn place(&self, at: Within) -> ObjectPlace {
         let before = if wrong!(APlaceCountsFromTheMapping) {

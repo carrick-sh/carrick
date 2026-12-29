@@ -204,6 +204,13 @@ impl Host {
         let first = first(&power)?;
         Some((power, first))
     }
+    /// Waits until every CPU sleeps or is held, or the kernel has halted. After a boot all of the kernel's own threads sleep then.
+    pub fn waits_until_it_rests(&self) {
+        let rests = self.machine.wait_while(|power| {
+            power.halted.is_empty() && !self.machine.waits_for_a_host(power)
+        });
+        self.has_not_given_up(&rests)
+    }
     /// The latest trace notes of each CPU, oldest first.
     pub fn trace(&self) -> Vec<Vec<Noted>> {
         trace(&self.machine.ram, self.machine.record())

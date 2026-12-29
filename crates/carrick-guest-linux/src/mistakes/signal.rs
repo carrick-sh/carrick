@@ -262,6 +262,9 @@ carrick_wire::mistakes! {
     AFrameLiesInOnePiece => [
         "carrick-guest-linux signal::deliver::tests::a_long_frame_lies_in_two_pages" says "room for a frame, and no two free frames",
         "carrick-ladder a_handler_needs_no_neighbours" says "first_handler: not as on Linux"];
+    /// Room for a handler's frame asks as a call does that can go on without it. So the program ends for want of memory, and not the largest one.
+    AFramesRoomCanDoWithout => ["carrick-ladder handlers::a_frame_runs_out_of_memory_anywhere"
+        says "a child without memory for a frame is killed"];
     /// Only the first page of a frame is copied, and arm64's is longer.
     TheEndOfAFrameStaysBehind => [
         "carrick-guest-linux signal::deliver::tests::a_long_frame_lies_in_two_pages" says "the program has another frame"];

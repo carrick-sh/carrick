@@ -12,7 +12,7 @@ use crate::{
     heap::{Piece, Room, Size},
 };
 use carrick_arch::PAGE;
-use carrick_sync::{At, Drain, MayAllocate, MaySleep, MayWaitForever};
+use carrick_sync::{At, Drain, Hears, MayAllocate, MaySleep, MayWaitForever};
 use carrick_wire::{Count, InARow, Racy, check, must, stop, wrong};
 use core::{
     alloc::Layout,
@@ -58,6 +58,17 @@ impl<T, S: Sys> Array<T, S> {
         n: usize,
     ) -> Result<(), TakeError> {
         self.reserve_as(at, n, Need::CanDoWithout)
+    }
+    /// The same for what a program can't go on without, as with a page that it touches. So it waits until there is memory, and another program
+    /// may end for that. No more than a page.
+    ///
+    /// Bare: a count of values.
+    pub fn reserve_needed<H: MayAllocate>(
+        &mut self,
+        at: &mut At<'_, H>,
+        n: usize,
+    ) -> Result<(), TakeError> {
+        self.reserve_as(at, n, Need::CantDoWithout(Hears::EachKill))
     }
     /// The same for somebody who may be killed already, and stays for this.
     ///

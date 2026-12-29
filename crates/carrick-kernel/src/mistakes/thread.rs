@@ -49,9 +49,6 @@ carrick_wire::mistakes! {
     /// There is no memory for a program's page, and it goes on without a word. It comes back to that page at once, and finds some.
     NoMemoryEndsNobody => ["carrick-ladder memory_may_run_out_anywhere"
         says "again at Fault: nobody has said that this may come of it"];
-    /// Whoever ends for want of memory asks for some on its way out. It would stand in line behind those that wait for its end.
-    AnEndTakesMemory => ["carrick-ladder one_cpu_is_enough_for_an_end"
-        says "PAGE: a program that ends for want of memory asks for more"];
     /// Somebody else has ended the process first, and the kernel doesn't say that a want of memory came second.
     NobodySaysItCameSecond => ["carrick-ladder a_signal_may_come_before_the_end"
         says "nobody has said that this may come of it"];
@@ -127,4 +124,6 @@ carrick_wire::mistakes! {
     /// The end of a process clears the CPU's flag before giving way, so it keeps its CPU until all its files are closed.
     LastOutKeepsItsCpu => ["carrick-ladder threads::an_ending_process_gives_way_to_a_waiter"
         says "the waiter ran before the end was over"];
+    /// A lock is marked through its page's frame, and nothing is written there.
+    AMarkThroughTheFrameIsLost => ["carrick-ladder robust::a_mark_takes_no_memory_if_the_page_is_there" says "a child without memory is killed, and the first one hears so"];
 }
