@@ -1,0 +1,157 @@
+//! What a thread has let go ends in parts, and it finishes them before it sleeps for long. By then it stands in its queues, so anything may
+//! happen to its wait between two parts.
+use super::{platform::*, scenarios};
+use crate::*;
+use core::{
+    cell::Cell,
+    ptr::NonNull,
+    sync::atomic::{AtomicU32, Ordering::Relaxed},
+};
+use std::{boxed::Box, sync::Arc};
+
+scenarios! {
+    a_wake_between_two_parts = a_wake_between_two_parts(), Some(3);
+    a_kill_between_two_parts = a_kill_between_two_parts(), Some(3);
+    its_time_is_over_between_two_parts = its_time_is_over_between_two_parts(), Some(3);
+    the_drain_leaves_a_rest = the_drain_leaves_a_rest(), Some(3);
+    a_sleeper_waits_for_its_own_rest = a_sleeper_waits_for_its_own_rest(), None;
+}
+
+type Last = Box<dyn FnOnce(&mut At<'_, Drain>)>;
+/// Something that ends in so many parts. It belongs to one thread.
+#[repr(C)]
+struct Parts<const SHIPS: bool> {
+    next: NextPart,
+    left: Cell<u32>,
+    done: Arc<AtomicU32>,
+    last: Cell<Option<Last>>,
+}
+impl<const SHIPS: bool> Parts<SHIPS> {
+    /// Returns the count of parts that are done.
+    fn in_so_many(left: u32, last: Option<Last>) -> (NonNull<Errand>, Arc<AtomicU32>) {
+        let done = Arc::new(AtomicU32::new(0));
+        let parts: Self = Parts {
+            next: NextPart::new(Self::does_one),
+            left: Cell::new(left),
+            done: done.clone(),
+            last: Cell::new(last),
+        };
+        (NonNull::from(Box::leak(Box::new(parts))).cast(), done)
+    }
+    fn does_one(errand: NonNull<Errand>, at: &mut At<'_, Drain>) {
+        // SAFETY: `in_so_many` made it, and it's there until its last part is done.
+        let this = unsafe { errand.cast::<Self>().as_ref() };
+        this.done.fetch_add(1, Relaxed);
+        this.left.set(this.left.get() - 1);
+        if this.left.get() > 0 {
+            // SAFETY: it's on no list, and it stays until its next part.
+            return unsafe { Loom::<SHIPS>::drain_list(|list| list.push_rest(errand)) };
+        }
+        if let Some(last) = this.last.take() {
+            last(at)
+        }
+        // SAFETY: that was the last part, and nobody else has it.
+        drop(unsafe { Box::from_raw(errand.cast::<Self>().as_ptr()) })
+    }
+}
+/// From now on this thread has so many parts to finish.
+pub(super) fn has_to_finish<const SHIPS: bool>(parts: u32) -> Arc<AtomicU32> {
+    let (errand, done) = Parts::<SHIPS>::in_so_many(parts, None);
+    // SAFETY: it's new, and it stays until its last part.
+    unsafe { Loom::<SHIPS>::drain_list(|list| list.push_rest(errand)) };
+    done
+}
+
+/// Tokens that anybody may take.
+struct Few(u32);
+impl State for Few {
+    type Shared = ();
+    type Want = ();
+    type Got = ();
+    const NAME: &'static str = "a few tokens";
+    fn ready(&self, _: &(), _: &()) -> bool {
+        self.0 > 0
+    }
+    fn take(&mut self, _: &(), _: &()) {
+        self.0 -= 1
+    }
+}
+const FOREVER: Until = Until {
+    deadline: None,
+    accept: Alerts::NONE,
+};
+fn adds<const SHIPS: bool, H: Level>(tokens: &G<Few, SHIPS>, at: &mut At<'_, H>) {
+    tokens.with(at, |few, _| few.0 += 1)
+}
+/// The first thread has two parts to finish, and waits for a token.
+fn waits<const SHIPS: bool>(
+    w: &World<SHIPS>,
+    tokens: &G<Few, SHIPS>,
+    until: Until,
+) -> Result<(), Ended> {
+    let done = has_to_finish::<SHIPS>(2);
+    let mut got = None;
+    let pauses = pauses_of(|| {
+        got = Some(tokens.wait(&mut top(), &w.me(0), (), until));
+        // If it had no reason to wait, it still has all of it.
+        finishes::<_, Loom<SHIPS>>(&mut top());
+    });
+    assert_eq!(pauses, 2, "others have a turn after each part");
+    assert_eq!(done.load(Relaxed), 2, "how many parts are done");
+    got.expect("just now")
+}
+/// What it waits for comes between two parts. It has it at the end.
+fn a_wake_between_two_parts<const SHIPS: bool>() {
+    let (w, tokens) = (World::<SHIPS>::new(), gate(Few(0)));
+    let t = go!([w, tokens] waits(&w, &tokens, FOREVER));
+    adds(&tokens, &mut top());
+    assert!(join(t).is_ok(), "nobody has killed it");
+    let left = tokens.with(&mut top(), |few, _| few.0);
+    assert_eq!(left, 0, "I4: a token was lost or made up")
+}
+/// It's killed between two parts, does the others, and then hears of it.
+fn a_kill_between_two_parts<const SHIPS: bool>() {
+    let (w, tokens) = (World::<SHIPS>::new(), gate(Few(0)));
+    let t = go!([w, tokens] waits(&w, &tokens, FOREVER));
+    w.kill(0);
+    let ended = join(t).expect_err("nothing came");
+    assert!(matches!(ended, Ended::Killed(_)), "{ended:?}")
+}
+fn its_time_is_over_between_two_parts<const SHIPS: bool>() {
+    const SOON: Until = Until {
+        deadline: Some(Ticks(5)),
+        ..FOREVER
+    };
+    let (w, tokens) = (World::<SHIPS>::new(), gate(Few(0)));
+    let t = go!([w, tokens] waits(&w, &tokens, SOON));
+    w.tick();
+    let ended = join(t).expect_err("nothing came");
+    assert!(matches!(ended, Ended::TimedOut), "{ended:?}")
+}
+/// It lets something go in the middle of its wait's own work, so that the drain just before it sleeps does the first part. The others are its
+/// too.
+fn the_drain_leaves_a_rest<const SHIPS: bool>() {
+    let (w, tokens) = (World::<SHIPS>::new(), gate(Few(0)));
+    let t = go!([w, tokens] {
+        let (errand, done) = Parts::<SHIPS>::in_so_many(3, None);
+        // SAFETY: it's new, and it stays until its last part.
+        unsafe { Loom::<SHIPS>::drain_list(|list| list.push(errand)) };
+        let got = tokens.wait(&mut top(), &w.me(0), (), FOREVER);
+        finishes::<_, Loom<SHIPS>>(&mut top());
+        assert_eq!(done.load(Relaxed), 3, "how many parts are done");
+        got
+    });
+    adds(&tokens, &mut top());
+    assert!(join(t).is_ok(), "nobody has killed it")
+}
+/// Only its own last part brings what it waits for. If it slept first, nobody would ever wake it.
+fn a_sleeper_waits_for_its_own_rest<const SHIPS: bool>() {
+    let (w, tokens) = (World::<SHIPS>::new(), gate::<_, SHIPS>(Few(0)));
+    let its = tokens.clone();
+    let brings: Last = Box::new(move |at| adds(&its, at));
+    let (errand, _) = Parts::<SHIPS>::in_so_many(3, Some(brings));
+    // SAFETY: it's new, and it stays until its last part.
+    unsafe { Loom::<SHIPS>::drain_list(|list| list.push_rest(errand)) };
+    let got = tokens.wait(&mut top(), &w.me(0), (), FOREVER);
+    assert!(got.is_ok(), "nobody has killed it")
+}

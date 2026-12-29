@@ -474,7 +474,11 @@ impl<K: Kind<S>, S: Sys> Lookout<K, S> {
     /// Nobody can take or add anything any more, and all its entries go: a few now, and the others as the running thread
     /// [finishes](crate::finishes) that. The caller had the last count that a program can reach, so nobody else calls this.
     pub fn ends(this: Ref<Self>, at: &mut At<'_, Drain>) {
-        if !this.loses_a_few(at) {
+        let mut has_more = this.loses_a_few(at);
+        while wrong!(AnEndIsOnePart) && has_more {
+            has_more = this.loses_a_few(at)
+        }
+        if !has_more {
             return;
         }
         let raw = Keep::into_raw(this);
@@ -514,10 +518,11 @@ impl<K: Kind<S>, S: Sys> Lookout<K, S> {
         true
     }
 }
-/// So many holds, and then whoever ends something may do something else.
+/// So many holds, and then whoever ends something may do something else. With what each one lets go they take about 4,000 steps, and
+/// `a_part_of_an_end_is_short_however_many_were_watched` counts them.
 ///
 /// Bare: a count.
-const A_FEW: usize = if cfg!(test) { 1 } else { 64 };
+const A_FEW: usize = if cfg!(test) { 1 } else { 32 };
 impl<K: Kind<S>, S: Sys> List<K, S> {
     /// It waits nowhere any more, and is in no line.
     fn loses(&mut self, key: K::Key, at: &mut At<'_, WatchL>) -> Option<Kept<K, S>> {
