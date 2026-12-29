@@ -35,6 +35,7 @@ mod here {
 }
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod here {
+    use crate::link::NotAsked;
     pub(crate) use carrick_hvf::Hvf as Vm;
     use carrick_machine::{
         Backend, Bell, CpuId, CreateError, HostFacts, LooksAtCpus, Sees, VmConfig,
@@ -49,10 +50,14 @@ mod here {
     ) -> Result<(Vm, HostFacts), CreateError> {
         Vm::create(cfg, (), bell)
     }
-    /// Asks this CPU where it is. `false` if a CPU of this backend can't be asked.
-    pub(crate) fn ask(vm: &Vm, cpu: CpuId, to: &Arc<dyn Sees>) -> bool {
-        vm.ask(cpu, to);
-        true
+    /// Asks these CPUs where they are, all in one round.
+    pub(crate) fn ask(
+        vm: &Vm,
+        cpus: impl Iterator<Item = CpuId>,
+        to: &Arc<dyn Sees>,
+    ) -> Result<(), NotAsked> {
+        vm.ask(cpus, to);
+        Ok(())
     }
     /// Whatever hasn't been answered yet was too late.
     pub(crate) fn asks_no_more(vm: &Vm) {
@@ -142,11 +147,16 @@ pub(crate) use here::{ask, asks_no_more};
 #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
 mod nobody {
     use super::Vm;
+    use crate::link::NotAsked;
     use carrick_machine::{CpuId, Sees};
     use std::sync::Arc;
 
-    pub(crate) fn ask(_: &Vm, _: CpuId, _: &Arc<dyn Sees>) -> bool {
-        false
+    pub(crate) fn ask(
+        _: &Vm,
+        _: impl Iterator<Item = CpuId>,
+        _: &Arc<dyn Sees>,
+    ) -> Result<(), NotAsked> {
+        Err(NotAsked::NotOnThisHost)
     }
     pub(crate) fn asks_no_more(_: &Vm) {}
 }

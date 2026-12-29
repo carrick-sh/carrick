@@ -1,11 +1,13 @@
 //! A machine with our own kernel, whose CPUs are asked where they are while it works (#5429). Each question has one answer, and neither the
 //! program nor the kernel's own laws notice anything.
+//!
+//! **Only a Mac's CPUs are asked as yet.** On Linux this says no more than that nobody can be asked there. It's red once KVM can answer.
 #![cfg(any(
     all(target_os = "linux", target_arch = "x86_64"),
     all(target_os = "linux", target_arch = "aarch64"),
     all(target_os = "macos", target_arch = "aarch64")
 ))]
-use carrick::{Machine, Running, System};
+use carrick::{Machine, NotAsked, Running, System};
 use carrick_bare::{HangLimit, alone, build_kernel};
 use carrick_ladder::{
     native::RecordStatus,
@@ -35,7 +37,7 @@ impl Sees for Tells {
 }
 /// Asks every CPU, and waits until all have answered. How many were in a program.
 fn round(machine: &Machine, to: &Arc<dyn Sees>, answers: &Receiver<CpuLook>) -> usize {
-    assert!(machine.ask_cpus(to), "a CPU can't be asked");
+    machine.ask_cpus(to).expect("a CPU can't be asked");
     let mut round: Vec<_> = answers.iter().take(CPUS as usize).collect();
     round.sort_by_key(|look| look.cpu.0);
     let who: Vec<_> = round.iter().map(|look| look.cpu.0).collect();
@@ -58,10 +60,8 @@ fn a_machine_answers_while_it_sleeps_and_while_it_works() {
         let to: Arc<dyn Sees> = Arc::new(Tells(tells));
         // KVM's half of this comes with its own look.
         if !cfg!(target_os = "macos") {
-            assert!(
-                !machine.ask_cpus(&to),
-                "it can be asked: take this line out"
-            );
+            let not_here = Err(NotAsked::NotOnThisHost);
+            assert_eq!(machine.ask_cpus(&to), not_here, "take this out");
             return;
         }
         for _ in 0..200 {
@@ -85,11 +85,13 @@ fn a_machine_answers_while_it_sleeps_and_while_it_works() {
             }
         });
         machine.ask_no_more();
+        let gone = machine.clone();
         let halted = machine.shutdown_counted(Duration::ZERO);
         halted.expect("every CPU halts, and the kernel has nothing left");
         assert!(
             answers.try_recv().is_err(),
             "an answer that nobody asked for"
         );
+        assert_eq!(gone.ask_cpus(&to), Err(NotAsked::NoMachine));
     })
 }

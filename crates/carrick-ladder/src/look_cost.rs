@@ -1,9 +1,74 @@
 //! What `look-cost` makes of its times: how much more a program takes while somebody asks its machine's CPUs where they are.
-use std::{fmt, time::Duration};
+use std::{
+    fmt,
+    time::{Duration, Instant},
+};
 
 /// How often a second every CPU is asked. With 0 nobody looks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Rate(pub u32);
+impl Rate {
+    /// A look at an idle CPU takes about 28 µs of an M4. With many more than this a CPU is asked again before it can have answered.
+    pub const MOST: Rate = Rate(10_000);
+    /// `99,499`, and 0 before them, because every rate is compared with no looks.
+    pub fn all(text: &str) -> Result<Vec<Rate>, String> {
+        let mut all = vec![Rate(0)];
+        for one in text.split(',') {
+            let rate = Rate(one.parse().map_err(|why| format!("{one:?}: {why}"))?);
+            if rate > Rate::MOST {
+                let Rate(most) = Rate::MOST;
+                return Err(format!("{one}: at most {most} looks a second"));
+            }
+            // A 0 too: that one is there already.
+            if all.contains(&rate) {
+                return Err(format!("{one}: each rate once, and 0 is always there"));
+            }
+            all.push(rate)
+        }
+        Ok(all)
+    }
+}
+/// How often each rate has its turn. With fewer than 5 the range is so narrow that it often leaves out 0, and that would look like a difference.
+///
+/// Bare: a count of turns.
+pub fn turns(text: &str) -> Result<usize, String> {
+    let turns: usize = text.parse().map_err(|why| format!("{text:?}: {why}"))?;
+    if turns < 5 {
+        return Err(format!(
+            "{text}: at least 5 turns, or chance looks like a difference"
+        ));
+    }
+    Ok(turns)
+}
+/// When the next round is due.
+pub struct Beat {
+    every: Duration,
+    next: Instant,
+}
+impl Beat {
+    /// The first one is due after one period. `None` for [`Rate`] 0, and for one that's above [`Rate::MOST`].
+    pub fn new(rate: Rate, now: Instant) -> Option<Beat> {
+        let some = (Rate(1)..=Rate::MOST).contains(&rate);
+        let every = some.then(|| Duration::from_secs(1) / rate.0)?;
+        Some(Beat {
+            every,
+            next: now + every,
+        })
+    }
+    /// How long to wait from now on, and how many rounds were due before now and have been missed. Nobody makes up for those.
+    ///
+    /// Bare: a count of rounds.
+    pub fn wait(&mut self, now: Instant) -> (Duration, u64) {
+        let mut missed = 0;
+        while self.next < now {
+            self.next += self.every;
+            missed += 1
+        }
+        let wait = self.next - now;
+        self.next += self.every;
+        (wait, missed)
+    }
+}
 
 /// What became of the questions in one run.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -17,7 +82,7 @@ pub struct Looks {
     pub late: u64,
     /// The CPU wasn't there, or the host refused.
     pub failed: u64,
-    /// So often the asker came too late for its own time, and left a look out.
+    /// So many rounds were due while the asker itself was held up. Nobody was asked in those.
     pub left_out: u64,
 }
 impl Looks {
@@ -162,16 +227,20 @@ impl Cost {
 mod tests {
     use super::*;
 
+    /// Every number is another one, and none is 0. So no two can change places, and nobody can forget one. `answered` is a multiple of 10.
     fn ran(took: u64, cpu: u64, answered: u64) -> Ran {
         Ran {
             took: Duration::from_millis(took),
             cpu: Duration::from_millis(cpu),
             exits: 7,
             looks: Looks {
-                asked: answered + 1,
-                in_the_kernel: answered,
-                late: 1,
-                ..Looks::default()
+                asked: answered + 11,
+                in_a_program: answered / 10,
+                in_the_kernel: answered / 10 * 6,
+                idle: answered / 10 * 3,
+                late: 4,
+                failed: 7,
+                left_out: 2,
             },
         }
     }
@@ -192,7 +261,7 @@ mod tests {
         assert!(line.contains("| +0.8 % (+0.5 to +0.9) |"), "{line}");
         assert!(line.contains("| 100.0 (100.0 to 100.0) |"), "{line}");
         assert!(
-            line.ends_with("| 303 | 0 | 300 | 0 | 3 | 0 | 0 |"),
+            line.ends_with("| 7 | 333 | 30 | 180 | 90 | 12 | 21 | 6 |"),
             "{line}"
         );
         let columns = |line: &str| line.matches('|').count();
@@ -225,9 +294,37 @@ mod tests {
     }
     #[test]
     fn a_question_without_an_end_shows() {
-        let mut looks = ran(1, 1, 5).looks;
+        let mut looks = ran(1, 1, 50).looks;
+        assert_eq!(looks.answered(), 50, "each kind of answer counts");
         assert!(looks.all_ended());
         looks.asked += 1;
         assert!(!looks.all_ended());
+    }
+    #[test]
+    fn what_says_nothing_is_refused() {
+        let all = |text| Rate::all(text).ok();
+        assert_eq!(all("499,99"), Some([0, 499, 99].map(Rate).to_vec()));
+        assert_eq!(all("10000"), Some([0, 10_000].map(Rate).to_vec()));
+        for wrong in ["99,99", "0", "10001", "4294967295", "", "99,", "-1"] {
+            assert_eq!(all(wrong), None, "{wrong:?}");
+        }
+        assert_eq!(turns("5"), Ok(5));
+        for wrong in ["4", "1", "0", "", "-5"] {
+            assert!(turns(wrong).is_err(), "{wrong:?} turns");
+        }
+    }
+    /// The asker is held up for ten periods. It leaves out ten rounds, and keeps its time.
+    #[test]
+    fn each_round_that_was_missed_counts() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let ms = Duration::from_millis;
+        assert!(Beat::new(Rate(0), start).is_none());
+        let mut beat = Beat::new(Rate(100), start).expect("it's a rate");
+        assert_eq!(beat.wait(at(0)), (ms(10), 0));
+        assert_eq!(beat.wait(at(12)), (ms(8), 0));
+        // Those of 30 to 120 ms.
+        assert_eq!(beat.wait(at(125)), (ms(5), 10));
+        assert_eq!(beat.wait(at(140)), (ms(0), 0), "just in time");
     }
 }

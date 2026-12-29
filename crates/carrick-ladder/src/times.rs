@@ -13,6 +13,8 @@ use std::{
     os::unix::process::ExitStatusExt,
     path::Path,
     process::{Command, ExitStatus},
+    sync::mpsc::{RecvTimeoutError, channel},
+    thread,
     time::Duration,
 };
 
@@ -50,6 +52,21 @@ impl Asked {
             Asked::All | Asked::These(_) => Vec::new(),
         }
     }
+}
+/// Does this step. If it isn't done after `limit`, `late` is called once, on another thread. The step itself can't be stopped, so whoever wants to
+/// go on without it ends the process there.
+pub fn within<T>(limit: Duration, late: impl FnOnce() + Send, step: impl FnOnce() -> T) -> T {
+    let (done, over) = channel::<()>();
+    thread::scope(|all| {
+        all.spawn(move || {
+            if over.recv_timeout(limit) == Err(RecvTimeoutError::Timeout) {
+                late()
+            }
+        });
+        let did = step();
+        drop(done);
+        did
+    })
 }
 /// The programs of [`NOT_TIMED_YET`].
 pub fn not_timed_yet() -> impl Iterator<Item = (&'static str, &'static str)> {
@@ -1423,6 +1440,19 @@ mod tests {
             !said.contains("GOOD") && !said.contains("TOO SLOW"),
             "{said}"
         );
+    }
+    /// The first step hangs until somebody says that it's late. The second one is done long before that.
+    #[test]
+    fn a_step_that_hangs_is_late() {
+        let (late, is_late) = channel();
+        let heard = within(
+            Duration::from_millis(1),
+            move || late.send(()).unwrap(),
+            || is_late.recv_timeout(Duration::from_secs(30)),
+        );
+        assert_eq!(heard, Ok(()), "a step may hang for ever");
+        let far = Duration::from_secs(1 << 30);
+        assert_eq!(within(far, || panic!("it was done"), || 7), 7);
     }
     #[test]
     fn a_run_says_seven_things() {

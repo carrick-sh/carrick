@@ -4,7 +4,7 @@ use crate::{
     clock::{Clock, Wall},
     images::{Images, Place},
     jobs::{Board, Launched, Theirs},
-    link::Link,
+    link::{Link, NotAsked},
     lock,
     reactor::read_until,
     stdio::Lent,
@@ -118,10 +118,13 @@ impl Machine {
     pub fn trace(&self) -> Vec<Vec<Noted>> {
         self.0.link.trace()
     }
-    /// Asks every CPU where it is just now, and doesn't wait: `to` hears it from each of them, on that CPU's own thread. `false` if this host's
-    /// CPUs can't be asked, or the machine is over. For us alone as yet: nothing about it is promised (#5429).
+    /// Asks every CPU where it is just now, and doesn't wait: `to` hears it from each of them, on that CPU's own thread. For us alone as yet:
+    /// nothing about it is promised (#5429).
+    ///
+    /// Only one may ask a machine at a time. A CPU has room for one question, so whoever comes second makes the first one's late, and
+    /// [`ask_no_more`](Machine::ask_no_more) ends everybody's.
     #[doc(hidden)]
-    pub fn ask_cpus(&self, to: &Arc<dyn carrick_machine::Sees>) -> bool {
+    pub fn ask_cpus(&self, to: &Arc<dyn carrick_machine::Sees>) -> Result<(), NotAsked> {
         self.0.link.ask_cpus(to)
     }
     /// Nobody asks any more. A CPU that hasn't answered yet was too late, and `to` hears that.

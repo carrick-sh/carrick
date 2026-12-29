@@ -44,8 +44,8 @@ use carrick_ladder::{
     programs::{self, Finds, Rounds, Runs, Spec, Starts, TIMES, TargetArch, Timed},
     run::{launch, launch_timed, status},
     times::{
-        Alone, Answer, Asked, Calls, InDocker, MEMORY, Measured, OnCarrick, Right, Run, Setting,
-        TURNS, by_turns, commit_of, cpu_time, has_small_pages, judge, timed,
+        self, Alone, Answer, Asked, Calls, InDocker, MEMORY, Measured, OnCarrick, Right, Run,
+        Setting, TURNS, by_turns, commit_of, cpu_time, has_small_pages, judge, timed,
     },
 };
 use carrick_wire::Count;
@@ -54,8 +54,6 @@ use std::{
     num::NonZeroUsize,
     path::Path,
     process::{Command, ExitCode, Stdio as Pipe, exit},
-    sync::mpsc::{RecvTimeoutError, channel},
-    thread,
     time::{Duration, Instant},
 };
 
@@ -468,18 +466,11 @@ fn docker(args: &[&str]) -> String {
 /// Does this step. If it hangs, everything ends here, and says whose fault that is. What hangs in Docker stays there, for
 /// somebody to look at.
 fn within<T>(who: &str, step: impl FnOnce() -> T) -> T {
-    let (done, over) = channel::<()>();
-    thread::scope(|all| {
-        all.spawn(move || {
-            if over.recv_timeout(LIMIT) == Err(RecvTimeoutError::Timeout) {
-                eprintln!("{who} hasn't come back after {LIMIT:?}");
-                exit(Answer::NoMeasure.code().into())
-            }
-        });
-        let did = step();
-        drop(done);
-        did
-    })
+    let late = || {
+        eprintln!("{who} hasn't come back after {LIMIT:?}");
+        exit(Answer::NoMeasure.code().into())
+    };
+    times::within(LIMIT, late, step)
 }
 /// What it writes. What it complains about goes where our own complaints go.
 fn said(command: &mut Command) -> String {

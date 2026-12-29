@@ -22,7 +22,7 @@ use carrick_wire::{
 };
 use std::{
     collections::TryReserveError,
-    hint, io,
+    fmt, hint, io,
     num::NonZeroU64,
     ops::Range,
     os::fd::AsRawFd,
@@ -38,6 +38,24 @@ use std::{
 pub(crate) struct Bad {
     pub why: String,
     pub reply: Option<ReplyTo>,
+}
+
+/// Why no CPU was asked where it is. Then nobody hears anything.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NotAsked {
+    /// This host's CPUs can't say it yet, however often somebody asks.
+    NotOnThisHost,
+    /// The machine is over, or its kernel isn't there yet.
+    NoMachine,
+}
+impl fmt::Display for NotAsked {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            NotAsked::NotOnThisHost => "this host's CPUs can't be asked where they are yet",
+            NotAsked::NoMachine => "the machine is over, so none of its CPUs can be asked",
+        })
+    }
 }
 
 /// What a machine's CPUs report to. It is its bell.
@@ -198,14 +216,12 @@ impl Link {
         }
         true
     }
-    /// Asks every CPU where it is. `false` if they can't be asked here, or have all left.
-    pub fn ask_cpus(&self, to: &Arc<dyn Sees>) -> bool {
-        let Some(wire) = self.wire.get() else {
-            return false;
-        };
-        let mut cpus = (0..wire.record.cpus).map(CpuId);
-        let asked = wire.with_vm(|vm| cpus.all(|cpu| backend::ask(vm, cpu, to)));
-        asked == Some(true)
+    /// Asks every CPU where it is, all in one round.
+    pub fn ask_cpus(&self, to: &Arc<dyn Sees>) -> Result<(), NotAsked> {
+        let wire = self.wire.get().ok_or(NotAsked::NoMachine)?;
+        let cpus = (0..wire.record.cpus).map(CpuId);
+        let asked = wire.with_vm(|vm| backend::ask(vm, cpus, to));
+        asked.unwrap_or(Err(NotAsked::NoMachine))
     }
     /// Whatever they haven't answered yet was too late.
     pub fn ask_no_more(&self) {

@@ -7,18 +7,21 @@
 //! ```
 //!
 //! A program is one of the ladder's timed ones, with its rounds if you like. `idle=5` is a machine that has nothing to do for 5 seconds: there
-//! only the CPU time says something. If a busy program's lines show no difference, a rate far too high, such as 4999, says what one look costs. Each line compares every turn with the same turn without looks. It says the median, and the least and the
-//! most. If that goes from below 0 to above it, nobody has seen a difference.
+//! only the CPU time says something. If a busy program's lines show no difference, a rate far too high, such as 4999, says what one look costs.
 //!
-//! It ends with 0, or with 2 if there is no measure, and says why. A question that ends without an answer and without a reason is a panic.
+//! Each line compares every turn with the same turn without looks. It says the median, and the least and the most. If that goes from below 0 to
+//! above it, nobody has seen a difference.
+//!
+//! It ends with 0, or with 2 if there is no measure, and says why: a run that hangs is one reason. A question that ends without an answer and
+//! without a reason is a panic. `scripts/where-mac-cpus-are/compare.sh` puts `dtrace` beside it.
 use carrick::{LaunchSpec, Machine, Running, Stdio, System};
 use carrick_bare::build_kernel_as;
 use carrick_ladder::{
-    look_cost::{Cost, Looks, Ran, Rate, order},
+    look_cost::{Beat, Cost, Looks, Ran, Rate, order, turns},
     native::RecordStatus,
     programs::Timed,
     run::{launch_timed, status},
-    times::{Alone, MEMORY, commit_of, cpu_time, timed},
+    times::{Alone, MEMORY, commit_of, cpu_time, timed, within},
 };
 use carrick_machine::{CpuLook, Missed, Seen, Sees};
 use std::{
@@ -26,7 +29,7 @@ use std::{
     env,
     num::NonZeroU32,
     path::Path,
-    process::{Command, ExitCode},
+    process::{Command, ExitCode, exit},
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering::SeqCst},
@@ -38,13 +41,17 @@ use std::{
 
 /// Whoever hasn't come up by then hangs.
 const LIMIT: Duration = Duration::from_secs(60);
+/// One run hangs if it takes so much longer than it was told to.
+const RUN: Duration = Duration::from_secs(600);
+/// There is no measure.
+const NO_MEASURE: u8 = 2;
 
 fn main() -> ExitCode {
     match measures() {
         Ok(()) => ExitCode::SUCCESS,
         Err(why) => {
             eprintln!("no measure: {why}");
-            ExitCode::from(2)
+            ExitCode::from(NO_MEASURE)
         }
     }
 }
@@ -75,14 +82,8 @@ fn asked() -> Result<Asked, String> {
                 .map_err(|why| format!("{word}: {why}"))
         };
         match word.split_once('=') {
-            Some(("--rates", rates)) => {
-                let rates = rates.split(',').map(|rate| number(rate).map(Rate));
-                asked.rates = [Ok(Rate(0))]
-                    .into_iter()
-                    .chain(rates)
-                    .collect::<Result<_, _>>()?
-            }
-            Some(("--turns", turns)) => asked.turns = number(turns)? as usize,
+            Some(("--rates", rates)) => asked.rates = Rate::all(rates)?,
+            Some(("--turns", many)) => asked.turns = turns(many)?,
             Some(("--cpus", cpus)) => asked.cpus = number(cpus)?,
             Some(("idle", seconds)) => {
                 let time = Duration::from_secs(number(seconds)?.into());
@@ -127,7 +128,16 @@ fn measures() -> Result<(), String> {
                     .cpus(asked.cpus)
                     .memory(MEMORY);
                 let machine = machine.start(LIMIT).map_err(|why| why.to_string())?;
-                let ran = once(machine, asked.cpus, work, rate)?;
+                let limit = match work {
+                    Work::Nothing(time) => RUN + *time,
+                    Work::Program(_) => RUN,
+                };
+                // Nobody asks any more either then, and the next one may measure.
+                let late = || {
+                    eprintln!("no measure: {name} hasn't come back after {limit:?}, with {rate:?}");
+                    exit(NO_MEASURE.into())
+                };
+                let ran = within(limit, late, || once(machine, asked.cpus, work, rate))?;
                 all.entry(rate).or_default().push(ran)
             }
         }
@@ -138,13 +148,16 @@ fn measures() -> Result<(), String> {
         }
     }
     if cfg!(target_os = "macos") {
-        // `shells-8`, 7 runs with both at once: 69.4 % of the looks (68.7 to 70.5) and 76.1 % of dtrace's (75.0 to 77.5). Nobody knows yet
-        // which of them is right.
-        println!("\non a Mac, waiting for a lock shows about a tenth less often than dtrace says");
+        println!("{ON_A_MAC}")
     }
     println!("\n{}", load().map_err(|why| why.to_string())?);
     Ok(())
 }
+/// What nobody can see in the table.
+const ON_A_MAC: &str = "
+A Mac can't tell that a CPU sleeps. Such a CPU counts as in the kernel, and `idle` is always 0.
+A look may see too little of whoever waits for a lock, or `dtrace` too much. In 7 runs of `shells-8` with both, and of no other program, waiting for a \
+lock was 69.4 % of the looks (68.7 to 70.5) and 76.1 % of what `dtrace` saw (75.0 to 77.5). Nobody knows yet which of them is right.";
 fn once(machine: Machine, cpus: u32, work: &Work, rate: Rate) -> Result<Ran, String> {
     let launch = match work {
         Work::Nothing(_) => None,
@@ -155,9 +168,9 @@ fn once(machine: Machine, cpus: u32, work: &Work, rate: Rate) -> Result<Ran, Str
     };
     let sums = Arc::new(Sums::default());
     let (over, is_over) = channel::<()>();
-    let asks = (NonZeroU32::new(rate.0)).map(|rate| {
+    let asks = Beat::new(rate, Instant::now()).map(|beat| {
         let (machine, to) = (machine.clone(), sums.clone());
-        thread::spawn(move || asks(&machine, to, rate, &is_over))
+        thread::spawn(move || asks(&machine, to, beat, &is_over))
     });
     let (start, busy) = (Instant::now(), cpu_time());
     match (launch, work) {
@@ -195,28 +208,21 @@ struct Rounds {
     asked: u64,
     left_out: u64,
 }
-/// Asks all CPUs so many times a second, until `is_over`.
+/// Asks all CPUs whenever a round is due, until `is_over`. That is also so if whoever has the other end panics.
 fn asks(
     machine: &Machine,
     to: Arc<dyn Sees>,
-    rate: NonZeroU32,
+    mut beat: Beat,
     is_over: &Receiver<()>,
 ) -> Result<Rounds, String> {
-    let every = Duration::from_secs(1) / rate.get();
-    let (mut rounds, mut next) = (Rounds::default(), Instant::now());
+    let mut rounds = Rounds::default();
     loop {
-        let now = Instant::now();
-        next += every;
-        if next < now {
-            rounds.left_out += 1;
-            next = now
-        }
-        if is_over.recv_timeout(next - now) != Err(RecvTimeoutError::Timeout) {
+        let (wait, missed) = beat.wait(Instant::now());
+        rounds.left_out += missed;
+        if is_over.recv_timeout(wait) != Err(RecvTimeoutError::Timeout) {
             break;
         }
-        if !machine.ask_cpus(&to) {
-            return Err("this host's CPUs can't be asked where they are yet".into());
-        }
+        machine.ask_cpus(&to).map_err(|why| why.to_string())?;
         rounds.asked += 1
     }
     machine.ask_no_more();
