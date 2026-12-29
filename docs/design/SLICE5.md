@@ -271,6 +271,8 @@ So 5.F gets the signature of `wait_or_any`: a gate with its look under the lock,
 
 **5.W, the wall clock's gate, is a layer of its own,** after 5.2 and before 5.8.
 
+**Open for 5.W, from 5.7:** what a thread still has to finish before it sleeps, such as the end of a long set that its own call has closed, is done in `signal::waits` until there is one body for every wait. Then it belongs there, so that nobody can write a wait past it.
+
 - **First its page, and a review of that page. Only then the code.** The page is about both: the gate with its alarm, and what every wait goes through from then on.
 - **Its model comes before the code too.** It has to find what the trial's model didn't: a sleeper with an earlier time comes and doesn't move the alarm. That is planted, and red in the model and in a test on the fake CPU with exact ticks.
 - **The gate is asked once, not twice, from the start,** because `pthread_cond_timedwait` goes this way.
