@@ -622,7 +622,8 @@ carrick_wire::mistakes! {
         says "ParentFirst: frames, unused ones, copies"];
     /// A frame that was taken for nothing looks like one that was needed.
     UnusedIsntCounted => ["carrick-ladder rows::whoever_writes_first_copies"
-        says "ParentBetween: frames, unused ones, copies"];
+        says "ParentBetween: frames, unused ones, copies",
+        "carrick-ladder a_handlers_frame_may_lack_either_page" says "frames of them went back unused"];
     /// Whoever writes to a shared page gets only a part of it.
     ACopyIsHalfAPage => ["carrick-ladder rows::both_write_and_neither_sees_it" says "bytes of page 0 got lost"];
     /// Whoever keeps its page may write to it again, and every CPU is interrupted for that (#5214).
@@ -690,6 +691,9 @@ carrick_wire::mistakes! {
     /// A touch has a frame, and finds no memory for the rest. Then nobody has that frame any more.
     ATouchLosesItsFrame => ["carrick-ladder a_touch_without_memory_beside_a_fork"
         says "something stayed behind"];
+    /// The same, if it has a list for its block and finds no memory for the page tables.
+    AMissingTableLosesTheList => ["carrick-ladder a_handlers_frame_may_lack_either_page"
+        says "frames are out, and it was"];
     /// Whoever changes a page of 2 MiB changes the list that another space has too.
     ASharedListIsChanged => ["carrick-ladder rows::both_write_and_neither_sees_it"
         says "a fault that never ends",

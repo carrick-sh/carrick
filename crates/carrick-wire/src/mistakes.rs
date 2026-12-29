@@ -27,6 +27,9 @@ crate::mistakes! {
     StumblesNowhere => [
         "carrick-ladder memory_may_run_out_anywhere" says "again at Clone: it has no place where memory may run out",
         "carrick-ladder every_wait_may_take_a_while" says "has no place where a wait may take a while"];
+    /// Whatever a thread has taken since its errand began counts as taken for the page that it needs now.
+    APageBeginsWithItsErrand => [
+        "carrick-ladder a_handlers_frame_may_lack_either_page" says "things had come for a page"];
     /// The kernel never finds the places of a program again. So whoever tries them one after another tries only a launch's.
     OnlyLaunchesStumble => [
         "carrick-ladder memory_may_run_out_anywhere" says "again at Clone: it got there, and nothing has happened",

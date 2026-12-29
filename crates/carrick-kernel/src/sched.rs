@@ -16,6 +16,8 @@ use carrick_sync::{
     AlarmIs, At, ChangeL, Clock, CpuL, Current, Drain, DrainList, Keep, Keeps, Law, Level, Locked,
     MaySleep, MembersL, OnCpu, Platform, RawLock, Spin, SpinLock, Timers, Top, is_apart,
 };
+#[cfg(carrick_planted)]
+use carrick_wire::ForAPage;
 use carrick_wire::{
     Count, CrashRecord, Doing, EndOfSleep, Errand, Event, Noted, Out, Stumble, WakeKind, check,
     must, stop, stumbling, wrong,
@@ -418,6 +420,12 @@ impl<A: Arch> Sys for Real<A> {
             && let Some(errand) = errand::<A>()
         {
             errand.note(what)
+        }
+    }
+    #[cfg(carrick_planted)]
+    fn for_a_page(what: ForAPage) {
+        if let Some(errand) = errand::<A>() {
+            errand.for_a_page(what)
         }
     }
     fn stays_for_a_kill() -> bool {
