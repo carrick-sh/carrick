@@ -1155,8 +1155,9 @@ struct Block<S: Sys> {
     left_behind: u8,
     /// How many pages of RAM the list names. While others have it too, nothing comes or goes, and this knows the number.
     ///
-    /// If the block [is open](Block::is_open), it doesn't count: then a page comes beside others and nobody says so here. So a fork counts
-    /// a block that has been open, and no other.
+    /// If the block [is open](Block::is_open), it doesn't count: then a page comes beside others and nobody says so here. If it isn't, whoever
+    /// brings a page or takes one says that nobody knows the number any more. So a fork counts each block where somebody has written since the
+    /// last one, or where pages have come or gone, also only for reading.
     names: InAList,
 }
 /// Which block, counted from address 0.
@@ -1418,7 +1419,7 @@ impl<S: Sys> Front<S> {
     /// brought a page beside others didn't say so.
     fn isnt_counted(&self, nr: BlockNr) {
         let block = must(self.blocks.get(&nr), NO_SLOT);
-        if block.is_open {
+        if block.is_open && !wrong!(AClosedBlockKeepsItsNumber) {
             block.names.forgets()
         }
     }
@@ -2858,7 +2859,7 @@ impl<S: Sys> Space<S> {
         nr: BlockNr,
     ) -> Result<(usize, BlockNr), Stops<NoFork>> {
         let block = must(ours.front.blocks.get(&nr), NO_SLOT);
-        // A look at 512 places. For an open block only, whose entries the fork goes over in any case.
+        // A look at 512 places, if somebody has written there since the last fork, or if pages have come or gone.
         let steps = if block.known().is_some() {
             0
         } else {
