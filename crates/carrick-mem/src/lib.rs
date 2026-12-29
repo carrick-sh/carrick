@@ -45,6 +45,8 @@ pub trait Sys: Platform {
     /// A model has only a few threads, so its machine says 1. No feature of a crate decides that: cargo would switch it on for whatever it
     /// builds beside the models too, and other tests would run another kernel than the one that ships (#5442).
     const TOLD_AT_ONCE: usize = 16;
+    /// So many who sleep by a key are woken or moved in one hold of their gate's lock. A model's machine says 1 here too.
+    const WOKEN_AT_ONCE: u32 = 64;
     /// Where everything that allocates gets its memory, so that a test can count it all, and refuse
     /// any of it. There from before the first allocation until the machine stops.
     fn memory() -> &'static Memory<Self>;

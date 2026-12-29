@@ -17,7 +17,7 @@
 //!
 //! The queue here is a sketch: a list of places under one lock of loom's, and a word for each sleeper that says how its sleep ended.
 //!
-//! **What this leaves out.** Moves between two queues: a move here goes to another key in the same one. `futexes.rs` has the order of two
+//! **What this leaves out.** Moves between two queues: a move here goes to another key in the same one. `by_key.rs` has the order of two
 //! turns, and that stays. How a thread sleeps and is woken: the gates' own scenarios have that. What a thread does that has to end while it
 //! waits for the turn: no kill ends that wait, because whoever has the turn waits for nobody.
 use carrick_wire::wrong;

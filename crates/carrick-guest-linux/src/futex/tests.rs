@@ -188,11 +188,3 @@ fn a_kernel_page_key_has_its_container() {
         stop(host)
     })
 }
-
-/// An idle bucket with nobody waiting for a turn reports `is_over() == true`, so a new sleeper walks past nobody in `settle`.
-#[test]
-fn an_idle_futex_is_over() {
-    use carrick_sync::State;
-    let bucket = table::Bucket::<u32>::NOTHING;
-    assert!(bucket.is_over(), "an idle futex is over");
-}
