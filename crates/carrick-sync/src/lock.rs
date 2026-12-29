@@ -417,6 +417,11 @@ pub enum Upgrade<E> {
 }
 /// Only at `LayoutL`, the one level whose holder may sleep but can't wait for ever.
 impl<T, P: Platform> RwMutex<T, LayoutL, P> {
+    /// For a destructor, which has the value to itself.
+    pub fn last_look<R>(&mut self, f: impl FnOnce(&mut T) -> R) -> R {
+        // SAFETY: we have the only reference.
+        self.value.with(|v| f(unsafe { &mut *v }))
+    }
     pub fn new(value: T) -> Self {
         RwMutex {
             turn: Gate::new(RwTurn::default()),

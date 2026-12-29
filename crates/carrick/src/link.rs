@@ -7,14 +7,14 @@
 //! Nothing that a slot says is believed. The host has its own list of the slots that are out, and of the
 //! streams and offers. What no correct kernel can send stops the machine (`DESIGN.md` 4.8).
 use crate::{
-    backend::Vm,
+    backend::{self, Vm},
     jobs::{Board, Sent},
     lock,
 };
 use carrick_machine::{
     Backend, BackendFault, Bell, Cpu, CpuId, CpuStood, Crash, EntryState, GuestRam, HaltCode,
-    ImageFile, KernelStood, MapError, Next, Note, Noted, Owed, Roster, Seat, Stand, Stop, counts,
-    crashes, rings, run_cpu, trace, wall_at_zero_if_prompt, wall_clock,
+    ImageFile, KernelStood, MapError, Next, Note, Noted, Owed, Roster, Seat, Sees, Stand, Stop,
+    counts, crashes, rings, run_cpu, trace, wall_at_zero_if_prompt, wall_clock,
 };
 use carrick_wire::{
     BadSlot, BootRecord, Count, CpuRings, Gpa, HostError, Racy, Reply, Request, SLOTS, Slot,
@@ -22,7 +22,7 @@ use carrick_wire::{
 };
 use std::{
     collections::TryReserveError,
-    hint, io,
+    fmt, hint, io,
     num::NonZeroU64,
     ops::Range,
     os::fd::AsRawFd,
@@ -38,6 +38,24 @@ use std::{
 pub(crate) struct Bad {
     pub why: String,
     pub reply: Option<ReplyTo>,
+}
+
+/// Why no CPU was asked where it is. Then nobody hears anything.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NotAsked {
+    /// This host's CPUs can't say it yet, however often somebody asks.
+    NotOnThisHost,
+    /// The machine is over, or its kernel isn't there yet.
+    NoMachine,
+}
+impl fmt::Display for NotAsked {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            NotAsked::NotOnThisHost => "this host's CPUs can't be asked where they are yet",
+            NotAsked::NoMachine => "the machine is over, so none of its CPUs can be asked",
+        })
+    }
 }
 
 /// What a machine's CPUs report to. It is its bell.
@@ -209,6 +227,10 @@ impl Link {
     pub fn image_area(&self) -> Option<Range<Gpa>> {
         Some(self.wire.get()?.record.images())
     }
+    /// For whoever looks at the kernel from outside. `None` before it is there.
+    pub fn inside(&self) -> Option<Inside> {
+        self.wire.get().cloned().map(Inside)
+    }
     /// All of the guest's RAM, as it is now.
     pub fn memory(&self) -> Option<Vec<u8>> {
         let ram = &self.wire.get()?.ram;
@@ -340,6 +362,26 @@ struct Wire {
     out: Vec<AtomicBool>,
     /// Several threads may answer the same CPU. This is one for each.
     senders: Vec<Mutex<()>>,
+}
+/// A machine's kernel, seen from outside, for our own tools. It keeps the machine's memory, and not the machine.
+#[doc(hidden)]
+#[derive(Clone)]
+pub struct Inside(Arc<Wire>);
+impl Inside {
+    /// One round: asks every CPU where it is, and doesn't wait. `to` hears it from each of them, on that CPU's own thread.
+    ///
+    /// Only one may ask a machine at a time. A CPU has room for one question, so whoever comes second makes the first one's late, and
+    /// [`ask_no_more`](Inside::ask_no_more) ends everybody's.
+    pub fn ask_cpus(&self, to: &Arc<dyn Sees>) -> Result<(), NotAsked> {
+        let cpus = (0..self.0.record.cpus).map(CpuId);
+        let asked = self.0.with_vm(|vm| backend::ask(vm, cpus, to));
+        // Only here does `to` hear of those that won't answer. The end of the machine needs the lock that `with_vm` had.
+        asked.unwrap_or(Err(NotAsked::NoMachine)).map(drop)
+    }
+    /// Nobody asks any more. A CPU that hasn't answered yet was too late, and `to` hears that.
+    pub fn ask_no_more(&self) {
+        drop(self.0.with_vm(backend::asks_no_more));
+    }
 }
 impl Wire {
     fn new(vm: Arc<Vm>, record: BootRecord) -> Wire {
@@ -485,8 +527,10 @@ impl Wire {
     fn disconnect(&self) -> Vec<Crash> {
         let gone = Hypervisor::Gone(self.says());
         let mut vm = self.vm.write().unwrap_or_else(PoisonError::into_inner);
-        *vm = gone;
+        let last = std::mem::replace(&mut *vm, gone);
         drop(vm);
+        // It may still have a question to end, and nobody else waits for whoever asked that.
+        drop(last);
         crashes(&self.ram, &self.record)
     }
 }

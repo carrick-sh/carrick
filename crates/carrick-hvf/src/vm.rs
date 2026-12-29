@@ -3,8 +3,8 @@ use crate::{HvfCpu, check};
 use applevisor_sys::*;
 use carrick_machine::{
     Backend, Bell, Counter, CpuError, CpuId, CreateError, EntryState, Gpa, GuestRam, HostFacts,
-    HostTicks, ImageFile, Images, Kick, Machine, MapError, RAM_BASE, Seat, Ticks, VmConfig,
-    most_ram,
+    HostTicks, ImageFile, Images, Kick, Lookout, Machine, MapError, RAM_BASE, Seat, Ticks,
+    VmConfig, most_ram,
 };
 use carrick_wire::{MAX_CPUS, arm64};
 use std::{
@@ -15,7 +15,7 @@ use std::{
     sync::{
         Arc,
         atomic::{
-            AtomicU64,
+            AtomicBool, AtomicU64,
             Ordering::{Relaxed, SeqCst},
             fence,
         },
@@ -33,6 +33,10 @@ pub struct Hvf {
     pub(crate) counter: Counter,
     /// Every return of `hv_vcpu_run`, on all CPUs.
     pub(crate) exits: AtomicU64,
+    /// Who wants to know where a CPU is.
+    pub(crate) lookout: Lookout,
+    /// For each CPU: somebody has asked it, so it's worth the lock to see who.
+    pub(crate) asked: Vec<AtomicBool>,
 }
 
 // The interrupt controller, below RAM. The redistributors come last, because the hypervisor makes
@@ -84,6 +88,8 @@ impl Backend for Hvf {
             kicks: (0..cfg.cpus.get()).map(|_| Kick::new()).collect(),
             counter,
             exits: AtomicU64::new(0),
+            lookout: Lookout::new(cfg.cpus),
+            asked: (0..cfg.cpus.get()).map(|_| false.into()).collect(),
         };
         Ok((hvf, facts))
     }

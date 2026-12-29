@@ -1078,7 +1078,8 @@ fn two_forks_of_one_space(cx: &mut Cx) {
 /// remember the right that a fork has just taken. Then both writes come before the end of the fork, and the child has both.
 fn a_child_sees_one_moment(cx: &mut Cx) {
     static MIDDLE: Meeting = Meeting::new("a thread writes twice in the middle of a fork");
-    const LAST: usize = 15 * 512;
+    // The fork first counts what these six lists name, eight steps for each. It pauses once it has gone over the first one's entries too.
+    const LAST: usize = 5 * 512;
     let mut forks = (cx.cpu.0 == 0).then(|| MIDDLE.stays(cx.rounds()));
     let mut writes = (cx.cpu.0 == 1).then(|| MIDDLE.comes(cx.rounds()));
     let space = Active::shared(cx).leave();

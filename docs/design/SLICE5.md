@@ -88,7 +88,7 @@ Not in it: N6 (memory after N and 2N rounds), because the runner checks that aro
 | **5.1** | A handler that runs | **yes, but for step d:** who sent the signal, and `ask` | – |
 | **5.2** | A handler for a fault | no | – |
 | **5.F** | The signatures that several pieces share | yes, but for `Shown` | – |
-| **5.3** | Signals and threads | **most of it.** Left: the law as a model of its own, and the programs of the list | 5.F, 5.2 |
+| **5.3** | Signals and threads | **all but five programs** of the list, which wait for 5.10 and 5.4. The law has a test of 2,000 orders, and no loom model | 5.F, 5.2 |
 | **5.4** | Values, queues, and waiting for a signal | no | 5.3 |
 | **5.5** | Stop and continue | no. A signal that stops counts as unwritten | 5.3, 5.10's `stat` |
 | **5.6** | Waiting for many: `poll`, `select`, `eventfd` | `poll` for one descriptor without a time | 5.F, the lock's split |
@@ -333,12 +333,12 @@ struct OfOne<P>   { /* as it is, and: */ waits_for: SignalSet, values: Values } 
 | | Layer | Red first |
 |---|---|---|
 | **a** | **Built.** The law is looked at after each hold of `walks_that_take_turns_miss_nobody`, in 2,000 random orders that come out the same each time: a thread that blocks the signal or has begun to leave as the walk stands before it, a second signal during the walk, and `execve` in the middle. `each_order_of_leaving_misses_nobody` tries on purpose who goes first of three that leave | Planted, because the code was right already: `NobodyAnswersAfterABlock`, `TheDeadStillAnswer`, `TheLastToLeaveGoes`. The third of the plan, a thread that lets the signal through behind the walk and isn't told, was there as `UnblockDoesntLook` |
-| **b** | The programs of the list, `schedaffinitysibling` and `schedaffinitythreads` first: `sched_setaffinity` of another thread is there. And `SA_NOCLDWAIT` with a handler: that nothing is left to wait for is built *(record: `clone3-signals`)*, and `no_zombies` asks what its handler hears | each |
+| **b** | **As far as it can be.** `schedaffinitysibling`, `schedaffinitythreads`, `no_zombies`, `mtforkcorrupt` and eleven other cases of slice 5 are right and stay so. `xthreadsig`, `procsignalmask`, `procsignalmulti` and `sigsuspendxthread` lack only `/proc/<pid>/task/<tid>/stat` (5.10), and `mtsigrelease` lacks `rt_sigtimedwait` too (5.4). Whoever builds these takes the programs along | each |
 
 - **`tkill` to the first thread after it has ended** answers 0 and does nothing *(asked once)*.
 - **A signal that ends or stops the process** counts for all threads, whoever takes it. But if every thread holds it back, it waits, as any other.
 - **After `vfork`** we differ from Linux on purpose, and `docs/linux.md` says how. *(record)*
-- **What it costs.** A walk with 1,000 threads, of which only the last takes the signal, is 16 holds of 64 looks. The usual server is like that. Count it, and time one `kill` (section 4, item 2).
+- **What it costs.** A walk with 1,000 threads, of which only the last takes the signal, is 16 holds of 64 looks. The usual server is like that. `the_last_of_a_thousand_threads_is_found` counts them. How long one `kill` takes is in section 4, item 2.
 
 *Tests:* the layers above, and `mtsigrelease`, `xthreadsig`, `procsignalmask`, `procsignalmulti`, `sigsuspendxthread`, `mtforkcorrupt`.
 
@@ -632,7 +632,7 @@ fn passed(set: &mut Set, now: Ticks) -> u64;
 
 *Files:* `proc.rs` (new). A file of the namespace gets a kind whose bytes are made at `open`. None is there today *(code)*.
 
-`/proc/<pid>/stat`, `/proc/<pid>/task/<tid>/stat` (the matrix of stops needs it) and `/proc/<pid>/task` *(from the traces)*. `stat` has 52 fields (proc_pid_stat(5)). What we don't know is 0, and `docs/linux.md` lists it. The letter for the state comes from the thread's word: R, S and Z. **This lands before 5.5,** whose matrix reads it, and 5.5 adds T. **A look must not wake or stop anybody:** it reads under the family's and the signals' lock, and copies out before it writes. `DESIGN.md`'s table of files has `/proc/<pid>/task/<tid>/syscall` in this slice too, but no program of the list opens it. It waits until a program does.
+`/proc/<pid>/stat`, `/proc/<pid>/task/<tid>/stat` (the matrix of stops needs it) and `/proc/<pid>/task` *(from the traces)*. `stat` has 52 fields (proc_pid_stat(5)). What we don't know is 0, and `docs/linux.md` lists it. The letter for the state comes from the thread's word: R, S and Z. **This lands before 5.5,** whose matrix reads it, and 5.5 adds T. **A look must not wake or stop anybody:** it reads under the family's and the signals' lock, and copies out before it writes. `DESIGN.md`'s table of files has `/proc/<pid>/task/<tid>/syscall` in this slice too. No old program opens it, but our own do: `shared_proc.rs` reads there whether another thread sleeps in its call. `several_signals`, `handler_helps` and others wait for this file.
 
 *Planted:* `AStoppedOneSleeps`, `TheNameEndsTheField` (a program's name may have a bracket and a space).
 
@@ -662,7 +662,7 @@ fn passed(set: &mut Set, now: Ticks) -> u64;
 
 **1. One way to wait for more than one thing?** Answered by the trial (5.F). *Still open:* what the extra holds cost `pthread_cond_timedwait`, measured when the wall clock's gate is built.
 
-**2. How long is the walk that finds a thread for a signal?** Count the looks and the holds with 1,000 threads of which only the last takes it, and time one `kill`. *If it's too long,* each signal remembers who took it last, and that one is asked right after the first thread.
+**2. How long is the walk that finds a thread for a signal?** Count the looks and the holds with 1,000 threads of which only the last takes it, and time one `kill`. *If it's too long,* each signal remembers who took it last, and that one is asked right after the first thread. **Measured** on KVM with two CPUs, 2,000 times each, on 2026-12-29: 16 holds, and one `kill` takes 64 to 68 µs. With 2 or 100 threads it takes 17 to 23 µs. In Docker it is 3 to 5 µs, however many threads there are. So a walk past 1,000 threads costs about 48 µs, in holds of about 3 µs each, and no program that we time has so many threads that hold a signal back. *Still open:* whether that is worth the memory of who took it last. It would also change who gets a signal that several could take, and real Linux has to be asked about that first.
 
 **3. Many times at once.** A clock's queue is a list, and a new time looks for its place from the back. 10,000 timers that are set again and again walk in one hold of the lock. *My choice:* build 5.8 on the list, with a test that counts the looks for 1,000 and for 10,000 `timerfd`. If a hold is over its 6,000 steps, the tree of #5168 comes back, with this test as its reason. Its places may not all lie on stacks: a `Node` has one too.
 
