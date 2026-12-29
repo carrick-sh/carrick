@@ -1020,48 +1020,91 @@ pub enum TranslateError {
 /// Host instruction encoders (DDI0487G.a C6.2).
 pub mod encode {
     pub const SP: u32 = 31;
-    /// The seven bits in which an instruction for a pair has its offset, as a signed number of registers. Whoever wants to go
-    /// further needs another base: with the upper bits cut off, it would reach the other side of it (#5486).
-    const fn pair_offset(bytes: i32, register: i32) -> u32 {
-        assert!(bytes % register == 0, "a pair between two places");
-        let registers = bytes / register;
+    use carrick_wire::wrong;
+
+    /// Every number that goes into an instruction comes through here, but for those of registers. With its upper bits cut off,
+    /// it would make another instruction, without a word (#5486).
+    #[track_caller]
+    fn fits(it_does: bool, number: i64) {
         assert!(
-            -64 <= registers && registers < 64,
-            "a pair is out of its base's reach"
+            it_does || wrong!(NumbersAreCutOff),
+            "{number} doesn't fit into its instruction"
         );
-        (registers as u32) & 0x7f
+    }
+    /// `number` in units of `step`, in a field of so many bits that has no sign.
+    #[track_caller]
+    fn unsigned(number: u32, step: u32, bits: u32) -> u32 {
+        let units = number / step;
+        fits(
+            number.is_multiple_of(step) && units < 1 << bits,
+            number.into(),
+        );
+        units & ((1 << bits) - 1)
+    }
+    /// The same for a field with a sign.
+    #[track_caller]
+    fn signed(number: i64, step: i64, bits: u32) -> u32 {
+        let (units, reach) = (number / step, 1 << (bits - 1));
+        fits(
+            number % step == 0 && (-reach..reach).contains(&units),
+            number,
+        );
+        units as u32 & ((1 << bits) - 1)
+    }
+    /// The offset for a pair, as a signed number of registers. Whoever wants to go further needs another base.
+    #[track_caller]
+    fn pair_offset(bytes: i32, register: i32) -> u32 {
+        signed(bytes.into(), register.into(), 7)
+    }
+    /// Where a conditional branch goes, in instructions from itself: `B.cond`, `CBZ` and `CBNZ`.
+    #[track_caller]
+    pub(super) fn conditional(words: i64) -> u32 {
+        signed(words, 1, 19) << 5
+    }
+    /// The same for `TBZ` and `TBNZ`.
+    #[track_caller]
+    pub(super) fn of_a_bit(words: i64) -> u32 {
+        signed(words, 1, 14) << 5
     }
     /// STP Xt1, Xt2, [Xn|SP, #imm] (signed offset).
-    pub const fn stp(rt: u32, rt2: u32, rn: u32, offset: i32) -> u32 {
+    #[track_caller]
+    pub fn stp(rt: u32, rt2: u32, rn: u32, offset: i32) -> u32 {
         0xa900_0000 | (pair_offset(offset, 8) << 15) | (rt2 << 10) | (rn << 5) | rt
     }
     /// STP Xt1, Xt2, [Xn|SP, #imm]! (pre-index).
-    pub const fn stp_pre(rt: u32, rt2: u32, rn: u32, offset: i32) -> u32 {
+    #[track_caller]
+    pub fn stp_pre(rt: u32, rt2: u32, rn: u32, offset: i32) -> u32 {
         0xa980_0000 | (pair_offset(offset, 8) << 15) | (rt2 << 10) | (rn << 5) | rt
     }
     /// LDP Xt1, Xt2, [Xn|SP, #imm] (signed offset).
-    pub const fn ldp(rt: u32, rt2: u32, rn: u32, offset: i32) -> u32 {
+    #[track_caller]
+    pub fn ldp(rt: u32, rt2: u32, rn: u32, offset: i32) -> u32 {
         0xa940_0000 | (pair_offset(offset, 8) << 15) | (rt2 << 10) | (rn << 5) | rt
     }
     /// LDP Xt1, Xt2, [Xn|SP], #imm (post-index).
-    pub const fn ldp_post(rt: u32, rt2: u32, rn: u32, offset: i32) -> u32 {
+    #[track_caller]
+    pub fn ldp_post(rt: u32, rt2: u32, rn: u32, offset: i32) -> u32 {
         0xa8c0_0000 | (pair_offset(offset, 8) << 15) | (rt2 << 10) | (rn << 5) | rt
     }
     /// STP Qt1, Qt2, [Xn|SP, #imm] (signed offset).
-    pub const fn stp_q(rt: u32, rt2: u32, rn: u32, offset: i32) -> u32 {
+    #[track_caller]
+    pub fn stp_q(rt: u32, rt2: u32, rn: u32, offset: i32) -> u32 {
         0xad00_0000 | (pair_offset(offset, 16) << 15) | (rt2 << 10) | (rn << 5) | rt
     }
     /// LDP Qt1, Qt2, [Xn|SP, #imm] (signed offset).
-    pub const fn ldp_q(rt: u32, rt2: u32, rn: u32, offset: i32) -> u32 {
+    #[track_caller]
+    pub fn ldp_q(rt: u32, rt2: u32, rn: u32, offset: i32) -> u32 {
         stp_q(rt, rt2, rn, offset) | (1 << 22)
     }
     /// STP Qt1, Qt2, [Xn|SP, #imm]! (pre-index).
-    pub const fn stp_q_pre(rt: u32, rt2: u32, rn: u32, offset: i32) -> u32 {
+    #[track_caller]
+    pub fn stp_q_pre(rt: u32, rt2: u32, rn: u32, offset: i32) -> u32 {
         stp_q(rt, rt2, rn, offset) | (1 << 23)
     }
     /// STR Xt, [Xn|SP, #imm] (unsigned offset).
-    pub const fn str(rt: u32, rn: u32, offset: u32) -> u32 {
-        0xf900_0000 | ((offset / 8) << 10) | (rn << 5) | rt
+    #[track_caller]
+    pub fn str(rt: u32, rn: u32, offset: u32) -> u32 {
+        0xf900_0000 | (unsigned(offset, 8, 12) << 10) | (rn << 5) | rt
     }
     pub const DMB_ISHLD: u32 = 0xd503_39bf;
     pub const ISB: u32 = 0xd503_3fdf;
@@ -1074,22 +1117,26 @@ pub mod encode {
         0xaa00_0000 | (rm << 16) | (rn << 5) | rd
     }
     /// STR Wt, [Xn|SP, #imm] (unsigned offset).
-    pub const fn str_w(rt: u32, rn: u32, offset: u32) -> u32 {
-        0xb900_0000 | ((offset / 4) << 10) | (rn << 5) | rt
+    #[track_caller]
+    pub fn str_w(rt: u32, rn: u32, offset: u32) -> u32 {
+        0xb900_0000 | (unsigned(offset, 4, 12) << 10) | (rn << 5) | rt
     }
     /// LDR Xt, [Xn|SP, #imm] (unsigned offset).
-    pub const fn ldr(rt: u32, rn: u32, offset: u32) -> u32 {
-        0xf940_0000 | ((offset / 8) << 10) | (rn << 5) | rt
+    #[track_caller]
+    pub fn ldr(rt: u32, rn: u32, offset: u32) -> u32 {
+        0xf940_0000 | (unsigned(offset, 8, 12) << 10) | (rn << 5) | rt
     }
     /// ADD Xd|SP, Xn|SP, #imm12 (MOV to or from SP when imm12 = 0).
-    pub const fn add_imm(rd: u32, rn: u32, imm12: u32) -> u32 {
-        0x9100_0000 | (imm12 << 10) | (rn << 5) | rd
+    #[track_caller]
+    pub fn add_imm(rd: u32, rn: u32, imm12: u32) -> u32 {
+        0x9100_0000 | (unsigned(imm12, 1, 12) << 10) | (rn << 5) | rd
     }
     pub(super) const fn eor(rd: u32, rn: u32, rm: u32) -> u32 {
         0xca00_0000 | (rm << 16) | (rn << 5) | rd
     }
-    pub(super) const fn eor_lsr(rd: u32, rn: u32, rm: u32, shift: u32) -> u32 {
-        eor(rd, rn, rm) | (1 << 22) | (shift << 10)
+    #[track_caller]
+    pub(super) fn eor_lsr(rd: u32, rn: u32, rm: u32, shift: u32) -> u32 {
+        eor(rd, rn, rm) | (1 << 22) | (unsigned(shift, 1, 6) << 10)
     }
     pub(super) const fn add(rd: u32, rn: u32, rm: u32) -> u32 {
         0x8b00_0000 | (rm << 16) | (rn << 5) | rd
@@ -1098,27 +1145,37 @@ pub mod encode {
     pub(super) const fn sub(rd: u32, rn: u32, rm: u32) -> u32 {
         0xcb00_0000 | (rm << 16) | (rn << 5) | rd
     }
-    pub(super) const fn ubfx(rd: u32, rn: u32, lsb: u32, width: u32) -> u32 {
-        0xd340_0000 | (lsb << 16) | ((lsb + width - 1) << 10) | (rn << 5) | rd
+    #[track_caller]
+    pub(super) fn ubfx(rd: u32, rn: u32, lsb: u32, width: u32) -> u32 {
+        let lsb = unsigned(lsb, 1, 6);
+        fits(0 < width && width <= 64 - lsb, width.into());
+        0xd340_0000 | (lsb << 16) | (((lsb + width - 1) & 63) << 10) | (rn << 5) | rd
     }
-    pub(super) const fn cbz(rt: u32, nonzero: bool, words: usize) -> u32 {
-        0xb400_0000 | ((nonzero as u32) << 24) | ((words as u32) << 5) | rt
+    #[track_caller]
+    pub(super) fn cbz(rt: u32, nonzero: bool, words: usize) -> u32 {
+        0xb400_0000 | ((nonzero as u32) << 24) | conditional(words as i64) | rt
     }
     /// TBNZ Rt, #bit, label (C6.2.323), `words` forward from this instruction.
-    pub(super) const fn tbnz(rt: u32, bit: u32, words: usize) -> u32 {
-        0x3700_0000
-            | (((bit >> 5) & 1) << 31)
-            | ((bit & 0x1f) << 19)
-            | (((words as u32) & 0x3fff) << 5)
-            | rt
+    #[track_caller]
+    pub(super) fn tbnz(rt: u32, bit: u32, words: usize) -> u32 {
+        let bit = unsigned(bit, 1, 6);
+        0x3700_0000 | ((bit >> 5) << 31) | ((bit & 0x1f) << 19) | of_a_bit(words as i64) | rt
     }
     /// MOVZ Xd, #imm16, LSL #(16 * hw).
-    pub const fn movz(rd: u32, imm16: u16, hw: u32) -> u32 {
-        0xd280_0000 | (hw << 21) | ((imm16 as u32) << 5) | rd
+    #[track_caller]
+    pub fn movz(rd: u32, imm16: u16, hw: u32) -> u32 {
+        0xd280_0000 | (unsigned(hw, 1, 2) << 21) | ((imm16 as u32) << 5) | rd
+    }
+    /// The number of an exit, in one MOVZ.
+    #[track_caller]
+    pub(super) fn exit_number(rd: u32, index: usize) -> u32 {
+        fits(index <= u16::MAX.into(), index as i64);
+        movz(rd, index as u16, 0)
     }
     /// MOVK Xd, #imm16, LSL #(16 * hw).
-    pub const fn movk(rd: u32, imm16: u16, hw: u32) -> u32 {
-        0xf280_0000 | (hw << 21) | ((imm16 as u32) << 5) | rd
+    #[track_caller]
+    pub fn movk(rd: u32, imm16: u16, hw: u32) -> u32 {
+        0xf280_0000 | (unsigned(hw, 1, 2) << 21) | ((imm16 as u32) << 5) | rd
     }
     /// MRS Xt, NZCV (op0=3, op1=3, CRn=4, CRm=2, op2=0).
     pub const fn mrs_nzcv(rt: u32) -> u32 {
@@ -1141,8 +1198,9 @@ pub mod encode {
         0xd51b_4420 | rt
     }
     /// B label, `offset` in bytes from this word.
-    pub const fn b(offset: i64) -> u32 {
-        0x1400_0000 | (((offset / 4) as u32) & 0x03ff_ffff)
+    #[track_caller]
+    pub fn b(offset: i64) -> u32 {
+        0x1400_0000 | signed(offset, 4, 26)
     }
     pub(super) const fn br(rn: u32) -> u32 {
         0xd61f_0000 | (rn << 5)
@@ -1153,15 +1211,24 @@ pub mod encode {
     pub(super) const fn and(rd: u32, rn: u32, rm: u32) -> u32 {
         0x8a00_0000 | (rm << 16) | (rn << 5) | rd
     }
-    pub(super) const fn sub_imm(rd: u32, rn: u32, imm12: u32) -> u32 {
-        0xd100_0000 | (imm12 << 10) | (rn << 5) | rd
+    #[track_caller]
+    pub(super) fn sub_imm(rd: u32, rn: u32, imm12: u32) -> u32 {
+        0xd100_0000 | (unsigned(imm12, 1, 12) << 10) | (rn << 5) | rd
     }
     /// `ADD Xd, Xn, Rm, <option> #amount` (extended register, C6.2.3).
-    pub(super) const fn add_ext(rd: u32, rn: u32, rm: u32, option: u32, amount: u32) -> u32 {
-        0x8b20_0000 | (rm << 16) | (option << 13) | (amount << 10) | (rn << 5) | rd
+    #[track_caller]
+    pub(super) fn add_ext(rd: u32, rn: u32, rm: u32, option: u32, amount: u32) -> u32 {
+        fits(amount <= 4, amount.into());
+        0x8b20_0000
+            | (rm << 16)
+            | (unsigned(option, 1, 3) << 13)
+            | ((amount & 7) << 10)
+            | (rn << 5)
+            | rd
     }
-    pub(super) const fn add_shift(rd: u32, rn: u32, rm: u32, shift: u32) -> u32 {
-        add(rd, rn, rm) | (shift << 10)
+    #[track_caller]
+    pub(super) fn add_shift(rd: u32, rn: u32, rm: u32, shift: u32) -> u32 {
+        add(rd, rn, rm) | (unsigned(shift, 1, 6) << 10)
     }
     /// RET (X30).
     pub const RET: u32 = 0xd65f_03c0;
@@ -1348,10 +1415,10 @@ fn relocate_conditional(i: &GuestInstruction, offset: i64) -> Option<u32> {
     let words = offset / 4;
     match i.instruction {
         Instruction::Branch(Branch::Conditional { .. } | Branch::Compare { .. }) => {
-            Some((i.word & 0xff00_001f) | (((words as u32) & 0x7ffff) << 5))
+            Some((i.word & 0xff00_001f) | encode::conditional(words))
         }
         Instruction::Branch(Branch::Test { .. }) => {
-            Some((i.word & 0xfff8_001f) | (((words as u32) & 0x3fff) << 5))
+            Some((i.word & 0xfff8_001f) | encode::of_a_bit(words))
         }
         _ => None,
     }
@@ -1389,7 +1456,7 @@ impl Emitter {
         let index = self.exits.len();
         self.exits.push(exit);
         self.words.push(encode::stp(0, 1, SP, 0));
-        self.words.push(encode::movz(0, index as u16, 0));
+        self.words.push(encode::exit_number(0, index));
         self.sites.push(self.words.len());
         self.words.push(0);
         index
@@ -1554,7 +1621,7 @@ impl Emitter {
     }
 
     fn branch_to_chain(&mut self, index: usize) {
-        self.words.push(encode::movz(1, index as u16, 0));
+        self.words.push(encode::exit_number(1, index));
         self.words.push(encode::str(1, SP, frame::CHAIN_EXIT));
         self.chain_sites.push(self.words.len());
         self.words.push(0);
@@ -2951,17 +3018,161 @@ mod inline_pair_tests {
         assert!(!behind.contains(&encode::stp(0, 1, SP, 0)));
     }
 
-    /// An offset that doesn't fit into an instruction for a pair is never cut off (#5486).
-    ///
-    /// No mistake: without the check this wants a panic, and gets none.
+    /// A number that doesn't fit into its instruction is never cut off (#5486, #5501): the first and the last that fit, and those
+    /// next to them.
     #[test]
-    fn a_pair_out_of_reach_is_refused() {
-        let encodes = |offset| std::panic::catch_unwind(|| encode::ldp_q(30, 31, SP, offset)).ok();
-        assert_eq!(encodes(1_008), Some(0xad5f_fffe));
-        assert_eq!(encodes(-1_024), Some(0xad60_7ffe));
-        for offset in [1_024, -1_040, 8] {
-            assert_eq!(encodes(offset), None, "{offset} was cut off");
-        }
+    fn a_number_out_of_reach_is_refused() {
+        type Encode<'a> = &'a dyn Fn(i64) -> u32;
+        let mut cut_off = Vec::new();
+        let mut check = |name: &str, fit: &[(i64, u32)], refused: &[i64], encode: Encode<'_>| {
+            let encodes = |number| {
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| encode(number))).ok()
+            };
+            for &(number, word) in fit {
+                assert_eq!(encodes(number), Some(word), "{name} {number}");
+            }
+            let taken = refused.iter().filter(|&&n| encodes(n).is_some());
+            cut_off.extend(taken.map(|number| format!("{name} {number}")));
+        };
+        use encode::*;
+        let moved = |word: u32, words: i64| {
+            let own = GuestInstruction::decode(ProgramCounter(0x1000), word);
+            relocate_conditional(&own, 4 * words).expect("a conditional branch")
+        };
+        // The words are what the GNU assembler makes of each.
+        check(
+            "a pair of vectors",
+            &[(1_008, 0xad5f_fffe), (-1_024, 0xad60_7ffe)],
+            &[1_024, -1_040, 8],
+            &|n| ldp_q(30, 31, SP, n as i32),
+        );
+        check(
+            "a pair",
+            &[(504, 0xa91f_87e0), (-512, 0xa920_07e0)],
+            &[512, -520, 4],
+            &|n| stp(0, 1, SP, n as i32),
+        );
+        check(
+            "STP before",
+            &[(-512, 0xa9a0_07e0)],
+            &[512, -520, 4],
+            &|n| stp_pre(0, 1, SP, n as i32),
+        );
+        check("LDP", &[(504, 0xa95f_87e0)], &[512, -520, 4], &|n| {
+            ldp(0, 1, SP, n as i32)
+        });
+        check("LDP after", &[(504, 0xa8df_87e0)], &[512, -520, 4], &|n| {
+            ldp_post(0, 1, SP, n as i32)
+        });
+        check(
+            "STP of vectors",
+            &[(1_008, 0xad1f_fffe)],
+            &[1_024, -1_040, 8],
+            &|n| stp_q(30, 31, SP, n as i32),
+        );
+        check(
+            "STP of vectors before",
+            &[(-1_024, 0xada0_7ffe)],
+            &[1_024, -1_040, 8],
+            &|n| stp_q_pre(30, 31, SP, n as i32),
+        );
+        check(
+            "LDR",
+            &[(0, 0xf940_03e1), (32_760, 0xf97f_ffe1)],
+            &[32_768, 4],
+            &|n| ldr(1, SP, n as u32),
+        );
+        check("STR", &[(32_760, 0xf93f_ffe1)], &[32_768, 4], &|n| {
+            str(1, SP, n as u32)
+        });
+        check(
+            "STR of 4 bytes",
+            &[(16_380, 0xb93f_ffe1)],
+            &[16_384, 2],
+            &|n| str_w(1, SP, n as u32),
+        );
+        check("ADD of a number", &[(4_095, 0x913f_ffe1)], &[4_096], &|n| {
+            add_imm(1, SP, n as u32)
+        });
+        check("SUB of a number", &[(4_095, 0xd13f_fc41)], &[4_096], &|n| {
+            sub_imm(1, 2, n as u32)
+        });
+        check(
+            "UBFX from bit 0, so many bits",
+            &[(64, 0xd340_fc41)],
+            &[0, 65],
+            &|n| ubfx(1, 2, 0, n as u32),
+        );
+        check("UBFX of one bit, bit", &[(63, 0xd37f_fc41)], &[64], &|n| {
+            ubfx(1, 2, n as u32, 1)
+        });
+        check(
+            "UBFX from bit 60, so many bits",
+            &[(4, 0xd37c_fc41)],
+            &[5, 8],
+            &|n| ubfx(1, 2, 60, n as u32),
+        );
+        check("MOVZ of quarter", &[(3, 0xd2e0_0021)], &[4], &|n| {
+            movz(1, 1, n as u32)
+        });
+        check("MOVK of quarter", &[(3, 0xf2e0_0021)], &[4], &|n| {
+            movk(1, 1, n as u32)
+        });
+        check(
+            "MOVZ of an exit",
+            &[(65_535, 0xd29f_ffe1)],
+            &[65_536],
+            &|n| exit_number(1, n as usize),
+        );
+        check("EOR with LSR", &[(63, 0xca43_fc41)], &[64], &|n| {
+            eor_lsr(1, 2, 3, n as u32)
+        });
+        check("ADD with LSL", &[(63, 0x8b03_fc41)], &[64], &|n| {
+            add_shift(1, 2, 3, n as u32)
+        });
+        check("ADD with UXTX", &[(4, 0x8b23_7041)], &[5], &|n| {
+            add_ext(1, 2, 3, 0b011, n as u32)
+        });
+        check("ADD with kind", &[(7, 0x8b23_e041)], &[8], &|n| {
+            add_ext(1, 2, 3, n as u32, 0)
+        });
+        check("CBZ", &[(262_143, 0xb47f_ffe1)], &[262_144], &|n| {
+            cbz(1, false, n as usize)
+        });
+        check("CBNZ", &[(262_143, 0xb57f_ffe1)], &[262_144], &|n| {
+            cbz(1, true, n as usize)
+        });
+        check("TBNZ", &[(8_191, 0xb7fb_ffe1)], &[8_192], &|n| {
+            tbnz(1, 63, n as usize)
+        });
+        check("TBNZ of bit", &[(63, 0xb7fb_ffe1)], &[64], &|n| {
+            tbnz(1, n as u32, 8_191)
+        });
+        check(
+            "B",
+            &[(134_217_724, 0x15ff_ffff), (-134_217_728, 0x1600_0000)],
+            &[134_217_728, -134_217_732, 2],
+            &b,
+        );
+        check(
+            "a program's B.EQ",
+            &[(262_143, 0x547f_ffe0), (-262_144, 0x5480_0000)],
+            &[262_144, -262_145],
+            &|n| moved(0x5400_0000, n),
+        );
+        check(
+            "a program's CBZ",
+            &[(262_143, 0xb47f_ffe1)],
+            &[262_144, -262_145],
+            &|n| moved(0xb400_0001, n),
+        );
+        check(
+            "a program's TBZ",
+            &[(8_191, 0x361b_ffe1), (-8_192, 0x361c_0001)],
+            &[8_192, -8_193],
+            &|n| moved(0x3618_0001, n),
+        );
+        assert!(cut_off.is_empty(), "these were cut off: {cut_off:#?}");
     }
 
     #[test]

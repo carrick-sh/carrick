@@ -1,0 +1,35 @@
+{
+  "program": "bytes_alone",
+  "arch": "aarch64",
+  "program_sha256": "32dab1559c99027d8cd0ea0e3a32e2709c174355417a00b3d4043d5e9d449dbb",
+  "args": [
+    "1000 8"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 51,
+  "stdout_sha256": "ad335b576e158a0d264a46730f670edde97d48936e72f680c993ed00cbc7899c",
+  "stdout": "processes that finished: 8\nbytes per process: 1000\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "9bfc409bd68c2745eaf23d2fe62eb016e0994ac1fb0867fabcc40f946722e920",
+    "noticed": [
+      57,
+      59,
+      63,
+      64,
+      220,
+      260
+    ],
+    "unnoticed": []
+  }
+}
