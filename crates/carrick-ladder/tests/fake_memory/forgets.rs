@@ -286,3 +286,39 @@ fn a_copy_has_what_goes_along() {
         })
     })
 }
+
+/// A fork whose child doesn't get a mapping has no use for the number of pages there, and doesn't count them. Its own space still needs to
+/// know that nobody has: as it ends, it counts what it holds, and that comes out at zero.
+#[test]
+fn what_stays_behind_still_counts() {
+    alone("forgets::what_stays_behind_still_counts", || {
+        once(16 << 20, |cx| {
+            let space = Active::own(cx);
+            let new = NewMapping {
+                rights: Some(WRITE),
+                mark: Mark::default(),
+                what: Mapped::Private(None),
+            };
+            map_at(cx, &space, Some(pages(512, 1).start), 512, new).expect("room");
+            let writes = |cx: &mut Cx, page: u64| {
+                let at = pages(512 + page, 1).start;
+                shared_tests::write(cx, &space, at, 5).expect("it may be written");
+            };
+            writes(cx, 0);
+            // This fork counts the page. The child has gone by the next write there, so that one only opens the block, and the number stays.
+            // The others come beside that page, and too far apart for one to bring another. Nobody counts them.
+            let first = space.duplicate(&mut cx.at, &cx.me, |_| Goes::Too);
+            drop(first.expect("memory"));
+            cx.drain();
+            for page in [0, 100, 200, 300] {
+                writes(cx, page)
+            }
+            let held = space.holds();
+            let child = space.duplicate(&mut cx.at, &cx.me, |_| Goes::StaysHere);
+            let child = child.expect("memory");
+            assert_eq!(space.holds(), held, "a fork takes nothing from it");
+            drop((child, space));
+            cx.drain()
+        })
+    })
+}

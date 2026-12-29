@@ -251,17 +251,20 @@ impl<S: Sys> Space<S> {
             if zeros.contains(&true) {
                 self.nobody_reaches(at, layout, pages, &zeros);
                 // From here on only we can reach them.
+                let mut held = Pages(0);
                 let places = layout.front.slots_mut(pages).iter_mut().zip(&zeros);
                 for (slot, _) in places.filter(|(_, zeros)| **zeros) {
                     let is_still = slot.frame().is_some_and(is_zeros::<S>);
                     if is_still || wrong!(OnlyTheFirstLookCounts) {
                         *slot = PageSlot::empty();
-                        gone.0 += 1;
+                        held.0 += 1;
                         dropped = true;
                     } else {
                         slot.is_used()
                     }
                 }
+                gone.0 += held.0;
+                layout.front.lost(nr, held)
             }
         }
         if dropped {
@@ -319,7 +322,7 @@ impl<S: Sys> Space<S> {
             }
         }
         let frames = &S::memory().frames;
-        let mut gone = Pages(0);
+        let (mut gone, mut held) = (Pages(0), Pages(0));
         let mut dropped = false;
         for (slot, &is_mapped) in layout.front.slots_mut(pages).iter_mut().zip(&mapped) {
             if is_mapped && !wrong!(ALeftBehindScanIgnoresMappings) {
@@ -339,8 +342,10 @@ impl<S: Sys> Space<S> {
                 work += 1;
             }
             *slot = PageSlot::empty();
+            held.0 += 1;
             dropped = true;
         }
+        layout.front.lost(nr, held);
         layout.front.settled_left_behind(nr, turn);
         if wrong!(ALeftBehindTurnCountsOnlyGone) {
             work = 0;
@@ -404,12 +409,28 @@ fn is_zeros<S: Sys>(frame: Frame) -> bool {
 
 impl<S: Sys> Block<S> {
     pub(super) fn new(list: List<S>) -> Block<S> {
+        Block::with(list, Pages(0))
+    }
+    /// The list names so many pages.
+    pub(super) fn with(list: List<S>, names: Pages) -> Block<S> {
         Block {
             list,
             is_open: false,
             unused: 0,
             left_behind: 0,
+            names: InAList::has(names),
         }
+    }
+    /// How many pages of RAM its list names, if nobody has to look.
+    pub(super) fn known(&self) -> Option<Pages> {
+        self.names.known().filter(|_| !self.is_open)
+    }
+    pub(super) fn names_now(&self) -> Pages {
+        self.known().unwrap_or_else(|| self.list.names_now())
+    }
+    /// With the list's own frame.
+    pub(super) fn holds(&self) -> Pages {
+        Pages(self.names_now().0 + usize::from(!wrong!(AListsFrameIsntHeld)))
     }
     /// Shares a block that has `left_behind` bits only if another space still has its list too (preserving `MARKED`
     /// and copying `left_behind`). Returns `None` if this space is now alone so the fork settles `left_behind` first.
@@ -418,6 +439,7 @@ impl<S: Sys> Block<S> {
         let list = List::share_if_shared(&settled)?;
         Some(Block {
             list,
+            names: InAList::has(self.names_now()),
             is_open: false,
             unused: 0,
             left_behind: if wrong!(AChildForgetsLeftBehind) {
@@ -516,6 +538,11 @@ impl<S: Sys> Front<S> {
     /// Bare: which of the turns of a block.
     fn has_left_behind_at(&self, nr: BlockNr, turn: usize) -> bool {
         must(self.blocks.get(&nr), NO_SLOT).left_behind & 1 << turn != 0
+    }
+    /// So many pages of RAM have left the list of this block.
+    fn lost(&mut self, nr: BlockNr, held: Pages) {
+        must(self.blocks.get(&nr), NO_SLOT).names.forgets();
+        self.named.fewer(held)
     }
     /// Bare: which of the turns of a block.
     fn settled(&mut self, nr: BlockNr, turn: usize) {

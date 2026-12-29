@@ -1568,8 +1568,8 @@ fn run_behind_computing_programs(test_name: &str, siblings: usize) {
             slow.news
         );
         assert_eq!(
-            in_fork, 3,
-            "the fork had to finish through all three stops while the killed owner waited"
+            in_fork, 5,
+            "the forks had to finish through all five stops while the killed owner waited"
         );
         stop(host)
     })

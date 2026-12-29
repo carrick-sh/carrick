@@ -2,7 +2,7 @@
 //! files it takes 4 MiB.
 //!
 //! Its copy is in pages that may lie anywhere, because so many frames side by side are often not there. And whoever goes through
-//! it gives way after each page. Otherwise nobody else would have this CPU meanwhile, and a kill would go unheard.
+//! it gives way after each page, with [`Cx::in_portions`].
 use crate::{args::not_copied, linux::Early};
 use carrick_arch::PAGE;
 use carrick_kernel::Cx;
@@ -10,6 +10,7 @@ use carrick_linux_abi::Errno;
 use carrick_mem::{Array, Map, NoMemory, Sys, Transfer, UserRange, Vacant};
 use carrick_sync::{At, Top};
 use carrick_wire::{Record, check, must, received, wrong};
+use core::num::NonZeroUsize;
 
 pub(crate) struct LongList<T, S: Sys> {
     /// Where it came from.
@@ -28,7 +29,7 @@ impl<T: Record, S: Sys> LongList<T, S> {
     /// So many are in a page.
     const IN_A_PAGE: usize = PAGE / size_of::<T>();
     /// And they are so long.
-    const PART: usize = Self::IN_A_PAGE * size_of::<T>();
+    const PART: NonZeroUsize = NonZeroUsize::new(Self::IN_A_PAGE * size_of::<T>()).unwrap();
 
     /// All that is in `range`, one record behind the other. So whoever checks them checks the copy. If it isn't all there,
     /// nobody has seen any of it. ENOMEM if there's no room for it.
@@ -80,18 +81,12 @@ impl<T: Record, S: Sys> LongList<T, S> {
         cx: &mut Cx<'_, S>,
         mut each: impl FnMut(&mut Cx<'_, S>, &mut Array<T, S>, UserRange) -> Result<(), Early>,
     ) -> Result<(), Early> {
-        let (mut rest, mut nth) = (self.range, Nth(0));
-        while !rest.is_empty() {
-            let page = must(self.pages.get_mut(&nth), "there is a page for each part");
-            let len = rest.len().min(Self::PART);
-            let (part, later) = must(rest.split_at(len), "it's no longer than the rest");
-            each(cx, page, part)?;
-            (rest, nth) = (later, nth.next());
-            if !rest.is_empty() && !wrong!(ALongListNeverBreathes) {
-                cx.breathe().map_err(|_| Early::Dying)?
-            }
-        }
-        Ok(())
+        let (pages, mut nth) = (&mut self.pages, Nth(0));
+        cx.in_portions(self.range, Self::PART, |cx, part| {
+            let page = must(pages.get_mut(&nth), "there is a page for each part");
+            nth = nth.next();
+            each(cx, page, part)
+        })
     }
 }
 

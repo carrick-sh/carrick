@@ -799,4 +799,16 @@ carrick_wire::mistakes! {
     /// The runner tries a mistake that shows only on GitHub's machines anywhere, and there nobody can notice it.
     AnywhereIsGithub => ["carrick-ladder a_mistake_for_githubs_machines_is_left_out_elsewhere"
         says "who tried it?"];
+    /// An arm64 test step is dropped from `checks.yml`, and the workflow check doesn't notice.
+    AnArm64StepIsMissed => ["carrick-ladder part::tests::arm64_jobs_run_all_their_steps"
+        says "dropped step must be noticed"];
+    /// `on-linux kill` accepts a cgroup name like `.` or `..` that could leave the run's cgroup folder.
+    AllowBadGroupName => ["carrick-ladder directly::tests::kill_one_refuses_bad_names_and_low_pids"
+        says "bad cgroup name must be refused"];
+    /// `on-linux kill` accepts process numbers below 2 (0 or 1).
+    AllowLowPid => ["carrick-ladder directly::tests::kill_one_refuses_bad_names_and_low_pids"
+        says "pid below 2 must be refused"];
+    /// `is_in_group` matches a substring of a PID line instead of the whole line.
+    MatchPidSubstring => ["carrick-ladder directly::tests::is_in_group_matches_whole_lines_only"
+        says "prefix must not match"];
 }

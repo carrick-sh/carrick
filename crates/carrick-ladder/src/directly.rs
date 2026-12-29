@@ -27,6 +27,7 @@ use std::{
     ffi::OsStr,
     fs::File,
     io,
+    os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
     process::Command,
     time::Duration,
@@ -148,9 +149,33 @@ pub fn added() -> [(&'static str, String); 3] {
 pub fn is_ended(paper: &File) -> io::Result<bool> {
     Ok(paper.metadata()?.len() != 0 && !wrong!(NobodyLooksAfterTheMove))
 }
+/// Checks the run name and process number for `on-linux kill`: refuses names that could leave the cgroup
+/// folder (empty, `/`, `.`, `..`) and process numbers below 2 (0 is the process group, 1 is init).
+pub fn check_kill_args(name: &OsStr, pid: &OsStr) -> io::Result<i32> {
+    let bad_name =
+        name.is_empty() || name.as_bytes().contains(&b'/') || name == "." || name == "..";
+    if bad_name && !wrong!(AllowBadGroupName) {
+        return Err(io::Error::other(format!(
+            "refusing cgroup name {}",
+            name.to_string_lossy()
+        )));
+    }
+    let pid: i32 = pid
+        .to_str()
+        .and_then(|text| text.parse().ok())
+        .ok_or_else(|| io::Error::other("not a process number"))?;
+    // 0 would be everybody in this process group, and 1 is the machine's init.
+    if pid < 2 && !wrong!(AllowLowPid) {
+        return Err(io::Error::other(format!("refusing to kill {pid}")));
+    }
+    Ok(pid)
+}
 /// Is `pid` listed in this run's `cgroup.procs`?
 pub fn is_in_group(procs: &str, pid: i32) -> bool {
     let pid_text = pid.to_string();
+    if wrong!(MatchPidSubstring) {
+        return procs.lines().any(|line| line.contains(&pid_text));
+    }
     wrong!(KillOutsideCgroup) || procs.lines().any(|line| line == pid_text)
 }
 fn as_root(args: &[&OsStr], holds: Option<&Path>) -> io::Result<Command> {
@@ -340,5 +365,31 @@ mod tests {
         assert!(!never(Form::First).is_empty());
         assert_eq!(never(Form::First), never(Form::Child));
         assert_eq!(never(Form::First), never(Form::Execed));
+    }
+    /// `on-linux kill` refuses cgroup names that escape the folder and process numbers below 2 (#5432 P2).
+    #[test]
+    fn kill_one_refuses_bad_names_and_low_pids() {
+        for bad in ["", ".", "..", "a/b", "/etc"] {
+            let err = check_kill_args(OsStr::new(bad), OsStr::new("42"))
+                .expect_err("bad cgroup name must be refused");
+            assert!(err.to_string().contains("refusing cgroup name"), "{err}");
+        }
+        for low in ["-1", "0", "1"] {
+            let err = check_kill_args(OsStr::new("run-1"), OsStr::new(low))
+                .expect_err("pid below 2 must be refused");
+            assert!(err.to_string().contains("refusing to kill"), "{err}");
+        }
+        assert!(check_kill_args(OsStr::new("run-1"), OsStr::new("abc")).is_err());
+        assert_eq!(
+            check_kill_args(OsStr::new("run-1"), OsStr::new("42")).expect("valid"),
+            42
+        );
+    }
+    /// A prefix or substring of a process number in `cgroup.procs` is not a match (#5432 P2).
+    #[test]
+    fn is_in_group_matches_whole_lines_only() {
+        assert!(!is_in_group("4127\n", 412), "prefix must not match");
+        assert!(!is_in_group("1412\n", 412), "suffix must not match");
+        assert!(is_in_group("4127\n412\n", 412));
     }
 }
