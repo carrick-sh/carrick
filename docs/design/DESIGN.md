@@ -718,6 +718,108 @@ By my arithmetic, 5,000 compiles that each open 300 project headers make 6 milli
 
 Slice 3 tests 1 and 4 by injection: a lookup, an attribute or a page says "not yet" once (`SLICE3.md`, 3.12).
 
+### 4.11 Trees (slice 6)
+
+One interface for every tree of files (charter, point 17). Slice 6 builds the interface and the memory tree. The rest here are rules that slice 6 mustn't rule out. No signature here has been compiled: the first pull request of this piece is the trait with stubs, for both CPUs.
+
+**What is there today**
+
+`carrick-files` has a `Node` that is one of two things, written out in an enum: a place in a packed image, or a key into a made-up tree behind the trait `MadeUp` (`node.rs`, `made.rs`). `Mounts` goes from tree to tree and says whether a mount may be written (`mounts.rs`). Nothing can be written yet.
+
+Five places ask which kind a node is. Four are outside `carrick-files`, in `carrick-guest-linux`: `attributes.rs`, `open.rs`, `node.rs` and `file_systems.rs`. One is in `mounts.rs`, inside the crate. With a third and a fourth kind, each such question becomes a place to forget one.
+
+**The interface**
+
+One trait, `Tree`, in `carrick-files`. A `Node` is a tree and a key, as a made-up node is today. This is a sketch. The code decides the signatures.
+
+| Half | What it has | Who implements it |
+|---|---|---|
+| Reading | `id`, `attr`, `alive`, `above`, `find`, `list`, `read`, `object` (to map it), `target` (of a link) | every tree |
+| Writing | `make`, `remove`, `rename`, `link`, `change` (attributes), `write`, `cut` (to a length), `sync` | a tree that can be written. The others answer "read-only" |
+| About itself | `can`, `custody`, `space` | every tree |
+
+- **Every operation can wait and can end early,** as `Node`'s do now (4.10, rule 1). An image and a memory tree never wait.
+- **The four kinds:**
+
+| Tree | Where its files are | Written | Slice |
+|---|---|---|---|
+| Image | the packed image, mapped read-only | never | 3, there |
+| Made-up | nowhere: text on demand | never, or by its own rules | 3, there |
+| Memory | the machine's own frames | yes | **6** |
+| Host | wherever the host says | if the host lets it | 9 |
+
+- **A layer over another is a tree of two trees.** A container's root in slice 6 is a memory tree over its image. Neither half knows of the other, and either may be any tree. So a root over a tree on disk later needs no new code here.
+- **`MadeUp` stays** as the short way to write a made-up tree. One adapter makes any of them a `Tree`.
+
+**The memory tree**
+
+- **Its pages are ordinary frames,** and they are the file: there is no cache in front of it, and nothing to write back. `fsync` has nothing to do. A file is one `MemObject` with a list of its own pages, as shared memory is already (`core.md` 6.2), so a `write` and a shared mapping agree exactly.
+- **Whoever mounts one says its limit in bytes, or that there is none.** The call has no form that leaves it open. At the limit a write answers "no room", and `space` tells the truth. Its frames are in the container's `Tally`, with a limit or without.
+- **A container's own writable layer has no limit unless somebody sets one,** like the container's memory (#4980). It counts all the same.
+- **It lives as long as its mount.**
+- **An embedder mounts one over a path** when it starts a container. **The builder has no `mount` today:** `Container` in `carrick-linux` has `new`, `command`, `as_root` and `launch`, and nothing else. So this call is new in slice 6, and the launch's payload gets a list of mounts:
+
+```rust
+Container::new(image)
+    .mount("/work", Memory::with_limit(Bytes::mib(64)))   // or Memory::without_limit()
+```
+
+- **Two names.** `host.md` plans a `MemFs`: a tree in the *host's* memory that the embedder fills and reads. That one is a host tree. This one, `Memory`, is in the guest, and the host never sees it.
+
+**What a tree can do: `Can`**
+
+One record, in neutral words. A tree answers it once, when it is mounted.
+
+| About | What it says |
+|---|---|
+| Names | exact, or folded and how; the longest name; which bytes a name may have |
+| Links | several names for one file; links by name; devices, pipes and sockets as files |
+| The owner's bytes | how many it keeps for a personality (`Attr::owner`), and named extras with their limit |
+| Times | which it keeps, and how finely |
+| Data | holes; making a hole; keeping room; two files that share their data; the largest file |
+| Renaming | over an existing name in one step; only if the name is free; two names changing places |
+| Lasting | whether a `sync` reaches a disk, and at which levels |
+| Numbers | whether a file's number stays the same for as long as the tree does |
+
+`custody` is beside it: **frozen** (nobody changes it), **shared** (anybody may, so the host is asked each time) or **owned** (only this machine does).
+
+- **A personality turns `Can` into its own words,** and the core names none. For Linux that is what `statfs`, `copy_file_range`, `fallocate`, `renameat2`, `link` and the extended attributes answer. For NT it is a volume's flags.
+- **Nothing is made up.** If the tree can't, the program gets what real Linux answers on a file system that can't. Each such answer is a record from real Linux on such a file system, as for everything else. Until there is a record, it is a claim.
+- **A host tree asks its file system, and doesn't guess from its name.** Whether XFS shares data between files depends on how it was made, and whether APFS folds names is set for each volume. So the host's own `Tree::dir` tries what it can try, and takes the name only for what can't be tried.
+
+**What slice 6 mustn't rule out**
+
+These follow the six of 4.10.
+
+7. **Writing can wait too.** Every operation of the writing half takes what a wait needs, and can end early, though a memory tree never does.
+8. **Nobody outside `carrick-files` asks which kind a tree is.** They ask what it can do. The five places above become questions to `Can`, or to the tree. A test holds this, as `the_core_names_no_linux` holds its rule.
+9. **An answer of Linux's that depends on the file system comes from `Can`,** and never from a kind.
+10. **A layer takes any two trees.**
+11. **Who may remember what is the custody's to say.** Frozen: for ever. Owned: yes, and written back later. Shared: nothing (charter, point 11). Code that keeps a name, an attribute or a page asks the custody first. Slice 6 has no such code for a memory tree, because that tree is the store.
+12. **A `sync` has a level and can fail,** and the failure reaches whoever wrote (`host.md` 3.6).
+13. **Every tree that takes the machine's memory is counted,** and can have a limit.
+
+**What isn't built in slice 6**
+
+- Owned trees, with names and data written back later.
+- `Can` for a host's file systems. Slice 6 has two answers only: an image's and a memory tree's.
+- An embedder's own file system. The trait `Fs` that `host.md` 1.3 plans is that interface. It is a design, and no code yet.
+- Snapshots and copies of a whole tree. Those are the embedder's own calls on its own file system. No program asks for one through the guest.
+
+**How it is tested**
+
+- Each planted mistake of slice 6 is noticed on the memory tree.
+- The records for the memory tree come from real Linux on a tmpfs.
+- **One list of programs runs on every writable tree.** In slice 6 that is one tree. From slice 9 on, the same list runs on a host tree, and the answers may differ only where `Can` does.
+- The test for rule 8.
+
+**Still open**
+
+- *What `statfs` says a host tree is:* the name of the file system under it, or one of carrick's. A live folder calls itself a network file system (4.10), so that tools poll. Decided with slice 9. The memory tree says what Linux's tmpfs says.
+- *Whether two containers may have the same memory tree.* Nothing forbids it, since containers in one machine trust each other. It's built when a program needs it.
+- *What an image costs behind the trait.* It answers thousands of lookups for each exec, so the extra step is counted first, and slice 3's exact counts stay.
+- *Rights.* Every program is root until slice 7. A host tree that can be written comes after that.
+
 ## 5. Six traces, end to end
 
 Each becomes a test in the slice shown. `→` is a call, `⇒` crosses the VM boundary.
@@ -944,7 +1046,7 @@ The counts beyond slice 2 are my predictions. The builder who first measures one
 - *Parallel:* what several pieces share came first, in one change (5.F). Then side by side: a program's own mistakes, then signals and threads, then job control (5.2, 5.3, 5.5); `poll` and then `epoll` (5.6, 5.7); the wall clock's gate and then timers (5.W, 5.8); the files under `/proc` (5.10); who ends when memory runs out (5.11). The stress comes last (5.12).
 - *Stop if* any stress failure has no explanation.
 
-**Slices 6 to 8. Files, terminals and packages, network.** Scratch has a byte limit per container, answers ENOSPC, and tells `statfs` the truth. Slice 8 needs about 2 GiB of guest RAM. The guest sees a made-up DNS server address, and the host side sends those queries to its real one. *Must pass:* 6: rows 9, 25, 27, trace 5. 7: rows 26 and 28, N10. 8: rows 23 and 29, S8, N11, N12. *Parallel:* the lanes of section 8. *Stop if* a family needs a second owner, a shim or a retry, or a mechanism this design doesn't have.
+**Slices 6 to 8. Files, terminals and packages, network.** Scratch counts for its container. It has a byte limit if somebody sets one, answers ENOSPC there, and tells `statfs` the truth (4.11). Slice 8 needs about 2 GiB of guest RAM. The guest sees a made-up DNS server address, and the host side sends those queries to its real one. *Must pass:* 6: rows 9, 25, 27, trace 5. 7: rows 26 and 28, N10. 8: rows 23 and 29, S8, N11, N12. *Parallel:* the lanes of section 8. *Stop if* a family needs a second owner, a shim or a retry, or a mechanism this design doesn't have.
 
 ### The soft engines
 
@@ -1111,7 +1213,7 @@ The owner approved this design on 2026-12-22. The charter records each decision.
 | S4 Linux undercounted | Adopted | Section 9, from gVisor and the census. Its own guess was too high |
 | S5 one lock per space for copies | Adopted, and I changed sides | The CPU's copy goes first. Table pages live as long as the space. Slice 0 measures |
 | S6 convoys on handed-over locks | Changed | 6.3. Try briefly, then queue. Never a free lock with a sleeper |
-| S7 scratch has no limit | Adopted | Slice 6 |
+| S7 scratch has no limit | Adopted in part: it's counted, and whoever starts a container can set a limit (owner, 2026-12-29) | Slice 6 |
 | S8 soft on the critical path | Changed by the owner | Soft never blocks a slice, but the proof needs it in parallel (section 7) |
 | S9 exit gives up, or can't be killed | Changed | 4.6. A reserve of frames, since the thread waiting for memory may be the one that must exit to free it. Waits for the host come only in slice 9 |
 | S10 an embedder that forks | Adopted | `Backend::ram`, tested in slice 1 |

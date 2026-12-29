@@ -145,6 +145,8 @@ pub trait Fs: Send + Sync + 'static {
     fn attr(&self, node: &Self::Node) -> Result<Attr, FsError>;
     fn list(&self, dir: &Self::Node, after: Option<Mark>, out: &mut Listing<'_>) -> Result<(), FsError>;
     fn read(&self, node: &Self::Node, at: u64, buf: &mut GuestBuf<'_>) -> Moved;   // short only at the end
+    fn can(&self) -> Can;           // what the file system under it can do. `Can::LEAST`: what each of them can
+    fn custody(&self) -> Custody;   // who else may change it (3.4). `Custody::Shared`: right when we know nothing
     fn link_target(&self, _: &Self::Node) -> Result<Vec<u8>, FsError> { Err(FsError::Unsupported) }
 
     // A read-only tree implements nothing below this line.
@@ -166,6 +168,8 @@ pub enum At { Offset(u64), End }                       // End: append atomically
 pub enum RenameMode { Replace, KeepExisting, Exchange }
 pub enum NewNode<'a> { File, Dir, Link(&'a [u8]), Special }   // with `owner_data` and `runnable`
 ```
+
+`can` and `custody` have no default, because that would be a guess about somebody's file system. The defaults of the writing half are against the same rule of `SLICES.md`, and whoever builds `Fs` decides about them.
 
 A complete custom tree, to show the size of the job:
 
@@ -189,6 +193,8 @@ impl Fs for Greeting {
         Ok(())
     }
     fn read(&self, _: &Node, at: u64, buf: &mut GuestBuf<'_>) -> Moved { buf.copy_from(TEXT, at) }
+    fn can(&self) -> Can { Can::LEAST }
+    fn custody(&self) -> Custody { Custody::Frozen }
 }
 ```
 
@@ -499,19 +505,20 @@ pub enum Custody {
     Shared,
     /// Nobody changes it while the machine runs. Cached until evicted.
     Frozen,
-    // Later: Owned. Only this machine changes it, so names and data can be written back lazily.
+    /// Only this machine changes it, so names and data can be written back later. Built after slice 9.
+    Owned,
 }
 ```
 
-| | Shared (a user's directory, `MemFs`) | Frozen (an image) |
-|---|---|---|
-| Path lookup, `stat` | one `Walk` per call; its results last only as long as the call | cached, including "not there" |
-| `read()` | one `Read` per call, no read-ahead | page cache, with read-ahead |
-| `write()` | returns after the host has it | refused; goes to the scratch layer |
-| Host sees a guest change | when the call returns | n/a |
-| Guest sees a host change | at the next call | never: that is the promise |
+| | Shared (a user's directory, `MemFs`) | Frozen (an image) | Owned (a volume, an embedder's own file system) |
+|---|---|---|---|
+| Path lookup, `stat` | one `Walk` per call; its results last only as long as the call | cached, including "not there" | remembered, including "not there" |
+| `read()` | one `Read` per call, no read-ahead | page cache, with read-ahead | page cache, with read-ahead |
+| `write()` | returns after the host has it | refused; goes to the scratch layer | returns once the guest has it |
+| Host sees a guest change | when the call returns | n/a | at a `sync`, at the end, or when the cleaner runs |
+| Guest sees a host change | at the next call | never: that is the promise | never: nobody else changes it |
 
-`Shared` is the default because it is right when we know nothing. *Rejected: caching for a second or so, as FUSE allows through its cache durations.* That is a chosen amount of wrongness. *Later:* the host watches a shared tree and withdraws cached entries as they change. That still leaves a short stale window, so it needs evidence that programs tolerate it.
+Whoever knows nothing about a tree says `Shared`, because that is always right. *Rejected: caching for a second or so, as FUSE allows through its cache durations.* That is a chosen amount of wrongness. *Later:* the host watches a shared tree and withdraws cached entries as they change. That still leaves a short stale window, so it needs evidence that programs tolerate it.
 
 The first proof needs only these two, plus an in-guest tmpfs as the scratch layer. `Owned` (disk-backed scratch, volumes) comes after.
 
@@ -557,6 +564,12 @@ Cached pages are ordinary guest frames, filled by the host reading straight into
 - **NT's case-folding** is a guest index over a cached listing. `Walk` has a spare flag for "fold, and return the real spelling".
 - **Listing** returns names with attributes, so a cold `ls -l` or `find` costs one or two requests per directory. The guest snapshots a directory when it is opened or rewound.
 - **Locks and change events** are guest objects and see every container's activity. Two requests are reserved for shared trees: `Lock` (completes when granted, ended by `Release`) and `Watch` (a standing request). Until they exist, a lock isn't visible to host programs, and `inotify` doesn't see host edits. The docs must say so.
+
+### 3.8 An embedder's own file system
+
+An embedder can put a whole file system of its own under a container: it implements `Fs`, says `Owned` and what it can do (`Can`), and hands the tree over like any other. What is under it is its own business: a pool, a disk, a file. So are snapshots and copies of a whole tree, which it makes with its own calls. The guest never hears of blocks.
+
+Such a crate belongs to the embedder, in its own repository and under its own licence. Carrick neither links it nor reads it. It comes after slice 9 (`DESIGN.md` 4.11).
 
 ## 4. Sockets
 
@@ -794,4 +807,4 @@ I would not change any decision. Two readings the owner should confirm:
 
 The scratch layer lives in guest memory, so in the first proof an install must fit in the RAM the machine was given.
 
-**Left out until after the first proof:** `Owned` trees and lazy write-back; `Map`; `Watch` and `Lock` with the host; packets; reflink copies and hole punching; direct I/O (treated as ordinary I/O); urgent TCP data; snapshots; a C interface; Windows hosts; zero-exit submission.
+**Left out until after the first proof:** `Owned` trees and lazy write-back (`DESIGN.md` 4.11); `Map`; `Watch` and `Lock` with the host; packets; reflink copies and hole punching; direct I/O (treated as ordinary I/O); urgent TCP data; snapshots; a C interface; Windows hosts; zero-exit submission.
