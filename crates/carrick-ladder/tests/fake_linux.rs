@@ -6193,6 +6193,9 @@ fn a_parent_without_memory_for_the_number_is_killed() {
     };
     alone("a_parent_without_memory_for_the_number_is_killed", || {
         let (mut host, mut slow) = (short::<false>(), Slow::new(PAGE));
+        // A fork here takes five frames, and one more for each page that the heap has to buy for it. Which pages the heap has kept depends on
+        // whether the program before went on beside its child. So no slice may end, or the counts below aren't one run.
+        host.stop_the_clock();
         let mut job = 0;
         let mut ends_the_parent = |frames: &u32| {
             job += 1;
