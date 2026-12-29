@@ -1,181 +1,171 @@
-//! Checks `lock:::waits` and kept D scripts against real built kernels (with lines and without) (#5429).
+//! Who waits for a spinlock, in kernels that were really built (#5429).
 #![cfg(any(
     all(target_os = "linux", target_arch = "x86_64"),
     all(target_os = "linux", target_arch = "aarch64"),
     all(target_os = "macos", target_arch = "aarch64")
 ))]
 use carrick_bare::{GUEST_PROFILE, build_kernel_as, build_kernel_with_names};
-use carrick_d::{AggKey, KeyPart, LooksFacts, RateHz, RunConfig, RuntimeError, parse, run};
+use carrick_d::{KernelNames, Known, Limits, LockWaits, Seen, ThreadRounds, Value, parse, run};
 use carrick_elf::Elf;
-use carrick_inspect::{Call, KernelImage, Names, Stack, StackEnd};
-use carrick_look::{Look, Looks, State, waiters};
+use carrick_inspect::{Call, Cut, KernelId, KernelImage, Names, Stack, StackEnd};
+use carrick_look::{Look, Looks, RoundsASecond, State, Watch, waiters};
 use carrick_machine::{CpuId, KernelVa, Ticks};
-use std::num::NonZeroU64;
-use std::path::Path;
+use std::{
+    collections::BTreeSet,
+    num::{NonZeroU32, NonZeroU64},
+    path::Path,
+    sync::LazyLock,
+};
 
-fn hz_1ghz() -> NonZeroU64 {
-    NonZeroU64::new(1_000_000_000).unwrap()
-}
+/// The ladder's kernel, with lines.
+static WITH_LINES: LazyLock<Vec<u8>> =
+    LazyLock::new(|| build_kernel_with_names(GUEST_PROFILE, "carrick-ladder", "kernel-test"));
 
-/// Witness for `carrick_d::LockWaitsChecksOnlyInnermost`:
-/// - Every single instruction inside `SpinLock::wait` in a real built kernel (including inlined
-///   `_mm_pause`, `atomic_load`, `atomic_compare_exchange`, `saturating_add`) must fire `lock:::waits`.
-/// - None of the other files' `wait` functions (`gate.rs`, `futex.rs`, etc.) may fire `lock:::waits`.
-/// - Total count agrees number-for-number with `carrick_look::waiters`.
-#[test]
-fn lock_waiters_fires_on_all_69_insns_and_none_of_other_waits() {
-    let kernel_bytes = build_kernel_with_names(GUEST_PROFILE, "carrick-ladder", "kernel-test");
-    let image = KernelImage::parse(&kernel_bytes).expect("parse built kernel");
-    let names = Names::of(&image).expect("read kernel names");
-
-    let elf = Elf::parse(&kernel_bytes, image.machine()).expect("parse kernel ELF");
-    let mut spinlock_wait_range: Option<(u64, u64)> = None;
-    let mut caller_va: Option<u64> = None;
-    let mut other_wait_vas: Vec<u64> = Vec::new();
-
-    for (sym, raw_name) in elf.symbols() {
-        if raw_name.is_empty() || !sym.is_function() || sym.len == 0 {
-            continue;
-        }
-        let va = sym.at.0;
-        let resolved = names.at(Call::At(KernelVa(va)));
-        for named in &resolved {
-            if named.is_in("carrick-sync/src/lock.rs") && named.short() == "wait" {
-                spinlock_wait_range = Some((va, sym.len));
-            } else if named.short() == "wait" && !named.is_in("carrick-sync/src/lock.rs") {
-                other_wait_vas.push(va);
-            } else if named.is_in("carrick-ladder/kernel/") && caller_va.is_none() {
-                caller_va = Some(va);
-            }
-        }
-    }
-
-    let (wait_start, wait_len) =
-        spinlock_wait_range.expect("real built kernel must contain SpinLock::wait");
-    let caller_addr = caller_va.expect("real built kernel must contain a ladder kernel caller");
-    assert!(
-        !other_wait_vas.is_empty(),
-        "expected other wait() functions (e.g. gate.rs) in built kernel"
-    );
-
-    let script_path =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../carrick-d/scripts/lock-waiters.d");
-    let script_src = std::fs::read_to_string(&script_path).expect("read lock-waiters.d");
-    let script = parse(&script_src).expect("parse lock-waiters.d");
-
-    // 1. Sample every byte offset inside SpinLock::wait that resolves to at least one frame
-    //    (covers all 69 instructions including inlined `_mm_pause`, `atomic_load`, `cmpxchg`).
-    let mut looks = Looks::new(image.id(), hz_1ghz());
-    let mut expected_wait_samples = 0u64;
-    let mut offset = 0u64;
-    while offset < wait_len {
-        let pc = wait_start + offset;
-        let frames = names.at(Call::At(KernelVa(pc)));
-        if frames
-            .iter()
-            .any(|n| n.is_in("carrick-sync/src/lock.rs") && n.short() == "wait")
-        {
-            let mut look = Look::new(
-                Ticks(expected_wait_samples * 1_000_000),
-                State::InTheKernel,
-                Stack {
-                    calls: vec![
-                        Call::At(KernelVa(pc)),
-                        Call::BackTo(KernelVa(caller_addr + 1)),
-                    ],
-                    end: StackEnd::Whole,
-                },
-            );
-            look.cpu = Some(CpuId(0));
-            looks.seen.push(look);
-            expected_wait_samples += 1;
-        }
-        offset += 1;
-    }
-    assert!(
-        expected_wait_samples > 20,
-        "expected many instruction addresses inside SpinLock::wait, got {expected_wait_samples}"
-    );
-
-    // 2. Also add samples at every OTHER file's `wait` (gate.rs, futex.rs, etc.): NONE may fire!
-    for (idx, &other_va) in other_wait_vas.iter().enumerate() {
-        let mut look = Look::new(
-            Ticks((expected_wait_samples + idx as u64) * 1_000_000),
-            State::InTheKernel,
-            Stack {
-                calls: vec![
-                    Call::At(KernelVa(other_va)),
-                    Call::BackTo(KernelVa(caller_addr + 1)),
-                ],
-                end: StackEnd::Whole,
-            },
-        );
-        look.cpu = Some(CpuId(1));
+/// Each place is one look, a millisecond after the one before it.
+fn looks(kernel: KernelId, places: &[(u32, State, Stack)]) -> Looks {
+    let mut looks = Looks::new(kernel, NonZeroU64::new(1000).unwrap());
+    let ended = u64::try_from(places.len()).unwrap();
+    looks.watch = Some(Watch {
+        wanted: RoundsASecond(NonZeroU32::new(1000).unwrap()),
+        began: Ticks(0),
+        ended: Ticks(ended),
+    });
+    for ((cpu, state, stack), ms) in places.iter().zip(1..) {
+        let mut look = Look::new(Ticks(ms), *state, stack.clone());
+        look.cpu = Some(CpuId(*cpu));
         looks.seen.push(look);
     }
-
-    let cfg = RunConfig {
-        facts: LooksFacts {
-            asked_rate: RateHz::new(99),
-            reached_rate: RateHz::new(99),
-            began: Some(Ticks(0)),
-            ended: Some(Ticks(1_000_000_000)),
-        },
-        ..RunConfig::default()
+    looks
+}
+fn stack(calls: &[Call], end: StackEnd) -> Stack {
+    let calls = calls.to_vec();
+    Stack { calls, end }
+}
+fn who_waits(looks: &Looks, names: Option<&KernelNames>) -> Result<carrick_d::Answer, String> {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../carrick-d/scripts/lock-waiters.d");
+    let script = parse(&std::fs::read_to_string(path).unwrap()).unwrap();
+    let threads = ThreadRounds::None;
+    let seen = Seen {
+        looks,
+        threads,
+        names,
     };
-    let out = run(&script, &looks, Some(&names), &cfg).expect("run lock-waiters.d");
-    let direct_waiters = waiters(&looks, &names, 32);
-
-    assert_eq!(
-        out.samples.lock_waits, direct_waiters.waited,
-        "all instructions of SpinLock::wait must fire lock:::waits and match carrick_look::waiters"
-    );
-    assert_eq!(
-        u64::try_from(out.samples.lock_waits).unwrap(),
-        expected_wait_samples,
-        "all instructions of SpinLock::wait must fire lock:::waits (and none of the other files' wait)"
-    );
-    assert_eq!(
-        out.tables[0].rows.get(&AggKey(vec![KeyPart::Int(0)])),
-        Some(&expected_wait_samples),
-        "CPU 0 must have all SpinLock::wait samples"
-    );
-    assert_eq!(
-        out.tables[0].rows.get(&AggKey(vec![KeyPart::Int(1)])),
-        None,
-        "CPU 1 (non-SpinLock wait functions) must not fire lock:::waits"
-    );
+    run(&script, seen, &Limits::default()).map_err(|why| why.message)
+}
+/// Where each function begins, and how many bytes it has. The linker puts equal ones into one place, and that counts once.
+fn functions(file: &[u8]) -> Vec<(u64, u64)> {
+    let image = KernelImage::parse(file).unwrap();
+    let elf = Elf::parse(file, image.machine()).unwrap();
+    let symbols = elf.symbols();
+    let functions =
+        symbols.filter(|(symbol, name)| symbol.is_function() && symbol.len > 0 && !name.is_empty());
+    let functions: BTreeSet<_> = functions
+        .map(|(symbol, _)| (symbol.at.0, symbol.len))
+        .collect();
+    functions.into_iter().collect()
 }
 
+/// Wherever in the lock's `wait` a CPU is, it counts, also in what the compiler has put into it. Other files have a `wait` too, and there it doesn't.
 #[test]
-fn lineless_built_kernel_refuses_lock_waits_before_running() {
-    let ships = build_kernel_as("release", "carrick-kernel-linux", "carrick-kernel-linux");
-    let image = KernelImage::parse(&ships).expect("parse shipped kernel");
-    let names = Names::of(&image).expect("read shipped kernel names");
-    let elf = Elf::parse(&ships, image.machine()).expect("parse shipped ELF");
-    let sample_va = elf
-        .symbols()
-        .find(|(s, n)| !n.is_empty() && s.is_function() && s.len > 0)
-        .map(|(s, _)| s.at.0)
-        .expect("shipped kernel has at least one function symbol");
+fn each_instruction_of_the_locks_wait_counts_and_no_other_wait() {
+    let image = KernelImage::parse(&WITH_LINES).unwrap();
+    let plain = Names::of(&image).unwrap();
+    let is_wait = |at: u64, of_the_lock: bool| {
+        let all = plain.at(Call::At(KernelVa(at)));
+        let mut waits = all.iter().filter(|function| function.short() == "wait");
+        waits.any(|function| function.is_in("carrick-sync/src/lock.rs") == of_the_lock)
+    };
+    let functions = functions(&WITH_LINES);
+    let caller = functions
+        .iter()
+        .find(|(at, _)| !is_wait(*at, true) && !is_wait(*at, false));
+    let caller = Call::BackTo(KernelVa(caller.unwrap().0 + 1));
+    let whole = |at: u64| stack(&[Call::At(KernelVa(at)), caller], StackEnd::Whole);
+    let locks: Vec<_> = functions
+        .iter()
+        .filter(|(at, _)| is_wait(*at, true))
+        .collect();
+    assert!(!locks.is_empty(), "the lock's wait has a place of its own");
+    let inside = locks.iter().flat_map(|(at, len)| *at..at + len);
+    let inside: Vec<u64> = inside.filter(|at| is_wait(*at, true)).collect();
+    let others: Vec<u64> = functions
+        .iter()
+        .map(|(at, _)| *at)
+        .filter(|at| is_wait(*at, false) && !is_wait(*at, true))
+        .collect();
+    assert!(!others.is_empty(), "other files have a wait too");
 
-    let script = parse("lock:::waits { @w[cpu] = count(); }").unwrap();
-    let mut looks = Looks::new(image.id(), hz_1ghz());
-    let mut look = Look::new(
-        Ticks(1000),
+    use State::*;
+    let mut places: Vec<_> = inside
+        .iter()
+        .map(|at| (0, InTheKernel, whole(*at)))
+        .collect();
+    places.extend(others.iter().map(|at| (1, InTheKernel, whole(*at))));
+    // Nobody can say who had called this one. It's no waiter, and no other either.
+    let cut = stack(
+        &[Call::At(KernelVa(others[0]))],
+        StackEnd::Cut(Cut::NoTable),
+    );
+    places.push((2, InTheKernel, cut));
+    places.push((3, Idle, Stack::NONE));
+    let looks = looks(image.id(), &places);
+    let names = KernelNames::of(&image).unwrap();
+    let answer = who_waits(&looks, Some(&names)).unwrap();
+    let wanted = LockWaits {
+        waited: inside.len(),
+        not_known: 1,
+    };
+    assert_eq!(
+        answer.lock_waits,
+        Known::Is(wanted),
+        "CPUs that wait for a spinlock"
+    );
+    assert_eq!(waiters(&looks, &plain, 32).waited, inside.len());
+    let rows: Vec<_> = answer.tables[0].rows.iter().collect();
+    let count = u64::try_from(inside.len()).unwrap();
+    assert_eq!(rows, [(&vec![Value::Int(0)], &count)]);
+    let text = answer.to_text();
+    let all = places.len() - 1;
+    for line in [
+        "not known: whether 1 CPU samples in the kernel waited for a spinlock\n".to_owned(),
+        format!("lock_waits={count} of {all} CPU samples in the kernel\n"),
+    ] {
+        assert!(text.contains(&line), "{line}: {text}");
+    }
+}
+
+/// The kernel that ships has names and no files. There the lock's `wait` looks like any other, and 0 would be no answer.
+#[test]
+fn a_kernel_without_lines_cant_say_who_waits() {
+    let ships = build_kernel_as("release", "carrick-kernel-linux", "carrick-kernel-linux");
+    let image = KernelImage::parse(&ships).unwrap();
+    let names = KernelNames::of(&image).unwrap();
+    let at = functions(&ships)[0].0;
+    let there = stack(&[Call::At(KernelVa(at))], StackEnd::Whole);
+    let looks = looks(image.id(), &[(0, State::InTheKernel, there)]);
+    let says = who_waits(&looks, Some(&names)).map(|answer| answer.to_text());
+    let says = says.expect_err("a file without lines");
+    assert!(says.contains("build_kernel_with_names"), "{says}");
+    assert!(says.ends_with("Nothing was run."), "{says}");
+}
+
+/// An address means something else in every kernel.
+#[test]
+fn names_of_another_kernel_are_refused() {
+    let image = KernelImage::parse(&WITH_LINES).unwrap();
+    let names = KernelNames::of(&image).unwrap();
+    let KernelId(mut other) = image.id();
+    other[0] ^= 1;
+    let at = functions(&WITH_LINES)[0].0;
+    let there = [(
+        0,
         State::InTheKernel,
-        Stack {
-            calls: vec![Call::At(KernelVa(sample_va))],
-            end: StackEnd::Whole,
-        },
-    );
-    look.cpu = Some(CpuId(0));
-    looks.seen.push(look);
-    let err = run(&script, &looks, Some(&names), &RunConfig::default())
-        .expect_err("lock:::waits on a lineless kernel must be refused");
-    assert!(matches!(err, RuntimeError::Refused(_)));
-    assert!(
-        err.to_string().contains("build_kernel_with_names"),
-        "refusal must tell which build has lines: {err}"
-    );
+        stack(&[Call::At(KernelVa(at))], StackEnd::Whole),
+    )];
+    let says = who_waits(&looks(KernelId(other), &there), Some(&names));
+    let says = says
+        .map(|answer| answer.to_text())
+        .expect_err("another kernel's names");
+    assert!(says.contains("the names of another kernel"), "{says}");
+    who_waits(&looks(image.id(), &there), Some(&names)).unwrap();
 }
