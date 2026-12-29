@@ -1,5 +1,6 @@
 //! How much stack each function of a kernel takes for itself, as the compiler says. `scripts/lint.sh` asks for the kernel that ships
-//! and stops at one that takes more than [`MOST`] (STACK).
+//! and stops at one that takes more than [`MOST`] (STACK). It asks for the tests' own kernel with the planted mistakes too, and there
+//! [`MOST_WITH_MISTAKES`] is the limit.
 //!
 //! The compiler writes these numbers into the file if it's told to, with `-Z emit-stack-sizes`. It isn't said to be stable, so our
 //! compiler wants `RUSTC_BOOTSTRAP` for it. So a kernel is built for this alone, with the same code in it, and nobody runs that one. It
@@ -19,6 +20,16 @@ use std::{collections::BTreeMap, env, fs, iter, process::Command};
 /// deepest that a thread went was 8,520 bytes, on arm64. If one more frame of this size came just there, it would still be under the
 /// 10 KiB at which a test is red. Two functions had more, and each kept the vector state twice or three times. They have it once now.
 pub const MOST: u64 = 1_536;
+/// The same for the kernel that finds the planted mistakes, on arm64. It is the largest frame that was there when this limit came, and it
+/// only shrinks.
+///
+/// The two builds differ. Each planted mistake is a question in the code, and each place where a test may stumble is one more. So a function
+/// is longer there, and the optimizer decides anew what it puts into whom. What is a small frame in the kernel that ships may be one of 2,032
+/// bytes here: a fork had that on 2026-12-29, and was 10,448 bytes deep on a Mac, where a test is red at 10,240. The lint had only
+/// looked at the kernel that ships, and saw nothing.
+pub const MOST_WITH_MISTAKES: u64 = 1_680;
+/// The toy has it to go through a whole stack at once, for `stacks.rs`.
+const ON_PURPOSE: &str = "carrick_ladder::toy::go_down_at_once";
 
 /// For which CPU a kernel is.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -44,13 +55,65 @@ pub const CPUS: [Cpu; 2] = [
     },
 ];
 
-/// Builds one of `package`'s kernels for each of our CPUs, as it ships and with these sizes in it.
-pub fn build(package: &str, program: &str) -> Result<[Vec<u8>; CPUS.len()], String> {
+/// How a kernel is built.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Build {
+    /// As it ships, for both CPUs.
+    Ships,
+    /// As the tests have it that find the planted mistakes, for arm64. Its frames are the larger ones.
+    WithMistakes,
+}
+impl Build {
+    fn cpus(self) -> &'static [Cpu] {
+        match self {
+            Build::Ships => &CPUS,
+            Build::WithMistakes => &CPUS[1..],
+        }
+    }
+    fn profile(self) -> &'static str {
+        match self {
+            Build::Ships => "release",
+            Build::WithMistakes => "checked",
+        }
+    }
+    fn flags(self) -> &'static str {
+        match self {
+            Build::Ships => "",
+            Build::WithMistakes => "--cfg carrick_planted ",
+        }
+    }
+    /// So many bytes may a function have for itself.
+    pub fn most(self) -> u64 {
+        match self {
+            Build::Ships => MOST,
+            Build::WithMistakes => MOST_WITH_MISTAKES,
+        }
+    }
+    /// Those that take too much.
+    pub fn too_large(self, frames: &[Frame]) -> impl Iterator<Item = &Frame> {
+        let most = if wrong!(AnyFrameWillDo) {
+            u64::MAX
+        } else {
+            self.most()
+        };
+        self.that_count(frames)
+            .filter(move |frame| frame.bytes > most)
+    }
+    /// All but the one that is so large on purpose.
+    pub fn that_count(self, frames: &[Frame]) -> impl Iterator<Item = &Frame> {
+        frames
+            .iter()
+            .filter(move |frame| self == Build::Ships || frame.name != ON_PURPOSE)
+    }
+}
+
+/// Builds one of `package`'s kernels like this, with these sizes in it.
+pub fn build(how: Build, package: &str, program: &str) -> Result<Vec<(Cpu, Vec<u8>)>, String> {
     let asks = env::current_exe().map_err(|why| format!("this program has no name: {why}"))?;
     let into = target_dir(&asks).join("frames");
     let mut cargo = Command::new(env!("CARGO"));
     cargo
-        .args(["build", "--locked", "--release"])
+        .args(["build", "--locked", "--profile", how.profile()])
         .args(["--package", package, "--bin", program])
         .arg("--target-dir")
         .arg(&into)
@@ -58,11 +121,11 @@ pub fn build(package: &str, program: &str) -> Result<[Vec<u8>; CPUS.len()], Stri
         .env_remove("RUSTFLAGS")
         .env("RUSTC_WORKSPACE_WRAPPER", "")
         .env("RUSTC_BOOTSTRAP", "1");
-    for cpu in &CPUS {
+    for cpu in how.cpus() {
         let target = cpu.target.to_uppercase().replace('-', "_");
         // The older way to write a function's name can be read as it is, and has no types in it.
         let names = "-Z unstable-options -C symbol-mangling-version=legacy";
-        let flags = format!("{}-Z emit-stack-sizes {names}", cpu.flags);
+        let flags = [cpu.flags, how.flags(), "-Z emit-stack-sizes ", names].concat();
         cargo
             .args(["--target", cpu.target])
             .env(format!("CARGO_TARGET_{target}_RUSTFLAGS"), flags);
@@ -73,12 +136,12 @@ pub fn build(package: &str, program: &str) -> Result<[Vec<u8>; CPUS.len()], Stri
     if !done.success() {
         return Err(format!("{program} can't be built"));
     }
-    let mut files = [const { Vec::new() }; CPUS.len()];
-    for (file, cpu) in files.iter_mut().zip(CPUS) {
-        let path = into.join(cpu.target).join("release").join(program);
-        *file = fs::read(&path).map_err(|why| format!("no {}: {why}", path.display()))?;
-    }
-    Ok(files)
+    let files = how.cpus().iter().map(|cpu| {
+        let path = into.join(cpu.target).join(how.profile()).join(program);
+        let file = fs::read(&path).map_err(|why| format!("no {}: {why}", path.display()))?;
+        Ok((*cpu, file))
+    });
+    files.collect()
 }
 
 record! {
@@ -139,16 +202,6 @@ pub fn frames(file: &[u8], cpu: Cpu) -> Result<Vec<Frame>, String> {
     let mut frames: Vec<_> = frames.collect();
     frames.sort_unstable_by(|a, b| b.cmp(a));
     Ok(frames)
-}
-/// Those that take too much.
-pub fn too_large(frames: &[Frame]) -> &[Frame] {
-    let most = if wrong!(AnyFrameWillDo) {
-        u64::MAX
-    } else {
-        MOST
-    };
-    let many = frames.partition_point(|frame| frame.bytes > most);
-    frames.split_at(many).0
 }
 
 struct Sections<'a> {
