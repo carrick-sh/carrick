@@ -46,4 +46,10 @@ carrick_wire::mistakes! {
     PlaceSameIgnoresMount => ["carrick-ladder a_mount_matches_folder_and_name" says "same image mounted elsewhere"];
     /// `Mounts::mounted_on` matches by name alone and ignores which folder the mount sits in.
     AMountMatchesByNameAlone => ["carrick-ladder a_mount_matches_folder_and_name" says "different folder must not match mount"];
+    /// `Shown::anew` mutates the old text in place so a mid-way failure leaves half a text behind.
+    HalfATextIsAText => ["carrick-ladder made_up_tests::shown_keeps_old_text_when_refresh_fails" says "old complete text"];
+    /// `Node::list` stops on an empty portion even when `MadeUp::list` returned `More::Yes`.
+    AnEmptyPortionIsTheEnd => ["carrick-ladder made_up_tests::made_up_list_continues_past_empty_portion" says "entries after empty portion"];
+    /// `Mounts::mount` checks only the parent folder's birth and ignores the covered node's birth.
+    MountIgnoresCoveredBirth => ["carrick-ladder made_up_tests::toy_made_up_tree_on_a_mount" says "mount on child with birth must be refused"];
 }
