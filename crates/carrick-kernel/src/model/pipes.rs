@@ -1,27 +1,22 @@
 //! One pipe with room for a page, and several programs at its ends (#5219).
 //!
-//! **It runs the library's own pipe,** `pipe/neutral.rs`, compiled in here by its path, with programs' own memory. A write pauses after each
-//! turn, so that others come in between. `pipe/model.rs` takes many more orders and far more programs, but of a sketch. This one shows
+//! **It runs the kernel's own pipe,** `pipe.rs`, with programs' own memory. A write pauses after each turn, so that others come in between. `pipe/model.rs` takes many more orders and far more programs, but of a sketch. This one shows
 //! that the code does what the sketch says where two CPUs meet: as somebody falls asleep, dies, or lets go of its turn.
 use super::{
-    fewer_in_the_model,
     machine::{beside, have_pages, join_all, nothing_is_left, reach, runs, start_with, wait_for},
     platform::{Loom, World, top, whole},
-    wrong,
+};
+use crate::{
+    StreamEnd, drain_here,
+    pipe::{Awaits, Begins, End, Moved, Pipes, Reader, There, Writer},
 };
 use carrick_arch::{PAGE, Pages, Rights, UserVa, VaRange};
-use carrick_kernel::{StreamEnd, drain_here};
 use carrick_mem::{MapError, Mapped, Mark, NewMapping, Ref, Space, Tally, Transfer, UserRange};
 use carrick_sync::{At, Current, Ended, SizeL, Until};
 use carrick_wire::Racy;
-use neutral::{Awaits, Begins, End, Moved, Pipes, Reader, There, Writer};
 use std::{boxed::Box, sync::Arc, vec, vec::Vec};
 
-#[path = "../../src/pipe/neutral.rs"]
-#[expect(dead_code, reason = "nobody asks for its size here")]
-mod neutral;
-
-carrick_kernel::scenarios! {
+crate::scenarios! {
     the_last_writer_goes = the_last_writer_goes::<SHIPS>, Some(2);
     the_last_reader_goes = the_last_reader_goes::<SHIPS>, Some(3);
     // With two switches, each of these takes more than a minute.
@@ -86,7 +81,8 @@ impl<const SHIPS: bool> Program<SHIPS> {
         Transfer::new(&self.space, range.expect("a program's address"))
     }
     fn reads(&self, from: &Reader<S<SHIPS>>, most: usize) -> Moved {
-        from.read(&mut top(), &self.me, &mut self.memory(0, most), forever)
+        let to = &mut self.memory(0, most);
+        from.read(&mut top(), &self.me, to, Begins::New, forever)
     }
     /// The first few bytes of its memory: as many as it has just read, and two at most.
     fn has(&self, bytes: usize) -> Vec<u8> {
@@ -109,7 +105,11 @@ impl<const SHIPS: bool> Program<SHIPS> {
                     assert_eq!(done, len, "a write is done, and not all is in the pipe");
                     return end;
                 }
-                End::WouldWait | End::NobodyReads | End::NoPage | End::Ended(_) => return end,
+                End::WouldWait
+                | End::NobodyReads
+                | End::NobodyWrites
+                | End::NoPage
+                | End::Ended(_) => return end,
             }
         }
     }
@@ -163,13 +163,12 @@ fn the_last_writer_goes<const SHIPS: bool>() {
         drop((second, writer));
         drains::<SHIPS>()
     });
-    for (nth, want) in [(1, 1), (2, 0)] {
-        let Moved { bytes, end } = first.reads(&reader, PAGE);
-        assert!(
-            bytes == want && matches!(end, End::Done),
-            "read {nth} has {bytes} bytes: {end:?}"
-        )
-    }
+    let Moved { bytes, end } = first.reads(&reader, PAGE);
+    let has_it = bytes == 1 && matches!(end, End::Done);
+    assert!(has_it, "read 1 has {bytes} bytes: {end:?}");
+    let Moved { bytes, end } = first.reads(&reader, PAGE);
+    let is_the_end = bytes == 0 && matches!(end, End::NobodyWrites);
+    assert!(is_the_end, "read 2 has {bytes} bytes: {end:?}");
     join_all::<SHIPS>();
     over::<SHIPS>((first, third, reader))
 }
@@ -268,8 +267,6 @@ fn a_watcher_beside_a_reader<const SHIPS: bool>() {
 }
 /// A long write pauses after its first page. Meanwhile it has neither the turn nor a place in the line: somebody else reads that page, and writes
 /// a byte. Then the long one goes on, beside a reader.
-///
-/// No mistake: both go back as the call ends, and nothing else can end it.
 fn a_pause_beside_the_others<const SHIPS: bool>() {
     let (world, all) = begins::<SHIPS>();
     let Scenario {
