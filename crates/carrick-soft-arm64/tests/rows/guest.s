@@ -784,6 +784,19 @@ values:
         .balign 8
 1:      .quad   0x12345678fedcba98
 
+// Each vector register twice as large, half of them in a block of their own.
+        .globl  doubles
+doubles:
+        .irp    n, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15
+        add     v\n\().2d, v\n\().2d, v\n\().2d
+        .endr
+        b       1f
+1:
+        .irp    n, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31
+        add     v\n\().2d, v\n\().2d, v\n\().2d
+        .endr
+        hvc     #2
+
 // At EL1, on SP_EL1 at first. X9 = SP_EL0, X10 = SP_EL1, X11 = DAIF at the end.
         .globl  stacks
 stacks:
