@@ -49,10 +49,11 @@ scenarios! {
     // `AForkSettlesTooEarly` is found with one lock. With many and three switches, that took most of the runner's limit (#5323).
     a_frame_comes_as_somebody_is_picked = comes_late::<SHIPS>, Some(1), Some(1);
     nobody_could_end = nobody_is_left::<SHIPS>, Some(3), Some(3);
+    // Only a check that all is well: with one forced switch it stays green with `TheMarkForgetsWhoWent`. The next one shows that.
     a_parent_ends_beside_the_choice = || moves_on::<SHIPS>(By::AFork, Picks::Once), Some(1), Some(1);
-    // `TheMarkForgetsWhoWent` takes two forced switches, and those take over a minute. So only one of these has them, with the kernel's one lock.
+    // `TheMarkForgetsWhoWent` takes two forced switches, and those take about two minutes. So only this one has them, with the kernel's one lock.
     an_execve_ends_beside_the_choice = || moves_on::<SHIPS>(By::AnExecve, Picks::Once), Some(1), Some(2);
-    // This one is about how often the picker begins anew.
+    // How often the picker begins anew. With one forced switch that is once at most. Only two bring it to the bound of two, and take too long.
     the_picker_comes_to_an_end = || moves_on::<SHIPS>(By::AFork, Picks::UntilTheNewOneEnds), Some(1), Some(1);
     a_touch_beside_a_fork = touches_beside_a_fork::<SHIPS>, Some(3), Some(2);
     a_list_becomes_alone_beside_a_waiter = list_alone::<SHIPS, true>, Some(1), Some(1);
