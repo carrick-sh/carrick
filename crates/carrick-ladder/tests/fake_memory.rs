@@ -984,8 +984,8 @@ fn rows_are_what_a_plain_list_would_be() {
             }
             assert_eq!(gone.is_empty(), plain_gone.is_empty());
             let went: BTreeSet<u32> = iter::from_fn(|| gone.takes().map(|one| one.0)).collect();
-            assert_eq!(gone.how_many(), 0, "how many have gone");
-            assert_eq!(went, plain_gone, "what goes isn't all on one heap")
+            assert_eq!(went, plain_gone, "what goes isn't all on one heap");
+            assert_eq!(gone.how_many(), 0, "how many have gone")
         }
         drop((rows, gone));
         cx.drain();
