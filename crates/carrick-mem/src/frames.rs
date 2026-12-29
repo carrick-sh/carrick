@@ -183,6 +183,28 @@ impl<S: Sys> Memory<S> {
             Ok(place.as_ref())
         }
     }
+    /// The same for `n` of them side by side, up to 2 MiB. Each is made where it stays, so no stack ever holds more than one.
+    ///
+    /// Bare: a count of values.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "an array of its own, not bytes that mean something"
+    )]
+    pub fn keep_each<T: Send + Sync + 'static, H: MayAllocate>(
+        &'static self,
+        at: &mut At<'_, H>,
+        n: usize,
+        mut make: impl FnMut() -> T,
+    ) -> Result<&'static [T], NoMemory> {
+        let what = Layout::array::<T>(n).map_err(|_| NoMemory)?;
+        let place = Room::<S>::new(at, what)?.keep().cast::<T>();
+        for nr in 0..n {
+            // SAFETY: new memory with room for `n`, which nobody ever gives back.
+            unsafe { place.add(nr).write(make()) }
+        }
+        // SAFETY: as above, and all of them are values now.
+        Ok(unsafe { slice::from_raw_parts(place.as_ptr(), n) })
+    }
     /// The same for what is too big for a stack, up to 2 MiB. It starts as zeros.
     ///
     /// Bare: a count of values.

@@ -138,6 +138,11 @@ impl<T: State, L: Spin, P: Platform> Look for Place<T, L, P> {
 pub(crate) struct Queue<T: State, L: Spin, P: Platform> {
     first: *const Place<T, L, P>,
     last: *const Place<T, L, P>,
+    /// The first of those who stand behind all that have [pushed](Self::push) themselves before them. Null if there is none.
+    crowd: *const Place<T, L, P>,
+    /// Where a walk of several holds goes on. Whoever stands there and leaves moves it on. Null if no walk is on its way, or if nobody was
+    /// left there.
+    goes_on: *const Place<T, L, P>,
 }
 /// A place in the queue is valid, because whoever put it there promised so. All of these need the
 /// gate's lock, which guards the queue.
@@ -146,6 +151,8 @@ impl<T: State, L: Spin, P: Platform> Queue<T, L, P> {
         Queue {
             first: ptr::null(),
             last: ptr::null(),
+            crowd: ptr::null(),
+            goes_on: ptr::null(),
         }
     }
     pub fn is_empty(&self) -> bool {
@@ -159,8 +166,20 @@ impl<T: State, L: Spin, P: Platform> Queue<T, L, P> {
         // SAFETY: it is in the queue, so it is valid.
         unsafe { self.last.as_ref() }
     }
-    pub fn last(&self) -> *const Place<T, L, P> {
-        self.last
+    pub fn crowds_first<'a>(&self) -> Option<&'a Place<T, L, P>> {
+        // SAFETY: it is in the queue, or it would have moved on as it left.
+        unsafe { self.crowd.as_ref() }
+    }
+    pub fn is_the_crowds_first(&self, place: &Place<T, L, P>) -> bool {
+        ptr::eq(self.crowd, place)
+    }
+    pub fn goes_on<'a>(&self) -> Option<&'a Place<T, L, P>> {
+        // SAFETY: as for `crowds_first`.
+        unsafe { self.goes_on.as_ref() }
+    }
+    /// `place` is in this queue.
+    pub fn goes_on_at(&mut self, place: Option<&Place<T, L, P>>) {
+        self.goes_on = place.map_or(ptr::null(), ptr::from_ref)
     }
     pub fn before<'a>(&self, place: &Place<T, L, P>) -> Option<&'a Place<T, L, P>> {
         // SAFETY: both are in the queue.
@@ -217,9 +236,26 @@ impl<T: State, L: Spin, P: Platform> Queue<T, L, P> {
             }
         }
     }
+    /// Behind the others who came this way, and before the crowd.
+    ///
+    /// # Safety
+    /// The place neither moves nor goes away until `unlink`.
+    pub unsafe fn push_before_the_crowd(&mut self, place: &Place<T, L, P>) {
+        let last = match self.crowds_first() {
+            Some(crowd) => self.before(crowd),
+            None => self.tail(),
+        };
+        // SAFETY: the caller's.
+        unsafe { self.insert_after(last, place) }
+    }
+    /// At the back, as one of the crowd.
+    ///
     /// # Safety
     /// The place neither moves nor goes away until `unlink`.
     pub unsafe fn push(&mut self, place: &Place<T, L, P>) {
+        if self.crowd.is_null() {
+            self.crowd = place
+        }
         if wrong!(LifoQueue) {
             // SAFETY: the caller's.
             return unsafe { self.insert_after(None, place) };
@@ -247,6 +283,12 @@ impl<T: State, L: Spin, P: Platform> Queue<T, L, P> {
             let ours = (!prev.is_null() || ptr::eq(self.first, place))
                 && (!next.is_null() || ptr::eq(self.last, place));
             check(ours, "I6: a waiter left a queue that it wasn't in");
+            if ptr::eq(self.crowd, place) {
+                self.crowd = next
+            }
+            if ptr::eq(self.goes_on, place) && !wrong!(AWalkGoesOnAtOneWhoLeft) {
+                self.goes_on = next
+            }
             match prev.as_ref() {
                 Some(p) => p.inner(|i| i.next = next),
                 None => self.first = next,

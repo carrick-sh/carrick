@@ -656,7 +656,7 @@ fn requeued<const SHIPS: bool>(reversed: bool) {
     // SAFETY: both outlive the call.
     let (from, to): (&'static Gate<_, _, _>, &'static Gate<_, _, _>) =
         unsafe { (&*std::ptr::from_ref(&**a), &*std::ptr::from_ref(&**b)) };
-    let _ = from.pulse_and_requeue(to, &mut top(), 1, |_| Ok::<_, ()>(()), |n| Some(*n), |_| ());
+    from.moves_some(to, &mut top(), 1, |n| Some(*n));
 }
 
 /// Waits for what its gate can't see.
@@ -990,7 +990,7 @@ fn timers_moved_by_hand<const SHIPS: bool>() {
             &*std::ptr::from_ref(w.clock(1)),
         )
     };
-    let _ = from.pulse_and_requeue(to, &mut top(), 1, |_| Ok::<_, ()>(()), |d| Some(*d), |_| ());
+    from.moves_some(to, &mut top(), 1, |d| Some(*d));
     let next = to.tick(&mut top(), Ticks(5));
     let late = carrick_model::story()
         .iter()

@@ -7,19 +7,19 @@ use super::{
     platform::{Loom, World, cpu, join, top, whole},
     wrong,
 };
-use carrick_kernel::{HowMany, RACKS, Rack, Secret, Sleepers, WALL_CLOCK_ALERT, Whom};
+use carrick_kernel::{GATES, HowMany, Secret, SleepGate, Sleepers, WALL_CLOCK_ALERT, Whom};
 use carrick_linux_abi::RobustList;
 use carrick_sync::{Alerts, Ended, Until};
 use core::{
-    convert::Infallible,
     ops::ControlFlow::{Break, Continue},
+    ptr,
 };
 use loom::sync::atomic::{
     AtomicU32,
     Ordering::{AcqRel, Acquire, Relaxed},
 };
 use retry::{RetryLook, WaitEnd, finish_plain, finish_rearm};
-use std::{boxed::Box, sync::Arc, vec::Vec};
+use std::{boxed::Box, sync::Arc};
 
 #[path = "../../src/futex/retry.rs"]
 mod retry;
@@ -35,7 +35,7 @@ const HERE: Whom<u32> = Whom { key: 1, mark: () };
 struct Memory<const SHIPS: bool> {
     table: Sleepers<u32, (), Loom<SHIPS>>,
     /// Of the table, and dropped after it.
-    _racks: Box<[Rack<u32, (), Loom<SHIPS>>]>,
+    _gates: Box<[SleepGate<u32, (), Loom<SHIPS>>]>,
     number: AtomicU32,
     world: Arc<World<SHIPS>>,
 }
@@ -49,18 +49,13 @@ enum Slept {
 struct AnotherNumber;
 impl<const SHIPS: bool> Memory<SHIPS> {
     fn new(number: u32) -> Arc<Self> {
-        let racks: Vec<_> = (0..RACKS).map(|_| Rack::empty()).collect();
-        let racks = racks.into_boxed_slice();
-        let mut next = racks.as_ptr();
-        let Ok(table) = Sleepers::new(Secret::new([1, 2]), || {
-            // SAFETY: it asks for as many as there are, and they live as long as the table.
-            let rack: &'static Rack<u32, (), Loom<SHIPS>> = unsafe { &*next };
-            next = next.wrapping_add(1);
-            Ok::<_, Infallible>(rack)
-        });
+        let gates: Box<[_]> = (0..GATES).map(|_| SleepGate::empty()).collect();
+        // SAFETY: they live as long as the table.
+        let all: &'static [_] = unsafe { &*ptr::from_ref(&*gates) };
+        let table = Sleepers::new(Secret::new([1, 2]), all);
         Arc::new(Memory {
             table,
-            _racks: racks,
+            _gates: gates,
             number: AtomicU32::new(number),
             world: World::new(),
         })

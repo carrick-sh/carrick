@@ -692,6 +692,12 @@ fn collections_keep_what_they_hold(cx: &mut Cx) {
         .keep_zeroed::<AtomicU64, _>(&mut cx.at, 300)
         .expect("room");
     assert!(zeros.len() == 300 && zeros.iter().all(|w| w.load(Relaxed) == 0));
+    let mut next = 0..;
+    let numbers = memory()
+        .keep_each(&mut cx.at, 600, || next.next().map(AtomicU64::new))
+        .expect("room for more than a page");
+    let numbers = numbers.iter().flatten().map(|n| n.load(Relaxed));
+    assert!(numbers.eq(0..600), "each is made once, where it stays");
     cx.meet();
     assert_eq!(out(Count::FrameOut, Count::FrameBack), 0);
 }

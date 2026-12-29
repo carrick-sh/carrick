@@ -2,22 +2,24 @@
 //!
 //! It runs the kernel's own `sleepers.rs`. What a sleeper looks at is a number here. It's loom's, and a program stores it without any order. So
 //! only the gate's lock says what a sleeper sees. What a personality makes of a key is no matter here: its own scenarios and programs ask
-//! about that. One sleeper is woken or moved in each hold ([`WOKEN_AT_ONCE`](carrick_mem::Sys::WOKEN_AT_ONCE)).
+//! about that. Each hold looks at one sleeper ([`LOOKS_AT_ONCE`](carrick_mem::Sys::LOOKS_AT_ONCE)), so a walk past two has two holds.
 use super::platform::{Loom, Seat, World, cpu, go, join, set_wait_once, top, whole};
 use crate::{
-    HowMany, Moves, RACKS, Rack, Secret, SleepMark, Sleepers, WALL_CLOCK_ALERT, WakeTwo, Whom,
+    GATES, HowMany, Moves, Secret, SleepGate, SleepMark, Sleepers, WALL_CLOCK_ALERT, WakeTwo, Whom,
 };
 use carrick_sync::{Alerts, At, Current, Ended, RearmEnd, Top, Until, Word};
 use carrick_wire::{Ticks, wrong};
 use core::{
     convert::Infallible,
     ops::ControlFlow::{Break, Continue},
+    ptr,
 };
 use loom::sync::atomic::{
     AtomicU32, AtomicUsize,
     Ordering::{Acquire, Relaxed, Release},
 };
-use std::{boxed::Box, sync::Arc, vec::Vec};
+use loom::thread::JoinHandle;
+use std::{boxed::Box, sync::Arc};
 
 scenarios! {
     a_store_then_a_wake = a_store_then_a_wake::<SHIPS>, None;
@@ -25,19 +27,23 @@ scenarios! {
     one_held_up_sees_the_change = one_held_up_sees_the_change::<SHIPS>, None;
     a_wake_a_time_and_a_kill = a_wake_a_time_and_a_kill::<SHIPS>, Some(3);
     a_wake_is_a_moment = a_wake_is_a_moment::<SHIPS>, None;
-    a_wake_never_wakes_the_same_thread_twice = a_wake_never_wakes_the_same_thread_twice::<SHIPS>, None;
+    a_wake_never_wakes_the_same_thread_twice = a_wake_never_wakes_the_same_thread_twice::<SHIPS>, Some(2);
     a_move_beside_a_store = a_move_beside_a_store::<SHIPS>, None;
     a_moved_one_is_woken_there = a_moved_one_is_woken_there::<SHIPS>, Some(3);
     a_time_ends_beside_a_move = a_time_ends_beside_a_move::<SHIPS>, Some(3);
     a_wake_at_two_beside_a_move = a_wake_at_two_beside_a_move::<SHIPS>, Some(3);
     a_wake_all_beside_a_move = a_wake_all_beside_a_move::<SHIPS>, Some(2);
-    a_wake_op_all_beside_a_move = a_wake_op_all_beside_a_move::<SHIPS>, Some(2);
+    a_wake_at_two_beside_a_long_move = a_wake_at_two_beside_a_long_move::<SHIPS>, Some(2);
     two_moves_in_opposite_directions = two_moves_in_opposite_directions::<SHIPS>, Some(2);
     a_killed_waker_finishes_and_passes_the_turn = a_killed_waker_finishes_and_passes_the_turn::<SHIPS>, Some(2);
     a_move_holds_the_second_gates_turn = a_move_holds_the_second_gates_turn::<SHIPS>, Some(2);
-    two_turns_keep_one_order = two_turns_keep_one_order::<SHIPS>, Some(2);
+    two_turns_keep_one_order = two_turns_keep_one_order::<SHIPS>, Some(1);
     a_wake_counts_a_rearming_sleeper = a_wake_counts_a_rearming_sleeper::<SHIPS>, Some(2);
     a_requeue_moves_a_rearming_sleeper = a_requeue_moves_a_rearming_sleeper::<SHIPS>, Some(2);
+    the_place_leaves_where_a_walk_goes_on = the_place_leaves_where_a_walk_goes_on::<SHIPS>, Some(2);
+    a_move_to_its_own_key_ends = a_move_to_its_own_key_ends::<SHIPS>, Some(2);
+    a_walk_beside_one_that_wakes_and_moves = a_walk_beside_one_that_wakes_and_moves::<SHIPS>, Some(2);
+    a_wake_of_one_beside_a_time = a_wake_of_one_beside_a_time::<SHIPS>, Some(2);
 }
 
 /// Three numbers, by the names that their sleepers have.
@@ -57,12 +63,12 @@ const SOON: Until = Until {
 /// The shipping table, and a number in a program's memory.
 struct Memory<const SHIPS: bool> {
     table: Sleepers<u32, Bits, Loom<SHIPS>>,
-    /// Backing storage for `table`'s racks; dropped after `table` once all threads in the run have joined.
-    _racks: Box<[Rack<u32, Bits, Loom<SHIPS>>]>,
+    /// Backing storage for `table`'s gates; dropped after `table` once all threads in the run have joined.
+    _gates: Box<[SleepGate<u32, Bits, Loom<SHIPS>>]>,
     number: AtomicU32,
     entered: AtomicU32,
     world: Arc<World<SHIPS>>,
-    more: [Word<Loom<SHIPS>>; 2],
+    more: [Word<Loom<SHIPS>>; 3],
 }
 /// They meet if one of them is the same.
 #[derive(Clone, Copy, Debug)]
@@ -85,28 +91,18 @@ enum Slept {
 }
 impl<const SHIPS: bool> Memory<SHIPS> {
     fn new() -> Arc<Self> {
-        // One contiguous heap allocation so gate addresses have a deterministic order across loom runs,
-        // and owned by `Memory` so each loom iteration frees it instead of leaking.
-        let mut racks = Vec::with_capacity(RACKS);
-        for _ in 0..RACKS {
-            racks.push(Rack::empty());
-        }
-        let racks = racks.into_boxed_slice();
-        let base = racks.as_ptr();
-        let mut idx = 0usize;
-        let Ok(table) = Sleepers::new(Secret::new([1, 2]), || {
-            // SAFETY: `racks` is boxed at a fixed heap address and lives in `Memory` until every thread of this run has joined.
-            let rack: &'static Rack<u32, Bits, Loom<SHIPS>> = unsafe { &*base.add(idx) };
-            idx += 1;
-            Ok::<_, Infallible>(rack)
-        });
+        // Side by side, so the gates' addresses have the same order in each run. Each run gives them back.
+        let gates: Box<[_]> = (0..GATES).map(|_| SleepGate::empty()).collect();
+        // SAFETY: `Memory` has them until every thread of this run has ended, and drops the table first.
+        let all: &'static [_] = unsafe { &*ptr::from_ref(&*gates) };
+        let table = Sleepers::new(Secret::new([1, 2]), all);
         Arc::new(Memory {
             table,
-            _racks: racks,
+            _gates: gates,
             number: AtomicU32::new(0),
             entered: AtomicU32::new(0),
             world: World::new(),
-            more: [(); 2].map(|_| Word::new(Seat::new())),
+            more: [(); 3].map(|_| Word::new(Seat::new())),
         })
     }
     fn me(&self, who: usize) -> Current<'_, Loom<SHIPS>> {
@@ -228,14 +224,51 @@ impl<const SHIPS: bool> Memory<SHIPS> {
     fn wakes_at_two(&self, first: u32, second: u32, wakes_first: u32, wakes_second: u32) -> u32 {
         self.wakes_at_two_as(2, first, second, wakes_first, wakes_second)
     }
+    /// Two of them sleep at `HERE`, one after the other: `first` and then one who sleeps for ever, with these bits. `None` if they didn't meet.
+    fn two_sleep(
+        self: &Arc<Self>,
+        first: (Bits, Until),
+        then: Bits,
+    ) -> Option<[JoinHandle<Slept>; 2]> {
+        let it = self;
+        let s0 = go!([it] it.sleeps(0, 0, first.0, first.1));
+        let s1 = go!([it] {
+            if it.entered.load(Acquire) < 1 {
+                return Slept::AnotherNumber;
+            }
+            it.sleeps(1, 0, then, FOREVER)
+        });
+        loom::thread::yield_now();
+        if self.entered.load(Acquire) == 2 {
+            return Some([s0, s1]);
+        }
+        self.stores(1);
+        self.wakes(HERE, Bits::ALL, u32::MAX);
+        self.world.tick();
+        for s in [s0, s1] {
+            join(s);
+        }
+        None
+    }
     /// Moves from `from` to `to`, of all who sleep. `None` if another number is there.
     fn moves_between(&self, who: usize, from: u32, to: u32, expected: u32) -> Option<u32> {
+        self.wakes_and_moves(who, from, to, expected, [HowMany(0), HowMany::ALL])
+    }
+    /// The same, and it wakes the first ones instead.
+    fn wakes_and_moves(
+        &self,
+        who: usize,
+        from: u32,
+        to: u32,
+        expected: u32,
+        [wakes, moves]: [HowMany; 2],
+    ) -> Option<u32> {
         let me = self.me(who);
         let how = Moves {
             from,
             to,
-            wakes: HowMany(0),
-            moves: HowMany::ALL,
+            wakes,
+            moves,
         };
         let look = || match self.number.load(Relaxed) {
             now if now == expected => Ok(()),
@@ -341,22 +374,28 @@ fn a_wake_is_a_moment<const SHIPS: bool>() {
     let awake = u32::from(slept == Slept::Woken);
     assert_eq!(awake, first, "{slept:?}, and {first} were woken");
 }
-/// A thread sleeps, and as soon as it is woken it sleeps at the same number again. A wake for two still wakes it at most once.
+/// Two sleep, and as soon as the first one is woken it sleeps at the same number again. It then stands behind the other one, where the walk still
+/// has to go. A wake for three wakes each of them once.
 fn a_wake_never_wakes_the_same_thread_twice<const SHIPS: bool>() {
     let it = Memory::<SHIPS>::new();
-    let sleeper = go!([it] {
-        let first = it.sleeps(0, 0, Bits::ALL, SOON);
+    let one = go!([it] {
+        let first = it.sleeps(0, 0, Bits::ALL, FOREVER);
         if first == Slept::Woken {
             let second = it.sleeps(0, 0, Bits::ALL, SOON);
             assert_ne!(second, Slept::Woken, "woken twice by one call");
         }
-        first
     });
-    let woken = it.wakes(HERE, Bits::ALL, 2);
-    assert!(woken <= 1, "one thread was woken {woken} times");
+    let other = go!([it] it.sleeps_after(1, 1, HERE));
+    loom::thread::yield_now();
+    let both = it.entered.load(Acquire) == 2;
+    if !both {
+        it.stores(1);
+    }
+    let woken = it.wakes(HERE, Bits::ALL, 3);
+    assert!(!both || woken == 2, "two threads were woken {woken} times");
     it.world.tick();
-    let first = join(sleeper);
-    assert_eq!(u32::from(first == Slept::Woken), woken);
+    join(one);
+    join(other);
 }
 /// Somebody moves all who sleep, if the number is still the old one. Another one stores a new number and then sleeps, expecting that. It is
 /// never moved.
@@ -438,7 +477,7 @@ fn a_wake_at_two_beside_a_move<const SHIPS: bool>() {
     it.world.tick();
     assert_eq!(join(sleeper), Slept::Woken);
 }
-/// With `WOKEN_AT_ONCE = 1`, `WAKE(HERE, all)` beside `REQUEUE(HERE -> OTHER, all)` on two sleepers (two portions): either both are woken or
+/// With `LOOKS_AT_ONCE = 1`, `WAKE(HERE, all)` beside `REQUEUE(HERE -> OTHER, all)` on two sleepers (two portions): either both are woken or
 /// both are moved. Never a split in the middle.
 fn a_wake_all_beside_a_move<const SHIPS: bool>() {
     let it = Memory::<SHIPS>::new();
@@ -466,9 +505,9 @@ fn a_wake_all_beside_a_move<const SHIPS: bool>() {
         assert_eq!(join(s), Slept::Woken);
     }
 }
-/// With `WOKEN_AT_ONCE = 1`, `WAKE_AT_TWO(THERE, HERE, all, all)` beside `REQUEUE(HERE -> OTHER, all)` on two sleepers (two portions): both are
+/// With `LOOKS_AT_ONCE = 1`, `WAKE_AT_TWO(THERE, HERE, all, all)` beside `REQUEUE(HERE -> OTHER, all)` on two sleepers (two portions): both are
 /// woken or both are moved.
-fn a_wake_op_all_beside_a_move<const SHIPS: bool>() {
+fn a_wake_at_two_beside_a_long_move<const SHIPS: bool>() {
     let it = Memory::<SHIPS>::new();
     let s0 = go!([it] it.sleeps(0, 0, Bits::ALL, FOREVER));
     let s1 = go!([it] it.sleeps_after(1, 1, HERE));
@@ -494,7 +533,7 @@ fn a_wake_op_all_beside_a_move<const SHIPS: bool>() {
         assert_eq!(join(s), Slept::Woken);
     }
 }
-/// With `WOKEN_AT_ONCE = 1`, two moves in opposite directions (`HERE -> THERE` and `THERE -> HERE`) never deadlock and leave both sleepers at one
+/// With `LOOKS_AT_ONCE = 1`, two moves in opposite directions (`HERE -> THERE` and `THERE -> HERE`) never deadlock and leave both sleepers at one
 /// number.
 fn two_moves_in_opposite_directions<const SHIPS: bool>() {
     let it = Memory::<SHIPS>::new();
@@ -551,7 +590,7 @@ fn a_killed_waker_finishes_and_passes_the_turn<const SHIPS: bool>() {
         assert_eq!(join(s), Slept::Woken);
     }
 }
-/// With `WOKEN_AT_ONCE = 1`, `REQUEUE(HERE -> OTHER, all)` in two portions beside `WAKE(OTHER, all)`: the move holds the second gate's turn too,
+/// With `LOOKS_AT_ONCE = 1`, `REQUEUE(HERE -> OTHER, all)` in two portions beside `WAKE(OTHER, all)`: the move holds the second gate's turn too,
 /// so the wake at `OTHER` finds either both sleepers or neither.
 fn a_move_holds_the_second_gates_turn<const SHIPS: bool>() {
     let it = Memory::<SHIPS>::new();
@@ -576,26 +615,23 @@ fn a_move_holds_the_second_gates_turn<const SHIPS: bool>() {
         assert_eq!(join(s), Slept::Woken);
     }
 }
-/// With `WOKEN_AT_ONCE = 1`, a two-portion `WAKE(HERE, 2)` on one sleeper holds `HERE`'s turn while two opposite moves (`HERE -> THERE` and
-/// `THERE -> HERE`) both enter `take_two_turns`. Taking the two turns in address order never deadlocks.
+/// A wake past two sleepers has two holds, and the turn of `HERE`. Meanwhile two moves in opposite directions (`HERE -> THERE` and
+/// `THERE -> HERE`) both wait for both turns. Taken in the order of the addresses, neither waits for ever.
 fn two_turns_keep_one_order<const SHIPS: bool>() {
     let it = Memory::<SHIPS>::new();
-    let s0 = go!([it] it.sleeps(0, 0, Bits::ALL, FOREVER));
-    loom::thread::yield_now();
-    if it.entered.load(Acquire) < 1 {
-        it.stores(1);
-        it.wakes_as(1, HERE, Bits::ALL, u32::MAX);
-        join(s0);
+    let Some(both) = it.two_sleep((Bits::ALL, FOREVER), Bits::ALL) else {
         return;
-    }
-    let one = go!([it] it.moves_between(2, HERE, THERE, 0));
-    let two = go!([it] it.moves_between(3, THERE, HERE, 0));
-    it.wakes_as(1, HERE, Bits::ALL, 2);
+    };
+    let one = go!([it] it.moves_between(3, HERE, THERE, 0));
+    let two = go!([it] it.moves_between(4, THERE, HERE, 0));
+    it.wakes(HERE, Bits::ALL, u32::MAX);
     join(one);
     join(two);
-    it.wakes_as(1, HERE, Bits::ALL, u32::MAX);
-    it.wakes_as(1, THERE, Bits::ALL, u32::MAX);
-    assert_eq!(join(s0), Slept::Woken);
+    it.wakes(HERE, Bits::ALL, u32::MAX);
+    it.wakes(THERE, Bits::ALL, u32::MAX);
+    for s in both {
+        assert_eq!(join(s), Slept::Woken);
+    }
 }
 /// A wake that meets a `wait_with_rearm` sleeper after `WALL_CLOCK_ALERT` and before `rearm_in_place`
 /// must count it as woken (`woken == 1`) rather than returning `0` while the sleeper wakes.
@@ -651,4 +687,81 @@ fn a_requeue_moves_a_rearming_sleeper<const SHIPS: bool>() {
         }
         other @ (Slept::TooLong | Slept::Killed) => panic!("unexpected end: {other:?}"),
     }
+}
+/// A walk past two has stopped at the second one, whose time ends just then. So it leaves the queue between the walk's two holds, or it is woken.
+fn the_place_leaves_where_a_walk_goes_on<const SHIPS: bool>() {
+    let it = Memory::<SHIPS>::new();
+    let first = go!([it] it.sleeps(0, 0, Bits(1), FOREVER));
+    let second = go!([it] {
+        if it.entered.load(Acquire) < 1 {
+            return Slept::AnotherNumber;
+        }
+        it.sleeps(1, 0, Bits(2), SOON)
+    });
+    loom::thread::yield_now();
+    let time = go!([it] it.world.tick());
+    let woken = it.wakes(HERE, Bits(2), u32::MAX);
+    join(time);
+    let slept = join(second);
+    assert_eq!(
+        woken,
+        u32::from(slept == Slept::Woken),
+        "{slept:?}, and {woken} were woken"
+    );
+    it.stores(1);
+    it.wakes(HERE, Bits(1), 1);
+    join(first);
+}
+/// Two sleep, and a move takes them to the number where they are. Each stands behind the other one then, and moves once.
+fn a_move_to_its_own_key_ends<const SHIPS: bool>() {
+    let it = Memory::<SHIPS>::new();
+    let Some(both) = it.two_sleep((Bits::ALL, FOREVER), Bits::ALL) else {
+        return;
+    };
+    let four = [HowMany(0), HowMany(4)];
+    let moved = it.wakes_and_moves(2, HERE, HERE, 0, four);
+    assert_eq!(moved, Some(2), "each of the two moves once");
+    it.wakes(HERE, Bits::ALL, u32::MAX);
+    for s in both {
+        assert_eq!(join(s), Slept::Woken);
+    }
+}
+/// Two sleep. One CPU wakes all, and another one wakes the first and moves the second, as `FUTEX_CMP_REQUEUE` does. That is one walk, so
+/// nobody comes between its two halves: each call finds both, or none.
+fn a_walk_beside_one_that_wakes_and_moves<const SHIPS: bool>() {
+    let it = Memory::<SHIPS>::new();
+    let Some(both) = it.two_sleep((Bits::ALL, FOREVER), Bits::ALL) else {
+        return;
+    };
+    let mover = go!([it] {
+        let one = [HowMany::ONE, HowMany::ALL];
+        it.wakes_and_moves(3, HERE, OTHER, 0, one).expect("no store")
+    });
+    let woken = it.wakes(HERE, Bits::ALL, u32::MAX);
+    let moved = join(mover);
+    assert!(
+        (woken, moved) == (2, 0) || (woken, moved) == (0, 2),
+        "all or none: woken {woken}, woken and moved {moved}"
+    );
+    it.wakes(OTHER, Bits::ALL, u32::MAX);
+    for s in both {
+        assert_eq!(join(s), Slept::Woken);
+    }
+}
+/// Two sleep, and one is to be woken. The time of the first one ends meanwhile, and it may still stand in the queue. Then it's the other one's
+/// wake.
+fn a_wake_of_one_beside_a_time<const SHIPS: bool>() {
+    let it = Memory::<SHIPS>::new();
+    let Some([first, second]) = it.two_sleep((Bits::ALL, SOON), Bits::ALL) else {
+        return;
+    };
+    let time = go!([it] it.world.tick());
+    let woken = it.wakes(HERE, Bits::ALL, 1);
+    assert_eq!(woken, 1, "two sleep, and one is to be woken");
+    join(time);
+    let first = join(first);
+    if first == Slept::Woken {
+        it.wakes(HERE, Bits::ALL, 1);
+    }
+    assert_eq!(join(second), Slept::Woken, "the first one: {first:?}");
 }

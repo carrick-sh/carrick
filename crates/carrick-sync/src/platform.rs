@@ -88,6 +88,9 @@ pub unsafe trait Platform: Sized + 'static {
     fn stays_until_killed<H: MaySleep>(_: &mut At<'_, H>) -> bool {
         false
     }
+    /// Somebody who holds a gate's lock looks at one more place in its queue. A test may count them.
+    #[inline]
+    fn looks_at_one() {}
     /// Called in debug builds on lock-free fast paths (such as uncontended `RwMutex` holds)
     /// so the kernel's idle checker notices a CPU that went on without taking the kernel's lock.
     #[inline]
