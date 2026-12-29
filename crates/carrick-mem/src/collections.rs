@@ -702,6 +702,7 @@ impl<S: Sys> Deref for Bytes<S> {
 /// refused although as much memory is free in smaller pieces. That is accepted as long as what programs send is far below 1 MiB.
 /// Whoever needs more has to keep it in pages that lie anywhere, and that is another type than `Bytes`.
 pub struct Unfilled<S: Sys> {
+    /// Bare: what has come so far. It means something only to whoever wants it.
     bytes: Array<u8, S>,
     /// Bare: a count of bytes, all that there will be.
     want: usize,
