@@ -17,6 +17,8 @@
 # A program that is new then, or whose facts have changed, also stumbles at all of its places: `src/named.rs` in carrick-ladder.
 # `--near` behind that leaves out the mistakes that the change can reach but isn't about. A quick run on GitHub does that too.
 # `--all` behind that tries them all, and says of each one that nobody notices whether a pull request may have left it out.
+# Prebuilt packs (`CARRICK_MISTAKES_PREBUILT_WRITE` / `CARRICK_MISTAKES_PREBUILT_READ`) are verified against `git rev-parse HEAD`,
+# not uncommitted working-tree edits; on a local machine, rebuild the pack after editing files without committing.
 set -eu
 cd "$(dirname "$0")/.."
 export CARGO_TARGET_DIR="$PWD/target/planted"
@@ -28,10 +30,45 @@ planted="--cfg carrick_planted"
 arm="$planted -C target-feature=+lse"
 # Both, so that a hook with a wrong name doesn't build on any machine. Miri runs no kernel, the
 # soft arm64 CPU only its own, and a list needs none.
+# When invoking prebuilt binaries directly (without `cargo run`), preserve the pinned toolchain from rust-toolchain.toml.
+toolchain() {
+    sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml
+}
+if [ -n "${CARRICK_MISTAKES_PREBUILT_WRITE-}" ] && [ "${1-}" = "" ]; then
+    set -- build
+fi
 case "${1-}" in
 miri | list) ;;
+build)
+    RUSTUP_TOOLCHAIN="${RUSTUP_TOOLCHAIN:-$(toolchain)}"
+    export RUSTUP_TOOLCHAIN
+    RUSTFLAGS="$planted" cargo build --locked --profile checked --target x86_64-unknown-none -p carrick-bare
+    RUSTFLAGS="$arm" cargo build --locked --profile checked --target aarch64-unknown-none-softfloat -p carrick-bare
+    case "$(uname -m)" in
+    arm64 | aarch64)
+        RUSTFLAGS="$arm" cargo build --locked --profile checked --target aarch64-unknown-none-softfloat -p carrick-ladder --bin kernel-test --bin rows --bin memory
+        ;;
+    *)
+        RUSTFLAGS="$planted" cargo build --locked --profile checked --target x86_64-unknown-none -p carrick-ladder --bin kernel-test --bin rows --bin memory
+        ;;
+    esac
+    RUSTFLAGS="$planted" cargo build --locked -p carrick-ladder --bin mistakes --bin large-frames --bin on-linux
+    exec env CARRICK_MISTAKES_PREBUILT_WRITE="${CARRICK_MISTAKES_PREBUILT_WRITE:-$CARGO_TARGET_DIR/manifest.json}" \
+        CARRICK_MISTAKES_PREBUILT_FILES="${CARRICK_MISTAKES_PREBUILT_FILES:-$CARGO_TARGET_DIR/manifest.files}" \
+        RUSTUP_TOOLCHAIN="$RUSTUP_TOOLCHAIN" \
+        RUSTFLAGS="$planted" "$CARGO_TARGET_DIR/debug/mistakes"
+    ;;
 aarch64-linux) RUSTFLAGS="$arm" cargo build --locked --profile checked --target aarch64-unknown-none-softfloat -p carrick-bare ;;
 *)
+    if [ -n "${CARRICK_MISTAKES_PREBUILT_READ-}" ]; then
+        case "$(uname -m)" in
+        arm64 | aarch64) planted="$arm" ;;
+        esac
+        mkdir -p "$CARGO_TARGET_DIR/tmp"
+        RUSTUP_TOOLCHAIN="${RUSTUP_TOOLCHAIN:-$(toolchain)}"
+        export RUSTUP_TOOLCHAIN RUSTFLAGS="$planted"
+        exec "$CARGO_TARGET_DIR/debug/mistakes" "$@"
+    fi
     RUSTFLAGS="$planted" cargo build --locked --profile checked --target x86_64-unknown-none -p carrick-bare
     RUSTFLAGS="$arm" cargo build --locked --profile checked --target aarch64-unknown-none-softfloat -p carrick-bare
     ;;
