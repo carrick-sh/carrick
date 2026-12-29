@@ -57,14 +57,14 @@ pub const BUILTIN_VARS: &[VarDesc] = &[
         ty: DType::Str,
         availability: Availability::Known,
         var: Some(Var::Probemod),
-        doc: "module name (empty for dtrace, profile, and threads)",
+        doc: "module name (empty for dtrace, profile, threads, and lock)",
     },
     VarDesc {
         name: "probefunc",
         ty: DType::Str,
         availability: Availability::Known,
         var: Some(Var::Probefunc),
-        doc: "probe function name (empty for dtrace, profile, and threads)",
+        doc: "probe function name (empty for dtrace, profile, threads, and lock)",
     },
     VarDesc {
         name: "probename",
@@ -172,7 +172,7 @@ pub const FORMAT_SPECS: &[FormatSpecDesc] = &[
 /// One named, typed value exposed by a probe place.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FieldDesc {
-    /// Variable name in D scripts (for example `"arg0"`, `"idle"`, or `"owner_tid"`).
+    /// Variable name in D scripts (for example `"arg0"`, `"idle"`, `"lock"`, `"caller_place"`).
     pub name: &'static str,
     /// Static D type of the value.
     pub ty: DType,
@@ -185,7 +185,7 @@ pub struct FieldDesc {
 /// How a probe name inside a provider is matched.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PlaceMatch {
-    /// Exact probe name (for example `"BEGIN"`, `"END"`, `"held"`).
+    /// Exact probe name (for example `"BEGIN"`, `"END"`, `"waits"`, `"held"`).
     Exact(&'static str),
     /// Rate-suffixed name `<prefix><rate_hz>` or `<prefix>*` (for example `"profile-"`).
     RatePrefix(&'static str),
@@ -196,7 +196,7 @@ pub enum PlaceMatch {
 /// One probe place inside a provider.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PlaceDesc {
-    /// Display name shown in help text (for example `"profile-99"` or `"waits-99"`).
+    /// Display name shown in help text (for example `"profile-99"`, `"waits-99"`, `"waits"`).
     pub display: &'static str,
     /// Matcher used by the parser.
     pub matcher: PlaceMatch,
@@ -209,7 +209,7 @@ pub struct PlaceDesc {
 /// One provider entry in the single catalog table.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ProviderDesc {
-    /// Provider name (for example `"dtrace"`, `"profile"`, `"threads"`).
+    /// Provider name (for example `"dtrace"`, `"profile"`, `"threads"`, `"lock"`).
     pub name: &'static str,
     /// Whether single-part shorthand names (`BEGIN`, `END`, `profile-99`, `tick-10s`) are allowed.
     pub allow_shorthand: bool,
@@ -239,13 +239,15 @@ const PROFILE_FIELDS: &[FieldDesc] = &[
         name: "arg0",
         ty: DType::Uint64,
         availability: Availability::Known,
-        doc: "kernel instruction address when in the kernel, else 0",
+        doc: "kernel PC when in the kernel, 0 when running a program, unknown (<idle>) when idle",
     },
     FieldDesc {
         name: "arg1",
         ty: DType::Uint64,
-        availability: Availability::Known,
-        doc: "1 when running a program, else 0",
+        availability: Availability::Unavailable(
+            "program PC (arg1) is not sampled yet; use arg0 == 0 to match a CPU running a program",
+        ),
+        doc: "user program PC (unavailable until user-PC sampling lands)",
     },
     FieldDesc {
         name: "idle",
@@ -292,7 +294,29 @@ const THREADS_PLACES: &[PlaceDesc] = &[
     },
 ];
 
-/// The three providers shipped in C1 (`dtrace`, `profile`, `threads`).
+const LOCK_FIELDS: &[FieldDesc] = &[
+    FieldDesc {
+        name: "lock",
+        ty: DType::Str,
+        availability: Availability::Known,
+        doc: "lock name ('kernel' for the kernel lock, or 'not the kernel's own (<place>)')",
+    },
+    FieldDesc {
+        name: "caller_place",
+        ty: DType::Str,
+        availability: Availability::Known,
+        doc: "first canonical frame above carrick-sync that asked for the lock",
+    },
+];
+
+const LOCK_PLACES: &[PlaceDesc] = &[PlaceDesc {
+    display: "waits",
+    matcher: PlaceMatch::Exact("waits"),
+    doc: "CPU sample caught waiting on a spinlock (filled from carrick_look::waiters; needs DWARF lines)",
+    fields: LOCK_FIELDS,
+}];
+
+/// The built-in providers shipped in C1 (`dtrace`, `profile`, `threads`, `lock`).
 pub const DEFAULT_PROVIDERS: &[ProviderDesc] = &[
     ProviderDesc {
         name: "dtrace",
@@ -311,6 +335,12 @@ pub const DEFAULT_PROVIDERS: &[ProviderDesc] = &[
         allow_shorthand: false,
         doc: "periodic kernel thread-state probes",
         places: THREADS_PLACES,
+    },
+    ProviderDesc {
+        name: "lock",
+        allow_shorthand: false,
+        doc: "spinlock contention samples derived from carrick_look::waiters",
+        places: LOCK_PLACES,
     },
 ];
 
@@ -377,10 +407,15 @@ impl Catalog {
                     prov.name, place.display, place.doc
                 ));
                 for field in place.fields {
+                    let status = match field.availability {
+                        Availability::Known => "",
+                        Availability::Unavailable(_) => " [unavailable]",
+                    };
                     out.push_str(&format!(
-                        "      {} ({}): {}\n",
+                        "      {} ({}){}: {}\n",
                         field.name,
                         field.ty.label(),
+                        status,
                         field.doc
                     ));
                 }

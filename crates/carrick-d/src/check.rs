@@ -1,13 +1,15 @@
 //! Upfront static checking pass run before anything executes.
 //!
 //! Reads every variable, place, field, and `printf` format specifier from [`crate::Catalog`],
-//! refusing unavailable values (`pid`, `execname`, unsampled rates), type mismatches, `printf`
+//! refusing unavailable values (`pid`, `execname`, `arg1`, unsampled rates), missing kernel
+//! symbols or DWARF lines, mistyped function names (with suggestions), type mismatches, `printf`
 //! prototype/width errors, and inconsistent aggregation key tuples before any sample is touched.
 use crate::ast::{
     AggName, BinOp, Clause, DType, Expr, Line, MAX_PRINTF_WIDTH, ParseError, ProbeSpec, RateHz,
     Script, Stmt, UnaryOp, Var,
 };
 use crate::catalog::{Availability, Catalog, FormatArgKind};
+use crate::symbols::KernelSymbols;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Parsed `printf` conversion specifier produced by the static checker and reused by the engine.
@@ -24,18 +26,35 @@ pub(crate) enum PrintfChunk {
 }
 
 /// Validates a parsed [`Script`] statically against `catalog` (types, availability, `printf`
-/// prototypes and widths, aggregation key consistency, and constant divide-by-zero).
+/// prototypes and widths, aggregation key consistency, and misleading `probefunc` predicates).
 pub fn check_script(script: &Script, catalog: &Catalog) -> Result<(), ParseError> {
     let mut agg_schemas: BTreeMap<AggName, (Line, Vec<DType>)> = BTreeMap::new();
 
     for clause in &script.clauses {
         let clause_fields = collect_clause_fields(clause, catalog);
+        let has_empty_probefunc = clause.probes.iter().all(|p| {
+            matches!(
+                p,
+                ProbeSpec::Profile { .. }
+                    | ProbeSpec::ThreadsWaits { .. }
+                    | ProbeSpec::ThreadsReady { .. }
+                    | ProbeSpec::ThreadsAll
+                    | ProbeSpec::LockWaits
+                    | ProbeSpec::Tick { .. }
+            )
+        });
         if let Some(pred) = &clause.predicate {
             let ty = check_expr(pred, clause.line, &clause_fields)?;
             if ty == DType::Stack {
                 return Err(ParseError::syntax(
                     clause.line,
                     "stack() cannot be used as a predicate condition",
+                ));
+            }
+            if has_empty_probefunc && compares_probefunc_nonempty(pred) {
+                return Err(ParseError::syntax(
+                    clause.line,
+                    "probefunc is always empty on this probe; use func(arg0) or lock:::waits instead",
                 ));
             }
         }
@@ -120,25 +139,59 @@ pub fn check_script(script: &Script, catalog: &Catalog) -> Result<(), ParseError
     Ok(())
 }
 
-/// Additional run-time-configuration checks performed BEFORE any sample is processed:
-/// - refuses `profile-N` / `waits-N` / `ready-N` if `N` does not match `sampled_rate`,
+/// Whether a [`carrick_inspect::Names`] resolver was supplied to a run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NamesAvailability {
+    /// A `Names` table was supplied.
+    Present,
+    /// No `Names` table was supplied.
+    Missing,
+}
+
+/// Upfront run-time checks performed BEFORE any sample is processed:
+/// - refuses `profile-N` / `waits-N` / `ready-N` if `N` does not match `asked_rate` (or if
+///   `asked_rate` is `None`),
+/// - refuses `func()` / `stack()` when no `Names` (or an empty symbol table) is given,
+/// - refuses `lock:::waits` when `Names` or DWARF lines are missing (naming `build_kernel_with_names`),
+/// - refuses any `func(...) == "NAME"` literal absent from `symbols`, suggesting closest names,
 /// - refuses custom providers when no custom events are supplied to back them.
 pub fn check_for_run(
     script: &Script,
-    sampled_rate: Option<RateHz>,
+    asked_rate: Option<RateHz>,
+    names: NamesAvailability,
+    symbols: Option<&KernelSymbols>,
     custom_providers_present: &BTreeSet<String>,
 ) -> Result<(), ParseError> {
+    let has_names = matches!(names, NamesAvailability::Present);
     for clause in &script.clauses {
         for probe in &clause.probes {
             match probe {
                 ProbeSpec::Profile { rate: Some(wanted) } => {
-                    check_rate(clause.line, "profile", *wanted, sampled_rate)?;
+                    check_rate(clause.line, "profile", *wanted, asked_rate)?;
                 }
                 ProbeSpec::ThreadsWaits { rate: Some(wanted) } => {
-                    check_rate(clause.line, "threads:::waits", *wanted, sampled_rate)?;
+                    check_rate(clause.line, "threads:::waits", *wanted, asked_rate)?;
                 }
                 ProbeSpec::ThreadsReady { rate: Some(wanted) } => {
-                    check_rate(clause.line, "threads:::ready", *wanted, sampled_rate)?;
+                    check_rate(clause.line, "threads:::ready", *wanted, asked_rate)?;
+                }
+                ProbeSpec::LockWaits => {
+                    if !has_names {
+                        return Err(ParseError::unavailable(
+                            clause.line,
+                            "lock:::waits",
+                            "requires kernel symbols with DWARF lines (build with build_kernel_with_names)",
+                        ));
+                    }
+                    if let Some(syms) = symbols
+                        && !syms.has_lines()
+                    {
+                        return Err(ParseError::unavailable(
+                            clause.line,
+                            "lock:::waits",
+                            "kernel file has no DWARF lines (build with build_kernel_with_names)",
+                        ));
+                    }
                 }
                 ProbeSpec::Custom { provider, name } => {
                     if !custom_providers_present.contains(provider) {
@@ -159,6 +212,34 @@ pub fn check_for_run(
             }
         }
     }
+
+    if let Some((line, what)) = uses_symbol_lookup(script)
+        && (!has_names || symbols.is_some_and(KernelSymbols::is_empty))
+    {
+        return Err(ParseError::unavailable(
+            line,
+            what,
+            "kernel file has no symbols; pass Names from a kernel with symbols",
+        ));
+    }
+
+    if let Some(syms) = symbols {
+        for (line, literal) in func_name_literals_with_lines(script) {
+            if !syms.contains(&literal) {
+                let suggestions = syms.suggest(&literal, 3);
+                let hint = if suggestions.is_empty() {
+                    "no similar names found in kernel".to_owned()
+                } else {
+                    format!("closest names: {}", suggestions.join(", "))
+                };
+                return Err(ParseError::syntax(
+                    line,
+                    format!("function '{literal}' is not in this kernel ({hint})"),
+                ));
+            }
+        }
+    }
+
     Ok(())
 }
 
@@ -166,25 +247,28 @@ fn check_rate(
     line: Line,
     prefix: &str,
     wanted: RateHz,
-    sampled_rate: Option<RateHz>,
+    asked_rate: Option<RateHz>,
 ) -> Result<(), ParseError> {
-    match sampled_rate {
+    if carrick_wire::wrong!(AssumedRateNotChecked) {
+        return Ok(());
+    }
+    match asked_rate {
         Some(actual) if actual == wanted => Ok(()),
         Some(actual) => Err(ParseError::unavailable(
             line,
             &format!("{prefix}-{}", wanted.get()),
-            &format!("requested {}, but Looks was sampled at {}", wanted, actual),
+            &format!("requested {wanted}, but Looks was sampled at {actual}"),
         )),
         None => Err(ParseError::unavailable(
             line,
             &format!("{prefix}-{}", wanted.get()),
-            "sampling rate of Looks is unknown; use wildcard '*' or set sampled_rate",
+            "sampling rate of Looks is not recorded; use wildcard '*' or supply LooksFacts::asked_rate",
         )),
     }
 }
 
 /// Returns all string literals compared against `func(...)` in `script` that are not present in
-/// `known` (the set of function names from a built kernel image).
+/// `known` (the set of canonical function names from a built kernel image).
 pub fn missing_func_names(script: &Script, known: &BTreeSet<String>) -> Vec<String> {
     func_name_literals(script)
         .into_iter()
@@ -192,50 +276,55 @@ pub fn missing_func_names(script: &Script, known: &BTreeSet<String>) -> Vec<Stri
         .collect()
 }
 
-/// Returns all string literals compared against `func(...)` in the script (for example
-/// `/func(arg0) == "carrick_sync::lock::SpinLock::wait"/`), so callers can check them against a
-/// real kernel's symbol table.
+/// Returns all string literals compared against `func(...)` in the script.
 pub fn func_name_literals(script: &Script) -> BTreeSet<String> {
-    let mut out = BTreeSet::new();
+    func_name_literals_with_lines(script)
+        .into_iter()
+        .map(|(_, s)| s)
+        .collect()
+}
+
+fn func_name_literals_with_lines(script: &Script) -> Vec<(Line, String)> {
+    let mut out = Vec::new();
     for clause in &script.clauses {
         if let Some(pred) = &clause.predicate {
-            collect_func_literals(pred, &mut out);
+            collect_func_literals(pred, clause.line, &mut out);
         }
         for stmt in &clause.body {
             match stmt {
-                Stmt::AggCount { keys, .. } => {
+                Stmt::AggCount { keys, line, .. } => {
                     for k in keys {
-                        collect_func_literals(k, &mut out);
+                        collect_func_literals(k, *line, &mut out);
                     }
                 }
-                Stmt::Printf { args, .. } => {
+                Stmt::Printf { args, line, .. } => {
                     for a in args {
-                        collect_func_literals(a, &mut out);
+                        collect_func_literals(a, *line, &mut out);
                     }
                 }
-                Stmt::Exit { code, .. } => collect_func_literals(code, &mut out),
+                Stmt::Exit { code, line } => collect_func_literals(code, *line, &mut out),
             }
         }
     }
     out
 }
 
-fn collect_func_literals(expr: &Expr, out: &mut BTreeSet<String>) {
+fn collect_func_literals(expr: &Expr, line: Line, out: &mut Vec<(Line, String)>) {
     match expr {
         Expr::Binary(BinOp::Eq | BinOp::Ne, lhs, rhs) => {
             if let (Expr::Func(_), Expr::Str(s)) | (Expr::Str(s), Expr::Func(_)) =
                 (lhs.as_ref(), rhs.as_ref())
             {
-                out.insert(s.clone());
+                out.push((line, s.clone()));
             }
-            collect_func_literals(lhs, out);
-            collect_func_literals(rhs, out);
+            collect_func_literals(lhs, line, out);
+            collect_func_literals(rhs, line, out);
         }
         Expr::Binary(_, lhs, rhs) => {
-            collect_func_literals(lhs, out);
-            collect_func_literals(rhs, out);
+            collect_func_literals(lhs, line, out);
+            collect_func_literals(rhs, line, out);
         }
-        Expr::Unary(_, inner) | Expr::Func(inner) => collect_func_literals(inner, out),
+        Expr::Unary(_, inner) | Expr::Func(inner) => collect_func_literals(inner, line, out),
         Expr::Int(_)
         | Expr::Uint(_)
         | Expr::Str(_)
@@ -245,15 +334,32 @@ fn collect_func_literals(expr: &Expr, out: &mut BTreeSet<String>) {
     }
 }
 
-/// Returns true if any aggregation key in `script` directly uses a raw address (`arg0` or `caller`
-/// without `func()`), which cannot be compared across two different kernel builds.
-pub(crate) fn uses_raw_address_key(script: &Script) -> Option<(Line, &'static str)> {
+fn uses_symbol_lookup(script: &Script) -> Option<(Line, &'static str)> {
     for clause in &script.clauses {
+        if let Some(pred) = &clause.predicate
+            && let Some(what) = expr_uses_symbol_lookup(pred)
+        {
+            return Some((clause.line, what));
+        }
         for stmt in &clause.body {
-            if let Stmt::AggCount { keys, line, .. } = stmt {
-                for key in keys {
-                    if let Some(var_name) = raw_address_var(key) {
-                        return Some((*line, var_name));
+            match stmt {
+                Stmt::AggCount { keys, line, .. } => {
+                    for k in keys {
+                        if let Some(what) = expr_uses_symbol_lookup(k) {
+                            return Some((*line, what));
+                        }
+                    }
+                }
+                Stmt::Printf { args, line, .. } => {
+                    for a in args {
+                        if let Some(what) = expr_uses_symbol_lookup(a) {
+                            return Some((*line, what));
+                        }
+                    }
+                }
+                Stmt::Exit { code, line } => {
+                    if let Some(what) = expr_uses_symbol_lookup(code) {
+                        return Some((*line, what));
                     }
                 }
             }
@@ -262,29 +368,39 @@ pub(crate) fn uses_raw_address_key(script: &Script) -> Option<(Line, &'static st
     None
 }
 
-fn raw_address_var(expr: &Expr) -> Option<&'static str> {
+fn expr_uses_symbol_lookup(expr: &Expr) -> Option<&'static str> {
     match expr {
-        Expr::Var(Var::Arg0) => Some("arg0"),
-        Expr::Var(Var::Caller) => Some("caller"),
-        Expr::Func(_) => None,
-        Expr::Unary(_, inner) => raw_address_var(inner),
-        Expr::Binary(_, lhs, rhs) => raw_address_var(lhs).or_else(|| raw_address_var(rhs)),
+        Expr::Func(_) => Some("func()"),
+        Expr::Stack(_) => Some("stack()"),
+        Expr::Unary(_, inner) => expr_uses_symbol_lookup(inner),
+        Expr::Binary(_, lhs, rhs) => {
+            expr_uses_symbol_lookup(lhs).or_else(|| expr_uses_symbol_lookup(rhs))
+        }
+        Expr::Int(_) | Expr::Uint(_) | Expr::Str(_) | Expr::Var(_) | Expr::Field(_) => None,
+    }
+}
+
+fn compares_probefunc_nonempty(expr: &Expr) -> bool {
+    match expr {
+        Expr::Binary(BinOp::Eq, lhs, rhs) => {
+            if let (Expr::Var(Var::Probefunc), Expr::Str(s))
+            | (Expr::Str(s), Expr::Var(Var::Probefunc)) = (lhs.as_ref(), rhs.as_ref())
+                && !s.is_empty()
+            {
+                return true;
+            }
+            compares_probefunc_nonempty(lhs) || compares_probefunc_nonempty(rhs)
+        }
+        Expr::Binary(_, lhs, rhs) => {
+            compares_probefunc_nonempty(lhs) || compares_probefunc_nonempty(rhs)
+        }
+        Expr::Unary(_, inner) | Expr::Func(inner) => compares_probefunc_nonempty(inner),
         Expr::Int(_)
         | Expr::Uint(_)
         | Expr::Str(_)
-        | Expr::Var(
-            Var::Cpu
-            | Var::Tid
-            | Var::Probefunc
-            | Var::Probeprov
-            | Var::Probemod
-            | Var::Probename
-            | Var::Arg1
-            | Var::Idle
-            | Var::Timestamp,
-        )
+        | Expr::Var(_)
         | Expr::Stack(_)
-        | Expr::Field(_) => None,
+        | Expr::Field(_) => false,
     }
 }
 
@@ -297,6 +413,7 @@ fn collect_clause_fields(clause: &Clause, catalog: &Catalog) -> BTreeMap<&'stati
             ProbeSpec::ThreadsWaits { .. }
             | ProbeSpec::ThreadsReady { .. }
             | ProbeSpec::ThreadsAll => "threads",
+            ProbeSpec::LockWaits => "lock",
             ProbeSpec::Custom { provider, .. } => provider.as_str(),
         };
         if let Some(prov) = catalog.provider(prov_name) {
@@ -405,8 +522,13 @@ fn check_expr(
 pub(crate) fn var_type(var: Var) -> DType {
     match var {
         Var::Cpu | Var::Idle => DType::Int64,
-        Var::Tid | Var::Arg0 | Var::Arg1 | Var::Caller | Var::Timestamp => DType::Uint64,
-        Var::Probefunc | Var::Probeprov | Var::Probemod | Var::Probename => DType::Str,
+        Var::Tid | Var::Arg0 | Var::Caller | Var::Timestamp => DType::Uint64,
+        Var::Probefunc
+        | Var::Probeprov
+        | Var::Probemod
+        | Var::Probename
+        | Var::Lock
+        | Var::CallerPlace => DType::Str,
     }
 }
 
@@ -480,6 +602,14 @@ pub(crate) fn parse_printf_format(
 
         if chars.get(pos) == Some(&'.') {
             return Err(ParseError::dtrace_only(line, "printf precision '.N'"));
+        }
+
+        if matches!(chars.get(pos), Some(&'h' | &'z' | &'j' | &'t')) {
+            let mod_ch = chars.get(pos).copied().unwrap_or('?');
+            return Err(ParseError::dtrace_only(
+                line,
+                &format!("printf length modifier '{mod_ch}'"),
+            ));
         }
 
         let mut long = false;

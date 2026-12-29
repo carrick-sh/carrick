@@ -730,7 +730,10 @@ impl Parser<'_> {
 
         if agg_fn != "count" {
             if is_dtrace_aggregation(&agg_fn) {
-                return Err(ParseError::dtrace_only(agg_line, &format!("{agg_fn}()")));
+                return Err(ParseError::syntax(
+                    agg_line,
+                    format!("{agg_fn}() is DTrace's, but carrick doesn't have it (use count())"),
+                ));
             }
             return Err(ParseError::syntax(
                 agg_line,
@@ -1097,8 +1100,9 @@ impl Parser<'_> {
                 Availability::Known => {
                     return Ok(match field.name {
                         "arg0" => Expr::Var(Var::Arg0),
-                        "arg1" => Expr::Var(Var::Arg1),
                         "idle" => Expr::Var(Var::Idle),
+                        "lock" => Expr::Var(Var::Lock),
+                        "caller_place" => Expr::Var(Var::CallerPlace),
                         _ => Expr::Field(name),
                     });
                 }
@@ -1107,7 +1111,14 @@ impl Parser<'_> {
                 }
             }
         }
-        if name == "arg0" || name == "arg1" || name == "idle" {
+        if name == "arg1" {
+            return Err(ParseError::unavailable(
+                tok.line,
+                "arg1",
+                "program PC (arg1) is not sampled yet; use arg0 == 0 to match a CPU running a program",
+            ));
+        }
+        if matches!(name.as_str(), "arg0" | "idle" | "lock" | "caller_place") {
             return Err(ParseError::unavailable(
                 tok.line,
                 &name,
@@ -1261,6 +1272,7 @@ fn match_place(
             let spec = match (prov_name, exact) {
                 ("dtrace", "BEGIN") => ProbeSpec::Begin,
                 ("dtrace", "END") => ProbeSpec::End,
+                ("lock", "waits") => ProbeSpec::LockWaits,
                 _ => ProbeSpec::Custom {
                     provider: prov_name.to_owned(),
                     name: exact.to_owned(),

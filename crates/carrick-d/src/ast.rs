@@ -1,4 +1,5 @@
-//! Typed AST, units, parser limits, and parse/check errors for carrick's D subset.
+//! Typed AST, units, capture facts, parser limits, and parse/check errors for carrick's D subset.
+use carrick_machine::Ticks;
 use std::fmt;
 use std::num::NonZeroU64;
 
@@ -83,6 +84,22 @@ pub struct ByteLimit(pub usize);
 /// Limit on distinct rows in one aggregation table.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct RowLimit(pub usize);
+
+/// Facts about how a [`carrick_look::Looks`] capture was taken.
+///
+/// The tool never assumes any of these. Any field left `None` is reported as unknown, and
+/// specific-rate probes (such as `profile-99`) are refused when `asked_rate` is `None`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LooksFacts {
+    /// Sampling rate requested for the capture.
+    pub asked_rate: Option<RateHz>,
+    /// Sampling rate actually achieved. If more than 5% below `asked_rate`, the answer says so.
+    pub reached_rate: Option<RateHz>,
+    /// Guest counter tick when the capture began.
+    pub began: Option<Ticks>,
+    /// Guest counter tick when the capture ended.
+    pub ended: Option<Ticks>,
+}
 
 /// Minimum allowed `tick-*` interval (200 microseconds, matching the DTrace guide).
 pub const MIN_TICK_INTERVAL: DurationNs = DurationNs::from_micros(200);
@@ -204,6 +221,8 @@ pub enum ProbeSpec {
     },
     /// `threads:::*` — matches both `waits-*` and `ready-*`.
     ThreadsAll,
+    /// `lock:::waits` — filled by `carrick_look::waiters` for CPUs waiting on a spinlock.
+    LockWaits,
     /// A probe from an additional provider registered in a [`crate::Catalog`].
     Custom {
         /// Provider name.
@@ -264,20 +283,22 @@ pub enum Var {
     Cpu,
     /// `tid` — kernel thread id (`uintptr_t`, `0` when no thread is present).
     Tid,
-    /// `probefunc` — probe function name (`""` on `dtrace:::`, `profile:::`, `threads:::`).
+    /// `probefunc` — probe function name (`""` on `dtrace:::`, `profile:::`, `threads:::`, `lock:::`).
     Probefunc,
-    /// `probeprov` — provider name (`"dtrace"`, `"profile"`, `"threads"`, ...).
+    /// `probeprov` — provider name (`"dtrace"`, `"profile"`, `"threads"`, `"lock"`, ...).
     Probeprov,
-    /// `probemod` — module name (`""` on `dtrace:::`, `profile:::`, `threads:::`).
+    /// `probemod` — module name (`""` on built-in providers).
     Probemod,
-    /// `probename` — probe name (`"BEGIN"`, `"END"`, `"profile-99"`, `"tick-1sec"`, ...).
+    /// `probename` — probe name (`"BEGIN"`, `"END"`, `"profile-99"`, `"tick-1sec"`, `"waits"`, ...).
     Probename,
-    /// `arg0` — kernel PC (`uintptr_t`) for `profile-*` in kernel or `threads:::*`; `0` otherwise.
+    /// `arg0` — kernel PC (`uintptr_t`) for `InTheKernel`/`threads:::*`, `0` for `InAProgram`, unknown on `Idle`.
     Arg0,
-    /// `arg1` — `1` (`uintptr_t`) for `profile-*` in a program, `0` otherwise.
-    Arg1,
     /// `idle` — carrick's own `profile:::` field: `1` if the CPU is idle, `0` otherwise.
     Idle,
+    /// `lock` — `lock:::waits` field: `"kernel"` for the kernel lock, or `"not the kernel's own (<place>)"`.
+    Lock,
+    /// `caller_place` — `lock:::waits` field: first canonical frame above `carrick-sync`.
+    CallerPlace,
     /// `caller` — kernel PC (`uintptr_t`) of the caller of the current function (`0` if whole stack has < 2 frames; error if stack was cut).
     Caller,
     /// `timestamp` — monotonic nanoseconds (`uintptr_t`) from `Looks::counter_hz`.
@@ -339,7 +360,7 @@ pub enum Expr {
     Var(Var),
     /// `stack()` or `stack(max_frames)` — resolved kernel stack frames.
     Stack(Option<usize>),
-    /// `func(addr)` — resolves a kernel address expression to its function name.
+    /// `func(addr)` — resolves a kernel address expression to its canonical function name.
     Func(Box<Expr>),
     /// A named, typed field declared by a provider's place in [`crate::Catalog`].
     Field(String),
@@ -350,7 +371,7 @@ pub enum Expr {
 }
 
 /// An error produced before anything runs: syntax error, type/check error, limit exceeded,
-/// unavailable value, or unsupported DTrace construct.
+/// unavailable value, unknown kernel symbol, or unsupported DTrace construct.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ParseError {
     /// 1-based line where the problem was found.
@@ -370,7 +391,7 @@ impl ParseError {
         }
     }
 
-    /// Refusal for a value carrick cannot know yet (e.g. `pid`, `execname`, or an unsampled rate).
+    /// Refusal for a value carrick cannot know yet (e.g. `pid`, `execname`, `arg1`, or an unsampled rate).
     pub(crate) fn unavailable(line: Line, what: &str, reason: &str) -> Self {
         Self {
             line,
