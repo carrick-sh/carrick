@@ -196,15 +196,19 @@ impl Watched {
         let Some(up) = self.0.upgrade() else {
             return says("the machine has gone".into());
         };
-        says(up.link.stands().join("\n"));
+        // Each thing that it says ends with a line of JSON, for a program. This one is all there is if a CPU doesn't leave.
+        let stood = up.link.stands();
+        let json = stood.json("as it stood before we asked its CPUs to leave");
+        says(format!("{stood}\n{json}"));
         let why = Machine(up).give_up();
         let Error::Kernel(wreck) = &why else {
             return says(why.to_string());
         };
-        // How it stood has been said.
+        // How it stood has been said. Only the JSON has it once more, as it was when the CPUs were asked.
+        let json = wreck.json();
         let mut wreck = Wreck::clone(wreck);
-        wreck.stood.clear();
-        says(wreck.to_string())
+        wreck.stood = None;
+        says(format!("{wreck}\n{json}"))
     }
 }
 impl Up {
@@ -212,9 +216,9 @@ impl Up {
     fn end_now(&self, why: String) -> Error {
         // Before anybody is kicked, or answers.
         let stood = if wrong!(NobodySaysHowItStood) {
-            Vec::new()
+            None
         } else {
-            self.link.stands()
+            Some(self.link.stands())
         };
         self.board.note_late(why, stood);
         if !wrong!(GivingUpWaitsForTheKernel) {

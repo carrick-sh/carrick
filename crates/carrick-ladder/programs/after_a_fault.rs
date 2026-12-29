@@ -157,6 +157,9 @@ fn a_breakpoint() {
         core::arch::asm!("brk #0");
     }
 }
+/// In neither half on any CPU. With a fifth level of page tables on x86-64 a program's half has 56 bits, so `1 << 53` is an address like any
+/// other there, and its mistake is another one. An arm64 ignores the top byte.
+const NEITHER_HALF: u64 = number(1 << 62, 1 << 54);
 /// It reads at an address that no program can have. The instruction is as long as `skips` wants it.
 fn reads_outside(at: u64) {
     hears(SIGSEGV, skips);
@@ -229,7 +232,7 @@ fn main(start: Start) {
             0xffff_8000_0000_1000,
         ),
         (b"and at the last page of all", !0xfff),
-        (b"and between the two halves", 1 << 53),
+        (b"and between the two halves", NEITHER_HALF),
     ] {
         after(words, || reads_outside(at))
     }

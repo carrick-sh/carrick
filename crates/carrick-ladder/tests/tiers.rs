@@ -455,7 +455,14 @@ fn the_workflow_does_what_the_script_says() {
     assert_eq!(text, ["documents"]);
     assert_eq!(
         quick,
-        ["lint", "checks", "mistakes", "native-arm64", "records"]
+        [
+            "lint",
+            "checks",
+            "mistakes",
+            "native-arm64",
+            "guest-arm64",
+            "records"
+        ]
     );
     assert_eq!(full, ["sync", "miri", "soft-arm64", "slices", "ships"]);
     assert_eq!(last, ["limits"]);

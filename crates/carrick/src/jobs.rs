@@ -13,7 +13,7 @@ use crate::{
     stdio::{Desk, InputPlace, Lenders, OutputPlace, OwnOutput, own_input},
     threads::{Alarm, words},
 };
-use carrick_machine::{CpuError, CpuId, Crash, RegisterFile, Wreck};
+use carrick_machine::{CpuError, CpuId, Crash, RegisterFile, Stand, Wreck};
 use carrick_wire::{
     Command, End, HostError, JobId, News, Offer, Reply, StartError, StreamId, Verb, wrong,
 };
@@ -78,7 +78,7 @@ struct Now {
 struct Late {
     why: String,
     /// What everybody waited for then.
-    stood: Vec<String>,
+    stood: Option<Stand>,
 }
 /// Why there is no machine any more.
 enum Over {
@@ -1099,7 +1099,7 @@ impl Board {
         now.leaving || now.has_failed()
     }
     /// The embedder waits no longer. Whoever calls it kicks the CPUs after that.
-    pub fn note_late(&self, why: String, stood: Vec<String>) {
+    pub fn note_late(&self, why: String, stood: Option<Stand>) {
         self.now().late = Some(Late { why, stood });
     }
     /// What everybody waits for, for people. It takes nobody's word but the kernel's requests and our own answers.
@@ -1947,7 +1947,7 @@ mod tests {
     fn a_kernel_that_is_late_may_have_a_reason() {
         let ends = |fault: Option<&str>, no_cpu: Option<&'static str>| {
             let board = board();
-            board.note_late("too late".into(), Vec::new());
+            board.note_late("too late".into(), None);
             if let Some(why) = fault {
                 board.note_fault(why.into());
             }

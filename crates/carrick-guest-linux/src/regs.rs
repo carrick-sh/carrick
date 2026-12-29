@@ -259,8 +259,11 @@ mod x86_impl {
         x86::{MxcsrBits, XSave},
     };
 
-    /// The first of these that isn't masked decides. The bits are in the same order in the x87's status word and in `MXCSR`.
-    fn code_of_a_float(noted: u32, masked: u32) -> SigCode {
+    /// A bit for each kind of floating-point mistake. They are in the same order in the x87's two words and in both halves of `MXCSR`.
+    #[derive(Clone, Copy)]
+    struct FloatKinds(u32);
+    /// The first of these that isn't masked decides.
+    fn code_of_a_float(noted: FloatKinds, masked: FloatKinds) -> SigCode {
         const INVALID: u32 = 1;
         const DENORMAL: u32 = 1 << 1;
         const DIVISION: u32 = 1 << 2;
@@ -275,9 +278,9 @@ mod x86_impl {
             (NOT_EXACT, SigCode::FPE_FLTRES),
         ];
         let open = if wrong!(MaskedMistakesCount) {
-            noted
+            noted.0
         } else {
-            noted & !masked
+            noted.0 & !masked.0
         };
         let found = codes.into_iter().find(|(bits, _)| open & bits != 0);
         found.map_or(SigCode::KERNEL, |(_, code)| code)
@@ -334,7 +337,7 @@ mod x86_impl {
                     } else {
                         (vectors.fsw.into(), vectors.fcw.into())
                     };
-                    let code = code_of_a_float(noted, masked);
+                    let code = code_of_a_float(FloatKinds(noted), FloatKinds(masked));
                     with(Signal::SIGFPE, code, at, cause)
                 }
                 UserFault::GeneralProtection => {
@@ -603,13 +606,14 @@ mod arm64_impl {
     use carrick_linux_abi::{Aarch64, frame::aarch64 as abi};
     use carrick_wire::must;
 
-    /// The class of a syndrome: DDI 0601, `ESR_EL1`.
-    const fn class(syndrome: u64) -> u64 {
-        syndrome >> 26 & 0x3f
+    /// Is this about memory that the program reads or writes? The class of a syndrome says so: DDI 0601, `ESR_EL1`.
+    const fn is_about_data(syndrome: Cause) -> bool {
+        const DATA: u64 = 0x24;
+        syndrome.0 >> 26 & 0x3f == DATA
     }
     /// The bits of a floating-point mistake are in the same places as in `FPSR`: DDI 0601, `ESR_EL1`, "ISS encoding for an exception from a
     /// trapped floating-point exception". *(Not asked: this needs a CPU that can do it, and most can't.)*
-    fn code_of_a_float(syndrome: u64) -> SigCode {
+    fn code_of_a_float(syndrome: Cause) -> SigCode {
         let codes = [
             (1, SigCode::FPE_FLTINV),
             (1 << 1, SigCode::FPE_FLTDIV),
@@ -617,7 +621,7 @@ mod arm64_impl {
             (1 << 3 | 1 << 7, SigCode::FPE_FLTUND),
             (1 << 4, SigCode::FPE_FLTRES),
         ];
-        let found = codes.into_iter().find(|(bits, _)| syndrome & bits != 0);
+        let found = codes.into_iter().find(|(bits, _)| syndrome.0 & bits != 0);
         found.map_or(SigCode::KERNEL, |(_, code)| code)
     }
     /// Which signal a mistake is on arm64, and what is behind it: see [`LinuxRegs::mistake`]. `at` is where the program is.
@@ -664,8 +668,7 @@ mod arm64_impl {
                     Mistake::out_of_reach(va, Cause(cause.0 & !changed | OUTSIDE))
                 }
                 UserFault::Unaligned { va } => {
-                    /// Memory that the program reads or writes. The others are the stack pointer and the program counter.
-                    const DATA: u64 = 0x24;
+                    // The others are the stack pointer and the program counter.
                     let its = va.map_or(Word::ZERO, Word::from);
                     Mistake {
                         signal: Signal::SIGBUS,
@@ -673,7 +676,7 @@ mod arm64_impl {
                         address: its,
                         shows: LastFault {
                             cause,
-                            address: if class(cause.0) == DATA {
+                            address: if is_about_data(cause) {
                                 its
                             } else {
                                 Word::ZERO
@@ -690,7 +693,7 @@ mod arm64_impl {
                     ..says_nothing(Signal::SIGTRAP, SigCode::TRAP_BRKPT, cause)
                 },
                 UserFault::Step => says_nothing(Signal::SIGTRAP, SigCode::TRAP_TRACE, cause),
-                UserFault::Float => says_nothing(Signal::SIGFPE, code_of_a_float(cause.0), cause),
+                UserFault::Float => says_nothing(Signal::SIGFPE, code_of_a_float(cause), cause),
                 // The last three are x86-64's.
                 UserFault::Undefined
                 | UserFault::ReadsId(_)
