@@ -467,7 +467,24 @@ impl Parser<'_> {
             self.bump();
             let (probe, fields) = self.parse_probe_spec()?;
             probes.push(probe);
-            self.clause_fields.extend(fields);
+            if carrick_wire::wrong!(FieldNotCheckedOnAllProbes) {
+                self.clause_fields.extend(fields);
+            } else {
+                // Every probe-specific field used in this clause must exist on EVERY probe of
+                // the clause (unavailable fields stay in the list only so they still report their
+                // specific "not available yet" sentence).
+                self.clause_fields.retain(|f| {
+                    matches!(f.availability, Availability::Unavailable(_))
+                        || fields.iter().any(|g| g.name == f.name && g.ty == f.ty)
+                });
+                for g in fields {
+                    if matches!(g.availability, Availability::Unavailable(_))
+                        && !self.clause_fields.iter().any(|f| f.name == g.name)
+                    {
+                        self.clause_fields.push(g);
+                    }
+                }
+            }
         }
 
         let predicate = if matches!(self.peek().kind, TokKind::Slash) {
@@ -1033,44 +1050,18 @@ impl Parser<'_> {
             return Err(ParseError::dtrace_only(tok.line, &format!("{name}[]")));
         }
         if name == "stack" && matches!(self.peek().kind, TokKind::LParen) {
-            self.bump();
-            let limit = if matches!(self.peek().kind, TokKind::RParen) {
-                None
-            } else if let TokKind::Int(n) = self.peek().kind {
-                self.bump();
-                let Ok(u) = usize::try_from(n) else {
-                    return Err(ParseError::syntax(
-                        tok.line,
-                        "stack() depth must be non-negative",
-                    ));
-                };
-                Some(u)
-            } else {
-                return Err(ParseError::syntax(
-                    self.peek().line,
-                    "stack() takes an optional non-negative integer depth",
-                ));
-            };
-            if !matches!(self.peek().kind, TokKind::RParen) {
-                return Err(ParseError::syntax(
-                    self.peek().line,
-                    "expected ')' after stack() argument",
-                ));
-            }
-            self.bump();
-            return Ok(Expr::Stack(limit));
+            return Err(ParseError::unavailable(
+                tok.line,
+                "stack()",
+                "kernel symbol names are not available yet; they come from the tracer base in a later piece",
+            ));
         }
         if name == "func" && matches!(self.peek().kind, TokKind::LParen) {
-            self.bump();
-            let addr = self.parse_expr(depth)?;
-            if !matches!(self.peek().kind, TokKind::RParen) {
-                return Err(ParseError::syntax(
-                    self.peek().line,
-                    "expected ')' after func() argument",
-                ));
-            }
-            self.bump();
-            return Ok(Expr::Func(Box::new(addr)));
+            return Err(ParseError::unavailable(
+                tok.line,
+                "func()",
+                "kernel symbol names are not available yet; they come from the tracer base in a later piece",
+            ));
         }
         if matches!(self.peek().kind, TokKind::LParen) {
             if is_dtrace_function(&name) {
@@ -1099,10 +1090,7 @@ impl Parser<'_> {
             match field.availability {
                 Availability::Known => {
                     return Ok(match field.name {
-                        "arg0" => Expr::Var(Var::Arg0),
                         "idle" => Expr::Var(Var::Idle),
-                        "lock" => Expr::Var(Var::Lock),
-                        "caller_place" => Expr::Var(Var::CallerPlace),
                         _ => Expr::Field(name),
                     });
                 }
@@ -1111,19 +1099,43 @@ impl Parser<'_> {
                 }
             }
         }
-        if name == "arg1" {
-            return Err(ParseError::unavailable(
-                tok.line,
-                "arg1",
-                "program PC (arg1) is not sampled yet; use arg0 == 0 to match a CPU running a program",
-            ));
-        }
-        if matches!(name.as_str(), "arg0" | "idle" | "lock" | "caller_place") {
-            return Err(ParseError::unavailable(
-                tok.line,
-                &name,
-                "not exposed by this probe place",
-            ));
+        match name.as_str() {
+            "arg0" => {
+                return Err(ParseError::unavailable(
+                    tok.line,
+                    "arg0",
+                    "arg0 is not available yet; use `idle` to distinguish idle CPUs",
+                ));
+            }
+            "arg1" => {
+                return Err(ParseError::unavailable(
+                    tok.line,
+                    "arg1",
+                    "program PC (arg1) is not sampled yet; use `idle` to distinguish idle CPUs",
+                ));
+            }
+            "lock" => {
+                return Err(ParseError::unavailable(
+                    tok.line,
+                    "lock",
+                    "lock is not available yet; lock identity comes from the tracer base in a later piece",
+                ));
+            }
+            "caller_place" => {
+                return Err(ParseError::unavailable(
+                    tok.line,
+                    "caller_place",
+                    "caller_place is not available yet; kernel symbol names come from the tracer base in a later piece",
+                ));
+            }
+            "idle" => {
+                return Err(ParseError::unavailable(
+                    tok.line,
+                    "idle",
+                    "not exposed by every probe in this clause",
+                ));
+            }
+            _ => {}
         }
         if is_dtrace_var(&name) {
             return Err(ParseError::dtrace_only(tok.line, &name));
@@ -1167,7 +1179,7 @@ fn const_eval_int(expr: &Expr) -> Option<i64> {
                 BinOp::Or => Some(i64::from(a != 0 || b != 0)),
             }
         }
-        Expr::Str(_) | Expr::Var(_) | Expr::Stack(_) | Expr::Func(_) | Expr::Field(_) => None,
+        Expr::Str(_) | Expr::Var(_) | Expr::Field(_) => None,
     }
 }
 

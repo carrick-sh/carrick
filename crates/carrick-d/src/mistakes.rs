@@ -24,15 +24,15 @@ carrick_wire::mistakes! {
     /// `lock:::waits` checks only the innermost frame instead of walking the whole stack via `carrick_look::waiters`.
     LockWaitsChecksOnlyInnermost => ["carrick-ladder lock_waiters_fires_on_all_69_insns_and_none_of_other_waits"
         says "all instructions of SpinLock::wait must fire lock:::waits"];
-    /// Canonical naming drops the file path, collapsing functions with the same short name across files.
-    SameShortNameCollapses => ["carrick-d same_short_name_in_two_files_stays_distinct"
-        says "same short name in two files must stay distinct"];
-    /// A symbol without DWARF lines is truncated at `<`, collapsing distinct generic methods.
-    NameCutAtAngleBracket => ["carrick-d lineless_names_keep_generics_distinct"
-        says "lineless generic symbols must stay distinct"];
-    /// An idle CPU gets `arg0 = 0`, making `/arg0 == 0/` count idle CPUs as user programs.
-    IdleHasZeroArg0 => ["carrick-d idle_arg0_is_unknown_not_zero"
-        says "idle arg0 must not match 0"];
+    /// A clause with multiple probes checks field availability only on the first probe instead of every probe.
+    FieldNotCheckedOnAllProbes => ["carrick-d field_must_exist_on_every_probe_of_clause"
+        says "field missing on a probe of a multi-probe clause must be refused"];
+    /// Ticks stop firing at the last sample instead of continuing up to `LooksFacts::ended`.
+    TicksStopAtLastSample => ["carrick-d tick_fires_after_last_sample_up_to_ended"
+        says "ticks must fire after last sample up to ended"];
+    /// Runtime errors are listed one per line instead of counted in one summary line.
+    ErrorsAreListedNotCounted => ["carrick-d runtime_errors_are_counted_in_one_line"
+        says "runtime errors must be summarized in one line"];
     /// A specific-rate probe (`profile-99`) is accepted even when `LooksFacts::asked_rate` is unknown.
     AssumedRateNotChecked => ["carrick-d missing_asked_rate_refuses_specific_rate_probe"
         says "missing asked_rate must refuse specific rate"];

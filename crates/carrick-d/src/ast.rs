@@ -112,12 +112,10 @@ pub const MAX_PRINTF_WIDTH: usize = 1024;
 pub enum DType {
     /// Signed 64-bit integer (`int64_t` / `int`).
     Int64,
-    /// Unsigned 64-bit integer (`uint64_t` / `uintptr_t`, e.g. `caller`, `arg0`, `timestamp`).
+    /// Unsigned 64-bit integer (`uint64_t` / `uintptr_t`, e.g. `caller`, `timestamp`).
     Uint64,
     /// D string (`string`).
     Str,
-    /// Resolved kernel stack (`stack()`).
-    Stack,
 }
 
 impl DType {
@@ -127,7 +125,6 @@ impl DType {
             DType::Int64 => "int64_t",
             DType::Uint64 => "uintptr_t",
             DType::Str => "string",
-            DType::Stack => "stack",
         }
     }
 
@@ -291,14 +288,8 @@ pub enum Var {
     Probemod,
     /// `probename` — probe name (`"BEGIN"`, `"END"`, `"profile-99"`, `"tick-1sec"`, `"waits"`, ...).
     Probename,
-    /// `arg0` — kernel PC (`uintptr_t`) for `InTheKernel`/`threads:::*`, `0` for `InAProgram`, unknown on `Idle`.
-    Arg0,
     /// `idle` — carrick's own `profile:::` field: `1` if the CPU is idle, `0` otherwise.
     Idle,
-    /// `lock` — `lock:::waits` field: `"kernel"` for the kernel lock, or `"not the kernel's own (<place>)"`.
-    Lock,
-    /// `caller_place` — `lock:::waits` field: first canonical frame above `carrick-sync`.
-    CallerPlace,
     /// `caller` — kernel PC (`uintptr_t`) of the caller of the current function (`0` if whole stack has < 2 frames; error if stack was cut).
     Caller,
     /// `timestamp` — monotonic nanoseconds (`uintptr_t`) from `Looks::counter_hz`.
@@ -358,10 +349,6 @@ pub enum Expr {
     Str(String),
     /// Built-in variable.
     Var(Var),
-    /// `stack()` or `stack(max_frames)` — resolved kernel stack frames.
-    Stack(Option<usize>),
-    /// `func(addr)` — resolves a kernel address expression to its canonical function name.
-    Func(Box<Expr>),
     /// A named, typed field declared by a provider's place in [`crate::Catalog`].
     Field(String),
     /// Unary prefix operation.

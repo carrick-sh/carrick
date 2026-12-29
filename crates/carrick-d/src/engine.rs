@@ -5,16 +5,12 @@ use crate::ast::{
     RateHz, RowLimit, Script, Stmt, UnaryOp, Var,
 };
 use crate::check::{NamesAvailability, PrintfChunk, check_for_run, parse_printf_format};
-use crate::symbols::{KernelSymbols, format_named};
 use carrick_inspect::{Call, Cut, KernelId, Names, StackEnd};
 use carrick_look::{Look, Looks, State, Why, waiters};
-use carrick_machine::{KernelVa, Missed, Ticks};
+use carrick_machine::{Missed, Ticks};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::num::NonZeroU64;
-
-/// Maximum caller frames requested from [`carrick_look::waiters`] for `lock:::waits`.
-const MAX_LOCK_CALLERS: usize = 32;
 
 /// Configuration for running a D script over [`Looks`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -27,8 +23,6 @@ pub struct RunConfig {
     pub max_output_bytes: ByteLimit,
     /// Facts about the [`Looks`] capture (rate asked/reached, begin/end ticks). None are assumed.
     pub facts: LooksFacts,
-    /// Optional list of leading function names to strip from `stack()` output (shown in the answer).
-    pub strip_leading_frames: Vec<String>,
 }
 
 impl Default for RunConfig {
@@ -38,7 +32,6 @@ impl Default for RunConfig {
             default_timeout: DurationNs::from_secs(60),
             max_output_bytes: ByteLimit(1024 * 1024),
             facts: LooksFacts::default(),
-            strip_leading_frames: Vec::new(),
         }
     }
 }
@@ -74,12 +67,8 @@ pub enum KeyPart {
     Int(i64),
     /// Unsigned 64-bit integer key.
     Uint(u64),
-    /// Unknown `arg0` on an idle CPU (renders as `<idle>`).
-    Idle,
     /// String key (with guest control characters escaped when rendered).
     Str(String),
-    /// Resolved kernel stack frames (innermost first), in canonical `<file>:<fn>` or full-symbol form.
-    Stack(Vec<String>),
 }
 
 /// An aggregation key tuple (`@a[k1, k2]`), or empty for scalar aggregations (`@a = count()`).
@@ -165,7 +154,7 @@ pub struct RunOutput {
     pub prints: Vec<String>,
     /// True if `printf()` output reached `max_output_bytes` and later writes were truncated.
     pub output_truncated: bool,
-    /// Per-clause runtime errors (such as divide-by-zero, `caller` on a cut stack, or arithmetic on idle `arg0`).
+    /// Per-clause runtime errors (such as divide-by-zero or `caller` on a cut stack).
     pub errors: Vec<String>,
     /// Aggregation tables in order of first insertion.
     pub tables: Vec<AggTable>,
@@ -179,8 +168,6 @@ pub struct RunOutput {
     pub max_table_rows: RowLimit,
     /// Timeout limit that was in effect.
     pub timeout: DurationNs,
-    /// Leading frame names stripped from `stack()` output, if configured.
-    pub stripped_frames: Vec<String>,
     /// Summary of lost samples up to the script's end.
     pub lost: LostSummary,
 }
@@ -214,7 +201,6 @@ impl RuntimeError {
                 message == "division by zero"
                     || message == "modulo by zero"
                     || message.starts_with("caller unknown:")
-                    || message == "arg0 is unknown on an idle CPU"
             }
             RuntimeError::Refused(_) => false,
         }
@@ -232,23 +218,21 @@ impl fmt::Display for RuntimeError {
 
 impl std::error::Error for RuntimeError {}
 
-/// Runs a parsed [`Script`] over `looks` using [`carrick_inspect::Names`] (if available).
+/// Runs a parsed [`Script`] over `looks` using [`carrick_inspect::Names`] (when `lock:::waits` is used).
 pub fn run(
     script: &Script,
     looks: &Looks,
     names: Option<&Names>,
     config: &RunConfig,
 ) -> Result<RunOutput, RuntimeError> {
-    run_full(script, looks, names, None, &[], config)
+    run_full(script, looks, names, &[], config)
 }
 
-/// Runs a parsed [`Script`] over `looks` with optional [`KernelSymbols`] (for upfront name
-/// validation, suggestions, and line-presence checks) and optional [`CustomEvent`]s.
+/// Runs a parsed [`Script`] over `looks` with optional [`CustomEvent`]s.
 pub fn run_full(
     script: &Script,
     looks: &Looks,
     names: Option<&Names>,
-    symbols: Option<&KernelSymbols>,
     custom_events: &[CustomEvent],
     config: &RunConfig,
 ) -> Result<RunOutput, RuntimeError> {
@@ -263,7 +247,6 @@ pub fn run_full(
         script,
         config.facts.asked_rate,
         names_avail,
-        symbols,
         &custom_providers,
     )
     .map_err(RuntimeError::Refused)?;
@@ -279,12 +262,9 @@ pub fn run_full(
     };
     let uses_lock_waits = matches!(lock_waits_usage, LockWaitsUsage::Used);
 
-    // If `lock:::waits` is used without an explicit `KernelSymbols`, verify from the samples
-    // themselves that `Names` actually has DWARF lines before returning an empty table.
-    if uses_lock_waits
-        && symbols.is_none()
-        && let Some(names) = names
-    {
+    // If `lock:::waits` is used, verify from the samples themselves that `Names` has DWARF lines
+    // before returning an empty table.
+    if uses_lock_waits && let Some(names) = names {
         let mut saw_any_resolved = false;
         let mut saw_any_line = false;
         for look in &looks.seen {
@@ -343,7 +323,7 @@ pub fn run_full(
 
     // 1. Fire BEGIN on the unified clock.
     let begin_ctx = EventCtx::lifecycle(FiredProbe::Begin, "dtrace", "BEGIN", base_ns);
-    state.fire_clauses(script, &begin_ctx, names, symbols)?;
+    state.fire_clauses(script, &begin_ctx)?;
     if state.exit_code.is_some() {
         script_end_ticks = base_ticks.or(Some(Ticks(0)));
     }
@@ -362,8 +342,6 @@ pub fn run_full(
                 &mut next_tick,
                 base_ns,
                 tick_cap,
-                names,
-                symbols,
             )? {
                 last_ns = last_ns.max(exited_at_ns);
                 script_end_ticks = Some(ns_to_ticks(exited_at_ns, looks.counter_hz));
@@ -395,15 +373,8 @@ pub fn run_full(
                 state.cut_stacks = state.cut_stacks.saturating_add(1);
             }
 
-            let ctx = look_to_ctx(
-                look,
-                abs_ns,
-                config.facts.asked_rate,
-                names,
-                symbols,
-                &config.strip_leading_frames,
-            );
-            state.fire_clauses(script, &ctx, names, symbols)?;
+            let ctx = look_to_ctx(look, abs_ns, config.facts.asked_rate);
+            state.fire_clauses(script, &ctx)?;
             if state.exit_code.is_some() {
                 script_end_ticks = Some(look.asked);
                 break;
@@ -414,17 +385,10 @@ pub fn run_full(
                 && look.cpu.is_some()
                 && look.state == State::InTheKernel
                 && let Some(names) = names
-                && let Some(lock_ctx) = lock_waits_ctx(
-                    looks,
-                    look,
-                    abs_ns,
-                    names,
-                    symbols,
-                    &config.strip_leading_frames,
-                )
+                && let Some(lock_ctx) = lock_waits_ctx(looks, look, abs_ns, names)
             {
                 state.samples.lock_waits = state.samples.lock_waits.saturating_add(1);
-                state.fire_clauses(script, &lock_ctx, Some(names), symbols)?;
+                state.fire_clauses(script, &lock_ctx)?;
                 if state.exit_code.is_some() {
                     script_end_ticks = Some(look.asked);
                     break;
@@ -434,7 +398,7 @@ pub fn run_full(
     }
 
     // 3. Process any custom provider events (in timestamp order).
-    if state.exit_code.is_none() && !custom_events.is_empty() {
+    if state.exit_code.is_none() && !state.timed_out && !custom_events.is_empty() {
         let mut sorted_custom: Vec<&CustomEvent> = custom_events.iter().collect();
         sorted_custom.sort_by_key(|e| e.timestamp);
         for ev in sorted_custom {
@@ -448,8 +412,6 @@ pub fn run_full(
                 &mut next_tick,
                 base_ns,
                 tick_cap,
-                names,
-                symbols,
             )? {
                 last_ns = last_ns.max(exited_at_ns);
                 break;
@@ -475,19 +437,45 @@ pub fn run_full(
                 probeprov: ev.provider.clone(),
                 probemod: String::new(),
                 probename: ev.place.clone(),
-                arg0: Arg0Val::Known(0),
-                lock_name: String::new(),
-                caller_place: String::new(),
                 caller: 0,
                 caller_cut: None,
                 timestamp: abs_ns,
-                stack: Vec::new(),
                 custom_fields: ev.fields.clone(),
             };
-            state.fire_clauses(script, &ctx, names, symbols)?;
+            state.fire_clauses(script, &ctx)?;
             if state.exit_code.is_some() {
                 break;
             }
+        }
+    }
+
+    // 3b. Fire any remaining due ticks after the last sample up to `LooksFacts::ended`
+    // (clamped by `default_timeout`).
+    if state.exit_code.is_none()
+        && !state.timed_out
+        && !carrick_wire::wrong!(TicksStopAtLastSample)
+        && let Some(ended) = config.facts.ended
+    {
+        let end_abs_ns = ticks_to_ns(ended, looks.counter_hz);
+        let end_rel_ns = end_abs_ns.saturating_sub(base_ns);
+        let tick_cap = end_rel_ns.min(config.default_timeout.as_nanos());
+        if let Some(exited_at_ns) = fire_due_ticks(
+            script,
+            &mut state,
+            &tick_intervals,
+            &mut next_tick,
+            base_ns,
+            tick_cap,
+        )? {
+            last_ns = last_ns.max(exited_at_ns);
+            script_end_ticks = Some(ns_to_ticks(exited_at_ns, looks.counter_hz));
+        } else if end_rel_ns > config.default_timeout.as_nanos() {
+            state.timed_out = true;
+            let end_ns = base_ns.saturating_add(config.default_timeout.as_nanos());
+            last_ns = last_ns.max(end_ns);
+            script_end_ticks = Some(ns_to_ticks(end_ns, looks.counter_hz));
+        } else {
+            last_ns = last_ns.max(end_abs_ns);
         }
     }
 
@@ -512,7 +500,7 @@ pub fn run_full(
 
     // 4. Fire END once on the same unified clock.
     let end_ctx = EventCtx::lifecycle(FiredProbe::End, "dtrace", "END", last_ns);
-    state.fire_end(script, &end_ctx, names, symbols)?;
+    state.fire_end(script, &end_ctx)?;
 
     Ok(state.into_output(lock_waits_usage))
 }
@@ -539,8 +527,6 @@ fn lock_waits_ctx(
     look: &Look,
     timestamp_ns: u64,
     names: &Names,
-    symbols: Option<&KernelSymbols>,
-    strip_leading_frames: &[String],
 ) -> Option<EventCtx> {
     if carrick_wire::wrong!(LockWaitsChecksOnlyInnermost) {
         let first = look.stack.calls.first()?;
@@ -553,48 +539,13 @@ fn lock_waits_ctx(
 
     let mut one = Looks::new(parent_looks.kernel, parent_looks.counter_hz);
     one.seen.push(look.clone());
-    let w = waiters(&one, names, MAX_LOCK_CALLERS);
+    let w = waiters(&one, names, 1);
     if w.waited == 0 {
         return None;
     }
 
-    let above_named = w.by.into_keys().next().unwrap_or_default();
-    let mut stack: Vec<String> = above_named.iter().map(|n| format_named(n, None)).collect();
-    if !strip_leading_frames.is_empty() {
-        let drop_count = stack
-            .iter()
-            .take_while(|frame| strip_leading_frames.iter().any(|s| s == *frame))
-            .count();
-        if drop_count > 0 {
-            stack.drain(0..drop_count);
-        }
-    }
-    if let StackEnd::Cut(cut) = look.stack.end {
-        stack.push(format!("<cut: {}>", cut_label(cut)));
-    }
-
-    let caller_place = stack
-        .first()
-        .cloned()
-        .unwrap_or_else(|| "<unknown>".to_owned());
-
-    // Identify whether the lock is the kernel's own (`carrick-kernel/src/sched.rs:hold`) or
-    // another lock ("not the kernel's own (<caller_place>)").
-    let is_kernel_lock = look
-        .stack
-        .calls
-        .iter()
-        .flat_map(|c| names.at(*c))
-        .any(|n| n.is_in("carrick-kernel/src/sched.rs") && n.short() == "hold");
-    let lock_name = if is_kernel_lock {
-        "kernel".to_owned()
-    } else {
-        format!("not the kernel's own ({caller_place})")
-    };
-
     let cpu = look.cpu.map_or(-1, |c| i64::from(c.0));
     let tid = look.thread.map_or(0, |t| t.0);
-    let _ = symbols;
     let (caller, caller_cut) = extract_caller(look);
 
     Some(EventCtx {
@@ -606,18 +557,13 @@ fn lock_waits_ctx(
         probeprov: "lock".to_owned(),
         probemod: String::new(),
         probename: "waits".to_owned(),
-        arg0: Arg0Val::Known(look.stack.calls.first().map_or(0, |c| c.place().0)),
-        lock_name,
-        caller_place,
         caller,
         caller_cut,
         timestamp: timestamp_ns,
-        stack,
         custom_fields: BTreeMap::new(),
     })
 }
 
-#[expect(clippy::too_many_arguments, reason = "internal tick scheduler helper")]
 fn fire_due_ticks(
     script: &Script,
     state: &mut ExecState,
@@ -625,8 +571,6 @@ fn fire_due_ticks(
     next_tick: &mut [u64],
     base_ns: u64,
     up_to_ns: u64,
-    names: Option<&Names>,
-    symbols: Option<&KernelSymbols>,
 ) -> Result<Option<u64>, RuntimeError> {
     if intervals.is_empty() {
         return Ok(None);
@@ -652,7 +596,7 @@ fn fire_due_ticks(
             *slot = due.saturating_add(interval);
         }
         let ts = base_ns.saturating_add(due);
-        state.fire_tick_clauses(script, interval, ts, names, symbols)?;
+        state.fire_tick_clauses(script, interval, ts)?;
         if state.exit_code.is_some() {
             return Ok(Some(ts));
         }
@@ -711,12 +655,6 @@ fn probe_matches(spec: &ProbeSpec, fired: &FiredProbe) -> bool {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Arg0Val {
-    Known(u64),
-    IdleUnknown,
-}
-
 struct EventCtx {
     probe: FiredProbe,
     cpu: i64,
@@ -726,13 +664,9 @@ struct EventCtx {
     probeprov: String,
     probemod: String,
     probename: String,
-    arg0: Arg0Val,
-    lock_name: String,
-    caller_place: String,
     caller: u64,
     caller_cut: Option<Cut>,
     timestamp: u64,
-    stack: Vec<String>,
     custom_fields: BTreeMap<String, FieldValue>,
 }
 
@@ -747,13 +681,9 @@ impl EventCtx {
             probeprov: prov.to_owned(),
             probemod: String::new(),
             probename: name.to_owned(),
-            arg0: Arg0Val::Known(0),
-            lock_name: String::new(),
-            caller_place: String::new(),
             caller: 0,
             caller_cut: None,
             timestamp,
-            stack: Vec::new(),
             custom_fields: BTreeMap::new(),
         }
     }
@@ -767,35 +697,6 @@ fn cut_label(cut: Cut) -> &'static str {
         Cut::OutsideTheStack => "outside the stack",
         Cut::TooDeep => "too deep",
     }
-}
-
-fn resolve_call_frames(
-    call: Call,
-    names: Option<&Names>,
-    symbols: Option<&KernelSymbols>,
-) -> Vec<String> {
-    if let Some(names) = names {
-        let found = names.at(call);
-        if !found.is_empty() {
-            let raw = symbols.and_then(|s| s.raw_at(call.place()));
-            return found.into_iter().map(|n| format_named(&n, raw)).collect();
-        }
-    }
-    vec!["<unresolved>".to_owned()]
-}
-
-fn resolve_va_name(va: KernelVa, names: Option<&Names>, symbols: Option<&KernelSymbols>) -> String {
-    if va.0 == 0 {
-        return "<none>".to_owned();
-    }
-    if let Some(names) = names {
-        let found = names.at(Call::At(va));
-        if let Some(first) = found.first() {
-            let raw = symbols.and_then(|s| s.raw_at(va));
-            return format_named(first, raw);
-        }
-    }
-    "<unresolved>".to_owned()
 }
 
 fn extract_caller(look: &Look) -> (u64, Option<Cut>) {
@@ -815,84 +716,36 @@ fn extract_caller(look: &Look) -> (u64, Option<Cut>) {
     }
 }
 
-fn look_to_ctx(
-    look: &Look,
-    timestamp_ns: u64,
-    asked_rate: Option<RateHz>,
-    names: Option<&Names>,
-    symbols: Option<&KernelSymbols>,
-    strip_leading_frames: &[String],
-) -> EventCtx {
+fn look_to_ctx(look: &Look, timestamp_ns: u64, asked_rate: Option<RateHz>) -> EventCtx {
     let cpu = look.cpu.map_or(-1, |c| i64::from(c.0));
     let tid = look.thread.map_or(0, |t| t.0);
-
-    let mut stack: Vec<String> = look
-        .stack
-        .calls
-        .iter()
-        .flat_map(|call| resolve_call_frames(*call, names, symbols))
-        .collect();
-    if !strip_leading_frames.is_empty() {
-        let drop_count = stack
-            .iter()
-            .take_while(|frame| strip_leading_frames.iter().any(|s| s == *frame))
-            .count();
-        if drop_count > 0 {
-            stack.drain(0..drop_count);
-        }
-    }
-    if let StackEnd::Cut(cut) = look.stack.end {
-        stack.push(format!("<cut: {}>", cut_label(cut)));
-    }
-
-    let innermost_va = look.stack.calls.first().map_or(0, |c| c.place().0);
     let (caller, caller_cut) = extract_caller(look);
 
     let rate_suffix = asked_rate.map_or_else(|| "*".to_owned(), |r| r.get().to_string());
-    let (probe, probeprov, probename, idle, arg0) = match look.state {
-        State::Idle => {
-            let idle_arg0 = if let Some(first) = look.stack.calls.first() {
-                Arg0Val::Known(first.place().0)
-            } else if carrick_wire::wrong!(IdleHasZeroArg0) {
-                Arg0Val::Known(0)
-            } else {
-                Arg0Val::IdleUnknown
-            };
-            (
-                FiredProbe::Profile,
-                "profile",
-                format!("profile-{rate_suffix}"),
-                1,
-                idle_arg0,
-            )
-        }
-        State::InAProgram => (
+    let (probe, probeprov, probename, idle) = match look.state {
+        State::Idle => (
             FiredProbe::Profile,
             "profile",
             format!("profile-{rate_suffix}"),
-            0,
-            Arg0Val::Known(0),
+            1,
         ),
-        State::InTheKernel => (
+        State::InAProgram | State::InTheKernel => (
             FiredProbe::Profile,
             "profile",
             format!("profile-{rate_suffix}"),
             0,
-            Arg0Val::Known(innermost_va),
         ),
         State::Sleeps => (
             FiredProbe::ThreadsWaits,
             "threads",
             format!("waits-{rate_suffix}"),
             0,
-            Arg0Val::Known(innermost_va),
         ),
         State::Ready => (
             FiredProbe::ThreadsReady,
             "threads",
             format!("ready-{rate_suffix}"),
             0,
-            Arg0Val::Known(innermost_va),
         ),
     };
 
@@ -905,13 +758,9 @@ fn look_to_ctx(
         probeprov: probeprov.to_owned(),
         probemod: String::new(),
         probename,
-        arg0,
-        lock_name: String::new(),
-        caller_place: String::new(),
         caller,
         caller_cut,
         timestamp: timestamp_ns,
-        stack,
         custom_fields: BTreeMap::new(),
     }
 }
@@ -920,22 +769,15 @@ fn look_to_ctx(
 enum Value {
     Int(i64),
     Uint(u64),
-    IdleUnknown,
     Str(String),
-    Stack(Vec<String>),
 }
 
 impl Value {
-    fn as_truthy(&self, line: Line) -> Result<bool, RuntimeError> {
+    fn as_truthy(&self) -> bool {
         match self {
-            Value::Int(n) => Ok(*n != 0),
-            Value::Uint(u) => Ok(*u != 0),
-            Value::IdleUnknown => Ok(false),
-            Value::Str(s) => Ok(!s.is_empty()),
-            Value::Stack(_) => Err(RuntimeError::eval(
-                line,
-                "stack() cannot be used as a boolean condition",
-            )),
+            Value::Int(n) => *n != 0,
+            Value::Uint(u) => *u != 0,
+            Value::Str(s) => !s.is_empty(),
         }
     }
 
@@ -943,21 +785,7 @@ impl Value {
         match self {
             Value::Int(n) => Ok(*n),
             Value::Uint(u) => Ok(u64_to_i64_wrapping(*u)),
-            Value::IdleUnknown => Err(RuntimeError::eval(line, "arg0 is unknown on an idle CPU")),
-            Value::Str(_) | Value::Stack(_) => {
-                Err(RuntimeError::eval(line, "expected an integer value"))
-            }
-        }
-    }
-
-    fn as_u64(&self, line: Line) -> Result<u64, RuntimeError> {
-        match self {
-            Value::Int(n) => Ok(i64_to_u64_wrapping(*n)),
-            Value::Uint(u) => Ok(*u),
-            Value::IdleUnknown => Err(RuntimeError::eval(line, "arg0 is unknown on an idle CPU")),
-            Value::Str(_) | Value::Stack(_) => {
-                Err(RuntimeError::eval(line, "expected an integer value"))
-            }
+            Value::Str(_) => Err(RuntimeError::eval(line, "expected an integer value")),
         }
     }
 
@@ -965,9 +793,7 @@ impl Value {
         match self {
             Value::Int(n) => KeyPart::Int(n),
             Value::Uint(u) => KeyPart::Uint(u),
-            Value::IdleUnknown => KeyPart::Idle,
             Value::Str(s) => KeyPart::Str(s),
-            Value::Stack(frames) => KeyPart::Stack(frames),
         }
     }
 }
@@ -1015,19 +841,13 @@ impl ExecState {
         }
     }
 
-    fn fire_clauses(
-        &mut self,
-        script: &Script,
-        ctx: &EventCtx,
-        names: Option<&Names>,
-        symbols: Option<&KernelSymbols>,
-    ) -> Result<(), RuntimeError> {
+    fn fire_clauses(&mut self, script: &Script, ctx: &EventCtx) -> Result<(), RuntimeError> {
         for clause in &script.clauses {
             if self.exit_code.is_some() {
                 break;
             }
             if clause.probes.iter().any(|p| probe_matches(p, &ctx.probe)) {
-                self.run_clause(clause, ctx, names, symbols)?;
+                self.run_clause(clause, ctx)?;
             }
         }
         Ok(())
@@ -1040,8 +860,6 @@ impl ExecState {
         script: &Script,
         interval_ns: u64,
         timestamp: u64,
-        names: Option<&Names>,
-        symbols: Option<&KernelSymbols>,
     ) -> Result<(), RuntimeError> {
         for clause in &script.clauses {
             if self.exit_code.is_some() {
@@ -1069,41 +887,29 @@ impl ExecState {
                     probename,
                     timestamp,
                 );
-                self.run_clause(clause, &ctx, names, symbols)?;
+                self.run_clause(clause, &ctx)?;
             }
         }
         Ok(())
     }
 
-    fn fire_end(
-        &mut self,
-        script: &Script,
-        ctx: &EventCtx,
-        names: Option<&Names>,
-        symbols: Option<&KernelSymbols>,
-    ) -> Result<(), RuntimeError> {
+    fn fire_end(&mut self, script: &Script, ctx: &EventCtx) -> Result<(), RuntimeError> {
         for clause in &script.clauses {
             if clause.probes.iter().any(|p| probe_matches(p, &ctx.probe)) {
-                self.run_clause(clause, ctx, names, symbols)?;
+                self.run_clause(clause, ctx)?;
             }
         }
         Ok(())
     }
 
-    fn run_clause(
-        &mut self,
-        clause: &Clause,
-        ctx: &EventCtx,
-        names: Option<&Names>,
-        symbols: Option<&KernelSymbols>,
-    ) -> Result<(), RuntimeError> {
+    fn run_clause(&mut self, clause: &Clause, ctx: &EventCtx) -> Result<(), RuntimeError> {
         self.matched_events = self.matched_events.saturating_add(1);
         if let Some(pred) = &clause.predicate {
             let cond = if carrick_wire::wrong!(AConditionIsAlwaysTrue) {
                 true
             } else {
-                match eval_expr(pred, ctx, names, symbols, clause.line) {
-                    Ok(val) => val.as_truthy(clause.line)?,
+                match eval_expr(pred, ctx, clause.line) {
+                    Ok(val) => val.as_truthy(),
                     Err(err) if err.is_clause_abort() => {
                         self.errors.push(err.to_string());
                         self.filtered_events = self.filtered_events.saturating_add(1);
@@ -1123,7 +929,7 @@ impl ExecState {
                 Stmt::AggCount { name, keys, line } => {
                     let mut key_parts = Vec::with_capacity(keys.len());
                     for k in keys {
-                        match eval_expr(k, ctx, names, symbols, *line) {
+                        match eval_expr(k, ctx, *line) {
                             Ok(val) => key_parts.push(val.into_key_part()),
                             Err(err) if err.is_clause_abort() => {
                                 self.errors.push(err.to_string());
@@ -1137,7 +943,7 @@ impl ExecState {
                 Stmt::Printf { format, args, line } => {
                     let mut vals = Vec::with_capacity(args.len());
                     for a in args {
-                        match eval_expr(a, ctx, names, symbols, *line) {
+                        match eval_expr(a, ctx, *line) {
                             Ok(val) => vals.push(val),
                             Err(err) if err.is_clause_abort() => {
                                 self.errors.push(err.to_string());
@@ -1156,7 +962,7 @@ impl ExecState {
                     }
                 }
                 Stmt::Exit { code, line } => {
-                    let code = match eval_expr(code, ctx, names, symbols, *line) {
+                    let code = match eval_expr(code, ctx, *line) {
                         Ok(val) => val.as_int(*line)?,
                         Err(err) if err.is_clause_abort() => {
                             self.errors.push(err.to_string());
@@ -1244,19 +1050,12 @@ impl ExecState {
             timed_out: self.timed_out,
             max_table_rows: self.config.max_table_rows,
             timeout: self.config.default_timeout,
-            stripped_frames: self.config.strip_leading_frames,
             lost: self.lost,
         }
     }
 }
 
-fn eval_expr(
-    expr: &Expr,
-    ctx: &EventCtx,
-    names: Option<&Names>,
-    symbols: Option<&KernelSymbols>,
-    line: Line,
-) -> Result<Value, RuntimeError> {
+fn eval_expr(expr: &Expr, ctx: &EventCtx, line: Line) -> Result<Value, RuntimeError> {
     match expr {
         Expr::Int(n) => Ok(Value::Int(*n)),
         Expr::Uint(u) => Ok(Value::Uint(*u)),
@@ -1269,12 +1068,6 @@ fn eval_expr(
             Var::Probeprov => Ok(Value::Str(ctx.probeprov.clone())),
             Var::Probemod => Ok(Value::Str(ctx.probemod.clone())),
             Var::Probename => Ok(Value::Str(ctx.probename.clone())),
-            Var::Lock => Ok(Value::Str(ctx.lock_name.clone())),
-            Var::CallerPlace => Ok(Value::Str(ctx.caller_place.clone())),
-            Var::Arg0 => match ctx.arg0 {
-                Arg0Val::Known(v) => Ok(Value::Uint(v)),
-                Arg0Val::IdleUnknown => Ok(Value::IdleUnknown),
-            },
             Var::Caller => {
                 if let Some(cut) = ctx.caller_cut {
                     return Err(RuntimeError::eval(
@@ -1286,17 +1079,6 @@ fn eval_expr(
             }
             Var::Timestamp => Ok(Value::Uint(ctx.timestamp)),
         },
-        Expr::Stack(limit) => {
-            let frames = match limit {
-                Some(n) => ctx.stack.iter().take(*n).cloned().collect(),
-                None => ctx.stack.clone(),
-            };
-            Ok(Value::Stack(frames))
-        }
-        Expr::Func(addr_expr) => {
-            let raw = eval_expr(addr_expr, ctx, names, symbols, line)?.as_u64(line)?;
-            Ok(Value::Str(resolve_va_name(KernelVa(raw), names, symbols)))
-        }
         Expr::Field(name) => match ctx.custom_fields.get(name) {
             Some(FieldValue::Int(n)) => Ok(Value::Int(*n)),
             Some(FieldValue::Uint(u)) => Ok(Value::Uint(*u)),
@@ -1307,66 +1089,42 @@ fn eval_expr(
             )),
         },
         Expr::Unary(op, inner) => {
-            let val = eval_expr(inner, ctx, names, symbols, line)?;
+            let val = eval_expr(inner, ctx, line)?;
             match op {
-                UnaryOp::Not => Ok(Value::Int(i64::from(!val.as_truthy(line)?))),
+                UnaryOp::Not => Ok(Value::Int(i64::from(!val.as_truthy()))),
                 UnaryOp::Neg => match val {
                     Value::Int(n) => Ok(Value::Int(n.wrapping_neg())),
                     Value::Uint(u) => Ok(Value::Uint(u.wrapping_neg())),
-                    Value::IdleUnknown => {
-                        Err(RuntimeError::eval(line, "arg0 is unknown on an idle CPU"))
-                    }
-                    Value::Str(_) | Value::Stack(_) => {
-                        Err(RuntimeError::eval(line, "expected an integer value"))
-                    }
+                    Value::Str(_) => Err(RuntimeError::eval(line, "expected an integer value")),
                 },
-                UnaryOp::Pos => match val {
-                    Value::IdleUnknown => {
-                        Err(RuntimeError::eval(line, "arg0 is unknown on an idle CPU"))
-                    }
-                    other @ (Value::Int(_) | Value::Uint(_) | Value::Str(_) | Value::Stack(_)) => {
-                        Ok(other)
-                    }
-                },
+                UnaryOp::Pos => Ok(val),
             }
         }
         Expr::Binary(BinOp::And, lhs, rhs) => {
-            if !eval_expr(lhs, ctx, names, symbols, line)?.as_truthy(line)? {
+            if !eval_expr(lhs, ctx, line)?.as_truthy() {
                 return Ok(Value::Int(0));
             }
             Ok(Value::Int(i64::from(
-                eval_expr(rhs, ctx, names, symbols, line)?.as_truthy(line)?,
+                eval_expr(rhs, ctx, line)?.as_truthy(),
             )))
         }
         Expr::Binary(BinOp::Or, lhs, rhs) => {
-            if eval_expr(lhs, ctx, names, symbols, line)?.as_truthy(line)? {
+            if eval_expr(lhs, ctx, line)?.as_truthy() {
                 return Ok(Value::Int(1));
             }
             Ok(Value::Int(i64::from(
-                eval_expr(rhs, ctx, names, symbols, line)?.as_truthy(line)?,
+                eval_expr(rhs, ctx, line)?.as_truthy(),
             )))
         }
         Expr::Binary(op, lhs, rhs) => {
-            let left = eval_expr(lhs, ctx, names, symbols, line)?;
-            let right = eval_expr(rhs, ctx, names, symbols, line)?;
+            let left = eval_expr(lhs, ctx, line)?;
+            let right = eval_expr(rhs, ctx, line)?;
             eval_binary(*op, left, right, line)
         }
     }
 }
 
 fn eval_binary(op: BinOp, left: Value, right: Value, line: Line) -> Result<Value, RuntimeError> {
-    if matches!(left, Value::IdleUnknown) || matches!(right, Value::IdleUnknown) {
-        return match op {
-            BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
-                Ok(Value::Int(0))
-            }
-            BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod => {
-                Err(RuntimeError::eval(line, "arg0 is unknown on an idle CPU"))
-            }
-            BinOp::And | BinOp::Or => Err(RuntimeError::eval(line, "unexpected logical op")),
-        };
-    }
-
     match (left, right) {
         (Value::Int(a), Value::Int(b)) => eval_signed(op, a, b, line),
         (Value::Uint(a), Value::Uint(b)) => eval_unsigned(op, a, b, line),
@@ -1477,10 +1235,7 @@ fn format_printf(format: &str, args: &[Value], line: Line) -> Result<String, Run
                     'd' | 'i' => match val {
                         Value::Int(n) => format!("{n}"),
                         Value::Uint(u) => format!("{u}"),
-                        Value::IdleUnknown => {
-                            return Err(RuntimeError::eval(line, "arg0 is unknown on an idle CPU"));
-                        }
-                        Value::Str(_) | Value::Stack(_) => {
+                        Value::Str(_) => {
                             return Err(RuntimeError::eval(
                                 line,
                                 "printf integer specifier requires a number",
@@ -1498,7 +1253,7 @@ fn format_printf(format: &str, args: &[Value], line: Line) -> Result<String, Run
                     }
                     's' => match val {
                         Value::Str(s) => escape_guest_text(s),
-                        Value::Int(_) | Value::Uint(_) | Value::IdleUnknown | Value::Stack(_) => {
+                        Value::Int(_) | Value::Uint(_) => {
                             return Err(RuntimeError::eval(
                                 line,
                                 "printf '%s' requires a string argument",
@@ -1556,10 +1311,7 @@ fn format_unsigned_radix(
             IntWidth::Default32 | IntWidth::Long64 => i64_to_u64_wrapping(*n),
         },
         Value::Uint(u) => *u,
-        Value::IdleUnknown => {
-            return Err(RuntimeError::eval(line, "arg0 is unknown on an idle CPU"));
-        }
-        Value::Str(_) | Value::Stack(_) => {
+        Value::Str(_) => {
             return Err(RuntimeError::eval(
                 line,
                 "printf unsigned specifier requires a number",

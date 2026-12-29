@@ -51,8 +51,14 @@ impl RunOutput {
             }
         }
 
-        for err in &self.errors {
-            out.push_str(&format!("error: {err}\n"));
+        if !self.errors.is_empty() {
+            if carrick_wire::wrong!(ErrorsAreListedNotCounted) {
+                for err in &self.errors {
+                    out.push_str(&format!("error: {err}\n"));
+                }
+            } else if let Some(first) = self.errors.first() {
+                out.push_str(&format!("errors: {} (first: {first})\n", self.errors.len()));
+            }
         }
 
         if let Some(warn) = &self.rate_shortfall {
@@ -98,13 +104,6 @@ impl RunOutput {
             out.push_str(&format!(
                 "cut stacks: {} of {} samples\n",
                 self.cut_stacks, self.samples.total
-            ));
-        }
-
-        if !self.stripped_frames.is_empty() {
-            out.push_str(&format!(
-                "stripped leading frames: {}\n",
-                self.stripped_frames.join(", ")
             ));
         }
 
@@ -200,14 +199,15 @@ impl RunOutput {
             }
             push_json_str(&mut out, p);
         }
-        out.push_str("],\"errors\":[");
-        for (i, e) in self.errors.iter().enumerate() {
-            if i > 0 {
-                out.push(',');
-            }
-            push_json_str(&mut out, e);
+        out.push_str(&format!(
+            "],\"error_count\":{},\"first_error\":",
+            self.errors.len()
+        ));
+        match self.errors.first() {
+            Some(first) => push_json_str(&mut out, first),
+            None => out.push_str("null"),
         }
-        out.push_str("],\"tables\":[");
+        out.push_str(",\"tables\":[");
         for (ti, table) in self.tables.iter().enumerate() {
             if ti > 0 {
                 out.push(',');
@@ -226,13 +226,6 @@ impl RunOutput {
                 out.push_str(&format!(",\"count\":{count}}}"));
             }
             out.push_str("]}");
-        }
-        out.push_str("],\"stripped_frames\":[");
-        for (i, f) in self.stripped_frames.iter().enumerate() {
-            if i > 0 {
-                out.push(',');
-            }
-            push_json_str(&mut out, f);
         }
         out.push_str("],\"lost\":");
         push_json_lost(&mut out, &self.lost);
@@ -273,39 +266,14 @@ fn cmp_agg_key_dtrace(a: &AggKey, b: &AggKey) -> Ordering {
 }
 
 fn format_agg_row(out: &mut String, key: &AggKey, count: u64) {
-    let has_stack = key.0.iter().any(|p| matches!(p, KeyPart::Stack(_)));
-    if has_stack {
-        for part in &key.0 {
-            match part {
-                KeyPart::Stack(frames) => {
-                    if frames.is_empty() {
-                        out.push_str("              <empty>\n");
-                    } else {
-                        for frame in frames {
-                            out.push_str(&format!("              {}\n", escape_guest_text(frame)));
-                        }
-                    }
-                }
-                KeyPart::Int(n) => out.push_str(&format!(" {n:>8}\n")),
-                KeyPart::Uint(u) => out.push_str(&format!(" {u:>8}\n")),
-                KeyPart::Idle => out.push_str("  <idle>\n"),
-                KeyPart::Str(s) => out.push_str(&format!("  {}\n", escape_guest_text(s))),
-            }
-        }
-        out.push_str(&format!(" {count:>16}\n"));
-        return;
-    }
-
     for part in &key.0 {
         match part {
             KeyPart::Int(n) => out.push_str(&format!(" {n:>8}")),
             KeyPart::Uint(u) => out.push_str(&format!(" {u:>8}")),
-            KeyPart::Idle => out.push_str(&format!("  {:<50}", "<idle>")),
             KeyPart::Str(s) => {
                 let escaped = escape_guest_text(s);
                 out.push_str(&format!("  {escaped:<50}"));
             }
-            KeyPart::Stack(_) => {}
         }
     }
     out.push_str(&format!(" {count:>16}\n"));
@@ -320,18 +288,7 @@ fn push_json_key(out: &mut String, key: &AggKey) {
         match part {
             KeyPart::Int(n) => out.push_str(&n.to_string()),
             KeyPart::Uint(u) => out.push_str(&u.to_string()),
-            KeyPart::Idle => push_json_str(out, "<idle>"),
             KeyPart::Str(s) => push_json_str(out, s),
-            KeyPart::Stack(frames) => {
-                out.push('[');
-                for (fi, f) in frames.iter().enumerate() {
-                    if fi > 0 {
-                        out.push(',');
-                    }
-                    push_json_str(out, f);
-                }
-                out.push(']');
-            }
         }
     }
     out.push(']');
