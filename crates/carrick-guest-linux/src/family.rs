@@ -1943,9 +1943,7 @@ impl<S: Sys> Member<S> {
             signal::others_go_first::<S>(at)
         }
         sent?;
-        if budget.was_refused() {
-            return Err(signal::NotSent::TooManyWait);
-        }
+        budget.says_so()?;
         Ok(anybody)
     }
     /// Whether [`send_to`](Self::send_to) means this one: `group` if there is one, or else everybody.

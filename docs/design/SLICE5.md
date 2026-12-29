@@ -350,7 +350,8 @@ struct OfOne<P>   { /* as it is, and: */ waits_for: SignalSet, for_thread: Waiti
 
 **Built smaller than this page says** (b2, 2026-12-29). Where the two differ, this counts:
 
-- There is no `Waiting`, `Room`, `Counted` or `Gone`. The two places have a `Rows` beside their `Senders`, and `Budget` has the rooms that a hold may need, so `Message`, `Phase` and `Walk` can still be copied. What goes joins one `Loose` in the process's own signals, and `gives_back` empties that once no lock is held.
+- There is no `Waiting`, `Room`, `Counted` or `Gone`. The two places have a `Rows` beside their `Senders`, and `Budget` has the rooms that a hold may need, so `Message`, `Phase` and `Walk` can still be copied. What goes joins one `Loose` in the process's own signals: that is the only way out of a row, and whatever is in there doesn't count any more, whoever has made it go. So nobody has to remember to give a place back.
+- The next signal that needs a piece of memory takes one of those that have gone. So a process never keeps more of them than the most that have waited at once. Whoever takes a signal also empties the `Loose` once no lock is held.
 - **Each process counts for itself,** and not for its container. So there is no new lock.
 - Before a hold that may tell 64 processes, the call takes 64 rooms. It doesn't count first and begin again. If memory runs out, it's as if too many waited.
 - A child's end takes no room along: a real-time signal from there waits as a standard one does, so two of one number are one.

@@ -206,7 +206,9 @@ These work, within the limits that are named, and on both CPUs unless it says ot
 
 - **`tgkill`:** The same.
 
-- **`rt_sigqueueinfo` and `rt_tgsigqueueinfo`:** A signal with a value, for a process or for one of its threads: sigqueue(3) and pthread_sigqueue(3) stand on them. 48 bytes of the `siginfo_t` arrive, the kernel writes the signal's number itself, and the rest is 0. If the rest isn't 0, the answer is E2BIG for a code that Linux doesn't know. Only to its own number may a thread say that the kernel has sent it, or `tkill`: EPERM for any other *(records: `rt_sigqueueinfo`, `rt_sigqueueinfo-queue`)*. Real-time signals wait in a queue, whoever sends them: the lowest first, and those of one number in the order in which they came. `RLIMIT_SIGPENDING` of the receiver says how many may wait, and one more is EAGAIN for `tkill` and for a value.
+- **`rt_sigqueueinfo`:** A signal with a value, for a process: sigqueue(3) stands on it. 48 bytes of the `siginfo_t` arrive, the kernel writes the signal's number itself, and the rest is 0. If the rest isn't 0, the answer is E2BIG for a code that Linux doesn't know. Only to its own number may a thread say that the kernel has sent it, or `tkill`: EPERM for any other *(records: `rt_sigqueueinfo`, `rt_sigqueueinfo-queue`)*. Real-time signals wait in a queue, whoever sends them: the lowest first, and those of one number in the order in which they came. `RLIMIT_SIGPENDING` of the receiver says how many may wait, and one more is EAGAIN for `tkill` and for a value.
+
+- **`rt_tgsigqueueinfo`:** The same for one thread of a process: pthread_sigqueue(3) stands on it *(record: `rt_sigqueueinfo`)*.
 
 - **`sigaltstack`:** Remembers the alternate stack, runs `SA_ONSTACK` handlers on it, disarms on entry with `SS_AUTODISARM`, and restores `uc_stack` on `rt_sigreturn`.
 

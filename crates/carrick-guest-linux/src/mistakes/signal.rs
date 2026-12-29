@@ -352,8 +352,16 @@ carrick_wire::mistakes! {
     NobodysQueueIsFull => ["carrick-guest-linux signal::state::tests::a_full_queue_says_so" says "a third one waits beside two"];
     /// Too many wait, and whoever sends one more hears that all is well.
     AFullQueueSaysNothing => ["carrick-guest-linux signal::state::tests::a_full_queue_says_so" says "a third one waits beside two"];
-    /// A signal has been taken, and still counts as one that waits.
-    APlaceNeverComesBack => ["carrick-guest-linux signal::state::tests::a_full_queue_says_so" says "one has gone, and its place is taken"];
+    /// A signal has gone, and still counts as one that waits.
+    APlaceNeverComesBack => [
+        "carrick-guest-linux signal::state::tests::a_full_queue_says_so" says "one has gone, and its place is taken",
+        "carrick-guest-linux signal::state::tests::what_sigcont_takes_back_leaves_its_place" says "it has gone, and still counts",
+        "carrick-guest-linux signal::state::tests::what_is_ignored_leaves_its_place" says "it has gone, and still counts",
+        "carrick-guest-linux signal::state::tests::what_goes_with_a_thread_leaves_its_place" says "it has gone, and still counts"];
+    /// What waits no more keeps its memory, and the next one takes some of its own. So a process that never takes a signal needs more and more.
+    WhatIsGonePilesUp => ["carrick-guest-linux signal::state::tests::what_is_gone_makes_room_for_the_next" says "they pile up"];
+    /// There is no memory for a real-time signal from `tkill`. It waits like a standard one, so two are one, and both calls say that all is well.
+    NobodyHearsThatATkillIsLost => ["carrick-guest-linux signal::state::tests::tkill_says_that_there_is_no_memory" says "one is lost, and nobody hears it"];
     /// Two real-time signals of one number are one, as two standard ones are.
     RealTimeSignalsMerge => ["carrick-ladder cases_that_run_already" says "rt_sigqueueinfo-queue: not as on Linux"];
     /// A program tells another one that the kernel has sent a signal.

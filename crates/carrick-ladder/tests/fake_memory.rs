@@ -969,6 +969,11 @@ fn rows_are_what_a_plain_list_would_be() {
                 let there = plain.get(&key).is_some_and(|row| !row.is_empty());
                 assert_eq!(rows.has(&key), there, "a row isn't what it should be")
             }
+            assert_eq!(
+                gone.how_many(),
+                plain_gone.len() as u64,
+                "how many have gone"
+            );
         }
         // Half of the rounds take the rest out one by one, and the others leave it to `drop`.
         if steps.len() % 2 == 1 {
@@ -979,6 +984,7 @@ fn rows_are_what_a_plain_list_would_be() {
             }
             assert_eq!(gone.is_empty(), plain_gone.is_empty());
             let went: BTreeSet<u32> = iter::from_fn(|| gone.takes().map(|one| one.0)).collect();
+            assert_eq!(gone.how_many(), 0, "how many have gone");
             assert_eq!(went, plain_gone, "what goes isn't all on one heap")
         }
         drop((rows, gone));

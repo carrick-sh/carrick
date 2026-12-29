@@ -47,6 +47,7 @@ impl From<NotSent> for Early {
         match why {
             NotSent::Unwritten => Early::Unwritten,
             NotSent::TooManyWait => Errno::EAGAIN.into(),
+            NotSent::NoMemory => Early::NoMemory(Errno::EAGAIN),
         }
     }
 }
@@ -561,10 +562,7 @@ fn send_to_thread<S: Sys>(
     }
     signal?;
     sent?;
-    if budget.was_refused() {
-        return Err(Errno::EAGAIN.into());
-    }
-    Ok(())
+    Ok(budget.says_so()?)
 }
 arguments! {
     pub(crate) struct RtSigactionArgs {

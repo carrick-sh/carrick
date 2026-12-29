@@ -2272,14 +2272,18 @@ fn has_threads(at: &mut At<'_, Top>, who: &Member<Fake>, how_many: u32, held_bac
         who.signals.adds_an_entry(at, held_back);
     }
 }
+/// All children of one hold share one budget, and that costs about 500 steps. With a budget for each it would be 6,000, about as long as any
+/// hold may be.
+const ONE_BUDGET: u64 = STEPS_IN_ONE_HOLD as u64 / 4;
 /// A parent ends. As many children as one hold takes want a signal then, and each has many threads. All of that has the looks of one
 /// hold together, and all of them have their signal in the end.
 #[test]
 fn a_parents_end_is_short() {
     alone("family::tests::a_parents_end_is_short", || {
-        const WHAT: [(Signal, u32); 9] = [
-            // Just as many as one hold can ask and tell for a single child.
+        const WHAT: [(Signal, u32); 10] = [
+            // About as many as one hold can ask and tell for a single child.
             (Signal::SIGCONT, 19),
+            (Signal::SIGUSR1, 31),
             (Signal::SIGUSR1, 0),
             (Signal::SIGUSR1, 8),
             (Signal::SIGUSR1, 60),
@@ -2300,7 +2304,7 @@ fn a_parents_end_is_short() {
             let (_, steps) =
                 Fake::longest_hold(|| goes(&parent, &mut at.lend(), end_of(parent.pid)));
             assert!(
-                steps <= STEPS_IN_ONE_HOLD.into(),
+                steps <= ONE_BUDGET,
                 "steps in one hold: {steps}, with {signal:?} to {threads} threads more in each child"
             );
             for child in &children {
@@ -4133,7 +4137,7 @@ fn a_threads_end_is_told_in_short_holds() {
             let its = Called::new(pid(50), other);
             let (_, steps) = Fake::longest_hold(|| leaves_alone(at, &parent, &its));
             assert!(
-                steps <= STEPS_IN_ONE_HOLD.into(),
+                steps <= ONE_BUDGET,
                 "steps in one hold: {steps}, as a thread leaves"
             );
             for child in &children {

@@ -559,14 +559,21 @@ fn the_longest_hold_fits_a_thousand_threads() {
 }
 const HIGHEST: Signal = Signal::new(64).expect("a signal");
 /// Its whole way: the budget has a room first, and says how many may wait.
-fn queues(at: &mut At<'_, Top>, it: &OfProcess<Fake>, signal: Signal, to: To, from: Sender, limit: Limit) -> bool {
-    let mut budget = Budget::of_one_hold();
-    budget.renews(at, Needs::new(Some(signal), from.into()), AtMost::One, from.into());
+fn queues(at: &mut At<'_, Top>, it: &OfProcess<Fake>, signal: Signal, to: To, from: impl Into<Brings>, limit: Limit) -> bool {
+    let (mut budget, brings) = (Budget::of_one_hold(), from.into());
+    budget.renews(at, Needs::new(Some(signal), brings.into()), AtMost::One, brings);
     budget.is_for(limit);
-    let from = from.into();
+    let from = brings.into();
     let walk = it.is_told(at, None, Message { signal, to, from }, &mut budget);
-    assert!(walk.is_ok_and(|walk| walk.is_over()), "nobody lets it through");
-    !budget.was_refused()
+    let walk = walk.ok().expect("it doesn't stop");
+    let done = it.finishes(at, None, walk, &mut budget, others_go_first::<Fake>);
+    assert!(done.is_ok(), "it doesn't stop");
+    budget.says_so().is_ok()
+}
+/// What a program says with a signal.
+fn a_value() -> Brings {
+    let info = SigInfo::sent(Signal::SIGUSR1, SigCode::USER, Pid::FIRST, carrick_linux_abi::Uid(0));
+    Brings::Said(info.said_with(None).expect("the rest is 0"))
 }
 /// Two may wait, and the third one hears that they are too many. Once one has been taken, there is a place again.
 #[test]
@@ -585,7 +592,6 @@ fn a_full_queue_says_so() {
             it.holds_back_only(at, Nth::FIRST, SignalSet::EMPTY);
             let first = it.all.with(at, |all, _| all.takes(Nth::FIRST));
             assert!(matches!(first, Next::Runs(Taken { info: TakenInfo::Sent { pid, .. }, .. }) if pid.get() == 2), "the first one comes first");
-            it.gives_back(at);
             it.holds_back_only(at, Nth::FIRST, IT.into());
             let has_place = sends(at, 5);
             drop(it);
@@ -594,8 +600,94 @@ fn a_full_queue_says_so() {
         });
     })
 }
-/// Each of 64 threads has one of every real-time signal waiting, and the last of them is ignored from now on. Whoever looks for it in a thread
-/// goes along all those that wait there. That is the longest hold with queues.
+/// One may wait, and it has just gone. So there is a place for the next one, and nobody has given anything back.
+fn has_its_place_again(at: &mut At<'_, Top>, it: OfProcess<Fake>) {
+    let has_place = queues(at, &it, HIGHEST, To::Process, Sender::ToOneThread(Pid::FIRST), Limit(1));
+    drop(it);
+    own_errands(&mut at.lend());
+    assert!(has_place, "it has gone, and still counts")
+}
+/// SIGTSTP waits with a value, and SIGCONT takes it back.
+#[test]
+fn what_sigcont_takes_back_leaves_its_place() {
+    alone("signal::state::tests::what_sigcont_takes_back_leaves_its_place", || {
+        Fake::run(SETUP, |_, at, _| {
+            let it = with_threads(at, 1, SignalSet::EVERY);
+            assert!(queues(at, &it, Signal::SIGTSTP, To::Process, a_value(), Limit(1)), "there is a place");
+            let _ = it.is_sent_one(at, Signal::SIGCONT, To::Process);
+            assert_eq!(it.waiting(at, Nth::FIRST), Signal::SIGCONT.into(), "what waits");
+            has_its_place_again(at, it)
+        });
+    })
+}
+/// SIGUSR1 waits with a value, and is ignored from now on.
+#[test]
+fn what_is_ignored_leaves_its_place() {
+    alone("signal::state::tests::what_is_ignored_leaves_its_place", || {
+        Fake::run(SETUP, |_, at, _| {
+            let it = with_threads(at, 1, SignalSet::EVERY);
+            assert!(queues(at, &it, Signal::SIGUSR1, To::Process, a_value(), Limit(1)), "there is a place");
+            it.wants(at, Signal::SIGUSR1, ignores());
+            assert_eq!(it.waiting(at, Nth::FIRST), SignalSet::EMPTY, "what waits");
+            has_its_place_again(at, it)
+        });
+    })
+}
+/// One comes for a thread that has begun to leave, and goes with it.
+#[test]
+fn what_goes_with_a_thread_leaves_its_place() {
+    alone("signal::state::tests::what_goes_with_a_thread_leaves_its_place", || {
+        Fake::run(SETUP, |_, at, _| {
+            let it = with_threads(at, 2, SignalSet::EVERY);
+            it.takes_no_more(&mut at.lend(), nth(2));
+            let from = Sender::ToOneThread(Pid::FIRST);
+            assert!(queues(at, &it, HIGHEST, To::Thread(nth(2)), from, Limit(1)), "there is a place");
+            it.thread_goes(at, nth(2), Numbered::ByItself);
+            has_its_place_again(at, it)
+        });
+    })
+}
+/// A process holds everything back and never takes a signal. SIGTSTP with a value and SIGCONT take each other back again and again.
+#[test]
+fn what_is_gone_makes_room_for_the_next() {
+    alone("signal::state::tests::what_is_gone_makes_room_for_the_next", || {
+        Fake::run(SETUP, |_, at, _| {
+            let it = with_threads(at, 1, SignalSet::EVERY);
+            for _ in 0..10 {
+                assert!(queues(at, &it, Signal::SIGTSTP, To::Process, a_value(), Limit(1)), "there is a place");
+                let _ = it.is_sent_one(at, Signal::SIGCONT, To::Process);
+            }
+            let kept = it.all.with(at, |all, _| all.gone.how_many());
+            drop(it);
+            own_errands(&mut at.lend());
+            assert_eq!(kept, 1, "they pile up")
+        });
+    })
+}
+/// There is no memory for a real-time signal from `tkill`, and its sender hears that. `kill` sends one all the same.
+#[test]
+fn tkill_says_that_there_is_no_memory() {
+    alone("signal::state::tests::tkill_says_that_there_is_no_memory", || {
+        Fake::run(SETUP, |_, at, _| {
+            let it = with_threads(at, 1, SignalSet::EVERY);
+            let sends = |at: &mut At<'_, Top>, from: Sender| {
+                // Nobody has got a room for it.
+                let mut budget = Budget::of_one_hold();
+                let message = Message { signal: HIGHEST, to: To::Process, from: from.into() };
+                assert!(it.is_told(at, None, message, &mut budget).is_ok(), "it doesn't stop");
+                (budget.says_so(), it.waiting(at, Nth::FIRST).has(HIGHEST))
+            };
+            let by_tkill = sends(at, Sender::ToOneThread(Pid::FIRST));
+            let by_kill = sends(at, Sender::Process(Pid::FIRST));
+            drop(it);
+            own_errands(&mut at.lend());
+            assert_eq!(by_tkill, (Err(NotSent::NoMemory), false), "one is lost, and nobody hears it");
+            assert_eq!(by_kill, (Ok(()), true), "`kill` sends it without its sender")
+        });
+    })
+}
+/// The process and each of 64 threads have one of every signal waiting, all with values, and the last of them is ignored from now on. Whoever
+/// looks for it in a thread goes along all those that wait there. That is the longest hold with queues.
 ///
 /// No mistake: `the_longest_hold_fits_a_thousand_threads` notices if a look costs more. This one says that queues still fit in.
 #[test]
@@ -604,20 +696,22 @@ fn the_longest_hold_fits_full_queues() {
     alone("signal::state::tests::the_longest_hold_fits_full_queues", || {
         Fake::run(SETUP, |_, at, _| {
             let it = with_threads(at, PORTION as u64, SignalSet::EVERY);
-            for n in 1..=PORTION as u64 {
-                for signal in Signal::all().filter(|signal| signal.is_real_time()) {
-                    let from = Sender::ToOneThread(Pid::FIRST);
-                    let to = To::Thread(nth(n));
-                    assert!(queues(at, &it, signal, to, from, Limit::INFINITY))
+            let never = SignalSet::unstoppable().with(Signal::SIGCONT.into());
+            let threads = (1..=PORTION as u64).map(|n| To::Thread(nth(n)));
+            for to in threads.chain([To::Process]) {
+                for signal in Signal::all().filter(|signal| !never.has(*signal)) {
+                    assert!(queues(at, &it, signal, to, a_value(), Limit::INFINITY))
                 }
             }
-            let (_, steps) = Fake::longest_hold(|| it.wants(at, HIGHEST, ignores()));
+            let (_, ignores) = Fake::longest_hold(|| it.wants(at, HIGHEST, ignores()));
             for n in 1..=PORTION as u64 {
                 assert!(!it.waiting(at, nth(n)).has(HIGHEST), "it still waits for thread {n}")
             }
+            let (_, goes_on) = Fake::longest_hold(|| it.is_sent_one(at, Signal::SIGCONT, To::Process));
             drop(it);
             own_errands(&mut at.lend());
-            assert!(steps < LIMIT, "a hold has {steps} steps, and {LIMIT} is the limit")
+            let steps = [ignores, goes_on];
+            assert!(steps.iter().all(|&steps| steps < LIMIT), "steps in a hold: {steps:?}, and {LIMIT} is the limit")
         });
     })
 }

@@ -27,14 +27,15 @@ const PORTION: usize = 1 + fewer_in_the_model!(63);
 /// Whoever sends a real-time signal, or says something with one, also has room here for all who may get it in this hold. Memory is taken before any
 /// lock.
 pub(crate) struct Budget<S: Sys> {
+    /// Bare: a count of looks.
     looks: usize,
     /// For those that wait each with its own: real-time ones, and whatever brings what a program has said. Empty if nobody has brought any.
     rooms: Loose<Signal, TakenInfo, S>,
     /// So many real-time signals may wait for whoever gets this one: `RLIMIT_SIGPENDING` in getrlimit(2). Whoever doesn't ask for it means
     /// that there is room.
     limit: Limit,
-    /// It should have waited with what it says, and too many wait already. So nobody has it: EAGAIN.
-    was_refused: bool,
+    /// It should have waited with what it says, and had no place. So nobody has it, for this reason.
+    was_refused: Option<NotSent>,
 }
 impl<S: Sys> Budget<S> {
     pub(crate) fn of_one_hold() -> Self {
@@ -50,12 +51,13 @@ impl<S: Sys> Budget<S> {
             PORTION
         }
     }
+    /// Bare: a count of looks.
     fn with(looks: usize) -> Self {
         Budget {
             looks,
             rooms: Loose::new(),
             limit: Limit::INFINITY,
-            was_refused: false,
+            was_refused: None,
         }
     }
     /// The next hold looks as far as the first one, and has room for `most` who get this.
@@ -93,8 +95,10 @@ impl<S: Sys> Budget<S> {
             limit
         }
     }
-    pub(crate) fn was_refused(&self) -> bool {
-        self.was_refused
+    /// What the call answers if somebody should have had it and hasn't.
+    pub(crate) fn says_so(&self) -> Result<(), NotSent> {
+        let why = self.was_refused.filter(|_| !wrong!(AFullQueueSaysNothing));
+        why.map_or(Ok(()), Err)
     }
     pub(crate) fn is_empty(&self) -> bool {
         self.looks == 0
@@ -106,6 +110,8 @@ impl<S: Sys> Budget<S> {
         left.is_some()
     }
 }
+/// Memory for one signal that waits with its own.
+type Room<S> = Lone<Signal, TakenInfo, S>;
 /// Whether a signal waits with memory of its own.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Needs {
@@ -738,11 +744,12 @@ struct Signals<S: Sys> {
     /// The real-time ones among them, each with its own, in the order in which they came. One has a row unless there was no room for it. That one
     /// waits like a standard one.
     rows: Rows<Signal, TakenInfo, S>,
-    /// So many are in the rows here, in those of the threads, and in `gone`: `RLIMIT_SIGPENDING`. Linux counts for a user, and standard ones too.
+    /// So many are in the rows here, in those of the threads, and in `gone`. Only [`that_wait`](Self::that_wait) says how many of them count.
     ///
     /// Bare: a count of signals.
     in_rows: u64,
-    /// They wait no more, and somebody still has to [give them back](OfProcess::gives_back) once the lock is open.
+    /// They wait no more, and this is the only way out of the rows. The next ones that come have their places, or somebody
+    /// [gives them back](OfProcess::gives_back) once the lock is open.
     gone: Loose<Signal, TakenInfo, S>,
     sent_to_many: SentToMany,
     /// The process has ended, and is leaving its family. Nothing that still comes does anything.
@@ -1109,6 +1116,29 @@ impl<S: Sys> Signals<S> {
         let first = self.each.starting_at(&Nth::FIRST);
         does_nothing && first.is_some_and(|(_, one)| self.can_take(one, signal))
     }
+    /// So many wait, each with its own: `RLIMIT_SIGPENDING`. Linux counts for a user, and standard ones too. What has left its row doesn't count,
+    /// whoever has made it go.
+    ///
+    /// Bare: a count of signals.
+    fn that_wait(&self) -> u64 {
+        if wrong!(APlaceNeverComesBack) {
+            return self.in_rows;
+        }
+        let that_wait = self.in_rows.checked_sub(self.gone.how_many());
+        must(that_wait, "no more go than have come")
+    }
+    /// A place in a row for what is in `room`. One that is only there to be given back will do, and then `room` goes back with the sender. So
+    /// all of them together never take more memory than the most that have waited at once.
+    fn place_for(&mut self, room: Room<S>, budget: &mut Budget<S>) -> Room<S> {
+        let old = (!wrong!(WhatIsGonePilesUp)).then(|| self.gone.takes());
+        let Some(mut old) = old.flatten() else {
+            self.in_rows = self.in_rows.saturating_add(1);
+            return room;
+        };
+        *old = *room;
+        budget.rooms.adds(room);
+        old
+    }
     /// It waits for this thread, or for the process. False if nobody has it, because too many wait: signal(7), getrlimit(2), and *(record:
     /// `told_with_signals-full`)*.
     fn waits_from_now_on(
@@ -1118,7 +1148,7 @@ impl<S: Sys> Signals<S> {
         brings: Comes,
         budget: &mut Budget<S>,
     ) -> bool {
-        let is_full = self.in_rows >= budget.limit.0;
+        let is_full = self.that_wait() >= budget.limit.0;
         let is_real_time = signal.is_real_time() && !wrong!(RealTimeSignalsMerge);
         let waits_already = match thread {
             Some(nth) => self.one(nth).for_thread.has(signal),
@@ -1146,15 +1176,26 @@ impl<S: Sys> Signals<S> {
         // One that nobody uses stays there, because nothing is given back in a hold.
         let room = (needs && has_room && !wrong!(RealTimeSignalsMerge))
             .then(|| budget.rooms.takes())
-            .flatten();
+            .flatten()
+            .map(|room| self.place_for(room, budget));
         let from = match (comes_as, &room) {
             (Some(brings), Some(_)) => brings,
-            (Some(Comes::Its(from)), None) => from.into(),
             // Without memory it's as if too many waited.
+            (Some(Comes::Its(Sender::ToOneThread(_))), None)
+                if is_real_time && !wrong!(NobodyHearsThatATkillIsLost) =>
+            {
+                budget.was_refused = Some(NotSent::NoMemory);
+                return false;
+            }
+            (Some(Comes::Its(from)), None) => from.into(),
             (Some(Comes::Said(_)), None) if !is_real_time => Sender::Nobody.into(),
             (Some(Comes::Said(_)) | None, None) | (None, Some(_)) => {
-                budget.was_refused = true;
-                return wrong!(AFullQueueSaysNothing);
+                budget.was_refused = Some(if is_full {
+                    NotSent::TooManyWait
+                } else {
+                    NotSent::NoMemory
+                });
+                return false;
             }
         };
         let (waits, senders, rows) = match thread {
@@ -1173,8 +1214,7 @@ impl<S: Sys> Signals<S> {
                 if let Comes::Its(sender) = from {
                     *room = sender.into()
                 }
-                rows.adds(signal, room);
-                self.in_rows = self.in_rows.saturating_add(1)
+                rows.adds(signal, room)
             }
             None => {
                 let from = match from {
@@ -1990,22 +2030,18 @@ impl<S: Sys> OfProcess<S> {
         self.finishes_alone(at, walk, goes_on_at_once);
         self.gives_back(at)
     }
-    /// Those that wait no more go, and as many may wait again. Whoever has made some go does this in the same call, once no lock is held.
+    /// The memory of those that wait no more goes back. Nobody has to do this: they don't count any more, and the next ones have their places.
+    /// But then they stay until the process ends.
     ///
     /// They are given back in one go. If they ever hold somebody up, this is the place to pause.
     fn gives_back<H: Level>(&self, at: &mut At<'_, H>) {
-        let mut gone = self.all.with(at, |all, _| mem::take(&mut all.gone));
-        let mut so_many = 0u64;
-        while let Some(one) = gone.takes() {
-            drop(one);
-            so_many = so_many.saturating_add(1)
-        }
-        if so_many > 0 && !wrong!(APlaceNeverComesBack) {
-            self.all.with(at, |all, _| {
-                let left = all.in_rows.checked_sub(so_many);
-                all.in_rows = must(left, "no more go than have come")
-            })
-        }
+        let gone = self.all.with(at, |all, _| {
+            if !wrong!(APlaceNeverComesBack) {
+                all.in_rows = all.that_wait()
+            }
+            mem::take(&mut all.gone)
+        });
+        drop(gone)
     }
     /// The first hold of that.
     fn begins_to_leave<H: Level>(
@@ -2730,11 +2766,14 @@ impl<S: Sys> OfProcess<S> {
 /// The signal would stop the process.
 pub(crate) struct Unwritten;
 /// Why somebody hasn't got a signal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum NotSent {
     /// See [`Unwritten`].
     Unwritten,
     /// More than may wait: EAGAIN in rt_sigqueueinfo(2) and tkill(2).
     TooManyWait,
+    /// There is no memory for one more. Both calls have the same word for it.
+    NoMemory,
 }
 impl From<Unwritten> for NotSent {
     fn from(Unwritten: Unwritten) -> NotSent {

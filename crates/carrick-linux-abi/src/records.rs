@@ -1289,6 +1289,8 @@ impl SigCode {
 
 record! {
     /// Room for the `siginfo_t` of sigaction(2), which is 128 bytes long.
+    ///
+    /// Bare: `gap` and `rest` are 0, and nobody reads them as anything.
     pub struct SigInfo {
         what: SigWhat,
         gap: u32,
@@ -1432,6 +1434,8 @@ impl SigInfo {
     }
 }
 /// What a program says with a signal: the first 48 bytes of a [`SigInfo`]. Its number is what the call says, and not what stands there.
+///
+/// Bare: nobody reads `gap` as anything.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SaidInfo {
     what: SigWhat,
