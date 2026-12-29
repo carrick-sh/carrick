@@ -19,19 +19,28 @@ fn is(fd: u32) -> Answer {
 ///
 /// Every third time that the fake CPU goes on with a program, it comes back for nothing (`enter_user`), and then the kernel looks at its clock
 /// in a hold. So each call brings one such hold in two rounds, and they aren't the call's.
-fn in_each_round(host: &mut Host, slow: &mut Slow, job: u32, (program, calls): &Round) -> u64 {
+fn in_each_round(host: &mut Host, slow: &mut Slow, job: u32, round: &Round) -> u64 {
+    in_each_round_with(host, slow, job, round, Host::kernels_locks)
+}
+fn in_each_round_with(
+    host: &mut Host,
+    slow: &mut Slow,
+    job: u32,
+    (program, calls): &Round,
+    count: impl Fn(&Host) -> u64,
+) -> u64 {
     // They touch pages and make what the later ones find.
     const FIRST_FEW: usize = 2;
     launch_linux(host, job, [0; 3], program);
     slow.serve(host, |_, _| ());
     let mut two_rounds = || {
-        let before = host.kernels_locks();
+        let before = count(host);
         for _ in 0..2 {
             only_one_is_at(host, FIRST);
             host.let_one_pass(FIRST);
             slow.serve(host, |_, _| ());
         }
-        host.kernels_locks() - before
+        count(host) - before
     };
     let rounds = [(); 4 * FIRST_FEW].map(|()| two_rounds());
     let later = &rounds[FIRST_FEW..];
@@ -165,6 +174,34 @@ fn a_hard_limit_never_goes_up_again() {
             Some(&(1, EXITED)),
             "a hard limit has gone up again"
         );
+        stop(host)
+    })
+}
+/// Reading or setting a limit takes exactly one spinlock hold (`Host::locks`), never two. A split behind the stop would take two.
+#[test]
+fn a_limit_is_read_or_set_in_one_hold() {
+    let each = [
+        ("getrlimit", limit(NOFILE, 0, GIVES), 1),
+        ("setrlimit", limit(NOFILE, TAKES, 0), 1),
+    ];
+    let programs = each.map(|(_, call, _)| {
+        let mut all = Family::new();
+        let begins = all.here();
+        all.puts(&[100, 100]);
+        let round = all.here();
+        all.comes_to(FIRST);
+        all.does(call);
+        all.is_told(GETPID, 1);
+        all.back(round, 2);
+        (program(&all.0, begins.0), 2)
+    });
+    alone("holds::a_limit_is_read_or_set_in_one_hold", || {
+        let (mut host, mut slow) = (linux_then(1), Slow::new(PAGE));
+        host.hold(FIRST);
+        for ((what, _, want), (job, program)) in each.iter().zip((1..).zip(&programs)) {
+            let took = in_each_round_with(&mut host, &mut slow, job, program, Host::locks);
+            assert_eq!(took, *want, "how many spinlocks `{what}` takes");
+        }
         stop(host)
     })
 }
