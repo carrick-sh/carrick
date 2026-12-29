@@ -58,6 +58,25 @@ pub enum WakeKind {
     Nudge = 1,
 }
 
+/// What had come for a CPU when its sleep ended. The CPU's next [`Event::Switch`] or [`Event::Idle`] has it as the second number (`and` / `b`), so
+/// every sleep's end is noted once, and takes no room of its own. If several things had come, it has them all. It's 0 if the CPU hasn't
+/// slept since the last such note.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct EndOfSleep(pub u32);
+impl EndOfSleep {
+    /// The CPU's own alarm. It may be an old one, which nobody waits for any more.
+    pub const ALARM: EndOfSleep = EndOfSleep(1);
+    /// Another CPU had something for it.
+    pub const WAKE: EndOfSleep = EndOfSleep(2);
+    /// The host had answered something.
+    pub const HOST: EndOfSleep = EndOfSleep(4);
+    /// It had to set an earlier alarm.
+    pub const EARLIER: EndOfSleep = EndOfSleep(8);
+    pub fn has(self, EndOfSleep(what): EndOfSleep) -> bool {
+        self.0 & what != 0
+    }
+}
+
 /// What each CPU counts, for tests that want exact numbers. One that says "back" or "ended" pairs
 /// with the one before it, and the difference over all CPUs is what is out.
 #[repr(usize)]
@@ -117,6 +136,16 @@ pub enum Count {
     /// A program's CPU refused something that the page's entry allows by the time the kernel looks. It went by an old entry, or another
     /// CPU has repaired the page meanwhile. It's in `Fault` too.
     StaleRefusal,
+    /// No program has a space any more, and it's still there, because a CPU that one of its threads has left hasn't let go of it yet.
+    /// That CPU may have stopped, if the host gives its own to somebody else. The memory comes back once it goes on. Until then a page
+    /// that a parent and its child had both still counts for two, and whoever writes to it gets a copy that nobody needs (#5457).
+    ///
+    /// It counts also if the CPU lets go before anybody writes. So this says how often there may have been such copies, and not that there
+    /// were any.
+    ///
+    /// Nobody takes the memory apart before that. The CPU may still use the page tables, so whoever ends would have to wait until it
+    /// has flushed, and that's a wait for a CPU that the host has stopped.
+    SpaceStays,
     /// A CPU wrote a page that shows programs the time, just before it went on with a program that has it.
     ClockPageWritten,
 }
@@ -174,7 +203,7 @@ pub struct TraceRing {
     /// How often this CPU did each [`Count`].
     pub counts: [AtomicU64; Count::ALL],
     /// For more of them, so that the entries stay where they are.
-    _room: [AtomicU64; 31 - Count::ALL],
+    _room: [AtomicU64; 47 - Count::ALL],
     pub entries: [Entry; 2048],
 }
 
@@ -235,10 +264,10 @@ const _: () = {
     laid_out(offset_of!(Entry, time) == 0 && offset_of!(Entry, event) == 8);
     laid_out(offset_of!(Entry, thread) == 12);
     laid_out(offset_of!(Entry, a) == 16 && offset_of!(Entry, b) == 24);
-    laid_out(Count::ALL == 31);
-    laid_out(size_of::<TraceRing>() == 256 + 2048 * 32);
+    laid_out(Count::ALL == 32);
+    laid_out(size_of::<TraceRing>() == 384 + 2048 * 32);
     laid_out(offset_of!(TraceRing, next) == 0 && offset_of!(TraceRing, counts) == 8);
-    laid_out(offset_of!(TraceRing, entries) == 256);
+    laid_out(offset_of!(TraceRing, entries) == 384);
     laid_out(size_of::<CrashRecord>() == 512);
     laid_out(offset_of!(CrashRecord, text_len) == 0 && offset_of!(CrashRecord, thread) == 8);
     laid_out(offset_of!(CrashRecord, site) == 16 && offset_of!(CrashRecord, text) == 56);

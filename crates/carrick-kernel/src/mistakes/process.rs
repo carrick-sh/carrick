@@ -64,6 +64,12 @@ carrick_wire::mistakes! {
     AnExecCantBeKilled => [
         "carrick-kernel model::execs::ships::a_kill" says "a process was ended, and its thread hasn't heard of it",
         "carrick-ladder a_kill_beside_a_commit" says "the program of a killed exec runs"];
+    /// A space outlives its last program because a CPU still has it, and nobody can tell. So an exact count of copies is wrong now and then.
+    NobodyCountsASpaceThatStays => ["carrick-ladder a_space_stays_until_its_cpu_goes_on" says "spaces that have stayed"];
+    /// The same, but only if the last program has become another one.
+    AnExecCountsNoSpaceThatStays => ["carrick-ladder an_old_space_stays_until_its_cpu_goes_on" says "spaces that have stayed"];
+    /// Each program's end counts as if its space had stayed. So any copy too many would be excused.
+    EachSpaceStays => ["carrick-ladder a_space_stays_until_its_cpu_goes_on" says "spaces that have stayed"];
     /// A program is another one now, and the old one's memory stays.
     AnOldSpaceIsKept => [
         "carrick-kernel model::execs::ships::a_kill_at_any_time" says "what is out",

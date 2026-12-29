@@ -18,8 +18,8 @@ use carrick_sync::{
     MaySleep, MembersL, OnCpu, Platform, RawLock, Spin, SpinLock, Timers, Top, is_apart,
 };
 use carrick_wire::{
-    Count, CrashRecord, Doing, Errand, Event, Noted, Out, Stumble, WakeKind, check, must, stop,
-    stumbling, wrong,
+    Count, CrashRecord, Doing, EndOfSleep, Errand, Event, Noted, Out, Stumble, WakeKind, check,
+    must, stop, stumbling, wrong,
 };
 use core::{
     cell::{Cell, UnsafeCell},
@@ -112,6 +112,8 @@ pub struct ThisCpu<S: Sys> {
     ///
     /// Bare until #4616: a thread's number, for the trace.
     pub(crate) thread: Cell<u64>,
+    /// What ended this CPU's last sleep, until a note says so.
+    slept: Cell<EndOfSleep>,
     /// An interrupt, an answer of the host or a time has come here since this CPU last looked for a thread, and may
     /// have made one ready. Or somebody here has put a [prompt](Thread::is_prompt) thread first in the queue, and no
     /// other CPU was about to take it. This CPU looks before it goes on with a program, however long the thread that
@@ -141,6 +143,15 @@ impl<S: Sys> ThisCpu<S> {
     pub(crate) fn id(&self) -> CpuId {
         S::A::cpu().id
     }
+    /// What ended its last sleep, if no note has said so yet.
+    ///
+    /// Bare: as a note has it.
+    fn slept(&self) -> u64 {
+        if wrong!(ACauseIsSaidTwice) {
+            return self.slept.get().0.into();
+        }
+        self.slept.take().0.into()
+    }
     /// From now on this CPU has a record, and can allocate.
     ///
     /// # Safety
@@ -166,6 +177,7 @@ impl<S: Sys> ThisCpu<S> {
             space: Cell::new(None),
             ground,
             thread: Cell::new(0),
+            slept: Cell::default(),
             came: Cell::new(false),
             calls: Cell::new(false),
             woke: Cell::new(Woke::Nobody),
@@ -2963,8 +2975,13 @@ impl<A: Arch> Desk<A> {
                 }
                 Rest::Halt => A::halt(HaltCode::DONE),
             }
-            trace::<Real<A>>(A::now(), Event::Idle, 0, 0);
+            trace::<Real<A>>(A::now(), Event::Idle, 0, self.cpu.slept());
             A::idle();
+            if !wrong!(ASleepEndsWithoutItsCause) {
+                // It stays there for `catch_up`. This only reads it.
+                let came = A::cpu().pending.load(Relaxed);
+                self.cpu.slept.set(EndOfSleep(came))
+            }
             self.wake_up(at);
         }
     }
@@ -3056,7 +3073,12 @@ impl<A: Arch> Desk<A> {
             // wait for it.
             self.cpu.leave_space();
         }
-        trace::<Real<A>>(this.worked.since(), Event::Switch, thread.id().0, 0);
+        trace::<Real<A>>(
+            this.worked.since(),
+            Event::Switch,
+            thread.id().0,
+            self.cpu.slept(),
+        );
         // SAFETY: whoever ran it last has saved it, or `start` has. This stack waits for the thread to leave.
         unsafe { A::switch(self.own.as_ptr(), this.saved.get()) }
         self.seat.set(None);

@@ -7,12 +7,12 @@ use crate::{
     worked::Account,
 };
 use carrick_arch::Pages;
-use carrick_mem::{Map, Pooled, Ref, Space, Sys, Vacant};
+use carrick_mem::{Map, Note, Pooled, Ref, Space, StillHas, Sys, Vacant};
 use carrick_sync::{
     At, ContainerL, Current, Drain, Ended, Gate, Killed, Level, Locked, MembersL, ObjectL, Spin,
     State, Top, Until,
 };
-use carrick_wire::{End, How, Noted, StartError, check, must, stop, wrong};
+use carrick_wire::{Count, End, How, Noted, StartError, check, must, stop, wrong};
 
 #[cfg(carrick_planted)]
 use carrick_sync::Prompt;
@@ -159,7 +159,7 @@ impl<S: Sys> Process<S> {
             wrong!(ABorrowerCountsTooEarly),
         ];
         if isnt_counted.contains(&true) && space.others_have_it(at) {
-            space.lets_go(at, None)
+            let _nobody_has_it = space.lets_go(at, None);
         }
         self.members.with(at, |members, _| {
             check(
@@ -370,7 +370,7 @@ impl<S: Sys> Process<S> {
             });
             if let Some(space) = space {
                 let note = Some(&thread.note).filter(|_| !wrong!(TheSpaceGetsNoNote));
-                space.lets_go(&mut at, note);
+                goes(space, &mut at, note);
                 if wrong!(TheNoteGoesWithTheSpace) {
                     thread.note.goes()
                 }
@@ -938,6 +938,30 @@ impl Drop for Sole {
     }
 }
 
+/// A program lets go of its space, and of its count on it: [`Space::lets_go`].
+fn goes<S: Sys, H: Level>(space: Ref<Space<S>>, at: &mut At<'_, H>, note: Option<&Note<S>>) {
+    let still = space.lets_go(at, note);
+    one_less(space, still)
+}
+/// If no program has the space any more, that is mostly the last count on it. If not, a CPU has one more: [`Count::SpaceStays`].
+///
+/// That is for another CPU, which a thread of the program has left. This one let go before, and may not count what is its own fault. So a
+/// kernel for tests stops here if it hasn't.
+fn one_less<S: Sys>(space: Ref<Space<S>>, still: StillHas) {
+    // A test has to notice these by something else: what is back, and what a program runs in.
+    let later = [wrong!(CpuKeepsADeadSpace), wrong!(OldSpaceStaysActive)];
+    if cfg!(debug_assertions) && still == StillHas::Nobody && !later.contains(&true) {
+        check(
+            !space.is_active(),
+            "LEAVE: the last program has let go of its space, and this CPU hasn't",
+        )
+    }
+    let stays = !Ref::was_last(space) || wrong!(EachSpaceStays);
+    if still == StillHas::Nobody && stays && !wrong!(NobodyCountsASpaceThatStays) {
+        S::count(Count::SpaceStays)
+    }
+}
+
 /// What `exec` or an exit has let go of. The parent may be waiting for that.
 #[must_use = "a dropped `OldSpace` stops a test build: call `release` or `leaves`"]
 pub struct OldSpace<S: Sys> {
@@ -957,16 +981,20 @@ impl<S: Sys> OldSpace<S> {
     /// The space goes now, and whoever has made this process still waits until the [`Loan`] is released.
     pub fn leaves<H: Level>(mut self, at: &mut At<'_, H>) -> Option<Loan<S>> {
         let space = self.space.take();
+        let mut still = StillHas::AProgram;
         if let Some(space) = &space
             && !wrong!(AnOldSpaceStaysCounted)
         {
             // Whoever becomes another program hasn't been refused anything that it can't live without.
-            space.lets_go(at, None)
+            still = space.lets_go(at, None)
         }
         if wrong!(AnOldSpaceIsKept) {
             let _for_ever = ManuallyDrop::new(space);
-        } else {
-            drop(space)
+        } else if let Some(space) = space {
+            if wrong!(AnExecCountsNoSpaceThatStays) {
+                still = StillHas::AProgram
+            }
+            one_less(space, still)
         }
         self.loan.take().filter(|_| !wrong!(AnExecKeepsTheLoan))
     }

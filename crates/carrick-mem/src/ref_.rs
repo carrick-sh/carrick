@@ -154,18 +154,34 @@ impl<T: ?Sized> Deref for Ref<T> {
         &self.inner().value
     }
 }
-impl<T: ?Sized> Drop for Ref<T> {
-    fn drop(&mut self) {
-        let inner = self.inner();
+impl<T: ?Sized> Ref<T> {
+    /// Drops it, and says whether that was the last one. No method, so that it hides none of `T`'s.
+    pub fn was_last(this: Self) -> bool {
+        let mut this = ManuallyDrop::new(this);
+        // SAFETY: nobody uses `this` any more, or drops it.
+        unsafe { Self::one_less(&mut this) }
+    }
+    /// # Safety
+    /// Nobody uses this `Ref` afterwards, or drops it.
+    unsafe fn one_less(this: &mut Self) -> bool {
+        let inner = this.inner();
         // Whoever ends it sees all that the others did with it before they let go.
         let order = order!(Release, ARefGoesInSilence);
-        if inner.count.fetch_sub(1, order) == 1 {
+        let was_last = inner.count.fetch_sub(1, order) == 1;
+        if was_last {
             if !wrong!(TheLastRefLooksAtNothing) {
                 fence(Acquire);
             }
             // SAFETY: the errand is the first field, and that was the last count.
-            unsafe { (inner.pool.bury)(self.0.cast()) }
+            unsafe { (inner.pool.bury)(this.0.cast()) }
         }
+        was_last
+    }
+}
+impl<T: ?Sized> Drop for Ref<T> {
+    fn drop(&mut self) {
+        // SAFETY: it's being dropped.
+        let _was_last = unsafe { Self::one_less(self) };
     }
 }
 // SAFETY: the object lives at one address until the last clone has gone.

@@ -4,8 +4,9 @@ extern crate std;
 use super::*;
 use crate::{
     calls::{DATA, F_SETFL, Texts, boot_on, call, file, forks, no, program, runs_in},
+    node::Mounts,
     paths::{
-        Place,
+        Location,
         tests::{By, Is, Tree, in_the_kernel, root_of},
         walk,
     },
@@ -128,20 +129,27 @@ fn open_says_what_linux_said() {
         ("circle", Is::Link("circle")),
     ];
     let tree: Tree = tree.map(|(path, is)| (path.to_string(), is)).into();
-    fn one<C: Cpu>(by: &mut By<'_, '_, '_>, from: &Place<Fake>, path: &str, raw: u32) -> char {
+    fn one<C: Cpu>(
+        by: &mut By<'_, '_, '_>,
+        mounts: &Mounts<Fake>,
+        from: &Location<Fake>,
+        path: &str,
+        raw: u32,
+    ) -> char {
         let flags = OpenFlags::<C>::from_any_arg(raw.into());
         let Some(how) = How::of(flags) else {
             return 'i';
         };
         let path = by.path(path);
-        letter(&match walk(by, from.clone(), &path, last(how)) {
+        letter(&match walk(by, mounts, from.clone(), &path, last(how)) {
             Ok(found) => opened(found, how, flags),
             Err(why) => Err(by.early(why)),
         })
     }
     in_the_kernel("open::tests::open_says_what_linux_said", |by| {
-        let root = root_of(&tree, |_| 0o700);
-        let from = Place {
+        let mounts = root_of(&tree, |_| 0o700);
+        let root = mounts.root();
+        let from = Location {
             folder: root.clone(),
             root,
         };
@@ -154,8 +162,8 @@ fn open_says_what_linux_said() {
                 its.fold(access, |all, bit| all | flags[bit as usize])
             };
             for (path, should) in PATHS.iter().zip(should.chars()) {
-                let x86 = one::<X86_64>(by, &from, path, raw(flags::<X86_64>()));
-                let arm = one::<Aarch64>(by, &from, path, raw(flags::<Aarch64>()));
+                let x86 = one::<X86_64>(by, &mounts, &from, path, raw(flags::<X86_64>()));
+                let arm = one::<Aarch64>(by, &mounts, &from, path, raw(flags::<Aarch64>()));
                 let what = std::format!("{path}, set {set:#010b}, access {access}");
                 assert_eq!((x86, arm), (should, should), "{what}");
             }
