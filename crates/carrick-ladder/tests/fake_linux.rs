@@ -1,5 +1,5 @@
 //! Linux programs on the fake CPU, where a test says who comes first, and when the memory runs out.
-use carrick_arch::{Arch, CpuId, Pages, Ticks, UserVa};
+use carrick_arch::{Arch, CpuId, KernelStack, Pages, Ticks, UserVa};
 use carrick_elf::SegmentFlags;
 use carrick_guest_linux::Linux;
 use carrick_kernel::{
@@ -22,7 +22,7 @@ use carrick_linux_abi::{
     Access, Answer, ByteCount, CloseOnExec, Errno, Fd, Features, FromAnyArg, LINUX, MoreRights,
     NewCode, OpenFlag, OpenFlags, Pid, Resource, Seconds, Signal, Umask, X86_64,
 };
-use carrick_mem::{Bytes, Pool, Pooled, Ref, Sys, as_dyn};
+use carrick_mem::{Bytes, Pool, Pooled, Ref, Sys, Walk, as_dyn};
 use carrick_sync::{Alerts, At, Drain, Top};
 use carrick_wire::{
     Count, Cursor, End, HostError, How, News, PersonalityName, Request, StartError, WallTime,
@@ -58,6 +58,8 @@ mod sleeping;
 mod tgkills;
 #[path = "fake_linux/threads.rs"]
 mod threads;
+#[path = "fake_linux/uses.rs"]
+mod uses;
 #[path = "fake_linux/vfork.rs"]
 mod vfork;
 

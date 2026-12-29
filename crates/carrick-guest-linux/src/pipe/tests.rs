@@ -156,7 +156,7 @@ impl Program<'_, '_> {
             panic!("not a writing end")
         };
         let pages = |ring: &mut Ring<Fake>, _: &mut At<'_, SizeL>| {
-            (ring.len, ring.slots.iter().flatten().count())
+            (ring.len(), ring.slots.iter().flatten().count())
         };
         let pages = pipe.turn.with(self.at, self.me, Until::default(), pages);
         assert_eq!(pages.unwrap(), (0, 0), "pages in an empty pipe");

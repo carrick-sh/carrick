@@ -75,6 +75,8 @@ carrick_wire::mistakes! {
     BlockingReadNeverWaits => ["carrick-ladder fixed_seeds_match_linux" says "fixed seed mismatch"] only_on "x86_64";
     /// `poll` hides readable bytes once the last writer has closed (reports only POLLHUP).
     PollHidesBytesAfterHangUp => ["carrick-ladder fixed_seeds_match_linux" says "fixed seed mismatch"] only_on "x86_64";
-    /// A pipe is full, and no container seems to use the memory.
-    APipesPagesArentCounted => ["carrick-guest-linux pipe::tests::its_pages_count_for_its_container" says "three full pages"];
+    /// A program makes a pipe, and what is in it counts for no container.
+    APipeCountsForNobody => ["carrick-ladder uses::a_pipe_counts_for_its_container" says "two pages are in a pipe"];
+    /// A pipe gets another size, and from then on what is in it counts for nobody.
+    ANewSizeCountsForNobody => ["carrick-ladder uses::a_pipe_counts_for_its_container" says "a larger pipe holds the same"];
 }

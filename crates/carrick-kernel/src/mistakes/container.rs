@@ -35,6 +35,4 @@ carrick_wire::mistakes! {
     /// The end of a container tells 16 processes in one hold, however many threads each has.
     AContainerCountsProcesses => ["carrick-ladder a_container_ends_in_small_holds"
         says "LEAVE: the end of a container tells too many threads in one hold"];
-    /// A container has many processes, and only the first ones say how much they use.
-    OnlyTheFirstAreAsked => ["carrick-ladder a_container_knows_how_much_it_uses" says "children that have touched nothing"];
 }

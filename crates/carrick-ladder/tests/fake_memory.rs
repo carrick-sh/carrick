@@ -2291,8 +2291,8 @@ fn a_long_fork_goes_in_pieces() {
     alone("a_long_fork_goes_in_pieces", || {
         once(64 << 20, |cx| {
             // How many mappings, how many 2 MiB with a page, whether somebody has written since the last fork, and how many pieces
-            // that is: a step for each mapping and list and the end of a stage, and nine for each block that is written again.
-            // A test build looks at every block once more, which is nine again.
+            // that is: a step for each mapping and list and the end of a stage, and 17 for each block that is written again:
+            // eight to count its pages, and nine to take away the rights. A test build looks at every block once more, which is nine again.
             for (mappings, blocks, again) in [
                 (1, 1, false),
                 (1, 2, true),
@@ -2318,7 +2318,7 @@ fn a_long_fork_goes_in_pieces() {
                     cx.drain();
                     steps += blocks
                 } else {
-                    steps += 9 * blocks
+                    steps += (8 + 9) * blocks
                 }
                 if cfg!(debug_assertions) {
                     steps += 9 * blocks + 1

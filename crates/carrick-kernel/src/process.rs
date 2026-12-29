@@ -7,12 +7,12 @@ use crate::{
     worked::Account,
 };
 use carrick_arch::{KernelStack, Pages};
-use carrick_mem::{Map, Pooled, Ref, Space, Sys, Tally, Vacant};
+use carrick_mem::{Held, Map, Pooled, Ref, Space, Sys, Tally, Vacant};
 use carrick_sync::{
     At, ContainerL, Current, Drain, Ended, Gate, Killed, Level, Locked, MembersL, ObjectL, Spin,
     State, Top, Until,
 };
-use carrick_wire::{End, How, Noted, StartError, check, index, must, stop, wrong};
+use carrick_wire::{End, How, Noted, StartError, check, must, stop, wrong};
 
 #[cfg(carrick_planted)]
 use carrick_sync::Prompt;
@@ -105,7 +105,7 @@ impl<S: Sys> Process<S> {
                 phase: Phase::Open,
                 load,
                 all: Map::new(),
-                here: 0,
+                stacks: Held::nothing(container.tally().clone()),
                 stay: 0,
                 own: None,
                 told: ThreadId::NONE,
@@ -302,19 +302,6 @@ impl<S: Sys> Process<S> {
     /// The most pages that it had at one time, in the memory that it has now or in one before that. It may have ended.
     pub fn most_pages<H: Level>(&self, at: &mut At<'_, H>) -> Pages {
         self.space.with(at, |now, _| now.most())
-    }
-    /// What it has of the machine's memory, for its container's sum: its share of its space, and its threads' stacks.
-    pub(crate) fn uses(&self, at: &mut At<'_, ContainerL>) -> Pages {
-        // Not under the object's lock: how many programs have it is known under the kernel's.
-        let space = self.space.with(at, |now, _| now.space.clone());
-        let Pages(memory) = space.map_or(Pages(0), |space| space.share(at));
-        let threads = self.members.with(at, |members, _| members.here);
-        let stacks = if wrong!(StacksArentCounted) {
-            0
-        } else {
-            index(threads.into()).saturating_mul(KernelStack::PAGES)
-        };
-        Pages(memory.saturating_add(stacks))
     }
     /// Under a mistake. The next thread of this process gets the loan of `thread`, which is about to retire.
     #[cfg(carrick_planted)]
@@ -559,7 +546,7 @@ impl<S: Sys> Kernel<S> {
             let tally = Tally::new(at)?;
             Ref::new(at, self.containers, Container::new(tally))?
         };
-        let space = Space::new(at)?;
+        let space = Space::new_for(at, container.tally())?;
         let places = Places::new(at)?;
         // Not before the container is there: `end_all`.
         let id = self.id_for_a_launch(at).ok_or(StartError::Killed)?;
@@ -647,10 +634,8 @@ pub(crate) struct Members<S: Sys> {
     load: Option<Result<(), StartError>>,
     /// All that have come and not gone. Each has a count on the process too, so it takes itself out at the end.
     all: Map<ThreadId, Ref<Thread<S>>, S>,
-    /// How many those are. Each has a stack.
-    ///
-    /// Bare: a count of threads.
-    here: u32,
+    /// The stacks of all those.
+    stacks: Held<S>,
     /// So many of them haven't said yet that they go.
     ///
     /// Bare: a count of threads.
@@ -686,7 +671,7 @@ impl<S: Sys> Members<S> {
     }
     fn add(&mut self, place: Vacant<ThreadId, Ref<Thread<S>>, S>, thread: &Ref<Thread<S>>) {
         self.stay += 1;
-        self.here += 1;
+        self.stacks.more(Pages(KernelStack::PAGES));
         let twice = self.all.insert(place, thread.id(), thread.clone());
         check(twice.is_none(), "two threads have the same number")
     }
@@ -788,7 +773,9 @@ impl<S: Sys> Members<S> {
             self.all.remove(&me),
             "LEAVE: a thread leaves a process that it isn't in",
         );
-        self.here -= 1;
+        if !wrong!(AStackCountsForEver) {
+            self.stacks.fewer(Pages(KernelStack::PAGES))
+        }
         if !wrong!(WhoLeavesTellsNobody) {
             self.tells_more(at);
         }

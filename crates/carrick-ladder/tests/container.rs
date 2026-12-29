@@ -11,7 +11,8 @@ use carrick_ladder::{
     toy::load_code,
 };
 use carrick_mem::{
-    Bytes, Goes, Held, Mapped, Mark, NewMapping, NoMemory, Pool, Pooled, Ref, Sys, as_dyn,
+    Allowed, Bytes, Goes, Held, Mapped, Mark, NewMapping, NoMemory, Pool, Pooled, Ref, Space, Sys,
+    Tally, Walk, as_dyn,
 };
 use carrick_sync::{
     Alerts, At, Drain, FamilyL, Gate, Killed, Law, Level, Locked, ObjectL, State, Top, Until,
@@ -57,6 +58,11 @@ impl<S: Sys> Law for Crowd<S> {
     fn settle<L: Level>(&mut self, _: &mut At<'_, L>) {}
 }
 struct Never;
+/// What the container of whoever asks uses.
+fn uses_now<S: Sys>(cx: &mut Cx<'_, S>) -> Pages {
+    let tally = cx.process().container().tally().clone();
+    Walk::over_all(&mut cx.at.lend()).found(&tally)
+}
 impl State for Never {
     type Shared = ();
     type Want = ();
@@ -78,6 +84,8 @@ enum Does {
     Sleeps,
     /// The first one, and it looks how much its container uses.
     Counts,
+    /// The first one too. It compares that with the frames that are really out.
+    Compares,
     Ends(Kill),
 }
 /// The two that end it, by the only byte that they are launched with, and where each stops before that. Both stop at [`WAIT`] first.
@@ -167,7 +175,7 @@ impl<S: Sys> Crowded<S> {
     /// Nobody else runs before it has ended: it has the only CPU, and never sleeps.
     fn counts(&'static self, cx: &mut Cx<'_, S>) {
         const STACK: usize = 4;
-        let uses = |cx: &mut Cx<'_, S>| cx.process().container().clone().uses(&mut cx.at);
+        let uses = uses_now::<S>;
         let mut want = STACK + 1;
         assert_eq!(uses(cx), Pages(want), "a stack and the first table");
 
@@ -195,7 +203,8 @@ impl<S: Sys> Crowded<S> {
             let done = (cx.space).resolve(&mut cx.at, &cx.me, page, Access::Write);
             done.expect("it may be written");
         }
-        want += 10 + 3;
+        // With a list, three more page tables, and the pages.
+        want += 10 + 1 + 3;
         assert_eq!(uses(cx), Pages(want), "ten pages and the tables for them");
 
         let sleeps = |cx: &mut Cx<'_, S>| {
@@ -221,28 +230,130 @@ impl<S: Sys> Crowded<S> {
         want += STACK;
         assert_eq!(uses(cx), Pages(want), "a child in its parent's memory");
 
-        // More than are asked in one hold.
-        for _ in 0..70 {
+        for _ in 0..10 {
             self.has_a_child(cx, Does::Sleeps, None)
                 .expect("there is memory");
-            want += STACK + 1
+            // A stack, the first table, and the list with the ten pages. Both have them until one lets go of them.
+            want += STACK + 1 + 1 + 10
         }
-        assert_eq!(uses(cx), Pages(want), "children that have touched nothing");
+        assert_eq!(
+            uses(cx),
+            Pages(want),
+            "children that have what their parent has"
+        );
+
+        let others = Tally::<S>::new(&mut cx.at).expect("there is memory");
+        let another = Space::new_for(&mut cx.at, &others).expect("there is memory");
+        assert_eq!(uses(cx), Pages(want), "another container has a memory");
+        let ours = cx.process().container().tally().clone();
+        let walk = Walk::over_all(&mut cx.at.lend());
+        let both = [&ours, &others].map(|tally| walk.found(tally));
+        assert_eq!(both, [Pages(want), Pages(1)], "one walk finds both");
+        let mut held = Held::nothing(ours.clone());
+        held.more(Pages(1));
+        assert_eq!(walk.found(&ours), Pages(want), "it says the same as before");
+        drop((held, walk));
+        drop((another, others, ours));
 
         let mut held = Held::nothing(cx.process().container().tally().clone());
-        held.one_more();
-        held.one_more();
+        held.more(Pages(2));
         assert_eq!(uses(cx), Pages(want + 2), "what somebody holds for it");
-        held.one_less();
+        held.fewer(Pages(1));
         assert_eq!(uses(cx), Pages(want + 1), "one of the two is left");
         drop(held);
         assert_eq!(uses(cx), Pages(want), "nobody holds anything any more");
 
         let gone = (cx.space).change(&mut cx.at, &cx.me, |all, at| all.unmap(at, &cx.me, pages));
         gone.expect("it's mapped");
-        // One table is left. Two programs have it, and each has half of it, rounded up. So the sum is one frame too high.
-        want = want - 10 - 4 + 2;
+        // Its ten pages, their list and three tables. The children have theirs still.
+        want -= 10 + 1 + 3;
         assert_eq!(uses(cx), Pages(want), "the pages and their tables are gone")
+    }
+    /// Many pages come and go in all the ways that leave them without an entry, and each time as many frames come and go. Nobody else runs
+    /// before it has ended.
+    fn compares(&'static self, cx: &mut Cx<'_, S>) {
+        const MANY: usize = 1000;
+        /// What the kernel's heap may take or give back beside them.
+        const SMALL: isize = 4;
+        let looks = |cx: &mut Cx<'_, S>| {
+            drain_here::<S>(&mut cx.at.lend());
+            let frames = &S::memory().frames;
+            let Pages(out) = Pages(frames.all().0 - frames.free(&mut cx.at.lend()).0);
+            let Pages(uses) = uses_now(cx);
+            [uses, out].map(usize::cast_signed)
+        };
+        let begins = looks(cx);
+        let agree = |cx: &mut Cx<'_, S>, twice: usize, what: &str| {
+            let now = looks(cx);
+            let [uses, out] = [0, 1].map(|n| now[n] - begins[n]);
+            let differ = uses - out - twice.cast_signed();
+            assert!(
+                differ.abs() <= SMALL,
+                "{what}: it uses {uses} more, {twice} of them count twice, and {out} are out"
+            );
+            out
+        };
+        let start = UserVa::new(2 * TWO_MIB).expect("a user address");
+        let pages = VaRange {
+            start,
+            pages: Pages(MANY),
+        };
+        let may = Rights {
+            write: true,
+            execute: false,
+        };
+        let new = NewMapping {
+            rights: Some(may),
+            mark: Mark(0),
+            what: Mapped::Private(None),
+        };
+        let mapped = (cx.space).change(&mut cx.at, &cx.me, |all, at| {
+            all.map(at, &cx.me, pages, new)
+        });
+        mapped.expect("there is room");
+        // From the last one down: a fork takes back what came along with another one and is still zeros.
+        for page in (0..MANY as u64).rev() {
+            let page = UserVa::new(start.get() + page * PAGE as u64).expect("a user address");
+            let done = (cx.space).resolve(&mut cx.at, &cx.me, page, Access::Write);
+            done.expect("it may be written");
+        }
+        let had = agree(cx, 0, "pages that it has touched");
+        assert!(had >= MANY.cast_signed(), "it has touched {MANY}: {had}");
+
+        for rights in [None, Some(may)] {
+            let changed = (cx.space).change(&mut cx.at, &cx.me, |all, at| {
+                let allows = Allowed {
+                    rights,
+                    mark: Mark(0),
+                };
+                all.protect(at, &cx.me, pages, |_| Some(allows))
+            });
+            changed.expect("it's mapped");
+            assert_eq!(
+                agree(cx, 0, "pages with other rights"),
+                had,
+                "its rights are {rights:?}"
+            )
+        }
+
+        self.has_a_child(cx, Does::Sleeps, None)
+            .expect("there is memory");
+        // And two lists.
+        let twice = MANY + 2;
+        agree(cx, twice, "a child has them too");
+        // Its parent may write to them again, and so gets one of its own.
+        (cx.space)
+            .resolve(&mut cx.at, &cx.me, start, Access::Write)
+            .expect("it may be written");
+        agree(cx, twice - 2, "one of them is another one now");
+        self.has_a_child(cx, Does::Sleeps, None)
+            .expect("there is memory");
+        agree(cx, 2 * twice - 2, "a second child");
+
+        let gone = (cx.space).change(&mut cx.at, &cx.me, |all, at| all.unmap(at, &cx.me, pages));
+        gone.expect("it's mapped");
+        let left = agree(cx, twice - 2, "only the children have them");
+        assert!(left >= had, "none of them has come back: {left}")
     }
     fn sleeps(&self, cx: &mut Cx<'_, S>) {
         let end = self.never.wait(&mut cx.at, &cx.me, (), Until::default());
@@ -261,7 +372,8 @@ impl<S: Sys> Personality<S> for Crowded<S> {
         let ender = what.payload.first();
         let ender = ender.map(|n| match ENDERS.get(usize::from(*n)) {
             Some((why, _)) => Does::Ends(*why),
-            None => Does::Counts,
+            None if usize::from(*n) == ENDERS.len() => Does::Counts,
+            None => Does::Compares,
         });
         let [_, output, _] = &what.stdio;
         let first = match output {
@@ -322,6 +434,13 @@ impl<S: Sys> ThreadRole<S> for Member<S> {
             Does::Sleeps => self.all.sleeps(cx),
             Does::Counts => {
                 self.all.counts(cx);
+                cx.end_process(End {
+                    how: How::Exited,
+                    code: 0,
+                })
+            }
+            Does::Compares => {
+                self.all.compares(cx);
                 cx.end_process(End {
                     how: How::Exited,
                     code: 0,
@@ -406,25 +525,36 @@ fn a_container_ends_for_one_reason() {
     })
 }
 
-/// What a container uses goes up and down with its pages, page tables, stacks and pipes. A memory that two programs share counts once.
+/// What a container uses goes up and down with its pages, their lists, page tables, stacks and pipes. A memory that two programs share
+/// counts once.
 #[test]
 fn a_container_knows_how_much_it_uses() {
     alone("a_container_knows_how_much_it_uses", || {
-        let mut host = boot_with(1, 64 << 20, |record, cpu| {
-            run::<FakeCpu>(record, cpu, |kinds, at| kinds.add(at, Crowded::new()))
-        });
-        host.stop_the_clock();
-        let mut slow = Slow::new(PAGE);
-        let neither_of_the_enders = ENDERS.len() as u8;
-        launch_as(&mut host, CROWDED, 1, [0; 3], &[neither_of_the_enders]);
-        slow.serve(&mut host, |_, _| ());
-        let end = End {
-            how: How::Exited,
-            code: 0,
-        };
-        assert_eq!(slow.news, [(1, News::Loaded), (1, News::Ended(end))]);
-        stop(host)
+        the_first_one_looks(ENDERS.len())
     })
+}
+/// A page counts for as long as somebody holds it: also without rights, and also if only a child has it still.
+#[test]
+fn a_page_counts_until_its_frame_comes_back() {
+    alone("a_page_counts_until_its_frame_comes_back", || {
+        the_first_one_looks(ENDERS.len() + 1)
+    })
+}
+/// The first process has the only CPU, and looks at what its container uses.
+fn the_first_one_looks(does: usize) {
+    let mut host = boot_with(1, 64 << 20, |record, cpu| {
+        run::<FakeCpu>(record, cpu, |kinds, at| kinds.add(at, Crowded::new()))
+    });
+    host.stop_the_clock();
+    let mut slow = Slow::new(PAGE);
+    launch_as(&mut host, CROWDED, 1, [0; 3], &[does as u8]);
+    slow.serve(&mut host, |_, _| ());
+    let end = End {
+        how: How::Exited,
+        code: 0,
+    };
+    assert_eq!(slow.news, [(1, News::Loaded), (1, News::Ended(end))]);
+    stop(host)
 }
 
 /// A child has the only output of its container, and leaves. Its parent sleeps, so the container goes on, and nothing else is

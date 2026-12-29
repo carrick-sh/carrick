@@ -30,7 +30,7 @@ use crate::{
     signal::{self, NotYet},
     write,
 };
-use carrick_arch::{Arch, PAGE};
+use carrick_arch::{Arch, PAGE, Pages};
 use carrick_kernel::{Cx, StreamEnd};
 use carrick_linux_abi::{
     Access, CloseOnExec, ControlNumber, Cpu, Errno, Fd, FdWord, OpenFlag, PipeFlags, PipeSize,
@@ -315,7 +315,7 @@ impl<S: Sys> Pipe<S> {
                 return end;
             }
             let there = |is| if is { There::Something } else { There::Nothing };
-            let (bytes, room) = (there(ring.len > 0), there(ring.has_room()));
+            let (bytes, room) = (there(ring.len() > 0), there(ring.has_room()));
             self.readers.seen.with(at, |seen, _| seen.there = bytes);
             self.writers.seen.with(at, |seen, _| seen.there = room);
             end
@@ -364,9 +364,7 @@ struct Ring<S: Sys> {
     slots: Array<Option<Page<S>>, S>,
     /// Bare: which of the slots has the first one.
     first: usize,
-    /// Bare: a count of pages.
-    len: usize,
-    /// The same, for the container whose program has made the pipe.
+    /// How many pages are in it. They count for the container whose program has made the pipe.
     held: Held<S>,
 }
 impl<S: Sys> Ring<S> {
@@ -380,19 +378,22 @@ impl<S: Sys> Ring<S> {
             size,
             slots,
             first: 0,
-            len: 0,
             held,
         })
     }
+    /// Bare: a count of pages.
+    fn len(&self) -> usize {
+        self.held.here().0
+    }
     fn has_room(&self) -> bool {
         if wrong!(ANewSizeTellsNobody) {
-            return self.len < PipeSize::FIRST.pages();
+            return self.len() < PipeSize::FIRST.pages();
         }
-        self.len < self.slots.len()
+        self.len() < self.slots.len()
     }
     /// All pages go into an empty ring of another size, which takes the place of this one. EBUSY if they don't fit.
     fn moves_into(&mut self, mut other: Ring<S>) -> Result<(), Errno> {
-        if self.len > other.slots.len() && !wrong!(ASmallPipeLosesPages) {
+        if self.len() > other.slots.len() && !wrong!(ASmallPipeLosesPages) {
             return Err(Errno::EBUSY);
         }
         while other.has_room()
@@ -414,17 +415,14 @@ impl<S: Sys> Ring<S> {
         must(self.slots.get_mut(n), "below the number of slots")
     }
     fn last(&mut self) -> Option<&mut Page<S>> {
-        let last = self.len.checked_sub(1)?;
+        let last = self.len().checked_sub(1)?;
         self.slot(last).as_mut()
     }
     fn push(&mut self, page: Page<S>) {
-        let end = self.len;
+        let end = self.len();
         let before = self.slot(end).replace(page);
         check(before.is_none(), "PIPE: more pages than a pipe has");
-        self.len = end.saturating_add(1);
-        if !wrong!(APipesPagesArentCounted) {
-            self.held.one_more()
-        }
+        self.held.more(Pages(1))
     }
     /// How many are in it, in all pages.
     ///
@@ -441,10 +439,7 @@ impl<S: Sys> Ring<S> {
     fn pop(&mut self) -> Option<Page<S>> {
         let page = self.slot(0).take()?;
         self.first = self.place(1);
-        self.len = self.len.saturating_sub(1);
-        if !wrong!(APipesPagesArentCounted) {
-            self.held.one_less()
-        }
+        self.held.fewer(Pages(1));
         Some(page)
     }
 
@@ -775,7 +770,14 @@ pub(crate) fn set_size<S: Sys>(
     if size > PipeSize::MOST {
         return Err(Errno::EPERM.into());
     }
-    let ring = Ring::new(&mut cx.at, size, Held::nothing(pipe.by.clone()))?;
+    let by = pipe.by.clone();
+    #[cfg(carrick_planted)]
+    let by = if wrong!(ANewSizeCountsForNobody) {
+        Tally::new(&mut cx.at)?
+    } else {
+        by
+    };
+    let ring = Ring::new(&mut cx.at, size, Held::nothing(by))?;
     let turn = pipe.turn(&mut cx.at, &cx.me, |now, _| {
         now.moves_into(ring)?;
         Ok(Turn::Ends(Rest::Nothing))
@@ -857,6 +859,12 @@ fn new_pipe<S: Sys>(
         |cx, fds| {
             let (reading, writing) = {
                 let by = cx.process().container().tally().clone();
+                #[cfg(carrick_planted)]
+                let by = if wrong!(APipeCountsForNobody) {
+                    Tally::new(&mut cx.at)?
+                } else {
+                    by
+                };
                 linux.pipes.open(&mut cx.at, &by)?
             };
             let mut end = |what, access| {

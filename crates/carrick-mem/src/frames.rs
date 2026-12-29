@@ -113,6 +113,8 @@ pub struct Memory<S: Sys> {
     pub(crate) tallies: Pool<Tally<S>>,
     /// How many [numbers](Nr) somebody has already.
     numbers: AtomicU64,
+    /// How many [`Walk`](crate::Walk)s there are now: one or none.
+    pub(crate) walks: AtomicU64,
     /// Where [`ImageBytes`](crate::ImageBytes) may be.
     pub(crate) images: Range<Gpa>,
     wanted: Wanted<S>,
@@ -144,6 +146,7 @@ impl<S: Sys> Memory<S> {
             objects: Pool::new::<S>(),
             tallies: Pool::new::<S>(),
             numbers: AtomicU64::new(0),
+            walks: AtomicU64::new(0),
             images,
             // SAFETY: the caller's.
             wanted: unsafe { Wanted::new(wanted) },
