@@ -5,8 +5,8 @@ use crate::{
     leave::{HostCpu, Stays, leave},
 };
 use carrick_machine::{
-    BackendFault, Cpu, CpuError, CpuId, EntryState, HaltCode, HostTicks, RegisterFile, Sealed,
-    Seat, Seated, Stop,
+    BackendFault, Cpu, CpuError, CpuId, EntryState, HaltCode, HostTicks, LooksAtCpus, RegisterFile,
+    Sealed, Seat, Seated, Stop,
 };
 use carrick_wire::{
     Cursor,
@@ -285,13 +285,13 @@ impl Cpu for KvmCpu {
                     kick.take_signal();
                     // A look and a kick may have become one signal. So the answer comes first, and leaves `wanted` alone.
                     if !wrong!(ALookWaitsForTheKick) {
-                        self.vm.lookout.answer(id, || self.sees());
+                        self.vm.answer(id, || self.sees());
                     }
                     if kick.wanted() {
                         return Stop::Kicked;
                     }
                     if wrong!(ALookWaitsForTheKick) {
-                        self.vm.lookout.answer(id, || self.sees());
+                        self.vm.answer(id, || self.sees());
                     }
                     // A look, another signal, or a debugger. It has had its turn.
                     continue;

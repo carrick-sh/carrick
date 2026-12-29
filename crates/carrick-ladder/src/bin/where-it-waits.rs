@@ -270,10 +270,8 @@ fn asks(
         if is_over.recv_timeout(next - now) != Err(RecvTimeoutError::Timeout) {
             break;
         }
-        if !inside.ask_cpus(&to) {
-            return Err("this host's CPUs can't say where they are, or they are gone".into());
-        }
+        inside.ask_cpus(&to).map_err(|why| why.to_string())?;
     }
-    inside.close();
+    inside.ask_no_more();
     Ok(left_out)
 }

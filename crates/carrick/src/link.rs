@@ -7,7 +7,7 @@
 //! Nothing that a slot says is believed. The host has its own list of the slots that are out, and of the
 //! streams and offers. What no correct kernel can send stops the machine (`DESIGN.md` 4.8).
 use crate::{
-    backend::{Vm, closes, looks},
+    backend::{self, Vm},
     jobs::{Board, Sent},
     lock,
 };
@@ -22,7 +22,7 @@ use carrick_wire::{
 };
 use std::{
     collections::TryReserveError,
-    hint, io,
+    fmt, hint, io,
     num::NonZeroU64,
     ops::Range,
     os::fd::AsRawFd,
@@ -38,6 +38,24 @@ use std::{
 pub(crate) struct Bad {
     pub why: String,
     pub reply: Option<ReplyTo>,
+}
+
+/// Why no CPU was asked where it is. Then nobody hears anything.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NotAsked {
+    /// This host's CPUs can't say it yet, however often somebody asks.
+    NotOnThisHost,
+    /// The machine is over, or its kernel isn't there yet.
+    NoMachine,
+}
+impl fmt::Display for NotAsked {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            NotAsked::NotOnThisHost => "this host's CPUs can't be asked where they are yet",
+            NotAsked::NoMachine => "the machine is over, so none of its CPUs can be asked",
+        })
+    }
 }
 
 /// What a machine's CPUs report to. It is its bell.
@@ -361,15 +379,18 @@ impl Inside {
     pub fn now(&self) -> Option<Ticks> {
         self.0.with_vm(|vm| vm.now())
     }
-    /// Asks each CPU where it is, and doesn't wait for an answer. `false` if this kind of machine can't say, or if it's gone.
-    pub fn ask_cpus(&self, to: &Arc<dyn Sees>) -> bool {
+    /// One round: asks every CPU where it is, and doesn't wait. `to` hears it from each of them, on that CPU's own thread.
+    ///
+    /// Only one may ask a machine at a time. A CPU has room for one question, so whoever comes second makes the first one's late, and
+    /// [`ask_no_more`](Inside::ask_no_more) ends everybody's.
+    pub fn ask_cpus(&self, to: &Arc<dyn Sees>) -> Result<(), NotAsked> {
         let cpus = (0..self.0.record.cpus).map(CpuId);
-        let asked = self.0.with_vm(|vm| looks(vm, cpus, to));
-        asked.unwrap_or(false)
+        let asked = self.0.with_vm(|vm| backend::ask(vm, cpus, to));
+        asked.unwrap_or(Err(NotAsked::NoMachine))
     }
-    /// Nobody asks any more. A CPU that hasn't answered is late, and `to` hears that.
-    pub fn close(&self) {
-        self.0.with_vm(closes);
+    /// Nobody asks any more. A CPU that hasn't answered yet was too late, and `to` hears that.
+    pub fn ask_no_more(&self) {
+        self.0.with_vm(backend::asks_no_more);
     }
 }
 impl Wire {

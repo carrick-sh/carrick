@@ -163,7 +163,7 @@ mod at_the_cpus {
         /// One question to each CPU, and all of the answers.
         fn at_cpus(&self) -> Looks {
             let to: Arc<dyn Sees> = self.looker.clone();
-            assert!(self.inside.ask_cpus(&to), "this machine can say it");
+            self.inside.ask_cpus(&to).expect("this machine can say it");
             let mut all = self.looker.taken();
             self.until(|| {
                 let mut more = self.looker.taken();

@@ -56,7 +56,7 @@ impl HvfCpu {
         let CpuId(cpu) = self.seat.id();
         let asked = self.vm.asked.get(cpu as usize);
         if asked.is_some_and(|asked| asked.load(SeqCst) && asked.swap(false, SeqCst)) {
-            self.vm.lookout.answer(CpuId(cpu), || self.sees())
+            self.vm.answer(CpuId(cpu), || self.sees())
         }
     }
     /// On its own thread, while it's out of the guest.
@@ -72,7 +72,9 @@ impl HvfCpu {
         for (which, register) in (0..).map(TableRegister).zip(NUMBERED) {
             registers.set(which, self.get(register)?);
         }
-        let stack = if flags & OWN_STACK == 0 || wrong!(ALookTakesTheProgramsStack) {
+        let stack = if wrong!(ALookTakesTheTrapsStack) {
+            SP_EL1
+        } else if flags & OWN_STACK == 0 || wrong!(ALookTakesTheProgramsStack) {
             SP_EL0
         } else {
             SP_EL1

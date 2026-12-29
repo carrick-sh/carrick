@@ -131,15 +131,21 @@ pub(crate) use here::{Vm, create};
 ))]
 mod look {
     use super::Vm;
+    use crate::link::NotAsked;
     use carrick_machine::{CpuId, LooksAtCpus, Sees};
     use std::sync::Arc;
 
-    /// Asks each of them where it is.
-    pub(crate) fn looks(vm: &Vm, cpus: impl Iterator<Item = CpuId>, to: &Arc<dyn Sees>) -> bool {
-        cpus.for_each(|cpu| vm.ask(cpu, to));
-        true
+    /// Asks these CPUs where they are, all in one round.
+    pub(crate) fn ask(
+        vm: &Vm,
+        cpus: impl Iterator<Item = CpuId>,
+        to: &Arc<dyn Sees>,
+    ) -> Result<(), NotAsked> {
+        vm.ask(cpus, to);
+        Ok(())
     }
-    pub(crate) fn closes(vm: &Vm) {
+    /// Whatever hasn't been answered yet was too late.
+    pub(crate) fn asks_no_more(vm: &Vm) {
         vm.lookout().close()
     }
 }
@@ -150,12 +156,17 @@ mod look {
 )))]
 mod look {
     use super::Vm;
+    use crate::link::NotAsked;
     use carrick_machine::{CpuId, Sees};
     use std::sync::Arc;
 
-    pub(crate) fn looks(_: &Vm, _: impl Iterator<Item = CpuId>, _: &Arc<dyn Sees>) -> bool {
-        false
+    pub(crate) fn ask(
+        _: &Vm,
+        _: impl Iterator<Item = CpuId>,
+        _: &Arc<dyn Sees>,
+    ) -> Result<(), NotAsked> {
+        Err(NotAsked::NotOnThisHost)
     }
-    pub(crate) fn closes(_: &Vm) {}
+    pub(crate) fn asks_no_more(_: &Vm) {}
 }
-pub(crate) use look::{closes, looks};
+pub(crate) use look::{ask, asks_no_more};

@@ -122,7 +122,9 @@ impl Looker {
 }
 impl Sees for Looker {
     fn saw(&self, look: CpuLook) {
-        let CpuLook { cpu, asked, saw } = look;
+        let CpuLook {
+            cpu, asked, saw, ..
+        } = look;
         let registers = match saw {
             Err(why) => {
                 let why = Why::Cpu(cpu, why);
