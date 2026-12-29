@@ -498,8 +498,8 @@ enum Owners {
 /// Only the table says whether a frame is free. What is written in a frame may be a program's.
 pub struct Frames<S: Sys> {
     free: Gate<FreeFrames<S>, HeapL, S>,
-    /// A bit for each CPU that has memory on its way back: [`Line`]. A CPU sets its own under whatever lock it has, and takes it back
-    /// under the lock of `free`.
+    /// A bit for each CPU that has memory on its way back, and no [`Pocket`]: [`Line`]. A CPU sets its own under whatever lock it has, and
+    /// takes it back under the lock of `free`.
     gives: S::U64,
     /// A bit for each CPU on which a marked shared list just dropped from 2 owners to 1, with no frame freed.
     /// Set outside `free`'s lock; cleared under it in [`gave_all`], which bumps `free.unused` so waiters look again.
@@ -588,6 +588,10 @@ struct FreeFrames<S: Sys> {
 /// 1. **What is on its way.** A frame has an owner, is free, or is on its way on a CPU whose bit in `gives` is set. The bit is there
 ///    before the frame leaves its owner ([`on_its_way`], [`gives_soon`]), and goes once that CPU's list is empty. A CPU neither
 ///    sleeps, nor changes to another thread, nor goes back to a program before that.
+///
+///    A CPU with a bit in `pockets` sets none in `gives`, and so the end of its list needs no lock. Whoever finds no frame waits for that
+///    bit too, and it goes only when the list is empty as well: [`Frames::empty_pocket`]. Two things still need a hold at the end of the
+///    list, whatever bits there are: a list of pages that has only one owner now (`alone`), and a [`Note`].
 /// 2. **Who gets what comes back.** Whoever finds no frame gets in line in the same hold of the lock. What comes back goes to the
 ///    line in the hold that brings it, in order. So a giver that wants a frame again finds none, and gets in line at the back.
 /// 3. **What decides.** Only the first in line can hear that there is no memory. As it becomes the first, it notes whose bits are
@@ -947,8 +951,11 @@ impl<S: Sys> Frames<S> {
     pub fn check_all_is_back(&self) {
         if cfg!(debug_assertions) {
             let gives = self.gives.load(Relaxed) & 1 << S::A::cpu().id.0;
+            // A CPU with a pocket has no bit there, so its list says it.
+            // SAFETY: looking doesn't sleep.
+            let is_over = unsafe { S::drain_list(|list| list.is_over()) };
             check(
-                gives == 0,
+                gives == 0 && (is_over || wrong!(OnlyTheBitSaysWhatIsOnItsWay)),
                 "PAGE: a CPU goes on, and memory is still on its way there",
             )
         }
@@ -1090,11 +1097,14 @@ impl<S: Sys> Frames<S> {
             self.gives_the_bit_back(at)
         }
         S::memory().heap.empties_pocket(at);
+        if wrong!(TheBitGoesBeforeTheList) {
+            self.gives_the_bit_back(at)
+        }
         if !wrong!(AnAnswerLeavesItsList) {
             S::drains(at)
         }
         // SAFETY: looking doesn't sleep.
-        let all_ran = unsafe { S::drain_list(|list| list.is_empty()) };
+        let all_ran = unsafe { S::drain_list(|list| list.is_over()) };
         check(
             all_ran,
             "PAGE: a CPU says that its pocket is empty, and something is on its list",
@@ -1112,6 +1122,16 @@ impl<S: Sys> Frames<S> {
                 needs_much_stack(8)
             }
         }
+    }
+    /// Whether somebody may wait to hear that this CPU's list is empty. Only this CPU ever sets any of these for itself.
+    fn has_to_say(&self) -> bool {
+        let id = S::A::cpu().id.0;
+        let has = |bits: &S::U64| bits.load(Relaxed) & 1 << id != 0;
+        let is_gone = |whose| self.is_gone.of(whose).load(Relaxed) == u64::from(id) + 1;
+        has(&self.gives)
+            || has(&self.alone) && !wrong!(APocketsCpuHidesAList)
+            || is_gone(Whose::AThreads)
+            || is_gone(Whose::ASpaces)
     }
     fn gives_the_bit_back(&self, at: &mut At<'_, Drain>) {
         let cpu = S::A::cpu().id;
@@ -2151,13 +2171,17 @@ pub(crate) unsafe fn on_its_way<S: Sys>(errand: NonNull<Errand>) {
 pub(crate) fn gives_soon<S: Sys>() {
     // SAFETY: nothing here sleeps.
     let first = unsafe { S::drain_list(|list| list.at_the_end(all_is_back::<S>)) };
-    if first {
+    let has_a_pocket = S::with_pocket(|its| its.is_marked) == Some(true);
+    if first && (!has_a_pocket || wrong!(APocketsCpuGivesToo)) {
         (S::memory().frames.gives).set_bits(1 << S::A::cpu().id.0, Relaxed);
     }
 }
-/// This CPU's list is empty.
+/// This CPU's list is empty. Whoever waits for a CPU with a pocket waits for its answer, and so there is mostly nothing to say here.
 fn all_is_back<S: Sys>(at: &mut At<'_, Drain>) {
-    S::memory().frames.free.with(at, |free, _| gave_all(free))
+    let frames = &S::memory().frames;
+    if frames.has_to_say() {
+        frames.free.with(at, |free, _| gave_all(free))
+    }
 }
 fn gave_all<S: Sys>(free: &mut FreeFrames<S>) {
     let frames = &S::memory().frames;
@@ -2170,8 +2194,12 @@ fn gave_all<S: Sys>(free: &mut FreeFrames<S>) {
         frames.alone.clear_bits(cpu, Relaxed);
         free.unused.0 += 1;
     }
+    let hides = wrong!(APocketsCpuHidesANote) && S::with_pocket(|its| its.is_marked) == Some(true);
     for whose in [Whose::AThreads, Whose::ASpaces] {
         let is_gone = frames.is_gone.of(whose);
+        if hides {
+            break;
+        }
         if is_gone.load(Relaxed) == u64::from(id) + 1 {
             is_gone.store(0, Relaxed);
             let less = free.line.ends.checked_sub(1);

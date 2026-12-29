@@ -96,6 +96,7 @@ mod lends;
 #[expect(dead_code, reason = "no scenario asks about a process")]
 mod linux_family;
 mod machine;
+mod marked;
 mod memory;
 mod names;
 mod open_files;
