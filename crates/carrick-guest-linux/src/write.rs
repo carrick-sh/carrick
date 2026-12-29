@@ -7,6 +7,7 @@ use crate::{
     args::list_of_pieces,
     arguments,
     descriptors::{OpenFile, What},
+    eventfd,
     linux::{Early, LinuxThread},
     pieces_of,
     signal::{self, Cut, NotYet, waits},
@@ -105,6 +106,9 @@ fn send_all<S: Sys>(
         // It takes everything and looks at nothing.
         What::Null(_) => return Ok(ByteCount::capped(len)),
         What::Output(to) => to,
+        What::Counter(counter) => {
+            return eventfd::write(cx, me, (file, counter), len, buffers);
+        }
         What::Writing(end) => {
             #[cfg(carrick_planted)]
             if wrong!(AByteTakesFourMore) {

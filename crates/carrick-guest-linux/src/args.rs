@@ -870,7 +870,7 @@ fn give<S: Sys, T: Gives>(
         })
     })
 }
-fn give_in_range<S: Sys, T: Gives>(
+pub(crate) fn give_in_range<S: Sys, T: Gives>(
     cx: &mut Cx<'_, S>,
     range: UserRange,
     record: T,

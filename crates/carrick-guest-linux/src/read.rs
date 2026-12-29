@@ -313,6 +313,9 @@ pub(crate) fn pread64<S: Sys>(
     if let What::Input(_) | What::Output(_) | What::Reading(_) | What::Writing(_) = open.what() {
         return Err(Errno::ESPIPE.into());
     }
+    if let What::Counter(_) = open.what() {
+        return Err(Early::Unwritten);
+    }
     if !open.access().reads() {
         return Err(Errno::EBADF.into());
     }
@@ -323,7 +326,12 @@ pub(crate) fn pread64<S: Sys>(
         What::Null(_) => return Ok(ByteCount::capped(0)),
         What::Folder(..) => return Err(Errno::EISDIR.into()),
         // Not one of them gets here.
-        What::Input(_) | What::Output(_) | What::Reading(_) | What::Writing(_) | What::Place(_) => {
+        What::Input(_)
+        | What::Output(_)
+        | What::Reading(_)
+        | What::Writing(_)
+        | What::Counter(_)
+        | What::Place(_) => {
             return Err(Early::Unwritten);
         }
     };
@@ -416,6 +424,7 @@ pub(crate) fn lseek<S: Sys>(
         What::Input(_) | What::Output(_) | What::Reading(_) | What::Writing(_) | What::Place(_) => {
             Err(Errno::ESPIPE.into())
         }
+        What::Counter(_) => Err(Early::Unwritten),
         What::File(file, reads) => match reads {
             Reads::InPlace(next) => {
                 let end = Position::new(attr(cx, me, &open, file)?.size);

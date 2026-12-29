@@ -40,6 +40,7 @@ mod attributes;
 mod calls;
 mod chain;
 mod clock;
+mod counter;
 mod descriptors;
 mod door;
 mod epoll;
