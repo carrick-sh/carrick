@@ -258,8 +258,12 @@ impl<S: Sys> Side<S> {
 pub enum Begins {
     /// It looks first, and lines up only if it finds nothing. So it may go past those who sleep.
     New,
-    /// It has been here before: it went on [for long](End::Pause), or something else than the pipe ended its wait. So it lines up behind the
-    /// others before it looks, and may wait so long for that.
+    /// It has been here before: it went on [for long](End::Pause). So it lines up behind the others before it looks, and may wait so long for
+    /// that. A reader may say it too if something else than the pipe ended its wait.
+    ///
+    /// A writer may not, as long as none of its bytes is in the pipe: what it writes counts as the rest of a long write, and that never goes into
+    /// the last page. It would sleep although a short write fits there. Whoever writes a personality with writers that come back like that needs
+    /// two values here.
     GoesOn(Until),
 }
 /// How a turn ended.
@@ -352,7 +356,8 @@ impl<S: Sys> Pipe<S> {
         let bytes = |ring: &mut Ring<S>, _: &mut At<'_, SizeL>| ring.bytes();
         self.turn.with(at, me, Until::default(), bytes)
     }
-    /// For a test: as many as it says that it has, and as many as there are.
+    /// For a test: as many as it says that it has, and as many as there are. The kernel that ships hasn't got this.
+    #[cfg(not(target_os = "none"))]
     pub fn pages(
         &self,
         at: &mut At<'_, Top>,
