@@ -2093,11 +2093,11 @@ fn a_page_comes_as_a_fork_is_killed() {
                 let fork = |cx: &mut Cx| space.duplicate(&mut cx.at, &cx.me, |_| Goes::Too);
                 let victim = victim.as_ref().expect("it forks");
                 victim.new_thread(cx);
-                // The space and its one mapping are a piece of the heap each. Then each list takes one, for its place in the child.
+                // The space, who has it, and its one mapping are a piece of the heap each. Then each list takes one, for its place in the child.
                 let mut pieces = 0;
                 let killed = || {
                     pieces += 1;
-                    let is_now = pieces == 2 + KILLS[n].0;
+                    let is_now = pieces == 3 + KILLS[n].0;
                     if is_now {
                         victim.stays.borrow_mut().stay()
                     }
