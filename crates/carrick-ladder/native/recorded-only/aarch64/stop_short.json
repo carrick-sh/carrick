@@ -1,0 +1,45 @@
+{
+  "program": "stop_short",
+  "arch": "aarch64",
+  "program_sha256": "101fbbda88798111744f0540bd96b41cb871c11c613771d4cfa730f09db422be",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 1153,
+  "stdout_sha256": "55ee255d5ec120a89dea0aaaa1dace2220954cacf3ae3a438cfd9cc18e8882a4",
+  "stdout": "the second thread is in vfork, and the first one counts\n  the process gets SIGSTOP\n    the first one stands 1\n    so many SIGCHLD 0\n    a wait has news 0\n  it gets SIGCONT\n    the first one stands 0\n    so many SIGCHLD 1\n      with the code 5\n    a wait has news 1\n      the status 65535\n  the child of its vfork ends\n    so many SIGCHLD 0\n    a wait has news 0\n  it's killed, and ends with 9\nthe first thread is in vfork, and the second one counts\n  the process gets SIGSTOP\n    the second one stands 0\n    so many SIGCHLD 0\n    a wait has news 0\n  it gets SIGCONT\n    so many SIGCHLD 0\n    a wait has news 0\n  the child of its vfork ends\n    so many SIGCHLD 0\n    a wait has news 0\n  it's killed, and ends with 9\none stands, the other one is in vfork, and SIGTERM comes\n  the process has ended 0\n  the child of its vfork ends\n    so many SIGCHLD 1\n      with the code 5\n    a wait has news 1\n      the status 4991\n  it gets SIGCONT\n  it ends with 15\nthe same with SIGQUIT\n  the process has ended 0\n  the child of its vfork ends\n    so many SIGCHLD 1\n      with the code 5\n    a wait has news 1\n      the status 4991\n  it gets SIGCONT\n  it ends with 3\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "e3723cb881b6aa5c0ea10db073edfeabde6e780819cff969e1aa191cb5ff80df",
+    "noticed": [
+      56,
+      57,
+      59,
+      63,
+      64,
+      95,
+      98,
+      113,
+      124,
+      129,
+      134,
+      135,
+      167,
+      178,
+      220,
+      222,
+      260
+    ],
+    "unnoticed": [
+      101
+    ]
+  }
+}
