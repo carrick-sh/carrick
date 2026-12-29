@@ -88,7 +88,7 @@ Not in it: N6 (memory after N and 2N rounds), because the runner checks that aro
 | **5.1** | A handler that runs | **yes, but for step d:** who sent the signal, and `ask` | – |
 | **5.2** | A handler for a fault | no | – |
 | **5.F** | The signatures that several pieces share | yes, but for `Shown` | – |
-| **5.3** | Signals and threads | **most of it.** Left: the law as a model of its own, and the programs of the list | 5.F, 5.2 |
+| **5.3** | Signals and threads | **all but five programs** of the list, which wait for 5.10 and 5.4. The law has a test of 2,000 orders, and no loom model | 5.F, 5.2 |
 | **5.4** | Values, queues, and waiting for a signal | no | 5.3 |
 | **5.5** | Stop and continue | no. A signal that stops counts as unwritten | 5.3, 5.10's `stat` |
 | **5.6** | Waiting for many: `poll`, `select`, `eventfd` | `poll` for one descriptor without a time | 5.F, the lock's split |
@@ -332,7 +332,7 @@ struct OfOne<P>   { /* as it is, and: */ waits_for: SignalSet, values: Values } 
 | | Layer | Red first |
 |---|---|---|
 | **a** | **Built.** The law is looked at after each hold of `walks_that_take_turns_miss_nobody`, in 2,000 random orders that come out the same each time: a thread that blocks the signal or has begun to leave as the walk stands before it, a second signal during the walk, and `execve` in the middle. `each_order_of_leaving_misses_nobody` tries on purpose who goes first of three that leave | Planted, because the code was right already: `NobodyAnswersAfterABlock`, `TheDeadStillAnswer`, `TheLastToLeaveGoes`. The third of the plan, a thread that lets the signal through behind the walk and isn't told, was there as `UnblockDoesntLook` |
-| **b** | The programs of the list, `schedaffinitysibling` and `schedaffinitythreads` first: `sched_setaffinity` of another thread is there. And `SA_NOCLDWAIT` with a handler: that nothing is left to wait for is built *(record: `clone3-signals`)*, and `no_zombies` asks what its handler hears | each |
+| **b** | **As far as it can be.** `schedaffinitysibling`, `schedaffinitythreads`, `no_zombies`, `mtforkcorrupt` and eleven other cases of slice 5 are right and stay so. `xthreadsig`, `procsignalmask`, `procsignalmulti` and `sigsuspendxthread` lack only `/proc/<pid>/task/<tid>/stat` (5.10), and `mtsigrelease` lacks `rt_sigtimedwait` too (5.4). Whoever builds these takes the programs along | each |
 
 - **`tkill` to the first thread after it has ended** answers 0 and does nothing *(asked once)*.
 - **A signal that ends or stops the process** counts for all threads, whoever takes it. But if every thread holds it back, it waits, as any other.
