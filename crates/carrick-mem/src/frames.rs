@@ -2175,13 +2175,10 @@ impl<S: Sys> Last<S> {
         let note = Note::of(Whose::ASpaces);
         Last { owners, note }
     }
-    /// A program lets go, and `is_the_last` if no other has the space. The hold in which that is counted gives the space a note of its own.
-    /// So if two let go at the same moment, exactly one of them was the last.
-    pub(crate) fn gets_a_note(&self, line: &mut Line, note: Option<&Note<S>>, is_the_last: bool) {
-        let is_the_last = is_the_last && !wrong!(TheLastKeepsTheNote);
-        if let Some(note) = note.filter(|note| note.is_here())
-            && (is_the_last || wrong!(TheNoteWaitsForASharedSpace))
-        {
+    /// The last program lets go, and this is its note. The hold in which that is counted gives the space a note of its own. So if two let go
+    /// at the same moment, exactly one of them was the last.
+    pub(crate) fn gets_a_note(&self, line: &mut Line, note: Option<&Note<S>>) {
+        if let Some(note) = note.filter(|note| note.is_here()) {
             if wrong!(TheThreadPassesItsNoteOn) {
                 note.is_here.store(0, Relaxed)
             } else {

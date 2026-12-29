@@ -7,7 +7,7 @@ use crate::{
     worked::Account,
 };
 use carrick_arch::Pages;
-use carrick_mem::{Map, Owners, Pooled, Ref, Space, Sys, Vacant};
+use carrick_mem::{Map, Owner, Owners, Pooled, Ref, Space, Sys, Vacant};
 use carrick_sync::{
     At, ContainerL, Current, Drain, Ended, Gate, Killed, Level, Locked, MembersL, ObjectL, Spin,
     State, Top, Until,
@@ -155,7 +155,7 @@ impl<S: Sys> Process<S> {
             wrong!(ABorrowerCountsTooEarly),
         ];
         if isnt_counted.contains(&true) && space.others_have_it(at) {
-            space.owners().becomes_another(at, false)
+            space.owners().becomes_another(at, Owner::GoesOn)
         }
         self.members.with(at, |members, _| {
             check(
@@ -290,17 +290,19 @@ impl<S: Sys> Process<S> {
         let space = self.space.with(at, |now, _| now.space.clone());
         must(space, HAS_A_SPACE)
     }
-    /// Its old one, and whether somebody has ended this process by now.
+    /// Its old one, and how it stood with this process as it lost that.
     ///
     /// Whoever ends it says so to the memory that it has. So the memory changes in the hold of the members: nobody ends the process between
     /// the two, and each of the two memories knows the truth.
-    fn changes_space(&self, at: &mut At<'_, Top>, new: Ref<Space<S>>) -> (Ref<Space<S>>, bool) {
-        let (old, had_to_go, its) = self.members.with(at, |members, at| {
+    fn changes_space(&self, at: &mut At<'_, Top>, new: Ref<Space<S>>) -> (Ref<Space<S>>, Owner) {
+        let (old, then, its) = self.members.with(at, |members, at| {
             new.is_for_one_more(at);
-            let had_to_go = members.has_to_go;
-            if had_to_go {
-                new.owners().has_to_go(at)
-            }
+            let then = if members.has_to_go {
+                new.owners().has_to_go(at);
+                Owner::HadToGo
+            } else {
+                Owner::GoesOn
+            };
             let its = members.memory.replace(new.owners().clone());
             let old = self.space.with(at, |now, _| {
                 if !wrong!(AnExecForgetsThePeak) {
@@ -308,10 +310,10 @@ impl<S: Sys> Process<S> {
                 }
                 now.space.replace(new)
             });
-            (old, had_to_go, its)
+            (old, then, its)
         });
         drop(its);
-        (must(old, HAS_A_SPACE), had_to_go)
+        (must(old, HAS_A_SPACE), then)
     }
     /// The most pages that it had at one time, in the memory that it has now or in one before that. It may have ended.
     pub fn most_pages<H: Level>(&self, at: &mut At<'_, H>) -> Pages {
@@ -507,11 +509,11 @@ impl<S: Sys> Cx<'_, S> {
     /// the others.
     pub fn commit_space(&mut self, sole: &Sole, new: Ref<Space<S>>) -> OldSpace<S> {
         self.is_ours(sole);
-        let (old, had_to_go) = self.process().changes_space(&mut self.at, new);
+        let (old, then) = self.process().changes_space(&mut self.at, new);
         self.enter_new_space();
         OldSpace {
             space: Some(old),
-            had_to_go,
+            then,
             loan: self.thread().gives_back(&mut self.at),
         }
     }
@@ -1045,8 +1047,8 @@ impl Drop for Sole {
 pub struct OldSpace<S: Sys> {
     /// Until it's released.
     space: Option<Ref<Space<S>>>,
-    /// Somebody had ended the process before it changed its space, so the old one has counted it among those that have to go.
-    had_to_go: bool,
+    /// How it stood with the process as it changed its space.
+    then: Owner,
     /// Only if the process's first thread becomes the other program. If another one does, the first has left by now, and its loan
     /// with it.
     loan: Option<Loan<S>>,
@@ -1065,7 +1067,7 @@ impl<S: Sys> OldSpace<S> {
             && !wrong!(AnOldSpaceStaysCounted)
         {
             // Whoever becomes another program hasn't been refused anything that it can't live without.
-            space.owners().becomes_another(at, self.had_to_go)
+            space.owners().becomes_another(at, self.then)
         }
         if wrong!(AnOldSpaceIsKept) {
             let _for_ever = ManuallyDrop::new(space);

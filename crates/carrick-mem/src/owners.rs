@@ -85,16 +85,19 @@ impl<S: Sys> Owners<S> {
                 &self.have_to_go,
                 "a program that never had to go lets go of its space",
             );
-            last.gets_a_note(line, note, self.have_it.load(Relaxed) == 0)
+            let is_the_last = self.have_it.load(Relaxed) == 0 && !wrong!(TheLastKeepsTheNote);
+            if is_the_last || wrong!(TheNoteWaitsForASharedSpace) {
+                last.gets_a_note(line, note)
+            }
         })
     }
     /// A program lives on with another memory. This one has nothing to wait for from it any more, however long it lives.
     ///
-    /// `had_to_go`: somebody had ended it before it took the other memory.
-    pub fn becomes_another<H: Level>(&self, at: &mut At<'_, H>, had_to_go: bool) {
+    /// `then` is how it stood with the program as it took the other memory.
+    pub fn becomes_another<H: Level>(&self, at: &mut At<'_, H>, then: Owner) {
         Self::line(at, |line| {
             one_less(&self.have_it, TWICE);
-            if had_to_go {
+            if then == Owner::HadToGo {
                 one_less(&self.have_to_go, TWICE)
             }
             if !wrong!(AnExecStaysOpenBehindIt) {
@@ -142,6 +145,13 @@ impl<S: Sys> Owners<S> {
     fn line<H: Level, R>(at: &mut At<'_, H>, f: impl FnOnce(&mut Line) -> R) -> R {
         S::memory().frames.in_line(at, f)
     }
+}
+/// How it stands with a program that takes another memory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Owner {
+    GoesOn,
+    /// Somebody had ended it before. So the memory that it had counts it among those that have to go.
+    HadToGo,
 }
 const TWICE: &str = "a program lets go of a space twice";
 fn one_more(count: &impl AtomU64) {
