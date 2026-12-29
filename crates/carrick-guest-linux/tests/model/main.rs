@@ -33,7 +33,7 @@ mod signal;
 mod stops;
 use carrick_kernel::model::{machine, platform};
 use instead::{fewer_in_the_model, tests_beside, wrong};
-use linux_family::Remains;
+use linux_family::{Remains, ThreadState};
 
 /// How long a program's first stack is. No order depends on it.
 const STACK: usize = 8 << 20;

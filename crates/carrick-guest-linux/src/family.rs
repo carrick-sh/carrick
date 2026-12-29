@@ -4112,14 +4112,17 @@ mod planted {
 pub(crate) enum ThreadState {
     Running,
     Sleeping,
+    /// Its process has to stand still, and this thread does: signal(7). As long as another one runs on, that one is still `R`.
+    Stopped,
     Zombie,
 }
 impl ThreadState {
-    /// Bare: ASCII state letter (`R`, `S`, `Z`).
+    /// Bare: ASCII state letter (`R`, `S`, `T`, `Z`).
     pub(crate) const fn letter(self) -> u8 {
         match self {
             ThreadState::Running => b'R',
             ThreadState::Sleeping => b'S',
+            ThreadState::Stopped => b'T',
             ThreadState::Zombie => b'Z',
         }
     }
@@ -4368,15 +4371,10 @@ impl<S: Sys> Family<S> {
                 } => {
                     let nth = checked.nth.unwrap_or(*main);
                     if let Some(ts) = member.signals.proc_thread_stat(at, nth, *main) {
-                        let state = if ts.waiting {
-                            ThreadState::Sleeping
-                        } else {
-                            ThreadState::Running
-                        };
                         Some(ProcStat {
                             tid: checked.tid,
                             name: ts.name,
-                            state,
+                            state: ts.state,
                             ppid: *parent,
                             pgrp: belongs.group,
                             session: belongs.session,
@@ -4463,15 +4461,10 @@ impl<S: Sys> Family<S> {
             }
         };
         let ts = member.signals.proc_thread_stat(at, nth, main)?;
-        let state = if ts.waiting {
-            ThreadState::Sleeping
-        } else {
-            ThreadState::Running
-        };
         Some(ProcStat {
             tid,
             name: ts.name,
-            state,
+            state: ts.state,
             ppid: parent,
             pgrp: belongs.group,
             session: belongs.session,

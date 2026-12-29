@@ -392,4 +392,6 @@ carrick_wire::mistakes! {
     /// A process has to stand in the middle of its fork, and makes the child all the same.
     AForkRunsOnInAHalt => [
         "carrick-guest-linux signal::state::tests::a_halt_comes_before_everything" says "a fork, and its process has to stand"];
+    /// A process has stopped, and `/proc` says that its threads only sleep.
+    WhoeverStandsSleeps => ["carrick-ladder cases_that_run_already" says "stop_threads-vfork: not as on Linux"];
 }

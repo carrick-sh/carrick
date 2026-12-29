@@ -3,7 +3,7 @@
 //! It knows nothing of registers, of calls or of a program's memory: `signal.rs` and `signal/deliver.rs` have those. So the loom
 //! model `families` in `carrick-kernel` can run this very file beside Linux's own family, by its path. Whatever this takes from
 //! its own crate comes through the first `use`, and the model has something there that goes by the same name.
-use super::{Remains, fewer_in_the_model, tests_beside, wrong};
+use super::{Remains, ThreadState, fewer_in_the_model, tests_beside, wrong};
 use carrick_kernel::{AllStand, CpuSet, Halt, Kill, Moved, Process, Stood, Thread, Was};
 use carrick_linux_abi::{
     AtItsParentsEnd, ChildDid, ChildNews, Does, MaskChange, Pid, SigAction, SigActionFlag, SigCode,
@@ -369,7 +369,7 @@ impl<'a, S: Sys> ForThread<'a, S> {
 #[derive(Clone, Copy)]
 pub(crate) struct ThreadStat {
     pub(crate) name: ThreadName,
-    pub(crate) waiting: bool,
+    pub(crate) state: ThreadState,
     /// Bare: count of threads in this process (including an exited leader while siblings live).
     pub(crate) threads: u32,
 }
@@ -1855,11 +1855,17 @@ impl<S: Sys> OfProcess<S> {
     ) -> Option<ThreadStat> {
         self.all.with(at, |all, _| {
             let one = all.each.get(&nth)?;
-            let waiting = one.runs.as_ref().is_some_and(|thread| thread.is_waiting());
+            let waits = one.runs.as_ref().is_some_and(|thread| thread.is_waiting());
+            // One that is in `vfork` as its process has to stand hasn't counted itself, and so it only sleeps.
+            let state = match (all.halt.has_counted(&one.stood), waits) {
+                (true, _) if !wrong!(WhoeverStandsSleeps) => ThreadState::Stopped,
+                (_, true) => ThreadState::Sleeping,
+                (_, false) => ThreadState::Running,
+            };
             let leader_gone = all.each.get(&main).is_none();
             Some(ThreadStat {
                 name: one.name,
-                waiting,
+                state,
                 threads: all.count.saturating_add(u32::from(leader_gone)),
             })
         })
