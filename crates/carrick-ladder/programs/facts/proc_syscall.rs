@@ -4,6 +4,9 @@ pub const PROGRAM: Program = Program::manual(
     "proc_syscall",
     &[
         Facts {
+            container: Some(Container::Otherwise(
+                "in Docker root lacks CAP_SYS_PTRACE so reading another process's /proc/<pid>/syscall follows the same rule as get_robust_list (EPERM), whereas outside a container root has CAP_SYS_PTRACE",
+            )),
             after: After::ends(
                 &[exits(0), exits(1)],
                 "it prints what each /proc/<pid>/syscall call answered, and goes on",

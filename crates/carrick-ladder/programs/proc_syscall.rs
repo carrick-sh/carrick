@@ -27,6 +27,9 @@ const SEEK_SET: u64 = 0;
 const WUNTRACED: u64 = 2;
 const PROT_READ_WRITE: u64 = 3;
 const MAP_SHARED_ANON: u64 = 0x21;
+/// Base address of this static ELF (`--image-base=0x400000`) and a generous upper bound for its code.
+const CODE_LO: u64 = 0x40_0000;
+const CODE_HI: u64 = 0x44_0000;
 
 struct PathBuf {
     buf: [u8; 96],
@@ -172,15 +175,23 @@ struct Parsed {
     fields: u64,
     hex_ok: bool,
     all_zero_hex: bool,
+    hex: [u64; 8],
 }
 
-fn is_hex_field(s: &[u8]) -> bool {
+fn parse_hex_field(s: &[u8]) -> Option<u64> {
     if s.len() < 3 || s[0] != b'0' || s[1] != b'x' {
-        return false;
+        return None;
     }
-    s[2..]
-        .iter()
-        .all(|&b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    let mut v = 0u64;
+    for &b in &s[2..] {
+        let d = match b {
+            b'0'..=b'9' => u64::from(b - b'0'),
+            b'a'..=b'f' => u64::from(b - b'a' + 10),
+            _ => return None,
+        };
+        v = v.checked_mul(16)?.checked_add(d)?;
+    }
+    Some(v)
 }
 
 fn parse_u64(s: &[u8]) -> Option<u64> {
@@ -209,6 +220,7 @@ fn parse_syscall(raw: &[u8]) -> Parsed {
             fields: 1,
             hex_ok: true,
             all_zero_hex: false,
+            hex: [0; 8],
         };
     }
     let mut fields = 0u64;
@@ -216,6 +228,7 @@ fn parse_syscall(raw: &[u8]) -> Parsed {
     let mut is_neg1 = false;
     let mut hex_ok = true;
     let mut all_zero_hex = true;
+    let mut hex = [0u64; 8];
     for part in line.split(|&b| b == b' ') {
         if part.is_empty() {
             hex_ok = false;
@@ -228,8 +241,13 @@ fn parse_syscall(raw: &[u8]) -> Parsed {
                 is_read = true;
             }
         } else {
-            if !is_hex_field(part) {
-                hex_ok = false;
+            match parse_hex_field(part) {
+                Some(v) => {
+                    if let Some(slot) = hex.get_mut((fields - 1) as usize) {
+                        *slot = v;
+                    }
+                }
+                None => hex_ok = false,
             }
             if part != b"0x0" {
                 all_zero_hex = false;
@@ -248,10 +266,11 @@ fn parse_syscall(raw: &[u8]) -> Parsed {
         fields,
         hex_ok,
         all_zero_hex,
+        hex,
     }
 }
 
-fn say_parsed(prefix: &[u8], raw: &[u8]) {
+fn say_parsed(prefix: &[u8], raw: &[u8]) -> Parsed {
     let p = parse_syscall(raw);
     put_bytes(prefix);
     say(b"ends_nl ", p.ends_nl.into());
@@ -269,16 +288,42 @@ fn say_parsed(prefix: &[u8], raw: &[u8]) {
         put_bytes(prefix);
         say(b"all_zero_hex ", p.all_zero_hex.into());
     }
+    p
 }
 
-fn read_fd_and_say(prefix: &[u8], fd: u64) {
+fn near_stack(sp: u64, anchor: u64) -> bool {
+    let diff = sp.abs_diff(anchor);
+    sp != 0 && diff < (64 << 10)
+}
+
+fn in_code(pc: u64) -> bool {
+    (CODE_LO..CODE_HI).contains(&pc)
+}
+
+fn say_read_values(prefix: &[u8], p: &Parsed, want_fd: u64, want_buf: u64, want_len: u64) {
+    put_bytes(prefix);
+    say(b"arg0_ok ", (p.hex[0] == want_fd).into());
+    put_bytes(prefix);
+    say(b"arg1_ok ", (p.hex[1] == want_buf).into());
+    put_bytes(prefix);
+    say(b"arg2_ok ", (p.hex[2] == want_len).into());
+    put_bytes(prefix);
+    say(b"sp_ok ", near_stack(p.hex[6], want_buf).into());
+    put_bytes(prefix);
+    say(b"pc_ok ", in_code(p.hex[7]).into());
+}
+
+fn read_fd_and_say(prefix: &[u8], fd: u64) -> Option<(Parsed, u64, u64)> {
     let mut buf = [0u8; 256];
+    let buf_addr = buf.as_mut_ptr() as u64;
     let n = read_all(fd, &mut buf);
     if n < 0 {
         put_bytes(prefix);
         say(b"read ", n);
+        None
     } else {
-        say_parsed(prefix, &buf[..n as usize]);
+        let p = say_parsed(prefix, &buf[..n as usize]);
+        Some((p, buf_addr, buf.len() as u64))
     }
 }
 
@@ -286,6 +331,7 @@ fn read_fd_and_say(prefix: &[u8], fd: u64) {
 struct SpinShared {
     ready: AtomicU32,
     stop: AtomicU32,
+    buf_addr: AtomicU64,
 }
 
 fn shared_page() -> &'static SpinShared {
@@ -307,6 +353,7 @@ fn shared_page() -> &'static SpinShared {
 struct ThreadCtx {
     tid: AtomicU64,
     ready: AtomicU32,
+    buf_addr: AtomicU64,
     pipe_r: u64,
 }
 
@@ -314,9 +361,10 @@ extern "C" fn sleeping_sibling(arg: u64) {
     // SAFETY: pointer to stack-pinned ThreadCtx outliving the thread.
     let ctx = unsafe { &*(arg as *const ThreadCtx) };
     let tid = must(call(GETTID, []));
+    let mut b = [0u8; 8];
+    ctx.buf_addr.store(b.as_mut_ptr() as u64, Ordering::Release);
     ctx.tid.store(tid, Ordering::Release);
     ctx.ready.store(1, Ordering::Release);
-    let mut b = [0u8; 8];
     let _ = call(READ, [ctx.pipe_r, b.as_mut_ptr() as u64, 8]);
     call(EXIT_THREAD, [0]);
     exit(98);
@@ -330,14 +378,18 @@ fn check_basic() {
     let st = Stat::opened(fd).unwrap();
     say(b"  mode == 0100400 ", (st.mode == 0o100_400).into());
     say(b"  size == 0 ", (st.size == 0).into());
-    read_fd_and_say(b"  first ", fd);
+    if let Some((p, buf_addr, buf_len)) = read_fd_and_say(b"  first ", fd) {
+        say_read_values(b"  first ", &p, fd, buf_addr, buf_len);
+    }
     let mut eof = [0u8; 16];
     say(
         b"  second read ",
         call(READ, [fd, eof.as_mut_ptr() as u64, eof.len() as u64]),
     );
     say(b"  lseek 0 ", call(LSEEK, [fd, 0, SEEK_SET]));
-    read_fd_and_say(b"  after lseek ", fd);
+    if let Some((p, buf_addr, buf_len)) = read_fd_and_say(b"  after lseek ", fd) {
+        say_read_values(b"  after lseek ", &p, fd, buf_addr, buf_len);
+    }
     must(call(CLOSE, [fd]));
 
     title(b"self /proc/<pid>/task/<pid>/syscall");
@@ -346,20 +398,26 @@ fn check_basic() {
     let st_t = Stat::opened(fd_self_t).unwrap();
     say(b"  mode == 0100400 ", (st_t.mode == 0o100_400).into());
     say(b"  size == 0 ", (st_t.size == 0).into());
-    read_fd_and_say(b"  read ", fd_self_t);
+    if let Some((p, buf_addr, buf_len)) = read_fd_and_say(b"  read ", fd_self_t) {
+        say_read_values(b"  read ", &p, fd_self_t, buf_addr, buf_len);
+    }
     must(call(CLOSE, [fd_self_t]));
 
     title(b"sleeping child");
+    let child_shared = shared_page();
     let p_block = make_pipe();
     let p_ready = make_pipe();
     let child = fork();
     if child == 0 {
         must(call(CLOSE, [p_block[1]]));
         must(call(CLOSE, [p_ready[0]]));
+        let mut b = [0u8; 8];
+        child_shared
+            .buf_addr
+            .store(b.as_mut_ptr() as u64, Ordering::Release);
         let one = [1u8; 1];
         must(call(WRITE, [p_ready[1], one.as_ptr() as u64, 1]));
         must(call(CLOSE, [p_ready[1]]));
-        let mut b = [0u8; 8];
         let _ = call(READ, [p_block[0], b.as_mut_ptr() as u64, 8]);
         must(call(CLOSE, [p_block[0]]));
         exit(0);
@@ -369,6 +427,7 @@ fn check_basic() {
     let mut ack = [0u8; 1];
     must(call(READ, [p_ready[0], ack.as_mut_ptr() as u64, 1]));
     must(call(CLOSE, [p_ready[0]]));
+    let child_buf = child_shared.buf_addr.load(Ordering::Acquire);
 
     let child_stat = path_pid_stat(child);
     let child_sys = path_pid_syscall(child);
@@ -376,9 +435,13 @@ fn check_basic() {
     wait_state(child_stat.as_cstr(), b'S');
 
     let held_fd = must(open(child_sys.as_cstr()));
-    read_fd_and_say(b"  pid ", held_fd);
+    if let Some((p, _, _)) = read_fd_and_say(b"  pid ", held_fd) {
+        say_read_values(b"  pid ", &p, p_block[0], child_buf, 8);
+    }
     let held_tid_fd = must(open(child_tsys.as_cstr()));
-    read_fd_and_say(b"  task/tid ", held_tid_fd);
+    if let Some((p, _, _)) = read_fd_and_say(b"  task/tid ", held_tid_fd) {
+        say_read_values(b"  task/tid ", &p, p_block[0], child_buf, 8);
+    }
 
     // Wake child so it becomes a zombie.
     let wake = [1u8; 1];
@@ -458,6 +521,7 @@ fn check_basic() {
     let ctx = ThreadCtx {
         tid: AtomicU64::new(0),
         ready: AtomicU32::new(0),
+        buf_addr: AtomicU64::new(0),
         pipe_r: p_thr[0],
     };
     let _ = must(clone_does(
@@ -470,15 +534,20 @@ fn check_basic() {
         must(call(SCHED_YIELD, []));
     }
     let tid = ctx.tid.load(Ordering::Acquire);
+    let thr_buf = ctx.buf_addr.load(Ordering::Acquire);
     let t_stat = path_pid_task_tid_stat(pid, tid);
     let t_sys = path_pid_task_tid_syscall(pid, tid);
     let top_t_sys = path_pid_syscall(tid);
     wait_state(t_stat.as_cstr(), b'S');
 
     let fd_t = must(open(t_sys.as_cstr()));
-    read_fd_and_say(b"  task/tid ", fd_t);
+    if let Some((p, _, _)) = read_fd_and_say(b"  task/tid ", fd_t) {
+        say_read_values(b"  task/tid ", &p, p_thr[0], thr_buf, 8);
+    }
     let fd_top = must(open(top_t_sys.as_cstr()));
-    read_fd_and_say(b"  /proc/tid ", fd_top);
+    if let Some((p, _, _)) = read_fd_and_say(b"  /proc/tid ", fd_top) {
+        say_read_values(b"  /proc/tid ", &p, p_thr[0], thr_buf, 8);
+    }
     must(call(CLOSE, [fd_top]));
 
     must(call(WRITE, [p_thr[1], wake.as_ptr() as u64, 1]));
@@ -491,6 +560,90 @@ fn check_basic() {
     say(b"  gone open task/tid ", open(t_sys.as_cstr()));
     say(b"  gone open /proc/tid ", open(top_t_sys.as_cstr()));
     must(call(CLOSE, [fd_t]));
+
+    title(b"access after prctl");
+    let p_pre = make_pipe();
+    let p_go = make_pipe();
+    let p_post = make_pipe();
+    let p_end = make_pipe();
+    let nd = fork();
+    if nd == 0 {
+        must(call(CLOSE, [p_pre[0]]));
+        must(call(CLOSE, [p_go[1]]));
+        must(call(CLOSE, [p_post[0]]));
+        must(call(CLOSE, [p_end[1]]));
+        let one = [1u8; 1];
+        must(call(WRITE, [p_pre[1], one.as_ptr() as u64, 1]));
+        must(call(CLOSE, [p_pre[1]]));
+        let mut b = [0u8; 1];
+        must(call(READ, [p_go[0], b.as_mut_ptr() as u64, 1]));
+        must(call(CLOSE, [p_go[0]]));
+        must(call(PRCTL, [PR_SET_DUMPABLE, 0, 0, 0, 0]));
+        // Check own /proc/self/syscall while non-dumpable.
+        let my_fd = open(c"/proc/self/syscall");
+        say(b"  own open ", if my_fd >= 0 { 0 } else { my_fd });
+        if my_fd >= 0 {
+            read_fd_and_say(b"  own ", my_fd as u64);
+            must(call(CLOSE, [my_fd as u64]));
+        }
+        must(call(WRITE, [p_post[1], one.as_ptr() as u64, 1]));
+        must(call(CLOSE, [p_post[1]]));
+        let mut w = [0u8; 8];
+        let _ = call(READ, [p_end[0], w.as_mut_ptr() as u64, 8]);
+        must(call(CLOSE, [p_end[0]]));
+        exit(0);
+    }
+    must(call(CLOSE, [p_pre[1]]));
+    must(call(CLOSE, [p_go[0]]));
+    must(call(CLOSE, [p_post[1]]));
+    must(call(CLOSE, [p_end[0]]));
+    let mut b1 = [0u8; 1];
+    must(call(READ, [p_pre[0], b1.as_mut_ptr() as u64, 1]));
+    must(call(CLOSE, [p_pre[0]]));
+    let nd_stat = path_pid_stat(nd);
+    let nd_sys = path_pid_syscall(nd);
+    let nd_tsys = path_pid_task_tid_syscall(nd, nd);
+    let pre_fd = must(open(nd_sys.as_cstr()));
+    let pre_tfd = must(open(nd_tsys.as_cstr()));
+    must(call(WRITE, [p_go[1], wake.as_ptr() as u64, 1]));
+    must(call(CLOSE, [p_go[1]]));
+    must(call(READ, [p_post[0], b1.as_mut_ptr() as u64, 1]));
+    must(call(CLOSE, [p_post[0]]));
+    wait_state(nd_stat.as_cstr(), b'S');
+
+    let after_open = open(nd_sys.as_cstr());
+    say(
+        b"  other open pid ",
+        if after_open >= 0 { 0 } else { after_open },
+    );
+    if after_open >= 0 {
+        read_fd_and_say(b"  other read pid ", after_open as u64);
+        must(call(CLOSE, [after_open as u64]));
+    }
+    let after_topen = open(nd_tsys.as_cstr());
+    say(
+        b"  other open task/tid ",
+        if after_topen >= 0 { 0 } else { after_topen },
+    );
+    if after_topen >= 0 {
+        read_fd_and_say(b"  other read task/tid ", after_topen as u64);
+        must(call(CLOSE, [after_topen as u64]));
+    }
+    say(
+        b"  pre-open pid lseek 0 ",
+        call(LSEEK, [pre_fd, 0, SEEK_SET]),
+    );
+    read_fd_and_say(b"  pre-open pid ", pre_fd);
+    say(
+        b"  pre-open task/tid lseek 0 ",
+        call(LSEEK, [pre_tfd, 0, SEEK_SET]),
+    );
+    read_fd_and_say(b"  pre-open task/tid ", pre_tfd);
+    must(call(CLOSE, [pre_fd]));
+    must(call(CLOSE, [pre_tfd]));
+    must(call(WRITE, [p_end[1], wake.as_ptr() as u64, 1]));
+    must(call(CLOSE, [p_end[1]]));
+    ended(nd, 0);
 }
 
 fn check_stopped() {
