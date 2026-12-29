@@ -1,7 +1,7 @@
 {
   "program": "sigpipe",
   "arch": "aarch64",
-  "program_sha256": "45961e473cbe865d929c16d0708de9176458a54c86bd5432ec1e951d8c9a772d",
+  "program_sha256": "263b203bd3149633e98e71c3b6eccd2ca1b695e564cf1f25c4098ffaa7114579",
   "kernel": "7.0.0-1020-azure",
   "taken": {
     "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
@@ -18,7 +18,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "2f79b3916a69f986678d6a2502e84ed73f64934e54b6b0ceb86ced9fe6734975",
+    "by_sha256": "b4905bc5b20784b4ea93feda27912a064ffb0cfa80c0759d06173ff014b44b2f",
     "noticed": [
       23,
       25,
