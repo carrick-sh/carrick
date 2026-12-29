@@ -1,14 +1,27 @@
 use crate::facts::*;
 
+const NANOSLEEP: Miss = Miss {
+    name: "nanosleep",
+    call: both(35, 101),
+    why: "nanosleep: a thread that has nothing more to do sleeps until its process is killed, and without it asks again and again",
+};
+const CLOSE: Miss = Miss {
+    name: "close",
+    call: both(3, 57),
+    why: "close: this case only closes what it has read from in `/proc`",
+};
+
 pub const PROGRAM: Program = Program::ours(
     "stop_short",
     &[
         Facts {
             due: Due::With(Slice(5)),
+            may_miss: &[NANOSLEEP],
             ..Facts::of(Case::plain("stop_short"))
         },
         Facts {
             due: Due::With(Slice(5)),
+            may_miss: &[CLOSE],
             ..Facts::of(Case {
                 name: "stop_short-ppoll",
                 args: &["ppoll"],
