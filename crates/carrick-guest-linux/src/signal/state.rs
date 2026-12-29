@@ -1876,6 +1876,16 @@ impl<S: Sys> OfProcess<S> {
                 return self.walk(Phase::Over);
             }
             let stands = match all.timer {
+                #[cfg(carrick_planted)]
+                RealTimer::Rings {
+                    at: Some(when),
+                    then,
+                    every,
+                } if wrong!(AnIgnoredTimerRingsOn) => RealTimer::Rings {
+                    at: Some(Ticks(when.0 + 1_000)),
+                    then,
+                    every,
+                },
                 RealTimer::Rings { then, every, .. } if !every.is_zero() => {
                     RealTimer::HasRung { then, every }
                 }
