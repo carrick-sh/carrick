@@ -251,14 +251,15 @@ fn next_on_the_way_out<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>) -> Resul
             Next::Ends(signal) => Look::Got(Leaving::Ends(signal)),
             Next::Runs(taken) => Look::Got(Leaving::Runs(taken)),
             Next::Stops => Look::Stops,
-            Next::HasToStand => Look::HasToStand,
-            Next::Stands => {
+            Next::HasToStand => {
+                // Its parent may hear of the stop at once, and make it go on before it looks again.
                 #[cfg(carrick_planted)]
                 {
                     has_stood = true
                 }
-                Look::Stands
+                Look::HasToStand
             }
+            Next::Stands => Look::Stands,
         })
     })
 }
