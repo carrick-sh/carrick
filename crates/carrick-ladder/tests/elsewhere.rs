@@ -167,6 +167,48 @@ fn a_kernel_file_without_linux() {
     })
 }
 
+/// A kernel has all of its mistakes in it, and hears which one is planted only when it runs. So whoever plants the next one gets the
+/// kernel that is there. This always asks for a planted kernel, or only `scripts/mistakes.sh` could see it.
+#[test]
+fn all_mistakes_share_a_kernel() {
+    let planted = env::var("CARRICK_PLANTED").unwrap_or_default();
+    // The script hears of a mistake of its own only when it runs. So a mistake has a folder of its own, and begins with an empty one.
+    let own = planted.rsplit("::").next().unwrap_or_default();
+    let target = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join("shared")
+        .join(format!("kernel{own}"));
+    if !own.is_empty() && target.exists() {
+        fs::remove_dir_all(&target).expect("an empty folder");
+    }
+    let mut flags = "--cfg carrick_planted".to_owned();
+    if !X86 {
+        flags += " -C target-feature=+lse"
+    }
+    let asks = |mistake: &str| {
+        let built = Command::new(env!("CARGO"))
+            .current_dir(ours())
+            .args(["build", "--locked", "--profile", "checked"])
+            .args(["--target", TARGET, "--package", "carrick-bare"])
+            .args(["--bin", "peer", "--target-dir"])
+            .arg(&target)
+            .env("RUSTFLAGS", &flags)
+            .env("RUSTC_WORKSPACE_WRAPPER", "")
+            .env("CARGO_TERM_COLOR", "never")
+            .env("CARRICK_PLANTED", mistake)
+            .output();
+        let built = built.expect("run cargo");
+        let said = String::from_utf8_lossy(&built.stderr).into_owned();
+        assert!(built.status.success(), "no planted kernel: {said}");
+        said
+    };
+    asks(&planted);
+    let said = asks("another");
+    assert!(
+        !said.contains("Compiling"),
+        "with another mistake it builds the kernel again: {said}"
+    );
+}
+
 /// They have forgotten the CPU's crate. Without a word from us the linker would put the kernel anywhere.
 #[test]
 fn a_kernel_file_without_its_cpu() {

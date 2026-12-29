@@ -9,6 +9,7 @@
 #![forbid(unsafe_code)]
 #![deny(clippy::todo)]
 use carrick_wire::{Cursor, index, laid_out, record};
+use core::iter;
 
 record! {
     /// How far into the file.
@@ -88,6 +89,33 @@ record! {
         pub memory_len: u64,
         pub align: u64,
     }
+    /// A section header: one piece of the file, for whoever reads it as a file. No loader needs it.
+    pub struct Section {
+        /// How far into the section with their names.
+        pub name: u32,
+        pub kind: u32,
+        pub flags: u64,
+        /// Where it is in memory, if it is there at all.
+        pub address: Address,
+        pub offset: FileOffset,
+        pub len: u64,
+        /// Bare: which other section it needs. For symbols that's the one with their names.
+        pub link: u32,
+        pub info: u32,
+        pub align: u64,
+        pub entry_len: u64,
+    }
+    /// A name for an address.
+    pub struct Symbol {
+        /// How far into the section with their names.
+        pub name: u32,
+        /// What it is, in the lower four bits, and who may use it.
+        pub info: u8,
+        pub other: u8,
+        pub section: u16,
+        pub at: Address,
+        pub len: u64,
+    }
     /// Then come the owner and the contents, each padded to four bytes.
     pub struct NoteHeader {
         pub owner_len: u32,
@@ -107,7 +135,18 @@ impl Ident {
         _unused: [0; 7],
     };
 }
-const _: () = laid_out(size_of::<FileHeader>() == 64 && size_of::<Segment>() == 56);
+const _: () = laid_out(
+    size_of::<FileHeader>() == 64
+        && size_of::<Segment>() == 56
+        && size_of::<Section>() == 64
+        && size_of::<Symbol>() == 24,
+);
+impl Symbol {
+    /// Whether it's a function. Assembly's own names are of no kind, unless somebody says so there.
+    pub const fn is_function(&self) -> bool {
+        self.info & 0xf == 2
+    }
+}
 /// Then there are at least as many, and the real count is in the first section's header (elf(5),
 /// `PN_XNUM`). We don't look there.
 const COUNT_IS_ELSEWHERE: u16 = 0xffff;
@@ -201,7 +240,7 @@ impl<'a> Segments<'a> {
     }
     pub fn each(&self) -> impl Iterator<Item = Segment> + use<'a> {
         let mut left = self.all;
-        core::iter::from_fn(move || left.take())
+        iter::from_fn(move || left.take())
     }
 }
 
@@ -242,6 +281,69 @@ impl<'a> Elf<'a> {
         let there = FileRange::new(of.offset, of.file_len, self.file.len() as u64)?;
         bytes_of_range(self.file, there)
     }
+    /// What the section with this name has. `None` if there is none, or it isn't all in the file.
+    ///
+    /// Bare: a name in a file, and a file's bytes.
+    pub fn section(&self, name: &str) -> Option<&'a [u8]> {
+        let named = self.sections()?;
+        let (_, section) = named.into_iter().find(|(is, _)| *is == name.as_bytes())?;
+        self.bytes_of(&section)
+    }
+    /// Where that section is in memory.
+    pub fn address_of(&self, name: &str) -> Option<Address> {
+        let named = self.sections()?;
+        let (_, section) = named.into_iter().find(|(is, _)| *is == name.as_bytes())?;
+        Some(section.address)
+    }
+    /// Every symbol with its name. Nothing if the file has none.
+    ///
+    /// Bare: a name in a file.
+    pub fn symbols(&self) -> impl Iterator<Item = (Symbol, &'a [u8])> + use<'a> {
+        const SYMBOLS: u32 = 2;
+        let elf = *self;
+        let table = self.headers().and_then(|mut all| {
+            let table = iter::from_fn(|| all.take::<Section>()).find(|s| s.kind == SYMBOLS)?;
+            let names = elf.bytes_of(&elf.section_nr(table.link)?)?;
+            Some((Cursor::new(elf.bytes_of(&table)?), names))
+        });
+        let (mut left, names) = table.unwrap_or((Cursor::new(&[]), &[]));
+        iter::from_fn(move || {
+            let symbol: Symbol = left.take()?;
+            Some((symbol, text(names, symbol.name).unwrap_or(b"")))
+        })
+    }
+    /// All sections with their names.
+    fn sections(&self) -> Option<impl IntoIterator<Item = (&'a [u8], Section)> + use<'a>> {
+        let mut left = self.headers()?;
+        let names = self.section_nr(self.header.section_names.into())?;
+        let names = self.bytes_of(&names)?;
+        Some(iter::from_fn(move || {
+            let section: Section = left.take()?;
+            Some((text(names, section.name).unwrap_or(b""), section))
+        }))
+    }
+    fn headers(&self) -> Option<Cursor<'a>> {
+        let header = &self.header;
+        if usize::from(header.section_len) != size_of::<Section>() {
+            return None;
+        }
+        let len = u64::from(header.section_count).checked_mul(size_of::<Section>() as u64)?;
+        let there = FileRange::new(header.sections, len, self.file.len() as u64)?;
+        Some(Cursor::new(bytes_of_range(self.file, there)?))
+    }
+    fn section_nr(&self, nr: u32) -> Option<Section> {
+        let mut left = self.headers()?;
+        iter::from_fn(|| left.take()).nth(index(nr.into()))
+    }
+    fn bytes_of(&self, section: &Section) -> Option<&'a [u8]> {
+        /// It takes no room in the file, whatever its header says.
+        const ZEROS: u32 = 8;
+        if section.kind == ZEROS {
+            return None;
+        }
+        let there = FileRange::new(section.offset, section.len, self.file.len() as u64)?;
+        bytes_of_range(self.file, there)
+    }
     /// `None` if they aren't all in the file.
     ///
     /// Each part of a note is padded to four bytes, also in a segment that is aligned to 8, where
@@ -249,6 +351,11 @@ impl<'a> Elf<'a> {
     pub fn notes(&self, of: &Segment) -> Option<Notes<'a>> {
         Some(Notes(Cursor::new(self.contents(of)?)))
     }
+}
+/// Bare: a section full of names, and one of them.
+fn text(names: &[u8], at: u32) -> Option<&[u8]> {
+    let name = Cursor::starting(names, index(at.into()))?.text()?;
+    Some(name.to_bytes())
 }
 /// Bare: a file, and a part of it.
 fn bytes_of_range(file: &[u8], there: FileRange) -> Option<&[u8]> {

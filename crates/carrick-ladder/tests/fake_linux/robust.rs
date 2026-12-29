@@ -593,34 +593,28 @@ fn an_entry_with_unreadable_next_marks_its_lock_and_stops() {
     )
 }
 
-/// The dead thread owns lock A and lock B. Who is woken for A takes it over and puts it into a
-/// list of its own, as every robust `pthread_mutex_t` does. Lock B must still be marked.
+/// Whoever leaves owns lock A and lock B. Who is woken for A takes it over and puts it into a list of its own, as every robust
+/// `pthread_mutex_t` does. Lock B must still be marked.
+///
+/// The owner is held as it's about to read where its list goes on behind A. If it had marked A before that, the next owner puts A into its own
+/// list now. The entries are in another page than the locks, and the memory has lost its first page before the fork.
 #[test]
 fn the_next_owner_relinks_the_entry() {
-    let head = u64::from(AREA);
+    let lost = u64::from(AREA);
+    let head = lost + PAGE as u64;
     let page2 = head + PAGE as u64;
     let offset = (0u64).wrapping_sub(PAGE as u64);
     let (a, b) = (page2 + 0x40, page2 + 0x80);
     let (word_a, word_b) = (head + 0x40, head + 0x80);
     let its_head = head + 0x200;
     let mut all = Family::new();
-    let copy = all.here();
-    all.ends();
     let owner = all.here();
     all.does([SET_ROBUST_LIST, head, HEAD_LEN]);
     all.comes_to(FIRST);
     all.0.push(Step::Call([EXIT_GROUP, 5, 0]));
-    let child = all.here();
-    // Only the first page of the two gets into this process's table.
-    all.0.push(Step::Store(head + 16, 0));
-    super::very_many_mappings(&mut all, 100);
-    all.adds(owner, 3, NUMBER);
-    all.comes_to(SECOND);
-    all.forks(copy, 4);
-    all.ends();
     let begins = all.here();
-    let there = UserVa::new(head).expect("a user address");
-    let len = with_a_fourth(2 * PAGE as u32, SHARED | FIXED | ANONYMOUS);
+    let there = UserVa::new(lost).expect("a user address");
+    let len = with_a_fourth(3 * PAGE as u32, SHARED | FIXED | ANONYMOUS);
     all.asks([MMAP, with_a_third(AREA, 3), len], there.into());
     for (at, what) in [
         (head, a),
@@ -628,46 +622,48 @@ fn the_next_owner_relinks_the_entry() {
         (head + 16, 0),
         (a, b),
         (b, head),
-        (word_a, 3 | FUTEX_WAITERS),
-        (word_b, 3 | FUTEX_WAITERS),
+        (word_a, 2 | FUTEX_WAITERS),
+        (word_b, 2 | FUTEX_WAITERS),
         (its_head, its_head),
     ] {
         all.0.push(Step::Store(at, what))
     }
-    all.forks(child, 2);
-    all.does(futex(word_a as u32, WAIT, (3 | FUTEX_WAITERS) as u32));
+    all.asks([MUNMAP, lost, PAGE as u64], ().into());
+    all.forks(owner, 2);
+    all.does(futex(word_a as u32, WAIT, (2 | FUTEX_WAITERS) as u32));
     all.finds_at(word_a, FUTEX_OWNER_DIED | FUTEX_WAITERS);
+    all.comes_to(SECOND);
     // It has lock A now, and puts it into its own list.
     all.0.push(Step::Store(word_a, 1));
     all.0.push(Step::Store(a, its_head));
     all.0.push(Step::Call(futex(
         word_b as u32,
         WAIT,
-        (3 | FUTEX_WAITERS) as u32,
+        (2 | FUTEX_WAITERS) as u32,
     )));
     all.finds_at(word_b, FUTEX_OWNER_DIED | FUTEX_WAITERS);
     all.waits_for_one_that(2, 5 << 8);
     all.ends();
     alone("robust::the_next_owner_relinks_the_entry", || {
-        let (mut host, mut slow) = (linux_then(2), Slow::new(PAGE));
-        let sorted = |h: &Host| {
-            let mut v: Vec<_> = h.held().into_iter().map(|(_, at)| at).collect();
-            v.sort();
-            v
-        };
+        let (mut host, mut slow) = (linux_with(2), Slow::new(PAGE));
         host.hold(FIRST);
         host.hold(SECOND);
         launch_linux(&mut host, 1, [0; 3], &program(&all.0, begins.0));
         slow.serve(&mut host, |_, _| ());
-        assert_eq!(sorted(&host), vec![FIRST, SECOND], "before the fork");
-        host.hold(Host::IN_FORK);
-        host.let_go(SECOND);
-        slow.serve(&mut host, |_, _| ());
-        assert_eq!(sorted(&host), vec![FIRST, Host::IN_FORK], "in the fork");
+        only_one_is_at(&host, FIRST);
+        host.hold(a);
         host.let_go(FIRST);
         slow.serve(&mut host, |_, _| ());
-        assert_eq!(sorted(&host), vec![Host::IN_FORK], "the walk waits");
-        host.let_go(Host::IN_FORK);
+        let held = host.held();
+        assert!(
+            held.iter().any(|(_, at)| *at == a),
+            "the owner is about to read where its list goes on: {held:?}"
+        );
+        // If the next owner is awake already, it goes first.
+        host.hold_nobody_else(a);
+        host.let_go(SECOND);
+        slow.serve(&mut host, |_, _| ());
+        host.let_go(a);
         slow.serve(&mut host, |_, _| ());
         let &(_, news) = slow.news.last().expect("the launch");
         assert_eq!(
@@ -797,6 +793,100 @@ fn a_robust_list_goes_on_without_memory() {
     all.ends();
 
     alone("robust::a_robust_list_goes_on_without_memory", || {
+        without_memory_from(SECOND, &program(&all.0, begins.0))
+    })
+}
+
+/// A child leaves that hasn't touched its list since the fork, and not the lock that it shares with its parent either. Their pages are there,
+/// and only the child has no page tables for them. There is no memory for those, and it takes none: the lock is marked, and the child ends as
+/// it wanted to.
+///
+/// The list is far from all else, so it needs tables of its own. The lock's memory has lost its first page before the fork.
+fn leaves_what_is_there(name: &str, head: u32) {
+    let first_page = head & !(PAGE as u32 - 1);
+    let head = u64::from(head);
+    let lock = u64::from(AREA) + PAGE as u64;
+    let word = lock + WORD_OFFSET;
+    let mut all = Family::new();
+    let child = all.here();
+    all.does([SET_ROBUST_LIST, head, HEAD_LEN]);
+    all.comes_to(FIRST);
+    all.comes_to(SECOND);
+    all.ends();
+
+    let begins = all.here();
+    all.maps([first_page, 2 * PAGE as u32], 3, 0, true);
+    let there = UserVa::new(AREA.into()).expect("a user address");
+    let len = with_a_fourth(2 * PAGE as u32, SHARED | FIXED | ANONYMOUS);
+    all.asks([MMAP, with_a_third(AREA, 3), len], there.into());
+    // Whoever takes this page for the lock's finds that it's nobody's.
+    all.0.push(Step::Store(AREA.into(), head));
+    all.0.push(Step::Store(u64::from(AREA) + WORD_OFFSET, 0));
+    all.0.push(Step::Store(head, lock));
+    all.0.push(Step::Store(head + 8, WORD_OFFSET));
+    all.0.push(Step::Store(head + 16, 0));
+    all.0.push(Step::Store(lock, head));
+    all.0.push(Step::Store(word, 2));
+    all.asks([MUNMAP, AREA.into(), PAGE as u64], ().into());
+    all.forks(child, 2);
+    all.waits_for_a_good_one(2);
+    all.finds_at(word, FUTEX_OWNER_DIED);
+    all.ends();
+
+    alone(name, || {
+        without_memory_from(SECOND, &program(&all.0, begins.0))
+    })
+}
+#[test]
+fn a_mark_takes_no_memory_if_the_page_is_there() {
+    leaves_what_is_there(
+        "robust::a_mark_takes_no_memory_if_the_page_is_there",
+        0x5000_0000,
+    )
+}
+/// The list's record begins 8 bytes before the end of a page.
+#[test]
+fn a_list_across_two_pages_takes_no_memory() {
+    leaves_what_is_there(
+        "robust::a_list_across_two_pages_takes_no_memory",
+        0x5000_0000 + PAGE as u32 - 8,
+    )
+}
+
+/// A child is refused a page, and ends of it. It has a lock that it shares with its parent, and hasn't touched it since the fork. That page is
+/// there, so the lock is marked all the same.
+#[test]
+fn a_refused_program_marks_what_is_there() {
+    const OTHER: u32 = 0x6000_0000;
+    let head = u64::from(AREA);
+    let lock = head + 0x40;
+    let word = lock + WORD_OFFSET;
+    let mut all = Family::new();
+    let child = all.here();
+    all.maps([OTHER, PAGE as u32], 3, 0, true);
+    all.does([SET_ROBUST_LIST, head, HEAD_LEN]);
+    all.comes_to(FIRST);
+    all.comes_to(SECOND);
+    all.0.push(Step::Store(OTHER.into(), 1));
+    all.ends();
+    let begins = all.here();
+    let there = UserVa::new(head).expect("a user address");
+    let len = with_a_fourth(PAGE as u32, SHARED | FIXED | ANONYMOUS);
+    all.asks([MMAP, with_a_third(AREA, 3), len], there.into());
+    for (at, what) in [
+        (head, lock),
+        (head + 8, WORD_OFFSET),
+        (head + 16, 0),
+        (lock, head),
+        (word, 2),
+    ] {
+        all.0.push(Step::Store(at, what))
+    }
+    all.forks(child, 2);
+    all.waits_for_one_that(2, SIGKILL);
+    all.finds_at(word, FUTEX_OWNER_DIED);
+    all.ends();
+    alone("robust::a_refused_program_marks_what_is_there", || {
         without_memory_from(SECOND, &program(&all.0, begins.0))
     })
 }
@@ -964,10 +1054,24 @@ fn a_pending_lock_is_marked_when_an_entry_has_no_memory() {
     )
 }
 
+/// Locks on a private page that a fork has left with two programs. A mark there needs a copy of the page, so it waits for whoever changes or
+/// forks the space. One in shared memory doesn't. The page is near the program's code, so a fork has no more tables to copy for it.
+const OWN_LOCKS: u32 = 0x50_0000;
+/// Whoever forks after this has a list of these locks, one for each owner, and `next` behind them.
+fn has_locks_of_their_own(all: &mut Family, next: u64, owners: impl IntoIterator<Item = u64>) {
+    all.maps([OWN_LOCKS, PAGE as u32], 3, 0, true);
+    let mut lock = u64::from(OWN_LOCKS);
+    for owner in owners {
+        all.0.push(Step::Store(lock, lock + 0x10));
+        all.0.push(Step::Store(lock + WORD_OFFSET, owner));
+        lock += 0x10
+    }
+    all.0.push(Step::Store(lock - 0x10, next))
+}
 /// What the owner's process has done with the pages of its robust list before ending.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Before {
-    /// Its page table has no entry for the list's page yet.
+    /// Its page table has no entry for the list's page yet, which is in shared memory.
     NothingTouched,
     /// The list starts with a private COW lock that needs a copy before the shared lock.
     PrivateLockFirst,
@@ -1020,6 +1124,7 @@ fn an_owner_ends_beside_a_fork(before: Before) {
     all.forks(child, 2);
     all.does(futex(word as u32, WAIT, (3 | FUTEX_WAITERS) as u32));
     all.finds_at(word, FUTEX_OWNER_DIED | FUTEX_WAITERS);
+    all.comes_to(THIRD);
     all.waits_for_one_that(2, 5 << 8);
     all.ends();
     let (mut host, mut slow) = (linux_then(2), Slow::new(PAGE));
@@ -1047,15 +1152,22 @@ fn an_owner_ends_beside_a_fork(before: Before) {
         vec![FIRST, Host::IN_FORK],
         "child paused mid-fork at IN_FORK: {before:?}"
     );
-    // Release `owner`: it calls `exit_group(5)` and hits `layout.is_forking = true` while walking
-    // its robust list.
+    // Release `owner`: it calls `exit_group(5)`, and walks its robust list while `layout.is_forking = true`. If all of the list is in shared
+    // memory, nothing there waits for the fork, and whoever waits for the lock hears of it now.
+    host.hold(THIRD);
     host.let_go(FIRST);
     slow.serve(&mut host, |_, _| ());
+    let mut want = vec![Host::IN_FORK];
+    if before == Before::NothingTouched {
+        want.push(THIRD)
+    }
+    want.sort();
     assert_eq!(
         sorted(&host),
-        vec![Host::IN_FORK],
-        "owner waits on Space::change while child is mid-fork: {before:?}"
+        want,
+        "who has gone on while child is mid-fork: {before:?}"
     );
+    host.let_go(THIRD);
     host.let_go(Host::IN_FORK);
     slow.serve(&mut host, |_, _| ());
     let &(_, news) = slow.news.last().expect("the launch");
@@ -1176,7 +1288,7 @@ fn is_killed_in_its_farewell(by: By, name: &str) {
     let num_killer = NUMBER + 0x20;
     all.adds(killer, 3, num_killer);
     for (at, what) in [
-        (head, shared),
+        (head, OWN_LOCKS.into()),
         (head + 8, WORD_OFFSET),
         (head + 16, 0),
         (shared, head),
@@ -1210,6 +1322,7 @@ fn is_killed_in_its_farewell(by: By, name: &str) {
     for at in [wake_b, wake_w] {
         all.0.push(Step::Store(u64::from(at), 0))
     }
+    has_locks_of_their_own(&mut all, shared, [5]);
     all.forks(waiter, 2);
     all.does(futex(wake_w, WAIT, 0));
     super::very_many_mappings(&mut all, 100);
@@ -1486,7 +1599,7 @@ fn run_behind_computing_programs(test_name: &str, siblings: usize) {
             .into(),
     );
     for (at, what) in [
-        (head, shared),
+        (head, OWN_LOCKS.into()),
         (head + 8, WORD_OFFSET),
         (head + 16, 0),
         (shared, head),
@@ -1497,6 +1610,9 @@ fn run_behind_computing_programs(test_name: &str, siblings: usize) {
     ] {
         all.0.push(Step::Store(at, what))
     }
+    // Its siblings have one each, too. Otherwise they would go at once, and tell the one that forks.
+    let siblings = (0..siblings as u64).map(|n| 6 + n);
+    has_locks_of_their_own(&mut all, shared, [2].into_iter().chain(siblings));
     all.forks(owner, 2);
     all.forks(spinner, 3);
     all.forks(spinner, 4);

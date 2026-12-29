@@ -49,6 +49,9 @@ const TABLE: &[Row] = &[
         "carrick-wire"], NONE),
     ("carrick-elf", &["carrick-wire"], NONE),
     ("carrick-machine", &["carrick-wire", "carrick-elf"], &["libc"]),
+    // They look into a kernel from outside. No embedder needs them, so none gets them.
+    ("carrick-inspect", &["carrick-elf", "carrick-machine", "carrick-wire"], &["addr2line", "gimli", "rustc-demangle", "sha2"]),
+    ("carrick-look", &["carrick-inspect", "carrick-machine", "carrick-wire"], NONE),
     ("carrick-cpu-model", &["carrick-wire"], NONE),
     ("carrick-kvm", ENGINE, &["kvm-bindings", "kvm-ioctls", "libc"]),
     ("carrick-hvf", ENGINE, &["applevisor-sys", "libc"]),

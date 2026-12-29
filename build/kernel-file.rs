@@ -1,7 +1,9 @@
 //! Links a kernel file the way its CPU leaf says. A package in `crates` whose program is one has
 //! `build = "../../build/kernel-file.rs"`, or calls it from a script of its own. A package elsewhere has a copy. All that it needs
 //! is the CPU's crate among its own dependencies.
-use std::env;
+use std::{env, fs, path::Path};
+
+const NO_TABLES: &str = "SECTIONS { /DISCARD/ : { *(.eh_frame .eh_frame.*) } }\n";
 
 pub fn main() {
     println!("cargo:rerun-if-changed=../../build/kernel-file.rs");
@@ -31,7 +33,24 @@ pub fn main() {
         return;
     }
     println!("cargo:rerun-if-changed={script}");
+    println!("cargo:rerun-if-env-changed=CARRICK_KERNEL_WITH_NAMES");
+    // Nobody may tell Cargo that the planted mistake matters here. There are thousands of them, and each would build its kernel anew.
+    if wrong("EachMistakeBuildsItsKernel") {
+        println!("cargo:rerun-if-env-changed=CARRICK_PLANTED");
+    }
+    if env::var_os("CARRICK_KERNEL_WITH_NAMES").is_none() {
+        without_tables(&var("OUT_DIR"));
+    }
     println!("cargo:rustc-link-arg-bins=-T{script}");
     // It runs at the one place that its script says.
     println!("cargo:rustc-link-arg-bins=--no-pie");
+}
+/// How to follow a stack is only for tools on the host. Every kernel is compiled with that, and only a file with names keeps it: see
+/// `.cargo/config.toml`. The first script that has a place for a section gets it, so this one comes before the CPU's.
+fn without_tables(out: &str) {
+    let script = Path::new(out).join("no-tables.ld");
+    if let Err(why) = fs::write(&script, NO_TABLES) {
+        println!("cargo::error={}: {why}", script.display());
+    }
+    println!("cargo:rustc-link-arg-bins=-T{}", script.display());
 }

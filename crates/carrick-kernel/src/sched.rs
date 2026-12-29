@@ -12,22 +12,22 @@ use crate::{
     worked::{Account, Leaves, Usage, Worked},
 };
 use carrick_arch::{Arch, CpuHead, CpuId, HaltCode, KernelStack, LockOf, SavedSp, Ticks};
-use carrick_mem::{Memory, Note, Ref, STEPS_IN_ONE_HOLD, Space, Sys};
+use carrick_mem::{Memory, Note, Pocket, PocketSize, Ref, STEPS_IN_ONE_HOLD, Space, Sys};
 use carrick_sync::{
     AlarmIs, At, ChangeL, Clock, CpuL, Current, Drain, DrainList, Keep, Keeps, Law, Level, Locked,
     MaySleep, MembersL, OnCpu, Owed, Platform, RawLock, Spin, SpinLock, Timers, Top, Words,
     is_apart,
 };
 use carrick_wire::{
-    Count, CrashRecord, Doing, EndOfSleep, Errand, Event, Noted, Out, Stumble, WakeKind, check,
-    must, stop, stumbling, wrong,
+    Count, CrashRecord, Doing, EndOfSleep, Errand, Event, Noted, Out, Stumble, ThreadMap, WakeKind,
+    check, must, stop, stumbling, wrong,
 };
 use core::{
     cell::{Cell, UnsafeCell},
     cmp::Ordering,
     hint::{black_box, spin_loop},
     marker::PhantomData,
-    mem::{self, ManuallyDrop},
+    mem::{self, ManuallyDrop, offset_of},
     ptr::{self, NonNull},
     sync::atomic::{
         AtomicPtr, AtomicU32, AtomicU64,
@@ -106,6 +106,8 @@ pub struct ThisCpu<S: Sys> {
     /// True when the current `give_way` came from a voluntary `Cx::give_way` (`sched_yield`).
     pub(crate) voluntary_yield: Cell<bool>,
     drain_list: DrainList,
+    /// The free memory that this CPU keeps for itself. It may sleep with that: whoever wants it wakes the CPU.
+    pub(crate) pocket: UnsafeCell<Pocket<S>>,
     /// The space that is active here. So a space outlives every CPU that is on it.
     space: Cell<Option<Ref<Space<S>>>>,
     pub(crate) ground: Ground<S>,
@@ -175,6 +177,7 @@ impl<S: Sys> ThisCpu<S> {
             slice_ended: Cell::new(false),
             voluntary_yield: Cell::new(false),
             drain_list: DrainList::new(),
+            pocket: UnsafeCell::new(Pocket::empty()),
             space: Cell::new(None),
             ground,
             thread: Cell::new(0),
@@ -213,8 +216,11 @@ impl<S: Sys> ThisCpu<S> {
                 drain_here::<S>(at);
                 (0..10_000).for_each(|_| spin_loop()); // time enough for the host to answer
             }
+            if wrong!(AnswersThenClears) {
+                _ = self.ground.memory.frames.empty_pocket_if_asked(at)
+            }
             // First of all, or we'd lose what comes while we look.
-            let came = S::A::cpu().pending.swap(0, SeqCst);
+            let came = S::take_pending();
             if came & !CpuHead::ALARM != 0 {
                 self.came.set(true)
             }
@@ -224,6 +230,10 @@ impl<S: Sys> ThisCpu<S> {
             }
             if !wrong!(LooksThenClears) {
                 drain_here::<S>(at);
+            }
+            // Whoever wants the pages in this CPU's pocket has noted that before it rang. What has just come back may be among them.
+            if !wrong!(AnswersThenClears) {
+                _ = self.ground.memory.frames.empty_pocket_if_asked(at)
             }
             let now = S::A::now();
             let timer_due = self.timer_alarm.get().is_some_and(|at| at <= now);
@@ -416,6 +426,16 @@ impl<A: Arch> Sys for Real<A> {
     fn memory() -> &'static Memory<Self> {
         ThisCpu::<Self>::mine().ground.memory
     }
+    fn with_pocket<R>(f: impl FnOnce(&mut Pocket<Self>) -> R) -> Option<R> {
+        // SAFETY: only its own CPU ever borrows it, and `f` neither sleeps nor borrows it again.
+        Some(f(unsafe { &mut *ThisCpu::<Self>::mine().pocket.get() }))
+    }
+    fn pocket_size() -> PocketSize {
+        ThisCpu::<Self>::mine().ground.pocket
+    }
+    fn drains(at: &mut At<'_, Drain>) {
+        drain_here::<Self>(at)
+    }
     fn count(what: Count) {
         count::<Self>(what)
     }
@@ -455,6 +475,13 @@ impl<A: Arch> Sys for Real<A> {
             && let Some(errand) = errand::<A>()
         {
             errand.is(what)
+        }
+    }
+    fn is_about_nothing() {
+        if cfg!(carrick_planted)
+            && let Some(errand) = errand::<A>()
+        {
+            errand.was_none()
         }
     }
     fn notes(what: Noted) {
@@ -633,6 +660,11 @@ unsafe impl<A: Arch> Platform for Real<A> {
         };
         tries < 100 && A::cpu().pending.load(Relaxed) & !can_wait == 0
     }
+    fn looks_at_one() {
+        if cfg!(debug_assertions) {
+            A::looks_at_one()
+        }
+    }
     fn stumbles(what: Stumble) -> bool {
         cfg!(carrick_planted) && errand::<A>().is_some_and(|errand| errand.stumbles(what))
     }
@@ -755,6 +787,8 @@ pub struct Seat {
     /// Whose seat this is: a [`Thread`], and the thread's one count on itself. Null until it [`may_run`].
     thread: Cell<*const ()>,
     state: Cell<SeatState>,
+    /// How many turns on a CPU it has begun. Nobody in the kernel reads it. A tool on the host reads the stack between two looks at it.
+    turns: AtomicU64,
     /// Its neighbours in the run queue, which only change under that one's lock. The first one there has nobody
     /// before it, and neither has one that isn't there.
     before: Cell<Option<NonNull<Seat>>>,
@@ -809,14 +843,28 @@ enum QueueOf {
     Common,
     Cpu(CpuId),
 }
+/// A tool on the host reads it too, so it's one byte whatever the compiler thinks: [`Seat::shown_to`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
 enum SeatState {
     /// It has never run, or it runs. Either way nobody may queue it.
     Away,
-    /// No CPU is on its stack.
+    /// No CPU is on its stack, and somebody has to wake it.
     Saved,
     /// It is in the run queue.
     Queued,
+    /// No CPU is on its stack, and nobody has to wake it: it is on its way into the run queue, or a CPU has just taken it from there.
+    Between,
+}
+impl SeatState {
+    /// What it is for that short time. A tool on the host tells the two apart, and the kernel needn't.
+    fn between() -> SeatState {
+        if wrong!(WhoeverIsBetweenSleeps) {
+            SeatState::Saved
+        } else {
+            SeatState::Between
+        }
+    }
 }
 // SAFETY: every cell belongs to one CPU at a time, as the type says. The run queue's lock, and the
 // thread's word, hand them on.
@@ -824,6 +872,16 @@ unsafe impl Sync for Seat {}
 // SAFETY: as above. `thread` is a count, which may go anywhere.
 unsafe impl Send for Seat {}
 impl Seat {
+    /// Fills in what `map` says of a thread's seat, which lies `behind` its links.
+    ///
+    /// Bare: a count of bytes.
+    pub(crate) const fn shown_to(map: &mut ThreadMap, behind: usize) {
+        map.saved = (behind + offset_of!(Seat, saved)) as u64;
+        map.state = (behind + offset_of!(Seat, state)) as u64;
+        map.turns = (behind + offset_of!(Seat, turns)) as u64;
+        map.away = SeatState::Away as u64;
+        map.asleep = SeatState::Saved as u64;
+    }
     /// For a thread that hasn't been started.
     pub(crate) fn new() -> Seat {
         Seat {
@@ -831,6 +889,7 @@ impl Seat {
             stack: Cell::new(None),
             thread: Cell::new(ptr::null()),
             state: Cell::new(SeatState::Away),
+            turns: AtomicU64::new(0),
             before: Cell::new(None),
             next: Cell::new(None),
             order: Cell::new(Order(0)),
@@ -1482,7 +1541,7 @@ impl RunQueue {
             "a thread is in the run queue twice",
         );
         check(
-            was == SeatState::Saved,
+            was != SeatState::Away,
             "a thread was queued before it was saved",
         );
         let order = match joins {
@@ -1708,7 +1767,7 @@ impl RunQueue {
         };
         self.lets_go(this, leaves, clock);
         check(
-            this.state.replace(SeatState::Queued) == SeatState::Saved,
+            this.state.replace(SeatState::Queued) == SeatState::between(),
             "a thread goes on a visit before it was saved",
         );
         let alone = CpuSet::only(on);
@@ -1930,7 +1989,7 @@ impl RunQueue {
         let this = unsafe { seat.as_ref() };
         this.in_queue.set(None);
         this.hurried.set(false);
-        this.state.set(SeatState::Saved);
+        this.state.set(SeatState::between());
         // Its visit is over, also if another CPU has it because it was killed.
         if let Some(usually) = this.usually.take()
             && !wrong!(AVisitorStays)
@@ -2585,7 +2644,7 @@ pub(crate) fn may_run<A: Arch>(thread: Ref<Thread<Real<A>>>) {
     let this = unsafe { thread.as_ref() };
     let seat = this.seat();
     check(
-        seat.state.replace(SeatState::Saved) == SeatState::Away && seat.thread.get().is_null(),
+        seat.state.replace(SeatState::between()) == SeatState::Away && seat.thread.get().is_null(),
         "a thread was started twice",
     );
     if let Some(program) = &this.program {
@@ -2666,23 +2725,23 @@ impl<A: Arch> Desk<A> {
         crash: &'static CrashRecord,
         lengths: Lengths,
     ) -> &'static Desk<A> {
-        let desk = Desk {
-            cpu: ThisCpu::new(A::now(), ground, lengths.brake),
-            queue,
-            checker,
-            asks: Cell::new(false),
-            told: Cell::new(0),
-            crash,
-            seat: Cell::new(None),
-            own: Cell::new(SavedSp(0)),
-            left: Cell::new(None),
-            steps: Cell::new(0),
-            objects: Cell::new(0),
-            slice_ticks: lengths.slice,
-        };
         // SAFETY: the caller's.
         unsafe {
-            place.write(desk);
+            // Written where it's made: it's too large to lie on the stack twice.
+            place.write(Desk {
+                cpu: ThisCpu::new(A::now(), ground, lengths.brake),
+                queue,
+                checker,
+                asks: Cell::new(false),
+                told: Cell::new(0),
+                crash,
+                seat: Cell::new(None),
+                own: Cell::new(SavedSp(0)),
+                left: Cell::new(None),
+                steps: Cell::new(0),
+                objects: Cell::new(0),
+                slice_ticks: lengths.slice,
+            });
             A::cpu().set_kernel(place.cast());
         }
         Self::here()
@@ -2826,6 +2885,7 @@ impl<A: Arch> Desk<A> {
                         let allowed = self.queue.with(&mut at, |queue, _| {
                             // SAFETY: didn't sleep, still owned by this CPU.
                             let this = unsafe { seat.as_ref() };
+                            this.state.set(SeatState::between());
                             queue.goes_on(this, me, A::now());
                             queue.may_run_on(this, me)
                         });
@@ -2845,7 +2905,7 @@ impl<A: Arch> Desk<A> {
                         if self.cpu.woke.replace(Woke::Nobody) == Woke::AndGoesOn {
                             seat.as_ref().shown.set(Shown::Nothing)
                         }
-                        seat.as_ref().state.set(SeatState::Saved);
+                        seat.as_ref().state.set(SeatState::between());
                         ready_at_end::<A>(seat, &mut at.lend())
                     }
                     None
@@ -2854,7 +2914,7 @@ impl<A: Arch> Desk<A> {
                 Left::StepsBack => {
                     // SAFETY: as above.
                     let action = unsafe {
-                        seat.as_ref().state.set(SeatState::Saved);
+                        seat.as_ref().state.set(SeatState::between());
                         let me = self.cpu.id();
                         self.queue.with(&mut at, |queue, _| {
                             queue.put_from(seat, Joins::AtTheEnd, Some(me), None, A::now)
@@ -2869,7 +2929,7 @@ impl<A: Arch> Desk<A> {
                         // it in this hold.
                         unsafe {
                             let this = seat.as_ref();
-                            this.state.set(SeatState::Saved);
+                            this.state.set(SeatState::between());
                             // In here, because whoever ends its process looks here after that. So one of the two sees the other.
                             let is_killed = this.thread::<A>().as_ref().is_prompt_common()
                                 && !wrong!(AKilledVisitorWaits);
@@ -3106,6 +3166,11 @@ impl<A: Arch> Desk<A> {
             (this, this.thread::<A>().as_ref())
         };
         this.state.set(SeatState::Away);
+        // Release: whoever sees this turn sees the state as well. The switch below has a barrier, so nothing on its stack changes before.
+        let turns = this.turns.load(Relaxed).wrapping_add(1);
+        if !wrong!(ATurnLeavesNoTrace) {
+            this.turns.store(turns, Release)
+        }
         if !wrong!(OnlyItsFirstCpuIsKnown) || thread.space.load(Relaxed).is_null() {
             this.cpu.moved_to(self.cpu.id())
         }
@@ -3218,6 +3283,17 @@ mod tests {
             [0, 1, 2, 3].map(|n| queue.take(CpuId(0), Ticks(0)) == Some(NonNull::from(&all[n])));
         assert_eq!(order, [true; 4]);
         assert_eq!(queue.take(CpuId(0), Ticks(0)), None);
+    }
+    /// Whoever looks from outside sees one byte. A thread that a CPU has taken runs in a moment, and waits for nobody.
+    #[test]
+    fn a_thread_that_a_cpu_has_taken_doesnt_sleep() {
+        let mut queue = RunQueue::new(1);
+        let thread = seat(CpuId(0));
+        assert_eq!(thread.state.get(), SeatState::Saved);
+        put(&mut queue, &thread);
+        assert_eq!(thread.state.get(), SeatState::Queued);
+        assert!(queue.take(CpuId(0), Ticks(0)).is_some());
+        assert_eq!(thread.state.get(), SeatState::Between, "it is about to run");
     }
     #[test]
     fn no_cpu_sleeps_beside_a_thread() {

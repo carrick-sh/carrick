@@ -174,6 +174,10 @@ pub const TOY: &[Spec] = &[
         kind: ProgramKind::Toy,
     },
     Spec {
+        name: "toy_jams",
+        kind: ProgramKind::Toy,
+    },
+    Spec {
         name: "clock_sleeps",
         kind: ProgramKind::ToyWithAClock,
     },
@@ -483,6 +487,15 @@ pub struct Rounds(pub u32);
 /// How often a timed program starts in one turn, one after the other.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Starts(pub u32);
+/// So many times Docker's time may carrick take for this row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Limit(pub u32);
+impl Limit {
+    /// D7: slices 1 to 4, with two CPUs on each side.
+    pub const TWO: Limit = Limit(2);
+    /// Slice 5, check 4 (#5400, #5401): with eight CPUs on each side.
+    pub const FOUR: Limit = Limit(4);
+}
 /// A program that `against-docker` times, and how.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Timed {
@@ -499,12 +512,15 @@ pub struct Timed {
     pub touches: Option<Touches>,
     /// So many pairs of threads wake each other in turn, and only `pairs` hears of them.
     pub pairs: Option<u32>,
+    /// So many processes each write and read one byte on a pipe of their own, and only `bytes_alone` hears of them.
+    pub alone: Option<u32>,
     /// What its children come beside, and only `forks_busy` hears of it.
     pub beside: Option<Beside>,
     /// What its threads want of each other, and only `contended` and `trees` hear of that.
     pub threads: Option<InTheWay>,
     pub starts: Starts,
     pub finds: Finds,
+    pub limit: Limit,
 }
 /// What is in the image of a [`Runs::Line`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -763,10 +779,12 @@ impl Timed {
             takes: 0,
             touches: None,
             pairs: None,
+            alone: None,
             beside: None,
             threads: None,
             starts: Starts(1),
             finds: Finds::OnlyItsOwn,
+            limit: Limit::TWO,
         }
     }
     const fn line(
@@ -783,10 +801,12 @@ impl Timed {
             takes: 0,
             touches: None,
             pairs: None,
+            alone: None,
             beside: None,
             threads: None,
             starts: Starts(1),
             finds: Finds::OnlyItsOwn,
+            limit: Limit::TWO,
         }
     }
     const fn forks_with(name: &'static str, mib: u32, then: Then, rounds: Rounds) -> Timed {
@@ -821,6 +841,13 @@ impl Timed {
             name,
             pairs: Some(pairs),
             ..Timed::plain("pairs", Some(Rounds(200_000)))
+        }
+    }
+    const fn alone(name: &'static str, count: u32) -> Timed {
+        Timed {
+            name,
+            alone: Some(count),
+            ..Timed::plain("bytes_alone", Some(Rounds(3_000_000)))
         }
     }
     const fn beside(name: &'static str, child: Child, busy: Busy, rounds: Rounds) -> Timed {
@@ -914,13 +941,14 @@ impl Timed {
     /// What it hears of its rounds, and of whatever it needs for them.
     pub fn args(&self) -> Vec<String> {
         let rounds = self.rounds.map(|Rounds(rounds)| rounds.to_string());
-        let rest = (self.pairs, self.beside, self.threads);
+        let rest = (self.pairs, self.alone, self.beside, self.threads);
         let rounds = rounds.map(|rounds| match (self.touches, rest) {
             (Some(touches), _) => touches.word(&rounds),
-            (None, (Some(pairs), _, _)) => format!("{rounds} {pairs}"),
-            (None, (None, Some(beside), _)) => beside.word(&rounds),
-            (None, (None, None, Some(threads))) => threads.word(&rounds),
-            (None, (None, None, None)) => rounds,
+            (None, (Some(pairs), _, _, _)) => format!("{rounds} {pairs}"),
+            (None, (None, Some(alone), _, _)) => format!("{rounds} {alone}"),
+            (None, (None, None, Some(beside), _)) => beside.word(&rounds),
+            (None, (None, None, None, Some(threads))) => threads.word(&rounds),
+            (None, (None, None, None, None)) => rounds,
         });
         let brings = match self.runs {
             Runs::Ours { brings, .. } => brings,
@@ -1095,6 +1123,44 @@ pub const TIMED: &[Timed] = &[
         )
     },
 ];
+/// What slice 5 closes with on 8 CPUs (#5400 check 4, #5401): eight independent processes or shells at once, each under four times Docker's time.
+pub const TIMED_EIGHT: &[Timed] = &[
+    // Eight processes each write and read one byte on a pipe of their own, with no sleep or wake between them, to measure 8-way contention on the kernel's lock.
+    Timed {
+        limit: Limit::FOUR,
+        ..Timed::alone("bytes-8-alone", 8)
+    },
+    // Eight Alpine shells each run 200 command substitutions in parallel, checking every result, child exit, and the total count (1,600), to measure 8-way fork/pipe/exit contention.
+    Timed {
+        limit: Limit::FOUR,
+        ..Timed::line(
+            "shells-8",
+            Official::Alpine,
+            "out=$(pids=\"\"; for k in 1 2 3 4 5 6 7 8; do (j=0; while [ $j -lt 200 ]; do x=$(echo $j); [ \"$x\" = \"$j\" ] || exit 1; j=$((j + 1)); done; echo $j) & pids=\"$pids $!\"; done; for p in $pids; do wait $p || exit 1; done) && s=0 && for n in $out; do s=$((s + n)); done && echo \"shells-8: $s\"",
+            Rounds(10),
+        )
+    },
+    // Eight Alpine readers each hash `/etc/alpine-release` 500 times per iteration in parallel, checking every non-empty digest, child exit, and total hashes (80,000), to measure 8-way file-read contention.
+    Timed {
+        limit: Limit::FOUR,
+        ..Timed::line(
+            "reads-8",
+            Official::Alpine,
+            "want=$(md5sum /etc/alpine-release) && [ \"${want%% *}\" != \"d41d8cd98f00b204e9800998ecf8427e\" ] && l=\"\" && j=0 && while [ $j -lt 500 ]; do l=\"$l /etc/alpine-release\"; j=$((j + 1)); done && out=$(pids=\"\"; for k in 1 2 3 4 5 6 7 8; do (j=0; while [ $j -lt 20 ]; do [ \"$(md5sum $l | uniq -c)\" = \"    500 $want\" ] || exit 1; j=$((j + 1)); done; echo $((j * 500))) & pids=\"$pids $!\"; done; for p in $pids; do wait $p || exit 1; done) && s=0 && for n in $out; do s=$((s + n)); done && echo \"reads-8: $s\"",
+            Rounds(10),
+        )
+    },
+    // Eight Alpine three-stage pipelines (`seq 1000 | sort -rn | awk ...`) run 20 iterations in parallel, checking all 1,000 sorted lines, child exits, and total lines (160,000), to measure 8-way pipeline contention.
+    Timed {
+        limit: Limit::FOUR,
+        ..Timed::line(
+            "pipelines-8",
+            Official::Alpine,
+            "out=$(pids=\"\"; for k in 1 2 3 4 5 6 7 8; do (j=0; while [ $j -lt 20 ]; do [ \"$(seq 1000 | sort -rn | awk 'NR==1{a=$1} {t+=$1} END{print NR, a, $1, t}')\" = \"1000 1000 1 500500\" ] || exit 1; j=$((j + 1)); done; echo $((j * 1000))) & pids=\"$pids $!\"; done; for p in $pids; do wait $p || exit 1; done) && s=0 && for n in $out; do s=$((s + n)); done && echo \"pipelines-8: $s\"",
+            Rounds(10),
+        )
+    },
+];
 /// What `against-docker` times only for whoever names it: what a new page costs, with 1, 2, 4 and 8 sides at once. None of them says
 /// whether a slice may close, because no program only touches pages. `docs/design/SLICE4.md`, section 4, says which numbers are good
 /// enough, and said so before anybody had measured any.
@@ -1119,6 +1185,10 @@ pub const MEASURED: &[Timed] = &[
     Timed::pairs("pairs-1", 1),
     Timed::pairs("pairs-4", 4),
 ];
+/// What `bytes_alone` writes if all of its processes have finished these rounds.
+pub fn bytes_alone_says(Rounds(rounds): Rounds, procs: u32) -> String {
+    format!("processes that finished: {procs}\nbytes per process: {rounds}\n")
+}
 /// What `pairs` writes if all of its pairs have finished these rounds.
 pub fn pairs_says(Rounds(rounds): Rounds, pairs: u32) -> String {
     format!(
@@ -1642,6 +1712,24 @@ mod tests {
             "touches-8-processes-apart: 60 256 8 processes apart",
             "pairs-1: 200000 1",
             "pairs-4: 200000 4",
+        ];
+        assert_eq!(told.collect::<Vec<_>>(), want, "what they are told");
+    }
+    /// The 8-CPU rows that close slice 5 (#5400 check 4) each hear their rounds and are judged at 4× Docker.
+    #[test]
+    fn whoever_runs_at_eight_is_told_all() {
+        let told = TIMED_EIGHT.iter().map(|timed| {
+            assert_eq!(timed.limit, Limit::FOUR, "{}", timed.name);
+            let [word] = &timed.args()[..] else {
+                panic!("{} hears one word", timed.name)
+            };
+            format!("{}: {word}", timed.name)
+        });
+        let want = [
+            "bytes-8-alone: 3000000 8",
+            "shells-8: 10",
+            "reads-8: 10",
+            "pipelines-8: 10",
         ];
         assert_eq!(told.collect::<Vec<_>>(), want, "what they are told");
     }

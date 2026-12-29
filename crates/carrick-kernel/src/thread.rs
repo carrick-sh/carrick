@@ -1,24 +1,31 @@
 //! Threads, and what kernel code running on one can reach.
 use crate::{
-    ContainerNr, CpuSet, First, Kernel, Kill, Launch, LeftAt, Moved, Process, ThisCpu, ThreadRole,
-    Trouble, WallWaiters, drain_here,
+    ContainerNr, CpuSet, First, Kernel, Kill, Launch, LeftAt, Moved, Process, Seat, ThisCpu,
+    ThreadRole, Trouble, WallWaiters, drain_here,
     process::{Borrowed, Goes, Lent, Sole},
     trace::{count, trace},
     worked::{Share, Usage},
 };
 use carrick_arch::{Access, Arch, CpuId, PAGE, Rights, Ticks, Trap, UserOp, UserRegs, UserVa};
 use carrick_mem::{
-    AccessError, Bytes, NotTaken, Note, Pooled, Ref, Refusal, Space, SpaceNr, Staying, Sys,
+    AccessError, Bytes, NotTaken, Note, Pool, Pooled, Ref, Refusal, Space, SpaceNr, Staying, Sys,
     TakeError, TouchError, Transfer, Unfilled, UserRange, Whose,
 };
 use carrick_sync::{
     Alert, Alerts, At, AtomPtr, AtomU64, Current, Drain, Gate, Keep, Killed, Law, Level, Locked,
     MembersL, Node, ObjectL, Observer, Top, Word,
 };
-use carrick_wire::{Count, Doing, End, Errand, Event, Out, Racy, Stumble, check, must, wrong};
+use carrick_wire::{
+    Count, Doing, End, Errand, Event, Out, Racy, Stumble, ThreadMap, check, index, must, wrong,
+};
+#[expect(
+    clippy::disallowed_types,
+    reason = "a program's own number, whose partners are the programs that have the page"
+)]
+use core::sync::atomic::AtomicU32;
 use core::{
     marker::PhantomData,
-    mem::ManuallyDrop,
+    mem::{ManuallyDrop, offset_of},
     num::NonZeroUsize,
     ops::Deref,
     ptr::null_mut,
@@ -71,6 +78,17 @@ pub struct Thread<S: Sys> {
     pub(crate) note: Note<S>,
     /// Only a build with planted mistakes keeps anything there.
     pub(crate) errand: Errand,
+}
+impl<S: Sys<Seat = Seat>> Thread<S> {
+    /// Fills in what `map` says of each thread.
+    pub(crate) const fn shown_to(map: &mut ThreadMap) {
+        let behind = Pool::<Thread<S>>::BEHIND_ITS_LINKS;
+        map.list = Pool::<Thread<S>>::LIST as u64;
+        map.after = Pool::<Thread<S>>::AFTER as u64;
+        map.changes = Pool::<Thread<S>>::CHANGES as u64;
+        map.id = (behind + offset_of!(Thread<S>, id)) as u64;
+        Seat::shown_to(map, behind + offset_of!(Thread<S>, word) + Word::<S>::SEAT);
+    }
 }
 /// What a thread runs, on whose behalf.
 pub(crate) struct Program<S: Sys> {
@@ -159,14 +177,13 @@ impl<S: Sys> Thread<S> {
         id: ThreadId,
         seat: S::Seat,
         program: Option<Program<S>>,
-        begin: Begin<S>,
     ) -> Thread<S> {
         Thread {
             id,
             word: Word::new(seat),
             kernel,
             program,
-            begin: Locked::new(NotYet(Some(begin))),
+            begin: Locked::new(NotYet(None)),
             space: S::Ptr::new(null_mut()),
             lent: Gate::new(Lent(false)),
             wall_node: Node::new(),
@@ -178,6 +195,10 @@ impl<S: Sys> Thread<S> {
             note: Note::default(),
             errand: Errand::new(),
         }
+    }
+    /// What it does first. It's large, so it goes straight to where the new thread stays (STACK).
+    pub(crate) fn begins_with(&mut self, begin: Begin<S>) {
+        self.begin = Locked::new(NotYet(Some(begin)))
     }
     /// Any CPU may run it from now on, once this one has opened its last spinlock. Can't fail, and is called once.
     pub(crate) fn start<H: Level>(this: &Ref<Self>, at: &mut At<'_, H>) {
@@ -726,8 +747,16 @@ impl<'a, S: Sys> Cx<'a, S> {
                 match done {
                     Ok(refusal) => {
                         let is_forgotten = match refusal {
-                            Refusal::Repaired => false,
+                            Refusal::Repaired => {
+                                if wrong!(NoFaultIsAnErrand) {
+                                    S::is_about_nothing()
+                                }
+                                false
+                            }
                             Refusal::OldEntry => {
+                                if !wrong!(AnOldEntryIsAnErrand) {
+                                    S::is_about_nothing()
+                                }
                                 count::<S>(Count::StaleRefusal);
                                 wrong!(AnOldEntryIsNoFault)
                             }
@@ -862,6 +891,10 @@ impl<'a, S: Sys> Exiting<'a, S> {
     pub fn at(&mut self) -> At<'_, Drain> {
         self.at.lend()
     }
+    /// For a wait that ends by itself, such as one for a turn. It's killed already, so nothing else would end it.
+    pub fn may_sleep(&mut self) -> (&mut At<'a, Top>, &Current<'a, S>) {
+        (&mut self.at, &self.me)
+    }
     /// Whether the whole process is on its way out, and not only this thread. If one of its threads is about to run another program, only the
     /// others go.
     pub fn its_process_ends(&mut self) -> bool {
@@ -935,21 +968,48 @@ impl<'a, S: Sys> Exiting<'a, S> {
     }
 }
 
-/// Tries the CPU's own access first. If that fails and the thread's program was already refused
-/// memory (`note.is_here()`), returns [`AccessError::NoMemory`] without asking for more (and
+/// Tries the CPU's own access first. If that fails, the page may be there all the same, and only this space's entry for it is missing, as in
+/// a child that hasn't touched it since the fork. Then `through_its_frame` does it, which takes no memory. If the page isn't there and the
+/// thread's program was already refused memory (`note.is_here()`), returns [`AccessError::NoMemory`] without asking for more (and
 /// before entering any wait on `Space::change`); otherwise runs `repair`.
 fn user_access<S: Sys, T>(
+    at: &mut At<'_, Top>,
     note: &Note<S>,
     try_cpu: impl FnOnce() -> Option<T>,
-    repair: impl FnOnce() -> Result<T, AccessError>,
+    through_its_frame: impl FnOnce(&mut At<'_, Top>) -> Option<T>,
+    repair: impl FnOnce(&mut At<'_, Top>) -> Result<T, AccessError>,
 ) -> Result<T, AccessError> {
     if let Some(done) = try_cpu() {
+        return Ok(done);
+    }
+    let is_turned_away = wrong!(ARefusedOneIsTurnedAway) && note.is_here();
+    if !is_turned_away && let Some(done) = through_its_frame(at) {
         return Ok(done);
     }
     if note.is_here() {
         return Err(AccessError::NoMemory);
     }
-    repair()
+    repair(at)
+}
+/// What [`Arch::user_u32`] does, to a number of a program that this CPU has no address for.
+///
+/// Bare: a word of the program's, that means something only to its personality.
+#[expect(
+    clippy::disallowed_types,
+    reason = "its partners are the programs that have the page"
+)]
+fn does(op: UserOp, number: &AtomicU32) -> u32 {
+    match op {
+        UserOp::Load => number.load(SeqCst),
+        UserOp::CompareAndSwap { .. } if wrong!(AMarkThroughTheFrameIsLost) => number.load(SeqCst),
+        UserOp::CompareAndSwap { old, new } => {
+            let (Ok(was) | Err(was)) = number.compare_exchange(old, new, SeqCst, SeqCst);
+            if wrong!(ALostSwapSaysItsDone) {
+                return old;
+            }
+            was
+        }
+    }
 }
 
 /// [`Exiting::user_u32`] and [`Cx::user_u32_sole`] have the rules.
@@ -971,9 +1031,15 @@ fn user_u32_in<S: Sys>(
     // Each round but the first comes after a repair that has worked. Only another thread can undo that.
     loop {
         if let Some(before) = user_access(
+            at,
             note,
             || S::A::user_u32(addr, op).ok().map(Some),
-            || {
+            |at| {
+                let place = (addr, size_of::<u32>());
+                let does = |bytes: &Racy<'_>| Some(does(op, bytes.view(0)?));
+                space.with_what_is_there(at, me, place, access, does)
+            },
+            |at| {
                 let done = space.resolve_staying(at, me, staying, addr, access);
                 done.map_err(|why| match why {
                     TouchError::Killed(why) => AccessError::Killed(why),
@@ -1005,6 +1071,7 @@ fn read_user_in<S: Sys>(
         return Ok(());
     }
     user_access(
+        at,
         note,
         || {
             // SAFETY: `range` is a `UserRange` with `to.len() <= range.len()`, so all bytes are
@@ -1017,6 +1084,42 @@ fn read_user_in<S: Sys>(
                 None
             }
         },
-        || Transfer::new(space, range).get_staying(at, me, staying, to),
+        |at| {
+            // A record may go on in the next page.
+            let (mut from, mut done) = (range, 0);
+            while done < to.len() {
+                let start = from.first()?;
+                let in_this_page = PAGE - index(start.get() % PAGE as u64);
+                let len = in_this_page.min(to.len() - done);
+                let ours = to.part(done, len)?;
+                let copy = |bytes: &Racy<'_>| bytes.move_to(&ours);
+                space.with_what_is_there(at, me, (start, len), Access::Read, copy)?;
+                if wrong!(ARecordEndsWithItsPage) {
+                    break;
+                }
+                (_, from) = from.split_at(len)?;
+                done += len
+            }
+            count::<S>(Count::Copy);
+            Some(())
+        },
+        |at| Transfer::new(space, range).get_staying(at, me, staying, to),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Somebody else has changed the number since the caller has looked. Then it stays as it is, and the caller hears what it says now, as it
+    /// would from the CPU. Otherwise a leaving thread would take a lock for marked that it hasn't marked, and whoever waits there sleeps on.
+    #[test]
+    fn a_swap_that_comes_too_late_says_so() {
+        let number = AtomicU32::new(7);
+        let swap = |old, new| does(UserOp::CompareAndSwap { old, new }, &number);
+        assert_eq!(swap(6, 9), 7, "it says that it has swapped");
+        assert_eq!(number.load(SeqCst), 7, "it has swapped all the same");
+        assert_eq!(swap(7, 9), 7);
+        assert_eq!(does(UserOp::Load, &number), 9);
+    }
 }

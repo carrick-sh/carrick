@@ -48,7 +48,10 @@ carrick-cpu-arm64.workspace = true
 carrick-cpu-model.workspace = true
 carrick-cpu-x86.workspace = true
 carrick-hvf.workspace = true
+# For its list of mistakes.
+carrick-inspect.workspace = true
 carrick-kvm.workspace = true
+carrick-look.workspace = true
 carrick.workspace = true
 carrick-linux.workspace = true
 carrick-machine.workspace = true

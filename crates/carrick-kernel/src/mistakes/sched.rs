@@ -129,6 +129,10 @@ carrick_wire::mistakes! {
     IdleForgetsTheHost => ["carrick-ladder the_first_line" says "SLOT: the machine is over"];
     /// A CPU takes the replies, and only then clears the note that brought it there.
     LooksThenClears => ["carrick-ladder an_answer_as_its_cpu_rings_is_heard" says "nobody has heard the answer"];
+    /// A CPU looks whether somebody wants its pocket, and only then clears the note that brought it there.
+    AnswersThenClears => [
+        "carrick-kernel model::memory::many::a_pocket_holder_that_is_idle" says "a thread sleeps for ever",
+        "carrick-kernel model::memory::ships::a_pocket_holder_that_is_idle" says "a thread sleeps for ever"];
     /// A thread waits for a CPU, and the program that an interrupt has stopped goes on.
     ProgramKeepsItsCpu => [
         "carrick-ladder a_command_gets_a_cpu"
@@ -394,4 +398,8 @@ carrick_wire::mistakes! {
     AnIdleCpuTakesItsAlarmBack => [
         "carrick-ladder threads::an_idle_cpu_keeps_its_alarm" says "alarms for 20 programs and as many sleeps",
         "carrick-ladder threads::a_pipe_writes_no_extra_alarm" says "pipe rounds write one alarm"];
+    /// A thread that is about to run, or gives its CPU away, looks from outside as if somebody had to wake it.
+    WhoeverIsBetweenSleeps => ["carrick-kernel sched::tests::a_thread_that_a_cpu_has_taken_doesnt_sleep" says "it is about to run"];
+    /// A thread gets a CPU, and nobody outside can see that. So a tool on the host takes a stack for whole that changed while it read it.
+    ATurnLeavesNoTrace => ["carrick-ladder a_turn_on_a_cpu_leaves_a_trace" says "a turn that nobody can see"];
 }

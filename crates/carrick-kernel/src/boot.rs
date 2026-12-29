@@ -18,16 +18,17 @@ use crate::{
     worked::{Account, Usage},
 };
 use carrick_arch::{Arch, CpuId, Frame, Gpa, KernelStack, PAGE, Ticks};
-use carrick_mem::{Memory, Pool, Pooled, Ref, Sys, TakeError};
+use carrick_mem::{Memory, PocketSize, Pool, Pooled, Ref, Sys, TakeError};
 use carrick_sync::{
     Apart, At, ChangeL, CpuL, Current, Drain, Gate, Law, Level, Locked, MembersL, ObjectL,
     SpinLock, Top,
 };
 use carrick_wire::{
-    BootRecord, CrashRecord, KERNEL_NEEDS, MAX_CPUS, Out, Seed, SlotTable, WallClock, check, index,
-    must, wrong,
+    BootRecord, CrashRecord, KERNEL_NEEDS, MAX_CPUS, Out, Seed, SlotTable, ThreadMap, WallClock,
+    check, index, must, wrong,
 };
 use core::{
+    mem::offset_of,
     num::NonZeroU64,
     ptr::NonNull,
     sync::atomic::{
@@ -309,6 +310,23 @@ impl<S: Sys> Kernel<S> {
     pub fn cpus(&self, at: &mut At<'_, Top>) -> CpuSet {
         (self.sched.cpus)(at)
     }
+    /// A new thread's record, without a stack yet. A function of its own, because the compiler makes the record on the stack all the same,
+    /// although it stays elsewhere: that is over a thousand bytes, and [`new_thread`](Self::new_thread) would still have them when it takes
+    /// the new stack. That's the deepest place of a fork (STACK).
+    #[inline(never)]
+    fn a_record(
+        &'static self,
+        at: &mut At<'_, Top>,
+        id: ThreadId,
+        program: Option<Program<S>>,
+        begin: Begin<S>,
+    ) -> Result<Ref<Thread<S>>, TakeError> {
+        // It's large, so it's made where it stays.
+        let thread = move || Thread::new(self, id, (self.sched.seat)(), program);
+        Ref::made(at, self.threads, thread, move |thread| {
+            thread.begins_with(begin)
+        })
+    }
     /// A new thread with its stack, which nobody runs before [`Thread::start`]. To give it up, drop it.
     pub(crate) fn new_thread(
         &'static self,
@@ -322,9 +340,7 @@ impl<S: Sys> Kernel<S> {
         if wrong!(LaunchLosesItsStack) {
             early = Some(stacks.take(at)?)
         }
-        // It's large, so it's made where it stays.
-        let thread = move || Thread::new(self, id, (self.sched.seat)(), program, begin);
-        let thread = Ref::made(at, self.threads, thread, |_| ())?;
+        let thread = self.a_record(at, id, program, begin)?;
         // Last of all. Until the thread has it, nobody would give it back.
         let stack = match early {
             Some(stack) => stack,
@@ -382,6 +398,24 @@ struct Home<A: Arch> {
     kernel: &'static Kernel<Real<A>>,
     /// Each CPU writes its own.
     desks: [Desk<A>; MAX_CPUS],
+}
+/// For a kernel file's own section: see [`ThreadMap`].
+pub const fn thread_map<A: Arch>() -> ThreadMap {
+    let mut map = ThreadMap {
+        kernel: offset_of!(Home<A>, kernel) as u64,
+        threads: offset_of!(Kernel<Real<A>>, threads) as u64,
+        list: 0,
+        after: 0,
+        changes: 0,
+        id: 0,
+        saved: 0,
+        turns: 0,
+        state: 0,
+        away: 0,
+        asleep: 0,
+    };
+    Thread::<Real<A>>::shown_to(&mut map);
+    map
 }
 impl<A: Arch> Home<A> {
     fn at(record: &BootRecord) -> NonNull<Self> {
@@ -454,6 +488,11 @@ impl<A: Arch> Home<A> {
                 lock: &(*home).lock,
                 requests: &(*home).requests,
                 rings: seen::<A>(record.trace).cast(),
+                pocket: if A::may_have_pockets() {
+                    PocketSize::of((*home).memory.frames.all(), record.cpus)
+                } else {
+                    PocketSize::NONE
+                },
             };
             let crash = seen::<A>(record.crash).cast::<CrashRecord>().add(n);
             let desk = (&raw mut (*home).desks).cast::<Desk<A>>().add(n);

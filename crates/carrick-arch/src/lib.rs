@@ -200,9 +200,17 @@ pub unsafe trait Arch: Sized + 'static {
     /// Called by `Members::tells_more` with the number of threads told in one hold of `MembersL`.
     /// Real CPUs do nothing; `FakeCpu` records it so tests can check portion sizes.
     fn told_in_one_hold(_count: usize) {}
+    /// Whoever has just taken a gate's lock on this CPU looks at one more place in its queue. Only a checked build calls it.
+    /// Real CPUs do nothing; `FakeCpu` counts for `Host::take_most_looks`.
+    fn looks_at_one() {}
     /// This CPU has taken this spinlock. Only a checked build calls it.
     /// Real CPUs do nothing; `FakeCpu` counts for `Host::locks` and `Host::kernels_locks`.
     fn has_the_lock(_of: LockOf) {}
+    /// Whether this machine's CPUs may keep free memory for themselves. Whoever wants it wakes them, and each real CPU answers.
+    /// `FakeCpu` says no if a test keeps a CPU at a place in its program, where it hears nothing: `boot_without_pockets`.
+    fn may_have_pockets() -> bool {
+        true
+    }
 }
 /// Whose a spinlock is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

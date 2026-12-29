@@ -109,7 +109,7 @@ pub trait Named {
 ///
 /// ```
 /// # use carrick_kernel::{AllIdle, Finding, Kinds, Launch, Linked, Named, Personality, Roles};
-/// # use carrick_mem::{NoMemory, Sys};
+/// # use carrick_mem::{Sys, TakeError};
 /// # use carrick_sync::{At, Top};
 /// # use carrick_wire::{PersonalityName, StartError};
 /// # struct Mine;
@@ -127,7 +127,7 @@ pub trait Named {
 /// It can't add another one:
 /// ```compile_fail,E0596
 /// # use carrick_kernel::{AllIdle, Finding, Kinds, Launch, Linked, Named, Personality, Roles};
-/// # use carrick_mem::{NoMemory, Sys};
+/// # use carrick_mem::{Sys, TakeError};
 /// # use carrick_sync::{At, Top};
 /// # use carrick_wire::{PersonalityName, StartError};
 /// # struct Mine;
@@ -146,7 +146,7 @@ pub trait Named {
 /// And it can't say that all went well without one:
 /// ```compile_fail,E0308
 /// # use carrick_kernel::{AllIdle, Finding, Kinds, Launch, Linked, Named, Personality, Roles};
-/// # use carrick_mem::{NoMemory, Sys};
+/// # use carrick_mem::{Sys, TakeError};
 /// # use carrick_sync::{At, Top};
 /// # use carrick_wire::{PersonalityName, StartError};
 /// # struct Mine;
@@ -213,6 +213,10 @@ impl<S: Sys> Kinds<S> {
     ///
     /// # Errors
     /// If there is no memory.
+    ///
+    /// On a stack frame of its own, or whoever makes the kernel would have room for all of a large personality beside its own parts
+    /// (STACK).
+    #[inline(never)]
     pub fn link<P: Linked<S>>(&mut self, at: &mut At<'_, Top>) -> Result<(), TakeError> {
         let made = P::make(self, at);
         self.keep(at, made)

@@ -8,8 +8,8 @@ use crate::{
     ThreadId, drain_here, time::Times, trace::count,
 };
 use carrick_arch::*;
-use carrick_mem::{Memory, Note, Pocket, Ref, Sys};
-use carrick_sync::{Alerts, Apart, At, ChangeL, Current, Keep, MembersL, SpinLock, Word};
+use carrick_mem::{Memory, Note, Pocket, PocketSize, Ref, Sys};
+use carrick_sync::{Alerts, Apart, At, ChangeL, Current, Drain, Keep, MembersL, SpinLock, Word};
 use carrick_wire::{Atomics, Count, Reply, Request, Seed, SlotId, SlotTable, TraceRing, WallClock};
 use loom::{
     sync::atomic::{AtomicBool as LoomBool, AtomicU32, fence},
@@ -134,9 +134,7 @@ struct Home<S: Sys> {
     lock: SpinLock<S, Apart>,
     requests: Requests<S>,
     cpus: [UnsafeCell<MaybeUninit<ThisCpu<S>>>; CPUS],
-    /// Each CPU's take-only pocket of free frames (disabled while `pocket_limit` is 0).
-    pockets: [UnsafeCell<Pocket<S>>; CPUS],
-    pocket_limit: Cell<Pages>,
+    pocket: Cell<PocketSize>,
     kernel: OnceCell<&'static Kernel<S>>,
     /// In the terms of its personality.
     program: OnceCell<Box<dyn Any>>,
@@ -250,9 +248,8 @@ fn new_home<const SHIPS: bool>(frames: usize) -> Box<ManuallyDrop<Home<Loom<SHIP
         for cpu in 0..CPUS {
             let empty = UnsafeCell::new(MaybeUninit::uninit());
             (&raw mut (*home).cpus[cpu]).write(empty);
-            (&raw mut (*home).pockets[cpu]).write(UnsafeCell::new(Pocket::empty()));
         }
-        (&raw mut (*home).pocket_limit).write(Cell::new(Pages(0)));
+        (&raw mut (*home).pocket).write(Cell::new(PocketSize::NONE));
         (&raw mut (*home).kernel).write(OnceCell::new());
         (&raw mut (*home).program).write(OnceCell::new());
         (&raw mut (*home).before).write(Cell::new([0; 3]));
@@ -265,8 +262,7 @@ fn new_home<const SHIPS: bool>(frames: usize) -> Box<ManuallyDrop<Home<Loom<SHIP
             lock: _,
             requests: _,
             cpus: _,
-            pockets: _,
-            pocket_limit: _,
+            pocket: _,
             kernel: _,
             program: _,
             before: _,
@@ -287,6 +283,7 @@ fn sit_down<const SHIPS: bool>(cpu: usize) {
         lock: &home.lock,
         requests: &home.requests,
         rings: RINGS.at().cast(),
+        pocket: PocketSize::NONE, // `Loom::pocket_size` says it, because a scenario begins without one
     };
     let place = NonNull::new(home.cpus[cpu].get().cast()).expect("it's a place");
     // SAFETY: this CPU's own, until the next order. A `Loom` isn't `Real`.
@@ -319,9 +316,15 @@ pub fn on_before_claim(f: Option<fn()>) {
 pub fn on_claim(f: Option<fn()>) {
     ON_CLAIM.with(|slot| slot.set(f))
 }
-/// Enables per-CPU pockets with the given refill limit for the current scenario.
-pub fn enable_pockets<const SHIPS: bool>(limit: Pages) {
-    home::<Loom<SHIPS>>().pocket_limit.set(limit);
+/// From now on each CPU may keep so many pages for itself, and no piece of the heap.
+pub fn enable_pockets<const SHIPS: bool>(pages: Pages) {
+    sets_pockets::<SHIPS>(PocketSize {
+        pages,
+        ..PocketSize::NONE
+    })
+}
+pub fn sets_pockets<const SHIPS: bool>(size: PocketSize) {
+    home::<Loom<SHIPS>>().pocket.set(size)
 }
 /// Registers a hook called between releasing `HeapL` after a pocket refill and storing the tail.
 pub fn on_before_pocket_fill(f: Option<fn()>) {
@@ -335,26 +338,17 @@ pub fn register_wake() {
         let _ = slot.set(current());
     }
 }
-/// Clears and returns this CPU's simulated wake bit (`CpuHead::pending.swap(0, SeqCst)`).
-pub fn take_wake() -> bool {
-    let cpu = HERE.with(Cell::get);
-    let wakes = WAKES.with_borrow(|w| w.clone()).expect("WAKES initialized");
-    wakes
-        .pending
-        .get(cpu)
-        .is_some_and(|flag| flag.swap(false, SeqCst))
+/// The real [`ThisCpu::catch_up`] on this CPU.
+pub fn catches_up<const SHIPS: bool>() {
+    ThisCpu::<Loom<SHIPS>>::mine().catch_up(&mut top().lend());
 }
-/// Parks this CPU until `Cpu::wake` sets its wake bit (`Arch::idle`).
+/// Parks this CPU until somebody wakes it (`Arch::idle`). The note of that stays, for [`catches_up`].
 pub fn idle_until_wake() {
     let cpu = HERE.with(Cell::get);
     let wakes = WAKES.with_borrow(|w| w.clone()).expect("WAKES initialized");
     #[cfg(carrick_planted)]
     wakes.asleep[cpu].store(true, Relaxed);
-    while !wakes
-        .pending
-        .get(cpu)
-        .is_some_and(|flag| flag.swap(false, SeqCst))
-    {
+    while !wakes.pending.get(cpu).is_some_and(|flag| flag.load(SeqCst)) {
         park();
     }
     #[cfg(carrick_planted)]
@@ -389,8 +383,12 @@ pub fn join_the_last<const SHIPS: bool>() {
 }
 /// The scenario has come so far.
 pub fn reach<const SHIPS: bool>(step: u32) {
-    let home = home::<Loom<SHIPS>>();
-    home.step.store(step, Release);
+    has_come_to::<Loom<SHIPS>>(step)
+}
+/// The same, for a personality. Whoever is late with an earlier step changes nothing.
+pub fn has_come_to<S: Sys>(step: u32) {
+    let home = home::<S>();
+    home.step.fetch_max(step, Release);
     let others: Vec<_> = (home.others.borrow().iter())
         .map(|other| other.thread().clone())
         .collect();
@@ -571,7 +569,7 @@ fn hurry<const SHIPS: bool>(_: &Seat, _: &mut At<'_, MembersL>) {}
 impl<const SHIPS: bool> Sys for Loom<SHIPS> {
     type A = Cpu;
     const TOLD_AT_ONCE: usize = 1;
-    const WOKEN_AT_ONCE: u32 = 1;
+    const LOOKS_AT_ONCE: u32 = 1;
     fn memory() -> &'static Memory<Self> {
         &home().memory
     }
@@ -619,13 +617,21 @@ impl<const SHIPS: bool> Sys for Loom<SHIPS> {
         wakes.asleep[cpu.0 as usize].load(Relaxed)
     }
     fn with_pocket<R>(f: impl FnOnce(&mut Pocket<Self>) -> R) -> Option<R> {
-        let cpu = HERE.with(Cell::get);
-        let pocket = home::<Self>().pockets.get(cpu)?;
         // SAFETY: only the current CPU ever borrows its own pocket, and `f` never sleeps.
-        Some(f(unsafe { &mut *pocket.get() }))
+        Some(f(unsafe { &mut *ThisCpu::<Self>::mine().pocket.get() }))
     }
-    fn pocket_limit(_all: Pages) -> Pages {
-        home::<Self>().pocket_limit.get()
+    /// Of loom's own, so it tries what may come in between.
+    fn take_pending() -> u32 {
+        let wakes = WAKES.with_borrow(|w| w.clone()).expect("WAKES initialized");
+        wakes.pending[HERE.with(Cell::get)]
+            .swap(false, SeqCst)
+            .into()
+    }
+    fn pocket_size() -> PocketSize {
+        home::<Self>().pocket.get()
+    }
+    fn drains(at: &mut At<'_, Drain>) {
+        drain_here::<Self>(at)
     }
     fn before_pocket_fill() {
         if let Some(f) = ON_BEFORE_POCKET_FILL.with(Cell::get) {

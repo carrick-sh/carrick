@@ -358,6 +358,7 @@ impl Pooled for ExecThread {
 impl ThreadRole<Machine> for ExecThread {
     fn load(&self, cx: &mut Cx<'_, Machine>, _: &Launch<Machine>) -> Result<(), StartError> {
         if self.does == Execs::KeepsItsCpu {
+            keeps_no_memory(cx);
             STEP.store(1, Release);
             spin_until(|| STEP.load(Acquire) == 2);
             return Err(StartError::BadProgram);

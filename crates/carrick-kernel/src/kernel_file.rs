@@ -34,6 +34,10 @@ macro_rules! kernel {
             static NOTE: $crate::file::ElfNote = cpu::note($crate::file::names([
                 $(<$kind<$crate::file::Real<$cpu>> as $crate::Named>::NAME),*
             ]));
+            /// For tools on the host. No machine loads it: `kernel.ld`.
+            #[used]
+            #[unsafe(link_section = ".carrick.threads")]
+            static THREADS: $crate::file::ThreadMap = $crate::thread_map::<$cpu>();
         };
     };
     ($($kind:ident),* $(,)?) => {
@@ -54,7 +58,7 @@ pub mod file {
     pub use carrick_arch::CpuId;
     use carrick_arch::{Arch, HaltCode};
     use carrick_wire::wrong;
-    pub use carrick_wire::{BootRecord, ElfNote};
+    pub use carrick_wire::{BootRecord, ElfNote, ThreadMap};
     use core::{
         panic::PanicInfo,
         ptr::{self, null_mut},

@@ -108,6 +108,9 @@ pub const WALL_IS_THERE: u64 = 23;
 pub const EXEC: u64 = 24;
 /// Asks for the right to write to the page that begins there, beside reading it. It answers 0, or refuses if nobody may ever write there.
 pub const LET_ME_WRITE: u64 = 25;
+/// Takes nothing, and never comes back. It is for two callers on two CPUs. Once each is on a CPU and stays there, the first takes the kernel's lock
+/// for good, and the second wants it in `wants_the_lock`. So that one waits there until the machine is stopped.
+pub const JAM: u64 = 26;
 /// Not a number that a refusal has.
 pub const WAS_APART: u32 = 42;
 /// Nothing else in a machine's memory has many of these in a row.
@@ -263,13 +266,15 @@ pub struct Toy<S: Sys> {
     processes: Pool<ToyProcess<S>>,
     token: Gate<Token, ObjectL, S>,
     never: Gate<Never, ObjectL, S>,
-    /// A child is committed under this. No toy ever asks for its children, so there is nothing in it.
+    /// A child is committed under this. No toy ever asks for its children, so there is nothing in it. Its lock is the kernel's one lock.
     family: Locked<Family, FamilyL, S>,
     passed: fn(),
     /// How many are in `MEET` and haven't had the token's lock yet.
     coming: AtomicU32,
     /// In `MEET`, whoever is refused has the token's lock.
     refuses: AtomicBool,
+    /// How far the two in `JAM` are.
+    jam: AtomicU32,
 }
 /// How often one in `MEET` looks for the other at most. That one may be on the same CPU, or have ended.
 const LOOKS: u32 = 10_000;
@@ -287,6 +292,7 @@ impl<S: Sys> Toy<S> {
             passed,
             coming: AtomicU32::new(0),
             refuses: AtomicBool::new(false),
+            jam: AtomicU32::new(0),
         }
     }
     fn roles(
@@ -644,15 +650,17 @@ impl<S: Sys> ToyThread<S> {
     /// Whoever else is about to go to sleep needs no word from us, and nobody tells us once all of them do. So this looks
     /// again and again, as `meet` does.
     fn count(&self, cx: &mut Cx<'_, S>, into: UserRange) -> Result<u64, Early> {
-        let out = loop {
-            if let Some(out) = cx.out_if_alone() {
-                break out;
+        let frames = &S::memory().frames;
+        let (out, free) = loop {
+            // The pockets first: a CPU that is asked for its own wakes for that.
+            let free = frames.free_without_pockets(&mut cx.at.lend());
+            if let (Some(free), Some(out)) = (free, cx.out_if_alone()) {
+                break (out, free.0 as u64);
             }
             cx.breathe()?;
             spin_loop()
         };
         let mut to = Transfer::new(&cx.space, into);
-        let free = S::memory().frames.free(&mut cx.at.lend()).0 as u64;
         if to.left() != size_of::<InUse>() {
             return Err(Refusal::BadAddress.into());
         }
@@ -725,6 +733,39 @@ impl<S: Sys> ToyThread<S> {
         let handed = handed?;
         (self.toy.passed)();
         Ok(handed.meetings)
+    }
+    fn jam(&self, cx: &mut Cx<'_, S>) -> Result<u64, Early> {
+        const BOTH_CAME: u32 = 2;
+        const FIRST_STAYS: u32 = 3;
+        const BOTH_STAY: u32 = 4;
+        const LOCKED: u32 = 5;
+        let jam = &self.toy.jam;
+        let is_first = jam.fetch_add(1, Relaxed) == 0;
+        let before = if is_first { BOTH_CAME } else { FIRST_STAYS };
+        while jam.load(Relaxed) < before {
+            cx.breathe()?;
+            spin_loop()
+        }
+        // From here on this thread doesn't breathe, so it stays on its CPU. The other one goes on only after that, so it is on another CPU. And
+        // whoever breathes may take the kernel's lock, and would wait for it there.
+        if is_first {
+            jam.store(FIRST_STAYS, Relaxed);
+            while jam.load(Relaxed) < BOTH_STAY {
+                spin_loop()
+            }
+            self.toy.family.with(&mut cx.at, |_, _| {
+                jam.store(LOCKED, Relaxed);
+                while jam.load(Relaxed) == LOCKED {
+                    spin_loop()
+                }
+            });
+            return Ok(0);
+        }
+        jam.store(BOTH_STAY, Relaxed);
+        while jam.load(Relaxed) < LOCKED {
+            spin_loop()
+        }
+        Ok(wants_the_lock(&self.toy.family, cx))
     }
     /// The program is code in the caller's memory. Returns its exit code once it has ended.
     fn start(&self, cx: &mut Cx<'_, S>, program: UserRange) -> Result<u64, Early> {
@@ -849,6 +890,13 @@ impl<S: Sys> ToyThread<S> {
         }
     }
 }
+/// [`JAM`]: whoever looks at the kernel's lock from outside has to find this name.
+#[inline(never)]
+fn wants_the_lock<S: Sys>(family: &Locked<Family, FamilyL, S>, cx: &mut Cx<'_, S>) -> u64 {
+    family.with(&mut cx.at, |_, _| ());
+    // Something is left to do here. Otherwise the compiler may leave this function before it goes there, and nothing on the stack knows of it.
+    black_box(0)
+}
 /// [`GO_DOWN`], until so many bytes are full. Each frame has a few words, and is still in use while the next one is made.
 ///
 /// Bare: a count of bytes.
@@ -940,6 +988,7 @@ where
             READ_FIRST => range.and_then(|into| self.read_first(cx, into)),
             HOARD => range.and_then(|line| self.hoard(cx, [input, out], line)),
             FORK => self.fork(cx),
+            JAM => self.jam(cx),
             GO_DOWN => {
                 match b {
                     0 => go_down(index(a)),

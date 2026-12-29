@@ -1,7 +1,7 @@
 //! What the tests of a whole kernel on the fake CPU share: how it boots, what the toy's programs are there, and a
 //! host that does as it's told.
 use crate::{
-    fake_cpu::{Asked, FakeCpu, FakeExtra, FakeRegs, Host, Setup, Step},
+    fake_cpu::{Asked, FakeCpu, FakeExtra, FakeRegs, HAS_NO_POCKETS, Host, Setup, Step},
     run::{InRoot, packed},
     toy::{EXIT, START_BESIDE, TOY, Toy, ToyRegs, WRITE_LINE},
 };
@@ -253,13 +253,21 @@ pub const fn with_a_fifth(number: u64, fifth: u32) -> u64 {
 const FAR_TWO: u64 = 1 << 31;
 /// Bit 30 of `call[0]`: bits 32..62 of `call[0]` hold the upper 30 bits of the third argument (`rdx`), and `r8` is 0.
 const FAR_THIRD: u64 = 1 << 30;
-/// Both bits set: 32-bit `first`..`fourth`, `r8 = 0`, and `r9 = u32::MAX` (for `FUTEX_WAIT_BITSET` with all bits).
+/// Both bits set: 32-bit `first`..`fourth`, `r8 = 0`, and bits 32..62 of `call[0]` hold `r9`. If they are 0, `r9` has all its 32 bits (for
+/// `FUTEX_WAIT_BITSET` with all bits).
 const ALL_SIXTH: u64 = FAR_TWO | FAR_THIRD;
 const CALL_NUMBER: u64 = (1 << 30) - 1;
 /// A call with `r9 = u32::MAX` and `r8 = 0`, and 32-bit first four arguments.
 pub const fn with_all_sixth(number: u64) -> u64 {
     assert!(number <= CALL_NUMBER, "it has no room");
     ALL_SIXTH | number
+}
+/// The same with another sixth argument, which isn't 0 and may need 30 bits.
+///
+/// Bare: a call's number and its argument, as a program has them.
+pub const fn with_a_sixth(number: u64, sixth: u32) -> u64 {
+    assert!(sixth != 0 && sixth >> 30 == 0, "it has no room");
+    with_all_sixth(number) | (sixth as u64) << 32
 }
 /// A call with full 64-bit first and second arguments (such as `gettimeofday` or `clock_getres` near `UserVa::END`).
 pub const fn with_far_args(number: u64, first: u64, second: u64) -> [u64; 3] {
@@ -291,7 +299,7 @@ fn as_on_x86(regs: &FakeRegs) -> Regs {
             rsi: second & low,
             rdx: first >> 32,
             r10: second >> 32,
-            r9: low,
+            r9: if number >> 32 == 0 { low } else { number >> 32 },
             ..Regs::default()
         };
     }
@@ -511,6 +519,16 @@ pub fn boot_with(cpus: u32, ram: u64, main: fn(&'static BootRecord, CpuId) -> !)
         drain: |_| unreachable!("the kernel has its own"),
     };
     Host::boot(setup, main)
+}
+/// The same, and no CPU keeps free memory for itself. That's for a test in which somebody takes all the memory while a CPU is
+/// [held](Host::hold): that one hears of no wake, so it could never give back what it has.
+pub fn boot_without_pockets(
+    cpus: u32,
+    ram: u64,
+    main: fn(&'static BootRecord, CpuId) -> !,
+) -> Host {
+    HAS_NO_POCKETS.store(true, core::sync::atomic::Ordering::Relaxed);
+    boot_with(cpus, ram, main)
 }
 /// With Linux as its only personality.
 pub fn boot_linux(cpus: u32) -> Host {

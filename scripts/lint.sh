@@ -25,7 +25,7 @@ library="$door -W clippy::expect_used -W clippy::panic -W clippy::exit -W clippy
 
 # Everything twice: as it is, and with the planted mistakes, which nobody compiles otherwise. A hook
 # without a line in its crate's list doesn't build then. `scripts/mistakes.sh` uses the same directory.
-# `RUSTFLAGS` replaces what `.cargo/config.toml` says for the arm64 kernel, so that is here too.
+# `RUSTFLAGS` replaces what `.cargo/config.toml` says for the kernels, so that is here too.
 # CI runs `scripts/lint.sh normal` and `scripts/lint.sh planted` side by side; without an argument both run.
 mode="${1:-both}"
 case "$mode" in
@@ -45,6 +45,7 @@ lint() {
         case " $* " in
         *" aarch64-unknown-none-softfloat "*) planted="$planted -C target-feature=+lse" ;;
         esac
+        planted="$planted -C force-unwind-tables=yes"
         RUSTFLAGS="$planted" CARGO_TARGET_DIR=target/planted cargo clippy --locked "$@"
     fi
 }
@@ -80,7 +81,11 @@ for target in x86_64-unknown-none aarch64-unknown-none-softfloat; do
     lint --no-deps --target $target $(as kernel) -- $guest -W clippy::disallowed_types
 done
 # The documentation too. A link that leads nowhere, or to something private, is an error only here.
-# Clippy counts large frames before the optimizer runs. This looks at the kernel that ships, for both CPUs.
+# Clippy counts large frames before the optimizer runs. This looks at the kernels themselves: the tests' own one with the planted
+# mistakes, whose frames are larger, and the one that ships, for both CPUs.
+if [ "$mode" = "both" ] || [ "$mode" = "planted" ]; then
+    cargo run --locked -p carrick-ladder --bin large-frames -- with-mistakes
+fi
 if [ "$mode" = "both" ] || [ "$mode" = "normal" ]; then
     cargo run --locked -p carrick-ladder --bin large-frames
     RUSTDOCFLAGS="-D warnings" cargo doc --locked --workspace --no-deps

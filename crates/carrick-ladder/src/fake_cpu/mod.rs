@@ -378,8 +378,7 @@ impl Machine {
     fn code_of(&self, frame: Frame) -> NonNull<u8> {
         let [of_ram, of_images] = &self.code;
         let (all, first) = if self.is_an_images(frame) {
-            let as_long = || GuestRam::new(Gpa(0), self.images.room());
-            let all = of_images.get_or_init(|| as_long().expect("room beside the images"));
+            let all = of_images.get_or_init(|| thinly_used(self.images.room()));
             (all, self.images.base())
         } else {
             (
@@ -397,7 +396,7 @@ impl Machine {
         self.found.get_or_init(|| self.as_long_as_ram())
     }
     fn as_long_as_ram(&self) -> GuestRam {
-        GuestRam::new(Gpa(0), self.ram.mapping().1).expect("room beside RAM")
+        thinly_used(self.ram.mapping().1)
     }
     fn cpu(&self, cpu: CpuId) -> &One {
         let one = self.cpus.get(cpu.0 as usize);
@@ -866,6 +865,9 @@ impl Lent {
     }
 }
 
+/// See [`boot_without_pockets`](crate::hosted::boot_without_pockets).
+pub(crate) static HAS_NO_POCKETS: AtomicBool = AtomicBool::new(false);
+
 pub struct FakeCpu;
 const NANOS: u64 = 1_000_000_000;
 impl FakeCpu {
@@ -958,6 +960,12 @@ impl FakeCpu {
 static LOCKS: AtomicU64 = AtomicU64::new(0);
 /// How often that was the kernel's.
 static KERNELS_LOCKS: AtomicU64 = AtomicU64::new(0);
+/// The most places in a gate's queue that a CPU has looked at in one hold, since somebody asked last.
+static MOST_LOOKS: AtomicU64 = AtomicU64::new(0);
+std::thread_local! {
+    /// How many this CPU has looked at since it took its last spinlock.
+    static LOOKS_IN_THIS_HOLD: Cell<u64> = const { Cell::new(0) };
+}
 /// The frames of the stack at each place, until a flush after its end is over.
 static STACK_AT: [StackAt; FakeCpu::STACKS] = [const { Mutex::new(None) }; FakeCpu::STACKS];
 type StackAt = Mutex<Option<[Frame; KernelStack::PAGES]>>;
@@ -984,6 +992,24 @@ fn stacks_are_gone(places: Vec<usize>) {
             machine().kept[machine().number(frame)].store(false, Relaxed)
         }
     }
+}
+/// So much room beside RAM or the images. Few of its pages are ever used, and far apart: one for each image that a test
+/// starts, for example. Linux likes to give a whole block of 2 MiB for the first of them, and a test with 380 images had
+/// 790 MB instead of 29 (#5543). So it's asked for small pages.
+fn thinly_used(len: u64) -> GuestRam {
+    let room = GuestRam::new(Gpa(0), len).expect("room beside a machine");
+    // A Mac doesn't do that, and Miri has no mappings.
+    #[cfg(all(target_os = "linux", not(miri)))]
+    {
+        let (at, len) = room.mapping();
+        // SAFETY: the whole mapping just made. This changes nothing that is in it.
+        let done = unsafe { libc::madvise(at.as_ptr().cast(), index(len), libc::MADV_NOHUGEPAGE) };
+        // A Linux built without large blocks doesn't know the word, and needn't.
+        let why = std::io::Error::last_os_error();
+        let fine = done == 0 || why.raw_os_error() == Some(libc::EINVAL);
+        assert!(fine, "{why}");
+    }
+    room
 }
 /// What may be done with the memory of a stack.
 ///
@@ -1203,11 +1229,20 @@ unsafe impl Arch for FakeCpu {
     fn halt(code: HaltCode) -> ! {
         threads::halt(code)
     }
+    fn may_have_pockets() -> bool {
+        !HAS_NO_POCKETS.load(Relaxed)
+    }
     fn has_the_lock(of: LockOf) {
         LOCKS.fetch_add(1, Relaxed);
+        LOOKS_IN_THIS_HOLD.set(0);
         if of == LockOf::TheKernel {
             KERNELS_LOCKS.fetch_add(1, Relaxed);
         }
+    }
+    fn looks_at_one() {
+        let looks = LOOKS_IN_THIS_HOLD.get() + 1;
+        LOOKS_IN_THIS_HOLD.set(looks);
+        MOST_LOOKS.fetch_max(looks, Relaxed);
     }
     fn in_fork() {
         machine().stop_if_held(Host::IN_FORK, 1)

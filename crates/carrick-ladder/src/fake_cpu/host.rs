@@ -199,6 +199,10 @@ impl Host {
             }
         }
     }
+    /// Nobody else stops at `at` from now on. Whoever is held there stays until [`let_go`](Host::let_go).
+    pub fn hold_nobody_else(&mut self, at: u64) {
+        self.machine.power().holds.retain(|hold| *hold != at)
+    }
     /// Lets whoever is held at `at` go on, while keeping `at` held for whoever comes next.
     pub fn let_one_pass(&mut self, at: u64) {
         let mut power = self.machine.power();
@@ -466,6 +470,12 @@ impl Host {
     /// Bare: a count of locks.
     pub fn kernels_locks(&self) -> u64 {
         super::KERNELS_LOCKS.load(std::sync::atomic::Ordering::Relaxed)
+    }
+    /// The most places in a gate's queue that a CPU has looked at in one hold, since this was asked last. Exact while the kernel sleeps.
+    ///
+    /// Bare: a count of looks.
+    pub fn take_most_looks(&self) -> u64 {
+        super::MOST_LOOKS.swap(0, std::sync::atomic::Ordering::Relaxed)
     }
     /// How often each [`Count`] has happened, in its order. Exact while the kernel sleeps.
     pub fn counts(&self) -> [u64; Count::ALL] {

@@ -104,8 +104,8 @@ impl<S: Sys> LinuxThread<S> {
     /// gives a part something that a fork doesn't just copy says here what becomes of it: its `clone` no longer builds then, or
     /// isn't enough.
     ///
-    /// A function of its own, because it makes large parts on the stack before they go to the heap. Its room is free again when the
-    /// child's memory is copied, which goes deep.
+    /// A function of its own, so that a fork doesn't keep the room in which these parts are put together. It's over before the fork goes on,
+    /// and that goes deeper than anything else (STACK).
     #[inline(never)]
     pub(crate) fn copy(
         &self,

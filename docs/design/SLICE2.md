@@ -692,7 +692,7 @@ What others see of a reserved number is what Linux 7.0 on x86-64 says of an `ope
 
 ### 2.5 Pipes (A)
 
-*Files:* `carrick-guest-linux/src/pipe.rs`.
+*Files:* `carrick-guest-linux/src/pipe.rs`, with what is Linux's, and `pipe/neutral.rs`, with the pipe itself. That one is on its way into the core (#5219).
 
 **The first plan had one ring of 64 KiB, and a writer had its turn before it waited for room.** Linux does otherwise, and a program can see that. So #4662's question went to real Linux first.
 
@@ -741,6 +741,8 @@ What others see of a reserved number is what Linux 7.0 on x86-64 says of an `ope
 There is no "given to a sleeper", no "being filled" and no "growing". Whoever has the turn is the only one who could see those. **We had them at first,** with a free page given to whoever had slept longest, and copies outside of any turn. The review of #4697 found that a short write then sleeps for ever, or hears EAGAIN, beside a page that is about to have room for it, and a reader hears EAGAIN at the end of the data. Two turns, one for each side, were wrong too: a page that is read empty while somebody copies behind its bytes isn't free, so the pipe holds less than Linux's.
 
 **`pipe/model.rs` tries this in every order,** with a pipe of 2 pages, about a thousand starts, a hole in a buffer, and a kill at any step. Whatever programs can come to must be possible on Linux too, where a turn is one step. It finds all three mistakes in the two older shapes. Linux's sleepers go by the pipe itself in it, and not by our signal, or it couldn't see a signal that is missing.
+
+**`tests/model/pipe.rs` runs the code itself under loom** (#5219): somebody closes an end, dies in line, only watches, or pauses beside the others. It has far fewer orders than the sketch, and shows that the code does the same where two CPUs meet.
 
 **Where this differs from Linux:**
 
