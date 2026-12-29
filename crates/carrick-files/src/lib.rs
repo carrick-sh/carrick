@@ -13,10 +13,12 @@ mod image;
 pub mod later;
 #[cfg(carrick_planted)]
 pub mod mistakes;
+mod mounts;
 mod node;
 
 pub use carrick_wire::{
     WallTime,
     image::{BadImage, BadName, Name, OwnerBytes},
 };
+pub use mounts::*;
 pub use node::*;

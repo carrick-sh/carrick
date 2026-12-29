@@ -105,6 +105,10 @@ macro_rules! arguments {
     };
 }
 
+arguments! {
+    /// For a call that has its place, and that nobody has written yet. Whoever writes it declares its arguments beside it.
+    pub(crate) struct NotYet {}
+}
 /// An argument that nobody has looked at yet. [`read`](Unread::read) says what it is, and uses it up.
 ///
 /// So the order in which a call reads its arguments is the order of its errors, and that is Linux's to choose.

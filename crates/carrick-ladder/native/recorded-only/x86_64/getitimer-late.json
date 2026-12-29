@@ -1,0 +1,37 @@
+{
+  "program": "getitimer",
+  "arch": "x86_64",
+  "program_sha256": "b1ac300378716408e8571a58c2104ba018714c520cad2bc766cad546e9a2ea67",
+  "args": [
+    "late"
+  ],
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 630,
+  "stdout_sha256": "d7cfbafadfb0834c0ae1eb347f11322d767a71f2016784dffdd808b4b6d53083",
+  "stdout": "a millisecond, again and again. SIGALRM is blocked for 50 milliseconds\n  waiting are 1\n      14\n    it comes every so many microseconds 1000\n    so many are left 0\n  the timer is stopped, and nothing is blocked. The handler runs 1\nthe same, and the timer isn't stopped\n  nothing is blocked, and it comes again and again 1\nSIGALRM is ignored for 50 milliseconds\n    it comes every so many microseconds 1000\n    so many are left 0\n  it has a handler from now on\n    it runs within a tenth of a second 0\n    it comes every so many microseconds 1000\n    so many are left 0\n  the timer is set once more, and it comes again and again 1\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "84e95d25a0d5d5627c1bdfe3067f1fa4de5b6b0d87f3eafc45d4e0247a62de21",
+    "noticed": [
+      1,
+      13,
+      14,
+      24,
+      35,
+      36,
+      38,
+      127
+    ],
+    "unnoticed": []
+  }
+}

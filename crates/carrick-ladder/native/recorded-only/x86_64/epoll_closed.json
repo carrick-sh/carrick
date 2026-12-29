@@ -1,0 +1,41 @@
+{
+  "program": "epoll_closed",
+  "arch": "x86_64",
+  "program_sha256": "73de5c2dc34a827ac0eeeec79ec9e927c2bc84f38796232205873eff829d5cd7",
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 406,
+  "stdout_sha256": "c243d6b5b66b5121ff89a8f41ce2e88c86ad0625d13c60d8b08e195340244e15",
+  "stdout": "a set watches one end of a stream, and a thread waits in write for the same one\n  the set says 1\n      for 1\n        events 1\n  another thread closes its number 0\n    the first one waits still 1\n    the set says 1\n      for 1\n        events 1\n    EPOLL_CTL_MOD -9\n    EPOLL_CTL_DEL -9\n  somebody takes all that it writes\n    its write says what it should 1\n    the set says 0\n    somebody writes to it -32\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "38197819ad9a79b02e982592945525a0de5167138e41fb9041b23ad1dee28797",
+    "noticed": [
+      0,
+      1,
+      3,
+      9,
+      13,
+      24,
+      39,
+      53,
+      56,
+      202,
+      233,
+      257,
+      271,
+      281,
+      291
+    ],
+    "unnoticed": []
+  }
+}

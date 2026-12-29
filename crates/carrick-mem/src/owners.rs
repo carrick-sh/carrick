@@ -1,7 +1,7 @@
 //! Whose a memory is: the programs that have it, and how many of them still have to close before all that they had is back.
 use crate::{
     Note, Pooled, Ref, Sys, TakeError,
-    frames::{Last, Line},
+    frames::{Last, Line, StillHas},
 };
 use carrick_sync::{At, AtomU64, Drain, Level, MayAllocate};
 use carrick_wire::{check, must, wrong};
@@ -67,17 +67,19 @@ impl<S: Sys> Owners<S> {
     }
     /// A program has ended, and uses the memory no longer. It hasn't closed yet: its last thread still has a stack, and more.
     ///
-    /// If it was refused a page, `note` is its thread's, and [`Last`] says what becomes of that.
+    /// If it was refused a page, `note` is its thread's, and [`Last`] says what becomes of that. Says who has the memory now, and only one
+    /// program ever hears that it was the last.
     pub(crate) fn lets_go<H: Level>(
         &self,
         at: &mut At<'_, H>,
         last: &Last<S>,
         note: Option<&Note<S>>,
-    ) {
+    ) -> StillHas {
         #[cfg(carrick_planted)]
         if wrong!(TwoHoldsForOneCount) {
             let all = Self::line(at, |_| self.have_it.load(Relaxed));
-            return Self::line(at, |_| self.have_it.store(all - 1, Relaxed));
+            Self::line(at, |_| self.have_it.store(all - 1, Relaxed));
+            return StillHas::of(all - 1);
         }
         Self::line(at, |line| {
             one_less(&self.have_it, TWICE);
@@ -85,16 +87,18 @@ impl<S: Sys> Owners<S> {
                 &self.have_to_go,
                 "a program that never had to go lets go of its space",
             );
-            let is_the_last = self.have_it.load(Relaxed) == 0 && !wrong!(TheLastKeepsTheNote);
+            let still = StillHas::of(self.have_it.load(Relaxed));
+            let is_the_last = still == StillHas::Nobody && !wrong!(TheLastKeepsTheNote);
             if is_the_last || wrong!(TheNoteWaitsForASharedSpace) {
                 last.gets_a_note(line, note)
             }
+            still
         })
     }
     /// A program lives on with another memory. This one has nothing to wait for from it any more, however long it lives.
     ///
-    /// `then` is how it stood with the program as it took the other memory.
-    pub fn becomes_another<H: Level>(&self, at: &mut At<'_, H>, then: Owner) {
+    /// `then` is how it stood with the program as it took the other memory. Says who has this one now.
+    pub fn becomes_another<H: Level>(&self, at: &mut At<'_, H>, then: Owner) -> StillHas {
         Self::line(at, |line| {
             one_less(&self.have_it, TWICE);
             if then == Owner::HadToGo {
@@ -103,6 +107,7 @@ impl<S: Sys> Owners<S> {
             if !wrong!(AnExecStaysOpenBehindIt) {
                 self.closed(line)
             }
+            StillHas::of(self.have_it.load(Relaxed))
         })
     }
     /// The very last act of a program that has [let go](Owners::lets_go). All that it had is on its way back.

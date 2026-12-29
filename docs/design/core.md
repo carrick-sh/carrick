@@ -70,8 +70,8 @@ From `handoffs/exec.md` (#4372, #4373, #4358), `handoffs/fork.md` (#4374, #4378)
 
 | Core (neutral) | Neutral object crates above it | A personality |
 |---|---|---|
-| `Thread`: stack, registers, word, scheduling | `carrick-files`: nodes, names, page cache, overlay, in-memory trees | **Linux:** tid and pid, credentials, signals, process groups, sessions, `wait4`, zombies, stop and continue |
-| `Process`: a set of threads and one address space | `carrick-net`: host streams, ports, loopback | descriptors, `CLOEXEC`, file positions, permission checks, mounts, `/proc`, terminals |
+| `Thread`: stack, registers, word, scheduling | `carrick-files`: nodes, names, places and mounts, page cache, overlay, in-memory trees | **Linux:** tid and pid, credentials, signals, process groups, sessions, `wait4`, zombies, stop and continue |
+| `Process`: a set of threads and one address space | `carrick-net`: host streams, ports, loopback | descriptors, `CLOEXEC`, file positions, permission checks, what stands in `/proc`, how a mount looks to a program, terminals |
 | `Space`, `MemObject`, `Front`, `Page` | | `mmap` flags, `brk`, stack growth |
 | `Container`: members, counters, end, inspect | | the seven Linux namespaces |
 | `Gate`, `Mutex`, timers, wait-on-address | | futex, poll, epoll, SysV IPC, POSIX timers |
@@ -322,7 +322,7 @@ let (index, got) = cx.wait_any(&mut set, until)?;
 `wait_any` arms the word once, then visits the gates in order. Under each lock it either claims its own word because that gate is ready, or enrols. Afterwards it leaves every queue. One word, one winner.
 
 - **`poll` and `select`** use this with a heap-allocated set.
-- **`epoll`** uses a node whose target is an *observer*, not a thread. The gate's law marks the item ready in the epoll's gate, which has a later lock level. An epoll inside an epoll needs a level per depth, checked at run time. The types don't cover it, and I'd leave it out of the first proof.
+- **`epoll`** uses a node whose target is an *observer*, not a thread. A grant puts the item's object on the drain list. There, with no gate's lock held, it takes the lock of the set's list (`WatchL`), looks at the thing again under that, and puts the item on the list of the ready ones or takes it off. An epoll inside an epoll needs a level per depth, checked at run time. The types don't cover it, and I'd leave it out of the first proof.
 - **A timer that isn't a wait** (POSIX timers) is an observer that runs after the CPU's lock is released.
 - **Wait for all** (NT) waits until any missing one is ready, locks all the gates in address order, and takes all or none.
 
@@ -467,8 +467,8 @@ impl<T: Law, L: Level> Locked<T, L> {
 | 40 | `SignalsL` (Linux) | spin | pending signals, handlers, stop state | per process |
 | 45 | `ContainerL` | spin gate | the processes of a container | per container |
 | 50 | `MembersL` | spin gate | threads of a process | per process |
+| 55 | `WatchL` | spin | who watches something: an `epoll` set's list, an open file's watchers, and what a timer is set to | per set, file or timer |
 | 60 | `ObjectL` | spin gate | pipes, sockets, futex buckets, child lists, mutex words | per object |
-| 65 | `ObserverL` | spin gate | epoll ready lists | per epoll |
 | 75 | `PagesL` | spin gate | pages of a memory object | per object |
 | 90 | `CpuL` | spin | run queue and timers | per CPU |
 | 95 | `HeapL` | spin | page allocator, behind per-CPU caches | global |
@@ -896,7 +896,7 @@ The Linux image crate doesn't depend on the NT crate, so its code isn't there. A
 
 | Meeting point | Rule |
 |---|---|
-| **Files and page cache** | One `carrick-files` for both: one node, one `MemObject` per file, so writes and shared mappings agree exactly. It knows names as bytes. Paths, case folding, permissions and mounts are each kind's own. |
+| **Files and page cache** | One `carrick-files` for both: one node, one `MemObject` per file, so writes and shared mappings agree exactly. It knows names as bytes. Places and mounts are the same for both. Paths, case folding and permissions are each kind's own, and so is how a mount is shown: a folder in Linux, a drive letter in NT. |
 | **A running program's file** | One "being executed" count on the file. A Linux write to a running NT program gets ETXTBSY, and an NT write to a running Linux program gets a sharing violation. |
 | **NT sharing modes** | Kept among NT opens only. A Linux open neither checks nor sets one, and `unlink` always works. |
 | **File locks** | Each kind sees its own. |

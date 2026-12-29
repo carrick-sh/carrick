@@ -2170,6 +2170,21 @@ pub(crate) struct Last<S: Sys> {
     pub(crate) owners: Ref<Owners<S>>,
     note: Note<S>,
 }
+/// Which programs have a space after one has let go of it. A CPU may have it all the same.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum StillHas {
+    AProgram,
+    Nobody,
+}
+impl StillHas {
+    /// Bare: how many programs have it.
+    pub(crate) fn of(programs: u64) -> StillHas {
+        match programs {
+            0 => StillHas::Nobody,
+            _ => StillHas::AProgram,
+        }
+    }
+}
 impl<S: Sys> Last<S> {
     pub(crate) fn new(owners: Ref<Owners<S>>) -> Last<S> {
         let note = Note::of(Whose::ASpaces);

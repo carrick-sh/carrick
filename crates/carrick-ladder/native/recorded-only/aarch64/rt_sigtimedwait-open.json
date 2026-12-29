@@ -1,0 +1,23 @@
+{
+  "program": "rt_sigtimedwait",
+  "arch": "aarch64",
+  "program_sha256": "3d7d2e9383fc4693f44dde34928d3e77bd12c26a96fc704295ddedd800337977",
+  "args": [
+    "open"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 834,
+  "stdout_sha256": "16b33a4b24aa4b75d94b4bc7f1fece955742a7291a8d912d65bdf70f7e54db42",
+  "stdout": "a third thread sends SIGUSR1 to the process, and both sleep\n  the first thread waits for it, and the second one doesn't block it\n    the call gets it 1\n    a handler has run 0\n      in the thread that doesn't block it 0\n    waiting are 0\n  the first thread doesn't block it, and the second one waits for it\n    the call gets it 0\n    a handler has run 1\n      in the thread that doesn't block it 1\n    waiting are 0\nthe thread that doesn't block SIGUSR1 sends it to the process\n  the first thread waits for it, and the second one doesn't block it\n    the call gets it 1\n    a handler has run 0\n      in the thread that doesn't block it 0\n    waiting are 0\n  the first thread doesn't block it, and the second one waits for it\n    the call gets it 0\n    a handler has run 1\n      in the thread that doesn't block it 1\n    waiting are 0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": ""
+}
