@@ -39,9 +39,8 @@ pub enum There {
     Nothing,
     Something,
 }
-impl There {
-    /// Bare: a yes or no about something of the caller's.
-    pub const fn is(something: bool) -> There {
+impl From<bool> for There {
+    fn from(something: bool) -> There {
         if something {
             There::Something
         } else {

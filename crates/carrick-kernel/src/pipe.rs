@@ -206,7 +206,7 @@ impl State for Seen {
             Counts::All => this.there == There::Something || this.others_gone,
             Counts::TheEnd => this.others_gone,
         };
-        let there = There::is(something);
+        let there = There::from(something);
         awaits.until.is_met(there, this.news)
     }
     fn take(&mut self, _: &(), _: &Awaits) -> Seen {
@@ -356,7 +356,7 @@ impl<S: Sys> Pipe<S> {
             if wrong!(AFaultTellsNobody) && end.is_err() {
                 return end;
             }
-            let (bytes, room) = (There::is(ring.len() > 0), There::is(ring.has_room()));
+            let (bytes, room) = (There::from(ring.len() > 0), There::from(ring.has_room()));
             let has_come = if wrong!(MoreBytesAreNoNews) {
                 self.readers.look(at).there == There::Nothing && bytes == There::Something
             } else {
