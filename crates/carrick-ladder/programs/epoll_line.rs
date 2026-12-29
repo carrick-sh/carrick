@@ -5,7 +5,8 @@
 //! pages don't say in which order they come, or how many threads hear of one thing. Real Linux has answered that here.
 //!
 //! - `epoll_line` has five things in a set and room for two.
-//! - `epoll_line news` has a set in a set that tells of news only. What is that, if the inner one has something already?
+//! - `epoll_line news` has a set in a set that tells of news only.
+//! - `epoll_line untaken` asks the same after a second write, while nobody has taken what the first one brought.
 //! - `epoll_line threads` has four threads at one set, and one write.
 //!
 //! So the events are said in the order in which they come. The other programs sort them.
@@ -109,13 +110,10 @@ fn a_set_in_a_set() {
         says(b"  nothing has happened. The outer one says ");
         writes_first.give(1);
         says(b"  somebody writes to the first pipe ");
-        writes_first.give(1);
-        says(b"  to the first one again ");
         writes_second.give(1);
         says(b"  to the second one ");
         say_line(b"  the inner one says ", &inner, 8);
         says(b"  somebody has asked the inner one ");
-        first.take();
         first.take();
         says(b"  somebody has read all of the first ");
         second.take();
@@ -126,6 +124,27 @@ fn a_set_in_a_set() {
         first.take();
         writes_first.give(1);
         says(b"  it's read and written again before the outer one is asked ");
+        outer.close();
+        inner.close()
+    }
+}
+
+/// The inner set has something, and more of it comes. A program that takes until there is nothing never gets here.
+fn nobody_takes() {
+    for (words, inner_how) in [
+        (&b"a set in a set. EPOLLET in the outer one"[..], 0),
+        (b"EPOLLET in both", EPOLLET),
+    ] {
+        title(words);
+        let (outer, inner) = (Epoll::new(), Epoll::new());
+        let (reader, writer) = Pipe::ends();
+        inner.add(reader.descriptor(), EPOLLIN | inner_how, 1);
+        outer.add(inner.0, EPOLLIN | EPOLLET, 9);
+        writer.give(1);
+        say_line(b"  somebody writes. The outer one says ", &outer, 8);
+        writer.give(1);
+        say_line(b"  once more. The outer one says ", &outer, 8);
+        say_line(b"  the inner one says ", &inner, 8);
         outer.close();
         inner.close()
     }
@@ -187,6 +206,7 @@ fn main(start: Start) {
     match start.part {
         b"" => the_order(),
         b"news" => a_set_in_a_set(),
+        b"untaken" => nobody_takes(),
         b"threads" => one_write(),
         _ => no_such_part(),
     }

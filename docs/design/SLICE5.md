@@ -610,10 +610,10 @@ impl<P, S> Entry<P, S> {
 
 **Linux's rules**
 
-- **Level and edge.** Level: with room for two events, five ready ones come as 3 1, 5 2, 4 3, 1 5 *(asked once)*. Edge: each write is news, also if there were bytes before; taking a part out is none; `EPOLL_CTL_MOD` makes all that is true news again; "writable" is news only when a full pipe has a free page again *(record)*.
+- **Level and edge.** Level: with room for two events, five ready ones come as 3 1, 5 2, 4 3, 1 5 *(record: `epoll_line`)*. Edge: each write is news, also if there were bytes before; taking a part out is none; `EPOLL_CTL_MOD` makes all that is true news again; "writable" is news only when a full pipe has a free page again *(record)*.
 - **`EPOLLONESHOT`** asks for nothing after its report, until MOD.
 - **`EPOLLEXCLUSIVE`** is accepted, with its rules: only with ADD, not with ONESHOT, not for a set (EINVAL each, *(record)*). *My choice:* it wakes all the same. epoll_ctl(2) promises "one or more", so that is right. `docs/linux.md` lists the difference.
-- **Several threads at one set:** level, one write: all four return. Edge: one *(both asked once)*. The line gives exactly that: the first takes its events, and the next one looks.
+- **Several threads at one set:** level, one write: all four return. Edge: one *(record: `epoll_line-threads`)*. The line gives exactly that: the first takes its events, and the next one looks.
 - **A bad address is EFAULT,** and the event is still there *(record)*. Nothing has moved before the copy.
 - **What can't be watched** is EPERM: files of an image, folders, the null device *(record)*.
 
@@ -630,6 +630,12 @@ impl<P, S> Entry<P, S> {
 - The scheduler takes a thread's rest along (`takes_its_rest`, `has_its_rest_again`), with a scenario on the real scheduler: two threads on one CPU, and each does only its own parts.
 - The three places that call `finishes`: before a call goes back, in `signal::waits` before a sleep, and before `LastOut`. *Planted:* a long wait past the second one.
 - A thread drains on its own stack before it sleeps. **That is measured before anything stands on it:** the deepest wait and the deepest errand together, on both CPUs, and at most 10 KiB. If it's more, the errand gets a smaller frame.
+
+**A difference on purpose, until a program needs it** (director, 2026-12-29): with `EPOLLET` for a set in a set, a write to something that is in the inner one's line already is no news to the outer one. On Linux it is *(record: `epoll_line-untaken`)*. How it would be built:
+
+- A fourth thing to wait for: "nothing any more, or something newer". `List::moves` asks for it instead of "nothing any more", but only while somebody watches this set for news, so the set has to know that.
+- *Scenario:* the first one who watches for news comes as a write does, to something that is in line already. *Planted:* that one hears of nothing.
+- What it costs: a grant for each such write, and only in a set that is watched like that.
 
 *If it has to be faster:* begin with "nothing any more", which costs two steps at the gate for each round of a level set.
 
