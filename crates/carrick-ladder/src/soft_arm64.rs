@@ -106,6 +106,7 @@ pub const RUN: [Part; 10] = [
             ladder("kernel_members"),
             ladder("kernel_threads"),
             ladder("linux"),
+            ladder("looks"),
             ladder("memory"),
             ladder("moves"),
             ladder("stumble"),
@@ -183,6 +184,17 @@ pub const RUN: [Part; 10] = [
 pub const NOT_YET: [(TestFile, &str); 1] = [(
     ladder("kernel_times"),
     "it isn't built for arm64 Linux. It measures real CPUs, and only when a person asks",
+)];
+
+/// Whether this host's CPUs can say where they are when somebody asks them from outside. Only the soft CPU can't as yet.
+pub fn cpus_say_where_they_are() -> bool {
+    !here()
+}
+/// The tests that need such an answer. arm64 Linux ignores these and no others, and each says so itself: once that CPU can answer, they go from
+/// here.
+pub const WANTS_ANSWERS: &[(TestFile, &str)] = &[(
+    ladder("looks"),
+    "a_machine_answers_while_it_sleeps_and_while_it_works",
 )];
 
 /// The tests of this program that arm64 Linux ignores, by what our sources say. Each of them has its reason beside it.

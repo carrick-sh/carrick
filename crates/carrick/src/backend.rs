@@ -158,6 +158,7 @@ mod look {
     use super::Vm;
     use crate::link::NotAsked;
     use carrick_machine::{CpuId, Sees};
+    use carrick_wire::wrong;
     use std::sync::Arc;
 
     pub(crate) fn ask(
@@ -165,6 +166,9 @@ mod look {
         _: impl Iterator<Item = CpuId>,
         _: &Arc<dyn Sees>,
     ) -> Result<(), NotAsked> {
+        if wrong!(ASoftCpuTakesAQuestion) {
+            return Ok(());
+        }
         Err(NotAsked::NotOnThisHost)
     }
     pub(crate) fn asks_no_more(_: &Vm) {}
