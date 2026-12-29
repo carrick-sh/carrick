@@ -13,7 +13,7 @@ use carrick_ladder::{
 };
 use carrick_mem::{Bytes, Sys};
 use carrick_sync::{Keep, Platform, SpinLock, Ticks, Until};
-use carrick_wire::{Count, End, Event, How, StartError, bytes_of};
+use carrick_wire::{Count, End, EndOfSleep, Event, How, StartError, bytes_of};
 use core::{
     cell::Cell,
     hint::spin_loop,
@@ -114,11 +114,13 @@ impl Row<'_, '_, '_> {
         self.give_turn_to(1);
         HOLDS.store(true, Relaxed);
         RINGS_AFTER.store(0, Relaxed);
+        let there = 1 - Cpu::cpu().id.0;
         let other = self.launch(Does::PassBesideAnAlarm);
         let (mut meetings, mut too_early) = (0, 0);
         while meetings < 100 {
             spin_until(|| IS_HELD.load(Acquire));
             let has_slept = is_asleep();
+            let noted = trace_of(there).next.load(Acquire);
             if has_slept {
                 meetings += 1
             } else {
@@ -136,6 +138,18 @@ impl Row<'_, '_, '_> {
             assert!(
                 wakes == 0 || !has_slept,
                 "{wakes} wakes for one thread, and its CPU's alarm had woken that"
+            );
+            // Its next note is the switch to the program, or it slept once more. Both say what ended the sleep that we have seen.
+            let ring = trace_of(there);
+            let end = (noted..ring.next.load(Acquire)).find_map(|nth| {
+                let entry = &ring.entries[nth as usize % ring.entries.len()];
+                let event = entry.event.load(Relaxed);
+                let has_it = event == Event::Switch as u32 || event == Event::Idle as u32;
+                has_it.then(|| EndOfSleep(entry.b.load(Relaxed) as u32))
+            });
+            assert!(
+                !has_slept || end.is_some_and(|end| end.has(EndOfSleep::ALARM)),
+                "nobody says that its alarm had woken it: {end:?}"
             )
         }
         assert!(too_early > 0, "each alarm rang only after its CPU slept");

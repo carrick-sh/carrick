@@ -58,6 +58,25 @@ pub enum WakeKind {
     Nudge = 1,
 }
 
+/// What had come for a CPU when its sleep ended. The CPU's next [`Event::Switch`] or [`Event::Idle`] has it as the second number (`and` / `b`), so
+/// every sleep's end is noted once, and takes no room of its own. If several things had come, it has them all. It's 0 if the CPU hasn't
+/// slept since the last such note.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct EndOfSleep(pub u32);
+impl EndOfSleep {
+    /// The CPU's own alarm. It may be an old one, which nobody waits for any more.
+    pub const ALARM: EndOfSleep = EndOfSleep(1);
+    /// Another CPU had something for it.
+    pub const WAKE: EndOfSleep = EndOfSleep(2);
+    /// The host had answered something.
+    pub const HOST: EndOfSleep = EndOfSleep(4);
+    /// It had to set an earlier alarm.
+    pub const EARLIER: EndOfSleep = EndOfSleep(8);
+    pub fn has(self, EndOfSleep(what): EndOfSleep) -> bool {
+        self.0 & what != 0
+    }
+}
+
 /// What each CPU counts, for tests that want exact numbers. One that says "back" or "ended" pairs
 /// with the one before it, and the difference over all CPUs is what is out.
 #[repr(usize)]
