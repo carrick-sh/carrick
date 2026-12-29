@@ -119,14 +119,13 @@ pub fn launch<S: Sys>(kernel: &'static Kernel<S>, program: Program<S>) -> Ref<Pr
     let at = &mut top();
     starts_with::<S>(program);
     let what = Launch {
-        personality: PLAIN,
         payload: Bytes::new(at, &[])
             .and_then(|payload| payload.share(at))
             .expect("there is memory"),
         stdio: [None, None, None],
         image: None,
     };
-    kernel.launch(at, what).expect("nobody stops it")
+    kernel.launch(at, PLAIN, what).expect("nobody stops it")
 }
 
 impl<S: Sys> Its<S> {
@@ -276,7 +275,7 @@ impl<S: Sys> ThreadRole<S> for Its<S> {
         let lives = &self.plain.lives;
         lives.with(&mut cx.at, |lives, _| lives.comes(self.process, process))
     }
-    fn load(&self, _: &mut Cx<'_, S>, _: &Launch<S>) -> Result<(), StartError> {
+    fn load(&self, _: &mut Cx<'_, S>, _: &Bytes<S>) -> Result<(), StartError> {
         Ok(())
     }
     fn syscall(&self, cx: &mut Cx<'_, S>, _: u16) {

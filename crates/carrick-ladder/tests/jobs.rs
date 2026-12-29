@@ -945,7 +945,7 @@ impl Loads<Machine> for Leaver {
     fn loads(
         &self,
         cx: &mut Cx<'_, Machine>,
-        what: &Launch<Machine>,
+        payload: &Bytes<Machine>,
         toy: &dyn ThreadRole<Machine>,
     ) -> Result<(), StartError> {
         static COME: AtomicU32 = AtomicU32::new(0);
@@ -954,12 +954,11 @@ impl Loads<Machine> for Leaver {
         if n == 0 {
             for _ in 1..CPUS {
                 let another = Launch {
-                    personality: LEAVER,
-                    payload: what.payload.clone(),
+                    payload: Bytes::new(&mut cx.at, payload)?.share(&mut cx.at)?,
                     stdio: [None, None, None],
                     image: None,
                 };
-                cx.kernel().launch(&mut cx.at, another)?;
+                cx.kernel().launch(&mut cx.at, LEAVER, another)?;
             }
         }
         if n < CPUS {
@@ -978,7 +977,7 @@ impl Loads<Machine> for Leaver {
                 assert!(clock.withdraw(&mut cx.at, &one.0).is_none())
             }
         }
-        toy.load(cx, what)
+        toy.load(cx, payload)
     }
 }
 impl Named for Leaver {
@@ -1617,10 +1616,10 @@ where
     fn loads(
         &self,
         cx: &mut Cx<'_, S>,
-        what: &Launch<S>,
+        payload: &Bytes<S>,
         toy: &dyn ThreadRole<S>,
     ) -> Result<(), StartError> {
-        let numbers = Cursor::new(&what.payload).take::<[u64; 4]>();
+        let numbers = Cursor::new(payload).take::<[u64; 4]>();
         let numbers = numbers.expect("four numbers");
         let [apart, side_by_side, size, few] = numbers.map(|n| n as usize);
         let frames = if side_by_side == 0 {
@@ -1628,12 +1627,7 @@ where
         } else {
             Free::SideBySide(side_by_side)
         };
-        let stuck = Launch {
-            personality: TOY,
-            payload: Bytes::new(&mut cx.at, STUCK)?.share(&mut cx.at)?,
-            stdio: [None, None, None],
-            image: None,
-        };
+        let stuck = Bytes::new(&mut cx.at, STUCK)?;
         let mut all = Hoard::<S>::new(&mut cx.at, LITTLE);
         all.leave(&mut cx.at, frames, None, Some((size, few)));
         toy.load(cx, &stuck)
@@ -1820,16 +1814,16 @@ where
     fn loads(
         &self,
         cx: &mut Cx<'_, S>,
-        what: &Launch<S>,
+        payload: &Bytes<S>,
         toy: &dyn ThreadRole<S>,
     ) -> Result<(), StartError> {
-        if what.payload.is_empty() {
+        if payload.is_empty() {
             let _shared = self.2.with(&mut cx.at, |shared, _| shared.0.take());
             let mut all = Hoard::<S>::new(&mut cx.at, LITTLE);
             all.leave(&mut cx.at, Free::Apart(0), None, None);
-            return toy.load(cx, what);
+            return toy.load(cx, payload);
         }
-        toy.load(cx, what)?;
+        toy.load(cx, payload)?;
         let shared = cx.space.duplicate(&mut cx.at, &cx.me, |_| Goes::Too);
         let shared = shared.or(Err(StartError::NoMemory))?;
         let old = self.2.with(&mut cx.at, |known, _| known.0.replace(shared));

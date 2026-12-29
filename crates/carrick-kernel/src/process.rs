@@ -12,7 +12,7 @@ use carrick_sync::{
     At, ContainerL, Current, Drain, Ended, Gate, Killed, Level, Locked, MembersL, ObjectL, Spin,
     State, Top, Until,
 };
-use carrick_wire::{Count, End, How, Noted, StartError, check, must, stop, wrong};
+use carrick_wire::{Count, End, How, Noted, PersonalityName, StartError, check, must, stop, wrong};
 
 #[cfg(carrick_planted)]
 use carrick_sync::Prompt;
@@ -547,9 +547,10 @@ impl<S: Sys> Kernel<S> {
     pub fn launch(
         &'static self,
         at: &mut At<'_, Top>,
+        personality: PersonalityName,
         what: Launch<S>,
     ) -> Result<Ref<Process<S>>, StartError> {
-        let kind = self.kinds.find(what.personality);
+        let kind = self.kinds.find(personality);
         let kind = kind.ok_or(StartError::NoPersonality)?;
         let Roles { process, thread } = kind.admit(at, &what)?;
         let container = {
@@ -567,7 +568,7 @@ impl<S: Sys> Kernel<S> {
             None,
             Pages(0),
         );
-        let (thread, places) = self.begins_with(at, process, thread, Begin::Load(what))?;
+        let (thread, places) = self.begins_with(at, process, thread, Begin::Load(what.payload))?;
         container.begin(at, places, &thread)?;
         let program = must(thread.program.as_ref(), "a launch's thread has a program");
         Ok(program.process.clone())

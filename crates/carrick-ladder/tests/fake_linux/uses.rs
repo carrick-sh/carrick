@@ -39,9 +39,9 @@ impl ThreadRole<Real<FakeCpu>> for Asks {
     fn load(
         &self,
         cx: &mut Cx<'_, Real<FakeCpu>>,
-        what: &Launch<Real<FakeCpu>>,
+        payload: &Bytes<Real<FakeCpu>>,
     ) -> Result<(), StartError> {
-        self.0.load(cx, what)
+        self.0.load(cx, payload)
     }
     fn syscall(&self, cx: &mut Cx<'_, Real<FakeCpu>>, imm: u16) {
         if cx.regs().call[0] != USES {

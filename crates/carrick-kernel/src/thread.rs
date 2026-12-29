@@ -1,7 +1,7 @@
 //! Threads, and what kernel code running on one can reach.
 use crate::{
-    ContainerNr, CpuSet, First, Kernel, Kill, Launch, LeftAt, Moved, Process, Seat, ThisCpu,
-    ThreadRole, Trouble, WallWaiters, drain_here,
+    ContainerNr, CpuSet, First, Kernel, Kill, LeftAt, Moved, Process, Seat, ThisCpu, ThreadRole,
+    Trouble, WallWaiters, drain_here,
     process::{Borrowed, Goes, Lent, Sole},
     trace::{count, trace},
     worked::{Share, Usage},
@@ -100,7 +100,7 @@ pub(crate) enum Begin<S: Sys> {
     /// Something for the kernel itself.
     Kernel(First<S>),
     /// It loads a program into its new process, and then runs it.
-    Load(Launch<S>),
+    Load(Ref<Bytes<S>>),
     /// It goes on as a copy of another program.
     Copy(<S::A as Arch>::Regs, Ref<Copied<S>>),
 }
@@ -303,10 +303,10 @@ impl<S: Sys> Thread<S> {
         let begin = this.begin.with(&mut at, |begin, _| begin.0.take());
         match must(begin, "a thread began twice") {
             Begin::Kernel(first) => first(&mut at, &me, this.kernel),
-            Begin::Load(what) => {
+            Begin::Load(payload) => {
                 let nowhere = must(UserVa::new(0), "zero is a user address");
                 let mut regs = UserRegs::start(nowhere, nowhere);
-                Self::run_program(this, at, me, &mut regs, |cx| cx.load(what));
+                Self::run_program(this, at, me, &mut regs, |cx| cx.load(payload));
             }
             Begin::Copy(mut regs, copied) => {
                 Self::run_program(this, at, me, &mut regs, |cx| cx.go_on(copied));
@@ -564,7 +564,7 @@ impl<'a, S: Sys> Cx<'a, S> {
     /// Says whether the new program may run. The CPU's other registers are reset first, because the personality may set some of
     /// them for its program, such as the thread pointer. Those stay, also if it sleeps after that: the thread has a space by now, and
     /// whoever has one keeps these registers over a sleep.
-    fn load(&mut self, what: Launch<S>) -> bool {
+    fn load(&mut self, payload: Ref<Bytes<S>>) -> bool {
         let is_reset_late = wrong!(TheResetComesAfterTheLoad);
         if !is_reset_late && !wrong!(NewProgramSeesOldVectors) {
             fresh_extra::<S::A>()
@@ -573,12 +573,10 @@ impl<'a, S: Sys> Cx<'a, S> {
         if !is_late {
             self.program.role.begins(self)
         }
-        let loaded = self.program.role.load(self, &what);
+        let loaded = self.program.role.load(self, &payload);
         if is_late {
             self.program.role.begins(self)
         }
-        let Launch { payload, stdio, .. } = what;
-        drop(stdio);
         if wrong!(APayloadIsKept) {
             let _for_ever = ManuallyDrop::new(payload);
         } else {

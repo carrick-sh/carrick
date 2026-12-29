@@ -88,14 +88,13 @@ struct Row<'a, 'b, 'c> {
 impl Row<'_, '_, '_> {
     fn launch(&mut self, number: u8) -> Ref<Process<Machine>> {
         let what = Launch {
-            personality: NAME,
             payload: Bytes::new(self.at, &[number])
                 .and_then(|payload| payload.share(self.at))
                 .expect("room"),
             stdio: [None, None, None],
             image: None,
         };
-        self.kernel.launch(self.at, what).expect("a program")
+        self.kernel.launch(self.at, NAME, what).expect("a program")
     }
     fn end_of(&mut self, process: &Process<Machine>) -> End {
         let end = process.closed(self.at, self.me, Until::default());
@@ -211,8 +210,8 @@ impl ThreadRole<Machine> for Role {
     fn begins(&self, cx: &mut Cx<'_, Machine>) {
         (test().begins)(cx)
     }
-    fn load(&self, cx: &mut Cx<'_, Machine>, what: &Launch<Machine>) -> Result<(), StartError> {
-        (test().program)(cx, what.payload[0])
+    fn load(&self, cx: &mut Cx<'_, Machine>, payload: &Bytes<Machine>) -> Result<(), StartError> {
+        (test().program)(cx, payload[0])
     }
     fn syscall(&self, cx: &mut Cx<'_, Machine>, _: u16) {
         (test().call)(cx)
@@ -1323,8 +1322,8 @@ impl ProcessRole<Machine> for ProbeRole {
     fn describe(&self, _: &mut StallReport) {}
 }
 impl ThreadRole<Machine> for ProbeRole {
-    fn load(&self, cx: &mut Cx<'_, Machine>, what: &Launch<Machine>) -> Result<(), StartError> {
-        let kind = what.payload.first().copied().expect("kind byte");
+    fn load(&self, cx: &mut Cx<'_, Machine>, payload: &Bytes<Machine>) -> Result<(), StartError> {
+        let kind = payload.first().copied().expect("kind byte");
         match kind {
             LOAD_FAILS => Err(StartError::BadProgram),
             LOAD_BLOCKS => {
@@ -1385,7 +1384,8 @@ impl ThreadRole<Machine> for ProbeRole {
                 load_code(cx, &code)
             }
             WAKE_ADMIT => {
-                let stdin = what.stdio[0].as_ref().expect("waker stdin");
+                let stdin = self.stdio.with(&mut cx.at, |all, _| all.0[0].clone());
+                let stdin = stdin.expect("waker stdin");
                 let mut to = Transfer::new(&cx.space, one_byte_range());
                 let n = stdin
                     .read(&mut cx.at, &cx.me, &mut to, Until::default())

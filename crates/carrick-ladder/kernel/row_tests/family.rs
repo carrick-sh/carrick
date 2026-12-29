@@ -752,7 +752,7 @@ impl Pooled for KinThread {
 }
 impl ThreadRole<Machine> for KinThread {
     /// A program that has done all it does here says that it never loaded.
-    fn load(&self, cx: &mut Cx<'_, Machine>, _: &Launch<Machine>) -> Result<(), StartError> {
+    fn load(&self, cx: &mut Cx<'_, Machine>, _: &Bytes<Machine>) -> Result<(), StartError> {
         match self.does {
             Kins::KeepsItsCpu => {
                 keeps_no_memory(cx);

@@ -789,8 +789,8 @@ impl<S: Sys> ToyThread<S> {
             .kernel()
             .launch(
                 &mut cx.at,
+                self.toy.name,
                 Launch {
-                    personality: self.toy.name,
                     payload,
                     stdio,
                     image: self.process.image,
@@ -942,8 +942,8 @@ where
     <S::A as Arch>::Regs: ToyRegs,
 {
     /// Without any code it waits for ever, as a load does whose file never comes.
-    fn load(&self, cx: &mut Cx<'_, S>, what: &Launch<S>) -> Result<(), StartError> {
-        if what.payload.is_empty() {
+    fn load(&self, cx: &mut Cx<'_, S>, payload: &Bytes<S>) -> Result<(), StartError> {
+        if payload.is_empty() {
             // Somebody has killed it. This isn't what the host should hear of that.
             let never = self
                 .toy
@@ -951,7 +951,7 @@ where
                 .wait(&mut cx.at, &cx.me, (), Until::default());
             return never.or(Err(StartError::BadProgram));
         }
-        self.load_program(cx, &what.payload)
+        self.load_program(cx, payload)
     }
     fn syscall(&self, cx: &mut Cx<'_, S>, _: u16) {
         let [call, a, b] = cx.regs().call();
