@@ -35,7 +35,9 @@ const SECOND: Duration = Duration::from_secs(1);
 fn with_clocks<const SHIPS: bool>(scenario: impl Fn(Clocks<SHIPS>)) {
     scenario(Clocks(World::new()))
 }
-struct Clocks<const SHIPS: bool>(#[expect(dead_code)] std::sync::Arc<World<SHIPS>>);
+struct Clocks<const SHIPS: bool>(
+    #[expect(dead_code, reason = "it only has to be there")] std::sync::Arc<World<SHIPS>>,
+);
 
 /// The alarm comes in so many seconds, and then every second. `None` stops it.
 fn sets<const SHIPS: bool>(who: &Process<SHIPS>, left: Option<u64>) {
