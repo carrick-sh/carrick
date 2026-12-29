@@ -305,6 +305,25 @@ impl<S: Sys> Source<S> {
     pub(crate) fn is_there<H: Level>(&self, at: &mut At<'_, H>, before: Pages) -> bool {
         self.object.is_there(at, self.first.behind(before))
     }
+    /// The page behind so many of these, for one more, if it's everybody's and somebody has touched it. It brings none.
+    pub(crate) fn everybodys_if_there<H: Level>(
+        &self,
+        at: &mut At<'_, H>,
+        before: Pages,
+    ) -> Option<Counted<S>> {
+        let first = if wrong!(ALookBeginsAtTheObjectsFirstPage) {
+            PageNr(0)
+        } else {
+            self.first
+        };
+        let Below::Everybodys(page) = self.object.page(first.behind(before)) else {
+            return None;
+        };
+        let (block, place) = BlockNr::of_page(page.nr);
+        page.touched.with(at, |Touched(all), _| {
+            all.get(&block)?.slots().get(place)?.for_one_more()
+        })
+    }
     fn place(&self, at: Within) -> ObjectPlace {
         let before = if wrong!(APlaceCountsFromTheMapping) {
             PageNr(0)
