@@ -7,7 +7,7 @@
 //! **What it can't see:** a sleep, and a long call. A thread that sleeps or ends lets go of its CPU in the same way as one that gives way.
 //! An alarm that is set always rings.
 use crate::{
-    sched::{Joins, PutAction, Rest, RunQueue, Seat, Wakes},
+    sched::{Joins, PutAction, Question, Rest, RunQueue, Seat, Wakes},
     worked::Leaves,
 };
 use carrick_wire::{CpuId, Ticks};
@@ -209,8 +209,13 @@ impl<const CPUS: usize> Machine<CPUS> {
     }
     fn sleeps(&self, id: usize) {
         let cpu = CpuId(id as u32);
-        let rest =
-            (self.queue.lock().unwrap()).sleep(cpu, Wakes::IfAnotherWants, 0, |_: CpuId| false);
+        let rest = (self.queue.lock().unwrap()).sleep(
+            cpu,
+            Wakes::IfAnotherWants,
+            0,
+            |_: CpuId| false,
+            Question::No,
+        );
         if rest == Rest::No {
             return;
         }

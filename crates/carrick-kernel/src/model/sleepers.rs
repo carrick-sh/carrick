@@ -10,8 +10,9 @@
 //! 3. A walk ends at the first one who came after it had begun. So it ends, however fast others come.
 //! 4. Those who wait for the turn stand in a line of their own. Whoever lets go of the turn gives it to the first of them, and looks at
 //!    no sleeper.
-//! 5. A sleeper looks at the number in the hold that puts it into the queue.
-//! 6. A sleep can end by a time or a kill without the queue's lock. The place stays there until its thread has had the lock. Such a one is
+//! 5. Whoever has the turn ends its walk first, also if it's killed between two holds. It waits for nothing but the queue's lock.
+//! 6. A sleeper looks at the number in the hold that puts it into the queue.
+//! 7. A sleep can end by a time or a kill without the queue's lock. The place stays there until its thread has had the lock. Such a one is
 //!    taken out by a walk, and doesn't count.
 //!
 //! The queue here is a sketch: a list of places under one lock of loom's, and a word for each sleeper that says how its sleep ended.
@@ -23,7 +24,7 @@ use carrick_wire::wrong;
 use loom::{
     sync::{
         Condvar, Mutex, MutexGuard,
-        atomic::{AtomicU32, Ordering::Relaxed},
+        atomic::{AtomicBool, AtomicU32, Ordering::Relaxed},
     },
     thread::spawn,
 };
@@ -34,6 +35,9 @@ carrick_model::scenarios! {
     the_place_leaves_where_a_walk_goes_on = the_place_leaves, None;
     nobody_is_woken_twice_by_one_walk = nobody_twice, None;
     a_walk_beside_a_move = walk_beside_move, None;
+    a_walk_beside_one_that_wakes_and_moves = walk_beside_both, None;
+    a_move_to_its_own_key_ends = move_to_its_own_key, None;
+    a_walk_is_killed_between_two_holds = killed_between, None;
     two_walks_find_each_their_own = two_walks, None;
     three_want_the_turn = three_walks, Some(2);
     a_wake_of_one_beside_a_time = one_beside_a_time, None;
@@ -121,11 +125,17 @@ impl Queue {
         self.turn_held = self.line.pop_front().is_some()
     }
 }
-/// What a walk does with those that it finds.
+/// What a walk does with those that it finds: it wakes so many, and then moves all others, if it moves any.
 #[derive(Clone, Copy)]
-enum What {
-    Wakes { most: usize },
-    MovesTo(Key),
+struct What {
+    wakes: usize,
+    moves_to: Option<Key>,
+}
+/// What it has done.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Found {
+    woken: usize,
+    moved: usize,
 }
 
 struct Sleepers {
@@ -134,6 +144,8 @@ struct Sleepers {
     turn: Condvar,
     words: Vec<Word>,
     number: AtomicU32,
+    /// Somebody has killed the first CPU's thread, which walks.
+    killed: AtomicBool,
 }
 impl Sleepers {
     /// Those who sleep already, in this order.
@@ -158,6 +170,7 @@ impl Sleepers {
                 .map(|_| Word(AtomicU32::new(Word::SLEEPS)))
                 .collect(),
             number: AtomicU32::new(0),
+            killed: AtomicBool::new(false),
         })
     }
     fn hold(&self) -> MutexGuard<'_, Queue> {
@@ -197,8 +210,16 @@ impl Sleepers {
         self.opens(queue);
         ended
     }
-    /// How many it has woken or moved.
-    fn walks(&self, key: Key, what: What) -> usize {
+    fn walks(&self, key: Key, what: What) -> Found {
+        if what.wakes > 0 && what.moves_to.is_some() && wrong!(AMoveIsTwoWalks) {
+            let wakes = What {
+                moves_to: None,
+                ..what
+            };
+            let Found { woken, .. } = self.walks(key, wakes);
+            let Found { moved, .. } = self.walks(key, What { wakes: 0, ..what });
+            return Found { woken, moved };
+        }
         let mut queue = self.hold();
         let mut has_the_turn = false;
         if queue.turn_held && !wrong!(AWalkSkipsTheTurn) {
@@ -215,7 +236,7 @@ impl Sleepers {
         let cut = queue.epoch;
         queue.goes_on = queue.places.first().map(|place| place.who);
         let longest = queue.places.len() + 3;
-        let mut found = 0;
+        let mut found = Found::default();
         for _ in 0..longest {
             let is_over = self.looks_at_some(&mut queue, key, what, cut, &mut found);
             if is_over {
@@ -231,6 +252,9 @@ impl Sleepers {
                 has_the_turn = true
             }
             self.opens(queue);
+            if key == Key::Here && self.killed.load(Relaxed) && wrong!(AKilledWalkStops) {
+                return found;
+            }
             queue = self.hold();
             if wrong!(EachHoldBeginsAtTheFront) {
                 queue.goes_on = queue.places.first().map(|place| place.who)
@@ -245,13 +269,9 @@ impl Sleepers {
         key: Key,
         what: What,
         cut: Epoch,
-        found: &mut usize,
+        found: &mut Found,
     ) -> bool {
-        let most = match what {
-            What::Wakes { most } => most,
-            What::MovesTo(_) => usize::MAX,
-        };
-        while *found < most {
+        while found.woken < what.wakes || what.moves_to.is_some() {
             let Some(who) = queue.goes_on else {
                 return true;
             };
@@ -269,24 +289,30 @@ impl Sleepers {
                 continue;
             }
             queue.leaves(who);
-            match what {
-                What::Wakes { .. } => {
-                    if self.words[who.0].claim(End::Woken) || wrong!(AWakeCountsWhoHasGone) {
-                        *found += 1
-                    }
+            if found.woken < what.wakes {
+                if self.words[who.0].claim(End::Woken) || wrong!(AWakeCountsWhoHasGone) {
+                    found.woken += 1
                 }
-                What::MovesTo(to) => {
-                    if !self.is_awake(who) {
-                        queue.joins(who, to);
-                        *found += 1
-                    }
-                }
+            } else if let Some(to) = what.moves_to
+                && !self.is_awake(who)
+            {
+                queue.joins(who, to);
+                found.moved += 1
             }
         }
         true
     }
     fn wakes(&self, key: Key, most: usize) -> usize {
-        self.walks(key, What::Wakes { most })
+        let what = What {
+            wakes: most,
+            moves_to: None,
+        };
+        self.walks(key, what).woken
+    }
+    /// Wakes so many, and moves all others.
+    fn moves(&self, key: Key, wakes: usize, to: Key) -> Found {
+        let moves_to = Some(to);
+        self.walks(key, What { wakes, moves_to })
     }
     /// Nobody has the turn or waits for it, and all who are awake have left.
     fn is_quiet(&self) {
@@ -343,14 +369,50 @@ fn nobody_twice() {
 /// Two sleep behind another one. One CPU wakes all, and one moves all. Each of them finds both, or none.
 fn walk_beside_move() {
     let all = Sleepers::new(&[Key::Others, Key::Here, Key::Here]);
-    let mover = go!(all, all.walks(Key::Here, What::MovesTo(Key::There)));
+    let mover = go!(all, all.moves(Key::Here, 0, Key::There));
     let woken = all.wakes(Key::Here, usize::MAX);
-    let moved = mover.join().unwrap();
+    let Found { moved, .. } = mover.join().unwrap();
     assert!(
         [(2, 0), (0, 2)].contains(&(woken, moved)),
         "all or none: {woken} woken, {moved} moved"
     );
     assert_eq!(all.wakes(Key::There, usize::MAX), moved);
+    all.is_quiet()
+}
+/// Three sleep. One CPU wakes all, and one wakes the first and moves the others, as `FUTEX_CMP_REQUEUE` does. That's one walk, so nobody comes
+/// between its two halves.
+fn walk_beside_both() {
+    let all = Sleepers::new(&[Key::Here; 3]);
+    let mover = go!(all, all.moves(Key::Here, 1, Key::There));
+    let woken = all.wakes(Key::Here, usize::MAX);
+    let its = mover.join().unwrap();
+    assert!(
+        [(3, 0, 0), (0, 1, 2)].contains(&(woken, its.woken, its.moved)),
+        "all or none: {woken} woken, beside {its:?}"
+    );
+    assert_eq!(all.wakes(Key::There, usize::MAX), its.moved);
+    all.is_quiet()
+}
+/// A move from a key to the same key puts each behind the others, and finds nobody twice. Meanwhile the time of one ends.
+fn move_to_its_own_key() {
+    let all = Sleepers::new(&[Key::Here, Key::Others, Key::Here]);
+    let time = go!(all, all.time_is_over(Who(2)));
+    let Found { moved, .. } = all.moves(Key::Here, 0, Key::Here);
+    assert!(time.join().unwrap());
+    assert!([1, 2].contains(&moved), "two sleep, and {moved} have moved");
+    assert_eq!(all.wakes(Key::Here, usize::MAX), 1, "one sleeps still");
+    all.is_quiet()
+}
+/// Whoever walks is killed, at any moment. It ends its walk all the same, and another one that wants the turn gets it.
+fn killed_between() {
+    let all = Sleepers::new(&[Key::Others, Key::Here, Key::There]);
+    let other = go!(all, {
+        all.killed.store(true, Relaxed);
+        all.wakes(Key::There, 1)
+    });
+    let woken = all.wakes(Key::Here, 1);
+    assert_eq!(woken, 1, "a killed one hasn't ended its walk");
+    assert_eq!(other.join().unwrap(), 1, "a sleeper is missed");
     all.is_quiet()
 }
 /// Two walks begin at the same moment, for two keys.
