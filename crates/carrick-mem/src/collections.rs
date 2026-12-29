@@ -23,6 +23,9 @@ use core::{
     ptr::NonNull,
     slice,
 };
+pub use rows::{Lone, Loose, Rows};
+
+mod rows;
 
 /// A growable array, up to 2 MiB. Past a page it needs frames that lie side by side.
 pub struct Array<T, S: Sys> {
