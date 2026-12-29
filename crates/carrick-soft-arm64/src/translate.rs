@@ -1162,12 +1162,20 @@ pub mod encode {
         0x3700_0000 | ((bit >> 5) << 31) | ((bit & 0x1f) << 19) | of_a_bit(words as i64) | rt
     }
     /// MOVZ Xd, #imm16, LSL #(16 * hw).
-    pub const fn movz(rd: u32, imm16: u16, hw: u32) -> u32 {
-        0xd280_0000 | (hw << 21) | ((imm16 as u32) << 5) | rd
+    #[track_caller]
+    pub fn movz(rd: u32, imm16: u16, hw: u32) -> u32 {
+        0xd280_0000 | (unsigned(hw, 1, 2) << 21) | ((imm16 as u32) << 5) | rd
+    }
+    /// The number of an exit, in one MOVZ.
+    #[track_caller]
+    pub(super) fn exit_number(rd: u32, index: usize) -> u32 {
+        fits(index <= u16::MAX.into(), index as i64);
+        movz(rd, index as u16, 0)
     }
     /// MOVK Xd, #imm16, LSL #(16 * hw).
-    pub const fn movk(rd: u32, imm16: u16, hw: u32) -> u32 {
-        0xf280_0000 | (hw << 21) | ((imm16 as u32) << 5) | rd
+    #[track_caller]
+    pub fn movk(rd: u32, imm16: u16, hw: u32) -> u32 {
+        0xf280_0000 | (unsigned(hw, 1, 2) << 21) | ((imm16 as u32) << 5) | rd
     }
     /// MRS Xt, NZCV (op0=3, op1=3, CRn=4, CRm=2, op2=0).
     pub const fn mrs_nzcv(rt: u32) -> u32 {
@@ -1211,7 +1219,12 @@ pub mod encode {
     #[track_caller]
     pub(super) fn add_ext(rd: u32, rn: u32, rm: u32, option: u32, amount: u32) -> u32 {
         fits(amount <= 4, amount.into());
-        0x8b20_0000 | (rm << 16) | (option << 13) | ((amount & 7) << 10) | (rn << 5) | rd
+        0x8b20_0000
+            | (rm << 16)
+            | (unsigned(option, 1, 3) << 13)
+            | ((amount & 7) << 10)
+            | (rn << 5)
+            | rd
     }
     #[track_caller]
     pub(super) fn add_shift(rd: u32, rn: u32, rm: u32, shift: u32) -> u32 {
@@ -1443,7 +1456,7 @@ impl Emitter {
         let index = self.exits.len();
         self.exits.push(exit);
         self.words.push(encode::stp(0, 1, SP, 0));
-        self.words.push(encode::movz(0, index as u16, 0));
+        self.words.push(encode::exit_number(0, index));
         self.sites.push(self.words.len());
         self.words.push(0);
         index
@@ -1608,7 +1621,7 @@ impl Emitter {
     }
 
     fn branch_to_chain(&mut self, index: usize) {
-        self.words.push(encode::movz(1, index as u16, 0));
+        self.words.push(encode::exit_number(1, index));
         self.words.push(encode::str(1, SP, frame::CHAIN_EXIT));
         self.chain_sites.push(self.words.len());
         self.words.push(0);
@@ -3040,6 +3053,30 @@ mod inline_pair_tests {
             &|n| stp(0, 1, SP, n as i32),
         );
         check(
+            "STP before",
+            &[(-512, 0xa9a0_07e0)],
+            &[512, -520, 4],
+            &|n| stp_pre(0, 1, SP, n as i32),
+        );
+        check("LDP", &[(504, 0xa95f_87e0)], &[512, -520, 4], &|n| {
+            ldp(0, 1, SP, n as i32)
+        });
+        check("LDP after", &[(504, 0xa8df_87e0)], &[512, -520, 4], &|n| {
+            ldp_post(0, 1, SP, n as i32)
+        });
+        check(
+            "STP of vectors",
+            &[(1_008, 0xad1f_fffe)],
+            &[1_024, -1_040, 8],
+            &|n| stp_q(30, 31, SP, n as i32),
+        );
+        check(
+            "STP of vectors before",
+            &[(-1_024, 0xada0_7ffe)],
+            &[1_024, -1_040, 8],
+            &|n| stp_q_pre(30, 31, SP, n as i32),
+        );
+        check(
             "LDR",
             &[(0, 0xf940_03e1), (32_760, 0xf97f_ffe1)],
             &[32_768, 4],
@@ -3069,6 +3106,24 @@ mod inline_pair_tests {
         check("UBFX of one bit, bit", &[(63, 0xd37f_fc41)], &[64], &|n| {
             ubfx(1, 2, n as u32, 1)
         });
+        check(
+            "UBFX from bit 60, so many bits",
+            &[(4, 0xd37c_fc41)],
+            &[5, 8],
+            &|n| ubfx(1, 2, 60, n as u32),
+        );
+        check("MOVZ of quarter", &[(3, 0xd2e0_0021)], &[4], &|n| {
+            movz(1, 1, n as u32)
+        });
+        check("MOVK of quarter", &[(3, 0xf2e0_0021)], &[4], &|n| {
+            movk(1, 1, n as u32)
+        });
+        check(
+            "MOVZ of an exit",
+            &[(65_535, 0xd29f_ffe1)],
+            &[65_536],
+            &|n| exit_number(1, n as usize),
+        );
         check("EOR with LSR", &[(63, 0xca43_fc41)], &[64], &|n| {
             eor_lsr(1, 2, 3, n as u32)
         });
@@ -3077,6 +3132,9 @@ mod inline_pair_tests {
         });
         check("ADD with UXTX", &[(4, 0x8b23_7041)], &[5], &|n| {
             add_ext(1, 2, 3, 0b011, n as u32)
+        });
+        check("ADD with kind", &[(7, 0x8b23_e041)], &[8], &|n| {
+            add_ext(1, 2, 3, n as u32, 0)
         });
         check("CBZ", &[(262_143, 0xb47f_ffe1)], &[262_144], &|n| {
             cbz(1, false, n as usize)
