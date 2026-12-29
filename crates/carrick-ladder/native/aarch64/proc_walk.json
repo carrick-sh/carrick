@@ -1,24 +1,20 @@
 {
   "program": "proc_walk",
   "arch": "aarch64",
-  "program_sha256": "9756e609e6064d6b7993e8583beb562cd5e0ec0ff8fc2aa43722651140611dbe",
+  "program_sha256": "e78d1f59044d6caee70f88f59a0294cfcde4df0a836c3deecc22198a200c4489",
   "kernel": "7.0.0-1020-azure",
-  "taken": {
-    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
-    "runs": 20
-  },
   "status": {
     "kind": "exited",
     "code": 0
   },
-  "stdout_bytes": 1443,
-  "stdout_sha256": "939a3410028a08f9c43b90c61a61a3466c404332a862be5a800dae46d833cf8e",
-  "stdout": "stat open across sibling execve\n  lseek 0 0\n  read after execve valid 1\n  unread after execve valid 1\nborder: st_dev, getcwd, ..\n  proc dev != root dev 1\n  proc/.. dev == root dev 1\n  proc/self dev == proc dev 1\n  proc/self/stat dev == proc dev 1\n  proc/self/task dev == proc dev 1\n  cwd /proc 1\n  cwd /proc/self 1\n  cwd .. from self 1\n  cwd .. from /proc 1\npread64 at 0 twice and middle before read\n  first pread(0) sees first_nm 1\n  second pread(0) sees first_nm 0\n  second pread(0) sees second_n 1\n  pread(2) before read 16\n  pread(2) matches stat[2..18] 1\nlseek from SEEK_END\n  before read SEEK_END 0 -22\n  before read SEEK_END -1 -22\n  after read SEEK_END 0 -22\n  after read SEEK_END -1 -22\nfstat size, blocks, times\n  stat size 0\n  stat blocks 0\n  stat atime > 0 1\n  stat mtime > 0 1\n  stat ctime > 0 1\n  task size 0\n  task blocks 0\n  task atime > 0 1\n  task mtime > 0 1\n  task ctime > 0 1\nO_WRONLY, mmap, FIONREAD, execve\n  open O_WRONLY 1\n  write -22\n  mmap -19\n  ioctl FIONREAD 0\n  FIONREAD avail 0\n  execve -13\ncwd in /proc/<pid> after process is gone\n  cwd before reap 1\n  getcwd after reap -2\n  open . -3\n  open stat -3\n  open .. -3\n  chdir .. -3\n  fstat gone dir 1\n  fchdir gone dir -3\n  openat gone dir stat -3\n  openat gone dir .. -3\ntask when only first thread has ended\n  leader stat is Z 1\n  leader stat num_threads 2\n  sibling stat is S 1\n  sibling stat num_threads 2\n  task count 4\n  task has leader 1\n  task has sibling 1\n",
+  "stdout_bytes": 1834,
+  "stdout_sha256": "213781b5fe53e82e0e238001cf7f47489a8dcc4447b57bc9691e4578e5e7c98b",
+  "stdout": "stat open across sibling execve\n  lseek 0 0\n  read after execve valid 1\n  unread after execve valid 1\nborder: st_dev, getcwd, ..\n  proc dev != root dev 1\n  proc/.. dev == root dev 1\n  proc/self dev == proc dev 1\n  proc/self/stat dev == proc dev 1\n  proc/self/task dev == proc dev 1\n  cwd /proc 1\n  cwd /proc/self 1\n  cwd .. from self 1\n  cwd .. from /proc 1\npread64 at 0 twice and middle before read\n  first pread(0) sees first_nm 1\n  second pread(0) sees first_nm 0\n  second pread(0) sees second_n 1\n  pread(2) before read 16\n  pread(2) matches stat[2..18] 1\nlseek from SEEK_END\n  before read SEEK_END 0 -22\n  before read SEEK_END -1 -22\n  after read SEEK_END 0 -22\n  after read SEEK_END -1 -22\nfstat size, blocks, times\n  stat size 0\n  stat blocks 0\n  stat atime > 0 1\n  stat mtime > 0 1\n  stat ctime > 0 1\n  task size 0\n  task blocks 0\n  task atime > 0 1\n  task mtime > 0 1\n  task ctime > 0 1\nO_WRONLY, mmap, FIONREAD, execve\n  open O_WRONLY 1\n  write -22\n  mmap -19\n  ioctl FIONREAD 0\n  FIONREAD avail 0\n  execve -13\ncwd in /proc/<pid> after process is gone\n  cwd before reap 1\n  getcwd after reap -2\n  open . -3\n  open stat -3\n  open .. -3\n  chdir .. -3\n  fstat gone dir 1\n  fchdir gone dir -3\n  openat gone dir stat -3\n  openat gone dir .. -3\ntask when only first thread has ended\n  leader stat is Z 1\n  leader stat num_threads 2\n  sibling stat is S 1\n  sibling stat num_threads 2\n  task count 4\n  task has leader 1\n  task has sibling 1\nsibling thread folder and stat after thread exits\n  cwd /proc/<tid>/task 1\n  cwd .. from /proc/<tid>/task 1\n  read gone /proc/<tid>/stat -3\n  read gone task/<tid>/stat -3\n  openat stat in /proc/<tid> -3\n  openat stat in task/<tid> -2\n  getdents64 gone /proc/<tid> -2\n  getcwd gone /proc/<tid> -2\n  chdir . gone /proc/<tid> -3\n  stat . gone /proc/<tid> -3\n  open . O_PATH gone /proc/<tid> -3\n",
   "stderr_bytes": 0,
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "2657b9540fe209b3021e9827f3b99dbaed7e041b83038ea2ef31199877cbeb0b",
+    "by_sha256": "a4834e79d637bb39ba326fe6df5431b9eb8344cd0fd84257779b8f91aaa75fd2",
     "noticed": [
       17,
       24,

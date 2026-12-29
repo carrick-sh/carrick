@@ -416,6 +416,28 @@ fn check_gone_cwd() {
     say(b"  open .. ", opens(open(c"..", O_DIRECTORY)));
     say(b"  chdir .. ", call(CHDIR, [c"..".as_ptr() as u64]));
     say(
+        b"  stat .. ",
+        match Stat::of(AT_FDCWD, c"..", 0) {
+            Ok(_) => 1,
+            Err(e) => e,
+        },
+    );
+    say(
+        b"  stat ../self ",
+        match Stat::of(AT_FDCWD, c"../self", 0) {
+            Ok(_) => 1,
+            Err(e) => e,
+        },
+    );
+    say(
+        b"  stat nothing ",
+        match Stat::of(AT_FDCWD, c"nothing", 0) {
+            Ok(_) => 1,
+            Err(e) => e,
+        },
+    );
+    say(b"  open nothing ", opens(open(c"nothing", 0)));
+    say(
         b"  fstat gone dir ",
         match Stat::opened(dir_fd) {
             Ok(_) => 1,

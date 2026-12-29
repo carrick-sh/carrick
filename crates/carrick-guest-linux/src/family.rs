@@ -4055,6 +4055,16 @@ impl<S: Sys> Family<S> {
         })
     }
 
+    /// Whether `pid` currently exists as a living or zombie process in this namespace.
+    pub(crate) fn proc_pid_exists(&self, at: &mut At<'_, Drain>, pid: Pid) -> bool {
+        self.known.with(at, |known, _| {
+            known
+                .people
+                .get(&pid)
+                .is_some_and(|e| matches!(e.person, Person::Lives { .. } | Person::Left { .. }))
+        })
+    }
+
     /// Resolves `<tid>` inside `/proc/<pid>/task`, returning the thread's own birth.
     ///
     /// Bare: thread birth number.

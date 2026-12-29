@@ -359,6 +359,17 @@ impl<S: Sys> MadeUp<S> for Proc<S> {
         if key.row == ROW_ROOT || key.row == ROW_SELF {
             return Ok(());
         }
+        if key.row == ROW_TID {
+            // On Linux (`proc_walk`), `/proc/<pid>/task/<tid>` stays openable/searchable while
+            // `<pid>` lives (and `openat("stat")` returns ENOENT from `find`); only `/proc/<tid>`
+            // returns ESRCH once `<tid>` exits.
+            let pid = Self::pid_of(key)?;
+            return if self.family.proc_pid_exists(at, pid) {
+                Ok(())
+            } else {
+                Err(FileEnd::Gone)
+            };
+        }
         self.check_alive(at, key).map(|_| ())
     }
 

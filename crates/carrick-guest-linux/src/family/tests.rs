@@ -4752,10 +4752,8 @@ fn proc_thread_birth_rejects_reused_tid() {
                 MadeUp::alive(&proc, &mut at.lend(), &by, by_tid),
                 Err(FileEnd::Gone)
             ));
-            assert!(matches!(
-                MadeUp::alive(&proc, &mut at.lend(), &by, in_task),
-                Err(FileEnd::Gone)
-            ));
+            // On Linux, `task/<tid>` remains alive while the process lives (`openat("stat")` -> ENOENT).
+            assert!(MadeUp::alive(&proc, &mut at.lend(), &by, in_task).is_ok());
             po.clear();
             assert!(matches!(
                 MadeUp::list(&proc, &mut at.lend(), &by, by_tid_task, Mark(0), &mut po),
