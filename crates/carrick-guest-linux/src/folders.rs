@@ -12,7 +12,7 @@ use crate::{
     node::{NodeEnd, Place},
     signal::{self, AtWait, NotYet},
 };
-use carrick_files::{FileEnd, Listed, Mark};
+use carrick_files::{FileEnd, Listed, ListedEnd, Mark};
 use carrick_kernel::{Cx, Process, Thread};
 use carrick_linux_abi::{ByteCount, EntryHead, Errno, Fd, FileKind, Inode, Position};
 use carrick_mem::{AccessError, Space, Sys, Transfer};
@@ -80,6 +80,7 @@ pub(crate) fn getdents64<S: Sys>(
             End::NoMore => return Ok(ByteCount::capped(done)),
             End::NoRoom => Errno::EINVAL.into(),
             End::NoPlace(why) => not_copied(cx, why).into(),
+            End::File(NodeEnd::File(FileEnd::Gone)) => Errno::ENOENT.into(),
             End::File(why) => why.into_early(Errno::ENOTDIR),
         };
         return match why {
@@ -115,11 +116,11 @@ enum End {
 ///
 /// Whoever is in there copies at most [`IN_ONE_STRETCH`] names and waits for nobody else, so a wait is over soon. First come, first
 /// served. So somebody who seeks all the time keeps nobody from a list.
-pub(crate) fn in_turn<S: Sys, R>(
+pub(crate) fn in_turn<S: Sys, T: carrick_sync::Law, R>(
     cx: &mut Cx<'_, S>,
     me: &LinuxThread<S>,
-    next: &Mutex<Next, PositionL, S>,
-    does: impl FnOnce(&mut Next, Turn<'_, '_, S>) -> R,
+    next: &Mutex<T, PositionL, S>,
+    does: impl FnOnce(&mut T, Turn<'_, '_, S>) -> R,
 ) -> Result<R, Early> {
     if wrong!(AFolderIsWaitedForDeafly) {
         let (process, thread) = (cx.process(), cx.thread());
@@ -164,6 +165,24 @@ pub(crate) struct Turn<'a, 'c, S: Sys> {
     space: &'a Space<S>,
     process: &'a Process<S>,
     thread: &'a Thread<S>,
+}
+impl<S: Sys> Turn<'_, '_, S> {
+    /// Copies `bytes` into `buffers` in the caller's address space, returning `(copied, result)`.
+    ///
+    /// Bare: raw bytes to copy to user memory, and count of bytes copied before any fault.
+    pub(crate) fn put_pieces(
+        &mut self,
+        buffers: impl Iterator<Item = carrick_mem::UserRange>,
+        bytes: &[u8],
+    ) -> (usize, Result<(), AccessError>) {
+        if bytes.is_empty() {
+            return (0, Ok(()));
+        }
+        let mut transfer = Transfer::of_pieces(self.space, buffers, bytes.len());
+        let end = transfer.put_bytes(self.at, self.me, bytes);
+        let copied = bytes.len().saturating_sub(transfer.left());
+        (copied, end)
+    }
 }
 impl<S: Sys> AtWait<S> for Turn<'_, '_, S> {
     type Level = PositionL;
@@ -239,8 +258,14 @@ fn copied<S: Sys, W: AtWait<S>>(
         copy.one(tok, current, one)
     });
     let end = match end {
-        Ok(Continue(())) => End::NoMore,
-        Ok(Break(end)) => end,
+        Ok(ListedEnd::Done) => End::NoMore,
+        Ok(ListedEnd::More(next)) => {
+            if let Some(behind) = Position::new(2).and_then(|own| own.behind(next.0)) {
+                copy.behind = behind;
+            }
+            End::GoesOn
+        }
+        Ok(ListedEnd::Break(end)) => end,
         Err(why) => End::File(why),
     };
     Stretch {
@@ -323,24 +348,26 @@ fn entries<S: Sys, W: AtWait<S>>(
     folder: &Place<S>,
     from: Position,
     mut each: impl FnMut(&mut At<'_, W::Level>, &Current<'_, S>, Entry<'_>) -> ControlFlow<End>,
-) -> Result<ControlFlow<End>, NodeEnd> {
+) -> Result<ListedEnd<End>, NodeEnd> {
     const OWN: u64 = 2;
-    if from == Position::START {
-        let own = Entry::new(folder.id().nr, FileKind::Folder, b".", Position::new(1));
-        let own = own.ok_or(NodeEnd::File(FileEnd::Damaged))?;
-        if let Break(end) = at.with_wait(|tok, current, _, _| each(tok, current, own)) {
-            return Ok(Break(end));
-        }
-    }
     if from.get() < OWN {
         // Real Linux 7.0 `getdents64` (record: `proc_walk`, #5444) keeps `..` inside the mount's
         // own tree (returning the mount root's own inode at the top of a mount) rather than
-        // crossing the mount border.
+        // crossing the mount border. Check liveness before emitting `.` and `..` so a gone
+        // made-up folder returns ENOENT with 0 bytes.
+        folder.alive(at, me, carrick_files::Asks::Used)?;
         let above = folder.parent_in_tree(at, me)?;
+        if from == Position::START {
+            let own = Entry::new(folder.id().nr, FileKind::Folder, b".", Position::new(1));
+            let own = own.ok_or(NodeEnd::File(FileEnd::Damaged))?;
+            if let Break(end) = at.with_wait(|tok, current, _, _| each(tok, current, own)) {
+                return Ok(ListedEnd::Break(end));
+            }
+        }
         let above = Entry::new(above.id().nr, FileKind::Folder, b"..", Position::new(OWN));
         let above = above.ok_or(NodeEnd::File(FileEnd::Damaged))?;
         if let Break(end) = at.with_wait(|tok, current, _, _| each(tok, current, above)) {
-            return Ok(Break(end));
+            return Ok(ListedEnd::Break(end));
         }
     }
     let after = Mark(from.get().saturating_sub(OWN));

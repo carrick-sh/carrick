@@ -2,6 +2,7 @@
 //! `futex-signals`.
 use super::*;
 use carrick_linux_abi::FutexFound;
+use core::cell::Cell;
 
 const FUTEX: u64 = 202;
 const WAIT: u32 = 0;
@@ -9,6 +10,8 @@ const WAKE: u32 = 1;
 /// All processes here share this page. Its first number is 0, and nobody changes it.
 const NUMBER: u32 = 0x3000_0000;
 const THIRD: u64 = SECOND + 8;
+const FOURTH: u64 = THIRD + 8;
+const FIFTH: u64 = FOURTH + 8;
 /// `kill` takes the number of a signal.
 const SIGUSR1: u64 = 10;
 /// A `struct timespec`.
@@ -455,4 +458,76 @@ fn a_copied_file_page_answers_efault_when_read_only() {
             stop(host)
         },
     )
+}
+
+/// 150 threads sleep at one number, and most of them say that only the first bit wakes them. Whoever wakes one with another bit has to pass
+/// all of those. So does a move, once some have come back to the same number. Every CPU that comes to this gate waits meanwhile, so one hold
+/// may look at 64 of them, and no more.
+#[test]
+fn a_hold_looks_at_a_few_sleepers() {
+    use super::threads::{A_THREAD, GETTID, PRIVATELY, WORD, thread};
+    use carrick_ladder::hosted::with_a_sixth;
+    const WAIT_BITSET: u32 = 9;
+    const WAKE_BITSET: u32 = 10;
+    const REQUEUE: u32 = 3;
+    const CROWD: u32 = 150;
+    let bits = |operation: u32, value: u32, bits: u32| {
+        let how = with_a_fourth(operation | PRIVATELY, 0);
+        [with_a_sixth(FUTEX, bits), with_a_third(WORD, value), how]
+    };
+    let mut all = Family::new();
+    let of_the_crowd = all.here();
+    all.does(bits(WAIT_BITSET, 0, 1));
+    all.leaves();
+    let behind_them = all.here();
+    all.asks(bits(WAIT_BITSET, 0, 2), ().into());
+    all.leaves();
+
+    let begins = all.here();
+    all.0.push(Step::Store(WORD.into(), 0));
+    let one_more = all.here();
+    all.0.push(Step::Call(thread(A_THREAD, 0, 0)));
+    all.0.push(Step::Call([GETTID, 0, 0]));
+    all.0.push(Step::Until {
+        back: all.here().0 - of_the_crowd.0,
+        n: 1,
+    });
+    all.0.push(Step::Repeat {
+        back: all.here().0 - one_more.0,
+        times: (CROWD - 1).into(),
+    });
+    all.comes_to(FIRST);
+    all.adds(behind_them, CROWD + 2, NUMBER + 8);
+    all.comes_to(SECOND);
+    all.asks(bits(WAKE_BITSET, 1, 4), FutexFound(0).into());
+    all.comes_to(THIRD);
+    all.asks(bits(WAKE_BITSET, 1, 2), FutexFound(1).into());
+    all.comes_to(FOURTH);
+    // Whoever has moved stands behind the others, at the same number.
+    let how = with_a_fourth(REQUEUE | PRIVATELY, i32::MAX as u32);
+    let moves = [with_a_fifth(FUTEX, WORD), with_a_third(WORD, 0), how];
+    all.asks(moves, FutexFound(CROWD).into());
+    all.comes_to(FIFTH);
+    all.ends();
+
+    alone("futexes::a_hold_looks_at_a_few_sleepers", || {
+        let mut one = OneByOne::on(linux_with(2));
+        one.host.stop_the_clock();
+        let places = [FIRST, SECOND, THIRD, FOURTH, FIFTH].map(|at| (at, Ticks(0)));
+        let looks = Cell::new([0; 5]);
+        let (end, gaps) = one.goes_through_and_looks(&all, begins, &places, |host, at, _| {
+            let mut so_far = looks.get();
+            let nr = places.iter().position(|(place, _)| *place == at);
+            so_far[nr.expect("one of them")] = host.take_most_looks();
+            looks.set(so_far)
+        });
+        assert_eq!((end, gaps), (EXITED, Gaps::NONE));
+        let [.., for_nobody, for_the_last, moved] = looks.get();
+        let most = [for_nobody, for_the_last, moved];
+        assert!(
+            most.iter().all(|&most| 0 < most && most <= 64),
+            "one hold looks at {most:?} sleepers"
+        );
+        stop(one.host)
+    })
 }

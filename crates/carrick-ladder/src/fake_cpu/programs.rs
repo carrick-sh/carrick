@@ -29,6 +29,8 @@ pub enum Step {
     Keep(u64),
     /// Reads that. It goes where a call's answer would.
     Kept,
+    /// Writes the last answer there, or what the last `Load` has read.
+    Save(u64),
 }
 /// What a step begins with. A call's number is added to the first one.
 const CALL: u64 = 1 << 62;
@@ -38,6 +40,7 @@ const REPEAT: u64 = LOAD + 2;
 const UNTIL: u64 = LOAD + 3;
 const KEEP: u64 = LOAD + 4;
 const KEPT: u64 = LOAD + 5;
+const SAVE: u64 = LOAD + 6;
 impl Step {
     /// How many bytes a step has.
     pub const LEN: u64 = 24;
@@ -54,6 +57,7 @@ impl Step {
             Step::Until { back, n } => [UNTIL, back, n],
             Step::Keep(what) => [KEEP, what, 0],
             Step::Kept => [KEPT, 0, 0],
+            Step::Save(at) => [SAVE, at, 0],
         }
     }
     /// `None` if nobody would write it so.
@@ -66,6 +70,7 @@ impl Step {
             [UNTIL, back, n] => Step::Until { back, n },
             [KEEP, what, 0] => Step::Keep(what),
             [KEPT, 0, 0] => Step::Kept,
+            [SAVE, at, 0] => Step::Save(at),
             _ => return None,
         })
     }
@@ -254,6 +259,10 @@ fn step(regs: &mut FakeRegs) -> Result<(), Trap> {
             let mut kept = FakeExtra::default();
             save_extra(&mut kept);
             regs.call[0] = kept.0
+        }
+        Step::Save(at) => {
+            let what = regs.call[0];
+            reach_word(at, Access::Write, |word| word.store(what, Release))?
         }
     }
     regs.pc = next;

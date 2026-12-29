@@ -21,6 +21,8 @@ mod rights;
 mod shared_tests;
 #[path = "../kernel/space_tests.rs"]
 mod space_tests;
+#[path = "fake_memory/sums.rs"]
+mod sums;
 #[path = "fake_memory/unused.rs"]
 mod unused;
 
@@ -36,9 +38,10 @@ use carrick_ladder::{
     one_each::{OneEach, OwnSeat, Place, own_errands},
 };
 use carrick_mem::{
-    About, AccessError, Allowed, Array, Buffer, Bytes, Counted, Goes, Leaves, Map, MapError,
-    Mapped, Mark, MemObject, Memory, NewMapping, NoFork, NoMemory, PageNr, Pieces, PocketCpus,
-    PocketSize, Pool, Pooled, Ref, STEPS_IN_ONE_HOLD, Source, Sys, TouchError, Transfer, Vacant,
+    About, AccessError, Allowed, Array, Buffer, Bytes, Counted, Goes, Leaves, Lone, Loose, Map,
+    MapError, Mapped, Mark, MemObject, Memory, NewMapping, NoFork, PageNr, Pieces, PocketCpus,
+    PocketSize, Pool, Pooled, Ref, Rows, STEPS_IN_ONE_HOLD, Source, Sys, TakeError, TouchError,
+    Transfer, Vacant,
 };
 use carrick_sync::{At, Current, Drain, Law, Level, Locked, ObjectL, Top, Word};
 use carrick_wire::{Count, Racy, bytes_of};
@@ -52,7 +55,7 @@ use space_tests::{
 use std::{
     array,
     cell::{Cell, RefCell},
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet, VecDeque},
     hint::spin_loop,
     iter, mem,
     ops::{ControlFlow, Range},
@@ -312,7 +315,7 @@ static POOL: LazyLock<Pool<Whole>> = LazyLock::new(Pool::new::<Fake>);
 
 /// What a kernel does with memory. Each makes something, checks it and lets go of it, or it says that there
 /// is no memory, and leaves nothing behind.
-type Make = fn(&mut At<'_, Top>) -> Result<(), NoMemory>;
+type Make = fn(&mut At<'_, Top>) -> Result<(), TakeError>;
 /// How many frames each asks for, and how many pieces of the heap, if none is spare.
 const ASKS: [(u32, usize); 5] = [(2, 4), (3, 7), (0, 40), (5, 0), (1, 0)];
 const MAKERS: [(&str, Make); 5] = [
@@ -425,7 +428,11 @@ fn refuse_each(
             let after = format!("{what}, {:?}, pieces {short:?}", kind(n));
             assert_eq!(finding(cx), Ok(()), "{after}");
             assert_eq!(left(), before, "something stayed behind after {after}");
-            let want = if refused { Err(NoMemory) } else { Ok(()) };
+            let want = if refused {
+                Err(TakeError::NoMemory)
+            } else {
+                Ok(())
+            };
             assert_eq!(made, want, "{after}");
             if !refused {
                 most = most.max(n);
@@ -915,6 +922,127 @@ fn a_map_keeps_its_order() {
                 cx.drain();
             });
             nothing_is_out(cx, "all orders")
+        })
+    })
+}
+
+/// Every way to do some of these one after the other with three keys: one more at the end of a row, the first of a row goes, a whole row
+/// goes. After each step the rows have just what plain lists would have, and in their order. In the end all are dropped, once each.
+#[test]
+fn rows_are_what_a_plain_list_would_be() {
+    // Miri takes long for each step, and two keys have all neighbours but a middle one.
+    const KEYS: &[u8] = if cfg!(miri) { &[1, 2] } else { &[1, 2, 3] };
+    const STEPS: usize = if cfg!(miri) { 3 } else { 5 };
+    #[derive(Clone, Copy)]
+    enum Does {
+        Comes(u8),
+        First(u8),
+        Row(u8),
+    }
+    type Value = (u32, Rc<()>);
+    fn round(cx: &mut Cx, steps: &[Does]) {
+        let here = Rc::new(());
+        let (mut rows, mut gone) = (Rows::<u8, Value, Fake>::new(), Loose::new());
+        let (mut plain, mut plain_gone) = (BTreeMap::<u8, VecDeque<u32>>::new(), BTreeSet::new());
+        for (nr, does) in (0..).zip(steps) {
+            match *does {
+                Does::Comes(key) => {
+                    let new = Lone::new(&mut cx.at, (nr, here.clone())).expect("room");
+                    rows.adds(key, new);
+                    plain.entry(key).or_default().push_back(nr)
+                }
+                Does::First(key) => {
+                    let first = rows.takes(&key).map(|one| one.0);
+                    let right = plain.get_mut(&key).and_then(VecDeque::pop_front);
+                    assert_eq!(first, right, "a row isn't what it should be")
+                }
+                Does::Row(key) => {
+                    rows.loses(&key, &mut gone);
+                    plain_gone.extend(plain.remove(&key).unwrap_or_default())
+                }
+            }
+            for &key in KEYS {
+                let there = plain.get(&key).is_some_and(|row| !row.is_empty());
+                assert_eq!(rows.has(&key), there, "a row isn't what it should be")
+            }
+        }
+        // Half of the rounds take the rest out one by one, and the others leave it to `drop`.
+        if steps.len() % 2 == 1 {
+            for &key in KEYS {
+                let row = iter::from_fn(|| rows.takes(&key).map(|one| one.0));
+                let right = plain.remove(&key).unwrap_or_default();
+                assert!(row.eq(right), "a row isn't what it should be")
+            }
+            assert_eq!(gone.is_empty(), plain_gone.is_empty());
+            let went: BTreeSet<u32> = iter::from_fn(|| gone.takes().map(|one| one.0)).collect();
+            assert_eq!(went, plain_gone, "what goes isn't all on one heap")
+        }
+        drop((rows, gone));
+        cx.drain();
+        assert_eq!(Rc::strong_count(&here), 1, "each is dropped once")
+    }
+    fn tries(cx: &mut Cx, steps: &mut Vec<Does>) {
+        round(cx, steps);
+        if steps.len() == STEPS {
+            return;
+        }
+        for does in [Does::Comes, Does::First, Does::Row] {
+            for &key in KEYS {
+                steps.push(does(key));
+                tries(cx, steps);
+                steps.pop();
+            }
+        }
+    }
+    alone("rows_are_what_a_plain_list_would_be", || {
+        once(SMALL, |cx| {
+            tries(cx, &mut Vec::new());
+            let mut gone = Loose::<u8, u32, Fake>::new();
+            for nr in 0..3 {
+                let mut one = Lone::new(&mut cx.at, 0).expect("room");
+                *one += nr;
+                gone.adds(one)
+            }
+            let went: BTreeSet<u32> = iter::from_fn(|| gone.takes().map(|one| *one)).collect();
+            let all = BTreeSet::from([0, 1, 2]);
+            assert_eq!(went, all, "what goes isn't all on one heap");
+            cx.drain();
+            nothing_is_out(cx, "all rows")
+        })
+    })
+}
+/// A lock may be held for so many steps only, and then a check stops the kernel. So the way to a key counts, and so does each value that is
+/// dropped. One more, the first one out and a whole row out are none, however long the row is. The values are so many that they'd need
+/// more than the stack has, if each were dropped inside the one before it.
+#[test]
+fn rows_count_their_steps() {
+    const MANY: u64 = 30_000;
+    alone("rows_count_their_steps", || {
+        once(SMALL, |cx| {
+            let mut rows = Rows::<u8, u64, Fake>::new();
+            for nr in 0..MANY {
+                rows.adds(2, Lone::new(&mut cx.at, nr).expect("room"))
+            }
+            for key in [0, 1] {
+                rows.adds(key, Lone::new(&mut cx.at, 0).expect("room"))
+            }
+            let more = [2, 0].map(|key| (key, Lone::new(&mut cx.at, MANY).expect("room")));
+            for (key, one) in more {
+                let ((), steps) = OneEach::steps_of(|| rows.adds(key, one));
+                assert_eq!(steps, u64::from(key), "a step for each lower key")
+            }
+            let (first, steps) = OneEach::steps_of(|| rows.takes(&2));
+            assert_eq!((first.map(|one| *one), steps), (Some(0), 2));
+            let mut gone = Loose::new();
+            let ((), steps) = OneEach::steps_of(|| rows.loses(&2, &mut gone));
+            assert_eq!(steps, 2, "a whole row is as fast as one value");
+            let ((), steps) = OneEach::steps_of(|| drop(gone));
+            assert_eq!(steps, MANY, "a step for each that goes");
+            // Two of key 0 and one of key 1, and a step for each key.
+            let ((), steps) = OneEach::steps_of(|| drop(rows));
+            assert_eq!(steps, 3 + 2, "a step for each that goes");
+            cx.drain();
+            nothing_is_out(cx, "all rows")
         })
     })
 }
@@ -2289,18 +2417,29 @@ fn writes_to(cx: &mut Cx, space: &Space, all: VaRange) {
 fn a_long_fork_goes_in_pieces() {
     /// A block's last turn may go beyond a piece, by one block's turns. For each turn a test build looks as often as the change.
     const MOST: u32 = (64 + 8) * 5;
+    /// What has happened in each 2 MiB since the last fork.
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    enum Since {
+        Written,
+        /// Two pages came in for reading, the second one beside the first.
+        Read,
+        Nothing,
+    }
+    use Since::*;
     alone("a_long_fork_goes_in_pieces", || {
         once(64 << 20, |cx| {
-            // How many mappings, how many 2 MiB with a page, whether somebody has written since the last fork, and how many pieces
-            // that is: a step for each mapping and list and the end of a stage, and nine for each block that is written again.
-            // A test build looks at every block once more, which is nine again.
-            for (mappings, blocks, again) in [
-                (1, 1, false),
-                (1, 2, true),
-                (1000, 0, false),
-                (1, 20, true),
-                (1, 20, false),
-                (300, 12, true),
+            // How many mappings, how many 2 MiB with a page, and what has happened there since the last fork. How many pieces is that? There's
+            // a step for each mapping and list and the end of a stage, and 17 for each block that is written again: eight to count its
+            // pages, and nine to take away the rights. Where pages came only for reading, eight have to be counted too, and one looks at
+            // the block. A test build looks at every block once more, which is nine again.
+            for (mappings, blocks, since) in [
+                (1, 1, Nothing),
+                (1, 2, Written),
+                (1000, 0, Nothing),
+                (1, 20, Written),
+                (1, 20, Read),
+                (1, 20, Nothing),
+                (300, 12, Written),
             ] {
                 let space = Active::own(cx);
                 for n in 0..mappings {
@@ -2309,18 +2448,27 @@ fn a_long_fork_goes_in_pieces() {
                 }
                 let first = |block: u64| va((1 << 30) + (block << 21));
                 for block in 0..blocks {
+                    if since == Read {
+                        let both = range(first(block), 2);
+                        map(cx, &space, Some(both.start), both.pages.0, READ).expect("room");
+                        touch(cx, &space, both);
+                        continue;
+                    }
                     map(cx, &space, Some(first(block)), 1, WRITE).expect("room");
                     shared_tests::write(cx, &space, first(block), 1).expect("it may be written");
                 }
                 let mut steps = 2 * blocks + mappings + 3;
-                if !again {
-                    drop(shared_tests::fork(cx, &space));
-                    // Or that child would go at the first pause, which counts too.
-                    cx.drain();
-                    steps += blocks
-                } else {
-                    steps += 9 * blocks
-                }
+                steps += blocks
+                    * match since {
+                        Nothing => {
+                            drop(shared_tests::fork(cx, &space));
+                            // Or that child would go at the first pause, which counts too.
+                            cx.drain();
+                            1
+                        }
+                        Read => 8 + 1,
+                        Written => 8 + 9,
+                    };
                 if cfg!(debug_assertions) {
                     steps += 9 * blocks + 1
                 }
@@ -2343,11 +2491,11 @@ fn a_long_fork_goes_in_pieces() {
                 drop((child, space));
                 cx.drain();
                 let looks = looks.take();
-                let what = format!("{mappings} mappings, {blocks} blocks, {again}: {looks:?}");
+                let what = format!("{mappings} mappings, {blocks} blocks, {since:?}: {looks:?}");
                 println!("{what}");
                 let most = looks.iter().max().expect("a piece");
                 assert!(*most <= MOST, "a long piece of a fork: {what}");
-                assert_eq!(flushes, u64::from(again), "flushes for {what}");
+                assert_eq!(flushes, u64::from(since == Written), "flushes for {what}");
                 let least = steps.div_ceil(64 + 8) as usize;
                 let pieces = least..=steps.div_ceil(64) as usize;
                 assert!(
@@ -2363,8 +2511,8 @@ fn a_long_fork_goes_in_pieces() {
 /// it is.
 #[test]
 fn a_fork_looks_only_where_somebody_wrote() {
-    /// All pages of one list: eight turns, each with the way down to the page table.
-    const LIST: u32 = 512 / 64 * 5;
+    /// All pages of one list: eight turns, each with the way down to the page table. And the list's own frame once, to count what it names.
+    const LIST: u32 = 512 / 64 * 5 + 1;
     alone("a_fork_looks_only_where_somebody_wrote", || {
         once(32 << 20, |cx| {
             let space = Active::own(cx);
@@ -5502,7 +5650,7 @@ fn a_long_run_holds_nobody_up() {
             1 => {
                 STEPS.after(1);
                 let two = Array::<u64, Fake>::new().reserve(&mut cx.at, PAGE / 4);
-                assert_eq!(two, Err(NoMemory), "there were no neighbours")
+                assert_eq!(two, Err(TakeError::NoMemory), "there were no neighbours")
             }
             2 => {
                 STEPS.after(1);
@@ -5525,8 +5673,8 @@ fn a_long_run_holds_nobody_up() {
         }
     })
 }
-/// CPUs 1 to 3 stand in line, and the first two are killed there. The line stays as it is, and each of them has an answer soon. What
-/// the killed ones got comes back with them.
+/// CPUs 1 to 3 stand in line, and the first two are killed there. Both leave it before any frame is there, and hear that they were killed, not
+/// that there is no memory. So one frame is enough for the third.
 #[test]
 fn a_kill_holds_the_line_up_for_nobody() {
     static STEPS: Steps = Steps::new();
@@ -5541,10 +5689,15 @@ fn a_kill_holds_the_line_up_for_nobody() {
                 // SAFETY: a leaked one, stored before its CPU slept.
                 unsafe { &*who.load(Acquire) }.kill(&mut cx.at)
             }
+            STEPS.after(6);
+            drop(GIVES.lock().expect("nobody panicked").pop());
+            cx.drain();
+            STEPS.after(7);
             GIVES.lock().expect("nobody panicked").clear();
             cx.drain()
         } else {
-            if let Some(who) = WHO.get(cpu as usize - 1) {
+            let killed = WHO.get(cpu as usize - 1);
+            if let Some(who) = killed {
                 who.store(std::ptr::from_ref(cx.me.word()).cast_mut(), Release)
             }
             STEPS.does(cpu - 1, || {
@@ -5555,7 +5708,60 @@ fn a_kill_holds_the_line_up_for_nobody() {
             });
             STEPS.after(4);
             (1..cpu).for_each(|before| STEPS.sleep(&[before], 9));
-            assert!(take(cx).is_some(), "CPU {cpu} was in line, and has none")
+            let got = memory().frames.take(&mut cx.at);
+            match killed {
+                Some(_) => {
+                    let left = matches!(got, Err(TakeError::Killed(_)));
+                    STEPS.does(3 + cpu, || {
+                        assert!(left, "CPU {cpu} was killed in line: {:?}", got.map(drop))
+                    })
+                }
+                None => {
+                    assert!(got.is_ok(), "CPU {cpu} was in line, and has none");
+                    STEPS.does(6, || ())
+                }
+            }
+        }
+    })
+}
+/// CPU 1 is the first in line, and has noted that only CPU 0 gives something. Then CPU 3 has a frame on its list, and CPU 1 is killed. CPU 2 is
+/// the first now, and notes anew who gives. CPU 0 brings nothing, and CPU 2 isn't refused: it waits for CPU 3, and gets that frame.
+#[test]
+fn the_next_in_line_notes_anew_who_gives() {
+    static STEPS: Steps = Steps::new();
+    static WHO: AtomicPtr<Word<Fake>> = AtomicPtr::new(null_mut());
+    in_line("the_next_in_line_notes_anew_who_gives", 4, |cx, has| {
+        match cx.cpu.0 {
+            0 => {
+                STEPS.does(0, || has.small = None);
+                STEPS.after(3);
+                // SAFETY: a leaked one, stored before its CPU slept.
+                unsafe { &*WHO.load(Acquire) }.kill(&mut cx.at);
+                STEPS.does(4, || cx.drain())
+            }
+            1 => {
+                WHO.store(std::ptr::from_ref(cx.me.word()).cast_mut(), Release);
+                STEPS.does(1, || ());
+                let got = memory().frames.take(&mut cx.at);
+                let left = matches!(got, Err(TakeError::Killed(_)));
+                assert!(left, "it was killed in line: {:?}", got.map(drop));
+                STEPS.does(3, || ())
+            }
+            2 => {
+                STEPS.after(2);
+                STEPS.sleep(&[1], 9);
+                let got = take(cx);
+                let what = "the next one was refused, and a frame was on its way";
+                assert!(got.is_some(), "{what}")
+            }
+            _ => {
+                STEPS.after(2);
+                STEPS.sleep(&[1, 2], 9);
+                // Only now is it on this CPU's list. The first had noted before that who gives.
+                STEPS.does(2, || has.frame = None);
+                STEPS.after(5);
+                cx.drain()
+            }
         }
     })
 }
@@ -6563,7 +6769,7 @@ fn a_pocket_refill_asks_may_allocate_once() {
             frames.empty_pocket(&mut cx.at.lend());
 
             let (got, refused) = Refuse::Only(1).during(|| frames.take(&mut cx.at));
-            assert_eq!(got.map(drop), Err(NoMemory));
+            assert_eq!(got.map(drop), Err(TakeError::NoMemory));
             assert!(
                 !refused,
                 "a refill that found nothing asked may_allocate twice"

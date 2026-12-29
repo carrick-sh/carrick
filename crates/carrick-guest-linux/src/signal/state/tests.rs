@@ -114,9 +114,9 @@ fn a_fork_looks_for_signals_to_many() {
                 let begins = |at: &mut At<'_, Top>| {
                     it.copy(at, Nth::FIRST)
                         .expect("memory")
-                        .map(|(child, mask, since)| {
+                        .map(|(child, mask, name, since)| {
                             let place = ThreadPlace::new(at).expect("memory");
-                            child.seed_first(at, place, mask);
+                            child.seed_first(at, place, mask, name);
                             (child, since)
                         })
                 };
@@ -219,9 +219,9 @@ fn random_steps_do_what_linux_says() {
                 };
                 assert_eq!(goes(at, &first, own.trim()), None, "process 1 has ended");
                 let child = first.copy(at, Nth::FIRST).expect("memory");
-                let (child, mask, _) = child.expect("process 1 has none to take");
+                let (child, mask, name, _) = child.expect("process 1 has none to take");
                 let place = ThreadPlace::new(at).expect("memory");
-                child.seed_first(at, place, mask);
+                child.seed_first(at, place, mask, name);
                 // Its last two words are process 1's again: how the child ended, and what waits then.
                 let words: Vec<_> = childs.split_whitespace().collect();
                 let [words @ .., by, after] = &words[..] else {
@@ -473,7 +473,6 @@ fn what_crosses_is_as_on_linux() {
     })
 }
 /// With 200 threads in one process, no hold of a signal's walk comes near the 6,000 steps that one may take.
-/// No mistake: `each_walk_comes_to_its_end` notices if a walk takes another number of holds.
 #[test]
 fn portioned_delivery_keeps_holds_short() {
     const THREADS: u64 = 200;
@@ -511,6 +510,33 @@ fn portioned_delivery_keeps_holds_short() {
             }
             drop(it);
             own_errands(&mut at.lend())
+        });
+    })
+}
+/// A server's 1,000 threads hold a signal back, but for the last one. Its walk takes 16 holds of 64 looks, and none of them is longer than
+/// one among 200 threads.
+#[test]
+fn the_last_of_a_thousand_threads_is_found() {
+    const THREADS: u64 = 1_000;
+    const LIMIT: u64 = 2_000;
+    alone("signal::state::tests::the_last_of_a_thousand_threads_is_found", || {
+        Fake::run(SETUP, |_, at, _| {
+            let usr1 = Signal::SIGUSR1;
+            let it = with_threads(at, THREADS, usr1.into());
+            it.wants(at, usr1, catches());
+            it.holds_back_only(at, nth(THREADS), SignalSet::EMPTY);
+            let (holds, steps) = Fake::longest_hold(|| {
+                let (mut walk, mut holds) = (it.is_sent_one(at, usr1, To::Process), 1);
+                while !walk.is_over() {
+                    walk = it.has_a_hold(at, walk);
+                    holds += 1
+                }
+                holds
+            });
+            drop(it);
+            own_errands(&mut at.lend());
+            assert_eq!(holds, 16, "1,000 threads, and 64 looks in a hold");
+            assert!(steps < LIMIT, "a hold that sends has {steps} steps, and {LIMIT} is the limit")
         });
     })
 }
@@ -771,7 +797,7 @@ impl Crowd {
         while !self.leaving.is_empty() {
             self.one_has_gone(at)
         }
-        self.it.begin_again(at, who);
+        self.it.begin_again(at, who, ThreadName::new(&[]));
         for signal in Self::KINDS {
             self.it.wants(at, signal, catches());
         }

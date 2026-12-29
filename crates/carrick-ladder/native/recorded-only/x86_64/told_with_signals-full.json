@@ -1,0 +1,43 @@
+{
+  "program": "told_with_signals",
+  "arch": "x86_64",
+  "program_sha256": "7a831d9df62a7637fd91ebaafa27971acfe4748d64f252f02827ae6a275bdda0",
+  "args": [
+    "full"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 2017,
+  "stdout_sha256": "cd6664d156b6adb18afd1ded1e639e44a781e07c1c28b8ed70509b692c5f6f35",
+  "stdout": "to itself, with the code 0\n    40 0\n      it comes: 40\n        code 0\n        tells who has sent it 0\n        with 0\n    SIGUSR1 0\n      it comes: 10\n        code 0\n        tells who has sent it 1\n        with 7\nto itself, with the code 1\n    40 -11\n    SIGUSR1 0\n      it comes: 10\n        code 1\n        tells who has sent it 1\n        with 7\nto itself, with the code 128\n    40 -11\n    SIGUSR1 0\n      it comes: 10\n        code 128\n        tells who has sent it 1\n        with 7\nto itself, with the code 1000\n    40 -11\n    SIGUSR1 0\n      it comes: 10\n        code 1000\n        tells who has sent it 1\n        with 7\nto itself, with the code -1\n    40 -11\n    SIGUSR1 0\n      it comes: 10\n        code 0\n        tells who has sent it 0\n        with 0\nto itself, with the code -2\n    40 -11\n    SIGUSR1 0\n      it comes: 10\n        code 0\n        tells who has sent it 0\n        with 0\nto itself, with the code -6\n    40 -11\n    SIGUSR1 0\n      it comes: 10\n        code 0\n        tells who has sent it 0\n        with 0\nto itself, with the code -1000\n    40 -11\n    SIGUSR1 0\n      it comes: 10\n        code 0\n        tells who has sent it 0\n        with 0\nkill\n  signal 40\n    0\n    0\n    0\n      it comes: 40\n        code 0\n        tells who has sent it 0\n        with 0\n  signal 10\n    0\n    0\n    0\n      it comes: 10\n        code 0\n        tells who has sent it 1\n        with 0\ntkill\n  signal 40\n    -11\n    -11\n    -11\n  signal 10\n    0\n    0\n    0\n      it comes: 10\n        code 0\n        tells who has sent it 0\n        with 0\na child ends\n  with SIGCHLD\n      it comes: 17\n        code 1\n        tells who has sent it 1\n        with 6\n  with 40\nwhose limit it is\n  the sender has room, and the receiver none -11\n      it comes: 17\n        code 1\n        tells who has sent it 1\n        with 0\n  the receiver has room, and the sender none 0\n      it comes: 17\n        code 1\n        tells who has sent it 1\n        with 0\n      it comes: 40\n        code -1\n        tells who has sent it 1\n        with 8\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "d636b25b88ee353dea1955ab0f23dda0017e3f75fa12c8d59ba06b61b4e8ef20",
+    "noticed": [
+      1,
+      14,
+      39,
+      56,
+      61,
+      62,
+      102,
+      110,
+      128,
+      129,
+      186,
+      200,
+      247,
+      302
+    ],
+    "unnoticed": []
+  }
+}

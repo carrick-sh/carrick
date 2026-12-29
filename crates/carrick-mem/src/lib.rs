@@ -21,17 +21,19 @@ mod soon;
 mod space;
 mod stacks;
 mod tables;
+mod tally;
 mod transfer;
 
 pub use collections::*;
 pub use frames::*;
 pub use heap::Pieces;
 pub use image::*;
-pub use object::{KernelPage, Mapped, MemObject, ObjectName, ObjectPlace, Source, Whose};
+pub use object::{KernelPage, LivePage, Mapped, MemObject, ObjectName, ObjectPlace, Source, Whose};
 pub use ref_::*;
 pub use space::*;
 pub use stacks::*;
 pub use tables::*;
+pub use tally::*;
 pub use transfer::*;
 
 use carrick_arch::{Arch, Pages};
@@ -47,6 +49,9 @@ pub trait Sys: Platform {
     /// A model has only a few threads, so its machine says 1. No feature of a crate decides that: cargo would switch it on for whatever it
     /// builds beside the models too, and other tests would run another kernel than the one that ships (#5442).
     const TOLD_AT_ONCE: usize = 16;
+    /// So many who sleep by a key does somebody look at in one hold of their gate's lock, who wants to wake or to move some. A model's machine
+    /// says 1 here too, and with 0 nothing builds that has a table of sleepers.
+    const LOOKS_AT_ONCE: u32 = 64;
     /// Where everything that allocates gets its memory, so that a test can count it all, and refuse
     /// any of it. There from before the first allocation until the machine stops.
     fn memory() -> &'static Memory<Self>;
@@ -76,6 +81,8 @@ pub trait Sys: Platform {
     /// What the running thread is about from now on, for tests that try each place of that:
     /// [`stumbles`](Platform::stumbles).
     fn is_about(_: Doing) {}
+    /// For the same tests: what the running thread is about was a refusal of its CPU by an old entry, and so nothing at all.
+    fn is_about_nothing() {}
     /// For the same tests: this has happened to the running thread.
     fn notes(_: Noted) {}
     /// For the same tests: the running thread has just lacked memory, and is to stay there until somebody else has ended its process.

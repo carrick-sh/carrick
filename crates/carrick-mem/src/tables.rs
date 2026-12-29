@@ -5,7 +5,7 @@
     reason = "an entry's partner is the CPU, which reads it at any time"
 )]
 use crate::{
-    Array, Counted, NoMemory, PageRef, Space, Sys, counts,
+    Array, Counted, PageRef, Space, Sys, TakeError, counts,
     frames::gives_soon,
     list::{List, PageSlot, Turn},
     space::{AT_ONCE, page_of},
@@ -13,7 +13,7 @@ use crate::{
 use carrick_arch::{
     Arch, Entry, Flush, Frame, PAGE, Pages, PteFormat, Rights, Told, UserVa, VaRange,
 };
-use carrick_sync::{At, MayAllocate, MaySleep};
+use carrick_sync::{At, Hears, MayAllocate, MaySleep};
 use carrick_wire::{Count, check, index, must, stop, wrong};
 use core::{
     mem::{self, ManuallyDrop},
@@ -44,6 +44,8 @@ pub(crate) struct Tables<S: Sys> {
     unpublished: bool,
     /// So many entries have come that [`Counts`] hasn't heard of yet.
     come: Pages,
+    /// The same for page tables.
+    tables_come: Pages,
 }
 type Pte<S> = <<S as Sys>::A as Arch>::Pte;
 fn entries<'t, S: Sys>(table: Frame) -> &'t [AtomicU64; ENTRIES] {
@@ -98,11 +100,13 @@ impl<S: Sys> Tables<S> {
             first,
             unpublished: false,
             come: Pages(0),
+            tables_come: Pages(0),
         }
     }
     /// Before anybody else can have the list, and before anything goes.
     pub(crate) fn tells(&mut self, counts: &counts::OfASpace) {
-        counts.has_more(mem::replace(&mut self.come, Pages(0)))
+        counts.has_more(mem::replace(&mut self.come, Pages(0)));
+        counts.has_more_tables(mem::replace(&mut self.tables_come, Pages(0)))
     }
     /// The last table on the way to `va`. One that is missing on the way comes from `spare`.
     fn last_table(&self, va: UserVa, mut spare: Option<&mut Spare<S>>) -> Result<Frame, Missing> {
@@ -174,6 +178,9 @@ impl<S: Sys> Tables<S> {
                 out.note(va)
             }
         }
+        let counts = out.space.layout.counts();
+        self.tells(counts);
+        counts.has_fewer_tables(gone);
         gone
     }
     /// The entries for the pages of a turn, if their table is there.
@@ -222,9 +229,14 @@ impl<S: Sys> Tables<S> {
         mut turn: Turn<'_, S>,
         to: Rights,
         old: Old,
-        spare: Option<&mut Spare<S>>,
+        mut spare: Option<&mut Spare<S>>,
     ) {
-        let table = match self.last_table(turn.range.start, spare) {
+        let left = |spare: &Option<&mut Spare<S>>| spare.as_ref().map_or(0, |spare| spare.left());
+        let before = left(&spare);
+        let found = self.last_table(turn.range.start, spare.as_deref_mut());
+        // None comes back into it.
+        self.tables_come.0 += before - left(&spare);
+        let table = match found {
             Ok(table) => table,
             Err(_) if wrong!(AMappingHasItsTables) => stop("every table was made"),
             Err(_) => return,
@@ -449,11 +461,13 @@ impl<S: Sys> Spare<S> {
         &mut self,
         at: &mut At<'_, H>,
         Missing(n): Missing,
-    ) -> Result<(), NoMemory> {
-        self.0.reserve(at, n.saturating_sub(self.0.len()))?;
+        hears: Hears,
+    ) -> Result<(), TakeError> {
+        self.0
+            .reserve_as(at, n.saturating_sub(self.0.len()), hears)?;
         while self.0.len() < n {
             check(
-                self.0.push(S::memory().frames.take(at)?).is_ok(),
+                self.0.push(S::memory().frames.take_as(at, hears)?).is_ok(),
                 "there is room for all of them",
             )
         }

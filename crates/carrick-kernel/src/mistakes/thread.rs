@@ -41,6 +41,13 @@ carrick_wire::mistakes! {
     /// perhaps another thread has done the same one meanwhile.
     AFaultIsLikeACall => ["carrick-ladder a_fault_that_takes_the_cpu_is_no_call"
         says "behind a fault"];
+    /// A CPU goes by an old entry now and then, and refuses what is allowed. That counts as an errand, so all later places of the thread have
+    /// other names than in the last run, and whoever is sent there misses them.
+    AnOldEntryIsAnErrand => ["carrick-ladder threads::an_old_entry_moves_no_name"
+        says "the names of its places without memory"];
+    /// A fault that brings a page is no errand either. So the call after it has the same name.
+    NoFaultIsAnErrand => ["carrick-ladder threads::an_old_entry_moves_no_name"
+        says "a fault that brings a page has lost its name"];
     /// Nobody hears of a program's fault, and it's back at the same instruction for ever.
     FaultEndsNobody => ["carrick-ladder a_fault_ends_only_its_program"
         says "a program computes that should have ended"] only_waits 1;
@@ -91,6 +98,12 @@ carrick_wire::mistakes! {
     /// It goes on although its program has been killed.
     LongLoopIsDeaf => ["carrick-ladder a_long_loop_breathes"
         says "the loop of a killed program goes on"];
+    /// Whoever goes over a program's memory in portions keeps the CPU until the end, and nobody can kill it meanwhile.
+    PortionsNeverBreathe => [
+        "carrick-ladder a_kill_ends_a_long_copy" says "it went on after the kill",
+        "carrick-ladder a_kill_ends_a_long_poll_while_it_copies" says "it went on after the kill",
+        "carrick-ladder a_kill_ends_a_long_poll_while_it_looks" says "it went on after the kill",
+        "carrick-ladder a_kill_ends_a_long_poll_while_it_tells" says "it went on after the kill"];
     /// The vector registers and the thread pointer of a copy are those that the last program here has left.
     ChildSeesOldVectors => ["carrick-ladder a_copy_goes_on_where_it_was"
         says "how the copy left"];
@@ -133,4 +146,12 @@ carrick_wire::mistakes! {
     /// The end of a process clears the CPU's flag before giving way, so it keeps its CPU until all its files are closed.
     LastOutKeepsItsCpu => ["carrick-ladder threads::an_ending_process_gives_way_to_a_waiter"
         says "the waiter ran before the end was over"];
+    /// A swap through the frame that comes too late says that it's done, so a leaving thread takes the lock for marked.
+    ALostSwapSaysItsDone => ["carrick-kernel thread::tests::a_swap_that_comes_too_late_says_so" says "it says that it has swapped"];
+    /// A program that was refused memory hears so again before anybody looks whether the page is there.
+    ARefusedOneIsTurnedAway => ["carrick-ladder robust::a_refused_program_marks_what_is_there" says "a child without memory is killed, and the first one hears so"];
+    /// A record that goes on in the next page is read only to the end of its first one.
+    ARecordEndsWithItsPage => ["carrick-ladder robust::a_list_across_two_pages_takes_no_memory" says "a child without memory is killed, and the first one hears so"];
+    /// A lock is marked through its page's frame, and nothing is written there.
+    AMarkThroughTheFrameIsLost => ["carrick-ladder robust::a_mark_takes_no_memory_if_the_page_is_there" says "a child without memory is killed, and the first one hears so"];
 }

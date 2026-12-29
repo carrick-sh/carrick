@@ -53,11 +53,13 @@ carrick-kvm | -hvf | -soft-*  <==========>   carrick-cpu-x86 | -arm64
 | `carrick-mem` | `Ref`, frames, page maps, spaces, kernel stacks, copies, collections that can fail | sync, arch, wire |
 | `carrick-kernel` | threads, scheduler, processes, containers, requests, `Stream` | the four above |
 | `carrick-cpu-x86`, `-arm64` | registers, entry, switch, page-table entries, interrupts, flushes (leaves) | arch, wire |
-| `carrick-files` | names, image reader, scratch files, overlay, mounts | kernel and below |
+| `carrick-files` | names, image reader, scratch files, overlay, mounts, made-up files | kernel and below |
 | `carrick-net` | sockets, ports, loopback | kernel and below |
 | `carrick-linux-abi` | numbers, structures, signal frames per CPU (leaf) | wire, elf, arch, the CPU leaves |
 | `carrick-guest-linux` | the Linux personality | everything above |
 | `carrick-machine` | backend trait, RAM, CPU threads, loader | wire, elf |
+| `carrick-inspect` | reads a kernel's memory from outside, of a machine that runs or of a file: address spaces, stacks, names. For the tracer and the debugger *(#5429)* | machine, elf, wire; from outside, `gimli`, `addr2line`, `rustc-demangle` and `sha2` |
+| `carrick-look` | where the CPUs and threads of a running machine are, and who waits for a lock: the tracer's looks *(#5429)* | inspect, machine, wire |
 | `carrick-kvm`, `-hvf` | hypervisor adapters (leaves) | machine, cpu-model, wire |
 | `carrick` | embedding API, streams, reactor | machine, backends, wire; from outside, `libc` |
 | `carrick-linux` | host side: Linux container builder, and the packer of images. Its build script builds `carrick-kernel-linux` and takes the file in, which Cargo and `layers.rs` can't see | carrick, linux-abi, wire |
@@ -127,7 +129,7 @@ A lint is here only if it finds real mistakes and little else. **A rule that peo
 | **Unsafe code without a reason** | `undocumented_unsafe_blocks`. The 2024 edition already wants a block inside an `unsafe fn` |
 | **Forgetting what must be spent** | `mem_forget` |
 | **Clever atomics** | `disallowed_types`, in `mem`, `kernel`, `files`, `net` and `guest-linux`: state goes behind a lock or a gate. A file that can't do without says so once, at its top, and names the partner. Four do so far: `ref_` and `frames` for their counts, `sched` for the word that says the kernel is there, `host` for who owns a slot |
-| **Big locals** | `large-frames` in the ladder: it builds the kernel that ships, for both CPUs, and reads there how much of the stack each function takes for itself. `MOST` in `frames.rs` is the limit, with its reason. And clippy's `large_stack_frames` at 2 KiB, in all guest code. That one counts before the optimizer runs, and knows only one function at a time, without what is put into it |
+| **Big locals** | `large-frames` in the ladder: it builds the kernel that ships, for both CPUs, and reads there how much of the stack each function takes for itself. `MOST` in `frames.rs` is the limit, with its reason. The tests' own kernel with the planted mistakes, which has larger frames, is looked at too, for arm64, and has a limit of its own. And clippy's `large_stack_frames` at 2 KiB, in all guest code. That one counts before the optimizer runs, and knows only one function at a time, without what is put into it |
 | **A bare number or bare bytes in a signature or a field** | `carrick-ladder/tests/bare.rs`, for the kernel, the memory and the Linux crates. No clippy lint can say "not in a signature", so this one reads what rustdoc knows of each function and field: private ones, what a macro makes, and behind an alias. Another crate's alias, such as `c_int`, is found too, and what an implementation chooses itself, such as `From<Fd> for u32`. It leaves alone the one field that a type is made of, a field that begins with `_`, atomics, and what a trait dictates. The file's header lists what it doesn't see. Any other exception says at its place what the number is: `/// Bare: a count of pages.` On a type it names its fields, so one that comes later is found. `/// Bare until #1:` is for a number that ought to have a type and names the issue. The test has the exact count of those, and it only falls. rustdoc's JSON may change with a new compiler, and then the test says so |
 | **Bools that change places** | `fn_params_excessive_bools`, with none allowed. Use an enum |
 | **Hiding a finding** | `allow_attributes`, `allow_attributes_without_reason`. An `#[expect]` complains when its reason has gone. An `#[allow]` stays for ever |
@@ -184,8 +186,8 @@ pub enum How { Exited, Faulted, Killed, OutOfMemory }
 
 // record.rs: one of each per CPU, at the boot record's `trace` and `crash`
 #[repr(C)] pub struct Entry { time: AtomicU64, event: AtomicU32, thread: AtomicU32, a: AtomicU64, b: AtomicU64 }
-#[repr(C, align(128))] pub struct TraceRing { next: AtomicU64, counts: [AtomicU64; Count::ALL], _room: [AtomicU64; 31 - Count::ALL], entries: [Entry; 2048] }
-pub enum Count { Call, UnknownCall, HandlerMissed, Fault, Switch, Wake, Request, Doorbell, Reply, Flush, PageCopied, FrameOut, FrameBack, PieceOut, PieceBack, StackOut, StackBack, Copy, FrameUnused, ListCopied, WantedSoon, RightBack, LostTooMuch, StaleRefusal, SpaceStays }
+#[repr(C, align(128))] pub struct TraceRing { next: AtomicU64, counts: [AtomicU64; Count::ALL], _room: [AtomicU64; 47 - Count::ALL], entries: [Entry; 2048] }
+pub enum Count { Call, UnknownCall, HandlerMissed, Fault, Switch, Wake, Request, Doorbell, Reply, Flush, PageCopied, FrameOut, FrameBack, PieceOut, PieceBack, StackOut, StackBack, Copy, FrameUnused, ListCopied, WantedSoon, RightBack, LostTooMuch, StaleRefusal, SpaceStays, ClockPageWritten }
 #[repr(C, align(512))] pub struct CrashRecord {
     text_len: AtomicU32, _pad: AtomicU32, thread: AtomicU64,
     site: [AtomicU64; 5],  // pc, sp, frame, cause, address; all zero for a panic
@@ -330,6 +332,7 @@ Interrupts stay on in the kernel, and a handler only sets a bit in `pending`. **
 | `Arch::may_write_now` | A CPU that refuses a write to this page after it has returned finds the new entry the next time, or the one after that if it had just looked ahead. Whoever reads finds the right page all the while |
 | `Flush::wait` | When it returns, no CPU reaches an old page, and everything that was written through an old entry is visible to the caller. Fork copies pages right after it |
 | `Arch::publish_code` | When it returns, every CPU that runs this frame runs the bytes that were there at the call, if the frame becomes executable only afterwards |
+| `Arch::store_halves` | One instruction stores both halves. All CPUs see one step if the first half lies at a multiple of 8. Elsewhere a reader has to be ready for one new half beside an old one |
 | `Arch::map_stack` | When it returns, every CPU can use the stack |
 | `Arch::doorbell`, and `Bell::ring` | `ring` sees everything that this CPU did before |
 | `Arch::halt`, and `Stop::Halted` | The same, for this CPU only. Another CPU may still be writing. So a reader of crash records loads `text_len` first, with acquire, and takes a record only if it isn't 0. The counts are exact once every CPU's thread has ended |
@@ -355,7 +358,7 @@ impl<T: State, L: Spin> Gate<T, L> {  // `Spin`: a spinlock's own level, after `
     pub fn enrol<O: Observer<T>, H: Level>(&self, at: &mut At<H>, owner: &O::Ref, node: fn(&O) -> &Node<T>, want: T::Want);
     pub fn withdraw<H: Level>(&self, at: &mut At<H>, node: &Node<T>) -> Option<T::Got>;
     pub fn check<H: Level>(&self, at: &mut At<H>, node: &Node<T>, out: &mut dyn fmt::Write) -> Waits;  // for the idle check
-}  // also wait_unless (futex), pulse (FUTEX_WAKE), pulse_and_requeue (FUTEX_CMP_REQUEUE), wait_any, and wait_or_any (this gate and a set, SLICE5.md 5.W)
+}  // also wait_unless (futex), pulse, hold_two (one hold of two gates, and a walk along their queues that looks at a few: FUTEX_WAKE and FUTEX_CMP_REQUEUE), wait_any, and wait_or_any (this gate and a set, SLICE5.md 5.W)
 pub trait Observer<T: State>: Send + Sync { type Ref: Keep<Self>; fn granted(this: &Self::Ref, at: &mut At<Drain>, got: T::Got); }  // `Ref` is ours, which sync can't name
 pub enum Ended { Killed(Killed), Attention(Attention), TimedOut }
 pub enum Waits { No, Rightly, Overlooked }  // from Gate::check, and from Word::check, which is unsafe: every CPU must be idle
@@ -819,7 +822,7 @@ The sizes help us share out the work. No slice stops or closes because of one.
 | **7** | `/dev/ptmx` `/dev/pts/<n>` `/dev/tty` `/dev/log` `/dev/fd/<n>` `/dev/stdin` `/dev/stdout` `/dev/stderr` `/proc` `/proc/<pid>` `/proc/<pid>/cgroup` `/proc/<pid>/cmdline` `/proc/<pid>/comm` `/proc/<pid>/exe` `/proc/<pid>/fd` `/proc/<pid>/fd/<n>` `/proc/<pid>/loginuid` `/proc/<pid>/maps` `/proc/<pid>/mountinfo` `/proc/<pid>/root` `/proc/<pid>/status` `/proc/<pid>/task/<tid>/comm` `/proc/<pid>/task/<tid>/status` `/proc/cmdline` `/proc/meminfo` `/proc/sys/fs/nr_open` `/proc/sys/kernel/cap_last_cap` `/proc/sys/kernel/ngroups_max` `/proc/sys/kernel/random/boot_id` `/proc/sys/kernel/random/uuid` `/proc/sys/net/core/somaxconn` `/proc/sys/vm/overcommit_memory` `/proc/version_signature` `/sys/devices/system/cpu/online` `/sys/fs/smackfs` `/sys/kernel/mm/transparent_hugepage/enabled` `/sys/kernel/mm/transparent_hugepage/hpage_pmd_size` |
 | **later** | `/dev/carrick/shm` `/dev/tty0` `/proc/<pid>/gid_map` `/proc/<pid>/mem` `/proc/<pid>/ns/<name>` `/proc/<pid>/oom_score_adj` `/proc/<pid>/pagemap` `/proc/<pid>/setgroups` `/proc/<pid>/statm` `/proc/<pid>/timerslack_ns` `/proc/<pid>/uid_map` `/proc/config.gz` `/proc/cpuinfo` `/proc/net/igmp6` `/proc/stat` `/proc/sys/fs/aio-max-nr` `/proc/sys/kernel/core_pattern` `/proc/sys/kernel/random/entropy_avail` `/proc/sysvipc/msg` `/proc/sysvipc/sem` `/proc/version` `/sys/fs/cgroup/<group>/cgroup.controllers` `/sys/fs/cgroup/<group>/cpu.max` `/sys/fs/cgroup/<group>/memory.high` `/sys/fs/cgroup/<group>/memory.max` |
 
-`/proc/self` is `/proc/<pid>` here, and `/proc/thread-self` is `/proc/<pid>/task/<tid>`. Some of these aren't there on an ordinary machine, such as `/sys/fs/selinux`, and then the answer is ENOENT. None of the jobs I traced opens a file under "later". The old carrick's programs do, and a language's runtime that no slice runs. So do `ps` and `top`, which no slice names. Each of these files comes when a program needs it.
+`/proc/self` is `/proc/<pid>` here, and `/proc/thread-self` is `/proc/<pid>/task/<tid>`. A file under `/proc` or `/sys` is a row in a table of Linux's part. `/dev` is a writable tree, filled at the launch; only `/dev/pts` is made up. Some of these aren't there on an ordinary machine, such as `/sys/fs/selinux`, and then the answer is ENOENT. None of the jobs I traced opens a file under "later". The old carrick's programs do, and a language's runtime that no slice runs. So do `ps` and `top`, which no slice names. Each of these files comes when a program needs it.
 
 Programs built with musl also call `fork`, `pipe` and `tkill` on x86-64, which the census never saw. They belong to slice 2, too. So does `readv`, which is `read` with a list. Any other call that isn't in the table gets its slice when the first program needs it. **A name alone isn't enough to sort by,** because some calls come in stages: `clone` makes threads from slice 4 on, a handler for a signal that somebody sends runs from slice 3 on and one for a fault from slice 5 on, `poll` waits for one descriptor from slice 3 on and for several from slice 5 on, and `fcntl` locks records from slice 7 on.
 

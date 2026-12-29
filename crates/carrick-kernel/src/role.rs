@@ -1,10 +1,16 @@
 //! What a personality supplies. Each thread and each process carries its own object, so two kinds
 //! run side by side, and there is no "which kind" to ask.
-use crate::{AllIdle, Cx, Exiting, Finding, LastOut, StallReport, Stream, random::Random};
+use crate::{
+    AllIdle, ClockFace, ClockPage, ClockPages, Cx, Exiting, Finding, LastOut, Secret, StallReport,
+    Stream, random::Random,
+};
 use carrick_arch::{Access, Trap, UserFault, UserVa};
-use carrick_mem::{Bytes, ImageBytes, NoMemory, Ref, Sys};
+use carrick_mem::{Bytes, ImageBytes, Ref, Sys, TakeError};
 use carrick_sync::{Alerts, At, Top};
-use carrick_wire::{Cursor, End, MAX_PERSONALITIES, PersonalityName, StartError, must, wrong};
+use carrick_wire::{
+    Atomics, Cursor, End, MAX_PERSONALITIES, PersonalityName, StartError, must, wrong,
+};
+use core::num::NonZeroU64;
 
 pub trait ThreadRole<S: Sys>: Send + Sync {
     /// The first thread of a launch is there, and will load its program next. That may take long, because [`load`](Self::load)
@@ -69,6 +75,15 @@ pub trait ProcessRole<S: Sys>: Send + Sync {
     /// Checks the process's own laws while every CPU is idle, and shows what waits and is its alone.
     fn audit(&self, idle: &mut AllIdle<'_, S>) -> Result<(), Finding>;
     fn describe(&self, out: &mut StallReport);
+    /// The page in which its program reads the time, from [`Kinds::clock_pages`]. All programs of a container that have one have the same, and
+    /// nothing is promised between the pages of two containers. The core asks once, when the process is made, so a copy of
+    /// the process is asked too.
+    ///
+    /// Nobody notes a moment for a container that has no page yet. So either a container's first process has one, or no process does that hears
+    /// of a time before the first page is there: a later one could show less than such a process has heard.
+    fn clock_page(&self) -> Option<Ref<ClockPage<S>>> {
+        None
+    }
 }
 
 pub trait Personality<S: Sys>: Send + Sync {
@@ -89,21 +104,28 @@ pub trait Personality<S: Sys>: Send + Sync {
 pub struct Kinds<S: Sys> {
     kinds: [Option<&'static dyn Personality<S>>; MAX_PERSONALITIES],
     random: &'static Random<S>,
+    /// Bare: so many ticks has a second.
+    hz: NonZeroU64,
 }
 impl<S: Sys> Kinds<S> {
-    pub(crate) fn new(random: &'static Random<S>) -> Self {
+    /// Bare: so many ticks has a second.
+    pub(crate) fn new(random: &'static Random<S>, hz: NonZeroU64) -> Self {
         Kinds {
             kinds: [None; MAX_PERSONALITIES],
             random,
+            hz,
         }
     }
+    /// Pages in which programs read the time, for a personality whose programs do. Its processes say so:
+    /// [`ProcessRole::clock_page`]. Without one, nobody ever pays for it.
+    pub fn clock_pages<F: ClockFace + Atomics + 'static>(&self) -> ClockPages<S, F> {
+        ClockPages::new(self.hz)
+    }
     /// For a personality that needs a secret of its own from the start. As [`Kernel::random`](crate::Kernel::random), which isn't there yet.
-    ///
-    /// Bare: random bits.
-    pub fn random(&self, at: &mut At<'_, Top>) -> [u64; 2] {
+    pub fn random(&self, at: &mut At<'_, Top>) -> Secret {
         let mut bytes = [0; 16];
         self.random.fill(at, &mut bytes);
-        must(Cursor::new(&bytes).take(), "as long as both numbers")
+        Secret::new(must(Cursor::new(&bytes).take(), "as long as both numbers"))
     }
     pub(crate) fn find(&self, name: PersonalityName) -> Option<&'static dyn Personality<S>> {
         self.each().find(|kind| kind.name() == name)
@@ -116,7 +138,7 @@ impl<S: Sys> Kinds<S> {
         &mut self,
         at: &mut At<'_, Top>,
         p: P,
-    ) -> Result<(), NoMemory> {
+    ) -> Result<(), TakeError> {
         let place = self.kinds.iter_mut().find(|place| place.is_none());
         let place = must(place, "a kernel file has too many personalities");
         *place = Some(S::memory().keep(at, p)?);

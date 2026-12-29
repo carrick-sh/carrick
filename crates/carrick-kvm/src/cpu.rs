@@ -5,8 +5,8 @@ use crate::{
     leave::{HostCpu, Stays, leave},
 };
 use carrick_machine::{
-    BackendFault, Cpu, CpuError, CpuId, EntryState, HaltCode, HostTicks, RegisterFile, Sealed,
-    Seat, Seated, Stop,
+    BackendFault, Cpu, CpuError, CpuId, EntryState, HaltCode, HostTicks, LooksAtCpus, RegisterFile,
+    Sealed, Seat, Seated, Stop,
 };
 use carrick_wire::{
     Cursor,
@@ -57,17 +57,34 @@ enum EntryAction {
 /// Decides what to do after `KVM_EXIT_FAIL_ENTRY` without touching KVM.
 #[derive(Default)]
 struct EntryRefusals {
-    started: Option<Instant>,
+    /// How long it has been refused in all. What lies between two refusals counts too, but not if something else came between them.
+    lasted: Duration,
+    /// When the last one came. `None` if something else has come since.
+    last: Option<Instant>,
     count: u64,
     host_cpus: Vec<HostCpu>,
     /// How often the thread went to another host CPU.
     moves: u64,
     /// Why it couldn't, the last time that it tried.
     stays: Option<Stays>,
+    /// How many tries were over at once because of a signal, as a look sends one. The refusals weren't in a row then.
+    interrupted: u64,
 }
 impl EntryRefusals {
     fn reset(&mut self) {
         *self = EntryRefusals::default();
+    }
+    /// A signal has ended a try to enter. If that was over at once, nobody knows whether the guest ran at all: with a signal that waits, KVM never gets
+    /// so far. So it's no refusal, and no end of them either. Otherwise whoever looks often enough would keep a CPU alive that never gets in.
+    fn interrupted(&mut self, try_started: Instant, now: Instant) {
+        self.last = None;
+        let ran = now.saturating_duration_since(try_started) > STRETCH_GAP;
+        if ran || wrong!(ALookEndsTheRefusals) {
+            return self.reset();
+        }
+        if !wrong!(WhatCameBetweenIsUnsaid) {
+            self.interrupted = self.interrupted.saturating_add(1)
+        }
     }
     fn decide(
         &mut self,
@@ -82,8 +99,12 @@ impl EntryRefusals {
         }
         if now.saturating_duration_since(try_started) > STRETCH_GAP {
             self.reset();
+            self.last = Some(now);
         }
-        let started = *self.started.get_or_insert(now);
+        // The first one, or the first after a look: then this try alone counts.
+        let since = self.last.replace(now).unwrap_or(try_started);
+        let more = now.saturating_duration_since(since);
+        self.lasted = self.lasted.saturating_add(more);
         self.count = self.count.saturating_add(1);
         if !self.host_cpus.contains(&host_cpu) {
             self.host_cpus.push(host_cpu);
@@ -91,11 +112,11 @@ impl EntryRefusals {
         if kicked == KickState::Pending {
             return EntryAction::Kicked;
         }
-        let elapsed = now.saturating_duration_since(started);
+        let elapsed = self.lasted;
         if elapsed >= REFUSAL_LIMIT {
             self.host_cpus.sort_unstable();
             return EntryAction::Broken(format!(
-                "{}; refused {} times over {:?} on host CPUs {:?}; its thread went to another one {} times{}",
+                "{}; refused {} times over {:?} on host CPUs {:?}; its thread went to another one {} times{}{}",
                 format_fail_entry(reason, host_cpu),
                 self.count,
                 elapsed,
@@ -105,6 +126,10 @@ impl EntryRefusals {
                     .as_ref()
                     .map(|why| format!(", because {why}"))
                     .unwrap_or_default(),
+                match self.interrupted {
+                    0 => String::new(),
+                    n => format!("; {n} looks or other signals came between"),
+                },
             ));
         }
         EntryAction::EnterAgain {
@@ -125,7 +150,7 @@ impl EntryRefusals {
 
 pub struct KvmCpu {
     // Drop `cpu` before `vm` so the vCPU descriptor closes before `GuestRam` can be unmapped.
-    cpu: VcpuFd,
+    pub(crate) cpu: VcpuFd,
     vm: Arc<Kvm>,
     /// Which signals this thread blocked before it had a CPU.
     before: libc::sigset_t,
@@ -281,12 +306,19 @@ impl Cpu for KvmCpu {
                 },
                 Ok(other) => format!("{other:?}"),
                 Err(why) if why.errno() == libc::EINTR => {
-                    refusals.reset();
+                    refusals.interrupted(try_started, Instant::now());
                     kick.take_signal();
+                    // A look and a kick may have become one signal. So the answer comes first, and leaves `wanted` alone.
+                    if !wrong!(ALookWaitsForTheKick) {
+                        self.vm.answer(id, || self.sees());
+                    }
                     if kick.wanted() {
                         return Stop::Kicked;
                     }
-                    // Another signal, or a debugger. It has had its turn.
+                    if wrong!(ALookWaitsForTheKick) {
+                        self.vm.answer(id, || self.sees());
+                    }
+                    // A look, another signal, or a debugger. It has had its turn.
                     continue;
                 }
                 // The host's own page is gone, and only KVM hears of it: no signal comes to this process.
@@ -868,6 +900,38 @@ mod tests {
         );
     }
 
+    /// Every entry is refused, and a look comes after each. The CPU gives up all the same, once it has been refused for a second. The tries that a
+    /// look ended don't count for that.
+    #[test]
+    fn looks_dont_keep_a_refused_cpu_alive() {
+        const STEP: Duration = Duration::from_micros(500);
+        let mut now = Instant::now();
+        let mut r = EntryRefusals::default();
+        // Each refused try takes one step, so the last of these reaches the second.
+        for round in 1..=2_000 {
+            let started = now;
+            now += STEP;
+            let does = r.decide(SEVEN, HostCpu(3), KickState::None, started, now);
+            let gives_up = matches!(does, EntryAction::Broken(_));
+            assert_eq!(gives_up, round == 2_000, "refused {round} times: {does:?}");
+            if let EntryAction::Broken(says) = does {
+                let between = "; 1999 looks or other signals came between";
+                assert!(says.ends_with(between), "it wasn't in a row: {says}");
+            }
+            let started = now;
+            now += STEP;
+            r.interrupted(started, now);
+        }
+    }
+    /// A signal that ends a long run says that the guest ran, so what was before counts no more.
+    #[test]
+    fn a_look_at_a_running_cpu_ends_the_refusals() {
+        let start = Instant::now();
+        let mut r = EntryRefusals::default();
+        r.decide(SEVEN, HostCpu(3), KickState::None, start, start);
+        r.interrupted(start, start + 2 * STRETCH_GAP);
+        assert_eq!(r.count, 0);
+    }
     #[test]
     fn refusal_after_a_long_run_starts_a_new_stretch() {
         let start = Instant::now();

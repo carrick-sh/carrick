@@ -22,6 +22,8 @@ carrick_wire::mistakes! {
     BytesGoBeforeTheCopy => ["carrick-guest-linux pipe::tests::a_copy_that_faults_loses_nothing" says "bytes that nobody got"];
     /// The program has no memory for its own buffer, and hears a count instead of ending.
     ACountHidesTheEnd => ["carrick-guest-linux pipe::tests::no_memory_for_a_page_of_the_program" says "left: Bytes(4096)"];
+    /// Nobody reads a pipe any more, and a writer has some bytes in it already. It hears their count and no SIGPIPE.
+    ACountHidesABrokenPipe => ["carrick-ladder a_writer_hears_how_much_went_in" says "it holds SIGPIPE back"];
     /// A long write has breathed and stands in line again, and there it hears no signal.
     WhoGoesOnIsDeaf => ["carrick-ladder a_signal_after_a_breath" says "how the parent ended"];
     /// `pipe2` hears that its ends mustn't wait, and forgets it.
@@ -53,18 +55,26 @@ carrick_wire::mistakes! {
     /// Once the last writer has gone, readers don't get what it has written.
     EndBeforeTheBytes => ["carrick-guest-linux pipe::tests::the_end_comes_after_the_bytes" says "before the end",
         "carrick-ladder a_storm_on_one_cpu_and_on_many" says "lines of children: 0",
-        "carrick-ladder fixed_seeds_match_linux" says "fixed seed mismatch" only_on "linux"];
+        "carrick-ladder fixed_seeds_match_linux" says "fixed seed mismatch" only_on "linux",
+        "carrick-guest-linux pipe::many::the_last_writer_goes" says "read 1 has 0 bytes: Done",
+        "carrick-guest-linux pipe::ships::the_last_writer_goes" says "read 1 has 0 bytes: Done"];
     /// The last writer goes, and no reader hears of it.
     HangUpTellsNoReader => ["carrick-guest-linux pipe::tests::the_last_writer_goes_as_the_readers_fall_asleep" says "every CPU is idle",
-        "carrick-guest-linux pipe::tests::the_last_writer_ends_in_a_child" says "every CPU is idle"];
+        "carrick-guest-linux pipe::tests::the_last_writer_ends_in_a_child" says "every CPU is idle",
+        "carrick-guest-linux pipe::many::the_last_writer_goes" says "a thread sleeps for ever",
+        "carrick-guest-linux pipe::ships::the_last_writer_goes" says "a thread sleeps for ever"];
     /// The last reader goes, and no writer hears of it.
-    HangUpTellsNoWriter => ["carrick-guest-linux pipe::tests::the_last_reader_goes_as_the_writers_fall_asleep" says "every CPU is idle"];
+    HangUpTellsNoWriter => ["carrick-guest-linux pipe::tests::the_last_reader_goes_as_the_writers_fall_asleep" says "every CPU is idle",
+        "carrick-guest-linux pipe::many::the_last_reader_goes" says "a thread sleeps for ever",
+        "carrick-guest-linux pipe::ships::the_last_reader_goes" says "a thread sleeps for ever"];
     /// A `poll` asks for nothing, so only the end is news for it. It hears of the first byte.
     APollForTheEndHearsOfBytes => [
         "carrick-guest-linux pipe::tests::what_comes_as_a_poller_falls_asleep" says "for which nobody asks",
         "carrick-ladder polls::a_poll_sleeps_until_something_comes" says "nobody asks for bytes, and the last writer goes"];
     /// Whoever polls has a place in the line. Those behind it wait until it goes, though there is something for them.
-    APollStandsInLine => ["carrick-ladder polls::whoever_polls_holds_nobody_up" says "nobody has come to place 3"];
+    APollStandsInLine => ["carrick-ladder polls::whoever_polls_holds_nobody_up" says "nobody has come to place 3",
+        "carrick-guest-linux pipe::many::a_watcher_beside_a_reader" says "a thread sleeps for ever",
+        "carrick-guest-linux pipe::ships::a_watcher_beside_a_reader" says "a thread sleeps for ever"];
     /// `FIONREAD` counts only what the first page of a pipe has. Whoever makes a buffer as large as that reads too little.
     OnlyTheFirstPageIsReady => [
         "carrick-guest-linux files::tests::ioctl_says_what_linux_said" says "how much there is to read",
@@ -75,4 +85,8 @@ carrick_wire::mistakes! {
     BlockingReadNeverWaits => ["carrick-ladder fixed_seeds_match_linux" says "fixed seed mismatch"] only_on "x86_64";
     /// `poll` hides readable bytes once the last writer has closed (reports only POLLHUP).
     PollHidesBytesAfterHangUp => ["carrick-ladder fixed_seeds_match_linux" says "fixed seed mismatch"] only_on "x86_64";
+    /// A program makes a pipe, and what is in it counts for no container.
+    APipeCountsForNobody => ["carrick-ladder uses::a_pipe_counts_for_its_container" says "two pages are in a pipe"];
+    /// A pipe gets another size, and from then on what is in it counts for nobody.
+    ANewSizeCountsForNobody => ["carrick-ladder uses::a_pipe_counts_for_its_container" says "a larger pipe holds the same"];
 }

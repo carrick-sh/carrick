@@ -467,6 +467,103 @@ fn a_fault_by_an_old_entry_is_counted() {
         stop(host)
     })
 }
+/// Two programs, and the second thread does the same in both. In the first one its CPU refuses a write by an old entry, as an Intel CPU does now
+/// and then by itself (#5482). In the other one that CPU has flushed before. All places of the thread have the same names in both, and none
+/// has the name of another one. So whoever wants to stumble at one of them finds it, whatever the CPU does.
+#[cfg(carrick_planted)]
+#[test]
+fn an_old_entry_moves_no_name() {
+    // Behind what `getrusage` writes, as above.
+    const ITS_NUMBER: u32 = GIVES + 0x100;
+    const BESIDE_IT: u32 = FAR as u32 + PAGE as u32;
+    const ITS_OWN: u32 = BESIDE_IT + PAGE as u32;
+    const NEW: u32 = ITS_OWN + PAGE as u32;
+    // The child is made before it.
+    const ITS_TURN: u32 = 3;
+    let mut all = Family::new();
+    let child = all.here();
+    all.ends();
+    let second = all.here();
+    all.0.push(Step::Load(FAR));
+    all.comes_to(SECOND);
+    // A fault with places of its own comes right before the refusal, and is of the same kind.
+    all.0.push(Step::Store(ITS_OWN.into(), 1));
+    all.0.push(Step::Store(FAR, 3));
+    // It comes to no place in this call. So whatever the refusal came to would stand alone under this one's name.
+    all.is_told(GETTID, 3);
+    all.maps([NEW, PAGE as u32], 3, 0, true);
+    all.0.push(Step::Store(NEW.into(), 1));
+    // The first one still sleeps then. If this ended the program, both would leave at once, and the last one comes to fewer places.
+    all.leaves();
+    let [refuses, has_flushed] = [false, true].map(|flushes| {
+        let begins = all.here();
+        all.maps([FAR as u32, 3 * PAGE as u32], 3, 0, true);
+        all.0.push(Step::Store(FAR, 1));
+        all.0.push(Step::Store(BESIDE_IT.into(), 1));
+        all.forks(child, 2);
+        all.waits(2, 2);
+        all.adds(second, 3, ITS_NUMBER);
+        all.comes_to(FIRST);
+        if flushes {
+            all.allows([FAR as u32, PAGE as u32], 1, true);
+            all.allows([FAR as u32, PAGE as u32], 3, true)
+        }
+        all.0.push(Step::Store(FAR, 2));
+        all.joins(3, ITS_NUMBER);
+        all.ends();
+        begins
+    });
+    alone("threads::an_old_entry_moves_no_name", || {
+        let (mut host, mut slow, mut job) = (linux_then(2), Slow::new(PAGE), 0);
+        // The kernel finds the loader's room for a test as it begins.
+        slow.serve(&mut host, |_, _| ());
+        let test = carrick_wire::stumbling().expect("the loader made room");
+        let mut run = |what, begins: Begin| {
+            let refused = |host: &Host| host.counts()[Count::StaleRefusal as usize];
+            let before = refused(&host);
+            test.begin(what, Spots::Nowhere { seed: 0 });
+            job += 1;
+            for at in [FIRST, SECOND] {
+                host.hold(at)
+            }
+            launch_linux(&mut host, job, [0; 3], &program(&all.0, begins.0));
+            slow.serve(&mut host, |_, _| ());
+            for at in [FIRST, SECOND] {
+                host.let_go(at);
+                slow.serve(&mut host, |_, _| ());
+            }
+            assert_eq!(slow.news.last(), Some(&(job, EXITED)), "how it ended");
+            let places = test.list().expect("they are few");
+            let its: Vec<_> = places.filter(|place| place.who == ITS_TURN).collect();
+            let kinds = test.kinds().expect("they are few");
+            let kinds: Vec<_> = kinds.filter(|its| its.kind.who == ITS_TURN).collect();
+            let has_fault = kinds.iter().any(|its| its.kind.doing == Doing::Fault);
+            assert!(has_fault, "a fault that brings a page has lost its name");
+            let all_there = kinds.iter().all(|kind| its.contains(&kind.any));
+            assert!(all_there, "a kind names a place that nobody has");
+            // They are in no order.
+            let kind = |turns: Turns| format!("{}: {}, {}", turns.kind, turns.all, turns.first);
+            let kinds: BTreeSet<_> = kinds.into_iter().map(kind).collect();
+            (refused(&host) - before, its, kinds)
+        };
+        for (what, words) in [
+            (Stumble::NoMemory, "without memory"),
+            (Stumble::WaitOnce, "with waits"),
+        ] {
+            let (refused, first, kinds) = run(what, refuses);
+            assert_eq!(refused, 1, "its CPU goes by the old entry");
+            let (refused, then, its_kinds) = run(what, has_flushed);
+            assert_eq!(refused, 0, "its CPU has flushed");
+            assert_eq!(first, then, "the names of its places {words}");
+            assert_eq!(kinds, its_kinds, "the kinds of its places {words}");
+            let names: BTreeSet<_> = first.iter().collect();
+            assert_eq!(names.len(), first.len(), "two places have one name");
+            println!("{} places {words}", first.len());
+            assert!(!first.is_empty(), "it has no place at all")
+        }
+        stop(host)
+    })
+}
 /// The first thread works for two seconds and sleeps, and the second one for one. Then that one looks at both clocks, by their numbers.
 #[test]
 fn whose_time_a_threads_clock_shows() {
@@ -1350,6 +1447,8 @@ fn whoever_was_told_holds_it_back() {
             let handler1 = all.here();
             all.0.push(Step::Store(HANDLED, 1));
             all.comes_to(THIRD);
+            // Before this handler ends. After that the first thread lets SIGUSR2 through again, and could take it itself.
+            all.finds_at(HANDLED + 8, 2);
             all.does([RT_SIGRETURN, 0, 0]);
             let handler2 = all.handler_marks(HANDLED + 8, 2);
 
@@ -1445,6 +1544,124 @@ fn whoever_was_told_holds_it_back() {
         }
         stop(one.host)
     })
+}
+/// The same, and it holds the signal back only while it sleeps in `rt_sigsuspend`. The signal comes as the kernel reads that mask. The second
+/// thread takes it, and only then wakes the first one. If nobody told the second one, both would sleep for ever.
+#[test]
+fn whoever_was_told_falls_asleep_without_it() {
+    let bit = |signal: Signal| 1u64 << (signal.get() - 1);
+    let (usr1, usr2) = (Signal::SIGUSR1, Signal::SIGUSR2);
+    let mask = TAKES + 48;
+    let mut all = Family::new();
+    let handler1 = all.handler_marks(HANDLED, 1);
+    let handler2 = all.handler_marks(HANDLED + 8, 2);
+
+    let second = all.here();
+    all.asks([cuts::PAUSE, 0, 0], Errno::EINTR.into());
+    all.does([TGKILL, with_a_third(1, usr2.get().into()), 1]);
+    all.leaves();
+
+    let sender = sends_when_let(&mut all, usr1);
+
+    let begins = all.here();
+    all.0.push(Step::Store(FAR, 0));
+    all.0.push(Step::Store(HANDLED, 0));
+    all.0.push(Step::Store(HANDLED + 8, 0));
+    all.catches(usr1, handler1, 0, 0);
+    all.catches(usr2, handler2, 0, 0);
+    all.adds_on_stack(second, 2, NUMBER, (FAR as u32) + 0x800);
+    all.adds(sender, 3, NUMBER + 8);
+    all.0.push(Step::Store(mask.into(), bit(usr1)));
+    all.asks(
+        [cuts::RT_SIGSUSPEND, mask.into(), SET.into()],
+        Errno::EINTR.into(),
+    );
+    all.finds_at(HANDLED, 1);
+    all.finds_at(HANDLED + 8, 2);
+    all.ends();
+
+    alone("threads::whoever_was_told_falls_asleep_without_it", || {
+        let (mut host, mut slow) = (linux_with(3), Slow::new(PAGE));
+        for at in [FIRST, mask.into()] {
+            host.hold(at);
+        }
+        launch_linux(&mut host, 1, [0; 3], &program(&all.0, begins.0));
+        // The program writes the mask, and then the kernel reads it.
+        slow.serve(&mut host, |_, _| ());
+        host.let_one_pass(mask.into());
+        slow.serve(&mut host, |_, _| ());
+        for at in [FIRST, mask.into()] {
+            host.let_go(at);
+            slow.serve(&mut host, |_, _| ());
+        }
+        assert_eq!(
+            slow.news.last(),
+            Some(&(1, EXITED)),
+            "the other thread took it, and woke the first one"
+        );
+        stop(host)
+    })
+}
+/// The same, and the mask that holds the signal back is the one from before a handler. The handler has let the signal through, and it comes as
+/// `rt_sigreturn` reads the frame. The first thread never lets it through again, so only the second one can take it.
+#[test]
+fn whoever_was_told_ends_its_handler() {
+    let bit = |signal: Signal| 1u64 << (signal.get() - 1);
+    let (usr1, usr2) = (Signal::SIGUSR1, Signal::SIGUSR2);
+    let mut all = Family::new();
+    let handler1 = all.handler_marks(HANDLED, 1);
+    let handler2 = all.here();
+    all.puts(&[bit(usr1)]);
+    all.does(let_through(TAKES));
+    all.does([RT_SIGRETURN, 0, 0]);
+
+    let second_takes = TAKES + 48;
+    let second = all.here();
+    all.0.push(Step::Store(second_takes.into(), bit(usr1)));
+    all.does(let_through(second_takes));
+    all.asks([cuts::PAUSE, 0, 0], Errno::EINTR.into());
+    all.leaves();
+
+    let sender = sends_when_let(&mut all, usr1);
+
+    let begins = all.here();
+    all.0.push(Step::Store(FAR, 0));
+    all.0.push(Step::Store(HANDLED, 0));
+    handlers::install_altstack(&mut all, PRIVATE, handlers::ALT_LEN.into());
+    all.catches(usr1, handler1, 0, 0);
+    all.catches(usr2, handler2, SA_ONSTACK, 0);
+    all.puts(&[bit(usr1)]);
+    all.does(hold_back(TAKES, 0));
+    all.adds_on_stack(second, 2, NUMBER, (FAR as u32) + 0x800);
+    all.adds(sender, 3, NUMBER + 8);
+    all.does([TGKILL, with_a_third(1, usr2.get().into()), 1]);
+    all.comes_to(SECOND);
+    all.finds_at(HANDLED, 1);
+    all.ends();
+
+    alone("threads::whoever_was_told_ends_its_handler", || {
+        let mut one = OneByOne::on(linux_with(3));
+        let places = [FIRST, handlers::FPSTATE_AT, SECOND];
+        let (end, gaps) = one.goes_through(&all, begins, &places);
+        assert_eq!(
+            end, EXITED,
+            "the other thread took it while the first one held it back"
+        );
+        assert_eq!(gaps, Gaps::NONE, "nothing here is unwritten");
+        stop(one.host)
+    })
+}
+/// A thread that holds this signal back, waits at `FIRST`, and sends it to the process.
+fn sends_when_let(all: &mut Family, signal: Signal) -> Begin {
+    let takes = TAKES + 32;
+    let begins = all.here();
+    all.0
+        .push(Step::Store(takes.into(), 1u64 << (signal.get() - 1)));
+    all.does(hold_back(takes, 0));
+    all.comes_to(FIRST);
+    all.does([KILL, 1, signal.get().into()]);
+    all.leaves();
+    begins
 }
 /// A thread-directed signal (`tgkill`) goes only to its target thread's `for_thread`, never to a sibling.
 #[test]

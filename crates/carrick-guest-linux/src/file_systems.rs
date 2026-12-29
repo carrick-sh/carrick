@@ -32,9 +32,18 @@ pub(crate) fn statfs<S: Sys>(
     } else {
         Last::Follow
     };
-    let there = find(cx, me, RelativeTo::WorkingFolder, &path, last)?.there()?;
-    let its = of_a_tree(cx, me, &there.place)?;
+    let its = statfs_at_path(cx, me, &path, last)?;
     Ok(args.to.read().put(cx, its.into())?)
+}
+#[inline(never)]
+fn statfs_at_path<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    path: &crate::paths::Path<S>,
+    last: Last,
+) -> Result<FileSystem, Early> {
+    let there = find(cx, me, RelativeTo::WorkingFolder, path, last)?.there()?;
+    of_a_tree(cx, me, &there.place)
 }
 /// fstatfs(2). It also takes a descriptor that is only a place in the tree.
 pub(crate) fn fstatfs<S: Sys>(
@@ -63,6 +72,9 @@ fn of_a_tree<S: Sys>(
     me: &LinuxThread<S>,
     node: &NodePlace<S>,
 ) -> Result<FileSystem, Early> {
+    if node.tree::<crate::proc::Proc<S>>().is_some() {
+        return Ok(crate::proc::Proc::<S>::file_system());
+    }
     let tree = node.whole_tree(cx, me);
     let tree = tree.map_err(|why| why.into_early(Errno::EIO))?;
     Ok(FileSystem {

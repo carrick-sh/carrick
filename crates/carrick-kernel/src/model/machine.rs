@@ -383,8 +383,12 @@ pub fn join_the_last<const SHIPS: bool>() {
 }
 /// The scenario has come so far.
 pub fn reach<const SHIPS: bool>(step: u32) {
-    let home = home::<Loom<SHIPS>>();
-    home.step.store(step, Release);
+    has_come_to::<Loom<SHIPS>>(step)
+}
+/// The same, for a personality. Whoever is late with an earlier step changes nothing.
+pub fn has_come_to<S: Sys>(step: u32) {
+    let home = home::<S>();
+    home.step.fetch_max(step, Release);
     let others: Vec<_> = (home.others.borrow().iter())
         .map(|other| other.thread().clone())
         .collect();
@@ -565,6 +569,7 @@ fn hurry<const SHIPS: bool>(_: &Seat, _: &mut At<'_, MembersL>) {}
 impl<const SHIPS: bool> Sys for Loom<SHIPS> {
     type A = Cpu;
     const TOLD_AT_ONCE: usize = 1;
+    const LOOKS_AT_ONCE: u32 = 1;
     fn memory() -> &'static Memory<Self> {
         &home().memory
     }
@@ -751,6 +756,9 @@ unsafe impl Arch for Cpu {
     }
     fn flush((): &(), _: VaRange) -> Nobody {
         Nobody
+    }
+    fn store_halves(_: &[core::sync::atomic::AtomicU32; 2], _: u64) {
+        unreachable!("no page with the time is mapped here")
     }
     fn publish_code(_: Frame) {
         unreachable!("{NOT_HERE}")

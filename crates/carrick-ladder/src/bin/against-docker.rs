@@ -2,13 +2,14 @@
 //! turns, ten times each. A slice closes only when this ends with 0 for all of them, on KVM and on a Mac: DESIGN.md, D7.
 //!
 //! ```sh
-//! cargo run --locked --release -p carrick-ladder --bin against-docker            # all of them
+//! cargo run --locked --release -p carrick-ladder --bin against-docker            # all 2-CPU rows (at most 2× Docker)
+//! cargo run --locked --release -p carrick-ladder --bin against-docker --cpus=8   # all 8-CPU rows of slice 5 (at most 4× Docker)
 //! cargo run --locked --release -p carrick-ladder --bin against-docker calls      # only these
 //! cargo run --locked --release -p carrick-ladder --bin against-docker forks=90000   # with so many rounds
 //! cargo run --locked --release -p carrick-ladder --bin against-docker --cpus=4 touches-1 touches-4    # what a new page costs
 //! ```
 //!
-//! Each side has two CPUs, unless whoever names the programs also says `--cpus=4`, or another number.
+//! Each side has two CPUs, unless whoever names the programs also says `--cpus=4`, or asks for slice 5's 8-CPU rows with `--cpus=8`.
 //!
 //! **`touches-1` to `touches-8` and `pairs-1`, `pairs-4`** aren't judged, and run only for whoever names them: `programs::MEASURED`.
 //! They say how long one new page or one wake in a pair took on each side. `docs/design/SLICE4.md`, section 4, says what is good enough.
@@ -41,23 +42,19 @@ use carrick_ladder::{
     cpus::{self, Counted, Known, SideCpus},
     images::Official,
     native::{Linux, RecordStatus},
-    programs::{
-        self, Finds, MEASURED, Rounds, Runs, Spec, Starts, TIMED, TIMES, TargetArch, Timed,
-    },
+    programs::{self, Finds, Rounds, Runs, Spec, Starts, TIMES, TargetArch, Timed},
     run::{launch, launch_timed, status},
     times::{
-        Alone, Answer, Asked, Calls, InDocker, MEMORY, Measured, OnCarrick, Right, Run, Setting,
-        TURNS, by_turns, commit_of, has_small_pages, judge,
+        self, Alone, Answer, Asked, Calls, InDocker, MEMORY, Measured, OnCarrick, Right, Run,
+        Setting, TURNS, by_turns, commit_of, cpu_time, has_small_pages, judge_for, timed,
     },
 };
 use carrick_wire::Count;
 use std::{
     env,
-    num::{NonZeroU32, NonZeroUsize},
+    num::NonZeroUsize,
     path::Path,
     process::{Command, ExitCode, Stdio as Pipe, exit},
-    sync::mpsc::{RecvTimeoutError, channel},
-    thread,
     time::{Duration, Instant},
 };
 
@@ -99,11 +96,11 @@ fn times_them() -> Result<Answer, String> {
         }
         [..] => return Err(format!("{cpus:?}: how many does a side have?")),
     };
-    if cpus != CPUS && matches!(asked, Asked::All) {
+    let Some(programs) = asked.programs_with(cpus) else {
         return Err(format!(
-            "a slice closes with {CPUS} CPUs on each side. Name the programs that should have {cpus}"
+            "a slice closes with {CPUS} or 8 CPUs on each side. Name the programs that should have {cpus}"
         ));
-    }
+    };
     let _alone = Alone::new(Path::new(Alone::PLACE)).map_err(|why| why.to_string())?;
     let others = docker(&["ps", "--quiet"]);
     if !others.is_empty() {
@@ -166,7 +163,7 @@ Where that has `seccomp`, and not `unconfined`, Linux looks at each of their cal
     let halted = first.shutdown(Duration::ZERO);
     halted.map_err(|why| format!("carrick's first machine doesn't halt: {why}"))?;
 
-    let images = Images::new(side.clone(), &asked.programs());
+    let images = Images::new(side.clone(), &programs);
     let setting = images.setting();
     println!(
         "Docker's Linux gives huge pages: {setting:?}. Each turn says how many it handed out meanwhile, to anybody. If another program
@@ -182,7 +179,7 @@ got some of them, the timed one had fewer, and nobody can tell."
         )
     };
     let mut answers = Vec::new();
-    for timed in asked.programs() {
+    for timed in programs {
         if let Some(why) = has_small_pages(&timed, setting)
             && looks.is_empty()
         {
@@ -196,7 +193,7 @@ got some of them, the timed one had fewer, and nobody can tell."
             println!("{measured}");
             continue;
         }
-        let judged = judge(&turns, timed.rounds).beside_huge_pages(&timed, &turns);
+        let judged = judge_for(&timed, &turns).beside_huge_pages(&timed, &turns);
         println!("{judged}");
         answers.push(judged.answer);
         if let Some(touch) = timed.first_touch() {
@@ -220,29 +217,6 @@ got some of them, the timed one had fewer, and nobody can tell."
     Ok(Answer::of_all(&answers))
 }
 
-/// `forks`, or `forks=90000`.
-fn timed(word: &str) -> Result<Timed, String> {
-    let (name, rounds) = match word.split_once('=') {
-        Some((name, rounds)) => (name, Some(rounds)),
-        None => (word, None),
-    };
-    let all = || TIMED.iter().chain(MEASURED);
-    let Some(&timed) = all().find(|timed| timed.name == name) else {
-        let all: Vec<_> = all().map(|timed| timed.name).collect();
-        return Err(format!("{name} isn't one of the timed programs: {all:?}"));
-    };
-    let Some(rounds) = rounds else {
-        return Ok(timed);
-    };
-    if timed.rounds.is_none() {
-        return Err(format!("{name} always does the same, and takes no number"));
-    }
-    let rounds: NonZeroU32 = rounds.parse().map_err(|why| format!("{word}: {why}"))?;
-    Ok(Timed {
-        rounds: Some(Rounds(rounds.get())),
-        ..timed
-    })
-}
 /// For both sides. On Linux this thread is tied to them, and with it all that it starts from here on, carrick's machines too.
 fn side_cpus(count: NonZeroUsize) -> Result<SideCpus, String> {
     if cfg!(target_os = "macos") {
@@ -398,18 +372,6 @@ fn counted() -> Vec<Counted> {
     let text = std::fs::read_to_string("/proc/stat").expect("Linux says what it has counted");
     cpus::counted(&text).unwrap_or_else(|| panic!("Linux has counted {text:?}"))
 }
-/// How long this process has had a CPU, with all its threads and the machine's CPUs.
-fn cpu_time() -> Duration {
-    let mut time = libc::timespec {
-        tv_sec: 0,
-        tv_nsec: 0,
-    };
-    // SAFETY: it writes one `timespec`, and that's ours.
-    let done = unsafe { libc::clock_gettime(libc::CLOCK_PROCESS_CPUTIME_ID, &mut time) };
-    assert_eq!(done, 0, "{}", std::io::Error::last_os_error());
-    Duration::new(time.tv_sec as u64, time.tv_nsec as u32)
-}
-
 /// What Docker runs: our timed programs and `times`, and those of others with `times` beside them. All of it goes when this does.
 struct Images {
     ours: Linux,
@@ -505,18 +467,11 @@ fn docker(args: &[&str]) -> String {
 /// Does this step. If it hangs, everything ends here, and says whose fault that is. What hangs in Docker stays there, for
 /// somebody to look at.
 fn within<T>(who: &str, step: impl FnOnce() -> T) -> T {
-    let (done, over) = channel::<()>();
-    thread::scope(|all| {
-        all.spawn(move || {
-            if over.recv_timeout(LIMIT) == Err(RecvTimeoutError::Timeout) {
-                eprintln!("{who} hasn't come back after {LIMIT:?}");
-                exit(Answer::NoMeasure.code().into())
-            }
-        });
-        let did = step();
-        drop(done);
-        did
-    })
+    let late = || {
+        eprintln!("{who} hasn't come back after {LIMIT:?}");
+        exit(Answer::NoMeasure.code().into())
+    };
+    times::within(LIMIT, late, step)
 }
 /// What it writes. What it complains about goes where our own complaints go.
 fn said(command: &mut Command) -> String {

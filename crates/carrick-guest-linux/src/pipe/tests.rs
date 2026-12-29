@@ -9,6 +9,7 @@ use crate::{
     Arg,
     descriptors::{Copying, Files, Numbers, OpenFile, What},
 };
+use carrick_arch::PAGE;
 use carrick_ladder::{
     alone::alone,
     barrier::Barrier,
@@ -16,8 +17,8 @@ use carrick_ladder::{
     one_each::{self, own_errands},
 };
 use carrick_linux_abi::{Access, CloseOnExec, Fd, Limit};
-use carrick_mem::{Space, UserRange};
-use carrick_wire::Count;
+use carrick_mem::{Pool, Space};
+use carrick_wire::{Count, Racy};
 use std::{
     sync::{LazyLock, Mutex as HostMutex},
     thread::yield_now,
@@ -104,7 +105,7 @@ impl Program<'_, '_> {
         let mut from = Transfer::new(self.space, range);
         let mut done = 0;
         loop {
-            let nobody = |_: &mut At<'_, _>| Errno::EPIPE;
+            let nobody = |_: &mut At<'_, _>| ();
             let sent = end.write(self.at, self.me, &mut from, &mut done, |_| until, nobody);
             if let Some(sent) = sent.transpose() {
                 return said(sent);
@@ -151,14 +152,12 @@ impl Program<'_, '_> {
     /// Nothing is in it, nobody has its turn, and both sides see that.
     fn is_whole(&mut self, [reading, writing]: &[File; 2]) {
         assert_eq!(self.drain_pipe(reading), [], "the pipe should be empty");
-        let What::Writing(Writing(pipe)) = writing.what() else {
-            panic!("not a writing end")
-        };
-        let pages = |ring: &mut Ring<Fake>, _: &mut At<'_, SizeL>| {
-            (ring.len, ring.slots.iter().flatten().count())
-        };
-        let pages = pipe.turn.with(self.at, self.me, Until::default(), pages);
-        assert_eq!(pages.unwrap(), (0, 0), "pages in an empty pipe");
+        let pages = pipe_of(writing)
+            .ok()
+            .expect("a pipe")
+            .pages(self.at, self.me);
+        let none = (Pages(0), Pages(0));
+        assert_eq!(pages.unwrap(), none, "pages in an empty pipe");
         assert_eq!(self.looks(reading), PollEvents::NONE);
         assert_eq!(self.looks(writing), writable());
     }
@@ -177,8 +176,12 @@ impl Program<'_, '_> {
         file.found(self.at)
     }
     fn pipe(&mut self) -> [File; 2] {
+        let tally = Tally::new(self.at).unwrap();
+        self.pipe_for(&tally)
+    }
+    fn pipe_for(&mut self, tally: &Ref<Tally<Fake>>) -> [File; 2] {
         static PIPES: LazyLock<Pipes<Fake>> = LazyLock::new(Pipes::default);
-        let (reading, writing) = PIPES.open(self.at).unwrap();
+        let (reading, writing) = PIPES.open(self.at, tally).unwrap();
         let mut file = |what, access| Ref::new(self.at, files(), OpenFile::new(what, access));
         [
             file(What::Reading(reading), Access::Read).unwrap(),
@@ -281,6 +284,34 @@ fn writable() -> PollEvents {
 }
 fn readable() -> PollEvents {
     PollEvent::IN.with(PollEvent::RDNORM)
+}
+
+/// Its container counts the pages that are in it. A new size moves them, and the end of the pipe takes them all.
+#[test]
+fn its_pages_count_for_its_container() {
+    alone("pipe::tests::its_pages_count_for_its_container", || {
+        on(1, |program| {
+            let tally = Tally::new(program.at).unwrap();
+            let [reading, writing] = program.pipe_for(&tally);
+            assert_eq!(tally.held(), Pages(0), "an empty pipe");
+            let bytes = vec![b'a'; 3 * PAGE];
+            assert_eq!(
+                program.write(&writing, &bytes, NEVER_WAITS),
+                Bytes(3 * PAGE)
+            );
+            assert_eq!(tally.held(), Pages(3), "three full pages");
+            assert_eq!(program.read(&reading, PAGE, WAITS).unwrap().len(), PAGE);
+            assert_eq!(tally.held(), Pages(2), "somebody has read one");
+
+            let pipe = pipe_of(&reading).ok().expect("a pipe");
+            let gets = pipe.set_room(program.at, program.me, Pages(4));
+            gets.unwrap();
+            assert_eq!(tally.held(), Pages(2), "it has another size");
+            drop((reading, writing));
+            program.drain();
+            assert_eq!(tally.held(), Pages(0), "the pipe has gone");
+        })
+    })
 }
 
 /// As in the record `pages`.

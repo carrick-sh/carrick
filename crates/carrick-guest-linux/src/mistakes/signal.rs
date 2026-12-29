@@ -127,6 +127,18 @@ carrick_wire::mistakes! {
     /// Each change of a mask takes the kernel's lock twice, the second time to pass on nothing.
     AnEmptySetTakesTheLock => ["carrick-ladder holds::a_changed_mask_takes_one_hold"
         says "how often two new masks take the kernel's lock"];
+    /// A thread was told of a signal, and falls asleep in `rt_sigsuspend` with a mask that holds it back. No other thread hears of it.
+    AShortMaskIsNobodysNews => ["carrick-ladder threads::whoever_was_told_falls_asleep_without_it"
+        says "the other thread took it, and woke the first one"];
+    /// The same, and the mask is that of a handler that begins.
+    AHandlersMaskIsNobodysNews => ["carrick-ladder threads::whoever_was_told_holds_it_back"
+        says "all paths passed the signal on (sa_mask)"];
+    /// The same, and the mask comes back as a handler ends.
+    TheWayBackIsNobodysNews => ["carrick-ladder threads::whoever_was_told_ends_its_handler"
+        says "the other thread took it while the first one held it back"];
+    /// The same, but the thread waits for a folder's turn, and only a signal that ends its program is let through there.
+    AFirmSleepIsNobodysNews => ["carrick-guest-linux folders::tests::two_wait_for_a_folder_and_one_sleeps"
+        says "the one that sleeps never heard of the signal"];
     /// A thread that leaves may be told of a signal until it has gone. Its sibling has joined it and holds that signal back, and the process dies.
     WhoeverLeavesStillTakesSignals => [
         "carrick-ladder threads::a_signal_beside_a_thread_that_goes" says "another thread than the leaving one took the signal",
@@ -183,6 +195,10 @@ carrick_wire::mistakes! {
     ClearIsFreeInBudget => [
         "carrick-guest-linux signal::state::tests::sigcont_stays_within_hold_budget" says "SIGCONT hold exceeded budget",
         "carrick-guest-linux family::tests::kill_past_others_stays_within_hold_budget" says "kill hold exceeded budget"];
+    /// A hold looks at fewer threads than it has time for. Nothing goes wrong, and a signal to many threads takes the lock more often.
+    AHoldLooksAtFewer => [
+        "carrick-guest-linux signal::state::tests::portioned_delivery_keeps_holds_short" says "200 threads, and 64 looks in a hold",
+        "carrick-guest-linux signal::state::tests::the_last_of_a_thousand_threads_is_found" says "1,000 threads, and 64 looks in a hold"];
     /// A process has very many threads, and SIGCONT clears their stop signals again and again. `kill` never comes back.
     AClearingBeginsAgain => [
         "carrick-guest-linux signal::state::tests::each_walk_comes_to_its_end" says "a walk gets on with each step",
@@ -273,6 +289,12 @@ carrick_wire::mistakes! {
         "carrick-ladder cuts::a_child_ends_and_its_parent_wakes" says "how the parent ended"];
     /// There is no memory for a handler's frame. The signal is lost, and the program goes on as if nobody had sent one.
     NobodyHearsOfALostFrame => ["carrick-ladder handlers::a_frame_runs_out_of_memory_anywhere" says "child OOM on frame ended with SIGSEGV"];
+    /// A thread is killed while it waits for a frame's memory, and that ends its process as if there were none. A sibling's `execve` may have
+    /// killed it, and then the new program ends.
+    AKilledFrameEndsTheProcess => ["carrick-ladder in_line::an_exec_ends_a_sibling_whose_handler_wants_memory"
+            says "the killed have left the line, and everybody else goes on",
+        "carrick-ladder in_line::an_exec_ends_a_sibling_whose_way_back_wants_memory"
+            says "the killed have left the line, and everybody else goes on"];
     /// The buffer for a signal's frame is one piece of more than a page, as arm64's frame needs it. So a program's first handler ends it
     /// where no two free frames are side by side.
     AFrameLiesInOnePiece => [

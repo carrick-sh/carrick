@@ -7,12 +7,12 @@
     reason = "values are moved into raw memory and out of it, and never made of bytes"
 )]
 use crate::{
-    NoMemory, Pooled, Ref, Sys,
-    frames::NotAtOnce,
+    AccessError, NoMemory, Pooled, Ref, Space, Sys, TakeError, Transfer, UserRange,
+    frames::{LONGEST_RUN, NotAtOnce},
     heap::{Piece, Room, Size},
 };
 use carrick_arch::PAGE;
-use carrick_sync::{At, Drain, MayAllocate, MaySleep, MayWaitForever};
+use carrick_sync::{At, Current, Drain, Hears, Killed, MayAllocate, MaySleep, MayWaitForever};
 use carrick_wire::{Count, InARow, Racy, check, must, stop, wrong};
 use core::{
     alloc::Layout,
@@ -23,6 +23,9 @@ use core::{
     ptr::NonNull,
     slice,
 };
+pub use rows::{Lone, Loose, Rows};
+
+mod rows;
 
 /// A growable array, up to 2 MiB. Past a page it needs frames that lie side by side.
 pub struct Array<T, S: Sys> {
@@ -56,13 +59,24 @@ impl<T, S: Sys> Array<T, S> {
         &mut self,
         at: &mut At<'_, H>,
         n: usize,
-    ) -> Result<(), NoMemory> {
+    ) -> Result<(), TakeError> {
+        self.reserve_as(at, n, Hears::EachKill)
+    }
+    /// The same for somebody who may be killed already, and stays for this.
+    ///
+    /// Bare: a count of values.
+    pub(crate) fn reserve_as<H: MayAllocate>(
+        &mut self,
+        at: &mut At<'_, H>,
+        n: usize,
+        hears: Hears,
+    ) -> Result<(), TakeError> {
         let all = self.len.checked_add(n).ok_or(NoMemory)?;
         if all <= self.room {
             return Ok(());
         }
         let what = Layout::array::<T>(all).map_err(|_| NoMemory)?;
-        let memory = Room::new(at, what)?;
+        let memory = Room::new_as(at, what, hears)?;
         let first = memory.at().cast::<T>();
         // SAFETY: the new memory has room for them, and is nobody else's. The old is only given back.
         unsafe { first.copy_from_nonoverlapping(self.first, self.len) };
@@ -147,10 +161,10 @@ impl<T, S: Sys> Own<T, S> {
         Some(size) => size,
         None => stop(TOO_BIG),
     };
-    fn room<H: MayAllocate>(at: &mut At<'_, H>) -> Result<Piece<S>, NoMemory> {
+    fn room<H: MayAllocate>(at: &mut At<'_, H>, hears: Hears) -> Result<Piece<S>, TakeError> {
         const { check(Self::SIZE.bytes() <= PAGE, TOO_BIG) };
         let memory = S::memory();
-        memory.heap.take(at, &memory.frames, Self::SIZE)
+        memory.heap.take(at, &memory.frames, Self::SIZE, hears)
     }
     fn room_at_once<H: MaySleep>(at: &mut At<'_, H>) -> Result<Piece<S>, NotAtOnce> {
         let memory = S::memory();
@@ -159,7 +173,7 @@ impl<T, S: Sys> Own<T, S> {
     fn room_after<H: MayAllocate>(
         at: &mut At<'_, H>,
         why: NotAtOnce,
-    ) -> Result<Piece<S>, NoMemory> {
+    ) -> Result<Piece<S>, TakeError> {
         let memory = S::memory();
         memory.heap.take_after(at, &memory.frames, Self::SIZE, why)
     }
@@ -360,8 +374,15 @@ pub struct Vacant<K: Ord, V, S: Sys, A: About<K, V> = ()> {
     entry: PhantomData<Later<K, V, A>>,
 }
 impl<K: Ord, V, S: Sys, A: About<K, V>> Vacant<K, V, S, A> {
-    pub fn new<H: MayAllocate>(at: &mut At<'_, H>) -> Result<Self, NoMemory> {
-        Owned::<K, V, S, A>::room(at).map(Vacant::of)
+    pub fn new<H: MayAllocate>(at: &mut At<'_, H>) -> Result<Self, TakeError> {
+        Self::new_as(at, Hears::EachKill)
+    }
+    /// The same for somebody who may be killed already, and stays for this.
+    pub(crate) fn new_as<H: MayAllocate>(
+        at: &mut At<'_, H>,
+        hears: Hears,
+    ) -> Result<Self, TakeError> {
+        Owned::<K, V, S, A>::room(at, hears).map(Vacant::of)
     }
     /// If there is memory for it right now. For whoever has a space's list.
     pub(crate) fn at_once<H: MaySleep>(at: &mut At<'_, H>) -> Result<Self, NotAtOnce> {
@@ -371,7 +392,7 @@ impl<K: Ord, V, S: Sys, A: About<K, V>> Vacant<K, V, S, A> {
     pub(crate) fn after<H: MayAllocate>(
         at: &mut At<'_, H>,
         why: NotAtOnce,
-    ) -> Result<Self, NoMemory> {
+    ) -> Result<Self, TakeError> {
         Owned::<K, V, S, A>::room_after(at, why).map(Vacant::of)
     }
     fn of(memory: Piece<S>) -> Self {
@@ -660,8 +681,10 @@ impl<S: Sys> Pooled for Bytes<S> {
     fn last(&mut self, _: &mut At<'_, Drain>) {}
 }
 impl<S: Sys> Bytes<S> {
+    /// The longest there can be: they lie in one run of frames.
+    pub const MOST: usize = LONGEST_RUN.0 * PAGE;
     /// Bare: bytes that mean something only to whoever wants them kept.
-    pub fn new<H: MayAllocate>(at: &mut At<'_, H>, from: &[u8]) -> Result<Bytes<S>, NoMemory> {
+    pub fn new<H: MayAllocate>(at: &mut At<'_, H>, from: &[u8]) -> Result<Bytes<S>, TakeError> {
         let mut bytes = Array::new();
         bytes.reserve(at, from.len())?;
         // SAFETY: there is room for them, and it's new.
@@ -674,7 +697,10 @@ impl<S: Sys> Bytes<S> {
         Ok(Bytes { bytes })
     }
     /// A copy of what somebody else may be changing.
-    pub fn copy<H: MayAllocate>(at: &mut At<'_, H>, from: &Racy<'_>) -> Result<Bytes<S>, NoMemory> {
+    pub fn copy<H: MayAllocate>(
+        at: &mut At<'_, H>,
+        from: &Racy<'_>,
+    ) -> Result<Bytes<S>, TakeError> {
         let mut bytes = Array::new();
         bytes.reserve(at, from.len())?;
         // SAFETY: there is room for them, and nobody has a reference to it.
@@ -683,8 +709,14 @@ impl<S: Sys> Bytes<S> {
         Ok(Bytes { bytes })
     }
     /// For more than one owner. They never change, so nobody needs a copy.
-    pub fn share<H: MayWaitForever>(self, at: &mut At<'_, H>) -> Result<Ref<Bytes<S>>, NoMemory> {
+    pub fn share<H: MayWaitForever>(self, at: &mut At<'_, H>) -> Result<Ref<Bytes<S>>, TakeError> {
         Ref::new(at, &S::memory().bytes, self)
+    }
+    /// Adopts an existing byte array without copying.
+    ///
+    /// Bare: bytes that mean something only to whoever wants them kept.
+    pub fn from_array(bytes: Array<u8, S>) -> Bytes<S> {
+        Bytes { bytes }
     }
 }
 impl<S: Sys> Deref for Bytes<S> {
@@ -692,5 +724,97 @@ impl<S: Sys> Deref for Bytes<S> {
     type Target = [u8];
     fn deref(&self) -> &[u8] {
         &self.bytes
+    }
+}
+/// Why there is no long copy of a program's memory. Whoever wants one says what happens in each case: the first two are about the copy
+/// alone, and the program can go on. What [`AccessError::NoMemory`] says is about the program's own page, and mostly ends it.
+#[derive(Debug)]
+pub enum NotTaken {
+    /// [`Bytes`] never hold so many. Nobody has taken any memory for it, or looked at the program's.
+    TooLong,
+    /// There is no memory for the copy just now, or none in one piece. Nobody has looked at the program's. Whoever is killed as it waits for
+    /// some hears that instead, in [`Access`](NotTaken::Access).
+    NoRoom,
+    Access(AccessError),
+}
+impl From<AccessError> for NotTaken {
+    fn from(why: AccessError) -> Self {
+        NotTaken::Access(why)
+    }
+}
+impl From<Killed> for NotTaken {
+    fn from(why: Killed) -> Self {
+        NotTaken::Access(AccessError::Killed(why))
+    }
+}
+/// Room for [`Bytes`] that come from a program in portions. It is there before the first of them, and goes back if they don't all
+/// come. Nobody can read any of them before they are all there: this has no way to, and only [`filled`](Unfilled::filled) gives the
+/// `Bytes`.
+///
+/// Past a page the room is one run of neighbouring frames, as many as the next power of two: 256 for 1 MiB. So a long copy may be
+/// refused although as much memory is free in smaller pieces. That is accepted as long as what programs send is far below 1 MiB.
+/// Whoever needs more has to keep it in pages that lie anywhere, and that is another type than `Bytes`.
+pub struct Unfilled<S: Sys> {
+    /// Bare: what has come so far. It means something only to whoever wants it.
+    bytes: Array<u8, S>,
+    /// Bare: a count of bytes, all that there will be.
+    want: usize,
+}
+impl<S: Sys> Unfilled<S> {
+    /// Refuses more than [`Bytes`] can hold before it takes anything.
+    ///
+    /// Bare: a count of bytes.
+    pub fn new<H: MayAllocate>(at: &mut At<'_, H>, want: usize) -> Result<Self, NotTaken> {
+        if want > Bytes::<S>::MOST {
+            return Err(NotTaken::TooLong);
+        }
+        let mut bytes = Array::new();
+        let room = bytes.reserve(at, want);
+        room.map_err(|why| match why {
+            TakeError::NoMemory if wrong!(NoRoomIsNoPage) => {
+                NotTaken::Access(AccessError::NoMemory)
+            }
+            TakeError::NoMemory => NotTaken::NoRoom,
+            TakeError::Killed(_) if wrong!(AKillIsNoRoom) => NotTaken::NoRoom,
+            TakeError::Killed(why) => why.into(),
+        })?;
+        Ok(Unfilled { bytes, want })
+    }
+    /// The next bytes, copied once. [`AccessError::Fault`] counts all that came before the page too, also in earlier portions.
+    pub fn take<H: MayWaitForever>(
+        &mut self,
+        at: &mut At<'_, H>,
+        me: &Current<'_, S>,
+        from: &Space<S>,
+        portion: UserRange,
+    ) -> Result<(), AccessError> {
+        let before = self.bytes.len;
+        let all = before.checked_add(portion.len());
+        let all = must(
+            all.filter(|all| *all <= self.want),
+            "more bytes than there is room for",
+        );
+        // SAFETY: there is room for so many behind the others, and nobody has a reference to it.
+        let to = unsafe { Racy::new(self.bytes.first.add(before), portion.len()) };
+        if wrong!(APortionCountsTooEarly) {
+            self.bytes.len = all
+        }
+        let done = Transfer::new(from, portion).get(at, me, &to);
+        done.map_err(|why| {
+            if let AccessError::Fault { done } = why
+                && !wrong!(OnlyTheLastPortionCounts)
+            {
+                let done = before.saturating_add(done);
+                return AccessError::Fault { done };
+            }
+            why
+        })?;
+        self.bytes.len = all;
+        Ok(())
+    }
+    /// `None` if they aren't all there yet.
+    pub fn filled(self) -> Option<Bytes<S>> {
+        let filled = self.bytes.len == self.want || wrong!(AnUnfilledOneIsGivenOut);
+        filled.then_some(Bytes { bytes: self.bytes })
     }
 }
