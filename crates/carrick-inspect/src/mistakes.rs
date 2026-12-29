@@ -53,6 +53,13 @@ carrick_wire::mistakes! {
     /// A caller's frame may lie below that of the function that it called.
     AStackMayGoBack => ["carrick-inspect unwind::tests::a_stack_that_ends_too_early_is_cut"
         says "a stack that goes back"];
+    /// A 0 where a function would return to is always the beginning of the stack. So one that was overwritten with zeros looks whole.
+    AnyZeroIsTheBeginning => ["carrick-inspect unwind::tests::a_zero_is_the_beginning_only_at_the_very_end"
+        says "there is more behind it"];
+    /// A caller's frame may begin in the middle of a word.
+    AStackMayStandAnywhere => ["carrick-inspect unwind::tests::a_stack_pointer_is_aligned" says "half a word"];
+    /// A jump through a register counts as a call, or a push.
+    AnyFfIsACall => ["carrick-inspect unwind::tests::only_a_call_is_a_call" says "which of them are calls"];
     /// On arm64 each register is taken for one that a function gives back. So a caller's is a number that somebody else left there.
     EveryRegisterComesBack => ["carrick-inspect unwind::tests::arm64_has_its_own_calls_and_registers"
         says "what a function gives back"];

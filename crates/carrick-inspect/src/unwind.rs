@@ -90,6 +90,11 @@ impl StackCopy {
         let skip = at.checked_sub(self.from)?;
         Cursor::starting(&self.bytes, index(skip))?.take()
     }
+    /// Where it ends. Behind each stack of a kernel's a page isn't there, also behind those that its CPUs begin on. So whoever reads one from any
+    /// place in it comes to its very end.
+    fn end(&self) -> Option<u64> {
+        self.from.checked_add(self.bytes.len() as u64)
+    }
     /// How long it is, and how much room it takes.
     #[cfg(test)]
     pub(crate) fn size(&self) -> (usize, usize) {
@@ -109,7 +114,7 @@ type Slice<'a> = EndianSlice<'a, LittleEndian>;
 type Next = Result<Option<(Call, Registers)>, Cut>;
 
 impl Unwind {
-    /// Reads the tables of a kernel's file. A shipped one has them for its assembly only: `kernel-with-names` of carrick-ladder builds the same kernel with
+    /// Reads the tables of a kernel's file. A shipped one has none, and is refused: `kernel-with-names` of carrick-ladder builds the same kernel with
     /// all of them.
     pub fn of(image: &KernelImage<'_>) -> Result<Unwind, BadImage> {
         const SECTION: &str = ".eh_frame";
@@ -291,10 +296,19 @@ impl Unwind {
             return Ok(None);
         }
         let next = before(returns_to)?.ok_or(Cut::TableTooHard)?;
-        // Nobody in the kernel has called it if there is nothing, or if it was a program that trapped.
-        let from_a_program = from_a_trap && next < KERNELS_HALF;
-        if next == 0 || from_a_program {
+        // Nobody in the kernel has called it if it was a program that trapped.
+        if from_a_trap && next < KERNELS_HALF {
             return Ok(None);
+        }
+        // Whoever makes a stack puts a 0 there for the first function, whose frame ends where the stack does. Anywhere else somebody has written
+        // over the stack.
+        if next == 0 {
+            let is_the_first = Some(frame) == stack.end() || wrong!(AnyZeroIsTheBeginning);
+            return if is_the_first {
+                Ok(None)
+            } else {
+                Err(Cut::NoCallThere)
+            };
         }
         let mut its = Registers::at(KernelVa(next));
         let stack_pointer = Register(self.stack_pointer().0);
@@ -318,7 +332,7 @@ impl Unwind {
         let grows = was.is_none_or(|was| sp > was || (sp == was && stands));
         if (!grows && !wrong!(AStackMayGoBack))
             || !stack.may_begin_at(sp)
-            || !sp.is_multiple_of(WORD)
+            || !(sp.is_multiple_of(WORD) || wrong!(AStackMayStandAnywhere))
         {
             return Err(Cut::OutsideTheStack);
         }
@@ -394,7 +408,7 @@ fn calls_through(call: &[u8]) -> bool {
         2 => 4,
         _ => 0,
     };
-    does == 2 && rest.len() == far.saturating_add(scale.is_some().into())
+    (does == 2 || wrong!(AnyFfIsACall)) && rest.len() == far.saturating_add(scale.is_some().into())
 }
 
 #[cfg(test)]
@@ -516,6 +530,43 @@ mod tests {
         // Each trap came out of another one.
         let deep = follow(TRAP, 0, &[TRAP; 2 * MOST_CALLS]);
         assert_eq!(deep, cut(MOST_CALLS, Cut::TooDeep), "it goes on and on");
+    }
+    /// Only the first function's frame ends where the stack does, and only there a 0 says that nobody has called it. A stack that somebody has
+    /// written zeros over isn't whole.
+    #[test]
+    fn a_zero_is_the_beginning_only_at_the_very_end() {
+        let follow = |words: &[u64]| {
+            let bytes = words.iter().flat_map(bytes_of).copied().collect();
+            let copy = StackCopy { from: STACK, bytes };
+            let found = unwind().follow(&registers(BEHIND_THE_POP, STACK + 8), &copy);
+            (found.calls.len(), found.end)
+        };
+        assert_eq!(follow(&[0]), (1, StackEnd::Whole), "it is the first");
+        assert_eq!(follow(&[BACK, 0]), (2, StackEnd::Whole), "`outer` is");
+        let cut = StackEnd::Cut(Cut::NoCallThere);
+        assert_eq!(follow(&[0, 0]), (1, cut), "there is more behind it");
+        let mut long = [0; 512];
+        long[0] = BACK;
+        assert_eq!(follow(&long), (2, cut), "there is more behind it");
+    }
+    /// `outer`'s frame would begin in the middle of a word.
+    #[test]
+    fn a_stack_pointer_is_aligned() {
+        // The word there leads back to `outer`, as a real one would.
+        let mut bytes = vec![0; 32];
+        bytes[..8].copy_from_slice(bytes_of(&BACK));
+        bytes[12..20].copy_from_slice(bytes_of(&BACK));
+        let copy = StackCopy { from: STACK, bytes };
+        let found = unwind().follow(&registers(BEHIND_THE_POP, STACK + 12), &copy);
+        let end = StackEnd::Cut(Cut::OutsideTheStack);
+        assert_eq!((found.calls.len(), found.end), (2, end), "half a word");
+    }
+    /// Intel's manual, volume 2, table A-6: what FF does stands in the byte behind it.
+    #[test]
+    fn only_a_call_is_a_call() {
+        let through = |does: u8| [0xff, 0xc0 | does << 3];
+        let calls = (0..8).filter(|does| calls_through(&through(*does)));
+        assert!(calls.eq([2]), "which of them are calls");
     }
     /// Arm's manual, C6.2, and AAPCS64, 6.1.1.
     #[test]
