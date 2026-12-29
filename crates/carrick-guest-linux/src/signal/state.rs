@@ -26,7 +26,12 @@ const PORTION: usize = 1 + fewer_in_the_model!(63);
 pub(crate) struct Budget(usize);
 impl Budget {
     pub(crate) fn of_one_hold() -> Budget {
-        Budget(PORTION)
+        let less = if wrong!(AHoldLooksAtFewer) {
+            PORTION / 4
+        } else {
+            0
+        };
+        Budget(PORTION - less)
     }
     pub(crate) fn is_empty(&self) -> bool {
         self.0 == 0
