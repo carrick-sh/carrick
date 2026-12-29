@@ -768,7 +768,7 @@ fn a_slice_ends_each_three_ms_and_never_alone() {
         host.wait_for_the_end()
     })
 }
-/// One CPU, clock moved by hand: one program computes, another one wants the CPU too, and then more than a slice passes. Returns how many
+/// One CPU, clock moved by hand: one program computes, another one wants the CPU too, and then a slice passes. Wants to know how many
 /// alarms rang, how many slices ended, and how often the CPU went to another thread.
 ///
 /// Bare: three counts.
@@ -778,7 +778,7 @@ fn one_waits_for_a_whole_slice(name: &str, then: fn(), want: [u64; 3], why: &str
         Step::Load(THERE),
         Step::Call([99, 0, 0]),
         Step::Load(HERE),
-        Step::Until { back: 3, n: 1 },
+        Step::Repeat { back: 3, times: 9 },
     ];
     alone(name, || {
         let (mut host, mut slow) = (boot(1), Slow::new(PAGE));
@@ -786,7 +786,6 @@ fn one_waits_for_a_whole_slice(name: &str, then: fn(), want: [u64; 3], why: &str
         host.hold(THERE);
         launch(&mut host, 1, [0; 3], &code(&spin));
         serve(&mut host, &mut slow);
-        then();
         host.hold(HERE);
         host.let_go(THERE);
         serve(&mut host, &mut slow);
@@ -795,25 +794,27 @@ fn one_waits_for_a_whole_slice(name: &str, then: fn(), want: [u64; 3], why: &str
         host.let_go(HERE);
         serve(&mut host, &mut slow);
         only_one_is_at(&host, THERE);
+        // The first program had to give its CPU to the kernel's own thread for this launch, and it doesn't after `then`.
+        then();
         let now =
             |host: &Host| [Count::SliceEnd, Count::Switch].map(|what| host.counts()[what as usize]);
-        let before = now(&host);
-        host.time_passes(SLICE);
-        let rang = host.ring_due() as u64;
-        host.hold(HERE);
+        let mut whole_slice = |at, next| {
+            let before = now(&host);
+            host.time_passes(SLICE);
+            let rang = host.ring_due() as u64;
+            host.hold(next);
+            host.let_go(at);
+            serve(&mut host, &mut slow);
+            let after = now(&host);
+            [rang, after[0] - before[0], after[1] - before[1]]
+        };
+        // One had begun before `then`, and its alarm was set. So it's the next one that counts.
+        whole_slice(THERE, HERE);
+        let what = whole_slice(HERE, THERE);
+        assert_eq!(what, want, "{why}: alarms, slices that ended, switches");
         host.let_go(THERE);
         serve(&mut host, &mut slow);
-        let after = now(&host);
-        assert_eq!(
-            [rang, after[0] - before[0], after[1] - before[1]],
-            want,
-            "{why}: alarms, slices that ended, switches"
-        );
-        stop_beside(&mut host);
-        host.let_go(HERE);
-        host.let_go(THERE);
-        serve(&mut host, &mut slow);
-        host.wait_for_the_end()
+        stop(host)
     })
 }
 /// The kernel and the test have a page together, and the test says there that no slice ends. So nobody takes the CPU from a thread that
@@ -831,6 +832,59 @@ fn no_slice_ends_if_a_test_says_so() {
         [0; 3],
         "a test has stopped the slices",
     )
+}
+/// Two programs are ready on one CPU, no slice ends, and the host interrupts the one that runs and brings nothing. That one keeps its CPU.
+/// Otherwise the two would go on in another order, and a run would miss the place that a test wants (#5482).
+///
+/// The kernel that ships gives the CPU to the other one. So this counts that first, and knows that the interrupt has come.
+#[test]
+#[cfg(carrick_planted)]
+fn an_interrupt_takes_no_cpu_if_no_slice_ends() {
+    let spin = [
+        Step::Load(THERE),
+        Step::Call([99, 0, 0]),
+        Step::Load(HERE),
+        Step::Repeat { back: 3, times: 9 },
+    ];
+    alone("an_interrupt_takes_no_cpu_if_no_slice_ends", || {
+        let (mut host, mut slow) = (boot(1), Slow::new(PAGE));
+        host.stop_the_clock();
+        host.hold(THERE);
+        launch(&mut host, 1, [0; 3], &code(&spin));
+        serve(&mut host, &mut slow);
+        // The kernel's own thread gets the CPU for this, and then the first program waits for it.
+        host.hold(HERE);
+        launch(&mut host, 2, [0; 3], &code(&spin));
+        host.let_go(THERE);
+        serve(&mut host, &mut slow);
+        let mut taken = |at, next| {
+            let cpu = only_one_is_at(&host, at);
+            let before = host.counts();
+            host.interrupts_for_nothing(cpu);
+            host.hold(next);
+            host.let_go(at);
+            serve(&mut host, &mut slow);
+            only_one_is_at(&host, next);
+            let after = host.counts();
+            [Count::Preempted, Count::Switch]
+                .map(|what| after[what as usize] - before[what as usize])
+        };
+        assert_eq!(
+            taken(HERE, THERE),
+            [1; 2],
+            "slices may end: CPUs that an interrupt has taken away, and switches"
+        );
+        let test = carrick_wire::stumbling().expect("the kernel runs in this process");
+        test.no_slice_ends();
+        assert_eq!(
+            taken(THERE, HERE),
+            [0; 2],
+            "no slice ends: CPUs that an interrupt has taken away, and switches"
+        );
+        host.let_go(HERE);
+        serve(&mut host, &mut slow);
+        stop(host)
+    })
 }
 /// The same, and no test has said anything.
 #[test]

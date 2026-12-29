@@ -263,6 +263,10 @@ impl Host {
             self.machine.interrupt(one)
         }
     }
+    /// The host may do that at any time. No answer has come with it.
+    pub fn interrupts_for_nothing(&mut self, cpu: CpuId) {
+        self.interrupts(Late(cpu))
+    }
     /// These bytes have come for a `Recv`. They go where it says, and on from where the ring begins.
     pub fn brings(&mut self, asked: Asked, bytes: &[u8]) {
         self.brings_and_says(asked, bytes, None)

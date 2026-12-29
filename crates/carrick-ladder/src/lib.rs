@@ -45,6 +45,8 @@ pub mod layers;
 pub mod lines;
 #[cfg(target_os = "linux")]
 pub mod listen;
+#[cfg(not(target_os = "none"))]
+pub mod look_cost;
 #[cfg(target_os = "linux")]
 pub mod loses;
 #[cfg(not(target_os = "none"))]
