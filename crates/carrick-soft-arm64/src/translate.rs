@@ -1022,8 +1022,8 @@ pub mod encode {
     pub const SP: u32 = 31;
     use carrick_wire::wrong;
 
-    /// Every number that goes into an instruction comes through here. With its upper bits cut off, it would make another
-    /// instruction, without a word (#5486).
+    /// Every number that goes into an instruction comes through here, but for those of registers. With its upper bits cut off,
+    /// it would make another instruction, without a word (#5486).
     #[track_caller]
     fn fits(it_does: bool, number: i64) {
         assert!(
