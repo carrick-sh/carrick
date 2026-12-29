@@ -456,41 +456,22 @@ fn the_workflow_does_what_the_script_says() {
     let full = with("needs.what.outputs.full == 'true'");
     let last = with("always() && needs.what.outputs.code != 'false'");
     assert_eq!(text, ["documents"]);
-    if full.contains(&"mistakes-build") {
-        assert_eq!(
-            quick,
-            ["lint", "checks", "native-arm64", "guest-arm64", "records"]
-        );
-        assert_eq!(mistakes_with_pack, ["mistakes"]);
-        assert_eq!(
-            full,
-            [
-                "sync",
-                "mistakes-build",
-                "miri",
-                "soft-arm64",
-                "slices",
-                "ships"
-            ]
-        );
-    } else {
-        assert!(
-            mistakes_with_pack.is_empty(),
-            "mistakes-with-pack condition without mistakes-build job"
-        );
-        assert_eq!(
-            quick,
-            [
-                "lint",
-                "checks",
-                "mistakes",
-                "native-arm64",
-                "guest-arm64",
-                "records"
-            ]
-        );
-        assert_eq!(full, ["sync", "miri", "soft-arm64", "slices", "ships"]);
-    }
+    assert_eq!(
+        quick,
+        ["lint", "checks", "native-arm64", "guest-arm64", "records"]
+    );
+    assert_eq!(mistakes_with_pack, ["mistakes"]);
+    assert_eq!(
+        full,
+        [
+            "sync",
+            "mistakes-build",
+            "miri",
+            "soft-arm64",
+            "slices",
+            "ships"
+        ]
+    );
     assert_eq!(last, ["limits"]);
     let known = text.len() + quick.len() + mistakes_with_pack.len() + full.len() + last.len();
     assert_eq!(known, kinds.len(), "an `if` that nobody knows: {kinds:?}");
@@ -501,9 +482,7 @@ fn the_workflow_does_what_the_script_says() {
         .lines()
         .filter(|line| line.starts_with("      - if: needs."));
     assert_eq!(steps.count(), 1, "another step that a quick run leaves out");
-    if full.contains(&"mistakes-build") {
-        carrick_ladder::plant::check_pack_wiring(&workflow).expect("checks.yml pack wiring");
-    }
+    carrick_ladder::plant::check_pack_wiring(&workflow).expect("checks.yml pack wiring");
 }
 
 #[test]
