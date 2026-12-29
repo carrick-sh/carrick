@@ -84,6 +84,14 @@ carrick_wire::mistakes! {
     /// The first in line is killed. The next one goes by what that one had noted, and is refused though a frame is on its way.
     TheNextOneGoesByOldNotes => ["carrick-ladder the_next_in_line_notes_anew_who_gives"
         says "the next one was refused, and a frame was on its way"];
+    /// The first in line has asked for a pocket and is killed. The next one doesn't wait for the answer.
+    AKillForgetsTheQuestion => ["carrick-kernel model::pockets::many::the_first_is_killed_before_the_answer" says "PAGE: a pocket appeared while looking for unused pages",
+        "carrick-kernel model::pockets::ships::the_first_is_killed_before_the_answer" says "PAGE: a pocket appeared while looking for unused pages"];
+    /// The only one in line has asked for a pocket and is killed. The answer finds nobody, so the question stays out, and nobody asks that CPU
+    /// again.
+    AnAnswerToNobodyDoesntCount => [
+        "carrick-kernel model::pockets::many::the_only_one_is_killed_before_the_answer" says "the pages are back, and the question is still out",
+        "carrick-kernel model::pockets::ships::the_only_one_is_killed_before_the_answer" says "the pages are back, and the question is still out"];
     /// Whoever is killed in line hears that there is no memory. If a sibling's `execve` did it, the new program ends of that.
     AKillIsNoMemory => ["carrick-ladder a_kill_holds_the_line_up_for_nobody" says "was killed in line",
         "carrick-ladder in_line::an_exec_ends_siblings_that_want_a_page"

@@ -782,7 +782,15 @@ impl<S: Sys> State for FreeFrames<S> {
     fn left(&mut self, _: &(), _: &Wish, stood: Stood) {
         match stood {
             Stood::First if wrong!(TheNextOneGoesByOldNotes) => self.line.one_less(),
-            Stood::First => (self.line).next(S::memory().frames.gives.load(Relaxed), self.pockets),
+            Stood::First => {
+                // Whoever leaves takes no question back. So a pocket that hasn't answered still counts for the next one.
+                let pockets = if wrong!(AKillForgetsTheQuestion) {
+                    PocketCpus::EMPTY
+                } else {
+                    self.pockets
+                };
+                (self.line).next(S::memory().frames.gives.load(Relaxed), pockets)
+            }
             Stood::Behind => self.line.one_less(),
         }
     }
@@ -1141,7 +1149,8 @@ impl<S: Sys> Frames<S> {
                 free.pockets.remove(cpu);
             }
             S::with_pocket(|its| its.is_marked = false);
-            if !wrong!(AsksPocketStaysSet) {
+            let nobody_hears = free.line.long == 0 && wrong!(AnAnswerToNobodyDoesntCount);
+            if !wrong!(AsksPocketStaysSet) && !nobody_hears {
                 self.asks_pocket.clear_bits(cpu_bit, Relaxed);
             }
             free.line.emptied_pocket(cpu);
