@@ -44,6 +44,8 @@ scenarios! {
     a_move_to_its_own_key_ends = a_move_to_its_own_key_ends::<SHIPS>, Some(2);
     a_walk_beside_one_that_wakes_and_moves = a_walk_beside_one_that_wakes_and_moves::<SHIPS>, Some(2);
     a_wake_of_one_beside_a_time = a_wake_of_one_beside_a_time::<SHIPS>, Some(2);
+    a_refused_move_gives_its_turns_back = a_refused_move_gives_its_turns_back::<SHIPS>, Some(2);
+    a_walk_keeps_the_turn_to_its_end = a_walk_keeps_the_turn_to_its_end::<SHIPS>, Some(1);
 }
 
 /// Three numbers, by the names that their sleepers have.
@@ -502,6 +504,48 @@ fn a_wake_all_beside_a_move<const SHIPS: bool>() {
     assert_eq!(woken + moved, 2, "every sleeper accounted for");
     it.wakes_as(2, OTHER, Bits::ALL, u32::MAX);
     for s in [s0, s1] {
+        assert_eq!(join(s), Slept::Woken);
+    }
+}
+/// A move waits for the turns of a wake of several holds, and then finds another number. Whoever comes after it still gets the turn.
+fn a_refused_move_gives_its_turns_back<const SHIPS: bool>() {
+    let it = Memory::<SHIPS>::new();
+    let Some(both) = it.two_sleep((Bits::ALL, FOREVER), Bits::ALL) else {
+        return;
+    };
+    let mover = go!([it] it.moves_between(3, HERE, OTHER, 7));
+    assert_eq!(it.wakes(HERE, Bits::ALL, u32::MAX), 2, "nobody has moved");
+    assert_eq!(join(mover), None, "there is another number");
+    assert_eq!(it.wakes(HERE, Bits::ALL, 1), 0, "nobody is left");
+    for s in both {
+        assert_eq!(join(s), Slept::Woken);
+    }
+}
+/// As `a_wake_all_beside_a_move`, with a third sleeper. So the hold in the middle neither begins a walk nor ends it.
+fn a_walk_keeps_the_turn_to_its_end<const SHIPS: bool>() {
+    let it = Memory::<SHIPS>::new();
+    let s0 = go!([it] it.sleeps(0, 0, Bits::ALL, FOREVER));
+    let s1 = go!([it] it.sleeps_after(1, 1, HERE));
+    let s2 = go!([it] it.sleeps_after(4, 2, HERE));
+    let all = [s0, s1, s2];
+    loom::thread::yield_now();
+    if it.entered.load(Acquire) < 3 {
+        it.stores(1);
+        it.wakes_as(2, HERE, Bits::ALL, u32::MAX);
+        for s in all {
+            join(s);
+        }
+        return;
+    }
+    let mover = go!([it] it.moves_between(3, HERE, OTHER, 0).expect("no store"));
+    let woken = it.wakes_as(2, HERE, Bits::ALL, u32::MAX);
+    let moved = join(mover);
+    assert!(
+        [(3, 0), (0, 3)].contains(&(woken, moved)),
+        "all or none: woken {woken}, moved {moved}"
+    );
+    it.wakes_as(2, OTHER, Bits::ALL, u32::MAX);
+    for s in all {
         assert_eq!(join(s), Slept::Woken);
     }
 }

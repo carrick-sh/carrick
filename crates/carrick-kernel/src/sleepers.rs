@@ -271,7 +271,8 @@ fn walk<K: SleepKey, M: SleepMark, S: Sys, H: MaySleep, N>(
             let walked = done
                 .as_ref()
                 .map_or(Walked::ToItsEnd, |(_, walked)| *walked);
-            if has_the_turn || walked == Walked::NotAll {
+            let keeps = done.is_err() && wrong!(ARefusedWalkKeepsItsTurns);
+            if (has_the_turn || walked == Walked::NotAll) && !keeps {
                 has_the_turns(hold, walked)
             }
             Some(done)
@@ -288,8 +289,8 @@ fn walk<K: SleepKey, M: SleepMark, S: Sys, H: MaySleep, N>(
         }
         walked = one.hold_two(other, at, S::LOOKS_AT_ONCE, |hold| {
             let walked = all_go_on(&mut walks, hold);
-            if walked == Walked::ToItsEnd {
-                has_the_turns(hold, walked)
+            if walked == Walked::ToItsEnd || wrong!(ATurnIsForTwoHolds) {
+                has_the_turns(hold, Walked::ToItsEnd)
             }
             walked
         })

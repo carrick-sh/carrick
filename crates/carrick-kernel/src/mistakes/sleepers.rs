@@ -42,6 +42,14 @@ carrick_wire::mistakes! {
         "carrick-kernel model::by_key::ships::a_wake_all_beside_a_move" says "all or none",
         "carrick-kernel model::by_key::many::a_wake_at_two_beside_a_long_move" says "all or none",
         "carrick-kernel model::by_key::ships::a_wake_at_two_beside_a_long_move" says "all or none"];
+    /// Whoever waited for the turns finds another number, and moves nobody. It never gives the turns back.
+    ARefusedWalkKeepsItsTurns => [
+        "carrick-kernel model::by_key::many::a_refused_move_gives_its_turns_back" says "a thread sleeps for ever",
+        "carrick-kernel model::by_key::ships::a_refused_move_gives_its_turns_back" says "a thread sleeps for ever"];
+    /// A walk gives the turn back after its second hold, and it needs a third one.
+    ATurnIsForTwoHolds => [
+        "carrick-kernel model::by_key::many::a_walk_keeps_the_turn_to_its_end" says "all or none",
+        "carrick-kernel model::by_key::ships::a_walk_keeps_the_turn_to_its_end" says "all or none"];
     /// A walk of several holds doesn't take the turn.
     AWalkKeepsNoTurn => [
         "carrick-kernel model::by_key::many::a_wake_all_beside_a_move" says "all or none",
