@@ -53,7 +53,7 @@ carrick-kvm | -hvf | -soft-*  <==========>   carrick-cpu-x86 | -arm64
 | `carrick-mem` | `Ref`, frames, page maps, spaces, kernel stacks, copies, collections that can fail | sync, arch, wire |
 | `carrick-kernel` | threads, scheduler, processes, containers, requests, `Stream` | the four above |
 | `carrick-cpu-x86`, `-arm64` | registers, entry, switch, page-table entries, interrupts, flushes (leaves) | arch, wire |
-| `carrick-files` | names, image reader, scratch files, overlay, mounts | kernel and below |
+| `carrick-files` | names, image reader, scratch files, overlay, mounts, made-up files | kernel and below |
 | `carrick-net` | sockets, ports, loopback | kernel and below |
 | `carrick-linux-abi` | numbers, structures, signal frames per CPU (leaf) | wire, elf, arch, the CPU leaves |
 | `carrick-guest-linux` | the Linux personality | everything above |
@@ -186,8 +186,8 @@ pub enum How { Exited, Faulted, Killed, OutOfMemory }
 
 // record.rs: one of each per CPU, at the boot record's `trace` and `crash`
 #[repr(C)] pub struct Entry { time: AtomicU64, event: AtomicU32, thread: AtomicU32, a: AtomicU64, b: AtomicU64 }
-#[repr(C, align(128))] pub struct TraceRing { next: AtomicU64, counts: [AtomicU64; Count::ALL], _room: [AtomicU64; 31 - Count::ALL], entries: [Entry; 2048] }
-pub enum Count { Call, UnknownCall, HandlerMissed, Fault, Switch, Wake, Request, Doorbell, Reply, Flush, PageCopied, FrameOut, FrameBack, PieceOut, PieceBack, StackOut, StackBack, Copy, FrameUnused, ListCopied, WantedSoon, RightBack, LostTooMuch, StaleRefusal, SpaceStays }
+#[repr(C, align(128))] pub struct TraceRing { next: AtomicU64, counts: [AtomicU64; Count::ALL], _room: [AtomicU64; 47 - Count::ALL], entries: [Entry; 2048] }
+pub enum Count { Call, UnknownCall, HandlerMissed, Fault, Switch, Wake, Request, Doorbell, Reply, Flush, PageCopied, FrameOut, FrameBack, PieceOut, PieceBack, StackOut, StackBack, Copy, FrameUnused, ListCopied, WantedSoon, RightBack, LostTooMuch, StaleRefusal, SpaceStays, ClockPageWritten }
 #[repr(C, align(512))] pub struct CrashRecord {
     text_len: AtomicU32, _pad: AtomicU32, thread: AtomicU64,
     site: [AtomicU64; 5],  // pc, sp, frame, cause, address; all zero for a panic
@@ -332,6 +332,7 @@ Interrupts stay on in the kernel, and a handler only sets a bit in `pending`. **
 | `Arch::may_write_now` | A CPU that refuses a write to this page after it has returned finds the new entry the next time, or the one after that if it had just looked ahead. Whoever reads finds the right page all the while |
 | `Flush::wait` | When it returns, no CPU reaches an old page, and everything that was written through an old entry is visible to the caller. Fork copies pages right after it |
 | `Arch::publish_code` | When it returns, every CPU that runs this frame runs the bytes that were there at the call, if the frame becomes executable only afterwards |
+| `Arch::store_halves` | One instruction stores both halves. All CPUs see one step if the first half lies at a multiple of 8. Elsewhere a reader has to be ready for one new half beside an old one |
 | `Arch::map_stack` | When it returns, every CPU can use the stack |
 | `Arch::doorbell`, and `Bell::ring` | `ring` sees everything that this CPU did before |
 | `Arch::halt`, and `Stop::Halted` | The same, for this CPU only. Another CPU may still be writing. So a reader of crash records loads `text_len` first, with acquire, and takes a record only if it isn't 0. The counts are exact once every CPU's thread has ended |
@@ -820,7 +821,7 @@ The sizes help us share out the work. No slice stops or closes because of one.
 | **7** | `/dev/ptmx` `/dev/pts/<n>` `/dev/tty` `/dev/log` `/dev/fd/<n>` `/dev/stdin` `/dev/stdout` `/dev/stderr` `/proc` `/proc/<pid>` `/proc/<pid>/cgroup` `/proc/<pid>/cmdline` `/proc/<pid>/comm` `/proc/<pid>/exe` `/proc/<pid>/fd` `/proc/<pid>/fd/<n>` `/proc/<pid>/loginuid` `/proc/<pid>/maps` `/proc/<pid>/mountinfo` `/proc/<pid>/root` `/proc/<pid>/status` `/proc/<pid>/task/<tid>/comm` `/proc/<pid>/task/<tid>/status` `/proc/cmdline` `/proc/meminfo` `/proc/sys/fs/nr_open` `/proc/sys/kernel/cap_last_cap` `/proc/sys/kernel/ngroups_max` `/proc/sys/kernel/random/boot_id` `/proc/sys/kernel/random/uuid` `/proc/sys/net/core/somaxconn` `/proc/sys/vm/overcommit_memory` `/proc/version_signature` `/sys/devices/system/cpu/online` `/sys/fs/smackfs` `/sys/kernel/mm/transparent_hugepage/enabled` `/sys/kernel/mm/transparent_hugepage/hpage_pmd_size` |
 | **later** | `/dev/carrick/shm` `/dev/tty0` `/proc/<pid>/gid_map` `/proc/<pid>/mem` `/proc/<pid>/ns/<name>` `/proc/<pid>/oom_score_adj` `/proc/<pid>/pagemap` `/proc/<pid>/setgroups` `/proc/<pid>/statm` `/proc/<pid>/timerslack_ns` `/proc/<pid>/uid_map` `/proc/config.gz` `/proc/cpuinfo` `/proc/net/igmp6` `/proc/stat` `/proc/sys/fs/aio-max-nr` `/proc/sys/kernel/core_pattern` `/proc/sys/kernel/random/entropy_avail` `/proc/sysvipc/msg` `/proc/sysvipc/sem` `/proc/version` `/sys/fs/cgroup/<group>/cgroup.controllers` `/sys/fs/cgroup/<group>/cpu.max` `/sys/fs/cgroup/<group>/memory.high` `/sys/fs/cgroup/<group>/memory.max` |
 
-`/proc/self` is `/proc/<pid>` here, and `/proc/thread-self` is `/proc/<pid>/task/<tid>`. Some of these aren't there on an ordinary machine, such as `/sys/fs/selinux`, and then the answer is ENOENT. None of the jobs I traced opens a file under "later". The old carrick's programs do, and a language's runtime that no slice runs. So do `ps` and `top`, which no slice names. Each of these files comes when a program needs it.
+`/proc/self` is `/proc/<pid>` here, and `/proc/thread-self` is `/proc/<pid>/task/<tid>`. A file under `/proc` or `/sys` is a row in a table of Linux's part. `/dev` is a writable tree, filled at the launch; only `/dev/pts` is made up. Some of these aren't there on an ordinary machine, such as `/sys/fs/selinux`, and then the answer is ENOENT. None of the jobs I traced opens a file under "later". The old carrick's programs do, and a language's runtime that no slice runs. So do `ps` and `top`, which no slice names. Each of these files comes when a program needs it.
 
 Programs built with musl also call `fork`, `pipe` and `tkill` on x86-64, which the census never saw. They belong to slice 2, too. So does `readv`, which is `read` with a list. Any other call that isn't in the table gets its slice when the first program needs it. **A name alone isn't enough to sort by,** because some calls come in stages: `clone` makes threads from slice 4 on, a handler for a signal that somebody sends runs from slice 3 on and one for a fault from slice 5 on, `poll` waits for one descriptor from slice 3 on and for several from slice 5 on, and `fcntl` locks records from slice 7 on.
 

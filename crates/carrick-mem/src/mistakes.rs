@@ -90,6 +90,31 @@ carrick_wire::mistakes! {
             says "no memory, and the next in line had heard of a frame"];
     /// Whoever comes takes a free frame, though others stand in line.
     PassesTheLine => ["carrick-ladder a_long_run_holds_nobody_up" says "somebody passed the line"];
+    /// A kill takes nobody out of the line. So a program with a thread there goes on only when memory comes.
+    NobodyLeavesTheLine => ["carrick-ladder in_line::a_killed_program_leaves_the_line"
+            says "the killed have left the line, and everybody else goes on",
+        "carrick-ladder in_line::an_exec_ends_siblings_that_want_a_page"
+            says "the killed have left the line, and everybody else goes on"];
+    /// The first in line is killed. The next one goes by what that one had noted, and is refused though a frame is on its way.
+    TheNextOneGoesByOldNotes => ["carrick-ladder the_next_in_line_notes_anew_who_gives"
+        says "the next one was refused, and a frame was on its way"];
+    /// The first in line has asked for a pocket and is killed. The next one doesn't wait for the answer.
+    AKillForgetsTheQuestion => ["carrick-kernel model::pockets::many::the_first_is_killed_before_the_answer" says "PAGE: a pocket appeared while looking for unused pages",
+        "carrick-kernel model::pockets::ships::the_first_is_killed_before_the_answer" says "PAGE: a pocket appeared while looking for unused pages"];
+    /// The only one in line has asked for a pocket and is killed. The answer finds nobody, so the question stays out, and nobody asks that CPU
+    /// again.
+    AnAnswerToNobodyDoesntCount => [
+        "carrick-kernel model::pockets::many::the_only_one_is_killed_before_the_answer" says "the pages are back, and the question is still out",
+        "carrick-kernel model::pockets::ships::the_only_one_is_killed_before_the_answer" says "the pages are back, and the question is still out"];
+    /// Whoever is killed in line hears that there is no memory. If a sibling's `execve` did it, the new program ends of that.
+    AKillIsNoMemory => ["carrick-ladder a_kill_holds_the_line_up_for_nobody" says "was killed in line",
+        "carrick-ladder in_line::an_exec_ends_siblings_that_want_a_page"
+            says "the killed have left the line, and everybody else goes on",
+        "carrick-ladder in_line::an_exec_ends_a_sibling_whose_call_wants_a_page"
+            says "the killed have left the line, and everybody else goes on"];
+    /// A killed thread still has something to say to its memory, and has no page for it. It doesn't wait for one.
+    AStayingThreadGetsNoMemory => ["carrick-ladder in_line::a_last_word_waits_for_memory"
+        says "how the first program ended"];
     /// An unmap takes pages out, and says so only once they are on its list. A flush comes before that.
     AnUnmapTellsNobody => ["carrick-ladder a_touch_waits_for_the_flush_of_an_unmap"
         says "no memory, and some was on its way back"];
@@ -217,6 +242,8 @@ carrick_wire::mistakes! {
     APortionCountsTooEarly => ["carrick-ladder a_portion_that_never_came_doesnt_count" says "it never came, and counts"];
     /// There is no room for a long copy, and its caller hears that a page of the program has no memory. So the program ends for that.
     NoRoomIsNoPage => ["carrick-ladder no_memory_for_a_long_copy" says "no room, then no page, then neither"];
+    /// A thread is killed in line for a long copy's room, and hears that there is none. So it may answer its program, as if that went on.
+    AKillIsNoRoom => ["carrick-ladder a_kill_is_no_lack_of_room" says "it was killed, and hears something else"];
     /// A page is missing behind the first portion of a long copy, and what came in the earlier ones isn't counted.
     OnlyTheLastPortionCounts => ["carrick-ladder a_missing_page_ends_a_long_copy" says "what came before the page"];
     /// Some numbers count as taken, although one between them is free. So nobody gets that one.
@@ -1056,6 +1083,9 @@ carrick_wire::mistakes! {
     /// The last mapping of shared memory goes in the first piece of a long unmap, and the memory itself only with the last one.
     AnObjectWaitsForTheOthers => ["carrick-ladder objects::pauses::shared_memory_goes_before_a_pause"
         says "shared memory, before anybody else has a turn"];
+    /// A container has gone, and the page that showed its programs the time stays.
+    ALivePageStays => ["carrick-ladder clock::a_page_goes_with_its_container"
+        says "frames and pieces after more containers"];
     /// Somebody writes to shared memory, and the next fork looks at all of those 2 MiB, though it leaves everything there as it is.
     SharedMemoryOpensItsBlock => ["carrick-ladder a_fork_looks_only_where_somebody_wrote" says "blocks and flushes for shared memory"];
     /// Somebody gets a private mapping of shared memory, and what they write there everybody sees.

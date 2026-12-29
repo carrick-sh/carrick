@@ -6,10 +6,10 @@ use crate::{
     trace::{count, trace},
     worked::{Share, Usage},
 };
-use carrick_arch::{Access, Arch, CpuId, PAGE, Rights, Trap, UserOp, UserRegs, UserVa};
+use carrick_arch::{Access, Arch, CpuId, PAGE, Rights, Ticks, Trap, UserOp, UserRegs, UserVa};
 use carrick_mem::{
-    AccessError, Bytes, NoMemory, NotTaken, Note, Pool, Pooled, Ref, Refusal, Space, SpaceNr,
-    Staying, Sys, TouchError, Transfer, Unfilled, UserRange, Whose,
+    AccessError, Bytes, NotTaken, Note, Pool, Pooled, Ref, Refusal, Space, SpaceNr, Staying, Sys,
+    TakeError, TouchError, Transfer, Unfilled, UserRange, Whose,
 };
 use carrick_sync::{
     Alert, Alerts, At, AtomPtr, AtomU64, Current, Drain, Gate, Keep, Killed, Law, Level, Locked,
@@ -105,7 +105,7 @@ pub(crate) struct Copied<S: Sys>(<S::A as Arch>::Extra);
 impl<S: Sys> Copied<S> {
     /// Those that this CPU has now. A function of its own, so that a fork doesn't keep the room for them (STACK).
     #[inline(never)]
-    pub(crate) fn new(at: &mut At<'_, Top>, kernel: &Kernel<S>) -> Result<Ref<Self>, NoMemory> {
+    pub(crate) fn new(at: &mut At<'_, Top>, kernel: &Kernel<S>) -> Result<Ref<Self>, TakeError> {
         Copied::with(at, kernel, |_| {})
     }
     /// The same, and `change` says what is different in them.
@@ -114,7 +114,7 @@ impl<S: Sys> Copied<S> {
         at: &mut At<'_, Top>,
         kernel: &Kernel<S>,
         change: impl FnOnce(&mut <S::A as Arch>::Extra),
-    ) -> Result<Ref<Self>, NoMemory> {
+    ) -> Result<Ref<Self>, TakeError> {
         Ref::made(
             at,
             kernel.copies,
@@ -210,6 +210,14 @@ impl<S: Sys> Thread<S> {
     pub(crate) fn word(&self) -> &Word<S> {
         &self.word
     }
+    /// Whether this thread is currently in a wait (`Arming` or `Parked`).
+    ///
+    /// Lock-free `Relaxed` load: never wakes, stops, or waits for the thread; a concurrent state
+    /// change may be observed one step late. A thread that was woken and has no CPU yet reports
+    /// `false`.
+    pub fn is_waiting(&self) -> bool {
+        self.word.is_waiting()
+    }
     pub(crate) fn kernel(&self) -> &'static Kernel<S> {
         self.kernel
     }
@@ -280,6 +288,10 @@ impl<S: Sys> Thread<S> {
         // itself.
         #[expect(clippy::disallowed_methods, reason = "here a stack begins")]
         let (mut at, me) = unsafe { (At::enter(), Current::new(&this.word)) };
+        let me = match &this.program {
+            Some(program) => me.owing(program.process.container().owed()),
+            None => me,
+        };
         let begin = this.begin.with(&mut at, |begin, _| begin.0.take());
         match must(begin, "a thread began twice") {
             Begin::Kernel(first) => first(&mut at, &me, this.kernel),
@@ -638,6 +650,15 @@ impl<'a, S: Sys> Cx<'a, S> {
                 "PAGE: a program goes on, and it was refused a page",
             );
             let now = S::A::now();
+            // Last of all, because the program may read the page at once.
+            if let Some(page) = &self.program.process.clock {
+                let (cpu, mut at) = ThisCpu::<S>::here(&mut self.at);
+                let owed = self.program.process.container().owed();
+                cpu.passes_the_door(&mut at, page, now, owed, &self.thread.kernel.times)
+            } else if wrong!(EveryProgramComesOutForThePage) {
+                let hz = self.thread.kernel.times.hz.get();
+                ThisCpu::<S>::mine().alarm_by(Ticks(now.0 + hz / 250))
+            }
             trace::<S>(now, Event::EnterUser, self.regs.pc(), 0);
             if !wrong!(NobodySaysThatItGoesIn) {
                 self.thread.share.goes_in(now)

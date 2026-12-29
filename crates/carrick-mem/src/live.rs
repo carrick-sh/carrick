@@ -288,6 +288,9 @@ mod model {
         fn sub(&self, v: u64, o: Ordering) -> u64 {
             self.0.fetch_sub(v, o)
         }
+        fn fence(o: Ordering) {
+            atomic::fence(o)
+        }
     }
 
     /// Room for a thread. Later it may be another one's, or anything else.

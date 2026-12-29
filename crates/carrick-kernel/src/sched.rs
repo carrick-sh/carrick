@@ -4,9 +4,10 @@
     reason = "a late `nudge` reads a seat's CPU, and the rest is `Platform`'s own"
 )]
 use crate::{
-    AllIdle, Finding, Ground, HostPort, Kernel, Quiet, Thread, ThreadId, audit,
+    AllIdle, ClockPage, Finding, Ground, HostPort, Kernel, Quiet, Thread, ThreadId, audit,
     drain::catch_up,
     drain_here, last_words,
+    time::Times,
     trace::{count, noted, out, trace},
     worked::{Account, Leaves, Usage, Worked},
 };
@@ -14,7 +15,8 @@ use carrick_arch::{Arch, CpuHead, CpuId, HaltCode, KernelStack, LockOf, SavedSp,
 use carrick_mem::{Memory, Note, Ref, STEPS_IN_ONE_HOLD, Space, Sys};
 use carrick_sync::{
     AlarmIs, At, ChangeL, Clock, CpuL, Current, Drain, DrainList, Keep, Keeps, Law, Level, Locked,
-    MaySleep, MembersL, OnCpu, Platform, RawLock, Spin, SpinLock, Timers, Top, Words, is_apart,
+    MaySleep, MembersL, OnCpu, Owed, Platform, RawLock, Spin, SpinLock, Timers, Top, Words,
+    is_apart,
 };
 use carrick_wire::{
     Count, CrashRecord, Doing, EndOfSleep, Errand, Event, Noted, Out, Stumble, ThreadMap, WakeKind,
@@ -64,6 +66,8 @@ fn earlier_alarm(timer: Option<Ticks>, slice: Option<Ticks>) -> Option<Ticks> {
 /// One brake on the fake CPU, whose clock has 24 ticks for each microsecond.
 #[cfg(carrick_planted)]
 const BRAKE_OF_A_MISTAKE: u64 = 7_200;
+/// 4 ms there.
+const STEP_OF_A_MISTAKE: u64 = 96_000;
 
 /// What a thread has done since it last had to wait for a CPU.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -250,6 +254,12 @@ impl<S: Sys> ThisCpu<S> {
                 !is_over
             });
             let first = earlier_alarm(earlier_alarm(timer_first, slice), brake);
+            let first = if wrong!(AnIdleMachineWritesItsPage) && came & CpuHead::ALARM != 0 {
+                S::count(Count::ClockPageWritten);
+                earlier_alarm(first, Some(Ticks(now.0 + STEP_OF_A_MISTAKE)))
+            } else {
+                first
+            };
             let set = self.alarm.get();
             // One that rings too early costs one look. Taking it back or moving it costs a trip out of the guest each time.
             let early = !wrong!(EarlyAlarmIsReplaced)
@@ -327,6 +337,27 @@ impl<S: Sys> ThisCpu<S> {
         self.slice_end.set(Some(end));
         self.alarm_by(end)
     }
+    /// A program goes on that has a page with the time. The page is right after this, for all that the program can know.
+    ///
+    /// The program may read it for as long as it likes, and never ask. So it comes out again at the latest once the page is old, and goes back in
+    /// here. Nobody gives way for that. No program goes on but through here, so nobody else has to know of that time: if the program leaves this
+    /// CPU before, the alarm rings once for nothing at most.
+    #[inline(never)]
+    pub(crate) fn passes_the_door(
+        &self,
+        at: &mut At<'_, Drain>,
+        page: &ClockPage<S>,
+        now: Ticks,
+        owed: &Owed<S>,
+        times: &Times,
+    ) {
+        if page.door(at, now, owed, times) {
+            S::count(Count::ClockPageWritten)
+        }
+        if !wrong!(NoAlarmForAReader) {
+            self.alarm_by(page.is_old_at(now))
+        }
+    }
     /// A test wants every thread to have its CPU until it waits, ends or gives up its turn: [`no_slice_ends`]. Does the one that runs here keep
     /// it now? An interrupt of the host doesn't take it away then, whatever it brings. It comes at another moment in each run, so the threads
     /// would have another order each time (#5482).
@@ -341,7 +372,7 @@ impl<S: Sys> ThisCpu<S> {
             && !wrong!(AnInterruptTakesTheCpu)
     }
     /// The alarm rings then or earlier.
-    fn alarm_by(&self, end: Ticks) {
+    pub(crate) fn alarm_by(&self, end: Ticks) {
         let set = self.alarm.get();
         let earlier = set.is_none_or(|set| end < set);
         if earlier && (set.is_none() || !wrong!(KeepsTheLaterAlarm)) {

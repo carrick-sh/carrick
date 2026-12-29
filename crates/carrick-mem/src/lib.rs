@@ -27,7 +27,7 @@ mod transfer;
 pub use collections::*;
 pub use frames::*;
 pub use image::*;
-pub use object::{KernelPage, Mapped, MemObject, ObjectName, ObjectPlace, Source, Whose};
+pub use object::{KernelPage, LivePage, Mapped, MemObject, ObjectName, ObjectPlace, Source, Whose};
 pub use ref_::*;
 pub use space::*;
 pub use stacks::*;
@@ -47,6 +47,9 @@ pub trait Sys: Platform {
     /// A model has only a few threads, so its machine says 1. No feature of a crate decides that: cargo would switch it on for whatever it
     /// builds beside the models too, and other tests would run another kernel than the one that ships (#5442).
     const TOLD_AT_ONCE: usize = 16;
+    /// So many who sleep by a key are woken or moved in one hold of their gate's lock. A model's machine says 1 here too, and
+    /// with 0 nothing builds that has a table of sleepers.
+    const WOKEN_AT_ONCE: u32 = 64;
     /// Where everything that allocates gets its memory, so that a test can count it all, and refuse
     /// any of it. There from before the first allocation until the machine stops.
     fn memory() -> &'static Memory<Self>;

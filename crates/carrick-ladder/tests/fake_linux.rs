@@ -44,6 +44,8 @@ mod futexes;
 mod handlers;
 #[path = "fake_linux/holds.rs"]
 mod holds;
+#[path = "fake_linux/in_line.rs"]
+mod in_line;
 #[path = "fake_linux/meetings.rs"]
 mod meetings;
 #[path = "fake_linux/polls.rs"]
@@ -90,6 +92,7 @@ struct Thief<S: Sys> {
 /// What the thief has taken. It stays there when the program ends, and the next one can give it back.
 type Has<S> = Arc<Mutex<Option<Hoard<S>>>>;
 struct Thread<S: Sys>(Has<S>);
+/// Its second argument is a count of bytes: no piece of the heap for so many stays. 0 is for nobody.
 const TAKE: u64 = 1;
 const GIVE: u64 = 2;
 /// Takes it, and ends.
@@ -98,6 +101,11 @@ const TAKE_AWAY: u64 = 3;
 const DROP_ONE: u64 = 4;
 const HAS_DROPPED: u64 = Host::A_TESTS_OWN;
 const RAM: u64 = 64 << 20;
+
+/// Which piece of the heap holds so many bytes, counted from those of 64.
+fn size_of_piece(len: usize) -> usize {
+    (len.next_power_of_two().max(64) / 64).ilog2() as usize
+}
 
 impl<S: Sys> Pooled for Thread<S> {
     fn last(&mut self, _: &mut At<'_, Drain>) {}
@@ -137,10 +145,11 @@ where
         };
         let mut hoard = self.0.lock().expect("a panic ends the process");
         match cx.regs().call() {
-            [call @ (TAKE | TAKE_AWAY), frames, ..] => {
+            [call @ (TAKE | TAKE_AWAY), frames, none_of] => {
                 let mut all = Hoard::new(&mut cx.at, RAM);
                 // Side by side, because a launch wants several at once.
-                all.leave(&mut cx.at, Free::SideBySide(frames as usize), None, None);
+                let short = (none_of > 0).then(|| (size_of_piece(none_of as usize), 0));
+                all.leave(&mut cx.at, Free::SideBySide(frames as usize), None, short);
                 *hoard = Some(all);
                 if call == TAKE_AWAY {
                     end(cx)
@@ -5911,10 +5920,11 @@ impl<const LAUNCHES: bool> Personality<Real<FakeCpu>> for Short<LAUNCHES> {
         self.linux.audit(idle)
     }
 }
-/// So often does Linux need memory for the first process of a launch: once for its table of mounts, three times for its family, six times for
-/// its three descriptors, four times for its signals (actions, first thread, and who has sent what waits for each of the two), once for what
-/// others may ask about it, once for what is said of its memory, and twice for what Linux knows of a process and its thread.
-const ADMITS: u32 = 18;
+/// So often does Linux need memory for the first process of a launch: once for its table of mounts, once for `/proc` and twice for its
+/// mount entry, three times for its family, six times for its three descriptors, four times for its signals (actions, first thread, and who
+/// has sent what waits for each of the two), once for what others may ask about it, once for what is said of its memory, and twice for what
+/// Linux knows of a process and its thread.
+const ADMITS: u32 = 21;
 impl<const LAUNCHES: bool> Short<LAUNCHES> {
     /// The kernel's own half of the launch hasn't begun by then.
     fn admits_without_memory(&'static self, at: &mut At<'_, Top>, what: &Launch<Real<FakeCpu>>) {
@@ -7393,6 +7403,39 @@ fn records_at_the_end_write_what_fits() {
             slow.news.last(),
             Some(&(1, EXITED)),
             "records at the end of the user half didn't match x86-64 Linux"
+        );
+        stop(host)
+    })
+}
+
+/// 2,000 containers with `/proc` mounted leave no leaked objects behind.
+#[test]
+fn proc_containers_leave_nothing_behind() {
+    const ROUNDS: u32 = 1_000;
+    let code = code(&[Step::Call([EXIT_GROUP, 0, 0])]);
+    let parts = [Part {
+        at: AT,
+        may: SegmentFlags::EXECUTE,
+        bytes: &code[..],
+        len: code.len().next_multiple_of(PAGE),
+    }];
+    let program = linux_program(Features::default(), &parts, AT);
+    alone("proc_containers_leave_nothing_behind", || {
+        let (mut host, mut slow) = (linux(), Slow::new(PAGE));
+        let mut next = 1u32;
+        let has = [(); 2].map(|()| {
+            for _ in 0..ROUNDS {
+                let id = next;
+                next += 1;
+                launch_linux(&mut host, id, [0; 3], &program);
+                slow.serve(&mut host, |_, _| ());
+                assert_eq!(slow.news.last(), Some(&(id, EXITED)));
+            }
+            host.out()
+        });
+        assert_eq!(
+            has[0], has[1],
+            "objects left after 1,000 and after 2,000 containers"
         );
         stop(host)
     })

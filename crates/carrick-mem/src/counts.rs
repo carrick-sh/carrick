@@ -260,6 +260,9 @@ mod tests {
         fn sub(&self, v: u64, o: Ordering) -> u64 {
             self.0.fetch_sub(v, o)
         }
+        fn fence(o: Ordering) {
+            atomic::fence(o)
+        }
     }
     carrick_model::scenarios! {
         whoever_asks_never_hears_of_too_many = one_goes_and_one_comes, None;

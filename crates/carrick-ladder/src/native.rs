@@ -797,7 +797,7 @@ fn early_options() -> Vec<String> {
 fn runnable() -> impl Iterator<Item = &'static Spec> {
     programs::all().filter(|spec| match spec.kind {
         ProgramKind::Linux | ProgramKind::Std(_) => true,
-        ProgramKind::Toy | ProgramKind::Front => false,
+        ProgramKind::Toy | ProgramKind::ToyWithAClock | ProgramKind::Front => false,
     })
 }
 

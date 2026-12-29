@@ -30,4 +30,27 @@ carrick_wire::mistakes! {
             says "missed a setting",
         "carrick-kernel model::wall::ships::arming_beside_two_settings"
             says "missed a setting"];
+    /// The page has the old time of the wall, and the number of the new setting. So nobody ever mends it.
+    SettingAndVersionAreReadApart => [
+        "carrick-kernel model::clock_page::ships::the_wall_is_set_between_two_doors"
+            says "the page shows the wall's time by an old setting"];
+    /// A program has read the page, which another CPU has written, and sleeps from an earlier moment on.
+    ASleepBeginsAtItsOwnCounter => [
+        "carrick-kernel model::clock_page::ships::a_call_beside_a_door"
+            says "a sleep begins before what the page has shown"];
+    /// The program has read a moment in the page, and its CPU's counter is behind. It asks whether that moment has come, and hears no.
+    AMomentInThePageHasntCome => [
+        "carrick-ladder clock::what_the_page_shows_has_come"
+            says "the page shows it, and a call says not yet"];
+    AWallTimeInThePageHasntCome => [
+        "carrick-ladder clock::what_the_page_shows_has_come"
+            says "the page shows the wall's time, and a call says not yet"];
+    /// A program asks whether a time has come, and hears yes. It never slept for it.
+    NobodyNotesWhoAsks => [
+        "carrick-ladder clock::a_time_that_has_come_is_in_the_page"
+            says "the page is older than what a call has said"];
+    /// Whoever only looks whether something is there, without a wait, has the page written each time.
+    NoTimeAtAllIsAMoment => [
+        "carrick-ladder clock::a_sleep_of_no_time_writes_nothing"
+            says "the page is written for a sleep of no time"];
 }

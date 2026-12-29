@@ -5,6 +5,7 @@
 
 mod audit;
 mod boot;
+mod clock_page;
 mod container;
 mod control;
 mod drain;
@@ -25,6 +26,7 @@ mod process;
 mod random;
 mod role;
 mod sched;
+mod sleepers;
 mod stream;
 mod thread;
 mod time;
@@ -33,6 +35,7 @@ mod worked;
 
 pub use audit::*;
 pub use boot::*;
+pub use clock_page::{ClockFace, ClockMemory, ClockPage, ClockPages, Halves, Shows};
 pub use container::*;
 pub use control::ROOM as COMMAND_ROOM;
 pub use drain::*;
@@ -43,6 +46,7 @@ pub use panic::*;
 pub use process::*;
 pub use role::*;
 pub use sched::*;
+pub use sleepers::*;
 pub use stream::*;
 pub use thread::*;
 pub use time::{Moment, Now, WallWaitGuard, WallWaiters};

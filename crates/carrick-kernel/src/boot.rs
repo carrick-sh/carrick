@@ -18,7 +18,7 @@ use crate::{
     worked::{Account, Usage},
 };
 use carrick_arch::{Arch, CpuId, Frame, Gpa, KernelStack, PAGE, Ticks};
-use carrick_mem::{Memory, NoMemory, Pool, Pooled, Ref, Sys};
+use carrick_mem::{Memory, Pool, Pooled, Ref, Sys, TakeError};
 use carrick_sync::{
     Apart, At, ChangeL, CpuL, Current, Drain, Gate, Law, Level, Locked, MembersL, ObjectL,
     SpinLock, Top,
@@ -38,7 +38,7 @@ use core::{
 };
 
 /// Adds a kernel file's personalities, once there is memory for them.
-pub type Add<S> = fn(&mut Kinds<S>, &mut At<'_, Top>) -> Result<(), NoMemory>;
+pub type Add<S> = fn(&mut Kinds<S>, &mut At<'_, Top>) -> Result<(), TakeError>;
 /// The machine's first thread, which belongs to no program. When it returns, the thread ends.
 pub type First<S> = fn(&mut At<'_, Top>, &Current<'_, S>, &'static Kernel<S>);
 /// Called once, when every thread sleeps or has ended, and nothing is coming that could wake one: no time
@@ -246,7 +246,7 @@ impl<S: Sys> Kernel<S> {
         sched: &'static Scheduler<S>,
         seed: &Seed,
         times: Times,
-    ) -> Result<&'static Self, NoMemory> {
+    ) -> Result<&'static Self, TakeError> {
         // Before the personalities, because they may want some of it.
         let random = S::memory().keep(at, Random::new())?;
         random.begin(at, seed);
@@ -261,8 +261,8 @@ impl<S: Sys> Kernel<S> {
         sched: &'static Scheduler<S>,
         random: &'static Random<S>,
         times: Times,
-    ) -> Result<Self, NoMemory> {
-        let mut all = Kinds::new(random);
+    ) -> Result<Self, TakeError> {
+        let mut all = Kinds::new(random, times.hz);
         kinds(&mut all, at)?;
         Ok(Kernel {
             kinds: all,
@@ -285,7 +285,7 @@ impl<S: Sys> Kernel<S> {
     }
 }
 /// One that knows who is live. It isn't in the [`Kernel`] itself, which has to fit on a stack while it's made.
-fn pool<S: Sys, T: Pooled>(at: &mut At<'_, Top>) -> Result<&'static Pool<T>, NoMemory> {
+fn pool<S: Sys, T: Pooled>(at: &mut At<'_, Top>) -> Result<&'static Pool<T>, TakeError> {
     let pool = Pool::listed::<S, _>(at)?;
     S::memory().keep(at, pool)
 }
@@ -317,7 +317,7 @@ impl<S: Sys> Kernel<S> {
         id: ThreadId,
         program: Option<Program<S>>,
         begin: Begin<S>,
-    ) -> Result<Ref<Thread<S>>, NoMemory> {
+    ) -> Result<Ref<Thread<S>>, TakeError> {
         let stacks = &S::memory().stacks;
         let mut early = None;
         if wrong!(LaunchLosesItsStack) {

@@ -128,6 +128,9 @@ fn send_all<S: Sys>(
                 }
             });
         }
+        What::File(_, crate::descriptors::Reads::Text(_)) => {
+            return Err(Errno::EINVAL.into());
+        }
         // None of these is ever open for writing.
         What::Input(_) | What::Reading(_) | What::File(..) | What::Folder(..) | What::Place(_) => {
             return Err(Early::Unwritten);
