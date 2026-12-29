@@ -206,6 +206,21 @@ impl<S: Sys> Node<S> {
     pub fn is_made(&self) -> bool {
         matches!(self.0, In::Made(..))
     }
+    /// Whether this node belongs to a packed image.
+    pub fn is_image(&self) -> bool {
+        matches!(self.0, In::Image(..))
+    }
+    /// Checks whether a made-up node's backing entity still exists (`Ok(())` for image nodes).
+    pub fn alive<H: MayWaitForever>(
+        &self,
+        at: &mut At<'_, H>,
+        by: &Asker<'_, S>,
+    ) -> Result<(), FileEnd> {
+        match &self.0 {
+            In::Image(..) => Ok(()),
+            In::Made(tree, key) => tree.alive(&mut at.lend::<Drain>(), by, *key),
+        }
+    }
     /// Whether two nodes identify the exact same node (same tree instance and key, including
     /// `Key::birth` for made-up nodes).
     pub fn same(&self, other: &Node<S>) -> bool {
@@ -274,25 +289,46 @@ impl<S: Sys> Node<S> {
         Ok(())
     }
 
-    /// Generates text for a made-up file (or link) into `to`, starting from `after`.
-    /// Enforces [`MAX_TEXT_LEN`].
-    pub fn text<H: MayWaitForever>(
+    /// Generates all portions of a made-up node's text into `to`, enforcing `limit`.
+    #[inline(never)]
+    pub(crate) fn read_all_text<H: MayWaitForever>(
         &self,
         at: &mut At<'_, H>,
         by: &Asker<'_, S>,
-        after: Mark,
         to: &mut Array<u8, S>,
-    ) -> Result<More, FileEnd> {
+    ) -> Result<(), FileEnd> {
         match &self.0 {
             In::Image(..) => Err(FileEnd::OtherKind),
-            In::Made(tree, key) => {
-                let more = tree.text(&mut at.lend::<ChangeL>(), by, *key, after, to)?;
-                if to.len() > MAX_TEXT_LEN {
-                    return Err(FileEnd::Damaged);
+            In::Made(tree, key) => Self::read_portions(&**tree, *key, at, by, MAX_TEXT_LEN, to),
+        }
+    }
+    #[inline(never)]
+    fn read_portions<H: MayWaitForever>(
+        tree: &dyn MadeUp<S>,
+        key: Key,
+        at: &mut At<'_, H>,
+        by: &Asker<'_, S>,
+        limit: usize,
+        to: &mut Array<u8, S>,
+    ) -> Result<(), FileEnd> {
+        const MAX_PORTIONS: usize = 64;
+        let mut mark = Mark(0);
+        for _ in 0..MAX_PORTIONS {
+            let more = tree.text(&mut at.lend::<ChangeL>(), by, key, mark, to)?;
+            if to.len() > limit {
+                return Err(FileEnd::Damaged);
+            }
+            match more {
+                More::No => return Ok(()),
+                More::Yes(next) => {
+                    if next == mark {
+                        return Err(FileEnd::Damaged);
+                    }
+                    mark = next;
                 }
-                Ok(more)
             }
         }
+        Err(FileEnd::Damaged)
     }
 
     pub fn attr<H: MayWaitForever>(
@@ -494,9 +530,10 @@ impl<S: Sys> Node<S> {
         after: Mark,
         mut each: impl FnMut(&mut At<'_, H>, Listed<'_>) -> ControlFlow<B>,
     ) -> Result<ListedEnd<B>, FileEnd> {
+        const MAX_PORTIONS: usize = 8;
         let mut mark = after;
         let mut portion = Portion::new();
-        loop {
+        for _ in 0..MAX_PORTIONS {
             portion.clear();
             let more = tree.list(&mut at.lend::<Drain>(), by, key, mark, &mut portion)?;
             if portion.is_empty() {
@@ -518,6 +555,7 @@ impl<S: Sys> Node<S> {
                 More::Yes(next) => mark = next,
             }
         }
+        Ok(ListedEnd::More(mark))
     }
     fn list_image<H: MayWaitForever, B>(
         image: ImageBytes,
@@ -666,36 +704,18 @@ impl<S: Sys> Node<S> {
         at: &mut At<'_, H>,
         by: &Asker<'_, S>,
     ) -> Result<Bytes<S>, FileEnd> {
-        const MAX_PORTIONS: usize = 64;
         if tree.attr(&mut at.lend::<Drain>(), by, key)?.kind != Kind::Link {
             return Err(FileEnd::OtherKind);
         }
         let mut buf = Array::new();
-        let mut mark = Mark(0);
-        for _ in 0..MAX_PORTIONS {
-            let more = tree.text(&mut at.lend::<ChangeL>(), by, key, mark, &mut buf)?;
-            if buf.len() > LONGEST_TARGET {
-                return Err(FileEnd::Damaged);
-            }
-            match more {
-                More::No => {
-                    if buf.is_empty() {
-                        return Err(FileEnd::Damaged);
-                    }
-                    if buf.contains(&0) && !wrong!(AZeroIsALetter) {
-                        return Err(FileEnd::Damaged);
-                    }
-                    return Ok(Bytes::from_array(buf));
-                }
-                More::Yes(next) => {
-                    if next == mark {
-                        return Err(FileEnd::Damaged);
-                    }
-                    mark = next;
-                }
-            }
+        Self::read_portions(tree, key, at, by, LONGEST_TARGET, &mut buf)?;
+        if buf.is_empty() {
+            return Err(FileEnd::Damaged);
         }
-        Err(FileEnd::Damaged)
+        if buf.contains(&0) && !wrong!(AZeroIsALetter) {
+            return Err(FileEnd::Damaged);
+        }
+        Ok(Bytes::from_array(buf))
     }
 }
 /// Nothing if that is behind the end.

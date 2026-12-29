@@ -263,7 +263,10 @@ pub(crate) fn walk<S: Sys>(
     let end = walk.goes_on(by)?;
     let writable = mounts.writable(&walk.here.place);
     let there = match end {
-        End::Here => Some(walk.here),
+        End::Here => {
+            walk.here.place.alive_by(by)?;
+            Some(walk.here)
+        }
         End::Nothing => None,
     };
     Ok(Found {

@@ -266,8 +266,13 @@ impl Default for Portion {
 pub trait MadeUp<S: Sys>: Any + Send + Sync {
     /// Stable file identifier for `key`.
     fn id(&self, key: Key) -> FileId;
-    /// Attributes of `key`, or [`FileEnd::Gone`] if the entity no longer exists.
+    /// Attributes of `key` (may still succeed for an open handle whose entity has exited, as for
+    /// `fstat` on a vanished folder; use [`alive`](Self::alive) to check liveness at path lookup).
     fn attr(&self, at: &mut At<'_, Drain>, by: &Asker<'_, S>, key: Key) -> Result<Attr, FileEnd>;
+    /// Whether `key` still exists for path resolution (`Ok(())` or [`FileEnd::Gone`]).
+    fn alive(&self, _at: &mut At<'_, Drain>, _by: &Asker<'_, S>, _key: Key) -> Result<(), FileEnd> {
+        Ok(())
+    }
     /// Parent key of `key` and its own name inside that parent (written to `name`).
     /// Returns `Ok(None)` for the root of this tree.
     fn above(
@@ -334,6 +339,16 @@ impl<S: Sys> Shown<S> {
         fill(&mut fresh)?;
         self.0 = Some(fresh);
         Ok(())
+    }
+    /// Fills this buffer from all portions of a made-up `node`, enforcing [`MAX_TEXT_LEN`] and
+    /// preserving any previous text if generation fails.
+    pub fn fill<H: carrick_sync::MayWaitForever>(
+        &mut self,
+        node: &crate::Node<S>,
+        at: &mut At<'_, H>,
+        by: &Asker<'_, S>,
+    ) -> Result<(), FileEnd> {
+        self.anew(|buf| node.read_all_text(at, by, buf))
     }
 }
 impl<S: Sys> Default for Shown<S> {

@@ -59,6 +59,9 @@ impl<S: Sys> Place<S> {
     pub(crate) fn attr_by(&self, by: &mut impl Loader<S>) -> Result<Attr, FileEnd> {
         self.node().attr_by(by)
     }
+    pub(crate) fn alive_by(&self, by: &mut impl Loader<S>) -> Result<(), FileEnd> {
+        by.file_wait(|at, asker, _| self.0.node().alive(at, asker))
+    }
     pub(crate) fn target_by(&self, by: &mut impl Loader<S>) -> Result<Bytes<S>, FileEnd> {
         self.node().target_by(by)
     }

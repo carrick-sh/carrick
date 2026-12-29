@@ -1814,15 +1814,9 @@ mod made_up_tests {
                 )
                 .unwrap()
                 .unwrap();
-            let mut buf = Array::new();
-            assert_eq!(
-                hello
-                    .node()
-                    .text(cx.at, &nobody, Mark(0), &mut buf)
-                    .unwrap(),
-                More::No
-            );
-            assert_eq!(&*buf, b"hello-1\n");
+            let mut shown = Shown::new();
+            shown.fill(hello.node(), cx.at, &nobody).unwrap();
+            assert_eq!(shown.bytes(), Some(b"hello-1\n".as_slice()));
 
             // Symlink /toy/link target.
             let link = mounts
@@ -1864,12 +1858,9 @@ mod made_up_tests {
                 )
                 .unwrap()
                 .unwrap();
-            let mut who_buf = Array::new();
-            whoami
-                .node()
-                .text(cx.at, &known, Mark(0), &mut who_buf)
-                .unwrap();
-            assert_eq!(&*who_buf, b"caller=42");
+            let mut who_shown = Shown::new();
+            who_shown.fill(whoami.node(), cx.at, &known).unwrap();
+            assert_eq!(who_shown.bytes(), Some(b"caller=42".as_slice()));
 
             // Subfolder upward crossing: /toy/sub -> /toy ("sub") -> / ("toy").
             let sub = mounts
@@ -2119,9 +2110,7 @@ mod made_up_tests {
                         let open1 = Mutex::<Shown<Fake>, PositionL, Fake>::new(Shown::new());
                         open1
                             .with(at, me, Until::default(), |shown, at| {
-                                shown
-                                    .anew(|buf| file1.text(at, &asker1, Mark(0), buf).map(|_| ()))
-                                    .expect("r1 text");
+                                shown.fill(&file1, at, &asker1).expect("r1 text");
                                 assert_eq!(shown.bytes(), Some(b"one\n".as_slice()));
                             })
                             .expect("open1");
@@ -2157,9 +2146,7 @@ mod made_up_tests {
                         let open2 = Mutex::<Shown<Fake>, PositionL, Fake>::new(Shown::new());
                         open2
                             .with(at, me, Until::default(), |shown, at| {
-                                shown
-                                    .anew(|buf| file2.text(at, &asker2, Mark(0), buf).map(|_| ()))
-                                    .expect("r2 text");
+                                shown.fill(&file2, at, &asker2).expect("r2 text");
                                 assert_eq!(shown.bytes(), Some(b"two\n".as_slice()));
                             })
                             .expect("open2");
@@ -2327,6 +2314,116 @@ mod made_up_tests {
                     }
                 }
                 assert_eq!(seen, killed_at, "kill stops listing between empty portions");
+
+                // Part C: single-entry portions also yield ListedEnd::More(next) after MAX_PORTIONS
+                // so a caller breathes even when portions are non-empty.
+                struct OnePerPortion(TreeId);
+                impl Pooled for OnePerPortion {
+                    fn last(&mut self, _: &mut At<'_, Drain>) {}
+                }
+                impl<S: Sys> MadeUp<S> for OnePerPortion {
+                    fn id(&self, _: Key) -> FileId {
+                        FileId {
+                            tree: self.0,
+                            nr: 1,
+                        }
+                    }
+                    fn attr(
+                        &self,
+                        _: &mut At<'_, Drain>,
+                        _: &Asker<'_, S>,
+                        key: Key,
+                    ) -> Result<Attr, FileEnd> {
+                        Ok(Attr {
+                            id: <Self as MadeUp<S>>::id(self, key),
+                            kind: Kind::Folder,
+                            size: 0,
+                            links: 2,
+                            modified: WallTime(0),
+                            runnable: false,
+                            owner: OwnerBytes::ZERO,
+                        })
+                    }
+                    fn above(
+                        &self,
+                        _: &mut At<'_, Drain>,
+                        _: &Asker<'_, S>,
+                        _: Key,
+                        _: &mut NameBuf,
+                    ) -> Result<Option<Key>, FileEnd> {
+                        Ok(None)
+                    }
+                    fn find(
+                        &self,
+                        _: &mut At<'_, Drain>,
+                        _: &Asker<'_, S>,
+                        _: Key,
+                        _: Name<'_>,
+                    ) -> Result<Option<Key>, FileEnd> {
+                        Ok(None)
+                    }
+                    fn list(
+                        &self,
+                        _: &mut At<'_, Drain>,
+                        _: &Asker<'_, S>,
+                        _: Key,
+                        after: Mark,
+                        to: &mut Portion,
+                    ) -> Result<More, FileEnd> {
+                        if after.0 < 20 {
+                            let s = format!("n{}", after.0);
+                            let _ = to.push(
+                                Name::new(s.as_bytes()).unwrap(),
+                                after.0 + 10,
+                                Kind::File,
+                                OwnerBytes::ZERO,
+                                Mark(after.0 + 1),
+                            );
+                            Ok(More::Yes(Mark(after.0 + 1)))
+                        } else {
+                            Ok(More::No)
+                        }
+                    }
+                    fn text(
+                        &self,
+                        _: &mut At<'_, ChangeL>,
+                        _: &Asker<'_, S>,
+                        _: Key,
+                        _: Mark,
+                        _: &mut Array<u8, S>,
+                    ) -> Result<More, FileEnd> {
+                        Err(FileEnd::OtherKind)
+                    }
+                }
+                static ONE_POOL: Pool<OnePerPortion> = Pool::new::<Fake>();
+                let one_tree =
+                    Ref::new(cx.at, &ONE_POOL, OnePerPortion(TreeId::new(0x2_0022))).expect("one");
+                let one_root =
+                    RawNode::made(as_dyn!(one_tree, dyn MadeUp<Fake>), Key::row(ROW_ROOT));
+                let mut mark = Mark(0);
+                let mut yields = 0u64;
+                let mut count = 0u64;
+                loop {
+                    match one_root
+                        .list(cx.at, &asker, mark, Until::default(), |_, _| {
+                            count += 1;
+                            ControlFlow::<()>::Continue(())
+                        })
+                        .expect("list one-per-portion")
+                    {
+                        ListedEnd::More(next) => {
+                            yields += 1;
+                            mark = next;
+                        }
+                        ListedEnd::Done => break,
+                        ListedEnd::Break(()) => panic!("unexpected break"),
+                    }
+                }
+                assert_eq!(count, 20, "all 20 single-entry portions listed");
+                assert!(
+                    yields >= 2,
+                    "single-entry portions must yield after MAX_PORTIONS (got {yields})"
+                );
             },
         );
     }
@@ -2598,6 +2695,14 @@ mod made_up_tests {
                     owner: OwnerBytes::ZERO,
                 })
             }
+            fn alive(
+                &self,
+                _: &mut At<'_, Drain>,
+                by: &Asker<'_, S>,
+                _: Key,
+            ) -> Result<(), FileEnd> {
+                self.allow(by)
+            }
             fn above(
                 &self,
                 _: &mut At<'_, Drain>,
@@ -2753,11 +2858,8 @@ mod made_up_tests {
                     sub.called(cx.at, who, Until::default()),
                     Err(FileEnd::Gone)
                 ));
-                let mut buf = Array::new();
-                assert!(matches!(
-                    file.text(cx.at, who, Mark(0), &mut buf),
-                    Err(FileEnd::Gone)
-                ));
+                let mut s = Shown::new();
+                assert!(matches!(s.fill(&file, cx.at, who), Err(FileEnd::Gone)));
                 assert!(matches!(
                     link.target(cx.at, who, Until::default()),
                     Err(FileEnd::Gone)
@@ -2771,11 +2873,9 @@ mod made_up_tests {
                 file.attr(cx.at, &good, Until::default()),
                 Err(FileEnd::Gone)
             ));
-            let mut buf = Array::new();
-            assert!(matches!(
-                file.text(cx.at, &good, Mark(0), &mut buf),
-                Err(FileEnd::Gone)
-            ));
+            let mut s = Shown::new();
+            assert!(matches!(s.fill(&file, cx.at, &good), Err(FileEnd::Gone)));
+            assert!(matches!(file.alive(cx.at, &good), Err(FileEnd::Gone)));
             assert!(matches!(
                 link.target(cx.at, &good, Until::default()),
                 Err(FileEnd::Gone)
@@ -2945,11 +3045,15 @@ mod made_up_tests {
                 node(ROW_HUGE_LINK).target(cx.at, &asker, Until::default()),
                 Err(FileEnd::Damaged)
             ));
-            let mut buf = Array::new();
+            let mut s = Shown::new();
             assert!(matches!(
-                node(ROW_HUGE_FILE).text(cx.at, &asker, Mark(0), &mut buf),
+                s.fill(&node(ROW_HUGE_FILE), cx.at, &asker),
                 Err(FileEnd::Damaged)
             ));
+            // Multi-portion file text is joined by Shown::fill.
+            s.fill(&node(ROW_TWO_PART_LINK), cx.at, &asker)
+                .expect("Shown::fill joins multi-portion text");
+            assert_eq!(s.bytes(), Some(b"/first/second".as_slice()));
             assert!(matches!(
                 node(ROW_EMPTY_ABOVE).called(cx.at, &asker, Until::default()),
                 Err(FileEnd::Damaged)
@@ -3014,7 +3118,7 @@ mod made_up_tests {
                 OwnerBytes::ZERO,
                 Mark(99)
             ),
-            "17th entry returns false when Portion is full"
+            "entry past MAX_ENTRIES returns false when Portion is full"
         );
     }
 }
