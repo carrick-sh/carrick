@@ -543,7 +543,8 @@ impl<K: Kind<S>, S: Sys> Turn<'_, K, S> {
         let entry = Ref::new(at, &of.from.entries, entry)?;
         let (room, place) = (Vacant::new(at), Vacant::new(at));
         if wrong!(AnEntryWithoutRoomStays) && (room.is_err() || place.is_err()) {
-            core::mem::forget(entry.clone())
+            #[expect(clippy::mem_forget, reason = "that's the mistake")]
+            mem::forget(entry.clone())
         }
         let (room, place) = (room?, place?);
         let kept = Kept {
