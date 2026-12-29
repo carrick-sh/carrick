@@ -720,8 +720,16 @@ impl<'a, S: Sys> Cx<'a, S> {
                 match done {
                     Ok(refusal) => {
                         let is_forgotten = match refusal {
-                            Refusal::Repaired => false,
+                            Refusal::Repaired => {
+                                if wrong!(NoFaultIsAnErrand) {
+                                    S::is_about_nothing()
+                                }
+                                false
+                            }
                             Refusal::OldEntry => {
+                                if !wrong!(AnOldEntryIsAnErrand) {
+                                    S::is_about_nothing()
+                                }
                                 count::<S>(Count::StaleRefusal);
                                 wrong!(AnOldEntryIsNoFault)
                             }
