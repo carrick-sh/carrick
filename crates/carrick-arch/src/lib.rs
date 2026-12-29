@@ -286,6 +286,14 @@ pub trait UserRegs: Clone + Send + 'static {
     fn start(pc: UserVa, sp: UserVa) -> Self;
     /// Wherever the program jumped, so it may be no user address at all.
     fn pc(&self) -> u64;
+    /// The program's stack pointer register (may be any 64-bit value).
+    ///
+    /// Bare: raw register word.
+    fn sp(&self) -> u64;
+    /// The call number and up to six argument registers in this CPU's calling convention.
+    ///
+    /// Bare: raw register words.
+    fn call_words(&self) -> (u64, [u64; 6]);
 }
 
 /// How this CPU writes one page-table entry. Both CPUs have four levels of 512.

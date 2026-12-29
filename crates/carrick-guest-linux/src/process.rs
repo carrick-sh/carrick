@@ -242,6 +242,7 @@ where
 ///
 /// What others may see of it comes at the end, when nothing can fail any more: the number in its maker's memory, and then the thread. So
 /// whoever shares this memory finds the number there, also the thread itself.
+#[inline(never)]
 fn new_thread<S: Sys>(
     cx: &mut Cx<'_, S>,
     me: &LinuxThread<S>,

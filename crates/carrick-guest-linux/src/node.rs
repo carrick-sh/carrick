@@ -13,13 +13,24 @@ use carrick_files::{
     Asker, Attr, BadImage, FileEnd, FileId, Key, Listed, ListedEnd, MadeUp, Mark, Name,
     PlaceCalled, ReadEnd, TreeSize, Writable,
 };
-use carrick_linux_abi::Errno;
+use carrick_kernel::WaitingIn;
+use carrick_linux_abi::{Errno, Tid};
 use carrick_mem::{
     AccessError, Bytes, ImageBytes, MemObject, Pooled, Ref, Sys, Transfer, UserRange,
 };
 use carrick_sync::{At, Current, Drain, Top, Until};
 use carrick_wire::{must, stop, wrong};
 use core::ops::ControlFlow;
+
+/// Context passed through [`Asker::who`] when generating a made-up file's text.
+///
+/// Carries the calling thread's PID/TID and its own active call registers so self-reads of
+/// `/proc/self/syscall` report the real `read`/`pread64`/`readv` call without inventing numbers.
+#[derive(Clone, Copy)]
+pub(crate) struct TextAsker {
+    pub(crate) tid: Tid,
+    pub(crate) call: WaitingIn,
+}
 
 /// A node in an image or filesystem whose waiting operations always honor fatal signals.
 #[repr(transparent)]
@@ -79,11 +90,32 @@ impl<S: Sys> Place<S> {
         &self,
         at: &mut W,
         me: &LinuxThread<S>,
+        call: WaitingIn,
         shown: &mut Shown<S>,
     ) -> Result<(), NodeEnd> {
-        wait_file(at, me, |tok, asker, _until| {
-            shown.fill(self.0.node(), tok, asker)
-        })
+        let who = TextAsker {
+            tid: me.family.called.tid(),
+            call,
+        };
+        let mut non_wait = None;
+        let got = signal::wait_until_fatal(at, me, |at, _fatal| {
+            at.with_wait(|tok, current, _, _| {
+                let asker = Asker::new(current, &who);
+                match shown.fill(self.0.node(), tok, &asker) {
+                    Ok(()) => Ok(Some(())),
+                    Err(FileEnd::Ended(why)) => Err(why),
+                    Err(other) => {
+                        non_wait = Some(other);
+                        Ok(None)
+                    }
+                }
+            })
+        });
+        match got {
+            Ok(Some(())) => Ok(()),
+            Ok(None) => Err(NodeEnd::File(must(non_wait, "non-wait error recorded"))),
+            Err(early) => Err(NodeEnd::Early(early)),
+        }
     }
     pub(crate) fn into_node(self) -> Node<S> {
         Node(self.0.into_node())

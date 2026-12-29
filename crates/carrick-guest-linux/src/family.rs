@@ -10,7 +10,9 @@ use super::{
     tests_beside, wrong,
 };
 use carrick_arch::UserVa;
-use carrick_kernel::{CpuSet, ForkReady, Forked, Process, SiblingReady, Sole, Spent, Thread, Used};
+use carrick_kernel::{
+    CpuSet, ForkReady, Forked, Process, SiblingReady, Sole, Spent, Thread, Used, WaitingIn,
+};
 use carrick_linux_abi::{
     AtItsParentsEnd, Errno, Group, Orphans, Pid, Sees, Session, Signal, Status, ThreadName, Tid,
     ToGroup, WaitOptions, Whom, Word, Worker,
@@ -4112,6 +4114,15 @@ impl<S: Sys> Known<S> {
 /// Maximum number of `Known::people` entries scanned in one `FamilyL` hold for `/proc` listings.
 const PROC_SCAN_LIMIT: usize = 64;
 
+/// Snapshot of a thread's active system call for `/proc/<pid>/syscall` and
+/// `/proc/<pid>/task/<tid>/syscall` (`proc_pid_syscall(5)`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ProcSyscall {
+    Running,
+    Waiting(WaitingIn),
+    Zombie,
+}
+
 impl<S: Sys> Family<S> {
     /// Planted mistake `AProcessKeepsItsProc`: holds a self-reference in `Known` so the container's
     /// `/proc` / `Family` ring never tears down.
@@ -4260,6 +4271,49 @@ impl<S: Sys> Family<S> {
                     } else {
                         None
                     }
+                }
+                Person::Comes | Person::Thread { .. } | Person::OnlyAName(_) => None,
+            }
+        })
+    }
+
+    /// Single-hold snapshot of `target` for `/proc/.../syscall` under `FamilyL -> SignalsL`
+    /// (or `FamilyL` alone for a zombie). Never wakes, stops, or waits for any thread.
+    ///
+    /// When `self_call` is `Some((asker_tid, call))` and `target` is that same live thread,
+    /// returns `ProcSyscall::Waiting(call)` using the caller's own active call registers.
+    pub(crate) fn proc_syscall(
+        &self,
+        at: &mut At<'_, Drain>,
+        target: ProcNamed,
+        self_call: Option<(Tid, WaitingIn)>,
+    ) -> Option<ProcSyscall> {
+        self.known.with(at, |known, at| {
+            let checked = known.check_named(target)?;
+            match &checked.owner.person {
+                Person::Left { .. } => {
+                    if !checked.is_leader {
+                        return None;
+                    }
+                    Some(ProcSyscall::Zombie)
+                }
+                Person::Lives { member, main, .. } => {
+                    let nth = checked.nth.unwrap_or(*main);
+                    let Some(waiting) = member.signals.proc_thread_syscall(at, nth) else {
+                        return checked.is_leader.then_some(ProcSyscall::Zombie);
+                    };
+                    if let Some((asker_tid, call)) = self_call
+                        && checked.tid == asker_tid
+                    {
+                        return Some(ProcSyscall::Waiting(call));
+                    }
+                    if wrong!(ProcSyscallAlwaysRunning) {
+                        return Some(ProcSyscall::Running);
+                    }
+                    Some(match waiting {
+                        Some(w) => ProcSyscall::Waiting(w),
+                        None => ProcSyscall::Running,
+                    })
                 }
                 Person::Comes | Person::Thread { .. } | Person::OnlyAName(_) => None,
             }

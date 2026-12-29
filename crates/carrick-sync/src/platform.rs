@@ -92,6 +92,11 @@ pub unsafe trait Platform: Sized + 'static {
     /// so the kernel's idle checker notices a CPU that went on without taking the kernel's lock.
     #[inline]
     fn fast_path_check() {}
+    /// Memory fence; overridden by the loom platform so the model checks fence synchronization.
+    #[inline]
+    fn fence(o: Ordering) {
+        core::sync::atomic::fence(o)
+    }
 }
 
 /// After somebody has begun to wait for a time.
