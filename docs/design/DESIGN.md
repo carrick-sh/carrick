@@ -355,7 +355,7 @@ impl<T: State, L: Spin> Gate<T, L> {  // `Spin`: a spinlock's own level, after `
     pub fn enrol<O: Observer<T>, H: Level>(&self, at: &mut At<H>, owner: &O::Ref, node: fn(&O) -> &Node<T>, want: T::Want);
     pub fn withdraw<H: Level>(&self, at: &mut At<H>, node: &Node<T>) -> Option<T::Got>;
     pub fn check<H: Level>(&self, at: &mut At<H>, node: &Node<T>, out: &mut dyn fmt::Write) -> Waits;  // for the idle check
-}  // also wait_unless (futex), pulse (FUTEX_WAKE), pulse_and_requeue (FUTEX_CMP_REQUEUE), wait_any, and wait_or_any (this gate and a set, SLICE5.md 5.W)
+}  // also wait_unless (futex), pulse, hold_two (one hold of two gates, and a walk along their queues that looks at a few: FUTEX_WAKE and FUTEX_CMP_REQUEUE), wait_any, and wait_or_any (this gate and a set, SLICE5.md 5.W)
 pub trait Observer<T: State>: Send + Sync { type Ref: Keep<Self>; fn granted(this: &Self::Ref, at: &mut At<Drain>, got: T::Got); }  // `Ref` is ours, which sync can't name
 pub enum Ended { Killed(Killed), Attention(Attention), TimedOut }
 pub enum Waits { No, Rightly, Overlooked }  // from Gate::check, and from Word::check, which is unsafe: every CPU must be idle

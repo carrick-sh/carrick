@@ -628,23 +628,32 @@ impl<const SHIPS: bool> World<SHIPS> {
             5 | 6 => {
                 let (from, to) = (&self.futex[one_of(rng, 2)], &self.futex[one_of(rng, 2)]);
                 let (key, budget) = (rng.below(2) as u8, rng.below(3) as u32);
-                let set = |b: &mut Bucket| {
-                    *b = Bucket {
+                let moves = rng.below(3) as u32;
+                let mut left = ToFind {
+                    wakes: budget,
+                    moves,
+                };
+                let woken = from.hold_two(to, at, u32::MAX, |both| {
+                    *both.states().0 = Bucket {
                         key,
                         budget,
                         woken: 0,
                     };
-                    Ok::<_, std::convert::Infallible>(())
-                };
-                let clear = |b: &mut Bucket| {
-                    b.budget = 0;
-                    b.woken
-                };
-                let pick = |k: &u8| (*k == key).then_some(1 - key);
-                let moves = rng.below(3) as u32;
-                let Ok((woken, moved)) = from.pulse_and_requeue(to, at, moves, set, pick, clear);
+                    let begins = Begins::AtTheFront;
+                    let end = both.walk(Side::One, begins, &mut left, |_, k| {
+                        if *k == key {
+                            Meets::This(1 - key)
+                        } else {
+                            Meets::NotThis
+                        }
+                    });
+                    assert_eq!(end, Walked::ToItsEnd);
+                    let (bucket, _) = both.states();
+                    bucket.budget = 0;
+                    bucket.woken
+                });
                 add(&n.woken, woken);
-                add(&n.moved, moved)
+                add(&n.moved, moves - left.moves)
             }
             7 => Taker::turn(&takers[one_of(rng, takers.len())], at, rng.below(3) != 0),
             8 => {

@@ -104,15 +104,35 @@ carrick_wire::mistakes! {
     /// A pulse changes the state and changes it back, and nobody was let go in between.
     PulseWithoutLaw => ["carrick-sync model::threads::many::futex"
         says "I2: somebody waits for what is there"];
-    /// The same for a requeue, which wakes some before it moves the others.
-    RequeueWakesWithoutLaw => ["carrick-sync model::threads::many::requeue_wakes_too"
-        says "I2: somebody waits for what is there"];
     /// Whoever was moved to where he could go at once still waits.
-    RequeueMovesWithoutLaw => [
+    TwoAreHeldWithoutLaw => [
         "carrick-sync model::threads::many::moved_to_a_ready_gate"
             says "I2: somebody waits for what is there",
         "carrick-sync model::threads::many::moved_within_a_ready_gate"
             says "I2: somebody waits for what is there"];
+    /// Whoever stood where a walk goes on has left, and nobody has moved the walk on.
+    AWalkGoesOnAtOneWhoLeft => [
+        "carrick-sync gate::looks::a_walk_goes_on_where_it_stopped" says "it hasn't found the last one"];
+    /// Each hold of a walk begins at the front again, and gets no further than the last one.
+    EachHoldBeginsAtTheFront => [
+        "carrick-sync gate::looks::a_walk_goes_on_where_it_stopped" says "a walk gets no further"];
+    /// One hold looks at everybody.
+    OneHoldLooksAtAll => [
+        "carrick-sync gate::looks::a_walk_goes_on_where_it_stopped" says "one hold looks at",
+        "carrick-ladder futexes::a_hold_looks_at_a_few_sleepers" says "one hold looks at"];
+    /// Whoever waits for a turn stands behind the crowd. So nobody ever gives it the turn, because nobody looks there.
+    TheLineIsBehindTheCrowd => [
+        "carrick-sync gate::looks::nobody_looks_at_the_crowd" says "I2: somebody waits for what is there"];
+    /// The wait of a sleeper is over already, and a wake for one is used up on it.
+    AWakeCountsWhoHasGone => [
+        "carrick-kernel model::by_key::many::a_wake_of_one_beside_a_time" says "a thread sleeps for ever",
+        "carrick-kernel model::by_key::ships::a_wake_of_one_beside_a_time" says "a thread sleeps for ever"];
+    /// A wake wakes a sleeper that is about to sleep on, and doesn't count it.
+    WakeDoesntCountRearmable => [
+        "carrick-kernel model::by_key::many::a_wake_counts_a_rearming_sleeper"
+            says "a wake must count a rearming sleeper as woken",
+        "carrick-kernel model::by_key::ships::a_wake_counts_a_rearming_sleeper"
+            says "a wake must count a rearming sleeper as woken"];
     /// New waiters join at the front of the queue instead of the back.
     LifoQueue => [
         "carrick-sync model::threads::many::served_in_order" says "a thread sleeps for ever",
@@ -175,14 +195,6 @@ carrick_wire::mistakes! {
     /// Waiting on several, a kill is only noted.
     AnyIgnoresAKill => ["carrick-sync model::threads::many::any_killed"
         says "a thread sleeps for ever"];
-    /// A requeue comes to the waiters that it has just put at the end of the same queue.
-    RequeueMovesTwice => ["carrick-sync model::threads::many::requeue_to_the_same_word"
-        says "I9: a waiter was moved more than once",
-        "carrick-sync gate::looks::futexes_do_as_a_list_does"
-            says "how many have moved"];
-    /// A requeue ends at the waiter that was the last one, but only if that one moves too.
-    TheLastWaiterMustMove => ["carrick-sync model::threads::many::requeue_to_the_same_word"
-        says "I9: a waiter was moved more than once"];
     /// A thread waits in several places. The idle check goes by the last one that it looks at.
     TheLastPlaceDecides => ["carrick-sync model::threads::many::idle_check"
         says "nobody saw that a wake was lost"];
@@ -210,7 +222,7 @@ carrick_wire::mistakes! {
     /// A wake has found all that it wanted, and still looks at everybody else.
     OverIsNeverAsked => [
         "carrick-sync gate::looks::a_wake_of_one_looks_at_few" says "looks to wake 1",
-        "carrick-sync gate::looks::a_new_sleeper_walks_past_nobody" says "idle hold walks past nobody"];
+        "carrick-sync gate::looks::nobody_looks_at_the_crowd" says "a hold that has no turn to give looks at the line"];
     /// A sorted queue keeps scanning past the first non-ready waiter instead of stopping.
     SortedScansAll => [
         "carrick-sync gate::looks::a_sorted_queue_stops_at_the_first_not_ready"

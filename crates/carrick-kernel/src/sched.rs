@@ -606,6 +606,11 @@ unsafe impl<A: Arch> Platform for Real<A> {
         };
         tries < 100 && A::cpu().pending.load(Relaxed) & !can_wait == 0
     }
+    fn looks_at_one() {
+        if cfg!(debug_assertions) {
+            A::looks_at_one()
+        }
+    }
     fn stumbles(what: Stumble) -> bool {
         cfg!(carrick_planted) && errand::<A>().is_some_and(|errand| errand.stumbles(what))
     }

@@ -856,6 +856,10 @@ impl<'a, S: Sys> Exiting<'a, S> {
     pub fn at(&mut self) -> At<'_, Drain> {
         self.at.lend()
     }
+    /// For a wait that ends by itself, such as one for a turn. It's killed already, so nothing else would end it.
+    pub fn may_sleep(&mut self) -> (&mut At<'a, Top>, &Current<'a, S>) {
+        (&mut self.at, &self.me)
+    }
     /// Whether the whole process is on its way out, and not only this thread. If one of its threads is about to run another program, only the
     /// others go.
     pub fn its_process_ends(&mut self) -> bool {

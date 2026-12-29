@@ -951,6 +951,12 @@ impl FakeCpu {
 static LOCKS: AtomicU64 = AtomicU64::new(0);
 /// How often that was the kernel's.
 static KERNELS_LOCKS: AtomicU64 = AtomicU64::new(0);
+/// The most places in a gate's queue that a CPU has looked at in one hold, since somebody asked last.
+static MOST_LOOKS: AtomicU64 = AtomicU64::new(0);
+std::thread_local! {
+    /// How many this CPU has looked at since it took its last spinlock.
+    static LOOKS_IN_THIS_HOLD: Cell<u64> = const { Cell::new(0) };
+}
 /// The frames of the stack at each place, until a flush after its end is over.
 static STACK_AT: [StackAt; FakeCpu::STACKS] = [const { Mutex::new(None) }; FakeCpu::STACKS];
 type StackAt = Mutex<Option<[Frame; KernelStack::PAGES]>>;
@@ -1186,9 +1192,15 @@ unsafe impl Arch for FakeCpu {
     }
     fn has_the_lock(of: LockOf) {
         LOCKS.fetch_add(1, Relaxed);
+        LOOKS_IN_THIS_HOLD.set(0);
         if of == LockOf::TheKernel {
             KERNELS_LOCKS.fetch_add(1, Relaxed);
         }
+    }
+    fn looks_at_one() {
+        let looks = LOOKS_IN_THIS_HOLD.get() + 1;
+        LOOKS_IN_THIS_HOLD.set(looks);
+        MOST_LOOKS.fetch_max(looks, Relaxed);
     }
     fn in_fork() {
         machine().stop_if_held(Host::IN_FORK, 1)

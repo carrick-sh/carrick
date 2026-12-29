@@ -451,6 +451,12 @@ impl Host {
     pub fn kernels_locks(&self) -> u64 {
         super::KERNELS_LOCKS.load(std::sync::atomic::Ordering::Relaxed)
     }
+    /// The most places in a gate's queue that a CPU has looked at in one hold, since this was asked last. Exact while the kernel sleeps.
+    ///
+    /// Bare: a count of looks.
+    pub fn take_most_looks(&self) -> u64 {
+        super::MOST_LOOKS.swap(0, std::sync::atomic::Ordering::Relaxed)
+    }
     /// How often each [`Count`] has happened, in its order. Exact while the kernel sleeps.
     pub fn counts(&self) -> [u64; Count::ALL] {
         counts(&self.machine.ram, self.machine.record())
