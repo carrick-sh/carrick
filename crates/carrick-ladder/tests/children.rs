@@ -476,8 +476,8 @@ fn each_measured_program_runs() {
         let mut ran = 0;
         for timed in programs::MEASURED {
             let once = programs::Rounds(1);
-            let (few, want) = match (timed.touches, timed.pairs, timed.alone) {
-                (Some(touches), None, None) => {
+            let (few, want) = match (timed.touches, timed.pairs) {
+                (Some(touches), None) => {
                     // An eighth of its pages, because our own arm64 CPU has to get through them too.
                     let touches = programs::Touches { mib: 32, ..touches };
                     let few = programs::Timed {
@@ -487,26 +487,12 @@ fn each_measured_program_runs() {
                     };
                     (few, touches.says(once))
                 }
-                (None, Some(pairs), None) => {
+                (None, Some(pairs)) => {
                     let few = programs::Timed {
                         rounds: Some(once),
                         ..*timed
                     };
                     (few, programs::pairs_says(once, pairs))
-                }
-                (None, None, Some(alone)) => {
-                    let few = programs::Timed {
-                        rounds: Some(once),
-                        ..*timed
-                    };
-                    (few, programs::bytes_alone_says(once, alone))
-                }
-                (None, None, None) if matches!(timed.runs, programs::Runs::Line(..)) => {
-                    let few = programs::Timed {
-                        rounds: Some(once),
-                        ..*timed
-                    };
-                    (few, "1 rounds\n".to_owned())
                 }
                 _ => panic!("{} is not a known measured row", timed.name),
             };
@@ -524,15 +510,45 @@ fn each_measured_program_runs() {
         assert_eq!(ran, programs::MEASURED.len(), "measured rows that ran")
     })
 }
+/// Each 8-CPU row that closes slice 5 (`programs::TIMED_EIGHT`) runs on carrick and checks its own output, once.
+#[test]
+fn each_eight_cpu_program_runs() {
+    alone(|| {
+        let mut ran = 0;
+        for timed in programs::TIMED_EIGHT {
+            let once = programs::Rounds(1);
+            let few = programs::Timed {
+                rounds: Some(once),
+                ..*timed
+            };
+            let want = match timed.alone {
+                Some(alone) => programs::bytes_alone_says(once, alone),
+                None if matches!(timed.runs, programs::Runs::Line(..)) => "1 rounds\n".to_owned(),
+                None => panic!("{} is not a known 8-CPU row", timed.name),
+            };
+            let machine = machine(4, MEMORY);
+            let running = machine.run(launch_timed(&few).expect("its image"));
+            let output = running.expect("a launch").wait_with_output();
+            let output = output.expect("it runs");
+            let end = status(output.end);
+            let says = String::from_utf8_lossy(&output.stdout.bytes);
+            assert_eq!(end, RecordStatus::Exited(0), "{}: {says}", few.name);
+            assert_eq!(says, want, "{}", few.name);
+            stop(machine);
+            ran += 1
+        }
+        assert_eq!(ran, programs::TIMED_EIGHT.len(), "8-CPU rows that ran")
+    })
+}
 /// Exact counts for `bytes-8-alone`: 8 processes writing and reading 1 byte on their own pipe make
 /// 16 syscalls per round, 0 wakes, and 0 trips to the host.
 #[test]
 fn bytes_alone_exact_counts() {
     alone(|| {
-        let base = programs::MEASURED
+        let base = programs::TIMED_EIGHT
             .iter()
             .find(|timed| timed.name == "bytes-8-alone")
-            .expect("bytes-8-alone is in MEASURED");
+            .expect("bytes-8-alone is in TIMED_EIGHT");
         let run_rounds = |rounds: u32| {
             let timed = programs::Timed {
                 rounds: Some(programs::Rounds(rounds)),

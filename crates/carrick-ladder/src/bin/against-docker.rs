@@ -2,13 +2,14 @@
 //! turns, ten times each. A slice closes only when this ends with 0 for all of them, on KVM and on a Mac: DESIGN.md, D7.
 //!
 //! ```sh
-//! cargo run --locked --release -p carrick-ladder --bin against-docker            # all of them
+//! cargo run --locked --release -p carrick-ladder --bin against-docker            # all 2-CPU rows (at most 2× Docker)
+//! cargo run --locked --release -p carrick-ladder --bin against-docker --cpus=8   # all 8-CPU rows of slice 5 (at most 4× Docker)
 //! cargo run --locked --release -p carrick-ladder --bin against-docker calls      # only these
 //! cargo run --locked --release -p carrick-ladder --bin against-docker forks=90000   # with so many rounds
 //! cargo run --locked --release -p carrick-ladder --bin against-docker --cpus=4 touches-1 touches-4    # what a new page costs
 //! ```
 //!
-//! Each side has two CPUs, unless whoever names the programs also says `--cpus=4`, or another number.
+//! Each side has two CPUs, unless whoever names the programs also says `--cpus=4`, or asks for slice 5's 8-CPU rows with `--cpus=8`.
 //!
 //! **`touches-1` to `touches-8` and `pairs-1`, `pairs-4`** aren't judged, and run only for whoever names them: `programs::MEASURED`.
 //! They say how long one new page or one wake in a pair took on each side. `docs/design/SLICE4.md`, section 4, says what is good enough.
@@ -42,12 +43,13 @@ use carrick_ladder::{
     images::Official,
     native::{Linux, RecordStatus},
     programs::{
-        self, Finds, MEASURED, Rounds, Runs, Spec, Starts, TIMED, TIMES, TargetArch, Timed,
+        self, Finds, MEASURED, Rounds, Runs, Spec, Starts, TIMED, TIMED_EIGHT, TIMES, TargetArch,
+        Timed,
     },
     run::{launch, launch_timed, status},
     times::{
         Alone, Answer, Asked, Calls, InDocker, MEMORY, Measured, OnCarrick, Right, Run, Setting,
-        TURNS, by_turns, commit_of, has_small_pages, judge,
+        TURNS, by_turns, commit_of, has_small_pages, judge_at,
     },
 };
 use carrick_wire::Count;
@@ -99,11 +101,11 @@ fn times_them() -> Result<Answer, String> {
         }
         [..] => return Err(format!("{cpus:?}: how many does a side have?")),
     };
-    if cpus != CPUS && matches!(asked, Asked::All) {
+    let Some(programs) = asked.programs_with(cpus) else {
         return Err(format!(
-            "a slice closes with {CPUS} CPUs on each side. Name the programs that should have {cpus}"
+            "a slice closes with {CPUS} or 8 CPUs on each side. Name the programs that should have {cpus}"
         ));
-    }
+    };
     let _alone = Alone::new(Path::new(Alone::PLACE)).map_err(|why| why.to_string())?;
     let others = docker(&["ps", "--quiet"]);
     if !others.is_empty() {
@@ -166,7 +168,7 @@ Where that has `seccomp`, and not `unconfined`, Linux looks at each of their cal
     let halted = first.shutdown(Duration::ZERO);
     halted.map_err(|why| format!("carrick's first machine doesn't halt: {why}"))?;
 
-    let images = Images::new(side.clone(), &asked.programs());
+    let images = Images::new(side.clone(), &programs);
     let setting = images.setting();
     println!(
         "Docker's Linux gives huge pages: {setting:?}. Each turn says how many it handed out meanwhile, to anybody. If another program
@@ -182,7 +184,7 @@ got some of them, the timed one had fewer, and nobody can tell."
         )
     };
     let mut answers = Vec::new();
-    for timed in asked.programs() {
+    for timed in programs {
         if let Some(why) = has_small_pages(&timed, setting)
             && looks.is_empty()
         {
@@ -196,7 +198,7 @@ got some of them, the timed one had fewer, and nobody can tell."
             println!("{measured}");
             continue;
         }
-        let judged = judge(&turns, timed.rounds).beside_huge_pages(&timed, &turns);
+        let judged = judge_at(&turns, timed.rounds, timed.limit).beside_huge_pages(&timed, &turns);
         println!("{judged}");
         answers.push(judged.answer);
         if let Some(touch) = timed.first_touch() {
@@ -226,7 +228,7 @@ fn timed(word: &str) -> Result<Timed, String> {
         Some((name, rounds)) => (name, Some(rounds)),
         None => (word, None),
     };
-    let all = || TIMED.iter().chain(MEASURED);
+    let all = || TIMED.iter().chain(TIMED_EIGHT).chain(MEASURED);
     let Some(&timed) = all().find(|timed| timed.name == name) else {
         let all: Vec<_> = all().map(|timed| timed.name).collect();
         return Err(format!("{name} isn't one of the timed programs: {all:?}"));
