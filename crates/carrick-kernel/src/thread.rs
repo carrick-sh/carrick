@@ -341,6 +341,10 @@ impl<S: Sys> ActiveSpace<S> {
     /// Neither uses it any more.
     fn leave(self, thread: &Thread<S>, at: &mut At<'_, Top>) {
         thread.space.store(null_mut(), Relaxed);
+        #[cfg(carrick_planted)]
+        if wrong!(OnlyALoneCpuLetsGo) && thread.kernel().cpus(at).each().nth(1).is_some() {
+            return;
+        }
         let (cpu, _) = ThisCpu::<S>::here(at);
         if !wrong!(CpuKeepsADeadSpace) {
             cpu.leave_space();

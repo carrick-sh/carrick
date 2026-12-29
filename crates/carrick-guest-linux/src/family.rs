@@ -4,16 +4,16 @@
 //! in `carrick-kernel` can run this very file, by its path. Whatever this takes from its own crate comes through the first `use`,
 //! and the model has something there that goes by the same name.
 use super::{
-    about::{About, EVERYBODY, Memory, OfTheMemory},
+    about::{About, Memory, OfTheMemory},
     fewer_in_the_model,
-    signal::{self, FromAChild, ItsPlace, Nth, Numbered, Sent},
+    signal::{self, FromAChild, ItsPlace, Message, Nth, Numbered, Sender, Sent},
     tests_beside, wrong,
 };
 use carrick_arch::UserVa;
 use carrick_kernel::{CpuSet, ForkReady, Forked, Process, SiblingReady, Sole, Spent, Thread, Used};
 use carrick_linux_abi::{
-    AtItsParentsEnd, ChildNews, Errno, Group, Orphans, Pid, Sees, Session, Signal, Status, Tid,
-    ToGroup, WaitOptions, Whom, Word, Worker,
+    AtItsParentsEnd, Errno, Group, Orphans, Pid, Sees, Session, Signal, Status, Tid, ToGroup,
+    WaitOptions, Whom, Word, Worker,
 };
 use carrick_mem::{Map, NoMemory, Pool, Pooled, Ref, Row, Sys, TakeError, Vacant};
 use carrick_sync::{
@@ -61,6 +61,8 @@ impl<S: Sys> Families<S> {
         let about = Ref::new(at, &self.abouts, About::first(memory))?;
         self.member(at, family, Pid::FIRST, signals, about)
     }
+    // In a function of its own, or `first` would have room for the process's signals twice on its stack: once by themselves, and once in here.
+    #[inline(never)]
     fn member(
         &'static self,
         at: &mut At<'_, Top>,
@@ -753,8 +755,11 @@ impl<S: Sys> Known<S> {
         // Only an orphan's changes, and this one's parent lives.
         let own = parent.children.with(at, |all, _| all.at_its_end(pid));
         let own = own.or_else(|| wrong!(NoSignalIsSigchld).then_some(Signal::SIGCHLD));
-        let about = ChildNews::new(pid, EVERYBODY, over.how);
-        let mut sent = FromAChild::new(own, Some(about));
+        let about = Sender::AnEnd {
+            child: pid,
+            how: over.how,
+        };
+        let mut sent = FromAChild::new(own, about);
         // The orphans come first, as on real Linux, and one SIGCHLD is for all of them.
         if let TheOrphans::AreItsOwnNow(Some(orphan)) = orphans
             && !wrong!(ItsOwnSignalHidesTheOrphans)
@@ -780,7 +785,7 @@ impl<S: Sys> Known<S> {
         &self,
         at: &mut At<'_, FamilyL>,
         heir: &Ref<Member<S>>,
-        about: Option<ChildNews>,
+        about: Option<Sender>,
         budget: &mut signal::Budget,
         unfinished: &mut Unfinished<S>,
     ) {
@@ -805,10 +810,11 @@ impl<S: Sys> Known<S> {
         &self,
         at: &mut At<'_, FamilyL>,
         who: Pid,
+        parent: Pid,
         budget: &mut signal::Budget,
     ) -> Option<Told<S>> {
         let child = self.living(who).filter(|_| !wrong!(ADeathIsNoSignal))?;
-        let rest = (child.signals).hears_of_its_parent(at, self.process(who), budget)?;
+        let rest = (child.signals).hears_of_its_parent(at, self.process(who), parent, budget)?;
         Some((child.clone(), rest))
     }
     /// Who gets the children of whoever is just [`Leaving`]: the nearest above it that wants orphans, or else the first process.
@@ -1131,10 +1137,11 @@ impl<S: Sys> Leaving<S> {
                 if wrong!(EachHasItsOwnBudget) {
                     *budget = signal::Budget::of_one_hold()
                 }
-                unfinished.child = known.hears_of_its_parents_end(at, pid, budget);
+                unfinished.child = known.hears_of_its_parents_end(at, pid, self.who.pid, budget);
                 if wrong!(ADeadOrphanIsHeardTooEarly) {
                     let process = known.process(heir.pid);
-                    let sent = FromAChild::new(Some(Signal::SIGCHLD), None);
+                    let from = Sender::Process(heir.pid);
+                    let sent = FromAChild::new(Some(Signal::SIGCHLD), from);
                     let _ = (heir.signals).hears_of_a_child(at, process, sent, budget, |_, _| ());
                 }
                 if unfinished.child.is_some() {
@@ -1171,7 +1178,8 @@ impl<S: Sys> Leaving<S> {
             if let Some(heir) = heir {
                 if wrong!(EachOfTheRestIsHeard) {
                     let process = known.process(heir.pid);
-                    let sent = FromAChild::new(Some(Signal::SIGCHLD), None);
+                    let from = Sender::Process(heir.pid);
+                    let sent = FromAChild::new(Some(Signal::SIGCHLD), from);
                     let _ = (heir.signals).hears_of_a_child(
                         at,
                         process,
@@ -1791,6 +1799,7 @@ impl<S: Sys> Member<S> {
     ) -> Result<bool, signal::Unwritten> {
         let highest = must(Pid::new(HIGHEST), IS_A_NUMBER);
         let (mut anybody, mut sent) = (false, Ok(()));
+        let from = Sender::Process(self.pid);
         let mut means = None;
         loop {
             let hold = self.family.known.with(at, |known, at| {
@@ -1820,9 +1829,8 @@ impl<S: Sys> Member<S> {
                         }
                         continue;
                     };
-                    let its = process.map(|process| &**process);
-                    let told = (member.signals).is_told(at, its, (signal, to), &mut budget);
-                    match told.map(|walk| signal::Rest::of(process, walk)) {
+                    let message = Message { signal, to, from };
+                    match (member.signals).tells(at, process, message, &mut budget) {
                         Ok(None) => {}
                         Ok(Some(rest)) => {
                             return pid.after().map(|next| (next, Some((member.clone(), rest))));
@@ -1923,7 +1931,7 @@ impl<S: Sys> Member<S> {
     ) -> Result<Unborn<S>, NoChild> {
         let (signals, held_back, sent_to_many) =
             self.signals.copy(at, caller)?.ok_or(NoChild::Signal)?;
-        let first_place = Vacant::new(at)?;
+        let first_place = signal::ThreadPlace::new(at)?;
         let about = (self.about).for_a_child(at, memory, &self.all.memories)?;
         let about = Ref::new(at, &self.all.abouts, about)?;
         let place = Place::new(at)?;
@@ -2029,7 +2037,7 @@ impl<S: Sys> Member<S> {
         begins: Begins,
     ) -> Result<(Newcomer<S>, Called<S>), NoChild> {
         let place = Vacant::new(at)?;
-        let signal_place = Vacant::new(at)?;
+        let signal_place = signal::ThreadPlace::new(at)?;
         let number = (self.family.known).with(at, |known, _| known.takes_a_number(place));
         let number = number.ok_or(NoChild::NoNumber)?;
         let nth = self.signals.expects_a_thread(at);
@@ -2212,7 +2220,7 @@ impl<S: Sys> Member<S> {
     /// signals of the thread stay where they are; its robust list moves with it via [`Known::moves_robust_list`].
     ///
     /// Only another thread of this process can get the name. If `its` is any other, nothing changes. The models show that a signal may come
-    /// beside it (`model/names.rs`).
+    /// beside it (`tests/model/names.rs`).
     ///
     /// The proof says that the caller is the only thread left, so the first one has gone and nobody else can want the name.
     pub(crate) fn gives_its_name_to(
@@ -2234,7 +2242,7 @@ impl<S: Sys> Member<S> {
     }
     fn is_the_name_of(&self, at: &mut At<'_, Top>, its: &Called<S>) -> Result<(), NotAnother> {
         #[cfg(carrick_planted)]
-        let place = wrong!(SignalsMoveWithAName).then(|| Vacant::new(at));
+        let place = wrong!(SignalsMoveWithAName).then(|| signal::ThreadPlace::new(at));
         let nth = its.nth;
         let has_forgotten = wrong!(TheNameComesInTwoHolds);
         if has_forgotten {
@@ -2362,7 +2370,7 @@ impl<S: Sys> Member<S> {
                         if wrong!(EachHasItsOwnBudget) {
                             budget = signal::Budget::of_one_hold()
                         }
-                        let told = known.hears_of_its_parents_end(at, child, &mut budget);
+                        let told = known.hears_of_its_parents_end(at, child, self.pid, &mut budget);
                         if told.is_some() {
                             return (false, told, None);
                         }
@@ -2576,7 +2584,7 @@ struct Children<S: Sys> {
 #[derive(Clone, Copy)]
 enum TheOrphans {
     /// That parent, from now on. One of them may have ended before, and it hears of that too.
-    AreItsOwnNow(Option<ChildNews>),
+    AreItsOwnNow(Option<Sender>),
     GoToOthers,
 }
 /// What its parent finds of it.
@@ -2963,14 +2971,17 @@ impl<S: Sys> Children<S> {
         (stand < end).then_some(pid)
     }
     /// What a SIGCHLD about this one says, if it has ended.
-    fn news_of(&self, pid: Pid) -> Option<ChildNews> {
+    fn news_of(&self, pid: Pid) -> Option<Sender> {
         match self.all.get(&pid)?.life {
-            Life::Over(over) => Some(ChildNews::new(pid, EVERYBODY, over.how)),
+            Life::Over(over) => Some(Sender::AnEnd {
+                child: pid,
+                how: over.how,
+            }),
             Life::Lives | Life::Taken => None,
         }
     }
     /// The same about the first of those that have ended.
-    fn news_of_the_first(&self) -> Option<ChildNews> {
+    fn news_of_the_first(&self) -> Option<Sender> {
         let (_, &pid) = self.begins_with(None, Half::Over)?;
         self.news_of(pid)
     }

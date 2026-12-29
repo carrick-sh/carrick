@@ -128,9 +128,7 @@ impl<U: AtomU64> Counts<U> {
     }
 }
 /// How many frames a space's lists name and are, less those that came beside others. So it may be less than nothing. Whoever has the lists
-/// alone has it.
-///
-/// Bare: a count of frames, which wraps.
+/// alone has it. The number wraps.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Named(u64);
 impl Named {

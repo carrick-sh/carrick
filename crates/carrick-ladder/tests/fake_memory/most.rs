@@ -1,8 +1,8 @@
 //! Which memory ends when there is no frame left: `Memory::who_ends`.
 use super::*;
 use carrick_mem::{Held, Owners, Picked, Staying, Tally};
-use std::sync::atomic::AtomicBool;
 use std::ptr;
+use std::sync::atomic::AtomicBool;
 
 type Whose = Ref<Tally<Fake>>;
 /// A new memory with so many pages, for a program of this container.
@@ -192,7 +192,10 @@ fn unused_pages_go_before_a_memory_ends() {
                     let at = pages(page, 1).start;
                     its.resolve_staying(&mut cx.at, &cx.me, staying, at, Access::Write)
                 });
-                assert!(matches!(wants.next(), Some(Ok(()))), "a page for its last word");
+                assert!(
+                    matches!(wants.next(), Some(Ok(()))),
+                    "a page for its last word"
+                );
                 HAS_ITS_PAGE.store(true, Relaxed);
                 let refused = wants.find(|done| done.is_err());
                 assert!(refused.is_some(), "there is no memory in the end");

@@ -4,12 +4,12 @@
 //! The memory is `carrick-mem`'s own. No program has a page, but in the one scenario that says so: [`have_pages`].
 use super::platform::{Loom, Seat, cpu, join, top};
 use crate::{
-    Add, CpuSet, Ground, Kernel, Owners, Requests, Scheduler, ThisCpu, Thread, ThreadId,
-    drain_here, time::Times, trace::count,
+    Add, CpuSet, Cx, Ground, Kernel, Owners, Process, Requests, Scheduler, ThisCpu, Thread,
+    ThreadId, drain_here, time::Times, trace::count,
 };
 use carrick_arch::*;
 use carrick_mem::{Memory, Pocket, Ref, Sys};
-use carrick_sync::{At, ChangeL, Current, Keep, MembersL, SpinLock, Word};
+use carrick_sync::{Alerts, At, ChangeL, Current, Keep, MembersL, SpinLock, Word};
 use carrick_wire::{Atomics, Count, Reply, Request, Seed, SlotId, SlotTable, TraceRing, WallClock};
 use loom::{
     sync::atomic::{AtomicBool as LoomBool, AtomicU32, fence},
@@ -449,6 +449,24 @@ pub fn reply(cpu: usize, slot: SlotId, answer: Reply) {
     table.slots[slot.0 as usize].answer(answer);
     let _ = table.cpus[cpu].replies.push(slot);
 }
+/// Nobody is in this process's container. As a job asks, which waits for that.
+pub fn is_empty<const SHIPS: bool>(process: &Process<Loom<SHIPS>>) -> bool {
+    let census = &process.container().census;
+    census.try_now(&mut top(), &()).is_some()
+}
+/// Nobody has ended this thread.
+pub fn goes_on<const SHIPS: bool>(thread: &Thread<Loom<SHIPS>>) -> bool {
+    thread.word().alive().is_ok()
+}
+/// Whether this thread has something to look for. It has not from now on.
+pub fn takes_attention<const SHIPS: bool>(thread: &Thread<Loom<SHIPS>>) -> bool {
+    thread.word().take_attention() != Alerts::NONE
+}
+/// If the process of whoever calls has to end, this thread knows.
+pub fn has_been_told<S: Sys>(cx: &mut Cx<'_, S>) {
+    let not_told = cx.process().not_told(&mut cx.at.lend());
+    assert!(not_told.is_none(), "a process ends, and its thread goes on")
+}
 /// Every program has gone, and has given everything back.
 pub fn nothing_is_left<const SHIPS: bool>() {
     drain_here::<Loom<SHIPS>>(&mut top().lend());
@@ -512,6 +530,7 @@ fn hurry<const SHIPS: bool>(_: &Seat, _: &mut At<'_, MembersL>) {}
 
 impl<const SHIPS: bool> Sys for Loom<SHIPS> {
     type A = Cpu;
+    const TOLD_AT_ONCE: usize = 1;
     fn memory() -> &'static Memory<Self> {
         &home().memory
     }

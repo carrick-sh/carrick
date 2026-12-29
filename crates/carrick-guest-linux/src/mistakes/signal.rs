@@ -14,8 +14,8 @@ carrick_wire::mistakes! {
         "carrick-ladder a_signal_to_another_group_beside_a_fork" says "there is a new child"];
     /// A thread takes a deadly signal, and its process ends only in the next hold. A second thread could begin a fork in between.
     TakenBeforeItEnds => [
-        "carrick-kernel model::groups::many::a_signal_is_taken" says "a signal was taken, and its process goes on",
-        "carrick-kernel model::groups::ships::a_signal_is_taken" says "a signal was taken, and its process goes on"];
+        "carrick-guest-linux groups::many::a_signal_is_taken" says "a signal was taken, and its process goes on",
+        "carrick-guest-linux groups::ships::a_signal_is_taken" says "a signal was taken, and its process goes on"];
     /// SIGCHLD is sent before the child is there for `wait4`. With a handler for it, a wait for that child is interrupted now and then.
     TheSignalComesFirst => ["carrick-kernel model::sleeps::many::a_child_ends_beside_its_wait"
         says "a child's own signal has cut the wait for it short"];
@@ -87,14 +87,23 @@ carrick_wire::mistakes! {
     AShortSetIsWhole => ["carrick-ladder half_a_set_is_unwritten" says "how the parent ended"];
     /// A program has a handler for the end of its children. It never runs, and nobody hears of that.
     ChildrenEndUnheard => ["carrick-ladder a_handler_hears_of_a_childs_end" says "a handler for SIGCHLD"];
-    /// Two children end while their parent holds SIGCHLD back. There is one signal, and it says that the second one has ended.
-    TheLastChildCounts => ["carrick-ladder cuts::a_handler_hears_which_child_has_ended" says "how the parent ended"];
+    /// A handler hears that process 1 has sent its signal with `kill`, whoever it was.
+    EverybodyIsProcessOne => ["carrick-ladder cases_that_run_already" says "who_sent: not as on Linux"];
+    /// `tgkill` and `tkill` say `SI_USER`, as `kill` does. So a C library takes its own signal for a stranger's.
+    ATgkillIsAKill => ["carrick-ladder cases_that_run_already" says "who_sent: not as on Linux"];
+    /// Two send the same signal while it's held back, or two children end. It comes once, and names the second one.
+    TheLastSenderCounts => [
+        "carrick-ladder cuts::a_handler_hears_which_child_has_ended" says "how the parent ended",
+        "carrick-ladder cases_that_run_already" says "who_sent: not as on Linux"];
+    /// A signal waits for the thread and for the process, from two senders. The thread's own comes first, and names the process's sender. So a SIGCHLD
+    /// that a program has sent itself with `tkill` tells of a child.
+    AThreadsOwnHasTheProcessesSender => [
+        "carrick-ladder cuts::a_signal_by_hand_tells_of_no_child"
+            says "it sends SIGCHLD to the thread: how the parent ended",
+        "carrick-ladder cases_that_run_already" says "who_sent: not as on Linux"];
     /// A program has ignored the signal of a child that ended, and sends itself another SIGCHLD later. That one tells of the child.
     AnIgnoredChildIsStillNews => ["carrick-ladder cuts::a_signal_by_hand_tells_of_no_child"
         says "it has ignored SIGCHLD in between: how the parent ended"];
-    /// A child has ended, and a program sends itself SIGCHLD with `tkill`. That one comes first, and tells of the child.
-    EverySigchldIsAboutAChild => ["carrick-ladder cuts::a_signal_by_hand_tells_of_no_child"
-        says "it sends SIGCHLD to the thread: how the parent ended"];
     /// All threads of a process share one signal mask, so one thread blocking signals blocks them for its siblings too.
     OneMaskForAll => [
         "carrick-ladder threads::a_glibc_thread_exit_does_not_block_siblings" says "all three children ended as expected",
@@ -113,21 +122,21 @@ carrick_wire::mistakes! {
     /// just passed the place where they are now.
     SignalsMoveWithAName => [
         "carrick-guest-linux family::tests::a_walk_finds_a_thread_with_a_new_name" says "what waits behind SIGCONT and a new name",
-        "carrick-kernel model::names::many::a_name_beside_sigcont" says "SIGCONT has left a stop signal behind",
-        "carrick-kernel model::names::ships::a_name_beside_sigcont" says "SIGCONT has left a stop signal behind",
-        "carrick-kernel model::names::many::a_name_beside_a_signal_for_all" says "somebody could take the signal, and never hears of it",
-        "carrick-kernel model::names::ships::a_name_beside_a_signal_for_all" says "somebody could take the signal, and never hears of it"];
+        "carrick-guest-linux names::many::a_name_beside_sigcont" says "SIGCONT has left a stop signal behind",
+        "carrick-guest-linux names::ships::a_name_beside_sigcont" says "SIGCONT has left a stop signal behind",
+        "carrick-guest-linux names::many::a_name_beside_a_signal_for_all" says "somebody could take the signal, and never hears of it",
+        "carrick-guest-linux names::ships::a_name_beside_a_signal_for_all" says "somebody could take the signal, and never hears of it"];
     /// A thread has its process's name, and that still leads to the signals of the first one, which has gone.
     ANameStaysWithTheFirst => [
-        "carrick-kernel model::names::many::a_name_beside_a_signal_for_it" says "the process's own number, and what waits",
-        "carrick-kernel model::names::ships::a_name_beside_a_signal_for_it" says "the process's own number, and what waits"];
+        "carrick-guest-linux names::many::a_name_beside_a_signal_for_it" says "the process's own number, and what waits",
+        "carrick-guest-linux names::ships::a_name_beside_a_signal_for_it" says "the process's own number, and what waits"];
     /// Whoever asks for its process's name gets it. The first thread would take its own process out of the family.
     AnybodyGetsTheName => [
         "carrick-guest-linux family::tests::only_another_thread_gets_the_name" says "the first thread has the name"];
     /// A thread has its process's name, and itself still knows the old number, which is nobody's.
     AThreadKeepsItsOldNumber => [
         "carrick-guest-linux family::tests::only_another_thread_gets_the_name" says "the number that the thread itself knows",
-        "carrick-kernel model::names::ships::a_name_beside_a_fork_elsewhere" says "a thread leaves, and its number is somebody else's"];
+        "carrick-guest-linux names::ships::a_name_beside_a_fork_elsewhere" says "a thread leaves, and its number is somebody else's"];
     /// A walk also goes to threads that came after it had begun. If they come fast enough, it never ends.
     AWalkFollowsNewThreads => [
         "carrick-guest-linux signal::state::tests::new_threads_hold_no_walk_up" says "still goes after threads that came later"];

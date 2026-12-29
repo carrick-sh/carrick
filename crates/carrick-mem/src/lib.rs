@@ -45,6 +45,11 @@ use carrick_wire::{Count, Doing, Noted};
 /// The one parameter of everything above `carrick-sync`: the machine underneath.
 pub trait Sys: Platform {
     type A: Arch;
+    /// So many threads hear in one hold of the lock that they have to go. Every other CPU may be waiting for that.
+    ///
+    /// A model has only a few threads, so its machine says 1. No feature of a crate decides that: cargo would switch it on for whatever it
+    /// builds beside the models too, and other tests would run another kernel than the one that ships (#5442).
+    const TOLD_AT_ONCE: usize = 16;
     /// Where everything that allocates gets its memory, so that a test can count it all, and refuse
     /// any of it. There from before the first allocation until the machine stops.
     fn memory() -> &'static Memory<Self>;

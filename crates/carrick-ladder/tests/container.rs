@@ -11,8 +11,8 @@ use carrick_ladder::{
     toy::load_code,
 };
 use carrick_mem::{
-    Allowed, Bytes, Goes, Held, Mapped, Mark, NewMapping, NoMemory, Pool, Pooled, Ref, Space, Sys,
-    TakeError, Tally, Walk, as_dyn,
+    Allowed, Bytes, Goes, Held, Mapped, Mark, NewMapping, Pool, Pooled, Ref, Space, Sys, TakeError,
+    Tally, Walk, as_dyn,
 };
 use carrick_sync::{
     Alerts, At, Drain, FamilyL, Gate, Killed, Law, Level, Locked, ObjectL, State, Top, Until,

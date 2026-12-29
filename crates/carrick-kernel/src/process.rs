@@ -7,12 +7,14 @@ use crate::{
     worked::Account,
 };
 use carrick_arch::{KernelStack, Pages};
-use carrick_mem::{Held, Map, Owner, Owners, Pooled, Ref, Space, Sys, Tally, Vacant, gives_soon};
+use carrick_mem::{
+    Held, Map, Owner, Owners, Pooled, Ref, Space, StillHas, Sys, Tally, Vacant, gives_soon,
+};
 use carrick_sync::{
     At, ContainerL, Current, Drain, Ended, Gate, Killed, Level, Locked, MembersL, ObjectL, Spin,
     State, Top, Until,
 };
-use carrick_wire::{End, How, Noted, StartError, check, must, stop, wrong};
+use carrick_wire::{Count, End, How, Noted, StartError, check, must, stop, wrong};
 
 #[cfg(carrick_planted)]
 use carrick_sync::Prompt;
@@ -156,7 +158,7 @@ impl<S: Sys> Process<S> {
             wrong!(ABorrowerCountsTooEarly),
         ];
         if isnt_counted.contains(&true) && space.others_have_it(at) {
-            space.owners().becomes_another(at, Owner::GoesOn)
+            let _nobody_has_it = space.owners().becomes_another(at, Owner::GoesOn);
         }
         self.members.with(at, |members, _| {
             check(
@@ -392,7 +394,7 @@ impl<S: Sys> Process<S> {
                 now.space.take()
             });
             if let Some(space) = space {
-                space.lets_go(&mut at)
+                goes(space, &mut at)
             }
             if let Some(loan) = loan {
                 loan.release(&mut at)
@@ -434,7 +436,7 @@ impl<S: Sys> Process<S> {
         drop(self.members.with(at, |members, at| members.close(at)))
     }
     /// For whoever ends a memory: if this process has it, the process ends, and its threads from this one on hear that they stay for
-    /// nothing any more, a [few](AT_ONCE) at a time. Says with whom to go on, if there are more.
+    /// nothing any more, a [few](Sys::TOLD_AT_ONCE) at a time. Says with whom to go on, if there are more.
     ///
     /// Bare: a count of threads that have heard.
     pub(crate) fn ends_with_its_memory(
@@ -691,15 +693,10 @@ impl<S: Sys> Kernel<S> {
     }
 }
 
-/// So many threads hear in one hold of the lock that they have to go. Every other CPU may be waiting for that.
-///
-/// The model has only a few threads.
-pub(crate) const AT_ONCE: usize = if cfg!(test) { 1 } else { 16 };
-
 /// Who is in a process, and how far it has come.
 ///
 /// **Who hears of an end.** Somebody marks the end, often under locks of others, so it can't open its own in between. It tells
-/// [a few](AT_ONCE), and itself if it's one of them. Whoever leaves tells the next few, in the hold in which it goes. So as long as
+/// [a few](Sys::TOLD_AT_ONCE), and itself if it's one of them. Whoever leaves tells the next few, in the hold in which it goes. So as long as
 /// somebody hasn't heard, somebody is there who has and hasn't left. And each of those leaves: a kill ends every wait but the short ones,
 /// and nobody goes back to its program after it. The same goes if one of them wants to be alone.
 ///
@@ -813,10 +810,15 @@ impl<S: Sys> Members<S> {
             Phase::Ending(_) => None,
             Phase::Open | Phase::Closed(_) => return 0,
         };
+        let a_few = if wrong!(OneHearsInEachHold) {
+            1
+        } else {
+            S::TOLD_AT_ONCE
+        };
         let so_many = if wrong!(AllHearInOneHold) {
             usize::MAX
         } else {
-            AT_ONCE
+            a_few
         };
         let (mut told, mut left) = (0, so_many);
         while left > 0
@@ -873,7 +875,7 @@ impl<S: Sys> Members<S> {
     fn hear_at_once(&self, at: &mut At<'_, MembersL>, from: ThreadId) -> (usize, Option<ThreadId>) {
         let (mut next, mut told) = (from, 0);
         while let Some((&id, thread)) = self.all.starting_at(&next) {
-            if told == AT_ONCE {
+            if told == S::TOLD_AT_ONCE {
                 return (told, Some(id));
             }
             if !wrong!(OnlyTheLivingHearAtOnce) || thread.word().alive().is_ok() {
@@ -1067,6 +1069,30 @@ impl Drop for Sole {
     }
 }
 
+/// A program lets go of its space, and of its count on it: [`Space::lets_go`].
+fn goes<S: Sys, H: Level>(space: Ref<Space<S>>, at: &mut At<'_, H>) {
+    let still = space.lets_go(at);
+    one_less(space, still)
+}
+/// If no program has the space any more, that is mostly the last count on it. If not, a CPU has one more: [`Count::SpaceStays`].
+///
+/// That is for another CPU, which a thread of the program has left. This one let go before, and may not count what is its own fault. So a
+/// kernel for tests stops here if it hasn't.
+fn one_less<S: Sys>(space: Ref<Space<S>>, still: StillHas) {
+    // A test has to notice these by something else: what is back, and what a program runs in.
+    let later = [wrong!(CpuKeepsADeadSpace), wrong!(OldSpaceStaysActive)];
+    if cfg!(debug_assertions) && still == StillHas::Nobody && !later.contains(&true) {
+        check(
+            !space.is_active(),
+            "LEAVE: the last program has let go of its space, and this CPU hasn't",
+        )
+    }
+    let stays = !Ref::was_last(space) || wrong!(EachSpaceStays);
+    if still == StillHas::Nobody && stays && !wrong!(NobodyCountsASpaceThatStays) {
+        S::count(Count::SpaceStays)
+    }
+}
+
 /// What `exec` or an exit has let go of. The parent may be waiting for that.
 #[must_use = "a dropped `OldSpace` stops a test build: call `release` or `leaves`"]
 pub struct OldSpace<S: Sys> {
@@ -1088,16 +1114,20 @@ impl<S: Sys> OldSpace<S> {
     /// The space goes now, and whoever has made this process still waits until the [`Loan`] is released.
     pub fn leaves<H: Level>(mut self, at: &mut At<'_, H>) -> Option<Loan<S>> {
         let space = self.space.take();
+        let mut still = StillHas::AProgram;
         if let Some(space) = &space
             && !wrong!(AnOldSpaceStaysCounted)
         {
             // Whoever becomes another program hasn't been refused anything that it can't live without.
-            space.owners().becomes_another(at, self.then)
+            still = space.owners().becomes_another(at, self.then)
         }
         if wrong!(AnOldSpaceIsKept) {
             let _for_ever = ManuallyDrop::new(space);
-        } else {
-            drop(space)
+        } else if let Some(space) = space {
+            if wrong!(AnExecCountsNoSpaceThatStays) {
+                still = StillHas::AProgram
+            }
+            one_less(space, still)
         }
         self.loan.take().filter(|_| !wrong!(AnExecKeepsTheLoan))
     }

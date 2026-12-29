@@ -1,0 +1,46 @@
+{
+  "program": "mtsigrelease",
+  "arch": "aarch64",
+  "program_sha256": "1d28b1e304b619f8c73a8bed443ba1317303012696c6bbbc2e1aadfd4e3756bf",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 47,
+  "stdout_sha256": "6b30c2c5849e71353faabb5133bbd1a01a8937fffba5cfd3bb67c43316f012db",
+  "stdout": "ladder_forked_all=true\nladder_children_ok=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "b8dba2d17f0a13765403aa80a6dbe695b2b02645a830938e7aebbb22a1073287",
+    "noticed": [
+      56,
+      57,
+      63,
+      64,
+      73,
+      101,
+      129,
+      134,
+      135,
+      137,
+      172,
+      220,
+      222,
+      226,
+      260
+    ],
+    "unnoticed": [
+      96,
+      132,
+      214,
+      215
+    ]
+  }
+}

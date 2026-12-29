@@ -14,6 +14,12 @@ carrick_wire::mistakes! {
             says "a thread could run, and nobody has queued it"];
     /// The CPU that a process has left still has its space.
     CpuKeepsADeadSpace => ["carrick-ladder a_process_ends_in_order" says "left: 12394"];
+    /// The same, but only if the machine has more than one CPU. The kernel would count its own mistake then, and the count would excuse it.
+    OnlyALoneCpuLetsGo => [
+        "carrick-ladder a_space_stays_until_its_cpu_goes_on"
+            says "LEAVE: the last program has let go of its space, and this CPU hasn't",
+        "carrick-ladder a_fork_costs_exactly_this"
+            says "LEAVE: the last program has let go of its space, and this CPU hasn't"];
     /// A process has another space, and the CPU that runs it still has the old one.
     OldSpaceStaysActive => [
         "carrick-kernel model::execs::ships::a_kill_at_any_time" says "a CPU runs a program, and has another space than the program's",

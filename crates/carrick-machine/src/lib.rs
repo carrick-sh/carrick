@@ -13,6 +13,8 @@ pub mod mistakes;
 mod ram;
 mod roster;
 #[deny(missing_docs, reason = "an embedder sees these through `carrick`")]
+mod stand;
+#[deny(missing_docs, reason = "an embedder sees these through `carrick`")]
 mod wreck;
 
 pub use counter::{Counter, HostTicks};
@@ -20,6 +22,7 @@ pub use kick::{AlreadyListening, Kick};
 pub use loader::*;
 pub use ram::*;
 pub use roster::*;
+pub use stand::*;
 pub use wreck::*;
 
 pub use carrick_elf::Machine;

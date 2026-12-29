@@ -1,0 +1,42 @@
+{
+  "program": "sigstopjobcontrol",
+  "arch": "aarch64",
+  "program_sha256": "c476a789eb1771b298db39bb61c6373ac06dfab7b4521068cb35c1e9df308e81",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 127,
+  "stdout_sha256": "35c366cb996f2d88b2778a90af85e760e41529e683f99720b0a5c4fc9bc7ba73",
+  "stdout": "stop_sent=true\nstopped=true\nstopped_frozen=true\ncont_sent=true\ncontinued=true\nresumed_advances=true\nkill_sent=true\nreaped=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "a9352b96b1ec004731415ed5626692b47ffa98dd2d3a85d28f8a1709d72473cb",
+    "noticed": [
+      64,
+      73,
+      115,
+      129,
+      134,
+      172,
+      220,
+      222,
+      226,
+      260
+    ],
+    "unnoticed": [
+      96,
+      132,
+      135,
+      214,
+      215
+    ]
+  }
+}

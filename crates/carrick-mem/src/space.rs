@@ -1,7 +1,7 @@
 //! Address spaces.
 use crate::{
-    About, Counted, Map, Mapped, NoMemory, Owners, PageNr, PageRef, Pooled, Ref, Singles, Sys,
-    TakeError, Tally, Vacant, Whose,
+    About, Counted, Map, Mapped, NoMemory, Owners, PageNr, PageRef, Pooled, Ref, Singles, StillHas,
+    Sys, TakeError, Tally, Vacant, Whose,
     counts::{self, InAList, Named},
     frames::{Marked, Need, NotAtOnce, Nr},
     gives_soon,
@@ -1923,8 +1923,8 @@ impl<S: Sys> Space<S> {
     pub fn owners(&self) -> &Ref<Owners<S>> {
         &self.owners
     }
-    /// A program has ended and lets go of it.
-    pub fn lets_go<H: Level>(&self, at: &mut At<'_, H>) {
+    /// A program has ended and lets go of it. Says who has it now.
+    pub fn lets_go<H: Level>(&self, at: &mut At<'_, H>) -> StillHas {
         self.owners.lets_go(at)
     }
     /// From now on this CPU's user addresses mean this space. It notes that in

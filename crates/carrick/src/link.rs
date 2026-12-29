@@ -12,9 +12,9 @@ use crate::{
     lock,
 };
 use carrick_machine::{
-    Backend, BackendFault, Bell, Cpu, CpuId, Crash, EntryState, GuestRam, HaltCode, ImageFile,
-    MapError, Next, Noted, Roster, Seat, Stop, counts, crashes, run_cpu, trace,
-    wall_at_zero_if_prompt, wall_clock,
+    Backend, BackendFault, Bell, Cpu, CpuId, CpuStood, Crash, EntryState, GuestRam, HaltCode,
+    ImageFile, KernelStood, MapError, Next, Note, Noted, Owed, Roster, Seat, Stand, Stop, counts,
+    crashes, rings, run_cpu, trace, wall_at_zero_if_prompt, wall_clock,
 };
 use carrick_wire::{
     BadSlot, BootRecord, Count, CpuRings, Gpa, HostError, Racy, Reply, Request, SLOTS, Slot,
@@ -135,14 +135,12 @@ impl Link {
     pub fn exits(&self) -> u64 {
         self.wire.get().map_or(0, |wire| wire.says().exits)
     }
-    /// What everybody waits for just now, a line for each thing. For people, when somebody gives up: a CPU that goes on may have
-    /// changed all of it already.
-    pub fn stands(&self) -> Vec<String> {
-        let mut all = self.board.stands();
-        if let Some(wire) = self.wire.get() {
-            all.extend(wire.stands())
+    /// What everybody waits for just now, for when somebody gives up: a CPU that goes on may have changed all of it already.
+    pub fn stands(&self) -> Stand {
+        Stand {
+            programs: self.board.stands(),
+            kernel: self.wire.get().map(|wire| wire.stands(&self.board)),
         }
-        all
     }
     /// Exact once every CPU has left.
     pub fn counts(&self) -> [u64; Count::ALL] {
@@ -275,6 +273,9 @@ impl Link {
 impl Bell for Link {
     /// Everything here is a copy at most, so it's done on the CPU's own thread.
     fn ring(&self, cpu: CpuId) {
+        if wrong!(ABellIsLost) {
+            return;
+        }
         self.board.count_doorbell();
         let Some(wire) = self.wire.get() else {
             return;
@@ -412,52 +413,49 @@ impl Wire {
         }
     }
     /// What the kernel has asked for and we haven't answered, what lies in the rings, and what each CPU has noted last.
-    fn stands(&self) -> Vec<String> {
-        /// How many of a CPU's notes tell enough.
-        const NOTES: usize = 12;
-        let table = &self.table().slots;
-        let out = table.iter().zip(&self.out).enumerate();
+    fn stands(&self, board: &Board) -> KernelStood {
+        // Before we look how many of them we have heard. So one that comes meanwhile is never missing.
+        let rang = counts(&self.ram, &self.record)
+            .get(Count::Doorbell as usize)
+            .copied()
+            // There is one for each `Count`.
+            .unwrap_or_default();
+        let heard = board.doorbells();
+        let out = self.table().slots.iter().zip(&self.out);
+        let out = (0..).map(SlotId).zip(out);
         let out = out.filter(|(_, (_, out))| out.load(Relaxed));
-        let mut all: Vec<_> = out
-            .map(|(n, (slot, _))| match slot.asked() {
-                Ok(what) => format!("we owe the kernel an answer in slot {n}: {what:?}"),
-                Err(BadSlot) => format!("we owe the kernel an answer in slot {n}"),
-            })
-            .collect();
-        let notes = trace(&self.ram, &self.record);
-        // Once every CPU has left, the ages count until then.
-        let hz = self.hz();
-        let now = self.says().now.since_zero(hz);
-        let age = |time| now.saturating_sub(Ticks(time).since_zero(hz)).as_micros();
-        let latest = notes.iter().flatten().map(|note| note.time).max();
-        let youngest = latest.map(age).unwrap_or_default();
-        let from = if wrong!(AgesCountFromTheLastNote) {
-            youngest
-        } else {
-            0
-        };
-        let age = |time| age(time).saturating_sub(from);
-        all.push(match latest {
-            Some(time) => format!(
-                "the last note of all is {}us old: {time:#x}, by a counter that makes {hz} ticks a second",
-                age(time)
-            ),
-            None => "no CPU has noted anything".into(),
+        let owed = out.map(|(slot, (place, _))| Owed {
+            slot,
+            asked: place.asked().ok().map(|what| format!("{what:?}")),
         });
-        for (cpu, notes) in (0..self.record.cpus).zip(&notes) {
-            let rings = self.rings(CpuId(cpu));
-            let (requests, answers) = (rings.outbox.waiting(), rings.replies.waiting());
-            let mut line = format!(
-                "cpu {cpu}: {requests} requests that we haven't taken, {answers} answers that it hasn't taken. Its last notes, and how old they are:"
-            );
-            for note in notes.iter().rev().take(NOTES).rev() {
-                let (event, thread, about) = (note.event, note.thread, note.about);
-                let us = age(note.time);
-                line += &format!(" {us}us {event:?}(thread {thread}, {about:#x})")
+        let owed = owed.collect();
+        let notes = rings(&self.ram, &self.record);
+        let known = notes.iter().flat_map(|ring| &ring.notes);
+        let latest = known.filter_map(Note::known).map(|note| note.time).max();
+        let now = if wrong!(AgesCountFromTheLastNote) {
+            Ticks(latest.unwrap_or_default())
+        } else {
+            // Once every CPU has left, the ages count until then.
+            self.says().now
+        };
+        let cpus = (0..self.record.cpus).map(CpuId).zip(notes);
+        let cpus = cpus.map(|(cpu, ring)| {
+            let rings = self.rings(cpu);
+            CpuStood {
+                cpu,
+                requests: rings.outbox.waiting(),
+                answers: rings.replies.waiting(),
+                ring,
             }
-            all.push(line)
+        });
+        KernelStood {
+            rang,
+            heard,
+            owed,
+            now,
+            counter_hz: self.hz(),
+            cpus: cpus.collect(),
         }
-        all
     }
     /// Nothing, once every CPU has left.
     fn with_vm<R>(&self, f: impl FnOnce(&Vm) -> R) -> Option<R> {

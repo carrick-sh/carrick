@@ -1,0 +1,47 @@
+{
+  "program": "sigsuspendxthread",
+  "arch": "aarch64",
+  "program_sha256": "29f15d61a7de7d92da88bc5b2e32b2c631f8a5da7eacfd3b9df9547bd4fda795",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 104,
+  "stdout_sha256": "23416596d5ff87f54035124f430609b9ba339d954bb8ee5997e1f408eed0be2f",
+  "stdout": "tgkill_rc_ok=true\nsuspended_thread_woke=true\nsigsuspend_handler_ran=true\nsigsuspend_returned_eintr=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "764cdde726d53d086a45f089e048235248dd9396a9300a2b4f827be98c03ae49",
+    "noticed": [
+      56,
+      57,
+      63,
+      64,
+      73,
+      131,
+      133,
+      134,
+      135,
+      172,
+      178,
+      220,
+      222,
+      226
+    ],
+    "unnoticed": [
+      96,
+      98,
+      124,
+      132,
+      214,
+      215
+    ]
+  }
+}

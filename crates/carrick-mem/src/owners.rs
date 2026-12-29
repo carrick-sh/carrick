@@ -92,24 +92,28 @@ impl<S: Sys> Owners<S> {
         self.stage.store(stage as u64, Relaxed)
     }
     /// A program has ended, and uses the memory no longer. It hasn't closed yet: its last thread still has a stack, and more.
-    pub(crate) fn lets_go<H: Level>(&self, at: &mut At<'_, H>) {
+    ///
+    /// Says who has the memory now, and only one program ever hears that it was the last.
+    pub(crate) fn lets_go<H: Level>(&self, at: &mut At<'_, H>) -> StillHas {
         #[cfg(carrick_planted)]
         if wrong!(TwoHoldsForOneCount) {
             let all = Self::line(at, |_| self.have_it.load(Relaxed));
-            return Self::line(at, |_| self.have_it.store(all - 1, Relaxed));
+            Self::line(at, |_| self.have_it.store(all - 1, Relaxed));
+            return StillHas::of(all - 1);
         }
         Self::line(at, |_| {
             one_less(&self.have_it, TWICE);
             one_less(
                 &self.have_to_go,
                 "a program that never had to go lets go of its space",
-            )
+            );
+            StillHas::of(self.have_it.load(Relaxed))
         })
     }
     /// A program lives on with another memory. This one has nothing to wait for from it any more, however long it lives.
     ///
-    /// `then` is how it stood with the program as it took the other memory.
-    pub fn becomes_another<H: Level>(&self, at: &mut At<'_, H>, then: Owner) {
+    /// `then` is how it stood with the program as it took the other memory. Says who has this one now.
+    pub fn becomes_another<H: Level>(&self, at: &mut At<'_, H>, then: Owner) -> StillHas {
         Self::line(at, |line| {
             one_less(&self.have_it, TWICE);
             if then == Owner::HadToGo {
@@ -118,6 +122,7 @@ impl<S: Sys> Owners<S> {
             if !wrong!(AnExecStaysOpenBehindIt) {
                 self.closed(line)
             }
+            StillHas::of(self.have_it.load(Relaxed))
         })
     }
     /// The very last act of a program that has [let go](Owners::lets_go). All that it had is on its way back.
@@ -184,6 +189,21 @@ pub enum Owner {
     GoesOn,
     /// Somebody had ended it before. So the memory that it had counts it among those that have to go.
     HadToGo,
+}
+/// Which programs have a memory after one has let go of it. A CPU may have its space all the same.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum StillHas {
+    AProgram,
+    Nobody,
+}
+impl StillHas {
+    /// Bare: how many programs have it.
+    fn of(programs: u64) -> StillHas {
+        match programs {
+            0 => StillHas::Nobody,
+            _ => StillHas::AProgram,
+        }
+    }
 }
 const TWICE: &str = "a program lets go of a space twice";
 fn one_more(count: &impl AtomU64) {

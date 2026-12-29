@@ -2,7 +2,7 @@
 //! comments above the declarations say the same. Whoever writes a call moves its rows to a program in `carrick-ladder`, where
 //! carrick answers them too. `descriptors` has them for the calls in `files` and `write`.
 //!
-//! It runs on x86-64 in `checks` and on arm64 in `native-arm64`. It's the only test in this file, because it changes its
+//! It runs on x86-64 in `checks` and on arm64 in `guest-arm64`. It's the only test in this file, because it changes its
 //! own process, and wants no children but its own.
 #![cfg(target_os = "linux")]
 #[cfg(target_arch = "aarch64")]

@@ -1,0 +1,41 @@
+{
+  "program": "faults",
+  "arch": "aarch64",
+  "program_sha256": "a015aa20d398ce8f0ca7437a2882333528aba737e5e17f618e451440db5130cf",
+  "args": [
+    "order"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 1238,
+  "stdout_sha256": "a4e7cc34e7279b52110a4aa6d096f26402216985f4bdfbc2e6b31ea0db4f30f2",
+  "stdout": "the signal has a handler, and is blocked\n  nothing is there\n    it ends with 11\n  no such instruction\n    it ends with 4\n  a breakpoint\n    it ends with 5\nthe signal is ignored\n  nothing is there\n    it ends with 11\n  no such instruction\n    it ends with 4\n  a breakpoint\n    it ends with 5\nthe thread that makes the mistake blocks the signal, and another thread doesn't\n  nothing is there\n    it ends with 11\nnothing is there, and the handler changes nothing\n  it comes back\n    the handler runs 1\n    the handler runs 2\n    it ends with 768\n  it comes back, with SA_RESETHAND\n    the handler runs 1\n    it ends with 11\n  it makes the same mistake\n    the handler runs 1\n    it ends with 11\n  it makes the same mistake, with SA_NODEFER\n    the handler runs 1\n    the handler runs 2\n    it ends with 768\nthe handler mends the page\n  it reads\n    handlers have run 1\n    there is 1\n    it goes on\n    it ends with 0\n  it writes\n    handlers have run 1\n    there is 0\n    it goes on\n    it ends with 0\nSIGUSR1 waits, because it's blocked. Then comes a fault\n    the fault's handler runs\n      waiting are 1\n      10\n    SIGUSR1's handler runs, and mends the page\n      the program counter: the instruction\n    it goes on\n    it ends with 0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "065279d0082f2f886355590596da25a380854cf1fda5bbdd563980d144e9954c",
+    "noticed": [
+      64,
+      98,
+      129,
+      134,
+      135,
+      136,
+      167,
+      172,
+      220,
+      222,
+      226,
+      260
+    ],
+    "unnoticed": []
+  }
+}

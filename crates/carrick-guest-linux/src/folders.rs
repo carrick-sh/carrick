@@ -9,7 +9,7 @@ use crate::{
     attributes::kind_of,
     descriptors::{Next, What},
     linux::{Early, LinuxThread},
-    node::{Node, NodeEnd},
+    node::{NodeEnd, Place},
     signal::{self, AtWait, NotYet},
 };
 use carrick_files::{FileEnd, Listed, Mark};
@@ -187,7 +187,7 @@ impl<S: Sys> AtWait<S> for Turn<'_, '_, S> {
 fn stretch<S: Sys>(
     cx: &mut Cx<'_, S>,
     me: &LinuxThread<S>,
-    folder: &Node<S>,
+    folder: &Place<S>,
     next: &Mutex<Next, PositionL, S>,
     to: &RoomForNames,
     done: usize,
@@ -223,7 +223,7 @@ fn copied<S: Sys, W: AtWait<S>>(
     at: &mut W,
     me: &LinuxThread<S>,
     space: &Space<S>,
-    folder: &Node<S>,
+    folder: &Place<S>,
     from: Position,
     to: &RoomForNames,
     done: usize,
@@ -320,7 +320,7 @@ impl<'a> Entry<'a> {
 fn entries<S: Sys, W: AtWait<S>>(
     at: &mut W,
     me: &LinuxThread<S>,
-    folder: &Node<S>,
+    folder: &Place<S>,
     from: Position,
     mut each: impl FnMut(&mut At<'_, W::Level>, &Current<'_, S>, Entry<'_>) -> ControlFlow<End>,
 ) -> Result<ControlFlow<End>, NodeEnd> {
@@ -333,7 +333,10 @@ fn entries<S: Sys, W: AtWait<S>>(
         }
     }
     if from.get() < OWN {
-        let above = folder.parent(at, me)?;
+        // Real Linux 7.0 `getdents64` (record: `proc_walk`, #5444) keeps `..` inside the mount's
+        // own tree (returning the mount root's own inode at the top of a mount) rather than
+        // crossing the mount border.
+        let above = folder.parent_in_tree(at, me)?;
         let above = Entry::new(above.id().nr, FileKind::Folder, b"..", Position::new(OWN));
         let above = above.ok_or(NodeEnd::File(FileEnd::Damaged))?;
         if let Break(end) = at.with_wait(|tok, current, _, _| each(tok, current, above)) {
