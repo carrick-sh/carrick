@@ -538,6 +538,16 @@ impl<K: Ord, V, S: Sys, A: About<K, V>> Map<K, V, S, A> {
         }
         None
     }
+    /// The entry with the lowest key of all.
+    pub fn first(&self) -> Option<(&K, &V)> {
+        let (mut place, mut best) = (&self.top, None);
+        while let Some(entry) = place {
+            S::step();
+            best = Some((&entry.key, &entry.value));
+            place = &entry.left
+        }
+        best
+    }
     /// The entry with the highest key that is `key` or lower.
     pub fn up_to(&self, key: &K) -> Option<(&K, &V)> {
         let (mut place, mut best) = (&self.top, None);

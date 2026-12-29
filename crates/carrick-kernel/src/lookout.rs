@@ -1,0 +1,669 @@
+//! A set of things that are watched, and the line of those that somebody can take something from. Each entry is taken by exactly one.
+//!
+//! **A personality brings the rest:** what an entry is called, what can be watched, what a program gets back, and which of its threads is
+//! woken first. Linux's `epoll` is one, and a port of another personality would be a second one (`SLICE5.md`, 5.7).
+//!
+//! **The gate of a thing is the one truth.** An entry waits there as an object. A grant says only "look", because it may be old by the time that
+//! it's heard. [`List::moves`] looks, and is the only function that moves an entry. It's right whoever calls it and however often.
+//!
+//! **Out of the line, an entry waits at all gates of its thing for something. In line, it waits at one that still says something, until that
+//! says nothing any more.** So a lookout shows something exactly as long as something in it is there, and can be watched itself.
+//!
+//! **What it shows changes after the list's lock has opened,** or everybody would be woken inside the kernel's lock. Two CPUs may come in the wrong
+//! order then, so each change has a number, and an older one is dropped.
+use carrick_arch::{PAGE, Pages};
+use carrick_mem::{Held, Map, NoMemory, Pool, Pooled, Ref, Sys, Tally, Vacant};
+use carrick_sync::{
+    At, Current, Drain, Ended, Gate, Law, Level, Locked, MayWaitForever, Mutex, ObjectL, Observer,
+    SizeL, State, Until, WatchL,
+};
+use carrick_wire::{must, wrong};
+use core::{fmt::Debug, mem, ops::BitOr, ptr};
+
+/// How often something has come to a gate. It only grows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Times(u64);
+impl Times {
+    pub fn once_more(&mut self) {
+        self.0 = self.0.wrapping_add(1)
+    }
+}
+/// Is there anything?
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum There {
+    Nothing,
+    Something,
+}
+/// Until when an entry waits at a gate.
+#[derive(Clone, Copy, Debug)]
+pub enum Awaits {
+    Something,
+    /// Something is there, and it has come more often than so. **Both:** something may have come and gone again, and nobody waits for that.
+    SomethingNewerThan(Times),
+    NothingAnyMore,
+}
+impl Awaits {
+    /// For the state of a gate.
+    pub fn is_met(self, there: There, news: Times) -> bool {
+        let something = there == There::Something;
+        match self {
+            Awaits::Something => something,
+            Awaits::SomethingNewerThan(heard) => {
+                news > heard && (something || wrong!(AnEdgeWithNothingThere))
+            }
+            Awaits::NothingAnyMore => !something,
+        }
+    }
+}
+
+/// What a personality brings.
+pub trait Kind<S: Sys>: Sized + Send + Sync + 'static {
+    /// What an entry is called.
+    type Key: Ord + Copy + Debug + Send + Sync;
+    /// What whoever takes an entry gets back, beside the signs.
+    type Data: Copy + Send + Sync;
+    /// What can be seen of a thing. Several together are one too.
+    type Signs: Copy + BitOr<Output = Self::Signs> + Send + Sync;
+    type Thing: Thing<Self, S>;
+}
+/// Something that can be watched. It has one gate or two.
+pub trait Thing<K: Kind<S>, S: Sys>: Send + Sync + 'static {
+    /// The nodes of an entry at these gates.
+    type Places: Default + Send + Sync;
+    /// What this gate says now of what counts. `None` if it says nothing of that, or if there is no such gate.
+    fn looks(&self, gate: Nth, at: &mut At<'_, WatchL>, counts: K::Signs) -> Option<Saw<K::Signs>>;
+    /// The entry waits at this gate from now on, if there is such a gate and it can ever say anything of what counts.
+    fn enrols(
+        entry: &Ref<Entry<K, S>>,
+        gate: Nth,
+        at: &mut At<'_, WatchL>,
+        counts: K::Signs,
+        awaits: Awaits,
+    );
+    /// The entry doesn't wait at this gate any more, if it did.
+    fn withdraws(entry: &Entry<K, S>, gate: Nth, at: &mut At<'_, WatchL>);
+}
+/// Which gate of a thing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Nth {
+    First,
+    Second,
+}
+/// Bare: how many gates a thing can have.
+const MOST: usize = 2;
+const GATES: [Nth; MOST] = [Nth::First, Nth::Second];
+/// What a gate says.
+#[derive(Clone, Copy)]
+pub struct Saw<Signs> {
+    pub signs: Signs,
+    pub news: Times,
+}
+
+/// What happens to an entry after it was taken.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum After {
+    /// It goes to the end of the line, as long as something is there.
+    Stays,
+    /// It leaves the line until something newer comes.
+    WaitsForNewer,
+    /// It leaves the line, and nothing counts until somebody [asks for it anew](Lookout::asks_anew).
+    WaitsToBeAsked,
+}
+/// What becomes of an entry in line if its thing has nothing any more.
+#[derive(Clone, Copy, Debug)]
+pub enum Leaves {
+    WithItsThing,
+    /// It stays until somebody takes it. For another personality.
+    OnlyWhenTaken(NotBuilt),
+}
+/// What an entry does to its thing when it comes into the line.
+#[derive(Clone, Copy, Debug)]
+pub enum Grants {
+    Looks,
+    /// It takes what is there, from a thing that resets itself. For another personality.
+    Takes(NotBuilt),
+}
+/// Nobody has this yet, so nobody can ask for it. The program that needs it comes first.
+#[derive(Clone, Copy, Debug)]
+pub enum NotBuilt {}
+/// What somebody wants to hear of an entry.
+pub struct Asked<K: Kind<S>, S: Sys> {
+    pub counts: K::Signs,
+    pub data: K::Data,
+    pub after: After,
+    pub leaves: Leaves,
+    pub grants: Grants,
+}
+impl<K: Kind<S>, S: Sys> Clone for Asked<K, S> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+impl<K: Kind<S>, S: Sys> Copy for Asked<K, S> {}
+
+/// Something that is watched, for one lookout. It has no thread. Whether it's in line, and what was asked, is in the lookout's list: whoever
+/// has that lock knows it all.
+pub struct Entry<K: Kind<S>, S: Sys> {
+    of: Ref<Lookout<K, S>>,
+    key: K::Key,
+    pub thing: K::Thing,
+    pub places: <K::Thing as Thing<K, S>>::Places,
+}
+impl<K: Kind<S>, S: Sys> Pooled for Entry<K, S> {
+    /// It has left its gates before, or its nodes would have a count.
+    fn last(&mut self, _: &mut At<'_, Drain>) {}
+}
+/// Whatever the state of its thing's gate is.
+impl<K: Kind<S>, S: Sys, T: State> Observer<T> for Entry<K, S> {
+    type Ref = Ref<Self>;
+    fn granted(this: &Self::Ref, at: &mut At<'_, Drain>, _: T::Got) {
+        // A newer entry may have its key by now. That one is looked at then, which is right at any time.
+        this.of.changes(at, |list, at| list.moves(this.key, at))
+    }
+}
+
+/// A place in line. Later ones are behind.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Ticket(u64);
+impl Ticket {
+    fn next(self) -> Ticket {
+        Ticket(self.0.wrapping_add(1))
+    }
+}
+/// An entry, as its lookout knows it.
+struct Kept<K: Kind<S>, S: Sys> {
+    entry: Ref<Entry<K, S>>,
+    asked: Asked<K, S>,
+    /// Does anybody want to hear of it? Not after [`After::WaitsToBeAsked`].
+    is_asked: bool,
+    place: Place<K, S>,
+    /// What each gate had said when somebody last took this. `None` if nobody has.
+    heard: Option<[Times; MOST]>,
+}
+enum Place<K: Kind<S>, S: Sys> {
+    InLine(Ticket),
+    /// It takes the room for its place in line along, so it can always come back.
+    Out(Vacant<Ticket, K::Key, S>),
+    /// Only while it goes from one to the other.
+    Moving,
+}
+struct List<K: Kind<S>, S: Sys> {
+    all: Map<K::Key, Kept<K, S>, S>,
+    line: Map<Ticket, K::Key, S>,
+    next: Ticket,
+    /// How often this has changed.
+    version: Times,
+    /// How often an entry has come into the line.
+    news: Times,
+    /// Bare: how many entries there are.
+    many: usize,
+    held: Held<S>,
+    /// For the model: whom `held` counts for.
+    #[cfg(test)]
+    by: Ref<Tally<S>>,
+}
+impl<K: Kind<S>, S: Sys> Law for List<K, S> {
+    fn settle<L: Level>(&mut self, _: &mut At<'_, L>) {}
+}
+impl<K: Kind<S>, S: Sys> List<K, S> {
+    /// Is this the entry with its key, or did a newer one come after it?
+    fn has(&self, entry: &Ref<Entry<K, S>>) -> bool {
+        (self.all.get(&entry.key)).is_some_and(|kept| ptr::eq(&*kept.entry, &**entry))
+    }
+    /// Puts an entry where it belongs now, and lets it wait for what would change that.
+    fn moves(&mut self, key: K::Key, at: &mut At<'_, WatchL>) {
+        self.version.once_more();
+        let Some(kept) = self.all.get_mut(&key) else {
+            return;
+        };
+        let entry = kept.entry.clone();
+        // It may wait there still, or again: another CPU was here meanwhile.
+        for gate in GATES {
+            K::Thing::withdraws(&entry, gate, at)
+        }
+        let (counts, heard) = (kept.asked.counts, kept.heard);
+        let news = |gate: Nth, at: &mut At<'_, WatchL>| {
+            let heard = heard.map(|heard| gate.of(&heard));
+            (entry.thing.looks(gate, at, counts))
+                .is_some_and(|saw| heard.is_none_or(|h| saw.news > h))
+        };
+        let mut something = [false; MOST];
+        if kept.is_asked {
+            something = GATES.map(|gate| news(gate, at))
+        }
+        let is_there = something.contains(&true);
+        match (mem::replace(&mut kept.place, Place::Moving), is_there) {
+            (Place::Out(room), true) => {
+                let ticket = self.next;
+                self.next = ticket.next();
+                self.line.insert(room, ticket, key);
+                kept.place = Place::InLine(ticket);
+                self.news.once_more()
+            }
+            (Place::InLine(ticket), false) => {
+                let (room, _) = must(self.line.take(&ticket), IN_LINE);
+                kept.place = Place::Out(room)
+            }
+            (place, _) => kept.place = place,
+        }
+        if !kept.is_asked {
+            return;
+        }
+        for (gate, says) in GATES.into_iter().zip(something) {
+            let awaits = match heard {
+                _ if is_there => Awaits::NothingAnyMore,
+                Some(heard) => Awaits::SomethingNewerThan(gate.of(&heard)),
+                None => Awaits::Something,
+            };
+            // At a gate that says nothing already, it would be granted at once, look, and be here again.
+            if is_there && !says && !wrong!(InLineAtTwoGates) {
+                continue;
+            }
+            K::Thing::enrols(&entry, gate, at, counts, awaits);
+            if is_there && !wrong!(InLineAtTwoGates) {
+                break;
+            }
+        }
+    }
+    fn shows(&self) -> Shown {
+        let there = match self.line.starting_at(&Ticket(0)) {
+            Some(_) => There::Something,
+            None => There::Nothing,
+        };
+        Shown {
+            there,
+            version: self.version,
+            news: self.news,
+        }
+    }
+    /// So many frames would all of it take.
+    fn counts(&mut self) {
+        let each = size_of::<Entry<K, S>>() + size_of::<Kept<K, S>>() + size_of::<K::Key>();
+        let now = Pages(self.many.saturating_mul(each).div_ceil(PAGE));
+        let before = self.held.here();
+        if wrong!(AnEntryCountsForNobody) {
+            return;
+        }
+        self.held.more(Pages(now.0.saturating_sub(before.0)));
+        self.held.fewer(Pages(before.0.saturating_sub(now.0)))
+    }
+}
+const IN_LINE: &str = "an entry in line is there";
+impl Nth {
+    fn of(self, each: &[Times; MOST]) -> Times {
+        let [first, second] = each;
+        match self {
+            Nth::First => *first,
+            Nth::Second => *second,
+        }
+    }
+}
+
+/// What whoever sleeps for a lookout goes by, and whoever watches it. Something older than what is here changes nothing.
+#[derive(Clone, Copy, Debug)]
+pub struct Shown {
+    there: There,
+    version: Times,
+    news: Times,
+}
+impl Shown {
+    fn becomes(&mut self, now: Shown) {
+        if wrong!(AnOlderVersionWins) || now.version >= self.version {
+            *self = now
+        }
+    }
+}
+impl State for Shown {
+    type Shared = ();
+    type Want = Awaits;
+    type Got = ();
+    const NAME: &'static str = "something in a lookout";
+    fn ready(&self, _: &(), awaits: &Awaits) -> bool {
+        awaits.is_met(self.there, self.news)
+    }
+    fn take(&mut self, _: &(), _: &Awaits) {}
+}
+
+/// Where all lookouts of a kind come from, and their entries.
+pub struct Lookouts<K: Kind<S>, S: Sys> {
+    all: Pool<Lookout<K, S>>,
+    entries: Pool<Entry<K, S>>,
+}
+impl<K: Kind<S>, S: Sys> Default for Lookouts<K, S> {
+    fn default() -> Self {
+        Lookouts {
+            all: Pool::new::<S>(),
+            entries: Pool::new::<S>(),
+        }
+    }
+}
+/// See above. Its entries hold it, so it has to [end](Self::loses_a_few) before it goes.
+pub struct Lookout<K: Kind<S>, S: Sys> {
+    from: &'static Lookouts<K, S>,
+    /// Whoever takes something out, or changes what is watched.
+    turn: Mutex<(), SizeL, S>,
+    list: Locked<List<K, S>, WatchL, S>,
+    pub shown: Gate<Shown, ObjectL, S>,
+}
+impl<K: Kind<S>, S: Sys> Pooled for Lookout<K, S> {
+    fn last(&mut self, _: &mut At<'_, Drain>) {}
+}
+/// Why an entry couldn't be added.
+#[derive(Debug)]
+pub enum NotAdded {
+    IsThere,
+    NoMemory,
+}
+impl From<NoMemory> for NotAdded {
+    fn from(_: NoMemory) -> Self {
+        NotAdded::NoMemory
+    }
+}
+/// No entry has this key.
+#[derive(Debug, PartialEq, Eq)]
+pub struct NotThere;
+/// Something that somebody takes. It counts as taken once it's [settled](Turn::settles). Until then nothing has changed, so a copy may fail.
+pub struct Taken<K: Kind<S>, S: Sys> {
+    pub data: K::Data,
+    pub signs: K::Signs,
+    entry: Ref<Entry<K, S>>,
+    ticket: Ticket,
+    /// From the look that `signs` are from. What comes after that is news.
+    heard: [Times; MOST],
+}
+/// How far a call has come. It takes what was in line when it began, also if it comes back for more.
+#[derive(Clone, Copy)]
+pub struct Way {
+    from: Ticket,
+    /// The first one that isn't its.
+    end: Ticket,
+}
+/// The turn of a lookout.
+pub struct Turn<'l, K: Kind<S>, S: Sys>(&'l Ref<Lookout<K, S>>);
+
+impl<K: Kind<S>, S: Sys> Lookout<K, S> {
+    /// It counts for `by`, with all its entries.
+    pub fn new<H: carrick_sync::MayAllocate>(
+        at: &mut At<'_, H>,
+        from: &'static Lookouts<K, S>,
+        by: Ref<Tally<S>>,
+    ) -> Result<Ref<Self>, NoMemory> {
+        let list = List {
+            all: Map::new(),
+            line: Map::new(),
+            next: Ticket(0),
+            version: Times(0),
+            news: Times(0),
+            many: 0,
+            #[cfg(test)]
+            by: by.clone(),
+            held: Held::nothing(by),
+        };
+        let shown = Gate::new(list.shows());
+        let new = Lookout {
+            from,
+            turn: Mutex::new(()),
+            list: Locked::new(list),
+            shown,
+        };
+        Ref::new(at, &from.all, new)
+    }
+    /// Only a kill ends the wait for it: whoever has it waits for nobody else.
+    pub fn in_turn<H: MayWaitForever, R>(
+        this: &Ref<Self>,
+        at: &mut At<'_, H>,
+        me: &Current<'_, S>,
+        f: impl FnOnce(&Turn<'_, K, S>, &mut At<'_, SizeL>) -> R,
+    ) -> Result<R, Ended> {
+        this.turn
+            .with(at, me, Until::default(), |(), at| f(&Turn(this), at))
+    }
+    /// Sleeps until something is in line. Somebody else may have it by then.
+    pub fn sleeps<H: MayWaitForever>(
+        &self,
+        at: &mut At<'_, H>,
+        me: &Current<'_, S>,
+        until: Until,
+    ) -> Result<(), Ended> {
+        self.shown.wait(at, me, Awaits::Something, until)
+    }
+    /// One hold of the list, and then all may see what it has done.
+    fn changes<H: Level, R>(
+        &self,
+        at: &mut At<'_, H>,
+        f: impl FnOnce(&mut List<K, S>, &mut At<'_, WatchL>) -> R,
+    ) -> R {
+        let (done, shows) = self.list.with(at, |list, at| {
+            let done = f(list, at);
+            (done, list.shows())
+        });
+        self.shown.with(at, |shown, _| shown.becomes(shows));
+        done
+    }
+    /// The entry goes, if it's still there, whoever has the turn. For the end of what it watches.
+    pub fn loses<H: Level>(&self, at: &mut At<'_, H>, entry: &Ref<Entry<K, S>>) {
+        // It's dropped after the hold.
+        let _gone = self.changes(at, |list, at| {
+            let is_there = list.has(entry) || wrong!(AnOldEndTakesTheNewOne);
+            is_there.then(|| list.loses(entry.key, at))
+        });
+    }
+    /// Some entries go. True if there are more. For the end of the lookout: nobody can take or add anything then.
+    pub fn loses_a_few<H: Level>(&self, at: &mut At<'_, H>) -> bool {
+        for _ in 0..A_FEW {
+            let gone = self.changes(at, |list, at| {
+                let first = list.all.first().map(|(key, _)| *key)?;
+                list.loses(first, at)
+            });
+            if gone.is_none() {
+                return false;
+            }
+        }
+        true
+    }
+}
+/// So many holds, and then whoever ends something may do something else.
+///
+/// Bare: a count.
+const A_FEW: usize = 64;
+impl<K: Kind<S>, S: Sys> List<K, S> {
+    /// It waits nowhere any more, and is in no line.
+    fn loses(&mut self, key: K::Key, at: &mut At<'_, WatchL>) -> Option<Kept<K, S>> {
+        let kept = self.all.remove(&key)?;
+        self.version.once_more();
+        for gate in GATES {
+            K::Thing::withdraws(&kept.entry, gate, at)
+        }
+        if let Place::InLine(ticket) = kept.place {
+            self.line.remove(&ticket);
+        }
+        self.many = self.many.saturating_sub(1);
+        self.counts();
+        Some(kept)
+    }
+}
+
+impl<K: Kind<S>, S: Sys> Turn<'_, K, S> {
+    /// Something is watched from now on. All memory for it is taken here.
+    pub fn adds(
+        &self,
+        at: &mut At<'_, SizeL>,
+        key: K::Key,
+        thing: K::Thing,
+        asked: Asked<K, S>,
+    ) -> Result<Ref<Entry<K, S>>, NotAdded> {
+        let Turn(of) = self;
+        if of.list.with(at, |list, _| list.all.get(&key).is_some()) {
+            return Err(NotAdded::IsThere);
+        }
+        let entry = Entry {
+            of: (*of).clone(),
+            key,
+            thing,
+            places: Default::default(),
+        };
+        let entry = Ref::new(at, &of.from.entries, entry)?;
+        let (room, place) = (Vacant::new(at)?, Vacant::new(at)?);
+        let kept = Kept {
+            entry: entry.clone(),
+            asked,
+            is_asked: true,
+            place: Place::Out(place),
+            heard: None,
+        };
+        of.changes(at, |list, at| {
+            list.all.insert(room, key, kept);
+            list.many = list.many.saturating_add(1);
+            list.counts();
+            list.moves(key, at)
+        });
+        Ok(entry)
+    }
+    /// Something else counts for it from now on, and all that is there is news.
+    pub fn asks_anew(
+        &self,
+        at: &mut At<'_, SizeL>,
+        key: K::Key,
+        asked: Asked<K, S>,
+    ) -> Result<(), NotThere> {
+        self.0.changes(at, |list, at| {
+            let kept = list.all.get_mut(&key).ok_or(NotThere)?;
+            (kept.asked, kept.is_asked, kept.heard) = (asked, true, None);
+            list.moves(key, at);
+            Ok(())
+        })
+    }
+    pub fn removes(&self, at: &mut At<'_, SizeL>, key: K::Key) -> Result<(), NotThere> {
+        let gone = self.0.changes(at, |list, at| list.loses(key, at));
+        gone.map(drop).ok_or(NotThere)
+    }
+    /// What is in line now is for a call that begins now.
+    pub fn begins(&self, at: &mut At<'_, SizeL>) -> Way {
+        let end = self.0.list.with(at, |list, _| list.next);
+        let from = Ticket(0);
+        Way { from, end }
+    }
+    /// The next one, with what its thing says at this moment. One that has nothing any more leaves the line.
+    ///
+    /// `None` is the end of the way. Then everybody can see it if the line is empty, whoever has emptied it.
+    pub fn next(&self, at: &mut At<'_, SizeL>, way: &mut Way) -> Option<Taken<K, S>> {
+        let Turn(of) = self;
+        loop {
+            let looks = |list: &mut List<K, S>, at: &mut At<'_, WatchL>| {
+                let first = list.line.starting_at(&way.from).map(|(t, key)| (*t, *key));
+                let (ticket, key) =
+                    first.filter(|(ticket, _)| *ticket < way.end || wrong!(AWayHasNoEnd))?;
+                way.from = ticket.next();
+                let taken = list.takes(ticket, key, at);
+                if taken.is_none() {
+                    list.moves(key, at)
+                }
+                Some(taken)
+            };
+            let found = if wrong!(AnEmptyLineIsntShown) {
+                of.list.with(at, looks)
+            } else {
+                of.changes(at, looks)
+            };
+            if let Some(taken) = found? {
+                return Some(taken);
+            }
+        }
+    }
+    /// Its copy is out.
+    pub fn settles(&self, at: &mut At<'_, SizeL>, taken: Taken<K, S>) {
+        self.0.changes(at, |list, at| {
+            // The end of what it watches can come at any time, and nobody else has the turn.
+            if list.has(&taken.entry) {
+                list.settles(&taken, at)
+            }
+        })
+    }
+}
+impl<K: Kind<S>, S: Sys> List<K, S> {
+    fn takes(
+        &mut self,
+        ticket: Ticket,
+        key: K::Key,
+        at: &mut At<'_, WatchL>,
+    ) -> Option<Taken<K, S>> {
+        let kept = must(self.all.get(&key), "whoever is in line has a key");
+        let mut heard = [Times(0); MOST];
+        let (mut signs, mut is_news) = (None, false);
+        for (gate, now) in GATES.into_iter().zip(&mut heard) {
+            let before = kept.heard.map(|heard| gate.of(&heard));
+            *now = before.unwrap_or_default();
+            let Some(saw) = kept.entry.thing.looks(gate, at, kept.asked.counts) else {
+                continue;
+            };
+            is_news |= before.is_none_or(|before| saw.news > before);
+            *now = saw.news;
+            signs = Some(signs.map_or(saw.signs, |signs| signs | saw.signs))
+        }
+        Some(Taken {
+            data: kept.asked.data,
+            signs: signs.filter(|_| is_news)?,
+            entry: kept.entry.clone(),
+            ticket,
+            heard,
+        })
+    }
+    fn settles(&mut self, taken: &Taken<K, S>, at: &mut At<'_, WatchL>) {
+        let key = taken.entry.key;
+        let kept = must(self.all.get_mut(&key), "it was just there");
+        match kept.asked.after {
+            After::Stays => {
+                // To the end. It may have left the line since, and come back.
+                if matches!(kept.place, Place::InLine(ticket) if ticket == taken.ticket) {
+                    let (room, _) = must(self.line.take(&taken.ticket), IN_LINE);
+                    kept.place = Place::InLine(self.next);
+                    self.line.insert(room, self.next, key);
+                    self.next = self.next.next()
+                }
+                return;
+            }
+            After::WaitsForNewer if wrong!(AnEdgeIsTakenTwice) => return,
+            After::WaitsForNewer if wrong!(TheNewsIsTakenAtTheEnd) => {
+                let entry = &kept.entry;
+                let now = GATES.map(|gate| {
+                    let saw = entry.thing.looks(gate, at, kept.asked.counts);
+                    saw.map_or(gate.of(&taken.heard), |saw| saw.news)
+                });
+                kept.heard = Some(now)
+            }
+            After::WaitsForNewer => kept.heard = Some(taken.heard),
+            After::WaitsToBeAsked => kept.is_asked = wrong!(OneShotFiresAgain),
+        }
+        self.moves(key, at)
+    }
+}
+impl Shown {
+    /// How often something has come into the line, if anything is there.
+    pub fn news(&self) -> Option<Times> {
+        (self.there == There::Something).then_some(self.news)
+    }
+}
+/// For the model.
+#[cfg(test)]
+impl<K: Kind<S>, S: Sys> Lookout<K, S> {
+    /// Whose it is.
+    pub fn held(&self, at: &mut At<'_, carrick_sync::Top>) -> Ref<Tally<S>> {
+        self.list.with(at, |list, _| list.by.clone())
+    }
+    /// What everybody may see is what is there. Nobody may be on the way.
+    pub fn check(&self, at: &mut At<'_, carrick_sync::Top>) {
+        let is = self.list.with(at, |list, _| list.shows());
+        let shown = self.shown.with(at, |shown, _| *shown);
+        assert_eq!(
+            (shown.there, shown.version, shown.news),
+            (is.there, is.version, is.news),
+            "what a lookout shows isn't what is there"
+        )
+    }
+}
+#[cfg(test)]
+impl<K: Kind<S>, S: Sys> Taken<K, S> {
+    pub fn heard(&self) -> Times {
+        Nth::First.of(&self.heard)
+    }
+}

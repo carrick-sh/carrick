@@ -1,0 +1,33 @@
+//! What can go wrong in `lookout.rs`, and who notices.
+carrick_wire::mistakes! {
+    /// An edge comes, and is gone before anybody looks. Whoever watches for something newer is told so at once, looks, and is told again, for ever.
+    AnEdgeWithNothingThere => ["carrick-kernel model::lookouts::many::an_edge_is_gone_again" says "Model leaves outcomes out",
+        "carrick-kernel model::lookouts::ships::an_edge_is_gone_again" says "Model leaves outcomes out"];
+    /// An entry in line waits at both gates of its thing. One of them says nothing already, so its CPU goes round for ever.
+    InLineAtTwoGates => ["carrick-kernel model::lookouts::many::one_of_two_gates_says_something" says "Model exceeded maximum number of branches",
+        "carrick-kernel model::lookouts::ships::one_of_two_gates_says_something" says "Model exceeded maximum number of branches"];
+    /// Two CPUs change a lookout, and what it shows is from the one that comes last, and not from the last change.
+    AnOlderVersionWins => ["carrick-kernel model::lookouts::many::the_last_one_goes_as_another_comes" says "a thread sleeps for ever",
+        "carrick-kernel model::lookouts::ships::the_last_one_goes_as_another_comes" says "a thread sleeps for ever"];
+    /// Somebody has taken an edge, and it's still in line for the next one.
+    AnEdgeIsTakenTwice => ["carrick-kernel model::lookouts::many::one_edge_and_two_takers" says "so many have taken one edge",
+        "carrick-kernel model::lookouts::ships::one_edge_and_two_takers" says "so many have taken one edge"];
+    /// Something newer comes between a look and its report's end. It counts as heard, and nobody has heard of it.
+    TheNewsIsTakenAtTheEnd => ["carrick-kernel model::lookouts::many::something_comes_after_the_look" says "news that nobody has heard of",
+        "carrick-kernel model::lookouts::ships::something_comes_after_the_look" says "news that nobody has heard of"];
+    /// A thing ends that isn't watched any more, and another entry has the key by now. That one goes.
+    AnOldEndTakesTheNewOne => ["carrick-kernel model::lookouts::many::a_new_one_with_the_same_key" says "the new one",
+        "carrick-kernel model::lookouts::ships::a_new_one_with_the_same_key" says "the new one"];
+    /// Whoever finds the line empty doesn't show that.
+    AnEmptyLineIsntShown => ["carrick-kernel model::lookouts::many::the_last_one_goes_as_another_comes" says "Model exceeded maximum number of branches",
+        "carrick-kernel model::lookouts::ships::the_last_one_goes_as_another_comes" says "Model exceeded maximum number of branches"];
+    /// An entry that wants to be asked anew after each time stays in line.
+    OneShotFiresAgain => ["carrick-kernel model::lookouts::many::an_entry_is_asked_for_anew" says "nobody has asked for it",
+        "carrick-kernel model::lookouts::ships::an_entry_is_asked_for_anew" says "nobody has asked for it"];
+    /// Nobody pays for what somebody lets a lookout watch.
+    AnEntryCountsForNobody => ["carrick-kernel model::lookouts::many::what_it_takes_counts" says "one entry",
+        "carrick-kernel model::lookouts::ships::what_it_takes_counts" says "one entry"];
+    /// A call with much room takes until the line is empty. What stays in line is reported again and again, for ever.
+    AWayHasNoEnd => ["carrick-kernel model::lookouts::many::one_thing_in_two_of_them" says "Model exceeded maximum number of branches",
+        "carrick-kernel model::lookouts::ships::one_thing_in_two_of_them" says "Model exceeded maximum number of branches"];
+}
