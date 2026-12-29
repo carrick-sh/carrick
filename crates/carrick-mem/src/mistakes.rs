@@ -1214,6 +1214,19 @@ carrick_wire::mistakes! {
             says "PAGE: a pocket appeared while looking for unused pages",
         "carrick-kernel model::memory::ships::a_refill_beside_a_look"
             says "PAGE: a pocket appeared while looking for unused pages"];
+    /// The same where a CPU's list has become empty, and only there: a pocket begins while somebody stands in line. Whoever is second waits for it,
+    /// and nobody asks for it.
+    APocketBeginsBesideALine => [
+        "carrick-kernel model::pieces::many::a_pocket_begins_beside_a_line"
+            says "a thread sleeps for ever",
+        "carrick-kernel model::pieces::ships::a_pocket_begins_beside_a_line"
+            says "a thread sleeps for ever"];
+    /// The same while somebody looks for unused pages, who has asked for all pockets already.
+    APocketBeginsBesideALook => [
+        "carrick-kernel model::pieces::many::a_pocket_begins_beside_a_line"
+            says "PAGE: a pocket appeared while looking for unused pages",
+        "carrick-kernel model::pieces::ships::a_pocket_begins_beside_a_line"
+            says "PAGE: a pocket appeared while looking for unused pages"];
     /// A pocket refill that finds nothing drops its `may_allocate` answer, so the fallback asks twice.
     PocketRefillAsksMayAllocateTwice => [
         "carrick-ladder a_pocket_refill_asks_may_allocate_once"

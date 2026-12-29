@@ -169,6 +169,7 @@ fn without_a_bit<const SHIPS: bool>() {
 }
 /// CPUs 0 and 2 want two neighbours each, and there are none. But 12 pages are free, so there is enough for a pocket. CPU 1 has a page on its list,
 /// and gets no bit if that comes back while they stand in line: whoever is second would wait for its pocket, and nobody would ask for that.
+/// Nor while they look for unused pages, because they have asked for all pockets before that.
 fn beside_a_line<const SHIPS: bool>() {
     let Start {
         world,

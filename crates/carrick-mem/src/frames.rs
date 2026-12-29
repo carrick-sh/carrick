@@ -1194,7 +1194,10 @@ impl<S: Sys> Frames<S> {
     fn begins_a_pocket(&self, free: &mut FreeFrames<S>) {
         let there_is_enough =
             free.for_a_wish(self.all()) > Pages(1) || wrong!(TheLastPageBeginsAPocket);
-        if S::pocket_size() == PocketSize::NONE || !there_is_enough || !free.may_fill_a_pocket() {
+        let nobody_wants_it = free.may_fill_a_pocket()
+            || free.looking == 0 && wrong!(APocketBeginsBesideALine)
+            || free.line.long == 0 && wrong!(APocketBeginsBesideALook);
+        if S::pocket_size() == PocketSize::NONE || !there_is_enough || !nobody_wants_it {
             return;
         }
         if S::with_pocket(|its| !mem::replace(&mut its.is_marked, true)) == Some(true) {
