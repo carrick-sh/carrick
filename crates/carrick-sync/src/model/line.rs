@@ -1,6 +1,7 @@
 //! A state that knows who waits for it, and the one place beside its queue. The memory that runs out needs both (#4980).
 use super::{platform::*, scenarios, stops};
 use crate::*;
+use core::convert::Infallible;
 use std::sync::Arc;
 
 scenarios! {
@@ -19,6 +20,7 @@ scenarios! {
     even_a_last_word_ends = even_a_last_word_ends(), None;
     a_last_word_outlives_a_kill = a_last_word_outlives_a_kill(), None;
     killed_with_a_change = killed_with_a_change(), Some(3);
+    a_time_is_up_in_line_beside_a_frame = a_time_is_up_in_line_beside_a_frame(), Some(2);
 }
 stops! {
     two_beside_one_queue = two_beside_one_queue(), "somebody waits beside this queue already";
@@ -361,4 +363,44 @@ fn two_beside_one_queue<const SHIPS: bool>() {
     let one = go!([row] beside(&row, &one_more::<SHIPS>(), Want::Long(1)));
     beside(&row, &one_more::<SHIPS>(), Want::Long(1));
     join(one)
+}
+
+/// Two stand in line, and the first one only until a time. That time comes just as a frame does. So `settle` may meet a first one that its
+/// clock has sent away already: then the second one gets the frame. The row hears once that the first has gone, and whoever hears that the time
+/// is up finds that noted, for a page that shows programs the time.
+fn a_time_is_up_in_line_beside_a_frame<const SHIPS: bool>() {
+    const END: Ticks = Ticks(5);
+    let owed: &'static Owed<Loom<SHIPS>> = Box::leak(Box::new(Owed::new()));
+    owed.is_wanted();
+    let w = World::<SHIPS>::new();
+    let (row, word) = (gate(Row::default()), one_more::<SHIPS>());
+    let first = go!([w, row] {
+        let until = Until { deadline: Some(END), ..Until::default() };
+        let joins = |row: &mut Row, _: &mut At<'_, ObjectL>| {
+            row.comes();
+            Ok::<_, Infallible>(Want::Frames(1))
+        };
+        let Ok(got) = row.wait_with(&mut top(), &w.me(0).owing(owed), until, joins);
+        match got {
+            // It ends, and gives back what it has.
+            Ok(()) => frees(&row, 1),
+            Err(why) => {
+                assert!(matches!(why, Ended::TimedOut), "{why:?}");
+                let latest = owed.latest();
+                assert!(latest >= Some(END), "its time is up, and nobody has noted that")
+            }
+        }
+    });
+    beside(&row, &word, Want::Long(1));
+    let second = go!([w, row] stands(&row, &mut top(), &w.me(1), Hears::EachKill));
+    beside(&row, &word, Want::Long(2));
+    let clock = go!([w] w.tick());
+    frees(&row, 1);
+    join(clock);
+    join(first);
+    assert!(join(second).is_ok(), "nobody has killed it");
+    row.with(&mut top(), |row, _| {
+        assert_eq!(row.long, 0, "somebody is still in line");
+        assert_eq!(row.free, 0, "I4: a frame was lost or made up")
+    })
 }

@@ -167,6 +167,22 @@ pub fn non_empty_env(name: &str) -> Option<std::ffi::OsString> {
 
 /// The profile of the kernel that ships is `release`.
 pub fn build_kernel_as(profile: &str, package: &str, program: &str) -> Vec<u8> {
+    builds(profile, package, program, None)
+}
+/// The same kernel with everything in its file that a tool on the host wants to know of it: how to follow each function's stack, and names and
+/// lines. A machine loads the same bytes from both files, because the ordinary one is compiled with the tables for stacks
+/// too, and only its link leaves them out: see `.cargo/config.toml`. That's not so if the flags stand in a profile, or with all of the types: the
+/// compiler makes other code then. With nothing but line tables, nobody could say in which file a function stands.
+pub fn build_kernel_with_names(profile: &str, package: &str, program: &str) -> Vec<u8> {
+    builds(profile, package, program, Some("names"))
+}
+const NAMES: [&str; 3] = [
+    "-Cforce-unwind-tables=yes",
+    "-Cdebuginfo=limited",
+    "-Cstrip=none",
+];
+/// `apart` is a folder of its own, for a kernel with [`NAMES`]. Beside the ordinary one, each would throw away what the other has built.
+fn builds(profile: &str, package: &str, program: &str, apart: Option<&str>) -> Vec<u8> {
     let target = if cfg!(target_arch = "x86_64") {
         "x86_64-unknown-none"
     } else {
@@ -174,8 +190,13 @@ pub fn build_kernel_as(profile: &str, package: &str, program: &str) -> Vec<u8> {
     };
     let asks = std::env::current_exe().expect("this program");
     let all = target_dir(&asks);
+    let all = &apart.map_or(all.to_owned(), |apart| all.join(apart));
+    std::fs::create_dir_all(all).expect("a folder for it");
     let file = all.join(target).join(profile).join(program);
-    if non_empty_env("CARRICK_MISTAKES_PREBUILT_READ").is_some()
+    // These came ready-made, and nobody writes them here, so they need no turn. A file with names isn't among them, and another test may be
+    // building it right now.
+    if apart.is_none()
+        && non_empty_env("CARRICK_MISTAKES_PREBUILT_READ").is_some()
         && profile == "checked"
         && matches!(program, "kernel-test" | "rows" | "memory")
         && file.is_file()
@@ -187,7 +208,21 @@ pub fn build_kernel_as(profile: &str, package: &str, program: &str) -> Vec<u8> {
     // meanwhile. So one at a time, from the build to the read.
     let turn = File::create(all.join("kernel.lock")).and_then(|file| file.lock().map(|()| file));
     let _turn = turn.expect("a turn");
-    let built = Command::new(env!("CARGO"))
+    let mut cargo = Command::new(env!("CARGO"));
+    if apart.is_some() || wrong!(TheTablesShipToo) {
+        // Its link keeps the tables: `build/kernel-file.rs`.
+        cargo.env("CARRICK_KERNEL_WITH_NAMES", "1");
+    }
+    if apart.is_some() {
+        // What stands in the environment replaces everything else. What is given here comes behind the lines of `.cargo/config.toml`.
+        if let Ok(flags) = std::env::var("RUSTFLAGS") {
+            cargo.env("RUSTFLAGS", format!("{flags} {}", NAMES.join(" ")));
+        } else {
+            let flags = format!("target.{target}.rustflags={NAMES:?}");
+            cargo.args(["--config", &flags]);
+        }
+    }
+    let built = cargo
         .args(["build", "--locked", "--profile", profile])
         .args(["--target", target, "--package", package, "--bin", program])
         .arg("--target-dir")

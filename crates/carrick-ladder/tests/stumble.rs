@@ -3,7 +3,7 @@
 //!
 //! The kernel itself says where that can be, so nobody has to think of the places: [`carrick_wire::Stumbling`]. It does so
 //! only in a build with planted mistakes:
-//! `RUSTFLAGS="--cfg carrick_planted" CARGO_TARGET_DIR=target/planted cargo test -p carrick-ladder --test stumble`.
+//! `RUSTFLAGS="--cfg carrick_planted -C force-unwind-tables=yes" CARGO_TARGET_DIR=target/planted cargo test -p carrick-ladder --test stumble`.
 //!
 //! **Which places are tried.** Each has a name: which thread comes there, what about, and how far that has come. The programs in
 //! [`EVERYWHERE`] stumble at every one. `forks` has tens of thousands, because it does the same a thousand times. It and

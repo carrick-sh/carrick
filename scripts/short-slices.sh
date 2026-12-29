@@ -21,6 +21,7 @@ planted="--cfg carrick_planted"
 case "$(uname -m)" in
 arm64 | aarch64) planted="$planted -C target-feature=+lse" ;;
 esac
+planted="$planted -C force-unwind-tables=yes" # as `scripts/mistakes.sh`, so nothing is built twice
 export RUSTFLAGS="$planted"
 export CARRICK_PLANTED=carrick_kernel::ASliceIsNothing
 # The fake CPU's clock stands still by default; turn it on for this whole run so slices end anywhere.

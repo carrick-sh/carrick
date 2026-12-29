@@ -14,7 +14,7 @@ use super::{
 use carrick_arch::Pages;
 use carrick_kernel::*;
 use carrick_linux_abi::{ExitCode, FromArg, MaskChange, Pid, Signal, Status, WaitOptions, Whom};
-use carrick_mem::{Bytes, Goes, NoMemory, Pool, Pooled, Ref, Sys, as_dyn};
+use carrick_mem::{Bytes, Goes, Pool, Pooled, Ref, Sys, TakeError, as_dyn};
 use carrick_sync::{Alerts, At, Drain, FamilyL, Killed, Law, Level, Locked, Top};
 use carrick_wire::{End, PersonalityName, StartError, Ticks};
 use std::{any::Any, cell::RefCell};
@@ -127,7 +127,7 @@ impl<S: Sys> Pooled for Its<S> {
     }
 }
 
-pub fn add<S: Sys>(kinds: &mut Kinds<S>, at: &mut At<'_, Top>) -> Result<(), NoMemory> {
+pub fn add<S: Sys>(kinds: &mut Kinds<S>, at: &mut At<'_, Top>) -> Result<(), TakeError> {
     let kin = Kin {
         families: Families::new(),
         threads: Locked::new(Nothing),
@@ -308,7 +308,7 @@ impl<S: Sys> Kin<S> {
         at: &mut At<'_, Top>,
         member: Ref<Member<S>>,
         program: Program<S>,
-    ) -> Result<Roles<S>, NoMemory> {
+    ) -> Result<Roles<S>, TakeError> {
         self.roles_of(at, member, program, Of::AProcess)
     }
     fn roles_of(
@@ -317,7 +317,7 @@ impl<S: Sys> Kin<S> {
         member: Ref<Member<S>>,
         program: Program<S>,
         of: Of,
-    ) -> Result<Roles<S>, NoMemory> {
+    ) -> Result<Roles<S>, TakeError> {
         let its = Its {
             kin: self,
             member,

@@ -176,7 +176,7 @@ pub(super) struct Exec {
     processes: Pool<ExecProcess>,
 }
 impl Exec {
-    pub(super) fn new(at: &mut At<'_, Top>) -> Result<Exec, NoMemory> {
+    pub(super) fn new(at: &mut At<'_, Top>) -> Result<Exec, TakeError> {
         let lent = Machine::memory().keep(at, Gate::new(Lent(None)))?;
         LENT.store(ptr::from_ref(lent).cast_mut(), Relaxed);
         Ok(Exec {
@@ -357,6 +357,7 @@ impl Pooled for ExecThread {
 impl ThreadRole<Machine> for ExecThread {
     fn load(&self, cx: &mut Cx<'_, Machine>, _: &Launch<Machine>) -> Result<(), StartError> {
         if self.does == Execs::KeepsItsCpu {
+            keeps_no_memory(cx);
             STEP.store(1, Release);
             spin_until(|| STEP.load(Acquire) == 2);
             return Err(StartError::BadProgram);

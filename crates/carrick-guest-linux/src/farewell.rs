@@ -4,9 +4,9 @@
 use crate::{futex::Key, linux::LinuxThread};
 use carrick_arch::{Rights, UserOp, UserVa};
 use carrick_kernel::{ContainerNr, Cx, Exiting, Kill, Sole};
-use carrick_linux_abi::{FutexBits, RobustEntry, RobustList, RobustOffset, Word};
+use carrick_linux_abi::{RobustEntry, RobustList, RobustOffset, Word};
 use carrick_mem::{AccessError, SpaceNr, Sys, UserRange, Whose};
-use carrick_sync::{At, Drain};
+use carrick_sync::{At, Current, Drain, Top};
 use carrick_wire::{Racy, Record, received, wrong};
 
 /// How many robust list entries are walked before pausing to drain and check the clock.
@@ -19,11 +19,18 @@ pub(crate) enum Leaves<'a, 'b, S: Sys> {
     /// The sole remaining thread is replacing its memory with a new program (`execve`).
     ForAnotherProgram(&'a mut Cx<'b, S>, &'a Sole),
 }
-impl<S: Sys> Leaves<'_, '_, S> {
+impl<'b, S: Sys> Leaves<'_, 'b, S> {
     fn at(&mut self) -> At<'_, Drain> {
         match self {
             Leaves::ForGood(exiting) => exiting.at(),
             Leaves::ForAnotherProgram(cx, _) => cx.at.lend(),
+        }
+    }
+    /// It has no lock, so it may wait for whoever comes to an end by itself.
+    fn may_sleep(&mut self) -> (&mut At<'b, Top>, &Current<'b, S>) {
+        match self {
+            Leaves::ForGood(exiting) => exiting.may_sleep(),
+            Leaves::ForAnotherProgram(cx, _) => (&mut cx.at, &cx.me),
         }
     }
     fn others_have_this_memory(&mut self) -> bool {
@@ -299,7 +306,8 @@ fn wake_one<S: Sys>(me: &LinuxThread<S>, how: &mut Leaves<'_, '_, S>, at: UserVa
     } else {
         return;
     };
-    let _nobody_asks = me.futexes().wake(&mut how.at(), key, FutexBits::ANY);
+    let (at, thread) = how.may_sleep();
+    me.futexes().wakes_one(at, thread, key)
 }
 
 /// A 0 goes where the thread's number was, and one of those who sleep there is woken. That is how `pthread_join` hears of it.
