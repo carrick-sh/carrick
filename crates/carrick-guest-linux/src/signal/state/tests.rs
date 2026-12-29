@@ -114,9 +114,9 @@ fn a_fork_looks_for_signals_to_many() {
                 let begins = |at: &mut At<'_, Top>| {
                     it.copy(at, Nth::FIRST)
                         .expect("memory")
-                        .map(|(child, mask, since)| {
+                        .map(|(child, mask, name, since)| {
                             let place = ThreadPlace::new(at).expect("memory");
-                            child.seed_first(at, place, mask);
+                            child.seed_first(at, place, mask, name);
                             (child, since)
                         })
                 };
@@ -219,9 +219,9 @@ fn random_steps_do_what_linux_says() {
                 };
                 assert_eq!(goes(at, &first, own.trim()), None, "process 1 has ended");
                 let child = first.copy(at, Nth::FIRST).expect("memory");
-                let (child, mask, _) = child.expect("process 1 has none to take");
+                let (child, mask, name, _) = child.expect("process 1 has none to take");
                 let place = ThreadPlace::new(at).expect("memory");
-                child.seed_first(at, place, mask);
+                child.seed_first(at, place, mask, name);
                 // Its last two words are process 1's again: how the child ended, and what waits then.
                 let words: Vec<_> = childs.split_whitespace().collect();
                 let [words @ .., by, after] = &words[..] else {
@@ -799,7 +799,7 @@ impl Crowd {
         while !self.leaving.is_empty() {
             self.one_has_gone(at)
         }
-        self.it.begin_again(at, who);
+        self.it.begin_again(at, who, ThreadName::new(&[]));
         for signal in Self::KINDS {
             self.it.wants(at, signal, catches());
         }

@@ -23,6 +23,9 @@ use core::{
     ptr::NonNull,
     slice,
 };
+pub use rows::{Lone, Loose, Rows};
+
+mod rows;
 
 /// A growable array, up to 2 MiB. Past a page it needs frames that lie side by side.
 pub struct Array<T, S: Sys> {
@@ -687,6 +690,12 @@ impl<S: Sys> Bytes<S> {
     /// For more than one owner. They never change, so nobody needs a copy.
     pub fn share<H: MayWaitForever>(self, at: &mut At<'_, H>) -> Result<Ref<Bytes<S>>, NoMemory> {
         Ref::new(at, &S::memory().bytes, self)
+    }
+    /// Adopts an existing byte array without copying.
+    ///
+    /// Bare: bytes that mean something only to whoever wants them kept.
+    pub fn from_array(bytes: Array<u8, S>) -> Bytes<S> {
+        Bytes { bytes }
     }
 }
 impl<S: Sys> Deref for Bytes<S> {

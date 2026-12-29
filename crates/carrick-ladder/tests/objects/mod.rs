@@ -48,7 +48,8 @@ impl Files {
     fn node(&self, cx: &mut Cx, name: char) -> Node<Fake> {
         let mut text = [0; 4];
         let name = Name::new(name.encode_utf8(&mut text).as_bytes()).expect("a name");
-        let file = (self.root).lookup(&mut cx.at, &cx.me, name, Until::default());
+        let asker = carrick_files::Asker::nobody(&cx.me);
+        let file = (self.root).lookup(&mut cx.at, &asker, name, Until::default());
         file.expect("it isn't damaged").expect("it's there")
     }
     fn object(&self, cx: &mut Cx, name: char) -> Ref<MemObject<Fake>> {

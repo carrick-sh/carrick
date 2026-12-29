@@ -28,4 +28,8 @@ carrick_wire::mistakes! {
     /// An open file keeps the attributes that `open` saw instead of asking the file again on each call.
     AStatusIsKept => ["carrick-guest-linux read::tests::an_open_file_asks_its_attributes_each_time"
         says "asks the file's attributes each time"];
+    /// Seeking back to 0 on a `/proc` file shows the old text instead of regenerating it.
+    ASeekBackShowsTheOldText => ["carrick-ladder programs_from_the_manuals" says "proc_walk: not as on Linux"];
+    /// A made-up text read advances the position by the requested length instead of bytes copied before a hole.
+    TextReadMovesByAsked => ["carrick-guest-linux read::tests::proc_syscalls_on_fake_cpu" says "position advances by 10"];
 }
