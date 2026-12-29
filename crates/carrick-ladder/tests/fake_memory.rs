@@ -38,7 +38,7 @@ use carrick_ladder::{
 use carrick_mem::{
     About, AccessError, Allowed, Array, Buffer, Bytes, Counted, Goes, Leaves, Map, MapError,
     Mapped, Mark, MemObject, Memory, NewMapping, NoFork, NoMemory, PageNr, Pieces, PocketCpus,
-    PocketSize, Pool, Pooled, Ref, Source, Sys, TouchError, Transfer, Vacant,
+    PocketSize, Pool, Pooled, Ref, STEPS_IN_ONE_HOLD, Source, Sys, TouchError, Transfer, Vacant,
 };
 use carrick_sync::{At, Current, Drain, Law, Level, Locked, ObjectL, Top, Word};
 use carrick_wire::{Count, Racy, bytes_of};
@@ -6241,6 +6241,44 @@ fn a_pocket_keeps_16_pieces_of_a_size() {
             cx.drain();
             OneEach::memory().frames.empty_pocket(&mut cx.at.lend());
             OneEach::keeps(Pieces(0));
+            nothing_is_out(cx, "pieces in a pocket")
+        })
+    })
+}
+
+/// The longest answer that there can be: 16 of the smallest pieces, each the last one of its page. All of those pages go in one hold, and the heap
+/// goes over each piece of them.
+#[test]
+fn an_answer_is_a_short_hold() {
+    /// Of 64 bytes, in a page.
+    const IN_A_PAGE: usize = 64;
+    alone("an_answer_is_a_short_hold", || {
+        once(8 << 20, |cx| {
+            let piece = |cx: &mut Cx| Bytes::<Fake>::new(&mut cx.at, &[0; 64]).expect("room");
+            let mut pieces: Vec<_> = (0..40 * IN_A_PAGE).map(|_| piece(cx)).collect();
+            let page = |piece: &Bytes<Fake>| piece.as_ptr().addr() / PAGE;
+            pieces.sort_by_key(page);
+            // One of each page stays, and nobody has a pocket yet.
+            pieces.dedup_by_key(|piece| page(piece));
+            cx.drain();
+            // The heap keeps a few whole pages whatever happens. These are those.
+            pieces.truncate(pieces.len() - 8);
+            cx.drain();
+            OneEach::keeps(Pieces(16));
+            // The end of this list begins the pocket.
+            drop(pieces.pop());
+            cx.drain();
+            pieces.truncate(pieces.len() - 16);
+            cx.drain();
+            let frames = &OneEach::memory().frames;
+            let (_, steps) = OneEach::longest_hold(|| frames.empty_pocket(&mut cx.at.lend()));
+            let all = (16 * IN_A_PAGE) as u64;
+            assert!(
+                steps == all && all <= STEPS_IN_ONE_HOLD.into(),
+                "steps in one hold of an answer: {steps}"
+            );
+            OneEach::keeps(Pieces(0));
+            drop(pieces);
             nothing_is_out(cx, "pieces in a pocket")
         })
     })

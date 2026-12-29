@@ -402,6 +402,7 @@ impl<A: Arch> Sys for Real<A> {
     fn pocket_size() -> PocketSize {
         ThisCpu::<Self>::mine().ground.pocket
     }
+    /// With the bell: an errand may have started something at the host, and this CPU may sleep right after its answer.
     fn drains(at: &mut At<'_, Drain>) {
         drain_here::<Self>(at)
     }
