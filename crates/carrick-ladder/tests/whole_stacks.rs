@@ -109,8 +109,8 @@ fn a_sleeping_thread_has_exactly_its_calls() {
         drop(program);
     })
 }
-/// Whoever reads a thread's stack from outside asks before and after how many turns on a CPU it has had. The kernel's own thread sleeps until
-/// somebody launches a program, and sleeps again after that. In between it had a turn.
+/// Whoever reads a thread's stack from outside asks before and after how many turns on a CPU it has had. The kernel's first thread sleeps until
+/// somebody launches a program, and sleeps again after that. In between it had a turn. Its second one, the picker, sleeps all the time.
 #[test]
 fn a_turn_on_a_cpu_leaves_a_trace() {
     LazyLock::force(&KERNEL);
@@ -131,9 +131,9 @@ fn a_turn_on_a_cpu_leaves_a_trace() {
             });
             turns.expect("just now")
         };
-        let before = turns(1);
+        let before = turns(2);
         let program = all.machine.run(LaunchSpec::new(TOY, Vec::new()));
-        let after = turns(2);
+        let after = turns(3);
         assert!(
             after > before,
             "a turn that nobody can see: {before}, {after}"

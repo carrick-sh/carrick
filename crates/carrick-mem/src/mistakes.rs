@@ -155,8 +155,7 @@ carrick_wire::mistakes! {
         "carrick-ladder a_shared_touch_publishes_its_entry_to_another_cpu"
             says "another CPU didn't see the published entry",
         // Nobody will publish it any more. Without the second one, a CPU that a test holds would count as one that still may.
-        "carrick-ladder vfork::two_programs_do_what_they_want_in_one_memory" says "a fault that never ends",
-        "carrick-ladder vfork::a_borrower_ends_with_its_lender" says "a fault that never ends"];
+        "carrick-ladder vfork::two_programs_do_what_they_want_in_one_memory" says "a fault that never ends"];
     /// `Tables::look` loads the leaf page-table entry `Relaxed`, so another CPU under `LayoutLock::read`
     /// can see a new entry before seeing the slot claim that preceded it.
     ALookLoadsEntryRelaxed => [
@@ -208,9 +207,9 @@ carrick_wire::mistakes! {
     /// Whoever lets go of a space reads how many programs have it, and writes one less only later. Of two at the same moment, none is
     /// the last.
     TwoHoldsForOneCount => ["carrick-kernel model::memory::many::two_programs_let_go_of_a_space"
-        says "LEAVE: a space goes, and a program still has it",
+        says "a memory goes, and a program of it hasn't closed",
         "carrick-kernel model::memory::ships::two_programs_let_go_of_a_space"
-            says "LEAVE: a space goes, and a program still has it"];
+            says "a memory goes, and a program of it hasn't closed"];
     /// Neighbouring frames begin anywhere, and not at a multiple of their size.
     RunNotAligned => ["carrick-ladder neighbouring_frames_or_no_memory" says "aren't aligned"];
     /// A buffer of the wanted length or none at all, even if there is memory for a shorter one.

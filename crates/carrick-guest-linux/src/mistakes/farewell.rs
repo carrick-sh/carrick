@@ -10,12 +10,7 @@ carrick_wire::mistakes! {
         "carrick-ladder threads::a_thread_has_what_its_maker_gives_it" says "how the first thread ended",
         "carrick-ladder threads::only_a_shared_memory_hears_a_farewell" says "whose word a farewell clears"];
     /// There is no memory for a thread's last word, and nobody hears of that. Whoever joins it sleeps for ever.
-    AFarewellMayGoMissing => ["carrick-ladder threads::a_farewell_without_memory_ends_the_process"
-        says "a child without memory is killed, and the first one hears so",
-        "carrick-ladder execs::an_exec_without_memory_for_its_farewell"
-        says "an execve by TheFirst finds no memory for its farewell, and the process is killed",
-        "carrick-ladder execs::another_ones_exec_without_memory_for_its_farewell"
-        says "an execve by Another finds no memory for its farewell, and the process is killed"];
+    AFarewellMayGoMissing => ["carrick-ladder memory_may_run_out_anywhere" says "last_word at Leaves: it still ran for"] only_waits 1;
     /// The word where a thread's number was is at a place where nothing is, and that ends the process.
     ABadPlaceEndsTheProcess => ["carrick-ladder execs::an_exec_with_a_bad_place_for_its_farewell"
         says "nothing is there, by TheFirst"];

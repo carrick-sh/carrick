@@ -285,7 +285,8 @@ carrick_wire::mistakes! {
         "carrick-ladder handlers::a_handler_runs_at_every_way_out" says "handler ran",
         "carrick-ladder cuts::a_child_ends_and_its_parent_wakes" says "how the parent ended"];
     /// There is no memory for a handler's frame. The signal is lost, and the program goes on as if nobody had sent one.
-    NobodyHearsOfALostFrame => ["carrick-ladder handlers::a_frame_runs_out_of_memory_anywhere" says "child OOM on frame ended with SIGSEGV"];
+    NobodyHearsOfALostFrame => ["carrick-ladder memory_may_run_out_anywhere"
+        says "abort at Tgkill: nobody has said that this may come of it"];
     /// A thread is killed while it waits for a frame's memory, and that ends its process as if there were none. A sibling's `execve` may have
     /// killed it, and then the new program ends.
     AKilledFrameEndsTheProcess => ["carrick-ladder in_line::an_exec_ends_a_sibling_whose_handler_wants_memory"
@@ -296,7 +297,7 @@ carrick_wire::mistakes! {
     /// where no two free frames are side by side.
     AFrameLiesInOnePiece => [
         "carrick-guest-linux signal::deliver::tests::a_long_frame_lies_in_two_pages" says "room for a frame, and no two free frames",
-        "carrick-ladder a_handler_needs_no_neighbours" says "first_handler: not as on Linux"];
+        "carrick-ladder a_handler_needs_no_neighbours" says "PAGE: somebody can't do without a long run"];
     /// Room for a handler's frame asks as a call does that can go on without it. So the program ends for want of memory, and not the largest one.
     AFramesRoomCanDoWithout => ["carrick-ladder handlers::a_frame_runs_out_of_memory_anywhere"
         says "a child without memory for a frame is killed"];
