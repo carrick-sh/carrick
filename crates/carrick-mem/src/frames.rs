@@ -1055,8 +1055,8 @@ impl<S: Sys> Frames<S> {
         why.may_come()?;
         Ok(self.counts(self.take_run(at, 0)?))
     }
-    /// Takes one frame from this CPU's [`Pocket`], refilling it in one aligned run under `HeapL`
-    /// if it is empty and no waiter stands in line. Checks whether a pocket is wired before asking
+    /// Takes one frame from this CPU's [`Pocket`]. If that is empty and nobody stands in line, one hold of `HeapL` fills it first, with pages
+    /// side by side or not ([`pocket_there_now`](FreeFrames::pocket_there_now)). Checks whether a pocket is wired before asking
     /// `Sys::may_allocate`, so every request asks `may_allocate` at most once.
     fn take_from_pocket<H: MaySleep>(&self, at: &mut At<'_, H>) -> PocketTry<S> {
         let Some(has_one) = S::with_pocket(|pocket| !pocket.is_empty()) else {
@@ -1080,7 +1080,8 @@ impl<S: Sys> Frames<S> {
             let cpu = S::A::cpu().id;
             let Some(refilled) = self.free.with(at, |free, _| {
                 let refill = free.pocket_there_now(limit)?;
-                if refill.many > Pages(1) {
+                let forgets = refill.many == Pages(2) && wrong!(ARefillOfTwoIsntNoted);
+                if refill.many > Pages(1) && !forgets {
                     free.pockets.insert(cpu);
                 }
                 Some(refill)
@@ -1962,7 +1963,7 @@ impl PocketSize {
     /// For a machine with so many pages in `all`.
     ///
     /// Each CPU's share is a sixteenth of the memory, and fewer than 8 pages aren't worth a pocket. It may keep half as many free pages, and as
-    /// many pieces of each size, but at most 32 and 16. A piece keeps its whole page. So all pockets together have less than a quarter of the
+    /// many pieces of each size, but at most 32 and 16. A piece keeps its whole page. So all pockets together have at most a quarter of the
     /// memory, and on a large machine far less.
     ///
     /// Bare: a count of CPUs.

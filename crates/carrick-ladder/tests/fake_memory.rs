@@ -6140,6 +6140,35 @@ fn a_refill_takes_used_pages_first() {
     })
 }
 
+/// Memory is nearly short, so a refill brings two pages. One goes to whoever wants it. The other one stays with the CPU, and whoever finds no memory
+/// has to know that.
+#[test]
+fn a_refill_of_two_pages_is_noted() {
+    alone("a_refill_of_two_pages_is_noted", || {
+        once(8 << 20, |cx| {
+            let frames = &OneEach::memory().frames;
+            let free = |cx: &mut Cx| frames.free(&mut cx.at.lend());
+            let two_more = Pages(frames.all().0 / 16 + 2);
+            let mut pages = Vec::new();
+            while free(cx) > two_more {
+                pages.push(frames.take(&mut cx.at).expect("there is memory"))
+            }
+            OneEach::set_pocket_limit(Pages(8));
+            let page = frames.take(&mut cx.at).expect("there is memory");
+            assert_eq!(two_more.0 - free(cx).0, 2, "pages that a refill brings");
+            assert!(
+                !frames.pocket_mask(&mut cx.at).is_empty(),
+                "one page stays, and nobody would ask for it"
+            );
+            frames.empty_pocket(&mut cx.at.lend());
+            assert_eq!(two_more.0 - free(cx).0, 1, "pages that are out after that");
+            OneEach::set_pocket_limit(Pages(0));
+            drop((page, pages));
+            nothing_is_out(cx, "pages in a pocket")
+        })
+    })
+}
+
 /// While memory is short, a page that comes back goes to all, and no CPU keeps it. So a program that takes the last page and gives it back, over
 /// and over, asks each CPU for its pocket once at most, and not each time. A CPU that has a pocket already keeps that until somebody asks.
 #[test]
@@ -6173,20 +6202,20 @@ fn a_page_begins_no_pocket_while_memory_is_short() {
     })
 }
 
-/// Each piece in a pocket may be the only one of its page that isn't free. Even then all pockets together keep less than a quarter of the memory. A
+/// Each piece in a pocket may be the only one of its page that isn't free. Even then all pockets together keep at most a quarter of the memory. A
 /// machine without half a mebibyte for each CPU has none.
 #[test]
 fn a_pocket_is_a_small_part_of_the_memory() {
     /// 64 to 4,096 bytes.
     const SIZES: usize = 7;
     for cpus in 1..=64 {
-        for share in 0..100 {
-            // It isn't always a whole number of pages for each CPU.
-            let all = Pages(16 * cpus * share + 15);
+        // It isn't always a whole number of pages for each CPU.
+        for (share, more) in (0..100).flat_map(|share| [(share, 0), (share, 15)]) {
+            let all = Pages(16 * cpus * share + more);
             let size = PocketSize::of(all, cpus as u32);
             let most = cpus * (size.pages.0 + SIZES * size.pieces.0);
             assert!(
-                most * 4 < all.0,
+                most * 4 <= all.0,
                 "a machine with {cpus} CPUs and {all:?} has {most} pages in pockets"
             );
             assert_eq!(

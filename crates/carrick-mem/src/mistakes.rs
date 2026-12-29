@@ -1308,6 +1308,9 @@ carrick_wire::mistakes! {
     /// A refill takes only neighbours. So it goes on to new memory while used pages lie about one by one, and the host has to find more and more.
     ARefillWantsNeighbours => ["carrick-ladder a_refill_takes_used_pages_first"
         says "pages that somebody has had"];
+    /// A refill brought two pages, and the CPU gets no bit for the one that stays. So nobody asks for that page.
+    ARefillOfTwoIsntNoted => ["carrick-ladder a_refill_of_two_pages_is_noted"
+        says "one page stays, and nobody would ask for it"];
     /// A CPU has said that a page is on its way there. Then it fetches some for its pocket, and never says that the first one is back.
     ARefillHidesTheList => [
         "carrick-kernel model::marked::many::a_refill_with_something_on_the_list"
