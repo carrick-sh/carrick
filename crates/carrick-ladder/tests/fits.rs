@@ -4,7 +4,7 @@
 use carrick_arch::*;
 use carrick_kernel::run;
 use carrick_wire::BootRecord;
-use std::ptr::NonNull;
+use std::{ptr::NonNull, sync::atomic::AtomicU32};
 
 mod x86 {
     use super::*;
@@ -88,6 +88,7 @@ mod x86 {
         fn may_write_now(_: &Root, _: UserVa) -> Told { todo!("nothing: a CPU that refuses forgets its entry") }
         fn publish_entries() { todo!("nothing: no CPU remembers an absent entry") }
         fn publish_code(_: Frame) { todo!("nothing: caches are coherent with stores") }
+        fn store_halves(_: &[AtomicU32; 2], _: u64) { todo!("MOV") }
         fn window(_: Frame) -> NonNull<u8> { todo!() }
         unsafe fn read_user(_: *mut u8, _: UserVa, _: usize) -> usize { todo!() }
         unsafe fn write_user(_: UserVa, _: *const u8, _: usize) -> usize { todo!() }

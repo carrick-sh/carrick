@@ -484,7 +484,6 @@ fn what_crosses_is_as_on_linux() {
     })
 }
 /// With 200 threads in one process, no hold of a signal's walk comes near the 6,000 steps that one may take.
-/// No mistake: `each_walk_comes_to_its_end` notices if a walk takes another number of holds.
 #[test]
 fn portioned_delivery_keeps_holds_short() {
     const THREADS: u64 = 200;
@@ -527,7 +526,6 @@ fn portioned_delivery_keeps_holds_short() {
 }
 /// A server's 1,000 threads hold a signal back, but for the last one. Its walk takes 16 holds of 64 looks, and none of them is longer than
 /// one among 200 threads.
-/// No mistake: `each_walk_comes_to_its_end` notices if a walk takes another number of holds.
 #[test]
 fn the_last_of_a_thousand_threads_is_found() {
     const THREADS: u64 = 1_000;

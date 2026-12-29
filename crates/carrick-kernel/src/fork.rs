@@ -13,7 +13,7 @@ use crate::{
     process::ProcessId,
 };
 use carrick_arch::{Arch, Pages};
-use carrick_mem::{Goes, NoFork, NoMemory, Part, Ref, Space, Sys, Vacant};
+use carrick_mem::{Goes, NoFork, Part, Ref, Space, Sys, TakeError, Vacant};
 use carrick_sync::{At, Drain, Killed, Spin};
 use carrick_wire::{must, wrong};
 use core::mem::ManuallyDrop;
@@ -189,7 +189,7 @@ impl<'a, S: Sys> Cx<'a, S> {
         &mut self,
         role: Ref<dyn ThreadRole<S>>,
         change: impl FnOnce(&mut <S::A as Arch>::Regs, &mut <S::A as Arch>::Extra),
-    ) -> Result<SiblingReady<'a, S>, NoMemory> {
+    ) -> Result<SiblingReady<'a, S>, TakeError> {
         let kernel = self.kernel();
         let mut regs = self.regs().clone();
         let copied = Copied::with(&mut self.at, kernel, |extra| change(&mut regs, extra))?;
