@@ -2508,6 +2508,9 @@ impl<S: Sys> Member<S> {
         })
     }
     /// Whoever is just leaving has left after this. It does nothing for those who begin later.
+    // It's rare, and what a hold has left to do is big. So it isn't on the stack of each wait.
+    #[cold]
+    #[inline(never)]
     fn helps_whoever_leaves(&self, at: &mut At<'_, Top>) {
         let mut whom = None;
         self.helps_until(at, |known, _| {
