@@ -200,7 +200,7 @@ These work, within the limits that are named, and on both CPUs unless it says ot
 
 - **`rt_sigreturn`:** Copies the signal frame once, checks every field before changing anything, and restores registers, vector state, alternate stack and mask. A bad or unreadable frame sends SIGSEGV.
 
-- **`kill`:** To one process, to the caller's group, to another group, or to everybody. ENOSYS if the signal would stop one of them. Nobody is refused with EPERM, because every program is root.
+- **`kill`:** To one process, to the caller's group, to another group, or to everybody. A signal that stops a process does so, and SIGCONT makes it go on. While it stands, every other signal but SIGKILL waits. If the thread that gets SIGTSTP sleeps where only a kill cuts it short, no other thread takes it, and nobody stands before that sleep is over: in `vfork` *(record: `stop_short`)*, and while it waits for a folder's turn *(inferred: a program can't hold such a turn for a known time)*. Nobody is refused with EPERM, because every program is root.
 
 - **`tkill`:** The same, for one thread. What waits for it is its own, and a deadly signal still ends the process.
 
@@ -268,9 +268,9 @@ These work, within the limits that are named, and on both CPUs unless it says ot
 
 - **`fork`, only on x86-64:** All of it. The child has a copy of the memory, the descriptors, the umask, the limits, and what its parent has said about signals.
 
-- **`vfork`, only on x86-64:** All of it but what stands below under "A child in its parent's memory". The child is in its parent's memory, with copies of the rest as after `fork`. The parent sleeps until the child has become another program or has ended. If the child has made threads, its first one counts: once that has left, the parent goes on, though the others are still in its memory. A signal that ends the parent does so at once, and the child goes on. No memory for it is ENOMEM.
+- **`vfork`, only on x86-64:** All of it. The child is in its parent's memory, with copies of the rest as after `fork`. The parent sleeps until the child has become another program or has ended. If the child has made threads, its first one counts: once that has left, the parent goes on, though the others are still in its memory. A signal that ends the parent does so at once, and the child goes on. No memory for it is ENOMEM.
 
-- **`wait4`:** For one child, for a group, or for any, with every option. Nothing ever stops or goes on yet. With `__WNOTHREAD` a thread finds only the children that it has made itself. If a thread leaves, the oldest one that is left gets its children, and that one gets orphans too. After an `execve` the new program has all of them, and each sends it SIGCHLD when it ends, whatever the old program asked for *(record: `wait4_threads-older`)*. Without `__WNOTHREAD` a thread finds its own children first, then those of the threads made after it, and then those of the older ones, beginning with the oldest *(record: `wait4_threads-whose`)*. If a child ends and leaves an orphan that has ended already, each of two threads that sleep gets one of them *(record: `wait4_threads`)*. "Different on purpose" has more about a thread that leaves.
+- **`wait4`:** For one child, for a group, or for any, with every option. With `WUNTRACED` it hears of a child that has stopped, and with `WCONTINUED` of one that goes on, each once *(records: `kill-stopped`, `wait4-signals`)*. An orphan brings such news along if nobody has asked for it *(record: `stop_heir`)*. With `__WNOTHREAD` a thread finds only the children that it has made itself. If a thread leaves, the oldest one that is left gets its children, and that one gets orphans too. After an `execve` the new program has all of them, and each sends it SIGCHLD when it ends, whatever the old program asked for *(record: `wait4_threads-older`)*. Without `__WNOTHREAD` a thread finds its own children first, then those of the threads made after it, and then those of the older ones, beginning with the oldest *(record: `wait4_threads-whose`)*. If a child ends and leaves an orphan that has ended already, each of two threads that sleep gets one of them *(record: `wait4_threads`)*. "Different on purpose" has more about a thread that leaves.
 
 - **`waitid`:** The same. EBADF for a process by its descriptor, because there are none.
 
@@ -635,6 +635,10 @@ at any time, and so may the store's `clean_up`: a machine that has the file keep
   That takes a program with two threads, one of which calls `setpgid`. Here the sleeper wakes and has that child. On Linux it sleeps on until another child of the group ends, although a second call made at that moment would find the child at once, because a wait looks at all children first *(record: `moved_late`, Linux 7.0)*.
   *Why:* No wait here sleeps beside what it waits for. wait(2) says who is waited for, and doesn't promise the longer sleep.
 
+- **An orphan that has stopped, and its new parent sleeps in a wait for that.**
+  A child stops, or goes on after that, and its parent ends without having asked. A thread of whoever gets the child sleeps in `wait4` with `WUNTRACED` or `WCONTINUED` already. Here it wakes and has the news. On Linux it sleeps on until something else happens, such as the end of another child, although a second call made at that moment would find the news at once *(record: `stop_heir-sleeps`, Linux 7.0)*. Without a sleeper both say the same.
+  *Why:* The kernel checks itself that nobody sleeps beside what they wait for. To do as Linux does it would need an exception there, and a sleeper that really was forgotten could hide behind that. wait(2) doesn't promise the longer sleep.
+
 - **A signal with a handler, while a thread is in a call that goes on until it's done,** such as a read of a file or the sleep of a parent in `vfork`.
   If the signal is for the process and another thread lets it through, that one runs the handler at once. On Linux it waited for the first thread, which ran the handler after its `vfork`, while another one slept in `rt_sigsuspend` with nothing held back *(record: `vfork_signal_sibling`)*.
   *Why:* Such a call can wait for a host that takes long, and a thread that could run the handler is there. kill(2) promises no program which thread it will be.
@@ -820,11 +824,14 @@ Nobody has chosen these for good. Don't rely on them.
 - **A signal with a handler.**
   Sent signals run their handlers on both CPUs (following Linux on each: x86-64 resets vectors and `DF`/`TF` on entry and refuses alternate-stack spills below `ss_sp` with SIGSEGV, while arm64 Linux 7.0 keeps `v0`–`v31`, `fpcr`, `fpsr` and `NZCV` unchanged and writes spills below `ss_sp` unless the page is unwritable, and reports `SEGV_ACCERR` rather than `SI_KERNEL` on bad `rt_sigreturn`). A handler for SIGCHLD runs when a child ends, and hears which one and how; the two times in its `siginfo_t` are 0. Still missing for now: handlers for faults, who has sent a signal (`siginfo_t` always says process 1 and user 0, also if a child ends whose last signal isn't SIGCHLD), and real-time signal queues.
 
-- **A signal that stops a process.**
-  `kill` answers ENOSYS for SIGSTOP, SIGTSTP, SIGTTIN and SIGTTOU, unless whoever would get one ignores it, holds it back or is process 1. Nothing ever stops, so SIGCONT does nothing. `clone` takes one of the four as the child's last signal. When the child ends, its parent goes on, and the signal is lost. On Linux the parent stops.
+- **A signal that stops a process whose group is orphaned.**
+  SIGTSTP, SIGTTIN and SIGTTOU stop it, as SIGSTOP does. On Linux they do nothing there. And if a group becomes orphaned while one of its processes stands, nobody gets SIGHUP and SIGCONT for that *(record: `orphaned_group`)*.
 
-- **A child in its parent's memory.**
-  As nothing ever stops, a parent that sleeps in `vfork` can't be stopped either.
+- **What a child has used that has stopped or goes on.**
+  `wait4` and `waitid` have the news, and every number in the `rusage` is 0. The man page promises what the child has used so far. Once it has ended, all of it is there.
+
+- **A call in which a thread stands.**
+  Once the process goes on, the call waits on. Whether each call then ends as on Linux, such as `rt_sigsuspend` and `ppoll` with a signal that came meanwhile, hasn't been compared yet.
 
 - **The last word of a thread that is killed** can be missing.
   Its word becomes 0 as it ends, as on Linux. But if the CPU doesn't have the page yet, somebody who has been killed doesn't wait for it. That can only show in memory that another process has too, because a kill ends all threads.

@@ -666,13 +666,13 @@ fn waitid_writes_two_parts() {
         let mut status = 0;
         let how = match did {
             ChildDid::WentOn => libc::WCONTINUED,
-            _ => libc::WUNTRACED,
+            ChildDid::Ended(_) | ChildDid::Stopped(_) => libc::WUNTRACED,
         };
         // SAFETY: it writes one number.
         assert_eq!(unsafe { libc::waitpid(one, &mut status, how) }, one);
         assert_eq!(
             bytes_of(&WaitStatus::from(did)),
-            status.to_ne_bytes(),
+            bytes_of(&(status as u32)),
             "{did:?}"
         );
     }

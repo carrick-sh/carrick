@@ -502,6 +502,12 @@ pub fn is_empty<const SHIPS: bool>(process: &Process<Loom<SHIPS>>) -> bool {
 pub fn goes_on<const SHIPS: bool>(thread: &Thread<Loom<SHIPS>>) -> bool {
     thread.word().alive().is_ok()
 }
+/// A thread on its way out does nothing before it's told to look. It never looks again, so the alert is gone.
+pub fn waits_until_told<S: Sys>(thread: &Thread<S>) {
+    while thread.word().take_attention() == Alerts::NONE {
+        yield_now()
+    }
+}
 /// Whether this thread has something to look for. It has not from now on.
 pub fn takes_attention<const SHIPS: bool>(thread: &Thread<Loom<SHIPS>>) -> bool {
     thread.word().take_attention() != Alerts::NONE

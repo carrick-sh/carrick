@@ -3,13 +3,13 @@
 //! `wait4`, `kill` and exit run, and only what is around it is the model's.
 use super::{
     about::Memory,
-    linux_family::{Families, Found, Got, Member, NotNow, Unborn, Wants},
+    linux_family::{self, Called, Families, Found, Got, Look, Member, NotNow, Unborn, Wants},
     machine::{
-        beside, first_program, has_been_told, join_all, join_the_last, kernel, nothing_is_left,
-        run_all, run_the_first, start, starts_with,
+        beside, first_program, has_been_told, has_come_to, join_all, join_the_last, kernel,
+        nothing_is_left, run_all, run_the_first, start, starts_with, waits_until_told,
     },
     platform::{Loom, top},
-    signal::{Nth, To},
+    signal::{Next, Nth, SIGNAL, To},
 };
 use carrick_arch::Pages;
 use carrick_kernel::*;
@@ -17,7 +17,11 @@ use carrick_linux_abi::{ExitCode, FromArg, MaskChange, Pid, Signal, Status, Wait
 use carrick_mem::{Bytes, Goes, NoMemory, Pool, Pooled, Ref, Sys, as_dyn};
 use carrick_sync::{Alerts, At, Drain, FamilyL, Killed, Law, Level, Locked, Top};
 use carrick_wire::{End, PersonalityName, StartError, Ticks};
-use std::{any::Any, cell::RefCell};
+use std::{
+    any::Any,
+    cell::{Cell, RefCell},
+    sync::atomic::{AtomicU32, Ordering},
+};
 
 const KIN: PersonalityName = PersonalityName::of(b"kin");
 
@@ -69,6 +73,10 @@ pub struct Leaves {
 std::thread_local! {
     /// Those that are put off, in the order in which they would have come.
     static PUT_OFF: RefCell<Option<Vec<Leaves>>> = const { RefCell::new(None) };
+    /// Whether each thread leaves its process as in every real exit. In the other scenarios one end of a process is all, or they do it by hand.
+    static THREADS_LEAVE: Cell<bool> = const { Cell::new(false) };
+    /// So one that isn't the first says with this step that it's on its way out, and waits there until somebody tells it to look.
+    pub static LEAVES_ONCE_TOLD: Cell<Option<u32>> = const { Cell::new(None) };
 }
 /// Whoever ends in `f` does everything but the last part.
 pub fn put_off(f: impl FnOnce()) -> Vec<Leaves> {
@@ -110,6 +118,9 @@ pub struct Its<S: Sys> {
     member: Ref<Member<S>>,
     program: Program<S>,
     of: Of,
+    /// Who this thread is, as far as anybody asks.
+    called: Called<S>,
+    calls: AtomicU32,
 }
 /// Whose roles these are.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -152,6 +163,16 @@ pub fn launch<S: Sys>(kernel: &'static Kernel<S>, program: Program<S>) -> Ref<Pr
 
 /// Runs `first` as process 1, to its end and to everybody else's.
 pub fn runs<const SHIPS: bool>(first: Program<Loom<SHIPS>>) {
+    THREADS_LEAVE.set(false);
+    runs_all(first)
+}
+/// The same, and each thread takes its signals and leaves under its own name.
+pub fn runs_with_threads<const SHIPS: bool>(first: Program<Loom<SHIPS>>) {
+    LEAVES_ONCE_TOLD.set(None);
+    THREADS_LEAVE.set(true);
+    runs_all(first)
+}
+fn runs_all<const SHIPS: bool>(first: Program<Loom<SHIPS>>) {
     start::<SHIPS>(add);
     let first = launch(kernel::<SHIPS>(), first);
     run_the_first::<SHIPS>();
@@ -177,6 +198,13 @@ pub struct Ready<'a, S: Sys> {
 impl<S: Sys> Its<S> {
     pub fn member(&self) -> &Ref<Member<S>> {
         &self.member
+    }
+    pub fn called(&self) -> &Called<S> {
+        &self.called
+    }
+    /// How many calls this thread has made before this one, if its program asks at each.
+    pub fn calls_before(&self) -> u32 {
+        self.calls.fetch_add(1, Ordering::Relaxed)
     }
     /// As `fork` asks.
     pub fn fork<'a>(&self, cx: &mut Cx<'a, S>, program: Program<S>) -> Ready<'a, S> {
@@ -226,7 +254,17 @@ impl<S: Sys> Its<S> {
     }
     /// Another thread with all that its commit needs.
     pub fn sibling<'a>(&self, cx: &mut Cx<'a, S>, program: Program<S>) -> SiblingReady<'a, S> {
-        let roles = (self.kin).roles_of(&mut cx.at, self.member.clone(), program, Of::ASibling);
+        self.sibling_called(cx, program, Called::as_the_first(self.member.pid()))
+    }
+    /// The same under a name of its own.
+    pub fn sibling_called<'a>(
+        &self,
+        cx: &mut Cx<'a, S>,
+        program: Program<S>,
+        called: Called<S>,
+    ) -> SiblingReady<'a, S> {
+        let member = self.member.clone();
+        let roles = (self.kin).roles_of(&mut cx.at, member, program, (Of::ASibling, called));
         let role = roles.expect("there is memory").thread;
         let ready = cx.sibling(role, |_, _| ());
         ready.expect("there is memory")
@@ -274,8 +312,7 @@ pub fn end_all<S: Sys>(member: &Member<S>, at: &mut At<'_, Top>) {
 }
 /// As `kill` sends SIGQUIT to everybody in the group that `member` is in, with the kernel's own call. Each takes it itself.
 pub fn quit_all<S: Sys>(member: &Member<S>, at: &mut At<'_, Top>) {
-    let sent = member.send_to(at, Whom::OwnGroup, Some(Signal::SIGQUIT), To::Many);
-    assert!(sent.is_ok(), "SIGQUIT stops nobody")
+    member.send_to(at, Whom::OwnGroup, Some(Signal::SIGQUIT), To::Many);
 }
 /// The one with this number, which lives.
 pub fn who_is<S: Sys>(member: &Member<S>, pid: Pid) -> Ref<Member<S>> {
@@ -289,6 +326,10 @@ pub fn who_is<S: Sys>(member: &Member<S>, pid: Pid) -> Ref<Member<S>> {
 }
 /// Where the one with this number runs, which lives.
 pub fn runs_where<S: Sys>(member: &Member<S>, pid: Pid) -> Forked<S> {
+    may_run_where(member, pid).expect("it lives, and has a thread")
+}
+/// `None` if its last thread has left.
+fn may_run_where<S: Sys>(member: &Member<S>, pid: Pid) -> Option<Forked<S>> {
     let mut its = None;
     member.means(&mut top(), Whom::One(pid), |at, _, found| {
         if let Found::Lives { member, process } = found
@@ -300,7 +341,7 @@ pub fn runs_where<S: Sys>(member: &Member<S>, pid: Pid) -> Forked<S> {
             });
         }
     });
-    its.expect("it lives, and has a thread")
+    its
 }
 impl<S: Sys> Kin<S> {
     fn roles(
@@ -309,20 +350,23 @@ impl<S: Sys> Kin<S> {
         member: Ref<Member<S>>,
         program: Program<S>,
     ) -> Result<Roles<S>, NoMemory> {
-        self.roles_of(at, member, program, Of::AProcess)
+        let called = Called::as_the_first(member.pid());
+        self.roles_of(at, member, program, (Of::AProcess, called))
     }
     fn roles_of(
         &'static self,
         at: &mut At<'_, Top>,
         member: Ref<Member<S>>,
         program: Program<S>,
-        of: Of,
+        (of, called): (Of, Called<S>),
     ) -> Result<Roles<S>, NoMemory> {
         let its = Its {
             kin: self,
             member,
             program,
             of,
+            called,
+            calls: AtomicU32::new(0),
         };
         let its = Ref::new(at, &self.roles, its)?;
         Ok(Roles {
@@ -361,12 +405,48 @@ impl<S: Sys> ThreadRole<S> for Its<S> {
     fn trouble(&self, _: &mut Cx<'_, S>, t: Trouble) {
         unreachable!("no program here makes a mistake: {t:?}")
     }
-    /// As `look` in `signal.rs`.
+    /// As `next_on_the_way_out` in `signal.rs`. A handler is only taken here.
     fn attention(&self, cx: &mut Cx<'_, S>, _: Alerts) {
-        let process = cx.process();
-        self.member.signals.takes(&mut cx.at, Nth::FIRST, process);
+        let (nth, member) = (self.called.nth(), &self.member);
+        // Whoever is killed goes, and so does one whose signal ends the process.
+        let _ = cx.stands_still(SIGNAL, |cx| {
+            let process = cx.process();
+            member.looks(&mut cx.at, (nth, &cx.me), |at| {
+                match member.signals.takes(at, nth, process) {
+                    Next::Nothing | Next::Ends(_) | Next::Runs(_) => Look::Got(()),
+                    Next::Stops => Look::Stops,
+                    Next::HasToStand => Look::HasToStand,
+                    Next::Stands => Look::Stands,
+                }
+            })
+        });
     }
-    fn ending(&self, _: &mut Exiting<'_, S>) {}
+    /// As `ending` in `linux.rs`.
+    fn ending(&self, exiting: &mut Exiting<'_, S>) {
+        if !THREADS_LEAVE.get() {
+            return;
+        }
+        let who = |exiting: &mut Exiting<'_, S>| match exiting.its_process_ends() {
+            true => linux_family::Goes::ItsProcess,
+            false => linux_family::Goes::ItAlone,
+        };
+        let (member, called) = (&self.member, &self.called);
+        if let Some(step) = LEAVES_ONCE_TOLD.get().filter(|_| self.of == Of::ASibling) {
+            has_come_to::<S>(step);
+            let mut its = None;
+            member.means(&mut top(), Whom::One(member.pid()), |at, _, _| {
+                its = member.signals.thread_of(at, called.nth())
+            });
+            waits_until_told(&its.expect("it's still there"))
+        }
+        let goes = who(exiting);
+        member.takes_no_more(&mut exiting.at(), called.nth(), goes);
+        let goes = who(exiting);
+        while let Err(before) = member.thread_goes(&mut exiting.at(), called, goes) {
+            while !member.sorts(&mut exiting.at(), before) {}
+        }
+        while !member.sorts(&mut exiting.at(), called.row()) {}
+    }
 }
 impl<S: Sys> ProcessRole<S> for Its<S> {
     fn ending(&self, last: &mut LastOut<'_, S>, end: End) {
@@ -381,7 +461,7 @@ impl<S: Sys> ProcessRole<S> for Its<S> {
                     now: Box::new(leaves),
                     rest: Box::new((
                         self.member.clone(),
-                        runs_where(&self.member, self.member.pid()),
+                        may_run_where(&self.member, self.member.pid()),
                     )),
                 });
                 None

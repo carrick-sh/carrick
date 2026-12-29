@@ -4,10 +4,7 @@
 //! its first handler runs or it first calls `rt_sigreturn`, and keeps it until exit or `execve`
 //! (never copied on `fork`). It lies in pieces of at most a page, because two free frames side by side are often not there. No lock is held across user-memory access, and no full frame lives
 //! on the kernel stack.
-use super::{
-    leaves_no_core,
-    state::{Next, Taken},
-};
+use super::{Leaving, leaves_no_core, next_on_the_way_out, state::Taken};
 use crate::{
     Begins, CpuOf, FrameInputs, LinuxRegs, RestoreVectors, SigreturnFailed, SigreturnStage,
     SigreturnStep,
@@ -133,6 +130,8 @@ fn frame_range(at: UserVa, slice: FrameSlice) -> UserRange {
 
 /// Delivers all pending unblocked signals on the way back to user mode (`ThreadRole::attention`).
 ///
+/// If the process has to stand still, the thread does so first, and as often as that comes again.
+///
 /// Takes one signal after the other until none remains unblocked (or the process ends). If a
 /// frame cannot be built or written, delivers `SIGSEGV` (`SI_KERNEL`, address 0) keeping the
 /// pre-signal mask intact; if `SIGSEGV` itself fails or has no usable handler, ends the process.
@@ -140,15 +139,20 @@ pub(crate) fn on_the_way_out<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>)
 where
     <S::A as Arch>::Regs: LinuxRegs<Extra = <S::A as Arch>::Extra>,
 {
-    let process = cx.process();
     loop {
-        match me.signals().takes(&mut cx.at, process) {
-            Next::Nothing => return,
-            Next::Ends(signal) => return leaves_no_core(cx, me, signal),
-            Next::Runs(_) if wrong!(AHandlerNeverRuns) => return,
+        // Its process has ended.
+        let Ok(next) = next_on_the_way_out(cx, me) else {
+            return;
+        };
+        match next {
+            Leaving::Nothing => return,
+            Leaving::Ends(signal) => return leaves_no_core(cx, me, signal),
+            Leaving::Runs(_) if wrong!(AHandlerNeverRuns) => return,
             // Before its frame: that keeps where the program goes on.
-            Next::Runs(_) if !wrong!(SignalSkipsRseq) && !rseq::before_a_handler(cx, me) => return,
-            Next::Runs(taken) => {
+            Leaving::Runs(_) if !wrong!(SignalSkipsRseq) && !rseq::before_a_handler(cx, me) => {
+                return;
+            }
+            Leaving::Runs(taken) => {
                 if !deliver_one(cx, me, taken) {
                     return;
                 }
