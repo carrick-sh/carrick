@@ -5,7 +5,7 @@ use crate::{
     CpuOf, LinuxRegs, RoomForALink, RoomForAPath, Text, Undecided,
     args::not_copied,
     arguments,
-    descriptors::{Descriptor, FileFlags, Kept, Next, OpenFile, What},
+    descriptors::{Descriptor, FileFlags, Kept, Next, OpenFile, Reads, TextState, What},
     files,
     linux::{Early, LinuxThread},
     load::Steps,
@@ -113,6 +113,15 @@ where
             number = Some(fd);
             let found = find(cx, me, folder, &path, last(how))?;
             let file = opened(found, how, flags)?;
+            if wrong!(ATextIsMadeAtOpen)
+                && let What::File(place, Reads::Text(state)) = file.what()
+            {
+                crate::folders::in_turn(cx, me, state, |state, mut cx| {
+                    place
+                        .fill(&mut cx, me, &mut state.shown)
+                        .map_err(|why| why.into_early(Errno::EINVAL))
+                })??;
+            }
             let file = Ref::new(&mut cx.at, &linux.files, file)?;
             Ok::<_, Early>([Descriptor { file, closes }])
         },
@@ -157,7 +166,19 @@ fn opened<S: Sys, C: Cpu>(
             };
             may(Who::Root, &there.attr, want)?;
             let what = match kind {
-                Kind::File => What::File(there.place, Locked::new(begin)),
+                Kind::File => {
+                    if there.place.is_made() {
+                        What::File(
+                            there.place,
+                            Reads::Text(Mutex::new(TextState {
+                                shown: carrick_files::Shown::new(),
+                                pos: begin,
+                            })),
+                        )
+                    } else {
+                        What::File(there.place, Reads::InPlace(Locked::new(begin)))
+                    }
+                }
                 Kind::Folder => What::Folder(there.place, Mutex::new(begin)),
                 Kind::Special => special(there, flags)?,
                 Kind::Link => return Err(Errno::ELOOP.into()),
@@ -195,7 +216,13 @@ fn at_the_end<C: Cpu>(
     };
     let read_only = writable == Writable::No;
     match (make, there) {
-        (Some(_), None) => return Err(Errno::EROFS),
+        (Some(_), None) => {
+            return Err(if read_only {
+                Errno::EROFS
+            } else {
+                Errno::ENOENT
+            });
+        }
         (Some(Make::New), Some(_)) => return Err(Errno::EEXIST),
         (Some(Make::IfMissing), Some(_)) | (None, _) => {}
     }
@@ -294,6 +321,11 @@ pub(crate) fn fchdir<S: Sys>(
     let attr = place
         .attr(cx, me)
         .map_err(|why| why.into_early(Errno::ENOTDIR))?;
+    if !wrong!(FchdirSkipsAliveCheck) {
+        place
+            .alive(cx, me, carrick_files::Asks::Stands)
+            .map_err(|why| why.into_early(Errno::ENOTDIR))?;
+    }
     goes_into(cx, me, There { place, attr })
 }
 /// The process is there from now on, if that is a folder that it may go through.

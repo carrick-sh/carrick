@@ -8,7 +8,7 @@ use crate::{
 };
 use carrick_arch::{Arch, PAGE, Pages, Rights, UserVa, VaRange};
 use carrick_elf::{FileOffset, FileRange};
-use carrick_files::FileEnd;
+use carrick_files::{Asker, FileEnd};
 use carrick_kernel::Cx;
 use carrick_linux_abi::{
     BadProgram, Cpu, Ends, FirstStack, HEAD, Parsed, Part, Program, Told, Word,
@@ -51,7 +51,7 @@ pub trait Loader<S: Sys> {
     /// stay pending for the way out.
     fn file_wait<T>(
         &mut self,
-        once: impl FnMut(&mut At<'_, Top>, &Current<'_, S>, Until) -> Result<T, FileEnd>,
+        once: impl FnMut(&mut At<'_, Top>, &Asker<'_, S>, Until) -> Result<T, FileEnd>,
     ) -> Result<T, FileEnd>;
     /// One more piece has been copied, and there may be hundreds of thousands of them. So this is where a kill is heard.
     fn step(&mut self) -> Result<(), Killed>;
@@ -82,11 +82,13 @@ impl<S: Sys> Loader<S> for Steps<'_, '_, S> {
     }
     fn file_wait<T>(
         &mut self,
-        mut once: impl FnMut(&mut At<'_, Top>, &Current<'_, S>, Until) -> Result<T, FileEnd>,
+        mut once: impl FnMut(&mut At<'_, Top>, &Asker<'_, S>, Until) -> Result<T, FileEnd>,
     ) -> Result<T, FileEnd> {
         let mut non_wait = None;
+        let who = self.me;
         let got = signal::wait_until_fatal(self.cx, self.me, |cx, fatal| {
-            match once(&mut cx.at, &cx.me, fatal.until()) {
+            let asker = Asker::new(&cx.me, who);
+            match once(&mut cx.at, &asker, fatal.until()) {
                 Ok(val) => Ok(Some(val)),
                 Err(FileEnd::Ended(why)) => Err(why),
                 Err(other) => {

@@ -1,8 +1,8 @@
 //! What a personality supplies. Each thread and each process carries its own object, so two kinds
 //! run side by side, and there is no "which kind" to ask.
 use crate::{
-    AllIdle, ClockFace, ClockPage, ClockPages, Cx, Exiting, Finding, LastOut, StallReport, Stream,
-    random::Random,
+    AllIdle, ClockFace, ClockPage, ClockPages, Cx, Exiting, Finding, LastOut, Secret, StallReport,
+    Stream, random::Random,
 };
 use carrick_arch::{Access, Trap, UserFault, UserVa};
 use carrick_mem::{Bytes, ImageBytes, Ref, Sys, TakeError};
@@ -122,12 +122,10 @@ impl<S: Sys> Kinds<S> {
         ClockPages::new(self.hz)
     }
     /// For a personality that needs a secret of its own from the start. As [`Kernel::random`](crate::Kernel::random), which isn't there yet.
-    ///
-    /// Bare: random bits.
-    pub fn random(&self, at: &mut At<'_, Top>) -> [u64; 2] {
+    pub fn random(&self, at: &mut At<'_, Top>) -> Secret {
         let mut bytes = [0; 16];
         self.random.fill(at, &mut bytes);
-        must(Cursor::new(&bytes).take(), "as long as both numbers")
+        Secret::new(must(Cursor::new(&bytes).take(), "as long as both numbers"))
     }
     pub(crate) fn find(&self, name: PersonalityName) -> Option<&'static dyn Personality<S>> {
         self.each().find(|kind| kind.name() == name)

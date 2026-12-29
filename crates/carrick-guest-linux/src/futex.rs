@@ -1,9 +1,9 @@
 //! futex(2): whoever finds the wrong number somewhere sleeps until somebody has changed it and says so. All that has to wait in a C library
 //! is made of this, such as a lock, a condition, or the end of a thread.
 //!
-//! Who sleeps is in `table.rs`. This file finds the number, and the [`Key`] by which its sleepers are known. With `FUTEX_PRIVATE_FLAG`
-//! that's the space and the address, so nobody looks at any memory. Without, it's the place in shared memory, wherever each has mapped it.
-//! The two never meet, not even for the same number (asked: `futex threads` in the ladder).
+//! Who sleeps is in the core's own table, [`Sleepers`]. This file finds the number, and the [`Key`] by which its sleepers are known. With
+//! `FUTEX_PRIVATE_FLAG` that's the space and the address, so nobody looks at any memory. Without, it's the place in shared memory,
+//! wherever each has mapped it. The two never meet, not even for the same number (asked: `futex threads` in the ladder).
 //!
 //! **Nobody has written the operations for a lock that knows its owner** (`FUTEX_LOCK_PI` and its family). They answer ENOSYS, and are counted.
 //! The C library then says that there is no such lock.
@@ -13,7 +13,10 @@ use crate::{
     signal::{self, Cut, NotYet, waits},
 };
 use carrick_arch::{Access, Arch, Refused, Rights, UserOp, UserVa};
-use carrick_kernel::{ContainerNr, Cx, Kinds, Moment, WALL_CLOCK_ALERT};
+use carrick_kernel::{
+    ContainerNr, Cx, HowMany, Kinds, Moment, Moves, Rack, SleepMark, Sleepers, WALL_CLOCK_ALERT,
+    WakeTwo, Whom,
+};
 use carrick_linux_abi::{
     Errno, FutexAmong, FutexBits, FutexChange, FutexCommand, FutexCount, FutexFound, FutexNumber,
     FutexOperation, Pid, TimeSpec,
@@ -21,19 +24,40 @@ use carrick_linux_abi::{
 use carrick_mem::{AccessError, ObjectPlace, Space, SpaceNr, Sys, TakeError, TouchError, Whose};
 use carrick_sync::{Alerts, At, Current, Ended, Level, MaySleep, Top, Until};
 use carrick_wire::{Ticks, WallDeadline, WallTime, must, wrong};
-use table::{Awake, Moves, Rack, RetryLook, Table, WaitEnd, WakeTwo, Want};
+use retry::{RetryLook, WaitEnd, finish_plain, finish_rearm};
 
-mod table;
+mod retry;
 #[cfg(test)]
 mod tests;
 
-/// In the model (`carrick-kernel/src/model/futexes.rs`) this becomes 1 so every multi-sleeper wake or move runs in portions.
-macro_rules! fewer_in_the_model {
-    ($n:expr) => {
-        $n
-    };
+/// The bits that a sleeper and a wake name. They meet if one of them is the same.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Bits(pub(crate) FutexBits);
+impl SleepMark for Bits {
+    const ALL: Bits = Bits(FutexBits::ANY);
+    fn meets(self, others: Bits) -> bool {
+        self.0.meet(others.0) || wrong!(TheTableForgetsTheBits)
+    }
 }
-use fewer_in_the_model;
+/// Why nobody slept.
+enum Awake {
+    /// Another number is there, not the one that was expected.
+    AnotherNumber,
+    /// The CPU has refused it. Whether anything is wrong, only the space can say, and not under this lock.
+    Refused,
+}
+impl From<Refused> for Awake {
+    fn from(_: Refused) -> Awake {
+        Awake::Refused
+    }
+}
+/// Under the lock of the table's gate: is this number still there?
+fn is_still<S: Sys>(at: UserVa, expected: FutexNumber) -> Result<(), Awake> {
+    match S::A::user_u32(at, UserOp::Load)? {
+        now if FutexNumber(now) == expected => Ok(()),
+        _ => Err(Awake::AnotherNumber),
+    }
+}
 
 /// Two who sleep with the same one sleep at the same number.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -113,15 +137,15 @@ impl Key {
 
 /// On a stack frame of its own, which is gone again before the next one.
 #[inline(never)]
-fn rack<S: Sys>(at: &mut At<'_, Top>) -> Result<&'static Rack<Key, S>, TakeError> {
-    S::memory().keep(at, table::empty_rack())
+fn rack<S: Sys>(at: &mut At<'_, Top>) -> Result<&'static Rack<Key, Bits, S>, TakeError> {
+    S::memory().keep(at, Rack::empty())
 }
 /// All who sleep at a number, in every container of the machine.
-pub(crate) struct Futexes<S: Sys>(Table<Key, S>);
+pub(crate) struct Futexes<S: Sys>(Sleepers<Key, Bits, S>);
 impl<S: Sys> Futexes<S> {
     pub(crate) fn new(kinds: &Kinds<S>, at: &mut At<'_, Top>) -> Result<Self, TakeError> {
         let secret = kinds.random(at);
-        Table::new(secret, || rack(at)).map(Futexes)
+        Sleepers::new(secret, || rack(at)).map(Futexes)
     }
     /// Wakes at most one sleeper (good under any lock above a gate's, and for a thread that ends).
     pub(crate) fn wake<H: Level>(
@@ -130,7 +154,8 @@ impl<S: Sys> Futexes<S> {
         key: Key,
         bits: FutexBits,
     ) -> FutexFound {
-        FutexFound(self.0.wake_one(at, Want { key, bits }))
+        let mark = Bits(bits);
+        FutexFound(self.0.wake_one(at, Whom { key, mark }).0)
     }
 }
 
@@ -181,7 +206,8 @@ pub(crate) fn futex<S: Sys>(
         FutexCommand::Wake | FutexCommand::WakeBits => {
             let bits = bits(operation, args.last)?;
             let (_, key) = find(cx, me, args.number, operation.among)?;
-            let most = args.value.any::<FutexCount>().at_least_one();
+            let most = HowMany(args.value.any::<FutexCount>().at_least_one());
+            let mark = Bits(bits);
             #[cfg(carrick_planted)]
             if wrong!(AWakeTakesTwoMore) {
                 cx.turns_for_nothing(2)
@@ -189,8 +215,8 @@ pub(crate) fn futex<S: Sys>(
             let woken = me
                 .futexes()
                 .0
-                .wake(&mut cx.at, &cx.me, Want { key, bits }, most);
-            Ok(FutexFound(woken))
+                .wake(&mut cx.at, &cx.me, Whom { key, mark }, most);
+            Ok(FutexFound(woken.0))
         }
         FutexCommand::Requeue | FutexCommand::CompareRequeue => moves(cx, me, args),
         FutexCommand::WakeOp => wakes_at_two(cx, me, args),
@@ -217,7 +243,7 @@ fn moves<S: Sys>(
     me: &LinuxThread<S>,
     args: Asked,
 ) -> Result<FutexFound, Early> {
-    let count = |arg: Arg| arg.any::<FutexCount>().exactly();
+    let count = |arg: Arg| arg.any::<FutexCount>().exactly().map(HowMany);
     let wakes = count(args.value).ok_or(Errno::EINVAL)?;
     let moves = count(args.time_or_count).ok_or(Errno::EINVAL)?;
     let (at, from) = find(cx, me, args.number, args.operation.among)?;
@@ -247,7 +273,7 @@ fn wakes_at_two<S: Sys>(
     me: &LinuxThread<S>,
     args: Asked,
 ) -> Result<FutexFound, Early> {
-    let count = |arg: Arg| arg.any::<FutexCount>().at_least_one();
+    let count = |arg: Arg| HowMany(arg.any::<FutexCount>().at_least_one());
     let (_, first) = find(cx, me, args.number, args.operation.among)?;
     let (at, second) = find(cx, me, args.second, args.operation.among)?;
     let change: FutexChange = args.last.read(Errno::ENOSYS)?;
@@ -264,8 +290,8 @@ fn wakes_at_two<S: Sys>(
                 .ok_or(WakeOpStop::Changed)?;
             change.wakes_too(old).ok_or(WakeOpStop::UnknownCompare)
         };
-        match me.futexes().0.wake_op(&mut cx.at, &cx.me, &how, step) {
-            Ok(woken) => return Ok(FutexFound(woken)),
+        match me.futexes().0.wake_at_two(&mut cx.at, &cx.me, &how, step) {
+            Ok(woken) => return Ok(FutexFound(woken.0)),
             Err(WakeOpStop::Changed) => cx.me.word().alive()?,
             Err(WakeOpStop::Refused) => repair(cx, at, Access::Write)?,
             Err(WakeOpStop::UnknownCompare) => return Err(Errno::ENOSYS.into()),
@@ -365,12 +391,13 @@ fn wait<S: Sys>(
             let key = key.ok_or(Errno::EFAULT)?;
             let look = || {
                 if is_again {
-                    Ok(expected)
+                    Ok(())
                 } else {
-                    S::A::user_u32(at, UserOp::Load).map(FutexNumber)
+                    is_still::<S>(at, expected)
                 }
             };
-            let whom = Want { key, bits };
+            let mark = Bits(bits);
+            let whom = Whom { key, mark };
             let result = match time {
                 FutexTime::None => me
                     .futexes()
@@ -383,10 +410,9 @@ fn wait<S: Sys>(
                             deadline: None,
                             ..signal::until_a_signal()
                         },
-                        expected,
                         look,
                     )
-                    .map(|r| table::finish_plain(r, prev_look)),
+                    .map(|r| finish_plain(r, prev_look)),
                 FutexTime::Moment(deadline) => me
                     .futexes()
                     .0
@@ -398,10 +424,9 @@ fn wait<S: Sys>(
                             deadline,
                             ..signal::until_a_signal()
                         },
-                        expected,
                         look,
                     )
-                    .map(|r| table::finish_plain(r, prev_look)),
+                    .map(|r| finish_plain(r, prev_look)),
                 FutexTime::Wall(wall) => {
                     let kernel = cx.kernel();
                     let thread = cx.thread();
@@ -424,8 +449,6 @@ fn wait<S: Sys>(
                         &cx.me,
                         whom,
                         until,
-                        expected,
-                        prev_look,
                         look,
                         |at, ended| {
                             use core::ops::ControlFlow::{Break, Continue};
@@ -451,7 +474,7 @@ fn wait<S: Sys>(
                         },
                     );
                     kernel.withdraw_wall_wait(&mut cx.at, thread);
-                    result
+                    result.map(|r| finish_rearm(r, prev_look))
                 }
             };
             match result {
@@ -479,21 +502,19 @@ fn requeue<S: Sys>(
     loop {
         let look = || match expected {
             None => Ok(()),
-            Some((at, expected)) => match S::A::user_u32(at, UserOp::Load)? {
-                now if FutexNumber(now) == expected => Ok(()),
-                _ => Err(Awake::AnotherNumber),
-            },
+            Some((at, expected)) => is_still::<S>(at, expected),
         };
         match me.futexes().0.requeue(&mut cx.at, &cx.me, how, look) {
             Ok(found) => {
                 if wrong!(AMovedOneIsLetGo) {
-                    let whom = Want {
+                    let whom = Whom {
                         key: how.to,
-                        bits: FutexBits::ANY,
+                        mark: Bits::ALL,
                     };
-                    me.futexes().0.wake(&mut cx.at, &cx.me, whom, u32::MAX);
+                    let all = HowMany::ALL;
+                    me.futexes().0.wake(&mut cx.at, &cx.me, whom, all);
                 }
-                return Ok(FutexFound(found));
+                return Ok(FutexFound(found.0));
             }
             Err(Awake::AnotherNumber) => return Err(Errno::EAGAIN.into()),
             Err(Awake::Refused) => {
