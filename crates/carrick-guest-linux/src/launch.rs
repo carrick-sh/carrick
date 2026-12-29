@@ -42,6 +42,8 @@ where
     me.about().comes_back_to(&mut by.cx.at, way_back);
     Ok(start)
 }
+// In a function of its own, or `begin` would have room for this and for its own at once.
+#[inline(never)]
 fn enter<S: Sys>(
     by: &mut Steps<'_, '_, S>,
     me: &LinuxThread<S>,
