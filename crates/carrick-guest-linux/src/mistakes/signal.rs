@@ -124,6 +124,9 @@ carrick_wire::mistakes! {
         "carrick-guest-linux signal::state::tests::each_order_of_leaving_misses_nobody" says "a signal waits, and nobody will hear of it",
         "carrick-guest-linux signal::state::tests::a_thread_made_beside_a_walk_misses_nothing" says "a new thread never hears of",
         "carrick-ladder threads::whoever_was_told_holds_it_back" says "all paths passed the signal on"];
+    /// Each change of a mask takes the kernel's lock twice, the second time to pass on nothing.
+    AnEmptySetTakesTheLock => ["carrick-ladder holds::a_changed_mask_takes_one_hold"
+        says "how often two new masks take the kernel's lock"];
     /// A thread that leaves may be told of a signal until it has gone. Its sibling has joined it and holds that signal back, and the process dies.
     WhoeverLeavesStillTakesSignals => [
         "carrick-ladder threads::a_signal_beside_a_thread_that_goes" says "another thread than the leaving one took the signal",

@@ -128,6 +128,29 @@ fn a_byte_through_a_pipe_takes_no_lock_for_its_page() {
         },
     )
 }
+/// A program holds a signal back and lets it through again, as a shell does around each `fork`. Nothing waits meanwhile, so nobody else has to hear
+/// of anything, and each of the two calls needs only the hold in which it changes the mask (#5436).
+#[test]
+fn a_changed_mask_takes_one_hold() {
+    const THESE: u32 = OWN as u32 + 0x300;
+    let mut all = Family::new();
+    let begins = all.here();
+    all.0
+        .push(Step::Store(THESE.into(), 1 << (Signal::SIGUSR1.get() - 1)));
+    let round = all.here();
+    all.comes_to(FIRST);
+    all.does(hold_back(THESE, 0));
+    all.does(let_through(THESE));
+    all.back(round, 2);
+    let program = (program(&all.0, begins.0), 2);
+    alone("holds::a_changed_mask_takes_one_hold", || {
+        let (mut host, mut slow) = (linux_then(1), Slow::new(PAGE));
+        host.hold(FIRST);
+        let took = in_each_round(&mut host, &mut slow, 1, &program);
+        assert_eq!(took, 2, "how often two new masks take the kernel's lock");
+        stop(host)
+    })
+}
 /// One thread lowers the limit on open files, and the other one goes by that at its next call: getrlimit(2) says that all threads of a
 /// process have the same limits.
 #[test]

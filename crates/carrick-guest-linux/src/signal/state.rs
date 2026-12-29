@@ -1685,7 +1685,8 @@ impl<S: Sys> OfProcess<S> {
         self.takes_no_more(at, nth);
         self.thread_goes(at, nth, numbered)
     }
-    /// `not` was told of these, and doesn't take them now. So somebody else has to hear of them who does.
+    /// `not` was told of these, and doesn't take them now. So somebody else has to hear of them who does. Most often there are none, and then
+    /// this takes no lock.
     fn pass_on_signals<H: Level>(
         &self,
         at: &mut At<'_, H>,
@@ -1693,6 +1694,9 @@ impl<S: Sys> OfProcess<S> {
         signals: SignalSet,
         between: fn(&mut At<'_, H>),
     ) {
+        if signals.is_empty() && !wrong!(AnEmptySetTakesTheLock) {
+            return;
+        }
         let walk = self.begins_to_pass_on(at, not, signals, &mut Budget::of_one_hold());
         self.finishes_alone(at, walk, between)
     }
