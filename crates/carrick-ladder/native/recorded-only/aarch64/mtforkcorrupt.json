@@ -1,0 +1,44 @@
+{
+  "program": "mtforkcorrupt",
+  "arch": "aarch64",
+  "program_sha256": "3b9ad1ba9ef5eecf8c21b6fcbbd29c95c9db0c2978e7cfb943e06eb28953d539",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 76,
+  "stdout_sha256": "ac8ac8f51d5dd7e0f7ba26af44e8f58246ad3ae1c9ce2362db9705f039430a7f",
+  "stdout": "thread_started=true\nthread_joined=true\nforks_done=true\ncanaries_intact=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "dcdaa8bb9cc97a0b8e52ba4912f24843baa2aebe602c0a3da66b4d3a63b577af",
+    "noticed": [
+      57,
+      59,
+      64,
+      73,
+      134,
+      220,
+      221,
+      222,
+      226,
+      260
+    ],
+    "unnoticed": [
+      96,
+      98,
+      124,
+      132,
+      135,
+      214,
+      215
+    ]
+  }
+}

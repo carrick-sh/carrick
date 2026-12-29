@@ -35,7 +35,13 @@ pub(crate) fn refuse() -> io::Result<()> {
 }
 
 /// The jobs on GitHub that run our programs on real Linux.
-pub const JOBS: [&str; 4] = ["checks", "native-arm64", "mistakes", "records"];
+pub const JOBS: [&str; 5] = [
+    "checks",
+    "native-arm64",
+    "guest-arm64",
+    "mistakes",
+    "records",
+];
 /// What is wrong with one of [`JOBS`], by its lines without the space before them: it has to stop that before it runs anything of ours.
 pub fn job_lacks(job: &str, lines: &[&str]) -> Option<String> {
     let stops_it = format!("- run: {STOPS_IT}");

@@ -8,7 +8,8 @@ carrick_wire::mistakes! {
         "carrick-ladder a_fork_costs_exactly_this" says "calls to the host for"];
     /// The kernel calls the host, and doesn't count it. So whoever reads only its own counts finds nothing wrong.
     ABellIsntCounted => ["carrick-ladder a_fork_costs_exactly_this"
-        says "how often the kernel says that it has called the host"];
+        says "how often the kernel says that it has called the host",
+        "carrick-ladder whoever_gives_up_hears_how_it_stood" says "nobody says that we have heard each bell"];
     /// Each request rings for itself, though more of them come at once.
     EachRequestRings => [
         "carrick-ladder the_trips_of_one_line" says "trips to the host",
