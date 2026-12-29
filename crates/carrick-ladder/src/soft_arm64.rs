@@ -105,6 +105,7 @@ pub const RUN: [Part; 12] = [
             ladder("memory"),
             ladder("moves"),
             ladder("stumble"),
+            ladder("whole_stacks"),
         ],
         long: &[(ladder("space"), "somebody_writes_as_a_page_goes")],
         libraries: &[],
