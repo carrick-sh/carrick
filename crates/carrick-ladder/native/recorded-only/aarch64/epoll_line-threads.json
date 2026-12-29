@@ -1,0 +1,43 @@
+{
+  "program": "epoll_line",
+  "arch": "aarch64",
+  "program_sha256": "a33dcacb4bc7f90a4c8e35e0d1ee71e25b487ec0c6f255d737997372acb29879",
+  "args": [
+    "threads"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 485,
+  "stdout_sha256": "1fa825604aac99d630690d35a2dd29c1bb3d6b32b9b22f0c503c5911df91b13e",
+  "stdout": "four threads wait at one set, and somebody writes once and never reads\n  one has heard 1\n  one has heard 1\n  one has heard 1\n  one has heard 1\nthe same with EPOLLET\n  somebody writes. So many have heard 1\n    and wait still 3\n    it has heard 1\n  somebody writes. So many have heard 1\n    and wait still 2\n    it has heard 1\n  somebody writes. So many have heard 1\n    and wait still 1\n    it has heard 1\n  somebody writes. So many have heard 1\n    and wait still 0\n    it has heard 1\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "1f6f2e674b15e6514562e0cadcd8a00471accb0a2982fbbe957a0b62fd9cdf61",
+    "noticed": [
+      20,
+      21,
+      22,
+      56,
+      59,
+      63,
+      64,
+      98,
+      124,
+      172,
+      220,
+      222
+    ],
+    "unnoticed": [
+      57
+    ]
+  }
+}
