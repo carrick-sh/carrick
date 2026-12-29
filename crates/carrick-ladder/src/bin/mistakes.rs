@@ -370,6 +370,8 @@ fn main() -> ExitCode {
                 "aarch64-unknown-none-softfloat"
             };
             let kernel_test = target_dir.join(host_target).join("checked/kernel-test");
+            let kernel_rows = target_dir.join(host_target).join("checked/rows");
+            let kernel_memory = target_dir.join(host_target).join("checked/memory");
             let extras = [
                 self_exe.as_path(),
                 large_frames.as_path(),
@@ -379,6 +381,8 @@ fn main() -> ExitCode {
                 arm_guest.as_path(),
                 arm_peer.as_path(),
                 kernel_test.as_path(),
+                kernel_rows.as_path(),
+                kernel_memory.as_path(),
             ];
             let files_path = prebuilt_files.as_deref().map(Path::new);
             if let Err(why) = save_manifest(

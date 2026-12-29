@@ -44,10 +44,10 @@ build)
     RUSTFLAGS="$arm" cargo build --locked --profile checked --target aarch64-unknown-none-softfloat -p carrick-bare
     case "$(uname -m)" in
     arm64 | aarch64)
-        RUSTFLAGS="$arm" cargo build --locked --profile checked --target aarch64-unknown-none-softfloat -p carrick-ladder --bin kernel-test
+        RUSTFLAGS="$arm" cargo build --locked --profile checked --target aarch64-unknown-none-softfloat -p carrick-ladder --bin kernel-test --bin rows --bin memory
         ;;
     *)
-        RUSTFLAGS="$planted" cargo build --locked --profile checked --target x86_64-unknown-none -p carrick-ladder --bin kernel-test
+        RUSTFLAGS="$planted" cargo build --locked --profile checked --target x86_64-unknown-none -p carrick-ladder --bin kernel-test --bin rows --bin memory
         ;;
     esac
     RUSTFLAGS="$planted" cargo build --locked -p carrick-ladder --bin mistakes --bin large-frames --bin on-linux
@@ -62,6 +62,7 @@ aarch64-linux) RUSTFLAGS="$arm" cargo build --locked --profile checked --target 
         case "$(uname -m)" in
         arm64 | aarch64) planted="$arm" ;;
         esac
+        mkdir -p "$CARGO_TARGET_DIR/tmp"
         RUSTUP_TOOLCHAIN="${RUSTUP_TOOLCHAIN:-$(toolchain)}"
         export RUSTUP_TOOLCHAIN RUSTFLAGS="$planted"
         exec "$CARGO_TARGET_DIR/debug/mistakes" "$@"

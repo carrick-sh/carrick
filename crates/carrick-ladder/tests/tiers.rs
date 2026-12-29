@@ -450,23 +450,49 @@ fn the_workflow_does_what_the_script_says() {
     };
     let text = with("needs.what.outputs.code == 'false'");
     let quick = with("needs.what.outputs.code == 'true'");
+    let mistakes_with_pack = with(
+        "!cancelled() && needs.what.outputs.code == 'true' && (needs.what.outputs.full != 'true' || needs.mistakes-build.result == 'success')",
+    );
     let full = with("needs.what.outputs.full == 'true'");
     let last = with("always() && needs.what.outputs.code != 'false'");
     assert_eq!(text, ["documents"]);
-    assert_eq!(
-        quick,
-        [
-            "lint",
-            "checks",
-            "mistakes",
-            "native-arm64",
-            "guest-arm64",
-            "records"
-        ]
-    );
-    assert_eq!(full, ["sync", "miri", "soft-arm64", "slices", "ships"]);
+    if full.contains(&"mistakes-build") {
+        assert_eq!(
+            quick,
+            ["lint", "checks", "native-arm64", "guest-arm64", "records"]
+        );
+        assert_eq!(mistakes_with_pack, ["mistakes"]);
+        assert_eq!(
+            full,
+            [
+                "sync",
+                "mistakes-build",
+                "miri",
+                "soft-arm64",
+                "slices",
+                "ships"
+            ]
+        );
+    } else {
+        assert!(
+            mistakes_with_pack.is_empty(),
+            "mistakes-with-pack condition without mistakes-build job"
+        );
+        assert_eq!(
+            quick,
+            [
+                "lint",
+                "checks",
+                "mistakes",
+                "native-arm64",
+                "guest-arm64",
+                "records"
+            ]
+        );
+        assert_eq!(full, ["sync", "miri", "soft-arm64", "slices", "ships"]);
+    }
     assert_eq!(last, ["limits"]);
-    let known = text.len() + quick.len() + full.len() + last.len();
+    let known = text.len() + quick.len() + mistakes_with_pack.len() + full.len() + last.len();
     assert_eq!(known, kinds.len(), "an `if` that nobody knows: {kinds:?}");
     // The one step that waits for the full set. The job itself always runs.
     let step = "      - if: needs.what.outputs.full == 'true'\n        run: scripts/mistakes.sh aarch64-linux\n";

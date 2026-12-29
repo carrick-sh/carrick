@@ -168,7 +168,7 @@ pub fn build_kernel_as(profile: &str, package: &str, program: &str) -> Vec<u8> {
     if std::env::var_os("CARRICK_MISTAKES_PREBUILT_READ").is_some()
         && profile == "checked"
         && package == "carrick-ladder"
-        && program == "kernel-test"
+        && matches!(program, "kernel-test" | "rows" | "memory")
         && file.is_file()
     {
         return std::fs::read(&file)
