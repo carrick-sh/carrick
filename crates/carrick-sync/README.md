@@ -112,7 +112,7 @@ A scenario that fails tells the order of events that it failed in. To see that f
 the build that has them, and the smallest limit that still shows it, because then the story is shortest:
 
 ```
-RUSTFLAGS="--cfg carrick_planted" CARGO_TARGET_DIR=target/planted CARRICK_PLANTED=carrick_sync::TimerClaimsLate \
+RUSTFLAGS="--cfg carrick_planted -C force-unwind-tables=yes" CARGO_TARGET_DIR=target/planted CARRICK_PLANTED=carrick_sync::TimerClaimsLate \
 MODEL_LIMIT=3 cargo test -p carrick-sync --lib many::next_wait
 ```
 
