@@ -1067,6 +1067,10 @@ impl<S: Sys> Frames<S> {
     pub fn take<H: MayAllocate>(&self, at: &mut At<'_, H>) -> Result<Counted<S>, TakeError> {
         self.take_as(at, Need::CanDoWithout)
     }
+    /// The same for a page that a program touches: it can't go on without. A space takes its own, so this is for the models of the line.
+    pub fn take_needed<H: MayAllocate>(&self, at: &mut At<'_, H>) -> Result<Counted<S>, TakeError> {
+        self.take_as(at, Need::CantDoWithout(Hears::EachKill))
+    }
     /// The same for somebody who may be killed already, and stays for this.
     pub(crate) fn take_as<H: MayAllocate>(
         &self,
