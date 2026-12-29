@@ -546,7 +546,11 @@ impl Stumbling {
     ///
     /// Bare: a count of bytes.
     pub fn deepest(&self) -> u64 {
-        self.deepest.load(Relaxed)
+        self.deepest.load(Relaxed) & 0xffff
+    }
+    /// The deepest sleep, the deepest errand, and the deepest that an errand came.
+    pub fn measured(&self) -> [u64; 3] {
+        [16, 32, 48].map(|by| self.deepest.load(Relaxed) >> by & 0xffff)
     }
 }
 /// For the kernel.

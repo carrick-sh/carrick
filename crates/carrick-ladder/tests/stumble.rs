@@ -115,6 +115,8 @@ const NEVER_GOT_THERE: &str = "the run never got there";
 const DEEP: u64 = 10 << 10;
 
 const SIGSEGV: u32 = 11;
+static MEASURED: [std::sync::atomic::AtomicU64; 3] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
 fn host() -> TargetArch {
     TargetArch::host().expect("one of our two CPUs")
@@ -1299,7 +1301,17 @@ impl<'a> Trial<'a> {
         }
         let came = test.stumble(self.program, self.what, place, &mut self.budget);
         let (deepest, about) = (test.test().deepest(), test.about);
+        let measured = test.test().measured();
         self.together.went(deepest, || self.who());
+        for ((most, now), what) in (MEASURED.iter().zip(measured)).zip([
+            "the deepest sleep",
+            "the deepest errand",
+            "an errand at its deepest",
+        ]) {
+            if most.fetch_max(now, Relaxed) < now {
+                println!("MEASURED {what}: {now} bytes, by then {}", self.who())
+            }
+        }
         match came {
             Ok(came) => {
                 *self.all.entry(came).or_insert(0) += 1;

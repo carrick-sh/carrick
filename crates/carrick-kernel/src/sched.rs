@@ -3156,7 +3156,10 @@ impl<A: Arch> Desk<A> {
             && kernel.is_empty(&mut idle.at())
         {
             let deepest = Real::<A>::memory().stacks.deepest(&mut idle.at());
-            test.is_quiet(deepest)
+            use carrick_sync::measured::{BOTH, ERRAND, SLEEPS};
+            let [sleeps, errand, both] =
+                [&SLEEPS, &ERRAND, &BOTH].map(|it| it.load(Relaxed) as usize);
+            test.is_quiet(deepest | sleeps << 16 | errand << 32 | both << 48)
         }
     }
     /// Returns once the thread has left this CPU again.

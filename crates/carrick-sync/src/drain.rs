@@ -65,7 +65,7 @@ impl Errands {
         }
         while let Some(errand) = self.pop() {
             // SAFETY: `push` was promised that it is valid until now, and it is on no list.
-            unsafe { (errand.as_ref().run)(errand, at) };
+            measured::errand(|| unsafe { (errand.as_ref().run)(errand, at) });
             ran = true;
         }
         ran
@@ -248,6 +248,7 @@ impl Sleeps {
 /// Before a thread falls asleep. All that it has let go ends now, on its own stack: what that leaves for later is this thread's too, and
 /// not its CPU's. A long sleep isn't between two parts of an end, so by then the thread has nothing in hand.
 pub(crate) fn nothing_is_left<P: Platform>(at: &mut At<'_, impl MaySleep>, sleeps: Sleeps) {
+    measured::sleeps();
     if !wrong!(EndsAfterItsThreadHasGone) {
         // SAFETY: an errand gets a token that can't sleep.
         unsafe { P::drain_list(|list| list.run(&mut at.lend())) };
@@ -266,4 +267,71 @@ pub(crate) fn nothing_woken<P: Platform>() {
     // SAFETY: looking doesn't sleep.
     let none = unsafe { P::drain_list(|list| list.woken.is_empty()) };
     check(none, "I5: a woken thread was never queued")
+}
+
+/// Only for a measurement, and never for `main`: how deep a thread stands when it goes to sleep, and how deep an errand goes.
+pub mod measured {
+    use core::{
+        hint::black_box,
+        sync::atomic::{AtomicU64, Ordering::Relaxed},
+    };
+    const SLOT: usize = 32 << 10;
+    const STACK: usize = 16 << 10;
+    /// So much below an errand's caller is looked at. An errand that goes deeper than this shows as this.
+    const BELOW: usize = 5 << 10;
+    /// The frame of whoever looks.
+    const OWN: usize = 256;
+    const FILL: u64 = 0x5ac3_5ac3_5ac3_5ac3;
+    /// As `KernelStack::UNUSED`.
+    const UNUSED: u64 = 0xc5c5_c5c5_c5c5_c5c5;
+    pub static SLEEPS: AtomicU64 = AtomicU64::new(0);
+    pub static ERRAND: AtomicU64 = AtomicU64::new(0);
+    pub static BOTH: AtomicU64 = AtomicU64::new(0);
+
+    /// How much of its stack is used at `place`. `None` if it isn't a stack of the kernel.
+    fn used(place: usize) -> Option<usize> {
+        let used = SLOT - place % SLOT;
+        (cfg!(target_os = "none") && used < STACK).then_some(used)
+    }
+    #[inline(never)]
+    pub fn sleeps() {
+        let here = black_box(0u64);
+        if let Some(used) = used((&raw const here).addr()) {
+            SLEEPS.fetch_max(used as u64, Relaxed);
+        }
+    }
+    #[inline(never)]
+    pub fn errand(run: impl FnOnce()) {
+        let here = black_box(0u64);
+        let top = (&raw const here).addr() & !7;
+        let Some(used) = used(top).filter(|used| used + OWN + BELOW < STACK - 512) else {
+            return run();
+        };
+        let lowest = top - OWN - BELOW;
+        // Nobody has ever been there, as far as `StackUse` can see. It has to see that again.
+        let nobody = is_still(lowest, BELOW, UNUSED);
+        fill(lowest, BELOW, FILL);
+        run();
+        let untouched = is_still(lowest, BELOW, FILL);
+        fill(lowest, untouched.min(nobody), UNUSED);
+        let depth = OWN + BELOW - untouched;
+        ERRAND.fetch_max(depth as u64, Relaxed);
+        BOTH.fetch_max((used + depth) as u64, Relaxed);
+        black_box(&here);
+    }
+    #[inline(never)]
+    fn fill(lowest: usize, len: usize, with: u64) {
+        for at in (lowest..lowest + len).step_by(8) {
+            // SAFETY: it lies below every frame of this stack, and inside it.
+            unsafe { core::ptr::with_exposed_provenance_mut::<u64>(at).write_volatile(with) }
+        }
+    }
+    #[inline(never)]
+    fn is_still(lowest: usize, len: usize, what: u64) -> usize {
+        // SAFETY: as in `fill`.
+        let same = |at: &usize| unsafe {
+            core::ptr::with_exposed_provenance::<u64>(*at).read_volatile() == what
+        };
+        (lowest..lowest + len).step_by(8).take_while(same).count() * 8
+    }
 }
