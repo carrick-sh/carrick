@@ -309,6 +309,21 @@ impl<S: Sys> Kernel<S> {
     pub fn cpus(&self, at: &mut At<'_, Top>) -> CpuSet {
         (self.sched.cpus)(at)
     }
+    /// A new thread's record, without a stack yet. A function of its own, because the compiler makes the record on the stack all the same,
+    /// although it stays elsewhere: that is over a thousand bytes, and [`new_thread`](Self::new_thread) would still have them when it takes
+    /// the new stack. That's the deepest place of a fork (STACK).
+    #[inline(never)]
+    fn a_record(
+        &'static self,
+        at: &mut At<'_, Top>,
+        id: ThreadId,
+        program: Option<Program<S>>,
+        begin: Begin<S>,
+    ) -> Result<Ref<Thread<S>>, NoMemory> {
+        // It's large, so it's made where it stays.
+        let thread = move || Thread::new(self, id, (self.sched.seat)(), program, begin);
+        Ref::made(at, self.threads, thread, |_| ())
+    }
     /// A new thread with its stack, which nobody runs before [`Thread::start`]. To give it up, drop it.
     pub(crate) fn new_thread(
         &'static self,
@@ -322,9 +337,7 @@ impl<S: Sys> Kernel<S> {
         if wrong!(LaunchLosesItsStack) {
             early = Some(stacks.take(at)?)
         }
-        // It's large, so it's made where it stays.
-        let thread = move || Thread::new(self, id, (self.sched.seat)(), program, begin);
-        let thread = Ref::made(at, self.threads, thread, |_| ())?;
+        let thread = self.a_record(at, id, program, begin)?;
         // Last of all. Until the thread has it, nobody would give it back.
         let stack = match early {
             Some(stack) => stack,

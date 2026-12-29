@@ -96,6 +96,10 @@ impl<S: Sys> LinuxThread<S> {
     /// What a child of this process starts with, which `member` will be in its family, and its first thread `family`. Whoever
     /// gives a part something that a fork doesn't just copy says here what becomes of it: its `clone` no longer builds then, or
     /// isn't enough.
+    ///
+    /// A function of its own, so that a fork doesn't keep the room in which these parts are put together. It's over before the fork goes on,
+    /// and that goes deeper than anything else (STACK).
+    #[inline(never)]
     pub(crate) fn copy(
         &self,
         cx: &mut Cx<'_, S>,
