@@ -16,7 +16,7 @@ pub fn main() {
     if var("CARGO_CFG_TARGET_OS") != "none" {
         return;
     }
-    // The ladder's `elsewhere` and `whole_stacks` have to notice these. A build script can't use `wrong!`.
+    // The ladder's `elsewhere` has to notice these. A build script can't use `wrong!`.
     let planted = env::var_os("CARGO_CFG_CARRICK_PLANTED").is_some();
     let mistake = var("CARRICK_PLANTED");
     let wrong = |name| planted && mistake.strip_prefix("carrick_ladder::") == Some(name);
@@ -34,10 +34,11 @@ pub fn main() {
     }
     println!("cargo:rerun-if-changed={script}");
     println!("cargo:rerun-if-env-changed=CARRICK_KERNEL_WITH_NAMES");
-    if planted {
+    // Nobody may tell Cargo that the planted mistake matters here. There are thousands of them, and each would build its kernel anew.
+    if wrong("EachMistakeBuildsItsKernel") {
         println!("cargo:rerun-if-env-changed=CARRICK_PLANTED");
     }
-    if env::var_os("CARRICK_KERNEL_WITH_NAMES").is_none() && !wrong("TheTablesShipToo") {
+    if env::var_os("CARRICK_KERNEL_WITH_NAMES").is_none() {
         without_tables(&var("OUT_DIR"));
     }
     println!("cargo:rustc-link-arg-bins=-T{script}");

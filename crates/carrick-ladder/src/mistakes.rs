@@ -666,9 +666,9 @@ carrick_wire::mistakes! {
     /// Somebody's kernel file lacks its CPU's crate, and all they get is what the compiler or the linker says about that.
     NobodySaysThatACpuIsMissing => ["carrick-ladder a_kernel_file_without_its_cpu"
         says "nobody says what is missing"];
-    /// The kernel file that ships has the tables for tools on the host in it, which no machine loads. This one is in that script too.
-    TheTablesShipToo => ["carrick-ladder only_a_file_with_names_has_the_tables"
-        says "the file that ships has the tables"];
+    /// Cargo hears that the kernel depends on which mistake is planted. So it builds one for each of them, and all of them together take
+    /// hours.
+    EachMistakeBuildsItsKernel => ["carrick-ladder all_mistakes_share_a_kernel" says "it builds the kernel again"];
     /// A test waits for something that a machine tells nobody. The machine has stopped, and the test sees that only once its time is over.
     NobodyLooksWhetherItRuns => ["carrick-ladder whoever_waits_hears_that_the_machine_has_stopped"
         says "it heard that the machine has stopped only after"];

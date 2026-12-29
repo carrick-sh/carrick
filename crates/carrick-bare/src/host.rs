@@ -187,9 +187,11 @@ fn builds(profile: &str, package: &str, program: &str, apart: Option<&str>) -> V
     let turn = File::create(all.join("kernel.lock")).and_then(|file| file.lock().map(|()| file));
     let _turn = turn.expect("a turn");
     let mut cargo = Command::new(env!("CARGO"));
-    if apart.is_some() {
+    if apart.is_some() || wrong!(TheTablesShipToo) {
         // Its link keeps the tables: `build/kernel-file.rs`.
         cargo.env("CARRICK_KERNEL_WITH_NAMES", "1");
+    }
+    if apart.is_some() {
         // What stands in the environment replaces everything else. What is given here comes behind the lines of `.cargo/config.toml`.
         if let Ok(flags) = std::env::var("RUSTFLAGS") {
             cargo.env("RUSTFLAGS", format!("{flags} {}", NAMES.join(" ")));
