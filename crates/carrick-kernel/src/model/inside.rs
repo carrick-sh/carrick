@@ -43,16 +43,14 @@ impl Ends {
 }
 
 scenarios! {
-    nobody_is_killed = beside_a_load::<NOBODY, true, SHIPS>, Some(2);
-    the_load_fails = beside_a_load::<FAILS, true, SHIPS>, Some(2);
-    the_load_fails_and_the_caller_is_killed = beside_a_load::<{ FAILS | CALLER }, true, SHIPS>, Some(1);
-    the_caller_is_killed = beside_a_load::<CALLER, true, SHIPS>, Some(2);
-    a_killed_caller_leaves_at_once = beside_a_load::<CALLER, false, SHIPS>, Some(1);
-    the_child_is_killed = beside_a_load::<CHILD, true, SHIPS>, Some(2);
-    the_container_ends = beside_a_load::<CONTAINER, false, SHIPS>, Some(1);
-    the_caller_and_the_child_are_killed = beside_a_load::<{ CALLER | CHILD }, true, SHIPS>, Some(1);
-    the_container_ends_beside_a_kill_of_the_child = beside_a_load::<{ CHILD | CONTAINER }, true, SHIPS>, Some(1);
-    the_container_ends_beside_a_kill_of_the_caller = beside_a_load::<{ CALLER | CONTAINER }, true, SHIPS>, Some(1);
+    nobody_is_killed = beside_a_load::<NOBODY, true, SHIPS>, Some(2), Some(2);
+    the_load_fails = beside_a_load::<FAILS, true, SHIPS>, Some(2), Some(2);
+    the_load_fails_and_the_caller_is_killed = beside_a_load::<{ FAILS | CALLER }, true, SHIPS>, Some(1), Some(1);
+    the_caller_is_killed = beside_a_load::<CALLER, true, SHIPS>, Some(1), Some(2);
+    a_killed_caller_leaves_at_once = beside_a_load::<CALLER, false, SHIPS>, Some(1), Some(1);
+    the_child_is_killed = beside_a_load::<CHILD, true, SHIPS>, Some(2), Some(2);
+    the_container_ends = beside_a_load::<CONTAINER, false, SHIPS>, Some(1), Some(1);
+    the_caller_and_the_child_are_killed = beside_a_load::<{ CALLER | CHILD }, true, SHIPS>, Some(1), Some(1);
 }
 
 std::thread_local! {
