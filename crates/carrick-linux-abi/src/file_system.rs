@@ -23,6 +23,8 @@ pub enum FileSystemKind {
     Pipes,
     /// Where the null device is that comes with no image. In Docker that is `/dev`, a tmpfs.
     Devices,
+    /// `/proc` (statfs(2): `PROC_SUPER_MAGIC`).
+    Proc,
 }
 impl FileSystemKind {
     /// `f_type`. There is a name for each in statfs(2), but not for the first. That is no file system of Linux's, so it says a number that is
@@ -36,6 +38,7 @@ impl FileSystemKind {
             FileSystemKind::Image => 0x6361_7272,
             FileSystemKind::Pipes => 0x5049_5045,
             FileSystemKind::Devices => 0x0102_1994,
+            FileSystemKind::Proc => 0x9fa0,
         }
     }
 }
@@ -79,7 +82,10 @@ impl From<FileSystem> for Statfs {
         let of_an_image = Statfs::READ_ONLY | Statfs::NO_ACCESS_TIMES;
         let flags = match its.kind {
             FileSystemKind::Image if !wrong!(AnImageCanBeWritten) => of_an_image,
-            FileSystemKind::Image | FileSystemKind::Pipes | FileSystemKind::Devices => 0,
+            FileSystemKind::Image
+            | FileSystemKind::Pipes
+            | FileSystemKind::Devices
+            | FileSystemKind::Proc => 0,
         };
         let Device(id) = its.device;
         Statfs {

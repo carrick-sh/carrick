@@ -84,6 +84,14 @@ fn path_pid_task(pid: u64) -> PathBuf {
     p.push(b"/proc/");
     p
 }
+fn path_pid_task_tid(pid: u64, tid: u64) -> PathBuf {
+    let mut p = PathBuf::new();
+    p.push_num(tid);
+    p.push(b"/task/");
+    p.push_num(pid);
+    p.push(b"/proc/");
+    p
+}
 fn path_pid_task_tid_stat(pid: u64, tid: u64) -> PathBuf {
     let mut p = PathBuf::new();
     p.push(b"/stat");
@@ -408,6 +416,28 @@ fn check_gone_cwd() {
     say(b"  open .. ", opens(open(c"..", O_DIRECTORY)));
     say(b"  chdir .. ", call(CHDIR, [c"..".as_ptr() as u64]));
     say(
+        b"  stat .. ",
+        match Stat::of(AT_FDCWD, c"..", 0) {
+            Ok(_) => 1,
+            Err(e) => e,
+        },
+    );
+    say(
+        b"  stat ../self ",
+        match Stat::of(AT_FDCWD, c"../self", 0) {
+            Ok(_) => 1,
+            Err(e) => e,
+        },
+    );
+    say(
+        b"  stat nothing ",
+        match Stat::of(AT_FDCWD, c"nothing", 0) {
+            Ok(_) => 1,
+            Err(e) => e,
+        },
+    );
+    say(b"  open nothing ", opens(open(c"nothing", 0)));
+    say(
         b"  fstat gone dir ",
         match Stat::opened(dir_fd) {
             Ok(_) => 1,
@@ -642,6 +672,332 @@ fn idle_after_exec() {
     exit(0);
 }
 
+static GONE_SIB_READY_WR: AtomicU64 = AtomicU64::new(0);
+static GONE_SIB_GO_RD: AtomicU64 = AtomicU64::new(0);
+
+extern "C" fn short_sibling(_: u64) {
+    let tid = must(call(GETTID, []));
+    let wr = GONE_SIB_READY_WR.load(Ordering::Acquire);
+    must(call(WRITE, [wr, &raw const tid as u64, 8]));
+    let rd = GONE_SIB_GO_RD.load(Ordering::Acquire);
+    let mut b = 0u64;
+    let _ = call(READ, [rd, &raw mut b as u64, 8]);
+    call(EXIT_THREAD, [0]);
+}
+
+fn check_thread_gone() {
+    title(b"sibling thread folder and stat after thread exits");
+    let mut ready_fds = [0u32; 2];
+    let mut go_fds = [0u32; 2];
+    let mut done_fds = [0u32; 2];
+    must(call(PIPE2, [ready_fds.as_mut_ptr() as u64, 0]));
+    must(call(PIPE2, [go_fds.as_mut_ptr() as u64, 0]));
+    must(call(PIPE2, [done_fds.as_mut_ptr() as u64, 0]));
+
+    let child = fork();
+    if child == 0 {
+        must(call(CLOSE, [u64::from(ready_fds[0])]));
+        must(call(CLOSE, [u64::from(go_fds[1])]));
+        must(call(CLOSE, [u64::from(done_fds[1])]));
+        GONE_SIB_READY_WR.store(u64::from(ready_fds[1]), Ordering::Release);
+        GONE_SIB_GO_RD.store(u64::from(go_fds[0]), Ordering::Release);
+        let _thread = Thread::new(short_sibling, 0);
+        let mut b = 0u64;
+        let _ = call(READ, [u64::from(done_fds[0]), &raw mut b as u64, 8]);
+        exit(0);
+    }
+    must(call(CLOSE, [u64::from(ready_fds[1])]));
+    must(call(CLOSE, [u64::from(go_fds[0])]));
+    must(call(CLOSE, [u64::from(done_fds[0])]));
+
+    let mut sib_tid = 0u64;
+    let n = must(call(
+        READ,
+        [u64::from(ready_fds[0]), &raw mut sib_tid as u64, 8],
+    ));
+    if n != 8 {
+        exit(1);
+    }
+
+    // While sibling is alive, /proc/<tid>/task preserves <tid> in getcwd and ..
+    let tid_dir_path = path_pid(sib_tid);
+    let tid_task_path = path_pid_task(sib_tid);
+    let tid_stat_path = path_pid_stat(sib_tid);
+    let task_tid_dir_path = path_pid_task_tid(child, sib_tid);
+    let task_tid_stat_path = path_pid_task_tid_stat(child, sib_tid);
+
+    let mut cwd = [0u8; 128];
+    must(call(CHDIR, [tid_task_path.as_cstr().as_ptr() as u64]));
+    say(
+        b"  cwd /proc/<tid>/task ",
+        (getcwd_bytes(&mut cwd) == Ok(tid_task_path.as_bytes())).into(),
+    );
+    must(call(CHDIR, [c"..".as_ptr() as u64]));
+    say(
+        b"  cwd .. from /proc/<tid>/task ",
+        (getcwd_bytes(&mut cwd) == Ok(tid_dir_path.as_bytes())).into(),
+    );
+
+    let fd_tid_dir = must(open(tid_dir_path.as_cstr(), 0));
+    let fd_tid_stat = must(open(tid_stat_path.as_cstr(), 0));
+    let fd_task_tid_dir = must(open(task_tid_dir_path.as_cstr(), 0));
+    let fd_task_tid_stat = must(open(task_tid_stat_path.as_cstr(), 0));
+
+    // Release the sibling thread and wait until /proc/<child>/task/<tid> disappears.
+    must(call(CLOSE, [u64::from(go_fds[1])]));
+    while Stat::of(AT_FDCWD, task_tid_dir_path.as_cstr(), 0).is_ok() {
+        must(call(SCHED_YIELD, []));
+    }
+
+    let mut buf = [0u8; 512];
+    say(
+        b"  read gone /proc/<tid>/stat ",
+        call(READ, [fd_tid_stat, buf.as_mut_ptr() as u64, 512]),
+    );
+    say(
+        b"  read gone task/<tid>/stat ",
+        call(READ, [fd_task_tid_stat, buf.as_mut_ptr() as u64, 512]),
+    );
+    say(
+        b"  openat stat in /proc/<tid> ",
+        call(OPENAT, [fd_tid_dir, c"stat".as_ptr() as u64, 0, 0]),
+    );
+    say(
+        b"  openat stat in task/<tid> ",
+        call(OPENAT, [fd_task_tid_dir, c"stat".as_ptr() as u64, 0, 0]),
+    );
+    say(
+        b"  getdents64 gone /proc/<tid> ",
+        call(GETDENTS64, [fd_tid_dir, buf.as_mut_ptr() as u64, 512]),
+    );
+    say(
+        b"  getcwd gone /proc/<tid> ",
+        call(GETCWD, [cwd.as_mut_ptr() as u64, cwd.len() as u64]),
+    );
+    say(
+        b"  chdir . gone /proc/<tid> ",
+        call(CHDIR, [c".".as_ptr() as u64]),
+    );
+    say(
+        b"  stat . gone /proc/<tid> ",
+        match Stat::of(AT_FDCWD, c".", 0) {
+            Ok(_) => 0,
+            Err(e) => e,
+        },
+    );
+    say(
+        b"  open . O_PATH gone /proc/<tid> ",
+        call(OPENAT, [AT_FDCWD, c".".as_ptr() as u64, O_PATH, 0]),
+    );
+
+    // P1.1: working folder in `/proc/P/task/T` after T has gone (while P lives), then after P goes too.
+    must(call(FCHDIR, [fd_task_tid_dir]));
+    say(
+        b"  getcwd in task/<tid> (T gone, P lives) ",
+        call(GETCWD, [cwd.as_mut_ptr() as u64, cwd.len() as u64]),
+    );
+    say(
+        b"  getdents64 gone task/<tid> (T gone) ",
+        call(GETDENTS64, [fd_task_tid_dir, buf.as_mut_ptr() as u64, 512]),
+    );
+    say(
+        b"  stat .. in task/<tid> (T gone, P lives) ",
+        match Stat::of(AT_FDCWD, c"..", 0) {
+            Ok(_) => 0,
+            Err(e) => e,
+        },
+    );
+
+    must(call(CLOSE, [u64::from(done_fds[1])]));
+    ended(child, 0);
+
+    say(
+        b"  getcwd in task/<tid> (P gone) ",
+        call(GETCWD, [cwd.as_mut_ptr() as u64, cwd.len() as u64]),
+    );
+
+    say(
+        b"  stat . in task/<tid> (P gone) ",
+        match Stat::of(AT_FDCWD, c".", 0) {
+            Ok(_) => 0,
+            Err(e) => e,
+        },
+    );
+    say(
+        b"  chdir . in task/<tid> (P gone) ",
+        call(CHDIR, [c".".as_ptr() as u64]),
+    );
+    let open_dot = call(OPENAT, [AT_FDCWD, c".".as_ptr() as u64, O_PATH, 0]);
+    if open_dot >= 0 {
+        must(call(CLOSE, [open_dot as u64]));
+        say(b"  open . O_PATH in task/<tid> (P gone) ", 0);
+    } else {
+        say(b"  open . O_PATH in task/<tid> (P gone) ", open_dot);
+    }
+    say(
+        b"  stat nothing in task/<tid> (P gone) ",
+        match Stat::of(AT_FDCWD, c"nothing", 0) {
+            Ok(_) => 0,
+            Err(e) => e,
+        },
+    );
+    say(
+        b"  open ../../stat in task/<tid> (P gone) ",
+        call(OPENAT, [AT_FDCWD, c"../../stat".as_ptr() as u64, 0, 0]),
+    );
+
+    must(call(CHDIR, [c"/".as_ptr() as u64]));
+    must(call(CLOSE, [fd_tid_dir]));
+    must(call(CLOSE, [fd_tid_stat]));
+    must(call(CLOSE, [fd_task_tid_dir]));
+    must(call(CLOSE, [fd_task_tid_stat]));
+    must(call(CLOSE, [u64::from(ready_fds[0])]));
+}
+
+static TU_T_READY_WR: AtomicU64 = AtomicU64::new(0);
+static TU_T_GO_RD: AtomicU64 = AtomicU64::new(0);
+static TU_U_READY_WR: AtomicU64 = AtomicU64::new(0);
+static TU_U_GO_RD: AtomicU64 = AtomicU64::new(0);
+
+extern "C" fn tu_thread_t(_: u64) {
+    let tid = must(call(GETTID, []));
+    must(call(
+        WRITE,
+        [
+            TU_T_READY_WR.load(Ordering::Acquire),
+            &raw const tid as u64,
+            8,
+        ],
+    ));
+    let mut b = 0u64;
+    let _ = call(
+        READ,
+        [TU_T_GO_RD.load(Ordering::Acquire), &raw mut b as u64, 8],
+    );
+    call(EXIT_THREAD, [0]);
+    exit(98);
+}
+
+extern "C" fn tu_thread_u(_: u64) {
+    let tid = must(call(GETTID, []));
+    must(call(
+        WRITE,
+        [
+            TU_U_READY_WR.load(Ordering::Acquire),
+            &raw const tid as u64,
+            8,
+        ],
+    ));
+    let mut b = 0u64;
+    let _ = call(
+        READ,
+        [TU_U_GO_RD.load(Ordering::Acquire), &raw mut b as u64, 8],
+    );
+    call(EXIT_THREAD, [0]);
+    exit(98);
+}
+
+fn check_t_gone_u_lives() {
+    title(b"task/U when outer thread T has gone and U lives");
+    let mut t_ready = [0u32; 2];
+    let mut t_go = [0u32; 2];
+    let mut u_ready = [0u32; 2];
+    let mut u_go = [0u32; 2];
+    must(call(PIPE2, [t_ready.as_mut_ptr() as u64, 0]));
+    must(call(PIPE2, [t_go.as_mut_ptr() as u64, 0]));
+    must(call(PIPE2, [u_ready.as_mut_ptr() as u64, 0]));
+    must(call(PIPE2, [u_go.as_mut_ptr() as u64, 0]));
+
+    let child = fork();
+    if child == 0 {
+        must(call(CLOSE, [u64::from(t_ready[0])]));
+        must(call(CLOSE, [u64::from(t_go[1])]));
+        must(call(CLOSE, [u64::from(u_ready[0])]));
+        must(call(CLOSE, [u64::from(u_go[1])]));
+        TU_T_READY_WR.store(u64::from(t_ready[1]), Ordering::Release);
+        TU_T_GO_RD.store(u64::from(t_go[0]), Ordering::Release);
+        TU_U_READY_WR.store(u64::from(u_ready[1]), Ordering::Release);
+        TU_U_GO_RD.store(u64::from(u_go[0]), Ordering::Release);
+        let _t = Thread::new(tu_thread_t, 0);
+        let _u = Thread::new(tu_thread_u, 0);
+        let mut b = 0u64;
+        let _ = call(READ, [u64::from(u_go[0]), &raw mut b as u64, 8]);
+        exit(0);
+    }
+    must(call(CLOSE, [u64::from(t_ready[1])]));
+    must(call(CLOSE, [u64::from(t_go[0])]));
+    must(call(CLOSE, [u64::from(u_ready[1])]));
+    must(call(CLOSE, [u64::from(u_go[0])]));
+
+    let mut tid_t = 0u64;
+    let mut tid_u = 0u64;
+    if must(call(
+        READ,
+        [u64::from(t_ready[0]), &raw mut tid_t as u64, 8],
+    )) != 8
+        || must(call(
+            READ,
+            [u64::from(u_ready[0]), &raw mut tid_u as u64, 8],
+        )) != 8
+    {
+        exit(1);
+    }
+
+    let t_dir = path_pid(tid_t);
+    let t_u_dir = path_pid_task_tid(tid_t, tid_u);
+    let fd_tu = must(open(t_u_dir.as_cstr(), 0));
+    must(call(FCHDIR, [fd_tu]));
+
+    // Let T exit while U and child stay alive.
+    must(call(CLOSE, [u64::from(t_go[1])]));
+    while Stat::of(AT_FDCWD, t_dir.as_cstr(), 0).is_ok() {
+        must(call(SCHED_YIELD, []));
+    }
+
+    let mut cwd = [0u8; 128];
+    say(
+        b"  getcwd /proc/T/task/U (T gone, U lives) ",
+        (getcwd_bytes(&mut cwd) == Ok(t_u_dir.as_bytes())).into(),
+    );
+    let stat_fd = open(c"stat", 0);
+    let mut buf = [0u8; 512];
+    let stat_ok = if stat_fd >= 0 {
+        let n = call(READ, [stat_fd as u64, buf.as_mut_ptr() as u64, 512]);
+        must(call(CLOSE, [stat_fd as u64]));
+        n > 0
+    } else {
+        false
+    };
+    say(
+        b"  read stat in /proc/T/task/U (T gone, U lives) ",
+        stat_ok.into(),
+    );
+    let dents = call(GETDENTS64, [fd_tu, buf.as_mut_ptr() as u64, 512]);
+    say(
+        b"  getdents64 /proc/T/task/U (T gone, U lives) ",
+        (dents > 0).into(),
+    );
+    say(
+        b"  chdir .. in /proc/T/task/U (T gone, U lives) ",
+        call(CHDIR, [c"..".as_ptr() as u64]),
+    );
+    say(
+        b"  open ../../stat in /proc/T/task/U (T gone, U lives) ",
+        call(OPENAT, [AT_FDCWD, c"../../stat".as_ptr() as u64, 0, 0]),
+    );
+    say(
+        b"  open .. O_DIRECTORY in /proc/T/task/U (T gone, U lives) ",
+        call(OPENAT, [AT_FDCWD, c"..".as_ptr() as u64, O_DIRECTORY, 0]),
+    );
+
+    must(call(CHDIR, [c"/".as_ptr() as u64]));
+    must(call(CLOSE, [fd_tu]));
+    must(call(CLOSE, [u64::from(u_go[1])]));
+    must(call(CLOSE, [u64::from(t_ready[0])]));
+    must(call(CLOSE, [u64::from(u_ready[0])]));
+    ended(child, 0);
+}
+
 fn main(start: Start) {
     match start.part {
         b"" => {
@@ -651,6 +1007,8 @@ fn main(start: Start) {
             check_metadata_and_ops();
             check_gone_cwd();
             check_leader_gone_task();
+            check_thread_gone();
+            check_t_gone_u_lives();
         }
         b"idle" => idle_after_exec(),
         _ => no_such_part(),

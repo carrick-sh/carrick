@@ -34,15 +34,43 @@ pub(crate) fn refuse() -> io::Result<()> {
     advice()?.map_or(Ok(()), |advice| Err(io::Error::other(advice)))
 }
 
-/// The jobs on GitHub that run our programs on real Linux.
-pub const JOBS: [&str; 5] = [
-    "checks",
-    "native-arm64",
-    "guest-arm64",
-    "mistakes",
-    "records",
+/// Jobs in `checks.yml` that run no native Linux programs that crash, and why each needs no `core_pattern=core`.
+/// Any other job in `checks.yml` must stop `apport` before running anything of ours.
+pub const WITHOUT_CRASHES: [(&str, &str); 8] = [
+    ("what", "only decides the tier and parts"),
+    ("documents", "only sorts probes in documents"),
+    ("lint", "only runs cargo fmt, clippy, and check/build"),
+    ("sync", "only runs carrick-sync host unit and loom tests"),
+    ("miri", "runs under Miri, not native Linux"),
+    (
+        "soft-arm64",
+        "runs our own arm64 emulator, not native Linux binaries",
+    ),
+    ("slices", "only runs fake-CPU unit tests"),
+    ("limits", "only reads job timings from GitHub"),
 ];
-/// What is wrong with one of [`JOBS`], by its lines without the space before them: it has to stop that before it runs anything of ours.
+/// What is wrong with `jobs` in `checks.yml`: every job not listed in [`WITHOUT_CRASHES`] must stop `apport`
+/// before running anything of ours, and every name in [`WITHOUT_CRASHES`] must still exist in `checks.yml`.
+pub fn jobs_lacking(jobs: &[(&str, Vec<&str>)]) -> Vec<String> {
+    let mut lacks = Vec::new();
+    for (name, _) in WITHOUT_CRASHES {
+        if !jobs.iter().any(|(job, _)| *job == name) {
+            lacks.push(format!(
+                "`{name}` is in `WITHOUT_CRASHES`, and not in `checks.yml`"
+            ));
+        }
+    }
+    for (job, lines) in jobs {
+        if WITHOUT_CRASHES.iter().any(|(skip, _)| skip == job) {
+            continue;
+        }
+        if let Some(why) = job_lacks(job, lines) {
+            lacks.push(why);
+        }
+    }
+    lacks
+}
+/// What is wrong with one job, by its lines without the space before them: it has to stop that before it runs anything of ours.
 pub fn job_lacks(job: &str, lines: &[&str]) -> Option<String> {
     let stops_it = format!("- run: {STOPS_IT}");
     let lines = lines.iter().filter(|line| !line.starts_with('#'));
@@ -98,5 +126,25 @@ mod tests {
         ] {
             assert!(lacks(bad), "nobody stops it: {bad:?}");
         }
+    }
+
+    #[test]
+    fn a_new_job_must_stop_it_too() {
+        let stops_it = format!("- run: {STOPS_IT}");
+        let ours = "- run: cargo test --locked -p carrick-guest-linux --tests";
+        let mut jobs: Vec<(&str, Vec<&str>)> = WITHOUT_CRASHES
+            .iter()
+            .map(|(name, _)| (*name, vec!["- run: true"]))
+            .collect();
+        jobs.push(("new-arm64", vec![ours]));
+        assert_eq!(
+            jobs_lacking(&jobs),
+            [format!(
+                "`new-arm64` needs `{stops_it}` before it runs anything of ours"
+            )]
+        );
+        jobs.pop();
+        jobs.push(("new-arm64", vec![&stops_it, ours]));
+        assert_eq!(jobs_lacking(&jobs), [""; 0]);
     }
 }

@@ -6,8 +6,8 @@ use crate::{
     drain::{drain_here, drain_quietly},
     worked::Account,
 };
-use carrick_arch::Pages;
-use carrick_mem::{Map, NoMemory, Note, Pooled, Ref, Space, StillHas, Sys, Vacant};
+use carrick_arch::{KernelStack, Pages};
+use carrick_mem::{Held, Map, NoMemory, Note, Pooled, Ref, Space, StillHas, Sys, Tally, Vacant};
 use carrick_sync::{
     At, ContainerL, Current, Drain, Ended, Gate, Killed, Level, Locked, MembersL, ObjectL, Spin,
     State, Top, Until,
@@ -105,6 +105,7 @@ impl<S: Sys> Process<S> {
                 phase: Phase::Open,
                 load,
                 all: Map::new(),
+                stacks: Held::nothing(container.tally().clone()),
                 stay: 0,
                 own: None,
                 told: ThreadId::NONE,
@@ -541,8 +542,11 @@ impl<S: Sys> Kernel<S> {
         let kind = self.kinds.find(what.personality);
         let kind = kind.ok_or(StartError::NoPersonality)?;
         let Roles { process, thread } = kind.admit(at, &what)?;
-        let container = Ref::new(at, self.containers, Container::new())?;
-        let space = Space::new(at)?;
+        let container = {
+            let tally = Tally::new(at)?;
+            Ref::new(at, self.containers, Container::new(tally))?
+        };
+        let space = Space::new_for(at, container.tally())?;
         // Not before the container is there: `end_all`.
         let id = self.id_for_a_launch(at).ok_or(StartError::Killed)?;
         let process = Process::new(
@@ -638,6 +642,8 @@ pub(crate) struct Members<S: Sys> {
     load: Option<Result<(), StartError>>,
     /// All that have come and not gone. Each has a count on the process too, so it takes itself out at the end.
     all: Map<ThreadId, Ref<Thread<S>>, S>,
+    /// The stacks of all those.
+    stacks: Held<S>,
     /// So many of them haven't said yet that they go.
     ///
     /// Bare: a count of threads.
@@ -673,6 +679,7 @@ impl<S: Sys> Members<S> {
     }
     fn add(&mut self, place: Vacant<ThreadId, Ref<Thread<S>>, S>, thread: &Ref<Thread<S>>) {
         self.stay += 1;
+        self.stacks.more(Pages(KernelStack::PAGES));
         let twice = self.all.insert(place, thread.id(), thread.clone());
         check(twice.is_none(), "two threads have the same number")
     }
@@ -779,6 +786,9 @@ impl<S: Sys> Members<S> {
             self.all.remove(&me),
             "LEAVE: a thread leaves a process that it isn't in",
         );
+        if !wrong!(AStackCountsForEver) {
+            self.stacks.fewer(Pages(KernelStack::PAGES))
+        }
         if !wrong!(WhoLeavesTellsNobody) {
             self.tells_more(at);
         }

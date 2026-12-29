@@ -1,0 +1,38 @@
+{
+  "program": "stop_news",
+  "arch": "x86_64",
+  "program_sha256": "dde2497a6d269c88d69f41caa0fa7b5495a22441ed78c81b014be1e719c4e086",
+  "args": [
+    "orphans"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 447,
+  "stdout_sha256": "54c3a44acf961a0befc103181f2f6ede6487964a77d63ae3688bcae49dd7b4b7",
+  "stdout": "a child has stopped, and nobody has asked before its parent ends\n  its new parent hears of a stop 1\n      its status 4991\n  once more 0\n  that it goes on 0\nits parent has asked\n  its first parent hears of a stop 1\n      its status 4991\n  its new parent hears of a stop 0\n  once more 0\n  that it goes on 0\nit goes on again, and nobody has asked for either\n  its new parent hears of a stop 0\n  once more 0\n  that it goes on 1\n      its status 65535\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "b491eca66390ee0b5fb1b96958b5d35c5acfc4a0c39e2c5d1d1f72b1532fc9b1",
+    "noticed": [
+      1,
+      9,
+      56,
+      61,
+      62,
+      247
+    ],
+    "unnoticed": [
+      35,
+      219
+    ]
+  }
+}

@@ -636,7 +636,10 @@ impl<S: Sys> Wanted<S> {
     fn at(cx: &mut Cx<'_, S>, me: &LinuxThread<S>, fd: Fd) -> Result<Wanted<S>, Errno> {
         let file = me.process.files.open.get(&mut cx.at, fd)?;
         let object = match file.what() {
-            What::File(node, _) => Some(node.object(&mut cx.at)),
+            What::File(node, crate::descriptors::Reads::InPlace(_)) => {
+                Some(node.object(&mut cx.at))
+            }
+            What::File(_, crate::descriptors::Reads::Text(_)) => None,
             What::Place(_) if !wrong!(APlaceIsMapped) => return Err(Errno::EBADF),
             What::Null(_)
             | What::Input(_)
