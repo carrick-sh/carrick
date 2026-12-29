@@ -314,7 +314,7 @@ pub(crate) enum Shown<S: Sys> { Pipe(Ref<Pipe<S>>, End), Counter(Ref<Counter<S>>
 
 // carrick-guest-linux/src/signal/state.rs: what comes to #5190's form
 struct Signals<P> { /* as it is, and: */ stop: Stopped }                          // 5.5
-struct OfOne<P>   { /* as it is, and: */ waits_for: SignalSet, values: Values }   // `rt_sigtimedwait`, and queues: 5.4. Who sent what comes with 5.1's rest
+struct OfOne<P>   { /* as it is, and: */ waits_for: SignalSet, for_thread: Waiting }   // `rt_sigtimedwait`, and queues: 5.4
 ```
 
 **One mechanism of the design needs a word.** `Observer::granted` runs at a drain point with no lock held, so what it was granted may be old news. DESIGN 4.4 says so for `withdraw`, but not for what the object does then. 5.7's rule goes into the trait's text: *what a grant says may be over; whoever goes by it looks again under its own lock.* That is for a gate whose `take` only looks. What it hands over, such as a slot, needs no second look.
@@ -343,16 +343,172 @@ struct OfOne<P>   { /* as it is, and: */ waits_for: SignalSet, values: Values } 
 
 ### 5.4 Values, queues, and waiting for a signal
 
-*Files:* `signal/queue.rs` (new), `signal.rs`, `signal/state.rs`. Calls: `rt_sigqueueinfo`, `rt_tgsigqueueinfo`, `rt_sigtimedwait`. All of this has records, except where it says otherwise.
+*Files:* in Linux's crate `signal/waiting.rs` (new), `signal/queue.rs` for the three calls, `signal/state.rs`, `signal.rs`, `family.rs`. In the core only `carrick-mem/src/row.rs` (new, neutral). Calls: `rt_sigqueueinfo`, `rt_tgsigqueueinfo`, `rt_sigtimedwait`.
 
-- **Standard signals don't queue, real-time ones do** (signal(7)): the lowest first, and those of one number in their order, each with its value. Three times `kill` with a real-time signal runs its handler three times.
-- **Memory:** a place in the queue is taken before any lock. A signal to a group takes as many as it has members. If there's none, or `RLIMIT_SIGPENDING` is reached, `rt_sigqueueinfo` answers EAGAIN **for a real-time signal only.** For a standard one it answers 0, and the signal comes without its value and with code 0. So does one from `kill`. *(The first draft had EAGAIN for both.)* So a signal is never lost, and never needs memory under a lock.
-- **Whom the limit counts for** is decided with 5.11. Linux counts for a user. The default is what the record says.
-- **Who may say what about itself:** to another process, codes of 0 and above and −6 are EPERM; below that it's the program's own business. To itself anything goes.
-- **`rt_sigtimedwait` sleeps on nothing,** as `rt_sigsuspend` does. What it waits for counts as "not held back" for the choice of a thread. If another thread has the same signal open, **neither wins as such: the process's first thread gets it,** whether it waits or has it open, and whoever sends it *(record: `rt_sigtimedwait-open`)*. If the first thread is neither of them, the one that was made earlier got it, 300 of 300 times *(asked once, x86-64, Linux 6.12)*. So a waiting thread stands in the same order as all others. It takes a signal of its set even if the thread lets it through, and then no handler runs. A handler of another signal ends it with EINTR, also with `SA_RESTART`. A time of 0 answers EAGAIN, and a bad place for the answer EFAULT, and then the signal is gone all the same. Which of two threads in `rt_sigtimedwait` gets the first signal, nobody has asked.
-- **Whoever leaves `rt_sigtimedwait` passes on,** by its time, by EINTR or by a kill, as a thread does that blocks a signal. Two threads wait for one signal that all hold back. The first is told, and its time runs out at that moment. It takes the signal, or it leaves its wait and tells the second in the same hold. Otherwise the second would sleep on beside a signal that it wants.
+**This is the piece's page.** It replaces the first draft's text. What Linux does is on record unless it says otherwise: `rt_sigqueueinfo`, `rt_sigqueueinfo queue`, `rt_sigtimedwait`, `rt_sigtimedwait sleeps`, `rt_sigtimedwait open`, `fork_signals queued`. *(asked)* means that a small program has asked Linux 6.12 on x86-64, and that there is no record yet. All of those become records before the code that relies on them.
 
-*Tests:* `queues`, and of the list `killrt`, `rtsigqueueinfo`, `rtsigqueueinfoxthread`, `rtsigtimedwaitsiginfo`, `sigqueueusr1`, `sigtimedwaitintr`, `sigwaitmatrix`, `sigwaitthread`, `sigwaitblock`, `tgsigqueue`, `cloneexitsig`. *Planted:* `TheLastValueWins`, `AFullQueueLosesAKill`, `RealTimeSignalsMerge`, `AWaitRunsTheHandlerToo`, `AnybodyMaySayItWasTheKernel`, `ATimeThatEndsTellsNobody`. The model `signals` gets two threads in this wait, and one whose time runs out.
+**There is no new wait and no new waker.** A thread in `rt_sigtimedwait` sleeps on nothing, as one in `rt_sigsuspend` does, and is woken by the same alert. What is new is one set in its own state: which signals it waits for. And what waits gets a type of its own, so that the bit of a signal and what it brings along can't differ.
+
+```rust
+// carrick-guest-linux/src/signal/waiting.rs
+/// What waits in one place: for the process, or for one thread. It takes the place of a `SignalSet` with its `Senders`.
+struct Waiting<S: Sys> { these: SignalSet, each: Array<Kind<S>, S> }
+enum Kind<S: Sys> {
+    /// 1 to 31. It waits once, and the first one stays.
+    Once(Option<Told<S>>),
+    /// 32 to 64. Each waits by itself, in the order in which they came.
+    Each(Row<News, S>),
+}
+enum Told<S: Sys> { By(Sender), More(Piece<News, S>) }
+/// Memory for one that waits. Taken before any lock. If it's counted, its `drop` counts it off.
+struct Room<S: Sys>(Piece<News, S>);
+enum News { By(Sender), Said(SaidInfo) }
+/// The 48 bytes of a `siginfo_t` that arrive.
+struct SaidInfo { .. }
+
+impl<S: Sys> Waiting<S> {
+    /// It's there from now on. What it didn't need comes back.
+    fn comes(&mut self, signal: Signal, told: Comes<S>) -> Gone<S>;
+    /// The first of its number. The bit goes with the last one.
+    fn takes(&mut self, signal: Signal) -> Option<TakenInfo<S>>;
+    /// All of these, however many wait. One step for each number.
+    fn loses(&mut self, these: SignalSet) -> Gone<S>;
+}
+/// What waits no more. It's dropped once no lock is held.
+#[must_use] struct Gone<S: Sys> { .. }
+
+// carrick-mem/src/row.rs
+/// Pieces in a row, each with its own memory. All of these are one step: one more at the end, the first one, the whole row.
+pub struct Row<T, S: Sys> { .. }
+```
+
+`OfOne` gets `waits_for: SignalSet`. It's empty but for the time from a look that has found nothing until the look that ends the call.
+
+**Who owns what**
+
+| State | Owner | Lock |
+|---|---|---|
+| Which signals wait, in which order, and what each brings along | the `Waiting` of the process or of the thread | the signals' lock |
+| What a thread waits for | the thread's own `OfOne` | the same |
+| How many wait with memory of their own | the container's family, until there are users | an atomic number. It goes up with the family's lock held, and down by the `drop` of a `Room` |
+| The limit | the receiver's `about` | its own, below the family's |
+| A `Room` that nobody uses yet | the call that sends | – |
+
+**Who wakes whom**
+
+| Who sleeps | Who wakes it | How |
+|---|---|---|
+| A thread in `rt_sigtimedwait` | whoever sends a signal of its set | the walk that looks for a thread. One that waits for the signal counts as one that takes it, whether it holds it back or not |
+| The same | whoever sends a signal that has a handler, and that it lets through | as in every wait |
+| The same | its time, a kill, a stop | as in every wait |
+| A second thread in `rt_sigtimedwait` | **whoever leaves this call, whatever its answer is** | in the hold in which the first one stops waiting, a walk begins with all that still waits for the process and that the thread doesn't take any more |
+
+The last line is the piece's one rule, and it's wider than the first draft's. That had only the end of the time, EINTR and a kill. **A thread that gets a signal has to pass on too.** Thread 1 waits for signals 10 and 12, and thread 2 for 12. Both signals come, and both times the walk finds thread 1, because it hasn't run yet. It takes 10 and goes. If it says nothing, thread 2 sleeps on beside a 12 that waits. The same happens if one real-time signal comes twice. Linux passes it on: both threads had one, 200 of 200 times each *(asked)*.
+
+**One look, in one hold.** With the signals' lock held, the thread does this in that order:
+
+1. It looks for the lowest signal of its set that waits, first among its own, then among the process's. One that a fault can make comes before the others, as for a handler. If there is one, it takes it, and the call has its answer.
+2. Otherwise it looks as every wait does, at what it lets through. If a handler has to run, the answer is EINTR, whatever `SA_RESTART` says. If the process ends, it's dying.
+3. Otherwise, if its time is over, the answer is EAGAIN. A stop that has begun is EINTR.
+4. Otherwise `waits_for` is its set now, and it sleeps after the hold.
+
+In 1 to 3 `waits_for` is emptied in the same hold, and what is left is passed on. The alert is taken *before* the hold, as in `waits`. So a signal that comes after the look posts a new one, and the sleep doesn't begin. A thread that is told and finds nothing, because another one was faster, sleeps on until the same time. With a time of 0 there is only the look, and nobody sees a `waits_for`. SIGKILL and SIGSTOP are never in the set, whatever the program says *(record)*.
+
+**A kill has no last look.** The thread goes, and `takes_no_more` empties `waits_for` and passes on what it had been told of. That is the hold that does it for a thread's mask already.
+
+**Which thread gets a signal to the process:** the walk goes in the order in which the threads were made, as before. `can_take` says yes to one that waits for the signal, and that is all. So the first thread gets it, whether it waits or lets it through *(record: `rt_sigtimedwait-open`)*. If it does neither, the one that was made earlier gets it. If two wait for the same signal, it's the earlier one too: 40 of 40 times, also if it was the last to fall asleep *(asked)*. The first draft said that nobody had asked this. A signal to a group that such a thread will take counts for a `fork` beside it, as one with a handler does (`sent_to_many`).
+
+**Holding back and waiting are two things.** What a signal does as it's sent depends on what the chosen thread *really* holds back, and not on what it waits for *(asked)*:
+
+| The signal, if no handler is there | The thread waits for it and holds it back | It waits for it and lets it through |
+|---|---|---|
+| ends the process, such as SIGTERM or 40 | The call gets it | **The process ends** |
+| ends it with a core, such as SIGQUIT | The call gets it | The call gets it |
+| stops it, such as SIGTSTP | The call gets it, and nothing stops | The same |
+| is ignored, or does nothing, or would do something to process 1 only with a handler | The call gets it | Nobody hears of it, and the call sleeps on |
+
+sigtimedwait(2) tells a program to block what it waits for, so the right column is about programs with a mistake. But it's cheap to have right: `what_it_does` asks the thread's mask, and `can_take` asks the mask and the set. For a signal to the process, the last line goes by the first thread's mask, also if a later one waits. The walk looks at that one first, so there is nothing to add.
+
+**A stop ends the call, and doesn't pause it.** It answers EINTR as it's told to stand, and stands on its way out. So a signal that comes while the process stands is *not* its answer, though it's what it wanted. It waits, and the next call gets it. The same goes for a SIGCONT that it waits for, and for a time that runs out meanwhile *(asked)*. So 5.5's `EvenByAStop` is decided before the thread stands, not after. Until 5.5 is there, no process stops.
+
+**What it brings along**
+
+- **Standard signals don't queue, real-time ones do** (signal(7)): the lowest first, and those of one number in their order. Three times `kill` with a real-time signal runs its handler three times.
+- **48 bytes arrive, and the rest is 0** *(asked)*. The kernel writes the signal's number itself. If a program sets one of the other 80 bytes, it hears E2BIG for some codes, such as −1000 and 1000, and for others nothing. Which codes those are, a program of the ladder asks from −70 to 200, and the answer becomes a table in `carrick-linux-abi`.
+- **Who may say what:** to its own number, a thread may say anything. To any other, a code of 0 and above or −6 is EPERM. That goes by the *thread's* number: a second thread can't say it to its own process or to the first thread, though it is in the same process *(record, for the process's number; asked, for its own)*. The first draft had "to itself anything goes", and that is only right for a process with one thread.
+- `rt_sigqueueinfo` to the number of a second thread goes to its process, as `kill` does *(asked)*.
+- **A fork's child has none of them.** `execve` keeps them all, in their order and with their values *(asked)*.
+
+**Memory is taken before any lock.** `rt_sigqueueinfo`, `tkill` and `tgkill` take one `Room`. `kill` needs one only for a real-time signal. A group has a number of members that nobody knows before the lock. So `kill` brings one, and if it needs more, this hold ends there, as it does without looks (`Budget`). The next one brings twice as many, up to 64. Nobody is told twice, because the call goes on behind the last one it has told.
+
+- **What comes from nobody's call has its room beforehand.** `clone` may ask for a real-time signal at the child's end, and an exit must never need memory. So the child takes the room as it's made, and gives it back if its end sends something else. `PR_SET_PDEATHSIG` does the same.
+- **One hold drops nothing.** `loses` unhooks a whole number, also if 65,536 of them wait, and gives it back. It's freed once the lock is open. That is for `SIG_IGN`, for a thread's end and for SIGCONT, which may take back a SIGTSTP with a value.
+
+**The limit** is `RLIMIT_SIGPENDING` of the *receiver*, and it counts what waits for all processes of its user *(asked)*. We have one user for each container, so the container's family counts. If it's reached *(all asked, but for −1 and `kill`, which have a record)*:
+
+| | Standard signal | Real-time signal |
+|---|---|---|
+| Code 0, as from `kill` | It comes with all it has | It comes, with code 0 and process 0. If one waits already, it's lost |
+| Any other code above 0 | It comes with all it has | EAGAIN |
+| Below 0, as from `tkill`, `tgkill` and `rt_sigqueueinfo` | It comes with code 0 and process 0 | EAGAIN |
+| A child's end | It comes with all it has | It's lost |
+
+If there is no memory, the answers are the same. So a signal without a handler still ends its process, and `kill` never fails for want of memory.
+
+**What differs on purpose, for `docs/linux.md`:**
+
+- Only what has memory of its own is counted: every real-time signal, and a standard one with a value. On Linux a waiting SIGUSR1 from `kill` counts too. The limit is there to guard the kernel's memory, and such a signal takes none. A program sees it if it sets a very low limit and sends both kinds.
+- A signal from `tkill` always says who has sent it, also at the limit.
+- Linux now and then wakes a second waiting thread with EINTR when the first one has got the signal, and no handler has run. Here that one sleeps on.
+- If the first thread has ended, Linux still goes by its mask for a signal that is ignored: a second thread that holds it back and waits for it didn't get it *(asked once)*. Here it does.
+
+**What can go wrong**
+
+| | The meeting | What must hold, and why | Planted |
+|---|---|---|---|
+| 1 | The signal comes between the look and the sleep | The alert is there, and the sleep doesn't begin. `waits_for` was set in the hold of the look | `ItWaitsBeforeItSaysSo` |
+| 2 | The signal comes as the time runs out (race 13) | The last look and the end of `waits_for` are one hold. It takes the signal, or it's sent to somebody else | `ATimeThatEndsTellsNobody` |
+| 3 | A handler ends the wait of the thread that was told | The same, with EINTR | `AHandlersEndTellsNobody` |
+| 4 | Two signals, or one twice, and the thread that was told of both takes one | What is left is passed on in that hold | `WhoeverGetsOneTellsNobody` |
+| 5 | A kill or an `execve` takes the thread that was told | `takes_no_more` passes on what it waited for too | `AKilledWaiterTellsNobody` |
+| 6 | Another thread is faster, with a look of its own | The one that was told finds nothing, and sleeps on until the same time | `ALateWaiterBeginsAnew` |
+| 7 | The thread waits for a signal that it lets through, with a handler | The call gets it, and no handler runs | `AWaitRunsTheHandlerToo` |
+| 8 | A signal in the set that would do nothing or end the process | The table above | `WaitingIsHoldingBack` |
+| 9 | `waits_for` stays behind after the call | The next signal would wake a thread that doesn't want it, and nobody else would hear. A check stops the kernel if a thread goes back to its program with one | `AWaitStaysBehind` |
+| 10 | The walk has passed a thread that begins to wait now | The signal's bit is there before the walk begins, so the thread's first look finds it | the model |
+| 11 | `SIG_IGN` as many wait, and then a handler again | All that waited for the process are gone in one hold | `ManyAreIgnoredOneByOne` |
+| 12 | Two send at the limit | The number goes up in the family's hold, so there is never one too many | `TwoTakeTheLastPlace` |
+| 13 | A thread takes a signal, and the program sends one at once | There is room again: a `Room` is dropped at this CPU's drain point at the latest, and that comes before the program goes on | `APlaceComesBackLate` |
+| 14 | No memory, or the limit | As above. Nothing is half there | `AFullQueueLosesAKill` |
+| 15 | An embedder ends the container while thousands wait | They go with their process, 512 for each part, and the count is 0 at the end. The audit asks | the audit |
+
+And without any meeting: `TheLastValueWins`, `RealTimeSignalsMerge`, `TheLastOneComesFirst`, `AnybodyMaySayItWasTheKernel`, `AThreadIsItsProcess` (the code goes by the process), `TheSendersLimitCounts`.
+
+**The model comes first.** `signals`, in `tests/model/signals.rs`, compiles `signal/state.rs` and `signal/waiting.rs` by their paths:
+
+- Two threads wait for one signal. It comes as the first one's time runs out. Exactly one has it, or it waits and nobody sleeps.
+- The same with a handler's signal beside it, and with a kill of the first thread.
+- Two signals, and two threads: one waits for both, one for the second.
+- One waits, and one lets the signal through and blocks it at that moment.
+- `SIG_IGN` beside a signal and a thread that waits for it.
+
+In each one, whoever sleeps at the end sleeps beside nothing that it wants. That is one check, and all scenarios have it.
+
+**What nobody has measured:** what `Waiting` adds to a `fork` and to a thread, because each has one. Today `Senders` is half a KiB. A real-time number needs two places for its row, so it may be over a KiB. If layer a makes a fork slower than main's by more than the noise, a thread gets the part for real-time signals with its first one.
+
+**In layers,** each a pull request that is right by itself:
+
+| | Layer | Green with it |
+|---|---|---|
+| a | The questions that are only *asked* yet, as programs with records from both CPUs | the records |
+| b | `Row`, `Waiting`, `Room` and the limit. `kill` and `tkill` with real-time signals, and the two calls that send values | `rt_sigqueueinfo`, `rt_sigqueueinfo queue`, `fork_signals queued`, `killrt`, `rtsigqueueinfo`, `rtsigqueueinfoxthread`, `sigqueueusr1`, `tgsigqueue` |
+| c | The model `signals`, `waits_for` and `rt_sigtimedwait` | `rt_sigtimedwait` in its three parts, `rtsigtimedwaitsiginfo`, `sigtimedwaitintr`, `sigwaitmatrix`, `sigwaitthread`, `sigwaitblock`, `cloneexitsig` |
+
+b and c don't need each other: c can take a signal without a value today. So they aren't a stack, and whichever comes second takes `main` in.
+
+**Considered, and left out.** *A gate for the waiting threads:* then a signal would have two ways to a thread, an alert and a grant, and whoever gives it would have to know which. *Handing the signal to the thread as it's sent:* a thread that is killed on its way would have to give it back, and it would come behind later ones of its number. *A map by number and order, with what we have:* `SIG_IGN` would then go through all that wait, over many holds, and a new handler in between would hear of old ones.
+
+*Leaves out:* signalfd, which takes a signal by the same function (5.9), and timers that queue one (`timer_create`), which no program of the list needs.
 
 ### 5.5 Stop and continue
 
@@ -594,7 +750,7 @@ fn passed(set: &mut Set, now: Ticks) -> u64;
 | **10** | A signal to the process as the thread that would get it blocks it | Somebody is told who hasn't looked yet, or the walk goes on, at the end of each hold | Model: `signals` |
 | **11** | The thread that answers for it ends | It goes to another one, or waits for the process | Model: `signals` |
 | **12** | Two threads are told of one signal, one after the other | One takes it. The other's call goes on, with the same deadline | Model: `signals`. Real: `xthreadsig` |
-| **13** | `rt_sigtimedwait` as its time runs out and the signal comes | Either the signal, or EAGAIN, and then the signal still waits and another thread that wants it is told | Model: `signals`, with two that wait |
+| **13** | `rt_sigtimedwait` as its time runs out and the signal comes | Either the signal, or EAGAIN, and then the signal still waits and another thread that wants it is told. Whoever *gets* one passes on the rest too (5.4) | Model: `signals`, with two that wait |
 | **14** | `execve` or `exit_group` beside a signal to the process | What a dying thread was told goes to the one that stays | Real: S2, N8 |
 | **15** | The last thread that ran ends as the others have stopped | "All stand" comes true once, by whichever is later. Both count under `SignalsL` | Model: `stops` |
 | **16** | SIGCONT between the last thread's stop and the news to the parent | The parent hears of the continue, or of the stop and then of the continue. Never of a stop that is over | Model: `stops`. The news is made under `FamilyL`, and looks again |
@@ -672,7 +828,8 @@ fn passed(set: &mut Set, now: Ticks) -> u64;
 | `tkill` to the first thread after its end answers 0 | 5.3 | `first_thread signals`, with `tgkill` |
 | `SA_NOCLDWAIT` with a handler | 5.3 | `no_zombies` |
 | A fork under a 1 ms timer goes on, and its handler runs first | 5.3, 5.8 | `forks_under_a_timer`, to be written |
-| Neither the thread in `rt_sigtimedwait` nor the one that has the signal open is the first of its process: the earlier one gets it (Linux 6.12) | 5.4 | nobody yet |
+| Neither the thread in `rt_sigtimedwait` nor the one that has the signal open is the first of its process: the earlier one gets it. The same if two wait (Linux 6.12) | 5.4 | its layer a |
+| All that 5.4 marks with *(asked)*: the limit, who may say what, 48 bytes, SIGTERM that a thread waits for and lets through, a stop (Linux 6.12) | 5.4 | its layer a |
 | The order of five ready ones with room for two; one write and four threads at one set | 5.7 | nobody yet |
 | One event of an edge-triggered timerfd that nobody reads; all times that passed for one in the past; 196 signals in 200 ms | 5.8 | nobody yet |
 | What 10,000 descriptors cost in `poll` and in an epoll set | 5.6, 5.7 | only a comparison, no record |
@@ -681,7 +838,7 @@ fn passed(set: &mut Set, now: Ticks) -> u64;
 
 - `semop` after a mere stop. No program of the list uses it.
 - What arm64 says of a floating-point mistake that isn't masked, on a CPU that can tell of one.
-- Which of two threads in `rt_sigtimedwait` gets the first signal, and whether two threads that let a signal through ever share the signals to a process.
+- Whether two threads that let a signal through ever share the signals to a process.
 - Whether a page fault finishes before the thread stops.
 - What makes `TFD_TIMER_CANCEL_ON_SET` fire.
 - A `read` of a timerfd right after it was set to a time in the past: it said EAGAIN once, and had everything 3 ms later.
