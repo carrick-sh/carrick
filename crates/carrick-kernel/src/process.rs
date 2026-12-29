@@ -1,13 +1,13 @@
 //! Processes: who is in one, and how it ends (LEAVE).
 use crate::{
-    Begin, Container, Cx, Finding, Kernel, Launch, NoMoreStarts, ProcessRole, Program, Roles,
-    Spent, ThisCpu, Thread, ThreadId, ThreadRole, Usage,
+    Begin, ClockPage, Container, Cx, Finding, Kernel, Launch, NoMoreStarts, ProcessRole, Program,
+    Roles, Spent, ThisCpu, Thread, ThreadId, ThreadRole, Usage,
     container::Places,
     drain::{drain_here, drain_quietly},
     worked::Account,
 };
 use carrick_arch::{KernelStack, Pages};
-use carrick_mem::{Held, Map, NoMemory, Note, Pooled, Ref, Space, StillHas, Sys, Tally, Vacant};
+use carrick_mem::{Held, Map, Note, Pooled, Ref, Space, StillHas, Sys, TakeError, Tally, Vacant};
 use carrick_sync::{
     At, ContainerL, Current, Drain, Ended, Gate, Killed, Level, Locked, MembersL, ObjectL, Spin,
     State, Top, Until,
@@ -47,6 +47,8 @@ pub struct Process<S: Sys> {
     space: Locked<CurrentSpace<S>, ObjectL, S>,
     role: Ref<dyn ProcessRole<S>>,
     container: Ref<Container<S>>,
+    /// Which page shows its program the time, if it has one.
+    pub(crate) clock: Option<Ref<ClockPage<S>>>,
     /// How long its threads have worked.
     pub(crate) account: Account,
 }
@@ -99,6 +101,13 @@ impl<S: Sys> Process<S> {
         load: Option<Result<(), StartError>>,
         most_before: Pages,
     ) -> Process<S> {
+        let mut clock = role.clock_page();
+        if wrong!(ACopyHasNoPage) && load.is_some() {
+            clock = None
+        }
+        if clock.is_some() {
+            container.owed().is_wanted()
+        }
         Process {
             id,
             members: Gate::new(Members {
@@ -116,6 +125,7 @@ impl<S: Sys> Process<S> {
             }),
             role,
             container,
+            clock,
             account: Account::new(),
         }
     }
@@ -570,7 +580,7 @@ impl<S: Sys> Kernel<S> {
         process: Process<S>,
         role: Ref<dyn ThreadRole<S>>,
         begin: Begin<S>,
-    ) -> Result<(Ref<Thread<S>>, Places<S>), NoMemory> {
+    ) -> Result<(Ref<Thread<S>>, Places<S>), TakeError> {
         let id = process.id().first_thread();
         let program = Program {
             process: Ref::new(at, self.processes, process)?,

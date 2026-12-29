@@ -1,6 +1,6 @@
 //! The thread's word: the only record of whether it sleeps, and of how its wait ends.
 use crate::{
-    At, AtomU64, Drain, Errand, Level, MaySleep, Platform, Slot, Spin, State, check,
+    At, AtomU64, Drain, Errand, Level, MaySleep, Owed, Platform, Slot, Spin, State, Ticks, check,
     drain::{Sleeps, nothing_is_left, nothing_woken, queue_woken},
     list::Place,
     order, wrong,
@@ -204,6 +204,10 @@ unsafe impl<P: Platform> Send for Word<P> {}
 unsafe impl<P: Platform> Sync for Word<P> {}
 
 impl<P: Platform> Word<P> {
+    /// How far the seat lies behind the beginning, for a [`ThreadMap`](carrick_wire::ThreadMap).
+    ///
+    /// Bare: a count of bytes.
+    pub const SEAT: usize = core::mem::offset_of!(Self, seat);
     pub fn new(seat: P::Seat) -> Self {
         Word {
             errand: Errand {
@@ -553,6 +557,8 @@ impl<P: Platform> Word<P> {
 /// Proof that this thread is the one running. It can't leave the thread.
 pub struct Current<'a, P: Platform> {
     word: &'a Word<P>,
+    /// Where it notes that a moment has come. `None` for a thread without a program.
+    owed: Option<&'a Owed<P>>,
     here: PhantomData<*mut ()>,
 }
 impl<'a, P: Platform> Current<'a, P> {
@@ -561,10 +567,23 @@ impl<'a, P: Platform> Current<'a, P> {
     pub unsafe fn new(word: &'a Word<P>) -> Self {
         Current {
             word,
+            owed: None,
             here: PhantomData,
+        }
+    }
+    /// The same thread. If a wait of it ends because its time is over, it says so there first.
+    pub fn owing(self, owed: &'a Owed<P>) -> Self {
+        Current {
+            owed: Some(owed),
+            ..self
         }
     }
     pub fn word(&self) -> &'a Word<P> {
         self.word
+    }
+    pub(crate) fn has_come(&self, moment: Ticks) {
+        if let Some(owed) = self.owed {
+            owed.has_come(moment)
+        }
     }
 }

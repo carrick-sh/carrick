@@ -109,6 +109,19 @@ impl Sees for Heard {
     }
 }
 
+/// Whoever asks may have a lock, such as the machine's own. So nobody hears anything before that is free.
+#[test]
+fn asking_tells_nobody() {
+    let vm = Halts::new();
+    let heard = Arc::new(Heard::default());
+    let to: Arc<dyn Sees> = heard.clone();
+    let count = || heard.0.lock().unwrap().len();
+    // No thread runs either of them.
+    let ended = vm.ask([0, 1].map(CpuId), &to);
+    assert_eq!(count(), 0, "somebody has heard of it already");
+    drop(ended);
+    assert_eq!(count(), 2);
+}
 /// CPU 0 has halted, and waits for CPU 1 before its thread ends. It still listens, so it can be asked, and it never runs again. Then the machine
 /// goes, and takes the question with it.
 #[test]
@@ -140,7 +153,7 @@ fn a_question_at_the_end_has_an_end() {
         }
         has_halted.recv_timeout(NEVER).unwrap();
         let to: Arc<dyn Sees> = heard.clone();
-        vm.ask([CpuId(0)], &to);
+        drop(vm.ask([CpuId(0)], &to));
         let early = heard.0.lock().unwrap().len();
         let_go.send(()).unwrap();
         assert_eq!(early, 0, "CPU 0 still listens, so nobody can say yet");
@@ -158,7 +171,7 @@ fn a_round_has_one_time_and_an_answer_its_own() {
     let (vm, heard) = (Halts::new(), Arc::new(Heard::default()));
     vm.kicks[0].listen(()).unwrap();
     let to: Arc<dyn Sees> = heard.clone();
-    vm.ask([0, 1].map(CpuId), &to);
+    drop(vm.ask([0, 1].map(CpuId), &to));
     vm.answer(CpuId(0), || Ok(Seen::Idle));
     vm.kicks[0].stop_listening();
     let all = heard.0.lock().unwrap();

@@ -297,7 +297,7 @@ fn jobs(workflow: &str) -> Vec<(&str, Vec<&str>)> {
 /// What the night's job for the long cases has to say, beside these cases and their parts.
 const LONG_CASES: [&str; 6] = [
     "fail-fast: false",
-    "RUSTFLAGS: --cfg carrick_planted",
+    "RUSTFLAGS: --cfg carrick_planted -C force-unwind-tables=yes",
     "CARGO_TARGET_DIR: target/planted",
     "CARRICK_CASE: ${{ matrix.case }}",
     "CARRICK_ALONE: ${{ matrix.part }}",

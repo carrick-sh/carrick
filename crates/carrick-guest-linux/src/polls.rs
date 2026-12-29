@@ -134,7 +134,7 @@ impl HowLong {
     /// What is left of it now.
     fn is_left<S: Sys>(self, cx: &Cx<'_, S>) -> Duration {
         match self {
-            HowLong::Until(then) => cx.kernel().left_until(then).unwrap_or_default(),
+            HowLong::Until(then) => cx.left_until(then).unwrap_or_default(),
             HowLong::NotAtAll | HowLong::Forever => Duration::ZERO,
         }
     }
@@ -272,8 +272,7 @@ fn sleeps<S: Sys>(
             return Ok(PollEvents::NONE);
         };
         if watch(&file, &cx.me, counts)?.is_some() {
-            let added = files.push(&mut cx.at, (file, counts));
-            added.or(Err(Errno::ENOMEM))?
+            files.push(&mut cx.at, (file, counts))?
         }
         Ok(PollEvents::NONE)
     })?;
@@ -288,8 +287,7 @@ fn sleeps<S: Sys>(
             return Ok(Slept::UntilTheTimeWasOver);
         }
         if let Some(watch) = watch(file, &cx.me, *counts)? {
-            let added = watches.push(&mut cx.at, watch);
-            added.or(Err(Errno::ENOMEM))?
+            watches.push(&mut cx.at, watch)?
         }
         nth = nth.saturating_add(1);
         if nth.is_multiple_of(A_FEW) {

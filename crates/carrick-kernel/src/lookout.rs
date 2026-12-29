@@ -12,10 +12,10 @@
 //! **What it shows changes after the list's lock has opened,** or everybody would be woken inside the kernel's lock. Two CPUs may come in the wrong
 //! order then, so each change has a number, and an older one is dropped.
 use carrick_arch::{PAGE, Pages};
-use carrick_mem::{Held, Map, NoMemory, Pool, Pooled, Ref, Sys, Tally, Vacant};
+use carrick_mem::{Held, Map, Pool, Pooled, Ref, Sys, TakeError, Tally, Vacant};
 use carrick_sync::{
-    At, Current, Drain, Ended, Errand, Gate, Keep, Law, Level, Locked, MayWaitForever, Mutex,
-    NextPart, ObjectL, Observer, SizeL, State, Until, WatchL,
+    At, Current, Drain, Ended, Errand, Gate, Keep, Killed, Law, Level, Locked, MayWaitForever,
+    Mutex, NextPart, ObjectL, Observer, SizeL, State, Until, WatchL,
 };
 use carrick_wire::{must, wrong};
 use core::{
@@ -370,10 +370,15 @@ impl<K: Kind<S>, S: Sys> Pooled for Lookout<K, S> {
 pub enum NotAdded {
     IsThere,
     NoMemory,
+    /// Somebody has killed the thread while it waited for memory.
+    Killed(Killed),
 }
-impl From<NoMemory> for NotAdded {
-    fn from(_: NoMemory) -> Self {
-        NotAdded::NoMemory
+impl From<TakeError> for NotAdded {
+    fn from(why: TakeError) -> Self {
+        match why {
+            TakeError::NoMemory => NotAdded::NoMemory,
+            TakeError::Killed(why) => NotAdded::Killed(why),
+        }
     }
 }
 /// No entry has this key.
@@ -404,7 +409,7 @@ impl<K: Kind<S>, S: Sys> Lookout<K, S> {
         at: &mut At<'_, H>,
         from: &'static Lookouts<K, S>,
         by: Ref<Tally<S>>,
-    ) -> Result<Ref<Self>, NoMemory> {
+    ) -> Result<Ref<Self>, TakeError> {
         let list = List {
             all: Map::new(),
             line: Map::new(),

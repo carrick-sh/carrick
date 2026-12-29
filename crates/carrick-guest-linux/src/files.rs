@@ -5,7 +5,7 @@ use crate::{
     Arg, CpuOf, Dup3Fds, LinuxRegs, PieceList, ReadOrWriteBuffer,
     args::list_of_pieces,
     arguments,
-    descriptors::{Copying, FileFlags, Files, Numbers, OpenFile, What},
+    descriptors::{Copying, FileFlags, Files, NoChange, Numbers, OpenFile, What},
     linux::{Early, LinuxThread},
     pieces_of, pipe, read,
     signal::{self, Cut, waits},
@@ -18,7 +18,7 @@ use carrick_linux_abi::{
     Dup3Flags, Errno, Fd, FdRange, Feature, FileAdvice, FileCommand, Limit, Offset, OpenFlag,
     OpenFlags, Umask,
 };
-use carrick_mem::{NoMemory, Pool, Ref, Sys, Transfer, UserRange};
+use carrick_mem::{Pool, Ref, Sys, TakeError, Transfer, UserRange};
 use carrick_sync::{At, Law, Level, Locked, ObjectL, Top};
 use carrick_wire::wrong;
 use core::{iter, mem::replace};
@@ -41,7 +41,7 @@ impl<S: Sys> OfProcess<S> {
         at: &mut At<'_, Top>,
         pool: &'static Pool<OpenFile<S>>,
         [input, out, err]: &[Option<Ref<Stream<S>>>; 3],
-    ) -> Result<Self, NoMemory> {
+    ) -> Result<Self, TakeError> {
         let open = Files::new();
         let output = |to: &Option<_>| to.clone().map_or(What::Null(None), What::Output);
         let input = input.clone().filter(|_| !wrong!(NobodyHandsTheInputOver));
@@ -56,7 +56,8 @@ impl<S: Sys> OfProcess<S> {
         };
         for (what, access) in three {
             let file = Ref::new(at, pool, OpenFile::new(what, access))?;
-            open.open(at, file, any, STAYS).or(Err(NoMemory))?;
+            open.open(at, file, any, STAYS)
+                .map_err(NoChange::at_the_start)?;
         }
         let mask = Locked::new(Mask(Umask::USUAL));
         Ok(OfProcess { open, mask })
@@ -89,14 +90,18 @@ impl<S: Sys> OfProcess<S> {
         &self,
         at: &mut At<'_, Top>,
         pool: &'static Pool<OpenFile<S>>,
-    ) -> Result<(), NoMemory> {
+    ) -> Result<(), TakeError> {
         let input = Ref::new(at, pool, OpenFile::new(What::Null(None), Access::Read))?;
         let any = Numbers {
             from: Fd::STDIN,
             below: Limit::INFINITY,
         };
-        self.open.close(at, Fd::STDIN).or(Err(NoMemory))?;
-        self.open.open(at, input, any, STAYS).or(Err(NoMemory))?;
+        self.open
+            .close(at, Fd::STDIN)
+            .or(Err(TakeError::NoMemory))?;
+        self.open
+            .open(at, input, any, STAYS)
+            .map_err(NoChange::at_the_start)?;
         Ok(())
     }
 }

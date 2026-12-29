@@ -38,6 +38,17 @@ crate::mistakes! {
         "carrick-ladder memory_may_run_out_anywhere" says "runs of all programs never got to their place",
         "carrick-ladder every_wait_may_take_a_while" says "runs of all programs never got to their place"];
 
+    /// A refusal by an old entry is no errand, and what it came to stays on the list. The next errand has the same name and may have no such
+    /// place, so a run that is sent there misses it.
+    ARefusalsPlacesStay => ["carrick-ladder threads::an_old_entry_moves_no_name" says "the names of its places with waits"];
+    /// The same, but the table of kinds goes on naming it. A test picks its places from there.
+    AKindKeepsWhatIsTakenBack => ["carrick-ladder threads::an_old_entry_moves_no_name" says "the kinds of its places with waits",
+        "carrick-wire a_refusal_gives_its_name_back" says "how many there are of each kind"];
+    /// The same, but only for the place that stands for any of its kind.
+    AnyMayBeTakenBack => ["carrick-wire a_refusal_gives_its_name_back" says "a kind names a place that nobody has"];
+    /// The errand before a refusal goes on, and counts its places from there on as the refusal did.
+    ARefusalResetsTheSteps => ["carrick-wire a_refusal_gives_its_name_back" says "whose places have which names"];
+
     /// A thread ends its process for want of memory in the middle of a call. The call has no answer, and that is noted as another end.
     OneEndIsNotedTwice => ["carrick-ladder a_clone_may_end_its_caller" says "nobody has said that this may come of it"];
     /// A test wants no time slice to end, and they do. Then a program with one CPU runs another way each time, and a kill may miss its
@@ -47,6 +58,30 @@ crate::mistakes! {
     OftenIsLate => ["carrick-ladder every_wait_may_take_a_while" says "nobody has queued for what was there"];
     /// A kernel says more than there is room for, and its record says that all of it is there.
     WhatIsLeftOutCounts => ["carrick-machine last_words_are_cut" says "how many bytes are there"];
+
+    // The way along the list of threads. `carrick-mem` has the model of it, with the kernel's side.
+    /// The count is taken only at the end. So a list that has changed on the way seems to have stood still.
+    OnlyTheLastCountCounts => [
+        "carrick-mem live::model::the_first_leaves_and_its_place_is_taken" says "it never was like that",
+        "carrick-inspect threads::tests::another_thread_gets_the_place" says "was there all the time"];
+    /// The count is odd at both looks, and the list is called whole in the middle of a change.
+    HalfAChangeIsNone => ["carrick-inspect threads::tests::a_change_that_is_under_way" says "somebody is in the middle of it"];
+    /// Whoever is met after the list has changed counts as a thread, whatever is in that place by then.
+    WhoeverIsMetIsAThread => [
+        "carrick-mem live::model::the_place_is_empty_now" says "it never was a thread",
+        "carrick-inspect threads::tests::what_never_was_a_thread_is_shown_apart" says "it never was a thread"];
+    /// The number may be newer than the look at the count that comes after it. So somebody else's word is a thread's number.
+    ANumberIsReadAfterItsCount => ["carrick-mem live::model::the_place_is_empty_now" says "it never was a thread"];
+    /// The links may be older than the first look at the count.
+    TheWayBeginsBeforeTheCount => ["carrick-mem live::model::the_first_leaves_and_its_place_is_taken"
+        says "it never was like that"];
+    /// The last look at the count may be older than the links.
+    TheWayEndsAfterTheCount => ["carrick-mem live::model::the_first_leaves_and_its_place_is_taken"
+        says "it never was like that"];
+    /// A place that was given back leads nowhere, and that is said of the list. It has only changed.
+    ABrokenWayIsTheAnswer => [
+        "carrick-mem live::model::the_place_leads_nowhere" says "it didn't stand still",
+        "carrick-inspect threads::tests::a_change_wins_over_whatever_was_met" says "it has only changed"];
 
     // The ring. What its users can do wrong is on their own lists: `carrick`'s and `carrick-kernel`'s.
     /// The sender reads the head before it publishes the tail.

@@ -88,7 +88,7 @@ Not in it: N6 (memory after N and 2N rounds), because the runner checks that aro
 | **5.1** | A handler that runs | **yes, but for step d:** who sent the signal, and `ask` | – |
 | **5.2** | A handler for a fault | no | – |
 | **5.F** | The signatures that several pieces share | yes, but for `Shown` | – |
-| **5.3** | Signals and threads | **all but five programs** of the list, which wait for 5.10 and 5.4. The law has a test of 2,000 orders, and no loom model | 5.F, 5.2 |
+| **5.3** | Signals and threads | **all but the programs** of the list that wait for 5.10 and 5.4. The law has a test of 2,000 orders, and no loom model | 5.F, 5.2 |
 | **5.4** | Values, queues, and waiting for a signal | no | 5.3 |
 | **5.5** | Stop and continue | no. A signal that stops counts as unwritten | 5.3, 5.10's `stat` |
 | **5.6** | Waiting for many: `poll`, `select`, `eventfd` | `poll` and `ppoll` | 5.F, the lock's split |
@@ -335,7 +335,7 @@ struct OfOne<P>   { /* as it is, and: */ waits_for: SignalSet, values: Values } 
 | | Layer | Red first |
 |---|---|---|
 | **a** | **Built.** The law is looked at after each hold of `walks_that_take_turns_miss_nobody`, in 2,000 random orders that come out the same each time: a thread that blocks the signal or has begun to leave as the walk stands before it, a second signal during the walk, and `execve` in the middle. `each_order_of_leaving_misses_nobody` tries on purpose who goes first of three that leave | Planted, because the code was right already: `NobodyAnswersAfterABlock`, `TheDeadStillAnswer`, `TheLastToLeaveGoes`. The third of the plan, a thread that lets the signal through behind the walk and isn't told, was there as `UnblockDoesntLook` |
-| **b** | **As far as it can be.** `schedaffinitysibling`, `schedaffinitythreads`, `no_zombies`, `mtforkcorrupt` and eleven other cases of slice 5 are right and stay so. `xthreadsig`, `procsignalmask`, `procsignalmulti` and `sigsuspendxthread` lack only `/proc/<pid>/task/<tid>/stat` (5.10), and `mtsigrelease` lacks `rt_sigtimedwait` too (5.4). Whoever builds these takes the programs along | each |
+| **b** | **As far as it can be.** `schedaffinitysibling`, `schedaffinitythreads`, `no_zombies`, `mtforkcorrupt` and every other case that needs nothing of a later piece are right and stay so. `mtforkcorrupt` has so many places that hardly any was tried without memory (#5515). `xthreadsig`, `procsignalmask`, `procsignalmulti` and `sigsuspendxthread` lack only `/proc/<pid>/task/<tid>/stat` (5.10), and `mtsigrelease` lacks `rt_sigtimedwait` too (5.4). Whoever builds these takes the programs along | each |
 
 - **`tkill` to the first thread after it has ended** answers 0 and does nothing *(asked once)*.
 - **A signal that ends or stops the process** counts for all threads, whoever takes it. But if every thread holds it back, it waits, as any other.
@@ -718,7 +718,7 @@ fn passed(set: &mut Set, now: Ticks) -> u64;
 
 **1. One way to wait for more than one thing?** Answered by the trial (5.F). *Still open:* what the extra holds cost `pthread_cond_timedwait`, measured when the wall clock's gate is built.
 
-**2. How long is the walk that finds a thread for a signal?** Count the looks and the holds with 1,000 threads of which only the last takes it, and time one `kill`. *If it's too long,* each signal remembers who took it last, and that one is asked right after the first thread. **Measured** on KVM with two CPUs, 2,000 times each, on 2026-12-29: 16 holds, and one `kill` takes 64 to 68 µs. With 2 or 100 threads it takes 17 to 23 µs. In Docker it is 3 to 5 µs, however many threads there are. So a walk past 1,000 threads costs about 48 µs, in holds of about 3 µs each, and no program that we time has so many threads that hold a signal back. *Still open:* whether that is worth the memory of who took it last. It would also change who gets a signal that several could take, and real Linux has to be asked about that first.
+**2. How long is the walk that finds a thread for a signal?** Count the looks and the holds with 1,000 threads of which only the last takes it, and time one `kill`. *If it's too long,* each signal remembers who took it last, and that one is asked right after the first thread. **Measured** on KVM with two CPUs, 2,000 times each, on 2026-12-29: 16 holds, and one `kill` takes 64 to 68 µs. With 2 or 100 threads it takes 17 to 23 µs. In Docker it is 3 to 5 µs, however many threads there are. So a walk past 1,000 threads costs about 48 µs. Nobody has timed a hold: 48 µs for 16 of them would be 3 µs each. **It stays so until a program needs it.** To remember who took a signal last would change who gets one that several could take, and that must not change for speed.
 
 **3. Many times at once.** A clock's queue is a list, and a new time looks for its place from the back. 10,000 timers that are set again and again walk in one hold of the lock. *My choice:* build 5.8 on the list, with a test that counts the looks for 1,000 and for 10,000 `timerfd`. If a hold is over its 6,000 steps, the tree of #5168 comes back, with this test as its reason. Its places may not all lie on stacks: a `Node` has one too.
 
@@ -728,7 +728,7 @@ fn passed(set: &mut Set, now: Ticks) -> u64;
 
 **6. The kernel's lock after the split.** What stays under it is the signals, the family, the queues of the CPUs, the clocks, and `WatchL`. The stress is the first program that uses all of them at once. Measure the share of the time that CPUs wait for it, at the end of 5.3 and at the end of the slice, on KVM and a Mac. `DESIGN.md`'s 10% decides again.
 
-**7. The vDSO.** *My choice:* none, as in slice 4. Count `clock_gettime` in Go's benchmark and in the stress, and use slice 4's rule.
+**7. The vDSO.** *My choice:* none, as in slice 4. Count `clock_gettime` in Go's benchmark and in the stress, and use slice 4's rule. If Linux gets one, its page is one of the core's (`Kinds::clock_pages`, #5402), and it brings its own copy of `clock::a_moment_in_one_container_is_none_in_another`: that test looks only at the toy's page.
 
 **What changes in other documents.** Each goes in with the piece that makes it true, not with this plan:
 

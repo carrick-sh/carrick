@@ -68,9 +68,9 @@ fn whoever_goes_by_the_limit_on_open_files_takes_no_lock_for_it() {
     let open = [OPENAT, with_a_third(FROM_HERE, 0), FAR];
     // What each round does, which new number it closes then, and how often it takes the kernel's lock.
     let each = [
-        // The new file is three pieces of the kernel's heap. Each comes in one hold and goes in one. The ends of `open` and of `close` each
-        // say in one that all is back that was on its way.
-        ("open", open, is(NEW), Some(NEW), 8),
+        // The new file is three pieces of the kernel's heap. They come from the CPU's pocket and go back there, so they take none. The ends of
+        // `open` and of `close` each say in one that all is back that was on its way.
+        ("open", open, is(NEW), Some(NEW), 2),
         ("dup", [DUP, 0, 0], is(NEW), Some(NEW), 0),
         ("dup3", [DUP3, 0, 7], is(7), Some(7), 0),
         ("F_DUPFD", [FCNTL, 0, 0], is(NEW), Some(NEW), 0),

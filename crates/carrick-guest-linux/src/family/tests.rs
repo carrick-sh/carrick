@@ -365,6 +365,7 @@ fn no_memory_for_a_child() {
                             Err(NoChild::NoMemory) => failed += 1,
                             Err(NoChild::NoNumber) => panic!("there are numbers"),
                             Err(NoChild::Signal) => panic!("nobody has sent one"),
+                            Err(NoChild::Killed(_)) => panic!("nobody kills it"),
                         }
                         let numbers = taken(at, first);
                         assert_eq!(numbers, [], "a child that never was has a number");

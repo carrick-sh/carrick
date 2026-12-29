@@ -27,7 +27,8 @@ use crate::{
 };
 use carrick_arch::{PAGE, Pages};
 use carrick_mem::{
-    AccessError, Array, Counted, Held, NoMemory, Pool, Pooled, Ref, Sys, Tally, Transfer, UserRange,
+    AccessError, Array, Counted, Held, Pool, Pooled, Ref, Sys, TakeError, Tally, Transfer,
+    UserRange,
 };
 use carrick_sync::{
     At, Current, Drain, Ended, Gate, Level, MayWaitForever, Mutex, ObjectL, PositionL, SizeL,
@@ -50,7 +51,7 @@ impl<S: Sys> Pipes<S> {
         at: &mut At<'_, Top>,
         room: Pages,
         by: &Ref<Tally<S>>,
-    ) -> Result<(Reader<S>, Writer<S>), NoMemory> {
+    ) -> Result<(Reader<S>, Writer<S>), TakeError> {
         let pipe = Pipe {
             turn: Mutex::new(Ring::new(at, room, Held::nothing(by.clone()))?),
             readers: Side::new(There::Nothing),
@@ -90,10 +91,13 @@ impl From<AccessError> for End {
         End::Ended(why.into())
     }
 }
-impl From<NoMemory> for End {
+impl From<TakeError> for End {
     /// For a page of the pipe, and not for one of the program.
-    fn from(_: NoMemory) -> Self {
-        End::NoPage
+    fn from(why: TakeError) -> Self {
+        match why {
+            TakeError::NoMemory => End::NoPage,
+            TakeError::Killed(why) => Ended::Killed(why).into(),
+        }
     }
 }
 /// How far a call came, and why no further. Its caller needs both: some bytes may be there, and nobody reads them.
@@ -117,9 +121,12 @@ impl From<Ended> for NoRoom {
         NoRoom::Ended(why)
     }
 }
-impl From<NoMemory> for NoRoom {
-    fn from(_: NoMemory) -> Self {
-        NoRoom::NoMemory
+impl From<TakeError> for NoRoom {
+    fn from(why: TakeError) -> Self {
+        match why {
+            TakeError::NoMemory => NoRoom::NoMemory,
+            TakeError::Killed(why) => Ended::Killed(why).into(),
+        }
     }
 }
 
@@ -466,7 +473,7 @@ struct Ring<S: Sys> {
     first_room: Pages,
 }
 impl<S: Sys> Ring<S> {
-    fn new(at: &mut At<'_, Top>, room: Pages, held: Held<S>) -> Result<Ring<S>, NoMemory> {
+    fn new(at: &mut At<'_, Top>, room: Pages, held: Held<S>) -> Result<Ring<S>, TakeError> {
         let mut slots = Array::new();
         slots.reserve(at, room.0)?;
         for _ in 0..room.0 {

@@ -28,7 +28,7 @@ impl Heard {
 fn ask(vm: &Kvm) -> Result<Seen, Missed> {
     let heard = Arc::new(Heard::default());
     let to: Arc<dyn Sees> = heard.clone();
-    vm.ask([CpuId(0)], &to);
+    drop(vm.ask([CpuId(0)], &to));
     heard.all(1).remove(0)
 }
 
@@ -113,14 +113,14 @@ fn a_look_and_a_kick_may_come_together() {
     let meanwhile = move || {
         let vm = vm.upgrade().expect("it runs");
         vm.kick(CpuId(0));
-        vm.ask([CpuId(0)], &to);
-        vm.ask([CpuId(0)], &to);
+        drop(vm.ask([CpuId(0)], &to));
+        drop(vm.ask([CpuId(0)], &to));
     };
     assert!(m.rings.2.set(Box::new(meanwhile)).is_ok());
     let (mut cpu, all) = m.bind(at!(ring));
     let stop = cpu.run(&all);
     assert!(matches!(stop, Stop::Kicked), "{stop:?}");
-    m.kvm.lookout().close();
+    drop(m.kvm.lookout().close());
     let all = heard.all(2);
     assert!(
         matches!(&all[..], [Err(Missed::Late), Ok(Seen::InTheKernel(_))]),

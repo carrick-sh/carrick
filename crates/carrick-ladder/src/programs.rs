@@ -76,6 +76,8 @@ pub enum ProgramKind {
     Std(Archive),
     /// Flat position-independent machine code for the toy personality (`<= 256` bytes).
     Toy,
+    /// The same, for the toy whose programs have a page with the time.
+    ToyWithAClock,
     /// The same, but for Linux and not a program by itself: it goes in front of one.
     Front,
 }
@@ -170,6 +172,30 @@ pub const TOY: &[Spec] = &[
     Spec {
         name: "toy_hoards",
         kind: ProgramKind::Toy,
+    },
+    Spec {
+        name: "toy_jams",
+        kind: ProgramKind::Toy,
+    },
+    Spec {
+        name: "clock_sleeps",
+        kind: ProgramKind::ToyWithAClock,
+    },
+    Spec {
+        name: "clock_waits",
+        kind: ProgramKind::ToyWithAClock,
+    },
+    Spec {
+        name: "clock_reads",
+        kind: ProgramKind::ToyWithAClock,
+    },
+    Spec {
+        name: "clock_asks",
+        kind: ProgramKind::ToyWithAClock,
+    },
+    Spec {
+        name: "clock_counts",
+        kind: ProgramKind::ToyWithAClock,
     },
 ];
 
@@ -1363,7 +1389,7 @@ fn shared_files() -> io::Result<Vec<PathBuf>> {
 }
 pub fn source_path(spec: &Spec) -> PathBuf {
     match spec.kind {
-        ProgramKind::Linux | ProgramKind::Toy | ProgramKind::Front => {
+        ProgramKind::Linux | ProgramKind::Toy | ProgramKind::ToyWithAClock | ProgramKind::Front => {
             programs_dir().join(format!("{}.rs", spec.name))
         }
         ProgramKind::Std(_) => std_dir().join(format!("src/bin/{}.rs", spec.name)),
@@ -1379,7 +1405,9 @@ pub fn committed_path(spec: &Spec, arch: TargetArch) -> PathBuf {
     let file = match spec.kind {
         ProgramKind::Linux => format!("{}.{}", spec.name, arch.name()),
         ProgramKind::Std(Archive(archive)) => format!("{archive}.{}.tar.xz", arch.name()),
-        ProgramKind::Toy | ProgramKind::Front => format!("{}.{}.bin", spec.name, arch.name()),
+        ProgramKind::Toy | ProgramKind::ToyWithAClock | ProgramKind::Front => {
+            format!("{}.{}.bin", spec.name, arch.name())
+        }
     };
     programs_dir().join(file)
 }
@@ -1387,7 +1415,9 @@ pub fn committed_path(spec: &Spec, arch: TargetArch) -> PathBuf {
 pub fn committed_bytes(spec: &Spec, arch: TargetArch) -> io::Result<Vec<u8>> {
     let path = committed_path(spec, arch);
     match spec.kind {
-        ProgramKind::Linux | ProgramKind::Toy | ProgramKind::Front => fs::read(path),
+        ProgramKind::Linux | ProgramKind::Toy | ProgramKind::ToyWithAClock | ProgramKind::Front => {
+            fs::read(path)
+        }
         ProgramKind::Std(_) => {
             let mut tar = Command::new("tar");
             tar.args(["--extract", "--to-stdout", "--file"]);
@@ -1449,7 +1479,7 @@ pub fn build(spec: &Spec, arch: TargetArch, work_dir: &Path) -> Result<Vec<u8>, 
                 target.join(arch.musl()).join("release").join(spec.name),
             )?)
         }
-        ProgramKind::Toy | ProgramKind::Front => {
+        ProgramKind::Toy | ProgramKind::ToyWithAClock | ProgramKind::Front => {
             let file_name = format!("{}.rs", spec.name);
             fs::copy(source_path(spec), work_dir.join(&file_name))?;
             let at_4m = compile(spec, arch, work_dir, &file_name, "0x400000", true)?;
