@@ -375,11 +375,12 @@ impl Inside {
     pub fn ask_cpus(&self, to: &Arc<dyn Sees>) -> Result<(), NotAsked> {
         let cpus = (0..self.0.record.cpus).map(CpuId);
         let asked = self.0.with_vm(|vm| backend::ask(vm, cpus, to));
-        asked.unwrap_or(Err(NotAsked::NoMachine))
+        // Only here does `to` hear of those that won't answer. The end of the machine needs the lock that `with_vm` had.
+        asked.unwrap_or(Err(NotAsked::NoMachine)).map(drop)
     }
     /// Nobody asks any more. A CPU that hasn't answered yet was too late, and `to` hears that.
     pub fn ask_no_more(&self) {
-        self.0.with_vm(backend::asks_no_more);
+        drop(self.0.with_vm(backend::asks_no_more));
     }
 }
 impl Wire {
@@ -526,8 +527,10 @@ impl Wire {
     fn disconnect(&self) -> Vec<Crash> {
         let gone = Hypervisor::Gone(self.says());
         let mut vm = self.vm.write().unwrap_or_else(PoisonError::into_inner);
-        *vm = gone;
+        let last = std::mem::replace(&mut *vm, gone);
         drop(vm);
+        // It may still have a question to end, and nobody else waits for whoever asked that.
+        drop(last);
         crashes(&self.ram, &self.record)
     }
 }

@@ -91,6 +91,11 @@ impl<T: Copy + Send + 'static> Kick<T> {
     /// [`send`](Kick::send). `false` if nobody listens.
     pub fn only_interrupt(&self, interrupt: impl FnOnce(T)) -> bool {
         let entry = self.entry();
+        if wrong!(ALookLetsGoFirst) {
+            let target = *entry;
+            drop(entry);
+            return target.map(interrupt).is_some();
+        }
         entry.map(interrupt).is_some()
     }
     /// Takes the pending kick flag, if set.

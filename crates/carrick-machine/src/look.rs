@@ -20,12 +20,6 @@ use std::{
 /// An address as the kernel sees it.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct KernelVa(pub u64);
-impl KernelVa {
-    /// All of our kernels are in the upper half, on both kinds of CPU.
-    pub fn is_kernels(self) -> bool {
-        self.0 >> 63 == 1
-    }
-}
 impl fmt::Debug for KernelVa {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "KernelVa({:#x})", self.0)
@@ -102,7 +96,7 @@ pub enum Seen {
     /// It had nothing to do, and waited for an interrupt. KVM knows that. A backend that can't tell says [`InTheKernel`](Seen::InTheKernel), and
     /// whoever reads the registers sees it: on a Mac such a CPU stands right behind the kernel's `wfi`.
     Idle,
-    /// In a program. Nobody looks where.
+    /// In a program. Nobody looks where. The CPU's level says so, and never an address: a program can jump to any.
     InAProgram,
     InTheKernel(Box<Registers>),
 }
@@ -127,8 +121,11 @@ pub struct CpuLook {
     pub answered: Option<Ticks>,
     pub saw: Result<Seen, Missed>,
 }
-/// Whoever wants to know. It is mostly called on the CPU's own thread, while that CPU stands still, so it has to be quick. And it must not ask
-/// anything itself.
+/// Whoever wants to know. It has to be quick, and must not ask anything itself. Somebody waits for it each time:
+///
+/// - an answer comes on the CPU's own thread, and that CPU stands still meanwhile. So does a stop of the machine, if it comes then.
+/// - a question without an answer ends on the thread of whoever asks or stops asking, by [`Ended`].
+/// - one that is still open when the machine goes ends on the thread that lets go of the machine last.
 pub trait Sees: Send + Sync {
     fn saw(&self, look: CpuLook);
 }
@@ -147,6 +144,28 @@ impl Question {
             answered,
             saw,
         })
+    }
+}
+/// Questions that nobody will answer any more. Whoever asked hears of each when this goes, and not before. So whoever has it lets go of its locks
+/// first: a [`Sees`] that takes its time holds up nobody else then.
+#[derive(Default)]
+pub struct Ended(Vec<(CpuId, Question, Missed)>);
+impl Ended {
+    fn add(&mut self, cpu: CpuId, question: Option<Question>, why: Missed) {
+        self.0.extend(question.map(|question| (cpu, question, why)));
+        if wrong!(WhoeverAskedHearsAtOnce) {
+            self.tell()
+        }
+    }
+    fn tell(&mut self) {
+        for (cpu, question, why) in self.0.drain(..) {
+            question.ends(cpu, None, Err(why))
+        }
+    }
+}
+impl Drop for Ended {
+    fn drop(&mut self) {
+        self.tell()
     }
 }
 /// The questions of one machine, one place for each CPU. A backend has one of these.
@@ -178,20 +197,25 @@ impl Lookout {
         }
     }
     /// Nobody looks any more. A question that is still open was too late.
-    pub fn close(&self) {
+    pub fn close(&self) -> Ended {
+        let mut ended = Ended::default();
         for cpu in (0..).map(CpuId).take(self.0.len()) {
-            self.gives_up(cpu, Missed::Late)
+            self.gives_up(cpu, Missed::Late, &mut ended)
         }
+        ended
     }
-    fn gives_up(&self, cpu: CpuId, why: Missed) {
-        let question = self.place(cpu).and_then(|mut place| place.take());
-        if let Some(question) = question {
-            question.ends(cpu, None, Err(why))
-        }
+    fn gives_up(&self, cpu: CpuId, why: Missed, ended: &mut Ended) {
+        let question = self.place(cpu).and_then(|mut place| {
+            if wrong!(ItsQuestionStaysInItsPlace) {
+                return place.clone();
+            }
+            place.take()
+        });
+        ended.add(cpu, question, why)
     }
-    fn put(&self, cpu: CpuId, question: Question) {
+    fn put(&self, cpu: CpuId, question: Question, ended: &mut Ended) {
         let Some(mut place) = self.place(cpu) else {
-            return question.ends(cpu, None, Err(Missed::NotRunning));
+            return ended.add(cpu, Some(question), Missed::NotRunning);
         };
         let old = if wrong!(ALateAnswerCounts) {
             // It's called late, and stays there all the same.
@@ -202,9 +226,7 @@ impl Lookout {
             place.replace(question)
         };
         drop(place);
-        if let Some(old) = old {
-            old.ends(cpu, None, Err(Missed::Late))
-        }
+        ended.add(cpu, old, Missed::Late)
     }
 }
 /// A CPU that has stopped for good still listens until all others have. It can be asked, and never answers. So the machine's end is the end of its
@@ -212,7 +234,7 @@ impl Lookout {
 impl Drop for Lookout {
     fn drop(&mut self) {
         if !wrong!(AQuestionGoesWithItsMachine) {
-            self.close()
+            drop(self.close())
         }
     }
 }
@@ -226,12 +248,14 @@ pub trait LooksAtCpus: Backend {
     /// `false` if no thread runs this CPU.
     fn come_out(&self, cpu: CpuId) -> bool;
 
-    /// One round: asks each of these CPUs where it is, and doesn't wait for the answers. `to` hears of each exactly once.
+    /// One round: asks each of these CPUs where it is, and doesn't wait for the answers. `to` hears of each exactly once. Of those that won't answer,
+    /// it hears when [`Ended`] goes.
     ///
     /// Only for CPUs that the machine has. And only one may ask at a time: a CPU has room for one question, so whoever comes second makes the
     /// first one's late.
-    fn ask(&self, cpus: impl IntoIterator<Item = CpuId>, to: &Arc<dyn Sees>) {
+    fn ask(&self, cpus: impl IntoIterator<Item = CpuId>, to: &Arc<dyn Sees>) -> Ended {
         let (round, lookout) = (self.now(), self.lookout());
+        let mut ended = Ended::default();
         for cpu in cpus {
             let asked = if wrong!(EachCpuHasARoundOfItsOwn) {
                 self.now()
@@ -239,11 +263,12 @@ pub trait LooksAtCpus: Backend {
                 round
             };
             let to = to.clone();
-            lookout.put(cpu, Question { asked, to });
+            lookout.put(cpu, Question { asked, to }, &mut ended);
             if !self.come_out(cpu) {
-                lookout.gives_up(cpu, Missed::NotRunning)
+                lookout.gives_up(cpu, Missed::NotRunning, &mut ended)
             }
         }
+        ended
     }
     /// For the backend itself, on this CPU's own thread, whenever the CPU has come out and nobody knows for what. Without a question it does
     /// nothing, and never calls `see`.
@@ -290,9 +315,13 @@ mod tests {
     fn each_question_ends_once() {
         let (lookout, heard, question) = two();
         answer(&lookout, 0, || unreachable!("nobody has asked"));
-        lookout.put(CpuId(0), question(1));
-        lookout.put(CpuId(0), question(2));
-        lookout.put(CpuId(1), question(2));
+        let put = |cpu, asked| {
+            let mut ended = Ended::default();
+            lookout.put(CpuId(cpu), question(asked), &mut ended)
+        };
+        put(0, 1);
+        put(0, 2);
+        put(1, 2);
         answer(&lookout, 0, || Ok(Seen::Idle));
         answer(&lookout, 0, || unreachable!("it has answered already"));
         lookout.close();
@@ -307,19 +336,24 @@ mod tests {
     #[test]
     fn what_goes_wrong_is_said() {
         let (lookout, heard, question) = two();
-        lookout.put(CpuId(7), question(1));
-        lookout.put(CpuId(0), question(2));
-        lookout.gives_up(CpuId(0), Missed::NotRunning);
-        lookout.put(CpuId(1), question(3));
+        let mut ended = Ended::default();
+        lookout.put(CpuId(7), question(1), &mut ended);
+        lookout.put(CpuId(0), question(2), &mut ended);
+        lookout.gives_up(CpuId(0), Missed::NotRunning, &mut ended);
+        let early = heard.0.lock().unwrap().len();
+        assert_eq!(early, 0, "whoever has a lock tells somebody");
+        drop(ended);
+        lookout.put(CpuId(1), question(3), &mut Ended::default());
         let refused = || Err(CpuError(std::io::Error::other("no such CPU")));
         answer(&lookout, 1, refused);
-        let all = heard.0.lock().unwrap();
+        lookout.close();
+        let all = std::mem::take(&mut *heard.0.lock().unwrap());
         let wanted = [
             look(7, 1, None, Err(Missed::NotRunning)),
             look(0, 2, None, Err(Missed::NotRunning)),
             look(1, 3, Some(9), Err(Missed::Refused("no such CPU".into()))),
         ];
-        assert_eq!(*all, wanted);
+        assert_eq!(all, wanted, "each of them ends once");
     }
     #[test]
     fn a_register_that_nobody_knows_is_no_zero() {

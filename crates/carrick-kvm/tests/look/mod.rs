@@ -51,14 +51,12 @@ fn a_look_says_where_a_cpu_is() {
                 "{registers:x?}"
             );
             // The numbers of the unwind tables, and not of the instructions.
-            for (which, value) in [
-                (3, 0x103),
-                (4, 0),
-                (5, DATA),
-                (6, 0x106),
-                (7, 0x107),
-                (15, 0x10f),
-            ] {
+            for which in 0..16 {
+                let value = match which {
+                    4 => 0,
+                    5 => DATA,
+                    _ => 0x100 + u64::from(which),
+                };
                 let said = registers.get(TableRegister(which));
                 assert_eq!(said, Some(value), "register {which}");
             }
@@ -67,11 +65,7 @@ fn a_look_says_where_a_cpu_is() {
     });
     assert_eq!(ask(&m.kvm), Err(Missed::NotRunning), "the CPU is gone");
 
-    let m = Machine::new(1);
-    m.while_running(at!(spin), |run| {
-        run.wait("it never came up", || m.get(DATA) > 0);
-        assert_eq!(ask(&m.kvm), Ok(Seen::InAProgram));
-    });
+    a_program_runs_in_the_kernels_half();
     let m = Machine::new(1);
     m.while_running(at!(idle), |run| {
         run.wait("it never slept", || ask(&m.kvm) == Ok(Seen::Idle));
@@ -82,6 +76,29 @@ fn a_look_says_where_a_cpu_is() {
         m.kvm.interrupt(CpuId(0));
         run.wait("a look took an interrupt", || m.get(DATA) == 1);
         assert_eq!(run.stops[0].load(SeqCst), 0, "a look isn't a kick");
+    });
+}
+
+/// A program jumps to an address in the kernel's half. On a real machine it stands there only until the fault comes. Here its pages are there, so
+/// it stays, and each look meets it. Its registers are its own choice, and nobody may take them for the kernel's.
+fn a_program_runs_in_the_kernels_half() {
+    const FOR_PROGRAMS: u64 = 4;
+    let m = Machine::new(1);
+    let tables = ROOT + 0x1000;
+    for at in [ROOT, tables + (CODE >> 30) * 8, ROOT + 0x2000] {
+        m.set(at, m.get(at) | FOR_PROGRAMS);
+    }
+    m.set(ROOT + 256 * 8, m.get(ROOT));
+    // Code and data for level 3, behind the other segments.
+    m.set(DATA + 0x838, 0x00af_fb00_0000_ffff);
+    m.set(DATA + 0x840, 0x00cf_f300_0000_ffff);
+    m.set(DATA + 0x800, 39 << 48);
+    m.while_running(UPPER + at!(as_a_program), |run| {
+        run.wait("it never came up", || m.get(DATA) > 0);
+        for _ in 0..100 {
+            let saw = ask(&m.kvm);
+            assert_eq!(saw, Ok(Seen::InAProgram), "a program is no kernel");
+        }
     });
 }
 
@@ -104,6 +121,9 @@ fn a_look_and_a_kick_may_come_together() {
     let stop = cpu.run(&all);
     assert!(matches!(stop, Stop::Kicked), "{stop:?}");
     m.kvm.lookout().close();
-    let answers = [Err(Missed::Late), Ok(Seen::InAProgram)];
-    assert_eq!(heard.all(2), answers, "the look has an answer");
+    let all = heard.all(2);
+    assert!(
+        matches!(&all[..], [Err(Missed::Late), Ok(Seen::InTheKernel(_))]),
+        "the look has an answer: {all:x?}"
+    );
 }

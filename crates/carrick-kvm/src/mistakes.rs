@@ -71,4 +71,10 @@ carrick_wire::mistakes! {
     /// A kick and a look become one signal, and the CPU stops for the kick. So nobody answers the look, and it's called late.
     ALookWaitsForTheKick => ["carrick-kvm look::a_look_and_a_kick_may_come_together"
         says "the look has an answer"] only_on "x86_64";
+    /// The address decides whether the kernel runs. A program that jumps into the kernel's half gives a place and a stack of its own choice.
+    TheAddressSaysWhoRuns => ["carrick-kvm look::a_look_says_where_a_cpu_is"
+        says "a program is no kernel"] only_on "x86_64";
+    /// Whoever looks starts the second again that a CPU may be refused. So a machine that never gets in never ends.
+    ALookEndsTheRefusals => ["carrick-kvm cpu::tests::looks_dont_keep_a_refused_cpu_alive"
+        says "refused 2000 times"] only_on "x86_64";
 }

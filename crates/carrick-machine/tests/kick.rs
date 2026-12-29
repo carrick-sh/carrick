@@ -156,6 +156,34 @@ fn panic_in_send_does_not_poison_kick() {
     assert_eq!(got, None);
 }
 
+/// A CPU's thread wants to go while somebody makes it come out for a look. It has to wait, or the signal would hit a thread that is gone, or another
+/// one with its number.
+#[test]
+fn a_thread_cannot_go_during_a_look() {
+    const LONG: std::time::Duration = std::time::Duration::from_millis(200);
+    let kick = Arc::new(Kick::<u64>::new());
+    let (listens, has_begun) = std::sync::mpsc::channel();
+    let (goes, may_go) = std::sync::mpsc::channel();
+    let (gone, is_gone) = std::sync::mpsc::channel();
+    let its = kick.clone();
+    let cpu = thread::spawn(move || {
+        its.listen(1).unwrap();
+        listens.send(()).unwrap();
+        may_go.recv().unwrap();
+        its.stop_listening();
+        // Whoever looked may be content with that already.
+        let _ = gone.send(());
+    });
+    has_begun.recv().unwrap();
+    let listened = kick.only_interrupt(|_| {
+        goes.send(()).unwrap();
+        let gone = is_gone.recv_timeout(LONG);
+        assert!(gone.is_err(), "the thread went in the middle of a look");
+    });
+    assert!(listened);
+    cpu.join().unwrap();
+}
+
 #[test]
 fn a_look_kicks_nobody() {
     let kick = Kick::<u64>::new();

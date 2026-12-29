@@ -449,7 +449,7 @@ impl Bell for AsksWhoRings {
     fn ring(&self, cpu: CpuId) {
         if let Some(Asks { vm, to }) = self.asks.lock().unwrap().take() {
             self.exits.store(vm.exits(), SeqCst);
-            vm.ask([cpu], &to)
+            vm.ask([cpu], &to);
         }
     }
 }

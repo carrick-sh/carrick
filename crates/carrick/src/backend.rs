@@ -132,7 +132,7 @@ pub(crate) use here::{Vm, create};
 mod look {
     use super::Vm;
     use crate::link::NotAsked;
-    use carrick_machine::{CpuId, LooksAtCpus, Sees};
+    use carrick_machine::{CpuId, Ended, LooksAtCpus, Sees};
     use std::sync::Arc;
 
     /// Asks these CPUs where they are, all in one round.
@@ -140,12 +140,11 @@ mod look {
         vm: &Vm,
         cpus: impl Iterator<Item = CpuId>,
         to: &Arc<dyn Sees>,
-    ) -> Result<(), NotAsked> {
-        vm.ask(cpus, to);
-        Ok(())
+    ) -> Result<Ended, NotAsked> {
+        Ok(vm.ask(cpus, to))
     }
     /// Whatever hasn't been answered yet was too late.
-    pub(crate) fn asks_no_more(vm: &Vm) {
+    pub(crate) fn asks_no_more(vm: &Vm) -> Ended {
         vm.lookout().close()
     }
 }
@@ -157,7 +156,7 @@ mod look {
 mod look {
     use super::Vm;
     use crate::link::NotAsked;
-    use carrick_machine::{CpuId, Sees};
+    use carrick_machine::{CpuId, Ended, Sees};
     use carrick_wire::wrong;
     use std::sync::Arc;
 
@@ -165,12 +164,14 @@ mod look {
         _: &Vm,
         _: impl Iterator<Item = CpuId>,
         _: &Arc<dyn Sees>,
-    ) -> Result<(), NotAsked> {
+    ) -> Result<Ended, NotAsked> {
         if wrong!(ASoftCpuTakesAQuestion) {
-            return Ok(());
+            return Ok(Ended::default());
         }
         Err(NotAsked::NotOnThisHost)
     }
-    pub(crate) fn asks_no_more(_: &Vm) {}
+    pub(crate) fn asks_no_more(_: &Vm) -> Ended {
+        Ended::default()
+    }
 }
 pub(crate) use look::{ask, asks_no_more};

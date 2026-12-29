@@ -67,4 +67,10 @@ carrick_wire::mistakes! {
     EachCpuHasARoundOfItsOwn => ["carrick-machine a_round_has_one_time_and_an_answer_its_own" says "one round has two times"];
     /// An answer looks as if it had come at once, however long the CPU was kept.
     AnAnswerHasNoTimeOfItsOwn => ["carrick-machine a_round_has_one_time_and_an_answer_its_own" says "when it answered"];
+    /// Whoever asks hears at once of a CPU that doesn't run, while the asker still has the machine's lock. So the machine can't end before that one is done.
+    WhoeverAskedHearsAtOnce => ["carrick-machine look::tests::what_goes_wrong_is_said" says "whoever has a lock tells somebody"];
+    /// A question to a CPU that doesn't run is ended, and stays in its place. So it ends once more when nobody looks any more.
+    ItsQuestionStaysInItsPlace => ["carrick-machine look::tests::what_goes_wrong_is_said" says "each of them ends once"];
+    /// A look lets go of the lock before it sends its signal. Meanwhile the CPU's thread may end.
+    ALookLetsGoFirst => ["carrick-machine a_thread_cannot_go_during_a_look" says "the thread went in the middle of a look"];
 }

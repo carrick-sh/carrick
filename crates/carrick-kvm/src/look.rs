@@ -7,6 +7,7 @@ use crate::{Kvm, KvmCpu};
 use carrick_machine::{
     CpuError, CpuId, KernelVa, Lookout, LooksAtCpus, Registers, Seen, TableRegister,
 };
+use carrick_wire::wrong;
 use kvm_bindings::KVM_MP_STATE_HALTED;
 use std::io;
 
@@ -18,6 +19,8 @@ impl LooksAtCpus for Kvm {
         self.kick_of(cpu).only_interrupt()
     }
 }
+/// Intel's manual, volume 3A, 5.5: the level that a CPU runs at is in the lowest two bits of CS. The kernel's is 0.
+const LEVEL: u16 = 3;
 impl KvmCpu {
     /// On its own thread, while it's out of the guest.
     pub(crate) fn sees(&self) -> Result<Seen, CpuError> {
@@ -28,9 +31,13 @@ impl KvmCpu {
             return Ok(Seen::Idle);
         }
         let now = self.cpu.get_regs()?;
-        // No program runs in the upper half, and our kernel has nothing in the lower one.
-        let at = KernelVa(now.rip);
-        if !at.is_kernels() {
+        // Its address wouldn't do: a program that jumps into the kernel's half stands there until the fault comes.
+        let level = if wrong!(TheAddressSaysWhoRuns) {
+            u16::from(now.rip >> 63 == 0)
+        } else {
+            self.cpu.get_sregs()?.cs.selector & LEVEL
+        };
+        if level != 0 {
             return Ok(Seen::InAProgram);
         }
         // In the order of the System V ABI for x86-64, figure 3.36, from 0 on.
@@ -38,7 +45,7 @@ impl KvmCpu {
             now.rax, now.rdx, now.rcx, now.rbx, now.rsi, now.rdi, now.rbp, now.rsp, now.r8, now.r9,
             now.r10, now.r11, now.r12, now.r13, now.r14, now.r15,
         ];
-        let mut registers = Registers::at(at);
+        let mut registers = Registers::at(KernelVa(now.rip));
         for (which, value) in (0..).map(TableRegister).zip(numbered) {
             registers.set(which, value);
         }

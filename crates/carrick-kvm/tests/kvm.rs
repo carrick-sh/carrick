@@ -41,7 +41,7 @@ const STUCK: Duration = Duration::from_secs(20);
 
 // Every program starts with RDI at the data page and RSI as its CPU's number.
 global_asm!(
-    ".globl stand, stands, guest, guest_end, halt_with_registers, spin, ring, idle, on_host, use_image, want_image",
+    ".globl stand, stands, as_a_program, guest, guest_end, halt_with_registers, spin, ring, idle, on_host, use_image, want_image",
     ".globl read_clock, take_turns, take_turns_here, read_cpuid, report_steal, read_hidden_msr, on_gp, fill_registers, never_ends",
     ".balign 4096",
     "guest:",
@@ -87,12 +87,35 @@ global_asm!(
     //
     // Says that it's there, and stands still with numbers that the test knows.
     "stand:",
+    "mov eax, 0x100",
+    "mov edx, 0x101",
+    "mov ecx, 0x102",
     "mov ebx, 0x103",
     "mov ebp, 0x106",
     "mov esp, 0x107",
+    "mov r8d, 0x108",
+    "mov r9d, 0x109",
+    "mov r10d, 0x10a",
+    "mov r11d, 0x10b",
+    "mov r12d, 0x10c",
+    "mov r13d, 0x10d",
+    "mov r14d, 0x10e",
     "mov r15d, 0x10f",
     "mov qword ptr [rdi + rsi * 8], 1",
     "stands: jmp stands",
+    // Goes on at level 3, right behind itself. The test adds the segments 0x18 and 0x20 for that.
+    "as_a_program:",
+    "lgdt [rdi + 0x806]",
+    "lea rsp, [rdi + 0xa00]",
+    "push 0x23",
+    "push rdi",
+    "push 2",
+    "push 0x1b",
+    "lea rax, [rip + 2f]",
+    "push rax",
+    "iretq",
+    "2: inc qword ptr [rdi]",
+    "jmp 2b",
     //
     "spin:",
     "inc qword ptr [rdi + rsi * 8]",
@@ -231,6 +254,7 @@ unsafe extern "C" {
     static spin: u8;
     static stand: u8;
     static stands: u8;
+    static as_a_program: u8;
     static ring: u8;
     static idle: u8;
     static on_host: u8;
