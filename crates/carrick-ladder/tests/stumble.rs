@@ -287,6 +287,9 @@ impl LostItsCpu {
         LostItsCpu::of(&machine.counts())
     }
     fn since(self, before: LostItsCpu) -> LostItsCpu {
+        if wrong!(ARunNotesNoLoss) {
+            return LostItsCpu::default();
+        }
         LostItsCpu {
             slices: self.slices - before.slices,
             otherwise: self.otherwise - before.otherwise,
@@ -400,9 +403,7 @@ impl Stumbles {
         let first = self.test().notes().next();
         self.about = first.map(|note| note.doing);
         self.went = self.test().list().map(Iterator::collect);
-        if !wrong!(ARunNotesNoLoss) {
-            self.lost_its_cpu = LostItsCpu::on(&self.machine).since(had_lost)
-        }
+        self.lost_its_cpu = LostItsCpu::on(&self.machine).since(had_lost);
         Ok(Ran {
             unused: self.unused() - before,
             ..ran?
