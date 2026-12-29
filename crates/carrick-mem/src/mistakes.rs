@@ -1255,4 +1255,29 @@ carrick_wire::mistakes! {
             says "unused pages were taken back while pockets held free frames",
         "carrick-kernel model::memory::ships::unused_pages_stay_until_pockets_are_empty"
             says "unused pages were taken back while pockets held free frames"];
+    /// A new page table is none of a program's memory. One with few pages, each far from the next, seems small.
+    ATableIsntCounted => ["carrick-ladder a_container_knows_how_much_it_uses" says "ten pages and the tables for them"];
+    /// Page tables go, and count for their program all the same.
+    ATableThatWentCounts => ["carrick-ladder a_container_knows_how_much_it_uses" says "the pages and their tables are gone"];
+    /// Only what a program can reach without a fault counts. Then pages without rights seem to be gone, and so do those that only a child has.
+    OnlyWhatHasAnEntryIsHeld => ["carrick-ladder a_page_counts_until_its_frame_comes_back" says "pages with other rights"];
+    /// A child begins with what its parent has, and nobody tells it how much that is.
+    AChildHoldsNothing => ["carrick-ladder a_container_knows_how_much_it_uses" says "children that have what their parent has"];
+    /// A list of pages lies in a frame of its own, and that counts for nobody.
+    AListsFrameIsntHeld => ["carrick-ladder a_container_knows_how_much_it_uses" says "ten pages and the tables for them"];
+    /// A program reads a file's page in the image, and that counts as memory. Its frame never comes back.
+    AnImagesPageIsHeld => ["carrick-ladder uses::an_exec_brings_a_memory_that_counts" says "a list and two page tables, and no page of the image"];
+    /// Pages come into a list, and the next fork goes by what somebody counted there before.
+    AListKnowsAnOldNumber => ["carrick-ladder rows::a_move_costs_exactly_this" says "PAGE: a list names other pages than its space knows"];
+    /// Whoever adds up what a container uses looks at one memory, and not at the others.
+    OnlyTheNewestIsAsked => ["carrick-ladder a_container_knows_how_much_it_uses" says "children that have what their parent has"];
+    /// A second walk over all memories adds to what the first one has found.
+    AWalkGoesOnWithAnOldSum => ["carrick-ladder a_container_knows_how_much_it_uses" says "nobody has touched a page yet",
+        "carrick-ladder uses::a_lent_memory_counts_once" says "the other program has gone"];
+    /// A program gets a new memory, and that counts for no container.
+    ANewMemoryIsNobodys => ["carrick-ladder a_container_knows_how_much_it_uses" says "a stack and the first table",
+        "carrick-ladder uses::an_exec_brings_a_memory_that_counts" says "the other program has a memory"];
+    /// A pipe goes with all that's in it, and its container seems to hold that for ever.
+    WhatIsHeldStaysCounted => ["carrick-ladder a_container_knows_how_much_it_uses" says "what somebody holds for it",
+        "carrick-guest-linux pipe::tests::its_pages_count_for_its_container" says "the pipe has gone"];
 }

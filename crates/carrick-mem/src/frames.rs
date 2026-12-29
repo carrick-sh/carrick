@@ -4,7 +4,7 @@
     reason = "whoever drops a count releases, and the last one acquires"
 )]
 use crate::{
-    Bytes, MemObject, Owners, Pool, Ref, Space, Stacks, Sys,
+    Bytes, MemObject, Owners, Pool, Ref, Space, Stacks, Sys, Tally,
     free_list::{FreeList, check_poison, check_zeroed, poison},
     heap::{Heap, Room},
     list::SLOTS,
@@ -141,8 +141,11 @@ pub struct Memory<S: Sys> {
     pub(crate) bytes: Pool<Bytes<S>>,
     pub(crate) objects: Pool<MemObject<S>>,
     pub(crate) owners: Pool<Owners<S>>,
+    pub(crate) tallies: Pool<Tally<S>>,
     /// How many [numbers](Nr) somebody has already.
     numbers: AtomicU64,
+    /// How many [`Walk`](crate::Walk)s there are now: one or none.
+    pub(crate) walks: AtomicU64,
     /// Where [`ImageBytes`](crate::ImageBytes) may be.
     pub(crate) images: Range<Gpa>,
     wanted: Wanted<S>,
@@ -173,7 +176,9 @@ impl<S: Sys> Memory<S> {
             bytes: Pool::new::<S>(),
             objects: Pool::new::<S>(),
             owners: Pool::new::<S>(),
+            tallies: Pool::new::<S>(),
             numbers: AtomicU64::new(0),
+            walks: AtomicU64::new(0),
             images,
             // SAFETY: the caller's.
             wanted: unsafe { Wanted::new(wanted) },

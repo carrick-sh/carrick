@@ -271,4 +271,6 @@ carrick_wire::mistakes! {
     /// The first few threads of a process hear that its memory ends, and nobody comes back for the others.
     OnlyTheFirstFewHearAtOnce => ["carrick-kernel model::ends::ships::two_stay_for_their_last_words"
         says "a thread sleeps for ever"];
+    /// A thread has gone, and its stack in the kernel still counts.
+    AStackCountsForEver => ["carrick-ladder uses::whoever_ends_uses_nothing_any_more" says "the thread has gone"];
 }

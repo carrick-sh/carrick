@@ -22,6 +22,7 @@ mod soon;
 mod space;
 mod stacks;
 mod tables;
+mod tally;
 mod transfer;
 
 pub use collections::*;
@@ -33,6 +34,7 @@ pub use ref_::*;
 pub use space::*;
 pub use stacks::*;
 pub use tables::*;
+pub use tally::*;
 pub use transfer::*;
 
 use carrick_arch::{Arch, Pages};
