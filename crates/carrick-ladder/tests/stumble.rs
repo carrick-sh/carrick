@@ -267,32 +267,38 @@ fn machine(cpus: u32) -> Machine {
 struct LostItsCpu {
     /// Bare: a count.
     slices: u64,
-    /// Interrupts that ended no slice. The kernel doesn't say what they brought, if anything.
+    /// To an interrupt that ended no slice, or by its own call that ended another thread. The kernel doesn't tell these apart.
     ///
     /// Bare: a count.
-    interrupts: u64,
+    otherwise: u64,
 }
 impl LostItsCpu {
-    fn on(machine: &Machine) -> LostItsCpu {
-        let counts = machine.counts();
-        LostItsCpu {
-            slices: counts[Count::SliceEnd as usize],
-            interrupts: counts[Count::Preempted as usize],
+    /// Bare: all that a machine has counted.
+    fn of(counts: &[u64; Count::ALL]) -> LostItsCpu {
+        let [slices, otherwise] = if wrong!(TheLossesAreSwapped) {
+            [Count::Preempted, Count::SliceEnd]
+        } else {
+            [Count::SliceEnd, Count::Preempted]
         }
+        .map(|what| counts[what as usize]);
+        LostItsCpu { slices, otherwise }
+    }
+    fn on(machine: &Machine) -> LostItsCpu {
+        LostItsCpu::of(&machine.counts())
     }
     fn since(self, before: LostItsCpu) -> LostItsCpu {
         LostItsCpu {
             slices: self.slices - before.slices,
-            interrupts: self.interrupts - before.interrupts,
+            otherwise: self.otherwise - before.otherwise,
         }
     }
 }
 impl fmt::Display for LostItsCpu {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let LostItsCpu { slices, interrupts } = self;
+        let LostItsCpu { slices, otherwise } = self;
         write!(
             f,
-            "a thread lost its CPU {slices} times as its slice ended, and {interrupts} times to an interrupt"
+            "a thread lost its CPU {slices} times as its slice ended, and {otherwise} times otherwise"
         )
     }
 }
@@ -394,7 +400,9 @@ impl Stumbles {
         let first = self.test().notes().next();
         self.about = first.map(|note| note.doing);
         self.went = self.test().list().map(Iterator::collect);
-        self.lost_its_cpu = LostItsCpu::on(&self.machine).since(had_lost);
+        if !wrong!(ARunNotesNoLoss) {
+            self.lost_its_cpu = LostItsCpu::on(&self.machine).since(had_lost)
+        }
         Ok(Ran {
             unused: self.unused() - before,
             ..ran?
@@ -1654,6 +1662,44 @@ fn a_named_place_is_the_only_one() {
         // It never waits for a signal.
         let (_, wrong) = goes("again at RtSigsuspend", 0);
         assert_eq!(wrong, ["again at RtSigsuspend: it never comes there"])
+    })
+}
+/// If a run misses its place, whoever looks for the cause reads these two numbers first.
+#[test]
+fn a_miss_says_how_a_cpu_was_lost() {
+    let mut counts = [0; Count::ALL];
+    let mut lost = |slices, otherwise| {
+        counts[Count::SliceEnd as usize] = slices;
+        counts[Count::Preempted as usize] = otherwise;
+        LostItsCpu::of(&counts)
+    };
+    let before = lost(1, 2);
+    let says = lost(4, 7).since(before).to_string();
+    assert_eq!(
+        says,
+        "a thread lost its CPU 3 times as its slice ended, and 5 times otherwise"
+    )
+}
+/// Four threads of `execve_crowd` compute without a call. So with one CPU the others only get on because slices end, and a run of it always
+/// has some to note. The next program is alone, and has none.
+#[test]
+#[cfg_attr(
+    not(carrick_planted),
+    ignore = "only a build with planted mistakes has these places"
+)]
+fn a_run_notes_how_it_lost_its_cpu() {
+    carrick_bare::alone(LIMIT, || {
+        let mut test = Stumbles::new(1);
+        let mut lost_in = |name: &str| {
+            let one = cases(|its| its == name);
+            let program = Program::new(one.first().expect("there is one"));
+            let ran = test.run(&program, Stumble::NoMemory, Spots::Nowhere { seed: 0 });
+            ran.unwrap_or_else(|why| panic!("{name}: {why}"));
+            test.lost_its_cpu.slices
+        };
+        let [busy, alone] = ["execve_crowd", "hello"].map(&mut lost_in);
+        assert!(busy > 0, "a run has lost its CPU and doesn't note it");
+        assert_eq!(alone, 0, "slices that ended in the run before count again")
     })
 }
 /// Each place is gone to, also if the program's budget is gone. And if a run never gets to its place, that is wrong.
