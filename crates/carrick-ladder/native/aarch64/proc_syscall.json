@@ -1,7 +1,7 @@
 {
   "program": "proc_syscall",
   "arch": "aarch64",
-  "program_sha256": "df86135bc1b04b27481e1f06f6403b5db95ac77db9013400fb84e2a09a7d15c3",
+  "program_sha256": "fa13add4b84316e6130dbb830ffb788859118611f00b4cc8ecb3fde92195471e",
   "kernel": "7.0.0-1020-azure",
   "status": {
     "kind": "exited",
@@ -14,7 +14,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "572ad11e9f53e504d8617ebc3777766bb8fde155b7fc99ef1177b04ae08f9d78",
+    "by_sha256": "119fd40f746fa6a972816667c267cced0e8a03e9e8747e961c3fd414aa8a09db",
     "noticed": [
       56,
       57,
