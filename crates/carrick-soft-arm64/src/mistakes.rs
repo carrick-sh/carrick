@@ -151,4 +151,8 @@ carrick_wire::mistakes! {
         says "it ran again after a panic",
         "carrick-soft-arm64 a_soft_cpu_that_panicked_in_bell_never_runs_again"
         says "it ran again after a panic"] only_on "aarch64-linux";
+    /// A number that is too large for its instruction loses its upper bits, and nobody hears of it (#5486, #5501).
+    NumbersAreCutOff => [
+        "carrick-soft-arm64 translate::inline_pair_tests::a_number_out_of_reach_is_refused"
+        says "these were cut off: ["];
 }
