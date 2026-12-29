@@ -1,0 +1,43 @@
+{
+  "program": "sigstopjobcontrol",
+  "arch": "x86_64",
+  "program_sha256": "337928d0982024dbc5aa9f4b6686c8debda0ca86c515d5cfd285c3edf980ad4a",
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 127,
+  "stdout_sha256": "35c366cb996f2d88b2778a90af85e760e41529e683f99720b0a5c4fc9bc7ba73",
+  "stdout": "stop_sent=true\nstopped=true\nstopped_frozen=true\ncont_sent=true\ncontinued=true\nresumed_advances=true\nkill_sent=true\nreaped=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "de7b511ceff20a998cbf01d6cf1ddb3da72509671b16a605f5f6c394fedf3773",
+    "noticed": [
+      1,
+      7,
+      9,
+      10,
+      13,
+      39,
+      57,
+      61,
+      62,
+      158,
+      230
+    ],
+    "unnoticed": [
+      11,
+      12,
+      14,
+      131,
+      218
+    ]
+  }
+}

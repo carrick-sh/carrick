@@ -111,6 +111,13 @@ mod libcs {
             SYS_STATX SYS_statx, SYS_SYSINFO SYS_sysinfo, SYS_GETRUSAGE SYS_getrusage,
             SYS_STATFS SYS_statfs, SYS_FSTATFS SYS_fstatfs, SYS_MINCORE SYS_mincore, SYS_GETGROUPS SYS_getgroups,
             SYS_SOCKET SYS_socket, SYS_GETPEERNAME SYS_getpeername,
+            SYS_RT_SIGTIMEDWAIT SYS_rt_sigtimedwait, SYS_RT_SIGQUEUEINFO SYS_rt_sigqueueinfo,
+            SYS_RT_TGSIGQUEUEINFO SYS_rt_tgsigqueueinfo, SYS_PSELECT6 SYS_pselect6, SYS_EVENTFD2 SYS_eventfd2,
+            SYS_EPOLL_CREATE1 SYS_epoll_create1, SYS_EPOLL_CTL SYS_epoll_ctl, SYS_EPOLL_PWAIT SYS_epoll_pwait,
+            SYS_EPOLL_PWAIT2 SYS_epoll_pwait2, SYS_SIGNALFD4 SYS_signalfd4, SYS_PIDFD_OPEN SYS_pidfd_open,
+            SYS_PIDFD_SEND_SIGNAL SYS_pidfd_send_signal, SYS_SETITIMER SYS_setitimer, SYS_GETITIMER SYS_getitimer,
+            SYS_TIMERFD_CREATE SYS_timerfd_create, SYS_TIMERFD_SETTIME SYS_timerfd_settime,
+            SYS_TIMERFD_GETTIME SYS_timerfd_gettime, SYS_TIMES SYS_times,
         };
         // On arm64 the crate hasn't got these either.
         #[cfg(target_arch = "aarch64")]
@@ -120,6 +127,8 @@ mod libcs {
             SYS_POLL SYS_poll, SYS_PIPE SYS_pipe, SYS_DUP2 SYS_dup2, SYS_FORK SYS_fork, SYS_VFORK SYS_vfork,
             SYS_PAUSE SYS_pause, SYS_ARCH_PRCTL SYS_arch_prctl, SYS_GETPGRP SYS_getpgrp, SYS_OPEN SYS_open,
             SYS_READLINK SYS_readlink, SYS_STAT SYS_stat, SYS_LSTAT SYS_lstat, SYS_ACCESS SYS_access, SYS_TIME SYS_time,
+            SYS_SELECT SYS_select, SYS_ALARM SYS_alarm, SYS_EPOLL_CREATE SYS_epoll_create, SYS_EPOLL_WAIT SYS_epoll_wait,
+            SYS_SIGNALFD SYS_signalfd, SYS_EVENTFD SYS_eventfd,
         };
         let all = [&both[..], &more[..]].concat();
         for (name, ours, theirs) in &all {

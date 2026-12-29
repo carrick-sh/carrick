@@ -692,11 +692,45 @@ fn whoever_gives_up_hears_how_it_stood() {
             "we owe the kernel an answer in slot 0: NextCommand",
             "cpu 0: 0 requests that we haven't taken, 0 answers that it hasn't taken",
             "cpu 1: 0 requests that we haven't taken, 0 answers that it hasn't taken",
+            " is in a program, by its last note",
+            " sleeps, by its last note",
             " EnterUser(",
             " Idle(",
         ];
         let mut both = [&heard.stood, &heard.wreck].into_iter();
         let owes = both.find_map(|all| owes.iter().find_map(|part| nobody(part, all)));
+        let bells = || {
+            let numbers = heard
+                .stood
+                .split_once("the kernel rang ")
+                .and_then(|(_, says)| {
+                    let (rang, says) = says.split_once(" times, and we heard ")?;
+                    Some((
+                        rang.parse::<u64>().ok()?,
+                        says.lines().next()?.parse::<u64>().ok()?,
+                    ))
+                });
+            let all_heard = numbers.is_some_and(|(rang, heard)| rang == heard && rang > 0);
+            (!all_heard)
+                .then(|| format!("nobody says that we have heard each bell: {}", heard.stood))
+        };
+        // The last line of each thing that is said is for programs. The first one comes before any CPU is asked to leave.
+        let mut both = [&heard.stood, &heard.cpus].into_iter();
+        let json = || {
+            both.find_map(|said| {
+                let last = said.lines().last().unwrap_or_default();
+                let json: serde_json::Value = serde_json::from_str(last).expect("it's JSON");
+                let does = |cpu: usize| json["cpus"][cpu]["does"].as_str();
+                let mut both = [does(0), does(1)];
+                both.sort_unstable();
+                let form = json["form"].as_u64();
+                let bells = &json["requests"];
+                let fits = (form, both) == (Some(1), [Some("program"), Some("sleep")])
+                    && bells["rang"] == bells["heard"];
+                (!fits).then(|| format!("the JSON says something else: {last}"))
+            })
+        };
+        let owes = owes.or_else(bells).or_else(json);
         let age = heard.stood.split_once("the last note of all is ");
         let age = age.and_then(|(_, says)| says.split_once("us old")?.0.parse().ok());
         let age = Duration::from_micros(age.unwrap_or(u64::MAX));

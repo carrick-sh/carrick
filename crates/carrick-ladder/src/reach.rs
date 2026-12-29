@@ -11,7 +11,7 @@
 use crate::{
     facts,
     lanes::LANES,
-    part::Part,
+    part::{Part, without_dots},
     plant::APART,
     sources::{Program, Test},
 };
@@ -35,6 +35,14 @@ pub struct Tree {
     places: BTreeMap<String, BTreeSet<File>>,
     /// Those that are in a library or a program also when nobody tests it.
     product: BTreeSet<File>,
+    borrowed: Vec<Borrowed>,
+}
+/// A `#[path = ".."]` in a file that is in no folder `tests`.
+struct Borrowed {
+    /// The end of a path, from the last `..` on: `carrick-guest-linux/tests/model/family.rs`.
+    file: File,
+    /// The package of whoever names it.
+    by: String,
 }
 /// What a file names, in its code and not in its comments.
 struct Source {
@@ -77,6 +85,22 @@ impl Source {
     }
 }
 
+/// What the files outside of `tests` take in by a path.
+fn borrowed(files: &BTreeMap<File, Source>, packages: &Packages) -> Vec<Borrowed> {
+    let mut all = Vec::new();
+    for (at, its) in files.iter().filter(|(at, _)| !at.contains("/tests/")) {
+        let Some((by, _)) = packages.of_file(at) else {
+            continue;
+        };
+        let paths = its.code.split("path = \"").skip(1);
+        let paths = paths.filter_map(|rest| rest.split_once('"'));
+        all.extend(paths.map(|(path, _)| Borrowed {
+            file: without_dots(path),
+            by: by.to_owned(),
+        }))
+    }
+    all
+}
 /// The files that `mod` lines lead to, from `lib.rs` or `main.rs` on. No such line is there only for tests.
 fn product(files: &BTreeMap<File, Source>) -> BTreeSet<File> {
     let mut all = BTreeSet::new();
@@ -293,6 +317,7 @@ impl Tree {
         packages.hear(&files);
         Tree {
             product: product(&files),
+            borrowed: borrowed(&files, &packages),
             files,
             packages,
             places,
@@ -308,6 +333,17 @@ impl Tree {
         };
         self.that(|file, its| is_here(file) && its.words.contains(name))
             .collect()
+    }
+    /// The packages that have this file of somebody's tests in them, outside of their own `tests`. A file that ships has mistakes of its own
+    /// in it, and they count: see [`What::Ships`].
+    fn borrowers(&self, file: &str) -> impl Iterator<Item = &str> {
+        let is_it = move |its: &&Borrowed| {
+            let before = file.strip_suffix(&its.file);
+            before.is_some_and(|before| before.ends_with('/')) && file.contains("/tests/")
+        };
+        let its = self.borrowed.iter().filter(is_it);
+        its.map(|its| &its.by[..])
+            .filter(|_| !wrong!(NobodyBorrowsATest))
     }
     /// The programs of tests that have this file of theirs in them, or one that names it, and so on.
     fn programs_with(&self, file: &str) -> BTreeSet<(String, String)> {
@@ -735,6 +771,16 @@ impl<'a> Rule<'a> {
             };
             return What::Named(tree.that(|at, its| at != file && names(its)).collect());
         }
+        // It's a part of them too, and any of their tests may be made of it.
+        let mut borrowers = tree.borrowers(file).peekable();
+        if let Some(&first) = borrowers.peek() {
+            let its = borrowers.flat_map(|by| tree.packages.tested_through(by));
+            let its = its.map(str::to_owned);
+            return What::In {
+                package: first.to_owned(),
+                runs_through: runs_through().into_iter().chain(its).collect(),
+            };
+        }
         let programs = self.programs_with(file);
         if !programs.is_empty() {
             return What::Tests(programs);
@@ -1092,7 +1138,7 @@ mod tests {
         planted("carrick_mem::Nobodys", &[by("carrick-mem nobody_has_it")]),
     ];
     /// What ships is carrick-linux with carrick-mem. Its tests use carrick-model, and nobody says what that is.
-    const FILES: [(&str, &str); 31] = [
+    const FILES: [(&str, &str); 33] = [
         (
             "Cargo.toml",
             "[workspace]\nresolver = \"3\"\nmembers = [\"crates/*\"]",
@@ -1127,7 +1173,10 @@ mod tests {
             "crates/carrick-mem/src/lib.rs",
             "mod near;\nmod far;\npub(crate) mod helps;\nmod many;\nmod made;\n#[cfg(all(\n    test,\n    unix\n))]\nmod model;\nmod deeper;",
         ),
-        ("crates/carrick-mem/src/model/mod.rs", "mod threads;"),
+        (
+            "crates/carrick-mem/src/model/mod.rs",
+            "mod threads;\n#[cfg(test)]\n#[path = \"../../../carrick-lends/tests/lent.rs\"]\n#[expect(\n    dead_code\n)]\nmod lent;",
+        ),
         (
             "crates/carrick-mem/src/model/threads.rs",
             "if wrong!(Order) {}",
@@ -1179,6 +1228,14 @@ mod tests {
             "crates/carrick-ladder/tests/all/deep.rs",
             "use carrick_ladder::{folder, programs::{Case, slice_2}};\n#[test]\nfn all_of_them() {}",
         ),
+        (
+            "crates/carrick-lends/Cargo.toml",
+            "[package]\nname = \"carrick-lends\"",
+        ),
+        (
+            "crates/carrick-lends/tests/lent.rs",
+            "#[test]\nfn its_own() {}",
+        ),
         ("third_party/empty.txt", ""),
         ("scripts/empty.txt", ""),
     ];
@@ -1229,6 +1286,8 @@ mod tests {
             ("crates/carrick-ladder/tests/all.rs", &["Many", "Made"]),
             ("crates/carrick-ladder/tests/all/deep.rs", &["Many", "Made"]),
             ("crates/carrick-mem/tests/model.rs", &["Order"]),
+            // This one is also in a model of carrick-mem, which names its path.
+            ("crates/carrick-lends/tests/lent.rs", EACH),
             // One test names it, and another program may run them all.
             (
                 "crates/carrick-ladder/programs/hello.rs",
@@ -1337,7 +1396,11 @@ mod tests {
         (tests_in(root).expect("our own tests"), tree)
     }
     /// Tests that no `fn` stands for, and the file that each of them is in. Whoever goes through all tests doesn't meet these.
-    const MADE_BY_A_MACRO: [(&str, &str); 3] = [
+    const MADE_BY_A_MACRO: [(&str, &str); 4] = [
+        (
+            "crates/carrick-kernel/src/model/exits.rs",
+            "carrick-kernel model::exits::ships::a_wait_beside_two_parents",
+        ),
         (
             "crates/carrick-kernel/src/model/forks.rs",
             "carrick-kernel model::forks::ships::the_first_one_leaves",
@@ -1408,6 +1471,7 @@ mod tests {
             "crates/carrick-sync/src/model/locks.rs",
             "crates/carrick-sync/src/model/objects.rs",
         ];
+        let exits = ["crates/carrick-kernel/src/model/exits.rs"];
         let calls = ["crates/carrick-ladder/tests/features.rs"];
         for (file, users) in [
             ("crates/carrick-model/src/lib.rs", &models[..]),
@@ -1426,6 +1490,8 @@ mod tests {
             ("crates/carrick-ladder/calls/kill.rs", &calls),
             // A mistake is planted in it, and only a line in `lib.rs` says that it's there for tests alone.
             ("crates/carrick-sync/src/model/threads.rs", &beside),
+            // Linux's own tests have it, and the core's models take it in by its path.
+            ("crates/carrick-guest-linux/tests/model/family.rs", &exits),
         ] {
             assert!(
                 Path::new(env!("CARGO_MANIFEST_DIR"))

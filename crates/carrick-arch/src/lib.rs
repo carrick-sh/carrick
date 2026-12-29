@@ -10,7 +10,7 @@ use core::{
 };
 
 pub use carrick_wire::{CpuId, Gpa, HaltCode, Ticks};
-use carrick_wire::{image::Soon, index};
+use carrick_wire::{EndOfSleep, image::Soon, index};
 
 pub const PAGE: usize = 4096;
 const _: () = carrick_wire::check(
@@ -341,13 +341,13 @@ impl CpuHead {
     pub unsafe fn set_space(&self, to: *const ()) {
         self.space.store(to.cast_mut(), Relaxed)
     }
-    pub const ALARM: u32 = 1;
+    pub const ALARM: u32 = EndOfSleep::ALARM.0;
     /// Another CPU has something for us.
-    pub const WAKE: u32 = 2;
+    pub const WAKE: u32 = EndOfSleep::WAKE.0;
     /// The host has answered something.
-    pub const HOST: u32 = 4;
+    pub const HOST: u32 = EndOfSleep::HOST.0;
     /// This CPU's own kernel: the alarm is set too late.
-    pub const EARLIER: u32 = 8;
+    pub const EARLIER: u32 = EndOfSleep::EARLIER.0;
 }
 
 /// A 4 KiB frame of guest memory, by number.

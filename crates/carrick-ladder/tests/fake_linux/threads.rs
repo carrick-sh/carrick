@@ -58,9 +58,9 @@ pub(super) fn number_of([_, flags, _]: &[u64; 3]) -> Option<u32> {
 pub(super) fn sleeps_until_its_gone(number: u32, had: u64) -> [u64; 3] {
     futex(number, WAIT, had as u32)
 }
-/// So often a `clone` that makes a thread needs memory: for its number, its signal state, for what Linux knows of it, its vector state,
+/// So often a `clone` that makes a thread needs memory: for its number, its signal state, who has sent what waits for it, for what Linux knows of it, its vector state,
 /// its place in the process, and its record. Its stack comes last.
-pub(super) const PLACES: u32 = 6;
+pub(super) const PLACES: u32 = 7;
 /// As for a [fork](super::HAS_ITS_OWN).
 pub(super) const HAS_ITS_OWN: u64 = 0;
 pub(super) fn so_many(woken: u32) -> Answer {
@@ -2707,11 +2707,12 @@ fn a_child_that_has_ended_comes_into_a_group() {
 }
 
 /// Row 6 of `SLICE4.md` section 5: 34 threads (33 workers + thread 1) hear of an end in portions
-/// (`AT_ONCE = 16`, crossing two portion edges). Using 33 workers rather than 999 avoids hitting
+/// (`TOLD_AT_ONCE = 16`, crossing two portion edges). Using 33 workers rather than 999 avoids hitting
 /// the debug-only `audit -> Members::forgotten()` single-hold walk limit (`STEPS_IN_ONE_HOLD`) when
 /// `WhoLeavesTellsNobody` leaves untold workers behind; `forgotten()` is tracked as a follow-up.
 /// Every worker sleeps on a private futex; thread 1 exits the whole process and every worker must go.
-/// Also asserts more than one portion ran and no single hold told more than 16 threads.
+/// Also asserts more than one portion ran and no single hold told more than 16 threads,
+/// and that one told as many.
 #[test]
 fn each_one_is_told() {
     const WORKERS: u32 = 33;
@@ -2757,6 +2758,12 @@ fn each_one_is_told() {
         assert!(
             holds.iter().all(|&n| n <= AT_MOST),
             "a single hold told more than {AT_MOST} threads: {holds:?}"
+        );
+        // As in the kernel that ships, whatever cargo builds beside this one (#5442).
+        assert_eq!(
+            holds.iter().max(),
+            Some(&AT_MOST),
+            "so many hear in one hold: {holds:?}"
         );
         stop(one.host)
     })

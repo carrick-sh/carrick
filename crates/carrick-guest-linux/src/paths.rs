@@ -11,14 +11,14 @@ use crate::{
     exec,
     linux::{Early, LinuxThread},
     load::{Loader, Steps},
-    node::{Called, Node},
+    node::{Called, Mounts, Place},
     signal,
 };
-use carrick_files::{Attr, BadName, FileEnd, Kind, Name};
+use carrick_files::{Attr, BadName, FileEnd, Kind, Name, Writable};
 use carrick_kernel::Cx;
 pub(crate) use carrick_linux_abi::Wanted;
 use carrick_linux_abi::{Errno, FileKind, LONGEST_PATH, Mode, RelativeTo};
-use carrick_mem::{Array, Bytes, NoMemory, Sys};
+use carrick_mem::{Array, Bytes, NoMemory, Ref, Sys};
 use carrick_sync::{At, Killed, Law, Level, Locked, ObjectL, Top};
 use carrick_wire::{must, stop, wrong};
 use core::ffi::CStr;
@@ -98,7 +98,7 @@ impl Wants {
 
 /// Something in the tree, and what it was when the walk came by.
 pub(crate) struct There<S: Sys> {
-    pub(crate) node: Node<S>,
+    pub(crate) place: Place<S>,
     pub(crate) attr: Attr,
 }
 /// Where a path leads. The folder is there, or nobody would have one of these. Slice 6 needs it too, and the last name, to
@@ -106,6 +106,8 @@ pub(crate) struct There<S: Sys> {
 pub(crate) struct Found<S: Sys> {
     /// What has the last name, if anything has.
     pub(crate) there: Option<There<S>>,
+    /// Whether the target mount permits writes.
+    pub(crate) writable: Writable,
     /// A folder, if it ended with a slash, or a link at its end did.
     pub(crate) wants: Wants,
 }
@@ -167,8 +169,9 @@ pub(crate) fn find<S: Sys>(
     path: &Path<S>,
     last: Last,
 ) -> Result<Found<S>, Early> {
-    let place = begin(cx, me, to, path)?;
-    let found = walk(&mut Steps::new(cx, me), place, path, last);
+    let location = begin(cx, me, to, path)?;
+    let mounts = me.process.paths.mounts();
+    let found = walk(&mut Steps::new(cx, me), mounts, location, path, last);
     found.map_err(|why| walk_end(cx, me, why))
 }
 pub(crate) fn walk_end<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>, why: WalkEnd) -> Early {
@@ -189,26 +192,26 @@ fn begin<S: Sys>(
     me: &LinuxThread<S>,
     to: RelativeTo,
     path: &Path<S>,
-) -> Result<Place<S>, Errno> {
-    let place = me.process.paths.now(&mut cx.at);
+) -> Result<Location<S>, Errno> {
+    let location = me.process.paths.now(&mut cx.at);
     if path.is_absolute() && !wrong!(TheDescriptorIsAlwaysAsked) {
-        return Ok(place);
+        return Ok(location);
     }
     let fd = match to {
-        RelativeTo::WorkingFolder => return Ok(place),
+        RelativeTo::WorkingFolder => return Ok(location),
         RelativeTo::Descriptor(fd) => fd,
         RelativeTo::Nothing => return Err(Errno::EBADF),
     };
     let file = me.process.files.open.get(&mut cx.at, fd)?;
     // The walk says ENOTDIR if it's no folder.
-    let folder = node_of(&file).ok_or(Errno::ENOTDIR)?;
-    Ok(Place { folder, ..place })
+    let folder = place_of(&file).ok_or(Errno::ENOTDIR)?;
+    Ok(Location { folder, ..location })
 }
 /// What is open there, if that is in a tree. It needn't be a folder.
-pub(crate) fn node_of<S: Sys>(file: &OpenFile<S>) -> Option<Node<S>> {
+pub(crate) fn place_of<S: Sys>(file: &OpenFile<S>) -> Option<Place<S>> {
     match file.what() {
         What::Folder(..) if wrong!(OnlyAPlaceIsAFolder) => None,
-        What::File(node, _) | What::Folder(node, _) | What::Place(node) => Some(node.clone()),
+        What::File(place, _) | What::Folder(place, _) | What::Place(place) => Some(place.clone()),
         What::Null(_) | What::Input(_) | What::Output(_) | What::Reading(_) | What::Writing(_) => {
             None
         }
@@ -229,45 +232,53 @@ pub(crate) fn early<S: Sys>(
     }
 }
 
-/// From name to name. It begins at a place, so whoever starts a program can use it before there is a thread.
+/// From name to name. It begins at a location, so whoever starts a program can use it before there is a thread.
 ///
 /// It breathes, so nobody calls it who has a turn that others wait for.
 pub(crate) fn walk<S: Sys>(
     by: &mut impl Loader<S>,
-    from: Place<S>,
+    mounts: &Mounts<S>,
+    from: Location<S>,
     path: &Path<S>,
     last: Last,
 ) -> Result<Found<S>, WalkEnd> {
-    let Place { root, folder } = from;
-    let node = if path.is_absolute() {
+    let Location { root, folder } = from;
+    let place = if path.is_absolute() {
         root.clone()
     } else {
         folder
     };
-    let attr = node.attr_by(by)?;
+    let attr = place.attr_by(by)?;
     let mut walk = Walk {
+        mounts,
         root,
-        here: There { node, attr },
+        here: There { place, attr },
         texts: Array::new(),
         last,
         links: 0,
         wants: Wants::Anything,
     };
     by.with(|at, _| walk.goes_by(at, Words::Path(path)))?;
-    let there = match walk.goes_on(by)? {
+    let end = walk.goes_on(by)?;
+    let writable = mounts.writable(&walk.here.place);
+    let there = match end {
         End::Here => Some(walk.here),
         End::Nothing => None,
     };
-    let wants = walk.wants;
-    Ok(Found { there, wants })
+    Ok(Found {
+        there,
+        writable,
+        wants: walk.wants,
+    })
 }
 /// As much as so many names: it takes memory for the text, and copies up to 4 KiB.
 const A_LINK_COSTS: usize = 8;
 /// path_resolution(7): 40, in one path.
 const MOST_LINKS: u32 = 40;
 
-struct Walk<'p, S: Sys> {
-    root: Node<S>,
+struct Walk<'p, 'm, S: Sys> {
+    mounts: &'m Mounts<S>,
+    root: Place<S>,
     /// Where the last name led to. If that is no folder, the next name finds it out.
     here: There<S>,
     /// What is left to go: the path, and on top of it a text for each link that isn't done yet. Each has a name left.
@@ -342,7 +353,7 @@ enum End {
     /// Its last name isn't in the folder here.
     Nothing,
 }
-impl<'p, S: Sys> Walk<'p, S> {
+impl<'p, S: Sys> Walk<'p, '_, S> {
     /// Until no name is left, or a last one that isn't there.
     fn goes_on(&mut self, by: &mut impl Loader<S>) -> Result<End, WalkEnd> {
         loop {
@@ -377,10 +388,10 @@ impl<'p, S: Sys> Walk<'p, S> {
         may(Who::Root, &self.here.attr, Wanted::RUN)?;
         let (name, behind) = text.name();
         let is_last = behind == text.end && self.texts.len() == 1;
-        let node = match name {
+        let place = match name {
             b"." => None,
-            b".." if self.here.node.id() == self.root.id() && !wrong!(DotsLeaveTheRoot) => None,
-            b".." => Some(self.here.node.parent_by(by)?),
+            b".." if self.here.place.same(&self.root) && !wrong!(DotsLeaveTheRoot) => None,
+            b".." => Some(self.mounts.parent_by(by, &self.here.place)?),
             name => {
                 let wants_a_folder = is_last && self.wants.or(text.wants()) == Wants::AFolder;
                 let makes = matches!(self.last, Last::Make { .. });
@@ -388,31 +399,31 @@ impl<'p, S: Sys> Walk<'p, S> {
                     return Err(Errno::EISDIR.into());
                 }
                 let name = Name::new(name).map_err(no_name)?;
-                let node = self.here.node.lookup_by(by, name)?;
-                if node.is_none() {
+                let place = self.mounts.lookup_by(by, &self.here.place, name)?;
+                if place.is_none() {
                     if !is_last {
                         return Err(Errno::ENOENT.into());
                     }
                     self.passes(behind);
                     return Ok(One::End(End::Nothing));
                 }
-                node
+                place
             }
         };
         self.passes(behind);
-        match node {
-            Some(node) => self.comes_to(by, node),
+        match place {
+            Some(place) => self.comes_to(by, place),
             None => Ok(One::Name),
         }
     }
     /// The name before led there.
-    fn comes_to(&mut self, by: &mut impl Loader<S>, node: Node<S>) -> Result<One, WalkEnd> {
-        let attr = node.attr_by(by)?;
+    fn comes_to(&mut self, by: &mut impl Loader<S>, place: Place<S>) -> Result<One, WalkEnd> {
+        let attr = place.attr_by(by)?;
         let goes_on = !self.texts.is_empty() || self.wants == Wants::AFolder;
         if attr.kind == Kind::Link && (goes_on || self.last.follows()) {
-            return self.follows(by, &node);
+            return self.follows(by, &place);
         }
-        self.here = There { node, attr };
+        self.here = There { place, attr };
         Ok(One::Name)
     }
     /// The text on top is done up to that place.
@@ -432,7 +443,7 @@ impl<'p, S: Sys> Walk<'p, S> {
         }
     }
     /// A link's own folder is where its way begins, unless that begins with a slash.
-    fn follows(&mut self, by: &mut impl Loader<S>, link: &Node<S>) -> Result<One, WalkEnd> {
+    fn follows(&mut self, by: &mut impl Loader<S>, link: &Place<S>) -> Result<One, WalkEnd> {
         self.links = self.links.saturating_add(1);
         let one_more = u32::from(wrong!(FortyOneLinks));
         if self.links > MOST_LINKS.saturating_add(one_more) {
@@ -451,12 +462,12 @@ impl<'p, S: Sys> Walk<'p, S> {
         if way.starts_with(b"/") {
             let mut root = self.root.clone();
             if wrong!(AnAbsoluteLinkLeaves) {
-                while let Some(its) = root.called_by(by)? {
+                while let Some(its) = self.mounts.called_by(by, &root)? {
                     root = its.above
                 }
             }
             self.here.attr = root.attr_by(by)?;
-            self.here.node = root
+            self.here.place = root
         }
         by.with(|at, _| self.goes_by(at, Words::Link(way)))?;
         Ok(One::Link)
@@ -504,38 +515,51 @@ pub(crate) fn may_with(who: Who, file: Mode, want: Wanted) -> Result<(), Errno> 
 }
 
 /// A root, and a folder to begin in.
-pub(crate) struct Place<S: Sys> {
-    pub(crate) root: Node<S>,
-    pub(crate) folder: Node<S>,
+pub(crate) struct Location<S: Sys> {
+    pub(crate) root: Place<S>,
+    pub(crate) folder: Place<S>,
 }
-impl<S: Sys> Clone for Place<S> {
+impl<S: Sys> Clone for Location<S> {
     fn clone(&self) -> Self {
         let (root, folder) = (self.root.clone(), self.folder.clone());
-        Place { root, folder }
+        Location { root, folder }
     }
 }
-impl<S: Sys> Law for Place<S> {
+impl<S: Sys> Law for Location<S> {
     /// The folder is in the root. Whoever sets one has just come from there.
     fn settle<L: Level>(&mut self, _: &mut At<'_, L>) {}
 }
-/// Where a process is: chdir(2).
-pub(crate) struct OfProcess<S: Sys>(Locked<Place<S>, ObjectL, S>);
+/// Where a process is: chdir(2), and the container's mount table.
+pub(crate) struct OfProcess<S: Sys> {
+    mounts: Ref<Mounts<S>>,
+    location: Locked<Location<S>, ObjectL, S>,
+}
 impl<S: Sys> OfProcess<S> {
-    /// In the root of the image.
-    pub(crate) fn new(root: Node<S>) -> OfProcess<S> {
+    /// In the root of the mount table.
+    pub(crate) fn new(mounts: Ref<Mounts<S>>) -> OfProcess<S> {
+        let root = mounts.root();
         let folder = root.clone();
-        OfProcess(Locked::new(Place { root, folder }))
+        OfProcess {
+            mounts,
+            location: Locked::new(Location { root, folder }),
+        }
     }
-    /// For a child: fork(2). It goes its own ways from then on.
+    /// For a child: fork(2). Shares the mount table and goes its own ways from then on.
     pub(crate) fn copy<H: Level>(&self, at: &mut At<'_, H>) -> OfProcess<S> {
-        OfProcess(Locked::new(self.now(at)))
+        OfProcess {
+            mounts: self.mounts.clone(),
+            location: Locked::new(self.now(at)),
+        }
+    }
+    pub(crate) fn mounts(&self) -> &Mounts<S> {
+        &self.mounts
     }
     /// Both in one hold, so nobody gets the root of one moment and the folder of another.
-    pub(crate) fn now<H: Level>(&self, at: &mut At<'_, H>) -> Place<S> {
-        self.0.with(at, |now, _| now.clone())
+    pub(crate) fn now<H: Level>(&self, at: &mut At<'_, H>) -> Location<S> {
+        self.location.with(at, |now, _| now.clone())
     }
-    pub(crate) fn goes_to<H: Level>(&self, at: &mut At<'_, H>, folder: Node<S>) {
-        self.0.with(at, |now, _| now.folder = folder)
+    pub(crate) fn goes_to<H: Level>(&self, at: &mut At<'_, H>, folder: Place<S>) {
+        self.location.with(at, |now, _| now.folder = folder)
     }
 }
 
@@ -545,13 +569,14 @@ impl<S: Sys> OfProcess<S> {
 /// Bare: a path, as the program gets it.
 pub(crate) fn way_to<S: Sys>(
     by: &mut impl Loader<S>,
-    Place { root, folder }: Place<S>,
+    mounts: &Mounts<S>,
+    Location { root, folder }: Location<S>,
 ) -> Result<Array<u8, S>, WalkEnd> {
     // It climbs from folder to folder, so this grows from the end to the front.
     let (mut here, mut way) = (folder, Array::new());
     puts(by, &mut way, b"\0")?;
-    while here.id() != root.id() {
-        let above = here.called_by(by)?;
+    while !here.same(&root) {
+        let above = mounts.called_by(by, &here)?;
         let Some(Called { above, name }) = above else {
             break;
         };
