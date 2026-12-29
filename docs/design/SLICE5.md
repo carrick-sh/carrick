@@ -91,7 +91,7 @@ Not in it: N6 (memory after N and 2N rounds), because the runner checks that aro
 | **5.3** | Signals and threads | **all but five programs** of the list, which wait for 5.10 and 5.4. The law has a test of 2,000 orders, and no loom model | 5.F, 5.2 |
 | **5.4** | Values, queues, and waiting for a signal | no | 5.3 |
 | **5.5** | Stop and continue | no. A signal that stops counts as unwritten | 5.3, 5.10's `stat` |
-| **5.6** | Waiting for many: `poll`, `select`, `eventfd` | `poll` for one descriptor without a time | 5.F, the lock's split |
+| **5.6** | Waiting for many: `poll`, `select`, `eventfd` | `poll` and `ppoll` | 5.F, the lock's split |
 | **5.7** | `epoll` | no | 5.6 |
 | **5.W** | The wall clock's gate, with one alarm, and the body of `wait_or_any` | `wall_waiters`, whose sleepers all wake when the clock is set | 5.F, 5.2, and a review of its page |
 | **5.8** | Timers | the clocks, and how much CPU time is used | 5.F, 5.W |
@@ -111,7 +111,7 @@ Not in it: N6 (memory after N and 2N rounds), because the runner checks that aro
 | **5.2** | `signal.rs`, `signal/deliver.rs`, `linux.rs` | `carrick-mem/src/space.rs`, `carrick-kernel/src/role.rs`, both `carrick-cpu-*` |
 | **5.3, 5.4** | `signal.rs`, `signal/state.rs`, *`signal/queue.rs`* | `carrick-kernel/src/model/family.rs` |
 | **5.5** | *`stop.rs`*, `family.rs`, `process.rs` | – |
-| **5.6** | *`marks.rs`, `eventfd.rs`*, `files.rs`, `pipe.rs`, `write.rs`, `args.rs` | `carrick-sync/src/gate.rs` |
+| **5.6** | *`polls.rs`, `eventfd.rs`*, `files.rs`, `pipe.rs`, `args.rs` | `carrick-sync/src/gate.rs`, `carrick-mem/src/collections.rs` |
 | **5.7** | *`epoll.rs`*, `descriptors.rs` | a neutral crate for the waiting set; *`carrick-linux-abi/src/epoll.rs`* |
 | **5.W** | `sleep.rs`, `futex.rs` | `carrick-kernel/src/time.rs`, `carrick-sync/src/gate.rs` |
 | **5.8** | *`timers.rs`*, `sleep.rs` | `carrick-kernel/src/{time,sched}.rs`; *`carrick-linux-abi/src/itimer.rs`* |
@@ -280,7 +280,7 @@ So 5.F gets the signature of `wait_or_any`: a gate with its look under the lock,
 
 | Signature of the first draft | Now |
 |---|---|
-| `Marks`, `News`, `Sees`, `Found` | **Right,** and still needed. `Marks` takes `Seen`'s place at each end of a pipe |
+| `Marks`, `News`, `Sees`, `Found` | **Wrong, and gone** (29 December 2026, #5400). A second state beside a thing's own would have to be kept in step with it. Each thing keeps its one gate, and its `State` says what a look finds |
 | `Shown` | **Not in 5.F.** What a descriptor stands for belongs to the one file layer (#5439), so it comes with that |
 | `WatchL = Rank<55>` | **Right.** It stays the kernel's lock |
 | `MarksL = Rank<65>` | **Wrong, and gone.** After the split only an `ObjectL` has a lock of its own. Marks at another rank would put every pipe back under the kernel's lock. `Marks` are `ObjectL`, as `Seen` is. Nobody needs marks under another object's lock |
@@ -522,11 +522,15 @@ On Linux the child sends its SIGCHLD for a continue itself, once it runs, and a 
 
 ### 5.6 Waiting for many: `poll`, `select`, `eventfd`
 
-*Files:* `marks.rs`, `eventfd.rs` (new), `files.rs`, `descriptors.rs`, `pipe.rs`, `write.rs`, `carrick-sync/src/gate.rs`.
+*Files:* `polls.rs`, `eventfd.rs` (new), `files.rs`, `descriptors.rs`, `pipe.rs`, `carrick-sync/src/gate.rs`, `carrick-mem/src/collections.rs`.
 
-- **Everything that can be waited for has a `Gate<Marks, ObjectL>`,** and shows there what is true now. A pipe has one for each end. It updates them at the end of each turn, as it does `seen` today *(code: `pipe.rs`)*, so nobody sees a pipe half changed. `seen` goes: the readers' line sleeps at the marks too.
-- **`poll` is `wait_any` over one `Watch` for each descriptor.** The watches lie in the heap, pinned, in one array with the list. `wait_any` takes a slice of references today; for 10,000 descriptors that would be one more array, so the set gives its n-th watch instead.
-- **Joining 10,000 queues is no single hold.** With the split each join is a hold of that object's own lock. Until then each opens the kernel's lock in between, and a `breathe` comes after every 64.
+- **Everything that can be waited for keeps its own gate,** the one that its readers and writers sleep at, and there is no second state beside it. A pipe has one for each end, an input its stream's *(page: #5400)*.
+- **A wake says only "look again".** A round looks at every descriptor by its number. If something is ready, or there's no time, that is the answer. Otherwise the thread joins all gates, sleeps, leaves all of them, and looks again with the same end of its time. Somebody else may have read the byte meanwhile, and then it sleeps once more.
+- **Nothing else is waited for between the first join and the last leave.** A thread has one word, and it says what it waits for. Only joins, leaves and giving way come in between. The files' counts and the program's memory come before or after. `Word::arm` stops the kernel if somebody waits there all the same.
+- **No gate with an order can be polled.** There the first who can't go holds up all behind it, so a poller there would never hear. `Watch::new` doesn't build for such a state.
+- **Whoever lines up may have to be heard:** a poll of an input makes the kernel ask the host for bytes. `State::comes` says so to the state, in the hold of the join. It changes only the state itself.
+- **`poll` is `wait_any` over one `Watch` for each descriptor.** The watches lie in the heap, pinned, in one array with the list. `wait_any` takes a slice of references today; for 10,000 descriptors that would be one more array, so the set gives its n-th watch instead *(built: `Pinned`)*. The lists count for the container.
+- **Joining 10,000 queues is no single hold.** Each join is a hold of that object's own lock, and after every 64 the thread gives way, as it joins and as it leaves.
 - **The first look asks nobody to wait.** If something is ready, no watch joins, and there's no wake and no request.
 - **Each descriptor counts once for each line of the list,** also if it's there twice. −1 is skipped, a closed one is `POLLNVAL`, and `POLLHUP` and `POLLERR` come unasked (poll(2)).
 - **The files stay open while it waits.** `poll` holds a reference to each. If another thread closes one, `poll` goes on with it. select(2) calls the result unspecified. On Linux the close itself wakes nobody, and then the number is looked up again: with a byte for the old file, or when the time is over, the answer was `POLLNVAL` *(record: `epoll_numbers threads`)*. We do the same.
@@ -536,7 +540,7 @@ On Linux the child sends its SIGCHLD for a continue itself, once it runs, and a 
 
 **What a wait costs:** joining and leaving each queue, so it grows with the list, as on Linux. There, 10,000 took 814 µs for one round, and an epoll set with as many 5.2 µs *(asked once)*.
 
-*Tests:* `polls`, `ppollunblock`, `selectnfds`, `selecttimeout`, `eventfdsignalmatrix` once 5.9 is there, `pipelargewrite`, `forkexecstorm`. **It needs a page** for `Marks` in the pipe, because that changes who wakes a poller, and for a gate that wakes in portions: 64 in one hold, and the rest in the next. 5.7 and 5.9 use that too, and it changes how a gate wakes. So it gets a model in `carrick-sync`: somebody joins or leaves between two portions, and nobody is missed. *Models:* the pipe's own and `wait_any`'s in `carrick-sync` must hold as they are, and `marks` is new: a pipe's end that changes beside a `poll` over both ends. *Miri:* the pinned watches, with a kill in the middle of joining. *Planted:* `PollJoinsWhatIsReady`, `AWatchStaysBehind`, `HupHasToBeAsked`, `MarksComeAfterTheTurn`, `TheSecondLineIsForgotten`.
+*Tests:* `polls`, `ppollunblock`, `selectnfds`, `selecttimeout`, `eventfdsignalmatrix` once 5.9 is there, `pipelargewrite`, `forkexecstorm`. **It has a page** (#5400). **5.7 needs one** for a gate that wakes in portions: 64 in one hold, and the rest in the next. 5.9 uses that too, and it changes how a gate wakes. The same page says how the news of an epoll set comes to these gates. So it gets a model in `carrick-sync`: somebody joins or leaves between two portions, and nobody is missed. *Models:* the pipe's own and `wait_any`'s in `carrick-sync` must hold as they are, and one is new: a thread waits for bytes of one pipe and room in another *(built: `one_thread_at_two_pipes`)*. *Miri:* the pinned watches, with a kill in the middle of joining. *Planted:* `AnyStays`, `HupHasToBeAsked`, `AWakeIsAnAnswer`, `OnlyTheFirstIsJoined`, `ALongWaitKeepsItsCpu`, `ALongWaitIsFree`. *If it has to be faster:* begin with the first look over many descriptors of which none is ever ready, and not with the gates.
 
 ### 5.7 `epoll`
 

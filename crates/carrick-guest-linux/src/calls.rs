@@ -755,7 +755,7 @@ fn an_output_closes_and_nothing_follows(beside_a_busy_program: bool) {
 fn an_unwritten_case_is_counted() {
     alone("calls::an_unwritten_case_is_counted", || {
         let mut host = boot();
-        // It wants to read from descriptor 1, and that is never ready. Then 5 seconds.
+        // It asks an output for bytes, and nobody has written how to wait there. Then 5 seconds.
         let data = [1u64 | 1 << 32, 5, 0];
         let (list, time) = (DATA, DATA + 8);
         const O_DIRECT: u32 = 0o40000;
@@ -768,7 +768,6 @@ fn an_unwritten_case_is_counted() {
             call(SYS_POLL, [list, 1, u32::MAX]),
             call(SYS_PPOLL, [list, 1, time]),
             call(SYS_PPOLL, [list, 1, 0]),
-            call(SYS_POLL, [list, 0, 5]),
             call(SYS_FCNTL, [0, F_GETLK, DATA]),
             set(0, O_NOATIME),
             set(1, O_DIRECT),

@@ -4,7 +4,7 @@
 //! Its copy is in pages that may lie anywhere, because so many frames side by side are often not there. And whoever goes through
 //! it gives way after each page, with [`Cx::in_portions`].
 use crate::{args::not_copied, linux::Early};
-use carrick_arch::PAGE;
+use carrick_arch::{PAGE, Pages};
 use carrick_kernel::Cx;
 use carrick_linux_abi::Errno;
 use carrick_mem::{Array, Map, NoMemory, Sys, Transfer, UserRange, Vacant};
@@ -68,12 +68,9 @@ impl<T: Record, S: Sys> LongList<T, S> {
         }
         Ok(LongList { range, pages })
     }
-    /// The record of a list that has only one.
-    pub(crate) fn only_one(&mut self) -> Option<&mut T> {
-        if self.range.len() != size_of::<T>() {
-            return None;
-        }
-        self.pages.get_mut(&Nth(0))?.first_mut()
+    /// So many frames hold it.
+    pub(crate) fn pages(&self) -> Pages {
+        Pages(self.range.len().div_ceil(Self::PART.get()))
     }
     /// One page after the other, and where in the program it came from.
     pub(crate) fn each_page(

@@ -46,6 +46,8 @@ mod handlers;
 mod holds;
 #[path = "fake_linux/meetings.rs"]
 mod meetings;
+#[path = "fake_linux/poll_lists.rs"]
+mod poll_lists;
 #[path = "fake_linux/polls.rs"]
 mod polls;
 #[path = "fake_linux/rights.rs"]

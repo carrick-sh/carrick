@@ -28,7 +28,7 @@ use carrick_mem::{
 };
 use carrick_sync::{
     At, Current, Drain, Ended, Gate, Level, MayWaitForever, Mutex, ObjectL, PositionL, SizeL,
-    State, Top, Until,
+    State, Top, Until, Watch,
 };
 use carrick_wire::{Racy, check, must, wrong};
 use core::ops::Range;
@@ -162,6 +162,9 @@ pub enum Awaits {
     Something,
     /// Nothing can come any more. Whoever only looks hears that, whatever it has asked for.
     TheEnd,
+    /// Planted mistake `AWatcherIsBlindAfterAFailedWrite`.
+    #[cfg(carrick_planted)]
+    Shown,
 }
 impl State for Seen {
     type Shared = ();
@@ -173,6 +176,8 @@ impl State for Seen {
         match awaits {
             Awaits::Something => self.there == There::Something || self.others_gone,
             Awaits::TheEnd => self.others_gone,
+            #[cfg(carrick_planted)]
+            Awaits::Shown => self.shown().ready(&(), &Awaits::Something),
         }
     }
     fn take(&mut self, _: &(), _: &Awaits) -> Seen {
@@ -226,21 +231,14 @@ impl<S: Sys> Side<S> {
     fn look<H: Level>(&self, at: &mut At<'_, H>) -> Seen {
         self.seen.with(at, |seen, _| *seen).shown()
     }
-    /// Sleeps for somebody who takes nothing, and says what is there then. It has no lock meanwhile, and no place in the line.
-    fn watches(
-        &self,
-        at: &mut At<'_, Top>,
-        me: &Current<'_, S>,
-        awaits: Awaits,
-        until: Until,
-    ) -> Result<Seen, Ended> {
-        let seen = if wrong!(AWatcherStandsInLine) {
-            let waits = |(): &mut (), at: &mut At<'_, _>| self.seen.wait(at, me, awaits, until);
-            self.line.with(at, me, until, waits)??
-        } else {
-            self.seen.wait(at, me, awaits, until)?
+    /// For somebody who takes nothing. It has no place in the line.
+    fn watch<'a>(&'a self, me: &Current<'a, S>, awaits: Awaits) -> Watch<'a, Seen, ObjectL, S> {
+        #[cfg(carrick_planted)]
+        let awaits = match awaits {
+            Awaits::Something if wrong!(AWatcherIsBlindAfterAFailedWrite) => Awaits::Shown,
+            Awaits::Something | Awaits::TheEnd | Awaits::Shown => awaits,
         };
-        Ok(seen.shown())
+        Watch::new(&self.seen, me, awaits)
     }
 }
 
@@ -625,15 +623,10 @@ impl<S: Sys> Reader<S> {
     pub fn look<H: Level>(&self, at: &mut At<'_, H>) -> Seen {
         self.0.readers.look(at)
     }
-    /// Sleeps until there is what it awaits, takes nothing, and says all that is there then.
-    pub fn watches(
-        &self,
-        at: &mut At<'_, Top>,
-        me: &Current<'_, S>,
-        awaits: Awaits,
-        until: Until,
-    ) -> Result<Seen, Ended> {
-        self.0.readers.watches(at, me, awaits, until)
+    /// For one of several things that a thread waits for. It takes nothing, and is over once there is what it awaits. That may be gone again by
+    /// the time of a [look](Reader::look).
+    pub fn watch<'a>(&'a self, me: &Current<'a, S>, awaits: Awaits) -> Watch<'a, Seen, ObjectL, S> {
+        self.0.readers.watch(me, awaits)
     }
     /// Nobody reads any more. What is there stays until the writing end closes too, and so does what this side sees.
     pub fn close(&self, at: &mut At<'_, Drain>) {
@@ -700,15 +693,9 @@ impl<S: Sys> Writer<S> {
     pub fn look<H: Level>(&self, at: &mut At<'_, H>) -> Seen {
         self.0.writers.look(at)
     }
-    /// As for a [reading end](Reader::watches).
-    pub fn watches(
-        &self,
-        at: &mut At<'_, Top>,
-        me: &Current<'_, S>,
-        awaits: Awaits,
-        until: Until,
-    ) -> Result<Seen, Ended> {
-        self.0.writers.watches(at, me, awaits, until)
+    /// As for a [reading end](Reader::watch).
+    pub fn watch<'a>(&'a self, me: &Current<'a, S>, awaits: Awaits) -> Watch<'a, Seen, ObjectL, S> {
+        self.0.writers.watch(me, awaits)
     }
     /// Nobody writes any more. What is there can still be read.
     pub fn close(&self, at: &mut At<'_, Drain>) {

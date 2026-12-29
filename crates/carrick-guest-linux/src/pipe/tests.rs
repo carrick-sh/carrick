@@ -18,8 +18,10 @@ use carrick_ladder::{
 };
 use carrick_linux_abi::{Access, CloseOnExec, Fd, Limit};
 use carrick_mem::{Pool, Space};
+use carrick_sync::{Watched, wait_any};
 use carrick_wire::{Count, Racy};
 use std::{
+    pin::{Pin, pin},
     sync::{LazyLock, Mutex as HostMutex},
     thread::yield_now,
     vec,
@@ -732,15 +734,23 @@ fn what_comes_as_a_poller_falls_asleep() {
                 };
                 drop(other);
                 program.drain();
+                // As in every `poll`.
+                let counts = wanted.with(PollEvent::ERR).with(PollEvent::HUP);
                 let polls = |program: &mut Program| {
-                    let until = Until::default();
-                    if let What::Reading(end) = its.what() {
-                        return end.polls(program.at, program.me, wanted, until);
-                    }
-                    let What::Writing(end) = its.what() else {
-                        panic!("not an end of a pipe")
+                    let watch = match its.what() {
+                        What::Reading(end) => end.watch(program.me, counts),
+                        What::Writing(end) => end.watch(program.me, counts),
+                        What::Null(_)
+                        | What::Input(_)
+                        | What::Output(_)
+                        | What::File(..)
+                        | What::Folder(..)
+                        | What::Place(_) => panic!("not an end of a pipe"),
                     };
-                    end.polls(program.at, program.me, wanted, until)
+                    let watch = pin!(watch.expect("something of that may come"));
+                    let set = [watch.as_ref() as Pin<&dyn Watched<_>>];
+                    wait_any(program.at, program.me, &set, Until::default())?;
+                    Ok::<_, Ended>(its.found(program.at))
                 };
                 let found = program.stops_at(ASLEEP, &meeting, 2, polls);
                 assert_eq!(found.ok(), finds, "{end:?}: {name}");

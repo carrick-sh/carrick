@@ -12,13 +12,13 @@ use carrick_arch::PAGE;
 use carrick_mem::{AccessError, Buffer, NoMemory, Pooled, Ref, Sys, Transfer, UserRange};
 use carrick_sync::{
     At, Current, Drain, Ended, Gate, Level, MayWaitForever, Node, ObjectL, Observer, State, Top,
-    Until,
+    Until, Watch, Watched,
 };
 use carrick_wire::{
     Gpa, HostError, News, Offer, Racy, Reply, Request, Span, StreamId, check, index, low_half,
     must, stop, wrong,
 };
-use core::{convert::Infallible, hint::spin_loop};
+use core::hint::spin_loop;
 pub use inbox::*;
 
 /// A program's end. When the last one goes, the channel sends what is queued, and closes.
@@ -421,27 +421,22 @@ impl<S: Sys> Stream<S> {
     /// Sleeps until a read would find something: bytes, or that no more will come. It needs no turn and takes nothing, so it goes on beside
     /// whoever reads those bytes.
     ///
-    /// The host hears that somebody wants bytes in the lock hold in which this queues. A moment before, somebody may have read all that the
-    /// host was asked for, and then nobody else would ask.
+    /// The host hears that somebody wants bytes in the lock hold in which this queues: [`comes`](State::comes). A moment before, somebody may
+    /// have read all that the host was asked for, and then nobody else would ask.
     pub fn wait_for_bytes<H: MayWaitForever>(
         &self,
         at: &mut At<'_, H>,
         me: &Current<'_, S>,
         until: Until,
     ) -> Result<Found, Ended> {
-        let wants = |flow: &mut Flow<S>, _: &mut At<'_, _>| {
-            let inbox = &mut flow.incoming_mut().inbox;
-            if inbox.found() == Found::Nothing && !wrong!(WhoeverWaitsHasAsked) {
-                inbox.want()
-            }
-            Ok::<_, Infallible>(())
-        };
-        let gate = &self.channel.gate;
-        let Ok(got) = gate.wait_unless(at, me, FlowWant::Look, until, wants);
-        match got? {
+        match self.channel.gate.wait(at, me, FlowWant::Look, until)? {
             FlowGot::Seen(found) => Ok(found),
             FlowGot::ToAsk(_) | FlowGot::Out(_) | FlowGot::In(_) | FlowGot::LetGo => stop(ANOTHER),
         }
+    }
+    /// The same as one of several things that a thread waits for. [`look_for_bytes`](Stream::look_for_bytes) says what is there then.
+    pub fn watch_for_bytes<'a>(&'a self, me: &Current<'a, S>) -> impl Watched<S> + 'a {
+        Watch::new(&self.channel.gate, me, FlowWant::Look)
     }
 }
 /// How much room a write of so many bytes wants before it begins.
@@ -1031,6 +1026,14 @@ impl<S: Sys> State for Flow<S> {
             FlowWant::Look => FlowGot::Seen(self.incoming().inbox.found()),
             FlowWant::LetGo | FlowWant::Freed => FlowGot::LetGo,
         }
+    }
+    /// Whoever wants to know when bytes come lines up because there are none. The channel sleeps here too, and asks the host for some.
+    fn comes(&mut self, want: &FlowWant) -> bool {
+        let looks = matches!(want, FlowWant::Look) && !wrong!(WhoeverWaitsHasAsked);
+        if looks {
+            self.incoming_mut().inbox.want()
+        }
+        looks
     }
 }
 impl<S: Sys> Flow<S> {

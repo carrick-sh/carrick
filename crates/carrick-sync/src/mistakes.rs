@@ -162,6 +162,10 @@ carrick_wire::mistakes! {
     /// A thread that waits for several lines up, and nobody hears that somebody waits for this.
     AWatchAsksNobody => ["carrick-sync model::threads::many::whoever_lines_up_among_several_is_heard"
         says "I2: somebody waits for what is there"];
+    /// Waiting on several, a thread hears only of the first.
+    OnlyTheFirstIsJoined => ["carrick-kernel model::pipes::many::one_thread_at_two_pipes"
+        says "a thread sleeps for ever",
+        "carrick-ladder poll_lists::a_poll_of_several_sleeps_until_one_comes" says "the last one's bytes come"];
     /// Waiting on many, a thread keeps its CPU until it has gone through all of them.
     ALongWaitKeepsItsCpu => ["carrick-sync model::threads::many::a_long_wait_gives_way"
         says "how often a long wait gives way"];

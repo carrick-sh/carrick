@@ -33,8 +33,9 @@ use carrick_linux_abi::{
 use carrick_mem::{NoMemory, Ref, Sys, Tally, Transfer, UserRange};
 use carrick_sync::{
     At, Current, Drain, Ended, Law, Level, Locked, MayWaitForever, ObjectL, SizeL, Top, Until,
+    Watch,
 };
-use carrick_wire::{must, wrong};
+use carrick_wire::{check, must, wrong};
 
 /// No other pipe of this kernel ever had this number.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -98,14 +99,17 @@ impl Polled {
         }
     }
 }
-/// Until when somebody sleeps who polls for `wanted`.
-fn awaits(says: &Polled, wanted: PollEvents) -> Awaits {
-    let asks = says.there.only(wanted) != PollEvents::NONE;
-    if asks || wrong!(APollForTheEndHearsOfBytes) {
-        Awaits::Something
-    } else {
-        Awaits::TheEnd
+/// Until when somebody sleeps for whom this counts. `None` if nothing of it ever comes.
+fn awaits(says: &Polled, counts: PollEvents) -> Option<Awaits> {
+    if says.there.only(counts) != PollEvents::NONE || wrong!(APollForTheEndHearsOfBytes) {
+        // The end wakes them too, so it has to count, or they would never sleep.
+        check(
+            counts.has(says.gone),
+            "somebody waits for bytes or room, and not for the end",
+        );
+        return Some(Awaits::Something);
     }
+    counts.has(says.gone).then_some(Awaits::TheEnd)
 }
 
 /// Why a pipe took or gave nothing.
@@ -184,17 +188,13 @@ impl<S: Sys> Reading<S> {
     pub(crate) fn look<H: Level>(&self, at: &mut At<'_, H>) -> PollEvents {
         Self::POLLED.of(self.end.look(at))
     }
-    /// Sleeps until poll(2) finds something of `wanted` or the end, and says all that it finds then.
-    pub(crate) fn polls(
-        &self,
-        at: &mut At<'_, Top>,
-        me: &Current<'_, S>,
-        wanted: PollEvents,
-        until: Until,
-    ) -> Result<PollEvents, Ended> {
-        let awaits = awaits(&Self::POLLED, wanted);
-        let seen = self.end.watches(at, me, awaits, until)?;
-        Ok(Self::POLLED.of(seen))
+    /// Wakes whoever waits once poll(2) finds something of what counts here. `None` if it never does.
+    pub(crate) fn watch<'a>(
+        &'a self,
+        me: &Current<'a, S>,
+        counts: PollEvents,
+    ) -> Option<Watch<'a, Seen, ObjectL, S>> {
+        Some(self.end.watch(me, awaits(&Self::POLLED, counts)?))
     }
     pub(crate) fn close(&self, at: &mut At<'_, Drain>) {
         self.end.close(at)
@@ -259,17 +259,13 @@ impl<S: Sys> Writing<S> {
     pub(crate) fn look<H: Level>(&self, at: &mut At<'_, H>) -> PollEvents {
         Self::POLLED.of(self.end.look(at))
     }
-    /// As for a [reading end](Reading::polls).
-    pub(crate) fn polls(
-        &self,
-        at: &mut At<'_, Top>,
-        me: &Current<'_, S>,
-        wanted: PollEvents,
-        until: Until,
-    ) -> Result<PollEvents, Ended> {
-        let awaits = awaits(&Self::POLLED, wanted);
-        let seen = self.end.watches(at, me, awaits, until)?;
-        Ok(Self::POLLED.of(seen))
+    /// As for a [reading end](Reading::watch).
+    pub(crate) fn watch<'a>(
+        &'a self,
+        me: &Current<'a, S>,
+        counts: PollEvents,
+    ) -> Option<Watch<'a, Seen, ObjectL, S>> {
+        Some(self.end.watch(me, awaits(&Self::POLLED, counts)?))
     }
     pub(crate) fn close(&self, at: &mut At<'_, Drain>) {
         self.end.close(at)

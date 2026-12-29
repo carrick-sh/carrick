@@ -1905,7 +1905,7 @@ pub fn wait_any_of<P: Platform>(
         at,
         set,
         usize::MAX,
-        |at, w| unsafe { w.join(at, me) } || !me.word().waiting(),
+        |at, w| unsafe { w.join(at, me) } || !me.word().waiting() || wrong!(OnlyTheFirstIsJoined),
     );
     sleep(at, me, until.deadline);
     let mut won = None;

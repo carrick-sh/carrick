@@ -26,10 +26,26 @@ carrick_wire::mistakes! {
     ALongForkNeverBreathes => ["carrick-ladder a_long_fork_gives_way"
         says "a long fork gives way"];
     /// A `poll` that would have to wait says that nothing is ready, as if its time were up.
-    PollNeverWaits => ["carrick-guest-linux calls::an_unwritten_case_is_counted"
-        says "what isn't written"];
+    PollNeverWaits => ["carrick-ladder poll_lists::a_poll_of_several_sleeps_until_one_comes"
+        says "the first one's bytes come"];
+    /// A wake says "look again". Here it's the answer, and somebody else has read the byte meanwhile.
+    AWakeIsAnAnswer => ["carrick-ladder poll_lists::a_poll_of_several_sleeps_until_one_comes"
+        says "somebody else has the byte before it looks"];
+    /// Nobody hears that the other side has gone, unless they have asked for it.
+    HupHasToBeAsked => ["carrick-ladder polls::a_poll_sleeps_until_something_comes"
+        says "somebody waits for bytes or room, and not for the end"];
+    /// `ppoll` has no time to wait, and never lets a signal through.
+    ALookForgetsItsSet => ["carrick-ladder poll_lists::a_look_with_a_set_lets_a_signal_through"
+        says "a wait takes them in the order"];
+    /// The kernel keeps long lists for whoever sleeps in `poll`, and they count for nobody.
+    ALongWaitIsFree => ["carrick-ladder uses::a_sleeper_with_a_long_list_uses_more"
+        says "a long list counts for the container"];
+    /// `ppoll` says that all of its time is left, however long it slept.
+    APollSaysItsWholeTime => ["carrick-ladder poll_lists::a_wake_leaves_the_time_as_it_was"
+        says "how the parent ended"];
     /// A `poll` with a time limit sleeps as if it had none.
-    ATimeLimitIsForEver => ["carrick-ladder polls::what_no_poll_can_wait_for_yet" says "how it ended"];
+    ATimeLimitIsForEver => ["carrick-ladder poll_lists::the_time_of_a_poll_ends_with_its_tick"
+        says "a tick too late"];
     /// Nobody wants an input's bytes, and its end can't show before they are read. A `poll` waits for that end all the same.
     AnyPollOfAnInputWaits => ["carrick-ladder polls::what_no_poll_can_wait_for_yet" says "how it ended"];
     /// The end of a pipe has `O_NONBLOCK`, and a `poll` of it doesn't wait. A program that waits with `poll` and then reads would run in

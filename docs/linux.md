@@ -62,12 +62,6 @@ on x86-64, and the others on both CPUs:
   shell with pipelines, loops, `$(...)` and `read`. Some ask for something that is missing, and
   most of those go on without it.
 
-- **`read -t` in Alpine's shell** doesn't wait yet. Its small programs and its shell are Busybox,
-  and that asks `poll` with a time limit, which answers ENOSYS here. Busybox takes that for the
-  end of the input: `read -t 5 line` ends with 1 at once if nothing is there yet. `read` without
-  `-t` waits as on Linux. Debian's `sh` has no `-t`. `bash` asks `pselect6`, which isn't there
-  either, and says so.
-
 An x86-64 host must have a CPU of the level x86-64-v3, or no machine starts on it. An
 arm64 host must have floating point, vectors, AES with PMULL, SHA-1, SHA-256, CRC32 and
 the atomic instructions of LSE, as every Mac with an M1 or newer has. The error names what
@@ -160,9 +154,9 @@ These work, within the limits that are named, and on both CPUs unless it says ot
 
 - **`fadvise64`:** It takes any advice that Linux knows, and does nothing. All of an image is in memory.
 
-- **`poll`, only on x86-64:** It looks at any list. It waits for one thing only: a list with one descriptor, an end of a pipe or the program's input, and no time limit. ENOSYS if nothing is ready and it would have to wait for more than that: for several descriptors, for none, up to a time limit, for an input that nobody asks for its bytes, for room in an output that is full, or for a file, a folder, the null device or an output that is asked for what it never says. As on Linux, a list may have as many entries as the limit for open files says, so 524,288 at most. See "Which programs start" for what Busybox makes of an ENOSYS.
+- **`poll`, only on x86-64:** It looks at any list, and waits for any number of descriptors, also none, for as long as the call says. ENOSYS, if nothing is ready and one of them can't be waited for yet: an input that nobody asks for its bytes, or an output that doesn't have now what the call wants. As on Linux, a list may have as many entries as the limit for open files says, so 524,288 at most. If another thread closes a descriptor in the list, nobody wakes for that, and the next look says `POLLNVAL`.
 
-- **`ppoll`:** The same. While it waits, the thread has the signal mask that the call brings. If it doesn't have to wait, that mask changes nothing yet: with a time of 0, Linux answers EINTR if the mask lets a signal through that was waiting.
+- **`ppoll`:** The same. While it waits, the thread has the signal mask that the call brings. With a time of 0 it is EINTR if the mask lets a signal through that was waiting, and nothing is ready.
 
 - **`socket`:** There are no sockets yet, so every family is EAFNOSUPPORT. As on Linux, an unknown flag comes before that, and is EINVAL. So is a type that there isn't, if the family has a number below 46, which Linux could know.
 

@@ -41,10 +41,6 @@ carrick_wire::mistakes! {
     HangUpTellsNoWriter => ["carrick-guest-linux pipe::tests::the_last_reader_goes_as_the_writers_fall_asleep" says "every CPU is idle",
         "carrick-kernel model::pipes::many::the_last_reader_goes" says "a thread sleeps for ever",
         "carrick-kernel model::pipes::ships::the_last_reader_goes" says "a thread sleeps for ever"];
-    /// Whoever polls has a place in the line. Those behind it wait until it goes, though there is something for them.
-    AWatcherStandsInLine => ["carrick-ladder polls::whoever_polls_holds_nobody_up" says "nobody has come to place 3",
-        "carrick-kernel model::pipes::many::a_watcher_beside_a_reader" says "a thread sleeps for ever",
-        "carrick-kernel model::pipes::ships::a_watcher_beside_a_reader" says "a thread sleeps for ever"];
     /// `FIONREAD` counts only what the first page of a pipe has. Whoever makes a buffer as large as that reads too little.
     OnlyTheFirstPageIsReady => [
         "carrick-guest-linux files::tests::ioctl_says_what_linux_said" says "how much there is to read",

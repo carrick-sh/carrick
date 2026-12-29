@@ -1,4 +1,5 @@
-//! `poll` and `ppoll` for one descriptor and without a time limit: what lets them go on, what they find then, and what ends them. poll(2);
+//! `poll` and `ppoll` for one descriptor and without a time limit: what lets them go on, what they find then, and what ends them. `poll_lists.rs`
+//! has longer lists, and times. poll(2);
 //! `polls_one`, `polls_input` and `cuts` in `programs` ask real Linux.
 //!
 //! Each time the sleeper is asleep before anybody does anything about it, because a test lets the others go on only then. How it goes the other
@@ -6,10 +7,10 @@
 use super::cuts::{HUP as SIGHUP, INTO, OUT_OF, SORTS, USR1, number, set};
 use super::*;
 
-const POLL: u64 = 7;
+pub(super) const POLL: u64 = 7;
 /// What no call would find. So it shows whether the kernel has written there.
-const UNKNOWN: u64 = 0xa5a5;
-const NOTHING: u64 = 0;
+pub(super) const UNKNOWN: u64 = 0xa5a5;
+pub(super) const NOTHING: u64 = 0;
 /// Where a set for `ppoll` lies.
 const MEANWHILE: u32 = (OWN + 0x480) as u32;
 
@@ -52,19 +53,19 @@ impl Family {
         let answer = Errno::EINTR.into();
         self.asks_poll(which, [fd.into(), asked], answer, NOTHING)
     }
-    fn closes(&mut self, fd: u32) {
+    pub(super) fn closes(&mut self, fd: u32) {
         self.does([CLOSE, fd.into(), 0])
     }
-    fn gives_a_byte(&mut self) {
+    pub(super) fn gives_a_byte(&mut self) {
         self.moves(WRITE, [INTO, 1], FAR, bytes(1))
     }
-    fn takes_a_byte(&mut self) {
+    pub(super) fn takes_a_byte(&mut self) {
         self.moves(READ, [OUT_OF, 1], FAR, bytes(1))
     }
-    fn fills_the_pipe(&mut self) {
+    pub(super) fn fills_the_pipe(&mut self) {
         self.moves(WRITE, [INTO, FULL as u32], FAR, bytes(FULL))
     }
-    fn takes_a_page(&mut self) {
+    pub(super) fn takes_a_page(&mut self) {
         self.moves(READ, [OUT_OF, PAGE as u32], FAR, bytes(PAGE))
     }
 }
@@ -232,7 +233,8 @@ fn what_others_close_stays_open() {
     })
 }
 /// Whoever polls stands in nobody's way, and takes nothing. One waits for the end alone, one for bytes, and behind both somebody reads. A byte
-/// comes, and the reader has it. The first one sleeps on until the last writer goes.
+/// comes, and the reader has it. Whoever wanted it may see it before it's gone, and otherwise sleeps on until the next one comes. The first
+/// one sleeps on until the last writer goes.
 #[test]
 fn whoever_polls_holds_nobody_up() {
     let mut all = Family::new();
@@ -257,14 +259,17 @@ fn whoever_polls_holds_nobody_up() {
     all.comes_to(SECOND + 8);
     all.gives_a_byte();
     all.waits_for_a_good_one(5);
+    all.comes_to(SECOND + 16);
+    all.gives_a_byte();
     all.waits_for_a_good_one(3);
     all.waits_for_a_good_one(4);
-    all.comes_to(SECOND + 16);
+    all.comes_to(SECOND + 24);
     all.closes(INTO);
     all.waits_for_a_good_one(2);
     all.ends();
     alone("polls::whoever_polls_holds_nobody_up", || {
-        in_this_order(all, begins, &[FIRST, SECOND, SECOND + 8, SECOND + 16])
+        let places = [FIRST, SECOND, SECOND + 8, SECOND + 16, SECOND + 24];
+        in_this_order(all, begins, &places)
     })
 }
 
@@ -496,12 +501,10 @@ fn a_deadly_signal_ends_a_poll() {
         stop(one.host)
     })
 }
-/// Nobody has written yet how to wait for several descriptors, for a time, or for what isn't a pipe. Each of these says ENOSYS and is counted, and
-/// `docs/linux.md` has them. The set of a `ppoll` changes nothing then.
+/// Nobody has written yet how to wait for an output, or for an input's end alone. Each of these says ENOSYS and is counted, and `docs/linux.md`
+/// has them. The set of a `ppoll` changes nothing then, and nor does a time.
 #[test]
 fn what_no_poll_can_wait_for_yet() {
-    const TIME: u64 = OWN + 0x4c0;
-    const NOBODY: u64 = u32::MAX as u64;
     const PRI: u64 = 2;
     let half = |at: u64| u32::try_from(at).expect("half a register");
     let mut all = Family::new();
@@ -511,12 +514,11 @@ fn what_no_poll_can_wait_for_yet() {
     let no = || Answer::from(Errno::ENOSYS);
     let mut unwritten = 0;
     for [fd, asked] in [
-        // An input of which nobody wants the bytes, what is no descriptor, an output, and the null device.
+        // An input of which nobody wants the bytes, and an output.
         [0, NOTHING],
         [0, OUT],
-        [NOBODY, IN],
         [1, IN],
-        [2, PRI],
+        [1, PRI],
     ] {
         for which in [Which::Poll, Which::Ppoll, Which::WithASet(&[USR1])] {
             all.asks_poll(which, [fd, asked], no(), UNKNOWN);
@@ -524,23 +526,11 @@ fn what_no_poll_can_wait_for_yet() {
         }
     }
     all.finds_held_back(&[SIGHUP]);
-    // Two that could wait, one by one.
-    let one = 3 | IN << 32;
-    all.0.push(Step::Store(LIST, one));
-    all.0.push(Step::Store(LIST + 8, IN << 32));
-    all.0.push(Step::Store(TIME, 5));
-    all.0.push(Step::Store(TIME + 8, 0));
-    let old = |count, time| [POLL, with_a_third(half(LIST), time), count];
-    let new = |count, time| [PPOLL, with_a_third(half(LIST), time), count];
-    for call in [
-        old(2, u32::MAX),
-        new(2, 0),
-        old(1, 5000),
-        new(1, half(TIME)),
-        old(0, u32::MAX),
-        new(0, 0),
-    ] {
-        all.asks(call, no());
+    // The first one could wait, and has a time.
+    all.0.push(Step::Store(LIST, 3 | IN << 32));
+    all.0.push(Step::Store(LIST + 8, 1 | IN << 32));
+    for time in [5, u32::MAX] {
+        all.asks([POLL, with_a_third(half(LIST), time), 2], no());
         unwritten += 1
     }
     all.ends();
