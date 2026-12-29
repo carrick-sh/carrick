@@ -129,14 +129,6 @@ impl<S: Sys> Process<S> {
             account: Account::new(),
         }
     }
-    /// How it has ended, if that is over: [`closed`](Self::closed) for somebody who doesn't wait.
-    #[cfg(any(test, feature = "model"))]
-    pub(crate) fn has_closed(&self, at: &mut At<'_, Top>) -> Option<End> {
-        match self.members.try_now(at, &Want::Closed)? {
-            Got::Closed(end) => Some(end),
-            Got::Sole(_) | Got::Loaded(_) => stop(ANOTHER),
-        }
-    }
     /// Anyone who has a `Ref` may. The first one wins, and its code is 0.
     pub fn end<H: Level>(&self, at: &mut At<'_, H>, why: Kill) {
         self.end_as(at, why.as_an_end())
