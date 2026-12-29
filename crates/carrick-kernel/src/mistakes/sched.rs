@@ -210,6 +210,11 @@ carrick_wire::mistakes! {
     ASliceNeverEnds => [
         "carrick-kernel model::turns::two_bound_threads_share_their_cpu" says "sleeps for ever",
         "carrick-ladder a_slice_ends_each_three_ms_and_never_alone" says "one slice alarm at 3 ms"];
+    /// A CPU wakes, and none of its notes says what for.
+    ASleepEndsWithoutItsCause => ["carrick-ladder a_note_says_what_ended_a_sleep" says "nobody says that its alarm ended the sleep",
+        "carrick-ladder a_sleeping_cpu_is_woken_once" says "nobody says that its alarm had woken it"];
+    /// What ended a sleep stands in each later note too, as if the CPU had slept again.
+    ACauseIsSaidTwice => ["carrick-ladder a_cause_is_said_once" says "it hasn't slept since"];
     /// A thread alone on its CPU sets an alarm for a slice anyway.
     AnAlarmForNobody => ["carrick-kernel sched::tests::alone_means_no_alarm"
         says "alone on CPU must set no alarm",

@@ -9,7 +9,7 @@ use crate::{
     files,
     futex::Futexes,
     launch, memory,
-    node::Node,
+    node::{Mounts, Node},
     paths,
     pipe::{self, Pipes},
     process,
@@ -17,6 +17,7 @@ use crate::{
     rseq, signal,
 };
 use carrick_arch::{Arch, UserFault, UserRegs};
+use carrick_files::Writable;
 use carrick_kernel::*;
 use carrick_linux_abi::{Errno, Features, ItsMemory, LINUX, Payload, Status, ThreadName};
 use carrick_mem::{NoMemory, Pool, Pooled, Ref, Sys, as_dyn};
@@ -30,6 +31,7 @@ pub struct Linux<S: Sys> {
     threads: Pool<LinuxThread<S>>,
     processes: Pool<LinuxProcess<S>>,
     pub(crate) files: Pool<OpenFile<S>>,
+    mounts: Pool<Mounts<S>>,
     pub(crate) pipes: Pipes<S>,
     futexes: Futexes<S>,
 }
@@ -41,6 +43,7 @@ impl<S: Sys> Linux<S> {
             threads: Pool::new::<S>(),
             processes: Pool::new::<S>(),
             files: Pool::new::<S>(),
+            mounts: Pool::new::<S>(),
             pipes: Pipes::default(),
         })
     }
@@ -257,6 +260,7 @@ where
         // program either.
         let image = what.image.ok_or(StartError::BadProgram)?;
         let root = Node::root_of(image).or(Err(StartError::BadProgram))?;
+        let mounts = Ref::new(at, &self.mounts, Mounts::new(root, Writable::No))?;
         let member = self.families.first(at)?;
         let process = LinuxProcess {
             linux: self,
@@ -266,7 +270,7 @@ where
             },
             files: files::OfProcess::first(at, &self.files, &what.stdio)?,
             pipe: Default::default(),
-            paths: paths::OfProcess::new(root),
+            paths: paths::OfProcess::new(mounts),
             memory: Default::default(),
         };
         let family = process::OfThread::of_the_first(&process.family.member);
@@ -292,6 +296,40 @@ where
         what: &Launch<S>,
     ) -> Result<(Roles<S>, Ref<Member<S>>), StartError> {
         self.admit_inner(at, what)
+    }
+    #[cfg(test)]
+    pub(crate) fn thread_with_mounts(
+        &'static self,
+        at: &mut At<'_, Top>,
+        what: &Launch<S>,
+        mounts: Mounts<S>,
+    ) -> Result<Ref<LinuxThread<S>>, StartError> {
+        let payload = Payload::read(&what.payload).ok_or(StartError::BadProgram)?;
+        let features = payload.first().features;
+        let mounts = Ref::new(at, &self.mounts, mounts)?;
+        let member = self.families.first(at)?;
+        let process = LinuxProcess {
+            linux: self,
+            features,
+            family: process::OfProcess { member },
+            files: files::OfProcess::first(at, &self.files, &what.stdio)?,
+            pipe: Default::default(),
+            paths: paths::OfProcess::new(mounts),
+            memory: Default::default(),
+        };
+        let family = process::OfThread::of_the_first(&process.family.member);
+        let process = Ref::new(at, &self.processes, process)?;
+        let thread = LinuxThread {
+            process,
+            family,
+            files: Default::default(),
+            pipe: Default::default(),
+            memory: Default::default(),
+            signal: Default::default(),
+            about: about::OfThread::first(),
+            rseq: rseq::OfThread::none(),
+        };
+        Ok(Ref::new(at, &self.threads, thread)?)
     }
 }
 impl<S: Sys> Personality<S> for Linux<S>

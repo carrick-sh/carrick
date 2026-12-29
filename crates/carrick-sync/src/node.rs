@@ -148,6 +148,7 @@ impl<T: State, L: Spin, P: Platform> Node<T, L, P> {
         want: T::Want,
         keep: impl FnOnce(&T, &T::Want) -> bool,
     ) -> bool {
+        const { crate::gate::has_no_line::<T>() };
         #[cfg(carrick_planted)]
         let looked =
             wrong!(ObjectChecksThenEnrols) && !gate.hold(at, |w, _| w.may_go(gate.shared(), &want));

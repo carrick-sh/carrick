@@ -70,8 +70,8 @@ From `handoffs/exec.md` (#4372, #4373, #4358), `handoffs/fork.md` (#4374, #4378)
 
 | Core (neutral) | Neutral object crates above it | A personality |
 |---|---|---|
-| `Thread`: stack, registers, word, scheduling | `carrick-files`: nodes, names, page cache, overlay, in-memory trees | **Linux:** tid and pid, credentials, signals, process groups, sessions, `wait4`, zombies, stop and continue |
-| `Process`: a set of threads and one address space | `carrick-net`: host streams, ports, loopback | descriptors, `CLOEXEC`, file positions, permission checks, mounts, `/proc`, terminals |
+| `Thread`: stack, registers, word, scheduling | `carrick-files`: nodes, names, places and mounts, page cache, overlay, in-memory trees | **Linux:** tid and pid, credentials, signals, process groups, sessions, `wait4`, zombies, stop and continue |
+| `Process`: a set of threads and one address space | `carrick-net`: host streams, ports, loopback | descriptors, `CLOEXEC`, file positions, permission checks, what stands in `/proc`, how a mount looks to a program, terminals |
 | `Space`, `MemObject`, `Front`, `Page` | | `mmap` flags, `brk`, stack growth |
 | `Container`: members, counters, end, inspect | | the seven Linux namespaces |
 | `Gate`, `Mutex`, timers, wait-on-address | | futex, poll, epoll, SysV IPC, POSIX timers |
@@ -189,6 +189,14 @@ impl<T: State, L: Level> Gate<T, L> {
     /// For kernel locks whose holder never waits for a guest or the host. Can't fail.
     pub fn wait_prompt<H: MaySleep>(&self, at: &mut At<H>, me: &Current, want: T::Want) -> T::Got
         where T: Prompt;
+
+    /// For memory: whoever waits may have a space's `change`, and a program may have to end first. A kill ends it, and is no "no memory".
+    pub fn wait_unless_killed<H: MayAllocate>(&self, at: &mut At<H>, me: &Current, want: T::Want, hears: Hears,
+        first: impl FnOnce(&mut T)) -> Result<T::Got, Killed>
+        where T: UnlessKilled;
+
+    /// In the one place beside the queue, which `settle` asks last. For a thread of the kernel's own.
+    pub fn wait_beside<H: MayWaitForever>(&self, at: &mut At<H>, me: &Current, want: T::Want) -> T::Got;
 
     /// For a change already sent to the host, such as a rename. Even a kill waits for the answer.
     pub fn wait_committed<H: MayWaitForever>(&self, at: &mut At<H>, me: &Current, want: T::Want) -> T::Got
@@ -888,7 +896,7 @@ The Linux image crate doesn't depend on the NT crate, so its code isn't there. A
 
 | Meeting point | Rule |
 |---|---|
-| **Files and page cache** | One `carrick-files` for both: one node, one `MemObject` per file, so writes and shared mappings agree exactly. It knows names as bytes. Paths, case folding, permissions and mounts are each kind's own. |
+| **Files and page cache** | One `carrick-files` for both: one node, one `MemObject` per file, so writes and shared mappings agree exactly. It knows names as bytes. Places and mounts are the same for both. Paths, case folding and permissions are each kind's own, and so is how a mount is shown: a folder in Linux, a drive letter in NT. |
 | **A running program's file** | One "being executed" count on the file. A Linux write to a running NT program gets ETXTBSY, and an NT write to a running Linux program gets a sharing violation. |
 | **NT sharing modes** | Kept among NT opens only. A Linux open neither checks nor sets one, and `unlink` always works. |
 | **File locks** | Each kind sees its own. |
