@@ -23,6 +23,8 @@ use shared_signals::*;
 const WUNTRACED: u64 = 2;
 const WCONTINUED: u64 = 8;
 const SIGHUP: u64 = 1;
+const SIGQUIT: u64 = 3;
+const SET_DUMPABLE: u64 = 4;
 const SETSID: u64 = number(112, 157);
 
 /// A process with two threads. One only counts, and the other one is in `vfork`.
@@ -35,7 +37,10 @@ struct Process {
 }
 /// What its threads get.
 struct Work {
-    here: Writer,
+    /// The number of the thread that counts, once it's there.
+    counter: &'static AtomicU64,
+    /// So is the child of the `vfork`.
+    child: Together,
     from: Reader,
     counts: Together,
     goes_on: Together,
@@ -45,7 +50,7 @@ impl Work {
     extern "C" fn waits(work: u64) {
         // SAFETY: as below, and whoever has made it sleeps.
         let work = unsafe { &*(work as *const Work) };
-        work.here.give(0);
+        work.child.add();
         work.from.wait()
     }
     extern "C" fn vforks(work: u64) {
@@ -61,7 +66,7 @@ impl Work {
     extern "C" fn counts(work: u64) {
         // SAFETY: as above.
         let work = unsafe { &*(work as *const Work) };
-        work.here.give(must(call(GETTID, [])) as i64);
+        (work.counter).store(must(call(GETTID, [])), Ordering::SeqCst);
         loop {
             work.counts.add()
         }
@@ -70,14 +75,22 @@ impl Work {
 impl Process {
     /// Both are where they should be when this comes back. The kernel lets nobody out of a call to stop, so it's enough that there is a
     /// child.
+    ///
+    /// They say so in memory and not through a pipe. If the process ends too early, that child still has the pipe's other end, and nobody would
+    /// hear that nothing comes.
     #[track_caller]
     fn new(first_vforks: bool) -> Process {
-        let [counts, goes_on] = [(); 2].map(|()| Together::new());
-        let (here, pipe) = (Pipe::new(), Pipe::new());
+        let [counts, goes_on, child] = [(); 3].map(|()| Together::new());
+        // SAFETY: a new page that is all 0, and everybody uses it as this.
+        let counter = unsafe { &*(page() as *const AtomicU64) };
+        let pipe = Pipe::new();
         let id = fork();
         if id == 0 {
+            // It never leaves a core file, or its status would say so for some signals.
+            must(call(PRCTL, [SET_DUMPABLE, 0]));
             let work = Work {
-                here: here.writer(),
+                counter,
+                child,
                 from: pipe.reader(),
                 counts,
                 goes_on,
@@ -92,16 +105,14 @@ impl Process {
             }
             exit(97)
         }
-        let (here, lets_go) = (here.reader(), pipe.writer());
-        let counter = here.take() + here.take();
-        here.close();
-        let its = Process {
+        let mut its = Process {
             id,
-            counter: counter as u64,
-            lets_go,
+            counter: 0,
+            lets_go: pipe.writer(),
             goes_on,
         };
-        its.waits_until(|| counts.get() != 0);
+        its.waits_until(|| child.get() != 0 && counts.get() != 0);
+        its.counter = counter.load(Ordering::SeqCst);
         its
     }
     #[track_caller]
@@ -206,11 +217,21 @@ fn some_stand() {
     one.tells(0);
     one.is_killed();
 
-    title(b"one stands, the other one is in vfork, and SIGTERM comes");
+    // The second one is of those that leave a core file.
+    for (words, signal) in [
+        (&b"one stands, the other one is in vfork, and SIGTERM comes"[..], SIGTERM),
+        (b"the same with SIGQUIT", SIGQUIT),
+    ] {
+        title(words);
+        would_end(signal)
+    }
+}
+/// It comes as one thread stands and the other one doesn't yet.
+fn would_end(signal: u64) {
     let one = Process::new(false);
     one.gets(SIGSTOP);
     one.waits_until(|| one.counter_stands());
-    one.gets(SIGTERM);
+    one.gets(signal);
     a_while();
     let gone = has_gone(one.id);
     say(b"  the process has ended ", gone.into());
@@ -223,7 +244,9 @@ fn some_stand() {
         one.gets(SIGCONT);
     }
     say(b"  it ends with ", end_of(one.id).into());
-    one.lets_go.close()
+    one.lets_go.close();
+    // The next one begins with nothing heard.
+    heard(|_, _| ())
 }
 
 fn ppoll() {
