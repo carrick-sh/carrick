@@ -2,10 +2,11 @@
 //! which can't pass there and why. It then tries each of those too, or an old reason would stay for ever.
 use carrick_bare::KERNEL;
 use carrick_ladder::{
-    ships::{NEEDS_CHECKS, NeedsChecks, programs},
+    ships::{NEEDS_CHECKS, NeedsChecks, Part, programs},
     sources::{Program, only_with, tests_in},
 };
 use std::{
+    env,
     io::{BufRead, BufReader},
     path::Path,
     process::{Command, ExitCode, Stdio},
@@ -13,6 +14,21 @@ use std::{
 };
 
 fn main() -> ExitCode {
+    let args: Vec<String> = env::args().skip(1).collect();
+    let part = match args.as_slice() {
+        [] => None,
+        [one] => match Part::parse(one) {
+            Ok(part) => Some(part),
+            Err(why) => {
+                eprintln!("ships: {why}");
+                return ExitCode::FAILURE;
+            }
+        },
+        _ => {
+            eprintln!("ships: expected at most one argument (`nth/of`), got {args:?}");
+            return ExitCode::FAILURE;
+        }
+    };
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let tests = tests_in(&root).expect("our own tests");
     let mut good = true;
@@ -22,7 +38,14 @@ fn main() -> ExitCode {
         let said = end.unwrap_or_else(|why| format!("RED: {why}"));
         lines.push(format!("{name}: {said}, {:.1?}", since.elapsed()));
     };
-    for (package, of) in programs(&root).expect("our own files") {
+    for (idx, (package, of)) in programs(&root)
+        .expect("our own files")
+        .into_iter()
+        .enumerate()
+    {
+        if part.is_some_and(|p| !p.takes(idx)) {
+            continue;
+        }
         let (which, name) = match of {
             Program::Tests(name) => (format!("--test={name}"), name),
             Program::Library | Program::Binary => ("--lib".to_owned(), "itself".to_owned()),
@@ -44,7 +67,10 @@ fn main() -> ExitCode {
         };
         note(&format!("{package} {name}"), since, end)
     }
-    for needs in NEEDS_CHECKS {
+    for (idx, needs) in NEEDS_CHECKS.iter().enumerate() {
+        if part.is_some_and(|p| !p.takes(idx)) {
+            continue;
+        }
         let NeedsChecks { test, why, .. } = needs;
         let (package, path) = test.split_once(' ').expect("`package test::path`");
         let which = only_with(&tests, test);
@@ -55,7 +81,15 @@ fn main() -> ExitCode {
         let end = needs.still_does(passed, &said);
         note(test, since, end.map(|()| format!("left out, {why}")))
     }
-    println!("\nWith the kernel that ships:\n{}", lines.join("\n"));
+    match part {
+        Some(p) => println!(
+            "\nWith the kernel that ships (part {}/{}):\n{}",
+            p.nth,
+            p.of,
+            lines.join("\n")
+        ),
+        None => println!("\nWith the kernel that ships:\n{}", lines.join("\n")),
+    }
     if good {
         ExitCode::SUCCESS
     } else {

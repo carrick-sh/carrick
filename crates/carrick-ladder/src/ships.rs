@@ -5,6 +5,100 @@ use crate::sources::{Program, entries, files_of_tests, text_below};
 use carrick_wire::wrong;
 use std::{io, path::Path};
 
+/// One shard of a split `ships` run, written `nth/of` (1-based, e.g. `1/2`, `2/2`).
+///
+/// Bare: 1-based shard index and total shard count.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Part {
+    pub nth: usize,
+    pub of: usize,
+}
+impl Part {
+    /// Parses `nth/of` (1-based, `1 <= nth <= of`).
+    pub fn parse(text: &str) -> Result<Self, String> {
+        let Some((left, right)) = text.split_once('/') else {
+            return Err(format!("expected `nth/of`, got `{text}`"));
+        };
+        let nth: usize = left
+            .parse()
+            .map_err(|_| format!("bad part number in `{text}`"))?;
+        let of: usize = right
+            .parse()
+            .map_err(|_| format!("bad part count in `{text}`"))?;
+        if of == 0 || nth == 0 || nth > of {
+            return Err(format!("part `{text}` out of range (1..={of})"));
+        }
+        Ok(Part { nth, of })
+    }
+    /// Whether this shard runs the 0-based `index`-th item.
+    ///
+    /// Bare: 0-based item index.
+    pub fn takes(self, index: usize) -> bool {
+        index % self.of == self.nth - 1
+    }
+}
+
+/// Checks that a workflow's `ships` job runs every program and every `NEEDS_CHECKS` entry,
+/// either whole (`--bin ships`) or split across a complete `1/N..=N/N` matrix.
+pub fn check_ships_job(job: &str) -> Result<(), String> {
+    if job.contains("\n      - run: cargo run --locked -p carrick-ladder --bin ships\n") {
+        return Ok(());
+    }
+    if !job.contains(
+        "\n      - run: cargo run --locked -p carrick-ladder --bin ships -- ${{ matrix.part }}\n",
+    ) {
+        return Err("missing `cargo run --locked -p carrick-ladder --bin ships` step".to_owned());
+    }
+    let parts_line = job
+        .lines()
+        .map(str::trim)
+        .find_map(|line| line.strip_prefix("part:"))
+        .ok_or_else(|| "split `ships` job has no `matrix.part` list".to_owned())?
+        .trim();
+    let inner = parts_line
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .ok_or_else(|| format!("expected inline list for `part:`, got `{parts_line}`"))?;
+    let mut parts = Vec::new();
+    for raw in inner.split(',') {
+        let token = raw.trim().trim_matches(['\'', '"']);
+        parts.push(Part::parse(token)?);
+    }
+    let of = parts
+        .first()
+        .map(|p| p.of)
+        .ok_or_else(|| "empty `matrix.part` list".to_owned())?;
+    if parts.len() != of {
+        return Err(format!(
+            "matrix has {} parts, expected {of} (`1/{of}`..=`{of}/{of}`)",
+            parts.len()
+        ));
+    }
+    for nth in 1..=of {
+        let want = Part { nth, of };
+        if !parts.contains(&want) {
+            return Err(format!("matrix is missing part `{nth}/{of}`"));
+        }
+    }
+    for line in job.lines().map(str::trim) {
+        if let Some(rest) = line
+            .strip_prefix("- if: matrix.part == '")
+            .or_else(|| line.strip_prefix("if: matrix.part == '"))
+        {
+            let cond_part = rest
+                .strip_suffix('\'')
+                .ok_or_else(|| format!("malformed `matrix.part` condition: `{line}`"))?;
+            let parsed = Part::parse(cond_part)?;
+            if !parts.contains(&parsed) {
+                return Err(format!(
+                    "step condition `{line}` names part `{cond_part}` not in matrix"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// A test that fails with the kernel that ships, although nothing is wrong.
 #[derive(Clone, Copy, Debug)]
 pub struct NeedsChecks {
@@ -282,11 +376,47 @@ mod tests {
                 panic!("{name}.yml has no job `ships`")
             };
             let job = job.split("\n\n").next().expect("its lines");
-            assert!(
-                job.contains("\n      - run: cargo run --locked -p carrick-ladder --bin ships\n"),
-                "the job `ships` in {name}.yml doesn't run it"
-            )
+            check_ships_job(job)
+                .unwrap_or_else(|why| panic!("the job `ships` in {name}.yml is wrong: {why}"));
         }
+    }
+
+    #[test]
+    fn part_parse_and_partition_cover_everything() {
+        let p1 = Part::parse("1/2").expect("1/2");
+        let p2 = Part::parse("2/2").expect("2/2");
+        for bad in ["", "1", "0/2", "3/2", "1/0", "a/2", "1/b"] {
+            assert!(Part::parse(bad).is_err(), "`{bad}` must be refused");
+        }
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let all = programs(&root).expect("our own files");
+        let n1 = (0..all.len()).filter(|&i| p1.takes(i)).count();
+        let n2 = (0..all.len()).filter(|&i| p2.takes(i)).count();
+        assert_eq!(
+            n1 + n2,
+            all.len(),
+            "programs split loses or duplicates items"
+        );
+        assert!((0..all.len()).all(|i| p1.takes(i) ^ p2.takes(i)));
+
+        let c1 = (0..NEEDS_CHECKS.len()).filter(|&i| p1.takes(i)).count();
+        let c2 = (0..NEEDS_CHECKS.len()).filter(|&i| p2.takes(i)).count();
+        assert_eq!(
+            c1 + c2,
+            NEEDS_CHECKS.len(),
+            "NEEDS_CHECKS split loses or duplicates items"
+        );
+        assert!((0..NEEDS_CHECKS.len()).all(|i| p1.takes(i) ^ p2.takes(i)));
+    }
+
+    #[test]
+    fn check_ships_job_catches_missing_part_or_bad_condition() {
+        let good = "\n    strategy:\n      matrix:\n        part: ['1/2', '2/2']\n    steps:\n      - run: cargo run --locked -p carrick-ladder --bin ships -- ${{ matrix.part }}\n      - if: matrix.part == '2/2'\n        run: echo ok\n";
+        assert!(check_ships_job(good).is_ok());
+        let missing = good.replace("['1/2', '2/2']", "['1/2']");
+        assert!(check_ships_job(&missing).is_err());
+        let bad_cond = good.replace("matrix.part == '2/2'", "matrix.part == '3/2'");
+        assert!(check_ships_job(&bad_cond).is_err());
     }
 
     #[test]
