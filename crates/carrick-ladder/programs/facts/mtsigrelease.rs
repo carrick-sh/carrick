@@ -9,7 +9,7 @@ pub const PROGRAM: Program = Program::old(
             &[exits(0), exits(101), ABORTS],
             "without its children, its threads or memory it panics or aborts, and else it says how many ended well",
         ),
-        may_miss: &[GETTID, SCHED_YIELD, NANOSLEEP],
+        may_miss: &[SCHED_YIELD],
         ..Facts::of(Case::plain("mtsigrelease"))
     }],
 );

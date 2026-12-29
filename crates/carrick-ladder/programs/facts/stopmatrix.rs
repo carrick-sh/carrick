@@ -24,7 +24,7 @@ pub const PROGRAM: Program = Program::ours_with_a_library(
                 &[exits(0), exits(101), ABORTS],
                 "without its children or memory it panics or aborts, and else it prints the matrix",
             ),
-            may_miss: &[FSTAT, PRLIMIT64, PIPE2, EPOLL_CREATE1, SCHED_YIELD],
+            may_miss: &[FSTAT, PIPE2, EPOLL_CREATE1, SCHED_YIELD],
             ..Facts::of(Case {
                 name: "stopmatrix-waits",
                 args: &["waits"],
@@ -40,7 +40,7 @@ pub const PROGRAM: Program = Program::ours_with_a_library(
             otherwise_on_arm64: Some(
                 "the C library's `poll` is the call `ppoll` there, and that one goes on after a stop",
             ),
-            may_miss: &[FSTAT, PRLIMIT64, PIPE2, SCHED_YIELD, FCNTL],
+            may_miss: &[FSTAT, PIPE2, SCHED_YIELD, FCNTL],
             ..Facts::of(Case {
                 name: "stopmatrix-clocks",
                 args: &["clocks"],
@@ -53,7 +53,7 @@ pub const PROGRAM: Program = Program::ours_with_a_library(
                 &[exits(0), exits(101), ABORTS],
                 "without its children or memory it panics or aborts, and else it prints the edge cases",
             ),
-            may_miss: &[FSTAT, PRLIMIT64, PIPE2, SCHED_YIELD, FCNTL],
+            may_miss: &[FSTAT, PIPE2, SCHED_YIELD, FCNTL],
             ..Facts::of(Case {
                 name: "stopmatrix-edges",
                 args: &["edges"],
