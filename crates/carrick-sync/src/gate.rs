@@ -3,6 +3,7 @@
 use crate::{
     AlarmIs, Alerts, At, Current, Drain, Ended, Killed, Level, Locked, MayAllocate, MaySleep,
     MayWaitForever, Node, Observer, Platform, Spin, Ticks, TimerL, Top, Waits, Word, check,
+    drain::Sleeps,
     list::{Place, Queue, Who},
     must, stop,
     word::{Source, say},
@@ -961,7 +962,7 @@ impl<T: State, L: Spin, P: Platform> Gate<T, L, P> {
         }
         let mut deadline = until.deadline;
         loop {
-            sleep(at, me, deadline);
+            sleep(at, me, deadline, Sleeps::ForLong);
             let (won, due) = me.word().disarm();
             let mut ended = match won {
                 Source::Gate => {
@@ -1028,7 +1029,21 @@ impl<T: State, L: Spin, P: Platform> Gate<T, L, P> {
         } else {
             until.accept.or(Alerts::KILL)
         };
-        self.wait_for(at, me, Stand::InLine, until.deadline, accept, goes, want)
+        let sleeps = if wrong!(ALongSleepIsMarkedShort) {
+            Sleeps::Promptly
+        } else {
+            Sleeps::ForLong
+        };
+        self.wait_for(
+            at,
+            me,
+            Stand::InLine,
+            until.deadline,
+            accept,
+            sleeps,
+            goes,
+            want,
+        )
     }
     /// Sleeps until granted, even if the thread is killed.
     pub fn wait_prompt<H: MaySleep>(
@@ -1078,7 +1093,16 @@ impl<T: State, L: Spin, P: Platform> Gate<T, L, P> {
             first(state);
             Ok::<_, Infallible>(want)
         };
-        let Ok(r) = self.wait_for(at, me, Stand::InLine, None, accept, goes, veto);
+        let Ok(r) = self.wait_for(
+            at,
+            me,
+            Stand::InLine,
+            None,
+            accept,
+            Sleeps::promptly::<T>(),
+            goes,
+            veto,
+        );
         must(r.ok(), "I8: a prompt wait ended without its result")
     }
     /// As [`Self::wait_prompt_after`], but a kill ends it. So it may sleep where the thread keeps something that others need promptly, and
@@ -1105,7 +1129,16 @@ impl<T: State, L: Spin, P: Platform> Gate<T, L, P> {
             Ok::<_, Infallible>(want)
         };
         let goes = Goes::here::<P>();
-        let Ok(r) = self.wait_for(at, me, Stand::InLine, None, accept, goes, veto);
+        let Ok(r) = self.wait_for(
+            at,
+            me,
+            Stand::InLine,
+            None,
+            accept,
+            Sleeps::ForLong,
+            goes,
+            veto,
+        );
         r.map_err(|ended| match ended {
             Ended::Killed(killed) => killed,
             Ended::Attention(_) | Ended::TimedOut => {
@@ -1128,7 +1161,16 @@ impl<T: State, L: Spin, P: Platform> Gate<T, L, P> {
         const { check(T::FIFO, "a queue without an order has no place beside it") };
         let veto = |_: &mut T, _: &mut At<'_, L>| Ok::<_, Infallible>(want);
         let goes = Goes::here::<P>();
-        let Ok(r) = self.wait_for(at, me, Stand::Beside, None, Alerts::NONE, goes, veto);
+        let Ok(r) = self.wait_for(
+            at,
+            me,
+            Stand::Beside,
+            None,
+            Alerts::NONE,
+            Sleeps::ForLong,
+            goes,
+            veto,
+        );
         must(r.ok(), "I8: a wait beside a queue ended without its result")
     }
 
@@ -1144,6 +1186,7 @@ impl<T: State, L: Spin, P: Platform> Gate<T, L, P> {
         stand: Stand,
         deadline: Option<Ticks>,
         accept: Alerts,
+        sleeps: Sleeps,
         #[cfg_attr(
             not(carrick_planted),
             expect(unused_variables, reason = "no test wants anything here")
@@ -1228,7 +1271,7 @@ impl<T: State, L: Spin, P: Platform> Gate<T, L, P> {
             }
         }
         // 2. Sleep until something has claimed the word.
-        sleep(at, me, deadline);
+        sleep(at, me, deadline, sleeps);
         // 3. Leave the queue and read the result, in one hold of the lock.
         let got = leave(place, at);
         Ok(end(me, got, deadline))
@@ -1595,16 +1638,17 @@ fn sleep<H: MaySleep, P: Platform>(
     at: &mut At<'_, H>,
     me: &Current<'_, P>,
     deadline: Option<Ticks>,
+    sleeps: Sleeps,
 ) {
     let Some(deadline) = deadline else {
-        return me.word().sleep(at);
+        return me.word().sleep(at, sleeps);
     };
     let clock = P::clock();
     let timer = pin!(Place::new());
     let timer = timer.as_ref();
     // SAFETY: we leave below.
     unsafe { clock.join(at, me, Source::Clock, timer, deadline) };
-    me.word().sleep(at);
+    me.word().sleep(at, sleeps);
     #[cfg(carrick_planted)]
     if wrong!(LeavesThisCpusClock) {
         timer.move_to(P::clock())
@@ -1907,7 +1951,7 @@ pub fn wait_any_of<P: Platform>(
         usize::MAX,
         |at, w| unsafe { w.join(at, me) } || !me.word().waiting() || wrong!(OnlyTheFirstIsJoined),
     );
-    sleep(at, me, until.deadline);
+    sleep(at, me, until.deadline, Sleeps::ForLong);
     let mut won = None;
     let mut nth = 0usize;
     let _: Walked = walk(at, set, joined.seen, |at, w| {

@@ -260,7 +260,13 @@ unsafe impl<const SHIPS: bool> Platform for Loom<SHIPS> {
         wait: impl FnOnce() -> bool,
     ) {
         no_lock_is_held("a thread sleeps");
+        // From here on it's the CPU, and not the thread.
+        let rest = LIST.with(DrainList::takes_its_rest);
         drain_with(&mut at.lend());
+        assert!(
+            !LIST.with(DrainList::has_a_rest),
+            "REST: something ends in parts, and no thread is behind it"
+        );
         // SAFETY: loom checks it.
         seat.saved.with_mut(|s| unsafe { *s = Some(current()) });
         if wait() {
@@ -275,7 +281,8 @@ unsafe impl<const SHIPS: bool> Platform for Loom<SHIPS> {
             }
         }
         let cpu = seat.moves_to.get();
-        seat.goes_on(cpu)
+        seat.goes_on(cpu);
+        LIST.with(|list| list.has_its_rest_again(rest))
     }
     unsafe fn queue(seat: *const Seat, _: &mut At<'_, Drain>) {
         no_lock_is_held("a thread is queued");

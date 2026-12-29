@@ -2,7 +2,7 @@
 #![deny(clippy::todo)]
 use crate::ThisCpu;
 use carrick_mem::Sys;
-use carrick_sync::{At, Drain, Level};
+use carrick_sync::{At, ChangeL, Drain, Level};
 use carrick_wire::wrong;
 
 /// Replies, granted objects and dead objects, until there are none, and then one doorbell for all that
@@ -40,6 +40,31 @@ pub(crate) fn drain_quietly<S: Sys>(at: &mut At<'_, Drain>) {
         let replies = cpu.host.drain(&mut at, &cpu.came);
         if !replies && !ran {
             break;
+        }
+    }
+}
+/// Finishes what the running thread has let go, with a [pause](Sys::pauses) after each part. A kill changes nothing: whoever is killed
+/// finishes what it has let go, or nobody would.
+///
+/// **Who calls this?** Whoever takes a thread to where it has nothing in hand any more: before its call goes back, before it sleeps for
+/// long, and before it leaves for good. If somebody forgets that, [`Word`](carrick_sync::Word) stops a checked kernel as the thread falls
+/// asleep.
+///
+/// There is always a thread that can do it. What ends in parts is held by threads alone: an open file has its counts in the tables of
+/// processes and in calls, and none in an errand or an interrupt.
+pub fn finishes<S: Sys>(at: &mut At<'_, ChangeL>) {
+    // SAFETY: an errand gets a token that can't sleep.
+    unsafe { S::drain_list(|list| list.run(&mut at.lend())) };
+    let leaves_it = || {
+        wrong!(AKilledThreadLeavesItsRest)
+            && S::with_me(|me, _| me.word().alive().is_err()) == Some(true)
+    };
+    // SAFETY: a part gets a token that can't sleep.
+    while !leaves_it() && unsafe { S::drain_list(|list| list.does_a_part(&mut at.lend())) } {
+        // What that has let go may be the last of something else, which ends in parts too. The pause drains that.
+        S::pauses(at);
+        if wrong!(ASleepAfterOnePart) {
+            return;
         }
     }
 }

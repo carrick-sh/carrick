@@ -1,7 +1,7 @@
 //! The thread's word: the only record of whether it sleeps, and of how its wait ends.
 use crate::{
     At, AtomU64, Drain, Errand, Level, MaySleep, Platform, Slot, Spin, State, check,
-    drain::{nothing_woken, queue_woken},
+    drain::{Sleeps, nothing_is_left, nothing_woken, queue_woken},
     list::Place,
     order, wrong,
 };
@@ -511,7 +511,8 @@ impl<P: Platform> Word<P> {
         }
     }
 
-    pub(crate) fn sleep<H: MaySleep>(&self, at: &mut At<'_, H>) {
+    pub(crate) fn sleep<H: MaySleep>(&self, at: &mut At<'_, H>, sleeps: Sleeps) {
+        nothing_is_left::<P>(at, sleeps);
         nothing_woken::<P>();
         let this: *const Self = self;
         // SAFETY: a `Current` led here, so the word is the running thread's. Whoever claims it after

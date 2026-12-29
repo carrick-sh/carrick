@@ -3,20 +3,20 @@
 //! The things that are watched are the smallest that there can be: a gate that says something or nothing, and counts how often something has
 //! come. A pipe's end is no more than that for a lookout. One kind of thing has two of these, and one is another lookout.
 use super::{
-    machine::{beside, join_all, nothing_is_left, runs, start_with},
+    machine::{beside, join_all, nothing_is_left, on_pause, runs, start_with},
     platform::{Loom, World, top, whole},
 };
 use crate::{
-    drain_here,
+    drain_here, finishes,
     lookout::{
         After, Asked, Awaits, Entry, Grants, Kind, Leaves, Lookout, Lookouts, NotAdded, Nth, Saw,
         Shown, Taken, There, Thing, Times, Turn,
     },
 };
 use carrick_arch::Pages;
-use carrick_mem::{Ref, Tally};
-use carrick_sync::{At, Current, Gate, Node, ObjectL, SizeL, State, Until, WatchL};
-use std::boxed::Box;
+use carrick_mem::{Pool, Pooled, Ref, Tally};
+use carrick_sync::{At, Current, Drain, Gate, Node, ObjectL, Prompt, SizeL, State, Until, WatchL};
+use std::{boxed::Box, cell::Cell};
 
 crate::scenarios! {
     a_sleeper_hears_of_it = a_sleeper_hears_of_it::<SHIPS>, Some(2);
@@ -31,6 +31,27 @@ crate::scenarios! {
     one_thing_in_two_of_them = one_thing_in_two_of_them::<SHIPS>, Some(2);
     an_entry_is_asked_for_anew = an_entry_is_asked_for_anew::<SHIPS>, Some(2);
     what_it_takes_counts = what_it_takes_counts::<SHIPS>, Some(2);
+    killed_between_two_parts = killed_between_two_parts::<SHIPS>, Some(2);
+    a_thing_ends_between_two_parts = a_thing_ends_between_two_parts::<SHIPS>, Some(2);
+    each_finishes_its_own = each_finishes_its_own::<SHIPS>, Some(2);
+    a_short_sleep_between_two_parts = a_short_sleep_between_two_parts::<SHIPS>, Some(2);
+    a_long_sleep_after_an_end = a_long_sleep_after_an_end::<SHIPS>, Some(2);
+}
+
+/// These have to stop, and say why.
+mod stops {
+    use super::{a_long_sleep_between_two_parts, whole};
+    const WHY: &str = "REST: a thread goes to sleep, and has something to finish";
+    fn many() {
+        whole(a_long_sleep_between_two_parts::<false>)
+    }
+    fn ships() {
+        whole(a_long_sleep_between_two_parts::<true>)
+    }
+    carrick_model::stops! {
+        a_long_sleep_with_many_locks = many, WHY;
+        a_long_sleep_as_it_ships = ships, WHY;
+    }
 }
 
 type S<const SHIPS: bool> = Loom<SHIPS>;
@@ -49,6 +70,8 @@ impl State for Toy {
     }
     fn take(&mut self, _: &(), _: &Awaits) {}
 }
+/// The model brings it soon.
+impl Prompt for Toy {}
 type Its<const SHIPS: bool> = &'static Gate<Toy, ObjectL, S<SHIPS>>;
 /// It stays until the next order has begun, as the machine does.
 fn nothing_there<const SHIPS: bool>() -> Its<SHIPS> {
@@ -233,6 +256,45 @@ fn waits<const SHIPS: bool>(
         (of.sleeps(&mut top(), me, Until::default())).expect("nobody is killed")
     }
 }
+/// All its entries go, and this thread finishes that.
+fn ends<const SHIPS: bool>(of: Ref<All<SHIPS>>) {
+    Lookout::ends(of, &mut top().lend());
+    finishes::<S<SHIPS>>(&mut top().lend())
+}
+/// The only handle that a program has on a lookout. As its last count goes, the lookout ends.
+struct Handle<const SHIPS: bool>(Option<Ref<All<SHIPS>>>);
+impl<const SHIPS: bool> Pooled for Handle<SHIPS> {
+    fn last(&mut self, at: &mut At<'_, Drain>) {
+        Lookout::ends(self.0.take().expect("it ends once"), at)
+    }
+}
+fn handle<const SHIPS: bool>(of: Ref<All<SHIPS>>) -> Ref<Handle<SHIPS>> {
+    let pool: &'static Pool<Handle<SHIPS>> = Box::leak(Box::new(Pool::new::<S<SHIPS>>()));
+    Ref::new(&mut top(), pool, Handle(Some(of))).expect("there is memory")
+}
+/// A lookout that watches so many things of its own, and nothing else has a count on it.
+fn full<const SHIPS: bool>(
+    me: &Current<'static, S<SHIPS>>,
+    many: u8,
+) -> (Ref<Handle<SHIPS>>, std::vec::Vec<Its<SHIPS>>) {
+    let lookout = another::<SHIPS>();
+    let toys = (0..many).map(|key| {
+        let toy = nothing_there();
+        drop(adds(&lookout, me, key, Watched::One(toy), After::Stays));
+        toy
+    });
+    let toys = toys.collect();
+    (handle(lookout), toys)
+}
+/// How often this CPU has paused.
+fn pauses_of(does: impl FnOnce()) -> u32 {
+    loom::thread_local! { static MANY: Cell<u32> = Cell::new(0); }
+    MANY.with(|many| many.set(0));
+    on_pause(Some(|| MANY.with(|many| many.set(many.get() + 1))));
+    does();
+    on_pause(None);
+    MANY.with(Cell::get)
+}
 /// Nobody is on the way any more. So what everybody sees is what is in the list.
 fn agrees<const SHIPS: bool>(of: &Ref<All<SHIPS>>) {
     drains::<SHIPS>();
@@ -242,7 +304,7 @@ fn agrees<const SHIPS: bool>(of: &Ref<All<SHIPS>>) {
 fn over<const SHIPS: bool, const N: usize>(all: [Ref<All<SHIPS>>; N], rest: impl Sized) {
     for one in &all {
         agrees(one);
-        while one.loses_a_few(&mut top()) {}
+        ends(one.clone())
     }
     drop((all, rest));
     drains::<SHIPS>();
@@ -439,7 +501,7 @@ fn both_ends_at_once<const SHIPS: bool>() {
         drop((of, its));
         drains::<SHIPS>()
     });
-    assert!(!lookout.loses_a_few(&mut top()), "there was only one");
+    ends(lookout.clone());
     join_all::<SHIPS>();
     over([lookout], entry)
 }
@@ -534,4 +596,110 @@ fn one_thing_in_two_of_them<const SHIPS: bool>() {
     assert_eq!(takes(&first, &me), [(1, 1)], "the first one, once more");
     assert_eq!(takes(&second, &me), [], "the second one has heard of it");
     over([first, second], entries)
+}
+
+/// A thread ends a lookout in parts, and is killed at any moment meanwhile. It finishes that all the same.
+fn killed_between_two_parts<const SHIPS: bool>() {
+    let (world, me, lookout) = begins::<SHIPS>();
+    let (handle, toys) = full(&me, 2);
+    beside::<SHIPS>(move || {
+        runs(world.me(1));
+        world.word[0].kill(&mut top());
+        drains::<SHIPS>()
+    });
+    drop(handle);
+    finishes::<S<SHIPS>>(&mut top().lend());
+    // Nobody watches them. This CPU would find out here if they still had an entry.
+    toys.into_iter().for_each(comes);
+    join_all::<SHIPS>();
+    over([lookout], ())
+}
+/// A lookout ends in parts, and meanwhile one of its things ends too, and something comes to it. Its entry goes once.
+fn a_thing_ends_between_two_parts<const SHIPS: bool>() {
+    let (world, me, lookout) = begins::<SHIPS>();
+    let toys = [nothing_there(), nothing_there()];
+    let entries = [(1, toys[0]), (2, toys[1])]
+        .map(|(key, toy)| adds(&lookout, &me, key, Watched::One(toy), After::Stays));
+    let (of, its) = (lookout.clone(), entries[1].clone());
+    beside::<SHIPS>(move || {
+        runs(world.me(1));
+        comes(toys[1]);
+        of.loses(&mut top(), &its);
+        drop((of, its));
+        drains::<SHIPS>()
+    });
+    ends(lookout.clone());
+    join_all::<SHIPS>();
+    over([lookout], entries)
+}
+/// Two threads each end a lookout. Each one does the parts of its own, and pauses after each.
+fn each_finishes_its_own<const SHIPS: bool>() {
+    let (world, me, lookout) = begins::<SHIPS>();
+    let [small, large] = [1, 3].map(|many| full(&me, many).0);
+    beside::<SHIPS>(move || {
+        runs(world.me(1));
+        let many = pauses_of(|| {
+            drop(small);
+            finishes::<S<SHIPS>>(&mut top().lend())
+        });
+        assert_eq!(many, 1, "it has done parts that aren't its own")
+    });
+    let many = pauses_of(|| {
+        drop(large);
+        finishes::<S<SHIPS>>(&mut top().lend())
+    });
+    assert_eq!(many, 3, "it has done parts that aren't its own");
+    join_all::<SHIPS>();
+    over([lookout], ())
+}
+/// Between two parts a thread sleeps for what always comes soon. That's all right, and the rest is still its own after it.
+fn a_short_sleep_between_two_parts<const SHIPS: bool>() {
+    let (world, me, lookout) = begins::<SHIPS>();
+    let toy = nothing_there();
+    let (handle, _) = full(&me, 2);
+    beside::<SHIPS>(move || {
+        runs(world.me(1));
+        comes(toy);
+        drains::<SHIPS>()
+    });
+    // The first part is done as the thread falls asleep, and not before that.
+    drop(handle);
+    toy.wait_prompt(&mut top(), &me, Awaits::Something);
+    finishes::<S<SHIPS>>(&mut top().lend());
+    join_all::<SHIPS>();
+    over([lookout], ())
+}
+/// A thread has ended a lookout, and sleeps for long. It finishes the first before the second.
+fn a_long_sleep_after_an_end<const SHIPS: bool>() {
+    let (world, me, lookout) = begins::<SHIPS>();
+    let toy = nothing_there();
+    let entry = adds(&lookout, &me, 7, Watched::One(toy), After::Stays);
+    let (handle, _) = full(&me, 3);
+    beside::<SHIPS>(move || {
+        runs(world.me(1));
+        comes(toy);
+        drains::<SHIPS>()
+    });
+    drop(handle);
+    finishes::<S<SHIPS>>(&mut top().lend());
+    assert_eq!(waits(&lookout, &me), [(7, 1)], "what somebody heard");
+    join_all::<SHIPS>();
+    over([lookout], entry)
+}
+/// A thread has something to finish, and sleeps for long all the same. That's never right.
+fn a_long_sleep_between_two_parts<const SHIPS: bool>() {
+    let (world, me, lookout) = begins::<SHIPS>();
+    let toy = nothing_there();
+    let entry = adds(&lookout, &me, 7, Watched::One(toy), After::Stays);
+    let (handle, _) = full(&me, 3);
+    beside::<SHIPS>(move || {
+        runs(world.me(1));
+        comes(toy);
+        drains::<SHIPS>()
+    });
+    drop(handle);
+    waits(&lookout, &me);
+    finishes::<S<SHIPS>>(&mut top().lend());
+    join_all::<SHIPS>();
+    over([lookout], entry)
 }

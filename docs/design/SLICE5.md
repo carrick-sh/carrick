@@ -271,7 +271,7 @@ So 5.F gets the signature of `wait_or_any`: a gate with its look under the lock,
 
 **5.W, the wall clock's gate, is a layer of its own,** after 5.2 and before 5.8.
 
-**Open for 5.W, from 5.7:** what a thread still has to finish before it sleeps, such as the end of a long set that its own call has closed, is done in `signal::waits` until there is one body for every wait. Then it belongs there, so that nobody can write a wait past it.
+**Open for 5.W, from 5.7:** what a thread still has to finish before it sleeps, because its own call has let it go, is done in `signal::waits` until there is one body for every wait. Then it belongs there, so that nobody can write a wait past it.
 
 - **First its page, and a review of that page. Only then the code.** The page is about both: the gate with its alarm, and what every wait goes through from then on.
 - **Its model comes before the code too.** It has to find what the trial's model didn't: a sleeper with an earlier time comes and doesn't move the alarm. That is planted, and red in the model and in a test on the fake CPU with exact ticks.
@@ -624,6 +624,12 @@ impl<P, S> Entry<P, S> {
 3. `epoll_create1`, `epoll_ctl` and `epoll_wait`, with their old names and times, for pipes, eventfds and sets. Then the other things as they come.
 4. A place knows which queue it's in, so whoever leaves needs no walk to check that (#5557). The check stays, with its planted mistake, and a leave counts its steps.
 5. **A gate that wakes in portions** (#5179): if all who wait only look, a hold looks at 64, and whoever changed the thing goes on with the next after it has opened the lock. The mark where it goes on moves if the place under it leaves. If somebody else changes the thing meanwhile, that one takes over, and the first may go. **5.7 isn't closed before this.** It gets a model in `carrick-sync`: somebody joins, leaves or is killed between two portions, or the state changes back, and nobody is missed. 5.9 uses it too.
+
+**Open, and it comes with epoll's calls (change 3):** a thread finishes in parts what its own calls let go (`finishes`, built with its model).
+
+- The scheduler takes a thread's rest along (`takes_its_rest`, `has_its_rest_again`), with a scenario on the real scheduler: two threads on one CPU, and each does only its own parts.
+- The three places that call `finishes`: before a call goes back, in `signal::waits` before a sleep, and before `LastOut`. *Planted:* a long wait past the second one.
+- A thread drains on its own stack before it sleeps. **That is measured before anything stands on it:** the deepest wait and the deepest errand together, on both CPUs, and at most 10 KiB. If it's more, the errand gets a smaller frame.
 
 *If it has to be faster:* begin with "nothing any more", which costs two steps at the gate for each round of a level set.
 

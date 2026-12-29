@@ -556,4 +556,11 @@ carrick_wire::mistakes! {
     /// Whoever stays for its last word is sent away by the kill that brought it there.
     WhoStaysHearsEachKill => ["carrick-sync model::line::many::a_last_word_outlives_a_kill"
         says "a kill has ended a last word"];
+    /// A thread lets something go and falls asleep. That ends only once the thread has left, and if it takes more than one part, nobody has the
+    /// others.
+    EndsAfterItsThreadHasGone => ["carrick-kernel model::lookouts::many::a_short_sleep_between_two_parts" says "REST: something ends in parts, and no thread is behind it",
+        "carrick-kernel model::lookouts::ships::a_short_sleep_between_two_parts" says "REST: something ends in parts, and no thread is behind it"];
+    /// A wait that may take for ever says that it's short. So nobody looks whether its thread has something to finish.
+    ALongSleepIsMarkedShort => ["carrick-kernel model::lookouts::stops::a_long_sleep_with_many_locks" says "it didn't stop",
+        "carrick-kernel model::lookouts::stops::a_long_sleep_as_it_ships" says "it didn't stop"];
 }

@@ -1,8 +1,11 @@
 //! The core's lookout on the fake CPU, without any personality: what a hold costs, memory that runs out, and who frees an entry. Where two CPUs
 //! meet there, `model/lookouts.rs` of the kernel tries all orders (`SLICE5.md`, 5.7).
-use carrick_kernel::lookout::{
-    After, Asked, Awaits, Entry, Grants, Kind, Leaves, Lookout, Lookouts, NotAdded, Nth, Saw,
-    There, Thing, Times, Turn,
+use carrick_kernel::{
+    finishes,
+    lookout::{
+        After, Asked, Awaits, Entry, Grants, Kind, Leaves, Lookout, Lookouts, NotAdded, Nth, Saw,
+        There, Thing, Times, Turn,
+    },
 };
 use carrick_ladder::{
     alone::alone,
@@ -122,9 +125,8 @@ impl Cx<'_, '_> {
         })
     }
     fn ends(&mut self, of: Ref<All>) {
-        while of.loses_a_few(self.at) {}
-        drop(of);
-        self.drains()
+        Lookout::ends(of, &mut self.at.lend());
+        finishes::<Fake>(&mut self.at.lend())
     }
 }
 /// How many frames and pieces are out.
@@ -244,7 +246,7 @@ fn an_entry_goes_in_each_order() {
                             let entry = entry.take().expect("its thing ends once");
                             lookout.loses(cx.at, &entry)
                         }
-                        _ => while lookout.loses_a_few(cx.at) {},
+                        _ => cx.ends(lookout.clone()),
                     }
                 }
                 drop(lookout);

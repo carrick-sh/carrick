@@ -1,5 +1,5 @@
 //! What a CPU still has to do for others: threads to queue, and objects to run.
-use crate::{At, Drain, Level, Platform, check, wrong};
+use crate::{At, Drain, Level, MaySleep, Platform, Prompt, check, wrong};
 use core::{cell::Cell, ptr::NonNull};
 
 /// The link, and what to do with whatever holds it.
@@ -80,10 +80,31 @@ impl Errands {
 pub struct DrainList {
     woken: Errands,
     errands: Errands,
+    /// What the running thread still has to finish: [`Rest`].
+    rest: Errands,
     /// What to do once there are no errands left.
     at_the_end: Cell<Option<AtTheEnd>>,
     enrolled: Cell<isize>,
 }
+/// In an object that ends in parts, for the parts after the first: [`DrainList::push_rest`].
+#[repr(transparent)]
+pub struct NextPart(Errand);
+// SAFETY: it belongs to the thread that ends the object, and nobody else touches it.
+unsafe impl Send for NextPart {}
+// SAFETY: as above.
+unsafe impl Sync for NextPart {}
+impl NextPart {
+    /// `run` is as [`Errand::run`].
+    pub const fn new(run: unsafe fn(NonNull<Errand>, &mut At<'_, Drain>)) -> Self {
+        NextPart(Errand {
+            next: Cell::new(None),
+            run,
+        })
+    }
+}
+/// What a thread has let go, and not finished yet. It belongs to that thread alone, wherever it runs.
+#[must_use = "nobody else finishes it"]
+pub struct Rest(Errands);
 /// Called on the CPU whose list it was, with no lock held.
 pub type AtTheEnd = fn(&mut At<'_, Drain>);
 impl DrainList {
@@ -91,6 +112,7 @@ impl DrainList {
         DrainList {
             woken: Errands::new(),
             errands: Errands::new(),
+            rest: Errands::new(),
             at_the_end: Cell::new(None),
             enrolled: Cell::new(0),
         }
@@ -133,6 +155,37 @@ impl DrainList {
     pub fn is_empty(&self) -> bool {
         self.errands.is_empty() && self.woken.is_empty()
     }
+    /// A part of something is done, and there is more. The running thread goes on with it before its call goes back, and before it sleeps
+    /// for long.
+    ///
+    /// # Safety
+    /// As for `push`.
+    pub unsafe fn push_rest(&self, errand: NonNull<Errand>) {
+        // SAFETY: the caller's.
+        unsafe { self.rest.push(errand) }
+    }
+    /// The next part of what the running thread has to finish. False if there was nothing. It may [put itself back](Self::push_rest).
+    pub fn does_a_part(&self, at: &mut At<'_, Drain>) -> bool {
+        let Some(errand) = self.rest.pop() else {
+            return false;
+        };
+        // SAFETY: `push_rest` was promised that it is valid until now, and it is on no list.
+        unsafe { (errand.as_ref().run)(errand, at) };
+        true
+    }
+    pub fn has_a_rest(&self) -> bool {
+        !self.rest.is_empty()
+    }
+    /// For a thread that leaves this CPU. It takes this along on its own stack.
+    pub fn takes_its_rest(&self) -> Rest {
+        Rest(take(&self.rest))
+    }
+    /// The same thread, wherever it goes on.
+    pub fn has_its_rest_again(&self, rest: Rest) {
+        check(!self.has_a_rest(), "REST: a thread left one behind");
+        self.rest.first.set(rest.0.first.take());
+        self.rest.last.set(rest.0.last.take())
+    }
     /// Nodes that were enrolled on this CPU, less those that were granted or withdrawn on it. The
     /// sum over all CPUs is how many nodes wait.
     pub fn enrolled(&self) -> isize {
@@ -172,6 +225,40 @@ pub(crate) fn queue_woken<H: Level, P: Platform>(at: &mut At<'_, H>) {
         // SAFETY: `take` doesn't sleep.
         let woken = unsafe { P::drain_list(|list| take(&list.woken)) };
         woken.run(&mut at);
+    }
+}
+/// How long a thread may sleep.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Sleeps {
+    /// Until somebody gives back what they hold, and whoever holds it always does. Only [`promptly`](Sleeps::promptly) says so.
+    Promptly,
+    /// Perhaps for ever.
+    ForLong,
+}
+impl Sleeps {
+    /// What it sleeps for says that by its type.
+    #[expect(
+        clippy::extra_unused_type_parameters,
+        reason = "that `T` is `Prompt` is all that it asks"
+    )]
+    pub(crate) const fn promptly<T: Prompt>() -> Sleeps {
+        Sleeps::Promptly
+    }
+}
+/// Before a thread falls asleep. All that it has let go ends now, on its own stack: what that leaves for later is this thread's too, and
+/// not its CPU's. A long sleep isn't between two parts of an end, so by then the thread has nothing in hand.
+pub(crate) fn nothing_is_left<P: Platform>(at: &mut At<'_, impl MaySleep>, sleeps: Sleeps) {
+    if !wrong!(EndsAfterItsThreadHasGone) {
+        // SAFETY: an errand gets a token that can't sleep.
+        unsafe { P::drain_list(|list| list.run(&mut at.lend())) };
+    }
+    if cfg!(debug_assertions) && sleeps == Sleeps::ForLong {
+        // SAFETY: looking doesn't sleep.
+        let has_a_rest = unsafe { P::drain_list(DrainList::has_a_rest) };
+        check(
+            !has_a_rest,
+            "REST: a thread goes to sleep, and has something to finish",
+        )
     }
 }
 /// Before a thread leaves its CPU.

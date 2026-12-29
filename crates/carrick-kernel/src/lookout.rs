@@ -14,11 +14,16 @@
 use carrick_arch::{PAGE, Pages};
 use carrick_mem::{Held, Map, NoMemory, Pool, Pooled, Ref, Sys, Tally, Vacant};
 use carrick_sync::{
-    At, Current, Drain, Ended, Gate, Law, Level, Locked, MayWaitForever, Mutex, ObjectL, Observer,
-    SizeL, State, Until, WatchL,
+    At, Current, Drain, Ended, Errand, Gate, Keep, Law, Level, Locked, MayWaitForever, Mutex,
+    NextPart, ObjectL, Observer, SizeL, State, Until, WatchL,
 };
 use carrick_wire::{must, wrong};
-use core::{fmt::Debug, mem, ops::BitOr, ptr};
+use core::{
+    fmt::Debug,
+    mem::{self, offset_of},
+    ops::BitOr,
+    ptr::{self, NonNull},
+};
 
 /// How often something has come to a gate. It only grows.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
@@ -343,6 +348,8 @@ pub struct Lookout<K: Kind<S>, S: Sys> {
     /// Whoever takes something out, or changes what is watched.
     turn: Mutex<(), SizeL, S>,
     list: Locked<List<K, S>, WatchL, S>,
+    /// For whoever ends it, in [parts](Self::ends).
+    rest: NextPart,
     pub shown: Gate<Shown, ObjectL, S>,
 }
 impl<K: Kind<S>, S: Sys> Pooled for Lookout<K, S> {
@@ -404,6 +411,7 @@ impl<K: Kind<S>, S: Sys> Lookout<K, S> {
             from,
             turn: Mutex::new(()),
             list: Locked::new(list),
+            rest: NextPart::new(Self::goes_on),
             shown,
         };
         Ref::new(at, &from.all, new)
@@ -448,8 +456,32 @@ impl<K: Kind<S>, S: Sys> Lookout<K, S> {
             is_there.then(|| list.loses(entry.key, at))
         });
     }
-    /// Some entries go. True if there are more. For the end of the lookout: nobody can take or add anything then.
-    pub fn loses_a_few<H: Level>(&self, at: &mut At<'_, H>) -> bool {
+    /// Nobody can take or add anything any more, and all its entries go: a few now, and the others as the running thread
+    /// [finishes](crate::finishes) that. The caller had the last count that a program can reach, so nobody else calls this.
+    pub fn ends(this: Ref<Self>, at: &mut At<'_, Drain>) {
+        if !this.loses_a_few(at) {
+            return;
+        }
+        let raw = Keep::into_raw(this);
+        // SAFETY: `into_raw` has kept the count, so the lookout is there until `goes_on` takes that. The whole lookout's pointer, moved to
+        // the field.
+        let errand = unsafe { raw.byte_add(offset_of!(Self, rest)).cast() };
+        // SAFETY: there is one end, and it's on no list between its parts. It's valid until it runs, as above.
+        unsafe { S::drain_list(|list| list.push_rest(errand)) }
+    }
+    /// The next part.
+    fn goes_on(errand: NonNull<Errand>, at: &mut At<'_, Drain>) {
+        // SAFETY: only `ends` pushes it, with a pointer from `into_raw` that has moved to this field, and this is called once for each push.
+        let this: Ref<Self> =
+            unsafe { Keep::from_raw(errand.byte_sub(offset_of!(Self, rest)).cast()) };
+        if !wrong!(APartForgetsTheOthers) {
+            Self::ends(this, at)
+        } else {
+            this.loses_a_few(at);
+        }
+    }
+    /// Some entries go. True if there may be more. For the end of the lookout: nobody can take or add anything then.
+    fn loses_a_few<H: Level>(&self, at: &mut At<'_, H>) -> bool {
         for _ in 0..A_FEW {
             let gone = self.changes(at, |list, at| {
                 let first = |list: &List<K, S>| list.all.first().map(|(key, _)| *key);
@@ -470,7 +502,7 @@ impl<K: Kind<S>, S: Sys> Lookout<K, S> {
 /// So many holds, and then whoever ends something may do something else.
 ///
 /// Bare: a count.
-const A_FEW: usize = 64;
+const A_FEW: usize = if cfg!(test) { 1 } else { 64 };
 impl<K: Kind<S>, S: Sys> List<K, S> {
     /// It waits nowhere any more, and is in no line.
     fn loses(&mut self, key: K::Key, at: &mut At<'_, WatchL>) -> Option<Kept<K, S>> {
