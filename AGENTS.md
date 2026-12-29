@@ -112,10 +112,10 @@ commit messages and the dated documents in `docs/design` still say it that way.
       measuring tools (not `kernel/`, and not the checks) may join a batch without a
       Mac's run of its own (owner, 2026-12-29: "Yes for now, until we clear"). The
       owner was also asked about #5478, #5519, #5522 and #5529 by number, so these
-      may as well, as they were that day. The review and the full set stay, and the
-      batch gets a Mac's run. So such a change never lands by an admin merge. This
-      ends, and this point goes, once the many open pull requests of that day have
-      landed or been closed.
+      may as well, for what they were about that day. The review and the full set
+      stay, and the batch gets a Mac's run. So such a change never lands by an admin
+      merge. This ends, and this point goes, once the many open pull requests of that
+      day have landed or been closed.
   - A `batch/` branch gets everything, with every planted mistake. After a Mac's
     run and a review, `main` moves from there, and in one other case (the next
     point). The night runs stay. Text alone has a job of its own, `documents`.
