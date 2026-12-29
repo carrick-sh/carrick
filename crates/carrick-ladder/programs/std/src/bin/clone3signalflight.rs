@@ -12,7 +12,6 @@ const CLONE_VFORK: u64 = 0x0000_4000;
 const CLONE_PARENT_SETTID: u64 = 0x0010_0000;
 const CLONE_CHILD_SETTID: u64 = 0x0100_0000;
 const CLONE_CLEAR_SIGHAND: u64 = 0x1_0000_0000;
-const SETUP_STACK_SIZE: usize = 0x9000;
 const ITERS: usize = 24;
 const PAYLOAD: i32 = 777;
 
@@ -88,16 +87,53 @@ unsafe fn wait_parent_signal(expected: i32, empty: &libc::sigset_t) {
     }
 }
 
+/// Calls `clone3(2)` with `CLONE_VM | CLONE_VFORK` and immediately invokes `exit(0)` in the child
+/// without touching the shared stack frame.
+#[cfg(target_arch = "x86_64")]
+unsafe fn clone3_vfork_exit0(args: &mut CloneArgs) -> isize {
+    let ret: isize;
+    core::arch::asm!(
+        "syscall",
+        "test rax, rax",
+        "jnz 2f",
+        "xor edi, edi",
+        "mov eax, 60",
+        "syscall",
+        "2:",
+        inlateout("rax") libc::SYS_clone3 as isize => ret,
+        in("rdi") args as *mut CloneArgs,
+        in("rsi") core::mem::size_of::<CloneArgs>(),
+        lateout("rcx") _,
+        lateout("r11") _,
+    );
+    ret
+}
+
+#[cfg(target_arch = "aarch64")]
+unsafe fn clone3_vfork_exit0(args: &mut CloneArgs) -> isize {
+    let ret: isize;
+    core::arch::asm!(
+        "svc #0",
+        "cbnz x0, 2f",
+        "mov x0, #0",
+        "mov x8, #93",
+        "svc #0",
+        "2:",
+        inlateout("x0") args as *mut CloneArgs as isize => ret,
+        in("x1") core::mem::size_of::<CloneArgs>(),
+        in("x8") libc::SYS_clone3 as isize,
+    );
+    ret
+}
+
 unsafe fn run_setup_vfork() {
     let mut args = CloneArgs {
         flags: CLONE_VM | CLONE_VFORK | CLONE_CLEAR_SIGHAND,
         exit_signal: libc::SIGCHLD as u64,
         ..CloneArgs::default()
     };
-    let child = must(clone3(&mut args));
-    if child == 0 {
-        libc::_exit(0);
-    }
+    let child = clone3_vfork_exit0(&mut args);
+    assert!(child > 0, "clone3 vfork failed: {child}");
     let st = Child::of(child as i32).ended();
     assert!(libc::WIFEXITED(st) && libc::WEXITSTATUS(st) == 0);
 }
@@ -120,7 +156,16 @@ unsafe fn run_exit_case(flags: u64, signal: i32, empty: &libc::sigset_t) {
         libc::_exit(0);
     }
     wait_parent_signal(signal, empty);
-    let st = Child::of(child as i32).ended();
+    let mut st = 0i32;
+    let flags_w = if signal == libc::SIGCHLD { 0 } else { libc::__WALL };
+    let pid = loop {
+        let r = libc::waitpid(child as i32, &mut st, flags_w);
+        if r == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+            continue;
+        }
+        break r;
+    };
+    assert_eq!(pid, child as i32);
     assert!(libc::WIFEXITED(st) && libc::WEXITSTATUS(st) == 0);
 }
 
