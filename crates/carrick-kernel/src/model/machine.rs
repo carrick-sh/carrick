@@ -184,28 +184,7 @@ pub fn start_with<const SHIPS: bool>(frames: usize, kinds: Add<Loom<SHIPS>>) {
             OWNERS.at().write_bytes(0, size_of::<Owners>());
         }
     }
-    let new = Box::new(ManuallyDrop::new(Home::<Loom<SHIPS>> {
-        // SAFETY: once in this order. Frame 0 is nobody's.
-        memory: unsafe {
-            Memory::new(
-                Frame(1).start()..Frame(frames as u64).start(),
-                Gpa(0)..Gpa(0),
-            )
-        },
-        lock: SpinLock::new(),
-        // SAFETY: zeros are what `Owners` begins with.
-        requests: Requests::new(SLOTS.all(), unsafe { OWNERS.at().cast().as_ref() }),
-        cpus: [const { UnsafeCell::new(MaybeUninit::uninit()) }; CPUS],
-        pockets: [(); CPUS].map(|_| UnsafeCell::new(Pocket::empty())),
-        pocket_limit: Cell::new(Pages(0)),
-        kernel: OnceCell::new(),
-        program: OnceCell::new(),
-        before: Cell::new([0; 3]),
-        others: RefCell::new(Vec::new()),
-        step: AtomicU32::new(0),
-        shared_touch_point: AtomicU32::new(0),
-        first: current(),
-    }));
+    let new = new_home::<SHIPS>(frames);
     WAKES.with_borrow_mut(|w| *w = Some(std::sync::Arc::new(WakeLines::new())));
     HOME.set((&raw const **new).cast());
     KEPT.set(Some(new));
@@ -247,6 +226,52 @@ pub fn start_with<const SHIPS: bool>(frames: usize, kinds: Add<Loom<SHIPS>>) {
         .set(kernel.expect("there is memory for the kernel"));
     assert!(twice.is_ok());
     home.before.set(out())
+}
+/// A thread of a model has 32 KiB for its stack, and most of that is the scenario's. So each part is written where it stays. As one value,
+/// it would lie on that stack more than once first, because nobody optimises these tests.
+#[inline(never)]
+fn new_home<const SHIPS: bool>(frames: usize) -> Box<ManuallyDrop<Home<Loom<SHIPS>>>> {
+    let mut new = Box::<ManuallyDrop<Home<Loom<SHIPS>>>>::new_uninit();
+    let home = new.as_mut_ptr().cast::<Home<Loom<SHIPS>>>();
+    // SAFETY: a `ManuallyDrop` is laid out as what is in it, and the place is ours. Each part is written once, and nothing reads one
+    // before that. The last lines don't build if a part is missing there. The zeros of `OWNERS` are what `Owners` begins with, and it's
+    // used once in this order. Frame 0 is nobody's.
+    unsafe {
+        let ram = Frame(1).start()..Frame(frames as u64).start();
+        (&raw mut (*home).memory).write(Memory::new(ram, Gpa(0)..Gpa(0)));
+        (&raw mut (*home).lock).write(SpinLock::new());
+        let requests = Requests::new(SLOTS.all(), OWNERS.at().cast().as_ref());
+        (&raw mut (*home).requests).write(requests);
+        for cpu in 0..CPUS {
+            let empty = UnsafeCell::new(MaybeUninit::uninit());
+            (&raw mut (*home).cpus[cpu]).write(empty);
+            (&raw mut (*home).pockets[cpu]).write(UnsafeCell::new(Pocket::empty()));
+        }
+        (&raw mut (*home).pocket_limit).write(Cell::new(Pages(0)));
+        (&raw mut (*home).kernel).write(OnceCell::new());
+        (&raw mut (*home).program).write(OnceCell::new());
+        (&raw mut (*home).before).write(Cell::new([0; 3]));
+        (&raw mut (*home).others).write(RefCell::new(Vec::new()));
+        (&raw mut (*home).step).write(AtomicU32::new(0));
+        (&raw mut (*home).shared_touch_point).write(AtomicU32::new(0));
+        (&raw mut (*home).first).write(current());
+        let Home {
+            memory: _,
+            lock: _,
+            requests: _,
+            cpus: _,
+            pockets: _,
+            pocket_limit: _,
+            kernel: _,
+            program: _,
+            before: _,
+            others: _,
+            step: _,
+            shared_touch_point: _,
+            first: _,
+        } = &*home;
+        new.assume_init()
+    }
 }
 /// This CPU has a record from now on.
 fn sit_down<const SHIPS: bool>(cpu: usize) {
