@@ -1206,6 +1206,9 @@ unsafe impl Arch for FakeCpu {
     fn after_the_last_count() {
         machine().stop_if_held(Host::AFTER_THE_LAST_COUNT, 1)
     }
+    fn before_a_limit_changes() {
+        machine().stop_if_held(Host::LIMITS + u64::from(here().0), 1)
+    }
     fn told_in_one_hold(count: usize) {
         machine().power().told_in_holds.push(count)
     }

@@ -617,7 +617,7 @@ mod tests {
     fn a_later_case_waits() {
         let arch = TargetArch::X86_64;
         let new = ["forks_like_glibc", "stop_threads", "nobody"];
-        let later = ["stop_threads", "stop_threads-waits"];
+        let later = ["stop_threads", "stop_threads-waits", "stop_threads-vfork"];
         assert_eq!(waits(&new, arch), later, "nobody hears of the later ones");
         let pass = ["forks_like_glibc", "forks_like_glibc-shared"];
         let pass = pass.map(|case| (case, Some(MANUAL)));
