@@ -86,8 +86,6 @@ impl Interval {
         AlarmLeft(u32::try_from(nearest.max(least)).unwrap_or(u32::MAX))
     }
 }
-/// The answer of `alarm`.
-///
-/// Bare: seconds, for a program.
+/// The answer of `alarm`, in seconds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AlarmLeft(pub(crate) u32);
