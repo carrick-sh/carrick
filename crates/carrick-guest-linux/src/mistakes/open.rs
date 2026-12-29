@@ -18,4 +18,8 @@ carrick_wire::mistakes! {
     AProcessCanBeInAFile => ["carrick-guest-linux open::tests::an_open_folder_is_a_place_to_go" says "a file"];
     /// `find` opens the folder where it begins with `O_PATH`, and wants to go back there. `fchdir` says that nothing is open there.
     APlaceIsNoFolderToGoTo => ["carrick-guest-linux open::tests::an_open_folder_is_a_place_to_go" says "a file's place"];
+    /// Opening a `/proc` file generates its text at `open` instead of at the first `read`.
+    ATextIsMadeAtOpen => ["carrick-ladder programs_from_the_manuals" says "proc_stat: not as on Linux"];
+    /// `fchdir` skips `place.alive`, allowing a process to enter a gone `/proc/<pid>` folder.
+    FchdirSkipsAliveCheck => ["carrick-guest-linux read::tests::proc_syscalls_on_fake_cpu" says "fchdir gone /proc/2"];
 }

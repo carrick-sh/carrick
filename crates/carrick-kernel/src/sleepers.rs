@@ -1,29 +1,63 @@
-//! Those who sleep at a number in a program's memory, and how somebody wakes them. Nothing here knows where that number is.
+//! Those who sleep by a key until somebody wakes them, for as long as something holds that whoever sleeps can check, such as a number in a
+//! program's memory. What a key is, and what is checked, only the caller knows. Each personality that needs this makes a table of its own, so
+//! two of them never share a queue.
 //!
-//! **No wake is lost.** Whoever wakes has stored the new number before that. A sleeper looks at the number in the same hold of the gate's
-//! lock that puts it into the queue. So if it still finds the old one, the wake comes after this hold, and finds the sleeper.
+//! **No wake is lost.** Whoever wakes has made its change before that. A sleeper looks for it in the same hold of the gate's lock that puts it
+//! into the queue. So if it still finds the old state, the wake comes after this hold, and finds the sleeper.
 //!
-//! **No long hold.** A wake or a move that reaches more than [`AT_ONCE`] sleepers runs in portions of [`AT_ONCE`], keeping the gate's turn
-//! until it is done. Whoever wants to move sleepers or start another multi-portion operation on that gate waits in line for the turn (taking
-//! two turns in gate-address order), while new sleepers and timeouts keep going.
+//! **Few are woken in one hold.** A wake or a move that reaches more than [`WOKEN_AT_ONCE`](Sys::WOKEN_AT_ONCE) sleepers runs in portions,
+//! keeping the gate's turn until it is done. Whoever wants to move sleepers or start another multi-portion operation on that gate waits in line
+//! for the turn (taking two turns in gate-address order), while new sleepers and timeouts keep going. *How many are passed isn't limited yet:*
+//! a hold may look at everybody in the queue, also at those with another key (#5337).
 //!
-//! The model in `carrick-kernel` compiles this file, and tries it in every order: `futexes.rs`.
-use super::{fewer_in_the_model, wrong};
-use carrick_arch::Refused;
-use carrick_linux_abi::{FutexBits, FutexNumber};
+//! The scenarios in `model/by_key.rs` try it in every order.
+use carrick_mem::Sys;
 use carrick_sync::{
-    At, Current, Ended, Gate, Level, MaySleep, MayWaitForever, ObjectL, Platform, Prompt, State,
+    At, Current, Ended, Gate, Level, MaySleep, MayWaitForever, ObjectL, Prompt, RearmEnd, State,
     Until,
 };
-use carrick_wire::must;
+use carrick_wire::{Ticks, check, must, wrong};
 use core::{
     array,
     cell::Cell,
     fmt::Debug,
     hash::{Hash, Hasher},
+    ops::ControlFlow,
     ptr,
 };
 
+/// What a sleeper and a wake say beside the key. They meet only if both agree. `()` always meets.
+pub trait SleepMark: Copy + Debug + Send + 'static {
+    /// It meets every other.
+    const ALL: Self;
+    fn meets(self, other: Self) -> bool;
+}
+impl SleepMark for () {
+    const ALL: () = ();
+    fn meets(self, (): ()) -> bool {
+        true
+    }
+}
+/// By what somebody sleeps.
+pub trait SleepKey: Copy + PartialEq + Hash + Debug + Send + 'static {}
+impl<K: Copy + PartialEq + Hash + Debug + Send + 'static> SleepKey for K {}
+
+/// Random bits. So nobody can choose a key that comes to another program's gate, and hold that one up with a thousand sleepers.
+#[derive(Clone, Copy)]
+pub struct Secret([u64; 2]);
+impl Secret {
+    /// Bare: random bits.
+    pub const fn new(bits: [u64; 2]) -> Secret {
+        Secret(bits)
+    }
+}
+/// A count of sleepers.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HowMany(pub u32);
+impl HowMany {
+    pub const ONE: HowMany = HowMany(1);
+    pub const ALL: HowMany = HowMany(u32::MAX);
+}
 /// Monotonic generation of a gate's queue, so a wake or move that runs in portions never meets a sleeper that arrived after it began.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct Epoch(u64);
@@ -34,33 +68,30 @@ impl Epoch {
         Epoch(self.0.saturating_add(1))
     }
 }
-/// How many sleepers one hold of a gate wakes or moves at once.
-const AT_ONCE: u32 = fewer_in_the_model!(64);
-
-/// Which number and bits a caller names.
+/// Who sleeps, or is to be woken.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct Want<K> {
-    pub(crate) key: K,
-    pub(crate) bits: FutexBits,
+pub struct Whom<K, M = ()> {
+    pub key: K,
+    pub mark: M,
 }
-/// What a sleeper waits for: a wake for its number, with one of its bits.
+/// What a sleeper waits for: a wake for its key, with a mark that meets its own.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct Sleeps<K> {
-    pub(crate) key: K,
-    pub(crate) bits: FutexBits,
+struct Sleeps<K, M> {
+    key: K,
+    mark: M,
     born: Epoch,
     #[cfg(carrick_planted)]
     rearmable: bool,
 }
-/// Who waits in a gate's queue: a sleeping program thread, or a caller waiting for the gate's turn.
+/// Who waits in a gate's queue: a sleeping thread, or a caller waiting for the gate's turn.
 #[derive(Clone, Copy, Debug)]
-pub(crate) enum Waiter<K> {
-    Sleeps(Sleeps<K>),
+enum Waiter<K, M> {
+    Sleeps(Sleeps<K, M>),
     Turn,
 }
 /// What one gate holds. Between two holds of its lock there is never a wake: it's a moment, and whoever comes later sleeps.
-pub(crate) struct Bucket<K> {
-    wake: Option<Wake<K>>,
+struct Bucket<K, M> {
+    wake: Option<Wake<K, M>>,
     epoch: Epoch,
     /// Held across portions of a wake or move that didn't finish in one hold.
     turn_held: bool,
@@ -69,16 +100,16 @@ pub(crate) struct Bucket<K> {
     /// Bare: a count of waiters.
     turn_waiters: u32,
 }
-struct Wake<K> {
-    whom: Want<K>,
+struct Wake<K, M> {
+    whom: Whom<K, M>,
     cutoff: Epoch,
     /// Bare: a count of sleepers.
     left: u32,
     /// Bare: a count of sleepers.
     woken: u32,
 }
-impl<K> Bucket<K> {
-    pub(crate) const NOTHING: Bucket<K> = Bucket {
+impl<K, M> Bucket<K, M> {
+    const NOTHING: Bucket<K, M> = Bucket {
         wake: None,
         epoch: Epoch::ZERO,
         turn_held: false,
@@ -89,7 +120,7 @@ impl<K> Bucket<K> {
         self.epoch
     }
     /// Bare: `most` is a count of sleepers.
-    fn begins(&mut self, whom: Want<K>, most: u32, cutoff: Epoch) {
+    fn begins(&mut self, whom: Whom<K, M>, most: u32, cutoff: Epoch) {
         let left = if wrong!(WakesOneTooMany) {
             most.saturating_add(1)
         } else {
@@ -116,23 +147,23 @@ impl<K> Bucket<K> {
         woken
     }
 }
-impl<K: Copy + PartialEq + Debug + Send + 'static> State for Bucket<K> {
+impl<K: SleepKey, M: SleepMark> State for Bucket<K, M> {
     type Shared = ();
-    type Want = Waiter<K>;
+    type Want = Waiter<K, M>;
     type Got = ();
-    const NAME: &'static str = "a futex";
-    fn ready(&self, _: &(), it: &Waiter<K>) -> bool {
+    const NAME: &'static str = "a sleep by a key";
+    fn ready(&self, _: &(), it: &Waiter<K, M>) -> bool {
         match it {
             Waiter::Turn => !self.turn_held && self.wake.is_none(),
             Waiter::Sleeps(it) => self.wake.as_ref().is_some_and(|wake| {
                 wake.left > 0
                     && it.born < wake.cutoff
                     && wake.whom.key == it.key
-                    && wake.whom.bits.meet(it.bits)
+                    && wake.whom.mark.meets(it.mark)
             }),
         }
     }
-    fn take(&mut self, _: &(), it: &Waiter<K>) {
+    fn take(&mut self, _: &(), it: &Waiter<K, M>) {
         match it {
             Waiter::Turn => {
                 self.turn_held = true;
@@ -155,18 +186,20 @@ impl<K: Copy + PartialEq + Debug + Send + 'static> State for Bucket<K> {
     fn is_over(&self) -> bool {
         match &self.wake {
             Some(wake) => wake.left == 0,
-            None => self.turn_held || (self.turn_waiters == 0 && !wrong!(AnIdleFutexIsNeverOver)),
+            None => self.turn_held || (self.turn_waiters == 0 && !wrong!(AnIdleGateIsNeverOver)),
         }
     }
 }
-impl<K: Copy + PartialEq + Debug + Send + 'static> Prompt for Bucket<K> {}
-/// A gate for all numbers that come to it.
-pub(crate) type Futex<K, P> = Gate<Bucket<K>, ObjectL, P>;
+impl<K: SleepKey, M: SleepMark> Prompt for Bucket<K, M> {}
+/// A gate for all keys that come to it.
+type Door<K, M, S> = Gate<Bucket<K, M>, ObjectL, S>;
 
-fn order_gates<K: Copy + PartialEq + Debug + Send + 'static, P: Platform>(
-    a: &'static Futex<K, P>,
-    b: &'static Futex<K, P>,
-) -> (&'static Futex<K, P>, Option<&'static Futex<K, P>>) {
+/// Two gates in the order of their addresses, or one if they are the same.
+type OneOrTwo<K, M, S> = (&'static Door<K, M, S>, Option<&'static Door<K, M, S>>);
+fn order_gates<K: SleepKey, M: SleepMark, S: Sys>(
+    a: &'static Door<K, M, S>,
+    b: &'static Door<K, M, S>,
+) -> OneOrTwo<K, M, S> {
     if ptr::eq(a, b) {
         (a, None)
     } else if wrong!(ATurnPairTakesCallOrder) || ptr::from_ref(a).addr() < ptr::from_ref(b).addr() {
@@ -175,26 +208,26 @@ fn order_gates<K: Copy + PartialEq + Debug + Send + 'static, P: Platform>(
         (b, Some(a))
     }
 }
-fn take_turn<K: Copy + PartialEq + Debug + Send + 'static, P: Platform, H: MaySleep>(
-    gate: &'static Futex<K, P>,
+fn take_turn<K: SleepKey, M: SleepMark, S: Sys, H: MaySleep>(
+    gate: &'static Door<K, M, S>,
     at: &mut At<'_, H>,
-    me: &Current<'_, P>,
+    me: &Current<'_, S>,
 ) {
     gate.wait_prompt_after(at, me, Waiter::Turn, |bucket| {
         bucket.turn_waiters = bucket.turn_waiters.saturating_add(1);
     })
 }
-fn release_turn<K: Copy + PartialEq + Debug + Send + 'static, P: Platform, H: Level>(
-    gate: &'static Futex<K, P>,
+fn release_turn<K: SleepKey, M: SleepMark, S: Sys, H: Level>(
+    gate: &'static Door<K, M, S>,
     at: &mut At<'_, H>,
 ) {
     gate.with(at, |bucket, _| bucket.turn_held = false)
 }
-fn take_two_turns<K: Copy + PartialEq + Debug + Send + 'static, P: Platform, H: MaySleep>(
-    a: &'static Futex<K, P>,
-    b: &'static Futex<K, P>,
+fn take_two_turns<K: SleepKey, M: SleepMark, S: Sys, H: MaySleep>(
+    a: &'static Door<K, M, S>,
+    b: &'static Door<K, M, S>,
     at: &mut At<'_, H>,
-    me: &Current<'_, P>,
+    me: &Current<'_, S>,
 ) {
     let (first, second) = order_gates(a, b);
     take_turn(first, at, me);
@@ -202,9 +235,9 @@ fn take_two_turns<K: Copy + PartialEq + Debug + Send + 'static, P: Platform, H: 
         take_turn(second, at, me)
     }
 }
-fn release_two_turns<K: Copy + PartialEq + Debug + Send + 'static, P: Platform, H: Level>(
-    a: &'static Futex<K, P>,
-    b: &'static Futex<K, P>,
+fn release_two_turns<K: SleepKey, M: SleepMark, S: Sys, H: Level>(
+    a: &'static Door<K, M, S>,
+    b: &'static Door<K, M, S>,
     at: &mut At<'_, H>,
 ) {
     let (first, second) = order_gates(a, b);
@@ -214,32 +247,40 @@ fn release_two_turns<K: Copy + PartialEq + Debug + Send + 'static, P: Platform, 
     }
 }
 
-/// How many gates there are. Two numbers rarely come to the same one, and it does no harm but for a longer look.
+/// How many gates there are. Two keys rarely come to the same one, and it does no harm but for a longer look.
 const GATES: usize = 64;
 /// So many are made at once, on a kernel stack. All of them wouldn't fit there, and neither would four.
 const IN_A_RACK: usize = 2;
-pub(crate) const RACKS: usize = GATES / IN_A_RACK;
-pub(crate) type Rack<K, P> = [Futex<K, P>; IN_A_RACK];
-pub(crate) fn empty_rack<K: Copy + PartialEq + Debug + Send + 'static, P: Platform>() -> Rack<K, P>
-{
-    array::from_fn(|_| Futex::new(Bucket::NOTHING))
+pub const RACKS: usize = GATES / IN_A_RACK;
+/// Some of a table's gates. Whoever makes a table keeps them for ever.
+pub struct Rack<K: SleepKey, M: SleepMark, S: Sys>([Door<K, M, S>; IN_A_RACK]);
+impl<K: SleepKey, M: SleepMark, S: Sys> Rack<K, M, S> {
+    pub fn empty() -> Self {
+        Rack(array::from_fn(|_| Gate::new(Bucket::NOTHING)))
+    }
 }
-/// All who sleep at a number, in every container of the machine.
-pub(crate) struct Table<K: Copy + PartialEq + Debug + Send + 'static, P: Platform> {
-    racks: [&'static Rack<K, P>; RACKS],
-    /// So nobody can choose a number that comes to another program's gate, and hold that one up with a thousand sleepers.
+/// All who sleep by a key of one kind, in every container of the machine.
+pub struct Sleepers<K: SleepKey, M: SleepMark, S: Sys> {
+    racks: [&'static Rack<K, M, S>; RACKS],
+    secret: Secret,
+}
+impl<K: SleepKey, M: SleepMark, S: Sys> Sleepers<K, M, S> {
+    /// It asks for [`RACKS`] racks.
     ///
-    /// Bare: random bits.
-    secret: [u64; 2],
-}
-impl<K: Copy + PartialEq + Hash + Debug + Send + 'static, P: Platform> Table<K, P> {
-    /// Bare: `secret` is random bits.
-    pub(crate) fn new<E>(
-        secret: [u64; 2],
-        mut rack: impl FnMut() -> Result<&'static Rack<K, P>, E>,
+    /// # Errors
+    /// If there is no rack.
+    pub fn new<E>(
+        secret: Secret,
+        mut rack: impl FnMut() -> Result<&'static Rack<K, M, S>, E>,
     ) -> Result<Self, E> {
+        const {
+            check(
+                S::WOKEN_AT_ONCE > 0,
+                "a wake that may wake nobody in one hold never ends",
+            )
+        };
         let first = rack()?;
-        let mut all = Table {
+        let mut all = Sleepers {
             racks: [first; RACKS],
             secret,
         };
@@ -248,130 +289,106 @@ impl<K: Copy + PartialEq + Hash + Debug + Send + 'static, P: Platform> Table<K, 
         }
         Ok(all)
     }
-    fn of(&self, key: &K) -> &'static Futex<K, P> {
+    fn of(&self, key: &K) -> &'static Door<K, M, S> {
         #[expect(
             deprecated,
             reason = "`std` has another name for it, and `core` has none"
         )]
         let mut hash = {
-            let [one, other] = self.secret;
+            let Secret([one, other]) = self.secret;
             core::hash::SipHasher::new_with_keys(one, other)
         };
         key.hash(&mut hash);
         let nr = hash.finish().checked_rem(GATES as u64);
         let nr = nr.and_then(|nr| usize::try_from(nr).ok());
-        let gate = nr.and_then(|nr| self.racks.get(nr / IN_A_RACK)?.get(nr % IN_A_RACK));
+        let gate = nr.and_then(|nr| self.racks.get(nr / IN_A_RACK)?.0.get(nr % IN_A_RACK));
         must(gate, "less than there are gates")
     }
-    /// Sleeps until somebody wakes it, unless `look` finds another number than `expected`.
-    pub(crate) fn sleep<H: MayWaitForever>(
+    /// Sleeps until somebody wakes it, unless `look` says no. Then nobody has slept, and its reason comes back.
+    ///
+    /// `look` runs in the hold that puts the thread into the queue. An end by an alert comes back too: this never sleeps again by itself.
+    ///
+    /// # Errors
+    /// What `look` says.
+    pub fn sleep<H: MayWaitForever, N>(
         &self,
         at: &mut At<'_, H>,
-        me: &Current<'_, P>,
-        whom: Want<K>,
+        me: &Current<'_, S>,
+        whom: Whom<K, M>,
         until: Until,
-        expected: FutexNumber,
-        look: impl FnOnce() -> Result<FutexNumber, Refused>,
-    ) -> Result<Result<(), Ended>, Awake> {
-        let futex = self.of(&whom.key);
-        let looks = || match look()? {
-            now if now == expected => Ok(()),
-            _ => Err(Awake::AnotherNumber),
-        };
-        if wrong!(LooksBeforeTheLock) {
-            looks()?;
-            return futex.wait_with(at, me, until, |bucket, _| {
-                Ok(Waiter::Sleeps(Sleeps {
-                    key: whom.key,
-                    bits: whom.bits,
-                    born: bucket.epoch,
-                    #[cfg(carrick_planted)]
-                    rearmable: false,
-                }))
-            });
-        }
-        futex.wait_with(at, me, until, |bucket, _| {
-            looks()?;
-            Ok(Waiter::Sleeps(Sleeps {
+        look: impl FnOnce() -> Result<(), N>,
+    ) -> Result<Result<(), Ended>, N> {
+        let door = self.of(&whom.key);
+        let sleeps = |bucket: &mut Bucket<K, M>| {
+            Waiter::Sleeps(Sleeps {
                 key: whom.key,
-                bits: whom.bits,
+                mark: whom.mark,
                 born: bucket.epoch,
                 #[cfg(carrick_planted)]
                 rearmable: false,
-            }))
+            })
+        };
+        if wrong!(LooksBeforeTheLock) {
+            look()?;
+            return door.wait_with(at, me, until, |bucket, _| Ok(sleeps(bucket)));
+        }
+        door.wait_with(at, me, until, |bucket, _| {
+            look()?;
+            Ok(sleeps(bucket))
         })
     }
-    /// As [`Self::sleep`], but lets `rearm` update the deadline on clock or alert wakeups while
-    /// keeping the waiter linked in its current futex bucket (including after `FUTEX_REQUEUE`).
-    #[expect(clippy::too_many_arguments, reason = "futex wait with re-arm callback")]
-    pub(crate) fn sleep_rearm<H: MayWaitForever>(
+    /// As [`Self::sleep`], but if a time or an alert ends the sleep, `rearm` may say until when it goes on. The thread keeps its place
+    /// meanwhile, wherever somebody has moved it.
+    ///
+    /// # Errors
+    /// What `look` says.
+    pub fn sleep_rearm<H: MayWaitForever, N>(
         &self,
         at: &mut At<'_, H>,
-        me: &Current<'_, P>,
-        whom: Want<K>,
+        me: &Current<'_, S>,
+        whom: Whom<K, M>,
         until: Until,
-        expected: FutexNumber,
-        prev_look: RetryLook,
-        look: impl FnOnce() -> Result<FutexNumber, Refused>,
-        rearm: impl FnMut(
-            &mut At<'_, H>,
-            Ended,
-        ) -> core::ops::ControlFlow<Ended, Option<carrick_wire::Ticks>>,
-    ) -> Result<WaitEnd, Awake> {
-        let futex = self.of(&whom.key);
-        let looks = || match look()? {
-            now if now == expected => Ok(()),
-            _ => Err(Awake::AnotherNumber),
+        look: impl FnOnce() -> Result<(), N>,
+        rearm: impl FnMut(&mut At<'_, H>, Ended) -> ControlFlow<Ended, Option<Ticks>>,
+    ) -> Result<Result<(), RearmEnd>, N> {
+        let sleeps = |bucket: &mut Bucket<K, M>, _: &mut At<'_, ObjectL>| {
+            look()?;
+            Ok(Waiter::Sleeps(Sleeps {
+                key: whom.key,
+                mark: whom.mark,
+                born: bucket.epoch,
+                #[cfg(carrick_planted)]
+                rearmable: true,
+            }))
         };
-        futex
-            .wait_with_rearm(
-                at,
-                me,
-                until,
-                |bucket, _| {
-                    looks()?;
-                    Ok(Waiter::Sleeps(Sleeps {
-                        key: whom.key,
-                        bits: whom.bits,
-                        born: bucket.epoch,
-                        #[cfg(carrick_planted)]
-                        rearmable: true,
-                    }))
-                },
-                rearm,
-            )
-            .map(|res| finish_rearm(res, prev_look))
+        (self.of(&whom.key)).wait_with_rearm(at, me, until, sleeps, rearm)
     }
-    /// Wakes at most one sleeper, usable at any lock level (for a thread's farewell).
-    ///
-    /// Bare: a count of sleepers (0 or 1).
-    pub(crate) fn wake_one<H: Level>(&self, at: &mut At<'_, H>, whom: Want<K>) -> u32 {
-        let futex = self.of(&whom.key);
-        futex.pulse(
+    /// Wakes at most one sleeper, usable at any lock level (for a thread's farewell). Says how many it was: none or one.
+    pub fn wake_one<H: Level>(&self, at: &mut At<'_, H>, whom: Whom<K, M>) -> HowMany {
+        let door = self.of(&whom.key);
+        HowMany(door.pulse(
             at,
             |bucket| {
                 let cut = bucket.next_epoch();
                 bucket.begins(whom, 1, cut)
             },
             Bucket::ends,
-        )
+        ))
     }
-    /// Wakes at most so many of those who sleep like this, and says how many. Runs in portions of [`AT_ONCE`], keeping the gate's turn
-    /// across portions so no concurrent move can slip in between.
-    ///
-    /// Bare: counts of sleepers.
-    pub(crate) fn wake<H: MaySleep>(
+    /// Wakes at most so many of those who sleep like this, and says how many. Runs in portions of [`WOKEN_AT_ONCE`](Sys::WOKEN_AT_ONCE),
+    /// keeping the gate's turn across portions so no concurrent move can slip in between.
+    pub fn wake<H: MaySleep>(
         &self,
         at: &mut At<'_, H>,
-        me: &Current<'_, P>,
-        whom: Want<K>,
-        most: u32,
-    ) -> u32 {
-        let futex = self.of(&whom.key);
+        me: &Current<'_, S>,
+        whom: Whom<K, M>,
+        HowMany(most): HowMany,
+    ) -> HowMany {
+        let door = self.of(&whom.key);
         if wrong!(AWakeGoesOneByOne) {
             let mut total = 0u32;
             for _ in 0..most {
-                let one = futex.pulse(
+                let one = door.pulse(
                     at,
                     |bucket| bucket.begins(whom, 1, Epoch::MAX),
                     Bucket::ends,
@@ -381,14 +398,14 @@ impl<K: Copy + PartialEq + Hash + Debug + Send + 'static, P: Platform> Table<K, 
                 }
                 total = total.saturating_add(one);
             }
-            return total;
+            return HowMany(total);
         }
-        let portion = most.min(AT_ONCE);
+        let portion = most.min(S::WOKEN_AT_ONCE);
         // Fast path: if nobody holds the turn, run the first portion in one hold and only take the turn if more remains.
         let mut busy = false;
         let mut cut = Epoch::ZERO;
         let mut held = false;
-        let first = futex.pulse(
+        let first = door.pulse(
             at,
             |bucket| {
                 if bucket.turn_held {
@@ -411,9 +428,9 @@ impl<K: Copy + PartialEq + Hash + Debug + Send + 'static, P: Platform> Table<K, 
             },
         );
         let first = if busy {
-            take_turn(futex, at, me);
+            take_turn(door, at, me);
             held = true;
-            futex.pulse(
+            door.pulse(
                 at,
                 |bucket| {
                     cut = bucket.next_epoch();
@@ -432,9 +449,9 @@ impl<K: Copy + PartialEq + Hash + Debug + Send + 'static, P: Platform> Table<K, 
                     if wrong!(AKilledWakerStopsBetweenPortions) && me.word().alive().is_err() {
                         break;
                     }
-                    let step = left.min(AT_ONCE);
+                    let step = left.min(S::WOKEN_AT_ONCE);
                     let more =
-                        futex.pulse(at, |bucket| bucket.begins(whom, step, cut), Bucket::ends);
+                        door.pulse(at, |bucket| bucket.begins(whom, step, cut), Bucket::ends);
                     total = total.saturating_add(more);
                     left = left.saturating_sub(more);
                     if more < step {
@@ -442,61 +459,63 @@ impl<K: Copy + PartialEq + Hash + Debug + Send + 'static, P: Platform> Table<K, 
                     }
                 }
             }
-            release_turn(futex, at);
+            release_turn(door, at);
         }
-        total
+        HowMany(total)
     }
-    /// Wakes some, and moves others to another number without waking them. Runs in portions of [`AT_ONCE`], keeping both gates' turns
-    /// across portions so concurrent wakes and moves see one step.
+    /// Wakes some, and moves others to another key without waking them. Runs in portions of [`WOKEN_AT_ONCE`](Sys::WOKEN_AT_ONCE), keeping
+    /// both gates' turns across portions so concurrent wakes and moves see one step. Says how many it was, all together.
     ///
-    /// Bare: how many it was, all together.
-    pub(crate) fn requeue<H: MaySleep>(
+    /// # Errors
+    /// What `look` says. Then nobody has been woken or moved.
+    pub fn requeue<H: MaySleep, N>(
         &self,
         at: &mut At<'_, H>,
-        me: &Current<'_, P>,
+        me: &Current<'_, S>,
         how: &Moves<K>,
-        look: impl FnOnce() -> Result<(), Awake>,
-    ) -> Result<u32, Awake> {
-        enum Stop {
+        look: impl FnOnce() -> Result<(), N>,
+    ) -> Result<HowMany, N> {
+        enum Stop<N> {
             Busy,
-            Awake(Awake),
+            No(N),
         }
+        let (HowMany(wakes), HowMany(moves)) = (how.wakes, how.moves);
         let [from, to] = [self.of(&how.from), self.of(&how.to)];
-        let whom = Want {
+        let whom = Whom {
             key: how.from,
-            bits: FutexBits::ANY,
+            mark: M::ALL,
         };
         let early = wrong!(ComparesOutsideTheLock);
         let mut look = Some(look);
         if early && let Some(look) = look.take() {
             look()?
         }
-        let first_wakes = how.wakes.min(AT_ONCE);
-        let first_moves = if how.wakes <= AT_ONCE {
-            how.moves.min(AT_ONCE)
+        let first_wakes = wakes.min(S::WOKEN_AT_ONCE);
+        let first_moves = if wakes <= S::WOKEN_AT_ONCE {
+            moves.min(S::WOKEN_AT_ONCE)
         } else {
             0
         };
         let needs_more = |woken: u32, moved: u32| {
-            let wakes_left = how.wakes.saturating_sub(woken);
-            let moves_left = how.moves.saturating_sub(moved);
+            let wakes_left = wakes.saturating_sub(woken);
+            let moves_left = moves.saturating_sub(moved);
             (wakes_left > 0 && woken == first_wakes)
                 || (moves_left > 0 && (first_moves == 0 || moved == first_moves))
         };
         let cutoff = Cell::new(Epoch::ZERO);
         let held = Cell::new(false);
-        let pick_fn = |it: &Waiter<K>, dest: &Bucket<K>| match it {
+        let pick_fn = |it: &Waiter<K, M>, dest: &Bucket<K, M>| match it {
             Waiter::Turn => None,
             Waiter::Sleeps(it) => {
-                let bits = if wrong!(AMovedOneLosesItsBits) {
-                    FutexBits::ANY
+                let mark = if wrong!(AMovedOneLosesItsBits) {
+                    M::ALL
                 } else {
-                    it.bits
+                    it.mark
                 };
                 let cut = cutoff.get();
                 (it.key == how.from && it.born < cut).then_some(Waiter::Sleeps(Sleeps {
                     key: how.to,
-                    bits,
+                    mark,
                     born: dest.epoch,
                     #[cfg(carrick_planted)]
                     rearmable: it.rearmable,
@@ -513,7 +532,7 @@ impl<K: Copy + PartialEq + Hash + Debug + Send + 'static, P: Platform> Table<K, 
                     return Err(Stop::Busy);
                 }
                 if let Some(look) = look.take() {
-                    look().map_err(Stop::Awake)?
+                    look().map_err(Stop::No)?
                 }
                 let cut = a.next_epoch();
                 cutoff.set(cut);
@@ -536,7 +555,7 @@ impl<K: Copy + PartialEq + Hash + Debug + Send + 'static, P: Platform> Table<K, 
         );
         let (woken, moved) = match attempt {
             Ok(pair) => pair,
-            Err(Stop::Awake(why)) => return Err(why),
+            Err(Stop::No(why)) => return Err(why),
             Err(Stop::Busy) => {
                 take_two_turns(from, to, at, me);
                 held.set(true);
@@ -551,7 +570,7 @@ impl<K: Copy + PartialEq + Hash + Debug + Send + 'static, P: Platform> Table<K, 
                         let cut = a.next_epoch();
                         cutoff.set(cut);
                         a.begins(whom, first_wakes, cut);
-                        Ok::<_, Awake>(())
+                        Ok::<_, N>(())
                     },
                     pick_fn,
                     Bucket::ends,
@@ -566,13 +585,13 @@ impl<K: Copy + PartialEq + Hash + Debug + Send + 'static, P: Platform> Table<K, 
             }
         };
         let mut total = woken.saturating_add(moved);
-        let mut wakes_left = how.wakes.saturating_sub(woken);
-        let mut moves_left = how.moves.saturating_sub(moved);
+        let mut wakes_left = wakes.saturating_sub(woken);
+        let mut moves_left = moves.saturating_sub(moved);
         let cut = cutoff.get();
         if held.get() {
             if wakes_left > 0 && woken == first_wakes {
                 while wakes_left > 0 {
-                    let step = wakes_left.min(AT_ONCE);
+                    let step = wakes_left.min(S::WOKEN_AT_ONCE);
                     let more =
                         from.pulse(at, |bucket| bucket.begins(whom, step, cut), Bucket::ends);
                     total = total.saturating_add(more);
@@ -584,7 +603,7 @@ impl<K: Copy + PartialEq + Hash + Debug + Send + 'static, P: Platform> Table<K, 
             }
             if moves_left > 0 && (first_moves == 0 || moved == first_moves) {
                 while moves_left > 0 {
-                    let step = moves_left.min(AT_ONCE);
+                    let step = moves_left.min(S::WOKEN_AT_ONCE);
                     let Ok((_, more)) = from.pulse_and_requeue_with(
                         to,
                         at,
@@ -603,30 +622,33 @@ impl<K: Copy + PartialEq + Hash + Debug + Send + 'static, P: Platform> Table<K, 
             }
             release_two_turns(from, to, at);
         }
-        Ok(total)
+        Ok(HowMany(total))
     }
-    /// `FUTEX_WAKE_OP`: runs `change` and wakes at both numbers in one hold of both gates (and keeps both turns across portions if more
-    /// than [`AT_ONCE`] sleepers are woken).
+    /// Runs `change` and wakes by both keys in one hold of both gates (and keeps both turns across portions if more
+    /// than [`WOKEN_AT_ONCE`](Sys::WOKEN_AT_ONCE) sleepers are woken). `change` says whether the second key is meant too. Says how many
+    /// were woken, all together.
     ///
-    /// Bare: how many sleepers were woken.
-    pub(crate) fn wake_op<H: MaySleep, E>(
+    /// # Errors
+    /// What `change` says. Then nobody has been woken.
+    pub fn wake_at_two<H: MaySleep, E>(
         &self,
         at: &mut At<'_, H>,
-        me: &Current<'_, P>,
+        me: &Current<'_, S>,
         how: &WakeTwo<K>,
         change: impl FnOnce() -> Result<bool, E>,
-    ) -> Result<u32, E> {
+    ) -> Result<HowMany, E> {
+        let (HowMany(wakes_first), HowMany(wakes_second)) = (how.wakes_first, how.wakes_second);
         enum Stop<E> {
             Busy,
             Err(E),
         }
-        let first_whom = Want {
+        let first_whom = Whom {
             key: how.first,
-            bits: FutexBits::ANY,
+            mark: M::ALL,
         };
-        let second_whom = Want {
+        let second_whom = Whom {
             key: how.second,
-            bits: FutexBits::ANY,
+            mark: M::ALL,
         };
         if wrong!(AWakeOpUsesTwoHolds) {
             let wakes_too = change()?;
@@ -634,13 +656,13 @@ impl<K: Copy + PartialEq + Hash + Debug + Send + 'static, P: Platform> Table<K, 
             let two = if wakes_too {
                 self.wake(at, me, second_whom, how.wakes_second)
             } else {
-                0
+                HowMany(0)
             };
-            return Ok(one.saturating_add(two));
+            return Ok(HowMany(one.0.saturating_add(two.0)));
         }
         let [first, second] = [self.of(&how.first), self.of(&how.second)];
-        let portion_first = how.wakes_first.min(AT_ONCE);
-        let portion_second = how.wakes_second.min(AT_ONCE);
+        let portion_first = wakes_first.min(S::WOKEN_AT_ONCE);
+        let portion_second = wakes_second.min(S::WOKEN_AT_ONCE);
         let mut change = Some(change);
         let mut cut_first = Epoch::ZERO;
         let mut cut_second = Epoch::ZERO;
@@ -670,9 +692,9 @@ impl<K: Copy + PartialEq + Hash + Debug + Send + 'static, P: Platform> Table<K, 
             },
             Bucket::ends,
             |a, b, &one, two| {
-                let more_first = how.wakes_first > one && one == portion_first;
+                let more_first = wakes_first > one && one == portion_first;
                 let more_second =
-                    two.is_some_and(|two| how.wakes_second > two && two == portion_second);
+                    two.is_some_and(|two| wakes_second > two && two == portion_second);
                 if more_first || more_second {
                     a.turn_held = true;
                     if let Some(b) = b {
@@ -721,9 +743,9 @@ impl<K: Copy + PartialEq + Hash + Debug + Send + 'static, P: Platform> Table<K, 
         let wakes_too = two.is_some();
         let two = two.unwrap_or(0);
         let mut total = one.saturating_add(two);
-        let mut left_first = how.wakes_first.saturating_sub(one);
+        let mut left_first = wakes_first.saturating_sub(one);
         let mut left_second = if wakes_too {
-            how.wakes_second.saturating_sub(two)
+            wakes_second.saturating_sub(two)
         } else {
             0
         };
@@ -732,12 +754,12 @@ impl<K: Copy + PartialEq + Hash + Debug + Send + 'static, P: Platform> Table<K, 
             let mut more_second = left_second > 0 && two == portion_second;
             while more_first || more_second {
                 let pf = if more_first {
-                    left_first.min(AT_ONCE)
+                    left_first.min(S::WOKEN_AT_ONCE)
                 } else {
                     0
                 };
                 let ps = if more_second {
-                    left_second.min(AT_ONCE)
+                    left_second.min(S::WOKEN_AT_ONCE)
                 } else {
                     0
                 };
@@ -771,96 +793,35 @@ impl<K: Copy + PartialEq + Hash + Debug + Send + 'static, P: Platform> Table<K, 
             }
             release_two_turns(first, second, at);
         }
-        Ok(total)
+        Ok(HowMany(total))
     }
 }
 
-/// Whether a retry after an alert may skip re-reading the futex word.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum RetryLook {
-    /// Read the futex word again (first try, or alert arrived before queueing).
-    Read,
-    /// Assume the expected value without re-reading (woken after queueing).
-    Skip,
-}
-/// How a futex sleep ended.
-#[derive(Debug)]
-pub(crate) enum WaitEnd {
-    Woken,
-    TimedOut,
-    Ended { why: Ended, retry: RetryLook },
-}
-/// Converts a plain (non-rearmable) futex wait result into [`WaitEnd`].
-/// Every non-woken end is mapped to `AfterQueue`, including a pre-queue alert: that is safe for
-/// plain waits because a signal's alert remains set and is handled on the next try (unlike a
-/// wall-clock alert, which `rearm` consumes and clears).
-pub(crate) fn finish_plain(res: Result<(), Ended>, prev_look: RetryLook) -> WaitEnd {
-    finish_rearm(res.map_err(carrick_sync::RearmEnd::AfterQueue), prev_look)
-}
-fn finish_rearm(res: Result<(), carrick_sync::RearmEnd>, prev_look: RetryLook) -> WaitEnd {
-    match res {
-        Ok(()) => WaitEnd::Woken,
-        Err(
-            carrick_sync::RearmEnd::BeforeQueue(Ended::TimedOut)
-            | carrick_sync::RearmEnd::AfterQueue(Ended::TimedOut),
-        ) => WaitEnd::TimedOut,
-        Err(carrick_sync::RearmEnd::BeforeQueue(why)) => {
-            // A before-queue alert (such as a wall-clock alert arriving between enrolling on
-            // `WallWaiters` and entering the futex bucket) never queued this thread, so the
-            // retry must re-read the futex word rather than assuming it is unchanged.
-            let retry = if wrong!(WallAlertBeforeQueueSkipsLook)
-                && prev_look == RetryLook::Read
-                && matches!(why, Ended::Attention(_))
-            {
-                RetryLook::Skip
-            } else {
-                RetryLook::Read
-            };
-            WaitEnd::Ended { why, retry }
-        }
-        Err(carrick_sync::RearmEnd::AfterQueue(why)) => {
-            let retry = if prev_look == RetryLook::Read && matches!(why, Ended::Attention(_)) {
-                RetryLook::Skip
-            } else {
-                RetryLook::Read
-            };
-            WaitEnd::Ended { why, retry }
-        }
-    }
-}
-
-/// Why nobody slept.
-#[derive(Debug)]
-pub(crate) enum Awake {
-    /// Another number is there, not the one that was expected.
-    AnotherNumber,
-    /// The CPU has refused it. Whether anything is wrong, only the space can say, and not under this lock.
-    Refused,
-}
-impl From<Refused> for Awake {
-    fn from(_: Refused) -> Awake {
-        Awake::Refused
-    }
-}
 /// What a move does.
-pub(crate) struct Moves<K> {
-    pub(crate) from: K,
-    pub(crate) to: K,
+pub struct Moves<K> {
+    pub from: K,
+    pub to: K,
     /// So many are woken first.
-    ///
-    /// Bare: a count of sleepers.
-    pub(crate) wakes: u32,
+    pub wakes: HowMany,
     /// And then so many go.
-    ///
-    /// Bare: a count of sleepers.
-    pub(crate) moves: u32,
+    pub moves: HowMany,
 }
-/// What `FUTEX_WAKE_OP` wakes.
-pub(crate) struct WakeTwo<K> {
-    pub(crate) first: K,
-    pub(crate) second: K,
-    /// Bare: a count of sleepers.
-    pub(crate) wakes_first: u32,
-    /// Bare: a count of sleepers.
-    pub(crate) wakes_second: u32,
+/// Whom a [wake at two](Sleepers::wake_at_two) wakes.
+pub struct WakeTwo<K> {
+    pub first: K,
+    pub second: K,
+    pub wakes_first: HowMany,
+    pub wakes_second: HowMany,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A gate where nobody waits for a turn says that it's over, so a new sleeper walks past nobody.
+    #[test]
+    fn an_idle_gate_is_over() {
+        let bucket = Bucket::<u32, ()>::NOTHING;
+        assert!(bucket.is_over(), "an idle gate is over");
+    }
 }
