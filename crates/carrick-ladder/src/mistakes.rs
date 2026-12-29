@@ -345,6 +345,11 @@ carrick_wire::mistakes! {
     APartMayMissNearlyAll => ["carrick-ladder a_part_gets_to_some_of_its_places" says "a part passes that has missed nearly all"];
     /// A run is told its part of the places, and leaves some of it out. All parts together lack them.
     APartLeavesPlacesOut => ["carrick-ladder the_parts_of_a_case_are_all_its_places" says "nobody has tried these"];
+    /// A program whose share of the time is used up at once tries no place, and is green.
+    ALongProgramTriesNoPlace => ["carrick-ladder a_program_alone_stumbles_at_every_place"
+        says "a program without time is green, and has tried 0 places"];
+    /// A program has left places out, and only their number is printed.
+    PlacesAreLeftOutUnsaid => ["carrick-ladder it_says_why_it_has_left_places_out" says "nobody says why"];
     /// The runner says a test which case is alone, and the test still tries only some of it.
     ChanceDecidesAboutOneAlone => ["carrick-ladder a_program_alone_stumbles_at_every_place" says "it has left some out"];
     /// Runs on one CPU always get to their place. If none does on two, half of all have got there, and that looks well.

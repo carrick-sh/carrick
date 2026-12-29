@@ -1079,8 +1079,9 @@ impl Together {
     /// other case more than 45 (#5312).
     const PART_GETS_TO_ONE_IN: u64 = 4;
     /// Whether this run has tried enough of its part. A run of all places has only [`is_too_much`](Together::is_too_much).
-    fn is_enough(&self, Left { out, of }: Left) -> Result<(), String> {
-        let got_to = of.saturating_sub(out);
+    fn is_enough(&self, left: Left) -> Result<(), String> {
+        let of = left.of;
+        let got_to = of.saturating_sub(left.out());
         let is_enough = got_to.saturating_mul(Self::PART_GETS_TO_ONE_IN) >= of;
         if self.part == Part::All || is_enough || wrong!(APartMayMissNearlyAll) {
             return Ok(());
@@ -1091,11 +1092,43 @@ impl Together {
         ))
     }
 }
-/// So many places nobody has tried, of so many.
-#[derive(Clone, Copy)]
+/// So many places nobody has tried, of so many, and why (#5515).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Left {
-    out: u64,
+    /// A run went for it, and never got there.
+    never_got_there: u64,
+    /// No run went for it, because there was no time.
+    no_time: u64,
     of: u64,
+    /// The kernel has a list of them. If they are too many for that, chance says which ones are tried.
+    has_list: bool,
+}
+impl Left {
+    fn out(self) -> u64 {
+        self.never_got_there + self.no_time
+    }
+}
+impl fmt::Display for Left {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Left {
+            never_got_there,
+            no_time,
+            of,
+            has_list,
+        } = *self;
+        write!(f, "{} of {of} places", self.out())?;
+        if self.out() > 0 && !wrong!(PlacesAreLeftOutUnsaid) {
+            write!(
+                f,
+                " ({no_time} for want of time, {never_got_there} where the run never got there"
+            )?;
+            if !has_list {
+                write!(f, "; they are too many for a list, so chance chose")?
+            }
+            write!(f, ")")?
+        }
+        Ok(())
+    }
 }
 /// One program, which stumbles at one place after another.
 struct Trial<'a> {
@@ -1140,6 +1173,9 @@ impl<'a> Trial<'a> {
         }
     }
     const TOO_MANY: usize = 10;
+    /// So many runs stumble at a single place, even if the two before them have used up the program's share. Otherwise a long program is
+    /// green and has tried no place at all: that was so for 48 of 813 without memory (#5515).
+    const AT_LEAST: usize = 4;
 
     /// To the place that the list of a mistake names, or wherever chance wants.
     fn goes(&mut self, its: &Places, spot: Option<&Spot>) -> ControlFlow<()> {
@@ -1192,15 +1228,22 @@ impl<'a> Trial<'a> {
         let must = has_all && (alone || EVERYWHERE.contains(&self.program.name));
         let mut done = BTreeSet::new();
         let mut next = its.in_turn(&mut self.chance);
+        let at_least = if wrong!(ALongProgramTriesNoPlace) {
+            0
+        } else {
+            Self::AT_LEAST
+        };
+        let mut tried = 0;
         loop {
             for place in next {
                 if !self.together.has(place) || !done.insert(place) {
                     continue;
                 }
                 for way in ways {
-                    if !must && !self.budget.has_room() {
+                    if !must && !self.budget.has_room() && tried >= at_least {
                         return ControlFlow::Continue(());
                     }
+                    tried += 1;
                     self.stumbles(its, way(place))?
                 }
             }
@@ -1237,10 +1280,7 @@ impl<'a> Trial<'a> {
     }
     /// The places that nobody has tried.
     fn leaves_out(&self, its: &Places) -> Left {
-        let out = match its.list {
-            Some(_) => self.missed.difference(&self.got_to).count() as u64,
-            None => its.all.saturating_sub(self.got_to.len() as u64),
-        };
+        let never_got_there = self.missed.difference(&self.got_to).count() as u64;
         let of = match &its.list {
             Some(list) => list
                 .iter()
@@ -1248,7 +1288,13 @@ impl<'a> Trial<'a> {
                 .count() as u64,
             None => its.all,
         };
-        Left { out, of }
+        let went_for = self.got_to.len() as u64 + never_got_there;
+        Left {
+            never_got_there,
+            no_time: of.saturating_sub(went_for),
+            of,
+            has_list: its.list.is_some(),
+        }
     }
     /// Where can it stumble? Until then, nothing happens to it.
     fn looks(&mut self) -> ControlFlow<(), Places> {
@@ -1363,9 +1409,11 @@ fn stumbles(
             trial.all,
             begin.elapsed()
         );
+        let left = trial.leaves_out(&its);
+        if goes == Goes::AsTimeAllows && spot.is_none() {
+            println!("  {LEFT_OUT}{left}")
+        }
         if goes == Goes::AsTimeAllows && has_time_for_all(together.only.as_deref()) {
-            let left = trial.leaves_out(&its);
-            let Left { out, of } = left;
             let way = match what {
                 Stumble::NoMemory => "without memory",
                 Stumble::WaitOnce => "with a wait that takes a while",
@@ -1373,7 +1421,7 @@ fn stumbles(
             // Past what keeps the words of a test that passes: whoever asked for this case wants to know.
             writeln!(
                 io::stderr(),
-                "\n{LEFT_OUT}{out} of {of} places of {name}, {way} on {cpus} CPUs"
+                "\n{LEFT_OUT}{left} of {name}, {way} on {cpus} CPUs"
             )
             .expect("our own stderr");
             // If something else is wrong, it has stopped there.
@@ -1931,11 +1979,51 @@ fn a_program_alone_stumbles_at_every_place() {
             let often = trial.all.get(&Came::Often).copied().unwrap_or(0);
             let runs = trial.all.values().sum::<u32>() - often;
             println!("{runs} runs for {} places, {:?}", its.all, trial.all);
+            let left = trial.leaves_out(&its);
+            assert_eq!(
+                left.no_time + u64::from(runs),
+                its.all,
+                "it doesn't say that it had no time: {left}"
+            );
+            assert!(
+                runs as usize >= Trial::AT_LEAST,
+                "a program without time is green, and has tried {runs} places"
+            );
             u64::from(runs) == its.all
         });
         assert!(all, "it has left some out");
         assert!(!some, "without time, it should have");
     })
+}
+/// Whoever reads that a program is green has to know what it hasn't tried, and what would help (#5515).
+#[test]
+fn it_says_why_it_has_left_places_out() {
+    let left = Left {
+        never_got_there: 2,
+        no_time: 5,
+        of: 9,
+        has_list: true,
+    };
+    let why = "5 for want of time, 2 where the run never got there";
+    assert_eq!(
+        left.to_string(),
+        format!("7 of 9 places ({why})"),
+        "nobody says why"
+    );
+    let too_many = Left {
+        has_list: false,
+        ..left
+    };
+    assert_eq!(
+        too_many.to_string(),
+        format!("7 of 9 places ({why}; they are too many for a list, so chance chose)")
+    );
+    let nothing = Left {
+        never_got_there: 0,
+        no_time: 0,
+        ..left
+    };
+    assert_eq!(nothing.to_string(), "0 of 9 places");
 }
 /// Most runs of a part may miss their place if the threads come in another order each time. But nearly all of them say nothing any more.
 #[test]
@@ -1944,7 +2032,15 @@ fn a_part_gets_to_some_of_its_places() {
         part,
         ..Together::default()
     };
-    let is_enough = |part, out| of(part).is_enough(Left { out, of: 400 }).is_ok();
+    let is_enough = |part, never_got_there| {
+        let left = Left {
+            never_got_there,
+            no_time: 0,
+            of: 400,
+            has_list: true,
+        };
+        of(part).is_enough(left).is_ok()
+    };
     let part = Part::OneOf { this: 1, of: 12 };
     assert!(is_enough(part, 0) && is_enough(part, 300));
     assert!(
