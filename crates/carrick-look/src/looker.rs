@@ -78,6 +78,13 @@ impl Looker {
         let lost = moved.chain(cut).map(|why| Lost { asked, why });
         seen.lost.extend(lost)
     }
+    /// Whoever asks was held up, and notices it now: so many rounds were due meanwhile, and nobody was asked.
+    ///
+    /// Bare: a count of rounds.
+    pub fn leaves_out(&self, now: Ticks, rounds: u64) {
+        let why = Why::LeftOut(rounds);
+        self.seen().lost.push(Lost { asked: now, why })
+    }
     /// All that it has seen since the last time.
     pub fn taken(&self) -> Looks {
         let Seeing { done, stood, lost } = take(&mut *self.seen());

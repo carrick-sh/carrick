@@ -18,7 +18,6 @@ use carrick_machine::{CpuLook, Seen, Sees};
 use std::{
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering::SeqCst},
         mpsc::{Receiver, Sender, channel},
     },
     thread,
@@ -67,20 +66,19 @@ fn a_machine_answers_while_it_sleeps_and_while_it_works() {
         for _ in 0..200 {
             assert_eq!(round(&inside, &to, &answers), 0, "nobody runs a program");
         }
-        let over = AtomicBool::new(false);
         thread::scope(|all| {
-            all.spawn(|| {
+            let program = all.spawn(|| {
                 let forks = launch_timed(&timed("forks=2000").expect("it's timed"));
                 let output = machine
                     .run(forks.expect("its image"))
                     .and_then(Running::wait_with_output);
-                over.store(true, SeqCst);
                 assert_eq!(
                     status(output.expect("it runs").end),
                     RecordStatus::Exited(0)
                 );
             });
-            while !over.load(SeqCst) {
+            // Also if it has panicked. Then that is what the test says.
+            while !program.is_finished() {
                 round(&inside, &to, &answers);
             }
         });

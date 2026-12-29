@@ -15,12 +15,13 @@
 use carrick::{Inside, LaunchSpec, Machine, Running, Stdio, System};
 use carrick_inspect::{KernelImage, Named, Names, StackEnd};
 use carrick_ladder::{
+    look_cost::{Beat, Rate},
     native::RecordStatus,
     programs::{MEASURED, TIMED, Timed},
     run::{launch_timed, status},
     times::MEMORY,
 };
-use carrick_look::{LockLevel, Looker, State, Waiters, Wanted, Why, waiters};
+use carrick_look::{LockLevel, Looker, RoundsASecond, State, Waiters, Wanted, Watch, Why, waiters};
 use carrick_machine::Sees;
 use carrick_sync::has_locks_apart;
 use std::{
@@ -103,8 +104,8 @@ struct Sums {
     lost: BTreeMap<String, usize>,
     /// Where the stacks end that nobody could follow further.
     cut_at: BTreeMap<String, usize>,
-    /// How many rounds came too late to be asked at all.
-    left_out: usize,
+    /// How many rounds were due while nobody could ask.
+    left_out: u64,
 }
 impl Sums {
     fn adds(&mut self, other: Sums) {
@@ -213,9 +214,9 @@ fn once(asked: &Asked, image: &KernelImage<'_>, names: &Names) -> Fails<Sums> {
     let output = machine.run(launch).and_then(Running::wait_with_output)?;
     let took = start.elapsed();
     drop(over);
-    let left_out = match asks.map(thread::JoinHandle::join) {
-        Some(asked) => asked.map_err(|_| "whoever asks has panicked")??,
-        None => 0,
+    let watch = match asks.map(thread::JoinHandle::join) {
+        Some(asked) => Some(asked.map_err(|_| "whoever asks has panicked")??),
+        None => None,
     };
     // Only then has every CPU answered that was in the middle of it.
     machine.shutdown(Duration::ZERO)?;
@@ -223,11 +224,14 @@ fn once(asked: &Asked, image: &KernelImage<'_>, names: &Names) -> Fails<Sums> {
     if end != RecordStatus::Exited(0) {
         return Err(format!("the program ended with {end:?}").into());
     }
-    let looks = looker.taken();
+    let mut looks = looker.taken();
+    looks.watch = watch;
     println!("{} took {:.3} s", asked.timed.name, took.as_secs_f64());
+    if let (Some(watch), Some(reached)) = (&looks.watch, looks.reached()) {
+        println!("  {reached:.1} rounds a second of {}", watch.wanted.0)
+    }
     let mut sums = Sums {
         found: waiters(&looks, names, asked.callers),
-        left_out,
         ..Sums::default()
     };
     for look in &looks.seen {
@@ -245,33 +249,46 @@ fn once(asked: &Asked, image: &KernelImage<'_>, names: &Names) -> Fails<Sums> {
     for lost in &looks.lost {
         let why = match &lost.why {
             Why::Cpu(_, missed) => format!("{missed:?}"),
+            Why::LeftOut(rounds) => {
+                sums.left_out += rounds;
+                continue;
+            }
             why @ (Why::Moved(_) | Why::ListChanged | Why::TooManyThreads) => format!("{why:?}"),
         };
         *sums.lost.entry(why).or_default() += 1
     }
     Ok(sums)
 }
-/// Asks every CPU so many times a second, until `is_over`. How many rounds it was too late for.
+/// Asks every CPU so many times a second, until `is_over`.
 fn asks(
     inside: &Inside,
-    to: Arc<dyn Sees>,
+    looker: Arc<Looker>,
     a_second: NonZeroU32,
     is_over: &Receiver<()>,
-) -> Result<usize, String> {
-    let every = Duration::from_secs(1) / a_second.get();
-    let (mut left_out, mut next) = (0, Instant::now());
+) -> Result<Watch, String> {
+    let now = || {
+        let gone = || "the machine is gone".to_owned();
+        inside.now().ok_or_else(gone)
+    };
+    let to: Arc<dyn Sees> = looker.clone();
+    let beat = Beat::new(Rate(a_second.get()), Instant::now());
+    let mut beat = beat.ok_or_else(|| format!("at most {} a second", Rate::MOST.0))?;
+    let began = now()?;
     loop {
-        next += every;
-        let now = Instant::now();
-        if next < now {
-            left_out += 1;
-            next = now
+        let (wait, missed) = beat.wait(Instant::now());
+        if missed > 0 {
+            looker.leaves_out(now()?, missed)
         }
-        if is_over.recv_timeout(next - now) != Err(RecvTimeoutError::Timeout) {
+        if is_over.recv_timeout(wait) != Err(RecvTimeoutError::Timeout) {
             break;
         }
         inside.ask_cpus(&to).map_err(|why| why.to_string())?;
     }
+    let ended = now()?;
     inside.ask_no_more();
-    Ok(left_out)
+    Ok(Watch {
+        wanted: RoundsASecond(a_second),
+        began,
+        ended,
+    })
 }

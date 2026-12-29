@@ -105,11 +105,31 @@ fn is_the_wait(named: &Named) -> bool {
 ///
 /// Bare: a count of functions.
 pub fn waiters(looks: &Looks, names: &Names, callers: usize) -> Waiters {
-    let functions = |look: &Look| {
-        let calls = look.stack.calls.iter();
-        calls.flat_map(|call| names.at(*call)).collect()
-    };
-    counted(looks, functions, callers)
+    counted(looks, |look| functions(look, names), callers)
+}
+/// Which lock this one look found somebody waiting for, and who wanted it: what [`waiters`] counts. `None` if it waits for no lock, or if its stack
+/// was [cut](Waiters::cut) before that place.
+///
+/// Bare: a count of functions.
+pub fn waits_for(look: &Look, names: &Names, callers: usize) -> Option<Wanted> {
+    wanted(functions(look, names), callers)
+}
+fn functions(look: &Look, names: &Names) -> Vec<Named> {
+    let calls = look.stack.calls.iter();
+    calls.flat_map(|call| names.at(*call)).collect()
+}
+fn wanted(functions: Vec<Named>, callers: usize) -> Option<Wanted> {
+    // What it runs right there may be somebody else's, such as the pause between two looks.
+    let waits = functions.iter().position(is_the_wait)?;
+    let above = functions.into_iter().skip(waits);
+    let mut own = above.clone().take_while(is_the_locks_own);
+    let lock = own.find_map(|named| Lock::of(&named));
+    let skip = usize::from(wrong!(TheCallersCallerIsNamed));
+    let above = above.skip_while(is_the_locks_own).skip(skip);
+    Some(Wanted {
+        lock,
+        callers: above.take(callers).collect(),
+    })
 }
 fn counted(looks: &Looks, functions: impl Fn(&Look) -> Vec<Named>, callers: usize) -> Waiters {
     let mut all = Waiters::default();
@@ -125,21 +145,10 @@ fn counted(looks: &Looks, functions: impl Fn(&Look) -> Vec<Named>, callers: usiz
             let count = all.cut.entry(why).or_default();
             *count = count.saturating_add(1);
         }
-        let functions = functions(look);
-        // What it runs right there may be somebody else's, such as the pause between two looks.
-        let Some(waits) = functions.iter().position(is_the_wait) else {
+        let Some(wanted) = wanted(functions(look), callers) else {
             continue;
         };
         all.waited = all.waited.saturating_add(1);
-        let above = functions.into_iter().skip(waits);
-        let mut own = above.clone().take_while(is_the_locks_own);
-        let lock = own.find_map(|named| Lock::of(&named));
-        let skip = usize::from(wrong!(TheCallersCallerIsNamed));
-        let above = above.skip_while(is_the_locks_own).skip(skip);
-        let wanted = Wanted {
-            lock,
-            callers: above.take(callers).collect(),
-        };
         let count = all.by.entry(wanted).or_default();
         *count = count.saturating_add(1);
     }
