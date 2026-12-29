@@ -1047,7 +1047,8 @@ mod tests {
         let head = Commit("c".repeat(40));
         let all_skipped = "1\tdocuments\tcompleted\tskipped\n\
                            2\tlint (normal)\tcompleted\tskipped\n\
-                           3\tlint (planted)\tcompleted\tskipped\n";
+                           3\tlint (planted)\tcompleted\tskipped\n\
+                           4\tlimits\tcompleted\tskipped\n";
         let gh = stand_in_gh(&dir, &head, all_skipped, 0);
         let got = github_checks_with(&gh, &dir, &head);
         assert!(
