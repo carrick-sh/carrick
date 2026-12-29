@@ -1,0 +1,38 @@
+{
+  "program": "sigpipe",
+  "arch": "aarch64",
+  "program_sha256": "263b203bd3149633e98e71c3b6eccd2ca1b695e564cf1f25c4098ffaa7114579",
+  "args": [
+    "threads"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 160,
+  "stdout_sha256": "516037510343256b1018f30cf646c7adc6fd0a4ec07512aa57e4753d1941e9b2",
+  "stdout": "a second thread writes, and both block SIGPIPE\n  its write -32\n  waiting for it 1\n      13\n  waiting for the first one 0\n  signals that come to the first one 0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "9b6f72f4a4d68e087f5bcc6e85f5c85657da3ec33b14422f4f88003287d83a88",
+    "noticed": [
+      57,
+      59,
+      64,
+      98,
+      134,
+      135,
+      136,
+      220,
+      222
+    ],
+    "unnoticed": []
+  }
+}
