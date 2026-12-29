@@ -7,7 +7,7 @@ use carrick_inspect::{Call, Cut, KernelId, Stack, StackEnd};
 use carrick_look::{KernelThread, Look, Looks, Lost, RoundsASecond, State, Watch, Why};
 use carrick_machine::{CpuId, KernelVa, Missed, Ticks};
 use std::{
-    num::{NonZeroU32, NonZeroU64},
+    num::{NonZeroU32, NonZeroU64, NonZeroUsize},
     path::{Path, PathBuf},
 };
 
@@ -52,6 +52,7 @@ fn lost(ms: u64, why: Why) -> Lost {
 }
 fn threads(wanted: u32, rounds: usize) -> ThreadRounds {
     let wanted = Known::Is(a_second(wanted));
+    let rounds = NonZeroUsize::new(rounds).unwrap();
     ThreadRounds::Some { wanted, rounds }
 }
 
@@ -203,7 +204,7 @@ const RIGHT: &[(&str, &str, &str)] = &[
     (
         "a sleeping thread's caller",
         "threads:::waits-10 { @[caller] = count(); }",
-        "@ is empty: its place came 6 times, the condition didn't hold 0 times, and 6 times it stopped with an error\n\
+        "@ is empty: line 1: its place came 6 times, 6 times it stopped with an error\n\
          errors: 6 (first: line 1: caller isn't known: the stack ends there)",
     ),
     (
@@ -224,18 +225,18 @@ const RIGHT: &[(&str, &str, &str)] = &[
     (
         "an empty table",
         "profile-10 /cpu == 9/ { @nine = count(); } profile-10 { @all = count(); }",
-        "@nine is empty: its place came 6 times, the condition didn't hold 6 times, and 0 times it stopped with an error\n\
+        "@nine is empty: line 1: its place came 6 times, 6 times its condition didn't hold\n\
          @all\n6",
     ),
     (
         "a table whose place never came",
         "tick-1s { @t = count(); }",
-        "@t is empty: its place never came",
+        "@t is empty: line 1: its place never came while the script ran",
     ),
     (
         "a printf without a word",
         "profile-10 /cpu == 9/ { printf(\"nine\"); }",
-        "printf() wrote nothing: its place came 6 times, the condition didn't hold 6 times, and 0 times it stopped with an error",
+        "printf() wrote nothing: line 1: its place came 6 times, 6 times its condition didn't hold",
     ),
     (
         "BEGIN, a tick and END",
@@ -251,6 +252,26 @@ const RIGHT: &[(&str, &str, &str)] = &[
         "a tick before the sample of the same moment",
         "tick-100ms { printf(\"t \"); } profile-10 /cpu == 0/ { printf(\"s \"); }",
         "t s t s t s",
+    ),
+    (
+        "a remainder by zero",
+        "profile-10 { @[4294967296 % cpu] = count(); }",
+        "@\n0 3\nerrors: 3 (first: line 1: division by zero)",
+    ),
+    (
+        "next to a number without a sign",
+        "threads:::waits-10 /tid > -1/ { @never = count(); } threads:::waits-10 /tid < -21/ { @all = count(); }",
+        "@never is empty: line 1: its place came 6 times, 6 times its condition didn't hold\n@all\n6",
+    ),
+    (
+        "a number below zero that has no sign",
+        "threads:::waits-10 { @[tid - 21] = count(); }",
+        "@\n1 1\n0 2\nerrors: 3 (first: line 1: a result that doesn't fit into uint64_t, which has 64 bits)",
+    ),
+    (
+        "two clauses for one table",
+        "profile-10 /cpu == 9/ { @a = count(); } threads:::ready-10 /tid == 9/ { @a = count(); }",
+        "@a is empty: line 1: its place came 6 times, 6 times its condition didn't hold; line 1: its place came 3 times, 3 times its condition didn't hold",
     ),
     (
         "which samples were left out",
@@ -284,13 +305,13 @@ fn what_is_lost_after_the_end_doesnt_count() {
     looks.lost = vec![late(100), late(200), late(300), late(400), late(800)];
     let ends = "profile-10 { @ = count(); } tick-250ms { exit(3); } END { printf(\"%d\", timestamp / 1000000); }";
     let answer = runs(ends, &looks, threads(10, 9), &Limits::default());
-    let Known::Is(cpus) = &answer.cpus else {
+    let Known::Is(cpus) = answer.run.cpus() else {
         panic!("somebody looked at CPUs")
     };
     let missed = (cpus.missed.missed, cpus.missed.of);
     assert_eq!(missed, (2, Known::Is(6)), "lost until the end");
     let length = Known::Is(DurationNs::from_millis(250));
-    assert_eq!(answer.length, length, "the length until exit()");
+    assert_eq!(answer.run.length(), length, "the length until exit()");
     assert_eq!(answer.exit, Some(3));
     assert_eq!(answer.prints.concat(), "250", "the time of END");
     // In the middle of a round, the share is still that of the whole round: one of its three CPUs was lost.
@@ -312,7 +333,7 @@ fn what_is_lost_after_the_end_doesnt_count() {
     );
     let says = never.to_text();
     assert!(!says.contains("missed"), "before the first look: {says}");
-    assert_eq!(never.length, Known::Is(DurationNs(0)));
+    assert_eq!(never.run.length(), Known::Is(DurationNs(0)));
 }
 
 /// Six samples of CPUs, six CPUs that were lost, and 588 threads that slept: half was lost, and not one in a hundred.
@@ -341,7 +362,7 @@ fn each_kind_has_its_own_share() {
         threads(10, 3),
         &Limits::default(),
     );
-    let Known::Is(cpus) = &answer.cpus else {
+    let Known::Is(cpus) = answer.run.cpus() else {
         panic!("somebody looked at CPUs")
     };
     let share = (cpus.missed.missed, cpus.missed.of);
@@ -443,6 +464,16 @@ fn a_text_that_was_cut_has_no_hole() {
     let text = "BEGIN { printf(\"ab\"); printf(\"cdef\"); printf(\"g\"); }";
     let answer = runs(text, &by_hand(), threads(10, 3), &limits);
     assert_eq!(answer.prints.concat(), "ab");
+    let limits = Limits {
+        text: ByteLimit(1),
+        ..limits
+    };
+    let says = runs(text, &by_hand(), threads(10, 3), &limits).to_text();
+    assert!(says.contains("cut: printf()"), "{says}");
+    assert!(
+        !says.contains("wrote nothing"),
+        "it wanted to write: {says}"
+    );
 }
 
 #[test]
@@ -458,16 +489,16 @@ fn a_script_that_was_stopped_says_so() {
     // The round at the limit itself is still in it.
     let wanted = "@\n4\nstopped: the script went on for 0.200s";
     assert!(says.contains(wanted), "the time limit: {says}");
-    assert_eq!(answer.length, Known::Is(limits.time));
+    assert_eq!(answer.run.length(), Known::Is(limits.time));
     // It ends by itself at that moment.
     let ends = runs("tick-200ms { exit(0); }", &looks, threads(10, 3), &limits);
-    assert_eq!(ends.time_ran_out, None);
+    assert_eq!(ends.run.time_ran_out(), None);
     let limits = Limits {
         time: DurationNs::from_millis(300),
         ..limits
     };
     let just = runs(all, &looks, threads(10, 3), &limits);
-    assert_eq!(just.time_ran_out, None, "the looks ended then too");
+    assert_eq!(just.run.time_ran_out(), None, "the looks ended then too");
 }
 
 #[test]
@@ -504,7 +535,7 @@ fn the_guests_clock_counts_in_its_own_ticks() {
     let answer = runs(text, &looks, threads(10, 1), &Limits::default());
     let wanted = "2000000000 2400000000 2500000000 2800000000 3000000000";
     assert_eq!(answer.prints.concat(), wanted, "the guest's clock");
-    assert_eq!(answer.length, Known::Is(DurationNs::from_secs(1)));
+    assert_eq!(answer.run.length(), Known::Is(DurationNs::from_secs(1)));
 }
 
 #[test]
@@ -517,8 +548,12 @@ fn each_rate_is_said() {
     // Three rounds in 0.3 s, and 40 a second were wanted. The threads had six, at a rate of their own.
     let cpus = "warning: more than 5% fewer rounds than wanted\nbasis: CPU samples=6, 10.0 rounds a second of 40";
     assert!(says.contains(cpus), "the rate that was reached: {says}");
-    let threads = "basis: thread samples: sleeping=6, ready=3, 20.0 rounds a second of 20";
-    assert!(says.contains(threads), "the threads' own rate: {says}");
+    let own = "basis: thread samples: sleeping=6, ready=3, 20.0 rounds a second of 20";
+    assert!(says.contains(own), "the threads' own rate: {says}");
+    let answer = runs(text, &looks, threads(20, 3), &Limits::default());
+    let says = narrow(&answer.to_text());
+    let warns = "warning: more than 5% fewer rounds of threads than wanted\n";
+    assert!(says.contains(warns), "too few rounds of threads: {says}");
     // 96 and 94 of 100.
     for (rounds, warns) in [(96, false), (94, true)] {
         let mut looks = watched(1000, 100);
@@ -539,7 +574,7 @@ fn what_nobody_asked_isnt_in_the_answer() {
     let answer = runs(text, &looks, ThreadRounds::None, &Limits::default());
     let why = WhyNot::TheScriptDidntAsk;
     assert_eq!(
-        answer.lock_waits,
+        answer.run.lock_waits(),
         Known::Not(why),
         "a count that nobody made"
     );
@@ -562,7 +597,7 @@ fn what_nobody_asked_isnt_in_the_answer() {
         "rounds_missed": {"missed": 0, "of": 3, "why": {"whoever asks was held up": 0}},
     });
     assert_eq!(json["cpus"], wanted);
-    let tries = serde_json::json!({"came": 6, "not_so": 0, "failed": 0});
+    let tries = serde_json::json!([{"line": 1, "came": 6, "not_so": 0, "failed": 0, "over": 0}]);
     let rows = serde_json::json!([{"key": [0], "count": 3}, {"key": [1], "count": 3}]);
     let table = serde_json::json!([{"name": "", "rows": rows, "dropped": 0, "tries": tries}]);
     assert_eq!(json["tables"], table);
@@ -578,7 +613,7 @@ fn json_has_every_table() {
     let tables = json["tables"].as_array().unwrap();
     let are: Vec<_> = tables.iter().map(|table| table["name"].clone()).collect();
     assert_eq!(are, names);
-    let empty = serde_json::json!({"name": "never", "rows": [], "dropped": 0, "tries": {"came": 1, "not_so": 1, "failed": 0}});
+    let empty = serde_json::json!({"name": "never", "rows": [], "dropped": 0, "tries": [{"line": 1, "came": 1, "not_so": 1, "failed": 0, "over": 0}]});
     assert_eq!(tables[2], empty);
     assert_eq!(
         (&json["exit"], &json["prints"][0]),
@@ -593,7 +628,7 @@ fn looks_without_a_clock_say_what_isnt_known() {
     looks.watch = None;
     let rounds = ThreadRounds::Some {
         wanted: Known::Not(WhyNot::NoClock),
-        rounds: 3,
+        rounds: NonZeroUsize::new(3).unwrap(),
     };
     let answer = runs(
         "profile-* { @[cpu] = count(); }",
@@ -692,7 +727,7 @@ fn looks_that_cant_answer_are_refused() {
             "BEGIN { exit(0); }",
             &looks,
             none,
-            "somebody says that nobody looked at any",
+            "somebody says that there were 0",
         ),
         (
             "looks after the end",
@@ -724,7 +759,7 @@ fn looks_that_cant_answer_are_refused() {
         .to_text(),
     );
     assert!(
-        says.starts_with("@ is empty: its place never came"),
+        says.starts_with("@ is empty: line 1: its place never came while the script ran"),
         "{says}"
     );
     assert!(
@@ -915,7 +950,19 @@ const REFUSED: &[(&str, &str)] = &[
         "'!' needs a number",
     ),
     ("BEGIN { printf(\"%d\", 1 && \"a\"); }", "needs a number"),
-    ("BEGIN { exit(\"0\"); }", "exit() needs a number"),
+    ("BEGIN { exit(\"0\"); }", "exit() needs an int"),
+    ("BEGIN { exit(0xffff800000001000); }", "exit() needs an int"),
+    ("BEGIN { exit(4294967297); }", "exit() needs an int"),
+    ("tick-0200ms { exit(0); }", "without a zero in front"),
+    // What the script says, and not the example in the table.
+    (
+        "tick-100ms { @[cpu] = count(); }",
+        "cpu is not available (tick-100ms has none)",
+    ),
+    (
+        "threads:::waits-10 { @[cpu] = count(); }",
+        "cpu is not available (threads:::waits-10 has none)",
+    ),
     (
         "profile-99 { @a[cpu] = count(); @a[probename, cpu] = count(); }",
         "do not match first use",
@@ -989,6 +1036,24 @@ fn the_help_has_all_of_the_table() {
     }
 }
 
+/// `dtrace` writes the end of a line as it is, and then a row of a table has two lines.
+#[test]
+fn a_text_does_nothing_to_a_terminal() {
+    let text = r#"BEGIN { printf("[%s]\n", "a\nb\tc"); @["a\n"] = count(); @["a\\n"] = count(); exit(0); }"#;
+    let answer = runs(text, &by_hand(), threads(10, 3), &Limits::default());
+    assert_eq!(answer.prints, ["[a\\nb\\tc]\n"]);
+    for says in [answer.to_text(), answer.to_dtrace_text()] {
+        let says = narrow(&says);
+        assert!(says.contains("a\\n 1\na\\\\n 1"), "two texts: {says}");
+    }
+    let json: serde_json::Value = serde_json::from_str(&answer.to_json()).unwrap();
+    let rows = &json["tables"][0]["rows"];
+    assert_eq!(
+        (&rows[0]["key"][0], &rows[1]["key"][0]),
+        (&"a\n".into(), &"a\\n".into())
+    );
+}
+
 /// No input makes the reader stop, go too deep, or go on for ever.
 #[test]
 fn any_text_is_read_or_refused() {
@@ -1037,7 +1102,8 @@ fn an_int_has_32_bits() {
     assert_eq!(say("0 - 1"), ("-1|ffffffff".into(), 0));
 }
 
-/// What `dtrace` on a Mac says to the same words. `said/which-mac.txt` says on which one.
+/// What `dtrace` on a Mac says to the same words. `said/which-mac.txt` says on which one, and `scripts/ask-dtrace.sh` asks it again. All that it writes
+/// has to be the same, and its exit code, and how many errors there were. If it refuses a script, we have to refuse it too, for whatever reason.
 #[test]
 fn what_dtrace_says_too_is_the_same() {
     let records = here("tests/dtrace-records");
@@ -1066,13 +1132,23 @@ fn what_dtrace_says_too_is_the_same() {
         let text = match name {
             // It knows the caller, and may not show it on that Mac.
             "22_caller_sign" => continue,
-            // We refuse these, and `REFUSED` says with which words.
-            "32_same_place_twice" | "34_exit_twice" | "42_leading_zero_in_a_name" => {
+            // We refuse these on purpose, and `REFUSED` has them with our words.
+            "32_same_place_twice"
+            | "34_exit_twice"
+            | "42_leading_zero_in_a_name"
+            | "52_wide_exit" => {
                 parse(&text).expect_err(name);
                 continue;
             }
-            // `an_int_has_32_bits` has ours.
-            "37_int_width" => continue,
+            // It shows what is left of a number that has no room, and we say that it has none: `an_int_has_32_bits` and
+            // `a_wide_sum_that_doesnt_fit_is_an_error`.
+            "37_int_width" | "46_wide_minus" | "50_wide_sum" | "51_minus_without_a_sign" => {
+                let answer = runs(&text, &by_hand(), threads(10, 3), &Limits::default());
+                assert_eq!(answer.errors.count, 1, "{name}");
+                continue;
+            }
+            // It writes them as they are: `a_text_does_nothing_to_a_terminal`.
+            "49_text_with_a_line_end" => continue,
             // Nobody knows a process yet, and any 0 will do.
             "20_divide_by_zero" | "28_div0_in_predicate" => {
                 text.replace("pid - pid", "0 * timestamp")
@@ -1092,4 +1168,325 @@ fn what_dtrace_says_too_is_the_same() {
         let failed = usize::from(why.contains("error on enabled probe"));
         assert_eq!(answer.errors.count, failed, "{name}");
     }
+}
+
+/// Whatever a script does in its `END`, after its `exit()` or in how many clauses: what was seen of the run stays the same.
+#[test]
+fn what_a_script_does_changes_nothing_of_the_run() {
+    let mut looks = by_hand();
+    looks.lost = vec![lost(200, Why::Cpu(CpuId(2), Missed::Late))];
+    let limits = Limits {
+        time: DurationNs::from_millis(200),
+        ..Limits::default()
+    };
+    let run = |text: &str| runs(text, &looks, threads(10, 3), &limits);
+    let plain = run("profile-10 { @ = count(); }");
+    assert_eq!(plain.run.time_ran_out(), Some(limits.time));
+    for text in [
+        "END { exit(0); }",
+        "END { exit(0); } END { exit(1); }",
+        "profile-10 { @[0] = count(); @[1] = count(); @[2] = count(); } END { exit(0); }",
+        "profile-10 { printf(\"%d\", 1 / 0 * cpu); } END { printf(\"over\"); }",
+        "tick-50ms { @t = count(); } END { exit(3); printf(\"over\"); }",
+    ] {
+        // A division by 0 that everybody can see is refused before the run.
+        let text = text.replace("1 / 0 * cpu", "1 / (cpu - cpu)");
+        let answer = run(&text);
+        assert_eq!(answer.run, plain.run, "the time limit: {text}");
+        let says = answer.to_text();
+        let stopped = "stopped: the script went on for 0.200s\n";
+        assert!(says.contains(stopped), "the limit is said: {text}: {says}");
+    }
+    // It stopped by itself, at the same moment. Only the limit is another matter then.
+    let ends = run("tick-200ms { exit(0); }").run;
+    assert_eq!(ends.time_ran_out(), None);
+    assert_eq!(ends.length(), plain.run.length());
+}
+
+/// Wherever a script stops, the run is what had come to it until then. In each of the three rounds a third CPU was late.
+#[test]
+fn where_a_script_stops_is_where_its_run_ends() {
+    let mut looks = by_hand();
+    looks.lost = [100, 200, 300]
+        .map(|ms| lost(ms, Why::Cpu(CpuId(2), Missed::Late)))
+        .into();
+    // Samples of CPUs, how many of them in the kernel, sleeping threads, ready ones. Then the late CPUs, of how many, and the number of rounds. The
+    // last three are those of whole rounds.
+    for (text, wanted) in [
+        ("BEGIN { exit(0); }", [0, 0, 0, 0, 0, 0, 0]),
+        // A tick comes before the round of its moment.
+        ("tick-100ms { exit(0); }", [0, 0, 0, 0, 0, 0, 0]),
+        ("profile-10 { exit(0); }", [1, 0, 0, 0, 1, 3, 1]),
+        ("threads:::ready-10 { exit(0); }", [2, 0, 2, 1, 1, 3, 1]),
+        ("tick-200ms { exit(0); }", [2, 0, 2, 1, 1, 3, 1]),
+        (
+            "profile-10 /timestamp == 200000000/ { exit(0); }",
+            [3, 1, 2, 1, 2, 6, 2],
+        ),
+        ("tick-250ms { exit(0); }", [4, 1, 3, 3, 2, 6, 2]),
+        (
+            "threads:::waits-10 /tid == 22/ { exit(0); }",
+            [6, 2, 6, 3, 3, 9, 3],
+        ),
+        ("END { exit(0); }", [6, 2, 6, 3, 3, 9, 3]),
+    ] {
+        let run = runs(text, &looks, threads(10, 3), &Limits::default()).run;
+        let (Known::Is(cpus), Known::Is(threads)) = (run.cpus(), run.threads()) else {
+            panic!("somebody looked at all: {text}")
+        };
+        let (Known::Is(of), Known::Is(rounds)) = (cpus.missed.of, cpus.rounds_missed.of) else {
+            panic!("each was counted: {text}")
+        };
+        let is = [
+            cpus.samples,
+            cpus.in_the_kernel,
+            threads.sleeping,
+            threads.ready,
+            cpus.missed.missed,
+            of,
+            rounds,
+        ];
+        assert_eq!(is, wanted, "what came until then: {text}");
+    }
+    // Rounds may have been left out before the first one, but none before anybody began.
+    looks.lost = vec![lost(100, Why::LeftOut(4))];
+    let says = runs(
+        "BEGIN { exit(0); }",
+        &looks,
+        threads(10, 3),
+        &Limits::default(),
+    );
+    let says = says.to_text();
+    assert!(!says.contains("missed"), "before anybody looked: {says}");
+}
+
+/// Somebody began to look a second after the guest's clock did.
+#[test]
+fn the_limit_counts_from_the_first_look() {
+    let mut looks = by_hand();
+    let watch = looks.watch.as_mut().unwrap();
+    (watch.began, watch.ended) = (Ticks(1000 * MS), Ticks(1300 * MS));
+    for look in &mut looks.seen {
+        look.asked.0 += 1000 * MS
+    }
+    let limits = Limits {
+        time: DurationNs::from_millis(200),
+        ..Limits::default()
+    };
+    let answer = runs(
+        "profile-10 { @ = count(); }",
+        &looks,
+        threads(10, 3),
+        &limits,
+    );
+    let says = narrow(&answer.to_text());
+    let wanted = "@\n4\nstopped: the script went on for 0.200s\nbasis: CPU samples=4,";
+    assert!(says.starts_with(wanted), "the time limit: {says}");
+}
+
+/// However many counts it has, and whether its turn came or not.
+#[test]
+fn a_clause_counts_once_for_each_event() {
+    let looks = by_hand();
+    let says = |text: &str| {
+        let answer = runs(text, &looks, threads(10, 3), &Limits::default());
+        let json: serde_json::Value = serde_json::from_str(&answer.to_json()).unwrap();
+        (narrow(&answer.to_text()), json)
+    };
+    let (text, json) =
+        says("profile-10 /cpu == 9/ { @[0] = count(); @[1] = count(); @[2] = count(); }");
+    let wanted =
+        "@ is empty: line 1: its place came 6 times, 6 times its condition didn't hold\nbasis";
+    assert!(text.starts_with(wanted), "how often its place came: {text}");
+    let tries = serde_json::json!([{"line": 1, "came": 6, "not_so": 6, "failed": 0, "over": 0}]);
+    assert_eq!(
+        json["tables"][0]["tries"], tries,
+        "how often its place came"
+    );
+    let (_, json) = says("profile-10 { @[0] = count(); @[1] = count(); }");
+    assert_eq!(
+        json["tables"][0]["tries"][0]["came"], 6,
+        "how often its place came"
+    );
+
+    for (what, wanted) in [
+        (
+            "BEGIN { exit(0); }\nBEGIN { @a = count(); printf(\"x\"); }",
+            "@a is empty: line 2: its place came once, once the script was over before its turn\n\
+             printf() wrote nothing: line 2: its place came once, once the script was over before its turn\n",
+        ),
+        (
+            "profile-10 { exit(0); }\nprofile-10 { @a = count(); }",
+            "@a is empty: line 2: its place came once, once the script was over before its turn\n",
+        ),
+        (
+            "profile-10 /timestamp == 200000000/ { exit(0); }\nprofile-10 /cpu == 9/ { @a = count(); }",
+            "@a is empty: line 2: its place came 3 times, twice its condition didn't hold, once the script was over before its turn\n",
+        ),
+        (
+            "BEGIN { exit(0); }\nprofile-10 { @a = count(); }",
+            "@a is empty: line 2: its place never came while the script ran\n",
+        ),
+    ] {
+        let (text, _) = says(what);
+        let wanted = wanted.replace("twice", "2 times");
+        assert!(text.starts_with(&wanted), "before its turn: {what}: {text}");
+    }
+}
+
+/// Threads were seen at 100, 200 and 300 ms, and ten times a second make at most four rounds in 0.3 s.
+#[test]
+fn rounds_of_threads_fit_the_looks() {
+    let looks = by_hand();
+    let text = "BEGIN { exit(0); }";
+    for rounds in [1, 2, 5, 300] {
+        let says = refused(text, &looks, threads(10, rounds));
+        let wanted = format!("{rounds}");
+        assert!(
+            says.ends_with("Nothing was run."),
+            "so many rounds: {rounds}: {says}"
+        );
+        assert!(says.contains(&wanted), "{rounds}: {says}");
+    }
+    for rounds in [3, 4] {
+        runs(text, &looks, threads(10, rounds), &Limits::default());
+    }
+    // A thread that was missed was looked at too.
+    let mut only_lost = by_hand();
+    only_lost.seen.retain(|look| look.cpu.is_some());
+    only_lost.lost = vec![lost(100, Why::ListChanged), lost(200, Why::ListChanged)];
+    let says = refused(text, &only_lost, threads(10, 1));
+    assert!(
+        says.contains("threads of 2 rounds"),
+        "so many rounds: {says}"
+    );
+}
+
+#[test]
+fn a_wide_sum_that_doesnt_fit_is_an_error() {
+    let run = |what: &str| {
+        let text = format!("BEGIN {{ printf(\"%d\", {what}); }}");
+        runs(&text, &by_hand(), threads(10, 3), &Limits::default())
+    };
+    for (what, ty) in [
+        ("9223372036854775807 + 1", "int64_t"),
+        ("4294967296 * 4294967296", "int64_t"),
+        ("0 - 9223372036854775807 - 2", "int64_t"),
+        ("(0 - 9223372036854775807 - 1) / -1", "int64_t"),
+        ("0xffff800000001000 + 0xffff800000001000", "uint64_t"),
+        ("0xffff800000001000 * 0xffff800000001000", "uint64_t"),
+        ("1 - 0xffff800000001000", "uint64_t"),
+        ("-0xffff800000001000", "uint64_t"),
+        ("-1 / 0xffff800000001000", "uint64_t"),
+        ("-1 % 0xffff800000001000", "uint64_t"),
+    ] {
+        let answer = run(what);
+        assert_eq!(answer.prints, [""; 0], "too big for 64 bits: {what}");
+        let wanted = format!("doesn't fit into {ty}, which has 64 bits");
+        let first = answer.errors.first.unwrap();
+        assert!(first.contains(&wanted), "{what}: {first}");
+    }
+    for (what, wanted) in [
+        ("9223372036854775806 + 1", "9223372036854775807"),
+        ("(0 - 9223372036854775807 - 1) % -1", "0"),
+        ("0xffff800000001000 + -1", "18446603336221200383"),
+        ("0xffff800000001000 - 0xffff800000000fff", "1"),
+    ] {
+        assert_eq!(run(what).prints, [wanted], "{what}");
+    }
+}
+
+/// `dtrace` has them so.
+#[test]
+fn wide_keys_below_zero_come_last() {
+    let text =
+        "BEGIN { @[-4294967297] = count(); @[4294967298] = count(); @[4294967297] = count(); }";
+    let answer = runs(text, &by_hand(), threads(10, 3), &Limits::default());
+    let says = narrow(&answer.to_dtrace_text());
+    assert_eq!(
+        says, "4294967297 1\n4294967298 1\n-4294967297 1",
+        "the order of keys"
+    );
+}
+
+#[test]
+fn a_cpu_with_too_big_a_number_isnt_cpu_0() {
+    let mut looks = watched(300, 10);
+    looks.seen = vec![on_cpu(100, u32::MAX, None, State::Idle, Stack::NONE)];
+    let text = "profile-10 { @[cpu] = count(); }";
+    let answer = runs(text, &looks, ThreadRounds::None, &Limits::default());
+    assert!(answer.tables[0].rows.is_empty(), "a CPU's number");
+    assert_eq!(answer.errors.count, 1);
+}
+
+#[test]
+fn what_isnt_known_is_null_for_programs() {
+    let null = serde_json::Value::Null;
+    let json = |looks: &Looks, wanted| {
+        let rounds = NonZeroUsize::new(3).unwrap();
+        let rounds = ThreadRounds::Some { wanted, rounds };
+        let answer = runs(
+            "profile-* { @ = count(); }",
+            looks,
+            rounds,
+            &Limits::default(),
+        );
+        serde_json::from_str::<serde_json::Value>(&answer.to_json()).unwrap()
+    };
+    let mut looks = by_hand();
+    looks.watch = None;
+    let says = json(&looks, Known::Not(WhyNot::NoClock));
+    for who in ["cpus", "threads"] {
+        assert_eq!(says[who]["reached_a_second"], null, "a rate: {who}");
+        assert_eq!(says[who]["wanted_a_second"], null, "a rate: {who}");
+    }
+    assert_eq!(says["length_ns"], null, "a length");
+    let mut looks = by_hand();
+    looks.lost = vec![lost(100, Why::TooManyThreads)];
+    let says = json(&looks, Known::Is(a_second(10)));
+    assert_eq!(says["threads"]["missed"]["of"], null, "a total");
+    assert_eq!(says["cpus"]["missed"]["of"], 6);
+}
+
+#[test]
+fn each_word_for_a_time_means_what_it_says() {
+    let looks = watched(180_000, 10);
+    let limits = Limits {
+        time: DurationNs::from_secs(180),
+        ..Limits::default()
+    };
+    for (name, count) in [
+        ("tick-1m", 3),
+        ("tick-1min", 3),
+        ("tick-7", 1260),
+        ("tick-7hz", 1260),
+        ("tick-7s", 25),
+        ("tick-7sec", 25),
+        ("tick-7ms", 25_714),
+        ("tick-7msec", 25_714),
+        ("tick-700us", 257_142),
+        ("tick-700usec", 257_142),
+        ("tick-700000ns", 257_142),
+        ("tick-700000nsec", 257_142),
+    ] {
+        let text = format!("{name} {{ @ = count(); }}");
+        let answer = runs(&text, &looks, ThreadRounds::None, &limits);
+        let is: Vec<_> = answer.tables[0].rows.values().collect();
+        assert_eq!(is, [&count], "{name}");
+    }
+}
+
+/// Half a millisecond isn't nothing.
+#[test]
+fn a_short_length_is_said() {
+    let looks = by_hand();
+    let answer = runs(
+        "tick-500us { exit(0); }",
+        &looks,
+        threads(10, 3),
+        &Limits::default(),
+    );
+    let says = answer.to_text();
+    let wanted = "basis: length=0.0005s (the rates are those of all 0.300s of looks), kernel=";
+    assert!(says.contains(wanted), "{says}");
 }

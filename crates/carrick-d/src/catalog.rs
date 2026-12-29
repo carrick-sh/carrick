@@ -206,6 +206,20 @@ pub const NOT_YET: &[(&str, &str)] = &[
     ),
 ];
 
+/// How numbers work, for the help. **It isn't what `dtrace` does if a result has no room.**
+const NUMBERS: &str = "\
+Numbers:
+  int: 32 bits. A number that fits is one, and so is what two of them make
+  int64_t: 64 bits. A larger number is one, and so is what it makes with an int
+  uint64_t: 64 bits without a sign, as tid, caller and timestamp. So is what one of them makes with any other number
+  A result that doesn't fit into its type is an error, also one below 0 without a sign, as tid - 25 for thread 24.
+  dtrace shows its lower bits there, as if nothing were wrong
+  Next to a number without a sign, a comparison takes the other one without a sign too, as in C: -1 < tid never holds
+Texts:
+  A control character in one is written as \\n, \\t or \\x1b, by %s and in a table's keys, and a backslash as two of them.
+  So no text does anything to a terminal, and two different ones never look the same. dtrace writes them as they are
+";
+
 /// All of it, for people.
 pub fn help() -> String {
     let mut out = String::from("Places:\n");
@@ -224,6 +238,7 @@ pub fn help() -> String {
         let (name, ty, doc) = (desc.name, desc.ty.label(), desc.doc);
         out.push_str(&format!("  {name} ({ty}): {doc}\n"));
     }
+    out.push_str(NUMBERS);
     out.push_str("Not yet:\n");
     for (name, why) in NOT_YET {
         out.push_str(&format!("  {name}: {why}\n"));

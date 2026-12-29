@@ -1058,22 +1058,23 @@ static EOF_TOKEN: Token = Token {
     separated: true,
 };
 
+/// `None` if it isn't the same everywhere, or has no room.
 fn const_eval_int(expr: &Expr) -> Option<i64> {
     match expr {
         Expr::Int(n) => Some(*n),
         Expr::Uint(u) => i64::try_from(*u).ok(),
-        Expr::Unary(UnaryOp::Neg, inner) => const_eval_int(inner).map(i64::wrapping_neg),
+        Expr::Unary(UnaryOp::Neg, inner) => const_eval_int(inner)?.checked_neg(),
         Expr::Unary(UnaryOp::Pos, inner) => const_eval_int(inner),
         Expr::Unary(UnaryOp::Not, inner) => const_eval_int(inner).map(|n| i64::from(n == 0)),
         Expr::Binary(op, lhs, rhs) => {
             let a = const_eval_int(lhs)?;
             let b = const_eval_int(rhs)?;
             match op {
-                BinOp::Add => Some(a.wrapping_add(b)),
-                BinOp::Sub => Some(a.wrapping_sub(b)),
-                BinOp::Mul => Some(a.wrapping_mul(b)),
-                BinOp::Div => (b != 0).then(|| a.checked_div(b).unwrap_or(i64::MIN)),
-                BinOp::Mod => (b != 0).then(|| a.checked_rem(b).unwrap_or(0)),
+                BinOp::Add => a.checked_add(b),
+                BinOp::Sub => a.checked_sub(b),
+                BinOp::Mul => a.checked_mul(b),
+                BinOp::Div => a.checked_div(b),
+                BinOp::Mod => a.checked_rem(b),
                 BinOp::Lt => Some(i64::from(a < b)),
                 BinOp::Le => Some(i64::from(a <= b)),
                 BinOp::Gt => Some(i64::from(a > b)),
@@ -1229,12 +1230,20 @@ fn parse_tick_rest(line: Line, rest: &str, raw: &str) -> Result<DurationNs, Refu
     }
     if let Some(digits) = rest.strip_suffix("min").or_else(|| rest.strip_suffix('m')) {
         let n = parse_plain_number(line, digits, raw)?;
+        let one = if wrong!(AMinuteIsAMillisecond) {
+            1_000_000
+        } else {
+            60_000_000_000
+        };
         let ns = n
-            .checked_mul(60_000_000_000)
+            .checked_mul(one)
             .ok_or_else(|| Refused::syntax(line, format!("tick interval overflow in '{raw}'")))?;
         return Ok(DurationNs(ns));
     }
     let hz = parse_plain_number(line, rest, raw)?;
+    if wrong!(APlainTickIsInSeconds) {
+        return Ok(DurationNs::from_secs(hz));
+    }
     let ns = 1_000_000_000u64.checked_div(hz).unwrap_or(1).max(1);
     Ok(DurationNs(ns))
 }

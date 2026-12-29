@@ -41,14 +41,12 @@ impl DurationNs {
 
 impl fmt::Display for DurationNs {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // To the millisecond, and further only if there is more.
         let secs = self.0.checked_div(1_000_000_000).unwrap_or(0);
-        let ms = self
-            .0
-            .checked_rem(1_000_000_000)
-            .unwrap_or(0)
-            .checked_div(1_000_000)
-            .unwrap_or(0);
-        write!(f, "{secs}.{ms:03}s")
+        let rest = self.0.checked_rem(1_000_000_000).unwrap_or(0);
+        let rest = format!("{rest:09}");
+        let more = rest.trim_end_matches('0');
+        write!(f, "{secs}.{more:0<3}s")
     }
 }
 
@@ -198,6 +196,26 @@ impl ProbeSpec {
             }
             ProbeSpec::ThreadsAll => &[Place::Sleeping, Place::Ready],
             ProbeSpec::LockWaits => &[Place::LockWaits],
+        }
+    }
+}
+
+/// As a script writes it.
+impl fmt::Display for ProbeSpec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (of, rate) = match self {
+            ProbeSpec::Begin => return f.write_str("BEGIN"),
+            ProbeSpec::End => return f.write_str("END"),
+            ProbeSpec::Tick { probename, .. } => return f.write_str(probename),
+            ProbeSpec::ThreadsAll => return f.write_str("threads:::*"),
+            ProbeSpec::LockWaits => return f.write_str("lock:::waits"),
+            ProbeSpec::Profile { rate } => ("profile", rate),
+            ProbeSpec::ThreadsWaits { rate } => ("threads:::waits", rate),
+            ProbeSpec::ThreadsReady { rate } => ("threads:::ready", rate),
+        };
+        match rate {
+            Some(RoundsASecond(rate)) => write!(f, "{of}-{rate}"),
+            None => write!(f, "{of}-*"),
         }
     }
 }

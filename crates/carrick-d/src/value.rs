@@ -1,6 +1,6 @@
 //! What an expression is worth at one place, and how `printf` writes it.
 use crate::{
-    ast::{BinOp, Expr, UnaryOp, Var},
+    ast::{BinOp, DType, Expr, UnaryOp, Var},
     check::PrintfChunk,
     known::{Known, WhyNot},
 };
@@ -24,8 +24,8 @@ pub enum Value {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Stop {
     DividedByZero,
-    /// The result has no room in its type. For two of D's `int`, `dtrace` shows the lower 32 bits then, as if nothing were wrong.
-    TooBig,
+    /// The result has no room in this type. `dtrace` shows its lower bits then, as if nothing were wrong.
+    NoRoom(DType),
     /// It wanted something that this one sample doesn't have.
     NotKnown(&'static str, WhyNot),
     /// The check before the run lets no such script through.
@@ -35,8 +35,13 @@ impl fmt::Display for Stop {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Stop::DividedByZero => f.write_str("division by zero"),
-            Stop::TooBig => {
-                f.write_str("a result that doesn't fit into its type (an int has 32 bits)")
+            Stop::NoRoom(ty) => {
+                let bits = if *ty == DType::Int { 32 } else { 64 };
+                let ty = ty.label();
+                write!(
+                    f,
+                    "a result that doesn't fit into {ty}, which has {bits} bits"
+                )
             }
             Stop::NotKnown(what, why) => write!(f, "{what} isn't known: {why}"),
             Stop::Types => f.write_str("a text where a number should be"),
@@ -59,14 +64,48 @@ impl Value {
             Value::Str(_) => Err(Stop::Types),
         }
     }
-    /// All 64 bits as a number with a sign.
-    fn signed(&self) -> Result<i64, Stop> {
+    fn exact(&self) -> Result<i128, Stop> {
         match self {
-            Value::Int(n) => Ok(i64::from(*n)),
-            Value::Long(n) => Ok(*n),
-            Value::Uint(n) => Ok(n.cast_signed()),
+            Value::Int(n) => Ok(i128::from(*n)),
+            Value::Long(n) => Ok(i128::from(*n)),
+            Value::Uint(n) => Ok(i128::from(*n)),
             Value::Str(_) => Err(Stop::Types),
         }
+    }
+    /// Its bits. An `int` has 32 of them, so its -1 is `ffffffff`.
+    fn bits(&self) -> Result<u64, Stop> {
+        match self {
+            Value::Int(n) => Ok(u64::from(n.cast_unsigned())),
+            Value::Long(n) => Ok(n.cast_unsigned()),
+            Value::Uint(n) => Ok(*n),
+            Value::Str(_) => Err(Stop::Types),
+        }
+    }
+    fn ty(&self) -> DType {
+        match self {
+            Value::Int(_) => DType::Int,
+            Value::Long(_) => DType::Long,
+            Value::Uint(_) => DType::Unsigned,
+            Value::Str(_) => DType::Str,
+        }
+    }
+    /// `exact` in this type, if it has room there. `None` as `exact` is far too much for any.
+    fn of(ty: DType, exact: Option<i128>) -> Result<Value, Stop> {
+        let exact = exact.ok_or(Stop::NoRoom(ty))?;
+        let value = match ty {
+            DType::Int if wrong!(AnIntHas64Bits) => i64::try_from(exact).ok().map(Value::Long),
+            DType::Int => i32::try_from(exact).ok().map(Value::Int),
+            DType::Long => i64::try_from(exact).ok().map(Value::Long),
+            DType::Unsigned => u64::try_from(exact).ok().map(Value::Uint),
+            DType::Str => return Err(Stop::Types),
+        };
+        if value.is_none() && ty != DType::Int && wrong!(AWideSumLosesBits) {
+            let low = exact.cast_unsigned() & u128::from(u64::MAX);
+            return u64::try_from(low)
+                .map(Value::Uint)
+                .map_err(|_| Stop::NoRoom(ty));
+        }
+        value.ok_or(Stop::NoRoom(ty))
     }
 }
 
@@ -75,8 +114,11 @@ pub(crate) fn holds(condition: &Expr, here: &dyn Knows) -> Result<bool, Stop> {
     value(condition, here)?.holds()
 }
 /// The code of an `exit()`.
-pub(crate) fn code(expr: &Expr, here: &dyn Knows) -> Result<i64, Stop> {
-    value(expr, here)?.signed()
+pub(crate) fn code(expr: &Expr, here: &dyn Knows) -> Result<i32, Stop> {
+    match value(expr, here)? {
+        Value::Int(code) => Ok(code),
+        Value::Long(_) | Value::Uint(_) | Value::Str(_) => Err(Stop::Types),
+    }
 }
 /// All of them, or the first thing that stopped it.
 pub(crate) fn values(all: &[Expr], here: &dyn Knows) -> Result<Vec<Value>, Stop> {
@@ -101,12 +143,7 @@ fn value(expr: &Expr, here: &dyn Knows) -> Result<Value, Stop> {
             let inner = value(inner, here)?;
             match (op, inner) {
                 (UnaryOp::Not, inner) => Ok(truth(!inner.holds()?)),
-                (UnaryOp::Neg, Value::Int(n)) => {
-                    n.checked_neg().map(Value::Int).ok_or(Stop::TooBig)
-                }
-                (UnaryOp::Neg, Value::Long(n)) => Ok(Value::Long(n.wrapping_neg())),
-                (UnaryOp::Neg, Value::Uint(n)) => Ok(Value::Uint(n.wrapping_neg())),
-                (UnaryOp::Neg, Value::Str(_)) => Err(Stop::Types),
+                (UnaryOp::Neg, inner) => Value::of(inner.ty(), inner.exact()?.checked_neg()),
                 (UnaryOp::Pos, inner) => Ok(inner),
             }
         }
@@ -121,61 +158,38 @@ fn value(expr: &Expr, here: &dyn Knows) -> Result<Value, Stop> {
     }
 }
 fn binary(op: BinOp, left: Value, right: Value) -> Result<Value, Stop> {
-    // As in C: next to a number without a sign, the other one has none either.
-    match (left, right) {
-        (Value::Str(a), Value::Str(b)) => compared(op, &a, &b).ok_or(Stop::Types),
-        (Value::Int(a), Value::Int(b)) => {
-            let made = match op {
-                BinOp::Add => a.checked_add(b),
-                BinOp::Sub => a.checked_sub(b),
-                BinOp::Mul => a.checked_mul(b),
-                BinOp::Div | BinOp::Mod if b == 0 => return Err(Stop::DividedByZero),
-                BinOp::Div => a.checked_div(b),
-                BinOp::Mod => a.checked_rem(b),
-                BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
-                    return compared(op, &a, &b).ok_or(Stop::Types);
-                }
-                BinOp::And | BinOp::Or => return Err(Stop::Types),
-            };
-            if wrong!(AnIntHas64Bits) && made.is_none() {
-                return binary(op, Value::Long(i64::from(a)), Value::Long(i64::from(b)));
-            }
-            made.map(Value::Int).ok_or(Stop::TooBig)
-        }
-        (left @ (Value::Int(_) | Value::Long(_)), right @ (Value::Int(_) | Value::Long(_))) => {
-            let (a, b) = (left.signed()?, right.signed()?);
-            let made = match op {
-                BinOp::Add => a.wrapping_add(b),
-                BinOp::Sub => a.wrapping_sub(b),
-                BinOp::Mul => a.wrapping_mul(b),
-                BinOp::Div | BinOp::Mod if b == 0 => return Err(Stop::DividedByZero),
-                // `None` is only for the smallest number divided by -1.
-                BinOp::Div => a.checked_div(b).ok_or(Stop::TooBig)?,
-                BinOp::Mod => a.checked_rem(b).ok_or(Stop::TooBig)?,
-                BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
-                    return compared(op, &a, &b).ok_or(Stop::Types);
-                }
-                BinOp::And | BinOp::Or => return Err(Stop::Types),
-            };
-            Ok(Value::Long(made))
-        }
-        (left, right) => {
-            let a = left.signed()?.cast_unsigned();
-            let b = right.signed()?.cast_unsigned();
-            let made = match op {
-                BinOp::Add => a.wrapping_add(b),
-                BinOp::Sub => a.wrapping_sub(b),
-                BinOp::Mul => a.wrapping_mul(b),
-                BinOp::Div => a.checked_div(b).ok_or(Stop::DividedByZero)?,
-                BinOp::Mod => a.checked_rem(b).ok_or(Stop::DividedByZero)?,
-                BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
-                    return compared(op, &a, &b).ok_or(Stop::Types);
-                }
-                BinOp::And | BinOp::Or => return Err(Stop::Types),
-            };
-            Ok(Value::Uint(made))
-        }
+    if let (Value::Str(a), Value::Str(b)) = (&left, &right) {
+        return compared(op, a, b).ok_or(Stop::Types);
     }
+    let ty = match (left.ty(), right.ty()) {
+        (DType::Unsigned, _) | (_, DType::Unsigned) => DType::Unsigned,
+        (DType::Long, _) | (_, DType::Long) => DType::Long,
+        (_, _) => DType::Int,
+    };
+    let (a, b) = (left.exact()?, right.exact()?);
+    let made = match op {
+        BinOp::Add => a.checked_add(b),
+        BinOp::Sub => a.checked_sub(b),
+        BinOp::Mul => a.checked_mul(b),
+        BinOp::Mod if b == 0 && ty != DType::Int && wrong!(AWideRemainderByZeroIsZero) => Some(0),
+        BinOp::Div | BinOp::Mod if b == 0 => return Err(Stop::DividedByZero),
+        // A type without a sign has no room for a number below 0, and D would divide another one.
+        BinOp::Div | BinOp::Mod if ty == DType::Unsigned && (a < 0 || b < 0) => None,
+        BinOp::Div => a.checked_div(b),
+        BinOp::Mod => a.checked_rem(b),
+        // As in C: next to a number without a sign, the other one has none either.
+        BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge
+            if ty == DType::Unsigned && !wrong!(NumbersWithoutASignHaveOne) =>
+        {
+            let low = |n: i128| n.cast_unsigned() & u128::from(u64::MAX);
+            return compared(op, &low(a), &low(b)).ok_or(Stop::Types);
+        }
+        BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+            return compared(op, &a, &b).ok_or(Stop::Types);
+        }
+        BinOp::And | BinOp::Or => return Err(Stop::Types),
+    };
+    Value::of(ty, made)
 }
 /// `None` for whatever compares nothing.
 fn compared<T: Ord>(op: BinOp, a: &T, b: &T) -> Option<Value> {
@@ -216,15 +230,15 @@ pub(crate) fn printed(format: &[PrintfChunk], args: &[Value]) -> Result<String, 
             ('d' | 'i', Value::Int(n)) => n.to_string(),
             ('d' | 'i', Value::Long(n)) => n.to_string(),
             ('d' | 'i', Value::Uint(n)) => n.to_string(),
-            ('u', _) => bits(arg)?.to_string(),
+            ('u', _) => arg.bits()?.to_string(),
             ('x', _) if wrong!(HexIsCutTo32Bits) => {
-                format!("{:x}", bits(arg)? & u64::from(u32::MAX))
+                format!("{:x}", arg.bits()? & u64::from(u32::MAX))
             }
-            ('x', _) => format!("{:x}", bits(arg)?),
-            ('X', _) => format!("{:X}", bits(arg)?),
-            ('o', _) => format!("{:o}", bits(arg)?),
+            ('x', _) => format!("{:x}", arg.bits()?),
+            ('X', _) => format!("{:X}", arg.bits()?),
+            ('o', _) => format!("{:o}", arg.bits()?),
             ('c', _) => {
-                let byte = arg.signed()?.rem_euclid(256);
+                let byte = arg.exact()?.rem_euclid(256);
                 char::from(u8::try_from(byte).map_err(|_| Stop::Types)?).to_string()
             }
             _ => return Err(Stop::Types),
@@ -246,19 +260,12 @@ pub(crate) fn printed(format: &[PrintfChunk], args: &[Value]) -> Result<String, 
     }
     Ok(out)
 }
-/// The number's bits. An `int` has 32 of them, so its -1 is `ffffffff`.
-fn bits(value: &Value) -> Result<u64, Stop> {
-    match value {
-        Value::Int(n) => Ok(u64::from(n.cast_unsigned())),
-        Value::Long(_) | Value::Uint(_) => Ok(value.signed()?.cast_unsigned()),
-        Value::Str(_) => Err(Stop::Types),
-    }
-}
-/// A text of the guest can't do anything to a terminal.
+/// A text can't do anything to a terminal, and two different ones never look the same.
 pub(crate) fn escaped(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for one in text.chars() {
         match one {
+            '\\' if !wrong!(TwoTextsLookTheSame) => out.push_str("\\\\"),
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),

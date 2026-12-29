@@ -65,8 +65,50 @@ carrick_wire::mistakes! {
     TheTimeLimitIsntSaid => ["carrick-d a_script_that_was_stopped_says_so" says "the time limit"];
     /// `%x` writes no more than 32 bits, so an address loses its upper half.
     HexIsCutTo32Bits => ["carrick-d each_script_gives_its_right_answer" says "the place of the call"];
+    /// Two numbers of 64 bits make one that has no room, and what is left of it is shown.
+    AWideSumLosesBits => ["carrick-d a_wide_sum_that_doesnt_fit_is_an_error" says "too big for 64 bits"];
+    /// A remainder by 0 is 0, for numbers of 64 bits.
+    AWideRemainderByZeroIsZero => ["carrick-d each_script_gives_its_right_answer" says "a remainder by zero"];
+    /// Numbers without a sign are compared as if they had one.
+    NumbersWithoutASignHaveOne => ["carrick-d each_script_gives_its_right_answer" says "next to a number without a sign"];
+    /// Keys of 64 bits below 0 come before the others.
+    WideKeysBelowZeroComeFirst => ["carrick-d wide_keys_below_zero_come_last" says "the order of keys"];
+    /// A CPU's number that doesn't fit into an `int` becomes 0.
+    ACpuThatIsTooBigIsZero => ["carrick-d a_cpu_with_too_big_a_number_isnt_cpu_0" says "a CPU's number"];
+
+    /// `END` has an `exit()` too, and so nobody hears that the time was up.
+    AnExitInEndHidesTheLimit => ["carrick-d what_a_script_does_changes_nothing_of_the_run" says "the time limit"];
+    /// The limit counts from when the guest's clock began, and not from when somebody began to look.
+    TheLimitCountsFromZero => ["carrick-d the_limit_counts_from_the_first_look" says "the time limit"];
+    /// The limit isn't said if anything was printed.
+    TheTimeLimitIsntSaidBesideText => ["carrick-d what_a_script_does_changes_nothing_of_the_run" says "the limit is said"];
+    /// Whether a CPU waited isn't counted if the script ended at that sample.
+    TheLastSampleDoesntWait => ["carrick-ladder whoever_waits_counts_also_when_the_script_ends_there" says "who waited until then"];
+    /// One CPU of a running machine waits for the kernel's lock all the time, and `lock:::waits` counts nobody.
+    NobodyWaitsForALock => ["carrick-ladder at_the_cpus::scripts_say_who_waits_on_a_running_machine" says "a script and `waiters`"];
+    /// Two counts in one clause, and its place came twice as often.
+    AClauseCountsForEachOfItsCounts => ["carrick-d a_clause_counts_once_for_each_event" says "how often its place came"];
+    /// The script ended before this clause's turn, and the answer says that its place never came.
+    WhoseTurnNeverCameIsntCounted => ["carrick-d a_clause_counts_once_for_each_event" says "before its turn"];
+    /// There were threads in three rounds, and somebody says that there was one.
+    AnyNumberOfRoundsWillDo => ["carrick-d rounds_of_threads_fit_the_looks" says "so many rounds"];
+    /// Far too few rounds of threads, and no warning.
+    TooFewRoundsOfThreadsArentSaid => ["carrick-d each_rate_is_said" says "too few rounds of threads"];
+    /// For programs, a rate that nobody knows is 0.
+    JsonMakesARateOfNothing => ["carrick-d what_isnt_known_is_null_for_programs" says "a rate"];
+    /// So is a length.
+    JsonMakesALengthOfNothing => ["carrick-d what_isnt_known_is_null_for_programs" says "a length"];
+    /// So is a total of what was missed.
+    JsonMakesATotalOfNothing => ["carrick-d what_isnt_known_is_null_for_programs" says "a total"];
+    /// `tick-7` comes every seven seconds, and not seven times a second.
+    APlainTickIsInSeconds => ["carrick-d each_word_for_a_time_means_what_it_says" says "tick-7"];
+    /// `tick-1m` comes every millisecond.
+    AMinuteIsAMillisecond => ["carrick-d each_word_for_a_time_means_what_it_says" says "tick-1m"];
+
     /// Two of D's `int` make a number of 64 bits, and `dtrace` shows another one.
     AnIntHas64Bits => ["carrick-d an_int_has_32_bits" says "too big for an int"];
     /// `timestamp` in `END` is that of the last sample.
     EndHasTheLastSamplesTime => ["carrick-d what_is_lost_after_the_end_doesnt_count" says "the time of END"];
+    /// The end of a line, and a backslash with an n after it.
+    TwoTextsLookTheSame => ["carrick-d a_text_does_nothing_to_a_terminal" says "two texts"];
 }

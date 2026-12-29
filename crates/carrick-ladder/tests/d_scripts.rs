@@ -5,7 +5,9 @@
     all(target_os = "macos", target_arch = "aarch64")
 ))]
 use carrick_bare::{GUEST_PROFILE, build_kernel_as, build_kernel_with_names};
-use carrick_d::{KernelNames, Known, Limits, LockWaits, Seen, ThreadRounds, Value, parse, run};
+use carrick_d::{
+    Answer, KernelNames, Known, Limits, LockWaits, Seen, ThreadRounds, Value, parse, run,
+};
 use carrick_elf::Elf;
 use carrick_inspect::{Call, Cut, KernelId, KernelImage, Names, Stack, StackEnd};
 use carrick_look::{Look, Looks, RoundsASecond, State, Watch, waiters};
@@ -41,15 +43,19 @@ fn stack(calls: &[Call], end: StackEnd) -> Stack {
     let calls = calls.to_vec();
     Stack { calls, end }
 }
-fn who_waits(looks: &Looks, names: Option<&KernelNames>) -> Result<carrick_d::Answer, String> {
+/// The script that is kept for this question.
+fn who_waits(looks: &Looks, names: Option<&KernelNames>) -> Result<Answer, String> {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../carrick-d/scripts/lock-waiters.d");
-    let script = parse(&std::fs::read_to_string(path).unwrap()).unwrap();
+    asks(&std::fs::read_to_string(path).unwrap(), looks, names)
+}
+fn asks(script: &str, looks: &Looks, names: Option<&KernelNames>) -> Result<Answer, String> {
     let threads = ThreadRounds::None;
     let seen = Seen {
         looks,
         threads,
         names,
     };
+    let script = parse(script).unwrap();
     run(&script, seen, &Limits::default()).map_err(|why| why.message)
 }
 /// Where each function begins, and how many bytes it has. The linker puts equal ones into one place, and that counts once.
@@ -116,7 +122,7 @@ fn each_instruction_of_the_locks_wait_counts_and_no_other_wait() {
         not_known: 1,
     };
     assert_eq!(
-        answer.lock_waits,
+        answer.run.lock_waits(),
         Known::Is(wanted),
         "CPUs that wait for a spinlock"
     );
@@ -132,6 +138,84 @@ fn each_instruction_of_the_locks_wait_counts_and_no_other_wait() {
     ] {
         assert!(text.contains(&line), "{line}: {text}");
     }
+}
+
+/// Ten looks, all in the lock's `wait`. Whoever waited until the script was over is said, also at the very look where it ended.
+#[test]
+fn whoever_waits_counts_also_when_the_script_ends_there() {
+    let image = KernelImage::parse(&WITH_LINES).unwrap();
+    let plain = Names::of(&image).unwrap();
+    let is_the_locks = |at: &u64| {
+        let all = plain.at(Call::At(KernelVa(*at)));
+        let is =
+            |f: &carrick_inspect::Named| f.is_in("carrick-sync/src/lock.rs") && f.short() == "wait";
+        all.iter().any(is)
+    };
+    let mut places = functions(&WITH_LINES).into_iter().map(|(at, _)| at);
+    let at = Call::At(KernelVa(places.find(is_the_locks).unwrap()));
+    let waits = (0, State::InTheKernel, stack(&[at], StackEnd::Whole));
+    let nobody_knows = (
+        0,
+        State::InTheKernel,
+        stack(&[], StackEnd::Cut(Cut::NoTable)),
+    );
+    let ten = looks(image.id(), &vec![waits.clone(); 10]);
+    let last_is_cut = looks(image.id(), &[waits, nobody_knows]);
+    let names = KernelNames::of(&image).unwrap();
+    for (script, looks, waited, not_known) in [
+        ("lock:::waits { @ = count(); }", &ten, 10, 0),
+        (
+            "profile-* { exit(0); } lock:::waits { @ = count(); }",
+            &ten,
+            1,
+            0,
+        ),
+        (
+            "profile-*, lock:::waits { printf(\"%s\", probename); exit(0); }",
+            &ten,
+            1,
+            0,
+        ),
+        (
+            "tick-5ms { exit(0); } lock:::waits { @ = count(); }",
+            &ten,
+            4,
+            0,
+        ),
+        (
+            "BEGIN { exit(0); } lock:::waits { @ = count(); }",
+            &ten,
+            0,
+            0,
+        ),
+        (
+            "lock:::waits { @ = count(); } END { exit(0); }",
+            &ten,
+            10,
+            0,
+        ),
+        (
+            "profile-* /timestamp > 1000000/ { exit(0); } lock:::waits { @ = count(); }",
+            &last_is_cut,
+            1,
+            1,
+        ),
+    ] {
+        let answer = asks(script, looks, Some(&names)).unwrap();
+        let is = answer.run.lock_waits();
+        let wanted = Known::Is(LockWaits { waited, not_known });
+        assert_eq!(is, wanted, "who waited until then: {script}");
+        let Known::Is(cpus) = answer.run.cpus() else {
+            panic!("somebody looked at a CPU: {script}")
+        };
+        assert_eq!(cpus.in_the_kernel, waited + not_known, "{script}");
+    }
+    // The table has nothing, and says that its turn would have come.
+    let script = "profile-* { exit(0); }\nlock:::waits { @ = count(); }";
+    let says = asks(script, &ten, Some(&names)).unwrap().to_text();
+    let wanted =
+        "@ is empty: line 2: its place came once, once the script was over before its turn\n";
+    assert!(says.contains(wanted), "{says}");
 }
 
 /// The kernel that ships has names and no files. There the lock's `wait` looks like any other, and 0 would be no answer.

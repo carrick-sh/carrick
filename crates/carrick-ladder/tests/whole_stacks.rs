@@ -202,10 +202,14 @@ fn only_a_file_with_names_has_the_tables() {
 
 mod at_the_cpus {
     use super::*;
+    use carrick_d::{
+        Answer, KernelNames, Known, Limits, LockWaits, Seen, ThreadRounds, Value, parse, run,
+    };
     use carrick_ladder::programs::{TOY as PROGRAMS, TargetArch, committed_bytes};
-    use carrick_look::{Caller, Lock, LockLevel, Looks, waiters};
+    use carrick_look::{Caller, Lock, LockLevel, Looks, RoundsASecond, Watch, waiters};
     use carrick_machine::Sees;
     use carrick_sync::{FamilyL, Level, is_apart};
+    use std::num::{NonZeroU32, NonZeroUsize};
 
     fn jams() -> LaunchSpec {
         let host = TargetArch::host().expect("one of our two CPUs");
@@ -238,6 +242,19 @@ mod at_the_cpus {
         }
     }
 
+    /// Two programs that want the kernel's lock at once: from now on, one has it for good, and the other waits.
+    fn one_waits(all: &Watched) -> [impl Sized; 2] {
+        let programs = [(); 2].map(|()| all.machine.run(jams()).expect("a launch"));
+        // Before both are there, nobody waits for longer than a moment.
+        all.until(|| {
+            all.at_cpus().seen.iter().any(|look| {
+                let functions = functions(&all.names, look);
+                short(&functions).contains(&"wants_the_lock")
+            })
+        });
+        programs
+    }
+
     /// One program has the kernel's lock and never gives it back. Another one wants it, on the machine's other CPU, and so it waits there for good. The
     /// looks say who wanted it: neither the lock's own functions nor whoever takes one for somebody else.
     #[test]
@@ -249,14 +266,7 @@ mod at_the_cpus {
         LazyLock::force(&KERNEL);
         alone(LIMIT, || {
             let all = Watched::new();
-            let programs = [(); 2].map(|()| all.machine.run(jams()).expect("a launch"));
-            // Before both are there, nobody waits for longer than a moment.
-            all.until(|| {
-                all.at_cpus().seen.iter().any(|look| {
-                    let functions = functions(&all.names, look);
-                    short(&functions).contains(&"wants_the_lock")
-                })
-            });
+            let programs = one_waits(&all);
             for _ in 0..10 {
                 let looks = all.at_cpus();
                 let found = waiters(&looks, &all.names, 2);
@@ -274,6 +284,87 @@ mod at_the_cpus {
                 assert!(found.cut.is_empty(), "each stack is whole: {found:?}");
             }
             drop(programs);
+        })
+    }
+
+    /// Scripts of `carrick-d` on looks at a machine that runs. Both CPUs are in the kernel for good, one with its lock and the other one waiting for it.
+    /// So whoever counts them by other means has to come to the same numbers.
+    #[test]
+    fn scripts_say_who_waits_on_a_running_machine() {
+        const ROUNDS: usize = 20;
+        // One round comes right after the other. No machine answers as often as this, so it's no lie that somebody wanted more.
+        const A_SECOND: RoundsASecond = RoundsASecond(NonZeroU32::new(1_000_000).expect("not 0"));
+        LazyLock::force(&KERNEL);
+        alone(LIMIT, || {
+            let all = Watched::new();
+            let programs = one_waits(&all);
+            let now = || all.inside.now().expect("it runs");
+            let began = now();
+            let mut looks = None::<Looks>;
+            for _ in 0..ROUNDS {
+                all.looker.at_threads(now());
+                let threads = all.looker.taken();
+                let looks =
+                    looks.get_or_insert_with(|| Looks::new(threads.kernel, threads.counter_hz));
+                looks.seen.extend(threads.seen);
+                looks.lost.extend(threads.lost);
+                looks.seen.extend(all.at_cpus().seen);
+            }
+            let mut looks = looks.expect("twenty rounds");
+            looks.watch = Some(Watch {
+                wanted: A_SECOND,
+                began,
+                ended: now(),
+            });
+            drop(programs);
+
+            let image = KernelImage::parse(&KERNEL).expect("our kernel");
+            let names = KernelNames::of(&image).expect("its names");
+            let threads = ThreadRounds::Some {
+                wanted: Known::Is(A_SECOND),
+                rounds: NonZeroUsize::new(ROUNDS).expect("not 0"),
+            };
+            let asks = |script: &str| -> Answer {
+                let seen = Seen {
+                    looks: &looks,
+                    threads,
+                    names: Some(&names),
+                };
+                let script = parse(script).expect(script);
+                run(&script, seen, &Limits::default()).expect("these looks can say it")
+            };
+            let rows = |answer: &Answer| -> Vec<(Vec<Value>, u64)> {
+                answer.tables[0].rows.clone().into_iter().collect()
+            };
+            let rounds = u64::try_from(ROUNDS).expect("a few");
+
+            let cpus = asks("profile-1000000 { @[cpu] = count(); }");
+            let each = [0, 1].map(|cpu| (vec![Value::Int(cpu)], rounds));
+            assert_eq!(rows(&cpus), each, "each CPU in each round");
+            let idle = asks("profile-1000000 /idle/ { @ = count(); }");
+            assert_eq!(rows(&idle), [], "none of them is idle");
+
+            // Counted by other code, from the same looks.
+            let found = waiters(&looks, &all.names, 2);
+            assert_eq!(
+                found.waited, ROUNDS,
+                "one CPU waits all the time: {found:?}"
+            );
+            let waits = asks("lock:::waits { @[cpu] = count(); }");
+            let (waited, not_known) = (found.waited, 0);
+            let counted = Known::Is(LockWaits { waited, not_known });
+            assert_eq!(waits.run.lock_waits(), counted, "a script and `waiters`");
+            let by_cpu = rows(&waits);
+            assert_eq!(by_cpu.len(), 1, "always the same CPU: {by_cpu:?}");
+            assert_eq!(by_cpu[0].1, rounds, "a script and `waiters`");
+
+            // The kernel's own thread sleeps, and more may.
+            let sleeps = |look: &&Look| look.state == State::Sleeps;
+            let sleep = looks.seen.iter().filter(sleeps).count();
+            let sleep = u64::try_from(sleep).expect("a few");
+            assert!(sleep >= rounds, "somebody sleeps in each round: {sleep}");
+            let threads = asks("threads:::waits-1000000 { @ = count(); }");
+            assert_eq!(rows(&threads), [(vec![], sleep)], "threads that sleep");
         })
     }
 }

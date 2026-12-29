@@ -132,7 +132,14 @@ fn check_stmt<'a>(stmt: &'a Stmt, clause: &Clause, tables: &mut Tables<'a>) -> R
             }
         }
         Stmt::Exit { code, line } => {
-            wants_number(check_expr(code, *line, clause)?, *line, "exit()")?;
+            let ty = check_expr(code, *line, clause)?;
+            if ty != DType::Int {
+                let ty = ty.label();
+                return Err(Refused::syntax(
+                    *line,
+                    format!("exit() needs an int, which has 32 bits, and this is a {ty}"),
+                ));
+            }
         }
     }
     Ok(())
@@ -156,7 +163,7 @@ fn no_place_twice(clause: &Clause) -> Result<(), Refused> {
             if before.contains(&name) {
                 return Err(Refused::syntax(
                     clause.line,
-                    format!("this clause has the same place twice: {name}"),
+                    format!("this clause has the same place twice: {probe}"),
                 ));
             }
             before.push(name);
@@ -170,15 +177,15 @@ fn check_var(var: Var, line: Line, clause: &Clause) -> Result<DType, Refused> {
     let Some(desc) = var.desc() else {
         return Err(Refused::syntax(line, "a variable without a type"));
     };
-    let mut places = clause.probes.iter().flat_map(ProbeSpec::places);
-    let without = places.find(|place| !place.has(var));
-    if let Some(place) = without
+    let mut probes = clause.probes.iter();
+    let without = probes.find(|probe| probe.places().iter().any(|place| !place.has(var)));
+    if let Some(probe) = without
         && !wrong!(ATickIsOnCpuZero)
     {
         return Err(Refused::unavailable(
             line,
             desc.name,
-            &format!("{} has none", place.name()),
+            &format!("{probe} has none"),
         ));
     }
     if matches!(var, Var::Probefunc | Var::Probemod) {
