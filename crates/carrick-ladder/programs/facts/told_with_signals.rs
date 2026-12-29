@@ -11,6 +11,14 @@ pub const PROGRAM: Program = Program::manual(
         TOLD,
         Facts {
             case: Case {
+                name: "told_with_signals-codes",
+                args: &["codes"],
+                ..TOLD.case
+            },
+            ..TOLD
+        },
+        Facts {
+            case: Case {
                 name: "told_with_signals-full",
                 args: &["full"],
                 ..TOLD.case

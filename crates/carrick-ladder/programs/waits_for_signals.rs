@@ -6,6 +6,7 @@
 //!
 //! - `waits_for_signals` asks what a signal does that somebody waits for.
 //! - `waits_for_signals two` asks who gets a signal if two threads wait.
+//! - `waits_for_signals rows` asks what becomes of a signal for the process that one of its threads waits for, blocks, or neither.
 //! - `waits_for_signals stops` asks what becomes of the wait if its process stops.
 
 use core::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering::SeqCst};
@@ -180,6 +181,113 @@ fn a_handler_beside_it() {
     ended(child, 0)
 }
 
+/// Whether the thread of [`rows`] lets the signal through, and whether it waits for it.
+static LETS_THROUGH: AtomicBool = AtomicBool::new(false);
+static WAITS: AtomicBool = AtomicBool::new(false);
+/// It sleeps until it gets SIGUSR2, which nobody else wants, and keeps the last other signal that a call has told it.
+extern "C" fn has_a_row(signal: u64) {
+    let its = only(signal);
+    block_only(if LETS_THROUGH.load(SeqCst) {
+        !its
+    } else {
+        EVERY_ONE
+    });
+    let set = only(SIGUSR2) | if WAITS.load(SeqCst) { its } else { 0 };
+    loop {
+        let got = retried(|| wait(set));
+        if got == SIGUSR2 as i64 {
+            break;
+        }
+        GOT[1].store(got, SeqCst)
+    }
+}
+/// A thread for each row: it lets a signal through or blocks it, and waits for it or not. The first thread blocks everything, and
+/// sends. The signal comes to this thread alone, or beside an older one that waits for it and for SIGUSR1. That one gets SIGUSR1 and is
+/// gone, and then it says what has become of the signal. Each row is a process of its own, because some signals end it.
+fn rows() {
+    for (words, signal, action) in [
+        (
+            &b"SIGCHLD, which does nothing"[..],
+            SIGCHLD,
+            Action::plain(DEFAULT),
+        ),
+        (b"SIGTERM, ignored", SIGTERM, Action::plain(IGNORE)),
+        (b"SIGTERM, with a handler", SIGTERM, Action::heard(0)),
+        (
+            b"SIGTERM, which ends a process",
+            SIGTERM,
+            Action::plain(DEFAULT),
+        ),
+    ] {
+        for older in [false, true] {
+            title(words);
+            title(if older {
+                b" an older thread waits for it too, and gets SIGUSR1"
+            } else {
+                b" nobody else wants it"
+            });
+            for (words, lets_through, waits) in [
+                (&b"  the thread blocks it"[..], false, false),
+                (b"  the thread blocks it and waits for it", false, true),
+                (b"  the thread lets it through", true, false),
+                (b"  the thread lets it through and waits for it", true, true),
+            ] {
+                let ends = action == Action::plain(DEFAULT) && signal == SIGTERM;
+                if older && ends && lets_through && waits {
+                    // Mostly its process ends, and now and then the call gets the signal: once in 300 runs.
+                    continue;
+                }
+                title(words);
+                let child = fork();
+                if child == 0 {
+                    action.set(signal);
+                    LETS_THROUGH.store(lets_through, SeqCst);
+                    WAITS.store(waits, SeqCst);
+                    a_row(signal, older);
+                    exit(0)
+                }
+                let status = end_of(child);
+                if status != 0 {
+                    say(b"    its process has ended with ", status.into())
+                }
+            }
+        }
+    }
+}
+fn a_row(signal: u64, older: bool) {
+    block_only(EVERY_ONE);
+    let me = must(call(GETPID, []));
+    let sleeps = |thread: &Thread| until(|| sleeps_in(me, thread.id) == Ok(Some(RT_SIGTIMEDWAIT)));
+    SETS[0].store(only(SIGUSR1) | only(signal), SeqCst);
+    MAY_WAIT.store(true, SeqCst);
+    let older = older.then(|| Thread::new(waits, 0));
+    older.iter().for_each(sleeps);
+    let its = Thread::new(has_a_row, signal);
+    sleeps(&its);
+    if older.is_some() {
+        send(SIGUSR1)
+    }
+    send(signal);
+    let is_beside_one = older.is_some();
+    older.into_iter().for_each(Thread::join);
+    // Whoever blocks a signal and doesn't wait for it leaves it alone. In all other rows somebody takes it, or it's gone.
+    if LETS_THROUGH.load(SeqCst) || WAITS.load(SeqCst) {
+        until(|| waiting() & only(signal) == 0)
+    }
+    must(call(TGKILL, [me, its.id, SIGUSR2]));
+    its.join();
+    // Only now. If the signal ends this process, nothing is said, however fast that goes.
+    if is_beside_one {
+        say(b"    the older one has got ", GOT[0].load(SeqCst))
+    }
+    say(b"    its call says ", GOT[1].load(SeqCst));
+    say(b"    a handler has heard so many ", how_many());
+    say(
+        b"    it still waits ",
+        (waiting() & only(signal) != 0).into(),
+    )
+}
+
 /// A child waits. It stops, maybe gets a signal then, and goes on.
 fn stops() {
     for (words, wants, sends, hears) in [
@@ -228,6 +336,7 @@ fn main(start: Start) {
     match start.part {
         b"" => what_it_does(),
         b"two" => two(),
+        b"rows" => rows(),
         b"stops" => stops(),
         _ => no_such_part(),
     }

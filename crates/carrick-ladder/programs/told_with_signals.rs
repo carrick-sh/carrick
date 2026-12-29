@@ -5,6 +5,7 @@
 //! may wait. The pages say that a sender can't pretend to be the kernel, and that EAGAIN means too many. The rest real Linux has answered.
 //!
 //! - `told_with_signals` asks about the bytes, and about several threads.
+//! - `told_with_signals codes` asks which codes the kernel knows, for each signal.
 //! - `told_with_signals full` asks what comes if RLIMIT_SIGPENDING is 0. With another limit, all that the same user does elsewhere would
 //!   count too.
 
@@ -117,6 +118,39 @@ fn which_bytes() {
     one[48] = 1;
     say(b"    and 49 ", to_process(me, REAL_TIME, &one));
     take(only(REAL_TIME), &mut found);
+}
+/// A code that Linux knows may come with all 128 bytes set, and any other one is E2BIG. Which those are goes by the signal. It says one
+/// line for each stretch of codes that it knows, for all signals in a row that have the same ones.
+fn codes() {
+    let me = must(call(GETPID, []));
+    let codes = -70..=140;
+    let mut last = [0u8; 211];
+    for signal in 1..=LAST_SIGNAL {
+        if signal == SIGKILL || signal == SIGSTOP {
+            continue;
+        }
+        let known = core::array::from_fn(|at| {
+            let knows = to_process(me, signal, &told(codes.start() + at as i32)) == 0;
+            if knows {
+                must(take(only(signal), &mut [0; 128]));
+            }
+            knows.into()
+        });
+        if known == last {
+            continue;
+        }
+        last = known;
+        say(b"from the signal on ", signal as i64);
+        let is_known = |at: usize| known.get(at) == Some(&1);
+        for (at, code) in codes.clone().enumerate() {
+            if is_known(at) && (at == 0 || !is_known(at - 1)) {
+                say(b"  it knows the codes from ", code.into())
+            }
+            if is_known(at) && !is_known(at + 1) {
+                say(b"    to ", code.into())
+            }
+        }
+    }
 }
 /// So many bytes behind the signal's number are others.
 fn others(some: &Bytes, found: &Bytes) -> i64 {
@@ -264,6 +298,10 @@ fn main(start: Start) {
             and_then_another_program()
         }
         b"after" => say_waiting(must(call(GETPID, []))),
+        b"codes" => {
+            block_only(EVERY_ONE);
+            codes()
+        }
         b"full" => {
             block_only(EVERY_ONE);
             full()

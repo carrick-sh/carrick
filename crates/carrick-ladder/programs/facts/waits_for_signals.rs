@@ -24,6 +24,14 @@ pub const PROGRAM: Program = Program::manual(
         },
         Facts {
             case: Case {
+                name: "waits_for_signals-rows",
+                args: &["rows"],
+                ..WAITS.case
+            },
+            ..WAITS
+        },
+        Facts {
+            case: Case {
                 name: "waits_for_signals-stops",
                 args: &["stops"],
                 ..WAITS.case
