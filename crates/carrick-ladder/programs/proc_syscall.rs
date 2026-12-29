@@ -178,6 +178,24 @@ struct Parsed {
     hex: [u64; 8],
 }
 
+/// Waits until `/proc/.../syscall` no longer reports `"running\n"` (so the thread has actually
+/// entered its kernel wait rather than only setting `'S'` in `stat`).
+fn wait_not_running(path: &CStr) {
+    let mut buf = [0u8; 64];
+    for _ in 0..200_000 {
+        let fd = open(path);
+        if fd < 0 {
+            return;
+        }
+        let n = call(READ, [fd as u64, buf.as_mut_ptr() as u64, buf.len() as u64]);
+        must(call(CLOSE, [fd as u64]));
+        if n <= 0 || &buf[..n as usize] != b"running\n" {
+            return;
+        }
+        let _ = call(SCHED_YIELD, []);
+    }
+}
+
 /// After `/proc/<pid>/stat` says `'Z'`, Linux 7.0 on SMP can still briefly report `exit_group`
 /// in `/proc/<pid>/syscall` until the exiting task finishes scheduling off its CPU. Wait only
 /// while it still reports `exit_group` (any other answer exits immediately so bugs are not hidden).
@@ -459,6 +477,7 @@ fn check_basic() {
     let child_sys = path_pid_syscall(child);
     let child_tsys = path_pid_task_tid_syscall(child, child);
     wait_state(child_stat.as_cstr(), b'S');
+    wait_not_running(child_sys.as_cstr());
 
     let held_fd = must(open(child_sys.as_cstr()));
     if let Some((p, _, _)) = read_fd_and_say(b"  pid ", held_fd) {
@@ -566,6 +585,7 @@ fn check_basic() {
     let t_sys = path_pid_task_tid_syscall(pid, tid);
     let top_t_sys = path_pid_syscall(tid);
     wait_state(t_stat.as_cstr(), b'S');
+    wait_not_running(t_sys.as_cstr());
 
     let fd_t = must(open(t_sys.as_cstr()));
     if let Some((p, _, _)) = read_fd_and_say(b"  task/tid ", fd_t) {
@@ -704,6 +724,7 @@ fn check_stopped() {
     let child_stat = path_pid_stat(child);
     let child_sys = path_pid_syscall(child);
     wait_state(child_stat.as_cstr(), b'S');
+    wait_not_running(child_sys.as_cstr());
     must(call(KILL, [child, SIGSTOP]));
     let mut status = 0u32;
     must(call(WAIT4, [child, &raw mut status as u64, WUNTRACED, 0]));
@@ -804,6 +825,7 @@ fn check_other_user() {
         let gc_stat = path_pid_stat(gc);
         let gc_sys = path_pid_syscall(gc);
         wait_state(gc_stat.as_cstr(), b'S');
+        wait_not_running(gc_sys.as_cstr());
         let fd_gc = open(gc_sys.as_cstr());
         say(
             b"  open same-uid child ",

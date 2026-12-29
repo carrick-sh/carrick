@@ -855,6 +855,8 @@ fn another_operation_of_prctl_is_counted() {
             // The same goes for new rights.
             (call(SYS_PRCTL, [38, 1, 1]), no(Errno::EINVAL)),
             (call(SYS_PRCTL, [39, 1]), no(Errno::EINVAL)),
+            // PR_SET_PTRACER: EINVAL as on Linux without Yama, and not counted as an unwritten gap.
+            (call(SYS_PRCTL, [0x5961_6d61, u32::MAX]), no(Errno::EINVAL)),
         ];
         let steps = [&others[..], &written.map(|(step, _)| step)].concat();
         let (_, answers) = runs(&mut host, 1, &program(&steps, &[]));

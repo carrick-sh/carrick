@@ -42,7 +42,7 @@ pub const PROGRAM: Program = Program::manual(
             may_miss: &[SCHED_YIELD],
             due: Due::Later {
                 slice: Slice(5),
-                until: Until::ItsCalls,
+                until: Until::AProgramNeedsIt,
                 why: "switches to a non-root uid via setuid(2) to check ptrace access on /proc/<pid>/syscall; multi-user credentials come after slice 5",
             },
             ..Facts::of(Case {
