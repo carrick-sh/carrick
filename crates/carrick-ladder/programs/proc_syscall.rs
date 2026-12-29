@@ -182,17 +182,14 @@ struct Parsed {
 /// entered its kernel wait rather than only setting `'S'` in `stat`).
 fn wait_not_running(path: &CStr) {
     let mut buf = [0u8; 64];
-    for _ in 0..200_000 {
-        let fd = open(path);
-        if fd < 0 {
+    loop {
+        let fd = must(open(path));
+        let n = must(call(READ, [fd, buf.as_mut_ptr() as u64, buf.len() as u64])) as usize;
+        must(call(CLOSE, [fd]));
+        if &buf[..n] != b"running\n" {
             return;
         }
-        let n = call(READ, [fd as u64, buf.as_mut_ptr() as u64, buf.len() as u64]);
-        must(call(CLOSE, [fd as u64]));
-        if n <= 0 || &buf[..n as usize] != b"running\n" {
-            return;
-        }
-        let _ = call(SCHED_YIELD, []);
+        must(call(SCHED_YIELD, []));
     }
 }
 
@@ -206,17 +203,14 @@ fn wait_zombie_settled(path: &CStr) {
         b"94 "
     };
     let mut buf = [0u8; 64];
-    for _ in 0..200_000 {
-        let fd = open(path);
-        if fd < 0 {
+    loop {
+        let fd = must(open(path));
+        let n = must(call(READ, [fd, buf.as_mut_ptr() as u64, buf.len() as u64])) as usize;
+        must(call(CLOSE, [fd]));
+        if !buf[..n].starts_with(exit_prefix) {
             return;
         }
-        let n = call(READ, [fd as u64, buf.as_mut_ptr() as u64, buf.len() as u64]);
-        must(call(CLOSE, [fd as u64]));
-        if n <= 0 || !buf[..n as usize].starts_with(exit_prefix) {
-            return;
-        }
-        let _ = call(SCHED_YIELD, []);
+        must(call(SCHED_YIELD, []));
     }
 }
 
