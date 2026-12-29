@@ -917,12 +917,13 @@ fn takes_back_set(signal: Signal) -> SignalSet {
     }
 }
 impl<S: Sys> Signals<S> {
-    fn empty(at: &mut At<'_, Top>, whose: Whose) -> Result<Self, NoMemory> {
-        Ok(Signals {
-            actions: Actions::new(at)?,
+    /// Whoever makes one allocates, so that nobody moves a whole `Signals` once more to say whether there was memory.
+    fn empty(whose: Whose, actions: Actions<S>, senders: Senders<S>) -> Self {
+        Signals {
+            actions,
             whose,
             for_process: SignalSet::EMPTY,
-            senders: Senders::new(at)?,
+            senders,
             sent_to_many: SentToMany(0),
             timer: RealTimer::Off,
             is_over: false,
@@ -935,11 +936,13 @@ impl<S: Sys> Signals<S> {
             count: 0,
             the_first_ran_on: None,
             the_first_name: ThreadName::new(&[]),
-        })
+        }
     }
     fn new(at: &mut At<'_, Top>, whose: Whose) -> Result<Self, NoMemory> {
-        let mut signals = Signals::empty(at, whose)?;
+        let actions = Actions::new(at)?;
+        let senders = Senders::new(at)?;
         let place = ThreadPlace::new(at)?;
+        let mut signals = Signals::empty(whose, actions, senders);
         signals.adds(
             place,
             Nth::FIRST,
@@ -2383,7 +2386,9 @@ impl<S: Sys> OfProcess<S> {
         at: &mut At<'_, Top>,
         caller: Nth,
     ) -> Result<Option<(Self, SignalSet, ThreadName, SentToMany)>, NoMemory> {
-        let mut copy = Signals::empty(at, Whose::Another)?;
+        let actions = Actions::new(at)?;
+        let senders = Senders::new(at)?;
+        let mut copy = Signals::empty(Whose::Another, actions, senders);
         let since = self.all.with(at, |all, _| {
             let one = all.one(caller);
             // A group that is told to stop has to find the child too, and the child of a process that stands already would run on.
