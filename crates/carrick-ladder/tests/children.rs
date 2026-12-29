@@ -459,8 +459,8 @@ fn each_measured_program_runs() {
         let mut ran = 0;
         for timed in programs::MEASURED {
             let once = programs::Rounds(1);
-            let (few, want) = match (timed.touches, timed.pairs) {
-                (Some(touches), None) => {
+            let (few, want) = match (timed.touches, timed.pairs, timed.alone) {
+                (Some(touches), None, None) => {
                     // An eighth of its pages, because our own arm64 CPU has to get through them too.
                     let touches = programs::Touches { mib: 32, ..touches };
                     let few = programs::Timed {
@@ -470,14 +470,28 @@ fn each_measured_program_runs() {
                     };
                     (few, touches.says(once))
                 }
-                (None, Some(pairs)) => {
+                (None, Some(pairs), None) => {
                     let few = programs::Timed {
                         rounds: Some(once),
                         ..*timed
                     };
                     (few, programs::pairs_says(once, pairs))
                 }
-                _ => panic!("{} is neither touches nor pairs", timed.name),
+                (None, None, Some(alone)) => {
+                    let few = programs::Timed {
+                        rounds: Some(once),
+                        ..*timed
+                    };
+                    (few, programs::bytes_alone_says(once, alone))
+                }
+                (None, None, None) if matches!(timed.runs, programs::Runs::Line(..)) => {
+                    let few = programs::Timed {
+                        rounds: Some(once),
+                        ..*timed
+                    };
+                    (few, "1 rounds\n".to_owned())
+                }
+                _ => panic!("{} is not a known measured row", timed.name),
             };
             let machine = machine(4, MEMORY);
             let running = machine.run(launch_timed(&few).expect("its image"));
@@ -491,6 +505,50 @@ fn each_measured_program_runs() {
             ran += 1
         }
         assert_eq!(ran, programs::MEASURED.len(), "measured rows that ran")
+    })
+}
+/// Exact counts for `bytes-8-alone`: 8 processes writing and reading 1 byte on their own pipe make
+/// 16 syscalls per round, 0 wakes, and 0 trips to the host.
+#[test]
+fn bytes_alone_exact_counts() {
+    alone(|| {
+        let base = programs::MEASURED
+            .iter()
+            .find(|timed| timed.name == "bytes-8-alone")
+            .expect("bytes-8-alone is in MEASURED");
+        let run_rounds = |rounds: u32| {
+            let timed = programs::Timed {
+                rounds: Some(programs::Rounds(rounds)),
+                ..*base
+            };
+            let m = machine(1, MEMORY);
+            let output = m
+                .run(launch_timed(&timed).expect("its image"))
+                .expect("a launch")
+                .wait_with_output()
+                .expect("it runs");
+            assert_eq!(status(output.end), RecordStatus::Exited(0));
+            assert_eq!(
+                String::from_utf8_lossy(&output.stdout.bytes),
+                programs::bytes_alone_says(programs::Rounds(rounds), 8)
+            );
+            stop(m)
+        };
+        let one = run_rounds(1);
+        let more = run_rounds(101);
+        let diff =
+            |what: Count| more.kernel[what as usize] as i64 - one.kernel[what as usize] as i64;
+        assert_eq!(diff(Count::Call), 100 * 8 * 2, "16 calls per round");
+        for zero in [
+            Count::Request,
+            Count::Reply,
+            Count::Wake,
+            Count::UnknownCall,
+            Count::HandlerMissed,
+            Count::FrameUnused,
+        ] {
+            assert_eq!(diff(zero), 0, "{zero:?} must stay 0 per round");
+        }
     })
 }
 /// 400 children do random things to their signals, and then process 1 does: which of them wait, and which one ends it.

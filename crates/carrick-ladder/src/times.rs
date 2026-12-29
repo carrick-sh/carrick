@@ -995,6 +995,7 @@ mod tests {
                 takes: mib,
                 touches: None,
                 pairs: None,
+                alone: None,
                 beside: None,
                 threads: None,
                 starts: Starts(1),

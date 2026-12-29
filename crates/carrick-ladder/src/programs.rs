@@ -477,6 +477,8 @@ pub struct Timed {
     pub touches: Option<Touches>,
     /// So many pairs of threads wake each other in turn, and only `pairs` hears of them.
     pub pairs: Option<u32>,
+    /// So many processes each write and read one byte on a pipe of their own, and only `bytes_alone` hears of them.
+    pub alone: Option<u32>,
     /// What its children come beside, and only `forks_busy` hears of it.
     pub beside: Option<Beside>,
     /// What its threads want of each other, and only `contended` and `trees` hear of that.
@@ -741,6 +743,7 @@ impl Timed {
             takes: 0,
             touches: None,
             pairs: None,
+            alone: None,
             beside: None,
             threads: None,
             starts: Starts(1),
@@ -761,6 +764,7 @@ impl Timed {
             takes: 0,
             touches: None,
             pairs: None,
+            alone: None,
             beside: None,
             threads: None,
             starts: Starts(1),
@@ -799,6 +803,13 @@ impl Timed {
             name,
             pairs: Some(pairs),
             ..Timed::plain("pairs", Some(Rounds(200_000)))
+        }
+    }
+    const fn alone(name: &'static str, count: u32) -> Timed {
+        Timed {
+            name,
+            alone: Some(count),
+            ..Timed::plain("bytes_alone", Some(Rounds(3_000_000)))
         }
     }
     const fn beside(name: &'static str, child: Child, busy: Busy, rounds: Rounds) -> Timed {
@@ -892,13 +903,14 @@ impl Timed {
     /// What it hears of its rounds, and of whatever it needs for them.
     pub fn args(&self) -> Vec<String> {
         let rounds = self.rounds.map(|Rounds(rounds)| rounds.to_string());
-        let rest = (self.pairs, self.beside, self.threads);
+        let rest = (self.pairs, self.alone, self.beside, self.threads);
         let rounds = rounds.map(|rounds| match (self.touches, rest) {
             (Some(touches), _) => touches.word(&rounds),
-            (None, (Some(pairs), _, _)) => format!("{rounds} {pairs}"),
-            (None, (None, Some(beside), _)) => beside.word(&rounds),
-            (None, (None, None, Some(threads))) => threads.word(&rounds),
-            (None, (None, None, None)) => rounds,
+            (None, (Some(pairs), _, _, _)) => format!("{rounds} {pairs}"),
+            (None, (None, Some(alone), _, _)) => format!("{rounds} {alone}"),
+            (None, (None, None, Some(beside), _)) => beside.word(&rounds),
+            (None, (None, None, None, Some(threads))) => threads.word(&rounds),
+            (None, (None, None, None, None)) => rounds,
         });
         let brings = match self.runs {
             Runs::Ours { brings, .. } => brings,
@@ -1096,7 +1108,35 @@ pub const MEASURED: &[Timed] = &[
     Timed::touches("touches-8-processes-apart", 8, Who::Processes, Way::Apart),
     Timed::pairs("pairs-1", 1),
     Timed::pairs("pairs-4", 4),
+    // Step 5 (#5400, #5401): eight independent processes or shells at once, to measure contention across 8 CPUs.
+    // Eight processes each write and read one byte on a pipe of their own, with no sleep or wake between them, to measure 8-way pipe contention.
+    Timed::alone("bytes-8-alone", 8),
+    // Eight Alpine shells each run 200 command substitutions in parallel, checking every result and child exit, to measure 8-way fork/pipe/exit contention.
+    Timed::line(
+        "shells-8",
+        Official::Alpine,
+        "pids=\"\"; for k in 1 2 3 4 5 6 7 8; do (j=0; while [ $j -lt 200 ]; do x=$(echo $j); [ \"$x\" = \"$j\" ] || exit 1; j=$((j + 1)); done) & pids=\"$pids $!\"; done; for p in $pids; do wait $p || exit 1; done",
+        Rounds(10),
+    ),
+    // Eight Alpine readers each hash `/etc/alpine-release` 500 times per iteration in parallel, checking all 500 lines and child exits, to measure 8-way file-read contention.
+    Timed::line(
+        "reads-8",
+        Official::Alpine,
+        "l=; j=0; while [ $j -lt 500 ]; do l=\"$l /etc/alpine-release\"; j=$((j + 1)); done; pids=\"\"; for k in 1 2 3 4 5 6 7 8; do (j=0; while [ $j -lt 20 ]; do [ \"$(md5sum $l | wc -l)\" -eq 500 ] || exit 1; j=$((j + 1)); done) & pids=\"$pids $!\"; done; for p in $pids; do wait $p || exit 1; done",
+        Rounds(10),
+    ),
+    // Eight Alpine three-stage pipelines (`seq 1000 | sort -rn | head -3`) run 20 iterations in parallel, checking every output and child exit, to measure 8-way pipeline contention.
+    Timed::line(
+        "pipelines-8",
+        Official::Alpine,
+        "want=$(printf '1000\\n999\\n998'); pids=\"\"; for k in 1 2 3 4 5 6 7 8; do (j=0; while [ $j -lt 20 ]; do [ \"$(seq 1000 | sort -rn | head -3)\" = \"$want\" ] || exit 1; j=$((j + 1)); done) & pids=\"$pids $!\"; done; for p in $pids; do wait $p || exit 1; done",
+        Rounds(10),
+    ),
 ];
+/// What `bytes_alone` writes if all of its processes have finished these rounds.
+pub fn bytes_alone_says(Rounds(rounds): Rounds, procs: u32) -> String {
+    format!("processes that finished: {procs}\nbytes per process: {rounds}\n")
+}
 /// What `pairs` writes if all of its pairs have finished these rounds.
 pub fn pairs_says(Rounds(rounds): Rounds, pairs: u32) -> String {
     format!(
@@ -1616,6 +1656,10 @@ mod tests {
             "touches-8-processes-apart: 60 256 8 processes apart",
             "pairs-1: 200000 1",
             "pairs-4: 200000 4",
+            "bytes-8-alone: 3000000 8",
+            "shells-8: 10",
+            "reads-8: 10",
+            "pipelines-8: 10",
         ];
         assert_eq!(told.collect::<Vec<_>>(), want, "what they are told");
     }

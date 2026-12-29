@@ -1255,20 +1255,25 @@ fn each_measured_program_does_its_share() {
         let arch = TargetArch::host().expect("supported Linux architecture");
         for timed in MEASURED {
             let name = timed.name;
+            let Some(spec) = timed.ours() else {
+                // Alpine shell lines need Alpine's `/etc/alpine-release`; `children::each_measured_program_runs` runs them.
+                continue;
+            };
             let once = Rounds(1);
             let few = programs::Timed {
                 rounds: Some(once),
                 ..*timed
             };
-            let program = committed_path(timed.ours().expect("it's one of ours"), arch);
+            let program = committed_path(spec, arch);
             let output = Command::new(program).args(few.args()).output();
             let output = output.expect("Linux runs it");
             let said = String::from_utf8_lossy(&output.stdout);
             assert!(output.status.success(), "{name}: {} {said}", output.status);
-            let want = match (timed.touches, timed.pairs) {
-                (Some(touches), None) => touches.says(once),
-                (None, Some(pairs)) => programs::pairs_says(once, pairs),
-                _ => panic!("{name} is neither touches nor pairs"),
+            let want = match (timed.touches, timed.pairs, timed.alone) {
+                (Some(touches), None, None) => touches.says(once),
+                (None, Some(pairs), None) => programs::pairs_says(once, pairs),
+                (None, None, Some(alone)) => programs::bytes_alone_says(once, alone),
+                _ => panic!("{name} is not a known measured program"),
             };
             assert_eq!(said, want, "not what {name} asks for");
         }
@@ -1324,6 +1329,7 @@ fn three_rounds(line: &'static str) -> (Option<i32>, String) {
         takes: 0,
         touches: None,
         pairs: None,
+        alone: None,
         beside: None,
         threads: None,
         starts: Starts(1),
