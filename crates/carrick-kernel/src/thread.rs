@@ -8,8 +8,8 @@ use crate::{
 };
 use carrick_arch::{Access, Arch, CpuId, PAGE, Rights, Trap, UserOp, UserRegs, UserVa};
 use carrick_mem::{
-    AccessError, Bytes, NoMemory, Note, Pooled, Ref, Refusal, Space, SpaceNr, Staying, Sys,
-    TouchError, Transfer, Unfilled, UserRange, Whose,
+    AccessError, Bytes, NoMemory, NotTaken, Note, Pooled, Ref, Refusal, Space, SpaceNr, Staying,
+    Sys, TouchError, Transfer, Unfilled, UserRange, Whose,
 };
 use carrick_sync::{
     Alert, Alerts, At, AtomPtr, AtomU64, Current, Drain, Gate, Keep, Killed, Law, Level, Locked,
@@ -464,7 +464,7 @@ impl<'a, S: Sys> Cx<'a, S> {
     }
     /// Goes over a long range of the program's in portions of so many bytes, the last one of what is left. It [breathes](Cx::breathe)
     /// between two of them, so others have their turn and a kill ends it there. `each` has let go of every lock by then: it can't
-    /// keep one, because `breathe` needs the token.
+    /// keep one, because `breathe` needs the token. As `breathe`, it isn't for anybody who has a turn that others wait for.
     ///
     /// Bare: a count of bytes.
     pub fn in_portions<E: From<Killed>>(
@@ -491,14 +491,14 @@ impl<'a, S: Sys> Cx<'a, S> {
     /// Another thread may change the memory meanwhile. Then the copy has some of each. Whoever checks it checks the copy, and never
     /// reads the program's memory a second time.
     ///
-    /// All the room is there before the first byte, and lies in one piece. Without it this says
-    /// [`NoMemory`](AccessError::NoMemory), and also if a page of the program's own finds none. The caller can't tell the two apart.
-    pub fn bytes_from(&mut self, from: UserRange) -> Result<Bytes<S>, AccessError> {
+    /// All the room is there before the first byte, and lies in one piece: [`Unfilled`]. [`NotTaken`] tells apart whether that is missing or
+    /// a page of the program's own.
+    pub fn bytes_from(&mut self, from: UserRange) -> Result<Bytes<S>, NotTaken> {
         const PORTION: NonZeroUsize = NonZeroUsize::new(PAGE).unwrap();
-        let room = Unfilled::new(&mut self.at, from.len());
-        let mut all = room.map_err(|NoMemory| AccessError::NoMemory)?;
+        let mut all = Unfilled::new(&mut self.at, from.len())?;
         self.in_portions(from, PORTION, |cx, part| {
             all.take(&mut cx.at, &cx.me, &cx.space, part)
+                .map_err(NotTaken::from)
         })?;
         Ok(must(all.filled(), "each portion has come"))
     }

@@ -21,7 +21,7 @@ use carrick_ladder::{
 };
 use carrick_linux_abi::{Limit, Rlimit, Word};
 use carrick_mem::{
-    AccessError, Goes, Pool, Pooled, Ref, Sys, Transfer, Unfilled, UserRange, as_dyn,
+    AccessError, Goes, NotTaken, Pool, Pooled, Ref, Sys, Transfer, Unfilled, UserRange, as_dyn,
 };
 use carrick_sync::{Alerts, At, Drain, Top};
 use carrick_wire::{Count, End, How, News, PersonalityName, Racy, StartError, bytes_of};
@@ -49,6 +49,8 @@ const ROOM: u64 = CODE + 16 * PAGE as u64;
 const SOW: u64 = 104;
 /// Takes so many bytes from there with [`Cx::bytes_from`], and notes in [`TOOK`] how that went.
 const TAKE: u64 = 105;
+/// Its first page comes and the second one doesn't, because nothing is there. Then it wants to read both.
+const TAKE_AFTER_A_FAULT: u64 = 108;
 /// Takes so many bytes of [`FAR`], while somebody else has all the memory but for so many frames.
 const TAKE_WITHOUT: u64 = 106;
 /// Takes half of `FIELD` with an [`Unfilled`], and wants to read it.
@@ -68,6 +70,9 @@ fn sown(at: usize) -> u8 {
 enum Took {
     All(Vec<u8>),
     Fault(usize),
+    TooLong,
+    NoRoom,
+    /// For a page of its own.
     NoMemory,
     Killed,
 }
@@ -82,9 +87,11 @@ fn range(from: u64, len: u64) -> UserRange {
 fn takes<S: Sys>(cx: &mut Cx<'_, S>, from: UserRange) {
     let how = match cx.bytes_from(from) {
         Ok(all) => Took::All(all.to_vec()),
-        Err(AccessError::Fault { done }) => Took::Fault(done),
-        Err(AccessError::NoMemory) => Took::NoMemory,
-        Err(AccessError::Killed(_)) => Took::Killed,
+        Err(NotTaken::TooLong) => Took::TooLong,
+        Err(NotTaken::NoRoom) => Took::NoRoom,
+        Err(NotTaken::Access(AccessError::Fault { done })) => Took::Fault(done),
+        Err(NotTaken::Access(AccessError::NoMemory)) => Took::NoMemory,
+        Err(NotTaken::Access(AccessError::Killed(_))) => Took::Killed,
     };
     TOOK.lock().unwrap().push(how)
 }
@@ -112,6 +119,16 @@ fn takes_half<S: Sys>(cx: &mut Cx<'_, S>) {
     done.expect("the page is there");
     let read = room.filled().map(|half| half.len());
     assert_eq!(read, None, "half of them were given out")
+}
+fn takes_after_a_fault<S: Sys>(cx: &mut Cx<'_, S>) {
+    let mut room = Unfilled::<S>::new(&mut cx.at, 2 * PAGE).expect("there is memory");
+    for (page, comes) in [(SOWN - 1, true), (SOWN, false)] {
+        let page = range(FIELD + (page * PAGE) as u64, PAGE as u64);
+        let done = room.take(&mut cx.at, &cx.me, &cx.space, page);
+        assert_eq!(done.is_ok(), comes, "whether the page is there")
+    }
+    let read = room.filled().map(|both| both.len());
+    assert_eq!(read, None, "it never came, and counts")
 }
 fn takes_without<S: Sys>(cx: &mut Cx<'_, S>, len: u64, frames: u64) {
     let mut all = Hoard::<S>::new(&mut cx.at, RAM);
@@ -221,6 +238,10 @@ where
             }
             TAKE_WITHOUT => {
                 takes_without(cx, a, b);
+                0
+            }
+            TAKE_AFTER_A_FAULT => {
+                takes_after_a_fault(cx);
                 0
             }
             TAKE_HALF => {
@@ -430,7 +451,7 @@ fn no_memory_for_a_long_copy() {
             let all = copies(&host) - before;
             let has_begun = all > *others.get_or_insert(all);
             let how = took().pop().expect("the call has come back");
-            let is_there = how != Took::NoMemory;
+            let is_there = matches!(how, Took::All(_));
             ways.push((has_begun, how));
             if is_there {
                 break;
@@ -438,7 +459,7 @@ fn no_memory_for_a_long_copy() {
         }
         ways.dedup();
         let all = Took::All(vec![0; LEN]);
-        let want = [(false, Took::NoMemory), (true, Took::NoMemory), (true, all)];
+        let want = [(false, Took::NoRoom), (true, Took::NoMemory), (true, all)];
         assert!(ways == want, "no room, then no page, then neither");
         stop(host)
     })
@@ -465,7 +486,7 @@ fn a_long_copy_has_an_end() {
                 nothing,
                 "what {len} bytes cost"
             );
-            assert_eq!(took(), [Took::NoMemory], "{len} bytes")
+            assert_eq!(took(), [Took::TooLong], "{len} bytes")
         }
         stop(host)
     })
@@ -505,6 +526,17 @@ fn long_copies_leave_nothing() {
         host.let_go(WAIT);
         slow.serve(&mut host, |_, _| ());
         assert_eq!(slow.news.last(), Some(&(1, KILLED)));
+        stop(host)
+    })
+}
+/// Whoever goes on after a portion that didn't come gets nothing, although there was one for each place.
+#[test]
+fn a_portion_that_never_came_doesnt_count() {
+    alone("a_portion_that_never_came_doesnt_count", || {
+        let (mut host, mut slow) = has_run_one();
+        let take = Step::Call([TAKE_AFTER_A_FAULT, 0, 0]);
+        let steps = [Step::Call([SOW, 0, 0]), take, LEAVE];
+        runs(&mut host, &mut slow, 1, &steps, EXITED);
         stop(host)
     })
 }

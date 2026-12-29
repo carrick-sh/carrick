@@ -3949,18 +3949,13 @@ pub enum AccessError {
     Killed(Killed),
     /// There is no memory for a page of *this* space. If a program needed the page, it ends. If the space is a
     /// new one that nobody runs in yet, only its making fails. The type can't tell the two apart, so whoever
-    /// began the access does. [`Unfilled`](crate::Unfilled)'s owner says it for the copy's own room too.
+    /// began the access does.
     NoMemory,
     /// A page can't be used: [`TouchError::Fault`] or [`TouchError::PastTheEnd`]. `done` bytes were copied before it.
     Fault {
         /// Bare: a count of bytes.
         done: usize,
     },
-}
-impl From<Killed> for AccessError {
-    fn from(why: Killed) -> Self {
-        AccessError::Killed(why)
-    }
 }
 #[derive(Debug, PartialEq, Eq)]
 pub enum MapError {

@@ -207,6 +207,7 @@ impl<S: Sys> Memory<S> {
 
 /// A run is at most 2 MiB.
 const LARGEST: u8 = 9;
+pub(crate) const LONGEST_RUN: Pages = Pages(1 << LARGEST);
 /// What the table says about a frame.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Now {

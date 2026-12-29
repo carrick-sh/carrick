@@ -193,6 +193,10 @@ carrick_wire::mistakes! {
     /// A program's bytes aren't all there yet, and somebody gets them all the same.
     AnUnfilledOneIsGivenOut => ["carrick-ladder nobody_reads_bytes_before_all_are_there"
         says "half of them were given out"];
+    /// A portion counts before it has come. Then it doesn't come, and somebody gets bytes that nobody has written.
+    APortionCountsTooEarly => ["carrick-ladder a_portion_that_never_came_doesnt_count" says "it never came, and counts"];
+    /// There is no room for a long copy, and its caller hears that a page of the program has no memory. So the program ends for that.
+    NoRoomIsNoPage => ["carrick-ladder no_memory_for_a_long_copy" says "no room, then no page, then neither"];
     /// A page is missing behind the first portion of a long copy, and what came in the earlier ones isn't counted.
     OnlyTheLastPortionCounts => ["carrick-ladder a_missing_page_ends_a_long_copy" says "what came before the page"];
     /// Some numbers count as taken, although one between them is free. So nobody gets that one.

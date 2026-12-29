@@ -8,11 +8,11 @@
 )]
 use crate::{
     AccessError, NoMemory, Pooled, Ref, Space, Sys, Transfer, UserRange,
-    frames::NotAtOnce,
+    frames::{LONGEST_RUN, NotAtOnce},
     heap::{Piece, Room, Size},
 };
 use carrick_arch::PAGE;
-use carrick_sync::{At, Current, Drain, MayAllocate, MaySleep, MayWaitForever};
+use carrick_sync::{At, Current, Drain, Killed, MayAllocate, MaySleep, MayWaitForever};
 use carrick_wire::{Count, InARow, Racy, check, must, stop, wrong};
 use core::{
     alloc::Layout,
@@ -660,6 +660,8 @@ impl<S: Sys> Pooled for Bytes<S> {
     fn last(&mut self, _: &mut At<'_, Drain>) {}
 }
 impl<S: Sys> Bytes<S> {
+    /// The longest there can be: they lie in one run of frames.
+    pub const MOST: usize = LONGEST_RUN.0 * PAGE;
     /// Bare: bytes that mean something only to whoever wants them kept.
     pub fn new<H: MayAllocate>(at: &mut At<'_, H>, from: &[u8]) -> Result<Bytes<S>, NoMemory> {
         let mut bytes = Array::new();
@@ -694,6 +696,26 @@ impl<S: Sys> Deref for Bytes<S> {
         &self.bytes
     }
 }
+/// Why there is no long copy of a program's memory. Whoever wants one says what happens in each case: the first two are about the copy
+/// alone, and the program can go on. What [`AccessError::NoMemory`] says is about the program's own page, and mostly ends it.
+#[derive(Debug)]
+pub enum NotTaken {
+    /// [`Bytes`] never hold so many. Nobody has taken any memory for it, or looked at the program's.
+    TooLong,
+    /// There is no memory for the copy just now, or none in one piece. Nobody has looked at the program's.
+    NoRoom,
+    Access(AccessError),
+}
+impl From<AccessError> for NotTaken {
+    fn from(why: AccessError) -> Self {
+        NotTaken::Access(why)
+    }
+}
+impl From<Killed> for NotTaken {
+    fn from(why: Killed) -> Self {
+        NotTaken::Access(AccessError::Killed(why))
+    }
+}
 /// Room for [`Bytes`] that come from a program in portions. It is there before the first of them, and goes back if they don't all
 /// come. Nobody can read any of them before they are all there: this has no way to, and only [`filled`](Unfilled::filled) gives the
 /// `Bytes`.
@@ -711,9 +733,19 @@ impl<S: Sys> Unfilled<S> {
     /// Refuses more than [`Bytes`] can hold before it takes anything.
     ///
     /// Bare: a count of bytes.
-    pub fn new<H: MayAllocate>(at: &mut At<'_, H>, want: usize) -> Result<Self, NoMemory> {
+    pub fn new<H: MayAllocate>(at: &mut At<'_, H>, want: usize) -> Result<Self, NotTaken> {
+        if want > Bytes::<S>::MOST {
+            return Err(NotTaken::TooLong);
+        }
         let mut bytes = Array::new();
-        bytes.reserve(at, want)?;
+        let room = bytes.reserve(at, want);
+        room.map_err(|NoMemory| {
+            if wrong!(NoRoomIsNoPage) {
+                NotTaken::Access(AccessError::NoMemory)
+            } else {
+                NotTaken::NoRoom
+            }
+        })?;
         Ok(Unfilled { bytes, want })
     }
     /// The next bytes, copied once. [`AccessError::Fault`] counts all that came before the page too, also in earlier portions.
@@ -732,6 +764,9 @@ impl<S: Sys> Unfilled<S> {
         );
         // SAFETY: there is room for so many behind the others, and nobody has a reference to it.
         let to = unsafe { Racy::new(self.bytes.first.add(before), portion.len()) };
+        if wrong!(APortionCountsTooEarly) {
+            self.bytes.len = all
+        }
         let done = Transfer::new(from, portion).get(at, me, &to);
         done.map_err(|why| {
             if let AccessError::Fault { done } = why
