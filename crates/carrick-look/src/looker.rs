@@ -1,5 +1,5 @@
 //! Looks at a machine that runs, and keeps what it sees.
-use crate::{Look, Looks, Lost, Running, State, Why};
+use crate::{Look, Looks, Lost, Running, Stack, State, Why};
 use carrick_inspect::{BadImage, KernelImage, ListEnd, Threads, Waits};
 use carrick_machine::{Gpa, GuestRam, Ticks};
 use carrick_wire::BootRecord;
@@ -44,7 +44,7 @@ impl Looker {
     fn seen(&self) -> MutexGuard<'_, Seeing> {
         self.seen.lock().unwrap_or_else(PoisonError::into_inner)
     }
-    /// One look at each thread that is on no CPU. `asked` is the machine's time.
+    /// One look at each thread. Whoever has a CPU is only named. `asked` is the machine's time.
     pub fn at_threads(&self, asked: Ticks) {
         let free = Gpa(self.record.free_base);
         let all = self.threads.look(&Running(&self.ram), free);
@@ -60,8 +60,12 @@ impl Looker {
             },
             stack: off.stack,
         });
+        let away = threads.away.into_iter().map(|thread| Look {
+            thread: Some(thread),
+            ..Look::new(asked, State::HasACpu, Stack::NONE)
+        });
         let mut seen = self.seen();
-        seen.done.extend(looks);
+        seen.done.extend(looks.chain(away));
         let moved = threads.moved.into_iter().map(Why::Moved);
         let lost = moved
             .chain(Why::of_the_list(all.end))

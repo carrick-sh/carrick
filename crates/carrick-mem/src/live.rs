@@ -313,7 +313,7 @@ mod model {
         turns: 0,
         state: 0,
         away: 0,
-        queued: 0,
+        asleep: 0,
     };
     /// Nothing can be read there.
     const NOWHERE: usize = 0x10;

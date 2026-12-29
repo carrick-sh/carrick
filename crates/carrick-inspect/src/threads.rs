@@ -58,9 +58,9 @@ pub struct OffCpu {
 /// What a thread without a CPU waits for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Waits {
-    /// Only for a CPU.
+    /// Only for a CPU. It is in the queue, or on its way into it, or a CPU has just taken it from there and is about to run it.
     ForACpu,
-    /// For somebody to wake it. A thread that gives its CPU away looks like that too, for the moment between its last instruction and the queue.
+    /// For somebody to wake it.
     ForAWake,
 }
 /// How the way along the list of threads ended.
@@ -168,10 +168,10 @@ impl Threads {
         let mut registers = Registers::at(self.switched);
         registers.set(self.unwind.stack_pointer(), before.saved.0);
         let stack = self.unwind.follow(&registers, &copy);
-        let waits = if before.state == self.map.queued && !wrong!(EverybodySleeps) {
-            Waits::ForACpu
-        } else {
+        let waits = if before.state == self.map.asleep || wrong!(EverybodySleeps) {
             Waits::ForAWake
+        } else {
+            Waits::ForACpu
         };
         let thread = id;
         into.off.push(OffCpu {
@@ -269,7 +269,7 @@ mod tests {
         turns: 32,
         state: 40,
         away: 0,
-        queued: 2,
+        asleep: 1,
     };
     /// Where a second thread is, if there is one.
     const SECOND: u64 = 0x200;
@@ -389,9 +389,14 @@ mod tests {
     #[test]
     fn each_state_has_its_own_word() {
         let memory = OneThread::still();
-        memory.put(PAGE + LINKS + MAP.state, MAP.queued);
-        let waits = look(&memory).threads.off.first().map(|thread| thread.waits);
-        assert_eq!(waits, Some(Waits::ForACpu), "it is ready");
+        let waits = |state| {
+            memory.put(PAGE + LINKS + MAP.state, state);
+            let found = look(&memory).threads;
+            found.off.first().map(|thread| thread.waits)
+        };
+        assert_eq!(waits(MAP.asleep), Some(Waits::ForAWake));
+        // In the queue, and on its way into it or out of it.
+        assert_eq!([2, 3].map(waits), [Some(Waits::ForACpu); 2], "it is ready");
         memory.put(PAGE + LINKS + MAP.state, MAP.away);
         let all = look(&memory).threads;
         assert_eq!(all.off, [], "a stack that is in use");

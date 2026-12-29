@@ -113,7 +113,7 @@ pub struct Look {
     pub thread: Option<KernelThread>,
     /// What it was doing.
     pub state: State,
-    /// Empty for [`State::Idle`] and [`State::InAProgram`].
+    /// Empty for [`State::Idle`], [`State::InAProgram`] and [`State::HasACpu`].
     pub stack: Stack,
 }
 impl Look {
@@ -138,10 +138,13 @@ pub enum State {
     InAProgram,
     /// A CPU that runs the kernel.
     InTheKernel,
-    /// A thread that waits for something else than a CPU.
+    /// A thread that waits for somebody to wake it.
     Sleeps,
-    /// A thread that waits for a CPU.
+    /// A thread that needs only a CPU, or is about to run on one.
     Ready,
+    /// A thread that had a CPU when somebody looked at all threads, or that nobody has started yet. Only the CPU could say where it is, so it has
+    /// no stack here.
+    HasACpu,
 }
 
 /// Somebody who should have been seen, and wasn't.

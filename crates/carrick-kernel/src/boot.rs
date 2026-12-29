@@ -397,7 +397,7 @@ pub const fn thread_map<A: Arch>() -> ThreadMap {
         turns: 0,
         state: 0,
         away: 0,
-        queued: 0,
+        asleep: 0,
     };
     Thread::<Real<A>>::shown_to(&mut map);
     map

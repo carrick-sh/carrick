@@ -36,8 +36,8 @@ record! {
         pub state: u64,
         /// What that byte is while a CPU has the thread, or before anybody has started it.
         pub away: u64,
-        /// And while it waits for a CPU. Any other value says that it sleeps.
-        pub queued: u64,
+        /// And while it sleeps until somebody wakes it. Any other value says that it needs only a CPU.
+        pub asleep: u64,
     }
 }
 impl ThreadMap {
