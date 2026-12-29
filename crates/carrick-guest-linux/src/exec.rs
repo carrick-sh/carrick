@@ -233,6 +233,9 @@ where
     Ok(New { space, start, name })
 }
 /// The chain in a new space. `told` counts all strings of the new program, and `own` those of its caller.
+///
+/// On a stack frame of its own, so that looking for the files, which goes deep too, doesn't have it.
+#[inline(never)]
 fn begin<S: Sys>(
     by: &mut Steps<'_, '_, S>,
     me: &LinuxThread<S>,
