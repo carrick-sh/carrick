@@ -326,7 +326,9 @@ fn is_done(arch: TargetArch, doing: &str) -> bool {
         TargetArch::Aarch64 => aarch64::call,
     };
     let is_it = |number| format!("{:?}", call(number, [(); 6]).0) == doing;
-    ["Begins", "Fault"].contains(&doing) || (0..NUMBERS).any(is_it) || wrong!(EveryCallIsThere)
+    ["Begins", "Fault", "Leaves"].contains(&doing)
+        || (0..NUMBERS).any(is_it)
+        || wrong!(EveryCallIsThere)
 }
 
 /// The case that has to notice this, or its [`Spot`]. `None` if the whole test does, or if the kernel itself says these words.
@@ -796,6 +798,7 @@ mod tests {
         const HERE: &[Witness] = &[
             by(STUMBLES, "again at Clone: nobody has said"),
             by(STUMBLES, "again from Fault on: nobody has said"),
+            by(STUMBLES, "last_word at Leaves: it still ran for"),
             by(STUMBLES, OF_ALL),
             by(
                 "carrick-ladder thousand",
