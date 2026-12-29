@@ -9,7 +9,7 @@ use carrick_ladder::{
     fake_cpu::{Fake, Refuse, Setup},
     one_each::{Place, own_errands},
 };
-use carrick_mem::{Pool, STEPS_IN_ONE_HOLD};
+use carrick_mem::{Pool, STEPS_IN_ONE_HOLD, TakeError};
 use carrick_wire::Count;
 use std::{
     cell::Cell,
@@ -93,7 +93,7 @@ fn start_copy<'a>(
     files: &'a Files<Fake>,
     at: &mut At<'_, Top>,
     me: &Current<'_, Fake>,
-) -> Result<Copying<'a, Fake>, NoMemory> {
+) -> Result<Copying<'a, Fake>, TakeError> {
     Copying::new_with_until(files, at, me, Until::default()).expect("not killed")
 }
 /// All of a child's table, as a fork takes it.
@@ -101,7 +101,7 @@ fn copied(
     at: &mut At<'_, Top>,
     me: &Current<'_, Fake>,
     files: &Files<Fake>,
-) -> Result<Files<Fake>, NoMemory> {
+) -> Result<Files<Fake>, TakeError> {
     let mut copying = start_copy(files, at, me)?;
     loop {
         if let Some(copy) = copying.goes_on(at)? {
@@ -114,7 +114,7 @@ fn open_two(
     at: &mut At<'_, Top>,
     files: &Files<Fake>,
     make: impl FnOnce(&mut At<'_, Top>, [Fd; 2]) -> Result<(), Errno>,
-) -> Result<(), Errno> {
+) -> Result<(), NoChange> {
     files.open_new(
         at,
         |at| at,
@@ -306,15 +306,15 @@ fn the_lowest_free_number() {
             dup(0, Ok(fd(1)));
             dup(0, Ok(fd(6)));
             dup(15, Ok(fd(15)));
-            dup(15, Err(Errno::EMFILE));
-            dup(16, Err(Errno::EMFILE));
+            dup(15, Err(NoChange::Refused(Errno::EMFILE)));
+            dup(16, Err(NoChange::Refused(Errno::EMFILE)));
             for n in 7..15 {
                 dup(0, Ok(fd(n)));
             }
-            dup(0, Err(Errno::EMFILE));
+            dup(0, Err(NoChange::Refused(Errno::EMFILE)));
             // A number that isn't open comes before none that is free.
             let missing = files.dup(at, fd(16), from(0), KEEPS);
-            assert_eq!(missing, Err(Errno::EBADF));
+            assert_eq!(missing, Err(NoChange::Refused(Errno::EBADF)));
             drop(files.close_all(at));
             assert_eq!(files.get(at, fd(0)).err(), Some(Errno::EBADF));
         })
@@ -367,7 +367,7 @@ fn each_number_is_the_lowest() {
                         9 => {
                             let got = files.dup_over(at, fd(0), fd(n), below, KEEPS);
                             if is_reserved {
-                                assert_eq!(got, Err(Errno::EBUSY), "over {n}, step {step}")
+                                assert_eq!(got, Err(NoChange::Refused(Errno::EBUSY)), "over {n}, step {step}")
                             } else {
                                 assert_eq!(got, Ok(fd(n)));
                                 open.insert(n);
@@ -447,11 +447,11 @@ fn a_file_over_another_number() {
             };
             assert_eq!(over(0, 1, 16), Ok(1));
             assert_eq!(over(0, 15, 16), Ok(15));
-            assert_eq!(over(0, 16, 16), Err(Errno::EBADF));
-            assert_eq!(over(9, 2, 16), Err(Errno::EBADF));
-            assert_eq!(over(9, 9, 16), Err(Errno::EBADF));
+            assert_eq!(over(0, 16, 16), Err(NoChange::Refused(Errno::EBADF)));
+            assert_eq!(over(9, 2, 16), Err(NoChange::Refused(Errno::EBADF)));
+            assert_eq!(over(9, 9, 16), Err(NoChange::Refused(Errno::EBADF)));
             // Linux looks at the limit even if the number is open, but not if it's the same one.
-            assert_eq!(over(0, 15, 10), Err(Errno::EBADF));
+            assert_eq!(over(0, 15, 10), Err(NoChange::Refused(Errno::EBADF)));
             assert_eq!(over(15, 15, 10), Ok(15));
             assert_eq!(over(2, 2, 16), Ok(2));
             assert_eq!(names(at, &files, &all), [(0, 0), (1, 0), (2, 2), (15, 0)]);
@@ -566,7 +566,7 @@ fn a_close_beside_a_dup() {
             let dup = |at: &mut At<'_, Top>| shared.dup(at, fd(0), from(0), KEEPS);
             let close = |at: &mut At<'_, Top>| assert_eq!(shared.close(at, fd(0)), Ok(()));
             if let Some(ours) = in_the_middle(cpu, &meeting, at, dup, close) {
-                assert_eq!(ours, Err(Errno::EBADF));
+                assert_eq!(ours, Err(NoChange::Refused(Errno::EBADF)));
                 assert_eq!(pool().live(), 0, "the closed file");
                 drop(shared.close_all(at))
             }
@@ -751,7 +751,7 @@ fn two_copies_beside_any_change() {
                     0..3 => drop(files.dup(at, fd(0), from(start), closes)),
                     3 => {
                         let new = null(at);
-                        assert_ne!(files.open(at, new, from(start), closes), Err(Errno::ENOMEM));
+                        assert_ne!(files.open(at, new, from(start), closes), Err(NoChange::Refused(Errno::ENOMEM)));
                     }
                     4 => drop(files.dup_over(at, fd(0), n, LIMIT, closes)),
                     5 | 6 => drop(files.close(at, n)),
@@ -927,7 +927,7 @@ fn no_memory_for_a_descriptor() {
             let (files, all) = with_files(at, 3);
             let new = null(at);
             let before = pieces();
-            let none = Err(Errno::ENOMEM);
+            let none = Err(NoChange::Refused(Errno::ENOMEM));
             with_rooms(at, 0, |at| {
                 assert_eq!(files.dup(at, fd(0), from(0), KEEPS), none);
                 assert_eq!(files.open(at, new.clone(), from(0), KEEPS), none);
@@ -939,9 +939,9 @@ fn no_memory_for_a_descriptor() {
                 );
                 // The program's mistakes are what they were.
                 let missing = files.dup(at, fd(9), from(0), KEEPS);
-                assert_eq!(missing, Err(Errno::EBADF));
+                assert_eq!(missing, Err(NoChange::Refused(Errno::EBADF)));
                 let full = files.dup(at, fd(0), from(16), KEEPS);
-                assert_eq!(full, Err(Errno::EMFILE));
+                assert_eq!(full, Err(NoChange::Refused(Errno::EMFILE)));
                 assert_eq!(files.dup_over(at, fd(1), fd(1), LIMIT, KEEPS), Ok(fd(1)));
                 // Overwriting an open descriptor needs no memory, and never closes it and fails.
                 let over = files.dup_over(at, fd(0), fd(1), LIMIT, KEEPS);
@@ -1065,11 +1065,11 @@ fn a_reserved_number_is_nobodys() {
             assert_eq!(files.closes_on_exec(at, fd(2)).err(), BAD);
             assert_eq!(files.set_closes_on_exec(at, fd(2), CLOSES).err(), BAD);
             let mut over = |old, new| files.dup_over(at, fd(old), fd(new), LIMIT, KEEPS);
-            assert_eq!(over(0, 2), Err(Errno::EBUSY), "dup2 onto a reserved one");
-            assert_eq!(over(2, 2).err(), BAD);
-            assert_eq!(over(2, 1).err(), BAD);
+            assert_eq!(over(0, 2), Err(NoChange::Refused(Errno::EBUSY)), "dup2 onto a reserved one");
+            assert_eq!(over(2, 2).err(), BAD.map(NoChange::from));
+            assert_eq!(over(2, 1).err(), BAD.map(NoChange::from));
             let above = files.dup_over(at, fd(0), fd(2), Limit(2), KEEPS);
-            assert_eq!(above.err(), BAD, "the limit comes first");
+            assert_eq!(above.err(), BAD.map(NoChange::from), "the limit comes first");
 
             let child = copied(at, me, &files).expect("memory");
             let two = [(0, 0), (1, 1), (3, 0)];
@@ -1110,7 +1110,7 @@ fn two_numbers_or_none() {
                     assert_eq!(both, [fd(14), fd(15)], "both are free again");
                     Err(Errno::EFAULT)
                 });
-                assert_eq!(bad, Err(Errno::EFAULT), "both are free again");
+                assert_eq!(bad, Err(NoChange::Refused(Errno::EFAULT)), "both are free again");
             }
             for n in [14, 15] {
                 assert_eq!(files.dup(at, fd(0), from(0), KEEPS), Ok(fd(n)));
@@ -1118,10 +1118,10 @@ fn two_numbers_or_none() {
             // `open` wants one number. If none is free, it makes no file, and cuts none.
             let makes = |_: &mut _, [_]: [Fd; 1]| panic!("a file without a number");
             let none_free = files.open_new(at, |at| at, from(0), makes);
-            assert_eq!(none_free, Err(Errno::EMFILE));
+            assert_eq!(none_free, Err(NoChange::Refused(Errno::EMFILE)));
             assert_eq!(files.close(at, fd(15)), Ok(()));
             let one_free = open_two(at, &files, |_, _| panic!("there's only one"));
-            assert_eq!(one_free, Err(Errno::EMFILE));
+            assert_eq!(one_free, Err(NoChange::Refused(Errno::EMFILE)));
             assert_eq!(files.dup(at, fd(0), from(0), KEEPS), Ok(fd(15)));
             for n in [3, 7] {
                 assert_eq!(files.close(at, fd(n)), Ok(()));
@@ -1152,7 +1152,7 @@ fn an_undone_call_closes_no_strangers_file() {
                         come(&meeting);
                         Err(Errno::EFAULT)
                     });
-                    assert_eq!(undone, Err(Errno::EFAULT));
+                    assert_eq!(undone, Err(NoChange::Refused(Errno::EFAULT)));
                     assert!(shared.get(at, fd(2)).is_ok(), "the stranger's file");
                     assert_eq!(shared.dup(at, fd(2), from(0), KEEPS), Ok(fd(0)));
                     drop(shared.close_all(at))
@@ -1193,7 +1193,7 @@ fn a_reserved_number_needs_no_more_memory() {
                         want.extend([(2, 0), (3, 1)]);
                         Ok(())
                     } else {
-                        Err(Errno::ENOMEM)
+                        Err(NoChange::Refused(Errno::ENOMEM))
                     };
                     assert_eq!(
                         (done, names(at, &files, &all)),
@@ -1235,7 +1235,7 @@ fn the_second_number_is_the_lowest_too() {
                         }))
                     },
                 );
-                assert_eq!(done, Ok::<_, Errno>(()));
+                assert_eq!(done, Ok::<_, NoChange>(()));
             })
         },
     )
@@ -1274,7 +1274,7 @@ fn a_child_gets_both_files_or_none() {
                             },
                         )
                     });
-                    assert_eq!(done, Ok::<_, Errno>(()));
+                    assert_eq!(done, Ok::<_, NoChange>(()));
                     assert!(met.get(), "nobody met");
                     drop(shared.close_all(at))
                 } else {
@@ -1344,7 +1344,7 @@ fn no_hold_is_long() {
                     file: null(at),
                     closes: KEEPS,
                 }];
-                let done = files.open_new(at, |at| at, numbers(2), |_, _| Ok::<_, Errno>(new));
+                let done = files.open_new(at, |at| at, numbers(2), |_, _| Ok::<_, NoChange>(new));
                 assert_eq!(done, Ok(()))
             });
             let (child, asked) = Refuse::nothing(|| {
@@ -1374,10 +1374,10 @@ fn no_hold_is_long() {
                         Ok(new),
                         "it's free in the child"
                     );
-                    Err::<[Descriptor<Fake>; 1], _>(Errno::EIO)
+                    Err::<[Descriptor<Fake>; 1], _>(NoChange::Refused(Errno::EIO))
                 },
             );
-            assert_eq!(undone, Err(Errno::EIO));
+            assert_eq!(undone, Err(NoChange::Refused(Errno::EIO)));
             // Also keep 63 closed low slots before exec so `drop_closed_low` is timed on a full table.
             for n in 1..64.min(MANY) {
                 assert_eq!(child.close(at, fd(n)), Ok(()));
@@ -1552,7 +1552,7 @@ fn dup_over_an_open_number_needs_no_memory() {
                     // A free number still needs a map node and returns ENOMEM.
                     assert_eq!(
                         files.dup_over(at, fd(0), fd(5), LIMIT, KEEPS),
-                        Err(Errno::ENOMEM),
+                        Err(NoChange::Refused(Errno::ENOMEM)),
                         "a free number still needs memory"
                     );
                 });
@@ -1683,7 +1683,7 @@ fn a_closed_low_number_keeps_its_place() {
                             from(0),
                             |_, [got]| {
                                 assert_eq!(got, fd(1));
-                                Ok::<_, Errno>([Descriptor {
+                                Ok::<_, NoChange>([Descriptor {
                                     file: all[1].clone(),
                                     closes: KEEPS,
                                 }])
@@ -1703,7 +1703,7 @@ fn a_closed_low_number_keeps_its_place() {
                         // A closed high number does not keep its slot and still needs memory.
                         assert_eq!(
                             files.dup_over(at, fd(0), high, high_limit, KEEPS),
-                            Err(Errno::ENOMEM),
+                            Err(NoChange::Refused(Errno::ENOMEM)),
                             "a closed high number still needs memory"
                         );
                     });
@@ -1898,7 +1898,7 @@ fn failed_copy_releases_its_slot() {
             let oom = with_rooms(at, 0, |at| {
                 Copying::new_with_until(&files, at, me, Until::default())
             });
-            assert!(matches!(oom, Ok(Err(NoMemory))));
+            assert!(matches!(oom, Ok(Err(TakeError::NoMemory))));
             assert_eq!(
                 files.copy_slots.with(at, |slots, _| slots.0),
                 0,

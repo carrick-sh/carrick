@@ -456,9 +456,9 @@ impl Row {
         self.all.fetch_sub(1, Relaxed);
     }
 }
-const _: () = laid_out(size_of::<Row>() == 32 && PROTOCOL == 12);
+const _: () = laid_out(size_of::<Row>() == 32 && PROTOCOL == 13);
 const _: () = laid_out(
-    size_of::<Stumbling>() == 136 + 8 * (LOG + Stumbling::LIST) + 32 * KINDS && PROTOCOL == 12,
+    size_of::<Stumbling>() == 136 + 8 * (LOG + Stumbling::LIST) + 32 * KINDS && PROTOCOL == 13,
 );
 // SAFETY: every field is an atomic, and nothing is between them.
 unsafe impl Atomics for Stumbling {}
@@ -688,6 +688,10 @@ mod build {
     pub const fn stumbling() -> Option<&'static Stumbling> {
         None
     }
+    /// Never in this build.
+    pub const fn memory_may_run_out() -> bool {
+        false
+    }
 }
 #[cfg(carrick_planted)]
 mod build {
@@ -853,6 +857,10 @@ mod build {
     pub fn stumbling() -> Option<&'static Stumbling> {
         // SAFETY: only `stumble_by` writes it, and that has a reference which is good for ever.
         unsafe { HERE.load(Acquire).as_ref() }
+    }
+    /// Whether this machine is there to run out of memory.
+    pub fn memory_may_run_out() -> bool {
+        stumbling().is_some_and(|here| here.what.load(Relaxed) == Stumble::NoMemory.word())
     }
     /// Once, before the first program.
     pub fn stumble_by(here: &'static Stumbling) {

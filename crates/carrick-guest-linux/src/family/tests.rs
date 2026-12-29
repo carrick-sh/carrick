@@ -365,6 +365,7 @@ fn no_memory_for_a_child() {
                             Err(NoChild::NoMemory) => failed += 1,
                             Err(NoChild::NoNumber) => panic!("there are numbers"),
                             Err(NoChild::Signal) => panic!("nobody has sent one"),
+                            Err(NoChild::Killed(_)) => panic!("nobody kills it"),
                         }
                         let numbers = taken(at, first);
                         assert_eq!(numbers, [], "a child that never was has a number");
@@ -2272,8 +2273,8 @@ fn has_threads(at: &mut At<'_, Top>, who: &Member<Fake>, how_many: u32, held_bac
         who.signals.adds_an_entry(at, held_back);
     }
 }
-/// All children of one hold share one budget, and that costs about 500 steps. With a budget for each it would be 6,000, about as long as any
-/// hold may be.
+/// All children of one hold share one budget, and that costs fewer than 900 steps. With a budget for each it would be more than 5,000, about as
+/// long as any hold may be.
 const ONE_BUDGET: u64 = STEPS_IN_ONE_HOLD as u64 / 4;
 /// A parent ends. As many children as one hold takes want a signal then, and each has many threads. All of that has the looks of one
 /// hold together, and all of them have their signal in the end.

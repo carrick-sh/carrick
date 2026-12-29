@@ -148,6 +148,7 @@ impl Question {
 }
 /// Questions that nobody will answer any more. Whoever asked hears of each when this goes, and not before. So whoever has it lets go of its locks
 /// first: a [`Sees`] that takes its time holds up nobody else then.
+#[must_use = "whoever asked hears of these as soon as it goes, so let go of your locks first"]
 #[derive(Default)]
 pub struct Ended(Vec<(CpuId, Question, Missed)>);
 impl Ended {
@@ -268,6 +269,9 @@ pub trait LooksAtCpus: Backend {
                 lookout.gives_up(cpu, Missed::NotRunning, &mut ended)
             }
         }
+        if wrong!(AskingTellsSomebody) {
+            ended.tell()
+        }
         ended
     }
     /// For the backend itself, on this CPU's own thread, whenever the CPU has come out and nobody knows for what. Without a question it does
@@ -324,7 +328,7 @@ mod tests {
         put(1, 2);
         answer(&lookout, 0, || Ok(Seen::Idle));
         answer(&lookout, 0, || unreachable!("it has answered already"));
-        lookout.close();
+        drop(lookout.close());
         let all = heard.0.lock().unwrap();
         let wanted = [
             look(0, 1, None, Err(Missed::Late)),
@@ -346,7 +350,7 @@ mod tests {
         lookout.put(CpuId(1), question(3), &mut Ended::default());
         let refused = || Err(CpuError(std::io::Error::other("no such CPU")));
         answer(&lookout, 1, refused);
-        lookout.close();
+        drop(lookout.close());
         let all = std::mem::take(&mut *heard.0.lock().unwrap());
         let wanted = [
             look(7, 1, None, Err(Missed::NotRunning)),

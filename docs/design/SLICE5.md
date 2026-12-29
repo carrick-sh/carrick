@@ -920,7 +920,7 @@ fn passed(set: &mut Set, now: Ticks) -> u64;
 
 **6. The kernel's lock after the split.** What stays under it is the signals, the family, the queues of the CPUs, the clocks, and `WatchL`. The stress is the first program that uses all of them at once. Measure the share of the time that CPUs wait for it, at the end of 5.3 and at the end of the slice, on KVM and a Mac. `DESIGN.md`'s 10% decides again.
 
-**7. The vDSO.** *My choice:* none, as in slice 4. Count `clock_gettime` in Go's benchmark and in the stress, and use slice 4's rule.
+**7. The vDSO.** *My choice:* none, as in slice 4. Count `clock_gettime` in Go's benchmark and in the stress, and use slice 4's rule. If Linux gets one, its page is one of the core's (`Kinds::clock_pages`, #5402), and it brings its own copy of `clock::a_moment_in_one_container_is_none_in_another`: that test looks only at the toy's page.
 
 **What changes in other documents.** Each goes in with the piece that makes it true, not with this plan:
 

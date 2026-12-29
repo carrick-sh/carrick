@@ -1,7 +1,7 @@
 //! Everything that one launch has started: its first process, and all that came from a fork in it.
 use crate::{AllIdle, Finding, Kill, Process, Thread, ThreadId, process::ProcessId};
-use carrick_mem::{Map, NoMemory, Nr, Pooled, Ref, Sys, Tally, Vacant};
-use carrick_sync::{At, ContainerL, Current, Drain, Ended, Gate, State, Top, Until};
+use carrick_mem::{Map, Nr, Pooled, Ref, Sys, TakeError, Tally, Vacant};
+use carrick_sync::{At, ContainerL, Current, Drain, Ended, Gate, Owed, State, Top, Until};
 use carrick_wire::{End, StartError, check, must, stop, wrong};
 
 /// Tells a container from all others, as long as the machine lives.
@@ -16,6 +16,7 @@ pub struct ContainerNr(Nr);
 pub struct Container<S: Sys> {
     pub(crate) census: Gate<Census<S>, ContainerL, S>,
     nr: ContainerNr,
+    owed: Owed<S>,
     /// How much memory it uses.
     tally: Ref<Tally<S>>,
 }
@@ -30,7 +31,7 @@ pub(crate) struct Places<S: Sys> {
     thread: Vacant<ThreadId, Ref<Thread<S>>, S>,
 }
 impl<S: Sys> Places<S> {
-    pub(crate) fn new(at: &mut At<'_, Top>) -> Result<Self, NoMemory> {
+    pub(crate) fn new(at: &mut At<'_, Top>) -> Result<Self, TakeError> {
         Ok(Places {
             process: Vacant::new(at)?,
             thread: Vacant::new(at)?,
@@ -48,6 +49,7 @@ impl<S: Sys> Container<S> {
                 ended: None,
             }),
             nr: ContainerNr(Nr::new::<S>()),
+            owed: Owed::new(),
             tally,
         }
     }
@@ -58,6 +60,27 @@ impl<S: Sys> Container<S> {
     /// Tells this container from all others, as long as the machine lives.
     pub fn number(&self) -> ContainerNr {
         self.nr
+    }
+    /// The latest moment that any of its programs has heard of, for its page with the time. Whoever tells one that a moment has come notes it here
+    /// first: [`carrick_sync::Timed`].
+    pub fn owed(&self) -> &Owed<S> {
+        #[cfg(carrick_planted)]
+        #[expect(
+            clippy::disallowed_types,
+            reason = "the mistake is one word for all of a kind, and a static can't have that kind"
+        )]
+        if wrong!(OneMomentForAll) {
+            use core::{
+                ptr::null_mut,
+                sync::atomic::{AtomicPtr, Ordering::Relaxed},
+            };
+            static FIRST: AtomicPtr<()> = AtomicPtr::new(null_mut());
+            let own = (&raw const self.owed).cast_mut().cast();
+            let first = FIRST.compare_exchange(null_mut(), own, Relaxed, Relaxed);
+            // SAFETY: the test that wants this keeps its first container until the end.
+            return unsafe { &*first.map_or_else(|first| first, |_| own).cast() };
+        }
+        &self.owed
     }
     /// Its first process, which will run from now on. If somebody has ended the container before that, there
     /// never was one.

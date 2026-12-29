@@ -9,7 +9,7 @@ use carrick_linux_abi::{
     AtItsParentsEnd, ChildNews, Does, Limit, MaskChange, Pid, SaidInfo, SigAction, SigActionFlag,
     SigCode, SigInfo, Signal, SignalSet, Status, ThreadName, Uid, Word,
 };
-use carrick_mem::{Array, Lone, Loose, Map, NoMemory, Ref, Rows, Sys, Vacant};
+use carrick_mem::{Array, Lone, Loose, Map, Ref, Rows, Sys, TakeError, Vacant};
 use carrick_sync::{Alert, Alerts, At, Drain, FamilyL, Law, Level, Locked, SignalsL, Top, Until};
 use carrick_wire::{Count, InARow, check, must};
 use core::mem;
@@ -327,7 +327,7 @@ pub(crate) struct ThreadPlace<S: Sys> {
     senders: Senders<S>,
 }
 impl<S: Sys> ThreadPlace<S> {
-    pub(crate) fn new(at: &mut At<'_, Top>) -> Result<Self, NoMemory> {
+    pub(crate) fn new(at: &mut At<'_, Top>) -> Result<Self, TakeError> {
         Ok(ThreadPlace {
             entry: Vacant::new(at)?,
             senders: Senders::new(at)?,
@@ -535,7 +535,7 @@ impl From<Sender> for TakenInfo {
 /// It's half a KiB, so it has memory of its own, as [`Actions`] has.
 struct Senders<S: Sys>(Array<Option<Sender>, S>);
 impl<S: Sys> Senders<S> {
-    fn new(at: &mut At<'_, Top>) -> Result<Self, NoMemory> {
+    fn new(at: &mut At<'_, Top>) -> Result<Self, TakeError> {
         let mut all = Array::new();
         all.reserve(at, Signal::all().count())?;
         for _ in Signal::all() {
@@ -795,7 +795,7 @@ impl<S: Sys> Law for Signals<S> {
 /// They are 2 KiB, so they aren't in the process itself, which goes over the kernel's stack once.
 struct Actions<S: Sys>(Array<SigAction, S>);
 impl<S: Sys> Actions<S> {
-    fn new(at: &mut At<'_, Top>) -> Result<Self, NoMemory> {
+    fn new(at: &mut At<'_, Top>) -> Result<Self, TakeError> {
         let mut all = Array::new();
         all.reserve(at, Signal::all().count())?;
         for _ in Signal::all() {
@@ -916,7 +916,7 @@ fn takes_back_set(signal: Signal) -> SignalSet {
     }
 }
 impl<S: Sys> Signals<S> {
-    fn empty(at: &mut At<'_, Top>, whose: Whose) -> Result<Self, NoMemory> {
+    fn empty(at: &mut At<'_, Top>, whose: Whose) -> Result<Self, TakeError> {
         Ok(Signals {
             actions: Actions::new(at)?,
             whose,
@@ -936,7 +936,7 @@ impl<S: Sys> Signals<S> {
             the_first_name: ThreadName::new(&[]),
         })
     }
-    fn new(at: &mut At<'_, Top>, whose: Whose) -> Result<Self, NoMemory> {
+    fn new(at: &mut At<'_, Top>, whose: Whose) -> Result<Self, TakeError> {
         let mut signals = Signals::empty(at, whose)?;
         let place = ThreadPlace::new(at)?;
         signals.adds(
@@ -1826,7 +1826,7 @@ impl<S: Sys> OfProcess<S> {
         let done = self.finishes(at, None, walk, &mut Budget::of_one_hold(), between);
         must(done.ok(), "it sends nothing that could stop somebody")
     }
-    pub(crate) fn new(at: &mut At<'_, Top>, whose: Whose) -> Result<Self, NoMemory> {
+    pub(crate) fn new(at: &mut At<'_, Top>, whose: Whose) -> Result<Self, TakeError> {
         let all = Locked::new(Signals::new(at, whose)?);
         Ok(OfProcess { all })
     }
@@ -2192,7 +2192,7 @@ impl<S: Sys> OfProcess<S> {
         &self,
         at: &mut At<'_, Top>,
         caller: Nth,
-    ) -> Result<Option<(Self, SignalSet, ThreadName, SentToMany)>, NoMemory> {
+    ) -> Result<Option<(Self, SignalSet, ThreadName, SentToMany)>, TakeError> {
         let mut copy = Signals::empty(at, Whose::Another)?;
         let since = self.all.with(at, |all, _| {
             let one = all.one(caller);

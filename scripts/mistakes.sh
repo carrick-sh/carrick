@@ -25,9 +25,10 @@ export CARGO_TARGET_DIR="$PWD/target/planted"
 # Nobody looks into these builds with a debugger. Without what it needs, they take three quarters of the time and a quarter
 # of the space (#4994).
 export CARGO_PROFILE_DEV_DEBUG=0
-planted="--cfg carrick_planted"
-# `RUSTFLAGS` replaces what `.cargo/config.toml` says for the arm64 kernel, so that is here too.
-arm="$planted -C target-feature=+lse"
+# `RUSTFLAGS` replaces what `.cargo/config.toml` says for the kernels, so that is here too.
+tables="-C force-unwind-tables=yes"
+arm="--cfg carrick_planted -C target-feature=+lse $tables"
+planted="--cfg carrick_planted $tables"
 # Both, so that a hook with a wrong name doesn't build on any machine. Miri runs no kernel, the
 # soft arm64 CPU only its own, and a list needs none.
 # When invoking prebuilt binaries directly (without `cargo run`), preserve the pinned toolchain from rust-toolchain.toml.
