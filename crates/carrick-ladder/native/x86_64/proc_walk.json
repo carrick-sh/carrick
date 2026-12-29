@@ -1,20 +1,20 @@
 {
   "program": "proc_walk",
   "arch": "x86_64",
-  "program_sha256": "9d04c5c1b59dd34f5dbecd4d9910834f3e611dbcaccbd6021c3978e30f1078c9",
+  "program_sha256": "1a76d17ddf908881a4c670ad72e31459a480c4409d0a941cbf3104201ce9afe8",
   "kernel": "7.0.0-1020-azure",
   "status": {
     "kind": "exited",
     "code": 0
   },
-  "stdout_bytes": 1901,
-  "stdout_sha256": "40d8b3bc5de31e59f3ced7bb830c162c4e96a131349b5eed28914ec444cc6cd5",
-  "stdout": "stat open across sibling execve\n  lseek 0 0\n  read after execve valid 1\n  unread after execve valid 1\nborder: st_dev, getcwd, ..\n  proc dev != root dev 1\n  proc/.. dev == root dev 1\n  proc/self dev == proc dev 1\n  proc/self/stat dev == proc dev 1\n  proc/self/task dev == proc dev 1\n  cwd /proc 1\n  cwd /proc/self 1\n  cwd .. from self 1\n  cwd .. from /proc 1\npread64 at 0 twice and middle before read\n  first pread(0) sees first_nm 1\n  second pread(0) sees first_nm 0\n  second pread(0) sees second_n 1\n  pread(2) before read 16\n  pread(2) matches stat[2..18] 1\nlseek from SEEK_END\n  before read SEEK_END 0 -22\n  before read SEEK_END -1 -22\n  after read SEEK_END 0 -22\n  after read SEEK_END -1 -22\nfstat size, blocks, times\n  stat size 0\n  stat blocks 0\n  stat atime > 0 1\n  stat mtime > 0 1\n  stat ctime > 0 1\n  task size 0\n  task blocks 0\n  task atime > 0 1\n  task mtime > 0 1\n  task ctime > 0 1\nO_WRONLY, mmap, FIONREAD, execve\n  open O_WRONLY 1\n  write -22\n  mmap -19\n  ioctl FIONREAD 0\n  FIONREAD avail 0\n  execve -13\ncwd in /proc/<pid> after process is gone\n  cwd before reap 1\n  getcwd after reap -2\n  open . -3\n  open stat -3\n  open .. -3\n  chdir .. -3\n  stat .. -3\n  stat ../self -3\n  stat nothing -3\n  open nothing -3\n  fstat gone dir 1\n  fchdir gone dir -3\n  openat gone dir stat -3\n  openat gone dir .. -3\ntask when only first thread has ended\n  leader stat is Z 1\n  leader stat num_threads 2\n  sibling stat is S 1\n  sibling stat num_threads 2\n  task count 4\n  task has leader 1\n  task has sibling 1\nsibling thread folder and stat after thread exits\n  cwd /proc/<tid>/task 1\n  cwd .. from /proc/<tid>/task 1\n  read gone /proc/<tid>/stat -3\n  read gone task/<tid>/stat -3\n  openat stat in /proc/<tid> -3\n  openat stat in task/<tid> -2\n  getdents64 gone /proc/<tid> -2\n  getcwd gone /proc/<tid> -2\n  chdir . gone /proc/<tid> -3\n  stat . gone /proc/<tid> -3\n  open . O_PATH gone /proc/<tid> -3\n",
+  "stdout_bytes": 2096,
+  "stdout_sha256": "b0314f9cc35e7e528987965e39607208aadfed0f2e9baf73ac746d56d3118626",
+  "stdout": "stat open across sibling execve\n  lseek 0 0\n  read after execve valid 1\n  unread after execve valid 1\nborder: st_dev, getcwd, ..\n  proc dev != root dev 1\n  proc/.. dev == root dev 1\n  proc/self dev == proc dev 1\n  proc/self/stat dev == proc dev 1\n  proc/self/task dev == proc dev 1\n  cwd /proc 1\n  cwd /proc/self 1\n  cwd .. from self 1\n  cwd .. from /proc 1\npread64 at 0 twice and middle before read\n  first pread(0) sees first_nm 1\n  second pread(0) sees first_nm 0\n  second pread(0) sees second_n 1\n  pread(2) before read 16\n  pread(2) matches stat[2..18] 1\nlseek from SEEK_END\n  before read SEEK_END 0 -22\n  before read SEEK_END -1 -22\n  after read SEEK_END 0 -22\n  after read SEEK_END -1 -22\nfstat size, blocks, times\n  stat size 0\n  stat blocks 0\n  stat atime > 0 1\n  stat mtime > 0 1\n  stat ctime > 0 1\n  task size 0\n  task blocks 0\n  task atime > 0 1\n  task mtime > 0 1\n  task ctime > 0 1\nO_WRONLY, mmap, FIONREAD, execve\n  open O_WRONLY 1\n  write -22\n  mmap -19\n  ioctl FIONREAD 0\n  FIONREAD avail 0\n  execve -13\ncwd in /proc/<pid> after process is gone\n  cwd before reap 1\n  getcwd after reap -2\n  open . -3\n  open stat -3\n  open .. -3\n  chdir .. -3\n  stat .. -3\n  stat ../self -3\n  stat nothing -3\n  open nothing -3\n  fstat gone dir 1\n  fchdir gone dir -3\n  openat gone dir stat -3\n  openat gone dir .. -3\ntask when only first thread has ended\n  leader stat is Z 1\n  leader stat num_threads 2\n  sibling stat is S 1\n  sibling stat num_threads 2\n  task count 4\n  task has leader 1\n  task has sibling 1\nsibling thread folder and stat after thread exits\n  cwd /proc/<tid>/task 1\n  cwd .. from /proc/<tid>/task 1\n  read gone /proc/<tid>/stat -3\n  read gone task/<tid>/stat -3\n  openat stat in /proc/<tid> -3\n  openat stat in task/<tid> -2\n  getdents64 gone /proc/<tid> -2\n  getcwd gone /proc/<tid> -2\n  chdir . gone /proc/<tid> -3\n  stat . gone /proc/<tid> -3\n  open . O_PATH gone /proc/<tid> -3\n  stat .. in task/<tid> (T gone, P lives) 0\n  stat . in task/<tid> (P gone) 0\n  chdir . in task/<tid> (P gone) 0\n  open . O_PATH in task/<tid> (P gone) 0\n  stat nothing in task/<tid> (P gone) -2\n",
   "stderr_bytes": 0,
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "5508aab69ddac05a6458da27f6916dd8078f2f398fb083dfa3cb9ac822f349e2",
+    "by_sha256": "913980451a5e7abc360f285f0ae3bc6efd34e855de7d3dc5a6fbab2122bdebec",
     "noticed": [
       0,
       1,

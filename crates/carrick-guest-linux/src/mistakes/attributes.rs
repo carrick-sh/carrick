@@ -10,5 +10,5 @@ carrick_wire::mistakes! {
     /// different files for one.
     AllImagesAreOneDevice => ["carrick-guest-linux attributes::tests::each_image_is_a_device" says "the second image"];
     /// `access` treats a writable mount such as `/proc` as read-only and returns EROFS for `W_OK`.
-    AccessIgnoresWritable => ["carrick-guest-linux read::tests::proc_syscalls_on_fake_cpu" says "access W_OK on /proc/self/stat"];
+    AccessIgnoresWritable => ["carrick-guest-linux read::tests::proc_syscalls_on_fake_cpu" says "faccessat2 AT_EMPTY_PATH W_OK on /proc"];
 }
