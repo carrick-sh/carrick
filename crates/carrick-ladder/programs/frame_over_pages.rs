@@ -39,17 +39,17 @@ fn is_there(page: u64) -> i64 {
     (there & 1).into()
 }
 fn say_both(edge: u64) {
-    say(b"    the page below the edge ", is_there(edge - PAGE as u64));
+    let below = edge - PAGE as u64;
+    say(b"    the page below the edge ", is_there(below));
     say(b"    the page above it ", is_there(edge))
 }
 extern "C" fn mends(signal: i32, info: &Info, _: *mut u64) {
     let edge = EDGE.load(SeqCst);
     say(b"  the handler of signal ", signal.into());
     let at = info as *const Info as u64;
-    say(
-        b"    its frame begins below the edge ",
-        (edge - BELOW..edge).contains(&at).into(),
-    );
+    // Its first bytes are a little before that.
+    let is_below = (edge - BELOW..edge).contains(&at);
+    say(b"    its frame begins below the edge ", is_below.into());
     say_both(edge);
     must(call(MPROTECT, [TOUCHED.load(SeqCst), PAGE as u64, BOTH]));
 }
