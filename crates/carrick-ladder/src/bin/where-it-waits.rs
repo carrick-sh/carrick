@@ -4,11 +4,11 @@
 //! cargo run --locked --release -p carrick-ladder --bin where-it-waits -- pairs-4
 //! cargo run --locked --release -p carrick-ladder --bin where-it-waits -- pairs-4 --script=crates/carrick-d/scripts/thread-waits.d
 //! cargo run --locked --release -p carrick-ladder --bin where-it-waits -- pairs-4 --kernel=FILE --cpus=8 --runs=5 --a-second=99 --callers=4 --limit=60
-//! cargo run --locked --release -p carrick-ladder --bin where-it-waits -- --program=FILE ITS ARGUMENTS
+//! cargo run --locked --release -p carrick-ladder --bin where-it-waits -- --program=FILE -- ITS ARGUMENTS
 //! ```
 //!
-//! It takes one of the programs that `against-docker` times, by its name. With `--program=FILE` it takes any other one that needs no library, and then
-//! the words are its arguments. A program that still runs after `--limit` seconds is ended, and the answer is about the time until then.
+//! It takes one of the programs that `against-docker` times, by its name. With `--program=FILE` it takes any other one that needs no library. What
+//! stands behind `--` are that one's arguments. A program that still runs after `--limit` seconds is ended, and the answer is about the time until then.
 //!
 //! It builds this tree's kernel with its names, or takes the one in a file that `kernel-with-names` has made. A question of your own is a small script
 //! in D (`carrick-d`), and then each run shows the script's answer instead. It goes to the threads too if the script wants to know of them.
@@ -26,7 +26,7 @@ use carrick_bare::build_kernel_with_names;
 use carrick_d::{KernelNames, Known, Limits, Script, Seen, ThreadRounds, parse, run};
 use carrick_inspect::{KernelImage, Named, Names, StackEnd};
 use carrick_ladder::{
-    look_cost::{Beat, Rate},
+    look_cost::{Beat, Heard, Next, Rate, Turns, reads_all},
     native::RecordStatus,
     programs::{MEASURED, TIMED, Timed},
     run::{launch_file, launch_timed, status},
@@ -37,15 +37,18 @@ use carrick_look::{
 };
 use carrick_machine::Sees;
 use carrick_sync::has_locks_apart;
-use carrick_wire::Count;
+use carrick_wire::{Count, MAX_CPUS};
 use std::{
     cmp::Reverse,
     collections::BTreeMap,
     env,
     error::Error,
-    fs, io,
+    fmt::Write,
+    fs,
+    io::{self, PipeReader},
     num::{NonZeroU32, NonZeroUsize},
     path::Path,
+    str::FromStr,
     sync::{
         Arc,
         mpsc::{Receiver, RecvTimeoutError, channel},
@@ -84,6 +87,8 @@ impl Runs {
         }
     }
 }
+/// So many bytes at the end of each output are shown if the program fails.
+const LAST_WORDS: usize = 1 << 12;
 struct Asked {
     kernel: Vec<u8>,
     program: Runs,
@@ -96,59 +101,84 @@ struct Asked {
     callers: usize,
     script: Option<Script>,
 }
+/// What stands behind an option, or what's wrong with it, with the option's name.
+fn value<T: FromStr>(option: &str, value: &str, wants: &str) -> Result<T, String> {
+    let wrong = |_| format!("{option}={value}: it wants {wants}");
+    value.parse().map_err(wrong)
+}
 impl Asked {
+    /// All that can't be is refused here, before anybody reads or builds a kernel, and before a program runs.
     fn new() -> Fails<Asked> {
         let (mut cpus, mut runs, mut callers) = (8, None, None);
         let (mut kernel, mut script, mut program) = (None, None, None);
-        let mut limit = 60;
+        let mut limit = NonZeroU32::new(60).ok_or("60 is some")?;
         let mut a_second = NonZeroU32::new(99);
-        let mut words = Vec::new();
-        for word in env::args().skip(1) {
-            match word.split_once('=') {
-                Some(("--cpus", number)) => cpus = number.parse()?,
-                Some(("--runs", number)) => runs = Some(number.parse()?),
-                Some(("--a-second", number)) => a_second = NonZeroU32::new(number.parse()?),
-                Some(("--callers", number)) => callers = Some(number.parse()?),
-                Some(("--limit", seconds)) => limit = seconds.parse()?,
-                Some(("--program", file)) => program = Some(file.to_owned()),
-                Some(("--kernel", file)) => kernel = Some(fs::read(file)?),
-                Some(("--script", file)) => script = Some(parse(&fs::read_to_string(file)?)?),
+        let (mut words, mut its_args) = (Vec::new(), Vec::new());
+        let mut all = env::args().skip(1);
+        while let Some(word) = all.next() {
+            if word == "--" {
+                its_args.extend(all.by_ref());
+                break;
+            }
+            let (option, is) = word.split_once('=').unwrap_or((&word, ""));
+            match option {
+                "--cpus" => {
+                    let wants = format!("a number from 1 to {MAX_CPUS}");
+                    cpus = value(option, is, &wants)?;
+                    if cpus == 0 || cpus as usize > MAX_CPUS {
+                        return Err(format!("{word}: it wants {wants}").into());
+                    }
+                }
+                "--runs" => runs = Some(value(option, is, "a number from 1 on")?),
+                "--a-second" => {
+                    let wants = format!("a number up to {}, or 0 if nobody asks", Rate::MOST.0);
+                    let rate = value(option, is, &wants)?;
+                    if Rate(rate) > Rate::MOST {
+                        return Err(format!("{word}: it wants {wants}").into());
+                    }
+                    a_second = NonZeroU32::new(rate)
+                }
+                "--callers" => {
+                    callers = Some(value::<NonZeroUsize>(option, is, "a number from 1 on")?)
+                }
+                "--limit" => limit = value(option, is, "whole seconds, from 1 on")?,
+                "--program" => program = Some(is.to_owned()),
+                "--kernel" => kernel = Some(is.to_owned()),
+                "--script" => {
+                    let text = fs::read_to_string(is).map_err(|why| format!("{word}: {why}"))?;
+                    script = Some(parse(&text)?)
+                }
+                _ if word.starts_with("--") => {
+                    return Err(format!(
+                        "{word} is no option of this command. A program's own arguments stand behind --"
+                    )
+                    .into());
+                }
                 _ => words.push(word),
             }
         }
-        // All that can't be is refused here, before anybody builds a kernel or waits for a program.
-        if runs == Some(0) {
-            return Err("with --runs=0 nothing would run".into());
+        if a_second.is_none() && script.is_some() {
+            return Err("a script has nothing to say if nobody asks the CPUs".into());
         }
-        if limit == 0 {
-            return Err("with --limit=0 no program would run".into());
+        if callers.is_some() && (script.is_some() || a_second.is_none()) {
+            return Err(
+                "--callers is only for who waits for a lock: without a script, and if somebody asks the CPUs".into(),
+            );
         }
-        if a_second.is_some_and(|rate| Rate(rate.get()) > Rate::MOST) {
-            return Err(format!("--a-second: at most {}", Rate::MOST.0).into());
-        }
-        if let Some(script) = &script {
-            let Some(a_second) = a_second else {
-                return Err("a script has nothing to say if nobody asks the CPUs".into());
-            };
-            script.fits(RoundsASecond(a_second))?;
-            if callers.is_some() {
-                return Err(
-                    "--callers is for the answer without a script. A script says `caller` itself"
-                        .into(),
-                );
-            }
+        if let (Some(script), Some(a_second)) = (&script, a_second) {
+            script.fits(RoundsASecond(a_second))?
         }
         let program = match (program, &words[..]) {
-            (Some(file), args) => Runs::File {
+            (Some(file), []) => Runs::File {
                 name: Path::new(&file)
                     .file_name()
                     .and_then(|name| name.to_str())
                     .ok_or("--program wants a file with a name")?
                     .to_owned(),
                 bytes: fs::read(&file).map_err(|why| format!("{file}: {why}"))?,
-                args: args.to_vec(),
+                args: its_args,
             },
-            (None, [name]) => {
+            (None, [name]) if its_args.is_empty() => {
                 let mut all = TIMED.iter().chain(MEASURED);
                 let timed = all.find(|timed| timed.name == name);
                 Runs::Timed(*timed.ok_or_else(|| {
@@ -157,20 +187,23 @@ impl Asked {
                     )
                 })?)
             }
-            (None, _) => {
-                return Err("this takes a program, and behind it what its first page says".into());
+            _ => {
+                return Err("this takes one program: a name, or --program=FILE with its arguments behind --".into());
             }
         };
+        let kernel = kernel
+            .map(|file| fs::read(&file).map_err(|why| format!("--kernel={file}: {why}")))
+            .transpose()?;
         let ours = "carrick-kernel-linux";
         Ok(Asked {
             kernel: kernel.unwrap_or_else(|| build_kernel_with_names("release", ours, ours)),
             program,
-            limit: Duration::from_secs(limit),
+            limit: Duration::from_secs(limit.get().into()),
             cpus,
             // A script answers for each run by itself.
-            runs: runs.unwrap_or(if script.is_some() { 1 } else { 5 }),
+            runs: runs.map_or(if script.is_some() { 1 } else { 5 }, NonZeroU32::get),
             a_second,
-            callers: callers.unwrap_or(4),
+            callers: callers.map_or(4, NonZeroUsize::get),
             script,
         })
     }
@@ -295,37 +328,56 @@ fn once(asked: &Asked, image: &KernelImage<'_>, names: &Names) -> Fails<Sums> {
         .ok_or("it has started, and has no inside")?;
     let looker = Looker::new(image, inside.ram().clone(), *inside.record())?;
     let looker = Arc::new(looker);
-    // Nobody looks at what it writes, but for its last words if it fails. However much that is, it never waits for a reader.
-    let words = Stdio::Captured { most: 1 << 12 };
     let launch = LaunchSpec {
-        stdout: words,
-        stderr: words,
+        stdout: Stdio::Piped,
+        stderr: Stdio::Piped,
         ..asked.program.launch()?
     };
-    let (over, is_over) = channel::<()>();
+    // One word when the program begins, and nothing more until this end has gone.
+    let (tells, hears) = channel::<()>();
     let asks = asked.a_second.map(|a_second| {
         let to = looker.clone();
         let threads = asked.script.as_ref().is_some_and(Script::asks_for_threads);
-        thread::spawn(move || asks(&inside, to, a_second, threads, &is_over))
+        thread::spawn(move || asks(&inside, to, a_second, threads, &hears))
     });
     let start = Instant::now();
-    let running = machine.run(launch)?;
+    let mut running = machine.run(launch)?;
+    // Whoever measures doesn't change the program. So all that it writes is read, and nobody closes its pipes before its end.
+    let reads = |pipe: Option<PipeReader>| {
+        pipe.map(|pipe| thread::spawn(move || reads_all(pipe, LAST_WORDS)))
+    };
+    let writes = [reads(running.take_stdout()), reads(running.take_stderr())];
+    running.loaded()?;
+    // Nobody hears it if nobody asks.
+    let _ = tells.send(());
     let was_ended = ended_after(&running, asked.limit)?;
     let took = start.elapsed();
-    drop(over);
-    let output = running.wait_with_output()?;
+    drop(tells);
+    let end = running.wait()?;
+    let mut wrote = Vec::new();
+    for reads in writes.into_iter().flatten() {
+        wrote.push(reads.join().map_err(|_| "whoever reads has panicked")??)
+    }
     let asks = asks.map(thread::JoinHandle::join).transpose();
     let asked_them = asks.map_err(|_| "whoever asks has panicked")?.transpose()?;
     // Only then has every CPU answered that was in the middle of it.
     let counts = machine.shutdown_counted(Duration::ZERO)?;
     let name = asked.program.name();
-    let end = status(output.end);
+    let end = status(end);
     // It may have ended by itself in the last moment.
     let was_ended = was_ended && !matches!(end, RecordStatus::Exited(_));
     if !was_ended && end != RecordStatus::Exited(0) {
-        let said = [output.stdout.bytes, output.stderr.bytes].concat();
-        let said = String::from_utf8_lossy(&said).escape_debug().to_string();
-        return Err(format!("{name} ended with {end:?} and said \"{said}\"").into());
+        let mut why = format!("{name} ended with {end:?}");
+        for (wrote, to) in wrote.iter().zip(["output", "error output"]) {
+            let last = String::from_utf8_lossy(&wrote.last);
+            let left_out = wrote.left_out();
+            write!(
+                why,
+                "\nits {to}, without the first {left_out} bytes: \"{}\"",
+                last.escape_debug()
+            )?
+        }
+        return Err(why.into());
     }
     println!("{name} took {:.3} s", took.as_secs_f64());
     if was_ended {
@@ -334,9 +386,11 @@ fn once(asked: &Asked, image: &KernelImage<'_>, names: &Names) -> Fails<Sums> {
             asked.limit.as_secs()
         )
     }
+    let bytes: u64 = wrote.iter().map(|wrote| wrote.bytes).sum();
+    println!("  it wrote {bytes} bytes, and all of them were read");
     let count = |what: Count| counts.kernel[what as usize];
     println!(
-        "  the kernel's own counts: a thread slept or ended {} times, gave way {}, had used up its time {}. A CPU was woken or interrupted for a thread {} times",
+        "  the kernel's own counts, with the machine's start and end: a thread slept or ended {} times, gave way {}, had used up its time {}. A CPU was woken or interrupted for a thread {} times",
         count(Count::Slept),
         count(Count::GaveWay),
         count(Count::SliceEnd),
@@ -347,12 +401,15 @@ fn once(asked: &Asked, image: &KernelImage<'_>, names: &Names) -> Fails<Sums> {
     if let Some(asked) = asked_them {
         looks.watch = Some(asked.watch);
         threads = asked.threads;
-        if asked.only_after_the_end {
+        if asked.after_its_end {
             println!(
                 "  it was over before the first round. All that follows is one round after its end, and says nothing about it"
             )
         } else if let Some(reached) = looks.reached() {
-            println!("  {reached:.1} rounds a second of {}", asked.wanted.0)
+            println!("  {reached:.1} rounds a second of {}", asked.wanted.0);
+            if asked.rounds == 1 {
+                println!("  that is one round in all, and the program may just have ended then")
+            }
         }
     }
     if let Some(script) = &asked.script {
@@ -420,52 +477,67 @@ struct Rounds {
     watch: Watch,
     wanted: RoundsASecond,
     threads: ThreadRounds,
-    /// The program was so short that no round was due while it ran.
-    only_after_the_end: bool,
+    /// Bare: a count of rounds.
+    rounds: usize,
+    /// The program was so short that no round was due while it ran. So the only one came later.
+    after_its_end: bool,
 }
-/// Asks every CPU so many times a second, until `is_over`, and goes to the other `threads` right before if somebody wants to know of them.
+/// Asks every CPU so many times a second, from the program's beginning until its end, and goes to the other `threads` right before if somebody wants to know of them.
 fn asks(
     inside: &Inside,
     looker: Arc<Looker>,
     a_second: NonZeroU32,
     threads: bool,
-    is_over: &Receiver<()>,
+    hears: &Receiver<()>,
 ) -> Result<Rounds, String> {
     let now = || {
         let gone = || "the machine is gone".to_owned();
         inside.now().ok_or_else(gone)
     };
     let to: Arc<dyn Sees> = looker.clone();
+    let mut turns = Turns::default();
+    let (mut rounds, mut after_its_end) = (0usize, false);
+    let begins = match hears.recv() {
+        Ok(()) => Heard::ItBegins,
+        Err(_) => Heard::ItIsOver,
+    };
+    let mut next = turns.hears(begins);
     let beat = Beat::new(Rate(a_second.get()), Instant::now());
     let mut beat = beat.ok_or_else(|| format!("at most {} a second", Rate::MOST.0))?;
     let began = now()?;
-    let mut rounds = 0usize;
-    let (mut asked, mut only_after_the_end) = (false, false);
     loop {
+        match next {
+            Next::Waits => {}
+            Next::Stops => break,
+            Next::AsksOnce | Next::AsksAfterItsEnd => {
+                after_its_end = next == Next::AsksAfterItsEnd;
+                if threads {
+                    looker.at_threads(now()?)
+                }
+                inside.ask_cpus(&to).map_err(|why| why.to_string())?;
+                rounds = rounds.saturating_add(1);
+            }
+        }
         let (wait, missed) = beat.wait(Instant::now());
         if missed > 0 {
             looker.leaves_out(now()?, missed)
         }
-        // However short the program is, there is one round. The machine is still there after it.
-        let over = is_over.recv_timeout(wait) != Err(RecvTimeoutError::Timeout);
-        if over && asked {
-            break;
-        }
-        asked = true;
-        only_after_the_end = over;
-        if threads {
-            looker.at_threads(now()?);
-            rounds = rounds.saturating_add(1)
-        }
-        inside.ask_cpus(&to).map_err(|why| why.to_string())?;
+        next = turns.hears(match hears.recv_timeout(wait) {
+            Ok(()) => Heard::ItBegins,
+            Err(RecvTimeoutError::Timeout) => Heard::TimeIsUp,
+            Err(RecvTimeoutError::Disconnected) => Heard::ItIsOver,
+        })
     }
     let ended = now()?;
     inside.ask_no_more();
     let wanted = RoundsASecond(a_second);
-    let threads = NonZeroUsize::new(rounds).map_or(ThreadRounds::None, |rounds| {
-        let wanted = Known::Is(wanted);
-        ThreadRounds::Some { wanted, rounds }
-    });
+    let threads =
+        NonZeroUsize::new(rounds)
+            .filter(|_| threads)
+            .map_or(ThreadRounds::None, |rounds| {
+                let wanted = Known::Is(wanted);
+                ThreadRounds::Some { wanted, rounds }
+            });
     let watch = Watch {
         wanted,
         began,
@@ -475,6 +547,7 @@ fn asks(
         watch,
         wanted,
         threads,
-        only_after_the_end,
+        rounds,
+        after_its_end,
     })
 }

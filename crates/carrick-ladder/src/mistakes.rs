@@ -25,6 +25,10 @@ carrick_wire::mistakes! {
         "carrick-ladder clocks::a_cut_in_a_fork_with_three_pages" says "with 1 cuts at",
         "carrick-ladder clocks::a_cut_in_a_start" says "with 1 cuts at",
         "carrick-ladder clocks::a_cut_in_a_pipe" says "with 1 cuts at"];
+    /// A program was over before anybody asked. The one round after its end passes for one of the program's.
+    ARoundAfterItsEndIsLikeAnyOther => ["carrick-ladder look_cost::tests::a_round_after_the_end_is_no_round_of_the_program" says "AsksAfterItsEnd"];
+    /// Whoever reads a program's output stops once there is enough of it. Then the program writes into a pipe that nobody has.
+    WhoeverReadsHasEnough => ["carrick-ladder look_cost::tests::all_is_read_and_the_end_is_kept" says "all of it is read"];
     /// A layer that takes a name away has none of the marks for it.
     AMarkIsForgotten => ["carrick-ladder yardstick::tests::the_layers_make_the_same_image"
         says "nobody has taken these away"];

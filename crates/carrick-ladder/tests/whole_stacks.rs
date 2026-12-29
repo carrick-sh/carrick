@@ -211,7 +211,10 @@ mod at_the_cpus {
     use carrick_sync::{FamilyL, Level, is_apart};
     use std::num::{NonZeroU32, NonZeroUsize};
     #[cfg(target_os = "linux")]
-    use std::{path::Path, process::Command};
+    use {
+        carrick_ladder::{native::record_of, programs::Case},
+        std::{path::Path, process::Command},
+    };
 
     fn jams() -> LaunchSpec {
         let host = TargetArch::host().expect("one of our two CPUs");
@@ -391,18 +394,14 @@ mod at_the_cpus {
         let kernel = build_kernel_with_names("release", ours, ours);
         std::fs::write(&file, kernel).expect("the kernel's file");
         let scripts = Path::new(env!("CARGO_MANIFEST_DIR")).join("../carrick-d/scripts");
-        let run = |words: &[&str]| {
+        let asks = |words: &[&str]| {
             let mut asks = Command::new(env!("CARGO_BIN_EXE_where-it-waits"));
-            asks.args(words)
-                .arg("--cpus=2")
-                .arg(format!("--kernel={}", file.display()));
+            asks.arg("--cpus=2")
+                .arg(format!("--kernel={}", file.display()))
+                .args(words);
             let said = asks.output().expect("it runs");
             let text = [said.stdout, said.stderr].map(|text| String::from_utf8(text).unwrap());
-            (said.status.success(), text)
-        };
-        let asks = |words: &[&str]| {
-            let (well, text) = run(words);
-            assert!(well, "{words:?}: {text:?}");
+            assert!(said.status.success(), "{words:?}: {text:?}");
             text[0].clone()
         };
         let number = |text: &str, before: &str| {
@@ -441,9 +440,10 @@ mod at_the_cpus {
         let file = |name| format!("--program={}", programs.join(name).display());
         let long = asks(&[
             &file("bytes_alone.x86_64"),
-            "90000000000 1",
             "--limit=1",
             "--runs=1",
+            "--",
+            "90000000000 1",
         ]);
         for wanted in [
             "bytes_alone.x86_64 took ",
@@ -452,27 +452,66 @@ mod at_the_cpus {
         ] {
             assert!(long.contains(wanted), "{wanted:?}: {long}");
         }
-        // This one ends at once, and the first round is due after a second.
-        let short = asks(&[&file("null.x86_64"), "--a-second=1", "--runs=1"]);
-        assert!(
-            short.contains("it was over before the first round"),
-            "{short}"
-        );
-        assert!(!short.contains("rounds a second of"), "{short}");
+        // It writes far more than the command keeps. All of it is read, and it ends as it does on real Linux.
+        let linux = record_of(&Case::plain("signals"), TargetArch::X86_64).expect("its record");
+        let wrote = linux.stdout_bytes + linux.stderr_bytes;
+        assert!(wrote > 40_000, "ten times what is kept: {wrote}");
+        let much = asks(&[&file("signals.x86_64"), "--runs=1"]);
+        let read = format!("it wrote {wrote} bytes, and all of them were read");
+        assert!(much.contains(&read), "{read:?}: {much}");
+    }
 
-        // What can't be is said before anything runs.
-        let waits = by("thread-waits.d");
+    /// What can't be is refused with the option's name, before anybody reads the kernel's file: there is none.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn the_command_refuses_what_cant_be() {
+        let scripts = Path::new(env!("CARGO_MANIFEST_DIR")).join("../carrick-d/scripts");
+        let by = format!("--script={}", scripts.join("thread-waits.d").display());
         for (words, wanted) in [
-            (&["pairs-1", "--runs=0"][..], "nothing would run"),
-            (&["pairs-1", "--limit=0"], "no program would run"),
-            (&["pairs-1", "--a-second=20000"], "at most 10000"),
-            (&["pairs-1", &waits, "--callers=2"], "without a script"),
-            (&["pairs-1", &waits, "--a-second=0"], "nobody asks the CPUs"),
-            (&["no-such"], "--program=FILE takes any other one"),
+            (
+                &["--cpus=0"][..],
+                "--cpus=0: it wants a number from 1 to 64",
+            ),
+            (&["--cpus=65"], "--cpus=65: it wants a number from 1 to 64"),
+            (&["--cpus=x"], "--cpus=x: it wants"),
+            (&["--cpus"], "--cpus=: it wants"),
+            (&["--runs=0"], "--runs=0: it wants a number from 1 on"),
+            (&["--runs=-1"], "--runs=-1: it wants"),
+            (&["--callers=0"], "--callers=0: it wants a number from 1 on"),
+            (&["--limit=0"], "--limit=0: it wants whole seconds"),
+            (&["--limit=abc"], "--limit=abc: it wants whole seconds"),
+            (&["--limit=1.5"], "--limit=1.5: it wants whole seconds"),
+            (&["--limt=5"], "--limt=5 is no option"),
+            (
+                &["--a-second=20000"],
+                "--a-second=20000: it wants a number up to 10000",
+            ),
+            (&["--a-second=x"], "--a-second=x: it wants"),
+            (&["--callers=2", "--a-second=0"], "--callers is only for"),
+            (&["--callers=2", &by], "--callers is only for"),
+            (&["--a-second=0", &by], "nobody asks the CPUs"),
+            (&["--a-second=499", &by], "the script wants 99 a second"),
+            (&["--script=no-such"], "--script=no-such: "),
+            (&["--program=no-such"], "takes one program"),
+            (&["pairs-4"], "takes one program"),
+            (&["--", "5"], "takes one program"),
+            // Nothing is wrong with these, so only now somebody looks for the kernel.
+            (&[], "--kernel=no-such-kernel: "),
+            (
+                &["--cpus=64", "--callers=1", "--limit=1"],
+                "--kernel=no-such-kernel: ",
+            ),
         ] {
-            let (well, [out, err]) = run(words);
-            assert!(!well && err.contains(wanted), "{words:?}: {err}");
-            assert_eq!(out, "", "{words:?}: nothing has begun");
+            let mut asks = Command::new(env!("CARGO_BIN_EXE_where-it-waits"));
+            asks.args(["pairs-1", "--kernel=no-such-kernel"])
+                .args(words);
+            let said = asks.output().expect("it runs");
+            let err = String::from_utf8(said.stderr).expect("text");
+            assert!(
+                !said.status.success() && err.contains(wanted),
+                "{words:?}: {err}"
+            );
+            assert_eq!(said.stdout, b"", "{words:?}: nothing has begun");
         }
     }
 }
