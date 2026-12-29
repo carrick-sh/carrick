@@ -1,10 +1,13 @@
-//! A second personality, with few calls: write a line to one of two outputs, or 16 times over, or only if there is room, look at an output, copy
+//! A small personality, with few calls: write a line to one of two outputs, or 16 times over, or only if there is room, look at an output, copy
 //! from the input to the output, or only if something is there, exit,
 //! start a program and wait for it or not, kill it, go on twice, pass a token in two ways, count what the whole kernel
-//! has in use, read a file of its image, go down its kernel stack, and break up all free memory. It shows that nothing in the core belongs to Linux.
-#[cfg(not(target_os = "none"))]
-use crate::fake_cpu::FakeRegs;
-use crate::hoard::{Free, Hoard};
+//! has in use, read a file of its image, go down its kernel stack, and break up all free memory. It shows that nothing in the core belongs to Linux: it needs no crate of Linux's, and neither does a kernel file that has only this one.
+#![no_std]
+
+pub mod hoard;
+#[cfg(carrick_planted)]
+pub mod mistakes;
+
 use carrick_arch::{Arch, PAGE, Pages, Rights, UserRegs, UserVa, VaRange};
 use carrick_files::{FileEnd, Kind, Name, Node, ReadEnd};
 use carrick_kernel::*;
@@ -26,6 +29,7 @@ use core::{
     sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed},
     time::Duration,
 };
+use hoard::{Free, Hoard};
 
 pub const TOY: PersonalityName = PersonalityName::of(b"toy");
 /// The same calls, and its programs have a page with the time at [`CLOCK`].
@@ -149,16 +153,6 @@ impl ToyRegs for carrick_cpu_arm64::Regs {
         self.general[0] = value
     }
 }
-#[cfg(not(target_os = "none"))]
-impl ToyRegs for FakeRegs {
-    fn call(&self) -> [u64; 3] {
-        self.call
-    }
-    fn answer(&mut self, value: u64) {
-        self.call[0] = value
-    }
-}
-
 /// The toy's error codes. They count down from the top, so a program can tell them from a length.
 #[repr(u64)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -267,6 +261,7 @@ fn nanoseconds(time: Duration) -> u64 {
 }
 
 pub struct Toy<S: Sys> {
+    /// Of the kind that a program of this one starts: the same.
     name: PersonalityName,
     clocks: Option<ClockPages<S, Clock>>,
     threads: Pool<ToyThread<S>>,
@@ -300,14 +295,6 @@ impl<S: Sys> Toy<S> {
             coming: AtomicU32::new(0),
             refuses: AtomicBool::new(false),
             jam: AtomicU32::new(0),
-        }
-    }
-    /// [`TOY_WITH_A_CLOCK`].
-    pub fn with_a_clock(kinds: &Kinds<S>) -> Self {
-        Toy {
-            name: TOY_WITH_A_CLOCK,
-            clocks: Some(kinds.clock_pages()),
-            ..Toy::new(|| ())
         }
     }
     fn roles(
@@ -397,13 +384,21 @@ impl State for Never {
     }
     fn take(&mut self, _: &(), (): &()) {}
 }
+impl<S: Sys> Named for Toy<S> {
+    const NAME: PersonalityName = TOY;
+}
+impl<S: Sys> Linked<S> for Toy<S>
+where
+    <S::A as Arch>::Regs: ToyRegs,
+{
+    fn make(_: &Kinds<S>, _: &mut At<'_, Top>) -> Result<Self, TakeError> {
+        Ok(Toy::new(|| ()))
+    }
+}
 impl<S: Sys> Personality<S> for Toy<S>
 where
     <S::A as Arch>::Regs: ToyRegs,
 {
-    fn name(&self) -> PersonalityName {
-        self.name
-    }
     fn admit(
         &'static self,
         at: &mut At<'_, Top>,
@@ -418,6 +413,43 @@ where
     /// Nothing of its own waits.
     fn audit(&self, _: &mut AllIdle<'_, S>) -> Result<(), Finding> {
         Ok(())
+    }
+}
+/// [`TOY_WITH_A_CLOCK`]: a toy whose programs have a page with the time. Each name in a kernel file has a type of its own.
+pub struct ToyWithAClock<S: Sys>(Toy<S>);
+impl<S: Sys> ToyWithAClock<S> {
+    pub fn new(kinds: &Kinds<S>) -> Self {
+        ToyWithAClock(Toy {
+            name: Self::NAME,
+            clocks: Some(kinds.clock_pages()),
+            ..Toy::new(|| ())
+        })
+    }
+}
+impl<S: Sys> Named for ToyWithAClock<S> {
+    const NAME: PersonalityName = TOY_WITH_A_CLOCK;
+}
+impl<S: Sys> Linked<S> for ToyWithAClock<S>
+where
+    <S::A as Arch>::Regs: ToyRegs,
+{
+    fn make(kinds: &Kinds<S>, _: &mut At<'_, Top>) -> Result<Self, TakeError> {
+        Ok(ToyWithAClock::new(kinds))
+    }
+}
+impl<S: Sys> Personality<S> for ToyWithAClock<S>
+where
+    <S::A as Arch>::Regs: ToyRegs,
+{
+    fn admit(
+        &'static self,
+        at: &mut At<'_, Top>,
+        what: &Launch<S>,
+    ) -> Result<Roles<S>, StartError> {
+        self.0.admit(at, what)
+    }
+    fn audit(&self, idle: &mut AllIdle<'_, S>) -> Result<(), Finding> {
+        self.0.audit(idle)
     }
 }
 /// New pages, for a personality that keeps nothing with them.

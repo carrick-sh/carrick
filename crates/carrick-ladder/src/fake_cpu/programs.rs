@@ -105,6 +105,15 @@ impl UserRegs for FakeRegs {
     }
 }
 
+impl carrick_toy::ToyRegs for FakeRegs {
+    fn call(&self) -> [u64; 3] {
+        self.call
+    }
+    fn answer(&mut self, value: u64) {
+        self.call[0] = value
+    }
+}
+
 /// The one register that a trap leaves as it is, as a real CPU leaves its vector registers and thread pointers.
 /// It belongs to the CPU, so whoever runs there next finds it, whatever thread or program that is.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

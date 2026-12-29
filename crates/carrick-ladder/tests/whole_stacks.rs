@@ -85,7 +85,7 @@ fn a_sleeping_thread_has_exactly_its_calls() {
             let mut looks = all.looker.taken().seen.into_iter();
             found = looks.find(|look| {
                 let functions = functions(&all.names, look);
-                let loads = |named: &Named| named.is_in("carrick-ladder/src/toy.rs");
+                let loads = |named: &Named| named.is_in("carrick-toy/src/lib.rs");
                 look.state == State::Sleeps && functions.iter().any(loads)
             });
             found.is_some()

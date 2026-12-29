@@ -55,6 +55,7 @@ pub const LANES: &[Lane] = &[
             "carrick_machine",
             "carrick_mem",
             "carrick_sync",
+            "carrick_toy",
             "carrick_wire",
             "loom",
         ],
