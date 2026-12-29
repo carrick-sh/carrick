@@ -231,10 +231,12 @@ impl Functions {
             let of = entry
                 .attr_value(DW_AT_abstract_origin)
                 .or_else(|| entry.attr_value(DW_AT_specification))?;
-            at = match of {
-                AttributeValue::UnitRef(of) => of.to_debug_info_offset(&unit.header)?,
-                AttributeValue::DebugInfoRef(of) => of,
-                _ => return None,
+            at = if let AttributeValue::UnitRef(of) = of {
+                of.to_debug_info_offset(&unit.header)?
+            } else if let AttributeValue::DebugInfoRef(of) = of {
+                of
+            } else {
+                return None;
             }
         }
         None
