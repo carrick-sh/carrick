@@ -2031,6 +2031,7 @@ pub enum StillHas {
     Nobody,
 }
 impl StillHas {
+    /// Bare: how many programs have it.
     fn of(programs: u64) -> StillHas {
         match programs {
             0 => StillHas::Nobody,
