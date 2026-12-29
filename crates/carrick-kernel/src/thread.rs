@@ -2,13 +2,14 @@
 use crate::{
     ContainerNr, CpuSet, First, Kernel, Kill, Launch, LeftAt, Moved, Process, Seat, ThisCpu,
     ThreadRole, Trouble, WallWaiters, drain_here,
+    picker::picks,
     process::{Borrowed, Goes, Lent, Sole},
     trace::{count, trace},
     worked::{Share, Usage},
 };
 use carrick_arch::{Access, Arch, CpuId, PAGE, Rights, Ticks, Trap, UserOp, UserRegs, UserVa};
 use carrick_mem::{
-    AccessError, Bytes, NotTaken, Note, Pool, Pooled, Ref, Refusal, Space, SpaceNr, Staying, Sys,
+    AccessError, Bytes, NotTaken, Pool, Pooled, Ref, Refusal, Space, SpaceNr, Staying, Sys,
     TakeError, TouchError, Transfer, Unfilled, UserRange, Whose,
 };
 use carrick_sync::{
@@ -67,15 +68,11 @@ pub struct Thread<S: Sys> {
     pub(crate) loan: Locked<Borrowed<S>, ObjectL, S>,
     /// 1 while it waits for memory that is on its way back. Only the thread changes it, and whoever queues it reads it.
     pub(crate) wants_memory: S::U64,
-    /// 1 while it sees to a page fault of its program. Only the thread itself uses it.
-    pub(crate) has_fault: S::U64,
     /// How much of its time was its program's. Only the thread itself writes it.
     pub(crate) share: Share<S::U64>,
     /// 1 if its program hasn't run since the thread got a CPU: a new one, or one that has left its CPU meanwhile. Only the thread itself
     /// uses it.
     pub(crate) got_a_cpu: S::U64,
-    /// Whether its program ends because it was refused a page.
-    pub(crate) note: Note<S>,
     /// Only a build with planted mistakes keeps anything there.
     pub(crate) errand: Errand,
 }
@@ -99,6 +96,9 @@ pub(crate) struct Program<S: Sys> {
 pub(crate) enum Begin<S: Sys> {
     /// Something for the kernel itself.
     Kernel(First<S>),
+    /// It [picks](picks) who ends when memory runs out, as long as the machine goes on. The machine's first thread begins once it can do that,
+    /// and not beside it. So the two never want one CPU at once, and no alarm is set for them.
+    Picks { then: Ref<Thread<S>> },
     /// It loads a program into its new process, and then runs it.
     Load(Launch<S>),
     /// It goes on as a copy of another program.
@@ -189,10 +189,8 @@ impl<S: Sys> Thread<S> {
             wall_node: Node::new(),
             loan: Locked::new(Borrowed::NOTHING),
             wants_memory: S::U64::new(0),
-            has_fault: S::U64::new(0),
             share: Share::new(),
             got_a_cpu: S::U64::new(1),
-            note: Note::default(),
             errand: Errand::new(),
         }
     }
@@ -308,6 +306,7 @@ impl<S: Sys> Thread<S> {
         let begin = this.begin.with(&mut at, |begin, _| begin.0.take());
         match must(begin, "a thread began twice") {
             Begin::Kernel(first) => first(&mut at, &me, this.kernel),
+            Begin::Picks { then } => picks(&mut at, &me, this.kernel, then),
             Begin::Load(what) => {
                 let nowhere = must(UserVa::new(0), "zero is a user address");
                 let mut regs = UserRegs::start(nowhere, nowhere);
@@ -619,15 +618,7 @@ impl<'a, S: Sys> Cx<'a, S> {
         op: UserOp,
     ) -> Result<u32, AccessError> {
         self.is_ours(sole);
-        user_u32_in(
-            &mut self.at,
-            &self.me,
-            &self.space,
-            &self.thread.note,
-            sole.staying(),
-            at,
-            op,
-        )
+        user_u32_in(&mut self.at, &self.me, &self.space, sole.staying(), at, op)
     }
     /// Reads `to.len()` bytes from `range` in the program's memory, in one copy, while the sole
     /// remaining thread is leaving its old space (`execve`). Same as [`Exiting::read_user`],
@@ -643,7 +634,6 @@ impl<'a, S: Sys> Cx<'a, S> {
             &mut self.at,
             &self.me,
             &self.space,
-            &self.thread.note,
             sole.staying(),
             range,
             to,
@@ -658,10 +648,6 @@ impl<'a, S: Sys> Cx<'a, S> {
                 "a CPU runs a program, and has another space than the program's",
             );
             S::memory().frames.check_all_is_back();
-            check(
-                !self.thread.note.is_here(),
-                "PAGE: a program goes on, and it was refused a page",
-            );
             let now = S::A::now();
             // Last of all, because the program may read the page at once.
             if let Some(page) = &self.program.process.clock {
@@ -746,9 +732,7 @@ impl<'a, S: Sys> Cx<'a, S> {
             Trap::PageFault { va, access } => {
                 S::is_about(Doing::Fault);
                 count::<S>(Count::Fault);
-                self.thread.has_fault.store(1, Relaxed);
                 let done = self.space.resolve(&mut self.at, &self.me, va, access);
-                self.thread.has_fault.store(0, Relaxed);
                 match done {
                     Ok(refusal) => {
                         let is_forgotten = match refusal {
@@ -783,7 +767,7 @@ impl<'a, S: Sys> Cx<'a, S> {
                         role.trouble(self, Trouble::Memory { va, access })
                     }
                     Err(TouchError::NoMemory) if wrong!(NoMemoryEndsNobody) => {}
-                    // Whoever needed the page dies of it, until slice 5 picks a better victim.
+                    // No memory is left that could end for it.
                     Err(TouchError::NoMemory) => {
                         // Only a test wants that. Somebody else ends the process just before this thread can.
                         while self.thread.errand.is_late(Stumble::NoMemory)
@@ -794,9 +778,6 @@ impl<'a, S: Sys> Cx<'a, S> {
                             return process.container().end(&mut self.at, Kill::OutOfMemory);
                         }
                         process.end(&mut self.at, Kill::OutOfMemory);
-                        if wrong!(AnEndTakesMemory) {
-                            drop(S::memory().frames.take(&mut self.at))
-                        }
                     }
                 }
             }
@@ -917,21 +898,15 @@ impl<'a, S: Sys> Exiting<'a, S> {
     }
     /// One word of the program's memory, in one step. If its page is missing, that comes first. Says what was there.
     ///
-    /// A program that was refused memory reads its list without asking for more: if the CPU's own
-    /// access fails and [`Note`] is set, returns [`AccessError::NoMemory`].
-    ///
     /// Bare: a word of the program's, that means something only to its personality.
     pub fn user_u32(&mut self, at: UserVa, op: UserOp) -> Result<u32, AccessError> {
-        let (to, me, space, note, staying) = self.staying_parts();
-        user_u32_in(to, me, space, note, staying, at, op)
+        let (to, me, space, staying) = self.staying_parts();
+        user_u32_in(to, me, space, staying, at, op)
     }
     /// Reads `to.len()` bytes from `range` in the program's memory, in one copy.
-    ///
-    /// A program that was refused memory reads its list without asking for more: tries the CPU's
-    /// own copy first, and if that fails while [`Note`] is set, returns [`AccessError::NoMemory`].
     pub fn read_user(&mut self, range: UserRange, to: &Racy<'_>) -> Result<(), AccessError> {
-        let (at, me, space, note, staying) = self.staying_parts();
-        read_user_in(at, me, space, note, staying, range, to)
+        let (at, me, space, staying) = self.staying_parts();
+        read_user_in(at, me, space, staying, range, to)
     }
     fn staying_parts<'b>(
         &'b mut self,
@@ -939,18 +914,11 @@ impl<'a, S: Sys> Exiting<'a, S> {
         &'b mut At<'a, Top>,
         &'b Current<'a, S>,
         &'b Space<S>,
-        &'b Note<S>,
         Staying<'b>,
     ) {
         // SAFETY: `Exiting` exists only for a thread that is leaving its space.
         let staying = unsafe { Staying::new() };
-        (
-            &mut self.at,
-            &self.me,
-            &self.space,
-            &self.thread.note,
-            staying,
-        )
+        (&mut self.at, &self.me, &self.space, staying)
     }
     pub fn space(&self) -> SpaceNr {
         self.space.number()
@@ -974,12 +942,10 @@ impl<'a, S: Sys> Exiting<'a, S> {
 }
 
 /// Tries the CPU's own access first. If that fails, the page may be there all the same, and only this space's entry for it is missing, as in
-/// a child that hasn't touched it since the fork. Then `through_its_frame` does it, which takes no memory. If the page isn't there and the
-/// thread's program was already refused memory (`note.is_here()`), returns [`AccessError::NoMemory`] without asking for more (and
-/// before entering any wait on `Space::change`); otherwise runs `repair`.
-fn user_access<S: Sys, T>(
+/// a child that hasn't touched it since the fork. Then `through_its_frame` does it, which takes no memory. If the page isn't there,
+/// `repair` waits for one like anybody else.
+fn user_access<T>(
     at: &mut At<'_, Top>,
-    note: &Note<S>,
     try_cpu: impl FnOnce() -> Option<T>,
     through_its_frame: impl FnOnce(&mut At<'_, Top>) -> Option<T>,
     repair: impl FnOnce(&mut At<'_, Top>) -> Result<T, AccessError>,
@@ -987,12 +953,8 @@ fn user_access<S: Sys, T>(
     if let Some(done) = try_cpu() {
         return Ok(done);
     }
-    let is_turned_away = wrong!(ARefusedOneIsTurnedAway) && note.is_here();
-    if !is_turned_away && let Some(done) = through_its_frame(at) {
+    if let Some(done) = through_its_frame(at) {
         return Ok(done);
-    }
-    if note.is_here() {
-        return Err(AccessError::NoMemory);
     }
     repair(at)
 }
@@ -1024,7 +986,6 @@ fn user_u32_in<S: Sys>(
     at: &mut At<'_, Top>,
     me: &Current<'_, S>,
     space: &Space<S>,
-    note: &Note<S>,
     staying: Staying<'_>,
     addr: UserVa,
     op: UserOp,
@@ -1037,7 +998,6 @@ fn user_u32_in<S: Sys>(
     loop {
         if let Some(before) = user_access(
             at,
-            note,
             || S::A::user_u32(addr, op).ok().map(Some),
             |at| {
                 let place = (addr, size_of::<u32>());
@@ -1063,7 +1023,6 @@ fn read_user_in<S: Sys>(
     at: &mut At<'_, Top>,
     me: &Current<'_, S>,
     space: &Space<S>,
-    note: &Note<S>,
     staying: Staying<'_>,
     range: UserRange,
     to: &Racy<'_>,
@@ -1077,7 +1036,6 @@ fn read_user_in<S: Sys>(
     }
     user_access(
         at,
-        note,
         || {
             // SAFETY: `range` is a `UserRange` with `to.len() <= range.len()`, so all bytes are
             // in the user half, and `space` is the thread's active space.

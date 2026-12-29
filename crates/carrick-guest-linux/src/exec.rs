@@ -307,9 +307,6 @@ fn not_entered<S: Sys>(cx: &mut Cx<'_, S>, why: Failed) -> Early {
             not_copied(cx, AccessError::NoMemory).into()
         }
         Failed::New(why) => not_started(why),
-        Failed::Old(AccessError::NoMemory) if wrong!(TheOldOnesNeedIsRefused) => {
-            Errno::ENOMEM.into()
-        }
         Failed::Old(why) => not_copied(cx, why).into(),
     }
 }

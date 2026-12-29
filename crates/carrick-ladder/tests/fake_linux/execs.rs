@@ -302,7 +302,7 @@ fn an_exec_with_a_bad_place_for_its_farewell() {
     })
 }
 /// A child in its parent's memory becomes another program, and there is no memory for the page where its farewell goes. Whoever sleeps there
-/// would sleep for ever, so the process is killed. Its parent hears so once, and under the process's number, whichever thread it was.
+/// would sleep for ever, so somebody has to end for that page. Their memory is the largest, so both of them end.
 ///
 /// The new program has all its memory by then, or the old one would hear ENOMEM. So the memory goes while the call waits for a sibling, which
 /// is held.
@@ -384,16 +384,17 @@ fn without_memory(by: By, farewell: Farewell, name: &str) {
         }
         let lends = all.here();
         all.0.push(Step::Store(OWN, 0));
+        all.has_the_most();
         all.lends(VFORK, borrows, BORROWER);
-        match farewell {
-            Farewell::NeedsAPage => all.waits_for_one_that(BORROWER, SIGKILL),
-            Farewell::NeedsNothing => all.waits_for_a_good_one(BORROWER),
-        }
+        all.waits_for_a_good_one(BORROWER);
         all.waits_for_nobody();
         all.ends();
         let begins = all.here();
         all.forks(lends, LENDER);
-        all.waits_for_a_good_one(LENDER);
+        match farewell {
+            Farewell::NeedsAPage => all.waits_for_one_that(LENDER, SIGKILL),
+            Farewell::NeedsNothing => all.waits_for_a_good_one(LENDER),
+        }
         all.ends();
         // Its code lies in a page that it may write to, and the file ends in the middle of that. So the page is there before the farewell, and
         // the new program would end well without any more memory.
@@ -432,7 +433,7 @@ fn without_memory(by: By, farewell: Farewell, name: &str) {
             slow.news.contains(&(1, EXITED)),
             "an execve by {by:?} finds no memory {}: {:?}",
             match farewell {
-                Farewell::NeedsAPage => "for its farewell, and the process is killed",
+                Farewell::NeedsAPage => "for its farewell, and its memory ends",
                 Farewell::NeedsNothing => "while it waits to be alone, and needs none",
             },
             slow.news

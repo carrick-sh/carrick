@@ -1950,9 +1950,10 @@ struct Rounds {
     /// What the clock may change.
     cuts: Cuts,
 }
-/// So often is a CPU given to a thread, whatever `costs` does. That's three times for the kernel's own thread, which begins, hears
-/// `Launch`, and hears `Stop`, and once for the program, which begins. There are no other threads and no other commands.
-const TURNS_OF_A_LAUNCH: i64 = 4;
+/// So often is a CPU given to a thread, whatever `costs` does. That's three times for the kernel's first thread, which begins, hears
+/// `Launch`, and hears `Stop`, once for the one that picks who ends when memory runs out, which begins and then only waits, and once for the
+/// program, which begins. There are no other threads and no other commands.
+const TURNS_OF_A_LAUNCH: i64 = 5;
 impl Rounds {
     /// `shared` says what so many rounds have to copy, how many rights come back, and at how many pages two writers may meet: see [`Work`].
     ///
