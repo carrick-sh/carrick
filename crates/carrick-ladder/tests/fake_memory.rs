@@ -1286,7 +1286,7 @@ fn what_is_pinned_never_moves() {
                         all.push(&mut cx.at, Here { at, seen, _more })?;
                         let here = all.get(nth).expect("it has just come");
                         here.at.set(here.is_at());
-                        Ok::<_, NoMemory>(())
+                        Ok::<_, TakeError>(())
                     })
                 });
                 assert_eq!(made.is_err(), no);
