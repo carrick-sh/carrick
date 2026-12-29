@@ -17,7 +17,7 @@ use carrick_ladder::{
     packed::ForCarrick,
     programs::{self, Case, TargetArch},
     rounds::{self, Cuts, Did, cut_of},
-    run::{launch, launch_case, launch_timed, status, watched},
+    run::{ANSWERS, launch, launch_case, launch_timed, status, watched},
     times::MEMORY,
     toy::{InUse, WAS_APART},
 };
@@ -1351,7 +1351,7 @@ fn a_terminal_where_nobody_types() {
         let machine = machine(2, 64 << 20);
         let killed = machine.run(reads(Stdin::Inherit)).expect("a launch");
         killed.loaded().expect("it starts");
-        killed.kill().expect("the kernel answers");
+        killed.kill(ANSWERS.time()).expect("the kernel answers");
         assert_eq!(killed.wait().expect("it runs").how, How::Killed);
         types.write_all(b"typed\n").expect("a terminal");
         let mut next = machine
@@ -1401,7 +1401,7 @@ fn an_input_that_never_comes() {
         for _ in 0..50 {
             let (running, writes) = reads_a_pipe(&machine);
             running.loaded().expect("it starts");
-            running.kill().expect("the kernel answers");
+            running.kill(ANSWERS.time()).expect("the kernel answers");
             let end = running.wait().expect("it runs");
             assert_eq!(end.how, How::Killed);
             nobody_reads(writes);
@@ -1746,7 +1746,7 @@ fn another_container_ends_and_leaves_nothing() {
             ] {
                 let (a, input) = reads_much(&machine, how);
                 let want = if is_killed {
-                    a.kill().expect("the kernel answers");
+                    a.kill(ANSWERS.time()).expect("the kernel answers");
                     How::Killed
                 } else {
                     drop(input);
@@ -1900,7 +1900,7 @@ fn kernel_memory_comes_back() {
                     panic!("{why:?}: {pipes} pipes on {cpus} CPUs: {end:?} {count:?}")
                 }
                 assert_eq!(&said, b"taken\n");
-                running.kill().expect("it is still there");
+                running.kill(ANSWERS.time()).expect("it is still there");
                 assert_eq!(running.wait().expect("it ends").how, How::Killed);
                 let after = count(&machine);
                 let missing = before.free.saturating_sub(after.free);

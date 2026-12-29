@@ -120,7 +120,7 @@ carrick_wire::mistakes! {
     AKillCutsWhatWasLent => ["carrick process::a_kill_loses_nothing_that_goes_to_our_own_output"
         says "the kill has cut its last bytes"];
     /// One program is killed, and all others hear that nobody reads their pipes any more.
-    AKillLetsGoOfAll => ["carrick jobs::tests::a_kill_is_for_one_and_a_stop_for_each" says "the other one goes on"];
+    AKillLetsGoOfAll => ["carrick jobs::tests::a_kill_is_for_one_and_a_stop_for_each" says "the others go on"];
     /// The machine stops, and only the first of its programs is killed before that.
     AStopKillsOne => ["carrick jobs::tests::a_kill_is_for_one_and_a_stop_for_each"
         says "each is killed before the stop"];
@@ -320,19 +320,29 @@ carrick_wire::mistakes! {
     /// It goes on without that CPU, and nobody tells the others who wait for the machine.
     OnlyWhoeverStopsItHears => ["carrick model::holds::a_cpu_that_the_host_keeps" says "a thread sleeps for ever"];
     /// The kernel has halted just as the time is up, and whoever stops it hears that it was late.
-    TheTimeCountsMoreThanTheAnswer => ["carrick model::holds::an_answer_as_the_time_is_up" says "two hear of different ends"];
+    TheTimeCountsMoreThanTheAnswer => [
+        "carrick model::holds::an_answer_as_the_time_is_up" says "two hear of different ends",
+        "carrick jobs::tests::an_answer_counts_when_the_time_is_up" says "it is over, and the time counts more"];
     /// The CPU that was in the host leaves in the end, and the machine is over for another reason.
     TheLastCpuSaysItAgain => ["carrick model::holds::a_cpu_that_the_host_keeps" says "the end has changed"];
     /// That CPU still brings a request, and somebody takes it.
     ALateCpuIsHeard => ["carrick model::holds::a_cpu_that_the_host_keeps" says "a CPU is heard after the end"];
     /// The kernel hears that it is to stop, and never of a kill that somebody waits for.
-    AStopOvertakesTheKills => ["carrick model::holds::a_stop_that_is_answered" says "each program is killed before the stop"];
+    AStopOvertakesTheKills => [
+        "carrick model::holds::a_stop_that_is_answered" says "each program is killed before the stop",
+        "carrick jobs::tests::a_kill_is_for_one_and_a_stop_for_each" says "each is killed before the stop"];
+    /// Somebody has killed a program already, and the machine stops. The kernel hears of the same kill once more.
+    AKillIsToldTwice => ["carrick jobs::tests::a_stop_beside_a_kill_kills_once" says "it hears of the same kill twice"];
     /// Whoever killed the program has gone, and it waits for its reader for ever.
-    OnlyWhoeverKillsLetsGo => ["carrick model::holds::a_kill_that_takes_too_long"
-        says "the program's end waits for whoever reads its pipe"];
+    OnlyWhoeverKillsLetsGo => [
+        "carrick model::holds::a_kill_that_takes_too_long" says "the program's end waits for whoever reads its pipe",
+        "carrick jobs::tests::a_kill_that_is_late_is_done_all_the_same"
+            says "the program's end waits for whoever reads its pipe"];
     /// One program isn't killed in time, and all others end with the machine.
-    AKillGivesUpTheMachine => ["carrick model::holds::a_kill_that_takes_too_long"
-        says "a kill that took too long has ended the machine"];
+    AKillGivesUpTheMachine => [
+        "carrick model::holds::a_kill_that_takes_too_long" says "a kill that took too long has ended the machine",
+        "carrick jobs::tests::a_kill_that_is_late_is_done_all_the_same"
+            says "a kill that took too long has ended the machine"];
     /// The time is up, and a program hears that nobody knows what became of its change.
     TheTimeGivesUpAChange => ["carrick model::holds::a_change_on_its_way" says "the time gave up a change"];
     /// The host still makes a change, and whoever has stopped the machine takes it for done.

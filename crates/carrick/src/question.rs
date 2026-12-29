@@ -9,7 +9,7 @@
 //! **Nobody lets go of a program's pipes without an [`Ended`].** Otherwise the program might hear that nobody
 //! reads any more before the kernel ends it, and go by itself.
 use crate::link::{GuestBuf, ReplyTo};
-use carrick_wire::{Command, JobId, Offer, PersonalityName, Reply, Verb, bytes_of, wrong};
+use carrick_wire::{Command, JobId, Offer, PersonalityName, Reply, Verb, bytes_of};
 
 pub(crate) struct Question {
     into: GuestBuf,
@@ -39,22 +39,42 @@ impl Question {
             self.reply.send(Reply { count, error: None });
         }
     }
-    pub fn kill(self, job: JobId) -> Killing {
+    pub fn kill(self, job: JobId) -> (Killing, Answer) {
         let question = self.number;
-        self.about(Verb::Kill, job);
-        Killing { job, question }
+        (Killing { job, question }, self.about(Verb::Kill, job))
     }
     /// The last that the kernel hears. It says nothing any more when it has ended a program, so whoever wants to
     /// know has killed that one before.
-    pub fn stop(self) -> Ended {
-        self.about(Verb::Stop, JobId(0));
-        Ended(None)
+    pub fn stop(self) -> Answer {
+        self.about(Verb::Stop, JobId(0))
     }
     /// Tells the kernel that the host has moved the wall clock ahead.
-    pub fn wall_clock(self) {
+    pub fn wall_clock(self) -> Answer {
         self.about(Verb::WallClock, JobId(0))
     }
-    fn about(self, verb: Verb, job: JobId) {
+    fn about(self, verb: Verb, job: JobId) -> Answer {
+        Answer {
+            question: self,
+            verb,
+            job,
+        }
+    }
+}
+/// What the kernel is about to hear. The board decides on it under its lock, and it goes out after that.
+#[must_use = "the kernel waits for it"]
+pub(crate) struct Answer {
+    question: Question,
+    verb: Verb,
+    job: JobId,
+}
+impl Answer {
+    /// After a `Stop`, all that still run are as good as over.
+    pub fn goes(self) -> Option<Ended> {
+        let Answer {
+            question,
+            verb,
+            job,
+        } = self;
         let command = Command {
             verb: verb as u32,
             job,
@@ -64,7 +84,8 @@ impl Question {
             image: 0,
             image_len: 0,
         };
-        self.launch(&command, &[])
+        question.launch(&command, &[]);
+        matches!(verb, Verb::Stop).then_some(Ended(None))
     }
 }
 /// The kernel has heard it. It asks for the next command once it has done it.
@@ -73,10 +94,12 @@ pub(crate) struct Killing {
     question: u64,
 }
 impl Killing {
+    pub fn job(&self) -> JobId {
+        self.job
+    }
     /// `asked`: how many questions there have been by now.
     pub fn done(&self, asked: u64) -> Option<Ended> {
-        let done = asked != self.question || wrong!(KillReturnsTooEarly);
-        done.then_some(Ended(Some(self.job)))
+        (asked != self.question).then_some(Ended(Some(self.job)))
     }
 }
 /// The kernel has ended this program, or it is about to end whatever still runs. None is all of them.

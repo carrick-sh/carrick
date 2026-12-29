@@ -11,7 +11,9 @@ use carrick_ladder::{
     gets_on::{GetsOn, Limits, Work},
     native::{RecordStatus, RunDigest, compare_run, record_of},
     programs::{self, Case, TargetArch, committed_bytes},
-    run::{image_of, launch_case, launch_file, loaded_by, runs, status, watched, without_code},
+    run::{
+        ANSWERS, image_of, launch_case, launch_file, loaded_by, runs, status, watched, without_code,
+    },
 };
 use carrick_linux::{Container, Image};
 use carrick_wire::{Count, How};
@@ -270,7 +272,7 @@ fn a_kill_ends_an_exec_anywhere() {
             while Instant::now() < until {
                 spin_loop()
             }
-            running.kill().expect("a kill");
+            running.kill(ANSWERS.time()).expect("a kill");
             let output = running.wait_with_output().expect("it ends");
             assert_eq!(output.end.how, How::Killed, "{way:?}, after {n} µs");
         }

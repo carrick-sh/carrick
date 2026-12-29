@@ -216,7 +216,7 @@ fn a_kill_waits_for_no_reader() {
                 .unwrap();
             let mut program = machine.run(piped(all)).unwrap();
             let reader = taken.then(|| program.take_stdout().unwrap());
-            program.kill().unwrap();
+            program.kill(LIMIT.time()).unwrap();
             assert_eq!(program.wait().unwrap(), DONE);
             let Kept { mut bytes, cut } = program.wait_with_output().unwrap().stdout;
             if let Some(mut reader) = reader {
@@ -226,6 +226,47 @@ fn a_kill_waits_for_no_reader() {
             assert!(cut, "nobody says that it is cut");
             machine.shutdown(Duration::ZERO).unwrap();
         }
+    });
+}
+
+/// The kernel has two programs, and doesn't ask for a command. Whoever kills the first one hears that it takes too long, and nothing else
+/// happens: the second one still gets its byte, and ends. Then the kernel asks, and hears of the kill.
+#[test]
+fn a_kill_comes_back_from_a_kernel_that_never_answers() {
+    alone(|| {
+        let recv = Request::Recv {
+            stream: StreamId(4),
+            ring: span(0, 16),
+            first: 0,
+            room: 16,
+        };
+        let all = script().loaded(1).ask(10, next_command()).ring().wait(1);
+        // The input of the second program comes after two outputs of the first one.
+        let all = all.loaded(2).open(4, 3).call(recv, 1, None);
+        let all = all.close(4).ended(2);
+        // The kill, and the question after it. That one stays without an answer.
+        let all = all.killed().ask(10, next_command()).ring().ended(1);
+
+        let machine = machine();
+        let first = machine.run(all.wait(1).end()).unwrap();
+        let mut second = machine
+            .run(LaunchSpec {
+                stdin: Stdin::Piped,
+                ..second()
+            })
+            .unwrap();
+        second.loaded().unwrap();
+        for _ in 0..2 {
+            let (within, start) = (Duration::from_millis(100), Instant::now());
+            let why = first.kill(within).unwrap_err();
+            assert!(matches!(why, Error::NoAnswer), "{why}");
+            assert!(start.elapsed() >= within, "{:?}", start.elapsed());
+        }
+        assert!(machine.over_by_now().is_none(), "the kill has ended it");
+        second.take_stdin().unwrap().write_all(b"x").unwrap();
+        assert_eq!(second.wait().unwrap(), DONE);
+        first.kill(LIMIT.time()).unwrap();
+        assert_eq!(first.wait().unwrap(), DONE);
     });
 }
 

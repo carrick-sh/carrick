@@ -15,7 +15,7 @@ use carrick_bare::{HangLimit, build_kernel, step};
 use carrick_elf::{Elf, Segment, SegmentKind};
 use carrick_ladder::{
     programs::{TOY as PROGRAMS, TargetArch, committed_bytes},
-    run::{until, watched, within},
+    run::{ANSWERS, until, watched, within},
     toy::{AGAIN, MAX_CODE, TOY},
 };
 use carrick_linux::{About, Contents, Gid, Image, Mode, Packer, TreePath, Uid, WallTime};
@@ -297,7 +297,7 @@ fn an_image_comes_while_programs_run() {
             let output = running.expect("a launch").wait_with_output();
             is(&output.expect("it ends").stdout.bytes, text.as_bytes());
         }
-        computes.kill().expect("the kernel hears it");
+        computes.kill(ANSWERS.time()).expect("the kernel hears it");
         assert_eq!(computes.wait().expect("it was running"), KILLED);
         assert_eq!(left(&stop(machine)), NOTHING);
     })
@@ -452,7 +452,7 @@ fn a_kill_ends_any_program() {
             let all = busy(&machine);
             let late = machine.run(program("toy_hello")).expect("a launch");
             for running in all.iter().chain([&late]) {
-                running.kill().expect("the kernel hears it");
+                running.kill(ANSWERS.time()).expect("the kernel hears it");
             }
             for running in all {
                 let output = running.wait_with_output().expect("it was running");
@@ -516,7 +516,7 @@ fn kill_then_wait_with_unread_output() {
         for _ in 0..5 {
             let machine = machine();
             let (running, mut reader) = full(&machine, "toy_endless");
-            running.kill().expect("the kernel hears it");
+            running.kill(ANSWERS.time()).expect("the kernel hears it");
             assert_eq!(running.wait().expect("it was running"), KILLED);
             let output = running.wait_with_output().expect("it was running");
             assert!(output.stdout.cut, "nobody says that it is cut");
@@ -577,7 +577,7 @@ fn a_kill_beside_a_reader() {
                 got
             });
             is_reading.recv().expect("it gets there");
-            running.kill().expect("the kernel hears it");
+            running.kill(ANSWERS.time()).expect("the kernel hears it");
             if stands_still {
                 running.wait().expect("it was running");
             }
@@ -767,9 +767,9 @@ fn a_kill_for_a_program_that_is_over() {
         let machine = machine();
         let running = machine.run(program("toy_hello")).expect("a launch");
         assert_eq!(running.wait().expect("it ends"), EXITED);
-        running.kill().expect("it's over already");
+        running.kill(ANSWERS.time()).expect("it's over already");
         assert_eq!(left(&stop(machine)), NOTHING);
-        running.kill().expect("it's over already");
+        running.kill(ANSWERS.time()).expect("it's over already");
         assert_eq!(running.wait().expect("it has ended"), EXITED);
     })
 }
@@ -789,7 +789,9 @@ fn a_kill_ends_the_grace() {
             matches!(other.run(too_long()), Err(Error::Stopped))
         })
         .expect("it takes no more");
-        running.kill().expect("it can still be killed");
+        running
+            .kill(ANSWERS.time())
+            .expect("it can still be killed");
         let counts = stops.join().expect("no panic").expect("both CPUs halt");
         assert_eq!(left(&counts), NOTHING);
         assert_eq!(running.wait().expect("it has loaded"), KILLED);
@@ -1140,7 +1142,7 @@ fn a_failed_start_doesnt_stand_in_line_behind_other_streams() {
                 .expect("launch waiting")
         });
         says_hello(&machine);
-        killed.kill().expect("kill waiting");
+        killed.kill(ANSWERS.time()).expect("kill waiting");
         let got = killed.wait();
         assert!(
             matches!(got, Err(Error::NotStarted(StartError::Killed))),
@@ -1180,7 +1182,7 @@ fn a_program_runs_beside_five_spinners_on_two_cpus() {
             says_hello(&machine);
         }
         for s in spinners {
-            s.kill().expect("the kernel hears it");
+            s.kill(ANSWERS.time()).expect("the kernel hears it");
             assert_eq!(s.wait().expect("it was running"), KILLED);
         }
         assert_eq!(left(&stop(machine)), NOTHING);

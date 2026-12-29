@@ -14,7 +14,7 @@ use carrick_ladder::{
     packed::with_the_lines,
     programs::{self, Case, Finds, Rounds, Runs, TargetArch, Timed},
     rounds::{self, Cut, Did},
-    run::{if_it_brings, last_words, launch, launch_case, launch_timed, status, watched},
+    run::{ANSWERS, if_it_brings, last_words, launch, launch_case, launch_timed, status, watched},
     toy::InUse,
 };
 use carrick_linux::{Container, Features, Image};
@@ -567,7 +567,7 @@ fn a_neighbour_is_killed() {
                 let mut out = goes.take_stdout().expect("nobody has it yet");
                 out.read_exact(&mut said).expect("it runs");
                 assert_eq!(&said, b"here\n", "{what}");
-                goes.kill().expect("the kernel answers");
+                goes.kill(ANSWERS.time()).expect("the kernel answers");
                 assert_eq!(goes.wait().expect("it ran").how, How::Killed, "{what}");
                 (501..=1_000).for_each(|n| writeln!(into, "{n}").expect("it still reads"));
                 drop(into);

@@ -656,7 +656,7 @@ impl Machine {  // also builder: cpus, memory limit, backend, kick signal, clock
     pub fn give_up(&self) -> Error;  // ends a machine that no longer answers. Never by itself, after some time
 }
 impl Running {  // also exec, signal, resize, stop, publish
-    pub fn loaded(&self) -> Result<(), Error>;  pub fn wait(&self) -> Result<End, Error>;  pub fn kill(&self) -> Result<(), Error>;
+    pub fn loaded(&self) -> Result<(), Error>;  pub fn wait(&self) -> Result<End, Error>;  pub fn kill(&self, within: Duration) -> Result<(), Error>;
 }
 pub trait Net: Send + Sync + 'static { fn connect(&self, to: SocketAddr) -> Result<HostSocket, HostError>; /* listen, datagram */ }
 ```
@@ -669,7 +669,7 @@ Its handlers run on its own threads. Those that we start hear no signals, nor do
 
 **A program can be started without some of Linux** (charter, decision 14). `Container::features` in `carrick-linux` says what it has, and the default is everything. `without(["internet", "ptrace"])` makes such a set from names, and `Features::without` from the enum's own. A set in which something lacks what it needs can't be made: the error names both, before anything starts. A name that nobody knows is named too. The set goes along in the launch's payload, which only the Linux side reads. The shared kernel, `LaunchSpec` and the requests don't know of it.
 
-`run` returns a handle at once, so a slow load can be killed. Exit and "all output delivered" are two events, and `wait` needs both. For a pipe, delivered means that the bytes are in it, not that somebody has read them. So whoever waits before they read may wait for ever if the program says more than the pipe holds, as with any child process. After a `kill`, and once the machine is to stop, nobody waits for a reader any more: what doesn't fit is lost, and `Kept::cut` says so. The library installs no signal handler and keeps no global state.
+`run` returns a handle at once, so a slow load can be killed. If the kernel hasn't done that `within` its time, the caller hears `NoAnswer`. The kill stays asked, and the machine goes on. Exit and "all output delivered" are two events, and `wait` needs both. For a pipe, delivered means that the bytes are in it, not that somebody has read them. So whoever waits before they read may wait for ever if the program says more than the pipe holds, as with any child process. After a `kill`, and once the machine is to stop, nobody waits for a reader any more: what doesn't fit is lost, and `Kept::cut` says so. The library installs no signal handler and keeps no global state.
 
 ### 4.10 Live folders (slice 9)
 

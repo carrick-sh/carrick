@@ -18,7 +18,7 @@ use carrick_ladder::{
     programs::{
         Case, Did, Form, ON_ONE, TargetArch, does_without, findings, named, slice_2, unfinished,
     },
-    run::{digest, launch, launch_case_once, until, within},
+    run::{ANSWERS, digest, launch, launch_case_once, until, within},
     soft_arm64::too_slow_here,
 };
 use carrick_wire::Count;
@@ -143,7 +143,7 @@ fn watches(
             return Err(format!("it still ran {stuck}\n{}", machine.give_up()));
         }
         if !killed && gaps(|what| machine.count_so_far(what)) > without {
-            program.kill().map_err(says)?;
+            program.kill(ANSWERS.time()).map_err(says)?;
             killed = true
         }
     }

@@ -1240,6 +1240,7 @@ A job is an object, not a thread. Every step is a grant:
 - **A command that makes no sense stops the kernel,** because only a broken host sends one. A `Kill` for a job that has ended is no mistake.
 - **A busy machine still takes commands:** D4.6, `give_way`.
 - **A kill is done once the kernel asks for its next command,** and `Running::kill` waits for that. From then on the program can't end by itself any more, whatever the host does. 1.4 needs this: after a kill, nobody waits for a reader, and the kernel hears `Closed`. If it heard that before the kill, the program could leave because of it. That happened to 44 of 900.
+- **The board remembers a kill, and not whoever called it** (#5573). It hands it out with the kernel's next question, and lets go of the program's pipes at the one after that. So `kill(within)` can come back with `NoAnswer`, and the kill is still done. Nothing else ends because of that.
 
 *Tests,* in `carrick-ladder/tests/jobs.rs`, on the fake CPU with 1.3b's host. At the end the kernel looks itself whether every program, job, slot and stream's number is back, and the host whether every frame, piece of the heap and kernel stack is:
 
@@ -1306,7 +1307,7 @@ impl Builder {                              // two CPUs and 1 GiB, unless told o
 pub struct LaunchSpec { pub personality: PersonalityName, pub payload: Vec<u8>, pub stdout: Stdio, pub stderr: Stdio }   // `new` leaves both `Null`
 pub enum Stdio { Null, Captured { most: usize }, Piped, Inherit }   // `Inherit` lends this process's own
 impl Running {
-    pub fn loaded(&self) -> Result<(), Error>;                     pub fn kill(&self) -> Result<(), Error>;
+    pub fn loaded(&self) -> Result<(), Error>;                     pub fn kill(&self, within: Duration) -> Result<(), Error>;
     pub fn wait(&self) -> Result<End, Error>;                      pub fn wait_with_output(self) -> Result<Output, Error>;
     pub fn take_stdout(&mut self) -> Option<PipeReader>;           pub fn take_stderr(&mut self) -> Option<PipeReader>;
 }
@@ -1314,7 +1315,7 @@ pub struct Output { pub end: End, pub stdout: Kept, pub stderr: Kept }          
 pub struct Kept { pub bytes: Vec<u8>, pub cut: bool }                           // `cut`: the program wrote more than this
 pub struct Counts { pub kernel: [u64; Count::ALL], pub doorbells: u64, pub exits: u64 }   // `exits`: how often a CPU came back from the guest
 pub enum Error { NoHypervisor, NoPermission, OneMachinePerProcess, TooManyMachines, SignalInUse(i32), TooMuchMemory { most: u64 }, TooLittleMemory { least: u64 },
-                 HostLacks(&'static str), BadKernel(BadKernel), TooBig { most: usize }, NotStarted(StartError), Kernel(Arc<Wreck>), Stopped, Host(io::Error) }
+                 HostLacks(&'static str), BadKernel(BadKernel), TooBig { most: usize }, NotStarted(StartError), Kernel(Arc<Wreck>), Stopped, NoAnswer, Host(io::Error) }
 impl From<CreateError> for Error;                                   // one for one, so nothing has to be guessed
 pub enum ShutdownError { Stuck(Vec<Lent>), Failed(Error) }          pub enum Lent { Stdout, Stderr }
 pub use carrick_wire::{End, How, NameTooLong, PersonalityName, StartError};      pub use carrick_machine::{Crash, RegisterFile, Wreck};   // the same types, not new ones

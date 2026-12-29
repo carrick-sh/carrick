@@ -70,7 +70,7 @@ use carrick_ladder::{
     packed::ForCarrick,
     part::Part,
     programs::{Case, Form, LINUX, ON_ONE, ProgramKind, TargetArch, slice_2, unfinished},
-    run::{last_words, launch, launch_case_once, status, until, watched, within},
+    run::{ANSWERS, last_words, launch, launch_case_once, status, until, watched, within},
 };
 use carrick_linux_abi::{Call, aarch64, x86_64};
 use carrick_wire::{
@@ -453,7 +453,7 @@ impl Stumbles {
         let is_stuck = || machine.looks(Instant::now(), Work(self.work()));
         until(&self.machine, is_stuck, || self.test().got_there())
             .map_err(|why| format!("it hasn't got there: {why}"))?;
-        running.kill().map_err(last_words)?;
+        running.kill(ANSWERS.time()).map_err(last_words)?;
         self.ends(Ok(running), false)
     }
     /// Kills `program` once a thread reaches `place`, or verifies it finished cleanly as on Linux
@@ -470,7 +470,7 @@ impl Stumbles {
         })
         .map_err(|why| format!("it hasn't got there: {why}"))?;
         if self.test().got_there() {
-            running.kill().map_err(last_words)?;
+            running.kill(ANSWERS.time()).map_err(last_words)?;
             let ran = self.ends(Ok(running), false)?;
             match ran.end {
                 Ok(output) if output.end.how == How::Killed => {
@@ -523,7 +523,7 @@ impl Stumbles {
                         let why = self.gives_up();
                         return Err(format!("{HANGS_ON} {stuck}{lost}. {why}"));
                     }
-                    running.kill().map_err(last_words)?;
+                    running.kill(ANSWERS.time()).map_err(last_words)?;
                     return Ok(true);
                 }
             }

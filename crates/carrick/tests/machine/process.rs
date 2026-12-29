@@ -510,7 +510,7 @@ fn a_kill_loses_nothing_that_goes_to_our_own_output() {
         wait_for_the_other();
         let machine = one_cpu();
         let program = machine.run(inherits(all)).unwrap();
-        program.kill().unwrap();
+        program.kill(LIMIT.time()).unwrap();
         // What the kernel says if it was cut depends on how far it had come.
         let end = program.wait();
         assert_eq!(end.expect("the kill has cut its last bytes"), DONE);

@@ -560,9 +560,11 @@ impl Running {
     /// [`Stdio::Inherit`] still goes out, however long that takes, and `wait` waits for it. Only the end of the machine
     /// cuts that short.
     ///
-    /// If the kernel no longer answers, [`Machine::give_up`] on another thread ends the wait for it.
-    pub fn kill(&self) -> Result<(), Error> {
-        self.board.kill(self.job)
+    /// If the kernel hasn't said that it's done after `within`, this is [`Error::NoAnswer`], and nothing else happens: the machine
+    /// and its other programs go on, and the program is still to be killed. `wait` says when it's over, and a second `kill` waits for the
+    /// same one. [`Duration::MAX`] is no limit. If you give up on the kernel, there is [`Machine::shutdown`], or [`Machine::give_up`].
+    pub fn kill(&self, within: Duration) -> Result<(), Error> {
+        self.board.kill(self.job, within)
     }
     /// Nobody writes any more what the program reads, unless somebody has taken that.
     fn end_input(&self) {
@@ -714,6 +716,8 @@ pub enum Error {
     Kernel(Arc<Wreck>),
     /// The machine has been stopped.
     Stopped,
+    /// The kernel hasn't done it in the time that it had. It may still do it, and the machine goes on.
+    NoAnswer,
     /// The host refused something.
     Host(io::Error),
 }
@@ -782,6 +786,7 @@ impl fmt::Display for Error {
             Error::NotStarted(why) => write!(f, "the program didn't start: {why:?}"),
             Error::Kernel(wreck) => write!(f, "the machine broke down: {wreck}"),
             Error::Stopped => f.write_str("the machine has been stopped"),
+            Error::NoAnswer => f.write_str("the kernel hasn't done it in time"),
             Error::Host(why) => write!(f, "the host refused: {why}"),
         }
     }
@@ -804,7 +809,8 @@ impl std::error::Error for Error {
             | Error::ImagesTooBig { .. }
             | Error::NotStarted(_)
             | Error::Kernel(_)
-            | Error::Stopped => None,
+            | Error::Stopped
+            | Error::NoAnswer => None,
         }
     }
 }

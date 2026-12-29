@@ -85,7 +85,7 @@ fn main() -> Result<(), carrick::Error> {
     assert!(out.stdout.starts_with(b"/usr/bin/python3"));  // we are inside `web`, not `job`
 
     web.stop(Duration::from_secs(5))?;                     // ask, then kill
-    job.kill()?;
+    job.kill(Duration::from_secs(10))?;                   // or NoAnswer, and the machine goes on
     machine.shutdown(Duration::from_secs(10))?;            // returns once every thread is joined
     Ok(())
 }
@@ -116,7 +116,7 @@ impl Container {
     pub fn freeze(&self) -> Result<(), Error>;   pub fn thaw(&self) -> Result<(), Error>;
     pub fn set_limits(&self, limits: Limits) -> Result<(), Error>;
     pub fn stop(&self, grace: Duration) -> Result<ExitStatus, Error>;
-    pub fn kill(&self) -> Result<(), Error>;
+    pub fn kill(&self, within: Duration) -> Result<(), Error>;
 }
 
 /// A file system instance. Containers holding clones of one `Tree` share its cached pages.
