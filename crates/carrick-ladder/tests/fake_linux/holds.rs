@@ -178,22 +178,36 @@ fn a_hard_limit_never_goes_up_again() {
     })
 }
 /// Reading or setting a limit takes exactly one spinlock hold (`Host::locks`), never two. A split behind the stop would take two.
+/// Each `setrlimit` round alternates soft 99 and soft 100 so every call actually changes the limit.
 #[test]
 fn a_limit_is_read_or_set_in_one_hold() {
+    const OTHER: u32 = TAKES + 0x40;
     let each = [
-        ("getrlimit", limit(NOFILE, 0, GIVES), 1),
-        ("setrlimit", limit(NOFILE, TAKES, 0), 1),
+        (
+            "getrlimit",
+            [limit(NOFILE, 0, GIVES), limit(NOFILE, 0, GIVES)],
+            2,
+        ),
+        (
+            "setrlimit",
+            [limit(NOFILE, OTHER, 0), limit(NOFILE, TAKES, 0)],
+            2,
+        ),
     ];
-    let programs = each.map(|(_, call, _)| {
+    let programs = each.map(|(_, calls, _)| {
         let mut all = Family::new();
         let begins = all.here();
         all.puts(&[100, 100]);
+        all.0.push(Step::Store(OTHER.into(), 99));
+        all.0.push(Step::Store((OTHER + 8).into(), 100));
         let round = all.here();
         all.comes_to(FIRST);
-        all.does(call);
+        for call in calls {
+            all.does(call);
+        }
         all.is_told(GETPID, 1);
-        all.back(round, 2);
-        (program(&all.0, begins.0), 2)
+        all.back(round, 3);
+        (program(&all.0, begins.0), 3)
     });
     alone("holds::a_limit_is_read_or_set_in_one_hold", || {
         let (mut host, mut slow) = (linux_then(1), Slow::new(PAGE));
