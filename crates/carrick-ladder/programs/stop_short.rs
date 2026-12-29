@@ -217,11 +217,11 @@ fn some_stand() {
     one.tells(0);
     one.is_killed();
 
-    // The second one is of those that leave a core file.
-    for (words, signal) in [
-        (&b"one stands, the other one is in vfork, and SIGTERM comes"[..], SIGTERM),
-        (b"the same with SIGQUIT", SIGQUIT),
-    ] {
+    // SIGQUIT is one of those that leave a core file. Our kernel takes such a signal by another way than one that merely
+    // ends the process, so one of each kind is asked.
+    const TERM: &[u8] = b"one stands, the other one is in vfork, and SIGTERM comes";
+    const QUIT: &[u8] = b"the same with SIGQUIT";
+    for (words, signal) in [(TERM, SIGTERM), (QUIT, SIGQUIT)] {
         title(words);
         would_end(signal)
     }
