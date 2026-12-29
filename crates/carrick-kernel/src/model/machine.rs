@@ -492,6 +492,10 @@ pub fn is_empty<const SHIPS: bool>(process: &Process<Loom<SHIPS>>) -> bool {
     let census = &process.container().census;
     census.try_now(&mut top(), &()).is_some()
 }
+/// How it has ended, once its last thread has left.
+pub fn has_closed<const SHIPS: bool>(process: &Process<Loom<SHIPS>>) -> Option<carrick_wire::End> {
+    process.has_closed(&mut top())
+}
 /// Nobody has ended this thread.
 pub fn goes_on<const SHIPS: bool>(thread: &Thread<Loom<SHIPS>>) -> bool {
     thread.word().alive().is_ok()

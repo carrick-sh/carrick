@@ -11,7 +11,7 @@ use crate::{
     frames::{LONGEST_RUN, NotAtOnce},
     heap::{Piece, Room, Size},
 };
-use carrick_arch::PAGE;
+use carrick_arch::{PAGE, Pages};
 use carrick_sync::{At, Current, Drain, Hears, Killed, MayAllocate, MaySleep, MayWaitForever};
 use carrick_wire::{Count, InARow, Racy, check, must, stop, wrong};
 use core::{
@@ -683,6 +683,12 @@ impl<S: Sys> Pooled for Bytes<S> {
 impl<S: Sys> Bytes<S> {
     /// The longest there can be: they lie in one run of frames.
     pub const MOST: usize = LONGEST_RUN.0 * PAGE;
+    /// So many frames hold that many bytes: a power of two past a page. Whoever has less shares its frame with others, and counts one.
+    ///
+    /// Bare: a count of bytes, at most [`MOST`](Self::MOST).
+    pub const fn pages_of(len: usize) -> Pages {
+        Pages(len.div_ceil(PAGE).next_power_of_two())
+    }
     /// Bare: bytes that mean something only to whoever wants them kept.
     pub fn new<H: MayAllocate>(at: &mut At<'_, H>, from: &[u8]) -> Result<Bytes<S>, TakeError> {
         let mut bytes = Array::new();

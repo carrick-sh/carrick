@@ -8,8 +8,8 @@ use crate::{
 };
 use carrick_arch::{Access, Arch, CpuId, PAGE, Rights, Ticks, Trap, UserOp, UserRegs, UserVa};
 use carrick_mem::{
-    AccessError, Bytes, NotTaken, Note, Pool, Pooled, Ref, Refusal, Space, SpaceNr, Staying, Sys,
-    TakeError, TouchError, Transfer, Unfilled, UserRange, Whose,
+    AccessError, Bytes, Held, NotTaken, Note, Pool, Pooled, Ref, Refusal, Space, SpaceNr, Staying,
+    Sys, TakeError, TouchError, Transfer, Unfilled, UserRange, Whose,
 };
 use carrick_sync::{
     Alert, Alerts, At, AtomPtr, AtomU64, Current, Drain, Gate, Keep, Killed, Law, Level, Locked,
@@ -100,7 +100,8 @@ pub(crate) enum Begin<S: Sys> {
     /// Something for the kernel itself.
     Kernel(First<S>),
     /// It loads a program into its new process, and then runs it.
-    Load(Ref<Bytes<S>>),
+    /// The bytes say which. If a running program has given them, they count for its container until the load is over.
+    Load(Ref<Bytes<S>>, Option<Held<S>>),
     /// It goes on as a copy of another program.
     Copy(<S::A as Arch>::Regs, Ref<Copied<S>>),
 }
@@ -303,10 +304,14 @@ impl<S: Sys> Thread<S> {
         let begin = this.begin.with(&mut at, |begin, _| begin.0.take());
         match must(begin, "a thread began twice") {
             Begin::Kernel(first) => first(&mut at, &me, this.kernel),
-            Begin::Load(payload) => {
+            Begin::Load(payload, held) => {
                 let nowhere = must(UserVa::new(0), "zero is a user address");
                 let mut regs = UserRegs::start(nowhere, nowhere);
-                Self::run_program(this, at, me, &mut regs, |cx| cx.load(payload));
+                Self::run_program(this, at, me, &mut regs, |cx| {
+                    let may_run = cx.load(payload);
+                    drop(held);
+                    may_run
+                });
             }
             Begin::Copy(mut regs, copied) => {
                 Self::run_program(this, at, me, &mut regs, |cx| cx.go_on(copied));

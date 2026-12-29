@@ -21,7 +21,10 @@ use carrick_ladder::{
         kill_without_interrupt, launch, launch_as, only_one_is_at, page, refused, short, sorted,
         stop, stop_beside, took, write, writers,
     },
-    toy::{FORK, KILL, PASS, Refusal, START, START_BESIDE, TOY, Toy, ToyRegs},
+    toy::{
+        EXIT, FORK, KILL, MAX_CODE, PASS, Refusal, START, START_BESIDE, START_INSIDE, TOY, Toy,
+        ToyRegs,
+    },
 };
 use carrick_mem::{Bytes, Goes, Pool, Pooled, Ref, Space, Sys};
 use carrick_sync::{
@@ -1252,6 +1255,43 @@ fn a_child_that_faults_is_no_success() {
         serve(&mut host, &mut slow);
         let ended = [(1, News::Loaded), (1, EXITED)];
         assert_eq!(slow.news, ended, "it takes a child's fault for a success");
+        stop(host)
+    })
+}
+/// The toy's `START_INSIDE` answers with the exit code of the child, or refuses one that makes a mistake and one that is too long to load.
+#[test]
+fn a_child_in_the_same_container_says_how_it_ended() {
+    alone("a_child_in_the_same_container_says_how_it_ended", || {
+        const CHILD: u64 = CODE + 4 * Step::LEN;
+        const NOWHERE: u64 = 1 << 40;
+        let refuses = Refusal::NoStart as u64;
+        let cases = [
+            (Step::Call([EXIT, 7, 0]), Step::LEN, 7),
+            (Step::Load(NOWHERE), Step::LEN, refuses),
+            (Step::Call([EXIT, 7, 0]), MAX_CODE as u64 + 1, refuses),
+        ];
+        let (mut host, mut slow) = (boot(1), Slow::new(PAGE));
+        for (job, (child, len, n)) in (1..).zip(cases) {
+            let own = [
+                write(CODE, 10),
+                Step::Call([START_INSIDE, CHILD, len]),
+                // As long as it gets another answer, it writes one more line and starts another child.
+                Step::Until { back: 2, n },
+                LEAVE,
+            ];
+            let both = [&own, &[child][..]].concat();
+            launch(&mut host, job, [0, 1, 0], &code(&both));
+            // It is over, or it waits for room.
+            let sends = slow.keep(&mut host, |_, asked| matches!(asked, Request::Send { .. }));
+            kill(&mut host, job);
+            for send in sends {
+                slow.take(&mut host, send)
+            }
+            serve(&mut host, &mut slow);
+            let ended = [(job, News::Loaded), (job, EXITED)];
+            assert_eq!(slow.news, ended, "it gets another answer than {n}");
+            slow.news.clear()
+        }
         stop(host)
     })
 }

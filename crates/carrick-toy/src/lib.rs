@@ -1,6 +1,6 @@
 //! A small personality, with few calls: write a line to one of two outputs, or 16 times over, or only if there is room, look at an output, copy
 //! from the input to the output, or only if something is there, exit,
-//! start a program and wait for it or not, kill it, go on twice, pass a token in two ways, count what the whole kernel
+//! start a program in a container of its own or in the same one and wait for it or not, kill it, go on twice, pass a token in two ways, count what the whole kernel
 //! has in use, read a file of its image, go down its kernel stack, and break up all free memory. It shows that nothing in the core belongs to Linux: it needs no crate of Linux's, and neither does a kernel file that has only this one.
 #![no_std]
 
@@ -111,6 +111,9 @@ pub const LET_ME_WRITE: u64 = 25;
 /// Takes nothing, and never comes back. It is for two callers on two CPUs. Once each is on a CPU and stays there, the first takes the kernel's lock
 /// for good, and the second wants it in `wants_the_lock`. So that one waits there until the machine is stopped.
 pub const JAM: u64 = 26;
+/// As `START`, but the program is a process of the caller's own container, and nobody asks a personality for it. It refuses a program that
+/// doesn't load, as `START` does.
+pub const START_INSIDE: u64 = 27;
 /// Not a number that a refusal has.
 pub const WAS_APART: u32 = 42;
 /// Nothing else in a machine's memory has many of these in a row.
@@ -206,6 +209,15 @@ impl From<FileEnd> for Early {
         }
     }
 }
+impl From<NotTaken> for Early {
+    fn from(why: NotTaken) -> Self {
+        match why {
+            NotTaken::TooLong => Refusal::NoStart.into(),
+            NotTaken::NoRoom => NoMemory.into(),
+            NotTaken::Access(why) => StreamEnd::from(why).into(),
+        }
+    }
+}
 impl From<NoFork> for Early {
     fn from(why: NoFork) -> Self {
         match why {
@@ -294,6 +306,14 @@ impl<S: Sys> Toy<S> {
             refuses: AtomicBool::new(false),
             jam: AtomicU32::new(0),
         }
+    }
+    /// For a program whose memory is its own, if its kind has one.
+    fn new_clock(
+        &'static self,
+        at: &mut At<'_, Top>,
+    ) -> Result<Option<ClockMemory<S, Clock>>, TakeError> {
+        let clocks = self.clocks.as_ref();
+        clocks.map(|clocks| clocks.new_page(at)).transpose()
     }
     fn roles(
         &'static self,
@@ -402,10 +422,7 @@ where
         at: &mut At<'_, Top>,
         what: &Launch<S>,
     ) -> Result<Roles<S>, StartError> {
-        let clock = match &self.clocks {
-            Some(clocks) => Some(clocks.new_page(at)?),
-            None => None,
-        };
+        let clock = self.new_clock(at)?;
         Ok(self.roles(at, what.stdio.clone(), what.image, clock)?)
     }
     /// Nothing of its own waits.
@@ -801,6 +818,33 @@ impl<S: Sys> ToyThread<S> {
             .with(&mut cx.at, |last, _| last.0 = Some(child.clone()));
         Ok(child)
     }
+    /// Its code is copied once, and that copy counts for the container until the program has loaded.
+    fn start_inside(&self, cx: &mut Cx<'_, S>, program: UserRange) -> Result<u64, Early>
+    where
+        <S::A as Arch>::Regs: ToyRegs,
+    {
+        if program.len() > MAX_CODE {
+            return Err(Refusal::NoStart.into());
+        }
+        let what = cx.description_from(program)?;
+        let stdio = self.process.streams(&mut cx.at);
+        let clock = self.toy.new_clock(&mut cx.at)?;
+        let roles = self
+            .toy
+            .roles(&mut cx.at, stdio, self.process.image, clock)?;
+        let ready = cx.launch_inside(roles, what)?;
+        let child = self.toy.family.with(&mut cx.at, |_, at| {
+            ready.commit(at, |_| Ok::<_, Killed>(()))
+        });
+        let child = child?.process;
+        let loaded = child.loaded_or_gone(&mut cx.at, &cx.me, Until::default())?;
+        loaded.or(Err(Refusal::NoStart))?;
+        let end = child.closed(&mut cx.at, &cx.me, Until::default())?;
+        match end.how {
+            How::Exited => Ok(end.code.into()),
+            How::Faulted | How::Killed | How::OutOfMemory => Err(Refusal::NoStart.into()),
+        }
+    }
     /// The answer to [`LET_ME_WRITE`].
     fn let_it_write(&self, cx: &mut Cx<'_, S>, page: u64) -> Result<u64, Early> {
         const REFUSED: Early = Early::Refused(Refusal::BadAddress);
@@ -981,6 +1025,7 @@ where
                 None => Err(Early::Refused(Refusal::NoOutput)),
             },
             START => range.and_then(|program| self.start(cx, program)),
+            START_INSIDE => range.and_then(|program| self.start_inside(cx, program)),
             START_BESIDE => range.and_then(|program| self.start_beside(cx, program).map(|_| 0)),
             PASS => self.pass(cx),
             MEET => self.meet(cx),

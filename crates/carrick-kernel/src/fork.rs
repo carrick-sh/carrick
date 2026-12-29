@@ -9,8 +9,8 @@
 //! | it is in the container, and will run | the same call, and so in the same hold | this step sees it, or the child is there and hears it too |
 //! | its family knows it | the personality, in the same hold | it finds both |
 use crate::{
-    Begin, Copied, Cx, Process, Program, Roles, Thread, ThreadId, ThreadRole, container::Places,
-    process::ProcessId,
+    Begin, Copied, Cx, Description, Process, Program, Roles, Thread, ThreadId, ThreadRole,
+    container::Places, process::ProcessId,
 };
 use carrick_arch::{Arch, Pages};
 use carrick_mem::{Goes, NoFork, Part, Ref, Space, Sys, TakeError, Vacant};
@@ -137,6 +137,37 @@ impl<'a, S: Sys> Cx<'a, S> {
         };
         self.finish_child((regs, copied), space, child, maker)
     }
+    /// A process that begins empty, in this one's container: it has nothing of this program's memory or registers, and its first
+    /// thread [loads](ThreadRole::load) what the description says, as after [`Kernel::launch`](crate::Kernel::launch). It may run where
+    /// this thread may.
+    ///
+    /// No personality is asked whether it may be. The caller has made the roles, and gives them what the child has of its maker, such
+    /// as streams or an image. If this fails, both arguments are dropped, and nothing has changed.
+    ///
+    /// Whoever calls this
+    /// 1. makes room for its own answer first, such as the places of the handles that it gives out;
+    /// 2. [commits](ForkReady::commit) under the lock of its family;
+    /// 3. waits in [`Process::loaded_or_gone`], and gives nothing out before that has said that the program is there.
+    ///
+    /// The child's [`ending`](crate::ProcessRole::ending) runs once, also if it never loads. But for a child that is dropped here, or that `commit`
+    /// refuses, it never runs. Only [`Pooled::last`](carrick_mem::Pooled::last) does then, so a circle between the child's roles and somebody else is
+    /// closed after `commit` has agreed, in the same hold.
+    pub fn launch_inside(
+        &mut self,
+        child: Roles<S>,
+        what: Description<S>,
+    ) -> Result<ForkReady<'a, S>, NoFork> {
+        let space = if wrong!(AnInsideLaunchHasItsMakersMemory) {
+            self.space.share()
+        } else {
+            let container = self.process().container().clone();
+            Space::new_for(&mut self.at, container.tally())?
+        };
+        let (payload, held) = what.into_parts();
+        let loaded = wrong!(AnInsideLaunchCountsAsLoaded).then_some(Ok(()));
+        let begin = Begin::Load(payload, Some(held));
+        self.child(begin, space, child, (loaded, Pages(0)))
+    }
     fn finish_child(
         &mut self,
         (regs, copied): (<S::A as Arch>::Regs, Ref<Copied<S>>),
@@ -171,7 +202,15 @@ impl<'a, S: Sys> Cx<'a, S> {
         (loaded, has): (Option<Result<(), StartError>>, Pages),
     ) -> Result<ForkReady<'a, S>, NoFork> {
         let kernel = self.kernel();
-        let container = self.process().container().clone();
+        #[cfg_attr(
+            not(carrick_planted),
+            expect(unused_mut, reason = "only a mistake changes it")
+        )]
+        let mut container = self.process().container().clone();
+        #[cfg(carrick_planted)]
+        if wrong!(AnInsideLaunchGetsAContainer) && matches!(begin, Begin::Load(..)) {
+            container = kernel.one_more_container(&mut self.at)?
+        }
         let id = kernel.next_id(&mut self.at);
         let process = Process::new(
             ProcessId::of(id),
@@ -184,9 +223,12 @@ impl<'a, S: Sys> Cx<'a, S> {
         if wrong!(FirstChildLeavesAPiece) && id.0 == self.thread().id().0 + 1 {
             let _for_ever = ManuallyDrop::new(Copied::new(&mut self.at, kernel)?);
         }
+        let is_anywhere = wrong!(AnInsideLaunchRunsAnywhere) && matches!(begin, Begin::Load(..));
         let (child, places) = kernel.begins_with(&mut self.at, process, child.thread, begin)?;
         // Copy the maker's affinity mask BEFORE the child can be found or started (review point 2).
-        (kernel.sched.inherits)(child.seat(), self.thread().seat(), &mut self.at.lend());
+        if !is_anywhere {
+            (kernel.sched.inherits)(child.seat(), self.thread().seat(), &mut self.at.lend())
+        }
         Ok(ForkReady {
             parent: self.thread(),
             child,
