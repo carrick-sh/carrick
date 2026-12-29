@@ -258,6 +258,21 @@ mod must_not_compile {
     /// ```
     mod nor_with_a_field_that_isnt_there {}
 
+    /// Neither has a gap, and the sizes add up. But whoever reads the definition looks for `version` first.
+    /// ```compile_fail,E0080
+    /// use core::sync::atomic::AtomicU32;
+    /// #[repr(C)]
+    /// struct Page { time: AtomicU32, version: AtomicU32 }
+    /// carrick_wire::atomics! { #[cfg(any())] struct Page { version: AtomicU32, time: AtomicU32 } }
+    /// ```
+    /// ```
+    /// use core::sync::atomic::AtomicU32;
+    /// #[repr(C)]
+    /// struct Page { version: AtomicU32, time: AtomicU32 }
+    /// carrick_wire::atomics! { #[cfg(any())] struct Page { version: AtomicU32, time: AtomicU32 } }
+    /// ```
+    mod nor_in_another_order {}
+
     /// ```compile_fail,E0277
     /// carrick_wire::atomics! { pub struct Page { version: u32 } }
     /// ```
