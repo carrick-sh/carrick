@@ -120,16 +120,68 @@ pub struct Noted {
     /// The second part of that, if there is one.
     pub and: u64,
 }
+/// One place in a [`TraceRing`], as it was read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Note {
+    /// A note as our kernel makes them.
+    Known(Noted),
+    /// Its event is none of ours, so nobody knows what the rest of it means.
+    Strange {
+        /// How many notes this CPU made before.
+        number: u64,
+        /// What stands there for an [`Event`].
+        ///
+        /// Bare: it names none.
+        event: u32,
+    },
+}
+impl Note {
+    /// How many notes this CPU made before.
+    ///
+    /// Bare: a count, as in [`Noted`].
+    pub fn number(&self) -> u64 {
+        match self {
+            Note::Known(Noted { number, .. }) | Note::Strange { number, .. } => *number,
+        }
+    }
+    /// Nothing, if its event is none of ours.
+    pub fn known(&self) -> Option<&Noted> {
+        match self {
+            Note::Known(noted) => Some(noted),
+            Note::Strange { .. } => None,
+        }
+    }
+}
+/// What a look at a CPU's [`TraceRing`] has found.
+#[derive(Clone, Debug)]
+pub struct RingRead {
+    /// How many notes the CPU had made when we were through. If there are more of them than the last one in `notes` says, it went on
+    /// meanwhile. If there are none in `notes`, it either never made one, or it went on too fast.
+    ///
+    /// Bare: a count.
+    pub made: u64,
+    /// The latest ones that it can't have written over while we read, the oldest first. None is missing between two of them.
+    pub notes: Vec<Note>,
+}
+/// What each CPU's ring says, and what it doesn't. Good at any time.
+///
+/// # Panics
+/// As for [`crashes`].
+pub fn rings(ram: &GuestRam, record: &BootRecord) -> Vec<RingRead> {
+    let all = one_each::<TraceRing>(ram, record.trace, record.cpus);
+    all.map(|(_, ring)| latest(ring)).collect()
+}
 /// The latest notes of each CPU, the oldest first. Good at any time. A CPU that goes on writes over its oldest ones, so those that it
-/// may have reached meanwhile are left out.
+/// may have reached meanwhile are left out. So are those that nobody understands. [`rings`] tells what is missing.
 ///
 /// # Panics
 /// As for [`crashes`].
 pub fn trace(ram: &GuestRam, record: &BootRecord) -> Vec<Vec<Noted>> {
-    let all = one_each::<TraceRing>(ram, record.trace, record.cpus);
-    all.map(|(_, ring)| latest(ring)).collect()
+    let all = rings(ram, record).into_iter();
+    all.map(|ring| ring.notes.iter().filter_map(Note::known).copied().collect())
+        .collect()
 }
-fn latest(ring: &TraceRing) -> Vec<Noted> {
+fn latest(ring: &TraceRing) -> RingRead {
     /// We may see a note before we see that `next` has gone up, because a CPU's stores may become visible in another order. No
     /// CPU has as many of them on their way as these notes have.
     const EARLY: u64 = 128;
@@ -137,23 +189,31 @@ fn latest(ring: &TraceRing) -> Vec<Noted> {
     let next = ring.next.load(Acquire);
     let note = |number: u64| {
         let entry = ring.entries.get(index(number.checked_rem(all)?))?;
-        Some(Noted {
+        let event = entry.event.load(Relaxed);
+        let Some(known) = Event::of(event) else {
+            return (!wrong!(AStrangeNoteIsSkipped)).then_some(Note::Strange { number, event });
+        };
+        Some(Note::Known(Noted {
             number,
             time: entry.time.load(Relaxed),
-            event: Event::of(entry.event.load(Relaxed))?,
+            event: known,
             thread: entry.thread.load(Relaxed),
             about: entry.a.load(Relaxed),
             and: entry.b.load(Relaxed),
-        })
+        }))
     };
     let mut notes: Vec<_> = (next.saturating_sub(all)..next).filter_map(note).collect();
     // What we have read was there before this says how far the CPU has come.
     fence(Acquire);
-    let reached = ring.next.load(Relaxed).saturating_add(EARLY);
+    let mut made = ring.next.load(Relaxed);
+    let reached = made.saturating_add(EARLY);
     if !wrong!(OldNotesCount) {
-        notes.retain(|noted| noted.number.saturating_add(all) > reached)
+        notes.retain(|note| note.number().saturating_add(all) > reached)
     }
-    notes
+    if notes.is_empty() && wrong!(AFastCpuDidNothing) {
+        made = 0
+    }
+    RingRead { made, notes }
 }
 /// What a guest has written into `text`, if it wrote the length last. Anything goes, so it may come out
 /// cut short or with replacement characters, but never as an error.

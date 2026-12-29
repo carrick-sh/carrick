@@ -701,7 +701,7 @@ fn whoever_gives_up_hears_how_it_stood() {
                 both.sort_unstable();
                 let form = json["form"].as_u64();
                 let bells = &json["requests"];
-                let fits = (form, both) == (Some(1), [Some("is in a program"), Some("sleeps")])
+                let fits = (form, both) == (Some(1), [Some("program"), Some("sleep")])
                     && bells["rang"] == bells["heard"];
                 (!fits).then(|| format!("the JSON says something else: {last}"))
             })

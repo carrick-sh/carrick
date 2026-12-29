@@ -144,6 +144,9 @@ impl<S: Sys> ThisCpu<S> {
     ///
     /// Bare: as a note has it.
     fn slept(&self) -> u64 {
+        if wrong!(ACauseIsSaidTwice) {
+            return self.slept.get().0.into();
+        }
         self.slept.take().0.into()
     }
     /// From now on this CPU has a record, and can allocate.

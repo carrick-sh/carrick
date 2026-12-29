@@ -12,6 +12,7 @@ use carrick_ladder::{
     hosted::{DONE, EXITED, LEAVE, boot_with, code, kill, launch_as, refused, stop},
     toy::load_code,
 };
+use carrick_machine::Noted;
 use carrick_mem::{
     Bytes, Counted, NoMemory, Pool, Pooled, Ref, STEPS_IN_ONE_HOLD, Space, Sys, Transfer,
     UserRange, as_dyn,
@@ -302,6 +303,51 @@ fn a_note_says_what_ended_a_sleep() {
         ..PLAIN
     };
     runs("a_note_says_what_ended_a_sleep", it)
+}
+
+/// Each `Idle` is followed by one note that says what ended the sleep, and no other one says it. The host ends some of them, and between
+/// two sleeps the only CPU switches more than once.
+#[test]
+fn a_cause_is_said_once() {
+    alone("a_cause_is_said_once", || {
+        let mut host = boot_probe(1, 16 << 20);
+        let sleeps = |host: &carrick_ladder::fake_cpu::Host| {
+            let last = |all: &Vec<Noted>| all.last().map(|noted| noted.event);
+            while host.trace().first().and_then(last) != Some(Event::Idle) {
+                thread::yield_now()
+            }
+        };
+        for job in 1..4 {
+            assert!(host.wants_command());
+            // Nothing else wakes it now, so it's surely the host.
+            sleeps(&host);
+            launch_as(&mut host, PROBE, job, [0, 0, 0], &[LOAD_FAILS]);
+            let report = host.next_request().expect("a report");
+            assert!(matches!(report.request, Request::Report { .. }));
+            sleeps(&host);
+            host.answer(report, DONE);
+        }
+        assert!(host.wants_command());
+        sleeps(&host);
+        let notes = host.trace().remove(0);
+        let turns = notes
+            .iter()
+            .filter(|noted| matches!(noted.event, Event::Idle | Event::Switch));
+        let turns: Vec<_> = turns.collect();
+        let mut again = 0;
+        for pair in turns.windows(2) {
+            let [before, now] = pair else { unreachable!() };
+            if before.event == Event::Idle {
+                let end = EndOfSleep(now.and as u32);
+                assert!(end.has(EndOfSleep::HOST), "the host ended it: {now:?}")
+            } else {
+                assert_eq!(now.and, 0, "it hasn't slept since: {before:?} {now:?}");
+                again += u32::from(before.and != 0)
+            }
+        }
+        assert!(again >= 3, "it never went on behind a sleep: {turns:?}");
+        stop(host)
+    })
 }
 
 struct Never;

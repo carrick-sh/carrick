@@ -14,6 +14,7 @@ mod ram;
 mod roster;
 #[deny(missing_docs, reason = "an embedder sees these through `carrick`")]
 mod stand;
+#[deny(missing_docs, reason = "an embedder sees these through `carrick`")]
 mod wreck;
 
 pub use counter::{Counter, HostTicks};

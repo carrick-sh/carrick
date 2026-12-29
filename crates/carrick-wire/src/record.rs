@@ -59,7 +59,8 @@ pub enum WakeKind {
 }
 
 /// What had come for a CPU when its sleep ended. The CPU's next [`Event::Switch`] or [`Event::Idle`] has it as the second number (`and` / `b`), so
-/// every sleep's end is noted, and takes no room of its own. If several things had come, it has them all.
+/// every sleep's end is noted once, and takes no room of its own. If several things had come, it has them all. It's 0 if the CPU hasn't
+/// slept since the last such note.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct EndOfSleep(pub u32);
 impl EndOfSleep {
@@ -71,10 +72,6 @@ impl EndOfSleep {
     pub const HOST: EndOfSleep = EndOfSleep(4);
     /// It had to set an earlier alarm.
     pub const EARLIER: EndOfSleep = EndOfSleep(8);
-    /// The CPU hasn't slept since the last such note.
-    pub fn is_none(self) -> bool {
-        self == EndOfSleep::default()
-    }
     pub fn has(self, EndOfSleep(what): EndOfSleep) -> bool {
         self.0 & what != 0
     }

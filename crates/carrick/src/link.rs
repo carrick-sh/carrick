@@ -13,8 +13,8 @@ use crate::{
 };
 use carrick_machine::{
     Backend, BackendFault, Bell, Cpu, CpuId, CpuStood, Crash, EntryState, GuestRam, HaltCode,
-    ImageFile, KernelStood, MapError, Next, Noted, Owed, Roster, Seat, Stand, Stop, counts,
-    crashes, run_cpu, trace, wall_at_zero_if_prompt, wall_clock,
+    ImageFile, KernelStood, MapError, Next, Note, Noted, Owed, Roster, Seat, Stand, Stop, counts,
+    crashes, rings, run_cpu, trace, wall_at_zero_if_prompt, wall_clock,
 };
 use carrick_wire::{
     BadSlot, BootRecord, Count, CpuRings, Gpa, HostError, Racy, Reply, Request, SLOTS, Slot,
@@ -418,6 +418,7 @@ impl Wire {
         let rang = counts(&self.ram, &self.record)
             .get(Count::Doorbell as usize)
             .copied()
+            // There is one for each `Count`.
             .unwrap_or_default();
         let heard = board.doorbells();
         let out = self.table().slots.iter().zip(&self.out);
@@ -428,8 +429,9 @@ impl Wire {
             asked: place.asked().ok().map(|what| format!("{what:?}")),
         });
         let owed = owed.collect();
-        let notes = trace(&self.ram, &self.record);
-        let latest = notes.iter().flatten().map(|note| note.time).max();
+        let notes = rings(&self.ram, &self.record);
+        let known = notes.iter().flat_map(|ring| &ring.notes);
+        let latest = known.filter_map(Note::known).map(|note| note.time).max();
         let now = if wrong!(AgesCountFromTheLastNote) {
             Ticks(latest.unwrap_or_default())
         } else {
@@ -437,13 +439,13 @@ impl Wire {
             self.says().now
         };
         let cpus = (0..self.record.cpus).map(CpuId).zip(notes);
-        let cpus = cpus.map(|(cpu, notes)| {
+        let cpus = cpus.map(|(cpu, ring)| {
             let rings = self.rings(cpu);
             CpuStood {
                 cpu,
                 requests: rings.outbox.waiting(),
                 answers: rings.replies.waiting(),
-                notes,
+                ring,
             }
         });
         KernelStood {

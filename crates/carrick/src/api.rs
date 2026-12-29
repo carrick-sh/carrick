@@ -198,7 +198,7 @@ impl Watched {
         };
         // Each thing that it says ends with a line of JSON, for a program. This one is all there is if a CPU doesn't leave.
         let early = Wreck {
-            why: "nobody has asked its CPUs to leave yet".into(),
+            why: "as it stood before we asked its CPUs to leave".into(),
             crashes: Vec::new(),
             registers: Vec::new(),
             stood: Some(up.link.stands()),
