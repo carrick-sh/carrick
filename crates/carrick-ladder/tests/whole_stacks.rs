@@ -203,7 +203,7 @@ fn only_a_file_with_names_has_the_tables() {
 mod at_the_cpus {
     use super::*;
     use carrick_ladder::programs::{TOY as PROGRAMS, TargetArch, committed_bytes};
-    use carrick_look::{Lock, LockLevel, Looks, waiters};
+    use carrick_look::{Caller, Lock, LockLevel, Looks, waiters};
     use carrick_machine::Sees;
     use carrick_sync::{FamilyL, Level, is_apart};
 
@@ -212,6 +212,14 @@ mod at_the_cpus {
         let spec = PROGRAMS.iter().find(|spec| spec.name == "toy_jams");
         let code = committed_bytes(spec.expect("it is on the list"), host);
         LaunchSpec::new(TOY, code.expect("its code"))
+    }
+    /// Each one's short name, or where the unknown ones are.
+    fn named(callers: &[Caller]) -> Vec<String> {
+        let name = |caller: &Caller| match caller {
+            Caller::Named(named) => named.short().to_owned(),
+            Caller::Unknown(_) => caller.to_string(),
+        };
+        callers.iter().map(name).collect()
     }
     impl Watched {
         /// One question to each CPU, and all of the answers.
@@ -253,8 +261,9 @@ mod at_the_cpus {
                 let looks = all.at_cpus();
                 let found = waiters(&looks, &all.names, 2);
                 assert_eq!((found.looks, found.waited), (2, 1), "{found:?}");
-                let by: Vec<_> = found.by.keys().map(|by| short(&by.callers)).collect();
-                assert_eq!(by, [["wants_the_lock", "jam"]], "who waits for it");
+                let by: Vec<_> = found.by.keys().map(|by| named(&by.callers)).collect();
+                let wanted = ["wants_the_lock", "jam"].map(str::to_owned);
+                assert_eq!(by, [wanted], "who waits for it");
                 let locks: Vec<_> = found.by.keys().map(|by| by.lock.clone()).collect();
                 let one = Lock {
                     level: LockLevel(FamilyL::RANK),

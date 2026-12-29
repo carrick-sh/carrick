@@ -1,8 +1,8 @@
 //! The first question of all (#5401): who waits for a lock, and who called it there.
 use crate::{Look, Looks, State};
-use carrick_inspect::{Cut, Named, Names, StackEnd};
+use carrick_inspect::{Call, Cut, KernelVa, Named, Names, StackEnd};
 use carrick_wire::wrong;
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, fmt};
 
 /// How many looks found a CPU in each place, by whoever had called for it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -27,7 +27,31 @@ pub struct Wanted {
     /// `None` if no name on the stack says it.
     pub lock: Option<Lock>,
     /// The functions above the lock's own, from the innermost one out. As many as [`waiters`] was asked for, or fewer if the stack ends.
-    pub callers: Vec<Named>,
+    pub callers: Vec<Caller>,
+}
+/// A function on a stack.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Caller {
+    /// The kernel's file has a name for it.
+    Named(Named),
+    /// It has none for this place. It keeps its place in the row, or the next function would seem to have called.
+    Unknown(KernelVa),
+}
+impl Caller {
+    fn named(&self) -> Option<&Named> {
+        match self {
+            Caller::Named(named) => Some(named),
+            Caller::Unknown(_) => None,
+        }
+    }
+}
+impl fmt::Display for Caller {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Caller::Named(named) => named.fmt(f),
+            Caller::Unknown(KernelVa(at)) => write!(f, "unknown at {at:#x}"),
+        }
+    }
 }
 /// Which lock, as far as the types in the names of the lock's functions say it. All locks of one kind look the same here.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -93,33 +117,55 @@ fn what_for(name: &str) -> &str {
 }
 /// Whether this only takes a lock for somebody else: all of `carrick-sync`, so its gates too, and the one place in the kernel that says which lock
 /// it is. The compiler has put most of these into their callers, and the files of the source still tell them apart.
-fn is_the_locks_own(named: &Named) -> bool {
-    let is_kernel_lock = named.is_in("carrick-kernel/src/sched.rs") && named.short() == "hold";
+fn is_the_locks_own(caller: &Caller) -> bool {
+    let Some(named) = caller.named() else {
+        return false;
+    };
+    let is_hold = named.short() == "hold" || wrong!(TheSchedulerNeverWantsALock);
+    let is_kernel_lock = named.is_in("carrick-kernel/src/sched.rs") && is_hold;
     named.is_in("carrick-sync/src/") || is_kernel_lock
 }
-/// `SpinLock::wait`, which nobody goes to who gets the lock at once.
-fn is_the_wait(named: &Named) -> bool {
-    named.is_in("carrick-sync/src/lock.rs") && named.short() == "wait"
+/// `SpinLock::wait`, which nobody goes to who gets the lock at once. A thread that sleeps at a gate has a `wait` in the same crate on its stack.
+fn is_the_wait(caller: &Caller) -> bool {
+    let file = if wrong!(AnyWaitIsForALock) {
+        "carrick-sync/src/"
+    } else {
+        "carrick-sync/src/lock.rs"
+    };
+    let named = caller.named();
+    named.is_some_and(|named| named.is_in(file) && named.short() == "wait")
 }
 /// Counts whoever waits for a spinlock by those functions that wanted it, `callers` of them. That needs a file with lines, as
 /// [`Names`] has it from a kernel that was built with them.
 ///
 /// Bare: a count of functions.
 pub fn waiters(looks: &Looks, names: &Names, callers: usize) -> Waiters {
-    counted(looks, |look| functions(look, names), callers)
+    counted(
+        looks,
+        |look| functions(look, |call| names.at(call)),
+        callers,
+    )
 }
 /// Which lock this one look found somebody waiting for, and who wanted it: what [`waiters`] counts. `None` if it waits for no lock, or if its stack
 /// was [cut](Waiters::cut) before that place.
 ///
 /// Bare: a count of functions.
 pub fn waits_for(look: &Look, names: &Names, callers: usize) -> Option<Wanted> {
-    wanted(functions(look, names), callers)
+    wanted(functions(look, |call| names.at(call)), callers)
 }
-fn functions(look: &Look, names: &Names) -> Vec<Named> {
+/// All functions on its stack, from the innermost one out. `names` has those at one place.
+fn functions(look: &Look, names: impl Fn(Call) -> Vec<Named>) -> Vec<Caller> {
     let calls = look.stack.calls.iter();
-    calls.flat_map(|call| names.at(*call)).collect()
+    let at = |call: &Call| {
+        let known = names(*call);
+        if known.is_empty() && !wrong!(WhoeverHasNoNameVanishes) {
+            return vec![Caller::Unknown(call.place())];
+        }
+        known.into_iter().map(Caller::Named).collect()
+    };
+    calls.flat_map(at).collect()
 }
-fn wanted(functions: Vec<Named>, callers: usize) -> Option<Wanted> {
+fn wanted(functions: Vec<Caller>, callers: usize) -> Option<Wanted> {
     // What it runs right there may be somebody else's, such as the pause between two looks.
     let waits = if wrong!(TheOuterWaitCounts) {
         functions.iter().rposition(is_the_wait)?
@@ -128,7 +174,7 @@ fn wanted(functions: Vec<Named>, callers: usize) -> Option<Wanted> {
     };
     let above = functions.into_iter().skip(waits);
     let mut own = above.clone().take_while(is_the_locks_own);
-    let lock = own.find_map(|named| Lock::of(&named));
+    let lock = own.find_map(|caller| caller.named().and_then(Lock::of));
     let skip = usize::from(wrong!(TheCallersCallerIsNamed));
     let above = above.skip_while(is_the_locks_own).skip(skip);
     Some(Wanted {
@@ -136,7 +182,7 @@ fn wanted(functions: Vec<Named>, callers: usize) -> Option<Wanted> {
         callers: above.take(callers).collect(),
     })
 }
-fn counted(looks: &Looks, functions: impl Fn(&Look) -> Vec<Named>, callers: usize) -> Waiters {
+fn counted(looks: &Looks, functions: impl Fn(&Look) -> Vec<Caller>, callers: usize) -> Waiters {
     let mut all = Waiters::default();
     for look in looks.seen.iter().filter(|look| look.cpu.is_some()) {
         all.looks = all.looks.saturating_add(1);
@@ -209,36 +255,84 @@ mod tests {
         ];
         assert_eq!(others.map(of), [const { None }; 5], "nothing says it");
     }
-    /// Two CPUs wait for the same lock, and want it for the same function. The stack of the second is cut further up. The third one waits too, and
-    /// an interrupt came meanwhile, which waits for another lock. The stack of the fourth was cut before anybody could say that it waits.
-    #[test]
-    fn everybody_who_waits_is_added_up() {
-        let named = |function: &str, file: &str| Named {
+    /// As a file with lines has it.
+    fn named(function: &str, file: &str) -> Named {
+        Named {
             function: function.into(),
             declared: Some(Line {
                 file: format!("/somewhere/crates/{file}"),
                 line: 1,
             }),
             line: None,
-        };
+        }
+    }
+    fn callers(all: &[Named]) -> Vec<Caller> {
+        all.iter().cloned().map(Caller::Named).collect()
+    }
+    /// Which functions wanted a lock, if this is on the stack.
+    fn who_wants(all: &[Named]) -> Option<Vec<Caller>> {
+        wanted(callers(all), 1).map(|wanted| wanted.callers)
+    }
+    /// The scheduler has the one function that takes the kernel's lock for everybody, and wants it often itself.
+    #[test]
+    fn the_scheduler_wants_locks_too() {
+        let wait = named("wait", "carrick-sync/src/lock.rs");
+        let hold = named("hold", "carrick-kernel/src/sched.rs");
+        let wakes = named("wakes", "carrick-kernel/src/sched.rs");
+        let write = named("write", "carrick-kernel/src/pipe.rs");
+        let who = who_wants(&[wait, hold, wakes.clone(), write]);
+        assert_eq!(who, Some(callers(&[wakes])), "who wants it");
+    }
+    /// A thread sleeps at a gate, and that is no lock.
+    #[test]
+    fn a_wait_at_a_gate_is_for_no_lock() {
+        let gate = named("wait", "carrick-sync/src/gate.rs");
+        let reads = named("read", "carrick-kernel/src/pipe.rs");
+        assert_eq!(who_wants(&[gate, reads]), None, "it waits for no lock");
+    }
+    /// The file has no name for the one that wants the lock. The next one hasn't wanted it.
+    #[test]
+    fn a_caller_without_a_name_is_unknown() {
+        let [at, unknown, further] = [0x10, 0x21, 0x31].map(KernelVa);
+        let calls = vec![Call::At(at), Call::BackTo(unknown), Call::BackTo(further)];
+        let end = StackEnd::Whole;
+        let look = Look::new(Ticks(1), State::InTheKernel, Stack { calls, end });
+        let write = named("write", "carrick-kernel/src/pipe.rs");
+        let functions = functions(&look, |call| match call {
+            Call::At(_) => vec![named("wait", "carrick-sync/src/lock.rs")],
+            Call::BackTo(place) if place == further => vec![write.clone()],
+            Call::BackTo(_) => vec![],
+        });
+        let found = wanted(functions, 2).expect("it waits").callers;
+        let unknown = Caller::Unknown(KernelVa(0x20));
+        assert_eq!(found, [unknown, Caller::Named(write)], "who wants it");
+        let says = found.first().map(Caller::to_string);
+        assert_eq!(says.as_deref(), Some("unknown at 0x20"));
+    }
+    /// Two CPUs wait for the same lock, and want it for the same function. The stack of the second is cut further up. The third one waits too, and
+    /// an interrupt came meanwhile, which waits for another lock. The stack of the fourth was cut before anybody could say that it waits.
+    #[test]
+    fn everybody_who_waits_is_added_up() {
         let wait = || named("wait", "carrick-sync/src/lock.rs");
         let takes = |level: u8| {
             let types = format!("hold_and_part<Pipe, carrick_sync::Rank<{level}>>");
             named(&types, "carrick-sync/src/gate.rs")
         };
         let [read, write] = ["read", "write"].map(|name| named(name, "carrick-kernel/src/pipe.rs"));
-        let functions = |look: &Look| match look.cpu {
-            Some(CpuId(0)) => vec![wait(), takes(3), read.clone(), write.clone()],
-            Some(CpuId(1)) => vec![wait(), takes(3), read.clone()],
-            Some(CpuId(2)) => vec![
-                wait(),
-                takes(4),
-                write.clone(),
-                wait(),
-                takes(3),
-                read.clone(),
-            ],
-            _ => vec![],
+        let functions = |look: &Look| {
+            callers(&match look.cpu {
+                Some(CpuId(0)) => vec![wait(), takes(3), read.clone(), write.clone()],
+                Some(CpuId(1)) => vec![wait(), takes(3), read.clone()],
+                Some(CpuId(2)) => vec![
+                    wait(),
+                    takes(4),
+                    write.clone(),
+                    wait(),
+                    takes(3),
+                    read.clone(),
+                ],
+                _ => vec![],
+            })
         };
         let cut = StackEnd::Cut(Cut::OutsideTheStack);
         let mut looks = Looks::new(KernelId([0; 32]), NonZeroU64::MIN);
@@ -257,7 +351,7 @@ mod tests {
                 level: LockLevel(level),
                 of: "Pipe".into(),
             }),
-            callers: vec![by.clone()],
+            callers: vec![Caller::Named(by.clone())],
         };
         let by = BTreeMap::from([(wants(3, &read), 2), (wants(4, &write), 1)]);
         assert_eq!(found.by, by, "who waits, and how many");

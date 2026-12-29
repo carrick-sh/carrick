@@ -22,7 +22,9 @@ use carrick_ladder::{
     run::{launch_timed, status},
     times::MEMORY,
 };
-use carrick_look::{LockLevel, Looker, RoundsASecond, State, Waiters, Wanted, Watch, Why, waiters};
+use carrick_look::{
+    Caller, LockLevel, Looker, RoundsASecond, State, Waiters, Wanted, Watch, Why, waiters,
+};
 use carrick_machine::Sees;
 use carrick_sync::has_locks_apart;
 use std::{
@@ -172,7 +174,7 @@ impl Sums {
         // The same functions may be there for several types, and look alike without them.
         let (mut of, mut by) = (BTreeMap::new(), BTreeMap::new());
         for (wanted, count) in &self.found.by {
-            let callers: Vec<_> = wanted.callers.iter().map(Named::to_string).collect();
+            let callers: Vec<_> = wanted.callers.iter().map(Caller::to_string).collect();
             let what = wanted.lock.as_ref().map_or_else(String::new, |lock| {
                 let LockLevel(level) = lock.level;
                 format!("{} at level {level}", lock.of)
@@ -254,7 +256,11 @@ fn once(asked: &Asked, image: &KernelImage<'_>, names: &Names) -> Fails<Sums> {
                 sums.left_out += rounds;
                 continue;
             }
-            why @ (Why::Moved(_) | Why::ListChanged | Why::TooManyThreads) => format!("{why:?}"),
+            why @ (Why::Moved(_)
+            | Why::ListChanged
+            | Why::TooManyThreads
+            | Why::ListUnreadable(_)
+            | Why::NoList) => format!("{why:?}"),
         };
         *sums.lost.entry(why).or_default() += 1
     }

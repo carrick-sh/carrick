@@ -29,6 +29,21 @@ carrick_wire::mistakes! {
     /// Somebody waits for a lock while an interrupt waits for another one, and the first of the two is named.
     TheOuterWaitCounts => ["carrick-look callers::tests::everybody_who_waits_is_added_up"
         says "who waits, and how many"];
+    /// Whoever sleeps at a gate seems to wait for a lock.
+    AnyWaitIsForALock => ["carrick-look callers::tests::a_wait_at_a_gate_is_for_no_lock"
+        says "it waits for no lock"];
+    /// The scheduler itself is never named, but whoever called it.
+    TheSchedulerNeverWantsALock => ["carrick-look callers::tests::the_scheduler_wants_locks_too"
+        says "who wants it"];
+    /// The kernel's file has no name for whoever wants the lock, and the next one seems to want it.
+    WhoeverHasNoNameVanishes => ["carrick-look callers::tests::a_caller_without_a_name_is_unknown"
+        says "who wants it"];
+    /// Nobody could follow a CPU's stack to its beginning, and it is shown as if that were all of it.
+    ACpusStackIsAlwaysWhole => ["carrick-look looker::tests::a_cut_stack_of_a_cpu_stays_cut"
+        says "how its stack ended"];
+    /// A CPU runs a program, and seems to have nothing to do.
+    AProgramIsIdle => ["carrick-look looker::tests::a_cpu_that_runs_a_program_isnt_idle"
+        says "what a CPU was doing"];
     /// Whatever type stands where the level should be is taken for one.
     AnyTypeIsALevel => ["carrick-look callers::tests::a_lock_is_known_by_its_types"
         says "nothing says it"];

@@ -60,6 +60,9 @@ carrick_wire::mistakes! {
     AStackMayStandAnywhere => ["carrick-inspect unwind::tests::a_stack_pointer_is_aligned" says "half a word"];
     /// A jump through a register counts as a call, or a push.
     AnyFfIsACall => ["carrick-inspect unwind::tests::only_a_call_is_a_call" says "which of them are calls"];
+    /// On a Mac a CPU that has nothing to do seems to be busy in the kernel.
+    NobodyIsSeenToWait => ["carrick-inspect unwind::tests::only_arm64_waits_for_an_interrupt_in_plain_sight"
+        says "WFI and two NOPs"];
     /// On arm64 each register is taken for one that a function gives back. So a caller's is a number that somebody else left there.
     EveryRegisterComesBack => ["carrick-inspect unwind::tests::arm64_has_its_own_calls_and_registers"
         says "what a function gives back"];

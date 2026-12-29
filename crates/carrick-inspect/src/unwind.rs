@@ -367,7 +367,9 @@ impl Unwind {
             let bytes = self.instructions(at, LEN)?;
             Cursor::new(bytes).take::<u32>()
         });
-        self.machine == Machine::AARCH64 && calls.any(|call| call == WFI)
+        self.machine == Machine::AARCH64
+            && calls.any(|call| call == WFI)
+            && !wrong!(NobodyIsSeenToWait)
     }
     /// Bare: the kernel's own code.
     fn instructions(&self, from: u64, len: usize) -> Option<&[u8]> {
@@ -585,6 +587,23 @@ mod tests {
         assert_eq!(called, [true, true, false], "BL, BLR and RET");
         let back = (0..=31).filter(|number| arm.is_given_back(Register(*number)));
         assert!(back.eq(19..=29), "what a function gives back");
+    }
+    /// A Mac doesn't say that a CPU sleeps. It stands at the instruction, or behind it once the interrupt has come. Arm's manual, C6.2.
+    #[test]
+    fn only_arm64_waits_for_an_interrupt_in_plain_sight() {
+        let code = [0xd503_207f_u32, 0xd503_201f, 0xd503_201f];
+        let sleeps = |machine| {
+            let bytes = code.iter().flat_map(bytes_of).copied().collect();
+            let unwind = Unwind {
+                machine,
+                code: vec![Code { from: CODE, bytes }],
+                ..Unwind::without_tables()
+            };
+            [0, 4, 8].map(|skip| unwind.waits_for_an_interrupt(KernelVa(CODE + skip)))
+        };
+        let wanted = [true, true, false];
+        assert_eq!(sleeps(Machine::AARCH64), wanted, "WFI and two NOPs");
+        assert_eq!(sleeps(Machine::X86_64), [false; 3], "KVM says it there");
     }
     /// A trap out of the kernel goes on with whoever ran there. One out of a program is the first thing in the kernel, and nobody can read
     /// that one's stack.

@@ -1,6 +1,6 @@
 //! Looks at a machine that runs, and keeps what it sees.
 use crate::{KernelThread, Look, Looks, Lost, Running, Stack, State, Why};
-use carrick_inspect::{AllThreads, BadImage, KernelImage, StackCopy, Threads, Waits};
+use carrick_inspect::{AllThreads, BadImage, KernelImage, StackCopy, StackEnd, Threads, Waits};
 use carrick_machine::{CpuId, CpuLook, Gpa, GuestRam, KernelVa, Registers, Seen, Sees, Ticks};
 use carrick_wire::{BootRecord, CrashRecord, wrong};
 use std::{
@@ -87,6 +87,34 @@ struct Stood {
     registers: Registers,
     stack: StackCopy,
 }
+impl Stood {
+    /// What it was doing. It has no `stack` if it waited for an interrupt.
+    fn shown(&self, stack: Option<Stack>) -> Look {
+        let Some(mut stack) = stack else {
+            return Look {
+                cpu: Some(self.cpu),
+                ..Look::new(self.asked, State::Idle, Stack::NONE)
+            };
+        };
+        if wrong!(ACpusStackIsAlwaysWhole) {
+            stack.end = StackEnd::Whole
+        }
+        Look {
+            cpu: Some(self.cpu),
+            thread: self.thread,
+            ..Look::new(self.asked, State::InTheKernel, stack)
+        }
+    }
+}
+/// Where a CPU stands in the kernel, or what it was doing if it wasn't there.
+fn in_the_kernel(saw: Seen) -> Result<Registers, State> {
+    match saw {
+        Seen::Idle => Err(State::Idle),
+        Seen::InAProgram if wrong!(AProgramIsIdle) => Err(State::Idle),
+        Seen::InAProgram => Err(State::InAProgram),
+        Seen::InTheKernel(registers) => Ok(*registers),
+    }
+}
 impl Looker {
     /// `image` has to be the kernel that runs in `ram`. Any file with the same loaded bytes will do, and only one with all tables can follow a stack.
     pub fn new(
@@ -127,27 +155,11 @@ impl Looker {
         seeing.looks(looks, |stood| self.followed(stood))
     }
     fn followed(&self, stood: &Stood) -> Look {
-        let Stood { asked, cpu, .. } = *stood;
         let unwind = self.threads.unwind();
-        let at = stood.registers.pc;
         // On a Mac nobody but the kernel's own code says that a CPU sleeps.
-        if unwind.waits_for_an_interrupt(at) {
-            return Look {
-                asked,
-                cpu: Some(cpu),
-                thread: None,
-                state: State::Idle,
-                stack: Stack::NONE,
-            };
-        }
-        let stack = unwind.follow(&stood.registers, &stood.stack);
-        Look {
-            asked,
-            cpu: Some(cpu),
-            thread: stood.thread,
-            state: State::InTheKernel,
-            stack,
-        }
+        let sleeps = unwind.waits_for_an_interrupt(stood.registers.pc);
+        let follow = || unwind.follow(&stood.registers, &stood.stack);
+        stood.shown((!sleeps).then(follow))
     }
     fn runs_on(&self, cpu: CpuId) -> Option<KernelThread> {
         runs_on(&self.ram, Gpa(self.record.crash), cpu)
@@ -167,25 +179,22 @@ impl Sees for Looker {
         let CpuLook {
             cpu, asked, saw, ..
         } = look;
-        let registers = match saw {
+        let saw = match saw {
             Err(why) => {
                 return self.seen().misses(asked, Why::Cpu(cpu, why));
             }
-            Ok(state @ (Seen::Idle | Seen::InAProgram)) => {
-                let (state, thread) = if state == Seen::Idle {
-                    (State::Idle, None)
-                } else {
-                    (State::InAProgram, self.runs_on(cpu))
-                };
+            Ok(saw) => in_the_kernel(saw),
+        };
+        let registers = match saw {
+            Err(state) => {
+                let runs = state == State::InAProgram;
                 return self.seen().done.push(Look {
-                    asked,
                     cpu: Some(cpu),
-                    thread,
-                    state,
-                    stack: Stack::NONE,
+                    thread: runs.then(|| self.runs_on(cpu)).flatten(),
+                    ..Look::new(asked, state, Stack::NONE)
                 });
             }
-            Ok(Seen::InTheKernel(registers)) => *registers,
+            Ok(registers) => registers,
         };
         let sp = registers.get(self.threads.unwind().stack_pointer());
         let sp = KernelVa(sp.unwrap_or_default());
@@ -207,7 +216,7 @@ impl Sees for Looker {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use carrick_inspect::{Found, KernelId, ListEnd, NoWay, OffCpu};
+    use carrick_inspect::{Cut, Found, KernelId, ListEnd, NoWay, OffCpu};
     use carrick_machine::{Missed, RAM_BASE};
 
     /// One look at all threads, for each way in which it can end. Two of them sleep or are ready, one has a CPU, and one moved. Three more were met in a
@@ -273,6 +282,33 @@ mod tests {
         }
         let wanted = all.map(|why| Lost { asked, why });
         assert_eq!(seen.lost, wanted, "what was missed");
+    }
+    /// A CPU was in the kernel, and nobody could follow its stack to the beginning. Whoever hides that shows callers as all there are.
+    #[test]
+    fn a_cut_stack_of_a_cpu_stays_cut() {
+        let stood = Stood {
+            asked: Ticks(5),
+            cpu: CpuId(1),
+            thread: Some(KernelThread(7)),
+            registers: Registers::at(KernelVa(0)),
+            stack: StackCopy::unread(KernelVa(0)),
+        };
+        for end in [StackEnd::Whole, StackEnd::Cut(Cut::NoTable)] {
+            let look = stood.shown(Some(Stack { calls: vec![], end }));
+            assert_eq!(look.stack.end, end, "how its stack ended");
+            let whose = (look.cpu, look.thread, look.state);
+            let wanted = (stood.cpu, stood.thread, State::InTheKernel);
+            assert_eq!(whose, (Some(wanted.0), wanted.1, wanted.2));
+        }
+        let sleeps = stood.shown(None);
+        assert_eq!((sleeps.state, sleeps.thread), (State::Idle, None));
+    }
+    #[test]
+    fn a_cpu_that_runs_a_program_isnt_idle() {
+        let kernel = Seen::InTheKernel(Box::new(Registers::at(KernelVa(0))));
+        let states = [Seen::Idle, Seen::InAProgram, kernel].map(|saw| in_the_kernel(saw).err());
+        let wanted = [Some(State::Idle), Some(State::InAProgram), None];
+        assert_eq!(states, wanted, "what a CPU was doing");
     }
     /// Whoever takes the looks gets those that were ready, those whose stack nobody had followed yet, and what was missed.
     #[test]
