@@ -1623,10 +1623,10 @@ impl<S: Sys> Signals<S> {
         self.timer = new;
         match new {
             RealTimer::Rings { at: Some(when), .. } => {
-                Timer::set(at, member, |member: &Member<S>| &member.timer, when)
+                Timer::set(at, member, |member: &Member<S>| member.timer.get(), when)
             }
             RealTimer::Rings { at: None, .. } | RealTimer::Off | RealTimer::HasRung { .. } => {
-                member.timer.stop(at)
+                member.timer.get().stop(at)
             }
         }
     }

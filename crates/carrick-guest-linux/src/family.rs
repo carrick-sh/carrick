@@ -17,7 +17,7 @@ use carrick_linux_abi::{
     AtItsParentsEnd, ChildDid, Errno, Group, Orphans, Pid, Sees, Session, Signal, Status,
     ThreadName, Tid, ToGroup, WaitOptions, Whom, Word, Worker,
 };
-use carrick_mem::{Map, NoMemory, Pool, Pooled, Ref, Row, Sys, Vacant};
+use carrick_mem::{Array, Map, NoMemory, Pool, Pooled, Ref, Row, Sys, Vacant};
 use carrick_sync::{
     Alert, At, AtomU64, Clock, Current, Drain, Ended, FamilyL, Gate, Killed, Law, Level, Locked,
     ObjectL, Observer, State, Timer, Top, Until,
@@ -73,7 +73,8 @@ impl<S: Sys> Families<S> {
         let signals = signal::OfProcess::new(at, signal::Whose::First)?;
         let memory = OfTheMemory::new(at, &self.memories, None)?;
         let about = Ref::new(at, &self.abouts, About::first(memory))?;
-        self.member(at, family, Pid::FIRST, signals, about)
+        let timer = AlarmsPlace::new(at)?;
+        self.member(at, family, Pid::FIRST, signals, about, timer)
     }
     // In a function of its own, or `first` would have room for the process's signals twice on its stack: once by themselves, and once in here.
     #[inline(never)]
@@ -84,7 +85,16 @@ impl<S: Sys> Families<S> {
         pid: Pid,
         signals: signal::OfProcess<S>,
         about: Ref<About<S>>,
+        timer: AlarmsPlace<S>,
     ) -> Result<Ref<Member<S>>, NoMemory> {
+        // With what counts its references, or the heap gives each process 2 KiB. Where the kernel's tests run, its locks and lists are larger.
+        #[cfg(target_os = "none")]
+        const {
+            check(
+                size_of::<Member<S>>() <= 1_024 - 32,
+                "a process's member needs more than 1 KiB",
+            )
+        }
         let member = Member {
             all: self,
             family,
@@ -92,7 +102,7 @@ impl<S: Sys> Families<S> {
             begins: Gate::new(MayBegin(true)),
             children: Gate::new(Children::new()),
             signals,
-            timer: Timer::new(),
+            timer,
             about,
         };
         Ref::new(at, &self.members, member)
@@ -1001,7 +1011,7 @@ impl<S: Sys> Known<S> {
     /// over before the next one begins. All of that needs the family's lock anyway, so it costs no time that anybody else could have used.
     fn leaves(&mut self, at: &mut At<'_, FamilyL>, who: &Member<S>, how: Status) -> AHold<S> {
         let mut hold = AHold::BEGINS;
-        who.signals.are_over(at, &who.timer);
+        who.signals.are_over(at, who.timer.get());
         let is_its = |leaving: &Leaving<S>| ptr::eq(&raw const *leaving.who, who);
         if !self.leaving.as_ref().is_some_and(is_its) {
             if !self.knows(who) {
@@ -1261,9 +1271,23 @@ pub(crate) struct Member<S: Sys> {
     /// Whoever sends it a signal finds it in the family, so they are here.
     pub(crate) signals: signal::OfProcess<S>,
     /// Where its alarm waits for its time. What it's set to is with the signals, and whoever changes it has their lock.
-    pub(crate) timer: Timer<S>,
+    pub(crate) timer: AlarmsPlace<S>,
     /// The same goes for whoever asks about it.
     pub(crate) about: Ref<About<S>>,
+}
+/// The place at a clock of a process's alarm. It has memory of its own, for with it a [`Member`] would be larger than 1 KiB, and the heap would
+/// give each process twice that, whether it ever sets an alarm or not.
+pub(crate) struct AlarmsPlace<S: Sys>(Array<Timer<S>, S>);
+impl<S: Sys> AlarmsPlace<S> {
+    fn new(at: &mut At<'_, Top>) -> Result<Self, NoMemory> {
+        let mut one = Array::new();
+        one.reserve(at, 1)?;
+        must(one.push(Timer::new()).ok(), "there is room for one");
+        Ok(AlarmsPlace(one))
+    }
+    pub(crate) fn get(&self) -> &Timer<S> {
+        must(self.0.first(), "a process has a place at a clock")
+    }
 }
 /// The time of its alarm has come, or that of an earlier one: setitimer(2).
 impl<S: Sys> Observer<Clock> for Member<S> {
@@ -1985,6 +2009,7 @@ impl<S: Sys> Member<S> {
         let first_place = signal::ThreadPlace::new(at)?;
         let about = (self.about).for_a_child(at, memory, &self.all.memories)?;
         let about = Ref::new(at, &self.all.abouts, about)?;
+        let timer = AlarmsPlace::new(at)?;
         let place = Place::new(at)?;
         let number = Vacant::new(at)?;
         let pid = (self.family.known).with(at, |known, _| known.takes_a_number(number));
@@ -1994,7 +2019,7 @@ impl<S: Sys> Member<S> {
             let its = self.signals.at_its_parents_end(at, caller);
             signals.wants_at_its_parents_end(at, Nth::FIRST, its)
         }
-        match (self.all).member(at, self.family.clone(), pid, signals, about) {
+        match (self.all).member(at, self.family.clone(), pid, signals, about, timer) {
             Ok(member) => Ok(Unborn {
                 member,
                 place,
