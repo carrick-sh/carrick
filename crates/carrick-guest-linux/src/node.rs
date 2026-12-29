@@ -9,7 +9,8 @@ use crate::{
     signal::{self, AtWait},
 };
 use carrick_files::{
-    Attr, BadImage, FileEnd, FileId, Listed, Mark, Name, PlaceCalled, ReadEnd, TreeSize, Writable,
+    Asker, Attr, BadImage, FileEnd, FileId, Listed, ListedEnd, Mark, Name, PlaceCalled, ReadEnd,
+    TreeSize, Writable,
 };
 use carrick_linux_abi::Errno;
 use carrick_mem::{
@@ -90,8 +91,8 @@ impl<S: Sys> Place<S> {
         at: &mut W,
         me: &LinuxThread<S>,
     ) -> Result<Node<S>, NodeEnd> {
-        wait_file(at, me, |tok, current, until| {
-            self.0.node().parent(tok, current, until).map(Node)
+        wait_file(at, me, |tok, asker, until| {
+            self.0.node().parent(tok, asker, until).map(Node)
         })
     }
     pub(crate) fn list<W: AtWait<S>, B>(
@@ -100,7 +101,7 @@ impl<S: Sys> Place<S> {
         me: &LinuxThread<S>,
         after: Mark,
         each: impl FnMut(&mut At<'_, W::Level>, &Current<'_, S>, Listed<'_>) -> ControlFlow<B>,
-    ) -> Result<ControlFlow<B>, NodeEnd> {
+    ) -> Result<ListedEnd<B>, NodeEnd> {
         self.node().list(at, me, after, each)
     }
     /// Bare: byte offset into the file, and count of bytes read.
@@ -197,6 +198,7 @@ impl NodeEnd {
             NodeEnd::File(FileEnd::NoMemory) => Errno::ENOMEM.into(),
             NodeEnd::File(FileEnd::Damaged) => Errno::EIO.into(),
             NodeEnd::File(FileEnd::OtherKind) => other_kind.into(),
+            NodeEnd::File(FileEnd::Gone) => Errno::ESRCH.into(),
             NodeEnd::File(FileEnd::Ended(_)) => stop("wait_until_fatal handles Ended"),
         }
     }
@@ -219,20 +221,21 @@ fn until_for_file(until: Until) -> Until {
 fn wait_file<S: Sys, W: AtWait<S>, T>(
     at: &mut W,
     me: &LinuxThread<S>,
-    mut op: impl FnMut(&mut At<'_, W::Level>, &Current<'_, S>, Until) -> Result<T, FileEnd>,
+    mut op: impl FnMut(&mut At<'_, W::Level>, &Asker<'_, S>, Until) -> Result<T, FileEnd>,
 ) -> Result<T, NodeEnd> {
     let mut non_wait = None;
     let got = signal::wait_until_fatal(at, me, |at, fatal| {
-        at.with_wait(
-            |tok, current, _, _| match op(tok, current, until_for_file(fatal.until())) {
+        at.with_wait(|tok, current, _, _| {
+            let asker = Asker::new(current, me);
+            match op(tok, &asker, until_for_file(fatal.until())) {
                 Ok(val) => Ok(Some(val)),
                 Err(FileEnd::Ended(why)) => Err(why),
                 Err(other) => {
                     non_wait = Some(other);
                     Ok(None)
                 }
-            },
-        )
+            }
+        })
     });
     match got {
         Ok(Some(val)) => Ok(val),
@@ -261,17 +264,15 @@ impl<S: Sys> Node<S> {
         at: &mut W,
         me: &LinuxThread<S>,
     ) -> Result<Attr, NodeEnd> {
-        wait_file(at, me, |tok, current, until| {
-            self.0.attr(tok, current, until)
-        })
+        wait_file(at, me, |tok, asker, until| self.0.attr(tok, asker, until))
     }
     pub(crate) fn whole_tree<W: AtWait<S>>(
         &self,
         at: &mut W,
         me: &LinuxThread<S>,
     ) -> Result<TreeSize, NodeEnd> {
-        wait_file(at, me, |tok, current, until| {
-            self.0.whole_tree(tok, current, until)
+        wait_file(at, me, |tok, asker, until| {
+            self.0.whole_tree(tok, asker.me, until)
         })
     }
     pub(crate) fn target<W: AtWait<S>>(
@@ -279,9 +280,7 @@ impl<S: Sys> Node<S> {
         at: &mut W,
         me: &LinuxThread<S>,
     ) -> Result<Bytes<S>, NodeEnd> {
-        wait_file(at, me, |tok, current, until| {
-            self.0.target(tok, current, until)
-        })
+        wait_file(at, me, |tok, asker, until| self.0.target(tok, asker, until))
     }
     /// `Ended` only comes before anything has been handed out, so retrying from `after` after a
     /// caught signal never yields a name twice.
@@ -291,10 +290,10 @@ impl<S: Sys> Node<S> {
         me: &LinuxThread<S>,
         after: Mark,
         mut each: impl FnMut(&mut At<'_, W::Level>, &Current<'_, S>, Listed<'_>) -> ControlFlow<B>,
-    ) -> Result<ControlFlow<B>, NodeEnd> {
-        wait_file(at, me, |tok, current, until| {
-            self.0.list(tok, current, after, until, |tok, one| {
-                each(tok, current, one)
+    ) -> Result<ListedEnd<B>, NodeEnd> {
+        wait_file(at, me, |tok, asker, until| {
+            self.0.list(tok, asker, after, until, |tok, one| {
+                each(tok, asker.me, one)
             })
         })
     }
@@ -347,6 +346,9 @@ impl<S: Sys> Node<S> {
         from: u64,
         into: &mut [u8],
     ) -> Result<usize, FileEnd> {
-        by.file_wait(|at, me, until| self.0.look_at(at, me, from, into, until_for_file(until)))
+        by.file_wait(|at, asker, until| {
+            self.0
+                .look_at(at, asker.me, from, into, until_for_file(until))
+        })
     }
 }

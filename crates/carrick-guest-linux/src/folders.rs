@@ -12,7 +12,7 @@ use crate::{
     node::{NodeEnd, Place},
     signal::{self, AtWait, NotYet},
 };
-use carrick_files::{FileEnd, Listed, Mark};
+use carrick_files::{FileEnd, Listed, ListedEnd, Mark};
 use carrick_kernel::{Cx, Process, Thread};
 use carrick_linux_abi::{ByteCount, EntryHead, Errno, Fd, FileKind, Inode, Position};
 use carrick_mem::{AccessError, Space, Sys, Transfer};
@@ -239,8 +239,14 @@ fn copied<S: Sys, W: AtWait<S>>(
         copy.one(tok, current, one)
     });
     let end = match end {
-        Ok(Continue(())) => End::NoMore,
-        Ok(Break(end)) => end,
+        Ok(ListedEnd::Done) => End::NoMore,
+        Ok(ListedEnd::More(next)) => {
+            if let Some(behind) = Position::new(2).and_then(|own| own.behind(next.0)) {
+                copy.behind = behind;
+            }
+            End::GoesOn
+        }
+        Ok(ListedEnd::Break(end)) => end,
         Err(why) => End::File(why),
     };
     Stretch {
@@ -323,13 +329,13 @@ fn entries<S: Sys, W: AtWait<S>>(
     folder: &Place<S>,
     from: Position,
     mut each: impl FnMut(&mut At<'_, W::Level>, &Current<'_, S>, Entry<'_>) -> ControlFlow<End>,
-) -> Result<ControlFlow<End>, NodeEnd> {
+) -> Result<ListedEnd<End>, NodeEnd> {
     const OWN: u64 = 2;
     if from == Position::START {
         let own = Entry::new(folder.id().nr, FileKind::Folder, b".", Position::new(1));
         let own = own.ok_or(NodeEnd::File(FileEnd::Damaged))?;
         if let Break(end) = at.with_wait(|tok, current, _, _| each(tok, current, own)) {
-            return Ok(Break(end));
+            return Ok(ListedEnd::Break(end));
         }
     }
     if from.get() < OWN {
@@ -340,7 +346,7 @@ fn entries<S: Sys, W: AtWait<S>>(
         let above = Entry::new(above.id().nr, FileKind::Folder, b"..", Position::new(OWN));
         let above = above.ok_or(NodeEnd::File(FileEnd::Damaged))?;
         if let Break(end) = at.with_wait(|tok, current, _, _| each(tok, current, above)) {
-            return Ok(Break(end));
+            return Ok(ListedEnd::Break(end));
         }
     }
     let after = Mark(from.get().saturating_sub(OWN));

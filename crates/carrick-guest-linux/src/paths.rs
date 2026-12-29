@@ -229,6 +229,7 @@ pub(crate) fn early<S: Sys>(
         FileEnd::NoMemory => Errno::ENOMEM.into(),
         FileEnd::Damaged => Errno::EIO.into(),
         FileEnd::OtherKind => other_kind.into(),
+        FileEnd::Gone => Errno::ESRCH.into(),
     }
 }
 

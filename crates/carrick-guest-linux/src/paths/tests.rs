@@ -37,9 +37,14 @@ impl Loader<Fake> for By<'_, '_, '_> {
     }
     fn file_wait<T>(
         &mut self,
-        mut once: impl FnMut(&mut At<'_, Top>, &Current<'_, Fake>, Until) -> Result<T, FileEnd>,
+        mut once: impl FnMut(
+            &mut At<'_, Top>,
+            &carrick_files::Asker<'_, Fake>,
+            Until,
+        ) -> Result<T, FileEnd>,
     ) -> Result<T, FileEnd> {
-        once(self.at, self.me, Until::default())
+        let asker = carrick_files::Asker::nobody(self.me);
+        once(self.at, &asker, Until::default())
     }
     fn step(&mut self) -> Result<(), Killed> {
         self.steps += 1;

@@ -174,7 +174,9 @@ fn not_run(why: NotRun) -> StartError {
 }
 fn no_file(why: WalkEnd) -> StartError {
     match why {
-        WalkEnd::Refused(Errno::ENOENT | Errno::ENOTDIR) => StartError::NotFound,
+        WalkEnd::Refused(Errno::ENOENT | Errno::ENOTDIR) | WalkEnd::File(FileEnd::Gone) => {
+            StartError::NotFound
+        }
         WalkEnd::Refused(Errno::ENOMEM) | WalkEnd::File(FileEnd::NoMemory) => StartError::NoMemory,
         WalkEnd::Killed | WalkEnd::File(FileEnd::Ended(_)) => StartError::Killed,
         WalkEnd::Refused(_) | WalkEnd::File(FileEnd::Damaged | FileEnd::OtherKind) => {
