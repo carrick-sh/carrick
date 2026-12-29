@@ -388,6 +388,8 @@ impl<S: Sys> About<S> {
     ) -> Result<Rlimit, Stays> {
         let looked = wrong!(ALimitIsWrittenInAHoldOfItsOwn).then(|| self.limit(at, what));
         S::before_a_limit_changes();
+        let looked =
+            looked.or_else(|| wrong!(ALimitIsSplitBehindTheStop).then(|| self.limit(at, what)));
         self.limits.with(at, |held, _| {
             let old = looked.unwrap_or(held.0.of(what));
             old.may_become(new).map_err(Stays::Refused)?;
