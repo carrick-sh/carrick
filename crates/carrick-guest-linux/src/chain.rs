@@ -80,12 +80,21 @@ fn interpreter_at<S: Sys>(
         loc.folder = loc.root.clone()
     }
     if wrong!(AnyInterpreterWillDo) {
-        return Ok(walk(by, from.mounts, loc, &path, Last::Follow)?
-            .there()?
-            .place
-            .into_node());
+        return any_interpreter(by, from.mounts, loc, &path);
     }
     look_up(by, from.mounts, loc, &path)
+}
+#[inline(never)]
+fn any_interpreter<S: Sys>(
+    by: &mut impl Loader<S>,
+    mounts: &Mounts<S>,
+    loc: Location<S>,
+    path: &Path<S>,
+) -> Result<Node<S>, WalkEnd> {
+    Ok(walk(by, mounts, loc, path, Last::Follow)?
+        .there()?
+        .place
+        .into_node())
 }
 
 /// The strings that a new program gets from whoever starts it.
@@ -121,6 +130,19 @@ impl<S: Sys> Front<S>
 where
     <S::A as Arch>::Regs: LinuxRegs,
 {
+    #[inline(never)]
+    fn open_all(
+        &mut self,
+        by: &mut impl Loader<S>,
+        from: &WalkFrom<'_, S>,
+        file: Node<S>,
+        path: &CStr,
+        given: &mut Given,
+    ) -> Result<(Opened<S>, Option<Opened<S>>), NotRun> {
+        let (node, program) = self.up_to_a_program(by, from, file, path, given)?;
+        let interpreter = loads(by, from, &node, &program)?;
+        Ok((program, interpreter))
+    }
     /// The first file on the way that is no script.
     fn up_to_a_program(
         &mut self,
@@ -228,8 +250,7 @@ where
             texts: Array::new(),
             count: 0,
         };
-        let (node, program) = front.up_to_a_program(by, from, file, path, given)?;
-        let interpreter = loads(by, from, &node, &program)?;
+        let (program, interpreter) = front.open_all(by, from, file, path, given)?;
         front.replaces(given);
         let mut name = ThreadName::of_program(path);
         if wrong!(AScriptIsCalledAsWhoRunsIt)

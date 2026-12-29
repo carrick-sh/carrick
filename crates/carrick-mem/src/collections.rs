@@ -688,6 +688,12 @@ impl<S: Sys> Bytes<S> {
     pub fn share<H: MayWaitForever>(self, at: &mut At<'_, H>) -> Result<Ref<Bytes<S>>, NoMemory> {
         Ref::new(at, &S::memory().bytes, self)
     }
+    /// Adopts an existing byte array without copying.
+    ///
+    /// Bare: bytes that mean something only to whoever wants them kept.
+    pub fn from_array(bytes: Array<u8, S>) -> Bytes<S> {
+        Bytes { bytes }
+    }
 }
 impl<S: Sys> Deref for Bytes<S> {
     /// Bare: bytes that mean something only to whoever wanted them kept.
