@@ -1,15 +1,15 @@
 //! Looks at a machine that runs, and keeps what it sees.
-use crate::{Look, Looks, Lost, Running, Stack, State, Why};
-use carrick_inspect::{AllThreads, BadImage, KernelImage, Threads, Waits};
-use carrick_machine::{Gpa, GuestRam, Ticks};
-use carrick_wire::{BootRecord, wrong};
+use crate::{KernelThread, Look, Looks, Lost, Running, Stack, State, Why};
+use carrick_inspect::{AllThreads, BadImage, KernelImage, StackCopy, Threads, Waits};
+use carrick_machine::{CpuId, CpuLook, Gpa, GuestRam, KernelVa, Registers, Seen, Sees, Ticks};
+use carrick_wire::{BootRecord, CrashRecord, wrong};
 use std::{
     mem::take,
     num::NonZeroU64,
-    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    sync::{Arc, Mutex, MutexGuard, PoisonError, atomic::Ordering::Relaxed},
 };
 
-/// The machine runs on while it looks. A thread that got a CPU meanwhile is lost, and it says so.
+/// It copies a CPU's stack while that CPU stands still, and follows it later. So a CPU stands as long as that copy takes, and no longer.
 pub struct Looker {
     threads: Threads,
     ram: Arc<GuestRam>,
@@ -21,6 +21,8 @@ pub struct Looker {
 #[derive(Default)]
 struct Seeing {
     done: Vec<Look>,
+    /// Nobody has followed these yet.
+    stood: Vec<Stood>,
     lost: Vec<Lost>,
 }
 impl Seeing {
@@ -54,6 +56,13 @@ impl Seeing {
         self.lost.extend(lost.map(|why| Lost { asked, why }))
     }
 }
+struct Stood {
+    asked: Ticks,
+    cpu: CpuId,
+    thread: Option<KernelThread>,
+    registers: Registers,
+    stack: StackCopy,
+}
 impl Looker {
     /// `image` has to be the kernel that runs in `ram`. Any file with the same loaded bytes will do, and only one with all tables can follow a stack.
     pub fn new(
@@ -81,19 +90,102 @@ impl Looker {
         let all = self.threads.look(&Running(&self.ram), free);
         self.seen().threads(asked, all)
     }
+    /// Whoever asks was held up, and notices it now: so many rounds were due meanwhile, and nobody was asked.
+    ///
+    /// Bare: a count of rounds.
+    pub fn leaves_out(&self, now: Ticks, rounds: u64) {
+        let why = Why::LeftOut(rounds);
+        self.seen().lost.push(Lost { asked: now, why })
+    }
     /// All that it has seen since the last time.
     pub fn taken(&self) -> Looks {
-        let Seeing { done, lost } = take(&mut *self.seen());
+        let Seeing { done, stood, lost } = take(&mut *self.seen());
+        let mut seen = done;
+        seen.extend(stood.into_iter().map(|stood| self.followed(&stood)));
         let mut looks = Looks::new(self.kernel, self.counter_hz);
-        (looks.seen, looks.lost) = (done, lost);
+        (looks.seen, looks.lost) = (seen, lost);
         looks
+    }
+    fn followed(&self, stood: &Stood) -> Look {
+        let Stood { asked, cpu, .. } = *stood;
+        let unwind = self.threads.unwind();
+        let at = stood.registers.pc;
+        // On a Mac nobody but the kernel's own code says that a CPU sleeps.
+        if unwind.waits_for_an_interrupt(at) {
+            return Look {
+                asked,
+                cpu: Some(cpu),
+                thread: None,
+                state: State::Idle,
+                stack: Stack::NONE,
+            };
+        }
+        let stack = unwind.follow(&stood.registers, &stood.stack);
+        Look {
+            asked,
+            cpu: Some(cpu),
+            thread: stood.thread,
+            state: State::InTheKernel,
+            stack,
+        }
+    }
+    /// The kernel leaves the number there while the thread runs, and 0 while none does.
+    fn runs_on(&self, CpuId(cpu): CpuId) -> Option<KernelThread> {
+        let size = size_of::<CrashRecord>() as u64;
+        let skip = u64::from(cpu).checked_mul(size)?;
+        let at = Gpa(self.record.crash.checked_add(skip)?);
+        let record = self.ram.bytes(at, size).ok()?;
+        let thread = record.view::<CrashRecord>(0)?.thread.load(Relaxed);
+        (thread != 0).then_some(KernelThread(thread))
+    }
+}
+impl Sees for Looker {
+    fn saw(&self, look: CpuLook) {
+        let CpuLook {
+            cpu, asked, saw, ..
+        } = look;
+        let registers = match saw {
+            Err(why) => {
+                let why = Why::Cpu(cpu, why);
+                return self.seen().lost.push(Lost { asked, why });
+            }
+            Ok(state @ (Seen::Idle | Seen::InAProgram)) => {
+                let (state, thread) = if state == Seen::Idle {
+                    (State::Idle, None)
+                } else {
+                    (State::InAProgram, self.runs_on(cpu))
+                };
+                return self.seen().done.push(Look {
+                    asked,
+                    cpu: Some(cpu),
+                    thread,
+                    state,
+                    stack: Stack::NONE,
+                });
+            }
+            Ok(Seen::InTheKernel(registers)) => *registers,
+        };
+        let sp = registers.get(self.threads.unwind().stack_pointer());
+        let sp = KernelVa(sp.unwrap_or_default());
+        let root = self.threads.root();
+        // On its way in from a program, a CPU still has that one's stack.
+        let stack = StackCopy::of(&Running(&self.ram), root, sp);
+        let stack = stack.unwrap_or_else(|_| StackCopy::unread(sp));
+        let thread = self.runs_on(cpu);
+        self.seen().stood.push(Stood {
+            asked,
+            cpu,
+            thread,
+            registers,
+            stack,
+        })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::KernelThread;
+
     use carrick_inspect::{Found, ListEnd, NoWay, OffCpu};
 
     /// One look at all threads, for each way in which it can end. Two of them sleep or are ready, one has a CPU, and one moved. Three more were met in a

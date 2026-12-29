@@ -1,4 +1,4 @@
-//! What the host's own looks at a kernel say (#5429): where its threads sleep, and what a place in it is called.
+//! What the host's own looks at a kernel say (#5429): where its threads sleep, what a place in it is called, and who waits for the kernel's one lock.
 //!
 //! The kernel here is the one with the toy in it, and its file has all names in it.
 #![cfg(any(
@@ -198,4 +198,71 @@ fn only_a_file_with_names_has_the_tables() {
     assert!(has_tables(&named), "nobody could follow a stack");
     let ships = build_kernel_as("release", kernel, kernel);
     assert!(!has_tables(&ships), "the file that ships has the tables");
+}
+
+/// The soft CPU can't say yet where it is.
+#[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+mod at_the_cpus {
+    use super::*;
+    use carrick_ladder::programs::{TOY as PROGRAMS, TargetArch, committed_bytes};
+    use carrick_look::{Lock, LockLevel, Looks, waiters};
+    use carrick_machine::Sees;
+    use carrick_sync::{FamilyL, Level, is_apart};
+
+    fn jams() -> LaunchSpec {
+        let host = TargetArch::host().expect("one of our two CPUs");
+        let spec = PROGRAMS.iter().find(|spec| spec.name == "toy_jams");
+        let code = committed_bytes(spec.expect("it is on the list"), host);
+        LaunchSpec::new(TOY, code.expect("its code"))
+    }
+    impl Watched {
+        /// One question to each CPU, and all of the answers.
+        fn at_cpus(&self) -> Looks {
+            let to: Arc<dyn Sees> = self.looker.clone();
+            self.inside.ask_cpus(&to).expect("this machine can say it");
+            let mut all = self.looker.taken();
+            self.until(|| {
+                let mut more = self.looker.taken();
+                all.seen.append(&mut more.seen);
+                all.lost.append(&mut more.lost);
+                all.seen.len() + all.lost.len() == 2
+            });
+            assert_eq!(all.lost, [], "each CPU says where it is");
+            all
+        }
+    }
+
+    /// One program has the kernel's lock and never gives it back. Another one wants it, on the machine's other CPU, and so it waits there for good. The
+    /// looks say who wanted it: neither the lock's own functions nor whoever takes one for somebody else.
+    #[test]
+    fn whoever_waits_for_the_lock_has_a_name() {
+        LazyLock::force(&KERNEL);
+        alone(LIMIT, || {
+            let all = Watched::new();
+            let programs = [(); 2].map(|()| all.machine.run(jams()).expect("a launch"));
+            // Before both are there, nobody waits for longer than a moment.
+            all.until(|| {
+                all.at_cpus().seen.iter().any(|look| {
+                    let functions = functions(&all.names, look);
+                    short(&functions).contains(&"wants_the_lock")
+                })
+            });
+            for _ in 0..10 {
+                let looks = all.at_cpus();
+                let found = waiters(&looks, &all.names, 2);
+                assert_eq!((found.looks, found.waited), (2, 1), "{found:?}");
+                let by: Vec<_> = found.by.keys().map(|by| short(&by.callers)).collect();
+                assert_eq!(by, [["wants_the_lock", "jam"]], "who waits for it");
+                let locks: Vec<_> = found.by.keys().map(|by| by.lock.clone()).collect();
+                let one = Lock {
+                    level: LockLevel(FamilyL::RANK),
+                    of: "Family".into(),
+                };
+                assert_eq!(locks, [Some(one)], "which lock it is");
+                assert!(!is_apart::<FamilyL>(), "the kernel's one lock");
+                assert!(found.cut.is_empty(), "each stack is whole: {found:?}");
+            }
+            drop(programs);
+        })
+    }
 }
