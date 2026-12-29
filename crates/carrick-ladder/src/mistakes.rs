@@ -323,6 +323,8 @@ carrick_wire::mistakes! {
     EverythingIsNear => ["carrick-ladder reach::tests::a_change_is_about_some_of_what_it_reaches" says "it is about these"];
     /// Pull requests leave out what they can't reach, and nobody notices that the night doesn't try it either.
     NobodyTriesThemAll => ["carrick-ladder every_part_is_started" says "nobody tries what they leave out"];
+    /// The job that tries the mistakes leaves a part out, or is green though one of them is red. Nobody notices.
+    WhoTriesThemMayBeExcused => ["carrick-ladder whoever_tries_the_mistakes_has_no_excuse" says "nobody notices"];
     /// A new program is tried at some places like all the others, so another choice makes the next pull request red.
     ChanceDecidesAboutNewOnes => ["carrick-ladder named::tests::a_new_program_runs_alone_too" says "chance decides about a new one"];
     /// Each part of a run tries every case of a new program alone, and not only its share. For one with a long case that takes a part past its limit.
