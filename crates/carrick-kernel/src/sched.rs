@@ -593,7 +593,7 @@ unsafe impl<A: Arch> Platform for Real<A> {
         }
     }
     /// No slice ends before others want the CPU, so this is mostly a look at one number.
-    fn pauses_in_a_wait(at: &mut At<'_, Top>) {
+    fn pauses_in_a_wait(at: &mut At<'_, ChangeL>) {
         <Self as Sys>::pauses(&mut at.lend())
     }
     fn try_again(tries: u32) -> bool {

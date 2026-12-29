@@ -179,6 +179,21 @@ carrick_wire::mistakes! {
     /// Waiting on several, leaves only the gate that won.
     AnyStays => ["carrick-sync model::threads::many::any"
         says "I6: a waiter went away while it was in a queue"];
+    /// A watch has something as it joins, and the wait forgets that it has joined it.
+    AReadyWatchIsntRemembered => ["carrick-sync model::threads::many::own_gate_beside_a_ready_watch"
+        says "I3: a wait has joined a place that its word doesn't know"];
+    /// One watch is listed twice, and nobody looks whether the wait has it already.
+    NobodyNoticesASecondListing => ["carrick-sync model::threads::many::one_watch_twice"
+        says "I6: a place joined two queues"];
+    /// A watch forgets its old result before anybody looks whether the wait has it already. By then a grant may be writing there.
+    ASecondListingForgetsTheFirst => ["carrick-sync model::threads::many::one_watch_granted_and_listed_again"
+        says "Causality violation: Concurrent"];
+    /// The set is asked for each watch once more, to leave it.
+    TheSetIsAskedAgain => ["carrick-sync model::threads::many::a_set_gives_another_watch"
+        says "I6: a place leaves a queue that it never joined"];
+    /// The word has the last place first, and the winner's number is counted as if the first came first.
+    TheWinnerIsCountedFromTheFront => ["carrick-sync model::threads::many::any"
+        says "assertion `left == right` failed"];
     /// A thread that waits for several lines up, and nobody hears that somebody waits for this.
     AWatchAsksNobody => ["carrick-sync model::threads::many::whoever_lines_up_among_several_is_heard"
         says "I2: somebody waits for what is there"];

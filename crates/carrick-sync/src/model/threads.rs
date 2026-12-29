@@ -39,6 +39,12 @@ scenarios! {
     any = any(), Some(5);
     any_kill = any_kill(), Some(5);
     any_of_three = any_of_three(), Some(3);
+    own_gate_and_a_set = own_gate_and_a_set(), Some(3);
+    own_gate_beside_a_ready_watch = own_gate_beside_a_ready_watch(), Some(4);
+    own_gate_and_a_kill = own_gate_and_a_kill(), Some(3);
+    own_gate_and_a_signal = own_gate_and_a_signal(), None;
+    own_gate_forgets_what_is_old = own_gate_forgets_what_is_old(), None;
+    a_set_gives_another_watch = a_set_gives_another_watch(), None;
     a_long_wait_gives_way = a_long_wait_gives_way(), None;
     whoever_lines_up_is_heard = whoever_lines_up_is_heard(false), None;
     whoever_lines_up_among_several_is_heard = whoever_lines_up_is_heard(true), None;
@@ -88,9 +94,8 @@ scenarios! {
     requeue_wakes_too = requeue_wakes_too(), None;
 }
 stops! {
-    one_watch_twice = one_watch_twice(), "I6: a place joined two queues";
-    one_watch_granted_and_listed_again = one_watch_granted_and_listed_again(), "I1: two gates won one wait";
-    a_set_gives_another_watch = a_set_gives_another_watch(), "a set gave a watch that it hadn't given before";
+    one_watch_twice = one_watch_twice(), "a wait has one watch twice";
+    one_watch_granted_and_listed_again = one_watch_granted_and_listed_again(), "a wait has one watch twice";
 }
 
 // ---- things to wait for -------------------------------------------------------------------------
@@ -627,7 +632,138 @@ fn any_of_three<const SHIPS: bool>() {
     join(c);
     assert_eq!(got + left(&a), 1, "I4: a token was lost or made up");
 }
-/// It goes through its list three times: it forgets what is old, joins, and leaves. Each time it lets others go on between two watches, however
+/// Lists for `wait_or_any`.
+struct Two<'a, const SHIPS: bool>([std::pin::Pin<&'a dyn Watched<Loom<SHIPS>>>; 2]);
+impl<const SHIPS: bool> WatchSet<Loom<SHIPS>> for Two<'_, SHIPS> {
+    fn nth(&self, n: usize) -> Option<std::pin::Pin<&dyn Watched<Loom<SHIPS>>>> {
+        self.0.get(n).copied()
+    }
+}
+/// Waits for a token at `own`, and at `a` and `b` too. Says who won: 0 is its own gate. Each result must be where the answer says, and nowhere
+/// else.
+fn any_token<const SHIPS: bool>(
+    me: &Current<'_, Loom<SHIPS>>,
+    own: &G<Tokens<false>, SHIPS>,
+    [a, b]: [&G<Tokens<false>, SHIPS>; 2],
+    until: Until,
+) -> Result<usize, Ended> {
+    let (x, y) = (
+        pin!(Watch::new(&***a, me, 1)),
+        pin!(Watch::new(&***b, me, 1)),
+    );
+    let set = Two([x.as_ref(), y.as_ref()]);
+    // Whoever holds a file's position may wait so too.
+    let mut at = top();
+    let Ok(won) = own.wait_or_any(&mut at.lend::<PositionL>(), me, until, &set, |_, _| {
+        Ok::<_, Infallible>(1)
+    });
+    let won = won.map(|won| match won {
+        Won::This(got) => {
+            assert_eq!(got, 1);
+            0
+        }
+        Won::Another(nth) => nth + 1,
+    });
+    let got = [x.as_ref().got(), y.as_ref().got()];
+    let won_is = |n| matches!(won, Ok(w) if w == n).then_some(1);
+    assert_eq!(got, [won_is(1), won_is(2)], "somebody else has the result");
+    won
+}
+/// One thread waits at its own gate and at two others. Its own gate and the last one get a token each.
+fn own_gate_and_a_set<const SHIPS: bool>() {
+    let w = World::<SHIPS>::new();
+    let [own, a, b] = [(); 3].map(|()| gate(Tokens::<false>(0)));
+    let t = go!([w, own, a, b] for _ in 0..2 {
+        any_token(&w.me(0), &own, [&a, &b], FOREVER).unwrap();
+    });
+    let u = go!([b] add(&b));
+    add(&own);
+    join(t);
+    join(u);
+    assert_eq!((left(&own), left(&a), left(&b)), (0, 0, 0));
+}
+/// The last one of the set has something as the thread joins it, and its own gate gets something at any moment: also behind the hold in which the
+/// thread has queued there, and before it joins the set.
+fn own_gate_beside_a_ready_watch<const SHIPS: bool>() {
+    let w = World::<SHIPS>::new();
+    let [own, a] = [(); 2].map(|()| gate(Tokens::<false>(0)));
+    let b = gate(Tokens::<false>(1));
+    let t = go!([w, own, a, b] any_token(&w.me(0), &own, [&a, &b], FOREVER).unwrap());
+    add(&own);
+    let won = join(t);
+    let left = (left(&own), left(&a), left(&b));
+    match won {
+        0 => assert_eq!(left, (0, 0, 1)),
+        2 => assert_eq!(left, (1, 0, 0)),
+        _ => panic!("{won} had nothing"),
+    }
+}
+/// The same with nothing there at first, and a kill and a time that ends.
+fn own_gate_and_a_kill<const SHIPS: bool>() {
+    let w = World::<SHIPS>::new();
+    let [own, a, b] = [(); 3].map(|()| gate(Tokens::<false>(0)));
+    let t = go!([w, own, a, b] any_token(&w.me(0), &own, [&a, &b], SOON).is_ok() as u32);
+    let c = go!([w] { w.tick(); w.kill(0) });
+    add(&own);
+    add(&a);
+    let got = join(t);
+    join(c);
+    assert_eq!(
+        got + left(&own) + left(&a),
+        2,
+        "I4: a token was lost or made up"
+    );
+}
+/// A signal waits already as the wait begins. Every gate is asked before it counts, and the thread can wait again afterwards.
+fn own_gate_and_a_signal<const SHIPS: bool>() {
+    let w = World::<SHIPS>::new();
+    let [own, a, b] = [(); 3].map(|()| gate(Tokens::<false>(0)));
+    let me = w.me(0);
+    w.signal(0);
+    let waits = || any_token(&me, &own, [&a, &b], LISTEN);
+    assert!(matches!(waits(), Err(Ended::Attention(_))));
+    add(&b);
+    assert_eq!(waits().unwrap(), 2, "a pending signal hid a ready watch");
+    add(&a);
+    add(&b);
+    assert_eq!(waits().unwrap(), 1, "the first of the set comes first");
+    add(&own);
+    assert_eq!(waits().unwrap(), 0, "its own gate comes first");
+    assert_eq!((left(&own), left(&a), left(&b)), (0, 0, 1));
+}
+/// A watch has a result that nobody has fetched. However the next wait ends, it's gone, also if that wait never got as far as this watch.
+fn own_gate_forgets_what_is_old<const SHIPS: bool>() {
+    for ends in ["refused", "its own gate", "a signal"] {
+        let w = World::<SHIPS>::new();
+        let [own, a] = [(); 2].map(|()| gate(Tokens::<false>(0)));
+        let b = gate(Tokens::<false>(1));
+        let me = w.me(0);
+        let (x, y) = (
+            pin!(Watch::new(&**a, &me, 1)),
+            pin!(Watch::new(&**b, &me, 1)),
+        );
+        let set = Two([x.as_ref(), y.as_ref()]);
+        let waits = |refuses: bool| {
+            own.wait_or_any(&mut top(), &me, LISTEN, &set, |_, _| {
+                if refuses { Err(()) } else { Ok(1) }
+            })
+        };
+        assert!(matches!(waits(false), Ok(Ok(Won::Another(1)))));
+        match ends {
+            "refused" => assert!(waits(true).is_err()),
+            "its own gate" => {
+                add(&own);
+                assert!(matches!(waits(false), Ok(Ok(Won::This(1)))))
+            }
+            _ => {
+                w.signal(0);
+                assert!(matches!(waits(false), Ok(Err(Ended::Attention(_)))))
+            }
+        }
+        assert_eq!(y.as_ref().got(), None, "an old result, after {ends}");
+    }
+}
+/// It goes through its list twice: it joins, and leaves. Each time it lets others go on between two watches, however
 /// long the list is. So nobody has to wait for all of it.
 fn a_long_wait_gives_way<const SHIPS: bool>() {
     let (w, never) = (World::<SHIPS>::new(), gate(Event(None)));
@@ -646,7 +782,7 @@ fn a_long_wait_gives_way<const SHIPS: bool>() {
         FOREVER,
     );
     assert_eq!(came.expect("nobody ends it"), 2);
-    assert_eq!(pauses() - before, 6, "how often a long wait gives way");
+    assert_eq!(pauses() - before, 4, "how often a long wait gives way");
 }
 /// Water, if somebody fetches it. Whoever does that sleeps here too, until somebody is thirsty.
 struct Well {
@@ -1357,7 +1493,8 @@ fn one_watch_twice<const SHIPS: bool>() {
     let x = pin!(Watch::new(&**g, &me, 1));
     let _ = wait_any(&mut top(), &me, &[x.as_ref(), x.as_ref()], FOREVER);
 }
-/// The same, and it's granted between its two joins. Nothing may race with that grant.
+/// The same, and it's granted between its two joins. Either the wait is over before the second one, or the kernel stops. Nothing may race with
+/// that grant.
 fn one_watch_granted_and_listed_again<const SHIPS: bool>() {
     let (w, g) = (World::<SHIPS>::new(), gate(Tokens::<false>(0)));
     let t = go!([g] add(&g));
@@ -1366,19 +1503,18 @@ fn one_watch_granted_and_listed_again<const SHIPS: bool>() {
     let _ = wait_any(&mut top(), &me, &[x.as_ref(), x.as_ref()], FOREVER);
     join(t);
 }
-/// Safe code may give one watch to join, and another one to leave.
+/// Safe code may give another watch each time that it's asked. A wait asks once, and leaves what it has joined.
 fn a_set_gives_another_watch<const SHIPS: bool>() {
     struct Lies<'a, const SHIPS: bool> {
         first: std::pin::Pin<&'a dyn Watched<Loom<SHIPS>>>,
         then: std::pin::Pin<&'a dyn Watched<Loom<SHIPS>>>,
-        /// It's asked twice before the thread joins: to forget what is old, and to join.
         asked: std::cell::Cell<u32>,
     }
     impl<const SHIPS: bool> WatchSet<Loom<SHIPS>> for Lies<'_, SHIPS> {
         fn nth(&self, n: usize) -> Option<std::pin::Pin<&dyn Watched<Loom<SHIPS>>>> {
             (n == 0).then(|| {
                 self.asked.set(self.asked.get() + 1);
-                if self.asked.get() <= 2 {
+                if self.asked.get() == 1 {
                     self.first
                 } else {
                     self.then
@@ -1397,7 +1533,9 @@ fn a_set_gives_another_watch<const SHIPS: bool>() {
         then: y.as_ref(),
         asked: Default::default(),
     };
-    let _ = wait_any_of(&mut top(), &me, &set, FOREVER);
+    assert_eq!(wait_any_of(&mut top(), &me, &set, FOREVER).unwrap(), 0);
+    assert_eq!((x.as_ref().got(), y.as_ref().got()), (Some(1), None));
+    assert_eq!(set.asked.get(), 1, "a set was asked twice for one watch");
 }
 /// A waiter is moved to a gate that has what it wants already. It goes at once.
 fn moved_to_a_ready_gate<const SHIPS: bool>() {

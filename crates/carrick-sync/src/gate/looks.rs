@@ -75,7 +75,7 @@ unsafe impl Platform for Alone {
         unreachable!("somebody asks for a clock")
     }
     fn time_was_set(_: &Timers<Alone>, _: AlarmIs) {}
-    fn pauses_in_a_wait(_: &mut At<'_, Top>) {}
+    fn pauses_in_a_wait(_: &mut At<'_, ChangeL>) {}
     fn try_again(_: u32) -> bool {
         false
     }
@@ -115,7 +115,10 @@ impl<T: State, L: Spin> Sleeper<T, L> {
         // SAFETY: nobody else is this thread.
         let me = unsafe { Current::new(&it.word) };
         // SAFETY: whoever drops it calls `goes` before that.
-        !unsafe { gate.join(&mut top(), &me, Source::Gate, self.place(), want) }
+        !unsafe {
+            it.word.joins(&self.place());
+            gate.join(&mut top(), &me, Source::Gate, self.place(), want)
+        }
     }
     /// Its wait is over from now on, and it still stands in the queue.
     fn is_told(&self) {
@@ -123,7 +126,9 @@ impl<T: State, L: Spin> Sleeper<T, L> {
     }
     /// It leaves the queue, and says whether it got what it wanted.
     fn goes(self: Pin<&Self>) -> bool {
-        let got = leave(self.place(), &mut top()).is_some();
+        // SAFETY: nobody else is this thread.
+        let me = unsafe { Current::new(&self.get_ref().word) };
+        let got = leaves(&me, self.place(), &mut top()).is_some();
         let (_, _) = self.word.disarm();
         self.word.take_attention();
         got

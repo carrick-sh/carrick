@@ -324,7 +324,7 @@ unsafe impl<const SHIPS: bool> Platform for Loom<SHIPS> {
     fn stumbles(what: Stumble) -> bool {
         matches!(what, Stumble::WaitOnce) && WAIT_ONCE.replace(false)
     }
-    fn pauses_in_a_wait(_: &mut At<'_, Top>) {
+    fn pauses_in_a_wait(_: &mut At<'_, ChangeL>) {
         PAUSES.set(PAUSES.get().wrapping_add(1));
         yield_now()
     }
