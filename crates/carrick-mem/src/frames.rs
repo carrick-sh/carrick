@@ -2357,7 +2357,9 @@ pub(crate) fn gives_soon<S: Sys>() {
 /// This CPU's list is empty. Whoever waits for a CPU with a pocket waits for its answer, and so there is mostly nothing to say here.
 fn all_is_back<S: Sys>(at: &mut At<'_, Drain>) {
     let frames = &S::memory().frames;
-    if frames.has_to_say() {
+    // A CPU without a pocket has set its bit in [`gives_soon`], so it has no need to look.
+    let has_a_pocket = S::with_pocket(|its| its.is_marked) == Some(true);
+    if !has_a_pocket || frames.has_to_say() {
         frames.free.with(at, |free, _| gave_all(free))
     }
 }
