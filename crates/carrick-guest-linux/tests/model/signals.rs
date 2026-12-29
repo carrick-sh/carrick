@@ -4,8 +4,9 @@
 //! **The process here is a sketch,** with only what the table needs. Its first thread sends, and blocks everything. An older thread and
 //! another one are beside it. The threads' words, their sleep and the lock are the kernel's own. These are its rules:
 //!
-//! 1. Whoever sends puts the signal down, and asks one thread after the other, the oldest first, one for each hold. That ends with the first
-//!    one that hears of it, or for which it's gone, and also if somebody has taken it meanwhile.
+//! 1. Whoever sends asks at the door first: a signal that does nothing, and that the first thread lets through, is gone. Otherwise the
+//!    signal is put down, and one thread after the other is asked, the oldest first, one for each hold. That ends with the first one that
+//!    hears of it, or for which it's gone, and also if somebody has taken it meanwhile.
 //! 2. A thread in the call takes its alert, and looks in one hold: for the lowest signal that it waits for, then for what it lets through, then
 //!    whether its time is over. Only if there is nothing does it say what it waits for, in that same hold, and sleep.
 //! 3. Whoever gets a signal from the call waits for nothing from that hold on. In the same hold it asks the table about itself, and what is left
@@ -13,10 +14,12 @@
 //! 4. What goes by there goes to the others, as from a sender. So does what a thread was told of that is killed in the call.
 //!
 //! **The check never asks the table.** It has its own words for each row, and they are what real Linux has said. And whoever sleeps in the
-//! end must not sleep beside a signal that it waits for or lets through.
+//! end must not sleep beside a signal that it waits for or lets through. The signal that a scenario is about comes once, so two threads
+//! never have it.
 //!
 //! **What this leaves out.** A mask that changes, `SIG_IGN` meanwhile, signals for one thread, a sleep where no handler can run, and queues.
-//! Those come with the code. A time that is over is an alert here.
+//! Those come with the code. A time that is over is an alert here. That the oldest one is asked first is a rule here that nothing checks: the
+//! programs of the ladder do, once the code is there.
 use super::{
     platform::{Loom, Seat, World, cpu, join, top, whole},
     told::{Does, Ear},
@@ -42,10 +45,15 @@ carrick_kernel::scenarios! {
     an_end_and_it_waits = passed_on::<SHIPS, END, WAITS>, Some(2);
     an_end_and_it_lets_through = passed_on::<SHIPS, END, LETS_THROUGH>, Some(2);
     an_end_and_it_does_both = passed_on::<SHIPS, END, DOES_BOTH>, Some(2);
+    a_core_and_it_lets_through = passed_on::<SHIPS, CORE, LETS_THROUGH>, Some(2);
+    a_core_and_it_does_both = passed_on::<SHIPS, CORE, DOES_BOTH>, Some(2);
+    nobody_wants_it_at_the_door = at_the_door::<SHIPS>, Some(2);
     a_time_ends_beside_one_that_waits = a_time_ends::<SHIPS, WAITS>, Some(2);
     a_time_ends_beside_a_handler = a_time_ends::<SHIPS, LETS_THROUGH>, Some(2);
     a_kill_beside_one_that_waits = a_kill::<SHIPS, WAITS>, Some(2);
     a_kill_beside_a_handler = a_kill::<SHIPS, LETS_THROUGH>, Some(2);
+    one_that_waits_behind_a_dead_one = a_kill_first::<SHIPS, WAITS>, Some(2);
+    a_handler_behind_a_dead_one = a_kill_first::<SHIPS, LETS_THROUGH>, Some(2);
     an_answer_beside_a_handler = an_answer_beside_a_handler::<SHIPS>, Some(3);
     an_answer_beside_nothing = an_answer_beside_nothing::<SHIPS>, Some(3);
 }
@@ -55,6 +63,8 @@ type Kind = u8;
 const NOTHING: Kind = 0;
 const HANDLER: Kind = 1;
 const END: Kind = 2;
+/// It ends the process too, but the thread that takes it does that.
+const CORE: Kind = 3;
 /// What the other thread is like.
 type Row = u8;
 const BLOCKS: Row = 0;
@@ -135,7 +145,7 @@ impl<const SHIPS: bool> Process<SHIPS> {
         let blocks_all = Ear {
             blocks: SignalSet::EVERY,
             waits_for: SignalSet::EMPTY,
-            hears_only_an_end: false,
+            runs_no_handler: false,
         };
         let lets_through = its(row == LETS_THROUGH || row == DOES_BOTH);
         let other = Ear {
@@ -150,6 +160,7 @@ impl<const SHIPS: bool> Process<SHIPS> {
                 does: Does {
                     runs_a_handler: its(kind == HANDLER),
                     nothing: its(kind == NOTHING),
+                    ends: its(kind == END),
                 },
                 ears: [blocks_all, blocks_all, other],
                 got: None,
@@ -179,13 +190,8 @@ impl<const SHIPS: bool> Process<SHIPS> {
         let answer = ear.asks(these, all.does);
         all.waiting = all.waiting.without(answer.gone);
         if !answer.hears.is_empty() {
-            // Whoever sends one that ends the process does that itself, also if this thread waits for it.
-            let mut ends = answer.hears.without(ear.blocks);
-            ends = ends.without(all.does.runs_a_handler);
-            if !wrong!(WhateverIsWaitedForEnds) {
-                ends = ends.without(all.does.nothing)
-            }
-            if is_sent && !ends.is_empty() {
+            // Whoever passes one on ends nothing. Then this thread does it, or its call gets the signal.
+            if is_sent && !ear.ends(answer.hears, all.does).is_empty() {
                 self.ends(all, at)
             } else {
                 self.word(who).post(at, SIGNAL)
@@ -210,12 +216,16 @@ impl<const SHIPS: bool> Process<SHIPS> {
             })
         }
     }
-    /// The first thread blocks everything, so a signal that does nothing waits too.
+    /// The first thread is the one that sends. It's asked at the door, and then only the others are.
     fn sends(&self, signal: Signal) {
-        self.signals.with(&mut top(), |all, _| {
-            all.waiting = all.waiting.with(signal.into())
+        let these = self.signals.with(&mut top(), |all, _| {
+            if all.ears[Who::Sender as usize].has_no_use(signal, all.does) {
+                return SignalSet::EMPTY;
+            }
+            all.waiting = all.waiting.with(signal.into());
+            signal.into()
         });
-        self.asks_the_others(Who::Sender, signal.into(), true)
+        self.asks_the_others(Who::Sender, these, true)
     }
     /// It waits for these. `None` is any other sleep. That one hears only of what its thread lets through, and doesn't look before it sleeps.
     fn sleeps(&self, who: Who, set: Option<SignalSet>) -> Came {
@@ -273,10 +283,15 @@ impl<const SHIPS: bool> Process<SHIPS> {
             if !is_later {
                 ear.waits_for = SignalSet::EMPTY
             }
-            match came {
-                Some(Came::Got(IT)) => all.got = Some(who),
-                Some(Came::AHandler) => all.ran = Some(who),
-                _ => {}
+            if matches!(came, Some(Came::Got(IT) | Came::AHandler)) {
+                let is_first = all.got.is_none() && all.ran.is_none();
+                assert!(is_first, "one signal is given to two threads");
+                let has = if came == Some(Came::AHandler) {
+                    &mut all.ran
+                } else {
+                    &mut all.got
+                };
+                *has = Some(who)
             }
             let its_own = all.ears[who as usize].asks(all.waiting, all.does);
             if !wrong!(ItForgetsWhatItLetsThrough) {
@@ -311,7 +326,9 @@ impl<const SHIPS: bool> Process<SHIPS> {
     }
     fn takes(all: &mut Signals, set: SignalSet) -> Option<Came> {
         let signal = all.waiting.and(set).lowest()?;
-        all.waiting = all.waiting.without(signal.into());
+        if !wrong!(ItIsTakenAndStillWaits) {
+            all.waiting = all.waiting.without(signal.into())
+        }
         Some(Came::Got(signal))
     }
     /// As every sleep does it.
@@ -337,7 +354,9 @@ impl<const SHIPS: bool> Process<SHIPS> {
     fn leaves(&self, who: Who) {
         let left = self.signals.with(&mut top(), |all, _| {
             let ear = &mut all.ears[who as usize];
-            ear.waits_for = SignalSet::EMPTY;
+            if !wrong!(ADeadOneStillWaits) {
+                ear.waits_for = SignalSet::EMPTY
+            }
             ear.blocks = SignalSet::EVERY;
             all.waiting
         });
@@ -353,8 +372,9 @@ impl<const SHIPS: bool> Process<SHIPS> {
         while self.sleeps(Who::Other, set.take()) != Came::Killed {}
         self.word(Who::Other).take_attention() == Alerts::NONE
     }
-    /// Everybody has done what they do, but the other thread, which may sleep. It's killed, and says how it was before.
-    fn is_quiet(&self, row: Row, other: loom::thread::JoinHandle<bool>) {
+    /// Everybody has done what they do, but the other thread, which may sleep. It's killed, and says how it was before. What comes back is
+    /// whether it had looked at all that it was told of.
+    fn is_quiet(&self, row: Row, other: loom::thread::JoinHandle<bool>) -> bool {
         let blocks = row == BLOCKS || row == WAITS;
         self.word(Who::Other).kill(&mut top());
         let has_looked = join(other);
@@ -372,18 +392,25 @@ impl<const SHIPS: bool> Process<SHIPS> {
                 !is_left || blocks,
                 "it sleeps beside a signal that it lets through"
             )
-        })
+        });
+        has_looked
     }
     /// What has become of the signal, by the row: that is what real Linux has said.
-    fn is_as_on_linux(&self, kind: Kind, row: Row) {
+    fn is_as_on_linux(&self, kind: Kind, row: Row, has_looked: bool) {
         self.signals.with(&mut top(), |all, _| {
-            let is_left = all.waiting.has(IT);
+            // Whatever waits as a process ends goes with it.
+            let is_left = all.waiting.has(IT) && !all.is_over;
             assert!(
-                !all.is_over || kind == END,
+                !all.is_over || kind == END || kind == CORE,
                 "a signal has ended a process, and it never does that"
             );
-            // It was killed before it could look.
-            if is_left && row != BLOCKS {
+            // It was killed before it could look, so nobody has the signal.
+            if is_left && row != BLOCKS && !has_looked {
+                assert_eq!(
+                    (all.got, all.ran),
+                    (None, None),
+                    "it still waits, and somebody has it"
+                );
                 return;
             }
             let has = (all.got, all.ran, all.is_over, is_left);
@@ -400,6 +427,14 @@ impl<const SHIPS: bool> Process<SHIPS> {
                 _ => unreachable!("there is no such row"),
             };
             assert!(is_right, "a row isn't as on Linux")
+        })
+    }
+    /// The older thread's call has the signal, and nobody else.
+    fn only_the_older_one_has_it(&self) {
+        self.signals.with(&mut top(), |all, _| {
+            let has = (all.got, all.ran, all.is_over, all.waiting.has(IT));
+            let its = (Some(Who::Older), None, false, false);
+            assert_eq!(has, its, "the older one has it, and somebody else too")
         })
     }
 }
@@ -423,8 +458,8 @@ fn passed_on<const SHIPS: bool, const KIND: Kind, const ROW: Row>() {
         came == Came::Got(FIRST) || is_over && came == Came::Killed,
         "the lowest comes first: {came:?}"
     );
-    it.is_quiet(ROW, other);
-    it.is_as_on_linux(KIND, ROW)
+    let has_looked = it.is_quiet(ROW, other);
+    it.is_as_on_linux(KIND, ROW, has_looked)
 }
 /// The older thread waits for the signal, and its time is over as that comes. One of the two has it.
 fn a_time_ends<const SHIPS: bool, const ROW: Row>() {
@@ -434,26 +469,40 @@ fn a_time_ends<const SHIPS: bool, const ROW: Row>() {
     it.word(Who::Older).post(&mut top(), TIME);
     it.sends(IT);
     let came = join(older);
-    it.is_quiet(ROW, other);
+    let has_looked = it.is_quiet(ROW, other);
     if came == Came::TimeOver {
-        it.is_as_on_linux(HANDLER, ROW)
+        it.is_as_on_linux(HANDLER, ROW, has_looked)
     } else {
-        assert_eq!(came, Came::Got(IT), "nothing else ends the call")
+        assert_eq!(came, Came::Got(IT), "nothing else ends the call");
+        it.only_the_older_one_has_it()
     }
 }
 /// The older thread is killed as the signal comes. A signal that it hasn't taken goes to the other one.
 fn a_kill<const SHIPS: bool, const ROW: Row>() {
+    killed::<SHIPS, ROW>(false)
+}
+/// It's killed first, and may have gone or not as the signal comes. A dead one is told of nothing.
+fn a_kill_first<const SHIPS: bool, const ROW: Row>() {
+    killed::<SHIPS, ROW>(true)
+}
+fn killed<const SHIPS: bool, const ROW: Row>(is_first: bool) {
     let it = Process::<SHIPS>::new(HANDLER, ROW);
     let older = goes(&it, |it| it.sleeps(Who::Older, Some(IT.into())));
     let other = goes(&it, |it| it.other(waits(ROW)));
-    it.sends(IT);
-    it.word(Who::Older).kill(&mut top());
-    let came = join(older);
-    it.is_quiet(ROW, other);
-    if came == Came::Killed {
-        it.is_as_on_linux(HANDLER, ROW)
+    if is_first {
+        it.word(Who::Older).kill(&mut top());
+        it.sends(IT)
     } else {
-        assert_eq!(came, Came::Got(IT), "nothing else ends the call")
+        it.sends(IT);
+        it.word(Who::Older).kill(&mut top())
+    }
+    let came = join(older);
+    let has_looked = it.is_quiet(ROW, other);
+    if came == Came::Killed {
+        it.is_as_on_linux(HANDLER, ROW, has_looked)
+    } else {
+        assert_eq!(came, Came::Got(IT), "nothing else ends the call");
+        it.only_the_older_one_has_it()
     }
 }
 /// A thread waits for one signal, and lets another one through, which has a handler. Both come. The call gets its answer, and the handler
@@ -463,8 +512,8 @@ fn an_answer_beside_a_handler<const SHIPS: bool>() {
     let other = goes(&it, |it| it.other(Some(FIRST.into())));
     it.sends(IT);
     it.sends(FIRST);
-    it.is_quiet(LETS_THROUGH, other);
-    it.is_as_on_linux(HANDLER, LETS_THROUGH)
+    let has_looked = it.is_quiet(LETS_THROUGH, other);
+    it.is_as_on_linux(HANDLER, LETS_THROUGH, has_looked)
 }
 /// A thread waits for two signals, and lets the second one through, which does nothing. Both come. The call says the first one. After that
 /// nobody waits for the second one, and it's gone.
@@ -475,6 +524,21 @@ fn an_answer_beside_nothing<const SHIPS: bool>() {
     });
     it.sends(FIRST);
     it.sends(IT);
-    it.is_quiet(LETS_THROUGH, other);
-    it.is_as_on_linux(NOTHING, LETS_THROUGH)
+    let has_looked = it.is_quiet(LETS_THROUGH, other);
+    it.is_as_on_linux(NOTHING, LETS_THROUGH, has_looked)
+}
+/// The first thread lets a signal through that does nothing. Then nobody else hears of it, also if somebody waits for it.
+fn at_the_door<const SHIPS: bool>() {
+    let it = Process::<SHIPS>::new(NOTHING, WAITS);
+    it.signals.with(&mut top(), |all, _| {
+        let first = &mut all.ears[Who::Sender as usize];
+        first.blocks = first.blocks.without(IT.into())
+    });
+    let other = goes(&it, |it| it.other(waits(WAITS)));
+    it.sends(IT);
+    it.is_quiet(WAITS, other);
+    it.signals.with(&mut top(), |all, _| {
+        let has = (all.got, all.ran, all.is_over, all.waiting.has(IT));
+        assert_eq!(has, (None, None, false, false), "it was gone at the door")
+    })
 }

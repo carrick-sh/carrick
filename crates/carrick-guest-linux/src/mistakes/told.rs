@@ -49,4 +49,26 @@ carrick_wire::mistakes! {
     AKilledWaiterTellsNobody => [
         "carrick-guest-linux signals::many::a_kill_beside_one_that_waits" says "it sleeps beside a signal that it waits for",
         "carrick-guest-linux signals::ships::a_kill_beside_one_that_waits" says "it sleeps beside a signal that it waits for"];
+    /// A thread is killed in the call, and still counts as one that waits. The next signal goes to it, and nobody hears of that.
+    ADeadOneStillWaits => [
+        "carrick-guest-linux signals::many::one_that_waits_behind_a_dead_one" says "it sleeps beside a signal that it waits for",
+        "carrick-guest-linux signals::ships::one_that_waits_behind_a_dead_one" says "it sleeps beside a signal that it waits for"];
+    /// A call gets a signal, and it still waits. The next thread gets it too.
+    ItIsTakenAndStillWaits => [
+        "carrick-guest-linux signals::many::a_time_ends_beside_one_that_waits" says "one signal is given to two threads",
+        "carrick-guest-linux signals::ships::a_time_ends_beside_one_that_waits" says "one signal is given to two threads",
+        "carrick-guest-linux signals::many::nothing_and_it_waits" says "a row isn't as on Linux",
+        "carrick-guest-linux signals::ships::nothing_and_it_waits" says "a row isn't as on Linux"];
+    /// The first thread lets a signal through that does nothing. It waits all the same, and a thread behind gets it.
+    NobodyIsAtTheDoor => [
+        "carrick-guest-linux signals::many::nobody_wants_it_at_the_door" says "it was gone at the door",
+        "carrick-guest-linux signals::ships::nobody_wants_it_at_the_door" says "it was gone at the door"];
+    /// A signal that leaves a core comes to a thread that waits for it and lets it through. The sender ends the process.
+    TheSenderLeavesTheCore => [
+        "carrick-guest-linux signals::many::a_core_and_it_does_both" says "a row isn't as on Linux",
+        "carrick-guest-linux signals::ships::a_core_and_it_does_both" says "a row isn't as on Linux"];
+    /// A thread sleeps where no handler can run, and is told of a signal with one. It does nothing about it, and nobody else hears.
+    RowFourIsForgotten => ["carrick-guest-linux told::each_row_of_the_table" says "runs no handler: who hears"];
+    /// A thread sleeps where no handler can run, and a stop goes by. The next thread stops the process at once, and Linux waits.
+    AStopGoesByWhoeverRunsNoHandler => ["carrick-guest-linux told::each_row_of_the_table" says "runs no handler: who hears"];
 }
