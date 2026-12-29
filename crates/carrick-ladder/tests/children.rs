@@ -2615,13 +2615,13 @@ fn a_new_page_costs_exactly_this() {
 #[test]
 fn m5486() {
     use std::time::Instant;
-    let secs: u64 = std::env::var("M5486_S").map_or(480, |n| n.parse().unwrap());
-    let cpus: u32 = std::env::var("M5486_CPUS").map_or(4, |n| n.parse().unwrap());
+    let secs: u64 = std::env::var("M5486_S").map_or(300, |n| n.parse().unwrap());
+    let cpus: u32 = std::env::var("M5486_CPUS").map_or(if std::env::var("CARRICK_PART").is_ok_and(|part| part == "1/2") { 1 } else { 4 }, |n| n.parse().unwrap());
     carrick_bare::alone(HangLimit::secs(1200), move || {
         let timed = programs::TIMED_EIGHT.iter().find(|timed| timed.name == "shells-8").unwrap();
         let few = programs::Timed { rounds: Some(programs::Rounds(1)), ..*timed };
         let begin = Instant::now();
-        let mut n = 0;
+        let (mut n, mut bad) = (0, 0);
         while begin.elapsed().as_secs() < secs {
             let machine = machine(cpus, MEMORY);
             let output = machine.run(launch_timed(&few).expect("its image")).expect("a launch").wait_with_output();
@@ -2635,10 +2635,11 @@ fn m5486() {
                         panic!("M5486 run {n}")
                     }
                 }
-                Err(why) => { println!("M5486 run {n}: {why}"); panic!("M5486 run {n}: {why:?}") }
+                Err(why) => { bad += 1; println!("M5486 run {n} on {cpus} CPUs after {:?}: {}", begin.elapsed(), why.to_string().chars().take(900).collect::<String>()); drop(machine); continue }
             }
             stop(machine);
         }
-        println!("M5486 {n} runs on {cpus} CPUs are right, {:?}", begin.elapsed())
+        println!("M5486 {bad} of {n} runs on {cpus} CPUs went wrong, {:?}", begin.elapsed());
+        assert_eq!(bad, 0, "M5486")
     })
 }

@@ -709,7 +709,37 @@ impl<'a, S: Sys> Cx<'a, S> {
                     }
                 }
             }
-            Trap::Fault(fault) => role.trouble(self, Trouble::Cpu(fault)),
+            Trap::Fault(fault) => {
+                let mut words = [0u8; 0xe8];
+                let mut v = [0u128; 2];
+                #[cfg(target_arch = "aarch64")]
+                {
+                    // SAFETY: a trial. `general` comes first in these registers.
+                    let file = unsafe { core::ptr::from_mut(self.regs).cast::<u64>().add(19).read() };
+                    let range = UserRange::new(file, 0xe8);
+                    if let Some(range) = range {
+                        let _ = Transfer::new(&self.space, range).get(&mut self.at, &self.me, &Racy::of(&mut words));
+                    }
+                    self.extra(|extra| {
+                        // SAFETY: a trial. The vectors come first in it.
+                        let all = core::ptr::from_mut(extra).cast::<u128>();
+                        v = unsafe { [all.add(30).read(), all.add(31).read()] }
+                    });
+                }
+                struct Set<'a>(&'a [u8]);
+                impl core::fmt::Display for Set<'_> {
+                    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                        for (n, word) in self.0.as_chunks::<8>().0.iter().enumerate() {
+                            let word = u64::from_le_bytes(*word);
+                            if word != 0 { write!(f, "{:x}:{word:x} ", n * 8)? }
+                        }
+                        Ok(())
+                    }
+                }
+                panic!("M5486 {fault:?} pc {:x} v30,31 {v:x?} FILE {}", self.regs.pc(), Set(&words));
+                #[allow(unreachable_code)]
+                self.program.role.trouble(self, Trouble::Cpu(fault))
+            }
             Trap::Pending if wrong!(ProgramHidesTheClock) => {
                 S::A::cpu().pending.swap(0, SeqCst);
             }
