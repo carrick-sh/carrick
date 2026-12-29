@@ -28,7 +28,7 @@ carrick_wire::mistakes! {
     /// The timer doesn't ask whether something else has won.
     TimeoutAlwaysWins => [
         "carrick-sync model::threads::many::timeout" says "I3: the result doesn't match the winner",
-        "carrick-kernel model::futexes::ships::a_time_ends_beside_a_move" says "a thread sleeps for ever"];
+        "carrick-kernel model::by_key::ships::a_time_ends_beside_a_move" says "a thread sleeps for ever"];
     RequeueMovesClaimed => ["carrick-sync model::threads::many::requeue_timed_out"
         says "I9: a waiter that had timed out was moved"];
     /// The look at the alerts and the arming are two steps.
@@ -154,7 +154,7 @@ carrick_wire::mistakes! {
     StaleHome => [
         "carrick-sync model::threads::many::requeue_deadline"
             says "Causality violation: Concurrent write accesses",
-        "carrick-kernel model::futexes::many::a_time_ends_beside_a_move"
+        "carrick-kernel model::by_key::many::a_time_ends_beside_a_move"
             says "I6: a waiter left a queue that it wasn't in"];
     /// Waiting on several, leaves only the gate that won.
     AnyStays => ["carrick-sync model::threads::many::any"
@@ -373,6 +373,11 @@ carrick_wire::mistakes! {
     /// Whoever has opened the lock still does something with it. By then it may be gone.
     TouchesAnOpenLock => ["carrick-sync whoever_is_too_late_gets_in_line"
         says "it touches a lock that it has opened"];
+    /// The word that those in line write lies on the cache line that all others look at.
+    NextLiesBesideTheState => [
+        "carrick-sync the_words_of_a_busy_lock_lie_apart" says "a word shares its line",
+        "carrick-ladder sysinfo_counts_threads_not_processes"
+            says "LOCK: a word of the kernel's one lock shares its line"];
     /// A requeue whose two words share a gate.
     LocksOneGateTwice => ["carrick-sync model::threads::many::requeue_same_gate"
         says "a thread sleeps for ever"];
@@ -481,15 +486,15 @@ carrick_wire::mistakes! {
         says "it fired at 5 for 9"];
     /// `settle` unlinks a `wait_with_rearm` waiter whose word was claimed by an alert without leaving a result.
     WakeSkipsRearmable => [
-        "carrick-kernel model::futexes::many::a_wake_counts_a_rearming_sleeper"
+        "carrick-kernel model::by_key::many::a_wake_counts_a_rearming_sleeper"
             says "I3: a re-arming waiter left its queue without a result",
-        "carrick-kernel model::futexes::ships::a_wake_counts_a_rearming_sleeper"
+        "carrick-kernel model::by_key::ships::a_wake_counts_a_rearming_sleeper"
             says "I3: a re-arming waiter left its queue without a result"];
     /// `shift` unlinks a `wait_with_rearm` waiter whose word was claimed by an alert without moving it or leaving a result.
     RequeueSkipsRearmable => [
-        "carrick-kernel model::futexes::many::a_requeue_moves_a_rearming_sleeper"
+        "carrick-kernel model::by_key::many::a_requeue_moves_a_rearming_sleeper"
             says "I3: a re-arming waiter left its queue without a result",
-        "carrick-kernel model::futexes::ships::a_requeue_moves_a_rearming_sleeper"
+        "carrick-kernel model::by_key::ships::a_requeue_moves_a_rearming_sleeper"
             says "I3: a re-arming waiter left its queue without a result"];
 
     // A state that knows who waits for it, and the one place beside a queue.

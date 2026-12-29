@@ -32,7 +32,7 @@ pub struct Part {
     pub libraries: &'static [&'static str],
 }
 /// Every test in them passes there. All of them take over half an hour, so each part has a machine of its own.
-pub const RUN: [Part; 10] = [
+pub const RUN: [Part; 12] = [
     Part {
         files: &[
             ladder("kernel"),
@@ -56,38 +56,15 @@ pub const RUN: [Part; 10] = [
     },
     Part {
         files: &[ladder("children")],
-        long: &[],
-        libraries: &[],
-    },
-    Part {
-        files: &[
-            ladder("killed_calls"),
-            ladder("random_calls"),
-            ladder("shared"),
-        ],
-        long: &[],
+        long: &[(ladder("space"), "a_change_gets_what_came_along")],
         libraries: &[],
     },
     Part {
         files: &[
             ladder("copies"),
-            // Without the lines of a shell: nobody asks a registry there.
-            ladder("images"),
-            ladder("ladder"),
-            TestFile {
-                package: "carrick",
-                name: "machine",
-            },
-        ],
-        long: &[(ladder("forms"), "every_form_of_every_program::as_a_child")],
-        libraries: &["carrick", "carrick-bare"],
-    },
-    Part {
-        // Without its long ones, `forms` has only the programs as process 1.
-        files: &[
-            ladder("exec"),
-            ladder("forms"),
-            ladder("kernel_programs"),
+            ladder("killed_calls"),
+            ladder("random_calls"),
+            ladder("shared"),
             TestFile {
                 package: "carrick-bare",
                 name: "arm64",
@@ -98,7 +75,25 @@ pub const RUN: [Part; 10] = [
     },
     Part {
         files: &[
-            ladder("code"),
+            // Without the lines of a shell: nobody asks a registry there.
+            ladder("images"),
+            ladder("ladder"),
+            TestFile {
+                package: "carrick",
+                name: "machine",
+            },
+        ],
+        long: &[],
+        libraries: &["carrick", "carrick-bare"],
+    },
+    Part {
+        // Without its long ones, `forms` has only the programs as process 1.
+        files: &[ladder("forms"), ladder("kernel_programs")],
+        long: &[],
+        libraries: &[],
+    },
+    Part {
+        files: &[
             ladder("elsewhere"),
             ladder("embedder"),
             ladder("kernel_family"),
@@ -106,11 +101,12 @@ pub const RUN: [Part; 10] = [
             ladder("kernel_members"),
             ladder("kernel_threads"),
             ladder("linux"),
+            ladder("looks"),
             ladder("memory"),
             ladder("moves"),
             ladder("stumble"),
         ],
-        long: &[],
+        long: &[(ladder("space"), "somebody_writes_as_a_page_goes")],
         libraries: &[],
     },
     // With the rest of `children`, its long ones took it to its limit.
@@ -159,7 +155,7 @@ pub const RUN: [Part; 10] = [
     },
     // It took the part with `line` to its limit. Alone it takes six minutes.
     Part {
-        files: &[ladder("slice3")],
+        files: &[ladder("exec"), ladder("slice3")],
         long: &[],
         libraries: &[],
     },
@@ -178,11 +174,41 @@ pub const RUN: [Part; 10] = [
         ],
         libraries: &[],
     },
+    Part {
+        files: &[],
+        long: &[
+            (
+                ladder("children"),
+                "nothing_is_left_of_a_crowd_beside_an_exec",
+            ),
+            (ladder("children"), "a_signal_at_any_moment"),
+            (ladder("children"), "programs_from_the_manuals"),
+            (ladder("children"), "programs_that_only_need_children"),
+            (ladder("space"), "a_long_change_is_one"),
+        ],
+        libraries: &[],
+    },
+    Part {
+        files: &[ladder("code")],
+        long: &[(ladder("forms"), "every_form_of_every_program::as_a_child")],
+        libraries: &[],
+    },
 ];
 /// They start a machine and don't run there, and this says why not. On arm64 only a Mac runs them.
 pub const NOT_YET: [(TestFile, &str); 1] = [(
     ladder("kernel_times"),
     "it isn't built for arm64 Linux. It measures real CPUs, and only when a person asks",
+)];
+
+/// Whether this host's CPUs can say where they are when somebody asks them from outside. Only the soft CPU can't as yet.
+pub fn cpus_say_where_they_are() -> bool {
+    !here()
+}
+/// The tests that need such an answer. arm64 Linux ignores these and no others, and each says so itself: once that CPU can answer, they go from
+/// here.
+pub const WANTS_ANSWERS: &[(TestFile, &str)] = &[(
+    ladder("looks"),
+    "a_machine_answers_while_it_sleeps_and_while_it_works",
 )];
 
 /// The tests of this program that arm64 Linux ignores, by what our sources say. Each of them has its reason beside it.

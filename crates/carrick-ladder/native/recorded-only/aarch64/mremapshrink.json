@@ -1,0 +1,40 @@
+{
+  "program": "mremapshrink",
+  "arch": "aarch64",
+  "program_sha256": "dd58520ebc58324f6e125e38994c113bf1c48b843b9dff036fee14693fe011d3",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 66,
+  "stdout_sha256": "a9bcd473baab351c3ae79ebcae2ad71e638d3032855f591393a5da293837767e",
+  "stdout": "mmap_ok=true\nshrink_ok=true\nkept_readable=true\ntail_unmapped=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "e3cc19f0a369cf82ba34b385623b05d6a8192d36d7fcc62ec6ffa757f218a28c",
+    "noticed": [
+      64,
+      73,
+      134,
+      216,
+      220,
+      222,
+      226,
+      260
+    ],
+    "unnoticed": [
+      96,
+      132,
+      135,
+      214,
+      215
+    ]
+  }
+}

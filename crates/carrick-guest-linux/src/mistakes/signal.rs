@@ -37,6 +37,7 @@ carrick_wire::mistakes! {
         "carrick-ladder a_signal_ends_a_long_fork" says "it went on to the end"];
     /// A signal waits that its thread no longer holds back, and the thread goes on as if there were none.
     UnblockDoesntLook => [
+        "carrick-guest-linux signal::state::tests::walks_that_take_turns_miss_nobody" says "a signal waits, and nobody will hear of it",
         "carrick-guest-linux signal::state::tests::random_steps_do_what_linux_says" says "what waits after",
         "carrick-ladder random_signals_do_what_linux_says" says "not as on Linux"];
     /// A thread takes what waits for its process before what waits for itself.
@@ -109,11 +110,32 @@ carrick_wire::mistakes! {
         "carrick-ladder threads::a_glibc_thread_exit_does_not_block_siblings" says "all three children ended as expected",
         "carrick-ladder threads::two_threads_sleep_with_their_own_masks" says "one call sleeps in another",
         "carrick-ladder a_thread_that_masks_all_and_exits_leaves_siblings_open" says "carrick's answers to"];
+    /// A thread was told of a signal and holds it back before it has looked. No other thread hears of it.
+    NobodyAnswersAfterABlock => ["carrick-guest-linux signal::state::tests::walks_that_take_turns_miss_nobody" says "a signal waits, and nobody will hear of it"];
+    /// A thread that has begun to leave still says that it takes signals. A walk tells it and nobody else, and then it has gone.
+    TheDeadStillAnswer => [
+        "carrick-guest-linux signal::state::tests::walks_that_take_turns_miss_nobody" says "a signal waits, and nobody will hear of it",
+        "carrick-guest-linux signal::state::tests::each_order_of_leaving_misses_nobody" says "a signal waits, and nobody will hear of it"];
+    /// Several threads leave at once, and one has gone. The last one of them loses its place instead, as if that one always went first.
+    TheLastToLeaveGoes => ["carrick-guest-linux signal::state::tests::each_order_of_leaving_misses_nobody" says "an earlier one goes first: who has a place"];
     /// A thread blocks or leaves while a process-directed signal waits, and nobody tells an eligible sibling.
     NobodyPassesItOn => [
-        "carrick-guest-linux signal::state::tests::walks_that_take_turns_miss_nobody" says "somebody could take a signal, and never hears of it",
+        "carrick-guest-linux signal::state::tests::walks_that_take_turns_miss_nobody" says "a signal waits, and nobody will hear of it",
+        "carrick-guest-linux signal::state::tests::each_order_of_leaving_misses_nobody" says "a signal waits, and nobody will hear of it",
         "carrick-guest-linux signal::state::tests::a_thread_made_beside_a_walk_misses_nothing" says "a new thread never hears of",
         "carrick-ladder threads::whoever_was_told_holds_it_back" says "all paths passed the signal on"];
+    /// A thread was told of a signal, and falls asleep in `rt_sigsuspend` with a mask that holds it back. No other thread hears of it.
+    AShortMaskIsNobodysNews => ["carrick-ladder threads::whoever_was_told_falls_asleep_without_it"
+        says "the other thread took it, and woke the first one"];
+    /// The same, and the mask is that of a handler that begins.
+    AHandlersMaskIsNobodysNews => ["carrick-ladder threads::whoever_was_told_holds_it_back"
+        says "all paths passed the signal on (sa_mask)"];
+    /// The same, and the mask comes back as a handler ends.
+    TheWayBackIsNobodysNews => ["carrick-ladder threads::whoever_was_told_ends_its_handler"
+        says "the other thread took it while the first one held it back"];
+    /// The same, but the thread waits for a folder's turn, and only a signal that ends its program is let through there.
+    AFirmSleepIsNobodysNews => ["carrick-guest-linux folders::tests::two_wait_for_a_folder_and_one_sleeps"
+        says "the one that sleeps never heard of the signal"];
     /// A thread that leaves may be told of a signal until it has gone. Its sibling has joined it and holds that signal back, and the process dies.
     WhoeverLeavesStillTakesSignals => [
         "carrick-ladder threads::a_signal_beside_a_thread_that_goes" says "another thread than the leaving one took the signal",

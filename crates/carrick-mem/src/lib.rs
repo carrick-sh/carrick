@@ -21,6 +21,7 @@ mod soon;
 mod space;
 mod stacks;
 mod tables;
+mod tally;
 mod transfer;
 
 pub use collections::*;
@@ -31,6 +32,7 @@ pub use ref_::*;
 pub use space::*;
 pub use stacks::*;
 pub use tables::*;
+pub use tally::*;
 pub use transfer::*;
 
 use carrick_arch::{Arch, Pages};
@@ -45,6 +47,9 @@ pub trait Sys: Platform {
     /// A model has only a few threads, so its machine says 1. No feature of a crate decides that: cargo would switch it on for whatever it
     /// builds beside the models too, and other tests would run another kernel than the one that ships (#5442).
     const TOLD_AT_ONCE: usize = 16;
+    /// So many who sleep by a key are woken or moved in one hold of their gate's lock. A model's machine says 1 here too, and
+    /// with 0 nothing builds that has a table of sleepers.
+    const WOKEN_AT_ONCE: u32 = 64;
     /// Where everything that allocates gets its memory, so that a test can count it all, and refuse
     /// any of it. There from before the first allocation until the machine stops.
     fn memory() -> &'static Memory<Self>;
@@ -128,6 +133,8 @@ pub trait Sys: Platform {
     fn after_clear_tid() {}
     /// See `Arch::after_the_last_count`.
     fn after_the_last_count() {}
+    /// See `Arch::before_a_limit_changes`.
+    fn before_a_limit_changes() {}
     /// Called by `Members::tells_more` with the number of threads told in one hold of `MembersL`,
     /// so tests on a fake CPU can assert portion sizes.
     ///
@@ -136,6 +143,11 @@ pub trait Sys: Platform {
     /// Drives a host page wait so fatal signals (not just kills) end it while caught signals leave
     /// the wait running and stay pending for the way out. Only present in planted builds until
     /// slice 9 brings real host-backed page waits.
+    /// Only for a mistake: whether this CPU has nobody to run.
+    #[cfg(carrick_planted)]
+    fn sleeps(_: carrick_arch::CpuId) -> bool {
+        false
+    }
     #[cfg(carrick_planted)]
     fn wait_until_fatal<H: carrick_sync::MayWaitForever>(
         at: &mut At<'_, H>,

@@ -108,9 +108,31 @@ commit messages and the dated documents in `docs/design` still say it that way.
     and a Mac's run too, before it joins a batch. So does all else that
     `scripts/quick.list` doesn't name, but for text. Mark the pull request as
     ready, and run all jobs again. From then on each push gets the full set.
-  - A `batch/` branch gets everything, with every planted mistake. `main` moves
-    only from there, after a Mac's run and a review. The night runs stay.
-    Text alone has a job of its own, `documents`.
+    - For now, a change that only touches the ladder's tests, programs, records or
+      measuring tools (not `kernel/`, and not the checks) may join a batch without a
+      Mac's run of its own (owner, 2026-12-29: "Yes for now, until we clear"). The
+      owner was also asked about #5478, #5519, #5522 and #5529 by number, so these
+      may as well, for what they were about that day. The review and the full set
+      stay, and the batch gets a Mac's run. So such a change never lands by an admin
+      merge. This ends, and this point goes, once the many open pull requests of that
+      day have landed or been closed.
+  - A `batch/` branch gets everything, with every planted mistake. After a Mac's
+    run and a review, `main` moves from there, and in one other case (the next
+    point). The night runs stay. Text alone has a job of its own, `documents`.
+  - An admin merge may take the place of a repeated run (owner, 2026-12-29). The
+    director uses it like this:
+    - A change needs its full set, its Mac's run and its review once, for its own
+      code. None of them is ever left out, and a check that was red or never
+      finished hasn't passed.
+    - If only `main` has changed since, and nothing new there is in the same files,
+      numbers or rules, it may land without a batch. A change of locks, memory or
+      signals still goes through one, and so does a stack.
+    - Before that, `scripts/lint.sh` is clean on the joined tree, which builds all
+      tests, and the tests that the change is about pass on it, exact counts too.
+    - Such a change hasn't had every planted mistake tried. The next batch or the
+      night does that, and what they find is mended first.
+  - Don't merge `main` into a finished change only to be up to date: that starts
+    all its checks again.
   - The last line of the job `limits` says which set it was. Quick and green is
     never enough to land.
 - **A plan before code** for a new way to wait, wake or lock, or a change to an

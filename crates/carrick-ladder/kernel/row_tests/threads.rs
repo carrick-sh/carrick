@@ -135,10 +135,14 @@ impl Row<'_, '_, '_> {
             }
             HOLDS.store(meetings < 100, Relaxed);
             let wakes = self.wakes_for_a_turn(|_| IS_HELD.store(false, Release));
-            assert!(
-                wakes == 0 || !has_slept,
-                "{wakes} wakes for one thread, and its CPU's alarm had woken that"
-            );
+            if has_slept {
+                assert!(
+                    wakes == 0,
+                    "{wakes} wakes for one thread, and its CPU's alarm had woken that"
+                );
+            } else {
+                assert!(wakes == 0, "{wakes} wakes for one thread, and no CPU slept");
+            }
             // Its next note is the switch to the program, or it slept once more. Both say what ended the sleep that we have seen.
             let ring = trace_of(there);
             let end = (noted..ring.next.load(Acquire)).find_map(|nth| {
@@ -208,10 +212,10 @@ impl Row<'_, '_, '_> {
                 }
             }
         }
-        // Its payload, and what all who have that share; both roles, the container, the space's frame and the space, the
-        // process, its place in the container, the thread, and its place in the process.
+        // Its payload, and what all who have that share; both roles, the container and its count of the pages in pipes, the space's frame and
+        // the space, the process, its place in the container, the thread, and its place in the process.
         assert_eq!(
-            places, 0b111_1111_1111,
+            places, 0b1111_1111_1111,
             "a launch has failed at these places"
         );
         all.give_back(self.at);
