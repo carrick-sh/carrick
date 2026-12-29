@@ -42,6 +42,8 @@ mod execs;
 mod futexes;
 #[path = "fake_linux/handlers.rs"]
 mod handlers;
+#[path = "fake_linux/holds.rs"]
+mod holds;
 #[path = "fake_linux/meetings.rs"]
 mod meetings;
 #[path = "fake_linux/polls.rs"]
@@ -2968,16 +2970,28 @@ fn an_end_waits_for_a_cpu_that_has_the_space() {
         stop(host)
     })
 }
+/// What the child's brother does once the child has woken it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Brother {
+    /// It ends on the CPU that was woken for it.
+    EndsThere,
+    /// It loses that CPU at the end of its slice, and ends on another one, before the first has left its space.
+    LosesItsCpu,
+}
 /// A child has given its first CPU away, and that one stops before it has let go of the child's space, as it may if the host gives its CPU
-/// to somebody else. The child goes on at another CPU, and leaves its space there: it ends, or first becomes another program. Its parent hears of that, and writes to pages that both had. They
-/// still count for two, so it copies them. The kernel counts that the space has stayed, and all of it is back once that CPU goes on
-/// (#5457).
+/// to somebody else. The child goes on at another CPU, and leaves its space there: it ends, or first becomes another program. Its parent
+/// hears of that, and writes to pages that both had. They still count for two, so it copies them. The kernel counts that the space has
+/// stayed, and all of it is back once that CPU goes on (#5457).
 ///
 /// How the CPU is stopped is said at [`an_end_waits_for_a_cpu_that_has_the_space`].
-fn leaves_its_space_elsewhere(test: &str, last: impl FnOnce(&mut Family)) {
+///
+/// If the child's brother [ends there](Brother::EndsThere), only one CPU goes on. So all others run there one after the other, and nobody
+/// can leave a space at another one, whether a slice ends or not (#5484).
+fn leaves_its_space_elsewhere(test: &str, last: impl FnOnce(&mut Family), brothers: Brother) {
     const YIELDS: u64 = SECOND;
     const WRITES: u64 = SECOND + 8;
-    const WORD: u64 = WRITES + 8;
+    const HELD: u64 = WRITES + 8;
+    const WORD: u64 = HELD + 8;
     const PAGES: u32 = 6;
     const PLACE: u32 = 0x1000_0000;
     const LEN: u32 = PAGE as u32;
@@ -2988,6 +3002,7 @@ fn leaves_its_space_elsewhere(test: &str, last: impl FnOnce(&mut Family)) {
     let mut all = Family::new();
     let brother = all.here();
     all.moves(READ, [3, 8], WORD, bytes(8));
+    all.comes_to(HELD);
     all.ends();
     let child = all.here();
     all.comes_to(FIRST);
@@ -3019,6 +3034,7 @@ fn leaves_its_space_elsewhere(test: &str, last: impl FnOnce(&mut Family)) {
     let program = linux_files(Features::default(), &[File::unnamed(&first), next]);
     alone(test, || {
         const CPUS: u32 = 4;
+        let stays = |counts: [u64; Count::ALL]| counts[Count::SpaceStays as usize];
         let (mut host, mut slow) = (linux_with(CPUS), Slow::new(PAGE));
         let holds = [FIRST, YIELDS, WRITES];
         holds.into_iter().for_each(|at| host.hold(at));
@@ -3036,13 +3052,44 @@ fn leaves_its_space_elsewhere(test: &str, last: impl FnOnce(&mut Family)) {
         let held = host.held();
         let its = held.iter().find(|(_, at)| *at == YIELDS);
         let (its, _) = *its.expect("the child is about to give way");
+        let woken = held.iter().filter(|(cpu, _)| *cpu != its);
+        let woken: Vec<_> = woken.map(|(cpu, _)| *cpu).collect();
+        let &[brothers_cpu] = &woken[..] else {
+            panic!("one CPU was woken for its brother: {held:x?}")
+        };
         host.hold_waker(its);
         host.let_go(YIELDS);
         slow.serve(&mut host, |_, _| ());
         let held = host.held();
         let stops = held.iter().any(|(cpu, at)| *cpu == its && *at != YIELDS);
         assert!(stops, "the child has given way: {held:x?}");
-        others.iter().for_each(|cpu| host.let_go_woken(*cpu));
+        let stayed = match brothers {
+            Brother::EndsThere => 1,
+            Brother::LosesItsCpu => {
+                host.stop_the_clock();
+                host.hold(HELD);
+                host.let_go_woken(brothers_cpu);
+                slow.serve(&mut host, |_, _| ());
+                let held = host.held();
+                assert!(held.contains(&(brothers_cpu, HELD)), "{held:x?}");
+                // That CPU stops before its next space, and still has the brother's.
+                host.hold_activates(brothers_cpu);
+                host.time_passes(Ticks(3 * FakeCpu::HZ / 1000));
+                let ended = |host: &Host| host.counts()[Count::SliceEnd as usize];
+                let before = ended(&host);
+                // A CPU that sleeps may have an old alarm, and that one rings too.
+                host.ring_due();
+                host.let_go(HELD);
+                slow.serve(&mut host, |_, _| ());
+                assert_eq!(ended(&host), before + 1, "the brother's slice is over");
+                others.iter().for_each(|cpu| host.let_go_woken(*cpu));
+                slow.serve(&mut host, |_, _| ());
+                assert_eq!(stays(host.counts()), 1, "the brother's space has stayed");
+                host.let_go_activates(brothers_cpu);
+                2
+            }
+        };
+        host.let_go_woken(brothers_cpu);
         slow.serve(&mut host, |_, _| ());
         let held = host.held();
         let hears = held.iter().any(|(_, at)| *at == WRITES);
@@ -3051,8 +3098,7 @@ fn leaves_its_space_elsewhere(test: &str, last: impl FnOnce(&mut Family)) {
         host.let_go(WRITES);
         slow.serve(&mut host, |_, _| ());
         let after = host.counts();
-        let stays = |counts: [u64; Count::ALL]| counts[Count::SpaceStays as usize];
-        assert_eq!(stays(before), 1, "spaces that have stayed");
+        assert_eq!(stays(before), stayed, "spaces that have stayed");
         let did = [Count::PageCopied, Count::RightBack];
         let did = did.map(|what| after[what as usize] - before[what as usize]);
         assert_eq!(slow.news.last(), Some(&(1, EXITED)), "how the parent ended");
@@ -3069,20 +3115,33 @@ fn leaves_its_space_elsewhere(test: &str, last: impl FnOnce(&mut Family)) {
             [u64::from(PAGES), 0],
             "copies, and rights that came back, while the child's space is there"
         );
-        assert_eq!(stays(host.counts()), 1, "spaces that have stayed, in all");
+        assert_eq!(
+            stays(host.counts()),
+            stayed,
+            "spaces that have stayed, in all"
+        );
+        // Only now, so that nobody could end anywhere else.
+        others.iter().for_each(|cpu| host.let_go_woken(*cpu));
         stop(host)
     })
 }
 #[test]
 fn a_space_stays_until_its_cpu_goes_on() {
-    leaves_its_space_elsewhere("a_space_stays_until_its_cpu_goes_on", |_| ())
+    let test = "a_space_stays_until_its_cpu_goes_on";
+    leaves_its_space_elsewhere(test, |_| (), Brother::EndsThere)
+}
+/// As above, and the child's brother leaves its space at a CPU too, because its slice ends there. So two stay, each counted once (#5484).
+#[test]
+fn a_space_stays_where_a_slice_has_ended() {
+    let test = "a_space_stays_where_a_slice_has_ended";
+    leaves_its_space_elsewhere(test, |_| (), Brother::LosesItsCpu)
 }
 /// As above, and the child becomes another program there. What it had before is what stays.
 #[test]
 fn an_old_space_stays_until_its_cpu_goes_on() {
-    leaves_its_space_elsewhere("an_old_space_stays_until_its_cpu_goes_on", |all| {
-        all.asks([EXECVE, FAR, 0], ().into())
-    })
+    let test = "an_old_space_stays_until_its_cpu_goes_on";
+    let becomes_another = |all: &mut Family| all.asks([EXECVE, FAR, 0], ().into());
+    leaves_its_space_elsewhere(test, becomes_another, Brother::EndsThere)
 }
 /// The kernel keeps up to 15 stacks that nobody uses. A program is refused a page and ends, and with its stack there is one more than
 /// that, so the frames of eight go back. Its memory is back a moment before. Whoever is next in line gets that, needs more, and has to

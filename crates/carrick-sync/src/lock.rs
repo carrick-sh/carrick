@@ -719,16 +719,79 @@ const NO_NUMBER: u64 = u64::MAX;
 ///   11,000 times meanwhile.
 /// - One left it to all who had looked 50 times. If the others hold it for longer than that, each of them has
 ///   looked 50 times when it opens, and the one further away sees it last. They had it up to 3,586 times.
-pub struct SpinLock<P: Platform> {
-    state: P::U64,
+///
+/// `W` says where its three words lie: [`Together`] or [`Apart`].
+pub struct SpinLock<P: Platform, W: Words = Together> {
+    state: W::Of<P::U64>,
     /// The lowest number that somebody in line has said, or 0. Only a hint, so it guards nothing. It has a word of
     /// its own, or whoever opens the lock would have to look and write in one step, and pay for that each time. In
     /// two steps, what others have written between them would be lost.
-    next: P::U64,
+    next: W::Of<P::U64>,
     /// The last number that somebody took. The first one is 1.
-    taken: P::U64,
+    taken: W::Of<P::U64>,
 }
-impl<P: Platform> SpinLock<P> {
+
+/// CPUs pass memory to each other in lines of so many bytes. Apple's have 128. x86-64 has 64, and often fetches two at once.
+pub const LINE: usize = 128;
+/// Where the words of a [`SpinLock`] lie.
+pub trait Words {
+    /// One of them, with what lies around it.
+    type Of<T>;
+    fn of<T>(make: impl Fn() -> T) -> Self::Of<T>;
+    fn word<T>(place: &Self::Of<T>) -> &T;
+    /// For a mistake: another word on the same line, if this one has room for it.
+    #[cfg(carrick_planted)]
+    fn beside<T>(_: &Self::Of<T>) -> Option<&T> {
+        None
+    }
+}
+/// One behind the other. For a lock that few CPUs want at a time, of which there are many.
+pub struct Together;
+/// Each on a line of its own, and nothing else is there. For a lock that all CPUs want all the time. Those who wait look at one word and
+/// write to another, and with both on one line each write takes the line from all who look, and from whoever opens the lock (#5401).
+pub struct Apart;
+impl Words for Together {
+    type Of<T> = T;
+    #[inline]
+    fn of<T>(make: impl Fn() -> T) -> T {
+        make()
+    }
+    #[inline]
+    fn word<T>(place: &T) -> &T {
+        place
+    }
+}
+/// A word that has a line for itself.
+#[repr(align(128))]
+pub struct OnItsLine<T> {
+    word: T,
+    #[cfg(carrick_planted)]
+    beside: T,
+}
+const _: () = check(
+    size_of::<OnItsLine<u64>>() == LINE && align_of::<OnItsLine<u64>>() == LINE,
+    "a word doesn't have exactly one line",
+);
+impl Words for Apart {
+    type Of<T> = OnItsLine<T>;
+    #[inline]
+    fn of<T>(make: impl Fn() -> T) -> OnItsLine<T> {
+        OnItsLine {
+            word: make(),
+            #[cfg(carrick_planted)]
+            beside: make(),
+        }
+    }
+    #[inline]
+    fn word<T>(place: &OnItsLine<T>) -> &T {
+        &place.word
+    }
+    #[cfg(carrick_planted)]
+    fn beside<T>(place: &OnItsLine<T>) -> Option<&T> {
+        Some(&place.beside)
+    }
+}
+impl<P: Platform, W: Words> SpinLock<P, W> {
     /// After so many looks a CPU gets in line, and nobody waits longer than that for one who is next and doesn't
     /// come. A running CPU that is next needs one look of its own, and the cache line has to go there and back:
     /// less than a microsecond, even between two sockets. A look is a pause of 7 to 50 ns. With fewer, somebody who
@@ -737,34 +800,59 @@ impl<P: Platform> SpinLock<P> {
 
     pub fn new() -> Self {
         SpinLock {
-            state: P::U64::new(OPEN),
-            next: P::U64::new(0),
-            taken: P::U64::new(0),
+            state: W::of(|| P::U64::new(OPEN)),
+            next: W::of(|| P::U64::new(0)),
+            taken: W::of(|| P::U64::new(0)),
         }
+    }
+    #[inline]
+    fn state(&self) -> &P::U64 {
+        W::word(&self.state)
+    }
+    #[inline]
+    fn next(&self) -> &P::U64 {
+        #[cfg(carrick_planted)]
+        if wrong!(NextLiesBesideTheState)
+            && let Some(beside) = W::beside(&self.state)
+        {
+            return beside;
+        }
+        W::word(&self.next)
+    }
+    #[inline]
+    fn taken(&self) -> &P::U64 {
+        W::word(&self.taken)
+    }
+    /// Each of its words has a [`LINE`] for itself: no other word of it is there, and nothing of its neighbours.
+    pub fn has_its_lines(&self) -> bool {
+        let words = [self.state(), self.next(), self.taken()];
+        let [state, next, taken] = words.map(|word| ptr::from_ref(word).addr() / LINE);
+        let ends_with_a_line = align_of::<Self>() >= LINE && size_of::<Self>().is_multiple_of(LINE);
+        ends_with_a_line && state != next && next != taken && taken != state
     }
     /// `relax` is told how long it has been spinning.
     ///
     /// # Safety
     /// As for [`RawLock::hold`].
     pub unsafe fn hold_with<R>(&self, relax: impl Fn(u32), f: impl FnOnce() -> R) -> R {
-        if self.state.cas(OPEN, HELD, Acquire, Relaxed).is_err() {
+        if self.state().cas(OPEN, HELD, Acquire, Relaxed).is_err() {
             self.wait(relax)
         }
         let r = f();
-        if self.next.load(Relaxed) == 0 {
-            self.state.store(OPEN, order!(Release, UnlockRelaxed))
+        if self.next().load(Relaxed) == 0 {
+            self.state().store(OPEN, order!(Release, UnlockRelaxed))
         } else {
             self.leave_it()
         }
         if wrong!(TouchesAnOpenLock) {
-            self.next.store(0, Relaxed)
+            self.next().store(0, Relaxed)
         }
         r
     }
     /// A function of its own keeps this a branch, so that nobody else waits for what the look says.
     #[cold]
     fn leave_it(&self) {
-        self.state.store(LEFT, order!(Release, UnlockRelaxed))
+        self.state().store(LEFT, order!(Release, UnlockRelaxed))
     }
     /// Returns with the lock held.
     #[cold]
@@ -775,8 +863,8 @@ impl<P: Platform> SpinLock<P> {
         // So many times on end it was left, and not to us.
         let mut left = 0;
         let takes_back = loop {
-            let next = self.next.load(Relaxed);
-            let now = self.state.load(Relaxed);
+            let next = self.next().load(Relaxed);
+            let now = self.state().load(Relaxed);
             let last_to_go = if wrong!(WhoeverIsNextHoldsBack) {
                 next.saturating_sub(1)
             } else {
@@ -789,7 +877,7 @@ impl<P: Platform> SpinLock<P> {
             };
             let goes = is_first || left >= Self::PATIENCE || wrong!(NobodyHoldsBack);
             let may_take = now == OPEN || now == LEFT && goes;
-            if may_take && self.state.cas(now, HELD, Acquire, Relaxed).is_ok() {
+            if may_take && self.state().cas(now, HELD, Acquire, Relaxed).is_ok() {
                 break now == LEFT || number != NO_NUMBER || wrong!(TakesBackAnothersNumber);
             }
             left = if now == LEFT {
@@ -803,9 +891,9 @@ impl<P: Platform> SpinLock<P> {
             let has_none = number == NO_NUMBER || wrong!(ANewNumberAtEachLook);
             let gets_in_line = looks >= Self::PATIENCE && has_none;
             if gets_in_line && (now == HELD || !wrong!(InLineOnlyIfItIsHeld)) {
-                let last = self.taken.load(Relaxed);
+                let last = self.taken().load(Relaxed);
                 // If somebody else has just taken that one, we try again after the next look.
-                if self.taken.cas(last, last + 1, Relaxed, Relaxed).is_ok() {
+                if self.taken().cas(last, last + 1, Relaxed, Relaxed).is_ok() {
                     number = last + 1
                 }
             }
@@ -813,7 +901,7 @@ impl<P: Platform> SpinLock<P> {
             let is_lower = number < next && !wrong!(AHigherNumberStays);
             let is_next = number != NO_NUMBER && (next == 0 || is_lower);
             if is_next && !silent {
-                self.next.store(number, Relaxed);
+                self.next().store(number, Relaxed);
                 if wrong!(SaysItOnlyOnce) {
                     silent = true
                 }
@@ -822,21 +910,21 @@ impl<P: Platform> SpinLock<P> {
             looks = looks.saturating_add(1);
         };
         if takes_back && !wrong!(NobodyTakesANumberBack) {
-            self.next.store(0, Relaxed)
+            self.next().store(0, Relaxed)
         }
     }
     /// Somebody in line has said its number. For whoever holds the lock: once that one lets go, somebody else goes
     /// first, even if it wants the lock again at once.
     pub fn has_a_line(&self) -> bool {
-        self.next.load(Relaxed) != 0 || wrong!(AHolderIsALine)
+        self.next().load(Relaxed) != 0 || wrong!(AHolderIsALine)
     }
     /// Nobody is inside, and no number is left behind.
     #[cfg(test)]
     pub(crate) fn is_as_new(&self) -> bool {
-        self.state.load(Relaxed) == OPEN && self.next.load(Relaxed) == 0
+        self.state().load(Relaxed) == OPEN && self.next().load(Relaxed) == 0
     }
 }
-impl<P: Platform> Default for SpinLock<P> {
+impl<P: Platform, W: Words> Default for SpinLock<P, W> {
     fn default() -> Self {
         Self::new()
     }
