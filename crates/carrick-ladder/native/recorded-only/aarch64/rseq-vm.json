@@ -1,0 +1,39 @@
+{
+  "program": "rseq",
+  "arch": "aarch64",
+  "program_sha256": "9cc7930e5c68e98bc33b26b71f4a383c383cf90062f80a1a4fc25473ac787379",
+  "args": [
+    "vm"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 1158,
+  "stdout_sha256": "ba6bd7ce7135b2e68cca9dfe8fd8c60d9c2d0c21be77a8ca1ff27397b1ebbc34",
+  "stdout": "a child in the same memory, beside its parent\n  it goes from the child -22\n  the child is on another CPU, and the record says\n    cpu_id is that CPU 0\n    cpu_id_start is too 0\n  the child registers another place 0\n    and that says\n    cpu_id is that CPU 1\n    cpu_id_start is too 1\n  the child registers the same 0\n    and that says\n    cpu_id is that CPU 1\n    cpu_id_start is too 1\n  the child has ended\n  the parent still has it -16\n  the parent has been on another CPU\n    cpu_id is that CPU 1\n    cpu_id_start is too 1\na child with a copy of the memory, and its parent waits for it\n  it goes from the child 0\n  the child is on another CPU, and the record says\n    cpu_id is that CPU 0\n    cpu_id_start is too 0\n  the child registers another place 0\n    and that says\n    cpu_id is that CPU 1\n    cpu_id_start is too 1\n  the child registers the same 0\n    and that says\n    cpu_id is that CPU 1\n    cpu_id_start is too 1\n  the child has ended\n  the record of the parent says at once\n    cpu_id is that CPU 1\n    cpu_id_start is too 1\n  the parent still has it -16\n  the parent has been on another CPU\n    cpu_id is that CPU 1\n    cpu_id_start is too 1\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "1c4835abbe8de5b1d2d6b269d0324819c85b26d0cf6ad0958131818a3a5f739b",
+    "noticed": [
+      64,
+      98,
+      122,
+      123,
+      124,
+      134,
+      220,
+      222,
+      260,
+      293
+    ],
+    "unnoticed": []
+  }
+}
