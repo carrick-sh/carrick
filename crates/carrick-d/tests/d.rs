@@ -2,27 +2,21 @@
 //! - All 28 real macOS M4 `dtrace` records (20 compared whole, 2 adapted from `pid` to `cpu`,
 //!   5 compile-time refusals, 1 macOS SIP refusal)
 //! - All 12 `carrick-d` planted mistake witnesses (13th is in `carrick-ladder/tests/d_scripts.rs`)
-//! - Upfront static checking pass (availability, rates, symbols, DWARF lines, types, printf, keys)
-//! - Canonical naming with DWARF lines (`<file>:<fn>`) and without (full demangled path)
-//! - Idle CPU `arg0` unknown semantics (`<idle>`, false in `==`/`!=`, error in arithmetic/`func()`)
-//! - `LooksFacts` (missing rate/bounds, 5% shortfall warning, losses scoped to exit, unknown-count `ListChanged`)
+//! - Upfront static checking pass (availability, rates, multi-probe field intersection, types, printf, keys)
+//! - `LooksFacts` (missing rate/bounds, 5% shortfall boundary, losses scoped to exit, exact lost share,
+//!   unknown-count `ListChanged`, ticks firing after last sample up to `ended`, exact timeout boundary)
+//! - Single-line runtime error summary
+//! - Scripts from the second and third independent reviews (accepted answers and upfront refusals)
 //! - Single provider catalog table and parser safety limits
 use carrick_d::{
     AggKey, Availability, ByteLimit, Catalog, CustomEvent, DType, DurationNs, FieldDesc,
-    FieldValue, KernelSymbols, KeyPart, Limits, LooksFacts, PlaceDesc, PlaceMatch, ProbeSpec,
-    ProviderDesc, RateHz, RowLimit, RunConfig, RuntimeError, format_named, parse,
-    parse_with_catalog, run, run_full,
+    FieldValue, KeyPart, Limits, LooksFacts, PlaceDesc, PlaceMatch, ProbeSpec, ProviderDesc,
+    RateHz, RowLimit, RunConfig, RuntimeError, parse, parse_with_catalog, run, run_full,
 };
-use carrick_elf::{
-    Address, FileHeader, FileKind, FileOffset, Ident, Machine, Section, Segment, SegmentFlags,
-    SegmentKind, Symbol,
-};
-use carrick_inspect::{
-    Call, Cut, KernelId, KernelImage, Line as SrcLine, Named, Names, Stack, StackEnd,
-};
+use carrick_inspect::{Call, Cut, KernelId, Stack, StackEnd};
 use carrick_look::{KernelThread, Look, Looks, Lost, State, Why};
 use carrick_machine::{CpuId, KernelVa, Missed, Ticks};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::num::NonZeroU64;
 use std::path::Path;
 
@@ -83,91 +77,6 @@ fn kernel_look(asked_ns: u64, cpu: u32, tid: u64, state: State, addrs: &[u64]) -
             end: StackEnd::Whole,
         },
     )
-}
-
-fn make_kernel_elf(code_at: u64, functions: &[(&str, u64, u64)]) -> Vec<u8> {
-    let code = [0x90u8; 8];
-    let mut header = FileHeader {
-        ident: Ident::ELF64,
-        kind: FileKind::FIXED,
-        machine: Machine::X86_64,
-        version: 1,
-        entry: Address(code_at),
-        segments: FileOffset(size_of::<FileHeader>() as u64),
-        sections: FileOffset(0),
-        flags: 0,
-        own_len: u16::try_from(size_of::<FileHeader>()).expect("FileHeader fits u16"),
-        segment_len: u16::try_from(size_of::<Segment>()).expect("Segment fits u16"),
-        segment_count: 1,
-        section_len: u16::try_from(size_of::<Section>()).expect("Section fits u16"),
-        section_count: 2,
-        section_names: 0,
-    };
-    let segment = Segment {
-        kind: SegmentKind::LOAD,
-        flags: SegmentFlags(SegmentFlags::READ.0 | SegmentFlags::EXECUTE.0),
-        offset: FileOffset((size_of::<FileHeader>() + size_of::<Segment>()) as u64),
-        address: Address(code_at),
-        physical: Address(0x1000),
-        file_len: 8,
-        memory_len: 8,
-        align: 1,
-    };
-    let mut strtab = vec![0u8];
-    let mut symtab = Vec::new();
-    for (name, offset, len) in functions {
-        let sym = Symbol {
-            name: u32::try_from(strtab.len()).expect("strtab fits u32"),
-            info: 2, // STT_FUNC
-            other: 0,
-            section: 0,
-            at: Address(code_at + offset),
-            len: *len,
-        };
-        symtab.extend_from_slice(carrick_wire::bytes_of(&sym));
-        strtab.extend_from_slice(name.as_bytes());
-        strtab.push(0);
-    }
-    let body_len = size_of::<FileHeader>() + size_of::<Segment>() + code.len();
-    let symbols_at = body_len as u64;
-    let names_at = symbols_at + symtab.len() as u64;
-    header.sections = FileOffset(names_at + strtab.len() as u64);
-    let mk_sec = |kind, offset, len| Section {
-        name: 0,
-        kind,
-        flags: 0,
-        address: Address(0),
-        offset: FileOffset(offset),
-        len,
-        link: 0,
-        info: 0,
-        align: 1,
-        entry_len: 0,
-    };
-    let s0 = mk_sec(3, names_at, strtab.len() as u64);
-    let s1 = mk_sec(2, symbols_at, symtab.len() as u64);
-    [
-        carrick_wire::bytes_of(&header),
-        carrick_wire::bytes_of(&segment),
-        &code,
-        &symtab,
-        &strtab,
-        carrick_wire::bytes_of(&s0),
-        carrick_wire::bytes_of(&s1),
-    ]
-    .concat()
-}
-
-fn names_and_syms(
-    code_at: u64,
-    functions: &[(&str, u64, u64)],
-) -> (KernelId, Names, KernelSymbols) {
-    let elf = make_kernel_elf(code_at, functions);
-    let image = KernelImage::parse(&elf).expect("test");
-    let id = image.id();
-    let names = Names::of(&image).expect("test");
-    let syms = KernelSymbols::from_elf(&elf, image.machine(), &names).expect("test");
-    (id, names, syms)
 }
 
 // =========================================================================
@@ -332,12 +241,10 @@ fn two_ticks_same_interval_fire_once_each() {
 
 #[test]
 fn caller_uses_call_place_not_return_addr() {
-    // Border between `caller_fn` [CODE_AT, CODE_AT+4) and `next_fn` [CODE_AT+4, CODE_AT+8).
-    // A `Call::BackTo(CODE_AT + 4)` returns to the boundary right after the call in `caller_fn`,
-    // so `caller` must be `CODE_AT + 3` (`caller_fn`), NOT `CODE_AT + 4` (`next_fn`).
-    let (id, names, syms) = names_and_syms(CODE_AT, &[("caller_fn", 0, 4), ("next_fn", 4, 4)]);
-    let script = parse("profile-99 { printf(\"%s\\n\", func(caller)); }").expect("test");
-    let mut looks = Looks::new(id, hz_1ghz());
+    // A `Call::BackTo(CODE_AT + 4)` returns to the boundary right after the call instruction,
+    // so `caller` must be `CODE_AT + 3` (`Call::place()`), NOT `CODE_AT + 4` (return address).
+    let script = parse("profile-99 { printf(\"%x\\n\", caller); }").expect("test");
+    let mut looks = empty_looks();
     looks.seen.push(make_look(
         1000,
         Some(0),
@@ -351,132 +258,149 @@ fn caller_uses_call_place_not_return_addr() {
             end: StackEnd::Whole,
         },
     ));
-    let out = run_full(
-        &script,
-        &looks,
-        Some(&names),
-        Some(&syms),
-        &[],
-        &config_99hz(),
-    )
-    .expect("test");
+    let out = run(&script, &looks, None, &config_99hz()).expect("test");
     assert_eq!(
         out.prints.concat(),
-        "caller_fn\n",
+        format!("{:x}\n", CODE_AT + 3),
         "caller must use call place (return_addr - 1), not return_addr"
     );
 }
 
 #[test]
-fn same_short_name_in_two_files_stays_distinct() {
-    let lock_wait = Named {
-        function: "wait".to_owned(),
-        line: Some(SrcLine {
-            file: "/build/crates/carrick-sync/src/lock.rs".to_owned(),
-            line: 771,
-        }),
-    };
-    let gate_wait = Named {
-        function: "wait".to_owned(),
-        line: Some(SrcLine {
-            file: "/build/crates/carrick-sync/src/gate.rs".to_owned(),
-            line: 624,
-        }),
-    };
-    let a = format_named(&lock_wait, None);
-    let b = format_named(&gate_wait, None);
-    assert_ne!(
-        a, b,
-        "same short name in two files must stay distinct: {a} vs {b}"
-    );
-    assert_eq!(a, "carrick-sync/src/lock.rs:wait");
-    assert_eq!(b, "carrick-sync/src/gate.rs:wait");
+fn field_must_exist_on_every_probe_of_clause() {
+    // `idle` exists on `profile-99` but NOT on `tick-1s` or `lock:::waits`.
+    let err = parse("profile-99, tick-1s { @[idle] = count(); }")
+        .expect_err("field missing on a probe of a multi-probe clause must be refused");
+    assert!(err.message.contains("Nothing was run."));
+
+    let err2 = parse("lock:::waits, profile-99 { @[idle] = count(); }")
+        .expect_err("field missing on a probe of a multi-probe clause must be refused");
+    assert!(err2.message.contains("Nothing was run."));
+
+    // Same for a custom provider field mixed with `profile-99`.
+    const FIELDS: &[FieldDesc] = &[FieldDesc {
+        name: "gate_name",
+        ty: DType::Str,
+        availability: Availability::Known,
+        doc: "name of the gate",
+    }];
+    const PLACES: &[PlaceDesc] = &[PlaceDesc {
+        display: "parked",
+        matcher: PlaceMatch::Exact("parked"),
+        doc: "thread parked on a gate",
+        fields: FIELDS,
+    }];
+    const EXTRA: &[ProviderDesc] = &[ProviderDesc {
+        name: "gates",
+        allow_shorthand: false,
+        doc: "kernel gate probes",
+        places: PLACES,
+    }];
+    let catalog = Catalog::with_extra(EXTRA);
+    let err3 = parse_with_catalog(
+        "gates:::parked, profile-99 { @[gate_name] = count(); }",
+        &catalog,
+        Limits::default(),
+    )
+    .expect_err("field missing on a probe of a multi-probe clause must be refused");
+    assert!(err3.message.contains("Nothing was run."));
 }
 
 #[test]
-fn lineless_names_keep_generics_distinct() {
-    let wait_sym = Named {
-        function: "carrick_sync::lock::SpinLock<P>::wait".to_owned(),
-        line: None,
-    };
-    let leave_sym = Named {
-        function: "carrick_sync::lock::SpinLock<P>::leave_it".to_owned(),
-        line: None,
-    };
-    let a = format_named(&wait_sym, None);
-    let b = format_named(&leave_sym, None);
-    assert_ne!(
-        a, b,
-        "lineless generic symbols must stay distinct: {a} vs {b}"
-    );
-    assert_eq!(a, "carrick_sync::lock::SpinLock<P>::wait");
-    assert_eq!(b, "carrick_sync::lock::SpinLock<P>::leave_it");
-
-    // If a demangler shortens generics to `<...>`, fall back to the raw symbol.
-    let shortened = Named {
-        function: "carrick_sync::lock::SpinLock<...>::wait".to_owned(),
-        line: None,
-    };
-    assert_eq!(
-        format_named(&shortened, Some("_ZN12carrick_sync4waitE")),
-        "_ZN12carrick_sync4waitE"
-    );
-}
-
-#[test]
-fn idle_arg0_is_unknown_not_zero() {
-    // 8 program samples + 8 idle samples: `/arg0 == 0/` must count 8 (programs only), NEVER 16.
-    let prog_script = parse("profile-99 /arg0 == 0/ { @user = count(); }").expect("test");
+fn tick_fires_after_last_sample_up_to_ended() {
+    // Capture runs from 0s to 10s, with a single sample at 0.5s.
+    // `tick-1s` must fire 10 times (at 1s..10s), not 0 times!
+    let script = parse("tick-1s { @t = count(); }").expect("test");
     let mut looks = empty_looks();
-    for i in 0..8u64 {
-        looks.seen.push(make_look(
-            i * 1000,
-            Some(0),
-            Some(1),
-            State::InAProgram,
-            Stack::NONE,
-        ));
-    }
-    for i in 8..16u64 {
-        looks
-            .seen
-            .push(make_look(i * 1000, Some(0), None, State::Idle, Stack::NONE));
-    }
-    let out = run(&prog_script, &looks, None, &config_99hz()).expect("test");
+    looks.seen.push(kernel_look(
+        500_000_000,
+        0,
+        1,
+        State::InTheKernel,
+        &[CODE_AT],
+    ));
+    let cfg = RunConfig {
+        facts: LooksFacts {
+            asked_rate: RateHz::new(99),
+            reached_rate: RateHz::new(99),
+            began: Some(Ticks(0)),
+            ended: Some(Ticks(10_000_000_000)),
+        },
+        ..RunConfig::default()
+    };
+    let out = run(&script, &looks, None, &cfg).expect("test");
     assert_eq!(
-        out.tables
+        out.tables.first().and_then(|t| t.rows.get(&AggKey(vec![]))),
+        Some(&10),
+        "ticks must fire after last sample up to ended"
+    );
+
+    // `tick-10s { exit(0); }` must exit cleanly at 10s even when the last sample was at 0.5s.
+    let exit_script = parse("tick-10s { exit(0); }").expect("test");
+    let eout = run(&exit_script, &looks, None, &cfg).expect("test");
+    assert_eq!(
+        eout.exit_code,
+        Some(0),
+        "ticks must fire after last sample up to ended"
+    );
+
+    // Even with zero samples, `began=0, ended=3s` fires `tick-1s` 3 times.
+    let cfg3 = RunConfig {
+        facts: LooksFacts {
+            began: Some(Ticks(0)),
+            ended: Some(Ticks(3_000_000_000)),
+            ..LooksFacts::default()
+        },
+        ..RunConfig::default()
+    };
+    let zout = run(&script, &empty_looks(), None, &cfg3).expect("test");
+    assert_eq!(
+        zout.tables
             .first()
             .expect("table 0")
             .rows
             .get(&AggKey(vec![])),
-        Some(&8),
-        "idle arg0 must not match 0"
+        Some(&3),
+        "ticks must fire after last sample up to ended"
     );
+}
 
-    // As a key, idle arg0 prints `<idle>`.
-    let key_script = parse("profile-99 { @a[arg0] = count(); }").expect("test");
-    let kout = run(&key_script, &looks, None, &config_99hz()).expect("test");
+#[test]
+fn runtime_errors_are_counted_in_one_line() {
+    // 5 runtime divide-by-zero errors must produce ONE summary line, never 5 separate error lines.
+    let script = parse("profile-99 { @a[10 / cpu] = count(); }").expect("test");
+    let mut looks = empty_looks();
+    for i in 0..5u64 {
+        looks
+            .seen
+            .push(kernel_look(i * 1000, 0, 1, State::InTheKernel, &[CODE_AT]));
+    }
+    let out = run(&script, &looks, None, &config_99hz()).expect("test");
+    assert_eq!(out.errors.len(), 5);
+    let text = out.to_text();
+    let error_lines: Vec<&str> = text
+        .lines()
+        .filter(|line| line.starts_with("error:") || line.starts_with("errors:"))
+        .collect();
     assert_eq!(
-        kout.tables
-            .first()
-            .expect("table 0")
-            .rows
-            .get(&AggKey(vec![KeyPart::Idle])),
-        Some(&8)
+        error_lines.len(),
+        1,
+        "runtime errors must be summarized in one line, got: {error_lines:?}"
     );
-    assert!(kout.to_text().contains("<idle>"));
-
-    // Arithmetic on idle arg0 is an error that is counted and shown.
-    let arith_script = parse("profile-99 { @a[arg0 + 1] = count(); }").expect("test");
-    let aout = run(&arith_script, &looks, None, &config_99hz()).expect("test");
-    assert_eq!(aout.errors.len(), 8);
     assert!(
-        aout.errors
+        error_lines
             .first()
-            .expect("error 0")
-            .contains("arg0 is unknown on an idle CPU")
+            .expect("one error line")
+            .starts_with("errors: 5 (first: "),
+        "runtime errors must be summarized in one line, got: {error_lines:?}"
     );
-    assert!(aout.to_text().contains("error: "));
+    let json: serde_json::Value = serde_json::from_str(&out.to_json()).expect("test");
+    assert_eq!(json.get("error_count"), Some(&serde_json::json!(5)));
+    assert!(
+        json.get("first_error")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|s| s.contains("division by zero"))
+    );
 }
 
 #[test]
@@ -679,8 +603,48 @@ fn upfront_refusals_cover_unavailable_vars_names_lines_and_hints() {
             "execname is not available",
         ),
         (
+            "profile-99 /arg0 == 0/ { @a = count(); }",
+            "arg0 is not available",
+        ),
+        (
+            "profile-99 /!arg0/ { @a = count(); }",
+            "arg0 is not available",
+        ),
+        (
+            "profile-99 /!(arg0 != 0)/ { @a = count(); }",
+            "arg0 is not available",
+        ),
+        (
+            "profile-99 /!(arg0 == 0)/ { @a = count(); }",
+            "arg0 is not available",
+        ),
+        (
+            "profile-99 { printf(\"%x\", arg0); }",
+            "arg0 is not available",
+        ),
+        (
             "profile-99 { @a[arg1] = count(); }",
             "arg1 is not available",
+        ),
+        (
+            "profile-99 { @f[func(0)] = count(); }",
+            "func() is not available",
+        ),
+        (
+            "profile-99 /func(0) == \"wiat\"/ { @a = count(); }",
+            "func() is not available",
+        ),
+        (
+            "profile-99 { @s[stack()] = count(); }",
+            "stack() is not available",
+        ),
+        (
+            "lock:::waits { @w[lock] = count(); }",
+            "lock is not available",
+        ),
+        (
+            "lock:::waits { @w[caller_place] = count(); }",
+            "caller_place is not available",
         ),
         (
             "profile-99 /probefunc == \"wait\"/ { @a = count(); }",
@@ -726,40 +690,10 @@ fn upfront_refusals_cover_unavailable_vars_names_lines_and_hints() {
         );
     }
 
-    // `func()` without `Names` is refused upfront.
-    let fscript = parse("profile-99 { @f[func(arg0)] = count(); }").expect("test");
-    let err = run(&fscript, &empty_looks(), None, &config_99hz())
-        .expect_err("func() without Names must be refused");
-    assert!(err.to_string().contains("no symbols"));
-
-    // Mistyped function name `/func(arg0) == "wiat"/` is refused upfront with closest suggestions.
-    let (id, names, syms) = names_and_syms(CODE_AT, &[("wait", 0, 0x10), ("wake", 0x20, 0x10)]);
-    let typo = parse("profile-99 /func(arg0) == \"wiat\"/ { @a = count(); }").expect("test");
-    let err = run_full(
-        &typo,
-        &Looks::new(id, hz_1ghz()),
-        Some(&names),
-        Some(&syms),
-        &[],
-        &config_99hz(),
-    )
-    .expect_err("unknown function name must be refused");
-    assert!(
-        err.to_string().contains("not in this kernel") && err.to_string().contains("wait"),
-        "expected suggestion in: {err}"
-    );
-
-    // `lock:::waits` without DWARF lines is refused naming `build_kernel_with_names`.
-    let lscript = parse("lock:::waits { @w[lock, caller_place] = count(); }").expect("test");
-    let err = run_full(
-        &lscript,
-        &Looks::new(id, hz_1ghz()),
-        Some(&names),
-        Some(&syms),
-        &[],
-        &config_99hz(),
-    )
-    .expect_err("lock:::waits without lines must be refused");
+    // `lock:::waits` without `Names` is refused naming `build_kernel_with_names`.
+    let lscript = parse("lock:::waits { @w[cpu] = count(); }").expect("test");
+    let err = run(&lscript, &empty_looks(), None, &config_99hz())
+        .expect_err("lock:::waits without Names must be refused");
     assert!(
         err.to_string().contains("build_kernel_with_names"),
         "expected build_kernel_with_names hint in: {err}"
@@ -877,16 +811,18 @@ fn list_changed_suppresses_lost_percentage_and_reports_unknown_count() {
 
 #[test]
 fn cut_stacks_and_output_limit_and_monotonic_timestamp() {
-    let (id, names, syms) = names_and_syms(CODE_AT, &[("spin", 0, 0x10)]);
-    let script = parse("profile-99 { @s[stack()] = count(); }").expect("test");
-    let mut looks = Looks::new(id, hz_1ghz());
+    let script = parse("profile-99 { @c[caller] = count(); }").expect("test");
+    let mut looks = empty_looks();
     looks.seen.push(make_look(
         1000,
         Some(0),
         None,
         State::InTheKernel,
         Stack {
-            calls: vec![Call::At(KernelVa(CODE_AT))],
+            calls: vec![
+                Call::At(KernelVa(CODE_AT)),
+                Call::BackTo(KernelVa(CODE_AT + 4)),
+            ],
             end: StackEnd::Whole,
         },
     ));
@@ -900,18 +836,11 @@ fn cut_stacks_and_output_limit_and_monotonic_timestamp() {
             end: StackEnd::Cut(Cut::TooDeep),
         },
     ));
-    let out = run_full(
-        &script,
-        &looks,
-        Some(&names),
-        Some(&syms),
-        &[],
-        &config_99hz(),
-    )
-    .expect("test");
+    let out = run(&script, &looks, None, &config_99hz()).expect("test");
     assert_eq!(out.cut_stacks, 1);
-    assert_eq!(out.tables.first().expect("table 0").rows.len(), 2);
-    assert!(out.to_text().contains("<cut: too deep>"));
+    assert_eq!(out.errors.len(), 1);
+    assert!(out.to_text().contains("cut stacks: 1 of 2 samples"));
+    assert!(out.to_text().contains("errors: 1 (first: "));
 
     // Output byte limit
     let pscript = parse("profile-99 { printf(\"0123456789\"); }").expect("test");
@@ -957,6 +886,202 @@ fn cut_stacks_and_output_limit_and_monotonic_timestamp() {
         tout.prints.concat(),
         "B=5000000000\nP=5000000000\nT=6000000000\nP=6500000000\nE=6500000000\n"
     );
+}
+
+#[test]
+fn review_missed_mistakes_boundaries() {
+    // 1. Rate shortfall threshold: 4% shortfall (96/100) must NOT warn; 6% (94/100) MUST warn.
+    let s100 = parse("profile-100 { @a = count(); }").expect("test");
+    let cfg_ok = RunConfig {
+        facts: LooksFacts {
+            asked_rate: RateHz::new(100),
+            reached_rate: RateHz::new(96),
+            ..LooksFacts::default()
+        },
+        ..RunConfig::default()
+    };
+    let ok_out = run(&s100, &empty_looks(), None, &cfg_ok).expect("test");
+    assert!(
+        ok_out.rate_shortfall.is_none(),
+        "4% shortfall must not warn"
+    );
+
+    let cfg_warn = RunConfig {
+        facts: LooksFacts {
+            asked_rate: RateHz::new(100),
+            reached_rate: RateHz::new(94),
+            ..LooksFacts::default()
+        },
+        ..RunConfig::default()
+    };
+    let warn_out = run(&s100, &empty_looks(), None, &cfg_warn).expect("test");
+    assert!(warn_out.rate_shortfall.is_some(), "6% shortfall must warn");
+
+    // 2. Lost share denominator includes lost samples: 10 seen + 10 lost = 50.0% of 20 (not 100.0%).
+    let s99 = parse("profile-99 { @a = count(); }").expect("test");
+    let mut llooks = empty_looks();
+    for i in 0..10u64 {
+        llooks
+            .seen
+            .push(kernel_look(i * 1000, 0, 1, State::InTheKernel, &[CODE_AT]));
+        llooks.lost.push(Lost {
+            asked: Ticks(i * 1000),
+            why: Why::Cpu(CpuId(0), Missed::Late),
+        });
+    }
+    let lout = run(&s99, &llooks, None, &config_99hz()).expect("test");
+    assert!(
+        lout.to_text().contains("lost 10 samples (50.0% of 20:"),
+        "lost share must include lost in denominator, got:\n{}",
+        lout.to_text()
+    );
+
+    // 3. Sampling rate of `threads:::waits-N` and `threads:::ready-N` must be checked against `asked_rate`.
+    let sw50 = parse("threads:::waits-50 { @w = count(); }").expect("test");
+    assert!(matches!(
+        run(&sw50, &empty_looks(), None, &config_99hz()),
+        Err(RuntimeError::Refused(_))
+    ));
+    let sr50 = parse("threads:::ready-50 { @r = count(); }").expect("test");
+    assert!(matches!(
+        run(&sr50, &empty_looks(), None, &config_99hz()),
+        Err(RuntimeError::Refused(_))
+    ));
+
+    // 4. Exact timeout boundary: sample at `timeout` runs, sample at `timeout + 1ns` times out.
+    let mut tlooks = empty_looks();
+    tlooks
+        .seen
+        .push(kernel_look(0, 0, 1, State::InTheKernel, &[CODE_AT]));
+    tlooks.seen.push(kernel_look(
+        1_000_000_000,
+        0,
+        1,
+        State::InTheKernel,
+        &[CODE_AT],
+    ));
+    tlooks.seen.push(kernel_look(
+        1_000_000_001,
+        0,
+        1,
+        State::InTheKernel,
+        &[CODE_AT],
+    ));
+    let tcfg = RunConfig {
+        default_timeout: DurationNs::from_secs(1),
+        ..config_99hz()
+    };
+    let tout = run(&s99, &tlooks, None, &tcfg).expect("test");
+    assert!(
+        tout.timed_out,
+        "sample at timeout + 1ns must trigger timeout"
+    );
+    assert_eq!(
+        tout.tables
+            .first()
+            .expect("table 0")
+            .rows
+            .get(&AggKey(vec![])),
+        Some(&2),
+        "samples at 0ns and exactly timeout must run, sample at timeout+1ns must not"
+    );
+}
+
+#[test]
+fn review_scripts_all_behave_honestly() {
+    // Representative scripts from the second and third independent reviews:
+    // 1. Clauses in order, ticks beside samples, exit + END, signed/unsigned, widths, keys, logic.
+    let mut looks = empty_looks();
+    looks.seen.push(make_look(
+        100_000_000,
+        Some(0),
+        None,
+        State::Idle,
+        Stack::NONE,
+    ));
+    looks.seen.push(make_look(
+        200_000_000,
+        Some(1),
+        Some(7),
+        State::InAProgram,
+        Stack::NONE,
+    ));
+    looks.seen.push(kernel_look(
+        300_000_000,
+        2,
+        8,
+        State::InTheKernel,
+        &[CODE_AT],
+    ));
+    looks
+        .seen
+        .push(kernel_look(400_000_000, 0, 9, State::Sleeps, &[CODE_AT]));
+    looks
+        .seen
+        .push(kernel_look(500_000_000, 0, 10, State::Ready, &[CODE_AT]));
+
+    let cfg = RunConfig {
+        facts: LooksFacts {
+            asked_rate: RateHz::new(99),
+            reached_rate: RateHz::new(99),
+            began: Some(Ticks(0)),
+            ended: Some(Ticks(1_500_000_000)),
+        },
+        ..RunConfig::default()
+    };
+
+    let accepted = [
+        "profile-99 /idle/ { @i[cpu] = count(); }",
+        "profile-99 /!idle/ { @b[cpu] = count(); }",
+        "profile-99 /cpu >= 0 && (!idle || cpu == 0)/ { @ok[probename, cpu] = count(); }",
+        "profile-* { @all[idle] = count(); }",
+        "threads:::waits-99 { @w[tid] = count(); }",
+        "threads:::ready-99 { @r[tid] = count(); }",
+        "threads:::* { @t[probename] = count(); }",
+        "BEGIN { printf(\"%08x %d %-5s\\n\", -1, -7 / 2, \"ok\"); } tick-1s { @tk = count(); } END { printf(\"done\\n\"); }",
+        "tick-500ms { @half = count(); } tick-1s { exit(0); } END { printf(\"end\\n\"); }",
+    ];
+    for src in accepted {
+        let s = parse(src).unwrap_or_else(|e| panic!("review script should parse ({src}): {e}"));
+        let out = run(&s, &looks, None, &cfg)
+            .unwrap_or_else(|e| panic!("review script should run ({src}): {e}"));
+        assert!(
+            out.errors.is_empty(),
+            "unexpected error in {src}: {:?}",
+            out.errors
+        );
+    }
+
+    // 2. Every name/arg0/multi-probe/unsupported script from both reviews is refused upfront.
+    let refused = [
+        "profile-99 { @[func(arg0)] = count(); }",
+        "profile-99 /func(arg0) == \"carrick-sync/src/lock.rs:wait\"/ { @a = count(); }",
+        "profile-99 /func(arg0) != \"wiat\"/ { @a = count(); }",
+        "profile-99 { @[stack()] = count(); }",
+        "threads:::waits-99 { @[stack(8)] = count(); }",
+        "profile-99 /arg0 == 0/ { @user = count(); }",
+        "profile-99 /!arg0/ { @user = count(); }",
+        "profile-99 /!(arg0 != 0)/ { @user = count(); }",
+        "profile-99 /!(arg0 == 0)/ { @kern = count(); }",
+        "profile-99 { @[arg0 == 0] = count(); }",
+        "profile-99 { printf(\"%x\", arg0); }",
+        "profile-99 { @[arg1] = count(); }",
+        "lock:::waits { @[lock, caller_place] = count(); }",
+        "lock:::waits, profile-99 { @[lock] = count(); }",
+        "lock:::waits, profile-99 { @[idle] = count(); }",
+        "profile-99, tick-1s { @[idle] = count(); }",
+        "profile-99 /probefunc == \"wait\"/ { @a = count(); }",
+        "profile-99 /pid == 1/ { @a = count(); }",
+        "profile-99 /execname == \"sh\"/ { @a = count(); }",
+    ];
+    for src in refused {
+        let err = parse(src).expect_err(&format!("review script must be refused: {src}"));
+        assert!(
+            err.message.contains("Nothing was run."),
+            "refusal for {src} must say Nothing was run.: {}",
+            err.message
+        );
+    }
 }
 
 #[test]
@@ -1013,27 +1138,25 @@ fn kept_scripts_cpu_idle_and_thread_waits_and_custom_provider() {
     );
 
     // thread-waits.d
-    let (id, names, syms) = names_and_syms(CODE_AT, &[("sys_read", 0, 0x40)]);
     let wait_script = parse(&read_script("thread-waits.d")).expect("test");
-    let mut wlooks = Looks::new(id, hz_1ghz());
+    let mut wlooks = empty_looks();
     wlooks
         .seen
         .push(kernel_look(1000, 0, 2, State::Sleeps, &[CODE_AT]));
     wlooks
         .seen
         .push(kernel_look(2000, 0, 3, State::Ready, &[CODE_AT]));
-    let wout = run_full(
-        &wait_script,
-        &wlooks,
-        Some(&names),
-        Some(&syms),
-        &[],
-        &config_99hz(),
-    )
-    .expect("test");
+    let wout = run(&wait_script, &wlooks, None, &config_99hz()).expect("test");
     assert_eq!(wout.samples.waits, 1);
     assert_eq!(wout.samples.ready, 1);
-    assert_eq!(wout.tables.first().expect("table 0").rows.len(), 1);
+    assert_eq!(
+        wout.tables
+            .first()
+            .expect("table 0")
+            .rows
+            .get(&AggKey(vec![KeyPart::Uint(2)])),
+        Some(&1)
+    );
 
     // lock-waiters.d parses cleanly (tested against real built kernel in carrick-ladder/tests/d_scripts.rs)
     let _ = parse(&read_script("lock-waiters.d")).expect("test");
@@ -1090,15 +1213,7 @@ fn kept_scripts_cpu_idle_and_thread_waits_and_custom_provider() {
             ("waiters_count".to_owned(), FieldValue::Int(3)),
         ]),
     };
-    let out = run_full(
-        &parsed,
-        &empty_looks(),
-        None,
-        None,
-        &[ev],
-        &RunConfig::default(),
-    )
-    .expect("test");
+    let out = run_full(&parsed, &empty_looks(), None, &[ev], &RunConfig::default()).expect("test");
     assert_eq!(
         out.tables
             .first()
@@ -1108,13 +1223,6 @@ fn kept_scripts_cpu_idle_and_thread_waits_and_custom_provider() {
         Some(&1)
     );
     assert!(catalog.help().contains("gates:::parked"));
-    assert!(
-        KernelSymbols::from_names(
-            BTreeSet::from(["a".to_owned()]),
-            carrick_d::LinePresence::WithoutLines,
-        )
-        .contains("a")
-    );
 }
 
 #[test]

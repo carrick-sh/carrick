@@ -1,5 +1,5 @@
-/* Question: where do kernel threads sleep? */
+/* Question: which kernel threads are sleeping, and how often? */
 threads:::waits-99
 {
-    @sleeps[stack()] = count();
+    @sleeps[tid] = count();
 }

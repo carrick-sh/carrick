@@ -238,14 +238,16 @@ const PROFILE_FIELDS: &[FieldDesc] = &[
     FieldDesc {
         name: "arg0",
         ty: DType::Uint64,
-        availability: Availability::Known,
-        doc: "kernel PC when in the kernel, 0 when running a program, unknown (<idle>) when idle",
+        availability: Availability::Unavailable(
+            "arg0 is not available yet; use `idle` to distinguish idle CPUs",
+        ),
+        doc: "kernel PC (unavailable in this piece; use `idle`)",
     },
     FieldDesc {
         name: "arg1",
         ty: DType::Uint64,
         availability: Availability::Unavailable(
-            "program PC (arg1) is not sampled yet; use arg0 == 0 to match a CPU running a program",
+            "program PC (arg1) is not sampled yet; use `idle` to distinguish idle CPUs",
         ),
         doc: "user program PC (unavailable until user-PC sampling lands)",
     },
@@ -275,8 +277,10 @@ const PROFILE_PLACES: &[PlaceDesc] = &[
 const THREADS_FIELDS: &[FieldDesc] = &[FieldDesc {
     name: "arg0",
     ty: DType::Uint64,
-    availability: Availability::Known,
-    doc: "innermost kernel instruction address of the thread",
+    availability: Availability::Unavailable(
+        "arg0 is not available yet; use `idle` on profile probes or `tid` on threads probes",
+    ),
+    doc: "innermost kernel instruction address (unavailable in this piece)",
 }];
 
 const THREADS_PLACES: &[PlaceDesc] = &[
@@ -298,14 +302,18 @@ const LOCK_FIELDS: &[FieldDesc] = &[
     FieldDesc {
         name: "lock",
         ty: DType::Str,
-        availability: Availability::Known,
-        doc: "lock name ('kernel' for the kernel lock, or 'not the kernel's own (<place>)')",
+        availability: Availability::Unavailable(
+            "lock is not available yet; lock identity comes from the tracer base in a later piece",
+        ),
+        doc: "lock identity (unavailable until the tracer base provides it)",
     },
     FieldDesc {
         name: "caller_place",
         ty: DType::Str,
-        availability: Availability::Known,
-        doc: "first canonical frame above carrick-sync that asked for the lock",
+        availability: Availability::Unavailable(
+            "caller_place is not available yet; kernel symbol names come from the tracer base in a later piece",
+        ),
+        doc: "lock waiter caller place (unavailable until kernel symbol names land)",
     },
 ];
 

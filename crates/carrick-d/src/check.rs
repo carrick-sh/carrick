@@ -1,15 +1,15 @@
 //! Upfront static checking pass run before anything executes.
 //!
 //! Reads every variable, place, field, and `printf` format specifier from [`crate::Catalog`],
-//! refusing unavailable values (`pid`, `execname`, `arg1`, unsampled rates), missing kernel
-//! symbols or DWARF lines, mistyped function names (with suggestions), type mismatches, `printf`
-//! prototype/width errors, and inconsistent aggregation key tuples before any sample is touched.
+//! refusing unavailable values (`pid`, `execname`, `arg0`, `arg1`, `lock`, `caller_place`,
+//! `func()`, `stack()`, unsampled rates), missing fields across multi-probe clauses, type
+//! mismatches, `printf` prototype/width errors, and inconsistent aggregation key tuples before
+//! any sample is touched.
 use crate::ast::{
     AggName, BinOp, Clause, DType, Expr, Line, MAX_PRINTF_WIDTH, ParseError, ProbeSpec, RateHz,
     Script, Stmt, UnaryOp, Var,
 };
-use crate::catalog::{Availability, Catalog, FormatArgKind};
-use crate::symbols::KernelSymbols;
+use crate::catalog::{Availability, Catalog, FormatArgKind, PlaceMatch};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Parsed `printf` conversion specifier produced by the static checker and reused by the engine.
@@ -44,17 +44,11 @@ pub fn check_script(script: &Script, catalog: &Catalog) -> Result<(), ParseError
             )
         });
         if let Some(pred) = &clause.predicate {
-            let ty = check_expr(pred, clause.line, &clause_fields)?;
-            if ty == DType::Stack {
-                return Err(ParseError::syntax(
-                    clause.line,
-                    "stack() cannot be used as a predicate condition",
-                ));
-            }
+            let _ = check_expr(pred, clause.line, &clause_fields)?;
             if has_empty_probefunc && compares_probefunc_nonempty(pred) {
                 return Err(ParseError::syntax(
                     clause.line,
-                    "probefunc is always empty on this probe; use func(arg0) or lock:::waits instead",
+                    "probefunc is always empty on this probe; use lock:::waits to count lock waiters",
                 ));
             }
         }
@@ -151,15 +145,12 @@ pub enum NamesAvailability {
 /// Upfront run-time checks performed BEFORE any sample is processed:
 /// - refuses `profile-N` / `waits-N` / `ready-N` if `N` does not match `asked_rate` (or if
 ///   `asked_rate` is `None`),
-/// - refuses `func()` / `stack()` when no `Names` (or an empty symbol table) is given,
-/// - refuses `lock:::waits` when `Names` or DWARF lines are missing (naming `build_kernel_with_names`),
-/// - refuses any `func(...) == "NAME"` literal absent from `symbols`, suggesting closest names,
+/// - refuses `lock:::waits` when `Names` is missing (naming `build_kernel_with_names`),
 /// - refuses custom providers when no custom events are supplied to back them.
 pub fn check_for_run(
     script: &Script,
     asked_rate: Option<RateHz>,
     names: NamesAvailability,
-    symbols: Option<&KernelSymbols>,
     custom_providers_present: &BTreeSet<String>,
 ) -> Result<(), ParseError> {
     let has_names = matches!(names, NamesAvailability::Present);
@@ -183,15 +174,6 @@ pub fn check_for_run(
                             "requires kernel symbols with DWARF lines (build with build_kernel_with_names)",
                         ));
                     }
-                    if let Some(syms) = symbols
-                        && !syms.has_lines()
-                    {
-                        return Err(ParseError::unavailable(
-                            clause.line,
-                            "lock:::waits",
-                            "kernel file has no DWARF lines (build with build_kernel_with_names)",
-                        ));
-                    }
                 }
                 ProbeSpec::Custom { provider, name } => {
                     if !custom_providers_present.contains(provider) {
@@ -209,33 +191,6 @@ pub fn check_for_run(
                 | ProbeSpec::ThreadsWaits { rate: None }
                 | ProbeSpec::ThreadsReady { rate: None }
                 | ProbeSpec::ThreadsAll => {}
-            }
-        }
-    }
-
-    if let Some((line, what)) = uses_symbol_lookup(script)
-        && (!has_names || symbols.is_some_and(KernelSymbols::is_empty))
-    {
-        return Err(ParseError::unavailable(
-            line,
-            what,
-            "kernel file has no symbols; pass Names from a kernel with symbols",
-        ));
-    }
-
-    if let Some(syms) = symbols {
-        for (line, literal) in func_name_literals_with_lines(script) {
-            if !syms.contains(&literal) {
-                let suggestions = syms.suggest(&literal, 3);
-                let hint = if suggestions.is_empty() {
-                    "no similar names found in kernel".to_owned()
-                } else {
-                    format!("closest names: {}", suggestions.join(", "))
-                };
-                return Err(ParseError::syntax(
-                    line,
-                    format!("function '{literal}' is not in this kernel ({hint})"),
-                ));
             }
         }
     }
@@ -267,119 +222,6 @@ fn check_rate(
     }
 }
 
-/// Returns all string literals compared against `func(...)` in `script` that are not present in
-/// `known` (the set of canonical function names from a built kernel image).
-pub fn missing_func_names(script: &Script, known: &BTreeSet<String>) -> Vec<String> {
-    func_name_literals(script)
-        .into_iter()
-        .filter(|name| !known.contains(name))
-        .collect()
-}
-
-/// Returns all string literals compared against `func(...)` in the script.
-pub fn func_name_literals(script: &Script) -> BTreeSet<String> {
-    func_name_literals_with_lines(script)
-        .into_iter()
-        .map(|(_, s)| s)
-        .collect()
-}
-
-fn func_name_literals_with_lines(script: &Script) -> Vec<(Line, String)> {
-    let mut out = Vec::new();
-    for clause in &script.clauses {
-        if let Some(pred) = &clause.predicate {
-            collect_func_literals(pred, clause.line, &mut out);
-        }
-        for stmt in &clause.body {
-            match stmt {
-                Stmt::AggCount { keys, line, .. } => {
-                    for k in keys {
-                        collect_func_literals(k, *line, &mut out);
-                    }
-                }
-                Stmt::Printf { args, line, .. } => {
-                    for a in args {
-                        collect_func_literals(a, *line, &mut out);
-                    }
-                }
-                Stmt::Exit { code, line } => collect_func_literals(code, *line, &mut out),
-            }
-        }
-    }
-    out
-}
-
-fn collect_func_literals(expr: &Expr, line: Line, out: &mut Vec<(Line, String)>) {
-    match expr {
-        Expr::Binary(BinOp::Eq | BinOp::Ne, lhs, rhs) => {
-            if let (Expr::Func(_), Expr::Str(s)) | (Expr::Str(s), Expr::Func(_)) =
-                (lhs.as_ref(), rhs.as_ref())
-            {
-                out.push((line, s.clone()));
-            }
-            collect_func_literals(lhs, line, out);
-            collect_func_literals(rhs, line, out);
-        }
-        Expr::Binary(_, lhs, rhs) => {
-            collect_func_literals(lhs, line, out);
-            collect_func_literals(rhs, line, out);
-        }
-        Expr::Unary(_, inner) | Expr::Func(inner) => collect_func_literals(inner, line, out),
-        Expr::Int(_)
-        | Expr::Uint(_)
-        | Expr::Str(_)
-        | Expr::Var(_)
-        | Expr::Stack(_)
-        | Expr::Field(_) => {}
-    }
-}
-
-fn uses_symbol_lookup(script: &Script) -> Option<(Line, &'static str)> {
-    for clause in &script.clauses {
-        if let Some(pred) = &clause.predicate
-            && let Some(what) = expr_uses_symbol_lookup(pred)
-        {
-            return Some((clause.line, what));
-        }
-        for stmt in &clause.body {
-            match stmt {
-                Stmt::AggCount { keys, line, .. } => {
-                    for k in keys {
-                        if let Some(what) = expr_uses_symbol_lookup(k) {
-                            return Some((*line, what));
-                        }
-                    }
-                }
-                Stmt::Printf { args, line, .. } => {
-                    for a in args {
-                        if let Some(what) = expr_uses_symbol_lookup(a) {
-                            return Some((*line, what));
-                        }
-                    }
-                }
-                Stmt::Exit { code, line } => {
-                    if let Some(what) = expr_uses_symbol_lookup(code) {
-                        return Some((*line, what));
-                    }
-                }
-            }
-        }
-    }
-    None
-}
-
-fn expr_uses_symbol_lookup(expr: &Expr) -> Option<&'static str> {
-    match expr {
-        Expr::Func(_) => Some("func()"),
-        Expr::Stack(_) => Some("stack()"),
-        Expr::Unary(_, inner) => expr_uses_symbol_lookup(inner),
-        Expr::Binary(_, lhs, rhs) => {
-            expr_uses_symbol_lookup(lhs).or_else(|| expr_uses_symbol_lookup(rhs))
-        }
-        Expr::Int(_) | Expr::Uint(_) | Expr::Str(_) | Expr::Var(_) | Expr::Field(_) => None,
-    }
-}
-
 fn compares_probefunc_nonempty(expr: &Expr) -> bool {
     match expr {
         Expr::Binary(BinOp::Eq, lhs, rhs) => {
@@ -394,30 +236,36 @@ fn compares_probefunc_nonempty(expr: &Expr) -> bool {
         Expr::Binary(_, lhs, rhs) => {
             compares_probefunc_nonempty(lhs) || compares_probefunc_nonempty(rhs)
         }
-        Expr::Unary(_, inner) | Expr::Func(inner) => compares_probefunc_nonempty(inner),
-        Expr::Int(_)
-        | Expr::Uint(_)
-        | Expr::Str(_)
-        | Expr::Var(_)
-        | Expr::Stack(_)
-        | Expr::Field(_) => false,
+        Expr::Unary(_, inner) => compares_probefunc_nonempty(inner),
+        Expr::Int(_) | Expr::Uint(_) | Expr::Str(_) | Expr::Var(_) | Expr::Field(_) => false,
     }
 }
 
-fn collect_clause_fields(clause: &Clause, catalog: &Catalog) -> BTreeMap<&'static str, DType> {
+fn fields_for_probe(probe: &ProbeSpec, catalog: &Catalog) -> BTreeMap<&'static str, DType> {
     let mut map = BTreeMap::new();
-    for probe in &clause.probes {
-        let prov_name = match probe {
-            ProbeSpec::Begin | ProbeSpec::End => "dtrace",
-            ProbeSpec::Profile { .. } | ProbeSpec::Tick { .. } => "profile",
-            ProbeSpec::ThreadsWaits { .. }
-            | ProbeSpec::ThreadsReady { .. }
-            | ProbeSpec::ThreadsAll => "threads",
-            ProbeSpec::LockWaits => "lock",
-            ProbeSpec::Custom { provider, .. } => provider.as_str(),
-        };
-        if let Some(prov) = catalog.provider(prov_name) {
-            for place in prov.places {
+    let (prov_name, match_place): (&str, fn(&PlaceMatch, &ProbeSpec) -> bool) = match probe {
+        ProbeSpec::Begin => ("dtrace", |m, _| matches!(m, PlaceMatch::Exact("BEGIN"))),
+        ProbeSpec::End => ("dtrace", |m, _| matches!(m, PlaceMatch::Exact("END"))),
+        ProbeSpec::Profile { .. } => ("profile", |m, _| {
+            matches!(m, PlaceMatch::RatePrefix("profile-"))
+        }),
+        ProbeSpec::Tick { .. } => ("profile", |m, _| matches!(m, PlaceMatch::TickPrefix(_))),
+        ProbeSpec::ThreadsWaits { .. } => ("threads", |m, _| {
+            matches!(m, PlaceMatch::RatePrefix("waits-"))
+        }),
+        ProbeSpec::ThreadsReady { .. } => ("threads", |m, _| {
+            matches!(m, PlaceMatch::RatePrefix("ready-"))
+        }),
+        ProbeSpec::ThreadsAll => ("threads", |m, _| matches!(m, PlaceMatch::RatePrefix(_))),
+        ProbeSpec::LockWaits => ("lock", |m, _| matches!(m, PlaceMatch::Exact("waits"))),
+        ProbeSpec::Custom { provider, .. } => (provider.as_str(), |m, p| match (m, p) {
+            (PlaceMatch::Exact(n), ProbeSpec::Custom { name, .. }) => *n == name || name == "*",
+            _ => false,
+        }),
+    };
+    if let Some(prov) = catalog.provider(prov_name) {
+        for place in prov.places {
+            if match_place(&place.matcher, probe) {
                 for f in place.fields {
                     if matches!(f.availability, Availability::Known) {
                         map.insert(f.name, f.ty);
@@ -429,6 +277,25 @@ fn collect_clause_fields(clause: &Clause, catalog: &Catalog) -> BTreeMap<&'stati
     map
 }
 
+fn collect_clause_fields(clause: &Clause, catalog: &Catalog) -> BTreeMap<&'static str, DType> {
+    let mut iter = clause.probes.iter();
+    let Some(first) = iter.next() else {
+        return BTreeMap::new();
+    };
+    let mut common = fields_for_probe(first, catalog);
+    if carrick_wire::wrong!(FieldNotCheckedOnAllProbes) {
+        for probe in iter {
+            common.extend(fields_for_probe(probe, catalog));
+        }
+        return common;
+    }
+    for probe in iter {
+        let next = fields_for_probe(probe, catalog);
+        common.retain(|k, ty| next.get(k) == Some(ty));
+    }
+    common
+}
+
 fn check_expr(
     expr: &Expr,
     line: Line,
@@ -438,30 +305,17 @@ fn check_expr(
         Expr::Int(_) => Ok(DType::Int64),
         Expr::Uint(_) => Ok(DType::Uint64),
         Expr::Str(_) => Ok(DType::Str),
-        Expr::Stack(_) => Ok(DType::Stack),
         Expr::Var(var) => Ok(var_type(*var)),
         Expr::Field(name) => clause_fields.get(name.as_str()).copied().ok_or_else(|| {
-            ParseError::syntax(line, format!("unknown field '{name}' for this probe"))
+            ParseError::syntax(
+                line,
+                format!("field '{name}' is not exposed by every probe in this clause"),
+            )
         }),
-        Expr::Func(addr) => {
-            let inner = check_expr(addr, line, clause_fields)?;
-            if !inner.is_numeric() {
-                return Err(ParseError::syntax(
-                    line,
-                    format!("func() expects an integer address, got {}", inner.label()),
-                ));
-            }
-            Ok(DType::Str)
-        }
         Expr::Unary(op, inner) => {
             let ty = check_expr(inner, line, clause_fields)?;
             match op {
-                UnaryOp::Not => {
-                    if ty == DType::Stack {
-                        return Err(ParseError::syntax(line, "cannot apply '!' to stack()"));
-                    }
-                    Ok(DType::Int64)
-                }
+                UnaryOp::Not => Ok(DType::Int64),
                 UnaryOp::Neg | UnaryOp::Pos => {
                     if !ty.is_numeric() {
                         return Err(ParseError::syntax(
@@ -505,15 +359,7 @@ fn check_expr(
                     }
                     Ok(DType::Int64)
                 }
-                BinOp::And | BinOp::Or => {
-                    if lt == DType::Stack || rt == DType::Stack {
-                        return Err(ParseError::syntax(
-                            line,
-                            "stack() cannot be used with '&&' or '||'",
-                        ));
-                    }
-                    Ok(DType::Int64)
-                }
+                BinOp::And | BinOp::Or => Ok(DType::Int64),
             }
         }
     }
@@ -522,13 +368,8 @@ fn check_expr(
 pub(crate) fn var_type(var: Var) -> DType {
     match var {
         Var::Cpu | Var::Idle => DType::Int64,
-        Var::Tid | Var::Arg0 | Var::Caller | Var::Timestamp => DType::Uint64,
-        Var::Probefunc
-        | Var::Probeprov
-        | Var::Probemod
-        | Var::Probename
-        | Var::Lock
-        | Var::CallerPlace => DType::Str,
+        Var::Tid | Var::Caller | Var::Timestamp => DType::Uint64,
+        Var::Probefunc | Var::Probeprov | Var::Probemod | Var::Probename => DType::Str,
     }
 }
 

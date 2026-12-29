@@ -137,7 +137,6 @@ dependencies = [
 name = "carrick-d"
 version = "0.0.0"
 dependencies = [
- "carrick-elf",
  "carrick-inspect",
  "carrick-look",
  "carrick-machine",
