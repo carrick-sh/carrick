@@ -971,6 +971,8 @@ fn a_victim(cpus: [u32; 2], wrong: Wrong, segv: Segv, by: By, left: &Left) -> u3
         goes_to(0, cpus[0]);
         left.count.store(0, Ordering::SeqCst);
         left.far.store(0, Ordering::SeqCst);
+        // Each has all of `MOST` for itself. Together they could reach it on a fast CPU, and the last one would end before the kernel looks.
+        left.rounds.store(0, Ordering::SeqCst);
         let child = fork();
         if child == 0 {
             is_a_victim(wrong, segv, by, left)
