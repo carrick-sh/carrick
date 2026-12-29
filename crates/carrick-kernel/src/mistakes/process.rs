@@ -260,6 +260,18 @@ carrick_wire::mistakes! {
         "carrick-ladder another_container_ends_and_leaves_nothing"
             says "what is in use after a container beside another one, and before it, on 1 CPUs (waits, killed: false)",
         "carrick-ladder some_of_the_first_quarter" says "LEAVE: the machine is over, and a program isn't"];
+    /// A memory ends as a whole, and a program there goes on making children that have it too. Whoever ends it may never come to the last one.
+    AChildJoinsAMemoryThatEnds => ["carrick-kernel model::ends::ships::a_child_comes_after_the_mark"
+        says "a child joins a memory that ends"];
+    /// Whoever ends a memory ends each program that it comes by.
+    WhoeverIsThereEndsWithIt => ["carrick-kernel model::ends::ships::an_exec_out_of_a_memory_that_ends"
+        says "it has another memory, and ends with its old one"];
+    /// A thread was killed long ago, and stands in line for its last word. Its memory ends as a whole, and whoever ends that skips it.
+    OnlyTheLivingHearAtOnce => ["carrick-kernel model::ends::ships::two_stay_for_their_last_words"
+        says "a thread sleeps for ever"];
+    /// The first few threads of a process hear that its memory ends, and nobody comes back for the others.
+    OnlyTheFirstFewHearAtOnce => ["carrick-kernel model::ends::ships::two_stay_for_their_last_words"
+        says "a thread sleeps for ever"];
     /// A thread has gone, and its stack in the kernel still counts.
     AStackCountsForEver => ["carrick-ladder uses::whoever_ends_uses_nothing_any_more" says "the thread has gone"];
 }

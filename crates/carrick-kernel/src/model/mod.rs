@@ -27,6 +27,7 @@
 //! | several threads in one process: one that comes, one that goes, an end, and one that wants to be alone (`SLICE4.md` 5, 1 to 9) | `threads.rs` |
 //! | a sleep that ends at another CPU, beside a page that shows the time (#5402) | `clock_page.rs` |
 //! | the one place that picks who ends when memory runs out, before its code (#4980) | `picks.rs` |
+//! | a memory that ends with all that have it, beside a child that joins it, an `execve` out of it, and threads that were killed long ago (#4980) | `ends.rs` |
 //! | a page that comes back into its CPU's pocket, beside somebody who wants memory (#5401) | `pockets.rs` |
 //! | threads that have to stand still: two halts, one that comes or goes meanwhile, a kill (`SLICE5.md` 5.5) | `halts.rs` |
 //! | one that wants to be alone, beside two others or beside memory that is lent (`SLICE4.md` 4.9) | `alone.rs` |
@@ -70,6 +71,8 @@ mod alone;
 mod by_key;
 #[cfg(test)]
 mod clock_page;
+#[cfg(test)]
+mod ends;
 #[cfg(test)]
 mod execs;
 #[cfg(test)]
