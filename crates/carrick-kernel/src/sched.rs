@@ -337,6 +337,19 @@ impl<S: Sys> ThisCpu<S> {
         self.slice_end.set(Some(end));
         self.alarm_by(end)
     }
+    /// A test wants every thread to have its CPU until it waits, ends or gives up its turn: [`no_slice_ends`]. Does the one that runs here keep
+    /// it now? An interrupt of the host doesn't take it away then, whatever it brings. It comes at another moment in each run, so the threads
+    /// would have another order each time (#5482).
+    ///
+    /// The kernel that ships has nothing of this.
+    ///
+    /// [`no_slice_ends`]: carrick_wire::Stumbling::no_slice_ends
+    #[cfg(carrick_planted)]
+    fn only_gives_itself_up(&self) -> bool {
+        stumbling().is_some_and(|test| !test.slices_end())
+            && !self.voluntary_yield.get()
+            && !wrong!(AnInterruptTakesTheCpu)
+    }
     /// The alarm rings then or earlier.
     fn alarm_by(&self, end: Ticks) {
         let set = self.alarm.get();
@@ -2254,6 +2267,12 @@ pub(crate) fn give_way<A: Arch>(at: &mut At<'_, ChangeL>) {
         // SAFETY: `seat` is the running thread's seat.
         let this = unsafe { seat.as_ref() };
         let disallowed = queue.allowed(this).0 & bit(me) == 0;
+        #[cfg(carrick_planted)]
+        if !disallowed && desk.cpu.only_gives_itself_up() {
+            desk.cpu.slice_ended.set(false);
+            queue.sliced.0 &= !bit(me);
+            return (None, None, queue.pay(me));
+        }
         let (goes, pays) = match queue.goes(me, this) {
             Goes::Leaves => (true, PutAction::Nothing),
             Goes::Stays(pays) => (false, pays),

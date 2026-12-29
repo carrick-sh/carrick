@@ -469,8 +469,9 @@ impl Stumbling {
             row.all.store(0, Relaxed)
         }
     }
-    /// From now on a thread keeps its CPU until it waits, ends or gives up its turn. So with one CPU a program always runs the same way,
-    /// however long it takes. Whoever waits for another in its own code, without a call, waits for ever then.
+    /// From now on a thread keeps its CPU until it waits, ends, gives up its turn or may no longer run there. So with one CPU a program always
+    /// runs the same way, however long it takes and whatever the host interrupts. Whoever waits for another in its own code, without a call,
+    /// waits for ever then. A command of the host waits too, until the thread that runs does.
     pub fn no_slice_ends(&self) {
         self.endless.store(1, Relaxed)
     }
@@ -525,7 +526,7 @@ impl Stumbling {
 }
 /// For the kernel.
 impl Stumbling {
-    /// Whether a thread that others wait for gives way to them at some time: [`Stumbling::no_slice_ends`].
+    /// Whether a thread that others wait for has to give way to them at some time: [`Stumbling::no_slice_ends`].
     pub fn slices_end(&self) -> bool {
         self.endless.load(Relaxed) == 0 || crate::wrong!(ATestCantStopSlices)
     }
