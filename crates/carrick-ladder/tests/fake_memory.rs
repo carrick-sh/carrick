@@ -6164,7 +6164,11 @@ fn a_pocket_is_a_small_part_of_the_memory() {
             );
         }
     }
-    assert_eq!(PocketSize::of(Pages(1 << 20), 8).pieces, Pieces(16));
+    let large = PocketSize {
+        pages: Pages(32),
+        pieces: Pieces(16),
+    };
+    assert_eq!(PocketSize::of(Pages(1 << 20), 8), large);
 }
 
 /// A pocket keeps to its limit: 16 pieces of a size. The next one that comes back finds it full, and one hold gives half of them to the heap.

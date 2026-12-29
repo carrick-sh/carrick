@@ -2,8 +2,8 @@
 //! list is empty. So these are the models of what must have come back, or been said, by then.
 use super::{
     machine::{
-        beside, catches_up, faults, idle_until_wake, join_all, on_count, on_pause, reach,
-        register_wake, runs, sets_pockets, start_with, wait_for, wake_cpu,
+        beside, catches_up, enable_pockets, faults, idle_until_wake, join_all, on_count, on_pause,
+        reach, register_wake, runs, sets_pockets, start_with, wait_for, wake_cpu,
     },
     memory::{Frame, TwoWithAList, pocket_over, range, refused, take, two_with_a_list},
     pieces::{answers_until, begins_a_pocket, drains, takes_the_rest},
@@ -18,6 +18,7 @@ use std::{boxed::Box, iter, sync::Arc, vec::Vec};
 scenarios! {
     a_page_is_on_the_list_of_a_cpu_with_a_pocket = a_page::<SHIPS>, Some(2), Some(2);
     a_list_becomes_alone_on_a_cpu_with_a_pocket = a_list::<SHIPS>, Some(1), Some(1);
+    a_refill_with_something_on_the_list = a_refill::<SHIPS>, Some(1), Some(1);
     a_space_goes_on_a_cpu_with_a_pocket = a_space::<SHIPS>, Some(1), Some(1);
 }
 
@@ -66,6 +67,41 @@ fn a_page<const SHIPS: bool>() {
     wake_cpu(1);
     drop((page, rest));
     pocket_over(all)
+}
+/// CPU 1 has said that a page is on its way there. Before that is back it fetches some for its pocket, and has a bit from then on. It still has
+/// to say when the first page is back.
+fn a_refill<const SHIPS: bool>() {
+    start_with::<SHIPS>(128, |_, _| Ok(()));
+    // SAFETY: nobody ever drops it: this count stays.
+    let world = unsafe { &*Arc::into_raw(World::<SHIPS>::new()) };
+    runs(world.me(0));
+    let last = take::<SHIPS>();
+    enable_pockets::<SHIPS>(Pages(4));
+    let over = Arc::new(AtomicBool::new(false));
+    let its = Arc::clone(&over);
+    beside::<SHIPS>(move || {
+        runs(world.me(1));
+        register_wake();
+        drop(last);
+        let one = take::<SHIPS>();
+        assert!(one.is_some(), "much is free");
+        let has_a_bit = (Loom::<SHIPS>::memory().frames).pocket_mask(&mut top());
+        assert!(!has_a_bit.is_empty(), "a refill brings more than one");
+        // As before it goes on with its program. Its next answer finds nothing on its list, so whoever waits hears it from here, or never.
+        drains::<SHIPS>();
+        reach::<SHIPS>(1);
+        answers_until::<SHIPS>(&its);
+        drop(one)
+    });
+    wait_for::<SHIPS>(1);
+    let rest = takes_the_rest::<SHIPS>();
+    // The last of these is refused only if nothing is on its way any more, and would wait for ever.
+    let its: Vec<_> = iter::from_fn(take::<SHIPS>).collect();
+    assert!(!its.is_empty(), "no memory, and a pocket had some");
+    over.store(true, SeqCst);
+    wake_cpu(1);
+    drop((its, rest));
+    pocket_over(Vec::<Frame<SHIPS>>::new())
 }
 /// CPU 1 makes a list of its own for a child, so the parent has the old one alone, and a page can come back that was left behind there. No page
 /// comes back on CPU 1 itself.

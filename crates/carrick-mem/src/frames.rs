@@ -1128,7 +1128,9 @@ impl<S: Sys> Frames<S> {
         let id = S::A::cpu().id.0;
         let has = |bits: &S::U64| bits.load(Relaxed) & 1 << id != 0;
         let is_gone = |whose| self.is_gone.of(whose).load(Relaxed) == u64::from(id) + 1;
-        has(&self.gives)
+        let hides =
+            wrong!(ARefillHidesTheList) && S::with_pocket(|its| its.is_marked).unwrap_or(false);
+        has(&self.gives) && !hides
             || has(&self.alone) && !wrong!(APocketsCpuHidesAList)
             || is_gone(Whose::AThreads)
             || is_gone(Whose::ASpaces)
@@ -1917,20 +1919,24 @@ impl PocketSize {
     };
     /// For a machine with so many pages in `all`.
     ///
-    /// Each CPU's share is a sixteenth of the memory, at most 32 pages, and fewer than 8 aren't worth a pocket. It may keep half as many
-    /// pieces of each size. A piece keeps its whole page, so on the smallest machine that has pockets those are at most 22% of the memory.
-    ///
-    /// No page of its own goes into a pocket yet (#5401).
+    /// Each CPU's share is a sixteenth of the memory, and fewer than 8 pages aren't worth a pocket. It may keep half as many free pages, and as
+    /// many pieces of each size, but at most 32 and 16. A piece keeps its whole page. So all pockets together have less than a quarter of the
+    /// memory, and on a large machine far less.
     ///
     /// Bare: a count of CPUs.
     pub fn of(all: Pages, cpus: u32) -> PocketSize {
-        let share = Pages(all.0 / 16 / cpus.max(1) as usize).min(POCKET_CAP);
+        let share = Pages(all.0 / 16 / cpus.max(1) as usize);
         if share < Pages(8) && !wrong!(ASmallMachineHasPockets) {
             return PocketSize::NONE;
         }
+        let half = share.0 / 2;
         PocketSize {
-            pages: Pages(0),
-            pieces: Pieces(share.0 / 2),
+            pages: if wrong!(NoPageStaysWithItsCpu) {
+                Pages(0)
+            } else {
+                Pages(half).min(POCKET_CAP)
+            },
+            pieces: Pieces(half.min(POCKET_CAP.0 / 2)),
         }
     }
 }

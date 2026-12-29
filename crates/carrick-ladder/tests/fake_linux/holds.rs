@@ -94,6 +94,31 @@ fn whoever_goes_by_the_limit_on_open_files_takes_no_lock_for_it() {
         },
     )
 }
+/// A byte goes into an empty pipe and out of it. The page that it lies in stays with the CPU, and is there for the next one (#5401).
+#[test]
+fn a_byte_through_a_pipe_takes_no_lock_for_its_page() {
+    const BYTE: u64 = OWN + 0x300;
+    let mut all = Family::new();
+    let begins = all.here();
+    all.pipes(OWN, 0, [3, 4]);
+    let round = all.here();
+    all.comes_to(FIRST);
+    all.moves(WRITE, [4, 1], BYTE, bytes(1));
+    all.moves(READ, [3, 1], BYTE, bytes(1));
+    all.is_told(GETPID, 1);
+    all.back(round, 2);
+    let program = (program(&all.0, begins.0), 3);
+    alone(
+        "holds::a_byte_through_a_pipe_takes_no_lock_for_its_page",
+        || {
+            let (mut host, mut slow) = (linux_then(1), Slow::new(PAGE));
+            host.hold(FIRST);
+            let took = in_each_round(&mut host, &mut slow, 1, &program);
+            assert_eq!(took, 0, "how often a byte takes the kernel's lock");
+            stop(host)
+        },
+    )
+}
 /// One thread lowers the limit on open files, and the other one goes by that at its next call: getrlimit(2) says that all threads of a
 /// process have the same limits.
 #[test]
