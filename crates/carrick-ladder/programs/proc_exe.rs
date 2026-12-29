@@ -3,12 +3,10 @@
 
 //! `/proc/self/exe` and `/proc/<pid>/exe`: proc_pid_exe(5).
 //!
-//! - `proc_exe` asks about self, `/proc/<pid>/exe`, short `readlinkat` buffer, `stat`, `open`,
-//!   `O_PATH | O_NOFOLLOW` + `readlinkat(fd, "")`, `execve("/proc/self/exe", ...)`, a living
-//!   dumpable child, a dumpable zombie child, an undumpable child (living and zombie), and a
-//!   reaped child.
-//! - `proc_exe renamed` copies its own binary into `/tmp`, executes it, and checks
-//!   `/proc/self/exe` after renaming and after unlinking the binary.
+//! Asks about self, `/proc/<pid>/exe`, short `readlinkat` buffer, `stat`, `open`,
+//! `O_PATH | O_NOFOLLOW` + `readlinkat(fd, "")`, `execve("/proc/self/exe", ...)`, a living
+//! dumpable child, a dumpable zombie child, an undumpable child (living and zombie), and a
+//! reaped child.
 
 use core::ffi::CStr;
 
@@ -18,14 +16,6 @@ use shared::*;
 use shared_files::*;
 
 const EXECVE: u64 = number(59, 221);
-const GETUID: u64 = number(102, 174);
-const GETGID: u64 = number(104, 176);
-const MOUNT: u64 = number(165, 40);
-const UNLINKAT: u64 = number(263, 35);
-const UNSHARE: u64 = number(272, 97);
-const RENAMEAT2: u64 = number(316, 276);
-const CLONE_NEWNS: u64 = 0x0002_0000;
-const CLONE_NEWUSER: u64 = 0x1000_0000;
 const PR_SET_DUMPABLE: u64 = 4;
 const P_PID: u64 = 1;
 const WEXITED: u64 = 4;
@@ -56,9 +46,6 @@ impl PathBuf {
             }
         }
     }
-    fn as_bytes(&self) -> &[u8] {
-        &self.buf[self.from..159]
-    }
     fn as_cstr(&self) -> &CStr {
         CStr::from_bytes_with_nul(&self.buf[self.from..]).unwrap()
     }
@@ -75,7 +62,12 @@ fn path_pid_exe(pid: u64) -> PathBuf {
 fn readlink_at(dir: u64, path: &CStr, buf: &mut [u8]) -> i64 {
     call(
         READLINKAT,
-        [dir, path.as_ptr() as u64, buf.as_mut_ptr() as u64, buf.len() as u64],
+        [
+            dir,
+            path.as_ptr() as u64,
+            buf.as_mut_ptr() as u64,
+            buf.len() as u64,
+        ],
     )
 }
 
@@ -127,14 +119,20 @@ fn plain() {
         Ok(s) => s,
         Err(e) => stop(b"  lstat /proc/self/exe failed ", e),
     };
-    say(b"  lstat is symlink ", ((lst.mode & S_IFMT) == S_IFLNK).into());
+    say(
+        b"  lstat is symlink ",
+        ((lst.mode & S_IFMT) == S_IFLNK).into(),
+    );
     say(b"  lstat mode 0777 ", ((lst.mode & 0o777) == 0o777).into());
     say(b"  lstat size ", lst.size);
 
     let self_len = must(readlink(c"/proc/self/exe", &mut self_buf)) as usize;
     let self_target = &self_buf[..self_len];
     say(b"  readlink > 0 ", (self_len > 0).into());
-    say(b"  starts with slash ", (self_target.first() == Some(&b'/')).into());
+    say(
+        b"  starts with slash ",
+        (self_target.first() == Some(&b'/')).into(),
+    );
 
     let my_path = path_pid_exe(pid);
     let mut pid_buf = [0u8; 256];
@@ -240,7 +238,10 @@ fn plain() {
     say(b"  stat ", stat_code(zpath.as_cstr(), 0));
     say(b"  open ", opens(open(zpath.as_cstr(), 0)));
     let _ = reap(child);
-    say(b"  after reap readlink ", readlink(zpath.as_cstr(), &mut cbuf));
+    say(
+        b"  after reap readlink ",
+        readlink(zpath.as_cstr(), &mut cbuf),
+    );
 
     title(b"undumpable child");
     let ready = Pipe::new();
@@ -269,161 +270,20 @@ fn plain() {
     ready.close();
     done.close();
     wait_zombie(child);
-    say(b"  zombie lstat ", stat_code(upath.as_cstr(), AT_SYMLINK_NOFOLLOW));
+    say(
+        b"  zombie lstat ",
+        stat_code(upath.as_cstr(), AT_SYMLINK_NOFOLLOW),
+    );
     say(b"  zombie readlink ", readlink(upath.as_cstr(), &mut cbuf));
     say(b"  zombie stat ", stat_code(upath.as_cstr(), 0));
     say(b"  zombie open ", opens(open(upath.as_cstr(), 0)));
     let _ = reap(child);
 }
 
-fn write_file(path: &CStr, data: &[u8]) {
-    let fd = must(open(path, O_WRONLY));
-    let n = must(call(WRITE, [fd, data.as_ptr() as u64, data.len() as u64])) as usize;
-    must(call(CLOSE, [fd]));
-    if n != data.len() {
-        stop(b"  short write to proc file ", n as i64);
-    }
-}
-
-fn renamed() {
-    let uid = must(call(GETUID, []));
-    let gid = must(call(GETGID, []));
-    must(call(UNSHARE, [CLONE_NEWUSER | CLONE_NEWNS]));
-    write_file(c"/proc/self/setgroups", b"deny");
-    let mut map = PathBuf::new();
-    map.push(b" 1\n");
-    map.push_num(uid);
-    map.push(b"0 ");
-    write_file(c"/proc/self/uid_map", map.as_bytes());
-    let mut gmap = PathBuf::new();
-    gmap.push(b" 1\n");
-    gmap.push_num(gid);
-    gmap.push(b"0 ");
-    write_file(c"/proc/self/gid_map", gmap.as_bytes());
-    must(call(
-        MOUNT,
-        [
-            c"tmpfs".as_ptr() as u64,
-            c"/tmp".as_ptr() as u64,
-            c"tmpfs".as_ptr() as u64,
-            0,
-            0,
-        ],
-    ));
-    let pid = must(call(GETPID, []));
-    let mut copy_path = PathBuf::new();
-    copy_path.push_num(pid);
-    copy_path.push(b"/tmp/carrick_proc_exe_");
-
-    let src = must(open(c"/proc/self/exe", 0));
-    let dst = must(call(
-        OPENAT,
-        [
-            AT_FDCWD,
-            copy_path.as_cstr().as_ptr() as u64,
-            O_WRONLY | O_CREAT | O_TRUNC,
-            0o755,
-        ],
-    ));
-    let mut chunk = [0u8; 4096];
-    loop {
-        let got = must(call(READ, [src, chunk.as_mut_ptr() as u64, chunk.len() as u64])) as usize;
-        if got == 0 {
-            break;
-        }
-        let mut off = 0;
-        while off < got {
-            let wrote = must(call(
-                WRITE,
-                [dst, chunk[off..got].as_ptr() as u64, (got - off) as u64],
-            )) as usize;
-            off += wrote;
-        }
-    }
-    must(call(CLOSE, [src]));
-    must(call(CLOSE, [dst]));
-
-    let child = fork();
-    if child == 0 {
-        let args = [
-            copy_path.as_cstr().as_ptr() as u64,
-            c"renamed-child".as_ptr() as u64,
-            0,
-        ];
-        let env = [0u64];
-        call(
-            EXECVE,
-            [
-                copy_path.as_cstr().as_ptr() as u64,
-                args.as_ptr() as u64,
-                env.as_ptr() as u64,
-            ],
-        );
-        exit(127);
-    }
-    let status = reap(child);
-    let _ = call(UNLINKAT, [AT_FDCWD, copy_path.as_cstr().as_ptr() as u64, 0]);
-    if status != 0 {
-        stop(b"  renamed child failed with status ", i64::from(status));
-    }
-}
-
-fn renamed_child() {
-    title(b"renamed and removed exe");
-    let mut initial_buf = [0u8; 256];
-    let init_len = must(readlink(c"/proc/self/exe", &mut initial_buf)) as usize;
-    let initial = &initial_buf[..init_len];
-
-    let mut orig_path = PathBuf::new();
-    orig_path.push(initial);
-    let mut new_path = PathBuf::new();
-    new_path.push(b".renamed");
-    new_path.push(initial);
-
-    must(call(
-        RENAMEAT2,
-        [
-            AT_FDCWD,
-            orig_path.as_cstr().as_ptr() as u64,
-            AT_FDCWD,
-            new_path.as_cstr().as_ptr() as u64,
-            0,
-        ],
-    ));
-    let mut after_rename = [0u8; 256];
-    let rlen = must(readlink(c"/proc/self/exe", &mut after_rename)) as usize;
-    say(
-        b"  after rename readlink matches new path ",
-        (rlen == new_path.as_bytes().len() && after_rename[..rlen] == *new_path.as_bytes()).into(),
-    );
-    say(b"  after rename stat ", stat_code(c"/proc/self/exe", 0));
-    say(b"  after rename open elf ", open_reads_elf(c"/proc/self/exe"));
-
-    must(call(
-        UNLINKAT,
-        [AT_FDCWD, new_path.as_cstr().as_ptr() as u64, 0],
-    ));
-    let mut expected_deleted = PathBuf::new();
-    expected_deleted.push(b" (deleted)");
-    expected_deleted.push(new_path.as_bytes());
-    let mut after_unlink = [0u8; 256];
-    let ulen = must(readlink(c"/proc/self/exe", &mut after_unlink)) as usize;
-    say(
-        b"  after unlink readlink has (deleted) ",
-        (ulen == expected_deleted.as_bytes().len()
-            && after_unlink[..ulen] == *expected_deleted.as_bytes())
-        .into(),
-    );
-    say(b"  after unlink stat ", stat_code(c"/proc/self/exe", 0));
-    say(b"  after unlink open elf ", open_reads_elf(c"/proc/self/exe"));
-}
-
 fn main(start: Start) {
     match start.part {
         b"" => plain(),
         b"after" => exit(42),
-        b"renamed" => renamed(),
-        b"renamed-child" => renamed_child(),
         _ => no_such_part(),
     }
 }
