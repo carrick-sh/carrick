@@ -1,7 +1,7 @@
 //! A machine with our own kernel, whose CPUs are asked where they are while it works (#5429). Each question has one answer, and neither the
 //! program nor the kernel's own laws notice anything.
 //!
-//! **Only a Mac's CPUs are asked as yet.** On Linux this says no more than that nobody can be asked there. It's red once KVM can answer.
+//! arm64's soft CPU can't be asked as yet. There this says no more than that, and it's red once it can answer.
 #![cfg(any(
     all(target_os = "linux", target_arch = "x86_64"),
     all(target_os = "linux", target_arch = "aarch64"),
