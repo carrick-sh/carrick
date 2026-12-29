@@ -42,12 +42,12 @@ fn only_the_toy_may_have_a_large_frame() {
         name: name.into(),
     };
     let frames = [
-        frame(TOO_LARGE as u64, "carrick_ladder::toy::go_down_at_once"),
-        frame(how.most() + 16, "carrick_ladder::toy::go_down"),
+        frame(TOO_LARGE as u64, "carrick_toy::go_down_at_once"),
+        frame(how.most() + 16, "carrick_toy::go_down"),
         frame(how.most(), "carrick_kernel::boot::Kernel<S>::a_record"),
     ];
     let names: Vec<_> = how.too_large(&frames).map(|its| &its.name).collect();
-    assert_eq!(names, ["carrick_ladder::toy::go_down"]);
+    assert_eq!(names, ["carrick_toy::go_down"]);
 }
 /// An ordinary kernel says nothing about its frames. That isn't the same as one without large ones.
 #[test]
