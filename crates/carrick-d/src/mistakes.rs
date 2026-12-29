@@ -117,4 +117,6 @@ carrick_wire::mistakes! {
     OnlyOneTurnIsOver => ["carrick-ladder whoever_waits_counts_also_when_the_script_ends_there" says "both of its turns"];
     /// The host's clock and the guest's counter differ a little, and a true number of rounds is refused.
     TheTwoClocksAreOne => ["carrick-d a_faster_clock_is_no_wrong_number" says "two clocks"];
+    /// `%c` with 155 does the same on some terminals.
+    AControlCharacterAbove127IsRaw => ["carrick-d a_text_does_nothing_to_a_terminal" says "above 127"];
 }

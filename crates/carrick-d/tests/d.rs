@@ -1069,6 +1069,10 @@ fn a_text_does_nothing_to_a_terminal() {
     let text = r#"BEGIN { printf("%c[31m %c %c%3c", 27, 10, 65, 92); }"#;
     let of_numbers = runs(text, &by_hand(), threads(10, 3), &Limits::default());
     assert_eq!(of_numbers.prints, [r"\x1b[31m \n A \\"], "a number");
+    // On some terminals 155 is enough to begin an order. The others up to 159 are of its kind, and 160 isn't.
+    let text = "BEGIN { printf(\"%c%c%c%c\", 127, 128, 155, 159); printf(\"%c\", 233); }";
+    let above = runs(text, &by_hand(), threads(10, 3), &Limits::default());
+    assert_eq!(above.prints, [r"\x7f\x80\x9b\x9f", "é"], "above 127");
     let json: serde_json::Value = serde_json::from_str(&answer.to_json()).unwrap();
     let rows = &json["tables"][0]["rows"];
     assert_eq!(

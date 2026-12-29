@@ -274,6 +274,7 @@ pub(crate) fn escaped(text: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
+            one if !one.is_ascii() && wrong!(AControlCharacterAbove127IsRaw) => out.push(one),
             one if one.is_control() => out.push_str(&format!("\\x{:02x}", u32::from(one))),
             one => out.push(one),
         }

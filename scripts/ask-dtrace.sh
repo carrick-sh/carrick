@@ -2,8 +2,8 @@
 # Asks the dtrace of a Mac what it says to the small scripts of carrick-d. Run it on that Mac, as somebody whose sudo runs dtrace without a password. It
 # writes the records that `what_dtrace_says_too_is_the_same` compares with: scripts/ask-dtrace.sh [NAME...]
 #
-# Without a name it asks about all of them, and only then may the Mac be another one than before. It puts nothing into the tree before the last script has
-# ended well, so it changes all that it was asked for, or nothing.
+# Without a name it asks about all of them, and only then may the Mac be another one than before. It puts no record in place before all of them
+# are there, so it changes all that it was asked for, or nothing.
 set -eu
 cd "$(dirname "$0")/../crates/carrick-d/tests/dtrace-records"
 stop() {
@@ -11,10 +11,10 @@ stop() {
     exit 1
 }
 new=$(mktemp -d)
-{
-    sw_vers -productVersion
-    uname -m
-} >"$new/which-mac.txt" || stop "This is no Mac"
+(sw_vers -productVersion && uname -m) >"$new/which-mac.txt" || stop "This is no Mac"
+# An older one doesn't always pass a signal on to its command, so nobody could end a dtrace that doesn't end by itself.
+sudo -V | awk -F '[ .p]+' 'NR == 1 { new = $3 * 1000000 + $4 * 1000 + $5 >= 1009013 } END { exit !new }' ||
+    stop "This sudo can't end a dtrace that goes on for ever: it has to be 1.9.13 or later"
 if [ $# -eq 0 ]; then
     for script in scripts/*.d; do
         name=$(basename "$script" .d)
@@ -45,5 +45,13 @@ for name; do
     if grep -q '^sudo:' "$new/$name.err"; then stop "sudo didn't run dtrace for $name"; fi
     echo "exit $ended" >>"$new/$name.err"
 done
-for name; do cp "$new/$name.out" "$new/$name.err" said/; done
-cp "$new/which-mac.txt" said/
+# First all of them beside the old ones, because a disk may be full. To put them in place needs no more room.
+trap 'rm -f said/*.new' EXIT
+set -- which-mac.txt $(for name; do echo "$name.out" "$name.err"; done)
+for file; do cp "$new/$file" "said/$file.new" || stop "There is no room for $file"; done
+for file; do
+    mv -f "said/$file.new" "said/$file" || {
+        echo "$file can't be replaced, and some others were: see git status" >&2
+        exit 1
+    }
+done

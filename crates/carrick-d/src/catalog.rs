@@ -218,7 +218,7 @@ Numbers:
 Texts:
   A control character is written as \\n, \\t or \\x1b, by %s and %c and in a table's keys, and a backslash as two of them.
   So nothing that a script finds does anything to a terminal. dtrace writes them as they are, and so do we what stands in printf's own format
-  Two different keys never look the same, but for spaces at the end of one. Those can be seen in JSON
+  Two different keys never look the same, but for spaces at its end and characters that nobody sees, such as one without a width. JSON has them all
 ";
 
 /// All of it, for people.
