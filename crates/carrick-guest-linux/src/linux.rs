@@ -39,8 +39,12 @@ pub struct Linux<S: Sys> {
 }
 impl<S: Sys> Linux<S> {
     pub fn new(kinds: &Kinds<S>, at: &mut At<'_, Top>) -> Result<Self, TakeError> {
-        Ok(Linux {
-            futexes: Futexes::new(kinds, at)?,
+        Ok(Linux::with(Futexes::new(kinds, at)?))
+    }
+    /// All but its futexes is there without memory.
+    fn with(futexes: Futexes<S>) -> Self {
+        Linux {
+            futexes,
             families: Families::new(),
             threads: Pool::new::<S>(),
             processes: Pool::new::<S>(),
@@ -48,15 +52,16 @@ impl<S: Sys> Linux<S> {
             mounts: Pool::new::<S>(),
             procs: Pool::new::<S>(),
             pipes: Pipes::default(),
-        })
+        }
     }
     /// For a kernel file whose Linux needs nothing of its own.
     pub fn add(kinds: &mut Kinds<S>, at: &mut At<'_, Top>) -> Result<(), TakeError>
     where
         <S::A as Arch>::Regs: LinuxRegs<Extra = <S::A as Arch>::Extra>,
     {
-        let linux = Linux::new(kinds, at)?;
-        kinds.add(at, linux)
+        // It's large, and lies on the stack once this way. As a `Result` it would be there twice.
+        let futexes = Futexes::new(kinds, at)?;
+        kinds.add(at, Linux::with(futexes))
     }
 }
 impl<S: Sys> Linux<S> {
