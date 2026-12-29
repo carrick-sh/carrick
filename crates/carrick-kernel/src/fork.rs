@@ -15,7 +15,7 @@ use crate::{
 use carrick_arch::{Arch, Pages};
 use carrick_mem::{Goes, NoFork, Part, Ref, Space, Sys, TakeError, Vacant};
 use carrick_sync::{At, Drain, Killed, Spin};
-use carrick_wire::{must, wrong};
+use carrick_wire::{StartError, must, wrong};
 use core::mem::ManuallyDrop;
 
 /// A whole second process that nobody can see, and all the memory that its commit needs.
@@ -144,14 +144,11 @@ impl<'a, S: Sys> Cx<'a, S> {
         child: Roles<S>,
         maker: Maker,
     ) -> Result<ForkReady<'a, S>, NoFork> {
-        let kernel = self.kernel();
-        let container = self.process().container().clone();
         let loaded = if wrong!(CopyNeverLoads) {
             None
         } else {
             Some(Ok(()))
         };
-        let id = kernel.next_id(&mut self.at);
         // A copy brings its pages as its program touches them, but all of them are the child's.
         let mut has = if !wrong!(AChildBeginsWithItsParentsMost) {
             self.space.pages_now()
@@ -161,6 +158,21 @@ impl<'a, S: Sys> Cx<'a, S> {
         if wrong!(AChildBeginsWithNothing) {
             has = Pages(0)
         }
+        let ready = self.child(Begin::Copy(regs, copied), space, child, (loaded, has))?;
+        Ok(ForkReady { maker, ..ready })
+    }
+    /// A second process with all that its commit needs, however it begins. `loaded` and `has` are what it counts as from the start: how
+    /// its load went, if there is none any more, and how much memory it has.
+    fn child(
+        &mut self,
+        begin: Begin<S>,
+        space: Ref<Space<S>>,
+        child: Roles<S>,
+        (loaded, has): (Option<Result<(), StartError>>, Pages),
+    ) -> Result<ForkReady<'a, S>, NoFork> {
+        let kernel = self.kernel();
+        let container = self.process().container().clone();
+        let id = kernel.next_id(&mut self.at);
         let process = Process::new(
             ProcessId::of(id),
             child.process,
@@ -172,7 +184,6 @@ impl<'a, S: Sys> Cx<'a, S> {
         if wrong!(FirstChildLeavesAPiece) && id.0 == self.thread().id().0 + 1 {
             let _for_ever = ManuallyDrop::new(Copied::new(&mut self.at, kernel)?);
         }
-        let begin = Begin::Copy(regs, copied);
         let (child, places) = kernel.begins_with(&mut self.at, process, child.thread, begin)?;
         // Copy the maker's affinity mask BEFORE the child can be found or started (review point 2).
         (kernel.sched.inherits)(child.seat(), self.thread().seat(), &mut self.at.lend());
@@ -180,7 +191,7 @@ impl<'a, S: Sys> Cx<'a, S> {
             parent: self.thread(),
             child,
             places,
-            maker,
+            maker: Maker::GoesOn,
         })
     }
     /// Another thread of this process, with a copy of this one's registers and vector state as `change` leaves them. It has all that the
