@@ -7,13 +7,13 @@
     reason = "values are moved into raw memory and out of it, and never made of bytes"
 )]
 use crate::{
-    AccessError, NoMemory, Pooled, Ref, Space, Sys, Transfer, UserRange,
+    AccessError, Held, NoMemory, Pooled, Ref, Space, Sys, Transfer, UserRange,
     frames::{LONGEST_RUN, NotAtOnce},
     heap::{Piece, Room, Size},
 };
 use carrick_arch::{PAGE, Pages};
 use carrick_sync::{
-    At, Current, Drain, Killed, MayAllocate, MaySleep, MayWaitForever, WatchSet, Watched,
+    At, Current, Drain, Killed, MayAllocate, MaySleep, MayWaitForever, Top, WatchSet, Watched,
 };
 use carrick_wire::{Count, InARow, Racy, check, must, stop, wrong};
 use core::{
@@ -149,7 +149,10 @@ impl<T, S: Sys> DerefMut for Array<T, S> {
 /// many frames side by side are often not there.
 ///
 /// Nobody gets a `&mut` to a value, so nobody can move one out.
+///
+/// It counts each page for a container, from when it has it until the page goes: how long such a list is, is up to a program.
 pub struct Pinned<T, S: Sys> {
+    held: Held<S>,
     pages: Map<NthPage, Array<T, S>, S>,
     /// Bare: a count of values.
     len: usize,
@@ -170,8 +173,9 @@ impl<T, S: Sys> Pinned<T, S> {
         }
     };
     /// Bare: a count of values. Memory comes with the first one, and only for as many.
-    pub fn with_room_for(most: usize) -> Self {
+    pub fn with_room_for(most: usize, held: Held<S>) -> Self {
         Pinned {
+            held,
             pages: Map::new(),
             len: 0,
             most,
@@ -185,6 +189,9 @@ impl<T, S: Sys> Pinned<T, S> {
         if self.len.is_multiple_of(Self::IN_A_PAGE.get()) {
             let mut page = Array::new();
             page.reserve(at, left.min(Self::IN_A_PAGE.get()))?;
+            if !wrong!(WhatIsPinnedIsFree) {
+                self.held.more(Pages(1))
+            }
             let before = self.pages.insert(Vacant::new(at)?, nth, page);
             check(before.is_none(), "each page is there once");
         }
@@ -200,9 +207,18 @@ impl<T, S: Sys> Pinned<T, S> {
     pub fn is_empty(&self) -> bool {
         self.len == 0
     }
-    /// So many frames hold it at most. Whoever keeps it for a program counts them for the program's container: [`Held`](crate::Held).
-    pub fn pages(&self) -> Pages {
-        Pages(self.len.div_ceil(Self::IN_A_PAGE.get()))
+    /// All of them go, a page of them after the other. In between others may have the CPU: a program can make such a list very long. Whoever
+    /// drops it instead keeps the CPU until the last one has gone.
+    pub fn goes(mut self, at: &mut At<'_, Top>) {
+        for nth in (0..self.len.div_ceil(Self::IN_A_PAGE.get())).rev() {
+            drop(self.pages.remove(&NthPage(nth)));
+            if !wrong!(WhatIsPinnedIsFree) {
+                self.held.fewer(Pages(1))
+            }
+            if nth > 0 && !wrong!(ALongListGoesAtOnce) {
+                S::pauses_in_a_wait(at)
+            }
+        }
     }
     /// Bare: a place in the list.
     pub fn get(&self, n: usize) -> Option<Pin<&T>> {

@@ -296,7 +296,9 @@ fn the_time_of_a_poll_ends_with_its_tick() {
             let mut all = Family::new();
             let begins = all.here();
             has_two_pipes(&mut all);
+            all.holds_back(&[USR1]);
             all.asks_about(waits, list, bytes(0));
+            all.finds_held_back(&[USR1]);
             all.ends();
             let (end, gaps) = machine.one.goes_through(&all, begins, &[]);
             let job = machine.one.ran;
@@ -414,5 +416,93 @@ fn whoever_polls_several_is_killed() {
     all.ends();
     alone("poll_lists::whoever_polls_several_is_killed", || {
         in_this_order(all, begins, &[FIRST])
+    })
+}
+/// The time of a `poll` is over, and before it has looked again a byte is there. That is the answer.
+#[test]
+fn a_byte_comes_as_the_time_ends() {
+    let mut all = Family::new();
+    let sleeper = all.here();
+    is_about_to_sleep(&mut all);
+    all.asks_about(Waits::Poll(1), &[one(OUT_OF, IN, IN)], bytes(1));
+    all.ends();
+    let writer = all.here();
+    all.gives_a_byte();
+    all.ends();
+    let begins = all.here();
+    has_two_pipes(&mut all);
+    forks_a_sleeper(&mut all, sleeper);
+    // There is one CPU, so the writer is first in line for it, and the sleeper comes behind it once its time is over.
+    all.forks(writer, 3);
+    all.comes_to(FIRST);
+    all.waits_for_a_good_one(2);
+    all.waits_for_a_good_one(3);
+    all.ends();
+    alone("poll_lists::a_byte_comes_as_the_time_ends", || {
+        let mut machine = InTime::new(1);
+        machine.next_second();
+        let places = [(FIRST, Ticks(HZ / 1_000))];
+        let (end, gaps) = (machine.one).goes_through_in_time(&all, begins, &places);
+        assert_eq!((end, gaps), (EXITED, Gaps::NONE), "the byte is there");
+        stop(machine.one.host)
+    })
+}
+/// Somebody sleeps with a set of signals and a long list in which nearly every line is the null device, so its lists are short. Then all memory
+/// goes, and another thread puts a pipe into the place of that device. A wake that finds nothing makes the sleeper build long lists now, and
+/// there is no room: ENOMEM. From then on it holds back what it did before the call.
+#[test]
+fn no_memory_for_a_long_poll() {
+    const MANY: usize = 1_000;
+    const NULL: u32 = 2;
+    const ELSEWHERE: u64 = FAR + 2 * PAGE as u64;
+    let mut list = [u64::from(NULL); MANY];
+    list[0] = u64::from(INTO) | OUT << 32;
+    let mut all = Family::new();
+    let sleeper = all.here();
+    all.holds_back(&[USR1]);
+    all.0.push(Step::Store(SET_AT, set(&[])));
+    let call = [
+        with_a_fifth(PPOLL, SET),
+        half(FAR).into(),
+        with_a_fourth(MANY as u32, half(SET_AT)),
+    ];
+    all.asks(call, Errno::ENOMEM.into());
+    all.finds_held_back(&[USR1]);
+    all.leaves();
+    let begins = all.here();
+    has_two_pipes(&mut all);
+    all.fills_the_pipe();
+    all.0.push(Step::Store(ELSEWHERE, 0));
+    all.adds(sleeper, 2, threads::NUMBER);
+    // Meanwhile all memory goes.
+    all.moves(READ, [0, 1], ELSEWHERE, bytes(1));
+    all.asks([DUP3, INTO.into(), NULL.into()], bytes(NULL as usize));
+    // There is one CPU. So whoever waits for room is woken, and finds none.
+    all.moves(READ, [OUT_OF, PAGE as u32], ELSEWHERE, bytes(PAGE));
+    all.moves(WRITE, [INTO, PAGE as u32], ELSEWHERE, bytes(PAGE));
+    all.joins(2, threads::NUMBER);
+    all.ends();
+    alone("poll_lists::no_memory_for_a_long_poll", || {
+        let (mut host, mut slow) = (with_a_thief(1), Slow::new(PAGE));
+        host.stop_the_clock();
+        let program = program_with(bytes_of(&list), &all.0, begins.0);
+        launch_linux(&mut host, 1, [1, 0, 0], &program);
+        let recv = slow.keep_the_recv(&mut host);
+        launch(
+            &mut host,
+            2,
+            [0; 3],
+            &code(&[Step::Call([TAKE_AWAY, 0, 0])]),
+        );
+        slow.serve(&mut host, |_, _| ());
+        assert_eq!(slow.news.last(), Some(&(2, EXITED)), "nothing is left");
+        host.brings(recv, b"-");
+        slow.serve(&mut host, |_, _| ());
+        let end = slow.news.last();
+        assert_eq!(end, Some(&(1, EXITED)), "ENOMEM, and the old set");
+        launch(&mut host, 3, [0; 3], &code(&[Step::Call([GIVE, 0, 0])]));
+        slow.serve(&mut host, |_, _| ());
+        assert_eq!(slow.news.last(), Some(&(3, EXITED)));
+        stop(host)
     })
 }
