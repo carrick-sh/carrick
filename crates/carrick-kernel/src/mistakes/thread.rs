@@ -140,8 +140,11 @@ carrick_wire::mistakes! {
     LastOutKeepsItsCpu => ["carrick-ladder threads::an_ending_process_gives_way_to_a_waiter"
         says "the waiter ran before the end was over"];
     /// `WaitingAt::read` skips the second seqlock counter check, returning a torn mixture of two sleeps.
-    WaitingAtSkipsSecondLook => ["carrick-kernel model::waiting::reader_never_sees_a_mixture_of_two_calls"
-        says "reader saw a mixture of two sleeps"];
+    WaitingAtSkipsSecondLook => [
+        "carrick-kernel model::waiting::reader_never_sees_a_mixture_of_two_calls"
+            says "reader saw a mixture of two sleeps",
+        "carrick-kernel model::waiting::reader_never_sees_a_mixture_of_call_and_fault"
+            says "reader saw a mixture of call and fault"];
     /// `WaitingAt::leave` omits the release fence after advancing `turn` to even.
     WaitingAtSkipsWriteFence => ["carrick-kernel model::waiting::reader_never_sees_a_mixture_of_two_calls"
         says "reader saw a mixture of two sleeps"];
