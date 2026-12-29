@@ -378,8 +378,7 @@ impl Machine {
     fn code_of(&self, frame: Frame) -> NonNull<u8> {
         let [of_ram, of_images] = &self.code;
         let (all, first) = if self.is_an_images(frame) {
-            let as_long = || GuestRam::new(Gpa(0), self.images.room());
-            let all = of_images.get_or_init(|| as_long().expect("room beside the images"));
+            let all = of_images.get_or_init(|| thinly_used(self.images.room()));
             (all, self.images.base())
         } else {
             (
@@ -397,7 +396,7 @@ impl Machine {
         self.found.get_or_init(|| self.as_long_as_ram())
     }
     fn as_long_as_ram(&self) -> GuestRam {
-        GuestRam::new(Gpa(0), self.ram.mapping().1).expect("room beside RAM")
+        thinly_used(self.ram.mapping().1)
     }
     fn cpu(&self, cpu: CpuId) -> &One {
         let one = self.cpus.get(cpu.0 as usize);
@@ -993,6 +992,24 @@ fn stacks_are_gone(places: Vec<usize>) {
             machine().kept[machine().number(frame)].store(false, Relaxed)
         }
     }
+}
+/// So much room beside RAM or the images. Few of its pages are ever used, and far apart: one for each image that a test
+/// starts, for example. Linux likes to give a whole block of 2 MiB for the first of them, and a test with 380 images had
+/// 790 MB instead of 29 (#5543). So it's asked for small pages.
+fn thinly_used(len: u64) -> GuestRam {
+    let room = GuestRam::new(Gpa(0), len).expect("room beside a machine");
+    // A Mac doesn't do that, and Miri has no mappings.
+    #[cfg(all(target_os = "linux", not(miri)))]
+    {
+        let (at, len) = room.mapping();
+        // SAFETY: the whole mapping just made. This changes nothing that is in it.
+        let done = unsafe { libc::madvise(at.as_ptr().cast(), index(len), libc::MADV_NOHUGEPAGE) };
+        // A Linux built without large blocks doesn't know the word, and needn't.
+        let why = std::io::Error::last_os_error();
+        let fine = done == 0 || why.raw_os_error() == Some(libc::EINVAL);
+        assert!(fine, "{why}");
+    }
+    room
 }
 /// What may be done with the memory of a stack.
 ///
