@@ -95,7 +95,7 @@ impl Report {
         println!("{point}");
         self.points.push(point)
     }
-    /// Asks GitHub about the lints and quick-set check runs of [`Report::head`].
+    /// Asks GitHub about the lints and quick-set check runs of `self.head`.
     pub fn asks_github(&mut self, root: &Path) {
         let begins = Instant::now();
         let result = github_checks(root, &self.head);
