@@ -1208,7 +1208,14 @@ mod tests {
     }
     #[test]
     fn a_program_that_ends_at_once_is_no_measure() {
-        let says = |docker| compare(&side([docker; TURNS]), &side([500; TURNS]), None, Limit::TWO);
+        let says = |docker| {
+            compare(
+                &side([docker; TURNS]),
+                &side([500; TURNS]),
+                None,
+                Limit::TWO,
+            )
+        };
         let short = "it takes less than 1s in Docker".into();
         assert_eq!(says(999), (Answer::NoMeasure, short));
         assert_eq!(says(1000).0, Answer::Good);
