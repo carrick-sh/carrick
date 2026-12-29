@@ -13,8 +13,8 @@ use carrick_guest_linux::{
     SigreturnRead, SigreturnReady, SigreturnStage, SigreturnStep,
 };
 use carrick_kernel::{
-    AllIdle, Cx, Exiting, Finding, Kinds, Launch, Named, Personality, Real, Roles,
-    ThreadRole, Trouble, drain_here, run,
+    AllIdle, Cx, Exiting, Finding, Kinds, Launch, Named, Personality, Real, Roles, ThreadRole,
+    Trouble, drain_here, run,
 };
 use carrick_linux::Packer;
 use carrick_linux_abi::{
