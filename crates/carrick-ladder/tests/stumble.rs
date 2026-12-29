@@ -107,6 +107,8 @@ const IN_VAIN: Duration = Duration::from_secs(1);
 
 /// Each of these takes so long that one is enough.
 const HANGS_ON: &str = "it still ran";
+/// What stands after it says how often a thread has [lost its CPU](LostItsCpu).
+const NEVER_GOT_THERE: &str = "the run never got there";
 /// So many bytes of its stack may a thread use here. The kernel stops at 12 KiB, and how deep a chain of calls goes changes with
 /// everything that somebody adds to it. An interrupt at the deepest place takes some more, and that is luck. So this says it first.
 const DEEP: u64 = 10 << 10;
@@ -259,6 +261,41 @@ fn machine(cpus: u32) -> Machine {
     watched(machine.start(LIMIT.time() / 4).expect("a machine"))
 }
 
+/// How often a thread has lost its CPU to another one, not of its own will, in the last run of a program. With one CPU and no slices nobody
+/// may, or that run may go another way than the one before it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct LostItsCpu {
+    /// Bare: a count.
+    slices: u64,
+    /// Interrupts that ended no slice. The kernel doesn't say what they brought, if anything.
+    ///
+    /// Bare: a count.
+    interrupts: u64,
+}
+impl LostItsCpu {
+    fn on(machine: &Machine) -> LostItsCpu {
+        let counts = machine.counts();
+        LostItsCpu {
+            slices: counts[Count::SliceEnd as usize],
+            interrupts: counts[Count::Preempted as usize],
+        }
+    }
+    fn since(self, before: LostItsCpu) -> LostItsCpu {
+        LostItsCpu {
+            slices: self.slices - before.slices,
+            interrupts: self.interrupts - before.interrupts,
+        }
+    }
+}
+impl fmt::Display for LostItsCpu {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let LostItsCpu { slices, interrupts } = self;
+        write!(
+            f,
+            "a thread lost its CPU {slices} times as its slice ended, and {interrupts} times to an interrupt"
+        )
+    }
+}
 /// One machine, and what it had when nobody had run in it yet.
 struct Stumbles {
     machine: Machine,
@@ -271,6 +308,8 @@ struct Stumbles {
     about: Option<Doing>,
     /// All places that the program came to in that run. `None` if it's too many.
     went: Option<Vec<Place>>,
+    /// In that run, or the last one of [`kills_at`](Stumbles::kills_at).
+    lost_its_cpu: LostItsCpu,
     /// Whoever has more places than this gets no list of them.
     ///
     /// Bare: a count of places.
@@ -306,6 +345,7 @@ impl Stumbles {
             is_wrong: Arc::default(),
             about: None,
             went: None,
+            lost_its_cpu: LostItsCpu::default(),
             most: Self::SOME,
         };
         new.greets(Stumble::NoMemory)
@@ -343,12 +383,14 @@ impl Stumbles {
     /// An error is the end of this machine.
     fn run(&mut self, program: &Program, what: Stumble, place: Spots) -> Result<Ran, String> {
         self.test().begin(what, place);
+        let had_lost = LostItsCpu::on(&self.machine);
         let never_ends = NEVER_END.contains(&program.name);
         let ran = self.ends(program.runs_in(&self.machine), never_ends);
         // Also if it has never ended.
         let first = self.test().notes().next();
         self.about = first.map(|note| note.doing);
         self.went = self.test().list().map(Iterator::collect);
+        self.lost_its_cpu = LostItsCpu::on(&self.machine).since(had_lost);
         ran
     }
     /// A process that isn't the first one has lost its life or a call. Or it has written less than it wanted, and somebody may
@@ -389,6 +431,7 @@ impl Stumbles {
     /// if a multi-process race ended before reaching `place`. Returns `Ok(true)` if killed there.
     fn kills_at(&mut self, program: &Program, place: Place) -> Result<bool, String> {
         self.test().begin(Stumble::WaitOnce, Spots::Late(place));
+        let had_lost = LostItsCpu::on(&self.machine);
         let running = program.runs_in(&self.machine).map_err(last_words)?;
         let next = self.launches + 1;
         let mut machine = self.gets_on();
@@ -417,6 +460,7 @@ impl Stumbles {
             }
         } else {
             let ran = self.ends(Ok(running), false)?;
+            self.lost_its_cpu = LostItsCpu::on(&self.machine).since(had_lost);
             ran.is_as_on_linux(program)?;
             self.leaves_nothing()?;
             Ok(false)
@@ -1186,7 +1230,9 @@ impl<'a> Trial<'a> {
             self.stumbles(its, Spots::At(place))?;
             if self.missed.contains(&place) && !wrong!(AnyRunMayMiss) {
                 let there = format!("{} at {}", self.program.name, its.name(Spots::At(place)));
-                self.goes_wrong(&there, "the run never got there, and no slice has ended");
+                let lost = self.test.as_ref().map(|test| test.lost_its_cpu);
+                let why = format!("{NEVER_GOT_THERE}: {}", lost.unwrap_or_default());
+                self.goes_wrong(&there, &why);
                 return ControlFlow::Break(());
             }
         }
@@ -1651,7 +1697,9 @@ fn whoever_misses_a_place_of_threads_is_wrong() {
             let mut trial = Trial::new(&program, what, 1, nothing(), Chance(0), &together);
             let went = trial.goes_to_each(&its);
             assert!(went.is_break(), "nobody minds that no run got there");
-            assert_eq!(trial.wrong.len(), 1, "{:?}", trial.wrong)
+            assert_eq!(trial.wrong.len(), 1, "{:?}", trial.wrong);
+            let why = format!("{NEVER_GOT_THERE}: {}", LostItsCpu::default());
+            assert!(trial.wrong[0].ends_with(&why), "{:?}", trial.wrong)
         }
     })
 }
@@ -2305,7 +2353,14 @@ fn kill_at_each_wait(programs: &[Program]) {
         for &place in &places {
             match test.kills_at(program, place) {
                 Ok(true) => killed += 1,
-                Ok(false) => missed += 1,
+                Ok(false) => {
+                    missed += 1;
+                    let name = its.name(Spots::Late(place));
+                    println!(
+                        "{} at {name}: {NEVER_GOT_THERE}: {}",
+                        program.name, test.lost_its_cpu
+                    )
+                }
                 Err(why) => {
                     wrong.push(format!(
                         "{} at {}: {why}",

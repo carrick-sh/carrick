@@ -702,6 +702,22 @@ fn a_mere_value_stays_in_translated_code() {
         "it left translated code {dispatches} times"
     );
 }
+/// All 32 vector registers get into translated code and out of it again, whichever block uses them (#5486).
+#[test]
+fn every_vector_register_gets_there_and_back() {
+    let _one = one();
+    let machine = Machine::new();
+    let mut cpu = machine.cpu(at!(doubles));
+    let first = |n: usize| ((n as u128 + 1) << 64) | (n as u128 + 101);
+    cpu.state.vectors = std::array::from_fn(first);
+    assert!(matches!(cpu.run(1_000).1, Stop::Event { .. }));
+    let now = cpu.state.vectors;
+    let lost: Vec<_> = (0..32).filter(|&n| now[n] != 2 * first(n)).collect();
+    assert!(
+        lost.is_empty(),
+        "these vector registers were lost: {lost:?}"
+    );
+}
 /// The kernel looks at the clock with each call of a program.
 #[test]
 fn the_clock_is_read_in_translated_code() {
