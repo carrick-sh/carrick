@@ -748,6 +748,11 @@ fn check_thread_gone() {
     while Stat::of(AT_FDCWD, task_tid_dir_path.as_cstr(), 0).is_ok() {
         must(call(SCHED_YIELD, []));
     }
+    // Nobody finds the thread any more. But Linux takes the name of its other folder, `/proc/<tid>`, away a little later, and
+    // until then `getcwd` knows it. No other answer here changes in between (#5544).
+    while getcwd_bytes(&mut cwd).is_ok() {
+        must(call(SCHED_YIELD, []));
+    }
 
     let mut buf = [0u8; 512];
     say(
