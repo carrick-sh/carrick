@@ -7,7 +7,7 @@ use super::{Remains, fewer_in_the_model, tests_beside, wrong};
 use carrick_kernel::{CpuSet, Kill, Moved, Process, Thread};
 use carrick_linux_abi::{
     AtItsParentsEnd, ChildNews, Does, MaskChange, Pid, SigAction, SigActionFlag, SigCode, SigInfo,
-    Signal, SignalSet, Status, Uid, Word,
+    Signal, SignalSet, Status, ThreadName, Uid, Word,
 };
 use carrick_mem::{Array, Map, NoMemory, Ref, Sys, Vacant};
 use carrick_sync::{Alert, Alerts, At, Drain, FamilyL, Law, Level, Locked, SignalsL, Top, Until};
@@ -351,6 +351,20 @@ impl<'a, S: Sys> ForThread<'a, S> {
     ) -> SignalSet {
         self.process.changes_mask(at, self.nth, change, thread)
     }
+    pub(crate) fn set_name(self, at: &mut At<'_, Top>, name: ThreadName) {
+        self.process.is_called(at, self.nth, name)
+    }
+    pub(crate) fn name(self, at: &mut At<'_, Top>) -> ThreadName {
+        self.process.name(at, self.nth)
+    }
+}
+/// Snapshot of a live thread's name, wait state, and process thread count for `/proc/.../stat`.
+#[derive(Clone, Copy)]
+pub(crate) struct ThreadStat {
+    pub(crate) name: ThreadName,
+    pub(crate) waiting: bool,
+    /// Bare: count of threads in this process (including an exited leader while siblings live).
+    pub(crate) threads: u32,
 }
 /// Compact `siginfo_t` payload carried by a [`Taken`] signal without putting 128 bytes in `Signals`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -478,6 +492,8 @@ pub(crate) struct OfOne<S: Sys> {
     /// What this thread wants its process to get when that loses its parent. It's here because it goes with the thread and stays at an
     /// `execve`, whatever number the thread has then.
     at_its_parents_end: AtItsParentsEnd,
+    /// What this thread is called: `PR_SET_NAME` and `/proc/.../stat`. One owner for all callers.
+    name: ThreadName,
     /// It has [handed its children over](OfProcess::hands_over), and is here only until those of them have heard of its end that want to. So it's nobody's
     /// heir, and wants nothing more itself.
     has_handed_over: bool,
@@ -508,7 +524,12 @@ pub(crate) enum Sent<S: Sys> {
     IsOver,
 }
 impl<S: Sys> OfOne<S> {
-    fn empty(senders: Senders<S>, held_back: SignalSet, runs: Option<Ref<Thread<S>>>) -> Self {
+    fn empty(
+        senders: Senders<S>,
+        held_back: SignalSet,
+        runs: Option<Ref<Thread<S>>>,
+        name: ThreadName,
+    ) -> Self {
         OfOne {
             held_back,
             for_thread: SignalSet::EMPTY,
@@ -518,6 +539,7 @@ impl<S: Sys> OfOne<S> {
             runs,
             can_take: CanTake::Any,
             at_its_parents_end: AtItsParentsEnd(None),
+            name,
             has_handed_over: false,
             #[cfg(test)]
             is_told: Default::default(),
@@ -569,9 +591,15 @@ struct Signals<S: Sys> {
     last: Nth,
     /// One entry for each thread that lives.
     each: Map<Nth, OfOne<S>, S>,
+    /// How many entries are in [`each`](Self::each). Kept alongside because `carrick_mem::Map` has no `.len()`.
+    ///
+    /// Bare: a count of threads.
+    count: u32,
     /// Where the thread with the process's number could run, from the hold in which that one has gone. Others may still live, and the
     /// number still has a set: sched_setaffinity(2). `None` until then: the thread knows it.
     the_first_ran_on: Option<CpuSet>,
+    /// What the thread with the process's number was called, kept once that one has gone.
+    the_first_name: ThreadName,
 }
 /// How many signals have come to a process that were sent to many and that it has to take. A fork compares: if one has come since
 /// it began, it was sent to a group that the child isn't in yet, and the child would never hear of it.
@@ -729,13 +757,21 @@ impl<S: Sys> Signals<S> {
             conts: Times(0),
             last: Nth::FIRST,
             each: Map::new(),
+            count: 0,
             the_first_ran_on: None,
+            the_first_name: ThreadName::new(&[]),
         })
     }
     fn new(at: &mut At<'_, Top>, whose: Whose) -> Result<Self, NoMemory> {
         let mut signals = Signals::empty(at, whose)?;
         let place = ThreadPlace::new(at)?;
-        signals.adds(place, Nth::FIRST, SignalSet::EMPTY, None);
+        signals.adds(
+            place,
+            Nth::FIRST,
+            SignalSet::EMPTY,
+            None,
+            ThreadName::new(&[]),
+        );
         Ok(signals)
     }
     /// From now on this is one of its threads.
@@ -745,10 +781,12 @@ impl<S: Sys> Signals<S> {
         nth: Nth,
         held_back: SignalSet,
         runs: Option<Ref<Thread<S>>>,
+        name: ThreadName,
     ) {
-        let new = OfOne::empty(place.senders, held_back, runs);
+        let new = OfOne::empty(place.senders, held_back, runs, name);
         let prev = self.each.insert(place.entry, nth, new);
-        check(prev.is_none(), "a new thread has no signal state yet")
+        check(prev.is_none(), "a new thread has no signal state yet");
+        self.count = self.count.saturating_add(1);
     }
     /// See [`OfProcess::loses_its_handlers`].
     fn loses_its_handlers(&mut self) {
@@ -1490,7 +1528,9 @@ impl<S: Sys> OfProcess<S> {
         runs: Option<Ref<Thread<S>>>,
     ) {
         let place = ThreadPlace::new(at).expect("memory");
-        (self.all).with(at, |all, _| all.adds(place, nth, held_back, runs))
+        (self.all).with(at, |all, _| {
+            all.adds(place, nth, held_back, runs, ThreadName::new(&[]))
+        })
     }
     /// The mistake to guard against: a thread's signals go to the place of the first one, which has gone.
     #[cfg(carrick_planted)]
@@ -1526,6 +1566,48 @@ impl<S: Sys> OfProcess<S> {
     /// The same for the process's own number, whose thread has gone.
     pub(crate) fn the_first_ran_on(&self, at: &mut At<'_, FamilyL>) -> Option<CpuSet> {
         self.all.with(at, |all, _| all.the_first_ran_on)
+    }
+    /// Sets this thread's name (`prctl(PR_SET_NAME)` and program start).
+    pub(crate) fn is_called(&self, at: &mut At<'_, Top>, nth: Nth, name: ThreadName) {
+        self.all.with(at, |all, _| all.one_mut(nth).name = name)
+    }
+    /// Reads this thread's name (`prctl(PR_GET_NAME)`).
+    pub(crate) fn name(&self, at: &mut At<'_, Top>, nth: Nth) -> ThreadName {
+        self.all.with(at, |all, _| all.one(nth).name)
+    }
+    /// Name of the thread numbered as the process, or what it was called before it left.
+    pub(crate) fn first_name(&self, at: &mut At<'_, FamilyL>, main: Nth) -> ThreadName {
+        self.all.with(at, |all, _| {
+            all.each
+                .get(&main)
+                .map_or(all.the_first_name, |one| one.name)
+        })
+    }
+    /// Read-only snapshot of a live thread for `/proc/.../stat`. Never wakes, stops, or waits.
+    pub(crate) fn proc_thread_stat<H: Level>(
+        &self,
+        at: &mut At<'_, H>,
+        nth: Nth,
+        main: Nth,
+    ) -> Option<ThreadStat> {
+        self.all.with(at, |all, _| {
+            let one = all.each.get(&nth)?;
+            let waiting = one.runs.as_ref().is_some_and(|thread| thread.is_waiting());
+            let leader_gone = all.each.get(&main).is_none();
+            Some(ThreadStat {
+                name: one.name,
+                waiting,
+                threads: all.count.saturating_add(u32::from(leader_gone)),
+            })
+        })
+    }
+    /// Snapshot of an exited thread-group leader while sibling threads still live.
+    ///
+    /// Bare: thread count.
+    pub(crate) fn exited_leader_stat(&self, at: &mut At<'_, FamilyL>) -> (ThreadName, u32) {
+        self.all.with(at, |all, _| {
+            (all.the_first_name, all.count.saturating_add(1))
+        })
     }
     /// From now on this thread may run there. The machine has some of these CPUs. If it has gone and is numbered as its process, that number still
     /// has a set, and nobody runs there. `None` if another one has gone, or it's only about to come.
@@ -1588,11 +1670,16 @@ impl<S: Sys> OfProcess<S> {
     ) -> Result<Ref<Thread<S>>, E> {
         self.all.with(at, |all, at| {
             let thread = commit(at)?;
-            let (held_back, wants) = {
+            let (held_back, wants, name) = {
                 let its = all.one(maker);
-                (its.held_back, its.at_its_parents_end)
+                let name = if wrong!(AThreadHasNoName) {
+                    ThreadName::new(&[])
+                } else {
+                    its.name
+                };
+                (its.held_back, its.at_its_parents_end, name)
             };
-            all.adds(place, nth, held_back, Some(thread.clone()));
+            all.adds(place, nth, held_back, Some(thread.clone()), name);
             if wrong!(AThreadGetsItsCreatorsSignal) {
                 all.one_mut(nth).at_its_parents_end = wants
             }
@@ -1653,14 +1740,17 @@ impl<S: Sys> OfProcess<S> {
                 nth
             };
             let gone = all.each.remove(&nth);
-            if let Some(gone) = &gone
-                && numbered == Numbered::AsItsProcess
-                && !wrong!(TheDeadMayRunAnywhere)
-            {
-                all.the_first_ran_on = gone
-                    .runs
-                    .as_ref()
-                    .map(|thread| thread.allowed(&mut at.lend()))
+            if let Some(gone) = &gone {
+                all.count = all.count.saturating_sub(1);
+                if numbered == Numbered::AsItsProcess {
+                    all.the_first_name = gone.name;
+                    if !wrong!(TheDeadMayRunAnywhere) {
+                        all.the_first_ran_on = gone
+                            .runs
+                            .as_ref()
+                            .map(|thread| thread.allowed(&mut at.lend()))
+                    }
+                }
             }
             gone
         });
@@ -1701,10 +1791,13 @@ impl<S: Sys> OfProcess<S> {
     }
     /// For the next program, which hasn't got the old one's handlers: execve(2). What is held back stays so, and what waits goes on
     /// waiting. `nth` is the only thread that is left.
-    pub(crate) fn begin_again(&self, at: &mut At<'_, Top>, nth: Nth) {
+    pub(crate) fn begin_again(&self, at: &mut At<'_, Top>, nth: Nth, name: ThreadName) {
         self.all.with(at, |all, _| {
             all.loses_its_handlers();
             let one = all.one_mut(nth);
+            if !wrong!(ANewProgramKeepsTheOldName) {
+                one.name = name
+            }
             one.taken = None;
             if let Some(before) = one.before.take() {
                 one.held_back = before
@@ -1726,8 +1819,11 @@ impl<S: Sys> OfProcess<S> {
         at: &mut At<'_, Top>,
         place: ThreadPlace<S>,
         held_back: SignalSet,
+        name: ThreadName,
     ) {
-        (self.all).with(at, |all, _| all.adds(place, Nth::FIRST, held_back, None))
+        (self.all).with(at, |all, _| {
+            all.adds(place, Nth::FIRST, held_back, None, name)
+        })
     }
     /// For a child, as its fork begins: fork(2). It wants the same and holds back what the calling thread `caller` holds back,
     /// and nothing waits for it. Checks only `caller`'s own signals and unblocked `for_process` signals (N6).
@@ -1738,7 +1834,7 @@ impl<S: Sys> OfProcess<S> {
         &self,
         at: &mut At<'_, Top>,
         caller: Nth,
-    ) -> Result<Option<(Self, SignalSet, SentToMany)>, NoMemory> {
+    ) -> Result<Option<(Self, SignalSet, ThreadName, SentToMany)>, NoMemory> {
         let mut copy = Signals::empty(at, Whose::Another)?;
         let since = self.all.with(at, |all, _| {
             let one = all.one(caller);
@@ -1751,6 +1847,11 @@ impl<S: Sys> OfProcess<S> {
                 SignalSet::EMPTY
             } else {
                 one.held_back
+            };
+            let name = if wrong!(AChildHasNoName) {
+                ThreadName::new(&[])
+            } else {
+                one.name
             };
             if wrong!(ChildInheritsWhatWaits) {
                 copy.for_process = all.for_process;
@@ -1768,10 +1869,12 @@ impl<S: Sys> OfProcess<S> {
                 }
                 *copy.actions.of(signal) = *all.actions.of(signal)
             }
-            Some((held_back, sent_to_many))
+            Some((held_back, name, sent_to_many))
         });
         let all = Locked::new(copy);
-        Ok(since.map(|(held_back, sent_to_many)| (OfProcess { all }, held_back, sent_to_many)))
+        Ok(since.map(|(held_back, name, sent_to_many)| {
+            (OfProcess { all }, held_back, name, sent_to_many)
+        }))
     }
     #[cfg(carrick_planted)]
     pub(crate) fn has_any(&self, at: &mut At<'_, impl Level>, caller: Nth) -> bool {
@@ -1955,6 +2058,9 @@ impl<S: Sys> OfProcess<S> {
             if wakes && !wrong!(ASleepOverWhatWaits) {
                 thread.post(at, SIGNAL)
             }
+            if wrong!(AShortMaskIsNobodysNews) {
+                return SignalSet::EMPTY;
+            }
             for_process.and(next.without(before))
         });
         self.pass_on_signals(at, nth, orphan, others_go_first::<S>);
@@ -2076,7 +2182,11 @@ impl<S: Sys> OfProcess<S> {
             let one = all.one_mut(nth);
             let changed = one.can_take == CanTake::Any;
             one.can_take = CanTake::OnlyFatal;
-            let signals = for_process.without(one.held_back);
+            let signals = if wrong!(AFirmSleepIsNobodysNews) {
+                SignalSet::EMPTY
+            } else {
+                for_process.without(one.held_back)
+            };
             let mut phase = Phase::Over;
             if !signals.is_empty() && !wrong!(NobodyPassesItOn) {
                 phase = Phase::PassesOn {
@@ -2144,6 +2254,9 @@ impl<S: Sys> OfProcess<S> {
             next = next.without(SignalSet::unstoppable());
             one.held_back = next;
             one.before = None;
+            if wrong!(AHandlersMaskIsNobodysNews) {
+                return SignalSet::EMPTY;
+            }
             for_process.and(next.without(prev))
         });
         self.pass_on_signals(at, nth, orphan, others_go_first::<S>);
@@ -2171,6 +2284,9 @@ impl<S: Sys> OfProcess<S> {
                 && !wrong!(NobodyLooksAfterAHandler)
             {
                 thread.post(at, SIGNAL);
+            }
+            if wrong!(TheWayBackIsNobodysNews) {
+                return SignalSet::EMPTY;
             }
             for_process.and(kept.without(prev))
         });

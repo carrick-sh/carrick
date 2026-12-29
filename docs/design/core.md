@@ -70,7 +70,7 @@ From `handoffs/exec.md` (#4372, #4373, #4358), `handoffs/fork.md` (#4374, #4378)
 
 | Core (neutral) | Neutral object crates above it | A personality |
 |---|---|---|
-| `Thread`: stack, registers, word, scheduling | `carrick-files`: nodes, names, places and mounts, page cache, overlay, in-memory trees | **Linux:** tid and pid, credentials, signals, process groups, sessions, `wait4`, zombies, stop and continue |
+| `Thread`: stack, registers, word, scheduling | `carrick-files`: nodes, names, places and mounts, made-up files, page cache, overlay, in-memory trees | **Linux:** tid and pid, credentials, signals, process groups, sessions, `wait4`, zombies, stop and continue |
 | `Process`: a set of threads and one address space | `carrick-net`: host streams, ports, loopback | descriptors, `CLOEXEC`, file positions, permission checks, what stands in `/proc`, how a mount looks to a program, terminals |
 | `Space`, `MemObject`, `Front`, `Page` | | `mmap` flags, `brk`, stack growth |
 | `Container`: members, counters, end, inspect | | the seven Linux namespaces |

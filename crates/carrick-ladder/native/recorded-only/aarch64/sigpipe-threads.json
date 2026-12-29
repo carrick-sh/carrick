@@ -1,7 +1,7 @@
 {
   "program": "sigpipe",
   "arch": "aarch64",
-  "program_sha256": "45961e473cbe865d929c16d0708de9176458a54c86bd5432ec1e951d8c9a772d",
+  "program_sha256": "263b203bd3149633e98e71c3b6eccd2ca1b695e564cf1f25c4098ffaa7114579",
   "args": [
     "threads"
   ],
@@ -21,7 +21,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "fc52d06894e39fbfba0813fdceb0d81511be58fe1c9c65f65f31e903f5be89e6",
+    "by_sha256": "9b6f72f4a4d68e087f5bcc6e85f5c85657da3ec33b14422f4f88003287d83a88",
     "noticed": [
       57,
       59,

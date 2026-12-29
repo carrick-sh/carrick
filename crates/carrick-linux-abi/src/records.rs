@@ -315,6 +315,17 @@ impl ThreadName {
         let mut parts = path.to_bytes().rsplit(|byte| *byte == b'/');
         ThreadName::new(parts.next().unwrap_or_default())
     }
+    /// The bytes before the first zero.
+    ///
+    /// Bare: the thread's name as raw bytes, which may contain spaces or parentheses.
+    pub fn bytes(&self) -> &[u8] {
+        let end = self
+            .0
+            .iter()
+            .position(|byte| *byte == 0)
+            .unwrap_or(self.0.len());
+        self.0.get(..end).unwrap_or(&[])
+    }
 }
 /// Whether an `execve` may give a process more rights than it has: PR_SET_NO_NEW_PRIVS(2const).
 ///

@@ -1,8 +1,8 @@
 {
   "program": "sigpipe",
   "arch": "x86_64",
-  "program_sha256": "0b24c6577b5a84b2c2885bbb7319900ab0ee54abec102a8b7cf7444f795271d4",
-  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "program_sha256": "781d4378deba1420790f8acb88549f9f56c31a3d6361fb30ee40e815e24e3460",
+  "kernel": "7.0.0-1020-azure",
   "taken": {
     "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
     "runs": 20
@@ -18,7 +18,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "bb701e9edf9cdffc496e09f3c3995bab151f1733b1a95a10c4889fbd7530b724",
+    "by_sha256": "378685027d86846733023a75a4f4e54735d9e79a199d7a42d20bb77c61168531",
     "noticed": [
       0,
       1,

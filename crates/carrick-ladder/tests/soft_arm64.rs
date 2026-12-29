@@ -4,7 +4,8 @@ use carrick_ladder::{
     folder::Folder,
     programs::{TargetArch, slice_2},
     soft_arm64::{
-        NO_MACHINE, NOT_YET, Part, RUN, Said, TestFile, chosen, ignored, left_out, too_slow,
+        NO_MACHINE, NOT_YET, Part, RUN, Said, TestFile, WANTS_ANSWERS, chosen, ignored, left_out,
+        too_slow,
     },
     sources::{Build, Program, Test, files_of_tests, holds, inside, parts, tests_in},
 };
@@ -309,13 +310,27 @@ fn no_test_leaves_it_out() {
     let runs = runs(None);
     for (file, text) in files().into_iter().filter(|(file, _)| runs.contains(file)) {
         // One test there asks which hypervisor a program links, and this CPU needs none.
-        let known = usize::from(file.name == "kernel");
+        let links = usize::from(file.name == "kernel");
+        let wants = WANTS_ANSWERS.iter().filter(|(of, _)| *of == file).count();
+        let known = links + wants;
         let found = only_ours_differs(&text);
         assert_eq!(
             found.len(),
             known,
             "{file:?} doesn't run all of it: {found:?}"
         );
+    }
+}
+
+/// They are ignored there for all to see, and don't end early and green. And whoever is on that list and runs all the same goes from it.
+#[test]
+fn whoever_wants_answers_is_ignored_there() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let tests = tests_in(&root).expect("our own tests");
+    for (TestFile { package, name }, test) in WANTS_ANSWERS {
+        let ignored = ignored(&tests, package, &Program::Tests((*name).into()));
+        let ignored = ignored.expect("each has its reason");
+        assert!(ignored.contains(test), "{name} runs {test} there");
     }
 }
 

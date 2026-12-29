@@ -165,12 +165,12 @@ fn one_of<T: FromArg>(value: Arg) -> Result<T, Errno> {
 /// PR_SET_NAME(2const). Neither this nor [`name`] is an arm above: they would be too much for its stack.
 fn sets_name<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>, at: Arg) -> Result<Answer, Early> {
     let name = name_at(cx, at.text())?;
-    me.about_thread().is_called(&mut cx.at, name);
+    me.signals().set_name(&mut cx.at, name);
     Ok(done())
 }
 /// PR_GET_NAME(2const).
 fn name<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>, to: Arg) -> Result<Answer, Early> {
-    let name = me.about_thread().name(&mut cx.at);
+    let name = me.signals().name(&mut cx.at);
     to.place().put(cx, name)?;
     Ok(done())
 }
