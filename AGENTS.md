@@ -108,6 +108,11 @@ commit messages and the dated documents in `docs/design` still say it that way.
     and a Mac's run too, before it joins a batch. So does all else that
     `scripts/quick.list` doesn't name, but for text. Mark the pull request as
     ready, and run all jobs again. From then on each push gets the full set.
+    - For now, a change that only touches the ladder's tests, programs, records or
+      tools (not `kernel/`) may join a batch without a Mac's run of its own (owner,
+      2026-12-29: "Yes for now, until we clear"). It still needs its review and the
+      full set, and the batch gets a Mac's run. This ends, and this point goes, once
+      the many open pull requests of that day have landed or been closed.
   - A `batch/` branch gets everything, with every planted mistake. After a Mac's
     run and a review, `main` moves from there, and in one other case (the next
     point). The night runs stay. Text alone has a job of its own, `documents`.
