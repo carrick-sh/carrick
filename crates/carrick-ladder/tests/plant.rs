@@ -2308,3 +2308,80 @@ jobs:
         "the night lacks a part"
     )
 }
+
+/// Every part starts, and the job is green all the same: a part is left out, or it's red and that doesn't count.
+#[test]
+fn whoever_tries_the_mistakes_has_no_excuse() {
+    let good = "\
+jobs:
+  mistakes:
+    # In parts.
+    needs: what
+    if: needs.what.outputs.code == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1/2, 2/2]
+    steps:
+      - if: failure()
+        run: lscpu
+      - run: scripts/mistakes.sh ${{ matrix.part }}
+        env:
+          MORE: words
+      # What machine this was.
+      - if: failure()
+        run: lscpu
+  others:
+    if: false
+";
+    let runs = "      - run: scripts/mistakes.sh ${{ matrix.part }}";
+    let some = " --since HEAD^1 ${{ startsWith(github.head_ref, 'batch/') && '--all' || needs.what.outputs.full == 'false' && '--near' || '' }}";
+    let some = good.replace(runs, &format!("          fetch-depth: 2\n{runs}{some}"));
+    let night = good.replace(
+        "    needs: what\n    if: needs.what.outputs.code == 'true'\n",
+        "",
+    );
+    assert_eq!(parts_missing(good, ""), [""; 0]);
+    assert_eq!(parts_missing(&some, &night), [""; 0]);
+
+    // Each of these is one more line, before or after one that is there.
+    let (needs, steps) = ("    runs-on:", "    steps:\n");
+    let (step, env) = ("        env:\n", "          MORE: words\n");
+    for (at, more, before) in [
+        (needs, "    continue-on-error: true\n", true),
+        (needs, "    \"continue-on-error\": true\n", true),
+        (needs, "    defaults: {run: {shell: \"true {0}\"}}\n", true),
+        (steps, "        exclude: [{part: 1/2}]\n", true),
+        (steps, "        exclude:\n", true),
+        (step, "        if: matrix.part != '1/2'\n", true),
+        (step, "        continue-on-error: true\n", true),
+        (step, "        shell: \"true {0}\"\n", true),
+        // It still belongs to the command.
+        (step, "          || true\n", true),
+        (env, "        if: false\n", false),
+        (env, "        continue-on-error: true\n", false),
+    ] {
+        let is_wrong = |workflow: &str, other: &dyn Fn(&str) -> Vec<String>, of: &str| {
+            let line = if before {
+                format!("{more}{at}")
+            } else {
+                format!("{at}{more}")
+            };
+            let bad = workflow.replacen(at, &line, 1);
+            assert_ne!(bad, workflow, "{at:?} isn't there");
+            let error = format!("{of}`mistakes` has `{}`", more.trim());
+            assert_eq!(other(&bad), [error], "nobody notices")
+        };
+        is_wrong(good, &|bad| parts_missing(bad, ""), "");
+        is_wrong(&some, &|bad| parts_missing(bad, &night), "");
+        is_wrong(&night, &|bad| parts_missing(&some, bad), "night.yml: ")
+    }
+    // A pull request without code needs none, and `limits` asks how each job ended. The night has nobody who asks.
+    for more in ["if: false", "needs: others"] {
+        let bad = night.replacen(needs, &format!("    {more}\n{needs}"), 1);
+        let error = format!("night.yml: `mistakes` has `{more}`");
+        assert_eq!(parts_missing(&some, &bad), [error], "nobody notices")
+    }
+}

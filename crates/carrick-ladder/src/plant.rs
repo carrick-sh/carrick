@@ -1336,25 +1336,77 @@ const IN_REACH: &str = "- run: scripts/mistakes.sh ${{ matrix.part }} --since HE
 pub fn parts_missing(checks: &str, night: &str) -> Vec<String> {
     let leaves_some_out = checks.lines().any(|line| line.trim() == IN_REACH);
     if !leaves_some_out {
-        return parts_of_a_job(checks, ALL_OF_THEM, &[]);
+        return parts_of_a_job(checks, ALL_OF_THEM, &[], &OF_THE_JOB);
     }
-    let mut errors = parts_of_a_job(checks, IN_REACH, &["fetch-depth: 2"]);
+    let mut errors = parts_of_a_job(checks, IN_REACH, &["fetch-depth: 2"], &OF_THE_JOB);
     if !wrong!(NobodyTriesThemAll) {
-        let night = parts_of_a_job(night, ALL_OF_THEM, &[]).into_iter();
+        let night = parts_of_a_job(night, ALL_OF_THEM, &[], &OF_THE_NIGHTS).into_iter();
         errors.extend(night.map(|error| format!("night.yml: {error}")))
     }
     errors
 }
-/// It has to start every part, however many there are.
-fn parts_of_a_job(steps: &str, runs: &str, needs: &[&str]) -> Vec<String> {
+/// What the job may say of itself. None of it lets the job be green without its work. `tests/tiers.rs` knows each `if` of `checks.yml`.
+const OF_THE_JOB: [&str; 7] = [
+    "if:",
+    "needs:",
+    "runs-on:",
+    "timeout-minutes:",
+    "strategy:",
+    "env:",
+    "steps:",
+];
+/// The night's has no `if`, and needs no other job: if that one were red, this one would never start.
+const OF_THE_NIGHTS: [&str; 5] = [
+    "runs-on:",
+    "timeout-minutes:",
+    "strategy:",
+    "env:",
+    "steps:",
+];
+/// The lines with which a job could leave its work out, or be green all the same. The job itself has only what it `may`, its matrix has
+/// only the parts, and the step that `runs` the mistakes has nothing more but variables of its own. So nobody has to know all the ways to
+/// skip something, nor how else one could write them.
+fn excuses<'a>(job: &[&'a str], runs: &str, may: &[&str]) -> Vec<&'a str> {
+    let depth = |line: &str| line.len() - line.trim_start().len();
+    let code = || {
+        let all = job.iter().copied();
+        all.filter(|line| !line.trim().is_empty() && !line.trim().starts_with('#'))
+    };
+    let of_the_job = code().filter(|line| {
+        let is_known = may.iter().any(|key| line.trim().starts_with(key));
+        depth(line) == 4 && !is_known
+    });
+    let matrix = code().skip_while(|line| line.trim() != "matrix:");
+    let of_the_matrix = matrix
+        .skip(1)
+        .take_while(|line| depth(line) > 6)
+        .filter(|line| !line.trim().starts_with("part:"));
+    let mut is_env = false;
+    let step = code().skip_while(|line| line.trim() != runs);
+    let of_the_step = step
+        .skip(1)
+        .take_while(|line| depth(line) > 6)
+        .filter(|line| {
+            if depth(line) <= 8 {
+                is_env = line.trim() == "env:"
+            }
+            !is_env
+        });
+    let all = of_the_job.chain(of_the_matrix).chain(of_the_step);
+    all.filter(|_| !wrong!(WhoTriesThemMayBeExcused))
+        .map(str::trim)
+        .collect()
+}
+/// It has to start every part, however many there are, and to be red if one of them is.
+fn parts_of_a_job(steps: &str, runs: &str, needs: &[&str], may: &[&str]) -> Vec<String> {
     let Some((_, job)) = steps.split_once("\n  mistakes:\n") else {
         return vec!["there is no job `mistakes`".to_owned()];
     };
-    let its: Vec<_> = job
-        .lines()
+    let lines = job.lines();
+    let whole: Vec<_> = lines
         .take_while(|line| line.is_empty() || line.starts_with("   "))
-        .map(str::trim)
         .collect();
+    let its: Vec<_> = whole.iter().map(|line| line.trim()).collect();
     let lacks = needs
         .iter()
         .copied()
@@ -1363,6 +1415,8 @@ fn parts_of_a_job(steps: &str, runs: &str, needs: &[&str]) -> Vec<String> {
     let mut errors: Vec<_> = lacks
         .map(|line| format!("`mistakes` lacks `{line}`"))
         .collect();
+    let excuses = excuses(&whole, runs, may).into_iter();
+    errors.extend(excuses.map(|line| format!("`mistakes` has `{line}`")));
     let Some(of) = parts_of(&its) else {
         errors.push("`mistakes` doesn't have all parts".to_owned());
         return errors;
