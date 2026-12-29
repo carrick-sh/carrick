@@ -14,7 +14,8 @@ use crate::{
 use carrick_arch::Arch;
 use carrick_kernel::{Cx, Process, Thread};
 use carrick_linux_abi::{
-    Cpu, Does, Errno, MaskChange, SigAction, SigStack, Signal, SignalSet, Status, Tid, Whom, Word,
+    Cpu, Does, Errno, MaskChange, Pid, SigAction, SigStack, Signal, SignalSet, Status, Tid, Whom,
+    Word,
 };
 use carrick_mem::Sys;
 use carrick_sync::{
@@ -29,7 +30,7 @@ mod state;
 mod way_back;
 pub(crate) use deliver::{on_the_way_out, rt_sigreturn};
 pub(crate) use state::{
-    Budget, ForThread, FromAChild, ItsPlace, Nth, Numbered, OfProcess, Rest, SOMEBODY_RUNS, Sent,
+    Budget, ForThread, FromAChild, ItsPlace, Message, Nth, Numbered, OfProcess, Rest, Sender, Sent,
     SentToMany, ThreadPlace, To, Unwritten, Whose, goes_on_at_once, others_go_first,
     until_a_signal,
 };
@@ -305,6 +306,8 @@ pub(crate) struct Writer<'a, S: Sys> {
     signals: &'a OfProcess<S>,
     process: &'a Process<S>,
     nth: Nth,
+    /// The writer's process.
+    pid: Pid,
 }
 impl<'a, S: Sys> Writer<'a, S> {
     pub(crate) fn new(cx: &Cx<'a, S>, me: &'a LinuxThread<S>) -> Self {
@@ -312,13 +315,20 @@ impl<'a, S: Sys> Writer<'a, S> {
             signals: &me.process.family.member.signals,
             process: cx.process(),
             nth: me.family.called.nth(),
+            pid: me.process.family.member.pid(),
         }
     }
     /// The thread gets SIGPIPE, and if it lives on, its call answers EPIPE: pipe(7). It gets the signal too if the answer is how
     /// much went in before.
     pub(crate) fn finds_nobody<H: Level>(&self, at: &mut At<'_, H>) -> Errno {
         if !wrong!(NobodyHearsOfABrokenPipe) {
-            let sent = (self.signals).gets(at, self.process, Signal::SIGPIPE, To::Thread(self.nth));
+            // It has sent this itself, as far as anybody hears *(record: `who_sent`)*.
+            let message = Message {
+                signal: Signal::SIGPIPE,
+                to: To::Thread(self.nth),
+                from: Sender::Process(self.pid),
+            };
+            let sent = (self.signals).gets(at, self.process, message);
             must(sent.ok(), "SIGPIPE stops nobody")
         }
         Errno::EPIPE
@@ -510,17 +520,16 @@ fn send_to_thread<S: Sys>(
     }
     let mut sent = Ok(());
     let mut rest = None;
+    let by = member.pid();
     let found = member.reaches(at, process, thread, |at, who, found| {
         let to = who.nth.map(To::Thread);
         if let (Ok(Some(signal)), Some(to), Found::Lives { member, process }) = (signal, to, found)
         {
-            let its = must(process, SOMEBODY_RUNS);
             let budget = &mut Budget::of_one_hold();
-            let what = (signal, to);
-            match (member.signals).is_told(at, Some(its), what, budget) {
-                Ok(walk) => {
-                    rest = Rest::of(process, walk).map(|rest| (member.clone(), rest));
-                }
+            let from = Sender::ToOneThread(by);
+            let message = Message { signal, to, from };
+            match (member.signals).tells(at, process, message, budget) {
+                Ok(more) => rest = more.map(|more| (member.clone(), more)),
                 Err(why) => sent = Err(why),
             }
         }

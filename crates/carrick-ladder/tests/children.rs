@@ -2436,8 +2436,8 @@ fn a_threads_life_costs_exactly_this() {
     const CALLS: i64 = 3;
     /// The last line, and the end.
     const ONCE: i64 = 2;
-    /// The thread, its role, and what its process and its family know of it.
-    const PIECES: i64 = 6;
+    /// The thread, its role, what its process and its family know of it, and the list of who has sent the signals that wait for it alone.
+    const PIECES: i64 = 7;
     // It begins, and whoever waits for it is woken. None of them waits for the kernel: each lock that one could sleep for is only read
     // here.
     const TURNS: Turns = Turns {
