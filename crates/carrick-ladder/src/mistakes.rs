@@ -50,6 +50,15 @@ carrick_wire::mistakes! {
     ABadRoundIsTimed => ["carrick-ladder a_timed_line_that_fails_ends_the_shell" says "a line that fails"];
     /// The runner doesn't say which case has to notice a mistake. So whichever comes first does, and the words are another one's.
     AnyCaseMayNotice => ["carrick-ladder named::tests::a_list_names_the_case" says "any case may notice it"];
+    /// The longer time that `starts` needs on our own arm64 CPU goes to every case. So one that hangs is noticed later.
+    AnyCaseHasLonger => ["carrick-ladder early::tests::only_starts_has_longer_and_only_on_our_arm_cpu"
+        says "who has longer there"];
+    /// `starts` has the longer time on every CPU.
+    StartsHasLongerAnywhere => ["carrick-ladder early::tests::only_starts_has_longer_and_only_on_our_arm_cpu"
+        says "who has longer elsewhere"];
+    /// `starts` has as long as the others on our own arm64 CPU, and a slow machine of GitHub's needs more.
+    StartsHasNoLonger => ["carrick-ladder early::tests::only_starts_has_longer_and_only_on_our_arm_cpu"
+        says "who has longer there"];
     /// A program of a slice prints what it does on Linux, and makes a call that nobody has written. Nobody hears of that.
     AnUnknownCallIsFine => ["carrick-ladder early::tests::whatever_runs_makes_no_unknown_call"
         says "one that runs, with an unknown call"];
@@ -784,6 +793,9 @@ carrick_wire::mistakes! {
     /// Somebody ends a run before its program is in the cgroup, and the program doesn't look once it's there.
     NobodyLooksAfterTheMove => ["carrick-ladder without_a_container_a_run_that_was_ended_never_begins"
         says "the program ran" only_on "github"] only_on "x86_64";
+    /// `on-linux kill` skips checking whether the process is in the run's cgroup, so a process outside it is killed.
+    KillOutsideCgroup => ["carrick-ladder without_a_container_kill_one_refuses_outside_or_gone"
+        says "a live process outside the run's cgroup is refused" only_on "github"] only_on "x86_64";
     /// The runner tries a mistake that shows only on GitHub's machines anywhere, and there nobody can notice it.
     AnywhereIsGithub => ["carrick-ladder a_mistake_for_githubs_machines_is_left_out_elsewhere"
         says "who tried it?"];

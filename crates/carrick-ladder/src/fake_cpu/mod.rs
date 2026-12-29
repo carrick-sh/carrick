@@ -46,7 +46,7 @@ use std::{
     sync::{
         Condvar, Mutex, MutexGuard, OnceLock, RwLock,
         atomic::{
-            AtomicBool, AtomicPtr, AtomicU64, AtomicUsize,
+            AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize,
             Ordering::{Acquire, Relaxed, Release, SeqCst},
         },
     },
@@ -138,6 +138,8 @@ struct One {
     rang: AtomicUsize,
     /// Odd while it sleeps. The CPU only adds to it, so it tells the CPU nothing.
     naps: AtomicUsize,
+    /// Its counter is so far behind the machine's: [`Host::falls_behind`].
+    behind: AtomicU64,
     /// Only the CPU and its own clock use this lock, so it tells no CPU anything about another.
     alarm: Mutex<Option<Ticks>>,
     /// There is a new alarm.
@@ -166,6 +168,10 @@ impl One {
             naps: self.naps.load(Relaxed),
             stops: self.stops.load(Relaxed),
         }
+    }
+    /// What its own counter says when the machine's is there.
+    fn says(&self, now: Ticks) -> Ticks {
+        Ticks(now.0 - self.behind.load(Relaxed))
     }
     fn alarm(&self) -> MutexGuard<'_, Option<Ticks>> {
         self.alarm.lock().expect("a panic ends the process")
@@ -267,6 +273,7 @@ impl Machine {
                     #[cfg(carrick_planted)]
                     rang: AtomicUsize::new(0),
                     naps: AtomicUsize::new(0),
+                    behind: AtomicU64::new(0),
                     alarm: Mutex::new(None),
                     clock: Condvar::new(),
                 })
@@ -919,6 +926,11 @@ impl FakeCpu {
     pub fn sleeps(cpu: CpuId) -> bool {
         machine().cpu(cpu).naps.load(Relaxed) % 2 == 1
     }
+    /// The same, and it stays there until somebody wakes it or its alarm rings. A CPU to which something has come already is in `idle` for a
+    /// moment only. It takes that away after it has left, so this looks there first.
+    pub fn sleeps_on(cpu: CpuId) -> bool {
+        machine().cpu(cpu).head.pending.load(SeqCst) == 0 && Self::sleeps(cpu)
+    }
     /// This host thread is CPU `cpu` while `f` runs. That one has to be asleep. It's as if it had gone on, though nothing has woken it, for
     /// a test of what stops a CPU that does.
     pub fn as_if_on<R>(cpu: CpuId, f: impl FnOnce() -> R) -> R {
@@ -942,9 +954,11 @@ impl FakeCpu {
         back.expect("a panic ends the process")
     }
 }
-/// The frames of the stack at each place, until a flush after its end is over.
-/// How often a CPU has taken the kernel's lock.
+/// How often a CPU has taken a spinlock: the kernel's, or an object's own.
 static LOCKS: AtomicU64 = AtomicU64::new(0);
+/// How often that was the kernel's.
+static KERNELS_LOCKS: AtomicU64 = AtomicU64::new(0);
+/// The frames of the stack at each place, until a flush after its end is over.
 static STACK_AT: [StackAt; FakeCpu::STACKS] = [const { Mutex::new(None) }; FakeCpu::STACKS];
 type StackAt = Mutex<Option<[Frame; KernelStack::PAGES]>>;
 fn lock(at: &StackAt) -> MutexGuard<'_, Option<[Frame; KernelStack::PAGES]>> {
@@ -1096,6 +1110,18 @@ unsafe impl Arch for FakeCpu {
     fn publish_entries() {
         memory::publish_entries()
     }
+    /// Half by half if it doesn't begin at a multiple of 8. A fake program can't read there anyhow.
+    fn store_halves(to: &[AtomicU32; 2], value: u64) {
+        machine().stop_if_held(Host::SHOWS_THE_TIME + u64::from(here().0), 1);
+        let whole = to.as_ptr().cast::<AtomicU64>();
+        if whole.is_aligned() {
+            // SAFETY: the same 8 bytes, all of atomics, and they begin where one of these may.
+            return unsafe { &*whole }.store(value, Relaxed);
+        }
+        let [low, high] = to;
+        low.store(value as u32, Relaxed);
+        high.store((value >> 32) as u32, Relaxed)
+    }
     fn publish_code(frame: Frame) {
         memory::publish_code(frame)
     }
@@ -1129,7 +1155,7 @@ unsafe impl Arch for FakeCpu {
         let now = machine().now();
         #[cfg(carrick_planted)]
         machine().seen.fetch_max(now.0, Relaxed);
-        now
+        machine().cpu(here()).says(now)
     }
     /// One that is set after the last one was due, and before the CPU has looked at `pending`, is always lost here.
     /// On arm64 that depends on when the interrupt comes, because it turns the timer off. If the clock stands still, it
@@ -1177,8 +1203,11 @@ unsafe impl Arch for FakeCpu {
     fn halt(code: HaltCode) -> ! {
         threads::halt(code)
     }
-    fn has_the_lock() {
+    fn has_the_lock(of: LockOf) {
         LOCKS.fetch_add(1, Relaxed);
+        if of == LockOf::TheKernel {
+            KERNELS_LOCKS.fetch_add(1, Relaxed);
+        }
     }
     fn in_fork() {
         machine().stop_if_held(Host::IN_FORK, 1)
@@ -1194,6 +1223,9 @@ unsafe impl Arch for FakeCpu {
     }
     fn after_the_last_count() {
         machine().stop_if_held(Host::AFTER_THE_LAST_COUNT, 1)
+    }
+    fn before_a_limit_changes() {
+        machine().stop_if_held(Host::LIMITS + u64::from(here().0), 1)
     }
     fn told_in_one_hold(count: usize) {
         machine().power().told_in_holds.push(count)

@@ -33,6 +33,7 @@ mod lock;
 pub mod mistakes;
 mod node;
 mod on_cpu;
+mod owed;
 mod platform;
 mod word;
 
@@ -42,6 +43,7 @@ pub use level::*;
 pub use lock::*;
 pub use node::*;
 pub use on_cpu::*;
+pub use owed::*;
 pub use platform::*;
 pub use word::*;
 

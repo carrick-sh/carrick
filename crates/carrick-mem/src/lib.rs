@@ -26,7 +26,7 @@ mod transfer;
 pub use collections::*;
 pub use frames::*;
 pub use image::*;
-pub use object::{KernelPage, Mapped, MemObject, ObjectName, ObjectPlace, Source, Whose};
+pub use object::{KernelPage, LivePage, Mapped, MemObject, ObjectName, ObjectPlace, Source, Whose};
 pub use ref_::*;
 pub use space::*;
 pub use stacks::*;
@@ -128,6 +128,8 @@ pub trait Sys: Platform {
     fn after_clear_tid() {}
     /// See `Arch::after_the_last_count`.
     fn after_the_last_count() {}
+    /// See `Arch::before_a_limit_changes`.
+    fn before_a_limit_changes() {}
     /// Called by `Members::tells_more` with the number of threads told in one hold of `MembersL`,
     /// so tests on a fake CPU can assert portion sizes.
     ///

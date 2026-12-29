@@ -1,10 +1,16 @@
 //! What a personality supplies. Each thread and each process carries its own object, so two kinds
 //! run side by side, and there is no "which kind" to ask.
-use crate::{AllIdle, Cx, Exiting, Finding, LastOut, StallReport, Stream, random::Random};
+use crate::{
+    AllIdle, ClockFace, ClockMemory, ClockPage, Cx, Exiting, Finding, LastOut, StallReport, Stream,
+    random::Random,
+};
 use carrick_arch::{Access, Trap, UserFault, UserVa};
 use carrick_mem::{Bytes, ImageBytes, Ref, Sys, TakeError};
 use carrick_sync::{Alerts, At, Top};
-use carrick_wire::{Cursor, End, MAX_PERSONALITIES, PersonalityName, StartError, must, wrong};
+use carrick_wire::{
+    Atomics, Cursor, End, MAX_PERSONALITIES, PersonalityName, StartError, must, wrong,
+};
+use core::num::NonZeroU64;
 
 pub trait ThreadRole<S: Sys>: Send + Sync {
     /// The first thread of a launch is there, and will load its program next. That may take long, because [`load`](Self::load)
@@ -69,6 +75,11 @@ pub trait ProcessRole<S: Sys>: Send + Sync {
     /// Checks the process's own laws while every CPU is idle, and shows what waits and is its alone.
     fn audit(&self, idle: &mut AllIdle<'_, S>) -> Result<(), Finding>;
     fn describe(&self, out: &mut StallReport);
+    /// The page in which its program reads the time, from [`Kinds::clock_page`]. The core asks once, when the process is made, so a copy of
+    /// the process is asked too.
+    fn clock_page(&self) -> Option<&'static ClockPage<S>> {
+        None
+    }
 }
 
 pub trait Personality<S: Sys>: Send + Sync {
@@ -89,13 +100,25 @@ pub trait Personality<S: Sys>: Send + Sync {
 pub struct Kinds<S: Sys> {
     kinds: [Option<&'static dyn Personality<S>>; MAX_PERSONALITIES],
     random: &'static Random<S>,
+    /// Bare: so many ticks has a second.
+    hz: NonZeroU64,
 }
 impl<S: Sys> Kinds<S> {
-    pub(crate) fn new(random: &'static Random<S>) -> Self {
+    /// Bare: so many ticks has a second.
+    pub(crate) fn new(random: &'static Random<S>, hz: NonZeroU64) -> Self {
         Kinds {
             kinds: [None; MAX_PERSONALITIES],
             random,
+            hz,
         }
+    }
+    /// A page in which programs read the time, for a personality whose programs do. Its processes say so:
+    /// [`ProcessRole::clock_page`]. Without one, nobody ever pays for it.
+    pub fn clock_page<F: ClockFace + Atomics + 'static>(
+        &self,
+        at: &mut At<'_, Top>,
+    ) -> Result<ClockMemory<S, F>, TakeError> {
+        ClockMemory::new(at, self.hz)
     }
     /// For a personality that needs a secret of its own from the start. As [`Kernel::random`](crate::Kernel::random), which isn't there yet.
     ///

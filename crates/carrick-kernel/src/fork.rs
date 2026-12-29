@@ -169,16 +169,11 @@ impl<'a, S: Sys> Cx<'a, S> {
             loaded,
             has,
         );
-        let program = Program {
-            process: Ref::new(&mut self.at, kernel.processes, process)?,
-            role: child.thread,
-        };
-        let places = Places::new(&mut self.at)?;
         if wrong!(FirstChildLeavesAPiece) && id.0 == self.thread().id().0 + 1 {
             let _for_ever = ManuallyDrop::new(Copied::new(&mut self.at, kernel)?);
         }
         let begin = Begin::Copy(regs, copied);
-        let child = kernel.new_thread(&mut self.at, id, Some(program), begin)?;
+        let (child, places) = kernel.begins_with(&mut self.at, process, child.thread, begin)?;
         // Copy the maker's affinity mask BEFORE the child can be found or started (review point 2).
         (kernel.sched.inherits)(child.seat(), self.thread().seat(), &mut self.at.lend());
         Ok(ForkReady {

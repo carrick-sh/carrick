@@ -1166,6 +1166,7 @@ One list has every level, and each step below goes down it: `FamilyL` 30, `Signa
 | `FamilyL` | `MembersL` | a kill of one, by number | `Process::end` |
 | `FamilyL` | `SignalsL` | a signal, to one or to a group | note it, then `post`, which takes no lock |
 | `SignalsL` | `MembersL` | a signal that ends its target | `Process::end_as`, in the hold that has looked at the target's actions |
+| `SignalsL` | `ObjectL` | a signal that ends its target | does its limit let it leave a core file? |
 | `ContainerL` | `MembersL` | a container's end | `Process::end` for each. The caller holds nothing: see F3 |
 | `ContainerL` | `MembersL` | a fork, in `commit`, if its container is ending | `Process::end` for the parent, which hears why |
 | `MembersL` | `CpuL` | every kill | `hurry`: whoever was killed gets the next CPU |

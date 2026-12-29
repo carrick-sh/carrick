@@ -797,7 +797,7 @@ fn early_options() -> Vec<String> {
 fn runnable() -> impl Iterator<Item = &'static Spec> {
     programs::all().filter(|spec| match spec.kind {
         ProgramKind::Linux | ProgramKind::Std(_) => true,
-        ProgramKind::Toy | ProgramKind::Front => false,
+        ProgramKind::Toy | ProgramKind::ToyWithAClock | ProgramKind::Front => false,
     })
 }
 
@@ -876,7 +876,7 @@ pub struct Linux {
 }
 /// Whether a case may run without a container: [`directly`].
 enum Directly {
-    /// None. This image is there to find out what Docker does, or somebody ends single processes with `docker exec`.
+    /// None. This image is there to find out what Docker does.
     Nobody,
     /// Those that need none, where that is possible. The files are unpacked for the first of them.
     WhoeverNeedsNone(OnceLock<Result<Unpacked, String>>),
@@ -954,6 +954,7 @@ impl Linux {
             put(root, KILLS_ONE.name, &KILLS_ONE, arch)?;
             plain_files(root)
         })
+        .map(Linux::each_as_it_needs)
     }
     /// These programs and nobody else's, a few files, and then what `more` writes.
     fn small<'a>(
@@ -1449,8 +1450,12 @@ impl Linux {
         let name = container(case);
         let directly = self.goes_directly(Way::AsItNeeds, case)?;
         let end = |whom| {
-            if directly && whom == Whom::All {
-                return self.with_its_files(case).unpacked()?.end(&name);
+            if directly {
+                let unpacked = self.with_its_files(case).unpacked()?;
+                return match whom {
+                    Whom::All => unpacked.end(&name),
+                    Whom::One(whom) => unpacked.kill_one(&name, whom),
+                };
             }
             let mut command = Command::new("docker");
             match whom {

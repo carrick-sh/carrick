@@ -278,7 +278,7 @@ impl<const SHIPS: bool> Observer<Tokens<false>> for Taker<SHIPS> {
 /// A timer that is set again whenever it fires. Others set it and cancel it meanwhile.
 struct Alarm<const SHIPS: bool> {
     world: &'static World<SHIPS>,
-    node: Node<Clock, TimerL, Os<SHIPS>>,
+    node: Node<Clock<Os<SHIPS>>, TimerL, Os<SHIPS>>,
     /// The clock that it is on, and when it should fire.
     set: Locked<Own<Setting<SHIPS>>, MembersL, Os<SHIPS>>,
 }
@@ -306,7 +306,7 @@ impl<const SHIPS: bool> Alarm<SHIPS> {
             .with(at, |Own(set), at| Self::change(this, set, at, to))
     }
 }
-impl<const SHIPS: bool> Observer<Clock> for Alarm<SHIPS> {
+impl<const SHIPS: bool> Observer<Clock<Os<SHIPS>>> for Alarm<SHIPS> {
     type Ref = Shared<Self>;
     fn granted(this: &Shared<Self>, at: &mut At<'_, Drain>, _: ()) {
         no_lock_is_held("O5: `granted` runs");

@@ -184,8 +184,8 @@ pub enum How { Exited, Faulted, Killed, OutOfMemory }
 
 // record.rs: one of each per CPU, at the boot record's `trace` and `crash`
 #[repr(C)] pub struct Entry { time: AtomicU64, event: AtomicU32, thread: AtomicU32, a: AtomicU64, b: AtomicU64 }
-#[repr(C, align(128))] pub struct TraceRing { next: AtomicU64, counts: [AtomicU64; Count::ALL], _room: [AtomicU64; 31 - Count::ALL], entries: [Entry; 2048] }
-pub enum Count { Call, UnknownCall, HandlerMissed, Fault, Switch, Wake, Request, Doorbell, Reply, Flush, PageCopied, FrameOut, FrameBack, PieceOut, PieceBack, StackOut, StackBack, Copy, FrameUnused, ListCopied, WantedSoon, RightBack, LostTooMuch, StaleRefusal, SpaceStays }
+#[repr(C, align(128))] pub struct TraceRing { next: AtomicU64, counts: [AtomicU64; Count::ALL], _room: [AtomicU64; 47 - Count::ALL], entries: [Entry; 2048] }
+pub enum Count { Call, UnknownCall, HandlerMissed, Fault, Switch, Wake, Request, Doorbell, Reply, Flush, PageCopied, FrameOut, FrameBack, PieceOut, PieceBack, StackOut, StackBack, Copy, FrameUnused, ListCopied, WantedSoon, RightBack, LostTooMuch, StaleRefusal, SpaceStays, ClockPageWritten }
 #[repr(C, align(512))] pub struct CrashRecord {
     text_len: AtomicU32, _pad: AtomicU32, thread: AtomicU64,
     site: [AtomicU64; 5],  // pc, sp, frame, cause, address; all zero for a panic
@@ -330,6 +330,7 @@ Interrupts stay on in the kernel, and a handler only sets a bit in `pending`. **
 | `Arch::may_write_now` | A CPU that refuses a write to this page after it has returned finds the new entry the next time, or the one after that if it had just looked ahead. Whoever reads finds the right page all the while |
 | `Flush::wait` | When it returns, no CPU reaches an old page, and everything that was written through an old entry is visible to the caller. Fork copies pages right after it |
 | `Arch::publish_code` | When it returns, every CPU that runs this frame runs the bytes that were there at the call, if the frame becomes executable only afterwards |
+| `Arch::store_halves` | One instruction stores both halves. All CPUs see one step if the first half lies at a multiple of 8. Elsewhere a reader has to be ready for one new half beside an old one |
 | `Arch::map_stack` | When it returns, every CPU can use the stack |
 | `Arch::doorbell`, and `Bell::ring` | `ring` sees everything that this CPU did before |
 | `Arch::halt`, and `Stop::Halted` | The same, for this CPU only. Another CPU may still be writing. So a reader of crash records loads `text_len` first, with acquire, and takes a record only if it isn't 0. The counts are exact once every CPU's thread has ended |
@@ -393,7 +394,7 @@ What could wake a thread, or put it to sleep, behind a gate's back is an `unsafe
 - *A thread tries briefly for a busy sleeping lock before it joins the queue.* Without that, contended locks were 3 to 93 times slower than `std`. It tries only while nothing else is ready on its CPU, and takes the lock only if nobody is queued, so first come, first served still holds.
 - *Parking must release, and claiming and posting must acquire.* A thread's saved registers reach the next CPU through its word, not through the run queue's lock.
 
-**One kernel lock, and one for each object.** Each object has a spinlock of its own (`ObjectL`), and so has each node that waits (`NodeL`). All other spinlocks are one lock underneath. Only `carrick-sync` and the kernel's scheduler know. The kernel's lock comes first, then an object's, then a node's. So whoever has a later one never waits for an earlier one, and nobody can wait in a circle. Two objects at once, as in a futex's requeue, go by address. More of the one lock may be split, so nothing new may rest on there being only one. [SLICE4.md](SLICE4.md), 3.5, has the two places that do. **Whoever has waited longest goes first. If they don't take an open lock within 50 looks, it's anybody's, once,** because the host may have stopped them. `core.md` 5.2 says what follows from that, and what doesn't. No page loses its last count while an object is locked: a checked build stops then. The CPU says only after that count that a page is on its way, so nothing may make that moment long.
+**One kernel lock, and one for each object.** Each object has a spinlock of its own (`ObjectL`), and so has each node that waits (`NodeL`). All other spinlocks are one lock underneath. Only `carrick-sync` and the kernel's scheduler know. The kernel's lock comes first, then an object's, then a node's. So whoever has a later one never waits for an earlier one, and nobody can wait in a circle. Two objects at once, as in a futex's requeue, go by address. More of the one lock may be split, so nothing new may rest on there being only one. [SLICE4.md](SLICE4.md), 3.5, has the two places that do. **Whoever has waited longest goes first. If they don't take an open lock within 50 looks, it's anybody's, once,** because the host may have stopped them. `core.md` 5.2 says what follows from that, and what doesn't. Each of the one lock's three words has a cache line for itself (`Apart`), or those who wait would disturb each other and whoever opens it. An object's lock has its words together, because there are many *(#5401)*. No page loses its last count while an object is locked: a checked build stops then. The CPU says only after that count that a page is on its way, so nothing may make that moment long.
 
 `At<H>` means "the latest lock I hold is H", and it can be lent as a later level, never an earlier one. Nor can it be lent from "no spinlock" to a spinlock's level: that level may say that the kernel's lock is held already. And a token of an object's lock can't be lent as one of the kernel's, or lead to it, for the same reason (`is_apart`).
 
@@ -971,7 +972,7 @@ Pull requests install from a recorded copy of the package mirror, so that somebo
 | **Push** | The lane's ladder programs, on real Linux and then on carrick | Linux: KVM. Mac: HVF | 3 min |
 | **Pull request** | The quick set: every test but the slowest, the exact counts among them, and the planted mistakes that the change is about | hosted Linux, with KVM on x86-64, and on arm64 | 10 min |
 | **Before a batch** | The full set, if the change touches more than `scripts/quick.list` has: Miri, the soft arm64 CPU, the kernel that ships, and each mistake that the change can reach | the same | an hour |
-| **Landing** | All lanes together, with every planted mistake. One batch at a time | KVM, and the Macs | green |
+| **Landing** | All lanes together, with every planted mistake. One batch at a time. `AGENTS.md` names the one case without a batch | KVM, and the Macs | green |
 | **Night** | The stress, 30 minutes on each kind of CPU, with new seeds. The ladder on the soft CPUs. The timings, which are only reported | the same | no unexplained failure |
 
 **Not there yet.** A pull request doesn't go by lanes. In the full set it plants the mistakes that its changed files can reach, and all of them whenever that isn't clear (`SLICES.md` 1.0e, #5011). The job `miri` alone takes about 20, and L1 splits it.

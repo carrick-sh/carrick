@@ -2,7 +2,7 @@
 //! its result in the same lock hold.
 use crate::{
     AlarmIs, Alerts, At, Current, Drain, Ended, Killed, Level, Locked, MayAllocate, MaySleep,
-    MayWaitForever, Node, Observer, Platform, Spin, Ticks, TimerL, Top, Waits, Word, check,
+    MayWaitForever, Node, Observer, Owed, Platform, Spin, Ticks, TimerL, Top, Waits, Word, check,
     list::{Place, Queue, Who},
     must, stop,
     word::{Source, say},
@@ -161,8 +161,8 @@ impl<T: State, L: Spin, P: Platform> Drop for Waiting<T, L, P> {
 }
 
 /// `Some` if `T` is [`Clock`], whose `Want` is [`Ticks`].
-fn as_ticks<T: State>(want: &T::Want) -> Option<Ticks> {
-    (TypeId::of::<T>() == TypeId::of::<Clock>()).then(|| {
+fn as_ticks<T: State, P: Platform>(want: &T::Want) -> Option<Ticks> {
+    (TypeId::of::<T>() == TypeId::of::<Clock<P>>()).then(|| {
         // SAFETY: `T` is `Clock`, so `T::Want` is `Ticks`.
         unsafe { *ptr::from_ref(want).cast::<Ticks>() }
     })
@@ -292,7 +292,7 @@ impl<T: State, L: Spin, P: Platform> Waiting<T, L, P> {
     /// # Safety
     /// As for `queue_up`. `place` has its waiter and its home already.
     unsafe fn link(&mut self, home: &Gate<T, L, P>, place: &Place<T, L, P>, want: T::Want) {
-        if let Some(deadline) = as_ticks::<T>(&want)
+        if let Some(deadline) = as_ticks::<T, P>(&want)
             && !wrong!(TickLooksAtOne)
         {
             // Check the front first so an earlier deadline is O(1); otherwise scan from the back
@@ -300,7 +300,7 @@ impl<T: State, L: Spin, P: Platform> Waiting<T, L, P> {
             let before_first = self.queue.first().is_some_and(|f| {
                 // SAFETY: we hold the lock, and `f` is in our queue.
                 let (_, its) = unsafe { f.waiter() };
-                as_ticks::<T>(&its).is_some_and(|d| deadline < d)
+                as_ticks::<T, P>(&its).is_some_and(|d| deadline < d)
             });
             let prev = if before_first {
                 None
@@ -311,7 +311,7 @@ impl<T: State, L: Spin, P: Platform> Waiting<T, L, P> {
                 while let Some(p) = prev {
                     // SAFETY: we hold the lock, and `p` is in our queue.
                     let (_, its) = unsafe { p.waiter() };
-                    if as_ticks::<T>(&its).is_some_and(|d| {
+                    if as_ticks::<T, P>(&its).is_some_and(|d| {
                         d < deadline || d == deadline && !wrong!(EqualTimerGoesFirst)
                     }) {
                         break;
@@ -436,7 +436,7 @@ impl<T: State, L: Spin, P: Platform> Waiting<T, L, P> {
                     let sorted = if T::SORTED {
                         !wrong!(SortedScansAll)
                     } else {
-                        as_ticks::<T>(&want).is_some() && !wrong!(TickLooksAtOne)
+                        as_ticks::<T, P>(&want).is_some() && !wrong!(TickLooksAtOne)
                     };
                     if fifo || sorted {
                         break;
@@ -540,7 +540,7 @@ impl<T: State, L: Spin, P: Platform> Waiting<T, L, P> {
             let first = self.queue.first().is_some_and(|f| ptr::eq(f, place));
             let overlooked = self.state.ready_for_audit(shared, &want) && (!T::FIFO || first);
             check(!overlooked, "I2: somebody waits for what is there");
-            let due = as_ticks::<T>(&want);
+            let due = as_ticks::<T, P>(&want);
             check(before <= due, "I2: a clock's queue is out of order");
             before = due;
             if T::SORTED {
@@ -1507,15 +1507,31 @@ impl<T: State, L: Spin, P: Platform> Waiting<T, L, P> {
 }
 
 /// Each CPU's clock is a gate too: a timer claims its thread under the clock's lock.
-pub struct Clock {
+pub struct Clock<P: Platform> {
     now: Ticks,
+    /// Who hears of each moment that this clock calls over. `None` if nobody on this machine could.
+    owed: Option<&'static Owed<P>>,
+    /// For a mistake: a look at the counter goes on just now.
+    #[cfg(carrick_planted)]
+    ticks: bool,
 }
-impl Clock {
-    pub const fn new(now: Ticks) -> Clock {
-        Clock { now }
+impl<P: Platform> Clock<P> {
+    pub const fn new(now: Ticks) -> Self {
+        Clock {
+            now,
+            owed: None,
+            #[cfg(carrick_planted)]
+            ticks: false,
+        }
+    }
+    /// The same, and it says to `owed` which moments have come.
+    pub const fn owing(now: Ticks, owed: &'static Owed<P>) -> Self {
+        let mut clock = Clock::new(now);
+        clock.owed = Some(owed);
+        clock
     }
 }
-impl State for Clock {
+impl<P: Platform> State for Clock<P> {
     type Shared = ();
     type Want = Ticks;
     type Got = ();
@@ -1523,10 +1539,20 @@ impl State for Clock {
     fn ready(&self, _: &(), deadline: &Ticks) -> bool {
         self.now >= *deadline
     }
-    fn take(&mut self, _: &(), _: &Ticks) {}
+    /// For each thread and object whose time is over, also if it comes too late to wait for it at all. We hold the clock's lock, and a
+    /// thread needs that before it goes on.
+    fn take(&mut self, _: &(), deadline: &Ticks) {
+        #[cfg(carrick_planted)]
+        if wrong!(OwedAfterTheWake) || wrong!(OnlyATickOwes) && !self.ticks {
+            return;
+        }
+        if let Some(owed) = self.owed {
+            owed.has_come(*deadline)
+        }
+    }
 }
-pub type Timers<P> = Gate<Clock, TimerL, P>;
-impl<P: Platform> Waiting<Clock, TimerL, P> {
+pub type Timers<P> = Gate<Clock<P>, TimerL, P>;
+impl<P: Platform> Waiting<Clock<P>, TimerL, P> {
     /// The queue is sorted by deadline, so the head holds the earliest.
     fn earliest(&self) -> Option<Ticks> {
         let first = self.queue.first()?;
@@ -1568,15 +1594,33 @@ impl<P: Platform> Timers<P> {
             }
             return None;
         }
-        self.hold_raw(at, |w, at| {
+        #[cfg(carrick_planted)]
+        let mut owed = None;
+        let next = self.hold_raw(at, |w, at| {
+            #[cfg(carrick_planted)]
+            {
+                w.state.ticks = true;
+                owed = w.state.owed
+            }
             w.state.now = if wrong!(ClockGoesBack) {
                 now
             } else {
                 w.state.now.max(now)
             };
             w.settle(&self.shared, at);
+            #[cfg(carrick_planted)]
+            {
+                w.state.ticks = false;
+            }
             w.earliest()
-        })
+        });
+        #[cfg(carrick_planted)]
+        if wrong!(OwedAfterTheWake)
+            && let Some(owed) = owed
+        {
+            owed.has_come(now)
+        }
+        next
     }
 }
 

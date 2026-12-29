@@ -20,7 +20,8 @@ use crate::{
 use carrick_arch::{Arch, CpuId, Frame, Gpa, KernelStack, PAGE, Ticks};
 use carrick_mem::{Memory, Pool, Pooled, Ref, Sys, TakeError};
 use carrick_sync::{
-    At, ChangeL, CpuL, Current, Drain, Gate, Law, Level, Locked, MembersL, ObjectL, SpinLock, Top,
+    Apart, At, ChangeL, CpuL, Current, Drain, Gate, Law, Level, Locked, MembersL, ObjectL, Owed,
+    SpinLock, Top,
 };
 use carrick_wire::{
     BootRecord, CrashRecord, KERNEL_NEEDS, MAX_CPUS, Out, Seed, SlotTable, WallClock, check, index,
@@ -149,6 +150,7 @@ pub struct Kernel<S: Sys> {
     last: Locked<LastId, ObjectL, S>,
     random: &'static Random<S>,
     pub(crate) times: Times,
+    pub(crate) owed: &'static Owed<S>,
     pub(crate) wall_waiters: Gate<crate::time::WallWaiters, ObjectL, S>,
     pub(crate) sched: &'static Scheduler<S>,
 }
@@ -260,7 +262,7 @@ impl<S: Sys> Kernel<S> {
         random: &'static Random<S>,
         times: Times,
     ) -> Result<Self, TakeError> {
-        let mut all = Kinds::new(random);
+        let mut all = Kinds::new(random, times.hz);
         kinds(&mut all, at)?;
         Ok(Kernel {
             kinds: all,
@@ -271,6 +273,7 @@ impl<S: Sys> Kernel<S> {
             channels: pool::<S, _>(at)?,
             copies: S::memory().keep(at, Pool::new::<S>())?,
             requests: ThisCpu::here(at).0.ground.requests,
+            owed: ThisCpu::here(at).0.ground.owed,
             last: Locked::new(LastId {
                 id: ThreadId(0),
                 closed: false,
@@ -369,10 +372,11 @@ struct Home<A: Arch> {
     /// 0 in fresh RAM, and 1 once all the rest is there but the other CPUs' desks.
     ready: AtomicU32,
     memory: Memory<Real<A>>,
-    lock: SpinLock<Real<A>>,
+    lock: SpinLock<Real<A>, Apart>,
     /// Never written: zeros will do.
     owners: Owners,
     requests: Requests<Real<A>>,
+    owed: Owed<Real<A>>,
     queue: Locked<RunQueue, CpuL, Real<A>>,
     /// Never written: zeros will do (`Queue::new()` is two `None`s and `0`).
     each: OfEachCpu,
@@ -416,8 +420,13 @@ impl<A: Arch> Home<A> {
         unsafe {
             Self::lay_the_memory(home, record);
             (&raw mut (*home).lock).write(SpinLock::new());
+            check(
+                (*home).lock.has_its_lines(),
+                "LOCK: a word of the kernel's one lock shares its line",
+            );
             let table = seen::<A>(record.slots).cast::<SlotTable>().as_ref();
             (&raw mut (*home).requests).write(Requests::new(table, &(*home).owners));
+            (&raw mut (*home).owed).write(Owed::new());
             let each = &mut (*home).each;
             (&raw mut (*home).queue).write(Locked::new(RunQueue::new_in(record.cpus, each)));
         }
@@ -448,6 +457,7 @@ impl<A: Arch> Home<A> {
                 memory: &(*home).memory,
                 lock: &(*home).lock,
                 requests: &(*home).requests,
+                owed: &(*home).owed,
                 rings: seen::<A>(record.trace).cast(),
             };
             let crash = seen::<A>(record.crash).cast::<CrashRecord>().add(n);

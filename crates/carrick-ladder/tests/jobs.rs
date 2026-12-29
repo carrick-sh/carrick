@@ -3,6 +3,9 @@
 //!
 //! At the end of each machine the kernel looks itself whether every program, job, slot and stream is back. And
 //! [`Host::wait_for_the_end`] wants every frame, piece of the heap and kernel stack.
+#[path = "jobs/clock.rs"]
+mod clock;
+
 use carrick_arch::{Arch, KernelStack, Ticks};
 use carrick_kernel::{AllIdle, Cx, Finding, Launch, Personality, Real, Roles, ThreadRole, run};
 use carrick_ladder::{
@@ -852,11 +855,11 @@ const LEAVER: PersonalityName = PersonalityName::of(b"leaver");
 const CPUS: u32 = 4;
 /// Where the fifth program is held, before it takes back what the others have left.
 const TAKES_BACK: u64 = Host::A_TESTS_OWN;
-struct Waits(Node<Clock, TimerL, Machine>);
+struct Waits(Node<Clock<Machine>, TimerL, Machine>);
 impl Pooled for Waits {
     fn last(&mut self, _: &mut At<'_, Drain>) {}
 }
-impl Observer<Clock> for Waits {
+impl Observer<Clock<Machine>> for Waits {
     type Ref = Ref<Waits>;
     fn granted(_: &Ref<Waits>, _: &mut At<'_, Drain>, (): ()) {
         unreachable!("an hour is over")

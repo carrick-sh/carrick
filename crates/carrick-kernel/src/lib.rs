@@ -5,6 +5,7 @@
 
 mod audit;
 mod boot;
+mod clock_page;
 mod container;
 mod control;
 mod drain;
@@ -33,6 +34,7 @@ mod worked;
 
 pub use audit::*;
 pub use boot::*;
+pub use clock_page::{ClockFace, ClockMemory, ClockPage, Halves};
 pub use container::*;
 pub use control::ROOM as COMMAND_ROOM;
 pub use drain::*;

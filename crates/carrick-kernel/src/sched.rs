@@ -4,17 +4,18 @@
     reason = "a late `nudge` reads a seat's CPU, and the rest is `Platform`'s own"
 )]
 use crate::{
-    AllIdle, Finding, Ground, HostPort, Kernel, Quiet, Thread, ThreadId, audit,
+    AllIdle, ClockPage, Finding, Ground, HostPort, Kernel, Quiet, Thread, ThreadId, audit,
     drain::catch_up,
     drain_here, last_words,
+    time::Times,
     trace::{count, noted, out, trace},
     worked::{Account, Leaves, Usage, Worked},
 };
-use carrick_arch::{Arch, CpuHead, CpuId, HaltCode, KernelStack, SavedSp, Ticks};
+use carrick_arch::{Arch, CpuHead, CpuId, HaltCode, KernelStack, LockOf, SavedSp, Ticks};
 use carrick_mem::{Memory, Note, Ref, STEPS_IN_ONE_HOLD, Space, Sys};
 use carrick_sync::{
     AlarmIs, At, ChangeL, Clock, CpuL, Current, Drain, DrainList, Keep, Keeps, Law, Level, Locked,
-    MaySleep, MembersL, OnCpu, Platform, RawLock, Spin, SpinLock, Timers, Top, is_apart,
+    MaySleep, MembersL, OnCpu, Platform, RawLock, Spin, SpinLock, Timers, Top, Words, is_apart,
 };
 use carrick_wire::{
     Count, CrashRecord, Doing, EndOfSleep, Errand, Event, Noted, Out, Stumble, WakeKind, check,
@@ -64,6 +65,8 @@ fn earlier_alarm(timer: Option<Ticks>, slice: Option<Ticks>) -> Option<Ticks> {
 /// One brake on the fake CPU, whose clock has 24 ticks for each microsecond.
 #[cfg(carrick_planted)]
 const BRAKE_OF_A_MISTAKE: u64 = 7_200;
+/// 4 ms there.
+const STEP_OF_A_MISTAKE: u64 = 96_000;
 
 /// What a thread has done since it last had to wait for a CPU.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -164,7 +167,7 @@ impl<S: Sys> ThisCpu<S> {
     fn new(now: Ticks, ground: Ground<S>, brakes_after: Ticks) -> ThisCpu<S> {
         ThisCpu {
             host: HostPort::new(ground.requests, S::A::cpu().id),
-            timers: Timers::new(Clock::new(now)),
+            timers: Timers::new(Clock::owing(now, ground.owed)),
             alarm: Cell::new(None),
             timer_alarm: Cell::new(None),
             slice_end: Cell::new(None),
@@ -250,6 +253,12 @@ impl<S: Sys> ThisCpu<S> {
                 !is_over
             });
             let first = earlier_alarm(earlier_alarm(timer_first, slice), brake);
+            let first = if wrong!(AnIdleMachineWritesItsPage) && came & CpuHead::ALARM != 0 {
+                S::count(Count::ClockPageWritten);
+                earlier_alarm(first, Some(Ticks(now.0 + STEP_OF_A_MISTAKE)))
+            } else {
+                first
+            };
             let set = self.alarm.get();
             // One that rings too early costs one look. Taking it back or moving it costs a trip out of the guest each time.
             let early = !wrong!(EarlyAlarmIsReplaced)
@@ -327,8 +336,28 @@ impl<S: Sys> ThisCpu<S> {
         self.slice_end.set(Some(end));
         self.alarm_by(end)
     }
+    /// A program goes on that has a page with the time. The page is right after this, for all that the program can know.
+    ///
+    /// The program may read it for as long as it likes, and never ask. So it comes out again at the latest once the page is old, and goes back in
+    /// here. Nobody gives way for that. No program goes on but through here, so nobody else has to know of that time: if the program leaves this
+    /// CPU before, the alarm rings once for nothing at most.
+    #[inline(never)]
+    pub(crate) fn passes_the_door(
+        &self,
+        at: &mut At<'_, Drain>,
+        page: &ClockPage<S>,
+        now: Ticks,
+        times: &Times,
+    ) {
+        if page.door(at, now, self.ground.owed, times) {
+            S::count(Count::ClockPageWritten)
+        }
+        if !wrong!(NoAlarmForAReader) {
+            self.alarm_by(page.is_old_at(now))
+        }
+    }
     /// The alarm rings then or earlier.
-    fn alarm_by(&self, end: Ticks) {
+    pub(crate) fn alarm_by(&self, end: Ticks) {
         let set = self.alarm.get();
         let earlier = set.is_none_or(|set| end < set);
         if earlier && (set.is_none() || !wrong!(KeepsTheLaterAlarm)) {
@@ -448,6 +477,10 @@ impl<A: Arch> Sys for Real<A> {
     #[inline]
     fn after_the_last_count() {
         A::after_the_last_count()
+    }
+    #[inline]
+    fn before_a_limit_changes() {
+        A::before_a_limit_changes()
     }
     fn told_in_one_hold(count: usize) {
         A::told_in_one_hold(count)
@@ -622,20 +655,9 @@ unsafe impl<A: Arch> Platform for Real<A> {
 /// found through this CPU.
 pub struct KernelLock<A: Arch, L: Spin>(L::Keeps<SpinLock<Real<A>>>);
 impl<A: Arch, L: Spin> KernelLock<A, L> {
-    #[inline]
-    fn lock(&self) -> &SpinLock<Real<A>> {
-        self.0
-            .own()
-            .unwrap_or_else(|| Desk::<A>::here().cpu.ground.lock)
-    }
-}
-impl<A: Arch, L: Spin> RawLock for KernelLock<A, L> {
-    const ONE: bool = !is_apart::<L>();
-    fn new() -> Self {
-        KernelLock(Keeps::new(SpinLock::new))
-    }
-    unsafe fn hold<R>(&self, f: impl FnOnce() -> R) -> R {
-        let lock = self.lock();
+    /// # Safety
+    /// As for [`RawLock::hold`]. `lock` is the one that this means.
+    unsafe fn hold_it<W: Words, R>(lock: &SpinLock<Real<A>, W>, f: impl FnOnce() -> R) -> R {
         if !cfg!(debug_assertions) {
             // SAFETY: the caller's.
             return unsafe { lock.hold_with(|_| spin_loop(), f) };
@@ -656,7 +678,10 @@ impl<A: Arch, L: Spin> RawLock for KernelLock<A, L> {
             if has_a_note {
                 desk.checker.takes_it(desk)
             }
-            A::has_the_lock();
+            A::has_the_lock(match Self::ONE {
+                true => LockOf::TheKernel,
+                false => LockOf::AnObject,
+            });
             // Whoever waits for an outer lock waits for all that is done in here too. So that one's steps go on after this.
             let outer = desk.steps.replace(0);
             let objects = desk.objects.get();
@@ -680,11 +705,26 @@ impl<A: Arch, L: Spin> RawLock for KernelLock<A, L> {
         // SAFETY: the caller's.
         unsafe { lock.hold_with(relax, f) }
     }
-    fn has_a_line(&self) -> bool {
-        if wrong!(AnObjectAsksAboutTheKernelsLock) {
-            return Desk::<A>::here().cpu.ground.lock.has_a_line();
+}
+impl<A: Arch, L: Spin> RawLock for KernelLock<A, L> {
+    const ONE: bool = !is_apart::<L>();
+    fn new() -> Self {
+        KernelLock(Keeps::new(SpinLock::new))
+    }
+    unsafe fn hold<R>(&self, f: impl FnOnce() -> R) -> R {
+        // SAFETY: the caller's.
+        unsafe {
+            match self.0.own() {
+                Some(own) => Self::hold_it(own, f),
+                None => Self::hold_it(Desk::<A>::here().cpu.ground.lock, f),
+            }
         }
-        self.lock().has_a_line()
+    }
+    fn has_a_line(&self) -> bool {
+        match self.0.own() {
+            Some(own) if !wrong!(AnObjectAsksAboutTheKernelsLock) => own.has_a_line(),
+            _ => Desk::<A>::here().cpu.ground.lock.has_a_line(),
+        }
     }
 }
 

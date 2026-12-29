@@ -390,7 +390,7 @@ static IS_HELD: AtomicBool = AtomicBool::new(false);
 static RINGS_AFTER: AtomicU64 = AtomicU64::new(0);
 /// An object that waits for a time. Then it may give the first thread its turn.
 struct Bell {
-    node: Node<Clock, TimerL, Machine>,
+    node: Node<Clock<Machine>, TimerL, Machine>,
     /// Where it waits, or did.
     clock: AtomicPtr<Timers<Machine>>,
     gives_turn: bool,
@@ -411,7 +411,7 @@ fn ring_at(at: &mut At<'_, Top>, bell: &Ref<Bell>, clock: &'static Timers<Machin
     bell.clock.store(ptr::from_ref(clock).cast_mut(), Relaxed);
     clock.enrol(at, bell, |bell: &Bell| &bell.node, when)
 }
-impl Observer<Clock> for Bell {
+impl Observer<Clock<Machine>> for Bell {
     type Ref = Ref<Bell>;
     fn granted(bell: &Ref<Bell>, at: &mut At<'_, Drain>, (): ()) {
         RANG.store(true, Relaxed);

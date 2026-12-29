@@ -340,10 +340,10 @@ fn moves_between_gates<const SHIPS: bool>() {
 
 /// A timer that isn't a wait. It keeps its owner until it fires, or is cancelled.
 struct Alarm<const SHIPS: bool> {
-    node: Node<Clock, TimerL, Loom<SHIPS>>,
+    node: Node<Clock<Loom<SHIPS>>, TimerL, Loom<SHIPS>>,
     log: Arc<Log>,
 }
-impl<const SHIPS: bool> Observer<Clock> for Alarm<SHIPS> {
+impl<const SHIPS: bool> Observer<Clock<Loom<SHIPS>>> for Alarm<SHIPS> {
     type Ref = Ref<Self>;
     fn granted(this: &Ref<Self>, _: &mut At<'_, Drain>, _: ()) {
         this.log.calls.fetch_add(1, SeqCst);
@@ -378,7 +378,7 @@ fn timer<const SHIPS: bool>() {
 
 /// As a personality would write a timer: what it is set to is under a lock of its own.
 struct Timer<const SHIPS: bool> {
-    node: Node<Clock, TimerL, Loom<SHIPS>>,
+    node: Node<Clock<Loom<SHIPS>>, TimerL, Loom<SHIPS>>,
     set: Locked<Setting, MembersL, Loom<SHIPS>>,
     /// The hardware's.
     now: AtomicU32,
@@ -391,7 +391,7 @@ struct Setting {
 impl Law for Setting {
     fn settle<L: Level>(&mut self, _: &mut At<'_, L>) {}
 }
-impl<const SHIPS: bool> Observer<Clock> for Timer<SHIPS> {
+impl<const SHIPS: bool> Observer<Clock<Loom<SHIPS>>> for Timer<SHIPS> {
     type Ref = Ref<Self>;
     fn granted(this: &Ref<Self>, at: &mut At<'_, Drain>, _: ()) {
         this.set.with(at, |s, _| {
@@ -1040,11 +1040,11 @@ fn timers_in_any_order<const SHIPS: bool>() {
 }
 /// A timer that says which one it is when it fires.
 struct Numbered<const SHIPS: bool> {
-    node: Node<Clock, TimerL, Loom<SHIPS>>,
+    node: Node<Clock<Loom<SHIPS>>, TimerL, Loom<SHIPS>>,
     number: usize,
     fired: Arc<Mutex<Vec<usize>>>,
 }
-impl<const SHIPS: bool> Observer<Clock> for Numbered<SHIPS> {
+impl<const SHIPS: bool> Observer<Clock<Loom<SHIPS>>> for Numbered<SHIPS> {
     type Ref = Ref<Self>;
     fn granted(this: &Ref<Self>, _: &mut At<'_, Drain>, _: ()) {
         this.fired.lock().unwrap().push(this.number);

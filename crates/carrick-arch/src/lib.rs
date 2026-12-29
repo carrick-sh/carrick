@@ -117,6 +117,14 @@ pub unsafe trait Arch: Sized + 'static {
     fn may_write_now(root: &Self::Root, page: UserVa) -> Told;
     /// Call it before a frame is first mapped executable.
     fn publish_code(frame: Frame);
+    /// Stores a number of 64 bits into two neighbouring halves, the low one first in memory, with one instruction.
+    ///
+    /// If the first one lies at a multiple of 8, every CPU sees both change in one step. If it doesn't, that is a promise only of some: Intel's
+    /// inside a line of the cache, and arm64's with LSE2 inside 16 bytes. AMD promises it nowhere but inside 8 bytes that begin at a multiple
+    /// of 8. Whoever reads such a place has to be ready for one new half beside an old one.
+    ///
+    /// Bare: a value in the layout of whoever has the place.
+    fn store_halves(to: &[AtomicU32; 2], value: u64);
     /// Where the kernel sees this frame. The address never changes, and neighbouring frames are
     /// neighbours there too.
     fn window(frame: Frame) -> NonNull<u8>;
@@ -186,12 +194,23 @@ pub unsafe trait Arch: Sized + 'static {
     /// Called once the last thread of a process has said what that has used, before it leaves its family.
     /// Real CPUs do nothing; `FakeCpu` stops if `Host::AFTER_THE_LAST_COUNT` is held.
     fn after_the_last_count() {}
+    /// Called by whoever is about to change a limit of a process, before it has looked at the one that holds now. It has no lock.
+    /// Real CPUs do nothing; `FakeCpu` stops if the test holds that CPU there.
+    fn before_a_limit_changes() {}
     /// Called by `Members::tells_more` with the number of threads told in one hold of `MembersL`.
     /// Real CPUs do nothing; `FakeCpu` records it so tests can check portion sizes.
     fn told_in_one_hold(_count: usize) {}
-    /// This CPU has taken a spinlock: the kernel's, or an object's own. Only a checked build calls it.
-    /// Real CPUs do nothing; `FakeCpu` counts for `Host::locks`.
-    fn has_the_lock() {}
+    /// This CPU has taken this spinlock. Only a checked build calls it.
+    /// Real CPUs do nothing; `FakeCpu` counts for `Host::locks` and `Host::kernels_locks`.
+    fn has_the_lock(_of: LockOf) {}
+}
+/// Whose a spinlock is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LockOf {
+    /// The one that every CPU wants.
+    TheKernel,
+    /// Only whoever wants the same object waits for it.
+    AnObject,
 }
 
 /// Who has heard of a new right: [`Arch::may_write_now`].

@@ -373,6 +373,11 @@ carrick_wire::mistakes! {
     /// Whoever has opened the lock still does something with it. By then it may be gone.
     TouchesAnOpenLock => ["carrick-sync whoever_is_too_late_gets_in_line"
         says "it touches a lock that it has opened"];
+    /// The word that those in line write lies on the cache line that all others look at.
+    NextLiesBesideTheState => [
+        "carrick-sync the_words_of_a_busy_lock_lie_apart" says "a word shares its line",
+        "carrick-ladder sysinfo_counts_threads_not_processes"
+            says "LOCK: a word of the kernel's one lock shares its line"];
     /// A requeue whose two words share a gate.
     LocksOneGateTwice => ["carrick-sync model::threads::many::requeue_same_gate"
         says "a thread sleeps for ever"];
@@ -491,6 +496,17 @@ carrick_wire::mistakes! {
             says "I3: a re-arming waiter left its queue without a result",
         "carrick-kernel model::futexes::ships::a_requeue_moves_a_rearming_sleeper"
             says "I3: a re-arming waiter left its queue without a result"];
+    // Moments that have come.
+    /// A clock lets a thread go on, and says only after that which moment has come.
+    OwedAfterTheWake => [
+        "carrick-kernel model::clock_page::ships::a_sleep_ends_at_a_cpu_that_is_behind"
+            says "the page is older than the end of a sleep",
+        "carrick-sync model::line::many::a_time_is_up_in_line_beside_a_frame"
+            says "its time is up, and nobody has noted that"];
+    /// A sleep is over before it begins, so no timer fires. And nobody says that its moment has come.
+    OnlyATickOwes => [
+        "carrick-kernel model::clock_page::ships::a_sleep_is_over_before_it_begins"
+            says "the page is older than the end of a sleep"];
 
     // A state that knows who waits for it, and the one place beside a queue.
     /// Whoever is killed in line goes, and the state never hears of it.
@@ -514,8 +530,11 @@ carrick_wire::mistakes! {
     WhoIsRefusedNeverLeaves => ["carrick-sync model::line::many::whoever_is_killed_already_doesnt_wait"
         says "I14: a state is wrong about who waits for it"];
     /// A frame comes for one who has just been killed. The next one gets it, and the state never hears that the first has gone.
-    ADeadOneIsSkippedInSilence => ["carrick-sync model::line::many::a_frame_beside_a_kill"
-        says "I14: a state is wrong about who waits for it"];
+    ADeadOneIsSkippedInSilence => [
+        "carrick-sync model::line::many::a_frame_beside_a_kill"
+            says "I14: a state is wrong about who waits for it",
+        "carrick-sync model::line::many::a_time_is_up_in_line_beside_a_frame"
+            says "I14: a state is wrong about who waits for it"];
     /// The first one is killed, and a frame comes before it has left. The next one goes by what the dead one had noted.
     WhoIsPassedOverStoodBehind => ["carrick-sync model::line::many::whoever_is_passed_over_was_the_first"
         says "the next one goes by what another has noted"];
