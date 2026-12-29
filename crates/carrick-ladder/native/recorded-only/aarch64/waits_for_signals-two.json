@@ -1,0 +1,23 @@
+{
+  "program": "waits_for_signals",
+  "arch": "aarch64",
+  "program_sha256": "8fe0c23100c34cda18532d093c605c5fc417da30cec2cb3ac58712275375565a",
+  "args": [
+    "two"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 822,
+  "stdout_sha256": "6e6f7f6deac8ed7f0e6ca672f7e1edd43e61a8c4d4ca724b426d12bec2472320",
+  "stdout": "both wait for SIGUSR1, the older one first. It comes\n  the older one has it 1\n  the other one has it 0\n it comes once more\n  the older one has got 10\n  the other one has got 10\nthe older one is the last to wait. SIGUSR1 comes\n  the older one has it 1\n  the other one has it 0\n it comes once more\n  the older one has got 10\n  the other one has got 10\nthe older one waits for SIGUSR1 and SIGUSR2, the other one for SIGUSR2. Both come\n  the older one has got 10\n  the other one has got 12\nthe same with SIGUSR1 and SIGCHLD, which does nothing by default\n  the older one has got 10\n  the other one has got 17\nboth wait for 40, and it comes twice\n  the older one has got 40\n  the other one has got 40\nwaiting are 0\none waits for SIGUSR2, and SIGUSR1 has a handler. Both come\n  the call says 12\n  a handler has heard 1\n      10\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": ""
+}
