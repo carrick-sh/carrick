@@ -550,28 +550,35 @@ fn a_page_goes_with_its_container() {
 /// A fork gives its child the same page, and the child's sleep is over in it too.
 #[test]
 fn a_child_has_the_page_too() {
-    // That is no step of the page, so whoever wakes later finds the other one's time unless its own door writes.
+    // One wakes so much later than the other. That is no step of the page, so the later one finds the other one's time unless its own door
+    // writes. And the first one finds the time from before its sleep unless its own does. So it doesn't matter which of them is the child.
     const LATER: u64 = MS / 10;
     alone("clock::a_child_has_the_page_too", || {
         let (mut host, mut slow) = (boot_with_a_clock(1), Slow::new(PAGE));
-        let Ticks(began) = host.stop_the_clock();
         let all = notes()
             .step(Step::Call([FORK, 0, 0]))
+            .sleeps(HALF_MS)
             .comes_to(HERE)
             .sleeps(HALF_MS)
             .reads();
         // Once the first one leaves, its child ends too.
         let all = all.step(write(FOUND, 8)).sleeps(HALF_MS).step(LEAVE);
-        host.hold(HERE);
         starts(&mut host, &mut slow, 1, &code(&all.steps));
+        // Both sleep, and the host has answered all that comes with a start. Otherwise an answer brings the first one out between HERE and its
+        // sleep, the other one gets the CPU, and in the end both sleep from the same moment on.
+        host.hold(HERE);
+        host.time_passes(Ticks(MS / 2 + 1));
+        assert_eq!(host.ring_due(), 1, "their time");
+        serve(&mut host, &mut slow);
+        let Ticks(began) = host.stop_the_clock();
         host.let_one_pass(HERE);
         serve(&mut host, &mut slow);
         host.time_passes(Ticks(LATER));
         host.let_go(HERE);
         serve(&mut host, &mut slow);
-        for by in [MS / 2 + 1 - LATER, LATER, MS / 2] {
+        for by in [MS / 2 + 1 - LATER, LATER, MS / 2 + 1] {
             host.time_passes(Ticks(by));
-            host.ring_due();
+            assert_eq!(host.ring_due(), 1, "each wakes at a time of its own");
             serve(&mut host, &mut slow)
         }
         let found = found(&mut slow);
