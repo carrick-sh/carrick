@@ -37,6 +37,10 @@ pub const PROGRAM: Program = Program::manual(
                 until: Slice(5),
                 why: SIGNALS,
             }),
+            after: After::ends(
+                &[exits(0), exits(1)],
+                "it says what a call has answered, and goes on",
+            ),
             ..Facts::of(Case {
                 name: "poll-signals",
                 args: &["signals"],
