@@ -101,13 +101,15 @@ struct Bucket<K, M> {
     sleeps: PhantomData<fn() -> (K, M)>,
 }
 impl<K, M> Bucket<K, M> {
-    const NOTHING: Bucket<K, M> = Bucket {
-        epoch: Epoch::ZERO,
-        turn_held: false,
-        // SAFETY: only a new gate gets this one, with the rest of its state, and nobody here takes it out of there.
-        crowd: unsafe { Crowd::new() },
-        sleeps: PhantomData,
-    };
+    fn empty() -> Self {
+        Bucket {
+            epoch: Epoch::ZERO,
+            turn_held: false,
+            // SAFETY: only a new gate gets this, with the rest of its state, and nobody here takes it out of there.
+            crowd: unsafe { Crowd::new() },
+            sleeps: PhantomData,
+        }
+    }
     fn next_epoch(&mut self) -> Epoch {
         self.epoch = self.epoch.next();
         self.epoch
@@ -349,7 +351,7 @@ pub const GATES: usize = 256;
 pub struct SleepGate<K: SleepKey, M: SleepMark, S: Sys>(Door<K, M, S>);
 impl<K: SleepKey, M: SleepMark, S: Sys> SleepGate<K, M, S> {
     pub fn empty() -> Self {
-        SleepGate(Gate::new(Bucket::NOTHING))
+        SleepGate(Gate::new(Bucket::empty()))
     }
 }
 /// All who sleep by a key of one kind, in every container of the machine.
