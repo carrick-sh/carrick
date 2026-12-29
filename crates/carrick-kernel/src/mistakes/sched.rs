@@ -16,7 +16,7 @@ carrick_wire::mistakes! {
         says "2 wakes for one thread, and its CPU was asleep"];
     /// A thread is ready and no CPU sleeps. One is told all the same, though each looks for itself before it sleeps.
     WakesABusyCpu => ["carrick-ladder a_sleeping_cpu_is_woken_once"
-        says "1 wakes for one thread, and its CPU's alarm had woken that"];
+        says "1 wakes for one thread, and no CPU slept"];
     /// The same, but only if none of the others is about to look: each has a thread already.
     WakesACpuThatRuns => ["carrick-ladder a_sleeping_cpu_is_woken_once"
         says "1 wakes for one thread, and no CPU slept"];
