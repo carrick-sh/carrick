@@ -307,4 +307,6 @@ carrick_wire::mistakes! {
     PipeEofForgottenForSiblings => [
         "carrick tap::tests::a_named_pipes_end_reaches_siblings_after_read_clears_readiness"
             says "sibling waiters of a named pipe missed its end"];
+    /// The soft CPU takes a question, and never answers it. So whoever asked waits for good.
+    ASoftCpuTakesAQuestion => ["carrick-ladder each_question_ends_once" says "how a question to a soft CPU ends"] only_on "aarch64-linux";
 }

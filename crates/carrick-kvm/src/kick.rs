@@ -37,12 +37,17 @@ impl Kick {
         })
     }
     pub fn send(&self) {
-        self.inner.send(|thread| {
-            // SAFETY: `carrick_machine::Kick` holds the lock until the thread stops listening or
-            // runs its exit guard before `pthread_t` can be reused.
-            let rc = unsafe { libc::pthread_kill(thread, self.signal) };
-            debug_assert_eq!(rc, 0);
-        });
+        self.inner.send(|thread| self.signal(thread));
+    }
+    /// For a look, which wants nothing of the CPU but that it comes out. `false` if no thread runs it.
+    pub fn only_interrupt(&self) -> bool {
+        self.inner.only_interrupt(|thread| self.signal(thread))
+    }
+    /// Only while [`carrick_machine::Kick`] holds its lock: it does until the thread stops listening, or has run its exit guard.
+    fn signal(&self, thread: libc::pthread_t) {
+        // SAFETY: so this `pthread_t` can't be somebody else's yet.
+        let rc = unsafe { libc::pthread_kill(thread, self.signal) };
+        debug_assert_eq!(rc, 0);
     }
     pub fn wanted(&self) -> bool {
         self.inner.wanted()
