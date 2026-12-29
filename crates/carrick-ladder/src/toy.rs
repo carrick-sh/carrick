@@ -102,6 +102,8 @@ pub const IS_OVER: u64 = 22;
 pub const WALL_IS_THERE: u64 = 23;
 /// Goes on as another program, in new memory: that many bytes of code from the caller's. It answers only if it can't.
 pub const EXEC: u64 = 24;
+/// Asks for the right to write to the page that begins there, beside reading it. It answers 0, or refuses if nobody may ever write there.
+pub const LET_ME_WRITE: u64 = 25;
 /// Not a number that a refusal has.
 pub const WAS_APART: u32 = 42;
 /// Nothing else in a machine's memory has many of these in a row.
@@ -717,6 +719,23 @@ impl<S: Sys> ToyThread<S> {
             .with(&mut cx.at, |last, _| last.0 = Some(child.clone()));
         Ok(child)
     }
+    /// The answer to [`LET_ME_WRITE`].
+    fn let_it_write(&self, cx: &mut Cx<'_, S>, page: u64) -> Result<u64, Early> {
+        const REFUSED: Early = Early::Refused(Refusal::BadAddress);
+        let start = UserVa::new(page).ok_or(REFUSED)?;
+        let pages = Pages(1);
+        let rights = Rights {
+            write: true,
+            execute: false,
+        };
+        let range = VaRange { start, pages };
+        match allow(&cx.space, &mut cx.at, &cx.me, range, Some(rights)) {
+            Ok(()) => Ok(0),
+            Err(MapError::NoMemory) => Err(NoMemory.into()),
+            Err(MapError::Refused) => Err(REFUSED),
+            Err(MapError::Killed(why)) => Err(why.into()),
+        }
+    }
     /// The code, and the page with the time if its programs have one.
     fn load_program(&self, cx: &mut Cx<'_, S>, code: &[u8]) -> Result<(), StartError> {
         load_code(cx, code)?;
@@ -898,6 +917,7 @@ where
                 let (when, _) = cx.wall_deadline(WallTime(a.cast_signed()));
                 Ok((when == WallDeadline::Reached).into())
             }
+            LET_ME_WRITE => self.let_it_write(cx, a),
             KILL => {
                 self.kill(cx);
                 Ok(0)

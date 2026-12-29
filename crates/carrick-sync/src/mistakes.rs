@@ -521,6 +521,14 @@ carrick_wire::mistakes! {
         "carrick-ladder clock::a_sleep_is_over_in_the_page"
             says "the sleep is shorter by the page"];
 
+    /// Whoever notes a moment last wins, also if somebody has heard of a later one by then.
+    AnEarlierMomentWins => [
+        "carrick-kernel model::clock_page::ships::two_hear_of_moments_in_any_order"
+            says "the page is older than the end of a sleep"];
+    EachProcessBeginsAnew => [
+        "carrick-kernel model::clock_page::ships::another_process_begins_beside_a_sleep"
+            says "the page is older than the end of a sleep"];
+
     // A state that knows who waits for it, and the one place beside a queue.
     /// Whoever is killed in line goes, and the state never hears of it.
     WhoLeavesSaysNothing => [

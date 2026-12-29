@@ -2,7 +2,7 @@
 //! is due, and no test waits for a time.
 use super::*;
 use carrick_ladder::toy::{
-    CLOCK, COUNT, EXEC, IS_OVER, NOW, SINCE, SLEEP, TOY_WITH_A_CLOCK, WALL_IS_THERE,
+    CLOCK, COUNT, EXEC, IS_OVER, LET_ME_WRITE, NOW, SINCE, SLEEP, TOY_WITH_A_CLOCK, WALL_IS_THERE,
 };
 use carrick_wire::{Cursor, Setting, WallTime};
 
@@ -378,6 +378,22 @@ fn no_program_writes_the_page() {
         stop(host)
     })
 }
+/// The page is mapped to be read only, and it is shared memory, which programs may write to elsewhere. So one asks for that right, first for
+/// a page of its own.
+#[test]
+fn no_program_can_ask_to_write_the_page() {
+    alone("clock::no_program_can_ask_to_write_the_page", || {
+        let (mut host, mut slow) = (boot_with_a_clock(1), Slow::new(PAGE));
+        let asks = notes().asks(LET_ME_WRITE, FOUND).asks(LET_ME_WRITE, CLOCK);
+        starts(&mut host, &mut slow, 1, &asks.code());
+        assert_eq!(
+            found(&mut slow),
+            [0, Refusal::BadAddress as u64],
+            "the page can be made writable"
+        );
+        stop(host)
+    })
+}
 /// The host sets its clock by an hour, and back. The page isn't a step old, and the next door writes it all the same. The other time goes on.
 #[test]
 fn a_new_setting_is_in_the_page_at_once() {
@@ -508,11 +524,11 @@ fn a_moment_in_one_container_is_none_in_another() {
         },
     )
 }
-/// Each container has a page, and nothing of it is left once its programs have gone.
+/// Each container has a page, and nothing of it is left once its programs have gone, at whichever CPU that was.
 #[test]
 fn a_page_goes_with_its_container() {
     alone("clock::a_page_goes_with_its_container", || {
-        let (mut host, mut slow) = (boot_with_a_clock(1), Slow::new(PAGE));
+        let (mut host, mut slow) = (boot_with_a_clock(2), Slow::new(PAGE));
         // The child may be the last one that has the page.
         let program = notes().step(Step::Call([FORK, 0, 0])).reads().code();
         let mut in_use = |host: &mut Host, jobs: std::ops::Range<u32>| {
@@ -525,8 +541,8 @@ fn a_page_goes_with_its_container() {
                 is_out(Count::PieceOut, Count::PieceBack),
             ]
         };
-        let before = in_use(&mut host, 1..100);
-        let after = in_use(&mut host, 100..300);
+        let before = in_use(&mut host, 0..1_000);
+        let after = in_use(&mut host, 1_000..2_000);
         assert_eq!(after, before, "frames and pieces after more containers");
         stop(host)
     })

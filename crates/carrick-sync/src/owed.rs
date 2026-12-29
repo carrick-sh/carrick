@@ -3,6 +3,7 @@
 //! The kernel says "your time is over" to a thread by the counter of one CPU, and the thread may go on at another one, whose counter is a
 //! little behind. So whoever writes such a page has to know the latest moment that anybody has heard of.
 use crate::{AtomU64, Platform, Ticks};
+use carrick_wire::wrong;
 use core::sync::atomic::Ordering::Relaxed;
 
 /// The latest moment that the kernel has called over, for one container. It only grows.
@@ -23,7 +24,12 @@ impl<P: Platform> Owed<P> {
         }
     }
     /// There is a page that shows the time from now on. Before any program runs.
+    ///
+    /// Each process whose program reads it says so. The others of its container may have heard of moments by then, and those stay.
     pub fn is_wanted(&self) {
+        if wrong!(EachProcessBeginsAnew) {
+            self.latest.store(1, Relaxed)
+        }
         self.has_come_since(Self::NOBODY, Ticks(1))
     }
     /// This moment has come, and somebody is about to hear of it.
@@ -34,7 +40,7 @@ impl<P: Platform> Owed<P> {
         }
     }
     fn has_come_since(&self, mut latest: u64, moment: Ticks) {
-        while latest < moment.0 {
+        while latest < moment.0 || wrong!(AnEarlierMomentWins) {
             match self.latest.cas(latest, moment.0, Relaxed, Relaxed) {
                 Ok(_) => return,
                 Err(now) => latest = now,

@@ -24,6 +24,8 @@ scenarios! {
     a_sleep_ends_beside_a_door = sleep_ends_beside_a_door::<SHIPS>, Some(2), Some(2);
     a_sleep_ends_and_its_cpu_writes_first = its_cpu_writes_first::<SHIPS>, Some(3), Some(3);
     who_has_slept_tells_another = who_has_slept_tells::<SHIPS>, None, None;
+    two_hear_of_moments_in_any_order = two_hear_of_moments::<SHIPS>, None, None;
+    another_process_begins_beside_a_sleep = another_process_begins::<SHIPS>, None, None;
     a_wake_beside_the_end_of_its_time = wake_beside_the_end::<SHIPS>, Some(3), Some(3);
     a_sleep_that_was_prolonged_ends = prolonged::<SHIPS>, None, None;
     two_doors_beside_a_reader = two_doors::<SHIPS>, Some(3), Some(3);
@@ -229,6 +231,27 @@ fn who_has_slept_tells<const SHIPS: bool>() {
     });
     sleeps(&world, &machine, end, 0);
     told.store(end, Ordering::Release);
+    join(other)
+}
+/// Another thread asks whether an earlier moment has come, and notes that before, after or between.
+fn two_hear_of_moments<const SHIPS: bool>() {
+    beside_a_sleep::<SHIPS>(|owed, end| owed.has_come(Ticks(end - 40)))
+}
+/// Another process of the container gets the page, such as a child.
+fn another_process_begins<const SHIPS: bool>() {
+    beside_a_sleep::<SHIPS>(|owed, _| owed.is_wanted())
+}
+/// A thread sleeps, and goes on at a CPU whose counter isn't there yet. Another one of its container does this meanwhile, whose second
+/// argument is the sleep's end.
+fn beside_a_sleep<const SHIPS: bool>(does: fn(&Owed<Loom<SHIPS>>, u64)) {
+    let machine = Machine::<SHIPS>::new();
+    let world = World::new();
+    let end = FIRST + 100;
+    let _ = world.clock(0).tick(&mut top(), Ticks(end + 5));
+    let other = go!([machine] does(machine.owed, end));
+    sleeps(&world, &machine, end, 1);
+    machine.door(end - 30);
+    assert!(machine.shows() >= end, "{EARLY}");
     join(other)
 }
 /// Somebody wakes it just as its time is over. If it says that the time was over, its page is as late. If it says that it was woken, it has

@@ -83,6 +83,10 @@ carrick_wire::mistakes! {
     /// The copy of a process has the page in its memory, and its doors leave it as it is.
     ACopyHasNoPage => [
         "carrick-ladder clock::a_child_has_the_page_too" says "the sleep is shorter by the page"];
+    /// They can't at first. But the mapping may have the right to write later, and any program can ask for that.
+    ProgramsMayAskToWriteTheClock => [
+        "carrick-ladder clock::no_program_can_ask_to_write_the_page"
+            says "the page can be made writable"];
     ProgramsWriteTheClock => [
         "carrick-ladder clock::no_program_writes_the_page"
             says "the kernel writes the page for a program"];

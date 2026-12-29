@@ -78,6 +78,9 @@ pub trait ProcessRole<S: Sys>: Send + Sync {
     /// The page in which its program reads the time, from [`Kinds::clock_pages`]. All programs of a container that have one have the same, and
     /// nothing is promised between the pages of two containers. The core asks once, when the process is made, so a copy of
     /// the process is asked too.
+    ///
+    /// Nobody notes a moment for a container that has no page yet. So either a container's first process has one, or no process does that hears
+    /// of a time before the first page is there: a later one could show less than such a process has heard.
     fn clock_page(&self) -> Option<Ref<ClockPage<S>>> {
         None
     }

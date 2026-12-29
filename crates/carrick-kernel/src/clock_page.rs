@@ -144,7 +144,10 @@ impl<S: Sys, F: ClockFace + Atomics> ClockMemory<S, F> {
             what: Mapped::Shared(Source {
                 object: self.0.face.object().clone(),
                 first: PageNr(0),
-                most: reads,
+                most: Rights {
+                    write: reads.write || wrong!(ProgramsMayAskToWriteTheClock),
+                    execute: false,
+                },
             }),
         }
     }

@@ -799,6 +799,7 @@ impl<T: State, L: Spin, P: Platform> Gate<T, L, P> {
     }
     /// For calls that may not block. `None` means "not there", and nothing else.
     pub fn try_now<H: Level>(&self, at: &mut At<'_, H>, want: &T::Want) -> Option<T::Got> {
+        const { no_clock::<T>() }
         const { has_no_line::<T>() };
         self.hold_raw(at, |w, at| {
             let got = w
@@ -901,6 +902,7 @@ impl<T: State, L: Spin, P: Platform> Gate<T, L, P> {
         want: impl FnOnce(&mut T, &mut At<'_, L>) -> Result<T::Want, E>,
         mut rearm: impl FnMut(&mut At<'_, H>, Ended) -> ControlFlow<Ended, Option<Ticks>>,
     ) -> Result<Result<T::Got, RearmEnd>, E> {
+        const { no_clock::<T>() }
         const { has_no_line::<T>() };
         let accept = until.accept.or(Alerts::KILL);
         #[cfg(carrick_planted)]
@@ -1012,6 +1014,7 @@ impl<T: State, L: Spin, P: Platform> Gate<T, L, P> {
         goes: Goes,
         want: impl FnOnce(&mut T, &mut At<'_, L>) -> Result<T::Want, E>,
     ) -> Result<Result<T::Got, Ended>, E> {
+        const { no_clock::<T>() }
         // `Mutex` is the only one who waits for its turn here.
         let accept = if wrong!(MutexHidesAKill) && T::NAME == "a sleeping lock" {
             until.accept
@@ -1568,10 +1571,11 @@ impl<O: Timed> Observer<Clock> for O {
         O::time_is_over(this, at, now)
     }
 }
+/// Whoever waits for a time itself would hear that it has come, and nobody would note that: [`Owed`].
 const fn no_clock<T: State>() {
     check(
         !T::TELLS_THE_TIME,
-        "an object waits for a time with `enrol_timer`",
+        "a thread waits for a time with a deadline, and an object with `enrol_timer`",
     )
 }
 impl<P: Platform> Timers<P> {
@@ -1728,7 +1732,6 @@ fn rearm_in_place<T: State, L: Spin, P: Platform, H: Level>(
     }
 }
 
-/// Every queue has been left. Says how the wait ended.
 /// Its time is over. It notes that before anybody hears of it, or its page with the time could be behind: [`Owed`]. If something else has ended
 /// the wait at the same moment, it hears nothing of a time, and has nothing to note.
 fn timed_out<P: Platform>(me: &Current<'_, P>, deadline: Option<Ticks>) -> Ended {
@@ -1738,6 +1741,7 @@ fn timed_out<P: Platform>(me: &Current<'_, P>, deadline: Option<Ticks>) -> Ended
     }
     Ended::TimedOut
 }
+/// Every queue has been left. Says how the wait ended.
 fn end<P: Platform, R>(
     me: &Current<'_, P>,
     got: Option<R>,
@@ -1768,6 +1772,7 @@ pub struct Watch<'g, T: State, L: Spin, P: Platform> {
 }
 impl<'g, T: State, L: Spin, P: Platform> Watch<'g, T, L, P> {
     pub fn new(gate: &'g Gate<T, L, P>, _: &Current<'g, P>, want: T::Want) -> Self {
+        const { no_clock::<T>() }
         const { has_no_line::<T>() };
         Watch {
             gate,
