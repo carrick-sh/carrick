@@ -1290,6 +1290,15 @@ carrick_wire::mistakes! {
             says "no memory, and a list had become alone",
         "carrick-kernel model::marked::ships::a_list_becomes_alone_on_a_cpu_with_a_pocket"
             says "no memory, and a list had become alone"];
+    /// Only pieces of the heap stay with their CPU. So each byte through an empty pipe waits twice for whoever has the kernel's lock.
+    NoPageStaysWithItsCpu => ["carrick-ladder holds::a_byte_through_a_pipe_takes_no_lock_for_its_page"
+        says "how often a byte takes the kernel's lock"];
+    /// A CPU has said that a page is on its way there. Then it fetches some for its pocket, and never says that the first one is back.
+    ARefillHidesTheList => [
+        "carrick-kernel model::marked::many::a_refill_with_something_on_the_list"
+            says "a thread sleeps for ever",
+        "carrick-kernel model::marked::ships::a_refill_with_something_on_the_list"
+            says "a thread sleeps for ever"];
     /// All that a refused program had is back, and the CPU where its space went has a pocket, and tells nobody.
     APocketsCpuHidesANote => [
         "carrick-kernel model::marked::many::a_space_goes_on_a_cpu_with_a_pocket"

@@ -6164,7 +6164,11 @@ fn a_pocket_is_a_small_part_of_the_memory() {
             );
         }
     }
-    assert_eq!(PocketSize::of(Pages(1 << 20), 8).pieces, Pieces(16));
+    let large = PocketSize {
+        pages: Pages(32),
+        pieces: Pieces(16),
+    };
+    assert_eq!(PocketSize::of(Pages(1 << 20), 8), large);
 }
 
 /// Two halves of a page are in CPU 1's pocket, and the heap needs no more pages of that size. Whoever counts what is free waits until that page is
