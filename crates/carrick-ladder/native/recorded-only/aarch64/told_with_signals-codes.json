@@ -1,0 +1,34 @@
+{
+  "program": "told_with_signals",
+  "arch": "aarch64",
+  "program_sha256": "2e7569c370a34ed288b1734eec6aba0f896b285f75e4307db2ef70b6e39e353a",
+  "args": [
+    "codes"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 1418,
+  "stdout_sha256": "739499d9efb6580650fb75515ca08b94b4f542e05f0731d61803117232da64e1",
+  "stdout": "from the signal on 1\n  it knows the codes from -60\n    to -60\n  it knows the codes from -7\n    to 6\n  it knows the codes from 128\n    to 128\nfrom the signal on 4\n  it knows the codes from -60\n    to -60\n  it knows the codes from -7\n    to 11\n  it knows the codes from 128\n    to 128\nfrom the signal on 5\n  it knows the codes from -60\n    to -60\n  it knows the codes from -7\n    to 6\n  it knows the codes from 128\n    to 128\nfrom the signal on 7\n  it knows the codes from -60\n    to -60\n  it knows the codes from -7\n    to 5\n  it knows the codes from 128\n    to 128\nfrom the signal on 8\n  it knows the codes from -60\n    to -60\n  it knows the codes from -7\n    to 15\n  it knows the codes from 128\n    to 128\nfrom the signal on 10\n  it knows the codes from -60\n    to -60\n  it knows the codes from -7\n    to 6\n  it knows the codes from 128\n    to 128\nfrom the signal on 11\n  it knows the codes from -60\n    to -60\n  it knows the codes from -7\n    to 10\n  it knows the codes from 128\n    to 128\nfrom the signal on 12\n  it knows the codes from -60\n    to -60\n  it knows the codes from -7\n    to 6\n  it knows the codes from 128\n    to 128\nfrom the signal on 31\n  it knows the codes from -60\n    to -60\n  it knows the codes from -7\n    to 2\n  it knows the codes from 128\n    to 128\nfrom the signal on 32\n  it knows the codes from -60\n    to -60\n  it knows the codes from -7\n    to 6\n  it knows the codes from 128\n    to 128\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "e9e87438e06f98cdaabebb313125b4197cb180345660957e5098801c63a8c2d4",
+    "noticed": [
+      64,
+      135,
+      137,
+      138,
+      172
+    ],
+    "unnoticed": []
+  }
+}

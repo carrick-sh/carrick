@@ -155,6 +155,16 @@ pub fn build_kernel(package: &str, program: &str) -> Vec<u8> {
     let asked = std::env::var_os(KERNEL);
     build_kernel_as(asked_profile(asked.as_deref()), package, program)
 }
+/// Filters an optional environment variable value, treating empty text as unset.
+fn non_empty_os(val: Option<std::ffi::OsString>) -> Option<std::ffi::OsString> {
+    val.filter(|v| !v.is_empty() || wrong!(BareEmptyEnvCountsAsSet))
+}
+
+/// Returns `Some(val)` for a non-empty environment variable, treating empty text as unset.
+pub fn non_empty_env(name: &str) -> Option<std::ffi::OsString> {
+    non_empty_os(std::env::var_os(name))
+}
+
 /// The profile of the kernel that ships is `release`.
 pub fn build_kernel_as(profile: &str, package: &str, program: &str) -> Vec<u8> {
     let target = if cfg!(target_arch = "x86_64") {
@@ -164,6 +174,15 @@ pub fn build_kernel_as(profile: &str, package: &str, program: &str) -> Vec<u8> {
     };
     let asks = std::env::current_exe().expect("this program");
     let all = target_dir(&asks);
+    let file = all.join(target).join(profile).join(program);
+    if non_empty_env("CARRICK_MISTAKES_PREBUILT_READ").is_some()
+        && profile == "checked"
+        && matches!(program, "kernel-test" | "rows" | "memory")
+        && file.is_file()
+    {
+        return std::fs::read(&file)
+            .unwrap_or_else(|why| panic!("no kernel at {}: {why}", file.display()));
+    }
     // Cargo takes the file away for a moment, even if nothing is new (seen on a Mac), and other tests ask for theirs
     // meanwhile. So one at a time, from the build to the read.
     let turn = File::create(all.join("kernel.lock")).and_then(|file| file.lock().map(|()| file));
@@ -180,7 +199,6 @@ pub fn build_kernel_as(profile: &str, package: &str, program: &str) -> Vec<u8> {
         .expect("run cargo");
     let said = String::from_utf8_lossy(&built.stderr);
     assert!(built.status.success(), "building {program} failed: {said}");
-    let file = all.join(target).join(profile).join(program);
     std::fs::read(&file).unwrap_or_else(|why| panic!("no kernel at {}: {why}", file.display()))
 }
 
@@ -1563,5 +1581,21 @@ mod tests {
             assert_eq!(said.last(), Some(&nobody));
             assert_eq!(said.into_iter().flatten().count(), 1);
         }
+    }
+
+    #[test]
+    fn empty_env_counts_as_unset() {
+        use std::ffi::OsString;
+        assert_eq!(
+            non_empty_os(Some(OsString::new())),
+            None,
+            "empty env var must count as unset"
+        );
+        assert_eq!(non_empty_os(None), None);
+        assert_eq!(
+            non_empty_os(Some(OsString::from("target/planted/manifest.json"))),
+            Some(OsString::from("target/planted/manifest.json"))
+        );
+        assert_eq!(non_empty_env("CARRICK_UNSET_TEST_VAR_5438"), None);
     }
 }
