@@ -474,12 +474,7 @@ fn a_kill_ends_any_program() {
 /// part of one would have gone, and that is the answer then, as on any system.
 const LINE: &[u8; 8] = b"forever\n";
 const _: () = assert!(4096 % LINE.len() == 0);
-/// It prints for ever, or at least more than a pipe and a stream hold. Nobody reads that, and it has filled the pipe. How
-/// much a pipe holds is for the host to say, so this looks how much is in there. Once another program has printed far more
-/// than that, and nothing has come in meanwhile, it takes the pipe for full.
-///
-/// That's likely, and nobody has said so. Only whoever writes to the pipe can know, and that is the host library, which
-/// tells nobody. If this was wrong, `kill_then_wait_with_unread_output` could find that nothing was cut.
+/// It prints for ever, or at least more than a pipe and a stream hold. Nobody reads that, and it has [filled](fills) the pipe.
 fn full(machine: &Machine, name: &str) -> (Running, PipeReader) {
     let running = machine.run(LaunchSpec {
         stdout: Stdio::Piped,
@@ -487,6 +482,16 @@ fn full(machine: &Machine, name: &str) -> (Running, PipeReader) {
     });
     let mut running = running.expect("a launch");
     let reader = running.take_stdout().expect("a pipe");
+    fills(machine, &reader);
+    (running, reader)
+}
+/// Whoever writes to this pipe has filled it, or has no more to write, and nobody reads. How much a pipe holds is for the host to say, so
+/// this looks how much is in there. Once another program has printed far more than that, and nothing has come in meanwhile, it takes the
+/// pipe for full.
+///
+/// That's likely, and nobody has said so. Only whoever writes to the pipe can know, and that is the host library, which
+/// tells nobody. If this was wrong, `kill_then_wait_with_unread_output` could find that nothing was cut.
+fn fills(machine: &Machine, reader: &PipeReader) {
     let in_there = || {
         let mut len: libc::c_int = 0;
         // SAFETY: it fills in one number, about a file that is open.
@@ -499,7 +504,7 @@ fn full(machine: &Machine, name: &str) -> (Running, PipeReader) {
         says(machine, "toy_pages", &pages());
         let now = in_there();
         if now > 0 && now == before {
-            return (running, reader);
+            return;
         }
         before = now;
     }
@@ -531,18 +536,23 @@ fn in_pieces(from: &mut impl Read, got: &mut Vec<u8>) {
         got.extend_from_slice(&piece[..len])
     }
 }
-/// The kill comes while somebody reads its output, or before they go on with that. In each round, less of it is left then:
+/// The kill comes while somebody reads its output, or while they stand still. In each round, less of it is left then:
 /// from twice what a pipe holds down to nothing. So the program waits for the reader, or it has ended by itself and its
 /// last bytes wait, or all of it is in the pipe. In any case, what came is what it wrote, and if some is missing, the
 /// host says so.
 ///
 /// The two wait for each other, so it doesn't matter how fast they are (#5491): whoever reads beside the kill has a third of
 /// the rest before it, and takes the last third only once the kernel has heard it.
+///
+/// **Whoever stands still** does so until the program's end is told. The host tries once more to write what fits, after the kill and before
+/// that. With a reader who goes on as soon as the kernel has heard the kill, all of it could still fit, and chance would say whether anything
+/// is lost. The pipe is full before the kill, so what is behind it is lost for certain, and at least one round has to say so.
 #[test]
 fn a_kill_beside_a_reader() {
     alone(|| {
         let wanted = pages();
         let machine = machine();
+        let mut are_cut = 0;
         for rest in (0..144_000).rev().step_by(2_000) {
             let running = machine.run(LaunchSpec {
                 stdout: Stdio::Piped,
@@ -553,22 +563,25 @@ fn a_kill_beside_a_reader() {
             let mut got = vec![0; wanted.len() - rest];
             reader.read_exact(&mut got).expect("it writes that much");
             // Meanwhile it writes as much as it can.
-            says(&machine, "toy_pages", &wanted);
-            let after = rest / 2_000 % 2 == 0;
+            fills(&machine, &reader);
+            let stands_still = rest / 2_000 % 2 == 0;
             let (reads, is_reading) = mpsc::channel();
-            let (killed, is_killed) = mpsc::channel();
+            let (goes_on, may_go_on) = mpsc::channel();
             let reads = thread::spawn(move || {
-                let third = if after { 0 } else { rest as u64 / 3 };
+                let third = if stands_still { 0 } else { rest as u64 / 3 };
                 in_pieces(&mut reader.by_ref().take(third), &mut got);
                 reads.send(()).expect("somebody waits for it");
                 in_pieces(&mut reader.by_ref().take(third), &mut got);
-                is_killed.recv().expect("somebody says it");
+                may_go_on.recv().expect("somebody says it");
                 in_pieces(&mut reader, &mut got);
                 got
             });
             is_reading.recv().expect("it gets there");
             running.kill().expect("the kernel hears it");
-            killed.send(()).expect("it waits");
+            if stands_still {
+                running.wait().expect("it was running");
+            }
+            goes_on.send(()).expect("it waits");
             let output = running.wait_with_output().expect("it was running");
             let got = reads.join().expect("no panic");
             assert!(wanted.starts_with(&got), "something else came");
@@ -579,11 +592,17 @@ fn a_kill_beside_a_reader() {
                 "some is missing in silence"
             );
             assert!([EXITED, KILLED].contains(&output.end), "{:?}", output.end);
+            are_cut += usize::from(stands_still && cut);
             eprintln!(
-                "CASE {:?} cut={cut} all={all} after={after}",
+                "CASE {:?} cut={cut} all={all} stands_still={stands_still}",
                 output.end.how
             );
         }
+        eprintln!("the end of the output was lost in {are_cut} rounds");
+        assert!(
+            are_cut > 0,
+            "no round has lost any output, or all did in silence"
+        );
         assert_eq!(left(&stop(machine)), NOTHING);
     })
 }

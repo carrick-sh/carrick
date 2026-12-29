@@ -171,7 +171,7 @@ carrick_wire::mistakes! {
     /// The kernel hears that nobody takes the rest of a program's output, and whoever reads it doesn't.
     LostInSilence => [
         "carrick output::a_stop_cuts_no_output_in_silence" says "nobody says that it is cut",
-        "carrick-ladder a_kill_beside_a_reader" says "some is missing in silence"];
+        "carrick-ladder a_kill_beside_a_reader" says "in silence"];
     /// The thread for the pipes ends only once nobody has the other end of what wakes it. A child that was forked may
     /// have that for as long as it lives.
     AChildHoldsUpTheEnd => ["carrick process::a_forked_child_holds_up_nobody" says "it is still waiting"] only_waits 0;
