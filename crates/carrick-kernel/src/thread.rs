@@ -16,15 +16,17 @@ use carrick_sync::{
     MembersL, Node, ObjectL, Observer, Top, Word,
 };
 use carrick_wire::{Count, Doing, End, Errand, Event, Out, Racy, Stumble, check, must, wrong};
+#[expect(
+    clippy::disallowed_types,
+    reason = "a program's own number, whose partners are the programs that have the page"
+)]
+use core::sync::atomic::AtomicU32;
 use core::{
     marker::PhantomData,
     mem::ManuallyDrop,
     ops::Deref,
     ptr::null_mut,
-    sync::atomic::{
-        AtomicU32,
-        Ordering::{Relaxed, SeqCst},
-    },
+    sync::atomic::Ordering::{Relaxed, SeqCst},
 };
 
 /// The core's own number for a thread. A program never sees it. The first is 1.
