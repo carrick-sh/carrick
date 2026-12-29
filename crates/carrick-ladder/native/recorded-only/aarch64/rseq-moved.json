@@ -1,0 +1,39 @@
+{
+  "program": "rseq",
+  "arch": "aarch64",
+  "program_sha256": "9e7364891f00a7f46606180be4fce83363b1a2cadf89ca7fbd4a9afa0bc3fee4",
+  "args": [
+    "moved"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 169,
+  "stdout_sha256": "c88855ddac7b0cb0029c0a810eee33d560b57e49d1e0d0ce4ed668998a0b596f",
+  "stdout": "another thread moves this one to another CPU\n  it was ended 1\n    rseq_cs is 0 then 1\n  it runs on the second one now\n    cpu_id is that CPU 1\n    cpu_id_start is too 1\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "6a2e9bfd979daf29be907808267173bd69b6d4f34c25bc2a2c4632495a3e1f18",
+    "noticed": [
+      64,
+      98,
+      113,
+      122,
+      123,
+      124,
+      178,
+      220,
+      222,
+      293
+    ],
+    "unnoticed": []
+  }
+}
