@@ -265,6 +265,8 @@ carrick_wire::mistakes! {
     /// The last count on a frame goes, and nobody gives the frame back.
     TheLastCountForgetsTheFrame => ["carrick-ladder frames_that_come_back_are_all_there"
         says "PAGE: a frame got lost"];
+    /// A list takes each value out before it goes, also one that must not move.
+    WhatGoesMovesFirst => ["carrick-ladder what_is_pinned_never_moves" says "a pinned value has moved"];
     /// A page of the heap comes back whole, and stays cut into its old size.
     AnEmptyPageStays => [
         "carrick-ladder the_heap_gives_its_pages_back" says "PAGE: the heap keeps a page that nobody needs",

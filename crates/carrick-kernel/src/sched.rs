@@ -592,6 +592,10 @@ unsafe impl<A: Arch> Platform for Real<A> {
             A::cpu().pending.fetch_or(CpuHead::EARLIER, SeqCst);
         }
     }
+    /// No slice ends before others want the CPU, so this is mostly a look at one number.
+    fn pauses_in_a_wait(at: &mut At<'_, Top>) {
+        <Self as Sys>::pauses(&mut at.lend())
+    }
     fn try_again(tries: u32) -> bool {
         spin_loop();
         // The alarm can wait for so long.

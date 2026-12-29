@@ -159,6 +159,12 @@ carrick_wire::mistakes! {
     /// Waiting on several, leaves only the gate that won.
     AnyStays => ["carrick-sync model::threads::many::any"
         says "I6: a waiter went away while it was in a queue"];
+    /// A thread that waits for several lines up, and nobody hears that somebody waits for this.
+    AWatchAsksNobody => ["carrick-sync model::threads::many::whoever_lines_up_among_several_is_heard"
+        says "I2: somebody waits for what is there"];
+    /// Waiting on many, a thread keeps its CPU until it has gone through all of them.
+    ALongWaitKeepsItsCpu => ["carrick-sync model::threads::many::a_long_wait_gives_way"
+        says "how often a long wait gives way"];
     /// `wait_any` lets an alert hide a ready gate.
     AnyRefusedBlind => ["carrick-sync model::threads::many::any_ready_and_signalled"
         says "a pending signal hid a ready descriptor"];

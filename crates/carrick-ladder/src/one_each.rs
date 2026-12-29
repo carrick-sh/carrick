@@ -448,6 +448,9 @@ unsafe impl Platform for OneEach {
     fn time_was_set(_: &Timers<OneEach>, _: AlarmIs) {
         unreachable!("nobody waits for a time here, and nobody would set the alarm")
     }
+    fn pauses_in_a_wait(at: &mut At<'_, Top>) {
+        <OneEach as Sys>::pauses(&mut at.lend())
+    }
     fn try_again(tries: u32) -> bool {
         OneEach::here_is(Place::HasToWait);
         spin_loop();
