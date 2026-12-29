@@ -2,11 +2,11 @@
 //! from the frames, so one place can check it all.
 use crate::{
     Frames, NoMemory, Pocket, Sys, TakeError,
-    frames::{Got, NotAtOnce, Run, may_run_out, on_its_way},
+    frames::{Got, Need, NotAtOnce, Run, may_run_out, on_its_way},
     free_list::{FreeList, check_poison, poison},
 };
 use carrick_arch::{Arch, Frame, PAGE};
-use carrick_sync::{At, Drain, Errand, HeapL, Hears, Law, Level, Locked, MayAllocate, MaySleep};
+use carrick_sync::{At, Drain, Errand, HeapL, Law, Level, Locked, MayAllocate, MaySleep};
 use carrick_wire::{Count, check, must, wrong};
 use core::{
     alloc::Layout, array, cell::Cell, marker::PhantomData, mem::ManuallyDrop, ptr::NonNull,
@@ -190,13 +190,13 @@ impl<S: Sys> Heap<S> {
         at: &mut At<'_, H>,
         from: &Frames<S>,
         size: Size,
-        hears: Hears,
+        need: Need,
     ) -> Result<Piece<S>, TakeError> {
         if !wrong!(APieceComesUnasked) {
             may_run_out::<S>()?
         }
         from.empties_as_without_memory(at);
-        self.take_asked(at, from, size, hears)
+        self.take_asked(at, from, size, need)
     }
     /// The same if there is one right now, for whoever has a space's list.
     pub(crate) fn take_at_once<H: MaySleep>(
@@ -224,14 +224,14 @@ impl<S: Sys> Heap<S> {
         why: NotAtOnce,
     ) -> Result<Piece<S>, TakeError> {
         why.may_come()?;
-        self.take_asked(at, from, size, Hears::EachKill)
+        self.take_asked(at, from, size, Need::CanDoWithout)
     }
     fn take_asked<H: MayAllocate>(
         &self,
         at: &mut At<'_, H>,
         from: &Frames<S>,
         size: Size,
-        hears: Hears,
+        need: Need,
     ) -> Result<Piece<S>, TakeError> {
         let piece = match self.spare_piece(at, from, size) {
             Some(piece) => piece,
@@ -242,7 +242,7 @@ impl<S: Sys> Heap<S> {
                         .then(|| self.spare_piece(at, from, size))
                         .flatten()
                 };
-                match from.take_one_or(at, hears, again)? {
+                match from.take_one_or(at, need, again)? {
                     Got::Run(run) => self.cut(at, from, size, run),
                     Got::Instead(piece) => piece,
                 }
@@ -455,12 +455,12 @@ pub(crate) enum Room<S: Sys> {
 impl<S: Sys> Room<S> {
     /// It holds anything.
     pub(crate) fn new<H: MayAllocate>(at: &mut At<'_, H>, what: Layout) -> Result<Self, TakeError> {
-        Self::new_as(at, what, Hears::EachKill)
+        Self::new_as(at, what, Need::CanDoWithout)
     }
     pub(crate) fn new_as<H: MayAllocate>(
         at: &mut At<'_, H>,
         what: Layout,
-        hears: Hears,
+        need: Need,
     ) -> Result<Self, TakeError> {
         let memory = S::memory();
         if let Some(size) = Size::of(what) {
@@ -468,14 +468,14 @@ impl<S: Sys> Room<S> {
                 at,
                 &memory.frames,
                 size,
-                hears,
+                need,
             )?));
         }
         let frames = what.size().max(what.align()).div_ceil(PAGE);
         let n = frames.next_power_of_two().trailing_zeros();
         let n = u8::try_from(n).map_err(|_| NoMemory)?;
         may_run_out::<S>()?;
-        Ok(Room::Run(memory.frames.take_run(at, n, hears)?))
+        Ok(Room::Run(memory.frames.take_run(at, n, need)?))
     }
     /// Its owner keeps the memory for as long as the machine lives. So it isn't out.
     pub(crate) fn keep(self) -> NonNull<u8> {
