@@ -1,7 +1,7 @@
 {
   "program": "faults",
   "arch": "aarch64",
-  "program_sha256": "889d7c593f31a477fff10b5847a80f152c648a346269660838f99a70b82282f9",
+  "program_sha256": "a015aa20d398ce8f0ca7437a2882333528aba737e5e17f618e451440db5130cf",
   "args": [
     "order"
   ],
@@ -14,14 +14,14 @@
     "kind": "exited",
     "code": 0
   },
-  "stdout_bytes": 2267,
-  "stdout_sha256": "c1ed3c803a509dd511008d22731033bd1865432e3a709aee1e00e26ec3cff025",
-  "stdout": "the signal has a handler, and is blocked\n  nothing is there\n    it ends with 11\n  no such instruction\n    it ends with 4\n  a breakpoint\n    it ends with 5\nthe signal is ignored\n  nothing is there\n    it ends with 11\n  no such instruction\n    it ends with 4\n  a breakpoint\n    it ends with 5\nthe thread that makes the mistake blocks the signal, and another thread doesn't\n  nothing is there\n    it ends with 11\nnothing is there, and the handler changes nothing\n  it comes back\n    the handler runs 1\n    the handler runs 2\n    it ends with 768\n  it comes back, with SA_RESETHAND\n    the handler runs 1\n    it ends with 11\n  it makes the same mistake\n    the handler runs 1\n    it ends with 11\n  it makes the same mistake, with SA_NODEFER\n    the handler runs 1\n    the handler runs 2\n    it ends with 768\nthe handler mends the page\n  it reads\n    handlers have run 1\n    there is 1\n    it goes on\n    it ends with 0\n  it writes\n    handlers have run 1\n    there is 0\n    it goes on\n    it ends with 0\nSIGUSR1 waits, because it's blocked. Then comes a fault\n    the fault's handler runs\n      waiting are 1\n      10\n    SIGUSR1's handler runs, and mends the page\n      the program counter: the instruction\n    it goes on\n    it ends with 0\nSIGUSR1 and SIGSEGV come at once. The program has sent both to itself\n  SIGSEGV has the code of a sent one\n    a handler can be interrupted\n    a handler begins. Its signal is 10\n      it interrupts another handler 1\n    a handler begins. Its signal is 11\n      it interrupts another handler 0\n    it goes on\n    it ends with 0\n    a handler can't be interrupted\n    a handler begins. Its signal is 11\n      it interrupts another handler 0\n    a handler begins. Its signal is 10\n      it interrupts another handler 0\n    it goes on\n    it ends with 0\n  SIGSEGV has the code of a fault\n    a handler can be interrupted\n    a handler begins. Its signal is 10\n      it interrupts another handler 1\n    a handler begins. Its signal is 11\n      it interrupts another handler 0\n    it goes on\n    it ends with 0\n    a handler can't be interrupted\n    a handler begins. Its signal is 11\n      it interrupts another handler 0\n    a handler begins. Its signal is 10\n      it interrupts another handler 0\n    it goes on\n    it ends with 0\n",
+  "stdout_bytes": 1238,
+  "stdout_sha256": "a4e7cc34e7279b52110a4aa6d096f26402216985f4bdfbc2e6b31ea0db4f30f2",
+  "stdout": "the signal has a handler, and is blocked\n  nothing is there\n    it ends with 11\n  no such instruction\n    it ends with 4\n  a breakpoint\n    it ends with 5\nthe signal is ignored\n  nothing is there\n    it ends with 11\n  no such instruction\n    it ends with 4\n  a breakpoint\n    it ends with 5\nthe thread that makes the mistake blocks the signal, and another thread doesn't\n  nothing is there\n    it ends with 11\nnothing is there, and the handler changes nothing\n  it comes back\n    the handler runs 1\n    the handler runs 2\n    it ends with 768\n  it comes back, with SA_RESETHAND\n    the handler runs 1\n    it ends with 11\n  it makes the same mistake\n    the handler runs 1\n    it ends with 11\n  it makes the same mistake, with SA_NODEFER\n    the handler runs 1\n    the handler runs 2\n    it ends with 768\nthe handler mends the page\n  it reads\n    handlers have run 1\n    there is 1\n    it goes on\n    it ends with 0\n  it writes\n    handlers have run 1\n    there is 0\n    it goes on\n    it ends with 0\nSIGUSR1 waits, because it's blocked. Then comes a fault\n    the fault's handler runs\n      waiting are 1\n      10\n    SIGUSR1's handler runs, and mends the page\n      the program counter: the instruction\n    it goes on\n    it ends with 0\n",
   "stderr_bytes": 0,
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "ade06351e4c9752cdb241cb8cda46d6904cf4eea668d7c240db32b60e9779d82",
+    "by_sha256": "065279d0082f2f886355590596da25a380854cf1fda5bbdd563980d144e9954c",
     "noticed": [
       64,
       98,
@@ -31,11 +31,9 @@
       136,
       167,
       172,
-      178,
       220,
       222,
       226,
-      240,
       260
     ],
     "unnoticed": []
