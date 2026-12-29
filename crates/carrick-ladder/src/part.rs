@@ -798,7 +798,7 @@ jobs:
     const ARM64_STEPS: [&str; 7] = [
         "- run: cargo test --locked -p carrick-ladder --test native -- --nocapture",
         "- run: cargo test --locked -p carrick-linux-abi -- --nocapture",
-        "- run: cargo test --locked -p carrick-wire -p carrick-linux -- --nocapture",
+        "- run: cargo test --locked -p carrick-wire -p carrick-pack -p carrick-linux -- --nocapture",
         "- run: cargo test --locked -p carrick-ladder --test linux -- --nocapture",
         "- run: cargo test --locked -p carrick-soft-arm64 -- --nocapture --test-threads=1",
         "- run: cargo test --locked -p carrick-soft",
