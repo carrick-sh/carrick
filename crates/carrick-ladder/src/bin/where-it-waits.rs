@@ -13,7 +13,7 @@
 //!
 //! A look that failed and a stack that ends too early are counted, and shown first: whoever waits there is in none of the lines below.
 use carrick::{Inside, LaunchSpec, Machine, Running, Stdio, System};
-use carrick_inspect::{KernelImage, Named, Names};
+use carrick_inspect::{KernelImage, Named, Names, StackEnd};
 use carrick_ladder::{
     native::RecordStatus,
     programs::{MEASURED, TIMED, Timed},
@@ -101,6 +101,8 @@ struct Sums {
     states: BTreeMap<State, usize>,
     /// How many CPUs should have answered and didn't, by the reason.
     lost: BTreeMap<String, usize>,
+    /// Where the stacks end that nobody could follow further.
+    cut_at: BTreeMap<String, usize>,
     /// How many rounds came too late to be asked at all.
     left_out: usize,
 }
@@ -125,6 +127,7 @@ impl Sums {
         add(&mut self.found.by, by);
         add(&mut self.states, other.states);
         add(&mut self.lost, other.lost);
+        add(&mut self.cut_at, other.cut_at);
         self.left_out += other.left_out
     }
     fn shows(&self) {
@@ -147,8 +150,8 @@ impl Sums {
         let cut: usize = self.found.cut.values().sum();
         let of = share(cut, in_the_kernel);
         println!("{cut} of {in_the_kernel} stacks in the kernel end too early, {of:.2} %");
-        for (why, count) in &self.found.cut {
-            println!("{count:8}  {why:?}")
+        for (why, count) in most_first(&self.cut_at) {
+            println!("{count:8}  {why}")
         }
         let of = share(waited, in_the_kernel);
         println!("{waited} wait for a lock, {of:.1} % of those in the kernel");
@@ -164,22 +167,30 @@ impl Sums {
         for (lock, count) in locks {
             println!("{count:8} {:5.1} %  {lock}", share(count, waited))
         }
-        println!("by who wanted it:");
-        let mut by: Vec<_> = self.found.by.iter().collect();
-        by.sort_by_key(|(_, count)| Reverse(**count));
-        for (wanted, count) in by {
+        // The same functions may be there for several types, and look alike without them.
+        let (mut of, mut by) = (BTreeMap::new(), BTreeMap::new());
+        for (wanted, count) in &self.found.by {
             let callers: Vec<_> = wanted.callers.iter().map(Named::to_string).collect();
-            let of = wanted.lock.as_ref().map_or_else(String::new, |lock| {
+            let what = wanted.lock.as_ref().map_or_else(String::new, |lock| {
                 let LockLevel(level) = lock.level;
-                format!(", {} at level {level}", lock.of)
+                format!("{} at level {level}", lock.of)
             });
-            let (which, callers) = (which(wanted), callers.join(" < "));
-            println!(
-                "{count:8} {:5.1} %  {which}{of}: {callers}",
-                share(*count, waited)
-            )
+            *by.entry(format!("{what}: {}", callers.join(" < ")))
+                .or_default() += count;
+            *of.entry(what).or_default() += count
+        }
+        for (title, lines) in [("by what it guards", of), ("by who wanted it", by)] {
+            println!("{title}:");
+            for (what, count) in most_first(&lines) {
+                println!("{count:8} {:5.1} %  {what}", share(count, waited))
+            }
         }
     }
+}
+fn most_first(counts: &BTreeMap<String, usize>) -> Vec<(&str, usize)> {
+    let mut all: Vec<_> = counts.iter().map(|(what, n)| (what.as_str(), *n)).collect();
+    all.sort_by_key(|(_, count)| Reverse(*count));
+    all
 }
 fn once(asked: &Asked, image: &KernelImage<'_>, names: &Names) -> Fails<Sums> {
     let machine = Machine::builder(System::from_kernel_file(asked.kernel.clone()));
@@ -220,7 +231,16 @@ fn once(asked: &Asked, image: &KernelImage<'_>, names: &Names) -> Fails<Sums> {
         ..Sums::default()
     };
     for look in &looks.seen {
-        *sums.states.entry(look.state).or_default() += 1
+        *sums.states.entry(look.state).or_default() += 1;
+        if let (StackEnd::Cut(why), Some(last)) = (look.stack.end, look.stack.calls.last()) {
+            let functions = names.at(*last);
+            let last = functions
+                .last()
+                .map_or_else(|| format!("{last:?}"), Named::to_string);
+            let calls = look.stack.calls.len();
+            let at = format!("{why:?} after {calls} at {last}");
+            *sums.cut_at.entry(at).or_default() += 1
+        }
     }
     for lost in &looks.lost {
         let why = match &lost.why {

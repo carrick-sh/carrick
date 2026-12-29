@@ -23,3 +23,6 @@ gimli = { version = "0.34", default-features = false, features = ["read", "std",
 # MIT or Apache-2.0
 rustc-demangle = "0.1"
 sha2 = "0.10"
+
+[dev-dependencies]
+gimli = { version = "0.34", default-features = false, features = ["read", "write"] }
