@@ -202,7 +202,7 @@ fn sleeps() {
             until(|| hears.get() != 0 || time_by(MONOTONIC) > late);
             its.is_over.add()
         });
-        // Between this and the end of its sleep it makes no other call.
+        // Between this and the end of its sleep it makes no other call, so the letter S can only mean that it sleeps in this one.
         sleeps.add();
         let mut status = 0u32;
         let who = must(call(WAIT4, [ANYBODY, &raw mut status as u64, news.asks]));
