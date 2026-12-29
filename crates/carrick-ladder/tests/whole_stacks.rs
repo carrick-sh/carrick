@@ -1,0 +1,188 @@
+//! What the host's own looks at a kernel say (#5429): where its threads sleep, and what a place in it is called.
+//!
+//! The kernel here is the one with the toy in it, and its file has all names in it.
+#![cfg(any(
+    all(target_os = "linux", target_arch = "x86_64"),
+    all(target_os = "linux", target_arch = "aarch64"),
+    all(target_os = "macos", target_arch = "aarch64")
+))]
+use carrick::{Inside, LaunchSpec, Machine, System};
+use carrick_bare::{GUEST_PROFILE, HangLimit, alone, build_kernel_as, build_kernel_with_names};
+use carrick_elf::Elf;
+use carrick_inspect::{
+    Call, Gpa, KernelImage, KernelVa, Line, Named, Names, StackEnd, Threads, Waits,
+};
+use carrick_ladder::{
+    run::{until, watched, within},
+    toy::TOY,
+};
+use carrick_look::{Look, Looker, Running, State};
+use std::{
+    collections::BTreeSet,
+    sync::{Arc, LazyLock},
+};
+
+const OURS: carrick_elf::Machine = if cfg!(target_arch = "x86_64") {
+    carrick_elf::Machine::X86_64
+} else {
+    carrick_elf::Machine::AARCH64
+};
+/// Far longer than any test takes.
+const LIMIT: HangLimit = HangLimit::secs(30);
+static KERNEL: LazyLock<Vec<u8>> =
+    LazyLock::new(|| build_kernel_with_names(GUEST_PROFILE, "carrick-ladder", "kernel-test"));
+
+fn machine() -> Machine {
+    let kernel = System::from_kernel_file(KERNEL.as_slice());
+    let machine = Machine::builder(kernel).cpus(2).memory(64 << 20);
+    watched(machine.start(LIMIT.time() / 2).expect("a machine"))
+}
+/// Its functions, from the innermost one out.
+fn functions(names: &Names, look: &Look) -> Vec<Named> {
+    let calls = look.stack.calls.iter();
+    calls.flat_map(|call| names.at(*call)).collect()
+}
+fn short(functions: &[Named]) -> Vec<&str> {
+    functions.iter().map(Named::short).collect()
+}
+/// A machine, its kernel's names, and whoever looks at it.
+struct Watched {
+    machine: Machine,
+    inside: Inside,
+    looker: Arc<Looker>,
+    names: Names,
+}
+impl Watched {
+    fn new() -> Watched {
+        let machine = machine();
+        let inside = machine.inside().expect("it has started");
+        let image = KernelImage::parse(&KERNEL).expect("our kernel");
+        let looker = Looker::new(&image, inside.ram().clone(), *inside.record());
+        Watched {
+            machine,
+            looker: Arc::new(looker.expect("the same kernel")),
+            inside,
+            names: Names::of(&image).expect("its names"),
+        }
+    }
+    fn until(&self, what: impl FnMut() -> bool) {
+        until(&self.machine, within(LIMIT.time() / 4), what).expect("it comes")
+    }
+}
+
+/// A program that never begins sleeps in its load. One look finds that thread, and its stack has each call from the first one that any thread makes to
+/// the place where it left its CPU.
+#[test]
+fn a_sleeping_thread_has_exactly_its_calls() {
+    LazyLock::force(&KERNEL);
+    alone(LIMIT, || {
+        let all = Watched::new();
+        let program = all.machine.run(LaunchSpec::new(TOY, Vec::new()));
+        let program = program.expect("a launch");
+        let mut found = None;
+        all.until(|| {
+            all.looker.at_threads(all.inside.now().expect("it runs"));
+            let mut looks = all.looker.taken().seen.into_iter();
+            found = looks.find(|look| {
+                let functions = functions(&all.names, look);
+                let loads = |named: &Named| named.is_in("carrick-ladder/src/toy.rs");
+                look.state == State::Sleeps && functions.iter().any(loads)
+            });
+            found.is_some()
+        });
+        let look = found.expect("just now");
+        let functions = functions(&all.names, &look);
+        let says: Vec<_> = functions.iter().map(Named::to_string).collect();
+        let short = short(&functions);
+        let ends = [short.first(), short.last()];
+        assert_eq!(
+            ends,
+            [Some(&"switched"), Some(&"begin")],
+            "exactly its calls: {says:#?}"
+        );
+        assert_eq!(look.stack.end, StackEnd::Whole, "{says:#?}");
+        // The compiler decides what else is in between, such as a way to the next thread.
+        let mut left = short.iter();
+        for wanted in ["wait", "load", "live"] {
+            assert!(left.any(|is| *is == wanted), "no {wanted}: {says:#?}");
+        }
+        drop(program);
+    })
+}
+/// Whoever reads a thread's stack from outside asks before and after how many turns on a CPU it has had. The kernel's own thread sleeps until
+/// somebody launches a program, and sleeps again after that. In between it had a turn.
+#[test]
+fn a_turn_on_a_cpu_leaves_a_trace() {
+    LazyLock::force(&KERNEL);
+    alone(LIMIT, || {
+        let all = Watched::new();
+        let image = KernelImage::parse(&KERNEL).expect("our kernel");
+        let threads = Threads::of(&image).expect("it says where they are");
+        let free = Gpa(all.inside.record().free_base);
+        // The turns of the first thread, once there are so many threads and that one sleeps.
+        let turns = |many: usize| {
+            let mut turns = None;
+            all.until(|| {
+                let looks = threads.look(&Running(all.inside.ram()), free);
+                let first = looks.off.first().filter(|_| looks.off.len() == many);
+                let first = first.filter(|first| first.waits == Waits::ForAWake);
+                turns = first.map(|first| first.turns);
+                turns.is_some()
+            });
+            turns.expect("just now")
+        };
+        let before = turns(1);
+        let program = all.machine.run(LaunchSpec::new(TOY, Vec::new()));
+        let after = turns(2);
+        assert!(
+            after > before,
+            "a turn that nobody can see: {before}, {after}"
+        );
+        drop(program);
+    })
+}
+/// The compiler mixes code of several functions, and a line may be another file's than the function that it stands in. All functions here are of one
+/// module, by the linker's names for them, so all of them stand in its file.
+#[test]
+fn each_function_has_one_file() {
+    /// As the linker writes `carrick_guest_linux::args::`.
+    const MODULE: &[u8] = b"_ZN19carrick_guest_linux4args";
+    const FILE: &str = "carrick-guest-linux/src/args.rs";
+    let kernel = "carrick-kernel-linux";
+    let kernel = build_kernel_with_names("release", kernel, kernel);
+    let elf = Elf::parse(&kernel, OURS).expect("a kernel");
+    let names = KernelImage::parse(&kernel).and_then(|image| Names::of(&image));
+    let names = names.expect("its names");
+    let (mut others, mut mixed) = (BTreeSet::new(), 0);
+    for (symbol, _) in elf.symbols().filter(|(_, name)| name.starts_with(MODULE)) {
+        for at in symbol.at.0..symbol.at.0 + symbol.len {
+            let mut functions = names.at(Call::At(KernelVa(at)));
+            // The others have been put into this one.
+            let Some(own) = functions.pop() else { continue };
+            let elsewhere =
+                |line: &Line| own.declared.as_ref().is_some_and(|d| d.file != line.file);
+            mixed += usize::from(own.line.as_ref().is_some_and(elsewhere));
+            if !own.is_in(FILE) {
+                others.insert(own.to_string());
+            }
+        }
+    }
+    assert_eq!(others, BTreeSet::new(), "in which files one function is");
+    assert!(
+        mixed > 0,
+        "no line is another file's, so this test sees nothing"
+    );
+}
+/// A shipped kernel has no names in its file. The one with names is built apart, and it has to be the same kernel, or each address would mean
+/// something else.
+#[test]
+fn a_file_with_names_is_the_same_kernel() {
+    let kernel = "carrick-kernel-linux";
+    let ships = build_kernel_as("release", kernel, kernel);
+    let named = build_kernel_with_names("release", kernel, kernel);
+    let [ships, named] = [&ships, &named].map(|file| {
+        let image = KernelImage::parse(file).expect("a kernel");
+        image.id()
+    });
+    assert_eq!(ships, named, "a machine loads other bytes");
+}

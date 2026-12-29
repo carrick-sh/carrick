@@ -1,24 +1,26 @@
 //! Threads, and what kernel code running on one can reach.
 use crate::{
-    ContainerNr, CpuSet, First, Kernel, Kill, Launch, LeftAt, Moved, Process, ThisCpu, ThreadRole,
-    Trouble, WallWaiters, drain_here,
+    ContainerNr, CpuSet, First, Kernel, Kill, Launch, LeftAt, Moved, Process, Seat, ThisCpu,
+    ThreadRole, Trouble, WallWaiters, drain_here,
     process::{Borrowed, Goes, Lent, Sole},
     trace::{count, trace},
     worked::{Share, Usage},
 };
 use carrick_arch::{Access, Arch, CpuId, PAGE, Rights, Trap, UserOp, UserRegs, UserVa};
 use carrick_mem::{
-    AccessError, Bytes, NoMemory, NotTaken, Note, Pooled, Ref, Refusal, Space, SpaceNr, Staying,
-    Sys, TouchError, Transfer, Unfilled, UserRange, Whose,
+    AccessError, Bytes, NoMemory, NotTaken, Note, Pool, Pooled, Ref, Refusal, Space, SpaceNr,
+    Staying, Sys, TouchError, Transfer, Unfilled, UserRange, Whose,
 };
 use carrick_sync::{
     Alert, Alerts, At, AtomPtr, AtomU64, Current, Drain, Gate, Keep, Killed, Law, Level, Locked,
     MembersL, Node, ObjectL, Observer, Top, Word,
 };
-use carrick_wire::{Count, Doing, End, Errand, Event, Out, Racy, Stumble, check, must, wrong};
+use carrick_wire::{
+    Count, Doing, End, Errand, Event, Out, Racy, Stumble, ThreadMap, check, must, wrong,
+};
 use core::{
     marker::PhantomData,
-    mem::ManuallyDrop,
+    mem::{ManuallyDrop, offset_of},
     num::NonZeroUsize,
     ops::Deref,
     ptr::null_mut,
@@ -71,6 +73,17 @@ pub struct Thread<S: Sys> {
     pub(crate) note: Note<S>,
     /// Only a build with planted mistakes keeps anything there.
     pub(crate) errand: Errand,
+}
+impl<S: Sys<Seat = Seat>> Thread<S> {
+    /// Fills in what `map` says of each thread.
+    pub(crate) const fn shown_to(map: &mut ThreadMap) {
+        let behind = Pool::<Thread<S>>::BEHIND_ITS_LINKS;
+        map.list = Pool::<Thread<S>>::LIST as u64;
+        map.after = Pool::<Thread<S>>::AFTER as u64;
+        map.before = Pool::<Thread<S>>::BEFORE as u64;
+        map.id = (behind + offset_of!(Thread<S>, id)) as u64;
+        Seat::shown_to(map, behind + offset_of!(Thread<S>, word) + Word::<S>::SEAT);
+    }
 }
 /// What a thread runs, on whose behalf.
 pub(crate) struct Program<S: Sys> {

@@ -2,7 +2,11 @@
 use crate::Sys;
 use carrick_sync::{At, Drain, HeapL, Law, Level, Locked};
 use carrick_wire::check;
-use core::{cell::Cell, ptr::NonNull};
+use core::{
+    cell::Cell,
+    mem::offset_of,
+    ptr::{self, NonNull},
+};
 
 /// Lies right in front of an object, and leads to the one made before it and the one made after it. The list
 /// itself has one too: its `after` is the first object, and its `before` the last. Only the list's lock lets
@@ -15,6 +19,9 @@ pub(crate) struct Links {
 // SAFETY: they are used under the lock of their list.
 unsafe impl Send for Links {}
 impl Links {
+    /// Bare: counts of bytes, both of them.
+    pub(crate) const BEFORE: usize = offset_of!(Links, before);
+    pub(crate) const AFTER: usize = offset_of!(Links, after);
     /// Of a list with nobody in it.
     pub(crate) fn new() -> Links {
         Links {
@@ -55,6 +62,14 @@ pub(crate) trait List: Sync {
 }
 /// The ends of a list, on machine `S`.
 pub(crate) struct Live<S: Sys>(pub(crate) Locked<Links, HeapL, S>);
+impl<S: Sys> Live<S> {
+    /// For whoever only wants to know where they are.
+    pub(crate) fn ends(&self) -> *mut Links {
+        let list = ptr::from_ref(self).cast_mut();
+        list.wrapping_byte_add(Locked::<Links, HeapL, S>::VALUE)
+            .cast()
+    }
+}
 impl<S: Sys> List for Live<S> {
     unsafe fn join(&self, at: &mut At<'_, Drain>, new: NonNull<Links>) {
         self.0.with(at, |ends, _| {

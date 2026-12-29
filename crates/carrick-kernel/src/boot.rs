@@ -24,10 +24,11 @@ use carrick_sync::{
     SpinLock, Top,
 };
 use carrick_wire::{
-    BootRecord, CrashRecord, KERNEL_NEEDS, MAX_CPUS, Out, Seed, SlotTable, WallClock, check, index,
-    must, wrong,
+    BootRecord, CrashRecord, KERNEL_NEEDS, MAX_CPUS, Out, Seed, SlotTable, ThreadMap, WallClock,
+    check, index, must, wrong,
 };
 use core::{
+    mem::offset_of,
     num::NonZeroU64,
     ptr::NonNull,
     sync::atomic::{
@@ -382,6 +383,24 @@ struct Home<A: Arch> {
     kernel: &'static Kernel<Real<A>>,
     /// Each CPU writes its own.
     desks: [Desk<A>; MAX_CPUS],
+}
+/// For a kernel file's own section: see [`ThreadMap`].
+pub const fn thread_map<A: Arch>() -> ThreadMap {
+    let mut map = ThreadMap {
+        kernel: offset_of!(Home<A>, kernel) as u64,
+        threads: offset_of!(Kernel<Real<A>>, threads) as u64,
+        list: 0,
+        after: 0,
+        before: 0,
+        id: 0,
+        saved: 0,
+        turns: 0,
+        state: 0,
+        away: 0,
+        queued: 0,
+    };
+    Thread::<Real<A>>::shown_to(&mut map);
+    map
 }
 impl<A: Arch> Home<A> {
     fn at(record: &BootRecord) -> NonNull<Self> {

@@ -394,4 +394,6 @@ carrick_wire::mistakes! {
     AnIdleCpuTakesItsAlarmBack => [
         "carrick-ladder threads::an_idle_cpu_keeps_its_alarm" says "alarms for 20 programs and as many sleeps",
         "carrick-ladder threads::a_pipe_writes_no_extra_alarm" says "pipe rounds write one alarm"];
+    /// A thread gets a CPU, and nobody outside can see that. So a tool on the host takes a stack for whole that changed while it read it.
+    ATurnLeavesNoTrace => ["carrick-ladder a_turn_on_a_cpu_leaves_a_trace" says "a turn that nobody can see"];
 }

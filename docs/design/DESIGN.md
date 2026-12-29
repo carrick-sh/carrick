@@ -58,6 +58,8 @@ carrick-kvm | -hvf | -soft-*  <==========>   carrick-cpu-x86 | -arm64
 | `carrick-linux-abi` | numbers, structures, signal frames per CPU (leaf) | wire, elf, arch, the CPU leaves |
 | `carrick-guest-linux` | the Linux personality | everything above |
 | `carrick-machine` | backend trait, RAM, CPU threads, loader | wire, elf |
+| `carrick-inspect` | reads a kernel's memory from outside, of a machine that runs or of a file: address spaces, stacks, names. For the tracer and the debugger *(#5429)* | machine, elf, wire; from outside, `gimli`, `addr2line`, `rustc-demangle` and `sha2` |
+| `carrick-look` | where the threads of a running machine sleep: the tracer's looks *(#5429)* | inspect, machine, wire |
 | `carrick-kvm`, `-hvf` | hypervisor adapters (leaves) | machine, cpu-model, wire |
 | `carrick` | embedding API, streams, reactor | machine, backends, wire; from outside, `libc` |
 | `carrick-linux` | host side: Linux container builder, and the packer of images. Its build script builds `carrick-kernel-linux` and takes the file in, which Cargo and `layers.rs` can't see | carrick, linux-abi, wire |
