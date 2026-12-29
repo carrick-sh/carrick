@@ -79,7 +79,12 @@ unsafe fn install_child_handler() {
 
 unsafe fn wait_parent_signal(expected: i32, empty: &libc::sigset_t) {
     while PARENT_SIGNAL.load(Ordering::SeqCst) != expected {
-        libc::sigsuspend(empty);
+        let r = libc::sigsuspend(empty);
+        assert_eq!(r, -1);
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::EINTR)
+        );
     }
 }
 
@@ -168,7 +173,12 @@ unsafe fn run_pidfd_case(empty: &libc::sigset_t) -> bool {
         assert_eq!(wrote, 1);
         must(libc::close(ready_w));
         while CHILD_SIGNAL.load(Ordering::SeqCst) != libc::SIGUSR1 {
-            libc::sigsuspend(empty);
+            let r = libc::sigsuspend(empty);
+            assert_eq!(r, -1);
+            assert_eq!(
+                std::io::Error::last_os_error().raw_os_error(),
+                Some(libc::EINTR)
+            );
         }
         libc::_exit((CHILD_VALUE.load(Ordering::SeqCst) != PAYLOAD) as i32);
     }

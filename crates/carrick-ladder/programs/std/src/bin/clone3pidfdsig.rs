@@ -92,7 +92,12 @@ fn main() {
             must(libc::close(ready_w));
 
             while CODE.load(Ordering::SeqCst) == 0 {
-                libc::sigsuspend(&empty);
+                let r = libc::sigsuspend(&empty);
+                assert_eq!(r, -1);
+                assert_eq!(
+                    std::io::Error::last_os_error().raw_os_error(),
+                    Some(libc::EINTR)
+                );
             }
             let result = [CODE.load(Ordering::SeqCst), VALUE.load(Ordering::SeqCst)];
             let wrote = must(libc::write(
