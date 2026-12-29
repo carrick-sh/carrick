@@ -1,0 +1,203 @@
+//! A process's alarm rings at one CPU's clock, and meanwhile somebody else sets it, hears it, or ends the process (`SLICE5.md`, 5.8).
+//!
+//! The process has one thread. What another thread of it would do, the second CPU does by the process's own entry. That CPU has a clock of its own.
+//! A second is one tick here.
+use super::{
+    family::{Its, leaves, runs},
+    linux_family::Member,
+    machine::{beside, it_is, join_all, kernel},
+    platform::{Loom, World, drain, has_the_second_clock, top, whole},
+    signal::{ForThread, Next, Nth},
+};
+use carrick_kernel::Cx;
+use carrick_linux_abi::{Interval, SigAction, Signal};
+use carrick_mem::Ref;
+use carrick_sync::{Platform, Ticks};
+use core::time::Duration;
+
+carrick_kernel::scenarios! {
+    a_late_ring_beside_a_new_time = || with_clocks(beside_a_new_time::<SHIPS>), None;
+    a_ring_beside_a_later_time = || with_clocks(beside_a_later_time::<SHIPS>), None;
+    a_taken_alarm_beside_its_end = || with_clocks(taken_beside_its_end::<SHIPS>), None;
+    a_late_handler_keeps_the_beat = || with_clocks(a_late_handler::<SHIPS>), None;
+    an_end_long_before_its_alarm = || with_clocks(long_before::<SHIPS>), None;
+    a_ring_beside_the_end_of_its_process = || with_clocks(beside_an_end::<SHIPS>), None;
+}
+
+type Cpu<'a, 'b, const SHIPS: bool> = &'a mut Cx<'b, Loom<SHIPS>>;
+type Process<const SHIPS: bool> = Ref<Member<Loom<SHIPS>>>;
+const SECOND: Duration = Duration::from_secs(1);
+
+/// The clocks are there until every thread has ended.
+fn with_clocks<const SHIPS: bool>(scenario: impl Fn(Clocks<SHIPS>)) {
+    scenario(Clocks(World::new()))
+}
+struct Clocks<const SHIPS: bool>(#[expect(dead_code)] std::sync::Arc<World<SHIPS>>);
+
+/// The alarm comes in so many seconds, and then every second. `None` stops it.
+fn sets<const SHIPS: bool>(who: &Process<SHIPS>, left: Option<u64>) {
+    let new = left.map_or(Interval::default(), |left| Interval {
+        every: SECOND,
+        left: Duration::from_secs(left),
+    });
+    ForThread::new(who, Nth::FIRST).sets_real_timer(&mut top(), kernel::<SHIPS>(), new);
+}
+/// What `getitimer` says.
+fn asks<const SHIPS: bool>(who: &Process<SHIPS>) -> Interval {
+    ForThread::new(who, Nth::FIRST).real_timer(&mut top(), kernel::<SHIPS>())
+}
+/// It's so late, and this CPU's clock hears of it.
+fn rings_at<const SHIPS: bool>(now: u64) {
+    it_is(Ticks(now));
+    Loom::<SHIPS>::clock().tick(&mut top(), Ticks(now));
+    drain()
+}
+fn has_a_handler<const SHIPS: bool>(who: &Process<SHIPS>) {
+    let catches = SigAction {
+        handler: 0x1000.into(),
+        ..SigAction::NONE
+    };
+    who.signals.wants(&mut top(), Signal::SIGALRM, catches);
+}
+/// Whether its handler hears one now.
+fn hears<const SHIPS: bool>(cx: Cpu<'_, '_, SHIPS>, who: &Process<SHIPS>) -> bool {
+    let (process, kernel) = (cx.process(), cx.kernel());
+    match ForThread::new(who, Nth::FIRST).takes(&mut cx.at, process, kernel) {
+        Next::Nothing => false,
+        Next::Runs(taken) => taken.signal == Signal::SIGALRM,
+        Next::Stops | Next::HasToStand | Next::Stands | Next::Ends(_) => {
+            panic!("a handler is all that it has")
+        }
+    }
+}
+/// Nobody sets it any more. It comes again and again, one at a time, and once it's stopped it never does.
+fn keeps_coming<const SHIPS: bool>(cx: Cpu<'_, '_, SHIPS>, its: &Its<Loom<SHIPS>>) {
+    let who = its.member();
+    // One may wait already. Whoever hears it sets the timer again.
+    hears(cx, who);
+    for now in [100, 200] {
+        it_is(Ticks(now));
+        assert_ne!(
+            asks(who).left,
+            Duration::ZERO,
+            "its signal is still to come, and it looks as if it were off"
+        );
+        rings_at::<SHIPS>(now);
+        assert!(hears(cx, who), "it doesn't come any more");
+        assert!(!hears(cx, who), "it comes twice");
+    }
+    sets(who, None);
+    rings_at::<SHIPS>(300);
+    assert!(!hears(cx, who), "it was stopped, and comes");
+    assert_eq!(asks(who), Interval::default(), "it was stopped");
+    leaves(cx, its)
+}
+
+/// It's set to 5 at the first CPU, and that one rings. Meanwhile the second one sets it to a second from now, and that has come too before the first
+/// CPU's call has the lock. So that call rings for the new time, and then somebody hears it and sets it again.
+fn beside_a_new_time<const SHIPS: bool>(_: Clocks<SHIPS>) {
+    runs::<SHIPS>(|cx, its| {
+        let who = its.member();
+        has_a_handler(who);
+        sets(who, Some(5));
+        let other = who.clone();
+        beside::<SHIPS>(move || {
+            has_the_second_clock();
+            sets(&other, Some(1));
+            rings_at::<SHIPS>(6);
+            drop(other)
+        });
+        rings_at::<SHIPS>(5);
+        hears(cx, who);
+        join_all::<SHIPS>();
+        // It may still stand at the other CPU's clock, which won't tick any more. So it's set once more here.
+        sets(who, Some(1));
+        keeps_coming(cx, its)
+    })
+}
+/// The second CPU sets it to a time that is far away. A ring that comes late doesn't count for that one.
+fn beside_a_later_time<const SHIPS: bool>(_: Clocks<SHIPS>) {
+    runs::<SHIPS>(|cx, its| {
+        let who = its.member();
+        has_a_handler(who);
+        sets(who, Some(5));
+        let other = who.clone();
+        beside::<SHIPS>(move || {
+            has_the_second_clock();
+            sets(&other, Some(50));
+            drop(other)
+        });
+        rings_at::<SHIPS>(5);
+        join_all::<SHIPS>();
+        let left = asks(who).left;
+        assert!(
+            left >= Duration::from_secs(45),
+            "it rang for a time that was gone: {left:?} are left"
+        );
+        // The old one may have come before the new one was set. Taking that signal changes nothing.
+        hears(cx, who);
+        assert_eq!(asks(who).left, left, "an old alarm has moved the new one");
+        sets(who, Some(1));
+        keeps_coming(cx, its)
+    })
+}
+/// It has rung, and its signal waits. One thread takes that for its handler, and another one stops the timer. It stays off, whoever comes first.
+fn taken_beside_its_end<const SHIPS: bool>(_: Clocks<SHIPS>) {
+    runs::<SHIPS>(|cx, its| {
+        let who = its.member();
+        has_a_handler(who);
+        sets(who, Some(5));
+        rings_at::<SHIPS>(5);
+        let other = who.clone();
+        beside::<SHIPS>(move || {
+            has_the_second_clock();
+            sets(&other, None);
+            drop(other)
+        });
+        assert!(hears(cx, who), "it has rung");
+        join_all::<SHIPS>();
+        assert_eq!(asks(who), Interval::default(), "it was stopped");
+        rings_at::<SHIPS>(100);
+        assert!(!hears(cx, who), "it was stopped, and comes");
+        leaves(cx, its)
+    })
+}
+/// It comes at 5, and every 10 seconds after that. Its handler runs at 17, so the one at 15 is missed, and the next is the one at 25.
+fn a_late_handler<const SHIPS: bool>(_: Clocks<SHIPS>) {
+    runs::<SHIPS>(|cx, its| {
+        let who = its.member();
+        has_a_handler(who);
+        let ten = Interval {
+            every: 10 * SECOND,
+            left: 5 * SECOND,
+        };
+        ForThread::new(who, Nth::FIRST).sets_real_timer(&mut top(), kernel::<SHIPS>(), ten);
+        rings_at::<SHIPS>(5);
+        it_is(Ticks(17));
+        assert_eq!(asks(who).left, Duration::ZERO, "it stands still");
+        assert!(hears(cx, who), "it has rung");
+        assert_eq!(asks(who).left, 8 * SECOND, "it has lost its beat");
+        sets(who, None);
+        leaves(cx, its)
+    })
+}
+/// No clock ever gets there, and nothing of the process is left all the same.
+fn long_before<const SHIPS: bool>(_: Clocks<SHIPS>) {
+    runs::<SHIPS>(|cx, its| {
+        sets(its.member(), Some(1000));
+        leaves(cx, its)
+    })
+}
+/// The first CPU's clock has the alarm of a process that ends on the second one. Nothing of it is left once both have come to rest.
+fn beside_an_end<const SHIPS: bool>(_: Clocks<SHIPS>) {
+    runs::<SHIPS>(|cx, its| {
+        let who = its.member();
+        sets(who, Some(5));
+        let other = who.clone();
+        beside::<SHIPS>(move || {
+            rings_at::<SHIPS>(5);
+            drop(other)
+        });
+        leaves(cx, its)
+    })
+}

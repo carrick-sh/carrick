@@ -19,8 +19,8 @@ use carrick_linux_abi::{
 };
 use carrick_mem::{Map, NoMemory, Pool, Pooled, Ref, Row, Sys, Vacant};
 use carrick_sync::{
-    Alert, At, AtomU64, Current, Drain, Ended, FamilyL, Gate, Killed, Law, Level, Locked, ObjectL,
-    State, Top, Until,
+    Alert, At, AtomU64, Clock, Current, Drain, Ended, FamilyL, Gate, Killed, Law, Level, Locked,
+    ObjectL, Observer, State, Timer, Top, Until,
 };
 use carrick_wire::{InARow, check, low_half, must, stop};
 use core::{
@@ -92,6 +92,7 @@ impl<S: Sys> Families<S> {
             begins: Gate::new(MayBegin(true)),
             children: Gate::new(Children::new()),
             signals,
+            timer: Timer::new(),
             about,
         };
         Ref::new(at, &self.members, member)
@@ -998,7 +999,7 @@ impl<S: Sys> Known<S> {
     /// over before the next one begins. All of that needs the family's lock anyway, so it costs no time that anybody else could have used.
     fn leaves(&mut self, at: &mut At<'_, FamilyL>, who: &Member<S>, how: Status) -> AHold<S> {
         let mut hold = AHold::BEGINS;
-        who.signals.are_over(at);
+        who.signals.are_over(at, &who.timer);
         let is_its = |leaving: &Leaving<S>| ptr::eq(&raw const *leaving.who, who);
         if !self.leaving.as_ref().is_some_and(is_its) {
             if !self.knows(who) {
@@ -1257,8 +1258,27 @@ pub(crate) struct Member<S: Sys> {
     children: Gate<Children<S>, ObjectL, S>,
     /// Whoever sends it a signal finds it in the family, so they are here.
     pub(crate) signals: signal::OfProcess<S>,
+    /// Where its alarm waits for its time. What it's set to is with the signals, and whoever changes it has their lock.
+    pub(crate) timer: Timer<S>,
     /// The same goes for whoever asks about it.
     pub(crate) about: Ref<About<S>>,
+}
+/// The time of its alarm has come, or that of an earlier one: setitimer(2).
+impl<S: Sys> Observer<Clock> for Member<S> {
+    type Ref = Ref<Self>;
+    fn granted(this: &Ref<Self>, at: &mut At<'_, Drain>, (): ()) {
+        let mut heard = Heard::NOTHING;
+        this.family.known.with(at, |known, at| {
+            let found = known.knows(this).then(|| known.found_one(this.pid));
+            let Some(Some(Found::Lives { member, process })) = found else {
+                return;
+            };
+            let mut budget = signal::Budget::of_one_hold();
+            let sent = member.signals.rings(at, process, member, &mut budget);
+            known.has_heard(at, member, sent, (&mut budget, &mut heard))
+        });
+        heard.finishes(at, signal::goes_on_at_once)
+    }
 }
 impl<S: Sys> Pooled for Member<S> {
     fn last(&mut self, _: &mut At<'_, Drain>) {}

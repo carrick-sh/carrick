@@ -88,7 +88,7 @@ fn does(at: &mut At<'_, Top>, it: &OfProcess<Fake>, step: &Step<'_>) -> Option<S
         match now {
             Now::Nothing => None,
             Now::Ends(signal) => Some(signal),
-            Now::TakeIt(_) => match all.takes(Nth::FIRST) {
+            Now::TakeIt(_) => match all.takes(Nth::FIRST).0 {
                 Next::Ends(signal) => Some(signal),
                 Next::Nothing => None,
                 Next::Runs { .. } => panic!("nobody has a handler"),
@@ -613,7 +613,7 @@ fn a_stop_is_void_after_sigcont() {
             it.finishes_alone(at, comes, others_go_first::<Fake>);
             let more = it.is_sent_one(at, Signal::SIGCONT, To::Process);
             assert!(!more.is_over(), "SIGCONT clears more than 64 threads");
-            let next = it.all.with(at, |all, _| all.takes(last));
+            let next = it.all.with(at, |all, _| all.takes(last).0);
             it.finishes_alone(at, more, others_go_first::<Fake>);
             drop(it);
             own_errands(&mut at.lend());
@@ -659,7 +659,7 @@ fn a_halt_comes_before_everything() {
             let child = it.copy(at, other).expect("memory");
             assert!(child.is_none(), "a fork, and its process has to stand");
             assert!(it.is_sent_one(at, usr1, To::Thread(other)).is_over());
-            let next = |at: &mut At<'_, Top>| it.all.with(at, |all, _| all.takes(other));
+            let next = |at: &mut At<'_, Top>| it.all.with(at, |all, _| all.takes(other).0);
             assert!(matches!(next(at), Next::HasToStand), "a handler runs, and its process has to stand");
             let all_stand = family.with(at, |_, at| it.stands(at, other));
             assert!(all_stand.is_none(), "the first one doesn't yet");
@@ -922,7 +922,7 @@ impl Crowd {
             if sleeps {
                 return all.sleeps_deeper(who).1;
             }
-            while let Next::Runs(_) = all.takes(who) {}
+            while let Next::Runs(_) = all.takes(who).0 {}
             SignalSet::EMPTY
         });
         self.passes_on(at, who, orphan)

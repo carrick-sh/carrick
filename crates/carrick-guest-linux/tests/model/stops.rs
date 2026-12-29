@@ -11,7 +11,7 @@ use super::{
     linux_family::{Begins, Got},
     machine::{beside, join_all, on_pause, reach, run_the_last, runs_beside, wait_for},
     platform::{Loom, top, whole},
-    signal::{Nth, SIGNAL, To, WaitSignal},
+    signal::{ItsTimer, Nth, SIGNAL, To, WaitSignal},
 };
 use carrick_kernel::Cx;
 use carrick_linux_abi::{
@@ -227,7 +227,10 @@ fn beside_a_fork<const SHIPS: bool>() {
                 cx.me.word().take_attention();
                 let (process, thread) = (cx.process(), cx.thread());
                 let signals = &its.member().signals;
-                let next = signals.takes_for_wait(&mut cx.at, its.called().nth(), process, thread);
+                let (kernel, member) = (cx.kernel(), its.member());
+                let timer = ItsTimer { kernel, member };
+                let nth = its.called().nth();
+                let next = signals.takes_for_wait(&mut cx.at, nth, process, thread, &timer);
                 assert!(
                     !matches!(next, WaitSignal::Ends(_)),
                     "a stop ends no process"
