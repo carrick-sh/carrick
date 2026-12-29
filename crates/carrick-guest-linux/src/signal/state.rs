@@ -1972,6 +1972,9 @@ impl<S: Sys> OfProcess<S> {
             if wakes && !wrong!(ASleepOverWhatWaits) {
                 thread.post(at, SIGNAL)
             }
+            if wrong!(AShortMaskIsNobodysNews) {
+                return SignalSet::EMPTY;
+            }
             for_process.and(next.without(before))
         });
         self.pass_on_signals(at, nth, orphan, others_go_first::<S>);
@@ -2093,7 +2096,11 @@ impl<S: Sys> OfProcess<S> {
             let one = all.one_mut(nth);
             let changed = one.can_take == CanTake::Any;
             one.can_take = CanTake::OnlyFatal;
-            let signals = for_process.without(one.held_back);
+            let signals = if wrong!(AFirmSleepIsNobodysNews) {
+                SignalSet::EMPTY
+            } else {
+                for_process.without(one.held_back)
+            };
             let mut phase = Phase::Over;
             if !signals.is_empty() && !wrong!(NobodyPassesItOn) {
                 phase = Phase::PassesOn {
@@ -2161,6 +2168,9 @@ impl<S: Sys> OfProcess<S> {
             next = next.without(SignalSet::unstoppable());
             one.held_back = next;
             one.before = None;
+            if wrong!(AHandlersMaskIsNobodysNews) {
+                return SignalSet::EMPTY;
+            }
             for_process.and(next.without(prev))
         });
         self.pass_on_signals(at, nth, orphan, others_go_first::<S>);
@@ -2188,6 +2198,9 @@ impl<S: Sys> OfProcess<S> {
                 && !wrong!(NobodyLooksAfterAHandler)
             {
                 thread.post(at, SIGNAL);
+            }
+            if wrong!(TheWayBackIsNobodysNews) {
+                return SignalSet::EMPTY;
             }
             for_process.and(kept.without(prev))
         });
