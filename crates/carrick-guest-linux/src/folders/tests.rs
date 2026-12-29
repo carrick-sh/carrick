@@ -1031,3 +1031,170 @@ fn two_wait_for_a_folder_and_one_sleeps() {
         },
     )
 }
+
+/// Listing the root of a mounted tree (`getdents64`) keeps `..` inside the mount's own tree
+/// (its own root inode) instead of crossing the mount border to the outer parent folder.
+#[test]
+fn dots_at_mount_top_stay_in_the_mount() {
+    use crate::{
+        linux::Linux,
+        node::{Mounts, Node},
+    };
+    use carrick_files::{Name, Writable};
+    use carrick_kernel::{
+        AllIdle, Cx, Exiting, Finding, Launch, Personality, Real, Roles, ThreadRole, Trouble, run,
+    };
+    use carrick_ladder::fake_cpu::FakeCpu;
+    use carrick_linux_abi::{LINUX, Position};
+    use carrick_mem::{Pool, Pooled, Ref};
+    use carrick_sync::{Alerts, At, Drain, Top};
+    use carrick_wire::{PersonalityName, StartError};
+    use core::ops::ControlFlow::Continue;
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+
+    static CHECKED: AtomicBool = AtomicBool::new(false);
+    struct CheckDots {
+        linux: Linux<Real<FakeCpu>>,
+        threads: Pool<CheckThread>,
+    }
+    struct CheckThread {
+        linux: &'static Linux<Real<FakeCpu>>,
+        inner: Ref<dyn ThreadRole<Real<FakeCpu>>>,
+    }
+    impl Pooled for CheckDots {
+        fn last(&mut self, _: &mut At<'_, Drain>) {}
+    }
+    impl Pooled for CheckThread {
+        fn last(&mut self, _: &mut At<'_, Drain>) {}
+    }
+    impl Personality<Real<FakeCpu>> for CheckDots {
+        fn name(&self) -> PersonalityName {
+            LINUX
+        }
+        fn admit(
+            &'static self,
+            at: &mut At<'_, Top>,
+            what: &Launch<Real<FakeCpu>>,
+        ) -> Result<Roles<Real<FakeCpu>>, StartError> {
+            let Roles { process, thread } = self.linux.admit(at, what)?;
+            let wrapped = Ref::new(
+                at,
+                &self.threads,
+                CheckThread {
+                    linux: &self.linux,
+                    inner: thread,
+                },
+            )?;
+            let thread = carrick_mem::as_dyn!(wrapped, dyn ThreadRole<Real<FakeCpu>>);
+            Ok(Roles { process, thread })
+        }
+        fn audit(&self, idle: &mut AllIdle<'_, Real<FakeCpu>>) -> Result<(), Finding> {
+            self.linux.audit(idle)
+        }
+    }
+    impl ThreadRole<Real<FakeCpu>> for CheckThread {
+        fn load(
+            &self,
+            cx: &mut Cx<'_, Real<FakeCpu>>,
+            what: &Launch<Real<FakeCpu>>,
+        ) -> Result<(), StartError> {
+            let outer_img = what.image.expect("outer image");
+            let outer_root = Node::root_of(outer_img).expect("outer root");
+            let mut mounts = Mounts::new(outer_root.clone(), Writable::No);
+            let top = mounts.root();
+            let probe = self.linux.thread_with_mounts(
+                &mut cx.at,
+                what,
+                Mounts::new(outer_root.clone(), Writable::No),
+            )?;
+            let a_place = mounts
+                .lookup_by(
+                    &mut crate::load::Steps::new(cx, &probe),
+                    &top,
+                    Name::new(b"a").expect("a"),
+                )
+                .expect("lookup a")
+                .expect("/a exists");
+            mounts
+                .mount(
+                    &mut cx.at,
+                    a_place.clone(),
+                    Name::new(b"sub").expect("sub"),
+                    outer_root,
+                    Writable::No,
+                )
+                .expect("mount on /a/sub");
+            let sub = mounts
+                .lookup_by(
+                    &mut crate::load::Steps::new(cx, &probe),
+                    &a_place,
+                    Name::new(b"sub").expect("sub"),
+                )
+                .expect("lookup sub")
+                .expect("/a/sub exists");
+            assert_ne!(
+                a_place.id().nr,
+                sub.id().nr,
+                "/a and mounted /a/sub have distinct inodes"
+            );
+            let mounted_thread = self.linux.thread_with_mounts(&mut cx.at, what, mounts)?;
+            let mut dotdot = None;
+            let _ = super::entries(cx, &mounted_thread, &sub, Position::START, |_, _, entry| {
+                if entry.name == b".." {
+                    let nr: Inode = Cursor::new(bytes_of(&entry.head)).take().expect("inode");
+                    dotdot = Some(nr.0);
+                }
+                Continue(())
+            })
+            .ok()
+            .expect("entries on mounted root");
+            assert_eq!(
+                dotdot,
+                Some(sub.id().nr),
+                "getdents64 `..` at mount top must stay in the mount's own tree"
+            );
+            CHECKED.store(true, Relaxed);
+            self.inner.load(cx, what)
+        }
+        fn syscall(&self, cx: &mut Cx<'_, Real<FakeCpu>>, imm: u16) {
+            self.inner.syscall(cx, imm)
+        }
+        fn trouble(&self, cx: &mut Cx<'_, Real<FakeCpu>>, trouble: Trouble) {
+            self.inner.trouble(cx, trouble)
+        }
+        fn attention(&self, cx: &mut Cx<'_, Real<FakeCpu>>, alerts: Alerts) {
+            self.inner.attention(cx, alerts)
+        }
+        fn ending(&self, cx: &mut Exiting<'_, Real<FakeCpu>>) {
+            self.inner.ending(cx)
+        }
+    }
+
+    alone(
+        "folders::tests::dots_at_mount_top_stay_in_the_mount",
+        || {
+            CHECKED.store(false, Relaxed);
+            let about = About {
+                user: Uid(0),
+                group: Gid(0),
+                mode: Mode(0o755),
+                modified: WallTime(0),
+            };
+            let path = |p: &str| TreePath::new(p).expect("path");
+            let mut outer = Packer::new();
+            outer.folder(&path("/a"), about).expect("/a");
+            outer.folder(&path("/a/sub"), about).expect("/a/sub");
+
+            let mut host = hosted::boot_with(1, 16 * 1024 * 1024, |record, cpu| {
+                run::<FakeCpu>(record, cpu, |kinds, at| {
+                    let linux = Linux::new(kinds, at)?;
+                    let threads = Pool::new::<Real<FakeCpu>>();
+                    kinds.add(at, CheckDots { linux, threads })
+                })
+            });
+            let _ = runs_in(&mut host, outer, 1, &program(&[], &[]));
+            assert!(CHECKED.load(Relaxed), "mount-top getdents64 check ran");
+            stop(host)
+        },
+    )
+}

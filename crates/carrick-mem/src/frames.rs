@@ -2096,6 +2096,21 @@ pub(crate) struct Last<S: Sys> {
     programs: S::U64,
     note: Note<S>,
 }
+/// Which programs have a space after one has let go of it. A CPU may have it all the same.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum StillHas {
+    AProgram,
+    Nobody,
+}
+impl StillHas {
+    /// Bare: how many programs have it.
+    fn of(programs: u64) -> StillHas {
+        match programs {
+            0 => StillHas::Nobody,
+            _ => StillHas::AProgram,
+        }
+    }
+}
 impl<S: Sys> Last<S> {
     pub(crate) fn new() -> Last<S> {
         let programs = S::U64::new(0);
@@ -2112,13 +2127,18 @@ impl<S: Sys> Last<S> {
         (S::memory().frames.free).with(at, |_, _| self.programs.load(Relaxed) > 1)
     }
     /// It counts, finds out whether that was the last one, and gets a note of its own then, all in one hold. So if two let go at the same
-    /// moment, exactly one of them was the last.
-    pub(crate) fn one_less<H: Level>(&self, at: &mut At<'_, H>, note: Option<&Note<S>>) {
+    /// moment, exactly one of them was the last, and is told so.
+    pub(crate) fn one_less<H: Level>(
+        &self,
+        at: &mut At<'_, H>,
+        note: Option<&Note<S>>,
+    ) -> StillHas {
         #[cfg(carrick_planted)]
         if wrong!(TwoHoldsForOneCount) {
             let free = &S::memory().frames.free;
             let all = free.with(at, |_, _| self.programs.load(Relaxed));
-            return free.with(at, |_, _| self.programs.store(all - 1, Relaxed));
+            free.with(at, |_, _| self.programs.store(all - 1, Relaxed));
+            return StillHas::of(all - 1);
         }
         S::memory().frames.free.with(at, |free, _| {
             let rest = self.programs.load(Relaxed).checked_sub(1);
@@ -2135,6 +2155,7 @@ impl<S: Sys> Last<S> {
                 }
                 self.note.is_here.store(1, Relaxed)
             }
+            StillHas::of(rest)
         })
     }
 }

@@ -1,7 +1,7 @@
 {
   "program": "rt_sigtimedwait",
   "arch": "aarch64",
-  "program_sha256": "c480b6051c91522805a09c00ec0a5aa0ee1708dabf8993c21ebdf9c8bff35d60",
+  "program_sha256": "3d7d2e9383fc4693f44dde34928d3e77bd12c26a96fc704295ddedd800337977",
   "args": [
     "sleeps"
   ],

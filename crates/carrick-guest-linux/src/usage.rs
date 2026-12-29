@@ -2,11 +2,13 @@
 //!
 //! Each declaration has its call's arguments in the order of its man page.
 use crate::{
-    Place, arguments,
+    Place,
+    args::NotYet,
+    arguments,
     linux::{Early, LinuxThread},
 };
 use carrick_kernel::{Cx, HowOften, Kernel, Spent, Switches, Usage};
-use carrick_linux_abi::{Errno, InUse, Rusage, WhoseUsage};
+use carrick_linux_abi::{Answer, Errno, InUse, Rusage, WhoseUsage};
 use carrick_mem::Sys;
 use carrick_wire::wrong;
 
@@ -39,6 +41,14 @@ pub(crate) fn getrusage<S: Sys>(
         }
     };
     Ok(to.put(cx, as_rusage(cx.kernel(), spent))?)
+}
+/// times(2): the same in ticks of 10 ms. SLICE5.md, 5.8, writes it.
+pub(crate) fn times<S: Sys>(
+    _: &mut Cx<'_, S>,
+    _: &LinuxThread<S>,
+    _: NotYet,
+) -> Result<Answer, Early> {
+    Err(Early::Unwritten)
 }
 /// As a program reads it.
 pub(crate) fn as_rusage<S: Sys>(kernel: &Kernel<S>, spent: Spent) -> Rusage {
