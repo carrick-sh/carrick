@@ -192,6 +192,13 @@ carrick_wire::mistakes! {
         says "a thread sleeps for ever",
         "carrick-kernel model::memory::ships::two_programs_let_go_of_a_space"
             says "a thread sleeps for ever"];
+    /// A program that has gone on to another memory with `execve` still counts as one that hasn't closed here. If it lives long, the memory
+    /// that ends seems to end for as long, and nobody else is picked meanwhile.
+    AnExecStaysOpenBehindIt => ["carrick-kernel model::ends::ships::an_exec_out_of_a_memory_that_ends"
+        says "a memory that nobody has ends still"];
+    /// Every program has let go of a memory, and somebody says that it ends as a whole. That's nobody's end.
+    AMemoryOfNobodyEnds => ["carrick-kernel model::ends::ships::a_memory_that_nobody_has_doesnt_end"
+        says "nobody has it, and it ends"];
     /// Whoever lets go of a space reads how many programs have it, and writes one less only later. Of two at the same moment, none is
     /// the last.
     TwoHoldsForOneCount => ["carrick-kernel model::memory::many::two_programs_let_go_of_a_space"

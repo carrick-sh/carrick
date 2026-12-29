@@ -311,7 +311,7 @@ impl<S: Sys> ForkReady<'_, S> {
             census.add(at, places, &child);
             #[cfg(carrick_planted)]
             if wrong!(ASpaceIsCountedTooLate) {
-                process.current_space(at).lets_go(at, None)
+                (process.current_space(at).owners()).becomes_another(at, false)
             }
             Ok(())
         })?;

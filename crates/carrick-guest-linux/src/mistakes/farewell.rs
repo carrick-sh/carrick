@@ -1,8 +1,10 @@
 //! What can go wrong in `farewell.rs` and per-thread robust lists, and who notices.
 carrick_wire::mistakes! {
     /// A process with one thread ends, and clears its word, though nobody shares its memory. Another process may have that page.
-    TheLastOneClearsItsNumber => ["carrick-ladder threads::only_a_shared_memory_hears_a_farewell"
-        says "whose word a farewell clears"];
+    TheLastOneClearsItsNumber => [
+        "carrick-ladder threads::only_a_shared_memory_hears_a_farewell" says "whose word a farewell clears",
+        "carrick-ladder in_line::a_last_word_that_nobody_hears_waits_for_nothing"
+            says "who is held, and where"];
     /// A thread ends, and its number stays where it was. Whoever joins it sleeps for ever.
     NobodyHearsOfAThreadsEnd => [
         "carrick-ladder threads::a_thread_has_what_its_maker_gives_it" says "how the first thread ended",

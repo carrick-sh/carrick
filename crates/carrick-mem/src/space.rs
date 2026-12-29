@@ -1,7 +1,7 @@
 //! Address spaces.
 use crate::{
-    About, Counted, Last, Map, Mapped, NoMemory, Note, PageNr, PageRef, Pooled, Ref, Singles, Sys,
-    TakeError, Vacant, Whose, counts,
+    About, Counted, Last, Map, Mapped, NoMemory, Note, Owners, PageNr, PageRef, Pooled, Ref,
+    Singles, Sys, TakeError, Vacant, Whose, counts,
     frames::{Marked, Need, NotAtOnce, Nr},
     list::{List, PageSlot, SLOTS, Turn},
     object::{Below, Brings, Copied, NewBlock, Within},
@@ -1708,6 +1708,7 @@ impl<S: Sys> Space<S> {
         notes: Notes,
     ) -> Result<Ref<Space<S>>, TakeError> {
         let memory = S::memory();
+        let owners = Owners::new(at)?;
         let table = memory.frames.take(at)?;
         // SAFETY: it's zeroed and new, and the space keeps it for as long as the root.
         let root = unsafe { S::A::new_root(table.frame()) };
@@ -1718,7 +1719,7 @@ impl<S: Sys> Space<S> {
             change: Mutex::new(notes),
             root,
             layout: LayoutLock::new(Tables::new(table)),
-            last: Last::new(),
+            last: Last::new(owners),
             nr: SpaceNr(Nr::new::<S>()),
         };
         Ref::made(at, &memory.spaces, space, |_| ())
@@ -1756,16 +1757,20 @@ impl<S: Sys> Space<S> {
     /// One more program has it from now on: a new one, or a child that its parent lends it to. Whoever has only a count on it, such as a
     /// CPU, is no program.
     pub fn is_for_one_more<H: Level>(&self, at: &mut At<'_, H>) {
-        self.last.one_more(at)
+        self.last.owners.joins(at)
     }
     /// Whether more than one program has it. That may change as soon as this has answered.
     pub fn others_have_it<H: Level>(&self, at: &mut At<'_, H>) -> bool {
-        self.last.has_several(at)
+        self.last.owners.has_several(at)
     }
-    /// A program lets go of it: it ends, or becomes another. If it ends because it was refused a page, `note` is its thread's. Whoever
-    /// is next in line for memory then waits until this space has been taken apart too, but only if no other program has it.
+    /// Its programs, which outlive it.
+    pub fn owners(&self) -> &Ref<Owners<S>> {
+        &self.last.owners
+    }
+    /// A program has ended and lets go of it. If it ends because it was refused a page, `note` is its thread's. Whoever is next in line
+    /// for memory then waits until this space has been taken apart too, but only if no other program has it.
     pub fn lets_go<H: Level>(&self, at: &mut At<'_, H>, note: Option<&Note<S>>) {
-        self.last.one_less(at, note)
+        self.last.owners.lets_go(at, &self.last, note)
     }
     /// From now on this CPU's user addresses mean this space. It notes that in
     /// [`CpuHead::space`](carrick_arch::CpuHead::space), where a [`Transfer`](crate::Transfer) looks

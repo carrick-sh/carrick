@@ -168,21 +168,25 @@ struct Has<const SHIPS: bool> {
     seen: &'static AtomicU32,
 }
 impl<const SHIPS: bool> Has<SHIPS> {
-    /// A program lets go of the space.
+    /// A program lets go of the space, and closes.
     fn lets_go(&self, note: Option<&Note<Loom<SHIPS>>>) {
-        self.space.lets_go(&mut top(), note)
+        self.space.lets_go(&mut top(), note);
+        self.space.owners().closes(&mut top())
     }
     fn goes(self) {
         self.seen.fetch_add(1, AcqRel);
         drop(self.space)
     }
 }
-/// Two programs are in one space, and nobody has a free frame. This CPU's program is refused a page.
+/// Two programs are in one space, both have to go, and nobody has a free frame. This CPU's program is refused a page.
 fn refused<const SHIPS: bool>() -> (Vec<Frame<SHIPS>>, Has<SHIPS>, &'static Note<Loom<SHIPS>>) {
     let (_, mut all) = with_free::<SHIPS>(2);
     let space = Space::<Loom<SHIPS>>::new(&mut top());
     let space = space.expect("one for its root, and one to cut");
-    (0..2).for_each(|_| space.is_for_one_more(&mut top()));
+    for _ in 0..2 {
+        space.is_for_one_more(&mut top());
+        space.owners().has_to_go(&mut top())
+    }
     all.extend(iter::from_fn(take::<SHIPS>));
     let note = Box::leak(Box::default());
     faults(note);
