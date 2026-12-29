@@ -53,4 +53,18 @@ carrick_wire::mistakes! {
     AnImageTakesWrites => ["carrick-machine an_image_takes_no_write" says "somebody wrote into it"];
     /// A soft CPU finds only what lies in the first image.
     OnlyTheFirstImage => ["carrick-machine a_soft_cpu_looks_into_the_images" says "in the second image"];
+    /// A CPU is asked again before it has answered. The first question is called late, and is answered all the same.
+    ALateAnswerCounts => ["carrick-machine look::tests::each_question_ends_once"
+        says "a question has another end",
+        "carrick-hvf adapter::look::a_late_answer_is_no_answer" says "a late answer counts" only_on "aarch64"];
+    /// The machine ends with a question that is still open, and whoever asked never hears of it.
+    AQuestionGoesWithItsMachine => ["carrick-machine a_question_at_the_end_has_an_end" says "a question got no end"];
+    /// Registers print what they have, and right behind a trap that is a program's.
+    PrintingShowsAProgramsNumbers => [
+        "carrick-machine look::tests::a_register_that_nobody_knows_is_no_zero" says "a program's number may be in it",
+        "carrick-hvf adapter::look::right_behind_a_trap_the_numbers_are_a_programs" says "somebody could post it" only_on "aarch64"];
+    /// The clock is read for each CPU. So nobody can tell which looks belong together.
+    EachCpuHasARoundOfItsOwn => ["carrick-machine a_round_has_one_time_and_an_answer_its_own" says "one round has two times"];
+    /// An answer looks as if it had come at once, however long the CPU was kept.
+    AnAnswerHasNoTimeOfItsOwn => ["carrick-machine a_round_has_one_time_and_an_answer_its_own" says "when it answered"];
 }

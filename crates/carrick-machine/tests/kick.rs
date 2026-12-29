@@ -155,3 +155,14 @@ fn panic_in_send_does_not_poison_kick() {
     kick.send(|target| got = Some(target));
     assert_eq!(got, None);
 }
+
+#[test]
+fn a_look_kicks_nobody() {
+    let kick = Kick::<u64>::new();
+    assert!(!kick.only_interrupt(|_| unreachable!("nobody listens")));
+    kick.listen(0x42).unwrap();
+    let mut got = None;
+    assert!(kick.only_interrupt(|target| got = Some(target)));
+    assert_eq!(got, Some(0x42));
+    assert!(!kick.wanted(), "the CPU would stop for good");
+}
