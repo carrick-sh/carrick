@@ -2706,11 +2706,12 @@ fn a_child_that_has_ended_comes_into_a_group() {
 }
 
 /// Row 6 of `SLICE4.md` section 5: 34 threads (33 workers + thread 1) hear of an end in portions
-/// (`AT_ONCE = 16`, crossing two portion edges). Using 33 workers rather than 999 avoids hitting
+/// (`TOLD_AT_ONCE = 16`, crossing two portion edges). Using 33 workers rather than 999 avoids hitting
 /// the debug-only `audit -> Members::forgotten()` single-hold walk limit (`STEPS_IN_ONE_HOLD`) when
 /// `WhoLeavesTellsNobody` leaves untold workers behind; `forgotten()` is tracked as a follow-up.
 /// Every worker sleeps on a private futex; thread 1 exits the whole process and every worker must go.
-/// Also asserts more than one portion ran and no single hold told more than 16 threads.
+/// Also asserts more than one portion ran and no single hold told more than 16 threads,
+/// and that one told as many.
 #[test]
 fn each_one_is_told() {
     const WORKERS: u32 = 33;
@@ -2756,6 +2757,12 @@ fn each_one_is_told() {
         assert!(
             holds.iter().all(|&n| n <= AT_MOST),
             "a single hold told more than {AT_MOST} threads: {holds:?}"
+        );
+        // As in the kernel that ships, whatever cargo builds beside this one (#5442).
+        assert_eq!(
+            holds.iter().max(),
+            Some(&AT_MOST),
+            "so many hear in one hold: {holds:?}"
         );
         stop(one.host)
     })

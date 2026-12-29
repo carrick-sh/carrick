@@ -5,7 +5,7 @@
 use crate::{
     CpuOf, LinuxRegs, Place, Text, arguments,
     linux::{Early, LinuxThread},
-    node::Node,
+    node::Place as NodePlace,
     paths::{Last, Who, find, may_with, path_of},
 };
 use carrick_arch::Arch;
@@ -137,7 +137,11 @@ fn open<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>, fd: Fd) -> Result<FileI
         }
     }
 }
-fn now<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>, file: &Node<S>) -> Result<FileInfo, Early> {
+fn now<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    file: &NodePlace<S>,
+) -> Result<FileInfo, Early> {
     let attr = file.attr(cx, me);
     // Everything has attributes, of whatever kind it is.
     let attr = attr.map_err(|why| why.into_early(Errno::EIO))?;

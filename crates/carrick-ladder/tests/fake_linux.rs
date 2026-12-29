@@ -2970,6 +2970,122 @@ fn an_end_waits_for_a_cpu_that_has_the_space() {
         stop(host)
     })
 }
+/// A child has given its first CPU away, and that one stops before it has let go of the child's space, as it may if the host gives its CPU
+/// to somebody else. The child goes on at another CPU, and leaves its space there: it ends, or first becomes another program. Its parent hears of that, and writes to pages that both had. They
+/// still count for two, so it copies them. The kernel counts that the space has stayed, and all of it is back once that CPU goes on
+/// (#5457).
+///
+/// How the CPU is stopped is said at [`an_end_waits_for_a_cpu_that_has_the_space`].
+fn leaves_its_space_elsewhere(test: &str, last: impl FnOnce(&mut Family)) {
+    const YIELDS: u64 = SECOND;
+    const WRITES: u64 = SECOND + 8;
+    const WORD: u64 = WRITES + 8;
+    const PAGES: u32 = 6;
+    const PLACE: u32 = 0x1000_0000;
+    const LEN: u32 = PAGE as u32;
+    let touches = |all: &mut Family| {
+        let steps = (0..PAGES).map(|n| Step::Store(u64::from(PLACE + n * LEN), 1));
+        all.0.extend(steps)
+    };
+    let mut all = Family::new();
+    let brother = all.here();
+    all.moves(READ, [3, 8], WORD, bytes(8));
+    all.ends();
+    let child = all.here();
+    all.comes_to(FIRST);
+    all.moves(WRITE, [4, 8], WORD, bytes(8));
+    all.comes_to(YIELDS);
+    all.asks([SCHED_YIELD, 0, 0], ().into());
+    last(&mut all);
+    all.ends();
+    let begins = all.here();
+    all.maps([PLACE, PAGES * LEN], 3, 0, true);
+    touches(&mut all);
+    all.pipes(OWN, 0, [3, 4]);
+    all.forks(brother, 2);
+    all.forks(child, 3);
+    all.waits_for_a_good_one(2);
+    all.waits_for_a_good_one(3);
+    all.comes_to(WRITES);
+    touches(&mut all);
+    all.ends();
+    let mut next = Family::new();
+    let next_begins = next.here();
+    next.ends();
+    let first = file(b"/next\0", &all.0, begins.0);
+    let next = file(&[], &next.0, next_begins.0);
+    let next = File {
+        path: c"/next",
+        ..File::unnamed(&next)
+    };
+    let program = linux_files(Features::default(), &[File::unnamed(&first), next]);
+    alone(test, || {
+        const CPUS: u32 = 4;
+        let (mut host, mut slow) = (linux_with(CPUS), Slow::new(PAGE));
+        let holds = [FIRST, YIELDS, WRITES];
+        holds.into_iter().for_each(|at| host.hold(at));
+        launch_linux(&mut host, 1, [0; 3], &program);
+        slow.serve(&mut host, |_, _| ());
+        let held = host.held();
+        let others = (0..CPUS).map(CpuId);
+        let others: Vec<_> = others
+            .filter(|cpu| held.iter().all(|(one, _)| one != cpu))
+            .collect();
+        assert_eq!(held.len(), 1, "only the child is on its CPU: {held:x?}");
+        others.iter().for_each(|cpu| host.hold_woken(*cpu));
+        host.let_go(FIRST);
+        slow.serve(&mut host, |_, _| ());
+        let held = host.held();
+        let its = held.iter().find(|(_, at)| *at == YIELDS);
+        let (its, _) = *its.expect("the child is about to give way");
+        host.hold_waker(its);
+        host.let_go(YIELDS);
+        slow.serve(&mut host, |_, _| ());
+        let held = host.held();
+        let stops = held.iter().any(|(cpu, at)| *cpu == its && *at != YIELDS);
+        assert!(stops, "the child has given way: {held:x?}");
+        others.iter().for_each(|cpu| host.let_go_woken(*cpu));
+        slow.serve(&mut host, |_, _| ());
+        let held = host.held();
+        let hears = held.iter().any(|(_, at)| *at == WRITES);
+        assert!(hears, "the parent has heard of both: {held:x?}");
+        let before = host.counts();
+        host.let_go(WRITES);
+        slow.serve(&mut host, |_, _| ());
+        let after = host.counts();
+        let stays = |counts: [u64; Count::ALL]| counts[Count::SpaceStays as usize];
+        assert_eq!(stays(before), 1, "spaces that have stayed");
+        let did = [Count::PageCopied, Count::RightBack];
+        let did = did.map(|what| after[what as usize] - before[what as usize]);
+        assert_eq!(slow.news.last(), Some(&(1, EXITED)), "how the parent ended");
+        let had = host.out().frames;
+        host.let_go_waker(its);
+        slow.serve(&mut host, |_, _| ());
+        let has = host.out().frames;
+        assert!(
+            has + u64::from(PAGES) <= had,
+            "the child's pages aren't back: {had} frames, and then {has}"
+        );
+        assert_eq!(
+            did,
+            [u64::from(PAGES), 0],
+            "copies, and rights that came back, while the child's space is there"
+        );
+        assert_eq!(stays(host.counts()), 1, "spaces that have stayed, in all");
+        stop(host)
+    })
+}
+#[test]
+fn a_space_stays_until_its_cpu_goes_on() {
+    leaves_its_space_elsewhere("a_space_stays_until_its_cpu_goes_on", |_| ())
+}
+/// As above, and the child becomes another program there. What it had before is what stays.
+#[test]
+fn an_old_space_stays_until_its_cpu_goes_on() {
+    leaves_its_space_elsewhere("an_old_space_stays_until_its_cpu_goes_on", |all| {
+        all.asks([EXECVE, FAR, 0], ().into())
+    })
+}
 /// The kernel keeps up to 15 stacks that nobody uses. A program is refused a page and ends, and with its stack there is one more than
 /// that, so the frames of eight go back. Its memory is back a moment before. Whoever is next in line gets that, needs more, and has to
 /// wait for the frames of the stacks.
@@ -5736,10 +5852,10 @@ impl<const LAUNCHES: bool> Personality<Real<FakeCpu>> for Short<LAUNCHES> {
         self.linux.audit(idle)
     }
 }
-/// So often does Linux need memory for the first process of a launch: three times for its family, six times for its three
-/// descriptors, four times for its signals (actions, first thread, and who has sent what waits for each of the two), once for what others may ask about it, once for what is said of its
-/// memory, and twice for what Linux knows of a process and its thread.
-const ADMITS: u32 = 17;
+/// So often does Linux need memory for the first process of a launch: once for its table of mounts, three times for its family, six times for
+/// its three descriptors, four times for its signals (actions, first thread, and who has sent what waits for each of the two), once for what
+/// others may ask about it, once for what is said of its memory, and twice for what Linux knows of a process and its thread.
+const ADMITS: u32 = 18;
 impl<const LAUNCHES: bool> Short<LAUNCHES> {
     /// The kernel's own half of the launch hasn't begun by then.
     fn admits_without_memory(&'static self, at: &mut At<'_, Top>, what: &Launch<Real<FakeCpu>>) {
