@@ -604,7 +604,7 @@ struct Signals<S: Sys> {
     last: Nth,
     /// One entry for each thread that lives.
     each: Map<Nth, OfOne<S>, S>,
-    /// How many entries are in [`each`](Self::each).
+    /// How many entries are in [`each`](Self::each). Kept alongside because `carrick_mem::Map` has no `.len()`.
     ///
     /// Bare: a count of threads.
     count: u32,

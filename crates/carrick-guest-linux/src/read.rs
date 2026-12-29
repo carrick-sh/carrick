@@ -135,7 +135,12 @@ fn read_text<S: Sys>(
         }
         let slice = state.shown.bytes().unwrap_or(&[]);
         let (done, end) = copy_text_slice(&mut turn, slice, state.pos.0, len, buffers);
-        state.pos.0 = state.pos.0.behind(done as u64).unwrap_or(state.pos.0);
+        let advance = if wrong!(TextReadMovesByAsked) {
+            len
+        } else {
+            done
+        };
+        state.pos.0 = state.pos.0.behind(advance as u64).unwrap_or(state.pos.0);
         Ok::<_, Early>((done, end))
     })??;
     so_far(done, end.map_err(|why| not_copied(cx, why).into()))

@@ -313,12 +313,31 @@ pub(crate) fn faccessat2<S: Sys>(
     may_they(cx, me, args.folder.read(), args.path.read(), want, flags)
 }
 #[inline(never)]
-fn itself_mode<S: Sys>(
+fn itself_mode_and_writable<S: Sys>(
     cx: &mut Cx<'_, S>,
     me: &LinuxThread<S>,
     folder: RelativeTo,
-) -> Result<Mode, Early> {
-    Ok(itself(cx, me, folder)?.mode)
+) -> Result<(Mode, Writable), Early> {
+    match folder {
+        RelativeTo::Descriptor(fd) => {
+            let file = me.process.files.open.get(&mut cx.at, fd)?;
+            match file.info() {
+                Ok(info) => Ok((info.mode, Writable::No)),
+                Err(node) => {
+                    let attr = crate::read::attr_of(cx, me, &file, node, Errno::EIO)?;
+                    let writable = me.process.paths.mounts().writable(node);
+                    Ok((mode_of(&attr)?, writable))
+                }
+            }
+        }
+        RelativeTo::Nothing => Err(Errno::EBADF.into()),
+        RelativeTo::WorkingFolder => {
+            let place = me.process.paths.now(&mut cx.at);
+            let mode = now(cx, me, &place.folder)?.mode;
+            let writable = me.process.paths.mounts().writable(&place.folder);
+            Ok((mode, writable))
+        }
+    }
 }
 
 #[inline(never)]
@@ -351,7 +370,7 @@ fn may_they<S: Sys>(
 ) -> Result<(), Early> {
     let (mode, writable) = match path_of(cx, path)? {
         Some(path) => find_mode_and_writable(cx, me, folder, &path, flags)?,
-        None if flags.may_be_empty => (itself_mode(cx, me, folder)?, Writable::No),
+        None if flags.may_be_empty => itself_mode_and_writable(cx, me, folder)?,
         None => return Err(Errno::ENOENT.into()),
     };
     may_with(Who::Root, mode, want)?;
@@ -359,7 +378,10 @@ fn may_they<S: Sys>(
     let is_on_the_mount = [FileKind::File, FileKind::Folder, FileKind::Link]
         .into_iter()
         .any(|kind| mode.is_a(kind));
-    if want.write && writable == Writable::No && (is_on_the_mount || wrong!(ADeviceIsOnTheRoot)) {
+    if want.write
+        && (writable == Writable::No || wrong!(AccessIgnoresWritable))
+        && (is_on_the_mount || wrong!(ADeviceIsOnTheRoot))
+    {
         return Err(Errno::EROFS.into());
     }
     Ok(())

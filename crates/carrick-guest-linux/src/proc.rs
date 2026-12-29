@@ -268,6 +268,9 @@ impl<S: Sys> Proc<S> {
             };
             let next = static_end.saturating_add(u64::from(pid)).saturating_add(1);
             if !to.push(name, file_nr(k), Kind::Folder, dir_owner, Mark(next)) {
+                if wrong!(ProcListLosesTail) {
+                    break;
+                }
                 return Ok(More::Yes(Mark(static_end.saturating_add(u64::from(pid)))));
             }
         }
@@ -356,19 +359,8 @@ impl<S: Sys> MadeUp<S> for Proc<S> {
 
     fn alive(&self, at: &mut At<'_, Drain>, by: &Asker<'_, S>, key: Key) -> Result<(), FileEnd> {
         let _row = self.may_look(by, key)?;
-        if key.row == ROW_ROOT || key.row == ROW_SELF {
+        if key.row == ROW_ROOT || key.row == ROW_SELF || key.row == ROW_TID {
             return Ok(());
-        }
-        if key.row == ROW_TID {
-            // On Linux (`proc_walk`), `/proc/<pid>/task/<tid>` stays openable/searchable while
-            // `<pid>` lives (and `openat("stat")` returns ENOENT from `find`); only `/proc/<tid>`
-            // returns ESRCH once `<tid>` exits.
-            let pid = Self::pid_of(key)?;
-            return if self.family.proc_pid_exists(at, pid) {
-                Ok(())
-            } else {
-                Err(FileEnd::Gone)
-            };
         }
         self.check_alive(at, key).map(|_| ())
     }
@@ -387,6 +379,20 @@ impl<S: Sys> MadeUp<S> for Proc<S> {
         let Some(parent_row) = row.above else {
             return Ok(None);
         };
+        if key.row == ROW_TID {
+            // A thread's folder below `task` stays searchable for `..` even after the thread exits.
+            let shown = if key.inside != 0 { key.inside } else { key.of };
+            let mut tmp = [0u8; 16];
+            let _ = name.set(format_u32(shown, &mut tmp));
+            let pid = Self::pid_of(key)?;
+            let owner_birth = self.family.proc_find_root(at, pid).map(|t| t.birth);
+            return Ok(Some(Key {
+                row: parent_row,
+                of: key.of,
+                inside: key.of,
+                birth: owner_birth,
+            }));
+        }
         let owner_birth = self.check_alive(at, key)?;
         let row_name = row.name.to_bytes();
         if !row_name.is_empty() {

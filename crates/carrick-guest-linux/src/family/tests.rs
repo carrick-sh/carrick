@@ -4984,3 +4984,249 @@ fn proc_task_list_across_portions_keeps_all() {
         },
     )
 }
+
+/// Listing `/proc` with more processes than fit into one `Portion` emits `"self"` and every PID
+/// without losing any at a full portion boundary (#5480 P1.2).
+#[test]
+fn proc_root_list_portions() {
+    use crate::proc::Proc;
+    use carrick_files::{Asker, Key, MadeUp, Mark, More, Portion, RowNr};
+
+    alone("family::tests::proc_root_list_portions", || {
+        with_proc_machine(|at, me, first| {
+            let by = Asker::nobody(me);
+            let mut kids = Vec::new();
+            let mut expected = std::vec![1u32];
+            // A Portion holds 16 entries; 25 children force multiple full portions.
+            for _ in 0..25 {
+                let c = has_a_child(at, first);
+                expected.push(c.pid.get());
+                kids.push(c);
+            }
+            expected.sort();
+            let proc = Proc::new(first.family());
+            let root = Key::row(RowNr::new(0));
+            let mut seen_self = false;
+            let mut listed = Vec::new();
+            let mut mark = Mark(0);
+            let mut po = Portion::new();
+            loop {
+                po.clear();
+                let more = MadeUp::list(&proc, &mut at.lend(), &by, root, mark, &mut po).unwrap();
+                for e in po.iter() {
+                    let s = core::str::from_utf8(e.name.bytes()).unwrap();
+                    if s == "self" {
+                        seen_self = true;
+                    } else {
+                        listed.push(s.parse::<u32>().unwrap());
+                    }
+                }
+                match more {
+                    More::Yes(next) => mark = next,
+                    More::No => break,
+                }
+            }
+            assert!(seen_self, "self must appear in /proc listing");
+            assert_eq!(listed, expected, "all processes listed through Portion");
+
+            drop(proc);
+            let mut pids = Vec::new();
+            for c in &kids {
+                goes(c, &mut at.lend(), end_of(c.pid));
+                pids.push(c.pid);
+            }
+            gets_all(at, first, &pids);
+        })
+    })
+}
+
+/// A thread folder below `/proc/P/task/T` stays alive for `stat(".")`/`chdir(".")`/`open(".")`
+/// and `above` works even after T exits, after P exits, and after a new process reuses P's PID,
+/// while looking up children such as `"stat"` returns `None` (ENOENT) (#5480 P1.1).
+#[test]
+fn proc_task_tid_stays_alive_after_exit_and_reuse() {
+    use crate::proc::Proc;
+    use carrick_files::{Asker, Key, MadeUp, Name, NameBuf, RowNr};
+    use std::string::ToString;
+
+    alone(
+        "family::tests::proc_task_tid_stays_alive_after_exit_and_reuse",
+        || {
+            with_proc_machine(|at, me, first| {
+                let by = Asker::nobody(me);
+                first.gave_out_last(at, pid(HIGHEST - 1));
+                let high = has_a_child(at, first);
+                let p = has_a_child(at, first);
+                let p_pid = p.pid;
+                let t = has_a_thread(at, &p);
+                let ct = enter_named_thread(at, &p, t, b"sib");
+                let proc = Proc::new(first.family());
+                let root = Key::row(RowNr::new(0));
+                let p_dir = MadeUp::find(
+                    &proc,
+                    &mut at.lend(),
+                    &by,
+                    root,
+                    Name::new(p_pid.get().to_string().as_bytes()).unwrap(),
+                )
+                .unwrap()
+                .unwrap();
+                let task_dir = MadeUp::find(
+                    &proc,
+                    &mut at.lend(),
+                    &by,
+                    p_dir,
+                    Name::new(b"task").unwrap(),
+                )
+                .unwrap()
+                .unwrap();
+                let tid_dir = MadeUp::find(
+                    &proc,
+                    &mut at.lend(),
+                    &by,
+                    task_dir,
+                    Name::new(t.get().to_string().as_bytes()).unwrap(),
+                )
+                .unwrap()
+                .unwrap();
+
+                // 1. T exits while P lives: alive is Ok(()), above reaches P's living task dir, find("stat") is None.
+                assert_eq!(p.thread_goes(&mut at.lend(), &ct, Goes::ItAlone), Ok(()));
+                while !p.sorts(&mut at.lend(), ct.row()) {}
+                assert!(
+                    MadeUp::alive(&proc, &mut at.lend(), &by, tid_dir).is_ok(),
+                    "task/<tid> stays alive after T exits"
+                );
+                let mut nb = NameBuf::default();
+                let parent = MadeUp::above(&proc, &mut at.lend(), &by, tid_dir, &mut nb)
+                    .unwrap()
+                    .expect("above returns task dir");
+                assert!(
+                    MadeUp::alive(&proc, &mut at.lend(), &by, parent).is_ok(),
+                    "parent task dir is alive while P lives"
+                );
+                assert!(
+                    matches!(
+                        MadeUp::find(&proc, &mut at.lend(), &by, tid_dir, Name::new(b"stat").unwrap()),
+                        Ok(None)
+                    ),
+                    "stat in gone task/<tid> returns None (ENOENT)"
+                );
+
+                // 2. P exits and is reaped: task/<tid> stays alive, find("nothing") returns None (ENOENT).
+                goes(&p, &mut at.lend(), end_of(p_pid));
+                let _ = first
+                    .children
+                    .with(at, |all, _| all.take(&(), &just(p_pid)));
+                first.forgets(at, p_pid);
+                assert!(
+                    MadeUp::alive(&proc, &mut at.lend(), &by, tid_dir).is_ok(),
+                    "task/<tid> stays alive after P exits"
+                );
+                assert!(
+                    matches!(
+                        MadeUp::find(
+                            &proc,
+                            &mut at.lend(),
+                            &by,
+                            tid_dir,
+                            Name::new(b"nothing").unwrap()
+                        ),
+                        Ok(None)
+                    ),
+                    "missing name in gone task/<tid> returns None (ENOENT)"
+                );
+
+                // 3. A new process reuses P's PID: task/<tid> still stays alive, and find("stat") still returns None.
+                first.gave_out_last(at, pid(HIGHEST - 1));
+                let reused = has_a_child(at, first);
+                assert_eq!(reused.pid, p_pid, "PID reused");
+                assert!(
+                    MadeUp::alive(&proc, &mut at.lend(), &by, tid_dir).is_ok(),
+                    "task/<tid> stays alive after P's PID is reused"
+                );
+                assert!(
+                    matches!(
+                        MadeUp::find(&proc, &mut at.lend(), &by, tid_dir, Name::new(b"stat").unwrap()),
+                        Ok(None)
+                    ),
+                    "stat in old task/<tid> stays None after P's PID is reused"
+                );
+
+                drop(proc);
+                goes(&reused, &mut at.lend(), end_of(reused.pid));
+                goes(&high, &mut at.lend(), end_of(high.pid));
+                gets_all(at, first, &[high.pid, reused.pid]);
+            })
+        },
+    )
+}
+
+/// `/proc/01` is refused (leading zero), and `/proc/<p1>/task/<t2>` rejects a thread of another
+/// process `p2` (#5480 P2).
+#[test]
+fn proc_rejects_leading_zero_and_other_process_tid() {
+    use crate::proc::Proc;
+    use carrick_files::{Asker, Key, MadeUp, Name, RowNr};
+    use std::string::ToString;
+
+    alone(
+        "family::tests::proc_rejects_leading_zero_and_other_process_tid",
+        || {
+            with_proc_machine(|at, me, first| {
+                let by = Asker::nobody(me);
+                let p1 = has_a_child(at, first);
+                let p2 = has_a_child(at, first);
+                let t2 = has_a_thread(at, &p2);
+                let ct2 = enter_named_thread(at, &p2, t2, b"other");
+                let proc = Proc::new(first.family());
+                let root = Key::row(RowNr::new(0));
+                assert!(
+                    matches!(
+                        MadeUp::find(&proc, &mut at.lend(), &by, root, Name::new(b"01").unwrap()),
+                        Ok(None)
+                    ),
+                    "/proc/01 must be refused"
+                );
+                let p1_dir = MadeUp::find(
+                    &proc,
+                    &mut at.lend(),
+                    &by,
+                    root,
+                    Name::new(p1.pid.get().to_string().as_bytes()).unwrap(),
+                )
+                .unwrap()
+                .unwrap();
+                let p1_task = MadeUp::find(
+                    &proc,
+                    &mut at.lend(),
+                    &by,
+                    p1_dir,
+                    Name::new(b"task").unwrap(),
+                )
+                .unwrap()
+                .unwrap();
+                assert!(
+                    matches!(
+                        MadeUp::find(
+                            &proc,
+                            &mut at.lend(),
+                            &by,
+                            p1_task,
+                            Name::new(t2.get().to_string().as_bytes()).unwrap(),
+                        ),
+                        Ok(None)
+                    ),
+                    "thread of another process must not appear under /proc/<p1>/task"
+                );
+
+                assert_eq!(p2.thread_goes(&mut at.lend(), &ct2, Goes::ItAlone), Ok(()));
+                while !p2.sorts(&mut at.lend(), ct2.row()) {}
+                drop(proc);
+                goes(&p1, &mut at.lend(), end_of(p1.pid));
+                goes(&p2, &mut at.lend(), end_of(p2.pid));
+                gets_all(at, first, &[p1.pid, p2.pid]);
+            })
+        },
+    )
+}

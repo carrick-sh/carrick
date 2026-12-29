@@ -34,4 +34,6 @@ carrick_wire::mistakes! {
         "carrick-guest-linux attributes::tests::linux_said_who_may_what" says "/file"];
     /// `getcwd` climbs all the way up before it says that this is too long.
     GetcwdLooksAtTheEnd => ["carrick-guest-linux paths::tests::getcwd_stops_climbing" says "folders"];
+    /// Path walking skips `alive_by` in intermediate folders, letting `..` or missing names escape a gone folder.
+    WalkSkipsAliveCheck => ["carrick-guest-linux paths::tests::a_gone_made_up_folder_refuses_every_walk" says "gone folder must refuse"];
 }

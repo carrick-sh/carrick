@@ -390,7 +390,9 @@ impl<'p, S: Sys> Walk<'p, '_, S> {
             return Err(Errno::ENOTDIR.into());
         }
         may(Who::Root, &self.here.attr, Wanted::RUN)?;
-        self.here.place.alive_by(by)?;
+        if !wrong!(WalkSkipsAliveCheck) {
+            self.here.place.alive_by(by)?;
+        }
         let (name, behind) = text.name();
         let is_last = behind == text.end && self.texts.len() == 1;
         let place = match name {

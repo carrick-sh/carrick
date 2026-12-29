@@ -316,9 +316,11 @@ pub(crate) fn fchdir<S: Sys>(
     let attr = place
         .attr(cx, me)
         .map_err(|why| why.into_early(Errno::ENOTDIR))?;
-    place
-        .alive(cx, me)
-        .map_err(|why| why.into_early(Errno::ENOTDIR))?;
+    if !wrong!(FchdirSkipsAliveCheck) {
+        place
+            .alive(cx, me)
+            .map_err(|why| why.into_early(Errno::ENOTDIR))?;
+    }
     goes_into(cx, me, There { place, attr })
 }
 /// The process is there from now on, if that is a folder that it may go through.

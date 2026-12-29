@@ -790,14 +790,51 @@ fn check_thread_gone() {
         call(OPENAT, [AT_FDCWD, c".".as_ptr() as u64, O_PATH, 0]),
     );
 
+    // P1.1: working folder in `/proc/P/task/T` after T has gone (while P lives), then after P goes too.
+    must(call(FCHDIR, [fd_task_tid_dir]));
+    say(
+        b"  stat .. in task/<tid> (T gone, P lives) ",
+        match Stat::of(AT_FDCWD, c"..", 0) {
+            Ok(_) => 0,
+            Err(e) => e,
+        },
+    );
+
+    must(call(CLOSE, [u64::from(done_fds[1])]));
+    ended(child, 0);
+
+    say(
+        b"  stat . in task/<tid> (P gone) ",
+        match Stat::of(AT_FDCWD, c".", 0) {
+            Ok(_) => 0,
+            Err(e) => e,
+        },
+    );
+    say(
+        b"  chdir . in task/<tid> (P gone) ",
+        call(CHDIR, [c".".as_ptr() as u64]),
+    );
+    let open_dot = call(OPENAT, [AT_FDCWD, c".".as_ptr() as u64, O_PATH, 0]);
+    if open_dot >= 0 {
+        must(call(CLOSE, [open_dot as u64]));
+        say(b"  open . O_PATH in task/<tid> (P gone) ", 0);
+    } else {
+        say(b"  open . O_PATH in task/<tid> (P gone) ", open_dot);
+    }
+    say(
+        b"  stat nothing in task/<tid> (P gone) ",
+        match Stat::of(AT_FDCWD, c"nothing", 0) {
+            Ok(_) => 0,
+            Err(e) => e,
+        },
+    );
+
     must(call(CHDIR, [c"/".as_ptr() as u64]));
     must(call(CLOSE, [fd_tid_dir]));
     must(call(CLOSE, [fd_tid_stat]));
     must(call(CLOSE, [fd_task_tid_dir]));
     must(call(CLOSE, [fd_task_tid_stat]));
     must(call(CLOSE, [u64::from(ready_fds[0])]));
-    must(call(CLOSE, [u64::from(done_fds[1])]));
-    ended(child, 0);
 }
 
 fn main(start: Start) {

@@ -580,7 +580,7 @@ carrick_wire::mistakes! {
         "carrick-guest-linux family::tests::each_thread_of_a_child_may_ask_for_a_signal"
             says "what a child gets"];
     /// `/proc/.../stat` reads `FamilyL` and `SignalsL` in two separate holds instead of one.
-    ProcLooksInTwoHolds => ["carrick-guest-linux family::tests::proc_stat_never_sees_unreaped_child_as_gone" says "unreaped"];
+    ProcLooksInTwoHolds => ["carrick-guest-linux family::tests::proc_stat_never_sees_unreaped_child_as_gone" says "must never vanish"];
     /// `/proc/<pid>/task` skips an entry when continuing a listing across portions.
     TaskListSkipsOnPortion => ["carrick-guest-linux family::tests::proc_task_list_portions" says "all threads listed"];
     /// `/proc/<pid>` ignores the process's birth number and speaks of a reused PID.

@@ -1184,186 +1184,192 @@ fn a_walk_crosses_mounts() {
 /// and missing names) and at the end (for `.`), returning `FileEnd::Gone` (`ESRCH`).
 #[test]
 fn a_gone_made_up_folder_refuses_every_walk() {
-    use carrick_files::{
-        Asker, Attr, FileEnd, FileId, Key, Kind, MadeUp, Mark, More, NameBuf, Node as RawNode,
-        OwnerBytes, Portion, RowNr, TreeId, WallTime,
-    };
-    use carrick_linux_abi::{Device, Gid, Mode, Owner, Uid};
-    use carrick_mem::{Array, Pool, Pooled, Ref, as_dyn};
-    use carrick_sync::{ChangeL, Drain};
-    use core::sync::atomic::{AtomicBool, Ordering::Relaxed};
-
-    struct Vanishing {
-        alive: AtomicBool,
-    }
-    impl Pooled for Vanishing {
-        fn last(&mut self, _: &mut At<'_, Drain>) {}
-    }
-    const ROOT: RowNr = RowNr::new(0);
-    const SUB: RowNr = RowNr::new(1);
-    const LEAF: RowNr = RowNr::new(2);
-    impl MadeUp<Fake> for Vanishing {
-        fn id(&self, key: Key) -> FileId {
-            FileId {
-                tree: TreeId::new(0x2_0000),
-                nr: u64::from(key.row.get()) + 1,
-            }
-        }
-        fn attr(
-            &self,
-            _: &mut At<'_, Drain>,
-            _: &Asker<'_, Fake>,
-            key: Key,
-        ) -> Result<Attr, FileEnd> {
-            let (kind, mode) = match key.row {
-                LEAF => (Kind::File, Mode(0o100_444)),
-                _ => (Kind::Folder, Mode(0o040_555)),
+    carrick_ladder::alone::alone(
+        "paths::tests::a_gone_made_up_folder_refuses_every_walk",
+        || {
+            use carrick_files::{
+                Asker, Attr, FileEnd, FileId, Key, Kind, MadeUp, Mark, More, NameBuf,
+                Node as RawNode, OwnerBytes, Portion, RowNr, TreeId, WallTime,
             };
-            let owner = Owner::new(Device::NONE, Uid(0), Gid(0), mode);
-            Ok(Attr {
-                id: self.id(key),
-                kind,
-                size: 0,
-                links: if kind == Kind::Folder { 2 } else { 1 },
-                modified: WallTime(1),
-                runnable: kind == Kind::Folder,
-                owner: OwnerBytes::of(&owner),
-            })
-        }
-        fn alive(
-            &self,
-            _: &mut At<'_, Drain>,
-            _: &Asker<'_, Fake>,
-            key: Key,
-        ) -> Result<(), FileEnd> {
-            if key.row == ROOT || self.alive.load(Relaxed) {
-                Ok(())
-            } else {
-                Err(FileEnd::Gone)
+            use carrick_linux_abi::{Device, Gid, Mode, Owner, Uid};
+            use carrick_mem::{Array, Pool, Pooled, Ref, as_dyn};
+            use carrick_sync::{ChangeL, Drain};
+            use core::sync::atomic::{AtomicBool, Ordering::Relaxed};
+
+            struct Vanishing {
+                alive: AtomicBool,
             }
-        }
-        fn above(
-            &self,
-            _: &mut At<'_, Drain>,
-            _: &Asker<'_, Fake>,
-            key: Key,
-            name: &mut NameBuf,
-        ) -> Result<Option<Key>, FileEnd> {
-            match key.row {
-                ROOT => Ok(None),
-                SUB => {
-                    let _ = name.set(b"sub");
-                    Ok(Some(Key::row(ROOT)))
+            impl Pooled for Vanishing {
+                fn last(&mut self, _: &mut At<'_, Drain>) {}
+            }
+            const ROOT: RowNr = RowNr::new(0);
+            const SUB: RowNr = RowNr::new(1);
+            const LEAF: RowNr = RowNr::new(2);
+            impl MadeUp<Fake> for Vanishing {
+                fn id(&self, key: Key) -> FileId {
+                    FileId {
+                        tree: TreeId::new(0x2_0000),
+                        nr: u64::from(key.row.get()) + 1,
+                    }
                 }
-                _ => Err(FileEnd::OtherKind),
+                fn attr(
+                    &self,
+                    _: &mut At<'_, Drain>,
+                    _: &Asker<'_, Fake>,
+                    key: Key,
+                ) -> Result<Attr, FileEnd> {
+                    let (kind, mode) = match key.row {
+                        LEAF => (Kind::File, Mode(0o100_444)),
+                        _ => (Kind::Folder, Mode(0o040_555)),
+                    };
+                    let owner = Owner::new(Device::NONE, Uid(0), Gid(0), mode);
+                    Ok(Attr {
+                        id: self.id(key),
+                        kind,
+                        size: 0,
+                        links: if kind == Kind::Folder { 2 } else { 1 },
+                        modified: WallTime(1),
+                        runnable: kind == Kind::Folder,
+                        owner: OwnerBytes::of(&owner),
+                    })
+                }
+                fn alive(
+                    &self,
+                    _: &mut At<'_, Drain>,
+                    _: &Asker<'_, Fake>,
+                    key: Key,
+                ) -> Result<(), FileEnd> {
+                    if key.row == ROOT || self.alive.load(Relaxed) {
+                        Ok(())
+                    } else {
+                        Err(FileEnd::Gone)
+                    }
+                }
+                fn above(
+                    &self,
+                    _: &mut At<'_, Drain>,
+                    _: &Asker<'_, Fake>,
+                    key: Key,
+                    name: &mut NameBuf,
+                ) -> Result<Option<Key>, FileEnd> {
+                    match key.row {
+                        ROOT => Ok(None),
+                        SUB => {
+                            let _ = name.set(b"sub");
+                            Ok(Some(Key::row(ROOT)))
+                        }
+                        _ => Err(FileEnd::OtherKind),
+                    }
+                }
+                fn find(
+                    &self,
+                    _: &mut At<'_, Drain>,
+                    _: &Asker<'_, Fake>,
+                    key: Key,
+                    name: Name<'_>,
+                ) -> Result<Option<Key>, FileEnd> {
+                    match (key.row, name.bytes()) {
+                        (ROOT, b"sub") => Ok(Some(Key::row(SUB))),
+                        (SUB, b"leaf") => Ok(Some(Key::row(LEAF))),
+                        (ROOT | SUB, _) => Ok(None),
+                        _ => Err(FileEnd::OtherKind),
+                    }
+                }
+                fn list(
+                    &self,
+                    _: &mut At<'_, Drain>,
+                    _: &Asker<'_, Fake>,
+                    _: Key,
+                    _: Mark,
+                    _: &mut Portion,
+                ) -> Result<More, FileEnd> {
+                    Ok(More::No)
+                }
+                fn text(
+                    &self,
+                    _: &mut At<'_, ChangeL>,
+                    _: &Asker<'_, Fake>,
+                    _: Key,
+                    _: Mark,
+                    _: &mut Array<u8, Fake>,
+                ) -> Result<More, FileEnd> {
+                    Ok(More::No)
+                }
             }
-        }
-        fn find(
-            &self,
-            _: &mut At<'_, Drain>,
-            _: &Asker<'_, Fake>,
-            key: Key,
-            name: Name<'_>,
-        ) -> Result<Option<Key>, FileEnd> {
-            match (key.row, name.bytes()) {
-                (ROOT, b"sub") => Ok(Some(Key::row(SUB))),
-                (SUB, b"leaf") => Ok(Some(Key::row(LEAF))),
-                (ROOT | SUB, _) => Ok(None),
-                _ => Err(FileEnd::OtherKind),
-            }
-        }
-        fn list(
-            &self,
-            _: &mut At<'_, Drain>,
-            _: &Asker<'_, Fake>,
-            _: Key,
-            _: Mark,
-            _: &mut Portion,
-        ) -> Result<More, FileEnd> {
-            Ok(More::No)
-        }
-        fn text(
-            &self,
-            _: &mut At<'_, ChangeL>,
-            _: &Asker<'_, Fake>,
-            _: Key,
-            _: Mark,
-            _: &mut Array<u8, Fake>,
-        ) -> Result<More, FileEnd> {
-            Ok(More::No)
-        }
-    }
 
-    let mut outer = Tree::new();
-    outer.insert("m".into(), Is::Folder);
-    outer.insert("other".into(), Is::File);
-    let img = Image::of(image_of(&outer, |_| 0o755)).expect("image");
-    static POOL: Pool<Vanishing> = Pool::new::<Fake>();
-    let setup = Setup {
-        cpus: 1,
-        ram: 16 << 20,
-        drain: own_errands,
-    };
-    Fake::run(setup, |_, at, me| {
-        let by = &mut By { at, me, steps: 0 };
-        let root_node = crate::node::Node::root_of(FakeCpu::image(img.file())).expect("root");
-        let mut mounts = Mounts::new(root_node, Writable::No);
-        let root = mounts.root();
-        let tree = Ref::new(
-            by.at,
-            &POOL,
-            Vanishing {
-                alive: AtomicBool::new(true),
-            },
-        )
-        .expect("tree");
-        let mounted = crate::node::Node::from_raw(RawNode::made(
-            as_dyn!(tree.clone(), dyn MadeUp<Fake>),
-            Key::row(ROOT),
-        ));
-        let m = Name::new(b"m").expect("m");
-        mounts
-            .mount(by.at, root.clone(), m, mounted, Writable::Yes)
-            .expect("mount");
+            let mut outer = Tree::new();
+            outer.insert("m".into(), Is::Folder);
+            outer.insert("other".into(), Is::File);
+            let img = Image::of(image_of(&outer, |_| 0o755)).expect("image");
+            static POOL: Pool<Vanishing> = Pool::new::<Fake>();
+            let setup = Setup {
+                cpus: 1,
+                ram: 16 << 20,
+                drain: own_errands,
+            };
+            Fake::run(setup, |_, at, me| {
+                let by = &mut By { at, me, steps: 0 };
+                let root_node =
+                    crate::node::Node::root_of(FakeCpu::image(img.file())).expect("root");
+                let mut mounts = Mounts::new(root_node, Writable::No);
+                let root = mounts.root();
+                let tree = Ref::new(
+                    by.at,
+                    &POOL,
+                    Vanishing {
+                        alive: AtomicBool::new(true),
+                    },
+                )
+                .expect("tree");
+                let mounted = crate::node::Node::from_raw(RawNode::made(
+                    as_dyn!(tree.clone(), dyn MadeUp<Fake>),
+                    Key::row(ROOT),
+                ));
+                let m = Name::new(b"m").expect("m");
+                mounts
+                    .mount(by.at, root.clone(), m, mounted, Writable::Yes)
+                    .expect("mount");
 
-        // Walk into /m/sub while alive.
-        let sub_path = by.path("/m/sub");
-        let sub = walk(
-            by,
-            &mounts,
-            Location {
-                root: root.clone(),
-                folder: root.clone(),
-            },
-            &sub_path,
-            Last::Follow,
-        )
-        .expect("alive /m/sub")
-        .there
-        .expect("there")
-        .place;
+                // Walk into /m/sub while alive.
+                let sub_path = by.path("/m/sub");
+                let sub = walk(
+                    by,
+                    &mounts,
+                    Location {
+                        root: root.clone(),
+                        folder: root.clone(),
+                    },
+                    &sub_path,
+                    Last::Follow,
+                )
+                .expect("alive /m/sub")
+                .there
+                .expect("there")
+                .place;
 
-        let loc = Location {
-            root: root.clone(),
-            folder: sub,
-        };
-        for p in [".", "leaf", "..", "../sub"] {
-            let path = by.path(p);
-            assert!(
-                walk(by, &mounts, loc.clone(), &path, Last::Follow).is_ok(),
-                "alive folder must allow walking {p:?}"
-            );
-        }
+                let loc = Location {
+                    root: root.clone(),
+                    folder: sub,
+                };
+                for p in [".", "leaf", "..", "../sub"] {
+                    let path = by.path(p);
+                    assert!(
+                        walk(by, &mounts, loc.clone(), &path, Last::Follow).is_ok(),
+                        "alive folder must allow walking {p:?}"
+                    );
+                }
 
-        // Now /m/sub vanishes: every walk from it must fail with FileEnd::Gone (ESRCH).
-        tree.alive.store(false, Relaxed);
-        for p in [".", "./", "leaf", "nothing", "..", "../sub", "../../other"] {
-            let path = by.path(p);
-            let res = walk(by, &mounts, loc.clone(), &path, Last::Follow).err();
-            assert!(
-                matches!(res, Some(WalkEnd::File(FileEnd::Gone))),
-                "gone folder must refuse {p:?} with FileEnd::Gone, got {res:?}"
-            );
-        }
-    });
+                // Now /m/sub vanishes: every walk from it must fail with FileEnd::Gone (ESRCH).
+                tree.alive.store(false, Relaxed);
+                for p in [".", "./", "leaf", "nothing", "..", "../sub", "../../other"] {
+                    let path = by.path(p);
+                    let res = walk(by, &mounts, loc.clone(), &path, Last::Follow).err();
+                    assert!(
+                        matches!(res, Some(WalkEnd::File(FileEnd::Gone))),
+                        "gone folder must refuse {p:?} with FileEnd::Gone, got {res:?}"
+                    );
+                }
+            });
+        },
+    );
 }
