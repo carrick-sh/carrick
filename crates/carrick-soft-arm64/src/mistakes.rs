@@ -154,5 +154,5 @@ carrick_wire::mistakes! {
     /// A number that is too large for its instruction loses its upper bits, and nobody hears of it (#5486, #5501).
     NumbersAreCutOff => [
         "carrick-soft-arm64 translate::inline_pair_tests::a_number_out_of_reach_is_refused"
-        says "these were cut off: ["] only_on "linux";
+        says "these were cut off: ["] only_on "x86_64";
 }
