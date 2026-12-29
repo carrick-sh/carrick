@@ -353,6 +353,21 @@ carrick_wire::mistakes! {
         "carrick-guest-linux family::tests::a_parent_hears_of_a_stop_once" says "SIGCHLD as it goes on",
         "carrick-guest-linux stops::many::one_leaves_as_the_other_stops" says "a thread sleeps for ever",
         "carrick-guest-linux stops::ships::one_leaves_as_the_other_stops" says "a thread sleeps for ever"];
+    /// SIGCONT comes when some threads stand and others still run. Nobody tells the first ones that they go on.
+    OnlyIfAllStoodTheyLook => [
+        "carrick-guest-linux family::tests::sigcont_comes_before_all_stand" says "who looks after SIGCONT"];
+    /// The same when none of them stands yet. Somebody may be on the way to that, or a signal waits that only the end of the halt lets through.
+    IfAllRanNobodyLooks => [
+        "carrick-guest-linux family::tests::sigcont_comes_before_all_stand" says "who looks after SIGCONT"];
+    /// Some threads stood when SIGCONT came, and the parent hears nothing.
+    AStopCutShortIsUnheard => [
+        "carrick-guest-linux family::tests::sigcont_comes_before_all_stand" says "SIGCHLD if so many stood"];
+    /// The same, and a wait says that the child stands. It runs.
+    AStopCutShortStands => [
+        "carrick-guest-linux family::tests::sigcont_comes_before_all_stand" says "a wait for a stop"];
+    /// A process with more than 64 threads has to stand. Only those hear of it that the first hold reaches.
+    OnlyTheFirstOnesHaveToStand => [
+        "carrick-guest-linux family::tests::all_of_many_threads_have_to_stand" says "who has to stand"];
     /// A stop signal waits in one thread, and SIGCONT is on its way to that. The thread still stops.
     AStopOutlivesTheContinue => [
         "carrick-guest-linux signal::state::tests::a_stop_is_void_after_sigcont" says "a stop outlives SIGCONT"];

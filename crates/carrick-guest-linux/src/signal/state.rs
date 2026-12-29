@@ -945,6 +945,7 @@ impl<S: Sys> Signals<S> {
         let was = if ends { self.halt.ends() } else { Was::Off };
         family.news = match was {
             Was::Off | Was::AllRan => None,
+            Was::SomeStood if wrong!(AStopCutShortIsUnheard) => None,
             Was::SomeStood => Some(OfAHalt::CutShort(self.stopped_by)),
             Was::AllStood => Some(OfAHalt::GoesOn),
         };
@@ -954,7 +955,12 @@ impl<S: Sys> Signals<S> {
                 ahead: self.everybody(),
                 message,
                 since,
-                tells: was != Was::Off,
+                tells: match was {
+                    Was::Off => false,
+                    Was::AllRan => !wrong!(IfAllRanNobodyLooks),
+                    Was::SomeStood => !wrong!(OnlyIfAllStoodTheyLook),
+                    Was::AllStood => true,
+                },
             },
         )
     }
@@ -1763,6 +1769,11 @@ impl<S: Sys> OfProcess<S> {
     pub(crate) fn runs_on<H: Level>(&self, at: &mut At<'_, H>, thread: Ref<Thread<S>>) {
         self.all
             .with(at, |all, _| all.one_mut(Nth::FIRST).runs = Some(thread))
+    }
+    /// Whether anybody has told this thread to look since the last time that a test asked.
+    #[cfg(test)]
+    pub(crate) fn has_been_told(&self, at: &mut At<'_, Top>, nth: Nth) -> bool {
+        self.all.with(at, |all, _| all.one_mut(nth).is_told.take())
     }
     /// Another thread's entry, for tests.
     #[cfg(test)]

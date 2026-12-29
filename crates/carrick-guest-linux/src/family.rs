@@ -2625,11 +2625,8 @@ struct Children<S: Sys> {
     ///
     /// Bare: a count of children.
     may_want: usize,
-    /// How many of them live and have [news](Half::ALIVE) that nobody has asked for. Nearly always it's 0, and then no look goes to the rows of
-    /// those. That saves two of three looks for whoever lives.
-    ///
-    /// Bare: a count of children.
-    have_news: usize,
+    /// How many of them have done something that nobody has asked for yet. No look goes to a row in which nobody stands.
+    did: Did,
     /// Whoever comes next to the end of the row gets this.
     next: Turn,
     /// Whoever came last to its front has this.
@@ -2676,6 +2673,8 @@ struct News {
     dead_came: [OnceCell<bool>; 2],
     /// None of these is left there. Once that is so, it stays so for the whole hold.
     no_dead_left: [Cell<bool>; 2],
+    /// What the one who was asked last hears, if anything. If it's its turn then, it gets just that, and nobody looks twice.
+    has_said: Cell<Option<Option<Pid>>>,
 }
 /// Whoever sleeps in a wait looks again if it means this one, and with `__WNOTHREAD` only if it's one of its thread's *(record:
 /// `wait4_threads-sleeps`)*. What sort of child it is doesn't count (Linux 6.12, x86-64).
@@ -2890,12 +2889,45 @@ enum Half {
     Taken,
 }
 impl Half {
-    /// All those who live.
     /// Their parent may hear of them.
     const OF_THOSE_WHO_DID: [Half; 3] = [Half::Over, Half::Stands, Half::WentOn];
+    /// All those who live.
     const ALIVE: [Half; 3] = [Half::Living, Half::Stands, Half::WentOn];
     /// As long as none of them has news.
     const WITHOUT_NEWS: [Half; 1] = [Half::Living];
+}
+/// How many children stand in each half of the row of whom a wait may hear.
+///
+/// Bare: counts of children.
+struct Did {
+    over: usize,
+    stand: usize,
+    went_on: usize,
+}
+impl Did {
+    const NOTHING: Did = Did {
+        over: 0,
+        stand: 0,
+        went_on: 0,
+    };
+    /// Bare: a count of children.
+    fn of(&mut self, half: Half) -> Option<&mut usize> {
+        match half {
+            Half::Over => Some(&mut self.over),
+            Half::Stands => Some(&mut self.stand),
+            Half::WentOn => Some(&mut self.went_on),
+            Half::Living | Half::Taken => None,
+        }
+    }
+    fn has(&self, half: Half) -> bool {
+        let so_many = match half {
+            Half::Over => self.over,
+            Half::Stands => self.stand,
+            Half::WentOn => self.went_on,
+            Half::Living | Half::Taken => 0,
+        };
+        so_many != 0
+    }
 }
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Sort {
@@ -2991,7 +3023,7 @@ impl<S: Sys> Children<S> {
             oldest: Nth::FIRST,
             left: None,
             may_want: 0,
-            have_news: 0,
+            did: Did::NOTHING,
             next: Turn::BEGIN,
             front: Turn::BEGIN,
             program: Program::FIRST,
@@ -3170,8 +3202,9 @@ impl<S: Sys> Children<S> {
         if child.may_want {
             self.may_want = must(self.may_want.checked_add(1), "2^64 children")
         }
-        if child.has_news() {
-            self.have_news = must(self.have_news.checked_add(1), "2^64 children")
+        let [stand, _] = child.stands();
+        if let Some(so_many) = self.did.of(stand.half) {
+            *so_many = must(so_many.checked_add(1), "2^64 children")
         }
         let twice = self.all.insert(place.number, pid, child);
         check(twice.is_none(), "two children have one number");
@@ -3236,9 +3269,13 @@ impl<S: Sys> Children<S> {
             let left = self.may_want.checked_sub(1);
             self.may_want = must(left, "a child goes that wants a signal, and nobody knew")
         }
-        if child.has_news() {
-            let left = self.have_news.checked_sub(1);
-            self.have_news = must(left, "a child goes that has news, and nobody knew")
+        let [stand, _] = child.stands();
+        if let Some(so_many) = self.did.of(stand.half) {
+            let left = so_many.checked_sub(1);
+            *so_many = must(
+                left,
+                "a child goes that has done something, and nobody knew",
+            )
         }
         let stands = (child.stands()).map(|stand| {
             let (room, _) = must(self.row.take(&stand), NOT_IN_THE_ROW);
@@ -3248,7 +3285,7 @@ impl<S: Sys> Children<S> {
     }
     /// The halves in which somebody may stand who lives.
     fn alive(&self) -> &'static [Half] {
-        if self.have_news == 0 {
+        if self.did.stand == 0 && self.did.went_on == 0 {
             &Half::WITHOUT_NEWS
         } else {
             &Half::ALIVE
@@ -3686,8 +3723,7 @@ impl<S: Sys> Children<S> {
         }
         // At most three of them, and most waits ask for one.
         let all = Half::OF_THOSE_WHO_DID;
-        let takes =
-            all.map(|half| wants.takes(half) && (half == Half::Over || self.have_news != 0));
+        let takes = all.map(|half| wants.takes(half) && self.did.has(half));
         let halves: &[Half] = match takes {
             [true, false, false] => &[Half::Over],
             [false, true, false] => &[Half::Stands],
@@ -3807,7 +3843,7 @@ impl<S: Sys> Children<S> {
     /// knows it.
     fn has_one_of(&self, orphans: Coming, group: Option<Group>, half: Half) -> bool {
         if half != Half::Over {
-            let has_news = self.have_news != 0 && !wrong!(ASleepingHeirHearsOnlyOfEnds);
+            let has_news = self.did.has(half) && !wrong!(ASleepingHeirHearsOnlyOfEnds);
             return has_news && self.one_of(orphans, group, half).is_some();
         }
         let none_is_left =
@@ -3883,6 +3919,7 @@ impl News {
             living: [const { [const { OnceCell::new() }; 2] }; 2],
             dead_came: [const { OnceCell::new() }; 2],
             no_dead_left: [const { Cell::new(false) }; 2],
+            has_said: Cell::new(None),
         }
     }
     fn is_nothing(&self) -> bool {
@@ -3917,7 +3954,9 @@ impl<S: Sys> State for Children<S> {
             return self.found(wants).is_some()
                 || wrong!(WhoeverLeavesIsGone) && self.has_nobody(wants);
         }
-        self.hears(wants).is_ok()
+        let says = self.hears(wants).ok();
+        self.news.has_said.set(says);
+        says.is_some()
     }
     /// Nothing has happened that a sleeper could mean.
     fn is_over(&self) -> bool {
@@ -3934,10 +3973,13 @@ impl<S: Sys> State for Children<S> {
             wants.whom
         };
         let wants = &Wants { whom, ..*wants };
+        // `ready` has just asked the same.
+        let said = self.news.has_said.take();
+        let said = said.filter(|_| !wrong!(AnyChildWillDo) && !wrong!(WhoeverGetsOneLooksTwice));
         let got = if self.news.is_nothing() {
             self.found(wants)
         } else {
-            self.hears(wants).unwrap_or(None)
+            said.unwrap_or_else(|| self.hears(wants).unwrap_or(None))
         };
         let Some(pid) = got else {
             return Got::Nobody;
