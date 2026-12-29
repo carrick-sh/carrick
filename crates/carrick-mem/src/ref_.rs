@@ -5,12 +5,12 @@
 )]
 use crate::{
     Sys, TakeError,
-    frames::on_its_way,
+    frames::{Need, on_its_way},
     heap::Size,
     live::{Links, List, Live, Way},
 };
 use carrick_arch::PAGE;
-use carrick_sync::{At, ChangeL, Drain, Errand, Hears, Keep, Locked, MayAllocate};
+use carrick_sync::{At, ChangeL, Drain, Errand, Keep, Locked, MayAllocate};
 use carrick_wire::{check, must, order, stop, wrong};
 use core::{
     alloc::Layout,
@@ -236,7 +236,7 @@ impl Common {
                 let memory = S::memory();
                 Ok(memory
                     .heap
-                    .take(at, &memory.frames, size, Hears::EachKill)?
+                    .take(at, &memory.frames, size, Need::CanDoWithout)?
                     .into_raw())
             },
             give: |at, piece, size| {

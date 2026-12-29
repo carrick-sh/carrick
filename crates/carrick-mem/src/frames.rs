@@ -714,10 +714,55 @@ pub(crate) enum Got<S: Sys, T> {
 /// How long a run may be, from the shortest one that will do to the longest that is wanted, each as a power of two.
 #[derive(Clone, Copy, Debug)]
 struct Lengths([u8; 2]);
+/// Whether whoever asks for memory goes on without it. Each says so itself, and no default hides it.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Need {
+    /// It undoes what it has begun, and its program hears of it: `mmap`, a fork, a pipe's buffer.
+    CanDoWithout,
+    /// A page that a program touches or that a call reads or writes for it, a signal's frame, a last word. A single frame is always
+    /// enough for it, so it never waits for neighbours while there are free frames.
+    CantDoWithout(Hears),
+}
+impl Need {
+    fn hears(self) -> Hears {
+        match self {
+            Need::CanDoWithout => Hears::EachKill,
+            Need::CantDoWithout(hears) => hears,
+        }
+    }
+}
+/// How long the run is that somebody in line wants.
+#[derive(Clone, Copy, Debug)]
+enum Wants {
+    /// One of these, or it goes on without: [`Need::CanDoWithout`].
+    IfThereIs(Lengths),
+    /// It can't go on without a frame. It only would like neighbours, up to this many.
+    AFrame {
+        /// Bare: a power of two, as in [`Lengths`].
+        most: u8,
+    },
+}
+impl Wants {
+    fn new(need: Need, Lengths([least, most]): Lengths) -> Wants {
+        match need {
+            Need::CanDoWithout => Wants::IfThereIs(Lengths([least, most])),
+            Need::CantDoWithout(_) => {
+                check(least == 0, "PAGE: somebody can't do without a long run");
+                Wants::AFrame { most }
+            }
+        }
+    }
+    fn lengths(self) -> Lengths {
+        match self {
+            Wants::IfThereIs(lengths) => lengths,
+            Wants::AFrame { most } => Lengths([0, most]),
+        }
+    }
+}
 /// What somebody in line wants.
 #[derive(Clone, Copy, Debug)]
 struct Wish {
-    lengths: Lengths,
+    wants: Wants,
     owners: Owners,
     /// It's for a program's page, and without it the program ends.
     or_ends: bool,
@@ -766,7 +811,7 @@ impl<S: Sys> State for FreeFrames<S> {
     ///
     /// All frames that nobody has had yet are on the lists by now: whoever wants a run and finds none has put them there.
     fn ready(&self, _: &(), wish: &Wish) -> bool {
-        let Lengths([least, _]) = wish.lengths;
+        let Lengths([least, _]) = wish.wants.lengths();
         let mut enough = self.runs.iter().skip(usize::from(least));
         let is_there = enough.any(|runs| !runs.is_empty());
         if wish.before_unused {
@@ -787,7 +832,7 @@ impl<S: Sys> State for FreeFrames<S> {
                 && nobody_looks
     }
     fn take(&mut self, _: &(), wish: &Wish) -> Answer<S> {
-        let found = self.longest(wish.lengths, wish.owners);
+        let found = self.longest(wish.wants.lengths(), wish.owners);
         self.line
             .next(S::memory().frames.gives.load(Relaxed), self.pockets);
         let has_missed_some = |seen| seen != self.unused && !wrong!(OneLookIsEnough);
@@ -998,13 +1043,13 @@ impl<S: Sys> Frames<S> {
     }
     /// Already zeroed. Handed out densely, so that the host can back them with large pages.
     pub fn take<H: MayAllocate>(&self, at: &mut At<'_, H>) -> Result<Counted<S>, TakeError> {
-        self.take_as(at, Hears::EachKill)
+        self.take_as(at, Need::CanDoWithout)
     }
     /// The same for somebody who may be killed already, and stays for this.
     pub(crate) fn take_as<H: MayAllocate>(
         &self,
         at: &mut At<'_, H>,
-        hears: Hears,
+        need: Need,
     ) -> Result<Counted<S>, TakeError> {
         may_run_out::<S>()?;
         let may = match self.take_from_pocket(at) {
@@ -1012,7 +1057,7 @@ impl<S: Sys> Frames<S> {
             PocketTry::NoPocket => None,
             PocketTry::Fallback(may) => Some(may),
         };
-        Ok(self.counts(self.take_longest_with(at, Lengths([0, 0]), Owners::One, may, hears)?))
+        Ok(self.counts(self.take_longest_with(at, Lengths([0, 0]), Owners::One, may, need)?))
     }
     /// The same if one is there right now, for whoever has a space's list.
     pub(crate) fn take_at_once<H: MaySleep>(
@@ -1029,7 +1074,7 @@ impl<S: Sys> Frames<S> {
         why: NotAtOnce,
     ) -> Result<Counted<S>, TakeError> {
         why.may_come()?;
-        Ok(self.counts(self.take_run(at, 0, Hears::EachKill)?))
+        Ok(self.counts(self.take_run(at, 0, Need::CanDoWithout)?))
     }
     /// Takes one frame from this CPU's [`Pocket`], refilling it in one aligned run under `HeapL`
     /// if it is empty and no waiter stands in line. Checks whether a pocket is wired before asking
@@ -1215,9 +1260,9 @@ impl<S: Sys> Frames<S> {
         &self,
         at: &mut At<'_, H>,
         n: u8,
-        hears: Hears,
+        need: Need,
     ) -> Result<Run<S>, TakeError> {
-        self.take_longest_with(at, Lengths([n, n]), Owners::One, None, hears)
+        self.take_longest_with(at, Lengths([n, n]), Owners::One, None, need)
     }
     /// New frames for one who needs one, and would like so `many` side by side. Each is counted by itself, and already zeroed. There are
     /// fewer if there aren't that many neighbours, or if little memory is left. Then it's a shorter run, down to one frame.
@@ -1225,7 +1270,7 @@ impl<S: Sys> Frames<S> {
         &self,
         at: &mut At<'_, H>,
         many: Pages,
-        hears: Hears,
+        need: Need,
     ) -> Result<Singles<S>, TakeError> {
         may_run_out::<S>()?;
         let may = if many == Pages(1) {
@@ -1239,7 +1284,7 @@ impl<S: Sys> Frames<S> {
         };
         let n = low_byte(u64::from(many.0.max(1).ilog2())).min(LARGEST);
         let least = if wrong!(NewPagesAreNeeded) { n } else { 0 };
-        let run = self.take_longest_with(at, Lengths([least, n]), Owners::Each, may, hears)?;
+        let run = self.take_longest_with(at, Lengths([least, n]), Owners::Each, may, need)?;
         run.count(Count::FrameOut);
         Ok(Singles {
             left: run.frames(),
@@ -1253,7 +1298,7 @@ impl<S: Sys> Frames<S> {
         lengths: Lengths,
         owners: Owners,
     ) -> Result<Run<S>, TakeError> {
-        self.take_longest_with(at, lengths, owners, None, Hears::EachKill)
+        self.take_longest_with(at, lengths, owners, None, Need::CanDoWithout)
     }
     fn take_longest_with<H: MayAllocate>(
         &self,
@@ -1261,9 +1306,9 @@ impl<S: Sys> Frames<S> {
         lengths: Lengths,
         owners: Owners,
         may: Option<MayAllocateNow>,
-        hears: Hears,
+        need: Need,
     ) -> Result<Run<S>, TakeError> {
-        match self.take_or_with(at, lengths, owners, may, hears, |_| None::<Infallible>)? {
+        match self.take_or_with(at, lengths, owners, may, need, |_| None::<Infallible>)? {
             Got::Run(run) => Ok(run),
             Got::Instead(never) => match never {},
         }
@@ -1272,10 +1317,10 @@ impl<S: Sys> Frames<S> {
     pub(crate) fn take_one_or<H: MayAllocate, T>(
         &self,
         at: &mut At<'_, H>,
-        hears: Hears,
+        need: Need,
         instead: impl FnOnce(&mut At<'_, H>) -> Option<T>,
     ) -> Result<Got<S, T>, TakeError> {
-        self.take_or_with(at, Lengths([0, 0]), Owners::One, None, hears, instead)
+        self.take_or_with(at, Lengths([0, 0]), Owners::One, None, need, instead)
     }
     /// One frame, if it's there right now and nobody stands in line for it. It neither waits nor looks.
     pub(crate) fn one_at_once<H: MaySleep>(&self, at: &mut At<'_, H>) -> Result<Run<S>, NotAtOnce> {
@@ -1299,7 +1344,7 @@ impl<S: Sys> Frames<S> {
         lengths: Lengths,
         owners: Owners,
         may: Option<MayAllocateNow>,
-        hears: Hears,
+        need: Need,
         instead: impl FnOnce(&mut At<'_, H>) -> Option<T>,
     ) -> Result<Got<S, T>, TakeError> {
         if lengths.0[1] > LARGEST {
@@ -1308,7 +1353,7 @@ impl<S: Sys> Frames<S> {
         let hears = if wrong!(NobodyLeavesTheLine) {
             Hears::OnlyAtOnce
         } else {
-            hears
+            need.hears()
         };
         let gives = || self.gives.load(Relaxed);
         let before = Cell::new(0);
@@ -1348,8 +1393,12 @@ impl<S: Sys> Frames<S> {
                         other: &mut Option<T>,
                         looks: &mut dyn FnMut(&mut At<'_, H>) -> Option<T>| {
             S::with_me(|me, note| {
+                check(
+                    note.is_none() || matches!(need, Need::CantDoWithout(_)),
+                    "PAGE: a page fault says that it can do without its page",
+                );
                 let wish = Wish {
-                    lengths,
+                    wants: Wants::new(need, lengths),
                     owners: if wrong!(AWishInLineIsOneRun) {
                         Owners::One
                     } else {

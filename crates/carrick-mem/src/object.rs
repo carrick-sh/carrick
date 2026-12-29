@@ -1,12 +1,12 @@
 //! What a space can map beside pages of its own: a file's, or memory that several programs share.
 use crate::{
     ImageBytes, Map, PageNr, PageRef, Pooled, Ref, Singles, Sys, TakeError, Vacant,
-    frames::Nr,
+    frames::{Need, Nr},
     list::List,
     space::{BlockNr, Shows},
 };
 use carrick_arch::{Frame, PAGE, Pages, Rights};
-use carrick_sync::{At, Drain, Hears, Law, Level, Locked, MayAllocate, PagesL};
+use carrick_sync::{At, Drain, Law, Level, Locked, MayAllocate, PagesL};
 use carrick_wire::{Record, check, image::FileBytes, must, wrong};
 use core::ptr::{self, NonNull};
 
@@ -334,10 +334,10 @@ pub(crate) struct NewBlock<S: Sys>(Vacant<BlockNr, List<S>, S>, List<S>);
 impl<S: Sys> NewBlock<S> {
     pub(crate) fn take<H: MayAllocate>(
         at: &mut At<'_, H>,
-        hears: Hears,
+        need: Need,
     ) -> Result<NewBlock<S>, TakeError> {
-        let room = Vacant::new_as(at, hears)?;
-        let list = S::memory().frames.take_as(at, hears)?;
+        let room = Vacant::new_as(at, need)?;
+        let list = S::memory().frames.take_as(at, need)?;
         Ok(NewBlock(room, List::new(list)))
     }
 }

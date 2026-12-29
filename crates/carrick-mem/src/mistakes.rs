@@ -84,6 +84,9 @@ carrick_wire::mistakes! {
             says "the killed have left the line, and everybody else goes on",
         "carrick-ladder in_line::an_exec_ends_a_sibling_whose_call_wants_a_page"
             says "the killed have left the line, and everybody else goes on"];
+    /// A page fault asks for its page as an `mmap` asks for memory, so whoever picks who ends would never hear of it.
+    APageCanDoWithout => ["carrick-ladder in_line::a_killed_program_leaves_the_line"
+        says "a page fault says that it can do without its page"];
     /// A killed thread still has something to say to its memory, and has no page for it. It doesn't wait for one.
     AStayingThreadGetsNoMemory => ["carrick-ladder in_line::a_last_word_waits_for_memory"
         says "how the first program ended"];

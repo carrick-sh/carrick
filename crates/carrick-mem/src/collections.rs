@@ -8,11 +8,11 @@
 )]
 use crate::{
     NoMemory, Pooled, Ref, Sys, TakeError,
-    frames::NotAtOnce,
+    frames::{Need, NotAtOnce},
     heap::{Piece, Room, Size},
 };
 use carrick_arch::PAGE;
-use carrick_sync::{At, Drain, Hears, MayAllocate, MaySleep, MayWaitForever};
+use carrick_sync::{At, Drain, MayAllocate, MaySleep, MayWaitForever};
 use carrick_wire::{Count, InARow, Racy, check, must, stop, wrong};
 use core::{
     alloc::Layout,
@@ -57,7 +57,7 @@ impl<T, S: Sys> Array<T, S> {
         at: &mut At<'_, H>,
         n: usize,
     ) -> Result<(), TakeError> {
-        self.reserve_as(at, n, Hears::EachKill)
+        self.reserve_as(at, n, Need::CanDoWithout)
     }
     /// The same for somebody who may be killed already, and stays for this.
     ///
@@ -66,14 +66,14 @@ impl<T, S: Sys> Array<T, S> {
         &mut self,
         at: &mut At<'_, H>,
         n: usize,
-        hears: Hears,
+        need: Need,
     ) -> Result<(), TakeError> {
         let all = self.len.checked_add(n).ok_or(NoMemory)?;
         if all <= self.room {
             return Ok(());
         }
         let what = Layout::array::<T>(all).map_err(|_| NoMemory)?;
-        let memory = Room::new_as(at, what, hears)?;
+        let memory = Room::new_as(at, what, need)?;
         let first = memory.at().cast::<T>();
         // SAFETY: the new memory has room for them, and is nobody else's. The old is only given back.
         unsafe { first.copy_from_nonoverlapping(self.first, self.len) };
@@ -158,10 +158,10 @@ impl<T, S: Sys> Own<T, S> {
         Some(size) => size,
         None => stop(TOO_BIG),
     };
-    fn room<H: MayAllocate>(at: &mut At<'_, H>, hears: Hears) -> Result<Piece<S>, TakeError> {
+    fn room<H: MayAllocate>(at: &mut At<'_, H>, need: Need) -> Result<Piece<S>, TakeError> {
         const { check(Self::SIZE.bytes() <= PAGE, TOO_BIG) };
         let memory = S::memory();
-        memory.heap.take(at, &memory.frames, Self::SIZE, hears)
+        memory.heap.take(at, &memory.frames, Self::SIZE, need)
     }
     fn room_at_once<H: MaySleep>(at: &mut At<'_, H>) -> Result<Piece<S>, NotAtOnce> {
         let memory = S::memory();
@@ -372,14 +372,14 @@ pub struct Vacant<K: Ord, V, S: Sys, A: About<K, V> = ()> {
 }
 impl<K: Ord, V, S: Sys, A: About<K, V>> Vacant<K, V, S, A> {
     pub fn new<H: MayAllocate>(at: &mut At<'_, H>) -> Result<Self, TakeError> {
-        Self::new_as(at, Hears::EachKill)
+        Self::new_as(at, Need::CanDoWithout)
     }
     /// The same for somebody who may be killed already, and stays for this.
     pub(crate) fn new_as<H: MayAllocate>(
         at: &mut At<'_, H>,
-        hears: Hears,
+        need: Need,
     ) -> Result<Self, TakeError> {
-        Owned::<K, V, S, A>::room(at, hears).map(Vacant::of)
+        Owned::<K, V, S, A>::room(at, need).map(Vacant::of)
     }
     /// If there is memory for it right now. For whoever has a space's list.
     pub(crate) fn at_once<H: MaySleep>(at: &mut At<'_, H>) -> Result<Self, NotAtOnce> {

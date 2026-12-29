@@ -1,11 +1,11 @@
 //! Kernel stacks. Some stay when nobody has them, and are used again. The frames of the others go back.
 use crate::{
     NoMemory, Sys, TakeError,
-    frames::{Run, gives_soon, may_run_out},
+    frames::{Need, Run, gives_soon, may_run_out},
     free_list::FreeList,
 };
 use carrick_arch::{Arch, Flush, Frame, Gpa, KernelStack, PAGE, StackUse};
-use carrick_sync::{At, Drain, HeapL, Hears, Law, Level, Locked, MayAllocate};
+use carrick_sync::{At, Drain, HeapL, Law, Level, Locked, MayAllocate};
 use carrick_wire::{Count, check, must, wrong};
 use core::{array, ptr::NonNull, slice};
 
@@ -193,12 +193,12 @@ impl<S: Sys> Stacks<S> {
         let frames = &S::memory().frames;
         // All of it before the place is taken, so that only a stack has one.
         let pages: [Run<S>; KernelStack::PAGES] = [
-            frames.take_run(at, 0, Hears::EachKill)?,
-            frames.take_run(at, 0, Hears::EachKill)?,
-            frames.take_run(at, 0, Hears::EachKill)?,
-            frames.take_run(at, 0, Hears::EachKill)?,
+            frames.take_run(at, 0, Need::CanDoWithout)?,
+            frames.take_run(at, 0, Need::CanDoWithout)?,
+            frames.take_run(at, 0, Need::CanDoWithout)?,
+            frames.take_run(at, 0, Need::CanDoWithout)?,
         ];
-        let table = frames.take_run(at, 0, Hears::EachKill)?;
+        let table = frames.take_run(at, 0, Need::CanDoWithout)?;
         let place = self.free.with(at, |free, _| {
             let place = free.places.take(S::A::STACKS)?;
             free.out += 1;

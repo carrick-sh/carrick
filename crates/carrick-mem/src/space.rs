@@ -2,7 +2,7 @@
 use crate::{
     About, Counted, Last, Map, Mapped, NoMemory, Note, PageNr, PageRef, Pooled, Ref, Singles, Sys,
     TakeError, Vacant, Whose, counts,
-    frames::{Marked, NotAtOnce, Nr},
+    frames::{Marked, Need, NotAtOnce, Nr},
     list::{List, PageSlot, SLOTS, Turn},
     object::{Below, Brings, Copied, NewBlock, Within},
     tables::{Missing, Old, Shootdown, Spare, Tables, To},
@@ -1661,13 +1661,16 @@ pub(crate) enum OnKill {
     Stay,
 }
 impl OnKill {
-    /// The same for whoever stands in line for memory. A thread that stays has been killed already, so a wait that heard that would be over
-    /// before it began, and its last word lost.
-    fn hears(self) -> Hears {
-        match self {
+    /// What it says as it stands in line for memory: nobody can do without a page that a program uses. A thread that stays has been killed
+    /// already, so a wait that heard that would be over before it began, and its last word lost.
+    fn need(self) -> Need {
+        if wrong!(APageCanDoWithout) {
+            return Need::CanDoWithout;
+        }
+        Need::CantDoWithout(match self {
             OnKill::Stay if !wrong!(AStayingThreadGetsNoMemory) => Hears::OnlyAtOnce,
             OnKill::End | OnKill::Stay => Hears::EachKill,
-        }
+        })
     }
 }
 
@@ -2364,7 +2367,7 @@ impl<S: Sys> Space<S> {
                     let mut tables = spare.take();
                     let took = tables
                         .as_mut()
-                        .map(|tables| tables.fill(at, missing, Hears::EachKill));
+                        .map(|tables| tables.fill(at, missing, Need::CanDoWithout));
                     spare = tables.filter(|_| matches!(took, Some(Ok(()))))
                 }
             }
@@ -3841,7 +3844,7 @@ impl<S: Sys> Supplies<S> {
         enough
     }
     fn take<H: MayAllocate>(&mut self, at: &mut At<'_, H>, needs: Needs) -> Result<(), TakeError> {
-        let hears = self.on_kill.hears();
+        let need = self.on_kill.need();
         let more = [
             needs.room && self.room.is_none(),
             needs.list && self.list.is_none(),
@@ -3855,29 +3858,29 @@ impl<S: Sys> Supplies<S> {
             self.keep(at, own)
         }
         if needs.room && self.room.is_none() {
-            let room = Vacant::new_as(at, hears);
+            let room = Vacant::new_as(at, need);
             #[cfg(carrick_planted)]
             self.may_lose_its_frame(&room);
             self.room = Some(room?)
         }
         if needs.list && self.list.is_none() {
-            let list = S::memory().frames.take_as(at, hears);
+            let list = S::memory().frames.take_as(at, need);
             #[cfg(carrick_planted)]
             self.may_lose_its_frame(&list);
             self.list = Some(List::new(list?))
         }
         if needs.their_block && self.their_block.is_none() {
-            self.their_block = Some(NewBlock::take(at, hears)?)
+            self.their_block = Some(NewBlock::take(at, need)?)
         }
         if !self.tables.covers(needs.tables) {
-            self.tables.fill(at, needs.tables, hears)?
+            self.tables.fill(at, needs.tables, need)?
         }
         // The last, because all others are needed, and of these only one is.
         if needs.pages.0 > 0 && self.pages.left().0 == 0 {
             if wrong!(TouchTakesTwoFrames) {
                 drop(S::memory().frames.take(at)?)
             }
-            self.pages = S::memory().frames.take_singles(at, needs.pages, hears)?
+            self.pages = S::memory().frames.take_singles(at, needs.pages, need)?
         }
         Ok(())
     }

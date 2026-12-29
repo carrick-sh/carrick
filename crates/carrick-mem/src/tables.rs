@@ -6,14 +6,14 @@
 )]
 use crate::{
     Array, Counted, PageRef, Space, Sys, TakeError, counts,
-    frames::gives_soon,
+    frames::{Need, gives_soon},
     list::{List, PageSlot, Turn},
     space::{AT_ONCE, page_of},
 };
 use carrick_arch::{
     Arch, Entry, Flush, Frame, PAGE, Pages, PteFormat, Rights, Told, UserVa, VaRange,
 };
-use carrick_sync::{At, Hears, MayAllocate, MaySleep};
+use carrick_sync::{At, MayAllocate, MaySleep};
 use carrick_wire::{Count, check, index, must, stop, wrong};
 use core::{
     mem::{self, ManuallyDrop},
@@ -449,13 +449,13 @@ impl<S: Sys> Spare<S> {
         &mut self,
         at: &mut At<'_, H>,
         Missing(n): Missing,
-        hears: Hears,
+        need: Need,
     ) -> Result<(), TakeError> {
         self.0
-            .reserve_as(at, n.saturating_sub(self.0.len()), hears)?;
+            .reserve_as(at, n.saturating_sub(self.0.len()), need)?;
         while self.0.len() < n {
             check(
-                self.0.push(S::memory().frames.take_as(at, hears)?).is_ok(),
+                self.0.push(S::memory().frames.take_as(at, need)?).is_ok(),
                 "there is room for all of them",
             )
         }
