@@ -396,7 +396,7 @@ carrick_wire::mistakes! {
     /// `ready` treats a still-running GitHub check as green.
     RunningCheckIsGreen => ["carrick-ladder ready::tests::github_checks_still_running_is_not_ready" says "still running"];
     /// `ready` counts a skipped GitHub job as a green one.
-    SkippedCheckIsGreen => ["carrick-ladder ready::tests::github_checks_skipped_is_no_green" says "skipped"];
+    SkippedCheckIsGreen => ["carrick-ladder ready::tests::github_checks_skipped_is_no_green" says "must never count as green"];
     /// `ready` treats a missing `gh`, failed `gh`, or commit with no check runs as green.
     NoAnswerFromGitHubIsGreen => ["carrick-ladder ready::tests::github_checks_no_pr_or_no_answer_is_not_ready" says "no answer"];
     /// `ready` counts non-quick-set jobs (such as `miri` or `ships`) toward the quick-set green count.
