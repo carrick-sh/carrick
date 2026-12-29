@@ -95,6 +95,8 @@ mod memory;
 #[cfg(test)]
 mod picks;
 #[cfg(test)]
+mod pieces;
+#[cfg(test)]
 mod plain;
 #[path = "../../../carrick-sync/src/model/platform.rs"]
 #[cfg_attr(

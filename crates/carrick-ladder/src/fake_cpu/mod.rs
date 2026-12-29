@@ -859,6 +859,9 @@ impl Lent {
     }
 }
 
+/// See [`boot_without_pockets`](crate::hosted::boot_without_pockets).
+pub(crate) static HAS_NO_POCKETS: AtomicBool = AtomicBool::new(false);
+
 pub struct FakeCpu;
 const NANOS: u64 = 1_000_000_000;
 impl FakeCpu {
@@ -1183,6 +1186,9 @@ unsafe impl Arch for FakeCpu {
     }
     fn halt(code: HaltCode) -> ! {
         threads::halt(code)
+    }
+    fn may_have_pockets() -> bool {
+        !HAS_NO_POCKETS.load(Relaxed)
     }
     fn has_the_lock(of: LockOf) {
         LOCKS.fetch_add(1, Relaxed);
