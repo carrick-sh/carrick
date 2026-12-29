@@ -762,6 +762,9 @@ pub(crate) enum Got<S: Sys, T> {
     /// There was no memory, and this will do as well.
     Instead(T),
 }
+/// How long a run is, as a power of two.
+#[derive(Clone, Copy, Debug)]
+struct Length(u8);
 /// How long a run may be, from the shortest one that will do to the longest that is wanted, each as a power of two.
 #[derive(Clone, Copy, Debug)]
 struct Lengths([u8; 2]);
@@ -912,11 +915,11 @@ impl<S: Sys> FreeFrames<S> {
             many: Pages(0),
         };
         while all.many < most {
-            let n = whole_runs(Pages(most.0 - all.many.0));
+            let Length(n) = whole_runs(Pages(most.0 - all.many.0));
             let used = if wrong!(ARefillWantsNeighbours) {
                 None
             } else {
-                (0..=n).rev().find_map(|n| self.used(n))
+                (0..=n).rev().find_map(|n| self.used(Length(n)))
             };
             let run = match used {
                 Some(run) => Some((run, true)),
@@ -932,13 +935,11 @@ impl<S: Sys> FreeFrames<S> {
         (all.many > Pages(0)).then_some(all)
     }
     /// So many neighbours that somebody has had before, each with an owner of its own from now on.
-    ///
-    /// Bare until #4616: how long a run is, as a power of two.
-    fn used(&mut self, n: u8) -> Option<Run<S>> {
-        let first = S::memory().frames.find_used(self, n)?;
+    fn used(&mut self, long: Length) -> Option<Run<S>> {
+        let first = S::memory().frames.find_used(self, long)?;
         let run = Run {
             first,
-            n,
+            n: long.0,
             from: PhantomData,
         };
         self.goes_out(&run, Owners::Each);
@@ -1723,7 +1724,7 @@ impl<S: Sys> Frames<S> {
     fn find(&self, free: &mut FreeFrames<S>, n: u8) -> Option<(Frame, bool)> {
         let size = 1 << n;
         loop {
-            if let Some(first) = self.find_used(free, n) {
+            if let Some(first) = self.find_used(free, Length(n)) {
                 return Some((first, true));
             }
             let aligned = if wrong!(RunNotAligned) { 1 } else { size };
@@ -1750,9 +1751,7 @@ impl<S: Sys> Frames<S> {
         }
     }
     /// The same, and only if somebody has had it before.
-    ///
-    /// Bare until #4616: how long a run is, as a power of two.
-    fn find_used(&self, free: &mut FreeFrames<S>, n: u8) -> Option<Frame> {
+    fn find_used(&self, free: &mut FreeFrames<S>, Length(n): Length) -> Option<Frame> {
         let longer = |m| {
             counts_a_step::<S>();
             free.runs(m).pop().map(|run| (run, m))
@@ -2222,10 +2221,8 @@ impl Refill {
     }
 }
 /// The longest run that isn't more than that.
-///
-/// Bare until #4616: how long a run is, as a power of two.
-fn whole_runs(pages: Pages) -> u8 {
-    low_byte(u64::from(pages.0.max(1).ilog2())).min(LARGEST)
+fn whole_runs(pages: Pages) -> Length {
+    Length(low_byte(u64::from(pages.0.max(1).ilog2())).min(LARGEST))
 }
 impl<S: Sys> Default for Pocket<S> {
     fn default() -> Self {
