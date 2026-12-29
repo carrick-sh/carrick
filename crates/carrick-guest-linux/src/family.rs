@@ -1974,8 +1974,7 @@ impl<S: Sys> Member<S> {
         let (signals, held_back, name, sent_to_many) =
             self.signals.copy(at, caller)?.ok_or(NoChild::Signal)?;
         let first_place = signal::ThreadPlace::new(at)?;
-        let about = (self.about).for_a_child(at, memory, &self.all.memories)?;
-        let about = Ref::new(at, &self.all.abouts, about)?;
+        let about = self.about_a_child(at, memory)?;
         let place = Place::new(at)?;
         let number = Vacant::new(at)?;
         let pid = (self.family.known).with(at, |known, _| known.takes_a_number(number));
@@ -2000,6 +1999,16 @@ impl<S: Sys> Member<S> {
                 Err(why.into())
             }
         }
+    }
+    // In a function of its own, or `expects` would have room for this beside the child's signals.
+    #[inline(never)]
+    fn about_a_child(
+        &self,
+        at: &mut At<'_, Top>,
+        memory: Memory,
+    ) -> Result<Ref<About<S>>, TakeError> {
+        let about = (self.about).for_a_child(at, memory, &self.all.memories)?;
+        Ref::new(at, &self.all.abouts, about)
     }
     /// The rest of its fork has failed.
     pub(crate) fn never_comes(&self, at: &mut At<'_, Top>, child: Unborn<S>) {
