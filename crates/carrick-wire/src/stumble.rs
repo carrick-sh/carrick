@@ -413,6 +413,8 @@ pub struct Stumbling {
 }
 /// More than ever come of one stumble.
 const LOG: usize = 64;
+/// Stands in the list for a place that has no name after all. No place has this word, because no thread has so many errands.
+const TAKEN_BACK: u64 = u64::MAX;
 /// Far more than any program has.
 const KINDS: usize = 1 << KIND_BITS;
 const KIND_BITS: u32 = 11;
@@ -436,6 +438,23 @@ struct Row {
     /// Two [`Place`]s' words.
     first: AtomicU64,
     any: AtomicU64,
+}
+impl Row {
+    /// The other place that it names stands for both then. If there is none, the next one that comes is its first.
+    ///
+    /// Bare: a [`Place`]'s word.
+    #[cfg(carrick_planted)]
+    fn takes_back(&self, word: u64) {
+        let (first, any) = (self.first.load(Relaxed), self.any.load(Relaxed));
+        match (first == word, any == word) {
+            (true, true) => return self.all.store(0, Relaxed),
+            (true, false) => self.first.store(any, Relaxed),
+            (false, true) if crate::wrong!(AnyMayBeTakenBack) => {}
+            (false, true) => self.any.store(first, Relaxed),
+            (false, false) => {}
+        }
+        self.all.fetch_sub(1, Relaxed);
+    }
 }
 const _: () = laid_out(size_of::<Row>() == 32 && PROTOCOL == 12);
 const _: () = laid_out(
@@ -484,18 +503,24 @@ impl Stumbling {
         self.there.load(Relaxed) > 0
     }
     /// All places that a program had, in the order in which it came there. `None` if they are more than
-    /// [`LIST`](Stumbling::LIST).
+    /// [`LIST`](Stumbling::LIST). Those of a refusal that [was no errand](Errand::was_none) aren't in it.
     pub fn list(&self) -> Option<impl Iterator<Item = Place>> {
         let all = usize::try_from(self.places()).ok()?;
         let these = self.list.get(..all)?;
-        Some(these.iter().map(|word| Place::of(word.load(Relaxed))))
+        let words = these.iter().map(|word| word.load(Relaxed));
+        Some(words.filter(|word| *word != TAKEN_BACK).map(Place::of))
     }
     /// All kinds of places that a program had, in no order. `None` if there were too many.
     pub fn kinds(&self) -> Option<impl Iterator<Item = Turns>> {
         let turns = |row: &Row| {
+            let all = row.all.load(Relaxed);
+            // All of this kind were taken back.
+            if all == 0 {
+                return None;
+            }
             Some(Turns {
                 kind: Kind::of(row.kind.load(Relaxed))?,
-                all: row.all.load(Relaxed),
+                all,
                 first: Place::of(row.first.load(Relaxed)),
                 any: Place::of(row.any.load(Relaxed)),
             })
@@ -562,10 +587,29 @@ impl Stumbling {
                     word == at && (place.is_of_a_launch() || !crate::wrong!(OnlyLaunchesStumble));
                 its && self.now_it_is(Spots::AT, Spots::NOWHERE)
             }
-            // Only the control thread comes to a place twice.
+            // The control thread comes to a place twice, and so does a thread whose CPU was refused by an old entry: its next errand has that
+            // name again. But whoever is late waits for its end, and has no next errand.
             Spots::LATE => word == at,
             Spots::FROM => word == at && self.now_it_is(Spots::FROM, Spots::often(NonZeroU32::MIN)),
             often => Spots::one_in(often).is_some_and(|all| is_one_of(all.into(), word, at)),
+        }
+    }
+    /// These places have no name after all: the next errand gets it. So nobody is sent there. They are the last ones of their thread, and
+    /// others may have come to some since.
+    #[cfg(carrick_planted)]
+    fn takes_back(&self, places: impl Iterator<Item = (Place, Kind)>) {
+        let all = usize::try_from(self.places()).unwrap_or(usize::MAX);
+        let list = self.list.get(..all).unwrap_or(&self.list);
+        for (place, kind) in places {
+            let word = place.word();
+            if let Some(its) = list.iter().rev().find(|its| its.load(Relaxed) == word) {
+                its.store(TAKEN_BACK, Relaxed)
+            }
+            if let Some(row) = self.row(kind.word())
+                && !crate::wrong!(AKindKeepsWhatIsTakenBack)
+            {
+                row.takes_back(word)
+            }
         }
     }
     /// False if it was another CPU.
@@ -629,6 +673,7 @@ mod build {
         }
         pub const fn is(&self, _: Doing) {}
         pub const fn is_beside(&self, _: &Errand) {}
+        pub const fn was_none(&self) {}
         /// Nothing ever happens in this build.
         pub const fn stumbles(&self, _: Stumble) -> bool {
             false
@@ -670,6 +715,8 @@ mod build {
         before: AtomicU32,
         /// So many places it has come to since, of each sort.
         steps: [AtomicU32; Stumble::ALL],
+        /// `doing` and `steps`, as they were when the last errand ended.
+        last: (AtomicU32, [AtomicU32; Stumble::ALL]),
         /// There was no memory for something since.
         lacked: AtomicBool,
         /// And what came of that is noted.
@@ -687,6 +734,10 @@ mod build {
                 doing: AtomicU32::new(Doing::Begins.word()),
                 before: AtomicU32::new(0),
                 steps: [const { AtomicU32::new(0) }; Stumble::ALL],
+                last: (
+                    AtomicU32::new(Doing::Begins.word()),
+                    [const { AtomicU32::new(0) }; Stumble::ALL],
+                ),
                 lacked: AtomicBool::new(false),
                 told: AtomicBool::new(false),
             }
@@ -702,10 +753,36 @@ mod build {
             if doing != Doing::Command {
                 self.before.fetch_add(1, Relaxed);
             }
-            self.doing.store(doing.word(), Relaxed);
+            let (last, its_steps) = &self.last;
+            last.store(self.doing.swap(doing.word(), Relaxed), Relaxed);
             self.lacked.store(false, Relaxed);
-            for steps in &self.steps {
-                steps.store(0, Relaxed)
+            for (steps, last) in self.steps.iter().zip(its_steps) {
+                last.store(steps.swap(0, Relaxed), Relaxed)
+            }
+        }
+        /// What it's about was no errand: its CPU has refused something that was allowed already. Whether a CPU does so is up to that CPU, so
+        /// it may not move the names of all that comes later (#5482). The errand before it goes on, and the next one gets this one's name.
+        ///
+        /// Whoever wants a place of that name finds the first that has it. If the refusal has one like that, it happens there.
+        pub fn was_none(&self) {
+            let doing = Doing::of(self.doing.load(Relaxed));
+            let (who, errand) = (self.who(doing), self.before.load(Relaxed));
+            if let Some(here) = stumbling()
+                && !wrong!(ARefusalsPlacesStay)
+            {
+                let steps = self.steps.iter().map(|steps| steps.load(Relaxed)).max();
+                let places = (0..steps.unwrap_or(0))
+                    .map(|step| (Place { who, errand, step }, Kind { who, doing, step }));
+                here.takes_back(places)
+            }
+            self.before.store(errand.saturating_sub(1), Relaxed);
+            let (last, its_steps) = &self.last;
+            self.doing.store(last.load(Relaxed), Relaxed);
+            if wrong!(ARefusalResetsTheSteps) {
+                return;
+            }
+            for (steps, last) in self.steps.iter().zip(its_steps) {
+                steps.store(last.load(Relaxed), Relaxed)
             }
         }
         /// The control thread was made before any program, and has no turn among theirs.

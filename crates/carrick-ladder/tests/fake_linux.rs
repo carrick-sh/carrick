@@ -28,6 +28,8 @@ use carrick_wire::{
     Count, Cursor, End, HostError, How, News, PersonalityName, Request, StartError, WallTime,
     bytes_of,
 };
+#[cfg(carrick_planted)]
+use carrick_wire::{Doing, Spots, Stumble, Turns};
 #[path = "fake_linux/clocks.rs"]
 mod clocks;
 #[path = "fake_linux/clone3.rs"]
@@ -65,6 +67,8 @@ mod uses;
 #[path = "fake_linux/vfork.rs"]
 mod vfork;
 
+#[cfg(carrick_planted)]
+use std::collections::BTreeSet;
 use std::{
     hint::spin_loop,
     mem,

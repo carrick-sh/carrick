@@ -79,6 +79,8 @@ pub trait Sys: Platform {
     /// What the running thread is about from now on, for tests that try each place of that:
     /// [`stumbles`](Platform::stumbles).
     fn is_about(_: Doing) {}
+    /// For the same tests: what the running thread is about was a refusal of its CPU by an old entry, and so nothing at all.
+    fn is_about_nothing() {}
     /// For the same tests: this has happened to the running thread.
     fn notes(_: Noted) {}
     /// For the same tests: the running thread has just lacked memory, and is to stay there until somebody else has ended its process.
