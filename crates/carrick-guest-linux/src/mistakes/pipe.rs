@@ -22,6 +22,8 @@ carrick_wire::mistakes! {
     BytesGoBeforeTheCopy => ["carrick-guest-linux pipe::tests::a_copy_that_faults_loses_nothing" says "bytes that nobody got"];
     /// The program has no memory for its own buffer, and hears a count instead of ending.
     ACountHidesTheEnd => ["carrick-guest-linux pipe::tests::no_memory_for_a_page_of_the_program" says "left: Bytes(4096)"];
+    /// Nobody reads a pipe any more, and a writer has some bytes in it already. It hears their count and no SIGPIPE.
+    ACountHidesABrokenPipe => ["carrick-ladder a_writer_hears_how_much_went_in" says "it holds SIGPIPE back"];
     /// A long write has breathed and stands in line again, and there it hears no signal.
     WhoGoesOnIsDeaf => ["carrick-ladder a_signal_after_a_breath" says "how the parent ended"];
     /// `pipe2` hears that its ends mustn't wait, and forgets it.
