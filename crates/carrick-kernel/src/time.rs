@@ -373,7 +373,8 @@ impl<S: Sys> Kernel<S> {
 mod tests {
     use super::*;
     use carrick_sync::{
-        AlarmIs, Drain, DrainList, Keep, MaySleep, Node, Observer, Platform, RawLock, Spin, Timers,
+        AlarmIs, ChangeL, Drain, DrainList, Keep, MaySleep, Node, Observer, Platform, RawLock,
+        Spin, Timers,
     };
     use core::{
         cell::{Cell, UnsafeCell},
