@@ -55,6 +55,9 @@ impl<S: Sys> Linux<S> {
         }
     }
     /// For a kernel file whose Linux needs nothing of its own.
+    ///
+    /// On a stack frame of its own, or whoever makes the kernel would have room for all of Linux beside its own parts (STACK).
+    #[inline(never)]
     pub fn add(kinds: &mut Kinds<S>, at: &mut At<'_, Top>) -> Result<(), TakeError>
     where
         <S::A as Arch>::Regs: LinuxRegs<Extra = <S::A as Arch>::Extra>,

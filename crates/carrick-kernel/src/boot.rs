@@ -321,8 +321,10 @@ impl<S: Sys> Kernel<S> {
         begin: Begin<S>,
     ) -> Result<Ref<Thread<S>>, TakeError> {
         // It's large, so it's made where it stays.
-        let thread = move || Thread::new(self, id, (self.sched.seat)(), program, begin);
-        Ref::made(at, self.threads, thread, |_| ())
+        let thread = move || Thread::new(self, id, (self.sched.seat)(), program);
+        Ref::made(at, self.threads, thread, move |thread| {
+            thread.begins_with(begin)
+        })
     }
     /// A new thread with its stack, which nobody runs before [`Thread::start`]. To give it up, drop it.
     pub(crate) fn new_thread(

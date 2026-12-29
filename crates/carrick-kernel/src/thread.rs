@@ -166,14 +166,13 @@ impl<S: Sys> Thread<S> {
         id: ThreadId,
         seat: S::Seat,
         program: Option<Program<S>>,
-        begin: Begin<S>,
     ) -> Thread<S> {
         Thread {
             id,
             word: Word::new(seat),
             kernel,
             program,
-            begin: Locked::new(NotYet(Some(begin))),
+            begin: Locked::new(NotYet(None)),
             space: S::Ptr::new(null_mut()),
             lent: Gate::new(Lent(false)),
             wall_node: Node::new(),
@@ -185,6 +184,10 @@ impl<S: Sys> Thread<S> {
             note: Note::default(),
             errand: Errand::new(),
         }
+    }
+    /// What it does first. It's large, so it goes straight to where the new thread stays (STACK).
+    pub(crate) fn begins_with(&mut self, begin: Begin<S>) {
+        self.begin = Locked::new(NotYet(Some(begin)))
     }
     /// Any CPU may run it from now on, once this one has opened its last spinlock. Can't fail, and is called once.
     pub(crate) fn start<H: Level>(this: &Ref<Self>, at: &mut At<'_, H>) {
