@@ -4,7 +4,7 @@
 //! A timer that comes again and again: setitimer(2). It rings, and then something else than a handler becomes of its SIGALRM. Does it come again?
 //!
 //! - The signal waits, and `sigaction` throws it away.
-//! - The signal was ignored, and then somebody else sends one that is heard.
+//! - The signal was ignored, and then somebody else sends one that is heard: to one thread, and to the process.
 //! - The process stands still as it comes.
 //!
 //! The timer comes every millisecond, and each answer has a hundred of them. Nobody asks how often it has come, only whether it has.
@@ -107,7 +107,12 @@ fn main(_: Start) {
     a_hundred_times();
     handler.set(SIGALRM);
     say_whether_it_comes(handled);
-    title(b"  now the process sends itself one");
+    title(b"  now one comes for this thread alone");
+    let before = handled.so_far();
+    must(call(TKILL, [must(call(GETTID, [])) as u64, SIGALRM]));
+    until(|| handled.so_far() > before);
+    say_whether_it_comes(handled);
+    title(b"  now one comes for the process");
     let before = handled.so_far();
     send(SIGALRM);
     until(|| handled.so_far() > before);
