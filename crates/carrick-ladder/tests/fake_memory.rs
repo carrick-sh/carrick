@@ -5579,6 +5579,47 @@ fn a_kill_holds_the_line_up_for_nobody() {
         }
     })
 }
+/// CPU 1 is the first in line, and has noted that only CPU 0 gives something. Then CPU 3 has a frame on its list, and CPU 1 is killed. CPU 2 is
+/// the first now, and notes anew who gives. CPU 0 brings nothing, and CPU 2 isn't refused: it waits for CPU 3, and gets that frame.
+#[test]
+fn the_next_in_line_notes_anew_who_gives() {
+    static STEPS: Steps = Steps::new();
+    static WHO: AtomicPtr<Word<Fake>> = AtomicPtr::new(null_mut());
+    in_line("the_next_in_line_notes_anew_who_gives", 4, |cx, has| {
+        match cx.cpu.0 {
+            0 => {
+                STEPS.does(0, || has.small = None);
+                STEPS.after(3);
+                // SAFETY: a leaked one, stored before its CPU slept.
+                unsafe { &*WHO.load(Acquire) }.kill(&mut cx.at);
+                STEPS.does(4, || cx.drain())
+            }
+            1 => {
+                WHO.store(std::ptr::from_ref(cx.me.word()).cast_mut(), Release);
+                STEPS.does(1, || ());
+                let got = memory().frames.take(&mut cx.at);
+                let left = matches!(got, Err(TakeError::Killed(_)));
+                assert!(left, "it was killed in line: {:?}", got.map(drop));
+                STEPS.does(3, || ())
+            }
+            2 => {
+                STEPS.after(2);
+                STEPS.sleep(&[1], 9);
+                let got = take(cx);
+                let what = "the next one was refused, and a frame was on its way";
+                assert!(got.is_some(), "{what}")
+            }
+            _ => {
+                STEPS.after(2);
+                STEPS.sleep(&[1, 2], 9);
+                // Only now is it on this CPU's list. The first had noted before that who gives.
+                STEPS.does(2, || has.frame = None);
+                STEPS.after(5);
+                cx.drain()
+            }
+        }
+    })
+}
 /// An unmap has taken its pages out, and waits until all CPUs have flushed. None of them is on its list yet. One page stays, and so
 /// does the block that they are in. Otherwise the block's place in the heap would go before the flush, and that says it too.
 #[test]

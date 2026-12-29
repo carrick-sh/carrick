@@ -75,6 +75,9 @@ carrick_wire::mistakes! {
             says "the killed have left the line, and everybody else goes on",
         "carrick-ladder in_line::an_exec_ends_siblings_that_want_a_page"
             says "the killed have left the line, and everybody else goes on"];
+    /// The first in line is killed. The next one goes by what that one had noted, and is refused though a frame is on its way.
+    TheNextOneGoesByOldNotes => ["carrick-ladder the_next_in_line_notes_anew_who_gives"
+        says "the next one was refused, and a frame was on its way"];
     /// Whoever is killed in line hears that there is no memory. If a sibling's `execve` did it, the new program ends of that.
     AKillIsNoMemory => ["carrick-ladder a_kill_holds_the_line_up_for_nobody" says "was killed in line",
         "carrick-ladder in_line::an_exec_ends_siblings_that_want_a_page"

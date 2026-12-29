@@ -757,6 +757,7 @@ impl<S: Sys> State for FreeFrames<S> {
     /// A kill has ended its wait. If it was the first, the next one notes anew who has something on its way: it became the first only now.
     fn left(&mut self, _: &(), _: &Wish, stood: Stood) {
         match stood {
+            Stood::First if wrong!(TheNextOneGoesByOldNotes) => self.line.one_less(),
             Stood::First => (self.line).next(S::memory().frames.gives.load(Relaxed), self.pockets),
             Stood::Behind => self.line.one_less(),
         }
