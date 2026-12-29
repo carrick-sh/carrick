@@ -601,7 +601,7 @@ impl<S: Sys> Observer<Marks> for Item<S> { type Ref = Ref<Item<S>>; fn granted(t
 
 | | Layer | Needs | Green with it |
 |---|---|---|---|
-| a | `alarm`, and `setitimer` and `getitimer` for `ITIMER_REAL` | nothing that is missing | `getitimer alarm`, `getitimer late`, `alarmretval`, `waitrestart`, `preemptsigstorm`, and the programs that set an alarm so as not to hang |
+| a | `alarm`, and `setitimer` and `getitimer` for `ITIMER_REAL` | 5.5's layer b, for a process that stands | `getitimer late`, `getitimer_again`, `alarmretval`, `waitrestart`, `preemptsigstorm`, and the programs that set an alarm so as not to hang. `getitimer alarm` also calls `rt_sigtimedwait`, so it waits for 5.4 |
 | b | `ITIMER_PROF`, `ITIMER_VIRTUAL`, `clock_nanosleep` by CPU time, `RLIMIT_CPU` | a page and a model of their own, `bells` | `getitimer`, `getitimer ends`, `getitimer exec`, `itimer`, `itimerprofidle`, `cpu_limit`, `clock_nanosleep threads`, `forks_under_a_timer` |
 | c | `timerfd` | 5.6 for its marks, the file layer (#5439), and 5.W for a time on the wall clock | `timerfd_create`, `pollevent` |
 | d | `timer_create` and its family | 5.4, and 5.W for a time on the wall clock | nobody on this slice's list. `posixtimers`, `timersettimeabs` and `sigprofvdso` come later |
@@ -635,7 +635,7 @@ enum RealTimer {
 
 *The first draft had an object with a lock of its own (`WatchL`). That isn't needed here:* whoever takes the signal has the signals' lock already, and one lock can't fall out of step with itself. The order is the signals' lock, then a clock's (40, then 85), as when somebody is sent a signal.
 
-**One function sets the timer,** to any of the three, and nobody else writes the state. It begins with taking the node off its clock, *every* time. `granted`, whoever takes the signal, `setitimer` and the last exit all go through it. The reason is a call that comes late: the clock has granted the old time, and `granted` hasn't got the lock yet, as `setitimer` on another CPU sets a new time that is due at once. Then the late call finds a time that has come, and rings. That's right, but the node stands at the other clock by then. If it stayed there, whoever takes the signal would enrol it a second time, and that stops the kernel. (349 found this on the page.)
+**One function sets the timer,** to any of the three, and nobody else writes the state. The core's `Timer` (`carrick-sync`) holds the half of it that has no Linux in it: whoever sets one takes it off its clock first. It begins with taking the node off its clock, *every* time. `granted`, whoever takes the signal, `setitimer` and the last exit all go through it. The reason is a call that comes late: the clock has granted the old time, and `granted` hasn't got the lock yet, as `setitimer` on another CPU sets a new time that is due at once. Then the late call finds a time that has come, and rings. That's right, but the node stands at the other clock by then. If it stayed there, whoever takes the signal would enrol it a second time, and that stops the kernel. (349 found this on the page.)
 
 **Taking it off needs no loop.** Only `enrol` changes the clock at which it stands, and only whoever has the signals' lock enrols it. If it was never at a clock, there is nothing to do. If a ring was granted and hasn't been handed over, it comes back and is dropped. For `setitimer` that is a right order: the old timer was stopped just before it rang.
 
@@ -650,7 +650,7 @@ enum RealTimer {
 - **The other two timers are never on in this layer.** Programs stop all three as they begin. So `getitimer` says for `ITIMER_VIRTUAL` and `ITIMER_PROF` that there is none, and to stop one works. Only to set one is unwritten, and counted.
 - **What `getitimer` tells.** In `Rings`, what is left until `then`, and at least a microsecond: with nothing left and no interval, a program would take it for switched off, although its signal hasn't come. In `HasRung`, the interval, and nothing left *(record: `getitimer-late`, 1000 and 0)*. A timer without an interval that has rung is `Off`.
 - **It rings once, and again only when somebody has taken its signal.** While SIGALRM is held back, nothing rings: 50 ms with a timer of 1 ms gave one handler *(record: `getitimer-late`)*. So an interval of 1 µs costs one interrupt for each handler that runs, and none for a program that doesn't look.
-- **If SIGALRM is ignored as it comes, the timer stands still,** also if there is a handler meanwhile *(record: `getitimer-late`)*. `getitimer` still tells its interval, and that nothing is left. The same goes if the signal waits and `rt_sigaction` throws it away. **The next SIGALRM that a handler takes sets the timer going again, also one from `kill`** *(asked: `getitimer_again`, on 6.12)*. So there is one state for all of this, and nobody has to remember whose signal it was.
+- **If SIGALRM is ignored as it comes, the timer stands still,** also if there is a handler meanwhile *(record: `getitimer-late`)*. `getitimer` still tells its interval, and that nothing is left. The same goes if the signal waits and `rt_sigaction` throws it away. **The next SIGALRM that a handler takes sets the timer going again, also one from `kill`** *(record: `getitimer_again`)*. So there is one state for all of this, and nobody has to remember whose signal it was.
 - **If SIGALRM waits already,** from `kill`, the two are one, and the first sender stays. Whoever takes it sets the timer again.
 - **It counts as somebody who waits.** A machine in which everybody sleeps, and one has an alarm, isn't stuck. The look at each clock's queue covers a node already *(code: `has_a_waiter`)*.
 
@@ -669,16 +669,16 @@ enum RealTimer {
 | | The meeting | What must hold, and why | Planted |
 |---|---|---|---|
 | 1 | It rings on CPU 1 as CPU 2 sets it anew | The late call finds a time that hasn't come, and does nothing. `withdraw` allows for one such call *(code: `gate.rs`)* | `AnOldTimeRings` |
-| 2 | It rings as the process ends, and the number belongs to somebody else by then | It holds its `Member`, never a number | `AnAlarmComesToWhoeverHasTheNumber` |
+| 2 | It rings as the process ends, and the number belongs to somebody else by then | It holds its `Member`, never a number | none: it asks the family whether it still has this very `Member`, and has no number to ask by |
 | 3 | One way to take the signal forgets the timer, which is silent then for ever | `is_gone` gives back a value that has to be used, and only setting the timer again uses it. So the compiler finds the next way, such as `rt_sigtimedwait` | `ATakenAlarmIsTheLast` |
-| 4 | A second CPU takes it off another CPU's clock | The core gets one function for that. It follows the node to its clock, as a thread that leaves its wait does. Clocks are never freed | `ATimerLeavesTheWrongClock` |
-| 5 | `setitimer` as its last SIGALRM still waits | That one still comes. Taking it changes nothing, because the state says `Rings` | `AnOldAlarmMovesTheNewOne` |
+| 4 | A second CPU takes it off another CPU's clock | The core gets one function for that. It follows the node to its clock, as a thread that leaves its wait does. Clocks are never freed | `ATimerLeavesThisCpusClock` |
+| 5 | `setitimer` as its last SIGALRM still waits | That one still comes. Taking it changes nothing, because the state says `Rings` | none: only `HasRung` can be set going, and the compiler sees to that |
 | 6 | An ignored SIGALRM with 1 µs | It rings once | `AnIgnoredTimerRingsOn` |
 | 7 | A long `fork` beside a timer of 1 ms | The signal is for one process, so the fork commits, and the handler runs behind it *(code: `SentToMany`)* | `ATimerStopsAFork`, which is there |
-| 8 | A child has its parent's timer | It has none | `AChildInheritsTheTimer` |
-| 9 | It rings for the old time as another CPU sets a new one that is due at once, and then somebody takes the signal | Whoever rings takes the node off too, so nobody enrols it twice | `WhoeverRingsLeavesItThere` |
+| 8 | A child has its parent's timer | It has none | none: a child's `Signals` are new |
+| 9 | It rings for the old time as another CPU sets a new one that is due at once, and then somebody takes the signal | Whoever rings takes the node off too, so nobody enrols it twice | `ATimerIsSetWhereItStands` |
 
-**Asked first,** because no record said it: `getitimer_again`. On Linux 6.12, x86-64, it says the same each time. The records of 7.0 from both CPUs come next.
+**Asked first,** because no record said it: `getitimer_again`. Linux 7.0 on both CPUs and Linux 6.12 on x86-64 say the same:
 
 1. SIGALRM waits, and `rt_sigaction` throws it away. The timer stands still from then on.
 2. SIGALRM was ignored, and the timer stands still. After a SIGALRM from `kill` that a handler takes, it comes again and again.
