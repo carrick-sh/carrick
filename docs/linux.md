@@ -491,7 +491,7 @@ the list above.
 
 `carrick-linux` packs a folder of the host, or a tree that you build, into one file, which a machine
 maps, and `carrick-oci` does the same with the images that it has pulled. Each program starts from
-such a file. Docker mounts some files over each image, and carrick has no mounts. So it puts these into the packed file, in place of what the image has there:
+such a file. Docker mounts several files over each image, and carrick mounts only `/proc`. So it puts these into the packed file, in place of what the image has there:
 
 | Where | What is there | Under Docker |
 |---|---|---|
@@ -499,7 +499,7 @@ such a file. Docker mounts some files over each image, and carrick has no mounts
 | `/etc/hostname` | `carrick`, as `uname` says | The container's own name |
 | `/etc/hosts` | `localhost`, and `carrick` with the address 127.0.1.1 | The container's name with its address in Docker's network |
 | `/etc/resolv.conf` | Nothing | The host's name servers |
-| `/dev`, `/etc`, `/proc`, `/sys`, `/tmp` | An empty folder, if the image has nothing there | File systems of their own at `/dev`, `/proc` and `/sys` |
+| `/dev`, `/etc`, `/proc`, `/sys`, `/tmp` | An empty folder, if the image has nothing there (`/proc` is then mounted over it at launch) | File systems of their own at `/dev`, `/proc` and `/sys` |
 
 An image whose `/etc` or `/dev` is a link or a file can't be packed. Docker 26.1.5 starts one whose `/etc`
 is a link, and puts a folder in its place that has only these files. So a program doesn't find what the
@@ -923,8 +923,8 @@ Nobody has chosen these for good. Don't rely on them.
 - **`getrandom` into a bad address on arm64.**
   The program gets every byte before the bad address. Linux may stop a few bytes earlier.
 
-- **All files are on one file system.**
-  `stat` says the same device for each of them, and nothing can be written. In Docker `/dev`, `/proc`, `/sys`, `/etc/hosts` and a few more are mounts of their own, each with its own device, and a program may write in some of them also if the root is read-only.
+- **Almost all files are on one file system.**
+  Only `/proc` is mounted as its own device; everything else has the root image's device and cannot be written. In Docker `/dev`, `/proc`, `/sys`, `/etc/hosts` and a few more are mounts of their own, each with its own device, and a program may write in some of them also if the root is read-only.
 
 - **Extended attributes.**
   An image loses them when it's packed. So files have none, and a file with capabilities of its own runs without them.
@@ -956,10 +956,14 @@ Nobody has chosen these for good. Don't rely on them.
 - **Sleeps by the wall clock (`CLOCK_REALTIME` with `TIMER_ABSTIME` or `FUTEX_CLOCK_REALTIME`).**
   The host checks its wall clock once a second and leads offsets up to 100 ms in at 10% (jumping at once for larger ones). A sleeper is woken whenever the clock moves ahead, and never wakes early; if the host's clock jumps while the thread is asleep, it normally wakes within 1 second (until the next host check), plus another 1 second for each check whose round-trip span exceeds 200 ms and is skipped, plus whatever time a slow `Builder::wall_clock` callback itself takes.
 
+- **`/proc/<pid>/stat` and `/proc/<pid>/task/<tid>/stat`.**
+  All 52 fields of `proc_pid_stat(5)` are formatted. Real values are reported for `pid` (field 1), `comm` (field 2, in parentheses, verbatim including spaces and `)`), `state` (field 3: `R`, `S`, or `Z`; `T` comes with job-control stops), `ppid` (field 4), `pgrp` (field 5), `session` (field 6), `priority` (field 18: `20`), and `num_threads` (field 20). The remaining fields are currently reported as `0` because the kernel does not track them yet (no terminal, no per-process CPU/fault/memory accounting, no real-time scheduling, and no recorded ELF address layout): `tty_nr` (7), `tpgid` (8 — without a terminal Linux reports `-1`, here `0`), `flags` (9), `minflt` (10), `cminflt` (11), `majflt` (12), `cmajflt` (13), `utime` (14), `stime` (15), `cutime` (16), `cstime` (17), `nice` (19), `itrealvalue` (21), `starttime` (22), `vsize` (23), `rss` (24), `rsslim` (25), `startcode` (26), `endcode` (27), `startstack` (28), `kstkesp` (29), `kstkeip` (30), `signal` (31), `blocked` (32), `sigignore` (33), `sigcatch` (34), `wchan` (35), `nswap` (36), `cnswap` (37), `exit_signal` (38), `processor` (39), `rt_priority` (40), `policy` (41), `delayacct_blkio_ticks` (42), `guest_time` (43), `cguest_time` (44), `start_data` (45), `end_data` (46), `start_brk` (47), `arg_start` (48), `arg_end` (49), `env_start` (50), `env_end` (51), and `exit_code` (52). Entries under `/proc` report a fixed timestamp (`2001-09-09T01:46:40Z`, instead of the current time) and `st_nlink = 2` on folders (instead of counting subdirectories). Mounting on or inside a folder whose key carries a birth (such as `/proc/<pid>`) is refused: on Linux such a mount goes together with the process; fixed folders without a birth are unaffected. `stat("..")` and `open("..", O_PATH)` from `/proc/T/task/U` after `T` has exited (or `/proc/P/task/T` after `P` has exited) return `ESRCH` here (matching `chdir("..")` and `open("..", O_DIRECTORY)`), whereas Linux 7.0 returns `0`.
+
 ## Missing, and often wanted
 
 - **Files that can be written.** A program can read the files of its image, and can't write any or
-  make a new one. There is no `/proc`, and nothing can be put into `/tmp`.
+  make a new one. Only `/proc/self`, `/proc/<pid>/stat`, `/proc/<pid>/task/<tid>/stat`, and
+  `/proc/<pid>/task` exist under `/proc`, and nothing can be put into `/tmp`.
 
 - **Shared memory with a name.** A program shares memory only with its children. There is no
   `memfd_create`, no `/dev/shm`, and no System V shared memory.
