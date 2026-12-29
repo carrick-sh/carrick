@@ -1,6 +1,6 @@
 //! Linux file descriptors, checked once at the syscall door, and how a file is open.
 use crate::{Answer, Cpu, FromAnyArg, FromArg, X86_64, call::only_here::OnlyHere};
-use carrick_arch::PAGE;
+use carrick_arch::{PAGE, Pages};
 use carrick_wire::{InARow, check, low_half, record, wrong};
 use core::marker::PhantomData;
 
@@ -345,6 +345,11 @@ impl PipeSize {
     /// Bare: a count of pages.
     pub const fn pages(self) -> usize {
         self.0 as usize / PAGE
+    }
+    /// The size of a pipe with room for so many pages. `None` if no program could ask for that.
+    pub fn of(room: Pages) -> Option<PipeSize> {
+        let size = u32::try_from(room.bytes()).ok()?;
+        (size.is_power_of_two() && size <= Self::MOST.0).then_some(PipeSize(size))
     }
 }
 const _: () = check(PipeSize::LEAST.pages() == 1, "the least is a page");

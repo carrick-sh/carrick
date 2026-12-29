@@ -692,7 +692,7 @@ What others see of a reserved number is what Linux 7.0 on x86-64 says of an `ope
 
 ### 2.5 Pipes (A)
 
-*Files:* `carrick-guest-linux/src/pipe.rs`.
+*Files:* `carrick-guest-linux/src/pipe.rs`, with what is Linux's, and `pipe/neutral.rs`, with the pipe itself. That one is on its way into the core (#5219).
 
 **The first plan had one ring of 64 KiB, and a writer had its turn before it waited for room.** Linux does otherwise, and a program can see that. So #4662's question went to real Linux first.
 

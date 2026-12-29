@@ -139,6 +139,14 @@ carrick_wire::mistakes! {
     /// The end of a process clears the CPU's flag before giving way, so it keeps its CPU until all its files are closed.
     LastOutKeepsItsCpu => ["carrick-ladder threads::an_ending_process_gives_way_to_a_waiter"
         says "the waiter ran before the end was over"];
+    /// A swap through the frame that comes too late says that it's done, so a leaving thread takes the lock for marked.
+    ALostSwapSaysItsDone => ["carrick-kernel thread::tests::a_swap_that_comes_too_late_says_so" says "it says that it has swapped"];
+    /// A program that was refused memory hears so again before anybody looks whether the page is there.
+    ARefusedOneIsTurnedAway => ["carrick-ladder robust::a_refused_program_marks_what_is_there" says "a child without memory is killed, and the first one hears so"];
+    /// A record that goes on in the next page is read only to the end of its first one.
+    ARecordEndsWithItsPage => ["carrick-ladder robust::a_list_across_two_pages_takes_no_memory" says "a child without memory is killed, and the first one hears so"];
+    /// A lock is marked through its page's frame, and nothing is written there.
+    AMarkThroughTheFrameIsLost => ["carrick-ladder robust::a_mark_takes_no_memory_if_the_page_is_there" says "a child without memory is killed, and the first one hears so"];
     /// `WaitingAt::read` skips the second seqlock counter check, returning a torn mixture of two sleeps.
     WaitingAtSkipsSecondLook => [
         "carrick-kernel model::waiting::reader_never_sees_a_mixture_of_two_calls"
