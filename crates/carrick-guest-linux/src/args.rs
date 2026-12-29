@@ -933,8 +933,7 @@ fn as_far_as_it_goes<S: Sys, T: Record>(
         "a record has a size",
     );
     let mut all = Array::new();
-    let room = all.reserve(&mut cx.at, count);
-    room.or(Err(Errno::ENOMEM))?;
+    all.reserve(&mut cx.at, count)?;
     let mut from = Transfer::new(&cx.space, range);
     let done = (0..count).try_for_each(|_| {
         let one = received(|to| from.get(&mut cx.at, &cx.me, to))?;

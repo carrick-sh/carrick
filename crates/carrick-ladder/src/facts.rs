@@ -177,7 +177,10 @@ impl Facts {
     pub fn ends_after(&self) -> &'static [End] {
         let others = match self.case.spec().kind {
             ProgramKind::Std(_) => WITH_A_LIBRARY,
-            ProgramKind::Linux | ProgramKind::Toy | ProgramKind::Front => OTHERS,
+            ProgramKind::Linux
+            | ProgramKind::Toy
+            | ProgramKind::ToyWithAClock
+            | ProgramKind::Front => OTHERS,
         };
         self.after.map_or(others, |after| after.ends)
     }

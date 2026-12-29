@@ -41,6 +41,13 @@ carrick_wire::mistakes! {
     /// perhaps another thread has done the same one meanwhile.
     AFaultIsLikeACall => ["carrick-ladder a_fault_that_takes_the_cpu_is_no_call"
         says "behind a fault"];
+    /// A CPU goes by an old entry now and then, and refuses what is allowed. That counts as an errand, so all later places of the thread have
+    /// other names than in the last run, and whoever is sent there misses them.
+    AnOldEntryIsAnErrand => ["carrick-ladder threads::an_old_entry_moves_no_name"
+        says "the names of its places without memory"];
+    /// A fault that brings a page is no errand either. So the call after it has the same name.
+    NoFaultIsAnErrand => ["carrick-ladder threads::an_old_entry_moves_no_name"
+        says "a fault that brings a page has lost its name"];
     /// Nobody hears of a program's fault, and it's back at the same instruction for ever.
     FaultEndsNobody => ["carrick-ladder a_fault_ends_only_its_program"
         says "a program computes that should have ended"] only_waits 1;

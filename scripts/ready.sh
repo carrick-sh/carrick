@@ -20,5 +20,6 @@ planted="--cfg carrick_planted"
 case "$(uname -m)" in
 arm64 | aarch64) planted="$planted -C target-feature=+lse" ;;
 esac
+planted="$planted -C force-unwind-tables=yes"
 export RUSTFLAGS="$planted"
 exec cargo run --quiet --locked -p carrick-ladder --bin ready -- "$@"

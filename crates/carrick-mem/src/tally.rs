@@ -1,6 +1,6 @@
 //! How much memory a container uses: its programs' memories, and what it holds beside them. Those are frames that no program has mapped, such
 //! as a pipe's pages and its threads' stacks in the kernel.
-use crate::{NoMemory, Nr, Pooled, Ref, Space, Sys};
+use crate::{Nr, Pooled, Ref, Space, Sys, TakeError};
 use carrick_arch::Pages;
 use carrick_sync::{At, AtomU64, Drain, MayAllocate};
 use carrick_wire::{check, index, must, wrong};
@@ -17,7 +17,7 @@ pub struct Tally<S: Sys> {
     sum: S::U64,
 }
 impl<S: Sys> Tally<S> {
-    pub fn new<H: MayAllocate>(at: &mut At<'_, H>) -> Result<Ref<Tally<S>>, NoMemory> {
+    pub fn new<H: MayAllocate>(at: &mut At<'_, H>) -> Result<Ref<Tally<S>>, TakeError> {
         let none_yet = Nr::new::<S>();
         let [held, walk, sum] = [0, none_yet.0, 0].map(S::U64::new);
         let tally = Tally { held, walk, sum };
