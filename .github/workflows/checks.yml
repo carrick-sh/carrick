@@ -418,3 +418,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           RESULTS: ${{ toJSON(needs) }}
+      - if: always()
+        run: scripts/test-times.sh
+        env:
+          GH_TOKEN: ${{ github.token }}
