@@ -315,7 +315,7 @@ fn the_time_of_a_poll_ends_with_its_tick() {
     })
 }
 /// `ppoll` has no time to wait, and only its set lets a signal through that waits already. The handler runs, and the call is EINTR: `poll-signals`
-/// asked real Linux. If something is ready, that is the answer.
+/// asked real Linux. If something is ready, that is the answer, and the signal waits on. Either way the thread holds back what it did before.
 #[test]
 fn a_look_with_a_set_lets_a_signal_through() {
     let mut all = Family::new();
@@ -329,8 +329,10 @@ fn a_look_with_a_set_lets_a_signal_through() {
     all.moves(WRITE, [TO, 1], FAR, bytes(1));
     all.asks_about(no_time, &[one(FROM, IN, IN)], bytes(1));
     all.finds_at(HANDLED, 0);
+    all.finds_held_back(&[USR1]);
     all.asks_about(no_time, &[one(OUT_OF, IN, NOTHING)], Errno::EINTR.into());
     all.finds_at(HANDLED, 1);
+    all.finds_held_back(&[USR1]);
     all.asks_about(no_time, &[one(OUT_OF, IN, NOTHING)], bytes(0));
     all.ends();
     alone(
