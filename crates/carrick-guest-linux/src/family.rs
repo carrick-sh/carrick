@@ -3975,7 +3975,8 @@ impl<S: Sys> State for Children<S> {
         let wants = &Wants { whom, ..*wants };
         // `ready` has just asked the same.
         let said = self.news.has_said.take();
-        let said = said.filter(|_| !wrong!(AnyChildWillDo) && !wrong!(WhoeverGetsOneLooksTwice));
+        let said = said.filter(|_| !wrong!(AnyChildWillDo));
+        let said = said.filter(|_| !wrong!(WhoeverGetsOneLooksTwice));
         let got = if self.news.is_nothing() {
             self.found(wants)
         } else {
