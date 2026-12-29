@@ -312,12 +312,13 @@ mod tests {
     #[test]
     fn a_file_is_asked_for_what_poll_has() {
         use EpollEvent as E;
-        let asks = |events: EpollEvents| events.asks(EpollChange::Modify).expect("it may");
+        let asks = |events: EpollEvents| events.asks(EpollChange::Modify);
+        let counts = |events| asks(events).map(|asks| asks.counts);
         let always = PollEvent::ERR.with(PollEvent::HUP);
-        assert_eq!(asks(EpollEvents::NONE).counts, always);
+        assert_eq!(counts(EpollEvents::NONE), Ok(always));
         assert_eq!(
-            asks(E::IN.with(E::RDHUP)).counts,
-            always.with(PollEvent::IN).with(PollEvent::RDHUP)
+            counts(E::IN.with(E::RDHUP)),
+            Ok(always.with(PollEvent::IN).with(PollEvent::RDHUP))
         );
         for (events, again) in [
             (E::IN.into(), TellsAgain::Always),
@@ -325,12 +326,16 @@ mod tests {
             (E::IN.with(E::ONESHOT), TellsAgain::OnceAsked),
             (E::ET.with(E::ONESHOT), TellsAgain::OnceAsked),
         ] {
-            assert_eq!(asks(events).again, again, "{events:?}")
+            assert_eq!(asks(events).map(|asks| asks.again), Ok(again), "{events:?}")
         }
         // Whatever a look finds is told as what was asked for.
         for (here, there) in BOTH {
             assert_eq!(EpollEvents::from(PollEvents::from(there)), here.into());
-            assert!(asks(here.into()).counts.has(there), "{here:?}")
+            assert_eq!(
+                counts(here.into()).map(|all| all.has(there)),
+                Ok(true),
+                "{here:?}"
+            )
         }
     }
     #[test]
