@@ -17,7 +17,7 @@ use crate::{
     host::Reports,
     process::{Got, Members, Want},
 };
-use carrick_mem::{NoMemory, Pooled, Ref, Sys};
+use carrick_mem::{Pooled, Ref, Sys, TakeError};
 use carrick_sync::{
     At, ContainerL, Drain, Law, Level, Locked, MembersL, Node, ObjectL, Observer, Top,
 };
@@ -69,7 +69,7 @@ impl<S: Sys> Job<S> {
         at: &mut At<'_, Top>,
         kernel: &'static Kernel<S>,
         id: JobId,
-    ) -> Result<Ref<Job<S>>, NoMemory> {
+    ) -> Result<Ref<Job<S>>, TakeError> {
         let job = Job {
             id,
             requests: kernel.requests,

@@ -133,6 +133,14 @@ impl From<Killed> for Early {
         Early::Dying
     }
 }
+impl From<TakeError> for Early {
+    fn from(why: TakeError) -> Self {
+        match why {
+            TakeError::NoMemory => NoMemory.into(),
+            TakeError::Killed(why) => why.into(),
+        }
+    }
+}
 impl From<NoMemory> for Early {
     fn from(_: NoMemory) -> Self {
         Early::Refused(Refusal::NoMemory)

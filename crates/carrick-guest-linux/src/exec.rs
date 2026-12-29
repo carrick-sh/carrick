@@ -155,7 +155,7 @@ where
     if memory.is_err() && wrong!(NoMemoryForItsWordEndsTheOld) {
         return Err(not_copied(cx, AccessError::NoMemory).into());
     }
-    Ok(memory.or(Err(Errno::ENOMEM))?)
+    Ok(memory?)
 }
 /// A program that nobody runs yet.
 struct New<S: Sys> {
@@ -235,6 +235,9 @@ where
     Ok(New { space, start, name })
 }
 /// The chain in a new space. `told` counts all strings of the new program, and `own` those of its caller.
+///
+/// On a stack frame of its own, so that looking for the files, which goes deep too, doesn't have it.
+#[inline(never)]
 fn begin<S: Sys>(
     by: &mut Steps<'_, '_, S>,
     me: &LinuxThread<S>,
@@ -284,17 +287,12 @@ where
     <S::A as Arch>::Regs: LinuxRegs,
 {
     if wrong!(AnExecTakesASpare) {
-        drop(
-            S::memory()
-                .frames
-                .take(&mut by.cx.at)
-                .or(Err(Errno::ENOMEM))?,
-        )
+        drop(S::memory().frames.take(&mut by.cx.at)?)
     }
     let mut strings = Again::new(lists, own);
     strings.leaves_out(chain.takes_away());
     let tally = by.cx.process().container().tally().clone();
-    let space = Space::new_for(&mut by.cx.at, &tally).or(Err(Errno::ENOMEM))?;
+    let space = Space::new_for(&mut by.cx.at, &tally)?;
     let start = chain.enter(&space, by, stack, &mut strings);
     let start = start.map_err(|why| not_entered(by.cx, why))?;
     Ok((space, start))
@@ -357,8 +355,7 @@ pub(crate) fn path<S: Sys>(cx: &mut Cx<'_, S>, mut from: Text) -> Result<Array<u
         let into = must(piece.get_mut(..left), SHORT);
         let come = from.piece(&cx.space, &mut cx.at, &cx.me, into);
         let come = come.map_err(|why| not_copied(cx, why))?;
-        path.reserve(&mut cx.at, come.len())
-            .or(Err(Errno::ENOMEM))?;
+        path.reserve(&mut cx.at, come.len())?;
         for byte in come {
             must(path.push(*byte).ok(), "there is room for all that came");
             if *byte == 0 {

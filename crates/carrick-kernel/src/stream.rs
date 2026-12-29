@@ -9,7 +9,7 @@ use crate::{
     seen,
 };
 use carrick_arch::PAGE;
-use carrick_mem::{AccessError, Buffer, NoMemory, Pooled, Ref, Sys, Transfer, UserRange};
+use carrick_mem::{AccessError, Buffer, Pooled, Ref, Sys, TakeError, Transfer, UserRange};
 use carrick_sync::{
     At, Current, Drain, Ended, Gate, Level, MayWaitForever, Node, ObjectL, Observer, State, Top,
     Until, Watch, Watched,
@@ -44,7 +44,7 @@ impl<S: Sys> Stream<S> {
         kernel: &'static Kernel<S>,
         offer: Offer,
         way: Way,
-    ) -> Result<Ref<Stream<S>>, NoMemory> {
+    ) -> Result<Ref<Stream<S>>, TakeError> {
         let requests = kernel.requests;
         // All that can fail comes first, so the host hears nothing of a stream that never was.
         let ring = Buffer::new(at, FRAMES)?;

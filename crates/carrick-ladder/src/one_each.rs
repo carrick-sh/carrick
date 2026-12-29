@@ -9,6 +9,8 @@ pub use carrick_cpu_arm64::Arm64 as Cpu;
 #[cfg(all(target_os = "none", target_arch = "x86_64"))]
 pub use carrick_cpu_x86::X86 as Cpu;
 use carrick_mem::{Memory, Note, Sys};
+#[cfg(not(target_os = "none"))]
+use carrick_mem::{Pieces, PocketSize};
 use carrick_sync::{
     AlarmIs, At, ChangeL, Clock, Current, Drain, DrainList, MaySleep, Platform, RawLock, Spin,
     SpinLock, Timers, Top, Word,
@@ -323,6 +325,9 @@ static AT_ONCE: AtomicUsize = AtomicUsize::new(1);
 /// See [`OneEach::set_pocket_limit`].
 #[cfg(not(target_os = "none"))]
 static POCKET_LIMIT: AtomicUsize = AtomicUsize::new(0);
+/// See [`OneEach::keeps`].
+#[cfg(not(target_os = "none"))]
+static PIECES_LIMIT: AtomicUsize = AtomicUsize::new(0);
 impl OneEach {
     /// From now on, one fault may bring so many pages of an image.
     pub fn brings(pages: Pages) {
@@ -332,6 +337,11 @@ impl OneEach {
     #[cfg(not(target_os = "none"))]
     pub fn set_pocket_limit(pages: Pages) {
         POCKET_LIMIT.store(pages.0, Relaxed)
+    }
+    /// The same for pieces of the heap, of each size.
+    #[cfg(not(target_os = "none"))]
+    pub fn keeps(pieces: Pieces) {
+        PIECES_LIMIT.store(pieces.0, Relaxed)
     }
 }
 impl Sys for OneEach {
@@ -378,15 +388,21 @@ impl Sys for OneEach {
     }
     #[cfg(not(target_os = "none"))]
     fn with_pocket<R>(f: impl FnOnce(&mut carrick_mem::Pocket<OneEach>) -> R) -> Option<R> {
-        if POCKET_LIMIT.load(Relaxed) == 0 {
+        if Self::pocket_size() == PocketSize::NONE {
             return None;
         }
         // SAFETY: each CPU owns its own pocket, and `f` never sleeps or switches CPUs.
         Some(f(unsafe { &mut *here().pocket.get() }))
     }
     #[cfg(not(target_os = "none"))]
-    fn pocket_limit(_all: Pages) -> Pages {
-        Pages(POCKET_LIMIT.load(Relaxed))
+    fn pocket_size() -> PocketSize {
+        PocketSize {
+            pages: Pages(POCKET_LIMIT.load(Relaxed)),
+            pieces: Pieces(PIECES_LIMIT.load(Relaxed)),
+        }
+    }
+    fn drains(at: &mut At<'_, Drain>) {
+        errands(at)
     }
 }
 // SAFETY: each lock is a real spinlock, and a thread never leaves its CPU.

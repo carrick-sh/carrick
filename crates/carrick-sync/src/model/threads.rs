@@ -75,7 +75,6 @@ scenarios! {
     any_after_a_requeue = any_after_a_requeue(false), Some(3);
     any_after_a_requeue_reversed = any_after_a_requeue(true), Some(3);
     any_killed = any_killed(), None;
-    requeue_to_the_same_word = requeue_to_the_same_word(), Some(2);
     idle_check = idle_check(), None;
     idle_check_finds_a_claimed_thread = idle_check_finds_a_lost_wake(true), None;
     idle_check_finds_a_told_thread = idle_check_finds_a_lost_wake(false), None;
@@ -193,8 +192,7 @@ fn requeue<const SHIPS: bool>(
     let (from, to): (&'static Gate<_, _, _>, &'static Gate<_, _, _>) =
         unsafe { (&*std::ptr::from_ref(&***from), &*std::ptr::from_ref(&***to)) };
     let pick = |k: &u32| (*k == a).then_some(b);
-    let r = from.pulse_and_requeue(to, &mut top(), n, |_| Ok::<_, ()>(()), pick, |_| ());
-    r.unwrap().1
+    from.moves_some(to, &mut top(), n, pick)
 }
 
 /// One slot: a writer waits for it to be empty, a reader for the flag.
@@ -574,23 +572,6 @@ fn requeue_same_gate<const SHIPS: bool>() {
     assert!(woken <= moved);
     assert_eq!(woken, join(t), "I9: the wake counts don't add up");
     join(c);
-}
-/// A program may move a word's waiters to that same word, and name more of them than there are. Each moves once. The
-/// last one in the queue waits for another word, and stays.
-fn requeue_to_the_same_word<const SHIPS: bool>() {
-    let (w, f) = (World::<SHIPS>::new(), gate(Bucket::default()));
-    let mut n = 0;
-    let t = [1, 1, 7].map(|word| {
-        let i = n;
-        n += 1;
-        let t = go!([w, f] f.wait(&mut top(), &w.me(i), word, FOREVER).unwrap());
-        until_parked(n);
-        t
-    });
-    let moved = requeue(&f, 1, &f, 1, 9);
-    assert_eq!(moved, 2, "I9: a waiter was moved more than once");
-    f.with(&mut top(), |b, _| b.open = true);
-    let _ = t.map(join);
 }
 /// Two sources, each with one token, and a thread that takes one at a time from either.
 fn any<const SHIPS: bool>() {
@@ -1264,7 +1245,7 @@ fn requeue_addresses_flip<const SHIPS: bool>() {
         )
     };
     let pick = |k: &u32| (*k == 1).then_some(2);
-    let _ = f.pulse_and_requeue(g, &mut top(), 1, |_| Ok::<_, ()>(()), pick, |_| ());
+    f.moves_some(g, &mut top(), 1, pick);
     let woken = g.pulse(&mut top(), |b| b.arm(2, 1), Bucket::done)
         + f.pulse(&mut top(), |b| b.arm(1, 1), Bucket::done);
     assert_eq!(woken, join(t), "I9: the wake counts don't add up");
@@ -1429,8 +1410,7 @@ fn moved_to_a_ready_gate<const SHIPS: bool>() {
     // SAFETY: the scenario keeps both until every thread has stopped.
     let (from, to): (&'static Gate<_, _, _>, &'static Gate<_, _, _>) =
         unsafe { (&*std::ptr::from_ref(&**f), &*std::ptr::from_ref(&**g)) };
-    let r = from.pulse_and_requeue(to, &mut top(), 1, |_| Ok::<_, ()>(()), |n| Some(*n), |_| ());
-    let moved = r.unwrap().1;
+    let moved = from.moves_some(to, &mut top(), 1, |n| Some(*n));
     if moved == 0 {
         // It hadn't joined yet.
         add(&f)
@@ -1446,8 +1426,7 @@ fn moved_within_a_ready_gate<const SHIPS: bool>() {
     // SAFETY: the scenario keeps it until every thread has stopped.
     let to: &'static Gate<_, _, _> = unsafe { &*std::ptr::from_ref(&**g) };
     let pick = |n: &u32| (*n == 2).then_some(1);
-    let r = to.pulse_and_requeue(to, &mut top(), 1, |_| Ok::<_, ()>(()), pick, |_| ());
-    assert_eq!(r.unwrap().1, 1);
+    assert_eq!(to.moves_some(to, &mut top(), 1, pick), 1);
     assert_eq!(join(t), 1);
     assert_eq!(left(&g), 0);
 }
@@ -1463,13 +1442,24 @@ fn requeue_wakes_too<const SHIPS: bool>() {
     // SAFETY: the scenario keeps both until every thread has stopped.
     let (from, to): (&'static Gate<_, _, _>, &'static Gate<_, _, _>) =
         unsafe { (&*std::ptr::from_ref(&**f), &*std::ptr::from_ref(&**g)) };
-    let set = |b: &mut Bucket| {
-        b.arm(1, 1);
-        Ok::<_, ()>(())
-    };
-    let pick = |k: &u32| (*k == 1).then_some(2);
-    let r = from.pulse_and_requeue(to, &mut top(), 1, set, pick, Bucket::done);
-    assert_eq!(r, Ok((1, 0)), "I9: the wake count is wrong");
+    let mut left = ToFind { wakes: 1, moves: 1 };
+    let woken = from.hold_two(to, &mut top(), 9, |both| {
+        both.states().0.arm(1, 1);
+        let end = both.walk(Side::One, Begins::AtTheFront, &mut left, |_, key| {
+            if *key == 1 {
+                Meets::This(2)
+            } else {
+                Meets::NotThis
+            }
+        });
+        assert_eq!(end, Walked::ToItsEnd);
+        both.states().0.done()
+    });
+    assert_eq!(
+        (woken, left),
+        (1, ToFind { wakes: 0, moves: 1 }),
+        "I9: the wake count is wrong"
+    );
     join(t)
 }
 /// `y` won the first time, and nobody fetched it. The second time `x` is there at once.

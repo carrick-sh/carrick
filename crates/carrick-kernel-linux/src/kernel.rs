@@ -4,9 +4,9 @@ use carrick_cpu_arm64::{Arm64 as Cpu, note};
 #[cfg(target_arch = "x86_64")]
 use carrick_cpu_x86::{X86 as Cpu, note};
 use carrick_guest_linux::Linux;
-use carrick_kernel::{panicked, run};
+use carrick_kernel::{panicked, run, thread_map};
 use carrick_linux_abi::LINUX;
-use carrick_wire::{BootRecord, CpuId, ElfNote, PersonalityName};
+use carrick_wire::{BootRecord, CpuId, ElfNote, PersonalityName, ThreadMap};
 use core::{
     panic::PanicInfo,
     ptr::{self, null_mut},
@@ -28,4 +28,8 @@ fn panic(info: &PanicInfo<'_>) -> ! {
 #[used]
 #[unsafe(link_section = ".note.carrick")]
 static NOTE: ElfNote = note([LINUX, NOBODY, NOBODY, NOBODY]);
+/// For tools on the host. No machine loads it: `kernel.ld`.
+#[used]
+#[unsafe(link_section = ".carrick.threads")]
+static THREADS: ThreadMap = thread_map::<Cpu>();
 const NOBODY: PersonalityName = PersonalityName::of(b"");

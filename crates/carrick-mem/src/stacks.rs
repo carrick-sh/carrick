@@ -1,11 +1,11 @@
 //! Kernel stacks. Some stay when nobody has them, and are used again. The frames of the others go back.
 use crate::{
-    NoMemory, Sys,
+    NoMemory, Sys, TakeError,
     frames::{Run, gives_soon, may_run_out},
     free_list::FreeList,
 };
 use carrick_arch::{Arch, Flush, Frame, Gpa, KernelStack, PAGE, StackUse};
-use carrick_sync::{At, Drain, HeapL, Law, Level, Locked, MayAllocate};
+use carrick_sync::{At, Drain, HeapL, Hears, Law, Level, Locked, MayAllocate};
 use carrick_wire::{Count, check, must, wrong};
 use core::{array, ptr::NonNull, slice};
 
@@ -170,7 +170,7 @@ impl<S: Sys> Stacks<S> {
         })
     }
     /// One that was given back, or else a new one, filled with [`KernelStack::UNUSED`].
-    pub fn take<H: MayAllocate>(&self, at: &mut At<'_, H>) -> Result<KernelStack, NoMemory> {
+    pub fn take<H: MayAllocate>(&self, at: &mut At<'_, H>) -> Result<KernelStack, TakeError> {
         may_run_out::<S>()?;
         let spare = self.free.with(at, |free, _| {
             let spare = free.spare.pop()?;
@@ -189,16 +189,16 @@ impl<S: Sys> Stacks<S> {
         S::count(Count::StackOut);
         Ok(stack)
     }
-    fn map<H: MayAllocate>(&self, at: &mut At<'_, H>) -> Result<KernelStack, NoMemory> {
+    fn map<H: MayAllocate>(&self, at: &mut At<'_, H>) -> Result<KernelStack, TakeError> {
         let frames = &S::memory().frames;
         // All of it before the place is taken, so that only a stack has one.
         let pages: [Run<S>; KernelStack::PAGES] = [
-            frames.take_run(at, 0)?,
-            frames.take_run(at, 0)?,
-            frames.take_run(at, 0)?,
-            frames.take_run(at, 0)?,
+            frames.take_run(at, 0, Hears::EachKill)?,
+            frames.take_run(at, 0, Hears::EachKill)?,
+            frames.take_run(at, 0, Hears::EachKill)?,
+            frames.take_run(at, 0, Hears::EachKill)?,
         ];
-        let table = frames.take_run(at, 0)?;
+        let table = frames.take_run(at, 0, Hears::EachKill)?;
         let place = self.free.with(at, |free, _| {
             let place = free.places.take(S::A::STACKS)?;
             free.out += 1;
@@ -208,7 +208,7 @@ impl<S: Sys> Stacks<S> {
             if wrong!(NoPlaceKeepsTheFrames) {
                 pages.into_iter().for_each(|page| _ = page.into_first());
             }
-            return Err(NoMemory);
+            return Err(NoMemory.into());
         };
         let pages = pages.map(Run::into_first);
         // SAFETY: the place is ours. If it had a stack, `unmap` has flushed. The frames are new.
@@ -290,6 +290,28 @@ impl<S: Sys> Stacks<S> {
             [S::A::stack_at(0), S::A::stack_at(1), lowest].map(|at| at.addr().get());
         (this - first) / (second - first)
     }
+}
+/// Uses this thread's stack down to one depth, whatever the call has used so far. `tests/stumble.rs` allows 10 KiB and the kernel 12, and only
+/// the test should notice this one. It's a depth and no amount on top of the call's, because a call takes more on one CPU than on another: an
+/// amount that is enough on x86-64 is too much on arm64. It goes on until it's there, so the lower limit is certain, and 1.5 KiB stay for the
+/// last frame and an interrupt.
+///
+/// Apart, or its caller would need as much with nothing planted.
+#[cfg(carrick_planted)]
+#[inline(never)]
+pub(crate) fn needs_much_stack<S: Sys>() {
+    const DEPTH: usize = (10 << 10) + (1 << 9);
+    let part = core::hint::black_box([0_u64; 8]);
+    let here = NonNull::from(&part).cast::<u8>();
+    // A CPU's own stack lies below all of the threads', and nobody measures it here.
+    if here >= S::A::stack_at(0) {
+        let lowest = S::A::stack_at(Stacks::<S>::place_of(here));
+        let above = here.addr().get() - lowest.addr().get();
+        if KernelStack::LEN - above < DEPTH {
+            needs_much_stack::<S>()
+        }
+    }
+    core::hint::black_box(&part);
 }
 /// Before its first use, so that it shows how deep any later one went.
 fn fill(stack: &KernelStack) {

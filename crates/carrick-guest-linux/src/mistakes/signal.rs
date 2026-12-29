@@ -192,6 +192,10 @@ carrick_wire::mistakes! {
     ClearIsFreeInBudget => [
         "carrick-guest-linux signal::state::tests::sigcont_stays_within_hold_budget" says "SIGCONT hold exceeded budget",
         "carrick-guest-linux family::tests::kill_past_others_stays_within_hold_budget" says "kill hold exceeded budget"];
+    /// A hold looks at fewer threads than it has time for. Nothing goes wrong, and a signal to many threads takes the lock more often.
+    AHoldLooksAtFewer => [
+        "carrick-guest-linux signal::state::tests::portioned_delivery_keeps_holds_short" says "200 threads, and 64 looks in a hold",
+        "carrick-guest-linux signal::state::tests::the_last_of_a_thousand_threads_is_found" says "1,000 threads, and 64 looks in a hold"];
     /// A process has very many threads, and SIGCONT clears their stop signals again and again. `kill` never comes back.
     AClearingBeginsAgain => [
         "carrick-guest-linux signal::state::tests::each_walk_comes_to_its_end" says "a walk gets on with each step",
@@ -282,6 +286,12 @@ carrick_wire::mistakes! {
         "carrick-ladder cuts::a_child_ends_and_its_parent_wakes" says "how the parent ended"];
     /// There is no memory for a handler's frame. The signal is lost, and the program goes on as if nobody had sent one.
     NobodyHearsOfALostFrame => ["carrick-ladder handlers::a_frame_runs_out_of_memory_anywhere" says "child OOM on frame ended with SIGSEGV"];
+    /// A thread is killed while it waits for a frame's memory, and that ends its process as if there were none. A sibling's `execve` may have
+    /// killed it, and then the new program ends.
+    AKilledFrameEndsTheProcess => ["carrick-ladder in_line::an_exec_ends_a_sibling_whose_handler_wants_memory"
+            says "the killed have left the line, and everybody else goes on",
+        "carrick-ladder in_line::an_exec_ends_a_sibling_whose_way_back_wants_memory"
+            says "the killed have left the line, and everybody else goes on"];
     /// The buffer for a signal's frame is one piece of more than a page, as arm64's frame needs it. So a program's first handler ends it
     /// where no two free frames are side by side.
     AFrameLiesInOnePiece => [

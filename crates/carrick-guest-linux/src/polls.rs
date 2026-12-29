@@ -126,14 +126,14 @@ impl HowLong {
     fn from_now<S: Sys>(cx: &Cx<'_, S>, patience: Patience) -> HowLong {
         match patience {
             Patience::None => HowLong::NotAtAll,
-            Patience::For(time) => HowLong::Until(cx.kernel().moment_after(time)),
+            Patience::For(time) => HowLong::Until(cx.moment_after(time)),
             Patience::Forever => HowLong::Forever,
         }
     }
     /// What is left of it now.
     fn is_left<S: Sys>(self, cx: &Cx<'_, S>) -> Duration {
         match self {
-            HowLong::Until(then) => cx.kernel().left_until(then).unwrap_or_default(),
+            HowLong::Until(then) => cx.left_until(then).unwrap_or_default(),
             HowLong::NotAtAll | HowLong::Forever => Duration::ZERO,
         }
     }
@@ -188,7 +188,7 @@ fn answers<S: Sys>(
         return Ok(ready);
     }
     let ends = match how_long {
-        HowLong::NotAtAll => Some(cx.kernel().moment_after(Duration::ZERO)),
+        HowLong::NotAtAll => Some(cx.moment_after(Duration::ZERO)),
         HowLong::Until(then) => Some(then),
         HowLong::Forever => None,
     };
@@ -314,9 +314,7 @@ fn keeps<S: Sys>(
         });
     };
     if watch(&file, me, counts)?.is_some() {
-        files
-            .push(at, (file, counts))
-            .or(Err(Early::from(Errno::ENOMEM)))?
+        files.push(at, (file, counts))?
     }
     Ok(Kept::Open)
 }
@@ -342,9 +340,7 @@ fn sleeps_at<S: Sys>(
         };
         let (file, counts) = one.get_ref();
         let added = match watch(file, &cx.me, *counts) {
-            Ok(Some(watch)) => watches
-                .push(&mut cx.at, watch)
-                .or(Err(Errno::ENOMEM.into())),
+            Ok(Some(watch)) => watches.push(&mut cx.at, watch).map_err(Early::from),
             Ok(None) => Ok(()),
             Err(why) => Err(why),
         };

@@ -11,7 +11,7 @@ use super::{
     platform::top,
 };
 use crate::*;
-use carrick_mem::{Bytes, Goes, NoMemory, Pool, Pooled, Ref, Sys, as_dyn};
+use carrick_mem::{Bytes, Goes, Pool, Pooled, Ref, Sys, TakeError, as_dyn};
 use carrick_sync::{
     Alerts, At, Drain, Ended, FamilyL, Gate, Killed, Law, Level, Locked, ObjectL, SignalsL, State,
     Top, Until,
@@ -104,7 +104,7 @@ pub struct Ready<'a, S: Sys> {
     child: Nth,
 }
 
-pub fn add<S: Sys>(kinds: &mut Kinds<S>, at: &mut At<'_, Top>) -> Result<(), NoMemory> {
+pub fn add<S: Sys>(kinds: &mut Kinds<S>, at: &mut At<'_, Top>) -> Result<(), TakeError> {
     let plain = Plain {
         lives: Locked::new(Everybody(Vec::new())),
         numbers: AtomicU32::new(0),
@@ -234,7 +234,7 @@ impl<S: Sys> Plain<S> {
         &'static self,
         at: &mut At<'_, Top>,
         program: Program<S>,
-    ) -> (Nth, Result<Roles<S>, NoMemory>) {
+    ) -> (Nth, Result<Roles<S>, TakeError>) {
         let nth = Nth(self.numbers.fetch_add(1, Relaxed) + 1);
         (nth, self.roles(at, nth, program))
     }
@@ -243,7 +243,7 @@ impl<S: Sys> Plain<S> {
         at: &mut At<'_, Top>,
         process: Nth,
         program: Program<S>,
-    ) -> Result<Roles<S>, NoMemory> {
+    ) -> Result<Roles<S>, TakeError> {
         let its = Its {
             plain: self,
             process,

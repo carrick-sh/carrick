@@ -75,8 +75,7 @@ where
 /// Bare: a path without a zero.
 fn path_of<S: Sys>(by: &mut Steps<'_, '_, S>, parts: &[&[u8]]) -> Result<Path<S>, StartError> {
     let path = by.with(|at, _| Path::of(at, parts));
-    let path = path.or(Err(StartError::NoMemory))?;
-    path.ok_or(StartError::BadProgram)
+    path?.ok_or(StartError::BadProgram)
 }
 /// The folder that the launch names is the process's own from now on.
 fn goes_to<S: Sys>(
@@ -157,7 +156,7 @@ fn find_in<S: Sys>(
     let is_whole = folder.is_empty() || folder.ends_with(b"/");
     let slash: &[u8] = if is_whole { b"" } else { b"/" };
     let path = by.with(|at, _| Path::of(at, &[folder, slash, name]));
-    let Some(path) = path.or(Err(StartError::NoMemory))? else {
+    let Some(path) = path? else {
         return Ok(None);
     };
     match look_up(by, from.mounts, from.location.clone(), &path) {

@@ -415,7 +415,10 @@ fn whoever_has_looked_looks_again() {
                 cx.drain();
                 cx.meet();
                 // Nobody has an unused page now, and the kernel knows that.
-                assert_eq!(memory().frames.take(&mut cx.at).map(drop), Err(NoMemory));
+                assert_eq!(
+                    memory().frames.take(&mut cx.at).map(drop),
+                    Err(TakeError::NoMemory)
+                );
                 cx.meet();
                 let mut both = BOTH.stays(1);
                 let mut opens = 0;
@@ -579,7 +582,10 @@ fn pages_come_along_after_a_look() {
                 let mut both = BOTH.comes(1);
                 both.wait();
                 let others = all_frames(cx);
-                assert_eq!(memory().frames.take(&mut cx.at).map(drop), Err(NoMemory));
+                assert_eq!(
+                    memory().frames.take(&mut cx.at).map(drop),
+                    Err(TakeError::NoMemory)
+                );
                 both.come();
                 cx.meet();
                 let came = as_many_as_there_are(cx);
@@ -1132,7 +1138,11 @@ fn a_look_ends_beside_a_loop_of_forks() {
                     }
                 };
                 let one = at_each_pause(goes_on, || memory().frames.take(&mut cx.at));
-                assert_eq!(one.map(drop), Err(NoMemory), "nobody has an unused page");
+                assert_eq!(
+                    one.map(drop),
+                    Err(TakeError::NoMemory),
+                    "nobody has an unused page"
+                );
                 IS_OVER.store(true, Release);
                 cx.meet();
                 cx.meet();
@@ -1447,7 +1457,7 @@ fn pages_unmapped_without_memory_come_back() {
                 // While the child still lives, none of the 64 pages may go.
                 assert_eq!(
                     memory().frames.take(&mut cx.at).map(drop),
-                    Err(NoMemory),
+                    Err(TakeError::NoMemory),
                     "child still has the list: {name}"
                 );
                 let parent = parent.leave();

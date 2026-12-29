@@ -16,8 +16,8 @@ use carrick_ladder::{
     toy::{AWAIT, COPY, COPY_NOW, KILL, Refusal, START_BESIDE},
 };
 use carrick_mem::{
-    Allowed, Goes, Mapped, Mark, NewMapping, NoMemory, Pool, Pooled, Ref, Sys, Transfer, UserRange,
-    as_dyn,
+    Allowed, Goes, Mapped, Mark, NewMapping, Pool, Pooled, Ref, Sys, TakeError, Transfer,
+    UserRange, as_dyn,
 };
 use carrick_sync::{
     At, Drain, Ended, FamilyL, Gate, Killed, Law, Level, Locked, ObjectL, State, Top, Until,
@@ -745,7 +745,7 @@ impl<S: Sys> MidPersonality<S> {
         &'static self,
         at: &mut At<'_, Top>,
         stdio: [Option<Ref<Stream<S>>>; 3],
-    ) -> Result<Roles<S>, NoMemory>
+    ) -> Result<Roles<S>, TakeError>
     where
         S: Sys<A = FakeCpu>,
     {
