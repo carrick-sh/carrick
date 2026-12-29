@@ -20,4 +20,22 @@ carrick_wire::mistakes! {
     ACutStackIsWhole => ["carrick-look callers::tests::whoever_counts_says_how_many_stacks_were_cut" says "stacks that were cut"];
     /// Whoever waits for a lock is left out, and the one above seems to want it.
     TheCallersCallerIsNamed => ["carrick-ladder at_the_cpus::whoever_waits_for_the_lock_has_a_name" says "who waits for it"];
+    /// Of all who wait for one lock, only one is counted.
+    EachWaiterIsTheFirst => ["carrick-look callers::tests::everybody_who_waits_is_added_up"
+        says "who waits, and how many"];
+    /// A stack that was cut above the wait counts as cut only. So somebody waits, and nobody hears of it.
+    WhoeverIsCutWaitsForNothing => ["carrick-look callers::tests::everybody_who_waits_is_added_up"
+        says "who waits, and how many"];
+    /// Somebody waits for a lock while an interrupt waits for another one, and the first of the two is named.
+    TheOuterWaitCounts => ["carrick-look callers::tests::everybody_who_waits_is_added_up"
+        says "who waits, and how many"];
+    /// Whatever type stands where the level should be is taken for one.
+    AnyTypeIsALevel => ["carrick-look callers::tests::a_lock_is_known_by_its_types"
+        says "nothing says it"];
+    /// A look had no answer, or was never asked for, and nobody says so. Then every share is too large.
+    WhatIsMissedVanishes => ["carrick-look looker::tests::whatever_is_missed_is_said"
+        says "what was missed"];
+    /// A CPU is shown with the thread of its neighbour.
+    TheNextCpusThreadIsNamed => ["carrick-look looker::tests::each_cpu_has_its_own_thread"
+        says "who runs where"];
 }

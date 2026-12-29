@@ -2,7 +2,7 @@
 //!
 //! ```sh
 //! cargo run --locked --release -p carrick-ladder --bin kernel-with-names -- FILE
-//! cargo run --locked --release -p carrick-ladder --bin where-it-waits -- FILE shells-8 --cpus=8 --runs=5 --a-second=99 --callers=4
+//! cargo run --locked --release -p carrick-ladder --bin where-it-waits -- FILE pairs-4 --cpus=8 --runs=5 --a-second=99 --callers=4
 //! ```
 //!
 //! Each run has a new machine. With `--a-second=0` nobody asks, and it only says how long each run took. So two kernels can be compared.
@@ -11,7 +11,8 @@
 //! next, so nobody can say here who had the lock while another one waited. And one that stands for a look with the lock in its hands keeps the
 //! others waiting for as long.
 //!
-//! A look that failed and a stack that ends too early are counted, and shown first: whoever waits there is in none of the lines below.
+//! A look that failed and a stack that ends too early are counted, and shown first. A stack may end before
+//! the place where its CPU waits. Then that one is in none of the lines below. If it ends further up, it's in them, with fewer callers.
 use carrick::{Inside, LaunchSpec, Machine, Running, Stdio, System};
 use carrick_inspect::{KernelImage, Named, Names, StackEnd};
 use carrick_ladder::{

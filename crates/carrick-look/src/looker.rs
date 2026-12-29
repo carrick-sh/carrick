@@ -9,7 +9,8 @@ use std::{
     sync::{Arc, Mutex, MutexGuard, PoisonError, atomic::Ordering::Relaxed},
 };
 
-/// It copies a CPU's stack while that CPU stands still, and follows it later. So a CPU stands as long as that copy takes, and no longer.
+/// It copies a CPU's stack while that CPU stands still, and follows it later. So a CPU stands for as long as that copy takes, and until it has put
+/// it away: all CPUs share one lock for that.
 pub struct Looker {
     threads: Threads,
     ram: Arc<GuestRam>,
@@ -26,6 +27,12 @@ struct Seeing {
     lost: Vec<Lost>,
 }
 impl Seeing {
+    /// Something should have been seen, and wasn't.
+    fn misses(&mut self, asked: Ticks, why: Why) {
+        if !wrong!(WhatIsMissedVanishes) {
+            self.lost.push(Lost { asked, why })
+        }
+    }
     /// What one look at all threads has found, and what it missed.
     fn threads(&mut self, asked: Ticks, mut all: AllThreads) {
         if wrong!(WhoeverWasMetIsShown) {
@@ -53,7 +60,7 @@ impl Seeing {
         }
         let moved = threads.moved.into_iter().map(Why::Moved);
         let lost = moved.chain(Why::of_the_list(all.end));
-        self.lost.extend(lost.map(|why| Lost { asked, why }))
+        lost.for_each(|why| self.misses(asked, why))
     }
 }
 struct Stood {
@@ -94,8 +101,7 @@ impl Looker {
     ///
     /// Bare: a count of rounds.
     pub fn leaves_out(&self, now: Ticks, rounds: u64) {
-        let why = Why::LeftOut(rounds);
-        self.seen().lost.push(Lost { asked: now, why })
+        self.seen().misses(now, Why::LeftOut(rounds))
     }
     /// All that it has seen since the last time.
     pub fn taken(&self) -> Looks {
@@ -129,15 +135,18 @@ impl Looker {
             stack,
         }
     }
-    /// The kernel leaves the number there while the thread runs, and 0 while none does.
-    fn runs_on(&self, CpuId(cpu): CpuId) -> Option<KernelThread> {
-        let size = size_of::<CrashRecord>() as u64;
-        let skip = u64::from(cpu).checked_mul(size)?;
-        let at = Gpa(self.record.crash.checked_add(skip)?);
-        let record = self.ram.bytes(at, size).ok()?;
-        let thread = record.view::<CrashRecord>(0)?.thread.load(Relaxed);
-        (thread != 0).then_some(KernelThread(thread))
+    fn runs_on(&self, cpu: CpuId) -> Option<KernelThread> {
+        runs_on(&self.ram, Gpa(self.record.crash), cpu)
     }
+}
+/// Which thread this CPU has. `records` has one for each. The kernel leaves the number there while the thread runs, and 0 while none does.
+fn runs_on(ram: &GuestRam, records: Gpa, CpuId(cpu): CpuId) -> Option<KernelThread> {
+    let size = size_of::<CrashRecord>() as u64;
+    let cpu = u64::from(cpu).checked_add(u64::from(wrong!(TheNextCpusThreadIsNamed)))?;
+    let at = Gpa(records.0.checked_add(cpu.checked_mul(size)?)?);
+    let record = ram.bytes(at, size).ok()?;
+    let thread = record.view::<CrashRecord>(0)?.thread.load(Relaxed);
+    (thread != 0).then_some(KernelThread(thread))
 }
 impl Sees for Looker {
     fn saw(&self, look: CpuLook) {
@@ -146,8 +155,7 @@ impl Sees for Looker {
         } = look;
         let registers = match saw {
             Err(why) => {
-                let why = Why::Cpu(cpu, why);
-                return self.seen().lost.push(Lost { asked, why });
+                return self.seen().misses(asked, Why::Cpu(cpu, why));
             }
             Ok(state @ (Seen::Idle | Seen::InAProgram)) => {
                 let (state, thread) = if state == Seen::Idle {
@@ -185,8 +193,8 @@ impl Sees for Looker {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     use carrick_inspect::{Found, ListEnd, NoWay, OffCpu};
+    use carrick_machine::{Missed, RAM_BASE};
 
     /// One look at all threads, for each way in which it can end. Two of them sleep or are ready, one has a CPU, and one moved. Three more were met in a
     /// list that had changed by then.
@@ -234,5 +242,36 @@ mod tests {
             let wanted: Vec<_> = moved.into_iter().chain(cut).collect();
             assert_eq!(lost, wanted, "the list ended so: {end:?}");
         }
+    }
+
+    #[test]
+    fn whatever_is_missed_is_said() {
+        let mut seen = Seeing::default();
+        let all = [
+            Why::Cpu(CpuId(1), Missed::Late),
+            Why::LeftOut(3),
+            Why::Moved(KernelThread(7)),
+            Why::ListChanged,
+        ];
+        let asked = Ticks(5);
+        for why in all.clone() {
+            seen.misses(asked, why)
+        }
+        let wanted = all.map(|why| Lost { asked, why });
+        assert_eq!(seen.lost, wanted, "what was missed");
+    }
+    #[test]
+    fn each_cpu_has_its_own_thread() {
+        let ram = GuestRam::new(RAM_BASE, 2 << 20).expect("some RAM");
+        let size = size_of::<CrashRecord>() as u64;
+        for (cpu, thread) in [7, 0, 9].into_iter().enumerate() {
+            let at = Gpa(RAM_BASE.0 + cpu as u64 * size);
+            let record = ram.bytes(at, size).expect("a record");
+            let record = record.view::<CrashRecord>(0).expect("a whole one");
+            record.thread.store(thread, Relaxed);
+        }
+        let runs = [0, 1, 2].map(|cpu| runs_on(&ram, RAM_BASE, CpuId(cpu)));
+        let wanted = [Some(KernelThread(7)), None, Some(KernelThread(9))];
+        assert_eq!(runs, wanted, "who runs where");
     }
 }

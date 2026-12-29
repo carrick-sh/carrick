@@ -13,8 +13,8 @@ pub struct Waiters {
     pub looks: usize,
     /// Those that found it in the kernel.
     pub in_the_kernel: usize,
-    /// Those in the kernel whose stack nobody could follow to its beginning, by the reason. Each could hide somebody who waits, so whoever shows the
-    /// others shows these too.
+    /// Those in the kernel whose stack nobody could follow to its beginning, by the reason. One that was cut before the wait hides somebody who waits,
+    /// so whoever shows the others shows these too. One that was cut further up counts here and in [`waited`](Waiters::waited), with fewer callers.
     pub cut: BTreeMap<Cut, usize>,
     /// Those that waited for a lock.
     pub waited: usize,
@@ -46,7 +46,8 @@ impl Lock {
         let takes = ["hold_and_part", "hold_pair"].contains(&named.short());
         let mut types = types_of(&named.function).filter(|_| takes)?.into_iter();
         let (of, level) = (types.next()?, types.next()?);
-        let rank = types_of(level).filter(|_| own_name(level) == "Rank")?;
+        let rank =
+            types_of(level).filter(|_| own_name(level) == "Rank" || wrong!(AnyTypeIsALevel))?;
         Some(Lock {
             level: LockLevel(rank.first()?.parse().ok()?),
             of: what_for(of).to_owned(),
@@ -120,7 +121,11 @@ fn functions(look: &Look, names: &Names) -> Vec<Named> {
 }
 fn wanted(functions: Vec<Named>, callers: usize) -> Option<Wanted> {
     // What it runs right there may be somebody else's, such as the pause between two looks.
-    let waits = functions.iter().position(is_the_wait)?;
+    let waits = if wrong!(TheOuterWaitCounts) {
+        functions.iter().rposition(is_the_wait)?
+    } else {
+        functions.iter().position(is_the_wait)?
+    };
     let above = functions.into_iter().skip(waits);
     let mut own = above.clone().take_while(is_the_locks_own);
     let lock = own.find_map(|named| Lock::of(&named));
@@ -144,6 +149,9 @@ fn counted(looks: &Looks, functions: impl Fn(&Look) -> Vec<Named>, callers: usiz
         {
             let count = all.cut.entry(why).or_default();
             *count = count.saturating_add(1);
+            if wrong!(WhoeverIsCutWaitsForNothing) {
+                continue;
+            }
         }
         let Some(wanted) = wanted(functions(look), callers) else {
             continue;
@@ -151,6 +159,9 @@ fn counted(looks: &Looks, functions: impl Fn(&Look) -> Vec<Named>, callers: usiz
         all.waited = all.waited.saturating_add(1);
         let count = all.by.entry(wanted).or_default();
         *count = count.saturating_add(1);
+        if wrong!(EachWaiterIsTheFirst) {
+            *count = 1
+        }
     }
     all
 }
@@ -158,7 +169,7 @@ fn counted(looks: &Looks, functions: impl Fn(&Look) -> Vec<Named>, callers: usiz
 #[cfg(test)]
 mod tests {
     use super::*;
-    use carrick_inspect::{KernelId, Stack};
+    use carrick_inspect::{KernelId, Line, Stack};
     use carrick_machine::{CpuId, Ticks};
     use std::num::NonZeroU64;
 
@@ -194,8 +205,63 @@ mod tests {
             "hold_and_part<A, B>",
             "hold<A, Rank<3>>",
             "hold_and_part<A, Rank<3",
+            "hold_and_part<A, carrick_kernel::Slots<3>>",
         ];
-        assert_eq!(others.map(of), [const { None }; 4], "nothing says it");
+        assert_eq!(others.map(of), [const { None }; 5], "nothing says it");
+    }
+    /// Two CPUs wait for the same lock, and want it for the same function. The stack of the second is cut further up. The third one waits too, and
+    /// an interrupt came meanwhile, which waits for another lock. The stack of the fourth was cut before anybody could say that it waits.
+    #[test]
+    fn everybody_who_waits_is_added_up() {
+        let named = |function: &str, file: &str| Named {
+            function: function.into(),
+            declared: Some(Line {
+                file: format!("/somewhere/crates/{file}"),
+                line: 1,
+            }),
+            line: None,
+        };
+        let wait = || named("wait", "carrick-sync/src/lock.rs");
+        let takes = |level: u8| {
+            let types = format!("hold_and_part<Pipe, carrick_sync::Rank<{level}>>");
+            named(&types, "carrick-sync/src/gate.rs")
+        };
+        let [read, write] = ["read", "write"].map(|name| named(name, "carrick-kernel/src/pipe.rs"));
+        let functions = |look: &Look| match look.cpu {
+            Some(CpuId(0)) => vec![wait(), takes(3), read.clone(), write.clone()],
+            Some(CpuId(1)) => vec![wait(), takes(3), read.clone()],
+            Some(CpuId(2)) => vec![
+                wait(),
+                takes(4),
+                write.clone(),
+                wait(),
+                takes(3),
+                read.clone(),
+            ],
+            _ => vec![],
+        };
+        let cut = StackEnd::Cut(Cut::OutsideTheStack);
+        let mut looks = Looks::new(KernelId([0; 32]), NonZeroU64::MIN);
+        let ends = [StackEnd::Whole, cut, StackEnd::Whole, cut];
+        looks.seen = (0..)
+            .map(CpuId)
+            .zip(ends)
+            .map(|(cpu, end)| Look {
+                cpu: Some(cpu),
+                ..Look::new(Ticks(1), State::InTheKernel, Stack { calls: vec![], end })
+            })
+            .collect();
+        let found = counted(&looks, functions, 1);
+        let wants = |level, by: &Named| Wanted {
+            lock: Some(Lock {
+                level: LockLevel(level),
+                of: "Pipe".into(),
+            }),
+            callers: vec![by.clone()],
+        };
+        let by = BTreeMap::from([(wants(3, &read), 2), (wants(4, &write), 1)]);
+        assert_eq!(found.by, by, "who waits, and how many");
+        assert_eq!((found.waited, found.cut.values().sum()), (3, 2));
     }
     /// Three CPUs in the kernel, one in a program, and a thread that is on none. The stacks of two of the first three end too early.
     #[test]
