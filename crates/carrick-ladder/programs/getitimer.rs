@@ -6,6 +6,7 @@
 //!
 //! - `getitimer` asks about the calls themselves. None of these timers ever ends.
 //! - `getitimer ends` asks what comes when the time has passed.
+//! - `getitimer late` asks about signals that come so often that the program can't take them all: they are blocked, or ignored.
 //! - `getitimer exec` asks what a child and a new program have of it (fork(2), execve(2)).
 //! - `getitimer alarm` asks about `alarm`, which only x86-64 has.
 //!
@@ -341,6 +342,69 @@ fn ends() {
     say(b"  it ends with ", end_of(child).into());
 }
 
+/// How often SIGALRM's handler has run. From the third time on it stops the timer, so that no signal comes into the calls after that.
+static ALARMS: AtomicU32 = AtomicU32::new(0);
+extern "C" fn counts(_: i32) {
+    if ALARMS.fetch_add(1, Ordering::SeqCst) >= 2 {
+        Timer::NONE.set(REAL)
+    }
+}
+fn late() {
+    const EVERY_MILLISECOND: Timer = Timer::new([0, 1000], [0, 1000]);
+    let has_handler = Action {
+        handler: counts as *const () as u64,
+        ..Action::heard(0)
+    };
+    let alarms = || ALARMS.swap(0, Ordering::SeqCst).into();
+    let it_comes = |words: &[u8]| {
+        until(|| ALARMS.load(Ordering::SeqCst) >= 3);
+        ALARMS.store(0, Ordering::SeqCst);
+        say(words, 1);
+    };
+    let say_timer = || {
+        let timer = now(REAL);
+        say(b"    it comes every so many microseconds ", timer.every[1]);
+        say(b"    so many are left ", timer.left[1]);
+    };
+    has_handler.set(SIGALRM);
+    block_only(only(SIGALRM));
+    title(b"a millisecond, again and again. SIGALRM is blocked for 50 milliseconds");
+    EVERY_MILLISECOND.set(REAL);
+    sleep_50_milliseconds();
+    say_set(b"  waiting are ", waiting());
+    say_timer();
+    Timer::NONE.set(REAL);
+    block_only(NONE_AT_ALL);
+    say(
+        b"  the timer is stopped, and nothing is blocked. The handler runs ",
+        alarms(),
+    );
+    title(b"the same, and the timer isn't stopped");
+    block_only(only(SIGALRM));
+    EVERY_MILLISECOND.set(REAL);
+    sleep_50_milliseconds();
+    block_only(NONE_AT_ALL);
+    it_comes(b"  nothing is blocked, and it comes again and again ");
+
+    title(b"SIGALRM is ignored for 50 milliseconds");
+    Action::plain(IGNORE).set(SIGALRM);
+    EVERY_MILLISECOND.set(REAL);
+    sleep_50_milliseconds();
+    say_timer();
+    title(b"  it has a handler from now on");
+    has_handler.set(SIGALRM);
+    sleep_50_milliseconds();
+    sleep_50_milliseconds();
+    say(
+        b"    it runs within a tenth of a second ",
+        (alarms() != 0).into(),
+    );
+    say_timer();
+    EVERY_MILLISECOND.set(REAL);
+    it_comes(b"  the timer is set once more, and it comes again and again ");
+    Timer::NONE.set(REAL);
+}
+
 fn before_exec(path: &CStr) {
     block_only(EVERY_ONE);
     for (_, which) in EACH {
@@ -428,6 +492,7 @@ fn main(start: Start) {
             mistakes();
         }
         b"ends" => ends(),
+        b"late" => late(),
         b"exec" => before_exec(start.path),
         b"after" => {
             title(b"a new program has the old one's");

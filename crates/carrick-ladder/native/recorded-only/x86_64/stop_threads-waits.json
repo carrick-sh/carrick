@@ -1,11 +1,11 @@
 {
   "program": "stop_threads",
   "arch": "x86_64",
-  "program_sha256": "22876448c9d615fc591527bec85992a02cd7812e6b205c5a10097c6cc82e52be",
+  "program_sha256": "ecc77dfa5f6382a9564582308f5c45b28ea6b27ce0b35b4931d8240179076645",
   "args": [
     "waits"
   ],
-  "kernel": "7.0.0-1020-azure",
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
   "taken": {
     "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
     "runs": 20
@@ -21,7 +21,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "48d4fd11eb8cff4e3783b1ceafcb69f8ebf5498770b3ae2cfff141e9b9a146fa",
+    "by_sha256": "a5ace4e8fc5ad61f36b7855a0ca049eceecd4c429cad44ae26e60c0413a43486",
     "noticed": [
       0,
       1,
