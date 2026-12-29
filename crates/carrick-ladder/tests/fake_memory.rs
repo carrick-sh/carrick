@@ -36,9 +36,9 @@ use carrick_ladder::{
     one_each::{OneEach, OwnSeat, Place, own_errands},
 };
 use carrick_mem::{
-    About, AccessError, Allowed, Array, Buffer, Bytes, Counted, Goes, Leaves, Map, MapError,
-    Mapped, Mark, MemObject, Memory, NewMapping, NoFork, NoMemory, PageNr, PocketCpus, Pool,
-    Pooled, Ref, Source, Sys, TouchError, Transfer, Vacant,
+    About, AccessError, Allowed, Array, Buffer, Bytes, Counted, Goes, Leaves, Lone, Loose, Map,
+    MapError, Mapped, Mark, MemObject, Memory, NewMapping, NoFork, NoMemory, PageNr, PocketCpus,
+    Pool, Pooled, Ref, Rows, Source, Sys, TouchError, Transfer, Vacant,
 };
 use carrick_sync::{At, Current, Drain, Law, Level, Locked, ObjectL, Top, Word};
 use carrick_wire::{Count, Racy, bytes_of};
@@ -52,7 +52,7 @@ use space_tests::{
 use std::{
     array,
     cell::{Cell, RefCell},
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet, VecDeque},
     iter, mem,
     ops::{ControlFlow, Range},
     ptr::null_mut,
@@ -914,6 +914,89 @@ fn a_map_keeps_its_order() {
                 cx.drain();
             });
             nothing_is_out(cx, "all orders")
+        })
+    })
+}
+
+/// Every way to do some of these one after the other with three keys: one more at the end of a row, the first of a row goes, a whole row
+/// goes. After each step the rows have just what plain lists would have, and in their order. In the end all are dropped, once each.
+#[test]
+fn rows_are_what_a_plain_list_would_be() {
+    // Miri takes long for each step, and two keys have all neighbours but a middle one.
+    const KEYS: &[u8] = if cfg!(miri) { &[1, 2] } else { &[1, 2, 3] };
+    const STEPS: usize = if cfg!(miri) { 3 } else { 5 };
+    #[derive(Clone, Copy)]
+    enum Does {
+        Comes(u8),
+        First(u8),
+        Row(u8),
+    }
+    type Value = (u32, Rc<()>);
+    fn round(cx: &mut Cx, steps: &[Does]) {
+        let here = Rc::new(());
+        let (mut rows, mut gone) = (Rows::<u8, Value, Fake>::new(), Loose::new());
+        let (mut plain, mut plain_gone) = (BTreeMap::<u8, VecDeque<u32>>::new(), BTreeSet::new());
+        for (nr, does) in (0..).zip(steps) {
+            match *does {
+                Does::Comes(key) => {
+                    let new = Lone::new(&mut cx.at, (nr, here.clone())).expect("room");
+                    rows.adds(key, new);
+                    plain.entry(key).or_default().push_back(nr)
+                }
+                Does::First(key) => {
+                    let first = rows.takes(&key).map(|one| one.0);
+                    let right = plain.get_mut(&key).and_then(VecDeque::pop_front);
+                    assert_eq!(first, right, "a row isn't what it should be")
+                }
+                Does::Row(key) => {
+                    rows.loses(&key, &mut gone);
+                    plain_gone.extend(plain.remove(&key).unwrap_or_default())
+                }
+            }
+            for &key in KEYS {
+                let there = plain.get(&key).is_some_and(|row| !row.is_empty());
+                assert_eq!(rows.has(&key), there, "a row isn't what it should be")
+            }
+        }
+        // Half of the rounds take the rest out one by one, and the others leave it to `drop`.
+        if steps.len() % 2 == 1 {
+            for &key in KEYS {
+                let row = iter::from_fn(|| rows.takes(&key).map(|one| one.0));
+                let right = plain.remove(&key).unwrap_or_default();
+                assert!(row.eq(right), "a row isn't what it should be")
+            }
+            assert_eq!(gone.is_empty(), plain_gone.is_empty());
+            let went: BTreeSet<u32> = iter::from_fn(|| gone.takes().map(|one| one.0)).collect();
+            assert_eq!(went, plain_gone, "what goes isn't all on one heap")
+        }
+        drop((rows, gone));
+        cx.drain();
+        assert_eq!(Rc::strong_count(&here), 1, "each is dropped once")
+    }
+    fn tries(cx: &mut Cx, steps: &mut Vec<Does>) {
+        round(cx, steps);
+        if steps.len() == STEPS {
+            return;
+        }
+        for does in [Does::Comes, Does::First, Does::Row] {
+            for &key in KEYS {
+                steps.push(does(key));
+                tries(cx, steps);
+                steps.pop();
+            }
+        }
+    }
+    alone("rows_are_what_a_plain_list_would_be", || {
+        once(SMALL, |cx| {
+            tries(cx, &mut Vec::new());
+            // So many that they'd need too much of the stack, if each were dropped inside the one before it.
+            let mut many = Rows::<u8, u32, Fake>::new();
+            for nr in 0..if cfg!(miri) { 100 } else { 5_000 } {
+                many.adds(1, Lone::new(&mut cx.at, nr).expect("room"))
+            }
+            drop(many);
+            cx.drain();
+            nothing_is_out(cx, "all rows")
         })
     })
 }

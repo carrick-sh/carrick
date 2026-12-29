@@ -211,6 +211,14 @@ carrick_wire::mistakes! {
         "carrick-guest-linux descriptors::tests::no_hold_is_long" says "too many steps",
         "carrick-guest-linux family::tests::many_numbers_hold_nobody_up" says "too many steps",
         "carrick-ladder a_full_table_holds_nobody_up" says "LOCK: too many steps in one hold"];
+    /// One more comes to a row, and the row doesn't know that this is its last one now. The next one takes its place, and it's lost.
+    ARowForgetsItsLast => ["carrick-ladder rows_are_what_a_plain_list_would_be" says "a row isn't what it should be"];
+    /// A row begins, and those with a higher key are gone.
+    ANewRowHasNoneBelow => ["carrick-ladder rows_are_what_a_plain_list_would_be" says "a row isn't what it should be"];
+    /// A row goes, and takes those with a higher key along.
+    ARowTakesThoseBelow => ["carrick-ladder rows_are_what_a_plain_list_would_be" says "a row isn't what it should be"];
+    /// A whole row goes where others wait to be dropped, and only the row is still found there.
+    ALooseRowHidesOthers => ["carrick-ladder rows_are_what_a_plain_list_would_be" says "what goes isn't all on one heap"];
     /// Something has changed at the end of a way into a map, and only the last entry before it hears of that.
     TheWayUpEndsEarly => ["carrick-ladder a_map_keeps_its_order" says "a map isn't level"];
     /// What was between an entry and the one that goes on top of it is lost.
