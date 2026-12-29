@@ -1,18 +1,8 @@
-//! mremap shrink must UNMAP the freed tail (Linux semantics).
+//! `mremap(2)` shrink unmaps the freed tail `[old+new_size, old+old_size)`.
 //!
-//! carrick's mremap MREMAP_MAYMOVE shrink returned old_address but left the
-//! freed tail [old+new_size, old+old_size) MAPPED (a leak). The stale bytes
-//! there were eventually misread by glibc's malloc as a chunk header →
-//! "Fatal glibc error: mremap_chunk: assertion failed aligned_OK" in
-//! multiprocessing TestIgnoreEINTR (recv_bytes(CONN_MAX_SIZE)). The fix reclaims
-//! the tail exactly as munmap does.
-//!
-//! This probe exercises the raw mremap(2) syscall (so it's allocator-agnostic —
-//! musl is fine): map a region, shrink it, and confirm in a forked child that
-//! the freed tail now FAULTS (unmapped) while the kept head still reads. On
-//! Linux the tail is unmapped; with the bug it stays readable. Deterministic
-//! booleans; the child's fault is observed via its exit signal, never the
-//! parent's.
+//! Maps a private anonymous region, shrinks it to one page, and checks that the
+//! kept head page remains readable while a forked child reading the first page
+//! past the new end dies with `SIGSEGV`.
 
 use conformance_probes::{Child, must};
 
@@ -55,15 +45,14 @@ fn main() {
     let kept = unsafe { std::ptr::read_volatile(head) } == 0xAB;
     println!("kept_readable={kept}");
 
-    // A forked child touches the FREED tail (well past KEEP). On Linux that page
-    // is unmapped → the child dies by SIGSEGV. With the leak it reads fine → the
-    // child exits 0. Observe via the child's exit signal (deterministic boolean).
-    let tail = unsafe { head.add(BIG / 2) }; // 1 MiB in — solidly in the freed tail
+    // A forked child touches the first page behind the new end. On Linux that
+    // page is unmapped and the child dies by SIGSEGV.
+    let tail = unsafe { head.add(KEEP) };
     let pid = unsafe { must(libc::fork()) };
     if pid == 0 {
         let v = unsafe { std::ptr::read_volatile(tail) };
         std::hint::black_box(v);
-        unsafe { libc::_exit(0) }; // reached only if the tail is STILL mapped (bug)
+        unsafe { libc::_exit(0) }; // reached only if the tail is still mapped
     }
     let status = unsafe { Child::of(pid).ended() };
     let tail_unmapped = libc::WIFSIGNALED(status) && libc::WTERMSIG(status) == libc::SIGSEGV;

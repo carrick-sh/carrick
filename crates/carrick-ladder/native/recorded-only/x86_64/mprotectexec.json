@@ -1,7 +1,7 @@
 {
   "program": "mprotectexec",
   "arch": "x86_64",
-  "program_sha256": "65503433243894072f40b503639a3687c7ddc2d43729688a160e4ead802d0202",
+  "program_sha256": "553472e9b6c4e96e5b2004fa9e8557727e714976662804649a75cb98e93d1acd",
   "kernel": "6.12.115+deb13.1-cloud-amd64",
   "taken": {
     "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
@@ -18,7 +18,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "c38e6e1ce1086dd6ea28c658d62c4f533bcf0efdf7204972d32d4bf6293a16f6",
+    "by_sha256": "5a015b4dbb80797214da2e0d6854dd1cbbe49d0ee079ebf7b5b501f4aee2972f",
     "noticed": [
       1,
       7,

@@ -1,5 +1,5 @@
-//! Guest-authored AArch64 BRK remains an ordinary Linux SIGTRAP after Carrick's
-//! private BRK transport is removed.
+//! An AArch64 `brk` instruction delivers `SIGTRAP` with `si_code == TRAP_BRKPT`
+//! and resumes cleanly when the handler advances `pc`.
 
 #[cfg(target_arch = "aarch64")]
 use std::sync::atomic::{AtomicBool, Ordering};

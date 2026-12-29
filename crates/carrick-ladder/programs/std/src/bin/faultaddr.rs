@@ -1,14 +1,12 @@
-//! SIGSEGV fault-address conformance: on a synchronous memory fault the kernel
-//! delivers BOTH `siginfo.si_addr` AND `ucontext.uc_mcontext.fault_address`
-//! (aarch64 `struct sigcontext`, first field) = the faulting VA. Go's runtime
-//! reads `fault_address`; glibc/CPython read `si_addr`. carrick used to leave
-//! both stale/zero on the direct EL0-abort path, so every guest SIGSEGV looked
-//! like a nil deref at the wrong PC. This probe faults on a FIXED unmapped
-//! address and checks both fields match it — deterministic across carrick/docker.
+//! `SIGSEGV` fault-address check: on a synchronous memory fault, Linux delivers
+//! both `siginfo.si_addr` and `ucontext.uc_mcontext` (`fault_address` on
+//! aarch64, `REG_CR2` on x86_64) equal to the exact faulting virtual address.
+//! Uses a non-page-aligned unmapped address (`0x4008`) so page-rounding bugs
+//! are caught.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
-const BAD_ADDR: usize = 0x4000; // page-aligned, unmapped, deterministic
+const BAD_ADDR: usize = 0x4008; // non-page-aligned, unmapped, deterministic
 
 static SI_ADDR: AtomicU64 = AtomicU64::new(0);
 static FAULT_ADDR: AtomicU64 = AtomicU64::new(0);

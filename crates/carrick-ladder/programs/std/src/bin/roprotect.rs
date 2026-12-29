@@ -1,19 +1,13 @@
-//! Read-only / PROT_NONE page-protection conformance: a guest store to a page
-//! without PROT_WRITE (mmap'd PROT_READ, mprotect'd RW→R, or the binary's own
-//! .rodata) must raise SIGSEGV with `si_code=SEGV_ACCERR` and `si_addr` = the
-//! faulting VA; any access to a PROT_NONE mapping must fault too (Linux
-//! reports ACCERR there as well — the VMA exists, the permission doesn't).
-//! carrick historically let these writes silently succeed (guest PTEs carried
-//! no real W bits for the image, and fault delivery was never exercised), so
-//! guest .rodata was effectively writable — memory-safety-visible (Go
-//! reflect TestTypeFieldReadOnly, runtime/debug TestSetPanicOnFault, LTP
-//! mmap05).
+//! Read-only and `PROT_NONE` page-protection checks per `mmap(2)` / `mprotect(2)`:
+//! a store to a page without `PROT_WRITE` (`mmap(PROT_READ)`, `mprotect(PROT_READ)`,
+//! shared anonymous `PROT_READ`, or the binary's own `.rodata`) raises `SIGSEGV`
+//! with `si_code == SEGV_ACCERR` and `si_addr` equal to the faulting address; any
+//! access to a `PROT_NONE` mapping faults with `SEGV_ACCERR` as well.
 //!
-//! Recovery is mprotect-in-handler: the SIGSEGV handler records
-//! (si_code, si_addr), flips the armed page to RW, and returns — the faulting
-//! store re-runs and succeeds. Every phase is bounded: a handler that can't
-//! fix the page _exits after 8 faults, and a phase that never faults simply
-//! reports `*_faults=false` (no hang either way).
+//! Recovery is `mprotect`-in-handler: the `SIGSEGV` handler records
+//! `(si_code, si_addr)`, flips the armed page to `PROT_READ | PROT_WRITE`, and
+//! returns so the faulting store re-runs and succeeds. Every phase is bounded: a
+//! handler that cannot fix the page exits after 8 faults.
 
 use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
 
@@ -153,10 +147,8 @@ fn main() {
     unsafe { std::ptr::write_volatile(n2 as *mut u64, 1) };
     report("protnone_write", n2 as u64);
 
-    // ── Phase 3b: anon MAP_SHARED with PROT_READ → store must fault, and an
-    // mprotect(RW) must make it writable (Go runtime/debug TestPanicOnFault's
-    // exact shape: carrick's shared-anon aperture historically ignored the
-    // mapping protection entirely, so the store silently succeeded). ──
+    // ── Phase 3b: anon MAP_SHARED with PROT_READ -> store must fault, and
+    // mprotect(RW) makes it writable. ──
     let s = unsafe {
         libc::mmap(
             std::ptr::null_mut(),
