@@ -13,14 +13,6 @@ macro_rules! note {
     }};
 }
 
-/// One more place in a queue that somebody looks at, for the tests that count them.
-macro_rules! look {
-    () => {{
-        #[cfg(test)]
-        crate::gate::looks::look();
-    }};
-}
-
 #[cfg(test)]
 mod model;
 
@@ -33,6 +25,7 @@ mod lock;
 pub mod mistakes;
 mod node;
 mod on_cpu;
+mod owed;
 mod platform;
 mod timer;
 mod word;
@@ -40,9 +33,11 @@ mod word;
 pub use drain::*;
 pub use gate::*;
 pub use level::*;
+pub use list::Crowd;
 pub use lock::*;
 pub use node::*;
 pub use on_cpu::*;
+pub use owed::*;
 pub use platform::*;
 pub use timer::*;
 pub use word::*;

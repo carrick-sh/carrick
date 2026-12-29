@@ -12,9 +12,9 @@ use carrick_ladder::{
     hoard::{ENOUGH, Free, Hoard, SIZES},
     hosted::{
         DONE, Dice, EXITED, File, HERE, HOUR, KILLED, LEAVE, LinuxLaunch, PAGE, Part, ROOM,
-        SLEEPER, Sleeper, Slow, THERE, boot_linux, boot_with, code, kill, launch, launch_as,
-        launch_linux, linux_file, linux_files, linux_program, only_one_is_at, refused, stop,
-        with_a_far_third, with_a_fifth, with_a_fourth, with_a_third, with_far_args,
+        SLEEPER, Sleeper, Slow, THERE, boot_linux, boot_with, boot_without_pockets, code, kill,
+        launch, launch_as, launch_linux, linux_file, linux_files, linux_program, only_one_is_at,
+        refused, stop, with_a_far_third, with_a_fifth, with_a_fourth, with_a_third, with_far_args,
     },
     toy::{TOY, Toy, ToyRegs, load_code},
 };
@@ -28,6 +28,8 @@ use carrick_wire::{
     Count, Cursor, End, HostError, How, News, PersonalityName, Request, StartError, WallTime,
     bytes_of,
 };
+#[cfg(carrick_planted)]
+use carrick_wire::{Doing, Spots, Stumble, Turns};
 #[path = "fake_linux/alarms.rs"]
 mod alarms;
 #[path = "fake_linux/clocks.rs"]
@@ -46,6 +48,8 @@ mod futexes;
 mod handlers;
 #[path = "fake_linux/holds.rs"]
 mod holds;
+#[path = "fake_linux/in_line.rs"]
+mod in_line;
 #[path = "fake_linux/meetings.rs"]
 mod meetings;
 #[path = "fake_linux/polls.rs"]
@@ -67,6 +71,8 @@ mod uses;
 #[path = "fake_linux/vfork.rs"]
 mod vfork;
 
+#[cfg(carrick_planted)]
+use std::collections::BTreeSet;
 use std::{
     hint::spin_loop,
     mem,
@@ -92,6 +98,7 @@ struct Thief<S: Sys> {
 /// What the thief has taken. It stays there when the program ends, and the next one can give it back.
 type Has<S> = Arc<Mutex<Option<Hoard<S>>>>;
 struct Thread<S: Sys>(Has<S>);
+/// Its second argument is a count of bytes: no piece of the heap for so many stays. 0 is for nobody.
 const TAKE: u64 = 1;
 const GIVE: u64 = 2;
 /// Takes it, and ends.
@@ -100,6 +107,11 @@ const TAKE_AWAY: u64 = 3;
 const DROP_ONE: u64 = 4;
 const HAS_DROPPED: u64 = Host::A_TESTS_OWN;
 const RAM: u64 = 64 << 20;
+
+/// Which piece of the heap holds so many bytes, counted from those of 64.
+fn size_of_piece(len: usize) -> usize {
+    (len.next_power_of_two().max(64) / 64).ilog2() as usize
+}
 
 impl<S: Sys> Pooled for Thread<S> {
     fn last(&mut self, _: &mut At<'_, Drain>) {}
@@ -139,10 +151,11 @@ where
         };
         let mut hoard = self.0.lock().expect("a panic ends the process");
         match cx.regs().call() {
-            [call @ (TAKE | TAKE_AWAY), frames, ..] => {
+            [call @ (TAKE | TAKE_AWAY), frames, none_of] => {
                 let mut all = Hoard::new(&mut cx.at, RAM);
                 // Side by side, because a launch wants several at once.
-                all.leave(&mut cx.at, Free::SideBySide(frames as usize), None, None);
+                let short = (none_of > 0).then(|| (size_of_piece(none_of as usize), 0));
+                all.leave(&mut cx.at, Free::SideBySide(frames as usize), None, short);
                 *hoard = Some(all);
                 if call == TAKE_AWAY {
                     end(cx)
@@ -315,8 +328,10 @@ fn no_memory_for_a_childs_exec() {
     })
 }
 /// So many CPUs with Linux, and the thief as the toy.
+///
+/// The places where these tests stop a program are in its code, and a CPU that is stopped there hears nothing. So no CPU keeps any memory.
 fn with_a_thief(cpus: u32) -> Host {
-    boot_with(cpus, RAM, |record, cpu| {
+    boot_without_pockets(cpus, RAM, |record, cpu| {
         run::<FakeCpu>(record, cpu, |kinds, at| {
             type S = Real<FakeCpu>;
             let (toy, threads) = (Toy::new(|| ()), Pool::new::<S>());

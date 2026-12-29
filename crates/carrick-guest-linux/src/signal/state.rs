@@ -4,7 +4,7 @@
 //! model `families` in `carrick-kernel` can run this very file beside Linux's own family, by its path. Whatever this takes from
 //! its own crate comes through the first `use`, and the model has something there that goes by the same name.
 use super::{Member, Remains, fewer_in_the_model, tests_beside, wrong};
-use carrick_arch::{Arch, Ticks};
+use carrick_arch::Ticks;
 use carrick_kernel::{
     AllStand, CpuSet, Halt, Kernel, Kill, Moment, Moved, Process, Stood, Thread, Was,
 };
@@ -12,7 +12,7 @@ use carrick_linux_abi::{
     AtItsParentsEnd, ChildDid, ChildNews, Does, Interval, MaskChange, Pid, SigAction,
     SigActionFlag, SigCode, SigInfo, Signal, SignalSet, Status, ThreadName, Uid, Word,
 };
-use carrick_mem::{Array, Map, NoMemory, Ref, Sys, Vacant};
+use carrick_mem::{Array, Map, Ref, Sys, TakeError, Vacant};
 use carrick_sync::{
     Alert, Alerts, At, Drain, FamilyL, Law, Level, Locked, SignalsL, Timer, Top, Until,
 };
@@ -31,7 +31,13 @@ const PORTION: usize = 1 + fewer_in_the_model!(63);
 pub(crate) struct Budget(usize);
 impl Budget {
     pub(crate) fn of_one_hold() -> Budget {
-        Budget(PORTION)
+        /// A quarter less, for a mistake.
+        const FEWER: usize = PORTION - PORTION / 4;
+        Budget(if wrong!(AHoldLooksAtFewer) {
+            FEWER
+        } else {
+            PORTION
+        })
     }
     pub(crate) fn is_empty(&self) -> bool {
         self.0 == 0
@@ -315,7 +321,7 @@ pub(crate) struct ThreadPlace<S: Sys> {
     senders: Senders<S>,
 }
 impl<S: Sys> ThreadPlace<S> {
-    pub(crate) fn new(at: &mut At<'_, Top>) -> Result<Self, NoMemory> {
+    pub(crate) fn new(at: &mut At<'_, Top>) -> Result<Self, TakeError> {
         Ok(ThreadPlace {
             entry: Vacant::new(at)?,
             senders: Senders::new(at)?,
@@ -552,7 +558,7 @@ impl From<Sender> for TakenInfo {
 /// It's half a KiB, so it has memory of its own, as [`Actions`] has.
 struct Senders<S: Sys>(Array<Option<Sender>, S>);
 impl<S: Sys> Senders<S> {
-    fn new(at: &mut At<'_, Top>) -> Result<Self, NoMemory> {
+    fn new(at: &mut At<'_, Top>) -> Result<Self, TakeError> {
         let mut all = Array::new();
         all.reserve(at, Signal::all().count())?;
         for _ in Signal::all() {
@@ -774,7 +780,7 @@ impl<S: Sys> Law for Signals<S> {
 /// They are 2 KiB, so they aren't in the process itself, which goes over the kernel's stack once.
 struct Actions<S: Sys>(Array<SigAction, S>);
 impl<S: Sys> Actions<S> {
-    fn new(at: &mut At<'_, Top>) -> Result<Self, NoMemory> {
+    fn new(at: &mut At<'_, Top>) -> Result<Self, TakeError> {
         let mut all = Array::new();
         all.reserve(at, Signal::all().count())?;
         for _ in Signal::all() {
@@ -938,7 +944,7 @@ impl<S: Sys> Signals<S> {
             the_first_name: ThreadName::new(&[]),
         }
     }
-    fn new(at: &mut At<'_, Top>, whose: Whose) -> Result<Self, NoMemory> {
+    fn new(at: &mut At<'_, Top>, whose: Whose) -> Result<Self, TakeError> {
         let actions = Actions::new(at)?;
         let senders = Senders::new(at)?;
         let place = ThreadPlace::new(at)?;
@@ -1067,6 +1073,7 @@ impl<S: Sys> Signals<S> {
         let was = if ends { self.halt.ends() } else { Was::Off };
         family.news = match was {
             Was::Off | Was::AllRan => None,
+            Was::SomeStood if wrong!(AStopCutShortIsUnheard) => None,
             Was::SomeStood => Some(OfAHalt::CutShort(self.stopped_by)),
             Was::AllStood => Some(OfAHalt::GoesOn),
         };
@@ -1076,7 +1083,12 @@ impl<S: Sys> Signals<S> {
                 ahead: self.everybody(),
                 message,
                 since,
-                tells: was != Was::Off,
+                tells: match was {
+                    Was::Off => false,
+                    Was::AllRan => !wrong!(IfAllRanNobodyLooks),
+                    Was::SomeStood => !wrong!(OnlyIfAllStoodTheyLook),
+                    Was::AllStood => true,
+                },
             },
         )
     }
@@ -1630,12 +1642,13 @@ impl<S: Sys> Signals<S> {
             }
         }
     }
-    /// A clock has rung. That may be for a time that somebody has changed meanwhile. So it counts only if the timer's own time has come by now.
-    fn has_to_ring(&self) -> bool {
+    /// A clock has rung at `now`. That may be for a time that somebody has changed meanwhile. So it counts only if the timer's own time has come
+    /// by then: [`Timed`](carrick_sync::Timed).
+    fn has_to_ring(&self, now: Ticks) -> bool {
         let RealTimer::Rings { at: Some(when), .. } = self.timer else {
             return false;
         };
-        <S::A as Arch>::now() >= when || wrong!(AnOldTimeRings)
+        now >= when || wrong!(AnOldTimeRings)
     }
     /// The next signal that does something for this thread. Whatever would come before it and does nothing is gone.
     ///
@@ -1863,19 +1876,20 @@ impl<S: Sys> OfProcess<S> {
         let (walk, news) = self.is_told(at, process.map(|process| &**process), message, budget);
         (Rest::of(process, walk), news)
     }
-    /// A clock has rung for the timer of `member`, whose signals these are. If its time has come, SIGALRM comes, as in [`Self::tells`]. The timer
+    /// A clock has rung at `now` for the timer of `member`, whose signals these are. If its time has come, SIGALRM comes, as in [`Self::tells`]. The timer
     /// stands still from now on, until a handler has heard one.
     #[must_use = "its parent has to hear the news in this hold of the family's lock"]
     pub(crate) fn rings(
         &self,
         at: &mut At<'_, FamilyL>,
+        now: Ticks,
         process: Option<&Ref<Process<S>>>,
         member: &Ref<Member<S>>,
         budget: &mut Budget,
     ) -> (Option<Rest<S>>, Option<OfAHalt>) {
         let mut family = InTheFamily::new(at);
         let walk = self.all.with(at, |all, at| {
-            if !all.has_to_ring() {
+            if !all.has_to_ring(now) {
                 return self.walk(Phase::Over);
             }
             let stands = match all.timer {
@@ -1902,8 +1916,8 @@ impl<S: Sys> OfProcess<S> {
                 to: To::Process,
                 from: Sender::ATimer,
             };
-            let (now, phase) = all.is_told(at, message, (budget, &mut family));
-            now.happens_to(at, process.map(|process| &**process));
+            let (does, phase) = all.is_told(at, message, (budget, &mut family));
+            does.happens_to(at, process.map(|process| &**process));
             self.walk(phase)
         });
         (Rest::of(process, walk), family.news)
@@ -1974,7 +1988,7 @@ impl<S: Sys> OfProcess<S> {
     ) {
         self.finishes(at, None, walk, between)
     }
-    pub(crate) fn new(at: &mut At<'_, Top>, whose: Whose) -> Result<Self, NoMemory> {
+    pub(crate) fn new(at: &mut At<'_, Top>, whose: Whose) -> Result<Self, TakeError> {
         let all = Locked::new(Signals::new(at, whose)?);
         Ok(OfProcess { all })
     }
@@ -1982,6 +1996,11 @@ impl<S: Sys> OfProcess<S> {
     pub(crate) fn runs_on<H: Level>(&self, at: &mut At<'_, H>, thread: Ref<Thread<S>>) {
         self.all
             .with(at, |all, _| all.one_mut(Nth::FIRST).runs = Some(thread))
+    }
+    /// Whether anybody has told this thread to look since the last time that a test asked.
+    #[cfg(test)]
+    pub(crate) fn has_been_told(&self, at: &mut At<'_, Top>, nth: Nth) -> bool {
+        self.all.with(at, |all, _| all.one_mut(nth).is_told.take())
     }
     /// Another thread's entry, for tests.
     #[cfg(test)]
@@ -2385,7 +2404,7 @@ impl<S: Sys> OfProcess<S> {
         &self,
         at: &mut At<'_, Top>,
         caller: Nth,
-    ) -> Result<Option<(Self, SignalSet, ThreadName, SentToMany)>, NoMemory> {
+    ) -> Result<Option<(Self, SignalSet, ThreadName, SentToMany)>, TakeError> {
         let actions = Actions::new(at)?;
         let senders = Senders::new(at)?;
         let mut copy = Signals::empty(Whose::Another, actions, senders);

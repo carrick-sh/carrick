@@ -18,7 +18,7 @@ use carrick_linux_abi::{
     AltstackRestoreCheck, Cpu, FrameBuf, FrameView, HandlerEntry, RegVal, RestorerPolicy,
     SigActionFlag, SigCode, Signal, StackChoice, Status, Word, choose_stack,
 };
-use carrick_mem::{AccessError, Array, NoMemory, Space, Sys, Transfer, UserRange};
+use carrick_mem::{AccessError, Array, Space, Sys, TakeError, Transfer, UserRange};
 use carrick_sync::{At, Current, Top};
 use carrick_wire::{Noted, Racy, check, must, wrong};
 
@@ -33,7 +33,7 @@ impl<S: Sys> FrameRoom<S> {
     /// Room for a frame, all of it 0, or for nothing.
     ///
     /// Bare: `len` is a count of bytes.
-    fn new(at: &mut At<'_, Top>, len: usize) -> Result<Self, NoMemory> {
+    fn new(at: &mut At<'_, Top>, len: usize) -> Result<Self, TakeError> {
         let (first, rest) = if wrong!(AFrameLiesInOnePiece) {
             (len.max(PAGE + 1), 0)
         } else {
@@ -46,7 +46,7 @@ impl<S: Sys> FrameRoom<S> {
             for _ in 0..len {
                 must(piece.push(0).ok(), "reserved for a whole piece");
             }
-            Ok(piece)
+            Ok::<_, TakeError>(piece)
         };
         Ok(FrameRoom {
             first: zeros(first)?,
@@ -104,8 +104,17 @@ fn end_with_sigsegv<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>) {
     cx.end_process(Status::Signalled(Signal::SIGSEGV).into());
 }
 
+/// There was no room for a frame. Its process ends of that, but never because this thread was killed while it waited for memory:
+/// if a sibling's `execve(2)` did that, the process goes on with the new program.
+fn has_no_room<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>, why: TakeError) {
+    match why {
+        TakeError::Killed(_) if !wrong!(AKilledFrameEndsTheProcess) => {}
+        TakeError::NoMemory | TakeError::Killed(_) => end_with_sigsegv(cx, me),
+    }
+}
+
 /// Takes the thread's frame buffer, lazily allocating it on first use.
-fn take_room<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>) -> Result<FrameRoom<S>, NoMemory>
+fn take_room<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>) -> Result<FrameRoom<S>, TakeError>
 where
     <S::A as Arch>::Regs: LinuxRegs,
 {
@@ -250,9 +259,12 @@ where
     let Some(handler_va) = current.action.handler.user_va() else {
         return DeliverOutcome::ForceSegv;
     };
-    let Ok(room) = take_room(cx, me) else {
-        end_with_sigsegv(cx, me);
-        return DeliverOutcome::Stop;
+    let room = match take_room(cx, me) {
+        Ok(room) => room,
+        Err(why) => {
+            has_no_room(cx, me, why);
+            return DeliverOutcome::Stop;
+        }
     };
     let alt = me.signal.stack(&mut cx.at);
     let current_sp = cx.regs().sp();
@@ -428,9 +440,12 @@ pub(crate) fn rt_sigreturn<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>) -> E
 where
     <S::A as Arch>::Regs: LinuxRegs<Extra = <S::A as Arch>::Extra>,
 {
-    let Ok(mut room) = take_room(cx, me) else {
-        end_with_sigsegv(cx, me);
-        return Early::Dying;
+    let mut room = match take_room(cx, me) {
+        Ok(room) => room,
+        Err(why) => {
+            has_no_room(cx, me, why);
+            return Early::Dying;
+        }
     };
     let old_sp = cx.regs().sp();
     let ready = read_frame(cx, &mut room).map(|restore_vectors| {

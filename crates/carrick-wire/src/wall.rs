@@ -191,7 +191,7 @@ struct Words<W> {
 }
 const _: () = {
     use core::mem::offset_of;
-    laid_out(size_of::<WallClock>() == 56 && crate::PROTOCOL == 12);
+    laid_out(size_of::<WallClock>() == 56 && crate::PROTOCOL == 13);
     laid_out(offset_of!(WallClock, times) == 0 && offset_of!(WallClock, settings) == 8);
     laid_out(offset_of!(Words<AtomicU64>, from) == 0 && offset_of!(Words<AtomicU64>, before) == 8);
     laid_out(offset_of!(Words<AtomicU64>, after) == 16 && size_of::<Words<AtomicU64>>() == 24);
@@ -200,9 +200,9 @@ const _: () = {
 unsafe impl Atomics for WallClock {}
 
 impl<N: Shared<u32>, W: Shared<u64>> WallClock<N, W> {
-    /// With other atomics, for a model. They are all 0, as in new memory.
-    #[cfg(test)]
-    pub(crate) fn new(number: fn(u32) -> N, word: fn(u64) -> W) -> WallClock<N, W> {
+    /// With other atomics, for a model, also of another crate. They are all 0, as in new memory.
+    #[doc(hidden)]
+    pub fn new(number: fn(u32) -> N, word: fn(u64) -> W) -> WallClock<N, W> {
         let words = || Words {
             from: word(0),
             before: word(0),

@@ -126,7 +126,7 @@ fn sleeps<S: Sys>(
             match target {
                 Target::Moment(until) => {
                     // A look at the clock comes first, so a time that has come wins over a signal that came with it.
-                    if cx.kernel().left_until(until).is_none() || wrong!(ASleepEndsEarly) {
+                    if cx.left_until(until).is_none() || wrong!(ASleepEndsEarly) {
                         return Ok(());
                     }
                     let limit = Until {
@@ -141,7 +141,7 @@ fn sleeps<S: Sys>(
                 }
                 Target::Wall(wall) => {
                     let _guard = cx.kernel().enter_wall_wait();
-                    let (deadline, version) = cx.kernel().wall_deadline(wall);
+                    let (deadline, version) = cx.wall_deadline(wall);
                     let deadline = match deadline {
                         WallDeadline::Reached => return Ok(()),
                         WallDeadline::At(tick) => Some(tick),
@@ -177,7 +177,7 @@ fn sleeps<S: Sys>(
         && let Some(left) = left
         && let Target::Moment(until) = target
     {
-        let rest = cx.kernel().left_until(until).unwrap_or_default();
+        let rest = cx.left_until(until).unwrap_or_default();
         let rest = if wrong!(WhatIsLeftIsWhatWasAsked) {
             asked
         } else {

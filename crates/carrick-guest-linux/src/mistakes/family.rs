@@ -375,7 +375,7 @@ carrick_wire::mistakes! {
         "carrick-guest-linux family::tests::what_a_sleeper_hears" says "it hears of",
         "carrick-ladder a_wait_sleeps_on_when_a_child_leaves_its_group" says "regroup: not as on Linux"];
     /// A child ends, and each thread that sleeps in a wait looks through all children again.
-    ASleeperLooksAtAll => ["carrick-guest-linux family::tests::many_sleepers_hear_in_a_short_hold" says "steps in one hold"];
+    ASleeperLooksAtAll => ["carrick-guest-linux family::tests::strangers_hear_in_a_short_hold" says "steps in one hold"];
     /// The oldest thread leaves while the next one sleeps in a wait with `__WNOTHREAD`. What the first one had is that one's now, and one of
     /// these has ended. It sleeps on.
     TheNextOldestIsntTold => [
@@ -612,6 +612,9 @@ carrick_wire::mistakes! {
     /// An orphan has stopped before it got this parent, and a wait for that doesn't find it.
     AnOrphansStopIsForgotten => [
         "carrick-guest-linux family::tests::an_heir_finds_that_an_orphan_has_stopped" says "what a new wait finds"];
+    /// Many sleep in waits as orphans come. Whoever gets one looks for it twice in the same hold.
+    WhoeverGetsOneLooksTwice => [
+        "carrick-guest-linux family::tests::many_sleepers_hear_of_orphans_in_a_short_hold" says "steps in one hold"];
     /// A thread sleeps in a wait for a stop. It gets an orphan that has stopped before, and sleeps on.
     ASleepingHeirHearsOnlyOfEnds => [
         "carrick-guest-linux family::tests::an_heir_finds_that_an_orphan_has_stopped" says "I2: somebody waits for what is there",

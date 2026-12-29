@@ -368,6 +368,18 @@ struct Wire {
 #[derive(Clone)]
 pub struct Inside(Arc<Wire>);
 impl Inside {
+    /// The guest's memory.
+    pub fn ram(&self) -> &Arc<GuestRam> {
+        &self.0.ram
+    }
+    /// What the kernel was told when it started.
+    pub fn record(&self) -> &BootRecord {
+        &self.0.record
+    }
+    /// The machine's time. `None` once it's gone.
+    pub fn now(&self) -> Option<Ticks> {
+        self.0.with_vm(|vm| vm.now())
+    }
     /// One round: asks every CPU where it is, and doesn't wait. `to` hears it from each of them, on that CPU's own thread.
     ///
     /// Only one may ask a machine at a time. A CPU has room for one question, so whoever comes second makes the first one's late, and

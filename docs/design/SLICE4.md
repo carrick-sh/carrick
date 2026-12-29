@@ -755,8 +755,8 @@ loop {
 
 | Operation | How |
 |---|---|
-| `WAKE`, `WAKE_BITSET` | One `pulse` of the bucket |
-| `REQUEUE`, `CMP_REQUEUE` | `Gate::pulse_and_requeue`, which is there (`gate.rs:540`). The comparison goes into its `set`, which may refuse, so it's in the same hold as the wake and the move. If the word can't be read there, repair and begin again |
+| `WAKE`, `WAKE_BITSET` | `Sleepers::wake`, a walk along the bucket |
+| `REQUEUE`, `CMP_REQUEUE` | `Sleepers::requeue`. The comparison is its `look`, which may refuse, so it's in the same hold as the first wake or move. If the word can't be read there, repair and begin again. One hold looks at 64 sleepers at most, and a longer walk keeps the gate's turn (#5337) |
 | `WAKE_OP` | First the word is changed with a compare-and-swap, in a loop, and then both wakes come one after the other. *Is one step missed?* Somebody may begin to wait at the second word between the change and its wake, and be woken for nothing. futex(2) allows a wake for nothing |
 | `WAIT` with a time, `WAIT_BITSET` | `Until`. A relative time counts from the call. An absolute one on the wall clock becomes a tick once (4.12) |
 | `LOCK_PI` and its family, `FUTEX_FD`, `futex_waitv` | unwritten. glibc asks for the first when a program wants a mutex with priorities, and takes ENOSYS for "not supported" *(asked)* |
@@ -765,7 +765,7 @@ loop {
 
 **Robust futexes in shared memory** are 4.6.
 
-**Which loom scenarios this needs.** The gates' own have most of it already: `futex`, `futex_deadline`, `requeue_timed_out`, `requeue_deadline`, `requeues_cross`, `requeue_to_the_same_word` and their mirror images (`carrick-sync/src/model/threads.rs:17–75`). New ones, with this bucket's shipped `State`:
+**Which loom scenarios this needs.** The gates' own have most of it already: `futex`, `futex_deadline`, `requeue_timed_out`, `requeue_deadline`, `requeues_cross` and their mirror images (`carrick-sync/src/model/threads.rs:17–75`). New ones, with this bucket's shipped `State`:
 
 | Scenario | What must hold in every order |
 |---|---|
@@ -778,7 +778,7 @@ loop {
 | `a_time_ends_beside_a_move` | A sleeper is moved just as its time ends, and nobody wakes it. The time still ends its sleep, and it's left in neither of the two places |
 | `two_at_a_word_that_dies` | 4.6: a word that is marked as its owner's end, beside a waiter that has just looked |
 
-*Tests:* `words`, and from the list `futexextra`, `futexdeadline`, `futexrealtime`, `futexrequeue`, `futexwakeexact`, `futexprivatewakeexact`, `sharedanonfutexfork` (after slice 3), `threadbarrier`. A random test on the host: threads that wait, wake, move and time out at four words, against a simple model with one list. On the fake CPU, `a_futex_in_a_page_that_a_fork_copies`. Note: `crowd` hangs without saying why if one call wakes a thread twice (and can miss it on one CPU), so this piece needs a planted mistake or model for waking a thread twice rather than relying on `crowd` alone. *Planted:* `LooksBeforeTheLock`, `AWakeLeavesItsMark`, `PrivateFindsAll`, `AMovedOneLosesItsBits`, `AMoveForgetsTheTime`, `ComparesOutsideTheLock`, `ARefusedLookIsAFault`, `AnObjectsAddressIsItsName`, `WakesOneTooMany`, `ZeroWakesNobody`.
+*Tests:* `words`, and from the list `futexextra`, `futexdeadline`, `futexrealtime`, `futexrequeue`, `futexwakeexact`, `futexprivatewakeexact`, `sharedanonfutexfork` (after slice 3), `threadbarrier`. A random test on the host: threads that wait, wake, move and time out at four words, against a simple model with one list. On the fake CPU, `a_futex_in_a_page_that_a_fork_copies`. Note: `crowd` hangs without saying why if one call wakes a thread twice (and can miss it on one CPU), so this piece needs a planted mistake or model for waking a thread twice rather than relying on `crowd` alone. *Planted:* `LooksBeforeTheLock`, `PrivateFindsAll`, `AMovedOneLosesItsBits`, `AMoveForgetsTheTime`, `ComparesOutsideTheLock`, `ARefusedLookIsAFault`, `AnObjectsAddressIsItsName`, `WakesOneTooMany`, `ZeroWakesNobody`.
 
 *Done when* `first_mutex` runs a million times (one run takes 40 to 70 ms on real Linux too, so it is a million rounds of `mutex_rounds`: `a_million_rounds_with_a_mutex` in `tests/often.rs`. Decided by the director on 2026-12-27: a round asks the same of the kernel, for four threads start, wait for a mutex that is taken, wake each other and end. The 400,000 steps under the mutex are the program's own work. The test counts how often threads have slept, so a `futex` that never waits is noticed. The rounds leave out a new process for each time, and `two_threads` of 4.4 has that), `words` agrees with its record, and `crowd` ends.
 

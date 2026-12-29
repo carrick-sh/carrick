@@ -377,6 +377,7 @@ fn no_memory_for_a_child() {
                             Err(NoChild::NoMemory) => failed += 1,
                             Err(NoChild::NoNumber) => panic!("there are numbers"),
                             Err(NoChild::Signal) => panic!("nobody has sent one"),
+                            Err(NoChild::Killed(_)) => panic!("nobody kills it"),
                         }
                         let numbers = taken(at, first);
                         assert_eq!(numbers, [], "a child that never was has a number");
@@ -1994,11 +1995,13 @@ struct Listed {
 }
 /// All of them. Each stands in its two places in the row, and nobody else stands there. So a wait can't find anybody who isn't in this.
 fn in_its_list(all: &Children<Fake>) -> Vec<Listed> {
-    let (mut next, have_news) = (Some(Pid::FIRST), Cell::new(0));
+    let (mut next, did) = (Some(Pid::FIRST), Cell::new([0; 3]));
     let each = iter::from_fn(|| {
         let (&pid, child) = all.all.starting_at(&next?)?;
         next = Pid::new(pid.get() + 1);
-        have_news.update(|so_many| so_many + usize::from(child.has_news()));
+        let its = child.stands()[0].half;
+        let ones = Half::OF_THOSE_WHO_DID.map(|half| usize::from(half == its));
+        did.update(|so_far| [0, 1, 2].map(|n| so_far[n] + ones[n]));
         for stand in child.stands() {
             assert_eq!(all.row.get(&stand), Some(&pid), "who stands there");
         }
@@ -2009,7 +2012,8 @@ fn in_its_list(all: &Children<Fake>) -> Vec<Listed> {
         })
     });
     let has: Vec<_> = each.collect();
-    assert_eq!(all.have_news, have_news.get(), "how many have news");
+    let said = [all.did.over, all.did.stand, all.did.went_on];
+    assert_eq!(said, did.get(), "how many have ended, stand or went on");
     let mut next = Stand {
         group: None,
         half: Half::Over,
@@ -2963,14 +2967,102 @@ fn a_walk_finds_a_thread_with_a_new_name() {
 
 /// Its only thread takes this signal, and stands. Nobody runs here, so the test does what that thread does.
 fn stands_by(at: &mut At<'_, Top>, first: &Member<Fake>, child: &Member<Fake>, by: Signal) {
-    let own = Nth::FIRST;
     assert!(first.send_to(at, Whom::One(child.pid), Some(by), signal::To::Process));
-    let walk = (child.family.known).with(at, |_, at| {
-        child.signals.begins_to_stop(at, own, &mut signal::Budget::of_one_hold())
-    });
-    child.signals.tells_all_to_stand(at, walk);
-    let stands = |signals: &signal::OfProcess<Fake>, at: &mut At<'_, _>| signals.stands(at, own);
+    child.begins_to_stop(at, Nth::FIRST);
+    one_stands(at, child, Nth::FIRST)
+}
+/// This one of its threads counts itself.
+fn one_stands(at: &mut At<'_, Top>, child: &Member<Fake>, nth: Nth) {
+    let stands = |signals: &signal::OfProcess<Fake>, at: &mut At<'_, _>| signals.stands(at, nth);
     child.counts(at, Goes::ItAlone, stands, signal::others_go_first::<Fake>)
+}
+/// So many threads, from the oldest one on.
+fn the_first_threads(so_many: usize) -> Vec<Nth> {
+    let each = iter::successors(Some(Nth::FIRST), |nth| nth.after());
+    each.take(so_many).collect()
+}
+/// SIGCONT comes when none of three threads stands yet, or some do, or all. Each of them looks again. The parent hears nothing if none stood. If only
+/// some did, SIGCHLD comes, and a wait says that the child goes on, and never that it stands: `stop_short`.
+#[test]
+fn sigcont_comes_before_all_stand() {
+    alone("family::tests::sigcont_comes_before_all_stand", || {
+        first_process_of_each(4, |stood, at, first| {
+            const HANG: u64 = 1;
+            const STOPS: u64 = 2;
+            const CONTS: u64 = 8;
+            const CHLD: Signal = Signal::SIGCHLD;
+            first.signals.holds_back(at, CHLD);
+            let child = has_a_child(at, first);
+            has_threads(at, &child, 2, SignalSet::EMPTY);
+            let threads = the_first_threads(3);
+            let whom = Whom::One(child.pid);
+            assert!(first.send_to(at, whom, Some(Signal::SIGSTOP), signal::To::Process));
+            child.begins_to_stop(at, Nth::FIRST);
+            for &one in &threads {
+                assert!(child.signals.has_been_told(at, one), "it has to stand")
+            }
+            for &one in threads.iter().take(stood) {
+                one_stands(at, &child, one)
+            }
+            let all_stood = stood == threads.len();
+            assert_eq!(first.signals.has_come(at, CHLD), all_stood, "SIGCHLD before SIGCONT");
+            assert!(first.send_to(at, whom, Some(Signal::SIGCONT), signal::To::Process));
+            let look = threads.iter().filter(|&&one| child.signals.has_been_told(at, one));
+            assert_eq!(look.count(), threads.len(), "who looks after SIGCONT, and {stood} stood");
+            let hears = stood > 0;
+            assert_eq!(first.signals.has_come(at, CHLD), hears, "SIGCHLD if so many stood: {stood}");
+            let says = |at: &mut At<'_, Top>, flags| {
+                let got = asks(at, first, &wants(Whom::Everybody, flags | HANG));
+                got.expect("it doesn't wait")
+            };
+            assert_eq!(says(at, STOPS), Got::NotYet, "a wait for a stop, and {stood} stood");
+            let goes_on = match hears {
+                true => Got::Child(child.pid, ChildDid::WentOn, Spent::NOTHING),
+                false => Got::NotYet,
+            };
+            assert_eq!(says(at, CONTS), goes_on, "a wait for one that goes on, and {stood} stood");
+            // Whoever comes too late to stand counts for nothing.
+            for &one in &threads {
+                one_stands(at, &child, one)
+            }
+            assert!(!first.signals.has_come(at, CHLD), "SIGCHLD behind SIGCONT");
+            goes(&child, &mut at.lend(), end_of(child.pid));
+            gets_all(at, first, &[child.pid])
+        })
+    })
+}
+/// One of 200 threads stops their process. A hold tells 64 of them, and in the end each has heard that it has to stand. The parent hears of it once
+/// the last one stands, and SIGCONT reaches all of them too.
+#[test]
+fn all_of_many_threads_have_to_stand() {
+    const MANY: usize = 200;
+    alone("family::tests::all_of_many_threads_have_to_stand", || {
+        first_process(|at, first| {
+            const CHLD: Signal = Signal::SIGCHLD;
+            first.signals.holds_back(at, CHLD);
+            let child = has_a_child(at, first);
+            has_threads(at, &child, MANY as u32 - 1, SignalSet::EMPTY);
+            let threads = the_first_threads(MANY);
+            let whom = Whom::One(child.pid);
+            assert!(first.send_to(at, whom, Some(Signal::SIGSTOP), signal::To::Process));
+            child.begins_to_stop(at, Nth::FIRST);
+            let told = |at: &mut At<'_, Top>| {
+                let told = threads.iter().filter(|&&one| child.signals.has_been_told(at, one));
+                told.count()
+            };
+            assert_eq!(told(at), MANY, "who has to stand");
+            for &one in &threads {
+                assert!(!first.signals.has_come(at, CHLD), "not all stand yet");
+                one_stands(at, &child, one)
+            }
+            assert!(first.signals.has_come(at, CHLD), "all stand");
+            assert!(first.send_to(at, whom, Some(Signal::SIGCONT), signal::To::Process));
+            assert_eq!(told(at), MANY, "who goes on");
+            let _it_goes_on = first.signals.has_come(at, CHLD);
+            goes(&child, &mut at.lend(), end_of(child.pid));
+            gets_all(at, first, &[child.pid])
+        })
+    })
 }
 /// A child stops and goes on. Its parent hears of each once, and only if it asks for that. The later news takes the place of the older one. SIGCHLD
 /// comes too, unless the parent has said `SA_NOCLDSTOP`. SIGTERM waits as long as the child stands: `stop_news`, `stop_short`.
@@ -3401,6 +3493,52 @@ fn many_sleepers_hear_in_a_short_hold() {
             // Two have heard already, and half of all wait only for their thread's own.
             assert_eq!((nobody, gets), (MANY / 2 - 2, Vec::new()), "who hears of the last one");
             for sleeper in &sleepers {
+                first.children.withdraw(at, &sleeper.node);
+            }
+        })
+    })
+}
+/// Many threads sleep, and each means only children of its own, of which it has none. One child has ended already, and nobody asks for it. Then
+/// another one ends. None of the sleepers looks through all that have ended to hear that it means nothing to them.
+#[test]
+fn strangers_hear_in_a_short_hold() {
+    const MANY: usize = if cfg!(miri) { 60 } else { 600 };
+    alone("family::tests::strangers_hear_in_a_short_hold", || {
+        first_process(|at, first| {
+            let group = Group::made_by(Pid::FIRST);
+            for number in [2, 3] {
+                let place = super::Place::new(at).expect("memory");
+                (first.children).with(at, |all, _| {
+                    all.gets(place, pid(number), CHLD, group, Nth::FIRST)
+                })
+            }
+            // `__WNOTHREAD`.
+            let Wants { how, .. } = wants(Whom::Everybody, 1 << 29);
+            let (whom, by) = (Means::All, Nth::FIRST.after().expect("a second"));
+            let sleepers: Vec<_> = (0..MANY)
+                .map(|_| falls_asleep(at, first, Wants { whom, how, by }))
+                .collect();
+            for number in [2, 3] {
+                let one = pid(number);
+                let mut before = 0;
+                let ends = |all: &mut Children<Fake>| {
+                    let _ = all.ends(one, &over(one), Remains::Status);
+                    before = Fake::steps()
+                };
+                let asked = |all: &mut Children<Fake>| {
+                    all.all_is_told();
+                    Fake::steps()
+                };
+                let steps = first.children.pulse(at, ends, asked) - before;
+                assert!(
+                    steps < MANY as u64,
+                    "steps in one hold: {steps}, child {number} ends, with {MANY} sleepers"
+                );
+            }
+            own_errands(&mut at.lend());
+            for sleeper in &sleepers {
+                let got = sleeper.got.lock().expect("one CPU").take();
+                assert_eq!(got, None, "it hears of a child that isn't its own");
                 first.children.withdraw(at, &sleeper.node);
             }
         })
@@ -3963,19 +4101,32 @@ fn threads_leave_side_by_side() {
         }
     })
 }
-/// Another parent leaves its orphans, and many sleep in waits of each sort. All of them are asked in one hold, and most get nothing.
+/// Another parent leaves its orphans, and many sleep in waits of each sort. All of them are asked in one hold, and most get nothing. The orphans
+/// have ended, or they stand and the waits ask for that too, or some have gone on. None of that may take longer than their ends alone.
 #[test]
 fn many_sleepers_hear_of_orphans_in_a_short_hold() {
     const MANY: usize = if cfg!(miri) { 60 } else { 600 };
     const ORPHANS: usize = 20;
     alone("family::tests::many_sleepers_hear_of_orphans_in_a_short_hold", || {
-        first_process(|at, first| {
+        first_process_of_each(3, |what, at, first| {
+            const EACH: [Half; 3] = Half::OF_THOSE_WHO_DID;
+            // What this orphan has done, and what the waits ask for.
+            let did = |n: usize| [Half::Over, Half::Stands, EACH[n % 3]][what];
+            let asks_for = [0, 2, 2 | 8][what];
             let strange = Nth::FIRST.after().expect("a second");
             let stays = has_a_child(at, first);
             let parent = has_a_child(at, first);
             let orphans: Vec<_> = (0..ORPHANS).map(|_| has_a_child(at, &parent)).collect();
-            for one in &orphans {
-                goes(one, &mut at.lend(), end_of(one.pid))
+            for (n, one) in orphans.iter().enumerate() {
+                if did(n) == Half::Over {
+                    goes(one, &mut at.lend(), end_of(one.pid));
+                    continue;
+                }
+                stands_by(at, &parent, one, Signal::SIGSTOP);
+                if did(n) == Half::WentOn {
+                    let (whom, cont) = (Whom::One(one.pid), Some(Signal::SIGCONT));
+                    assert!(parent.send_to(at, whom, cont, signal::To::Process))
+                }
             }
             let sleepers: Vec<_> = (0..MANY)
                 .map(|n| {
@@ -3985,7 +4136,7 @@ fn many_sleepers_hear_of_orphans_in_a_short_hold() {
                     let (own, by) = [(0, Nth::FIRST), (1 << 29, strange)][n / 6 % 2];
                     let wants = Wants {
                         by,
-                        ..wants(whom, sees | own)
+                        ..wants(whom, sees | own | asks_for)
                     };
                     falls_asleep(at, first, wants)
                 })
@@ -3993,7 +4144,8 @@ fn many_sleepers_hear_of_orphans_in_a_short_hold() {
             // What the holds of an end do before the last one, so that only the asking is counted.
             loop {
                 let next = |all: &mut Children<Fake>, _: &mut At<'_, _>| {
-                    all.loses_first(Half::Over).map(|one| (one, all.next.batch))
+                    let next = EACH.iter().find_map(|half| all.loses_first(*half));
+                    next.map(|one| (one, all.next.batch))
                 };
                 let Some(((one, place, child), last)) = parent.children.with(at, next) else {
                     break;
@@ -4021,6 +4173,16 @@ fn many_sleepers_hear_of_orphans_in_a_short_hold() {
                 first.children.withdraw(at, &one.node);
             }
             let known = &first.family.known;
+            for (n, one) in orphans.iter().enumerate() {
+                if did(n) != Half::Over {
+                    // Its family still knows it as the other parent's, so it ends there.
+                    let back = (first.children).with(at, |all, _| all.loses(one.pid));
+                    let (place, child) = back.expect("it lives, so it's still here");
+                    (parent.children).with(at, |all, _| all.puts(place, one.pid, child));
+                    goes(one, &mut at.lend(), end_of(one.pid));
+                    drop((parent.children).with(at, |all, _| all.loses(one.pid)))
+                }
+            }
             for one in orphans.iter().chain([&parent]) {
                 drop((first.children).with(at, |all, _| all.loses(one.pid)));
                 drop(known.with(at, |known, _| known.forgets(one.pid)))
@@ -4033,7 +4195,7 @@ fn many_sleepers_hear_of_orphans_in_a_short_hold() {
             let most = 120 * gets;
             assert!(
                 steps <= most as u64,
-                "steps in one hold: {steps}, with {MANY} sleepers and {ORPHANS} orphans"
+                "steps in one hold: {steps}, with {MANY} sleepers and {ORPHANS} orphans of sort {what}"
             )
         })
     })

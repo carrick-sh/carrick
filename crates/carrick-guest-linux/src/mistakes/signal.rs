@@ -199,6 +199,10 @@ carrick_wire::mistakes! {
     ClearIsFreeInBudget => [
         "carrick-guest-linux signal::state::tests::sigcont_stays_within_hold_budget" says "SIGCONT hold exceeded budget",
         "carrick-guest-linux family::tests::kill_past_others_stays_within_hold_budget" says "kill hold exceeded budget"];
+    /// A hold looks at fewer threads than it has time for. Nothing goes wrong, and a signal to many threads takes the lock more often.
+    AHoldLooksAtFewer => [
+        "carrick-guest-linux signal::state::tests::portioned_delivery_keeps_holds_short" says "200 threads, and 64 looks in a hold",
+        "carrick-guest-linux signal::state::tests::the_last_of_a_thousand_threads_is_found" says "1,000 threads, and 64 looks in a hold"];
     /// A process has very many threads, and SIGCONT clears their stop signals again and again. `kill` never comes back.
     AClearingBeginsAgain => [
         "carrick-guest-linux signal::state::tests::each_walk_comes_to_its_end" says "a walk gets on with each step",
@@ -289,6 +293,12 @@ carrick_wire::mistakes! {
         "carrick-ladder cuts::a_child_ends_and_its_parent_wakes" says "how the parent ended"];
     /// There is no memory for a handler's frame. The signal is lost, and the program goes on as if nobody had sent one.
     NobodyHearsOfALostFrame => ["carrick-ladder handlers::a_frame_runs_out_of_memory_anywhere" says "child OOM on frame ended with SIGSEGV"];
+    /// A thread is killed while it waits for a frame's memory, and that ends its process as if there were none. A sibling's `execve` may have
+    /// killed it, and then the new program ends.
+    AKilledFrameEndsTheProcess => ["carrick-ladder in_line::an_exec_ends_a_sibling_whose_handler_wants_memory"
+            says "the killed have left the line, and everybody else goes on",
+        "carrick-ladder in_line::an_exec_ends_a_sibling_whose_way_back_wants_memory"
+            says "the killed have left the line, and everybody else goes on"];
     /// The buffer for a signal's frame is one piece of more than a page, as arm64's frame needs it. So a program's first handler ends it
     /// where no two free frames are side by side.
     AFrameLiesInOnePiece => [
@@ -353,6 +363,21 @@ carrick_wire::mistakes! {
         "carrick-guest-linux family::tests::a_parent_hears_of_a_stop_once" says "SIGCHLD as it goes on",
         "carrick-guest-linux stops::many::one_leaves_as_the_other_stops" says "a thread sleeps for ever",
         "carrick-guest-linux stops::ships::one_leaves_as_the_other_stops" says "a thread sleeps for ever"];
+    /// SIGCONT comes when some threads stand and others still run. Nobody tells the first ones that they go on.
+    OnlyIfAllStoodTheyLook => [
+        "carrick-guest-linux family::tests::sigcont_comes_before_all_stand" says "who looks after SIGCONT"];
+    /// The same when none of them stands yet. Somebody may be on the way to that, or a signal waits that only the end of the halt lets through.
+    IfAllRanNobodyLooks => [
+        "carrick-guest-linux family::tests::sigcont_comes_before_all_stand" says "who looks after SIGCONT"];
+    /// Some threads stood when SIGCONT came, and the parent hears nothing.
+    AStopCutShortIsUnheard => [
+        "carrick-guest-linux family::tests::sigcont_comes_before_all_stand" says "SIGCHLD if so many stood"];
+    /// The same, and a wait says that the child stands. It runs.
+    AStopCutShortStands => [
+        "carrick-guest-linux family::tests::sigcont_comes_before_all_stand" says "a wait for a stop"];
+    /// A process with more than 64 threads has to stand. Only those hear of it that the first hold reaches.
+    OnlyTheFirstOnesHaveToStand => [
+        "carrick-guest-linux family::tests::all_of_many_threads_have_to_stand" says "who has to stand"];
     /// A stop signal waits in one thread, and SIGCONT is on its way to that. The thread still stops.
     AStopOutlivesTheContinue => [
         "carrick-guest-linux signal::state::tests::a_stop_is_void_after_sigcont" says "a stop outlives SIGCONT"];

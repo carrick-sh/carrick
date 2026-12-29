@@ -215,6 +215,9 @@ impl AtomU64 for Atom {
     fn cas(&self, old: u64, new: u64, ok: Ordering, err: Ordering) -> Result<u64, u64> {
         self.0.compare_exchange(old, new, ok, err)
     }
+    fn fence(o: Ordering) {
+        fence(o)
+    }
 }
 pub struct Ptr<T>(AtomicPtr<T>);
 impl<T> AtomPtr<T> for Ptr<T> {

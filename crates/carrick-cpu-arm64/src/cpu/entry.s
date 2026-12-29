@@ -8,14 +8,21 @@
 .arch_extension lse
 .arch_extension pan
 
+// The `.cfi` lines are no code. They say where a function has put what its caller goes on with, for a tool that follows a stack from
+// outside. It believes them, so whoever moves the stack pointer here says so there. DWARF's numbers: x0 is 0, and so on, and sp is 31.
+// What has none of them ends the stack that such a tool sees. An exception from the kernel is like that: where it came from is in registers
+// of the CPU, and nobody outside has those.
+
 // What `cpu.rs` names, and the linker script.
-.global start, vectors, enter_user_asm, switch_asm, thread_start
+.global start, vectors, enter_user_asm, switch_asm, switched, thread_start
 .global copy_in_asm, copy_out_asm, user_load_asm, user_swap_asm, recovery, recovery_end
 
 .section .text.start, "ax"
 // Every CPU starts here, with translation on and interrupts masked. x0 = the boot record, x1 = this
 // CPU's number.
 start:
+    .cfi_startproc
+    .cfi_undefined 30 // nobody has called it
     ldr x2, ={CPU_STACKS}
     add x2, x2, x1, lsl #{SLOT_SHIFT}
     add x3, x2, #{TRAP_STACK_END}
@@ -28,6 +35,7 @@ start:
     mov x29, xzr
     mov x30, xzr
     b {boot}
+    .cfi_endproc
 .ltorg
 
 .text
@@ -111,14 +119,29 @@ dead:
 
 // [u64; 2] enter_user_asm(x0 = the program's registers), with interrupts masked.
 enter_user_asm:
+    .cfi_startproc
     sub sp, sp, #96
+    .cfi_def_cfa_offset 96
     stp x19, x20, [sp]
     stp x21, x22, [sp, #16]
     stp x23, x24, [sp, #32]
     stp x25, x26, [sp, #48]
     stp x27, x28, [sp, #64]
     stp x29, x30, [sp, #80]
+    .cfi_offset 19, -96
+    .cfi_offset 20, -88
+    .cfi_offset 21, -80
+    .cfi_offset 22, -72
+    .cfi_offset 23, -64
+    .cfi_offset 24, -56
+    .cfi_offset 25, -48
+    .cfi_offset 26, -40
+    .cfi_offset 27, -32
+    .cfi_offset 28, -24
+    .cfi_offset 29, -16
+    .cfi_offset 30, -8
     mov x9, sp
+    .cfi_def_cfa 9, 96
     msr spsel, #1
     stp x0, x9, [sp]
     ldp x2, x3, [x0, #{REGS_SP}] // and the program counter
@@ -131,6 +154,7 @@ enter_user_asm:
     ldp x2, x3, [x0, #16]
     ldp x4, x5, [x0, #32]
     ldp x6, x7, [x0, #48]
+    .cfi_endproc // from here on nothing says where the kernel's stack is
     ldp x8, x9, [x0, #64]
     ldp x10, x11, [x0, #80]
     ldp x12, x13, [x0, #96]
@@ -187,6 +211,21 @@ leave_user:
     ldr x9, [sp, #8]
     msr spsel, #0
     mov sp, x9
+    // As `enter_user_asm` left it.
+    .cfi_startproc
+    .cfi_def_cfa_offset 96
+    .cfi_offset 19, -96
+    .cfi_offset 20, -88
+    .cfi_offset 21, -80
+    .cfi_offset 22, -72
+    .cfi_offset 23, -64
+    .cfi_offset 24, -56
+    .cfi_offset 25, -48
+    .cfi_offset 26, -40
+    .cfi_offset 27, -32
+    .cfi_offset 28, -24
+    .cfi_offset 29, -16
+    .cfi_offset 30, -8
     ldp x19, x20, [sp]
     ldp x21, x22, [sp, #16]
     ldp x23, x24, [sp, #32]
@@ -194,6 +233,19 @@ leave_user:
     ldp x27, x28, [sp, #64]
     ldp x29, x30, [sp, #80]
     add sp, sp, #96
+    .cfi_def_cfa_offset 0
+    .cfi_restore 19
+    .cfi_restore 20
+    .cfi_restore 21
+    .cfi_restore 22
+    .cfi_restore 23
+    .cfi_restore 24
+    .cfi_restore 25
+    .cfi_restore 26
+    .cfi_restore 27
+    .cfi_restore 28
+    .cfi_restore 29
+    .cfi_restore 30
     mov x0, x2
     mov x1, x3
     msr daifclr, #{MASKS}
@@ -201,20 +253,36 @@ leave_user:
     b.ne 1f
     isb // the interrupt is taken here, before anyone looks at the pending word
 1:  ret
+    .cfi_endproc
 
 // switch_asm(x0 = where to save this stack pointer, x1 = the one to load)
 switch_asm:
+    .cfi_startproc
     sub sp, sp, #96
+    .cfi_def_cfa_offset 96
     stp x19, x20, [sp]
     stp x21, x22, [sp, #16]
     stp x23, x24, [sp, #32]
     stp x25, x26, [sp, #48]
     stp x27, x28, [sp, #64]
     stp x29, x30, [sp, #80]
+    .cfi_offset 19, -96
+    .cfi_offset 20, -88
+    .cfi_offset 21, -80
+    .cfi_offset 22, -72
+    .cfi_offset 23, -64
+    .cfi_offset 24, -56
+    .cfi_offset 25, -48
+    .cfi_offset 26, -40
+    .cfi_offset 27, -32
+    .cfi_offset 28, -24
+    .cfi_offset 29, -16
+    .cfi_offset 30, -8
     // Only the CPU that started a flush can wait for it, and this thread may go on elsewhere.
     dsb ish
     mov x9, sp
     mov sp, x1
+switched: // here every thread stands that has no CPU
     str x9, [x0]
     ldp x19, x20, [sp]
     ldp x21, x22, [sp, #16]
@@ -223,12 +291,29 @@ switch_asm:
     ldp x27, x28, [sp, #64]
     ldp x29, x30, [sp, #80]
     add sp, sp, #96
+    .cfi_def_cfa_offset 0
+    .cfi_restore 19
+    .cfi_restore 20
+    .cfi_restore 21
+    .cfi_restore 22
+    .cfi_restore 23
+    .cfi_restore 24
+    .cfi_restore 25
+    .cfi_restore 26
+    .cfi_restore 27
+    .cfi_restore 28
+    .cfi_restore 29
+    .cfi_restore 30
     ret
+    .cfi_endproc
 // Where a new thread's first switch returns to.
 thread_start:
+    .cfi_startproc
+    .cfi_undefined 30
     mov x0, x20
     mov x30, xzr
     br x19
+    .cfi_endproc
 
 // How many bytes are left = copy_in_asm(x0 = to, x1 = from the program, x2 = len), and
 // copy_out_asm(x0 = to the program, x1 = from, x2 = len). Words are aligned on the program's side.
@@ -238,6 +323,7 @@ thread_start:
 // Eight words for each turn, as long as there are so many. No instruction that asks for the program's
 // own rights moves two. If one is refused, `refused_after_\n` knows how many of its turn have gone before it.
 copy_in_asm:
+    .cfi_startproc
     cbz x2, copied
     tst x1, #7
     b.ne copy_in_byte
@@ -324,9 +410,11 @@ refused_after_\n:
     sub x0, x2, #\n
     ret
 .endr
+    .cfi_endproc
 
 // What was at x0, or REFUSED. user_swap_asm puts w2 there if it was w1.
 user_load_asm:
+    .cfi_startproc
     ldtr w0, [x0]
     dmb ishld
     ret
@@ -343,6 +431,7 @@ user_swap_refused:
 refused:
     mov x0, #{REFUSED}
     ret
+    .cfi_endproc
 
 .section .rodata, "a"
 // The only kernel instructions that may fault, and where each goes on. The words of a turn come first: `cpu.rs` counts on it.

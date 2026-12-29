@@ -356,7 +356,7 @@ impl Kin {
         &'static self,
         at: &mut At<'_, Top>,
         thread: KinThread,
-    ) -> Result<Roles<Machine>, NoMemory> {
+    ) -> Result<Roles<Machine>, TakeError> {
         let process = KinProcess { does: thread.does };
         let process = Ref::new(at, &self.processes, process)?;
         let thread = Ref::new(at, &self.threads, thread)?;
@@ -754,6 +754,7 @@ impl ThreadRole<Machine> for KinThread {
     fn load(&self, cx: &mut Cx<'_, Machine>, _: &Launch<Machine>) -> Result<(), StartError> {
         match self.does {
             Kins::KeepsItsCpu => {
+                keeps_no_memory(cx);
                 KEPT.store(true, Release);
                 spin_until(|| !KEEPS.load(Relaxed))
             }
