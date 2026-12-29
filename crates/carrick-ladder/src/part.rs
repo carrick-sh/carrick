@@ -418,7 +418,7 @@ fn modules(file: &str, beside: &str, code: &str) -> Vec<(String, String)> {
     all
 }
 /// `a/b/../c` is `a/c`.
-fn without_dots(path: &str) -> String {
+pub(crate) fn without_dots(path: &str) -> String {
     let mut all = Vec::new();
     for part in path.split('/') {
         match part {

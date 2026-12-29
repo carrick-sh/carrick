@@ -1,7 +1,7 @@
 {
   "program": "stop_threads",
   "arch": "aarch64",
-  "program_sha256": "b6a9551fff2e03828cb9a107c2e538eb9c87a831a328002b45a27a75f8d26de1",
+  "program_sha256": "10a1b74e80aa72fd4e844cbd3dfe48cf252cab19ef4fdc6169dff916614b2609",
   "args": [
     "waits"
   ],
@@ -21,7 +21,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "0396e28ad776f2ffc8a04f334a609695154875dffde94d9fc895e4ed7ab28979",
+    "by_sha256": "01677d92b9f40c62f7416a7a7ab777ee2f62c0e03c928e7f691ec687b982d5cd",
     "noticed": [
       56,
       57,
