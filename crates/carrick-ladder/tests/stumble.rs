@@ -58,6 +58,7 @@ use carrick_bare::{HangLimit, build_kernel};
 #[cfg(carrick_planted)]
 use carrick_ladder::mistakes;
 use carrick_ladder::{
+    cpus,
     early::{Image, RUN_ALREADY, SLICES},
     facts::{self, Came, OTHERS, WITH_A_LIBRARY},
     gets_on::{GetsOn, Limits, Work},
@@ -262,7 +263,8 @@ fn machine(cpus: u32) -> Machine {
 }
 
 /// How often a thread has lost its CPU to another one, not of its own will, in the last run of a program. With one CPU and no slices nobody
-/// may, or that run may go another way than the one before it.
+/// may, or that run may go another way than the one before it. And how often its CPU has refused something by an old entry, which is up to
+/// the CPU: Intel's do so now and then. That should change no name, and whoever looks for the cause wants to know it all the same (#5482).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct LostItsCpu {
     /// Bare: a count.
@@ -271,6 +273,8 @@ struct LostItsCpu {
     ///
     /// Bare: a count.
     otherwise: u64,
+    /// Bare: a count.
+    old_entries: u64,
 }
 impl LostItsCpu {
     /// Bare: all that a machine has counted.
@@ -281,7 +285,11 @@ impl LostItsCpu {
             [Count::SliceEnd, Count::Preempted]
         }
         .map(|what| counts[what as usize]);
-        LostItsCpu { slices, otherwise }
+        LostItsCpu {
+            slices,
+            otherwise,
+            old_entries: counts[Count::StaleRefusal as usize],
+        }
     }
     fn on(machine: &Machine) -> LostItsCpu {
         LostItsCpu::of(&machine.counts())
@@ -293,15 +301,20 @@ impl LostItsCpu {
         LostItsCpu {
             slices: self.slices - before.slices,
             otherwise: self.otherwise - before.otherwise,
+            old_entries: self.old_entries - before.old_entries,
         }
     }
 }
 impl fmt::Display for LostItsCpu {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let LostItsCpu { slices, otherwise } = self;
+        let LostItsCpu {
+            slices,
+            otherwise,
+            old_entries,
+        } = self;
         write!(
             f,
-            "a thread lost its CPU {slices} times as its slice ended, and {otherwise} times otherwise"
+            "a thread lost its CPU {slices} times as its slice ended, and {otherwise} times otherwise. A CPU refused something by an old entry {old_entries} times"
         )
     }
 }
@@ -1457,6 +1470,8 @@ fn each_stumbles(what: Stumble, goes: Goes, all: impl FnOnce() -> Vec<Who> + Sen
     carrick_bare::alone(LIMIT * times() * as_long_as, move || {
         let seed = seed();
         println!("CARRICK_SEED={seed}");
+        // What a CPU does by itself differs from one model to the next (#5482).
+        println!("on {}", cpus::name().expect("its name"));
         let all = all();
         let each = all.iter();
         let all: Vec<_> = each
@@ -1665,20 +1680,21 @@ fn a_named_place_is_the_only_one() {
         assert_eq!(wrong, ["again at RtSigsuspend: it never comes there"])
     })
 }
-/// If a run misses its place, whoever looks for the cause reads these two numbers first.
+/// If a run misses its place, whoever looks for the cause reads these three numbers first.
 #[test]
 fn a_miss_says_how_a_cpu_was_lost() {
     let mut counts = [0; Count::ALL];
-    let mut lost = |slices, otherwise| {
+    let mut lost = |slices, otherwise, old_entries| {
         counts[Count::SliceEnd as usize] = slices;
         counts[Count::Preempted as usize] = otherwise;
+        counts[Count::StaleRefusal as usize] = old_entries;
         LostItsCpu::of(&counts)
     };
-    let before = lost(1, 2);
-    let says = lost(4, 7).since(before).to_string();
+    let before = lost(1, 2, 3);
+    let says = lost(4, 7, 11).since(before).to_string();
     assert_eq!(
         says,
-        "a thread lost its CPU 3 times as its slice ended, and 5 times otherwise"
+        "a thread lost its CPU 3 times as its slice ended, and 5 times otherwise. A CPU refused something by an old entry 8 times"
     )
 }
 /// Four threads of `execve_crowd` compute without a call. So with one CPU the others only get on because slices end, and a run of it always

@@ -467,6 +467,96 @@ fn a_fault_by_an_old_entry_is_counted() {
         stop(host)
     })
 }
+/// Two programs, and the second thread does the same in both. In the first one its CPU refuses a write by an old entry, as an Intel CPU does now
+/// and then by itself (#5482). In the other one that CPU has flushed before. All places of the thread have the same names in both, and none
+/// has the name of another one. So whoever wants to stumble at one of them finds it, whatever the CPU does.
+#[cfg(carrick_planted)]
+#[test]
+fn an_old_entry_moves_no_name() {
+    // Behind what `getrusage` writes, as above.
+    const ITS_NUMBER: u32 = GIVES + 0x100;
+    const BESIDE_IT: u32 = FAR as u32 + PAGE as u32;
+    const NEW: u32 = BESIDE_IT + PAGE as u32;
+    // The child is made before it.
+    const ITS_TURN: u32 = 3;
+    let mut all = Family::new();
+    let child = all.here();
+    all.ends();
+    let second = all.here();
+    all.0.push(Step::Load(FAR));
+    all.comes_to(SECOND);
+    all.0.push(Step::Store(FAR, 3));
+    // It comes to no place in this call. So whatever the refusal came to would stand alone under this one's name.
+    all.is_told(GETTID, 3);
+    all.maps([NEW, PAGE as u32], 3, 0, true);
+    all.0.push(Step::Store(NEW.into(), 1));
+    all.ends();
+    let [refuses, has_flushed] = [false, true].map(|flushes| {
+        let begins = all.here();
+        all.maps([FAR as u32, 2 * PAGE as u32], 3, 0, true);
+        all.0.push(Step::Store(FAR, 1));
+        all.0.push(Step::Store(BESIDE_IT.into(), 1));
+        all.forks(child, 2);
+        all.waits(2, 2);
+        all.adds(second, 3, ITS_NUMBER);
+        all.comes_to(FIRST);
+        if flushes {
+            all.allows([FAR as u32, PAGE as u32], 1, true);
+            all.allows([FAR as u32, PAGE as u32], 3, true)
+        }
+        all.0.push(Step::Store(FAR, 2));
+        all.joins(3, ITS_NUMBER);
+        begins
+    });
+    alone("threads::an_old_entry_moves_no_name", || {
+        let (mut host, mut slow, mut job) = (linux_then(2), Slow::new(PAGE), 0);
+        // The kernel finds the loader's room for a test as it begins.
+        slow.serve(&mut host, |_, _| ());
+        let test = carrick_wire::stumbling().expect("the loader made room");
+        let mut run = |what, begins: Begin| {
+            let refused = |host: &Host| host.counts()[Count::StaleRefusal as usize];
+            let before = refused(&host);
+            test.begin(what, Spots::Nowhere { seed: 0 });
+            job += 1;
+            for at in [FIRST, SECOND] {
+                host.hold(at)
+            }
+            launch_linux(&mut host, job, [0; 3], &program(&all.0, begins.0));
+            slow.serve(&mut host, |_, _| ());
+            for at in [FIRST, SECOND] {
+                host.let_go(at);
+                slow.serve(&mut host, |_, _| ());
+            }
+            assert_eq!(slow.news.last(), Some(&(job, EXITED)), "how it ended");
+            let places = test.list().expect("they are few");
+            let its: Vec<_> = places.filter(|place| place.who == ITS_TURN).collect();
+            let kinds = test.kinds().expect("they are few");
+            let kinds: Vec<_> = kinds.filter(|its| its.kind.who == ITS_TURN).collect();
+            let has_fault = kinds.iter().any(|its| its.kind.doing == Doing::Fault);
+            assert!(has_fault, "a fault that brings a page has lost its name");
+            for Turns { first, any, .. } in kinds {
+                let are_there = its.contains(&first) && its.contains(&any);
+                assert!(are_there, "a kind names a place that nobody has")
+            }
+            (refused(&host) - before, its)
+        };
+        for (what, words) in [
+            (Stumble::NoMemory, "without memory"),
+            (Stumble::WaitOnce, "with waits"),
+        ] {
+            let (refused, first) = run(what, refuses);
+            assert_eq!(refused, 1, "its CPU goes by the old entry");
+            let (refused, then) = run(what, has_flushed);
+            assert_eq!(refused, 0, "its CPU has flushed");
+            assert_eq!(first, then, "the names of its places {words}");
+            let names: BTreeSet<_> = first.iter().collect();
+            assert_eq!(names.len(), first.len(), "two places have one name");
+            println!("{} places {words}", first.len());
+            assert!(!first.is_empty(), "it has no place at all")
+        }
+        stop(host)
+    })
+}
 /// The first thread works for two seconds and sleeps, and the second one for one. Then that one looks at both clocks, by their numbers.
 #[test]
 fn whose_time_a_threads_clock_shows() {
