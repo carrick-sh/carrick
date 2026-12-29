@@ -348,6 +348,14 @@ struct OfOne<P>   { /* as it is, and: */ waits_for: SignalSet, for_thread: Waiti
 
 **This is the piece's page.** What Linux does is on record unless it says otherwise: `rt_sigqueueinfo`, `rt_sigqueueinfo queue`, `rt_sigtimedwait`, `rt_sigtimedwait sleeps`, `rt_sigtimedwait open`, `fork_signals queued`. So are `waits_for_signals` and `told_with_signals`, which came with this page (layer a). *(asked, no record)* means that a small program has asked Linux on x86-64, 6.12 or 7.0. Those need a limit that isn't 0, and then all that the same user does elsewhere counts too, or a meeting that no program can force.
 
+**Built smaller than this page says** (b2, 2026-12-29). Where the two differ, this counts:
+
+- There is no `Waiting`, `Room`, `Counted` or `Gone`. The two places have a `Rows` beside their `Senders`, and `Budget` has the rooms that a hold may need, so `Message`, `Phase` and `Walk` can still be copied. What goes joins one `Loose` in the process's own signals, and `gives_back` empties that once no lock is held.
+- **Each process counts for itself,** and not for its container. So there is no new lock.
+- Before a hold that may tell 64 processes, the call takes 64 rooms. It doesn't count first and begin again. If memory runs out, it's as if too many waited.
+- A child's end takes no room along: a real-time signal from there waits as a standard one does, so two of one number are one.
+- To make it faster, begin with the rooms that a hold hasn't used: today they go back, and the next hold takes new ones.
+
 **There is no new wait and no new waker.** A thread in `rt_sigtimedwait` sleeps on nothing, as one in `rt_sigsuspend` does, and is woken by the same alert. What is new is one set in its own state: which signals it waits for.
 
 ```rust

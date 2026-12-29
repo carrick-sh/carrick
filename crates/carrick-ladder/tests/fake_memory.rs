@@ -934,6 +934,8 @@ fn rows_are_what_a_plain_list_would_be() {
         Comes(u8),
         First(u8),
         Row(u8),
+        /// All rows but this one.
+        Others(u8),
     }
     type Value = (u32, Rc<()>);
     fn round(cx: &mut Cx, steps: &[Does]) {
@@ -955,6 +957,12 @@ fn rows_are_what_a_plain_list_would_be() {
                 Does::Row(key) => {
                     rows.loses(&key, &mut gone);
                     plain_gone.extend(plain.remove(&key).unwrap_or_default())
+                }
+                Does::Others(but) => {
+                    rows.loses_all_of(|&key| key != but, &mut gone);
+                    for key in KEYS.iter().filter(|&&key| key != but) {
+                        plain_gone.extend(plain.remove(key).unwrap_or_default())
+                    }
                 }
             }
             for &key in KEYS {
@@ -989,6 +997,9 @@ fn rows_are_what_a_plain_list_would_be() {
                 steps.pop();
             }
         }
+        steps.push(Does::Others(2));
+        tries(cx, steps);
+        steps.pop();
     }
     alone("rows_are_what_a_plain_list_would_be", || {
         once(SMALL, |cx| {

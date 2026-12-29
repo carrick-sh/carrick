@@ -152,8 +152,20 @@ impl<K: Ord, T, S: Sys> Rows<K, T, S> {
             Self::first_row_goes(place, gone)
         }
     }
+    /// The rows of all these keys go. That is a step for each key that there is, however long the rows are.
+    pub fn loses_all_of(&mut self, these: impl Fn(&K) -> bool, gone: &mut Loose<K, T, S>) {
+        let mut place = &mut self.top;
+        while let Some(row) = place.as_ref() {
+            S::step();
+            if these(&row.head().key) {
+                Self::first_row_goes(place, gone)
+            } else {
+                place = &mut must(place.as_mut(), "it was just there").head_mut().below
+            }
+        }
+    }
     /// Everything goes. That is a step for each key.
-    fn loses_all(&mut self, gone: &mut Loose<K, T, S>) {
+    pub fn loses_all(&mut self, gone: &mut Loose<K, T, S>) {
         while self.top.is_some() {
             S::step();
             Self::first_row_goes(&mut self.top, gone)

@@ -2924,7 +2924,7 @@ fn a_walk_finds_a_thread_with_a_new_name() {
             };
             let stop = send(at, signal::Message::of_process_1(STOP, signal::To::Thread(nth)));
             let stopped = signal::Rest::of(None, stop).expect("100 threads take more than a hold");
-            assert!(stopped.finishes(at, &child.signals, signal::others_go_first::<Fake>).is_ok());
+            assert!(stopped.finishes(at, &child.signals, &mut signal::Budget::of_one_hold(), signal::others_go_first::<Fake>).is_ok());
             assert_eq!(child.signals.waiting(at, nth), STOP.into());
             let walk = send(at, signal::Message::of_process_1(CONT, signal::To::Process));
             let rest = signal::Rest::of(None, walk).expect("100 threads take more than a hold");
@@ -2935,7 +2935,7 @@ fn a_walk_finds_a_thread_with_a_new_name() {
             }
             let its = Called::new(pid(tid.get()), nth);
             assert_eq!(child.gives_its_name_unproven(at, &its), Ok(()));
-            assert!(rest.finishes(at, &child.signals, signal::others_go_first::<Fake>).is_ok());
+            assert!(rest.finishes(at, &child.signals, &mut signal::Budget::of_one_hold(), signal::others_go_first::<Fake>).is_ok());
             assert_eq!(first.find(at, tid), None, "its old number is nobody's");
             let waits = child.signals.first_waits_for(at);
             goes(&child, &mut at.lend(), end_of(child.pid));
