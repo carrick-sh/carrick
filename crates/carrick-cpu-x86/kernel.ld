@@ -21,7 +21,7 @@ SECTIONS {
   ASSERT(kernel_root == DIRECT + RAM + CODE, "the note says that the first table is here")
   .data : AT(ADDR(.data) - DIRECT) { *(.data .data.*) *(.got .got.*) } :data
   .bss : AT(ADDR(.bss) - DIRECT) { *(.bss .bss.*) *(COMMON) } :data
-  /* The rest is for tools on the host: how to follow a stack, and where the threads are. It's in no segment, so no machine loads it. */
+  /* The rest is for tools on the host: how to follow a stack, if the file has names, and where the threads are. It's in no segment, so no machine loads it. */
   .eh_frame : { KEEP(*(.eh_frame .eh_frame.*)) } :NONE
   .carrick.threads : { KEEP(*(.carrick.threads)) } :NONE
   /DISCARD/ : { *(.comment*) *(.note.gnu*) }

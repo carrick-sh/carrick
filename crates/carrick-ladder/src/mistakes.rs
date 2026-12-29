@@ -660,12 +660,15 @@ carrick_wire::mistakes! {
     NobodySaysWhatIsMissing => ["carrick-ladder a_rust_that_lacks_the_target_says_so"
         says "nobody says what to do"];
     /// The linker's script is looked for beside the package that asks. Only our own `crates` have it there. `build/kernel-file.rs` has
-    /// this mistake and the next one.
+    /// this mistake and the next two.
     AKernelFileLiesBesideItsLeaf => ["carrick-ladder a_kernel_file_from_elsewhere"
         says "no kernel file from elsewhere"];
     /// Somebody's kernel file lacks its CPU's crate, and all they get is what the compiler or the linker says about that.
     NobodySaysThatACpuIsMissing => ["carrick-ladder a_kernel_file_without_its_cpu"
         says "nobody says what is missing"];
+    /// The kernel file that ships has the tables for tools on the host in it, which no machine loads. This one is in that script too.
+    TheTablesShipToo => ["carrick-ladder only_a_file_with_names_has_the_tables"
+        says "the file that ships has the tables"];
     /// A test waits for something that a machine tells nobody. The machine has stopped, and the test sees that only once its time is over.
     NobodyLooksWhetherItRuns => ["carrick-ladder whoever_waits_hears_that_the_machine_has_stopped"
         says "it heard that the machine has stopped only after"];

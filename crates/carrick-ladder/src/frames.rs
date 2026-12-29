@@ -34,13 +34,13 @@ pub const CPUS: [Cpu; 2] = [
         name: "x86-64",
         machine: Machine::X86_64,
         target: "x86_64-unknown-none",
-        flags: "",
+        flags: "-C force-unwind-tables=yes ",
     },
     Cpu {
         name: "arm64",
         machine: Machine::AARCH64,
         target: "aarch64-unknown-none-softfloat",
-        flags: "-C target-feature=+lse ",
+        flags: "-C target-feature=+lse -C force-unwind-tables=yes ",
     },
 ];
 

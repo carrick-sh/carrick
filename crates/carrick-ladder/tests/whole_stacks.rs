@@ -186,3 +186,16 @@ fn a_file_with_names_is_the_same_kernel() {
     });
     assert_eq!(ships, named, "a machine loads other bytes");
 }
+/// How to follow a stack is only for tools on the host. So the file that ships doesn't carry it, though its code is compiled with it.
+#[test]
+fn only_a_file_with_names_has_the_tables() {
+    let kernel = "carrick-kernel-linux";
+    let has_tables = |file: &[u8]| {
+        let elf = Elf::parse(file, OURS).expect("a kernel");
+        elf.section(".eh_frame").is_some_and(|all| !all.is_empty())
+    };
+    let named = build_kernel_with_names("release", kernel, kernel);
+    assert!(has_tables(&named), "nobody could follow a stack");
+    let ships = build_kernel_as("release", kernel, kernel);
+    assert!(!has_tables(&ships), "the file that ships has the tables");
+}

@@ -160,7 +160,8 @@ pub fn build_kernel_as(profile: &str, package: &str, program: &str) -> Vec<u8> {
     builds(profile, package, program, None)
 }
 /// The same kernel with everything in its file that a tool on the host wants to know of it: how to follow each function's stack, and names and
-/// lines. A machine loads the same bytes from both files. That's not so if the flags stand in a profile, or with all of the types: the
+/// lines. A machine loads the same bytes from both files, because the ordinary one is compiled with the tables for stacks
+/// too, and only its link leaves them out: see `.cargo/config.toml`. That's not so if the flags stand in a profile, or with all of the types: the
 /// compiler makes other code then. With nothing but line tables, nobody could say in which file a function stands.
 pub fn build_kernel_with_names(profile: &str, package: &str, program: &str) -> Vec<u8> {
     builds(profile, package, program, Some("names"))
@@ -187,6 +188,8 @@ fn builds(profile: &str, package: &str, program: &str, apart: Option<&str>) -> V
     let _turn = turn.expect("a turn");
     let mut cargo = Command::new(env!("CARGO"));
     if apart.is_some() {
+        // Its link keeps the tables: `build/kernel-file.rs`.
+        cargo.env("CARRICK_KERNEL_WITH_NAMES", "1");
         // What stands in the environment replaces everything else. What is given here comes behind the lines of `.cargo/config.toml`.
         if let Ok(flags) = std::env::var("RUSTFLAGS") {
             cargo.env("RUSTFLAGS", format!("{flags} {}", NAMES.join(" ")));
