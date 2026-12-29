@@ -540,20 +540,21 @@ mod on_carrick {
     use carrick_wire::{Count, How};
     use std::time::Duration;
 
-    /// Far longer than it takes.
+    /// Far longer than it takes, without the build of the kernel.
     const LIMIT: HangLimit = HangLimit::secs(30);
 
     /// The stream takes a piece whole or not at all, so nobody has to look at it before.
     #[test]
     fn a_write_copies_each_piece_once() {
-        alone(LIMIT, || {
+        // Before the limit begins: if anything in the kernel is new, this alone may take longer.
+        let kernel = build_kernel("carrick-ladder", "kernel-test");
+        alone(LIMIT, move || {
             let host = TargetArch::host().expect("one of our two CPUs");
             let file = committed_bytes(&ASKS, host).expect("its file");
             let write = if cfg!(target_arch = "x86_64") { 1 } else { 64 };
             // Its own buffer, which ends with the program.
             let last = parsed(&file).parts().last().expect("it has a buffer");
             let from = last.pages.end() - 4 * PAGE as u64;
-            let kernel = build_kernel("carrick-ladder", "kernel-test");
             let life = |len: usize| {
                 let machine = Machine::builder(System::from_kernel_file(kernel.clone()));
                 let machine = machine.cpus(1).memory(64 << 20);
