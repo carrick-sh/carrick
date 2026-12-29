@@ -3497,6 +3497,52 @@ fn many_sleepers_hear_in_a_short_hold() {
         })
     })
 }
+/// Many threads sleep, and each means only children of its own, of which it has none. One child has ended already, and nobody asks for it. Then
+/// another one ends. None of the sleepers looks through all that have ended to hear that it means nothing to them.
+#[test]
+fn strangers_hear_in_a_short_hold() {
+    const MANY: usize = if cfg!(miri) { 60 } else { 600 };
+    alone("family::tests::strangers_hear_in_a_short_hold", || {
+        first_process(|at, first| {
+            let group = Group::made_by(Pid::FIRST);
+            for number in [2, 3] {
+                let place = super::Place::new(at).expect("memory");
+                (first.children).with(at, |all, _| {
+                    all.gets(place, pid(number), CHLD, group, Nth::FIRST)
+                })
+            }
+            // `__WNOTHREAD`.
+            let Wants { how, .. } = wants(Whom::Everybody, 1 << 29);
+            let (whom, by) = (Means::All, Nth::FIRST.after().expect("a second"));
+            let sleepers: Vec<_> = (0..MANY)
+                .map(|_| falls_asleep(at, first, Wants { whom, how, by }))
+                .collect();
+            for number in [2, 3] {
+                let one = pid(number);
+                let mut before = 0;
+                let ends = |all: &mut Children<Fake>| {
+                    let _ = all.ends(one, &over(one), Remains::Status);
+                    before = Fake::steps()
+                };
+                let asked = |all: &mut Children<Fake>| {
+                    all.all_is_told();
+                    Fake::steps()
+                };
+                let steps = first.children.pulse(at, ends, asked) - before;
+                assert!(
+                    steps < MANY as u64,
+                    "steps in one hold: {steps}, child {number} ends, with {MANY} sleepers"
+                );
+            }
+            own_errands(&mut at.lend());
+            for sleeper in &sleepers {
+                let got = sleeper.got.lock().expect("one CPU").take();
+                assert_eq!(got, None, "it hears of a child that isn't its own");
+                first.children.withdraw(at, &sleeper.node);
+            }
+        })
+    })
+}
 /// A thread with many children leaves, and nobody sleeps. That takes as few steps as if it had one. They are the oldest one's at once, and no
 /// hold in which they are sorted is long.
 #[test]
