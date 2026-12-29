@@ -30,5 +30,23 @@ pub const PROGRAM: Program = Program::manual(
                 ..Case::plain("proc_syscall")
             })
         },
+        Facts {
+            after: After::ends(
+                &[exits(0), exits(1)],
+                "it prints what /proc/<pid>/syscall answered from another uid, and goes on",
+            ),
+            may_never_end: Some("it polls /proc/<pid>/stat until a same-uid child sleeps in read"),
+            may_miss: &[SCHED_YIELD],
+            due: Due::Later {
+                slice: Slice(5),
+                until: Until::ItsCalls,
+                why: "switches to a non-root uid via setuid(2) to check ptrace access on /proc/<pid>/syscall; multi-user credentials come after slice 5",
+            },
+            ..Facts::of(Case {
+                name: "proc_syscall-other-user",
+                args: &["other-user"],
+                ..Case::plain("proc_syscall")
+            })
+        },
     ],
 );

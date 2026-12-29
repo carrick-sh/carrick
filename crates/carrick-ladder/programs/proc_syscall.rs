@@ -21,6 +21,8 @@ use shared_files::*;
 use shared_signals::*;
 
 const EXIT_THREAD: u64 = number(60, 93);
+const SETUID: u64 = number(105, 146);
+const PR_SET_DUMPABLE: u64 = 4;
 const SEEK_SET: u64 = 0;
 const WUNTRACED: u64 = 2;
 const PROT_READ_WRITE: u64 = 3;
@@ -553,10 +555,99 @@ fn check_stopped() {
     must(call(WAIT4, [runner, &raw mut status3 as u64, 0, 0]));
 }
 
+fn check_other_user() {
+    let parent = must(call(GETPID, []));
+    let p_done = make_pipe();
+    let child = fork();
+    if child == 0 {
+        must(call(CLOSE, [p_done[0]]));
+        must(call(SETUID, [65534]));
+
+        let parent_sys = path_pid_syscall(parent);
+        let parent_tsys = path_pid_task_tid_syscall(parent, parent);
+
+        title(b"other user on root parent");
+        let st_p = Stat::of(AT_FDCWD, parent_sys.as_cstr(), 0).unwrap();
+        say(
+            b"  parent mode == 0100400 ",
+            (st_p.mode == 0o100_400).into(),
+        );
+        say(b"  parent uid == 0 ", (st_p.user == 0).into());
+        say(b"  open parent pid ", open(parent_sys.as_cstr()));
+        say(b"  open parent task/tid ", open(parent_tsys.as_cstr()));
+
+        title(b"other user on self (non-dumpable after setuid)");
+        let st_nd = Stat::of(AT_FDCWD, c"/proc/self/syscall", 0).unwrap();
+        say(b"  uid == 0 ", (st_nd.user == 0).into());
+        say(b"  open self ", open(c"/proc/self/syscall"));
+
+        must(call(PRCTL, [PR_SET_DUMPABLE, 1, 0, 0, 0]));
+        title(b"other user on self (dumpable)");
+        let st_s = Stat::of(AT_FDCWD, c"/proc/self/syscall", 0).unwrap();
+        say(b"  self mode == 0100400 ", (st_s.mode == 0o100_400).into());
+        say(b"  self uid == 65534 ", (st_s.user == 65534).into());
+        let fd_s = open(c"/proc/self/syscall");
+        say(b"  open self ", if fd_s >= 0 { 0 } else { fd_s });
+        if fd_s >= 0 {
+            read_fd_and_say(b"  self ", fd_s as u64);
+            must(call(CLOSE, [fd_s as u64]));
+        }
+        say(b"  still open parent pid ", open(parent_sys.as_cstr()));
+
+        title(b"other user on same-uid child");
+        let p_block = make_pipe();
+        let p_ready = make_pipe();
+        let gc = fork();
+        if gc == 0 {
+            must(call(CLOSE, [p_block[1]]));
+            must(call(CLOSE, [p_ready[0]]));
+            let one = [1u8; 1];
+            must(call(WRITE, [p_ready[1], one.as_ptr() as u64, 1]));
+            must(call(CLOSE, [p_ready[1]]));
+            let mut b = [0u8; 8];
+            let _ = call(READ, [p_block[0], b.as_mut_ptr() as u64, 8]);
+            must(call(CLOSE, [p_block[0]]));
+            exit(0);
+        }
+        must(call(CLOSE, [p_block[0]]));
+        must(call(CLOSE, [p_ready[1]]));
+        let mut ack = [0u8; 1];
+        must(call(READ, [p_ready[0], ack.as_mut_ptr() as u64, 1]));
+        must(call(CLOSE, [p_ready[0]]));
+
+        let gc_stat = path_pid_stat(gc);
+        let gc_sys = path_pid_syscall(gc);
+        wait_state(gc_stat.as_cstr(), b'S');
+        let fd_gc = open(gc_sys.as_cstr());
+        say(
+            b"  open same-uid child ",
+            if fd_gc >= 0 { 0 } else { fd_gc },
+        );
+        if fd_gc >= 0 {
+            read_fd_and_say(b"  same-uid child ", fd_gc as u64);
+            must(call(CLOSE, [fd_gc as u64]));
+        }
+        let wake = [1u8; 1];
+        must(call(WRITE, [p_block[1], wake.as_ptr() as u64, 1]));
+        must(call(CLOSE, [p_block[1]]));
+        ended(gc, 0);
+
+        must(call(WRITE, [p_done[1], wake.as_ptr() as u64, 1]));
+        must(call(CLOSE, [p_done[1]]));
+        exit(0);
+    }
+    must(call(CLOSE, [p_done[1]]));
+    let mut b = [0u8; 1];
+    let _ = call(READ, [p_done[0], b.as_mut_ptr() as u64, 1]);
+    must(call(CLOSE, [p_done[0]]));
+    ended(child, 0);
+}
+
 fn main(start: Start) {
     match start.part {
         b"" => check_basic(),
         b"stopped" => check_stopped(),
+        b"other-user" => check_other_user(),
         _ => no_such_part(),
     }
 }
