@@ -69,7 +69,7 @@ carrick-kvm | -hvf | -soft-*  <==========>   carrick-cpu-x86 | -arm64
 
 Other imports: the x86 CPUID table (`carrick-cpu-model`), image pull and store, and the old model checker's explorer. Nothing comes from the old HVF crate: #4400 sets up Apple's interrupt controller in a dozen lines.
 
-**Dependency rules, checked from `cargo metadata`.** The test `layers` holds this table, and names the crates from outside that each row may use. Tests may use anything, so dev-dependencies aren't checked. **But for one thing:** no file of the core names a crate of Linux's, in its tests too, so each personality can be built, tested and left out on its own. The test `the_core_names_no_linux` holds that. The runner uses Linux, so only a list of mistakes may name it. What is left is on a list in `src/apart.rs` of `carrick-ladder` (#5337). It shows that the core names no Linux, and not that every mistake of the core is noticed without a Linux program. Only leaves name an instruction set, a hypervisor or a host OS. Only `*-linux*` crates name Linux. `files`, `net` and `guest-linux` forbid `unsafe`, and lints forbid them the standard `alloc` containers. Only the CPU leaves and the boot binary have writable statics.
+**Dependency rules, checked from `cargo metadata`.** The test `layers` holds this table, and names the crates from outside that each row may use. Tests may use anything, so dev-dependencies aren't checked. The feature `model` of `carrick-kernel` is for tests too: it gives a personality's own models the machine that the core's run on. No kernel file is built with it, and the test `no_kernel_file_has_the_model` asks cargo. The feature only adds the models, and nothing else in the core hangs on it, because cargo switches it on for all that it builds together. What is different for a model, its machine says, such as `Sys::TOLD_AT_ONCE`. The test `a_feature_changes_no_kernel` holds that. **But for one thing:** no file of the core names a crate of Linux's, in its tests too, so each personality can be built, tested and left out on its own. The test `the_core_names_no_linux` holds that. The runner uses Linux, so only a list of mistakes may name it. What is left is on a list in `src/apart.rs` of `carrick-ladder` (#5337). It shows that the core names no Linux, and not that every mistake of the core is noticed without a Linux program. Only leaves name an instruction set, a hypervisor or a host OS. Only `*-linux*` crates name Linux. `files`, `net` and `guest-linux` forbid `unsafe`, and lints forbid them the standard `alloc` containers. Only the CPU leaves and the boot binary have writable statics.
 
 **Words.** *Space*: an address space. *Flush*: a TLB flush; for requests we *ring*. *Image*: a container image; the file we boot is the *kernel file*. *Scratch*: a container's writable layer, in RAM. *Stream*: the guest end of a host byte stream.
 
@@ -356,7 +356,7 @@ impl<T: State, L: Spin> Gate<T, L> {  // `Spin`: a spinlock's own level, after `
     pub fn enrol<O: Observer<T>, H: Level>(&self, at: &mut At<H>, owner: &O::Ref, node: fn(&O) -> &Node<T>, want: T::Want);
     pub fn withdraw<H: Level>(&self, at: &mut At<H>, node: &Node<T>) -> Option<T::Got>;
     pub fn check<H: Level>(&self, at: &mut At<H>, node: &Node<T>, out: &mut dyn fmt::Write) -> Waits;  // for the idle check
-}  // also wait_unless (futex), pulse (FUTEX_WAKE), pulse_and_requeue (FUTEX_CMP_REQUEUE), and wait_any
+}  // also wait_unless (futex), pulse (FUTEX_WAKE), pulse_and_requeue (FUTEX_CMP_REQUEUE), wait_any, and wait_or_any (this gate and a set, SLICE5.md 5.W)
 pub trait Observer<T: State>: Send + Sync { type Ref: Keep<Self>; fn granted(this: &Self::Ref, at: &mut At<Drain>, got: T::Got); }  // `Ref` is ours, which sync can't name
 pub enum Ended { Killed(Killed), Attention(Attention), TimedOut }
 pub enum Waits { No, Rightly, Overlooked }  // from Gate::check, and from Word::check, which is unsafe: every CPU must be idle
@@ -374,6 +374,8 @@ What could wake a thread, or put it to sleep, behind a gate's back is an `unsafe
 | Then runs | on its own stack | in `granted`, holding no lock. It may take any spinlock, in order. It can't sleep, wait or allocate |
 | Ends early by | timeout, alert or kill | `withdraw`, under the gate's lock. It gets the result if `granted` hasn't |
 | The idle check asks | not ready, no alert waiting | not ready, and no drain list holds one |
+
+**What a grant says may be over.** `granted` holds no lock. If the gate's `take` only looked, whoever goes by the answer takes its own lock first, and looks again. If `take` handed something over, such as a slot of a channel, that belongs to the object and needs no second look.
 
 **`withdraw` can meet a node that is already on another CPU's drain list,** which it can't touch. It takes the result and leaves the entry linked. The entry keeps its own count on the owner until it runs and finds nothing. A new grant before then must not link it twice.
 
@@ -800,7 +802,7 @@ The sizes help us share out the work. No slice stops or closes because of one.
 | **2** | `read` `close` `brk` `mmap` `munmap` `mprotect` `arch_prctl` `set_tid_address` `set_robust_list` `prlimit64` `getrandom` `uname` `fstat` `writev` `clone` `wait4` `waitid` `exit` `getpid` `getppid` `gettid` `pipe2` `dup` `dup2` `dup3` `fcntl` `rt_sigaction` `rt_sigprocmask` `kill` `sched_yield` `umask` `poll` `ppoll` `sigaltstack` `execve` |
 | **3** | `vfork` `open` `openat` `newfstatat` `statx` `access` `faccessat2` `readlink` `readlinkat` `getcwd` `chdir` `fchdir` `lseek` `pread64` `getdents64` `ioctl` `prctl` `getuid` `geteuid` `getgid` `getegid` `close_range` `sysinfo` `clock_gettime` `fadvise64` `madvise` `mremap` |
 | **4** | `futex` `rseq` `clone3` `nanosleep` `clock_nanosleep` `sched_getaffinity` `getrusage` `restart_syscall` |
-| **5** | `tgkill` `rt_sigreturn` `setpgid` `getpgrp` `setsid` `alarm` `setitimer` `pselect6` `epoll_create1` `epoll_ctl` `epoll_pwait` `epoll_pwait2` `eventfd2` `signalfd4` `timerfd_create` `timerfd_settime` `pidfd_open` `pidfd_send_signal` |
+| **5** | `tgkill` `rt_sigreturn` `setpgid` `getpgrp` `setsid` `alarm` `setitimer` `pselect6` `epoll_create1` `epoll_ctl` `epoll_pwait` `epoll_pwait2` `eventfd2` `signalfd4` `timerfd_create` `timerfd_settime` `pidfd_open` `pidfd_send_signal`, and for the programs of its list `rt_sigsuspend` `pause` `rt_sigtimedwait` `rt_sigqueueinfo` `rt_tgsigqueueinfo` `getitimer` `timerfd_gettime` `select` `times` |
 | **6** | `pwrite64` `pwritev` `mkdir` `mkdirat` `rmdir` `unlink` `unlinkat` `rename` `renameat` `renameat2` `link` `symlink` `symlinkat` `mknodat` `chmod` `fchmod` `fchmodat` `chown` `fchown` `lchown` `fchownat` `utimensat` `ftruncate` `fallocate` `fsync` `fdatasync` `sync_file_range` `statfs` `fstatfs` `flock` `copy_file_range` `sendfile` `msync` `listxattr` `llistxattr` `flistxattr` `fsetxattr` |
 | **7** | `getresuid` `getresgid` `setuid` `setgid` `setreuid` `setregid` `setresuid` `setresgid` `getgroups` `setgroups` `capget` `capset` `getpriority` `setpriority` `socket` `connect` `bind` `listen` `accept4` `getsockname` `getpeername` `getsockopt` `setsockopt` `sendto` `recvfrom` `sendmsg` `recvmsg` |
 | **later** | `shmget` `shmat` `shmdt` `shmctl` `io_uring_setup` `io_uring_enter` `inotify_init1` `inotify_add_watch` `pkey_alloc` `name_to_handle_at` `seccomp` |
@@ -930,13 +932,13 @@ The counts beyond slice 2 are my predictions. The builder who first measures one
 - *Parallel:* scheduler and lock; Linux threads; futexes and time.
 - *Stop if* splitting the lock changes any caller outside `carrick-sync`.
 
-**Slice 5. Signals.** This is the next one.
-- *Built:* the rest of handlers and restart, job control, interval timers, `poll`, `epoll`, the out-of-memory victim.
+**Slice 5. Signals.** In work. `SLICE5.md` is its plan, and section 3.1 there says what `main` has of each piece.
+- *Built:* the rest of handlers and restart, handlers for a program's own mistakes, job control, interval timers, `poll`, `epoll`, the out-of-memory victim.
 - *Processes as descriptors come in one piece:* `pidfd_open`, `waitid` with one, `pidfd_send_signal` and `CLONE_PIDFD` in `clone` and `clone3`. Go tries `pidfd_open` first, and then the others *(Go 1.24's source, in the review of 4.10 on #5146)*. If only some of them were there, it would find a gap. `clone pidfd` and `clone3 pidfd` ask for them.
 - *Left over from slice 4* (#5247): `CLONE_PARENT`, `CLONE_FS`, `CLONE_FILES` and `CLONE_SIGHAND` for a process. `clone parent` and `clone shares` ask for them.
 - *Faked:* `/proc` has only what row 22 reads. No terminal, no sockets.
 - *Must pass:* rows 14 to 17, 21, 22; `killpgz`; S3, S9, S10; N1, N2, N9; a fork storm under a 1 ms profiling timer. Then row 24 without sockets, 30 minutes, twice as many threads as CPUs.
-- *Parallel:* signal state; frames for each CPU; job control; `poll` and `epoll`.
+- *Parallel:* what several pieces share came first, in one change (5.F). Then side by side: a program's own mistakes, then signals and threads, then job control (5.2, 5.3, 5.5); `poll` and then `epoll` (5.6, 5.7); the wall clock's gate and then timers (5.W, 5.8); the files under `/proc` (5.10); who ends when memory runs out (5.11). The stress comes last (5.12).
 - *Stop if* any stress failure has no explanation.
 
 **Slices 6 to 8. Files, terminals and packages, network.** Scratch has a byte limit per container, answers ENOSPC, and tells `statfs` the truth. Slice 8 needs about 2 GiB of guest RAM. The guest sees a made-up DNS server address, and the host side sends those queries to its real one. *Must pass:* 6: rows 9, 25, 27, trace 5. 7: rows 26 and 28, N10. 8: rows 23 and 29, S8, N11, N12. *Parallel:* the lanes of section 8. *Stop if* a family needs a second owner, a shim or a retry, or a mechanism this design doesn't have.

@@ -761,6 +761,31 @@ fn silences(call: Call, args: [u64; 3]) -> bool {
         }
         // A record in its image would be written over each time that the program gets a CPU.
         Call::Rseq => IMAGE.contains(&args[0]) || STACK.contains(&args[0]),
+        // Nobody has written these yet, but they have their places (SLICE5.md, 5.F). Whoever writes one says here what it does.
+        Call::RtSigtimedwait
+        | Call::RtSigqueueinfo
+        | Call::RtTgsigqueueinfo
+        | Call::Select
+        | Call::Pselect6
+        | Call::Eventfd
+        | Call::Eventfd2
+        | Call::EpollCreate
+        | Call::EpollCreate1
+        | Call::EpollCtl
+        | Call::EpollWait
+        | Call::EpollPwait
+        | Call::EpollPwait2
+        | Call::Signalfd
+        | Call::Signalfd4
+        | Call::PidfdOpen
+        | Call::PidfdSendSignal
+        | Call::Alarm
+        | Call::Setitimer
+        | Call::Getitimer
+        | Call::TimerfdCreate
+        | Call::TimerfdSettime
+        | Call::TimerfdGettime
+        | Call::Times => false,
         // Nobody has written these.
         Call::Unknown(_) => false,
     }

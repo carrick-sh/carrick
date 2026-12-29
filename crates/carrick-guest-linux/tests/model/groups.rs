@@ -8,13 +8,13 @@ use super::{
     },
     linux_family::{Got, NotNow},
     machine::{
-        beside, join_all, kernel, nothing_is_left, reach, run_all, run_the_first, run_the_last,
-        start, wait_for,
+        beside, goes_on, is_empty, join_all, kernel, nothing_is_left, reach, run_all,
+        run_the_first, run_the_last, start, wait_for,
     },
     platform::{Loom, top, whole},
     signal::Nth,
 };
-use crate::{Cx, Process};
+use carrick_kernel::{Cx, Process};
 use carrick_linux_abi::{FromArg, Pid, Signal, Status, WaitOptions, Whom};
 use carrick_mem::Ref;
 use loom::sync::atomic::{
@@ -23,7 +23,7 @@ use loom::sync::atomic::{
 };
 use std::{cell::Cell, sync::Arc};
 
-scenarios! {
+carrick_kernel::scenarios! {
     a_kill_of_everybody = a_kill_of_everybody::<SHIPS>, None;
     a_signal_to_a_group = a_signal_to_a_group::<SHIPS>, Some(3);
     a_signal_is_taken = a_signal_is_taken::<SHIPS>, Some(3);
@@ -129,7 +129,7 @@ fn a_signal_is_taken<const SHIPS: bool>() {
             .signals
             .copy(&mut cx.at, Nth::FIRST)
             .expect("there is memory");
-        let goes_on = thread.word().alive().is_ok();
+        let goes_on = goes_on(&thread);
         assert!(
             forks.is_none() || !goes_on,
             "a signal was taken, and its process goes on"
@@ -143,10 +143,6 @@ fn a_signal_is_taken<const SHIPS: bool>() {
     assert!(is_empty(&first), "somebody is still in the container");
     drop(first);
     nothing_is_left::<SHIPS>()
-}
-fn is_empty<const SHIPS: bool>(first: &Ref<Process<Loom<SHIPS>>>) -> bool {
-    let census = &first.container().census;
-    census.try_now(&mut top(), &()).is_some()
 }
 fn everybody_was_ended<const SHIPS: bool>(first: Ref<Process<Loom<SHIPS>>>) {
     let [there, stepped] = CHILDREN.get();

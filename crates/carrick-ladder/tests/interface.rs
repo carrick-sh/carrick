@@ -16,6 +16,9 @@ use std::ptr::NonNull;
 
 #[path = "interface/family.rs"]
 mod family;
+#[path = "interface/watches.rs"]
+#[expect(dead_code, reason = "it only has to compile")]
+mod watches;
 
 /// What `carrick-kernel`'s own stream does, with nothing hidden: one writer at a time copies into
 /// a buffer, and the object waits for bytes to send.
