@@ -1,0 +1,46 @@
+{
+  "program": "procsignalmask",
+  "arch": "aarch64",
+  "program_sha256": "09a2baee6538d7bd1ed91533fbb7a9cb2d47627726568b89451c6755ec3c3434",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 66,
+  "stdout_sha256": "41c01328fde807c0709335c341ba8e312188ae544db1c909bcaf6104b8cb759c",
+  "stdout": "delivered_to_unblocked_thread=true\nhandler_ran_in_the_worker=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "0fd7ae9baf847715af5d14dd14c25ae05537208f94542274b747f2bd57031638",
+    "noticed": [
+      56,
+      57,
+      59,
+      63,
+      64,
+      73,
+      129,
+      134,
+      135,
+      172,
+      220,
+      222,
+      226
+    ],
+    "unnoticed": [
+      96,
+      98,
+      124,
+      132,
+      214,
+      215
+    ]
+  }
+}
