@@ -2969,13 +2969,12 @@ fn an_end_waits_for_a_cpu_that_has_the_space() {
     })
 }
 /// A child has given its first CPU away, and that one stops before it has let go of the child's space, as it may if the host gives its CPU
-/// to somebody else. The child goes on at another CPU, and ends there. Its parent hears of that, and writes to pages that both had. They
+/// to somebody else. The child goes on at another CPU, and leaves its space there: it ends, or first becomes another program. Its parent hears of that, and writes to pages that both had. They
 /// still count for two, so it copies them. The kernel counts that the space has stayed, and all of it is back once that CPU goes on
 /// (#5457).
 ///
 /// How the CPU is stopped is said at [`an_end_waits_for_a_cpu_that_has_the_space`].
-#[test]
-fn a_space_stays_until_its_cpu_goes_on() {
+fn leaves_its_space_elsewhere(test: &str, last: impl FnOnce(&mut Family)) {
     const YIELDS: u64 = SECOND;
     const WRITES: u64 = SECOND + 8;
     const WORD: u64 = WRITES + 8;
@@ -2995,6 +2994,7 @@ fn a_space_stays_until_its_cpu_goes_on() {
     all.moves(WRITE, [4, 8], WORD, bytes(8));
     all.comes_to(YIELDS);
     all.asks([SCHED_YIELD, 0, 0], ().into());
+    last(&mut all);
     all.ends();
     let begins = all.here();
     all.maps([PLACE, PAGES * LEN], 3, 0, true);
@@ -3007,8 +3007,17 @@ fn a_space_stays_until_its_cpu_goes_on() {
     all.comes_to(WRITES);
     touches(&mut all);
     all.ends();
-    let program = program(&all.0, begins.0);
-    alone("a_space_stays_until_its_cpu_goes_on", || {
+    let mut next = Family::new();
+    let next_begins = next.here();
+    next.ends();
+    let first = file(b"/next\0", &all.0, begins.0);
+    let next = file(&[], &next.0, next_begins.0);
+    let next = File {
+        path: c"/next",
+        ..File::unnamed(&next)
+    };
+    let program = linux_files(Features::default(), &[File::unnamed(&first), next]);
+    alone(test, || {
         const CPUS: u32 = 4;
         let (mut host, mut slow) = (linux_with(CPUS), Slow::new(PAGE));
         let holds = [FIRST, YIELDS, WRITES];
@@ -3062,6 +3071,17 @@ fn a_space_stays_until_its_cpu_goes_on() {
         );
         assert_eq!(stays(host.counts()), 1, "spaces that have stayed, in all");
         stop(host)
+    })
+}
+#[test]
+fn a_space_stays_until_its_cpu_goes_on() {
+    leaves_its_space_elsewhere("a_space_stays_until_its_cpu_goes_on", |_| ())
+}
+/// As above, and the child becomes another program there. What it had before is what stays.
+#[test]
+fn an_old_space_stays_until_its_cpu_goes_on() {
+    leaves_its_space_elsewhere("an_old_space_stays_until_its_cpu_goes_on", |all| {
+        all.asks([EXECVE, FAR, 0], ().into())
     })
 }
 /// The kernel keeps up to 15 stacks that nobody uses. A program is refused a page and ends, and with its stack there is one more than

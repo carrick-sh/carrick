@@ -73,6 +73,10 @@ pub struct Rights {
 /// It may stay a little longer, because a CPU still has it: [`Count::SpaceStays`]. A page that the parent writes to then is copied, and
 /// that needs a flush, where only a right would have come back (#5457). **Only as many are excused as the kernel's own count allows, and
 /// only if as many were copied.** Any other right that is missing stays missing here.
+///
+/// It has no limit of its own on how many spaces may stay. Whoever calls it has one: at most one page too many is copied in each round, as
+/// if the child had been first. And a CPU that keeps a space by its own fault never comes here: the kernel stops where its last program
+/// lets go.
 pub fn as_if_no_space_stayed(
     counts: &[u64; Count::ALL],
     rights: Rights,

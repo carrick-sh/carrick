@@ -121,6 +121,9 @@ pub enum Count {
     /// That CPU may have stopped, if the host gives its own to somebody else. The memory comes back once it goes on. Until then a page
     /// that a parent and its child had both still counts for two, and whoever writes to it gets a copy that nobody needs (#5457).
     ///
+    /// It counts also if the CPU lets go before anybody writes. So this says how often there may have been such copies, and not that there
+    /// were any.
+    ///
     /// Nobody takes the memory apart before that. The CPU may still use the page tables, so whoever ends would have to wait until it
     /// has flushed, and that's a wait for a CPU that the host has stopped.
     SpaceStays,

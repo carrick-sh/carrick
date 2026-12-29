@@ -937,7 +937,18 @@ fn goes<S: Sys, H: Level>(space: Ref<Space<S>>, at: &mut At<'_, H>, note: Option
     one_less(space, still)
 }
 /// If no program has the space any more, that is mostly the last count on it. If not, a CPU has one more: [`Count::SpaceStays`].
+///
+/// That is for another CPU, which a thread of the program has left. This one let go before, and may not count what is its own fault. So a
+/// kernel for tests stops here if it hasn't.
 fn one_less<S: Sys>(space: Ref<Space<S>>, still: StillHas) {
+    // A test has to notice these by something else: what is back, and what a program runs in.
+    let later = [wrong!(CpuKeepsADeadSpace), wrong!(OldSpaceStaysActive)];
+    if cfg!(debug_assertions) && still == StillHas::Nobody && !later.contains(&true) {
+        check(
+            !space.is_active(),
+            "LEAVE: the last program has let go of its space, and this CPU hasn't",
+        )
+    }
     let stays = !Ref::was_last(space) || wrong!(EachSpaceStays);
     if still == StillHas::Nobody && stays && !wrong!(NobodyCountsASpaceThatStays) {
         S::count(Count::SpaceStays)
@@ -973,6 +984,9 @@ impl<S: Sys> OldSpace<S> {
         if wrong!(AnOldSpaceIsKept) {
             let _for_ever = ManuallyDrop::new(space);
         } else if let Some(space) = space {
+            if wrong!(AnExecCountsNoSpaceThatStays) {
+                still = StillHas::AProgram
+            }
             one_less(space, still)
         }
         self.loan.take().filter(|_| !wrong!(AnExecKeepsTheLoan))
