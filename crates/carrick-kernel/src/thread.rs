@@ -215,8 +215,12 @@ impl<S: Sys> Thread<S> {
     pub fn is_waiting(&self) -> bool {
         self.word.is_waiting()
     }
-    /// Where this thread came in if it is currently waiting, or `None` if running or woke during read.
+    /// Where this thread came in if it is currently waiting, or `None` if running, woken, or
+    /// changed during the read.
     pub fn waiting_in(&self) -> Option<crate::WaitingIn> {
+        if !wrong!(WaitingInIgnoresIsWaiting) && !self.is_waiting() {
+            return None;
+        }
         self.waiting_at.read()
     }
     /// Publishes where the running thread came in just before `park()`. Returns the odd seqlock turn.

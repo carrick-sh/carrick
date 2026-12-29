@@ -658,15 +658,17 @@ fn write_syscall_row<S: Sys>(
     {
         return Err(FileEnd::Gone);
     }
-    let self_call = by
+    let asker = by
         .who
         .downcast_ref::<TextAsker>()
-        .map(|asker| (asker.tid, asker.call));
-    let Some(snap) = proc
+        .map(|asker| (asker.pid, asker.tid, asker.call));
+    let snap = match proc
         .family
-        .proc_syscall(&mut at.lend::<Drain>(), to_proc(target), self_call)
-    else {
-        return Err(FileEnd::Gone);
+        .proc_syscall(&mut at.lend::<Drain>(), to_proc(target), asker)
+    {
+        Ok(snap) => snap,
+        Err(carrick_linux_abi::Errno::EPERM) => return Err(FileEnd::Perm),
+        Err(_) => return Err(FileEnd::Gone),
     };
     write_syscall(at, snap, to)
 }

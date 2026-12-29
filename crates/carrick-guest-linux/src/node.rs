@@ -14,7 +14,7 @@ use carrick_files::{
     PlaceCalled, ReadEnd, TreeSize, Writable,
 };
 use carrick_kernel::WaitingIn;
-use carrick_linux_abi::{Errno, Tid};
+use carrick_linux_abi::{Errno, Pid, Tid};
 use carrick_mem::{
     AccessError, Bytes, ImageBytes, MemObject, Pooled, Ref, Sys, Transfer, UserRange,
 };
@@ -28,6 +28,7 @@ use core::ops::ControlFlow;
 /// `/proc/self/syscall` report the real `read`/`pread64`/`readv` call without inventing numbers.
 #[derive(Clone, Copy)]
 pub(crate) struct TextAsker {
+    pub(crate) pid: Pid,
     pub(crate) tid: Tid,
     pub(crate) call: WaitingIn,
 }
@@ -94,6 +95,7 @@ impl<S: Sys> Place<S> {
         shown: &mut Shown<S>,
     ) -> Result<(), NodeEnd> {
         let who = TextAsker {
+            pid: me.process.family.member.pid(),
             tid: me.family.called.tid(),
             call,
         };
@@ -271,6 +273,7 @@ impl NodeEnd {
             NodeEnd::File(FileEnd::Damaged) => Errno::EIO.into(),
             NodeEnd::File(FileEnd::OtherKind) => other_kind.into(),
             NodeEnd::File(FileEnd::Gone) => Errno::ESRCH.into(),
+            NodeEnd::File(FileEnd::Perm) => Errno::EPERM.into(),
             NodeEnd::File(FileEnd::Ended(_)) => stop("wait_until_fatal handles Ended"),
         }
     }

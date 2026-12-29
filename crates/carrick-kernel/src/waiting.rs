@@ -44,8 +44,10 @@ pub enum WaitingIn {
 ///
 /// Ownership: only the owning thread calls [`enter`](Self::enter) and [`leave`](Self::leave),
 /// strictly around its sleep (`switch_away`). Any other thread may call [`read`](Self::read)
-/// without holding a lock on the target thread; if the thread wakes or starts a new sleep
-/// during the read, `turn` changes and `read` returns `None` ("running").
+/// without holding a lock on the target thread; if the thread runs again after waking or starts
+/// a new sleep during the read, `turn` changes and `read` returns `None` ("running").
+/// Callers that also want a freshly woken thread to report "running" before it gets a CPU check
+/// [`Thread::is_waiting`](crate::Thread::is_waiting) first.
 pub struct WaitingAt<P: Platform> {
     /// Even while running or writing payload; odd while waiting with a consistent payload.
     turn: P::U64,
@@ -106,11 +108,13 @@ impl<P: Platform> WaitingAt<P> {
         self.turn.store(odd.0.wrapping_add(1), Relaxed);
         // Orders `turn` becoming even before any subsequent `enter`'s Relaxed payload stores;
         // pairs with the Acquire fence in `read` if a concurrent reader sees a later payload store.
-        P::fence(Release);
+        if !wrong!(WaitingAtSkipsWriteFence) {
+            P::fence(Release);
+        }
     }
 
     /// Reads a consistent snapshot if the thread is currently waiting, or `None` if it is
-    /// running or woke during the read.
+    /// running or ran again during the read.
     pub fn read(&self) -> Option<WaitingIn> {
         let t1 = self.turn.load(Acquire);
         if t1 & 1 == 0 {
@@ -135,7 +139,9 @@ impl<P: Platform> WaitingAt<P> {
             }
             _ => return None,
         };
-        P::fence(Acquire);
+        if !wrong!(WaitingAtSkipsReadFence) {
+            P::fence(Acquire);
+        }
         if !wrong!(WaitingAtSkipsSecondLook) && self.turn.load(Relaxed) != t1 {
             return None;
         }

@@ -136,4 +136,13 @@ carrick_wire::mistakes! {
     /// `WaitingAt::read` skips the second seqlock counter check, returning a torn mixture of two sleeps.
     WaitingAtSkipsSecondLook => ["carrick-kernel model::waiting::reader_never_sees_a_mixture_of_two_calls"
         says "reader saw a mixture of two sleeps"];
+    /// `WaitingAt::leave` omits the release fence after advancing `turn` to even.
+    WaitingAtSkipsWriteFence => ["carrick-kernel model::waiting::reader_never_sees_a_mixture_of_two_calls"
+        says "reader saw a mixture of two sleeps"];
+    /// `WaitingAt::read` omits the acquire fence before re-reading `turn`.
+    WaitingAtSkipsReadFence => ["carrick-kernel model::waiting::reader_never_sees_a_mixture_of_two_calls"
+        says "reader saw a mixture of two sleeps"];
+    /// `Thread::waiting_in` skips `is_waiting()`, showing the old call for a woken thread before it gets a CPU.
+    WaitingInIgnoresIsWaiting => ["carrick-ladder cuts::a_woken_thread_says_running_in_proc_syscall"
+        says "woken thread must say running before it gets a CPU"];
 }

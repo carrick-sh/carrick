@@ -178,6 +178,30 @@ struct Parsed {
     hex: [u64; 8],
 }
 
+/// After `/proc/<pid>/stat` says `'Z'`, Linux 7.0 on SMP can still briefly report `exit_group`
+/// in `/proc/<pid>/syscall` until the exiting task finishes scheduling off its CPU. Wait only
+/// while it still reports `exit_group` (any other answer exits immediately so bugs are not hidden).
+fn wait_zombie_settled(path: &CStr) {
+    let exit_prefix: &[u8] = if cfg!(target_arch = "x86_64") {
+        b"231 "
+    } else {
+        b"94 "
+    };
+    let mut buf = [0u8; 64];
+    for _ in 0..200_000 {
+        let fd = open(path);
+        if fd < 0 {
+            return;
+        }
+        let n = call(READ, [fd as u64, buf.as_mut_ptr() as u64, buf.len() as u64]);
+        must(call(CLOSE, [fd as u64]));
+        if n <= 0 || !buf[..n as usize].starts_with(exit_prefix) {
+            return;
+        }
+        let _ = call(SCHED_YIELD, []);
+    }
+}
+
 fn parse_hex_field(s: &[u8]) -> Option<u64> {
     if s.len() < 3 || s[0] != b'0' || s[1] != b'x' {
         return None;
@@ -448,6 +472,7 @@ fn check_basic() {
     must(call(WRITE, [p_block[1], wake.as_ptr() as u64, 1]));
     must(call(CLOSE, [p_block[1]]));
     wait_state(child_stat.as_cstr(), b'Z');
+    wait_zombie_settled(child_sys.as_cstr());
 
     title(b"zombie child");
     say(b"  held pid lseek 0 ", call(LSEEK, [held_fd, 0, SEEK_SET]));

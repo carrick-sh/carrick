@@ -601,4 +601,6 @@ carrick_wire::mistakes! {
     ProcSelfAlwaysLeadsToOne => ["carrick-guest-linux read::tests::proc_child_sees_own_self" says "child pid"];
     /// `/proc/.../syscall` reports "running" even when another thread is sleeping in a call.
     ProcSyscallAlwaysRunning => ["carrick-ladder programs_from_the_manuals" says "proc_syscall: not as on Linux"];
+    /// Reading `/proc/.../syscall` skips the access check that `get_robust_list` uses.
+    ProcSyscallIgnoresMayLook => ["carrick-ladder programs_from_the_manuals" says "proc_syscall: not as on Linux"];
 }

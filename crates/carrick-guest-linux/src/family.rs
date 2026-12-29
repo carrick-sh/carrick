@@ -4280,42 +4280,56 @@ impl<S: Sys> Family<S> {
     /// Single-hold snapshot of `target` for `/proc/.../syscall` under `FamilyL -> SignalsL`
     /// (or `FamilyL` alone for a zombie). Never wakes, stops, or waits for any thread.
     ///
-    /// When `self_call` is `Some((asker_tid, call))` and `target` is that same live thread,
+    /// Who may read another process's file goes by the same rule as `get_robust_list`.
+    /// When `asker` is `Some((asker_pid, asker_tid, call))` and `target` is that same live thread,
     /// returns `ProcSyscall::Waiting(call)` using the caller's own active call registers.
     pub(crate) fn proc_syscall(
         &self,
         at: &mut At<'_, Drain>,
         target: ProcNamed,
-        self_call: Option<(Tid, WaitingIn)>,
-    ) -> Option<ProcSyscall> {
+        asker: Option<(Pid, Tid, WaitingIn)>,
+    ) -> Result<ProcSyscall, Errno> {
         self.known.with(at, |known, at| {
-            let checked = known.check_named(target)?;
+            let checked = known.check_named(target).ok_or(Errno::ESRCH)?;
+            if let Some((asker_pid, _, _)) = asker
+                && checked.owner_pid != asker_pid
+                && !wrong!(ProcSyscallIgnoresMayLook)
+            {
+                let about = checked.owner.person.about().ok_or(Errno::ESRCH)?;
+                if !about.may_look(at) {
+                    return Err(Errno::EPERM);
+                }
+            }
             match &checked.owner.person {
                 Person::Left { .. } => {
                     if !checked.is_leader {
-                        return None;
+                        return Err(Errno::ESRCH);
                     }
-                    Some(ProcSyscall::Zombie)
+                    Ok(ProcSyscall::Zombie)
                 }
                 Person::Lives { member, main, .. } => {
                     let nth = checked.nth.unwrap_or(*main);
                     let Some(waiting) = member.signals.proc_thread_syscall(at, nth) else {
-                        return checked.is_leader.then_some(ProcSyscall::Zombie);
+                        return if checked.is_leader {
+                            Ok(ProcSyscall::Zombie)
+                        } else {
+                            Err(Errno::ESRCH)
+                        };
                     };
-                    if let Some((asker_tid, call)) = self_call
+                    if let Some((_, asker_tid, call)) = asker
                         && checked.tid == asker_tid
                     {
-                        return Some(ProcSyscall::Waiting(call));
+                        return Ok(ProcSyscall::Waiting(call));
                     }
                     if wrong!(ProcSyscallAlwaysRunning) {
-                        return Some(ProcSyscall::Running);
+                        return Ok(ProcSyscall::Running);
                     }
-                    Some(match waiting {
+                    Ok(match waiting {
                         Some(w) => ProcSyscall::Waiting(w),
                         None => ProcSyscall::Running,
                     })
                 }
-                Person::Comes | Person::Thread { .. } | Person::OnlyAName(_) => None,
+                Person::Comes | Person::Thread { .. } | Person::OnlyAName(_) => Err(Errno::ESRCH),
             }
         })
     }
