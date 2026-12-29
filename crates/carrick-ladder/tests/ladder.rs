@@ -205,9 +205,9 @@ fn leaves_only_for_that(counts: &Counts, cpus: u64) {
 fn count(counts: &Counts, what: Count) -> u64 {
     counts.kernel[what as usize]
 }
-/// Calls that aren't written, and handlers that should have run.
+/// Calls that aren't written.
 fn gaps(counts: &Counts) -> u64 {
-    count(counts, Count::UnknownCall) + count(counts, Count::HandlerMissed)
+    count(counts, Count::UnknownCall)
 }
 /// What is still out in the end.
 fn left(counts: &Counts) -> Out {

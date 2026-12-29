@@ -19,7 +19,7 @@ use crate::{
 use carrick_arch::{Arch, UserFault, UserRegs};
 use carrick_files::Writable;
 use carrick_kernel::*;
-use carrick_linux_abi::{Errno, Features, ItsMemory, LINUX, Payload, Signal, Status, ThreadName};
+use carrick_linux_abi::{Errno, Features, ItsMemory, LINUX, Payload, Status, ThreadName};
 use carrick_mem::{NoMemory, Pool, Pooled, Ref, Sys, as_dyn};
 use carrick_sync::{Alerts, At, Drain, Top};
 use carrick_wire::{Doing, End, PersonalityName, StartError, must, wrong};
@@ -407,14 +407,14 @@ where
         S::is_about(Doing::Call(cx.regs().number()));
         door::enter(cx, self)
     }
-    /// Each of these signals ends the program. A question to the CPU that Linux answers is none.
+    /// Each is a signal, which the thread takes at once. A question to the CPU that Linux answers is none.
     fn trouble(&self, cx: &mut Cx<'_, S>, t: Trouble) {
-        if let Trouble::Cpu(UserFault::ReadsId(asks)) = t
+        if let Trouble::Cpu(UserFault::ReadsId(asks), _) = t
             && cx.regs().hears(asks) == Heard::Answer
         {
             return;
         }
-        signal::by_mistake(cx, self, signal(t))
+        signal::by_mistake(cx, self, t)
     }
     fn attention(&self, cx: &mut Cx<'_, S>, bits: Alerts) {
         if bits.has(BEGINS) {
@@ -484,22 +484,6 @@ where
         self.signals().leave_only_fatal(at, thread);
     }
 }
-/// What Linux calls a mistake. On both CPUs `asks` makes each of them, in `carrick-ladder/tests/linux.rs`.
-fn signal(t: Trouble) -> Signal {
-    match t {
-        Trouble::Memory { .. } => Signal::SIGSEGV,
-        // mmap(2), "SIGBUS".
-        Trouble::PastTheEnd { .. } => Signal::SIGBUS,
-        Trouble::Cpu(fault) => match fault {
-            UserFault::Undefined | UserFault::ReadsId(_) => Signal::SIGILL,
-            UserFault::Breakpoint | UserFault::Step => Signal::SIGTRAP,
-            UserFault::Divide | UserFault::Float => Signal::SIGFPE,
-            UserFault::GeneralProtection | UserFault::OutOfReach { .. } => Signal::SIGSEGV,
-            UserFault::Stack | UserFault::Unaligned { .. } => Signal::SIGBUS,
-        },
-    }
-}
-
 /// Each family of calls has a part of its own, and `OfProcess` in its file says what that is.
 pub(crate) struct LinuxProcess<S: Sys> {
     pub(crate) linux: &'static Linux<S>,

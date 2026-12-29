@@ -656,6 +656,23 @@ impl<S: Sys> Layout<S> {
         let rights = mapping.rights.filter(|rights| may(*rights, access))?;
         Some((start, mapping, rights))
     }
+    /// Why nobody may do that there.
+    // In a function of its own, for the same reason.
+    #[inline(never)]
+    fn refuses(&self, va: UserVa, access: Access) -> NotYet {
+        let there = self.at(va).filter(|_| !wrong!(EveryFaultIsNothingThere));
+        let has_page = || {
+            let nobody = matches!(self.front.find(va), Found::NoBlock | Found::Nothing);
+            !nobody && !wrong!(ARefusedPageIsNew)
+        };
+        NotYet::Never(TouchError::Fault(match there {
+            None => NoAccess::NothingThere,
+            Some((_, mapping)) if mapping.rights.is_none() => NoAccess::NotAllowed,
+            Some(_) if has_page() => NoAccess::PageNotAllowed,
+            Some(_) if matches!(access, Access::Execute) => NoAccess::OnlyData,
+            Some(_) => NoAccess::NotAllowed,
+        }))
+    }
     fn whose(&self, va: UserVa) -> Option<(Whose, Rights)> {
         const EVERYTHING: Rights = Rights {
             write: true,
@@ -3333,11 +3350,12 @@ impl<S: Sys> Space<S> {
         has: &mut Supplies<S>,
     ) -> Result<Frame, NotYet> {
         S::exclusive_touch();
-        const NO: NotYet = NotYet::Never(TouchError::Fault);
         if layout.moves.as_ref().is_some_and(|moves| moves.has(va)) && !wrong!(ATouchMeetsAMove) {
             return Err(NotYet::AChangeIsOver);
         }
-        let (start, mapping, rights) = layout.allows(va, access).ok_or(NO)?;
+        let Some((start, mapping, rights)) = layout.allows(va, access) else {
+            return Err(layout.refuses(va, access));
+        };
         let n = index((va.get() - start.get()) / PAGE as u64);
         let page = page_of(
             VaRange {
@@ -3352,7 +3370,7 @@ impl<S: Sys> Space<S> {
             // Somebody else has repaired it, or this CPU refused by what it still knew. It looks again if the program comes back
             // to it: every CPU has flushed since, or the refusal alone does it (`Arch::may_write_now`, DESIGN.md D7).
             if wrong!(StaleRefusalIsAFault) {
-                return Err(NO);
+                return Err(layout.refuses(va, access));
             }
             let waits =
                 matches!(mapping.what, Mapped::Private(_)) || !wrong!(OnlyPrivateMemoryWaits);
@@ -3938,10 +3956,23 @@ pub enum TouchError {
     Killed(Killed),
     /// As in [`AccessError`].
     NoMemory,
-    /// Nothing is mapped there, or the mapping doesn't allow it. That's the program's own mistake.
-    Fault,
+    /// That's the program's own mistake.
+    Fault(NoAccess),
     /// The mapping allows it, and what is mapped there has no such page: a file ends before it.
     PastTheEnd,
+}
+/// Why a program may not do that there. The list of mappings says it, and never what a CPU still remembers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NoAccess {
+    /// Nothing is mapped there.
+    NothingThere,
+    /// Something is, and it doesn't allow that. Nobody has touched it, or nobody may use it at all.
+    NotAllowed,
+    /// It may be read, and somebody has touched it. Whether this space's tables have the page already says nothing: a child gets its
+    /// entries when it touches them.
+    PageNotAllowed,
+    /// The program wants to run what it may read. Nobody has touched it.
+    OnlyData,
 }
 /// Why a copy to or from a program stopped.
 #[derive(Debug)]

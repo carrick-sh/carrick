@@ -259,9 +259,6 @@ impl<'a, S: Sys> ForThread<'a, S> {
     pub(crate) fn action(self, at: &mut At<'_, Top>, signal: Signal) -> SigAction {
         self.process.action(at, signal)
     }
-    pub(crate) fn has_handler(self, at: &mut At<'_, Top>, signal: Signal) -> bool {
-        self.process.has_handler(at, self.nth, signal)
-    }
     pub(crate) fn waiting(self, at: &mut At<'_, Top>) -> SignalSet {
         self.process.waiting(at, self.nth)
     }
@@ -335,16 +332,16 @@ impl<'a, S: Sys> ForThread<'a, S> {
         self.process
             .force_sigsegv(at, self.nth, process, failed_signal, code, addr)
     }
-    pub(crate) fn queue_sigsegv(
+    pub(crate) fn queues_a_mistake(
         self,
         at: &mut At<'_, Top>,
         process: &Process<S>,
         thread: &Thread<S>,
-        code: SigCode,
-        addr: Word,
+        signal: Signal,
+        info: TakenInfo,
     ) -> bool {
         self.process
-            .queue_sigsegv(at, self.nth, process, thread, code, addr)
+            .queues_a_mistake(at, self.nth, process, thread, signal, info)
     }
     pub(crate) fn changes_mask(
         self,
@@ -354,16 +351,6 @@ impl<'a, S: Sys> ForThread<'a, S> {
     ) -> SignalSet {
         self.process.changes_mask(at, self.nth, change, thread)
     }
-}
-/// A handler should run now, and nobody has written that yet: one for a fault. It has a count of its own, or nobody could tell it from
-/// a call that isn't written.
-pub(super) fn misses_a_handler<S: Sys>() {
-    let what = if wrong!(AMissedHandlerIsACall) {
-        Count::UnknownCall
-    } else {
-        Count::HandlerMissed
-    };
-    S::count(what)
 }
 /// Compact `siginfo_t` payload carried by a [`Taken`] signal without putting 128 bytes in `Signals`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1898,10 +1885,6 @@ impl<S: Sys> OfProcess<S> {
     pub(crate) fn action(&self, at: &mut At<'_, Top>, signal: Signal) -> SigAction {
         self.all.with(at, |all, _| *all.actions.of(signal))
     }
-    /// Would the signal start a handler of the program now? One that the thread holds back doesn't.
-    pub(crate) fn has_handler(&self, at: &mut At<'_, Top>, nth: Nth, signal: Signal) -> bool {
-        self.all.with(at, |all, _| all.has_handler(nth, signal))
-    }
     /// sigpending(2)
     pub(crate) fn waiting(&self, at: &mut At<'_, Top>, nth: Nth) -> SignalSet {
         self.all
@@ -2187,32 +2170,37 @@ impl<S: Sys> OfProcess<S> {
             None
         })
     }
-    /// Queues a forced `SIGSEGV` into `taken` and posts `SIGNAL` for `on_the_way_out` (used by
-    /// `rt_sigreturn` when reading or validating the frame fails). Returns `true` if a `SIGSEGV`
-    /// handler will run, or `false` if the process was ended.
-    pub(crate) fn queue_sigsegv(
+    /// This thread has made a mistake: the CPU says so, or `rt_sigreturn` can't use its frame. It takes the signal in this very hold, with its
+    /// action, and gets it on its way out before any other. So it never waits, and nobody else can take it. `false` if there is no handler,
+    /// or if the thread holds it back. Then it ends the process.
+    pub(crate) fn queues_a_mistake(
         &self,
         at: &mut At<'_, Top>,
         nth: Nth,
         process: &Process<S>,
         thread: &Thread<S>,
-        code: SigCode,
-        addr: Word,
+        signal: Signal,
+        info: TakenInfo,
     ) -> bool {
         self.all.with(at, |all, at| {
-            if all.has_handler(nth, Signal::SIGSEGV) {
-                let action = all.take_action(Signal::SIGSEGV);
-                all.one_mut(nth).taken = Some(Taken {
-                    signal: Signal::SIGSEGV,
-                    action,
-                    info: TakenInfo::Fault { code, addr },
-                });
-                thread.post(at, SIGNAL);
-                true
-            } else {
-                process.end_as(at, Status::Signalled(Signal::SIGSEGV).into());
-                false
+            let runs = all.has_handler(nth, signal)
+                || wrong!(AFaultRunsAHeldBackHandler) && all.is_caught(signal);
+            if !runs {
+                process.end_as(at, Status::Signalled(signal).into());
+                return false;
             }
+            let action = if wrong!(AFaultForgetsOneShot) {
+                *all.actions.of(signal)
+            } else {
+                all.take_action(signal)
+            };
+            all.one_mut(nth).taken = Some(Taken {
+                signal,
+                action,
+                info,
+            });
+            thread.post(at, SIGNAL);
+            true
         })
     }
     /// Gives back what the thread has held back until now. If one waits that it no longer does, it takes that before it goes on.

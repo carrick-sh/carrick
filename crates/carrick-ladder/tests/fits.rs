@@ -70,7 +70,7 @@ mod x86 {
         type Pte = Pte;
         type Root = Root;
         type Flush = Flushing;
-        fn enter_user(_: &mut Regs) -> Trap { todo!("IRETQ, and back through a gate") }
+        fn enter_user(_: &mut Regs) -> Left { todo!("IRETQ, and back through a gate") }
         fn save_extra(_: &mut Extra) { todo!("XSAVE, and both segment bases") }
         fn load_extra(_: &Extra) { todo!() }
         unsafe fn switch(_: *mut SavedSp, _: SavedSp) { todo!() }

@@ -6,10 +6,10 @@ use crate::{
     trace::{count, trace},
     worked::{Share, Usage},
 };
-use carrick_arch::{Access, Arch, CpuId, Rights, Trap, UserOp, UserRegs, UserVa};
+use carrick_arch::{Access, Arch, CpuId, Left, Rights, Trap, UserOp, UserRegs, UserVa};
 use carrick_mem::{
-    AccessError, NoMemory, Note, Pooled, Ref, Refusal, Space, SpaceNr, Staying, Sys, TouchError,
-    Transfer, UserRange, Whose,
+    AccessError, NoAccess, NoMemory, Note, Pooled, Ref, Refusal, Space, SpaceNr, Staying, Sys,
+    TouchError, Transfer, UserRange, Whose,
 };
 use carrick_sync::{
     Alert, Alerts, At, AtomPtr, AtomU64, Current, Drain, Gate, Keep, Killed, Law, Level, Locked,
@@ -523,8 +523,8 @@ impl<'a, S: Sys> Cx<'a, S> {
         }
         drop(copied);
         if wrong!(ChildSkipsTheLook) {
-            let trap = S::A::enter_user(self.regs);
-            self.see_to(trap)
+            let left = S::A::enter_user(self.regs);
+            self.see_to(left)
         }
         true
     }
@@ -588,14 +588,14 @@ impl<'a, S: Sys> Cx<'a, S> {
             if !wrong!(NobodySaysThatItGoesIn) {
                 self.thread.share.goes_in(now)
             }
-            let trap = S::A::enter_user(self.regs);
+            let left = S::A::enter_user(self.regs);
             let now = S::A::now();
             trace::<S>(now, Event::LeaveUser, self.regs.pc(), 0);
             if !wrong!(NobodySaysThatItComesOut) {
                 self.thread.share.comes_out(now)
             }
-            left_at = LeftAt::of(&trap);
-            self.see_to(trap)
+            left_at = LeftAt::of(&left.trap);
+            self.see_to(left)
         }
     }
     /// After the last look at the thread's word, nothing sleeps and nothing clears `pending`. So whoever tells
@@ -647,7 +647,7 @@ impl<'a, S: Sys> Cx<'a, S> {
             }
         }
     }
-    fn see_to(&mut self, trap: Trap) {
+    fn see_to(&mut self, Left { trap, cause }: Left) {
         let role = &self.program.role;
         match trap {
             Trap::Syscall { imm } => {
@@ -674,17 +674,44 @@ impl<'a, S: Sys> Cx<'a, S> {
                             self.thread.share.has_got_a_page()
                         }
                     }
-                    Err(TouchError::PastTheEnd) if !wrong!(TheEndIsAFault) => {
-                        role.trouble(self, Trouble::PastTheEnd { va, access })
+                    Err(TouchError::PastTheEnd) => {
+                        if wrong!(TheEndIsAFault) {
+                            let why = NoAccess::NothingThere;
+                            return role.trouble(
+                                self,
+                                Trouble::Memory {
+                                    va,
+                                    access,
+                                    why,
+                                    cause,
+                                },
+                            );
+                        }
+                        role.trouble(self, Trouble::PastTheEnd { va, access, cause })
                     }
-                    Err(TouchError::Fault | TouchError::PastTheEnd) => {
+                    Err(TouchError::Fault(why)) => {
                         if !wrong!(FaultEndsNobody) {
-                            role.trouble(self, Trouble::Memory { va, access })
+                            let trouble = Trouble::Memory {
+                                va,
+                                access,
+                                why,
+                                cause,
+                            };
+                            role.trouble(self, trouble)
                         }
                     }
                     Err(TouchError::Killed(_)) => {} // it won't go on
                     Err(TouchError::NoMemory) if wrong!(NoMemoryIsAFault) => {
-                        role.trouble(self, Trouble::Memory { va, access })
+                        let why = NoAccess::NothingThere;
+                        role.trouble(
+                            self,
+                            Trouble::Memory {
+                                va,
+                                access,
+                                why,
+                                cause,
+                            },
+                        )
                     }
                     Err(TouchError::NoMemory) if wrong!(NoMemoryEndsNobody) => {}
                     // Whoever needed the page dies of it, until slice 5 picks a better victim.
@@ -704,7 +731,7 @@ impl<'a, S: Sys> Cx<'a, S> {
                     }
                 }
             }
-            Trap::Fault(fault) => role.trouble(self, Trouble::Cpu(fault)),
+            Trap::Fault(fault) => role.trouble(self, Trouble::Cpu(fault, cause)),
             Trap::Pending if wrong!(ProgramHidesTheClock) => {
                 S::A::cpu().pending.swap(0, SeqCst);
             }
@@ -916,7 +943,7 @@ fn user_u32_in<S: Sys>(
                 done.map_err(|why| match why {
                     TouchError::Killed(why) => AccessError::Killed(why),
                     TouchError::NoMemory => AccessError::NoMemory,
-                    TouchError::Fault | TouchError::PastTheEnd => AccessError::Fault { done: 0 },
+                    TouchError::Fault(_) | TouchError::PastTheEnd => AccessError::Fault { done: 0 },
                 })?;
                 Ok(None)
             },
