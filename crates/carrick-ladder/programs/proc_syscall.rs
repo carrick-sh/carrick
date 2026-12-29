@@ -449,7 +449,9 @@ fn check_basic() {
     must(call(CLOSE, [p_block[0]]));
     must(call(CLOSE, [p_ready[1]]));
     let mut ack = [0u8; 1];
-    must(call(READ, [p_ready[0], ack.as_mut_ptr() as u64, 1]));
+    if call(READ, [p_ready[0], ack.as_mut_ptr() as u64, 1]) != 1 {
+        exit(1);
+    }
     must(call(CLOSE, [p_ready[0]]));
     let child_buf = child_shared.buf_addr.load(Ordering::Acquire);
 
@@ -623,7 +625,9 @@ fn check_basic() {
     must(call(CLOSE, [p_post[1]]));
     must(call(CLOSE, [p_end[0]]));
     let mut b1 = [0u8; 1];
-    must(call(READ, [p_pre[0], b1.as_mut_ptr() as u64, 1]));
+    if call(READ, [p_pre[0], b1.as_mut_ptr() as u64, 1]) != 1 {
+        exit(1);
+    }
     must(call(CLOSE, [p_pre[0]]));
     let nd_stat = path_pid_stat(nd);
     let nd_sys = path_pid_syscall(nd);
@@ -632,7 +636,9 @@ fn check_basic() {
     let pre_tfd = must(open(nd_tsys.as_cstr()));
     must(call(WRITE, [p_go[1], wake.as_ptr() as u64, 1]));
     must(call(CLOSE, [p_go[1]]));
-    must(call(READ, [p_post[0], b1.as_mut_ptr() as u64, 1]));
+    if call(READ, [p_post[0], b1.as_mut_ptr() as u64, 1]) != 1 {
+        exit(1);
+    }
     must(call(CLOSE, [p_post[0]]));
     wait_state(nd_stat.as_cstr(), b'S');
 
@@ -690,7 +696,9 @@ fn check_stopped() {
     must(call(CLOSE, [p_block[0]]));
     must(call(CLOSE, [p_ready[1]]));
     let mut ack = [0u8; 1];
-    must(call(READ, [p_ready[0], ack.as_mut_ptr() as u64, 1]));
+    if call(READ, [p_ready[0], ack.as_mut_ptr() as u64, 1]) != 1 {
+        exit(1);
+    }
     must(call(CLOSE, [p_ready[0]]));
 
     let child_stat = path_pid_stat(child);
