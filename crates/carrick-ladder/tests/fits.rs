@@ -13,6 +13,7 @@ mod x86 {
     pub struct X86;
     /// No field for a segment or a privilege level: the way back to user mode writes constants.
     #[derive(Clone)]
+    #[derive(Debug)]
     pub struct Regs {
         general: [u64; 15],
         sp: u64,
@@ -20,6 +21,7 @@ mod x86 {
         flags: u64,
     }
     #[repr(C, align(64))]
+    #[derive(Debug)]
     pub struct Extra {
         vectors: [u8; 832],
         fs_base: u64,
