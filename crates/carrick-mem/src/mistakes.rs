@@ -1182,7 +1182,7 @@ carrick_wire::mistakes! {
     /// A leaving thread's wait on `Space::change` still ends on its kill instead of staying until
     /// the in-progress change finishes.
     LeavingWaitsEndOnKill => [
-        "carrick-ladder robust::a_killed_owner_marks_its_lock_beside_a_fork"
+        "carrick-ladder robust::a_killed_owner_with_private_lock_first_beside_a_fork"
             says "the other process still waits for the lock",
         "carrick-ladder robust::a_killed_owner_ends_behind_computing_programs"
             says "killed owner did not finish behind computing programs",
@@ -1293,6 +1293,14 @@ carrick_wire::mistakes! {
             says "unused pages were taken back while pockets held free frames",
         "carrick-kernel model::memory::ships::unused_pages_stay_until_pockets_are_empty"
             says "unused pages were taken back while pockets held free frames"];
+    /// A thread leaves, and the page of its lock is there. But its space has no entry for it, so it wants memory for page tables first.
+    AFarewellNeedsAnEntry => [
+        "carrick-ladder robust::a_mark_takes_no_memory_if_the_page_is_there" says "a child without memory is killed, and the first one hears so",
+        "carrick-ladder robust::a_killed_owner_marks_its_lock_beside_a_fork" says "who has gone on while child is mid-fork"];
+    /// A mapping doesn't begin at the first page of its object, and a mark goes into the page that lies so many behind that one.
+    ALookBeginsAtTheObjectsFirstPage => [
+        "carrick-ladder robust::a_mark_takes_no_memory_if_the_page_is_there" says "a child without memory is killed, and the first one hears so",
+        "carrick-ladder robust::the_next_owner_relinks_the_entry" says "lock B was never marked: its waiter sleeps for ever"];
     /// A new page table is none of a program's memory. One with few pages, each far from the next, seems small.
     ATableIsntCounted => ["carrick-ladder a_container_knows_how_much_it_uses" says "ten pages and the tables for them"];
     /// Page tables go, and count for their program all the same.

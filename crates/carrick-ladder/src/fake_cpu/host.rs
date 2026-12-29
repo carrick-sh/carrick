@@ -184,6 +184,10 @@ impl Host {
             }
         }
     }
+    /// Nobody else stops at `at` from now on. Whoever is held there stays until [`let_go`](Host::let_go).
+    pub fn hold_nobody_else(&mut self, at: u64) {
+        self.machine.power().holds.retain(|hold| *hold != at)
+    }
     /// Lets whoever is held at `at` go on, while keeping `at` held for whoever comes next.
     pub fn let_one_pass(&mut self, at: u64) {
         let mut power = self.machine.power();
