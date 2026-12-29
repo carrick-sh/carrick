@@ -21,7 +21,10 @@
 //! The same lock hold wakes all who watch, and tells each what is there at that moment.
 //!
 //! `pipe/model.rs` tries it in every order, as a sketch. `model/pipes.rs` runs this file itself in a few.
-use crate::StreamEnd;
+use crate::{
+    StreamEnd,
+    lookout::{self, Times},
+};
 use carrick_arch::{PAGE, Pages};
 use carrick_mem::{
     AccessError, Array, Counted, Held, NoMemory, Pool, Pooled, Ref, Sys, Tally, Transfer, UserRange,
@@ -139,11 +142,7 @@ struct Side<S: Sys> {
     seen: Gate<Seen, ObjectL, S>,
 }
 /// Is there something for this side: bytes, or a free page?
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum There {
-    Nothing,
-    Something,
-}
+pub use lookout::There;
 /// What this side can see without a turn.
 #[derive(Clone, Copy)]
 pub struct Seen {
@@ -151,20 +150,39 @@ pub struct Seen {
     pub there: There,
     /// The other side's last end is closed.
     pub others_gone: bool,
+    /// How often there was news. For those who read, each write that has put bytes in is some, also if there were bytes before. For those who
+    /// write, it's some if a full pipe has a free page again. The end of the other side is some for both.
+    pub news: Times,
     /// Planted mistake `AWatcherIsBlindAfterAFailedWrite`: a write to this pipe failed.
     #[cfg(carrick_planted)]
     failed_write: bool,
 }
-/// Until when somebody sleeps.
-#[derive(Clone, Copy, Debug)]
-pub enum Awaits {
+/// What counts for somebody who waits here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Counts {
     /// Something is there, or nothing can come any more. It may be gone again by the time of the turn.
-    Something,
+    All,
     /// Nothing can come any more. Whoever only looks hears that, whatever it has asked for.
     TheEnd,
-    /// Planted mistake `AWatcherIsBlindAfterAFailedWrite`.
+}
+/// Until when somebody waits here, for what counts.
+#[derive(Clone, Copy, Debug)]
+pub struct Awaits {
+    counts: Counts,
+    until: lookout::Awaits,
+    /// Planted mistake `AWatcherIsBlindAfterAFailedWrite`: it goes by what is shown.
     #[cfg(carrick_planted)]
-    Shown,
+    shown: bool,
+}
+impl Awaits {
+    pub const fn new(counts: Counts, until: lookout::Awaits) -> Awaits {
+        Awaits {
+            counts,
+            until,
+            #[cfg(carrick_planted)]
+            shown: false,
+        }
+    }
 }
 impl State for Seen {
     type Shared = ();
@@ -173,12 +191,16 @@ impl State for Seen {
     type Got = Seen;
     const NAME: &'static str = "a pipe's other side";
     fn ready(&self, _: &(), awaits: &Awaits) -> bool {
-        match awaits {
-            Awaits::Something => self.there == There::Something || self.others_gone,
-            Awaits::TheEnd => self.others_gone,
-            #[cfg(carrick_planted)]
-            Awaits::Shown => self.shown().ready(&(), &Awaits::Something),
-        }
+        #[cfg(carrick_planted)]
+        let this = &if awaits.shown { self.shown() } else { *self };
+        #[cfg(not(carrick_planted))]
+        let this = self;
+        let something = match awaits.counts {
+            Counts::All => this.there == There::Something || this.others_gone,
+            Counts::TheEnd => this.others_gone,
+        };
+        let there = There::is(something);
+        awaits.until.is_met(there, this.news)
     }
     fn take(&mut self, _: &(), _: &Awaits) -> Seen {
         *self
@@ -207,6 +229,7 @@ impl<S: Sys> Side<S> {
             seen: Gate::new(Seen {
                 there,
                 others_gone,
+                news: Times::default(),
                 #[cfg(carrick_planted)]
                 failed_write: false,
             }),
@@ -216,7 +239,12 @@ impl<S: Sys> Side<S> {
         self.seen.with(at, |seen, _| seen.others_gone)
     }
     fn others_go(&self, at: &mut At<'_, Drain>) {
-        self.seen.with(at, |seen, _| seen.others_gone = true)
+        self.seen.with(at, |seen, _| {
+            seen.others_gone = true;
+            if !wrong!(ThePipesEndIsNoNews) {
+                seen.news.once_more()
+            }
+        })
     }
     /// Sleeps until [`Something`](Awaits::Something), which may be for ever. Only the first in line has a token of this level. Whoever
     /// has the pipe's turn hasn't, so a wait through this with that turn doesn't build.
@@ -226,7 +254,8 @@ impl<S: Sys> Side<S> {
         me: &Current<'_, S>,
         until: Until,
     ) -> Result<(), Ended> {
-        self.seen.wait(at, me, Awaits::Something, until).map(|_| ())
+        let awaits = Awaits::new(Counts::All, lookout::Awaits::Something);
+        self.seen.wait(at, me, awaits, until).map(|_| ())
     }
     fn look<H: Level>(&self, at: &mut At<'_, H>) -> Seen {
         self.seen.with(at, |seen, _| *seen).shown()
@@ -234,9 +263,9 @@ impl<S: Sys> Side<S> {
     /// For somebody who takes nothing. It has no place in the line.
     fn watch<'a>(&'a self, me: &Current<'a, S>, awaits: Awaits) -> Watch<'a, Seen, ObjectL, S> {
         #[cfg(carrick_planted)]
-        let awaits = match awaits {
-            Awaits::Something if wrong!(AWatcherIsBlindAfterAFailedWrite) => Awaits::Shown,
-            Awaits::Something | Awaits::TheEnd | Awaits::Shown => awaits,
+        let awaits = Awaits {
+            shown: awaits.counts == Counts::All && wrong!(AWatcherIsBlindAfterAFailedWrite),
+            ..awaits
         };
         Watch::new(&self.seen, me, awaits)
     }
@@ -311,6 +340,7 @@ impl<S: Sys> Pipe<S> {
             if tracks_turn {
                 S::memory().later.enter_pipe_turn(at);
             }
+            let (heard, was_full) = (ring.came, !ring.has_room());
             let end = turn(ring, at);
             #[cfg(carrick_planted)]
             if tracks_turn {
@@ -319,10 +349,26 @@ impl<S: Sys> Pipe<S> {
             if wrong!(AFaultTellsNobody) && end.is_err() {
                 return end;
             }
-            let there = |is| if is { There::Something } else { There::Nothing };
-            let (bytes, room) = (there(ring.len() > 0), there(ring.has_room()));
-            self.readers.seen.with(at, |seen, _| seen.there = bytes);
-            self.writers.seen.with(at, |seen, _| seen.there = room);
+            let (bytes, room) = (There::is(ring.len() > 0), There::is(ring.has_room()));
+            let has_come = if wrong!(MoreBytesAreNoNews) {
+                self.readers.look(at).there == There::Nothing && bytes == There::Something
+            } else {
+                ring.came > heard
+            };
+            let has_room_again = room == There::Something && (was_full || wrong!(AnyTurnIsRoom));
+            // In one hold: whoever waits for news looks at both.
+            self.readers.seen.with(at, |seen, _| {
+                seen.there = bytes;
+                if has_come {
+                    seen.news.once_more()
+                }
+            });
+            self.writers.seen.with(at, |seen, _| {
+                seen.there = room;
+                if has_room_again {
+                    seen.news.once_more()
+                }
+            });
             end
         })?
     }
@@ -413,6 +459,8 @@ struct Ring<S: Sys> {
     first: usize,
     /// How many pages are in it. They count for the container whose program has made the pipe.
     held: Held<S>,
+    /// How often bytes have come.
+    came: Times,
     /// Planted mistake `ANewSizeTellsNobody`: what it had room for at first.
     #[cfg(carrick_planted)]
     first_room: Pages,
@@ -428,6 +476,7 @@ impl<S: Sys> Ring<S> {
             slots,
             first: 0,
             held,
+            came: Times::default(),
             #[cfg(carrick_planted)]
             first_room: room,
         })
@@ -457,6 +506,7 @@ impl<S: Sys> Ring<S> {
         {
             other.first_room = self.first_room;
         }
+        other.came = self.came;
         *self = other;
         Ok(())
     }
@@ -557,6 +607,7 @@ impl<S: Sys> Ring<S> {
                 page.bytes.0.end = to.0.end
             }
             copied?;
+            self.came.once_more();
             *done = to.len()
         }
         while from.left() > 0 && self.has_room() {
@@ -568,6 +619,7 @@ impl<S: Sys> Ring<S> {
                 self.push(Page { frame, bytes })
             }
             copied?;
+            self.came.once_more();
             *done = done.saturating_add(len)
         }
         Ok(())

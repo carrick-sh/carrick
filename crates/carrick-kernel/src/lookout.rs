@@ -39,6 +39,16 @@ pub enum There {
     Nothing,
     Something,
 }
+impl There {
+    /// Bare: a yes or no about something of the caller's.
+    pub const fn is(something: bool) -> There {
+        if something {
+            There::Something
+        } else {
+            There::Nothing
+        }
+    }
+}
 /// Until when an entry waits at a gate.
 #[derive(Clone, Copy, Debug)]
 pub enum Awaits {

@@ -5,6 +5,7 @@
 use carrick_arch::{PAGE, Pages};
 use carrick_kernel::{
     StreamEnd,
+    lookout::Times,
     pipe::{Begins, End, Moved, Pipes, Reader, Writer},
 };
 use carrick_ladder::{
@@ -115,6 +116,10 @@ impl<'a> Program<'a, '_> {
         assert!(slept, "it never fell asleep");
         done
     }
+    fn news(&mut self) -> [Times; 2] {
+        let Ends { reader, writer } = self.ends();
+        [reader.look(self.at).news, writer.look(self.at).news]
+    }
     /// How many pages are in it.
     fn pages(&mut self) -> usize {
         let pipe = self.ends().reader;
@@ -123,6 +128,25 @@ impl<'a> Program<'a, '_> {
         assert_eq!(says, has, "it has as many as it says");
         has
     }
+}
+/// What both sides know of.
+struct News([Times; 2]);
+impl News {
+    /// There was some since the last time for `whom`, and for nobody else.
+    #[track_caller]
+    fn since(&mut self, program: &mut Program, about: &str, whom: Option<Side>) {
+        let now = program.news();
+        for (nth, side) in [Side::Readers, Side::Writers].into_iter().enumerate() {
+            let some = now[nth] > self.0[nth];
+            assert_eq!(some, whom == Some(side), "{about}: news for the {side:?}")
+        }
+        self.0 = now
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Side {
+    Readers,
+    Writers,
 }
 /// Two come to it, each from another CPU.
 fn meet(at: &Barrier) {
@@ -293,4 +317,35 @@ fn a_reader_that_goes_on_lines_up() {
         },
         |_| (),
     )
+}
+
+/// What real Linux tells a program that hears of edges only: `epoll_edges`. Each write is news, also if nobody has read the last one. That there
+/// is room is news only once a full pipe has some again.
+#[test]
+fn a_pipe_says_how_often_there_was_news() {
+    on("a_pipe_says_how_often_there_was_news", 1, |program| {
+        let [readers, writers] = [Side::Readers, Side::Writers].map(Some);
+        let mut news = News(program.news());
+        program.writes(Begins::New, b'a', 8);
+        news.since(program, "somebody writes", readers);
+        program.writes(Begins::New, b'a', 8);
+        news.since(program, "somebody writes once more", readers);
+        program.reads(Begins::New, 4);
+        news.since(program, "a part is read, and there was room before", None);
+        program.reads(Begins::New, 100);
+        news.since(program, "all is read, and there was room before", None);
+        program.writes(Begins::New, b'a', FULL);
+        news.since(program, "it's full", readers);
+        program.reads(Begins::New, 1);
+        news.since(program, "a byte is read, and no page is free", None);
+        program.reads(Begins::New, PAGE);
+        news.since(program, "a page is free again", writers);
+        program.reads(Begins::New, FULL);
+        news.since(program, "it's empty", None);
+        let Ends { reader, writer } = program.ends();
+        writer.close(&mut program.at.lend());
+        news.since(program, "nobody writes any more", readers);
+        reader.close(&mut program.at.lend());
+        news.since(program, "nobody reads any more", writers)
+    })
 }
