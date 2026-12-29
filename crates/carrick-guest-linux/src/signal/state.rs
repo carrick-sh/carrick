@@ -958,6 +958,17 @@ impl<S: Sys> Signals<S> {
         let is_one = nth <= ahead.last || wrong!(AWalkFollowsNewThreads);
         is_one.then_some((nth, one))
     }
+    /// Whoever leaves holds everything back. Of those behind `nth`, this is the last one, or it's `nth` itself. Only a planted mistake asks.
+    fn last_that_leaves(&self, nth: Nth) -> Nth {
+        let (mut last, mut next) = (nth, nth.after());
+        while let Some((&who, one)) = next.and_then(|from| self.each.starting_at(&from)) {
+            if one.held_back == SignalSet::EVERY {
+                last = who
+            }
+            next = who.after()
+        }
+        last
+    }
     /// Takes these from the first of those, and says who comes behind it. `None` if there is nobody any more.
     fn clears_one(&mut self, ahead: Ahead, gone: SignalSet) -> Option<Ahead> {
         let (nth, _) = self.first_of(ahead)?;
@@ -1649,6 +1660,11 @@ impl<S: Sys> OfProcess<S> {
     /// A leaving thread's signal state goes, once it has [handed over](Self::hands_over) what it had.
     pub(crate) fn thread_goes(&self, at: &mut At<'_, impl Level>, nth: Nth, numbered: Numbered) {
         let gone = self.all.with(at, |all, at| {
+            let nth = if wrong!(TheLastToLeaveGoes) {
+                all.last_that_leaves(nth)
+            } else {
+                nth
+            };
             let gone = all.each.remove(&nth);
             if let Some(gone) = &gone
                 && numbered == Numbered::AsItsProcess

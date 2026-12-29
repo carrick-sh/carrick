@@ -113,10 +113,15 @@ carrick_wire::mistakes! {
     /// A thread was told of a signal and holds it back before it has looked. No other thread hears of it.
     NobodyAnswersAfterABlock => ["carrick-guest-linux signal::state::tests::walks_that_take_turns_miss_nobody" says "a signal waits, and nobody will hear of it"];
     /// A thread that has begun to leave still says that it takes signals. A walk tells it and nobody else, and then it has gone.
-    TheDeadStillAnswer => ["carrick-guest-linux signal::state::tests::walks_that_take_turns_miss_nobody" says "a signal waits, and nobody will hear of it"];
+    TheDeadStillAnswer => [
+        "carrick-guest-linux signal::state::tests::walks_that_take_turns_miss_nobody" says "a signal waits, and nobody will hear of it",
+        "carrick-guest-linux signal::state::tests::each_order_of_leaving_misses_nobody" says "a signal waits, and nobody will hear of it"];
+    /// Several threads leave at once, and one has gone. The last one of them loses its place instead, as if that one always went first.
+    TheLastToLeaveGoes => ["carrick-guest-linux signal::state::tests::each_order_of_leaving_misses_nobody" says "an earlier one goes first: who has a place"];
     /// A thread blocks or leaves while a process-directed signal waits, and nobody tells an eligible sibling.
     NobodyPassesItOn => [
         "carrick-guest-linux signal::state::tests::walks_that_take_turns_miss_nobody" says "a signal waits, and nobody will hear of it",
+        "carrick-guest-linux signal::state::tests::each_order_of_leaving_misses_nobody" says "a signal waits, and nobody will hear of it",
         "carrick-guest-linux signal::state::tests::a_thread_made_beside_a_walk_misses_nothing" says "a new thread never hears of",
         "carrick-ladder threads::whoever_was_told_holds_it_back" says "all paths passed the signal on"];
     /// A thread that leaves may be told of a signal until it has gone. Its sibling has joined it and holds that signal back, and the process dies.
