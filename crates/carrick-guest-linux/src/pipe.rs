@@ -30,7 +30,7 @@ use carrick_linux_abi::{
     Access, CloseOnExec, ControlNumber, Cpu, Errno, Fd, FdWord, OpenFlag, PipeFlags, PipeSize,
     PollEvent, PollEvents,
 };
-use carrick_mem::{NoMemory, Ref, Sys, Tally, Transfer, UserRange};
+use carrick_mem::{Ref, Sys, TakeError, Tally, Transfer, UserRange};
 use carrick_sync::{
     At, Current, Drain, Ended, Law, Level, Locked, MayWaitForever, ObjectL, SizeL, Top, Until,
 };
@@ -62,7 +62,7 @@ impl<S: Sys> Pipes<S> {
         &'static self,
         at: &mut At<'_, Top>,
         by: &Ref<Tally<S>>,
-    ) -> Result<(Reading<S>, Writing<S>), NoMemory> {
+    ) -> Result<(Reading<S>, Writing<S>), TakeError> {
         let (end, other) = self.all.open(at, Pages(PipeSize::FIRST.pages()), by)?;
         let id = self.next.with(at, |next, _| {
             let id = *next;

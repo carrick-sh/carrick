@@ -12,4 +12,8 @@ runner = "scripts/run-test.sh"
 # The kernel needs an ARMv8.1 CPU, so an atomic operation is one instruction. Without this, each is a loop of
 # two, and a CPU can be shut out of it. `RUSTFLAGS` in the environment replaces this line: say it there too.
 [target.aarch64-unknown-none-softfloat]
-rustflags = ["-C", "target-feature=+lse"]
+rustflags = ["-C", "target-feature=+lse", "-C", "force-unwind-tables=yes"]
+# Every kernel is compiled with tables for its stacks, and `build/kernel-file.rs` keeps them only in a file with names. The compiler makes
+# slightly other code with them than without: once it was `lea` instead of `add`. And both files have to be the same kernel (#5429).
+[target.x86_64-unknown-none]
+rustflags = ["-C", "force-unwind-tables=yes"]
