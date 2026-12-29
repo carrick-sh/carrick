@@ -6,8 +6,8 @@ use gimli::{
     AttributeValue, DebugInfoOffset, Dwarf, EndianArcSlice, LittleEndian, Reader, SectionId, Unit,
     UnitRef,
     constants::{
-        DW_AT_abstract_origin, DW_AT_decl_file, DW_AT_decl_line, DW_AT_name, DW_AT_specification,
-        DW_TAG_subprogram,
+        DW_AT_abstract_origin, DW_AT_artificial, DW_AT_decl_file, DW_AT_decl_line, DW_AT_name,
+        DW_AT_specification, DW_TAG_subprogram,
     },
 };
 use std::{collections::BTreeMap, fmt, path::PathBuf, sync::Arc};
@@ -192,13 +192,15 @@ impl Functions {
         }
         Ok(Functions { dwarf, units })
     }
-    /// Whether any function has a name and no file.
+    /// Whether any function of the source has a name and no file. The compiler makes some by itself, on arm64 from code that several functions
+    /// share, and marks them. DWARF 5, 2.11. The source has no place for those.
     fn lack_a_file(&self) -> Result<bool, gimli::Error> {
         for unit in self.units.values() {
             let mut all = unit.entries();
             while let Some(one) = all.next_dfs()? {
                 let is_named = one.tag() == DW_TAG_subprogram && one.attr(DW_AT_name).is_some();
-                if is_named && one.attr(DW_AT_decl_file).is_none() {
+                let is_of_the_source = is_named && one.attr(DW_AT_artificial).is_none();
+                if is_of_the_source && one.attr(DW_AT_decl_file).is_none() {
                     return Ok(true);
                 }
             }
@@ -289,5 +291,37 @@ mod tests {
         assert_eq!(at(Call::BackTo(border)), ["calls"], "who made the call");
         assert_eq!(at(Call::At(border)), ["behind"]);
         assert_eq!(at(Call::At(KernelVa(CODE_AT + 8))), [""; 0]);
+    }
+    /// An arm64 kernel has functions that the compiler made by itself. Its names are good all the same.
+    #[test]
+    fn only_a_function_of_the_source_needs_a_file() {
+        use gimli::{Encoding, Format, constants::DW_AT_artificial, write};
+        let lacks = |is_made: bool| {
+            let encoding = Encoding {
+                format: Format::Dwarf32,
+                version: 4,
+                address_size: 8,
+            };
+            let mut dwarf = write::Dwarf::new();
+            let unit = write::Unit::new(encoding, write::LineProgram::none());
+            let unit = dwarf.units.add(unit);
+            let unit = dwarf.units.get_mut(unit);
+            let function = unit.add(unit.root(), DW_TAG_subprogram);
+            let function = unit.get_mut(function);
+            function.set(DW_AT_name, write::AttributeValue::String(b"shared".into()));
+            if is_made {
+                function.set(DW_AT_artificial, write::AttributeValue::Flag(true))
+            }
+            let mut sections = write::Sections::new(write::EndianVec::new(LittleEndian));
+            dwarf.write(&mut sections).expect("a file's names");
+            let read = Dwarf::load(|id| {
+                let bytes = sections.get(id).map_or(&[][..], |section| section.slice());
+                Ok::<_, gimli::Error>(EndianArcSlice::new(Arc::from(bytes), LittleEndian))
+            });
+            let functions = read.and_then(|read| Functions::of(Arc::new(read)));
+            functions.and_then(|all| all.lack_a_file())
+        };
+        assert_eq!(lacks(false), Ok(true), "one of the source");
+        assert_eq!(lacks(true), Ok(false), "one that the compiler made");
     }
 }
