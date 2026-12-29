@@ -15,13 +15,16 @@
 # record. A name in these lists that no file has is an error, or a part might ask for no file, and cargo would run them all.
 set -eu
 cd "$(dirname "$0")/.."
-parts="memory native programs ladder kernel turns models guests others"
-memory="fake_linux fake_memory"
-native="linux native stumble"
+parts="memory native programs ladder kernel pages turns models guests others"
+memory="fake_linux fake_memory habits beside"
+native="linux native stumble frames stacks space"
 programs="children embedder forms jobs ladder line slice3 streams"
 kernel="carrick-kernel"
-models="::ships::"
+pages1="model::memory::"
+pages2="model::pockets::"
+sleeps="model::sleeps::"
 turns="::turns::"
+models="::ships::"
 guests="carrick-bare carrick-guest-linux carrick-kvm"
 part=${1-}
 
@@ -55,9 +58,12 @@ has_tests() {
     }
 }
 check_kernel() {
-    has_tests "no test has the first word" "$models"
-    has_tests "no other test has the second word" --skip "$models" "$turns"
-    has_tests "every test has one of them" --skip "$models" --skip "$turns"
+    has_tests "no test has the first word" "$pages1"
+    has_tests "no other test has the second word" --skip "$pages1" "$pages2"
+    has_tests "no other test has the third word" --skip "$pages1" --skip "$pages2" "$sleeps"
+    has_tests "no other test has the fourth word" --skip "$pages1" --skip "$pages2" --skip "$sleeps" "$turns"
+    has_tests "no other test has the fifth word" --skip "$pages1" --skip "$pages2" --skip "$sleeps" --skip "$turns" "$models"
+    has_tests "every test has one of them" --skip "$pages1" --skip "$pages2" --skip "$sleeps" --skip "$turns" --skip "$models"
 }
 case $part in
 parts)
@@ -78,15 +84,21 @@ memory | native | programs | ladder)
     ;;
 kernel)
     check_kernel
-    tests -p "$kernel" --all-targets -- --skip "$models" --skip "$turns"
+    tests -p "$kernel" --all-targets -- --skip "$pages1" --skip "$pages2" --skip "$sleeps" --skip "$turns" --skip "$models"
+    ;;
+pages)
+    check_kernel
+    tests -p "$kernel" --all-targets -- "$pages1"
+    tests -p "$kernel" --all-targets -- --skip "$pages1" "$pages2"
     ;;
 turns)
     check_kernel
-    tests -p "$kernel" --all-targets -- --skip "$models" "$turns"
+    tests -p "$kernel" --all-targets -- --skip "$pages1" --skip "$pages2" "$sleeps"
+    tests -p "$kernel" --all-targets -- --skip "$pages1" --skip "$pages2" --skip "$sleeps" "$turns"
     ;;
 models)
     check_kernel
-    tests -p "$kernel" --all-targets -- "$models"
+    tests -p "$kernel" --all-targets -- --skip "$pages1" --skip "$pages2" --skip "$sleeps" --skip "$turns" "$models"
     ;;
 guests)
     set --
