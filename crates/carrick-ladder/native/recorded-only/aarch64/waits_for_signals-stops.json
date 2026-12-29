@@ -1,7 +1,7 @@
 {
   "program": "waits_for_signals",
   "arch": "aarch64",
-  "program_sha256": "8fe0c23100c34cda18532d093c605c5fc417da30cec2cb3ac58712275375565a",
+  "program_sha256": "7f782f1bf2ae400c9d7668d1db712273e69d65d7e03ed39df41ae951413b4ec5",
   "args": [
     "stops"
   ],

@@ -1,7 +1,7 @@
 {
   "program": "told_with_signals",
   "arch": "aarch64",
-  "program_sha256": "8a8ce788f1cfc411a69c529e5c90d57e42d92c679a1cd1582ecb4d9577df9892",
+  "program_sha256": "2e7569c370a34ed288b1734eec6aba0f896b285f75e4307db2ef70b6e39e353a",
   "args": [
     "full"
   ],
@@ -21,7 +21,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "2f6d8e309cd4444362ee8f3009ab83c506f73ceb7b0066b31fb8258392e52e4d",
+    "by_sha256": "523f6ab0e6d154bc68460d6fd32133782446cb693eda67dd8431f406cb012f5c",
     "noticed": [
       64,
       95,

@@ -36,10 +36,11 @@ pub const PROGRAM: Program = Program::manual(
                 args: &["last"],
                 ..WAITS.case
             },
-            lacks: Some(Missing {
-                place: Lacks::Everywhere,
+            due: Due::Later {
+                slice: Slice(5),
+                until: Until::AProgramNeedsIt,
                 why: "carrick begins with the thread that was made first, on purpose, and Linux with the one that got the last signal",
-            }),
+            },
             ..WAITS
         },
         Facts {
