@@ -156,8 +156,8 @@ fn measures() -> Result<(), String> {
 /// What nobody can see in the table.
 const ON_A_MAC: &str = "
 A Mac can't tell that a CPU sleeps. Such a CPU counts as in the kernel, and `idle` is always 0.
-A look may see too little of whoever waits for a lock, or `dtrace` too much. In 7 runs of `shells-8` with both, and of no other program, waiting for a \
-lock was 69.4 % of the looks (68.7 to 70.5) and 76.1 % of what `dtrace` saw (75.0 to 77.5). Nobody knows yet which of them is right.";
+A look may see too little of whoever waits for a lock, or `dtrace` too much. In 7 runs of eight \
+shells that fork all the time, and of no other program, waiting for a lock was 69.4 % of the looks (68.7 to 70.5) and 76.1 % of what `dtrace` saw (75.0 to 77.5). Nobody knows yet which of them is right.";
 fn once(machine: Machine, cpus: u32, work: &Work, rate: Rate) -> Result<Ran, String> {
     let launch = match work {
         Work::Nothing(_) => None,
