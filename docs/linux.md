@@ -822,7 +822,7 @@ Nobody has chosen these for good. Don't rely on them.
 
 - **How far an arm64 CPU has come in the page tables.**
   After a mistake about memory, the two lowest bits of the syndrome in a handler's context say that. For a page of the program's own the number can be another one than on Linux. There it isn't the same each time either: in one run of a program, Linux 7.0 said 0, 1 and 3 for the same kind of mistake.
-  *Why:* It depends on which tables a kernel has filled by then, and each does that in its own time.
+  *Why:* On carrick it's the level at which carrick's own tables end. It depends on which tables a kernel has filled by then, and each does that in its own time.
 
 - **A signal that stops a process.**
   `kill` answers ENOSYS for SIGSTOP, SIGTSTP, SIGTTIN and SIGTTOU, unless whoever would get one ignores it, holds it back or is process 1. Nothing ever stops, so SIGCONT does nothing. `clone` takes one of the four as the child's last signal. When the child ends, its parent goes on, and the signal is lost. On Linux the parent stops.

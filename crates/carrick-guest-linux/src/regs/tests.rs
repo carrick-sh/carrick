@@ -6,7 +6,7 @@ use carrick_wire::x86::XSave;
 
 const AT: u64 = 0x40_1234;
 const TOUCHED: u64 = 0x7000_0128;
-/// Of the mistake before this one.
+/// Of the mistake before this one. Each CPU's test gives it an address.
 const BEFORE: LastFault = LastFault {
     cause: Cause(14 << 32 | 4),
     address: Word::ZERO,
@@ -160,7 +160,12 @@ fn an_older_mistake_that_is_masked_doesnt_count() {
 
 #[test]
 fn each_mistake_has_its_signal_on_arm64() {
-    let mistake = |trouble| says(arm64_impl::mistake(AT.into(), trouble, BEFORE));
+    const TOUCHED_BEFORE: u64 = 0x7000_0568;
+    let before = LastFault {
+        address: Word::from(TOUCHED_BEFORE),
+        ..BEFORE
+    };
+    let mistake = |trouble| says(arm64_impl::mistake(AT.into(), trouble, before));
     let class = |class: u64, rest: u64| class << 26 | 1 << 25 | rest;
     let cpu = |fault, cause| Trouble::Cpu(fault, Cause(cause));
     let data = class(0x24, 7);
@@ -219,6 +224,6 @@ fn each_mistake_has_its_signal_on_arm64() {
         );
     }
     let breakpoint = cpu(UserFault::Breakpoint, class(0x3c, 1000));
-    let want = wants(5, 1, AT, BEFORE.cause.0, 0);
+    let want = wants(5, 1, AT, before.cause.0, TOUCHED_BEFORE);
     assert_eq!(mistake(breakpoint), want, "a breakpoint");
 }
