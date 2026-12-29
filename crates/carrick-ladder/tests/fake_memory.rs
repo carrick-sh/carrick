@@ -6059,8 +6059,8 @@ fn pocket_used_pages_are_zeroed() {
 
 /// A page that comes back stays with its CPU: whoever takes one next there has it, zeroed, and the table agrees with what is out.
 ///
-/// What it costs: no hold of a lock to take one that is there, and one hold for each drain, however many pages come back. That one says
-/// that all is back. Only a full pocket needs one more for each half of itself.
+/// What it costs: no hold of a lock to take one that is there, and none for one that comes back. Only a full pocket needs one for each half of
+/// itself.
 #[test]
 fn a_page_comes_back_into_a_pocket() {
     alone("a_page_comes_back_into_a_pocket", || {
@@ -6079,7 +6079,7 @@ fn a_page_comes_back_into_a_pocket() {
                 });
                 holds
             };
-            assert_eq!(back(cx, vec![page]), 1, "holds for a page that comes back");
+            assert_eq!(back(cx, vec![page]), 0, "holds for a page that comes back");
             assert_eq!(finding(cx), Ok(()), "with a page back in the pocket");
             let (page, holds) = OneEach::holds_of(|| take(cx));
             assert_eq!(holds, 0, "holds to take a page that is there");
@@ -6093,12 +6093,12 @@ fn a_page_comes_back_into_a_pocket() {
             assert_eq!(seen, [0; PAGE], "somebody else's bytes");
             let (more, holds) = OneEach::holds_of(|| (0..6).map(|_| take(cx)).collect());
             assert_eq!(holds, 0, "holds to take six that are there");
-            assert_eq!(back(cx, more), 1, "holds for six pages that come back");
+            assert_eq!(back(cx, more), 0, "holds for six pages that come back");
             // Seven are in it again. The other seven take a refill.
             let more: Vec<_> = (0..14).map(|_| take(cx)).collect();
             assert_eq!(finding(cx), Ok(()), "with 15 pages out");
             // The pocket has one, and eight have room. So the next one finds it full, and so does each fourth one after that.
-            assert_eq!(back(cx, more), 1 + 2, "holds for 14 pages that come back");
+            assert_eq!(back(cx, more), 2, "holds for 14 pages that come back");
             assert_eq!(finding(cx), Ok(()), "after a full pocket");
             frames.empty_pocket(&mut cx.at.lend());
             OneEach::set_pocket_limit(Pages(0));
@@ -6264,6 +6264,28 @@ fn what_is_in_a_pocket_counts_as_free() {
 }
 static BEFORE: AtomicUsize = AtomicUsize::new(0);
 static IS_OVER: AtomicBool = AtomicBool::new(false);
+
+/// It says nothing of what is on its way, because whoever wants that waits for its answer. So a look at what it says shows nothing, and the check of a
+/// test build looks at its list.
+#[test]
+fn a_cpu_with_a_pocket_has_nothing_on_its_way() {
+    stops(
+        "a_cpu_with_a_pocket_has_nothing_on_its_way",
+        "PAGE: a CPU goes on, and memory is still on its way there",
+        || {
+            once(8 << 20, |cx| {
+                let frames = &OneEach::memory().frames;
+                OneEach::keeps(Pieces(4));
+                drop(frames.take(&mut cx.at).expect("room"));
+                cx.drain();
+                assert!(!frames.pocket_mask(&mut cx.at).is_empty(), "it has none");
+                frames.check_all_is_back();
+                drop(frames.take(&mut cx.at).expect("room"));
+                frames.check_all_is_back()
+            })
+        },
+    )
+}
 
 /// Half of the memory is free, and no two pages of that are neighbours. So whoever wants two of them finds none, and asks each CPU that has let go of
 /// something since the last time. That's one question for each such wish, and none if the CPU has slept meanwhile.

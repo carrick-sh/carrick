@@ -1283,6 +1283,31 @@ carrick_wire::mistakes! {
     /// A full pocket gives all of its pieces back. So the next ones that its CPU wants come from the heap again.
     AFullPocketGivesAllPieces => ["carrick-ladder a_pocket_keeps_16_pieces_of_a_size"
         says "holds for 40 pieces that come back"];
+    /// A CPU with a pocket says too that something is on its way. So each drain ends with a hold that nobody needs.
+    APocketsCpuGivesToo => [
+        "carrick-ladder holds::whoever_goes_by_the_limit_on_open_files_takes_no_lock_for_it"
+            says "how often `open` takes the kernel's lock"];
+    /// A CPU takes back the bit of its pocket while its list still has a page. Whoever has asked it hears that there is no memory.
+    TheBitGoesBeforeTheList => [
+        "carrick-kernel model::marked::many::a_page_is_on_the_list_of_a_cpu_with_a_pocket"
+            says "no memory, and a page was on its way",
+        "carrick-kernel model::marked::ships::a_page_is_on_the_list_of_a_cpu_with_a_pocket"
+            says "no memory, and a page was on its way"];
+    /// A list has only one owner now, so a page that was left behind there can come back. Its CPU has a pocket, and tells nobody.
+    APocketsCpuHidesAList => [
+        "carrick-kernel model::marked::many::a_list_becomes_alone_on_a_cpu_with_a_pocket"
+            says "no memory, and a list had become alone",
+        "carrick-kernel model::marked::ships::a_list_becomes_alone_on_a_cpu_with_a_pocket"
+            says "no memory, and a list had become alone"];
+    /// All that a refused program had is back, and the CPU where its space went has a pocket, and tells nobody.
+    APocketsCpuHidesANote => [
+        "carrick-kernel model::marked::many::a_space_goes_on_a_cpu_with_a_pocket"
+            says "a thread sleeps for ever",
+        "carrick-kernel model::marked::ships::a_space_goes_on_a_cpu_with_a_pocket"
+            says "a thread sleeps for ever"];
+    /// A CPU with a pocket goes to sleep, and something is still on its list. Nobody notices, because only `gives` is looked at.
+    OnlyTheBitSaysWhatIsOnItsWay => ["carrick-ladder a_cpu_with_a_pocket_has_nothing_on_its_way"
+        says "and should stop with"];
     /// Whoever finds no memory needs 4 KiB of the stack to empty the pocket, and the call may have used more than half of it already.
     APocketNeedsMuchStack => ["carrick-ladder memory_may_run_out_anywhere" says "fresh at Execve: a thread used"];
     /// A CPU has a pocket again as soon as it looks at what others want. So whoever wants a long run asks it each time, though it has let go of
