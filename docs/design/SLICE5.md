@@ -617,7 +617,17 @@ impl<S: Sys> Observer<Marks> for Item<S> { type Ref = Ref<Item<S>>; fn granted(t
 - **Which one has won is a number that the caller knows.** The list has the last one first. So the body counts back from how many have joined.
 - **A result that nobody has fetched** is forgotten at the join, behind that look at the mark. Whoever isn't joined, because the wait is decided already, forgets it too: otherwise a program's poll could later take an answer from a wait before. The model `old_result_of_a_watch_that_never_joined` found that. Today it is a walk of its own through the set. If it came before the look at the mark, a watch that is listed twice and was granted in between would lose the very result that has won the wait.
 
-**A signal that waits already as the wait begins.** Every gate and every watch is asked first, and only then does an alert count. `wait_any` does so today, because Linux says "ready" before "interrupted". For a futex wait whose wall time has passed too, real Linux is asked before the code: a thread makes such calls while signals rain on it, and the question is whether one of them ever says EINTR. The answer becomes a row here, and a line in the program's facts.
+**A signal that waits already as the wait begins.** Every gate and every watch is asked first, and only then does an alert count. `wait_any` does so today, because Linux says "ready" before "interrupted". For a futex wait whose time is over already, real Linux was asked (6.12, x86-64, 200 calls of each; a tracer posted the signal as the call began, so it was surely there):
+
+| The call, with a signal that waits | Linux says |
+|---|---|
+| A futex wait until a moment that is over, on the wall clock or the monotonic one | ETIMEDOUT, each time |
+| A futex wait where another number stands | EAGAIN, each time |
+| A sleep until a moment that is over | 0, each time |
+| A futex wait or a sleep *for* no time | EINTR, nearly always |
+| `ppoll` for no time, with nothing ready | EINTR, each time |
+
+So a moment that is over is looked at before a signal, as every gate is here, and after the number. The wall clock's alarm in the set does that by itself. **On the monotonic clock carrick says EINTR today** *(code: `futex.rs`, `FutexTime::Moment`)*: layer 2 looks at that time too, in the hold in which it looks at the number. For how long somebody waits is another matter: that time is never over as the call begins, and `EINTR` is right.
 
 **It may run with a file's position or size held.** `join` and `leave` want `At<ChangeL>`, and not the token for "no lock held". Whoever holds a position or a size can lend that. It can't be `At<Drain>`: the walk over a set gives its CPU away after 64 watches *(code: 5.6)*, and nobody may do that with a spinlock held. Giving the CPU away with a position held is right. Others who want that position sleep until it's free, as they do while its holder waits for a full pipe, and a kill ends their wait. It costs those in that line one turn of the CPU for each 64 watches. `MayWaitForever` still says who may wait for ever at all.
 
