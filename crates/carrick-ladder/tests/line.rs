@@ -524,16 +524,26 @@ fn kill_then_wait_with_unread_output() {
         }
     })
 }
-/// Somebody reads its output slowly, or goes on reading only after the kill. In each round, less of it is left then:
-/// from more than a pipe holds down to nothing. So the program waits for the reader, or it has ended by itself and its
+/// Reads in small pieces, until it has all of this or nothing more comes.
+fn in_pieces(from: &mut impl Read, got: &mut Vec<u8>) {
+    let mut piece = [0; 100];
+    while let Ok(len @ 1..) = from.read(&mut piece) {
+        got.extend_from_slice(&piece[..len])
+    }
+}
+/// The kill comes while somebody reads its output, or before they go on with that. In each round, less of it is left then:
+/// from twice what a pipe holds down to nothing. So the program waits for the reader, or it has ended by itself and its
 /// last bytes wait, or all of it is in the pipe. In any case, what came is what it wrote, and if some is missing, the
 /// host says so.
+///
+/// The two wait for each other, so it doesn't matter how fast they are (#5491): whoever reads beside the kill has a third of
+/// the rest before it, and takes the last third only once the kernel has heard it.
 #[test]
-fn a_kill_beside_a_slow_reader() {
+fn a_kill_beside_a_reader() {
     alone(|| {
         let wanted = pages();
         let machine = machine();
-        for rest in (0..72_000).rev().step_by(1_000) {
+        for rest in (0..144_000).rev().step_by(2_000) {
             let running = machine.run(LaunchSpec {
                 stdout: Stdio::Piped,
                 ..program("toy_pages")
@@ -544,24 +554,21 @@ fn a_kill_beside_a_slow_reader() {
             reader.read_exact(&mut got).expect("it writes that much");
             // Meanwhile it writes as much as it can.
             says(&machine, "toy_pages", &wanted);
-            let (goes, waits) = mpsc::channel();
+            let after = rest / 2_000 % 2 == 0;
+            let (reads, is_reading) = mpsc::channel();
+            let (killed, is_killed) = mpsc::channel();
             let reads = thread::spawn(move || {
-                waits.recv().expect("somebody says it");
-                let mut piece = [0; 100];
-                while let Ok(len @ 1..) = reader.read(&mut piece) {
-                    got.extend_from_slice(&piece[..len]);
-                    thread::yield_now()
-                }
+                let third = if after { 0 } else { rest as u64 / 3 };
+                in_pieces(&mut reader.by_ref().take(third), &mut got);
+                reads.send(()).expect("somebody waits for it");
+                in_pieces(&mut reader.by_ref().take(third), &mut got);
+                is_killed.recv().expect("somebody says it");
+                in_pieces(&mut reader, &mut got);
                 got
             });
-            let after = rest / 1_000 % 2 == 0;
-            if !after {
-                goes.send(()).expect("it waits");
-            }
+            is_reading.recv().expect("it gets there");
             running.kill().expect("the kernel hears it");
-            if after {
-                goes.send(()).expect("it waits");
-            }
+            killed.send(()).expect("it waits");
             let output = running.wait_with_output().expect("it was running");
             let got = reads.join().expect("no panic");
             assert!(wanted.starts_with(&got), "something else came");
