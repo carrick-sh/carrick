@@ -1232,6 +1232,7 @@ fn a_mount_crosses_both_ways() {
                 cx.at,
                 top.clone(),
                 Name::new(b"sub").unwrap(),
+                None,
                 inner_root,
                 Writable::Yes,
             )
@@ -1352,6 +1353,7 @@ fn a_mount_is_by_folder_and_name_not_file_id() {
                 cx.at,
                 dir.clone(),
                 Name::new(b"a").unwrap(),
+                None,
                 root_of(&over),
                 Writable::No,
             )
@@ -1404,6 +1406,7 @@ fn stacked_mounts_show_the_top_one() {
                 cx.at,
                 top.clone(),
                 Name::new(b"sub").unwrap(),
+                None,
                 root_of(&first),
                 Writable::No,
             )
@@ -1413,6 +1416,7 @@ fn stacked_mounts_show_the_top_one() {
                 cx.at,
                 top.clone(),
                 Name::new(b"sub").unwrap(),
+                None,
                 root_of(&second),
                 Writable::Yes,
             )
@@ -1461,12 +1465,12 @@ fn mounts_enforce_max_limit() {
         let name = Name::new(b"m").unwrap();
         for _ in 1..Mounts::<Fake>::MAX_MOUNTS {
             mounts
-                .mount(cx.at, top.clone(), name, root.clone(), Writable::No)
+                .mount(cx.at, top.clone(), name, None, root.clone(), Writable::No)
                 .expect("under MAX_MOUNTS");
         }
         assert_eq!(mounts.count(), Mounts::<Fake>::MAX_MOUNTS);
         assert_eq!(
-            mounts.mount(cx.at, top, name, root, Writable::No),
+            mounts.mount(cx.at, top, name, None, root, Writable::No),
             Err(MountError::TooMany),
             "exceeding MAX_MOUNTS is refused"
         );
@@ -1493,6 +1497,7 @@ fn a_mount_matches_folder_and_name() {
                 cx.at,
                 top.clone(),
                 Name::new(b"sub").unwrap(),
+                None,
                 root,
                 Writable::No,
             )
@@ -1781,6 +1786,7 @@ mod made_up_tests {
                     cx.at,
                     top.clone(),
                     Name::new(b"toy").unwrap(),
+                    None,
                     toy_root,
                     Writable::No,
                 )
@@ -1906,14 +1912,56 @@ mod made_up_tests {
                 cx.at,
                 m.root(),
                 Name::new(b"x").unwrap(),
+                None,
                 n2.clone(),
                 Writable::No,
             );
             assert_eq!(
                 err,
                 Err(carrick_files::MountError::HasBirth),
-                "mounting on a folder with a birth must be refused"
+                "mounting inside a folder with a birth must be refused"
             );
+            // Mounting ON a child whose key carries a birth (inside a birth-less made-up root,
+            // like `/proc/<pid>`) is also refused (#5480 P1).
+            let err_covered = mounts.mount(
+                cx.at,
+                toy.clone(),
+                Name::new(b"7").unwrap(),
+                Some(&n1),
+                n2.clone(),
+                Writable::No,
+            );
+            assert_eq!(
+                err_covered,
+                Err(carrick_files::MountError::HasBirth),
+                "mount on child with birth must be refused"
+            );
+            // Mounting on a made-up parent without supplying the covered node is also refused.
+            let err_missing = mounts.mount(
+                cx.at,
+                toy.clone(),
+                Name::new(b"7").unwrap(),
+                None,
+                n2.clone(),
+                Writable::No,
+            );
+            assert_eq!(
+                err_missing,
+                Err(carrick_files::MountError::HasBirth),
+                "mount on made-up folder without covered node must be refused"
+            );
+            // Mounting on a birth-less child inside a made-up folder (like `/proc/sys`) succeeds.
+            let extra = make_toy_node(cx.at, Key::row(ROW_ROOT));
+            mounts
+                .mount(
+                    cx.at,
+                    toy,
+                    Name::new(b"sub").unwrap(),
+                    Some(sub.node()),
+                    extra,
+                    Writable::No,
+                )
+                .expect("mount on birth-less made-up child succeeds");
         });
     }
 
@@ -2758,6 +2806,7 @@ mod made_up_tests {
                 _: &mut At<'_, Drain>,
                 by: &Asker<'_, S>,
                 _: Key,
+                _: carrick_files::Asks,
             ) -> Result<(), FileEnd> {
                 self.allow(by)
             }
@@ -2933,7 +2982,10 @@ mod made_up_tests {
             ));
             let mut s = Shown::new();
             assert!(matches!(s.fill(&file, cx.at, &good), Err(FileEnd::Gone)));
-            assert!(matches!(file.alive(cx.at, &good), Err(FileEnd::Gone)));
+            assert!(matches!(
+                file.alive(cx.at, &good, carrick_files::Asks::Stands),
+                Err(FileEnd::Gone)
+            ));
             assert!(matches!(
                 link.target(cx.at, &good, Until::default()),
                 Err(FileEnd::Gone)

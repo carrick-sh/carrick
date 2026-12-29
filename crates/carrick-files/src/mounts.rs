@@ -150,21 +150,30 @@ impl<S: Sys> Mounts<S> {
         1usize.saturating_add(self.others.len())
     }
 
-    /// Mounts `root` on entry `name` inside folder `parent`.
+    /// Mounts `root` on entry `name` inside folder `parent`, covering `covered` when `parent` is a
+    /// made-up folder.
     ///
     /// If another mount already covers `(parent, name)`, the newer mount stacks on top of it
     /// and is returned by [`lookup`](Self::lookup). Refuses with [`MountError::HasBirth`] when
-    /// `parent` carries a birth, and with [`MountError::TooMany`] once [`MAX_MOUNTS`](Self::MAX_MOUNTS)
+    /// `parent` or `covered` carries a birth (or when `parent` is a made-up folder and `covered`
+    /// is not supplied), and with [`MountError::TooMany`] once [`MAX_MOUNTS`](Self::MAX_MOUNTS)
     /// are present.
     pub fn mount<H: MayAllocate>(
         &mut self,
         at: &mut At<'_, H>,
         parent: Place<S>,
         name: Name<'_>,
+        covered: Option<&Node<S>>,
         root: Node<S>,
         writable: Writable,
     ) -> Result<MountNr, MountError> {
         if parent.node.has_birth() {
+            return Err(MountError::HasBirth);
+        }
+        if !wrong!(MountIgnoresCoveredBirth)
+            && (covered.is_some_and(Node::has_birth)
+                || (parent.node.is_made() && covered.is_none()))
+        {
             return Err(MountError::HasBirth);
         }
         if self.count() >= Self::MAX_MOUNTS {

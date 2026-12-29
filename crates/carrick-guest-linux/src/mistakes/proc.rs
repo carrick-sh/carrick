@@ -8,4 +8,10 @@ carrick_wire::mistakes! {
     ProcAboveUsesCurrentBirth => ["carrick-guest-linux family::tests::proc_all_rows_reject_reused_process_and_thread" says "reused process via above"];
     /// Rows under `task/<U>` check `key.of` too, breaking `U`'s folder when `T` exits while `U` lives.
     TaskRowChecksOuterToo => ["carrick-guest-linux family::tests::proc_all_rows_reject_reused_process_and_thread" says "U keeps answering when T exits"];
+    /// `getcwd` (`Asks::Named`) on `task/<tid>` uses the lenient `Stands` answer instead of checking `inside`.
+    GetcwdUsesStandsOnTaskTid => ["carrick-guest-linux family::tests::proc_all_rows_and_questions_matrix" says "Named on gone task/<tid>"];
+    /// `file_nr` of `/proc/<pid>/task` uses the PID instead of the birth.
+    TaskFileNrUsesNumber => ["carrick-guest-linux family::tests::proc_all_rows_reject_reused_process_and_thread" says "reused process task has distinct FileId"];
+    /// `file_nr` under `task/<tid>` uses the TID instead of the birth.
+    TaskTidFileNrUsesNumber => ["carrick-guest-linux family::tests::proc_all_rows_reject_reused_process_and_thread" says "reused thread task/<tid> has distinct FileId"];
 }

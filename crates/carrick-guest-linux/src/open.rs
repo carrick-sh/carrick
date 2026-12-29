@@ -318,7 +318,7 @@ pub(crate) fn fchdir<S: Sys>(
         .map_err(|why| why.into_early(Errno::ENOTDIR))?;
     if !wrong!(FchdirSkipsAliveCheck) {
         place
-            .alive(cx, me)
+            .alive(cx, me, carrick_files::Asks::Stands)
             .map_err(|why| why.into_early(Errno::ENOTDIR))?;
     }
     goes_into(cx, me, There { place, attr })

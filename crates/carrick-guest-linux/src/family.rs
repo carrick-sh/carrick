@@ -4001,24 +4001,38 @@ pub(crate) struct ProcStat {
     pub(crate) num_threads: u32,
 }
 
+/// Monotonic birth sequence number never given out twice to a process or thread.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Birth(NonZeroU64);
+impl Birth {
+    /// Bare: monotonic birth sequence number.
+    pub(crate) const fn new(raw: NonZeroU64) -> Self {
+        Birth(raw)
+    }
+    /// Bare: monotonic birth sequence number.
+    pub(crate) const fn get(self) -> NonZeroU64 {
+        self.0
+    }
+}
+
 /// A process or thread number paired with its monotonic birth, used across `/proc` calls so
 /// `family.rs` stays independent of `carrick-files` (for `carrick-kernel` models).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ProcNamed {
     /// Bare: process or thread number.
     nr: u32,
-    birth: NonZeroU64,
+    birth: Birth,
 }
 impl ProcNamed {
     /// Bare: process or thread number.
-    pub(crate) const fn new(nr: u32, birth: NonZeroU64) -> Self {
+    pub(crate) const fn new(nr: u32, birth: Birth) -> Self {
         ProcNamed { nr, birth }
     }
     /// Bare: process or thread number.
     pub(crate) const fn nr(self) -> u32 {
         self.nr
     }
-    pub(crate) const fn birth(self) -> NonZeroU64 {
+    pub(crate) const fn birth(self) -> Birth {
         self.birth
     }
 }
@@ -4034,7 +4048,7 @@ pub(crate) struct ProcBatch {
     pub(crate) next_mark: Option<u64>,
 }
 impl ProcBatch {
-    const EMPTY_NAMED: ProcNamed = ProcNamed::new(0, NonZeroU64::MIN);
+    const EMPTY_NAMED: ProcNamed = ProcNamed::new(0, Birth::new(NonZeroU64::MIN));
     const fn empty() -> Self {
         ProcBatch {
             items: [Self::EMPTY_NAMED; 16],
@@ -4061,7 +4075,7 @@ impl<S: Sys> Known<S> {
         let entry = self.people.get(&nr)?;
         match &entry.person {
             Person::Lives { .. } | Person::Left { .. } => {
-                if !wrong!(ANumberIsSomebody) && entry.birth != Some(named.birth()) {
+                if !wrong!(ANumberIsSomebody) && entry.birth != Some(named.birth().get()) {
                     return None;
                 }
                 Some(Checked {
@@ -4075,7 +4089,7 @@ impl<S: Sys> Known<S> {
             Person::Thread { of, nth, .. } => {
                 let ignore = wrong!(ANumberIsSomebody);
                 let ignore_thread = wrong!(AThreadLookIgnoresBirth);
-                if !ignore && !ignore_thread && entry.birth != Some(named.birth()) {
+                if !ignore && !ignore_thread && entry.birth != Some(named.birth().get()) {
                     return None;
                 }
                 let owner = self.people.get(of)?;
@@ -4122,14 +4136,14 @@ impl<S: Sys> Family<S> {
             let entry = known.people.get(&nr)?;
             match &entry.person {
                 Person::Lives { .. } | Person::Left { .. } => {
-                    Some(ProcNamed::new(nr.get(), entry.birth?))
+                    Some(ProcNamed::new(nr.get(), Birth::new(entry.birth?)))
                 }
                 Person::Thread { of, .. } => {
                     let owner = known.people.get(of)?;
                     if !matches!(owner.person, Person::Lives { .. } | Person::Left { .. }) {
                         return None;
                     }
-                    Some(ProcNamed::new(nr.get(), entry.birth?))
+                    Some(ProcNamed::new(nr.get(), Birth::new(entry.birth?)))
                 }
                 Person::Comes | Person::OnlyAName(_) => None,
             }
@@ -4153,15 +4167,18 @@ impl<S: Sys> Family<S> {
                 return Ok(None);
             };
             if tid_nr == checked.owner_pid {
-                return Ok(checked.owner.birth.map(|b| ProcNamed::new(tid_nr.get(), b)));
+                return Ok(checked
+                    .owner
+                    .birth
+                    .map(|b| ProcNamed::new(tid_nr.get(), Birth::new(b))));
             }
             let Some(entry) = known.people.get(&tid_nr) else {
                 return Ok(None);
             };
             match entry.person {
-                Person::Thread { of, .. } if of == checked.owner_pid => {
-                    Ok(entry.birth.map(|b| ProcNamed::new(tid_nr.get(), b)))
-                }
+                Person::Thread { of, .. } if of == checked.owner_pid => Ok(entry
+                    .birth
+                    .map(|b| ProcNamed::new(tid_nr.get(), Birth::new(b)))),
                 Person::Comes
                 | Person::Lives { .. }
                 | Person::Left { .. }
@@ -4352,7 +4369,7 @@ impl<S: Sys> Family<S> {
                     && let Some(birth) = entry.birth
                     && let Some(slot) = batch.items.get_mut(batch.len)
                 {
-                    *slot = ProcNamed::new(pid.get(), birth);
+                    *slot = ProcNamed::new(pid.get(), Birth::new(birth));
                     batch.len = batch.len.saturating_add(1);
                 }
                 let Some(next) = pid.after() else {
@@ -4418,7 +4435,7 @@ impl<S: Sys> Family<S> {
                     if wrong!(TaskListSkipsOnPortion) && after > 0 && !skipped_for_mistake {
                         skipped_for_mistake = true;
                     } else if let Some(slot) = batch.items.get_mut(batch.len) {
-                        *slot = ProcNamed::new(nr.get(), birth);
+                        *slot = ProcNamed::new(nr.get(), Birth::new(birth));
                         batch.len = batch.len.saturating_add(1);
                     }
                 }

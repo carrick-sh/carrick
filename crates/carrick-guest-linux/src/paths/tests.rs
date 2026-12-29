@@ -1037,6 +1037,7 @@ fn how_long_a_ten_name_walk_takes() {
                     by.at,
                     root_place.clone(),
                     name,
+                    None,
                     other_root.clone(),
                     Writable::No,
                 )
@@ -1106,7 +1107,7 @@ fn a_walk_crosses_mounts() {
             };
             let name = Name::new(b"sub").unwrap();
             mounts
-                .mount(by.at, root.clone(), name, on, Writable::Yes)
+                .mount(by.at, root.clone(), name, None, on, Writable::Yes)
                 .unwrap();
             let start = Location {
                 root: root.clone(),
@@ -1238,6 +1239,7 @@ fn a_gone_made_up_folder_refuses_every_walk() {
                     _: &mut At<'_, Drain>,
                     _: &Asker<'_, Fake>,
                     key: Key,
+                    _: carrick_files::Asks,
                 ) -> Result<(), FileEnd> {
                     if key.row == ROOT || self.alive.load(Relaxed) {
                         Ok(())
@@ -1327,7 +1329,7 @@ fn a_gone_made_up_folder_refuses_every_walk() {
                 ));
                 let m = Name::new(b"m").expect("m");
                 mounts
-                    .mount(by.at, root.clone(), m, mounted, Writable::Yes)
+                    .mount(by.at, root.clone(), m, None, mounted, Writable::Yes)
                     .expect("mount");
 
                 // Walk into /m/sub while alive.

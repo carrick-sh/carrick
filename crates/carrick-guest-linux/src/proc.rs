@@ -10,11 +10,11 @@
 //! - Births belong to the process's number and outlive `execve` (including sibling `execve`),
 //!   so an open `/proc/<pid>/...` fd never silently speaks of a stranger if the PID is reused.
 use crate::{
-    family::{Family, ProcNamed, ProcStat},
+    family::{Birth, Family, ProcNamed, ProcStat},
     linux::LinuxThread,
 };
 use carrick_files::{
-    Asker, Attr, FileEnd, FileId, Key, Kind, MadeUp, Mark, More, Name, NameBuf, Named, Node,
+    Asker, Asks, Attr, FileEnd, FileId, Key, Kind, MadeUp, Mark, More, Name, NameBuf, Named, Node,
     OwnerBytes, Portion, RowNr, TreeId, WallTime,
 };
 use carrick_linux_abi::{Device, FileSystem, FileSystemKind, Gid, Mode, Owner, Pid, Uid};
@@ -31,8 +31,35 @@ const PROC_TIME: WallTime = WallTime(1_000_000_000);
 const ROW_ROOT: RowNr = RowNr::new(0);
 const ROW_SELF: RowNr = RowNr::new(1);
 const ROW_PID: RowNr = RowNr::new(2);
+const ROW_PID_STAT: RowNr = RowNr::new(3);
 const ROW_TASK: RowNr = RowNr::new(4);
 const ROW_TID: RowNr = RowNr::new(5);
+const ROW_TID_STAT: RowNr = RowNr::new(6);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProcRow {
+    Root,
+    SelfLink,
+    Pid,
+    PidStat,
+    Task,
+    Tid,
+    TidStat,
+}
+impl ProcRow {
+    fn from_nr(nr: RowNr) -> Option<ProcRow> {
+        match nr {
+            ROW_ROOT => Some(ProcRow::Root),
+            ROW_SELF => Some(ProcRow::SelfLink),
+            ROW_PID => Some(ProcRow::Pid),
+            ROW_PID_STAT => Some(ProcRow::PidStat),
+            ROW_TASK => Some(ProcRow::Task),
+            ROW_TID => Some(ProcRow::Tid),
+            ROW_TID_STAT => Some(ProcRow::TidStat),
+            _ => None,
+        }
+    }
+}
 
 type TextFn<S> = fn(
     &Proc<S>,
@@ -124,10 +151,10 @@ fn static_child<S: Sys>(parent_row: RowNr, name: &[u8]) -> Option<RowNr> {
 }
 
 fn to_proc(n: Named) -> ProcNamed {
-    ProcNamed::new(n.nr(), n.birth())
+    ProcNamed::new(n.nr(), Birth::new(n.birth()))
 }
 fn from_proc(n: ProcNamed) -> Named {
-    Named::new(n.nr(), n.birth())
+    Named::new(n.nr(), n.birth().get())
 }
 
 /// One `/proc` tree per container (bound to its PID namespace [`Family`]).
@@ -171,9 +198,14 @@ impl<S: Sys> Proc<S> {
     fn target_of(key: Key) -> Result<Named, FileEnd> {
         key.inside().or_else(|| key.of()).ok_or(FileEnd::Gone)
     }
-    /// Verifies that the entity `key`'s row is about still exists with its recorded birth.
-    fn check_alive(&self, at: &mut At<'_, Drain>, key: Key) -> Result<(), FileEnd> {
-        let target = Self::target_of(key)?;
+    fn check_entity(&self, at: &mut At<'_, Drain>, target: Named) -> Result<(), FileEnd> {
+        if self.family.proc_check_named(at, to_proc(target)) {
+            Ok(())
+        } else {
+            Err(FileEnd::Gone)
+        }
+    }
+    fn check_outer_for_mistake(&self, at: &mut At<'_, Drain>, key: Key) -> Result<(), FileEnd> {
         if wrong!(TaskRowChecksOuterToo)
             && key.inside().is_some()
             && let Some(outer) = key.of()
@@ -181,10 +213,39 @@ impl<S: Sys> Proc<S> {
         {
             return Err(FileEnd::Gone);
         }
-        if self.family.proc_check_named(at, to_proc(target)) {
-            Ok(())
-        } else {
-            Err(FileEnd::Gone)
+        Ok(())
+    }
+    /// Single decision table for every `/proc` liveness question (`Stands`, `Named`, `Used`)
+    /// across every row, with an exhaustive match and no wildcard arm.
+    fn check_row(&self, at: &mut At<'_, Drain>, key: Key, asks: Asks) -> Result<(), FileEnd> {
+        let row = ProcRow::from_nr(key.row).ok_or(FileEnd::Gone)?;
+        match (row, asks) {
+            (ProcRow::Root | ProcRow::SelfLink, Asks::Stands | Asks::Named | Asks::Used) => Ok(()),
+            (
+                ProcRow::Pid | ProcRow::PidStat | ProcRow::Task,
+                Asks::Stands | Asks::Named | Asks::Used,
+            ) => {
+                let target = key.of().ok_or(FileEnd::Gone)?;
+                self.check_entity(at, target)
+            }
+            (ProcRow::Tid, Asks::Stands) => {
+                self.check_outer_for_mistake(at, key)?;
+                Ok(())
+            }
+            (ProcRow::Tid, Asks::Named) => {
+                if wrong!(GetcwdUsesStandsOnTaskTid) {
+                    return Ok(());
+                }
+                self.check_outer_for_mistake(at, key)?;
+                let target = key.inside().ok_or(FileEnd::Gone)?;
+                self.check_entity(at, target)
+            }
+            (ProcRow::Tid, Asks::Used)
+            | (ProcRow::TidStat, Asks::Stands | Asks::Named | Asks::Used) => {
+                self.check_outer_for_mistake(at, key)?;
+                let target = key.inside().ok_or(FileEnd::Gone)?;
+                self.check_entity(at, target)
+            }
         }
     }
 }
@@ -202,15 +263,30 @@ fn kind_of<S: Sys>(is: &Is<S>) -> Kind {
     }
 }
 
-/// Bare: synthetic `/proc` inode number incorporating the row and entity birth so reused PIDs/TIDs
-/// never share an inode number.
+/// Bare: synthetic `/proc` inode number mixing the row tag and all 64 bits of the entity's birth.
+/// Two entities whose births differ only in the upper 32 bits still get distinct numbers (though as
+/// a 64-bit mix of `(row, birth)`, collisions remain theoretically possible).
 fn file_nr(key: Key) -> u64 {
     let tag = u64::from(key.row.get()).saturating_add(1);
-    let id = key
-        .inside()
-        .or_else(|| key.of())
-        .map_or(0u64, |named| named.birth().get() & 0xFFFF_FFFF);
-    (tag << 32) | id
+    let id = key.inside().or_else(|| key.of()).map_or(0u64, |named| {
+        let use_nr = match key.row {
+            ROW_TASK => wrong!(TaskFileNrUsesNumber),
+            ROW_TID | ROW_TID_STAT => wrong!(TaskTidFileNrUsesNumber),
+            _ => false,
+        };
+        if use_nr {
+            u64::from(named.nr())
+        } else {
+            named.birth().get()
+        }
+    });
+    // SplitMix64 finalizer mixes all 64 bits of `id` together with `tag` so upper bits of `birth`
+    // are never discarded.
+    let mut x = id.wrapping_add(tag.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    let nr = x ^ (x >> 31);
+    if nr == 0 { 1 } else { nr }
 }
 
 impl<S: Sys> Proc<S> {
@@ -291,7 +367,7 @@ impl<S: Sys> Proc<S> {
         after: Mark,
         to: &mut Portion,
     ) -> Result<More, FileEnd> {
-        self.check_alive(at, key)?;
+        self.check_row(at, key, Asks::Used)?;
         Ok(Self::list_static(key, after.0, to))
     }
 
@@ -352,21 +428,15 @@ impl<S: Sys> MadeUp<S> for Proc<S> {
         })
     }
 
-    fn alive(&self, at: &mut At<'_, Drain>, by: &Asker<'_, S>, key: Key) -> Result<(), FileEnd> {
+    fn alive(
+        &self,
+        at: &mut At<'_, Drain>,
+        by: &Asker<'_, S>,
+        key: Key,
+        asks: Asks,
+    ) -> Result<(), FileEnd> {
         let _row = self.may_look(by, key)?;
-        if key.row == ROW_ROOT || key.row == ROW_SELF {
-            return Ok(());
-        }
-        if key.row == ROW_TID {
-            if wrong!(TaskRowChecksOuterToo)
-                && let Some(outer) = key.of()
-                && !self.family.proc_check_named(at, to_proc(outer))
-            {
-                return Err(FileEnd::Gone);
-            }
-            return Ok(());
-        }
-        self.check_alive(at, key)
+        self.check_row(at, key, asks)
     }
 
     fn above(
@@ -445,7 +515,7 @@ impl<S: Sys> MadeUp<S> for Proc<S> {
                     .map(|tid_named| Key::new(ROW_TID, Some(parent), Some(from_proc(tid_named)))))
             }
             Is::Folder => {
-                if self.check_alive(at, key).is_err() {
+                if self.check_row(at, key, Asks::Used).is_err() {
                     // On Linux (`proc_walk`), looking up a child inside a gone `task/<tid>`
                     // directory returns ENOENT (unlike `/proc/<tid>`, which returns ESRCH).
                     return if key.row == ROW_TID {

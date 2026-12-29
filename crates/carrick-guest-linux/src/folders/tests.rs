@@ -1120,6 +1120,7 @@ fn dots_at_mount_top_stay_in_the_mount() {
                     &mut cx.at,
                     a_place.clone(),
                     Name::new(b"sub").expect("sub"),
+                    None,
                     outer_root,
                     Writable::No,
                 )

@@ -63,13 +63,16 @@ impl<S: Sys> Place<S> {
     pub(crate) fn tree<T: MadeUp<S>>(&self) -> Option<(&T, Key)> {
         self.0.node().tree::<T>()
     }
-    /// Checks whether a made-up node's backing entity still exists.
+    /// Checks whether a made-up node still exists for `asks`.
     pub(crate) fn alive<W: AtWait<S>>(
         &self,
         at: &mut W,
         me: &LinuxThread<S>,
+        asks: carrick_files::Asks,
     ) -> Result<(), NodeEnd> {
-        wait_file(at, me, |tok, asker, _until| self.0.node().alive(tok, asker))
+        wait_file(at, me, |tok, asker, _until| {
+            self.0.node().alive(tok, asker, asks)
+        })
     }
     /// Generates the full text of a made-up file into `shown`, swapping atomically on success.
     pub(crate) fn fill<W: AtWait<S>>(
@@ -88,8 +91,12 @@ impl<S: Sys> Place<S> {
     pub(crate) fn attr_by(&self, by: &mut impl Loader<S>) -> Result<Attr, FileEnd> {
         self.node().attr_by(by)
     }
-    pub(crate) fn alive_by(&self, by: &mut impl Loader<S>) -> Result<(), FileEnd> {
-        by.file_wait(|at, asker, _| self.0.node().alive(at, asker))
+    pub(crate) fn alive_by(
+        &self,
+        by: &mut impl Loader<S>,
+        asks: carrick_files::Asks,
+    ) -> Result<(), FileEnd> {
+        by.file_wait(|at, asker, _| self.0.node().alive(at, asker, asks))
     }
     pub(crate) fn target_by(&self, by: &mut impl Loader<S>) -> Result<Bytes<S>, FileEnd> {
         self.node().target_by(by)
@@ -165,10 +172,12 @@ impl<S: Sys> Mounts<S> {
         at: &mut At<'_, impl carrick_sync::MayAllocate>,
         parent: Place<S>,
         name: Name<'_>,
+        covered: Option<&Node<S>>,
         root: Node<S>,
         writable: Writable,
     ) -> Result<carrick_files::MountNr, carrick_files::MountError> {
-        self.0.mount(at, parent.0, name, root.0, writable)
+        self.0
+            .mount(at, parent.0, name, covered.map(|n| &n.0), root.0, writable)
     }
     pub(crate) fn root(&self) -> Place<S> {
         Place(self.0.root())

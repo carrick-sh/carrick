@@ -4691,11 +4691,23 @@ fn proc_thread_birth_rejects_reused_tid() {
                 Err(FileEnd::Gone)
             ));
             assert!(matches!(
-                MadeUp::alive(&proc, &mut at.lend(), &by, by_tid),
+                MadeUp::alive(&proc, &mut at.lend(), &by, by_tid, carrick_files::Asks::Stands),
                 Err(FileEnd::Gone)
             ));
-            // On Linux, `task/<tid>` remains alive while the process lives (`openat("stat")` -> ENOENT).
-            assert!(MadeUp::alive(&proc, &mut at.lend(), &by, in_task).is_ok());
+            // On Linux, `task/<tid>` still stands for `stat .`/`chdir .` (`Asks::Stands`),
+            // while `Asks::Named` (`getcwd`) and `Asks::Used` (`getdents64`) return Gone.
+            assert!(
+                MadeUp::alive(&proc, &mut at.lend(), &by, in_task, carrick_files::Asks::Stands)
+                    .is_ok()
+            );
+            assert!(matches!(
+                MadeUp::alive(&proc, &mut at.lend(), &by, in_task, carrick_files::Asks::Named),
+                Err(FileEnd::Gone)
+            ));
+            assert!(matches!(
+                MadeUp::alive(&proc, &mut at.lend(), &by, in_task, carrick_files::Asks::Used),
+                Err(FileEnd::Gone)
+            ));
             po.clear();
             assert!(matches!(
                 MadeUp::list(&proc, &mut at.lend(), &by, by_tid_task, Mark(0), &mut po),
@@ -4717,7 +4729,7 @@ fn proc_thread_birth_rejects_reused_tid() {
             );
             assert!(
                 matches!(
-                    MadeUp::alive(&proc, &mut at.lend(), &by, by_tid),
+                    MadeUp::alive(&proc, &mut at.lend(), &by, by_tid, carrick_files::Asks::Stands),
                     Err(FileEnd::Gone)
                 ),
                 "reused tid folder must not match old thread birth"
@@ -5035,7 +5047,8 @@ fn proc_task_tid_stays_alive_after_exit_and_reuse() {
                 assert_eq!(p.thread_goes(&mut at.lend(), &ct, Goes::ItAlone), Ok(()));
                 while !p.sorts(&mut at.lend(), ct.row()) {}
                 assert!(
-                    MadeUp::alive(&proc, &mut at.lend(), &by, tid_dir).is_ok(),
+                    MadeUp::alive(&proc, &mut at.lend(), &by, tid_dir, carrick_files::Asks::Stands)
+                        .is_ok(),
                     "task/<tid> stays alive after T exits"
                 );
                 let mut nb = NameBuf::default();
@@ -5043,7 +5056,8 @@ fn proc_task_tid_stays_alive_after_exit_and_reuse() {
                     .unwrap()
                     .expect("above returns task dir");
                 assert!(
-                    MadeUp::alive(&proc, &mut at.lend(), &by, parent).is_ok(),
+                    MadeUp::alive(&proc, &mut at.lend(), &by, parent, carrick_files::Asks::Stands)
+                        .is_ok(),
                     "parent task dir is alive while P lives"
                 );
                 assert!(
@@ -5061,7 +5075,8 @@ fn proc_task_tid_stays_alive_after_exit_and_reuse() {
                     .with(at, |all, _| all.take(&(), &just(p_pid)));
                 first.forgets(at, p_pid);
                 assert!(
-                    MadeUp::alive(&proc, &mut at.lend(), &by, tid_dir).is_ok(),
+                    MadeUp::alive(&proc, &mut at.lend(), &by, tid_dir, carrick_files::Asks::Stands)
+                        .is_ok(),
                     "task/<tid> stays alive after P exits"
                 );
                 assert!(
@@ -5083,7 +5098,8 @@ fn proc_task_tid_stays_alive_after_exit_and_reuse() {
                 let reused = has_a_child(at, first);
                 assert_eq!(reused.pid, p_pid, "PID reused");
                 assert!(
-                    MadeUp::alive(&proc, &mut at.lend(), &by, tid_dir).is_ok(),
+                    MadeUp::alive(&proc, &mut at.lend(), &by, tid_dir, carrick_files::Asks::Stands)
+                        .is_ok(),
                     "task/<tid> stays alive after P's PID is reused"
                 );
                 assert!(
@@ -5178,7 +5194,9 @@ fn proc_rejects_leading_zero_and_other_process_tid() {
 #[test]
 fn proc_all_rows_reject_reused_process_and_thread() {
     use crate::proc::Proc;
-    use carrick_files::{Asker, FileEnd, Key, MadeUp, Mark, More, Name, NameBuf, Portion, RowNr};
+    use carrick_files::{
+        Asker, Asks, FileEnd, Key, MadeUp, Mark, More, Name, NameBuf, Named, Portion, RowNr,
+    };
     use carrick_mem::Array;
     use std::string::ToString;
 
@@ -5212,6 +5230,29 @@ fn proc_all_rows_reject_reused_process_and_thread() {
                 let pt_stat = find(at, pt_dir, "stat").unwrap().unwrap();
                 let old_p_id = MadeUp::id(&proc, p_dir);
                 let old_p_stat_id = MadeUp::id(&proc, p_stat);
+                let old_p_task_id = MadeUp::id(&proc, p_task);
+                let old_pt_dir_id = MadeUp::id(&proc, pt_dir);
+                let old_pt_stat_id = MadeUp::id(&proc, pt_stat);
+
+                // Upper 32 bits of birth must also affect `FileId` (no silent truncation).
+                let lo = Key::new(
+                    RowNr::new(2),
+                    Some(Named::new(7, core::num::NonZeroU64::new(1).unwrap())),
+                    None,
+                );
+                let hi = Key::new(
+                    RowNr::new(2),
+                    Some(Named::new(
+                        7,
+                        core::num::NonZeroU64::new((1u64 << 32) | 1).unwrap(),
+                    )),
+                    None,
+                );
+                assert_ne!(
+                    MadeUp::id(&proc, lo),
+                    MadeUp::id(&proc, hi),
+                    "upper 32 bits of birth must distinguish FileId"
+                );
 
                 assert_eq!(p.thread_goes(&mut at.lend(), &ct, Goes::ItAlone), Ok(()));
                 while !p.sorts(&mut at.lend(), ct.row()) {}
@@ -5224,6 +5265,7 @@ fn proc_all_rows_reject_reused_process_and_thread() {
                 assert_eq!(reused.pid, p_pid, "PID reused");
                 let new_p_dir = find(at, root, &p_pid.get().to_string()).unwrap().unwrap();
                 let new_p_stat = find(at, new_p_dir, "stat").unwrap().unwrap();
+                let new_p_task = find(at, new_p_dir, "task").unwrap().unwrap();
                 assert_ne!(
                     old_p_id,
                     MadeUp::id(&proc, new_p_dir),
@@ -5234,18 +5276,43 @@ fn proc_all_rows_reject_reused_process_and_thread() {
                     MadeUp::id(&proc, new_p_stat),
                     "reused process stat must get a distinct inode number"
                 );
+                assert_ne!(
+                    old_p_task_id,
+                    MadeUp::id(&proc, new_p_task),
+                    "reused process task has distinct FileId"
+                );
 
                 let mut po = Portion::new();
-                assert!(matches!(MadeUp::alive(&proc, &mut at.lend(), &by, p_dir), Err(FileEnd::Gone)));
+                assert!(matches!(MadeUp::alive(&proc, &mut at.lend(), &by, p_dir, Asks::Stands), Err(FileEnd::Gone)));
                 assert!(matches!(find(at, p_dir, "stat"), Err(FileEnd::Gone)));
                 assert!(matches!(MadeUp::list(&proc, &mut at.lend(), &by, p_dir, Mark(0), &mut po), Err(FileEnd::Gone)));
-                assert!(matches!(MadeUp::alive(&proc, &mut at.lend(), &by, p_stat), Err(FileEnd::Gone)));
+                assert!(matches!(MadeUp::alive(&proc, &mut at.lend(), &by, p_stat, Asks::Stands), Err(FileEnd::Gone)));
                 assert!(matches!(read_text(at, p_stat), Err(FileEnd::Gone)));
-                assert!(matches!(MadeUp::alive(&proc, &mut at.lend(), &by, p_task), Err(FileEnd::Gone)));
+                assert!(matches!(MadeUp::alive(&proc, &mut at.lend(), &by, p_task, Asks::Stands), Err(FileEnd::Gone)));
                 assert!(matches!(find(at, p_task, &p_pid.get().to_string()), Err(FileEnd::Gone)));
                 assert!(matches!(MadeUp::list(&proc, &mut at.lend(), &by, p_task, Mark(0), &mut po), Err(FileEnd::Gone)));
                 assert!(matches!(find(at, pt_dir, "stat"), Ok(None)));
                 assert!(matches!(read_text(at, pt_stat), Err(FileEnd::Gone)));
+
+                // Reuse `t`'s TID inside `reused` and verify `task/<tid>` and `task/<tid>/stat` get distinct FileIds.
+                first.gave_out_last(at, pid(t.get() - 1));
+                let t_again = has_a_thread(at, &reused);
+                assert_eq!(t_again, t, "TID reused inside reused process");
+                let ct_again = enter_named_thread(at, &reused, t_again, b"again");
+                let new_pt_dir = find(at, new_p_task, &t.get().to_string()).unwrap().unwrap();
+                let new_pt_stat = find(at, new_pt_dir, "stat").unwrap().unwrap();
+                assert_ne!(
+                    old_pt_dir_id,
+                    MadeUp::id(&proc, new_pt_dir),
+                    "reused thread task/<tid> has distinct FileId"
+                );
+                assert_ne!(
+                    old_pt_stat_id,
+                    MadeUp::id(&proc, new_pt_stat),
+                    "reused thread task/<tid>/stat has distinct FileId"
+                );
+                assert_eq!(reused.thread_goes(&mut at.lend(), &ct_again, Goes::ItAlone), Ok(()));
+                while !reused.sorts(&mut at.lend(), ct_again.row()) {}
 
                 // Walking up from old /proc/P/task/T must keep old P's birth and refuse the reused process.
                 let mut nb = NameBuf::default();
@@ -5253,7 +5320,7 @@ fn proc_all_rows_reject_reused_process_and_thread() {
                     .unwrap()
                     .expect("above of task/<tid>");
                 assert!(
-                    matches!(MadeUp::alive(&proc, &mut at.lend(), &by, up_task), Err(FileEnd::Gone)),
+                    matches!(MadeUp::alive(&proc, &mut at.lend(), &by, up_task, Asks::Stands), Err(FileEnd::Gone)),
                     "reused process via above must be refused at task"
                 );
                 let up_pid = MadeUp::above(&proc, &mut at.lend(), &by, up_task, &mut nb)
@@ -5293,8 +5360,16 @@ fn proc_all_rows_reject_reused_process_and_thread() {
                 assert_eq!(reused.thread_goes(&mut at.lend(), &ct1, Goes::ItAlone), Ok(()));
                 while !reused.sorts(&mut at.lend(), ct1.row()) {}
                 assert!(
-                    MadeUp::alive(&proc, &mut at.lend(), &by, t1_u_dir).is_ok(),
+                    MadeUp::alive(&proc, &mut at.lend(), &by, t1_u_dir, Asks::Stands).is_ok(),
                     "U keeps answering when T exits (alive)"
+                );
+                assert!(
+                    MadeUp::alive(&proc, &mut at.lend(), &by, t1_u_dir, Asks::Named).is_ok(),
+                    "U keeps answering when T exits (Named)"
+                );
+                assert!(
+                    MadeUp::alive(&proc, &mut at.lend(), &by, t1_u_dir, Asks::Used).is_ok(),
+                    "U keeps answering when T exits (Used)"
                 );
                 assert!(
                     find(at, t1_u_dir, "stat").unwrap().is_some(),
@@ -5308,7 +5383,7 @@ fn proc_all_rows_reject_reused_process_and_thread() {
                     .unwrap()
                     .unwrap();
                 assert!(matches!(
-                    MadeUp::alive(&proc, &mut at.lend(), &by, u_parent_after),
+                    MadeUp::alive(&proc, &mut at.lend(), &by, u_parent_after, Asks::Stands),
                     Err(FileEnd::Gone)
                 ));
 
@@ -5387,4 +5462,105 @@ fn proc_all_rows_reject_reused_process_and_thread() {
             })
         },
     )
+}
+
+/// Checks every `/proc` row against every `Asks` question (`Stands`, `Named`, `Used`) across:
+/// alive, T gone (while P lives), P gone, and both P and T numbers reused by a new process (#5480).
+#[test]
+fn proc_all_rows_and_questions_matrix() {
+    use crate::proc::Proc;
+    use carrick_files::{Asker, Asks, FileEnd, Key, MadeUp, Name, RowNr};
+    use std::string::ToString;
+
+    alone("family::tests::proc_all_rows_and_questions_matrix", || {
+        with_proc_machine(|at, me, first| {
+            let by = Asker::nobody(me);
+            let proc = Proc::new(first.family());
+            let root = Key::row(RowNr::new(0));
+            let self_link = Key::row(RowNr::new(1));
+            let find = |at: &mut At<'_, Top>, k: Key, n: &str| {
+                MadeUp::find(&proc, &mut at.lend(), &by, k, Name::new(n.as_bytes()).unwrap())
+            };
+
+            first.gave_out_last(at, pid(HIGHEST - 1));
+            let high = has_a_child(at, first);
+            let p = has_a_child(at, first);
+            let p_pid = p.pid;
+            let t = has_a_thread(at, &p);
+            let ct = enter_named_thread(at, &p, t, b"t");
+
+            let p_dir = find(at, root, &p_pid.get().to_string()).unwrap().unwrap();
+            let p_stat = find(at, p_dir, "stat").unwrap().unwrap();
+            let p_task = find(at, p_dir, "task").unwrap().unwrap();
+            let pt_dir = find(at, p_task, &t.get().to_string()).unwrap().unwrap();
+            let pt_stat = find(at, pt_dir, "stat").unwrap().unwrap();
+
+            let check_matrix = |at: &mut At<'_, Top>,
+                                stage: &str,
+                                p_alive: bool,
+                                t_alive: bool| {
+                let cases: [(&str, Key, [bool; 3]); 7] = [
+                    ("root", root, [true, true, true]),
+                    ("self", self_link, [true, true, true]),
+                    ("pid", p_dir, [p_alive, p_alive, p_alive]),
+                    ("pid/stat", p_stat, [p_alive, p_alive, p_alive]),
+                    ("pid/task", p_task, [p_alive, p_alive, p_alive]),
+                    ("pid/task/tid", pt_dir, [true, t_alive, t_alive]),
+                    ("pid/task/tid/stat", pt_stat, [t_alive, t_alive, t_alive]),
+                ];
+                let questions = [
+                    ("Stands", Asks::Stands),
+                    ("Named", Asks::Named),
+                    ("Used", Asks::Used),
+                ];
+                for (row_name, key, expected) in cases {
+                    for ((q_name, q), want_ok) in questions.iter().zip(expected) {
+                        let got = MadeUp::alive(&proc, &mut at.lend(), &by, key, *q);
+                        if want_ok {
+                            assert!(
+                                got.is_ok(),
+                                "{stage}: {q_name} on {row_name} must be Ok, got {got:?}"
+                            );
+                        } else {
+                            assert!(
+                                matches!(got, Err(FileEnd::Gone)),
+                                "{stage}: {q_name} on gone {row_name} ({q_name} on gone task/<tid>) must be Gone, got {got:?}"
+                            );
+                        }
+                    }
+                }
+            };
+
+            // 1. Both P and T alive.
+            check_matrix(at, "alive", true, true);
+
+            // 2. T exits while P lives.
+            assert_eq!(p.thread_goes(&mut at.lend(), &ct, Goes::ItAlone), Ok(()));
+            while !p.sorts(&mut at.lend(), ct.row()) {}
+            check_matrix(at, "T gone, P lives", true, false);
+
+            // 3. P exits and is reaped.
+            goes(&p, &mut at.lend(), end_of(p_pid));
+            let _ = first.children.with(at, |all, _| all.take(&(), &just(p_pid)));
+            first.forgets(at, p_pid);
+            check_matrix(at, "P gone", false, false);
+
+            // 4. Both P and T numbers are reused by a brand-new process and its thread.
+            first.gave_out_last(at, pid(HIGHEST - 1));
+            let p2 = has_a_child(at, first);
+            assert_eq!(p2.pid, p_pid, "P reused");
+            first.gave_out_last(at, pid(t.get() - 1));
+            let t2 = has_a_thread(at, &p2);
+            assert_eq!(t2, t, "T reused");
+            let ct2 = enter_named_thread(at, &p2, t2, b"stranger");
+            check_matrix(at, "both P and T reused", false, false);
+
+            assert_eq!(p2.thread_goes(&mut at.lend(), &ct2, Goes::ItAlone), Ok(()));
+            while !p2.sorts(&mut at.lend(), ct2.row()) {}
+            drop(proc);
+            goes(&p2, &mut at.lend(), end_of(p2.pid));
+            goes(&high, &mut at.lend(), end_of(high.pid));
+            gets_all(at, first, &[high.pid, p2.pid]);
+        })
+    })
 }

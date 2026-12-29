@@ -50,4 +50,6 @@ carrick_wire::mistakes! {
     HalfATextIsAText => ["carrick-ladder made_up_tests::shown_keeps_old_text_when_refresh_fails" says "old complete text"];
     /// `Node::list` stops on an empty portion even when `MadeUp::list` returned `More::Yes`.
     AnEmptyPortionIsTheEnd => ["carrick-ladder made_up_tests::made_up_list_continues_past_empty_portion" says "entries after empty portion"];
+    /// `Mounts::mount` checks only the parent folder's birth and ignores the covered node's birth.
+    MountIgnoresCoveredBirth => ["carrick-ladder made_up_tests::toy_made_up_tree_on_a_mount" says "mount on child with birth must be refused"];
 }

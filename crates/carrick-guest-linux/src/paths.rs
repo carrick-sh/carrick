@@ -264,7 +264,7 @@ pub(crate) fn walk<S: Sys>(
     let writable = mounts.writable(&walk.here.place);
     let there = match end {
         End::Here => {
-            walk.here.place.alive_by(by)?;
+            walk.here.place.alive_by(by, carrick_files::Asks::Stands)?;
             Some(walk.here)
         }
         End::Nothing => None,
@@ -391,7 +391,7 @@ impl<'p, S: Sys> Walk<'p, '_, S> {
         }
         may(Who::Root, &self.here.attr, Wanted::RUN)?;
         if !wrong!(WalkSkipsAliveCheck) {
-            self.here.place.alive_by(by)?;
+            self.here.place.alive_by(by, carrick_files::Asks::Stands)?;
         }
         let (name, behind) = text.name();
         let is_last = behind == text.end && self.texts.len() == 1;
@@ -579,15 +579,19 @@ pub(crate) fn way_to<S: Sys>(
     mounts: &Mounts<S>,
     Location { root, folder }: Location<S>,
 ) -> Result<Array<u8, S>, WalkEnd> {
-    // Check the starting folder's liveness before climbing: `above` takes the last part off the
-    // key without looking up any entity, so a gone `/proc/<pid>` still returns ENOENT here while
-    // `/proc/T/task/U` (where T has gone and U lives) still returns `/proc/T/task/U`.
-    folder.alive_by(by).map_err(|why| match why {
-        FileEnd::Gone => WalkEnd::Refused(Errno::ENOENT),
-        other @ (FileEnd::Ended(_) | FileEnd::NoMemory | FileEnd::Damaged | FileEnd::OtherKind) => {
-            WalkEnd::File(other)
-        }
-    })?;
+    // Check whether the starting folder may still be named (`Asks::Named`) before climbing:
+    // `above` takes the last part off the key without looking up any entity, so a gone
+    // `/proc/<pid>` or `/proc/P/task/T` returns ENOENT here while `/proc/T/task/U` (where T has
+    // gone and U lives) still returns `/proc/T/task/U`.
+    folder
+        .alive_by(by, carrick_files::Asks::Named)
+        .map_err(|why| match why {
+            FileEnd::Gone => WalkEnd::Refused(Errno::ENOENT),
+            other @ (FileEnd::Ended(_)
+            | FileEnd::NoMemory
+            | FileEnd::Damaged
+            | FileEnd::OtherKind) => WalkEnd::File(other),
+        })?;
     // It climbs from folder to folder, so this grows from the end to the front.
     let (mut here, mut way) = (folder, Array::new());
     puts(by, &mut way, b"\0")?;

@@ -1,6 +1,7 @@
 //! One file, folder, link or device.
 use crate::{
-    Asker, BadImage, Key, MAX_TEXT_LEN, MadeUp, More, Name, NameBuf, OwnerBytes, Portion, WallTime,
+    Asker, Asks, BadImage, Key, MAX_TEXT_LEN, MadeUp, More, Name, NameBuf, OwnerBytes, Portion,
+    WallTime,
     image::{Damaged, Reader},
 };
 use carrick_mem::{
@@ -149,7 +150,7 @@ pub enum FileEnd {
     Damaged,
     /// It isn't of the kind that can do this.
     OtherKind,
-    /// The entity behind a made-up node (such as a process or thread) no longer exists.
+    /// The transient entity behind a made-up node no longer exists.
     Gone,
 }
 /// Why a read to a program's memory came to nothing.
@@ -213,15 +214,16 @@ impl<S: Sys> Node<S> {
     pub fn is_image(&self) -> bool {
         matches!(self.0, In::Image(..))
     }
-    /// Checks whether a made-up node's backing entity still exists (`Ok(())` for image nodes).
+    /// Checks whether a made-up node still exists for `asks` (`Ok(())` for image nodes).
     pub fn alive<H: MayWaitForever>(
         &self,
         at: &mut At<'_, H>,
         by: &Asker<'_, S>,
+        asks: Asks,
     ) -> Result<(), FileEnd> {
         match &self.0 {
             In::Image(..) => Ok(()),
-            In::Made(tree, key) => tree.alive(&mut at.lend::<Drain>(), by, *key),
+            In::Made(tree, key) => tree.alive(&mut at.lend::<Drain>(), by, *key, asks),
         }
     }
     /// Whether two nodes identify the exact same node (same tree instance and key, including

@@ -355,7 +355,7 @@ fn entries<S: Sys, W: AtWait<S>>(
         // own tree (returning the mount root's own inode at the top of a mount) rather than
         // crossing the mount border. Check liveness before emitting `.` and `..` so a gone
         // made-up folder returns ENOENT with 0 bytes.
-        folder.alive(at, me)?;
+        folder.alive(at, me, carrick_files::Asks::Used)?;
         let above = folder.parent_in_tree(at, me)?;
         if from == Position::START {
             let own = Entry::new(folder.id().nr, FileKind::Folder, b".", Position::new(1));

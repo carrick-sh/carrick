@@ -138,6 +138,21 @@ impl Key {
     }
 }
 
+/// What a caller is asking about a made-up node's liveness.
+///
+/// A tree may distinguish whether a node still stands as an open handle or walk
+/// destination (`Stands`), whether its path may still be named (`Named`), and
+/// whether its contents are still present (`Used`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Asks {
+    /// Does the node still stand as an open handle or walk destination (`stat .`, `chdir .`)?
+    Stands,
+    /// May this node's path still be named (`getcwd`)?
+    Named,
+    /// Are this node's contents still present (`getdents64`, lookup, read)?
+    Used,
+}
+
 /// Who is asking a tree a question: the kernel thread token and the personality's own thread.
 ///
 /// A tree that doesn't recognize `who`'s concrete type refuses identity-dependent lookups with
@@ -350,8 +365,14 @@ pub trait MadeUp<S: Sys>: Any + Send + Sync {
     /// Attributes of `key` (may still succeed for an open handle whose entity has exited, as for
     /// `fstat` on a vanished folder; use [`alive`](Self::alive) to check liveness at path lookup).
     fn attr(&self, at: &mut At<'_, Drain>, by: &Asker<'_, S>, key: Key) -> Result<Attr, FileEnd>;
-    /// Whether `key` still exists for path resolution (`Ok(())` or [`FileEnd::Gone`]).
-    fn alive(&self, _at: &mut At<'_, Drain>, _by: &Asker<'_, S>, _key: Key) -> Result<(), FileEnd> {
+    /// Whether `key` still exists for the question `asks` (`Ok(())` or [`FileEnd::Gone`]).
+    fn alive(
+        &self,
+        _at: &mut At<'_, Drain>,
+        _by: &Asker<'_, S>,
+        _key: Key,
+        _asks: Asks,
+    ) -> Result<(), FileEnd> {
         Ok(())
     }
     /// Parent key of `key` and its own name inside that parent (written to `name`).
