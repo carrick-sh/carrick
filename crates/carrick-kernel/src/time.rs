@@ -274,6 +274,23 @@ impl<S: Sys> Kernel<S> {
         let now = self.now();
         Moment::since_zero(now.since_zero.saturating_add(wall.since(now.wall)))
     }
+    /// Something comes at `then`, and after that again and again, so long after the one before. The next time that is still to come. However many
+    /// have been missed, the ones to come keep the beat.
+    pub fn next_beat(&self, then: Moment, every: Duration) -> Moment {
+        let now = self.now().since_zero;
+        let Some(late) = now.checked_sub(then.0) else {
+            return then;
+        };
+        if wrong!(ALateBeatIsANewOne) {
+            return Moment::since_zero(now.saturating_add(every));
+        }
+        let every = every.min(Moment::LAST);
+        // Both fit: no moment is later than the last one.
+        let nanos = |time: Duration| u64::try_from(time.as_nanos()).unwrap_or(u64::MAX);
+        let into = nanos(late).checked_rem(nanos(every)).unwrap_or(0);
+        let rest = every.saturating_sub(Duration::from_nanos(into));
+        Moment::since_zero(now.saturating_add(rest))
+    }
     /// How long it is until then. `None` if it has come.
     pub fn left_until(&self, then: Moment) -> Option<Duration> {
         let left = then.0.checked_sub(self.now().since_zero)?;

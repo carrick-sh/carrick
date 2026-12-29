@@ -1,7 +1,7 @@
 //! The moment when no CPU has anything to do.
 use crate::{Finding, Kernel, StallReport};
 use carrick_mem::{Pool, Pooled, Sys};
-use carrick_sync::{At, Drain, Gate, Node, Spin, State, Waits};
+use carrick_sync::{At, Drain, Gate, Node, Spin, State, Timer, Waits};
 
 /// Every CPU is idle, and none can leave until this is dropped. No operation is half done.
 pub struct AllIdle<'k, S: Sys> {
@@ -54,8 +54,18 @@ impl<'k, S: Sys> AllIdle<'k, S> {
         gate: &Gate<T, L, S>,
         node: &Node<T, L, S>,
     ) -> Result<(), Finding> {
+        self.asks(|at, report| gate.check(at, node, report))
+    }
+    /// The same for a timer, which knows by itself which CPU's clock it waits at.
+    pub fn look_at_a_timer(&mut self, timer: &Timer<S>) -> Result<(), Finding> {
+        self.asks(|at, report| timer.check(at, report))
+    }
+    fn asks(
+        &mut self,
+        object: impl FnOnce(&mut At<'_, Drain>, &mut StallReport) -> Waits,
+    ) -> Result<(), Finding> {
         self.report.about(format_args!("an object waits for "));
-        match gate.check(&mut self.at, node, &mut self.report) {
+        match object(&mut self.at, &mut self.report) {
             Waits::No => Ok(()),
             Waits::Rightly => {
                 self.shown += 1;
