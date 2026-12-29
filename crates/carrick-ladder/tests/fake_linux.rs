@@ -3020,6 +3020,9 @@ fn leaves_its_space_elsewhere(test: &str, last: impl FnOnce(&mut Family)) {
     alone(test, || {
         const CPUS: u32 = 4;
         let (mut host, mut slow) = (linux_with(CPUS), Slow::new(PAGE));
+        // A thread whose slice ends may go on elsewhere and end there before the CPU that it left has let go of its space. That one would count
+        // too.
+        host.stop_the_clock();
         let holds = [FIRST, YIELDS, WRITES];
         holds.into_iter().for_each(|at| host.hold(at));
         launch_linux(&mut host, 1, [0; 3], &program);
