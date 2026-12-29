@@ -1298,11 +1298,12 @@ fn an_images_page_takes_no_extra_holds() {
                     .resolve(&mut cx.at, &cx.me, va(1 << 21), Access::Write)
                     .expect("copy write")
             });
-            // In a planted build, image reads also run the object-page wait hook.
+            // In a planted build, image reads also run the object-page wait hook. The first read needs a piece of 64 bytes. The count of who
+            // has the space is one too, so a frame has been cut into those by now. Without that, the read would take two holds more.
             let want = if cfg!(carrick_planted) {
-                (9, 1, 1)
+                (7, 1, 1)
             } else {
-                (8, 0, 1)
+                (6, 0, 1)
             };
             assert_eq!(
                 (cold_read, warm_read, copy_write),

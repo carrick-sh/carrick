@@ -5834,7 +5834,7 @@ const PLACES_OF_A_VFORK: u32 = 22;
 /// A bit for each of those where it goes on all the same. It wants 64 bytes there, and has given as many back earlier in the same
 /// call, so they are on its own CPU's drain list, and it waits for them (#4964). `stumble` refuses it the memory at these too. What
 /// Linux knows of a thread is larger, since the child's number may have a place to go to. So there it is refused.
-const HAS_ITS_OWN: u64 = 1 << 18 | 0b11 << 28;
+const HAS_ITS_OWN: u64 = 0b11 << 18 | 0b11 << 28;
 /// The vector state, and the place in the container.
 const HAS_ITS_OWN_IN_A_VFORK: u64 = 1 << 17 | 1 << 19;
 
@@ -7657,11 +7657,12 @@ fn image_operations_work_counts() {
         // [PieceOut, FrameOut, Copy, Request, WantedSoon]
         // Note: Copy counts user<->kernel copies (kernel-internal copies show only if they allocate).
         // execve compares /exec against /other, so it includes loading the second program and its page faults.
+        // One of the pieces is the count of who has the new memory.
         assert_eq!(open_delta, [3, 0, 1, 0, 0], "open(+close) on image");
         assert_eq!(stat_delta, [2, 0, 2, 0, 0], "stat on image");
         assert_eq!(read_delta, [0, 0, 1, 0, 0], "read on image");
         assert_eq!(dir_delta, [0, 0, 15, 0, 0], "getdents64 on image");
-        assert_eq!(exec_delta, [16, 13, 11, 0, 0], "execve on image");
+        assert_eq!(exec_delta, [17, 13, 11, 0, 0], "execve on image");
 
         stop(host)
     })
