@@ -62,7 +62,7 @@ impl<S: Sys> Pipes<S> {
 /// Why a call is over.
 #[derive(Debug)]
 pub enum End {
-    /// It has done all that it can.
+    /// It has done all that it can. A reader that asked for bytes has some.
     Done,
     /// Others should have this CPU for once. Then the call [goes on](Begins::GoesOn). It has no turn and no place in the line.
     Pause,
@@ -70,6 +70,8 @@ pub enum End {
     WouldWait,
     /// Nobody has a reading end any more.
     NobodyReads,
+    /// Nobody has a writing end any more, and all bytes are gone.
+    NobodyWrites,
     /// There is no memory for a page of the pipe.
     NoPage,
     /// The same can happen with a stream.
@@ -149,7 +151,7 @@ pub struct Seen {
     pub there: There,
     /// The other side's last end is closed.
     pub others_gone: bool,
-    /// Planted mistake `PollBlindAfterFailedWrite`: a write to this pipe failed.
+    /// Planted mistake `AWatcherIsBlindAfterAFailedWrite`: a write to this pipe failed.
     #[cfg(carrick_planted)]
     failed_write: bool,
 }
@@ -181,7 +183,7 @@ impl Seen {
     /// What somebody hears who takes nothing.
     #[cfg(carrick_planted)]
     fn shown(self) -> Seen {
-        let blind = wrong!(PollBlindAfterFailedWrite) && self.failed_write;
+        let blind = wrong!(AWatcherIsBlindAfterAFailedWrite) && self.failed_write;
         Seen {
             there: if blind { There::Nothing } else { self.there },
             ..self
@@ -232,7 +234,7 @@ impl<S: Sys> Side<S> {
         awaits: Awaits,
         until: Until,
     ) -> Result<Seen, Ended> {
-        let seen = if wrong!(APollStandsInLine) {
+        let seen = if wrong!(AWatcherStandsInLine) {
             let waits = |(): &mut (), at: &mut At<'_, _>| self.seen.wait(at, me, awaits, until);
             self.line.with(at, me, until, waits)??
         } else {
@@ -247,7 +249,8 @@ impl<S: Sys> Side<S> {
 pub enum Begins {
     /// It looks first, and lines up only if it finds nothing. So it may go past those who sleep.
     New,
-    /// It went on [for long](End::Pause). So it lines up behind the others before it looks, and may wait so long for that.
+    /// It has been here before: it went on [for long](End::Pause), or something else than the pipe ended its wait. So it lines up behind the
+    /// others before it looks, and may wait so long for that.
     GoesOn(Until),
 }
 /// How a turn ended.
@@ -273,8 +276,8 @@ impl<S: Sys> Pipe<S> {
         mut turn: impl FnMut(&mut Ring<S>, &mut At<'_, SizeL>) -> Result<Turn, End>,
     ) -> Result<End, End> {
         let until = match begins {
-            Begins::GoesOn(until) => until,
-            Begins::New => match self.turn(at, me, &mut turn)? {
+            Begins::GoesOn(until) if !wrong!(WhoGoesOnLooksFirst) => until,
+            Begins::GoesOn(_) | Begins::New => match self.turn(at, me, &mut turn)? {
                 Turn::Over(end) => return Ok(end),
                 Turn::FoundNothing(until) => until.ok_or(End::WouldWait)?,
             },
@@ -412,6 +415,9 @@ struct Ring<S: Sys> {
     first: usize,
     /// How many pages are in it. They count for the container whose program has made the pipe.
     held: Held<S>,
+    /// Planted mistake `ANewSizeTellsNobody`: what it had room for at first.
+    #[cfg(carrick_planted)]
+    first_room: Pages,
 }
 impl<S: Sys> Ring<S> {
     fn new(at: &mut At<'_, Top>, room: Pages, held: Held<S>) -> Result<Ring<S>, NoMemory> {
@@ -424,6 +430,8 @@ impl<S: Sys> Ring<S> {
             slots,
             first: 0,
             held,
+            #[cfg(carrick_planted)]
+            first_room: room,
         })
     }
     /// Bare: a count of pages.
@@ -431,9 +439,9 @@ impl<S: Sys> Ring<S> {
         self.held.here().0
     }
     fn has_room(&self) -> bool {
+        #[cfg(carrick_planted)]
         if wrong!(ANewSizeTellsNobody) {
-            // As many as it had at first.
-            return self.len() < 16;
+            return self.len() < self.first_room.0;
         }
         self.len() < self.slots.len()
     }
@@ -446,6 +454,10 @@ impl<S: Sys> Ring<S> {
             && let Some(page) = self.pop()
         {
             other.push(page)
+        }
+        #[cfg(carrick_planted)]
+        {
+            other.first_room = self.first_room;
         }
         *self = other;
         Ok(())
@@ -534,7 +546,8 @@ impl<S: Sys> Ring<S> {
         // What is no whole page goes first, if it can go into the last one.
         let odd = from.left() % PAGE;
         let room = self.has_room();
-        if matches!(begins, Begins::New)
+        let is_new = matches!(begins, Begins::New) || wrong!(WhoGoesOnFillsAPage);
+        if is_new
             && *done == 0
             && odd > 0
             && let Some(page) = self.last()
@@ -569,8 +582,7 @@ impl<S: Sys> Reader<S> {
     pub fn pipe(&self) -> &Pipe<S> {
         &self.0
     }
-    /// Waits for bytes, and takes all that there are, if there's room for them. [`Done`](End::Done) without any is the end. Once it finds
-    /// nothing it asks how long it may wait. With `None` it mustn't wait for a writer.
+    /// Waits for bytes, and takes all that there are, if there's room for them. Once it finds nothing it asks how long it may wait. With `None` it mustn't wait for a writer.
     ///
     /// It asks only once. So whoever changes that answer while it sleeps changes nothing for it, also when somebody else has been faster.
     pub fn read<H: MayWaitForever>(
@@ -578,6 +590,7 @@ impl<S: Sys> Reader<S> {
         at: &mut At<'_, H>,
         me: &Current<'_, S>,
         to: &mut Transfer<'_, S, impl Iterator<Item = UserRange>>,
+        begins: Begins,
         until: impl Fn(&mut At<'_, SizeL>) -> Option<Until>,
     ) -> Moved {
         let (pipe, mut bytes, mut asked) = (&*self.0, 0, None);
@@ -585,15 +598,18 @@ impl<S: Sys> Reader<S> {
             let end = End::Done;
             return Moved { bytes, end };
         }
-        let all = pipe.call(at, me, &pipe.readers, Begins::New, |ring, at| {
+        let all = pipe.call(at, me, &pipe.readers, begins, |ring, at| {
             // Before the look at the bytes: whoever wrote the last ones did so before it went.
             let is_over = pipe.readers.others_gone(at);
             if wrong!(EndBeforeTheBytes) && is_over {
-                return Ok(Turn::Over(End::Done));
+                return Ok(Turn::Over(End::NobodyWrites));
             }
             ring.read(at, me, to, &mut bytes)?;
-            if bytes > 0 || is_over {
+            if bytes > 0 {
                 return Ok(Turn::Over(End::Done));
+            }
+            if is_over {
+                return Ok(Turn::Over(End::NobodyWrites));
             }
             if wrong!(BlockingReadNeverWaits) {
                 return Ok(Turn::FoundNothing(None));
@@ -658,7 +674,7 @@ impl<S: Sys> Writer<S> {
             let before = bytes;
             let wrote = ring.write(at, me, from, begins, &mut bytes);
             #[cfg(carrick_planted)]
-            if wrong!(PollBlindAfterFailedWrite) && wrote.is_err() {
+            if wrong!(AWatcherIsBlindAfterAFailedWrite) && wrote.is_err() {
                 pipe.readers
                     .seen
                     .with(at, |seen, _| seen.failed_write = true);

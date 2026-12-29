@@ -7,9 +7,9 @@ carrick_wire::mistakes! {
     /// A short write waits for a free page, although it fits into the last one.
     NobodyGoesPast => ["carrick-guest-linux pipe::tests::a_short_write_goes_past_a_sleeper" says "beside a writer that sleeps"];
     /// Whoever comes to the front of the line sleeps, and doesn't look whether it can go.
-    TheNextOneDoesntLook => ["carrick-guest-linux pipe::tests::whoever_comes_to_the_front_looks" says "every CPU is idle"];
+    TheNextOneDoesntLook => ["carrick-ladder whoever_comes_to_the_front_looks" says "every CPU is idle"];
     /// A write puts some pages into the pipe and then fails, and nobody hears of those pages.
-    AFaultTellsNobody => ["carrick-guest-linux pipe::tests::a_fault_in_the_middle_wakes_the_reader" says "every CPU is idle"];
+    AFaultTellsNobody => ["carrick-ladder a_fault_in_the_middle_wakes_the_reader" says "every CPU is idle"];
     /// A write into the last page fails, and readers get what it should have written.
     HalfAWriteShows => ["carrick-guest-linux pipe::tests::a_copy_that_faults_loses_nothing" says "in the pipe after"];
     /// A write into a new page fails, and the page is in the pipe all the same.
@@ -30,8 +30,8 @@ carrick_wire::mistakes! {
     EndBeforeTheBytes => ["carrick-guest-linux pipe::tests::the_end_comes_after_the_bytes" says "before the end",
         "carrick-ladder a_storm_on_one_cpu_and_on_many" says "lines of children: 0",
         "carrick-ladder fixed_seeds_match_linux" says "fixed seed mismatch" only_on "linux",
-        "carrick-kernel model::pipes::many::the_last_writer_goes" says "read 1 has 0 bytes: Done",
-        "carrick-kernel model::pipes::ships::the_last_writer_goes" says "read 1 has 0 bytes: Done"];
+        "carrick-kernel model::pipes::many::the_last_writer_goes" says "read 1 has 0 bytes: NobodyWrites",
+        "carrick-kernel model::pipes::ships::the_last_writer_goes" says "read 1 has 0 bytes: NobodyWrites"];
     /// The last writer goes, and no reader hears of it.
     HangUpTellsNoReader => ["carrick-guest-linux pipe::tests::the_last_writer_goes_as_the_readers_fall_asleep" says "every CPU is idle",
         "carrick-guest-linux pipe::tests::the_last_writer_ends_in_a_child" says "every CPU is idle",
@@ -42,7 +42,7 @@ carrick_wire::mistakes! {
         "carrick-kernel model::pipes::many::the_last_reader_goes" says "a thread sleeps for ever",
         "carrick-kernel model::pipes::ships::the_last_reader_goes" says "a thread sleeps for ever"];
     /// Whoever polls has a place in the line. Those behind it wait until it goes, though there is something for them.
-    APollStandsInLine => ["carrick-ladder polls::whoever_polls_holds_nobody_up" says "nobody has come to place 3",
+    AWatcherStandsInLine => ["carrick-ladder polls::whoever_polls_holds_nobody_up" says "nobody has come to place 3",
         "carrick-kernel model::pipes::many::a_watcher_beside_a_reader" says "a thread sleeps for ever",
         "carrick-kernel model::pipes::ships::a_watcher_beside_a_reader" says "a thread sleeps for ever"];
     /// `FIONREAD` counts only what the first page of a pipe has. Whoever makes a buffer as large as that reads too little.
@@ -50,9 +50,16 @@ carrick_wire::mistakes! {
         "carrick-guest-linux files::tests::ioctl_says_what_linux_said" says "how much there is to read",
         "carrick-ladder fixed_seeds_match_linux" says "fixed seed mismatch" only_on "linux"];
     /// After a `write` to a pipe fails with EFAULT, `poll` never reports the pipe readable again, even after bytes are written.
-    PollBlindAfterFailedWrite => ["carrick-ladder fixed_seeds_match_linux" says "fixed seed mismatch"] only_on "x86_64";
+    AWatcherIsBlindAfterAFailedWrite => ["carrick-ladder fixed_seeds_match_linux" says "fixed seed mismatch"] only_on "x86_64";
     /// A blocking `read` of an empty pipe answers EAGAIN instead of waiting.
     BlockingReadNeverWaits => ["carrick-ladder fixed_seeds_match_linux" says "fixed seed mismatch"] only_on "x86_64";
     /// A pipe gets another size, and from then on what is in it counts for nobody.
     ANewSizeCountsForNobody => ["carrick-ladder uses::a_pipe_counts_for_its_container" says "a larger pipe holds the same"];
+    /// Whoever goes on after a pause looks before it lines up, like a new one, and takes what somebody in the line waits for.
+    WhoGoesOnLooksFirst => ["carrick-ladder a_writer_that_goes_on_lines_up" says "it never fell asleep",
+        "carrick-ladder a_reader_that_goes_on_lines_up" says "whose byte it is"];
+    /// The rest of a long write goes into the last page after a pause, as if it were a short one of its own.
+    WhoGoesOnFillsAPage => ["carrick-ladder a_writer_that_goes_on_lines_up" says "a page for each",
+        "carrick-kernel model::pipes::many::a_pause_beside_the_others" says "a byte of each",
+        "carrick-kernel model::pipes::ships::a_pause_beside_the_others" says "a byte of each"];
 }

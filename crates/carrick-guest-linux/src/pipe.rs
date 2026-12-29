@@ -136,8 +136,8 @@ impl PipeEnd {
 /// Bare: a count of bytes.
 fn so_far(Moved { bytes, end }: Moved) -> Result<usize, PipeEnd> {
     let why = match end {
-        // A write that pauses isn't over, and says so before it comes here.
-        End::Done | End::Pause => return Ok(bytes),
+        // A write that pauses isn't over, and says so before it comes here. A reader's end is a count of 0.
+        End::Done | End::Pause | End::NobodyWrites => return Ok(bytes),
         End::Ended(why @ (StreamEnd::NoMemory | StreamEnd::Ended(Ended::Killed(_))))
             if !wrong!(ACountHidesTheEnd) =>
         {
@@ -174,7 +174,7 @@ impl<S: Sys> Reading<S> {
         to: &mut Transfer<'_, S, impl Iterator<Item = UserRange>>,
         until: impl Fn(&mut At<'_, SizeL>) -> Option<Until>,
     ) -> Result<usize, PipeEnd> {
-        so_far(self.end.read(at, me, to, until))
+        so_far(self.end.read(at, me, to, Begins::New, until))
     }
     const POLLED: Polled = Polled {
         there: PollEvent::IN.with(PollEvent::RDNORM),
@@ -242,7 +242,12 @@ impl<S: Sys> Writing<S> {
         match end {
             End::Pause => return Ok(None),
             End::NobodyReads if bytes == 0 || !wrong!(ACountHidesABrokenPipe) => nobody_reads(at),
-            End::NobodyReads | End::Done | End::WouldWait | End::NoPage | End::Ended(_) => {}
+            End::NobodyReads
+            | End::NobodyWrites
+            | End::Done
+            | End::WouldWait
+            | End::NoPage
+            | End::Ended(_) => {}
         }
         so_far(Moved { bytes: *done, end }).map(Some)
     }

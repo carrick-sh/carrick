@@ -81,7 +81,8 @@ impl<const SHIPS: bool> Program<SHIPS> {
         Transfer::new(&self.space, range.expect("a program's address"))
     }
     fn reads(&self, from: &Reader<S<SHIPS>>, most: usize) -> Moved {
-        from.read(&mut top(), &self.me, &mut self.memory(0, most), forever)
+        let to = &mut self.memory(0, most);
+        from.read(&mut top(), &self.me, to, Begins::New, forever)
     }
     /// The first few bytes of its memory: as many as it has just read, and two at most.
     fn has(&self, bytes: usize) -> Vec<u8> {
@@ -104,7 +105,11 @@ impl<const SHIPS: bool> Program<SHIPS> {
                     assert_eq!(done, len, "a write is done, and not all is in the pipe");
                     return end;
                 }
-                End::WouldWait | End::NobodyReads | End::NoPage | End::Ended(_) => return end,
+                End::WouldWait
+                | End::NobodyReads
+                | End::NobodyWrites
+                | End::NoPage
+                | End::Ended(_) => return end,
             }
         }
     }
@@ -158,13 +163,12 @@ fn the_last_writer_goes<const SHIPS: bool>() {
         drop((second, writer));
         drains::<SHIPS>()
     });
-    for (nth, want) in [(1, 1), (2, 0)] {
-        let Moved { bytes, end } = first.reads(&reader, PAGE);
-        assert!(
-            bytes == want && matches!(end, End::Done),
-            "read {nth} has {bytes} bytes: {end:?}"
-        )
-    }
+    let Moved { bytes, end } = first.reads(&reader, PAGE);
+    let has_it = bytes == 1 && matches!(end, End::Done);
+    assert!(has_it, "read 1 has {bytes} bytes: {end:?}");
+    let Moved { bytes, end } = first.reads(&reader, PAGE);
+    let is_the_end = bytes == 0 && matches!(end, End::NobodyWrites);
+    assert!(is_the_end, "read 2 has {bytes} bytes: {end:?}");
     join_all::<SHIPS>();
     over::<SHIPS>((first, third, reader))
 }
@@ -263,8 +267,6 @@ fn a_watcher_beside_a_reader<const SHIPS: bool>() {
 }
 /// A long write pauses after its first page. Meanwhile it has neither the turn nor a place in the line: somebody else reads that page, and writes
 /// a byte. Then the long one goes on, beside a reader.
-///
-/// No mistake: both go back as the call ends, and nothing else can end it.
 fn a_pause_beside_the_others<const SHIPS: bool>() {
     let (world, all) = begins::<SHIPS>();
     let Scenario {

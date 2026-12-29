@@ -80,7 +80,7 @@ pub const PLANTED_MISTAKES: &[&str] = &[
     "carrick_guest_linux::DupKeepsCloseOnExec",
     "carrick_kernel::OnlyTheFirstPageIsReady",
     "carrick_kernel::EndBeforeTheBytes",
-    "carrick_kernel::PollBlindAfterFailedWrite",
+    "carrick_kernel::AWatcherIsBlindAfterAFailedWrite",
     "carrick_kernel::BlockingReadNeverWaits",
     "carrick_guest_linux::PollHidesBytesAfterHangUp",
     "carrick_guest_linux::GetFlForgetsAppend",
