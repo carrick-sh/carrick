@@ -109,8 +109,17 @@ commit messages and the dated documents in `docs/design` still say it that way.
     `scripts/quick.list` doesn't name, but for text. Mark the pull request as
     ready, and run all jobs again. From then on each push gets the full set.
   - A `batch/` branch gets everything, with every planted mistake. `main` moves
-    only from there, after a Mac's run and a review. The night runs stay.
+    only from there, after a Mac's run and a review, but for the next point. The night runs stay.
     Text alone has a job of its own, `documents`.
+  - An admin merge may take the place of a repeated run (owner, 2026-12-29). The
+    director uses it like this: a change needs its full set, its Mac's run and its
+    review once, for its own code. If only `main` was merged in since, without a
+    conflict, and nothing new there touches the same places, it may land without a
+    batch, once the joined tree compiles with all its tests and `scripts/lint.sh`
+    is clean on it. A first run or a review is never left out, and a check that
+    was red or never finished hasn't passed.
+  - Don't merge `main` into a finished change only to be up to date: that starts
+    all its checks again.
   - The last line of the job `limits` says which set it was. Quick and green is
     never enough to land.
 - **A plan before code** for a new way to wait, wake or lock, or a change to an
