@@ -118,26 +118,29 @@ impl<S: Sys> Job<S> {
     /// Ends the program of this job, and everybody that came from a fork in it. If there is no such job, it is over,
     /// and the host didn't know that yet.
     pub(crate) fn kill(at: &mut At<'_, Top>, kernel: &'static Kernel<S>, id: JobId) {
-        if let Some(process) = Job::program_of(at, kernel, id, wrong!(AKillTakesTheFirst)) {
+        if let Some(process) =
+            Job::program_of(at, kernel, |job| job == id || wrong!(AKillTakesTheFirst))
+        {
             process.container().end(at, Kill::Asked)
         }
     }
     /// Asks the program of this job, which decides what comes of it. If there is no such job, it's as for a kill.
     pub(crate) fn ask(at: &mut At<'_, Top>, kernel: &'static Kernel<S>, id: JobId, what: Ask) {
-        if let Some(process) = Job::program_of(at, kernel, id, wrong!(TheFirstIsAsked)) {
+        if let Some(process) =
+            Job::program_of(at, kernel, |job| job == id || wrong!(TheFirstIsAsked))
+        {
             process.role().ask(at, what)
         }
     }
-    /// `None` if it never started, or is over.
+    /// Of the job that is meant. `None` if it never started, or is over.
     fn program_of(
         at: &mut At<'_, Top>,
         kernel: &'static Kernel<S>,
-        id: JobId,
-        takes_the_first: bool,
+        is_meant: impl Fn(JobId) -> bool,
     ) -> Option<Ref<Process<S>>> {
         let mut last = None;
         while let Some(job) = kernel.jobs.after(&mut at.lend(), last.as_ref()) {
-            if job.id == id || takes_the_first {
+            if is_meant(job.id) {
                 return job.now.with(at, |now, _| now.process.clone());
             }
             last = Some(job)
