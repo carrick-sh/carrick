@@ -452,8 +452,13 @@ impl<K: Kind<S>, S: Sys> Lookout<K, S> {
     pub fn loses_a_few<H: Level>(&self, at: &mut At<'_, H>) -> bool {
         for _ in 0..A_FEW {
             let gone = self.changes(at, |list, at| {
-                let first = list.all.first().map(|(key, _)| *key)?;
-                list.loses(first, at)
+                let first = |list: &List<K, S>| list.all.first().map(|(key, _)| *key);
+                while wrong!(AllThatIsWatchedGoesAtOnce)
+                    && let Some(key) = first(list)
+                {
+                    drop(list.loses(key, at))
+                }
+                list.loses(first(list)?, at)
             });
             if gone.is_none() {
                 return false;
@@ -471,7 +476,8 @@ impl<K: Kind<S>, S: Sys> List<K, S> {
     fn loses(&mut self, key: K::Key, at: &mut At<'_, WatchL>) -> Option<Kept<K, S>> {
         let kept = self.all.remove(&key)?;
         self.version.once_more();
-        for gate in GATES {
+        let waits = matches!(kept.place, Place::Out(_)) || !wrong!(WhoeverIsInLineWaitsNowhere);
+        for gate in GATES.into_iter().filter(|_| waits) {
             K::Thing::withdraws(&kept.entry, gate, at)
         }
         if let Place::InLine(ticket) = kept.place {
@@ -503,7 +509,11 @@ impl<K: Kind<S>, S: Sys> Turn<'_, K, S> {
             places: Default::default(),
         };
         let entry = Ref::new(at, &of.from.entries, entry)?;
-        let (room, place) = (Vacant::new(at)?, Vacant::new(at)?);
+        let (room, place) = (Vacant::new(at), Vacant::new(at));
+        if wrong!(AnEntryWithoutRoomStays) && (room.is_err() || place.is_err()) {
+            core::mem::forget(entry.clone())
+        }
+        let (room, place) = (room?, place?);
         let kept = Kept {
             entry: entry.clone(),
             asked,

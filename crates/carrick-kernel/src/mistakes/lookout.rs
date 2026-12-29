@@ -30,4 +30,10 @@ carrick_wire::mistakes! {
     /// A call with much room takes until the line is empty. What stays in line is reported again and again, for ever.
     AWayHasNoEnd => ["carrick-kernel model::lookouts::many::one_thing_in_two_of_them" says "Model exceeded maximum number of branches",
         "carrick-kernel model::lookouts::ships::one_thing_in_two_of_them" says "Model exceeded maximum number of branches"];
+    /// All that a lookout watches goes in one hold, and every other CPU that wants it waits for the end.
+    AllThatIsWatchedGoesAtOnce => ["carrick-ladder a_hold_is_short_however_many_are_ready" says "steps in one hold"];
+    /// Something is in line, so nobody looks whether it still waits at its thing. It does: for the moment when nothing is there any more.
+    WhoeverIsInLineWaitsNowhere => ["carrick-ladder an_entry_goes_in_each_order" says "pieces stayed behind"];
+    /// There is memory for the entry, and none for its place in line. Whoever asked hears that, and the entry stays for ever.
+    AnEntryWithoutRoomStays => ["carrick-ladder whoever_adds_may_find_no_memory" says "pieces stayed behind"];
 }
