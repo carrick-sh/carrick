@@ -2857,6 +2857,54 @@ mod inline_pair_tests {
         );
     }
 
+    /// Where the loads or the stores of vector pairs among `words` go: each pair's first register, and how far into the frame.
+    /// X1 may be the base after an `ADD X1, SP, #n`, as long as nothing else has gone into it.
+    fn vector_pairs(words: &[u32], loads: bool) -> Vec<(u32, i64)> {
+        let mut x1 = None;
+        let mut pairs = Vec::new();
+        for &word in words {
+            let (rt, rn) = (word & 31, (word >> 5) & 31);
+            // LDP and STP of Q registers with a signed offset, Arm ARM C7.2.
+            if word & 0xffc0_0000 == 0xad00_0000 | (u32::from(loads) << 22) {
+                let base = match rn {
+                    1 => x1.expect("nobody knows what is in X1"),
+                    SP => 0,
+                    other => panic!("X{other} as the base of a pair"),
+                };
+                assert_eq!((word >> 10) & 31, rt + 1, "the pair's second register");
+                let scaled = ((word >> 15) & 0x7f) as i64;
+                pairs.push((rt, base + 16 * (scaled - ((scaled & 0x40) << 1))));
+            } else if word & 0xffc0_03ff == 0x9100_03e1 {
+                x1 = Some(i64::from((word >> 10) & 0xfff));
+            } else if rt == 1 || word == encode::ldp(0, 1, SP, 0) {
+                x1 = None;
+            }
+        }
+        pairs
+    }
+
+    /// Each vector register has its place in the frame, and the code before and behind a block must use just that one. The
+    /// offset in an instruction has few bits, so it can't reach all of them from the stack pointer (#5486).
+    #[test]
+    fn each_vector_register_has_its_own_place() {
+        let places: Vec<_> = (0..32u32)
+            .step_by(2)
+            .map(|r| (r, i64::from(frame::VECTORS + 16 * r)))
+            .collect();
+        for (when, words, loads) in [
+            ("before a block", entry_stub_for(true), true),
+            ("behind a block", common_exit_for(true), false),
+        ] {
+            assert_eq!(
+                vector_pairs(&words, loads),
+                places,
+                "{when}: a vector register is somewhere else"
+            );
+        }
+        assert_eq!(vector_pairs(&entry_stub_for(false), true), []);
+        assert_eq!(vector_pairs(&common_exit_for(false), false), []);
+    }
+
     #[test]
     fn block_frame_scalar_transfer_skips_vectors_while_simd_transfers_them() {
         let mut cpu = CpuState::default();
