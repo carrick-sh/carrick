@@ -243,6 +243,12 @@ pub(crate) fn early<S: Sys>(
     }
 }
 
+/// Recorded parent folder and final component name from a walk, used to build `/proc/<pid>/exe`.
+struct LastStep<S: Sys> {
+    parent: Place<S>,
+    name: Array<u8, S>,
+}
+
 /// From name to name. It begins at a location, so whoever starts a program can use it before there is a thread.
 ///
 /// It breathes, so nobody calls it who has a turn that others wait for.
@@ -253,20 +259,77 @@ pub(crate) fn walk<S: Sys>(
     path: &Path<S>,
     last: Last,
 ) -> Result<Found<S>, WalkEnd> {
-    let (found, _) = walk_inner(by, mounts, from, path, last, false)?;
-    Ok(found)
+    walk_inner(by, mounts, from, path, last, None)
 }
 
-/// Like [`walk`], also returning the canonical absolute path of the found file (without a NUL byte)
-/// for `/proc/<pid>/exe`.
+/// Like [`walk`], also writing the canonical absolute path of the found file (without a NUL byte)
+/// into `exe` for `/proc/<pid>/exe`.
+#[inline(never)]
 pub(crate) fn walk_way<S: Sys>(
     by: &mut impl Loader<S>,
     mounts: &Mounts<S>,
     from: Location<S>,
     path: &Path<S>,
     last: Last,
-) -> Result<(Found<S>, Option<Ref<Bytes<S>>>), WalkEnd> {
-    walk_inner(by, mounts, from, path, last, true)
+    exe: &mut Option<Ref<Bytes<S>>>,
+) -> Result<Found<S>, WalkEnd> {
+    let root = from.root.clone();
+    let mut step = None;
+    let found = walk_inner(by, mounts, from, path, last, Some(&mut step))?;
+    if found.there.is_some()
+        && let Some(step) = step
+    {
+        *exe = Some(build_way(by, mounts, root, step)?);
+    }
+    Ok(found)
+}
+
+#[inline(never)]
+fn build_way<S: Sys>(
+    by: &mut impl Loader<S>,
+    mounts: &Mounts<S>,
+    root: Place<S>,
+    LastStep { parent, name }: LastStep<S>,
+) -> Result<Ref<Bytes<S>>, WalkEnd> {
+    let mut full = way_to(
+        by,
+        mounts,
+        Location {
+            root,
+            folder: parent,
+        },
+    )?;
+    // `way_to` ends with a NUL byte; strip it before appending the file name.
+    let _ = full.pop();
+    if full.last() != Some(&b'/') {
+        by.with(|at, _| full.reserve(at, 1))?;
+        must(full.push(b'/').ok(), "room reserved");
+    }
+    by.with(|at, _| full.reserve(at, name.len()))?;
+    for &byte in &*name {
+        must(full.push(byte).ok(), "room reserved");
+    }
+    Ok(by.with(|at, _| Bytes::from_array(full).share(at))?)
+}
+
+#[inline(never)]
+fn record_last_step<S: Sys>(
+    by: &mut impl Loader<S>,
+    slot: &mut Option<LastStep<S>>,
+    parent: &Place<S>,
+    name: Name<'_>,
+) -> Result<(), WalkEnd> {
+    let mut saved = Array::new();
+    let bytes = name.bytes();
+    by.with(|at, _| saved.reserve(at, bytes.len()))?;
+    for &byte in bytes {
+        must(saved.push(byte).ok(), "room reserved");
+    }
+    *slot = Some(LastStep {
+        parent: parent.clone(),
+        name: saved,
+    });
+    Ok(())
 }
 
 fn walk_inner<S: Sys>(
@@ -275,8 +338,8 @@ fn walk_inner<S: Sys>(
     from: Location<S>,
     path: &Path<S>,
     last: Last,
-    keep_way: bool,
-) -> Result<(Found<S>, Option<Ref<Bytes<S>>>), WalkEnd> {
+    step: Option<&mut Option<LastStep<S>>>,
+) -> Result<Found<S>, WalkEnd> {
     let Location { root, folder } = from;
     let place = if path.is_absolute() {
         root.clone()
@@ -286,58 +349,29 @@ fn walk_inner<S: Sys>(
     let attr = place.attr_by(by)?;
     let mut walk = Walk {
         mounts,
-        root: root.clone(),
+        root,
         here: There { place, attr },
         texts: Array::new(),
         last,
         links: 0,
         wants: Wants::Anything,
-        keep_way,
-        parent: None,
+        step,
     };
     by.with(|at, _| walk.goes_by(at, Words::Path(path)))?;
     let end = walk.goes_on(by)?;
     let writable = mounts.writable(&walk.here.place);
-    let (there, way) = match end {
+    let there = match end {
         End::Here => {
             walk.here.place.alive_by(by, carrick_files::Asks::Stands)?;
-            let way = match walk.parent.take() {
-                Some((parent, name)) => {
-                    let mut full = way_to(
-                        by,
-                        mounts,
-                        Location {
-                            root,
-                            folder: parent,
-                        },
-                    )?;
-                    // `way_to` ends with a NUL byte; strip it before appending the file name.
-                    let _ = full.pop();
-                    if full.last() != Some(&b'/') {
-                        by.with(|at, _| full.reserve(at, 1))?;
-                        must(full.push(b'/').ok(), "room reserved");
-                    }
-                    by.with(|at, _| full.reserve(at, name.len()))?;
-                    for &byte in &*name {
-                        must(full.push(byte).ok(), "room reserved");
-                    }
-                    let shared = by.with(|at, _| Bytes::from_array(full).share(at))?;
-                    Some(shared)
-                }
-                None => None,
-            };
-            (Some(walk.here), way)
+            Some(walk.here)
         }
-        End::Nothing => (None, None),
+        End::Nothing => None,
     };
-    Ok((
-        Found {
-            there,
-            writable,
-            wants: walk.wants,
-        },
-        way,
-    ))
+    Ok(Found {
+        there,
+        writable,
+        wants: walk.wants,
+    })
 }
 /// As much as so many names: it takes memory for the text, and copies up to 4 KiB.
 const A_LINK_COSTS: usize = 8;
@@ -358,8 +392,7 @@ struct Walk<'p, 'm, S: Sys> {
     links: u32,
     /// What the text said whose end is the end of the way.
     wants: Wants,
-    keep_way: bool,
-    parent: Option<(Place<S>, Array<u8, S>)>,
+    step: Option<&'m mut Option<LastStep<S>>>,
 }
 /// What is left of a text.
 struct Left<'p, S: Sys> {
@@ -480,14 +513,8 @@ impl<'p, S: Sys> Walk<'p, '_, S> {
                     self.passes(behind);
                     return Ok(One::End(End::Nothing));
                 }
-                if self.keep_way && is_last {
-                    let mut saved = Array::new();
-                    let bytes = name.bytes();
-                    by.with(|at, _| saved.reserve(at, bytes.len()))?;
-                    for &byte in bytes {
-                        must(saved.push(byte).ok(), "room reserved");
-                    }
-                    self.parent = Some((self.here.place.clone(), saved));
+                if is_last && let Some(slot) = self.step.as_deref_mut() {
+                    record_last_step(by, slot, &self.here.place, name)?;
                 }
                 place
             }
@@ -543,9 +570,15 @@ impl<'p, S: Sys> Walk<'p, '_, S> {
         let way = link.target_by(by).map_err(|why| match why {
             FileEnd::Gone => WalkEnd::Refused(Errno::ENOENT),
             FileEnd::Denied => WalkEnd::Refused(Errno::EACCES),
-            other => WalkEnd::File(other),
+            other @ (FileEnd::Ended(_)
+            | FileEnd::NoMemory
+            | FileEnd::Damaged
+            | FileEnd::OtherKind
+            | FileEnd::Perm) => WalkEnd::File(other),
         })?;
-        self.parent = None;
+        if let Some(slot) = self.step.as_deref_mut() {
+            *slot = None;
+        }
         if way.starts_with(b"/") {
             let mut root = self.root.clone();
             if wrong!(AnAbsoluteLinkLeaves) {

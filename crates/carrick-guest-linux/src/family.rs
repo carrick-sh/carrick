@@ -4077,6 +4077,12 @@ enum ProcReadRefused {
     Denied,
 }
 
+/// Which `/proc` entry is checking ptrace access.
+enum ProcLook {
+    Syscall,
+    Exe,
+}
+
 /// Verified process/thread entry returned by [`Known::check_named`] inside a single `FamilyL` hold.
 struct Checked<'a, S: Sys> {
     owner_pid: Pid,
@@ -4301,13 +4307,17 @@ impl<S: Sys> Family<S> {
         at: &mut At<'_, FamilyL>,
         checked: &Checked<'a, S>,
         asker_pid: Option<Pid>,
-        ignore_may_look: bool,
+        look: ProcLook,
     ) -> Result<&'a About<S>, ProcReadRefused> {
         let Some(asker_pid) = asker_pid else {
             return Err(ProcReadRefused::Denied);
         };
         let about = checked.owner.person.about().ok_or(ProcReadRefused::Gone)?;
-        if checked.owner_pid != asker_pid && !ignore_may_look && !about.may_look(at) {
+        let ignored = match look {
+            ProcLook::Syscall => wrong!(ProcSyscallIgnoresMayLook),
+            ProcLook::Exe => wrong!(ProcExeIgnoresMayLook),
+        };
+        if checked.owner_pid != asker_pid && !ignored && !about.may_look(at) {
             return Err(ProcReadRefused::Denied);
         }
         Ok(about)
@@ -4327,13 +4337,15 @@ impl<S: Sys> Family<S> {
     ) -> Result<ProcSyscall, Errno> {
         self.known.with(at, |known, at| {
             let checked = known.check_named(target).ok_or(Errno::ESRCH)?;
-            let asker_pid = asker.map(|(pid, _, _)| pid);
-            Self::proc_may_read(at, &checked, asker_pid, wrong!(ProcSyscallIgnoresMayLook))
-                .map_err(|why| match why {
+            let Some((asker_pid, asker_tid, call)) = asker else {
+                return Err(Errno::EPERM);
+            };
+            Self::proc_may_read(at, &checked, Some(asker_pid), ProcLook::Syscall).map_err(
+                |why| match why {
                     ProcReadRefused::Gone => Errno::ESRCH,
                     ProcReadRefused::Denied => Errno::EPERM,
-                })?;
-            let (_, asker_tid, call) = asker.ok_or(Errno::EPERM)?;
+                },
+            )?;
             match &checked.owner.person {
                 Person::Left { .. } => {
                     if !checked.is_leader {
@@ -4379,11 +4391,12 @@ impl<S: Sys> Family<S> {
     ) -> Result<Ref<Bytes<S>>, Errno> {
         self.known.with(at, |known, at| {
             let checked = known.check_named(target).ok_or(Errno::ENOENT)?;
-            let about = Self::proc_may_read(at, &checked, asker_pid, wrong!(ProcExeIgnoresMayLook))
-                .map_err(|why| match why {
+            let about = Self::proc_may_read(at, &checked, asker_pid, ProcLook::Exe).map_err(
+                |why| match why {
                     ProcReadRefused::Gone => Errno::ENOENT,
                     ProcReadRefused::Denied => Errno::EACCES,
-                })?;
+                },
+            )?;
             about.exe(at).ok_or(Errno::ENOENT)
         })
     }

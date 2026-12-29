@@ -403,7 +403,15 @@ fn way_of<S: Sys>(
     let way = link.target(cx, me);
     let way = way.map_err(|why| match why {
         NodeEnd::File(FileEnd::Gone) => Errno::ENOENT.into(),
-        other => other.into_early(Errno::ENOENT),
+        other @ (NodeEnd::Early(_)
+        | NodeEnd::File(
+            FileEnd::Ended(_)
+            | FileEnd::NoMemory
+            | FileEnd::Damaged
+            | FileEnd::OtherKind
+            | FileEnd::Perm
+            | FileEnd::Denied,
+        )) => other.into_early(Errno::ENOENT),
     })?;
     put(cx, to.first(way.len())?, &way)
 }

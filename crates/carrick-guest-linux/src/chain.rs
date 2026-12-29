@@ -52,7 +52,8 @@ pub(crate) fn look_up<S: Sys>(
     from: Location<S>,
     path: &Path<S>,
 ) -> Result<Ran<S>, WalkEnd> {
-    let (found, exe) = walk_way(by, mounts, from, path, Last::Follow)?;
+    let mut exe = None;
+    let found = walk_way(by, mounts, from, path, Last::Follow, &mut exe)?;
     Ok(Ran {
         file: may_run(found.there()?)?,
         exe,
@@ -137,6 +138,13 @@ struct Front<S: Sys> {
     /// Bare: a count of strings.
     count: usize,
 }
+/// What `Front::open_all` loaded: the final ELF's canonical path, the program, and any PT_INTERP.
+struct Loaded<S: Sys> {
+    exe: Option<Ref<Bytes<S>>>,
+    program: Opened<S>,
+    interpreter: Option<Opened<S>>,
+}
+
 impl<S: Sys> Front<S>
 where
     <S::A as Arch>::Regs: LinuxRegs,
@@ -149,10 +157,14 @@ where
         ran: Ran<S>,
         path: &CStr,
         given: &mut Given,
-    ) -> Result<(Option<Ref<Bytes<S>>>, Opened<S>, Option<Opened<S>>), NotRun> {
+    ) -> Result<Loaded<S>, NotRun> {
         let (ran, program) = self.up_to_a_program(by, from, ran, path, given)?;
         let interpreter = loads(by, from, &ran.file, &program)?;
-        Ok((ran.exe, program, interpreter))
+        Ok(Loaded {
+            exe: ran.exe,
+            program,
+            interpreter,
+        })
     }
     /// The first file on the way that is no script.
     fn up_to_a_program(
@@ -263,7 +275,11 @@ where
             texts: Array::new(),
             count: 0,
         };
-        let (exe, program, interpreter) = front.open_all(by, from, ran, path, given)?;
+        let Loaded {
+            exe,
+            program,
+            interpreter,
+        } = front.open_all(by, from, ran, path, given)?;
         front.replaces(given);
         let mut name = ThreadName::of_program(path);
         if wrong!(AScriptIsCalledAsWhoRunsIt)
