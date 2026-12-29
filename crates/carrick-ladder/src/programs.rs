@@ -1120,7 +1120,7 @@ pub const TIMED_EIGHT: &[Timed] = &[
         ..Timed::line(
             "reads-8",
             Official::Alpine,
-            "want=$(md5sum /etc/alpine-release) && [ \"${want%% *}\" != \"d41d8cd98f00b204e9800998ecf8427e\" ] && l=\"\" && j=0 && while [ $j -lt 500 ]; do l=\"$l /etc/alpine-release\"; j=$((j + 1)); done && out=$(pids=\"\"; for k in 1 2 3 4 5 6 7 8; do (j=0; while [ $j -lt 20 ]; do h=$(md5sum $l); n=$(printf '%s\\n' \"$h\" | wc -l); [ \"$n\" -eq 500 ] || exit 1; [ \"$(printf '%s\\n' \"$h\" | sort -u)\" = \"$want\" ] || exit 1; j=$((j + 1)); done; echo $((j * 500))) & pids=\"$pids $!\"; done; for p in $pids; do wait $p || exit 1; done) && s=0 && for n in $out; do s=$((s + n)); done && echo \"reads-8: $s\"",
+            "want=$(md5sum /etc/alpine-release) && [ \"${want%% *}\" != \"d41d8cd98f00b204e9800998ecf8427e\" ] && l=\"\" && j=0 && while [ $j -lt 500 ]; do l=\"$l /etc/alpine-release\"; j=$((j + 1)); done && out=$(pids=\"\"; for k in 1 2 3 4 5 6 7 8; do (j=0; while [ $j -lt 20 ]; do [ \"$(md5sum $l | uniq -c)\" = \"    500 $want\" ] || exit 1; j=$((j + 1)); done; echo $((j * 500))) & pids=\"$pids $!\"; done; for p in $pids; do wait $p || exit 1; done) && s=0 && for n in $out; do s=$((s + n)); done && echo \"reads-8: $s\"",
             Rounds(10),
         )
     },
@@ -1130,7 +1130,7 @@ pub const TIMED_EIGHT: &[Timed] = &[
         ..Timed::line(
             "pipelines-8",
             Official::Alpine,
-            "out=$(pids=\"\"; for k in 1 2 3 4 5 6 7 8; do (j=0; while [ $j -lt 20 ]; do [ \"$(seq 1000 | sort -rn | awk 'NR==1{a=$1} END{print NR, a, $1}')\" = \"1000 1000 1\" ] || exit 1; j=$((j + 1)); done; echo $((j * 1000))) & pids=\"$pids $!\"; done; for p in $pids; do wait $p || exit 1; done) && s=0 && for n in $out; do s=$((s + n)); done && echo \"pipelines-8: $s\"",
+            "out=$(pids=\"\"; for k in 1 2 3 4 5 6 7 8; do (j=0; while [ $j -lt 20 ]; do [ \"$(seq 1000 | sort -rn | awk 'NR==1{a=$1} {t+=$1} END{print NR, a, $1, t}')\" = \"1000 1000 1 500500\" ] || exit 1; j=$((j + 1)); done; echo $((j * 1000))) & pids=\"$pids $!\"; done; for p in $pids; do wait $p || exit 1; done) && s=0 && for n in $out; do s=$((s + n)); done && echo \"pipelines-8: $s\"",
             Rounds(10),
         )
     },
