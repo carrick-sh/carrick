@@ -42,6 +42,8 @@ mod execs;
 mod futexes;
 #[path = "fake_linux/handlers.rs"]
 mod handlers;
+#[path = "fake_linux/holds.rs"]
+mod holds;
 #[path = "fake_linux/meetings.rs"]
 mod meetings;
 #[path = "fake_linux/polls.rs"]

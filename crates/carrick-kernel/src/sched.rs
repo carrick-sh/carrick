@@ -10,7 +10,7 @@ use crate::{
     trace::{count, noted, out, trace},
     worked::{Account, Leaves, Usage, Worked},
 };
-use carrick_arch::{Arch, CpuHead, CpuId, HaltCode, KernelStack, SavedSp, Ticks};
+use carrick_arch::{Arch, CpuHead, CpuId, HaltCode, KernelStack, LockOf, SavedSp, Ticks};
 use carrick_mem::{Memory, Note, Ref, STEPS_IN_ONE_HOLD, Space, Sys};
 use carrick_sync::{
     AlarmIs, At, ChangeL, Clock, CpuL, Current, Drain, DrainList, Keep, Keeps, Law, Level, Locked,
@@ -449,6 +449,10 @@ impl<A: Arch> Sys for Real<A> {
     fn after_the_last_count() {
         A::after_the_last_count()
     }
+    #[inline]
+    fn before_a_limit_changes() {
+        A::before_a_limit_changes()
+    }
     fn told_in_one_hold(count: usize) {
         A::told_in_one_hold(count)
     }
@@ -645,7 +649,10 @@ impl<A: Arch, L: Spin> KernelLock<A, L> {
             if has_a_note {
                 desk.checker.takes_it(desk)
             }
-            A::has_the_lock();
+            A::has_the_lock(match Self::ONE {
+                true => LockOf::TheKernel,
+                false => LockOf::AnObject,
+            });
             // Whoever waits for an outer lock waits for all that is done in here too. So that one's steps go on after this.
             let outer = desk.steps.replace(0);
             let objects = desk.objects.get();
