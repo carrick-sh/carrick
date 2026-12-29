@@ -112,7 +112,7 @@ Not in it: N6 (memory after N and 2N rounds), because the runner checks that aro
 | **5.3, 5.4** | `signal.rs`, `signal/state.rs`, *`signal/queue.rs`* | `carrick-kernel/src/model/family.rs` |
 | **5.5** | *`stop.rs`*, `family.rs`, `process.rs` | – |
 | **5.6** | *`polls.rs`, `eventfd.rs`*, `files.rs`, `pipe.rs`, `args.rs` | `carrick-sync/src/gate.rs`, `carrick-mem/src/collections.rs` |
-| **5.7** | *`epoll.rs`*, `descriptors.rs` | a neutral crate for the waiting set; *`carrick-linux-abi/src/epoll.rs`* |
+| **5.7** | *`epoll.rs`*, `descriptors.rs` | *`carrick-kernel/src/lookout.rs`*, `carrick-kernel/src/pipe.rs`; *`carrick-linux-abi/src/epoll.rs`* |
 | **5.W** | `sleep.rs`, `futex.rs` | `carrick-kernel/src/time.rs`, `carrick-sync/src/gate.rs` |
 | **5.8** | *`timers.rs`*, `sleep.rs` | `carrick-kernel/src/{time,sched}.rs`; *`carrick-linux-abi/src/itimer.rs`* |
 | **5.9** | *`signalfd.rs`, `pidfd.rs`* | – |
@@ -318,7 +318,7 @@ struct Signals<P> { /* as it is, and: */ halt: Halt, by: Option<Signal> }       
 struct OfOne<P>   { /* as it is, and: */ waits_for: SignalSet, values: Values }   // `rt_sigtimedwait`, and queues: 5.4. Who sent what comes with 5.1's rest
 ```
 
-**One mechanism of the design needs a word.** `Observer::granted` runs at a drain point with no lock held, so what it was granted may be old news. DESIGN 4.4 says so for `withdraw`, but not for what the object does then. 5.7's rule goes into the trait's text: *what a grant says may be over; whoever goes by it looks again under its own lock.* That is for a gate whose `take` only looks. What it hands over, such as a slot, needs no second look.
+**One mechanism of the design needs a word.** `Observer::granted` runs at a drain point with no lock held, so what it was granted may be old news. DESIGN 4.4 says so for `withdraw`, but not for what the object does then. 5.7's rule went into the trait's text: *what a grant says may be over; whoever goes by it looks again under its own lock.* That is for a gate whose `take` only looks. What it hands over, such as a slot, needs no second look.
 
 ### 5.3 Signals and threads
 
@@ -544,54 +544,92 @@ On Linux the child sends its SIGCHLD for a continue itself, once it runs, and a 
 
 ### 5.7 `epoll`
 
-**The waiting set is neutral, and the key belongs to the personality** (director, 2026-12-28).
+**The waiting set is neutral, and the key belongs to the personality** (director, 2026-12-28). The plan and its reading are on #5400 (29 December), and what was decided there stands here.
 
-- **The neutral half** knows a set of things that are watched, and that an item is reported by exactly one of those who compete for it. It doesn't know what the items are called, and it lies in a neutral crate, where the lint refuses Linux's names already (charter, rule 7).
-- **Linux's half** has the key `{ file, fd }`, the numbers of `epoll_ctl`, and all rules about descriptors, such as the old number that is still reported. The key is a type parameter or an associated type. No `Fd` in the neutral half, in no field, no signature and no generic default.
-- **Not now:** a time limit of the set's own, an answer that comes later to somebody who isn't asleep in a call, and a test with another key. They wait until a running program needs them. Linux's `epoll_wait` keeps its own deadline.
+*Files:* `carrick-kernel/src/lookout.rs` with `model/lookout.rs` (new), `carrick-kernel/src/pipe.rs`, `carrick-guest-linux/src/epoll.rs` (new), `descriptors.rs`.
 
-*Files:* `epoll.rs` (new, in both crates), `descriptors.rs`.
+**In the core: a `Lookout`, a list of entries that somebody can take now, and each is taken by exactly one.** An entry comes there in one of two ways. It *watches* something: then it's an object that waits at that thing's gate (D4.4), never a thread, and puts itself in line. Or somebody *puts it there*, once, because something is done.
+
+| | Linux: `epoll` | A second personality: a port |
+|---|---|---|
+| An entry that watches | each `EPOLL_CTL_ADD` | "tell this port when that object is signalled" |
+| An entry that is put there | none | a packet that a program posts, and later the end of an operation that went on after its call. It has no key and lies only in the line. Whoever posts it brings its memory along |
+| After it was taken (`After`) | stays (level), waits for something newer (edge), or for a new request (`EPOLLONESHOT`) | waits for a new request. A packet is gone |
+| If its thing has nothing any more (`Leaves`) | it leaves the line | it stays in line until somebody takes it |
+| What a grant does to the thing (`Grants`) | it only looks | it takes, if the object resets itself |
+| Its key, and what a program gets back | `{ file, fd }`, and 64 bits | its own |
+| Which thread is woken | whoever is first in line, and passes the turn on | its own rule |
+
+So the core has the entries, their line, what happens after a take, and a gate that says "something is in line". **The personality has the keys, the numbers, the errors and the order of its threads.** No `Fd` in the neutral half, in no field, no signature and no generic default. All values of the three types are there from the start, and only Linux's are built. The port's column comes from public documentation, and its real system is asked before anybody builds it. **Not now:** a time limit of the lookout's own, and the operation that goes on after its call. That one is an owner of a packet, and needs only "put it there".
 
 ```rust
-pub(crate) struct Epoll<S: Sys> {
-    /// First in line, as at a pipe: only one sleeps for this set, and passes the turn on.
-    line: Mutex<(), PositionL, S>,
-    /// Whoever takes events out, or changes what is watched.
-    turn: Mutex<(), SizeL, S>,
-    list: Locked<List<S>, WatchL, S>,
-    /// IN while `list.ready` isn't empty. An epoll set can be watched itself.
-    marks: Gate<Marks, ObjectL, S>,
+// carrick-kernel/src/lookout.rs. `P` is what a personality brings: its key, its things, and which of their signs count.
+pub struct Lookout<P, S> { list: Locked<List<P, S>, WatchL, S>, shown: Gate<Shown, ObjectL, S>, by: Ref<Tally<S>> }
+struct List<P, S> {
+    all: Map<P::Key, Ref<Entry<P, S>>, S>,
+    line: Map<Ticket, InLine<P, S>, S>, next: Ticket,
+    /// Each change of the line has one. `news` grows only when an entry comes into the line.
+    version: Version, news: Times,
+    held: Held<S>,
 }
-struct List<S: Sys> { all: Map<Key, Entry<S>, S>, ready: Map<Place, Key, S>, next: Place }
-/// What was asked for lies here, under the list's lock, and not in the item: two locks of one rank can't be held together.
-struct Entry<S: Sys> { item: Ref<Item<S>>, asked: Asked, at: Option<Place> }
-/// An open file and the number under which it was added. The same file can be there under two numbers.
-/// **Linux's half only.** The neutral half gets it as a parameter, see above.
-struct Key { file: FileId, fd: Fd }
-struct Item<S: Sys> { epoll: Ref<Epoll<S>>, thing: Shown<S>, node: Node<Marks>, key: Key }
-impl<S: Sys> Item<S> {
-    /// The only function that moves an item. Right in every situation, whoever calls it and however often.
+/// Whether something is in line. A version older than the one that is here changes nothing.
+struct Shown { there: There, version: Version, news: Times }
+/// At a thing's gate. The number of the first one is how much news there had been when somebody last heard of it.
+pub enum Awaits { SomethingNewerThan(Times), Something, NothingAnyMore }
+pub enum After { Stays, WaitsForNewer, WaitsToBeAsked, IsGone }
+pub enum Leaves { WithItsThing, OnlyWhenTaken }
+pub enum Grants { Looks, Takes }
+impl<P, S> Entry<P, S> {
+    /// The only function that moves an entry. Right in every situation, whoever calls it and however often.
     fn looks(this: &Ref<Self>, at: &mut At<'_, Drain>);
 }
-impl<S: Sys> Observer<Marks> for Item<S> { type Ref = Ref<Item<S>>; fn granted(this: &Ref<Self>, at: &mut At<'_, Drain>, _: Found) { Self::looks(this, at) } }
 ```
 
-- **An item is an object that waits** (D4.4), and never a thread. It's either off the ready list and waits for "ready", or on it and waits for "not any more". So the set itself is readable exactly as long as something in it is. That matters for a set inside a set: read the inner one's data, and the outer one isn't ready any more *(record)*.
-- **A wake costs the same for 10 and for 10,000 watched ones:** one grant, one place in the ready list. Nobody goes through the others.
-- **`looks` takes the list, then the marks,** compares, moves the item, and enrols it again. Two may run at once for one item. Each does the whole look under the list's lock, so the second finds that nothing is left to do.
-- **`looks` compares the entry's item with itself.** An item finds its entry by the key. After DEL and an ADD with the same key, a late grant of the old item finds the new one's entry, and must leave that alone (row 22).
-- **Level and edge.** Level: the item goes to the end of the ready list when it's reported, and stays as long as it's true. So with room for two events, five ready ones come as 3 1, 5 2, 4 3, 1 5 *(asked once)*. Edge: it leaves the list when it's reported, and waits for `Newer`. Each write is news, also if there were bytes before; taking a part out is none; `EPOLL_CTL_MOD` makes all that is true news again; "writable" is news only when a full pipe has a free page again *(record)*.
+**Who owns what, and who wakes whom**
+
+- **The thing's gate is the one truth.** An entry has one node for each gate of its thing, and keeps nothing of what it saw but the number of its last report.
+- **Out of the line, an entry waits at all its gates for something. In line, it waits at one, one that still says something, for "nothing any more".** Then it looks at the others, and goes on to the next that has something, or leaves the line. So a set is readable exactly as long as something in it is. A set in a set needs that *(record)*: read the inner one's data, and the outer one isn't ready any more. To wait at two would never end: a stream's end with bytes to read and no room says "nothing" at the second gate already.
+- **`looks` has the list's lock from its first step to its last.** Is this entry still the one with its key? Then it leaves its gates, looks at the thing, moves, and enrols again. It leaves them first, so it doesn't matter whether another CPU has enrolled it meanwhile. After DEL and an ADD with the same key, a late grant finds another entry and leaves that alone (row 22). Two may run at once, and the second finds that nothing is left to do.
+- **News is a number in the gate that is there already.** Whoever changes a thing counts in the same hold: a pipe's readers' side for each write that put bytes in, its writers' side each time a full pipe has a free page again, and both when the other side has gone. It only grows. **"Newer" always means "newer than this number, and something is there".** Otherwise an edge that somebody has emptied before `looks` runs would be granted again at once, for ever. An eventfd, a stream and a timer get their number with the first set that watches them.
+- **What the lookout shows changes after the list's lock has opened,** so nobody is woken inside the kernel's lock. Two CPUs may then come in the wrong order, and the older version is dropped. The number of news travels with the version, from under the list's lock. The version itself is no news: it grows too when something leaves.
+- **Whoever finds the line empty shows that itself, with the version that it has just read, before it sleeps.** Otherwise it would go round until the CPU that emptied the line has come to it. With no time to wait, a call looks at the list and never at `shown`.
+- **A thread in `epoll_wait`** has the set's line (`PositionL`) and sleeps at `shown`. With the set's turn (`SizeL`) it looks at up to 64 entries, copies them out, and then settles each: to the end of the line, or out of it. For an edge it keeps the number of the look that was *reported*. **It takes only entries that were in line when the call began:** one ticket, read once, also if it comes back for the next 64.
+- **ADD, MOD and DEL need the turn too,** so nothing changes between a look and its copy, but for the end of a file.
+- **Memory counts for the container of whoever made the set:** the set, its entries, its line, and an entry's place in a file's list. DEL, a file's end and a set's end each give theirs back. Only ADD can hear that there is none, before anything is joined. `Map::take` gives a place's memory to the next that goes in, so an entry moves without any.
+
+**Ends**
+
+- **An entry holds the thing and not the open file.** Otherwise a file in a set would never close. **Who watches an open file is a counted object of its own,** held by the file and by each of its entries. The file's end marks it as over and takes the entries out: out of that list, then out of the set's, one after the other, because both are `WatchL`. A set's end finds the list through its entries. Whoever removes an entry drops it only after the list's lock has opened.
+- **If another number still stands for the file, it stays,** and is reported under the old number *(record)*. DEL by that old number is then EBADF.
+- **A set ends with its *open file*,** as a pipe's end does, and not at its last reference: its entries hold the set. A call that sleeps in it holds the file, so another thread's `close` ends no wait *(record: `epoll_numbers threads`)*.
+- **A set in a set:** a ring is ELOOP, and more than five in a row too *(record)*. Whoever adds one holds a sleeping lock of the machine's Linux part, `ShapeL` (11, new), **taken before the set's turn.** The walk goes without recursion and visits each set once for each depth: a set notes under its list's lock which walk has been there, and how deep.
+
+**What a hold costs at most** *(reckoned from the code, not measured)*. A `Map` is balanced, so with 2²⁰ entries it has at most 29 levels. To settle one entry is: find it (29), take it out of the line (58, down and up), and put it in at the end (58). That is about 150 steps, and a few at the thing's gate. 64 of them would be more than the 6,000 that a hold may have, so **each entry is settled in a hold of its own.** 64 is only how many are copied out together. Two things go over all who wait at one gate, and have no limit yet: a change of that gate (#5179), and the check as somebody leaves it (#5557). The last two changes below are for that.
+
+**Linux's rules**
+
+- **Level and edge.** Level: with room for two events, five ready ones come as 3 1, 5 2, 4 3, 1 5 *(asked once)*. Edge: each write is news, also if there were bytes before; taking a part out is none; `EPOLL_CTL_MOD` makes all that is true news again; "writable" is news only when a full pipe has a free page again *(record)*.
 - **`EPOLLONESHOT`** asks for nothing after its report, until MOD.
 - **`EPOLLEXCLUSIVE`** is accepted, with its rules: only with ADD, not with ONESHOT, not for a set (EINVAL each, *(record)*). *My choice:* it wakes all the same. epoll_ctl(2) promises "one or more", so that is right. `docs/linux.md` lists the difference.
 - **Several threads at one set:** level, one write: all four return. Edge: one *(both asked once)*. The line gives exactly that: the first takes its events, and the next one looks.
-- **Events are copied out with the turn held,** and the items change only after the copy. A bad address is EFAULT, and the event is still there *(record)*.
-- **A closed file leaves by itself.** Each open file has a list of who watches it, made when the first one does. Its end (`Pooled::last`) takes the items out: first out of the file's list, then out of the set's, one after the other, because both locks have the same rank. If another number still stands for the file, it stays, and is reported under the old number *(record)*. DEL by that old number is then EBADF.
-- **A set's own end** hangs at the end of its *open file*, as a pipe's end does, and not at the set's last reference: its items hold the set, so that one would never go. It takes all items away, and that breaks the ring.
-- **In portions,** as a long process end (#5306): a set's end with many items, and a file's change or end with many watchers. A gate grants 64 of them in one hold, and goes on in the next, as a wake of many futex sleepers does.
-- **A set in a set:** a ring is ELOOP, and more than five in a row too *(record)*. Whoever adds a set to a set holds one sleeping lock of the machine's Linux part, and walks with a stack of its own, not with recursion.
+- **A bad address is EFAULT,** and the event is still there *(record)*. Nothing has moved before the copy.
 - **What can't be watched** is EPERM: files of an image, folders, the null device *(record)*.
 
-*Tests:* `epolls`, `pollevent`, and the `epoll…` programs of the list. **Its page** is this section with rows 21 to 27 of section 5. *Model `epoll`, before the code:* one item, one file; a write, a read, a close, a DEL, a DEL with an ADD after it and a wait, two at a time. *Miri:* the life of an item in each order of file's end, set's end and DEL. *Planted:* `AnEdgeIsTakenTwice`, `AnEventIsLostByABadAddress`, `ReadyItemsAreNeverLookedAt`, `AClosedFileStays`, `MovedToTheFront`, `OneShotFiresAgain`, `ALevelItemLeaves`, `TheInnerSetIsForgotten`, `AnOldItemMovesTheNewOne`.
+**In five changes, each right by itself**
+
+1. The records that are missing (section 7). A pipe's number of news, and its new wants.
+2. `lookout.rs`, with its model first. Only tests use it.
+3. `epoll_create1`, `epoll_ctl` and `epoll_wait`, with their old names and times, for pipes, eventfds and sets. Then the other things as they come.
+4. A place knows which queue it's in, so whoever leaves needs no walk to check that (#5557). The check stays, with its planted mistake, and a leave counts its steps.
+5. **A gate that wakes in portions** (#5179): if all who wait only look, a hold looks at 64, and whoever changed the thing goes on with the next after it has opened the lock. The mark where it goes on moves if the place under it leaves. If somebody else changes the thing meanwhile, that one takes over, and the first may go. **5.7 isn't closed before this.** It gets a model in `carrick-sync`: somebody joins, leaves or is killed between two portions, or the state changes back, and nobody is missed. 5.9 uses it too.
+
+*If it has to be faster:* begin with "nothing any more", which costs two steps at the gate for each round of a level set.
+
+*Tests:* `epolls`, `pollevent`, and the `epoll…` programs of the list; a set of 10,000 entries that are all ready, with the steps of each hold; what counts for a container before and after DEL, a file's end and a set's end; 65 ready entries with room for more.
+
+*Model `lookout`, before the code, over the shipped file:* one entry at a pipe's end, and one at a thing with two gates, of which one has something. A write, a read, the file's end, the set's end, a DEL, a DEL with an ADD after it, and a take, two at a time, also with a grant on another CPU's list. An edge that is emptied before `looks` runs. One edge and two takers. An entry in two sets, and a set in a set. **One CPU puts an entry in line as another one takes the last one out, with a thread asleep in the call:** it is woken if anything is in line at the end, and `shown` agrees with the list once nobody is on the way. An entry that is put there, beside a taker. *Miri:* the life of an entry in each order of file's end, set's end and DEL.
+
+*Planted:* `AnEdgeIsTakenTwice`, `AnEventIsLostByABadAddress`, `ReadyItemsAreNeverLookedAt`, `AClosedFileStays`, `MovedToTheFront`, `OneShotFiresAgain`, `ALevelItemLeaves`, `TheInnerSetIsForgotten`, `AnOldItemMovesTheNewOne`, `AnEdgeWithNothingThere`, `InLineAtTwoGates`, `AnOlderVersionWins`, `AnOlderVersionLosesItsNews`, `AnEmptyLineIsntShown`, `TheNewsIsTakenAtTheEnd` (the number of a later look), `EachRoundHasItsOwnEnd`, `AnEntryKeepsItsFileOpen`, `AnEntryCountsForNobody`, `AWalkGoesEachWay`.
 
 ### 5.8 Timers
 
@@ -729,11 +767,11 @@ fn passed(set: &mut Set, now: Ticks) -> u64;
 | | The meeting | What must hold, and why | Test |
 |---|---|---|---|
 | **20** | A pipe gets bytes as `poll` joins one queue after the other | A gate that is already ready claims the thread's word as it joins. `wait_any` has this today | `carrick-sync`'s models |
-| **21** | An item is granted as another CPU reads the pipe empty | It looks again under the list's lock, and doesn't go on the ready list, or leaves it | Model: `epoll` |
-| **22** | A grant is on another CPU's drain list as DEL takes the item out, and then ADD puts a new one in with the same key | The old item is still in memory, because the grant counts. It finds that it belongs to nobody, or that the entry is another item's, and changes nothing | Model: `epoll`. Miri |
-| **23** | The file's end beside DEL, and beside the set's own end | Each takes the item out of a list where it may not be any more. The last one frees it | Model: `epoll`. Miri |
+| **21** | An item is granted as another CPU reads the pipe empty | It looks again under the list's lock, and doesn't go on the ready list, or leaves it | Model: `lookout` |
+| **22** | A grant is on another CPU's drain list as DEL takes the item out, and then ADD puts a new one in with the same key | The old item is still in memory, because the grant counts. It finds that it belongs to nobody, or that the entry is another item's, and changes nothing | Model: `lookout`. Miri |
+| **23** | The file's end beside DEL, and beside the set's own end | Each takes the item out of a list where it may not be any more. The last one frees it | Model: `lookout`. Miri |
 | **24** | ADD beside the last `close` of the same file | ADD holds a reference, so the end comes after it and finds the item | Fake |
-| **25** | Two threads in `epoll_wait`, one edge | One gets it | Model: `epoll`. Real: N12 |
+| **25** | Two threads in `epoll_wait`, one edge | One gets it | Model: `lookout`. Real: N12 |
 | **26** | A copy of the events fails as the item changes | The event is still there. Nothing changes before the copy is done, and the turn keeps other readers out | Fake |
 | **27** | Two threads add two sets to each other | One gets ELOOP. One lock for the shape of all sets | Fake |
 | **28** | A timer fires on CPU 1 as CPU 2 sets it anew | The old time does nothing. Each setting has a number, and `granted` compares it | Model: `timers` |
@@ -792,6 +830,7 @@ fn passed(set: &mut Set, now: Ticks) -> u64;
 | A fork under a 1 ms timer goes on, and its handler runs first | 5.3, 5.8 | `forks_under_a_timer`, to be written |
 | Neither the thread in `rt_sigtimedwait` nor the one that has the signal open is the first of its process: the earlier one gets it (Linux 6.12) | 5.4 | nobody yet |
 | The order of five ready ones with room for two; one write and four threads at one set | 5.7 | nobody yet |
+| What is news in a set that is in another one with `EPOLLET` | 5.7, change 3 | nobody yet |
 | One event of an edge-triggered timerfd that nobody reads; all times that passed for one in the past; 196 signals in 200 ms | 5.8 | nobody yet |
 | What 10,000 descriptors cost in `poll` and in an epoll set | 5.6, 5.7 | only a comparison, no record |
 
