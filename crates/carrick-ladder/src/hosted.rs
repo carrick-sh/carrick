@@ -21,7 +21,7 @@ use carrick_linux_abi::{
     Answer, Call, ChildStack, ChosenStack, CpuCan, Errno, Feature, Features, First, FrameBuf,
     FramePlaces, FrameView, LINUX, Payload, RegVal, SegmentBase, Word, X86_64, frame,
 };
-use carrick_mem::{Array, Counted, NoMemory, Pool, Pooled, Ref, Sys, as_dyn};
+use carrick_mem::{Array, Counted, Pool, Pooled, Ref, Sys, TakeError, as_dyn};
 use carrick_sync::{Alerts, At, Drain, Ended, Gate, ObjectL, State, Top, Until};
 use carrick_wire::{
     BootRecord, Command, Count, End, Gpa, HostError, How, JobId, MOST_BYTES, News, Offer,
@@ -537,7 +537,7 @@ pub fn in_pieces<const RAM: usize, const RUN: usize>(cpus: u32) -> Host {
     fn all_in_pieces<const RAM: usize, const RUN: usize>(
         kinds: &mut Kinds<S>,
         at: &mut At<'_, Top>,
-    ) -> Result<(), NoMemory> {
+    ) -> Result<(), TakeError> {
         let frames = &S::memory().frames;
         let mut all = Array::<_, S>::new();
         all.reserve(at, index(MOST_BYTES.into()) / size_of::<Counted<S>>())?;

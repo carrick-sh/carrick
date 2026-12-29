@@ -28,7 +28,7 @@ pub use collections::*;
 pub use frames::*;
 pub use heap::Pieces;
 pub use image::*;
-pub use object::{KernelPage, Mapped, MemObject, ObjectName, ObjectPlace, Source, Whose};
+pub use object::{KernelPage, LivePage, Mapped, MemObject, ObjectName, ObjectPlace, Source, Whose};
 pub use ref_::*;
 pub use space::*;
 pub use stacks::*;

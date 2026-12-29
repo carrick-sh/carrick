@@ -18,7 +18,7 @@ use carrick_files::{Attr, BadName, FileEnd, Kind, Name, Writable};
 use carrick_kernel::Cx;
 pub(crate) use carrick_linux_abi::Wanted;
 use carrick_linux_abi::{Errno, FileKind, LONGEST_PATH, Mode, RelativeTo};
-use carrick_mem::{Array, Bytes, NoMemory, Ref, Sys};
+use carrick_mem::{Array, Bytes, NoMemory, Ref, Sys, TakeError};
 use carrick_sync::{At, Killed, Law, Level, Locked, ObjectL, Top};
 use carrick_wire::{must, stop, wrong};
 use core::ffi::CStr;
@@ -29,7 +29,7 @@ impl<S: Sys> Path<S> {
     /// One that no program gave: it came with a launch, or it is in a file. `None` if it's empty or too long.
     ///
     /// Bare: what it's put together from, one behind the other. None of them has a zero in it.
-    pub(crate) fn of(at: &mut At<'_, Top>, parts: &[&[u8]]) -> Result<Option<Path<S>>, NoMemory> {
+    pub(crate) fn of(at: &mut At<'_, Top>, parts: &[&[u8]]) -> Result<Option<Path<S>>, TakeError> {
         let len = parts
             .iter()
             .fold(1usize, |all, part| all.saturating_add(part.len()));
@@ -142,6 +142,14 @@ impl From<Errno> for WalkEnd {
 impl From<FileEnd> for WalkEnd {
     fn from(why: FileEnd) -> WalkEnd {
         WalkEnd::File(why)
+    }
+}
+impl From<TakeError> for WalkEnd {
+    fn from(why: TakeError) -> Self {
+        match why {
+            TakeError::NoMemory => NoMemory.into(),
+            TakeError::Killed(why) => why.into(),
+        }
     }
 }
 impl From<NoMemory> for WalkEnd {

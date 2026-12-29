@@ -25,6 +25,7 @@
 //! | a space that a child gives back, beside its lender's sleep and that one's end (`SLICE3.md` 3.11) | `lends.rs` |
 //! | a sleep by a key, beside a store and a wake, a time and a kill, or a move to another key (`SLICE4.md` 4.5) | `by_key.rs` |
 //! | several threads in one process: one that comes, one that goes, an end, and one that wants to be alone (`SLICE4.md` 5, 1 to 9) | `threads.rs` |
+//! | a sleep that ends at another CPU, beside a page that shows the time (#5402) | `clock_page.rs` |
 //! | the one place that picks who ends when memory runs out, before its code (#4980) | `picks.rs` |
 //! | those who sleep by a key, and a wake or a move that looks at a few in each hold, before its code (#5337) | `sleepers.rs` |
 //! | a page that comes back into its CPU's pocket, beside somebody who wants memory (#5401) | `pockets.rs` |
@@ -67,6 +68,8 @@ mod about;
 mod alone;
 #[cfg(test)]
 mod by_key;
+#[cfg(test)]
+mod clock_page;
 #[cfg(test)]
 mod execs;
 #[cfg(test)]

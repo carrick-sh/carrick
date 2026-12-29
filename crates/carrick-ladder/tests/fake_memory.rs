@@ -39,8 +39,8 @@ use carrick_ladder::{
 };
 use carrick_mem::{
     About, AccessError, Allowed, Array, Buffer, Bytes, Counted, Goes, Leaves, Map, MapError,
-    Mapped, Mark, MemObject, Memory, NewMapping, NoFork, NoMemory, PageNr, Pieces, PocketCpus,
-    PocketSize, Pool, Pooled, Ref, Source, Sys, TouchError, Transfer, Vacant,
+    Mapped, Mark, MemObject, Memory, NewMapping, NoFork, PageNr, Pieces, PocketCpus, PocketSize,
+    Pool, Pooled, Ref, Source, Sys, TakeError, TouchError, Transfer, Vacant,
 };
 use carrick_sync::{At, Current, Drain, Law, Level, Locked, ObjectL, Top, Word};
 use carrick_wire::{Count, Racy, bytes_of};
@@ -314,7 +314,7 @@ static POOL: LazyLock<Pool<Whole>> = LazyLock::new(Pool::new::<Fake>);
 
 /// What a kernel does with memory. Each makes something, checks it and lets go of it, or it says that there
 /// is no memory, and leaves nothing behind.
-type Make = fn(&mut At<'_, Top>) -> Result<(), NoMemory>;
+type Make = fn(&mut At<'_, Top>) -> Result<(), TakeError>;
 /// How many frames each asks for, and how many pieces of the heap, if none is spare.
 const ASKS: [(u32, usize); 5] = [(2, 4), (3, 7), (0, 40), (5, 0), (1, 0)];
 const MAKERS: [(&str, Make); 5] = [
@@ -427,7 +427,11 @@ fn refuse_each(
             let after = format!("{what}, {:?}, pieces {short:?}", kind(n));
             assert_eq!(finding(cx), Ok(()), "{after}");
             assert_eq!(left(), before, "something stayed behind after {after}");
-            let want = if refused { Err(NoMemory) } else { Ok(()) };
+            let want = if refused {
+                Err(TakeError::NoMemory)
+            } else {
+                Ok(())
+            };
             assert_eq!(made, want, "{after}");
             if !refused {
                 most = most.max(n);
@@ -5524,7 +5528,7 @@ fn a_long_run_holds_nobody_up() {
             1 => {
                 STEPS.after(1);
                 let two = Array::<u64, Fake>::new().reserve(&mut cx.at, PAGE / 4);
-                assert_eq!(two, Err(NoMemory), "there were no neighbours")
+                assert_eq!(two, Err(TakeError::NoMemory), "there were no neighbours")
             }
             2 => {
                 STEPS.after(1);
@@ -5547,8 +5551,8 @@ fn a_long_run_holds_nobody_up() {
         }
     })
 }
-/// CPUs 1 to 3 stand in line, and the first two are killed there. The line stays as it is, and each of them has an answer soon. What
-/// the killed ones got comes back with them.
+/// CPUs 1 to 3 stand in line, and the first two are killed there. Both leave it before any frame is there, and hear that they were killed, not
+/// that there is no memory. So one frame is enough for the third.
 #[test]
 fn a_kill_holds_the_line_up_for_nobody() {
     static STEPS: Steps = Steps::new();
@@ -5563,10 +5567,15 @@ fn a_kill_holds_the_line_up_for_nobody() {
                 // SAFETY: a leaked one, stored before its CPU slept.
                 unsafe { &*who.load(Acquire) }.kill(&mut cx.at)
             }
+            STEPS.after(6);
+            drop(GIVES.lock().expect("nobody panicked").pop());
+            cx.drain();
+            STEPS.after(7);
             GIVES.lock().expect("nobody panicked").clear();
             cx.drain()
         } else {
-            if let Some(who) = WHO.get(cpu as usize - 1) {
+            let killed = WHO.get(cpu as usize - 1);
+            if let Some(who) = killed {
                 who.store(std::ptr::from_ref(cx.me.word()).cast_mut(), Release)
             }
             STEPS.does(cpu - 1, || {
@@ -5577,7 +5586,60 @@ fn a_kill_holds_the_line_up_for_nobody() {
             });
             STEPS.after(4);
             (1..cpu).for_each(|before| STEPS.sleep(&[before], 9));
-            assert!(take(cx).is_some(), "CPU {cpu} was in line, and has none")
+            let got = memory().frames.take(&mut cx.at);
+            match killed {
+                Some(_) => {
+                    let left = matches!(got, Err(TakeError::Killed(_)));
+                    STEPS.does(3 + cpu, || {
+                        assert!(left, "CPU {cpu} was killed in line: {:?}", got.map(drop))
+                    })
+                }
+                None => {
+                    assert!(got.is_ok(), "CPU {cpu} was in line, and has none");
+                    STEPS.does(6, || ())
+                }
+            }
+        }
+    })
+}
+/// CPU 1 is the first in line, and has noted that only CPU 0 gives something. Then CPU 3 has a frame on its list, and CPU 1 is killed. CPU 2 is
+/// the first now, and notes anew who gives. CPU 0 brings nothing, and CPU 2 isn't refused: it waits for CPU 3, and gets that frame.
+#[test]
+fn the_next_in_line_notes_anew_who_gives() {
+    static STEPS: Steps = Steps::new();
+    static WHO: AtomicPtr<Word<Fake>> = AtomicPtr::new(null_mut());
+    in_line("the_next_in_line_notes_anew_who_gives", 4, |cx, has| {
+        match cx.cpu.0 {
+            0 => {
+                STEPS.does(0, || has.small = None);
+                STEPS.after(3);
+                // SAFETY: a leaked one, stored before its CPU slept.
+                unsafe { &*WHO.load(Acquire) }.kill(&mut cx.at);
+                STEPS.does(4, || cx.drain())
+            }
+            1 => {
+                WHO.store(std::ptr::from_ref(cx.me.word()).cast_mut(), Release);
+                STEPS.does(1, || ());
+                let got = memory().frames.take(&mut cx.at);
+                let left = matches!(got, Err(TakeError::Killed(_)));
+                assert!(left, "it was killed in line: {:?}", got.map(drop));
+                STEPS.does(3, || ())
+            }
+            2 => {
+                STEPS.after(2);
+                STEPS.sleep(&[1], 9);
+                let got = take(cx);
+                let what = "the next one was refused, and a frame was on its way";
+                assert!(got.is_some(), "{what}")
+            }
+            _ => {
+                STEPS.after(2);
+                STEPS.sleep(&[1, 2], 9);
+                // Only now is it on this CPU's list. The first had noted before that who gives.
+                STEPS.does(2, || has.frame = None);
+                STEPS.after(5);
+                cx.drain()
+            }
         }
     })
 }
@@ -6425,7 +6487,7 @@ fn a_pocket_refill_asks_may_allocate_once() {
             frames.empty_pocket(&mut cx.at.lend());
 
             let (got, refused) = Refuse::Only(1).during(|| frames.take(&mut cx.at));
-            assert_eq!(got.map(drop), Err(NoMemory));
+            assert_eq!(got.map(drop), Err(TakeError::NoMemory));
             assert!(
                 !refused,
                 "a refill that found nothing asked may_allocate twice"

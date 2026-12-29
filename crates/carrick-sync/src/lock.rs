@@ -854,6 +854,11 @@ impl<P: Platform, W: Words> SpinLock<P, W> {
         if self.state().cas(OPEN, HELD, Acquire, Relaxed).is_err() {
             self.wait(relax)
         }
+        self.open_after(f)
+    }
+    /// For whoever holds it.
+    #[inline]
+    fn open_after<R>(&self, f: impl FnOnce() -> R) -> R {
         let r = f();
         if self.next().load(Relaxed) == 0 {
             self.state().store(OPEN, order!(Release, UnlockRelaxed))
@@ -864,6 +869,14 @@ impl<P: Platform, W: Words> SpinLock<P, W> {
             self.next().store(0, Relaxed)
         }
         r
+    }
+    /// `None` if somebody has it, or has just left it for whoever is next in line. For what can as well be left to that one.
+    ///
+    /// # Safety
+    /// As for [`RawLock::hold`].
+    pub unsafe fn try_hold<R>(&self, f: impl FnOnce() -> R) -> Option<R> {
+        self.state().cas(OPEN, HELD, Acquire, Relaxed).ok()?;
+        Some(self.open_after(f))
     }
     /// A function of its own keeps this a branch, so that nobody else waits for what the look says.
     #[cold]

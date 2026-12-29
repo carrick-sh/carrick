@@ -113,7 +113,10 @@ fn the_programs_are_built_from_their_source() {
                     built1.len(),
                     committed.len()
                 );
-                if matches!(spec.kind, ProgramKind::Toy | ProgramKind::Front) {
+                if matches!(
+                    spec.kind,
+                    ProgramKind::Toy | ProgramKind::ToyWithAClock | ProgramKind::Front
+                ) {
                     assert!(
                         committed.len() <= carrick_ladder::toy::MAX_CODE,
                         "{} for {} exceeds MAX_CODE",
