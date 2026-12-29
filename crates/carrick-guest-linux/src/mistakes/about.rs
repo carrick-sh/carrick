@@ -12,6 +12,9 @@ carrick_wire::mistakes! {
     ALimitIsReadWithTheKernelsLock => [
         "carrick-ladder holds::whoever_goes_by_the_limit_on_open_files_takes_no_lock_for_it"
         says "how often `open` takes the kernel's lock"];
+    /// A call looks at a limit in one hold and writes it in another. Another thread has lowered it in between, and it goes up again.
+    ALimitIsWrittenInAHoldOfItsOwn => ["carrick-ladder holds::a_hard_limit_never_goes_up_again"
+        says "a hard limit has gone up again"];
     /// A program can lower how many descriptors it may have, but more than 1,024 are never open.
     NobodyOpensMoreThanAtFirst => ["carrick-ladder every_listed_program_ran" says "manyfiles: OutputMismatch"];
     /// A child gets the limits of a new program, and not those of its parent.
