@@ -548,9 +548,7 @@ impl Stumbles {
                 ran.is_as_on_linux(program)?;
                 Came::Missed
             }
-            (Stumble::NoMemory, Spots::At(_) | Spots::Late(_)) => {
-                ran.follows_from(program)?
-            }
+            (Stumble::NoMemory, Spots::At(_) | Spots::Late(_)) => ran.follows_from(program)?,
             (Stumble::NoMemory, _) => {
                 ran.ends_nobody_else()?;
                 Came::Often
@@ -1737,13 +1735,11 @@ fn a_signal_may_come_before_the_end() {
         }
     })
 }
-/// There is no memory for a part of a fork, and before the fork can say so, somebody else ends its process: a kill, or the `execve` of
-/// another thread. So the call never answers. That happens by chance too, and then the kernel has to say that this may come of it.
-///
-/// The fork stays at the place where it lacks something until the kill has come, so no time decides about that. Where it makes its own
-/// things, before and after it copies the memory, it doesn't stay, and says ENOMEM as always.
 /// A handler's frame lies in two new pages, and there is no memory for something that the first one needs, or the second. Then nothing
 /// is left of either. When the second one is missing, the first one is in use, and what it took doesn't go back unused.
+///
+/// The edge between the pages is one of 2 MiB, so both need the same things. The rule for all programs allows a few pieces of the heap,
+/// which nobody counts as they go back. Here each number is known, so a note of the kernel's that is too kind shows too.
 #[test]
 #[cfg_attr(
     not(carrick_planted),
@@ -1759,7 +1755,7 @@ fn a_handlers_frame_may_lack_either_page() {
         let its = test.looks_at(program, Stumble::NoMemory, 0);
         let its = its.unwrap_or_else(|why| panic!("nothing happens to it: {why}"));
         let list = its.list.as_ref().expect("it has few places");
-        let (mut first, mut second, mut wrong) = (0, 0, Vec::new());
+        let (mut first, mut second, mut wrong) = (Vec::new(), Vec::new(), Vec::new());
         for &place in list.iter().filter(|place| !place.is_of_a_launch()) {
             let ran = test.run(program, Stumble::NoMemory, Spots::At(place));
             let ran = ran.unwrap_or_else(|why| panic!("{}: {why}", its.name(Spots::At(place))));
@@ -1779,15 +1775,59 @@ fn a_handlers_frame_may_lack_either_page() {
                 // It's the room in which the kernel writes a frame first.
                 None => {}
                 // Before the first page the thread has only taken that room, which has at most two pieces.
-                Some(missing) if place.step <= missing.came + 2 => first += 1,
-                Some(_) => second += 1,
+                Some(missing) if place.step <= missing.came + 2 => first.push(missing),
+                Some(missing) => second.push(missing),
             }
         }
         assert_eq!(wrong, [""; 0], "a handler's frame");
-        println!("the first page lacked something at {first} places, and the second at {second}");
-        assert!(first > 1 && second > 1, "{first} and {second} places")
+        // The two pieces and two frames that a page needs beside its own frame. The second and the fourth to come are frames.
+        let each = [(0, 0), (1, 0), (2, 1), (3, 1), (4, 2)];
+        let each = each.map(|(came, unused)| Missing { came, unused });
+        assert_eq!(
+            [first, second],
+            [each; 2],
+            "what had come for the first page and for the second, and what of it went back"
+        )
     })
 }
+/// Nobody needs a frame that came for the first page, and it goes back, but that says nothing about the second. A program does this only if
+/// another CPU makes the same table meanwhile, so the kernel's notes are made here without a program.
+///
+/// No mistake: it was tried by hand that this is red if the count isn't set back.
+#[test]
+#[cfg(carrick_planted)]
+fn an_unused_frame_counts_for_its_own_page() {
+    use carrick_wire::{Errand, ForAPage, stumble_by};
+    carrick_bare::alone(LIMIT, || {
+        // SAFETY: it has only atomic numbers, and each may be 0.
+        let here: &'static Stumbling = Box::leak(Box::new(unsafe { std::mem::zeroed() }));
+        stumble_by(here);
+        let lacks = Place {
+            who: 1,
+            errand: 1,
+            step: 3,
+        };
+        here.begin(Stumble::NoMemory, Spots::At(lacks));
+        let errand = Errand::new();
+        errand.is(Doing::Fault);
+        let page = |lacks: [bool; 2]| {
+            errand.for_a_page(ForAPage::Begins);
+            assert_eq!([(); 2].map(|()| errand.stumbles(Stumble::NoMemory)), lacks);
+            errand.for_a_page(ForAPage::AFrameIsUnused);
+            errand.for_a_page(ForAPage::Ends)
+        };
+        page([false, false]);
+        assert_eq!(here.missing(), None, "the first page lacks nothing");
+        page([false, true]);
+        let missing = Missing { came: 1, unused: 1 };
+        assert_eq!(here.missing(), Some(missing), "the second page alone");
+    })
+}
+/// There is no memory for a part of a fork, and before the fork can say so, somebody else ends its process: a kill, or the `execve` of
+/// another thread. So the call never answers. That happens by chance too, and then the kernel has to say that this may come of it.
+///
+/// The fork stays at the place where it lacks something until the kill has come, so no time decides about that. Where it makes its own
+/// things, before and after it copies the memory, it doesn't stay, and says ENOMEM as always.
 #[test]
 #[cfg_attr(
     not(carrick_planted),
