@@ -56,6 +56,49 @@ pub fn as_if_the_parent_was_first(
     }
     (first, child)
 }
+/// What has to come of the pages that a parent writes to only after its child has ended.
+///
+/// Bare: all are counts.
+#[derive(Clone, Copy, Debug)]
+pub struct Rights {
+    /// So many rights to write have to come back.
+    pub come_back: u64,
+    /// So many of them at most after one end.
+    pub after_an_end: u64,
+    /// So many pages were copied beside those that have to be.
+    pub copied_instead: u64,
+}
+/// The counts as they are if every space goes with its last program.
+///
+/// It may stay a little longer, because a CPU still has it: [`Count::SpaceStays`]. A page that the parent writes to then is copied, and
+/// that needs a flush, where only a right would have come back (#5457). **Only as many are excused as the kernel's own count allows, and
+/// only if as many were copied.** Any other right that is missing stays missing here.
+///
+/// It has no limit of its own on how many spaces may stay. Whoever calls it has one: at most one page too many is copied in each round, as
+/// if the child had been first. And a CPU that keeps a space by its own fault never comes here: the kernel stops where its last program
+/// lets go.
+pub fn as_if_no_space_stayed(
+    counts: &[u64; Count::ALL],
+    rights: Rights,
+    tells: bool,
+) -> [u64; Count::ALL] {
+    let mut fair = *counts;
+    let missing = (rights.come_back).saturating_sub(counts[Count::RightBack as usize]);
+    let stayed = counts[Count::SpaceStays as usize];
+    let allows = if wrong!(ASpaceStaysUncounted) {
+        missing
+    } else {
+        stayed * rights.after_an_end
+    };
+    if missing <= allows.min(rights.copied_instead) {
+        fair[Count::RightBack as usize] += missing;
+        // Where everybody is told of a right too, both cost one.
+        if !tells {
+            fair[Count::Flush as usize] = fair[Count::Flush as usize].saturating_sub(missing)
+        }
+    }
+    fair
+}
 /// Whether a CPU may refuse one write twice after a page has got its right back: [`old_entries::so_many`]. Only a real x86-64 one does, and
 /// this is about programs that run there.
 pub const REFUSES_TWICE: bool = cfg!(target_arch = "x86_64");
@@ -340,5 +383,29 @@ mod tests {
         assert_eq!(run(1, 0), (1, 0, 0), "a flush is lost");
         assert_eq!(run(2, 0), (2, 0, 0), "the parent was first");
         assert_eq!(run(1, 1), (2, 0, 1), "the child was first");
+    }
+    /// 100 rounds of a fork, and six pages are the parent's alone after each. In one round the child's space has stayed.
+    #[test]
+    fn only_a_counted_space_excuses_a_copy() {
+        let run = |stayed, copied_instead, missing: u64, tells| {
+            let mut counts = [0; Count::ALL];
+            counts[Count::Flush as usize] = 1000 + missing;
+            counts[Count::RightBack as usize] = 600 - missing;
+            counts[Count::SpaceStays as usize] = stayed;
+            let rights = Rights {
+                come_back: 600,
+                after_an_end: 6,
+                copied_instead,
+            };
+            let fair = as_if_no_space_stayed(&counts, rights, tells);
+            [Count::Flush, Count::RightBack].map(|what| fair[what as usize])
+        };
+        assert_eq!(run(0, 0, 0, false), [1000, 600], "nothing is missing");
+        assert_eq!(run(1, 6, 6, false), [1000, 600], "one space has stayed");
+        assert_eq!(run(1, 6, 2, false), [1000, 600], "it went after four pages");
+        assert_eq!(run(1, 6, 6, true), [1006, 600], "a flush for either");
+        assert_eq!(run(0, 6, 6, false), [1006, 594], "no space has stayed");
+        assert_eq!(run(1, 7, 7, false), [1007, 593], "more than one can excuse");
+        assert_eq!(run(1, 5, 6, false), [1006, 594], "one wasn't copied");
     }
 }

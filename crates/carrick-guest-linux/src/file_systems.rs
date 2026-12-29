@@ -6,7 +6,7 @@ use crate::{
     Place, Text, arguments,
     attributes::device_of,
     linux::{Early, LinuxThread},
-    node::Node,
+    node::Place as NodePlace,
     paths::{Last, find, path_of},
 };
 use carrick_kernel::Cx;
@@ -33,7 +33,7 @@ pub(crate) fn statfs<S: Sys>(
         Last::Follow
     };
     let there = find(cx, me, RelativeTo::WorkingFolder, &path, last)?.there()?;
-    let its = of_a_tree(cx, me, &there.node)?;
+    let its = of_a_tree(cx, me, &there.place)?;
     Ok(args.to.read().put(cx, its.into())?)
 }
 /// fstatfs(2). It also takes a descriptor that is only a place in the tree.
@@ -61,7 +61,7 @@ pub(crate) fn fstatfs<S: Sys>(
 fn of_a_tree<S: Sys>(
     cx: &mut Cx<'_, S>,
     me: &LinuxThread<S>,
-    node: &Node<S>,
+    node: &NodePlace<S>,
 ) -> Result<FileSystem, Early> {
     let tree = node.whole_tree(cx, me);
     let tree = tree.map_err(|why| why.into_early(Errno::EIO))?;

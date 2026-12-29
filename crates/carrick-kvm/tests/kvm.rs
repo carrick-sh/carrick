@@ -538,7 +538,7 @@ fn a_dead_cpu_shows_its_registers() {
         why: "it halted".to_owned(),
         crashes: Vec::new(),
         registers: vec![(CpuId(0), RegisterFile(registers))],
-        stood: Vec::new(),
+        stood: None,
     };
     let want = format!(
         "it halted\ncpu 0 registers: RAX=0x1 RCX=0x2 RDX=0x3 RBX=0x4 RSP=0x5 RBP=0x6 RSI=0x7 RDI=0x8 \

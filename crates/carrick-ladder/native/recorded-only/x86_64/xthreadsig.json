@@ -1,0 +1,48 @@
+{
+  "program": "xthreadsig",
+  "arch": "x86_64",
+  "program_sha256": "8db0057100974622c0c01d4c65cfe45739a7ba5e1790d740a5d30c5d41511b1d",
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 15,
+  "stdout_sha256": "58daa23032db30b4570f44a49b83293a367c6a9606fd0f4edad31ec6b63b36ab",
+  "stdout": "delivered=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "afb3ebdec93e5993464acf22d29bd7f9cea9687b70cf7b37a110ba1e39f2d4e1",
+    "noticed": [
+      0,
+      1,
+      2,
+      3,
+      7,
+      9,
+      10,
+      13,
+      39,
+      56,
+      158,
+      200,
+      202,
+      218
+    ],
+    "unnoticed": [
+      11,
+      12,
+      14,
+      131
+    ],
+    "sometimes": [
+      24
+    ]
+  }
+}

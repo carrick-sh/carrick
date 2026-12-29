@@ -1,0 +1,49 @@
+{
+  "program": "proclife",
+  "arch": "aarch64",
+  "program_sha256": "a5a5363385d96e4dea45a27460701626ea2bcfc392f13f983a10564de1b9d017",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 432,
+  "stdout_sha256": "d348303ae84de97f09182f290c1dba22692087c8479834c1ce2caa745eb0b974",
+  "stdout": "exit_normal reaped_match=true ifexited=true exitstatus=42 not_signaled=true\nexit_signalled reaped_match=true ifsignaled=true termsig=15 not_exited=true\nexecve_true ifexited=true exitstatus_match=true\nexecve_false ifexited=true exitstatus_match=true\nwnohang first_zero=true final_match=true exitstatus=7\npgroup pgrp_pos=true leads_own_group=true\nsession sid_pos=true setsid_failed_eperm=true\npgroup_and_session child_ended_well=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "698436eed192ccda272e353aef8960ce28bb00a4abc2c619c01559f4b33b3eee",
+    "noticed": [
+      57,
+      59,
+      63,
+      64,
+      73,
+      129,
+      134,
+      154,
+      155,
+      156,
+      157,
+      172,
+      220,
+      221,
+      222,
+      226,
+      260
+    ],
+    "unnoticed": [
+      96,
+      132,
+      135,
+      214,
+      215
+    ]
+  }
+}
