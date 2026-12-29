@@ -21,6 +21,7 @@ mod soon;
 mod space;
 mod stacks;
 mod tables;
+mod tally;
 mod transfer;
 
 pub use collections::*;
@@ -31,6 +32,7 @@ pub use ref_::*;
 pub use space::*;
 pub use stacks::*;
 pub use tables::*;
+pub use tally::*;
 pub use transfer::*;
 
 use carrick_arch::{Arch, Pages};
@@ -138,6 +140,11 @@ pub trait Sys: Platform {
     /// Drives a host page wait so fatal signals (not just kills) end it while caught signals leave
     /// the wait running and stay pending for the way out. Only present in planted builds until
     /// slice 9 brings real host-backed page waits.
+    /// Only for a mistake: whether this CPU has nobody to run.
+    #[cfg(carrick_planted)]
+    fn sleeps(_: carrick_arch::CpuId) -> bool {
+        false
+    }
     #[cfg(carrick_planted)]
     fn wait_until_fatal<H: carrick_sync::MayWaitForever>(
         at: &mut At<'_, H>,

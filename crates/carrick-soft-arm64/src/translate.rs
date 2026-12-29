@@ -1020,25 +1020,36 @@ pub enum TranslateError {
 /// Host instruction encoders (DDI0487G.a C6.2).
 pub mod encode {
     pub const SP: u32 = 31;
+    /// The seven bits in which an instruction for a pair has its offset, as a signed number of registers. Whoever wants to go
+    /// further needs another base: with the upper bits cut off, it would reach the other side of it (#5486).
+    const fn pair_offset(bytes: i32, register: i32) -> u32 {
+        assert!(bytes % register == 0, "a pair between two places");
+        let registers = bytes / register;
+        assert!(
+            -64 <= registers && registers < 64,
+            "a pair is out of its base's reach"
+        );
+        (registers as u32) & 0x7f
+    }
     /// STP Xt1, Xt2, [Xn|SP, #imm] (signed offset).
     pub const fn stp(rt: u32, rt2: u32, rn: u32, offset: i32) -> u32 {
-        0xa900_0000 | ((((offset / 8) as u32) & 0x7f) << 15) | (rt2 << 10) | (rn << 5) | rt
+        0xa900_0000 | (pair_offset(offset, 8) << 15) | (rt2 << 10) | (rn << 5) | rt
     }
     /// STP Xt1, Xt2, [Xn|SP, #imm]! (pre-index).
     pub const fn stp_pre(rt: u32, rt2: u32, rn: u32, offset: i32) -> u32 {
-        0xa980_0000 | ((((offset / 8) as u32) & 0x7f) << 15) | (rt2 << 10) | (rn << 5) | rt
+        0xa980_0000 | (pair_offset(offset, 8) << 15) | (rt2 << 10) | (rn << 5) | rt
     }
     /// LDP Xt1, Xt2, [Xn|SP, #imm] (signed offset).
     pub const fn ldp(rt: u32, rt2: u32, rn: u32, offset: i32) -> u32 {
-        0xa940_0000 | ((((offset / 8) as u32) & 0x7f) << 15) | (rt2 << 10) | (rn << 5) | rt
+        0xa940_0000 | (pair_offset(offset, 8) << 15) | (rt2 << 10) | (rn << 5) | rt
     }
     /// LDP Xt1, Xt2, [Xn|SP], #imm (post-index).
     pub const fn ldp_post(rt: u32, rt2: u32, rn: u32, offset: i32) -> u32 {
-        0xa8c0_0000 | ((((offset / 8) as u32) & 0x7f) << 15) | (rt2 << 10) | (rn << 5) | rt
+        0xa8c0_0000 | (pair_offset(offset, 8) << 15) | (rt2 << 10) | (rn << 5) | rt
     }
     /// STP Qt1, Qt2, [Xn|SP, #imm] (signed offset).
     pub const fn stp_q(rt: u32, rt2: u32, rn: u32, offset: i32) -> u32 {
-        0xad00_0000 | ((((offset / 16) as u32) & 0x7f) << 15) | (rt2 << 10) | (rn << 5) | rt
+        0xad00_0000 | (pair_offset(offset, 16) << 15) | (rt2 << 10) | (rn << 5) | rt
     }
     /// LDP Qt1, Qt2, [Xn|SP, #imm] (signed offset).
     pub const fn ldp_q(rt: u32, rt2: u32, rn: u32, offset: i32) -> u32 {
@@ -1164,8 +1175,14 @@ pub fn entry_stub() -> Vec<u32> {
     entry_stub_for(false)
 }
 
+/// Where a vector register is behind `frame::VECTORS`. The last ones are too far from the stack pointer for an instruction, so
+/// the code before and behind a block has X1 there. The guest's own X1 isn't in it yet, or no longer.
+fn among_vectors(register: u32) -> i32 {
+    16 * register as i32
+}
+
 fn entry_stub_for(simd: bool) -> Vec<u32> {
-    let mut w = Vec::with_capacity(if simd { 55 } else { 27 });
+    let mut w = Vec::with_capacity(if simd { 56 } else { 27 });
     w.push(encode::stp_pre(29, 30, SP, -96));
     for (i, r) in [19, 21, 23, 25, 27].into_iter().enumerate() {
         w.push(encode::stp(r, r + 1, SP, 16 * (i as i32 + 1)));
@@ -1195,19 +1212,23 @@ fn entry_stub_for(simd: bool) -> Vec<u32> {
     }
     w.push(encode::ldr(1, SP, frame::NZCV));
     w.push(encode::msr_nzcv(1));
+    if simd {
+        w.push(encode::add_imm(1, SP, frame::VECTORS));
+        for r in (0..32).step_by(2) {
+            let from = if r == 30 && wrong!(TheLastVectorsComeFromElsewhere) {
+                0
+            } else {
+                r
+            };
+            w.push(encode::ldp_q(r, r + 1, 1, among_vectors(from)));
+        }
+    }
     for r in (0..30).step_by(2) {
         w.push(encode::ldp(r, r + 1, SP, 8 * r as i32));
     }
     w.push(encode::ldr(30, SP, 8 * 30));
-    if simd {
-        for r in (0..32).step_by(2) {
-            w.push(encode::ldp_q(
-                r,
-                r + 1,
-                SP,
-                frame::VECTORS as i32 + 16 * r as i32,
-            ));
-        }
+    if simd && wrong!(TheVectorsKeepTheGuestsX1) {
+        w.push(encode::add_imm(1, SP, frame::VECTORS));
     }
     w
 }
@@ -1220,7 +1241,7 @@ pub fn common_exit() -> Vec<u32> {
 }
 
 fn common_exit_for(simd: bool) -> Vec<u32> {
-    let mut w = Vec::with_capacity(if simd { 57 } else { 28 });
+    let mut w = Vec::with_capacity(if simd { 58 } else { 28 });
     for r in (2..30).step_by(2) {
         w.push(encode::stp(r, r + 1, SP, 8 * r as i32));
     }
@@ -1228,16 +1249,15 @@ fn common_exit_for(simd: bool) -> Vec<u32> {
     w.push(encode::mrs_nzcv(1));
     w.push(encode::str(1, SP, frame::NZCV));
     if simd {
+        w.push(encode::add_imm(1, SP, frame::VECTORS));
         for r in (0..32).step_by(2) {
-            w.push(encode::stp_q(
-                r,
-                r + 1,
-                SP,
-                frame::VECTORS as i32 + 16 * r as i32,
-            ));
+            let to = if r == 30 && wrong!(TheLastVectorsGoElsewhere) {
+                0
+            } else {
+                r
+            };
+            w.push(encode::stp_q(r, r + 1, 1, among_vectors(to)));
         }
-    }
-    if simd {
         w.extend([
             encode::mrs_fpcr(1),
             encode::str(1, SP, frame::FPCR),
@@ -2855,6 +2875,93 @@ mod inline_pair_tests {
             words.contains(&encode::ubfx(1, 1, 2, 16)),
             "emitted chain_tail must extract 16-bit slot index with UBFX X1, X1, #2, #16"
         );
+    }
+
+    /// Where the loads or the stores of vector pairs among `words` go: each pair's first register, and how far into the frame.
+    /// X1 may be the base after an `ADD X1, SP, #n`, as long as nothing else has gone into it.
+    fn vector_pairs(words: &[u32], loads: bool) -> Vec<(u32, i64)> {
+        let mut x1 = None;
+        let mut pairs = Vec::new();
+        for &word in words {
+            let (rt, rn) = (word & 31, (word >> 5) & 31);
+            // LDP and STP of Q registers with a signed offset, Arm ARM C7.2.
+            if word & 0xffc0_0000 == 0xad00_0000 | (u32::from(loads) << 22) {
+                let base = match rn {
+                    1 => x1.expect("nobody knows what is in X1"),
+                    SP => 0,
+                    other => panic!("X{other} as the base of a pair"),
+                };
+                assert_eq!((word >> 10) & 31, rt + 1, "the pair's second register");
+                let scaled = ((word >> 15) & 0x7f) as i64;
+                pairs.push((rt, base + 16 * (scaled - ((scaled & 0x40) << 1))));
+            } else if word & 0xffc0_03ff == 0x9100_03e1 {
+                x1 = Some(i64::from((word >> 10) & 0xfff));
+            } else if rt == 1 || word == encode::ldp(0, 1, SP, 0) {
+                x1 = None;
+            }
+        }
+        pairs
+    }
+
+    /// Each vector register has its place in the frame, and the code before and behind a block must use just that one. The
+    /// offset in an instruction has few bits, so it can't reach all of them from the stack pointer (#5486).
+    #[test]
+    fn each_vector_register_has_its_own_place() {
+        let places: Vec<_> = (0..32u32)
+            .step_by(2)
+            .map(|r| (r, i64::from(frame::VECTORS + 16 * r)))
+            .collect();
+        for (when, words, loads) in [
+            ("before a block", entry_stub_for(true), true),
+            ("behind a block", common_exit_for(true), false),
+        ] {
+            assert_eq!(
+                vector_pairs(&words, loads),
+                places,
+                "{when}: a vector register is somewhere else"
+            );
+        }
+        assert_eq!(vector_pairs(&entry_stub_for(false), true), []);
+        assert_eq!(vector_pairs(&common_exit_for(false), false), []);
+    }
+
+    /// The code before and behind a block needs X1 for itself. So the guest's own is loaded after that, and stored before it.
+    #[test]
+    fn the_guests_x1_comes_last_and_goes_first() {
+        const DOUBLE_V0: u32 = 0x4ee0_8400;
+        let before = entry_stub_for(true);
+        let behind = common_exit_for(true);
+        let guests = encode::ldp(0, 1, SP, 0);
+        let loaded = before.iter().position(|&word| word == guests);
+        let rest = &before[loaded.expect("the guest's X1 is loaded") + 1..];
+        assert!(
+            rest.iter().all(|word| word & 31 != 1),
+            "the block begins with something else in X1: {rest:08x?}"
+        );
+        let guest = split_block(ProgramCounter(0x1000), BlockLimits::default(), |pc| {
+            (pc.0 == 0x1000).then_some(DOUBLE_V0)
+        });
+        let block = emit_block(&guest).expect("a block");
+        let body = &block.words()[before.len()..block.words().len() - behind.len()];
+        assert_eq!(
+            body[..2],
+            [DOUBLE_V0, encode::stp(0, 1, SP, 0)],
+            "the block ends, and the guest's X1 isn't stored"
+        );
+        assert!(!behind.contains(&encode::stp(0, 1, SP, 0)));
+    }
+
+    /// An offset that doesn't fit into an instruction for a pair is never cut off (#5486).
+    ///
+    /// No mistake: without the check this wants a panic, and gets none.
+    #[test]
+    fn a_pair_out_of_reach_is_refused() {
+        let encodes = |offset| std::panic::catch_unwind(|| encode::ldp_q(30, 31, SP, offset)).ok();
+        assert_eq!(encodes(1_008), Some(0xad5f_fffe));
+        assert_eq!(encodes(-1_024), Some(0xad60_7ffe));
+        for offset in [1_024, -1_040, 8] {
+            assert_eq!(encodes(offset), None, "{offset} was cut off");
+        }
     }
 
     #[test]
