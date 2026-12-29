@@ -1,0 +1,41 @@
+{
+  "program": "mremapshrink",
+  "arch": "x86_64",
+  "program_sha256": "c7a2f4938a05c270a994f1051b87417fef43af784ea6ba15e0a62a185d3a0ed2",
+  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 66,
+  "stdout_sha256": "a9bcd473baab351c3ae79ebcae2ad71e638d3032855f591393a5da293837767e",
+  "stdout": "mmap_ok=true\nshrink_ok=true\nkept_readable=true\ntail_unmapped=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "77659a26c633ffe69a8e215559bddbf233dfe5434e1f611172e55ed6162014f1",
+    "noticed": [
+      1,
+      7,
+      9,
+      10,
+      13,
+      25,
+      57,
+      61,
+      158
+    ],
+    "unnoticed": [
+      11,
+      12,
+      14,
+      131,
+      218
+    ]
+  }
+}
