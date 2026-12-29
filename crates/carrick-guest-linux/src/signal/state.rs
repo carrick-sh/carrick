@@ -1885,7 +1885,7 @@ impl<S: Sys> OfProcess<S> {
                     then,
                     every,
                 } if wrong!(AnIgnoredTimerRingsOn) => RealTimer::Rings {
-                    at: Some(Ticks(when.0 + 1_000)),
+                    at: Some(Ticks(when.0.saturating_add(1_000))),
                     then,
                     every,
                 },
