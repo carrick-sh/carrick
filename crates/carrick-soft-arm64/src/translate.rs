@@ -1020,25 +1020,36 @@ pub enum TranslateError {
 /// Host instruction encoders (DDI0487G.a C6.2).
 pub mod encode {
     pub const SP: u32 = 31;
+    /// The seven bits in which an instruction for a pair has its offset, as a signed number of registers. Whoever wants to go
+    /// further needs another base: with the upper bits cut off, it would reach the other side of it (#5486).
+    const fn pair_offset(bytes: i32, register: i32) -> u32 {
+        assert!(bytes % register == 0, "a pair between two places");
+        let registers = bytes / register;
+        assert!(
+            -64 <= registers && registers < 64,
+            "a pair is out of its base's reach"
+        );
+        (registers as u32) & 0x7f
+    }
     /// STP Xt1, Xt2, [Xn|SP, #imm] (signed offset).
     pub const fn stp(rt: u32, rt2: u32, rn: u32, offset: i32) -> u32 {
-        0xa900_0000 | ((((offset / 8) as u32) & 0x7f) << 15) | (rt2 << 10) | (rn << 5) | rt
+        0xa900_0000 | (pair_offset(offset, 8) << 15) | (rt2 << 10) | (rn << 5) | rt
     }
     /// STP Xt1, Xt2, [Xn|SP, #imm]! (pre-index).
     pub const fn stp_pre(rt: u32, rt2: u32, rn: u32, offset: i32) -> u32 {
-        0xa980_0000 | ((((offset / 8) as u32) & 0x7f) << 15) | (rt2 << 10) | (rn << 5) | rt
+        0xa980_0000 | (pair_offset(offset, 8) << 15) | (rt2 << 10) | (rn << 5) | rt
     }
     /// LDP Xt1, Xt2, [Xn|SP, #imm] (signed offset).
     pub const fn ldp(rt: u32, rt2: u32, rn: u32, offset: i32) -> u32 {
-        0xa940_0000 | ((((offset / 8) as u32) & 0x7f) << 15) | (rt2 << 10) | (rn << 5) | rt
+        0xa940_0000 | (pair_offset(offset, 8) << 15) | (rt2 << 10) | (rn << 5) | rt
     }
     /// LDP Xt1, Xt2, [Xn|SP], #imm (post-index).
     pub const fn ldp_post(rt: u32, rt2: u32, rn: u32, offset: i32) -> u32 {
-        0xa8c0_0000 | ((((offset / 8) as u32) & 0x7f) << 15) | (rt2 << 10) | (rn << 5) | rt
+        0xa8c0_0000 | (pair_offset(offset, 8) << 15) | (rt2 << 10) | (rn << 5) | rt
     }
     /// STP Qt1, Qt2, [Xn|SP, #imm] (signed offset).
     pub const fn stp_q(rt: u32, rt2: u32, rn: u32, offset: i32) -> u32 {
-        0xad00_0000 | ((((offset / 16) as u32) & 0x7f) << 15) | (rt2 << 10) | (rn << 5) | rt
+        0xad00_0000 | (pair_offset(offset, 16) << 15) | (rt2 << 10) | (rn << 5) | rt
     }
     /// LDP Qt1, Qt2, [Xn|SP, #imm] (signed offset).
     pub const fn ldp_q(rt: u32, rt2: u32, rn: u32, offset: i32) -> u32 {
@@ -1164,8 +1175,17 @@ pub fn entry_stub() -> Vec<u32> {
     entry_stub_for(false)
 }
 
+/// Where a vector register is behind `frame::VECTORS`. The last ones are too far from the stack pointer for an instruction, so
+/// the code before and behind a block has X1 there. The guest's own X1 isn't in it yet, or no longer.
+fn among_vectors(register: u32) -> i32 {
+    if register == 30 && wrong!(TheLastVectorsAreLost) {
+        return 16 * 28;
+    }
+    16 * register as i32
+}
+
 fn entry_stub_for(simd: bool) -> Vec<u32> {
-    let mut w = Vec::with_capacity(if simd { 55 } else { 27 });
+    let mut w = Vec::with_capacity(if simd { 56 } else { 27 });
     w.push(encode::stp_pre(29, 30, SP, -96));
     for (i, r) in [19, 21, 23, 25, 27].into_iter().enumerate() {
         w.push(encode::stp(r, r + 1, SP, 16 * (i as i32 + 1)));
@@ -1195,20 +1215,16 @@ fn entry_stub_for(simd: bool) -> Vec<u32> {
     }
     w.push(encode::ldr(1, SP, frame::NZCV));
     w.push(encode::msr_nzcv(1));
+    if simd {
+        w.push(encode::add_imm(1, SP, frame::VECTORS));
+        for r in (0..32).step_by(2) {
+            w.push(encode::ldp_q(r, r + 1, 1, among_vectors(r)));
+        }
+    }
     for r in (0..30).step_by(2) {
         w.push(encode::ldp(r, r + 1, SP, 8 * r as i32));
     }
     w.push(encode::ldr(30, SP, 8 * 30));
-    if simd {
-        for r in (0..32).step_by(2) {
-            w.push(encode::ldp_q(
-                r,
-                r + 1,
-                SP,
-                frame::VECTORS as i32 + 16 * r as i32,
-            ));
-        }
-    }
     w
 }
 
@@ -1220,7 +1236,7 @@ pub fn common_exit() -> Vec<u32> {
 }
 
 fn common_exit_for(simd: bool) -> Vec<u32> {
-    let mut w = Vec::with_capacity(if simd { 57 } else { 28 });
+    let mut w = Vec::with_capacity(if simd { 58 } else { 28 });
     for r in (2..30).step_by(2) {
         w.push(encode::stp(r, r + 1, SP, 8 * r as i32));
     }
@@ -1228,16 +1244,10 @@ fn common_exit_for(simd: bool) -> Vec<u32> {
     w.push(encode::mrs_nzcv(1));
     w.push(encode::str(1, SP, frame::NZCV));
     if simd {
+        w.push(encode::add_imm(1, SP, frame::VECTORS));
         for r in (0..32).step_by(2) {
-            w.push(encode::stp_q(
-                r,
-                r + 1,
-                SP,
-                frame::VECTORS as i32 + 16 * r as i32,
-            ));
+            w.push(encode::stp_q(r, r + 1, 1, among_vectors(r)));
         }
-    }
-    if simd {
         w.extend([
             encode::mrs_fpcr(1),
             encode::str(1, SP, frame::FPCR),
