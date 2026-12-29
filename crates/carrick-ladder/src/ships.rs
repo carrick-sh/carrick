@@ -381,6 +381,7 @@ mod tests {
         }
     }
 
+    /// No mistake: checks `Part::parse` and `Part::takes` directly on valid and invalid inputs.
     #[test]
     fn part_parse_and_partition_cover_everything() {
         let p1 = Part::parse("1/2").expect("1/2");
@@ -409,6 +410,7 @@ mod tests {
         assert!((0..NEEDS_CHECKS.len()).all(|i| p1.takes(i) ^ p2.takes(i)));
     }
 
+    /// No mistake: tests `check_ships_job` directly on valid and broken workflow snippets.
     #[test]
     fn check_ships_job_catches_missing_part_or_bad_condition() {
         let good = "\n    strategy:\n      matrix:\n        part: ['1/2', '2/2']\n    steps:\n      - run: cargo run --locked -p carrick-ladder --bin ships -- ${{ matrix.part }}\n      - if: matrix.part == '2/2'\n        run: echo ok\n";
