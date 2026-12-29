@@ -12,6 +12,7 @@ use carrick_sync::{At, Current, Top};
 /// It goes on as long as the machine.
 pub(crate) fn picks<S: Sys>(at: &mut At<'_, Top>, me: &Current<'_, S>, kernel: &'static Kernel<S>) {
     let frames = &S::memory().frames;
+    frames.somebody_picks(at);
     loop {
         let turn = frames.waits_until_dry(at, me);
         let chosen = S::memory().who_ends(&mut at.lend());

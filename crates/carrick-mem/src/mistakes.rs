@@ -1264,21 +1264,29 @@ carrick_wire::mistakes! {
     /// All programs of a memory were killed, and a larger one ends all the same.
     ThePickerPassesOverWhoGoesAnyway => ["carrick-ladder most::whoever_goes_anyway_comes_first" says "both have to go"];
     /// A memory ends, and whoever looks at the line doesn't see that. So the next one ends too, and one of the two would have been enough.
-    NobodyWaitsForAnEnd => ["carrick-ladder one_program_ends_where_one_is_enough"
-        says "how the parent ended"];
+    NobodyWaitsForAnEnd => ["carrick-ladder ends::a_small_one_asks_and_a_large_one_ends"
+        says "a child without memory is killed, and the first one hears so"];
     /// The last program of a memory closes, and nobody notes that its pages are on their way. The first in line stood there before that, so
     /// one more memory ends.
-    ACloseForgetsWhatComes => ["carrick-ladder TBD" says "TBD"];
+    ACloseForgetsWhatComes => ["carrick-kernel model::memory::many::a_cpu_still_has_the_space" says "no memory, and a space was on its way",
+        "carrick-kernel model::memory::ships::a_cpu_still_has_the_space" says "no memory, and a space was on its way"];
     /// The space of a memory that ends never says that it has gone. So the line waits for ever.
-    ASpaceStaysOpen => ["carrick-ladder one_ends_after_the_other" says "TBD"];
+    ASpaceStaysOpen => ["carrick-kernel model::memory::many::a_cpu_still_has_the_space" says "a thread sleeps for ever",
+        "carrick-kernel model::memory::ships::a_cpu_still_has_the_space" says "a thread sleeps for ever"];
     /// No memory is left that could end, and nobody says so to the first in line.
-    NobodySaysThatNobodyIsLeft => ["carrick-ladder TBD" says "TBD"];
+    NobodySaysThatNobodyIsLeft => ["carrick-kernel model::memory::many::nobody_could_end" says "a thread sleeps for ever",
+        "carrick-kernel model::memory::ships::nobody_could_end" says "a thread sleeps for ever"];
     /// The picker marks what it has chosen without another look. Meanwhile memory has come, so a program ends for nothing.
-    TheMarkDoesntLookAgain => ["carrick-ladder TBD" says "TBD"];
+    TheMarkDoesntLookAgain => ["carrick-kernel model::memory::many::a_frame_comes_as_somebody_is_picked" says "a memory ends, and a frame was on its way",
+        "carrick-kernel model::memory::ships::a_frame_comes_as_somebody_is_picked" says "a memory ends, and a frame was on its way"];
     /// A memory ends, though there are pages that only came along with others and that nobody has used.
-    ThePickerDoesntLook => ["carrick-ladder TBD" says "TBD"];
+    ThePickerDoesntLook => ["carrick-ladder most::unused_pages_go_before_a_memory_ends"
+        says "a memory would end, and pages were there that nobody had used"];
     /// The picker has chosen, and goes by what the first in line noted before that. What came on its way since then isn't waited for.
-    ThePickerGoesByOldNotes => ["carrick-ladder TBD" says "TBD"];
+    ThePickerGoesByOldNotes => ["carrick-kernel model::memory::many::a_frame_comes_as_somebody_is_picked" says "a memory ends, and a frame was on its way",
+        "carrick-kernel model::memory::ships::a_frame_comes_as_somebody_is_picked" says "a memory ends, and a frame was on its way"];
     /// Whoever needs a page and finds none is told so, as before there was a picker. So its program ends, however small it is.
-    WhoeverAsksEnds => ["carrick-ladder TBD" says "TBD"];
+    WhoeverAsksEnds => ["carrick-ladder ends::a_small_one_asks_and_a_large_one_ends"
+        says "a child without memory is killed, and the first one hears so",
+        "carrick-ladder ends::three_middle_ones_count_together" says "whoever asks goes on"];
 }

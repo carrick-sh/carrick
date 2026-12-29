@@ -1135,12 +1135,15 @@ impl<S: Sys> Frames<S> {
     ) -> R {
         self.free.with(at, |free, _| f(&mut free.line))
     }
+    /// The picker says that it's there, before its first wait. From now on nobody hears "no memory" for a page as long as somebody could end.
+    pub fn somebody_picks<H: Level>(&self, at: &mut At<'_, H>) {
+        self.in_line(at, |line| line.somebody_picks = true)
+    }
     /// The picker's wait. When it's over, [`marks`](Frames::marks) wants to know whom it has chosen.
     ///
     /// Pages that nobody has used come before anybody's end. A thread that is killed and stays for its last word doesn't look for those, so the
     /// picker does.
     pub fn waits_until_dry(&self, at: &mut At<'_, Top>, me: &Current<'_, S>) -> LineTurn {
-        self.in_line(at, |line| line.somebody_picks = true);
         loop {
             let Answer::IsDry(turn) = self.free.wait_beside(at, me, Wish::Dry) else {
                 stop(NOT_FOR_IT)

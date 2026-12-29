@@ -13,8 +13,8 @@ use super::{
 use crate::drain_here;
 use carrick_arch::{Access, CpuId, PAGE, Pages, Rights, UserVa, VaRange};
 use carrick_mem::{
-    Allowed, Buffer, Bytes, Counted, Goes, Leaves, MapError, Mapped, Mark, NewMapping, PocketCpus,
-    Ref, Space, Sys, Transfer, UserRange,
+    Allowed, Buffer, Bytes, Counted, Goes, Leaves, MapError, Mapped, Mark, NewMapping, Picked,
+    PocketCpus, Ref, Space, Sys, TakeError, Transfer, UserRange,
 };
 use carrick_wire::{Count, Racy};
 use loom::sync::atomic::{AtomicBool, AtomicU32, Ordering::AcqRel};
@@ -41,6 +41,8 @@ scenarios! {
     two_programs_let_go_of_a_space = two_let_go::<SHIPS>, Some(3), Some(3);
     a_cpu_still_has_the_space = is_the_last::<SHIPS>, Some(2), Some(2);
     // `AForkSettlesTooEarly` is found with one lock. With many and three switches, that took most of the runner's limit (#5323).
+    a_frame_comes_as_somebody_is_picked = comes_late::<SHIPS>, Some(1), Some(1);
+    nobody_could_end = nobody_is_left::<SHIPS>, Some(3), Some(3);
     a_touch_beside_a_fork = touches_beside_a_fork::<SHIPS>, Some(3), Some(2);
     a_list_becomes_alone_beside_a_waiter = list_alone::<SHIPS, true>, Some(1), Some(1);
     a_list_becomes_alone_concurrently = list_alone::<SHIPS, false>, Some(1), Some(1);
@@ -180,9 +182,9 @@ impl<const SHIPS: bool> Has<SHIPS> {
 }
 /// Two programs have one memory, which ends as a whole, and nobody has a free frame.
 fn ends_as_a_whole<const SHIPS: bool>() -> (Vec<Frame<SHIPS>>, Has<SHIPS>) {
-    let (_, mut all) = with_free::<SHIPS>(2);
+    let (_, mut all) = with_free::<SHIPS>(3);
     let space = Space::<Loom<SHIPS>>::new(&mut top());
-    let space = space.expect("one for its root, and one to cut");
+    let space = space.expect("one for its root, and two to cut");
     for _ in 0..2 {
         space.is_for_one_more(&mut top());
         space.owners().has_to_go(&mut top())
@@ -224,6 +226,64 @@ fn is_the_last<const SHIPS: bool>() {
     let frame = take::<SHIPS>();
     assert!(frame.is_some(), "no memory, and a space was on its way");
     drop(frame);
+    over(all)
+}
+/// The kernel's own picker has found the line dry. Before it has chosen, somebody drops a frame, which is still on that CPU's list. That's
+/// enough for whoever is in line. So the mark, which comes after that, is for nobody.
+fn comes_late<const SHIPS: bool>() {
+    let (world, mut all) = with_free::<SHIPS>(3);
+    let space = Space::<Loom<SHIPS>>::new(&mut top());
+    let space = space.expect("one for its root, and two to cut");
+    space.is_for_one_more(&mut top());
+    all.extend(iter::from_fn(take::<SHIPS>));
+    let last = all.pop();
+    let frames = &Loom::<SHIPS>::memory().frames;
+    frames.somebody_picks(&mut top());
+    beside::<SHIPS>(move || {
+        let me = world.me(1);
+        runs(world.me(1));
+        let turn = frames.waits_until_dry(&mut top(), &me);
+        reach::<SHIPS>(1);
+        wait_for::<SHIPS>(2);
+        let chosen = Loom::<SHIPS>::memory().who_ends(&mut top().lend());
+        let picked = frames.marks(&mut top(), &me, turn, chosen);
+        assert!(
+            matches!(picked, Picked::IsOld(_)),
+            "a memory ends, and a frame was on its way"
+        )
+    });
+    beside::<SHIPS>(move || {
+        wait_for::<SHIPS>(1);
+        drop(last);
+        reach::<SHIPS>(2)
+    });
+    drop(frames.take_needed(&mut top()).expect("a frame was enough"));
+    join_all::<SHIPS>();
+    space.owners().has_to_go(&mut top());
+    let owners = space.owners().clone();
+    space.lets_go(&mut top());
+    drop(space);
+    drain_here::<Loom<SHIPS>>(&mut top().lend());
+    owners.closes(&mut top());
+    drop(owners);
+    over(all)
+}
+/// Somebody can't do without a page, and there is no memory that could end. The picker says so, and nobody waits for ever.
+fn nobody_is_left<const SHIPS: bool>() {
+    let (world, all) = with_free::<SHIPS>(0);
+    let frames = &Loom::<SHIPS>::memory().frames;
+    frames.somebody_picks(&mut top());
+    beside::<SHIPS>(move || {
+        let me = world.me(1);
+        runs(world.me(1));
+        let turn = frames.waits_until_dry(&mut top(), &me);
+        let chosen = Loom::<SHIPS>::memory().who_ends(&mut top().lend());
+        assert!(chosen.is_none(), "no memory is there");
+        let picked = frames.marks(&mut top(), &me, turn, chosen);
+        assert!(matches!(picked, Picked::NobodyIsLeft), "it says so")
+    });
+    let heard = frames.take_needed(&mut top()).err();
+    assert_eq!(heard, Some(TakeError::NoMemory), "what it hears");
     over(all)
 }
 

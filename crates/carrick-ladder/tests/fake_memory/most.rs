@@ -1,6 +1,7 @@
 //! Which memory ends when there is no frame left: `Memory::who_ends`.
 use super::*;
-use carrick_mem::{Held, Owners, Tally};
+use carrick_mem::{Held, Owners, Picked, Staying, Tally};
+use std::sync::atomic::AtomicBool;
 use std::ptr;
 
 type Whose = Ref<Tally<Fake>>;
@@ -145,6 +146,62 @@ fn whoever_goes_anyway_comes_first() {
             owners.closes(&mut cx.at);
             is(who(cx), Some(&large), "it has gone");
             goes(cx, large)
+        })
+    })
+}
+/// A thread has been killed, and still has a last word for its memory. It stands in line for a page, and doesn't look for pages that nobody
+/// has used. Another program has some. So the picker has them given back, and no memory ends for that page.
+#[test]
+fn unused_pages_go_before_a_memory_ends() {
+    static HAS_ITS_PAGE: AtomicBool = AtomicBool::new(false);
+    const ITS: u64 = 64;
+    alone("most::unused_pages_go_before_a_memory_ends", || {
+        on(2, SMALL, 0, |cx| {
+            let space = if cx.cpu.0 == 0 {
+                Some(begun(cx, 9))
+            } else {
+                None
+            };
+            cx.meet();
+            let frames = &memory().frames;
+            if cx.cpu.0 == 0 {
+                cx.meet();
+                let all = all_frames(cx);
+                frames.somebody_picks(&mut cx.at);
+                cx.meet();
+                let turn = frames.waits_until_dry(&mut cx.at, &cx.me);
+                assert!(
+                    HAS_ITS_PAGE.load(Relaxed),
+                    "a memory would end, and pages were there that nobody had used"
+                );
+                let picked = frames.marks(&mut cx.at, &cx.me, turn, None);
+                assert!(matches!(picked, Picked::NobodyIsLeft), "it says so");
+                cx.meet();
+                drop((space, all))
+            } else {
+                let its = Active::own(cx);
+                map(cx, &its, Some(pages(0, 1).start), ITS as usize, WRITE).expect("room");
+                write(cx, &its, pages(ITS - 1, 1).start, 1).expect("the last one is alone");
+                cx.meet();
+                cx.meet();
+                cx.me.word().kill(&mut cx.at);
+                // From the last one down, so that none comes along here.
+                let mut wants = (0..ITS - 1).rev().map(|page| {
+                    // SAFETY: it stands for a thread that leaves.
+                    let staying = unsafe { Staying::new() };
+                    let at = pages(page, 1).start;
+                    its.resolve_staying(&mut cx.at, &cx.me, staying, at, Access::Write)
+                });
+                assert!(matches!(wants.next(), Some(Ok(()))), "a page for its last word");
+                HAS_ITS_PAGE.store(true, Relaxed);
+                let refused = wants.find(|done| done.is_err());
+                assert!(refused.is_some(), "there is no memory in the end");
+                drop(wants);
+                cx.meet();
+                drop(its)
+            }
+            cx.drain();
+            cx.meet()
         })
     })
 }
