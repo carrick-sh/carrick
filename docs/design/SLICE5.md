@@ -513,8 +513,8 @@ On Linux the child sends its SIGCHLD for a continue itself, once it runs, and a 
 | | Layer | Green with it |
 |---|---|---|
 | a | `Halt`, `stands_still` and the model `halts` | the model |
-| b | A process stops and goes on, and its parent hears of it: `wait4`, `waitid`, SIGCHLD | `kill stopped`, `wait4 signals`, `stops_and_conts`, `stop_news`, `stop_heir`. With the letter T of layer e also `stop_threads`, `stop_threads waits`, `stop_threads vfork` and `stop_short` |
-| c | What becomes of each call | `nanosleep stopped`, `stop_short ppoll`, and `stopmatrix` for the calls that are there |
+| b | A process stops and goes on, and its parent hears of it: `wait4`, `waitid`, SIGCHLD | `kill stopped`, `wait4 signals`, `stops_and_conts`, `stop_news`, `stop_heir`, `nanosleep stopped`. With the letter T of layer e also `stop_threads`, `stop_threads waits`, `stop_threads vfork` and `stop_short` |
+| c | What becomes of each call | `stop_short ppoll`, and `stopmatrix` for the calls that are there |
 | d | Orphaned groups | `orphaned_group`, `stop_short tie`, `sigstopjobcontrol` |
 | e | The letter T in `/proc`, on top of 5.10's `stat` | `proclife`, `killpgz` |
 
