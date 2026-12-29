@@ -5,7 +5,7 @@
 //! [`ForkReady::commit`] asks of every personality. There is no parent, no signal, no wait for a child's end and no number that a program
 //! could see: no scenario of the core needs one. What a personality makes of these is its own, and so are the scenarios about that.
 use super::{
-    machine::{first_program, starts_with},
+    machine::{first_program, has_been_told, starts_with},
     platform::top,
 };
 use crate::*;
@@ -272,8 +272,7 @@ impl<S: Sys> ThreadRole<S> for Its<S> {
         Ok(())
     }
     fn syscall(&self, cx: &mut Cx<'_, S>, _: u16) {
-        let not_told = cx.process().not_told(&mut cx.at.lend());
-        assert!(not_told.is_none(), "a process ends, and its thread goes on");
+        has_been_told(cx);
         (self.program)(cx, self)
     }
     fn trouble(&self, _: &mut Cx<'_, S>, t: Trouble) {

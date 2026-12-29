@@ -4,8 +4,8 @@
 //! its commit needs. So it adds no orders. Afterwards everybody runs to their end, and nothing may be left.
 use super::{
     machine::{
-        beside, join_all, kernel, nothing_is_left, reach, run_all, run_the_first, run_the_last,
-        run_the_next, start, wait_for,
+        beside, is_empty, join_all, kernel, nothing_is_left, reach, run_all, run_the_first,
+        run_the_last, run_the_next, start, wait_for,
     },
     plain::{Its, Lives, add, knows_of_its_end, launch, leaves},
     platform::{Loom, top, whole},
@@ -249,11 +249,6 @@ fn the_first_one_leaves<const OTHERS: usize, const KILL: bool, const SHIPS: bool
     everybody_has_left(first, true)
 }
 
-/// As a job asks, which waits for that.
-fn is_empty<const SHIPS: bool>(first: &Parent<SHIPS>) -> bool {
-    let census = &first.container().census;
-    census.try_now(&mut top(), &()).is_some()
-}
 fn everybody_has_left<const SHIPS: bool>(first: Parent<SHIPS>, all_were_ended: bool) {
     let [there, stepped] = CHILDREN.get();
     let steps = if all_were_ended { 0 } else { there };

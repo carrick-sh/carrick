@@ -67,7 +67,7 @@ Not in it: N6 (memory after N and 2N rounds), because the runner checks that aro
 **What has changed under the plan,** in the order in which it matters:
 
 - **Threads and signals are together already** (#5190). Each thread has its own mask, waiting signals and taken signal. A signal to the process goes to the first thread in the order of the process that lets it through. If that one blocks it, sleeps under another mask or ends, a *walk* tells the others, 64 looks for each hold. The first draft's counters `open`, its `answers_for` and its `settle` have no place in this, and are gone. Its law stays, and 5.3 has to show it.
-- **The lock is about to be split** (#5401). An object's lock (`ObjectL`, and a node's) is then one of its own, and all other spinlocks stay the kernel's one lock. The types already refuse the wrong order: *whoever holds an object's lock can't take the kernel's any more, nor a second object's.* That decides two ranks of 5.F, below.
+- **The lock is split** (#5401). An object's lock (`ObjectL`, and a node's) is now one of its own, and all other spinlocks are the kernel's one lock. The types already refuse the wrong order: *whoever holds an object's lock can't take the kernel's any more, nor a second object's.* That decided two ranks of 5.F, below.
 - **A gate can have a rule for who goes out of turn, and a wake can say "over"** (`State::is_over`). So a wake of one looks at few.
 - **A clock's queue is still one list in order.** A new time walks past the others. Slice 4 left the tree out until a program asks for it, and here every `timerfd` has a place too (section 4, item 3).
 - **A wall clock that is set wakes its sleepers.** A time on it isn't turned into ticks once and for all, as the first draft had it. A sleeper stands at `wall_waiters`, hears of a new setting, and reckons again. A timer has to do the same (5.8).
@@ -87,7 +87,7 @@ Not in it: N6 (memory after N and 2N rounds), because the runner checks that aro
 | **5.0** | The yardstick: the slice's programs with their records, and the stress on real Linux | six of the programs. 78 more, and the matrix of stops, are written and reviewed, and wait in closed pull requests | – |
 | **5.1** | A handler that runs | **yes, but for step d:** who sent the signal, and `ask` | – |
 | **5.2** | A handler for a fault | no | – |
-| **5.F** | The signatures that several pieces share | no | – |
+| **5.F** | The signatures that several pieces share | yes, but for `Shown` | – |
 | **5.3** | Signals and threads | **most of it.** Left: the law as a model of its own, and the programs of the list | 5.F, 5.2 |
 | **5.4** | Values, queues, and waiting for a signal | no | 5.3 |
 | **5.5** | Stop and continue | no. A signal that stops counts as unwritten | 5.3, 5.10's `stat` |
@@ -239,7 +239,7 @@ pub struct Cause { .. }
 | No such instruction | SIGILL, 2 | the instruction | SIGILL, **1** (`udf`) | the instruction |
 | Breakpoint | SIGTRAP, 128. The program counter is behind it | 0 | SIGTRAP, **1** (`brk`). The program counter is at it | the instruction |
 
-- **What is in neither half depends on the CPU's tables.** With five levels x86-64 has 57 bits, and then `1 << 52` is an address where nothing is: SIGSEGV 1, with the address. So the answer comes from what the CPU says, never from the number.
+- **What is in neither half depends on the CPU's tables.** With five levels x86-64 has 57 bits, and then `1 << 52` is an address where nothing is: SIGSEGV 1, with the address *(asked once; `faults` now uses bit 62)*. So the answer comes from what the CPU says, never from the number.
 - **If an access goes over a page's end,** the address is the first one of the page that isn't there. On arm64 it comes without its top byte.
 - **The handler runs even if the signal is ignored or held back? No:** then the process ends, also if only the thread with the fault holds it back *(record: `faults-order`)*. A signal that somebody *sends* with the same number is an ordinary one.
 - **The program goes on at the same instruction** after the handler. So a handler can repair a page (`roprotect`, S7) or move the counter in the frame *(record: `faults-order`)*. If it changes nothing, the fault comes again.
@@ -273,12 +273,14 @@ So 5.F gets the signature of `wait_or_any`: a gate with its look under the lock,
 - **First its page, and a review of that page. Only then the code.** The page is about both: the gate with its alarm, and what every wait goes through from then on.
 - **Its model comes before the code too.** It has to find what the trial's model didn't: a sleeper with an earlier time comes and doesn't move the alarm. That is planted, and red in the model and in a test on the fake CPU with exact ticks.
 - **The gate is asked once, not twice, from the start,** because `pthread_cond_timedwait` goes this way.
+- **`WatchSet::nth` has to give the same watch at the join and at the end.** Today only its text says so, and anybody may implement the trait. The page decides which type holds it: an `unsafe trait` with this duty, or a body that is right whatever `nth` says. Otherwise a watch could stay in its queue after the wait.
+- **Its body may run with a file's position or size held.** `Watched::join` wants the token for "no lock held" today. The trial changed that sealed trait, and the page says how.
 - **A program that uses it is measured before and after:** two threads and `pthread_cond_timedwait` with a wall time.
 
 | Signature of the first draft | Now |
 |---|---|
 | `Marks`, `News`, `Sees`, `Found` | **Right,** and still needed. `Marks` takes `Seen`'s place at each end of a pipe |
-| `Shown` | **Right** |
+| `Shown` | **Not in 5.F.** What a descriptor stands for belongs to the one file layer (#5439), so it comes with that |
 | `WatchL = Rank<55>` | **Right.** It stays the kernel's lock |
 | `MarksL = Rank<65>` | **Wrong, and gone.** After the split only an `ObjectL` has a lock of its own. Marks at another rank would put every pipe back under the kernel's lock. `Marks` are `ObjectL`, as `Seen` is. Nobody needs marks under another object's lock |
 | `Set` of a timer at `TimerL` | **Wrong.** It is held as the timer enrols at a clock, which is a `TimerL` too. Now `WatchL` |
@@ -290,7 +292,7 @@ So 5.F gets the signature of `wait_or_any`: a gate with its look under the lock,
 
 ```rust
 // carrick-sync/src/level.rs
-pub type WatchL = Rank<55>;     // an epoll set's list, who watches an open file, and what a timer is set to
+pub type WatchL = Rank<55>;     // the list of a set that is waited for, who watches an open file, and what a timer is set to
 
 // carrick-guest-linux/src/marks.rs
 /// What a descriptor shows to `poll`, `select` and `epoll`. Whoever changes the thing changes this in the same turn.
@@ -303,11 +305,11 @@ pub(crate) struct Marks { now: PollEvents, news: News }
     /// Until something has come for one of these since then.
     Newer(PollEvents, News),
     /// Until none of these is true any more.
-    None(PollEvents),
+    Gone(PollEvents),
 }
 pub(crate) struct Found { pub events: PollEvents, pub news: News }
 impl State for Marks { type Want = Sees; type Got = Found; /* .. */ }
-/// Anything that a descriptor can stand for and that a program can wait for.
+/// Anything that a descriptor can stand for and that a program can wait for. Not in 5.F: it comes with the file layer (#5439).
 pub(crate) enum Shown<S: Sys> { Pipe(Ref<Pipe<S>>, End), Counter(Ref<Counter<S>>), Epoll(Ref<Epoll<S>>), /* timer, process, signals, stream */ }
 
 // carrick-guest-linux/src/signal/state.rs: what comes to #5190's form
@@ -315,7 +317,7 @@ struct Signals<P> { /* as it is, and: */ stop: Stopped }                        
 struct OfOne<P>   { /* as it is, and: */ waits_for: SignalSet, values: Values }   // `rt_sigtimedwait`, and queues: 5.4. Who sent what comes with 5.1's rest
 ```
 
-**One mechanism of the design needs a word.** `Observer::granted` runs at a drain point with no lock held, so what it was granted may be old news. DESIGN 4.4 says so for `withdraw`, but not for what the object does then. 5.7's rule goes into the trait's text: *a grant is a hint; whoever gets one looks again under its own lock.*
+**One mechanism of the design needs a word.** `Observer::granted` runs at a drain point with no lock held, so what it was granted may be old news. DESIGN 4.4 says so for `withdraw`, but not for what the object does then. 5.7's rule goes into the trait's text: *what a grant says may be over; whoever goes by it looks again under its own lock.* That is for a gate whose `take` only looks. What it hands over, such as a slot, needs no second look.
 
 ### 5.3 Signals and threads
 
@@ -484,7 +486,7 @@ fn passed(set: &mut Set, now: Ticks) -> u64;
 ```
 
 - **A timer fires once, and is set again only when somebody has taken it.** `timerfd`: at the `read`, which computes how many have passed. So a program that never reads costs one interrupt, and not a thousand a second. *(asked once)*: with an edge-triggered epoll set and no `read` there was one event in 52 ms, for a timer of 2 ms. With a `read` each time there were 24 in 50 ms.
-- **`ITIMER_REAL` is set again when its signal goes,** whichever way that is: a thread takes it for its handler, `rt_sigtimedwait` or a signalfd takes it, `rt_sigaction` throws it away, or it finds a SIGALRM from `kill` waiting and merges with that one. The signal's own bit says whether a timer stands behind it, and whoever clears the bit sets the timer again, in the same hold. If one way is forgotten, the timer is silent for ever. **Only one way doesn't set it again: a signal that is ignored as it comes** (the next point). While it's held back, nothing ticks: 50 ms held back with a 1 ms timer gave one handler *(record: `getitimer-late`)*. `alarm` is the same timer (setitimer(2)). A fork's child has none, and `execve` keeps it *(record)*.
+- **`ITIMER_REAL` is set again when its signal goes,** whichever way that is: a thread takes it for its handler, `rt_sigtimedwait` or a signalfd takes it, or it finds a SIGALRM from `kill` waiting and merges with that one. The signal's own bit says whether a timer stands behind it, and whoever clears the bit sets the timer again, in the same hold. If one way is forgotten, the timer is silent for ever. Whether `rt_sigaction(SIG_IGN)` throwing away an already-waiting blocked SIGALRM sets the timer again or leaves it standing is open *(never asked)*; a signal that is ignored as it comes does not set it again (the next point). While it's held back, nothing ticks: 50 ms held back with a 1 ms timer gave one handler *(record: `getitimer-late`)*. `alarm` is the same timer (setitimer(2)). A fork's child has none, and `execve` keeps it *(record)*.
 - **A timer whose SIGALRM is ignored as it comes stands still until `setitimer`,** also if there is a handler meanwhile *(record: `getitimer-late`)*. `getitimer` still tells its interval, and that nothing is left. So with an interval of 1 µs and SIGALRM ignored, it rings once and never again, and `rt_sigaction` has nothing to reckon.
   - *Its test:* `an_ignored_alarm_doesnt_ring` on the fake CPU. The interval is 1 µs, SIGALRM is ignored, the program sleeps for 10 ms, and the interrupts are counted: one at most for the timer. Then a handler comes, and hears nothing until the timer is set again. *Planted:* `AnIgnoredTimerRingsOn`.
 - **An absolute time in the past** fires at once, and with an interval the first `read` has all that have passed: 1,011 for one second ago and 1 ms *(asked once, after 3 ms. A `read` at once gave EAGAIN)*.
@@ -495,7 +497,7 @@ fn passed(set: &mut Set, now: Ticks) -> u64;
 - **`TFD_TIMER_CANCEL_ON_SET`** could then be true to Linux: a `read` answers ECANCELED after a jump (timerfd_create(2)). What Linux counts as a jump, nobody has asked. Until then the flag is accepted, never fires, and `docs/linux.md` says so.
 - **Very short intervals:** a program may ask for 1 ns. It fires at most once for each time that the program takes it. So nothing runs away, and an ignored one rings only once. How much of a CPU is left for others beside such timers is measured (section 4).
 
-*Tests:* `ticks`, `itimer`, `itimerprofidle`, `alarmretval`, `waitrestart`, `sigwaitalarm`, `ringclockchild`, `timeclock`, `timeschildren`, `preemptsigstorm`, and `forks_under_a_timer`: slice 2's fork storm with a 1 ms `ITIMER_PROF`. **Its page** is this section, but for `bells` and the wall clock's gate, which get their own. *Model `timers`:* a timer that fires on one CPU as another sets it anew or takes it away; a wall clock that is set ahead and back beside it; and each way in which SIGALRM goes. *Planted:* `EachTickIsAnInterrupt`, `AnIgnoredSignalStopsTheTimer`, `ASetTimerIsntCounted`, `AWorkerIsNeverTold`, `AnOldTurnFires`, `AChildInheritsTheTimer`, `TheOverrunsStartAtZero`, `AStoppedProcessLosesItsTime`, `AnIgnoredTimerRingsOn`.
+*Tests:* `ticks`, `itimer`, `itimerprofidle`, `alarmretval`, `waitrestart`, `sigwaitalarm`, `ringclockchild`, `timeclock`, `timeschildren`, `preemptsigstorm`, and `forks_under_a_timer`: slice 2's fork storm with a 1 ms `ITIMER_PROF`. **Its page** is this section, but for `bells` and the wall clock's gate, which get their own. *Model `timers`:* a timer that fires on one CPU as another sets it anew or takes it away; a wall clock that is set ahead and back beside it; and each way in which SIGALRM goes. *Planted:* `EachTickIsAnInterrupt`, `ASetTimerIsntCounted`, `AWorkerIsNeverTold`, `AnOldTurnFires`, `AChildInheritsTheTimer`, `TheOverrunsStartAtZero`, `AStoppedProcessLosesItsTime`, `AnIgnoredTimerRingsOn`.
 
 ### 5.9 Signals and processes as descriptors
 
@@ -558,7 +560,7 @@ fn passed(set: &mut Set, now: Ticks) -> u64;
 
 | Document | What | With |
 |---|---|---|
-| `DESIGN.md` 4.4 | A grant is only a hint: `granted` runs with no lock held, so whoever gets one takes its own lock and looks again | 5.F |
+| `DESIGN.md` 4.4 | What a grant says may be over: `granted` runs with no lock held, so whoever goes by it takes its own lock and looks again | 5.F |
 | `DESIGN.md` 8, slice 5 | What is built and what is parallel, as in 3.1. This plan's name | 5.F |
 | `DESIGN.md`, the locks | Waiting for *all* of several objects | #5401 |
 | `core.md` 5.2 | 65, `ObserverL`, is gone, and 55 is `WatchL` | 5.F |

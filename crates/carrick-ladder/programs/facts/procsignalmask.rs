@@ -1,0 +1,15 @@
+use crate::facts::*;
+
+pub const PROGRAM: Program = Program::old(
+    "std-slice5",
+    "procsignalmask",
+    &[Facts {
+        due: Due::With(Slice(5)),
+        after: After::ends(
+            &[exits(0), exits(101), ABORTS],
+            "without its pipe, its thread or memory it panics or aborts, and else it says what it saw",
+        ),
+        may_miss: &[FUTEX, SCHED_YIELD],
+        ..Facts::of(Case::plain("procsignalmask"))
+    }],
+);
