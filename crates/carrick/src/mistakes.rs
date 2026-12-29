@@ -311,4 +311,31 @@ carrick_wire::mistakes! {
             says "sibling waiters of a named pipe missed its end"];
     /// The soft CPU takes a question, and never answers it. So whoever asked waits for good.
     ASoftCpuTakesAQuestion => ["carrick-ladder each_question_ends_once" says "how a question to a soft CPU ends"] only_on "aarch64-linux";
+
+    // What `src/model.rs` plans for the end of a machine (#5573).
+    /// A stop asks the kernel, and waits for as long as the answer takes.
+    AStopWaitsForTheKernel => ["carrick model::holds::a_kernel_that_never_asks" says "a thread sleeps for ever"];
+    /// It kicks the CPUs then, and waits for one that is in the host.
+    AStopWaitsForEachCpu => ["carrick model::holds::a_cpu_that_the_host_keeps" says "a thread sleeps for ever"];
+    /// It goes on without that CPU, and nobody tells the others who wait for the machine.
+    OnlyWhoeverStopsItHears => ["carrick model::holds::a_cpu_that_the_host_keeps" says "a thread sleeps for ever"];
+    /// The kernel has halted just as the time is up, and whoever stops it hears that it was late.
+    TheTimeCountsMoreThanTheAnswer => ["carrick model::holds::an_answer_as_the_time_is_up" says "two hear of different ends"];
+    /// The CPU that was in the host leaves in the end, and the machine is over for another reason.
+    TheLastCpuSaysItAgain => ["carrick model::holds::a_cpu_that_the_host_keeps" says "the end has changed"];
+    /// That CPU still brings a request, and somebody takes it.
+    ALateCpuIsHeard => ["carrick model::holds::a_cpu_that_the_host_keeps" says "a CPU is heard after the end"];
+    /// The kernel hears that it is to stop, and never of a kill that somebody waits for.
+    AStopOvertakesTheKills => ["carrick model::holds::a_stop_that_is_answered" says "each program is killed before the stop"];
+    /// Whoever killed the program has gone, and it waits for its reader for ever.
+    OnlyWhoeverKillsLetsGo => ["carrick model::holds::a_kill_that_takes_too_long"
+        says "the program's end waits for whoever reads its pipe"];
+    /// One program isn't killed in time, and all others end with the machine.
+    AKillGivesUpTheMachine => ["carrick model::holds::a_kill_that_takes_too_long"
+        says "a kill that took too long has ended the machine"];
+    /// The time is up, and a program hears that nobody knows what became of its change.
+    TheTimeGivesUpAChange => ["carrick model::holds::a_change_on_its_way" says "the time gave up a change"];
+    /// The host still makes a change, and whoever has stopped the machine takes it for done.
+    NobodySaysWhatIsOnItsWay => ["carrick model::holds::a_change_on_its_way"
+        says "nobody hears that a change is still on its way"];
 }

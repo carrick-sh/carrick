@@ -38,6 +38,8 @@ mod jobs;
 mod link;
 #[cfg(carrick_planted)]
 pub mod mistakes;
+#[cfg(test)]
+mod model;
 mod question;
 mod reactor;
 mod stdio;

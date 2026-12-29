@@ -82,9 +82,11 @@ dependencies = [
  "carrick-hvf",
  "carrick-kvm",
  "carrick-machine",
+ "carrick-model",
  "carrick-soft-arm64",
  "carrick-wire",
  "libc",
+ "loom",
 ]
 
 [[package]]
