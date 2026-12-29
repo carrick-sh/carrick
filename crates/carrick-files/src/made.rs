@@ -140,16 +140,16 @@ impl Key {
 
 /// What a caller is asking about a made-up node's liveness.
 ///
-/// A tree may distinguish whether a node still stands as an open handle or walk
-/// destination (`Stands`), whether its path may still be named (`Named`), and
-/// whether its contents are still present (`Used`).
+/// A tree may distinguish whether a node still stands as a folder to stand in
+/// (`Stands`), whether its path may still be named (`Named`), and whether its
+/// contents are still present (`Used`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Asks {
-    /// Does the node still stand as an open handle or walk destination (`stat .`, `chdir .`)?
+    /// Does the node still stand as a folder to stand in?
     Stands,
-    /// May this node's path still be named (`getcwd`)?
+    /// May its path still be named?
     Named,
-    /// Are this node's contents still present (`getdents64`, lookup, read)?
+    /// Are its contents still present?
     Used,
 }
 

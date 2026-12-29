@@ -1195,10 +1195,11 @@ fn a_gone_made_up_folder_refuses_every_walk() {
             use carrick_linux_abi::{Device, Gid, Mode, Owner, Uid};
             use carrick_mem::{Array, Pool, Pooled, Ref, as_dyn};
             use carrick_sync::{ChangeL, Drain};
-            use core::sync::atomic::{AtomicBool, Ordering::Relaxed};
+            use core::sync::atomic::{AtomicBool, AtomicU8, Ordering::Relaxed};
 
             struct Vanishing {
                 alive: AtomicBool,
+                last_asks: AtomicU8,
             }
             impl Pooled for Vanishing {
                 fn last(&mut self, _: &mut At<'_, Drain>) {}
@@ -1239,8 +1240,14 @@ fn a_gone_made_up_folder_refuses_every_walk() {
                     _: &mut At<'_, Drain>,
                     _: &Asker<'_, Fake>,
                     key: Key,
-                    _: carrick_files::Asks,
+                    asks: carrick_files::Asks,
                 ) -> Result<(), FileEnd> {
+                    let tag = match asks {
+                        carrick_files::Asks::Stands => 1,
+                        carrick_files::Asks::Named => 2,
+                        carrick_files::Asks::Used => 3,
+                    };
+                    self.last_asks.store(tag, Relaxed);
                     if key.row == ROOT || self.alive.load(Relaxed) {
                         Ok(())
                     } else {
@@ -1320,6 +1327,7 @@ fn a_gone_made_up_folder_refuses_every_walk() {
                     &POOL,
                     Vanishing {
                         alive: AtomicBool::new(true),
+                        last_asks: AtomicU8::new(0),
                     },
                 )
                 .expect("tree");
@@ -1360,6 +1368,23 @@ fn a_gone_made_up_folder_refuses_every_walk() {
                         "alive folder must allow walking {p:?}"
                     );
                 }
+
+                // `walk` must ask `Asks::Stands` (1), and `way_to` (`getcwd`) must ask `Asks::Named` (2).
+                tree.last_asks.store(0, Relaxed);
+                let dot = by.path(".");
+                assert!(walk(by, &mounts, loc.clone(), &dot, Last::Follow).is_ok());
+                assert_eq!(
+                    tree.last_asks.load(Relaxed),
+                    1,
+                    "walk must ask Asks::Stands"
+                );
+                tree.last_asks.store(0, Relaxed);
+                assert!(way_to(by, &mounts, loc.clone()).is_ok());
+                assert_eq!(
+                    tree.last_asks.load(Relaxed),
+                    2,
+                    "way_to must ask Asks::Named"
+                );
 
                 // Now /m/sub vanishes: every walk from it must fail with FileEnd::Gone (ESRCH).
                 tree.alive.store(false, Relaxed);

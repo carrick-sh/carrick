@@ -36,4 +36,8 @@ carrick_wire::mistakes! {
     GetcwdLooksAtTheEnd => ["carrick-guest-linux paths::tests::getcwd_stops_climbing" says "folders"];
     /// Path walking skips `alive_by` in intermediate folders, letting `..` or missing names escape a gone folder.
     WalkSkipsAliveCheck => ["carrick-guest-linux paths::tests::a_gone_made_up_folder_refuses_every_walk" says "gone folder must refuse"];
+    /// `getcwd` (`way_to`) asks `Asks::Stands` instead of `Asks::Named`, naming a gone `task/<tid>` folder.
+    GetcwdAsksStands => [
+        "carrick-guest-linux paths::tests::a_gone_made_up_folder_refuses_every_walk" says "way_to must ask Asks::Named",
+        "carrick-ladder programs_from_the_manuals" says "proc_walk: not as on Linux"];
 }

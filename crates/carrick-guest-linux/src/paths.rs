@@ -583,15 +583,17 @@ pub(crate) fn way_to<S: Sys>(
     // `above` takes the last part off the key without looking up any entity, so a gone
     // `/proc/<pid>` or `/proc/P/task/T` returns ENOENT here while `/proc/T/task/U` (where T has
     // gone and U lives) still returns `/proc/T/task/U`.
-    folder
-        .alive_by(by, carrick_files::Asks::Named)
-        .map_err(|why| match why {
-            FileEnd::Gone => WalkEnd::Refused(Errno::ENOENT),
-            other @ (FileEnd::Ended(_)
-            | FileEnd::NoMemory
-            | FileEnd::Damaged
-            | FileEnd::OtherKind) => WalkEnd::File(other),
-        })?;
+    let asks = if wrong!(GetcwdAsksStands) {
+        carrick_files::Asks::Stands
+    } else {
+        carrick_files::Asks::Named
+    };
+    folder.alive_by(by, asks).map_err(|why| match why {
+        FileEnd::Gone => WalkEnd::Refused(Errno::ENOENT),
+        other @ (FileEnd::Ended(_) | FileEnd::NoMemory | FileEnd::Damaged | FileEnd::OtherKind) => {
+            WalkEnd::File(other)
+        }
+    })?;
     // It climbs from folder to folder, so this grows from the end to the front.
     let (mut here, mut way) = (folder, Array::new());
     puts(by, &mut way, b"\0")?;

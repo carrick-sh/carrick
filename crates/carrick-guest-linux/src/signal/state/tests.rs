@@ -771,7 +771,7 @@ impl Crowd {
         while !self.leaving.is_empty() {
             self.one_has_gone(at)
         }
-        self.it.begin_again(at, who);
+        self.it.begin_again(at, who, ThreadName::new(&[]));
         for signal in Self::KINDS {
             self.it.wants(at, signal, catches());
         }

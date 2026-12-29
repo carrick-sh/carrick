@@ -5228,6 +5228,14 @@ fn proc_all_rows_reject_reused_process_and_thread() {
                 let p_task = find(at, p_dir, "task").unwrap().unwrap();
                 let pt_dir = find(at, p_task, &t.get().to_string()).unwrap().unwrap();
                 let pt_stat = find(at, pt_dir, "stat").unwrap().unwrap();
+                let t_dir = find(at, root, &t.get().to_string()).unwrap().unwrap();
+                let t_task = find(at, t_dir, "task").unwrap().unwrap();
+                let tt_dir = find(at, t_task, &t.get().to_string()).unwrap().unwrap();
+                assert_ne!(
+                    MadeUp::id(&proc, pt_dir),
+                    MadeUp::id(&proc, tt_dir),
+                    "/proc/P/task/T and /proc/T/task/T must have distinct FileIds"
+                );
                 let old_p_id = MadeUp::id(&proc, p_dir);
                 let old_p_stat_id = MadeUp::id(&proc, p_stat);
                 let old_p_task_id = MadeUp::id(&proc, p_task);
@@ -5524,7 +5532,7 @@ fn proc_all_rows_and_questions_matrix() {
                         } else {
                             assert!(
                                 matches!(got, Err(FileEnd::Gone)),
-                                "{stage}: {q_name} on gone {row_name} ({q_name} on gone task/<tid>) must be Gone, got {got:?}"
+                                "{stage}: {q_name} on gone {row_name} must be Gone, got {got:?}"
                             );
                         }
                     }
