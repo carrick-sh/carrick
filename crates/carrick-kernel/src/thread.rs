@@ -862,6 +862,8 @@ fn user_access<T>(
     repair(at)
 }
 /// What [`Arch::user_u32`] does, to a number of a program that this CPU has no address for.
+///
+/// Bare: a word of the program's, that means something only to its personality.
 #[expect(
     clippy::disallowed_types,
     reason = "its partners are the programs that have the page"

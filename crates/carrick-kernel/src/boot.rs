@@ -40,9 +40,7 @@ use core::{
 pub type Add<S> = fn(&mut Kinds<S>, &mut At<'_, Top>) -> Result<(), TakeError>;
 /// The machine's first thread, which belongs to no program. When it returns, the thread ends.
 pub type First<S> = fn(&mut At<'_, Top>, &Current<'_, S>, &'static Kernel<S>);
-/// The first one, and the one that [picks](crate::picker) who ends when memory runs out. That one never ends.
-///
-/// Bare: a count of threads.
+/// So many threads: the first one, and the one that [picks](crate::picker) who ends when memory runs out. That one never ends.
 const OWN_THREADS: usize = 2;
 /// Called once, when every thread sleeps or has ended, and nothing is coming that could wake one: no time
 /// that somebody waits for, and no reply. When it returns, every CPU halts with
