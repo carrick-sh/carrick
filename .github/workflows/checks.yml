@@ -169,6 +169,8 @@ jobs:
         with:
           persist-credentials: false
       - run: rustup toolchain install --no-self-update
+      # Ubuntu starts a program of 126 MB for each crash, whatever the limit for core dumps is: #4877.
+      - run: sudo sysctl -w kernel.core_pattern=core
       - run: scripts/mistakes.sh
         env:
           CARRICK_MISTAKES_PREBUILT_WRITE: target/planted/manifest.json
