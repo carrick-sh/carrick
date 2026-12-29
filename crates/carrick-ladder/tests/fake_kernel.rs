@@ -574,10 +574,12 @@ static KERNELS: LazyLock<Gate<Something, ContainerL, Machine>> =
     LazyLock::new(|| Gate::new(Something));
 
 /// While one CPU looks at everything, no other one may change an object. An object has a lock of its own, so that lock has to ask too.
+///
+/// The one that looks waits here until the other one sleeps. So nothing may wake that one meanwhile: it would wait for the check, and the
+/// check for it. The first thread ends at once, and the clock stands still. Then no alarm rings, and both sleep for good (#5465).
 #[test]
 fn whoever_takes_an_objects_lock_asks_for_a_check() {
     let it = Test {
-        first: |row| sleep_until(row.at, row.me, FakeCpu::now().0 + FakeCpu::HZ / 1_000),
         audit: || {
             let other = CpuId(1 - FakeCpu::cpu().id.0);
             while !FakeCpu::sleeps(other) {
@@ -590,7 +592,6 @@ fn whoever_takes_an_objects_lock_asks_for_a_check() {
                 OBJECT.with(at, |_, _| panic!("{STAYS}, and changes an object"))
             })
         },
-        runs_clock: true,
         ..PLAIN
     };
     stops(
