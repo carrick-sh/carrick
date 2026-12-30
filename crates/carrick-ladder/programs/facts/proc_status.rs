@@ -14,7 +14,7 @@ pub const PROGRAM: Program = Program::manual(
             may_miss: &[SCHED_YIELD],
             otherwise_on_linux: &[OlderLinux {
                 version: OlderLinuxVersion::new(6, 12),
-                archs: &[TargetArch::X86_64],
+                archs: &[TargetArch::X86_64, TargetArch::Aarch64],
                 why: "Linux 6.12 keeps SigPnd on a zombie process and an exited leader; Linux 7.0 clears it",
             }],
             ..Facts::of(Case::plain("proc_status"))
