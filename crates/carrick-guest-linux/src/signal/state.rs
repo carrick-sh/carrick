@@ -1868,7 +1868,11 @@ impl<S: Sys> Signals<S> {
     /// **A halt comes before all of them.** As long as the process has to stand, no thread takes anything.
     fn takes(&mut self, nth: Nth) -> Next {
         let key = self.key_of(nth);
-        if self.halt.is_on() && !wrong!(ASignalComesBeforeTheHalt) {
+        let runs_first = self.one(key).taken.is_some() && wrong!(ATakenSignalRunsBeforeTheHalt);
+        if self.halt.is_on() && !runs_first && !wrong!(ASignalComesBeforeTheHalt) {
+            if wrong!(AHaltForgetsATakenSignal) {
+                self.one_mut(key).taken = None
+            }
             return if self.halt.has_counted(&self.one(key).stood) {
                 Next::Stands
             } else {

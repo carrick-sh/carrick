@@ -460,6 +460,10 @@ carrick_wire::mistakes! {
     AVoidStopTakesAllAlong => ["carrick-guest-linux signal::state::tests::a_void_stop_leaves_the_others" says "another signal has gone with the stop"];
     /// There is no memory for a signal to one thread. It's lost, and its sender hears that all is well.
     OneThreadsSignalIsLostUnsaid => ["carrick-guest-linux family::tests::a_signal_to_one_thread_without_memory" says "how many times a sender hears that there is no memory"];
+    /// A thread has taken a signal for its handler, and its process has to stand before that runs. The handler runs all the same.
+    ATakenSignalRunsBeforeTheHalt => ["carrick-guest-linux signal::state::tests::a_taken_signal_outlasts_a_halt" says "a handler runs, and its process has to stand"];
+    /// The same, and once the process goes on, nobody knows of that signal any more.
+    AHaltForgetsATakenSignal => ["carrick-guest-linux signal::state::tests::a_taken_signal_outlasts_a_halt" says "its handler runs as the process goes on"];
     /// A thread has seen a stop, and another one has set a handler for it since. The process stops all the same.
     AStopIgnoresALaterHandler => ["carrick-guest-linux signal::state::tests::a_stop_that_has_a_handler_by_now_stops_nobody" says "it has a handler by now, and a thread has to stand"];
     /// Two threads have each seen a stop, and the second one begins a halt although one is on.

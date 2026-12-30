@@ -1219,6 +1219,43 @@ fn a_halt_comes_before_everything() {
         });
     })
 }
+/// A call has slept, and its thread has taken a signal that has a handler. Before that runs, the process stops. The thread stands, and as the process
+/// goes on, the handler runs.
+#[test]
+fn a_taken_signal_outlasts_a_halt() {
+    alone("signal::state::tests::a_taken_signal_outlasts_a_halt", || {
+        Fake::run(SETUP, |_, at, _| {
+            let (usr1, other) = (Signal::SIGUSR1, nth(2));
+            let it = with_threads(at, 2, SignalSet::EMPTY);
+            it.wants(at, usr1, catches());
+            assert!(it.is_sent_one(at, usr1, To::Thread(other)).is_over());
+            let next = |at: &mut At<'_, Top>| it.all.with(at, |all, _| all.takes(other));
+            // As a wait does it: see `takes_for_wait`.
+            let Next::Runs(taken) = next(at) else { panic!("it has a handler") };
+            it.all.with(at, |all, _| all.one_mut(other).taken = Some(taken));
+            assert!(it.is_sent_one(at, Signal::SIGSTOP, To::Process).is_over());
+            it.begins_to_stop_alone(at);
+            let in_the_halt = next(at);
+            let family: Locked<Known, FamilyL, Fake> = Locked::new(Known);
+            for who in [other, Nth::FIRST] {
+                if let Some(OfAHalt::AllStand(all, _)) = family.with(at, |_, at| it.stands(at, who)) {
+                    all.told()
+                }
+            }
+            let (walk, _) = family.with(at, |_, at| {
+                let what = Message::of_process_1(Signal::SIGCONT, To::Process);
+                it.is_told(at, None, what, &mut Budget::of_one_hold())
+            });
+            assert!(walk.is_over(), "two threads are one hold");
+            let behind_it = next(at);
+            drop((it, family));
+            own_errands(&mut at.lend());
+            assert!(matches!(in_the_halt, Next::HasToStand), "a handler runs, and its process has to stand");
+            let same = matches!(behind_it, Next::Runs(one) if one.signal == usr1);
+            assert!(same, "its handler runs as the process goes on")
+        });
+    })
+}
 /// `kill` sends SIGCONT to eight processes of 64 threads in one hold, and clearing their stop signals counts as the rest does.
 #[test]
 fn sigcont_stays_within_hold_budget() {
