@@ -1457,7 +1457,7 @@ impl<T: State, L: Spin, P: Platform> Gate<T, L, P> {
                 me.word().accept_too(accept);
                 First::Queued
             }
-            first => first,
+            first @ (First::Go(_) | First::Refused(_) | First::Queued) => first,
         };
         Ok(goes_on(at, me, deadline, set, first, |at| {
             leaves(me, place, at)
