@@ -2978,7 +2978,36 @@ fn stands_by(at: &mut At<'_, Top>, first: &Member<Fake>, child: &Member<Fake>, b
 /// This one of its threads counts itself.
 fn one_stands(at: &mut At<'_, Top>, child: &Member<Fake>, nth: Nth) {
     let stands = |signals: &signal::OfProcess<Fake>, at: &mut At<'_, _>| signals.stands(at, nth);
-    child.counts(at, Goes::ItAlone, stands, signal::others_go_first::<Fake>)
+    child.counts(at, || Goes::ItAlone, stands, signal::others_go_first::<Fake>)
+}
+/// The last thread is just counting itself, and another one ends the process at that moment. The parent hears of no stop: a thread that has ended the
+/// process has done so before it comes off the count, and whoever counts itself asks only then.
+#[test]
+fn a_kill_comes_before_the_last_one_stands() {
+    alone("family::tests::a_kill_comes_before_the_last_one_stands", || {
+        first_process(|at, first| {
+            const CHLD: Signal = Signal::SIGCHLD;
+            first.signals.holds_back(at, CHLD);
+            let child = has_a_child(at, first);
+            let whom = Whom::One(child.pid);
+            assert_eq!(first.send_to(at, whom, Some(Signal::SIGSTOP), signal::To::Process), Ok(true));
+            child.begins_to_stop(at, Nth::FIRST);
+            let is_killed = Cell::new(false);
+            let goes = || match is_killed.get() {
+                true => Goes::ItsProcess,
+                false => Goes::ItAlone,
+            };
+            let stands = |signals: &signal::OfProcess<Fake>, at: &mut At<'_, _>| {
+                is_killed.set(true);
+                signals.stands(at, Nth::FIRST)
+            };
+            child.counts(at, goes, stands, signal::others_go_first::<Fake>);
+            let is_told = first.signals.has_come(at, CHLD);
+            self::goes(&child, &mut at.lend(), end_of(child.pid));
+            gets_all(at, first, &[child.pid]);
+            assert!(!is_told, "a process is killed, and its parent hears of a stop")
+        })
+    })
 }
 /// So many threads, from the oldest one on.
 fn the_first_threads(so_many: usize) -> Vec<Nth> {
@@ -3125,6 +3154,59 @@ fn sigcont_says_something_to_many_threads() {
             goes(&child, &mut at.lend(), end_of(child.pid));
             gets_all(at, first, &[child.pid]);
             assert!(says, "what SIGCONT said")
+        })
+    })
+}
+/// The same for one of the threads alone, as `rt_tgsigqueueinfo` sends it. It still takes the stops out of all 200 first.
+#[test]
+fn sigcont_says_something_to_one_of_many_threads() {
+    const MANY: usize = 200;
+    alone("family::tests::sigcont_says_something_to_one_of_many_threads", || {
+        first_process(|at, first| {
+            const CONT: Signal = Signal::SIGCONT;
+            let child = has_a_child(at, first);
+            has_threads(at, &child, MANY as u32 - 1, CONT.into());
+            let tid = Tid::first_of(child.pid);
+            let sent = first.sends_to_one(at, (Some(tid), tid), Some(CONT), signal::OfProcess::a_value());
+            assert_eq!(sent, Ok(true));
+            let says = child.signals.has_something_said_to(at, Nth::FIRST, CONT);
+            goes(&child, &mut at.lend(), end_of(child.pid));
+            gets_all(at, first, &[child.pid]);
+            assert!(says, "SIGCONT waits for one thread, and says what it said")
+        })
+    })
+}
+/// A process stands, and its parent ends. One of its threads wants SIGCONT then, so it goes on, and its new parent hears of that. The first process
+/// has 130 threads, and all have to be asked before SIGCONT comes: that is a later hold. In the second one another thread wants SIGTSTP. That one
+/// comes in the same hold behind SIGCONT, and has no news of its own.
+#[test]
+fn a_new_parent_hears_of_sigcont_at_the_old_ones_end() {
+    const THREADS: [usize; 2] = [130, 2];
+    alone("family::tests::a_new_parent_hears_of_sigcont_at_the_old_ones_end", || {
+        first_process_of_each(THREADS.len(), |which, at, first| {
+            const HANG: u64 = 1;
+            const CONTS: u64 = 8;
+            first.signals.holds_back(at, Signal::SIGCHLD);
+            let parent = has_a_child(at, first);
+            let child = has_a_child(at, &parent);
+            let threads = the_first_threads(THREADS[which]);
+            has_threads(at, &child, threads.len() as u32 - 1, SignalSet::EMPTY);
+            child.hears_of_its_parent(at, Nth::FIRST, AtItsParentsEnd(Some(Signal::SIGCONT)));
+            if which == 1 {
+                child.hears_of_its_parent(at, threads[1], AtItsParentsEnd(Some(Signal::SIGTSTP)))
+            }
+            let whom = Whom::One(child.pid);
+            assert_eq!(parent.send_to(at, whom, Some(Signal::SIGSTOP), signal::To::Process), Ok(true));
+            child.begins_to_stop(at, Nth::FIRST);
+            for &one in &threads {
+                one_stands(at, &child, one)
+            }
+            goes(&parent, &mut at.lend(), end_of(parent.pid));
+            let says = asks(at, first, &wants(whom, CONTS | HANG));
+            goes(&child, &mut at.lend(), end_of(child.pid));
+            gets_all(at, first, &[parent.pid, child.pid]);
+            let goes_on = Got::Child(child.pid, ChildDid::WentOn, Spent::NOTHING);
+            assert_eq!(says, Some(goes_on), "what a new parent hears, with {} threads", threads.len())
         })
     })
 }
