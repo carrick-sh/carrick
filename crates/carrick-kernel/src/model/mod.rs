@@ -136,6 +136,9 @@ mod sleeps;
 #[cfg(test)]
 mod threads;
 #[cfg(test)]
+#[path = "../../../carrick-guest-linux/src/signal/told.rs"]
+mod told;
+#[cfg(test)]
 mod turns;
 #[cfg(test)]
 mod visits;

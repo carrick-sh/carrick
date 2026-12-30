@@ -58,6 +58,8 @@ mod rights;
 mod robust;
 #[path = "fake_linux/shared.rs"]
 mod shared;
+#[path = "fake_linux/signal_waits.rs"]
+mod signal_waits;
 #[path = "fake_linux/sleeping.rs"]
 mod sleeping;
 #[path = "fake_linux/tgkills.rs"]
