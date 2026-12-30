@@ -17,10 +17,10 @@ static HEARD: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 impl Pooled for Asks {
     fn last(&mut self, _: &mut At<'_, Drain>) {}
 }
+impl Named for Uses {
+    const NAME: PersonalityName = LINUX;
+}
 impl Personality<Real<FakeCpu>> for Uses {
-    fn name(&self) -> PersonalityName {
-        LINUX
-    }
     fn admit(
         &'static self,
         at: &mut At<'_, Top>,

@@ -891,13 +891,15 @@ fn a_map_keeps_its_order() {
             }
         }
     }
-    fn agree(map: &Map<usize, usize, Fake>, there: &BTreeSet<usize>) {
+    fn agree(map: &mut Map<usize, usize, Fake>, there: &BTreeSet<usize>) {
         for key in 0..KEYS {
             let below = there.range(..=key).next_back().map(|k| (*k, k * 3));
             let above = there.range(key..).next().map(|k| (*k, k * 3));
             let near = [map.up_to(&key), map.starting_at(&key)].map(|e| e.map(|(k, v)| (*k, *v)));
             let value = there.contains(&key).then_some(key * 3);
-            let right = near == [below, above] && map.get(&key).copied() == value;
+            let to_change = map.starting_at_mut(&key).map(|(k, v)| (*k, *v));
+            let right =
+                near == [below, above] && to_change == above && map.get(&key).copied() == value;
             assert!(right, "a map isn't what it should be");
         }
     }
@@ -910,13 +912,13 @@ fn a_map_keeps_its_order() {
                     let room = Vacant::new(&mut cx.at).expect("room");
                     assert_eq!(map.insert(room, key, key * 3), None);
                     there.insert(key);
-                    agree(&map, &there);
+                    agree(&mut map, &there);
                 }
                 // They go in the order that came just before this one, so each is tried here too.
                 for key in mem::replace(&mut last, order.to_vec()) {
                     assert_eq!(map.remove(&key), Some(key * 3));
                     there.remove(&key);
-                    agree(&map, &there);
+                    agree(&mut map, &there);
                 }
                 drop(map);
                 cx.drain();
@@ -938,6 +940,8 @@ fn rows_are_what_a_plain_list_would_be() {
         Comes(u8),
         First(u8),
         Row(u8),
+        /// All rows but this one.
+        Others(u8),
     }
     type Value = (u32, Rc<()>);
     fn round(cx: &mut Cx, steps: &[Does]) {
@@ -960,11 +964,22 @@ fn rows_are_what_a_plain_list_would_be() {
                     rows.loses(&key, &mut gone);
                     plain_gone.extend(plain.remove(&key).unwrap_or_default())
                 }
+                Does::Others(but) => {
+                    rows.loses_all_of(|&key| key != but, &mut gone);
+                    for key in KEYS.iter().filter(|&&key| key != but) {
+                        plain_gone.extend(plain.remove(key).unwrap_or_default())
+                    }
+                }
             }
             for &key in KEYS {
                 let there = plain.get(&key).is_some_and(|row| !row.is_empty());
                 assert_eq!(rows.has(&key), there, "a row isn't what it should be")
             }
+            assert_eq!(
+                gone.how_many(),
+                plain_gone.len() as u64,
+                "how many have gone"
+            );
         }
         // Half of the rounds take the rest out one by one, and the others leave it to `drop`.
         if steps.len() % 2 == 1 {
@@ -975,7 +990,8 @@ fn rows_are_what_a_plain_list_would_be() {
             }
             assert_eq!(gone.is_empty(), plain_gone.is_empty());
             let went: BTreeSet<u32> = iter::from_fn(|| gone.takes().map(|one| one.0)).collect();
-            assert_eq!(went, plain_gone, "what goes isn't all on one heap")
+            assert_eq!(went, plain_gone, "what goes isn't all on one heap");
+            assert_eq!(gone.how_many(), 0, "how many have gone")
         }
         drop((rows, gone));
         cx.drain();
@@ -993,6 +1009,9 @@ fn rows_are_what_a_plain_list_would_be() {
                 steps.pop();
             }
         }
+        steps.push(Does::Others(2));
+        tries(cx, steps);
+        steps.pop();
     }
     alone("rows_are_what_a_plain_list_would_be", || {
         once(SMALL, |cx| {

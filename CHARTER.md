@@ -145,6 +145,10 @@ all.
   only on Linux for now. A Mac has no soft CPU.
 - Macs need macOS 15 or later, and Apple allows one machine per process. We test
   on M4s with macOS 27 only.
+- Containers in one machine trust each other. They share one kernel, which has no
+  protection against speculative-execution attacks and no limits per container by
+  default. Whoever must keep programs apart gives each its own machine.
+  (Owner, 2026-12-29)
 
 ## First proof
 

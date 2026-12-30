@@ -1,0 +1,36 @@
+{
+  "program": "proc_syscall",
+  "arch": "aarch64",
+  "program_sha256": "fa13add4b84316e6130dbb830ffb788859118611f00b4cc8ecb3fde92195471e",
+  "kernel": "7.0.0-1020-azure",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 3056,
+  "stdout_sha256": "67a94c131d9e96f7a73a147d644dc5f1334df2d940b49f0303a394ea15a462a4",
+  "stdout": "self /proc/self/syscall\n  mode == 0100400 1\n  size == 0 1\n  first ends_nl 1\n  first running 0\n  first is_read 1\n  first is_neg1 0\n  first fields 9\n  first hex_ok 1\n  first arg0_ok 1\n  first arg1_ok 1\n  first arg2_ok 1\n  first sp_ok 1\n  first pc_ok 1\n  second read 0\n  lseek 0 0\n  after lseek ends_nl 1\n  after lseek running 0\n  after lseek is_read 1\n  after lseek is_neg1 0\n  after lseek fields 9\n  after lseek hex_ok 1\n  after lseek arg0_ok 1\n  after lseek arg1_ok 1\n  after lseek arg2_ok 1\n  after lseek sp_ok 1\n  after lseek pc_ok 1\nself /proc/<pid>/task/<pid>/syscall\n  mode == 0100400 1\n  size == 0 1\n  read ends_nl 1\n  read running 0\n  read is_read 1\n  read is_neg1 0\n  read fields 9\n  read hex_ok 1\n  read arg0_ok 1\n  read arg1_ok 1\n  read arg2_ok 1\n  read sp_ok 1\n  read pc_ok 1\nsleeping child\n  pid ends_nl 1\n  pid running 0\n  pid is_read 1\n  pid is_neg1 0\n  pid fields 9\n  pid hex_ok 1\n  pid arg0_ok 1\n  pid arg1_ok 1\n  pid arg2_ok 1\n  pid sp_ok 1\n  pid pc_ok 1\n  task/tid ends_nl 1\n  task/tid running 0\n  task/tid is_read 1\n  task/tid is_neg1 0\n  task/tid fields 9\n  task/tid hex_ok 1\n  task/tid arg0_ok 1\n  task/tid arg1_ok 1\n  task/tid arg2_ok 1\n  task/tid sp_ok 1\n  task/tid pc_ok 1\nzombie child\n  held pid lseek 0 0\n  held pid ends_nl 1\n  held pid running 0\n  held pid is_read 0\n  held pid is_neg1 1\n  held pid fields 3\n  held pid hex_ok 1\n  held pid all_zero_hex 1\n  held task/tid lseek 0 0\n  held task/tid ends_nl 1\n  held task/tid running 0\n  held task/tid is_read 0\n  held task/tid is_neg1 1\n  held task/tid fields 3\n  held task/tid hex_ok 1\n  held task/tid all_zero_hex 1\n  fresh open pid 0\n  fresh pid ends_nl 1\n  fresh pid running 0\n  fresh pid is_read 0\n  fresh pid is_neg1 1\n  fresh pid fields 3\n  fresh pid hex_ok 1\n  fresh pid all_zero_hex 1\n  fresh open task/tid 0\n  fresh task/tid ends_nl 1\n  fresh task/tid running 0\n  fresh task/tid is_read 0\n  fresh task/tid is_neg1 1\n  fresh task/tid fields 3\n  fresh task/tid hex_ok 1\n  fresh task/tid all_zero_hex 1\nreaped child\n  held pid lseek 0 0\n  held pid read -3\n  held task/tid lseek 0 0\n  held task/tid read -3\n  open pid -2\n  open task/tid -2\nrunning child\n  saw running 1\nsleeping sibling thread\n  task/tid ends_nl 1\n  task/tid running 0\n  task/tid is_read 1\n  task/tid is_neg1 0\n  task/tid fields 9\n  task/tid hex_ok 1\n  task/tid arg0_ok 1\n  task/tid arg1_ok 1\n  task/tid arg2_ok 1\n  task/tid sp_ok 1\n  task/tid pc_ok 1\n  /proc/tid ends_nl 1\n  /proc/tid running 0\n  /proc/tid is_read 1\n  /proc/tid is_neg1 0\n  /proc/tid fields 9\n  /proc/tid hex_ok 1\n  /proc/tid arg0_ok 1\n  /proc/tid arg1_ok 1\n  /proc/tid arg2_ok 1\n  /proc/tid sp_ok 1\n  /proc/tid pc_ok 1\n  gone held lseek 0 0\n  gone held read -3\n  gone open task/tid -2\n  gone open /proc/tid -2\naccess after prctl\n  own open 0\n  own ends_nl 1\n  own running 0\n  own is_read 1\n  own is_neg1 0\n  own fields 9\n  own hex_ok 1\n  other open pid 0\n  other read pid read -1\n  other open task/tid 0\n  other read task/tid read -1\n  pre-open pid lseek 0 0\n  pre-open pid read -1\n  pre-open task/tid lseek 0 0\n  pre-open task/tid read -1\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "119fd40f746fa6a972816667c267cced0e8a03e9e8747e961c3fd414aa8a09db",
+    "noticed": [
+      56,
+      57,
+      59,
+      62,
+      63,
+      64,
+      80,
+      124,
+      167,
+      172,
+      178,
+      220,
+      222,
+      260
+    ],
+    "unnoticed": []
+  }
+}

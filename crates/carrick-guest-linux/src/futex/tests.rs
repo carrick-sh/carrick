@@ -88,8 +88,8 @@ fn what_nobody_has_written_is_counted() {
 fn a_kernel_page_key_has_its_container() {
     use carrick_arch::{Frame, PAGE, Rights};
     use carrick_kernel::{
-        AllIdle, Ask, Finding, LastOut, Launch, Personality, ProcessRole, Real, Roles, StallReport,
-        ThreadRole, Trouble, run,
+        AllIdle, Ask, Finding, LastOut, Launch, Named, Personality, ProcessRole, Real, Roles,
+        StallReport, ThreadRole, Trouble, run,
     };
     use carrick_ladder::{
         fake_cpu::FakeCpu,
@@ -103,9 +103,7 @@ fn a_kernel_page_key_has_its_container() {
     type S = Real<FakeCpu>;
     static SEEN: Mutex<Vec<(ContainerNr, SpaceNr)>> = Mutex::new(Vec::new());
 
-    fn probe_name() -> PersonalityName {
-        PersonalityName::new("kkey").expect("short name")
-    }
+    const PROBE: PersonalityName = PersonalityName::of(b"kkey");
     struct Probe {
         processes: Pool<Proc>,
         threads: Pool<Thr>,
@@ -141,10 +139,10 @@ fn a_kernel_page_key_has_its_container() {
         fn attention(&self, _: &mut Cx<'_, S>, _: Alerts) {}
         fn ending(&self, _: &mut carrick_kernel::Exiting<'_, S>) {}
     }
+    impl Named for Probe {
+        const NAME: PersonalityName = PROBE;
+    }
     impl Personality<S> for Probe {
-        fn name(&self) -> PersonalityName {
-            probe_name()
-        }
         fn admit(
             &'static self,
             at: &mut At<'_, Top>,
@@ -176,7 +174,7 @@ fn a_kernel_page_key_has_its_container() {
         });
         let mut slow = Slow::new(PAGE);
         for job in [1, 2] {
-            launch_as(&mut host, probe_name(), job, [0; 3], &[]);
+            launch_as(&mut host, PROBE, job, [0; 3], &[]);
             slow.serve(&mut host, |_, _| ());
         }
         let got = SEEN.lock().expect("lock");

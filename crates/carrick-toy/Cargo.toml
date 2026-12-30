@@ -1,0 +1,32 @@
+[package]
+name = "carrick-toy"
+description = "A small personality, for tests of the core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[package.metadata.carrick]
+linted = ["guest-tests"]
+
+[lints]
+workspace = true
+
+[dependencies]
+carrick-arch.workspace = true
+carrick-files.workspace = true
+carrick-kernel.workspace = true
+carrick-mem.workspace = true
+carrick-sync.workspace = true
+carrick-wire.workspace = true
+
+[target.'cfg(not(target_os = "none"))'.dependencies]
+# Hosted tests run programs of both.
+carrick-cpu-arm64.workspace = true
+carrick-cpu-x86.workspace = true
+
+[target.'cfg(all(target_os = "none", target_arch = "aarch64"))'.dependencies]
+carrick-cpu-arm64.workspace = true
+
+[target.'cfg(all(target_os = "none", target_arch = "x86_64"))'.dependencies]
+carrick-cpu-x86.workspace = true
