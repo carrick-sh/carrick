@@ -777,8 +777,6 @@ pub const UNDISTURBED: &[Undisturbed] = &[
         "carrick-ladder nobody_leaves_idle_during_the_check",
         Because::CpusHaveToMeet,
     ),
-    // "too few have met", after a hundred rounds.
-    undisturbed("carrick-ladder storm", Because::CpusHaveToMeet),
     // "they never met": a kill, and a program's own exit.
     undisturbed(
         "carrick-ladder the_first_to_end_a_process_wins",
