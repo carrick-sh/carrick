@@ -14,8 +14,18 @@ carrick_wire::mistakes! {
     TaskFileNrUsesNumber => ["carrick-guest-linux family::tests::proc_all_rows_reject_reused_process_and_thread" says "reused process task has distinct FileId"];
     /// `file_nr` under `task/<tid>` uses the TID instead of the birth.
     TaskTidFileNrUsesNumber => ["carrick-guest-linux family::tests::proc_all_rows_reject_reused_process_and_thread" says "reused thread task/<tid> has distinct FileId"];
-    /// `/proc/.../stat` reports a stopped thread as running/sleeping instead of `T`.
+    /// `/proc/.../stat` and `/proc/.../status` report a stopped thread as running/sleeping instead of `T`.
     ProcStoppedShowsAsSleeping => ["carrick-guest-linux family::tests::proc_stat_shows_stopped_only_after_thread_stands" says "stopped thread shows T"];
-    /// `/proc/.../stat` reports `T` as soon as a halt begins, before the thread has stood.
+    /// `/proc/.../stat` and `/proc/.../status` report `T` as soon as a halt begins, before the thread has stood.
     ProcToldToStopShowsTAlready => ["carrick-guest-linux family::tests::proc_stat_shows_stopped_only_after_thread_stands" says "alerted thread not yet stopped"];
+    /// `/proc/.../status` writes zero for all signal masks (`SigPnd`, `ShdPnd`, `SigBlk`, `SigIgn`, `SigCgt`).
+    ProcStatusOmitsSignalMasks => ["carrick-ladder programs_from_the_manuals" says "proc_status: not as on Linux"];
+    /// `/proc/.../status` writes `Name:` raw instead of escaping newline (`\n`) and backslash (`\\`).
+    ProcStatusRawName => ["carrick-ladder programs_from_the_manuals" says "proc_status: not as on Linux"];
+    /// `/proc/.../status` writes zero signal masks for a zombie process or exited leader.
+    ProcStatusZombieZeroMasks => ["carrick-ladder programs_from_the_manuals" says "proc_status: not as on Linux"];
+    /// `/proc/.../status` swaps `SigPnd` and `ShdPnd`.
+    ProcStatusSwapsThreadAndSharedPending => ["carrick-ladder programs_from_the_manuals" says "proc_status: not as on Linux"];
+    /// Writing `/proc/<pid>/comm` skips the same-process check and lets another process rename it.
+    ProcCommAllowsOtherProcess => ["carrick-ladder programs_from_the_manuals" says "proc_comm: not as on Linux"];
 }

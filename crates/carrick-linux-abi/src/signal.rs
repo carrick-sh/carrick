@@ -139,6 +139,12 @@ impl SignalSet {
     pub const fn is_empty(self) -> bool {
         self.0 == 0
     }
+    /// The underlying 64-bit signal mask, with signal 1 in bit 0.
+    ///
+    /// Bare: signal bitmask formatted in hex for `/proc/.../status`.
+    pub const fn bits(self) -> u64 {
+        self.0
+    }
     /// The one with the lowest number.
     pub fn lowest(self) -> Option<Signal> {
         // An empty set has 64 zeros, and there is no signal 65.
