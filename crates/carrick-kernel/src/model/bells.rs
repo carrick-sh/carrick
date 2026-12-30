@@ -15,7 +15,7 @@ use crate::{
     worked::{Account, Leaves, Share},
 };
 use carrick_sync::{
-    At, Drain, Law, Level, Locked, Meter, Node, Observer, Rang, SignalsL, TimerL, WhichWork,
+    At, Drain, Goal, Law, Level, Locked, Meter, Node, Observer, Rang, SignalsL, TimerL, WhichWork,
 };
 use carrick_wire::{CpuId, Ticks};
 use loom::sync::{
@@ -134,7 +134,15 @@ impl<const SHIPS: bool> Machine<SHIPS> {
         who.set.with(&mut top(), |set, at| {
             set.0 = Some(Ticks(when));
             let gate = self.bells.gate(WhichWork::All);
-            let ask = gate.enrol_for::<Waits<SHIPS>, _>(at, who, |who| &who.node, Ticks(when));
+            let ask = gate.enrol_for::<Waits<SHIPS>, _>(
+                at,
+                who,
+                |who| &who.node,
+                Goal {
+                    of: WhichWork::All,
+                    when: Ticks(when),
+                },
+            );
             sets(at, &self.on(n), &self.account, WhichWork::All, ask)
         })
     }

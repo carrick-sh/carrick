@@ -156,8 +156,8 @@ pub(crate) struct Bells<P: Platform> {
 impl<P: Platform> Bells<P> {
     pub(crate) fn new() -> Self {
         Bells {
-            all: Meters::of(WhichWork::All),
-            program: Meters::of(WhichWork::Program),
+            all: Meters::unused(),
+            program: Meters::unused(),
         }
     }
     /// Everybody who waits here waits rightly, while no thread works. And nobody will ever ring for them by himself, so a machine where nobody

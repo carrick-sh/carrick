@@ -13,8 +13,8 @@ use carrick_mem::{
     gives_soon,
 };
 use carrick_sync::{
-    At, ContainerL, Current, Drain, Ended, Gate, Killed, Level, Locked, MembersL, Meter, Node,
-    ObjectL, Observer, Spin, State, Ticks, TimerL, Top, Until, WhichWork,
+    At, ContainerL, Current, Drain, Ended, Gate, Goal, Killed, Level, Locked, MembersL, Meter,
+    Node, ObjectL, Observer, Spin, State, Ticks, TimerL, Top, Until, WhichWork,
 };
 use carrick_wire::{Count, End, How, Noted, PersonalityName, StartError, check, must, stop, wrong};
 
@@ -670,7 +670,7 @@ impl<S: Sys> Kernel<S> {
         let ask = process
             .bells
             .gate(of)
-            .enrol_for::<O, H>(at, owner, node, when);
+            .enrol_for::<O, H>(at, owner, node, Goal { of, when });
         (self.sched.sets_goal)(&process.account, of, ask, &mut at.lend())
     }
     /// All that this process has used, until now. It may have ended.
