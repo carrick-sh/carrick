@@ -334,6 +334,8 @@ carrick_wire::mistakes! {
     /// a part of the product, and what those tests notice is left out.
     AnyModuleShips => ["carrick-ladder reach::tests::a_change_reaches_what_it_touches"
         says "after a change of ", "carrick-ladder reach::tests::a_helper_reaches_whoever_tests_with_it" says "is left out"];
+    /// A test has moved to another package, and nobody says that a mistake still looks for it at the old place.
+    AnyNameIsATest => ["carrick-ladder reach::tests::a_mistake_names_a_test_that_is_there" says "one that a macro makes is there"];
     /// The models of one crate have a file in them that belongs to another one's tests. It changes, and only those tests count.
     NobodyBorrowsATest => ["carrick-ladder reach::tests::a_change_reaches_what_it_touches"
         says "after a change of crates/carrick-lends/tests/lent.rs",
