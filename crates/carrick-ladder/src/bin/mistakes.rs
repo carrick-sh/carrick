@@ -26,13 +26,13 @@ fn main() -> ExitCode {
     };
     use carrick_ladder::programs::TargetArch;
     use carrick_ladder::reach::{
-        Asked, Change, Rule, Tree, Why, left_alone, named_in_vain, who_left_it_out,
+        Asked, Change, Rule, Why, left_alone, named_in_vain, who_left_it_out,
     };
-    use carrick_ladder::sources::{missing_somewhere, only_with, run_by_nobody, tests_in};
+    use carrick_ladder::sources::{missing_somewhere, only_with, run_by_nobody};
     use carrick_wire::Planted;
     use std::{
         collections::{BTreeMap, BTreeSet},
-        env, fs,
+        env,
         path::Path,
         process::Command,
         thread,
@@ -47,39 +47,6 @@ fn main() -> ExitCode {
     const ARM_LINUX: &str = "aarch64-linux";
     const LIST_LIMIT: Duration = Duration::from_secs(60);
 
-    let all = every_mistake();
-
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let has_a_list =
-        |src: &Path| src.join("mistakes.rs").exists() || src.join("mistakes/mod.rs").exists();
-    let have_a_list: BTreeSet<String> = ["crates", "third_party"]
-        .iter()
-        .flat_map(|dir| fs::read_dir(root.join(dir)).expect("our crates"))
-        .map(|krate| krate.expect("a crate"))
-        .filter(|krate| has_a_list(&krate.path().join("src")))
-        .map(|krate| krate.file_name().into_string().expect("a crate's name"))
-        .collect();
-    let mut wrong = forgotten(&have_a_list, &all);
-    wrong.append(&mut misplaced(LANES, &all));
-    let steps = fs::read_to_string(root.join(".github/workflows/checks.yml"));
-    let steps = steps.expect("what CI does");
-    wrong.append(&mut left_to_nobody(&all, &steps));
-    let night = fs::read_to_string(root.join(".github/workflows/night.yml"));
-    wrong.append(&mut parts_missing(
-        &steps,
-        &night.expect("what the night does"),
-    ));
-    wrong.append(&mut slow_no_more(&all, SLOW));
-    wrong.append(&mut undisturbed_no_more(&all, UNDISTURBED));
-    wrong.append(&mut long_no_more(&all, LONGER));
-    wrong.append(&mut never_run(&all));
-    let tests = tests_in(&root).expect("our own tests");
-    wrong.append(&mut run_by_nobody(&tests, &all, &steps));
-    wrong.append(&mut missing_somewhere(&tests, &all));
-    wrong.append(&mut carrick_ladder::sources::in_the_wrong_company(
-        &tests, &all,
-    ));
-
     let Asked {
         what: asked,
         since,
@@ -92,8 +59,37 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let tree = (since.is_some() || asked.as_deref() == Some("list"))
-        .then(|| Tree::read(&root).expect("our own files"));
+
+    let all = every_mistake();
+
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let need_tree = since.is_some() || asked.as_deref() == Some("list");
+    let OwnFiles {
+        have_a_list,
+        steps,
+        night,
+        tests,
+        tree,
+    } = match read_own_files(&root, need_tree) {
+        Ok(files) => files,
+        Err(why) => {
+            eprintln!("mistakes.sh: {why}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let mut wrong = forgotten(&have_a_list, &all);
+    wrong.append(&mut misplaced(LANES, &all));
+    wrong.append(&mut left_to_nobody(&all, &steps));
+    wrong.append(&mut parts_missing(&steps, &night));
+    wrong.append(&mut slow_no_more(&all, SLOW));
+    wrong.append(&mut undisturbed_no_more(&all, UNDISTURBED));
+    wrong.append(&mut long_no_more(&all, LONGER));
+    wrong.append(&mut never_run(&all));
+    wrong.append(&mut run_by_nobody(&tests, &all, &steps));
+    wrong.append(&mut missing_somewhere(&tests, &all));
+    wrong.append(&mut carrick_ladder::sources::in_the_wrong_company(
+        &tests, &all,
+    ));
     // A whole run tries each mistake, and so it says that anyway.
     if let Some(tree) = &tree {
         wrong.append(&mut named_in_vain(&all, &tests, tree))
@@ -619,5 +615,101 @@ fn outcome(
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE
+    }
+}
+
+/// The workspace files that the mistakes runner reads before deciding what to run.
+#[cfg_attr(not(carrick_planted), allow(dead_code))]
+struct OwnFiles {
+    have_a_list: std::collections::BTreeSet<String>,
+    steps: String,
+    night: String,
+    tests: Vec<carrick_ladder::sources::Test>,
+    tree: Option<carrick_ladder::reach::Tree>,
+}
+
+/// Reads our own workspace files, naming the failing file and reason instead of panicking.
+#[cfg_attr(not(any(test, carrick_planted)), allow(dead_code))]
+fn read_own_files(root: &std::path::Path, need_tree: bool) -> Result<OwnFiles, String> {
+    use carrick_ladder::{reach::Tree, sources::tests_in};
+    use std::{collections::BTreeSet, fs, path::Path};
+
+    let read_text =
+        |path: &Path| fs::read_to_string(path).map_err(|why| format!("{}: {why}", path.display()));
+    let has_a_list =
+        |src: &Path| src.join("mistakes.rs").exists() || src.join("mistakes/mod.rs").exists();
+    let mut have_a_list = BTreeSet::new();
+    for dir in ["crates", "third_party"] {
+        let folder = root.join(dir);
+        let entries =
+            fs::read_dir(&folder).map_err(|why| format!("{}: {why}", folder.display()))?;
+        for entry in entries {
+            let entry = entry.map_err(|why| format!("{}: {why}", folder.display()))?;
+            if has_a_list(&entry.path().join("src")) {
+                let name = entry.file_name().into_string().map_err(|raw| {
+                    format!(
+                        "{}: crate name is not UTF-8 ({raw:?})",
+                        entry.path().display()
+                    )
+                })?;
+                have_a_list.insert(name);
+            }
+        }
+    }
+    let steps = read_text(&root.join(".github/workflows/checks.yml"))?;
+    let night = read_text(&root.join(".github/workflows/night.yml"))?;
+    let tests = tests_in(root).map_err(|why| why.to_string())?;
+    let tree = need_tree
+        .then(|| Tree::read(root).map_err(|why| why.to_string()))
+        .transpose()?;
+    Ok(OwnFiles {
+        have_a_list,
+        steps,
+        night,
+        tests,
+        tree,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::read_own_files;
+    use std::fs;
+
+    /// No mistake: error-message quality when the mistakes runner cannot read our own files.
+    #[test]
+    fn unreadable_own_files_return_an_error_naming_the_file() {
+        let root = carrick_ladder::folder::Folder::new("mistakes-own-files").expect("a folder");
+        let err = match read_own_files(&root, false) {
+            Ok(_) => panic!("missing crates folder must fail"),
+            Err(err) => err,
+        };
+        assert!(
+            err.contains("crates"),
+            "error should name the missing crates folder, got: {err}"
+        );
+
+        fs::create_dir_all(root.join("crates")).expect("mkdir crates");
+        fs::create_dir_all(root.join("third_party")).expect("mkdir third_party");
+        let err = match read_own_files(&root, false) {
+            Ok(_) => panic!("missing checks.yml must fail"),
+            Err(err) => err,
+        };
+        assert!(
+            err.contains("checks.yml"),
+            "error should name checks.yml, got: {err}"
+        );
+
+        fs::create_dir_all(root.join(".github/workflows")).expect("mkdir workflows");
+        fs::write(root.join(".github/workflows/checks.yml"), "").expect("write checks.yml");
+        fs::write(root.join(".github/workflows/night.yml"), "").expect("write night.yml");
+        let err = match read_own_files(&root, true) {
+            Ok(_) => panic!("missing scripts folder for Tree::read must fail"),
+            Err(err) => err,
+        };
+        assert!(
+            err.contains("scripts"),
+            "error should name the missing scripts folder, got: {err}"
+        );
     }
 }
