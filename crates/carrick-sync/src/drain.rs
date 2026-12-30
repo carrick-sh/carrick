@@ -82,6 +82,8 @@ pub struct DrainList {
     errands: Errands,
     /// What the running thread still has to finish: [`Rest`].
     rest: Errands,
+    /// This drain has [looked](DrainList::looks) at some who wait at a gate.
+    has_looked: Cell<bool>,
     /// There may be errands, or a rest. Whoever falls asleep looks only at this.
     is_loose: Cell<bool>,
     /// What to do once there are no errands left.
@@ -115,6 +117,7 @@ impl DrainList {
             woken: Errands::new(),
             errands: Errands::new(),
             rest: Errands::new(),
+            has_looked: Cell::new(false),
             is_loose: Cell::new(false),
             at_the_end: Cell::new(None),
             enrolled: Cell::new(0),
@@ -159,6 +162,7 @@ impl DrainList {
             self.errands.run(at);
         }
         while wrong!(ADrainFinishesToo) && self.does_a_part(at) {}
+        self.has_looked.set(false);
         if wrong!(ADrainForgetsTheRest) {
             self.is_loose.set(false)
         } else {
@@ -168,6 +172,10 @@ impl DrainList {
     }
     pub fn is_empty(&self) -> bool {
         self.errands.is_empty() && self.woken.is_empty()
+    }
+    /// Somebody changes a gate at a drain point, and wants to look at who waits there. True for the first one since the list was empty.
+    pub(crate) fn looks(&self) -> bool {
+        !self.has_looked.replace(true)
     }
     /// A part of something is done, and there is more. The running thread [finishes] it before its call goes back, and before it sleeps
     /// for long.

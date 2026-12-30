@@ -659,6 +659,9 @@ carrick_wire::mistakes! {
     /// Something changes while another change is still on its way along the queue. Nobody goes back to those who have been looked at already.
     ANewChangeIsTheOldRound => ["carrick-sync model::rounds::many::a_newer_change_takes_over" says "I2: somebody waits for what is there",
         "carrick-sync model::rounds::ships::a_newer_change_takes_over" says "I2: somebody waits for what is there"];
+    /// One drain changes many gates, and each of them looks at a few there. Whoever hears of one may change the next, and nobody pauses.
+    EachChangeInADrainLooks => ["carrick-kernel model::shown::many::one_drain_looks_once" says "who has heard in one drain",
+        "carrick-kernel model::shown::ships::one_drain_looks_once" says "who has heard in one drain"];
     /// One hold looks at all who are old, however many they are.
     APortionIsAll => ["carrick-ladder a_byte_with_a_long_list_takes_short_holds" says "holds with 1000 lines",
         "carrick-ladder poll_lists::a_wake_looks_at_a_portion_of_a_long_list" says "looks in one hold"];

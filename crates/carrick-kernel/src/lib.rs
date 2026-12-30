@@ -30,6 +30,7 @@ mod process;
 mod random;
 mod role;
 mod sched;
+pub mod shown;
 mod sleepers;
 mod stream;
 mod thread;

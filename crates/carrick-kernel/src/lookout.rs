@@ -29,6 +29,7 @@ use core::{
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Times(u64);
 impl Times {
+    pub const NEVER: Times = Times(0);
     pub fn once_more(&mut self) {
         self.0 = self.0.wrapping_add(1)
     }
