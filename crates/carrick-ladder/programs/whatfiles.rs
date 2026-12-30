@@ -93,12 +93,9 @@ fn write_all(bytes: &[u8]) {
     }
 }
 /// Both say the same about all that both have, or the name of the first field that differs.
-///
-/// `read` (`atime`) is left out: on a real host it may be updated by another reader outside the
-/// read-only bind mount, and on filesystems such as ZFS `statx` does not even fill `STATX_ATIME`.
 fn disagree(stat: &Stat, all: &Statx) -> Option<&'static [u8]> {
     let time = |of: &Time| [of.seconds, of.nanoseconds.into()];
-    let fields: [(&[u8], bool); 12] = [
+    let fields: [(&[u8], bool); 13] = [
         (b"device", stat.device == device(all.device)),
         (b"which", stat.which == device(all.which)),
         (b"inode", stat.inode == all.inode),
@@ -109,6 +106,7 @@ fn disagree(stat: &Stat, all: &Statx) -> Option<&'static [u8]> {
         (b"size", stat.size as u64 == all.size),
         (b"blocks", stat.blocks as u64 == all.blocks),
         (b"block", u64::from(stat.block as u32) == all.block.into()),
+        (b"read", stat.read == time(&all.read)),
         (b"written", stat.written == time(&all.written)),
         (b"changed", stat.changed == time(&all.changed)),
     ];
