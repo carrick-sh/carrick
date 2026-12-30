@@ -245,10 +245,11 @@ impl<S: Sys> Nest<S> {
         assert!(found.is_err(), "its maker's page is in its memory");
         let its = cx.process().container().number();
         assert_eq!(its, makers, "its container");
-        assert_eq!(cx.cpu(), CpuId(1), "where it runs");
         let thread = cx.thread().clone();
         let may = (self.family).with(&mut cx.at, |_, at| thread.allowed(&mut at.lend()));
-        assert_eq!(may, CpuSet::only(CpuId(1)), "where it may run")
+        assert_eq!(may, CpuSet::only(CpuId(1)), "where it may run");
+        // Behind that. If it may run anywhere, it's still at the right one by chance.
+        assert_eq!(cx.cpu(), CpuId(1), "where it runs")
     }
 
     /// Both ways to get a description, and each before a child has it, while the child loads, and after.
