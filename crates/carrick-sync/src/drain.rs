@@ -271,8 +271,8 @@ pub(crate) struct Sleeps<H: Level>(HowLong<H>);
 enum HowLong<H: Level> {
     /// Until somebody gives back what they hold, and whoever holds it always does.
     Promptly,
-    /// Perhaps for ever. This is [`finishes`], for whoever has something to finish.
-    ForLong(fn(&mut At<'_, H>)),
+    /// Perhaps for ever. This is [`finishes_until`], for whoever has something to finish.
+    ForLong(fn(&mut At<'_, H>, &dyn Fn() -> Next)),
 }
 impl<H: Level> Sleeps<H> {
     /// What it sleeps for says that by its type.
@@ -292,7 +292,7 @@ impl<H: Level> Sleeps<H> {
 impl<H: MayAllocate> Sleeps<H> {
     /// Whoever finishes something [pauses](Platform::pauses_in_a_wait) in between, and with a space's list in hand nobody may.
     pub(crate) const fn for_long<P: Platform>() -> Self {
-        Sleeps(HowLong::ForLong(finishes::<H, P>))
+        Sleeps(HowLong::ForLong(finishes_until::<H, P>))
     }
 }
 /// Finishes what the running thread has let go, with a [pause](Platform::pauses_in_a_wait) after each part. A kill changes nothing: whoever is
@@ -302,8 +302,21 @@ impl<H: MayAllocate> Sleeps<H> {
 /// before a thread leaves for good.
 ///
 /// **How many parts there are has no limit here.** A part is short, and each one ends something and begins nothing new. So the last one comes.
-/// A thread that is about to sleep stands in its queues meanwhile. If it's woken, or its time is over, it hears so after the last part.
+///
+/// **A thread that is about to sleep** stands in its queues meanwhile. If its wait is over after a part, it goes on with its call, and finishes the
+/// others at the call's end or before its next long sleep. It does at least one part each time, so it comes to an end. One that is killed does
+/// them all here, because it has nothing else to do.
 pub fn finishes<H: MayAllocate, P: Platform>(at: &mut At<'_, H>) {
+    finishes_until::<H, P>(at, &|| Next::APart)
+}
+/// What a thread does after a part.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Next {
+    APart,
+    /// The wait that it was about to sleep in is over.
+    ItsCall,
+}
+fn finishes_until<H: MayAllocate, P: Platform>(at: &mut At<'_, H>, next: &dyn Fn() -> Next) {
     loop {
         // What a part has let go may be the last of something else, which ends in parts too.
         // SAFETY: an errand gets a token that can't sleep.
@@ -313,7 +326,7 @@ pub fn finishes<H: MayAllocate, P: Platform>(at: &mut At<'_, H>) {
             return;
         }
         P::pauses_in_a_wait(&mut at.lend());
-        if wrong!(ADoorForOnePart) {
+        if wrong!(ADoorForOnePart) || next() == Next::ItsCall && !wrong!(AllPartsComeFirst) {
             return;
         }
     }
@@ -322,7 +335,11 @@ pub fn finishes<H: MayAllocate, P: Platform>(at: &mut At<'_, H>) {
 /// not its CPU's. With nothing in hand it looks at one word.
 ///
 /// A short sleep may be between two parts of an end. A long one never is.
-pub(crate) fn nothing_is_left<H: Level, P: Platform>(at: &mut At<'_, H>, sleeps: Sleeps<H>) {
+pub(crate) fn nothing_is_left<H: Level, P: Platform>(
+    at: &mut At<'_, H>,
+    sleeps: Sleeps<H>,
+    next: &dyn Fn() -> Next,
+) {
     // SAFETY: looking doesn't sleep.
     let is_loose = unsafe { P::drain_list(|list| list.is_loose.get()) }
         || wrong!(EverySleepGoesThroughTheDoor);
@@ -337,19 +354,19 @@ pub(crate) fn nothing_is_left<H: Level, P: Platform>(at: &mut At<'_, H>, sleeps:
     if is_early && let Some(door) = door {
         // SAFETY: looking doesn't sleep.
         if unsafe { P::drain_list(DrainList::has_a_rest) } {
-            door(at)
+            door(at, next)
         }
     }
     // SAFETY: an errand gets a token that can't sleep.
     unsafe { P::drain_list(|list| list.run(&mut at.lend())) };
     let Some(door) = door else { return };
     if !is_early {
-        door(at)
+        door(at, next)
     }
     // SAFETY: looking doesn't sleep.
     let has_a_rest = unsafe { P::drain_list(DrainList::has_a_rest) };
     check(
-        !has_a_rest,
+        !has_a_rest || next() == Next::ItsCall,
         "REST: a thread goes to sleep, and has something to finish",
     )
 }

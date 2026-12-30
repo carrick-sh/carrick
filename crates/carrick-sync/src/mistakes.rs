@@ -640,6 +640,12 @@ carrick_wire::mistakes! {
     /// A CPU gives its pocket back while its thread has something to finish. That counts as something on the CPU's way, though it's the thread's.
     ARestIsOnItsWay => ["carrick-kernel model::lookouts::many::a_pocket_goes_between_two_parts" says "PAGE: a CPU says that its pocket is empty, and something is on its list",
         "carrick-kernel model::lookouts::ships::a_pocket_goes_between_two_parts" says "PAGE: a CPU says that its pocket is empty, and something is on its list"];
+    /// A thread has got what it waits for, and finishes all that it has let go before it goes on.
+    AllPartsComeFirst => ["carrick-sync model::rest::many::a_grant_ends_the_finishing" says "it goes on with its call",
+        "carrick-sync model::rest::ships::a_grant_ends_the_finishing" says "it goes on with its call"];
+    /// A thread is killed after a part, and leaves the others for later.
+    AKilledOneStops => ["carrick-sync model::rest::many::a_kill_doesnt_end_the_finishing" says "a killed one does them all",
+        "carrick-sync model::rest::ships::a_kill_doesnt_end_the_finishing" says "a killed one does them all"];
     /// Nobody looks first whether there is anything to finish. So each sleep pays for a door that it doesn't need.
     EverySleepGoesThroughTheDoor => ["carrick-ladder a_reader_with_nothing_to_finish_looks_once" says "BeforeItLeft { looks: "];
     /// Whoever finishes what it has let go stops after one part.

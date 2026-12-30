@@ -21,6 +21,8 @@ scenarios! {
     a_rearming_sleeper_waits_for_its_own_rest = a_sleeper_waits_for_its_own_rest(Rearming), None;
     a_sleeper_at_two_gates_waits_for_its_own_rest = a_sleeper_waits_for_its_own_rest(AtTwoGates), None;
     a_sleeper_beside_a_line_waits_for_its_own_rest = a_sleeper_waits_for_its_own_rest(BesideTheLine), None;
+    a_grant_ends_the_finishing = its_wait_is_over_after_a_part(Over::Granted), None;
+    a_kill_doesnt_end_the_finishing = its_wait_is_over_after_a_part(Over::Killed), None;
     a_short_sleep_and_then_a_long_one = a_short_sleep_and_then_a_long_one(), Some(3);
     a_drain_and_then_a_long_sleep = a_drain_and_then_a_long_sleep(), Some(3);
 }
@@ -251,4 +253,40 @@ fn a_drain_and_then_a_long_sleep<const SHIPS: bool>() {
     unsafe { Loom::<SHIPS>::drain_list(|list| list.run(&mut top().lend())) };
     let got = tokens.wait(&mut top(), &w.me(0), (), FOREVER);
     assert!(got.is_ok(), "nobody has killed it")
+}
+/// How a wait is over, before its thread has done all its parts.
+#[derive(Clone, Copy)]
+enum Over {
+    Granted,
+    Killed,
+}
+/// The first part of all ends the wait that the thread stands in already. If it has what it wants, it goes on with its call, and does the
+/// others after that. If it's killed, it has nothing else to do, and does them first.
+fn its_wait_is_over_after_a_part<const SHIPS: bool>(over: Over) {
+    let (w, tokens) = (World::<SHIPS>::new(), gate::<_, SHIPS>(Few(0)));
+    let (its, its_world) = (tokens.clone(), w.clone());
+    let ends: Last = Box::new(move |at| match over {
+        Over::Granted => adds(&its, at),
+        Over::Killed => its_world.kill(0),
+    });
+    let (first, _) = Parts::<SHIPS>::in_so_many(1, Some(ends));
+    // SAFETY: it's new, and it stays until its last part.
+    unsafe { Loom::<SHIPS>::drain_list(|list| list.push_rest(first)) };
+    let done = has_to_finish::<SHIPS>(3);
+    let got = tokens.wait(&mut top(), &w.me(0), (), FOREVER);
+    let by_then = done.load(Relaxed);
+    match over {
+        Over::Granted => assert_eq!(
+            (got.is_ok(), by_then),
+            (true, 0),
+            "it goes on with its call"
+        ),
+        Over::Killed => assert_eq!(
+            (got.is_ok(), by_then),
+            (false, 3),
+            "a killed one does them all"
+        ),
+    }
+    finishes::<_, Loom<SHIPS>>(&mut top());
+    assert_eq!(done.load(Relaxed), 3, "how many parts are done")
 }
