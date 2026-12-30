@@ -110,10 +110,12 @@ fn script_with(mode: Option<&str>, fail_at: usize) -> (ExitStatus, Vec<String>) 
     (done, lines.lines().map(str::to_owned).collect())
 }
 
-/// What the script asks for beside `clippy`: how large the kernel's frames are, and all documentation, with no warning in it.
-const BESIDE: [&str; 3] = [
+/// What the script asks for beside `clippy`: how large the kernel's frames and pooled objects are, and all documentation, with no warning in it.
+const BESIDE: [&str; 5] = [
     " run --locked -p carrick-frames --bin large-frames -- with-mistakes",
+    " run --locked -p carrick-frames --bin object-sizes -- with-mistakes",
     " run --locked -p carrick-frames --bin large-frames",
+    " run --locked -p carrick-frames --bin object-sizes",
     " docs -D warnings doc --locked --workspace --no-deps",
 ];
 /// Everything that the script asks `clippy` for: as the tree is, and with the planted mistakes.
