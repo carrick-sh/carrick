@@ -16,13 +16,20 @@ mod shared;
 mod shared_signals;
 use core::{cell::UnsafeCell, ffi::CStr};
 use shared::{
-    CLOSE, GETPID, MMAP, MPROTECT, MUNMAP, Memory, PAGE, PIPE2, READ, Start, WAIT4, WRITE, call,
-    exit, fork, must, no_core_dumps, number,
+    GETPID, MMAP, MPROTECT, MUNMAP, Memory, PAGE, READ, SIGCHLD, Start, WAIT4, WRITE, call, exit,
+    fork, must, no_core_dumps, number, stop,
 };
 use shared_signals::{Action, KILL, SA_RESTORER, SIGKILL, SIGURG, back};
 
 const DUP3: u64 = number(292, 24);
-const PPOLL: u64 = number(271, 73);
+const NANOSLEEP: u64 = number(35, 101);
+/// For `wait4`: it answers 0 if nobody has ended.
+const NO_HANG: u64 = 1;
+/// EINTR and ECHILD.
+const INTERRUPTED: i64 = -4;
+const NO_CHILD: i64 = -10;
+/// The handler interrupts a sleep, and no `wait4`.
+const SA_RESTART: u64 = 0x1000_0000;
 
 const GROUP: usize = 16;
 const GROUPS: usize = 64;
@@ -144,6 +151,7 @@ fn main(start: Start) {
         exit(2)
     }
     no_core_dumps();
+    hears(SIGCHLD);
     let told = told(list.seed);
     for (group, steps) in list.steps.iter().enumerate() {
         one_group(list, steps, told, group * GROUP)
@@ -184,50 +192,54 @@ fn tell(told: *mut Told, step: usize, what: i64) {
 
 /// A child makes these calls. When this returns, nobody but process 1 is there.
 fn one_group(list: &List, steps: &[Step; GROUP], told: *mut Told, first: usize) {
-    // Only the child has the end for writing, so its end is news at the other one.
-    let mut ends = [0u32; 2];
-    must(call(PIPE2, [ends.as_mut_ptr() as u64, 0]));
-    let [reads, writes] = ends.map(u64::from);
     // A child that has pushed a limit of process 1 too far down may be the reason why there's no other one. Then the list ends here.
     let child = fork();
     if child == 0 {
-        call(CLOSE, [reads]);
-        // Out of the way of the small numbers that the list has.
-        call(DUP3, [writes, 700, 0]);
-        call(CLOSE, [writes]);
         call(DUP3, [2, 1, 0]);
         makes(list, steps, told, first);
         exit(0)
     }
-    must(call(CLOSE, [writes]));
-    #[repr(C)]
-    struct Waits {
-        fd: u32,
-        asks: u16,
-        hears: u16,
-    }
-    for _ in 0..PUSHES {
-        let mut waits = Waits {
-            fd: ends[0],
-            asks: 1,
-            hears: 0,
-        };
-        let time = A_PUSH;
-        let place = &raw mut waits as u64;
-        if call(PPOLL, [place, 1, time.as_ptr() as u64, 0, 8]) != 0 {
-            break;
+    // All of them are process 1's own by the time they end, or their parents' who end too.
+    let mut pushes = 0;
+    while pushes < PUSHES {
+        match call(WAIT4, [!0, 0, NO_HANG, 0]) {
+            NO_CHILD => return,
+            // Somebody is there, and nobody has ended.
+            0 => {}
+            answer => {
+                must(answer);
+                continue;
+            }
+        }
+        // The end of a child cuts it short: that has a handler. If one ends just before this, it takes its whole time, and that's all.
+        match call(NANOSLEEP, [A_PUSH.as_ptr() as u64, 0]) {
+            0 | INTERRUPTED => {}
+            // Without a time to sleep, every group would end before its calls are made, and nobody would see that.
+            answer => stop(b"  it can't sleep: ", answer),
         }
         // Whoever has a handler goes on after it, with an answer. For anybody else this signal is nothing.
         call(KILL, [child, SIGURG]);
+        pushes += 1
     }
     // To everybody but itself. If there is nobody left, that's right too.
     call(KILL, [!0, SIGKILL]);
-    // All of them are process 1's own by the time they end, or their parents' who end too. The last answer is that there's none.
-    while call(WAIT4, [!0, 0, 0, 0]) > 0 {}
-    must(call(CLOSE, [reads]));
+    loop {
+        match call(WAIT4, [!0, 0, 0, 0]) {
+            NO_CHILD => return,
+            answer => must(answer),
+        };
+    }
 }
 
 extern "C" fn nothing(_: u32) {}
+fn hears(signal: u64) {
+    Action {
+        flags: SA_RESTORER | SA_RESTART,
+        restorer: back as *const () as u64,
+        ..Action::plain(nothing as *const () as u64)
+    }
+    .set(signal)
+}
 
 /// In the child: prepares its places, and makes the calls. It never gets far if one of them takes its code away.
 fn makes(list: &List, steps: &[Step; GROUP], told: *mut Told, first: usize) {

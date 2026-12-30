@@ -638,9 +638,17 @@ impl Told {
         its.map(|(step, _)| step).collect()
     }
 }
+/// So many the kernel answers with if a call isn't written.
+const ENOSYS: i64 = 38;
+/// Of all calls of the lists, at least one in so many has to have an answer. A child may end in any call, so there can't be one for each.
+const ONE_IN: u64 = 4;
 /// How often each call was made, and what came of it.
 #[derive(Clone, Debug, Default)]
-pub struct Tally(BTreeMap<String, Came>);
+pub struct Tally {
+    lists: u64,
+    cut_short: u64,
+    calls: BTreeMap<String, Came>,
+}
 #[derive(Clone, Debug, Default)]
 struct Came {
     made: u64,
@@ -650,14 +658,19 @@ struct Came {
     errors: BTreeMap<i64, u64>,
 }
 impl Tally {
-    pub fn add(&mut self, list: &List, told: &Told, table: &Table) {
+    pub fn add(&mut self, list: &List, played: &Played, table: &Table) {
+        self.lists += 1;
+        let Played::Whole(told) = played else {
+            self.cut_short += 1;
+            return;
+        };
         for ((_, went), step) in told.steps().zip(&list.steps) {
             if went == Went::NotYet {
                 continue;
             }
             let name = table.named(step.number);
             let name = name.map_or_else(|| "(no call)".to_owned(), |call| format!("{call:?}"));
-            let came = self.0.entry(name).or_default();
+            let came = self.calls.entry(name).or_default();
             came.made += 1;
             match went {
                 Went::Answered(error @ -4095..0) => *came.errors.entry(-error).or_default() += 1,
@@ -666,13 +679,52 @@ impl Tally {
             }
         }
     }
+    /// The same for the lists of both.
+    pub fn and(&mut self, other: Tally) {
+        self.lists += other.lists;
+        self.cut_short += other.cut_short;
+        for (name, its) in other.calls {
+            let came = self.calls.entry(name).or_default();
+            came.made += its.made;
+            came.worked += its.worked;
+            came.stayed += its.stayed;
+            for (error, times) in its.errors {
+                *came.errors.entry(error).or_default() += times
+            }
+        }
+    }
+    fn sum(&self, what: impl Fn(&Came) -> u64) -> u64 {
+        self.calls.values().map(what).sum()
+    }
+    /// How much the lists have tried, in one line.
+    pub fn in_short(&self) -> String {
+        let answered = self.sum(|came| came.made - came.stayed);
+        let of = self.lists * STEPS as u64;
+        let unwritten = self.sum(|came| came.errors.get(&ENOSYS).copied().unwrap_or(0));
+        format!(
+            "{answered} of {of} calls have an answer, {unwritten} of them ENOSYS, and {} of {} lists are cut short",
+            self.cut_short, self.lists
+        )
+    }
+    /// A run whose calls have no answers has tried nothing. That is no good news, and must be red.
+    pub fn has_tried_enough(&self) -> Result<(), String> {
+        let answered = self.sum(|came| came.made - came.stayed);
+        let enough = answered > 0 && answered >= self.lists * STEPS as u64 / ONE_IN;
+        if enough || wrong!(ARunThatTriesNothingIsGreen) {
+            return Ok(());
+        }
+        Err(format!("too few calls have an answer: {}", self.in_short()))
+    }
 }
 impl fmt::Display for Tally {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let sum = |what: fn(&Came) -> u64| self.0.values().map(what).sum::<u64>();
-        let (made, worked) = (sum(|came| came.made), sum(|came| came.worked));
-        writeln!(f, "{made} calls made, and {worked} of them worked")?;
-        for (name, came) in &self.0 {
+        let (made, worked) = (self.sum(|came| came.made), self.sum(|came| came.worked));
+        writeln!(
+            f,
+            "{made} calls made, and {worked} of them worked. {}",
+            self.in_short()
+        )?;
+        for (name, came) in &self.calls {
             let errors = came
                 .errors
                 .iter()

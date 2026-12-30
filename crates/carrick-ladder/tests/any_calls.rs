@@ -1,7 +1,9 @@
 //! Calls with random and wrong arguments (#5575): that every call is among them, and that the lists with the known seeds stop nobody.
 //! The program `any-calls` plays others, on our own machines.
 use carrick_ladder::{
-    any_calls::{GROUP, KNOWN, List, Place, STEPS, Seed, Table, Takes, Told, ToldPage, Went},
+    any_calls::{
+        GROUP, KNOWN, List, Place, Played, STEPS, Seed, Table, Takes, Tally, Told, ToldPage, Went,
+    },
     programs::TargetArch,
 };
 use carrick_linux_abi::Call;
@@ -124,6 +126,52 @@ fn the_calls_on_their_way_are_found() {
     assert_eq!(Told::of(&memory.concat(), Seed(9)), None);
 }
 
+/// The player may end each group before its calls are made, or never get to them. Then nothing stops the kernel, and that says nothing.
+#[test]
+fn a_run_that_tries_nothing_is_red() {
+    let table = Table::read(TargetArch::X86_64).expect("the kernel's source");
+    let list = List::new(Seed(1), &table);
+    // The first `many` calls of a list have this answer, and the others were never made.
+    let after = |many: usize, answer: i64| {
+        let pages = (0..STEPS).step_by(509).map(|first| {
+            let mut page = ToldPage {
+                magic: ToldPage::MAGIC,
+                seed: 1,
+                first: first as u64,
+                answers: [ToldPage::NOT_YET; 509],
+            };
+            let its = page.answers.iter_mut().take(many.saturating_sub(first));
+            its.for_each(|one| *one = answer);
+            bytes_of(&page).to_vec()
+        });
+        let told = Told::of(&pages.collect::<Vec<_>>().concat(), Seed(1));
+        let mut tally = Tally::default();
+        tally.add(&list, &Played::Whole(told.expect("it's there")), &table);
+        tally
+    };
+    let nothing = [
+        Tally::default(),
+        after(0, 0),
+        after(STEPS, ToldPage::BEGUN),
+        after(STEPS / 4 - 1, 0),
+    ];
+    for tally in nothing {
+        let says = tally.has_tried_enough();
+        assert!(says.is_err(), "a run without answers is green: {tally}");
+    }
+    let mut enough = after(STEPS / 2, -14);
+    assert_eq!(enough.has_tried_enough(), Ok(()));
+    assert!(enough.in_short().starts_with("512 of 1024 calls have"));
+    // Those that are cut short count as lists that have tried nothing.
+    enough.add(&list, &Played::CutShort, &table);
+    assert_eq!(enough.has_tried_enough(), Ok(()));
+    enough.add(&list, &Played::CutShort, &table);
+    assert!(
+        enough.has_tried_enough().is_err(),
+        "a run without answers is green: {enough}"
+    );
+}
+
 /// The kernel answers, or ends the program that asks, and goes on. A kernel for tests has more checks than the one that ships.
 #[cfg(any(
     all(target_os = "linux", target_arch = "x86_64"),
@@ -134,7 +182,7 @@ mod machine {
     use super::*;
     use carrick::System;
     use carrick_bare::{HangLimit, alone, build_kernel};
-    use carrick_ladder::any_calls::{Played, Plays};
+    use carrick_ladder::any_calls::Plays;
     use std::sync::LazyLock;
 
     static KERNEL: LazyLock<Vec<u8>> =
@@ -158,15 +206,13 @@ mod machine {
             for list in &lists {
                 carrick_bare::step();
                 match plays.play(list) {
-                    Ok(Played::Whole(told)) => {
-                        let answered = told
-                            .steps()
-                            .filter(|(_, went)| matches!(went, Went::Answered(_)));
-                        let many = answered.count();
-                        assert!(
-                            many > STEPS / 4,
-                            "only {many} calls of {STEPS} have an answer"
-                        );
+                    Ok(played @ Played::Whole(_)) => {
+                        let mut tally = Tally::default();
+                        tally.add(list, &played, plays.table());
+                        eprintln!("the list {}: {}", list.seed, tally.in_short());
+                        tally
+                            .has_tried_enough()
+                            .unwrap_or_else(|why| panic!("the list {}: {why}", list.seed))
                     }
                     Ok(Played::CutShort) => {
                         panic!("the list {} is cut short, and shows little", list.seed)

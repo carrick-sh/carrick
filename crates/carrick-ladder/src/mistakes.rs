@@ -765,6 +765,9 @@ carrick_wire::mistakes! {
     /// A public machine plays any list of random calls, and says which one stopped the kernel.
     AnySeedIsPlayedInPublic => ["carrick-ladder a_public_machine_plays_only_what_is_known"
         says "a public machine plays"];
+    /// Random calls that were never made count as calls that the kernel has stood.
+    ARunThatTriesNothingIsGreen => ["carrick-ladder a_run_that_tries_nothing_is_red"
+        says "a run without answers is green"];
     /// An older Linux record is used even when running on Linux 7.0.
     OlderRecordOnAnyLinux => ["carrick-ladder older_linux_records_are_used_only_where_named"
         says "7.0 must use the main record"];

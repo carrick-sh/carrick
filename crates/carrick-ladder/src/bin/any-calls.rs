@@ -5,7 +5,7 @@
 //! `any-calls --seed 1000 --seconds 3600 --cpus 2 --kernel checked`
 use carrick::{Machine, System};
 use carrick_bare::{GUEST_PROFILE, HangLimit, build_kernel_as};
-use carrick_ladder::any_calls::{List, Place, Played, Plays, Seed, Stop, Tally};
+use carrick_ladder::any_calls::{List, Place, Plays, Seed, Stop, Tally};
 use std::{
     env,
     process::ExitCode,
@@ -94,17 +94,16 @@ fn plays(asked: &Asked, last: u64) -> Result<usize, String> {
         let most = asked.seconds.map(Duration::from_secs);
         most.is_some_and(|most| began.elapsed() >= most)
     };
-    let (mut tally, mut lists, mut short, mut finds) = (Tally::default(), 0u64, 0u64, 0);
+    let (mut tally, mut lists, mut finds) = (Tally::default(), 0u64, 0);
     let mut seed = asked.seed;
     while seed <= last && !is_over() && finds < MOST {
         let plays = starts(&kernel, asked)?;
         let first = seed;
-        let mut stopped = None;
+        let (mut stopped, mut its) = (None, Tally::default());
         let mut list = List::new(Seed(seed), plays.table());
         loop {
             match plays.play(&list) {
-                Ok(Played::Whole(told)) => tally.add(&list, &told, plays.table()),
-                Ok(Played::CutShort) => short += 1,
+                Ok(played) => its.add(&list, &played, plays.table()),
                 Err(stop) => stopped = Some(stop),
             }
             lists += 1;
@@ -127,10 +126,20 @@ fn plays(asked: &Asked, last: u64) -> Result<usize, String> {
             println!("this machine's first list had the seed {first}");
             again(&kernel, asked, &stop)?
         }
-        println!("{:.0?}: {lists} lists, {finds} finds", began.elapsed());
+        println!(
+            "{:.0?}: {lists} lists, {finds} finds, and in this machine {}",
+            began.elapsed(),
+            its.in_short()
+        );
+        // It goes no further if a whole machine has tried nothing. A few lists alone may be unlucky.
+        let enough = its.has_tried_enough();
+        tally.and(its);
+        if seed - first >= EACH {
+            enough?
+        }
     }
-    println!("{lists} lists, {short} of them cut short, {finds} finds. {tally}");
-    Ok(finds)
+    println!("{lists} lists, {finds} finds. {tally}");
+    tally.has_tried_enough().map(|()| finds)
 }
 fn starts(kernel: &[u8], asked: &Asked) -> Result<Plays, String> {
     let machine = Machine::builder(System::from_kernel_file(kernel.to_vec()))
