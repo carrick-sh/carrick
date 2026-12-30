@@ -80,6 +80,14 @@ pub fn run_with<A: Arch>(
     first: First<Real<A>>,
     quiet: Quiet<Real<A>>,
 ) -> ! {
+    // Each stream has one of these for as long as the host has it open. With a few bytes more it would take 1,024, and so many streams would
+    // no longer fit into a machine's memory.
+    const {
+        check(
+            Pool::<Channel<Real<A>>>::EACH <= 512,
+            "a stream takes at most 512 bytes beside its buffer",
+        )
+    };
     let home = Home::<A>::at(record).as_ptr();
     // SAFETY: the leaf calls this once on each CPU. In fresh RAM, `ready` is 0.
     let ready = unsafe { &(*home).ready };

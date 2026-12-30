@@ -159,7 +159,11 @@ impl DrainList {
             self.errands.run(at);
         }
         while wrong!(ADrainFinishesToo) && self.does_a_part(at) {}
-        self.settles();
+        if wrong!(ADrainForgetsTheRest) {
+            self.is_loose.set(false)
+        } else {
+            self.settles()
+        }
         ran
     }
     pub fn is_empty(&self) -> bool {

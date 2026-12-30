@@ -2,7 +2,7 @@
 //! an object's is in the object. Each is linked through itself.
 use crate::{
     At, AtomPtr, Drain, Gate, Node, Platform, Slot, Spin, State, Waits, Word, check,
-    gate::RoundNr,
+    gate::Beside,
     must,
     word::{Look, Source},
     wrong,
@@ -76,7 +76,7 @@ pub(crate) struct Inner<T: State, L: Spin, P: Platform> {
     /// The next place of the same thread's wait, for the idle check.
     pub also: Option<NonNull<dyn Look>>,
     /// For which change somebody has looked at it last, if its gate [counts them](crate::Rounds).
-    pub(crate) seen: RoundNr,
+    pub(crate) seen: <T::Shared as Beside>::Seen,
     #[cfg(test)]
     gone: bool,
 }
@@ -102,7 +102,7 @@ impl<T: State, L: Spin, P: Platform> Place<T, L, P> {
             waiter: None,
             got: None,
             also: None,
-            seen: RoundNr::default(),
+            seen: Default::default(),
             #[cfg(test)]
             gone: false,
         };
@@ -287,7 +287,7 @@ impl<T: State, L: Spin, P: Platform> Queue<T, L, P> {
     pub unsafe fn insert_after(&mut self, after: Option<&Place<T, L, P>>, place: &Place<T, L, P>) {
         // Whoever comes first from now on has what the first one had. What it had in another queue is over.
         let nr = match (after, self.first()) {
-            (None, Some(first)) => first.queue.get(),
+            (None, Some(first)) if !wrong!(ANewFirstHasNoNumber) => first.queue.get(),
             _ => QueueNr::NONE,
         };
         place.queue.is(nr);

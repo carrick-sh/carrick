@@ -19,6 +19,7 @@ use std::{
 
 std::thread_local! {
     static LOOKS: Cell<u32> = const { Cell::new(0) };
+    static PAUSES: Cell<u32> = const { Cell::new(0) };
     static INSERT_STEPS: Cell<usize> = const { Cell::new(0) };
     static LIST: DrainList = const { DrainList::new() };
 }
@@ -79,7 +80,9 @@ unsafe impl Platform for Alone {
         unreachable!("somebody asks for a clock")
     }
     fn time_was_set(_: &Timers<Alone>, _: AlarmIs) {}
-    fn pauses_in_a_wait(_: &mut At<'_, ChangeL>) {}
+    fn pauses_in_a_wait(_: &mut At<'_, ChangeL>) {
+        PAUSES.set(PAUSES.get() + 1)
+    }
     fn try_again(_: u32) -> bool {
         false
     }
@@ -843,6 +846,61 @@ fn whoever_leaves_looks_at_one() {
     }
 }
 
+/// A queue in the order of what they want: whoever wants less goes in front of those who are there.
+#[derive(Default)]
+struct InOrder;
+impl State for InOrder {
+    type Shared = ();
+    type Want = u32;
+    type Got = ();
+    const NAME: &'static str = "a queue in order";
+    const SORTED: bool = true;
+    fn cmp_want(a: &u32, b: &u32) -> core::cmp::Ordering {
+        a.cmp(b)
+    }
+    fn ready(&self, _: &(), _: &u32) -> bool {
+        false
+    }
+    fn take(&mut self, _: &(), _: &u32) {}
+}
+/// An object of that queue.
+struct Placed(Node<InOrder, ObjectL, Alone>);
+#[derive(Clone)]
+struct CountedToo(Arc<Placed>);
+impl Deref for CountedToo {
+    type Target = Placed;
+    fn deref(&self) -> &Placed {
+        &self.0
+    }
+}
+// SAFETY: as for `Counted`.
+unsafe impl Keep<Placed> for CountedToo {
+    fn into_raw(self) -> NonNull<Placed> {
+        NonNull::from(ManuallyDrop::new(self).0.as_ref())
+    }
+    unsafe fn from_raw(raw: NonNull<Placed>) -> Self {
+        // SAFETY: `into_raw` has kept one count of an `Arc`, and this takes it.
+        CountedToo(unsafe { Arc::from_raw(raw.as_ptr()) })
+    }
+}
+impl Observer<InOrder> for Placed {
+    type Ref = CountedToo;
+    fn granted(_: &CountedToo, _: &mut At<'_, Drain>, _: ()) {}
+}
+/// An object waits, and a thread goes to the front of the queue. The object is still in it.
+#[test]
+fn an_object_leaves_behind_a_new_first_one() {
+    let gate = Kept::new(Gate::<InOrder, ObjectL, Alone>::new(InOrder));
+    let object = CountedToo(Arc::new(Placed(Node::new())));
+    let thread = Kept::new([Sleeper::new()]);
+    gate.enrol(&mut top(), &object, |it: &Placed| &it.0, 2);
+    assert!(thread[0].as_ref().waits(&gate, 1), "it doesn't come");
+    let got = gate.withdraw(&mut top(), &object.0.0);
+    assert!(got.is_none(), "nobody has given it anything");
+    thread[0].is_told();
+    assert!(!thread[0].as_ref().goes(), "nobody has given it anything")
+}
+
 // ---- portions -----------------------------------------------------------------------------------
 
 /// Which numbers are up. Whoever waits for one of them takes nothing.
@@ -883,8 +941,14 @@ fn a_hold_looks_at_a_portion() {
     });
     assert_eq!(n, 0, "looks where nothing changes");
     assert!(again.is_over(), "that was no change");
+    PAUSES.set(0);
     let rest = looks(|| gate.goes_on(&mut top(), first));
     let every = u32::try_from(MANY).expect("a few");
+    assert_eq!(
+        PAUSES.get(),
+        every.div_ceil(portion) - 1,
+        "pauses of a whole round"
+    );
     assert_eq!(rest + portion, every, "looks of a whole round");
     // Somebody comes who has looked just now.
     assert!(late.as_ref().waits(&gate, 0), "it doesn't come");

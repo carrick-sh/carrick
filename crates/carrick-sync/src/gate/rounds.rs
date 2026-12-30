@@ -10,16 +10,33 @@ use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 /// Which change of a gate. None has the first number, so nobody is old at a gate that hasn't changed yet.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct RoundNr(u64);
+pub struct RoundNr(u64);
+/// What a gate has beside its lock, and what each place in its queue notes of that.
+pub trait Beside: Sync + Default {
+    /// Whether this counts the changes. Then the gate changes in [rounds](Gate::changes), and in no other way.
+    const COUNTS_CHANGES: bool = false;
+    /// `()` where nothing is counted. So a place takes no room for it there.
+    type Seen: Copy + Default + PartialEq;
+    /// What somebody notes who has just looked.
+    fn now(&self) -> Self::Seen;
+}
+impl Beside for () {
+    type Seen = ();
+    fn now(&self) {}
+}
 /// Beside a gate's lock, in the [`Shared`](State::Shared) of a state that [`OnlyLooks`]. So no other gate pays for it.
 ///
 /// It changes only under that lock. So no model has to try orders of it.
 #[derive(Debug, Default)]
 pub struct Rounds(AtomicU64);
-impl Rounds {
+impl Beside for Rounds {
+    const COUNTS_CHANGES: bool = true;
+    type Seen = RoundNr;
     fn now(&self) -> RoundNr {
         RoundNr(self.0.load(Relaxed))
     }
+}
+impl Rounds {
     fn next(&self) -> RoundNr {
         let next = RoundNr(self.now().0.wrapping_add(1));
         self.0.store(next.0, Relaxed);
@@ -37,10 +54,6 @@ pub trait OnlyLooks: State<Shared = Rounds> + Copy + PartialEq {
     const A_PORTION: usize = A_PORTION;
 }
 
-/// `Some` if everybody only looks there.
-pub(super) fn rounds<Shared: 'static>(shared: &Shared) -> Option<&Rounds> {
-    (shared as &dyn Any).downcast_ref()
-}
 /// Whoever has changed a gate goes on with this until nobody there is old: [`Gate::goes_on`]. If somebody else changes the gate meanwhile, that
 /// one goes over all of them, and this one is over.
 #[must_use = "nobody else looks at those who are left"]
@@ -65,11 +78,9 @@ impl<T: State, L: Spin, P: Platform> Waiting<T, L, P> {
     /// # Safety
     /// It's in this queue.
     pub(super) unsafe fn has_looked(&self, shared: &T::Shared, place: &Place<T, L, P>) {
-        if let Some(rounds) = rounds(shared)
-            && !wrong!(WhoeverComesIsOld)
-        {
+        if !wrong!(WhoeverComesIsOld) {
             // SAFETY: the caller's.
-            unsafe { place.inner(|i| i.seen = rounds.now()) }
+            unsafe { place.inner(|i| i.seen = shared.now()) }
         }
     }
     /// Somebody has joined who can go already. An object does that: it isn't asked before.
@@ -82,7 +93,7 @@ impl<T: State, L: Spin, P: Platform> Waiting<T, L, P> {
         at: &mut At<'_, L>,
         place: ptr::NonNull<Place<T, L, P>>,
     ) {
-        if rounds(shared).is_none() {
+        if !T::Shared::COUNTS_CHANGES {
             return self.settle(shared, at);
         }
         // SAFETY: the caller's.
@@ -90,10 +101,8 @@ impl<T: State, L: Spin, P: Platform> Waiting<T, L, P> {
     }
     /// Is `place` one of those at whom nobody has looked since the last change? Whoever made that is on the way.
     pub(super) fn is_old(&self, shared: &T::Shared, place: &Place<T, L, P>) -> bool {
-        rounds(shared).is_some_and(|rounds| {
-            // SAFETY: whoever has `self` holds the lock, and it's in our queue.
-            unsafe { place.inner(|i| i.seen) != rounds.now() }
-        })
+        // SAFETY: whoever has `self` holds the lock, and it's in our queue.
+        unsafe { place.inner(|i| i.seen) != shared.now() }
     }
 }
 impl<T: OnlyLooks, L: Spin, P: Platform> Waiting<T, L, P> {
@@ -181,7 +190,9 @@ impl<T: OnlyLooks, L: Spin, P: Platform> Gate<T, L, P> {
     /// goes on too, because nobody else does.
     pub fn goes_on<H: MayAllocate>(&self, at: &mut At<'_, H>, mut round: Round) {
         while !round.is_over() && !wrong!(TheRestIsForgotten) {
-            P::pauses_in_a_wait(&mut at.lend::<ChangeL>());
+            if !wrong!(NobodyComesBetweenPortions) {
+                P::pauses_in_a_wait(&mut at.lend::<ChangeL>())
+            }
             round = self.a_portion(at, round)
         }
     }

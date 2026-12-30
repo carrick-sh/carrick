@@ -302,6 +302,8 @@ struct Listed<T> {
     inner: Inner<T>,
 }
 impl<T: Pooled> Pool<T> {
+    /// How large a piece of the heap one of them has, in a pool without a list. That is a count of bytes, and all that it has in front of it is in there.
+    pub const EACH: usize = Self::size::<Inner<T>>().bytes();
     /// It allocates nothing yet. Only [`live`](Pool::live) knows anything of its objects.
     pub const fn new<S: Sys>() -> Pool<T> {
         let size = const { Self::size::<Inner<T>>() };

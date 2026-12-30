@@ -408,6 +408,9 @@ impl<S: Sys> Pipe<S> {
             rounds = [to_readers, to_writers];
             end
         });
+        if wrong!(AnErrorForgetsTheRest) && end.as_ref().map_or(true, Result::is_err) {
+            return end?;
+        }
         // Without the turn, and before anything else, because the caller may sleep next. Then it waits for one of these.
         for (side, round) in [&self.readers, &self.writers].into_iter().zip(rounds) {
             #[cfg(carrick_planted)]
@@ -461,6 +464,9 @@ impl<S: Sys> Pipe<S> {
         if round.is_over() || wrong!(APipesEndForgetsTheRest) {
             return;
         }
+        if matches!(of, Of::Writers) && wrong!(TheLastReaderForgetsTheRest) {
+            return;
+        }
         this.side(of).left.with(at, |left, _| *left = round);
         // SAFETY: `into_raw` has kept a count, so the pipe is there until `goes_on` takes that. The whole pipe's pointer, moved to the field.
         let errand = unsafe { Keep::into_raw(this.clone()).byte_add(Self::rest(of)).cast() };
@@ -477,6 +483,9 @@ impl<S: Sys> Pipe<S> {
         let side = this.side(of);
         let round = side.left.with(at, |left, _| take(left));
         let round = side.seen.a_portion(at, round);
+        if wrong!(AnEndHasTwoPortions) {
+            return;
+        }
         Self::ends(&this, of, at, round)
     }
     unsafe fn readers_go_on(errand: NonNull<Errand>, at: &mut At<'_, Drain>) {

@@ -671,4 +671,11 @@ carrick_wire::mistakes! {
     TheSameIsNews => ["carrick-sync gate::looks::a_hold_looks_at_a_portion" says "looks where nothing changes"];
     /// Somebody else has changed the gate meanwhile, and goes over all who wait. The first one goes on all the same.
     AnOldRoundGoesOn => ["carrick-sync gate::looks::a_hold_looks_at_a_portion" says "looks of an older change"];
+    /// Whoever has changed a gate goes from one portion to the next without a pause. So nobody else has that CPU until all have been looked at.
+    NobodyComesBetweenPortions => ["carrick-sync gate::looks::a_hold_looks_at_a_portion" says "pauses of a whole round"];
+    /// Somebody goes to the front of a queue in which objects wait, and doesn't get the queue's number.
+    ANewFirstHasNoNumber => ["carrick-sync gate::looks::an_object_leaves_behind_a_new_first_one" says "O4: a node isn't in this gate's queue"];
+    /// A thread drains while it has something to finish, and nobody notices that at its next long sleep.
+    ADrainForgetsTheRest => ["carrick-sync model::rest::many::a_drain_and_then_a_long_sleep" says "a thread sleeps for ever",
+        "carrick-sync model::rest::ships::a_drain_and_then_a_long_sleep" says "a thread sleeps for ever"];
 }

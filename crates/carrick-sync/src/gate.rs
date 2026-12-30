@@ -24,9 +24,7 @@ use core::{
 #[cfg(test)]
 pub(crate) mod looks;
 mod rounds;
-pub(crate) use rounds::RoundNr;
-use rounds::rounds;
-pub use rounds::{A_PORTION, OnlyLooks, Round, Rounds};
+pub use rounds::{A_PORTION, Beside, OnlyLooks, Round, RoundNr, Rounds};
 
 /// Whether a gate's queue still holds any waiter when a hold ends.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -59,7 +57,7 @@ enum Stand {
 pub trait State: Send + 'static {
     /// Atomic state kept beside the gate's lock so fast paths can read or update it without taking the lock.
     /// Most states keep all their data inside `self` and use `()`.
-    type Shared: Sync + Default + 'static;
+    type Shared: Beside;
     type Want: Copy + Debug + Send;
     type Got: Send;
     const NAME: &'static str;
@@ -421,7 +419,7 @@ impl<T: State, L: Spin, P: Platform> Waiting<T, L, P> {
         let is_late = self.catches_up;
         #[cfg(not(carrick_planted))]
         let is_late = false;
-        if rounds(shared).is_some() && !is_late {
+        if T::Shared::COUNTS_CHANGES && !is_late {
             return;
         }
         #[cfg(carrick_planted)]
@@ -1007,10 +1005,12 @@ impl<T: State, L: Spin, P: Platform> Gate<T, L, P> {
         at: &mut At<'_, H>,
         f: impl FnOnce(&mut T, &mut At<'_, L>) -> R,
     ) -> R {
-        check(
-            rounds(&self.shared).is_none(),
-            "a gate where everybody only looks is changed in rounds",
-        );
+        const {
+            check(
+                !T::Shared::COUNTS_CHANGES,
+                "a gate where everybody only looks is changed in rounds",
+            )
+        };
         let r = self.hold(at, |w, at| f(&mut w.state, at));
         #[cfg(carrick_planted)]
         if wrong!(GrantOutsideLock) {

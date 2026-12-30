@@ -313,18 +313,45 @@ fn a_wake_looks_at_a_portion_of_a_long_list() {
         },
     )
 }
-/// More lines than one hold looks at.
-const MORE: usize = 100;
+/// More lines than three holds look at.
+const MORE: usize = 200;
 const THIRD: u64 = SECOND + 8;
-/// A child that asks about one end [`MORE`] times, and only its end is news for it. The other side's end isn't open there.
-fn watches_for_the_end(all: &mut Family) -> Begin {
+/// The end of a pipe that goes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Last {
+    Writer,
+    Reader,
+}
+impl Last {
+    fn goes(self) -> u32 {
+        match self {
+            Last::Writer => TO,
+            Last::Reader => FROM,
+        }
+    }
+    /// A line for the other end that asks for nothing, and what it says.
+    fn is_heard(self, found: u64) -> One {
+        match self {
+            Last::Writer => one(FROM, NOTHING, found),
+            Last::Reader => one(TO, NOTHING, found),
+        }
+    }
+    fn is_news(self) -> One {
+        self.is_heard(match self {
+            Last::Writer => HUP,
+            Last::Reader => ERR,
+        })
+    }
+}
+/// A child that asks about one end [`MORE`] times, and only that the other one goes is news for it. It hasn't got that one open itself.
+fn watches_for_the_end(all: &mut Family, last: Last) -> Begin {
     let begins = all.here();
-    all.closes(TO);
+    all.closes(last.goes());
     all.asks(
         [POLL, with_a_third(half(FAR), FOR_EVER), MORE as u64],
         bytes(MORE),
     );
-    all.finds_at(FAR + 8 * (MORE as u64 - 1), word(one(FROM, NOTHING, HUP)));
+    all.finds_at(FAR + 8 * (MORE as u64 - 1), word(last.is_news()));
     all.ends();
     begins
 }
@@ -333,10 +360,10 @@ fn word([fd, asked, found]: One) -> u64 {
 }
 /// Its first process goes on past one place after the other, each time once everybody else sleeps. Says how many places the longest hold
 /// looked at after the last one.
-fn once_the_others_sleep(all: &Family, begins: Begin, places: &[u64]) -> u64 {
+fn once_the_others_sleep(all: &Family, last: Last, begins: Begin, places: &[u64]) -> u64 {
     let (mut host, mut slow) = (linux(), Slow::new(PAGE));
     places.iter().for_each(|place| host.hold(*place));
-    let list = [word(one(FROM, NOTHING, UNKNOWN)); MORE];
+    let list = [word(last.is_heard(UNKNOWN)); MORE];
     let program = program_with(bytes_of(&list), &all.0, begins.0);
     launch_linux(&mut host, 1, [0; 3], &program);
     slow.serve(&mut host, |_, _| ());
@@ -351,15 +378,14 @@ fn once_the_others_sleep(all: &Family, begins: Begin, places: &[u64]) -> u64 {
     stop(host);
     looks
 }
-/// A write is longer than the pipe, so its writer sleeps for a reader. That one sleeps already, behind more lines than one hold looks at. The
-/// writer looks at the rest before it sleeps, or neither would ever go on.
-#[test]
-fn a_long_write_reaches_a_reader_behind_many() {
+/// Somebody reads a pipe, behind more lines than three holds look at. What a parent writes with this reaches it, also if it writes no more and
+/// goes on to something else.
+fn reaches_a_reader_behind_many(reads: usize, writes: impl FnOnce(&mut Family, u64)) {
     let buffer = FAR + PAGE as u64;
     let mut all = Family::new();
-    let watcher = watches_for_the_end(&mut all);
+    let watcher = watches_for_the_end(&mut all, Last::Writer);
     let reader = all.here();
-    for _ in 0..=FULL / PAGE {
+    for _ in 0..reads {
         all.moves(READ, [FROM, PAGE as u32], buffer, bytes(PAGE))
     }
     all.ends();
@@ -369,38 +395,60 @@ fn a_long_write_reaches_a_reader_behind_many() {
     all.comes_to(FIRST);
     all.forks(reader, 3);
     all.comes_to(SECOND);
-    all.lists(OWN + 0x400, &[(buffer, FULL as u64), (buffer, PAGE as u64)]);
-    all.moves(WRITEV, [TO, 2], OWN + 0x400, bytes(FULL + PAGE));
+    writes(&mut all, buffer);
     all.waits_for_a_good_one(3);
     all.closes(TO);
     all.waits_for_a_good_one(2);
     all.ends();
-    alone(
-        "poll_lists::a_long_write_reaches_a_reader_behind_many",
-        || {
-            let looks = once_the_others_sleep(&all, begins, &[FIRST, SECOND]);
-            assert_eq!(looks, 64, "looks in one hold")
-        },
-    )
+    let looks = once_the_others_sleep(&all, Last::Writer, begins, &[FIRST, SECOND]);
+    assert_eq!(looks, 64, "looks in one hold")
 }
-/// How a program lets the last writing end go.
+/// A write is longer than the pipe, so its writer sleeps for a reader. That one sleeps already, behind many. The writer looks at the rest before
+/// it sleeps, or neither would ever go on.
+#[test]
+fn a_long_write_reaches_a_reader_behind_many() {
+    let name = "poll_lists::a_long_write_reaches_a_reader_behind_many";
+    alone(name, || {
+        reaches_a_reader_behind_many(FULL / PAGE + 1, |all, buffer| {
+            all.lists(OWN + 0x400, &[(buffer, FULL as u64), (buffer, PAGE as u64)]);
+            all.moves(WRITEV, [TO, 2], OWN + 0x400, bytes(FULL + PAGE))
+        })
+    })
+}
+/// A write has a page, and then a place where nothing is. The page is in the pipe, and the reader hears of it.
+#[test]
+fn a_write_with_a_bad_end_reaches_a_reader_behind_many() {
+    const NOWHERE: u64 = 8;
+    let name = "poll_lists::a_write_with_a_bad_end_reaches_a_reader_behind_many";
+    alone(name, || {
+        reaches_a_reader_behind_many(1, |all, buffer| {
+            all.lists(
+                OWN + 0x400,
+                &[(buffer, PAGE as u64), (NOWHERE, PAGE as u64)],
+            );
+            all.moves(WRITEV, [TO, 2], OWN + 0x400, bytes(PAGE))
+        })
+    })
+}
+/// How a program lets the last one of an end go.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Goes {
     Closes,
     Ends,
 }
-/// The last writer of a pipe goes, and two watch it. The second one stands behind more lines than one hold looks at, and hears of it too.
-fn reaches_all_who_watch(goes: Goes) {
+/// The last writer or the last reader of a pipe goes, and two watch the other end. The second one stands behind more lines than three holds
+/// look at, and hears of it too.
+fn reaches_all_who_watch(last: Last, goes: Goes) {
     let mut all = Family::new();
-    let watcher = watches_for_the_end(&mut all);
+    let watcher = watches_for_the_end(&mut all, last);
     let second = all.here();
-    all.closes(TO);
-    all.waits_for_these(&[one(FROM, NOTHING, HUP)]);
+    all.closes(last.goes());
+    all.waits_for_these(&[last.is_news()]);
     all.ends();
-    let writer = all.here();
+    let leaver = all.here();
     all.comes_to(THIRD);
     if goes == Goes::Closes {
-        all.closes(TO);
+        all.closes(last.goes());
         // The others have to hear of it now, and not only as it ends.
         all.takes_a_byte()
     }
@@ -411,20 +459,20 @@ fn reaches_all_who_watch(goes: Goes) {
     all.comes_to(FIRST);
     all.forks(second, 3);
     all.comes_to(SECOND);
-    all.forks(writer, 4);
-    all.closes(TO);
+    all.forks(leaver, 4);
+    all.closes(last.goes());
     all.waits_for_a_good_one(2);
     all.waits_for_a_good_one(3);
     all.gives_a_byte();
     all.waits_for_a_good_one(4);
     all.ends();
-    let looks = once_the_others_sleep(&all, begins, &[FIRST, SECOND, THIRD]);
+    let looks = once_the_others_sleep(&all, last, begins, &[FIRST, SECOND, THIRD]);
     assert_eq!(looks, 64, "looks in one hold")
 }
 #[test]
 fn a_closed_pipe_reaches_all_who_watch() {
     alone("poll_lists::a_closed_pipe_reaches_all_who_watch", || {
-        reaches_all_who_watch(Goes::Closes)
+        reaches_all_who_watch(Last::Writer, Goes::Closes)
     })
 }
 /// The program doesn't close it. It ends, and never comes back from a call.
@@ -432,8 +480,14 @@ fn a_closed_pipe_reaches_all_who_watch() {
 fn a_program_ends_and_reaches_all_who_watch() {
     alone(
         "poll_lists::a_program_ends_and_reaches_all_who_watch",
-        || reaches_all_who_watch(Goes::Ends),
+        || reaches_all_who_watch(Last::Writer, Goes::Ends),
     )
+}
+/// Whoever watches the writers' end hears of an error, and that is said under another gate than what readers hear.
+#[test]
+fn the_last_reader_goes_and_reaches_all_who_watch() {
+    let name = "poll_lists::the_last_reader_goes_and_reaches_all_who_watch";
+    alone(name, || reaches_all_who_watch(Last::Reader, Goes::Closes))
 }
 /// Nothing comes. The call ends with the first tick that isn't too early, and says so: 0, nothing found, and for `ppoll` no time left.
 #[test]
