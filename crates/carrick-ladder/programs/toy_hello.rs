@@ -6,7 +6,7 @@
 //! `ToyRegs` ABI (contract in `SLICES.md` 1.2):
 //! - x86-64: `syscall` with `rax=call`, `rdi=a`, `rsi=b`, answer in `rax`
 //! - aarch64: `svc #0` with `x8=call`, `x0=a`, `x1=b`, answer in `x0`
-//! - `WRITE_LINE = 1`, `EXIT = 2` (from `crates/carrick-ladder/src/toy.rs`)
+//! - `WRITE_LINE = 1`, `EXIT = 2` (from `crates/carrick-toy/src/lib.rs`)
 
 use core::panic::PanicInfo;
 

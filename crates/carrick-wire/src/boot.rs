@@ -216,4 +216,17 @@ impl PersonalityName {
         bytes.split_at_mut(N).0.copy_from_slice(name);
         PersonalityName(bytes)
     }
+    /// The same as `==`, for a constant.
+    pub const fn is(self, other: PersonalityName) -> bool {
+        let (mut ours, mut theirs) = (self.0.as_slice(), other.0.as_slice());
+        while let (Some((our, more)), Some((their, others))) =
+            (ours.split_first(), theirs.split_first())
+        {
+            if *our != *their {
+                return false;
+            }
+            (ours, theirs) = (more, others)
+        }
+        true
+    }
 }
