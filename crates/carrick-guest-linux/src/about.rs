@@ -453,7 +453,8 @@ impl<S: Sys> About<S> {
     }
     /// How much CPU time the process may use until it hears of it, if there is a limit at all.
     pub(crate) fn next_limit_on_work<H: Level>(&self, at: &mut At<'_, H>) -> Option<Duration> {
-        let Rlimit { soft, hard } = self.limit(at, Resource::Cpu);
+        let held = self.limits.with(at, |held, _| held.0.of(Resource::Cpu));
+        let Rlimit { soft, hard } = held;
         soft.min(hard).as_seconds()
     }
     /// The process has worked. If that is as much as it may, here is what it hears: SIGKILL at the hard limit, and SIGXCPU at the soft one, which goes up

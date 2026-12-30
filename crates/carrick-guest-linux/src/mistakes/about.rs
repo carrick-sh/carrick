@@ -3,13 +3,13 @@ carrick_wire::mistakes! {
     /// A program allows itself so many seconds of CPU time. The limit is written down, and it may go on for ever.
     ALimitOnTimeIsForgotten => ["carrick-ladder work::a_soft_limit_and_then_the_hard_one" says "at the soft limit"];
     /// SIGXCPU comes at the soft limit, and that stays where it was. So it comes again and again.
-    ASoftLimitStays => ["carrick-ladder work::a_soft_limit_and_then_the_hard_one" says "how it ended"];
+    ASoftLimitStays => ["carrick-ladder work::a_soft_limit_and_then_the_hard_one" says "it has ended before it was a second later"];
     /// At its hard limit a process hears SIGXCPU once more, and goes on.
-    AHardLimitOnlyWarns => ["carrick-ladder work::a_soft_limit_and_then_the_hard_one" says "at the hard limit"];
+    AHardLimitOnlyWarns => ["carrick-ladder work::a_soft_limit_and_then_the_hard_one" says "how it ended"];
     /// SIGKILL comes from the limit as from `kill`, and that does nothing to process 1.
     ProcessOneHasNoHardLimit => ["carrick-ladder work::a_soft_limit_and_then_the_hard_one" says "how it ended"];
     /// A limit that is over rings again before the program gets any further. The kernel does nothing else until the limit is ahead again.
-    ALimitRingsWithoutABreak => ["carrick-ladder work::a_limit_that_is_over_catches_up" says "its limit after the first signal"];
+    ALimitRingsWithoutABreak => ["carrick-ladder work::a_limit_that_is_over_catches_up" says "one CPU should be at"];
     /// A child has its parent's limit on CPU time, and nobody rings for it.
     AChildsLimitIsOnlyWritten => ["carrick-ladder work::a_child_has_its_limit_from_the_start" says "at the child's limit"];
     /// A program sets how many descriptors it may have, and hears that back, but `dup` and `poll` go by the first limit.

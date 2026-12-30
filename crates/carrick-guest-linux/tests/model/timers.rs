@@ -3,17 +3,17 @@
 //! The process has one thread. What another thread of it would do, the second CPU does by the process's own entry. That CPU has a clock of its own.
 //! A second is one tick here.
 use super::{
-    family::{Its, leaves, runs},
-    linux_family::{Member, Runs},
-    machine::{beside, has_worked, it_is, join_all, kernel},
+    family::{Its, leaves, leaves_now, put_off, runs, usual},
+    linux_family::{Got, Member, Runs},
+    machine::{beside, has_worked, it_is, join_all, kernel, run_the_last},
     platform::{Loom, World, drain, has_the_second_clock, top, whole},
     signal::{AtWork, ForThread, ItsWork, Next, Nth},
 };
 use carrick_kernel::Cx;
-use carrick_linux_abi::{Interval, Limit, Resource, Rlimit, SigAction, Signal};
+use carrick_linux_abi::{Interval, Limit, Resource, Rlimit, SigAction, Signal, Whom};
 use carrick_mem::Ref;
 use carrick_sync::{Counts, Platform, Ticks};
-use core::time::Duration;
+use core::{any::Any, cell::Cell, time::Duration};
 use std::sync::{Arc, Mutex};
 
 carrick_kernel::scenarios! {
@@ -269,21 +269,37 @@ fn work_beside_a_later_time<const SHIPS: bool>(_: Clocks<SHIPS>) {
         leaves(cx, its)
     })
 }
-/// The first CPU looks, and enough is used. The process ends on the second one. Nothing is left at its gates, and nothing of it is left once both have
-/// come to rest.
+/// A child has such a timer, and has only its family still to leave. It does that on the first CPU. The second one looks meanwhile, and enough is
+/// used. Nothing is left at its gates, and nothing of it is left once both have come to rest.
 fn work_beside_the_end<const SHIPS: bool>(_: Clocks<SHIPS>) {
+    std::thread_local! {
+        /// The child's timers and its process.
+        static HAS: Cell<Option<Box<dyn Any>>> = const { Cell::new(None) };
+    }
+    type Has<const SHIPS: bool> = (Ref<AtWork<Loom<SHIPS>>>, OfTheCore<SHIPS>);
     runs::<SHIPS>(|cx, its| {
-        // Until the end, because loom doesn't see the count of a `Ref`. So it would think that two CPUs drop this at once.
-        let (at_work, _) = sets_by_work(its.member(), cx.process(), 5);
-        let process = cx.process().clone();
-        beside::<SHIPS>(move || {
-            has_worked(&process, Ticks(5));
-            drain();
-            drop(process)
+        its.forks(cx, |cx, its| {
+            let (at_work, _) = sets_by_work(its.member(), cx.process(), 5);
+            let has: Has<SHIPS> = (at_work, cx.process().clone());
+            HAS.set(Some(Box::new(has)));
+            leaves(cx, its)
         });
-        leaves(cx, its);
+        let ends = put_off(run_the_last::<SHIPS>).pop().expect("it has ended");
+        let has = HAS.take().and_then(|has| has.downcast::<Has<SHIPS>>().ok());
+        // Until the end, because loom doesn't see the count of a `Ref`. So it would think that two CPUs drop this at once.
+        let (at_work, process) = *has.expect("the child has left them here");
+        let other = process.clone();
+        beside::<SHIPS>(move || {
+            has_worked(&other, Ticks(5));
+            drain();
+            drop(other)
+        });
+        let rest = leaves_now(ends);
         join_all::<SHIPS>();
-        drop(at_work)
+        drop((at_work, process, rest));
+        let got = its.waits(cx, Whom::Everybody, usual());
+        assert!(matches!(got, Got::Child(..)), "its child has ended");
+        leaves(cx, its)
     })
 }
 /// It may work for so many seconds. That is what `prlimit64` does, for any process.
@@ -307,8 +323,7 @@ fn limit_beside_the_end<const SHIPS: bool>(_: Clocks<SHIPS>) {
             drop((other, process));
             drain()
         });
-        leaves(cx, its);
-        join_all::<SHIPS>()
+        leaves(cx, its)
     })
 }
 /// One sets it to 5 seconds and another one to 50. The process hears of the one that holds in the end, and of no other.
