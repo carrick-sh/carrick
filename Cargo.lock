@@ -218,8 +218,6 @@ dependencies = [
  "carrick-cpu-x86",
  "carrick-guest-linux",
  "carrick-kernel",
- "carrick-linux-abi",
- "carrick-wire",
 ]
 
 [[package]]
@@ -261,6 +259,7 @@ dependencies = [
  "carrick-soft-arm64",
  "carrick-soft-x86",
  "carrick-sync",
+ "carrick-toy",
  "carrick-wire",
  "libc",
  "loom",
@@ -384,6 +383,20 @@ dependencies = [
  "carrick-model",
  "carrick-wire",
  "loom",
+]
+
+[[package]]
+name = "carrick-toy"
+version = "0.0.0"
+dependencies = [
+ "carrick-arch",
+ "carrick-cpu-arm64",
+ "carrick-cpu-x86",
+ "carrick-files",
+ "carrick-kernel",
+ "carrick-mem",
+ "carrick-sync",
+ "carrick-wire",
 ]
 
 [[package]]

@@ -257,10 +257,10 @@ impl<S: Sys> Plain<S> {
     }
 }
 
+impl<S: Sys> Named for Plain<S> {
+    const NAME: PersonalityName = PLAIN;
+}
 impl<S: Sys> Personality<S> for Plain<S> {
-    fn name(&self) -> PersonalityName {
-        PLAIN
-    }
     fn admit(&'static self, at: &mut At<'_, Top>, _: &Launch<S>) -> Result<Roles<S>, StartError> {
         let (nth, roles) = self.process(at, first_program::<S, Program<S>>());
         assert_eq!(nth, Nth::FIRST, "there is one launch in each order");

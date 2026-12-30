@@ -21,8 +21,6 @@ test = false
 [dependencies]
 carrick-guest-linux.workspace = true
 carrick-kernel.workspace = true
-carrick-linux-abi.workspace = true
-carrick-wire.workspace = true
 
 [target.'cfg(all(target_os = "none", target_arch = "aarch64"))'.dependencies]
 carrick-cpu-arm64.workspace = true
