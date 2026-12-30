@@ -392,6 +392,20 @@ carrick_wire::mistakes! {
     TheyStayBusy => ["carrick-ladder ready::tests::nobody_stays_busy" says "they stay busy"];
     /// Half an hour goes by before somebody hears that the tree isn't clean.
     ASlowPointIsTriedAnyway => ["carrick-ladder ready::tests::what_takes_minutes_waits_for_the_rest" says "nobody needs it"];
+    /// `ready` ignores a failing GitHub check run and calls the commit green.
+    RedCheckIsIgnored => ["carrick-ladder ready::tests::github_checks_reports_red_checks" says "red check"];
+    /// `ready` treats a still-running GitHub check as green.
+    RunningCheckIsGreen => ["carrick-ladder ready::tests::github_checks_still_running_is_not_ready" says "still running"];
+    /// `ready` counts a skipped GitHub job as a green one.
+    SkippedCheckIsGreen => ["carrick-ladder ready::tests::github_checks_skipped_is_no_green" says "must never count as green"];
+    /// `ready` treats a missing `gh`, failed `gh`, or commit with no check runs as green.
+    NoAnswerFromGitHubIsGreen => ["carrick-ladder ready::tests::github_checks_no_pr_or_no_answer_is_not_ready" says "no answer"];
+    /// `ready` counts non-quick-set jobs (such as `miri` or `ships`) toward the quick-set green count.
+    FullSetCountsForReady => ["carrick-ladder ready::tests::github_checks_only_lints_and_quick_set_count" says "only lints and quick set"];
+    /// `ready` reports green even when GitHub's lint jobs have not both passed.
+    MissingLintIsGreen => ["carrick-ladder ready::tests::github_checks_requires_lints" says "lints required"];
+    /// `ready` reports green even when GitHub's `limits` job has not passed (so other checks may still be pending or failed).
+    MissingLimitsIsGreen => ["carrick-ladder ready::tests::github_checks_requires_limits" says "limits required"];
     /// All mistakes of a test are left out, and with them the test, which runs nowhere else.
     NobodyRunsItAnyMore => ["carrick-ladder reach::tests::a_test_that_only_a_planted_build_runs_isnt_left_alone"
         says "left: []"];
