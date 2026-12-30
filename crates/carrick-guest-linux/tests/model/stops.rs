@@ -5,8 +5,8 @@
 //! library's code. Only the few lines that go from there to a register or to a file are the model's.
 use super::{
     family::{
-        Its, LEAVES_AFTER, LEAVES_ONCE_TOLD, Leaves, Program, holds_back, leaves, leaves_now,
-        leaves_with, put_off, runs_where, runs_with_threads, waits_by,
+        HAS_STOOD, Its, LEAVES_AFTER, LEAVES_ONCE_TOLD, Leaves, Program, holds_back, leaves,
+        leaves_now, leaves_with, put_off, runs_where, runs_with_threads, waits_by,
     },
     linux_family::{Begins, Got, Look, Wants},
     machine::{beside, join_all, on_pause, reach, run_the_last, runs_beside, wait_for},
@@ -41,6 +41,7 @@ carrick_kernel::scenarios! {
     an_heir_gets_old_news_behind_a_kill = an_heir_gets_old_news::<SHIPS>, Some(0);
     two_threads_wait_for_one_stop = two_wait_for_one_stop::<SHIPS>, Some(0);
     a_wait_beside_one_that_lost_its_sleep = beside_a_lost_sleep::<SHIPS>, Some(1);
+    a_thread_hears_that_it_stood = hears_that_it_stood::<SHIPS>, Some(1);
     a_stop_beside_a_wait_for_a_turn = beside_a_turn::<SHIPS>, Some(0);
     a_stop_beside_a_fork_that_begins_again = beside_a_fork::<SHIPS>, Some(0);
     a_stop_beside_an_execve = beside_an_execve::<SHIPS>, Some(0);
@@ -209,6 +210,24 @@ fn one_leaves<const LATE: bool, const SHIPS: bool>() {
                 stops_itself(cx, its)
             }
             _ => works(cx),
+        };
+        stops_once(cx, its, child, |_, _| ())
+    })
+}
+/// The parent hears of the stop in the hold in which the only thread is counted, and may make the process go on before that thread sleeps. It has stood
+/// in any case, and hears so: a call that is made again behind a stop needs that.
+fn hears_that_it_stood<const SHIPS: bool>() {
+    runs_with_threads::<SHIPS>(|cx, its| {
+        HAS_STOOD.set(false);
+        let child: Program<_> = |cx, its| {
+            if its.calls_before() == 0 {
+                return stops_itself(cx, its);
+            }
+            assert!(
+                !GOES_ON.get() || HAS_STOOD.get(),
+                "its parent has seen it stand, and the thread doesn't know"
+            );
+            works(cx)
         };
         stops_once(cx, its, child, |_, _| ())
     })

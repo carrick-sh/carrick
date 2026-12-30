@@ -13,7 +13,7 @@ use crate::{
     eventfd,
     linux::{Early, LinuxThread},
     long_list::{LongList, held_for},
-    signal::{self, Cut},
+    signal::{self, BehindAStop, Cut, OrStood},
 };
 use carrick_kernel::{Cx, Moment};
 use carrick_linux_abi::{
@@ -38,8 +38,8 @@ pub(crate) fn poll<S: Sys>(
     me: &LinuxThread<S>,
     args: PollArgs,
 ) -> Result<ReadyCount, Early> {
-    let how_long = HowLong::from_now(cx, args.time.read());
-    polls(cx, me, args.list.read(), how_long, None)
+    let mut how_long = Waits::from_now(cx, args.time.read(), InAStop::GoesOn);
+    polls(cx, me, args.list.read(), &mut how_long, None)
 }
 arguments! {
     pub(crate) struct PpollArgs {
@@ -56,48 +56,57 @@ arguments! {
 ///
 /// If the time wasn't zero, Linux writes the rest back once it has looked at the list — even if that failed with EINVAL or
 /// EFAULT, and ignoring EFAULT on the write-back itself. A time of zero is never written back.
+///
+/// If its process has to stand, the call is made again once that goes on, also without a time. In between the thread holds back what it did before the
+/// call, as for [`rt_sigsuspend`](signal::rt_sigsuspend). The time stands still too: the call writes down what is left, and is made again with that. If it
+/// can't write that, it answers EINTR then *(record: `stop_short-ppoll`)*.
 pub(crate) fn ppoll<S: Sys>(
     cx: &mut Cx<'_, S>,
     me: &LinuxThread<S>,
     args: PpollArgs,
 ) -> Result<ReadyCount, Early> {
-    let (how_long, rest) = time_of(cx, args.time.read(), TimeSpec::duration)?;
+    let (mut how_long, rest) = time_of(cx, args.time.read(), TimeSpec::duration)?;
     let mut meanwhile = None;
     if let Some(mask) = args.mask.read() {
         args.mask_len.read()?;
         meanwhile = Some(mask.get(cx)?)
     }
-    let found = polls(cx, me, args.list.read(), how_long, meanwhile);
-    tells_the_rest(cx, how_long, rest, found)
+    let found = polls(cx, me, args.list.read(), &mut how_long, meanwhile);
+    tells_the_rest(cx, &how_long, rest, found)
 }
 /// What is left of a time goes back to its place, once the call is over. `None` if nobody writes it.
 type Rest<T> = Option<(Duration, PlaceToPut<T>)>;
-/// How long `ppoll` or `select` may wait. EFAULT, and then EINVAL for a time that there isn't.
+/// How long `ppoll` or `select` may wait. EFAULT, and then EINVAL for a time that there isn't. All that ask here stand still in a stop *(record:
+/// `stopmatrix-clocks`)*.
 fn time_of<S: Sys, T: Gives>(
     cx: &mut Cx<'_, S>,
     time: Option<Place<T>>,
     to_wait: impl FnOnce(T) -> Option<Duration>,
-) -> Result<(HowLong, Rest<T>), Early> {
+) -> Result<(Waits, Rest<T>), Early> {
+    let waits = |cx: &Cx<'_, S>, patience| Waits::from_now(cx, patience, InAStop::StandsStill);
     let Some(time) = time else {
-        return Ok((HowLong::Forever, None));
+        return Ok((waits(cx, Patience::Forever), None));
     };
     let (time, back) = time.get_to_change(cx)?;
     let whole = to_wait(time).ok_or(Errno::EINVAL)?;
-    let how_long = HowLong::from_now(cx, whole.into());
-    let writes = how_long != HowLong::NotAtAll || wrong!(ALookWritesItsTime);
+    let how_long = waits(cx, whole.into());
+    let writes = how_long.how_long != HowLong::NotAtAll || wrong!(ALookWritesItsTime);
     Ok((how_long, writes.then_some((whole, back))))
 }
-/// Says how much time is left, if the call has an answer or an error. Nobody hears of a place that can't be written.
+/// Says how much time is left, if the call has an answer or an error. Nobody hears of a place that can't be written. A call that is made again behind a
+/// stop goes by what stands there, so without that it answers EINTR *(record: `stop_short-ppoll`)*.
 fn tells_the_rest<S: Sys, T: Gives + From<Duration>>(
     cx: &mut Cx<'_, S>,
-    how_long: HowLong,
+    how_long: &Waits,
     rest: Rest<T>,
     found: Result<ReadyCount, Early>,
 ) -> Result<ReadyCount, Early> {
+    let is_made_again = matches!(found, Err(Early::Again)) && how_long.was_left.is_some();
     let writes = match &found {
         Ok(_) => true,
         Err(Early::Refused(_) | Early::NoMemory(_)) => !wrong!(AnErrorKeepsTheTime),
-        Err(Early::Dying | Early::Unwritten | Early::Again | Early::Moved) => false,
+        Err(Early::Again) => is_made_again,
+        Err(Early::Dying | Early::Unwritten | Early::Moved) => false,
     };
     if writes && let Some((whole, back)) = rest {
         let is_left = if wrong!(APollSaysItsWholeTime) {
@@ -106,6 +115,9 @@ fn tells_the_rest<S: Sys, T: Gives + From<Duration>>(
             how_long.is_left(cx)
         };
         match back.put(cx, is_left.into()) {
+            Err(NotCopied::Fault) if is_made_again && !wrong!(ACallBegunAgainHasItsWholeTime) => {
+                return Err(Errno::EINTR.into());
+            }
             Ok(()) | Err(NotCopied::Fault) => {}
             Err(why) => return Err(why.into()),
         }
@@ -117,7 +129,7 @@ fn polls<S: Sys>(
     cx: &mut Cx<'_, S>,
     me: &LinuxThread<S>,
     asked: PollList,
-    how_long: HowLong,
+    how_long: &mut Waits,
     meanwhile: Option<SignalSet>,
 ) -> Result<ReadyCount, Early> {
     let range = asked.within(me.about().open_files(&mut cx.at))?;
@@ -142,17 +154,41 @@ enum HowLong {
     Until(Moment),
     Forever,
 }
-impl HowLong {
-    fn from_now<S: Sys>(cx: &Cx<'_, S>, patience: Patience) -> HowLong {
-        match patience {
+/// How a call waits.
+struct Waits {
+    how_long: HowLong,
+    in_a_stop: InAStop,
+    /// A signal has cut the sleep, and so much was left then. If the process stood after that, it doesn't count.
+    was_left: Option<Duration>,
+}
+/// What becomes of a call whose process stands, with a time or without one. Each call says which it is: real Linux has both *(record:
+/// `stopmatrix-clocks`)*.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InAStop {
+    /// The call waits on. If its time is over by then, it ends as soon as the process goes on.
+    GoesOn,
+    /// The call is made again, with what was left as its process began to stand. In between the thread holds back what it did before the call.
+    StandsStill,
+}
+impl Waits {
+    fn from_now<S: Sys>(cx: &Cx<'_, S>, patience: Patience, in_a_stop: InAStop) -> Waits {
+        let how_long = match patience {
             Patience::None => HowLong::NotAtAll,
             Patience::For(time) => HowLong::Until(cx.moment_after(time)),
             Patience::Forever => HowLong::Forever,
+        };
+        Waits {
+            how_long,
+            in_a_stop,
+            was_left: None,
         }
     }
-    /// What is left of it now.
-    fn is_left<S: Sys>(self, cx: &Cx<'_, S>) -> Duration {
-        match self {
+    /// What is left of its time: as a signal cut it, or now.
+    fn is_left<S: Sys>(&self, cx: &Cx<'_, S>) -> Duration {
+        if let Some(left) = self.was_left {
+            return left;
+        }
+        match self.how_long {
             HowLong::Until(then) => cx.left_until(then).unwrap_or_default(),
             HowLong::NotAtAll | HowLong::Forever => Duration::ZERO,
         }
@@ -206,17 +242,17 @@ fn answers<S: Sys>(
     cx: &mut Cx<'_, S>,
     me: &LinuxThread<S>,
     asked: &mut impl Asks<S>,
-    how_long: HowLong,
+    how_long: &mut Waits,
     meanwhile: Option<SignalSet>,
 ) -> Result<ReadyCount, Early> {
     let (ready, lines) = look(cx, me, asked)?;
     // A signal that only the set lets through ends the call, also if it has no time to wait.
     let has_a_set = meanwhile.is_some() && !wrong!(ALookForgetsItsSet);
-    let looks_only = how_long == HowLong::NotAtAll && !has_a_set;
+    let looks_only = how_long.how_long == HowLong::NotAtAll && !has_a_set;
     if ready != ReadyCount(0) || looks_only || wrong!(PollNeverWaits) {
         return Ok(ready);
     }
-    let ends = match how_long {
+    let ends = match how_long.how_long {
         HowLong::NotAtAll => Some(cx.moment_after(Duration::ZERO)),
         HowLong::Until(then) => Some(then),
         HowLong::Forever => None,
@@ -230,12 +266,12 @@ fn answers<S: Sys>(
     let mut meanwhile = meanwhile.filter(|_| !wrong!(APollForgetsItsMask));
     let has_a_set = meanwhile.is_some();
     let end = loop {
-        let slept = match how_long {
+        let slept = match how_long.how_long {
             HowLong::NotAtAll if !wrong!(AMereLookSleeps) => {
-                rests(cx, me, &NoGate, until, &mut meanwhile)
+                rests(cx, me, &NoGate, (until, how_long), &mut meanwhile)
             }
             HowLong::NotAtAll | HowLong::Until(_) | HowLong::Forever => {
-                sleeps(cx, me, asked, lines, until, &mut meanwhile)
+                sleeps(cx, me, asked, lines, (until, how_long), &mut meanwhile)
             }
         };
         let slept = match slept {
@@ -299,7 +335,7 @@ fn sleeps<S: Sys>(
     me: &LinuxThread<S>,
     asked: &mut impl Asks<S>,
     lines: usize,
-    until: Until,
+    until: (Until, &mut Waits),
     meanwhile: &mut Option<SignalSet>,
 ) -> Result<Slept, Early> {
     // All that has a gate for this.
@@ -352,7 +388,7 @@ fn sleeps_at<S: Sys>(
     cx: &mut Cx<'_, S>,
     me: &LinuxThread<S>,
     files: &Kepts<S>,
-    until: Until,
+    until: (Until, &mut Waits),
     meanwhile: &mut Option<SignalSet>,
 ) -> Result<Slept, Early> {
     if wrong!(APollMindsItsFlag)
@@ -394,11 +430,14 @@ impl<S: Sys> WatchSet<S> for NoGate {
     }
 }
 /// Sleeps until one of these comes. It takes `meanwhile` out once the thread holds that back.
+///
+/// If the process stands meanwhile, a call that [stands still](InAStop::StandsStill) has to be made again, also if it has no time. Once a signal has cut such a call,
+/// `how_long` has what was left of it before that.
 fn rests<S: Sys>(
     cx: &mut Cx<'_, S>,
     me: &LinuxThread<S>,
     watches: &dyn WatchSet<S>,
-    until: Until,
+    (until, how_long): (Until, &mut Waits),
     meanwhile: &mut Option<SignalSet>,
 ) -> Result<Slept, Early> {
     if let Some(these) = meanwhile.take() {
@@ -412,7 +451,20 @@ fn rests<S: Sys>(
     };
     #[cfg(carrick_planted)]
     let began = cx.kernel().deadline(cx.moment_after(Duration::ZERO));
-    signal::waits(cx, me, cut, |cx| {
+    let (behind, stands_still) = match (how_long.in_a_stop, how_long.how_long) {
+        (InAStop::StandsStill, HowLong::Until(then)) if !wrong!(ATimeGoesOnInAStop) => {
+            (BehindAStop::IsMadeAgain, Some(then))
+        }
+        (InAStop::StandsStill, HowLong::NotAtAll | HowLong::Forever)
+            if !wrong!(OnlyATimeStandsStill) =>
+        {
+            (BehindAStop::IsMadeAgain, None)
+        }
+        (InAStop::StandsStill | InAStop::GoesOn, _) => (BehindAStop::GoesOn, None),
+    };
+    // The thread stands only after this.
+    let mut left = None;
+    let slept = signal::waits_unless_it_stands(cx, me, (cut, behind), |cx| {
         #[cfg(carrick_planted)]
         let until = match (cx.kernel().deadline(cx.moment_after(Duration::ZERO)), began) {
             (Some(now), Some(began)) if wrong!(AStopGivesAPollItsTimeAgain) => {
@@ -427,9 +479,20 @@ fn rests<S: Sys>(
         match wait_any_of(&mut cx.at, &cx.me, watches, until) {
             Ok(_) => Ok(Slept::UntilSomethingCame),
             Err(Ended::TimedOut) => Ok(Slept::UntilTheTimeWasOver),
-            Err(why) => Err(why.into()),
+            Err(why) => {
+                left = stands_still.map(|then| cx.left_until(then).unwrap_or_default());
+                Err(why.into())
+            }
         }
-    })
+    });
+    let why = match slept {
+        Ok(slept) => return Ok(slept),
+        Err(OrStood::Early(why)) => why,
+        Err(OrStood::Stood) => Early::Again,
+    };
+    how_long.was_left =
+        left.filter(|_| matches!(why, Early::Again) || !wrong!(AHandlersStopCounts));
+    Err(why)
 }
 /// So many files, and then others may have the CPU.
 const A_FEW: usize = 64;
@@ -492,10 +555,13 @@ pub(crate) fn select<S: Sys>(
     me: &LinuxThread<S>,
     args: SelectArgs,
 ) -> Result<ReadyCount, Early> {
-    let (how_long, rest) = time_of(cx, args.time.read(), TimeVal::to_wait)?;
+    let (mut how_long, rest) = time_of(cx, args.time.read(), TimeVal::to_wait)?;
+    if wrong!(ASelectsTimeGoesOnInAStop) {
+        how_long.in_a_stop = InAStop::GoesOn
+    }
     let sets = [args.read.read(), args.write.read(), args.special.read()];
-    let found = selects(cx, me, (args.below.read(), sets), how_long, None);
-    tells_the_rest(cx, how_long, rest, found)
+    let found = selects(cx, me, (args.below.read(), sets), &mut how_long, None);
+    tells_the_rest(cx, &how_long, rest, found)
 }
 /// pselect6(2).
 ///
@@ -513,7 +579,7 @@ pub(crate) fn pselect6<S: Sys>(
     {
         mask = Some(place.get(cx)?)
     }
-    let (how_long, rest) = time_of(cx, args.time.read(), TimeSpec::duration)?;
+    let (mut how_long, rest) = time_of(cx, args.time.read(), TimeSpec::duration)?;
     #[cfg(carrick_planted)]
     if let Some(place) = place {
         mask = Some(place.get(cx)?)
@@ -523,15 +589,15 @@ pub(crate) fn pselect6<S: Sys>(
         None => None,
     };
     let sets = [args.read.read(), args.write.read(), args.special.read()];
-    let found = selects(cx, me, (args.below.read(), sets), how_long, meanwhile);
-    tells_the_rest(cx, how_long, rest, found)
+    let found = selects(cx, me, (args.below.read(), sets), &mut how_long, meanwhile);
+    tells_the_rest(cx, &how_long, rest, found)
 }
 /// What select(2) says, once there is an answer. An error leaves the sets as they were.
 fn selects<S: Sys>(
     cx: &mut Cx<'_, S>,
     me: &LinuxThread<S>,
     (below, sets): (Result<SelectBelow, Errno>, [Option<Place<FdBits>>; 3]),
-    how_long: HowLong,
+    how_long: &mut Waits,
     meanwhile: Option<SignalSet>,
 ) -> Result<ReadyCount, Early> {
     let highest = me.process.files.open.highest(&mut cx.at);

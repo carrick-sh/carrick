@@ -385,3 +385,117 @@ fn a_handler_ends_a_select() {
         stop(machine.one.host)
     })
 }
+/// As `poll_lists::a_stop_holds_up_the_time_of_a_ppoll`: a process stops one second after its call for five began, and stands for two or for seven. Then
+/// four are left, for `pselect6` and for `select` *(record: `stopmatrix-clocks`)*. If a handler comes meanwhile, the call says so and ends.
+#[test]
+fn a_stop_holds_up_the_time_of_a_select() {
+    alone("selects::a_stop_holds_up_the_time_of_a_select", || {
+        let mut machine = InTime::new(1);
+        for (call, stands, handler_comes) in [
+            (SELECT, 2, false),
+            (SELECT, 7, false),
+            (SELECT, 7, true),
+            (PSELECT6, 2, false),
+            (PSELECT6, 7, false),
+            (PSELECT6, 7, true),
+        ] {
+            let name =
+                format!("{call} stands for {stands} seconds, with a handler: {handler_comes}");
+            let sets: Three = [&[OUT_OF], &[], &[]];
+            let (answer, left, found): (_, _, Option<Three>) = match handler_comes {
+                true => (Errno::EINTR.into(), [4, 0], None),
+                false => (bytes(0), [0, 0], Some([&[], &[], &[]])),
+            };
+            let asks = Asks {
+                call,
+                below: 9,
+                time: Some([[5, 0], left]),
+            };
+            machine.next_second();
+            let mut all = Family::new();
+            let handler = all.handler_marks(HANDLED, 1);
+            let sleeper = all.here();
+            is_about_to_sleep(&mut all);
+            all.selects(asks, sets, answer, found);
+            all.ends();
+            let begins = all.here();
+            has_two_pipes(&mut all);
+            all.catches(USR1, handler, SA_RESTART, 0);
+            forks_a_sleeper(&mut all, sleeper);
+            all.comes_to(FIRST);
+            all.does([KILL, 2, Signal::SIGSTOP.get().into()]);
+            all.waits_for_a_stop(2, stopped_by(Signal::SIGSTOP));
+            all.comes_to(SECOND);
+            if handler_comes {
+                all.does([KILL, 2, number(USR1)])
+            }
+            all.does([KILL, 2, Signal::SIGCONT.get().into()]);
+            all.waits_for_a_good_one(2);
+            all.ends();
+            let places = [(FIRST, Ticks(HZ)), (SECOND, Ticks(stands * HZ))];
+            let (_, gaps) = (machine.one).goes_through_in_time(&all, begins, &places);
+            let job = machine.one.ran;
+            machine.now += (1 + stands) * HZ;
+            assert_eq!(gaps, Gaps::NONE, "{name}");
+            if !handler_comes {
+                machine.passes(4 * HZ - 1);
+                somebody_comes(&mut machine.one);
+                assert!(!machine.has_ended_well(job), "{name}: a tick too early");
+                machine.passes(1);
+                somebody_comes(&mut machine.one)
+            }
+            assert!(machine.has_ended_well(job), "{name}: how the parent ended")
+        }
+        stop(machine.one.host)
+    })
+}
+
+/// As the case above, but the call may only read its time. It would be made again with what is left, and can't write that. So it says EINTR once its
+/// process goes on *(records: `stop_short-ppoll`, `stop_short-select`)*.
+#[test]
+fn a_time_that_nobody_may_write_ends_a_call_behind_a_stop() {
+    const ONE_PAGE: [u32; 2] = [0x3000_0000, PAGE as u32];
+    const TIME_THERE: u64 = ONE_PAGE[0] as u64;
+    const READ_ONLY: u32 = 1;
+    let time = half(TIME_THERE);
+    let calls = [
+        ("ppoll", [PPOLL, with_a_third(0, time), 0]),
+        ("select", [with_a_fifth(SELECT, time), 0, 0]),
+        ("pselect6", [with_a_fifth(PSELECT6, time), 0, 0]),
+    ];
+    let name = "selects::a_time_that_nobody_may_write_ends_a_call_behind_a_stop";
+    alone(name, || {
+        let mut machine = InTime::new(1);
+        for (name, call) in calls {
+            machine.next_second();
+            let mut all = Family::new();
+            let sleeper = all.here();
+            all.maps(ONE_PAGE, 3, 0, true);
+            all.0.push(Step::Store(TIME_THERE, 5));
+            all.allows(ONE_PAGE, READ_ONLY, true);
+            is_about_to_sleep(&mut all);
+            all.asks(call, Errno::EINTR.into());
+            all.finds_at(TIME_THERE, 5);
+            all.ends();
+            let begins = all.here();
+            has_two_pipes(&mut all);
+            forks_a_sleeper(&mut all, sleeper);
+            all.comes_to(FIRST);
+            all.does([KILL, 2, Signal::SIGSTOP.get().into()]);
+            all.waits_for_a_stop(2, stopped_by(Signal::SIGSTOP));
+            all.comes_to(SECOND);
+            all.does([KILL, 2, Signal::SIGCONT.get().into()]);
+            all.waits_for_a_good_one(2);
+            all.ends();
+            let places = [(FIRST, Ticks(HZ)), (SECOND, Ticks(HZ))];
+            let (end, gaps) = (machine.one).goes_through_in_time(&all, begins, &places);
+            machine.now += 2 * HZ;
+            assert_eq!(
+                (end, gaps),
+                (EXITED, Gaps::NONE),
+                "{name}: how the parent ended"
+            )
+        }
+        stop(machine.one.host)
+    })
+}

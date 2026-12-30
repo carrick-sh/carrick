@@ -39,7 +39,7 @@ mod news;
 #[path = "family/stop.rs"]
 mod stop;
 use news::{GoesOn, HaltNews};
-pub(crate) use stop::Look;
+pub(crate) use stop::{HasStood, Look};
 use stop::{Heard, ToldOfAChild};
 
 /// Where a kernel keeps its families.
@@ -4047,7 +4047,15 @@ impl<S: Sys> Children<S> {
             } else {
                 went_on
             };
-            let kept = self.kept_for(group).and_then(|which| kept.get(which));
+            let which = self.kept_for(group);
+            let which = which.map(|which| {
+                if wrong!(EachGroupHearsNewsOfAll) {
+                    0
+                } else {
+                    which
+                }
+            });
+            let kept = which.and_then(|which| kept.get(which));
             let kept = kept.filter(|_| !wrong!(EachSleeperLooksForTheNews));
             return kept.map_or_else(look, |kept| *kept.get_or_init(look));
         }

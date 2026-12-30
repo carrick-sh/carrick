@@ -6,6 +6,7 @@
 //! - `stop_short` asks what the parent hears if a SIGCONT, or a signal that ends the process, comes before all threads stand. One of two
 //!   is in `vfork`, which no stop ends.
 //! - `stop_short ppoll` asks what becomes of a `ppoll` that can't write how much of its time is left.
+//! - `stop_short select` asks the same of `pselect6`, and of `select`, which only x86-64 has.
 //! - `stop_short tie` asks about a process that ends without any child, and is its group's last tie to the session: somebody else in the
 //!   group has stopped. This has to be the first process of its container, as for `orphaned_group`.
 
@@ -250,6 +251,21 @@ fn would_end(signal: u64) {
 }
 
 fn ppoll() {
+    cant_write_its_time(PPOLL, |time| call(PPOLL, [0, 0, time, 0, SET_LEN]))
+}
+fn select() {
+    const PSELECT6: u64 = number(270, 72);
+    #[cfg(target_arch = "x86_64")]
+    {
+        const SELECT: u64 = 23;
+        title(b"select");
+        cant_write_its_time(SELECT, |time| call(SELECT, [0, 0, 0, 0, time]))
+    }
+    title(b"pselect6");
+    cant_write_its_time(PSELECT6, |time| call(PSELECT6, [0, 0, 0, 0, time, 0]))
+}
+/// This call waits for the time that stands there, and nothing else ends it but a signal.
+fn cant_write_its_time(number: u64, waits: fn(u64) -> i64) {
     const READ_ONLY: u64 = 1;
     for (words, may_write) in [
         (&b"it can write what is left of its time"[..], true),
@@ -263,7 +279,7 @@ fn ppoll() {
         if !may_write {
             must(call(MPROTECT, [page, PAGE as u64, READ_ONLY]));
         }
-        let one = Caught::new(PPOLL, || (), || call(PPOLL, [0, 0, page, 0, SET_LEN]));
+        let one = Caught::new(number, || (), || waits(page));
         one.stops();
         one.hears(SIGCONT);
         if may_write {
@@ -366,6 +382,7 @@ fn main(start: Start) {
     match start.part {
         b"" => some_stand(),
         b"ppoll" => ppoll(),
+        b"select" => select(),
         b"tie" => tie(),
         _ => no_such_part(),
     }

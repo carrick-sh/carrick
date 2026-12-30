@@ -896,7 +896,7 @@ impl<S: Sys> Actions<S> {
 }
 /// A signal waits that the thread should take. It is told only of one that does something: it ends the process, or a handler
 /// runs. The only other thing that anybody tells a Linux thread is `BEGINS` in `family.rs`, and no wait ends with that.
-pub(super) const SIGNAL: Alert = Alert::new(1);
+pub(crate) const SIGNAL: Alert = Alert::new(1);
 
 /// How every wait of a Linux call goes: until what it waits for is there, or a signal comes.
 pub(crate) fn until_a_signal() -> Until {
