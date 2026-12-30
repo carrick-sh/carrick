@@ -363,11 +363,11 @@ carrick_wire::mistakes! {
     /// A handler comes without `SA_RESTORER`, and goes back to whatever its action says all the same. On x86-64 it should never run.
     EveryActionHasARestorer => ["carrick-ladder cases_that_run_already" says "way_back: not as on Linux"];
     /// A child has a copy of its parent's memory, and nobody says where the page is in there that a handler goes back to.
-    AChildHasNoWayBack => [
-        "carrick-ladder cases_that_run_already" says "each program has one from its start"] only_on "aarch64";
+    AChildHasNoWayBack => ["carrick-ladder cases_that_run_already"
+        says "way_back: the kernel gives up: each program has one from its start"] only_on "aarch64";
     /// The same for a program that has taken another one's place.
-    ANewProgramHasNoWayBack => [
-        "carrick-ladder cases_that_run_already" says "each program has one from its start"] only_on "aarch64";
+    ANewProgramHasNoWayBack => ["carrick-ladder cases_that_run_already"
+        says "way_back: the kernel gives up: each program has one from its start"] only_on "aarch64";
     /// A program has moved the page where its handlers go back to, and the next handler goes to the old place, where nothing is.
     AMovedWayBackIsForgotten => [
         "carrick-ladder cases_that_run_already" says "moved_way_back: not as on Linux"] only_on "aarch64";

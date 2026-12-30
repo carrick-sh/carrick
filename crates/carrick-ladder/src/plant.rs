@@ -9,7 +9,7 @@ use crate::{
     under_miri,
 };
 use carrick_bare::{CLOSE, close_to_its_limit};
-use carrick_wire::{Planted, Witness, wrong};
+use carrick_wire::{Beside, Planted, Witness, wrong};
 use serde_json::Value;
 use std::{
     cmp::Reverse,
@@ -218,6 +218,9 @@ pub fn symbol_links_vm(nm_output: &str) -> Option<bool> {
         .filter_map(|line| line.split_whitespace().next_back())
         .peekable();
     symbols.peek()?;
+    if wrong!(AMachineHasNoName) {
+        return Some(false);
+    }
     Some(symbols.any(|sym| {
         matches!(sym, "hv_vm_create" | "_hv_vm_create")
             || sym.contains("11carrick_kvm")
@@ -474,17 +477,36 @@ pub fn test_uses_vm(binaries: &[TestBinary], test: &str) -> bool {
         .any(|bin| bin.package == package && bin.tests.contains(path) && bin.uses_vm)
 }
 
-/// Runs a single witness directly against its built test binary (or binaries, if more than one matches). With a `case` it runs only that
-/// one of its cases. If it comes close to its limit, it says so at once.
+/// What a test hears from the runner, in variables.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Told<'a> {
+    /// The mistake to plant.
+    pub plant: Option<&'a str>,
+    /// Only this one of its cases runs.
+    pub case: Option<&'a str>,
+    /// How many jobs Cargo may start, if the test asks it for a build.
+    pub jobs: Option<usize>,
+}
+/// On how many cores this test builds, as the lists say with `only_builds`. Without that word nobody holds it to any number.
+pub fn build_jobs(all: &[Planted], test: &str) -> Option<usize> {
+    let its = |mistake: &&Planted| mistake.tests.iter().any(|by| by.test == test);
+    let builds = |mistake: &Planted| match mistake.beside {
+        Some(Beside::Builds { cores }) => Some(cores),
+        Some(Beside::Waits { .. }) | None => None,
+    };
+    all.iter().filter(its).filter_map(builds).max()
+}
+
+/// Runs a single witness directly against its built test binary (or binaries, if more than one matches). If it comes close to its limit, it says so at once.
 pub fn run_built(
     binaries: &[TestBinary],
     test: &str,
-    plant: Option<&str>,
-    case: Option<&str>,
+    told: Told<'_>,
     cargo: &str,
     extra_args: &[&str],
     limit: Duration,
 ) -> Ran {
+    let Told { plant, case, jobs } = told;
     let Some((package, path)) = test.split_once(' ') else {
         panic!("expected `package test::path`, got {test:?}");
     };
@@ -515,6 +537,9 @@ pub fn run_built(
             Some(name) => cmd.env(CASE, name),
             None => cmd.env_remove(CASE),
         };
+        if let Some(jobs) = jobs.filter(|_| !wrong!(ABuildTakesEveryCpu)) {
+            cmd.env("CARGO_BUILD_JOBS", jobs.to_string());
+        }
         match case.filter(|_| plant.is_none() && !wrong!(NobodyMeansACaseAlone)) {
             Some(_) => cmd.env(ALONE, "yes"),
             None => cmd.env_remove(ALONE),
@@ -637,7 +662,7 @@ pub struct Report {
     /// Mistakes that kept everybody else waiting for longer than [`WAITS`], and how long. That's no error, but
     /// it mustn't go unnoticed.
     pub slow_alone: Vec<(&'static str, Duration)>,
-    /// Those with [`Planted::only_waits`] that ended sooner than that.
+    /// Those with [`Beside::Waits`] that ended sooner than that.
     pub hardly_waited: Vec<(&'static str, Duration)>,
     /// Per-mistake timing for every mistake that ran on this CPU.
     pub took: Vec<Took>,
@@ -839,7 +864,15 @@ pub fn check(
 struct Try {
     mistake: usize,
     witness: usize,
+    needs: Needs,
+}
+/// What one run takes from those beside it.
+#[derive(Clone, Copy, Default)]
+struct Needs {
     cores: usize,
+    /// Most builds share a folder, and Cargo lets only one of them in. Whoever waits for that does so inside its own limit. So there is
+    /// never more than one at a time.
+    builds: bool,
 }
 /// The tests of a phase, in the order of the list, each with the mistakes that it must notice there.
 type Lane = Vec<(&'static str, Vec<Try>)>;
@@ -866,8 +899,11 @@ impl Board<'_> {
     /// Runs each test of a lane with nothing planted, unless one has failed before. Returns who may go on, and how many ran.
     fn all_healthy(&self, lane: Lane, cores: usize) -> (Vec<Try>, usize) {
         let needs = |(_, users): &(&str, Vec<Try>)| {
-            let cores = users.iter().map(|one| one.cores).max();
-            cores.unwrap_or(0)
+            let cores = users.iter().map(|one| one.needs.cores).max();
+            Needs {
+                cores: cores.unwrap_or(0),
+                builds: users.iter().any(|one| one.needs.builds),
+            }
         };
         let ran = side_by_side(lane, cores, needs, |(test, users)| {
             let goes = !self.stopped.load(Relaxed) || wrong!(ABrokenTestStopsNobody);
@@ -876,12 +912,12 @@ impl Board<'_> {
         let ran: Vec<_> = ran.into_iter().flatten().collect();
         let runs = ran.len();
         let mut go_on: Vec<_> = ran.into_iter().flatten().collect();
-        go_on.sort_by_key(|one| (one.cores, one.mistake, one.witness));
+        go_on.sort_by_key(|one| (one.needs.cores, one.mistake, one.witness));
         (go_on, runs)
     }
     /// Plants each of these. Returns whose they are, and how long each took.
     fn all_planted(&self, all: Vec<Try>, cores: usize) -> Vec<(&'static str, Duration)> {
-        side_by_side(all, cores, |one| one.cores, |one| self.planted(one))
+        side_by_side(all, cores, |one| one.needs, |one| self.planted(one))
     }
     /// Runs `test` with nothing planted. Returns those of its `users` that may go on.
     fn healthy(&self, test: &str, users: &[Try]) -> Vec<Try> {
@@ -923,6 +959,7 @@ struct Jobs<J> {
     waiting: VecDeque<J>,
     running: usize,
     cores: usize,
+    building: bool,
     /// One has panicked, so nobody starts another.
     broken: bool,
 }
@@ -930,33 +967,40 @@ struct Jobs<J> {
 struct Place<'a, J> {
     jobs: &'a Mutex<Jobs<J>>,
     news: &'a Condvar,
-    cores: usize,
+    needs: Needs,
 }
 impl<J> Drop for Place<'_, J> {
     fn drop(&mut self) {
         let mut jobs = lock(self.jobs);
         jobs.running -= 1;
-        jobs.cores -= self.cores;
+        jobs.cores -= self.needs.cores;
+        jobs.building &= !self.needs.builds;
         jobs.broken |= thread::panicking();
         self.news.notify_all();
     }
 }
 
 /// Runs `all` side by side: always the next one for which there are cores enough. One that needs more than all of `cores` runs once
-/// nobody else needs any. Returns what each gave, in the order in which they ended.
+/// nobody else needs any, and one that needs none runs at once. Only one of those that build runs at a time. The first of them starts before
+/// everybody else, or the last ones would be left over at the end. Returns what each gave, in the order in which they ended.
 ///
 /// # Panics
 /// If one of them does. Those that run beside it come to their end first, and nobody starts another.
 fn side_by_side<J: Send, R: Send>(
     all: impl IntoIterator<Item = J>,
     cores: usize,
-    needs: impl Fn(&J) -> usize,
+    needs: impl Fn(&J) -> Needs,
     run: impl Fn(J) -> R + Sync,
 ) -> Vec<R> {
+    let mut waiting: Vec<_> = all.into_iter().collect();
+    if !wrong!(BuildsGoLast) {
+        waiting.sort_by_key(|job| !needs(job).builds)
+    }
     let jobs = Mutex::new(Jobs {
-        waiting: all.into_iter().collect(),
+        waiting: waiting.into(),
         running: 0,
         cores: 0,
+        building: false,
         broken: false,
     });
     let (news, run) = (Condvar::new(), &run);
@@ -969,14 +1013,20 @@ fn side_by_side<J: Send, R: Send>(
                     if now.broken {
                         return;
                     }
-                    let fits = |job: &J| now.cores == 0 || now.cores + needs(job) <= cores;
+                    let fits = |job: &J| {
+                        let its = needs(job);
+                        let alone = !its.builds || !now.building || wrong!(BuildsMeet);
+                        alone
+                            && (its.cores == 0 || now.cores == 0 || now.cores + its.cores <= cores)
+                    };
                     let next = now.waiting.iter().position(fits);
                     if let Some(job) = next.and_then(|n| now.waiting.remove(n)) {
-                        let cores = needs(&job);
+                        let needs = needs(&job);
                         now.running += 1;
-                        now.cores += cores;
+                        now.cores += needs.cores;
+                        now.building |= needs.builds;
                         let (jobs, news) = (&jobs, &news);
-                        break (job, Place { jobs, news, cores });
+                        break (job, Place { jobs, news, needs });
                     }
                     if now.running == 0 {
                         return;
@@ -1000,8 +1050,9 @@ fn side_by_side<J: Send, R: Send>(
 /// mistakes are planted, each in the company in which its test has passed:
 /// 1. Tests without a machine run side by side, on `schedule.workers` cores.
 /// 2. Tests with a machine run strictly one at a time.
-/// 3. Mistakes with [`Planted::only_waits`] only wait for a limit. They do so beside each other, on all cores
-///    but one.
+/// 3. Mistakes with [`Beside::Waits`] only wait for a limit. They do so beside each other, on all cores
+///    but one. Those with [`Beside::Builds`] only build, and do it there too, one at a time. If the program of such a
+///    test could start a machine, that is an error.
 ///
 /// # Panics
 /// If `run` does.
@@ -1023,6 +1074,7 @@ pub fn check_scheduled(
     }
 
     let mut states: Vec<MistakeState> = Vec::new();
+    let mut only_build = BTreeSet::new();
     let (mut without, mut alone, mut waiting) = (Lane::new(), Lane::new(), Lane::new());
     for mistake in all {
         let name = mistake.name;
@@ -1045,21 +1097,34 @@ pub fn check_scheduled(
                 continue;
             }
             ran_any = true;
-            let (lane, cores) = match ((schedule.is_vm)(test), mistake.only_waits) {
+            let (lane, cores) = match ((schedule.is_vm)(test), mistake.beside) {
                 (false, None) => (&mut without, 1),
                 (true, None) => (&mut alone, 1),
-                (true, Some(cores)) => (&mut waiting, cores),
-                (false, Some(_)) => {
+                (true, Some(Beside::Waits { cores })) => (&mut waiting, cores),
+                (false, Some(Beside::Builds { cores })) => {
+                    only_build.insert(name);
+                    (&mut waiting, cores)
+                }
+                (true, Some(Beside::Builds { cores })) if wrong!(ABuildMayHaveAMachine) => {
+                    (&mut waiting, cores)
+                }
+                (true, Some(Beside::Builds { .. })) => {
+                    let what = "should only build, and its program can start a machine";
+                    report.errors.push(format!("{name}: `{test}` {what}"));
+                    (&mut alone, 1)
+                }
+                (false, Some(Beside::Waits { .. })) => {
                     let what = "should wait beside other machines, and has none";
                     report.errors.push(format!("{name}: `{test}` {what}"));
                     (&mut without, 1)
                 }
             };
+            let builds = matches!(mistake.beside, Some(Beside::Builds { .. }));
             let mistake = states.len();
             let one = Try {
                 mistake,
                 witness,
-                cores,
+                needs: Needs { cores, builds },
             };
             add_to(lane, test, one);
         }
@@ -1130,7 +1195,7 @@ pub fn check_scheduled(
     }
     report.hardly_waited = longest
         .into_iter()
-        .filter(|(_, took)| *took < WAITS)
+        .filter(|(name, took)| *took < WAITS && !only_build.contains(name))
         .collect();
 
     let states = board.states.into_inner();
@@ -1497,12 +1562,13 @@ pub fn listed(all: &[Planted]) -> String {
         list: _,
         tests,
         only_on,
-        only_waits,
+        beside,
     } in all
     {
         let only = only_on.map_or(String::new(), |only| format!(" (only on {only})"));
-        let waits = only_waits.map_or(String::new(), |cores| {
-            format!(" (only waits, {cores} busy)")
+        let waits = beside.map_or(String::new(), |why| match why {
+            Beside::Waits { cores } => format!(" (only waits, {cores} busy)"),
+            Beside::Builds { cores } => format!(" (only builds, {cores} busy)"),
         });
         lines.extend(tests.iter().map(
             |Witness {
