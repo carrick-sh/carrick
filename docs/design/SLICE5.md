@@ -43,7 +43,7 @@ So the program is this: **`stress SEED ROUNDS THREADS`**, one static Rust file l
 | **S9** | Two threads `vfork` at once while others map and unmap. The child runs a program, fails to, or is killed. Also: another thread calls `exit_group(5)` meanwhile |
 | **S10**, with **N2** | A group with three threads is stopped, continued or killed, while two threads of its parent wait for its news |
 | **N8** | `clone` in one thread as another calls `execve` or `exit_group` |
-| **N9** | A process number is used again between a look and a `kill` |
+| **N9** | A process number is used again between a look and a `kill`. No program can make that happen soon enough: there are 4,194,303 numbers. So the kernel's own test does it, `a_kill_never_reaches_whoever_has_the_number_next`. A pidfd is row 31 |
 | **N12** | `close` beside `poll` and `epoll_wait` on the same descriptor, here with pipes |
 
 Not in it: N6 (memory after N and 2N rounds), because the runner checks that around the whole program; N10, which needs a terminal (slice 7); N11, and sockets in S6, S8 and N12 (slice 8).
@@ -97,7 +97,7 @@ Not in it: N6 (memory after N and 2N rounds), because the runner checks that aro
 | **5.8** | Timers | the clocks, and how much CPU time is used | 5.F, 5.W |
 | **5.9** | Signals and processes as descriptors | Processes: `pidfd.rs` | 5.4, 5.6 |
 | **5.10** | The files under `/proc` that the list opens | `stat`, `syscall`, `task/`, `status`, `comm` | –. `stat` comes before 5.5, and 5.5 adds its letter `T` |
-| **5.11** | Who ends when memory runs out | its plan (#4980) and two models (#5351), in work | – |
+| **5.11** | Who ends when memory runs out | built, in review (#4980) | – |
 | **5.12** | The stress, the exact counts, and Docker | no | 5.3, 5.5, 5.6, 5.7, 5.8, 5.11 |
 
 **Beside these, with their own issues:** the lock's split, a pipe's kept page and the CPUs' small stocks (#5401), and the page with the clock (#5402).
@@ -147,13 +147,13 @@ As in slice 2: an unwritten *case* of a call answers ENOSYS and counts as `Unkno
 
 ### 3.4 How each wait is cut short
 
-**This table is the contract between the pieces.** Whoever writes a wait gives it one of four kinds (`Cut`, `signal.rs`), and does nothing else about signals. The first two columns have records for every call that is named *(record: `cut_short`, `several_signals`, and the programs of each call)*. The third has its record in `stopmatrix`. `Anew` and `EvenByAStop` come with 5.5. The other two are there.
+**This table is the contract between the pieces.** Whoever writes a wait gives it one of four kinds (`Cut`, `signal.rs`), and does nothing else about signals. The first two columns have records for every call that is named *(record: `cut_short`, `several_signals`, and the programs of each call)*. The third has its record in `stopmatrix`. What is made again says so beside its `Cut` (`BehindAStop`). `EvenByAStop` comes with `rt_sigtimedwait`.
 
 | Kind | Calls | After a handler with `SA_RESTART` | After one without | After a stop and a continue without a handler |
 |---|---|---|---|---|
 | **`Restarts`** | `read` and `write` of a pipe, `wait4`, `waitid`, `futex` without a time, `read` and `write` of an eventfd, `read` of a timerfd and of a signalfd | It's made again | EINTR | It goes on |
 | **`Interrupted`** | `nanosleep`, `clock_nanosleep`, `futex` with a time, `poll`, `pause` | EINTR | EINTR | It goes on, with its old deadline |
-| **`Anew`** | `ppoll`, `select`, `pselect6`, `rt_sigsuspend` | EINTR | EINTR | It's made again, with the time that was left |
+| **`Interrupted`, with `BehindAStop::IsMadeAgain`** | `ppoll`, `select`, `pselect6`, `rt_sigsuspend` | EINTR | EINTR | It's made again, with the time that was left |
 | **`EvenByAStop`** | `epoll_wait`, `epoll_pwait`, `epoll_pwait2`, `rt_sigtimedwait` | EINTR | EINTR | EINTR |
 | no kind: it hears a kill and nothing else | a parent in `vfork`; a page fault; the wait for a sleeping lock of the kernel | the handler runs when it's over | the same | it stops when it's over, and not at all if a SIGCONT comes before that *(record for `vfork`: `stop_threads-vfork`)* |
 
@@ -188,7 +188,7 @@ The other programs of the list were left out on purpose, and #4692 says why. The
 | `whose`, `stops`, `ticks`, `polls`, `epolls` | 5.3, 5.5 to 5.8 | Mostly in the ladder as records without a slice that needs them yet: `several_signals threads`, `stop_threads`, `stops_and_conts`, `orphaned_group`, `epoll_numbers`, the timers. **Whoever builds a piece looks there first,** and adds only what is missing |
 | `faults` | 5.2 | In the ladder: `faults`, `faults-instructions`, `faults-order`, `faults-at-once` |
 | `queues` | 5.4 | In the ladder, with `RLIMIT_SIGPENDING` 0 |
-| `stress` | 5.12 | There, with S1, S2, S5, S6 and S9. The others wait for their pieces |
+| `stress` | 5.12 | There, with S1, S2, S3 without timers, `epoll` and `rt_sigtimedwait`, S5, S6, S7, S8, S9 and N8. The others wait for their pieces |
 | `to_and_fro` | 5.12 | Not there: two processes send each other a signal, each with a handler. The timed row |
 
 - **`queues` sets the limit inside a user namespace of its own.** Without one, the limit counts what the same user has waiting elsewhere.
@@ -358,6 +358,7 @@ struct OfOne<P>   { /* as it is, and: */ waits_for: SignalSet, for_thread: Waiti
 - **Each process counts for itself,** and not for its container. So there is no new lock.
 - Before a hold that may tell 64 processes, the call takes 64 rooms. It doesn't count first and begin again. If memory runs out, it's as if too many waited.
 - A child's end takes no room along: a real-time signal from there waits as a standard one does, so two of one number are one.
+- `rt_sigtimedwait` and its table are as written here. The five places ask `told.rs`, which the model runs too, and the rest of the model is still a sketch. A thread that goes to sleep where no handler can run passes on only what goes by it.
 - To make it faster, begin with the rooms that a hold hasn't used: today they go back, and the next hold takes new ones.
 
 **There is no new wait and no new waker.** A thread in `rt_sigtimedwait` sleeps on nothing, as one in `rt_sigsuspend` does, and is woken by the same alert. What is new is one set in its own state: which signals it waits for.
@@ -488,7 +489,7 @@ A call that ends without a signal has nothing to pass on: by its time, by EINTR 
 
 sigtimedwait(2) tells a program to block what it waits for, so the right column is about programs with a mistake. For the third row whoever sends asks the set too, so this piece needs nothing of 5.5.
 
-**A stop ends the call, and doesn't pause it.** It answers EINTR as it's told to stand, and stands on its way out. So a signal that comes while the process stands is *not* its answer, though it's what it wanted. It waits, and the next call gets it. The same goes for a SIGCONT that it waits for *(record: `waits_for_signals-stops`)*. So 5.5's `EvenByAStop` is decided before the thread stands. Until 5.5 is there, no process stops.
+**A stop ends the call, and doesn't pause it.** It answers EINTR as it's told to stand, and stands on its way out. So a signal that comes while the process stands is *not* its answer, though it's what it wanted. It waits, and the next call gets it. The same goes for a SIGCONT that it waits for *(record: `waits_for_signals-stops`)*. So a look of a call that would sleep takes nothing of its set once a halt has begun, and that look is the call's last. A call with a time of 0 isn't cut short, and looks as ever.
 
 **What it brings along**
 
@@ -702,22 +703,25 @@ impl<S: Sys> Cx<'_, S> {
 | Kind | After a mere stop |
 |---|---|
 | `Restarts` and `Interrupted` | The thread tries again inside the call, with the old deadline. A `futex` that was moved meanwhile is back at its first number *(record: `futex_requeue stopped`)* |
-| `Anew`, which is new: `rt_sigsuspend`, `ppoll`, `pselect6`, `select` | It's made again from the start, behind whatever its old mask lets through |
+| `BehindAStop::IsMadeAgain`: `rt_sigsuspend`, `ppoll`, and `pselect6` and `select` once they are there | It's made again from the start, behind whatever its old mask lets through |
 | `EvenByAStop` | EINTR, and that is decided before it stands. A signal that comes while it stands isn't this call's any more: it waits for the next one *(asked, for 5.4)* |
 
-- **`Anew` explains three things that looked odd.** The handler of a signal that only the call's own mask blocks runs after the stop, and the call still waits. The time that it stood doesn't count, because the call writes back what is left and begins with that. And a signal that the call's mask lets through still ends it with EINTR, because the first look after the stop goes by that mask.
-- **If `ppoll` or a `select` can't write what is left, it answers EINTR** instead *(asked: `stop_short ppoll`)*. Otherwise it would begin with its whole time again, and a program that is stopped often enough would never come to its end.
-- **A sleep writes what is left before it stands,** so the time that it stands isn't in there. If it can't write, it ends with EFAULT, and the thread stands on its way out. If a handler ends it after the stop, it doesn't write again.
+- **That explains three things that looked odd.** The handler of a signal that only the call's own mask blocks runs after the stop, and the call still waits. The time that it stood doesn't count, because the call writes back what is left and begins with that. And a signal that the call's mask lets through still ends it with EINTR, because the first look after the stop goes by that mask.
+- **If `ppoll` or a `select` can't write what is left, it answers EINTR** instead *(records: `stop_short-ppoll`, `stop_short-select`)*. Otherwise it would begin with its whole time again, and a program that is stopped often enough would never come to its end.
+- **A sleep writes what was left before it stood,** so the time that it stands isn't in there. If it can't write, it ends with EFAULT. Linux writes before the process stands, and we do once it goes on (`docs/linux.md`). If a handler ends it after the stop, it doesn't write again.
 - **A `write` that has put some bytes into a pipe** answers how many, as for any signal.
 
 **Signals while a process has to stand.** All but SIGKILL wait, also one that would end it. A second stop signal waits too, and SIGCONT takes it back.
 
-**Orphaned groups.** SIGTSTP, SIGTTIN and SIGTTOU do nothing in one, and SIGSTOP does. A group is orphaned if no member has a parent in another group of the same session. Nobody keeps that. Whoever needs to know looks at the members, 64 for each hold, and has the answer with the first one that has such a parent. Two need to know:
+**Orphaned groups.** SIGTSTP, SIGTTIN and SIGTTOU do nothing in one, and SIGSTOP does. A group is orphaned if no member has a parent in another group of the same session. A member that has ended counts no more, also before somebody has waited for it, and a new parent counts at once *(record: `orphaned_ties`)*. Nobody keeps that. Whoever needs to know looks at the members, 64 for each hold, and has the answer with the first one that has such a parent. Two need to know (`family/ties.rs`):
 
-- **The thread that takes one of the three signals.** A tie that it finds counts only in that hold. So the halt begins in the very hold in which the tie is found. In between, the last tie could go, its owner would find nobody standing, and then the process would stop.
-- **A process that ends.** It looks at its own group, **also if it has no child:** it may have been that group's last tie *(asked: `stop_short tie`)*. And it looks at the groups of its children, whose tie it was.
+- **The thread that takes one of the three signals.** A tie that it finds counts only in that hold. So the halt begins in the very hold in which the tie is found. In between, the last tie could go, its owner would find nobody standing, and then the process would stop. If somebody is just leaving, it helps that one to its end first: whoever leaves is no tie any more, and may have given some of its children to an heir who is one.
+- **A process that ends.** It looks at the group of each child whose tie it was, once the last one there has its new parent. Then it looks at its own group, **also if it has no child:** it may have been that group's last tie *(asked: `stop_short tie`)*.
+- **Whoever goes to another group or session helps too, if somebody is just leaving** (`AMoveOvertakesAnEnd`). The leaver gives its children away hold by hold, and only the last one of a group makes it look there. If that one went away before its turn, nobody would look, and a member would stand for ever *(found in the review of #5647)*.
 
-A count for each group says how many of its processes have to stand. Nearly always it's 0, and an end looks no further. It has to go along when a process that stands changes its group (`setpgid` by its parent, or `setsid`), and when it ends. If a group is orphaned now and somebody in it has to stand, all of it gets SIGHUP and then SIGCONT, with code 128 and process 0.
+**"Nobody ties it" is known only after the last member,** and that may take several holds. If somebody gets a tie meanwhile, by a move or a new parent, the look begins again. That can only happen if somebody else has got on. *Where to begin if it has to be faster:* count such moves for each group, and not for the whole family.
+
+A count for each group says how many of its processes may have to stand. Nearly always it's 0, and an end looks no further. It goes up in the hold in which a halt begins, goes along when the process changes its group, and goes down when it ends. Nobody hears here that a process goes on, so whoever looks at the group later finds that out, and then it goes down too. Whoever was killed while it stood doesn't count: it goes out *(record: `orphaned_ties`)*. If a group is orphaned now and somebody in it has to stand, all of it gets SIGHUP and then SIGCONT, with code 128 and process 0. All that comes before whoever ends has left its family. A tie that goes in another way, by `setpgid` or `setsid`, tells nobody.
 
 **What can go wrong**
 
@@ -738,10 +742,10 @@ A count for each group says how many of its processes have to stand. Nearly alwa
 | 8d | A halt begins as a thread waits for a turn (`wait_until_fatal`), or comes back to its `fork` (`comes_first`) | The thread has its alert again on its way out, and stands | `AnAlertForTheHaltIsLost` |
 | 8e | A thread leaves as a halt begins | It's off the count, or it counts until it comes back with the family's lock. Never counted, and gone | `WhoeverHasGoneStillCounts` |
 | 8f | A parent is in `vfork`, or another call that only a fatal signal ends, and its process gets a stop | The stop waits for that thread, and no other one takes it, or the process would stop before the child has let go *(asked: `stop_short`; for the other calls: inferred)*. In `vfork` the thread hears of nothing but a kill. In the other calls it hears of the stop, and doesn't pass it on | `AStopTakesTheLastThread`, `AStopIsPassedOn` |
-| 9 | A group becomes orphaned as a member stops | Either the signal does nothing, or the group gets SIGHUP and SIGCONT. Both look under the family's lock, a process counts from the hold in which its halt begins, and that is the hold in which its tie was found | `AnOrphanedGroupStops` |
-| 9a | A process without a child ends, and was its group's last tie | It looks at its own group too | `OnlyParentsAreTies` |
-| 9b | A process that stands goes to another group, or ends | The count of both groups is right. One that is too low would never be looked at | `TheCountStaysWithTheGroup`, `TheDeadStillStand` |
-| 10 | Somebody joins the group while its members are looked at in several holds | One that is there from the beginning is never missed. One that comes behind the look may be, and then SIGTSTP does nothing, as if it had come first. `docs/linux.md` says so in layer d | – |
+| 9 | A group becomes orphaned as a member stops | Either the signal does nothing, or the group gets SIGHUP and SIGCONT. Both look under the family's lock, a process counts from the hold in which its halt begins, and that is the hold in which its tie was found | `AnOldTieCounts`, `AStopOvertakesAnEnd` |
+| 9a | A process without a child ends, and was its group's last tie | It looks at its own group too | `AnEndUntiesOnlyChildren` |
+| 9b | A process that stands goes to another group, or ends | The count of both groups is right. One that is too low would never be looked at | `AMoveForgetsWhoStands`, `TheKilledStandOn` |
+| 10 | Somebody joins the group while its members are looked at in several holds | Whoever gets a tie meanwhile, by a move or a new parent, makes the look begin again, so none is missed. A child that is made meanwhile has its parent in the group, and is no tie. *Once `CLONE_PARENT` is there, it can be one, and then a fork has to count as a move too* | `ALookMissesAMove`, `OnlyWhoComesAfterTheMakerIsAsked` |
 | 11 | The process ends while it has to stand, or a stop signal is taken as it ends, or it's killed while its parent hasn't asked for its last news yet | The parent hears of the end alone, as on Linux *(record: `stop_unread`)*. The child's entry may still say that it stands or has gone on. So **whoever tells a parent of that asks first** whether the kernel's process still goes on, in the hold of the family's lock in which it tells: a wait as it takes the news, and SIGCHLD as it's sent. Neither can do it without the answer, which has a type and lives no longer than the hold. If the process is ending, a wait throws the news away and looks again. A sleeper is only woken, and then looks as a new wait does. An entry that has an end takes nothing else. If each thread leaves by its own `exit`, the process says that it ends only later than its last thread comes off the count, but then nobody is left who could stand | `OldNewsOutlivesAKill`, `ADeadProcessHasStopped`, `LateNewsHidesAnEnd`, `AnEmptyHouseStands` |
 | 11a | `execve` takes the other threads away | They leave as at an end, and the process goes on. The one that stays has the same entry in `OfOne`, whatever number it has afterwards, so its `Stood` stays too. If it has to stand, it does so before the new program's first instruction | `AnExecForgetsTheStop` |
 | 12 | No memory | Nothing here takes any. A sleep's write may need a page, and that comes before the thread counts itself | the stumble tests |
@@ -767,8 +771,8 @@ On Linux the child sends its SIGCHLD for a continue itself, once it runs, and a 
 |---|---|---|
 | a | `Halt`, `stands_still` and the model `halts` | the model |
 | b | A process stops and goes on, and its parent hears of it: `wait4`, `waitid`, SIGCHLD | `kill stopped`, `wait4 signals`, `stops_and_conts`, `stop_news`, `stop_heir`, `nanosleep stopped`. With the letter T of layer e also `stop_threads`, `stop_threads waits`, `stop_threads vfork` and `stop_short` |
-| c | What becomes of each call | `stop_short ppoll`, and `stopmatrix` for the calls that are there |
-| d | Orphaned groups | `orphaned_group`, `stop_short tie`, `sigstopjobcontrol` |
+| c | What becomes of each call | `stop_short ppoll`. The three parts of `stopmatrix` also ask `pselect6`, `select`, `epoll` or the letter T, and come with the last of those. Until then each call has a test on the fake CPU |
+| d | Orphaned groups | `stop_short tie`, `sigstopjobcontrol`, `orphaned_ties`. `orphaned_group` also calls `rt_sigtimedwait`, so it comes with that (5.4) |
 | e | The letter T in `/proc`, on top of 5.10's `stat` | `proclife`, `killpgz` |
 
 `epollstopcont` and the rows of `stopmatrix` for `poll`, `select`, `epoll` and `rt_sigtimedwait` come with those calls.
@@ -985,9 +989,9 @@ Other `/proc` files opened by probes outside 5.10's current scope (no code here)
 
 ### 5.11 Who ends when memory runs out
 
-**In work, with a plan and a review of its own** (#4980). The first draft's text is out of date, and isn't repeated here. What the other pieces need to know:
+**Built as its plan says** (#4980). How the line and the picker work is in `SLICE2.md`, 2.8, and what a program and an embedder see is in `docs/linux.md`, "No memory left". What the other pieces need to know:
 
-- The one who ends comes from the container that uses the most memory (owner, 2026-12-27). One place picks. Whoever needs a page only waits, and stands in a line that a kill can leave from the middle.
+- The one who ends comes from the container that uses the most memory (owner, 2026-12-27). One place picks, a thread of the kernel's own. Whoever needs a page only waits, and stands in a line that a kill can leave from the middle.
 - `mmap` and `fork` still answer ENOMEM, and never end anybody.
 - **An exit must never need memory,** or this can't end. A handler's frame is built only for a thread that goes on. 5.5 has the same duty: a thread that stands and is killed asks for no page before its last word.
 - A stop must end the wait in the line for memory, and the thread then stands without a place in it (`SLICE2.md`, 2.8). That is 5.5's test, on 5.11's line.

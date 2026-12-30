@@ -48,6 +48,7 @@ const OURS: carrick_elf::Machine = if cfg!(target_arch = "x86_64") {
 /// Far longer than any test takes.
 const LIMIT: HangLimit = HangLimit::secs(120);
 fn alone(test: impl FnOnce() + Send + 'static) {
+    // Its build takes none of the test's time.
     LazyLock::force(&KERNEL);
     carrick_bare::alone(LIMIT, test)
 }
@@ -336,6 +337,27 @@ fn nothing_is_left_after_two_thousand_programs() {
         };
         assert_eq!(after(2_000), Out::NOTHING);
         assert_eq!(after(1_000), Out::NOTHING);
+    })
+}
+/// A child wants four times as much as there is, and its parent only a few pages now and then. The child ends for that each time, and the
+/// parent never does, whoever of the two asks first. Nothing of either is left (#4980).
+///
+/// Each start comes after all that the one before had is back. On four CPUs, so the two ask at the same moment too.
+#[test]
+fn whoever_wants_too_much_ends_and_not_its_parent() {
+    const STARTS: u32 = 1_000;
+    const KILL: u8 = 9;
+    alone(|| {
+        let machine = with_memory(4, SMALL);
+        let want = format!(
+            "a child writes to 18 MiB, and its parent waits\n  how the child has ended {KILL}\n  new pages of its parent 32\n"
+        );
+        for n in 0..STARTS {
+            let output = ends_well(start(&machine, "too_much", &[]));
+            let said = String::from_utf8_lossy(&output.stdout.bytes);
+            assert_eq!((&*said, output.end.code), (&*want, 0), "start {n}")
+        }
+        assert_eq!(left(&stop(machine)), Out::NOTHING);
     })
 }
 /// A short `write` while nothing is on its way costs one request and one trip, and not once more.
@@ -710,8 +732,10 @@ fn silences(call: Call, args: [u64; 3]) -> bool {
         Call::Ioctl => Control::from_arg(second.into()).is_some(),
         // None of its descriptors is a folder.
         Call::Getdents64 | Call::Fadvise64 => false,
-        // None of its descriptors stands for a process, and it has no use for one that would.
-        Call::PidfdOpen | Call::PidfdSendSignal => false,
+        // It could have one for itself, and `poll` without a time waits there for ever: nobody ends it but itself.
+        Call::PidfdOpen => true,
+        // So none of its descriptors stands for a process.
+        Call::PidfdSendSignal => false,
         // They change nothing either. None of its descriptors has places, but for the null device, and that is always at 0.
         Call::Lseek | Call::Pread64 => false,
         // None of them is a folder.

@@ -763,7 +763,7 @@ fn shared<S: Sys>(
     promise: Promise,
 ) -> Result<Source<S>, Early> {
     let enough = promise.opens::<S>(range.pages).is_some() || wrong!(SharedMemoryPromisesNothing);
-    match enough.then(|| MemObject::zeros(at, range.pages)) {
+    match enough.then(|| all.zeros(at, range.pages)) {
         Some(Ok(object)) => {
             return Ok(Source {
                 object,

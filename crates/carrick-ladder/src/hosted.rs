@@ -520,13 +520,17 @@ pub fn boot(cpus: u32) -> Host {
     })
 }
 /// A kernel that has other personalities, or less memory.
+///
+/// Its own threads sleep by now. If one of them still ran, it would be luck which CPU is free for a test's first program.
 pub fn boot_with(cpus: u32, ram: u64, main: fn(&'static BootRecord, CpuId) -> !) -> Host {
     let setup = Setup {
         cpus,
         ram,
         drain: |_| unreachable!("the kernel has its own"),
     };
-    Host::boot(setup, main)
+    let host = Host::boot(setup, main);
+    host.waits_until_it_rests();
+    host
 }
 /// The same, and no CPU keeps free memory for itself. That's for a test in which somebody takes all the memory while a CPU is
 /// [held](Host::hold): that one hears of no wake, so it could never give back what it has.

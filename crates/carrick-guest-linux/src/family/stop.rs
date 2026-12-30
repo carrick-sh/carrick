@@ -7,6 +7,7 @@
 //! with the child, wherever that stands by then, and goes along with it. If it's the heir who hears of it, a wait of its helps the other one to leave
 //! first, as after an orphan's end ([`Known::knows_of_half_an_end`]). And whoever sleeps in a wait looks when the orphans come.
 use super::*;
+use carrick_kernel::Cx;
 
 /// What a thread finds when it looks at its process's signals.
 pub(crate) enum Look<T> {
@@ -18,6 +19,12 @@ pub(crate) enum Look<T> {
     HasToStand,
     /// It has.
     Stands,
+}
+/// Whether a thread has stood before it could go on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HasStood {
+    No,
+    Yes,
 }
 /// What is left to do of the signals that a process has got in one hold, and what its parent has got because of them.
 #[must_use = "until it's finished, somebody may not have heard of a signal"]
@@ -167,6 +174,32 @@ impl<S: Sys> Known<S> {
     }
 }
 impl<S: Sys> Member<S> {
+    /// This thread looks at its process's signals, and stands for as long as the process has to.
+    ///
+    /// **It has stood from the hold in which it was counted,** also if it never slept: its parent may hear of the stop in that hold, and make the process
+    /// go on before this thread looks again.
+    pub(crate) fn stands_or_goes_on<T>(
+        &self,
+        cx: &mut Cx<'_, S>,
+        nth: Nth,
+        mut look: impl FnMut(&mut At<'_, Top>, &Process<S>, &Thread<S>) -> Look<T>,
+    ) -> Result<(T, HasStood), Killed> {
+        let mut stood = HasStood::No;
+        cx.stands_still(signal::SIGNAL, |cx| {
+            let (process, thread) = (cx.process(), cx.thread());
+            let said = self.looks(&mut cx.at, nth, |at| {
+                let said = look(at, process, thread);
+                if matches!(said, Look::HasToStand) && !wrong!(OnlyWhoeverSleepsHasStood) {
+                    stood = HasStood::Yes
+                }
+                said
+            });
+            if said.is_none() {
+                stood = HasStood::Yes
+            }
+            said.map(|what| (what, stood))
+        })
+    }
     /// One look of this thread at its process's signals. `None` if the process has to stand. Then the thread is counted, and looks again once it has
     /// slept: [`stands_still`](carrick_kernel::Cx::stands_still).
     pub(crate) fn looks<T>(
@@ -188,18 +221,6 @@ impl<S: Sys> Member<S> {
                 Look::Stops => self.begins_to_stop(at, nth),
             }
         }
-    }
-    /// The next signal stops the process, and this thread takes it. In the end each thread has been told, however many holds that takes.
-    pub(super) fn begins_to_stop(&self, at: &mut At<'_, Top>, nth: Nth) {
-        let begins = |_: &mut Known<S>, at: &mut At<'_, _>| {
-            let budget = &mut signal::Budget::of_one_hold();
-            self.signals.begins_to_stop(at, nth, budget)
-        };
-        let walk = (self.family.known).with(at, begins);
-        if wrong!(OnlyTheFirstOnesHaveToStand) {
-            return;
-        }
-        self.signals.tells_all_to_stand(at, walk)
     }
     /// A thread counts itself, or comes off the count. If all stand now, its process's parent hears of it in this hold.
     pub(super) fn counts<H: Level>(

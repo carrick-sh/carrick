@@ -15,7 +15,7 @@ use carrick_arch::{
     Arch, CpuHead, CpuId, HaltCode, KernelStack, LockOf, OwnerCount, SavedSp, Ticks,
 };
 use carrick_mem::{
-    Memory, Note, Pocket, PocketSize, Ref, STEPS_IN_ONE_HOLD, STEPS_OF_A_LOOK, Space, Sys,
+    Memory, Pocket, PocketSize, Ref, STEPS_IN_ONE_HOLD, STEPS_OF_A_LOOK, Space, Sys,
 };
 use carrick_sync::{
     AlarmIs, At, ChangeL, Clock, CpuL, Current, Drain, DrainList, Keep, Keeps, Law, Level, Locked,
@@ -467,18 +467,13 @@ impl<A: Arch> Sys for Real<A> {
             give_way::<A>(at)
         }
     }
-    fn with_me<R>(f: impl FnOnce(&Current<'_, Self>, Option<&Note<Self>>) -> R) -> Option<R> {
+    fn with_me<R>(f: impl FnOnce(&Current<'_, Self>) -> R) -> Option<R> {
         let seat = Desk::<A>::here().seat.get()?;
         // SAFETY: the thread runs here and asks for itself, so it is there until `f` has returned, even if it sleeps meanwhile.
         let thread = unsafe { seat.as_ref().thread::<A>().as_ref() };
-        check(
-            !thread.note.is_here(),
-            "PAGE: a program that ends for want of memory asks for more",
-        );
-        let or_ends = Some(&thread.note).filter(|_| thread.has_fault.load(Relaxed) != 0);
         thread.wants_memory.store(1, Relaxed);
         // SAFETY: its own word.
-        let done = f(&unsafe { Current::new(thread.word()) }, or_ends);
+        let done = f(&unsafe { Current::new(thread.word()) });
         if !wrong!(MemoryStaysInFront) {
             thread.wants_memory.store(0, Relaxed);
         }
@@ -2872,13 +2867,13 @@ impl<A: Arch> Desk<A> {
                 }
             }
             PutAction::ArmOwnSlice => {
-                // Kernel threads never run user code and sleep as soon as their command finishes;
-                // a prompt wake already sets `came` so this CPU yields at the next breath/trap exit.
-                let on_program = self.seat.get().is_some_and(|seat| {
+                // Most of the kernel's own threads sleep as soon as their command finishes: `Begin::may_take_long`.
+                // A prompt wake already sets `came` so this CPU yields at the next breath/trap exit.
+                let has_slices = self.seat.get().is_some_and(|seat| {
                     // SAFETY: `self.seat` is the currently running thread on this CPU.
-                    unsafe { seat.as_ref().thread::<A>().as_ref().program.is_some() }
+                    unsafe { seat.as_ref().thread::<A>().as_ref().has_slices }
                 });
-                if on_program && !self.cpu.came.get() {
+                if has_slices && !self.cpu.came.get() {
                     self.cpu.arm_slice_if_unset(A::now(), self.slice_ticks);
                 }
             }
@@ -3277,10 +3272,12 @@ impl<A: Arch> Desk<A> {
             (this.stack.take(), Ref::from_raw(this.thread::<A>()))
         };
         let stack = must(stack, "a thread that ran had no stack");
+        if thread.program.is_some() {
+            Real::<A>::memory().frames.check_says_that_it_gives()
+        }
         if !wrong!(StackNotGivenBack) {
             Real::<A>::memory().stacks.give(at, stack);
         }
-        thread.note.goes();
         drop(thread);
     }
 }

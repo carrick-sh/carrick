@@ -40,6 +40,17 @@ carrick_wire::mistakes! {
         says "a wait takes them in the order"];
     /// A process stops in the middle of a `poll` and goes on, and the time of the call begins anew.
     AStopGivesAPollItsTimeAgain => ["carrick-ladder poll_lists::a_stop_leaves_the_time_of_a_poll_as_it_was" says "a tick too late"];
+    /// A process stops in the middle of a `ppoll`, and the time of the call goes on meanwhile, as that of a `poll` does.
+    ATimeGoesOnInAStop => ["carrick-ladder poll_lists::a_stop_holds_up_the_time_of_a_ppoll" says "too early"];
+    /// The same for `select`. Only `ppoll` and `pselect6` stand still with their process.
+    ASelectsTimeGoesOnInAStop => ["carrick-ladder selects::a_stop_holds_up_the_time_of_a_select" says "too early"];
+    /// A `ppoll` without a time goes on behind a stop with the mask of the call, and isn't made again.
+    OnlyATimeStandsStill => ["carrick-ladder cuts::a_stop_gives_a_signal_to_a_call_that_holds_it_back" says "nobody has come to place 1"];
+    /// A handler ends a `ppoll` whose process stood meanwhile, and what is left of the time is measured only then.
+    AHandlersStopCounts => ["carrick-ladder poll_lists::a_stop_holds_up_the_time_of_a_ppoll" says "how the parent ended"];
+    /// A `ppoll` can't write what is left of its time, and is made again behind a stop all the same.
+    ACallBegunAgainHasItsWholeTime => [
+        "carrick-ladder selects::a_time_that_nobody_may_write_ends_a_call_behind_a_stop" says "ppoll: how the parent ended"];
     /// `ppoll` says that all of its time is left, however long it slept.
     APollSaysItsWholeTime => ["carrick-ladder poll_lists::a_wake_leaves_the_time_as_it_was"
         says "how the parent ended"];
@@ -66,7 +77,8 @@ carrick_wire::mistakes! {
     /// `ppoll` sleeps, and holds back what the program does. So a shell that reads a line hears no SIGTERM.
     APollForgetsItsMask => ["carrick-ladder polls::a_poll_lets_a_signal_through" says "a signal comes before the sleep"];
     /// A handler with `SA_RESTART` ends a `poll`, and that is made again. No kernel of Linux does so.
-    APollIsMadeAgain => ["carrick-ladder polls::a_handler_ends_a_poll" says "Poll, with SA_RESTART"];
+    APollIsMadeAgain => ["carrick-ladder polls::a_handler_ends_a_poll" says "Poll, with SA_RESTART",
+        "carrick-ladder each_scenario_ends_as_on_linux" says "a signal has come, and it says 1"];
     /// A handler ends a `poll`, and the list still says what the program had there before.
     ACutPollTellsNothing => ["carrick-ladder polls::a_handler_ends_a_poll" says "Poll, with SA_RESTART"];
     /// `pselect6` looks at its time before it knows where its signals are. So a program with two mistakes hears of the other one.
@@ -116,5 +128,6 @@ carrick_wire::mistakes! {
     GetFlForgetsAppend => ["carrick-ladder fixed_seeds_match_linux" says "fixed seed mismatch"] only_on "x86_64";
     /// `read` looks up its descriptor number again after waiting, reading from a newly opened pipe.
     ReadLooksUpFdAgain => ["carrick-ladder meetings::a_call_keeps_its_file_after_close_and_reuse"
-        says "the read got a byte from the new pipe"];
+        says "the read got a byte from the new pipe",
+        "carrick-ladder each_scenario_ends_as_on_linux" says "it reads from the wrong pipe: 2"];
 }

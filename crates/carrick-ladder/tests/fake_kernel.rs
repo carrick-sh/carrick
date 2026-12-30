@@ -3,7 +3,10 @@ use carrick_arch::{Arch, CpuId, Frame, HaltCode, PAGE, Ticks, UserVa};
 use carrick_kernel::{
     AllIdle, Ask, Cx, Exiting, Finding, Kernel, Kill, Kinds, LastOut, Launch, LeftAt, Named,
     Personality, Process, ProcessRole, Real, Roles, StallReport, Stream, ThreadRole, Trouble,
-    drain_here, run, run_with,
+    drain_here,
+    lookout::{Awaits, There},
+    run, run_with,
+    shown::{Comes, Rests, Shown, Wants, Watching},
 };
 use carrick_ladder::{
     alone::{alone, stops},
@@ -18,8 +21,8 @@ use carrick_mem::{
     Transfer, UserRange, as_dyn,
 };
 use carrick_sync::{
-    Alerts, At, ContainerL, Current, Drain, Ended, Errand, Gate, Law, Level, Locked, ObjectL,
-    Platform, State, Top, Until,
+    Alerts, At, ContainerL, Current, Drain, Ended, Errand, Gate, Law, Level, Locked, Node, ObjectL,
+    Observer, Platform, State, Top, Until,
 };
 use carrick_wire::{
     Atomics, BootRecord, Count, CrashRecord, End, EndOfSleep, Entry, Event, HostError, How, JobId,
@@ -609,7 +612,7 @@ fn each_finishes_what_it_has_let_go() {
         left: &'static AtomicU32,
     }
     fn me() -> usize {
-        Machine::with_me(|me, _| (&raw const *me.word()).addr()).expect("a thread runs here")
+        Machine::with_me(|me| (&raw const *me.word()).addr()).expect("a thread runs here")
     }
     fn does_one(errand: NonNull<Errand>, _: &mut At<'_, Drain>) {
         // SAFETY: `lets_go` made it, and only its thread has it.
@@ -1328,7 +1331,11 @@ fn an_old_space_goes_beside_a_busy_cpu() {
 /// before that program, which may compute for ever. But that's for this one wait: when it gives way, it's the other one's turn.
 ///
 /// What a thread has let go itself comes back before it leaves its CPU. So `GIVES` keeps a second CPU, and has the only frame that is on its
-/// way. All others are on the first CPU, in the order of their numbers, and each step waits for the one before.
+/// way. All others are on the other CPU, in the order of their numbers, and each step waits for the one before.
+///
+/// `GIVES` may come back from the meeting on the other CPU, and a CPU's pocket may have pages. If `WANTS` found those missing, it would sleep
+/// too early, and nobody answers for a CPU whose thread waits for a step. So `GIVES` fills its pocket and empties it again once it keeps its
+/// CPU, and the others begin after that.
 #[test]
 fn whoever_waited_for_memory_goes_on_first() {
     const GIVES: u8 = 0;
@@ -1336,11 +1343,12 @@ fn whoever_waited_for_memory_goes_on_first() {
     const HOLDS_THE_CPU: u8 = 2;
     const WAKER: u8 = 3;
     const COMPUTES: u8 = 4;
-    const HAS_A_GIFT: u32 = 1;
-    const IS_ON_ITS_WAY: u32 = 2;
-    const SLEEPS: u32 = 3;
-    const IS_BACK: u32 = 4;
-    const OVER: u32 = 5;
+    const KEEPS_NOTHING: u32 = 1;
+    const HAS_A_GIFT: u32 = 2;
+    const IS_ON_ITS_WAY: u32 = 3;
+    const SLEEPS: u32 = 4;
+    const IS_BACK: u32 = 5;
+    const OVER: u32 = 6;
     static STEP: AtomicU32 = AtomicU32::new(0);
     static GIFT: Mutex<Option<Counted<Machine>>> = Mutex::new(None);
     static RAN: AtomicBool = AtomicBool::new(false);
@@ -1353,6 +1361,7 @@ fn whoever_waited_for_memory_goes_on_first() {
         first: |row| {
             let gives = row.launch(GIVES);
             meet(row.at, row.me);
+            waits_for(KEEPS_NOTHING);
             let all = [WANTS, HOLDS_THE_CPU, WAKER, COMPUTES].map(|who| row.launch(who));
             all.iter()
                 .chain([&gives])
@@ -1362,8 +1371,11 @@ fn whoever_waited_for_memory_goes_on_first() {
             let frames = &Machine::memory().frames;
             match who {
                 GIVES => {
-                    frames.empty_pocket(&mut cx.at.lend());
                     meet(&mut cx.at, &cx.me);
+                    drop(frames.take(&mut cx.at));
+                    let had_some = frames.empty_pocket(&mut cx.at.lend());
+                    assert!(had_some, "its CPU has a pocket by now");
+                    STEP.store(KEEPS_NOTHING, Release);
                     waits_for(HAS_A_GIFT);
                     drop(GIFT.lock().unwrap().take());
                     STEP.store(IS_ON_ITS_WAY, Release);
@@ -1441,6 +1453,7 @@ const WAKE_ADMIT: u8 = 7;
 const ADMIT_OOM: u8 = 8;
 const RETRY_36: u8 = 9;
 const ANSWERS_WITH_A_WRITE: u8 = 10;
+const WATCHED_BY_MANY: u8 = 11;
 
 /// Lets `ADMIT_AFTER_OPEN` wait until the host has answered `Open` and released `WAKE_ADMIT`, with zero timers.
 struct AdmitGo(bool);
@@ -1477,12 +1490,14 @@ impl Law for ProbeStreams {
 }
 struct ProbeRole {
     stdio: Locked<ProbeStreams, ObjectL, Machine>,
+    rests: &'static Rests<Machine>,
 }
 impl Pooled for ProbeRole {
     fn last(&mut self, _: &mut At<'_, Drain>) {}
 }
 struct Probe {
     roles: Pool<ProbeRole>,
+    rests: &'static Rests<Machine>,
 }
 impl Named for Probe {
     const NAME: PersonalityName = PROBE;
@@ -1510,7 +1525,7 @@ impl Personality<Machine> for Probe {
         if kind == ADMIT_AFTER_OPEN {
             // Ring the already-queued `Open` requests and sleep until the host has answered them and released `WAKE_ADMIT`.
             drain_here::<Machine>(&mut at.lend());
-            let waited = Machine::with_me(|me, _| admit_go().wait(at, me, (), Until::default()));
+            let waited = Machine::with_me(|me| admit_go().wait(at, me, (), Until::default()));
             assert!(
                 matches!(waited, Some(Ok(()))),
                 "control thread waited for Open before admit fails"
@@ -1522,6 +1537,7 @@ impl Personality<Machine> for Probe {
             &self.roles,
             ProbeRole {
                 stdio: Locked::new(ProbeStreams(what.stdio.clone())),
+                rests: self.rests,
             },
         )?;
         Ok(Roles {
@@ -1642,6 +1658,10 @@ impl ThreadRole<Machine> for ProbeRole {
                 assert_eq!(total(Count::Doorbell), before + 1, "bells of an answer");
                 Ok(())
             }
+            WATCHED_BY_MANY => {
+                shows_it_to_many(cx, self.rests);
+                Err(StartError::BadProgram)
+            }
             other => panic!("unexpected probe kind {other}"),
         }
     }
@@ -1661,12 +1681,11 @@ fn boot_probe(cpus: u32, ram: u64) -> carrick_ladder::fake_cpu::Host {
     boot_with(cpus, ram, |record, cpu| {
         RECORD.get_or_init(|| record);
         run::<FakeCpu>(record, cpu, |kinds, at| {
-            kinds.add(
-                at,
-                Probe {
-                    roles: Pool::new::<Machine>(),
-                },
-            )
+            let probe = Probe {
+                roles: Pool::new::<Machine>(),
+                rests: kinds.rests(),
+            };
+            kinds.add(at, probe)
         })
     })
 }
@@ -2161,4 +2180,87 @@ fn a_failed_launch_frees_its_memory_before_reporting_on_two_cpus() {
         "a_failed_launch_frees_its_memory_before_reporting_on_two_cpus",
         2,
     )
+}
+
+/// So many watch one thing: 60 holds of 64.
+const MANY: usize = 60 * 64;
+/// The one after so many wakes the program.
+const WAKES: usize = 1_000;
+static HEARD: AtomicUsize = AtomicUsize::new(0);
+/// So many have heard of it.
+struct SoMany(usize);
+impl State for SoMany {
+    type Shared = ();
+    type Want = usize;
+    type Got = ();
+    const NAME: &'static str = "so many have heard";
+    fn ready(&self, _: &(), many: &usize) -> bool {
+        self.0 >= *many
+    }
+    fn take(&mut self, _: &(), _: &usize) {}
+}
+static SO_MANY: LazyLock<Gate<SoMany, ObjectL, Machine>> = LazyLock::new(|| Gate::new(SoMany(0)));
+struct Hears(Node<Shown<There>, ObjectL, Machine>);
+impl Pooled for Hears {
+    fn last(&mut self, _: &mut At<'_, Drain>) {}
+}
+impl Observer<Shown<There>> for Hears {
+    type Ref = Ref<Self>;
+    fn granted(_: &Ref<Self>, at: &mut At<'_, Drain>, (): ()) {
+        /// More than a slice.
+        const LONG: u64 = FakeCpu::HZ;
+        let heard = HEARD.fetch_add(1, Relaxed) + 1;
+        match heard {
+            WAKES | MANY => SO_MANY.with(at, |many, _| many.0 = heard),
+            // An old alarm rings before the wake, so that it doesn't help. And two holds after it, its slice is surely over.
+            _ if heard + 128 == WAKES || heard == WAKES + 128 => {
+                FakeCpu::skip_to(Ticks(FakeCpu::now().0 + LONG))
+            }
+            _ => {}
+        }
+    }
+}
+/// A program changes something at a drain point, and thousands watch that. So the kernel's own thread tells nearly all of them, and one of the
+/// first wakes the program.
+fn shows_it_to_many(cx: &mut Cx<'_, Machine>, rests: &'static Rests<Machine>) {
+    static THINGS: LazyLock<Pool<Watching<There, Machine>>> = LazyLock::new(Pool::new::<Machine>);
+    static ALL: LazyLock<Pool<Hears>> = LazyLock::new(Pool::new::<Machine>);
+    FakeCpu::let_the_clock_run();
+    let mut shown = Shown::new(There::Nothing);
+    let thing = Watching::new(&mut cx.at, &THINGS, rests, shown).expect("room");
+    let wants = Wants {
+        counts: There::Something,
+        until: Awaits::Something,
+    };
+    for _ in 0..MANY {
+        let one = Ref::new(&mut cx.at, &ALL, Hears(Node::new())).expect("room");
+        thing.enrol(&mut cx.at, &one, |one: &Hears| &one.0, wants)
+    }
+    let now = shown.becomes(There::Something, Comes::More).expect("news");
+    Watching::shows_without_a_pause(&thing, &mut cx.at.lend::<Drain>(), now);
+    let mut waits_for = |many| {
+        let got = SO_MANY.wait(&mut cx.at, &cx.me, many, Until::default());
+        got.expect("nobody kills it");
+        HEARD.load(Relaxed)
+    };
+    let heard = waits_for(WAKES);
+    println!("{heard} of {MANY}");
+    assert!(
+        heard < MANY,
+        "{heard} had heard before the program got the CPU"
+    );
+    assert_eq!(waits_for(MANY), MANY, "all of them hear in the end")
+}
+/// One CPU. The kernel's own thread has much to do, and wakes a program in the middle of that. The program has its turn after a slice, as beside another
+/// program, and not only once all is done.
+#[test]
+fn whoever_the_rests_wake_gets_the_cpu() {
+    alone("whoever_the_rests_wake_gets_the_cpu", || {
+        let mut host = boot_probe(1, 16 << 20);
+        launch_as(&mut host, PROBE, 1, [0, 0, 0], &[WATCHED_BY_MANY]);
+        while let Some(asked) = host.next_request() {
+            host.answer(asked, DONE)
+        }
+        stop(host)
+    })
 }

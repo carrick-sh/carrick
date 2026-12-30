@@ -2467,10 +2467,11 @@ fn a_pipe_writes_no_extra_alarm() {
     all.ends();
     alone("threads::a_pipe_writes_no_extra_alarm", || {
         let (mut host, mut slow) = (linux_then(1), Slow::new(PAGE));
+        let before = host.counts()[Count::Alarm as usize];
         launch_linux(&mut host, 1, [0; 3], &program(&all.0, begins.0));
         slow.serve(&mut host, |_, _| ());
         assert_eq!(slow.news.last(), Some(&(1, EXITED)));
-        let alarms = host.counts()[Count::Alarm as usize];
+        let alarms = host.counts()[Count::Alarm as usize] - before;
         // The fork sets it, and nobody needs another one: neither the 200 rounds nor the CPU that goes to sleep.
         assert_eq!(alarms, 1, "pipe rounds write one alarm");
         stop(host)
@@ -2492,7 +2493,9 @@ fn an_idle_cpu_keeps_its_alarm() {
     all.ends();
     alone("threads::an_idle_cpu_keeps_its_alarm", || {
         let (mut host, mut slow) = (linux_then(1), Slow::new(PAGE));
-        let alarms = |host: &Host| host.counts()[Count::Alarm as usize];
+        let so_far = |host: &Host| host.counts()[Count::Alarm as usize];
+        let before = so_far(&host);
+        let alarms = |host: &Host| so_far(host) - before;
         for round in 1..=ROUNDS {
             launch_linux(&mut host, round, [0; 3], &program(&all.0, begins.0));
             slow.serve(&mut host, |_, _| ());
@@ -2531,6 +2534,7 @@ fn an_old_alarm_before_a_sleepers_time() {
     sleeps.ends();
     alone("threads::an_old_alarm_before_a_sleepers_time", || {
         let (mut host, mut slow) = (linux_then(1), Slow::new(PAGE));
+        let before = host.counts()[Count::Alarm as usize];
         launch_linux(&mut host, 1, [0; 3], &program(&forks.0, forks_begins.0));
         slow.serve(&mut host, |_, _| ());
         launch_linux(&mut host, 2, [0; 3], &program(&sleeps.0, sleeps_begins.0));
@@ -2546,7 +2550,8 @@ fn an_old_alarm_before_a_sleepers_time() {
             assert_eq!(is_over, ms >= 10, "whether it's over after {ms} ms");
         }
         assert_eq!(rang, [3, 10], "when an alarm rang");
-        assert_eq!(host.counts()[Count::Alarm as usize], 2, "alarms");
+        let alarms = host.counts()[Count::Alarm as usize] - before;
+        assert_eq!(alarms, 2, "alarms");
         stop(host)
     })
 }
