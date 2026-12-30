@@ -1180,6 +1180,7 @@ pub fn every_mistake() -> Vec<Planted> {
         carrick_cpu_model::mistakes::MISTAKES,
         carrick_cpu_x86::mistakes::MISTAKES,
         carrick_files::mistakes::MISTAKES,
+        carrick_frames::mistakes::MISTAKES,
         carrick_guest_linux::mistakes::MISTAKES,
         carrick_hvf::mistakes::MISTAKES,
         carrick_kernel::mistakes::MISTAKES,
