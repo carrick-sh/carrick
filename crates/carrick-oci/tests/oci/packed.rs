@@ -2,18 +2,19 @@
 use super::{
     archive::*,
     other::{Other, say, that_folder, that_name},
-    reader::{Found, Inside, Packed},
+    reader::{self, Inside, Packed},
     registry::*,
     rules::{Rule, rules},
     tree::{SECOND, image_with, list, numbers, plain, with},
     *,
 };
-use carrick_linux::{Device, PackError};
+use carrick_linux::PackError;
 use carrick_oci::{Digest, TreeLimits, What};
 use carrick_wire::image::{BLOCK, VERSION};
 use std::{collections::BTreeMap, fs, os::unix::fs::PermissionsExt, path::Path};
 
 type PackedImage = carrick_linux::Image;
+type Found = reader::Found<carrick_linux_abi::Owner>;
 
 fn packed(image: &Image<'_>) -> PackedImage {
     image.packed(&TreeLimits::default(), &mut on).unwrap()
@@ -29,19 +30,23 @@ pub fn list_packed(image: &PackedImage) -> Vec<String> {
     let mut first = BTreeMap::new();
     let line = |(path, it): (Vec<u8>, Found)| {
         let name = plain(&path[1..]);
-        let (kind, what) = match (first.get(&it.nr), &it.what, it.mode & 0o170_000) {
+        let (kind, what) = match (first.get(&it.nr), &it.what, it.owner.mode.0 & 0o170_000) {
             (Some(first), ..) => ('=', String::clone(first)),
             (None, Inside::Folder, _) => ('d', "-".into()),
             (None, Inside::File(bytes), _) => {
                 ('f', format!("{},{}", bytes.len(), Digest::of(bytes).hex()))
             }
             (None, Inside::Link(to), _) => ('l', plain(to)),
-            (None, Inside::Special, 0o020_000) => ('c', numbers(Device(it.is))),
-            (None, Inside::Special, 0o060_000) => ('b', numbers(Device(it.is))),
+            (None, Inside::Special, 0o020_000) => ('c', numbers(it.owner.is)),
+            (None, Inside::Special, 0o060_000) => ('b', numbers(it.owner.is)),
             (None, Inside::Special, _) => ('p', "-".into()),
         };
         first.entry(it.nr).or_insert(name.clone());
-        let (mode, (user, group), time) = (it.mode & 0o7777, it.owner, it.modified / SECOND);
+        let (mode, (user, group), time) = (
+            it.owner.mode.0 & 0o7777,
+            (it.owner.user.0, it.owner.group.0),
+            it.modified / SECOND,
+        );
         format!("{kind} {mode:o} {user}:{group} {time} {what} - {name}")
     };
     let all = all.into_iter().filter(|(path, _)| path != b"/");
@@ -103,7 +108,7 @@ fn a_file_that_carrick_replaces_is_passed_over() {
         same("etc/other", "etc/hosts"),
     ];
     with(&image_with(&[tar(&old), tar(&new)]), |image, _| {
-        let tree = Packed::of(packed(image).file()).tree().unwrap();
+        let tree: BTreeMap<_, Found> = Packed::of(packed(image).file()).tree().unwrap();
         let has = |path: &str| {
             let what = &tree[path.as_bytes()].what;
             let Inside::File(bytes) = what else {

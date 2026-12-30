@@ -2,6 +2,7 @@
 //!
 //! All of them say the same about a file, however it was named, because one function makes it: [`info_of`]. Nobody keeps it.
 //! Each call asks the file again.
+use crate::descriptors::NoInfo;
 use crate::{
     CpuOf, LinuxRegs, Place, Text, arguments,
     linux::{Early, LinuxThread},
@@ -147,7 +148,8 @@ fn open<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>, fd: Fd) -> Result<FileI
     let file = me.process.files.open.get(&mut cx.at, fd)?;
     match file.info() {
         Ok(info) => Ok(info),
-        Err(node) => {
+        Err(NoInfo::NobodyKnows) => Err(Early::Unwritten),
+        Err(NoInfo::Of(node)) => {
             let attr = crate::read::attr_of(cx, me, &file, node, Errno::EIO)?;
             info_of(&attr, Origin::of(node)).map_err(Early::from)
         }
@@ -323,7 +325,8 @@ fn itself_mode_and_writable<S: Sys>(
             let file = me.process.files.open.get(&mut cx.at, fd)?;
             match file.info() {
                 Ok(info) => Ok((info.mode, Writable::No)),
-                Err(node) => {
+                Err(NoInfo::NobodyKnows) => Err(Early::Unwritten),
+                Err(NoInfo::Of(node)) => {
                     let attr = crate::read::attr_of(cx, me, &file, node, Errno::EIO)?;
                     let writable = me.process.paths.mounts().writable(node);
                     Ok((mode_of(&attr)?, writable))

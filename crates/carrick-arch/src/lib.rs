@@ -28,6 +28,10 @@ impl Pages {
     }
 }
 
+/// How many owners a frame has, or may have.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct OwnerCount(pub u32);
+
 /// One kind of CPU. A leaf crate implements it for real hardware, `carrick-ladder` for tests.
 ///
 /// # Safety
@@ -200,6 +204,10 @@ pub unsafe trait Arch: Sized + 'static {
     /// Called by `Members::tells_more` with the number of threads told in one hold of `MembersL`.
     /// Real CPUs do nothing; `FakeCpu` records it so tests can check portion sizes.
     fn told_in_one_hold(_count: usize) {}
+    /// How many owners one frame may have, if that is fewer than its count can say. Real CPUs say `None`; `FakeCpu` says what a test wants.
+    fn fewer_owners() -> Option<OwnerCount> {
+        None
+    }
     /// Whoever has just taken a gate's lock on this CPU looks at one more place in its queue. Only a checked build calls it.
     /// Real CPUs do nothing; `FakeCpu` counts for `Host::take_most_looks`.
     fn looks_at_one() {}
