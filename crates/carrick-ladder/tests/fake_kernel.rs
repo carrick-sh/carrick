@@ -1310,7 +1310,11 @@ fn an_old_space_goes_beside_a_busy_cpu() {
 /// before that program, which may compute for ever. But that's for this one wait: when it gives way, it's the other one's turn.
 ///
 /// What a thread has let go itself comes back before it leaves its CPU. So `GIVES` keeps a second CPU, and has the only frame that is on its
-/// way. All others are on the first CPU, in the order of their numbers, and each step waits for the one before.
+/// way. All others are on the other CPU, in the order of their numbers, and each step waits for the one before.
+///
+/// `GIVES` may come back from the meeting on the other CPU, and a CPU's pocket may have pages. If `WANTS` found those missing, it would sleep
+/// too early, and nobody answers for a CPU whose thread waits for a step. So `GIVES` fills its pocket and empties it again once it keeps its
+/// CPU, and the others begin after that.
 #[test]
 fn whoever_waited_for_memory_goes_on_first() {
     const GIVES: u8 = 0;
@@ -1318,11 +1322,12 @@ fn whoever_waited_for_memory_goes_on_first() {
     const HOLDS_THE_CPU: u8 = 2;
     const WAKER: u8 = 3;
     const COMPUTES: u8 = 4;
-    const HAS_A_GIFT: u32 = 1;
-    const IS_ON_ITS_WAY: u32 = 2;
-    const SLEEPS: u32 = 3;
-    const IS_BACK: u32 = 4;
-    const OVER: u32 = 5;
+    const KEEPS_NOTHING: u32 = 1;
+    const HAS_A_GIFT: u32 = 2;
+    const IS_ON_ITS_WAY: u32 = 3;
+    const SLEEPS: u32 = 4;
+    const IS_BACK: u32 = 5;
+    const OVER: u32 = 6;
     static STEP: AtomicU32 = AtomicU32::new(0);
     static GIFT: Mutex<Option<Counted<Machine>>> = Mutex::new(None);
     static RAN: AtomicBool = AtomicBool::new(false);
@@ -1335,6 +1340,7 @@ fn whoever_waited_for_memory_goes_on_first() {
         first: |row| {
             let gives = row.launch(GIVES);
             meet(row.at, row.me);
+            waits_for(KEEPS_NOTHING);
             let all = [WANTS, HOLDS_THE_CPU, WAKER, COMPUTES].map(|who| row.launch(who));
             all.iter()
                 .chain([&gives])
@@ -1344,8 +1350,11 @@ fn whoever_waited_for_memory_goes_on_first() {
             let frames = &Machine::memory().frames;
             match who {
                 GIVES => {
-                    frames.empty_pocket(&mut cx.at.lend());
                     meet(&mut cx.at, &cx.me);
+                    drop(frames.take(&mut cx.at));
+                    let had_some = frames.empty_pocket(&mut cx.at.lend());
+                    assert!(had_some, "its CPU has a pocket by now");
+                    STEP.store(KEEPS_NOTHING, Release);
                     waits_for(HAS_A_GIFT);
                     drop(GIFT.lock().unwrap().take());
                     STEP.store(IS_ON_ITS_WAY, Release);
