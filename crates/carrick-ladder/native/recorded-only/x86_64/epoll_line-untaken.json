@@ -1,7 +1,7 @@
 {
   "program": "epoll_line",
   "arch": "x86_64",
-  "program_sha256": "aebd5bd63afad5e877039b62f3ecf74c2d5b39de91eac63ba4de3ef5af8e11ad",
+  "program_sha256": "8c6e2101af6798ba39f122e75251287130a42a98fe6e736c6c6d64eda3c68dd8",
   "args": [
     "untaken"
   ],
@@ -21,7 +21,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "003e6106ddb406c0b8bfb59ed6d80bdc7c75078c9199aef1fbfe969238dc2362",
+    "by_sha256": "8a2e27469b1d6d8bfed3da2e8019f7b4ed55b3c8bc988fadbc8214542bce9be0",
     "noticed": [
       1,
       3,

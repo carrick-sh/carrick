@@ -1,7 +1,7 @@
 {
   "program": "stop_threads",
   "arch": "aarch64",
-  "program_sha256": "10a1b74e80aa72fd4e844cbd3dfe48cf252cab19ef4fdc6169dff916614b2609",
+  "program_sha256": "6170e6344e24ca05ef8982208222840fc63ff04fa28b5f4c0f2cdbac44e4691e",
   "kernel": "7.0.0-1020-azure",
   "taken": {
     "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
@@ -18,7 +18,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "cb1498a5691adc979e348dd40f4580cab58687c59adad8dcd6cf0fbcfd61adf9",
+    "by_sha256": "3ef0ccc7dfd824b3ec07a0b2ac3874f9842a4979cf471bd98c32032cc7f6508a",
     "noticed": [
       56,
       57,

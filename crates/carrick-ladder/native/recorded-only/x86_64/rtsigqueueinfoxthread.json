@@ -1,7 +1,7 @@
 {
   "program": "rtsigqueueinfoxthread",
   "arch": "x86_64",
-  "program_sha256": "3c1c2cbdf7c422e88ed22d0be2ddb446dcd34f96ef50a4c5fc663cb96ae37421",
+  "program_sha256": "58efc31d6f239497d8bf9c84cdb26ba7dc174c7b3dc1ca84a5ece6c09c30dfe4",
   "kernel": "7.0.0-1020-azure",
   "taken": {
     "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
@@ -18,7 +18,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "7106f22d8f8ad2bb40f7beef05af6b55dd7fd444c3d42c798f10f8e28660b2f9",
+    "by_sha256": "42d6c4629ac88e5e9e72862e1f19e8628a86fec904872acff759b3cee2268f0f",
     "noticed": [
       0,
       1,
