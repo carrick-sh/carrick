@@ -231,13 +231,11 @@ fn test_periodic_blocked_ignored(name: &[u8], which: u64, sig: u64) {
     say(b"    every_us ", t_ign.every[1]);
     reset_handler_state(which, 1);
     install_handler(sig);
+    // It has ten seconds of work for that, and stops at the first signal. Nearly all of the work is its own and not the kernel's: with a call after
+    // each short step, a slow kernel would have taken nearly all the time, and `ITIMER_VIRTUAL` doesn't count that.
     Timer::new([0, 0], [100, 0]).set(other);
-    while GOT_COUNT.load(Ordering::SeqCst) == 0 {
-        let [s, us] = now(other).left;
-        if 100_000_000 - (s * 1_000_000 + us) >= 50_000 {
-            break;
-        }
-        burn_step();
+    while GOT_COUNT.load(Ordering::SeqCst) == 0 && now(other).left[0] >= 90 {
+        (0..1_000).for_each(|_| burn_step());
     }
     Timer::NONE.set(other);
     Timer::NONE.set(which);
