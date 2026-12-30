@@ -237,6 +237,43 @@ pub const CLOCK_NANOSLEEP: Miss = Miss {
     call: both(230, 115),
     why: "clock_nanosleep: a thread is asleep when the program ends, or hasn't got that far",
 };
+pub const GETUID: Miss = Miss {
+    name: "getuid",
+    call: both(102, 174),
+    why: "getuid: the C library puts it into the signal, and nobody looks at it there",
+};
+pub const PAUSE: Miss = Miss {
+    name: "pause",
+    call: Number {
+        x86_64: Some(34),
+        aarch64: None,
+    },
+    why: "pause: the program then asks again and again until its signal comes",
+};
+pub const EPOLL_CREATE1: Miss = Miss {
+    name: "epoll_create1",
+    call: Number {
+        x86_64: Some(291),
+        aarch64: None,
+    },
+    why: "epoll_create1: the C library then takes the older `epoll_create`, which arm64 doesn't have",
+};
+pub const EPOLL_PWAIT: Miss = Miss {
+    name: "epoll_pwait",
+    call: Number {
+        x86_64: Some(281),
+        aarch64: None,
+    },
+    why: "epoll_pwait: the C library then takes the older `epoll_wait`, which arm64 doesn't have",
+};
+pub const EVENTFD2: Miss = Miss {
+    name: "eventfd2",
+    call: Number {
+        x86_64: Some(290),
+        aarch64: None,
+    },
+    why: "eventfd2: the C library then takes the older `eventfd`, which arm64 doesn't have",
+};
 
 /// What a call is called, if an exception names it. Otherwise it is its number.
 pub fn name(call: u32, arch: TargetArch) -> String {

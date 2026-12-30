@@ -1,0 +1,41 @@
+{
+  "program": "childrusage",
+  "arch": "aarch64",
+  "program_sha256": "d50a1614735c0a2f3a315a9334fec619925d8a10c4752ac4d60d780fd31c50cb",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 97,
+  "stdout_sha256": "85d53d22d1911761a7fa2dc69cacbf11ab979ef49ea9d9c344f4c1840c70183b",
+  "stdout": "wait4_utime_positive=true\nchildren_utime_positive_after_reap=true\nchildren_zero_before_reap=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "e07d6b9d54f079ef74f0f5d9570d7daa9c8423eb5f8d4b98d0b675b91686cd69",
+    "noticed": [
+      64,
+      73,
+      113,
+      134,
+      165,
+      220,
+      222,
+      226,
+      260
+    ],
+    "unnoticed": [
+      96,
+      132,
+      135,
+      214,
+      215
+    ]
+  }
+}
