@@ -1,7 +1,7 @@
 {
   "program": "signalfd_epolls",
   "arch": "aarch64",
-  "program_sha256": "66531c3d2e39ff4bf105dbe15dd5ebb9791d84fdc288648b4b30ab2a72c0152a",
+  "program_sha256": "15fbfede0beeac0f32c5766c4d6bff10856d0401bc3a5b110960ea3ecea27b62",
   "args": [
     "callers"
   ],
@@ -21,7 +21,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "0178d154b6929188895251a803c91ca8e36b15a9354290dcaa63e8013e1d1e56",
+    "by_sha256": "26b87d6281a91f51154e5ac4d186e491171c5b5509d0f78dbbd4b39939269317",
     "noticed": [
       20,
       21,

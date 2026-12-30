@@ -1,7 +1,7 @@
 {
   "program": "signalfd_wakes",
   "arch": "aarch64",
-  "program_sha256": "669854ac4ec0578bf554e4c4ccdfc4517b9d37e0f45256e30a5e42452970cea5",
+  "program_sha256": "09884f6c7db04de251c35e8cd5680f3142416a6d3cbaeb8c508443ec6b98e4d2",
   "kernel": "7.0.0-1020-azure",
   "taken": {
     "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
@@ -18,7 +18,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "e6dcfb53268a885d55cc7310000f2fff0693fe7f77c54b27ddc822131e100934",
+    "by_sha256": "6e245adff78f5ca0ee05f2de4995ac6079c24d191f93d13bb8d89f51a3b948f7",
     "noticed": [
       56,
       57,
