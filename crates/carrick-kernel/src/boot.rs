@@ -84,7 +84,7 @@ pub fn run_with<A: Arch>(
     // no longer fit into a machine's memory.
     const {
         check(
-            Pool::<Channel<Real<A>>>::EACH <= 512,
+            Pool::<Channel<Real<A>>>::EACH_LISTED <= 512,
             "a stream takes at most 512 bytes beside its buffer",
         )
     };
