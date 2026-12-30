@@ -272,7 +272,7 @@ enum HowLong<H: Level> {
     /// Until somebody gives back what they hold, and whoever holds it always does.
     Promptly,
     /// Perhaps for ever. This is [`finishes_until`], for whoever has something to finish.
-    ForLong(fn(&mut At<'_, H>, &dyn Fn() -> Next)),
+    ForLong(fn(&mut At<'_, H>, &dyn Fn() -> Next) -> Went),
 }
 impl<H: Level> Sleeps<H> {
     /// What it sleeps for says that by its type.
@@ -307,7 +307,8 @@ impl<H: MayAllocate> Sleeps<H> {
 /// others at the call's end or before its next long sleep. It does at least one part each time, so it comes to an end. One that is killed does
 /// them all here, because it has nothing else to do.
 pub fn finishes<H: MayAllocate, P: Platform>(at: &mut At<'_, H>) {
-    finishes_until::<H, P>(at, &|| Next::APart)
+    // Nobody asks for its call here, so nothing is left.
+    finishes_until::<H, P>(at, &|| Next::APart);
 }
 /// What a thread does after a part.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -316,19 +317,32 @@ pub(crate) enum Next {
     /// The wait that it was about to sleep in is over.
     ItsCall,
 }
-fn finishes_until<H: MayAllocate, P: Platform>(at: &mut At<'_, H>, next: &dyn Fn() -> Next) {
+/// How a thread went through the door before a long sleep.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Went {
+    /// It has done all its parts.
+    WithNothing,
+    /// Its wait was over after a part. It has the others still.
+    ToItsCall,
+}
+fn finishes_until<H: MayAllocate, P: Platform>(
+    at: &mut At<'_, H>,
+    next: &dyn Fn() -> Next,
+) -> Went {
     loop {
         // What a part has let go may be the last of something else, which ends in parts too.
         // SAFETY: an errand gets a token that can't sleep.
         unsafe { P::drain_list(|list| list.run(&mut at.lend())) };
         // SAFETY: as above.
         if !unsafe { P::drain_list(|list| list.does_a_part(&mut at.lend())) } {
-            return;
+            return Went::WithNothing;
         }
         P::pauses_in_a_wait(&mut at.lend());
-        let goes_on = next() == Next::ItsCall && !wrong!(AllPartsComeFirst);
-        if goes_on || wrong!(ADoorForOnePart) {
-            return;
+        if next() == Next::ItsCall && !wrong!(AllPartsComeFirst) {
+            return Went::ToItsCall;
+        }
+        if wrong!(ADoorForOnePart) {
+            return Went::WithNothing;
         }
     }
 }
@@ -336,6 +350,9 @@ fn finishes_until<H: MayAllocate, P: Platform>(at: &mut At<'_, H>, next: &dyn Fn
 /// not its CPU's. With nothing in hand it looks at one word.
 ///
 /// A short sleep may be between two parts of an end. A long one never is.
+///
+/// **Whether the wait is over is asked once, at the door.** What that said holds for the check too: a thread that has gone on with its call may be
+/// killed right after that, and asking again would say something else.
 pub(crate) fn nothing_is_left<H: Level, P: Platform>(
     at: &mut At<'_, H>,
     sleeps: Sleeps<H>,
@@ -355,19 +372,26 @@ pub(crate) fn nothing_is_left<H: Level, P: Platform>(
     if is_early && let Some(door) = door {
         // SAFETY: looking doesn't sleep.
         if unsafe { P::drain_list(DrainList::has_a_rest) } {
-            door(at, next)
+            door(at, next);
         }
     }
     // SAFETY: an errand gets a token that can't sleep.
     unsafe { P::drain_list(|list| list.run(&mut at.lend())) };
     let Some(door) = door else { return };
-    if !is_early {
+    let went = if is_early {
+        Went::WithNothing
+    } else {
         door(at, next)
-    }
+    };
+    let goes_on = if wrong!(TheDoorIsAskedTwice) {
+        next() == Next::ItsCall
+    } else {
+        went == Went::ToItsCall
+    };
     // SAFETY: looking doesn't sleep.
     let has_a_rest = unsafe { P::drain_list(DrainList::has_a_rest) };
     check(
-        !has_a_rest || next() == Next::ItsCall,
+        !has_a_rest || goes_on,
         "REST: a thread goes to sleep, and has something to finish",
     )
 }

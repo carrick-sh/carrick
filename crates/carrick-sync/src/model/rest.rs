@@ -23,6 +23,7 @@ scenarios! {
     a_sleeper_beside_a_line_waits_for_its_own_rest = a_sleeper_waits_for_its_own_rest(BesideTheLine), None;
     a_grant_ends_the_finishing = its_wait_is_over_after_a_part(Over::Granted), None;
     a_kill_doesnt_end_the_finishing = its_wait_is_over_after_a_part(Over::Killed), None;
+    a_kill_comes_behind_a_grant = a_kill_comes_behind_a_grant(), Some(3);
     a_short_sleep_and_then_a_long_one = a_short_sleep_and_then_a_long_one(), Some(3);
     a_drain_and_then_a_long_sleep = a_drain_and_then_a_long_sleep(), Some(3);
 }
@@ -254,6 +255,12 @@ fn a_drain_and_then_a_long_sleep<const SHIPS: bool>() {
     let got = tokens.wait(&mut top(), &w.me(0), (), FOREVER);
     assert!(got.is_ok(), "nobody has killed it")
 }
+/// From now on this thread has one part to finish, and that does this.
+fn first_comes<const SHIPS: bool>(does: impl FnOnce(&mut At<'_, Drain>) + 'static) {
+    let (first, _) = Parts::<SHIPS>::in_so_many(1, Some(Box::new(does)));
+    // SAFETY: it's new, and it stays until its last part.
+    unsafe { Loom::<SHIPS>::drain_list(|list| list.push_rest(first)) };
+}
 /// How a wait is over, before its thread has done all its parts.
 #[derive(Clone, Copy)]
 enum Over {
@@ -265,13 +272,10 @@ enum Over {
 fn its_wait_is_over_after_a_part<const SHIPS: bool>(over: Over) {
     let (w, tokens) = (World::<SHIPS>::new(), gate::<_, SHIPS>(Few(0)));
     let (its, its_world) = (tokens.clone(), w.clone());
-    let ends: Last = Box::new(move |at| match over {
+    first_comes::<SHIPS>(move |at| match over {
         Over::Granted => adds(&its, at),
         Over::Killed => its_world.kill(0),
     });
-    let (first, _) = Parts::<SHIPS>::in_so_many(1, Some(ends));
-    // SAFETY: it's new, and it stays until its last part.
-    unsafe { Loom::<SHIPS>::drain_list(|list| list.push_rest(first)) };
     let done = has_to_finish::<SHIPS>(3);
     let got = tokens.wait(&mut top(), &w.me(0), (), FOREVER);
     let by_then = done.load(Relaxed);
@@ -289,4 +293,23 @@ fn its_wait_is_over_after_a_part<const SHIPS: bool>(over: Over) {
     }
     finishes::<_, Loom<SHIPS>>(&mut top());
     assert_eq!(done.load(Relaxed), 3, "how many parts are done")
+}
+/// The first part ends the wait, and somebody kills the thread at any moment. If it has gone on with its call by then, the kill changes nothing for
+/// what it has left: that comes at the call's end.
+fn a_kill_comes_behind_a_grant<const SHIPS: bool>() {
+    let (w, tokens) = (World::<SHIPS>::new(), gate::<_, SHIPS>(Few(0)));
+    let its = tokens.clone();
+    first_comes::<SHIPS>(move |at| adds(&its, at));
+    let done = has_to_finish::<SHIPS>(2);
+    let killer = go!([w] w.kill(0));
+    let got = tokens.wait(&mut top(), &w.me(0), (), FOREVER);
+    finishes::<_, Loom<SHIPS>>(&mut top());
+    join(killer);
+    assert_eq!(done.load(Relaxed), 2, "how many parts are done");
+    let left = tokens.with(&mut top(), |few, _| few.0);
+    assert_eq!(
+        left,
+        u32::from(got.is_err()),
+        "I4: a token was lost or made up"
+    )
 }

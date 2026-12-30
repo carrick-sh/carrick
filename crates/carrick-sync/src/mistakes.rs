@@ -646,6 +646,10 @@ carrick_wire::mistakes! {
     /// A thread is killed after a part, and leaves the others for later.
     AKilledOneStops => ["carrick-sync model::rest::many::a_kill_doesnt_end_the_finishing" says "a killed one does them all",
         "carrick-sync model::rest::ships::a_kill_doesnt_end_the_finishing" says "a killed one does them all"];
+    /// A thread goes on with its call after a part, and before it does, it asks again whether its wait is over. A kill comes in between, and turns the
+    /// answer round.
+    TheDoorIsAskedTwice => ["carrick-sync model::rest::many::a_kill_comes_behind_a_grant" says "REST: a thread goes to sleep, and has something to finish",
+        "carrick-sync model::rest::ships::a_kill_comes_behind_a_grant" says "REST: a thread goes to sleep, and has something to finish"];
     /// Nobody looks first whether there is anything to finish. So each sleep pays for a door that it doesn't need.
     EverySleepGoesThroughTheDoor => ["carrick-ladder a_reader_with_nothing_to_finish_looks_once" says "BeforeItLeft { looks: "];
     /// Whoever finishes what it has let go stops after one part.
