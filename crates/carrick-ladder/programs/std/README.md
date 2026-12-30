@@ -71,6 +71,10 @@ Slice 5.9's descriptor programs (`clone3pidfdsig`, `clone3signalflight`, `eventf
 
 Slice 5's signal programs (`bsd_signal_xlate`, `execsig`, `killreap`, `killrt`, `pendingunblock`, `pidnsinitsig`, `saresethand`, `selfraise`, `sigchld`, `siginfo`, `signalexit`, `sigpairrace`, `sigqueueusr1`, `sigreenter`, `sigunblockpending`, `xprocsigign`, from `early-tests/slice5a`) live in `../std-slice5-signals.x86_64.tar.xz` and `../std-slice5-signals.aarch64.tar.xz`, all already passing on carrick (`Due::AlreadyIn(Slice(5))`).
 
+Slice 5's process and memory programs (`brkbeyondbreak`, `childrusage`, `childsubreaper`, `cloneexitsig`, `execvereset`, `forkchildkernelcow`, `forkexecstorm`, `forkprotectexec`, `forksleepfork`, `maskfork`, `nxwritableimage`, `pidnswait`, `procladder`, `procladder_mt`, `procstatstate`, `setpgidparentgroup`, `timeschildren`, `tlbibroadcast`, `vforkpid`, `windowcoherence`, from `early-tests/slice5c`) live in `../std-slice5-procs.x86_64.tar.xz` and `../std-slice5-procs.aarch64.tar.xz`. What we changed:
+
+- **`childrusage` spins until `getrusage(RUSAGE_SELF)` reports positive user time** (capped at 500 ms of process CPU time) instead of 50 ms of `CLOCK_PROCESS_CPUTIME_ID`, which could be consumed by system time under `ptrace`.
+
 ## Three of our own
 
 `first_mutex`, `mutex_rounds` and `trees` aren't from the old carrick. They are here because they need a C library: the first two ask for musl's threads and its mutex, and the last one for its allocator, which has one lock for all threads. `mutex_rounds` is `first_mutex` with few steps, for whoever wants a million rounds of it. Their files are in slice 4's archives.

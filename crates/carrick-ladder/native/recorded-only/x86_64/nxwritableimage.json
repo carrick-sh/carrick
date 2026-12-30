@@ -1,0 +1,41 @@
+{
+  "program": "nxwritableimage",
+  "arch": "x86_64",
+  "program_sha256": "4ef2467c16d988fce6644449787e460dc52a9e5ecbcd89012fcd24c7ae08e1a3",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 681,
+  "stdout_sha256": "493a908b167e21ca79c5d701b4925b82cba1ae995a9ac3fe71c5606e83c2a3d3",
+  "stdout": "first_data_exec signal=11 code=2\nfirst_bss_exec signal=11 code=2\nfirst_stack_exec signal=11 code=2\nfirst_brk_heap_exec signal=11 code=2\nfirst_malloc_heap_exec signal=11 code=2\nfirst_mmap_rw_exec signal=11 code=2\nchild_data_exec signal=11 code=2\nchild_bss_exec signal=11 code=2\nchild_stack_exec signal=11 code=2\nchild_brk_heap_exec signal=11 code=2\nchild_malloc_heap_exec signal=11 code=2\nchild_mmap_rw_exec signal=11 code=2\nchild_status=0\nafter_exec_data_exec signal=11 code=2\nafter_exec_bss_exec signal=11 code=2\nafter_exec_stack_exec signal=11 code=2\nafter_exec_brk_heap_exec signal=11 code=2\nafter_exec_malloc_heap_exec signal=11 code=2\nafter_exec_mmap_rw_exec signal=11 code=2\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "aef68d11b125f30cbb6114c4a93138544d557ba7ac96ec317e32a4d809326964",
+    "noticed": [
+      1,
+      7,
+      9,
+      10,
+      11,
+      12,
+      13,
+      57,
+      59,
+      61,
+      158
+    ],
+    "unnoticed": [
+      14,
+      131,
+      218
+    ]
+  }
+}
