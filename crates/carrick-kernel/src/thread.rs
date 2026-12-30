@@ -6,10 +6,12 @@ use crate::{
     trace::{count, trace},
     worked::{Share, Usage},
 };
-use carrick_arch::{Access, Arch, CpuId, PAGE, Rights, Ticks, Trap, UserOp, UserRegs, UserVa};
+use carrick_arch::{
+    Access, Arch, CpuId, Left, PAGE, Rights, Ticks, Trap, UserOp, UserRegs, UserVa,
+};
 use carrick_mem::{
-    AccessError, Bytes, NotTaken, Note, Pool, Pooled, Ref, Refusal, Space, SpaceNr, Staying, Sys,
-    TakeError, TouchError, Transfer, Unfilled, UserRange, Whose,
+    AccessError, Bytes, NoAccess, NotTaken, Note, Pool, Pooled, Ref, Refusal, Space, SpaceNr,
+    Staying, Sys, TakeError, TouchError, Transfer, Unfilled, UserRange, Whose,
 };
 use carrick_sync::{
     Alert, Alerts, At, AtomPtr, AtomU64, Current, Drain, Gate, Keep, Killed, Law, Level, Locked,
@@ -664,8 +666,8 @@ impl<'a, S: Sys> Cx<'a, S> {
         }
         drop(copied);
         if wrong!(ChildSkipsTheLook) {
-            let trap = S::A::enter_user(self.regs());
-            self.see_to(trap)
+            let left = S::A::enter_user(self.regs());
+            self.see_to(left)
         }
         true
     }
@@ -738,14 +740,14 @@ impl<'a, S: Sys> Cx<'a, S> {
             if !wrong!(NobodySaysThatItGoesIn) {
                 self.thread.share.goes_in(now)
             }
-            let trap = S::A::enter_user(self.regs());
+            let left = S::A::enter_user(self.regs());
             let now = S::A::now();
             trace::<S>(now, Event::LeaveUser, self.regs().pc(), 0);
             if !wrong!(NobodySaysThatItComesOut) {
                 self.thread.share.comes_out(now)
             }
-            left_at = LeftAt::of(&trap);
-            self.see_to(trap)
+            left_at = LeftAt::of(&left.trap);
+            self.see_to(left)
         }
     }
     /// After the last look at the thread's word, nothing sleeps and nothing clears `pending`. So whoever tells
@@ -801,7 +803,13 @@ impl<'a, S: Sys> Cx<'a, S> {
             }
         }
     }
-    fn see_to(&mut self, trap: Trap) {
+    /// Its role sees to a mistake of the program's. The thread is in no call meanwhile, and `/proc` says so.
+    fn has_trouble(&mut self, trouble: Trouble) {
+        self.thread.not_in_call.store(1, Relaxed);
+        self.program.role.trouble(self, trouble);
+        self.thread.not_in_call.store(0, Relaxed);
+    }
+    fn see_to(&mut self, Left { trap, cause }: Left) {
         let role = &self.program.role;
         match trap {
             Trap::Syscall { imm } => {
@@ -836,23 +844,38 @@ impl<'a, S: Sys> Cx<'a, S> {
                             self.thread.share.has_got_a_page()
                         }
                     }
-                    Err(TouchError::PastTheEnd) if !wrong!(TheEndIsAFault) => {
-                        self.thread.not_in_call.store(1, Relaxed);
-                        role.trouble(self, Trouble::PastTheEnd { va, access });
-                        self.thread.not_in_call.store(0, Relaxed);
+                    Err(TouchError::PastTheEnd) => {
+                        if wrong!(TheEndIsAFault) {
+                            let why = NoAccess::NothingThere;
+                            self.has_trouble(Trouble::Memory {
+                                va,
+                                access,
+                                why,
+                                cause,
+                            });
+                            return;
+                        }
+                        self.has_trouble(Trouble::PastTheEnd { va, access, cause })
                     }
-                    Err(TouchError::Fault | TouchError::PastTheEnd) => {
+                    Err(TouchError::Fault(why)) => {
                         if !wrong!(FaultEndsNobody) {
-                            self.thread.not_in_call.store(1, Relaxed);
-                            role.trouble(self, Trouble::Memory { va, access });
-                            self.thread.not_in_call.store(0, Relaxed);
+                            self.has_trouble(Trouble::Memory {
+                                va,
+                                access,
+                                why,
+                                cause,
+                            })
                         }
                     }
                     Err(TouchError::Killed(_)) => {} // it won't go on
                     Err(TouchError::NoMemory) if wrong!(NoMemoryIsAFault) => {
-                        self.thread.not_in_call.store(1, Relaxed);
-                        role.trouble(self, Trouble::Memory { va, access });
-                        self.thread.not_in_call.store(0, Relaxed);
+                        let why = NoAccess::NothingThere;
+                        self.has_trouble(Trouble::Memory {
+                            va,
+                            access,
+                            why,
+                            cause,
+                        })
                     }
                     Err(TouchError::NoMemory) if wrong!(NoMemoryEndsNobody) => {}
                     // Whoever needed the page dies of it, until slice 5 picks a better victim.
@@ -872,11 +895,7 @@ impl<'a, S: Sys> Cx<'a, S> {
                     }
                 }
             }
-            Trap::Fault(fault) => {
-                self.thread.not_in_call.store(1, Relaxed);
-                role.trouble(self, Trouble::Cpu(fault));
-                self.thread.not_in_call.store(0, Relaxed);
-            }
+            Trap::Fault(fault) => self.has_trouble(Trouble::Cpu(fault, cause)),
             Trap::Pending if wrong!(ProgramHidesTheClock) => {
                 S::A::cpu().pending.swap(0, SeqCst);
             }
@@ -1125,7 +1144,7 @@ fn user_u32_in<S: Sys>(
                 done.map_err(|why| match why {
                     TouchError::Killed(why) => AccessError::Killed(why),
                     TouchError::NoMemory => AccessError::NoMemory,
-                    TouchError::Fault | TouchError::PastTheEnd => AccessError::Fault { done: 0 },
+                    TouchError::Fault(_) | TouchError::PastTheEnd => AccessError::Fault { done: 0 },
                 })?;
                 Ok(None)
             },

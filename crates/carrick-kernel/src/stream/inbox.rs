@@ -107,19 +107,21 @@ impl Inbox {
         low_half(queued)
     }
     /// Somebody wants bytes, and there are none. Nobody asks the host before that. If something is out already, whoever wants
-    /// some gets those.
-    pub fn want(&mut self) {
+    /// some gets those. True if that is new, so that somebody may have to ask now.
+    pub fn want(&mut self) -> bool {
         self.wants(Wanted::Some)
     }
     /// Somebody counts what is there, and may do so until there is enough. So they want more also if there is something. Whoever only
     /// waits for any bytes says [`want`](Inbox::want).
-    pub fn want_more(&mut self) {
+    pub fn want_more(&mut self) -> bool {
         self.wants(Wanted::More)
     }
-    fn wants(&mut self, what: Wanted) {
+    fn wants(&mut self, what: Wanted) -> bool {
+        let before = self.wanted;
         if self.asked == 0 || wrong!(WantsMoreThanItsAnswer) {
-            self.wanted = self.wanted.max(what)
+            self.wanted = before.max(what)
         }
+        self.wanted != before || wrong!(EveryWishIsNew)
     }
     /// What to ask for now, if anything. Whoever acts on it has the stream's slot in its hand: that is the proof that nothing is
     /// out.
@@ -272,7 +274,7 @@ mod tests {
                         }
                         inbox.took(some)
                     }
-                    Found::Nothing => inbox.want(),
+                    Found::Nothing => _ = inbox.want(),
                     end @ (Found::Over | Found::Broken(_)) => {
                         panic!("seed {seed}: nobody has ended it: {end:?}")
                     }
@@ -294,6 +296,17 @@ mod tests {
         inbox.want();
         inbox.hear(bytes(3));
         assert_eq!(inbox.ask(), None, "nobody has read those");
+    }
+    /// A `poll` may have one input in its list very many times. Only the first of them makes the gate look for somebody who asks.
+    #[test]
+    fn a_wish_is_new_only_once() {
+        let mut inbox = Inbox::new(8);
+        assert!(inbox.want(), "the first one");
+        assert!(!inbox.want(), "one after the other");
+        assert!(inbox.want_more(), "more than that");
+        assert!(!inbox.want(), "one after more than that");
+        assert!(inbox.ask().is_some());
+        assert!(!inbox.want(), "it's asked already")
     }
     /// With a socket somebody may want more before all has been read.
     #[test]
@@ -317,11 +330,11 @@ mod tests {
             for (there, room) in [(0, 32), (3, 29), (16, 16), (17, 15), (30, 2)] {
                 inbox.hear_up_to(there);
                 if others_before {
-                    inbox.want()
+                    inbox.want();
                 }
                 inbox.want_more();
                 if others_after {
-                    inbox.want()
+                    inbox.want();
                 }
                 let first = Position(there.into());
                 assert_eq!(
