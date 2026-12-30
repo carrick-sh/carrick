@@ -1971,6 +1971,13 @@ impl<S: Sys> Member<S> {
         to: signal::To,
         from: signal::Brings,
     ) -> Result<bool, signal::NotSent> {
+        #[cfg(carrick_planted)]
+        if wrong!(AKillLooksTwice)
+            && let Whom::One(one) = whom
+            && (self.family.known).with(at, |known, _| known.find(Tid::first_of(one)).is_none())
+        {
+            return Ok(false);
+        }
         let highest = must(Pid::new(HIGHEST), IS_A_NUMBER);
         let mut anybody = false;
         let mut means = None;
