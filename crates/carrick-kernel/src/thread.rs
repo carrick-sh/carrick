@@ -228,11 +228,6 @@ impl<S: Sys> Thread<S> {
     pub fn post<H: Level>(&self, at: &mut At<'_, H>, bit: Alert) {
         self.word.post(at, bit)
     }
-    /// Whether it has heard yet that it has to go: for a personality's planted mistake.
-    #[cfg(carrick_planted)]
-    pub fn has_heard_its_kill(&self) -> bool {
-        self.word.alive().is_err()
-    }
     pub(crate) fn word(&self) -> &Word<S> {
         &self.word
     }

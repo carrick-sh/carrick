@@ -33,9 +33,12 @@ use core::{
     sync::atomic::Ordering::Relaxed,
 };
 
-// The path is for the models, which compile this file by its own.
+// The paths are for the models, which compile this file by its own.
+#[path = "family/news.rs"]
+mod news;
 #[path = "family/stop.rs"]
 mod stop;
+use news::HaltNews;
 pub(crate) use stop::Look;
 use stop::{Heard, ToldOfAChild};
 
@@ -4133,8 +4136,8 @@ impl<S: Sys> Children<S> {
     }
     /// It stands, or goes on. That takes the place of what nobody has asked for yet: wait(2). If another parent is just leaving it these, whoever
     /// sleeps hears of it once that one [has left](Children::orphans_are_here).
-    fn does(&mut self, pid: Pid, life: Life) {
-        let child = self.lives(pid, life);
+    fn does(&mut self, pid: Pid, news: &HaltNews<'_>) {
+        let child = self.lives(pid, news.life());
         self.news.child = self.is_here(child.turn).then_some(OfAChild {
             pid,
             child,

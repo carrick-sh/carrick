@@ -394,6 +394,11 @@ carrick_wire::mistakes! {
         "carrick-guest-linux family::tests::sigcont_comes_before_all_stand" says "who looks after SIGCONT"];
     /// Some threads stood when SIGCONT came, and the parent hears nothing.
     AStopCutShortIsUnheard => [
+        "carrick-guest-linux family::tests::sigcont_comes_before_all_stand" says "SIGCHLD if so many stood",
+        "carrick-guest-linux stops::many::a_stop_is_cut_short_in_an_execve" says "a thread sleeps for ever",
+        "carrick-guest-linux stops::ships::a_stop_is_cut_short_in_an_execve" says "a thread sleeps for ever"];
+    /// The same, and SIGCHLD says that the child goes on. Real Linux says that it has stopped.
+    AStopCutShortSaysItGoesOn => [
         "carrick-guest-linux family::tests::sigcont_comes_before_all_stand" says "SIGCHLD if so many stood"];
     /// The same, and a wait says that the child stands. It runs.
     AStopCutShortStands => [
