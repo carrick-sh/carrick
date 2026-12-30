@@ -502,6 +502,10 @@ carrick_wire::mistakes! {
             says "it didn't stop",
         "carrick-sync model::objects::stops::many::gate_replaced_and_checked"
             says "it didn't stop"];
+    /// The first one of a queue leaves, and the next one doesn't hear which queue this is. So nobody finds the objects behind it.
+    TheFirstTakesTheNumberAlong => ["carrick-sync gate::looks::whoever_leaves_looks_at_one" says "O4: a node isn't in this gate's queue"];
+    /// Whoever leaves is looked for from the front of its queue, however many stand before it.
+    WhoeverLeavesIsLookedFor => ["carrick-sync gate::looks::whoever_leaves_looks_at_one" says "how many left, and looks for one"];
     /// An object that joins a gate that is ready for it isn't noticed.
     ObjectNobodyChecks => ["carrick-sync model::objects::many::object_enrols_as_it_becomes_ready"
         says "I2: somebody waits for what is there"];
@@ -663,4 +667,32 @@ carrick_wire::mistakes! {
         "carrick-sync model::rest::ships::a_wake_between_two_parts" says "a thread sleeps for ever",
         "carrick-sync model::line::many::the_first_in_line_has_a_rest" says "a thread sleeps for ever",
         "carrick-sync model::line::ships::the_first_in_line_has_a_rest" says "a thread sleeps for ever"];
+    /// Whoever has changed a gate looks at the first few, and at nobody else.
+    TheRestIsForgotten => ["carrick-sync model::rounds::many::a_change_reaches_all" says "a thread sleeps for ever",
+        "carrick-sync model::rounds::ships::a_change_reaches_all" says "a thread sleeps for ever"];
+    /// Something changes while another change is still on its way along the queue. Nobody goes back to those who have been looked at already.
+    ANewChangeIsTheOldRound => ["carrick-sync model::rounds::many::a_newer_change_takes_over" says "I2: somebody waits for what is there",
+        "carrick-sync model::rounds::ships::a_newer_change_takes_over" says "I2: somebody waits for what is there"];
+    /// One hold looks at all who are old, however many they are.
+    APortionIsAll => ["carrick-ladder a_byte_with_a_long_list_takes_short_holds" says "holds with 1000 lines",
+        "carrick-ladder poll_lists::a_wake_looks_at_a_portion_of_a_long_list" says "looks in one hold"];
+    /// Somebody joins who has just looked, and doesn't say so. So an old one stands behind those who have looked.
+    WhoeverComesIsOld => ["carrick-sync gate::looks::a_hold_looks_at_a_portion" says "I16: an old one stands behind one who has looked"];
+    /// Whoever was looked at stays in front, and hides all that are behind.
+    WhoeverIsLookedAtStaysInFront => ["carrick-sync model::rounds::many::one_comes_between_two_portions" says "I16: an old one stands behind one who has looked",
+        "carrick-sync model::rounds::ships::one_comes_between_two_portions" says "I16: an old one stands behind one who has looked"];
+    /// Somebody writes what is there already, and that counts as a change. So all who wait are looked at for nothing.
+    TheSameIsNews => ["carrick-sync gate::looks::a_hold_looks_at_a_portion" says "looks where nothing changes"];
+    /// Somebody else has changed the gate meanwhile, and goes over all who wait. The first one goes on all the same.
+    AnOldRoundGoesOn => ["carrick-sync gate::looks::a_hold_looks_at_a_portion" says "looks of an older change"];
+    /// A hold asks everybody about something else that has come, while a round is on its way. That counts as the round's own look.
+    AnyLookIsTheRounds => ["carrick-sync model::rounds::many::something_to_take_comes_between_two_portions" says "I2: somebody waits for what is there",
+        "carrick-sync model::rounds::ships::something_to_take_comes_between_two_portions" says "I2: somebody waits for what is there"];
+    /// Whoever has changed a gate goes from one portion to the next without a pause. So nobody else has that CPU until all have been looked at.
+    NobodyComesBetweenPortions => ["carrick-sync gate::looks::a_hold_looks_at_a_portion" says "pauses of a whole round"];
+    /// Somebody goes to the front of a queue in which objects wait, and doesn't get the queue's number.
+    ANewFirstHasNoNumber => ["carrick-sync gate::looks::an_object_leaves_behind_a_new_first_one" says "O4: a node isn't in this gate's queue"];
+    /// A thread drains while it has something to finish, and nobody notices that at its next long sleep.
+    ADrainForgetsTheRest => ["carrick-sync model::rest::many::a_drain_and_then_a_long_sleep" says "a thread sleeps for ever",
+        "carrick-sync model::rest::ships::a_drain_and_then_a_long_sleep" says "a thread sleeps for ever"];
 }

@@ -5,17 +5,17 @@
 //! library's code. Only the few lines that go from there to a register or to a file are the model's.
 use super::{
     family::{
-        Its, LEAVES_AFTER, LEAVES_ONCE_TOLD, Leaves, Program, holds_back, leaves, leaves_with,
-        put_off, runs_where, runs_with_threads,
+        Its, LEAVES_AFTER, LEAVES_ONCE_TOLD, Leaves, Program, holds_back, leaves, leaves_now,
+        leaves_with, put_off, runs_where, runs_with_threads, waits_by,
     },
-    linux_family::{Begins, Got, Look},
+    linux_family::{Begins, Got, Look, Wants},
     machine::{beside, join_all, on_pause, reach, run_the_last, runs_beside, wait_for},
     platform::{Loom, top, whole},
     signal::{ItsTimer, Nth, SIGNAL, Sender, To, WaitSignal},
 };
 use carrick_kernel::Cx;
 use carrick_linux_abi::{
-    ChildDid, ExitCode, FromArg, Pid, SigAction, Signal, Status, ThreadName, WaitOptions,
+    ChildDid, ExitCode, FromArg, Pid, SigAction, Signal, Status, ThreadName, Tid, WaitOptions,
     WaitidOptions, Whom,
 };
 use carrick_sync::{Alert, Alerts, At, Ended, Top, Until, wait_any};
@@ -40,6 +40,7 @@ carrick_kernel::scenarios! {
     a_wait_for_all_news_behind_a_kill = is_killed_and_nobody_has_asked::<{ WUNTRACED | WCONTINUED }, 2, SHIPS>, Some(0);
     an_heir_gets_old_news_behind_a_kill = an_heir_gets_old_news::<SHIPS>, Some(0);
     two_threads_wait_for_one_stop = two_wait_for_one_stop::<SHIPS>, Some(0);
+    a_wait_beside_one_that_lost_its_sleep = beside_a_lost_sleep::<SHIPS>, Some(1);
     a_stop_beside_a_wait_for_a_turn = beside_a_turn::<SHIPS>, Some(0);
     a_stop_beside_a_fork_that_begins_again = beside_a_fork::<SHIPS>, Some(0);
     a_stop_beside_an_execve = beside_an_execve::<SHIPS>, Some(0);
@@ -716,6 +717,116 @@ fn two_wait_for_one_stop<const SHIPS: bool>() {
             [ChildDid::Stopped(STOP), ENDS],
             "what the two hear"
         );
+        leaves(cx, its)
+    })
+}
+/// The parent's first thread sleeps in a wait for a stop. A signal ends that sleep, and before the thread has left the queue, its child stops. So
+/// somebody looks for it, finds the stop, and can't tell it. Between the two another child has ended, and the parent's second thread asks for that one
+/// and doesn't sleep. Whenever it does, it hears of its own child, or that it's not yet over.
+///
+/// The forced switch comes while the second thread asks. All before and after that runs in one order, or this would take minutes.
+fn beside_a_lost_sleep<const SHIPS: bool>() {
+    const SLEEPS_SOON: u32 = 1;
+    const ASKS_NOW: u32 = 2;
+    const HAS_ASKED: u32 = 3;
+    std::thread_local! {
+        /// Who has only its family still to leave.
+        static ENDS_NOW: Cell<Option<Leaves>> = const { Cell::new(None) };
+        static SLEEPS: Cell<Option<Tid>> = const { Cell::new(None) };
+        static MEANS: Cell<Option<Pid>> = const { Cell::new(None) };
+        static HEARD: Cell<Option<Got>> = const { Cell::new(None) };
+    }
+    const WNOHANG: u64 = 1;
+    const NEWS: Signal = Signal::SIGUSR1;
+    loom::stop_exploring();
+    runs_with_threads::<SHIPS>(|cx, its| {
+        HEARD.set(None);
+        SLEEPS.set(Some(its.called().tid()));
+        let catches = SigAction {
+            handler: 0x1000.into(),
+            ..SigAction::NONE
+        };
+        (its.member().signals).wants(&mut cx.at, NEWS, catches);
+        let ends = its.forks(cx, leaves);
+        MEANS.set(Some(ends));
+        ENDS_NOW.set(put_off(run_the_last::<SHIPS>).pop());
+        let stops = its.forks(cx, |cx, its| {
+            if its.calls_before() > 0 {
+                return leaves(cx, its);
+            }
+            wait_for::<SHIPS>(ASKS_NOW);
+            let sent = (its.member()).sends_to_one(
+                &mut cx.at,
+                (None, SLEEPS.get().expect("the parent's first thread")),
+                Some(NEWS),
+                Sender::ToOneThread(its.member().pid()).into(),
+            );
+            assert_eq!(sent, Ok(true), "the parent is there");
+            drop(leaves_now(ENDS_NOW.take().expect("one has ended")));
+            stops_itself(cx, its)
+        });
+        runs_beside::<SHIPS>();
+        has_another(cx, its, |cx, its| {
+            let how = WaitOptions::from_arg(WNOHANG).expect("a good one");
+            let whom = Whom::One(MEANS.get().expect("the first child"));
+            wait_for::<SHIPS>(SLEEPS_SOON);
+            loom::explore();
+            reach::<SHIPS>(ASKS_NOW);
+            HEARD.set(Some(waits_by(
+                its.member(),
+                cx,
+                its.called().nth(),
+                whom,
+                how,
+            )));
+            loom::stop_exploring();
+            reach::<SHIPS>(HAS_ASKED);
+            cx.end_thread(WELL.into())
+        });
+        let how = WaitOptions::from_arg(WUNTRACED).expect("a good one");
+        let (whom, by) = (Whom::One(stops), Nth::FIRST);
+        reach::<SHIPS>(SLEEPS_SOON);
+        let first = loop {
+            match its
+                .member()
+                .waits(&mut cx.at, &cx.me, Wants { whom, how, by })
+            {
+                Ok(got) => break got,
+                Err(_) => {
+                    assert!(cx.me.word().take_attention() != Alerts::NONE, "a signal");
+                    wait_for::<SHIPS>(HAS_ASKED)
+                }
+            }
+        };
+        // The signal may have come behind the stop's news.
+        cx.me.word().take_attention();
+        let Got::Child(who, did, _) = first else {
+            panic!("a child stops")
+        };
+        assert_eq!(
+            (who, did),
+            (stops, ChildDid::Stopped(STOP)),
+            "whose child stops"
+        );
+        wait_for::<SHIPS>(HAS_ASKED);
+        goes_on(cx, its, stops);
+        let mut left = match HEARD.take().expect("it has asked") {
+            Got::Child(who, did, _) => {
+                assert_eq!((who, did), (ends, ENDS), "whom a wait means");
+                vec![stops]
+            }
+            Got::NotYet => vec![ends, stops],
+            Got::Nobody => panic!("the child is there until somebody hears of it"),
+        };
+        while !left.is_empty() {
+            let (who, did) = hears(cx, its, 0);
+            let place = left
+                .iter()
+                .position(|one| *one == who)
+                .expect("one end for each");
+            left.remove(place);
+            assert_eq!(did, ENDS, "how a child ends")
+        }
         leaves(cx, its)
     })
 }

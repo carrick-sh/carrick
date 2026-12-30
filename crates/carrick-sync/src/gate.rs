@@ -23,6 +23,10 @@ use core::{
 
 #[cfg(test)]
 pub(crate) mod looks;
+mod rounds;
+pub use rounds::{
+    A_PORTION, AlsoInRounds, Beside, Counts, InRounds, OnlyLooks, Round, RoundNr, Rounds,
+};
 
 /// Whether a gate's queue still holds any waiter when a hold ends.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -55,7 +59,7 @@ enum Stand {
 pub trait State: Send + 'static {
     /// Atomic state kept beside the gate's lock so fast paths can read or update it without taking the lock.
     /// Most states keep all their data inside `self` and use `()`.
-    type Shared: Sync + Default;
+    type Shared: Beside;
     type Want: Copy + Debug + Send;
     type Got: Send;
     const NAME: &'static str;
@@ -241,6 +245,11 @@ impl<T: State, L: Spin, P: Platform> Waiting<T, L, P> {
         unsafe { place.inner(|i| i.waiter = Some((who, want))) };
         // SAFETY: the caller's.
         unsafe { self.link(home, place, want) }
+        // SAFETY: it has just joined.
+        unsafe { self.has_looked(&home.shared, place) }
+        if matches!(who, Who::Object(_)) {
+            self.queue.knows(place)
+        }
         self.state.comes(&want)
     }
     /// The same where it says.
@@ -292,7 +301,7 @@ impl<T: State, L: Spin, P: Platform> Waiting<T, L, P> {
     unsafe fn gives_up(&mut self, shared: &T::Shared, place: &Place<T, L, P>) -> bool {
         let was_first = self.is_fifo_head(place);
         // SAFETY: the caller's.
-        let (is_there, waiter) = unsafe { place.inner(|i| (i.linked, i.waiter)) };
+        let (is_there, waiter) = (place.is_linked(), unsafe { place.inner(|i| i.waiter) });
         // SAFETY: the caller's.
         unsafe { self.queue.unlink(place, self.state.crowd()) };
         if !T::KNOWS_ITS_LINE || !is_there {
@@ -400,13 +409,21 @@ impl<T: State, L: Spin, P: Platform> Waiting<T, L, P> {
         // SAFETY: the caller's.
         unsafe { self.queue.unlink(place, self.state.crowd()) }
     }
-    /// True if `place` is linked in this gate's queue. Only compares pointers.
+    /// `place` is an object's. True if it is in this gate's queue: [`Queue::has`].
     pub(crate) fn has(&self, place: &Place<T, L, P>) -> bool {
         self.queue.has(place)
     }
 
-    /// The law: nobody is left waiting for something that is already true.
+    /// The law: nobody is left waiting for something that is already true. Whoever changes a state that [`OnlyLooks`] sees to that in
+    /// [rounds](Gate::changes), and no other hold changes it.
     pub(crate) fn settle(&mut self, shared: &T::Shared, at: &mut At<'_, L>) {
+        #[cfg(carrick_planted)]
+        let is_late = self.catches_up;
+        #[cfg(not(carrick_planted))]
+        let is_late = false;
+        if T::Shared::COUNTS_CHANGES && !is_late {
+            return;
+        }
         #[cfg(carrick_planted)]
         if self.late || core::mem::take(&mut self.lawless) {
             return;
@@ -467,6 +484,10 @@ impl<T: State, L: Spin, P: Platform> Waiting<T, L, P> {
                 // SAFETY: we hold the lock, and it is in our queue.
                 let (who, want) = unsafe { place.waiter() };
                 if !self.state.ready(shared, &want) {
+                    if wrong!(AnyLookIsTheRounds) {
+                        // SAFETY: as above.
+                        unsafe { place.inner(|i| i.seen = shared.now()) }
+                    }
                     let fifo = T::FIFO && !wrong!(FifoSkipsFirst);
                     let sorted = if T::SORTED {
                         !wrong!(SortedScansAll)
@@ -546,7 +567,7 @@ impl<T: State, L: Spin, P: Platform> Waiting<T, L, P> {
                 // — woken first, then killed — are valid).
                 false => {
                     // SAFETY: we hold the lock, and `place` stays valid until the thread leaves.
-                    if unsafe { place.is_rearmable() } && !wrong!(WakeSkipsRearmable) {
+                    if place.is_rearmable() && !wrong!(WakeSkipsRearmable) {
                         let got = self.state.take(shared, &want);
                         // SAFETY: as above.
                         unsafe { place.inner(|i| i.got = Some(got)) };
@@ -598,11 +619,20 @@ impl<T: State, L: Spin, P: Platform> Waiting<T, L, P> {
         let (mut next, mut before) = (self.queue.first(), None);
         let mut long = 0;
         let mut before_want = None;
+        let mut all_have_looked = false;
         while let Some(place) = next {
             // SAFETY: we hold the lock, and it is in our queue.
             let (_, want) = unsafe { place.waiter() };
             let first = self.queue.first().is_some_and(|f| ptr::eq(f, place));
-            let overlooked = self.state.ready_for_audit(shared, &want) && (!T::FIFO || first);
+            let is_old = self.is_old(shared, place);
+            check(
+                !(is_old && all_have_looked),
+                "I16: an old one stands behind one who has looked",
+            );
+            all_have_looked = !is_old;
+            // Whoever made the change is on the way to all that are old.
+            let overlooked =
+                !is_old && self.state.ready_for_audit(shared, &want) && (!T::FIFO || first);
             check(!overlooked, "I2: somebody waits for what is there");
             let due = as_ticks::<T>(&want);
             check(before <= due, "I2: a clock's queue is out of order");
@@ -981,12 +1011,19 @@ impl<T: State, L: Spin, P: Platform> Gate<T, L, P> {
     pub fn others_want_it(&self, at: &At<'_, L>) -> bool {
         self.inner.others_want_it(at)
     }
-    /// Looks at or changes the state. Waiters it satisfies are granted before the lock opens.
+    /// Looks at or changes the state. Waiters it satisfies are granted before the lock opens. Where everybody [only looks](OnlyLooks), this
+    /// isn't for anybody.
     pub fn with<H: Level, R>(
         &self,
         at: &mut At<'_, H>,
         f: impl FnOnce(&mut T, &mut At<'_, L>) -> R,
     ) -> R {
+        const {
+            check(
+                !T::Shared::COUNTS_CHANGES,
+                "a gate where everybody only looks is changed in rounds",
+            )
+        };
         let r = self.hold(at, |w, at| f(&mut w.state, at));
         #[cfg(carrick_planted)]
         if wrong!(GrantOutsideLock) {
@@ -1915,7 +1952,7 @@ fn rearm_in_place<T: State, L: Spin, P: Platform, H: Level>(
                 return None;
             }
             // SAFETY: we hold the lock of its home.
-            let (linked, got) = unsafe { place.inner(|i| (i.linked, i.got.take())) };
+            let (linked, got) = (place.is_linked(), unsafe { place.inner(|i| i.got.take()) });
             if let Some(got) = got {
                 return Some(Rearm::Granted(got));
             }
