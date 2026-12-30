@@ -1,0 +1,44 @@
+{
+  "program": "signalfd_wakes",
+  "arch": "aarch64",
+  "program_sha256": "669854ac4ec0578bf554e4c4ccdfc4517b9d37e0f45256e30a5e42452970cea5",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 476,
+  "stdout_sha256": "51ec71d899a7efe7cdd5fafc545ad3c3754181c7a2b2ed4220a6f030ef4b7a86",
+  "stdout": "SIGUSR1 waits, and isn't in the set. Now another thread puts it in\n  poll 1\n  read 10\na child does it, and then its parent gets SIGUSR2\n  poll 101\n  read 110\none signal, and two threads\n  in poll, each says 1\n  in poll, each says 1\n  in read, each gets one of two 10\n  in read, each gets one of two 10\n    another read -11\na read sleeps, and its thread doesn't hold the signal back\n  it has a handler. read 10\n    heard 0\n  it's ignored by default. read, after SIGUSR2 too 12\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "e6dcfb53268a885d55cc7310000f2fff0693fe7f77c54b27ddc822131e100934",
+    "noticed": [
+      56,
+      57,
+      59,
+      63,
+      64,
+      73,
+      74,
+      98,
+      124,
+      129,
+      130,
+      134,
+      135,
+      172,
+      178,
+      220,
+      222,
+      260
+    ],
+    "unnoticed": []
+  }
+}
