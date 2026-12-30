@@ -116,7 +116,7 @@ impl Says {
             ..0 => Says::SenderAndValue,
             0 => Says::Sender,
             _ if code <= highest => its_own,
-            ..=6 => Says::Ready,
+            1..=6 => Says::Ready,
             _ => Says::Sender,
         }
     }
