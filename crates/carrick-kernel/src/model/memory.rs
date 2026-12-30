@@ -13,8 +13,8 @@ use super::{
 use crate::drain_here;
 use carrick_arch::{Access, CpuId, PAGE, Pages, Rights, UserVa, VaRange};
 use carrick_mem::{
-    Allowed, Buffer, Bytes, Counted, Goes, Leaves, MapError, Mapped, Mark, NewMapping, Owner,
-    Picked, PocketCpus, Ref, Space, Sys, TakeError, Transfer, UserRange,
+    Allowed, Array, Buffer, Bytes, Counted, Goes, Leaves, MapError, Mapped, Mark, NewMapping,
+    Owner, Picked, PocketCpus, Ref, Space, Sys, TakeError, Transfer, UserRange,
 };
 use carrick_wire::{Count, Racy};
 use loom::sync::atomic::{
@@ -80,6 +80,8 @@ scenarios! {
     own_pocket_is_emptied_before_wait = own_pocket_emptied_before_wait::<SHIPS>, None, None;
     a_long_run_asks_pockets = pocket_long_run::<SHIPS>, Some(2), Some(2);
     a_refusal_beside_pockets = pocket_program_ends::<SHIPS>, Some(2), Some(2);
+    a_piece_is_enough_for_whoever_waits = piece_is_enough::<SHIPS>, Some(1), Some(1);
+    a_page_is_cut_for_two = cut_for_two::<SHIPS>, Some(1), Some(1);
 }
 pub(super) type Frame<const SHIPS: bool> = Counted<Loom<SHIPS>>;
 pub(super) fn take<const SHIPS: bool>() -> Option<Frame<SHIPS>> {
@@ -170,6 +172,101 @@ fn beside_a_piece<const SHIPS: bool>() {
     let frame = take::<SHIPS>();
     assert!(frame.is_some(), "no memory, and it had heard of a frame");
     drop(frame);
+    over(all)
+}
+/// Two of these are a page.
+pub(super) const HALF_A_PAGE: usize = 2048;
+/// Somebody needs a piece of that size as a program that touches a page does: it can't go on without, and only a memory's end would help it.
+pub(super) fn needs_half_a_page<const SHIPS: bool>() -> Array<u8, Loom<SHIPS>> {
+    let mut piece = Array::new();
+    let done = piece.reserve_needed(&mut top(), HALF_A_PAGE);
+    assert!(done.is_ok(), "no memory, and a piece was there");
+    let end = (Loom::<SHIPS>::memory().frames).memories_that_end(&mut top());
+    assert_eq!(end, 0, "a memory ends, and a piece was there");
+    piece
+}
+/// A memory with one program, which would end if somebody had to.
+pub(super) fn could_end<const SHIPS: bool>() -> Ref<Space<Loom<SHIPS>>> {
+    let space = Space::<Loom<SHIPS>>::new(&mut top()).expect("one for its root, and two to cut");
+    space.is_for_one_more(&mut top());
+    space
+}
+/// The next CPU is the picker's. While a program lives, nobody has to end here.
+pub(super) fn picks_nobody<const SHIPS: bool>(world: &'static World<SHIPS>, cpu: usize) {
+    let frames = &Loom::<SHIPS>::memory().frames;
+    frames.somebody_picks(&mut top());
+    beside::<SHIPS>(move || {
+        let me = world.me(cpu);
+        runs(world.me(cpu));
+        loop {
+            let turn = frames.waits_until_dry(&mut top(), &me);
+            let chosen = Loom::<SHIPS>::memory().who_ends(&mut top().lend());
+            drain_here::<Loom<SHIPS>>(&mut top().lend());
+            match frames.marks(&mut top(), &me, turn, chosen) {
+                Picked::Ends(_) => panic!("a memory ends, and a piece was there"),
+                Picked::NobodyIsLeft => break,
+                Picked::IsOld(chosen) => drop(chosen),
+            }
+        }
+    })
+}
+/// The program ends by itself. Then nobody is left who could end, so the picker is through.
+pub(super) fn picker_is_through<const SHIPS: bool>(space: Ref<Space<Loom<SHIPS>>>) {
+    let owners = space.owners().clone();
+    owners.has_to_go(&mut top());
+    let _nobody_has_it = space.lets_go(&mut top());
+    drop(space);
+    owners.closes(&mut top());
+    drop(owners);
+    let frames = &Loom::<SHIPS>::memory().frames;
+    let its: Vec<_> = iter::from_fn(|| frames.take_needed(&mut top()).ok()).collect();
+    drop(its)
+}
+/// Somebody can't do without a piece of the heap. No piece is spare and no frame is free, but another CPU has a piece on its list, and nothing
+/// else. It brings no frame, because somebody has the other half of its page. The piece is enough, so nobody ends.
+fn piece_is_enough<const SHIPS: bool>() {
+    let (world, mut all) = with_free::<SHIPS>(4);
+    let space = could_end::<SHIPS>();
+    let half = || Bytes::<Loom<SHIPS>>::new(&mut top(), &[0; HALF_A_PAGE]).ok();
+    let mut pieces = vec![half().expect("a frame to cut")];
+    all.extend(iter::from_fn(take::<SHIPS>));
+    // From here on none is spare.
+    pieces.extend(iter::from_fn(half));
+    let last = pieces.pop();
+    assert!(!pieces.is_empty(), "somebody has the other half");
+    picks_nobody::<SHIPS>(world, 1);
+    beside::<SHIPS>(move || {
+        drop(last);
+        reach::<SHIPS>(1)
+    });
+    wait_for::<SHIPS>(1);
+    let piece = needs_half_a_page::<SHIPS>();
+    picker_is_through(space);
+    drop((piece, pieces));
+    over(all)
+}
+/// Two CPUs can't do without half a page, and a single frame is free. Whoever gets that cuts it, and the other half is enough for the other one.
+fn cut_for_two<const SHIPS: bool>() {
+    let (world, mut all) = with_free::<SHIPS>(4);
+    let space = could_end::<SHIPS>();
+    let half = || Bytes::<Loom<SHIPS>>::new(&mut top(), &[0; HALF_A_PAGE]).ok();
+    let mut pieces = vec![half().expect("a frame to cut")];
+    all.extend(iter::from_fn(take::<SHIPS>));
+    pieces.extend(iter::from_fn(half));
+    drop(all.pop());
+    drain_here::<Loom<SHIPS>>(&mut top().lend());
+    picks_nobody::<SHIPS>(world, 1);
+    let theirs = Arc::new(Mutex::new(None));
+    let its = theirs.clone();
+    beside::<SHIPS>(move || {
+        runs(world.me(2));
+        *its.lock().unwrap() = Some(needs_half_a_page::<SHIPS>());
+        reach::<SHIPS>(1)
+    });
+    let piece = needs_half_a_page::<SHIPS>();
+    wait_for::<SHIPS>(1);
+    picker_is_through(space);
+    drop((piece, theirs.lock().unwrap().take(), pieces));
     over(all)
 }
 

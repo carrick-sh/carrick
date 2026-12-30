@@ -6,7 +6,7 @@
 use crate::{
     Bytes, MemObject, Owners, Pool, Ref, Space, Stacks, Sys, Tally,
     free_list::{FreeList, check_poison, check_zeroed, poison},
-    heap::{Few, Pieces},
+    heap::{Few, Pieces, Size, Sizes},
     heap::{Heap, Room},
     list::SLOTS,
     live::{Ends, Live},
@@ -642,11 +642,14 @@ struct FreeFrames<S: Sys> {
     /// CPUs whose [`Pocket`] may hold something. Changed only under `free`'s lock.
     pockets: PocketCpus,
     line: Line,
+    /// The heap had a spare piece of these sizes as the first in line became that, or as a CPU has said since that its list or its pocket is
+    /// empty. Whoever hears of a piece that has gone meanwhile finds none, and gets in line again.
+    pieces: Sizes,
     /// How often pages have got a note so far that maybe nobody uses them.
     unused: CameAlong,
     /// A look that began at this count has found that nobody has such a page any more.
     all_used: CameAlong,
-    /// So many have found no memory and look for such pages just now. Whoever is through with that gets in line.
+    /// So many have found no memory and look for such pages just now, or cut a frame into pieces. Whoever has looked gets in line.
     ///
     /// Bare: a count of threads.
     looking: u32,
@@ -672,6 +675,11 @@ struct FreeFrames<S: Sys> {
 ///
 ///    A look has a count on the space that it is in. If that program ends meanwhile, all that it had goes with the look, on the CPU that
 ///    lets go of the space. So as a look is over, the first in line waits for that CPU too.
+///
+///    Whoever wants a piece of the heap stands here for a frame to cut, and a piece will do as well. So a CPU that says that its list or its
+///    pocket is empty also says of which sizes the heap has a spare piece ([`notes_pieces`](FreeFrames::notes_pieces)). The first in line goes
+///    then and looks for it. If somebody was faster, it gets in line again. Whoever takes a frame to cut it counts as somebody who looks until
+///    the pieces are there ([`has_cut`](Frames::has_cut)), because the next one may need no more than one of those.
 /// 4. **Who hears that there is no memory.** Whoever [can do without](Need::CanDoWithout), as soon as the line is dry. It undoes what it has
 ///    begun, and its program goes on. Nobody ends for that, and nothing is noted.
 /// 5. **Who ends.** Whoever [can't do without](Need::CantDoWithout) only waits. It never hears that its program has to end: that it's the
@@ -681,7 +689,7 @@ struct FreeFrames<S: Sys> {
 ///
 ///    Choosing takes many holds, and the line goes on meanwhile. So the hold that marks the memory [looks again](Frames::marks): whether the
 ///    same one is the first, whether the line is still dry, and whether that memory still has a program that could end. If not, the
-///    picker begins anew.
+///    picker begins anew. And if the heap has a spare piece by then that is enough for the first in line, that one goes on, and nobody ends.
 ///
 ///    It goes from the newest memory to the oldest. A fork or an `execve` may give the newest one its program once the picker has passed it,
 ///    and the old one may have gone before the picker is there. Then it has met neither, and there may be no
@@ -871,6 +879,8 @@ struct Asks {
     before_unused: bool,
     /// What it knows of pages that came along, unless it's killed.
     has_looked: Option<CameAlong>,
+    /// A piece of the heap of this size will do as well.
+    or_a_piece: Option<Size>,
 }
 /// It's out from now on. True if somebody may have had it before.
 type Found<S> = (Run<S>, bool);
@@ -881,6 +891,8 @@ enum Answer<S: Sys> {
     CheckUnused,
     /// There is nothing for it. But pages have come along with others since it looked for such.
     LooksAgain,
+    /// There is no frame, but the heap has or had a piece that will do.
+    LooksForAPiece,
     Refused,
     /// The picker's.
     IsDry(LineTurn),
@@ -924,7 +936,8 @@ impl<S: Sys> State for FreeFrames<S> {
                 } else {
                     self.pockets
                 };
-                (self.line).next(S::memory().frames.gives.load(Relaxed), pockets)
+                (self.line).next(S::memory().frames.gives.load(Relaxed), pockets);
+                self.notes_pieces()
             }
             Stood::Behind => self.line.one_less(),
         }
@@ -946,15 +959,11 @@ impl<S: Sys> State for FreeFrames<S> {
         }
         let looks_again =
             wish.has_looked.is_some_and(|seen| seen != self.unused) && !wrong!(OneLookIsEnough);
+        let has_a_piece = wish.or_a_piece.is_some_and(|size| self.pieces.has(size));
         is_there
             || looks_again
-            || match wish.wants {
-                Wants::AFrame { .. } => {
-                    let nobody_picks = !self.line.somebody_picks || wrong!(WhoeverAsksEnds);
-                    self.line.nobody_is_left || nobody_picks && self.is_dry()
-                }
-                Wants::IfThereIs(_) => self.is_dry(),
-            }
+            || has_a_piece && !wrong!(APieceEndsNoWait)
+            || self.is_refused(wish.wants)
     }
     fn take(&mut self, _: &(), wish: &Wish) -> Answer<S> {
         let wish = match wish {
@@ -963,22 +972,34 @@ impl<S: Sys> State for FreeFrames<S> {
             Wish::Marks(at) => return Answer::Picked(self.marks(*at)),
         };
         let found = self.longest(wish.wants.lengths(), wish.owners);
+        let is_refused = self.is_refused(wish.wants);
         self.line
             .next(S::memory().frames.gives.load(Relaxed), self.pockets);
+        self.notes_pieces();
         let has_missed_some = |seen| seen != self.unused && !wrong!(OneLookIsEnough);
         match found {
-            Some(found) => Answer::Has(found),
+            Some(found) => {
+                if wish.or_a_piece.is_some() {
+                    self.begins_a_cut()
+                }
+                Answer::Has(found)
+            }
             None if wish.before_unused => {
                 // Keep `looking` raised while the caller runs `gives_back_unused`, so nobody refills
                 // a pocket or gets refused in between.
                 self.looking += 1;
                 Answer::CheckUnused
             }
-            None if !wish.has_looked.is_some_and(has_missed_some) => Answer::Refused,
-            None => {
+            None if wish.has_looked.is_some_and(has_missed_some) => {
                 self.looking += 1;
                 Answer::LooksAgain
             }
+            // Somebody may have been faster. Then this one is no worse off than before, so it never hears that there is no memory.
+            None if wish.or_a_piece.is_some() && !is_refused => {
+                self.looking += 1;
+                Answer::LooksForAPiece
+            }
+            None => Answer::Refused,
         }
     }
 }
@@ -994,6 +1015,27 @@ impl<S: Sys> FreeFrames<S> {
             !wrong!(WaitsUntilNobodyGives) || S::memory().frames.gives.load(Relaxed) == 0;
         let nobody_looks = self.looking == 0 || wrong!(NobodyWaitsForWhoLooks);
         self.line.has_nothing_to_wait_for() && nobody_gives && nobody_looks
+    }
+    /// The heap gets this frame and cuts it. Until that [is done](Frames::has_cut), the line isn't dry: what is left over may be all that the
+    /// first in line needs.
+    fn begins_a_cut(&mut self) {
+        if !wrong!(ACutTellsNobody) {
+            self.looking += 1
+        }
+    }
+    /// A piece of the heap may have become spare. That took another lock, so whoever stands in line hears of it only here.
+    fn notes_pieces(&mut self) {
+        self.pieces = S::memory().heap.spare_sizes()
+    }
+    /// Whether the first in line hears that there is no memory, if this is what it wants.
+    fn is_refused(&self, wants: Wants) -> bool {
+        match wants {
+            Wants::AFrame { .. } => {
+                let nobody_picks = !self.line.somebody_picks || wrong!(WhoeverAsksEnds);
+                self.line.nobody_is_left || nobody_picks && self.is_dry()
+            }
+            Wants::IfThereIs(_) => self.is_dry(),
+        }
     }
     /// The hold in which the picker's choice counts, if it isn't old. It's the picker's own `take`, so the first in line hasn't been killed:
     /// a gate asks nobody beside its queue as long as the first one is only about to leave.
@@ -1137,6 +1179,7 @@ impl<S: Sys> Frames<S> {
                     nobody_is_left: false,
                     somebody_picks: false,
                 },
+                pieces: Sizes::NONE,
                 unused: CameAlong(0),
                 all_used: CameAlong(0),
                 looking: 0,
@@ -1257,7 +1300,8 @@ impl<S: Sys> Frames<S> {
         self.free.with(at, |free, _| {
             free.chosen = chosen;
             if !wrong!(ThePickerGoesByOldNotes) {
-                free.line.waits_for_these_too(self.gives.load(Relaxed))
+                free.line.waits_for_these_too(self.gives.load(Relaxed));
+                free.notes_pieces()
             }
         });
         let answer = self.free.wait_beside(at, me, Wish::Marks(turn));
@@ -1312,7 +1356,7 @@ impl<S: Sys> Frames<S> {
         at: &mut At<'_, H>,
     ) -> Result<Counted<S>, NotAtOnce> {
         may_run_out::<S>()?;
-        Ok(self.counts(self.one_at_once(at)?))
+        Ok(self.counts(self.one_at_once(at, None)?))
     }
     /// It wasn't there at once, and now its taker has let go of the list.
     pub(crate) fn take_after<H: MayAllocate>(
@@ -1445,6 +1489,7 @@ impl<S: Sys> Frames<S> {
                 (self.asks_pocket).clear_bits(PocketCpus::of(cpu).0, Relaxed);
             }
             free.line.emptied_pocket(cpu);
+            free.notes_pieces()
         })
     }
     /// So many of this CPU's [`Pocket`] are free again. Nobody outside has them, so they need no drain point.
@@ -1661,29 +1706,56 @@ impl<S: Sys> Frames<S> {
         may: Option<MayAllocateNow>,
         need: Need,
     ) -> Result<Run<S>, TakeError> {
-        match self.take_or_with(at, lengths, owners, may, need, |_| None::<Infallible>)? {
+        let instead = (None, |_: &mut At<'_, H>| None::<Infallible>);
+        match self.take_or_with(at, lengths, owners, may, need, instead)? {
             Got::Run(run) => Ok(run),
             Got::Instead(never) => match never {},
         }
     }
-    /// One frame. If there is none, whatever `instead` finds will do as well.
+    /// One frame. If there is none, whatever `instead` finds will do as well: it looks for a piece of this size.
     pub(crate) fn take_one_or<H: MayAllocate, T>(
         &self,
         at: &mut At<'_, H>,
         need: Need,
-        instead: impl FnOnce(&mut At<'_, H>) -> Option<T>,
+        size: Size,
+        instead: impl FnMut(&mut At<'_, H>) -> Option<T>,
     ) -> Result<Got<S, T>, TakeError> {
-        self.take_or_with(at, Lengths([0, 0]), Whom::One, None, need, instead)
+        let lengths = Lengths([0, 0]);
+        self.take_or_with(at, lengths, Whom::One, None, need, (Some(size), instead))
     }
-    /// One frame, if it's there right now and nobody stands in line for it. It neither waits nor looks.
-    pub(crate) fn one_at_once<H: MaySleep>(&self, at: &mut At<'_, H>) -> Result<Run<S>, NotAtOnce> {
+    /// One frame, if it's there right now and nobody stands in line for it. It neither waits nor looks. With a size, the heap cuts it into
+    /// pieces of that, and says so after that: [`has_cut`](Frames::has_cut).
+    pub(crate) fn one_at_once<H: MaySleep>(
+        &self,
+        at: &mut At<'_, H>,
+        cuts: Option<Size>,
+    ) -> Result<Run<S>, NotAtOnce> {
         if !S::may_allocate() {
             return Err(NoMemory.into());
         }
-        let found = (self.free).with(at, |free, _| free.there_now(Lengths([0, 0]), Whom::One));
+        let found = self.free.with(at, |free, _| {
+            let found = free.there_now(Lengths([0, 0]), Whom::One);
+            if found.is_some() && cuts.is_some() {
+                free.begins_a_cut()
+            }
+            found
+        });
         found
             .map(|found| self.begins(found))
             .ok_or(NotAtOnce::FOR_NOW)
+    }
+    /// Whoever has looked goes on without getting in line.
+    fn ends_a_look<H: MaySleep>(&self, at: &mut At<'_, H>) {
+        self.free.with(at, |free, _| free.has_looked(self.gives()))
+    }
+    /// The heap has cut the frame that it got here, and the pieces that are left are spare.
+    pub(crate) fn has_cut<H: MaySleep>(&self, at: &mut At<'_, H>) {
+        self.free.with(at, |free, _| {
+            if !wrong!(ACutTellsNobody) {
+                free.has_looked(self.gives())
+            }
+            free.notes_pieces()
+        })
     }
     /// A run of the greatest of these lengths that there is.
     ///
@@ -1698,7 +1770,7 @@ impl<S: Sys> Frames<S> {
         owners: Whom,
         may: Option<MayAllocateNow>,
         need: Need,
-        instead: impl FnOnce(&mut At<'_, H>) -> Option<T>,
+        (or_a_piece, mut looks): (Option<Size>, impl FnMut(&mut At<'_, H>) -> Option<T>),
     ) -> Result<Got<S, T>, TakeError> {
         if lengths.0[1] > LARGEST {
             return Err(NoMemory.into());
@@ -1731,12 +1803,14 @@ impl<S: Sys> Frames<S> {
                     _ => (),
                 }
                 is_looking.set(found.is_none() && may_wait);
+                if found.is_some() && or_a_piece.is_some() {
+                    free.begins_a_cut()
+                }
                 has_pockets.set(!free.pockets.is_empty());
                 found
             })
         };
-        let (mut instead, mut other) = (Some(instead), None);
-        let mut looks = |at: &mut At<'_, H>| instead.take().and_then(|instead| instead(at));
+        let mut other = None;
         let wait_for = |at: &mut At<'_, H>,
                         before_unused: bool,
                         has_looked: Option<CameAlong>,
@@ -1752,6 +1826,7 @@ impl<S: Sys> Frames<S> {
                     },
                     before_unused,
                     has_looked,
+                    or_a_piece,
                 };
                 let answer =
                     self.free
@@ -1770,12 +1845,14 @@ impl<S: Sys> Frames<S> {
                                 );
                             }
                             free.has_looked(gives);
-                            free.line.join(gives, free.pockets)
+                            free.line.join(gives, free.pockets);
+                            free.notes_pieces()
                         });
                 if answer.is_err() && wrong!(AKillIsNoMemory) {
                     return Ok(Answer::Refused);
                 }
-                if !before_unused && matches!(answer, Ok(Answer::Refused)) {
+                if !before_unused && matches!(answer, Ok(Answer::Refused | Answer::LooksForAPiece))
+                {
                     *other = looks(at)
                 }
                 answer
@@ -1806,11 +1883,11 @@ impl<S: Sys> Frames<S> {
                         pockets_checked = true;
                         continue;
                     }
-                    Some(Answer::LooksAgain) => continue,
+                    Some(Answer::LooksAgain | Answer::LooksForAPiece) => continue,
                     Some(Answer::Refused) => break,
                     Some(Answer::IsDry(_) | Answer::Picked(_)) => stop(NOT_FOR_IT),
                     None => {
-                        self.free.with(at, |free, _| free.has_looked(gives()));
+                        self.ends_a_look(at);
                         break;
                     }
                 }
@@ -1830,11 +1907,12 @@ impl<S: Sys> Frames<S> {
             match wait_for(at, false, has_looked, &mut other, &mut looks).transpose()? {
                 Some(Answer::Has(has)) => found = Some(has),
                 Some(Answer::CheckUnused | Answer::LooksAgain) => (),
+                Some(Answer::LooksForAPiece) if other.is_none() => (),
                 Some(Answer::Refused) => break,
                 Some(Answer::IsDry(_) | Answer::Picked(_)) => stop(NOT_FOR_IT),
-                // There is no thread, so nobody could wait.
-                None => {
-                    self.free.with(at, |free, _| free.has_looked(gives()));
+                // It has found a piece. Or there is no thread, so nobody could wait.
+                Some(Answer::LooksForAPiece) | None => {
+                    self.ends_a_look(at);
                     break;
                 }
             }
@@ -2487,7 +2565,8 @@ fn gave_all<S: Sys>(free: &mut FreeFrames<S>) {
         free.unused.0 += 1;
     }
     if !wrong!(NobodySaysThatAllIsBack) {
-        free.line.gave_all(cpu)
+        free.line.gave_all(cpu);
+        free.notes_pieces()
     }
     frames.begins_a_pocket(free)
 }

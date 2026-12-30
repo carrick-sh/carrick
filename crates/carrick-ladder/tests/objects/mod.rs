@@ -1300,11 +1300,12 @@ fn an_images_page_takes_no_extra_holds() {
                     .expect("copy write")
             });
             // In a planted build, image reads also run the object-page wait hook. Two of the first read's are for a
-            // piece of 64 bytes: it's the first one to want such a piece, and has to cut a frame.
+            // piece of 64 bytes: it's the first one to want such a piece, and has to cut a frame. One more says that the frame is cut, because
+            // whoever stands in line for memory waits for the other pieces.
             let want = if cfg!(carrick_planted) {
-                (9, 1, 1)
+                (10, 1, 1)
             } else {
-                (8, 0, 1)
+                (9, 0, 1)
             };
             assert_eq!(
                 (cold_read, warm_read, copy_write),

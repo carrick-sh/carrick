@@ -8,7 +8,10 @@ use super::{
         beside, catches_up, idle_until_wake, join_the_last, reach, register_wake, runs,
         sets_pockets, start_with, wait_for, wake_cpu,
     },
-    memory::{Frame, pocket_over, take},
+    memory::{
+        Frame, HALF_A_PAGE, could_end, needs_half_a_page, picker_is_through, picks_nobody,
+        pocket_over, take,
+    },
     platform::{Loom, World, top, whole},
 };
 use crate::drain_here;
@@ -22,11 +25,10 @@ scenarios! {
     a_piece_is_on_the_list_as_its_cpu_answers = beside_the_answer::<SHIPS>, Some(2), Some(2);
     a_pocket_begins_beside_a_line = beside_a_line::<SHIPS>, Some(1), Some(1);
     a_cpu_without_a_bit_keeps_no_piece = without_a_bit::<SHIPS>, Some(2), Some(2);
+    a_pocket_has_a_piece_and_no_page = only_a_piece::<SHIPS>, Some(1), Some(1);
 }
 
 type Piece<const SHIPS: bool> = Bytes<Loom<SHIPS>>;
-/// Two of these are a page.
-const HALF_A_PAGE: usize = 2048;
 
 fn drains<const SHIPS: bool>() {
     drain_here::<Loom<SHIPS>>(&mut top().lend())
@@ -165,6 +167,49 @@ fn without_a_bit<const SHIPS: bool>() {
         "no memory, and a CPU kept both halves of a page"
     );
     drop((page, rest));
+    pocket_over(all)
+}
+/// CPU 1 has one half of a page in its pocket, and CPU 0 the other one. No other piece of that size is spare, and no page is free. CPU 0 can't do
+/// without such a piece, and asks. The answer brings no page, but the piece is enough. So nobody ends for it.
+fn only_a_piece<const SHIPS: bool>() {
+    let Start { world, all, halves } = start::<SHIPS>();
+    let over = Arc::new(AtomicBool::new(false));
+    let its = Arc::clone(&over);
+    let [one, stays] = halves;
+    beside::<SHIPS>(move || {
+        runs(world.me(1));
+        register_wake();
+        begins_a_pocket::<SHIPS>();
+        reach::<SHIPS>(1);
+        wait_for::<SHIPS>(2);
+        drop(one);
+        drains::<SHIPS>();
+        reach::<SHIPS>(3);
+        answers_until::<SHIPS>(&its)
+    });
+    wait_for::<SHIPS>(1);
+    let space = could_end::<SHIPS>();
+    let frames = &Loom::<SHIPS>::memory().frames;
+    let free = || frames.free(&mut top().lend());
+    let half = || Piece::<SHIPS>::new(&mut top(), &[0; HALF_A_PAGE]).expect("room");
+    // Until it has to cut a page, and then the other half of that one too.
+    let before = free();
+    let mut pieces = Vec::new();
+    while free() == before {
+        pieces.push(half())
+    }
+    pieces.push(half());
+    let rest: Vec<_> = (0..free().0)
+        .map(|_| take::<SHIPS>().expect("it's free"))
+        .collect();
+    reach::<SHIPS>(2);
+    wait_for::<SHIPS>(3);
+    picks_nobody::<SHIPS>(world, 2);
+    let piece = needs_half_a_page::<SHIPS>();
+    picker_is_through(space);
+    over.store(true, SeqCst);
+    wake_cpu(1);
+    drop((piece, pieces, stays, rest));
     pocket_over(all)
 }
 /// CPUs 0 and 2 want two neighbours each, and there are none. But 12 pages are free, so there is enough for a pocket. CPU 1 has a page on its list,

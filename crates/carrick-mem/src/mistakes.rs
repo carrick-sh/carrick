@@ -75,6 +75,14 @@ carrick_wire::mistakes! {
     /// Whoever waits for a new page of the heap waits for all that is on the way back, and then forgets that it may be a piece.
     NobodyLooksForAPieceAgain => ["carrick-ladder a_piece_waits_for_its_own_cpu"
         says "no memory, and a piece was on its own list"];
+    /// Whoever can't do without a piece of the heap waits only for a frame. A memory ends for it, and a piece was there.
+    APieceEndsNoWait => ["carrick-kernel model::memory::many::a_piece_is_enough_for_whoever_waits"
+            says "a memory ends, and a piece was there",
+        "carrick-kernel model::pieces::many::a_pocket_has_a_piece_and_no_page"
+            says "a memory ends, and a piece was there"];
+    /// Somebody has the last frame and cuts it into pieces, and nobody in line hears of that. A memory ends before they are there.
+    ACutTellsNobody => ["carrick-kernel model::memory::many::a_page_is_cut_for_two"
+        says "a memory ends, and a piece was there"];
     /// Two CPUs have something on their lists, and whoever waits goes on after the first one.
     TheFirstToGiveWillDo => ["carrick-ladder a_touch_waits_for_each_cpu"
         says "a second CPU still had some",

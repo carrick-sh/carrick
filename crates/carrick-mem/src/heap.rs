@@ -6,10 +6,11 @@ use crate::{
     free_list::{FreeList, check_poison, poison},
 };
 use carrick_arch::{Arch, Frame, PAGE};
-use carrick_sync::{At, Drain, Errand, HeapL, Law, Level, Locked, MayAllocate, MaySleep};
+use carrick_sync::{At, AtomU64, Drain, Errand, HeapL, Law, Level, Locked, MayAllocate, MaySleep};
 use carrick_wire::{Count, check, must, wrong};
 use core::{
     alloc::Layout, array, cell::Cell, marker::PhantomData, mem::ManuallyDrop, ptr::NonNull,
+    sync::atomic::Ordering::Relaxed,
 };
 
 const SMALLEST: usize = 64;
@@ -23,6 +24,8 @@ const STAY: usize = 4;
 /// So the heap sees when it's the only one left, and gives the page back.
 pub(crate) struct Heap<S: Sys> {
     spare: [Locked<Spare, HeapL, S>; SIZES],
+    /// The sizes that have a spare piece: [`Sizes`]. Each bit changes only under its size's lock.
+    spare_sizes: S::U64,
 }
 struct Spare {
     pieces: FreeList,
@@ -123,7 +126,7 @@ impl OfOneSize {
 }
 
 /// A size that the heap has.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub(crate) struct Size(u8);
 impl Size {
     fn each() -> impl Iterator<Item = Size> {
@@ -145,6 +148,18 @@ impl Size {
         SMALLEST << self.0
     }
 }
+/// Some of the sizes that the heap has, as a bit for each.
+#[derive(Clone, Copy)]
+pub(crate) struct Sizes(u64);
+impl Sizes {
+    pub(crate) const NONE: Sizes = Sizes(0);
+    fn of(Size(size): Size) -> Sizes {
+        Sizes(1 << size)
+    }
+    pub(crate) fn has(self, size: Size) -> bool {
+        self.0 & Sizes::of(size).0 != 0
+    }
+}
 
 impl<S: Sys> Heap<S> {
     pub(crate) fn new() -> Heap<S> {
@@ -157,6 +172,7 @@ impl<S: Sys> Heap<S> {
                     out: 0,
                 })
             }),
+            spare_sizes: S::U64::new(0),
         }
     }
     /// Of each size, as many are out or spare as there is room for in its pages. And no page stays without need.
@@ -209,7 +225,7 @@ impl<S: Sys> Heap<S> {
         let piece = match self.spare_piece(at, from, size) {
             Some(piece) => piece,
             None => {
-                let run = from.one_at_once(at)?;
+                let run = from.one_at_once(at, Some(size))?;
                 self.cut(at, from, size, run)
             }
         };
@@ -242,7 +258,7 @@ impl<S: Sys> Heap<S> {
                         .then(|| self.spare_piece(at, from, size))
                         .flatten()
                 };
-                match from.take_one_or(at, need, again)? {
+                match from.take_one_or(at, need, size, again)? {
                     Got::Run(run) => self.cut(at, from, size, run),
                     Got::Instead(piece) => piece,
                 }
@@ -271,7 +287,7 @@ impl<S: Sys> Heap<S> {
         if mine.is_some() {
             return mine;
         }
-        self.spare(size).with(at, |spare, _| {
+        self.changes(at, size, |spare| {
             let piece = spare.pieces.pop()?;
             spare.out += 1;
             let page = from.frame_at(piece);
@@ -297,7 +313,7 @@ impl<S: Sys> Heap<S> {
         } else {
             PAGE
         };
-        self.spare(size).with(at, |spare, _| {
+        self.changes(at, size, |spare| {
             spare.pages += 1;
             spare.out += 1;
             from.share(frame);
@@ -306,6 +322,7 @@ impl<S: Sys> Heap<S> {
                 unsafe { spare.pieces.push(page.add(i)) }
             }
         });
+        from.has_cut(at);
         page
     }
     /// # Safety
@@ -319,11 +336,11 @@ impl<S: Sys> Heap<S> {
             return;
         }
         // SAFETY: the caller's.
-        let goes = (self.spare(size)).with(at, |spare, _| unsafe { spare.gets::<S>(piece, size) });
+        let goes = self.changes(at, size, |spare| unsafe { spare.gets::<S>(piece, size) });
         if let Some(page) = goes {
             if wrong!(AnEmptyPageGoesLater) {
                 // SAFETY: none. That's the mistake: somebody may have taken a piece meanwhile.
-                self.spare(size).with(at, |spare, _| unsafe {
+                self.changes(at, size, |spare| unsafe {
                     spare.lose(S::A::window(page), size)
                 })
             }
@@ -373,7 +390,7 @@ impl<S: Sys> Heap<S> {
     }
     /// So many of this CPU's pocket, in one hold.
     fn takes_back(&self, at: &mut At<'_, Drain>, size: Size, many: Pieces) {
-        self.spare(size).with(at, |spare, _| {
+        self.changes(at, size, |spare| {
             for _ in 0..many.0 {
                 let Some(piece) = S::with_pocket(|its| its.pieces.of(size).pop()).flatten() else {
                     break;
@@ -384,6 +401,29 @@ impl<S: Sys> Heap<S> {
                     drop(unsafe { Run::<S>::from_first(page) })
                 }
             }
+        })
+    }
+    /// The sizes that have a spare piece. Whoever says under the lock of the free frames that its list or its pocket is empty has put its
+    /// pieces here before that. So whoever asks in that hold, or in a later one, sees them.
+    pub(crate) fn spare_sizes(&self) -> Sizes {
+        Sizes(self.spare_sizes.load(Relaxed))
+    }
+    /// One hold, after which [`spare_sizes`](Heap::spare_sizes) is right again.
+    fn changes<L: Level, R>(
+        &self,
+        at: &mut At<'_, L>,
+        size: Size,
+        f: impl FnOnce(&mut Spare) -> R,
+    ) -> R {
+        self.spare(size).with(at, |spare, _| {
+            let was_empty = spare.pieces.is_empty();
+            let done = f(spare);
+            match (was_empty, spare.pieces.is_empty()) {
+                (true, false) => self.spare_sizes.set_bits(Sizes::of(size).0, Relaxed),
+                (false, true) => self.spare_sizes.clear_bits(Sizes::of(size).0, Relaxed),
+                _ => (),
+            }
+            done
         })
     }
     fn spare(&self, size: Size) -> &Locked<Spare, HeapL, S> {
