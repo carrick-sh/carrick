@@ -13,7 +13,7 @@
 //! that an older change is dropped then.
 use crate::shown::{Comes, Rests, Says, Shown, Wants, Watching};
 use carrick_arch::{PAGE, Pages};
-use carrick_mem::{Held, Map, OneOf, Pool, Pooled, Ref, Sys, TakeError, Tally, Vacant};
+use carrick_mem::{Held, Map, Nr, OneOf, Pool, Pooled, Ref, Sys, TakeError, Tally, Vacant};
 use carrick_sync::{
     At, Current, Drain, Ended, Errand, Keep, Killed, Law, Level, Locked, MayAllocate,
     MayWaitForever, Mutex, NextPart, Observer, SizeL, State, Until, WatchL,
@@ -174,6 +174,9 @@ impl<K: Kind<S>, S: Sys> Copy for Asked<K, S> {}
 pub struct Entry<K: Kind<S>, S: Sys> {
     of: Ref<Lookout<K, S>>,
     key: K::Key,
+    /// Whoever tells it of the end of what it watches, and its place there.
+    by: Ref<Onlookers<K, S>>,
+    nth: Ticket,
     pub thing: K::Thing,
     pub places: <K::Thing as Thing<K, S>>::Places,
 }
@@ -301,7 +304,8 @@ impl<K: Kind<S>, S: Sys> List<K, S> {
     fn counts(&mut self) {
         let each = size_of::<Entry<K, S>>()
             + Vacant::<K::Key, Kept<K, S>, S>::LEN
-            + Vacant::<Ticket, K::Key, S>::LEN;
+            + Vacant::<Ticket, K::Key, S>::LEN
+            + Vacant::<Ticket, Ref<Entry<K, S>>, S>::LEN;
         let entries = if wrong!(AnEntryCountsForNobody) {
             0
         } else {
@@ -333,6 +337,7 @@ impl Nth {
 pub struct Lookouts<K: Kind<S>, S: Sys> {
     all: Pool<Lookout<K, S>>,
     entries: Pool<Entry<K, S>>,
+    onlookers: Pool<Onlookers<K, S>>,
     watching: Pool<Watching<There, S>>,
     rests: &'static Rests<S>,
     /// Bare: how many things all the lookouts of a container may watch together.
@@ -344,7 +349,8 @@ impl<K: Kind<S>, S: Sys> Lookouts<K, S> {
     /// Bare: a count of bytes.
     pub const EACH: usize = Pool::<Entry<K, S>>::EACH
         + Vacant::<K::Key, Kept<K, S>, S>::LEN.next_power_of_two()
-        + Vacant::<Ticket, K::Key, S>::LEN.next_power_of_two();
+        + Vacant::<Ticket, K::Key, S>::LEN.next_power_of_two()
+        + Vacant::<Ticket, Ref<Entry<K, S>>, S>::LEN.next_power_of_two();
     /// `rests` is the kernel's.
     ///
     /// Bare: `most` is how many things all the lookouts of a container may watch together.
@@ -353,6 +359,7 @@ impl<K: Kind<S>, S: Sys> Lookouts<K, S> {
             most,
             all: Pool::new::<S>(),
             entries: Pool::new::<S>(),
+            onlookers: Pool::new::<S>(),
             watching: Pool::new::<S>(),
             rests,
         }
@@ -435,7 +442,7 @@ impl<K: Kind<S>, S: Sys> Lookout<K, S> {
             from,
             turn: Mutex::new(()),
             list: Locked::new(list),
-            rest: NextPart::new(Self::goes_on),
+            rest: NextPart::new(goes_on::<Self, S>),
             by,
             watching,
         };
@@ -492,7 +499,7 @@ impl<K: Kind<S>, S: Sys> Lookout<K, S> {
         done
     }
     /// The entry goes, if it's still there, whoever has the turn. For the end of what it watches.
-    pub fn loses(&self, at: &mut At<'_, Drain>, entry: &Ref<Entry<K, S>>) {
+    fn loses(&self, at: &mut At<'_, Drain>, entry: &Ref<Entry<K, S>>) {
         // It's dropped after the hold.
         let _gone = self.changes_at_a_drain(at, |list, at| {
             let is_there = list.has(entry) || wrong!(AnOldEndTakesTheNewOne);
@@ -502,31 +509,11 @@ impl<K: Kind<S>, S: Sys> Lookout<K, S> {
     /// Nobody can take or add anything any more, and all its entries go: a few now, and the others as the running thread
     /// [finishes](crate::finishes) that. The caller had the last count that a program can reach, so nobody else calls this.
     pub fn ends(this: Ref<Self>, at: &mut At<'_, Drain>) {
-        let mut has_more = this.loses_a_few(at);
-        while wrong!(AnEndIsOnePart) && has_more {
-            has_more = this.loses_a_few(at)
-        }
-        if !has_more {
-            return;
-        }
-        let raw = Keep::into_raw(this);
-        // SAFETY: `into_raw` has kept the count, so the lookout is there until `goes_on` takes that. The whole lookout's pointer, moved to
-        // the field.
-        let errand = unsafe { raw.byte_add(offset_of!(Self, rest)).cast() };
-        // SAFETY: there is one end, and it's on no list between its parts. It's valid until it runs, as above.
-        unsafe { S::drain_list(|list| list.push_rest(errand)) }
+        ends_in_parts(this, at)
     }
-    /// The next part.
-    fn goes_on(errand: NonNull<Errand>, at: &mut At<'_, Drain>) {
-        // SAFETY: only `ends` pushes it, with a pointer from `into_raw` that has moved to this field, and this is called once for each push.
-        let this: Ref<Self> =
-            unsafe { Keep::from_raw(errand.byte_sub(offset_of!(Self, rest)).cast()) };
-        if !wrong!(APartForgetsTheOthers) {
-            Self::ends(this, at)
-        } else {
-            this.loses_a_few(at);
-        }
-    }
+}
+impl<K: Kind<S>, S: Sys> InParts<S> for Lookout<K, S> {
+    const REST: usize = offset_of!(Self, rest);
     /// Some entries go. True if there may be more. For the end of the lookout: nobody can take or add anything then.
     fn loses_a_few(&self, at: &mut At<'_, Drain>) -> bool {
         for _ in 0..A_FEW {
@@ -540,11 +527,116 @@ impl<K: Kind<S>, S: Sys> Lookout<K, S> {
                 let gone = first(list).and_then(|key| list.loses(key, at));
                 (gone, Comes::Nothing)
             });
-            if gone.is_none() {
+            let Some(gone) = gone else {
                 return false;
-            }
+            };
+            gone.entry.is_watched_no_more(at)
         }
         true
+    }
+}
+/// Something whose end may be long. It goes on until nothing is left, and between two parts its thread may do something else.
+trait InParts<S: Sys>: Pooled {
+    /// Where its [`NextPart`] is. Bare: a count of bytes.
+    const REST: usize;
+    /// Some of it goes. True if there may be more.
+    fn loses_a_few(&self, at: &mut At<'_, Drain>) -> bool;
+}
+/// There is one end of each, and nobody else calls this.
+fn ends_in_parts<T: InParts<S>, S: Sys>(this: Ref<T>, at: &mut At<'_, Drain>) {
+    let mut has_more = this.loses_a_few(at);
+    while wrong!(AnEndIsOnePart) && has_more {
+        has_more = this.loses_a_few(at)
+    }
+    if !has_more {
+        return;
+    }
+    let raw = Keep::into_raw(this);
+    // SAFETY: `into_raw` has kept the count, so the object is there until `goes_on` takes that. The whole object's pointer, moved to the
+    // field.
+    let errand = unsafe { raw.byte_add(T::REST).cast() };
+    // SAFETY: there is one end, and it's on no list between its parts. It's valid until it runs, as above.
+    unsafe { S::drain_list(|list| list.push_rest(errand)) }
+}
+/// The next part.
+fn goes_on<T: InParts<S>, S: Sys>(errand: NonNull<Errand>, at: &mut At<'_, Drain>) {
+    // SAFETY: only `ends_in_parts` pushes it, with a pointer from `into_raw` that has moved to this field, and this is called once for each
+    // push.
+    let this: Ref<T> = unsafe { Keep::from_raw(errand.byte_sub(T::REST).cast()) };
+    if !wrong!(APartForgetsTheOthers) {
+        ends_in_parts(this, at)
+    } else {
+        this.loses_a_few(at);
+    }
+}
+
+/// All who watch one thing that ends, such as an open file. The thing has this, and so has each entry. **An entry holds what it watches and
+/// never the open file,** or a file would stay open for as long as somebody watches it.
+pub struct Onlookers<K: Kind<S>, S: Sys> {
+    list: Locked<Theirs<K, S>, WatchL, S>,
+    rest: NextPart,
+    /// No other has it. So a personality can tell two files apart that had the same number one after the other.
+    pub nr: Nr,
+}
+struct Theirs<K: Kind<S>, S: Sys> {
+    all: Map<Ticket, Ref<Entry<K, S>>, S>,
+    next: Ticket,
+}
+impl<K: Kind<S>, S: Sys> Law for Theirs<K, S> {
+    fn settle<L: Level>(&mut self, _: &mut At<'_, L>) {}
+}
+impl<K: Kind<S>, S: Sys> Pooled for Onlookers<K, S> {
+    fn last(&mut self, _: &mut At<'_, Drain>) {}
+}
+impl<K: Kind<S>, S: Sys> Onlookers<K, S> {
+    pub fn new<H: MayAllocate>(
+        at: &mut At<'_, H>,
+        from: &'static Lookouts<K, S>,
+    ) -> Result<Ref<Self>, TakeError> {
+        let new = Onlookers {
+            list: Locked::new(Theirs {
+                all: Map::new(),
+                next: Ticket(0),
+            }),
+            rest: NextPart::new(goes_on::<Self, S>),
+            nr: Nr::new::<S>(),
+        };
+        Ref::new(at, &from.onlookers, new)
+    }
+    /// The thing has ended, and nobody can add an entry for it any more. They all go, wherever they are: a few now, and the others as the
+    /// running thread [finishes](crate::finishes) that. The caller had the last count that a program can reach, so nobody else calls this.
+    pub fn ends(this: Ref<Self>, at: &mut At<'_, Drain>) {
+        ends_in_parts(this, at)
+    }
+}
+impl<K: Kind<S>, S: Sys> InParts<S> for Onlookers<K, S> {
+    const REST: usize = offset_of!(Self, rest);
+    fn loses_a_few(&self, at: &mut At<'_, Drain>) -> bool {
+        for _ in 0..A_FEW {
+            // One lock after the other: a lookout's list has the same level.
+            let gone = self.list.with(at, |list, _| {
+                let first = *list.all.first()?.0;
+                list.all.remove(&first)
+            });
+            let Some(entry) = gone else {
+                return false;
+            };
+            entry.of.loses(at, &entry)
+        }
+        true
+    }
+}
+impl<K: Kind<S>, S: Sys> Entry<K, S> {
+    /// For whoever plays the file.
+    #[doc(hidden)]
+    pub fn watched_by(&self) -> &Ref<Onlookers<K, S>> {
+        &self.by
+    }
+    /// Its lookout doesn't have it any more, so nobody has to tell it of the end. That may have come first.
+    fn is_watched_no_more<H: Level>(&self, at: &mut At<'_, H>) {
+        // It's dropped after the hold.
+        let _gone = (!wrong!(AnOldEntryStaysWithItsFile))
+            .then(|| (self.by.list).with(at, |list, _| list.all.remove(&self.nth)));
     }
 }
 /// So many holds, and then whoever ends something may do something else. With what each one lets go they take about 4,000 steps, and
@@ -578,12 +670,12 @@ impl<K: Kind<S>, S: Sys> List<K, S> {
 }
 
 impl<K: Kind<S>, S: Sys> Turn<'_, K, S> {
-    /// Something is watched from now on. All memory for it is taken here.
+    /// Something is watched from now on, until `by` ends. All memory for it is taken here. Nobody ends `by` meanwhile.
     pub fn adds(
         &self,
         at: &mut At<'_, SizeL>,
         key: K::Key,
-        thing: K::Thing,
+        (thing, by): (K::Thing, &Ref<Onlookers<K, S>>),
         asked: Asked<K, S>,
     ) -> Result<Ref<Entry<K, S>>, NotAdded> {
         let Turn(of) = self;
@@ -603,16 +695,26 @@ impl<K: Kind<S>, S: Sys> Turn<'_, K, S> {
         let entry = Entry {
             of: (*of).clone(),
             key,
+            nth: by.list.with(at, |list, _| {
+                let nth = list.next;
+                list.next = nth.next();
+                nth
+            }),
+            by: by.clone(),
             thing,
             places: Default::default(),
         };
         let entry = Ref::new(at, &of.from.entries, entry)?;
-        let (room, place) = (Vacant::new(at), Vacant::new(at));
-        if wrong!(AnEntryWithoutRoomStays) && (room.is_err() || place.is_err()) {
+        let (room, place, there) = (Vacant::new(at), Vacant::new(at), Vacant::new(at));
+        let has_room = room.is_ok() && place.is_ok() && there.is_ok();
+        if wrong!(AnEntryWithoutRoomStays) && !has_room {
             #[expect(clippy::mem_forget, reason = "that's the mistake")]
             mem::forget(entry.clone())
         }
-        let (room, place) = (room?, place?);
+        let (room, place, there) = (room?, place?, there?);
+        by.list.with(at, |list, _| {
+            list.all.insert(there, entry.nth, entry.clone());
+        });
         let kept = Kept {
             entry: entry.clone(),
             asked,
@@ -649,7 +751,8 @@ impl<K: Kind<S>, S: Sys> Turn<'_, K, S> {
         let gone = self
             .0
             .changes(at, |list, at| (list.loses(key, at), Comes::Nothing));
-        gone.map(drop).ok_or(NotThere)
+        gone.ok_or(NotThere)?.entry.is_watched_no_more(at);
+        Ok(())
     }
     /// What is in line now is for a call that begins now.
     pub fn begins(&self, at: &mut At<'_, SizeL>) -> Way {

@@ -10,8 +10,8 @@ use super::{
 use crate::{
     drain_here, finishes,
     lookout::{
-        After, Asked, Awaits, Entry, Kind, Lookout, Lookouts, NotAdded, Nth, Saw, Sight, Taken,
-        There, Thing, Times, Turn,
+        After, Asked, Awaits, Entry, Kind, Lookout, Lookouts, NotAdded, Nth, Onlookers, Saw, Sight,
+        Taken, There, Thing, Times, Turn,
     },
     shown::{Rests, Shown, Wants},
 };
@@ -39,7 +39,7 @@ crate::scenarios! {
     both_ends_at_once = both_ends_at_once::<SHIPS>, Some(2);
     a_lookout_in_another_one = a_lookout_in_another_one::<SHIPS>, Some(2);
     one_thing_in_two_of_them = one_thing_in_two_of_them::<SHIPS>, Some(2);
-    the_last_one_that_it_may_watch = the_last_one_that_it_may_watch::<SHIPS>, None;
+    the_last_one_that_it_may_watch = the_last_one_that_it_may_watch::<SHIPS>, Some(2);
     an_entry_is_asked_for_anew = an_entry_is_asked_for_anew::<SHIPS>, Some(2);
     a_line_and_little_room = a_line_and_little_room::<SHIPS>, None;
     a_line_of_edges_and_little_room = a_line_of_edges_and_little_room::<SHIPS>, None;
@@ -251,6 +251,16 @@ fn in_turn<const SHIPS: bool, R>(
 ) -> R {
     Lookout::in_turn(of, &mut top(), me, f).expect("nobody is killed")
 }
+/// Of a file that nobody has watched yet. The entries keep it, once somebody does.
+fn onlookers<const SHIPS: bool>() -> Ref<Onlookers<Toys, S<SHIPS>>> {
+    let from: &'static Lookouts<Toys, S<SHIPS>> = Box::leak(Box::new(Lookouts::new(rests(), 0)));
+    Onlookers::new(&mut top(), from).expect("there is memory")
+}
+/// The end of the file that this one watches.
+fn file_ends<const SHIPS: bool>(entry: &One<SHIPS>) {
+    Onlookers::ends(entry.watched_by().clone(), &mut top().lend());
+    finishes::<S<SHIPS>>(&mut top().lend())
+}
 fn adds<const SHIPS: bool>(
     of: &Ref<All<SHIPS>>,
     me: &Current<'static, S<SHIPS>>,
@@ -258,8 +268,9 @@ fn adds<const SHIPS: bool>(
     thing: Watched<SHIPS>,
     after: After,
 ) -> Ref<One<SHIPS>> {
+    let by = onlookers();
     let added = in_turn(of, me, |turn, at| {
-        turn.adds(at, key, thing, asked(after, key))
+        turn.adds(at, key, (thing, &by), asked(after, key))
     });
     drains::<SHIPS>();
     added.expect("there is room")
@@ -510,14 +521,15 @@ fn a_new_one_with_the_same_key<const SHIPS: bool>() {
         runs(world.me(1));
         comes(old);
         drains::<SHIPS>();
-        of.loses(&mut top().lend(), &entry);
+        file_ends(&entry);
         drop((of, entry));
         drains::<SHIPS>()
     });
+    let by = onlookers();
     let entry = in_turn(&lookout, &me, |turn, at| {
         // The other CPU may have been faster.
         let _ = turn.removes(at, 7);
-        turn.adds(at, 7, Watched::One(new), asked(After::Stays, 8))
+        turn.adds(at, 7, (Watched::One(new), &by), asked(After::Stays, 8))
     });
     let entry = entry.unwrap_or_else(|why: NotAdded| panic!("{why:?}"));
     drains::<SHIPS>();
@@ -526,7 +538,7 @@ fn a_new_one_with_the_same_key<const SHIPS: bool>() {
     comes(new);
     drains::<SHIPS>();
     assert_eq!(takes(&lookout, &me), [(8, 1)], "the new one");
-    over([lookout], entry)
+    over([lookout], (entry, by))
 }
 /// A thing ends, the lookout ends, and something has come, all at once.
 ///
@@ -540,7 +552,7 @@ fn both_ends_at_once<const SHIPS: bool>() {
     beside::<SHIPS>(move || {
         runs(world.me(1));
         comes(toy);
-        of.loses(&mut top().lend(), &its);
+        file_ends(&its);
         drop((of, its));
         drains::<SHIPS>()
     });
@@ -811,9 +823,9 @@ fn the_last_one_that_it_may_watch<const SHIPS: bool>() {
     let by = Tally::new(&mut top()).expect("there is memory");
     let [one, two] = [(); 2].map(|()| another_of(by.clone(), 1));
     let tries = |of: &Ref<All<SHIPS>>, me: &Current<'static, S<SHIPS>>| {
-        let toy = Watched::One(nothing_there());
+        let (toy, by) = (Watched::One(nothing_there()), onlookers());
         let added = in_turn(of, me, |turn, at| {
-            turn.adds(at, 1, toy, asked(After::Stays, 1))
+            turn.adds(at, 1, (toy, &by), asked(After::Stays, 1))
         });
         match added {
             Ok(_) => 1,
@@ -963,7 +975,7 @@ fn a_thing_ends_between_two_parts<const SHIPS: bool>() {
     beside::<SHIPS>(move || {
         runs(world.me(1));
         comes(toys[1]);
-        of.loses(&mut top().lend(), &its);
+        file_ends(&its);
         drop((of, its));
         drains::<SHIPS>()
     });

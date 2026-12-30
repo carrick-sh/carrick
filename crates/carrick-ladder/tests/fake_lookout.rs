@@ -3,8 +3,8 @@
 use carrick_kernel::{
     finishes,
     lookout::{
-        After, Asked, Awaits, Entry, Kind, Lookout, Lookouts, NotAdded, Nth, Saw, Sight, There,
-        Thing, Times, Turn,
+        After, Asked, Awaits, Entry, Kind, Lookout, Lookouts, NotAdded, Nth, Onlookers, Saw, Sight,
+        There, Thing, Times, Turn,
     },
     shown::Rests,
 };
@@ -13,7 +13,7 @@ use carrick_ladder::{
     fake_cpu::{Fake, Refuse, Setup},
     one_each::{OneEach, Place as Comes, own_errands},
 };
-use carrick_mem::{Ref, STEPS_IN_ONE_HOLD, Tally};
+use carrick_mem::{Ref, STEPS_IN_ONE_HOLD, TakeError, Tally};
 use carrick_sync::{At, Current, Gate, Node, ObjectL, SizeL, State, Top, WatchL};
 use carrick_wire::Count;
 use std::sync::LazyLock;
@@ -80,6 +80,11 @@ const MOST: usize = 10_001;
 type Of = Entry<Toys, Fake>;
 type All = Lookout<Toys, Fake>;
 
+fn from() -> &'static Lookouts<Toys, Fake> {
+    static FROM: LazyLock<Lookouts<Toys, Fake>> = LazyLock::new(|| Lookouts::new(&RESTS, MOST));
+    static RESTS: LazyLock<Rests<Fake>> = LazyLock::new(Rests::default);
+    &FROM
+}
 /// The only CPU.
 struct Cx<'a, 'b> {
     at: &'a mut At<'b, Top>,
@@ -113,12 +118,26 @@ impl Cx<'_, '_> {
         Lookout::in_turn(of, self.at, self.me, f).expect("nobody is killed")
     }
     fn adds(&mut self, of: &Ref<All>, key: u32, its: Its) -> Result<Ref<Of>, NotAdded> {
+        let by = self.file()?;
+        self.adds_in(of, key, its, &by)
+    }
+    /// One that somebody may watch.
+    fn file(&mut self) -> Result<Ref<Onlookers<Toys, Fake>>, TakeError> {
+        Onlookers::new(self.at, from())
+    }
+    fn adds_in(
+        &mut self,
+        of: &Ref<All>,
+        key: u32,
+        its: Its,
+        by: &Ref<Onlookers<Toys, Fake>>,
+    ) -> Result<Ref<Of>, NotAdded> {
         let asked = Asked {
             counts: 1,
             data: key,
             after: After::Stays,
         };
-        self.in_turn(of, |turn, at| turn.adds(at, key, One(its), asked))
+        self.in_turn(of, |turn, at| turn.adds(at, key, (One(its), by), asked))
     }
     /// How many a call with much room hears of.
     fn takes(&mut self, of: &Ref<All>) -> usize {
@@ -238,9 +257,10 @@ fn a_container_watches_so_many_things() {
         }
         cx.drains();
         let asked_for = || Fake::counts()[Count::PieceOut as usize];
+        let file = cx.file().expect("there is memory");
         let before = asked_for();
         for of in [&one, &two] {
-            let more = cx.adds(of, u32::MAX, nothing_there());
+            let more = cx.adds_in(of, u32::MAX, nothing_there(), &file);
             assert!(matches!(more, Err(NotAdded::TooMany)), "one too many");
         }
         assert_eq!(asked_for(), before, "it took memory first");
@@ -256,7 +276,7 @@ fn a_container_watches_so_many_things() {
             cx.adds(&two, 0, nothing_there())
                 .expect("there is room again"),
         );
-        drop(by);
+        drop((by, file));
         for of in [one, two, other] {
             cx.ends(of)
         }
@@ -323,7 +343,8 @@ fn an_entry_goes_in_each_order() {
                         }
                         1 => {
                             let entry = entry.take().expect("its thing ends once");
-                            lookout.loses(&mut cx.at.lend(), &entry)
+                            Onlookers::ends(entry.watched_by().clone(), &mut cx.at.lend());
+                            finishes::<Fake>(&mut cx.at.lend())
                         }
                         _ => cx.ends(lookout.clone()),
                     }
@@ -337,5 +358,27 @@ fn an_entry_goes_in_each_order() {
                 )
             }
         }
+    })
+}
+/// A file stays open for long, and is watched again and again. Each entry goes from its list too, whoever has let it go: a DEL, or the end of the
+/// lookout.
+#[test]
+fn an_open_file_forgets_who_has_watched_it() {
+    once("an_open_file_forgets_who_has_watched_it", 8 << 20, |cx| {
+        let (file, its) = (cx.file().expect("there is memory"), nothing_there());
+        let before = out()[1];
+        for ends in [false, true] {
+            let lookout = cx.lookout();
+            drop((cx.adds_in(&lookout, 7, its, &file)).expect("there is memory"));
+            if !ends {
+                cx.in_turn(&lookout, |turn, at| turn.removes(at, 7))
+                    .expect("it's there")
+            }
+            cx.ends(lookout);
+            cx.drains();
+            assert_eq!(out()[1], before, "the open file still knows an old entry")
+        }
+        Onlookers::ends(file, &mut cx.at.lend());
+        cx.drains()
     })
 }

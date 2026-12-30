@@ -49,6 +49,8 @@ carrick_wire::mistakes! {
     AnEndIsOnePart => ["carrick-ladder a_part_of_an_end_is_short_however_many_were_watched" says "steps in one part"];
     /// Something is in line, so nobody looks whether it still waits at its thing. It does: for the moment when nothing is there any more.
     WhoeverIsInLineWaitsNowhere => ["carrick-ladder an_entry_goes_in_each_order" says "pieces stayed behind"];
+    /// An entry has gone from its lookout. The open file still has it, and so does each one after it, for as long as the file is open.
+    AnOldEntryStaysWithItsFile => ["carrick-ladder an_open_file_forgets_who_has_watched_it" says "the open file still knows an old entry"];
     /// There is memory for the entry, and none for its place in line. Whoever asked hears that, and the entry stays for ever.
     AnEntryWithoutRoomStays => ["carrick-ladder whoever_adds_may_find_no_memory" says "pieces stayed behind"];
     /// A lookout ends in parts. After the second one, nobody goes on.
