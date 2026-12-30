@@ -22,11 +22,11 @@ use carrick_linux_abi::{
     Access, Answer, ByteCount, CloseOnExec, Errno, Fd, Features, FromAnyArg, LINUX, MoreRights,
     NewCode, OpenFlag, OpenFlags, Pid, Resource, Seconds, Signal, Umask, X86_64,
 };
-use carrick_mem::{Bytes, Pool, Pooled, Ref, Sys, Walk, as_dyn};
+use carrick_mem::{Bytes, PocketSize, Pool, Pooled, Ref, Sys, Walk, as_dyn};
 use carrick_sync::{Alerts, At, Drain, Top};
 use carrick_wire::{
-    Count, Cursor, End, HostError, How, News, PersonalityName, Request, StartError, WallTime,
-    bytes_of,
+    BootRecord, Count, Cursor, End, HostError, How, News, PersonalityName, Request, StartError,
+    WallTime, bytes_of,
 };
 #[cfg(carrick_planted)]
 use carrick_wire::{Doing, Spots, Stumble, Turns};
@@ -50,6 +50,8 @@ mod holds;
 mod in_line;
 #[path = "fake_linux/meetings.rs"]
 mod meetings;
+#[path = "fake_linux/poll_lists.rs"]
+mod poll_lists;
 #[path = "fake_linux/polls.rs"]
 mod polls;
 #[path = "fake_linux/rights.rs"]
@@ -1062,6 +1064,27 @@ fn a_program_hears_of_each_cpu() {
 /// each other, and these are from the kernel's own lists.
 #[test]
 fn a_program_hears_what_its_machine_has() {
+    // What a CPU keeps for itself counts as used, and that changes with each call. So the exact numbers need a machine without that.
+    alone("a_program_hears_what_its_machine_has", || {
+        hears_what_there_is(boot_without_pockets, Pages(0))
+    })
+}
+/// The same with what each CPU keeps for itself: `free` may be wrong by that much, and that is less than a thirtieth of the memory
+/// (`docs/linux.md`).
+#[test]
+fn a_program_hears_what_there_is_beside_pockets() {
+    alone("a_program_hears_what_there_is_beside_pockets", || {
+        let all = Pages(RAM as usize / PAGE);
+        let Pages(each) = PocketSize::of(all, 2).pages;
+        let kept = Pages(2 * each);
+        assert!(each > 0 && kept.0 * 30 < all.0, "{kept:?} of {all:?}");
+        hears_what_there_is(boot_with, kept)
+    })
+}
+/// What a CPU does from its start.
+type Main = fn(&'static BootRecord, CpuId) -> !;
+/// `kept`: so many pages may count as used at one time and not at another.
+fn hears_what_there_is(boots: fn(u32, u64, Main) -> Host, kept: Pages) {
     /// [`THEN`] is 41 ns later than a second, and the one that has begun counts.
     const UP: u64 = 100_001;
     const WORDS: usize = 14;
@@ -1098,64 +1121,63 @@ fn a_program_hears_what_its_machine_has() {
     asks(&mut all);
     all.waits_for_a_good_one(2);
     all.ends();
-    alone("a_program_hears_what_its_machine_has", || {
-        // Only a CPU of the machine can look at its memory.
-        static HAS: AtomicU64 = AtomicU64::new(0);
-        let host = boot_with(2, RAM, |record, cpu| {
-            run::<FakeCpu>(record, cpu, |kinds, at| {
-                HAS.store(Real::<FakeCpu>::memory().frames.all().bytes(), Relaxed);
-                kinds.link::<Linux<_>>(at)
-            })
-        });
-        let (mut host, mut slow) = (at_that_time(host), Slow::new(PAGE));
-        // Whoever has ended is gone once every CPU has let go of it. So the other one is idle before the program goes on.
-        [FIRST, SECOND].into_iter().for_each(|at| host.hold(at));
-        launch_linux(&mut host, 1, [0, 1, 0], &program(&all.0, begins.0));
-        slow.serve(&mut host, |_, _| ());
-        for (at, held) in [(FIRST, 2), (SECOND, 1)] {
-            assert_eq!(host.held().len(), held, "whoever has come so far");
-            host.let_go(at);
-            slow.serve(&mut host, |_, _| ())
-        }
-        assert_eq!(slow.news.last(), Some(&(1, EXITED)), "how it ended");
-        assert_eq!(host.counts()[Count::UnknownCall as usize], 0);
-        let has = HAS.load(Relaxed);
-        let said = slow.closed.concat();
-        let mut said = Cursor::new(&said);
-        let heard: [[u64; WORDS]; 4] = std::array::from_fn(|_| said.take().expect("four times"));
-        for [up, loads @ .., _, _, _, _, _, _, _, _, _, _] in heard {
-            assert_eq!(up, UP, "how long it's up");
-            assert_eq!(loads, [0; 3], "nobody counts it");
-        }
-        let rest = heard.map(|[_, _, _, _, all, free, rest @ ..]| {
-            assert_eq!(all, has, "how much memory it has");
-            assert!(free < all, "what is free: {free} of {all}");
-            (free, rest)
-        });
-        // Beside the pages there are tables for them.
-        let used = rest[0].0 - rest[1].0;
-        let may = Pages(TOUCHED as usize).bytes()..=Pages(TOUCHED as usize + 3).bytes();
-        assert!(
-            may.contains(&used),
-            "what is free: {used} less, and not {may:?}"
-        );
-        for ((_, rest), processes) in rest.into_iter().zip([1, 1, 2, 1]) {
-            let [
-                shared,
-                buffers,
-                swap,
-                free_swap,
-                count,
-                high,
-                free_high,
-                unit,
-            ] = rest;
-            assert_eq!(count, processes, "how many processes");
-            assert_eq!([shared, buffers, swap, free_swap, high, free_high], [0; 6]);
-            assert_eq!(unit, 1, "it counts bytes");
-        }
-        stop(host)
-    })
+    // Only a CPU of the machine can look at its memory.
+    static HAS: AtomicU64 = AtomicU64::new(0);
+    let host = boots(2, RAM, |record, cpu| {
+        run::<FakeCpu>(record, cpu, |kinds, at| {
+            HAS.store(Real::<FakeCpu>::memory().frames.all().bytes(), Relaxed);
+            kinds.link::<Linux<_>>(at)
+        })
+    });
+    let (mut host, mut slow) = (at_that_time(host), Slow::new(PAGE));
+    // Whoever has ended is gone once every CPU has let go of it. So the other one is idle before the program goes on.
+    [FIRST, SECOND].into_iter().for_each(|at| host.hold(at));
+    launch_linux(&mut host, 1, [0, 1, 0], &program(&all.0, begins.0));
+    slow.serve(&mut host, |_, _| ());
+    for (at, held) in [(FIRST, 2), (SECOND, 1)] {
+        assert_eq!(host.held().len(), held, "whoever has come so far");
+        host.let_go(at);
+        slow.serve(&mut host, |_, _| ())
+    }
+    assert_eq!(slow.news.last(), Some(&(1, EXITED)), "how it ended");
+    assert_eq!(host.counts()[Count::UnknownCall as usize], 0);
+    let has = HAS.load(Relaxed);
+    let said = slow.closed.concat();
+    let mut said = Cursor::new(&said);
+    let heard: [[u64; WORDS]; 4] = std::array::from_fn(|_| said.take().expect("four times"));
+    for [up, loads @ .., _, _, _, _, _, _, _, _, _, _] in heard {
+        assert_eq!(up, UP, "how long it's up");
+        assert_eq!(loads, [0; 3], "nobody counts it");
+    }
+    let rest = heard.map(|[_, _, _, _, all, free, rest @ ..]| {
+        assert_eq!(all, has, "how much memory it has");
+        assert!(free < all, "what is free: {free} of {all}");
+        (free, rest)
+    });
+    // Beside the pages there are tables for them.
+    let used = rest[0].0 - rest[1].0;
+    let may =
+        Pages(TOUCHED as usize - kept.0).bytes()..=Pages(TOUCHED as usize + 3 + kept.0).bytes();
+    assert!(
+        may.contains(&used),
+        "what is free: {used} less, and not {may:?}"
+    );
+    for ((_, rest), processes) in rest.into_iter().zip([1, 1, 2, 1]) {
+        let [
+            shared,
+            buffers,
+            swap,
+            free_swap,
+            count,
+            high,
+            free_high,
+            unit,
+        ] = rest;
+        assert_eq!(count, processes, "how many processes");
+        assert_eq!([shared, buffers, swap, free_swap, high, free_high], [0; 6]);
+        assert_eq!(unit, 1, "it counts bytes");
+    }
+    stop(host)
 }
 /// sysinfo(2) `procs` counts live user threads across the machine (not only processes, row N19).
 #[test]

@@ -84,9 +84,9 @@ done
 # Clippy counts large frames before the optimizer runs. This looks at the kernels themselves: the tests' own one with the planted
 # mistakes, whose frames are larger, and the one that ships, for both CPUs.
 if [ "$mode" = "both" ] || [ "$mode" = "planted" ]; then
-    cargo run --locked -p carrick-ladder --bin large-frames -- with-mistakes
+    cargo run --locked -p carrick-frames --bin large-frames -- with-mistakes
 fi
 if [ "$mode" = "both" ] || [ "$mode" = "normal" ]; then
-    cargo run --locked -p carrick-ladder --bin large-frames
+    cargo run --locked -p carrick-frames --bin large-frames
     RUSTDOCFLAGS="-D warnings" cargo doc --locked --workspace --no-deps
 fi

@@ -70,7 +70,7 @@ use carrick_ladder::{
     packed::ForCarrick,
     part::Part,
     programs::{Case, Form, LINUX, ON_ONE, ProgramKind, TargetArch, slice_2, unfinished},
-    run::{last_words, launch, launch_case_once, status, until, watched, within},
+    run::{ANSWERS, last_words, launch, launch_case_once, status, until, watched, within},
 };
 use carrick_linux_abi::{Call, aarch64, x86_64};
 use carrick_wire::{
@@ -94,6 +94,10 @@ use std::{
 
 /// It checks its own laws whenever every CPU is idle.
 static KERNEL: LazyLock<Vec<u8>> = LazyLock::new(|| build_kernel("carrick-ladder", "kernel-test"));
+fn alone(limit: HangLimit, test: impl FnOnce() + Send + 'static) {
+    LazyLock::force(&KERNEL);
+    carrick_bare::alone(limit, test)
+}
 /// Far longer than any test takes in a pull request.
 const LIMIT: HangLimit = HangLimit::secs(240);
 /// Far longer than a kernel needs to clean up after a program.
@@ -446,7 +450,7 @@ impl Stumbles {
         let is_stuck = || machine.looks(Instant::now(), Work(self.work()));
         until(&self.machine, is_stuck, || self.test().got_there())
             .map_err(|why| format!("it hasn't got there: {why}"))?;
-        running.kill().map_err(last_words)?;
+        running.kill(ANSWERS.time()).map_err(last_words)?;
         self.ends(Ok(running), false)
     }
     /// Kills `program` once a thread reaches `place`, or verifies it finished cleanly as on Linux
@@ -463,7 +467,7 @@ impl Stumbles {
         })
         .map_err(|why| format!("it hasn't got there: {why}"))?;
         if self.test().got_there() {
-            running.kill().map_err(last_words)?;
+            running.kill(ANSWERS.time()).map_err(last_words)?;
             let ran = self.ends(Ok(running), false)?;
             match ran.end {
                 Ok(output) if output.end.how == How::Killed => {
@@ -491,7 +495,7 @@ impl Stumbles {
     /// It's stuck, and that may be the kernel itself. Then it hears of no kill, and whoever asked for one would wait for ever. Nobody
     /// needs this machine any more. Everybody who waits for something in it hears so now.
     fn gives_up(&self) -> String {
-        last_words(self.machine.give_up())
+        last_words(self.machine.give_up(ANSWERS.time()))
     }
     /// Its end, and whether we had to end it.
     fn waits_for(&self, running: Running, never_ends: bool) -> Result<(Output, bool), String> {
@@ -516,7 +520,7 @@ impl Stumbles {
                         let why = self.gives_up();
                         return Err(format!("{HANGS_ON} {stuck}{lost}. {why}"));
                     }
-                    running.kill().map_err(last_words)?;
+                    running.kill(ANSWERS.time()).map_err(last_words)?;
                     return Ok(true);
                 }
             }
@@ -1470,7 +1474,7 @@ impl Who {
 fn each_stumbles(what: Stumble, goes: Goes, all: impl FnOnce() -> Vec<Who> + Send + 'static) {
     // All places of one program take as long as they take. If one of its runs hangs, `HANGS` ends that long before.
     let as_long_as = if env::var_os(ALONE).is_some() { 4 } else { 1 };
-    carrick_bare::alone(LIMIT * times() * as_long_as, move || {
+    alone(LIMIT * times() * as_long_as, move || {
         let seed = seed();
         println!("CARRICK_SEED={seed}");
         // What a CPU does by itself differs from one model to the next (#5482).
@@ -1636,7 +1640,7 @@ fn whichever_demonstration_runs_stumbles_too() {
     ignore = "only a build with planted mistakes has these places"
 )]
 fn a_named_place_is_the_only_one() {
-    carrick_bare::alone(LIMIT, || {
+    alone(LIMIT, || {
         let again = cases(|name| name == AGAIN);
         let program = Program::new(again.first().expect("there is one"));
         let goes = |words: &str, seed| {
@@ -1708,7 +1712,7 @@ fn a_miss_says_how_a_cpu_was_lost() {
     ignore = "only a build with planted mistakes has these places"
 )]
 fn a_run_notes_how_it_lost_its_cpu() {
-    carrick_bare::alone(LIMIT, || {
+    alone(LIMIT, || {
         let mut test = Stumbles::new(1);
         let mut lost_in = |name: &str| {
             let one = cases(|its| its == name);
@@ -1729,7 +1733,7 @@ fn a_run_notes_how_it_lost_its_cpu() {
     ignore = "only a build with planted mistakes has these places"
 )]
 fn whoever_misses_a_place_of_threads_is_wrong() {
-    carrick_bare::alone(LIMIT, || {
+    alone(LIMIT, || {
         let one = cases(|name| name == "lent-wakes");
         let program = Program::new(one.first().expect("there is one"));
         for what in [Stumble::NoMemory, Stumble::WaitOnce] {
@@ -1774,7 +1778,7 @@ fn whoever_misses_a_place_of_threads_is_wrong() {
     ignore = "only a build with planted mistakes has these places"
 )]
 fn nobody_waits_beside_a_mistake() {
-    carrick_bare::alone(LIMIT, || {
+    alone(LIMIT, || {
         let all = Program::all(|name| name == AGAIN);
         let [program] = &all[..] else {
             panic!("there is one `{AGAIN}`")
@@ -1812,7 +1816,7 @@ fn a_signal_may_come_before_the_end() {
         let fork = its().max_by_key(|place| place.step)?.errand;
         its().find(|place| place.errand > fork).copied()
     }
-    carrick_bare::alone(LIMIT, || {
+    alone(LIMIT, || {
         let all = Program::all(|name| name == "kills");
         let [program] = &all[..] else {
             panic!("there is one `kills`")
@@ -1858,7 +1862,7 @@ fn a_signal_may_come_before_the_end() {
     ignore = "only a build with planted mistakes has these places"
 )]
 fn a_handlers_frame_may_lack_either_page() {
-    carrick_bare::alone(LIMIT, || {
+    alone(LIMIT, || {
         let all = Program::all(|name| name == "frame_over_pages");
         let [program] = &all[..] else {
             panic!("there is one `frame_over_pages`")
@@ -1951,7 +1955,7 @@ fn an_unused_frame_counts_for_its_own_page() {
 fn a_fork_without_memory_may_die_before_its_answer() {
     /// No page takes as many steps, and every fork takes more.
     const A_PAGE: u32 = 12;
-    carrick_bare::alone(LIMIT, || {
+    alone(LIMIT, || {
         let all = Program::all(|name| name == AGAIN);
         let [program] = &all[..] else {
             panic!("there is one `{AGAIN}`")
@@ -1995,7 +1999,7 @@ fn a_fork_without_memory_may_die_before_its_answer() {
 fn a_clone_may_end_its_caller() {
     /// No page takes as many steps, and every `clone` takes more.
     const A_PAGE: u32 = 12;
-    carrick_bare::alone(LIMIT, || {
+    alone(LIMIT, || {
         let all = Program::all(|name| name == "forks_like_glibc");
         let [program] = &all[..] else {
             panic!("there is one `forks_like_glibc`")
@@ -2033,7 +2037,7 @@ fn a_clone_may_end_its_caller() {
     ignore = "only a build with planted mistakes has these places"
 )]
 fn whatever_is_taken_has_a_place() {
-    carrick_bare::alone(LIMIT, || {
+    alone(LIMIT, || {
         let mut test = Stumbles::new(1);
         let costs = slice_2(host()).filter(|case| case.program == "costs");
         for case in costs {
@@ -2071,7 +2075,7 @@ fn whatever_is_taken_has_a_place() {
     ignore = "only a build with planted mistakes has these places"
 )]
 fn a_program_alone_stumbles_at_every_place() {
-    carrick_bare::alone(LIMIT, || {
+    alone(LIMIT, || {
         let hello = Program::new(&Case::plain("hello"));
         let [all, some] = [Some("hello".to_owned()), None].map(|only| {
             let together = Together {
@@ -2119,7 +2123,7 @@ fn a_part_gets_to_some_of_its_places() {
 )]
 fn the_parts_of_a_case_are_all_its_places() {
     const PARTS: usize = 4;
-    carrick_bare::alone(LIMIT, || {
+    alone(LIMIT, || {
         let hello = Program::new(&Case::plain("hello"));
         let tries = |part| {
             let together = Together {
@@ -2167,7 +2171,7 @@ fn the_parts_of_a_case_are_all_its_places() {
     ignore = "only a build with planted mistakes has these places"
 )]
 fn a_part_without_a_list_is_wrong() {
-    carrick_bare::alone(LIMIT, || {
+    alone(LIMIT, || {
         let hello = Program::new(&Case::plain("hello"));
         let together = Together {
             only: Some("hello".to_owned()),
@@ -2274,7 +2278,7 @@ fn every_wait_may_take_a_while() {
     ignore = "only a build with planted mistakes has these places"
 )]
 fn a_kill_ends_an_exec_at_each_wait() {
-    carrick_bare::alone(LIMIT, || {
+    alone(LIMIT, || {
         let all = Program::all(|name| name == "becomes");
         let [program] = &all[..] else {
             panic!("there is one `becomes`")
@@ -2316,7 +2320,7 @@ fn a_kill_ends_an_exec_at_each_wait() {
 fn another_thread_ends_an_exec_at_its_waits() {
     /// The first thread of the program's child calls `execve`.
     const WHO: u32 = 2;
-    carrick_bare::alone(LIMIT, || {
+    alone(LIMIT, || {
         for name in ["execve_threads-pair-kills", "execve_threads-pair-ends-all"] {
             let all = Program::all(|one| one == name);
             let [program] = &all[..] else {
@@ -2482,7 +2486,7 @@ fn a_kill_ends_file_and_page_waits() {
         "working_folder",
         "rosharedbus",
     ];
-    carrick_bare::alone(LIMIT, || {
+    alone(LIMIT, || {
         let mut programs = Program::all(|name| SLICE_3_KILLS.contains(&name));
         let image: Vec<_> = Program::in_their_images(&FROM_AN_IMAGE)
             .into_iter()
@@ -2511,7 +2515,7 @@ fn a_kill_ends_file_and_page_waits() {
 #[test]
 #[ignore = "it may ask a registry on the internet"]
 fn a_kill_ends_official_image_waits() {
-    carrick_bare::alone(LIMIT, || {
+    alone(LIMIT, || {
         let programs: Vec<_> = Program::in_their_images(&SOMEBODY_ELSES)
             .into_iter()
             .filter_map(|who| match who {
@@ -2532,14 +2536,14 @@ fn a_kill_ends_official_image_waits() {
 /// Some of these wait for ever for what carrick can't do yet, so each has [`CLEANS_UP`] and no more.
 #[test]
 fn whoever_runs_stumbles_too() {
-    carrick_bare::alone(LIMIT, || {
+    alone(LIMIT, || {
         let programs = Program::all(|name| NOT_YET.contains(&name) || ON_TWO.contains(&name));
         let runs = side_by_side(&programs, |_, program| {
             let one = ON_TWO.contains(&program.name) || ON_ONE.contains(&program.name);
             let cpus = if one { 1 } else { 2 };
             let machine = machine(cpus);
             let running = program.runs_in(&machine).ok()?;
-            machine.shutdown(CLEANS_UP).ok()?;
+            machine.shutdown(CLEANS_UP, ANSWERS.time()).ok()?;
             let output = running.wait_with_output().ok()?;
             program.is_as_on_linux(&output).ok()?;
             Some(program.name)
