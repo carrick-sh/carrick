@@ -61,11 +61,13 @@ impl<W: Says> Shown<W> {
     /// The thing has changed, in the hold that this is called in. `Some` is what has to be [shown](Watching::shows) after that hold, and `None` if
     /// it's no change for anybody.
     ///
-    /// **Whatever wasn't there before is news by itself.** So a thing can't forget to say so. Only it knows if [more](Comes::More) has come of what
-    /// was there already.
+    /// **Each flag that wasn't there before is news by itself,** also if something else was there already, such as the end behind some bytes. So a
+    /// thing can't forget to say so. Only it knows if [more](Comes::More) has come of what was there already.
     #[must_use = "nobody hears of it before it's shown"]
     pub fn becomes(&mut self, is: W, comes: Comes) -> Option<Shown<W>> {
-        let is_new = is.without(self.is) != W::NOTHING && !wrong!(SomethingNewIsNoNews);
+        let is_new = is.without(self.is) != W::NOTHING
+            && !wrong!(SomethingNewIsNoNews)
+            && !(wrong!(TheEndBehindBytesIsNoNews) && self.is != W::NOTHING);
         let is_news = is_new || comes == Comes::More;
         if is == self.is && !is_news {
             return None;

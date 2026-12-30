@@ -15,6 +15,9 @@ carrick_wire::mistakes! {
     /// Something comes, and the thing doesn't say that it's news. Whoever waits for news never hears of it.
     SomethingNewIsNoNews => ["carrick-kernel model::shown::many::whatever_is_new_is_news" says "it wasn't there before",
         "carrick-kernel model::shown::ships::whatever_is_new_is_news" says "it wasn't there before"];
+    /// Only from nothing to something is news. The end comes while bytes are still there, and whoever waits for news never hears of it.
+    TheEndBehindBytesIsNoNews => ["carrick-kernel model::shown::many::the_end_behind_bytes" says "a thread sleeps for ever",
+        "carrick-kernel model::shown::ships::the_end_behind_bytes" says "a thread sleeps for ever"];
     /// A change at a drain point has a rest, and nobody hears of that.
     TheListIsForgotten => ["carrick-kernel model::shown::many::the_thread_has_the_rest" says "who has heard",
         "carrick-kernel model::shown::ships::the_thread_has_the_rest" says "who has heard"];

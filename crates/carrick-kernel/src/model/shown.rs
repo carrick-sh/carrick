@@ -26,6 +26,7 @@ crate::scenarios! {
     somebody_looks_before_it_is_shown = somebody_looks_before_it_is_shown::<SHIPS>, Some(3);
     something_that_doesnt_count = something_that_doesnt_count::<SHIPS>, Some(3);
     whatever_is_new_is_news = whatever_is_new_is_news::<SHIPS>, None;
+    the_end_behind_bytes = the_end_behind_bytes::<SHIPS>, Some(3);
     the_thread_has_the_rest = the_thread_has_the_rest::<SHIPS>, Some(3);
     two_drains_change_one_thing = two_drains_change_one_thing::<SHIPS>, Some(2);
     it_changes_while_it_is_in_the_list = it_changes_while_it_is_in_the_list::<SHIPS>, None;
@@ -280,6 +281,23 @@ fn whatever_is_new_is_news<const SHIPS: bool>() {
         "it has gone"
     );
     assert_ne!(first, never);
+    machine.is_over(thing)
+}
+/// Bytes are there, and somebody has heard of them. Then the last writer goes, and nobody has read. Whoever waits for news hears of the end.
+fn the_end_behind_bytes<const SHIPS: bool>() {
+    let machine = Machine::<SHIPS>::new();
+    let (world, thing) = (machine.world, machine.thing());
+    thing.changes(BYTES, Comes::More);
+    let its = thing.clone();
+    beside::<SHIPS>(move || {
+        runs(world.me(1));
+        its.changes(ALL, Comes::Nothing);
+        drop(its);
+        drains::<SHIPS>()
+    });
+    let read = thing.waits(&machine.me, newer_than(1));
+    assert_eq!(read.is(), ALL, "what there is to hear of");
+    join_all::<SHIPS>();
     machine.is_over(thing)
 }
 /// Something changes at a drain point, and three wait for it. The first hears of it there, and the kernel's thread has the others.
