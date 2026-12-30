@@ -144,21 +144,6 @@ record! {
         cstime: i64,
     }
 }
-impl Tms {
-    /// The four non-negative tick counts as [`TmsValues`] (10 ms per tick at `USER_HZ = 100`).
-    pub const fn values(self) -> TmsValues {
-        const fn to_duration(ticks: i64) -> Duration {
-            let positive = if ticks > 0 { ticks.cast_unsigned() } else { 0 };
-            Duration::from_millis(positive.saturating_mul(10))
-        }
-        TmsValues {
-            program: to_duration(self.utime),
-            kernel: to_duration(self.stime),
-            child_program: to_duration(self.cutime),
-            child_kernel: to_duration(self.cstime),
-        }
-    }
-}
 impl From<TmsValues> for Tms {
     fn from(values: TmsValues) -> Tms {
         Tms {

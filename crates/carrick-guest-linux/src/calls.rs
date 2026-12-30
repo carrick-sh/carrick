@@ -1243,7 +1243,7 @@ fn times_reports_own_and_child_ticks() {
         host.let_go(parent_hold.into());
         slow.serve(&mut host, |_, _| ());
         assert_eq!(host.held().len(), 1, "child stopped at hold point");
-        host.time_passes(carrick_wire::Ticks(FakeCpu::HZ / 20)); // 50 ms = 5 ticks
+        host.time_passes(carrick_wire::Ticks(FakeCpu::HZ / 10)); // 100 ms = 10 ticks
         host.let_go(hold.into());
         slow.serve(&mut host, |_, _| ());
         assert_eq!(slow.news.last(), Some(&(1, ENDED)));
@@ -1264,20 +1264,25 @@ fn times_reports_own_and_child_ticks() {
             .take::<[carrick_linux_abi::Tms; 4]>()
             .expect("child 2 Tms records + parent 2 Tms records");
         assert!(cursor.is_empty(), "exact 4 Tms records");
-        let before = before.values();
-        let after = after.values();
         assert_eq!(
-            (before.child_program, before.child_kernel),
-            (Duration::ZERO, Duration::ZERO),
-            "no child time before reaping"
+            before,
+            carrick_linux_abi::Tms::from(carrick_linux_abi::TmsValues {
+                program: Duration::ZERO,
+                kernel: Duration::ZERO,
+                child_program: Duration::ZERO,
+                child_kernel: Duration::ZERO,
+            }),
+            "before burning time or reaping: all four counts are zero"
         );
-        assert!(
-            after.program + after.kernel >= Duration::from_millis(50),
-            "own time must include the 50 ms burned by parent: {after:?}"
-        );
-        assert!(
-            after.child_program + after.child_kernel >= Duration::from_millis(50),
-            "reaped child time must include the 50 ms burned by child: {after:?}"
+        assert_eq!(
+            after,
+            carrick_linux_abi::Tms::from(carrick_linux_abi::TmsValues {
+                program: Duration::from_millis(50),
+                kernel: Duration::ZERO,
+                child_program: Duration::from_millis(100),
+                child_kernel: Duration::ZERO,
+            }),
+            "after reaping: 50 ms own program time, 100 ms child program time"
         );
         stop(host)
     })
