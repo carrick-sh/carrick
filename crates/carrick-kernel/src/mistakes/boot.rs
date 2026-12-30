@@ -22,9 +22,8 @@ carrick_wire::mistakes! {
         says "sysinfo.procs must count live user threads"];
     /// Nobody goes round the things where somebody hasn't been looked at. Whoever comes behind the first 64 there sleeps for ever, and so does
     /// whoever waits for the second change in a drain.
-    NobodyHasTheRests => [
-        "carrick-ladder cases_that_run_already" says "a thread sleeps that should have gone on",
-        "carrick-ladder epolls::a_byte_reaches_all_who_wait_for_a_set" says "a thread sleeps that should have gone on"];
+    NobodyHasTheRests => ["carrick-ladder epolls::a_byte_reaches_all_who_wait_for_a_set"
+        says "a thread sleeps that should have gone on"];
     /// `sysinfo` counts the kernel's own second thread as one of a program.
     ItsOwnThreadIsAPrograms => ["carrick-ladder sysinfo_counts_threads_not_processes"
         says "sysinfo.procs must count live user threads"];
