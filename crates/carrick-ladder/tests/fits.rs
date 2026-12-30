@@ -53,6 +53,12 @@ mod x86 {
         fn pc(&self) -> u64 {
             self.pc
         }
+        fn sp(&self) -> u64 {
+            0
+        }
+        fn call_words(&self) -> (u64, [u64; 6]) {
+            (0, [0; 6])
+        }
     }
     impl PteFormat for Pte {
         fn encode(_: Entry) -> u64 {

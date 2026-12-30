@@ -1,7 +1,7 @@
 //! The rules of Linux's that only a few orders break: a signal beside a fork, a name beside a signal. Each scenario takes all orders of what
 //! it lets meet, or those with a few forced switches: its line says which.
 //!
-//! **It runs the library's own code:** `family.rs`, `signal/state.rs`, `descriptors.rs` and `pipe/neutral.rs` are compiled in here by their paths, with
+//! **It runs the library's own code:** `family.rs`, `signal/state.rs` and `descriptors.rs` are compiled in here by their paths, with
 //! portions of one, so that others come in between. The kernel is the real one, and its CPUs and scheduler are the model's:
 //! [`carrick_kernel::model`]. The core's own rules have their scenarios there.
 //!
@@ -28,7 +28,6 @@ mod instead;
 mod linux_family;
 mod names;
 mod open_files;
-mod pipe;
 #[path = "../../src/signal/state.rs"]
 #[expect(dead_code, reason = "no scenario writes a handler's frame")]
 mod signal;

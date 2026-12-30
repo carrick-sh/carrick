@@ -5230,9 +5230,15 @@ fn proc_all_rows_reject_reused_process_and_thread() {
 
                 let p_dir = find(at, root, &p_pid.get().to_string()).unwrap().unwrap();
                 let p_stat = find(at, p_dir, "stat").unwrap().unwrap();
+                let p_syscall = find(at, p_dir, "syscall").unwrap().unwrap();
+                assert!(
+                    matches!(read_text(at, p_syscall), Err(FileEnd::Perm)),
+                    "unknown asker must be refused with FileEnd::Perm on live /proc/<pid>/syscall"
+                );
                 let p_task = find(at, p_dir, "task").unwrap().unwrap();
                 let pt_dir = find(at, p_task, &t.get().to_string()).unwrap().unwrap();
                 let pt_stat = find(at, pt_dir, "stat").unwrap().unwrap();
+                let pt_syscall = find(at, pt_dir, "syscall").unwrap().unwrap();
                 let t_dir = find(at, root, &t.get().to_string()).unwrap().unwrap();
                 let t_task = find(at, t_dir, "task").unwrap().unwrap();
                 let tt_dir = find(at, t_task, &t.get().to_string()).unwrap().unwrap();
@@ -5243,9 +5249,11 @@ fn proc_all_rows_reject_reused_process_and_thread() {
                 );
                 let old_p_id = MadeUp::id(&proc, p_dir);
                 let old_p_stat_id = MadeUp::id(&proc, p_stat);
+                let old_p_syscall_id = MadeUp::id(&proc, p_syscall);
                 let old_p_task_id = MadeUp::id(&proc, p_task);
                 let old_pt_dir_id = MadeUp::id(&proc, pt_dir);
                 let old_pt_stat_id = MadeUp::id(&proc, pt_stat);
+                let old_pt_syscall_id = MadeUp::id(&proc, pt_syscall);
 
                 // Upper 32 bits of birth must also affect `FileId` (no silent truncation).
                 let lo = Key::new(
@@ -5278,6 +5286,7 @@ fn proc_all_rows_reject_reused_process_and_thread() {
                 assert_eq!(reused.pid, p_pid, "PID reused");
                 let new_p_dir = find(at, root, &p_pid.get().to_string()).unwrap().unwrap();
                 let new_p_stat = find(at, new_p_dir, "stat").unwrap().unwrap();
+                let new_p_syscall = find(at, new_p_dir, "syscall").unwrap().unwrap();
                 let new_p_task = find(at, new_p_dir, "task").unwrap().unwrap();
                 assert_ne!(
                     old_p_id,
@@ -5290,6 +5299,11 @@ fn proc_all_rows_reject_reused_process_and_thread() {
                     "reused process stat must get a distinct inode number"
                 );
                 assert_ne!(
+                    old_p_syscall_id,
+                    MadeUp::id(&proc, new_p_syscall),
+                    "reused process syscall must get a distinct inode number"
+                );
+                assert_ne!(
                     old_p_task_id,
                     MadeUp::id(&proc, new_p_task),
                     "reused process task has distinct FileId"
@@ -5298,22 +5312,28 @@ fn proc_all_rows_reject_reused_process_and_thread() {
                 let mut po = Portion::new();
                 assert!(matches!(MadeUp::alive(&proc, &mut at.lend(), &by, p_dir, Asks::Stands), Err(FileEnd::Gone)));
                 assert!(matches!(find(at, p_dir, "stat"), Err(FileEnd::Gone)));
+                assert!(matches!(find(at, p_dir, "syscall"), Err(FileEnd::Gone)));
                 assert!(matches!(MadeUp::list(&proc, &mut at.lend(), &by, p_dir, Mark(0), &mut po), Err(FileEnd::Gone)));
                 assert!(matches!(MadeUp::alive(&proc, &mut at.lend(), &by, p_stat, Asks::Stands), Err(FileEnd::Gone)));
                 assert!(matches!(read_text(at, p_stat), Err(FileEnd::Gone)));
+                assert!(matches!(MadeUp::alive(&proc, &mut at.lend(), &by, p_syscall, Asks::Stands), Err(FileEnd::Gone)));
+                assert!(matches!(read_text(at, p_syscall), Err(FileEnd::Gone)));
                 assert!(matches!(MadeUp::alive(&proc, &mut at.lend(), &by, p_task, Asks::Stands), Err(FileEnd::Gone)));
                 assert!(matches!(find(at, p_task, &p_pid.get().to_string()), Err(FileEnd::Gone)));
                 assert!(matches!(MadeUp::list(&proc, &mut at.lend(), &by, p_task, Mark(0), &mut po), Err(FileEnd::Gone)));
                 assert!(matches!(find(at, pt_dir, "stat"), Ok(None)));
+                assert!(matches!(find(at, pt_dir, "syscall"), Ok(None)));
                 assert!(matches!(read_text(at, pt_stat), Err(FileEnd::Gone)));
+                assert!(matches!(read_text(at, pt_syscall), Err(FileEnd::Gone)));
 
-                // Reuse `t`'s TID inside `reused` and verify `task/<tid>` and `task/<tid>/stat` get distinct FileIds.
+                // Reuse `t`'s TID inside `reused` and verify `task/<tid>`, `task/<tid>/stat`, and `task/<tid>/syscall` get distinct FileIds.
                 first.gave_out_last(at, pid(t.get() - 1));
                 let t_again = has_a_thread(at, &reused);
                 assert_eq!(t_again, t, "TID reused inside reused process");
                 let ct_again = enter_named_thread(at, &reused, t_again, b"again");
                 let new_pt_dir = find(at, new_p_task, &t.get().to_string()).unwrap().unwrap();
                 let new_pt_stat = find(at, new_pt_dir, "stat").unwrap().unwrap();
+                let new_pt_syscall = find(at, new_pt_dir, "syscall").unwrap().unwrap();
                 assert_ne!(
                     old_pt_dir_id,
                     MadeUp::id(&proc, new_pt_dir),
@@ -5323,6 +5343,11 @@ fn proc_all_rows_reject_reused_process_and_thread() {
                     old_pt_stat_id,
                     MadeUp::id(&proc, new_pt_stat),
                     "reused thread task/<tid>/stat has distinct FileId"
+                );
+                assert_ne!(
+                    old_pt_syscall_id,
+                    MadeUp::id(&proc, new_pt_syscall),
+                    "reused thread task/<tid>/syscall has distinct FileId"
                 );
                 assert_eq!(reused.thread_goes(&mut at.lend(), &ct_again, Goes::ItAlone), Ok(()));
                 while !reused.sorts(&mut at.lend(), ct_again.row()) {}
@@ -5504,22 +5529,30 @@ fn proc_all_rows_and_questions_matrix() {
 
             let p_dir = find(at, root, &p_pid.get().to_string()).unwrap().unwrap();
             let p_stat = find(at, p_dir, "stat").unwrap().unwrap();
+            let p_syscall = find(at, p_dir, "syscall").unwrap().unwrap();
             let p_task = find(at, p_dir, "task").unwrap().unwrap();
             let pt_dir = find(at, p_task, &t.get().to_string()).unwrap().unwrap();
             let pt_stat = find(at, pt_dir, "stat").unwrap().unwrap();
+            let pt_syscall = find(at, pt_dir, "syscall").unwrap().unwrap();
 
             let check_matrix = |at: &mut At<'_, Top>,
                                 stage: &str,
                                 p_alive: bool,
                                 t_alive: bool| {
-                let cases: [(&str, Key, [bool; 3]); 7] = [
+                let cases: [(&str, Key, [bool; 3]); 9] = [
                     ("root", root, [true, true, true]),
                     ("self", self_link, [true, true, true]),
                     ("pid", p_dir, [p_alive, p_alive, p_alive]),
                     ("pid/stat", p_stat, [p_alive, p_alive, p_alive]),
+                    ("pid/syscall", p_syscall, [p_alive, p_alive, p_alive]),
                     ("pid/task", p_task, [p_alive, p_alive, p_alive]),
                     ("pid/task/tid", pt_dir, [true, t_alive, t_alive]),
                     ("pid/task/tid/stat", pt_stat, [t_alive, t_alive, t_alive]),
+                    (
+                        "pid/task/tid/syscall",
+                        pt_syscall,
+                        [t_alive, t_alive, t_alive],
+                    ),
                 ];
                 let questions = [
                     ("Stands", Asks::Stands),
