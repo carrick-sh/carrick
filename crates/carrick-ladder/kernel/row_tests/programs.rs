@@ -287,6 +287,8 @@ impl Row<'_, '_, '_> {
     fn the_first_to_end_a_process_wins(&mut self) {
         // Far more than a call takes, and far less than a round may take.
         const MOST: i32 = 1 << 20;
+        // An odd number, so that each of them gets either kill as the first in the end.
+        const MOMENTS: i32 = 255;
         // How long we wait with our kill. If it's less than 0, the program waits with its exit.
         let mut aim = 0;
         let mut swept = 0;
@@ -301,7 +303,8 @@ impl Row<'_, '_, '_> {
             RUNS_ON.store(here, Relaxed);
             spin_until(|| RUNS_ON.load(Relaxed) != here);
             let sort = ROUNDS[n as usize % ROUNDS.len()];
-            // Both kills come each time. In every second round of a sort the other one is the first.
+            // Both kills come each time. In every second round of a sort the other one is the first. Only where the two aim at each other is it
+            // always the plain one, because the aim goes by whether that one has won.
             let kills = [(Kill::Asked, KILLED), (Kill::OutOfMemory, OUT_OF_MEMORY)];
             let [one, other] = kills;
             let is_turned = n as usize / ROUNDS.len() % 2 == 1 && !sort.aims();
@@ -319,7 +322,7 @@ impl Row<'_, '_, '_> {
             } else if aims {
                 aim
             } else {
-                swept = (swept + 1) % 256;
+                swept = (swept + 1) % MOMENTS;
                 swept * 16
             };
             EXITS_LATER.store((-waits).max(0), Relaxed);

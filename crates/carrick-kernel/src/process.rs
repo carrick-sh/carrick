@@ -278,10 +278,12 @@ impl<S: Sys> Process<S> {
     pub(crate) fn ends_itself(&self, at: &mut At<'_, Top>, end: End) {
         self.members.with(at, |members, at| {
             let is_overridden = match members.phase {
-                Phase::Ending(End { how, .. }) => {
-                    wrong!(AnExitOverridesAKill)
-                        || how == How::OutOfMemory && wrong!(AnExitHidesThatMemoryRanOut)
-                }
+                Phase::Ending(_) if wrong!(AnExitOverridesAKill) => true,
+                Phase::Ending(End {
+                    how: How::OutOfMemory,
+                    ..
+                }) => wrong!(AnExitHidesThatMemoryRanOut),
+                Phase::Ending(_) => false,
                 Phase::Open | Phase::Narrowing(_) | Phase::Closed(_) => false,
             };
             if is_overridden {
