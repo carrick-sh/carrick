@@ -898,7 +898,7 @@ fn a_pidfd_is_no_number() {
                 let sent = first.sends_as(at, whom, None, signal::To::Process, from());
                 assert_eq!(sent, Ok(is_there), "a signal goes to the one it's for");
                 let thread = (Tid::first_of(one), birth);
-                let sent = first.sends_to_this_one(at, thread, None, from().into());
+                let sent = first.sends_to_this_one(at, thread, None, from());
                 assert_eq!(sent, Ok(is_there), "to its first thread too")
             }
             assert_eq!(asks(at, first, &the_new_one), Some(gets(new.pid)));
