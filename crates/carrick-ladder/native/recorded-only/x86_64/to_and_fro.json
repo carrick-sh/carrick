@@ -1,0 +1,39 @@
+{
+  "program": "to_and_fro",
+  "arch": "x86_64",
+  "program_sha256": "839d2f0ce00fb8f5a1b9b2f69781a360f21b9fb0b2d42078a475ddb314549be7",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 38,
+  "stdout_sha256": "c77e944affc5aab63fdcfcb2acb0838d859a4080b3b4a7e2e941ce4b222acf08",
+  "stdout": "to_and_fro\n  rounds 100\n  handled 100\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "c357487718e7e21f837b1a6b161239974652acdb5d10f201c8789a6fe7829e05",
+    "noticed": [
+      0,
+      1,
+      3,
+      13,
+      14,
+      24,
+      56,
+      61,
+      62,
+      110,
+      130,
+      257,
+      293
+    ],
+    "unnoticed": []
+  }
+}
