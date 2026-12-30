@@ -8,4 +8,6 @@ carrick_wire::mistakes! {
     NobodyHearsWhatItUsed => ["carrick-ladder cases_that_run_already" says "wait4-usage: not as on Linux"];
     /// `times(2)` leaves out the CPU time of reaped children.
     TimesOmitsChildren => ["carrick-guest-linux calls::times_reports_own_and_child_ticks" says "reaped child time"];
+    /// `times(2)` leaves out the calling process's own CPU time.
+    TimesOmitsOwn => ["carrick-guest-linux calls::times_reports_own_and_child_ticks" says "own time"];
 }

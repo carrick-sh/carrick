@@ -56,6 +56,14 @@ pub(crate) fn times<S: Sys>(
         let process = cx.process();
         let own = cx.kernel().spent(process, &mut cx.at.lend());
         let children = me.process.family.member.waited_for(&mut cx.at);
+        let (program, kernel) = if wrong!(TimesOmitsOwn) {
+            (Duration::ZERO, Duration::ZERO)
+        } else {
+            (
+                cx.kernel().time_of(own.usage.time.program),
+                cx.kernel().time_of(own.usage.time.kernel),
+            )
+        };
         let (child_program, child_kernel) = if wrong!(TimesOmitsChildren) {
             (Duration::ZERO, Duration::ZERO)
         } else {
@@ -65,8 +73,8 @@ pub(crate) fn times<S: Sys>(
             )
         };
         let tms = Tms::from(TmsValues {
-            program: cx.kernel().time_of(own.usage.time.program),
-            kernel: cx.kernel().time_of(own.usage.time.kernel),
+            program,
+            kernel,
             child_program,
             child_kernel,
         });

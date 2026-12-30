@@ -1215,13 +1215,16 @@ fn times_reports_own_and_child_ticks() {
         let before_at = DATA;
         let after_at = DATA + 32;
         let hold = DATA + 64;
-        // Fork: the child's wait4(-1) returns ECHILD at once, so it reaches `hold` first where we
-        // advance the clock by 50 ms; after the child exits, the parent wakes from wait4(-1),
-        // passes `hold`, calls times(after_at), and writes its 64 bytes behind the child's 64.
+        let parent_hold = DATA + 72;
+        // First the parent stops at `parent_hold` where we advance the clock by 50 ms (its own CPU
+        // time). After fork, the child's wait4(-1) returns ECHILD at once, so it reaches `hold`
+        // first where we advance the clock by 50 ms; after the child exits, the parent wakes from
+        // wait4(-1), passes `hold`, calls times(after_at), and writes its 64 bytes behind the child's.
         let steps = [
             call(SYS_TIMES, [0]),
             call(SYS_TIMES, [1]),
             call(SYS_TIMES, [before_at]),
+            Step::Load(parent_hold.into()),
             call(SYS_FORK, []),
             call(SYS_WAIT4, [u32::MAX, 0, 0, 0]),
             Step::Load(hold.into()),
@@ -1230,9 +1233,14 @@ fn times_reports_own_and_child_ticks() {
             call(SYS_EXIT_GROUP, [0]),
         ];
         let program = program(&steps, &[0u8; 96]);
+        host.hold(parent_hold.into());
         host.hold(hold.into());
         let mut slow = Slow::new(ROOM);
         launch_linux(&mut host, 1, [0, 1, 0], &program);
+        slow.serve(&mut host, |_, _| ());
+        assert_eq!(host.held().len(), 1, "parent stopped at parent_hold");
+        host.time_passes(carrick_wire::Ticks(FakeCpu::HZ / 20)); // 50 ms = 5 ticks
+        host.let_go(parent_hold.into());
         slow.serve(&mut host, |_, _| ());
         assert_eq!(host.held().len(), 1, "child stopped at hold point");
         host.time_passes(carrick_wire::Ticks(FakeCpu::HZ / 20)); // 50 ms = 5 ticks
@@ -1261,12 +1269,18 @@ fn times_reports_own_and_child_ticks() {
         };
         let before_cutime = read_i64(16);
         let before_cstime = read_i64(24);
+        let after_utime = read_i64(32);
+        let after_stime = read_i64(32 + 8);
         let after_cutime = read_i64(32 + 16);
         let after_cstime = read_i64(32 + 24);
         assert_eq!(
             (before_cutime, before_cstime),
             (0, 0),
             "no child time before reaping"
+        );
+        assert!(
+            after_utime + after_stime >= 5,
+            "own time must include the 50 ms burned by parent: utime={after_utime} stime={after_stime}"
         );
         assert!(
             after_cutime + after_cstime >= 5,
