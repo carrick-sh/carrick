@@ -94,7 +94,10 @@ fn tables_in<S: Sys>(entries: &[AtomicU64]) -> impl Iterator<Item = Frame> {
 impl<S: Sys> Tables<S> {
     pub(crate) fn new(first: Counted<S>) -> Tables<S> {
         if wrong!(RootStaysOut) {
-            let _ = S::memory().frames.share(first.frame());
+            must(
+                S::memory().frames.share(first.frame()).ok(),
+                "there is room for one more",
+            );
         }
         Tables {
             first,

@@ -95,7 +95,10 @@ impl<S: Sys, T: Atomics> LivePage<S, T> {
             stop("a page was there, and shared memory didn't take it")
         };
         if wrong!(ALivePageStays) {
-            let _ = S::memory().frames.share(page.frame());
+            must(
+                S::memory().frames.share(page.frame()).ok(),
+                "there is room for one more",
+            );
         }
         Ok(LivePage {
             object,

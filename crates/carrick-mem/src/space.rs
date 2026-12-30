@@ -3688,7 +3688,10 @@ impl<S: Sys> Space<S> {
             && wrong!(ACopyKeepsTheOldPage)
             && let Some(old) = layout.front.slot_mut(page).counted()
         {
-            let _ = S::memory().frames.share(old);
+            must(
+                S::memory().frames.share(old).ok(),
+                "there is room for one more",
+            );
         }
         let new = does.page(&mut has.pages);
         if let Some(new) = &new
