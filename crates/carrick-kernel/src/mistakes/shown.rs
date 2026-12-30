@@ -26,12 +26,15 @@ carrick_wire::mistakes! {
     TheListIsForgotten => ["carrick-kernel model::shown::many::the_thread_has_the_rest" says "who has heard",
         "carrick-kernel model::shown::ships::the_thread_has_the_rest" says "who has heard"];
     /// A thing changes again while it's in the list, and is put there a second time.
-    ItIsInTheListTwice => ["carrick-kernel model::shown::many::it_changes_while_it_is_in_the_list" says "whose turn it was",
-        "carrick-kernel model::shown::ships::it_changes_while_it_is_in_the_list" says "whose turn it was"];
+    ItIsInTheListTwice => ["carrick-kernel model::shown::many::it_changes_while_it_is_in_the_list" says "Model exceeded maximum number of branches",
+        "carrick-kernel model::shown::ships::it_changes_while_it_is_in_the_list" says "Model exceeded maximum number of branches"];
     /// The kernel's thread stays with one thing until nobody is left there. All others wait for that.
     OneThingAtATime => ["carrick-kernel model::shown::many::each_thing_has_one_turn" says "whose turn it was",
         "carrick-kernel model::shown::ships::each_thing_has_one_turn" says "whose turn it was"];
-    /// A thing is in the list without a count, and goes meanwhile.
-    TheListHoldsNobody => ["carrick-kernel model::shown::many::a_thing_goes_while_it_has_a_rest" says "the child broke",
-        "carrick-kernel model::shown::ships::a_thing_goes_while_it_has_a_rest" says "the child broke"];
+    /// The list has a count on each thing. A thing that all others have let go waits there for its turn, and so does its memory.
+    TheListHasACount => ["carrick-kernel model::shown::many::it_leaves_the_list_as_it_ends" says "the list has kept it",
+        "carrick-kernel model::shown::ships::it_leaves_the_list_as_it_ends" says "the list has kept it"];
+    /// A thing ends, and is still on the list.
+    TheListKeepsWhatHasGone => ["carrick-kernel model::shown::many::it_leaves_the_list_as_it_ends" says "a rest is left behind",
+        "carrick-kernel model::shown::ships::it_leaves_the_list_as_it_ends" says "a rest is left behind"];
 }

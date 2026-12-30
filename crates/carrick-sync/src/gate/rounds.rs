@@ -215,10 +215,16 @@ impl<T: OnlyLooks, L: Spin, P: Platform> Gate<T, L, P> {
     ///
     /// One drain may change many gates, because whoever goes may be an object that changes another one. **Only the first of them looks at anybody
     /// there** (`DrainList::looks`). So what happens between two pauses doesn't grow with them.
-    pub fn changes_at_a_drain(&self, at: &mut At<'_, Drain>, f: impl FnOnce(&mut T)) -> Left {
+    pub fn changes_at_a_drain<H: Level>(&self, at: &mut At<'_, H>, f: impl FnOnce(&mut T)) -> Left {
         self.hold_raw(at, |w, at| {
+            let nobody_waits = w.queue.is_empty();
             let Some(nr) = self.is_new(w, f) else {
-                return Left::Nobody;
+                // Whoever says so in another hold has nobody for it: the last one may have gone by then.
+                return if nobody_waits && wrong!(AnEmptyQueueHasARest) {
+                    Left::Some
+                } else {
+                    Left::Nobody
+                };
             };
             // SAFETY: it only looks at a mark.
             let is_first = unsafe { P::drain_list(DrainList::looks) };
