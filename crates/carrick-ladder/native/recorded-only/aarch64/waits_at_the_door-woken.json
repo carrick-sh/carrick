@@ -1,0 +1,23 @@
+{
+  "program": "waits_at_the_door",
+  "arch": "aarch64",
+  "program_sha256": "4f5912fa36358ce83831d242ef182f54ddbfaef83d60d68b228066d30ff459a4",
+  "args": [
+    "woken"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 118,
+  "stdout_sha256": "25cff1b270b55862fd9e70527e6da530eaf94aef3837fa9f232c326212321534",
+  "stdout": "two wait for SIGUSR1, and it comes once. That is done a hundred times\n  a call was cut short, though no handler ran 1\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": ""
+}

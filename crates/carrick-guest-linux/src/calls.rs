@@ -397,13 +397,13 @@ struct Watched<S: Sys> {
     linux: Linux<S>,
     last: Mutex<Option<Ref<dyn ProcessRole<S>>>>,
 }
+impl<S: Sys> Named for Watched<S> {
+    const NAME: PersonalityName = LINUX;
+}
 impl<S: Sys> Personality<S> for Watched<S>
 where
     <S::A as Arch>::Regs: LinuxRegs<Extra = <S::A as Arch>::Extra>,
 {
-    fn name(&self) -> PersonalityName {
-        LINUX
-    }
     fn admit(
         &'static self,
         at: &mut At<'_, Top>,
@@ -855,6 +855,8 @@ fn another_operation_of_prctl_is_counted() {
             // The same goes for new rights.
             (call(SYS_PRCTL, [38, 1, 1]), no(Errno::EINVAL)),
             (call(SYS_PRCTL, [39, 1]), no(Errno::EINVAL)),
+            // PR_SET_PTRACER: EINVAL as on Linux without Yama, and not counted as an unwritten gap.
+            (call(SYS_PRCTL, [0x5961_6d61, u32::MAX]), no(Errno::EINVAL)),
         ];
         let steps = [&others[..], &written.map(|(step, _)| step)].concat();
         let (_, answers) = runs(&mut host, 1, &program(&steps, &[]));

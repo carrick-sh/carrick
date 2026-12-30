@@ -281,9 +281,21 @@ jobs:
       # Ubuntu starts a program of 126 MB for each crash, whatever the limit for core dumps is: #4877.
       - run: sudo sysctl -w kernel.core_pattern=core
       - run: cargo test --locked -p carrick-guest-linux --tests -- --nocapture
-      # About half of this job. So a quick run has only the tests.
-      - if: needs.what.outputs.full == 'true'
-        run: scripts/mistakes.sh aarch64-linux
+
+  # Planted mistakes that only show on arm64 (split from `guest-arm64` to keep both under 60% of 15 min).
+  mistakes-arm64:
+    needs: what
+    if: needs.what.outputs.full == 'true'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install --no-self-update
+      # Ubuntu starts a program of 126 MB for each crash, whatever the limit for core dumps is: #4877.
+      - run: sudo sysctl -w kernel.core_pattern=core
+      - run: scripts/mistakes.sh aarch64-linux
 
   # Asks real Linux about every program, and prints the records that are missing. That takes minutes, so it is in parts, on
   # a machine each. The other jobs leave it to this one: `CARRICK_PART` in carrick-ladder's `src/part.rs`.
@@ -359,6 +371,10 @@ jobs:
     if: needs.what.outputs.full == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1/2, 2/2]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -375,10 +391,11 @@ jobs:
       - run: rustup toolchain install --no-self-update
       # Ubuntu starts a program of 126 MB for each crash, whatever the limit for core dumps is: #4877.
       - run: sudo sysctl -w kernel.core_pattern=core
-      - run: cargo run --locked -p carrick-ladder --bin ships
+      - run: cargo run --locked -p carrick-ladder --bin ships -- ${{ matrix.part }}
       # The product doesn't check whether a Shootdown was dropped: it flushes then. And it does check that a page
       # table that goes is empty. Both tests are ignored in any other build, so look that they ran.
-      - run: >-
+      - if: matrix.part == '2/2'
+        run: >-
           cargo test --locked --release -p carrick-ladder --test fake_memory --
           product::a_dropped_shootdown_still_flushes product::a_page_table_goes_empty
           | tee /dev/stderr | grep 'test result: ok. 2 passed'
@@ -386,7 +403,8 @@ jobs:
           RUSTFLAGS: --cfg carrick_planted -C force-unwind-tables=yes
       # A kernel without debug checks is so fast that a long call may be over before a test has done its part. These three make
       # their situation themselves, so they hold in a release build too: #5303.
-      - run: >-
+      - if: matrix.part == '2/2'
+        run: >-
           cargo test --locked --release -p carrick-ladder --test fake_linux -- --exact
           a_long_fork_gives_way a_kill_ends_a_long_fork whoever_closes_many_gives_way
           | tee /dev/stderr | grep 'test result: ok. 3 passed'
@@ -404,7 +422,7 @@ jobs:
   # names every other job, and `tests/limits.rs` notices if one is missing.
   limits:
     if: always() && needs.what.outputs.code != 'false'
-    needs: [what, documents, lint, checks, sync, ships, mistakes-build, mistakes, miri, native-arm64, guest-arm64, records, soft-arm64, slices]
+    needs: [what, documents, lint, checks, sync, ships, mistakes-build, mistakes, miri, native-arm64, guest-arm64, mistakes-arm64, records, soft-arm64, slices]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:

@@ -10,8 +10,8 @@ use super::{
     platform::{Loom, top, whole},
 };
 use crate::{
-    AllIdle, Ask, Cx, Exiting, Finding, Kernel, Kinds, LastOut, Launch, Personality, ProcessRole,
-    Roles, StallReport, Stream, ThreadRole, Trouble, Way, drain_here,
+    AllIdle, Ask, Cx, Exiting, Finding, Kernel, Kinds, LastOut, Launch, Named, Personality,
+    ProcessRole, Roles, StallReport, Stream, ThreadRole, Trouble, Way, drain_here,
     job::{Job, Stdio},
 };
 use carrick_mem::{Bytes, Pool, Pooled, Ref, Sys, TakeError, as_dyn};
@@ -74,10 +74,10 @@ struct ProbeRole<S: Sys> {
 impl<S: Sys> Pooled for ProbeRole<S> {
     fn last(&mut self, _: &mut At<'_, Drain>) {}
 }
+impl<S: Sys> Named for Probe<S> {
+    const NAME: PersonalityName = PROBE;
+}
 impl<S: Sys> Personality<S> for Probe<S> {
-    fn name(&self) -> PersonalityName {
-        PROBE
-    }
     fn admit(
         &'static self,
         at: &mut At<'_, Top>,

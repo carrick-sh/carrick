@@ -338,14 +338,16 @@ fn names(folder: &Path) -> Vec<String> {
     assert_eq!(said.lines().count(), 1, "CI wants one line: {said}");
     serde_json::from_str(&said).expect("a list for CI")
 }
-/// What each part asks cargo for, in one call or two.
+/// What each part asks cargo for, one call per `Vec<String>`.
 fn all_parts(folder: &Path) -> Vec<Vec<String>> {
-    let parts = names(folder).into_iter().map(|name| {
-        let (calls, good) = calls(checks(folder, &name));
-        assert!(good && !calls.is_empty(), "{name} fails");
-        calls.concat()
-    });
-    parts.collect()
+    names(folder)
+        .into_iter()
+        .flat_map(|name| {
+            let (calls, good) = calls(checks(folder, &name));
+            assert!(good && !calls.is_empty(), "{name} fails");
+            calls
+        })
+        .collect()
 }
 /// What stands behind each of these flags.
 fn behind(asked: &[String], flag: &str) -> Vec<String> {
@@ -532,15 +534,17 @@ fn every_test_is_in_one_part() {
     // What `--all-targets` has beside the files.
     let kinds = ["--lib", "--bins", "--examples", "--benches"].map(str::to_owned);
     assert_eq!(not_in_one(&kinds, &ladder), [""; 0]);
-    // And the examples in the documentation, for all crates at once.
-    assert_eq!(not_in_one(&["--doc".to_owned()], &crates), [""; 0]);
+    let (docs, targets): (Vec<_>, Vec<_>) = crates
+        .into_iter()
+        .partition(|asked| asked.iter().any(|it| it == "--doc"));
+    assert_eq!(not_in_one(&["--doc".to_owned()], &docs), [""; 0]);
 
     let ours = fs::read_dir(root().join("crates")).expect("our crates");
     let ours = ours.map(|it| it.expect("a crate").file_name());
     let ours: Vec<String> = ours
         .map(|name| name.into_string().expect("UTF-8"))
         .collect();
-    let mut places: Vec<Vec<String>> = crates
+    let mut places: Vec<Vec<String>> = targets
         .iter()
         .map(|asked| {
             assert!(asked.iter().any(|it| it == "--all-targets"), "{asked:?}");
@@ -623,7 +627,7 @@ fn a_split_word_that_no_test_has_is_red() {
         ("NO_TURNS", "no other test has the second word"),
         ("NO_OTHER", "every test has one of them"),
     ] {
-        for part in ["kernel", "turns", "models"] {
+        for part in ["kernel", "pages", "turns", "models"] {
             let mut sh = checks(&root(), part);
             sh.env(env_var, "yes");
             let out = sh.output().expect("sh");
