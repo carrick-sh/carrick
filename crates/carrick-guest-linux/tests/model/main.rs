@@ -10,6 +10,7 @@
 //! | a signal to a group beside a fork (`SLICE2.md` 5, 20), and a kill of a whole group (9) | `groups.rs` |
 //! | a thread gets its process's name, beside signals (`SLICE4.md` 4.9) | `names.rs` |
 //! | a table of descriptors, beside a close, a call that has the file, and a fork's copy (`SLICE4.md` 4.14) | `open_files.rs` |
+//! | who hears of a signal that threads wait for, before its code (`SLICE5.md` 5.4) | `signals.rs` |
 //! | a call that sleeps at a number, beside the wall clock's alert, and beside a thread that dies with a lock (`SLICE4.md` 4.5) | `futexes.rs` |
 //! | somebody polls an eventfd, beside a reader, a writer and a kill (`SLICE5.md` 5.6) | `counters.rs` |
 //!
@@ -31,6 +32,8 @@ mod open_files;
 #[path = "../../src/signal/state.rs"]
 #[expect(dead_code, reason = "no scenario writes a handler's frame")]
 mod signal;
+mod signals;
+mod told;
 use carrick_kernel::model::{machine, platform};
 use instead::{fewer_in_the_model, tests_beside, wrong};
 use linux_family::Remains;

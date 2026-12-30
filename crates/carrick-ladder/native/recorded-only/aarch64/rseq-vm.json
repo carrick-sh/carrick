@@ -1,7 +1,7 @@
 {
   "program": "rseq",
   "arch": "aarch64",
-  "program_sha256": "9cc7930e5c68e98bc33b26b71f4a383c383cf90062f80a1a4fc25473ac787379",
+  "program_sha256": "9e7364891f00a7f46606180be4fce83363b1a2cadf89ca7fbd4a9afa0bc3fee4",
   "args": [
     "vm"
   ],
@@ -21,7 +21,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "1c4835abbe8de5b1d2d6b269d0324819c85b26d0cf6ad0958131818a3a5f739b",
+    "by_sha256": "f351a205dea1d0ac076d002e6587e055d5da2bb958a4fdb38521d38b9b4a63e3",
     "noticed": [
       64,
       98,

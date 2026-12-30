@@ -121,6 +121,7 @@ fn read_text<S: Sys>(
     if len == 0 {
         return Ok(ByteCount::capped(0));
     }
+    let call = cx.current_call();
     let (done, end) = in_turn(cx, me, state, |state, mut turn| {
         let mut refresh = state.pos.0 == Position::START;
         if wrong!(ASeekBackShowsTheOldText) {
@@ -130,7 +131,7 @@ fn read_text<S: Sys>(
             refresh = false;
         }
         if state.shown.bytes().is_none() || refresh {
-            file.fill(&mut turn, me, &mut state.shown)
+            file.fill(&mut turn, me, call, &mut state.shown)
                 .map_err(|why| why.into_early(Errno::EINVAL))?;
         }
         let slice = state.shown.bytes().unwrap_or(&[]);
@@ -362,11 +363,12 @@ fn pread_text<S: Sys>(
     if asked == 0 {
         return Ok(ByteCount::capped(0));
     }
+    let call = cx.current_call();
     let (done, end) = in_turn(cx, me, state, |state, mut turn| {
         let needs_text = state.shown.bytes().is_none()
             || (from == Position::START && !wrong!(ASeekBackShowsTheOldText));
         if needs_text {
-            file.fill(&mut turn, me, &mut state.shown)
+            file.fill(&mut turn, me, call, &mut state.shown)
                 .map_err(|why| why.into_early(Errno::EINVAL))?;
         }
         let slice = state.shown.bytes().unwrap_or(&[]);

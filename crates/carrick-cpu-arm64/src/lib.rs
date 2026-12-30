@@ -29,6 +29,9 @@ mod trap;
 #[cfg(any(test, all(target_os = "none", target_arch = "aarch64")))]
 mod zeros;
 
+/// What `carrick_kernel::kernel!` calls it, whichever CPU it is.
+#[cfg(all(target_os = "none", target_arch = "aarch64"))]
+pub use cpu::Arm64 as Cpu;
 #[cfg(all(target_os = "none", target_arch = "aarch64"))]
 pub use cpu::{Arm64, Flushing, Root};
 pub use note::note;

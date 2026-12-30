@@ -8,6 +8,8 @@
 //!
 //! What this doesn't see: how the calls add up, which the idle check measures. And the few functions that come with Rust ready
 //! made, such as those that write numbers, because nobody asked for their sizes when they were built.
+pub mod mistakes;
+
 use carrick_bare::target_dir;
 use carrick_elf::{Address, Elf, FileOffset, Machine};
 use carrick_wire::{Cursor, index, record, wrong};
@@ -28,7 +30,7 @@ pub const MOST: u64 = 1_536;
 /// looked at the kernel that ships, and saw nothing.
 pub const MOST_WITH_MISTAKES: u64 = 1_680;
 /// The toy has it to go through a whole stack at once, for `stacks.rs`.
-const ON_PURPOSE: &str = "carrick_ladder::toy::go_down_at_once";
+const ON_PURPOSE: &str = "carrick_toy::go_down_at_once";
 
 /// For which CPU a kernel is.
 #[derive(Clone, Copy, PartialEq, Eq)]

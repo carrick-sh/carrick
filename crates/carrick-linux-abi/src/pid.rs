@@ -63,6 +63,10 @@ impl Tid {
     pub const fn first_of(process: Pid) -> Tid {
         Tid(process.0)
     }
+    /// The same number, for a call that means a process by any of its threads: kill(2).
+    pub const fn as_any_of_a_process(self) -> Pid {
+        Pid(self.0)
+    }
     /// `None` for 0, and for whatever is negative in C's `pid_t`.
     ///
     /// Bare: what the type is made of.

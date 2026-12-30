@@ -116,9 +116,10 @@ where
             if wrong!(ATextIsMadeAtOpen)
                 && let What::File(place, Reads::Text(state)) = file.what()
             {
+                let call = cx.current_call();
                 crate::folders::in_turn(cx, me, state, |state, mut cx| {
                     place
-                        .fill(&mut cx, me, &mut state.shown)
+                        .fill(&mut cx, me, call, &mut state.shown)
                         .map_err(|why| why.into_early(Errno::EINVAL))
                 })??;
             }

@@ -57,7 +57,9 @@ commit.
     answer. Other programs keep running, and the machine can always be stopped.
     An embedder may give up on a folder that hangs for good: every program
     waiting on it gets an I/O error, and nobody learns whether the change
-    happened. Only an explicit choice does this, never a timer.
+    happened. Only an explicit choice does this, never a timer. A stop that is out
+    of time ends the machine, and says which changes were still on their way.
+    (Last sentence: owner, 2026-12-29, #5573)
 11. **Shared host folders are always correct.** Every read, stat and open asks
     the host, so an edit on the host shows at the next one, even in a file that
     is already open. A page that a program has mapped may stay old. Only
@@ -102,6 +104,16 @@ commit.
     *Where does a new mechanism go?* Into the core, if a second personality or an
     embedder could use it too. The core still names no personality (point 7).
     *When is it built?* Not before something uses it, as for everything here. (#5439)
+17. **Every tree of files is behind one interface, and an embedder may bring its own
+    file system.** An image, a made-up tree, a tree in the machine's memory and a tree
+    that the host carries out are all the same thing to the core. A tree says what the
+    file system under it can do, and a program sees what its own system shows on a file
+    system that can or can't: nothing is made up. An embedder may write the host's side
+    of a tree entirely itself, over OpenZFS for example. Blocks and pools never cross
+    the interface.
+    An embedder can mount a memory tree over any path. It always says the tree's limit,
+    or that there is none. A container's own writable layer has no limit unless
+    somebody sets one, and it counts for the container. (Owner, 2026-12-29)
 
 ## How it is built
 
@@ -145,6 +157,10 @@ all.
   only on Linux for now. A Mac has no soft CPU.
 - Macs need macOS 15 or later, and Apple allows one machine per process. We test
   on M4s with macOS 27 only.
+- Containers in one machine trust each other. They share one kernel, which has no
+  protection against speculative-execution attacks and no limits per container by
+  default. Whoever must keep programs apart gives each its own machine.
+  (Owner, 2026-12-29)
 
 ## First proof
 

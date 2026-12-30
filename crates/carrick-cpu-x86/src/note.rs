@@ -6,8 +6,12 @@ use carrick_wire::{
 
 /// What the first instruction expects: 64-bit mode, with the tables in `map.s`.
 const REGISTERS: [(u32, u64); 4] = [
-    // Paging, which also holds the kernel to read-only pages, and x87 as every program knows it.
-    (CR0, 1 << 31 | 1 << 16 | 1 << 5 | 1 << 4 | 1 << 1 | 1),
+    // Paging, which also holds the kernel to read-only pages, and x87 as every program knows it. If
+    // a program asks for it with a flag, its odd addresses are mistakes (bit 18).
+    (
+        CR0,
+        1 << 31 | 1 << 18 | 1 << 16 | 1 << 5 | 1 << 4 | 1 << 1 | 1,
+    ),
     (CR3, RAM + CODE_BLOCKS * (2 << 20)), // `kernel.ld` puts it at the first byte after the code
     // The kernel can neither run programs' pages nor touch them by accident. Programs may use the
     // vector registers and set their own FS and GS bases. The kernel's own pages stay cached when

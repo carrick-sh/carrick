@@ -241,6 +241,7 @@ pub(crate) fn early<S: Sys>(
         FileEnd::Damaged => Errno::EIO.into(),
         FileEnd::OtherKind => other_kind.into(),
         FileEnd::Gone => Errno::ESRCH.into(),
+        FileEnd::Perm => Errno::EPERM.into(),
     }
 }
 
@@ -601,9 +602,11 @@ pub(crate) fn way_to<S: Sys>(
     };
     folder.alive_by(by, asks).map_err(|why| match why {
         FileEnd::Gone => WalkEnd::Refused(Errno::ENOENT),
-        other @ (FileEnd::Ended(_) | FileEnd::NoMemory | FileEnd::Damaged | FileEnd::OtherKind) => {
-            WalkEnd::File(other)
-        }
+        other @ (FileEnd::Ended(_)
+        | FileEnd::NoMemory
+        | FileEnd::Damaged
+        | FileEnd::OtherKind
+        | FileEnd::Perm) => WalkEnd::File(other),
     })?;
     // It climbs from folder to folder, so this grows from the end to the front.
     let (mut here, mut way) = (folder, Array::new());
@@ -614,7 +617,8 @@ pub(crate) fn way_to<S: Sys>(
             other @ (FileEnd::Ended(_)
             | FileEnd::NoMemory
             | FileEnd::Damaged
-            | FileEnd::OtherKind) => WalkEnd::File(other),
+            | FileEnd::OtherKind
+            | FileEnd::Perm) => WalkEnd::File(other),
         })?;
         let Some(Called { above, name }) = above else {
             break;

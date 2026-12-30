@@ -1031,11 +1031,14 @@ unsafe impl Arch for FakeCpu {
     type Root = FakeRoot;
     type Flush = FakeFlush;
 
-    fn enter_user(regs: &mut FakeRegs) -> Trap {
+    fn enter_user(regs: &mut FakeRegs) -> Left {
         memory::barrier();
         let trap = programs::enter_user(regs);
         machine().cpu(here()).left.fetch_add(1, Relaxed);
-        trap
+        Left {
+            trap,
+            cause: programs::cause_of(trap),
+        }
     }
     fn save_extra(out: &mut FakeExtra) {
         programs::save_extra(out)

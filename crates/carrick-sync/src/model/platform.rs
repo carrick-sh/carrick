@@ -257,6 +257,9 @@ unsafe impl<const SHIPS: bool> Platform for Loom<SHIPS> {
     fn fast_path_check() {
         FAST_CHECKS.set(FAST_CHECKS.get().wrapping_add(1));
     }
+    fn fence(o: Ordering) {
+        loom::sync::atomic::fence(o)
+    }
     unsafe fn switch_away<H: MaySleep>(
         seat: &Seat,
         at: &mut At<'_, H>,
