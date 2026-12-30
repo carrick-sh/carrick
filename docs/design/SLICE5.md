@@ -884,7 +884,7 @@ fn passed(set: &mut Set, now: Ticks) -> u64;
 
 *Files:* `proc.rs` (new). `/proc` is a mounted made-up tree where each file is a row in a table and its text is generated at the first `read` and on seeking back to 0.
 
-`/proc/<pid>/stat`, `/proc/<pid>/task/<tid>/stat` (the matrix of stops needs it) and `/proc/<pid>/task` *(from the traces)*. `stat` has 52 fields (proc_pid_stat(5)). What we don't know is 0, and `docs/linux.md` lists it. The letter for the state comes from the thread's word: R, S and Z. **This lands before 5.5,** whose matrix reads it, and 5.5 adds T. **A look must not wake or stop anybody:** it reads under the family's and the signals' lock, and copies out before it writes. `DESIGN.md`'s table of files has `/proc/<pid>/task/<tid>/syscall` in this slice too. No old program opens it, but our own do: `shared_proc.rs` reads there whether another thread sleeps in its call. `several_signals`, `handler_helps` and others wait for this file.
+`/proc/<pid>/stat`, `/proc/<pid>/syscall`, `/proc/<pid>/task/<tid>/stat`, `/proc/<pid>/task/<tid>/syscall` (which `shared_proc.rs`, `several_signals`, `handler_helps`, and others read), and `/proc/<pid>/task` *(from the traces)*. `stat` has 52 fields (proc_pid_stat(5)). What we don't know is 0, and `docs/linux.md` lists it. The letter for the state comes from the thread's word: R, S and Z. **This lands before 5.5,** whose matrix reads it, and 5.5 adds T. **A look must not wake or stop anybody:** it reads under the family's and the signals' lock, and copies out before it writes. `syscall` reads a lock-free atomic snapshot written only when a thread sleeps (zero writes on non-blocking calls).
 
 *Planted:* `AStoppedOneSleeps`, `TheNameEndsTheField` (a program's name may have a bracket and a space).
 

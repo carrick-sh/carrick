@@ -153,6 +153,8 @@ pub enum FileEnd {
     OtherKind,
     /// The transient entity behind a made-up node no longer exists.
     Gone,
+    /// Not permitted at all, whatever the file's rights say.
+    Perm,
 }
 /// Why a read to a program's memory came to nothing.
 #[derive(Debug)]

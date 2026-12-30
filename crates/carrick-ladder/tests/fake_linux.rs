@@ -3,8 +3,8 @@ use carrick_arch::{Arch, CpuId, KernelStack, Pages, Ticks, UserVa};
 use carrick_elf::SegmentFlags;
 use carrick_guest_linux::Linux;
 use carrick_kernel::{
-    AllIdle, Cx, Exiting, Finding, Launch, Personality, Real, Roles, ThreadRole, Trouble,
-    drain_here, run,
+    AllIdle, Cx, Exiting, Finding, Kinds, Launch, Named, Personality, Real, Roles, ThreadRole,
+    Trouble, drain_here, run,
 };
 use carrick_ladder::{
     alone::alone,
@@ -114,13 +114,13 @@ fn size_of_piece(len: usize) -> usize {
 impl<S: Sys> Pooled for Thread<S> {
     fn last(&mut self, _: &mut At<'_, Drain>) {}
 }
+impl<S: Sys> Named for Thief<S> {
+    const NAME: PersonalityName = TOY;
+}
 impl<S: Sys> Personality<S> for Thief<S>
 where
     <S::A as Arch>::Regs: ToyRegs,
 {
-    fn name(&self) -> PersonalityName {
-        TOY
-    }
     fn admit(
         &'static self,
         at: &mut At<'_, Top>,
@@ -335,7 +335,7 @@ fn with_a_thief(cpus: u32) -> Host {
             let (toy, threads) = (Toy::new(|| ()), Pool::new::<S>());
             let has = Has::default();
             kinds.add(at, Thief { toy, threads, has })?;
-            Linux::add(kinds, at)
+            kinds.link::<Linux<_>>(at)
         })
     })
 }
@@ -612,7 +612,7 @@ fn linux() -> Host {
 }
 fn linux_with(cpus: u32) -> Host {
     boot_with(cpus, RAM, |record, cpu| {
-        run::<FakeCpu>(record, cpu, Linux::add)
+        run::<FakeCpu>(record, cpu, Kinds::link::<Linux<_>>)
     })
 }
 /// A wait takes the children in the order in which they came, or the first process doesn't end well.
@@ -1122,7 +1122,7 @@ fn a_program_hears_what_its_machine_has() {
         let host = boot_with(2, RAM, |record, cpu| {
             run::<FakeCpu>(record, cpu, |kinds, at| {
                 HAS.store(Real::<FakeCpu>::memory().frames.all().bytes(), Relaxed);
-                Linux::add(kinds, at)
+                kinds.link::<Linux<_>>(at)
             })
         });
         let (mut host, mut slow) = (at_that_time(host), Slow::new(PAGE));
@@ -2602,7 +2602,7 @@ fn a_sleeper_comes_before_the_parent(name: &str, all: &Family, begins: Begin) {
     alone(name, || {
         let mut host = boot_with(1, RAM, |record, cpu| {
             run::<FakeCpu>(record, cpu, |kinds, at| {
-                Linux::add(kinds, at)?;
+                kinds.link::<Linux<_>>(at)?;
                 kinds.add(at, Sleeper::default())
             })
         });
@@ -5847,7 +5847,7 @@ fn a_kill_beside_a_fork() {
         let mut host = boot_with(2, RAM, |record, cpu| {
             run::<FakeCpu>(record, cpu, |kinds, at| {
                 kinds.add(at, Toy::new(|| ()))?;
-                Linux::add(kinds, at)
+                kinds.link::<Linux<_>>(at)
             })
         });
         let mut slow = Slow::new(PAGE);
@@ -5947,10 +5947,10 @@ const HAS_ITS_OWN_IN_A_VFORK: u64 = 1 << 17 | 1 << 19;
 impl Pooled for ShortThread {
     fn last(&mut self, _: &mut At<'_, Drain>) {}
 }
+impl<const LAUNCHES: bool> Named for Short<LAUNCHES> {
+    const NAME: PersonalityName = LINUX;
+}
 impl<const LAUNCHES: bool> Personality<Real<FakeCpu>> for Short<LAUNCHES> {
-    fn name(&self) -> PersonalityName {
-        LINUX
-    }
     fn admit(
         &'static self,
         at: &mut At<'_, Top>,
@@ -6235,6 +6235,9 @@ fn a_parent_without_memory_for_the_number_is_killed() {
     };
     alone("a_parent_without_memory_for_the_number_is_killed", || {
         let (mut host, mut slow) = (short::<false>(), Slow::new(PAGE));
+        // A fork here takes five frames, and one more for each page that the heap has to buy for it. Which pages the heap has kept depends on
+        // whether the program before went on beside its child. So no slice may end, or the counts below aren't one run.
+        host.stop_the_clock();
         let mut job = 0;
         let mut ends_the_parent = |frames: &u32| {
             job += 1;

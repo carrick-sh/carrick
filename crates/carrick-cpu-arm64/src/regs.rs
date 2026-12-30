@@ -24,6 +24,13 @@ impl UserRegs for Regs {
     fn pc(&self) -> u64 {
         self.pc
     }
+    fn sp(&self) -> u64 {
+        self.sp
+    }
+    fn call_words(&self) -> (u64, [u64; 6]) {
+        let [x0, x1, x2, x3, x4, x5, _, _, x8, ..] = self.general;
+        (x8, [x0, x1, x2, x3, x4, x5])
+    }
 }
 
 impl Regs {
