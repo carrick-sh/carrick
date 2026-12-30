@@ -61,6 +61,9 @@ fn main() {
             sival_ptr: PAYLOAD as usize as *mut libc::c_void,
         };
         let sent = libc::sigqueue(pid, rt, val) == 0;
+        if !sent {
+            let _ = libc::kill(pid, libc::SIGKILL);
+        }
         let ended_well = Child::of(pid).ended() == 0;
         println!("rt_sent={sent}");
         println!("rt_child_ended_well={ended_well}");
