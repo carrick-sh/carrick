@@ -129,6 +129,29 @@ pub(super) fn load_extra(from: &FakeExtra) {
     machine().cpu(here()).extra.store(from.0, Relaxed)
 }
 
+/// What an x86-64 would say of it: its programs make that CPU's calls too, and its handlers get that CPU's frames.
+pub(super) fn cause_of(trap: Trap) -> Cause {
+    let page_fault = |access| match access {
+        Access::Read => (14, 4),
+        Access::Write => (14, 6),
+        Access::Execute => (14, 0x14),
+    };
+    let (number, error) = match trap {
+        Trap::Syscall { .. } | Trap::Pending => return Cause::NONE,
+        Trap::PageFault { access, .. } | Trap::Fault(UserFault::OutOfReach { access, .. }) => {
+            page_fault(access)
+        }
+        Trap::Fault(UserFault::Undefined | UserFault::ReadsId(_)) => (6, 0),
+        Trap::Fault(UserFault::Breakpoint) => (3, 0),
+        Trap::Fault(UserFault::Step) => (1, 0),
+        Trap::Fault(UserFault::Divide) => (0, 0),
+        Trap::Fault(UserFault::Float) => (19, 0),
+        Trap::Fault(UserFault::GeneralProtection) => (13, 0),
+        Trap::Fault(UserFault::Stack) => (12, 0),
+        Trap::Fault(UserFault::Unaligned { .. }) => (17, 0),
+    };
+    Cause(number << 32 | error)
+}
 /// Every third time it comes back for nothing, as a real CPU does after an interrupt that was only for the CPU
 /// itself. If it were every second time, and two programs took turns, it would always be the same one's.
 pub(super) fn enter_user(regs: &mut FakeRegs) -> Trap {
@@ -288,7 +311,7 @@ fn reach_word<R>(at: u64, access: Access, f: impl FnOnce(&AtomicU64) -> R) -> Re
     let outside = Trap::Fault(UserFault::OutOfReach { va: at, access });
     let va = UserVa::new(at).ok_or(outside)?;
     if !at.is_multiple_of(8) {
-        return Err(Trap::Fault(UserFault::Unaligned { va: at }));
+        return Err(Trap::Fault(UserFault::Unaligned { va: Some(at) }));
     }
     let word = reach(at, 8, access, |there| {
         f(there.view(0).expect("eight aligned bytes"))

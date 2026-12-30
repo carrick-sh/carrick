@@ -74,7 +74,7 @@ Not in it: N6 (memory after N and 2N rounds), because the runner checks that aro
 - **Time slices are there,** so a program that computes loses its CPU, and `alone_means_no_alarm` holds. A timer must not make an alarm for every CPU.
 - **Every wait on a sleeping lock is by turns** (`Mutex` and its `Wants`), and long holds are cut by a budget of steps. A look through a list whose length a program chooses is cut the same way: `poll` over 10,000 descriptors, and an epoll set's end.
 - **A long process end is cut into portions** (#5306). The end of an epoll set and of a stopped process must fit into that.
-- **5.1 and most of 5.3 are built. 5.2 isn't:** a program with a handler for SIGSEGV is ended at its fault, and `HandlerMissed` counts it (`signal.rs`, `by_mistake`).
+- **5.1, 5.2 and most of 5.3 are built.**
 
 **Kept as it was:** the stress and its scenarios; one alert that says "look"; the table of how each wait is cut (3.4); an epoll item is an object and never a thread; a timer fires once and is set again when somebody has taken it; stop and continue under the signals' lock, with the news under the family's.
 
@@ -218,7 +218,7 @@ The other programs of the list were left out on purpose, and #4692 says why. The
 ```rust
 // carrick-mem: a fault says why
 pub enum AccessError { Killed(Killed), NoMemory, Fault { done: usize, why: NoAccess }, /* and what is there */ }
-pub enum NoAccess { NothingThere, NotAllowed }
+pub enum NoAccess { NothingThere, NotAllowed, PageNotAllowed, OnlyData }  // the last two: somebody has touched the page; a program runs what it may only read
 // carrick-kernel
 pub enum Trouble { Memory { va: UserVa, access: Access, why: NoAccess, cause: Cause }, PastTheEnd { va: UserVa, access: Access, cause: Cause }, Cpu(UserFault, Cause) }
 /// What the CPU itself says, for a personality that shows it to its programs. Bare: x86-64's trap number and error code, arm64's ESR.
@@ -244,7 +244,8 @@ pub struct Cause { .. }
 - **If an access goes over a page's end,** the address is the first one of the page that isn't there. On arm64 it comes without its top byte.
 - **The handler runs even if the signal is ignored or held back? No:** then the process ends, also if only the thread with the fault holds it back *(record: `faults-order`)*. A signal that somebody *sends* with the same number is an ordinary one.
 - **The program goes on at the same instruction** after the handler. So a handler can repair a page (`roprotect`, S7) or move the counter in the frame *(record: `faults-order`)*. If it changes nothing, the fault comes again.
-- **On x86-64 the frame shows the trap number, the error code and CR2** *(record: `faults`, `faults-instructions`)*. The error code of a `PROT_NONE` page never says that a page is there, and that of the kernel's half always does. CR2 is that of the thread's last page fault that became a signal, also if this fault is another one. Before the first one it is 0: a page that the kernel brings in without a word doesn't show.
+- **On x86-64 the frame shows the trap number, the error code and CR2** *(record: `faults`, `faults-instructions`)*. The error code of a `PROT_NONE` page never says that a page is there, and that of the kernel's half always does. Nor does it depend on what our tables have: a child gets its entries late, and Linux's has them at once. So the list of pages says whether one is there. CR2 is that of the thread's last page fault that became a signal, also if this fault is another one. Before the first one it is 0: a page that the kernel brings in without a word doesn't show.
+- **A signal that somebody has sent shows the thread's last mistake too,** however long ago that was. A new thread, a child and the next program begin with it *(record: `after_a_fault`)*.
 - **On arm64 it shows the address, and an `ESR` record for memory and alignment only.** `udf`, `brk`, `hlt` and `mrs` have none, and the address is 0. For the stack pointer and the program counter there is a record, but the address in the context is 0 too, while `si_addr` has it. In the record, a page that is there but was never touched looks like none, as on x86-64 *(record: the same two)*.
 - **While a program writes to a page that another thread has just made read-only,** the answer must come from the list of mappings, not from what the CPU still remembers: `SEGV_ACCERR`, never `SEGV_MAPERR` (S7).
 - **`by_mistake` goes.** A fault becomes a signal that this thread takes at once, in the hold that asks for the action, as `queue_sigsegv` does for a frame without room. Nobody else can take it, and it isn't one of the waiting signals.
