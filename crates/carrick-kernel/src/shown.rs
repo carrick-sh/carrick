@@ -16,8 +16,8 @@ use crate::{
 };
 use carrick_mem::{Pool, Pooled, Ref, Sys, TakeError};
 use carrick_sync::{
-    At, Current, Drain, DrainList, Ended, Gate, Keep, Left, Level, MayAllocate, MayWaitForever,
-    Node, ObjectL, Observer, OnlyLooks, Round, Rounds, State, Until, Watch,
+    At, Current, Drain, DrainList, Ended, Gate, InRounds, Keep, Left, Level, MayAllocate,
+    MayWaitForever, Node, ObjectL, Observer, OnlyLooks, Round, Rounds, State, Until, Watch,
 };
 use carrick_wire::{check, wrong};
 use core::{cell::Cell, fmt::Debug, marker::PhantomData, ptr::NonNull};
@@ -121,7 +121,8 @@ impl<W: Says> State for Shown<W> {
     }
     fn take(&mut self, _: &Rounds, _: &Wants<W>) {}
 }
-impl<W: Says> OnlyLooks for Shown<W> {
+impl<W: Says> OnlyLooks for Shown<W> {}
+impl<W: Says> InRounds for Shown<W> {
     const A_PORTION: usize = if cfg!(test) {
         1
     } else {

@@ -970,9 +970,10 @@ impl State for Up {
     }
     fn take(&mut self, _: &Rounds, _: &u32) {}
 }
-impl OnlyLooks for Up {
+impl InRounds for Up {
     const A_PORTION: usize = 1;
 }
+impl OnlyLooks for Up {}
 
 /// A thousand wait at one gate for what doesn't come. One hold looks at a portion of them, and a change at each of them once. Whoever only reads,
 /// or writes what is there already, looks at nobody, and nor does an older change once there is a newer one.

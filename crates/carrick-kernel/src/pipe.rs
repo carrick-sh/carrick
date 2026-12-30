@@ -32,8 +32,9 @@ use carrick_mem::{
     UserRange,
 };
 use carrick_sync::{
-    At, Current, Drain, Ended, Errand, Gate, Keep, Level, Locked, MayWaitForever, Mutex, NextPart,
-    ObjectL, OnlyLooks, PositionL, Round, Rounds, SizeL, State, Top, Until, Watch, WatchL,
+    At, Current, Drain, Ended, Errand, Gate, InRounds, Keep, Level, Locked, MayWaitForever, Mutex,
+    NextPart, ObjectL, OnlyLooks, PositionL, Round, Rounds, SizeL, State, Top, Until, Watch,
+    WatchL,
 };
 use carrick_wire::{Racy, check, must, wrong};
 use core::{
@@ -199,13 +200,14 @@ impl Awaits {
         }
     }
 }
-impl OnlyLooks for Seen {
+impl InRounds for Seen {
     const A_PORTION: usize = if cfg!(test) {
         1
     } else {
         carrick_sync::A_PORTION
     };
 }
+impl OnlyLooks for Seen {}
 impl State for Seen {
     type Shared = Rounds;
     type Want = Awaits;

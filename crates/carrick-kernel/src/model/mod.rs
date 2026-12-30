@@ -101,6 +101,7 @@ mod lends;
 #[path = "../../../carrick-guest-linux/src/family.rs"]
 #[expect(dead_code, reason = "no scenario asks about a process")]
 mod linux_family;
+pub mod lone;
 #[cfg(test)]
 mod lookouts;
 pub mod machine;

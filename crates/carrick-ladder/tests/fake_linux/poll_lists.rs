@@ -617,6 +617,50 @@ fn a_wake_leaves_the_time_as_it_was() {
         stop(machine.one.host)
     })
 }
+/// A process stops in the middle of its `poll`, and goes on two seconds later. The time of the call ends when it would have ended without that: a
+/// probe in Docker had 1,000 ms for a stop of 600 ms in a `poll` of 1,000. If the process still stands then, the call ends as soon as it goes on.
+#[test]
+fn a_stop_leaves_the_time_of_a_poll_as_it_was() {
+    alone(
+        "poll_lists::a_stop_leaves_the_time_of_a_poll_as_it_was",
+        || {
+            let mut machine = InTime::new(1);
+            for (seconds, stands) in [(5, 2), (5, 7)] {
+                let name = format!("it stands for {stands} of {seconds} seconds");
+                machine.next_second();
+                let mut all = Family::new();
+                let sleeper = all.here();
+                is_about_to_sleep(&mut all);
+                let time = Waits::Poll(seconds as u32 * 1_000);
+                all.asks_about(time, &[one(OUT_OF, IN, NOTHING)], bytes(0));
+                all.ends();
+                let begins = all.here();
+                has_two_pipes(&mut all);
+                forks_a_sleeper(&mut all, sleeper);
+                all.does([KILL, 2, Signal::SIGSTOP.get().into()]);
+                all.waits_for_a_stop(2, stopped_by(Signal::SIGSTOP));
+                all.comes_to(FIRST);
+                all.does([KILL, 2, Signal::SIGCONT.get().into()]);
+                all.waits_for_a_good_one(2);
+                all.ends();
+                let places = [(FIRST, Ticks(stands * HZ))];
+                let (_, gaps) = (machine.one).goes_through_in_time(&all, begins, &places);
+                let job = machine.one.ran;
+                machine.now += stands * HZ;
+                assert_eq!(gaps, Gaps::NONE, "{name}");
+                if stands < seconds {
+                    machine.passes((seconds - stands) * HZ - 1);
+                    somebody_comes(&mut machine.one);
+                    assert!(!machine.has_ended_well(job), "{name}: a tick too early");
+                    machine.passes(1);
+                    somebody_comes(&mut machine.one)
+                }
+                assert!(machine.has_ended_well(job), "{name}: a tick too late")
+            }
+            stop(machine.one.host)
+        },
+    )
+}
 /// Somebody is killed while it sleeps at several descriptors, one of them listed twice. Nothing of it is left: [`stop`] looks.
 #[test]
 fn whoever_polls_several_is_killed() {

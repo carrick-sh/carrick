@@ -382,7 +382,20 @@ fn rests<S: Sys>(
     } else {
         Cut::Interrupted
     };
+    #[cfg(carrick_planted)]
+    let began = cx.kernel().deadline(cx.moment_after(Duration::ZERO));
     signal::waits(cx, me, cut, |cx| {
+        #[cfg(carrick_planted)]
+        let until = match (cx.kernel().deadline(cx.moment_after(Duration::ZERO)), began) {
+            (Some(now), Some(began)) if wrong!(AStopGivesAPollItsTimeAgain) => {
+                let again = |then: carrick_wire::Ticks| {
+                    carrick_wire::Ticks(then.0.saturating_add(now.0.saturating_sub(began.0)))
+                };
+                let deadline = until.deadline.map(again);
+                Until { deadline, ..until }
+            }
+            _ => until,
+        };
         match wait_any_of(&mut cx.at, &cx.me, watches, until) {
             Ok(_) => Ok(Slept::UntilSomethingCame),
             Err(Ended::TimedOut) => Ok(Slept::UntilTheTimeWasOver),

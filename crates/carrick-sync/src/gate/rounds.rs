@@ -36,23 +36,45 @@ impl Beside for Rounds {
         RoundNr(self.0.load(Relaxed))
     }
 }
-impl Rounds {
+impl Counts for Rounds {
     fn next(&self) -> RoundNr {
         let next = RoundNr(self.now().0.wrapping_add(1));
         self.0.store(next.0, Relaxed);
         next
     }
 }
-/// Nobody who waits for this takes anything: [`take`](State::take) leaves it as it was. So whoever goes changes nothing for the others, and
-/// nobody has to be the first.
-///
-/// It changes only in [`Gate::changes`], and whoever only wants to see it calls [`Gate::reads`].
-pub trait OnlyLooks: State<Shared = Rounds> + Copy + PartialEq {
+/// The same for a gate that changes in other ways too. Whoever waits there may take something, and a hold that brings that asks everybody, as at
+/// any gate. Only a change that nobody takes goes in rounds: [`Gate::begins_a_round`].
+#[derive(Debug, Default)]
+pub struct AlsoInRounds(Rounds);
+impl Beside for AlsoInRounds {
+    type Seen = RoundNr;
+    fn now(&self) -> RoundNr {
+        self.0.now()
+    }
+}
+impl Counts for AlsoInRounds {
+    fn next(&self) -> RoundNr {
+        self.0.next()
+    }
+}
+/// It has a number for each round.
+pub trait Counts: Beside<Seen = RoundNr> {
+    fn next(&self) -> RoundNr;
+}
+/// Some changes of this go over those who wait in several holds. In each of them [`ready`](State::ready) says whether somebody can go, from what is
+/// there by then. So a newer round has all that an older one had to say.
+pub trait InRounds: State<Shared: Counts> {
     /// So many places one hold looks at. A model has 1, so that something can come between any two.
     ///
     /// Bare: a count.
     const A_PORTION: usize = A_PORTION;
 }
+/// Nobody who waits for this takes anything: [`take`](State::take) leaves it as it was. So whoever goes changes nothing for the others, and
+/// nobody has to be the first.
+///
+/// It changes only in [`Gate::changes`], and whoever only wants to see it calls [`Gate::reads`].
+pub trait OnlyLooks: InRounds + State<Shared = Rounds> + Copy + PartialEq {}
 
 /// Whoever has changed a gate goes on with this until nobody there is old: [`Gate::goes_on`]. If somebody else changes the gate meanwhile, that
 /// one goes over all of them, and this one is over.
@@ -120,7 +142,7 @@ impl<T: State, L: Spin, P: Platform> Waiting<T, L, P> {
         unsafe { place.inner(|i| i.seen) != shared.now() }
     }
 }
-impl<T: OnlyLooks, L: Spin, P: Platform> Waiting<T, L, P> {
+impl<T: InRounds, L: Spin, P: Platform> Waiting<T, L, P> {
     /// Looks at the next few that are old.
     fn looks_at_a_few(&mut self, shared: &T::Shared, at: &mut At<'_, L>, nr: RoundNr) -> Round {
         let few = if wrong!(APortionIsAll) {
@@ -219,6 +241,18 @@ impl<T: OnlyLooks, L: Spin, P: Platform> Gate<T, L, P> {
             w.looks_at_a_few(&self.shared, at, now).into()
         })
     }
+    /// Goes on until nobody is left whom this change has made old, with a pause before each hold. A kill changes nothing: whoever is killed
+    /// goes on too, because nobody else does.
+    pub fn goes_on<H: MayAllocate>(&self, at: &mut At<'_, H>, mut round: Round) {
+        while !round.is_over() && !wrong!(TheRestIsForgotten) {
+            if !wrong!(NobodyComesBetweenPortions) {
+                P::pauses_in_a_wait(&mut at.lend::<ChangeL>())
+            }
+            round = self.a_portion(at, round)
+        }
+    }
+}
+impl<T: InRounds, L: Spin, P: Platform> Gate<T, L, P> {
     /// One more hold of `round`. For whoever can't [go on](Self::goes_on) here, because nobody may pause where they are.
     pub fn a_portion<H: Level>(&self, at: &mut At<'_, H>, round: Round) -> Round {
         let Some(nr) = round.0 else {
@@ -235,14 +269,19 @@ impl<T: OnlyLooks, L: Spin, P: Platform> Gate<T, L, P> {
             }
         })
     }
-    /// Goes on until nobody is left whom this change has made old, with a pause before each hold. A kill changes nothing: whoever is killed
-    /// goes on too, because nobody else does.
-    pub fn goes_on<H: MayAllocate>(&self, at: &mut At<'_, H>, mut round: Round) {
-        while !round.is_over() && !wrong!(TheRestIsForgotten) {
-            if !wrong!(NobodyComesBetweenPortions) {
-                P::pauses_in_a_wait(&mut at.lend::<ChangeL>())
-            }
-            round = self.a_portion(at, round)
-        }
+}
+impl<T: InRounds<Shared = AlsoInRounds>, L: Spin, P: Platform> Gate<T, L, P> {
+    /// Changes the state so that somebody may go who takes nothing, however many wait. Everybody who waits now is old. It looks at nobody yet,
+    /// because a hold like this may have much else to do. Whoever calls this goes on with [`a_portion`](Self::a_portion).
+    pub fn begins_a_round<H: Level, R>(
+        &self,
+        at: &mut At<'_, H>,
+        f: impl FnOnce(&mut T) -> R,
+    ) -> (R, Round) {
+        self.hold_raw(at, |w, _| {
+            let r = f(&mut w.state);
+            let anybody = !w.queue.is_empty();
+            (r, Round(anybody.then(|| self.shared.next())))
+        })
     }
 }
