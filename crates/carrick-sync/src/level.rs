@@ -95,6 +95,9 @@ pub type MembersL = Rank<50>;
 /// Who watches something, and what a timer is set to: the list of a set that is waited for, and the watchers of an open file. It comes
 /// before `ObjectL`, because whoever has such a list looks at what is watched.
 pub type WatchL = Rank<55>;
+/// Who waits for a time on the wall clock. Its alarm stands at a CPU's clock, which is the kernel's lock too, so it can't be `ObjectL`. And
+/// not `WatchL`: whoever sets a timer on the wall clock holds that, and then comes here.
+pub type WallL = Rank<57>;
 /// Pipes, streams, futex buckets, child lists, and the words of sleeping locks.
 pub type ObjectL = Rank<60>;
 /// A memory object's pages.
@@ -140,7 +143,7 @@ macro_rules! spin {
         );
     )*};
 }
-spin!(TheKernels, false: FamilyL SignalsL ContainerL MembersL WatchL PagesL TimerL CpuL HeapL);
+spin!(TheKernels, false: FamilyL SignalsL ContainerL MembersL WatchL WallL PagesL TimerL CpuL HeapL);
 spin!(ItsOwn<T>, true: ObjectL NodeL);
 
 /// "The latest lock I hold is `L`." It stays on its thread, and whoever borrows it to take a lock

@@ -39,6 +39,8 @@ mod thread;
 mod time;
 mod trace;
 mod waiting;
+#[cfg(test)]
+mod wall;
 mod worked;
 
 pub use audit::*;
