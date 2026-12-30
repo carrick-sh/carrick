@@ -70,6 +70,8 @@ mod threads;
 mod uses;
 #[path = "fake_linux/vfork.rs"]
 mod vfork;
+#[path = "fake_linux/work.rs"]
+mod work;
 
 #[cfg(carrick_planted)]
 use std::collections::BTreeSet;

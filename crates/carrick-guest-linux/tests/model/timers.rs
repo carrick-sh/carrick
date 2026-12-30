@@ -5,15 +5,16 @@
 use super::{
     family::{Its, leaves, runs},
     linux_family::Member,
-    machine::{beside, it_is, join_all, kernel},
+    machine::{beside, has_worked, it_is, join_all, kernel},
     platform::{Loom, World, drain, has_the_second_clock, top, whole},
-    signal::{ForThread, Next, Nth},
+    signal::{AtWork, ForThread, ItsWork, Next, Nth},
 };
 use carrick_kernel::Cx;
 use carrick_linux_abi::{Interval, SigAction, Signal};
 use carrick_mem::Ref;
-use carrick_sync::{Platform, Ticks};
+use carrick_sync::{Counts, Platform, Ticks};
 use core::time::Duration;
+use std::sync::{Arc, Mutex};
 
 carrick_kernel::scenarios! {
     a_late_ring_beside_a_taken_alarm = || with_clocks(beside_a_taken_one::<SHIPS>), None;
@@ -25,10 +26,13 @@ carrick_kernel::scenarios! {
     a_late_handler_keeps_the_beat = || with_clocks(a_late_handler::<SHIPS>), None;
     an_end_long_before_its_alarm = || with_clocks(long_before::<SHIPS>), None;
     a_ring_beside_the_end_of_its_process = || with_clocks(beside_an_end::<SHIPS>), None;
+    enough_work_beside_a_later_time = || with_clocks(work_beside_a_later_time::<SHIPS>), None;
+    enough_work_beside_the_end = || with_clocks(work_beside_the_end::<SHIPS>), None;
 }
 
 type Cpu<'a, 'b, const SHIPS: bool> = &'a mut Cx<'b, Loom<SHIPS>>;
 type Process<const SHIPS: bool> = Ref<Member<Loom<SHIPS>>>;
+type OfTheCore<const SHIPS: bool> = Ref<carrick_kernel::Process<Loom<SHIPS>>>;
 const SECOND: Duration = Duration::from_secs(1);
 
 /// The clocks are there until every thread has ended.
@@ -36,7 +40,7 @@ fn with_clocks<const SHIPS: bool>(scenario: impl Fn(Clocks<SHIPS>)) {
     scenario(Clocks(World::new()))
 }
 struct Clocks<const SHIPS: bool>(
-    #[expect(dead_code, reason = "it only has to be there")] std::sync::Arc<World<SHIPS>>,
+    #[expect(dead_code, reason = "it only has to be there")] Arc<World<SHIPS>>,
 );
 
 /// The alarm comes in so many seconds, and then every second. `None` stops it.
@@ -58,18 +62,24 @@ fn rings_at<const SHIPS: bool>(now: u64) {
     drain()
 }
 fn has_a_handler<const SHIPS: bool>(who: &Process<SHIPS>) {
+    hears_one(who, Signal::SIGALRM)
+}
+fn hears_one<const SHIPS: bool>(who: &Process<SHIPS>, signal: Signal) {
     let catches = SigAction {
         handler: 0x1000.into(),
         ..SigAction::NONE
     };
-    who.signals.wants(&mut top(), Signal::SIGALRM, catches);
+    who.signals.wants(&mut top(), signal, catches);
 }
 /// Whether its handler hears one now.
 fn hears<const SHIPS: bool>(cx: Cpu<'_, '_, SHIPS>, who: &Process<SHIPS>) -> bool {
+    takes(cx, who) == Some(Signal::SIGALRM)
+}
+fn takes<const SHIPS: bool>(cx: Cpu<'_, '_, SHIPS>, who: &Process<SHIPS>) -> Option<Signal> {
     let (process, kernel) = (cx.process(), cx.kernel());
     match ForThread::new(who, Nth::FIRST).takes(&mut cx.at, process, kernel) {
-        Next::Nothing => false,
-        Next::Runs(taken) => taken.signal == Signal::SIGALRM,
+        Next::Nothing => None,
+        Next::Runs(taken) => Some(taken.signal),
         Next::Stops | Next::HasToStand | Next::Stands | Next::Ends(_) => {
             panic!("a handler is all that it has")
         }
@@ -204,6 +214,73 @@ fn beside_an_end<const SHIPS: bool>(_: Clocks<SHIPS>) {
             drop(other)
         });
         leaves(cx, its)
+    })
+}
+
+/// The process's timer that goes by its work rings when so many seconds more are used, and then every second. Says what was left of the old one.
+fn sets_by_work<const SHIPS: bool>(
+    who: &Process<SHIPS>,
+    process: &OfTheCore<SHIPS>,
+    left: u64,
+) -> (Ref<AtWork<Loom<SHIPS>>>, Interval) {
+    let me = || ForThread::new(who, Nth::FIRST);
+    let at_work = me().at_work(&mut top()).unwrap_or_else(|| {
+        let made = Member::wants_its_work(who, &mut top()).expect("there is memory");
+        me().goes_by_its_work(&mut top(), made)
+    });
+    let kernel = kernel::<SHIPS>();
+    let new = Interval {
+        every: SECOND,
+        left: Duration::from_secs(left),
+    };
+    let its = ItsWork { kernel, process };
+    let before = AtWork::sets(&at_work, &mut top(), &its, Counts::All, new);
+    (at_work, before)
+}
+/// It waits until 5 seconds are used, and then every second, and they are used. The second CPU sets it to 50 more meanwhile. A ring that comes late
+/// brings no signal for that. If the old time rang before, what was left then was the next second.
+fn work_beside_a_later_time<const SHIPS: bool>(_: Clocks<SHIPS>) {
+    runs::<SHIPS>(|cx, its| {
+        let who = its.member();
+        hears_one(who, Signal::SIGPROF);
+        let (at_work, _) = sets_by_work(who, cx.process(), 5);
+        let (other, process) = (who.clone(), cx.process().clone());
+        let was_left = Arc::new(Mutex::new(Duration::ZERO));
+        let says = was_left.clone();
+        beside::<SHIPS>(move || {
+            has_the_second_clock();
+            let (_, before) = sets_by_work(&other, &process, 50);
+            *says.lock().unwrap() = before.left;
+            drop((other, process))
+        });
+        has_worked(cx.process(), Ticks(5));
+        drain();
+        join_all::<SHIPS>();
+        let has_rung = *was_left.lock().unwrap() == SECOND;
+        assert_eq!(
+            takes(cx, who) == Some(Signal::SIGPROF),
+            has_rung,
+            "it rang for a time that was gone, or not for its own"
+        );
+        drop(at_work);
+        leaves(cx, its)
+    })
+}
+/// The first CPU looks, and enough is used. The process ends on the second one. Nothing is left at its gates, and nothing of it is left once both have
+/// come to rest.
+fn work_beside_the_end<const SHIPS: bool>(_: Clocks<SHIPS>) {
+    runs::<SHIPS>(|cx, its| {
+        // Until the end, because loom doesn't see the count of a `Ref`. So it would think that two CPUs drop this at once.
+        let (at_work, _) = sets_by_work(its.member(), cx.process(), 5);
+        let process = cx.process().clone();
+        beside::<SHIPS>(move || {
+            has_worked(&process, Ticks(5));
+            drain();
+            drop(process)
+        });
+        leaves(cx, its);
+        join_all::<SHIPS>();
+        drop(at_work)
     })
 }
 

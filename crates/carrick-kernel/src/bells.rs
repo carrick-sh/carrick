@@ -9,10 +9,11 @@
     reason = "a goal is written with the run queue's lock. Who reads one without it either sees it, or is called: `any`"
 )]
 use crate::{
-    CpuSet,
+    AllIdle, CpuSet, Finding,
     sched::RunQueue,
     worked::{Account, Used},
 };
+use carrick_mem::Sys;
 use carrick_sync::{AskFor, At, Counts, Level, Meters, Platform};
 use carrick_wire::{CpuId, Ticks, wrong};
 use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -153,6 +154,16 @@ impl<P: Platform> Bells<P> {
             all: Meters::of(Counts::All),
             program: Meters::of(Counts::Program),
         }
+    }
+    /// Everybody who waits here waits rightly, while no thread works. And nobody will ever ring for them by himself, so a machine where nobody
+    /// else waits is stuck.
+    pub(crate) fn audit(&self, idle: &mut AllIdle<'_, P>) -> Result<(), Finding>
+    where
+        P: Sys,
+    {
+        [&self.all, &self.program]
+            .iter()
+            .try_for_each(|gate| idle.look_at_all(gate))
     }
     pub(crate) fn gate(&self, of: Counts) -> &Meters<P> {
         match of {

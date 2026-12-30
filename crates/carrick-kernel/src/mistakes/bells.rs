@@ -8,6 +8,10 @@ carrick_wire::mistakes! {
     EachCpuRings => ["carrick-kernel model::bells::two_work_and_two_times_come" says "the goal stays at a time that is over"];
     /// The goal goes away after the gate was looked at, and with it the one of somebody who has just enrolled.
     TheGoalIsTakenAfterTheLook => ["carrick-kernel model::bells::somebody_asks_beside_a_ring" says "somebody waits, and there is no goal"];
+    /// A CPU gets a thread, and doesn't look whether somebody waits for its process. It computes for ever, and nobody rings.
+    ACpuTakesAThreadWithoutItsGoal => ["carrick-ladder work::one_that_begins_a_turn_finds_the_goal" says "it never rings"];
+    /// Somebody waits until a process has used so much, and the check of an idle machine doesn't hear of it.
+    NobodyShowsWhoWaitsForWork => ["carrick-ladder work::a_timer_by_work_is_no_hope" says "objects wait that nobody shows"];
     /// Two ask at one moment, and the later time is the last word.
     TheLastGoalCounts => ["carrick-kernel model::bells::two_ask_at_once" says "the goal is later than the first time"];
     /// A CPU reckons with the threads that work now. One that works alone looks late if another one has joined and left meanwhile.

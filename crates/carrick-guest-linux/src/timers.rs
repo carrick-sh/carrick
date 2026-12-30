@@ -5,11 +5,14 @@ use crate::{
     Place, PlaceOrNull,
     args::NotYet,
     arguments,
+    family::Member,
     linux::{Early, LinuxThread},
+    signal::{AtWork, ItsWork},
 };
 use carrick_kernel::Cx;
 use carrick_linux_abi::{AlarmIn, AlarmLeft, Answer, Errno, Interval, IntervalTimer, ItimerVal};
 use carrick_mem::Sys;
+use carrick_sync::Counts;
 use core::time::Duration;
 
 arguments! {
@@ -59,14 +62,45 @@ pub(crate) fn setitimer<S: Sys>(
             let kernel = cx.kernel();
             me.signals().sets_real_timer(&mut cx.at, kernel, new)
         }
-        // Nobody can set one yet, so there is none to stop either.
-        IntervalTimer::Virtual | IntervalTimer::Prof if new.left.is_zero() => Interval::default(),
-        IntervalTimer::Virtual | IntervalTimer::Prof => return Err(Early::Unwritten),
+        IntervalTimer::Virtual => sets_by_work(cx, me, Counts::Program, new)?,
+        IntervalTimer::Prof => sets_by_work(cx, me, Counts::All, new)?,
     };
     if let Some(old) = old.read() {
         old.put(cx, before.into())?
     }
     Ok(())
+}
+/// A timer that goes by the process's work. The first one that a process asks for takes memory, and it never gives that back before its end.
+fn sets_by_work<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    of: Counts,
+    new: Interval,
+) -> Result<Interval, Early> {
+    let at_work = match me.signals().at_work(&mut cx.at) {
+        Some(at_work) => at_work,
+        None if new.left.is_zero() => return Ok(Interval::default()),
+        None => {
+            let member = &me.process.family.member;
+            let made = Member::wants_its_work(member, &mut cx.at)?;
+            me.signals().goes_by_its_work(&mut cx.at, made)
+        }
+    };
+    let its = its_work(cx);
+    Ok(AtWork::sets(&at_work, &mut cx.at, &its, of, new))
+}
+fn asks_by_work<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>, of: Counts) -> Interval {
+    let its = its_work(cx);
+    let at_work = me.signals().at_work(&mut cx.at);
+    at_work.map_or_else(Interval::default, |at_work| {
+        at_work.left(&mut cx.at, &its, of)
+    })
+}
+fn its_work<'a, S: Sys>(cx: &Cx<'a, S>) -> ItsWork<'a, S> {
+    ItsWork {
+        kernel: cx.kernel(),
+        process: cx.process(),
+    }
 }
 /// getitimer(2). Whether there is such a timer (EINVAL) comes before the place (EFAULT).
 pub(crate) fn getitimer<S: Sys>(
@@ -80,8 +114,8 @@ pub(crate) fn getitimer<S: Sys>(
             let kernel = cx.kernel();
             me.signals().real_timer(&mut cx.at, kernel)
         }
-        // As in `setitimer`.
-        IntervalTimer::Virtual | IntervalTimer::Prof => Interval::default(),
+        IntervalTimer::Virtual => asks_by_work(cx, me, Counts::Program),
+        IntervalTimer::Prof => asks_by_work(cx, me, Counts::All),
     };
     Ok(to.read().put(cx, now.into())?)
 }

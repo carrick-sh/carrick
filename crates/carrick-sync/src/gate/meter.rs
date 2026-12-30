@@ -3,8 +3,8 @@
 //! Each process has two, and they go with it. Time only comes there while one of its threads works, so no alarm of the machine rings for it by
 //! itself. Whoever enrols here has to see to it that somebody [looks](Gate::has_used). That's why there is no other way to enrol than
 //! [`Gate::enrol_for`], which says so.
-use super::{At, Gate, Level, Node, Observer, Platform, State, Ticks, TimerL};
-use core::cmp::Ordering;
+use super::{At, Drain, Gate, Level, Node, Observer, Platform, State, Ticks, TimerL, Waits};
+use core::{cmp::Ordering, fmt};
 
 /// Whose time a [`Meter`] counts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -62,6 +62,23 @@ impl<P: Platform> Meters<P> {
     ) -> AskFor {
         node(owner).enrol::<O, H>(at, owner.clone(), self, when);
         AskFor(when)
+    }
+    /// For the idle check: each object that waits here is shown to `f`, and what it waits for is in `out`. So whoever has enrolled one needn't show
+    /// it himself.
+    pub fn shows(
+        &self,
+        at: &mut At<'_, Drain>,
+        out: &mut dyn fmt::Write,
+        mut f: impl FnMut(Waits),
+    ) {
+        self.inner.hold(at, |w, _| {
+            let mut next = w.queue.first();
+            while let Some(place) = next {
+                next = w.queue.after(place);
+                // SAFETY: it's in our queue, whose lock we hold.
+                f(unsafe { w.look(&self.shared, place, out) })
+            }
+        })
     }
     /// Everybody who has waited for this is granted. Says what the next one waits for.
     ///

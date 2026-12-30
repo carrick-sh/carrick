@@ -17,4 +17,10 @@ carrick_wire::mistakes! {
     NobodyShowsAnAlarm => ["carrick-ladder alarms::a_machine_with_only_an_alarm_isnt_stuck" says "objects wait that nobody shows"];
     /// A timer goes on although nobody has taken its signal. With an interval of a microsecond a CPU does nothing else.
     AnIgnoredTimerRingsOn => ["carrick-ladder alarms::an_ignored_alarm_doesnt_ring" says "it rings on"];
+    /// A process has used so much, and that was enough for a time that a program has changed meanwhile.
+    AnOldWorkTimeRings => ["carrick-guest-linux timers::many::enough_work_beside_a_later_time" says "it rang for a time that was gone"];
+    /// `ITIMER_PROF` waits for a handler before it goes on, as `ITIMER_REAL` does, and nobody hears it any more.
+    AWorkTimerRingsOnce => ["carrick-ladder work::it_keeps_its_beat" says "how often it rings"];
+    /// A process ends, and its timers stay at its gates.
+    AWorkTimerOutlivesItsProcess => ["carrick-ladder work::a_timer_by_work_goes_with_its_process" says "O4: a gate went away while something waited for it"];
 }
