@@ -449,3 +449,53 @@ fn a_stop_holds_up_the_time_of_a_select() {
         stop(machine.one.host)
     })
 }
+
+/// As the case above, but the call may only read its time. It would be made again with what is left, and can't write that. So it says EINTR once its
+/// process goes on *(records: `stop_short-ppoll`, `stop_short-select`)*.
+#[test]
+fn a_time_that_nobody_may_write_ends_a_call_behind_a_stop() {
+    const ONE_PAGE: [u32; 2] = [0x3000_0000, PAGE as u32];
+    const TIME_THERE: u64 = ONE_PAGE[0] as u64;
+    const READ_ONLY: u32 = 1;
+    let time = half(TIME_THERE);
+    let calls = [
+        ("ppoll", [PPOLL, with_a_third(0, time), 0]),
+        ("select", [with_a_fifth(SELECT, time), 0, 0]),
+        ("pselect6", [with_a_fifth(PSELECT6, time), 0, 0]),
+    ];
+    let name = "selects::a_time_that_nobody_may_write_ends_a_call_behind_a_stop";
+    alone(name, || {
+        let mut machine = InTime::new(1);
+        for (name, call) in calls {
+            machine.next_second();
+            let mut all = Family::new();
+            let sleeper = all.here();
+            all.maps(ONE_PAGE, 3, 0, true);
+            all.0.push(Step::Store(TIME_THERE, 5));
+            all.allows(ONE_PAGE, READ_ONLY, true);
+            is_about_to_sleep(&mut all);
+            all.asks(call, Errno::EINTR.into());
+            all.finds_at(TIME_THERE, 5);
+            all.ends();
+            let begins = all.here();
+            has_two_pipes(&mut all);
+            forks_a_sleeper(&mut all, sleeper);
+            all.comes_to(FIRST);
+            all.does([KILL, 2, Signal::SIGSTOP.get().into()]);
+            all.waits_for_a_stop(2, stopped_by(Signal::SIGSTOP));
+            all.comes_to(SECOND);
+            all.does([KILL, 2, Signal::SIGCONT.get().into()]);
+            all.waits_for_a_good_one(2);
+            all.ends();
+            let places = [(FIRST, Ticks(HZ)), (SECOND, Ticks(HZ))];
+            let (end, gaps) = (machine.one).goes_through_in_time(&all, begins, &places);
+            machine.now += 2 * HZ;
+            assert_eq!(
+                (end, gaps),
+                (EXITED, Gaps::NONE),
+                "{name}: how the parent ended"
+            )
+        }
+        stop(machine.one.host)
+    })
+}
