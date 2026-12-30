@@ -124,7 +124,7 @@ impl<const SHIPS: bool> Machine<SHIPS> {
         )
     }
     /// Nobody sleeps any more, so nothing may be left of the alarm.
-    fn is_over(self) {
+    fn ends(self) {
         drain();
         assert!(
             !self.host.has_waiters(),
@@ -150,7 +150,7 @@ fn earlier<const SHIPS: bool>() {
     join(time);
     it.it_is(9);
     join(later);
-    it.is_over()
+    it.ends()
 }
 /// One sleeps until 100, and nobody comes or leaves. At 5 the clock is set to show 100.
 fn ahead<const SHIPS: bool>() {
@@ -159,7 +159,7 @@ fn ahead<const SHIPS: bool>() {
     it.is_set(95);
     it.it_is(5);
     join(one);
-    it.is_over()
+    it.ends()
 }
 /// The same, and the clock is set on another CPU as the sleeper comes.
 fn ahead_as_one_comes<const SHIPS: bool>() {
@@ -170,7 +170,7 @@ fn ahead_as_one_comes<const SHIPS: bool>() {
     });
     it.sleeps(0, 100);
     join(host);
-    it.is_over()
+    it.ends()
 }
 /// One sleeps until 10. The clock is set back by 5, and nobody says so. At 10 it shows 5, and the alarm rings, as another CPU looks at the gate.
 fn back<const SHIPS: bool>() {
@@ -191,7 +191,7 @@ fn back<const SHIPS: bool>() {
         "it sleeps on although its time has come"
     );
     drop(bell);
-    it.is_over()
+    it.ends()
 }
 /// The clock has shown 5 as the alarm rang. It's set back by 4, and then one comes for 3.
 fn comes_after_back<const SHIPS: bool>() {
@@ -203,7 +203,7 @@ fn comes_after_back<const SHIPS: bool>() {
     let one = go!([it] it.sleeps(1, 3));
     it.it_is(7);
     join(one);
-    it.is_over()
+    it.ends()
 }
 /// The alarm rings at the first CPU for 5, and one comes at the second CPU for 6.
 fn earlier_beside_a_ring<const SHIPS: bool>() {
@@ -217,7 +217,7 @@ fn earlier_beside_a_ring<const SHIPS: bool>() {
     join(other);
     it.it_is(9);
     join(one);
-    it.is_over()
+    it.ends()
 }
 /// One sleeps until 5 and is killed as the alarm rings. Another one sleeps until 9.
 fn killed_beside_a_ring<const SHIPS: bool>() {
@@ -237,7 +237,7 @@ fn killed_beside_a_ring<const SHIPS: bool>() {
     join(one);
     it.it_is(9);
     join(other);
-    it.is_over()
+    it.ends()
 }
 /// An object that sleeps, such as a `timerfd`.
 struct Bell<const SHIPS: bool> {
@@ -268,7 +268,7 @@ fn many_are_due<const SHIPS: bool>() {
     }
     assert_eq!(before, 5, "some sleep on");
     drop(bells);
-    it.is_over()
+    it.ends()
 }
 /// One sleeps until 1,000 and is taken back.
 fn last_leaves<const SHIPS: bool>() {
@@ -276,7 +276,7 @@ fn last_leaves<const SHIPS: bool>() {
     let (bell, _) = it.has_a_bell(1_000);
     assert_eq!(it.wall.gate().withdraw(&mut top(), &bell.node), None);
     drop(bell);
-    it.is_over()
+    it.ends()
 }
 /// One sleeps until 5 and another one until 9. At 5, and before the alarm rings, the second one is taken back. That hold changes nothing for the
 /// first one, but it has read the clock anew. So the first one goes with it.
@@ -288,7 +288,7 @@ fn leaves_as_one_is_due<const SHIPS: bool>() {
     drain();
     assert_eq!(rung.load(SeqCst), 1, "it's due, and sleeps on");
     drop((first, second));
-    it.is_over()
+    it.ends()
 }
 /// The alarm rings at the first CPU for 5. The second CPU has taken that sleeper back meanwhile, and lets it sleep until 100. That sets the alarm
 /// at its own clock. Then the clock is set to show 100, and the late ring lets the sleeper go.
@@ -313,7 +313,7 @@ fn last_goes_with_a_late_ring<const SHIPS: bool>() {
         "it sleeps on although its time has come"
     );
     drop(bell);
-    it.is_over()
+    it.ends()
 }
 /// One sleeps until 4 and two until 5. At 5 a hold begins, and in its middle the first one is killed. It still stands in the queue, and to find
 /// that out is a look too. So only one of the others goes with this hold.
@@ -348,5 +348,5 @@ fn gone_costs_a_look<const SHIPS: bool>() {
     assert_eq!(have_rung(), 2, "some sleep on");
     join(one);
     drop(bells);
-    it.is_over()
+    it.ends()
 }
