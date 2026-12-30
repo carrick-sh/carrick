@@ -486,7 +486,7 @@ pub(crate) fn select<S: Sys>(
 }
 /// pselect6(2).
 ///
-/// Linux's order: the time (EFAULT, then EINVAL), where the signals are (EFAULT), their length (EINVAL), the signals (EFAULT), a negative
+/// Linux's order: where the signals are (EFAULT), the time (EFAULT, then EINVAL), their length (EINVAL), the signals (EFAULT), a negative
 /// count (EINVAL), the three sets one after the other (EFAULT), and a descriptor that is closed (EBADF).
 pub(crate) fn pselect6<S: Sys>(
     cx: &mut Cx<'_, S>,
@@ -494,13 +494,15 @@ pub(crate) fn pselect6<S: Sys>(
     args: Pselect6Args,
 ) -> Result<ReadyCount, Early> {
     // Where the set is and how long comes before the time, and the set itself after it, as on Linux *(record: `select-signals`)*.
-    let mut mask = None;
-    if let Some(place) = args.mask.read().filter(|_| !wrong!(TheTimeIsReadFirst)) {
+    let (mut place, mut mask) = (args.mask.read(), None);
+    if !wrong!(TheTimeIsReadFirst)
+        && let Some(place) = place.take()
+    {
         mask = Some(place.get(cx)?)
     }
     let (how_long, rest) = time_of(cx, args.time.read(), TimeSpec::duration)?;
     #[cfg(carrick_planted)]
-    if let Some(place) = args.mask.read().filter(|_| wrong!(TheTimeIsReadFirst)) {
+    if let Some(place) = place {
         mask = Some(place.get(cx)?)
     }
     let meanwhile = match mask {
