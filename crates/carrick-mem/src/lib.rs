@@ -36,10 +36,10 @@ pub use tables::*;
 pub use tally::*;
 pub use transfer::*;
 
-use carrick_arch::{Arch, Pages};
+use carrick_arch::{Arch, OwnerCount, Pages};
 use carrick_sync::{At, ChangeL, Current, Drain, Platform};
 use carrick_wire::{Count, Doing, Noted};
-use core::{num::NonZeroU32, sync::atomic::Ordering::SeqCst};
+use core::sync::atomic::Ordering::SeqCst;
 
 /// The one parameter of everything above `carrick-sync`: the machine underneath.
 pub trait Sys: Platform {
@@ -154,7 +154,7 @@ pub trait Sys: Platform {
     /// Bare: a count of threads told in one hold.
     fn told_in_one_hold(_count: usize) {}
     /// See `Arch::fewer_owners`.
-    fn fewer_owners() -> Option<NonZeroU32> {
+    fn fewer_owners() -> Option<OwnerCount> {
         None
     }
     /// Drives a host page wait so fatal signals (not just kills) end it while caught signals leave

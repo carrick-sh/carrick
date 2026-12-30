@@ -9,6 +9,7 @@ use crate::{
     },
     read::tests::{numbers, words},
 };
+use carrick_arch::OwnerCount;
 use carrick_ladder::{
     alone::alone,
     fake_cpu::{FakeCpu, Step},
@@ -17,7 +18,6 @@ use carrick_ladder::{
 use carrick_linux::Packer;
 use carrick_linux_abi::{Errno, x86_64::*};
 use carrick_wire::{End, How, News, bytes_of};
-use core::num::NonZeroU32;
 use std::{vec, vec::Vec};
 
 const P: u32 = PAGE as u32;
@@ -688,7 +688,7 @@ const NO_MEMORY: u64 = 9;
 fn a_page_has_only_so_many_owners() {
     alone("memory::tests::a_page_has_only_so_many_owners", || {
         let mut host = boot_on(1);
-        FakeCpu::has_few_owners(NonZeroU32::new(8).unwrap());
+        FakeCpu::has_few_owners(OwnerCount(8));
         // With the object and the first place that is all of them.
         let near = |n: u32| PLACE + n * P;
         let far = |n: u32| PLACE + BLOCK + n * P;
@@ -741,7 +741,7 @@ fn a_list_of_ones_own_needs_room_for_its_owners() {
         "memory::tests::a_list_of_ones_own_needs_room_for_its_owners",
         || {
             let mut host = boot_on(1);
-            FakeCpu::has_few_owners(NonZeroU32::new(8).unwrap());
+            FakeCpu::has_few_owners(OwnerCount(8));
             let near = |n: u32| PLACE + n * P;
             let far = |n: u32| PLACE + BLOCK + n * P;
             let own = |at: u32| maps(at, P, BOTH, PRIVATE | ANONYMOUS | FIXED, 0, 0);
@@ -809,7 +809,7 @@ fn a_list_of_ones_own_needs_room_for_its_owners() {
 fn a_list_has_only_so_many_owners() {
     alone("memory::tests::a_list_has_only_so_many_owners", || {
         let mut host = boot_on(1);
-        FakeCpu::has_few_owners(NonZeroU32::new(3).unwrap());
+        FakeCpu::has_few_owners(OwnerCount(3));
         let (from, to) = (FILE, FILE + 1);
         let waits = call(SYS_READ, [from, DATA + 64, 1]);
         let lets_one_go = call(SYS_WRITE, [to, DATA, 1]);
