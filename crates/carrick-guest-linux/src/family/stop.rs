@@ -54,8 +54,14 @@ impl<S: Sys> Heard<S> {
     pub(super) fn is_nothing(&self) -> bool {
         self.itself.is_none() && self.its_parent.is_none()
     }
-    /// `between` comes before each hold.
-    pub(super) fn finishes<H: Level>(self, at: &mut At<'_, H>, between: fn(&mut At<'_, H>)) {
+    /// `between` comes before each hold. What the sender still has in `budget` is for the signal itself: SIGCONT waits only once each thread has
+    /// been asked, and then it needs its place.
+    pub(super) fn finishes<H: Level>(
+        self,
+        at: &mut At<'_, H>,
+        budget: &mut signal::Budget<S>,
+        between: fn(&mut At<'_, H>),
+    ) {
         ToldOfAChild::finishes(self.its_parent, at, between);
         let Some((member, mut rest)) = self.itself else {
             return;
@@ -70,7 +76,15 @@ impl<S: Sys> Heard<S> {
             });
             ToldOfAChild::finishes(told, at, between)
         }
-        rest.finishes(at, &member.signals, between)
+        if wrong!(AWalkForgetsWhatWasSaid) {
+            return rest.finishes(
+                at,
+                &member.signals,
+                &mut signal::Budget::of_one_hold(),
+                between,
+            );
+        }
+        rest.finishes(at, &member.signals, budget, between)
     }
 }
 impl<S: Sys> Known<S> {
@@ -81,7 +95,7 @@ impl<S: Sys> Known<S> {
         at: &mut At<'_, FamilyL>,
         who: &Ref<Member<S>>,
         (rest, news): (Option<signal::Rest<S>>, Option<OfAHalt>),
-        (budget, heard): (&mut signal::Budget, &mut Heard<S>),
+        (budget, heard): (&mut signal::Budget<S>, &mut Heard<S>),
     ) {
         heard.itself = rest.map(|rest| (who.clone(), rest));
         heard.its_parent = news.and_then(|news| self.tells_of_a_halt(at, who.pid, news, budget))
@@ -93,7 +107,7 @@ impl<S: Sys> Known<S> {
         at: &mut At<'_, FamilyL>,
         who: Pid,
         news: OfAHalt,
-        budget: &mut signal::Budget,
+        budget: &mut signal::Budget<S>,
     ) -> Option<ToldOfAChild<S>> {
         let (life, did) = match news {
             OfAHalt::AllStand(all, by) => {
@@ -202,30 +216,36 @@ impl<S: Sys> Member<S> {
         };
         self.counts(at, goes, news, signal::goes_on_at_once)
     }
-    /// Sends a signal to the one thread with this number, if it belongs to `process` (when given): tkill(2), tgkill(2). Says whether that thread
-    /// was there. If not, it's ESRCH.
+    /// Sends a signal to the one thread with this number, if it belongs to `process` (when given): tkill(2), tgkill(2), rt_tgsigqueueinfo(2). Says
+    /// whether that thread was there. If not, it's ESRCH.
     pub(crate) fn sends_to_one(
         &self,
         at: &mut At<'_, Top>,
-        process: Option<Tid>,
-        thread: Tid,
+        (process, thread): (Option<Tid>, Tid),
         signal: Option<Signal>,
-    ) -> bool {
-        let from = Sender::ToOneThread(self.pid);
+        from: signal::Brings,
+    ) -> Result<bool, signal::NotSent> {
+        let comes = from.into();
+        let needs = signal::Needs::new(signal, comes);
+        let mut budget = signal::Budget::of_one_hold();
+        budget.renews(at, needs, signal::AtMost::One, from);
         let mut heard = Heard::NOTHING;
         let found = self.reaches(at, process, thread, |known, at, who| {
             let Some(Found::Lives { member, process }) = known.found_one(who.process) else {
                 return;
             };
             if let (Some(signal), Some(nth)) = (signal, who.nth) {
-                let budget = &mut signal::Budget::of_one_hold();
-                let to = signal::To::Thread(nth);
-                let sent =
-                    (member.signals).tells(at, process, Message { signal, to, from }, budget);
-                known.has_heard(at, member, sent, (budget, &mut heard))
+                let message = Message {
+                    signal,
+                    to: signal::To::Thread(nth),
+                    from: comes,
+                };
+                let sent = member.is_told(at, process, message, needs, &mut budget);
+                known.has_heard(at, member, sent, (&mut budget, &mut heard))
             }
         });
-        heard.finishes(at, signal::others_go_first::<S>);
-        found
+        heard.finishes(at, &mut budget, signal::others_go_first::<S>);
+        budget.says_so()?;
+        Ok(found)
     }
 }

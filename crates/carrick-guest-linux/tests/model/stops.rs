@@ -106,7 +106,7 @@ fn goes_on<const SHIPS: bool>(cx: Cpu<'_, '_, SHIPS>, its: &Its<Loom<SHIPS>>, ch
         Some(Signal::SIGCONT),
         To::Process,
     );
-    assert!(sent, "the child is there");
+    assert_eq!(sent, Ok(true), "the child is there");
 }
 /// Another thread of this process, on a CPU of its own.
 fn has_another<const SHIPS: bool>(
@@ -125,8 +125,13 @@ fn has_another<const SHIPS: bool>(
 }
 /// The thread sends itself a signal that stops its process.
 fn stops_itself<const SHIPS: bool>(cx: Cpu<'_, '_, SHIPS>, its: &Its<Loom<SHIPS>>) {
-    let sent = (its.member()).sends_to_one(&mut cx.at, None, its.called().tid(), Some(STOP));
-    assert!(sent, "it's there itself")
+    let sent = (its.member()).sends_to_one(
+        &mut cx.at,
+        (None, its.called().tid()),
+        Some(STOP),
+        crate::signal::Sender::ToOneThread(Pid::FIRST).into(),
+    );
+    assert_eq!(sent, Ok(true), "it's there itself")
 }
 /// The program goes on until the parent has seen it stand. Then its process ends.
 fn works<const SHIPS: bool>(cx: Cpu<'_, '_, SHIPS>) {
@@ -427,7 +432,7 @@ fn stops_the_process<const SHIPS: bool>(cx: Cpu<'_, '_, SHIPS>, its: &Its<Loom<S
         0 => {
             let itself = Whom::One(its.member().pid());
             let sent = (its.member()).send_to(&mut cx.at, itself, Some(STOP), To::Process);
-            assert!(sent, "it's there itself");
+            assert_eq!(sent, Ok(true), "it's there itself");
             reach::<SHIPS>(HAS_SENT)
         }
         _ => works(cx),

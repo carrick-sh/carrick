@@ -14,10 +14,10 @@ use super::{
 use carrick_arch::UserVa;
 use carrick_kernel::{CpuSet, ForkReady, Forked, Process, SiblingReady, Sole, Spent, Thread, Used};
 use carrick_linux_abi::{
-    AtItsParentsEnd, ChildDid, Errno, Group, Orphans, Pid, Sees, Session, Signal, Status,
+    AtItsParentsEnd, ChildDid, Errno, Group, Orphans, Pid, Resource, Sees, Session, Signal, Status,
     ThreadName, Tid, ToGroup, WaitOptions, Whom, Word, Worker,
 };
-use carrick_mem::{Array, Map, NoMemory, Pool, Pooled, Ref, Row, Sys, TakeError, Vacant};
+use carrick_mem::{Map, NoMemory, Pool, Pooled, Ref, Row, Sys, TakeError, Vacant};
 use carrick_sync::{
     Alert, At, AtomU64, Current, Drain, Ended, FamilyL, Gate, Killed, Law, Level, Locked, ObjectL,
     Owed, State, Ticks, Timed, Timer, Top, Until,
@@ -41,6 +41,7 @@ use stop::{Heard, ToldOfAChild};
 pub(crate) struct Families<S: Sys> {
     families: Pool<Family<S>>,
     members: Pool<Member<S>>,
+    signals: Pool<signal::OfProcess<S>>,
     abouts: Pool<About<S>>,
     memories: Pool<OfTheMemory<S>>,
 }
@@ -49,6 +50,7 @@ impl<S: Sys> Families<S> {
         Families {
             families: Pool::new::<S>(),
             members: Pool::new::<S>(),
+            signals: Pool::new::<S>(),
             abouts: Pool::new::<S>(),
             memories: Pool::new::<S>(),
         }
@@ -71,25 +73,28 @@ impl<S: Sys> Families<S> {
         });
         let family = Ref::new(at, &self.families, Family { known })?;
         let signals = signal::OfProcess::new(at, signal::Whose::First)?;
-        let memory = OfTheMemory::new(at, &self.memories, None)?;
-        let about = Ref::new(at, &self.abouts, About::first(memory))?;
-        let timer = AlarmsPlace::new(at)?;
-        self.member(at, family, Pid::FIRST, signals, about, timer)
+        let signals = Ref::new(at, &self.signals, signals)?;
+        let about = self.about_the_first(at)?;
+        self.member(at, family, Pid::FIRST, signals, about)
     }
-    // In a function of its own, or `first` would have room for the process's signals twice on its stack: once by themselves, and once in here.
+    // In a function of its own, or `first` would have room for this beside the process's signals.
+    #[inline(never)]
+    fn about_the_first(&'static self, at: &mut At<'_, Top>) -> Result<Ref<About<S>>, TakeError> {
+        let memory = OfTheMemory::new(at, &self.memories, None)?;
+        Ref::new(at, &self.abouts, About::first(memory))
+    }
+    // In a function of its own, or `first` would have room for this beside the process's signals.
     #[inline(never)]
     fn member(
         &'static self,
         at: &mut At<'_, Top>,
         family: Ref<Family<S>>,
         pid: Pid,
-        signals: signal::OfProcess<S>,
+        signals: Ref<signal::OfProcess<S>>,
         about: Ref<About<S>>,
-        timer: AlarmsPlace<S>,
     ) -> Result<Ref<Member<S>>, TakeError> {
-        // With what counts its references, or the heap gives each process 2 KiB. Where the kernel's tests run, its locks and lists are larger,
-        // and in a kernel with planted mistakes each gate has a field more.
-        #[cfg(all(target_os = "none", not(carrick_planted)))]
+        // With what counts its references, or the heap gives each process 2 KiB. Where the kernel's tests run, its locks and lists are larger.
+        #[cfg(target_os = "none")]
         const {
             check(
                 size_of::<Member<S>>() <= 1_024 - 32,
@@ -103,7 +108,7 @@ impl<S: Sys> Families<S> {
             begins: Gate::new(MayBegin(true)),
             children: Gate::new(Children::new()),
             signals,
-            timer,
+            timer: Timer::new(),
             about,
         };
         Ref::new(at, &self.members, member)
@@ -700,7 +705,7 @@ impl<S: Sys> Known<S> {
         pid: Pid,
         how: Status,
         heir: Option<Pid>,
-        (budget, unfinished): (&mut signal::Budget, &mut Unfinished<S>),
+        (budget, unfinished): (&mut signal::Budget<S>, &mut Unfinished<S>),
     ) -> Person<S> {
         let person = &mut must(self.people.get_mut(&pid), "nobody knows who leaves").person;
         let (parent, belongs, about, (the_rest, over, worked), ran_on, name, _kept_list) =
@@ -808,11 +813,14 @@ impl<S: Sys> Known<S> {
         at: &mut At<'_, FamilyL>,
         (pid, over): (Pid, &Over),
         (parent, orphans): (&Ref<Member<S>>, TheOrphans),
-        (budget, heard): (&mut signal::Budget, &mut Heard<S>),
+        (budget, heard): (&mut signal::Budget<S>, &mut Heard<S>),
     ) -> bool {
         // Only an orphan's changes, and this one's parent lives.
         let own = parent.children.with(at, |all, _| all.at_its_end(pid));
         let own = own.or_else(|| wrong!(NoSignalIsSigchld).then_some(Signal::SIGCHLD));
+        if own.is_some_and(Signal::is_real_time) {
+            budget.is_for(parent.about.limit(at, Resource::PendingSignals).soft)
+        }
         let about = Sender::AChild {
             child: pid,
             did: over.how.into(),
@@ -848,7 +856,7 @@ impl<S: Sys> Known<S> {
         at: &mut At<'_, FamilyL>,
         heir: &Ref<Member<S>>,
         about: Option<Sender>,
-        budget: &mut signal::Budget,
+        budget: &mut signal::Budget<S>,
         unfinished: &mut Unfinished<S>,
     ) {
         let process = self.process(heir.pid);
@@ -874,7 +882,7 @@ impl<S: Sys> Known<S> {
         at: &mut At<'_, FamilyL>,
         who: Pid,
         parent: Pid,
-        (budget, heard): (&mut signal::Budget, &mut Heard<S>),
+        (budget, heard): (&mut signal::Budget<S>, &mut Heard<S>),
     ) {
         let Some(child) = self.living(who).filter(|_| !wrong!(ADeathIsNoSignal)) else {
             return;
@@ -1000,7 +1008,11 @@ impl<S: Sys> AHold<S> {
             heir,
         } = &mut self.unfinished;
         ToldOfAChild::finishes(heir.take(), at, between);
-        mem::replace(child_or_parent, Heard::NOTHING).finishes(at, between)
+        mem::replace(child_or_parent, Heard::NOTHING).finishes(
+            at,
+            &mut signal::Budget::of_one_hold(),
+            between,
+        )
     }
 }
 impl<S: Sys> Known<S> {
@@ -1012,7 +1024,7 @@ impl<S: Sys> Known<S> {
     /// over before the next one begins. All of that needs the family's lock anyway, so it costs no time that anybody else could have used.
     fn leaves(&mut self, at: &mut At<'_, FamilyL>, who: &Member<S>, how: Status) -> AHold<S> {
         let mut hold = AHold::BEGINS;
-        who.signals.are_over(at, who.timer.get());
+        who.signals.are_over(at, &who.timer);
         let is_its = |leaving: &Leaving<S>| ptr::eq(&raw const *leaving.who, who);
         if !self.leaving.as_ref().is_some_and(is_its) {
             if !self.knows(who) {
@@ -1027,9 +1039,7 @@ impl<S: Sys> Known<S> {
                 return hold;
             }
             if has_children && (is_first || wrong!(TwoLeaveAtOnce)) {
-                let who = must(self.living(who.pid), "it lives").clone();
-                let batches = who.children.with(at, |all, _| all.next.batch);
-                self.leaving = Some(Leaving::new(who, how, batches))
+                self.begins_to_leave(at, who.pid, how)
             }
         }
         if wrong!(AHelperTellsItsOwnUse)
@@ -1040,6 +1050,13 @@ impl<S: Sys> Known<S> {
         }
         self.goes_on(at, who, &mut hold);
         hold
+    }
+    /// It has children, and nobody else is leaving. A function of its own, so that its caller has no room for this on its stack.
+    #[inline(never)]
+    fn begins_to_leave(&mut self, at: &mut At<'_, FamilyL>, who: Pid, how: Status) {
+        let who = must(self.living(who), "it lives").clone();
+        let batches = who.children.with(at, |all, _| all.next.batch);
+        self.leaving = Some(Leaving::new(who, how, batches))
     }
     /// The next step of whoever is just leaving.
     fn goes_on(&mut self, at: &mut At<'_, FamilyL>, for_whom: &Member<S>, hold: &mut AHold<S>) {
@@ -1123,7 +1140,7 @@ impl<S: Sys> Leaving<S> {
         &mut self,
         known: &mut Known<S>,
         at: &mut At<'_, FamilyL>,
-        does: (&mut signal::Budget, &mut Unfinished<S>),
+        does: (&mut signal::Budget<S>, &mut Unfinished<S>),
     ) -> Option<Person<S>> {
         if let Heir::IsAbove(below) = self.heir {
             self.heir = known.looks_for_an_heir(at, below)
@@ -1151,7 +1168,7 @@ impl<S: Sys> Leaving<S> {
         known: &mut Known<S>,
         at: &mut At<'_, FamilyL>,
         heir: Option<&Member<S>>,
-        (budget, unfinished): (&mut signal::Budget, &mut Unfinished<S>),
+        (budget, unfinished): (&mut signal::Budget<S>, &mut Unfinished<S>),
     ) -> Option<Person<S>> {
         let dead_stay = heir.is_some_and(|heir| {
             heir.signals.what_remains(at) == Remains::Status || wrong!(IgnoredOrphanStays)
@@ -1269,26 +1286,13 @@ pub(crate) struct Member<S: Sys> {
     /// Where it waits before its first instruction, if its parent has something to do first: [`Unborn::begins_behind_its_parent`].
     begins: Gate<MayBegin, ObjectL, S>,
     children: Gate<Children<S>, ObjectL, S>,
-    /// Whoever sends it a signal finds it in the family, so they are here.
-    pub(crate) signals: signal::OfProcess<S>,
+    /// Whoever sends it a signal finds it in the family, so they are here. They have a piece of memory of their own, or a member would need more
+    /// than 1 KiB. It's there before anybody can find the member, and goes only with it. So nobody asks whether it's there.
+    pub(crate) signals: Ref<signal::OfProcess<S>>,
     /// Where its alarm waits for its time. What it's set to is with the signals, and whoever changes it has their lock.
-    pub(crate) timer: AlarmsPlace<S>,
+    pub(crate) timer: Timer<S>,
     /// The same goes for whoever asks about it.
     pub(crate) about: Ref<About<S>>,
-}
-/// The place at a clock of a process's alarm. It has memory of its own, for with it a [`Member`] would be larger than 1 KiB, and the heap would
-/// give each process twice that, whether it ever sets an alarm or not.
-pub(crate) struct AlarmsPlace<S: Sys>(Array<Timer<S>, S>);
-impl<S: Sys> AlarmsPlace<S> {
-    fn new(at: &mut At<'_, Top>) -> Result<Self, TakeError> {
-        let mut one = Array::new();
-        one.reserve(at, 1)?;
-        must(one.push(Timer::new()).ok(), "there is room for one");
-        Ok(AlarmsPlace(one))
-    }
-    pub(crate) fn get(&self) -> &Timer<S> {
-        must(self.0.first(), "a process has a place at a clock")
-    }
 }
 /// The time of its alarm has come, or that of an earlier one: setitimer(2).
 impl<S: Sys> Timed for Member<S> {
@@ -1309,7 +1313,11 @@ impl<S: Sys> Timed for Member<S> {
             let sent = member.signals.rings(at, now, process, member, &mut budget);
             known.has_heard(at, member, sent, (&mut budget, &mut heard))
         });
-        heard.finishes(at, signal::goes_on_at_once)
+        heard.finishes(
+            at,
+            &mut signal::Budget::of_one_hold(),
+            signal::goes_on_at_once,
+        )
     }
 }
 impl<S: Sys> Pooled for Member<S> {
@@ -1885,18 +1893,53 @@ impl<S: Sys> Member<S> {
     /// The container may have very many processes, and each of them very many threads. So one hold has only so many looks for all of them
     /// ([`signal::Budget`]). It ends with the first process whose signal isn't finished. That one is finished then, whether it stays in the
     /// group or not, and the next hold goes on with the next number.
+    #[cfg(test)]
     pub(crate) fn send_to(
         &self,
         at: &mut At<'_, Top>,
         whom: Whom,
         signal: Option<Signal>,
         to: signal::To,
-    ) -> bool {
+    ) -> Result<bool, signal::NotSent> {
+        self.sends_as(at, whom, signal, to, Sender::Process(self.pid).into())
+    }
+    /// This one gets it, in the caller's hold of the family's lock.
+    // In a function of its own, or its caller would have room for this too in a hold that goes through many processes.
+    #[inline(never)]
+    fn is_told(
+        &self,
+        at: &mut At<'_, FamilyL>,
+        process: Option<&Ref<Process<S>>>,
+        message: Message,
+        needs: signal::Needs,
+        budget: &mut signal::Budget<S>,
+    ) -> (Option<signal::Rest<S>>, Option<OfAHalt>) {
+        if needs == signal::Needs::Room {
+            budget.is_for(self.about.limit(at, Resource::PendingSignals).soft)
+        }
+        self.signals.tells(at, process, message, budget)
+    }
+    /// The same, and this is what its receiver hears about who has sent it.
+    pub(crate) fn sends_as(
+        &self,
+        at: &mut At<'_, Top>,
+        whom: Whom,
+        signal: Option<Signal>,
+        to: signal::To,
+        from: signal::Brings,
+    ) -> Result<bool, signal::NotSent> {
         let highest = must(Pid::new(HIGHEST), IS_A_NUMBER);
         let mut anybody = false;
-        let from = Sender::Process(self.pid);
         let mut means = None;
+        let most = match whom {
+            Whom::One(_) => signal::AtMost::One,
+            Whom::OwnGroup | Whom::Everybody | Whom::Group(_) => signal::AtMost::AsManyAsItLooksAt,
+        };
+        let comes = from.into();
+        let needs = signal::Needs::new(signal, comes);
+        let mut budget = signal::Budget::of_one_hold();
         loop {
+            budget.renews(at, needs, most, from);
             let mut heard = Heard::NOTHING;
             let next = self.family.known.with(at, |known, at| {
                 // Whom it means is what that was when the call began.
@@ -1911,7 +1954,6 @@ impl<S: Sys> Member<S> {
                         Means::All => (Pid::FIRST, highest, None),
                     }
                 });
-                let mut budget = signal::Budget::of_one_hold();
                 for (pid, person) in known.between(first, last) {
                     if budget.is_empty() {
                         return Some(pid);
@@ -1925,8 +1967,12 @@ impl<S: Sys> Member<S> {
                         }
                         continue;
                     };
-                    let message = Message { signal, to, from };
-                    let sent = (member.signals).tells(at, process, message, &mut budget);
+                    let message = Message {
+                        signal,
+                        to,
+                        from: comes,
+                    };
+                    let sent = member.is_told(at, process, message, needs, &mut budget);
                     known.has_heard(at, member, sent, (&mut budget, &mut heard));
                     if !heard.is_nothing() {
                         return pid.after();
@@ -1935,7 +1981,7 @@ impl<S: Sys> Member<S> {
                 None
             });
             let is_the_last = !heard.is_nothing() && wrong!(AKillEndsWithALongOne);
-            heard.finishes(at, signal::others_go_first::<S>);
+            heard.finishes(at, &mut budget, signal::others_go_first::<S>);
             let Some(next) = next else {
                 break;
             };
@@ -1945,7 +1991,8 @@ impl<S: Sys> Member<S> {
             }
             signal::others_go_first::<S>(at)
         }
-        anybody
+        budget.says_so()?;
+        Ok(anybody)
     }
     /// Whether [`send_to`](Self::send_to) means this one: `group` if there is one, or else everybody.
     fn means_one<'a>(
@@ -2022,10 +2069,9 @@ impl<S: Sys> Member<S> {
     ) -> Result<Unborn<S>, NoChild> {
         let (signals, held_back, name, sent_to_many) =
             self.signals.copy(at, caller)?.ok_or(NoChild::Signal)?;
+        let signals = Ref::new(at, &self.all.signals, signals)?;
         let first_place = signal::ThreadPlace::new(at)?;
-        let about = (self.about).for_a_child(at, memory, &self.all.memories)?;
-        let about = Ref::new(at, &self.all.abouts, about)?;
-        let timer = AlarmsPlace::new(at)?;
+        let about = self.about_a_child(at, memory)?;
         let place = Place::new(at)?;
         let number = Vacant::new(at)?;
         let pid = (self.family.known).with(at, |known, _| known.takes_a_number(number));
@@ -2035,7 +2081,7 @@ impl<S: Sys> Member<S> {
             let its = self.signals.at_its_parents_end(at, caller);
             signals.wants_at_its_parents_end(at, Nth::FIRST, its)
         }
-        match (self.all).member(at, self.family.clone(), pid, signals, about, timer) {
+        match (self.all).member(at, self.family.clone(), pid, signals, about) {
             Ok(member) => Ok(Unborn {
                 member,
                 place,
@@ -2050,6 +2096,16 @@ impl<S: Sys> Member<S> {
                 Err(why.into())
             }
         }
+    }
+    // In a function of its own, or `expects` would have room for this beside the child's signals.
+    #[inline(never)]
+    fn about_a_child(
+        &self,
+        at: &mut At<'_, Top>,
+        memory: Memory,
+    ) -> Result<Ref<About<S>>, TakeError> {
+        let about = (self.about).for_a_child(at, memory, &self.all.memories)?;
+        Ref::new(at, &self.all.abouts, about)
     }
     /// The rest of its fork has failed.
     pub(crate) fn never_comes(&self, at: &mut At<'_, Top>, child: Unborn<S>) {
@@ -2481,7 +2537,11 @@ impl<S: Sys> Member<S> {
             (false, None)
         });
         drop(gone);
-        heard.finishes(at, signal::goes_on_at_once);
+        heard.finishes(
+            at,
+            &mut signal::Budget::of_one_hold(),
+            signal::goes_on_at_once,
+        );
         is_done
     }
     /// All that a thread does with its children when it leaves, and nothing in between (used by the loom model).

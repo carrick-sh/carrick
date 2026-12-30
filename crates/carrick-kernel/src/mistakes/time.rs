@@ -11,7 +11,7 @@ carrick_wire::mistakes! {
         "carrick-ladder a_coarse_clock_stands_still_between_two_steps" says "a tick behind a step: how the parent ended",
         "carrick-ladder programs_from_the_manuals" says "clocks: not as on Linux"];
     /// Something comes again and again, and somebody is late for it once. From then on all the others are late as well.
-    ALateBeatIsANewOne => ["carrick-guest-linux timers::many::a_late_handler_keeps_the_beat" says "it has lost its beat"];
+    ALateBeatIsANewOne => ["carrick-kernel time::tests::a_late_beat_keeps_its_time" says "the next one after"];
     /// The kernel takes the counter for twice as fast as it is. All its clocks still agree.
     EveryClockIsSlow => [
         "carrick-ladder each_clock_shows_its_time" says "how the parent ended",

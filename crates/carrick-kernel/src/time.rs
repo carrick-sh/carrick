@@ -224,6 +224,21 @@ impl Moment {
     pub fn since_zero(time: Duration) -> Moment {
         Moment(time.min(Moment::LAST))
     }
+    /// See [`Kernel::next_beat`]. It's so late now.
+    fn next_beat(self, now: Duration, every: Duration) -> Moment {
+        let Some(late) = now.checked_sub(self.0) else {
+            return self;
+        };
+        if wrong!(ALateBeatIsANewOne) {
+            return Moment::since_zero(now.saturating_add(every));
+        }
+        let every = every.min(Moment::LAST);
+        // Both fit: no moment is later than the last one.
+        let nanos = |time: Duration| u64::try_from(time.as_nanos()).unwrap_or(u64::MAX);
+        let into = nanos(late).checked_rem(nanos(every)).unwrap_or(0);
+        let rest = every.saturating_sub(Duration::from_nanos(into));
+        Moment::since_zero(now.saturating_add(rest))
+    }
 }
 /// How the counter becomes a time, as the host has said it.
 ///
@@ -368,19 +383,7 @@ impl<S: Sys> Kernel<S> {
     /// Something comes at `then`, and after that again and again, so long after the one before. The next time that is still to come. However many
     /// have been missed, the ones to come keep the beat.
     pub fn next_beat(&self, then: Moment, every: Duration) -> Moment {
-        let now = self.now().since_zero;
-        let Some(late) = now.checked_sub(then.0) else {
-            return then;
-        };
-        if wrong!(ALateBeatIsANewOne) {
-            return Moment::since_zero(now.saturating_add(every));
-        }
-        let every = every.min(Moment::LAST);
-        // Both fit: no moment is later than the last one.
-        let nanos = |time: Duration| u64::try_from(time.as_nanos()).unwrap_or(u64::MAX);
-        let into = nanos(late).checked_rem(nanos(every)).unwrap_or(0);
-        let rest = every.saturating_sub(Duration::from_nanos(into));
-        Moment::since_zero(now.saturating_add(rest))
+        then.next_beat(self.now().since_zero, every)
     }
     /// How long it is until then. `None` if it has come.
     pub fn left_until(&self, then: Moment) -> Option<Duration> {
@@ -494,6 +497,34 @@ mod tests {
         sync::atomic::{AtomicPtr, AtomicU64, AtomicUsize, Ordering::Relaxed},
     };
     use std::{sync::Arc, vec::Vec};
+
+    /// It comes at 10 seconds, and then every three.
+    #[test]
+    fn a_late_beat_keeps_its_time() {
+        let seconds = Duration::from_secs;
+        let next = |now| Moment::since_zero(seconds(10)).next_beat(now, seconds(3));
+        let nano = Duration::from_nanos(1);
+        for (now, then) in [
+            (seconds(0), 10),
+            (seconds(10) - nano, 10),
+            // It comes just now, so the next one is meant.
+            (seconds(10), 13),
+            (seconds(12), 13),
+            (seconds(13) - nano, 13),
+            (seconds(13), 16),
+            // Some have been missed.
+            (seconds(3_600), 3_601),
+        ] {
+            let then = Moment::since_zero(seconds(then));
+            assert_eq!(next(now), then, "the next one after {now:?}");
+        }
+        let last = Moment::since_zero(Duration::MAX);
+        assert_eq!(
+            last.next_beat(Moment::LAST, Duration::MAX),
+            last,
+            "no moment is later"
+        );
+    }
 
     /// With 1,000 sleepers enrolled, an idle hold that changes nothing looks at 0 sleepers (`is_over() == true`),
     /// and `wake_older` wakes all 1,000 in bounded portions of 32 without walking the queue on its final settle.

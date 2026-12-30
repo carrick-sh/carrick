@@ -312,7 +312,8 @@ pub fn end_all<S: Sys>(member: &Member<S>, at: &mut At<'_, Top>) {
 }
 /// As `kill` sends SIGQUIT to everybody in the group that `member` is in, with the kernel's own call. Each takes it itself.
 pub fn quit_all<S: Sys>(member: &Member<S>, at: &mut At<'_, Top>) {
-    member.send_to(at, Whom::OwnGroup, Some(Signal::SIGQUIT), To::Many);
+    let sent = member.send_to(at, Whom::OwnGroup, Some(Signal::SIGQUIT), To::Many);
+    assert_eq!(sent, Ok(true), "it's in its own group");
 }
 /// The one with this number, which lives.
 pub fn who_is<S: Sys>(member: &Member<S>, pid: Pid) -> Ref<Member<S>> {

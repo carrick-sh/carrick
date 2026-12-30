@@ -33,6 +33,7 @@ mod sleep;
 mod sockets;
 mod start;
 mod timers;
+mod told;
 mod turns;
 mod usage;
 mod users;
@@ -72,6 +73,7 @@ carrick_wire::mistakes_of!(
     sockets,
     start,
     timers,
+    told,
     turns,
     usage,
     users,

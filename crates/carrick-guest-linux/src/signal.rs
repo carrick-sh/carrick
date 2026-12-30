@@ -35,12 +35,20 @@ mod state;
 mod way_back;
 pub(crate) use deliver::{on_the_way_out, rt_sigreturn};
 pub(crate) use state::{
-    Budget, ForThread, FromAChild, ItsPlace, Message, Nth, Numbered, OfAHalt, OfProcess, Rest,
-    RestOfSigchld, Sender, Sent, SentToMany, StillCounts, ThreadPlace, To, Whose, goes_on_at_once,
-    others_go_first, until_a_signal,
+    AtMost, Brings, Budget, ForThread, FromAChild, ItsPlace, Message, Needs, NotSent, Nth,
+    Numbered, OfAHalt, OfProcess, Rest, RestOfSigchld, Sender, Sent, SentToMany, StillCounts,
+    ThreadPlace, To, Whose, goes_on_at_once, others_go_first, until_a_signal,
 };
 pub(crate) use way_back::{counts, maps};
 
+impl From<NotSent> for Early {
+    fn from(why: NotSent) -> Self {
+        match why {
+            NotSent::TooManyWait => Errno::EAGAIN.into(),
+            NotSent::NoMemory => Early::NoMemory(Errno::EAGAIN),
+        }
+    }
+}
 /// The signal ends the process. Linux also writes what the program had in its memory into a file, if it's such a signal and
 /// `RLIMIT_CORE` lets it, and then the parent hears of that too: core(5). Nobody has written that.
 pub(super) fn leaves_no_core<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>, signal: Signal) {
@@ -400,7 +408,7 @@ impl<'a, S: Sys> Writer<'a, S> {
             let message = Message {
                 signal: Signal::SIGPIPE,
                 to: To::Thread(self.nth),
-                from: Sender::Process(self.pid),
+                from: Sender::Process(self.pid).into(),
             };
             (self.signals).gets(at, self.process, message)
         }
@@ -513,23 +521,24 @@ pub(crate) fn kill<S: Sys>(
         Whom::OwnGroup | Whom::Group(_) if wrong!(AGroupIsOneProcess) => To::Process,
         Whom::OwnGroup | Whom::Everybody | Whom::Group(_) => To::Many,
     };
-    send(cx, me, whom, args.signal.read(), to)
+    let from = Sender::Process(me.process.family.member.pid());
+    send(cx, me, (whom, to), args.signal.read(), from.into())
 }
 /// Nobody there (ESRCH) comes before a bad signal (EINVAL). Whoever has ended and hasn't been waited for is still there, and does
 /// nothing with it.
 fn send<S: Sys>(
     cx: &mut Cx<'_, S>,
     me: &LinuxThread<S>,
-    whom: Whom,
+    (whom, to): (Whom, To),
     signal: Result<Option<Signal>, Errno>,
-    to: To,
+    from: Brings,
 ) -> Result<(), Early> {
     if wrong!(ABadSignalComesFirst) {
         signal?;
     }
     let to_send = signal.ok().flatten();
     let member = &me.process.family.member;
-    if !member.send_to(&mut cx.at, whom, to_send, to) {
+    if !member.sends_as(&mut cx.at, whom, to_send, to, from)? {
         return Err(Errno::ESRCH.into());
     }
     signal?;
@@ -548,7 +557,8 @@ pub(crate) fn tkill<S: Sys>(
     args: TkillArgs,
 ) -> Result<(), Early> {
     let thread = args.thread.read()?;
-    send_to_thread(at, member, None, thread, args.signal.read())
+    let from = Sender::ToOneThread(member.pid());
+    send_to_thread(at, member, (None, thread), args.signal.read(), from.into())
 }
 arguments! {
     pub(crate) struct TgkillArgs {
@@ -566,20 +576,27 @@ pub(crate) fn tgkill<S: Sys>(
 ) -> Result<(), Early> {
     let (first, thread) = (args.process.read()?, args.thread.read()?);
     let process = (!wrong!(AnyProcessHasTheThread)).then_some(first);
-    send_to_thread(at, member, process, thread, args.signal.read())
+    let from = Sender::ToOneThread(member.pid());
+    send_to_thread(
+        at,
+        member,
+        (process, thread),
+        args.signal.read(),
+        from.into(),
+    )
 }
 /// As [`send`], for one thread, found and reached in one hold of the family's lock.
 fn send_to_thread<S: Sys>(
     at: &mut At<'_, Top>,
     member: &Member<S>,
-    process: Option<Tid>,
-    thread: Tid,
+    (process, thread): (Option<Tid>, Tid),
     signal: Result<Option<Signal>, Errno>,
+    from: Brings,
 ) -> Result<(), Early> {
     if wrong!(ABadSignalComesFirst) {
         signal?;
     }
-    if !member.sends_to_one(at, process, thread, signal.ok().flatten()) {
+    if !member.sends_to_one(at, (process, thread), signal.ok().flatten(), from)? {
         return Err(Errno::ESRCH.into());
     }
     signal?;

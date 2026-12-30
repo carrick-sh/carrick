@@ -5929,7 +5929,7 @@ struct Short<const LAUNCHES: bool> {
 /// The first thread of such a program. Whatever its children do is just Linux.
 struct ShortThread(Ref<dyn ThreadRole<Real<FakeCpu>>>);
 /// So often does a fork of this program need memory: ten times for its family, what it wants done with its signals, who has sent
-/// what waits for it and for its first thread, what others may ask about it, what is said of its memory and the place of its alarm at a clock
+/// what waits for it and for its first thread, what others may ask about it, what is said of its memory and the signals' own piece
 /// among them, five times for
 /// its three descriptors, twice for what Linux knows of a process and its thread, and the rest for the kernel's half. That part grows
 /// by one for each mapping, and by one for each 2 MiB in which the program has touched a page. The list of those pages needs nothing,
@@ -5972,8 +5972,8 @@ impl<const LAUNCHES: bool> Personality<Real<FakeCpu>> for Short<LAUNCHES> {
     }
 }
 /// So often does Linux need memory for the first process of a launch: once for its table of mounts, once for `/proc` and twice for its
-/// mount entry, three times for its family, six times for its three descriptors, four times for its signals (actions, first thread, and who
-/// has sent what waits for each of the two), once for its alarm's place at a clock, once for what others may ask about it, once for what is said of its memory, and twice for what
+/// mount entry, three times for its family, six times for its three descriptors, five times for its signals (actions, first thread, who
+/// has sent what waits for each of the two, and all the rest), once for what others may ask about it, once for what is said of its memory, and twice for what
 /// Linux knows of a process and its thread.
 const ADMITS: u32 = 22;
 impl<const LAUNCHES: bool> Short<LAUNCHES> {

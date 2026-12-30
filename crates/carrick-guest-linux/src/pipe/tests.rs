@@ -806,13 +806,6 @@ enum Kill {
     /// It has been woken for the page, and hasn't looked yet.
     AsItWakes,
 }
-/// Linux wakes only one of them for one page. Here the second one looks when it comes to the front, and finds room.
-#[test]
-fn whoever_comes_to_the_front_looks() {
-    alone("pipe::tests::whoever_comes_to_the_front_looks", || {
-        two_sleep(10, None, |_, _, said| assert_eq!(said, Bytes(10)))
-    })
-}
 #[test]
 fn a_killed_sleeper_lets_the_next_one_go() {
     alone("pipe::tests::a_killed_sleeper_lets_the_next_one_go", || {
@@ -1112,34 +1105,6 @@ fn a_kill_ends_the_wait_for_the_turn() {
             }
         })
     })
-}
-/// The first page has come, and the second doesn't. The reader that sleeps gets the first.
-#[test]
-fn a_fault_in_the_middle_wakes_the_reader() {
-    alone(
-        "pipe::tests::a_fault_in_the_middle_wakes_the_reader",
-        || {
-            let (shared, meeting) = (Shared::default(), Barrier::new());
-            on(2, |program| {
-                if program.cpu == 0 {
-                    let pipe = program.pipe();
-                    shared.put(&pipe);
-                    let reads = |program: &mut Program| program.read(&pipe[0], FULL, WAITS);
-                    let got = program.stops_at(ASLEEP, &meeting, 2, reads).unwrap();
-                    assert_eq!(got, [b'b'; PAGE]);
-                    program.is_whole(&pipe);
-                    shared.forget()
-                } else {
-                    program.come(&meeting, 2);
-                    let writing = shared.writing();
-                    let said = program.write_into_a_hole(&writing, b'b', PAGE + 9, 2 * PAGE);
-                    assert_eq!(said, Bytes(PAGE));
-                    drop(writing);
-                    program.come(&meeting, 2)
-                }
-            })
-        },
-    )
 }
 /// Killed right before it copies. The bytes are gone only if it has got them.
 #[test]

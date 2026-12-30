@@ -620,7 +620,7 @@ impl<S: Sys> ProcessRole<S> for LinuxProcess<S> {
         if wrong!(NobodyShowsAnAlarm) {
             return Ok(());
         }
-        idle.look_at_a_timer(self.family.member.timer.get())
+        idle.look_at_a_timer(&self.family.member.timer)
     }
     fn describe(&self, out: &mut StallReport) {
         // A report that is full has no room to say so.
