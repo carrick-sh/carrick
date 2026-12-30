@@ -305,7 +305,8 @@ fn a_move_beside_an_end_leaves_nobody_standing() {
             if what == 0 {
                 assert_eq!(other.moves(at, ToGroup { who: None, group: None }), Ok(()))
             } else {
-                drop(other.begins_a_session(at).expect("it leads no group"))
+                let begins = other.begins_a_session(at);
+                assert_eq!(begins, Ok(Session::made_by(other.pid)))
             }
             world.ends(at, &tie);
             assert_eq!(hears(at, &stands), LET_GO, "what is left of the group hears, by way {what}");
