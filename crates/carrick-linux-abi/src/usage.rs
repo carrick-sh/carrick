@@ -104,3 +104,51 @@ impl From<InUse> for Rusage {
         }
     }
 }
+
+/// One tick of times(2) is 10 ms (`AT_CLKTCK` = 100 Hz).
+const NS_PER_TICK: u128 = 10_000_000;
+
+/// A count of 10 ms ticks as times(2) reports them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ClockTicks(u64);
+
+impl ClockTicks {
+    /// Converts a duration into 10 ms clock ticks, truncating toward zero.
+    pub fn of(duration: Duration) -> ClockTicks {
+        let ticks = duration.as_nanos() / NS_PER_TICK;
+        ClockTicks(u64::try_from(ticks).unwrap_or(u64::MAX))
+    }
+    pub(crate) const fn get(self) -> u64 {
+        self.0
+    }
+}
+
+/// Process and reaped-children CPU times for times(2).
+#[derive(Clone, Copy, Debug)]
+pub struct TmsValues {
+    pub program: Duration,
+    pub kernel: Duration,
+    pub child_program: Duration,
+    pub child_kernel: Duration,
+}
+record! {
+    /// `struct tms` of times(2), in ticks of 10 ms (`USER_HZ = 100`).
+    ///
+    /// Bare: four signed 64-bit tick counts (`clock_t` on 64-bit Linux).
+    pub struct Tms {
+        utime: i64,
+        stime: i64,
+        cutime: i64,
+        cstime: i64,
+    }
+}
+impl From<TmsValues> for Tms {
+    fn from(values: TmsValues) -> Tms {
+        Tms {
+            utime: ClockTicks::of(values.program).get().cast_signed(),
+            stime: ClockTicks::of(values.kernel).get().cast_signed(),
+            cutime: ClockTicks::of(values.child_program).get().cast_signed(),
+            cstime: ClockTicks::of(values.child_kernel).get().cast_signed(),
+        }
+    }
+}

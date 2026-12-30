@@ -4,8 +4,9 @@
 //! difference: the numbers, the order of `clone`'s arguments, `struct stat`, a few flags of an open file, and how long a
 //! stack for signals has to be.
 use crate::{
-    AltstackBounds, AltstackRestoreCheck, Errno, Fd, FileInfo, Gives, Group, HandlerEntry, Pid,
-    Position, RestorerPolicy, Seconds, Session, SigCode, StatArm, StatX86, Tid, TimerSlack, frame,
+    AltstackBounds, AltstackRestoreCheck, ClockTicks, Errno, Fd, FileInfo, Gives, Group,
+    HandlerEntry, Pid, Position, RestorerPolicy, Seconds, Session, SigCode, StatArm, StatX86, Tid,
+    TimerSlack, frame,
 };
 use carrick_arch::UserVa;
 use carrick_wire::{low_half, wrong};
@@ -827,5 +828,10 @@ impl From<Seconds> for Answer {
 impl From<TimerSlack> for Answer {
     fn from(TimerSlack(late): TimerSlack) -> Self {
         Answer(late)
+    }
+}
+impl From<ClockTicks> for Answer {
+    fn from(ticks: ClockTicks) -> Self {
+        Answer(ticks.get())
     }
 }

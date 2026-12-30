@@ -1198,3 +1198,66 @@ fn small_writev_and_readv_need_no_memory() {
         stop(host)
     })
 }
+
+/// `times(2)` accepts NULL, rejects an unmapped pointer with EFAULT, and reports both own and reaped-child CPU ticks.
+#[test]
+fn times_reports_own_and_child_ticks() {
+    alone("calls::times_reports_own_and_child_ticks", || {
+        let mut host = boot_on(1);
+        let before_at = DATA;
+        let after_at = DATA + 32;
+        let hold = DATA + 64;
+        // Fork: the child's wait4(-1) returns ECHILD at once, so it reaches `hold` first where we
+        // advance the clock by 50 ms; after the child exits, the parent wakes from wait4(-1),
+        // passes `hold`, calls times(after_at), and writes its 64 bytes behind the child's 64.
+        let steps = [
+            call(SYS_TIMES, [0]),
+            call(SYS_TIMES, [1]),
+            call(SYS_TIMES, [before_at]),
+            call(SYS_FORK, []),
+            call(SYS_WAIT4, [u32::MAX, 0, 0, 0]),
+            Step::Load(hold.into()),
+            call(SYS_TIMES, [after_at]),
+            call(SYS_WRITE, [1, before_at, 64]),
+            call(SYS_EXIT_GROUP, [0]),
+        ];
+        let program = program(&steps, &[0u8; 96]);
+        host.hold(hold.into());
+        let mut slow = Slow::new(ROOM);
+        launch_linux(&mut host, 1, [0, 1, 0], &program);
+        slow.serve(&mut host, |_, _| ());
+        assert_eq!(host.held().len(), 1, "child stopped at hold point");
+        host.time_passes(carrick_wire::Ticks(FakeCpu::HZ / 20)); // 50 ms = 5 ticks
+        host.let_go(hold.into());
+        slow.serve(&mut host, |_, _| ());
+        assert_eq!(slow.news.last(), Some(&(1, ENDED)));
+
+        let answers = core::mem::take(&mut *ANSWERS.lock().expect("nobody panicked"));
+        assert!(answers[0] >= 0, "times(NULL) succeeds: {answers:?}");
+        assert_eq!(
+            answers[1],
+            Answer::from(Errno::EFAULT).register().cast_signed(),
+            "times(bad) returns EFAULT: {answers:?}"
+        );
+        assert!(answers[2] >= 0, "times(before) succeeds: {answers:?}");
+
+        let bytes = &slow.closed[0];
+        assert_eq!(bytes.len(), 128, "child 64 bytes + parent 64 bytes");
+        let parent = &bytes[64..128];
+        let read_i64 = |off: usize| i64::from_le_bytes(parent[off..off + 8].try_into().unwrap());
+        let before_cutime = read_i64(16);
+        let before_cstime = read_i64(24);
+        let after_cutime = read_i64(32 + 16);
+        let after_cstime = read_i64(32 + 24);
+        assert_eq!(
+            (before_cutime, before_cstime),
+            (0, 0),
+            "no child time before reaping"
+        );
+        assert!(
+            after_cutime + after_cstime >= 5,
+            "reaped child time must include the 50 ms burned by child: cutime={after_cutime} cstime={after_cstime}"
+        );
+        stop(host)
+    })
+}
