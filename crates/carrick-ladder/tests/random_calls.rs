@@ -2,10 +2,10 @@
 use carrick_ladder::{
     programs::TargetArch,
     random::{
-        CompareResult, DiffKind, MismatchKind, OP_FCNTL, OP_PIPE2, OP_POLL, OP_READ, OP_WRITE,
-        OutcomeStatus, PTR_NOWHERE, PTR_VALID, RuleCounts, Sequence, Step, StoppedReason,
-        compare_outcomes_for_linux, count_arm64_omitted_half_bytes, exceeds_discard_limit,
-        exceeds_stopped_early_limit, generate_pipes,
+        CompareResult, DiffKind, Mismatch, MismatchKind, OP_FCNTL, OP_PIPE2, OP_POLL, OP_READ,
+        OP_WRITE, OutcomeStatus, PTR_NOWHERE, PTR_VALID, Reader, RuleCounts, RunOutcome, Sequence,
+        Step, StoppedReason, compare_outcomes_for_linux, count_arm64_omitted_half_bytes,
+        exceeds_discard_limit, exceeds_stopped_early_limit, generate_pipes, log_of,
     },
 };
 
@@ -226,7 +226,7 @@ fn known_rule_poll_after_failed_write_counts_and_is_strict() {
 ///     (never `Equal` and never `StoppedEarly`).
 mod review {
     use super::*;
-    use carrick_ladder::random::{OP_CLOSE, OP_FCNTL, OP_FSTAT, OP_READ, RunOutcome};
+    use carrick_ladder::random::{OP_CLOSE, OP_FCNTL, OP_FSTAT, OP_READ};
 
     fn out(s: &str) -> RunOutcome {
         RunOutcome {
@@ -417,6 +417,65 @@ fn invalid_outcomes_never_count_as_agreement() {
     );
 }
 
+/// Carrick has stopped at a sequence. A log that anybody can read says so, and nothing from which somebody could make it again. Ours says
+/// everything, and so does each log of a mere difference.
+#[test]
+fn nobody_reads_how_the_kernel_stopped() {
+    const SEED: u64 = 7_654_321;
+    let seq = generate_pipes(SEED, TargetArch::X86_64);
+    let linux = RunOutcome {
+        status: OutcomeStatus::Exited(0),
+        stdout: "0: 0 buf=0000000001000000\n".to_owned(),
+    };
+    let kind = |kind| DiffKind { op: None, kind };
+    let last_words = "carrick wait failed: the kernel gives up: LAW: something is broken";
+    let stopped = Mismatch::whole(
+        SEED,
+        &seq,
+        kind(MismatchKind::CarrickError),
+        linux.clone(),
+        Err(last_words.to_owned()),
+    );
+    let steps = seq.format_human();
+    let its = [
+        SEED.to_string(),
+        "gives up".to_owned(),
+        "LAW".to_owned(),
+        "steps".to_owned(),
+        "buf=".to_owned(),
+        steps.clone(),
+    ];
+
+    let public = log_of(&stopped, Reader::Anybody, Some("42"));
+    for what in &its {
+        assert!(
+            !public.contains(what),
+            "a public log has {what:?}: {public}"
+        );
+    }
+    assert_eq!(
+        public,
+        "the kernel stopped, look on our own machine (run 42)\n"
+    );
+    let ours = log_of(&stopped, Reader::Us, None);
+    for what in [&its[0], &its[1], &steps] {
+        assert!(ours.contains(what), "our own log lacks {what:?}: {ours}");
+    }
+
+    let differs = Mismatch::whole(
+        SEED,
+        &seq,
+        kind(MismatchKind::Status),
+        linux.clone(),
+        Ok(linux),
+    );
+    let public = log_of(&differs, Reader::Anybody, Some("42"));
+    assert!(
+        public.contains(&its[0]) && public.contains(&steps),
+        "{public}"
+    );
+}
+
 #[test]
 fn discard_rate_limit_enforces_one_in_hundred() {
     assert!(!exceeds_discard_limit(0, 100));
@@ -560,6 +619,7 @@ fn fixed_seeds_match_linux() {
                     compare_outcomes(&seq, &linux, &carrick, &mut rules)
                 {
                     let mismatch = shrink(&mut runner, seed, &seq, kind, linux, carrick);
+                    let mismatch = mismatch.unwrap_or_else(|stop| *stop);
                     panic!(
                         "fixed seed mismatch on seed {seed}:\n{}",
                         format_diff(&mismatch)

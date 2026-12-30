@@ -147,6 +147,9 @@ jobs:
 
   # Random sequences of system calls, on carrick and on the real Linux of this machine (#5193). Each night has seeds of its
   # own, and the log says which. To see one again: the same command with its --seed.
+  #
+  # If our kernel stops, the log says only that, because everybody can read it. Whoever looks for the cause gives the same command
+  # and --ours, on a machine of our own.
   random-calls:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -165,7 +168,6 @@ jobs:
       - run: |
           uname -r
           seed=$((GITHUB_RUN_NUMBER * 1000000 + 1))
-          echo "the first seed is $seed"
           cargo run --locked -p carrick-ladder --bin random-calls -- --seed "$seed" --seconds 300 --strict
       # The comparison itself notices what it should: each planted mistake, once.
       - if: ${{ !cancelled() }}

@@ -2,8 +2,8 @@
 #[cfg(target_os = "linux")]
 fn main() -> std::process::ExitCode {
     use carrick_ladder::random::{
-        CompareResult, NativeResult, OutcomeStatus, PlayRunner, RuleCounts,
-        compare_outcomes_for_linux, format_diff, generate_pipes, host_linux_is_before_7, shrink,
+        CompareResult, Mismatch, NativeResult, OutcomeStatus, PlayRunner, Reader, RuleCounts,
+        compare_outcomes_for_linux, generate_pipes, host_linux_is_before_7, log_of, shrink,
     };
     use std::{
         collections::BTreeSet,
@@ -18,6 +18,8 @@ fn main() -> std::process::ExitCode {
     let mut seconds: Option<u64> = None;
     let mut strict = false;
     let mut prove_planted = false;
+    // Whoever forgets the word shows too little, and never too much.
+    let mut reader = Reader::Anybody;
 
     let mut args = env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -67,6 +69,10 @@ fn main() -> std::process::ExitCode {
                     seconds = Some(v.parse().expect("u64 seconds"));
                 }
             }
+            // Only on a machine of our own: then the log also says how the kernel was stopped.
+            "--ours" => {
+                reader = Reader::Us;
+            }
             "--strict" => {
                 strict = true;
             }
@@ -78,7 +84,7 @@ fn main() -> std::process::ExitCode {
     }
 
     if prove_planted {
-        use carrick_ladder::random::{PLANTED_BUDGET, PLANTED_MISTAKES};
+        use carrick_ladder::random::{PLANTED_BUDGET, PLANTED_MISTAKES, PLANTED_STOP};
         let exe = env::current_exe().expect("current exe");
         let parse_diffs = |stderr: &str| -> Option<usize> {
             stderr.lines().rev().find_map(|line| {
@@ -122,6 +128,8 @@ fn main() -> std::process::ExitCode {
             let out = std::process::Command::new(&exe)
                 .env("CARRICK_PLANTED", mistake)
                 .args(&base_args)
+                // This mistake is ours and public. So is a stop that it makes.
+                .arg("--ours")
                 .output()
                 .expect("spawn random-calls");
             let stderr = String::from_utf8_lossy(&out.stderr);
@@ -137,6 +145,25 @@ fn main() -> std::process::ExitCode {
             }
             eprintln!("OK: caught {mistake} (diffs={diffs})");
         }
+        // 3. A stop of the kernel is noticed, and the log has that one sentence. Cargo's own lines about the kernel's build may stand beside it.
+        let out = std::process::Command::new(&exe)
+            .env("CARRICK_PLANTED", PLANTED_STOP)
+            .args(&base_args)
+            .output()
+            .expect("spawn random-calls");
+        let [stdout, stderr] = [&out.stdout, &out.stderr].map(|said| String::from_utf8_lossy(said));
+        let is_one = stdout.starts_with("the kernel stopped") && stdout.lines().count() == 1;
+        let tells = ["seed", "total=", "gives up", "MISMATCH", "panicked"]
+            .into_iter()
+            .find(|word| stderr.contains(word));
+        if out.status.success() || !is_one || tells.is_some() {
+            eprintln!(
+                "FAIL: {PLANTED_STOP} should end in one line (status={:?}, beside it: {tells:?}):\n{stdout}\n{stderr}",
+                out.status
+            );
+            return ExitCode::FAILURE;
+        }
+        eprintln!("OK: caught {PLANTED_STOP}, and the log doesn't say how");
         eprintln!(
             "all {} planted mistakes caught within {PLANTED_BUDGET} seeds",
             PLANTED_MISTAKES.len()
@@ -204,10 +231,22 @@ fn main() -> std::process::ExitCode {
                     compare_outcomes_for_linux(&seq, &linux, &carrick, &mut rules, allow_pre7_stop)
                 {
                     total_diffs += 1;
-                    let mismatch = shrink(&mut runner, seed, &seq, kind, linux, carrick);
+                    let whole = Mismatch::whole(seed, &seq, kind, linux.clone(), carrick.clone());
+                    let mismatch = if whole.is_a_stop() && reader == Reader::Anybody {
+                        whole
+                    } else {
+                        shrink(&mut runner, seed, &seq, kind, linux, carrick)
+                            .unwrap_or_else(|stop| *stop)
+                    };
+                    if mismatch.is_a_stop() && reader == Reader::Anybody {
+                        // Nothing after this line either: how many sequences there were would say which one it was.
+                        let run = env::var("GITHUB_RUN_NUMBER").ok();
+                        print!("{}", log_of(&mismatch, reader, run.as_deref()));
+                        return ExitCode::FAILURE;
+                    }
                     let key = (mismatch.diff_kind, mismatch.minimized.format_human());
                     if distinct.insert(key) {
-                        println!("{}", format_diff(&mismatch));
+                        println!("{}", log_of(&mismatch, reader, None));
                         if distinct.len() >= max_diffs {
                             break;
                         }
