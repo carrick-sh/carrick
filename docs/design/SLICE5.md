@@ -724,9 +724,16 @@ A hold may take 6,000 steps. Today a sorted queue is searched from its end. With
 | 5 | The clock is set back, and somebody comes with a time between the two | It sleeps | `TheTimeOfTheLastRingIsBelieved` |
 | 6 | One CPU brings an earlier time while the alarm rings at another one | `Timer::set` takes it off its old clock first. A late ring is one hold for nothing | `ATimerIsSetWhereItStands`, which is there |
 | 7 | The first leaves or is killed as the alarm rings, and a second one waits for later | The alarm is set for the second | `ARungAlarmCountsAsSet` |
-| 8 | More are due than one ring lets go, and a futex has woken one of them already | All go in the end. No hold looks at more than 32, and a thread gets further between each two rings | `ThoseWhoHaveGoneCostNothing`, `TheRestIsDueAtOnce`, `ThePauseIsAsLongAsTheHoldAlone`, `ThePauseGoesByTheWallClock` |
+| 8 | More are due than one ring lets go, and a futex has woken one of them already | All go in the end. No hold looks at more than 32, and a thread gets further between each two rings | `ThoseWhoHaveGoneCostNothing`, `TheRestIsDueAtOnce`, `ThePauseIsAsLongAsTheHoldAlone` |
 | 9 | The last one leaves | No alarm stays. Otherwise a machine in which nobody does anything any more isn't stuck, until that time | `TheAlarmStaysForNobody` |
 | 10 | A wake, a move, the wall time and a kill, two at a time, in a futex wait | The word is claimed once. Whoever comes second finds that, and the wait has one answer. It leaves both queues | the check "two gates won one wait" is there |
+| 11 | Somebody leaves as another one has just become due, and the alarm hasn't rung yet | The hold has read the clock anew, so the law runs although nothing has changed. Whoever is due goes at once | `ALeaveAsksNobodyByTheClock` |
+| 12 | One CPU sets the alarm anew while a ring for the old time is on its way at another one, and that ring lets the last one go | The ring takes the alarm off before it notes that none is set. Otherwise it would ring for nobody | `ARingForgetsTheNewAlarm` |
+
+**What the models have changed on this page:**
+
+- *When does the alarm wait for the pause?* Only if the first in the queue was due by the hold's first reading, and only the limit keeps it there. Whoever becomes due between the two readings has the alarm at once.
+- *A pause by the wall clock is no mistake that anybody could see.* The host says when it sets its clock ahead, and the hold for that sets the alarm earlier. So `ThePauseGoesByTheWallClock` has gone from row 8. The pause goes by the counter all the same, because that is easier to follow.
 
 **What a program sees** stays as `docs/linux.md` has it: nobody wakes early, and after a jump of the host's clock a sleeper wakes within about a second.
 
