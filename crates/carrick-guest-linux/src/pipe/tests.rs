@@ -18,8 +18,10 @@ use carrick_ladder::{
 };
 use carrick_linux_abi::{Access, CloseOnExec, Fd, Limit};
 use carrick_mem::{Pool, Space};
+use carrick_sync::{Watched, wait_any};
 use carrick_wire::{Count, Racy};
 use std::{
+    pin::{Pin, pin},
     sync::{LazyLock, Mutex as HostMutex},
     thread::yield_now,
     vec,
@@ -732,15 +734,29 @@ fn what_comes_as_a_poller_falls_asleep() {
                 };
                 drop(other);
                 program.drain();
+                // As in every `poll`.
+                let counts = wanted.with(PollEvent::ERR).with(PollEvent::HUP);
                 let polls = |program: &mut Program| {
-                    let until = Until::default();
-                    if let What::Reading(end) = its.what() {
-                        return end.polls(program.at, program.me, wanted, until);
-                    }
-                    let What::Writing(end) = its.what() else {
-                        panic!("not an end of a pipe")
+                    let watch = match its.what() {
+                        What::Reading(end) => end.watch(program.me, counts),
+                        What::Writing(end) => end.watch(program.me, counts),
+                        What::Null(_)
+                        | What::Input(_)
+                        | What::Output(_)
+                        | What::File(..)
+                        | What::Folder(..)
+                        | What::Place(_) => panic!("not an end of a pipe"),
                     };
-                    end.polls(program.at, program.me, wanted, until)
+                    let watch = pin!(watch.expect("something of that may come"));
+                    let set = [watch.as_ref() as Pin<&dyn Watched<_>>];
+                    wait_any(program.at, program.me, &set, Until::default())?;
+                    let heard = watch.as_ref().got().expect("it has won");
+                    let of_the_end = wanted == PollEvents::NONE;
+                    assert!(
+                        !of_the_end || heard.others_gone,
+                        "it woke too early: {name}"
+                    );
+                    Ok::<_, Ended>(its.found(program.at))
                 };
                 let found = program.stops_at(ASLEEP, &meeting, 2, polls);
                 assert_eq!(found.ok(), finds, "{end:?}: {name}");
@@ -805,13 +821,6 @@ enum Kill {
     First,
     /// It has been woken for the page, and hasn't looked yet.
     AsItWakes,
-}
-/// Linux wakes only one of them for one page. Here the second one looks when it comes to the front, and finds room.
-#[test]
-fn whoever_comes_to_the_front_looks() {
-    alone("pipe::tests::whoever_comes_to_the_front_looks", || {
-        two_sleep(10, None, |_, _, said| assert_eq!(said, Bytes(10)))
-    })
 }
 #[test]
 fn a_killed_sleeper_lets_the_next_one_go() {
@@ -1112,34 +1121,6 @@ fn a_kill_ends_the_wait_for_the_turn() {
             }
         })
     })
-}
-/// The first page has come, and the second doesn't. The reader that sleeps gets the first.
-#[test]
-fn a_fault_in_the_middle_wakes_the_reader() {
-    alone(
-        "pipe::tests::a_fault_in_the_middle_wakes_the_reader",
-        || {
-            let (shared, meeting) = (Shared::default(), Barrier::new());
-            on(2, |program| {
-                if program.cpu == 0 {
-                    let pipe = program.pipe();
-                    shared.put(&pipe);
-                    let reads = |program: &mut Program| program.read(&pipe[0], FULL, WAITS);
-                    let got = program.stops_at(ASLEEP, &meeting, 2, reads).unwrap();
-                    assert_eq!(got, [b'b'; PAGE]);
-                    program.is_whole(&pipe);
-                    shared.forget()
-                } else {
-                    program.come(&meeting, 2);
-                    let writing = shared.writing();
-                    let said = program.write_into_a_hole(&writing, b'b', PAGE + 9, 2 * PAGE);
-                    assert_eq!(said, Bytes(PAGE));
-                    drop(writing);
-                    program.come(&meeting, 2)
-                }
-            })
-        },
-    )
 }
 /// Killed right before it copies. The bytes are gone only if it has got them.
 #[test]

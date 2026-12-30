@@ -20,7 +20,7 @@ use carrick_ladder::{
     look_cost::{Beat, Cost, Looks, Ran, Rate, order, turns},
     native::RecordStatus,
     programs::Timed,
-    run::{launch_timed, status},
+    run::{ANSWERS, launch_timed, status},
     times::{Alone, MEMORY, commit_of, cpu_time, timed, within},
 };
 use carrick_machine::{CpuLook, Missed, Seen, Sees};
@@ -191,7 +191,7 @@ fn once(machine: Machine, cpus: u32, work: &Work, rate: Rate) -> Result<Ran, Str
     drop(over);
     let rounds = asks.map(|asks| asks.join().expect("it asks"));
     let Rounds { asked, left_out } = rounds.transpose()?.unwrap_or_default();
-    let counts = machine.shutdown_counted(Duration::ZERO);
+    let counts = machine.shutdown_counted(Duration::ZERO, ANSWERS.time());
     let exits = counts.expect("every CPU halts").exits;
     // Only now: a CPU may still have been in the middle of its answer, and its thread has ended since.
     let looks = sums.looks(asked * u64::from(cpus), left_out);

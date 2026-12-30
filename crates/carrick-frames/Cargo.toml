@@ -1,0 +1,18 @@
+[package]
+name = "carrick-frames"
+description = "Checks that no function of a kernel takes too much of a thread's stack"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[package.metadata.carrick]
+linted = ["host"]
+
+[lints]
+workspace = true
+
+[dependencies]
+carrick-bare.workspace = true
+carrick-elf.workspace = true
+carrick-wire.workspace = true

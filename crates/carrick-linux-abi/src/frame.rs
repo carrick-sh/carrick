@@ -4,7 +4,7 @@
 //! heap-backed [`FrameBuf`] or [`FrameView`], and every field is written or read through
 //! `carrick-wire` records (`Cursor` / `Writer`).
 use crate::{Cpu, FromAnyArg, SigInfo, SigStack, SignalSet, Word, call::only_here::OnlyHere};
-use carrick_arch::{PAGE, UserVa};
+use carrick_arch::{Cause, PAGE, UserVa};
 use carrick_wire::{Cursor, Writer, laid_out, low_half, record, wrong, x86::MxcsrBits};
 use core::{mem::offset_of, ops::Range};
 
@@ -20,6 +20,21 @@ pub enum AltstackBounds {
     Checked,
     /// Check only user-address-space bounds; page permissions decide (arm64).
     MemoryOnly,
+}
+
+/// The CPU's own words for a thread's last mistake. Each frame has them, also that of a signal which somebody has sent later.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LastFault {
+    pub cause: Cause,
+    /// CR2 on x86-64, `fault_address` on arm64.
+    pub address: Word,
+}
+impl LastFault {
+    /// It has made none.
+    pub const NONE: LastFault = LastFault {
+        cause: Cause::NONE,
+        address: Word::ZERO,
+    };
 }
 
 /// What a CPU does to vector registers and condition/direction flags when entering a signal handler.
@@ -625,6 +640,7 @@ pub mod x86_64 {
         pub stack: SigStack,
         pub mask: SignalSet,
         pub info: &'a SigInfo,
+        pub fault: LastFault,
         pub vectors: &'a XSave,
     }
 
@@ -658,13 +674,16 @@ pub mod x86_64 {
             data.regs.rip,
             saved_eflags,
         ];
+        // How `Cause` has them.
+        let Cause(cause) = data.fault.cause;
+        let [trapno, error] = [cause >> 32, u64::from(low_half(cause))];
         w.put(&[Word(UC_FLAGS), Word::ZERO]).is_some()
             && w.put(&data.stack).is_some()
             && w.put(&regs_head).is_some()
             && w.put(&segments).is_some()
-            && w.put(&[Word::ZERO, Word::ZERO]).is_some()
+            && w.put(&[Word(error), Word(trapno)]).is_some()
             && w.put(&data.mask).is_some()
-            && w.put(&[Word::ZERO, Word::from(data.places.extra)])
+            && w.put(&[data.fault.address, Word::from(data.places.extra)])
                 .is_some()
             && w.put(&[Word::ZERO; 8]).is_some()
             && w.put(&data.mask).is_some()
@@ -1143,6 +1162,7 @@ pub mod aarch64 {
         pub stack: SigStack,
         pub mask: SignalSet,
         pub info: &'a SigInfo,
+        pub fault: LastFault,
         pub vectors: &'a [u128; 32],
         pub fpcr: RegVal,
         pub fpsr: RegVal,
@@ -1169,6 +1189,13 @@ pub mod aarch64 {
         }
         // 2. `sigcontext` registers (`x0..x30`, `sp`, `pc`, `pstate`) at `128 + offset_of!(UContextHead, regs)`.
         const REGS_OFF: usize = SIGINFO_LEN + offset_of!(UContextHead, regs);
+        const FAULT_OFF: usize = SIGINFO_LEN + offset_of!(UContextHead, fault);
+        let Some(mut fault_w) = into.starting(FAULT_OFF) else {
+            return false;
+        };
+        if fault_w.put(&data.fault.address).is_none() {
+            return false;
+        }
         let Some(mut regs_w) = into.starting(REGS_OFF) else {
             return false;
         };
@@ -1197,6 +1224,17 @@ pub mod aarch64 {
                 hi: u64::try_from(v >> 64).unwrap_or(0),
             };
             if fp_w.put(&pair).is_none() {
+                return false;
+            }
+        }
+        // Behind them the syndrome, if there is one.
+        let Cause(syndrome) = data.fault.cause;
+        if syndrome != 0 {
+            let head = RecordHead {
+                magic: ESR_MAGIC,
+                size: ESR_SIZE,
+            };
+            if fp_w.put(&head).is_none() || fp_w.put(&Word(syndrome)).is_none() {
                 return false;
             }
         }

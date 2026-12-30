@@ -40,6 +40,9 @@ const TABLE: &[Row] = &[
     ("carrick-cpu-arm64", &["carrick-arch", "carrick-wire"], NONE),
     ("carrick-files", CORE, NONE),
     ("carrick-net", CORE, NONE),
+    // A small personality for tests of the core, so it has none of Linux's.
+    ("carrick-toy", &["carrick-files", "carrick-kernel", "carrick-mem", "carrick-sync", "carrick-arch", "carrick-wire",
+        "carrick-cpu-x86", "carrick-cpu-arm64"], NONE),
     ("carrick-linux-abi", &["carrick-wire", "carrick-elf", "carrick-arch", "carrick-cpu-x86", "carrick-cpu-arm64"], NONE),
     ("carrick-guest-linux", &["carrick-linux-abi", "carrick-elf", "carrick-net", "carrick-files", "carrick-cpu-x86",
         "carrick-cpu-arm64", "carrick-kernel", "carrick-mem", "carrick-sync", "carrick-arch",
@@ -49,6 +52,7 @@ const TABLE: &[Row] = &[
     // They look into a kernel from outside. No embedder needs them, so none gets them.
     ("carrick-inspect", &["carrick-elf", "carrick-machine", "carrick-wire"], &["addr2line", "gimli", "rustc-demangle", "sha2"]),
     ("carrick-look", &["carrick-inspect", "carrick-machine", "carrick-wire"], NONE),
+    ("carrick-d", &["carrick-look", "carrick-inspect", "carrick-machine", "carrick-wire"], NONE),
     ("carrick-cpu-model", &["carrick-wire"], NONE),
     ("carrick-kvm", ENGINE, &["kvm-bindings", "kvm-ioctls", "libc"]),
     ("carrick-hvf", ENGINE, &["applevisor-sys", "libc"]),
@@ -64,11 +68,11 @@ const TABLE: &[Row] = &[
     ("carrick-cli", &["carrick-oci", "carrick-linux"], NONE),
     // From `SLICES.md`: a kernel file, where a CPU and its personalities meet, and the bare guest
     // with its rows.
-    ("carrick-kernel-linux", &["carrick-guest-linux", "carrick-kernel", "carrick-linux-abi",
-        "carrick-cpu-x86", "carrick-cpu-arm64", "carrick-wire"], NONE),
+    ("carrick-kernel-linux", &["carrick-guest-linux", "carrick-kernel", "carrick-cpu-x86", "carrick-cpu-arm64"], NONE),
     ("carrick-bare", &["carrick-arch", "carrick-cpu-x86", "carrick-cpu-arm64", "carrick-machine",
         "carrick-kvm", "carrick-hvf", "carrick-wire"], NONE),
-    // Only tests use these two. `loom` is our copy of somebody else's crate.
+    // Only tests and lints use these. `loom` is our copy of somebody else's crate.
+    ("carrick-frames", &["carrick-bare", "carrick-elf", "carrick-wire"], NONE),
     ("carrick-model", &["loom"], NONE),
     ("loom", &["carrick-wire"], &["cfg-if", "generator", "scoped-tls", "serde", "serde_json", "tracing",
         "tracing-subscriber"]),

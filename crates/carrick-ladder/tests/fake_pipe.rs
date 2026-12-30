@@ -1,0 +1,296 @@
+//! The core's pipe on the fake CPU, without any personality. Linux's own tests of its pipes show what a program of Linux hears. Here are the
+//! rules that the core has to keep by itself (#5219).
+//!
+//! Where two CPUs meet, the second one acts at a certain place in the first one's call. So each meeting happens in every run.
+use carrick_arch::{PAGE, Pages};
+use carrick_kernel::{
+    StreamEnd,
+    pipe::{Begins, End, Moved, Pipes, Reader, Writer},
+};
+use carrick_ladder::{
+    alone::alone,
+    barrier::Barrier,
+    fake_cpu::{Fake, Setup},
+    one_each::{Place, own_errands},
+};
+use carrick_mem::{Space, Tally, Transfer, UserRange};
+use carrick_sync::{Alerts, At, Current, SizeL, Top, Until};
+use carrick_wire::{Count, Racy};
+use std::{
+    sync::{
+        Arc, LazyLock, Mutex,
+        atomic::{AtomicU32, Ordering::SeqCst},
+    },
+    thread::yield_now,
+};
+
+/// So many of its own has a program. Behind them is a hole.
+const PAGES: usize = 4;
+/// So many have room in a pipe.
+const ROOM: usize = 2;
+const FULL: usize = ROOM * PAGE;
+/// The other side may take as long as it likes.
+const FOREVER: Until = Until {
+    deadline: None,
+    accept: Alerts::NONE,
+};
+fn forever(_: &mut At<'_, SizeL>) -> Option<Until> {
+    Some(FOREVER)
+}
+
+#[derive(Clone)]
+struct Ends {
+    reader: Arc<Reader<Fake>>,
+    writer: Arc<Writer<Fake>>,
+}
+/// A CPU with a program on it.
+struct Program<'a, 'b> {
+    cpu: u32,
+    at: &'a mut At<'b, Top>,
+    me: &'a Current<'a, Fake>,
+    space: &'a Space<Fake>,
+    start: u64,
+    /// The first one leaves the pipe here for the others.
+    ends: &'a Mutex<Option<Ends>>,
+}
+impl<'a> Program<'a, '_> {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "a test says itself where its bytes are"
+    )]
+    fn memory(&self, from: usize, len: usize) -> Transfer<'a, Fake> {
+        let range = UserRange::new(self.start + from as u64, len);
+        Transfer::new(self.space, range.expect("an address"))
+    }
+    /// Writes `len` bytes. The program has only the first `good` of them.
+    fn writes_into_a_hole(&mut self, begins: Begins, letter: u8, good: usize, len: usize) -> Moved {
+        let from = PAGES * PAGE - good;
+        let mut own = vec![letter; good];
+        let mut its = self.memory(from, good);
+        let put = its.put(&mut *self.at, self.me, &Racy::of(&mut own));
+        put.expect("there is memory");
+        let mut its = self.memory(from, len);
+        let writer = self.ends().writer;
+        writer.write(&mut *self.at, self.me, &mut its, begins, forever)
+    }
+    fn writes(&mut self, begins: Begins, letter: u8, len: usize) {
+        let Moved { bytes, end } = self.writes_into_a_hole(begins, letter, len, len);
+        assert!(bytes == len && matches!(end, End::Done), "{bytes}: {end:?}")
+    }
+    /// At most so many, and there have to be some.
+    fn reads(&mut self, begins: Begins, most: usize) -> Vec<u8> {
+        let reader = self.ends().reader;
+        let mut its = self.memory(0, most);
+        let Moved { bytes, end } = reader.read(self.at, self.me, &mut its, begins, forever);
+        assert!(bytes > 0 && matches!(end, End::Done), "{bytes}: {end:?}");
+        let mut own = vec![0; bytes];
+        let mut its = self.memory(0, bytes);
+        let got = its.get(&mut *self.at, self.me, &Racy::of(&mut own));
+        got.expect("its own");
+        own
+    }
+    fn has_a_pipe(&mut self) {
+        static PIPES: LazyLock<Pipes<Fake>> = LazyLock::new(Pipes::default);
+        let by = Tally::new(self.at).expect("there is memory");
+        let ends = PIPES.open(self.at, Pages(ROOM), &by);
+        let (reader, writer) = ends.expect("there is memory");
+        let ends = Ends {
+            reader: Arc::new(reader),
+            writer: Arc::new(writer),
+        };
+        *self.ends.lock().unwrap() = Some(ends)
+    }
+    fn ends(&self) -> Ends {
+        let ends = self.ends.lock().unwrap();
+        ends.clone().expect("a pipe")
+    }
+    /// It falls asleep in `body`, and there it does `comes`.
+    fn falls_asleep<R>(&mut self, mut comes: impl FnMut(), body: impl FnOnce(&mut Self) -> R) -> R {
+        let mut slept = false;
+        let comes = || {
+            comes();
+            slept = true
+        };
+        let done = Fake::during(Place::FallsAsleep, comes, || body(self));
+        assert!(slept, "it never fell asleep");
+        done
+    }
+    /// How many pages are in it.
+    fn pages(&mut self) -> usize {
+        let pipe = self.ends().reader;
+        let pages = pipe.pipe().pages(self.at, self.me);
+        let (Pages(says), Pages(has)) = pages.expect("nobody ends it");
+        assert_eq!(says, has, "it has as many as it says");
+        has
+    }
+}
+/// Two come to it, each from another CPU.
+fn meet(at: &Barrier) {
+    let waits = || {
+        yield_now();
+        true
+    };
+    assert!(at.come(2, waits))
+}
+/// Each CPU does `test` once, with a program of its own. The first one has made a pipe before, and in the end the pipe is empty and nothing
+/// is left.
+fn on(name: &str, cpus: u32, test: impl Fn(&mut Program) + Sync) {
+    alone(name, || {
+        let (ends, begins, over) = (Mutex::default(), Barrier::new(), AtomicU32::new(0));
+        let waits = || {
+            yield_now();
+            true
+        };
+        let setup = Setup {
+            cpus,
+            ram: 8 << 20,
+            drain: own_errands,
+        };
+        Fake::run(setup, |cpu, at, me| {
+            Fake::with_pages(at, me, PAGES, |at, space, start| {
+                let program = &mut Program {
+                    cpu: cpu.0,
+                    at,
+                    me,
+                    space,
+                    start: start.get(),
+                    ends: &ends,
+                };
+                if program.cpu == 0 {
+                    program.has_a_pipe()
+                }
+                assert!(begins.come(cpus, waits));
+                test(program);
+                // The last one. Nobody waits for the others here, or a sleep that never ends would look like work.
+                if over.fetch_add(1, SeqCst) + 1 == cpus {
+                    assert_eq!(program.pages(), 0, "the pipe should be empty");
+                    let Ends { reader, writer } = program.ends();
+                    reader.close(&mut program.at.lend());
+                    writer.close(&mut program.at.lend());
+                    *ends.lock().unwrap() = None
+                }
+            })
+        });
+        let counts = Fake::counts();
+        let [out, back] = [Count::PieceOut, Count::PieceBack].map(|what| counts[what as usize]);
+        assert_eq!(out, back, "pieces stayed behind")
+    })
+}
+
+/// Two writers sleep behind each other, and one page gets free, which has room for both. The first one alone is woken. The other one finds
+/// its room as it comes to the front, although no page is free any more.
+#[test]
+fn whoever_comes_to_the_front_looks() {
+    let (first, second) = (Barrier::new(), Barrier::new());
+    on("whoever_comes_to_the_front_looks", 3, |program| {
+        // Whoever sleeps in the line waits there until all of them are ready.
+        let sleeps = |at: &Barrier| {
+            meet(at);
+            meet(at)
+        };
+        match program.cpu {
+            0 => {
+                program.writes(Begins::New, b'-', FULL);
+                let writes = |program: &mut Program| program.writes(Begins::New, b'a', 10);
+                program.falls_asleep(|| sleeps(&first), writes)
+            }
+            1 => {
+                meet(&first);
+                let writes = |program: &mut Program| program.writes(Begins::New, b'b', 10);
+                program.falls_asleep(|| sleeps(&second), writes);
+                assert_eq!(program.pages(), ROOM, "one page has both");
+                let bytes = program.reads(Begins::New, FULL);
+                let (before, behind) = bytes.split_at(PAGE);
+                assert_eq!(before, [b'-'; PAGE]);
+                assert_eq!(behind, b"aaaaaaaaaabbbbbbbbbb")
+            }
+            _ => {
+                meet(&second);
+                assert_eq!(program.reads(Begins::New, PAGE).len(), PAGE);
+                meet(&second);
+                meet(&first)
+            }
+        }
+    })
+}
+/// Two pages should go in, and the program has only the first. The reader that sleeps gets that one.
+#[test]
+fn a_fault_in_the_middle_wakes_the_reader() {
+    let sleeps = Barrier::new();
+    on("a_fault_in_the_middle_wakes_the_reader", 2, |program| {
+        if program.cpu == 0 {
+            let reads = |program: &mut Program| program.reads(Begins::New, FULL);
+            let bytes = program.falls_asleep(|| meet(&sleeps), reads);
+            assert_eq!(bytes, [b'b'; PAGE])
+        } else {
+            meet(&sleeps);
+            let Moved { bytes, end } =
+                program.writes_into_a_hole(Begins::New, b'b', PAGE, 2 * PAGE);
+            let is_a_fault = matches!(end, End::Ended(StreamEnd::Fault));
+            assert!(bytes == PAGE && is_a_fault, "{bytes}: {end:?}")
+        }
+    })
+}
+/// Somebody sleeps in the line, and there is something for it. Before it wakes, somebody else comes who has been here before, and lines up
+/// behind it.
+fn goes_on_behind(
+    name: &str,
+    before: usize,
+    does: impl Fn(&mut Program, Begins) + Sync,
+    comes: impl Fn(&mut Program) + Sync,
+    after: impl Fn(&mut Program) + Sync,
+) {
+    let sleeps = Barrier::new();
+    on(name, 2, |program| {
+        if program.cpu == 0 {
+            if before > 0 {
+                program.writes(Begins::New, b'-', before)
+            }
+            let asleep = || {
+                meet(&sleeps);
+                meet(&sleeps)
+            };
+            program.falls_asleep(asleep, |program| does(program, Begins::New));
+        } else {
+            meet(&sleeps);
+            comes(program);
+            program.falls_asleep(
+                || meet(&sleeps),
+                |program| does(program, Begins::GoesOn(FOREVER)),
+            );
+            after(program)
+        }
+    })
+}
+#[test]
+fn a_writer_that_goes_on_lines_up() {
+    goes_on_behind(
+        "a_writer_that_goes_on_lines_up",
+        FULL,
+        |program, begins| {
+            let letter = b'a' + program.cpu as u8;
+            program.writes(begins, letter, 1)
+        },
+        |program| assert_eq!(program.reads(Begins::New, FULL).len(), FULL),
+        |program| {
+            assert_eq!(program.pages(), 2, "a page for each");
+            assert_eq!(program.reads(Begins::New, FULL), *b"ab")
+        },
+    )
+}
+#[test]
+fn a_reader_that_goes_on_lines_up() {
+    goes_on_behind(
+        "a_reader_that_goes_on_lines_up",
+        0,
+        |program, begins| {
+            let letter = b'a' + program.cpu as u8;
+            assert_eq!(program.reads(begins, 1), [letter], "whose byte it is")
+        },
+        |program| {
+            program.writes(Begins::New, b'a', 1);
+            program.writes(Begins::New, b'b', 1)
+        },
+        |_| (),
+    )
+}

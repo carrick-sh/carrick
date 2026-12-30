@@ -9,20 +9,23 @@
 //! - **A page's piece goes in whole or not at all,** and comes out so too. If the program's memory ends in the middle,
 //!   what went before counts.
 //!
-//! **[`neutral`] has the pipe itself:** its pages, whose turn it is, and who waits. Here is what Linux makes of that: its numbers, flags and
+//! **The core has the pipe itself,** [`carrick_kernel::pipe`]: its pages, whose turn it is, and who waits. Here is what Linux makes of that: its numbers, flags and
 //! errors, SIGPIPE, how large a pipe may be, and what poll(2) says.
 //!
 //! `docs/design/SLICE2.md`, 2.5, says what we tried before, and what Linux does.
 use crate::{
     Arg, CpuOf, LinuxRegs, Place, arguments,
     descriptors::{Descriptor, FileFlags, OpenFile, What},
-    fewer_in_the_model, files,
+    files,
     linux::{Early, LinuxThread},
     signal::{self, NotYet},
     write,
 };
 use carrick_arch::{Arch, Pages};
-use carrick_kernel::{Cx, StreamEnd};
+use carrick_kernel::{
+    Cx, StreamEnd,
+    pipe::{self, Awaits, Begins, End, Moved, NoRoom, Reader, Seen, There, Writer},
+};
 use carrick_linux_abi::{
     Access, CloseOnExec, ControlNumber, Cpu, Errno, Fd, FdWord, OpenFlag, PipeFlags, PipeSize,
     PollEvent, PollEvents,
@@ -30,11 +33,9 @@ use carrick_linux_abi::{
 use carrick_mem::{Ref, Sys, TakeError, Tally, Transfer, UserRange};
 use carrick_sync::{
     At, Current, Drain, Ended, Law, Level, Locked, MayWaitForever, ObjectL, SizeL, Top, Until,
+    Watch,
 };
-use carrick_wire::{must, wrong};
-use neutral::{Awaits, Begins, End, Moved, NoRoom, Reader, Seen, There, Writer};
-
-mod neutral;
+use carrick_wire::{check, must, wrong};
 
 /// No other pipe of this kernel ever had this number.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -45,13 +46,13 @@ impl Law for PipeId {
 }
 /// Where all of Linux's pipes come from.
 pub(crate) struct Pipes<S: Sys> {
-    all: neutral::Pipes<S>,
+    all: pipe::Pipes<S>,
     next: Locked<PipeId, ObjectL, S>,
 }
 impl<S: Sys> Default for Pipes<S> {
     fn default() -> Self {
         Pipes {
-            all: neutral::Pipes::default(),
+            all: pipe::Pipes::default(),
             next: Locked::new(PipeId(0)),
         }
     }
@@ -80,13 +81,14 @@ struct Polled {
     /// The other side's last end is closed.
     gone: PollEvent,
 }
-impl Seen {
-    fn polled(self, Polled { there, gone }: Polled) -> PollEvents {
-        let found = match self.there {
+impl Polled {
+    fn of(self, seen: Seen) -> PollEvents {
+        let Polled { there, gone } = self;
+        let found = match seen.there {
             There::Something => there,
             There::Nothing => PollEvents::NONE,
         };
-        if self.others_gone {
+        if seen.others_gone {
             if wrong!(PollHidesBytesAfterHangUp) {
                 PollEvents::NONE.with(gone)
             } else {
@@ -97,14 +99,17 @@ impl Seen {
         }
     }
 }
-/// Until when somebody sleeps who polls for `wanted`.
-fn awaits(says: &Polled, wanted: PollEvents) -> Awaits {
-    let asks = says.there.only(wanted) != PollEvents::NONE;
-    if asks || wrong!(APollForTheEndHearsOfBytes) {
-        Awaits::Something
-    } else {
-        Awaits::TheEnd
+/// Until when somebody sleeps for whom this counts. `None` if nothing of it ever comes.
+fn awaits(says: &Polled, counts: PollEvents) -> Option<Awaits> {
+    if says.there.only(counts) != PollEvents::NONE || wrong!(APollForTheEndHearsOfBytes) {
+        // The end wakes them too, so it has to count, or they would never sleep.
+        check(
+            counts.has(says.gone),
+            "somebody waits for bytes or room, and not for the end",
+        );
+        return Some(Awaits::Something);
     }
+    counts.has(says.gone).then_some(Awaits::TheEnd)
 }
 
 /// Why a pipe took or gave nothing.
@@ -135,8 +140,8 @@ impl PipeEnd {
 /// Bare: a count of bytes.
 fn so_far(Moved { bytes, end }: Moved) -> Result<usize, PipeEnd> {
     let why = match end {
-        // A write that pauses isn't over, and says so before it comes here.
-        End::Done | End::Pause => return Ok(bytes),
+        // A write that pauses isn't over, and says so before it comes here. A reader's end is a count of 0.
+        End::Done | End::Pause | End::NobodyWrites => return Ok(bytes),
         End::Ended(why @ (StreamEnd::NoMemory | StreamEnd::Ended(Ended::Killed(_))))
             if !wrong!(ACountHidesTheEnd) =>
         {
@@ -173,7 +178,7 @@ impl<S: Sys> Reading<S> {
         to: &mut Transfer<'_, S, impl Iterator<Item = UserRange>>,
         until: impl Fn(&mut At<'_, SizeL>) -> Option<Until>,
     ) -> Result<usize, PipeEnd> {
-        so_far(self.end.read(at, me, to, until))
+        so_far(self.end.read(at, me, to, Begins::New, until))
     }
     const POLLED: Polled = Polled {
         there: PollEvent::IN.with(PollEvent::RDNORM),
@@ -181,19 +186,15 @@ impl<S: Sys> Reading<S> {
     };
     /// What poll(2) finds.
     pub(crate) fn look<H: Level>(&self, at: &mut At<'_, H>) -> PollEvents {
-        self.end.look(at).polled(Self::POLLED)
+        Self::POLLED.of(self.end.look(at))
     }
-    /// Sleeps until poll(2) finds something of `wanted` or the end, and says all that it finds then.
-    pub(crate) fn polls(
-        &self,
-        at: &mut At<'_, Top>,
-        me: &Current<'_, S>,
-        wanted: PollEvents,
-        until: Until,
-    ) -> Result<PollEvents, Ended> {
-        let awaits = awaits(&Self::POLLED, wanted);
-        let seen = self.end.watches(at, me, awaits, until)?;
-        Ok(seen.polled(Self::POLLED))
+    /// Wakes whoever waits once poll(2) finds something of what counts here. `None` if it never does.
+    pub(crate) fn watch<'a>(
+        &'a self,
+        me: &Current<'a, S>,
+        counts: PollEvents,
+    ) -> Option<Watch<'a, Seen, ObjectL, S>> {
+        Some(self.end.watch(me, awaits(&Self::POLLED, counts)?))
     }
     pub(crate) fn close(&self, at: &mut At<'_, Drain>) {
         self.end.close(at)
@@ -241,7 +242,12 @@ impl<S: Sys> Writing<S> {
         match end {
             End::Pause => return Ok(None),
             End::NobodyReads if bytes == 0 || !wrong!(ACountHidesABrokenPipe) => nobody_reads(at),
-            End::NobodyReads | End::Done | End::WouldWait | End::NoPage | End::Ended(_) => {}
+            End::NobodyReads
+            | End::NobodyWrites
+            | End::Done
+            | End::WouldWait
+            | End::NoPage
+            | End::Ended(_) => {}
         }
         so_far(Moved { bytes: *done, end }).map(Some)
     }
@@ -251,19 +257,15 @@ impl<S: Sys> Writing<S> {
     };
     /// What poll(2) finds.
     pub(crate) fn look<H: Level>(&self, at: &mut At<'_, H>) -> PollEvents {
-        self.end.look(at).polled(Self::POLLED)
+        Self::POLLED.of(self.end.look(at))
     }
-    /// As for a [reading end](Reading::polls).
-    pub(crate) fn polls(
-        &self,
-        at: &mut At<'_, Top>,
-        me: &Current<'_, S>,
-        wanted: PollEvents,
-        until: Until,
-    ) -> Result<PollEvents, Ended> {
-        let awaits = awaits(&Self::POLLED, wanted);
-        let seen = self.end.watches(at, me, awaits, until)?;
-        Ok(seen.polled(Self::POLLED))
+    /// As for a [reading end](Reading::watch).
+    pub(crate) fn watch<'a>(
+        &'a self,
+        me: &Current<'a, S>,
+        counts: PollEvents,
+    ) -> Option<Watch<'a, Seen, ObjectL, S>> {
+        Some(self.end.watch(me, awaits(&Self::POLLED, counts)?))
     }
     pub(crate) fn close(&self, at: &mut At<'_, Drain>) {
         self.end.close(at)
@@ -316,7 +318,7 @@ pub(crate) fn set_size<S: Sys>(
         why.early(cx, me).without_a_signal()
     })
 }
-fn pipe_of<S: Sys>(file: &OpenFile<S>) -> Result<&neutral::Pipe<S>, Early> {
+fn pipe_of<S: Sys>(file: &OpenFile<S>) -> Result<&pipe::Pipe<S>, Early> {
     match file.what() {
         What::Reading(reading) => Ok(reading.end.pipe()),
         What::Writing(writing) => Ok(writing.end.pipe()),
@@ -416,7 +418,5 @@ fn new_pipe<S: Sys>(
     )
 }
 
-#[cfg(test)]
-mod model;
 #[cfg(test)]
 mod tests;

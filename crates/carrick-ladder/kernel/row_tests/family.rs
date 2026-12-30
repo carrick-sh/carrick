@@ -2,6 +2,7 @@
 //! thread runs each.
 use super::*;
 use carrick_kernel::ForkReady;
+use carrick_kernel::Named;
 use carrick_ladder::{
     hoard::{ENOUGH, Free, Hoard, SIZES},
     toy::{EXIT, PASS, ToyRegs},
@@ -399,10 +400,10 @@ impl Kin {
         panic!("nobody else has had this CPU")
     }
 }
+impl Named for Kin {
+    const NAME: PersonalityName = KIN;
+}
 impl Personality<Machine> for Kin {
-    fn name(&self) -> PersonalityName {
-        KIN
-    }
     fn admit(
         &'static self,
         at: &mut At<'_, Top>,

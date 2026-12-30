@@ -1179,7 +1179,9 @@ pub fn every_mistake() -> Vec<Planted> {
         carrick_cpu_arm64::mistakes::MISTAKES,
         carrick_cpu_model::mistakes::MISTAKES,
         carrick_cpu_x86::mistakes::MISTAKES,
+        carrick_d::mistakes::MISTAKES,
         carrick_files::mistakes::MISTAKES,
+        carrick_frames::mistakes::MISTAKES,
         carrick_guest_linux::mistakes::MISTAKES,
         carrick_hvf::mistakes::MISTAKES,
         carrick_kernel::mistakes::MISTAKES,
@@ -1196,6 +1198,7 @@ pub fn every_mistake() -> Vec<Planted> {
         carrick_soft_arm64::mistakes::MISTAKES,
         carrick_soft_x86::mistakes::MISTAKES,
         carrick_sync::mistakes::MISTAKES,
+        carrick_toy::mistakes::MISTAKES,
         carrick_wire::mistakes::MISTAKES,
         loom::mistakes::MISTAKES,
     ]
@@ -1223,6 +1226,29 @@ const fn slow(first: &'static str, secs: u64) -> Slow {
         first,
         takes: Duration::from_secs(secs),
     }
+}
+/// The tests that may take longer than all others, and how many times as long. Each says what it took: AGENTS.md wants a warning at 60% of
+/// the limit, so a test belongs here once it comes near that and can't be made shorter.
+pub const LONGER: &[(&str, u32)] = &[
+    // It takes all of its 93,024 orders. On GitHub's machines that was 201 s, 241 s, and once not done after 300 s. On ours it's 228 s.
+    (
+        "carrick-guest-linux names::ships::a_name_beside_a_fork_elsewhere",
+        2,
+    ),
+];
+/// Those of `longer` that no mistake names any more.
+pub fn long_no_more(all: &[Planted], longer: &[(&str, u32)]) -> Vec<String> {
+    let is_named =
+        |test: &str| (all.iter()).any(|it| it.tests.iter().any(|named| named.test == test));
+    let gone = longer.iter().filter(|(test, _)| !is_named(test));
+    gone.map(|(test, _)| format!("`LONGER` has {test:?}, and no mistake names that test"))
+        .collect()
+}
+/// How long this test may take, if all others may take `usual`.
+pub fn limit_of(test: &str, usual: Duration) -> Duration {
+    let its = LONGER.iter().find(|(name, _)| *name == test);
+    its.filter(|_| !wrong!(NobodyMayTakeLonger))
+        .map_or(usual, |(_, times)| usual * *times)
 }
 /// The ones that take a quarter of a minute or more: what two runs took on average (#4994). A part that gets two of the first few
 /// ends last. The runner says how long they take now. An old number only makes the parts less even.
