@@ -23,8 +23,7 @@ use std::{
     fs,
     io::{Read, Write},
     os::unix::process::{CommandExt, ExitStatusExt},
-    path::PathBuf,
-    process::{Command, Stdio as OsStdio},
+    process::Stdio as OsStdio,
     sync::{Arc, mpsc},
     thread,
     time::{Duration, Instant},
@@ -1670,11 +1669,16 @@ pub fn classify_diff(
     }
 }
 
+/// The program that makes the calls of a sequence.
+#[cfg(target_os = "linux")]
+pub const PLAY: Spec = Spec {
+    name: "play",
+    kind: ProgramKind::Linux,
+};
 #[cfg(target_os = "linux")]
 pub struct PlayRunner {
     arch: TargetArch,
     image: carrick_linux::Image,
-    native_path: PathBuf,
     machine: Option<Machine>,
     kernel: Vec<u8>,
 }
@@ -1803,19 +1807,15 @@ impl PlayRunner {
 
     fn without_machine(kernel: Vec<u8>) -> Result<PlayRunner, String> {
         let arch = TargetArch::host().ok_or_else(|| "unsupported host arch".to_owned())?;
-        let spec = Spec {
-            name: "play",
-            kind: ProgramKind::Linux,
-        };
-        let native_path = programs::committed_path(&spec, arch);
-        let elf_bytes = programs::committed_bytes(&spec, arch)
+        // Without real Linux there is nothing to compare with.
+        programs::starts_here(&PLAY, arch).map_err(|why| why.to_string())?;
+        let elf_bytes = programs::committed_bytes(&PLAY, arch)
             .map_err(|e| format!("read committed play binary: {e}"))?;
 
         let image = image_of(vec![runs("play", elf_bytes)]);
         Ok(PlayRunner {
             arch,
             image,
-            native_path,
             machine: None,
             kernel,
         })
@@ -1840,7 +1840,8 @@ impl PlayRunner {
 
     fn run_native_once(&self, input: &[u8]) -> Result<RunOutcome, String> {
         const RLIMIT_NOFILE: i32 = 7;
-        let mut cmd = Command::new(&self.native_path);
+        let cmd = programs::starts_here(&PLAY, self.arch);
+        let mut cmd = cmd.map_err(|why| why.to_string())?;
         cmd.stdin(OsStdio::piped())
             .stdout(OsStdio::piped())
             .stderr(OsStdio::null());

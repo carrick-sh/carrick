@@ -68,7 +68,8 @@ carrick_wire::mistakes! {
     FcntlDupLooksUpTwice => ["carrick-guest-linux files::tests::one_lookup::fcntl_dupfd_looks_up_once"
         says "F_DUPFD returned EMFILE after fd was closed"];
     /// `fcntl(F_GETFL)` forgets `O_APPEND`.
-    GetFlForgetsAppend => ["carrick-ladder fixed_seeds_match_linux" says "fixed seed mismatch"] only_on "x86_64";
+    GetFlForgetsAppend => ["carrick-ladder fixed_seeds_match_linux" says "fixed seed mismatch" only_on "github"]
+        only_on "x86_64";
     /// `read` looks up its descriptor number again after waiting, reading from a newly opened pipe.
     ReadLooksUpFdAgain => ["carrick-ladder meetings::a_call_keeps_its_file_after_close_and_reuse"
         says "the read got a byte from the new pipe"];
