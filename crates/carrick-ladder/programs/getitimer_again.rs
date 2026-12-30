@@ -107,6 +107,10 @@ fn a_call_takes_it(action: Action) {
     for _ in 0..3 {
         say(b"  a call takes ", takes_an_alarm())
     }
+    // It may have come once more before it's off, and then the call below would take that one. `sigaction` throws it away.
+    Timer::NONE.set();
+    Action::plain(IGNORE).set(SIGALRM);
+    action.set(SIGALRM);
     Timer::SOON_AND_IN_AN_HOUR.set();
     say(b"  a call takes ", takes_an_alarm());
     say_whether_it_goes_on();
