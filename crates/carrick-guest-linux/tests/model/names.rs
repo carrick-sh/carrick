@@ -5,9 +5,9 @@
 //! The first thread's end is only what the signals see of it. How a thread waits until it's the only one is in `threads.rs`.
 use super::{
     family::{Its, all_but_leave, holds_back, leaves, leaves_now, runs, usual, who_is},
-    linux_family::{Begins, Called, Got, Member},
+    linux_family::{Begins, Called, Goes, Got, Member},
     machine::{beside, join_all, run_the_last, takes_attention},
-    platform::{Loom, top, whole},
+    platform::{Loom, drain, top, whole},
     signal::{Nth, Numbered, To},
 };
 use carrick_kernel::Cx;
@@ -154,15 +154,20 @@ fn a_name_beside_a_fork_elsewhere<const SHIPS: bool>() {
         member.gave_out_last(&mut cx.at, elsewhere.pid());
         let new = Rc::new(RefCell::new(None));
         let (takes, has) = (elsewhere.clone(), new.clone());
-        // That comes first: it's about this process's signals, and whoever takes a number doesn't look at them.
+        // That comes first: it's about this process's signals, and whoever takes a number doesn't look at them. All locks are one for the model,
+        // so each hold beside the other CPU makes many more orders.
         (member.signals).thread_goes_alone(&mut cx.at.lend(), Nth::FIRST, Numbered::AsItsProcess);
+        member.takes_no_more(&mut cx.at.lend(), other.nth(), Goes::ItAlone);
+        // The memory that all of this has left goes back now.
+        drain();
         beside::<SHIPS>(move || {
             let expects = takes.expects_a_thread(&mut top(), Begins::AtOnce);
             *has.borrow_mut() = expects.ok()
         });
         let named = member.gives_its_name_unproven(&mut cx.at, &other);
         assert_eq!(named, Ok(()), "it's another thread of this process");
-        member.thread_goes_alone(&mut cx.at.lend(), &other);
+        let goes = member.thread_goes(&mut cx.at.lend(), &other, Goes::ItAlone);
+        assert_eq!(goes.err(), None, "it has no children");
         join_all::<SHIPS>();
         let (new, _) = new.take().expect("there is memory");
         assert!(new.tid() >= old, "the next number that is free");
