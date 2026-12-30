@@ -900,6 +900,31 @@ fn whoever_leaves_looks_at_one() {
     }
 }
 
+/// Many sleep until later at one clock, and each came for a later time than the one before. One comes for a time before theirs, one for a time after,
+/// and some for a time in between. Each looks at 18 at most to find its place, and at one more to see whether that one may go.
+#[test]
+fn whoever_comes_to_a_long_clock_looks_at_few() {
+    const MANY: u64 = 7_000;
+    let clock = Kept::new(Timers::<Alone>::new(Clock::new(Ticks(0))));
+    let all = Kept::new((0..MANY).map(|_| Sleeper::new()).collect::<Vec<_>>());
+    for (one, time) in all.iter().zip(1..) {
+        assert!(one.as_ref().waits(&clock, Ticks(10 * time)))
+    }
+    let most = [1, 10, 10 * MANY / 2, 10 * MANY / 3 + 1, 10 * MANY + 1].map(|time| {
+        let new = Sleeper::new();
+        let looks = looks(|| assert!(new.as_ref().waits(&clock, Ticks(time))));
+        new.is_told();
+        assert!(!new.as_ref().goes());
+        looks
+    });
+    let most = most.into_iter().max();
+    assert!(most <= Some(19), "how many it looks at: {most:?}");
+    for one in all.iter() {
+        one.is_told();
+        assert!(!one.as_ref().goes())
+    }
+}
+
 /// A queue in the order of what they want: whoever wants less goes in front of those who are there.
 #[derive(Default)]
 struct InOrder;

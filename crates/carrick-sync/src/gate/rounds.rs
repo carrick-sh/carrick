@@ -5,7 +5,10 @@
 //! that are old stand in front: whoever joins has looked, and whoever is looked at and can't go goes to the back. So a change makes everybody
 //! old by counting one up, and nobody has to remember where a hold has stopped.
 use super::*;
-use crate::{ChangeL, DrainList, Law};
+use crate::{
+    ChangeL, DrainList, Law,
+    tree::{Order, Sorted, Unsorted},
+};
 use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 /// Which change of a gate. None has the first number, so nobody is old at a gate that hasn't changed yet.
@@ -19,10 +22,21 @@ pub trait Beside: Sync + Default {
     type Seen: Copy + Default + PartialEq;
     /// What somebody notes who has just looked.
     fn now(&self) -> Self::Seen;
+    /// Whether a tree says where a new one stands: [`Sorted`](crate::Sorted), or [`Unsorted`](crate::Unsorted).
+    type Order: Order;
 }
 impl Beside for () {
     type Seen = ();
     fn now(&self) {}
+    type Order = Unsorted;
+}
+/// For a state whose queue has an order: a tree through the queue says where a new one stands. So however many wait, whoever comes looks at few.
+#[derive(Debug, Default)]
+pub struct InOrder;
+impl Beside for InOrder {
+    type Seen = ();
+    fn now(&self) {}
+    type Order = Sorted;
 }
 /// Beside a gate's lock, in the [`Shared`](State::Shared) of a state that [`OnlyLooks`]. So no other gate pays for it.
 ///
@@ -35,6 +49,7 @@ impl Beside for Rounds {
     fn now(&self) -> RoundNr {
         RoundNr(self.0.load(Relaxed))
     }
+    type Order = Unsorted;
 }
 impl Counts for Rounds {
     fn next(&self) -> RoundNr {
@@ -48,6 +63,7 @@ impl Counts for Rounds {
 #[derive(Debug, Default)]
 pub struct AlsoInRounds(Rounds);
 impl Beside for AlsoInRounds {
+    type Order = Unsorted;
     type Seen = RoundNr;
     fn now(&self) -> RoundNr {
         self.0.now()

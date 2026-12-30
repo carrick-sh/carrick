@@ -25,7 +25,8 @@ use core::{
 pub(crate) mod looks;
 mod rounds;
 pub use rounds::{
-    A_PORTION, AlsoInRounds, Beside, Counts, InRounds, Left, OnlyLooks, Round, RoundNr, Rounds,
+    A_PORTION, AlsoInRounds, Beside, Counts, InOrder, InRounds, Left, OnlyLooks, Round, RoundNr,
+    Rounds,
 };
 
 /// Whether a gate's queue still holds any waiter when a hold ends.
@@ -326,43 +327,28 @@ impl<T: State, L: Spin, P: Platform> Waiting<T, L, P> {
     /// # Safety
     /// As for `queue_up`. `place` has its waiter and its home already.
     unsafe fn link(&mut self, home: &Gate<T, L, P>, place: &Place<T, L, P>, want: T::Want) {
-        if let Some(deadline) = as_ticks::<T>(&want)
-            && !wrong!(TickLooksAtOne)
-        {
-            // Check the front first so an earlier deadline is O(1); otherwise scan from the back
-            // so appending a later deadline is O(1) and equal deadlines stay FIFO.
-            let before_first = self.queue.first().is_some_and(|f| {
-                // SAFETY: we hold the lock, and `f` is in our queue.
-                let (_, its) = unsafe { f.waiter() };
-                as_ticks::<T>(&its).is_some_and(|d| deadline < d)
-            });
-            let prev = if before_first {
-                None
-            } else if wrong!(TimerMiddleToBack) {
-                self.queue.tail()
-            } else {
-                let mut prev = self.queue.tail();
-                while let Some(p) = prev {
-                    // SAFETY: we hold the lock, and `p` is in our queue.
-                    let (_, its) = unsafe { p.waiter() };
-                    if as_ticks::<T>(&its).is_some_and(|d| {
-                        d < deadline || d == deadline && !wrong!(EqualTimerGoesFirst)
-                    }) {
-                        break;
-                    }
-                    prev = self.queue.before(p);
+        if let Some(deadline) = as_ticks::<T>(&want) {
+            let was_empty = self.queue.is_empty();
+            let is_behind = |it: &Place<T, L, P>| {
+                if wrong!(TickLooksAtOne) {
+                    return false;
                 }
-                prev
+                // SAFETY: we hold the lock, and it is in our queue.
+                let (_, its) = unsafe { it.waiter() };
+                as_ticks::<T>(&its).is_some_and(|its| {
+                    let is_later = deadline < its || deadline == its && wrong!(EqualTimerGoesFirst);
+                    is_later && !wrong!(TimerMiddleToBack)
+                })
             };
+            // SAFETY: the caller's.
+            let is_first = unsafe { self.queue.insert_in_order(place, is_behind) };
             // If it's ready, the caller settles it now.
-            let first = prev.is_none() && !self.state.ready(&home.shared, &want);
-            let alarm = if first && (self.queue.is_empty() || !wrong!(OnlyTheFirstTimeTells)) {
+            let first = is_first && !self.state.ready(&home.shared, &want);
+            let alarm = if first && (was_empty || !wrong!(OnlyTheFirstTimeTells)) {
                 AlarmIs::TooLate
             } else {
                 AlarmIs::Right
             };
-            // SAFETY: the caller's.
-            unsafe { self.queue.insert_after(prev, place) };
             if let Some(clock) = (home as &dyn Any).downcast_ref::<Timers<P>>() {
                 P::time_was_set(clock, alarm)
             }
@@ -649,6 +635,10 @@ impl<T: State, L: Spin, P: Platform> Waiting<T, L, P> {
             long += 1;
             next = self.queue.after(place);
         }
+        check(
+            self.queue.is_as_its_tree(),
+            "I17: a queue's tree isn't its queue",
+        );
         check(
             !T::KNOWS_ITS_LINE || self.state.in_line() == long,
             "I14: a state is wrong about who waits for it",
@@ -1758,16 +1748,16 @@ impl Clock {
     }
 }
 impl State for Clock {
-    type Shared = ();
+    type Shared = InOrder;
     type Want = Ticks;
     /// What this clock showed then. It's no earlier than the deadline.
     type Got = Ticks;
     const NAME: &'static str = "the clock";
     const TELLS_THE_TIME: bool = true;
-    fn ready(&self, _: &(), deadline: &Ticks) -> bool {
+    fn ready(&self, _: &InOrder, deadline: &Ticks) -> bool {
         self.now >= *deadline
     }
-    fn take(&mut self, _: &(), _: &Ticks) -> Ticks {
+    fn take(&mut self, _: &InOrder, _: &Ticks) -> Ticks {
         self.now
     }
 }
