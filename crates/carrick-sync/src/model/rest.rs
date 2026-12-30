@@ -259,9 +259,10 @@ fn a_wake_before_it_rearms<const SHIPS: bool>(waits_again: bool) {
         });
         assert!(got.is_ok(), "it got a token");
         if waits_again {
-            adds(&tokens, &mut top());
+            // Nothing is there for it, so it looks at what has been posted.
+            w.kill(0);
             let again = tokens.wait(&mut top(), &me, (), FOREVER);
-            assert!(again.is_ok(), "nobody has killed it")
+            assert!(matches!(again, Err(Ended::Killed(_))), "{again:?}")
         } else {
             assert!(me.word().last().is_none(), "its word still names a place that has gone")
         }
