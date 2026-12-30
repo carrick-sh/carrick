@@ -12,9 +12,15 @@ use crate::{
 };
 use carrick_arch::{PAGE, Pages, Rights, UserVa, VaRange};
 use carrick_mem::{MapError, Mapped, Mark, NewMapping, Ref, Space, Tally, Transfer, UserRange};
-use carrick_sync::{At, Current, Ended, SizeL, Until};
+use carrick_sync::{At, Current, Ended, SizeL, Until, Watched, wait_any};
 use carrick_wire::Racy;
-use std::{boxed::Box, sync::Arc, vec, vec::Vec};
+use std::{
+    boxed::Box,
+    pin::{Pin, pin},
+    sync::Arc,
+    vec,
+    vec::Vec,
+};
 
 crate::scenarios! {
     the_last_writer_goes = the_last_writer_goes::<SHIPS>, Some(2);
@@ -22,6 +28,8 @@ crate::scenarios! {
     // With two switches, each of these takes more than a minute.
     one_in_line_is_killed = one_in_line_is_killed::<SHIPS>, Some(1);
     a_watcher_beside_a_reader = a_watcher_beside_a_reader::<SHIPS>, Some(1);
+    a_poller_beside_a_reader = a_poller_beside_a_reader::<SHIPS>, Some(1);
+    one_thread_at_two_pipes = one_thread_at_two_pipes::<SHIPS>, Some(1);
     a_pause_beside_the_others = a_pause_beside_the_others::<SHIPS>, Some(2);
 }
 
@@ -121,6 +129,14 @@ struct Scenario<const SHIPS: bool> {
 }
 /// Three programs, and a pipe with room for one page. This CPU has the first one.
 fn begins<const SHIPS: bool>() -> (&'static World<SHIPS>, Scenario<SHIPS>) {
+    let (world, first, _) = begins_with_two::<SHIPS>(1);
+    (world, first)
+}
+type Ends<const SHIPS: bool> = (Reader<S<SHIPS>>, Writer<S<SHIPS>>);
+/// The same, and with 2 there is another pipe.
+fn begins_with_two<const SHIPS: bool>(
+    pipes_in_all: usize,
+) -> (&'static World<SHIPS>, Scenario<SHIPS>, Option<Ends<SHIPS>>) {
     start_with::<SHIPS>(1024, |_, _| Ok(()));
     have_pages();
     // They stay until the next order has begun, as the machine does.
@@ -129,14 +145,16 @@ fn begins<const SHIPS: bool>() -> (&'static World<SHIPS>, Scenario<SHIPS>) {
     runs(world.me(0));
     let programs = [0, 1, 2].map(|n| Program::new(world, n));
     let by = Tally::new(&mut top()).expect("there is memory");
-    let (reader, writer) = (pipes.open(&mut top(), Pages(1), &by)).expect("there is memory");
+    let opens = || (pipes.open(&mut top(), Pages(1), &by)).expect("there is memory");
+    let (reader, writer) = opens();
+    let another = (pipes_in_all == 2).then(opens);
     drains::<SHIPS>();
     let scenario = Scenario {
         programs,
         reader,
         writer,
     };
-    (world, scenario)
+    (world, scenario, another)
 }
 fn drains<const SHIPS: bool>() {
     drain_here::<S<SHIPS>>(&mut top().lend())
@@ -244,8 +262,11 @@ fn a_watcher_beside_a_reader<const SHIPS: bool>() {
     let [its, another] = [reader.clone(), reader.clone()];
     beside::<SHIPS>(move || {
         runs(world.me(1));
-        let seen = its.watches(&mut top(), &second.me, Awaits::TheEnd, Until::default());
-        let seen = seen.expect("nobody ends it");
+        let watch = pin!(its.watch(&second.me, Awaits::TheEnd));
+        let set = [watch.as_ref() as Pin<&dyn Watched<_>>];
+        let came = wait_any(&mut top(), &second.me, &set, Until::default());
+        assert_eq!(came.expect("nobody ends it"), 0);
+        let seen = its.look(&mut top());
         assert!(seen.others_gone, "it wakes for a byte");
         assert!(seen.there == There::Something, "a byte is left");
         drop((second, its));
@@ -264,6 +285,101 @@ fn a_watcher_beside_a_reader<const SHIPS: bool>() {
     writer.close(&mut top().lend());
     join_all::<SHIPS>();
     over::<SHIPS>((first, reader, writer))
+}
+/// One waits for bytes as `poll` does, and one reads. They may sleep in any order, and a byte comes. The reader gets it, also if the other one is
+/// in front. That one may find it gone, and then it hears of the next.
+fn a_poller_beside_a_reader<const SHIPS: bool>() {
+    let (world, all) = begins::<SHIPS>();
+    let Scenario {
+        programs: [first, second, third],
+        reader,
+        writer,
+    } = all;
+    let reader = Arc::new(reader);
+    let [its, another] = [reader.clone(), reader.clone()];
+    beside::<SHIPS>(move || {
+        runs(world.me(1));
+        while its.look(&mut top()).there != There::Something {
+            let watch = pin!(its.watch(&second.me, Awaits::Something));
+            let set = [watch.as_ref() as Pin<&dyn Watched<_>>];
+            let came = wait_any(&mut top(), &second.me, &set, Until::default());
+            assert_eq!(came.expect("nobody ends it"), 0)
+        }
+        drop((second, its));
+        drains::<SHIPS>()
+    });
+    beside::<SHIPS>(move || {
+        runs(world.me(2));
+        let Moved { bytes, end } = third.reads(&another, 1);
+        assert!(bytes == 1 && matches!(end, End::Done), "{bytes}: {end:?}");
+        reach::<SHIPS>(1);
+        drop((third, another));
+        drains::<SHIPS>()
+    });
+    first.writes(&writer, 1);
+    wait_for::<SHIPS>(1);
+    first.writes(&writer, 1);
+    join_all::<SHIPS>();
+    over::<SHIPS>((first, reader, writer))
+}
+/// One thread waits for bytes of one pipe and for room in another, as `poll` does: each wake says only that it has to look again. One program makes
+/// room, and another one brings a byte once the thread has heard of the room. So it hears of both, and not only of the first in its list.
+fn one_thread_at_two_pipes<const SHIPS: bool>() {
+    let (world, all, another) = begins_with_two::<SHIPS>(2);
+    let Scenario {
+        programs: [first, second, third],
+        reader,
+        writer,
+    } = all;
+    let (drained, full) = another.expect("there are two");
+    first.writes(&full, PAGE);
+    beside::<SHIPS>(move || {
+        runs(world.me(1));
+        wait_for::<SHIPS>(1);
+        let wrote = second.writes(&writer, 1);
+        assert!(matches!(wrote, End::Done), "{wrote:?}");
+        drop((second, writer));
+        drains::<SHIPS>()
+    });
+    beside::<SHIPS>(move || {
+        runs(world.me(2));
+        assert_eq!(third.reads(&drained, PAGE).bytes, PAGE);
+        // Without a reader there would be another reason to go on.
+        wait_for::<SHIPS>(2);
+        drop((third, drained));
+        drains::<SHIPS>()
+    });
+    let looks = || {
+        let seen = [reader.look(&mut top()), full.look(&mut top())];
+        seen.map(|seen| seen.there == There::Something)
+    };
+    let mut before = looks();
+    if before == [false, true] {
+        reach::<SHIPS>(1)
+    }
+    while before != [true; 2] {
+        let bytes = pin!(reader.watch(&first.me, Awaits::Something));
+        let room = pin!(full.watch(&first.me, Awaits::Something));
+        let both = [
+            bytes.as_ref() as Pin<&dyn Watched<_>>,
+            room.as_ref() as Pin<&dyn Watched<_>>,
+        ];
+        // Only at what isn't there yet.
+        let set = match before {
+            [false, false] => &both[..],
+            [true, _] => &both[1..],
+            [false, true] => &both[..1],
+        };
+        let came = wait_any(&mut top(), &first.me, set, Until::default());
+        assert!(came.is_ok(), "nobody ends it");
+        let now = looks();
+        assert_ne!(now, before, "a wake, and a look finds nothing new");
+        before = now;
+        reach::<SHIPS>(1)
+    }
+    reach::<SHIPS>(2);
+    join_all::<SHIPS>();
+    over::<SHIPS>((first, reader, full))
 }
 /// A long write pauses after its first page. Meanwhile it has neither the turn nor a place in the line: somebody else reads that page, and writes
 /// a byte. Then the long one goes on, beside a reader.
