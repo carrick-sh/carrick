@@ -12,6 +12,11 @@ pub const PROGRAM: Program = Program::manual(
                 "it polls /proc/<pid>/syscall and /proc/<pid>/stat until a sibling or child reaches its state",
             ),
             may_miss: &[SCHED_YIELD],
+            otherwise_on_linux: &[OlderLinux {
+                version: OlderLinuxVersion::new(6, 12),
+                archs: &[TargetArch::X86_64],
+                why: "Linux 6.12 keeps SigPnd on a zombie process and an exited leader; Linux 7.0 clears it",
+            }],
             ..Facts::of(Case::plain("proc_status"))
         },
         Facts {

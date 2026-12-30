@@ -290,13 +290,13 @@ fn write_made_up_one<S: Sys>(
     } else {
         heap.reserve(&mut cx.at, want).map_err(|_| Errno::ENOMEM)?;
         for _ in 0..want {
-            let _ = heap.push(0);
+            heap.push(0).map_err(|_| Errno::ENOMEM)?;
         }
         let (head, _) = split(piece, want);
-        let dst = Racy::of(&mut *heap);
+        let dst = Racy::of(&mut heap);
         let end = Transfer::new(&cx.space, head).get(&mut cx.at, &cx.me, &dst);
         end.map_err(|why| crate::args::not_copied(cx, why))?;
-        &*heap
+        &heap
     };
     place
         .write(cx, me, slice)

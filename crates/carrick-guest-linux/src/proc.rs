@@ -859,6 +859,11 @@ fn write_status_masks<S: Sys>(
     to: &mut Array<u8, S>,
 ) -> Result<(), FileEnd> {
     let zero = SignalSet::EMPTY;
+    let (sig_pnd, shd_pnd) = if wrong!(ProcStatusSwapsThreadAndSharedPending) {
+        (snap.shd_pnd, snap.sig_pnd)
+    } else {
+        (snap.sig_pnd, snap.shd_pnd)
+    };
     let masks = if wrong!(ProcStatusOmitsSignalMasks) {
         [
             (&b"\nSigPnd:\t"[..], zero),
@@ -867,18 +872,10 @@ fn write_status_masks<S: Sys>(
             (b"\nSigIgn:\t", zero),
             (b"\nSigCgt:\t", zero),
         ]
-    } else if wrong!(ProcStatusSwapsThreadAndSharedPending) {
-        [
-            (&b"\nSigPnd:\t"[..], snap.shd_pnd),
-            (b"\nShdPnd:\t", snap.sig_pnd),
-            (b"\nSigBlk:\t", snap.sig_blk),
-            (b"\nSigIgn:\t", snap.sig_ign),
-            (b"\nSigCgt:\t", snap.sig_cgt),
-        ]
     } else {
         [
-            (&b"\nSigPnd:\t"[..], snap.sig_pnd),
-            (b"\nShdPnd:\t", snap.shd_pnd),
+            (&b"\nSigPnd:\t"[..], sig_pnd),
+            (b"\nShdPnd:\t", shd_pnd),
             (b"\nSigBlk:\t", snap.sig_blk),
             (b"\nSigIgn:\t", snap.sig_ign),
             (b"\nSigCgt:\t", snap.sig_cgt),

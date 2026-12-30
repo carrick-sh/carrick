@@ -671,9 +671,10 @@ pub(crate) struct OfOne<S: Sys> {
     /// It has [handed its children over](OfProcess::hands_over), and is here only until those of them have heard of its end that want to. So it's nobody's
     /// heir, and wants nothing more itself.
     has_handed_over: bool,
-    /// `(for_thread, held_back)` saved when `begins_to_leave` clears the thread's masks so
-    /// `/proc/.../status` keeps reporting what the thread had at exit.
-    left_masks: Option<(SignalSet, SignalSet)>,
+    /// `held_back` saved when `begins_to_leave` sets it to `SignalSet::EVERY` so
+    /// `/proc/.../status` keeps reporting what the thread had blocked at exit.
+    /// (`for_thread` is flushed on exit, matching Linux 7.0.)
+    left_blk: Option<SignalSet>,
     /// It has an [alert](SIGNAL) and hasn't looked yet. A test without a kernel has no thread that would know.
     #[cfg(test)]
     is_told: core::cell::Cell<bool>,
@@ -719,7 +720,7 @@ impl<S: Sys> OfOne<S> {
             at_its_parents_end: AtItsParentsEnd(None),
             name,
             has_handed_over: false,
-            left_masks: None,
+            left_blk: None,
             #[cfg(test)]
             is_told: Default::default(),
         }
@@ -789,10 +790,8 @@ struct Signals<S: Sys> {
     the_first_ran_on: Option<CpuSet>,
     /// What the thread with the process's number was called, kept once that one has gone.
     the_first_name: ThreadName,
-    /// Thread-pending and blocked signal masks of the thread with the process's number, kept once
-    /// that one has gone so `/proc/<pid>/status` still reports them while siblings live or the
-    /// process is a zombie.
-    the_first_pnd: SignalSet,
+    /// Blocked signal mask of the thread with the process's number, kept once that one has gone
+    /// so `/proc/<pid>/status` still reports it while siblings live or the process is a zombie.
     the_first_blk: SignalSet,
 }
 /// How many signals have come to a process that were sent to many and that it has to take. A fork compares: if one has come since
@@ -969,7 +968,6 @@ impl<S: Sys> Signals<S> {
             count: 0,
             the_first_ran_on: None,
             the_first_name: ThreadName::new(&[]),
-            the_first_pnd: SignalSet::EMPTY,
             the_first_blk: SignalSet::EMPTY,
         })
     }
@@ -1953,19 +1951,17 @@ impl<S: Sys> OfProcess<S> {
         main: Nth,
     ) -> (ThreadName, SignalMasks) {
         self.all.with(at, |all, _| {
-            let (name, sig_pnd, sig_blk) = all.each.get(&main).map_or(
-                (all.the_first_name, all.the_first_pnd, all.the_first_blk),
-                |one| {
-                    let (sig_pnd, sig_blk) =
-                        one.left_masks.unwrap_or((one.for_thread, one.held_back));
-                    (one.name, sig_pnd, sig_blk)
-                },
-            );
+            let (name, sig_blk) = all
+                .each
+                .get(&main)
+                .map_or((all.the_first_name, all.the_first_blk), |one| {
+                    (one.name, one.left_blk.unwrap_or(one.held_back))
+                });
             let (sig_ign, sig_cgt) = all.actions.ignored_and_caught();
             (
                 name,
                 SignalMasks {
-                    sig_pnd,
+                    sig_pnd: SignalSet::EMPTY,
                     shd_pnd: all.for_process,
                     sig_blk,
                     sig_ign,
@@ -2026,13 +2022,13 @@ impl<S: Sys> OfProcess<S> {
             let waiting = one.runs.as_ref().is_some_and(|thread| thread.is_waiting());
             let leader_gone = all.each.get(&main).is_none();
             let (sig_ign, sig_cgt) = all.actions.ignored_and_caught();
-            let (sig_pnd, sig_blk) = one.left_masks.unwrap_or((one.for_thread, one.held_back));
+            let sig_blk = one.left_blk.unwrap_or(one.held_back);
             Some(ThreadStatus {
                 name: one.name,
                 waiting,
                 threads: all.count.saturating_add(u32::from(leader_gone)),
                 masks: SignalMasks {
-                    sig_pnd,
+                    sig_pnd: one.for_thread,
                     shd_pnd: all.for_process,
                     sig_blk,
                     sig_ign,
@@ -2045,17 +2041,17 @@ impl<S: Sys> OfProcess<S> {
     pub(crate) fn exited_leader_status(&self, at: &mut At<'_, FamilyL>) -> ThreadStatus {
         self.all.with(at, |all, _| {
             let (sig_ign, sig_cgt) = all.actions.ignored_and_caught();
-            let (sig_pnd, sig_blk) = if wrong!(ProcStatusZombieZeroMasks) {
-                (SignalSet::EMPTY, SignalSet::EMPTY)
+            let sig_blk = if wrong!(ProcStatusZombieZeroMasks) {
+                SignalSet::EMPTY
             } else {
-                (all.the_first_pnd, all.the_first_blk)
+                all.the_first_blk
             };
             ThreadStatus {
                 name: all.the_first_name,
                 waiting: false,
                 threads: all.count.saturating_add(1),
                 masks: SignalMasks {
-                    sig_pnd,
+                    sig_pnd: SignalSet::EMPTY,
                     shd_pnd: all.for_process,
                     sig_blk,
                     sig_ign,
@@ -2070,14 +2066,14 @@ impl<S: Sys> OfProcess<S> {
         &self,
         at: &mut At<'_, H>,
         nth: Nth,
-        is_leader: bool,
+        numbered: Numbered,
         name: ThreadName,
     ) -> bool {
         self.all.with(at, |all, _| {
             if let Some(one) = all.each.get_mut(&nth) {
                 one.name = name;
                 true
-            } else if is_leader {
+            } else if numbered == Numbered::AsItsProcess {
                 all.the_first_name = name;
                 true
             } else {
@@ -2197,8 +2193,8 @@ impl<S: Sys> OfProcess<S> {
                 return Phase::Over;
             };
             let before = one.held_back;
-            if one.left_masks.is_none() {
-                one.left_masks = Some((one.for_thread, before));
+            if one.left_blk.is_none() {
+                one.left_blk = Some(before);
             }
             if !wrong!(TheDeadStillAnswer) {
                 one.held_back = SignalSet::EVERY
@@ -2247,10 +2243,7 @@ impl<S: Sys> OfProcess<S> {
                 all.count = all.count.saturating_sub(1);
                 if numbered == Numbered::AsItsProcess {
                     all.the_first_name = gone.name;
-                    let (sig_pnd, sig_blk) =
-                        gone.left_masks.unwrap_or((gone.for_thread, gone.held_back));
-                    all.the_first_pnd = sig_pnd;
-                    all.the_first_blk = sig_blk;
+                    all.the_first_blk = gone.left_blk.unwrap_or(gone.held_back);
                     if !wrong!(TheDeadMayRunAnywhere) {
                         all.the_first_ran_on = gone
                             .runs

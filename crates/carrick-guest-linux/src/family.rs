@@ -4499,10 +4499,12 @@ impl<S: Sys> Family<S> {
             match &checked.owner.person {
                 Person::Lives { member, main, .. } => {
                     let nth = checked.nth.unwrap_or(*main);
-                    if member
-                        .signals
-                        .set_thread_name(at, nth, checked.is_leader, name)
-                    {
+                    let numbered = if checked.is_leader {
+                        signal::Numbered::AsItsProcess
+                    } else {
+                        signal::Numbered::ByItself
+                    };
+                    if member.signals.set_thread_name(at, nth, numbered, name) {
                         Ok(())
                     } else {
                         Err(ProcCommError::Gone)
