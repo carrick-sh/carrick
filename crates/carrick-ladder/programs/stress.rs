@@ -348,11 +348,16 @@ fn sleep() -> ! {
     }
 }
 
-/// This process asks about a child of its own, or about one of its threads.
+/// This process asks about a child of its own, or about one of its threads. The first answer names the call also if the thread has only lost its
+/// CPU at the beginning of that, before it has looked at anything. The second one comes later, and says that it sleeps: `S`, or `D` for a parent
+/// in `vfork`, proc_pid_stat(5).
 fn until_it_sleeps_in(process: u64, thread: u64, wanted: u64) {
-    table().waits_until(|| match sleeps_in(process, thread) {
-        Ok(its) => its == Some(wanted),
-        Err(why) => stop(b"  nobody says where a thread is: ", why),
+    fn has<T>(answer: Result<T, i64>) -> T {
+        answer.unwrap_or_else(|why| stop(b"  nobody says where a thread is: ", why))
+    }
+    table().waits_until(|| {
+        has(sleeps_in(process, thread)) == Some(wanted)
+            && matches!(has(state_of(process, thread)), b'S' | b'D')
     })
 }
 
@@ -2124,10 +2129,7 @@ mod s9 {
                 until(|| one.child.load(SeqCst) != 0);
                 until(|| does != IsKilled || one.answer.load(SeqCst) != 0);
                 let thread = one.thread.load(SeqCst);
-                until(|| match sleeps_in(pid(), thread) {
-                    Ok(its) => its == Some(CLONE),
-                    Err(why) => stop(b"  nobody says where a thread is: ", why),
-                })
+                until_it_sleeps_in(pid(), thread, CLONE)
             };
             match does {
                 RunsAProgram | FindsNone => {}

@@ -294,7 +294,9 @@ fn is_as_on_linux(args: &[String], said: &str) -> Result<(), String> {
 }
 /// `  S1: what has come: 7`
 fn a_count(line: &str) -> Option<(&str, u64)> {
-    let its = line.strip_prefix("  ").filter(|its| its.starts_with(['S', 'N']));
+    let its = line
+        .strip_prefix("  ")
+        .filter(|its| its.starts_with(['S', 'N']));
     let (what, count) = its?.rsplit_once(": ")?;
     Some((what, count.parse().ok()?))
 }
