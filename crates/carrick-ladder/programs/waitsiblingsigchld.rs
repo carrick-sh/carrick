@@ -47,7 +47,11 @@ extern "C" fn helper_main(arg: u64) {
     // Let child B exit first and wait until it is a zombie so SIGCHLD has been delivered.
     let one = 1u64;
     must(call(WRITE, [ctx.w_b, &raw const one as u64, 8]));
-    until(|| state_of(ctx.child_b, ctx.child_b) == Ok(b'Z'));
+    until(|| match state_of(ctx.child_b, ctx.child_b) {
+        Ok(b'Z') => true,
+        Ok(_) => false,
+        Err(e) => stop(b"state_of failed", e),
+    });
 
     let still = match sleeps_in(ctx.pid, ctx.main_tid) {
         Ok(Some(n)) if n == WAIT4 => 1,
