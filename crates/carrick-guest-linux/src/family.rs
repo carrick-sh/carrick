@@ -997,6 +997,8 @@ impl<S: Sys> AHold<S> {
         unfinished: Unfinished::NOTHING,
     };
     /// Whoever hears of something in this hold hears of all of it. `between` comes before each hold that this takes.
+    // In a function of its own, or whoever helps would have room for what is heard twice on its stack.
+    #[inline(never)]
     fn finish<H: Level>(&mut self, at: &mut At<'_, H>, between: fn(&mut At<'_, H>)) {
         let Unfinished {
             child_or_parent,
