@@ -397,13 +397,13 @@ struct Watched<S: Sys> {
     linux: Linux<S>,
     last: Mutex<Option<Ref<dyn ProcessRole<S>>>>,
 }
+impl<S: Sys> Named for Watched<S> {
+    const NAME: PersonalityName = LINUX;
+}
 impl<S: Sys> Personality<S> for Watched<S>
 where
     <S::A as Arch>::Regs: LinuxRegs<Extra = <S::A as Arch>::Extra>,
 {
-    fn name(&self) -> PersonalityName {
-        LINUX
-    }
     fn admit(
         &'static self,
         at: &mut At<'_, Top>,

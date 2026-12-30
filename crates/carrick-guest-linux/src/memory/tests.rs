@@ -659,7 +659,7 @@ fn way_back_moves_inside_space_change() {
     };
     use carrick_arch::{Pages, Rights, UserVa, VaRange};
     use carrick_kernel::{
-        AllIdle, Cx, Exiting, Finding, Launch, Personality, Real, Roles, ThreadRole, run,
+        AllIdle, Cx, Exiting, Finding, Launch, Named, Personality, Real, Roles, ThreadRole, run,
     };
     use carrick_ladder::{
         fake_cpu::{FakeCpu, Host, stops_at},
@@ -739,10 +739,10 @@ fn way_back_moves_inside_space_change() {
         fn last(&mut self, _: &mut At<'_, Drain>) {}
     }
 
+    impl Named for WayBackHost {
+        const NAME: PersonalityName = WAY_BACK;
+    }
     impl Personality<Fakes> for WayBackHost {
-        fn name(&self) -> PersonalityName {
-            WAY_BACK
-        }
         fn admit(
             &'static self,
             at: &mut At<'_, Top>,
@@ -1062,7 +1062,8 @@ fn fork_copies_way_back_with_memory() {
     use carrick_arch::UserVa;
     use carrick_elf::SegmentFlags;
     use carrick_kernel::{
-        AllIdle, Cx, Exiting, Finding, Launch, Personality, Real, Roles, ThreadRole, Trouble, run,
+        AllIdle, Cx, Exiting, Finding, Launch, Named, Personality, Real, Roles, ThreadRole,
+        Trouble, run,
     };
     use carrick_ladder::{
         fake_cpu::{FakeCpu, Host, Step, stops_at},
@@ -1122,10 +1123,10 @@ fn fork_copies_way_back_with_memory() {
     impl Pooled for HoldLinuxThread {
         fn last(&mut self, _: &mut At<'_, Drain>) {}
     }
+    impl Named for HoldLinux {
+        const NAME: PersonalityName = LINUX;
+    }
     impl Personality<Fakes> for HoldLinux {
-        fn name(&self) -> PersonalityName {
-            LINUX
-        }
         fn admit(
             &'static self,
             at: &mut At<'_, Top>,

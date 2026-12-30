@@ -14,6 +14,7 @@ mod halt;
 mod host;
 mod idle;
 mod job;
+mod kernel_file;
 #[cfg(carrick_planted)]
 pub mod mistakes;
 #[cfg(any(test, feature = "model"))]
@@ -23,6 +24,7 @@ pub mod model;
 #[cfg(test)]
 extern crate self as carrick_kernel;
 mod panic;
+pub mod pipe;
 mod process;
 mod random;
 mod role;
@@ -45,6 +47,7 @@ pub use fork::*;
 pub use halt::*;
 pub use host::*;
 pub use idle::*;
+pub use kernel_file::file;
 pub use panic::*;
 pub use process::*;
 pub use role::*;
