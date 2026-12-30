@@ -2,18 +2,23 @@
 #![no_main]
 
 //! eventfd(2): a number that somebody adds to with `write`, and that a `read` takes away. Real Linux says what the page leaves open:
-//! which mistake wins, and what is left of the number after a `read` that couldn't tell of it.
+//! which mistake wins, how long a buffer may be, and in how many pieces, and what is left of the number after a `read` that couldn't tell of it.
 //!
 //! - `eventfd2` asks about the call, and what nobody has to wait for.
 //! - `eventfd2 waits` waits.
+//! - `eventfd2 stops` is stopped while it waits.
 //! - `eventfd2 old` asks `eventfd`, which only x86-64 has.
 
 mod shared;
+mod shared_files;
 mod shared_signals;
 use shared::*;
+use shared_files::{LSEEK, PREAD64};
 use shared_signals::*;
 
 const EVENTFD2: u64 = number(290, 19);
+const READV: u64 = number(19, 65);
+const WRITEV: u64 = number(20, 66);
 const EFD_SEMAPHORE: u64 = 1;
 /// The largest number that can be in there.
 const MOST: u64 = u64::MAX - 1;
@@ -95,6 +100,44 @@ fn the_call() {
         exit(0)
     }
     ended(child, 0);
+    title(b"the first two numbers are free");
+    let child = fork();
+    if child == 0 {
+        close(0);
+        close(1);
+        let first = must(call(EVENTFD2, [0, 0]));
+        exit(first * 10 + must(call(EVENTFD2, [0, 0])))
+    }
+    say(
+        b"  the first new one, and the second ",
+        (end_of(child) >> 8).into(),
+    );
+}
+/// It has no places, and two calls don't agree on what that means.
+fn no_places() {
+    const END: u64 = 2;
+    let one = at_once(5, 0);
+    title(b"lseek");
+    for (words, by, whence) in [
+        (&b"  to 5 "[..], 5, 0),
+        (b"  below 0 ", u64::MAX, 0),
+        (b"  on from here ", 3, 1),
+        (b"  to the end ", 0, END),
+        (b"  counted from nothing that there is ", 0, 9),
+    ] {
+        say(words, call(LSEEK, [one, by, whence]));
+    }
+    title(b"pread64");
+    let mut number = UNKNOWN;
+    let to = &raw mut number as u64;
+    for (words, from) in [
+        (&b"  at 0 "[..], 0),
+        (b"  at 8 ", 8),
+        (b"  below 0 ", u64::MAX),
+    ] {
+        say(words, call(PREAD64, [one, to, 8, from]));
+    }
+    say_read(b"  the number is as before ", one);
 }
 fn numbers() {
     title(b"some are added");
@@ -157,6 +200,19 @@ fn lengths_and_places() {
     say(b"  16 ", call(READ, [one, at, 16]));
     say(b"    it gives ", some[0] as i64);
     say(b"    the rest is as before ", (some[1] == UNKNOWN).into());
+    title(b"more than 8 to write, each of them with a 1 in front");
+    let more = [1u64; 512];
+    let there = more.as_ptr() as u64;
+    for (words, from, len) in [
+        (&b"  9 "[..], there, 9),
+        (b"  16 ", there, 16),
+        (b"  4096 ", there, 4096),
+        // Its length is wrong before its place is.
+        (b"  9 from nowhere ", NOWHERE, 9),
+    ] {
+        say(words, call(WRITE, [one, from, len]));
+    }
+    say_read(b"  the number is as before ", one);
     title(b"places");
     let page = PAGE as u64;
     let pages = must(call(MMAP, [0, 2 * page, 3, 0x22, u64::MAX, 0]));
@@ -187,6 +243,73 @@ fn lengths_and_places() {
         say_read(b"    what is left of the number ", one);
     }
     say(b"    written there ", changed_where_one_may_only_read());
+}
+/// A list of so many pieces for `readv` and `writev`, one behind the other from `at` on. One of `u64::MAX` bytes is 8 bytes that aren't there.
+fn pieces<const N: usize>(mut at: u64, lens: [u64; N]) -> [[u64; 2]; N] {
+    lens.map(|len| {
+        if len == u64::MAX {
+            return [NOWHERE, 8];
+        }
+        let piece = [at, len];
+        at += len;
+        piece
+    })
+}
+/// `writev` is one write for each piece, and `readv` is one read into all of them.
+fn in_pieces() {
+    const GONE: u64 = u64::MAX;
+    const LISTS: [(&[u8], &[u64]); 13] = [
+        (b"  no piece ", &[]),
+        (b"  0 ", &[0]),
+        (b"  0 and 0 ", &[0, 0]),
+        (b"  8 ", &[8]),
+        (b"  9 ", &[9]),
+        (b"  4 and 4 ", &[4, 4]),
+        (b"  4 and 3 ", &[4, 3]),
+        (b"  7 and 9 ", &[7, 9]),
+        (b"  8 and 1 ", &[8, 1]),
+        (b"  8 and 8 ", &[8, 8]),
+        (b"  0 and 8 ", &[0, 8]),
+        (b"  8, and 8 from nowhere ", &[8, GONE]),
+        (b"  4, and 8 from nowhere ", &[4, GONE]),
+    ];
+    let one = at_once(0, 0);
+    let list = |at: u64, lens: &[u64]| match *lens {
+        [first] => pieces(at, [first, 0]),
+        [first, second] => pieces(at, [first, second]),
+        _ => pieces(at, [0, 0]),
+    };
+    title(b"writev, of 1 and then 2");
+    let numbers = [1u64, 2, 3];
+    for (words, lens) in LISTS {
+        let all = list(numbers.as_ptr() as u64, lens);
+        let count = lens.len() as u64;
+        say(words, call(WRITEV, [one, all.as_ptr() as u64, count]));
+        say_read(b"    read ", one);
+    }
+    title(b"writev, and the second has no room");
+    let numbers = [MOST, 1];
+    let all = pieces(numbers.as_ptr() as u64, [8, 8]);
+    say(b"  8 and 8 ", call(WRITEV, [one, all.as_ptr() as u64, 2]));
+    say_read(b"    read ", one);
+    title(b"writev, and the second is no number");
+    let numbers = [5, u64::MAX];
+    let all = pieces(numbers.as_ptr() as u64, [8, 8]);
+    say(b"  8 and 8 ", call(WRITEV, [one, all.as_ptr() as u64, 2]));
+    say_read(b"    read ", one);
+    title(b"readv, of 0x0102030405060708");
+    const GIVES: u64 = 0x0102_0304_0506_0708;
+    for (words, lens) in LISTS {
+        must(write(one, GIVES));
+        let mut into = [UNKNOWN; 3];
+        let all = list(into.as_mut_ptr() as u64, lens);
+        let count = lens.len() as u64;
+        say(words, call(READV, [one, all.as_ptr() as u64, count]));
+        say(b"    it gives ", into[0] as i64);
+        let rest = into[1] == UNKNOWN && into[2] == UNKNOWN;
+        say(b"    the rest is as before ", rest.into());
+        say_read(b"    read ", one);
+    }
 }
 fn who_has_it() {
     title(b"a second descriptor has the same number");
@@ -322,6 +445,20 @@ fn signals(one: u64) {
     caller.enough();
     say(b"  read, with SA_RESTART ", answer);
     say(b"    it gives ", number as i64);
+    let numbers = [1, MOST];
+    let all = pieces(numbers.as_ptr() as u64, [8, 8]);
+    let caller = Caller::new(SIGUSR1);
+    let answer = call(WRITEV, [one, all.as_ptr() as u64, 2]);
+    caller.enough();
+    say_must(b"  writev of 1, and of too much ", answer);
+    must(read(one, &mut number));
+    say(b"    it has added ", number as i64);
+}
+fn stops() {
+    let one = must(call(EVENTFD2, [0, 0]));
+    // Without these two, somebody would wait here for ever.
+    must(write(one, 1));
+    must(read(one, &mut 0));
     title(b"somebody stops it again and again, and it goes on each time");
     let child = fork();
     if child == 0 {
@@ -355,9 +492,12 @@ fn main(start: Start) {
             the_call();
             numbers();
             lengths_and_places();
+            in_pieces();
+            no_places();
             who_has_it();
         }
         b"waits" => waits(),
+        b"stops" => stops(),
         b"old" => {
             only_on_x86();
             old()

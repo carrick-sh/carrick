@@ -27,6 +27,7 @@ mod clock;
 mod clone;
 mod epoll;
 mod errno;
+mod eventfd;
 mod fd;
 #[deny(
     missing_docs,
@@ -74,6 +75,7 @@ pub use epoll::{
     EventArm, EventRecord, EventX86, TellsAgain,
 };
 pub use errno::{Errno, Refusal, or};
+pub use eventfd::{EventCount, EventFdFlags, FirstCount};
 pub use fd::{
     Access, CloseOnExec, CloseRangeFlags, Dup3Flags, Fd, FdRange, FdWord, FileCommand, OpenFlag,
     OpenFlags, PipeFlags, PipeSize,
@@ -115,7 +117,7 @@ pub use script::Script;
 pub use signal::{Does, MaskChange, Signal, SignalSet};
 pub use socket::{SocketFamily, SocketKind};
 pub use stack::{Aux, AuxKey, BEHIND, CpuCan, Ends, FirstStack};
-pub use status::{BadEnd, ExitCode, Status, WaitStatus};
+pub use status::{BadEnd, ChildDid, ExitCode, Status, WaitStatus};
 pub use usage::{InUse, Rusage, WhoseUsage};
 
 /// What every container is called, until there are UTS namespaces. uname(2) and an image's `/etc/hostname` say the same.

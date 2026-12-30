@@ -16,7 +16,7 @@ use carrick_arch::{
 use carrick_sync::{At, Hears, MayAllocate, MaySleep};
 use carrick_wire::{Count, check, index, must, stop, wrong};
 use core::{
-    mem::{self, ManuallyDrop},
+    mem,
     sync::atomic::{
         AtomicU64,
         Ordering::{Acquire, Relaxed, Release},
@@ -94,7 +94,10 @@ fn tables_in<S: Sys>(entries: &[AtomicU64]) -> impl Iterator<Item = Frame> {
 impl<S: Sys> Tables<S> {
     pub(crate) fn new(first: Counted<S>) -> Tables<S> {
         if wrong!(RootStaysOut) {
-            let _once_more = ManuallyDrop::new(first.clone());
+            must(
+                S::memory().frames.share(first.frame()).ok(),
+                "there is room for one more",
+            );
         }
         Tables {
             first,
