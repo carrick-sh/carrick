@@ -138,6 +138,8 @@ pub mod platform;
 #[cfg(test)]
 mod pockets;
 #[cfg(test)]
+mod shape;
+#[cfg(test)]
 mod shown;
 #[cfg(test)]
 #[path = "../../../carrick-guest-linux/src/signal/state.rs"]

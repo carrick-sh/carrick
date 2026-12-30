@@ -31,6 +31,7 @@ mod process;
 mod random;
 mod role;
 mod sched;
+pub mod shape;
 pub mod shown;
 mod sleepers;
 mod stream;

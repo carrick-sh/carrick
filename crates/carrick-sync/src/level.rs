@@ -77,6 +77,8 @@ pub type PositionL = Rank<8>;
 pub type NameL = Rank<10>;
 /// A file's size.
 pub type SizeL = Rank<12>;
+/// Which of the things that can hold each other holds which. Only for a look at that and for one change: whoever has it waits for nobody.
+pub type ShapeL = Rank<13>;
 /// Who may change what is mapped in a space. That may be a lot.
 pub type ChangeL = Rank<15>;
 /// A space's mappings, its pages and its page tables. Its holder is prompt.
@@ -113,12 +115,15 @@ impl MaySleep for Top {}
 impl MaySleep for PositionL {}
 impl MaySleep for NameL {}
 impl MaySleep for SizeL {}
+impl MaySleep for ShapeL {}
 impl MaySleep for ChangeL {}
 impl MaySleep for LayoutL {}
 impl MayAllocate for Top {}
 impl MayAllocate for PositionL {}
 impl MayAllocate for NameL {}
 impl MayAllocate for SizeL {}
+/// A sleeping lock needs that of its level. The only one gives out a token that can't: `shape.rs` of the kernel.
+impl MayAllocate for ShapeL {}
 impl MayAllocate for ChangeL {}
 impl MayWaitForever for Top {}
 impl MayWaitForever for PositionL {}

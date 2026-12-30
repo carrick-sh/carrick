@@ -351,10 +351,16 @@ carrick_wire::mistakes! {
     MutexHidesAKill => [
         "carrick-sync model::locks::many::mutex_killed_while_it_is_held"
             says "a thread sleeps for ever",
+        "carrick-kernel model::shape::many::killed_in_line" says "a thread sleeps for ever",
+        "carrick-kernel model::shape::ships::killed_in_line" says "a thread sleeps for ever",
         "carrick-ladder a_kill_ends_the_wait_for_a_new_right"
             says "a write waited for all of a change, and had been killed",
         "carrick-ladder a_kill_ends_the_wait_for_a_fork"
             says "a write waited for all of a fork, and had been killed"];
+    /// Whoever is killed while they have a sleeping lock leaves without giving it back.
+    AKilledHolderKeepsItsLock => [
+        "carrick-kernel model::shape::many::killed_with_the_lock" says "a thread sleeps for ever",
+        "carrick-kernel model::shape::ships::killed_with_the_lock" says "a thread sleeps for ever"];
     UnlockRelaxed => ["carrick-sync model::locks::many::spinlock"
         says "Causality violation: Concurrent write accesses"];
     /// Whoever finds a lock left to somebody else takes it.
