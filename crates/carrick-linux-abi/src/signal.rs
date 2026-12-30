@@ -4,7 +4,7 @@ use carrick_wire::{low_half, record, wrong};
 
 /// A Linux signal number (`1..=64`).
 #[repr(transparent)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Signal(u8);
 
 /// Those with a name. From 32 on they are the real-time signals, which have none.
@@ -54,6 +54,10 @@ impl Signal {
     /// Bare: the number itself.
     pub const fn get(self) -> u8 {
         self.0
+    }
+    /// From 32 on. Several of one such number wait, each by itself, and of any other only one: signal(7).
+    pub const fn is_real_time(self) -> bool {
+        self.0 >= 32
     }
     /// All 64, from the first on.
     pub fn all() -> impl Iterator<Item = Signal> {

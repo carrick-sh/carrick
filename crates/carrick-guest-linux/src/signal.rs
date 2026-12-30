@@ -14,8 +14,8 @@ use crate::{
 use carrick_arch::Arch;
 use carrick_kernel::{Cx, Process, Thread};
 use carrick_linux_abi::{
-    Cpu, Does, Errno, MaskChange, Pid, SigAction, SigStack, Signal, SignalSet, Status, Tid, Whom,
-    Word,
+    Cpu, Does, Errno, MaskChange, Pid, Resource, SigAction, SigStack, Signal, SignalSet, Status,
+    Tid, Whom, Word,
 };
 use carrick_mem::Sys;
 use carrick_sync::{
@@ -31,15 +31,24 @@ mod state;
 mod way_back;
 pub(crate) use deliver::{on_the_way_out, rt_sigreturn};
 pub(crate) use state::{
-    Budget, ForThread, FromAChild, ItsPlace, Message, Nth, Numbered, OfProcess, Rest, Sender, Sent,
-    SentToMany, ThreadPlace, To, Unwritten, Whose, goes_on_at_once, others_go_first,
-    until_a_signal,
+    AtMost, Brings, Budget, ForThread, FromAChild, ItsPlace, Message, Needs, NotSent, Nth,
+    Numbered, OfProcess, Rest, Sender, Sent, SentToMany, ThreadPlace, To, Unwritten, Whose,
+    goes_on_at_once, others_go_first, until_a_signal,
 };
 pub(crate) use way_back::{counts, maps};
 
 impl From<Unwritten> for Early {
     fn from(_: Unwritten) -> Self {
         Early::Unwritten
+    }
+}
+impl From<NotSent> for Early {
+    fn from(why: NotSent) -> Self {
+        match why {
+            NotSent::Unwritten => Early::Unwritten,
+            NotSent::TooManyWait => Errno::EAGAIN.into(),
+            NotSent::NoMemory => Early::NoMemory(Errno::EAGAIN),
+        }
     }
 }
 /// The signal ends the process. Linux also writes what the program had in its memory into a file, if it's such a signal and
@@ -327,7 +336,7 @@ impl<'a, S: Sys> Writer<'a, S> {
             let message = Message {
                 signal: Signal::SIGPIPE,
                 to: To::Thread(self.nth),
-                from: Sender::Process(self.pid),
+                from: Sender::Process(self.pid).into(),
             };
             let sent = (self.signals).gets(at, self.process, message);
             must(sent.ok(), "SIGPIPE stops nobody")
@@ -441,16 +450,17 @@ pub(crate) fn kill<S: Sys>(
         Whom::OwnGroup | Whom::Group(_) if wrong!(AGroupIsOneProcess) => To::Process,
         Whom::OwnGroup | Whom::Everybody | Whom::Group(_) => To::Many,
     };
-    send(cx, me, whom, args.signal.read(), to)
+    let from = Sender::Process(me.process.family.member.pid());
+    send(cx, me, (whom, to), args.signal.read(), from.into())
 }
 /// Nobody there (ESRCH) comes before a bad signal (EINVAL). Whoever has ended and hasn't been waited for is still there, and does
 /// nothing with it.
 fn send<S: Sys>(
     cx: &mut Cx<'_, S>,
     me: &LinuxThread<S>,
-    whom: Whom,
+    (whom, to): (Whom, To),
     signal: Result<Option<Signal>, Errno>,
-    to: To,
+    from: Brings,
 ) -> Result<(), Early> {
     if wrong!(ABadSignalComesFirst) {
         signal?;
@@ -460,7 +470,7 @@ fn send<S: Sys>(
         .process
         .family
         .member
-        .send_to(&mut cx.at, whom, to_send, to);
+        .sends_as(&mut cx.at, whom, to_send, to, from);
     let anybody = match result {
         Ok(anybody) => anybody,
         Err(why) => {
@@ -487,7 +497,8 @@ pub(crate) fn tkill<S: Sys>(
     args: TkillArgs,
 ) -> Result<(), Early> {
     let thread = args.thread.read()?;
-    send_to_thread(at, member, None, thread, args.signal.read())
+    let from = Sender::ToOneThread(member.pid());
+    send_to_thread(at, member, (None, thread), args.signal.read(), from.into())
 }
 arguments! {
     pub(crate) struct TgkillArgs {
@@ -505,43 +516,53 @@ pub(crate) fn tgkill<S: Sys>(
 ) -> Result<(), Early> {
     let (first, thread) = (args.process.read()?, args.thread.read()?);
     let process = (!wrong!(AnyProcessHasTheThread)).then_some(first);
-    send_to_thread(at, member, process, thread, args.signal.read())
+    let from = Sender::ToOneThread(member.pid());
+    send_to_thread(
+        at,
+        member,
+        (process, thread),
+        args.signal.read(),
+        from.into(),
+    )
 }
 /// As [`send`], for one thread, found and reached in one hold of the family's lock.
 fn send_to_thread<S: Sys>(
     at: &mut At<'_, Top>,
     member: &Member<S>,
-    process: Option<Tid>,
-    thread: Tid,
+    (process, thread): (Option<Tid>, Tid),
     signal: Result<Option<Signal>, Errno>,
+    from: Brings,
 ) -> Result<(), Early> {
     if wrong!(ABadSignalComesFirst) {
         signal?;
     }
     let mut sent = Ok(());
     let mut rest = None;
-    let by = member.pid();
+    let mut budget = Budget::of_one_hold();
+    let needs = Needs::new(signal.ok().flatten(), from.into());
+    budget.renews(at, needs, AtMost::One, from);
     let found = member.reaches(at, process, thread, |at, who, found| {
         let to = who.nth.map(To::Thread);
         if let (Ok(Some(signal)), Some(to), Found::Lives { member, process }) = (signal, to, found)
         {
-            let budget = &mut Budget::of_one_hold();
-            let from = Sender::ToOneThread(by);
+            let from = from.into();
             let message = Message { signal, to, from };
-            match (member.signals).tells(at, process, message, budget) {
+            budget.is_for(member.about.limit(at, Resource::PendingSignals).soft);
+            match (member.signals).tells(at, process, message, &mut budget) {
                 Ok(more) => rest = more.map(|more| (member.clone(), more)),
                 Err(why) => sent = Err(why),
             }
         }
     });
     if let Some((member, rest)) = rest {
-        sent = rest.finishes(at, &member.signals, others_go_first::<S>)
+        sent = rest.finishes(at, &member.signals, &mut budget, others_go_first::<S>)
     }
     if !found {
         return Err(Errno::ESRCH.into());
     }
     signal?;
-    Ok(sent?)
+    sent?;
+    Ok(budget.says_so()?)
 }
 arguments! {
     pub(crate) struct RtSigactionArgs {

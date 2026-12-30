@@ -99,8 +99,20 @@ commit messages and the dated documents in `docs/design` still say it that way.
   - A stack lands through a `batch/` branch like everything else, from the bottom
     up, and never with `gh stack merge`: that would go past the batch's checks.
 - Never use `git stash`, `git add -A` or `--no-verify`, whatever a tool suggests.
-- **Before each push,** run `scripts/lint.sh` and the tests that your change is
-  about. GitHub runs the rest.
+- **Before each push,** check the format and run the tests that your change is
+  about. GitHub runs `scripts/lint.sh` and the rest (owner, 2026-12-29).
+  - The format is `cargo fmt --all --check`, and for the ladder's programs
+    `rustfmt --edition 2024 --check crates/carrick-ladder/programs/*.rs`.
+  - GitHub checks a branch only once it has a pull request against `main`. A draft
+    is enough. A layer of a stack that is based on another branch gets no checks,
+    so run `scripts/lint.sh` yourself there.
+- **Look at what GitHub says about your branch** (owner, 2026-12-29), with
+  `gh pr checks NUMBER`. In practice:
+  - Look before you push again, and before you ask for a review.
+  - A red check comes before new work. Read its log, and mend the cause.
+  - Don't sit and wait for a run. Go on, and look again at the next step.
+  - A new push ends the run of the one before. So don't push while a run is
+    about to tell you something that you need.
 - **Checks come in tiers** (owner, 2026-12-27).
   - Each push to a draft gets the quick set, about ten minutes: the lints, the
     tests, and the planted mistakes that the change is about.
