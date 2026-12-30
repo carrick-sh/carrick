@@ -73,7 +73,15 @@ fn watches<S: Sys>(
                 What::Signals(watches) => watches,
                 // Whoever has only the place of a file can do nothing else with it: open(2), `O_PATH` *(record: `signalfd_of`)*.
                 What::Place(_) if !wrong!(APlaceIsNoSignalfd) => return Err(Errno::EBADF.into()),
-                _ => return Err(Errno::EINVAL.into()),
+                What::Null(_)
+                | What::Input(_)
+                | What::Output(_)
+                | What::Reading(_)
+                | What::Writing(_)
+                | What::Counter(_)
+                | What::File(..)
+                | What::Folder(..)
+                | What::Place(_) => return Err(Errno::EINVAL.into()),
             };
             // The flags say nothing here, as on Linux.
             watches.change(&mut cx.at, set);
