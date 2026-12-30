@@ -2563,6 +2563,14 @@ impl<S: Sys> Counted<S> {
     pub fn is_shared(&self) -> bool {
         S::memory().frames.is_shared(self.frame)
     }
+    /// One more owner, unless as many have it as may.
+    pub fn for_one_more(&self) -> Result<Counted<S>, NoMemory> {
+        S::memory().frames.share(self.frame)?;
+        Ok(Counted {
+            frame: self.frame,
+            from: PhantomData,
+        })
+    }
     /// Its owner keeps the count from now on.
     pub(crate) fn into_frame(self) -> Frame {
         ManuallyDrop::new(self).frame
