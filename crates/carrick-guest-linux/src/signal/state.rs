@@ -2023,7 +2023,11 @@ impl<S: Sys> Signals<S> {
         time: ItsTime,
         lets_through: impl FnOnce(&mut Self, &mut At<'_, SignalsL>) -> WaitSignal,
     ) -> (Looked, Phase) {
-        let set = set.without(SignalSet::unstoppable());
+        let set = if wrong!(AStopIsAnAnswer) {
+            set
+        } else {
+            set.without(SignalSet::unstoppable())
+        };
         // It may have slept for these.
         self.one_mut(nth).waits_for = set;
         // A halt cuts it short, as any signal does. What comes meanwhile is for the next call *(record: `waits_for_signals-stops`)*.

@@ -989,6 +989,23 @@ fn its_own_signal_beside_its_answer_is_heard() {
         });
     })
 }
+/// A program asks for SIGSTOP and SIGKILL too. It never gets them: whoever sends one stops the process or ends it, whatever a thread waits for.
+#[test]
+fn nobody_waits_for_a_stop_or_a_kill() {
+    alone("signal::state::tests::nobody_waits_for_a_stop_or_a_kill", || {
+        Fake::run(SETUP, |_, at, _| {
+            for signal in [Signal::SIGSTOP, Signal::SIGKILL] {
+                let it = with_threads(at, 2, SignalSet::EMPTY);
+                let set = SignalSet::unstoppable().with(Signal::SIGUSR1.into());
+                it.all.with(at, |all, _| all.for_process = signal.into());
+                let looked = it.looks_to_its_end(at, nth(2), set, ItsTime::IsLeft, |_, _| WaitSignal::Stops);
+                drop(it);
+                own_errands(&mut at.lend());
+                assert_eq!(looked, Looked::Interrupted, "a call gets {signal:?}")
+            }
+        });
+    })
+}
 /// The second thread is told of a signal and takes another one. Only the 70th waits for that signal too, so one hold isn't enough to find it.
 #[test]
 fn whoever_waits_behind_many_is_told() {

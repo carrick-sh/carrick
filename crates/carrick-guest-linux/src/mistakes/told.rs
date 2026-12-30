@@ -92,6 +92,8 @@ carrick_wire::mistakes! {
     /// A call has its answer, and passes on what it was told of. That ends with the first hold, so nobody tells the threads behind the 64th.
     TheRestOfALookIsLost => [
         "carrick-guest-linux signal::state::tests::whoever_waits_behind_many_is_told" says "whoever waits behind many isn't told"];
+    /// A program waits for SIGSTOP, and gets it as an answer. So its process doesn't stop.
+    AStopIsAnAnswer => ["carrick-guest-linux signal::state::tests::nobody_waits_for_a_stop_or_a_kill" says "a call gets"];
     /// What a call takes keeps its memory until somebody else gives some back.
     WhatIsTakenKeepsItsMemory => [
         "carrick-guest-linux signal::state::tests::what_a_wait_takes_gives_its_memory_back" says "what still has memory"];
