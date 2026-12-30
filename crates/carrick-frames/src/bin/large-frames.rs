@@ -3,7 +3,7 @@
 //!
 //! ```sh
 //! cargo run --locked -p carrick-frames --bin large-frames                              # the kernel that ships
-//! cargo run --locked -p carrick-frames --bin large-frames -- with-mistakes             # the tests' own, with the planted mistakes, for arm64
+//! cargo run --locked -p carrick-frames --bin large-frames -- with-mistakes             # the tests' own, with the planted mistakes, for both CPUs
 //! cargo run --locked -p carrick-frames --bin large-frames -- carrick-ladder kernel-test   # another one: its package and its name
 //! ```
 //!
