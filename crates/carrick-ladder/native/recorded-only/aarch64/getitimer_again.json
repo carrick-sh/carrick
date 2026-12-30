@@ -1,7 +1,7 @@
 {
   "program": "getitimer_again",
   "arch": "aarch64",
-  "program_sha256": "a546e19597ed7639fda63f3074bf8fc0e44075a0056e4df4233c0a9bfee925b7",
+  "program_sha256": "328318f6237ae1a26c5561a39ffedc84d624aec9cc10313e448d0ab03fbe5caa",
   "kernel": "7.0.0-1020-azure",
   "taken": {
     "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
@@ -18,7 +18,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "e9c27f6ebe449f736cb4eead23c2800003421c0c88a3c54bcdc78297ca633728",
+    "by_sha256": "cbadd12c355ea5b3b48090b3984f92d7766c9ac0933fd8815b0dc490fbb656e6",
     "noticed": [
       64,
       95,
