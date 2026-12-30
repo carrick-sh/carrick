@@ -9,7 +9,7 @@
 //! Each declaration has its call's arguments in the order of its man page.
 use crate::{
     CpuOf, Fits, LengthOf, LinuxRegs, Place, PlaceOrNull, RoomFor, arguments,
-    family::{Look, Member, Remains},
+    family::{HasStood, Look, Member, Remains},
     fewer_in_the_model,
     linux::{Early, LinuxThread},
     tests_beside,
@@ -27,7 +27,7 @@ use carrick_sync::{
 };
 use carrick_wire::{Count, must, stop, wrong};
 use deliver::FrameRoom;
-use state::{Next, SIGNAL, Taken, TakenInfo, Then, WaitSignal};
+use state::{Next, Taken, TakenInfo, Then, WaitSignal};
 
 mod deliver;
 pub(crate) mod queue;
@@ -36,8 +36,8 @@ mod way_back;
 pub(crate) use deliver::{on_the_way_out, rt_sigreturn};
 pub(crate) use state::{
     AtMost, Brings, Budget, ForThread, FromAChild, ItsPlace, Message, Needs, NotSent, Nth,
-    Numbered, OfAHalt, OfProcess, Rest, RestOfSigchld, Sender, Sent, SentToMany, StillCounts,
-    ThreadPlace, To, Whose, goes_on_at_once, others_go_first, until_a_signal,
+    Numbered, OfAHalt, OfProcess, Rest, RestOfSigchld, SIGNAL, Sender, Sent, SentToMany,
+    StillCounts, ThreadPlace, To, Whose, goes_on_at_once, others_go_first, until_a_signal,
 };
 pub(crate) use way_back::{counts, maps};
 
@@ -254,23 +254,22 @@ enum Awake {
 /// What a wait hears of a signal. The thread takes its alert before each look, so whoever tells it something behind that ends its next sleep.
 fn next_for_a_wait<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>) -> Result<Awake, Killed> {
     let member = &me.process.family.member;
-    let mut stood = false;
-    cx.stands_still(SIGNAL, |cx| {
-        let (process, thread) = (cx.process(), cx.thread());
-        let said = member.looks(&mut cx.at, me.family.called.nth(), |at| {
-            match me.signals().takes_for_wait(at, process, thread) {
-                WaitSignal::Nothing if stood => Look::Got(Awake::Stood),
-                WaitSignal::Nothing => Look::Got(Awake::Nothing),
-                WaitSignal::Ends(signal) => Look::Got(Awake::Ends(signal)),
-                WaitSignal::Runs(then) => Look::Got(Awake::Runs(then)),
-                WaitSignal::Stops => Look::Stops,
-                WaitSignal::HasToStand => Look::HasToStand,
-                WaitSignal::Stands => Look::Stands,
-            }
-        });
-        stood |= said.is_none();
-        said
-    })
+    let looks = |at: &mut At<'_, Top>, process: &Process<S>, thread: &Thread<S>| match me
+        .signals()
+        .takes_for_wait(at, process, thread)
+    {
+        WaitSignal::Nothing => Look::Got(None),
+        WaitSignal::Ends(signal) => Look::Got(Some(Awake::Ends(signal))),
+        WaitSignal::Runs(then) => Look::Got(Some(Awake::Runs(then))),
+        WaitSignal::Stops => Look::Stops,
+        WaitSignal::HasToStand => Look::HasToStand,
+        WaitSignal::Stands => Look::Stands,
+    };
+    let (came, stood) = member.stands_or_goes_on(cx, me.family.called.nth(), looks)?;
+    Ok(came.unwrap_or(match stood {
+        HasStood::Yes => Awake::Stood,
+        HasStood::No => Awake::Nothing,
+    }))
 }
 /// The same on the way out, where the thread takes a signal to run its handler.
 enum Leaving {
@@ -282,30 +281,29 @@ fn next_on_the_way_out<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>) -> Resul
     let member = &me.process.family.member;
     #[cfg(carrick_planted)]
     let mut has_stood = false;
-    cx.stands_still(SIGNAL, |cx| {
-        let process = cx.process();
-        member.looks(&mut cx.at, me.family.called.nth(), |at| {
-            match me.signals().takes(at, process) {
-                #[cfg(carrick_planted)]
-                Next::Runs(_) if has_stood && wrong!(ASignalDuringTheStopIsForgotten) => {
-                    Look::Got(Leaving::Nothing)
-                }
-                Next::Nothing => Look::Got(Leaving::Nothing),
-                Next::Ends(signal) => Look::Got(Leaving::Ends(signal)),
-                Next::Runs(taken) => Look::Got(Leaving::Runs(taken)),
-                Next::Stops => Look::Stops,
-                Next::HasToStand => {
-                    // Its parent may hear of the stop at once, and make it go on before it looks again.
-                    #[cfg(carrick_planted)]
-                    {
-                        has_stood = true
-                    }
-                    Look::HasToStand
-                }
-                Next::Stands => Look::Stands,
+    let looks = |at: &mut At<'_, Top>, process: &Process<S>, _: &Thread<S>| match me
+        .signals()
+        .takes(at, process)
+    {
+        #[cfg(carrick_planted)]
+        Next::Runs(_) if has_stood && wrong!(ASignalDuringTheStopIsForgotten) => {
+            Look::Got(Leaving::Nothing)
+        }
+        Next::Nothing => Look::Got(Leaving::Nothing),
+        Next::Ends(signal) => Look::Got(Leaving::Ends(signal)),
+        Next::Runs(taken) => Look::Got(Leaving::Runs(taken)),
+        Next::Stops => Look::Stops,
+        Next::HasToStand => {
+            #[cfg(carrick_planted)]
+            {
+                has_stood = true
             }
-        })
-    })
+            Look::HasToStand
+        }
+        Next::Stands => Look::Stands,
+    };
+    let (next, _) = member.stands_or_goes_on(cx, me.family.called.nth(), looks)?;
+    Ok(next)
 }
 
 /// Consumes any pending unblocked fatal signal, ends `process`, and accounts for any unwritten core.

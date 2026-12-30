@@ -39,7 +39,7 @@ mod news;
 #[path = "family/stop.rs"]
 mod stop;
 use news::{GoesOn, HaltNews};
-pub(crate) use stop::Look;
+pub(crate) use stop::{HasStood, Look};
 use stop::{Heard, ToldOfAChild};
 
 /// Where a kernel keeps its families.

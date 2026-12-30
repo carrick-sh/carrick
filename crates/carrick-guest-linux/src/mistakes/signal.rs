@@ -421,6 +421,9 @@ carrick_wire::mistakes! {
     /// A signal with a handler comes to a process that stands. Once that goes on, the handler doesn't run.
     ASignalDuringTheStopIsForgotten => [
         "carrick-ladder a_process_stops_and_goes_on" says "how the parent ended"];
+    /// A thread is counted as one that stands, and its process goes on before it sleeps. So it takes its call for one that never stood.
+    OnlyWhoeverSleepsHasStood => [
+        "carrick-guest-linux stops::many::a_thread_hears_that_it_stood" says "its parent has seen it stand, and the thread doesn't know"];
     /// A process has to stand, and one of its threads calls `execve`. The new program runs, and its parent hears of no stop.
     AnExecForgetsTheStop => [
         "carrick-guest-linux stops::many::a_stop_beside_an_execve" says "a thread sleeps for ever",
