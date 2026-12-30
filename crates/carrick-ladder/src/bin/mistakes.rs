@@ -17,11 +17,12 @@ fn main() -> ExitCode {
     };
     use carrick_ladder::part::Part;
     use carrick_ladder::plant::{
-        LONGER, PrebuiltMode, Ran, Report, SLOW, Schedule, Signer, Told, Took, WAITS, build_jobs,
-        build_tests, by_first_test, check, check_healthy, check_planted_rustflags, check_scheduled,
-        every_mistake, forgotten, git_head, left_to_nobody, limit_of, listed, load_manifest,
-        long_no_more, parts_missing, required_prebuilt_extras, resolve_prebuilt_mode, run_built,
-        save_manifest, share, slow_no_more, test_uses_vm, watch, who_is_close,
+        LONGER, Machines, PrebuiltMode, Ran, Report, SLOW, Schedule, Signer, Told, Took,
+        UNDISTURBED, WAITS, build_jobs, build_tests, by_first_test, check, check_healthy,
+        check_planted_rustflags, check_scheduled, every_mistake, forgotten, git_head,
+        left_to_nobody, limit_of, listed, load_manifest, long_no_more, parts_missing,
+        required_prebuilt_extras, resolve_prebuilt_mode, run_built, save_manifest, share,
+        slow_no_more, test_uses_vm, undisturbed_no_more, watch, who_is_close,
     };
     use carrick_ladder::programs::TargetArch;
     use carrick_ladder::reach::{Asked, Change, Rule, Tree, Why, left_alone, who_left_it_out};
@@ -67,6 +68,7 @@ fn main() -> ExitCode {
         &night.expect("what the night does"),
     ));
     wrong.append(&mut slow_no_more(&all, SLOW));
+    wrong.append(&mut undisturbed_no_more(&all, UNDISTURBED));
     wrong.append(&mut long_no_more(&all, LONGER));
     wrong.append(&mut never_run(&all));
     let tests = tests_in(&root).expect("our own tests");
@@ -406,6 +408,7 @@ fn main() -> ExitCode {
     };
 
     let workers = thread::available_parallelism().map_or(1, usize::from);
+    let machines = Machines::on(env::consts::OS);
     let is_vm = |test: &'static str| test_uses_vm(&binaries, test);
     let run = |test: &str, plant: Option<&str>| -> Ran {
         let its = plant.and_then(|name| all.iter().find(|mistake| mistake.name == name));
@@ -452,6 +455,7 @@ fn main() -> ExitCode {
         let schedule = Schedule {
             cpu,
             workers,
+            machines,
             on_github: carrick_ladder::directly::is_possible(),
             is_vm: &is_vm,
         };
@@ -545,7 +549,7 @@ fn main() -> ExitCode {
         );
     }
     println!(
-        "\nPhases ({workers} workers): prep {:.2}s  nothing planted {:.2}s ({} runs)  planted: non-VM parallel {:.2}s ({} runs)  VM serial {:.2}s ({} runs)  VM waits {:.2}s ({} runs)",
+        "\nPhases ({workers} workers): prep {:.2}s  nothing planted {:.2}s ({} runs)  planted: non-VM parallel {:.2}s ({} runs)  VM {:.2}s ({} runs, up to {} at a time)  VM waits {:.2}s ({} runs)",
         prep_took.as_secs_f64(),
         report.phases.healthy.as_secs_f64(),
         report.phases.healthy_runs,
@@ -553,6 +557,7 @@ fn main() -> ExitCode {
         report.phases.non_vm_runs,
         report.phases.vm_serial.as_secs_f64(),
         report.phases.vm_serial_runs,
+        machines.0,
         report.phases.vm_waits.as_secs_f64(),
         report.phases.vm_waits_runs,
     );
@@ -571,7 +576,7 @@ fn main() -> ExitCode {
 
     for (name, took) in &report.slow_alone {
         println!(
-            "\nSLOW      {name} took {took:.1?} alone. If it only waits, its list should say `only_waits`. If it only builds, it belongs into `tests/only_builds.rs`."
+            "\nSLOW      {name} took {took:.1?}. If it only waits, its list should say `only_waits`. If it only builds, it belongs into `tests/only_builds.rs`."
         );
     }
     for (name, took) in &report.hardly_waited {
