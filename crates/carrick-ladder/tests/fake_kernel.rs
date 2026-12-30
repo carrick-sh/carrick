@@ -609,7 +609,7 @@ fn each_finishes_what_it_has_let_go() {
         left: &'static AtomicU32,
     }
     fn me() -> usize {
-        Machine::with_me(|me, _| (&raw const *me.word()).addr()).expect("a thread runs here")
+        Machine::with_me(|me| (&raw const *me.word()).addr()).expect("a thread runs here")
     }
     fn does_one(errand: NonNull<Errand>, _: &mut At<'_, Drain>) {
         // SAFETY: `lets_go` made it, and only its thread has it.
@@ -1492,7 +1492,7 @@ impl Personality<Machine> for Probe {
         if kind == ADMIT_AFTER_OPEN {
             // Ring the already-queued `Open` requests and sleep until the host has answered them and released `WAKE_ADMIT`.
             drain_here::<Machine>(&mut at.lend());
-            let waited = Machine::with_me(|me, _| admit_go().wait(at, me, (), Until::default()));
+            let waited = Machine::with_me(|me| admit_go().wait(at, me, (), Until::default()));
             assert!(
                 matches!(waited, Some(Ok(()))),
                 "control thread waited for Open before admit fails"

@@ -1,7 +1,7 @@
 #![no_std]
 #![no_main]
 
-//! The threaded process stress: `fork`, `execve`, exits, threads, futexes, `vfork` and pipes meet each other, on as many CPUs as there are.
+//! The threaded process stress: `fork`, `execve`, exits, threads, futexes, signals, `vfork` and pipes meet each other, on as many CPUs as there are.
 //!
 //! `stress SEED ROUNDS THREADS [WORD...]` plays scenarios, each in a group of processes of its own, all at the same time. There are as many
 //! groups as it takes to have that many threads together, and at least one for each scenario. With names, only those are played: `S1`
@@ -17,9 +17,13 @@
 //! |---|---|
 //! | `S1` | A process exits while its child forks. Or a parent that ignores SIGCHLD forks while its children exit |
 //! | `S2` | `execve` meets another thread that is in its exit, has just ended, ends the process or calls `execve` too. Or a SIGKILL comes |
+//! | `S3` | A signal comes as somebody sleeps in a call, or is about to: from a thread, a process or a child's end |
 //! | `S5` | One process moves a sleeper of another one to another futex, as its time runs out |
 //! | `S6` | A long `read` or `write` of a pipe is half done as another thread forks |
+//! | `S7` | A thread counts in a page all the time. Others fork, protect the page or unmap it, and another process takes new ones |
+//! | `S8` | A pipe's number is closed as a `read` sleeps there, and another pipe gets it |
 //! | `S9` | Two threads `vfork` at once while a third one maps and unmaps. Or a thread ends the process meanwhile |
+//! | `N8` | A thread makes threads or processes as another one calls `execve` or ends the process |
 //!
 //! **Each scenario knows all that Linux may answer.** If it sees anything else, it says the seed, the scenario, the round and what it saw, and
 //! the program ends with 1. The lists are those of `docs/design/lessons.md`, section 7.
@@ -53,6 +57,7 @@ use shared_futex::{PRIVATE, sleep_at, wake};
 use shared_proc::*;
 use shared_signals::*;
 
+const EAGAIN: i64 = -11;
 const ENOENT: i64 = -2;
 const ECHILD: i64 = -10;
 const ETIMEDOUT: i64 = -110;
@@ -75,7 +80,7 @@ struct Table {
     /// The two futexes of `S5`.
     words: [AtomicU32; 2],
     /// How often each result has come, in all rounds.
-    results: [AtomicU64; 8],
+    results: [AtomicU64; 17],
 }
 impl Table {
     /// Whoever comes to a line goes on once so many are there.
@@ -343,6 +348,19 @@ fn sleep() -> ! {
     }
 }
 
+/// This process asks about a child of its own, or about one of its threads. The first answer names the call also if the thread has only lost its
+/// CPU at the beginning of that, before it has looked at anything. The second one comes later, and says that it sleeps: `S`, or `D` for a parent
+/// in `vfork`, proc_pid_stat(5).
+fn until_it_sleeps_in(process: u64, thread: u64, wanted: u64) {
+    fn has<T>(answer: Result<T, i64>) -> T {
+        answer.unwrap_or_else(|why| stop(b"  nobody says where a thread is: ", why))
+    }
+    table().waits_until(|| {
+        has(sleeps_in(process, thread)) == Some(wanted)
+            && matches!(has(state_of(process, thread)), b'S' | b'D')
+    })
+}
+
 struct Scenario {
     name: &'static [u8],
     /// So many threads are at it together, those of its processes too.
@@ -358,7 +376,7 @@ impl Scenario {
         number_in(&self.name[1..])
     }
 }
-static ALL: [Scenario; 5] = [
+static ALL: [Scenario; 9] = [
     Scenario {
         name: b"S1",
         threads: 4,
@@ -383,6 +401,30 @@ static ALL: [Scenario; 5] = [
             b"both call execve, and it's the second one's",
             b"calls execve, and the other one is before its end or in it",
             b"calls execve, and the other one has just gone",
+        ],
+    },
+    Scenario {
+        name: b"S3",
+        threads: 4,
+        kinds: &s3::KINDS,
+        results: &[
+            b"a read sleeps, and a signal comes",
+            b"a futex's sleeper sleeps, and a signal comes",
+            b"a nanosleep sleeps, and a signal comes",
+            b"a wait4 sleeps, and a signal comes",
+            b"a ppoll sleeps, and a signal comes",
+            b"a rt_sigsuspend sleeps, and a signal comes",
+            b"a signal comes about when a read begins, and cuts it short",
+            b"a signal comes about when a futex's sleep begins, and cuts it short",
+            b"a signal comes about when a nanosleep begins, and cuts it short",
+            b"a signal comes about when a wait4 begins, and cuts it short",
+            b"a signal comes about when a ppoll begins, and cuts it short",
+            b"a signal comes about when a rt_sigsuspend begins, and cuts it short",
+            b"a thread sends it to one that sleeps",
+            b"a process sends it to one that sleeps",
+            b"a child's end sends it to one that sleeps",
+            b"a sleeper goes on behind the handler",
+            b"a wait4 has its child, though that one's end is a signal",
         ],
     },
     Scenario {
@@ -417,6 +459,32 @@ static ALL: [Scenario; 5] = [
         ],
     },
     Scenario {
+        name: b"S7",
+        threads: 4,
+        kinds: &s7::KINDS,
+        results: &[
+            b"a fork copies a page, and somebody counts in it meanwhile",
+            b"a fork copies a page, and nobody counts just then",
+            b"a page is protected under its counter, and a handler repairs that",
+            b"a page is unmapped under its counter, and a handler maps another one",
+            b"another process has got new pages after that",
+        ],
+    },
+    Scenario {
+        name: b"S8",
+        threads: 3,
+        kinds: &s8::KINDS,
+        results: &[
+            b"a read has slept through its close, and has its own pipe's bytes",
+            b"a read has slept through its close, and its own pipe ends",
+            b"a read has slept through its close, and a signal lets it begin anew at the new pipe",
+            b"a read has slept through its close, and is killed there",
+            b"a read that begins beside a close has the first pipe",
+            b"a read that begins beside a close has the new pipe",
+            b"a read that begins beside a close finds no file",
+        ],
+    },
+    Scenario {
         name: b"S9",
         threads: 6,
         kinds: &[
@@ -430,6 +498,19 @@ static ALL: [Scenario; 5] = [
             b"one comes after the other has gone",
             b"a page comes and goes as a child is there",
             b"no page does",
+        ],
+    },
+    Scenario {
+        name: b"N8",
+        threads: 5,
+        kinds: &n8::KINDS,
+        results: &[
+            b"an execve comes before the first clone",
+            b"an execve comes between the clones",
+            b"an execve comes after the last clone",
+            b"an exit_group comes before the first clone",
+            b"an exit_group comes between the clones",
+            b"an exit_group comes after the last clone",
         ],
     },
 ];
@@ -598,6 +679,17 @@ mod s2 {
         );
         wrong(b"an execve says ", answer)
     }
+    /// For another scenario: the first thread calls `execve`, whatever the other one is at.
+    pub fn becomes_new_beside(thread: u64, says: u64) -> ! {
+        let both = Both {
+            says,
+            pauses: [Pause(0); 2],
+            other: EndsTheProcess,
+            second: AtomicU64::new(thread),
+            first_is_there: AtomicU32::new(1),
+        };
+        becomes_new(&both, true)
+    }
     fn calls_it(both: &Both, is_first: bool) -> ! {
         if both.other != HasJustEnded {
             table().line(0, 2);
@@ -752,6 +844,322 @@ mod s2 {
         }
         exit(NEW.into())
     }
+}
+
+mod s3 {
+    use super::*;
+
+    const SA_RESTART: u64 = 0x1000_0000;
+    /// What a process sleeps in.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    #[repr(usize)]
+    enum Wait {
+        Reads,
+        Futex,
+        Sleeps,
+        Child,
+        Polls,
+        Suspends,
+    }
+    use Wait::*;
+    impl Wait {
+        fn number(self) -> u64 {
+            [READ, FUTEX, NANOSLEEP, WAIT4, PPOLL, RT_SIGSUSPEND][self as usize]
+        }
+        /// With `SA_RESTART` it goes on behind the handler. All others say EINTR whatever the flags are: signal(7).
+        fn may_go_on(self) -> bool {
+            matches!(self, Reads | Futex | Child)
+        }
+    }
+    /// Who sends the signal.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    #[repr(usize)]
+    enum Sender {
+        AThread,
+        AProcess,
+        AChildsEnd,
+    }
+    use Sender::*;
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum When {
+        /// It sleeps for sure.
+        Asleep,
+        /// About when the call begins. What the call waits for comes only after the handler has run.
+        AsItBegins,
+        /// And so does what the call waits for.
+        AllAtOnce,
+    }
+    use When::*;
+    /// In the table: so often the handler has run.
+    const HEARD: usize = 0;
+    /// The results begin there: a sleeper of each kind, then those that weren't surely asleep, then the senders.
+    const WAS_ASLEEP: usize = 0;
+    const IS_CUT: usize = 6;
+    const SENDERS: usize = 12;
+    const GOES_ON: usize = 15;
+    const HAS_ITS_CHILD: usize = 16;
+
+    extern "C" fn hears(_: i32) {
+        table().seen[HEARD].fetch_add(1, SeqCst);
+    }
+    fn heard() -> u64 {
+        table().seen[HEARD].load(SeqCst)
+    }
+    struct Round {
+        wait: Wait,
+        from: Sender,
+        when: When,
+        /// Whether the handler has `SA_RESTART`.
+        restarts: bool,
+        /// It waits for the very child whose end is the signal.
+        its_own: bool,
+        begins: Pause,
+        sends: Pause,
+        /// For a sleep that isn't surely one: so many nanoseconds.
+        time: u64,
+    }
+    impl Round {
+        /// The sender's part, once it may.
+        fn comes(&self) {
+            if self.when == Asleep {
+                // The leader comes there once it has seen the sleeper.
+                table().line(1, 2)
+            } else {
+                table().line(0, 2);
+                self.sends.wait()
+            }
+        }
+    }
+    extern "C" fn sends(round: u64) {
+        // SAFETY: `sleeps` joins this thread before it goes.
+        let round = unsafe { &*(round as *const Round) };
+        round.comes();
+        let me = pid();
+        must(call(TGKILL, [me, me, SIGUSR1]));
+    }
+    /// The process that sleeps. What it waits for comes from `gives`.
+    fn sleeps(round: &Round, gives: &Reader) {
+        let Round { wait, from, .. } = *round;
+        let flags = if round.restarts { SA_RESTART } else { 0 };
+        let action = Action {
+            handler: hears as *const () as u64,
+            flags: flags | SA_RESTORER,
+            restorer: back as *const () as u64,
+            mask: 0,
+        };
+        let signal = if from == AChildsEnd { SIGCHLD } else { SIGUSR1 };
+        if wait == Suspends {
+            // Whatever comes before the call waits for it. That's what the call is for.
+            block_only(only(signal))
+        }
+        action.set(signal);
+        let thread = (from == AThread).then(|| Thread::new(sends, &raw const *round as u64));
+        let ends = (from == AChildsEnd).then(|| child(|| round.comes()));
+        let waits_for = (wait == Child).then(|| match ends {
+            Some(ends) if round.its_own => ends,
+            _ => child(|| {
+                let mut byte = 0u8;
+                let answer = call(READ, [gives.descriptor(), &raw mut byte as u64, 1]);
+                is_right(answer == 1, b"a child's read says ", answer)
+            }),
+        });
+        if round.when != Asleep {
+            table().line(0, 2);
+            round.begins.wait()
+        }
+        let (answer, left, took) = sleeps_in_it(round, gives, waits_for);
+        // Only the handler or what comes after it ends the call, but for a sleep's own time.
+        let is_due = heard() > 0 || round.when == AllAtOnce || wait == Sleeps;
+        is_right(is_due, b"nothing has come, and its call says ", answer);
+        let is_cut = answer == EINTR;
+        let goes_on = round.its_own || round.restarts && wait.may_go_on();
+        is_right(
+            !(is_cut && goes_on),
+            b"it says EINTR and had to go on, call ",
+            wait.number() as i64,
+        );
+        if !goes_on && (round.when == Asleep || wait == Suspends) {
+            is_right(is_cut, b"a signal has come, and it says ", answer)
+        }
+        let is_well = match wait {
+            _ if is_cut => true,
+            Reads | Polls => answer == 1,
+            // The word had changed before it slept, or before it went back to sleep.
+            Futex => answer == 0 || answer == EAGAIN,
+            Sleeps => answer == 0 && took >= round.time,
+            Child => waits_for == Some(answer as u64),
+            Suspends => false,
+        };
+        is_right(is_well, b"its call says ", answer);
+        if is_cut {
+            // None of what it has waited for is lost.
+            match wait {
+                Reads => {
+                    let answer = retried(|| reads(gives));
+                    is_right(answer == 1, b"the next read says ", answer)
+                }
+                Child => {
+                    let child = waits_for.unwrap_or(0);
+                    let (who, _) = wait_through(child);
+                    is_right(who == child as i64, b"the next wait says ", who)
+                }
+                Sleeps => is_right(
+                    left + took >= round.time,
+                    b"so many nanoseconds are left, and it's too few: ",
+                    left as i64,
+                ),
+                Futex | Polls | Suspends => {}
+            }
+        }
+        table().waits_until(|| heard() > 0);
+        if let Some(thread) = thread {
+            thread.join()
+        }
+        if let Some(ends) = ends
+            && !round.its_own
+        {
+            let (who, how) = wait_through(ends);
+            is_right(who == ends as i64, b"a wait for its child says ", who);
+            is_right(how == 0, b"its child's status is ", how.into())
+        }
+        // The other child's end is one more, or both have come as one.
+        let (least, most) = match (wait, from, round.its_own) {
+            (Child, AChildsEnd, false) if round.when == AllAtOnce => (1, 2),
+            (Child, AChildsEnd, false) => (2, 2),
+            _ => (1, 1),
+        };
+        is_right(
+            (least..=most).contains(&heard()),
+            b"its handler has run so often: ",
+            heard() as i64,
+        );
+        if round.when == Asleep {
+            result(WAS_ASLEEP + wait as usize);
+            result(SENDERS + from as usize);
+            if goes_on && !round.its_own {
+                result(GOES_ON)
+            }
+        } else if is_cut {
+            result(IS_CUT + wait as usize)
+        }
+        if round.its_own {
+            result(HAS_ITS_CHILD)
+        }
+    }
+    fn wait_through(child: u64) -> (i64, u32) {
+        loop {
+            let (who, how) = wait4(child, 0);
+            if who != EINTR {
+                return (who, how);
+            }
+        }
+    }
+    fn reads(from: &Reader) -> i64 {
+        let mut byte = 0u8;
+        call(READ, [from.descriptor(), &raw mut byte as u64, 1])
+    }
+    /// The one call. It says its answer, and for a sleep also what is left of it and how long it took, in nanoseconds.
+    fn sleeps_in_it(round: &Round, gives: &Reader, waits_for: Option<u64>) -> (i64, u64, u64) {
+        const SECOND: u64 = 1_000_000_000;
+        const POLLIN: u64 = 1;
+        let mut answer = match round.wait {
+            Reads => reads(gives),
+            Futex => {
+                const WAIT: u64 = 0;
+                call(FUTEX, [table().words[0].as_ptr() as u64, WAIT, 0, 0])
+            }
+            Child => wait4(waits_for.unwrap_or(0), 0).0,
+            Polls => {
+                let mut one = gives.descriptor() | POLLIN << 32;
+                call(PPOLL, [&raw mut one as u64, 1])
+            }
+            Suspends => {
+                let nothing = NONE_AT_ALL;
+                call(RT_SIGSUSPEND, [&raw const nothing as u64, SET_LEN])
+            }
+            Sleeps => 0,
+        };
+        let (mut rest, mut took) = ([0u64; 2], 0);
+        if round.wait == Sleeps {
+            let time = [round.time / SECOND, round.time % SECOND];
+            let since = time_by(MONOTONIC);
+            answer = call(NANOSLEEP, [time.as_ptr() as u64, rest.as_mut_ptr() as u64]);
+            took = (time_by(MONOTONIC) - since) as u64
+        }
+        (answer, rest[0] * SECOND + rest[1], took)
+    }
+    fn gives_a_byte(to: &Writer) {
+        let answer = call(WRITE, [to.descriptor(), c"g".as_ptr() as u64, 1]);
+        is_right(answer == 1, b"a write says ", answer)
+    }
+    fn meets(chance: &mut Chance, wait: Wait, is_asleep: bool) {
+        let from = [AThread, AProcess, AChildsEnd][chance.below(3) as usize];
+        let round = Round {
+            wait,
+            from,
+            when: match (is_asleep, chance.below(2)) {
+                (true, _) => Asleep,
+                (false, 0) => AsItBegins,
+                (false, _) => AllAtOnce,
+            },
+            restarts: chance.below(2) == 0,
+            its_own: wait == Child && from == AChildsEnd && chance.below(2) == 0,
+            begins: chance.pause(),
+            sends: chance.pause(),
+            // Whoever is surely asleep sleeps until somebody comes.
+            time: if is_asleep {
+                1_000_000_000_000
+            } else {
+                1_000 + chance.below(200_000)
+            },
+        };
+        let (gives, has) = Pipe::ends();
+        let sleeper = child(|| sleeps(&round, &gives));
+        if round.when == Asleep {
+            until_it_sleeps_in(sleeper, sleeper, wait.number());
+        }
+        if from == AProcess {
+            if round.when != Asleep {
+                table().line(0, 2);
+                round.sends.wait()
+            }
+            must(call(KILL, [sleeper, SIGUSR1]));
+        } else if round.when == Asleep {
+            table().line(1, 2)
+        }
+        if round.when != AllAtOnce {
+            // Nothing else ends the call now. If the signal is lost, everybody sleeps here, and whoever looks sees it.
+            table().waits_until(|| heard() > 0)
+        }
+        match wait {
+            Reads | Polls => gives_a_byte(&has),
+            Child if !round.its_own => gives_a_byte(&has),
+            Futex => {
+                let word = &table().words[0];
+                word.store(1, SeqCst);
+                let woken = wake(word.as_ptr() as u64, 0, 1);
+                is_right((0..=1).contains(&woken), b"a wake says ", woken)
+            }
+            Child | Sleeps | Suspends => {}
+        }
+        ends_with(sleeper, code(0), b"whoever sleeps as a signal comes: ");
+        gives.close();
+        has.close()
+    }
+    pub const KINDS: [fn(&mut Chance); 12] = [
+        |chance| meets(chance, Reads, true),
+        |chance| meets(chance, Reads, false),
+        |chance| meets(chance, Futex, true),
+        |chance| meets(chance, Futex, false),
+        |chance| meets(chance, Sleeps, true),
+        |chance| meets(chance, Sleeps, false),
+        |chance| meets(chance, Child, true),
+        |chance| meets(chance, Child, false),
+        |chance| meets(chance, Polls, true),
+        |chance| meets(chance, Polls, false),
+        |chance| meets(chance, Suspends, true),
+        |chance| meets(chance, Suspends, false),
+    ];
 }
 
 mod s5 {
@@ -1039,20 +1447,12 @@ mod s6 {
     }
     /// The pipe is full, and nobody reads before the child has gone.
     pub fn forks_as_a_write_sleeps(_: &mut Chance) {
-        write(false, |thread| until_it_sleeps_in(thread, WRITE))
+        write(false, |thread| until_it_sleeps_in(pid(), thread, WRITE))
     }
     pub fn forks_beside_a_write(chance: &mut Chance) {
         let pause = chance.pause();
         write(true, |_| pause.wait())
     }
-    fn until_it_sleeps_in(thread: u64, wanted: u64) {
-        let me = pid();
-        until(|| match sleeps_in(me, thread) {
-            Ok(its) => its == Some(wanted),
-            Err(why) => stop(b"  nobody says where a thread is: ", why),
-        })
-    }
-
     /// Bytes that have come so far.
     const HAVE: usize = 0;
     extern "C" fn reads(from: u64) {
@@ -1092,7 +1492,7 @@ mod s6 {
             BUFFER.is_set(|_| OLD);
             let thread = Thread::new(reads, hears.descriptor());
             until(|| table().seen[HAVE].load(SeqCst) == first as u64);
-            until_it_sleeps_in(thread.id, READ);
+            until_it_sleeps_in(pid(), thread.id, READ);
             let copy = forks_and_looks(|| {
                 let looks = || {
                     for at in 0..LONG {
@@ -1166,6 +1566,399 @@ mod s6 {
         hears.close();
         says.close()
     }
+}
+
+mod s7 {
+    use super::*;
+
+    const SEGV_MAPERR: i32 = 1;
+    const SEGV_ACCERR: i32 = 2;
+    const READ_ONLY: u64 = 1;
+    const READ_WRITE: u64 = 3;
+    const PRIVATE_ANONYMOUS: u64 = 0x22;
+    const FIXED: u64 = 0x10;
+    /// What happens to the page.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Goes {
+        Forks,
+        IsProtected,
+        IsUnmapped,
+        /// The first two at the same time.
+        ForksProtected,
+    }
+    use Goes::*;
+    /// So often in a round.
+    const TIMES: u64 = 4;
+    /// The page with the counter, and so often that has gone up. The second number is in another page, which stays as it is.
+    static AT: AtomicU64 = AtomicU64::new(0);
+    static COUNTED: AtomicU64 = AtomicU64::new(0);
+    /// What it had counted as its last page went. Each new one begins with 0.
+    static BEFORE: AtomicU64 = AtomicU64::new(0);
+    static REPAIRS: AtomicU64 = AtomicU64::new(0);
+    static IS_OVER: AtomicU32 = AtomicU32::new(0);
+    /// The code that a fault may have now.
+    static WANTED: AtomicU32 = AtomicU32::new(0);
+    /// In the table: so many pages another process has had. And 1 once it has to end.
+    const HAD: usize = 0;
+    const HAS_TO_END: usize = 1;
+    /// What a child has seen in its copy.
+    const COPY: usize = 2;
+
+    fn counter() -> &'static AtomicU64 {
+        // SAFETY: it's a page of 4 KiB, and it's there again whenever somebody touches it: the handler sees to that.
+        unsafe { &*(AT.load(SeqCst) as *const AtomicU64) }
+    }
+    /// It makes no call. So only an interrupt or a fault brings the kernel to its CPU.
+    extern "C" fn counts(_: u64) {
+        while IS_OVER.load(SeqCst) == 0 {
+            // One step, or a page that goes in the middle of it could leave a number in the next one.
+            counter().fetch_add(1, SeqCst);
+            COUNTED.fetch_add(1, SeqCst);
+        }
+    }
+    extern "C" fn repairs(_: i32, info: *const [u32; 6], _: u64) {
+        // SAFETY: the kernel has written it: sigaction(2), `siginfo_t`. The address has 8 bytes behind the first 16.
+        let info = unsafe { &*info };
+        let (code, address) = (
+            info[2] as i32,
+            u64::from(info[4]) | u64::from(info[5]) << 32,
+        );
+        let at = AT.load(SeqCst);
+        is_right(
+            address == at,
+            b"a fault is so far from the page: ",
+            address.wrapping_sub(at) as i64,
+        );
+        is_right(
+            code == WANTED.load(SeqCst) as i32,
+            b"a fault has the code ",
+            code.into(),
+        );
+        if code == SEGV_ACCERR {
+            must(call(MPROTECT, [at, PAGE as u64, READ_WRITE]));
+        } else {
+            BEFORE.store(COUNTED.load(SeqCst), SeqCst);
+            maps(at, FIXED);
+        }
+        REPAIRS.fetch_add(1, SeqCst);
+    }
+    fn maps(at: u64, more: u64) -> u64 {
+        let args = [
+            at,
+            PAGE as u64,
+            READ_WRITE,
+            PRIVATE_ANONYMOUS | more,
+            u64::MAX,
+            0,
+        ];
+        must(call(MMAP, args))
+    }
+    /// So the counter runs, and its CPU knows the page.
+    fn counts_on() {
+        let before = COUNTED.load(SeqCst);
+        table().waits_until(|| COUNTED.load(SeqCst) > before + 100)
+    }
+    /// The page is taken from the counter, and nobody else brings it back.
+    fn is_repaired(takes: impl FnOnce(u64)) {
+        let before = REPAIRS.load(SeqCst);
+        counts_on();
+        takes(AT.load(SeqCst));
+        table().waits_until(|| REPAIRS.load(SeqCst) > before)
+    }
+    /// A child's copy is what was there at one moment, and stays so.
+    fn forks(pause: Pause) {
+        counts_on();
+        let before = counter().load(SeqCst);
+        let copy = child(|| {
+            let its = counter().load(SeqCst);
+            table().seen[COPY].store(its, SeqCst);
+            pause.wait();
+            must(call(SCHED_YIELD, []));
+            let later = counter().load(SeqCst);
+            is_right(
+                later == its,
+                b"a child's copy goes on by ",
+                later.wrapping_sub(its) as i64,
+            )
+        });
+        let after = counter().load(SeqCst);
+        ends_with(copy, code(0), b"a copy of a page that somebody counts in: ");
+        let its = table().seen[COPY].load(SeqCst);
+        is_right(
+            its >= before,
+            b"a child's copy is too old by ",
+            before.wrapping_sub(its) as i64,
+        );
+        is_right(
+            its <= after,
+            b"a child's copy is too new by ",
+            its.wrapping_sub(after) as i64,
+        );
+        result(if after > before { 0 } else { 1 })
+    }
+    extern "C" fn forks_beside(pause: u64) {
+        for _ in 0..TIMES {
+            forks(Pause(pause))
+        }
+    }
+    /// Another process that always takes new pages, writes to them and gives them back. Whatever the counter's CPU still writes to a page that
+    /// has gone would be there.
+    fn takes_pages() {
+        const PAGES: usize = 4;
+        const WORDS: usize = PAGES * PAGE / 8;
+        let len = (PAGES * PAGE) as u64;
+        let mut mark = pid() << 32;
+        while table().seen[HAS_TO_END].load(SeqCst) == 0 {
+            let args = [0, len, READ_WRITE, PRIVATE_ANONYMOUS, u64::MAX, 0];
+            let at = must(call(MMAP, args));
+            // SAFETY: these pages are this function's alone.
+            let words = unsafe { core::slice::from_raw_parts(at as *const AtomicU64, WORDS) };
+            for word in words {
+                let was = word.swap(mark, SeqCst);
+                is_right(was == 0, b"a new page has something in it: ", was as i64)
+            }
+            for word in words {
+                let is = word.load(SeqCst);
+                is_right(is == mark, b"somebody else writes to a page: ", is as i64)
+            }
+            must(call(MUNMAP, [at, len]));
+            mark += 1;
+            table().seen[HAD].fetch_add(1, SeqCst);
+        }
+    }
+    fn plays(chance: &mut Chance, goes: Goes) {
+        let pause = chance.pause();
+        let taker = (goes == IsUnmapped).then(|| child(takes_pages));
+        let counting = child(|| {
+            AT.store(maps(0, 0), SeqCst);
+            let action = Action {
+                handler: repairs as *const () as u64,
+                flags: SA_SIGINFO | SA_RESTORER,
+                restorer: back as *const () as u64,
+                mask: 0,
+            };
+            action.set(SIGSEGV);
+            let code = if goes == IsUnmapped {
+                SEGV_MAPERR
+            } else {
+                SEGV_ACCERR
+            };
+            WANTED.store(code as u32, SeqCst);
+            let thread = Thread::new(counts, 0);
+            let other = (goes == ForksProtected).then(|| Thread::new(forks_beside, pause.0));
+            for _ in 0..TIMES {
+                match goes {
+                    Forks => forks(pause),
+                    IsProtected | ForksProtected => {
+                        is_repaired(|at| {
+                            must(call(MPROTECT, [at, PAGE as u64, READ_ONLY]));
+                        });
+                        result(2)
+                    }
+                    IsUnmapped => {
+                        let had = table().seen[HAD].load(SeqCst);
+                        is_repaired(|at| {
+                            must(call(MUNMAP, [at, PAGE as u64]));
+                        });
+                        result(3);
+                        // Its frame is free now, and the other process takes one after the other.
+                        table().waits_until(|| table().seen[HAD].load(SeqCst) > had + 1);
+                        result(4)
+                    }
+                }
+            }
+            if let Some(other) = other {
+                other.join()
+            }
+            IS_OVER.store(1, SeqCst);
+            thread.join();
+            let (has, counted) = (counter().load(SeqCst), COUNTED.load(SeqCst));
+            let lost = (counted - BEFORE.load(SeqCst)).wrapping_sub(has) as i64;
+            is_right(lost == 0, b"so many have got lost: ", lost);
+            let (repairs, wanted) = (REPAIRS.load(SeqCst), if goes == Forks { 0 } else { TIMES });
+            is_right(repairs == wanted, b"so many faults: ", repairs as i64)
+        });
+        ends_with(counting, code(0), b"whoever counts in a page: ");
+        if let Some(taker) = taker {
+            table().seen[HAS_TO_END].store(1, SeqCst);
+            ends_with(taker, code(0), b"whoever takes pages: ")
+        }
+    }
+    pub const KINDS: [fn(&mut Chance); 4] = [
+        |chance| plays(chance, IsUnmapped),
+        |chance| plays(chance, Forks),
+        |chance| plays(chance, IsProtected),
+        |chance| plays(chance, ForksProtected),
+    ];
+}
+
+mod s8 {
+    use super::*;
+
+    const SA_RESTART: u64 = 0x1000_0000;
+    const SIGPIPE: u64 = 13;
+    const EBADF: i64 = -9;
+    const EPIPE: i64 = -32;
+    /// What comes through the pipe that was there first, and through the one that has its number now.
+    const FIRST: u8 = 1;
+    const NEXT: u8 = 2;
+    /// What happens once the number belongs to another pipe.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    #[repr(usize)]
+    enum Then {
+        BytesCome,
+        ThePipeEnds,
+        ASignalComes,
+        ItIsKilled,
+        /// The read begins about when the number is closed, and nobody knows what it finds. Bytes come through both.
+        BytesComeToBoth,
+    }
+    use Then::*;
+    /// In the table: what the read has said, and what it has got. And 1 once the handler has run.
+    const ANSWER: usize = 0;
+    const GOT: usize = 1;
+    const HEARD: usize = 2;
+    /// What the leader's `write` has said.
+    const WROTE: usize = 3;
+
+    struct Read {
+        from: u64,
+        begins: Option<Pause>,
+        thread: AtomicU64,
+    }
+    extern "C" fn reads(what: u64) {
+        // SAFETY: the first thread waits for this one's end, or the process is killed.
+        let what = unsafe { &*(what as *const Read) };
+        what.thread.store(must(call(GETTID, [])), SeqCst);
+        if let Some(pause) = what.begins {
+            table().line(0, 2);
+            pause.wait()
+        }
+        let mut byte = 0u8;
+        let answer = call(READ, [what.from, &raw mut byte as u64, 1]);
+        table().seen[GOT].store(byte.into(), SeqCst);
+        table().seen[ANSWER].store(answer as u64, SeqCst)
+    }
+    extern "C" fn hears(_: i32) {
+        table().seen[HEARD].store(1, SeqCst)
+    }
+    fn write(to: u64, byte: u8) -> i64 {
+        call(WRITE, [to, &raw const byte as u64, 1])
+    }
+    /// Its thread reads from a pipe, and it closes the number meanwhile and gets it again.
+    fn closes(first: &Reader, then: Then, [begins, closes, opens]: [Pause; 3]) {
+        let number = first.descriptor();
+        let read = Read {
+            from: number,
+            begins: (then == BytesComeToBoth).then_some(begins),
+            thread: AtomicU64::new(0),
+        };
+        let thread = Thread::new(reads, &raw const read as u64);
+        if then == BytesComeToBoth {
+            table().line(0, 2);
+            closes.wait()
+        } else {
+            until_it_sleeps_in(pid(), thread.id, READ)
+        }
+        must(call(CLOSE, [number]));
+        opens.wait();
+        let (next, says) = Pipe::ends();
+        // The lowest one that is free: open(2). It was the lowest when the first pipe got it, and nobody else opens anything here.
+        is_right(
+            next.descriptor() == number,
+            b"a new pipe has another number: ",
+            next.descriptor() as i64,
+        );
+        if then == ASignalComes {
+            let action = Action {
+                handler: hears as *const () as u64,
+                flags: SA_RESTART | SA_RESTORER,
+                restorer: back as *const () as u64,
+                mask: 0,
+            };
+            action.set(SIGUSR1);
+            must(call(TGKILL, [pid(), thread.id, SIGUSR1]));
+            table().waits_until(|| table().seen[HEARD].load(SeqCst) == 1)
+        }
+        let answer = write(says.descriptor(), NEXT);
+        is_right(answer == 1, b"a write to the new pipe says ", answer);
+        table().line(1, 2);
+        thread.join();
+        // Then the first pipe has nobody any more who could read.
+        table().line(2, 2);
+        let [answer, got, wrote] =
+            [ANSWER, GOT, WROTE].map(|which| table().seen[which].load(SeqCst) as i64);
+        let from_first = (answer, got) == (1, FIRST.into());
+        let from_next = (answer, got) == (1, NEXT.into());
+        let which = match then {
+            BytesCome if from_first => 0,
+            ThePipeEnds if answer == 0 => 1,
+            ASignalComes if from_next => 2,
+            BytesComeToBoth if from_first => 4,
+            BytesComeToBoth if from_next => 5,
+            BytesComeToBoth if answer == EBADF => 6,
+            _ if answer == 1 => wrong(b"it reads from the wrong pipe: ", got),
+            _ => wrong(b"a read whose number is closed says ", answer),
+        };
+        let is_there = poll(next.descriptor()) != 0;
+        is_right(
+            is_there != from_next,
+            b"whether the new pipe still has its byte: ",
+            is_there.into(),
+        );
+        // As long as a read is there, the first pipe has a reader, and not a moment longer.
+        let wanted = match then {
+            ThePipeEnds => 0,
+            _ if from_first => 1,
+            _ => EPIPE,
+        };
+        is_right(wrote == wanted, b"a write to the first pipe says ", wrote);
+        result(which);
+        next.close();
+        says.close()
+    }
+    fn plays(chance: &mut Chance, then: Then) {
+        Action::plain(IGNORE).set(SIGPIPE);
+        let pauses = [(); 3].map(|()| chance.pause());
+        let (hears, says) = Pipe::ends();
+        let first = says.descriptor();
+        let closer = child(|| {
+            must(call(CLOSE, [first]));
+            closes(&hears, then, pauses)
+        });
+        hears.close();
+        // Now the number is the new pipe's, and that one has its byte.
+        table().line(1, 2);
+        match then {
+            BytesCome | ASignalComes | BytesComeToBoth => {
+                table().seen[WROTE].store(write(first, FIRST) as u64, SeqCst)
+            }
+            ThePipeEnds => {}
+            ItIsKilled => {
+                must(call(KILL, [closer, SIGKILL]));
+                ends_with(closer, BY_SIGKILL, b"whoever is killed in a read: ");
+                let answer = write(first, FIRST);
+                is_right(
+                    answer == EPIPE,
+                    b"its reader is dead, and a write says ",
+                    answer,
+                );
+                result(3);
+                return says.close();
+            }
+        }
+        says.close();
+        table().line(2, 2);
+        ends_with(closer, code(0), b"whoever closes under a read: ")
+    }
+    pub const KINDS: [fn(&mut Chance); 6] = [
+        |chance| plays(chance, BytesCome),
+        |chance| plays(chance, BytesComeToBoth),
+        |chance| plays(chance, ThePipeEnds),
+        |chance| plays(chance, ASignalComes),
+        |chance| plays(chance, BytesComeToBoth),
+        |chance| plays(chance, ItIsKilled),
+    ];
 }
 
 mod s9 {
@@ -1336,10 +2129,7 @@ mod s9 {
                 until(|| one.child.load(SeqCst) != 0);
                 until(|| does != IsKilled || one.answer.load(SeqCst) != 0);
                 let thread = one.thread.load(SeqCst);
-                until(|| match sleeps_in(pid(), thread) {
-                    Ok(its) => its == Some(CLONE),
-                    Err(why) => stop(b"  nobody says where a thread is: ", why),
-                })
+                until_it_sleeps_in(pid(), thread, CLONE)
             };
             match does {
                 RunsAProgram | FindsNone => {}
@@ -1396,6 +2186,139 @@ mod s9 {
     pub fn loses_its_parent(chance: &mut Chance) {
         both(LosesItsParent, chance)
     }
+}
+
+mod n8 {
+    use super::*;
+
+    /// How the process ends as its other thread makes new threads, or new processes.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Ends {
+        ByExecve,
+        ByExitGroup,
+    }
+    use Ends::*;
+    /// So many it makes at most.
+    const MOST: u64 = 6;
+    /// In the table: so many have begun, and so many has a `clone` spoken of.
+    const BEGAN: usize = 0;
+    const SAID: usize = 1;
+    /// That goes up for as long as one of the threads is there.
+    const RUNS: usize = 2;
+
+    extern "C" fn runs(_: u64) {
+        table().seen[BEGAN].fetch_add(1, SeqCst);
+        loop {
+            table().seen[RUNS].fetch_add(1, SeqCst);
+            must(call(SCHED_YIELD, []));
+        }
+    }
+    /// New threads beside an `execve` (1) or an `exit_group` (2), or else new processes (0).
+    extern "C" fn makes(ends: u64) {
+        table().line(0, 2);
+        for _ in 0..MOST {
+            if ends != 0 {
+                let answer = clone_does(A_THREAD, [0; 3], runs, 0);
+                // Linux refuses a new thread for as long as another one is in its `execve`, and this one goes on for a moment. It never does so
+                // beside an `exit_group`, nor for a new process.
+                if answer == EAGAIN && ends == 1 {
+                    continue;
+                }
+                is_right(answer > 0, b"a clone of a thread says ", answer)
+            } else {
+                // It outlives this process, and the leader collects it.
+                outlives(|| {
+                    table().seen[BEGAN].fetch_add(1, SeqCst);
+                });
+            }
+            table().seen[SAID].fetch_add(1, SeqCst);
+        }
+        sleep()
+    }
+    fn plays(chance: &mut Chance, threads: bool, ends: Ends) {
+        let pause = chance.pause();
+        // In most rounds some have been made for sure.
+        let first = chance.below(MOST);
+        let (hears, says) = Pipe::ends();
+        let who = child(|| {
+            must(call(CLOSE, [hears.descriptor()]));
+            let what = match ends {
+                _ if !threads => 0,
+                ByExecve => 1,
+                ByExitGroup => 2,
+            };
+            let thread = Thread::new(makes, what);
+            table().line(0, 2);
+            // Beside an `execve` nothing is refused yet, so they come.
+            table().waits_until(|| table().seen[SAID].load(SeqCst) >= first);
+            pause.wait();
+            match ends {
+                ByExecve => s2::becomes_new_beside(thread.id, says.descriptor()),
+                ByExitGroup => exit(7),
+            }
+        });
+        says.close();
+        let wanted = code(if ends == ByExecve { NEW } else { 7 });
+        ends_with(who, wanted, b"whoever ends as its thread makes others: ");
+        // Nobody has the other end any more but those that were made in the middle, and they end by themselves.
+        let mut news = [0u64; 2];
+        let (at, len) = (news.as_mut_ptr() as u64, size_of_val(&news) as u64);
+        let answer = call(READ, [hears.descriptor(), at, len]);
+        let new_ones = if ends == ByExecve { len as i64 } else { 0 };
+        is_right(answer == new_ones, b"the new program's pipe says ", answer);
+        hears.close();
+        let [began, said, ran] = [BEGAN, SAID, RUNS].map(|which| table().seen[which].load(SeqCst));
+        // They were there a moment ago, and each says so all the time.
+        for _ in 0..20 {
+            must(call(SCHED_YIELD, []));
+        }
+        let more = table().seen[RUNS].load(SeqCst) - ran;
+        is_right(
+            more == 0,
+            b"a thread has outlived its process, and ran on so often: ",
+            more as i64,
+        );
+        let made = if threads {
+            // One that nobody has spoken of may have begun. One that somebody has spoken of may have ended before that.
+            is_right(
+                began <= said + 1,
+                b"so many threads too many: ",
+                (began - said) as i64,
+            );
+            said
+        } else {
+            let mut left = 0;
+            loop {
+                let (whose, how) = waits_for(ANYBODY);
+                if whose == ECHILD {
+                    break;
+                }
+                is_right(whose > 0, b"a wait for those that are left says ", whose);
+                is_right(how == code(0), b"one that is left ends with ", how.into());
+                left += 1
+            }
+            is_right(
+                (said..=said + 1).contains(&left),
+                b"so many processes, and `clone` has spoken of others: ",
+                left as i64,
+            );
+            let began = table().seen[BEGAN].load(SeqCst);
+            is_right(began == left, b"so many of them have begun: ", began as i64);
+            left
+        };
+        let which = match made {
+            0 => 0,
+            MOST => 2,
+            _ => 1,
+        };
+        result(which + if ends == ByExecve { 0 } else { 3 })
+    }
+    pub const KINDS: [fn(&mut Chance); 4] = [
+        |chance| plays(chance, true, ByExecve),
+        |chance| plays(chance, true, ByExitGroup),
+        |chance| plays(chance, false, ByExecve),
+        |chance| plays(chance, false, ByExitGroup),
+    ];
 }
 
 /// A group, as the referee knows it.
