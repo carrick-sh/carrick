@@ -18,8 +18,8 @@ use crate::{
 use carrick_arch::Pages;
 use carrick_mem::{PocketSize, Pool, Pooled, Ref, Sys, Tally};
 use carrick_sync::{
-    At, Current, Drain, DrainList, Gate, Node, ObjectL, OnlyLooks, Platform, Prompt, Rounds, SizeL,
-    State, Until, WatchL,
+    At, Current, Drain, DrainList, Gate, InRounds, Node, ObjectL, OnlyLooks, Platform, Prompt,
+    Rounds, SizeL, State, Until, WatchL,
 };
 use core::{cell::Cell, ptr};
 use std::boxed::Box;
@@ -60,9 +60,10 @@ struct Toy {
     there: There,
     news: Times,
 }
-impl OnlyLooks for Toy {
+impl InRounds for Toy {
     const A_PORTION: usize = 1;
 }
+impl OnlyLooks for Toy {}
 impl State for Toy {
     type Shared = Rounds;
     type Want = Awaits;

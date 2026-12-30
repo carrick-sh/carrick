@@ -1,0 +1,36 @@
+{
+  "program": "eventfd2",
+  "arch": "aarch64",
+  "program_sha256": "da2d44825663e3926d0f710f8bdd3441518fd476e078fa9b1b7e57d9ccb4e928",
+  "args": [
+    "stops"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 76,
+  "stdout_sha256": "c6b71d38e5ad2e055ab3c2c774a0b7715f59fbaa917a717466cedf17b76bb1dd",
+  "stdout": "somebody stops it again and again, and it goes on each time\n  it has read 6\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "59d1422ef174170ff9c742a5411aac3a07d408ea4c1c48efb5f949e844ee6808",
+    "noticed": [
+      19,
+      63,
+      64,
+      101,
+      129,
+      220,
+      260
+    ],
+    "unnoticed": []
+  }
+}

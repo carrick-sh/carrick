@@ -39,6 +39,9 @@ carrick_wire::mistakes! {
             says "the first one to end it hasn't won",
         "carrick-ladder the_first_deadly_signal_counts"
             says "nobody has come to place"];
+    /// A program is killed in a call, goes on there and exits. Its own word counts, and not that of whoever has killed it.
+    AnExitOverridesAKill => ["carrick-ladder the_first_to_end_a_process_wins"
+        says "the first one to end it hasn't won"];
     /// A load fails, and its process doesn't end.
     FailedLoadStaysOpen => [
         "carrick-ladder a_load_that_fails_ends_the_process"
@@ -47,6 +50,14 @@ carrick_wire::mistakes! {
             says "LEAVE: the last thread left a process that hadn't ended"];
     /// A program is killed while it loads, and the host hears what the personality has made of that.
     LoadHidesTheKill => ["carrick-ladder a_stuck_load_can_be_killed" says "NotStarted(BadProgram)"];
+    /// A program is killed before it has loaded, and whoever waits for that never hears.
+    AKilledLoadSaysNothing => ["carrick-kernel model::inside::ships::the_child_is_killed" says "a thread sleeps for ever"];
+    /// A child that was killed before it had loaded has no last word with its role.
+    AKilledChildSkipsItsRolesEnd => [
+        "carrick-ladder an_inside_launch_ends_once" says "a kill in the load",
+        "carrick-ladder an_inside_launch_outlives_its_maker" says "and goes with the first process"];
+    /// Whoever waits for a load that fails goes on while the process still has all that it had.
+    AFailedLoadIsntGoneYet => ["carrick-kernel model::inside::ships::the_load_fails" says "its load has failed, and it hasn't closed yet"];
     /// `Stop` ends the first program, and forgets the others.
     StopEndsOneProgram => ["carrick-ladder stop_ends_everything_and_halts"
         says "LEAVE: the machine is over, and a program isn't"];
@@ -64,6 +75,9 @@ carrick_wire::mistakes! {
     AnExecCantBeKilled => [
         "carrick-kernel model::execs::ships::a_kill" says "a process was ended, and its thread hasn't heard of it",
         "carrick-ladder a_kill_beside_a_commit" says "the program of a killed exec runs"];
+    /// A process becomes another program, and seems to end. So its parent wouldn't hear what it does meanwhile.
+    AnExecIsAnEnd => [
+        "carrick-kernel model::execs::ships::a_kill" says "a process ends, and nobody has ended it"];
     /// A space outlives its last program because a CPU still has it, and nobody can tell. So an exact count of copies is wrong now and then.
     NobodyCountsASpaceThatStays => ["carrick-ladder a_space_stays_until_its_cpu_goes_on" says "spaces that have stayed",
         "carrick-ladder a_space_stays_where_a_slice_has_ended" says "the brother's space has stayed"];
@@ -261,5 +275,7 @@ carrick_wire::mistakes! {
             says "what is in use after a container beside another one, and before it, on 1 CPUs (waits, killed: false)",
         "carrick-ladder some_of_the_first_quarter" says "LEAVE: the machine is over, and a program isn't"];
     /// A thread has gone, and its stack in the kernel still counts.
-    AStackCountsForEver => ["carrick-ladder uses::whoever_ends_uses_nothing_any_more" says "the thread has gone"];
+    AStackCountsForEver => [
+        "carrick-ladder uses::whoever_ends_uses_nothing_any_more" says "the thread has gone",
+        "carrick-ladder an_inside_load_without_memory_says_so" says "what is left of it"];
 }

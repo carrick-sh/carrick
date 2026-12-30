@@ -578,6 +578,47 @@ fn is_there_after_a_kill(flags: u32) {
     slow.serve_until(&mut host, 1, EXITED);
     stop(host)
 }
+/// SIGTSTP comes to a parent in `vfork`, and its second thread would take it. The parent hears of it and doesn't pass it on, so nobody stops
+/// until the child has let go: that one finds what the second thread wrote after the signal. Real Linux does so: `stop_short`.
+#[test]
+fn a_stop_waits_until_the_memory_is_back() {
+    const CHILD: u32 = 4;
+    let tstp = Signal::SIGTSTP;
+    let mut all = Family::new();
+    let child = all.here();
+    all.comes_to(FIRST);
+    all.finds_at(WORD, 1);
+    all.ends();
+    let second = all.here();
+    all.comes_to(SECOND);
+    all.does([KILL, 2, tstp.get().into()]);
+    // The parent has heard of it by now. Whoever has to stand does so on the way out of this call.
+    all.comes_to(THIRD);
+    all.does([RT_SIGPENDING, OWN, SET.into()]);
+    all.0.push(Step::Store(WORD, 1));
+    all.0.push(Step::Call(threads::futex(WORD as u32, 128, 1)));
+    let parent = all.here();
+    all.adds(second, 3, (WORD + 8) as u32);
+    all.lends(VFORK, child, CHILD);
+    all.waits_for_a_good_one(CHILD);
+    all.ends();
+    let begins = all.here();
+    all.forks(parent, 2);
+    all.waits_for_a_stop(2, stopped_by(tstp));
+    all.does([KILL, 2, Signal::SIGCONT.get().into()]);
+    all.waits_for_a_good_one(2);
+    all.ends();
+    alone("vfork::a_stop_waits_until_the_memory_is_back", || {
+        let mut one = OneByOne::new();
+        let (end, gaps) = one.goes_through(&all, begins, &[SECOND, THIRD, FIRST]);
+        assert_eq!(
+            end, EXITED,
+            "whether it stopped before the child had let go"
+        );
+        assert_eq!(gaps, Gaps::NONE, "all of it is written");
+        stop(one.host)
+    })
+}
 /// The host kills a container whose three processes are in one memory: two of them sleep, and the last one computes for ever. Nothing is
 /// left: the machine looks.
 #[test]

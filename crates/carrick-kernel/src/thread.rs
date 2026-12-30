@@ -1,7 +1,7 @@
 //! Threads, and what kernel code running on one can reach.
 use crate::{
-    ContainerNr, CpuSet, First, Kernel, Kill, Launch, LeftAt, Moved, Process, Seat, ThisCpu,
-    ThreadRole, Trouble, WallWaiters, drain_here, finishes,
+    ContainerNr, CpuSet, First, Kernel, Kill, LeftAt, Moved, Process, Seat, ThisCpu, ThreadRole,
+    Trouble, WallWaiters, drain_here, finishes,
     process::{Borrowed, Goes, Lent, Sole},
     trace::{count, trace},
     worked::{Share, Usage},
@@ -10,7 +10,7 @@ use carrick_arch::{
     Access, Arch, CpuId, Left, PAGE, Rights, Ticks, Trap, UserOp, UserRegs, UserVa,
 };
 use carrick_mem::{
-    AccessError, Bytes, NoAccess, NotTaken, Note, Pool, Pooled, Ref, Refusal, Space, SpaceNr,
+    AccessError, Bytes, Held, NoAccess, NotTaken, Note, Pool, Pooled, Ref, Refusal, Space, SpaceNr,
     Staying, Sys, TakeError, TouchError, Transfer, Unfilled, UserRange, Whose,
 };
 use carrick_sync::{
@@ -110,7 +110,8 @@ pub(crate) enum Begin<S: Sys> {
     /// Something for the kernel itself.
     Kernel(First<S>),
     /// It loads a program into its new process, and then runs it.
-    Load(Launch<S>),
+    /// The bytes say which. If a running program has given them, they count for its container until the load is over.
+    Load(Ref<Bytes<S>>, Option<Held<S>>),
     /// It goes on as a copy of another program.
     Copy(<S::A as Arch>::Regs, Ref<Copied<S>>),
 }
@@ -355,10 +356,10 @@ impl<S: Sys> Thread<S> {
         let begin = this.begin.with(&mut at, |begin, _| begin.0.take());
         match must(begin, "a thread began twice") {
             Begin::Kernel(first) => first(&mut at, &me, this.kernel),
-            Begin::Load(what) => {
+            Begin::Load(payload, held) => {
                 let nowhere = must(UserVa::new(0), "zero is a user address");
                 let mut regs = UserRegs::start(nowhere, nowhere);
-                Self::run_program(this, at, me, &raw mut regs, |cx| cx.load(what));
+                Self::run_program(this, at, me, &raw mut regs, |cx| cx.load(payload, held));
             }
             Begin::Copy(mut regs, copied) => {
                 Self::run_program(this, at, me, &raw mut regs, |cx| cx.go_on(copied));
@@ -633,7 +634,9 @@ impl<'a, S: Sys> Cx<'a, S> {
     /// Says whether the new program may run. The CPU's other registers are reset first, because the personality may set some of
     /// them for its program, such as the thread pointer. Those stay, also if it sleeps after that: the thread has a space by now, and
     /// whoever has one keeps these registers over a sleep.
-    fn load(&mut self, what: Launch<S>) -> bool {
+    ///
+    /// `payload` goes before anybody hears that the program has loaded, and so does `held`, which counts it.
+    fn load(&mut self, payload: Ref<Bytes<S>>, held: Option<Held<S>>) -> bool {
         let is_reset_late = wrong!(TheResetComesAfterTheLoad);
         if !is_reset_late && !wrong!(NewProgramSeesOldVectors) {
             fresh_extra::<S::A>()
@@ -642,17 +645,17 @@ impl<'a, S: Sys> Cx<'a, S> {
         if !is_late {
             self.program.role.begins(self)
         }
-        let loaded = self.program.role.load(self, &what);
+        let loaded = self.program.role.load(self, &payload);
         if is_late {
             self.program.role.begins(self)
         }
-        let Launch { payload, stdio, .. } = what;
-        drop(stdio);
         if wrong!(APayloadIsKept) {
             let _for_ever = ManuallyDrop::new(payload);
         } else {
             drop(payload)
         }
+        // Otherwise it goes here.
+        let _too_long = wrong!(ADescriptionCountsTooLong).then_some(held);
         if is_reset_late {
             fresh_extra::<S::A>()
         }
@@ -1002,7 +1005,7 @@ impl<'a, S: Sys> Exiting<'a, S> {
     /// Whether the whole process is on its way out, and not only this thread. If one of its threads is about to run another program, only the
     /// others go.
     pub fn its_process_ends(&mut self) -> bool {
-        self.process.is_ending(&mut self.at.lend())
+        self.process.is_ending(&mut self.at)
     }
     /// Whether anybody else has this memory: another thread of this process, or a program that this one has lent it to or has it from.
     /// If not, nobody can read there any more what this thread would still write.

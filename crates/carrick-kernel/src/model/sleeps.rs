@@ -93,9 +93,7 @@ fn a_sleep_until_a_handler<const SHIPS: bool>() {
         let [child] = all_but_leave::<SHIPS>().try_into().ok().expect("one child");
         let rest = leaves_beside::<SHIPS>(child);
         let thread = cx.thread().clone();
-        let sleeps =
-            (its.member().signals).suspends(&mut cx.at, Nth::FIRST, SignalSet::EMPTY, &thread);
-        assert!(sleeps.is_ok(), "nobody else sleeps like that");
+        (its.member().signals).suspends(&mut cx.at, Nth::FIRST, SignalSet::EMPTY, &thread);
         let slept = wait_any(&mut cx.at, &cx.me, &[], until_a_signal());
         assert!(
             matches!(slept, Err(Ended::Attention(_))),
@@ -181,7 +179,7 @@ fn two_wait_only_fatal_and_one_pauses<const SHIPS: bool>() {
         let sender = its.gets_a_sibling(cx, |cx, its| {
             wait_for::<SHIPS>(1);
             let process = cx.process().clone();
-            let _ = its.member().signals.gets(
+            its.member().signals.gets(
                 &mut cx.at,
                 &process,
                 Message::of_process_1(Signal::SIGUSR1, To::Process),
@@ -219,7 +217,7 @@ fn all_wait_only_fatal_first_out_takes_it<const SHIPS: bool>() {
         }
         let sender = its.gets_a_sibling(cx, |cx, its| {
             let process = cx.process().clone();
-            let _ = its.member().signals.gets(
+            its.member().signals.gets(
                 &mut cx.at,
                 &process,
                 Message::of_process_1(Signal::SIGUSR1, To::Process),

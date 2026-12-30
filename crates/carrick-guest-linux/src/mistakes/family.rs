@@ -375,7 +375,7 @@ carrick_wire::mistakes! {
         "carrick-guest-linux family::tests::what_a_sleeper_hears" says "it hears of",
         "carrick-ladder a_wait_sleeps_on_when_a_child_leaves_its_group" says "regroup: not as on Linux"];
     /// A child ends, and each thread that sleeps in a wait looks through all children again.
-    ASleeperLooksAtAll => ["carrick-guest-linux family::tests::many_sleepers_hear_in_a_short_hold" says "steps in one hold"];
+    ASleeperLooksAtAll => ["carrick-guest-linux family::tests::strangers_hear_in_a_short_hold" says "steps in one hold"];
     /// The oldest thread leaves while the next one sleeps in a wait with `__WNOTHREAD`. What the first one had is that one's now, and one of
     /// these has ended. It sleeps on.
     TheNextOldestIsntTold => [
@@ -579,6 +579,91 @@ carrick_wire::mistakes! {
     OnlyItsFirstThreadIsAsked => [
         "carrick-guest-linux family::tests::each_thread_of_a_child_may_ask_for_a_signal"
             says "what a child gets"];
+    /// A child has stopped, and its parent waits for that. Then its number is nobody's, as if it had ended, and no signal finds it.
+    WhoeverStopsIsForgotten => [
+        "carrick-guest-linux stops::many::one_leaves_as_the_other_stops" says "the child is there",
+        "carrick-guest-linux stops::ships::one_leaves_as_the_other_stops" says "the child is there"];
+    /// A child stops, and its parent sleeps on.
+    NobodyHearsOfAStop => [
+        "carrick-guest-linux stops::many::one_leaves_as_the_other_stops" says "a thread sleeps for ever",
+        "carrick-guest-linux stops::ships::one_leaves_as_the_other_stops" says "a thread sleeps for ever"];
+    /// A thread is on its way out as its process has to stand. All others stand, and wait for it for ever.
+    WhoeverHasGoneStillCounts => [
+        "carrick-guest-linux stops::many::one_is_leaving_as_the_other_stops" says "a thread has gone, and its process's halt still counts it",
+        "carrick-guest-linux stops::ships::one_is_leaving_as_the_other_stops" says "a thread has gone, and its process's halt still counts it",
+        "carrick-guest-linux stops::many::a_process_ends_thread_by_thread_in_a_stop" says "a thread has gone, and its process's halt still counts it",
+        "carrick-guest-linux stops::ships::a_process_ends_thread_by_thread_in_a_stop" says "a thread has gone, and its process's halt still counts it"];
+    /// The parent has many threads, and the signal for it isn't finished in one hold. The rest of them never hear of it.
+    TheParentsRestIsForgotten => [
+        "carrick-guest-linux stops::many::only_the_last_thread_hears_of_the_stop" says "a thread sleeps for ever",
+        "carrick-guest-linux stops::ships::only_the_last_thread_hears_of_the_stop" says "a thread sleeps for ever"];
+    /// A child stops as its parent is just leaving it to another one. That one never hears of the stop.
+    TheHeirCantSeeItYet => [
+        "carrick-guest-linux stops::many::a_child_stops_as_its_parent_leaves" says "a thread sleeps for ever",
+        "carrick-guest-linux stops::ships::a_child_stops_as_its_parent_leaves" says "a thread sleeps for ever"];
+    /// A process ends, and still sends SIGCHLD because it stands or goes on. Each of those who make such news is here: a thread that counts itself,
+    /// one that leaves, one that hasn't heard of the end yet, and whoever sends SIGCONT.
+    ADeadProcessHasStopped => [
+        "carrick-guest-linux stops::many::a_process_ends_as_it_stops" says "what SIGCHLD says",
+        "carrick-guest-linux stops::ships::a_process_ends_as_it_stops" says "what SIGCHLD says",
+        "carrick-guest-linux stops::many::a_process_is_killed_before_all_stand" says "what SIGCHLD says",
+        "carrick-guest-linux stops::ships::a_process_is_killed_before_all_stand" says "what SIGCHLD says",
+        "carrick-guest-linux stops::many::a_process_is_killed_as_another_one_leaves" says "what SIGCHLD says",
+        "carrick-guest-linux stops::ships::a_process_is_killed_as_another_one_leaves" says "what SIGCHLD says",
+        "carrick-guest-linux stops::many::a_process_is_killed_and_one_isnt_told" says "what SIGCHLD says",
+        "carrick-guest-linux stops::ships::a_process_is_killed_and_one_isnt_told" says "what SIGCHLD says",
+        "carrick-guest-linux stops::many::a_process_that_stood_is_killed_and_goes_on" says "what SIGCHLD says",
+        "carrick-guest-linux stops::ships::a_process_that_stood_is_killed_and_goes_on" says "what SIGCHLD says",
+        "carrick-guest-linux stops::many::a_stop_that_nobody_asked_for_a_kill_and_sigcont" says "what SIGCHLD says",
+        "carrick-guest-linux stops::ships::a_stop_that_nobody_asked_for_a_kill_and_sigcont" says "what SIGCHLD says",
+        "carrick-guest-linux stops::many::a_wait_for_all_news_behind_a_kill" says "what SIGCHLD says",
+        "carrick-guest-linux stops::ships::a_wait_for_all_news_behind_a_kill" says "what SIGCHLD says"];
+    /// A plain wait hears of a stop too.
+    EveryWaitAsksForStops => [
+        "carrick-guest-linux family::tests::a_parent_hears_of_a_stop_once" says "a plain wait, beside a stop"];
+    /// Two threads wait for one child that stops, and both hear of it.
+    BothWaitersHearIt => [
+        "carrick-guest-linux family::tests::a_parent_hears_of_a_stop_once" says "a second wait for one stop"];
+    /// A child has stopped, or gone on, and nobody has asked. Then somebody kills it. A wait still tells of the old news.
+    OldNewsOutlivesAKill => [
+        "carrick-ladder cases_that_run_already" says "stop_unread: not as on Linux",
+        "carrick-guest-linux family::tests::old_news_goes_with_a_kill" says "old news behind a kill",
+        "carrick-guest-linux family::tests::a_wait_passes_old_news_and_gets_an_end" says "one wait, with old news of another child",
+        "carrick-guest-linux family::tests::a_sleeping_heir_hears_no_old_news" says "old news of an orphan behind a kill",
+        "carrick-guest-linux stops::many::a_process_ends_as_it_stops" says "what the parent hears",
+        "carrick-guest-linux stops::ships::a_process_ends_as_it_stops" says "what the parent hears",
+        "carrick-guest-linux stops::many::a_stop_that_nobody_asked_for_and_a_kill" says "what the parent hears",
+        "carrick-guest-linux stops::ships::a_stop_that_nobody_asked_for_and_a_kill" says "what the parent hears",
+        "carrick-guest-linux stops::many::a_wait_for_all_news_behind_a_kill" says "what the parent hears",
+        "carrick-guest-linux stops::ships::a_wait_for_all_news_behind_a_kill" says "what the parent hears",
+        "carrick-guest-linux stops::many::an_heir_gets_old_news_behind_a_kill" says "what an heir hears",
+        "carrick-guest-linux stops::ships::an_heir_gets_old_news_behind_a_kill" says "what an heir hears"];
+    /// Two sleep in waits for a stop, and only one of them is woken. It finds another child, and the other one sleeps on.
+    OneSleeperLooksForAll => [
+        "carrick-guest-linux family::tests::everybody_looks_who_waits_for_a_stop" says "I2: somebody waits for what is there",
+        "carrick-guest-linux stops::many::two_threads_wait_for_one_stop" says "I2: somebody waits for what is there",
+        "carrick-guest-linux stops::ships::two_threads_wait_for_one_stop" says "I2: somebody waits for what is there"];
+    /// A child stops, and many sleep in waits for that. The first few are woken, and whoever sent the news goes away.
+    TheOtherSleepersArentWoken => [
+        "carrick-guest-linux family::tests::all_who_sleep_look_as_a_child_stops" says "who looks as a child stops"];
+    /// A child has ended, and somebody tells its parent only then that it has stopped. The end is lost.
+    LateNewsHidesAnEnd => [
+        "carrick-guest-linux family::tests::late_news_changes_no_end" says "an end, and then late news"];
+    /// Many sleep in waits for a stop, and an orphan comes that has stopped. Each of them looks for it in the same hold.
+    EachSleeperLooksForTheNews => [
+        "carrick-guest-linux family::tests::many_sleepers_hear_of_orphans_in_a_short_hold" says "steps in one hold"];
+    /// An orphan has stopped before it got this parent, and a wait for that doesn't find it.
+    AnOrphansStopIsForgotten => [
+        "carrick-guest-linux family::tests::an_heir_finds_that_an_orphan_has_stopped" says "what a wait finds"];
+    /// Many sleep in waits as orphans come. Whoever gets one looks for it twice in the same hold.
+    WhoeverGetsOneLooksTwice => [
+        "carrick-guest-linux family::tests::many_sleepers_hear_of_orphans_in_a_short_hold" says "steps in one hold"];
+    /// A thread sleeps in a wait for a stop. It gets an orphan that has stopped before, and sleeps on.
+    ASleepingHeirHearsOnlyOfEnds => [
+        "carrick-guest-linux family::tests::an_heir_finds_that_an_orphan_has_stopped" says "I2: somebody waits for what is there",
+        "carrick-guest-linux family::tests::a_sleeping_heir_hears_of_a_stop_between_two_holds" says "I2: somebody waits for what is there",
+        "carrick-guest-linux stops::many::a_child_stops_as_its_parent_leaves" says "I2: somebody waits for what is there",
+        "carrick-guest-linux stops::ships::a_child_stops_as_its_parent_leaves" says "I2: somebody waits for what is there"];
     /// `/proc/.../stat` reads `FamilyL` and `SignalsL` in two separate holds instead of one.
     ProcLooksInTwoHolds => ["carrick-guest-linux family::tests::proc_stat_never_sees_unreaped_child_as_gone" says "must never vanish"];
     /// `/proc/<pid>/task` skips an entry when continuing a listing across portions.
@@ -604,4 +689,12 @@ carrick_wire::mistakes! {
         says "sleeping child must report its exact 65-byte syscall line"];
     /// Reading `/proc/.../syscall` skips the access check that `get_robust_list` uses.
     ProcSyscallIgnoresMayLook => ["carrick-ladder programs_from_the_manuals" says "proc_syscall: not as on Linux"];
+    /// Reading `/proc/<pid>/exe` skips the access check that `get_robust_list` uses.
+    ProcExeIgnoresMayLook => ["carrick-ladder programs_from_the_manuals" says "proc_exe: not as on Linux"];
+    /// Reading `/proc/<pid>/exe` ignores that the process's first thread has exited while siblings live.
+    ProcExeIgnoresExitedLeader => ["carrick-guest-linux family::tests::proc_exe_returns_gone_when_leader_exits_while_sibling_lives" says "exited leader must return Gone"];
+    /// `execve` fails with `ENAMETOOLONG` when `/proc/<pid>/exe`'s canonical path exceeds 4,096 bytes.
+    ExecFailsOnLongExePath => ["carrick-guest-linux paths::tests::walk_way_records_too_long_without_failing" says "walk_way must succeed on >4096 byte path"];
+    /// `execve` keeps the old program's `/proc/<pid>/exe` path instead of replacing it with the new one.
+    ExecKeepsOldExe => ["carrick-ladder execve_updates_proc_self_exe" says "execve must update /proc/self/exe"];
 }

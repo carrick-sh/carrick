@@ -12,8 +12,8 @@
 use crate::lookout::{Awaits, There, Times};
 use carrick_mem::{Pool, Pooled, Ref, Sys, TakeError};
 use carrick_sync::{
-    At, Current, Drain, Ended, Gate, Keep, Left, Level, MayAllocate, MayWaitForever, Node, ObjectL,
-    Observer, OnlyLooks, Round, Rounds, State, Until, Watch,
+    At, Current, Drain, Ended, Gate, InRounds, Keep, Left, Level, MayAllocate, MayWaitForever,
+    Node, ObjectL, Observer, OnlyLooks, Round, Rounds, State, Until, Watch,
 };
 use carrick_wire::wrong;
 use core::{cell::Cell, fmt::Debug, marker::PhantomData, ptr::NonNull};
@@ -117,13 +117,14 @@ impl<W: Says> State for Shown<W> {
     }
     fn take(&mut self, _: &Rounds, _: &Wants<W>) {}
 }
-impl<W: Says> OnlyLooks for Shown<W> {
+impl<W: Says> InRounds for Shown<W> {
     const A_PORTION: usize = if cfg!(test) {
         1
     } else {
         carrick_sync::A_PORTION
     };
 }
+impl<W: Says> OnlyLooks for Shown<W> {}
 
 /// Where whoever watches a thing waits. A thing has one for each of its sides, and it's an object of its own: the thing may go while there is
 /// still a rest here.

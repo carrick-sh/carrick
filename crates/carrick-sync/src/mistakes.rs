@@ -684,6 +684,9 @@ carrick_wire::mistakes! {
     TheSameIsNews => ["carrick-sync gate::looks::a_hold_looks_at_a_portion" says "looks where nothing changes"];
     /// Somebody else has changed the gate meanwhile, and goes over all who wait. The first one goes on all the same.
     AnOldRoundGoesOn => ["carrick-sync gate::looks::a_hold_looks_at_a_portion" says "looks of an older change"];
+    /// A hold asks everybody about something else that has come, while a round is on its way. That counts as the round's own look.
+    AnyLookIsTheRounds => ["carrick-sync model::rounds::many::something_to_take_comes_between_two_portions" says "I2: somebody waits for what is there",
+        "carrick-sync model::rounds::ships::something_to_take_comes_between_two_portions" says "I2: somebody waits for what is there"];
     /// Whoever has changed a gate goes from one portion to the next without a pause. So nobody else has that CPU until all have been looked at.
     NobodyComesBetweenPortions => ["carrick-sync gate::looks::a_hold_looks_at_a_portion" says "pauses of a whole round"];
     /// Somebody goes to the front of a queue in which objects wait, and doesn't get the queue's number.
