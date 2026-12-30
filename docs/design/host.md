@@ -672,7 +672,7 @@ The guest checks replies too: a count is clamped to what was asked for.
 
 **It may not assume:**
 
-- that containers in one machine are safe from each other if the guest kernel is broken: use two machines;
+- that containers in one machine are safe from each other, whether or not the guest kernel works as it should: they trust each other (`docs/linux.md`), so use two machines;
 - that files a guest wrote are safe to follow: a guest may leave a link to `/etc/passwd` in a shared directory;
 - protection from side channels, by time or by what a CPU does ahead of itself (Meltdown, Spectre): use one machine for each level of trust;
 - that a hypervisor or carrick bug stays contained: the machine shares the embedder's process, so put it in a helper process if that matters.
