@@ -1,0 +1,48 @@
+{
+  "program": "stop_heir",
+  "arch": "x86_64",
+  "program_sha256": "f2d74609370781e4e110eb539947ad2d76ab16a5382810acc20e05f70064d30d",
+  "args": [
+    "sleeps"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 195,
+  "stdout_sha256": "7cf4e473a84023589395ccd2e477490ac95c4b56017d58a4cf2fa297efcfc431",
+  "stdout": "it has stopped\n  another end had to wake it 1\n  its wait gives number 2\n      its status 0\nit has stopped, and goes on\n  another end had to wake it 1\n  its wait gives number 2\n      its status 0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "941366e370eb380f55ceb61c0cbfeed9019197167f8369e1b3a6b19dec55b670",
+    "noticed": [
+      0,
+      1,
+      9,
+      13,
+      14,
+      24,
+      56,
+      61,
+      62,
+      127,
+      228,
+      247,
+      257
+    ],
+    "unnoticed": [
+      3,
+      35
+    ],
+    "sometimes": [
+      219
+    ]
+  }
+}

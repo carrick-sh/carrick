@@ -1,4 +1,4 @@
-use carrick_linux_abi::{BadEnd, ExitCode, Signal, Status, WaitStatus};
+use carrick_linux_abi::{BadEnd, ChildDid, ExitCode, Signal, Status, WaitStatus};
 use carrick_wire::{End, How, bytes_of};
 
 #[test]
@@ -116,6 +116,11 @@ fn a_parent_hears_how_its_child_ended() {
         let ours = WaitStatus::from(Status::Signalled(Signal::new(n).unwrap()));
         assert_eq!(bytes_of(&ours), bytes_of(&n), "after signal {n}");
     }
+    // `waitid_writes_two_parts` asks real Linux for these two.
+    let stops = WaitStatus::from(ChildDid::Stopped(Signal::SIGSTOP));
+    assert_eq!(bytes_of(&stops), bytes_of(&0x137f_u32), "after a stop");
+    let goes_on = WaitStatus::from(ChildDid::WentOn);
+    assert_eq!(bytes_of(&goes_on), bytes_of(&0xffff_u32), "as it goes on");
 }
 #[test]
 #[cfg(target_os = "linux")]

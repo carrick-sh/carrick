@@ -472,10 +472,16 @@ where
         let member = &self.process.family.member;
         let called = &self.family.called;
         // Whoever joins it goes on as soon as its farewell has been said. By then no signal may find it.
+        let takes_no_more = |exiting: &mut Exiting<'_, S>| {
+            let goes = if exiting.its_process_ends() {
+                Goes::ItsProcess
+            } else {
+                Goes::ItAlone
+            };
+            member.takes_no_more(&mut exiting.at(), called.nth(), goes)
+        };
         if !wrong!(WhoeverLeavesStillTakesSignals) {
-            member
-                .signals
-                .takes_no_more(&mut exiting.at(), called.nth())
+            takes_no_more(exiting)
         }
         // Whichever row it has to sort, it stops as soon as that one is done.
         let sorts = |exiting: &mut Exiting<'_, S>, row| {
@@ -504,6 +510,9 @@ where
             leaves_its_children(exiting)
         }
         farewell::says_farewell(self, &mut Leaves::ForGood(exiting));
+        if wrong!(WhoeverLeavesStillTakesSignals) {
+            takes_no_more(exiting)
+        }
         if !wrong!(TheNumberGoesFirst) {
             leaves_its_children(exiting)
         }

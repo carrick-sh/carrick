@@ -374,7 +374,7 @@ fn rests<S: Sys>(
 ) -> Result<Slept, Early> {
     if let Some(these) = meanwhile.take() {
         let thread = cx.thread();
-        me.signals().suspends(&mut cx.at, these, thread)?
+        me.signals().suspends(&mut cx.at, these, thread)
     }
     let cut = if wrong!(APollIsMadeAgain) {
         Cut::Restarts
