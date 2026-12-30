@@ -542,7 +542,7 @@ carrick_wire::mistakes! {
     TrustsALateCall => ["carrick-sync model::objects::many::object_timer_set_again_as_it_fires"
         says "it fired at 5 for 9"];
     /// A gate has an alarm, and somebody only leaves. The time has gone on, and nobody asks who is due by now.
-    ALeaveAsksNobodyByTheClock => ["carrick-kernel model::wall_gate::many::an_earlier_one_comes" says "I2: somebody waits for what is there"];
+    ALeaveAsksNobodyByTheClock => ["carrick-kernel model::wall_gate::many::another_one_leaves_as_one_is_due" says "I2: somebody waits for what is there"];
     /// Whoever sets a timer knows only of its own clock, and the timer still stands at another one.
     ATimerIsSetWhereItStands => ["carrick-sync model::objects::many::object_timer_moves_to_another_clock"
         says "O2: a node was enrolled twice"];
