@@ -84,7 +84,7 @@ carrick_wire::mistakes! {
     ARefusedPointerIsForgotten => ["carrick-ladder cases_that_run_already"
         says "lent-register: not as on Linux"] only_on "x86_64";
     /// There is no child because of its thread pointer, and its number is never free again.
-    ARefusedPointerKeepsTheNumber => ["carrick-ladder nothing_is_left_after_two_thousand_children"
+    ARefusedPointerKeepsTheNumber => ["carrick-ladder nothing_is_left_after_two_thousand_clones"
         says "and what one has without any"] only_on "x86_64";
     /// A child is to have no handlers, and has its parent's.
     HandlersComeAlong => [

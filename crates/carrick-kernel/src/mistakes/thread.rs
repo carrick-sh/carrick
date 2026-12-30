@@ -5,7 +5,8 @@ carrick_wire::mistakes! {
         "carrick-ladder a_stop_before_a_child_has_a_thread"
             says "STACK: the threads don't have the stacks that are out",
         "carrick-kernel model::forks::ships::a_kill_of_the_parent"
-            says "what is out"];
+            says "what is out",
+        "carrick-ladder an_inside_launch_without_memory_leaves_nothing" says "a spare stack is still there"];
     /// A thread is made, and never comes into the run queue.
     NewThreadIsntQueued => [
         "carrick-ladder a_thread_is_whole_on_the_next_cpu"

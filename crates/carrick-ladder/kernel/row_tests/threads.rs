@@ -232,12 +232,11 @@ impl Row<'_, '_, '_> {
             return Some(got() - before);
         };
         let what = Launch {
-            personality: ROW,
             payload,
             stdio: [None, None, None],
             image: None,
         };
-        match self.kernel.launch(self.at, what) {
+        match self.kernel.launch(self.at, ROW, what) {
             Ok(process) => {
                 self.end_of(&process);
                 self.wait_for_stacks(stacks);

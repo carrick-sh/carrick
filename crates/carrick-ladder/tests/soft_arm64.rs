@@ -1,5 +1,7 @@
 //! Every file of tests with a machine runs on arm64 Linux too, or a list says why not. Otherwise a new one would be
 //! missing there, and nobody would hear of it.
+#[cfg(carrick_planted)]
+use carrick_ladder::mistakes;
 use carrick_ladder::{
     folder::Folder,
     programs::{TargetArch, slice_2},
@@ -9,6 +11,7 @@ use carrick_ladder::{
     },
     sources::{Build, Program, Test, files_of_tests, holds, inside, parts, tests_in},
 };
+use carrick_wire::wrong;
 use std::{collections::BTreeSet, fs, path::Path};
 
 /// The packages that have such files, those of one CPU's own aside.
@@ -60,6 +63,10 @@ fn no_machine_means_none() {
     let ladder: Vec<_> = files()
         .into_iter()
         .filter(|(file, _)| file.package == "carrick-ladder")
+        .map(|(file, text)| {
+            let one_more = file.name == "only_builds" && wrong!(ABuildStartsAMachine);
+            (file, if one_more { text + ways[1] } else { text })
+        })
         .collect();
     let hidden: Vec<_> = (ladder.iter())
         .filter(|(file, text)| NO_MACHINE.contains(file) && starts(text))
@@ -288,6 +295,24 @@ fn each_part_has_its_machine() {
     assert!(job.contains(&all), "it has no `{}`", all.trim());
     let runs = "--bin soft-arm64 -- ${{ matrix.part }}";
     assert!(job.contains(runs), "it doesn't say which part to run");
+}
+
+/// `soft-arm64` leaves `only_builds` out, since it has no machine. What our kernel files are like depends on the CPU, so another job there runs
+/// it.
+#[test]
+fn whoever_only_builds_does_so_on_arm_too() {
+    let checks = include_str!("../../../.github/workflows/checks.yml");
+    let (_, job) =
+        (checks.split_once("\n  only-builds-arm64:\n")).expect("the job `only-builds-arm64`");
+    let job = job.split("\n\n").next().expect("its lines");
+    let has = |line: &str| job.lines().any(|its| its.trim_start() == line);
+    let step = [
+        "if: needs.what.outputs.full == 'true'",
+        "runs-on: ubuntu-24.04-arm",
+        "- run: cargo test --locked -p carrick-ladder --test only_builds",
+    ];
+    let runs = step.into_iter().all(has) && !wrong!(NobodyBuildsOnArm);
+    assert!(runs, "no job on arm64 Linux runs them: {step:?}");
 }
 
 /// The conditions that leave something out on our CPU which both others have, or the other way round: in how many ways one can

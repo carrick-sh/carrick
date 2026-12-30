@@ -41,10 +41,11 @@ const ROW_TID: RowNr = RowNr::new(5);
 const ROW_TID_STAT: RowNr = RowNr::new(6);
 const ROW_PID_SYSCALL: RowNr = RowNr::new(7);
 const ROW_TID_SYSCALL: RowNr = RowNr::new(8);
-const ROW_PID_STATUS: RowNr = RowNr::new(9);
-const ROW_TID_STATUS: RowNr = RowNr::new(10);
-const ROW_PID_COMM: RowNr = RowNr::new(11);
-const ROW_TID_COMM: RowNr = RowNr::new(12);
+const ROW_PID_EXE: RowNr = RowNr::new(9);
+const ROW_PID_STATUS: RowNr = RowNr::new(10);
+const ROW_TID_STATUS: RowNr = RowNr::new(11);
+const ROW_PID_COMM: RowNr = RowNr::new(12);
+const ROW_TID_COMM: RowNr = RowNr::new(13);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ProcRow {
@@ -53,6 +54,7 @@ enum ProcRow {
     Pid,
     PidStat,
     PidSyscall,
+    PidExe,
     PidStatus,
     PidComm,
     Task,
@@ -70,6 +72,7 @@ impl ProcRow {
             ROW_PID => Some(ProcRow::Pid),
             ROW_PID_STAT => Some(ProcRow::PidStat),
             ROW_PID_SYSCALL => Some(ProcRow::PidSyscall),
+            ROW_PID_EXE => Some(ProcRow::PidExe),
             ROW_PID_STATUS => Some(ProcRow::PidStatus),
             ROW_PID_COMM => Some(ProcRow::PidComm),
             ROW_TASK => Some(ProcRow::Task),
@@ -167,6 +170,12 @@ fn rows<S: Sys>() -> &'static [Row<S>] {
             above: Some(ROW_TID),
             rights: Mode(0o100_400),
             is: Is::File(write_syscall_row),
+        },
+        Row {
+            name: c"exe",
+            above: Some(ROW_PID),
+            rights: Mode(0o120_777),
+            is: Is::Link(write_exe_link),
         },
         Row {
             name: c"status",
@@ -283,6 +292,7 @@ impl<S: Sys> Proc<S> {
                 ProcRow::Pid
                 | ProcRow::PidStat
                 | ProcRow::PidSyscall
+                | ProcRow::PidExe
                 | ProcRow::PidStatus
                 | ProcRow::PidComm
                 | ProcRow::Task,
@@ -649,6 +659,7 @@ impl<S: Sys> MadeUp<S> for Proc<S> {
             | ProcRow::Tid
             | ProcRow::TidStat
             | ProcRow::TidSyscall
+            | ProcRow::PidExe
             | ProcRow::TidStatus => None,
         }
     }
@@ -691,6 +702,7 @@ impl<S: Sys> MadeUp<S> for Proc<S> {
             | ProcRow::Tid
             | ProcRow::TidStat
             | ProcRow::TidSyscall
+            | ProcRow::PidExe
             | ProcRow::TidStatus => Err(FileEnd::OtherKind),
         }
     }
@@ -718,6 +730,34 @@ fn write_self_link<S: Sys>(
     let mut tmp = [0u8; 16];
     let s = format_u32(pid, &mut tmp);
     push_bytes(at, to, s)
+}
+
+/// Bare: generated `/proc/<pid>/exe` symlink target bytes.
+fn write_exe_link<S: Sys>(
+    proc: &Proc<S>,
+    at: &mut At<'_, ChangeL>,
+    by: &Asker<'_, S>,
+    key: Key,
+    to: &mut Array<u8, S>,
+) -> Result<(), FileEnd> {
+    let target = Proc::<S>::target_of(key)?;
+    let asker_pid = if let Some(thread) = by.who.downcast_ref::<LinuxThread<S>>() {
+        if !thread.process.family.member.same_family(&proc.family) {
+            return Err(FileEnd::Denied);
+        }
+        Some(thread.process.family.member.pid())
+    } else {
+        by.who.downcast_ref::<TextAsker>().map(|asker| asker.pid)
+    };
+    match proc
+        .family
+        .proc_exe(&mut at.lend::<Drain>(), to_proc(target), asker_pid)
+    {
+        Ok(crate::about::ExePath::Path(exe)) => push_bytes(at, to, &exe),
+        Ok(crate::about::ExePath::TooLong) => Err(FileEnd::TooLong),
+        Err(crate::family::ProcReadRefused::Denied) => Err(FileEnd::Denied),
+        Err(crate::family::ProcReadRefused::Gone) => Err(FileEnd::Gone),
+    }
 }
 
 /// Bare: generated `/proc/<pid>/stat` or `/proc/<pid>/task/<tid>/stat` bytes.

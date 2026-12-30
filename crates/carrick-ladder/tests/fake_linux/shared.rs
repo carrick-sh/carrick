@@ -154,8 +154,8 @@ impl Personality<Fakes> for HoldChange {
     }
 }
 impl ThreadRole<Fakes> for HoldChangeThread {
-    fn load(&self, cx: &mut Cx<'_, Fakes>, what: &Launch<Fakes>) -> Result<(), StartError> {
-        self.0.load(cx, what)
+    fn load(&self, cx: &mut Cx<'_, Fakes>, payload: &Bytes<Fakes>) -> Result<(), StartError> {
+        self.0.load(cx, payload)
     }
     fn syscall(&self, cx: &mut Cx<'_, Fakes>, imm: u16) {
         if cx.regs().call[0] == HOLD_CHANGE {

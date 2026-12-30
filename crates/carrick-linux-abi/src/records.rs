@@ -3,8 +3,8 @@
 //! A program may have written anything into a record that it passes. So its fields are types that any bits are a
 //! value of, and a call makes something else of them.
 use crate::{
-    Answer, Cpu, Errno, FdWord, FileKind, FromAnyArg, FromArg, Pid, Position, Signal, SignalSet,
-    Status, call::only_here::OnlyHere,
+    Answer, ChildDid, Cpu, Errno, FdWord, FileKind, FromAnyArg, FromArg, Pid, Position, Signal,
+    SignalSet, Status, call::only_here::OnlyHere,
 };
 use carrick_arch::{CpuId, UserVa};
 use carrick_wire::{
@@ -1486,9 +1486,11 @@ pub struct ChildNews {
     child: SigChild,
 }
 impl ChildNews {
-    /// `CLD_EXITED` and `CLD_KILLED`.
+    /// `CLD_EXITED`, `CLD_KILLED`, `CLD_STOPPED` and `CLD_CONTINUED`.
     const EXITED: u32 = 1;
     const KILLED: u32 = 2;
+    const STOPPED: u32 = 5;
+    const CONTINUED: u32 = 6;
     /// What `waitid` says with `WNOHANG` if no child has ended yet.
     pub const NOBODY: ChildNews = ChildNews {
         what: SigWhat {
@@ -1503,10 +1505,13 @@ impl ChildNews {
         },
     };
 
-    pub fn new(pid: Pid, user: Uid, how: Status) -> ChildNews {
-        let (code, status) = match how {
-            Status::Exited(code) => (Self::EXITED, code.get()),
-            Status::Signalled(signal) => (Self::KILLED, signal.get()),
+    /// The status is a code or a signal. For one that goes on it's SIGCONT: sigaction(2).
+    pub fn new(pid: Pid, user: Uid, did: impl Into<ChildDid>) -> ChildNews {
+        let (code, status) = match did.into() {
+            ChildDid::Ended(Status::Exited(code)) => (Self::EXITED, code.get()),
+            ChildDid::Ended(Status::Signalled(signal)) => (Self::KILLED, signal.get()),
+            ChildDid::Stopped(signal) => (Self::STOPPED, signal.get()),
+            ChildDid::WentOn => (Self::CONTINUED, Signal::SIGCONT.get()),
         };
         ChildNews {
             what: SigWhat {

@@ -19,7 +19,7 @@ carrick_wire::mistakes! {
         says "it isn't the one that ships"];
     /// The kernel file that ships has the tables for tools on the host in it, which no machine loads.
     TheTablesShipToo => ["carrick-ladder only_a_file_with_names_has_the_tables"
-        says "the file that ships has the tables"];
+        says "the file that ships has the tables"] only_builds 4;
     /// A test that never ends doesn't say how far it got.
     NobodyCountsSteps => ["carrick-bare host::tests::whoever_never_ends_says_how_far_it_got"
         says "nobody hears how far it got"];
