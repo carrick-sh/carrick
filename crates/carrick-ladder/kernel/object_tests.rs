@@ -48,7 +48,7 @@ fn next_to(at: UserVa) -> UserVa {
 }
 /// New shared memory.
 pub fn share(cx: &mut Cx, space: &Space, to: VaRange, rights: Rights) {
-    let object = MemObject::zeros(&mut cx.at, to.pages).expect("room for an object");
+    let object = MemObject::zeros(&mut cx.at, to.pages, None).expect("room for an object");
     show(cx, space, to, rights, object)
 }
 pub fn show(
@@ -441,7 +441,7 @@ fn what_is_left_shows_the_same_pages(cx: &mut Cx) {
     assert_eq!(one(cx, &space, 0, 4), 2, "two objects side by side");
     let was = [0, 2].map(|page| read(cx, &space, place(page)).expect("it may be read").0);
     assert_eq!(was, [0, 8], "what each object has");
-    let short = MemObject::zeros(&mut cx.at, Pages(1)).expect("room for an object");
+    let short = MemObject::zeros(&mut cx.at, Pages(1), None).expect("room for an object");
     show(cx, &space, range(place(4), 2), WRITE, short);
     write(cx, &space, place(4), 1).expect("the object's only page");
     for no in [
@@ -612,7 +612,7 @@ fn nobody_gets_a_number_twice(cx: &mut Cx) {
     let space = Active::own(cx);
     let (mut names, mut places) = ([None; ROUNDS], [0; ROUNDS]);
     for round in 0..ROUNDS {
-        let object = MemObject::zeros(&mut cx.at, Pages(1)).expect("room for an object");
+        let object = MemObject::zeros(&mut cx.at, Pages(1), None).expect("room for an object");
         places[round] = ptr::from_ref(&*object).addr();
         show(cx, &space, range(place(0), 1), WRITE, object);
         let its = space.whose(&mut cx.at, &cx.me, place(0));

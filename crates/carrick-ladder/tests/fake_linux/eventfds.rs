@@ -235,3 +235,75 @@ fn whoever_sleeps_at_an_eventfd_is_killed() {
         in_this_order(all, begins, &[FIRST])
     })
 }
+/// Exact counts for one round of `eventfd` write and read between two processes on one CPU:
+/// parent writes A and sleeps on B; child reads A and writes B.
+/// No mistake: exact work counts; any extra call, copy, switch, sleep, wake, fault or host trip fails this test directly.
+#[test]
+fn round_between_two_processes_exact_counts() {
+    const A: u32 = ONE;
+    const B: u32 = ONE + 1;
+    let build = |rounds: usize| {
+        let mut all = Family::new();
+        let child = all.here();
+        for _ in 0..rounds {
+            all.moves(READ, [A, 8], FAR, bytes(8));
+            all.finds_at(FAR, 1);
+            all.0.push(Step::Store(FAR, 1));
+            all.moves(WRITE, [B, 8], FAR, bytes(8));
+        }
+        all.ends();
+        let begins = all.here();
+        all.0.push(Step::Store(FAR, 1));
+        all.asks([EVENTFD2, 0, 0], bytes(A as usize));
+        all.asks([EVENTFD2, 0, 0], bytes(B as usize));
+        all.forks(child, 2);
+        for _ in 0..rounds {
+            all.0.push(Step::Store(FAR, 1));
+            all.moves(WRITE, [A, 8], FAR, bytes(8));
+            all.moves(READ, [B, 8], FAR, bytes(8));
+            all.finds_at(FAR, 1);
+        }
+        all.waits_for_a_good_one(2);
+        all.ends();
+        program(&all.0, begins.0)
+    };
+    alone("eventfds::round_between_two_processes_exact_counts", || {
+        // Keep both unrolled programs within one code page so launch overhead is identical.
+        const EXTRA: i64 = 4;
+        let mut host = linux_with(1);
+        host.stop_the_clock();
+        let mut slow = Slow::new(PAGE);
+        let mut run_rounds = |job: u32, rounds: usize| -> Vec<u64> {
+            let elf = build(rounds);
+            let before = host.counts();
+            launch_linux(&mut host, job, [0; 3], &elf);
+            slow.serve(&mut host, |_, _| ());
+            assert_eq!(slow.news.last(), Some(&(job, EXITED)), "rounds={rounds}");
+            let after = host.counts();
+            after
+                .iter()
+                .zip(before.iter())
+                .map(|(a, b)| a - b)
+                .collect()
+        };
+        let _warm = run_rounds(1, 2);
+        let one = run_rounds(2, 2);
+        let more = run_rounds(3, 2 + EXTRA as usize);
+        stop(host);
+        let diff = |what: Count| more[what as usize] as i64 - one[what as usize] as i64;
+        assert_eq!(diff(Count::Call), 4 * EXTRA, "4 syscalls per round");
+        assert_eq!(diff(Count::Copy), 4 * EXTRA, "4 8-byte copies per round");
+        assert_eq!(diff(Count::Switch), 2 * EXTRA, "2 switches per round");
+        assert_eq!(diff(Count::Slept), 2 * EXTRA, "2 sleeps per round");
+        for zero in [
+            Count::Wake,
+            Count::Fault,
+            Count::Request,
+            Count::Reply,
+            Count::FrameOut,
+            Count::PieceOut,
+        ] {
+            assert_eq!(diff(zero), 0, "{zero:?} must stay 0 per round");
+        }
+    })
+}

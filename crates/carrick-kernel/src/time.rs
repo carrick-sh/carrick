@@ -219,7 +219,8 @@ impl Now {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Moment(pub(crate) Duration);
 impl Moment {
-    const LAST: Duration = Duration::from_nanos(i64::MAX.unsigned_abs());
+    /// No time that a program gives is longer, and none is later.
+    pub const LAST: Duration = Duration::from_nanos(i64::MAX.unsigned_abs());
     /// When the counter has run for so long.
     pub fn since_zero(time: Duration) -> Moment {
         Moment(time.min(Moment::LAST))

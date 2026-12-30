@@ -8,7 +8,10 @@ use crate::{
     worked::Account,
 };
 use carrick_arch::{KernelStack, Pages};
-use carrick_mem::{Held, Map, Note, Pooled, Ref, Space, StillHas, Sys, TakeError, Tally, Vacant};
+use carrick_mem::{
+    Held, Map, Owner, Owners, Pooled, Ref, Space, StillHas, Sys, TakeError, Tally, Vacant,
+    gives_soon,
+};
 use carrick_sync::{
     At, ContainerL, Counts, Current, Drain, Ended, Gate, Killed, Level, Locked, MembersL, Meter,
     Node, ObjectL, Observer, Spin, State, Ticks, TimerL, Top, Until,
@@ -104,6 +107,7 @@ impl<S: Sys> Process<S> {
         load: Option<Result<(), StartError>>,
         most_before: Pages,
     ) -> Process<S> {
+        let memory = Some(space.owners().clone());
         let mut clock = role.clock_page();
         if wrong!(ACopyHasNoPage) && load.is_some() {
             clock = None
@@ -121,6 +125,8 @@ impl<S: Sys> Process<S> {
                 stay: 0,
                 own: None,
                 told: ThreadId::NONE,
+                memory,
+                has_to_go: false,
             }),
             space: Locked::new(CurrentSpace {
                 space: Some(space),
@@ -172,7 +178,7 @@ impl<S: Sys> Process<S> {
             wrong!(ABorrowerCountsTooEarly),
         ];
         if isnt_counted.contains(&true) && space.others_have_it(at) {
-            let _nobody_has_it = space.lets_go(at, None);
+            let _nobody_has_it = space.owners().becomes_another(at, Owner::GoesOn);
         }
         self.members.with(at, |members, _| {
             check(
@@ -217,12 +223,16 @@ impl<S: Sys> Process<S> {
     /// ended the process by now, `own` is how it has ended. No other thread can come after that, because nobody is left who could make
     /// one.
     pub(crate) fn goes(&self, at: &mut At<'_, Top>, own: Option<End>) {
-        self.members.with(at, |members, _| members.goes(own))
+        self.members.with(at, |members, at| members.goes(at, own))
     }
     /// The very last thing that a thread does in its process. It has let go of the memory, and its CPU has too.
     ///
     /// Exactly one of them hears that it is the last. It needn't be the one that was the last to say that it [goes](Self::goes).
     pub(crate) fn retires(&self, at: &mut At<'_, Top>, me: ThreadId) -> Goes {
+        // Another thread may close the process right after this, and this one's stack is still on its way.
+        if !wrong!(OnlyTheLastOneSaysThatItGives) {
+            gives_soon::<S>()
+        }
         // In a hold of its own, and the other one may do the same just now.
         let sees_another =
             wrong!(NobodyIsTheLast) && (self.members).with(at, |members, _| !members.has_only(me));
@@ -274,10 +284,18 @@ impl<S: Sys> Process<S> {
         how: Result<(), StartError>,
     ) -> Result<(), StartError> {
         self.members.with(at, |members, at| {
-            let how = if members.phase == Phase::Open || wrong!(LoadHidesTheKill) {
-                how
-            } else {
-                Err(StartError::Killed)
+            let how = match members.phase {
+                Phase::Open => how,
+                _ if wrong!(LoadHidesTheKill) => how,
+                // Its memory was the best one to end while it still loaded.
+                Phase::Ending(end)
+                    if end.how == How::OutOfMemory && !wrong!(ALaunchHidesWhyItEnded) =>
+                {
+                    Err(StartError::NoMemory)
+                }
+                Phase::Narrowing(_) | Phase::Ending(_) | Phase::Closed(_) => {
+                    Err(StartError::Killed)
+                }
             };
             if members.phase == Phase::Open || !wrong!(AKilledLoadSaysNothing) {
                 members.load = Some(how)
@@ -327,16 +345,30 @@ impl<S: Sys> Process<S> {
         let space = self.space.with(at, |now, _| now.space.clone());
         must(space, HAS_A_SPACE)
     }
-    /// Its old one.
-    fn changes_space(&self, at: &mut At<'_, Top>, new: Ref<Space<S>>) -> Ref<Space<S>> {
-        new.is_for_one_more(at);
-        let old = self.space.with(at, |now, _| {
-            if !wrong!(AnExecForgetsThePeak) {
-                now.most_before = now.most()
-            }
-            now.space.replace(new)
+    /// Its old one, and how it stood with this process as it lost that.
+    ///
+    /// Whoever ends it says so to the memory that it has. So the memory changes in the hold of the members: nobody ends the process between
+    /// the two, and each of the two memories knows the truth.
+    fn changes_space(&self, at: &mut At<'_, Top>, new: Ref<Space<S>>) -> (Ref<Space<S>>, Owner) {
+        let (old, then, its) = self.members.with(at, |members, at| {
+            new.is_for_one_more(at);
+            let then = if members.has_to_go {
+                new.owners().has_to_go(at);
+                Owner::HadToGo
+            } else {
+                Owner::GoesOn
+            };
+            let its = members.memory.replace(new.owners().clone());
+            let old = self.space.with(at, |now, _| {
+                if !wrong!(AnExecForgetsThePeak) {
+                    now.most_before = now.most()
+                }
+                now.space.replace(new)
+            });
+            (old, then, its)
         });
-        must(old, HAS_A_SPACE)
+        drop(its);
+        (must(old, HAS_A_SPACE), then)
     }
     /// The most pages that it had at one time, in the memory that it has now or in one before that. It may have ended.
     pub fn most_pages<H: Level>(&self, at: &mut At<'_, H>) -> Pages {
@@ -380,7 +412,7 @@ impl<S: Sys> Process<S> {
             self.container.ends_with(&mut at, number)
         }
         if wrong!(ClosedBeforeItsRoleEnds) {
-            self.members.with(&mut at, |members, _| members.close())
+            self.closes(&mut at)
         }
         if !wrong!(ProcessKeepsItsSpace) {
             // If its first thread has left before, that one has given the loan back.
@@ -402,11 +434,7 @@ impl<S: Sys> Process<S> {
                 now.space.take()
             });
             if let Some(space) = space {
-                let note = Some(&thread.note).filter(|_| !wrong!(TheSpaceGetsNoNote));
-                goes(space, &mut at, note);
-                if wrong!(TheNoteGoesWithTheSpace) {
-                    thread.note.goes()
-                }
+                goes(space, &mut at)
             }
             if let Some(loan) = loan {
                 loan.release(&mut at)
@@ -447,13 +475,39 @@ impl<S: Sys> Process<S> {
             ThisCpu::<S>::here(&mut at).0.host.must_ring.set(false)
         }
         if !wrong!(ClosedBeforeItsRoleEnds) {
-            self.members.with(&mut at, |members, _| members.close())
+            self.closes(&mut at)
         }
         self.container.leave(&mut at, number, end);
-        if wrong!(TheNoteGoesBeforeTheStack) {
-            thread.note.goes();
+        if wrong!(ADrainBeforeTheStack) {
             drain_quietly::<S>(&mut at.lend())
         }
+    }
+    /// This thread's stack comes on its CPU's list a little later. Whoever hears that the process has closed waits for that: [`gives_soon`].
+    fn closes(&self, at: &mut At<'_, Top>) {
+        gives_soon::<S>();
+        // The lock is open when the count goes.
+        drop(self.members.with(at, |members, at| members.close(at)))
+    }
+    /// For whoever ends a memory: if this process has it, the process ends, and its threads from this one on hear that they stay for
+    /// nothing any more, a [few](Sys::TOLD_AT_ONCE) at a time. Says with whom to go on, if there are more.
+    ///
+    /// Bare: a count of threads that have heard.
+    pub(crate) fn ends_with_its_memory(
+        &self,
+        at: &mut At<'_, ContainerL>,
+        memory: &Owners<S>,
+        from: ThreadId,
+    ) -> (usize, Option<ThreadId>) {
+        self.members.with(at, |members, at| {
+            let its = members.memory.as_deref();
+            let has_it = its.is_some_and(|its| core::ptr::eq(its, memory));
+            if !has_it && !wrong!(WhoeverIsThereEndsWithIt) {
+                return (0, None);
+            }
+            let told = members.end(at, Kill::OutOfMemory.as_an_end());
+            let (more, next) = members.hear_at_once(at, from);
+            (told + more, next)
+        })
     }
     /// Waits until the program has loaded, or never will.
     pub fn loaded(
@@ -539,10 +593,11 @@ impl<S: Sys> Cx<'_, S> {
     /// the others.
     pub fn commit_space(&mut self, sole: &Sole, new: Ref<Space<S>>) -> OldSpace<S> {
         self.is_ours(sole);
-        let old = self.process().changes_space(&mut self.at, new);
+        let (old, then) = self.process().changes_space(&mut self.at, new);
         self.enter_new_space();
         OldSpace {
             space: Some(old),
+            then,
             loan: self.thread().gives_back(&mut self.at),
         }
     }
@@ -688,6 +743,31 @@ impl<S: Sys> Kernel<S> {
         let closed = self.start_no_more(at);
         self.end_each(at, &closed)
     }
+    /// This memory ends as a whole, and its programs with it. False if all of it has gone, or if it ends already.
+    ///
+    /// The [picker](crate::picker) marks one in its own hold.
+    #[cfg(test)]
+    pub(crate) fn ends_memory(&self, at: &mut At<'_, Top>, memory: &Owners<S>) -> bool {
+        let is_news = memory.ends_as_a_whole(at);
+        if is_news {
+            self.tells_its_programs(at, memory)
+        }
+        is_news
+    }
+    /// This memory ends as a whole. So each program that has it ends, and each of their threads is told once this returns.
+    ///
+    /// It's marked, so nobody joins it any more: whoever would make one more thread or child there hears that it has to go. So
+    /// the list only gets shorter meanwhile. A child that is there by then has a higher number than its parent, and this goes by the
+    /// numbers. A program that has gone on to another memory lives on, because that one has nothing of it any more.
+    ///
+    /// Not under any lock, as for [`Container::end`].
+    pub(crate) fn tells_its_programs(&self, at: &mut At<'_, Top>, memory: &Owners<S>) {
+        let mut last = None;
+        while let Some(container) = self.containers.after(&mut at.lend(), last.as_ref()) {
+            container.ends_with_a_memory(at, memory);
+            last = Some(container)
+        }
+    }
     /// Ends all that are there. That's all of them only if nothing starts any more: one that comes just after the
     /// last look at the list would get away.
     fn end_each(&self, at: &mut At<'_, Top>, _: &NoMoreStarts) {
@@ -750,6 +830,10 @@ pub(crate) struct Members<S: Sys> {
     /// Everybody up to here has heard that it has to go, but for the one that wants to be alone. Nobody has while the process is
     /// [`Open`](Phase::Open).
     told: ThreadId,
+    /// The memory that the process has, or had until it closed. It hears in the same hold as the threads that the process ends.
+    pub(crate) memory: Option<Ref<Owners<S>>>,
+    /// The memory has heard that this process has to go.
+    has_to_go: bool,
 }
 /// Whether whoever has retired was the last one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -791,6 +875,9 @@ impl<S: Sys> Members<S> {
     /// Bare: a count of threads.
     fn end(&mut self, at: &mut At<'_, MembersL>, end: End) -> usize {
         let first = self.goes_on() && !(wrong!(AnExecCantBeKilled) && self.phase != Phase::Open);
+        if first {
+            self.tells_its_memory(at)
+        }
         // It was left out before.
         let alone = match self.phase {
             Phase::Narrowing(one) if !wrong!(TheLoneOneIsForgotten) => self.all.get(&one),
@@ -861,18 +948,53 @@ impl<S: Sys> Members<S> {
     }
     /// For a thread that wants to make another one, or a child. If anybody has to go, it's this one too, though perhaps nobody has come
     /// to it yet.
-    fn goes_on_with(&self, at: &mut At<'_, MembersL>, thread: &Thread<S>) -> Result<(), Killed> {
+    fn goes_on_with(
+        &mut self,
+        at: &mut At<'_, MembersL>,
+        thread: &Thread<S>,
+    ) -> Result<(), Killed> {
+        // The same goes if its memory ends, though whoever ends that hasn't come to this process yet. So it ends here.
+        let its_memory_ends = self.memory.as_ref().is_some_and(|its| its.ends(at));
+        if its_memory_ends && !wrong!(AChildJoinsAMemoryThatEnds) {
+            self.end(at, Kill::OutOfMemory.as_an_end());
+        }
         if self.phase != Phase::Open && !wrong!(AnUntoldMakerGoesOn) {
             thread.hears(at);
         }
         thread.word().alive()
     }
-    fn goes(&mut self, own: Option<End>) {
+    fn goes(&mut self, at: &mut At<'_, MembersL>, own: Option<End>) {
         let left = self.stay.checked_sub(1);
         self.stay = must(left, "LEAVE: more threads go than have come");
         if self.stay == 0 {
-            self.own = own
+            self.own = own;
+            self.tells_its_memory(at)
         }
+    }
+    /// The process ends, and its memory counts it among those that have to go, once.
+    fn tells_its_memory(&mut self, at: &mut At<'_, MembersL>) {
+        if let Some(memory) = self.memory.as_ref().filter(|_| !self.has_to_go) {
+            memory.has_to_go(at);
+            self.has_to_go = true
+        }
+    }
+    /// The next few threads from `from` on hear that they have to go, and that they don't even stay for a last word. Some were killed long
+    /// ago, and stand in line for a page of the memory that ends: nobody else tells those, because they neither leave nor tell others.
+    ///
+    /// Bare: a count of threads.
+    fn hear_at_once(&self, at: &mut At<'_, MembersL>, from: ThreadId) -> (usize, Option<ThreadId>) {
+        let (mut next, mut told) = (from, 0);
+        while let Some((&id, thread)) = self.all.starting_at(&next) {
+            if told == S::TOLD_AT_ONCE {
+                return (told, Some(id));
+            }
+            if !wrong!(OnlyTheLivingHearAtOnce) || thread.word().alive().is_ok() {
+                thread.hears_at_once(at)
+            }
+            told += 1;
+            next = id.next()
+        }
+        (told, None)
     }
     /// It isn't in here any more. The first of the two is dropped once the lock is open.
     #[must_use = "the thread is dropped once the lock is open"]
@@ -936,8 +1058,15 @@ impl<S: Sys> Members<S> {
             last = id
         }
     }
-    fn close(&mut self) {
-        self.phase = Phase::Closed(self.ending())
+    /// Its memory, which has heard of it.
+    #[must_use = "the count is dropped once the lock is open"]
+    fn close(&mut self, at: &mut At<'_, MembersL>) -> Option<Ref<Owners<S>>> {
+        self.phase = Phase::Closed(self.ending());
+        let its = self.memory.take();
+        if let Some(memory) = &its {
+            memory.closes(at)
+        }
+        its
     }
     /// For the idle check: one that has to go, and doesn't know. That may be if somebody else does, and tells it as it leaves.
     fn forgotten(&self) -> Option<(ThreadId, Finding)> {
@@ -1051,8 +1180,8 @@ impl Drop for Sole {
 }
 
 /// A program lets go of its space, and of its count on it: [`Space::lets_go`].
-fn goes<S: Sys, H: Level>(space: Ref<Space<S>>, at: &mut At<'_, H>, note: Option<&Note<S>>) {
-    let still = space.lets_go(at, note);
+fn goes<S: Sys, H: Level>(space: Ref<Space<S>>, at: &mut At<'_, H>) {
+    let still = space.lets_go(at);
     one_less(space, still)
 }
 /// If no program has the space any more, that is mostly the last count on it. If not, a CPU has one more: [`Count::SpaceStays`].
@@ -1079,6 +1208,8 @@ fn one_less<S: Sys>(space: Ref<Space<S>>, still: StillHas) {
 pub struct OldSpace<S: Sys> {
     /// Until it's released.
     space: Option<Ref<Space<S>>>,
+    /// How it stood with the process as it changed its space.
+    then: Owner,
     /// Only if the process's first thread becomes the other program. If another one does, the first has left by now, and its loan
     /// with it.
     loan: Option<Loan<S>>,
@@ -1098,7 +1229,7 @@ impl<S: Sys> OldSpace<S> {
             && !wrong!(AnOldSpaceStaysCounted)
         {
             // Whoever becomes another program hasn't been refused anything that it can't live without.
-            still = space.lets_go(at, None)
+            still = space.owners().becomes_another(at, self.then)
         }
         if wrong!(AnOldSpaceIsKept) {
             let _for_ever = ManuallyDrop::new(space);
