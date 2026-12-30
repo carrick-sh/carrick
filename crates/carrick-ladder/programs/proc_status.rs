@@ -514,7 +514,7 @@ fn check_basic() {
         block_only(only(SIGUSR1) | only(SIGUSR2));
         must(call(TGKILL, [cpid, cpid, SIGUSR1]));
         must(call(KILL, [cpid, SIGUSR2]));
-        let susp = only(SIGUSR1) | only(SIGUSR2);
+        let susp = only(SIGUSR1) | only(SIGUSR2) | only(SIGALRM);
         let _ = call(RT_SIGSUSPEND, [&raw const susp as u64, SET_LEN]);
         exit(0);
     }

@@ -237,9 +237,6 @@ impl<S: Sys> Node<S> {
             In::Made(tree, key) => tree.alive(&mut at.lend::<Drain>(), by, *key, asks),
         }
     }
-    /// Writes `bytes` to a writable made-up node (returns [`FileEnd::OtherKind`] for read-only or image nodes).
-    ///
-    /// Bare: raw bytes written by the caller.
     /// Maximum number of bytes a single [`write`](Self::write) reads from the caller's buffer,
     /// or `None` if this node is read-only.
     ///
@@ -250,6 +247,9 @@ impl<S: Sys> Node<S> {
             In::Made(tree, key) => tree.write_limit(*key),
         }
     }
+    /// Writes `bytes` to a writable made-up node (returns [`FileEnd::OtherKind`] for read-only or image nodes).
+    ///
+    /// Bare: raw bytes written by the caller.
     pub fn write<H: MayWaitForever>(
         &self,
         at: &mut At<'_, H>,

@@ -277,27 +277,14 @@ fn write_made_up_one<S: Sys>(
 ) -> Result<ByteCount, Early> {
     let want = piece.len().min(limit);
     let mut stack = [0u8; 64];
-    let mut heap = carrick_mem::Array::<u8, S>::new();
-    let slice: &[u8] = if want <= stack.len() {
-        if want > 0 {
-            let (head, _) = split(piece, want);
-            let dst = Racy::of(&mut stack);
-            let dst = must(dst.part(0, want), "at most as long as the stack buffer");
-            let end = Transfer::new(&cx.space, head).get(&mut cx.at, &cx.me, &dst);
-            end.map_err(|why| crate::args::not_copied(cx, why))?;
-        }
-        must(stack.get(..want), "want fits in stack buffer")
-    } else {
-        heap.reserve(&mut cx.at, want).map_err(|_| Errno::ENOMEM)?;
-        for _ in 0..want {
-            heap.push(0).map_err(|_| Errno::ENOMEM)?;
-        }
+    let dst = Racy::of(&mut stack);
+    let dst = must(dst.part(0, want), "write_limit fits in stack buffer");
+    if want > 0 {
         let (head, _) = split(piece, want);
-        let dst = Racy::of(&mut heap);
         let end = Transfer::new(&cx.space, head).get(&mut cx.at, &cx.me, &dst);
         end.map_err(|why| crate::args::not_copied(cx, why))?;
-        &heap
-    };
+    }
+    let slice = must(stack.get(..want), "want fits in stack buffer");
     place
         .write(cx, me, slice)
         .map_err(|why| why.into_early(Errno::EINVAL))?;
