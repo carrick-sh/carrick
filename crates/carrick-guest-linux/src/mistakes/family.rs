@@ -655,9 +655,10 @@ carrick_wire::mistakes! {
     /// An orphan has stopped before it got this parent, and a wait for that doesn't find it.
     AnOrphansStopIsForgotten => [
         "carrick-guest-linux family::tests::an_heir_finds_that_an_orphan_has_stopped" says "what a wait finds"];
-    /// Many sleep in waits as orphans come. Whoever gets one looks for it twice in the same hold.
+    /// Many sleep in waits as orphans come, or as a child stops. Whoever finds one looks for it twice in the same hold.
     WhoeverGetsOneLooksTwice => [
-        "carrick-guest-linux family::tests::many_sleepers_hear_of_orphans_in_a_short_hold" says "steps in one hold"];
+        "carrick-guest-linux family::tests::many_sleepers_hear_of_orphans_in_a_short_hold" says "steps in one hold",
+        "carrick-guest-linux family::tests::a_portion_of_sleepers_is_asked_in_a_short_hold" says "steps in one hold"];
     /// A thread sleeps in a wait for a stop. It gets an orphan that has stopped before, and sleeps on.
     ASleepingHeirHearsOnlyOfEnds => [
         "carrick-guest-linux family::tests::an_heir_finds_that_an_orphan_has_stopped" says "I2: somebody waits for what is there",
