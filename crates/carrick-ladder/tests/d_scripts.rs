@@ -94,10 +94,12 @@ fn each_instruction_of_the_locks_wait_counts_and_no_other_wait() {
     assert!(!locks.is_empty(), "the lock's wait has a place of its own");
     let inside = locks.iter().flat_map(|(at, len)| *at..at + len);
     let inside: Vec<u64> = inside.filter(|at| is_wait(*at, true)).collect();
-    let others: Vec<u64> = functions
-        .iter()
-        .map(|(at, _)| *at)
+    // The compiler may put each of them into whoever calls it, and then no function begins with one. So all instructions are looked at. On
+    // arm64 each has four bytes. On x86-64 a place inside one belongs to the same function as its first byte.
+    let others: Vec<u64> = (functions.iter())
+        .flat_map(|(at, len)| (*at..at + len).step_by(4))
         .filter(|at| is_wait(*at, false) && !is_wait(*at, true))
+        .take(100)
         .collect();
     assert!(!others.is_empty(), "other files have a wait too");
 

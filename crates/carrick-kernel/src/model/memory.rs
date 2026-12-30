@@ -49,6 +49,7 @@ scenarios! {
     // `AForkSettlesTooEarly` is found with one lock. With many and three switches, that took most of the runner's limit (#5323).
     a_frame_comes_as_somebody_is_picked = comes_late::<SHIPS>, Some(1), Some(1);
     nobody_could_end = nobody_is_left::<SHIPS>, Some(3), Some(3);
+    nobody_could_end_for_two = nobody_is_left_for_two::<SHIPS>, Some(1), Some(1);
     // Only a check that all is well: with one forced switch it stays green with `TheMarkForgetsWhoWent`. The next one shows that.
     a_parent_ends_beside_the_choice = || moves_on::<SHIPS>(By::AFork, Picks::Once), Some(1), Some(1);
     // `TheMarkForgetsWhoWent` takes two forced switches, and those take about two minutes. So only this one has them, with the kernel's one lock.
@@ -394,6 +395,33 @@ fn nobody_is_left<const SHIPS: bool>() {
     assert_eq!(heard, Some(TakeError::NoMemory), "what it hears");
     over(all)
 }
+/// The same with two in line. "Nobody is left" is for the first of them alone: by the time that the other one is the first, something may have
+/// come, so the picker looks again. Here nothing comes, and it says so twice.
+fn nobody_is_left_for_two<const SHIPS: bool>() {
+    let (world, all) = with_free::<SHIPS>(0);
+    let frames = &Loom::<SHIPS>::memory().frames;
+    frames.somebody_picks(&mut top());
+    beside::<SHIPS>(move || {
+        let me = world.me(1);
+        runs(world.me(1));
+        for _ in 0..2 {
+            let turn = frames.waits_until_dry(&mut top(), &me);
+            let chosen = Loom::<SHIPS>::memory().who_ends(&mut top().lend());
+            let picked = frames.marks(&mut top(), &me, turn, chosen);
+            assert!(matches!(picked, Picked::NobodyIsLeft), "it says so")
+        }
+    });
+    let asks = move || {
+        let heard = frames.take_needed(&mut top()).err();
+        assert_eq!(heard, Some(TakeError::NoMemory), "what it hears")
+    };
+    beside::<SHIPS>(move || {
+        runs(world.me(2));
+        asks()
+    });
+    asks();
+    over(all)
+}
 /// How a program goes on in another memory than before.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum By {
@@ -462,7 +490,6 @@ fn moves_on<const SHIPS: bool>(by: By, picks: Picks) {
             }
             let chosen = Loom::<SHIPS>::memory().who_ends(&mut top().lend());
             sees();
-            drain_here::<Loom<SHIPS>>(&mut top().lend());
             match frames.marks(&mut top(), &me, turn, chosen) {
                 Picked::Ends(memory) if ptr::eq(&*memory, &**new.owners()) => break true,
                 // It hadn't gone yet, and does so by itself.
