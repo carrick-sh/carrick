@@ -1348,7 +1348,10 @@ carrick_wire::mistakes! {
         says "steps in one hold of an answer"];
     /// Holds that move free pages say nothing of how much they do. So no test sees how long a refill has the lock.
     NobodyCountsFreePages => ["carrick-ladder a_hold_that_moves_free_pages_is_short"
-        says "steps in a hold that fills a pocket: 0"];
+        says "steps in a hold that fills a pocket"];
+    /// Two free halves become one run, and that counts for nothing. So the end of a pocket looks shorter than it is.
+    AJoinIsNoStep => ["carrick-ladder a_hold_that_moves_free_pages_is_short"
+        says "steps in a hold that empties a pocket of neighbours"];
     /// A pocket takes every piece that comes back on its CPU. All of them go back in one hold some day, and everybody else waits for that.
     APocketOfPiecesIsNeverFull => ["carrick-ladder a_pocket_keeps_16_pieces_of_a_size"
         says "holds for 41 pieces that come back"];
@@ -1394,6 +1397,18 @@ carrick_wire::mistakes! {
         "carrick-kernel model::marked::many::a_space_goes_on_a_cpu_with_a_pocket"
             says "a thread sleeps for ever",
         "carrick-kernel model::marked::ships::a_space_goes_on_a_cpu_with_a_pocket"
+            says "a thread sleeps for ever"];
+    /// The same, and it's the look before the hold that forgets the space. All pages of that stay in the pocket, so nothing else takes the lock.
+    ALookMissesASpacesNote => [
+        "carrick-kernel model::marked::many::a_space_goes_and_its_pages_stay_in_a_pocket"
+            says "a thread sleeps for ever",
+        "carrick-kernel model::marked::ships::a_space_goes_and_its_pages_stay_in_a_pocket"
+            says "a thread sleeps for ever"];
+    /// The look forgets the refused program's thread, which goes after the space.
+    ALookMissesAThreadsNote => [
+        "carrick-kernel model::marked::many::a_refused_thread_goes_on_a_cpu_with_a_pocket"
+            says "a thread sleeps for ever",
+        "carrick-kernel model::marked::ships::a_refused_thread_goes_on_a_cpu_with_a_pocket"
             says "a thread sleeps for ever"];
     /// A CPU with a pocket goes to sleep, and something is still on its list. Nobody notices, because only `gives` is looked at.
     OnlyTheBitSaysWhatIsOnItsWay => ["carrick-ladder a_cpu_with_a_pocket_has_nothing_on_its_way"

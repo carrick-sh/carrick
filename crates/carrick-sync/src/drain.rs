@@ -137,7 +137,7 @@ impl DrainList {
     pub fn is_over(&self) -> bool {
         let then = self.at_the_end.take();
         self.at_the_end.set(then);
-        self.errands.is_empty() && then.is_none()
+        self.errands.is_empty() && (then.is_none() || wrong!(OnlyErrandsAreOnTheWay))
     }
     /// Nodes that were enrolled on this CPU, less those that were granted or withdrawn on it. The
     /// sum over all CPUs is how many nodes wait.
