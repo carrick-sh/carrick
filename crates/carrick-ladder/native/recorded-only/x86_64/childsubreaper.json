@@ -1,0 +1,46 @@
+{
+  "program": "childsubreaper",
+  "arch": "x86_64",
+  "program_sha256": "7f61c1145b137b32057dd6afb9f9610deda79eb7e4aa2dd4eb9873927c814c92",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 215,
+  "stdout_sha256": "f9a904d0d6701c42ebefbb0515517209159555bd3e1145e265bce7d41093dfd3",
+  "stdout": "set_subreaper_ok=true\nchild_subreaper_not_inherited=true\ngrandchild_pid_reported=true\norphan_ppid_is_subreaper=true\nwait_reaped_orphan=true\norphan_exit_status=true\nsigchld_from_orphan=true\nsubreaper_ended_well=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "89b6dd498ff671c0b6d81aa25a9032589dad62a2849eca6823a82bdb39bbf8e9",
+    "noticed": [
+      0,
+      1,
+      3,
+      7,
+      9,
+      10,
+      13,
+      22,
+      39,
+      57,
+      61,
+      110,
+      157,
+      158
+    ],
+    "unnoticed": [
+      11,
+      12,
+      14,
+      131,
+      218
+    ]
+  }
+}

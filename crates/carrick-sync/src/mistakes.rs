@@ -120,6 +120,12 @@ carrick_wire::mistakes! {
     OneHoldLooksAtAll => [
         "carrick-sync gate::looks::a_walk_goes_on_where_it_stopped" says "one hold looks at",
         "carrick-ladder futexes::a_hold_looks_at_a_few_sleepers" says "one hold looks at"];
+    /// Two walks share a hold, and each looks at as many as the hold may. So a wake at two keys holds everybody up twice as long.
+    EachWalkHasItsOwnLooks => [
+        "carrick-sync gate::looks::two_walks_share_what_a_hold_may_look_at" says "looks of the first hold"];
+    /// A walk looks at whoever waits for the turn too, before it comes to the crowd.
+    AWalkBeginsAtTheLine => [
+        "carrick-sync gate::looks::two_walks_share_what_a_hold_may_look_at" says "a walk looks at the line"];
     /// Whoever waits for a turn stands behind the crowd. So nobody ever gives it the turn, because nobody looks there.
     TheLineIsBehindTheCrowd => [
         "carrick-sync gate::looks::nobody_looks_at_the_crowd" says "I2: somebody waits for what is there"];

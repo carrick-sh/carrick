@@ -1,0 +1,45 @@
+{
+  "program": "epollzonetrigger",
+  "arch": "x86_64",
+  "program_sha256": "06da22866d80663014f08bd5f495510df7307e4ddade2d3d19fa84ccdc2e4775",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 692,
+  "stdout_sha256": "2a514aef327381c4d123cc68015d825a9be76e3a965dcef0a914b48ef9a4b4ed",
+  "stdout": "lt_eventfd_n1=1\nlt_eventfd_mask=1\nlt_eventfd_n2=1\nlt_eventfd_n3=0\net_eventfd_n1=1\net_eventfd_mask=1\net_eventfd_n2=0\net_eventfd_n3_new_write=1\net_eventfd_n4_after_read=0\net_pipe_n1=1\net_pipe_partial_read=1\net_pipe_n2_after_partial=0\net_pipe_n3_new_write=1\nhup_pipe_with_data_n=1\nhup_pipe_with_data_mask=17\nhup_pipe_drained_bytes=2\nhup_pipe_empty_n=1\nhup_pipe_empty_mask=16\net_hup_n0=0\net_hup_n1=1\net_hup_mask=16\net_hup_n2=0\nwriter_n0=1\nwriter_mask0=4\nwriter_reader_closed_n=1\nwriter_reader_closed_mask=12\noneshot_n1=1\noneshot_n2_disarmed=0\noneshot_n3_new_write=0\noneshot_mod_rc=0\noneshot_n4_rearmed=1\noneshot_n5_disarmed=0\nout_only_n=1\nout_only_mask=4\nin_out_mod_rc=0\nin_out_n=1\nin_out_mask=5\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "5bf2dbba05c956f936d9c82d28b83dd0f6acce953685dd260ef2a6ad85f846cc",
+    "noticed": [
+      0,
+      1,
+      3,
+      7,
+      9,
+      10,
+      13,
+      158,
+      233,
+      290
+    ],
+    "unnoticed": [
+      11,
+      12,
+      14,
+      131,
+      218,
+      281,
+      291,
+      293
+    ]
+  }
+}

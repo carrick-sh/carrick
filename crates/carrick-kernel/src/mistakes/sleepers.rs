@@ -66,6 +66,10 @@ carrick_wire::mistakes! {
     AWakeAtTwoUsesTwoHolds => [
         "carrick-kernel model::by_key::many::a_wake_at_two_beside_a_move" says "it slept before both calls",
         "carrick-kernel model::by_key::ships::a_wake_at_two_beside_a_move" says "it slept before both calls"];
+    /// The second walk of a wake at two keys asks who is there only once it has its turn, after the first one's last hold.
+    TheSecondWalkBeginsLater => [
+        "carrick-kernel model::by_key::many::a_wake_at_two_begins_once" says "it came after the wake",
+        "carrick-kernel model::by_key::ships::a_wake_at_two_begins_once" says "it came after the wake"];
     /// A store to a copied page skips flushing the sleeper's CPU translation before waking.
     AStoreToANewPageSkipsFlush => [
         "carrick-kernel model::by_key::many::a_store_to_a_new_page" says "a thread sleeps for ever",

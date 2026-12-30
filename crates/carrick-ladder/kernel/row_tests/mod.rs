@@ -375,6 +375,10 @@ const KILLED: End = End {
     how: How::Killed,
     code: 0,
 };
+const OUT_OF_MEMORY: End = End {
+    how: How::OutOfMemory,
+    code: 0,
+};
 /// How a program of [`Does::Calls`] ends itself.
 const SEVEN: End = End {
     how: How::Exited,

@@ -1,0 +1,49 @@
+{
+  "program": "sigwaitmatrix",
+  "arch": "x86_64",
+  "program_sha256": "b3d2b96a66cae22401524a4194dddec4daa5e2ba411b292b81a91845b1139166",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 1365,
+  "stdout_sha256": "19e94007aae26bb37559c1f92c474cfadb23f563602695ccdbc147104930a106",
+  "stdout": "wait_less_than_no_nanoseconds=-22\nwait_a_second_of_nanoseconds=-22\nwait_set_of_4=-22\nwait_set_of_16=-22\nwait_set_of_0=-22\nwait_nothing_is_there=-11\nwait_no_set=-14\none_is_pending=true\none_is_taken=10\none_has_the_number=10\none_has_the_code=0\none_is_from_here=true\none_is_still_pending=false\none_is_still_blocked=true\ntwo_first=10\ntwo_second=12\ntwo_third=-11\nhandler_signal_is_taken=10\nhandler_ran=0\nqueue_signal_below_0=-22\nqueue_signal_65=-22\nqueue_signal_0=0\nqueue_to_nobody=-3\nqueue_0_to_nobody=-3\nthread_signal_below_0=-22\nthread_signal_65=-22\nthread_signal_0=0\nthread_nobody=-3\nthread_of_nobody=-3\nqueue_handler_ran=0\nas_kill_to_itself=0\nas_kill_is_taken=10\nas_kill_has_the_code=0\nas_kill_to_its_thread=0\nas_kill_is_taken_too=10\nas_kill_to_a_child=-1\nas_kill_to_a_childs_thread=-1\nas_tgkill_to_itself=0\nas_tgkill_is_taken=10\nas_tgkill_has_the_code=-6\nas_tgkill_to_its_thread=0\nas_tgkill_is_taken_too=10\nas_tgkill_to_a_child=-1\nas_tgkill_to_a_childs_thread=-1\nchild_ended_by=9\nother_number=0\nother_number_is_taken=10\nother_number_becomes=10\nother_number_to_a_thread=0\nother_number_is_taken_too=10\nother_number_becomes_too=10\nvalue_is_sent=0\nvalue_is_taken=true\nvalue_has_the_number=true\nvalue_has_the_code=-1\nvalue=305419896\nmask_kill_and_stop=0\nmask_has_kill=false\nmask_has_stop=false\nmask_in_an_unknown_way=-22\npending_to_nowhere=-14\nsuspend_without_a_set=-14\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "49bfe6956ae5afc57eedbf08752b2b0000b3dfdbeffdd3c079bdbc5265eb500f",
+    "noticed": [
+      1,
+      7,
+      9,
+      10,
+      13,
+      14,
+      39,
+      57,
+      61,
+      62,
+      127,
+      128,
+      129,
+      130,
+      158,
+      200,
+      218,
+      297
+    ],
+    "unnoticed": [
+      11,
+      12,
+      34,
+      131
+    ]
+  }
+}

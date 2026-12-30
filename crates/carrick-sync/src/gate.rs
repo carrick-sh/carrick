@@ -744,6 +744,7 @@ impl<T: State, L: Spin, P: Platform> Waiting<T, L, P> {
         const NO_CROWD: &str = "a walk of several holds needs a state with a crowd";
         let is_new = from == Begins::AtTheFront || wrong!(EachHoldBeginsAtTheFront);
         let mut next = match self.state.crowd() {
+            Some(_) if is_new && wrong!(AWalkBeginsAtTheLine) => self.queue.first(),
             Some(crowd) if is_new => self.queue.crowds_first(crowd),
             Some(crowd) => self.queue.goes_on(crowd),
             None => {
@@ -839,6 +840,8 @@ pub struct Both<'a, 'h, T: State, L: Spin, P: Platform> {
     at: &'a mut At<'h, L>,
     /// So many places this hold may still look at.
     looks: u32,
+    #[cfg(carrick_planted)]
+    most: u32,
 }
 impl<T: State, L: Spin, P: Platform> Both<'_, '_, T, L, P> {
     /// The second one is there only if it's another gate.
@@ -866,6 +869,10 @@ impl<T: State, L: Spin, P: Platform> Both<'_, '_, T, L, P> {
             (Side::Other, Some(it)) => (it, Some(&mut *self.one), [other, one]),
         };
         let [from_gate, to_gate] = gates;
+        #[cfg(carrick_planted)]
+        if wrong!(EachWalkHasItsOwnLooks) {
+            self.looks = self.most
+        }
         here.walk(
             to,
             &from_gate.shared,
@@ -1583,6 +1590,8 @@ impl<T: State, L: Spin, P: Platform> Gate<T, L, P> {
                 other: b.as_deref_mut(),
                 at: &mut *at,
                 looks,
+                #[cfg(carrick_planted)]
+                most: looks,
             });
             if !wrong!(TwoAreHeldWithoutLaw) {
                 a.settle(&self.shared, at);
