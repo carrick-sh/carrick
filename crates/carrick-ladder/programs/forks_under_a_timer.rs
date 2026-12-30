@@ -12,8 +12,10 @@ mod shared_signals;
 use shared::*;
 use shared_signals::*;
 
+const MADVISE: u64 = number(28, 233);
 const SETITIMER: u64 = number(38, 103);
 const WAIT4: u64 = number(61, 260);
+const MADV_NOHUGEPAGE: u64 = 15;
 const ITIMER_PROF: u64 = 2;
 const SIGPROF: u64 = 27;
 
@@ -60,6 +62,10 @@ fn main(start: Start) {
             0,
         ],
     )) as *mut u8;
+    must(call(
+        MADVISE,
+        [buf as u64, (PAGES * PAGE) as u64, MADV_NOHUGEPAGE],
+    ));
     for i in 0..PAGES {
         // SAFETY: `buf` is a valid `PAGES * PAGE`-byte RW anonymous mapping.
         unsafe { buf.add(i * PAGE).write_volatile(i as u8) };
