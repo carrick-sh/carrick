@@ -1,6 +1,6 @@
 {
   "abortdeath": {
-    "note": "Covered on main by `abort` and `abort-threads` (`abort.rs`)."
+    "note": "Covered on main by `abort`, `abort-threads` (`abort.rs`), `kills` (`kills.rs`), and `kill-default` (`kill.rs`)."
   },
   "acceptsock": {
     "slice": "7",
@@ -136,14 +136,14 @@
     "note": "Written anew from the manual pages: `clone3` in `crates/carrick-ladder/programs`."
   },
   "clone3exithandled": {
-    "note": "Uncovered; needs non-`SIGCHLD` exit signal handled by a signal handler (piece 5.3)."
+    "note": "Uncovered for `SIGCHLD` handler running before `wait4` after `clone3` (and repeating many times in a row); `rt_sigaction-children` covers `fork`."
   },
   "clonebasic": {
     "action": "leave",
     "note": "Written anew from the manual pages: `clone` in `crates/carrick-ladder/programs`."
   },
   "cloneexithandled": {
-    "note": "Uncovered; needs non-`SIGCHLD` exit signal handled by a signal handler (piece 5.3)."
+    "note": "Covered for `SIGCHLD` handler running before `wait4` after `fork` by `rt_sigaction-children` (`rt_sigaction.rs`); uncovered for repeating many times in a row."
   },
   "container_gate": {
     "slice": "later",
@@ -189,7 +189,7 @@
     "note": "Arm64 code read: places an svc #0 word as literal data behind a branch in .text on both arm64 and x86-64; calls only getpid beyond startup (slice 2)."
   },
   "epollexclusive": {
-    "note": "Covered on main by `epoll-wait` (`epoll.rs`, `EPOLLEXCLUSIVE`)."
+    "note": "Covered on main by `epoll` (`epoll.rs`, second `EPOLL_CTL_ADD` `EEXIST` and `EPOLLEXCLUSIVE`), `epoll_changes` (`epoll_changes.rs`), `epoll-signals` (`epoll.rs`), and `cut_short` (`cut_short.rs`)."
   },
   "execfatalstatus": {
     "slice": "3",
@@ -229,10 +229,10 @@
     "note": "Arm64 code read: raw clone (SIGCHLD, svc #0), pipe, write, read, wait4 checking V0/V20 across fork (slice 2); build fails on x86-64."
   },
   "forksigwalk": {
-    "note": "Covered on main by `fork_signals`, `fork_signals-queued`, and `fork_signals-often` (`fork_signals.rs`)."
+    "note": "Covered on main by `fork_signals`, `fork_signals-queued`, `fork_signals-often` (`fork_signals.rs`), and `cut_short` (`cut_short.rs`, `wait4` continuing after a `SA_RESTART` handler)."
   },
   "futexcheckpointexit": {
-    "note": "Covered on main by `futex_ends` (`futex_ends.rs`) and `futex-signals` (`futex.rs`)."
+    "note": "Uncovered — parent sleeping in `FUTEX_WAIT` must keep sleeping when a child exits (nearest: `cut_short` sends `SIGURG` to a `FUTEX_WAIT` sleeper without a child exiting; `futex_ends` ends the sleeper; `futex-signals` sends `SIGUSR1`)."
   },
   "futexextra": {
     "action": "leave",
@@ -242,7 +242,7 @@
     "note": "Covered on main by `futex_requeue-processes` (`futex_requeue.rs`)."
   },
   "futexforkwakegroups": {
-    "note": "Covered on main by `futex-processes` (`futex.rs`) and `futex_requeue-processes` (`futex_requeue.rs`)."
+    "note": "Partially covered on main by `futex-threads` (`futex.rs`, how many a wake reaches) and `futex-processes` (`futex.rs`, one sleeper at a time); uncovered for 55 sleepers with wakes for 1 to 10."
   },
   "futexpilock": {
     "slice": "later",
@@ -257,7 +257,7 @@
     "note": "Written anew from the manual pages: `futex` in `crates/carrick-ladder/programs`."
   },
   "futexwaiterstates": {
-    "note": "Covered on main by `futex_ends` (`futex_ends.rs`), `proc_stat-threads` (`proc_stat.rs`), and `proc_syscall` (`proc_syscall.rs`)."
+    "note": "Covered for one sleeper on main by `proc_stat-threads` (`proc_stat.rs`) and `proc_syscall` (`proc_syscall.rs`); uncovered for many sleepers."
   },
   "futexwakeexact": {
     "action": "leave",
@@ -315,7 +315,7 @@
     "note": "Uncovered for child-to-parent `kill(getppid(), ...)` with `si_pid` (parent-to-child kill and `SIGCHLD` are in `kill.rs`, `kills.rs`, `rt_sigaction-children`); calls are on main."
   },
   "killfault": {
-    "note": "Covered on main by `faults-order` (`faults.rs`) and `kills` (`kills.rs`)."
+    "note": "Uncovered — sends `SIGILL`, `SIGTRAP`, `SIGABRT`, `SIGBUS`, `SIGFPE`, and `SIGSEGV` via `kill(2)` to a child that ignores them (`faults-order` makes real faults which still kill; `kills` sends only `SIGTERM` and `SIGKILL`)."
   },
   "killgroup": {
     "slice": "5",
@@ -449,10 +449,10 @@
     "note": "Prints all 64 checks (ending with utimensat_dangling_symlink_follow_enoent=true), closes fds 3 and 4, then dies with SIGSEGV (si_addr=NULL, exit -11) in teardown (its Statx struct is 240 bytes, 16 bytes short of Linux's 256-byte struct statx); strace hits the 20 s limit on the repeated SIGSEGV as PID 1."
   },
   "pauseeintr": {
-    "note": "Covered on main by `rt_sigsuspend-pause` (`rt_sigsuspend.rs`) and `cuts-pause` (`cuts.rs`)."
+    "note": "Covered on main on x86-64 (`pause` is x86-64 only) by `rt_sigsuspend-pause` (`rt_sigsuspend.rs`) and `cuts-pause` (`cuts.rs`)."
   },
   "pauseinterrupt2": {
-    "note": "Covered on main by `rt_sigsuspend-pause` (`rt_sigsuspend.rs`) and `cut_short` (`cut_short.rs`)."
+    "note": "Covered on main on x86-64 (`pause` is x86-64 only) by `rt_sigsuspend-pause` (`rt_sigsuspend.rs`) and `cuts-pause` (`cuts.rs`)."
   },
   "perf_dsr_gateway": {
     "slice": "3",
@@ -523,7 +523,7 @@
     "note": "Reads and writes /proc/self/timerslack_ns, which no slice brings. prctl(PR_SET_NAME/PR_GET_TIMERSLACK) enters in slice 3, and /proc/self/comm in slice 7."
   },
   "procselfstatleader": {
-    "note": "Uncovered for exited thread-group leader `/proc/self/stat` while a sibling lives (`proc_stat.rs` does not test an exited leader); calls are on main."
+    "note": "Uncovered — a helper reads `/proc/self/stat` while the thread-group leader sleeps in a futex and finds `S` (an exited leader is already in `proc_walk.rs`)."
   },
   "procstat": {
     "note": "Covered on main by `proc_stat` (`proc_stat.rs`)."
@@ -560,7 +560,7 @@
     "note": "Covered on main by `rt_sigqueueinfo` and `rt_sigqueueinfo-queue` (`rt_sigqueueinfo.rs`)."
   },
   "rtsigqueueinfoxthread": {
-    "note": "Uncovered for multi-thread `rt_sigqueueinfo` (`rt_sigqueueinfo.rs` is single-threaded); calls are on main."
+    "note": "Covered on main by `rt_sigqueueinfo` (`rt_sigqueueinfo.rs`, second thread tells its own process) and `told_with_signals` (`told_with_signals.rs`, `rt_sigqueueinfo` to a non-leader tid)."
   },
   "schedaffinitysibling": {
     "slice": "5",
@@ -619,10 +619,10 @@
     "note": "Covered on main by `sigpipe` and `sigpipe-threads` (`sigpipe.rs`)."
   },
   "sigtimedwaitintr": {
-    "note": "Covered on main by `rt_sigtimedwait-sleeps` (`rt_sigtimedwait.rs`, waits for piece 5.4)."
+    "note": "Linux has answered in `rt_sigtimedwait` and `rt_sigtimedwait-sleeps` (`rt_sigtimedwait.rs`, `EAGAIN`, bad address, and interrupted sleep); carrick is asked with piece 5.4."
   },
   "sigwaitblock": {
-    "note": "Covered on main by `rt_sigtimedwait`, `rt_sigtimedwait-sleeps`, and `rt_sigtimedwait-open` (`rt_sigtimedwait.rs`, waits for piece 5.4)."
+    "note": "Linux has answered in `rt_sigtimedwait`, `rt_sigtimedwait-sleeps`, and `rt_sigtimedwait-open` (`rt_sigtimedwait.rs`); carrick is asked with piece 5.4."
   },
   "socketpartialsend": {
     "slice": "8",
@@ -710,13 +710,13 @@
     "note": "Covered on main by `cut_short` (`cut_short.rs`) and `handler_helps` (`handler_helps.rs`)."
   },
   "waitsiblingsigchld": {
-    "note": "Covered on main by `wait4_threads` (`wait4_threads.rs`)."
+    "note": "Uncovered for waiting on child A by PID while child B exits with no `SIGCHLD` handler (nearest: `wait4_threads` waits for any child or a single child; `cut_short` covers the handler/`EINTR` half)."
   },
   "windowcoherence": {
     "slice": "5",
     "note": "Installs SIGSEGV/SIGBUS sigaction handlers alongside pthread_create and madvise (slice 5); fails to compile on x86-64 due to mcontext_t.pc."
   },
   "xsignal": {
-    "note": "Uncovered for cross-process `kill(getppid(), ...)` interrupting a sleep with `restart_syscall` (`kill.rs` and `cut_short.rs` test parts separately); calls are on main."
+    "note": "Covered on main by `who_sent` (`who_sent.rs`, child sends `SIGUSR1` to parent) and `cuts-masks` (`cuts.rs`)."
   }
 }
