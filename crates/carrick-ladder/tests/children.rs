@@ -1964,8 +1964,12 @@ struct Rounds {
     cuts: Cuts,
 }
 /// So often is a CPU given to a thread, whatever `costs` does. That's three times for the kernel's own thread, which begins, hears
-/// `Launch`, and hears `Stop`, and once for the program, which begins. There are no other threads and no other commands.
+/// `Launch`, and hears `Stop`, and once for the program, which begins. Nobody else has a turn, but for
+/// [the thread below](TURNS_FOR_THE_RESTS), and there are no other commands.
 const TURNS_OF_A_LAUNCH: i64 = 4;
+/// And so often to the kernel's thread for the `Rests` (`shown.rs`): once as the machine begins, and once as it stops, so that the thread can end.
+/// It has nothing to do with a launch, and between those two it sleeps, unless somebody has left it something.
+const TURNS_FOR_THE_RESTS: i64 = 2;
 impl Rounds {
     /// `shared` says what so many rounds have to copy, how many rights come back, and at how many pages two writers may meet: see [`Work`].
     ///
@@ -2071,7 +2075,7 @@ impl Rounds {
     /// many shows, for both.
     #[track_caller]
     fn cost_at_most(&self, name: &str, once: i64, most: i64) {
-        let once = TURNS_OF_A_LAUNCH + once;
+        let once = TURNS_OF_A_LAUNCH + TURNS_FOR_THE_RESTS + once;
         self.did_at_most(name, &[Count::Switch, Count::Wake], once, most)
     }
     /// The machine has done each of these so often at most in each round, and so much more outside of them. A cut may cost more, and a CPU is
