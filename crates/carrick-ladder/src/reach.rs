@@ -280,13 +280,17 @@ impl Tree {
     /// # Errors
     /// If a file can't be read.
     pub fn read(root: &Path) -> io::Result<Tree> {
+        let at_path = |path: &Path, why: io::Error| {
+            io::Error::new(why.kind(), format!("{}: {why}", path.display()))
+        };
         let mut all = BTreeMap::new();
         let mut folders: Vec<_> = ["crates", "third_party", "scripts"]
             .map(|folder| root.join(folder))
             .into();
         while let Some(folder) = folders.pop() {
-            for entry in fs::read_dir(&folder)? {
-                let path = entry?.path();
+            let entries = fs::read_dir(&folder).map_err(|why| at_path(&folder, why))?;
+            for entry in entries {
+                let path = entry.map_err(|why| at_path(&folder, why))?.path();
                 let name = path.strip_prefix(root).unwrap_or(&path);
                 let Some(name) = name.to_str().map(|name| name.replace('\\', "/")) else {
                     continue;
@@ -296,7 +300,8 @@ impl Tree {
                         folders.push(path)
                     }
                 } else if name.ends_with(".rs") {
-                    all.insert(name, fs::read_to_string(&path)?);
+                    let text = fs::read_to_string(&path).map_err(|why| at_path(&path, why))?;
+                    all.insert(name, text);
                 }
             }
         }
@@ -1825,5 +1830,20 @@ carrick_wire::mistakes! {
         for known in ["list", "miri", "aarch64-linux", "core"] {
             assert_eq!(read(known).map(|asked| asked.what), Ok(some(known)))
         }
+    }
+
+    /// No mistake: error-message quality on a missing or unreadable workspace folder.
+    #[test]
+    fn tree_read_names_the_unreadable_path() {
+        let missing = crate::folder::Folder::new("reach-missing").expect("a folder");
+        let err = match Tree::read(&missing) {
+            Ok(_) => panic!("an empty folder lacks crates/third_party/scripts"),
+            Err(err) => err,
+        };
+        let msg = err.to_string();
+        assert!(
+            msg.contains(&missing.display().to_string()),
+            "error should name the missing folder, got: {msg}"
+        );
     }
 }

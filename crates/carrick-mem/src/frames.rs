@@ -778,7 +778,7 @@ impl Line {
     fn next(&mut self, gives: u64, pockets: PocketCpus) {
         self.one_less();
         self.another_turn();
-        self.nobody_is_left = false;
+        self.nobody_is_left &= wrong!(NobodyIsLeftForAnybody);
         if !wrong!(TheNextOneIsRefusedToo) {
             self.waits_for = gives;
             self.waits_pockets = pockets;
@@ -1057,11 +1057,12 @@ impl<S: Sys> FreeFrames<S> {
             Wants::IfThereIs(_) => self.is_dry(),
         }
     }
-    /// The hold in which the picker's choice counts, if it isn't old. It's the picker's own `take`, so the first in line hasn't been killed:
+    /// The hold in which the picker's choice counts, if it isn't old. The line is dry then, or the turn is another one: `ready` has just said so,
+    /// for [`Wish::Marks`]. It's the picker's own `take`, so the first in line hasn't been killed:
     /// a gate asks nobody beside its queue as long as the first one is only about to leave.
     fn marks(&mut self, chosen_at: LineTurn) -> Picked<S> {
         let chosen = self.chosen.take();
-        if (chosen_at != self.line.turn || !self.is_dry()) && !wrong!(TheMarkDoesntLookAgain) {
+        if chosen_at != self.line.turn && !wrong!(TheMarkDoesntLookAgain) {
             return Picked::IsOld(chosen);
         }
         match chosen {

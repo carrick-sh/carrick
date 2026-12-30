@@ -691,7 +691,7 @@ carrick_wire::mistakes! {
         "carrick-ladder rows::the_last_one_keeps_the_page" says "it was the last one's",
         "carrick-ladder rows::a_cut_mapping_forks_its_pages_once" says "it's the only one that has page 0",
         "carrick-ladder a_fork_costs_exactly_this" says "copies too many, where 0 pages can cost one",
-        "carrick-ladder each_scenario_ends_as_on_linux" says "a child's copy is too old by"];
+        "carrick-ladder s7_ends_as_on_linux" says "a child's copy is too old by"];
     /// Nobody asks whether a piece of the heap may be taken. So no test ever tries what happens without one.
     APieceComesUnasked => ["carrick-ladder whatever_is_taken_has_a_place"
         says "something was taken, and nobody had asked"];
@@ -972,8 +972,7 @@ carrick_wire::mistakes! {
     /// The same, and a page that is refused once more after its repair counts as one that isn't there. In the old carrick a fork in
     /// between ended the whole run (#4374).
     ASecondRefusalIsAFault => ["carrick-ladder meetings::a_call_gives_its_answer_beside_forks"
-        says "what a call says beside forks",
-        "carrick-ladder each_scenario_ends_as_on_linux" says "a read says -14"];
+        says "what a call says beside forks"];
     /// Whoever sees that it is the last one with a page doesn't look what the others did with it.
     TheLastOwnerDoesntLook => ["carrick-ladder the_last_owner_sees_what_the_others_did"
         says "Data race detected"] only_on "miri";
@@ -1047,7 +1046,8 @@ carrick_wire::mistakes! {
     RepairForgetsTheRest => [
         "carrick-ladder rows::a_copy_into_another_space" says "a new page is empty",
         "carrick-ladder handlers::a_signal_in_the_middle_of_an_mmap" says "nobody has come to place 4",
-        "carrick-ladder handlers::a_frame_is_written_beside_a_change" says "the frame is half written before the change"];
+        "carrick-ladder handlers::a_frame_is_written_beside_a_change" says "the frame is half written before the change",
+        "carrick-ladder s6_ends_as_on_linux" says "a wrong byte after a fork, at "];
     /// A program that only reads a file takes a page of memory for each page of it.
     AReadTakesACopy => [
         "carrick-ladder objects::a_page_that_is_only_read_takes_no_frame"
@@ -1553,6 +1553,9 @@ carrick_wire::mistakes! {
     /// No memory is left that could end, and nobody says so to the first in line.
     NobodySaysThatNobodyIsLeft => ["carrick-kernel model::memory::many::nobody_could_end" says "a thread sleeps for ever",
         "carrick-kernel model::memory::ships::nobody_could_end" says "a thread sleeps for ever"];
+    /// The picker has found nobody who could end, and says so to the first in line. Whoever is the next one hears it too, without another look.
+    NobodyIsLeftForAnybody => ["carrick-kernel model::memory::many::nobody_could_end_for_two" says "a thread sleeps for ever",
+        "carrick-kernel model::memory::ships::nobody_could_end_for_two" says "a thread sleeps for ever"];
     /// The picker marks what it has chosen without another look. Meanwhile memory has come, so a program ends for nothing.
     TheMarkDoesntLookAgain => ["carrick-kernel model::memory::many::a_frame_comes_as_somebody_is_picked" says "a memory ends, and a frame was on its way",
         "carrick-kernel model::memory::ships::a_frame_comes_as_somebody_is_picked" says "a memory ends, and a frame was on its way"];

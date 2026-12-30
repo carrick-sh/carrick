@@ -7,7 +7,7 @@ carrick_wire::mistakes! {
     /// A child should have its parent's space, and gets a copy. Its parent waits all the same, and never sees what the child has written.
     ALentSpaceIsACopy => [
         "carrick-ladder vfork::a_vfork_has_its_parents_memory" says "how the parent ended",
-        "carrick-ladder each_scenario_ends_as_on_linux" says "a vfork says another number than its child has",
+        "carrick-ladder s9_ends_as_on_linux" says "a vfork says another number than its child has",
         "carrick-ladder a_vfork_costs_exactly_this" says "rights came back beside 0, where a child can be first at 0 pages"];
     /// Whoever makes a child with a copy of its memory never waits for it, though it said that it would.
     ACopysMakerGoesOn => [
