@@ -47,7 +47,7 @@ arguments! {
     }
 }
 /// signalfd4(2). Linux's order *(record: `signalfd4`)*: how long the set is (EINVAL), the set (EFAULT), the flags (EINVAL), and then the descriptor
-/// (EBADF, and EINVAL if it's something else).
+/// (EBADF, also for one that was opened with `O_PATH`, and EINVAL if it's something else).
 pub(crate) fn signalfd4<S: Sys>(
     cx: &mut Cx<'_, S>,
     me: &LinuxThread<S>,
@@ -69,8 +69,11 @@ fn watches<S: Sys>(
         SignalFdOf::New => new(cx, me, set, flags),
         SignalFdOf::Open(fd) => {
             let file = me.process.files.open.get(&mut cx.at, fd)?;
-            let What::Signals(watches) = file.what() else {
-                return Err(Errno::EINVAL.into());
+            let watches = match file.what() {
+                What::Signals(watches) => watches,
+                // Whoever has only the place of a file can do nothing else with it: open(2), `O_PATH` *(record: `signalfd_of`)*.
+                What::Place(_) if !wrong!(APlaceIsNoSignalfd) => return Err(Errno::EBADF.into()),
+                _ => return Err(Errno::EINVAL.into()),
             };
             // The flags say nothing here, as on Linux.
             watches.change(&mut cx.at, set);

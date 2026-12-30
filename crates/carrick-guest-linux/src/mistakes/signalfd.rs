@@ -25,4 +25,6 @@ carrick_wire::mistakes! {
         "carrick-ladder cases_that_run_already" says "signalfd4-read: the kernel gives up: a signal waits, and nobody has sent it"];
     /// Two signals wait, and there is room for both. A read brings only the first one.
     AReadGetsOneSignal => ["carrick-ladder cases_that_run_already" says "signalfd4-read: not as on Linux"];
+    /// A descriptor that is only a place in the tree gets EINVAL for another set, like a pipe. Linux says that it isn't open.
+    APlaceIsNoSignalfd => ["carrick-ladder cases_that_run_already" says "signalfd_of: not as on Linux"];
 }
