@@ -123,6 +123,8 @@ fn gets(pid: Pid) -> Got {
 fn goes(who: &Member<Fake>, at: &mut At<'_, Drain>, how: Status) {
     while !who.leaves(at, how) {}
 }
+/// Nobody asks for it here.
+const A_BIRTH: Birth = Birth::new(NonZeroU64::MIN);
 /// What `fork` asks for.
 const CHLD: Option<Signal> = Some(Signal::SIGCHLD);
 /// As `wait4` asks, for somebody in the first process's group.
@@ -269,7 +271,8 @@ fn has_a_child_with(
     } = child;
     parent.family.known.with(at, |known, at| {
         let Belongs { group, .. } = known.begins(member.clone(), Some(parent.pid), None);
-        (parent.children).with(at, |all, _| all.gets(place, member.pid, at_its_end, group, by))
+        let its = (member.pid, known.birth_of(member.pid));
+        (parent.children).with(at, |all, _| all.gets(place, its, at_its_end, group, by))
     });
     member.has_used(&mut at.lend(), used_by(member.pid));
     member
@@ -809,6 +812,42 @@ fn each_way_in_which_a_process_is_gone() {
             })
         },
     )
+}
+/// Somebody has a descriptor of a child, and another thread waits for that. Then the same parent has another child with the same number. A wait
+/// for the descriptor finds nobody, and one for the number finds the new one.
+#[test]
+fn a_pidfd_is_no_number() {
+    alone("family::tests::a_pidfd_is_no_number", || {
+        first_process(|at, first| {
+            let this = |at: &mut At<'_, Top>, child: &Member<Fake>| {
+                let birth = (first.family.known).with(at, |known, _| known.birth_of(child.pid));
+                let Wants { how, by, .. } = anybody();
+                let whom = Means::ThisOne(child.pid, birth);
+                Wants { whom, how, by }
+            };
+            let old = has_a_child(at, first);
+            let the_old_one = this(at, &old);
+            assert!(asks(at, first, &the_old_one).is_none(), "it lives");
+            goes(&old, &mut at.lend(), end_of(old.pid));
+            assert_eq!(asks(at, first, &the_old_one), Some(gets(old.pid)));
+            first.forgets(at, old.pid);
+            let before = pid(old.pid.get() - 1);
+            (first.family.known).with(at, |known, _| known.last = before);
+            let new = has_a_child(at, first);
+            assert_eq!(new.pid, old.pid, "the number has come back");
+            let the_new_one = this(at, &new);
+            let finds_nobody = |at: &mut At<'_, Top>| {
+                let got = asks(at, first, &the_old_one);
+                assert_eq!(got, Some(Got::Nobody), "the old one has gone")
+            };
+            finds_nobody(at);
+            assert!(asks(at, first, &the_new_one).is_none(), "the new one lives");
+            goes(&new, &mut at.lend(), end_of(new.pid));
+            finds_nobody(at);
+            assert_eq!(asks(at, first, &the_new_one), Some(gets(new.pid)));
+            first.forgets(at, new.pid)
+        })
+    })
 }
 /// A process 1, and a parent in its middle. What each sees when SIGCHLD is ignored, as #4694 has it from real Linux (facts 5 to 8).
 #[test]
@@ -3358,7 +3397,7 @@ impl PlainThreads {
                 Sees::All => true,
             };
             let OneOfAThread { pid, group, .. } = **one;
-            sees && whom.has(pid, group)
+            sees && whom.has(pid, group, A_BIRTH)
         };
         let meant: Vec<_> = lists.flat_map(|(_, list)| list).filter(meant).collect();
         match meant.iter().find(|one| one.over) {
@@ -3425,7 +3464,7 @@ fn each_thread_has_its_own_children() {
                         let place = super::Place::new(at).expect("memory");
                         let sends = CHLD.filter(|_| ordinary);
                         (first.children).with(at, |all, _| {
-                            all.gets(place, pid(number), sends, group, by)
+                            all.gets(place, (pid(number), A_BIRTH), sends, group, by)
                         });
                         plain.0[which].1.push(OneOfAThread {
                             pid: pid(number),
@@ -3454,7 +3493,7 @@ fn each_thread_has_its_own_children() {
                             assert!(stays, "its status stays");
                             let its = sleeps.as_ref().map(|(_, wants)| *wants);
                             let its = its.filter(|its| {
-                                its.whom.has(one.pid, one.group)
+                                its.whom.has(one.pid, one.group, A_BIRTH)
                                     && (its.by == by || !its.how.only_its_threads())
                             });
                             hears = its.and_then(|its| plain.waits(its.by, &its))
@@ -3547,7 +3586,7 @@ fn many_sleepers_hear_in_a_short_hold() {
                 let place = super::Place::new(at).expect("memory");
                 let sends = CHLD.filter(|_| which % 2 > 0);
                 (first.children).with(at, |all, _| {
-                    all.gets(place, pid(2 + which), sends, group, Nth::FIRST)
+                    all.gets(place, (pid(2 + which), A_BIRTH), sends, group, Nth::FIRST)
                 })
             }
             let mut each = Vec::new();
@@ -3616,7 +3655,7 @@ fn strangers_hear_in_a_short_hold() {
             for number in [2, 3] {
                 let place = super::Place::new(at).expect("memory");
                 (first.children).with(at, |all, _| {
-                    all.gets(place, pid(number), CHLD, group, Nth::FIRST)
+                    all.gets(place, (pid(number), A_BIRTH), CHLD, group, Nth::FIRST)
                 })
             }
             // `__WNOTHREAD`.
@@ -3693,7 +3732,7 @@ fn a_threads_end_is_short() {
 fn has_one(at: &mut At<'_, Top>, who: &Member<Fake>, number: u32, by: Nth) {
     let place = super::Place::new(at).expect("memory");
     let group = Group::made_by(Pid::FIRST);
-    (who.children).with(at, |all, _| all.gets(place, pid(number), CHLD, group, by))
+    (who.children).with(at, |all, _| all.gets(place, (pid(number), A_BIRTH), CHLD, group, by))
 }
 fn one_ends(at: &mut At<'_, Top>, who: &Member<Fake>, number: u32) {
     let ends = |all: &mut Children<Fake>| {
@@ -4011,7 +4050,7 @@ fn threads_leave_side_by_side() {
                 let gets = |at: &mut At<'_, Top>, who: &Member<Fake>, one: OneOfAThread, by| {
                     let place = super::Place::new(at).expect("memory");
                     let sends = CHLD.filter(|_| one.ordinary);
-                    (who.children).with(at, |all, _| all.gets(place, one.pid, sends, one.group, by))
+                    (who.children).with(at, |all, _| all.gets(place, (one.pid, A_BIRTH), sends, one.group, by))
                 };
                 let mut hears: Vec<_> = sleeps.iter().map(|_| None).collect();
                 match mixed.below(14) {
@@ -4142,7 +4181,7 @@ fn threads_leave_side_by_side() {
                         plain.0[0].1.extend(&orphans);
                         let is_meant = |wants: &Wants<Means>, oldest| {
                             let is_its = |owner| wants.by == owner || !wants.how.only_its_threads();
-                            let has = |one: &OneOfAThread| wants.whom.has(one.pid, one.group);
+                            let has = |one: &OneOfAThread| wants.whom.has(one.pid, one.group, A_BIRTH);
                             one.is_some_and(|one| has(&one) && is_its(by))
                                 || is_its(oldest) && orphans.iter().any(|one| one.over && has(one))
                         };

@@ -32,6 +32,8 @@ carrick_wire::mistakes! {
     AnEndIsSeenTooEarly => [
         "carrick-kernel model::exits::many::whoever_sees_an_end_can_wait" says "it has seen the end",
         "carrick-kernel model::exits::ships::whoever_sees_an_end_can_wait" says "it has seen the end"];
+    /// A wait for a descriptor goes by the number. That is another child's by now, and the wait gets that one.
+    APidfdIsANumber => ["carrick-guest-linux family::tests::a_pidfd_is_no_number" says "the old one has gone"];
     /// Somebody has waited for a process, and whoever has a descriptor of it never hears that.
     NobodySeesThatItHasGone => [
         "carrick-kernel model::exits::many::whoever_sees_that_it_has_gone" says "a thread sleeps for ever",

@@ -286,6 +286,8 @@ impl<S: Sys> Person<S> {
 #[derive(Clone, Copy, Debug)]
 enum Means {
     One(Pid),
+    /// The one that was born with this, and nobody who has its number later.
+    ThisOne(Pid, Birth),
     Group(Group),
     All,
 }
@@ -305,10 +307,23 @@ impl Means {
         }
     }
 }
+/// Whom a wait means: as wait4(2) names them, or as a pidfd does.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum OfWhom {
+    These(Whom),
+    /// Whoever has the descriptor knows both. A number alone may be another child's by now.
+    ThisOne(Pid, Birth),
+}
+impl From<Whom> for OfWhom {
+    fn from(whom: Whom) -> Self {
+        OfWhom::These(whom)
+    }
+}
 impl Means {
-    fn has(self, pid: Pid, group: Group) -> bool {
+    fn has(self, pid: Pid, group: Group, birth: Birth) -> bool {
         match self {
             Means::One(one) => one == pid,
+            Means::ThisOne(one, its) => one == pid && (its == birth || wrong!(APidfdIsANumber)),
             Means::Group(its) => its == group || wrong!(AnyEndWillDo),
             Means::All => true,
         }
@@ -393,6 +408,11 @@ const AND_THEN: u32 = 300;
 const IS_A_NUMBER: &str = "a number is from 1 to the highest";
 
 impl<S: Sys> Known<S> {
+    /// Of a process that is here.
+    pub(crate) fn birth_of(&self, pid: Pid) -> Birth {
+        let birth = self.people.get(&pid).and_then(|number| number.birth);
+        Birth::new(must(birth, "a process was born"))
+    }
     /// Allocates the next monotonic birth number.
     ///
     /// Bare: process/thread birth number.
@@ -1845,7 +1865,7 @@ impl<S: Sys> Member<S> {
             let highest = must(Pid::new(HIGHEST), IS_A_NUMBER);
             let (first, last, group) = match Means::new(whom, || self.group_now(known)) {
                 // Any of its threads stands for it.
-                Means::One(one) => {
+                Means::One(one) | Means::ThisOne(one, _) => {
                     let one = known
                         .find(Tid::first_of(one))
                         .map_or(one, |who| who.process);
@@ -1938,7 +1958,7 @@ impl<S: Sys> Member<S> {
                 // Whom it means is what that was when the call began.
                 let (first, last, group) = *means.get_or_insert_with(|| {
                     match Means::new(whom, || self.group_now(known)) {
-                        Means::One(one) => {
+                        Means::One(one) | Means::ThisOne(one, _) => {
                             let process = known.find(Tid::first_of(one));
                             let one = process.map_or(one, |who| who.process);
                             (one, one, None)
@@ -2139,7 +2159,8 @@ impl<S: Sys> Member<S> {
                 member.signals.runs_on(at, forked.thread);
                 let Belongs { group, .. } =
                     known.begins(member, Some(self.pid), Some(forked.process));
-                (self.children).with(at, |all, _| all.gets(place, pid, at_its_end, group, by))
+                let its = (pid, known.birth_of(pid));
+                (self.children).with(at, |all, _| all.gets(place, its, at_its_end, group, by))
             });
             return Ok(pid);
         }
@@ -2156,8 +2177,9 @@ impl<S: Sys> Member<S> {
             }
             member.signals.runs_on(at, forked.thread);
             let Belongs { group, .. } = known.begins(member, Some(self.pid), Some(forked.process));
+            let its = (pid, known.birth_of(pid));
             self.children
-                .with(at, |all, _| all.gets(place, pid, at_its_end, group, by));
+                .with(at, |all, _| all.gets(place, its, at_its_end, group, by));
             Ok::<_, NotNow>(())
         });
         #[cfg(carrick_planted)]
@@ -2646,15 +2668,18 @@ impl<S: Sys> Member<S> {
     ///
     /// Whoever has heard of an end from an orphan's signal has to find it true too, and that comes before the two are told. So if such an end
     /// is just going on, this helps it once, and looks again.
-    pub(crate) fn waits(
+    pub(crate) fn waits<W: Into<OfWhom>>(
         &self,
         at: &mut At<'_, Top>,
         me: &Current<'_, S>,
-        wants: Wants,
+        wants: Wants<W>,
     ) -> Result<Got, Ended> {
         let Wants { whom, how, by } = wants;
         let own = || (self.family.known).with(at, |known, _| self.group_now(known));
-        let whom = Means::new(whom, own);
+        let whom = match whom.into() {
+            OfWhom::These(whom) => Means::new(whom, own),
+            OfWhom::ThisOne(pid, birth) => Means::ThisOne(pid, birth),
+        };
         let wants = Wants { whom, how, by };
         let mut has_helped = wrong!(AWaitSeesHalfAnEnd);
         let got = loop {
@@ -2968,6 +2993,7 @@ enum Of {
 struct Child {
     of: Of,
     turn: Turn,
+    birth: Birth,
     /// Its parent ran this when it came. An orphan has sent SIGCHLD since it became one, so there nobody asks.
     under: Program,
     life: Life,
@@ -3295,7 +3321,7 @@ impl<S: Sys> Children<S> {
     fn gets(
         &mut self,
         place: Place<S>,
-        pid: Pid,
+        (pid, birth): (Pid, Birth),
         at_its_end: Option<Signal>,
         group: Group,
         by: Nth,
@@ -3308,6 +3334,7 @@ impl<S: Sys> Children<S> {
         let child = Child {
             of,
             turn: self.next_turn(),
+            birth,
             under: self.program,
             life: Life::Lives,
             at_its_end,
@@ -3833,6 +3860,10 @@ impl<S: Sys> Children<S> {
             |child: &&Child| self.may_have(child.of, wants) || wrong!(ANumberFindsAnyThreads);
         self.is_there(pid)
             .filter(is_own)
+            .filter(|child| match wants.whom {
+                Means::ThisOne(..) => wants.whom.has(pid, child.group, child.birth),
+                Means::One(_) | Means::Group(_) | Means::All => true,
+            })
             .filter(|child| child.is_seen(wants))
     }
     /// Whether this wait minds whose thread's child one is, and then whether it's its own thread's.
@@ -3866,7 +3897,7 @@ impl<S: Sys> Children<S> {
             Means::One(pid) if wrong!(ANumberThatIsntThereIsTheNext) => {
                 *self.all.starting_at(&pid)?.0
             }
-            Means::One(pid) => pid,
+            Means::One(pid) | Means::ThisOne(pid, _) => pid,
             Means::Group(group) => self.first(Some(group), halves, wants)?,
             Means::All => self.first(None, halves, wants)?,
         };
@@ -3879,7 +3910,7 @@ impl<S: Sys> Children<S> {
     }
     fn has_a_living_one(&self, wants: &Wants<Means>) -> bool {
         match wants.whom {
-            Means::One(pid) => {
+            Means::One(pid) | Means::ThisOne(pid, _) => {
                 let child = self.one(pid, wants);
                 child.is_some_and(|child| {
                     matches!(child.life, Life::Lives | Life::Stands(_) | Life::WentOn)
@@ -3904,12 +3935,14 @@ impl<S: Sys> Children<S> {
     /// before somebody has looked for both.
     fn hears(&self, wants: &Wants<Means>) -> Result<Option<Pid>, CantSay> {
         let ended = self.news.child.as_ref().filter(|ended| {
-            wants.whom.has(ended.pid, ended.child.group)
+            wants
+                .whom
+                .has(ended.pid, ended.child.group, ended.child.birth)
                 && (self.may_have(ended.child.of, wants) || wrong!(ASleeperHearsOfAnyThreads))
         });
         let group = match wants.whom {
             // Whoever sleeps in a wait for one child has it already.
-            Means::One(_) => None,
+            Means::One(_) | Means::ThisOne(..) => None,
             Means::Group(group) => Some(Some(group)),
             Means::All => Some(None),
         };
@@ -4012,7 +4045,7 @@ impl<S: Sys> Children<S> {
         }
         let (group, places) = match wants.whom {
             // That was the one.
-            Means::One(_) => return true,
+            Means::One(_) | Means::ThisOne(..) => return true,
             // One thread, and only one, asks for its own.
             _ if wants.how.only_its_threads() => return self.has_nobody(wants),
             Means::Group(group) => (Some(group), &self.news.living[1]),
