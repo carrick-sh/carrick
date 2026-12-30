@@ -241,6 +241,30 @@ impl<S: Sys> Node<S> {
             In::Made(tree, key) => tree.alive(&mut at.lend::<Drain>(), by, *key, asks),
         }
     }
+    /// Maximum number of bytes a single [`write`](Self::write) reads from the caller's buffer,
+    /// or `None` if this node is read-only.
+    ///
+    /// Bare: byte count.
+    pub fn write_limit(&self) -> Option<usize> {
+        match &self.0 {
+            In::Image(..) => None,
+            In::Made(tree, key) => tree.write_limit(*key),
+        }
+    }
+    /// Writes `bytes` to a writable made-up node (returns [`FileEnd::OtherKind`] for read-only or image nodes).
+    ///
+    /// Bare: raw bytes written by the caller.
+    pub fn write<H: MayWaitForever>(
+        &self,
+        at: &mut At<'_, H>,
+        by: &Asker<'_, S>,
+        bytes: &[u8],
+    ) -> Result<(), FileEnd> {
+        match &self.0 {
+            In::Image(..) => Err(FileEnd::OtherKind),
+            In::Made(tree, key) => tree.write(&mut at.lend::<Drain>(), by, *key, bytes),
+        }
+    }
     /// Whether two nodes identify the exact same node (same tree instance and key, including
     /// `Key::birth` for made-up nodes).
     pub fn same(&self, other: &Node<S>) -> bool {
