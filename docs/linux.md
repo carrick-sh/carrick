@@ -167,6 +167,12 @@ These work, within the limits that are named, and on both CPUs unless it says ot
 
 - **`eventfd2`:** All of the number and its three flags, for `read`, `readv`, `write`, `writev`, `poll`, `ppoll`, `select`, `pselect6`, `dup`, `fcntl`, `lseek`, `pread64` and `close`. A `write` has to bring exactly 8 bytes, and more than that is EINVAL too, which eventfd(2) doesn't say. In a `writev` each piece is such a write of its own. ENOSYS, and counted, for what nobody has asked real Linux yet: `fstat`, `fstatfs`, `fadvise64` and `FIONREAD`.
 
+- **`timerfd_create`:** `CLOCK_MONOTONIC` and `CLOCK_BOOTTIME`, which are one clock here, with both flags. The timer works with `read`, `readv`, `poll`, `ppoll`, `select`, `pselect6`, `dup`, `fcntl` and `close`, and a child has the same one. A `write` is EINVAL. A `read` says how often its time has come since the last one, also if the interval is a nanosecond, and the clock wakes nobody for a timer that nobody reads. ENOSYS, and counted, for what isn't there yet: `CLOCK_REALTIME`, because no timer would hear that somebody has set that clock (#5692), and for what nobody has asked real Linux: `fstat`, `fstatfs`, `fadvise64`, `FIONREAD`, `lseek` and `pread64`. The two clocks whose name ends in `_ALARM` are EPERM, as timerfd_create(2) has it for a program without `CAP_WAKE_ALARM`.
+
+- **`timerfd_settime`:** All of it, for these timers. `TFD_TIMER_CANCEL_ON_SET` is taken and does nothing, as for any clock that nobody can set. As on Linux, a bad address for the old setting is EFAULT, and the new one counts all the same *(record: `timerfd_create`)*.
+
+- **`timerfd_gettime`:** All of it, for these timers.
+
 - **`socket`:** There are no sockets yet, so every family is EAFNOSUPPORT. As on Linux, an unknown flag comes before that, and is EINVAL. So is a type that there isn't, if the family has a number below 46, which Linux could know.
 
 - **`getpeername`:** All that there is to say without sockets: EBADF if the number isn't open, or if it was opened with `O_PATH`, and ENOTSOCK for anything else.
@@ -350,6 +356,7 @@ A handler that runs ends the wait, and its action says what the program hears:
 | `read`, `readv` from a pipe or the program's input | It's made once more | EINTR |
 | `write`, `writev` to a pipe or to an output | It's made once more | EINTR |
 | `read` and `write` of an eventfd | It's made once more | EINTR |
+| `read` of a timerfd | It's made once more | EINTR |
 | `wait4`, `waitid` | It's made once more | EINTR |
 | `poll`, `ppoll`, `select`, `pselect6` | EINTR | EINTR |
 | `rt_sigsuspend`, `pause` | EINTR | EINTR |
@@ -1063,7 +1070,7 @@ Nobody has chosen these for good. Don't rely on them.
   child has run is 0 in the `siginfo_t` of its SIGCHLD.
 
 - **Time.** A program can ask what time it is and how long it has worked, and it can sleep. The
-  timer of `alarm` sends it SIGALRM. There are no others: not by the time that it has worked, no `timer_create`,
-  and no `timerfd`.
+  timers of `alarm` and `setitimer` send it signals, and a `timerfd` is read. None of them goes by the wall clock yet,
+  and there is no `timer_create`.
 
 - **The network, and terminals.**

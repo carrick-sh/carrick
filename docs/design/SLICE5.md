@@ -999,7 +999,7 @@ Its page comes with it. One of its changes is in the core:
 |---|---|---|---|
 | a | `alarm`, and `setitimer` and `getitimer` for `ITIMER_REAL` | 5.5's layer b, for a process that stands | `getitimer late`, `getitimer_again`, `alarmretval`, `waitrestart`, `preemptsigstorm`, and the programs that set an alarm so as not to hang. `getitimer alarm` also calls `rt_sigtimedwait`, so it waits for 5.4 |
 | b | `ITIMER_PROF`, `ITIMER_VIRTUAL`, `clock_nanosleep` by CPU time, `RLIMIT_CPU` | a page and a model of their own, `bells` | `getitimer`, `getitimer ends`, `getitimer exec`, `itimer`, `itimerprofidle`, `cpu_limit`, `clock_nanosleep threads`, `forks_under_a_timer` |
-| c | `timerfd` | 5.6 for its marks, the file layer (#5439), and 5.W for a time on the wall clock | `timerfd_create`, `pollevent` |
+| c | `timerfd` | 5.6 for its marks, the file layer (#5439), and 5.W for a time on the wall clock | `timerfd_create` *(built, but for its case `wall`)*, `pollevent` |
 | d | `timer_create` and its family | 5.4, and 5.W for a time on the wall clock | nobody on this slice's list. `posixtimers`, `timersettimeabs` and `sigprofvdso` come later |
 
 **5.W isn't needed before layer c.** `ITIMER_REAL` goes by the counter, and no interval timer knows the wall clock. So 5.W keeps its own page, and what asks for it first is a futex wait with a wall time, not a timer.
@@ -1175,6 +1175,7 @@ The order is the family's lock, `AtWork`'s, a gate's (as a clock's), and the run
 #### Later layers
 
 - **c: `timerfd`** is an object of its own, because a descriptor may outlive the process that made it. It is set again at the `read`, which computes how many times have passed and never fires that often. So a program that never reads costs one interrupt, and not a thousand a second. *(asked once)*: with an edge-triggered epoll set and no `read` there was one event in 52 ms, for a timer of 2 ms. With a `read` each time there were 24 in 50 ms.
+  - **Built, without the wall clock:** `bell.rs`. The timer is a gate as an eventfd's number is, and a clock opens it. What it waits for at a clock has its own small lock, on `WatchL`, because a gate of an object can't reach a clock. Whoever sets, reads or closes it goes through that lock and then the gate, and so does the clock when it rings. So the clock always waits for what the gate says, and a ring that is late for an old time opens nothing. *Model:* `bells` in `carrick-guest-linux`. The wall clock comes with 5.W (#5692), and a timer in an epoll set with whichever of the two is there last.
   - **An absolute time in the past** fires at once, and with an interval the first `read` has all that have passed: 1,011 for one second ago and 1 ms *(asked once, after 3 ms. A `read` at once gave EAGAIN)*.
   - **Setting one again throws away** what has passed and not been read *(record)*.
   - **A clock that is set.** A program can't set ours, but the host's wall clock can change, by a little each second or by hours after a sleep. All who wait for a time on it, timers and threads, stand in one gate in the order of their times, and one alarm rings for the first (5.W). When it rings, it looks at the wall clock again, because the clock may have been set back meanwhile, and nobody tells us that.
@@ -1309,7 +1310,7 @@ Other `/proc` files opened by probes outside 5.10's current scope (no code here)
 | **26** | A copy of the events fails as the item changes | The event is still there. Nothing changes before the copy is done, and the turn keeps other readers out | Fake |
 | **27** | Two threads add two sets to each other | One gets ELOOP. One lock for the shape of all sets | Fake |
 | **28** | A timer fires on CPU 1 as CPU 2 sets it anew | The old time does nothing. Each setting has a number, and `granted` compares it | Model: `timers` |
-| **29** | `read` of a timerfd as it fires | Each time that passed is counted in one `read` | Model: `timers` |
+| **29** | `read` of a timerfd as it fires | Each time that passed is counted in one `read` | Model: `bells` |
 | **30** | A signal is taken by a handler, a signalfd and a `rt_sigtimedwait` at the same moment | One of them | Model: `signals` |
 | **31** | A number is used again between `pidfd_open` and its signal (N9) | The descriptor has the old process, for good | Real |
 | **32** | Two need memory, and the victim is one of them | One victim, and both waits end | Fake: `two_need_memory_at_once` |
