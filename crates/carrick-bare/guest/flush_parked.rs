@@ -139,7 +139,7 @@ mod imp {
             cx.record_done(cx.rounds());
             READER_READY.store(1, Release);
             loop {
-                match A::enter_user(&mut regs) {
+                match A::enter_user(&mut regs).trap {
                     Trap::Pending => {
                         A::cpu().pending.swap(0, SeqCst);
                     }

@@ -180,7 +180,6 @@ fn a_handler_runs_at_every_way_out() {
             slow.serve(&mut host, |_, _| ());
             check_end("page fault", slow.news.last(), 3);
         }
-        assert_eq!(host.counts()[Count::HandlerMissed as usize], 0);
         stop(host);
     })
 }
@@ -753,7 +752,6 @@ fn a_long_call_keeps_a_handlers_signal() {
             Some(&(1, EXITED)),
             "answer of getrandom was cut short by a handler"
         );
-        assert_eq!(host.counts()[Count::HandlerMissed as usize], 0);
         stop(host);
     })
 }

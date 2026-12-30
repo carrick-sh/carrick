@@ -20,7 +20,7 @@ use carrick_ladder::{
     early::SLICES,
     native::{Linux, NativeRecord, RunDigest, compare_run, early_record_of},
     programs::{Case, TargetArch},
-    run::{launch_case, status, watched},
+    run::{ANSWERS, launch_case, status, watched},
 };
 use carrick_wire::Count;
 use std::{
@@ -262,7 +262,7 @@ fn one_after_another(
         };
         let limit = HANGS.time();
         let Ok((run, output)) = ended.recv_timeout(limit.saturating_sub(since.elapsed())) else {
-            let says = machine.give_up();
+            let says = machine.give_up(ANSWERS.time());
             panic!(
                 "run {oldest} of {} on {cpus} CPUs hasn't ended for {limit:?}\n{says}",
                 case.name
@@ -274,7 +274,7 @@ fn one_after_another(
         running.remove(&run);
         step()
     }
-    let counts = machine.shutdown_counted(Duration::ZERO);
+    let counts = machine.shutdown_counted(Duration::ZERO, ANSWERS.time());
     let counts = counts.expect("every CPU halts, and the kernel finds nothing wrong");
     let count = |what: Count| counts.kernel[what as usize];
     assert_eq!(

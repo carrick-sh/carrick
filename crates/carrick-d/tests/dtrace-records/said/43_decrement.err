@@ -1,0 +1,3 @@
+dtrace: system integrity protection is on, some features will not be available
+dtrace: failed to compile script 43_decrement.d: line 1: operator -- can only be applied to a writable variable
+exit 1
