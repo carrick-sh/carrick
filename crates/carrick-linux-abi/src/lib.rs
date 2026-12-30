@@ -116,7 +116,7 @@ pub use records::*;
 pub use rseq::{RseqArea, RseqAsks, RseqCpus, RseqLen, RseqPlace, RseqSequence, RseqSignature};
 pub use script::Script;
 pub use signal::{Does, MaskChange, Signal, SignalSet};
-pub use signalfd::{SignalFdFlags, SignalFdInfo, SignalFdOf};
+pub use signalfd::{SignalFdFlags, SignalFdInfo, SignalFdOf, SignalFdPlace};
 pub use socket::{SocketFamily, SocketKind};
 pub use stack::{Aux, AuxKey, BEHIND, CpuCan, Ends, FirstStack};
 pub use status::{BadEnd, ChildDid, ExitCode, Status, WaitStatus};

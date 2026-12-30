@@ -1,5 +1,5 @@
 //! What signalfd4(2) takes, and what somebody reads there of a signal.
-use crate::{CloseOnExec, Fd, FromArg, SigInfo, Signal, Uid, call::only_here::OnlyHere};
+use crate::{CloseOnExec, Fd, FromArg, SigInfo, SigWhat, Signal, Uid, call::only_here::OnlyHere};
 use carrick_wire::{laid_out, low_half, record, wrong};
 use core::mem::offset_of;
 
@@ -45,11 +45,10 @@ impl FromArg for SignalFdOf {
 record! {
     /// `struct signalfd_siginfo` of signalfd(2), 128 bytes. What doesn't mean anything for a signal is 0.
     ///
-    /// Bare: the names and their types are the page's. Only [`SignalFdInfo::of`] fills them in, each by its name.
+    /// Bare: `pid`, `fd`, `timer`, `band`, `overrun`, `trap`, `status`, `int`, `pointer`, `user_time` and `system_time` are as C has them. Only
+    /// [one place](SignalFdInfo::of) fills them in, each by its name.
     pub struct SignalFdInfo {
-        signal: u32,
-        errno: u32,
-        code: u32,
+        what: SigWhat,
         pid: u32,
         user: Uid,
         fd: u32,
@@ -62,6 +61,14 @@ record! {
         pointer: u64,
         user_time: u64,
         system_time: u64,
+        place: SignalFdPlace,
+    }
+}
+record! {
+    /// The end of it: where in the program a fault or a refused call was.
+    ///
+    /// Bare: `address`, `lowest_bit`, `gap`, `call`, `call_address` and `arch` are as C has them, and filled in there too. `rest` is 0.
+    pub struct SignalFdPlace {
         address: u64,
         lowest_bit: u16,
         gap: u16,
@@ -75,10 +82,10 @@ const _: () = {
     laid_out(size_of::<SignalFdInfo>() == 128);
     laid_out(offset_of!(SignalFdInfo, status) == 40);
     laid_out(offset_of!(SignalFdInfo, pointer) == 48);
-    laid_out(offset_of!(SignalFdInfo, address) == 72);
-    laid_out(offset_of!(SignalFdInfo, call) == 84);
-    laid_out(offset_of!(SignalFdInfo, call_address) == 88);
-    laid_out(offset_of!(SignalFdInfo, arch) == 96);
+    laid_out(offset_of!(SignalFdInfo, place) == 72);
+    laid_out(offset_of!(SignalFdInfo, place.call) == 84);
+    laid_out(offset_of!(SignalFdInfo, place.call_address) == 88);
+    laid_out(offset_of!(SignalFdInfo, place.arch) == 96);
 };
 /// What the bytes behind the code are, for this signal and this code.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -121,11 +128,24 @@ impl Says {
         }
     }
 }
+impl SignalFdPlace {
+    const EMPTY: SignalFdPlace = SignalFdPlace {
+        address: 0,
+        lowest_bit: 0,
+        gap: 0,
+        call: 0,
+        call_address: 0,
+        arch: 0,
+        rest: [0; 7],
+    };
+}
 impl SignalFdInfo {
     const EMPTY: SignalFdInfo = SignalFdInfo {
-        signal: 0,
-        errno: 0,
-        code: 0,
+        what: SigWhat {
+            signal: 0,
+            errno: 0,
+            code: 0,
+        },
         pid: 0,
         user: Uid(0),
         fd: 0,
@@ -138,13 +158,7 @@ impl SignalFdInfo {
         pointer: 0,
         user_time: 0,
         system_time: 0,
-        address: 0,
-        lowest_bit: 0,
-        gap: 0,
-        call: 0,
-        call_address: 0,
-        arch: 0,
-        rest: [0; 7],
+        place: SignalFdPlace::EMPTY,
     };
     /// The same as a handler hears in its [`SigInfo`], where one place has many meanings. Here each has a name of its own.
     pub fn of(info: &SigInfo) -> SignalFdInfo {
@@ -155,9 +169,7 @@ impl SignalFdInfo {
         let [behind, a, b, c, d] = value.0;
         let (first, second, third) = (child.pid, child.user, child.status);
         let its = SignalFdInfo {
-            signal: what.signal,
-            errno: what.errno,
-            code: what.code,
+            what: *what,
             ..Self::EMPTY
         };
         let of_a_sender = SignalFdInfo {
@@ -166,6 +178,8 @@ impl SignalFdInfo {
             ..its
         };
         let address = both(first, second.0);
+        let nowhere = SignalFdPlace::EMPTY;
+        let at_a_place = |place| SignalFdInfo { place, ..its };
         let says = Says::of(Signal::new(what.signal), what.code.cast_signed());
         match says {
             Says::Sender => of_a_sender,
@@ -193,18 +207,18 @@ impl SignalFdInfo {
                 system_time: both(c, d),
                 ..of_a_sender
             },
-            Says::Fault => SignalFdInfo { address, ..its },
-            Says::BrokenMemory => SignalFdInfo {
+            Says::Fault => at_a_place(SignalFdPlace { address, ..nowhere }),
+            Says::BrokenMemory => at_a_place(SignalFdPlace {
                 address,
                 lowest_bit: (third & 0xffff) as u16,
-                ..its
-            },
-            Says::Call => SignalFdInfo {
+                ..nowhere
+            }),
+            Says::Call => at_a_place(SignalFdPlace {
                 call_address: address,
                 call: third,
                 arch: behind,
-                ..its
-            },
+                ..nowhere
+            }),
         }
     }
 }

@@ -346,6 +346,8 @@ fn sleeps<S: Sys>(
     files.goes(&mut cx.at);
     slept
 }
+/// Where the signals of all signalfds are counted, and how many had come before the first of these was looked at.
+type BeforeTheLook<S> = (Ref<News<S>>, Heard);
 enum Kept<S: Sys> {
     Open,
     /// It's a signalfd, and one of its signals may come. There is one gate for all of them.
@@ -385,7 +387,7 @@ fn keeps<S: Sys>(
 fn sleeps_at<S: Sys>(
     cx: &mut Cx<'_, S>,
     me: &LinuxThread<S>,
-    (files, signals): (&Kepts<S>, Option<&(Ref<News<S>>, Heard)>),
+    (files, signals): (&Kepts<S>, Option<&BeforeTheLook<S>>),
     until: Until,
     meanwhile: &mut Option<SignalSet>,
 ) -> Result<Slept, Early> {
