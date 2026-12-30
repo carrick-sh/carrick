@@ -370,7 +370,10 @@ impl<S: Sys> ForkReady<'_, S> {
             census.add(at, places, &child);
             #[cfg(carrick_planted)]
             if wrong!(ASpaceIsCountedTooLate) {
-                let _nobody_has_it = process.current_space(at).lets_go(at, None);
+                let space = process.current_space(at);
+                let _nobody_has_it = space
+                    .owners()
+                    .becomes_another(at, carrick_mem::Owner::GoesOn);
             }
             Ok(())
         })?;

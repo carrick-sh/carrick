@@ -136,18 +136,12 @@ carrick_wire::mistakes! {
     AFaultTakesTheBytes => ["carrick-ladder a_read_that_faults" says "left:",
         "carrick-ladder a_read_with_memory_for_one_page" says "how it ended",
         "carrick-ladder a_readv_with_memory_for_one_page" says "how it ended"];
-    /// There is no memory for the second page of a buffer, and the program hears that all bytes have come.
-    NoMemoryCountsTheRest => ["carrick-ladder a_read_with_memory_for_one_page" says "how it ended",
-        "carrick-ladder a_readv_with_memory_for_one_page" says "how it ended"];
-    /// There is no memory for the second page of a buffer, and the stream returns a partial count instead of `NoMemory`.
-    NoMemoryAnswersAPart => ["carrick-ladder a_read_with_memory_for_one_page" says "how it ended",
-        "carrick-ladder a_readv_with_memory_for_one_page" says "how it ended",
-        "carrick-ladder a_write_with_memory_for_one_page" says "no memory during a write returned a partial count"];
     /// A reader or writer is killed after copying its first page, and the stream returns a partial count instead of `Killed`.
     AKilledCopyAnswersAPart => ["carrick-ladder a_read_killed_in_the_middle_of_a_copy"
         says "a killed copy returned a partial count",
         "carrick-ladder a_write_killed_in_the_middle_of_a_copy"
-        says "a killed copy returned a partial count"];
+        says "a killed copy returned a partial count",
+        "carrick-ladder a_write_with_memory_for_one_page" says "no memory during a write returned a partial count"];
     /// A reader ends on page 2 (from no memory or a kill), and the page it had already copied stays in the ring for another reader.
     ADeadReaderLeavesItsBytes => ["carrick-ladder a_read_with_memory_for_one_page" says "how it ended",
         "carrick-ladder a_readv_with_memory_for_one_page" says "how it ended",

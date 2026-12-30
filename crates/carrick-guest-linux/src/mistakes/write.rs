@@ -12,8 +12,8 @@ carrick_wire::mistakes! {
     APieceIsFetchedTwice => ["carrick-ladder on_carrick::a_write_copies_each_piece_once"
         says "copies for a write"];
     /// There is no memory for a page that a program writes from, and it hears that its address is bad.
-    NoMemoryIsABadPlace => ["carrick-ladder no_memory_for_a_childs_write"
-        says "a child without memory is killed"];
+    NoMemoryIsABadPlace => ["carrick-ladder memory_may_run_out_anywhere"
+        says "again at Read: nobody has said that this may come of it"];
     /// The first pages of a write are in, there's no room for the next one, and the program hears only of that. So it writes
     /// all of them again.
     WhatWentInIsForgotten => [
