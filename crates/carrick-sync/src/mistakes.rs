@@ -233,8 +233,11 @@ carrick_wire::mistakes! {
     /// A thread was told something that ends its wait, and sleeps on. The idle check takes it for any sleeper.
     AToldThreadIsForgotten => ["carrick-sync model::threads::many::idle_check_finds_a_told_thread"
         says "nobody saw that a wake was lost"];
-    /// A wait is over, and the idle check still looks where it was.
+    /// A wait is over, and its thread's word still names where it was. The next one would put its own places before those.
     OldPlacesStay => ["carrick-sync model::threads::many::idle_check"
+        says "I6: a thread begins a wait, and still has a place of an earlier one"];
+    /// A thread sleeps in several places, and the idle check looks only at one of them.
+    OnePlaceIsNamed => ["carrick-sync model::threads::many::idle_check"
         says "it doesn't say what the thread waits for"];
     /// A `take` that lets an earlier waiter go isn't noticed.
     OnePass => [

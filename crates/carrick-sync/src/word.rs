@@ -314,7 +314,7 @@ impl<P: Platform> Word<P> {
                 if here == Waits::Overlooked || wrong!(TheLastPlaceDecides) {
                     all = here
                 }
-                next = place.as_ref().also();
+                next = place.as_ref().also().filter(|_| !wrong!(OnePlaceIsNamed));
             }
             if next.is_some() {
                 say(out, ", or ");
