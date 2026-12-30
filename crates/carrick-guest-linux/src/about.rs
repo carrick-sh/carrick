@@ -12,7 +12,7 @@ use carrick_linux_abi::{
     Uid,
 };
 use carrick_mem::{Pool, Pooled, Ref, Sys, TakeError};
-use carrick_sync::{At, Drain, Law, Level, Locked, ObjectL, SignalsL, Top};
+use carrick_sync::{At, Drain, FamilyL, Gate, Law, Level, Locked, ObjectL, SignalsL, State, Top};
 use carrick_wire::stop;
 use core::mem;
 
@@ -22,6 +22,33 @@ pub(crate) struct About<S: Sys> {
     /// So whoever changes one, for this process or for another, needs just this lock. Nothing in `all` depends on them, and whoever wants
     /// both takes this one inside the other.
     limits: Locked<Held, ObjectL, S>,
+    /// How far its end is, for whoever has a descriptor of the process: pidfd_open(2).
+    pub(crate) stage: Gate<Stage, ObjectL, S>,
+}
+/// How far a process's end is. It only goes on.
+///
+/// Its family changes it, each time in the hold in which that is so for everybody else too. So whoever has the family's lock and finds that the
+/// process isn't gone knows that its number is still its own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Stage {
+    Lives,
+    /// Its parent can wait for it.
+    Ended,
+    /// Somebody has waited for it, or nobody ever will. Its number may be somebody else's.
+    Gone,
+}
+impl State for Stage {
+    type Shared = ();
+    /// It has come so far, or further.
+    type Want = Stage;
+    type Got = Stage;
+    const NAME: &'static str = "the end of a process";
+    fn ready(&self, _: &(), want: &Stage) -> bool {
+        self >= want
+    }
+    fn take(&mut self, _: &(), _: &Stage) -> Stage {
+        *self
+    }
 }
 /// The limits that hold for a process.
 struct Held(Limits);
@@ -222,6 +249,7 @@ impl<S: Sys> About<S> {
         About {
             all: Locked::new(all),
             limits: Locked::new(Held(limits)),
+            stage: Gate::new(Stage::Lives),
         }
     }
     /// For the first process of a container.
@@ -277,6 +305,10 @@ impl<S: Sys> About<S> {
                 .said
                 .with(at, |dest, _| *dest = for_child)
         });
+    }
+    /// The family says so, in the hold in which it's true.
+    pub(crate) fn comes_to(&self, at: &mut At<'_, FamilyL>, stage: Stage) {
+        self.stage.with(at, |now, _| *now = stage)
     }
     pub(crate) fn limit<H: Level>(&self, at: &mut At<'_, H>, of: Resource) -> Rlimit {
         #[cfg(carrick_planted)]

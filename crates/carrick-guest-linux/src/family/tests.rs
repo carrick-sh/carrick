@@ -757,6 +757,43 @@ fn wants_with_sigchld(at: &mut At<'_, Top>, who: &Member<Fake>, what: ChildSigna
     }
     who.signals.wants(at, Signal::SIGCHLD, new);
 }
+/// Whoever has a descriptor of a process sees that it has ended, and that nothing is left of it: somebody has waited for it, its parent doesn't
+/// want to hear of its children, or its parent ends without an heir.
+#[test]
+fn each_way_in_which_a_process_is_gone() {
+    alone(
+        "family::tests::each_way_in_which_a_process_is_gone",
+        || {
+            first_process(|at, first| {
+                let ends = |at: &mut At<'_, Top>, who: &Member<Fake>| {
+                    goes(who, &mut at.lend(), end_of(who.pid))
+                };
+                let stage = |at: &mut At<'_, Top>, of: &Member<Fake>, is: Stage, what: &str| {
+                    let now = of.about.stage.with(at, |now, _| *now);
+                    assert_eq!(now, is, "somebody has a descriptor of it: {what}")
+                };
+                let [waited, ignored, parent] = [(); 3].map(|()| has_a_child(at, first));
+                let [orphan, lives] = [(); 2].map(|()| has_a_child(at, &parent));
+                stage(at, &waited, Stage::Lives, "it lives");
+                ends(at, &waited);
+                stage(at, &waited, Stage::Ended, "it has ended");
+                first.forgets(at, waited.pid);
+                stage(at, &waited, Stage::Gone, "somebody has waited for it");
+                ends(at, &orphan);
+                stage(at, &orphan, Stage::Ended, "its parent lives");
+                wants_with_sigchld(at, first, ChildSignal::Ignored);
+                ends(at, &ignored);
+                stage(at, &ignored, Stage::Gone, "its parent ignores that");
+                ends(at, &parent);
+                stage(at, &parent, Stage::Gone, "its parent ignores that");
+                stage(at, &orphan, Stage::Gone, "whoever got it ignores that");
+                stage(at, &lives, Stage::Lives, "it has another parent");
+                ends(at, &lives);
+                stage(at, &lives, Stage::Gone, "nobody will wait for it");
+            })
+        },
+    )
+}
 /// A process 1, and a parent in its middle. What each sees when SIGCHLD is ignored, as #4694 has it from real Linux (facts 5 to 8).
 #[test]
 fn ignored_children_leave_nothing() {
@@ -3837,7 +3874,7 @@ fn many_sleepers_hear_of_orphans_in_a_short_hold() {
             let known = &first.family.known;
             for one in orphans.iter().chain([&parent]) {
                 drop((first.children).with(at, |all, _| all.loses(one.pid)));
-                drop(known.with(at, |known, _| known.forgets(one.pid)))
+                drop(known.with(at, |known, at| known.forgets(at, one.pid)))
             }
             goes(&stays, &mut at.lend(), end_of(stays.pid));
             (first.children).with(at, |all, _| drop(all.loses(stays.pid)));
@@ -3958,7 +3995,7 @@ fn a_child_changes_while_its_parents_thread_leaves() {
             goes(&parent, &mut at.lend(), end_of(parent.pid));
             first.children.with(at, |all, _| while all.loses_first(Half::Over).is_some() {});
             for one in all().chain([&new, &parent]) {
-                first.family.known.with(at, |known, _| drop(known.forgets(one.pid)))
+                first.family.known.with(at, |known, at| drop(known.forgets(at, one.pid)))
             }
         })
     })
@@ -4262,7 +4299,7 @@ fn a_thread_goes_after_its_childrens_signals() {
             goes(&parent, &mut at.lend(), end_of(parent.pid));
             first.children.with(at, |all, _| while all.loses_first(Half::Over).is_some() {});
             for one in children.iter().chain([&parent]) {
-                first.family.known.with(at, |known, _| drop(known.forgets(one.pid)))
+                first.family.known.with(at, |known, at| drop(known.forgets(at, one.pid)))
             }
         })
     })

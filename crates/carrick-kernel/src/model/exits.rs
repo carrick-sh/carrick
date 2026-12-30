@@ -7,6 +7,7 @@
 //! Even so there are too many. Most scenarios try all orders with up to one or two forced switches. With three, and a lock for each
 //! gate, all but [`two_parents`] were tried once, by hand. Only an exec beside its parent's end has few enough for all orders.
 use super::{
+    about::Stage,
     family::{
         Its, Leaves, Program, all_but_leave, holds_back, leaves_now as leaves, leaves_with, runs,
         used_by, usual, waits_as, waits_by, who_is,
@@ -22,6 +23,7 @@ use carrick_linux_abi::{
     Status, Tid, ToGroup, WaitOptions, WaitidOptions, Whom,
 };
 use carrick_mem::Ref;
+use carrick_sync::Until;
 use std::{any::Any, cell::RefCell};
 
 scenarios! {
@@ -53,6 +55,8 @@ scenarios! {
     a_wish_beside_a_thread_that_leaves = a_wish_beside_a_thread_that_leaves::<SHIPS>, Some(2), Some(2);
     the_oldest_waits_beside_two_that_leave = the_oldest_waits_beside_two_that_leave::<SHIPS>, Some(1), Some(1);
     the_parent_and_the_heir_are_two_and_the_heir_waits = the_parent_and_the_heir_are_two::<false, SHIPS>, Some(2), Some(2);
+    whoever_sees_an_end_can_wait = whoever_sees_an_end_can_wait::<SHIPS>, Some(2), Some(2);
+    whoever_sees_that_it_has_gone = whoever_sees_that_it_has_gone::<SHIPS>, Some(2), Some(2);
 }
 
 type Cpu<'a, 'b, const SHIPS: bool> = &'a mut Cx<'b, Loom<SHIPS>>;
@@ -874,4 +878,66 @@ fn the_oldest_waits_beside_two_that_leave<const SHIPS: bool>() {
         drop(rest);
         leaves_with(cx, 0)
     })
+}
+
+/// Sleeps until this process has come so far, as whoever has a descriptor of it does in `poll`.
+fn sees<const SHIPS: bool>(
+    cx: Cpu<'_, '_, SHIPS>,
+    who: &Member<Loom<SHIPS>>,
+    stage: Stage,
+) -> Stage {
+    let seen = who.waits_for_stage(&mut cx.at, &cx.me, stage, Until::default());
+    seen.unwrap_or_else(|_| panic!("somebody ends whoever waits here"))
+}
+/// Process 1 has a descriptor of its child 2, and 2 ends. As soon as that says so, a wait that doesn't sleep finds 2. And as soon as that is
+/// over, the descriptor says that nothing is left of it.
+fn whoever_sees_an_end_can_wait<const SHIPS: bool>() {
+    runs::<SHIPS>(|cx, its| {
+        its.forks(cx, |cx, _| leaves_with(cx, 2));
+        let child = who_is(its.member(), pid(2));
+        let rest: Vec<_> = (all_but_leave::<SHIPS>().into_iter())
+            .map(leaves_beside::<SHIPS>)
+            .collect();
+        let seen = sees(cx, &child, Stage::Ended);
+        assert_eq!(seen, Stage::Ended, "nobody has waited for it");
+        let got = its.waits(cx, Whom::One(pid(2)), at_once());
+        assert_eq!(got, has_ended(2), "it has seen the end");
+        assert_eq!(sees(cx, &child, Stage::Ended), Stage::Gone, "after a wait");
+        join_all::<SHIPS>();
+        everybody_was_heard_of(cx, its);
+        drop((rest, child));
+        leaves_with(cx, 0)
+    })
+}
+/// Its child 2 has ended, and process 1 waits for it. Another thread has the descriptor too, and sleeps until nothing is left. By then 2 is
+/// nobody's number.
+fn whoever_sees_that_it_has_gone<const SHIPS: bool>() {
+    runs::<SHIPS>(|cx, its| {
+        its.forks(cx, |cx, _| leaves_with(cx, 2));
+        let ends = all_but_leave::<SHIPS>();
+        // Its program has no other way to know which one it is about. The process keeps it as long as it lives, and that is until here.
+        its.gets_a_sibling(cx, |cx, its| {
+            CHILD.with_borrow(|child| {
+                let child = child.as_ref().and_then(|child| child.downcast_ref());
+                let child: &Ref<Member<Loom<SHIPS>>> =
+                    child.expect("the first thread has put it there");
+                assert_eq!(sees(cx, child, Stage::Gone), Stage::Gone);
+            });
+            let names = its.member().finds(&mut cx.at, Some(Tid::first_of(pid(2))));
+            assert!(names.is_none(), "its number still names it");
+            cx.end_thread(Status::Exited(ExitCode::new(0).expect("a code")).into())
+        });
+        CHILD.set(Some(Box::new(who_is(its.member(), pid(2)))));
+        let rest: Vec<_> = ends.into_iter().map(leaves).collect();
+        beside::<SHIPS>(run_the_last::<SHIPS>);
+        assert_eq!(hears(cx, its), 2, "whom it hears of");
+        join_all::<SHIPS>();
+        everybody_was_heard_of(cx, its);
+        drop((rest, CHILD.take()));
+        leaves_with(cx, 0)
+    })
+}
+std::thread_local! {
+    /// The child whose descriptor two threads have. A CPU's own is no use here: loom runs them all on one.
+    static CHILD: RefCell<Option<Box<dyn Any>>> = const { RefCell::new(None) };
 }

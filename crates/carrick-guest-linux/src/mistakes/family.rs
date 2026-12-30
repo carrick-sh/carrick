@@ -23,6 +23,24 @@ carrick_wire::mistakes! {
     /// A process without children waits for one, for ever.
     NobodyIsForgotten => ["carrick-ladder a_wait_without_children" says "it is still waiting for the kernel"]
         only_waits 0;
+    /// A process ends, and whoever has a descriptor of it sleeps on.
+    NobodySeesAnEnd => [
+        "carrick-guest-linux family::tests::each_way_in_which_a_process_is_gone" says "somebody has a descriptor of it",
+        "carrick-kernel model::exits::many::whoever_sees_an_end_can_wait" says "a thread sleeps for ever",
+        "carrick-kernel model::exits::ships::whoever_sees_an_end_can_wait" says "a thread sleeps for ever"];
+    /// Whoever has a descriptor of a process sees its end in a hold of its own, before its parent can wait for it.
+    AnEndIsSeenTooEarly => [
+        "carrick-kernel model::exits::many::whoever_sees_an_end_can_wait" says "it has seen the end",
+        "carrick-kernel model::exits::ships::whoever_sees_an_end_can_wait" says "it has seen the end"];
+    /// Somebody has waited for a process, and whoever has a descriptor of it never hears that.
+    NobodySeesThatItHasGone => [
+        "carrick-kernel model::exits::many::whoever_sees_that_it_has_gone" says "a thread sleeps for ever",
+        "carrick-kernel model::exits::ships::whoever_sees_that_it_has_gone" says "a thread sleeps for ever",
+        "carrick-guest-linux family::tests::each_way_in_which_a_process_is_gone" says "somebody has a descriptor of it"];
+    /// A process is gone for whoever has a descriptor of it, and its number still names it.
+    ItHasGoneTooEarly => [
+        "carrick-kernel model::exits::many::whoever_sees_that_it_has_gone" says "its number still names it",
+        "carrick-kernel model::exits::ships::whoever_sees_that_it_has_gone" says "its number still names it"];
     /// A parent waits for a child that still runs, and hears that it has none.
     LivingIsNobody => [
         "carrick-guest-linux family::tests::what_each_wait_hears" says "what a wait hears",
