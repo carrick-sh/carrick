@@ -1,0 +1,44 @@
+{
+  "program": "killrt",
+  "arch": "aarch64",
+  "program_sha256": "9cd65155ba97b3b6a6720a14b56fc41fd72ec18e66577bfb36f9ab6450895351",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 75,
+  "stdout_sha256": "bc15fda2bc9fd642a8bd0e65145f201c1e2b48d873d848c14527e3c8b8a6969d",
+  "stdout": "rt_code=-1 rt_value=0xcafe correct=1\nrt_sent=true\nrt_child_ended_well=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "3b69e0161501db891477e83d3b9d025538372755d6b3f14caee08da916473494",
+    "noticed": [
+      64,
+      73,
+      133,
+      134,
+      135,
+      138,
+      172,
+      220,
+      222,
+      226,
+      260
+    ],
+    "unnoticed": [
+      96,
+      101,
+      132,
+      174,
+      214,
+      215
+    ]
+  }
+}
