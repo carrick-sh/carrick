@@ -11,7 +11,8 @@
 //! `stress SEED ROUNDS THREADS S2/1/17` plays round 17 of the second group of `S2` alone, so many times. What a group does in a round follows
 //! from these four numbers, whoever else is there.
 //!
-//! `broken` lets one child of `S1` end too early, without a word. So a test sees that somebody hears of it.
+//! `broken` lets one child of `S1` end too early, without a word, and in `S3` the child whose end is the signal, as if there had been no memory
+//! for it. So a test sees that somebody hears of it.
 //!
 //! | | What meets in one round |
 //! |---|---|
@@ -526,7 +527,7 @@ static ALL: [Scenario; 10] = [
     },
 ];
 
-/// 1 if one child is to end too early: `broken`.
+/// 1 if a child is to end too early: `broken`.
 static IS_BROKEN: AtomicU32 = AtomicU32::new(0);
 mod s1 {
     use super::*;
@@ -916,6 +917,26 @@ mod s3 {
     fn heard() -> u64 {
         table().seen[HEARD].load(SeqCst)
     }
+    /// To a line that the sender has to come to as well. It sends nothing before both are there. So if there is a signal and the line isn't full, a child
+    /// has gone too early, such as one that found no memory for a page. Nobody else would hear of it: with `SA_RESTART` the sleeper sleeps on,
+    /// and its parent would wait here for ever, also on Linux.
+    fn meets_the_sender(nth: usize) {
+        let line = &table().lines[nth];
+        line.fetch_add(1, SeqCst);
+        table().waits_until(|| {
+            // In this order: a signal that comes behind the line is fine.
+            let came = heard() > 0 || is_pending();
+            let full = line.load(SeqCst) >= 2;
+            is_right(full || !came, b"the sender never came to line ", nth as i64);
+            full
+        })
+    }
+    /// Whether a signal waits, because the sleeper takes it only in its call.
+    fn is_pending() -> bool {
+        let mut set = 0u64;
+        must(call(RT_SIGPENDING, [&raw mut set as u64, SET_LEN]));
+        set != 0
+    }
     struct Round {
         wait: Wait,
         from: Sender,
@@ -965,7 +986,14 @@ mod s3 {
         }
         action.set(signal);
         let thread = (from == AThread).then(|| Thread::new(sends, &raw const *round as u64));
-        let ends = (from == AChildsEnd).then(|| child(|| round.comes()));
+        let ends = (from == AChildsEnd).then(|| {
+            child(|| {
+                if IS_BROKEN.load(SeqCst) == 1 {
+                    must(call(KILL, [pid(), SIGKILL]));
+                }
+                round.comes()
+            })
+        });
         let waits_for = (wait == Child).then(|| match ends {
             Some(ends) if round.its_own => ends,
             _ => child(|| {
@@ -975,7 +1003,7 @@ mod s3 {
             }),
         });
         if round.when != Asleep {
-            table().line(0, 2);
+            meets_the_sender(0);
             round.begins.wait()
         }
         let (answer, left, took) = sleeps_in_it(round, gives, waits_for);
@@ -1136,7 +1164,7 @@ mod s3 {
             }
             must(call(KILL, [sleeper, SIGUSR1]));
         } else if round.when == Asleep {
-            table().line(1, 2)
+            meets_the_sender(1)
         }
         if round.when != AllAtOnce {
             // Nothing else ends the call now. If the signal is lost, everybody sleeps here, and whoever looks sees it.

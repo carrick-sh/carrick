@@ -82,6 +82,25 @@ fn a_child_that_nobody_waits_for_is_missed() {
         machine.ends()
     })
 }
+/// The child whose end is the signal goes before it has come to its line, as if there had been no memory for it. In round 0 its parent sleeps
+/// in a `read` that goes on behind the handler, in round 1 it's on its way there, and in round 11 it has blocked the signal. In all three
+/// everybody waited for ever, also on Linux (#5682).
+#[test]
+fn a_sender_that_never_came_is_missed() {
+    LazyLock::force(&KERNEL);
+    carrick_bare::alone(HANGS * 2, || {
+        let machine = Stressed::new(2);
+        for (round, line) in [(0, 1), (1, 0), (11, 0)] {
+            let args = ["1", "1", "1", &format!("S3/0/{round}"), "broken"].map(String::from);
+            let (end, said) = machine.runs(&args);
+            assert_eq!(end, RecordStatus::Exited(1), "{said}");
+            let says = format!("seed 1, S3/0/{round}: the sender never came to line {line}\n");
+            assert!(said.contains(&says), "{said}");
+            machine.has_all_back()
+        }
+        machine.ends()
+    })
+}
 /// The program may end with 0 only if nobody has said anything else.
 #[test]
 fn only_its_own_lines_are_fine() {
