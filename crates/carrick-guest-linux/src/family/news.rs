@@ -26,7 +26,9 @@ impl<S: Sys> Known<S> {
         at: &mut At<'hold, FamilyL>,
         who: Pid,
     ) -> Option<GoesOn<'hold>> {
-        let process = self.process(who)?;
+        let Some(process) = self.process(who) else {
+            return wrong!(WhoeverIsGoneGoesOn).then(GoesOn::by_mistake);
+        };
         (!process.is_ending(at)).then_some(GoesOn(PhantomData))
     }
 }

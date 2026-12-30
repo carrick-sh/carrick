@@ -4,7 +4,8 @@ use carrick_arch::Pages;
 use carrick_mem::{Ref, Space, Sys, TakeError, Tally};
 use carrick_sync::{At, Top};
 
-/// It has no thread and never gets one. Somebody can end it, and then it says so.
+/// It has no thread and never gets one. Somebody can end it, and then it says so. Its memory doesn't know it: a program has its memory only from its
+/// first thread on.
 ///
 /// # Errors
 /// If there is no memory.
@@ -19,5 +20,6 @@ pub fn a_process<S: Sys>(
     let space = Space::new_for(at, container.tally())?;
     let id = ProcessId::of(ThreadId::NONE.next());
     let process = Process::new(id, role, space, container, Some(Ok(())), Pages(0));
+    drop(process.members.with(at, |members, _| members.memory.take()));
     Ref::new(at, processes, process)
 }

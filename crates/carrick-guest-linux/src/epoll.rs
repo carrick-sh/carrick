@@ -15,7 +15,7 @@ use crate::{
     eventfd, files,
     linux::{Early, LinuxThread},
     pipe::Side,
-    polls::{HowLong, One, Rounds, Slept, in_rounds, rests},
+    polls::{HowLong, InAStop, One, Rounds, Slept, Waits, in_rounds, rests},
     signal,
 };
 use carrick_arch::{Arch, PAGE};
@@ -478,7 +478,7 @@ pub(crate) fn epoll_wait<S: Sys>(
 where
     <S::A as Arch>::Regs: LinuxRegs,
 {
-    let how_long = HowLong::from_now(cx, args.time.read());
+    let how_long = Waits::from_now(cx, args.time.read(), InAStop::GoesOn);
     hears(cx, me, args.events.read(), args.set.read(), how_long, None)
 }
 /// epoll_pwait(2). The set of signals comes first, as in `ppoll`: how long it is (EINVAL), and then where (EFAULT). Without one nobody looks at its
@@ -496,7 +496,7 @@ where
         args.mask_len.read()?;
         meanwhile = Some(mask.get(cx)?)
     }
-    let how_long = HowLong::from_now(cx, args.time.read());
+    let how_long = Waits::from_now(cx, args.time.read(), InAStop::GoesOn);
     let events = args.events.read();
     hears(cx, me, events, args.set.read(), how_long, meanwhile)
 }
@@ -507,21 +507,21 @@ fn hears<S: Sys>(
     me: &LinuxThread<S>,
     events: Result<RoomForEvents<CpuOf<S>>, Errno>,
     set: Result<Fd, Errno>,
-    how_long: HowLong,
+    mut how_long: Waits,
     meanwhile: Option<SignalSet>,
 ) -> Result<ReadyCount, Early>
 where
     <S::A as Arch>::Regs: LinuxRegs,
 {
     // With no time to wait it only looks. `ppoll` would hear a signal that only the set lets through, and this doesn't (record: `epoll-signals`).
-    let looks_only = how_long == HowLong::NotAtAll && !wrong!(ALookAtASetHearsASignal);
+    let looks_only = how_long.how_long == HowLong::NotAtAll && !wrong!(ALookAtASetHearsASignal);
     let meanwhile = meanwhile.filter(|_| !looks_only);
     let to = events?;
     let set = me.process.files.open.get(&mut cx.at, set?)?;
     let What::Set(Set(of)) = set.what() else {
         return Err(Errno::EINVAL.into());
     };
-    let found = in_rounds(cx, me, &mut OfASet { of, to }, how_long, meanwhile)?;
+    let found = in_rounds(cx, me, &mut OfASet { of, to }, &mut how_long, meanwhile)?;
     Ok(found.unwrap_or(ReadyCount(0)))
 }
 /// A call that waits for one set.
@@ -590,7 +590,7 @@ where
         &mut self,
         cx: &mut Cx<'_, S>,
         me: &LinuxThread<S>,
-        until: Until,
+        until: (Until, &mut Waits),
         meanwhile: &mut Option<SignalSet>,
     ) -> Result<Slept, Early> {
         let Some(watch) = self.of.watch(&mut cx.at, &cx.me) else {

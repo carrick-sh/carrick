@@ -26,6 +26,7 @@ pub mod model;
 extern crate self as carrick_kernel;
 pub mod lookout;
 mod panic;
+mod picker;
 pub mod pipe;
 mod process;
 mod random;

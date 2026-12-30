@@ -49,7 +49,7 @@ pub(crate) fn drain_quietly<S: Sys>(at: &mut At<'_, Drain>) {
 /// processes and in calls, and none in an errand or an interrupt.
 pub fn finishes<S: Sys>(at: &mut At<'_, ChangeL>) {
     if wrong!(AKilledThreadLeavesItsRest)
-        && S::with_me(|me, _| me.word().alive().is_err()) == Some(true)
+        && S::with_me(|me| me.word().alive().is_err()) == Some(true)
     {
         return;
     }

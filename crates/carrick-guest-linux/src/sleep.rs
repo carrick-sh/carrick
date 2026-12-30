@@ -5,14 +5,14 @@
 use crate::{
     Place, PlaceOrNull, arguments,
     linux::{Early, LinuxThread},
-    signal::{Cut, until_a_signal, waits},
+    signal::{BehindAStop, Cut, OrStood, until_a_signal, waits_unless_it_stands},
 };
 use carrick_kernel::{Cx, Moment};
 use carrick_linux_abi::{ClockId, Errno, SleepTime, TimeSpec};
 use carrick_mem::Sys;
 use carrick_sync::{Ended, Until, wait_any};
 use carrick_wire::{WallDeadline, WallTime, stop, wrong};
-use core::time::Duration;
+use core::{cell::Cell, time::Duration};
 
 arguments! {
     pub(crate) struct NanosleepArgs {
@@ -114,6 +114,10 @@ fn asked<S: Sys>(cx: &mut Cx<'_, S>, from: Place<TimeSpec>) -> Result<Duration, 
 }
 /// A sleep is a wait for nothing, with an end. A handler ends it before that, whatever its flags say: EINTR, and what is left goes there.
 /// A signal that does nothing doesn't end it, nor does it begin anew then.
+///
+/// If the process has to stand, the sleep ends when it would have ended without that. But what is left as the stop comes goes there each time, and if
+/// the program has no memory there, that ends the call: EFAULT *(record: `stopmatrix-edges`)*. A handler that comes during the stop doesn't hear how
+/// long that took.
 fn sleeps<S: Sys>(
     cx: &mut Cx<'_, S>,
     me: &LinuxThread<S>,
@@ -121,7 +125,14 @@ fn sleeps<S: Sys>(
     left: Option<Place<TimeSpec>>,
     asked: Duration,
 ) -> Result<(), Early> {
-    let slept = waits(cx, me, Cut::Interrupted, |cx| {
+    let behind = if left.is_some() && !wrong!(AStopSaysNothingIsLeft) {
+        BehindAStop::IsMadeAgain
+    } else {
+        BehindAStop::GoesOn
+    };
+    // As a signal cuts the sleep. The thread stands only after that.
+    let is_left = Cell::new(Duration::ZERO);
+    let mut once = |cx: &mut Cx<'_, S>| {
         loop {
             match target {
                 Target::Moment(until) => {
@@ -136,7 +147,12 @@ fn sleeps<S: Sys>(
                     match wait_any(&mut cx.at, &cx.me, &[], limit) {
                         Ok(_) => stop("it waits for nothing, and that has come"),
                         Err(Ended::TimedOut) => return Ok(()),
-                        Err(why) => return Err(why.into()),
+                        Err(why) => {
+                            if is_left.get() == Duration::ZERO || !wrong!(ASleepKeepsItsFirstRest) {
+                                is_left.set(cx.left_until(until).unwrap_or_default())
+                            }
+                            return Err(why.into());
+                        }
                     }
                 }
                 Target::Wall(wall) => {
@@ -172,18 +188,33 @@ fn sleeps<S: Sys>(
                 }
             }
         }
-    });
-    if let Err(Early::Refused(_)) = slept
-        && let Some(left) = left
-        && let Target::Moment(until) = target
-    {
-        let rest = cx.left_until(until).unwrap_or_default();
-        let rest = if wrong!(WhatIsLeftIsWhatWasAsked) {
-            asked
-        } else {
-            rest
+    };
+    loop {
+        let why = match waits_unless_it_stands(cx, me, (Cut::Interrupted, behind), &mut once) {
+            Ok(()) => return Ok(()),
+            Err(why) => why,
         };
-        left.put(cx, rest.into())?
+        let ends = match why {
+            OrStood::Early(why @ Early::Refused(_)) => Some(why),
+            OrStood::Early(why) => return Err(why),
+            OrStood::Stood => None,
+        };
+        #[cfg(carrick_planted)]
+        if wrong!(ASleepCountsItsStop)
+            && let Target::Moment(until) = target
+        {
+            is_left.set(cx.left_until(until).unwrap_or_default())
+        }
+        if let Some(left) = &left {
+            let rest = if wrong!(WhatIsLeftIsWhatWasAsked) {
+                asked
+            } else {
+                is_left.get()
+            };
+            left.put_each_time(cx, rest.into())?
+        }
+        if let Some(why) = ends {
+            return Err(why);
+        }
     }
-    slept
 }

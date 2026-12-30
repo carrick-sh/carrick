@@ -1,0 +1,26 @@
+{
+  "program": "too_much",
+  "arch": "aarch64",
+  "program_sha256": "233606ca77e32c12e515a32229c5ac52e775b2062c765dc3772ae30259c61e5b",
+  "kernel": "7.0.0-1020-azure",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 104,
+  "stdout_sha256": "22776e3e9d9d3a6705b19f9f1081033f42a42e6ebff00f9184a3a52af8456293",
+  "stdout": "a child writes to 18 MiB, and its parent waits\n  how the child has ended 0\n  new pages of its parent 32\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "c17c422abdb6eb593da9b12e7eb45a66b7538e59860f53496a444a1eff6bd644",
+    "noticed": [
+      64,
+      220,
+      222,
+      260
+    ],
+    "unnoticed": []
+  }
+}
