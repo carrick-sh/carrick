@@ -642,6 +642,9 @@ fn silences(call: Call, args: [u64; 3]) -> bool {
         // They write to memory. So there is never a pipe that it could wait for: nothing else of it can take the two numbers.
         // `prctl` writes a name, and `mincore` a byte for each page up to the first hole, which is fewer than `poll`'s.
         // A sleep writes nothing without a handler, but it could find a time there that is years away.
+        // `poll` with an empty list only sleeps, and nothing would wake it. The time is a count of milliseconds, and `ppoll` has none without an address.
+        Call::Poll if second == 0 && args[2] as u32 != 0 => true,
+        Call::Ppoll if second == 0 && args[2] == 0 => true,
         Call::Fstat
         | Call::Poll
         | Call::Ppoll
@@ -810,6 +813,13 @@ fn no_random_call_silences_its_program() {
     assert!(silences(Call::Mremap, [0x40_0000, 0x40_1d79, 0x2a41]));
     // The second argument is where the old stack is written to.
     assert!(silences(Call::Sigaltstack, [0, (1 << 47) - 0x100, 0]));
+    // The length of the list has 32 bits, so this one is empty, and the time never ends.
+    assert!(silences(Call::Poll, [1, 1 << 63, 0xffff_dd36]));
+    assert!(silences(Call::Ppoll, [1, 1 << 63, 0]));
+    assert!(
+        !silences(Call::Poll, [1, 1 << 63, 1 << 32]),
+        "it doesn't wait"
+    );
     for cpu in [OnX86, OnArm] {
         let (mut left_out, mut others) = (0, [0; 8]);
         for seed in (0..500).chain([MET]) {
