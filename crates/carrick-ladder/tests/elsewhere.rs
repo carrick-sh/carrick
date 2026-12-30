@@ -12,7 +12,7 @@ use carrick_ladder::mistakes;
 use carrick_ladder::{
     native::compare_run,
     programs::named,
-    run::{launch, on_carrick, on_linux, watched},
+    run::{ANSWERS, launch, on_carrick, on_linux, watched},
 };
 use carrick_linux::Features;
 use carrick_wire::wrong;
@@ -119,7 +119,9 @@ fn a_kernel_file_from_elsewhere() {
         let did = on_carrick(&machine, Features::default(), hello).expect("it runs");
         let record = on_linux(hello);
         compare_run(&record, &record.kernel, &did).expect("as on Linux");
-        machine.shutdown(Duration::ZERO).expect("every CPU halts")
+        machine
+            .shutdown(Duration::ZERO, ANSWERS.time())
+            .expect("every CPU halts")
     })
 }
 
@@ -163,7 +165,9 @@ fn a_kernel_file_without_linux() {
         let output = running.expect("a launch").wait_with_output();
         let output = output.expect("it ends");
         assert_eq!(output.stdout.bytes, b"hello from toy\n", "what it prints");
-        machine.shutdown(Duration::ZERO).expect("every CPU halts")
+        machine
+            .shutdown(Duration::ZERO, ANSWERS.time())
+            .expect("every CPU halts")
     })
 }
 

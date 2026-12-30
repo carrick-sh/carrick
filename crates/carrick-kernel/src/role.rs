@@ -4,8 +4,8 @@ use crate::{
     AllIdle, ClockFace, ClockPage, ClockPages, Cx, Exiting, Finding, LastOut, Secret, StallReport,
     Stream, random::Random,
 };
-use carrick_arch::{Access, Trap, UserFault, UserVa};
-use carrick_mem::{Bytes, ImageBytes, Ref, Sys, TakeError};
+use carrick_arch::{Access, Cause, Trap, UserFault, UserVa};
+use carrick_mem::{Bytes, ImageBytes, NoAccess, Ref, Sys, TakeError};
 use carrick_sync::{Alerts, At, Top};
 use carrick_wire::{
     Atomics, Cursor, End, MAX_PERSONALITIES, PersonalityName, StartError, must, wrong,
@@ -288,17 +288,19 @@ impl LeftAt {
 /// A fault that the core couldn't resolve.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Trouble {
-    /// Nothing is mapped there, or the mapping doesn't allow it.
     Memory {
         va: UserVa,
         access: Access,
+        why: NoAccess,
+        cause: Cause,
     },
     /// It may do that there, but what is mapped has no such page: [`TouchError::PastTheEnd`](carrick_mem::TouchError).
     PastTheEnd {
         va: UserVa,
         access: Access,
+        cause: Cause,
     },
-    Cpu(UserFault),
+    Cpu(UserFault, Cause),
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Ask {

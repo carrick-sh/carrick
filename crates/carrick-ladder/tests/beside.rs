@@ -24,7 +24,7 @@ use carrick_ladder::{
     packed::ForCarrick,
     part::Part,
     programs::{Case, TargetArch},
-    run::{launch_case, status},
+    run::{ANSWERS, launch_case, status},
 };
 use carrick_wire::{Count, How};
 use std::{
@@ -190,7 +190,10 @@ fn beside_one_that_ends(
             Ok(Heard::B(all)) => output = Some(all.expect("it runs")),
             Err(_) => {
                 let who = if end_of_a.is_none() { "A" } else { "B" };
-                return Err(format!("{who} {HANGS_ON}\n{}", machine.give_up()));
+                return Err(format!(
+                    "{who} {HANGS_ON}\n{}",
+                    machine.give_up(ANSWERS.time())
+                ));
             }
         }
     }
@@ -207,7 +210,7 @@ fn beside_one_that_ends(
         let [out, err] = [out, err].map(|said| String::from_utf8_lossy(said));
         format!("not as on Linux: {why:?}\n{out}{err}")
     })?;
-    let counts = machine.shutdown_counted(Duration::ZERO);
+    let counts = machine.shutdown_counted(Duration::ZERO, ANSWERS.time());
     nothing_is_left(&counts.map_err(|why| format!("the machine ends with {why:?}"))?)?;
     Ok(a_was_first)
 }

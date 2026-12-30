@@ -1,0 +1,3 @@
+dtrace: system integrity protection is on, some features will not be available
+dtrace: failed to compile script 40_not_a_string.d: line 1: operator ! requires an operand of scalar type
+exit 1

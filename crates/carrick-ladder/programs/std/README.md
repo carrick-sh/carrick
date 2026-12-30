@@ -63,6 +63,12 @@ Slice 5's fault programs (`faultaddr`, `mprotectexec`, `roprotect`, `mremapshrin
 - **`mprotectexec` executes the page once before `mprotect` drops `PROT_EXEC`**, synchronizes the arm64 instruction cache, and drops the unused `jit`/`jit-concurrent`/`status` subcommands.
 - **`mremapshrink` checks the first page past the new end**, and **`faultaddr` faults at `0x4008`** so page-rounding bugs are caught.
 
+Slice 5.9's descriptor programs (`clone3pidfdsig`, `clone3signalflight`, `eventfdsignalmatrix`, `signalfdread`) live in `../std-slice5-fds.x86_64.tar.xz` and `../std-slice5-fds.aarch64.tar.xz`. What we changed:
+
+- **`clone3pidfdsig` and `clone3signalflight` assert `sigsuspend` returns `-1` with `EINTR`**, so a refused `rt_sigsuspend` ends the program instead of spinning.
+- **`clone3signalflight` uses a minimal inline-asm `clone3` helper for its `CLONE_VM | CLONE_VFORK` setup** (so the child calls `_exit(0)` without touching the shared stack) and passes `__WALL` to `waitpid` for non-`SIGCHLD` exit signals.
+- **No sleeps:** all parent/child handshakes use pipes and `sigsuspend` with blocked signals.
+
 ## Three of our own
 
 `first_mutex`, `mutex_rounds` and `trees` aren't from the old carrick. They are here because they need a C library: the first two ask for musl's threads and its mutex, and the last one for its allocator, which has one lock for all threads. `mutex_rounds` is `first_mutex` with few steps, for whoever wants a million rounds of it. Their files are in slice 4's archives.

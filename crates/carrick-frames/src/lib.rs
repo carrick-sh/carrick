@@ -8,6 +8,8 @@
 //!
 //! What this doesn't see: how the calls add up, which the idle check measures. And the few functions that come with Rust ready
 //! made, such as those that write numbers, because nobody asked for their sizes when they were built.
+pub mod mistakes;
+
 use carrick_bare::target_dir;
 use carrick_elf::{Address, Elf, FileOffset, Machine};
 use carrick_wire::{Cursor, index, record, wrong};
