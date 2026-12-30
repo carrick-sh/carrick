@@ -577,7 +577,7 @@ mod tests {
             name: "a::Mistake",
             tests: TESTS,
             only_on: None,
-            only_waits: None,
+            beside: None,
             list: "",
         }];
         let open = unnamed(&since.new, &ALL);

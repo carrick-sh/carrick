@@ -359,6 +359,7 @@ pub const NO_MACHINE: &[TestFile] = &[
     ladder("limits"),
     ladder("long_calls"),
     ladder("native"),
+    ladder("only_builds"),
     ladder("plant"),
     ladder("soft_arm64"),
     ladder("soft_x86"),

@@ -71,7 +71,7 @@ fn main() -> ExitCode {
     let tests = tests_in(&root).expect("our own tests");
     wrong.append(&mut run_by_nobody(&tests, &all, &steps));
     wrong.append(&mut missing_somewhere(&tests, &all));
-    wrong.append(&mut carrick_ladder::sources::waits_without_a_machine(
+    wrong.append(&mut carrick_ladder::sources::in_the_wrong_company(
         &tests, &all,
     ));
 
@@ -556,7 +556,7 @@ fn main() -> ExitCode {
 
     for (name, took) in &report.slow_alone {
         println!(
-            "\nSLOW      {name} took {took:.1?} alone. If it only waits, its list should say `only_waits`."
+            "\nSLOW      {name} took {took:.1?} alone. If it only waits, its list should say `only_waits`. If it only builds, it belongs into `tests/only_builds.rs`."
         );
     }
     for (name, took) in &report.hardly_waited {

@@ -754,7 +754,7 @@ mod tests {
                 name: "a::Mistake",
                 tests,
                 only_on,
-                only_waits: None,
+                beside: None,
                 list: "",
             }
         }
@@ -803,7 +803,7 @@ mod tests {
                 name: "a::Mistake",
                 tests,
                 only_on,
-                only_waits: None,
+                beside: None,
                 list: "",
             }
         }

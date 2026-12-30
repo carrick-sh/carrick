@@ -1,5 +1,7 @@
 //! Every file of tests with a machine runs on arm64 Linux too, or a list says why not. Otherwise a new one would be
 //! missing there, and nobody would hear of it.
+#[cfg(carrick_planted)]
+use carrick_ladder::mistakes;
 use carrick_ladder::{
     folder::Folder,
     programs::{TargetArch, slice_2},
@@ -9,6 +11,7 @@ use carrick_ladder::{
     },
     sources::{Build, Program, Test, files_of_tests, holds, inside, parts, tests_in},
 };
+use carrick_wire::wrong;
 use std::{collections::BTreeSet, fs, path::Path};
 
 /// The packages that have such files, those of one CPU's own aside.
@@ -60,6 +63,10 @@ fn no_machine_means_none() {
     let ladder: Vec<_> = files()
         .into_iter()
         .filter(|(file, _)| file.package == "carrick-ladder")
+        .map(|(file, text)| {
+            let one_more = file.name == "only_builds" && wrong!(ABuildStartsAMachine);
+            (file, if one_more { text + ways[1] } else { text })
+        })
         .collect();
     let hidden: Vec<_> = (ladder.iter())
         .filter(|(file, text)| NO_MACHINE.contains(file) && starts(text))

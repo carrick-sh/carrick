@@ -9,7 +9,7 @@ use crate::{
     under_miri,
 };
 use carrick_bare::{CLOSE, close_to_its_limit};
-use carrick_wire::{Planted, Witness, wrong};
+use carrick_wire::{Beside, Planted, Witness, wrong};
 use serde_json::Value;
 use std::{
     cmp::Reverse,
@@ -218,6 +218,9 @@ pub fn symbol_links_vm(nm_output: &str) -> Option<bool> {
         .filter_map(|line| line.split_whitespace().next_back())
         .peekable();
     symbols.peek()?;
+    if wrong!(AMachineHasNoName) {
+        return Some(false);
+    }
     Some(symbols.any(|sym| {
         matches!(sym, "hv_vm_create" | "_hv_vm_create")
             || sym.contains("11carrick_kvm")
@@ -637,7 +640,7 @@ pub struct Report {
     /// Mistakes that kept everybody else waiting for longer than [`WAITS`], and how long. That's no error, but
     /// it mustn't go unnoticed.
     pub slow_alone: Vec<(&'static str, Duration)>,
-    /// Those with [`Planted::only_waits`] that ended sooner than that.
+    /// Those with [`Beside::Waits`] that ended sooner than that.
     pub hardly_waited: Vec<(&'static str, Duration)>,
     /// Per-mistake timing for every mistake that ran on this CPU.
     pub took: Vec<Took>,
@@ -1000,8 +1003,9 @@ fn side_by_side<J: Send, R: Send>(
 /// mistakes are planted, each in the company in which its test has passed:
 /// 1. Tests without a machine run side by side, on `schedule.workers` cores.
 /// 2. Tests with a machine run strictly one at a time.
-/// 3. Mistakes with [`Planted::only_waits`] only wait for a limit. They do so beside each other, on all cores
-///    but one.
+/// 3. Mistakes with [`Beside::Waits`] only wait for a limit. They do so beside each other, on all cores
+///    but one. Those with [`Beside::Builds`] only build, and do it there too. If the program of such a test could start a
+///    machine, that is an error.
 ///
 /// # Panics
 /// If `run` does.
@@ -1023,6 +1027,7 @@ pub fn check_scheduled(
     }
 
     let mut states: Vec<MistakeState> = Vec::new();
+    let mut builds = BTreeSet::new();
     let (mut without, mut alone, mut waiting) = (Lane::new(), Lane::new(), Lane::new());
     for mistake in all {
         let name = mistake.name;
@@ -1045,11 +1050,23 @@ pub fn check_scheduled(
                 continue;
             }
             ran_any = true;
-            let (lane, cores) = match ((schedule.is_vm)(test), mistake.only_waits) {
+            let (lane, cores) = match ((schedule.is_vm)(test), mistake.beside) {
                 (false, None) => (&mut without, 1),
                 (true, None) => (&mut alone, 1),
-                (true, Some(cores)) => (&mut waiting, cores),
-                (false, Some(_)) => {
+                (true, Some(Beside::Waits { cores })) => (&mut waiting, cores),
+                (false, Some(Beside::Builds { cores })) => {
+                    builds.insert(name);
+                    (&mut waiting, cores)
+                }
+                (true, Some(Beside::Builds { cores })) if wrong!(ABuildMayHaveAMachine) => {
+                    (&mut waiting, cores)
+                }
+                (true, Some(Beside::Builds { .. })) => {
+                    let what = "should only build, and its program can start a machine";
+                    report.errors.push(format!("{name}: `{test}` {what}"));
+                    (&mut alone, 1)
+                }
+                (false, Some(Beside::Waits { .. })) => {
                     let what = "should wait beside other machines, and has none";
                     report.errors.push(format!("{name}: `{test}` {what}"));
                     (&mut without, 1)
@@ -1130,7 +1147,7 @@ pub fn check_scheduled(
     }
     report.hardly_waited = longest
         .into_iter()
-        .filter(|(_, took)| *took < WAITS)
+        .filter(|(name, took)| *took < WAITS && !builds.contains(name))
         .collect();
 
     let states = board.states.into_inner();
@@ -1472,12 +1489,13 @@ pub fn listed(all: &[Planted]) -> String {
         list: _,
         tests,
         only_on,
-        only_waits,
+        beside,
     } in all
     {
         let only = only_on.map_or(String::new(), |only| format!(" (only on {only})"));
-        let waits = only_waits.map_or(String::new(), |cores| {
-            format!(" (only waits, {cores} busy)")
+        let waits = beside.map_or(String::new(), |why| match why {
+            Beside::Waits { cores } => format!(" (only waits, {cores} busy)"),
+            Beside::Builds { cores } => format!(" (only builds, {cores} busy)"),
         });
         lines.extend(tests.iter().map(
             |Witness {
