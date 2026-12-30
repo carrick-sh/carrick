@@ -3482,6 +3482,122 @@ fn all_who_sleep_look_as_a_child_stops() {
         })
     })
 }
+/// Somebody looks for a sleeper and finds that a child has stopped. The sleeper's wait has just ended otherwise, so nobody takes that. The next wait
+/// means another child, which has ended, and gets that one. `stops::a_wait_beside_one_that_lost_its_sleep` in the models has the whole way there.
+#[test]
+fn a_wait_gets_only_what_it_has_found() {
+    alone("family::tests::a_wait_gets_only_what_it_has_found", || {
+        first_process(|at, first| {
+            let [ends, stops] = [(); 2].map(|()| has_a_child(at, first));
+            goes(&ends, &mut at.lend(), end_of(ends.pid));
+            let got = first.children.with(at, |all, _| {
+                all.puts_life(stops.pid, Life::Stands(Signal::SIGSTOP));
+                let sleeper = wants(Whom::One(stops.pid), 2);
+                assert!(all.ready(&AlsoInRounds::default(), &sleeper), "the stop is there");
+                let got = if let super::Answer::Says(Got::Child(who, did, _)) = all.answers(&just(ends.pid)) {
+                    Some((who, did))
+                } else {
+                    None
+                };
+                all.puts_life(stops.pid, Life::Lives);
+                got
+            });
+            assert_eq!(got, Some((ends.pid, end_of(ends.pid).into())), "whom a wait gets");
+            first.forgets(at, ends.pid);
+            goes(&stops, &mut at.lend(), end_of(stops.pid));
+            gets_all(at, first, &[stops.pid])
+        })
+    })
+}
+/// The most that a sleeper can cost as a child stops, with all that a hold does for it: the look, and what it's told if that finds something. One
+/// hold does this for [`A_PORTION`](InRounds::A_PORTION) of them. The test goes
+/// through every place where a thread and the one child that it means can stand to each other, and every sort of wait. The other children have ended,
+/// stand or have gone on, and are in a group that nobody waits for.
+///
+/// The dearest is a wait for another group, with every flag, by a young thread. An older one has left, and its children aren't sorted yet.
+#[test]
+fn a_portion_of_sleepers_is_asked_in_a_short_hold() {
+    const CHILDREN: usize = if cfg!(miri) { 40 } else { 1_000 };
+    /// So many steps a hold may take, and so many the gate itself needs for a place.
+    const A_HOLD: u64 = 6_000;
+    const ITS_PLACE: u64 = 6;
+    alone("family::tests::a_portion_of_sleepers_is_asked_in_a_short_hold", || {
+        first_process(|at, first| {
+            let next = |nth: Nth| nth.after().expect("one more");
+            let one = Nth::FIRST;
+            let [two, three, four] = [next(one), next(next(one)), next(next(next(one)))];
+            let strange = Group::made_by(Pid::FIRST.after().expect("a second"));
+            let children: Vec<_> = (0..CHILDREN).map(|_| has_a_child(at, first)).collect();
+            let meant = children[0].pid;
+            let did = [Life::Stands(Signal::SIGSTOP), Life::WentOn];
+            let mut most = (0, None);
+            first.children.with(at, |all, _| {
+                for (n, child) in children.iter().enumerate().skip(1) {
+                    assert!(all.puts_life(child.pid, did[n % 2]).is_some())
+                }
+                let moves = |all: &mut Children<Fake>, group, of| {
+                    let (place, child) = all.loses(meant).expect("it's here");
+                    let (before, life) = ((child.group, child.of), did[0]);
+                    all.puts(place, meant, Child { group, of, life, ..child });
+                    before
+                };
+                // Something that has ended is what a wait looks for first.
+                let over = Life::Over(over(children[1].pid));
+                assert!(all.puts_life(children[1].pid, over).is_some());
+                let rows = [one, two, three, four].map(Of::Thread);
+                let left = [None, Some(one), Some(three), Some(four)];
+                let flags = [0, 1 << 30, 1 << 31].into_iter();
+                let flags = flags.flat_map(|sees| [sees, sees | 1 << 29]);
+                let flags: Vec<_> = flags.flat_map(|how| [how, how | 2 | 8]).collect();
+                for (row, left, by) in rows.into_iter().chain([Of::Oldest]).flat_map(|row| {
+                    let both = left.into_iter().flat_map(|left| [two, three, four].map(|by| (left, by)));
+                    both.map(move |(left, by)| (row, left, by))
+                }) {
+                    let (group, of) = moves(all, strange, row);
+                    all.oldest = two;
+                    let comes_to = all.next_turn();
+                    all.left = left.map(|row| Left {
+                        row: RowOf(row),
+                        comes_to,
+                        who: Goes::ItAlone,
+                        had: None,
+                        still_there: None,
+                    });
+                    let nobodys = Group::made_by(meant);
+                    for whom in [Whom::Everybody, Whom::Group(strange), Whom::Group(nobodys), Whom::One(meant)] {
+                        for &flags in &flags {
+                            let wants = Wants { by, ..wants(whom, flags) };
+                            let shared = AlsoInRounds::default();
+                            let (_, steps) = Fake::steps_of(|| {
+                                let is_ready = all.ready(&shared, &wants);
+                                // It would have an end already, and not sleep.
+                                let is_an_end = matches!(all.news.has_said.get(), Some(super::Hears::This(_)));
+                                if is_ready && !is_an_end {
+                                    _ = all.take(&shared, &wants)
+                                }
+                            });
+                            if steps > most.0 {
+                                most = (steps, Some(std::format!("{wants:?}, {row:?}, {:?} has left", left.map(|_| ()))))
+                            }
+                        }
+                    }
+                    (all.oldest, all.left) = (one, None);
+                    _ = moves(all, group, of);
+                }
+                for child in &children {
+                    all.puts_life(child.pid, Life::Lives);
+                }
+            });
+            for child in &children {
+                goes(child, &mut at.lend(), end_of(child.pid));
+                drop(first.children.with(at, |all, _| all.loses(child.pid)));
+                first.forgets(at, child.pid)
+            }
+            let hold = (most.0 + ITS_PLACE) * <Children<Fake> as InRounds>::A_PORTION as u64;
+            assert!(hold <= A_HOLD, "steps in one hold: {hold}, and one look: {most:?}")
+        })
+    })
+}
 /// A child goes on, and nobody has asked for that. Then it runs another program, or its parent does. That is no end, so the parent still hears of it.
 #[test]
 fn another_program_keeps_the_news() {

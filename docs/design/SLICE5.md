@@ -188,7 +188,7 @@ The other programs of the list were left out on purpose, and #4692 says why. The
 | `whose`, `stops`, `ticks`, `polls`, `epolls` | 5.3, 5.5 to 5.8 | Mostly in the ladder as records without a slice that needs them yet: `several_signals threads`, `stop_threads`, `stops_and_conts`, `orphaned_group`, `epoll_numbers`, the timers. **Whoever builds a piece looks there first,** and adds only what is missing |
 | `faults` | 5.2 | In the ladder: `faults`, `faults-instructions`, `faults-order`, `faults-at-once` |
 | `queues` | 5.4 | In the ladder, with `RLIMIT_SIGPENDING` 0 |
-| `stress` | 5.12 | Not there |
+| `stress` | 5.12 | There, with S1, S2, S5, S6 and S9. The others wait for their pieces |
 | `to_and_fro` | 5.12 | Not there: two processes send each other a signal, each with a handler. The timed row |
 
 - **`queues` sets the limit inside a user namespace of its own.** Without one, the limit counts what the same user has waiting elsewhere.
@@ -688,7 +688,7 @@ impl<S: Sys> Cx<'_, S> {
 
 **Two rests, not one.** With more than 64 threads in the parent, one hold may not find the thread that takes SIGCHLD. So the last thread that stands has two walks to finish before it sleeps: its own process's, if it began the halt, and its parent's. Otherwise the parent's 65th thread would hear of the stop only when the process goes on. SIGCONT to a group has two rests for each member. `Unfinished` has places for them, and `send_to` gets a second one.
 
-**Whoever sleeps in a wait is woken after that hold,** 64 in each of the next ones *(changed on 2026-12-30, with 5.7's portions)*. It looks for itself then, as a new wait does, so it's right however late it comes. The news stands in the child's entry by then, and whoever sent it goes on with the rest, as with SIGCHLD (`TheOtherSleepersArentWoken`). Each portion looks at everything that is there, and not only at this child. So if another child stops meanwhile, the newer round has the older one's news too. An end in between asks everybody about itself, and that doesn't count as the round's look (`AnyLookIsTheRounds`). *Models:* `carrick-sync`'s `rounds.rs`, with something to take between two portions, and with two rounds at once.
+**Whoever sleeps in a wait is woken after that hold,** 8 in each of the next ones, because each look is a whole wait (`a_portion_of_sleepers_is_asked_in_a_short_hold`) *(changed on 2026-12-30, with 5.7's portions)*. It looks for itself then, as a new wait does, so it's right however late it comes. The news stands in the child's entry by then, and whoever sent it goes on with the rest, as with SIGCHLD (`TheOtherSleepersArentWoken`). Each portion looks at everything that is there, and not only at this child. So if another child stops meanwhile, the newer round has the older one's news too. An end in between asks everybody about itself, and that doesn't count as the round's look (`AnyLookIsTheRounds`). *Models:* `carrick-sync`'s `rounds.rs`, with something to take between two portions, and with two rounds at once.
 
 **If the parent is just leaving,** its children go to their heir in several holds, and the heir sees them only after the last. Whoever has news doesn't help first. It does what an end does: the news stays with the child, wherever that stands by then, and goes along with it. *(Changed on 2026-12-29. The first plan let whoever has news help the parent to leave. The model holds without that, and so there is one path less, also for the last thread that leaves.)* Two things follow:
 

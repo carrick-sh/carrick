@@ -1,0 +1,46 @@
+{
+  "program": "epollforkeventfd",
+  "arch": "aarch64",
+  "program_sha256": "49f8fff78b794523b287ea787df2aea1b281a9d83d97184b36dcf66437043f24",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 110,
+  "stdout_sha256": "d3b6d39adce7b1516ca44a67f1ee1493abb02308d1a8a26002fb0bd614945c0c",
+  "stdout": "setup_ok=true\nepoll_add_ok=true\nchild_write_ok=10\nparent_epoll_woke=10\nparent_epollin=10\neventfd_value_one=10\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "a28449e1a46c7b7493e381c92a1574123c243b5cc5a0f0d2252a9c2a77189344",
+    "noticed": [
+      19,
+      20,
+      21,
+      22,
+      57,
+      63,
+      64,
+      73,
+      134,
+      220,
+      222,
+      226,
+      260
+    ],
+    "unnoticed": [
+      96,
+      101,
+      132,
+      135,
+      214,
+      215
+    ]
+  }
+}

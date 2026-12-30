@@ -964,6 +964,39 @@ pub fn entries(all: &[Planted], file: &str, list: &str, diff: &str) -> BTreeSet<
     changed
 }
 
+/// The mistakes that name a test which isn't in the package that they say, because it has moved or has another name now. The runner
+/// calls that an error too, but only a run that tries this very mistake.
+///
+/// Of a test that a macro makes, the sources have only its last name. So such a one counts as there if any code of its package has that word.
+/// That misses a test which has moved within its package.
+pub fn named_in_vain(all: &[Planted], tests: &[Test], tree: &Tree) -> Vec<String> {
+    let names: BTreeSet<_> = tests.iter().map(|test| &test.name[..]).collect();
+    let is_there = |test: &str| {
+        names.contains(test) || !tree.made_by_a_macro(test).is_empty() || wrong!(AnyNameIsATest)
+    };
+    let mut vain = Vec::new();
+    for mistake in all {
+        let its = mistake.tests.iter().map(|witness| witness.test);
+        for test in its.filter(|test| !is_there(test)) {
+            let is_called_that = |one: &&&str| last_name(one) == last_name(test);
+            let others: Vec<_> = names.iter().filter(is_called_that).copied().collect();
+            let instead = match &others[..] {
+                [] => String::new(),
+                others => format!(". Is it `{}`?", others.join("` or `")),
+            };
+            let name = mistake.name;
+            vain.push(format!(
+                "{name} names `{test}`, and there is no such test{instead}"
+            ))
+        }
+    }
+    vain
+}
+/// Of `package test::path`.
+fn last_name(test: &str) -> &str {
+    test.rsplit([' ', ':']).next().unwrap_or(test)
+}
+
 /// The tests that only a build with planted mistakes runs, and that nobody would run now, because all of their mistakes are left
 /// out. Nothing else runs them either, so they have to pass at least with nothing planted.
 pub fn left_alone(all: &[Planted], reached: &[Option<Why>], tests: &[Test]) -> Vec<&'static str> {
@@ -1387,6 +1420,27 @@ mod tests {
             assert_eq!(near(&[&used]), [""; 0], "a test only uses {used}");
         }
         assert_eq!(near(&["scripts/mistakes.sh"]), [""; 0]);
+    }
+
+    #[test]
+    fn a_mistake_names_a_test_that_is_there() {
+        let (_folder, tests, tree) = small();
+        assert_eq!(
+            named_in_vain(&ALL, &tests, &tree),
+            ["carrick_mem::Nobodys names `carrick-mem nobody_has_it`, and there is no such test"],
+            "one that a macro makes is there"
+        );
+        const MOVED: [Planted; 1] = [planted(
+            "carrick_mem::Moved",
+            &[by("carrick-mem tests::helped")],
+        )];
+        assert_eq!(
+            named_in_vain(&MOVED, &tests, &tree),
+            [
+                "carrick_mem::Moved names `carrick-mem tests::helped`, and there is no such test. Is it `carrick-ladder helped`?"
+            ],
+            "where it is now"
+        )
     }
 
     /// Our own files and tests.

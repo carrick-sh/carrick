@@ -1,0 +1,43 @@
+{
+  "program": "sigwaitalarm",
+  "arch": "x86_64",
+  "program_sha256": "d363e41cdb444bf2d16070cca93dba74126cc0775162bcadd59b135db4feda54",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 69,
+  "stdout_sha256": "20830c5f4c5d146a57ef20050ab30045361056a89e6e3518254c5b00c8664d3e",
+  "stdout": "sigwait_alarm_child_exited=true\nsigwait_alarm_child_status_zero=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "8b44a32a6d19da2982e0f85c639ab7b38dff3624fd7e3596ada1c7d3be3837a2",
+    "noticed": [
+      1,
+      7,
+      9,
+      10,
+      13,
+      14,
+      38,
+      57,
+      59,
+      61,
+      128,
+      158
+    ],
+    "unnoticed": [
+      11,
+      12,
+      131,
+      218
+    ]
+  }
+}

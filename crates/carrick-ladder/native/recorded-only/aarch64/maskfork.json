@@ -1,0 +1,44 @@
+{
+  "program": "maskfork",
+  "arch": "aarch64",
+  "program_sha256": "9670642609aff10f1fda942c64428cc2d560dc1b52d36e12ec9175ea21904778",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 124,
+  "stdout_sha256": "964ae2197cd47248bb0da17d59aa1716725a456bd932e75621ee95c8435c0ebe",
+  "stdout": "child_ended_well=true\nchild_inherits_blocked_mask=true\nchild_pending_cleared_on_fork=true\nparent_pending_survives_fork=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "6b4768745516964dde408c48b61227cb5dc9f3890b051b38836b4acf6a569d79",
+    "noticed": [
+      57,
+      59,
+      63,
+      64,
+      73,
+      96,
+      130,
+      134,
+      135,
+      136,
+      220,
+      222,
+      226,
+      260
+    ],
+    "unnoticed": [
+      132,
+      214,
+      215
+    ]
+  }
+}

@@ -301,7 +301,7 @@ impl<T: State, L: Spin, P: Platform> Waiting<T, L, P> {
     unsafe fn gives_up(&mut self, shared: &T::Shared, place: &Place<T, L, P>) -> bool {
         let was_first = self.is_fifo_head(place);
         // SAFETY: the caller's.
-        let (is_there, waiter) = unsafe { place.inner(|i| (i.linked, i.waiter)) };
+        let (is_there, waiter) = (place.is_linked(), unsafe { place.inner(|i| i.waiter) });
         // SAFETY: the caller's.
         unsafe { self.queue.unlink(place, self.state.crowd()) };
         if !T::KNOWS_ITS_LINE || !is_there {
@@ -567,7 +567,7 @@ impl<T: State, L: Spin, P: Platform> Waiting<T, L, P> {
                 // — woken first, then killed — are valid).
                 false => {
                     // SAFETY: we hold the lock, and `place` stays valid until the thread leaves.
-                    if unsafe { place.is_rearmable() } && !wrong!(WakeSkipsRearmable) {
+                    if place.is_rearmable() && !wrong!(WakeSkipsRearmable) {
                         let got = self.state.take(shared, &want);
                         // SAFETY: as above.
                         unsafe { place.inner(|i| i.got = Some(got)) };
@@ -750,6 +750,7 @@ impl<T: State, L: Spin, P: Platform> Waiting<T, L, P> {
         const NO_CROWD: &str = "a walk of several holds needs a state with a crowd";
         let is_new = from == Begins::AtTheFront || wrong!(EachHoldBeginsAtTheFront);
         let mut next = match self.state.crowd() {
+            Some(_) if is_new && wrong!(AWalkBeginsAtTheLine) => self.queue.first(),
             Some(crowd) if is_new => self.queue.crowds_first(crowd),
             Some(crowd) => self.queue.goes_on(crowd),
             None => {
@@ -845,6 +846,8 @@ pub struct Both<'a, 'h, T: State, L: Spin, P: Platform> {
     at: &'a mut At<'h, L>,
     /// So many places this hold may still look at.
     looks: u32,
+    #[cfg(carrick_planted)]
+    most: u32,
 }
 impl<T: State, L: Spin, P: Platform> Both<'_, '_, T, L, P> {
     /// The second one is there only if it's another gate.
@@ -872,6 +875,10 @@ impl<T: State, L: Spin, P: Platform> Both<'_, '_, T, L, P> {
             (Side::Other, Some(it)) => (it, Some(&mut *self.one), [other, one]),
         };
         let [from_gate, to_gate] = gates;
+        #[cfg(carrick_planted)]
+        if wrong!(EachWalkHasItsOwnLooks) {
+            self.looks = self.most
+        }
         here.walk(
             to,
             &from_gate.shared,
@@ -1589,6 +1596,8 @@ impl<T: State, L: Spin, P: Platform> Gate<T, L, P> {
                 other: b.as_deref_mut(),
                 at: &mut *at,
                 looks,
+                #[cfg(carrick_planted)]
+                most: looks,
             });
             if !wrong!(TwoAreHeldWithoutLaw) {
                 a.settle(&self.shared, at);
@@ -1943,7 +1952,7 @@ fn rearm_in_place<T: State, L: Spin, P: Platform, H: Level>(
                 return None;
             }
             // SAFETY: we hold the lock of its home.
-            let (linked, got) = unsafe { place.inner(|i| (i.linked, i.got.take())) };
+            let (linked, got) = (place.is_linked(), unsafe { place.inner(|i| i.got.take()) });
             if let Some(got) = got {
                 return Some(Rearm::Granted(got));
             }
