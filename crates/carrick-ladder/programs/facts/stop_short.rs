@@ -21,6 +21,10 @@ pub const PROGRAM: Program = Program::ours(
         },
         Facts {
             due: Due::AlreadyIn(Slice(5)),
+            after: After::ends(
+                &[exits(0), exits(1)],
+                "it says what each call has answered, and ends",
+            ),
             may_miss: &[CLOSE],
             ..Facts::of(Case {
                 name: "stop_short-ppoll",
