@@ -4,7 +4,7 @@ pub const PROGRAM: Program = Program::old(
     "std-slice5-procs",
     "brkbeyondbreak",
     &[Facts {
-        // missing SIGSEGV handler on memory fault (5.2)
+        // missing /proc/self/exe (5.10, #5570)
         due: Due::With(Slice(5)),
         after: After::ends(
             &[exits(0), exits(101), ABORTS],
