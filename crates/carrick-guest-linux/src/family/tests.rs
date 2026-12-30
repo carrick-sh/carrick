@@ -645,12 +645,12 @@ fn whom_a_call_means() {
             }
             first.never_comes(at, comes);
             first.forgets(at, over.pid);
-            let _ = first.children.with(at, |all, _| all.take(&(), &just(over.pid)));
+            let _ = first.children.with(at, |all, _| all.take(&AlsoInRounds::default(), &just(over.pid)));
             for one in [child, parent] {
                 goes(&one, &mut at.lend(), end_of(one.pid));
             }
             for one in [4, 2] {
-                let _ = first.children.with(at, |all, _| all.take(&(), &just(pid(one))));
+                let _ = first.children.with(at, |all, _| all.take(&AlsoInRounds::default(), &just(pid(one))));
                 first.forgets(at, pid(one))
             }
             assert_eq!(taken(at, first), []);
@@ -894,7 +894,7 @@ fn an_orphan_is_an_ordinary_child() {
             let row = [(); 2].map(|_| has_a_child_that_sends(at, &parent, None));
             let [before, after] = &row;
             goes(before, &mut at.lend(), end_of(before.pid));
-            let own = parent.children.with(at, |all, _| all.take(&(), &anybody()));
+            let own = parent.children.with(at, |all, _| all.take(&AlsoInRounds::default(), &anybody()));
             assert!(matches!(own, Handed::Its(Got::Nobody)), "its first parent's plain wait");
             goes(&parent, &mut at.lend(), end_of(parent.pid));
             goes(after, &mut at.lend(), end_of(after.pid));
@@ -2604,7 +2604,7 @@ fn a_threads_about_is_found_in_one_hold() {
                 });
                 a_thread_goes(at, &first, other_tid);
                 goes(&other, &mut at.lend(), end_of(other.pid));
-                let _ = first.children.with(at, |all, _| all.take(&(), &just(other.pid)));
+                let _ = first.children.with(at, |all, _| all.take(&AlsoInRounds::default(), &just(other.pid)));
                 first.forgets(at, other.pid);
                 Member::never_ran(&first, &mut at.lend());
                 *first_slot.lock().unwrap() = None;
@@ -2772,7 +2772,7 @@ fn known_find_and_setpgid_for_a_thread() {
             );
             goes(&dead, &mut at.lend(), end_of(dead.pid));
             goes(&leader, &mut at.lend(), end_of(leader.pid));
-            let _ = first.children.with(at, |all, _| all.take(&(), &just(leader.pid)));
+            let _ = first.children.with(at, |all, _| all.take(&AlsoInRounds::default(), &just(leader.pid)));
             first.forgets(at, leader.pid);
 
             assert_eq!(
@@ -2874,7 +2874,7 @@ fn known_find_and_setpgid_for_a_thread() {
             goes(&group_member, &mut at.lend(), end_of(group_member.pid));
             goes(&child, &mut at.lend(), end_of(child.pid));
             for one in [dead.pid, group_member.pid, child.pid] {
-                let _ = first.children.with(at, |all, _| all.take(&(), &just(one)));
+                let _ = first.children.with(at, |all, _| all.take(&AlsoInRounds::default(), &just(one)));
                 first.forgets(at, one);
             }
             assert_eq!(taken(at, first), []);
@@ -3453,6 +3453,148 @@ fn everybody_looks_who_waits_for_a_stop() {
             assert_eq!(got, Some(gets(ends.pid)), "the first child in the row");
             let stopped = Got::Child(stops.pid, ChildDid::Stopped(Signal::SIGSTOP), Spent::NOTHING);
             assert_eq!(left, Some(stopped), "what is left for the other one")
+        })
+    })
+}
+/// Many threads sleep in waits for a stop, far more than one hold looks at. All of them are woken, and look for themselves.
+#[test]
+fn all_who_sleep_look_as_a_child_stops() {
+    const MANY: usize = 200;
+    alone("family::tests::all_who_sleep_look_as_a_child_stops", || {
+        first_process(|at, first| {
+            const STOPS: u64 = 2;
+            first.signals.holds_back(at, Signal::SIGCHLD);
+            let child = has_a_child(at, first);
+            has_a_process(at, &child);
+            let wants = wants(Whom::Everybody, STOPS);
+            let sleepers: Vec<_> = (0..MANY).map(|_| falls_asleep(at, first, wants)).collect();
+            stands_by(at, first, &child, Signal::SIGSTOP);
+            own_errands(&mut at.lend());
+            let woken = sleepers.iter().map(|one| {
+                first.children.withdraw(at, &one.node);
+                one.was_woken()
+            });
+            let woken = woken.filter(|got| matches!(got, Some(Handed::LooksItself)));
+            let woken = woken.count();
+            goes(&child, &mut at.lend(), end_of(child.pid));
+            gets_all(at, first, &[child.pid]);
+            assert_eq!(woken, MANY, "who looks as a child stops")
+        })
+    })
+}
+/// Somebody looks for a sleeper and finds that a child has stopped. The sleeper's wait has just ended otherwise, so nobody takes that. The next wait
+/// means another child, which has ended, and gets that one. `stops::a_wait_beside_one_that_lost_its_sleep` in the models has the whole way there.
+#[test]
+fn a_wait_gets_only_what_it_has_found() {
+    alone("family::tests::a_wait_gets_only_what_it_has_found", || {
+        first_process(|at, first| {
+            let [ends, stops] = [(); 2].map(|()| has_a_child(at, first));
+            goes(&ends, &mut at.lend(), end_of(ends.pid));
+            let got = first.children.with(at, |all, _| {
+                all.puts_life(stops.pid, Life::Stands(Signal::SIGSTOP));
+                let sleeper = wants(Whom::One(stops.pid), 2);
+                assert!(all.ready(&AlsoInRounds::default(), &sleeper), "the stop is there");
+                let got = if let super::Answer::Says(Got::Child(who, did, _)) = all.answers(&just(ends.pid)) {
+                    Some((who, did))
+                } else {
+                    None
+                };
+                all.puts_life(stops.pid, Life::Lives);
+                got
+            });
+            assert_eq!(got, Some((ends.pid, end_of(ends.pid).into())), "whom a wait gets");
+            first.forgets(at, ends.pid);
+            goes(&stops, &mut at.lend(), end_of(stops.pid));
+            gets_all(at, first, &[stops.pid])
+        })
+    })
+}
+/// The most that a sleeper can cost as a child stops, with all that a hold does for it: the look, and what it's told if that finds something. One
+/// hold does this for [`A_PORTION`](InRounds::A_PORTION) of them. The test goes
+/// through every place where a thread and the one child that it means can stand to each other, and every sort of wait. The other children have ended,
+/// stand or have gone on, and are in a group that nobody waits for.
+///
+/// The dearest is a wait for another group, with every flag, by a young thread. An older one has left, and its children aren't sorted yet.
+#[test]
+fn a_portion_of_sleepers_is_asked_in_a_short_hold() {
+    const CHILDREN: usize = if cfg!(miri) { 40 } else { 1_000 };
+    /// So many steps a hold may take, and so many the gate itself needs for a place.
+    const A_HOLD: u64 = 6_000;
+    const ITS_PLACE: u64 = 6;
+    alone("family::tests::a_portion_of_sleepers_is_asked_in_a_short_hold", || {
+        first_process(|at, first| {
+            let next = |nth: Nth| nth.after().expect("one more");
+            let one = Nth::FIRST;
+            let [two, three, four] = [next(one), next(next(one)), next(next(next(one)))];
+            let strange = Group::made_by(Pid::FIRST.after().expect("a second"));
+            let children: Vec<_> = (0..CHILDREN).map(|_| has_a_child(at, first)).collect();
+            let meant = children[0].pid;
+            let did = [Life::Stands(Signal::SIGSTOP), Life::WentOn];
+            let mut most = (0, None);
+            first.children.with(at, |all, _| {
+                for (n, child) in children.iter().enumerate().skip(1) {
+                    assert!(all.puts_life(child.pid, did[n % 2]).is_some())
+                }
+                let moves = |all: &mut Children<Fake>, group, of| {
+                    let (place, child) = all.loses(meant).expect("it's here");
+                    let (before, life) = ((child.group, child.of), did[0]);
+                    all.puts(place, meant, Child { group, of, life, ..child });
+                    before
+                };
+                // Something that has ended is what a wait looks for first.
+                let over = Life::Over(over(children[1].pid));
+                assert!(all.puts_life(children[1].pid, over).is_some());
+                let rows = [one, two, three, four].map(Of::Thread);
+                let left = [None, Some(one), Some(three), Some(four)];
+                let flags = [0, 1 << 30, 1 << 31].into_iter();
+                let flags = flags.flat_map(|sees| [sees, sees | 1 << 29]);
+                let flags: Vec<_> = flags.flat_map(|how| [how, how | 2 | 8]).collect();
+                for (row, left, by) in rows.into_iter().chain([Of::Oldest]).flat_map(|row| {
+                    let both = left.into_iter().flat_map(|left| [two, three, four].map(|by| (left, by)));
+                    both.map(move |(left, by)| (row, left, by))
+                }) {
+                    let (group, of) = moves(all, strange, row);
+                    all.oldest = two;
+                    let comes_to = all.next_turn();
+                    all.left = left.map(|row| Left {
+                        row: RowOf(row),
+                        comes_to,
+                        who: Goes::ItAlone,
+                        had: None,
+                        still_there: None,
+                    });
+                    let nobodys = Group::made_by(meant);
+                    for whom in [Whom::Everybody, Whom::Group(strange), Whom::Group(nobodys), Whom::One(meant)] {
+                        for &flags in &flags {
+                            let wants = Wants { by, ..wants(whom, flags) };
+                            let shared = AlsoInRounds::default();
+                            let (_, steps) = Fake::steps_of(|| {
+                                let is_ready = all.ready(&shared, &wants);
+                                // It would have an end already, and not sleep.
+                                let is_an_end = matches!(all.news.has_said.get(), Some(super::Hears::This(_)));
+                                if is_ready && !is_an_end {
+                                    _ = all.take(&shared, &wants)
+                                }
+                            });
+                            if steps > most.0 {
+                                most = (steps, Some(std::format!("{wants:?}, {row:?}, {:?} has left", left.map(|_| ()))))
+                            }
+                        }
+                    }
+                    (all.oldest, all.left) = (one, None);
+                    _ = moves(all, group, of);
+                }
+                for child in &children {
+                    all.puts_life(child.pid, Life::Lives);
+                }
+            });
+            for child in &children {
+                goes(child, &mut at.lend(), end_of(child.pid));
+                drop(first.children.with(at, |all, _| all.loses(child.pid)));
+                first.forgets(at, child.pid)
+            }
+            let hold = (most.0 + ITS_PLACE) * <Children<Fake> as InRounds>::A_PORTION as u64;
+            assert!(hold <= A_HOLD, "steps in one hold: {hold}, and one look: {most:?}")
         })
     })
 }
@@ -5048,11 +5190,11 @@ fn proc_stat_zombie_ppid_is_bounded() {
             // Clean up.
             let _ = first
                 .children
-                .with(at, |all, _| all.take(&(), &just(zombie.pid)));
+                .with(at, |all, _| all.take(&AlsoInRounds::default(), &just(zombie.pid)));
             first.forgets(at, zombie.pid);
             let _ = first
                 .children
-                .with(at, |all, _| all.take(&(), &just(parent.pid)));
+                .with(at, |all, _| all.take(&AlsoInRounds::default(), &just(parent.pid)));
             first.forgets(at, parent.pid);
             for child in &living[..MANY - 1] {
                 goes(child, &mut at.lend(), end_of(child.pid));
@@ -5113,7 +5255,7 @@ fn proc_stat_never_sees_unreaped_child_as_gone() {
                 assert_eq!(zombie.state, ThreadState::Zombie);
                 let _ = first
                     .children
-                    .with(at, |all, _| all.take(&(), &just(child.pid)));
+                    .with(at, |all, _| all.take(&AlsoInRounds::default(), &just(child.pid)));
                 first.forgets(at, child.pid);
                 *first_slot.lock().unwrap() = None;
                 *child_slot.lock().unwrap() = None;
@@ -5208,7 +5350,7 @@ fn proc_birth_rejects_reused_pid() {
             goes(&old, &mut at.lend(), end_of(reused_pid));
             let _ = first
                 .children
-                .with(at, |all, _| all.take(&(), &just(reused_pid)));
+                .with(at, |all, _| all.take(&AlsoInRounds::default(), &just(reused_pid)));
             first.forgets(at, reused_pid);
 
             first.gave_out_last(at, pid(HIGHEST - 1));
@@ -5579,7 +5721,7 @@ fn proc_task_list_checks_birth() {
             goes(&old, &mut at.lend(), end_of(reused_pid));
             let _ = first
                 .children
-                .with(at, |all, _| all.take(&(), &just(reused_pid)));
+                .with(at, |all, _| all.take(&AlsoInRounds::default(), &just(reused_pid)));
             first.forgets(at, reused_pid);
 
             first.gave_out_last(at, pid(HIGHEST - 1));
@@ -5813,7 +5955,7 @@ fn proc_task_tid_stays_alive_after_exit_and_reuse() {
                 goes(&p, &mut at.lend(), end_of(p_pid));
                 let _ = first
                     .children
-                    .with(at, |all, _| all.take(&(), &just(p_pid)));
+                    .with(at, |all, _| all.take(&AlsoInRounds::default(), &just(p_pid)));
                 first.forgets(at, p_pid);
                 assert!(
                     MadeUp::alive(&proc, &mut at.lend(), &by, tid_dir, carrick_files::Asks::Stands)
@@ -6020,7 +6162,7 @@ fn proc_all_rows_reject_reused_process_and_thread() {
                 assert_eq!(p.takes_no_more_and_goes(&mut at.lend(), &ct, Goes::ItAlone), Ok(()));
                 while !p.sorts(&mut at.lend(), ct.row()) {}
                 goes(&p, &mut at.lend(), end_of(p_pid));
-                let _ = first.children.with(at, |all, _| all.take(&(), &just(p_pid)));
+                let _ = first.children.with(at, |all, _| all.take(&AlsoInRounds::default(), &just(p_pid)));
                 first.forgets(at, p_pid);
 
                 first.gave_out_last(at, pid(HIGHEST - 1));
@@ -6197,7 +6339,7 @@ fn proc_all_rows_reject_reused_process_and_thread() {
                 assert!(matches!(read_text(at, t1_u_stat), Err(FileEnd::Gone)));
                 assert!(matches!(read_text(at, old_t2_stat), Err(FileEnd::Gone)));
                 goes(&as_proc, &mut at.lend(), end_of(as_proc.pid));
-                let _ = first.children.with(at, |all, _| all.take(&(), &just(as_proc.pid)));
+                let _ = first.children.with(at, |all, _| all.take(&AlsoInRounds::default(), &just(as_proc.pid)));
                 first.forgets(at, as_proc.pid);
                 // (c) reused as a thread of another process
                 let other = has_a_child(at, first);
@@ -6229,7 +6371,7 @@ fn proc_all_rows_reject_reused_process_and_thread() {
                     while !reused.sorts(&mut at.lend(), c.row()) {}
                 }
                 goes(&reused, &mut at.lend(), end_of(p_pid));
-                let _ = first.children.with(at, |all, _| all.take(&(), &just(p_pid)));
+                let _ = first.children.with(at, |all, _| all.take(&AlsoInRounds::default(), &just(p_pid)));
                 first.forgets(at, p_pid);
                 first.gave_out_last(at, pid(HIGHEST - 1));
                 let reused2 = has_a_child(at, first);
@@ -6348,7 +6490,7 @@ fn proc_all_rows_and_questions_matrix() {
 
             // 3. P exits and is reaped.
             goes(&p, &mut at.lend(), end_of(p_pid));
-            let _ = first.children.with(at, |all, _| all.take(&(), &just(p_pid)));
+            let _ = first.children.with(at, |all, _| all.take(&AlsoInRounds::default(), &just(p_pid)));
             first.forgets(at, p_pid);
             check_matrix(at, "P gone", false, false);
 

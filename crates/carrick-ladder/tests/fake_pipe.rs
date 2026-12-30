@@ -4,9 +4,9 @@
 //! Where two CPUs meet, the second one acts at a certain place in the first one's call. So each meeting happens in every run.
 use carrick_arch::{PAGE, Pages};
 use carrick_kernel::{
-    StreamEnd,
-    lookout::Times,
-    pipe::{Begins, End, Moved, Pipes, Reader, Writer},
+    StreamEnd, finishes,
+    lookout::{self, Times},
+    pipe::{Awaits, Begins, Counts, End, Moved, Pipes, Reader, Seen, Writer},
 };
 use carrick_ladder::{
     alone::alone,
@@ -14,10 +14,15 @@ use carrick_ladder::{
     fake_cpu::{Fake, Setup},
     one_each::{NOTHING_TO_FINISH, Place, own_errands},
 };
-use carrick_mem::{Space, Tally, Transfer, UserRange};
-use carrick_sync::{Alerts, At, Current, SizeL, Top, Until};
+use carrick_mem::{STEPS_OF_A_LOOK, Space, Tally, Transfer, UserRange};
+use carrick_sync::{
+    A_PORTION, Alerts, At, Current, ObjectL, SizeL, Top, Until, Watch, WatchSet, Watched,
+    wait_any_of,
+};
 use carrick_wire::{Count, Racy};
 use std::{
+    iter,
+    pin::Pin,
     sync::{
         Arc, LazyLock, Mutex,
         atomic::{AtomicU32, Ordering::SeqCst},
@@ -382,5 +387,76 @@ fn a_pipe_says_how_often_there_was_news() {
         news.since(program, "nobody writes any more", readers);
         reader.close(&mut program.at.lend());
         news.since(program, "nobody reads any more", writers)
+    })
+}
+/// So many lines of one `poll`, all for the same pipe.
+struct Lines<'a>(Pin<Box<[Watch<'a, Seen, ObjectL, Fake>]>>);
+impl WatchSet<Fake> for Lines<'_> {
+    fn nth(&self, n: usize) -> Option<Pin<&dyn Watched<Fake>>> {
+        let one = self.0.as_ref().get_ref().get(n)?;
+        // SAFETY: the box is pinned, and so is each one in it.
+        Some(unsafe { Pin::new_unchecked(one) })
+    }
+}
+/// Somebody waits for a pipe with 1,000 lines, and a byte comes. Whoever writes it looks at all of them, and has the lock for a portion at a
+/// time: 1,000 lines are 15 holds more. If one portion is enough, a byte costs what it costs while nobody waits.
+#[test]
+fn a_byte_with_a_long_list_takes_short_holds() {
+    /// A turn, a page, and what each side sees.
+    const A_BYTE: u64 = 6;
+    let asleep = Barrier::new();
+    on("a_byte_with_a_long_list_takes_short_holds", 2, |program| {
+        for (counts, lines, more) in [
+            (Counts::All, 1, 0),
+            (Counts::All, A_PORTION, 0),
+            (Counts::All, 1_000, 15),
+            // A byte is nothing for these, and all of them stay.
+            (Counts::TheEnd, 1_000, 15),
+        ] {
+            if program.cpu == 0 {
+                meet(&asleep);
+                let Ends { reader, .. } = program.ends();
+                let awaits = Awaits::new(counts, lookout::Awaits::Something);
+                let one = || reader.watch(program.me, awaits);
+                let all = Lines(Box::into_pin(iter::repeat_with(one).take(lines).collect()));
+                let until = FOREVER;
+                // It stands in all the queues, and stays there until the byte is written. Otherwise the first portion would wake it, and it
+                // could take its other lines away before anybody looks at them.
+                let stays = || {
+                    meet(&asleep);
+                    meet(&asleep)
+                };
+                let won = program.falls_asleep(stays, |program| {
+                    wait_any_of(program.at, program.me, &all, until)
+                });
+                assert!(won.is_ok(), "one of them has it");
+                drop(all);
+                meet(&asleep)
+            } else {
+                let mut writes = || {
+                    // Its own errands would count too, at the first pause.
+                    own_errands(&mut program.at.lend());
+                    let writes = || program.writes(Begins::New, b'a', 1);
+                    let (((), longest), holds) = Fake::holds_of(|| Fake::longest_hold(writes));
+                    program.reads(Begins::New, FULL);
+                    (holds, longest)
+                };
+                writes();
+                assert_eq!(writes().0, A_BYTE, "holds of a byte that nobody waits for");
+                meet(&asleep);
+                meet(&asleep);
+                let (holds, longest) = writes();
+                meet(&asleep);
+                assert_eq!(holds, A_BYTE + more, "holds with {lines} lines");
+                let looks = u64::from(STEPS_OF_A_LOOK) * lines.min(A_PORTION) as u64;
+                assert_eq!(longest, looks, "steps in one hold with {lines} lines");
+                if counts == Counts::TheEnd {
+                    let writer = program.ends().writer;
+                    writer.close(&mut program.at.lend());
+                    finishes::<Fake>(&mut program.at.lend())
+                }
+                meet(&asleep)
+            }
+        }
     })
 }
