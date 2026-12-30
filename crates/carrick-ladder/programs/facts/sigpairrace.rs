@@ -9,6 +9,9 @@ pub const PROGRAM: Program = Program::old(
             &[exits(0), exits(101), ABORTS],
             "without its child or memory it panics or aborts, and else it prints what happened",
         ),
+        may_never_end: Some(
+            "if a child loses its memory before signalling, the parent waits on its pipe",
+        ),
         ..Facts::of(Case::plain("sigpairrace"))
     }],
 );
