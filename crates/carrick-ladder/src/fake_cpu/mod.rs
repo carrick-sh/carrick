@@ -33,7 +33,7 @@ use carrick_machine::{GuestRam, ImageFile, Images, RAM_BASE};
 use carrick_mem::{ImageBytes, Space};
 #[cfg(carrick_planted)]
 use carrick_sync::DrainList;
-use carrick_sync::{At, Current, Level, Top, Word};
+use carrick_sync::{At, Current, Level, State, Top, Word};
 use carrick_wire::{BootRecord, MAX_CPUS, REACH, WallTime, image::Soon, index, wrong};
 use std::{
     cell::Cell,
@@ -53,6 +53,19 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+
+/// Whether it has rung for whoever waits here. For what must not build around a wait: `must_not_compile` in `lib.rs`.
+pub struct Bell(pub bool);
+impl State for Bell {
+    type Shared = ();
+    type Want = ();
+    type Got = ();
+    const NAME: &'static str = "a bell";
+    fn ready(&self, (): &(), (): &()) -> bool {
+        self.0
+    }
+    fn take(&mut self, (): &(), (): &()) {}
+}
 
 pub struct Setup {
     pub cpus: u32,

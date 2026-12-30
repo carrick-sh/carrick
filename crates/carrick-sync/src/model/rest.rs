@@ -4,8 +4,6 @@ use super::{platform::*, scenarios};
 use crate::*;
 use core::{
     cell::Cell,
-    convert::Infallible,
-    ops::ControlFlow,
     pin::{Pin, pin},
     ptr::NonNull,
     sync::atomic::{AtomicU32, Ordering::Relaxed},
@@ -18,15 +16,12 @@ scenarios! {
     its_time_is_over_between_two_parts = its_time_is_over_between_two_parts(), Some(3);
     the_drain_leaves_a_rest = the_drain_leaves_a_rest(), Some(3);
     a_sleeper_waits_for_its_own_rest = a_sleeper_waits_for_its_own_rest(InLine), None;
-    a_rearming_sleeper_waits_for_its_own_rest = a_sleeper_waits_for_its_own_rest(Rearming), None;
     a_sleeper_at_two_gates_waits_for_its_own_rest = a_sleeper_waits_for_its_own_rest(AtTwoGates), None;
     a_sleeper_beside_a_line_waits_for_its_own_rest = a_sleeper_waits_for_its_own_rest(BesideTheLine), None;
     a_grant_ends_the_finishing = its_wait_is_over_after_a_part(Over::Granted), None;
     a_kill_doesnt_end_the_finishing = its_wait_is_over_after_a_part(Over::Killed), None;
     a_kill_comes_behind_a_grant = a_kill_comes_behind_a_grant(), Some(3);
     a_short_sleep_and_then_a_long_one = a_short_sleep_and_then_a_long_one(), Some(3);
-    a_wake_before_it_rearms_leaves_no_place = a_wake_before_it_rearms(false), Some(3);
-    a_wake_before_it_rearms_and_another_wait = a_wake_before_it_rearms(true), Some(3);
     a_drain_and_then_a_long_sleep = a_drain_and_then_a_long_sleep(), Some(3);
 }
 
@@ -189,7 +184,6 @@ fn the_drain_leaves_a_rest<const SHIPS: bool>() {
 #[derive(Clone, Copy)]
 enum Stands {
     InLine,
-    Rearming,
     AtTwoGates,
     BesideTheLine,
 }
@@ -209,12 +203,6 @@ fn a_sleeper_waits_for_its_own_rest<const SHIPS: bool>(stands: Stands) {
     let (at, me) = (&mut top(), &w.me(0));
     let got = match stands {
         InLine => tokens.wait(at, me, (), FOREVER).is_ok(),
-        Rearming => {
-            let ready = |_: &mut Few, _: &mut At<'_, _>| Ok::<_, Infallible>(());
-            let Ok(got) = tokens
-                .wait_with_rearm(at, me, FOREVER, ready, |_, ended| ControlFlow::Break(ended));
-            got.is_ok()
-        }
         AtTwoGates => {
             let first = pin!(Watch::new(&**others, me, ()));
             let second = pin!(Watch::new(&**tokens, me, ()));
@@ -245,34 +233,6 @@ fn a_short_sleep_and_then_a_long_one<const SHIPS: bool>() {
     let got = tokens.wait(&mut top(), &w.me(0), (), FOREVER);
     join(t);
     assert!(got.is_ok(), "nobody has killed it")
-}
-/// Its time is over, and what it waited for comes before it stands ready again. So it goes with that, and its word names no place any more. The
-/// thread's next wait would put its own before one that has gone.
-fn a_wake_before_it_rearms<const SHIPS: bool>(waits_again: bool) {
-    const SOON: Until = Until {
-        deadline: Some(Ticks(5)),
-        ..FOREVER
-    };
-    let (w, tokens) = (World::<SHIPS>::new(), gate::<_, SHIPS>(Few(0)));
-    let t = go!([w, tokens] {
-        let me = w.me(0);
-        let ready = |_: &mut Few, _: &mut At<'_, _>| Ok::<_, Infallible>(());
-        let Ok(got) = tokens.wait_with_rearm(&mut top(), &me, SOON, ready, |at, _| {
-            adds(&tokens, at);
-            ControlFlow::Continue(None)
-        });
-        assert!(got.is_ok(), "it got a token");
-        if waits_again {
-            // Nothing is there for it, so it looks at what has been posted.
-            w.kill(0);
-            let again = tokens.wait(&mut top(), &me, (), FOREVER);
-            assert!(matches!(again, Err(Ended::Killed(_))), "{again:?}")
-        } else {
-            assert!(me.word().last().is_none(), "its word still names a place that has gone")
-        }
-    });
-    w.tick();
-    join(t)
 }
 /// A drain leaves a rest where it is. The next sleep is long, and only the last part of that rest ends it.
 fn a_drain_and_then_a_long_sleep<const SHIPS: bool>() {

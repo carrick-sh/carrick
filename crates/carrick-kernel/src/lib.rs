@@ -39,7 +39,6 @@ mod thread;
 mod time;
 mod trace;
 mod waiting;
-#[cfg(test)]
 mod wall;
 mod worked;
 
@@ -62,6 +61,7 @@ pub use sched::*;
 pub use sleepers::*;
 pub use stream::*;
 pub use thread::*;
-pub use time::{Moment, Now, WallWaitGuard, WallWaiters};
+pub use time::{Moment, Now};
 pub use waiting::{RegWord, WaitTurn, WaitingAt, WaitingIn};
+pub use wall::ByTheWall;
 pub use worked::{HowOften, Spent, Switches, Usage, Used};

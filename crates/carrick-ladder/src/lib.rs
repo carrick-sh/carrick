@@ -347,21 +347,6 @@ pub mod must_not_compile {
     /// fn f(clock: &Timers<Fake>, at: &mut At<Top>, timer: &Ref<Timer>) { clock.enrol(at, timer, |t: &Timer| &t.0, Ticks(1)) }
     /// let _: fn(&_, &mut At<Top>, &_) = f;
     /// ```
-    /// Also if it looks once more before it waits:
-    /// ```compile_fail,E0080
-    /// use carrick_ladder::fake_cpu::Fake;
-    /// use carrick_mem::Ref;
-    /// use carrick_sync::*;
-    /// struct Timer(Node<Clock, TimerL, Fake>);
-    /// impl Timed for Timer {
-    ///     type P = Fake;
-    ///     type Ref = Ref<Self>;
-    ///     fn owed(&self) -> Option<&Owed<Fake>> { None }
-    ///     fn time_is_over(_: &Ref<Self>, _: &mut At<Drain>, _: Ticks) {}
-    /// }
-    /// fn f(clock: &Timers<Fake>, at: &mut At<Top>, timer: &Ref<Timer>) { clock.enrol_if(at, timer, |t: &Timer| &t.0, Ticks(1), |_, _| true); }
-    /// let _: fn(&_, &mut At<Top>, &_) = f;
-    /// ```
     /// As a timer:
     /// ```
     /// use carrick_ladder::fake_cpu::Fake;
@@ -386,14 +371,6 @@ pub mod must_not_compile {
     /// fn f(clock: &Timers<Fake>, at: &mut At<Top>, me: &Current<Fake>) { _ = clock.wait(at, me, Ticks(1), Until::default()) }
     /// let _: fn(&_, &mut At<Top>, &_) = f;
     /// ```
-    /// Or go on from one time to the next:
-    /// ```compile_fail,E0080
-    /// use carrick_ladder::fake_cpu::Fake;
-    /// use carrick_sync::*;
-    /// use std::ops::ControlFlow;
-    /// fn f(clock: &Timers<Fake>, at: &mut At<Top>, me: &Current<Fake>) { _ = clock.wait_with_rearm(at, me, Until::default(), |_, _| Ok::<_, ()>(Ticks(1)), |_, why| ControlFlow::Break(why)) }
-    /// let _: fn(&_, &mut At<Top>, &_) = f;
-    /// ```
     /// Or have it as one of several things:
     /// ```compile_fail,E0080
     /// use carrick_ladder::fake_cpu::Fake;
@@ -412,7 +389,6 @@ pub mod must_not_compile {
     /// ```
     /// use carrick_ladder::fake_cpu::Fake;
     /// use carrick_sync::*;
-    /// use std::ops::ControlFlow;
     /// struct Row(u32);
     /// impl State for Row {
     ///     type Shared = ();
@@ -426,7 +402,6 @@ pub mod must_not_compile {
     /// fn f(row: &Gate<Row, ObjectL, Fake>, at: &mut At<Top>, me: &Current<Fake>) {
     ///     let until = Until { deadline: Some(Ticks(1)), ..Until::default() };
     ///     _ = row.wait(at, me, (), until);
-    ///     _ = row.wait_with_rearm(at, me, Until::default(), |_, _| Ok::<_, ()>(()), |_, why| ControlFlow::Break(why));
     ///     _ = Watch::new(row, me, ());
     ///     _ = row.try_now(at, &())
     /// }
@@ -435,24 +410,20 @@ pub mod must_not_compile {
     pub mod a_thread_at_a_clock {}
 
     /// ```compile_fail,E0277
-    /// use carrick_kernel::WallWaiters;
-    /// use carrick_ladder::fake_cpu::Fake;
+    /// use carrick_ladder::fake_cpu::{Fake, Bell};
     /// use carrick_sync::*;
-    /// use carrick_wire::WallVersion;
-    /// fn f(a: &Gate<WallWaiters, ObjectL, Fake>, b: &Gate<WallWaiters, PagesL, Fake>, at: &mut At<Top>, me: &Current<Fake>) {
-    ///     a.with(at, |_, at| b.wait(at, me, WallVersion(0), Until::default()).is_ok());
+    /// fn f(a: &Gate<Bell, ObjectL, Fake>, b: &Gate<Bell, PagesL, Fake>, at: &mut At<Top>, me: &Current<Fake>) {
+    ///     a.with(at, |_, at| b.wait(at, me, (), Until::default()).is_ok());
     /// }
     /// let _: fn(&_, &_, &mut At<Top>, &Current<Fake>) = f;
     /// ```
     /// First one, then the other:
     /// ```
-    /// use carrick_kernel::WallWaiters;
-    /// use carrick_ladder::fake_cpu::Fake;
+    /// use carrick_ladder::fake_cpu::{Fake, Bell};
     /// use carrick_sync::*;
-    /// use carrick_wire::WallVersion;
-    /// fn f(a: &Gate<WallWaiters, ObjectL, Fake>, b: &Gate<WallWaiters, PagesL, Fake>, at: &mut At<Top>, me: &Current<Fake>) {
+    /// fn f(a: &Gate<Bell, ObjectL, Fake>, b: &Gate<Bell, PagesL, Fake>, at: &mut At<Top>, me: &Current<Fake>) {
     ///     a.with(at, |_, at| ());
-    ///     b.wait(at, me, WallVersion(0), Until::default()).is_ok();
+    ///     b.wait(at, me, (), Until::default()).is_ok();
     /// }
     /// let _: fn(&_, &_, &mut At<Top>, &Current<Fake>) = f;
     /// ```
@@ -547,22 +518,18 @@ pub mod must_not_compile {
     pub mod cpu_moved_to_another_thread {}
 
     /// ```compile_fail,E0277
-    /// use carrick_kernel::WallWaiters;
-    /// use carrick_ladder::{fake_cpu::Fake, toy::Refusal};
+    /// use carrick_ladder::{fake_cpu::{Fake, Bell}, toy::Refusal};
     /// use carrick_sync::*;
-    /// use carrick_wire::WallVersion;
-    /// fn f(gate: &Gate<WallWaiters, ObjectL, Fake>, at: &mut At<Top>, me: &Current<Fake>) -> Result<(), Refusal> {
-    ///     Ok(gate.wait(at, me, WallVersion(0), Until::default())?)
+    /// fn f(gate: &Gate<Bell, ObjectL, Fake>, at: &mut At<Top>, me: &Current<Fake>) -> Result<(), Refusal> {
+    ///     Ok(gate.wait(at, me, (), Until::default())?)
     /// }
     /// ```
     /// Only as itself:
     /// ```
-    /// use carrick_kernel::WallWaiters;
-    /// use carrick_ladder::{fake_cpu::Fake, toy::Refusal};
+    /// use carrick_ladder::{fake_cpu::{Fake, Bell}, toy::Refusal};
     /// use carrick_sync::*;
-    /// use carrick_wire::WallVersion;
-    /// fn f(gate: &Gate<WallWaiters, ObjectL, Fake>, at: &mut At<Top>, me: &Current<Fake>) -> Result<(), Ended> {
-    ///     Ok(gate.wait(at, me, WallVersion(0), Until::default())?)
+    /// fn f(gate: &Gate<Bell, ObjectL, Fake>, at: &mut At<Top>, me: &Current<Fake>) -> Result<(), Ended> {
+    ///     Ok(gate.wait(at, me, (), Until::default())?)
     /// }
     /// ```
     pub mod ended_into_an_error_code {}
@@ -627,12 +594,10 @@ pub mod must_not_compile {
     pub mod a_token_that_claims_a_spinlock {}
 
     /// ```compile_fail,E0277
-    /// use carrick_kernel::WallWaiters;
-    /// use carrick_ladder::fake_cpu::Fake;
+    /// use carrick_ladder::fake_cpu::{Fake, Bell};
     /// use carrick_sync::*;
-    /// use carrick_wire::WallVersion;
-    /// fn f(layout: &RwMutex<u32, LayoutL, Fake>, gate: &Gate<WallWaiters, PagesL, Fake>, at: &mut At<Top>, me: &Current<Fake>) {
-    ///     layout.read(at, me, |_, at| gate.wait(at, me, WallVersion(0), Until::default()).is_ok());
+    /// fn f(layout: &RwMutex<u32, LayoutL, Fake>, gate: &Gate<Bell, PagesL, Fake>, at: &mut At<Top>, me: &Current<Fake>) {
+    ///     layout.read(at, me, |_, at| gate.wait(at, me, (), Until::default()).is_ok());
     /// }
     /// ```
     /// It may wait for something prompt, such as another lock of this kind:
@@ -672,22 +637,18 @@ pub mod must_not_compile {
     pub mod a_request_for_an_image_under_a_lock {}
 
     /// ```compile_fail,E0277
-    /// use carrick_kernel::WallWaiters;
-    /// use carrick_ladder::fake_cpu::Fake;
+    /// use carrick_ladder::fake_cpu::{Fake, Bell};
     /// use carrick_sync::*;
-    /// use carrick_wire::WallVersion;
-    /// fn f(gate: &Gate<WallWaiters, ObjectL, Fake>, at: &mut At<Drain>, me: &Current<Fake>) {
-    ///     gate.wait(at, me, WallVersion(0), Until::default()).is_ok();
+    /// fn f(gate: &Gate<Bell, ObjectL, Fake>, at: &mut At<Drain>, me: &Current<Fake>) {
+    ///     gate.wait(at, me, (), Until::default()).is_ok();
     /// }
     /// ```
     /// It may look:
     /// ```
-    /// use carrick_kernel::WallWaiters;
-    /// use carrick_ladder::fake_cpu::Fake;
+    /// use carrick_ladder::fake_cpu::{Fake, Bell};
     /// use carrick_sync::*;
-    /// use carrick_wire::WallVersion;
-    /// fn f(gate: &Gate<WallWaiters, ObjectL, Fake>, at: &mut At<Drain>) {
-    ///     gate.try_now(at, &WallVersion(0)).is_some();
+    /// fn f(gate: &Gate<Bell, ObjectL, Fake>, at: &mut At<Drain>) {
+    ///     gate.try_now(at, &()).is_some();
     /// }
     /// let _: fn(&_, &mut At<Drain>) = f;
     /// ```
@@ -695,26 +656,24 @@ pub mod must_not_compile {
 
     /// The thread may wake on another CPU.
     /// ```compile_fail,E0499
-    /// use carrick_kernel::{Cx, ThisCpu, WallWaiters};
-    /// use carrick_ladder::fake_cpu::Fake;
+    /// use carrick_kernel::{Cx, ThisCpu};
+    /// use carrick_ladder::fake_cpu::{Fake, Bell};
     /// use carrick_sync::*;
-    /// use carrick_wire::WallVersion;
-    /// fn f(gate: &Gate<WallWaiters, ObjectL, Fake>, cx: &mut Cx<Fake>) {
+    /// fn f(gate: &Gate<Bell, ObjectL, Fake>, cx: &mut Cx<Fake>) {
     ///     let (cpu, _) = ThisCpu::<Fake>::here(&mut cx.at);
-    ///     gate.wait(&mut cx.at, &cx.me, WallVersion(0), Until::default()).is_ok();
+    ///     gate.wait(&mut cx.at, &cx.me, (), Until::default()).is_ok();
     ///     cpu.host.ring();
     /// }
     /// ```
     /// Used before the wait:
     /// ```
-    /// use carrick_kernel::{Cx, ThisCpu, WallWaiters};
-    /// use carrick_ladder::fake_cpu::Fake;
+    /// use carrick_kernel::{Cx, ThisCpu};
+    /// use carrick_ladder::fake_cpu::{Fake, Bell};
     /// use carrick_sync::*;
-    /// use carrick_wire::WallVersion;
-    /// fn f(gate: &Gate<WallWaiters, ObjectL, Fake>, cx: &mut Cx<Fake>) {
+    /// fn f(gate: &Gate<Bell, ObjectL, Fake>, cx: &mut Cx<Fake>) {
     ///     let (cpu, _) = ThisCpu::<Fake>::here(&mut cx.at);
     ///     cpu.host.ring();
-    ///     gate.wait(&mut cx.at, &cx.me, WallVersion(0), Until::default()).is_ok();
+    ///     gate.wait(&mut cx.at, &cx.me, (), Until::default()).is_ok();
     /// }
     /// let _: fn(&_, &mut Cx<Fake>) = f;
     /// ```
@@ -983,28 +942,26 @@ pub mod must_not_compile {
     /// ```
     /// One that looks once the child is there already:
     /// ```compile_fail,E0061
-    /// use carrick_kernel::{ForkReady, Forked, WallWaiters};
-    /// use carrick_ladder::fake_cpu::Fake;
+    /// use carrick_kernel::{ForkReady, Forked};
+    /// use carrick_ladder::fake_cpu::{Fake, Bell};
     /// use carrick_sync::*;
-    /// use carrick_wire::WallVersion;
-    /// fn f(at: &mut At<FamilyL>, ready: ForkReady<Fake>, news: &Gate<WallWaiters, SignalsL, Fake>) -> Result<Option<Forked<Fake>>, Killed> {
+    /// fn f(at: &mut At<FamilyL>, ready: ForkReady<Fake>, news: &Gate<Bell, SignalsL, Fake>) -> Result<Option<Forked<Fake>>, Killed> {
     ///     let child = ready.commit(at)?;
-    ///     Ok(news.try_now(at, &WallVersion(0)).is_none().then_some(child))
+    ///     Ok(news.try_now(at, &()).is_none().then_some(child))
     /// }
     /// let _: fn(&mut At<FamilyL>, ForkReady<Fake>, &_) -> _ = f;
     /// ```
     /// The commit runs the look, and before anything else:
     /// ```
-    /// use carrick_kernel::{ForkReady, Forked, WallWaiters};
-    /// use carrick_ladder::fake_cpu::Fake;
+    /// use carrick_kernel::{ForkReady, Forked};
+    /// use carrick_ladder::fake_cpu::{Fake, Bell};
     /// use carrick_sync::*;
-    /// use carrick_wire::WallVersion;
     /// enum Early { Again, Dying }
     /// impl From<Killed> for Early {
     ///     fn from(_: Killed) -> Early { Early::Dying }
     /// }
-    /// fn f(at: &mut At<FamilyL>, ready: ForkReady<Fake>, news: &Gate<WallWaiters, SignalsL, Fake>) -> Result<Forked<Fake>, Early> {
-    ///     ready.commit(at, |at| match news.try_now(at, &WallVersion(0)) {
+    /// fn f(at: &mut At<FamilyL>, ready: ForkReady<Fake>, news: &Gate<Bell, SignalsL, Fake>) -> Result<Forked<Fake>, Early> {
+    ///     ready.commit(at, |at| match news.try_now(at, &()) {
     ///         None => Ok(()),
     ///         Some(_) => Err(Early::Again),
     ///     })

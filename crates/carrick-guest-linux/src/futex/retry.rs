@@ -1,6 +1,5 @@
-//! Whether a sleep that something has cut short looks at its number again. The models compile this file too: `tests/model/futexes.rs`.
-use super::wrong;
-use carrick_sync::{Ended, RearmEnd};
+//! Whether a sleep that something has cut short looks at its number again.
+use carrick_sync::Ended;
 
 /// Whether a retry after an alert may skip re-reading the number.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -17,34 +16,15 @@ pub(crate) enum WaitEnd {
     TimedOut,
     Ended { why: Ended, retry: RetryLook },
 }
-/// Converts a plain (non-rearmable) futex wait result into [`WaitEnd`].
-/// Every non-woken end is mapped to `AfterQueue`, including a pre-queue alert: that is safe for
-/// plain waits because a signal's alert remains set and is handled on the next try (unlike a
-/// wall-clock alert, which `rearm` consumes and clears).
-pub(crate) fn finish_plain(res: Result<(), Ended>, prev_look: RetryLook) -> WaitEnd {
-    finish_rearm(res.map_err(RearmEnd::AfterQueue), prev_look)
-}
-pub(crate) fn finish_rearm(res: Result<(), RearmEnd>, prev_look: RetryLook) -> WaitEnd {
-    match res {
+/// `prev_look`: what the try that has just ended did about the number.
+///
+/// An alert that came before the thread queued counts as one that came after it: a signal's alert stays until the signal has been taken, so it's
+/// handled before the next try.
+pub(crate) fn finishes(ended: Result<(), Ended>, prev_look: RetryLook) -> WaitEnd {
+    match ended {
         Ok(()) => WaitEnd::Woken,
-        Err(RearmEnd::BeforeQueue(Ended::TimedOut) | RearmEnd::AfterQueue(Ended::TimedOut)) => {
-            WaitEnd::TimedOut
-        }
-        Err(RearmEnd::BeforeQueue(why)) => {
-            // A before-queue alert (such as a wall-clock alert arriving between enrolling on
-            // `WallWaiters` and entering the futex bucket) never queued this thread, so the
-            // retry must re-read the number rather than assuming it is unchanged.
-            let retry = if wrong!(WallAlertBeforeQueueSkipsLook)
-                && prev_look == RetryLook::Read
-                && matches!(why, Ended::Attention(_))
-            {
-                RetryLook::Skip
-            } else {
-                RetryLook::Read
-            };
-            WaitEnd::Ended { why, retry }
-        }
-        Err(RearmEnd::AfterQueue(why)) => {
+        Err(Ended::TimedOut) => WaitEnd::TimedOut,
+        Err(why) => {
             let retry = if prev_look == RetryLook::Read && matches!(why, Ended::Attention(_)) {
                 RetryLook::Skip
             } else {

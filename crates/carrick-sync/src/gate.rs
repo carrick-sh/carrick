@@ -2,8 +2,8 @@
 //! its result in the same lock hold.
 use crate::{
     AlarmIs, Alerts, At, ChangeL, Current, Drain, Ended, Keep, Killed, Level, Locked, MayAllocate,
-    MaySleep, MayWaitForever, Node, Observer, Owed, Platform, Spin, Ticks, TimerL, Top, Waits,
-    Word, check,
+    MaySleep, MayWaitForever, Node, Observer, Order, Owed, Platform, Spin, Ticks, TimerL, Top,
+    Waits, Word, check,
     drain::Sleeps,
     list::{Crowd, Place, Queue, Who},
     must, stop,
@@ -12,12 +12,11 @@ use crate::{
 };
 use carrick_wire::Stumble;
 use core::{
-    any::{Any, TypeId},
+    any::Any,
     cmp::Ordering,
     convert::Infallible,
     fmt::{self, Debug},
     marker::PhantomData,
-    ops::ControlFlow,
     pin::{Pin, pin},
     ptr,
 };
@@ -71,10 +70,8 @@ pub trait State: Send + 'static {
     const FIFO: bool = false;
     /// It says that a time is over. An object waits for that with [`Timers::enrol_timer`], and no other way builds.
     const TELLS_THE_TIME: bool = false;
-    /// Waiters are kept ordered by [`Self::cmp_want`], so `settle` stops at the first non-ready
-    /// waiter without blocking later-arriving ready waiters in `may_go`.
-    const SORTED: bool = false;
-    /// Ordering for a [`Self::SORTED`] state's queue (earliest woken first).
+    /// Whose place is first, where the gate has an order: [`InOrder`] beside its lock. Among equals, whoever came first stands first. `ready` never
+    /// says no to one and yes to another behind it.
     fn cmp_want(_a: &Self::Want, _b: &Self::Want) -> Ordering {
         Ordering::Equal
     }
@@ -197,12 +194,9 @@ impl<T: State, L: Spin, P: Platform> Drop for Waiting<T, L, P> {
     }
 }
 
-/// `Some` if `T` is [`Clock`], whose `Want` is [`Ticks`].
-fn as_ticks<T: State>(want: &T::Want) -> Option<Ticks> {
-    (TypeId::of::<T>() == TypeId::of::<Clock>()).then(|| {
-        // SAFETY: `T` is `Clock`, so `T::Want` is `Ticks`.
-        unsafe { *ptr::from_ref(want).cast::<Ticks>() }
-    })
+/// Whether its waiters stand in the order of [`State::cmp_want`].
+const fn is_sorted<T: State>() -> bool {
+    <<T::Shared as Beside>::Order as Order>::IS_SORTED
 }
 
 impl<T: State, L: Spin, P: Platform> Waiting<T, L, P> {
@@ -335,7 +329,7 @@ impl<T: State, L: Spin, P: Platform> Waiting<T, L, P> {
     /// # Safety
     /// As for `queue_up`. `place` has its waiter and its home already.
     unsafe fn link(&mut self, home: &Gate<T, L, P>, place: &Place<T, L, P>, want: T::Want) {
-        if let Some(deadline) = as_ticks::<T>(&want) {
+        if is_sorted::<T>() {
             let was_empty = self.queue.is_empty();
             let is_behind = |it: &Place<T, L, P>| {
                 if wrong!(TickLooksAtOne) {
@@ -343,49 +337,25 @@ impl<T: State, L: Spin, P: Platform> Waiting<T, L, P> {
                 }
                 // SAFETY: we hold the lock, and it is in our queue.
                 let (_, its) = unsafe { it.waiter() };
-                as_ticks::<T>(&its).is_some_and(|its| {
-                    let is_later = deadline < its || deadline == its && wrong!(EqualTimerGoesFirst);
-                    is_later && !wrong!(TimerMiddleToBack)
-                })
+                let is_later = match T::cmp_want(&want, &its) {
+                    Ordering::Less => true,
+                    Ordering::Equal => wrong!(EqualTimerGoesFirst),
+                    Ordering::Greater => false,
+                };
+                is_later && !wrong!(TimerMiddleToBack)
             };
             // SAFETY: the caller's.
             let is_first = unsafe { self.queue.insert_in_order(place, is_behind) };
-            // If it's ready, the caller settles it now.
-            let first = is_first && !self.state.ready(&home.shared, &want);
-            let alarm = if first && (was_empty || !wrong!(OnlyTheFirstTimeTells)) {
-                AlarmIs::TooLate
-            } else {
-                AlarmIs::Right
-            };
             if let Some(clock) = (home as &dyn Any).downcast_ref::<Timers<P>>() {
+                // If it's ready, the caller settles it now.
+                let first = is_first && !self.state.ready(&home.shared, &want);
+                let alarm = if first && (was_empty || !wrong!(OnlyTheFirstTimeTells)) {
+                    AlarmIs::TooLate
+                } else {
+                    AlarmIs::Right
+                };
                 P::time_was_set(clock, alarm)
             }
-        } else if T::SORTED && !wrong!(SortedInsertAtBack) {
-            let before_first = self.queue.first().is_some_and(|f| {
-                #[cfg(test)]
-                looks::insert_step();
-                // SAFETY: we hold the lock, and `f` is in our queue.
-                let (_, its) = unsafe { f.waiter() };
-                T::cmp_want(&want, &its) == Ordering::Less
-            });
-            let prev = if before_first {
-                None
-            } else {
-                let mut prev = self.queue.tail();
-                while let Some(p) = prev {
-                    #[cfg(test)]
-                    looks::insert_step();
-                    // SAFETY: we hold the lock, and `p` is in our queue.
-                    let (_, its) = unsafe { p.waiter() };
-                    if T::cmp_want(&want, &its) != Ordering::Less {
-                        break;
-                    }
-                    prev = self.queue.before(p);
-                }
-                prev
-            };
-            // SAFETY: the caller's.
-            unsafe { self.queue.insert_after(prev, place) };
         } else if let Some(crowd) = self.state.crowd()
             && T::stands_before(&want)
             && !wrong!(TheLineIsBehindTheCrowd)
@@ -484,11 +454,8 @@ impl<T: State, L: Spin, P: Platform> Waiting<T, L, P> {
                         unsafe { place.inner(|i| i.seen = shared.now()) }
                     }
                     let fifo = T::FIFO && !wrong!(FifoSkipsFirst);
-                    let sorted = if T::SORTED {
-                        !wrong!(SortedScansAll)
-                    } else {
-                        as_ticks::<T>(&want).is_some() && !wrong!(TickLooksAtOne)
-                    };
+                    let sorted =
+                        is_sorted::<T>() && !wrong!(SortedScansAll) && !wrong!(TickLooksAtOne);
                     if fifo || sorted {
                         break;
                     }
@@ -555,19 +522,9 @@ impl<T: State, L: Spin, P: Platform> Waiting<T, L, P> {
                     drop(self.state.take(shared, &want));
                     false
                 }
-                // Something else ended its wait. For a plain wait it is on its way here to leave,
-                // so the wake skips it and moves on to the next sleeper. For a `wait_with_rearm`
-                // wait it may re-arm in place, so grant and count it (a re-armable sleeper that
-                // has just been killed while still queued therefore uses up a wake; both orders
-                // — woken first, then killed — are valid).
+                // Something else ended its wait, and it is on its way here to leave. So it's skipped.
                 false => {
-                    // SAFETY: we hold the lock, and `place` stays valid until the thread leaves.
-                    if place.is_rearmable() && !wrong!(WakeSkipsRearmable) {
-                        let got = self.state.take(shared, &want);
-                        // SAFETY: as above.
-                        unsafe { place.inner(|i| i.got = Some(got)) };
-                        !wrong!(WakeDoesntCountRearmable)
-                    } else if T::KNOWS_ITS_LINE && !wrong!(ADeadOneIsSkippedInSilence) {
+                    if T::KNOWS_ITS_LINE && !wrong!(ADeadOneIsSkippedInSilence) {
                         self.state.left(shared, &want, stood);
                         true
                     } else {
@@ -611,7 +568,7 @@ impl<T: State, L: Spin, P: Platform> Waiting<T, L, P> {
         if self.late {
             return;
         }
-        let (mut next, mut before) = (self.queue.first(), None);
+        let mut next = self.queue.first();
         let mut long = 0;
         let mut before_want = None;
         let mut all_have_looked = false;
@@ -629,10 +586,7 @@ impl<T: State, L: Spin, P: Platform> Waiting<T, L, P> {
             let overlooked =
                 !is_old && self.state.ready_for_audit(shared, &want) && (!T::FIFO || first);
             check(!overlooked, "I2: somebody waits for what is there");
-            let due = as_ticks::<T>(&want);
-            check(before <= due, "I2: a clock's queue is out of order");
-            before = due;
-            if T::SORTED {
+            if is_sorted::<T>() {
                 if let Some(prev) = &before_want {
                     check(
                         T::cmp_want(prev, &want) != Ordering::Greater,
@@ -716,8 +670,7 @@ impl<T: State, L: Spin, P: Platform> Waiting<T, L, P> {
         // lock of the gate that it calls home.
         unsafe {
             self.queue.unlink(place, self.state.crowd());
-            let rearmable = place.is_rearmable() && !wrong!(RequeueSkipsRearmable);
-            if !(*word).waiting() && !rearmable && !wrong!(RequeueMovesClaimed) {
+            if !(*word).waiting() && !wrong!(RequeueMovesClaimed) {
                 return false; // it has its answer already
             }
             note!("a waiter is moved");
@@ -908,15 +861,6 @@ impl Goes {
             Goes::AtOnce
         }
     }
-}
-
-/// How a [`Gate::wait_with_rearm`] ended when it was not granted.
-#[derive(Debug)]
-pub enum RearmEnd {
-    /// An alert was already due before the thread entered the gate's queue (so no wake could have targeted it).
-    BeforeQueue(Ended),
-    /// The thread entered the queue, then ended by timeout, kill, or an alert that `rearm` did not absorb.
-    AfterQueue(Ended),
 }
 
 /// How a wait begins.
@@ -1155,132 +1099,6 @@ impl<T: State, L: Spin, P: Platform> Gate<T, L, P> {
             want,
         )
     }
-    /// As [`Self::wait_with`], but when a wait ends by the clock or by an alert, `rearm` may
-    /// supply a new deadline so the thread sleeps on **without leaving this gate's queue**.
-    ///
-    /// Returning [`ControlFlow::Break`] ends the wait and unlinks the waiter; returning
-    /// [`ControlFlow::Continue`] re-arms the thread's word under its current home gate's lock
-    /// (following any requeue) so the initial check (`want`) is never re-run and no concurrent
-    /// wake or requeue is lost.
-    pub fn wait_with_rearm<H: MayWaitForever, E>(
-        &self,
-        at: &mut At<'_, H>,
-        me: &Current<'_, P>,
-        until: Until,
-        want: impl FnOnce(&mut T, &mut At<'_, L>) -> Result<T::Want, E>,
-        mut rearm: impl FnMut(&mut At<'_, H>, Ended) -> ControlFlow<Ended, Option<Ticks>>,
-    ) -> Result<Result<T::Got, RearmEnd>, E> {
-        const { no_clock::<T>() }
-        const { has_no_line::<T>() };
-        let accept = until.accept.or(Alerts::KILL);
-        #[cfg(carrick_planted)]
-        let goes = Goes::here::<P>();
-        #[cfg(carrick_planted)]
-        let killed = goes == Goes::Late && P::stays_until_killed(at);
-        #[cfg(carrick_planted)]
-        let goes = if killed { Goes::AtOnce } else { goes };
-        let place = pin!(Place::new_rearmable());
-        let place = place.as_ref();
-        let who = Who::Thread(me.word(), Source::Gate);
-        let first = self.hold(at, |w, at| {
-            let want = want(&mut w.state, at)?;
-            #[cfg(carrick_planted)]
-            if killed && accept.both(Alerts::KILL).any() {
-                return Ok(First::Refused(Alerts::KILL));
-            }
-            #[cfg(carrick_planted)]
-            if goes == Goes::Late
-                && !wrong!(NobodyQueuesLate)
-                && w.may_go(&self.shared, &want)
-                && me.word().arm(accept.both(Alerts::KILL)).is_ok()
-            {
-                w.late = true;
-                // SAFETY: it is pinned here, and we don't return before we have left the queue.
-                unsafe {
-                    me.word().joins(&place);
-                    w.queue_up(self, &place, who, want)
-                };
-                return Ok(First::Late);
-            }
-            if w.may_go(&self.shared, &want) {
-                return Ok(First::Go(w.state.take(&self.shared, &want)));
-            }
-            if let Err(due) = me.word().arm(accept) {
-                return Ok(First::Refused(due));
-            }
-            // SAFETY: it is pinned here, and we don't return before we have left the queue.
-            unsafe {
-                me.word().joins(&place);
-                w.queue_up(self, &place, who, want)
-            };
-            Ok(First::Queued)
-        })?;
-        match first {
-            First::Go(got) => return Ok(Ok(got)),
-            First::Refused(due) => return Ok(Err(RearmEnd::BeforeQueue(Ended::by(due)))),
-            First::Queued => {}
-            #[cfg(carrick_planted)]
-            First::Late => {
-                P::others_run(at);
-                // Whoever had the lock meanwhile has let it go, or this does.
-                self.hold(at, |_, _| {});
-                // Or somebody else was faster, and from now on it waits as everybody does.
-                me.word().accept_too(accept)
-            }
-        }
-        let mut deadline = until.deadline;
-        loop {
-            let sleeps = Sleeps::for_long::<P>();
-            #[cfg(carrick_planted)]
-            let sleeps = if wrong!(ARearmingSleepIsMarkedShort) {
-                sleeps.marked_short()
-            } else {
-                sleeps
-            };
-            sleep(at, me, deadline, sleeps);
-            let (won, due) = me.word().disarm();
-            let mut ended = match won {
-                Source::Gate => {
-                    let got = leaves(me, place, at);
-                    return Ok(Ok(must(got, "I3: a gate won, but left no result")));
-                }
-                Source::Clock => timed_out(me, deadline),
-                Source::Alert => {
-                    check(due.any(), "I3: an alert won, but none is due");
-                    Ended::by(due)
-                }
-            };
-            loop {
-                match rearm(at, ended) {
-                    ControlFlow::Break(final_end) => {
-                        let got = leaves(me, place, at);
-                        if let Some(got) = got {
-                            return Ok(Ok(got));
-                        }
-                        return Ok(Err(RearmEnd::AfterQueue(final_end)));
-                    }
-                    ControlFlow::Continue(next_deadline) => {
-                        match rearm_in_place(place, at, me, accept) {
-                            Rearm::Armed => {
-                                deadline = next_deadline;
-                                break;
-                            }
-                            Rearm::Granted(got) => {
-                                if !wrong!(AGrantedRearmKeepsItsPlace) {
-                                    // SAFETY: whoever granted it has taken it out of its queue.
-                                    unsafe { me.word().left(ptr::NonNull::from(place.get_ref())) }
-                                }
-                                return Ok(Ok(got));
-                            }
-                            Rearm::Refused(new_due) => {
-                                ended = Ended::by(new_due);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
     /// `goes` as for `wait_for`.
     pub(crate) fn wait_until<H: MayWaitForever, E>(
         &self,
@@ -1484,7 +1302,7 @@ impl<T: State, L: Spin, P: Platform> Gate<T, L, P> {
             Won::Another(_) => stop("I3: a wait without a set was won by one of it"),
         }))
     }
-    /// The same with a set beside the gate: the one body of every wait but [`wait_with_rearm`](Self::wait_with_rearm).
+    /// The same with a set beside the gate: the one body of every wait.
     #[expect(
         clippy::too_many_arguments,
         reason = "each kind of wait differs in one of them"
@@ -1704,19 +1522,6 @@ impl<T: State, L: Spin, P: Platform> Gate<T, L, P> {
         const { no_clock::<T>() }
         node(owner).enrol::<O, H>(at, owner.clone(), self, want)
     }
-    /// As [`Self::enrol`], but checks `keep(&state, &want)` under the gate's lock before
-    /// inserting. If `keep` returns `false`, the node is not inserted and `false` is returned.
-    pub fn enrol_if<O: Observer<T>, H: Level>(
-        &self,
-        at: &mut At<'_, H>,
-        owner: &O::Ref,
-        node: fn(&O) -> &Node<T, L, P>,
-        want: T::Want,
-        keep: impl FnOnce(&T, &T::Want) -> bool,
-    ) -> bool {
-        const { no_clock::<T>() }
-        node(owner).enrol_if::<O, H>(at, owner.clone(), self, want, keep)
-    }
     /// The node waits for nothing afterwards. If it was granted and [`Observer::granted`] hasn't
     /// been called yet, the result comes back here instead. One step decides which of the two gets
     /// it.
@@ -1831,6 +1636,9 @@ impl State for Clock {
     type Got = Ticks;
     const NAME: &'static str = "the clock";
     const TELLS_THE_TIME: bool = true;
+    fn cmp_want(a: &Ticks, b: &Ticks) -> Ordering {
+        a.cmp(b)
+    }
     fn ready(&self, _: &InOrder, deadline: &Ticks) -> bool {
         self.now >= *deadline
     }
@@ -2011,47 +1819,6 @@ pub(crate) fn leave<T: State, L: Spin, P: Platform, H: Level>(
         });
         if let Some(got) = left {
             return got;
-        }
-    }
-}
-
-/// Outcome of trying to re-arm a thread's word while its [`Place`] stays linked in its home gate.
-enum Rearm<G> {
-    Armed,
-    Granted(G),
-    Refused(Alerts),
-}
-
-/// Re-arms `me.word()` under `place.home()`'s lock (following any requeue) while `place` stays
-/// linked in that gate's queue.
-fn rearm_in_place<T: State, L: Spin, P: Platform, H: Level>(
-    place: Pin<&Place<T, L, P>>,
-    at: &mut At<'_, H>,
-    me: &Current<'_, P>,
-    accept: Alerts,
-) -> Rearm<T::Got> {
-    loop {
-        let home = place.home();
-        // SAFETY: as in `leave`.
-        let step = unsafe { &*home }.hold_raw(at, |_, _| {
-            if place.home() != home && !wrong!(StaleHome) {
-                return None;
-            }
-            // SAFETY: we hold the lock of its home.
-            let (linked, got) = (place.is_linked(), unsafe { place.inner(|i| i.got.take()) });
-            if let Some(got) = got {
-                return Some(Rearm::Granted(got));
-            }
-            if !linked {
-                stop("I3: a re-arming waiter left its queue without a result");
-            }
-            match me.word().arm_again(accept) {
-                Ok(()) => Some(Rearm::Armed),
-                Err(due) => Some(Rearm::Refused(due)),
-            }
-        });
-        if let Some(res) = step {
-            return res;
         }
     }
 }

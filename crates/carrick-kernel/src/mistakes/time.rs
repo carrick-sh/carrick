@@ -16,22 +16,6 @@ carrick_wire::mistakes! {
     EveryClockIsSlow => [
         "carrick-ladder each_clock_shows_its_time" says "how the parent ended",
         "carrick-ladder the_wall_clock_is_the_hosts" says "carrick's clock went on by"];
-    /// Wall-clock sleepers ignore the setting number, so moving the wall clock ahead wakes nobody.
-    WallNumberIgnored => [
-        "carrick-kernel model::wall::ships::a_setting_beside_going_to_sleep" says "a thread sleeps for ever"];
-    /// The wall-clock walk stops after the first chunk of 32 sleepers.
-    WallWalkStopsAtOneChunk => [
-        "carrick-kernel model::wall::a_walk_wakes_more_than_one_chunk" says "all 40 sleepers wake"];
-    /// `WallWaiters::is_over` returns false at rest, so every idle hold walks the whole wall-clock queue.
-    WallWaitersNeverOver => [
-        "carrick-kernel time::tests::a_thousand_sleepers_are_not_walked_at_rest"
-            says "idle hold walked the wall-clock queue"];
-    /// `WallWaiters::arm_wait` ignores a refusal from `enrol_if_current`, so a late waiter misses a clock setting.
-    WallRefusalIgnored => [
-        "carrick-kernel model::wall::many::arming_beside_two_settings"
-            says "missed a setting",
-        "carrick-kernel model::wall::ships::arming_beside_two_settings"
-            says "missed a setting"];
     /// The page has the old time of the wall, and the number of the new setting. So nobody ever mends it.
     SettingAndVersionAreReadApart => [
         "carrick-kernel model::clock_page::ships::the_wall_is_set_between_two_doors"

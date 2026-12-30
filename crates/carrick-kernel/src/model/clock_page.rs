@@ -8,15 +8,15 @@ use super::platform::{Atom, Loom, Seat, World, cpu, go, join, top, whole};
 use crate::{
     ClockPage,
     clock_page::{Shows, in_order},
-    time::{Now, Times, WallWaiters},
+    time::{Now, Times},
 };
-use carrick_sync::{At, Ended, Gate, ObjectL, Owed, Ticks, Top, Until};
-use carrick_wire::{Setting, Shared, WallClock, WallTime, WallVersion, low_half};
+use carrick_sync::{Ended, Gate, ObjectL, Owed, State, Ticks, Until};
+use carrick_wire::{Setting, Shared, WallClock, WallTime, low_half};
 use loom::sync::{
     Arc,
     atomic::{AtomicU32, AtomicU64, Ordering, fence},
 };
-use std::{num::NonZeroU64, ops::ControlFlow, time::Duration};
+use std::{num::NonZeroU64, time::Duration};
 
 scenarios! {
     a_sleep_ends_at_a_cpu_that_is_behind = sleep_ends_elsewhere::<SHIPS>, None, None;
@@ -27,7 +27,6 @@ scenarios! {
     two_hear_of_moments_in_any_order = two_hear_of_moments::<SHIPS>, None, None;
     another_process_begins_beside_a_sleep = another_process_begins::<SHIPS>, None, None;
     a_wake_beside_the_end_of_its_time = wake_beside_the_end::<SHIPS>, Some(3), Some(3);
-    a_sleep_that_was_prolonged_ends = prolonged::<SHIPS>, None, None;
     two_doors_beside_a_reader = two_doors::<SHIPS>, Some(3), Some(3);
     a_call_beside_a_door = call_beside_a_door::<SHIPS>, None, None;
     the_wall_is_set_between_two_doors = wall_between_doors::<SHIPS>, None, None;
@@ -140,6 +139,18 @@ impl<const SHIPS: bool> Machine<SHIPS> {
         self.page.now(Ticks(now)).0
     }
 }
+/// Whether somebody has told whoever sleeps there.
+struct Told(bool);
+impl State for Told {
+    type Shared = ();
+    type Want = ();
+    type Got = ();
+    const NAME: &'static str = "somebody to tell it";
+    fn ready(&self, (): &(), (): &()) -> bool {
+        self.0
+    }
+    fn take(&mut self, (): &(), (): &()) {}
+}
 /// The first thread of `world` sleeps until then, by the clock of the first CPU, and goes on at that one.
 fn sleeps<const SHIPS: bool>(
     world: &World<SHIPS>,
@@ -147,18 +158,13 @@ fn sleeps<const SHIPS: bool>(
     until: u64,
     goes_on_at: usize,
 ) {
-    let never = Gate::<WallWaiters, ObjectL, Loom<SHIPS>>::new(WallWaiters::new());
+    let never = Gate::<Told, ObjectL, Loom<SHIPS>>::new(Told(false));
     seat(world).moves_to.set(goes_on_at);
     let until = Until {
         deadline: Some(Ticks(until)),
         ..Until::default()
     };
-    let ended = never.wait(
-        &mut top(),
-        &world.me(0).owing(machine.owed),
-        WallVersion(0),
-        until,
-    );
+    let ended = never.wait(&mut top(), &world.me(0).owing(machine.owed), (), until);
     assert!(matches!(ended, Err(Ended::TimedOut)), "{ended:?}")
 }
 fn seat<const SHIPS: bool>(world: &World<SHIPS>) -> &Seat {
@@ -263,20 +269,18 @@ fn beside_a_sleep<const SHIPS: bool>(does: fn(&Owed<Loom<SHIPS>>, u64)) {
 fn wake_beside_the_end<const SHIPS: bool>() {
     let machine = Machine::<SHIPS>::new();
     let world = World::new();
-    let gate = Arc::new(Gate::<WallWaiters, ObjectL, Loom<SHIPS>>::new(
-        WallWaiters::new(),
-    ));
+    let gate = Arc::new(Gate::<Told, ObjectL, Loom<SHIPS>>::new(Told(false)));
     let end = FIRST + 100;
     let clock = go!([world] {
         let _ = world.clock(0).tick(&mut top(), Ticks(end + 5));
     });
-    let other = go!([gate] WallWaiters::wake_older(&gate, &mut top(), || WallVersion(2), |_| ()));
+    let other = go!([gate] gate.with(&mut top(), |told, _| told.0 = true));
     let until = Until {
         deadline: Some(Ticks(end)),
         ..Until::default()
     };
     let me = world.me(0).owing(machine.owed);
-    let ended = gate.wait(&mut top(), &me, WallVersion(0), until);
+    let ended = gate.wait(&mut top(), &me, (), until);
     machine.door(end - 30);
     match ended {
         Ok(_) => (),
@@ -285,29 +289,6 @@ fn wake_beside_the_end<const SHIPS: bool>() {
     }
     join(clock);
     join(other)
-}
-/// Its time is over, and it sleeps on until a later one, without leaving its line.
-fn prolonged<const SHIPS: bool>() {
-    let machine = Machine::<SHIPS>::new();
-    let world = World::new();
-    let never = Gate::<WallWaiters, ObjectL, Loom<SHIPS>>::new(WallWaiters::new());
-    let [first, end] = [FIRST + 50, FIRST + 100].map(Ticks);
-    let _ = world.clock(0).tick(&mut top(), Ticks(end.0 + 5));
-    let until = Until {
-        deadline: Some(first),
-        ..Until::default()
-    };
-    let mut later = Some(end);
-    let me = world.me(0).owing(machine.owed);
-    let goes_on = |_: &mut At<'_, Top>, why| match later.take() {
-        Some(later) => ControlFlow::Continue(Some(later)),
-        None => ControlFlow::Break(why),
-    };
-    let want = |_: &mut _, _: &mut At<'_, _>| Ok::<_, ()>(WallVersion(0));
-    let ended = never.wait_with_rearm(&mut top(), &me, until, want, goes_on);
-    assert!(ended.is_ok_and(|ended| ended.is_err()), "nobody wakes it");
-    machine.door(end.0 - 30);
-    assert!(machine.shows() >= end.0, "{EARLY}")
 }
 fn two_doors<const SHIPS: bool>() {
     let machine = Machine::<SHIPS>::new();

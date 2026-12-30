@@ -14,18 +14,19 @@
 //! **A walk is a moment.** It finds those who slept when it began, and nobody who comes later. So it ends, however fast others come.
 //!
 //! The scenarios in `model/by_key.rs` try it in every order.
+use crate::ByTheWall;
 use carrick_mem::Sys;
 use carrick_sync::{
-    At, Begins, Both, Crowd, Current, Ended, Gate, MaySleep, MayWaitForever, Meets, ObjectL,
-    Prompt, RearmEnd, Side, State, ToFind, Until, Walked,
+    Alerts, At, Begins, Both, Crowd, Current, Ended, Gate, MaySleep, MayWaitForever, Meets,
+    ObjectL, Prompt, Side, State, ToFind, Until, Walked, WatchSet, Watched, Won,
 };
-use carrick_wire::{Ticks, check, must, wrong};
+use carrick_wire::{check, must, wrong};
 use core::{
     convert::Infallible,
     fmt::Debug,
     hash::{Hash, Hasher},
     marker::PhantomData,
-    ops::ControlFlow,
+    pin::{Pin, pin},
     ptr,
 };
 
@@ -424,29 +425,46 @@ impl<K: SleepKey, M: SleepMark, S: Sys> Sleepers<K, M, S> {
             Ok(sleeps(bucket))
         })
     }
-    /// As [`Self::sleep`], but if a time or an alert ends the sleep, `rearm` may say until when it goes on. The thread keeps its place
-    /// meanwhile, wherever somebody has moved it.
+    /// As [`Self::sleep`], but no longer than until a time on the wall clock. It asks `look` first, and only then whether that time has come.
+    ///
+    /// The thread stays in the queue of its key until all is over, also if somebody sets the clock. So it misses no wake and no move.
     ///
     /// # Errors
     /// What `look` says.
-    pub fn sleep_rearm<H: MayWaitForever, N>(
+    pub fn sleep_by_the_wall<H: MayWaitForever, N>(
         &self,
         at: &mut At<'_, H>,
         me: &Current<'_, S>,
         whom: Whom<K, M>,
-        until: Until,
+        (by, accept): (&ByTheWall<S>, Alerts),
         look: impl FnOnce() -> Result<(), N>,
-        rearm: impl FnMut(&mut At<'_, H>, Ended) -> ControlFlow<Ended, Option<Ticks>>,
-    ) -> Result<Result<(), RearmEnd>, N> {
-        let sleeps = |bucket: &mut Bucket<K, M>, _: &mut At<'_, ObjectL>| {
-            look()?;
-            Ok(Waiter::Sleeps(Sleeps {
-                key: whom.key,
-                mark: whom.mark,
-                born: bucket.epoch,
-            }))
+    ) -> Result<Result<(), Ended>, N> {
+        let time = pin!(by.watch(me));
+        let time = time.as_ref();
+        let until = Until {
+            deadline: None,
+            accept,
         };
-        (self.of(&whom.key)).wait_with_rearm(at, me, until, sleeps, rearm)
+        let won = self
+            .of(&whom.key)
+            .wait_or_any(at, me, until, &OnlyOne(time), |bucket, _| {
+                look()?;
+                Ok(Waiter::Sleeps(Sleeps {
+                    key: whom.key,
+                    mark: whom.mark,
+                    born: bucket.epoch,
+                }))
+            })?;
+        Ok(won.and_then(|won| match won {
+            Won::This(()) => Ok(()),
+            Won::Another(_) => {
+                me.has_come(must(
+                    time.got(),
+                    "a time that has come says which tick it was",
+                ));
+                Err(Ended::TimedOut)
+            }
+        }))
     }
     /// Wakes at most so many of those who sleep like this, and says how many.
     pub fn wake<H: MaySleep>(
@@ -556,6 +574,14 @@ impl<K: SleepKey, M: SleepMark, S: Sys> Sleepers<K, M, S> {
             Ok([Some(first), second])
         })?;
         Ok(found(&walks))
+    }
+}
+
+/// A set of one.
+struct OnlyOne<'w, S: Sys>(Pin<&'w dyn Watched<S>>);
+impl<S: Sys> WatchSet<S> for OnlyOne<'_, S> {
+    fn nth(&self, n: usize) -> Option<Pin<&dyn Watched<S>>> {
+        (n == 0).then_some(self.0)
     }
 }
 

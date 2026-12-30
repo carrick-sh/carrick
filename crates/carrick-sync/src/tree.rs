@@ -29,6 +29,8 @@ impl Side {
 }
 /// What a queue and its places have for a tree.
 pub trait Order {
+    /// Then a look at the first who may not go is enough: nobody behind it may.
+    const IS_SORTED: bool;
     /// `()` in a queue without a tree. So nobody pays for one there.
     type InAPlace<N>: Default;
     /// The same, beside the queue's two ends.
@@ -42,6 +44,7 @@ pub trait Order {
 #[derive(Debug)]
 pub struct Unsorted;
 impl Order for Unsorted {
+    const IS_SORTED: bool = false;
     type InAPlace<N> = ();
     type Top<N> = ();
     fn branches<N>((): &mut ()) -> Option<&mut Branches<N>> {
@@ -58,6 +61,7 @@ impl Order for Unsorted {
 #[derive(Debug)]
 pub struct Sorted;
 impl Order for Sorted {
+    const IS_SORTED: bool = true;
     type InAPlace<N> = Branches<N>;
     type Top<N> = Tree<N>;
     fn branches<N>(its: &mut Branches<N>) -> Option<&mut Branches<N>> {

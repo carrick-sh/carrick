@@ -9,6 +9,7 @@ use carrick_ladder::{
     hosted::{launch_linux, stop},
 };
 use carrick_linux_abi::{FromArg, x86_64::*};
+use carrick_sync::Alerts;
 use carrick_wire::{Count, bytes_of};
 use core::iter;
 use std::{vec, vec::Vec};

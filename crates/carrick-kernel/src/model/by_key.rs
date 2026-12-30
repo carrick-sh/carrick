@@ -4,16 +4,10 @@
 //! only the gate's lock says what a sleeper sees. What a personality makes of a key is no matter here: its own scenarios and programs ask
 //! about that. Each hold looks at one sleeper ([`LOOKS_AT_ONCE`](carrick_mem::Sys::LOOKS_AT_ONCE)), so a walk past two has two holds.
 use super::platform::{Loom, Seat, World, cpu, go, join, set_wait_once, top, whole};
-use crate::{
-    GATES, HowMany, Moves, Secret, SleepGate, SleepMark, Sleepers, WALL_CLOCK_ALERT, WakeTwo, Whom,
-};
-use carrick_sync::{Alerts, At, Current, Ended, RearmEnd, Top, Until, Word};
+use crate::{GATES, HowMany, Moves, Secret, SleepGate, SleepMark, Sleepers, WakeTwo, Whom};
+use carrick_sync::{Alerts, Current, Ended, Until, Word};
 use carrick_wire::{Ticks, wrong};
-use core::{
-    convert::Infallible,
-    ops::ControlFlow::{Break, Continue},
-    ptr,
-};
+use core::{convert::Infallible, ptr};
 use loom::sync::atomic::{
     AtomicU32, AtomicUsize,
     Ordering::{Acquire, Relaxed, Release},
@@ -38,8 +32,6 @@ scenarios! {
     a_killed_waker_finishes_and_passes_the_turn = a_killed_waker_finishes_and_passes_the_turn::<SHIPS>, Some(2);
     a_move_holds_the_second_gates_turn = a_move_holds_the_second_gates_turn::<SHIPS>, Some(2);
     two_turns_keep_one_order = two_turns_keep_one_order::<SHIPS>, Some(1);
-    a_wake_counts_a_rearming_sleeper = a_wake_counts_a_rearming_sleeper::<SHIPS>, Some(2);
-    a_requeue_moves_a_rearming_sleeper = a_requeue_moves_a_rearming_sleeper::<SHIPS>, Some(2);
     the_place_leaves_where_a_walk_goes_on = the_place_leaves_where_a_walk_goes_on::<SHIPS>, Some(2);
     a_move_to_its_own_key_ends = a_move_to_its_own_key_ends::<SHIPS>, Some(2);
     a_walk_beside_one_that_wakes_and_moves = a_walk_beside_one_that_wakes_and_moves::<SHIPS>, Some(2);
@@ -149,45 +141,6 @@ impl<const SHIPS: bool> Memory<SHIPS> {
             return Slept::AnotherNumber;
         }
         self.sleeps_at(who, key, 0, Bits::ALL, FOREVER)
-    }
-    /// Sleeps at `HERE` while the number is 0, and sleeps on if the wall clock is set.
-    fn sleeps_on(&self, who: usize) -> Slept {
-        let me = self.me(who);
-        let until = Until {
-            deadline: None,
-            accept: Alerts::NONE.with(WALL_CLOCK_ALERT),
-        };
-        let whom = Whom {
-            key: HERE,
-            mark: Bits::ALL,
-        };
-        let look = || {
-            if self.number.load(Relaxed) != 0 {
-                return Err(AnotherNumber);
-            }
-            self.entered.fetch_add(1, Release);
-            Ok(())
-        };
-        let rearm = |_: &mut At<'_, Top>, ended| match ended {
-            Ended::Attention(a)
-                if a.alerts().has(WALL_CLOCK_ALERT)
-                    && a.alerts().without(WALL_CLOCK_ALERT) == Alerts::NONE =>
-            {
-                let _ = me.word().take_alert(WALL_CLOCK_ALERT);
-                Continue(None)
-            }
-            other @ (Ended::Killed(_) | Ended::Attention(_) | Ended::TimedOut) => Break(other),
-        };
-        let slept = (self.table).sleep_rearm(&mut top(), &me, whom, until, look, rearm);
-        match slept {
-            Ok(Ok(())) => Slept::Woken,
-            Ok(Err(RearmEnd::BeforeQueue(why) | RearmEnd::AfterQueue(why))) => match why {
-                Ended::TimedOut => Slept::TooLong,
-                Ended::Killed(_) => Slept::Killed,
-                Ended::Attention(_) => Slept::AnotherNumber,
-            },
-            Err(AnotherNumber) => Slept::AnotherNumber,
-        }
     }
     /// Sleeps at `HERE`.
     fn sleeps(&self, who: usize, expected: u32, bits: Bits, until: Until) -> Slept {
@@ -710,61 +663,6 @@ fn two_turns_keep_one_order<const SHIPS: bool>() {
     it.wakes(THERE, Bits::ALL, u32::MAX);
     for s in both {
         assert_eq!(join(s), Slept::Woken);
-    }
-}
-/// A wake that meets a `wait_with_rearm` sleeper after `WALL_CLOCK_ALERT` and before `rearm_in_place`
-/// must count it as woken (`woken == 1`) rather than returning `0` while the sleeper wakes.
-fn a_wake_counts_a_rearming_sleeper<const SHIPS: bool>() {
-    let it = Memory::<SHIPS>::new();
-    let sleeper = go!([it] it.sleeps_on(0));
-    loom::thread::yield_now();
-    if it.entered.load(Acquire) == 0 {
-        it.stores(1);
-        it.wakes_as(1, HERE, Bits::ALL, 1);
-        let _ = join(sleeper);
-        return;
-    }
-    let wall = go!([it] {
-        it.world.word[0].post(&mut top(), WALL_CLOCK_ALERT);
-    });
-    let woken = it.wakes_as(2, HERE, Bits::ALL, 1);
-    join(wall);
-    let end = join(sleeper);
-    match end {
-        Slept::Woken => assert_eq!(woken, 1, "a wake must count a rearming sleeper as woken"),
-        Slept::AnotherNumber => assert_eq!(woken, 0, "before-queue alert never entered queue"),
-        other @ (Slept::TooLong | Slept::Killed) => panic!("unexpected end: {other:?}"),
-    }
-}
-/// A move that meets a `wait_with_rearm` sleeper after `WALL_CLOCK_ALERT` and before `rearm_in_place`
-/// must move it to `THERE` (`moved == 1`) so a subsequent wake on `THERE` wakes it (`woken == 1`).
-fn a_requeue_moves_a_rearming_sleeper<const SHIPS: bool>() {
-    let it = Memory::<SHIPS>::new();
-    let sleeper = go!([it] it.sleeps_on(0));
-    loom::thread::yield_now();
-    if it.entered.load(Acquire) == 0 {
-        it.stores(1);
-        it.wakes_as(1, HERE, Bits::ALL, 1);
-        let _ = join(sleeper);
-        return;
-    }
-    let wall = go!([it] {
-        it.world.word[0].post(&mut top(), WALL_CLOCK_ALERT);
-    });
-    let moved = it.moves_between(2, HERE, THERE, 0).expect("no store");
-    let woken = it.wakes_as(2, THERE, Bits::ALL, 1);
-    join(wall);
-    let end = join(sleeper);
-    match end {
-        Slept::Woken => {
-            assert_eq!(moved, 1, "a move must move a rearming sleeper");
-            assert_eq!(woken, 1, "a wake at THERE must count the moved sleeper");
-        }
-        Slept::AnotherNumber => {
-            assert_eq!(moved, 0, "before-queue alert never entered queue");
-            assert_eq!(woken, 0, "before-queue alert never entered queue");
-        }
-        other @ (Slept::TooLong | Slept::Killed) => panic!("unexpected end: {other:?}"),
     }
 }
 /// A walk past two has stopped at the second one, whose time ends just then. So it leaves the queue between the walk's two holds, or it is woken.

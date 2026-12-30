@@ -14,17 +14,17 @@ use crate::{
 };
 use carrick_arch::{Access, Arch, Refused, Rights, UserOp, UserVa};
 use carrick_kernel::{
-    ContainerNr, Cx, GATES, HowMany, Kinds, Moment, Moves, SleepGate, SleepMark, Sleepers,
-    WALL_CLOCK_ALERT, WakeTwo, Whom,
+    ContainerNr, Cx, GATES, HowMany, Kinds, Moment, Moves, SleepGate, SleepMark, Sleepers, WakeTwo,
+    Whom,
 };
 use carrick_linux_abi::{
     Errno, FutexAmong, FutexBits, FutexChange, FutexCommand, FutexCount, FutexFound, FutexNumber,
     FutexOperation, Pid, TimeSpec,
 };
 use carrick_mem::{AccessError, ObjectPlace, Space, SpaceNr, Sys, TakeError, TouchError, Whose};
-use carrick_sync::{Alerts, At, Current, Ended, MaySleep, Top, Until};
-use carrick_wire::{Ticks, WallDeadline, WallTime, must, wrong};
-use retry::{RetryLook, WaitEnd, finish_plain, finish_rearm};
+use carrick_sync::{At, Current, MaySleep, Top, Until};
+use carrick_wire::{Ticks, WallTime, must, wrong};
+use retry::{RetryLook, WaitEnd, finishes};
 
 mod retry;
 #[cfg(test)]
@@ -403,7 +403,7 @@ fn wait<S: Sys>(
                         },
                         look,
                     )
-                    .map(|r| finish_plain(r, prev_look)),
+                    .map(|r| finishes(r, prev_look)),
                 FutexTime::Moment(deadline) => me
                     .futexes()
                     .0
@@ -417,55 +417,14 @@ fn wait<S: Sys>(
                         },
                         look,
                     )
-                    .map(|r| finish_plain(r, prev_look)),
+                    .map(|r| finishes(r, prev_look)),
                 FutexTime::Wall(wall) => {
-                    let kernel = cx.kernel();
-                    let thread = cx.thread();
-                    let _guard = kernel.enter_wall_wait();
-                    let wall_deadline = kernel.arm_wall_wait(&mut cx.at, thread, wall);
-                    // Preserve EAGAIN-before-ETIMEDOUT: if already reached, still check `look()`
-                    // under the bucket lock with an immediate deadline (Ticks(0)).
-                    let deadline = match wall_deadline {
-                        WallDeadline::Reached => Some(Ticks(0)),
-                        WallDeadline::At(tick) => Some(tick),
-                        WallDeadline::Never => None,
-                    };
-                    let until = Until {
-                        deadline,
-                        accept: signal::until_a_signal().accept.with(WALL_CLOCK_ALERT),
-                    };
-                    let word = cx.me.word();
-                    let result = me.futexes().0.sleep_rearm(
-                        &mut cx.at,
-                        &cx.me,
-                        whom,
-                        until,
-                        look,
-                        |at, ended| {
-                            use core::ops::ControlFlow::{Break, Continue};
-                            let should_recheck = match &ended {
-                                Ended::TimedOut => !wrong!(AWallSleepNeverLooksAgain),
-                                Ended::Attention(attention) => {
-                                    let bits = attention.alerts();
-                                    bits.has(WALL_CLOCK_ALERT)
-                                        && bits.without(WALL_CLOCK_ALERT) == Alerts::NONE
-                                }
-                                Ended::Killed(_) => false,
-                            };
-                            if !should_recheck {
-                                return Break(ended);
-                            }
-                            let _ = word.take_alert(WALL_CLOCK_ALERT);
-                            kernel.withdraw_wall_wait(at, thread);
-                            match kernel.arm_wall_wait(at, thread, wall) {
-                                WallDeadline::Reached => Break(Ended::TimedOut),
-                                WallDeadline::At(tick) => Continue(Some(tick)),
-                                WallDeadline::Never => Continue(None),
-                            }
-                        },
-                    );
-                    kernel.withdraw_wall_wait(&mut cx.at, thread);
-                    result.map(|r| finish_rearm(r, prev_look))
+                    let by = cx.by_the_wall(wall);
+                    let accept = signal::until_a_signal().accept;
+                    me.futexes()
+                        .0
+                        .sleep_by_the_wall(&mut cx.at, &cx.me, whom, (&by, accept), look)
+                        .map(|r| finishes(r, prev_look))
                 }
             };
             match result {

@@ -1,7 +1,7 @@
 //! Threads, and what kernel code running on one can reach.
 use crate::{
     ContainerNr, CpuSet, First, Kernel, Kill, LeftAt, Moved, Process, Seat, ThisCpu, ThreadRole,
-    Trouble, WallWaiters, drain_here, finishes,
+    Trouble, drain_here, finishes,
     picker::picks,
     process::{Borrowed, Goes, Lent, Sole},
     trace::{count, trace},
@@ -16,7 +16,7 @@ use carrick_mem::{
 };
 use carrick_sync::{
     Alert, Alerts, At, AtomPtr, AtomU64, Current, Drain, Gate, Keep, Killed, Law, Level, Locked,
-    MembersL, Node, ObjectL, Observer, Top, Word,
+    MembersL, ObjectL, Top, Word,
 };
 use carrick_wire::{
     Count, Doing, End, Errand, Event, Out, Racy, Stumble, ThreadMap, check, index, must, wrong,
@@ -47,10 +47,6 @@ impl ThreadId {
     }
 }
 
-/// Alert bit posted when the host advances the wall clock while a thread sleeps on a
-/// `CLOCK_REALTIME` deadline inside another gate (such as `futex`).
-pub const WALL_CLOCK_ALERT: Alert = Alert::new(3);
-
 /// Its stack belongs to the scheduler, which takes it back once the thread has left it for good.
 pub struct Thread<S: Sys> {
     id: ThreadId,
@@ -64,8 +60,6 @@ pub struct Thread<S: Sys> {
     pub(crate) space: S::Ptr<Space<S>>,
     /// While a child has that space, the thread waits here: [`Cx::has_it_back`].
     pub(crate) lent: Gate<Lent, ObjectL, S>,
-    /// Observer node enrolled in [`Kernel::wall_waiters`] during a wall-clock sleep in another gate.
-    pub(crate) wall_node: Node<WallWaiters, ObjectL, S>,
     /// What it has to give back to such a thread of another process.
     pub(crate) loan: Locked<Borrowed<S>, ObjectL, S>,
     /// 1 while it waits for memory that is on its way back. Only the thread changes it, and whoever queues it reads it.
@@ -159,12 +153,6 @@ impl<S: Sys> Law for NotYet<S> {
     /// Nothing waits for it.
     fn settle<L: Level>(&mut self, _: &mut At<'_, L>) {}
 }
-impl<S: Sys> Observer<WallWaiters> for Thread<S> {
-    type Ref = Ref<Self>;
-    fn granted(this: &Ref<Self>, at: &mut At<'_, Drain>, (): ()) {
-        this.word.post(at, WALL_CLOCK_ALERT)
-    }
-}
 impl<S: Sys> Pooled for Thread<S> {
     fn last(&mut self, at: &mut At<'_, Drain>) {
         // The model needs this first: its `unused_stack` says why.
@@ -199,7 +187,6 @@ impl<S: Sys> Thread<S> {
             begin: Locked::new(NotYet(None)),
             space: S::Ptr::new(null_mut()),
             lent: Gate::new(Lent(false)),
-            wall_node: Node::new(),
             loan: Locked::new(Borrowed::NOTHING),
             wants_memory: S::U64::new(0),
             has_fault: S::U64::new(0),
@@ -611,15 +598,6 @@ impl<'a, S: Sys> Cx<'a, S> {
                 .map_err(NotTaken::from)
         })?;
         Ok(must(all.filled(), "each portion has come"))
-    }
-    /// Withdraws this thread's wall-clock observer and clears any pending [`WALL_CLOCK_ALERT`]
-    /// without disturbing other alerts (such as signals).
-    pub fn withdraw_wall_wait(&mut self) {
-        let _ = self
-            .kernel()
-            .wall_waiters()
-            .withdraw(&mut self.at, &self.thread.wall_node);
-        let _ = self.me.word().take_alert(WALL_CLOCK_ALERT);
     }
     /// The one that the process has now. The thread's count on the old one goes after that.
     pub(crate) fn enter_new_space(&mut self) {

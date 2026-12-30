@@ -225,7 +225,7 @@ fn killed_beside_a_ring<const SHIPS: bool>() {
     let one = go!([it] {
         let me = it.world.me(0);
         let ended = it.wall.gate().wait(&mut top(), &me, WallTime(5), Until::default());
-        assert!(matches!(ended, Ok(()) | Err(Ended::Killed(_))), "{ended:?}")
+        assert!(matches!(ended, Ok(_) | Err(Ended::Killed(_))), "{ended:?}")
     });
     let kill = go!([it] {
         has_the_second_clock();
@@ -246,7 +246,7 @@ struct Bell<const SHIPS: bool> {
 }
 impl<const SHIPS: bool> Observer<Its<SHIPS>> for Bell<SHIPS> {
     type Ref = Ref<Self>;
-    fn granted(this: &Ref<Self>, _: &mut At<'_, Drain>, (): ()) {
+    fn granted(this: &Ref<Self>, _: &mut At<'_, Drain>, _: Ticks) {
         this.rung.fetch_add(1, SeqCst);
     }
 }
@@ -331,7 +331,7 @@ fn gone_costs_a_look<const SHIPS: bool>() {
             Ok::<_, Infallible>(())
         };
         let Ok(ended) = it.wall.gate().wait_unless(&mut top(), &me, WallTime(4), Until::default(), comes);
-        assert!(matches!(ended, Ok(()) | Err(Ended::Killed(_))), "{ended:?}")
+        assert!(matches!(ended, Ok(_) | Err(Ended::Killed(_))), "{ended:?}")
     });
     NOW.swap(5, SeqCst);
     let was_there = it.wall.gate().with(&mut top(), |_, at| {

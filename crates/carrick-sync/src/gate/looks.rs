@@ -20,18 +20,7 @@ use std::{
 std::thread_local! {
     static LOOKS: Cell<u32> = const { Cell::new(0) };
     static PAUSES: Cell<u32> = const { Cell::new(0) };
-    static INSERT_STEPS: Cell<usize> = const { Cell::new(0) };
     static LIST: DrainList = const { DrainList::new() };
-}
-/// Somebody compared one place during a sorted queue insertion.
-pub(crate) fn insert_step() {
-    INSERT_STEPS.set(INSERT_STEPS.get() + 1);
-}
-/// How many sorted insertion comparisons that takes on this thread.
-fn insert_steps(f: impl FnOnce()) -> usize {
-    INSERT_STEPS.set(0);
-    f();
-    INSERT_STEPS.take()
 }
 /// How many looks that takes.
 fn looks(f: impl FnOnce()) -> u32 {
@@ -409,18 +398,17 @@ fn a_sorted_queue_stops_at_the_first_not_ready() {
         walking: bool,
     }
     impl State for Versioned {
-        type Shared = ();
+        type Shared = crate::InOrder;
         type Want = u32;
         type Got = ();
         const NAME: &'static str = "a sorted queue";
-        const SORTED: bool = true;
         fn cmp_want(a: &u32, b: &u32) -> core::cmp::Ordering {
             a.cmp(b)
         }
-        fn ready(&self, _: &(), want: &u32) -> bool {
+        fn ready(&self, _: &crate::InOrder, want: &u32) -> bool {
             *want < self.latest
         }
-        fn take(&mut self, _: &(), _: &u32) {}
+        fn take(&mut self, _: &crate::InOrder, _: &u32) {}
         fn is_over(&self) -> bool {
             !self.walking
         }
@@ -442,127 +430,6 @@ fn a_sorted_queue_stops_at_the_first_not_ready() {
     );
     all.iter().for_each(|one| one.is_told());
     assert_eq!(all.iter().filter(|one| one.as_ref().goes()).count(), 0);
-}
-
-/// Enrolling a late waiter with an older version via `enrol_if` rejects it in 0 insert steps
-/// instead of walking backwards past all newer waiters.
-#[test]
-fn a_late_old_waiter_does_not_walk_a_sorted_queue() {
-    use std::sync::Arc;
-
-    #[derive(Default)]
-    struct Versioned {
-        latest: u32,
-    }
-    impl State for Versioned {
-        type Shared = ();
-        type Want = u32;
-        type Got = ();
-        const NAME: &'static str = "a sorted queue";
-        const SORTED: bool = true;
-        fn cmp_want(a: &u32, b: &u32) -> core::cmp::Ordering {
-            a.cmp(b)
-        }
-        fn ready(&self, _: &(), _want: &u32) -> bool {
-            // Simulate a walk paused between chunks: nobody wakes yet.
-            false
-        }
-        fn take(&mut self, _: &(), _: &u32) {}
-        fn is_over(&self) -> bool {
-            true
-        }
-    }
-    struct Ref<T>(Arc<T>);
-    impl<T> Clone for Ref<T> {
-        fn clone(&self) -> Self {
-            Ref(self.0.clone())
-        }
-    }
-    impl<T> Deref for Ref<T> {
-        type Target = T;
-        fn deref(&self) -> &T {
-            &self.0
-        }
-    }
-    // SAFETY: `Arc::into_raw`/`Arc::from_raw` keep the object pinned in place.
-    unsafe impl<T: Send + Sync> crate::Keep<T> for Ref<T> {
-        fn into_raw(self) -> ptr::NonNull<T> {
-            // SAFETY: `Arc::into_raw` is always non-null.
-            unsafe { ptr::NonNull::new_unchecked(Arc::into_raw(self.0).cast_mut()) }
-        }
-        unsafe fn from_raw(raw: ptr::NonNull<T>) -> Self {
-            // SAFETY: paired with `into_raw`.
-            Ref(unsafe { Arc::from_raw(raw.as_ptr()) })
-        }
-    }
-    struct Waiter(Node<Versioned, ObjectL, Alone>);
-    impl Observer<Versioned> for Waiter {
-        type Ref = Ref<Waiter>;
-        fn granted(_: &Ref<Waiter>, _: &mut At<'_, Drain>, (): ()) {}
-    }
-
-    let gate: Gate<Versioned, ObjectL, Alone> = Gate::new(Versioned { latest: 1 });
-    let mut at = top();
-    let old = Ref(Arc::new(Waiter(Node::new())));
-    gate.enrol(&mut at, &old, |w: &Waiter| &w.0, 0);
-    let newer: Vec<_> = (0..MANY)
-        .map(|_| {
-            let w = Ref(Arc::new(Waiter(Node::new())));
-            gate.enrol(&mut at, &w, |w: &Waiter| &w.0, 1);
-            w
-        })
-        .collect();
-
-    // A stale waiter (version 0 < latest 1) checked via `enrol_if` does not enter or walk.
-    let late = Ref(Arc::new(Waiter(Node::new())));
-    let mut inserted = true;
-    let stale_steps = insert_steps(|| {
-        inserted = gate.enrol_if(
-            &mut at,
-            &late,
-            |w: &Waiter| &w.0,
-            0,
-            |v, want| *want >= v.latest,
-        );
-    });
-    assert!(!inserted, "stale waiter must not be inserted");
-    assert_eq!(stale_steps, 0, "stale waiter must take 0 insert steps");
-    assert_eq!(gate.withdraw(&mut at, &late.0.0), None);
-
-    // A current waiter (version 1 == latest 1) inserts at the tail in O(1) steps.
-    let fresh = Ref(Arc::new(Waiter(Node::new())));
-    let mut inserted = false;
-    let fresh_steps = insert_steps(|| {
-        inserted = gate.enrol_if(
-            &mut at,
-            &fresh,
-            |w: &Waiter| &w.0,
-            1,
-            |v, want| *want >= v.latest,
-        );
-    });
-    assert!(inserted, "current waiter must be inserted");
-    assert!(
-        fresh_steps <= 2,
-        "current waiter took {fresh_steps} insert steps (limit 2)"
-    );
-
-    // Without `enrol_if`, inserting version 0 walks past every newer waiter.
-    let unguarded = Ref(Arc::new(Waiter(Node::new())));
-    let unguarded_steps = insert_steps(|| {
-        gate.enrol(&mut at, &unguarded, |w: &Waiter| &w.0, 0);
-    });
-    assert!(
-        unguarded_steps >= MANY,
-        "expected unguarded stale insert to walk past {MANY} newer waiters, got {unguarded_steps}"
-    );
-
-    let _ = gate.withdraw(&mut at, &old.0.0);
-    let _ = gate.withdraw(&mut at, &fresh.0.0);
-    let _ = gate.withdraw(&mut at, &unguarded.0.0);
-    for w in &newer {
-        let _ = gate.withdraw(&mut at, &w.0.0);
-    }
 }
 
 // ---- against a list -----------------------------------------------------------------------------
@@ -932,23 +799,22 @@ fn whoever_comes_to_a_long_clock_looks_at_few() {
 
 /// A queue in the order of what they want: whoever wants less goes in front of those who are there.
 #[derive(Default)]
-struct InOrder;
-impl State for InOrder {
-    type Shared = ();
+struct Shorter;
+impl State for Shorter {
+    type Shared = InOrder;
     type Want = u32;
     type Got = ();
     const NAME: &'static str = "a queue in order";
-    const SORTED: bool = true;
     fn cmp_want(a: &u32, b: &u32) -> core::cmp::Ordering {
         a.cmp(b)
     }
-    fn ready(&self, _: &(), _: &u32) -> bool {
+    fn ready(&self, _: &InOrder, _: &u32) -> bool {
         false
     }
-    fn take(&mut self, _: &(), _: &u32) {}
+    fn take(&mut self, _: &InOrder, _: &u32) {}
 }
 /// An object of that queue.
-struct Placed(Node<InOrder, ObjectL, Alone>);
+struct Placed(Node<Shorter, ObjectL, Alone>);
 #[derive(Clone)]
 struct CountedToo(Arc<Placed>);
 impl Deref for CountedToo {
@@ -967,14 +833,14 @@ unsafe impl Keep<Placed> for CountedToo {
         CountedToo(unsafe { Arc::from_raw(raw.as_ptr()) })
     }
 }
-impl Observer<InOrder> for Placed {
+impl Observer<Shorter> for Placed {
     type Ref = CountedToo;
     fn granted(_: &CountedToo, _: &mut At<'_, Drain>, _: ()) {}
 }
 /// An object waits, and a thread goes to the front of the queue. The object is still in it.
 #[test]
 fn an_object_leaves_behind_a_new_first_one() {
-    let gate = Kept::new(Gate::<InOrder, ObjectL, Alone>::new(InOrder));
+    let gate = Kept::new(Gate::<Shorter, ObjectL, Alone>::new(Shorter));
     let object = CountedToo(Arc::new(Placed(Node::new())));
     let thread = Kept::new([Sleeper::new()]);
     gate.enrol(&mut top(), &object, |it: &Placed| &it.0, 2);

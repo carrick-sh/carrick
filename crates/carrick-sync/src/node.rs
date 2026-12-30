@@ -147,28 +147,12 @@ impl<T: State, L: Spin, P: Platform> Node<T, L, P> {
         gate: &Gate<T, L, P>,
         want: T::Want,
     ) {
-        let _ = self.enrol_if::<O, H>(at, owner, gate, want, |_, _| true);
-    }
-    /// As [`Self::enrol`], but checks `keep(&state, &want)` under the gate's lock before
-    /// inserting. If `keep` returns `false`, returns `false` without touching the node or queue.
-    pub(crate) fn enrol_if<O: Observer<T>, H: Level>(
-        &self,
-        at: &mut At<'_, H>,
-        owner: O::Ref,
-        gate: &Gate<T, L, P>,
-        want: T::Want,
-        keep: impl FnOnce(&T, &T::Want) -> bool,
-    ) -> bool {
         const { crate::gate::has_no_line::<T>() };
         #[cfg(carrick_planted)]
         let looked =
             wrong!(ObjectChecksThenEnrols) && !gate.hold(at, |w, _| w.may_go(gate.shared(), &want));
-        let mut owner = Some(owner);
-        let (enrolled_ok, old) = gate.hold_raw(at, |w, at| {
-            if !keep(&w.state, &want) {
-                return (false, None);
-            }
-            let count = Count::of::<O>(crate::must(owner.take(), "keep runs at most once"));
+        let old = gate.hold_raw(at, |w, at| {
+            let count = Count::of::<O>(owner);
             #[cfg(carrick_planted)]
             if wrong!(NodeTakesNoCount) {
                 // SAFETY: none. That's the mistake.
@@ -199,13 +183,12 @@ impl<T: State, L: Spin, P: Platform> Node<T, L, P> {
                 // SAFETY: it has just joined, and nothing below uses it.
                 unsafe { w.goes_as_it_comes(gate.shared(), at, NonNull::from(&self.place)) }
             }
-            (true, old)
+            old
         });
         // One count is enough, and it is the new owner's.
         if let Some(old) = old {
             old.spend(None)
         }
-        enrolled_ok
     }
 
     /// Takes it out of the queue of `gate`, or takes back a result that isn't handed over yet.

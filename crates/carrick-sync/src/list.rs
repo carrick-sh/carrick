@@ -17,7 +17,7 @@ use core::{
     sync::atomic::{AtomicU64, Ordering::Relaxed},
 };
 
-/// How a place stands: in a queue or in none, which queue that is, and whether its wait may [begin anew](Place::new_rearmable) there.
+/// How a place stands: in a queue or in none, and which queue that is.
 ///
 /// **The queue's number is for the [objects](Node) that wait there.** No two queues ever have the same, and one that has been empty is another queue
 /// from then on. An object has it from when it joins, and so has the first place in its queue, whoever waits there: whoever leaves as the first
@@ -31,15 +31,11 @@ use core::{
 struct Stands(AtomicU64);
 impl Stands {
     const LINKED: u64 = 1;
-    const REARMABLE: u64 = 2;
-    const FLAGS: u64 = Self::LINKED | Self::REARMABLE;
+    const FLAGS: u64 = Self::LINKED;
     /// The number of no queue.
     const NONE: u64 = 0;
-    fn nowhere(rearm: Rearm) -> Self {
-        Stands(AtomicU64::new(match rearm {
-            Rearm::No => 0,
-            Rearm::Yes => Self::REARMABLE,
-        }))
+    fn nowhere() -> Self {
+        Stands(AtomicU64::new(0))
     }
     fn has(&self, flag: u64) -> bool {
         self.0.load(Relaxed) & flag != 0
@@ -120,20 +116,8 @@ enum InAWait {
     After(Option<NonNull<dyn Look>>),
 }
 
-enum Rearm {
-    No,
-    Yes,
-}
-
 impl<T: State, L: Spin, P: Platform> Place<T, L, P> {
     pub fn new() -> Self {
-        Self::make(Rearm::No)
-    }
-    /// For `wait_with_rearm`: a wake or a move to another gate still counts this one while it sets its alarm anew.
-    pub fn new_rearmable() -> Self {
-        Self::make(Rearm::Yes)
-    }
-    fn make(rearm: Rearm) -> Self {
         let inner = Inner {
             prev: ptr::null(),
             next: ptr::null(),
@@ -146,14 +130,11 @@ impl<T: State, L: Spin, P: Platform> Place<T, L, P> {
         };
         Place {
             home: AtomPtr::new(ptr::null_mut()),
-            stands: Stands::nowhere(rearm),
+            stands: Stands::nowhere(),
             inner: Slot::new(inner),
             wait: Slot::new(None),
             _pin: PhantomPinned,
         }
-    }
-    pub fn is_rearmable(&self) -> bool {
-        self.stands.has(Stands::REARMABLE)
     }
     /// Whether it's in its home's queue. For whoever has that lock.
     pub fn is_linked(&self) -> bool {

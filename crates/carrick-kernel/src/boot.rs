@@ -3,6 +3,7 @@
     clippy::disallowed_types,
     reason = "it says that the kernel is there, before there is a lock"
 )]
+use crate::wall::KernelWall;
 use crate::{
     AllIdle, Begin, Channel, Checker, Container, Copied, Ground, Kinds, Owners, Process, Program,
     Requests, Seat, ThisCpu, Thread, ThreadId,
@@ -20,8 +21,7 @@ use crate::{
 use carrick_arch::{Arch, CpuId, Frame, Gpa, KernelStack, PAGE, Ticks};
 use carrick_mem::{Memory, PocketSize, Pool, Pooled, Ref, Sys, TakeError};
 use carrick_sync::{
-    Apart, At, ChangeL, CpuL, Current, Drain, Gate, Law, Level, Locked, MembersL, ObjectL,
-    SpinLock, Top,
+    Apart, At, ChangeL, CpuL, Current, Drain, Law, Level, Locked, MembersL, ObjectL, SpinLock, Top,
 };
 use carrick_wire::{
     BootRecord, Count, CrashRecord, KERNEL_NEEDS, MAX_CPUS, Out, Seed, SlotTable, ThreadMap,
@@ -172,7 +172,7 @@ pub struct Kernel<S: Sys> {
     last: Locked<LastId, ObjectL, S>,
     random: &'static Random<S>,
     pub(crate) times: Times,
-    pub(crate) wall_waiters: Gate<crate::time::WallWaiters, ObjectL, S>,
+    pub(crate) wall: &'static KernelWall<S>,
     pub(crate) sched: &'static Scheduler<S>,
 }
 /// What the scheduler does for the others. A personality doesn't know which machine it runs on, and it launches
@@ -285,6 +285,8 @@ impl<S: Sys> Kernel<S> {
     ) -> Result<Self, TakeError> {
         let mut all = Kinds::new(random, times.hz);
         kinds(&mut all, at)?;
+        let wall = S::memory().keep(at, KernelWall::new(times, S::A::now))?;
+        wall.begins(&mut at.lend());
         Ok(Kernel {
             kinds: all,
             containers: pool::<S, _>(at)?,
@@ -300,7 +302,7 @@ impl<S: Sys> Kernel<S> {
             }),
             random,
             times,
-            wall_waiters: Gate::new(crate::time::WallWaiters::new()),
+            wall,
             sched,
         })
     }

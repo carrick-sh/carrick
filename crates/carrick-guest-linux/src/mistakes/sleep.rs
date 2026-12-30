@@ -21,7 +21,4 @@ carrick_wire::mistakes! {
     /// A handler ends a sleep, and the program hears that all of it is left. So whoever goes on sleeping sleeps too long.
     WhatIsLeftIsWhatWasAsked => [
         "carrick-ladder sleeping::a_handler_ends_a_sleep_and_says_what_is_left" says "nanosleep, with SA_RESTART: how the parent ended"];
-    /// The wall clock was set back while a program slept until a wall-clock time, and it wakes at the old tick without looking again.
-    AWallSleepNeverLooksAgain => [
-        "carrick-ladder sleeping::a_wall_sleep_looks_at_the_clock_again" says "woke before the wall clock reached it"];
 }

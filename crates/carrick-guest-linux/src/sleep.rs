@@ -11,7 +11,7 @@ use carrick_kernel::{Cx, Moment};
 use carrick_linux_abi::{ClockId, Errno, SleepTime, TimeSpec};
 use carrick_mem::Sys;
 use carrick_sync::{Ended, Until, wait_any};
-use carrick_wire::{WallDeadline, WallTime, stop, wrong};
+use carrick_wire::{WallTime, stop, wrong};
 use core::{cell::Cell, time::Duration};
 
 arguments! {
@@ -156,35 +156,9 @@ fn sleeps<S: Sys>(
                     }
                 }
                 Target::Wall(wall) => {
-                    let _guard = cx.kernel().enter_wall_wait();
-                    let (deadline, version) = cx.wall_deadline(wall);
-                    let deadline = match deadline {
-                        WallDeadline::Reached => return Ok(()),
-                        WallDeadline::At(tick) => Some(tick),
-                        WallDeadline::Never => None,
-                    };
-                    let limit = Until {
-                        deadline,
-                        ..until_a_signal()
-                    };
-                    let woke =
-                        cx.kernel()
-                            .wall_waiters()
-                            .wait_with(&mut cx.at, &cx.me, limit, |w, _| {
-                                if w.is_older_than_latest(version) {
-                                    Err(())
-                                } else {
-                                    Ok(version)
-                                }
-                            });
-                    match woke {
-                        Err(()) | Ok(Ok(())) => continue,
-                        Ok(Err(Ended::TimedOut)) if wrong!(AWallSleepNeverLooksAgain) => {
-                            return Ok(());
-                        }
-                        Ok(Err(Ended::TimedOut)) => continue,
-                        Ok(Err(why)) => return Err(why.into()),
-                    }
+                    // A time that has come wins over a signal here too.
+                    let by = cx.by_the_wall(wall);
+                    return Ok(by.sleeps(&mut cx.at, &cx.me, until_a_signal().accept)?);
                 }
             }
         }

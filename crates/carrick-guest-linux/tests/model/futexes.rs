@@ -1,31 +1,21 @@
-//! What futex(2) does beside the core's own table of sleepers: a call that looks again after the wall clock was set, and a thread that dies
-//! with a lock (`SLICE4.md` 4.5 and 4.6).
+//! What futex(2) does beside the core's own table of sleepers: a thread dies with a lock (`SLICE4.md` 4.6).
 //!
-//! The table is the kernel's own, and its scenarios are there: `carrick-kernel/src/model/by_key.rs`. This runs the library's own
-//! `futex/retry.rs`, compiled in here by its path.
+//! The table is the kernel's own, and its other scenarios are there: `carrick-kernel/src/model/by_key.rs`.
 use super::{
     platform::{Loom, World, cpu, join, top, whole},
     wrong,
 };
-use carrick_kernel::{GATES, HowMany, Secret, SleepGate, Sleepers, WALL_CLOCK_ALERT, Whom};
+use carrick_kernel::{GATES, HowMany, Secret, SleepGate, Sleepers, Whom};
 use carrick_linux_abi::RobustList;
-use carrick_sync::{Alerts, Ended, Until};
-use core::{
-    ops::ControlFlow::{Break, Continue},
-    ptr,
-};
+use carrick_sync::Until;
+use core::ptr;
 use loom::sync::atomic::{
     AtomicU32,
     Ordering::{AcqRel, Acquire, Relaxed},
 };
-use retry::{RetryLook, WaitEnd, finish_plain, finish_rearm};
 use std::{boxed::Box, sync::Arc};
 
-#[path = "../../src/futex/retry.rs"]
-mod retry;
-
 carrick_kernel::scenarios! {
-    a_wall_alert_before_queue_reads_the_number_again = a_wall_alert_before_queue_reads_the_number_again::<SHIPS>, Some(2);
     two_at_a_word_that_dies = two_at_a_word_that_dies::<SHIPS>, Some(3);
 }
 
@@ -81,60 +71,6 @@ macro_rules! go {
     }};
 }
 
-/// An alert of the wall clock arrives before the sleeper enters the queue, while another thread stores a new number and wakes. The retry must
-/// read the number again (EAGAIN) instead of sleeping forever.
-fn a_wall_alert_before_queue_reads_the_number_again<const SHIPS: bool>() {
-    let it = Memory::<SHIPS>::new(0);
-    let sleeper =
-        go!(it, {
-            let me = it.world.me(0);
-            let mut retry = RetryLook::Read;
-            loop {
-                let prev_look = core::mem::replace(&mut retry, RetryLook::Read);
-                let look = || match prev_look {
-                    RetryLook::Skip => Ok(()),
-                    RetryLook::Read => it.is_still(0),
-                };
-                let until = Until {
-                    deadline: None,
-                    accept: Alerts::NONE.with(WALL_CLOCK_ALERT),
-                };
-                let slept =
-                    (it.table).sleep_rearm(&mut top(), &me, HERE, until, look, |_, ended| {
-                        match ended {
-                            Ended::Attention(a)
-                                if a.alerts().has(WALL_CLOCK_ALERT)
-                                    && a.alerts().without(WALL_CLOCK_ALERT) == Alerts::NONE =>
-                            {
-                                let _ = me.word().take_alert(WALL_CLOCK_ALERT);
-                                Continue(None)
-                            }
-                            other @ (Ended::Killed(_) | Ended::Attention(_) | Ended::TimedOut) => {
-                                Break(other)
-                            }
-                        }
-                    });
-                match slept.map(|slept| finish_rearm(slept, prev_look)) {
-                    Ok(WaitEnd::Woken) => return Slept::Woken,
-                    Ok(WaitEnd::Ended {
-                        why: Ended::Attention(_),
-                        retry: next,
-                    }) => {
-                        let _ = me.word().take_attention();
-                        retry = next;
-                    }
-                    Ok(other) => panic!("{other:?}"),
-                    Err(AnotherNumber) => return Slept::AnotherNumber,
-                }
-            }
-        });
-    let wall = go!(it, it.world.word[0].post(&mut top(), WALL_CLOCK_ALERT));
-    it.number.store(1, Relaxed);
-    it.wakes_one(2);
-    join(wall);
-    // It has ended, so it was woken or has seen the new number.
-    join(sleeper);
-}
 /// Row 18 of `SLICE4.md` section 5: the owner of a robust mutex dies and marks its word
 /// `FUTEX_OWNER_DIED` (preserving `FUTEX_WAITERS`, matching `farewell.rs::handle_futex_death`)
 /// before waking a waiter that has just looked at the word and is about to wait. In every order
@@ -147,9 +83,9 @@ fn two_at_a_word_that_dies<const SHIPS: bool>() {
         let me = it.world.me(0);
         let forever = Until::default();
         let slept = (it.table).sleep(&mut top(), &me, HERE, forever, || it.is_still(initial));
-        match slept.map(|slept| finish_plain(slept, RetryLook::Read)) {
-            Ok(WaitEnd::Woken) => Slept::Woken,
-            Ok(other) => panic!("{other:?}"),
+        match slept {
+            Ok(Ok(())) => Slept::Woken,
+            Ok(Err(why)) => panic!("{why:?}"),
             Err(AnotherNumber) => Slept::AnotherNumber,
         }
     });

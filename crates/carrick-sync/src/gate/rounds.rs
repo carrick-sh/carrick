@@ -202,7 +202,7 @@ impl<T: OnlyLooks, L: Spin, P: Platform> Gate<T, L, P> {
     pub fn changes<H: Level>(&self, at: &mut At<'_, H>, f: impl FnOnce(&mut T)) -> Round {
         const {
             check(
-                !T::FIFO && !T::SORTED && !T::KNOWS_ITS_LINE && !T::EXTERNAL_RELEASE,
+                !T::FIFO && !is_sorted::<T>() && !T::KNOWS_ITS_LINE && !T::EXTERNAL_RELEASE,
                 "whoever only looks stands in no order",
             )
         };

@@ -17,8 +17,7 @@ use carrick_sync::{
     Top, Until,
 };
 use carrick_wire::{
-    End, How, Out, PersonalityName, Racy, StartError, WallDeadline, WallTime, atomics, index, sent,
-    stop, wrong,
+    End, How, Out, PersonalityName, Racy, StartError, WallTime, atomics, index, sent, stop, wrong,
 };
 use core::{
     convert::Infallible,
@@ -1057,8 +1056,8 @@ where
                 Err(why) => Err(why),
             },
             WALL_IS_THERE => {
-                let (when, _) = cx.wall_deadline(WallTime(a.cast_signed()));
-                Ok((when == WallDeadline::Reached).into())
+                let then = cx.by_the_wall(WallTime(a.cast_signed()));
+                Ok(then.has_come().into())
             }
             LET_ME_WRITE => self.let_it_write(cx, a),
             KILL => {

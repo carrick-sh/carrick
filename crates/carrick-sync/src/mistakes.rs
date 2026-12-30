@@ -133,12 +133,6 @@ carrick_wire::mistakes! {
     AWakeCountsWhoHasGone => [
         "carrick-kernel model::by_key::many::a_wake_of_one_beside_a_time" says "a thread sleeps for ever",
         "carrick-kernel model::by_key::ships::a_wake_of_one_beside_a_time" says "a thread sleeps for ever"];
-    /// A wake wakes a sleeper that is about to sleep on, and doesn't count it.
-    WakeDoesntCountRearmable => [
-        "carrick-kernel model::by_key::many::a_wake_counts_a_rearming_sleeper"
-            says "a wake must count a rearming sleeper as woken",
-        "carrick-kernel model::by_key::ships::a_wake_counts_a_rearming_sleeper"
-            says "a wake must count a rearming sleeper as woken"];
     /// New waiters join at the front of the queue instead of the back.
     LifoQueue => [
         "carrick-sync model::threads::many::served_in_order" says "a thread sleeps for ever",
@@ -259,12 +253,6 @@ carrick_wire::mistakes! {
     SortedScansAll => [
         "carrick-sync gate::looks::a_sorted_queue_stops_at_the_first_not_ready"
             says "sorted settle scanned past the first non-ready waiter"];
-    /// A sorted queue pushes waiters at the back instead of keeping them ordered by `cmp_want`.
-    SortedInsertAtBack => [
-        "carrick-kernel model::wall::many::out_of_order_versions_wake_in_order"
-            says "I2: a sorted queue is out of order",
-        "carrick-kernel model::wall::ships::out_of_order_versions_wake_in_order"
-            says "I2: a sorted queue is out of order"];
     /// A newcomer doesn't look at the FIFO queue.
     Barge => [
         "carrick-sync model::threads::many::fifo_quits"
@@ -303,10 +291,10 @@ carrick_wire::mistakes! {
         says "O7: a CPU went on with something left to do"];
     /// The clock's next deadline is that of the first in its queue, which came first.
     TickLooksAtOne => ["carrick-sync model::objects::many::clock_says_what_is_next"
-        says "I2: a clock's queue is out of order"];
+        says "I2: a sorted queue is out of order"];
     /// A timer that belongs in the middle of the clock's queue is appended to the back.
     TimerMiddleToBack => ["carrick-sync model::objects::many::timers_in_any_order"
-        says "I2: a clock's queue is out of order"];
+        says "I2: a sorted queue is out of order"];
     /// A timer goes ahead of those that were set earlier for the same moment.
     EqualTimerGoesFirst => [
         "carrick-sync model::objects::many::equal_timers_in_the_order_they_came"
@@ -565,18 +553,6 @@ carrick_wire::mistakes! {
         says "a timer says that its time is over, and nobody has noted it"];
     ATimerNotesTooLate => ["carrick-sync model::objects::many::object_timer_set_again_as_it_fires"
         says "a timer says that its time is over, and nobody has noted it"];
-    /// `settle` unlinks a `wait_with_rearm` waiter whose word was claimed by an alert without leaving a result.
-    WakeSkipsRearmable => [
-        "carrick-kernel model::by_key::many::a_wake_counts_a_rearming_sleeper"
-            says "I3: a re-arming waiter left its queue without a result",
-        "carrick-kernel model::by_key::ships::a_wake_counts_a_rearming_sleeper"
-            says "I3: a re-arming waiter left its queue without a result"];
-    /// `shift` unlinks a `wait_with_rearm` waiter whose word was claimed by an alert without moving it or leaving a result.
-    RequeueSkipsRearmable => [
-        "carrick-kernel model::by_key::many::a_requeue_moves_a_rearming_sleeper"
-            says "I3: a re-arming waiter left its queue without a result",
-        "carrick-kernel model::by_key::ships::a_requeue_moves_a_rearming_sleeper"
-            says "I3: a re-arming waiter left its queue without a result"];
     // Moments that have come.
     /// A wait is over, and only its thread knows. Neither its own page nor that of another thread, whom it tells, is as late.
     WhoTimesOutSaysNothing => [
@@ -589,8 +565,6 @@ carrick_wire::mistakes! {
         "carrick-kernel model::clock_page::ships::who_has_slept_tells_another"
             says "the page is older than what another thread has told",
         "carrick-kernel model::clock_page::ships::a_wake_beside_the_end_of_its_time"
-            says "the page is older than the end of a sleep",
-        "carrick-kernel model::clock_page::ships::a_sleep_that_was_prolonged_ends"
             says "the page is older than the end of a sleep",
         "carrick-ladder clock::a_sleep_is_over_in_the_page"
             says "the sleep is shorter by the page"];
@@ -662,14 +636,6 @@ carrick_wire::mistakes! {
     /// A wait that may take for ever says that it's short. So its thread sleeps first, and finishes later what it has let go.
     ALongSleepIsMarkedShort => ["carrick-sync model::rest::many::a_sleeper_waits_for_its_own_rest" says "a thread sleeps for ever",
         "carrick-sync model::rest::ships::a_sleeper_waits_for_its_own_rest" says "a thread sleeps for ever"];
-    /// The same for a wait that may go on with another deadline.
-    ARearmingSleepIsMarkedShort => ["carrick-sync model::rest::many::a_rearming_sleeper_waits_for_its_own_rest" says "a thread sleeps for ever",
-        "carrick-sync model::rest::ships::a_rearming_sleeper_waits_for_its_own_rest" says "a thread sleeps for ever"];
-    /// Such a wait gets what it wants before it stands ready again, and its thread's word still names its place.
-    AGrantedRearmKeepsItsPlace => ["carrick-sync model::rest::many::a_wake_before_it_rearms_leaves_no_place" says "its word still names a place that has gone",
-        "carrick-sync model::rest::ships::a_wake_before_it_rearms_leaves_no_place" says "its word still names a place that has gone",
-        "carrick-sync model::rest::many::a_wake_before_it_rearms_and_another_wait" says "I6: a thread begins a wait, and still has a place of an earlier one",
-        "carrick-sync model::rest::ships::a_wake_before_it_rearms_and_another_wait" says "I6: a thread begins a wait, and still has a place of an earlier one"];
     /// The same for a wait at several gates.
     ASleepAtManyIsMarkedShort => ["carrick-sync model::rest::many::a_sleeper_at_two_gates_waits_for_its_own_rest" says "a thread sleeps for ever",
         "carrick-sync model::rest::ships::a_sleeper_at_two_gates_waits_for_its_own_rest" says "a thread sleeps for ever"];

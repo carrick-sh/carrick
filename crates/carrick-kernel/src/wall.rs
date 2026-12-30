@@ -6,9 +6,18 @@
 //! `docs/design/SLICE5.md`, 5.W, layer 2, has the page.
 use crate::time::Times;
 use carrick_arch::Ticks;
-use carrick_sync::{At, Drain, Gate, Owed, Platform, Spin, State, Timed, Timer, WallL};
+use carrick_mem::Sys;
+use carrick_sync::{
+    Alerts, At, Current, Drain, Ended, Gate, InOrder, MayWaitForever, Owed, Platform, Spin, State,
+    Timed, Timer, Until, WallL, Watch,
+};
 use carrick_wire::{Shared, WallDeadline, WallTime, must, wrong};
-use core::{cell::Cell, cmp::Ordering, time::Duration};
+use core::{
+    cell::Cell,
+    cmp::Ordering,
+    sync::atomic::{AtomicU32, AtomicU64},
+    time::Duration,
+};
 
 /// One of the numbers that the host shares. The model has others than the kernel.
 pub(crate) trait Word<T>: Shared<T> + Send + Sync + 'static {}
@@ -32,6 +41,10 @@ impl<P: Platform, N: Word<u32>, W: Word<u64>> Sleepers<P, N, W> {
     }
     pub(crate) fn gate(&self) -> &Gate<Wall<P, N, W>, WallL, P> {
         &self.gate
+    }
+    /// For the idle check.
+    pub(crate) fn alarm(&self) -> &Timer<P> {
+        &self.alarm
     }
     /// The host has set its clock, and somebody sleeps by it. The end of the hold does all that this needs.
     pub(crate) fn the_clock_was_set(&self, at: &mut At<'_, Drain>) {
@@ -124,16 +137,16 @@ impl<P: Platform, N: Word<u32>, W: Word<u64>> Wall<P, N, W> {
     }
 }
 impl<P: Platform, N: Word<u32>, W: Word<u64>> State for Wall<P, N, W> {
-    type Shared = ();
+    type Shared = InOrder;
     type Want = WallTime;
-    type Got = ();
+    /// When the hold began that has seen the time come. Whoever tells a program so notes this tick first: [`Current::has_come`].
+    type Got = Ticks;
     const NAME: &'static str = "a time on the wall clock";
-    const SORTED: bool = true;
     const HAS_AN_ALARM: bool = true;
     fn cmp_want(a: &WallTime, b: &WallTime) -> Ordering {
         a.cmp(b)
     }
-    fn ready(&self, _: &(), until: &WallTime) -> bool {
+    fn ready(&self, _: &InOrder, until: &WallTime) -> bool {
         let Some(left) = self.looks.get().checked_sub(1) else {
             return false;
         };
@@ -144,13 +157,14 @@ impl<P: Platform, N: Word<u32>, W: Word<u64>> State for Wall<P, N, W> {
         is_due
     }
     /// It counts no look.
-    fn ready_for_audit(&self, _: &(), until: &WallTime) -> bool {
+    fn ready_for_audit(&self, _: &InOrder, until: &WallTime) -> bool {
         self.now >= *until && self.looks.get() > 0
     }
-    fn take(&mut self, _: &(), _: &WallTime) {
+    fn take(&mut self, _: &InOrder, _: &WallTime) -> Ticks {
         if wrong!(ThoseWhoHaveGoneCostNothing) {
             self.looks.set(self.looks.get().saturating_sub(1))
         }
+        self.began
     }
     fn is_over(&self) -> bool {
         self.looks.get() == 0
@@ -206,5 +220,53 @@ impl<P: Platform, N: Word<u32>, W: Word<u64>> State for Wall<P, N, W> {
             self.rings_at = Some(when);
             Timer::set(at, &has, |has: &Sleepers<P, N, W>| &has.alarm, when)
         }
+    }
+}
+
+/// The kernel's, and not a model's.
+pub(crate) type KernelWall<S> = Sleepers<S, AtomicU32, AtomicU64>;
+/// A time on the wall clock that a program waits for: [`Cx::by_the_wall`](crate::Cx::by_the_wall).
+pub struct ByTheWall<S: Sys> {
+    gate: &'static Gate<Wall<S, AtomicU32, AtomicU64>, WallL, S>,
+    until: WallTime,
+}
+impl<S: Sys> ByTheWall<S> {
+    /// It has come, whatever the clock shows.
+    const HAS_COME: WallTime = WallTime(i64::MIN);
+    /// `None` if the program has read in its page that the time has come. This CPU's counter may be behind that.
+    pub(crate) fn new(wall: &'static KernelWall<S>, until: Option<WallTime>) -> Self {
+        ByTheWall {
+            gate: wall.gate(),
+            until: until.unwrap_or(Self::HAS_COME),
+        }
+    }
+    /// Whether it had come already when the program asked.
+    pub fn has_come(&self) -> bool {
+        self.until == Self::HAS_COME
+    }
+    /// Sleeps until the clock shows it. A time that has come wins over an alert that came with it.
+    ///
+    /// # Errors
+    /// What has ended the sleep before that.
+    pub fn sleeps<H: MayWaitForever>(
+        &self,
+        at: &mut At<'_, H>,
+        me: &Current<'_, S>,
+        accept: Alerts,
+    ) -> Result<(), Ended> {
+        let until = Until {
+            deadline: None,
+            accept,
+        };
+        let seen = self.gate.wait(at, me, self.until, until)?;
+        me.has_come(seen);
+        Ok(())
+    }
+    /// As one of several things that this thread waits for. If it wins, the time is over.
+    pub(crate) fn watch<'g>(
+        &self,
+        me: &Current<'g, S>,
+    ) -> Watch<'g, Wall<S, AtomicU32, AtomicU64>, WallL, S> {
+        Watch::new(self.gate, me, self.until)
     }
 }
