@@ -17,12 +17,12 @@ fn main() -> ExitCode {
     };
     use carrick_ladder::part::Part;
     use carrick_ladder::plant::{
-        LONGER, Machines, PrebuiltMode, Ran, Report, SLOW, Schedule, Signer, Told, Took,
+        LONGER, Machines, OwnFiles, PrebuiltMode, Ran, Report, SLOW, Schedule, Signer, Told, Took,
         UNDISTURBED, WAITS, build_jobs, build_tests, by_first_test, check, check_healthy,
         check_planted_rustflags, check_scheduled, every_mistake, forgotten, git_head,
         left_to_nobody, limit_of, listed, load_manifest, long_no_more, parts_missing,
-        required_prebuilt_extras, resolve_prebuilt_mode, run_built, save_manifest, share,
-        slow_no_more, test_uses_vm, undisturbed_no_more, watch, who_is_close,
+        read_own_files, required_prebuilt_extras, resolve_prebuilt_mode, run_built, save_manifest,
+        share, slow_no_more, test_uses_vm, undisturbed_no_more, watch, who_is_close,
     };
     use carrick_ladder::programs::TargetArch;
     use carrick_ladder::reach::{
@@ -615,101 +615,5 @@ fn outcome(
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE
-    }
-}
-
-/// The workspace files that the mistakes runner reads before deciding what to run.
-#[cfg_attr(not(carrick_planted), allow(dead_code))]
-struct OwnFiles {
-    have_a_list: std::collections::BTreeSet<String>,
-    steps: String,
-    night: String,
-    tests: Vec<carrick_ladder::sources::Test>,
-    tree: Option<carrick_ladder::reach::Tree>,
-}
-
-/// Reads our own workspace files, naming the failing file and reason instead of panicking.
-#[cfg_attr(not(any(test, carrick_planted)), allow(dead_code))]
-fn read_own_files(root: &std::path::Path, need_tree: bool) -> Result<OwnFiles, String> {
-    use carrick_ladder::{reach::Tree, sources::tests_in};
-    use std::{collections::BTreeSet, fs, path::Path};
-
-    let read_text =
-        |path: &Path| fs::read_to_string(path).map_err(|why| format!("{}: {why}", path.display()));
-    let has_a_list =
-        |src: &Path| src.join("mistakes.rs").exists() || src.join("mistakes/mod.rs").exists();
-    let mut have_a_list = BTreeSet::new();
-    for dir in ["crates", "third_party"] {
-        let folder = root.join(dir);
-        let entries =
-            fs::read_dir(&folder).map_err(|why| format!("{}: {why}", folder.display()))?;
-        for entry in entries {
-            let entry = entry.map_err(|why| format!("{}: {why}", folder.display()))?;
-            if has_a_list(&entry.path().join("src")) {
-                let name = entry.file_name().into_string().map_err(|raw| {
-                    format!(
-                        "{}: crate name is not UTF-8 ({raw:?})",
-                        entry.path().display()
-                    )
-                })?;
-                have_a_list.insert(name);
-            }
-        }
-    }
-    let steps = read_text(&root.join(".github/workflows/checks.yml"))?;
-    let night = read_text(&root.join(".github/workflows/night.yml"))?;
-    let tests = tests_in(root).map_err(|why| why.to_string())?;
-    let tree = need_tree
-        .then(|| Tree::read(root).map_err(|why| why.to_string()))
-        .transpose()?;
-    Ok(OwnFiles {
-        have_a_list,
-        steps,
-        night,
-        tests,
-        tree,
-    })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::read_own_files;
-    use std::fs;
-
-    /// No mistake: error-message quality when the mistakes runner cannot read our own files.
-    #[test]
-    fn unreadable_own_files_return_an_error_naming_the_file() {
-        let root = carrick_ladder::folder::Folder::new("mistakes-own-files").expect("a folder");
-        let err = match read_own_files(&root, false) {
-            Ok(_) => panic!("missing crates folder must fail"),
-            Err(err) => err,
-        };
-        assert!(
-            err.contains("crates"),
-            "error should name the missing crates folder, got: {err}"
-        );
-
-        fs::create_dir_all(root.join("crates")).expect("mkdir crates");
-        fs::create_dir_all(root.join("third_party")).expect("mkdir third_party");
-        let err = match read_own_files(&root, false) {
-            Ok(_) => panic!("missing checks.yml must fail"),
-            Err(err) => err,
-        };
-        assert!(
-            err.contains("checks.yml"),
-            "error should name checks.yml, got: {err}"
-        );
-
-        fs::create_dir_all(root.join(".github/workflows")).expect("mkdir workflows");
-        fs::write(root.join(".github/workflows/checks.yml"), "").expect("write checks.yml");
-        fs::write(root.join(".github/workflows/night.yml"), "").expect("write night.yml");
-        let err = match read_own_files(&root, true) {
-            Ok(_) => panic!("missing scripts folder for Tree::read must fail"),
-            Err(err) => err,
-        };
-        assert!(
-            err.contains("scripts"),
-            "error should name the missing scripts folder, got: {err}"
-        );
     }
 }
