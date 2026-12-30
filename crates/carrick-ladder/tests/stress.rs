@@ -1,7 +1,7 @@
 //! The threaded process stress on carrick: `docs/design/SLICE5.md`, 1.1 and 5.12. `programs/stress.rs` says what it does, and what Linux may
 //! answer. If anything else comes, it ends with 1 and says seed, scenario, group and round.
 //!
-//! A pull request plays a few hundred rounds. For longer:
+//! A pull request plays a few hundred rounds. For longer, and to see how often what is meant has met:
 //!
 //! `CARRICK_MINUTES=30 cargo test --release -p carrick-ladder --test stress -- --ignored --nocapture --exact for_many_minutes`
 //!
@@ -21,6 +21,7 @@ use carrick_ladder::{
 };
 use carrick_wire::Count;
 use std::{
+    collections::BTreeMap,
     env,
     io::{self, Write},
     sync::{LazyLock, mpsc::channel},
@@ -64,7 +65,45 @@ fn each_scenario_ends_as_on_linux() {
         machine.ends()
     })
 }
-/// Another seed each time.
+/// One child ends too early and says nothing, and its parent ignores its children. So nobody hears of its end by itself.
+#[test]
+fn a_child_that_nobody_waits_for_is_missed() {
+    LazyLock::force(&KERNEL);
+    carrick_bare::alone(HANGS * 2, || {
+        let machine = Stressed::new(2);
+        let args = ["1", "2", "4", "S1", "broken"].map(String::from);
+        let (end, said) = machine.runs(&args);
+        assert_eq!(end, RecordStatus::Exited(1), "{said}");
+        let says = "seed 1, S1/0/1: so many of its 16 children have come to their end: 15\n";
+        assert!(said.contains(says), "{said}");
+        machine.has_all_back();
+        machine.ends()
+    })
+}
+/// The program may end with 0 only if nobody has said anything else.
+#[test]
+fn only_its_own_lines_are_fine() {
+    let args = ["7", "2", "8"].map(String::from);
+    let good = "groups: 5\nseed 7, round 0\nseed 7, round 1\nrounds, and each was as on Linux: 2\n";
+    assert_eq!(is_as_on_linux(&args, good), Ok(()));
+    let round = "seed 7, round 1\n";
+    let child = "this program can't go on. It has come to line 9\n";
+    let bad = [
+        good.replace(round, &format!("{child}{round}")),
+        good.replace(round, ""),
+        good.replace("Linux: 2", "Linux: 1"),
+        format!("{good}{child}"),
+        String::new(),
+    ];
+    for bad in bad {
+        assert!(is_as_on_linux(&args, &bad).is_err(), "{bad}")
+    }
+    let again = ["7", "2", "8", "S2/1/17", "counts"].map(String::from);
+    let good = "groups: 1\nseed 7, round 17\nseed 7, round 17\nrounds, and each was as on Linux: 2\n  S2: it's killed: 3\n";
+    assert_eq!(is_as_on_linux(&again, good), Ok(()));
+    assert!(is_as_on_linux(&args, good).is_err(), "another round")
+}
+/// Another seed each time. In the end it says how often each result has come.
 #[test]
 #[ignore = "it takes as long as you like, and 30 minutes if you don't say"]
 fn for_many_minutes() {
@@ -78,6 +117,7 @@ fn for_many_minutes() {
             for cpus in CPUS {
                 let machine = Stressed::new(cpus);
                 machine.plays(&args);
+                machine.has_all_back();
                 machine.ends()
             }
             return;
@@ -87,12 +127,19 @@ fn for_many_minutes() {
         let first = now.expect("it's after 1970").as_secs();
         let begin = Instant::now();
         let mut seeds = first..;
+        let mut counts = BTreeMap::new();
         for cpus in CPUS {
             let machine = Stressed::new(cpus);
             let until = Instant::now() + time / CPUS.len() as u32;
             while Instant::now() < until {
                 let seed = seeds.next().expect("there are many");
-                machine.plays(&[seed, ROUNDS, u64::from(cpus) * 2].map(|n| n.to_string()))
+                let numbers = [seed, ROUNDS, u64::from(cpus) * 2].map(|n| n.to_string());
+                let said = machine.plays(&[&numbers[..], &["counts".into()]].concat());
+                // Here, so that whoever reads a failure knows the seed that has left something.
+                machine.has_all_back();
+                for (what, count) in said.lines().filter_map(a_count) {
+                    *counts.entry(what.to_owned()).or_insert(0) += count
+                }
             }
             machine.ends()
         }
@@ -103,7 +150,15 @@ fn for_many_minutes() {
             seeds.start - first,
             begin.elapsed()
         )
-        .expect("our stderr")
+        .expect("our stderr");
+        for (what, count) in counts {
+            let but = if count == 0 {
+                " <- NEVER. What is meant here has not been tried"
+            } else {
+                ""
+            };
+            writeln!(io::stderr(), "{what}: {count}{but}").expect("our stderr")
+        }
     })
 }
 
@@ -125,8 +180,26 @@ impl Stressed {
             itself,
         }
     }
-    /// The program once, with these arguments. If it hangs, the kernel says who waits for what, and its last line says in which round.
-    fn plays(&self, args: &[String]) {
+    /// The program once, with these arguments, and what it has said. Everything was as on Linux.
+    fn plays(&self, args: &[String]) -> String {
+        let (end, said) = self.runs(args);
+        let is_right = match end {
+            RecordStatus::Exited(0) => is_as_on_linux(args, &said),
+            other => Err(format!("it ends with {other:?}")),
+        };
+        if let Err(why) = is_right {
+            panic!(
+                "`stress {}` on {} CPUs: {why}\n{}",
+                args.join(" "),
+                self.cpus,
+                last_lines(&said)
+            )
+        }
+        step();
+        said
+    }
+    /// The same, however it ends. If it hangs, the kernel says who waits for what, and its last line says in which round.
+    fn runs(&self, args: &[String]) -> (RecordStatus, String) {
         let words: Vec<&str> = args.iter().map(String::as_str).collect();
         // A case lives as long as the test, and there are few.
         let args: &'static [&'static str] = Box::leak(
@@ -153,18 +226,12 @@ impl Stressed {
         };
         let output = output.expect("it runs");
         let [out, err] = [&output.stdout.bytes, &output.stderr.bytes];
-        let said = String::from_utf8_lossy(out);
-        let is_right = said.contains("rounds, and each was as on Linux: ") && err.is_empty();
-        assert!(
-            is_right && status(output.end) == RecordStatus::Exited(0),
-            "`stress {}` on {} CPUs ends with {:?}:\n{}{}",
-            words.join(" "),
-            self.cpus,
-            output.end,
-            last_lines(&said),
-            String::from_utf8_lossy(err)
-        );
-        step()
+        let err = String::from_utf8_lossy(err);
+        assert!(err.is_empty(), "nobody writes there: {err}");
+        (
+            status(output.end),
+            String::from_utf8_lossy(out).into_owned(),
+        )
     }
     /// The program has ended, and what is left of it goes on another CPU. Nobody is told when that is over, so this looks until it is.
     fn has_all_back(&self) {
@@ -189,6 +256,43 @@ impl Stressed {
             "frames, pieces and stacks that are left"
         )
     }
+}
+/// Whether these are the program's own lines, all of them and nobody else's. A child may have said that something is wrong, and nobody has heard of
+/// its end.
+fn is_as_on_linux(args: &[String], said: &str) -> Result<(), String> {
+    let [seed, rounds, _, words @ ..] = args else {
+        return Err("it needs three numbers".into());
+    };
+    let rounds: u64 = rounds.parse().expect("a number");
+    // `S2/1/17` plays round 17 each time.
+    let again = words.iter().find_map(|word| word.rsplit_once('/'));
+    let turns = (0..rounds).map(|turn| {
+        let round = again.map_or(turn.to_string(), |(_, round)| round.into());
+        format!("seed {seed}, round {round}")
+    });
+    let end = format!("rounds, and each was as on Linux: {rounds}");
+    let mut lines = said.lines();
+    let first = lines.next().and_then(|line| line.strip_prefix("groups: "));
+    if first.is_none_or(|groups| groups.parse::<u32>().is_err()) {
+        return Err("it doesn't say how many groups there are".into());
+    }
+    for wanted in turns.chain([end]) {
+        let line = lines.next();
+        if line != Some(&wanted) {
+            return Err(format!("`{wanted}` is due, and there is {line:?}"));
+        }
+    }
+    let counts = words.iter().any(|word| word == "counts");
+    match lines.find(|line| !counts || a_count(line).is_none()) {
+        None => Ok(()),
+        Some(more) => Err(format!("behind its end there is `{more}`")),
+    }
+}
+/// `  S1: what has come: 7`
+fn a_count(line: &str) -> Option<(&str, u64)> {
+    let its = line.strip_prefix("  ").filter(|its| its.starts_with('S'));
+    let (what, count) = its?.rsplit_once(": ")?;
+    Some((what, count.parse().ok()?))
 }
 fn used(counts: &[u64]) -> [u64; 3] {
     [
