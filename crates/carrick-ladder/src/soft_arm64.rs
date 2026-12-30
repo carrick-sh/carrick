@@ -169,6 +169,10 @@ pub const RUN: [Part; 12] = [
                 "nothing_is_left_after_two_thousand_children",
             ),
             (
+                ladder("children"),
+                "nothing_is_left_after_two_thousand_clones",
+            ),
+            (
                 ladder("forms"),
                 "every_form_of_every_program::after_an_exec",
             ),
@@ -346,6 +350,7 @@ pub const NO_MACHINE: &[TestFile] = &[
     ladder("fake_cpu"),
     ladder("fake_kernel"),
     ladder("fake_linux"),
+    ladder("fake_lookout"),
     ladder("fake_memory"),
     ladder("fake_pipe"),
     ladder("fake_programs"),
@@ -357,6 +362,7 @@ pub const NO_MACHINE: &[TestFile] = &[
     ladder("frames"),
     ladder("habits"),
     ladder("inputs"),
+    ladder("inside"),
     ladder("interface"),
     ladder("jobs"),
     ladder("last_count"),
@@ -364,6 +370,8 @@ pub const NO_MACHINE: &[TestFile] = &[
     ladder("limits"),
     ladder("long_calls"),
     ladder("native"),
+    // The job `only-builds-arm64` runs it there.
+    ladder("only_builds"),
     ladder("plant"),
     ladder("soft_arm64"),
     ladder("soft_x86"),

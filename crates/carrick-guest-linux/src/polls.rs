@@ -10,6 +10,7 @@ use crate::{
     args::{NotYet, tell_what_poll_found},
     arguments,
     descriptors::{Files, OpenFile, What},
+    eventfd,
     linux::{Early, LinuxThread},
     long_list::{LongList, held_for},
     signal::{self, Cut},
@@ -374,7 +375,7 @@ fn rests<S: Sys>(
 ) -> Result<Slept, Early> {
     if let Some(these) = meanwhile.take() {
         let thread = cx.thread();
-        me.signals().suspends(&mut cx.at, these, thread)?
+        me.signals().suspends(&mut cx.at, these, thread)
     }
     let cut = if wrong!(APollIsMadeAgain) {
         Cut::Restarts
@@ -404,10 +405,12 @@ fn watch<'a, S: Sys>(
     Ok(match file.what() {
         What::Reading(end) => end.watch(me, counts).map(Either::This),
         What::Writing(end) => end.watch(me, counts).map(Either::This),
+        What::Counter(counter) => (eventfd::to_see(counts))
+            .map(|sees| Either::That(Either::That(counter.watch(me, sees)))),
         What::Input(from)
             if bytes.only(counts) != PollEvents::NONE || wrong!(AnyPollOfAnInputWaits) =>
         {
-            Some(Either::That(from.watch_for_bytes(me)))
+            Some(Either::That(Either::This(from.watch_for_bytes(me))))
         }
         // Nobody hears of an input's end before its bytes are read, so whoever asks for nothing else could sleep for ever. And nobody has
         // written yet how to wait for an output.

@@ -228,7 +228,7 @@ impl<T, S: Sys> Pinned<T, S> {
                 self.held.fewer(Pages(1))
             }
             if nth > 0 && !wrong!(ALongListGoesAtOnce) {
-                S::pauses_in_a_wait(at)
+                S::pauses_in_a_wait(&mut at.lend())
             }
         }
     }
@@ -477,6 +477,8 @@ pub struct Vacant<K: Ord, V, S: Sys, A: About<K, V> = ()> {
     entry: PhantomData<Later<K, V, A>>,
 }
 impl<K: Ord, V, S: Sys, A: About<K, V>> Vacant<K, V, S, A> {
+    /// So many bytes does it take, with the links of its tree.
+    pub const LEN: usize = size_of::<Later<K, V, A>>();
     pub fn new<H: MayAllocate>(at: &mut At<'_, H>) -> Result<Self, TakeError> {
         Self::new_as(at, Hears::EachKill)
     }
@@ -572,6 +574,16 @@ impl<K: Ord, V, S: Sys, A: About<K, V>> Map<K, V, S, A> {
             }
         }
         None
+    }
+    /// The entry with the lowest key of all.
+    pub fn first(&self) -> Option<(&K, &V)> {
+        let (mut place, mut best) = (&self.top, None);
+        while let Some(entry) = place {
+            S::step();
+            best = Some((&entry.key, &entry.value));
+            place = &entry.left
+        }
+        best
     }
     /// The entry with the highest key that is `key` or lower.
     pub fn up_to(&self, key: &K) -> Option<(&K, &V)> {
@@ -801,6 +813,12 @@ impl<S: Sys> Pooled for Bytes<S> {
 impl<S: Sys> Bytes<S> {
     /// The longest there can be: they lie in one run of frames.
     pub const MOST: usize = LONGEST_RUN.0 * PAGE;
+    /// So many frames hold that many bytes: a power of two past a page. Whoever has less shares its frame with others, and counts one.
+    ///
+    /// Bare: a count of bytes, at most [`MOST`](Self::MOST).
+    pub const fn pages_of(len: usize) -> Pages {
+        Pages(len.div_ceil(PAGE).next_power_of_two())
+    }
     /// Bare: bytes that mean something only to whoever wants them kept.
     pub fn new<H: MayAllocate>(at: &mut At<'_, H>, from: &[u8]) -> Result<Bytes<S>, TakeError> {
         let mut bytes = Array::new();

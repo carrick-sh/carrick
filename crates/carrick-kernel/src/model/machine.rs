@@ -5,7 +5,10 @@
 use super::platform::{Loom, Seat, cpu, join, top};
 use crate::{
     Add, CpuSet, Cx, Ground, Kernel, Owners, Process, Requests, Scheduler, ThisCpu, Thread,
-    ThreadId, drain_here, time::Times, trace::count,
+    ThreadId, drain_here,
+    process::{Got, Want},
+    time::Times,
+    trace::count,
 };
 use carrick_arch::*;
 use carrick_mem::{Memory, Note, Pocket, PocketSize, Ref, Sys};
@@ -492,9 +495,22 @@ pub fn is_empty<const SHIPS: bool>(process: &Process<Loom<SHIPS>>) -> bool {
     let census = &process.container().census;
     census.try_now(&mut top(), &()).is_some()
 }
+/// How it has ended, once its last thread has left.
+pub fn has_closed<const SHIPS: bool>(process: &Process<Loom<SHIPS>>) -> Option<carrick_wire::End> {
+    match process.members.try_now(&mut top(), &Want::Closed)? {
+        Got::Closed(end) => Some(end),
+        Got::Sole(_) | Got::Loaded(_) => panic!("it asked for the end"),
+    }
+}
 /// Nobody has ended this thread.
 pub fn goes_on<const SHIPS: bool>(thread: &Thread<Loom<SHIPS>>) -> bool {
     thread.word().alive().is_ok()
+}
+/// A thread on its way out does nothing before it's told to look. It never looks again, so the alert is gone.
+pub fn waits_until_told<S: Sys>(thread: &Thread<S>) {
+    while thread.word().take_attention() == Alerts::NONE {
+        yield_now()
+    }
 }
 /// Whether this thread has something to look for. It has not from now on.
 pub fn takes_attention<const SHIPS: bool>(thread: &Thread<Loom<SHIPS>>) -> bool {

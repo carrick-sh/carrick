@@ -11,7 +11,9 @@ use crate::{
     trace::{count, noted, out, trace},
     worked::{Account, Leaves, Usage, Worked},
 };
-use carrick_arch::{Arch, CpuHead, CpuId, HaltCode, KernelStack, LockOf, SavedSp, Ticks};
+use carrick_arch::{
+    Arch, CpuHead, CpuId, HaltCode, KernelStack, LockOf, OwnerCount, SavedSp, Ticks,
+};
 use carrick_mem::{Memory, Note, Pocket, PocketSize, Ref, STEPS_IN_ONE_HOLD, Space, Sys};
 use carrick_sync::{
     AlarmIs, At, ChangeL, Clock, CpuL, Current, Drain, DrainList, Keep, Keeps, Law, Level, Locked,
@@ -207,6 +209,10 @@ impl<S: Sys> ThisCpu<S> {
         let this = NonNull::new(S::A::cpu().kernel().cast::<ThisCpu<S>>());
         // SAFETY: `install` put it there, and it stays.
         unsafe { must(this, "this CPU has no record yet").as_ref() }
+    }
+    /// The running thread has let something go that ends in parts, and there is more of it.
+    pub(crate) fn has_a_rest(&self) -> bool {
+        self.drain_list.has_a_rest()
     }
     /// Does all that others want of this CPU, and looks at its clock. Returns that, and the next time that somebody here waits
     /// for. It has set the alarm to that. So whatever comes from now on is in [`CpuHead::pending`], which ends a
@@ -539,6 +545,10 @@ impl<A: Arch> Sys for Real<A> {
     fn told_in_one_hold(count: usize) {
         A::told_in_one_hold(count)
     }
+    #[inline]
+    fn fewer_owners() -> Option<OwnerCount> {
+        A::fewer_owners()
+    }
     #[cfg(carrick_planted)]
     fn wait_until_fatal<H: carrick_sync::MayWaitForever>(
         at: &mut At<'_, H>,
@@ -674,7 +684,7 @@ unsafe impl<A: Arch> Platform for Real<A> {
         }
     }
     /// No slice ends before others want the CPU, so this is mostly a look at one number.
-    fn pauses_in_a_wait(at: &mut At<'_, Top>) {
+    fn pauses_in_a_wait(at: &mut At<'_, ChangeL>) {
         <Self as Sys>::pauses(&mut at.lend())
     }
     fn try_again(tries: u32) -> bool {
@@ -2516,6 +2526,11 @@ pub(crate) fn out_if_alone<A: Arch>(at: &mut At<'_, Top>) -> Option<Out> {
 unsafe fn step_aside<A: Arch>(seat: *const Seat, left: Left) {
     // SAFETY: the caller's.
     let thread = unsafe { (*seat).thread::<A>().as_ref() };
+    // What it still has to finish is its own, and it may come back on another CPU.
+    let rest = (!wrong!(ARestStaysOnItsCpu)).then(|| {
+        let list = &ThisCpu::<Real<A>>::mine().drain_list;
+        list.takes_its_rest()
+    });
     // The kernel itself never uses the other registers. So only a program can miss them.
     if thread.space.load(Relaxed).is_null() {
         // SAFETY: the caller's.
@@ -2526,6 +2541,12 @@ unsafe fn step_aside<A: Arch>(seat: *const Seat, left: Left) {
     } else {
         // SAFETY: the caller's.
         unsafe { leave_a_program::<A>(seat, left) }
+    }
+    // Asked for anew: this may be another CPU.
+    if let Some(rest) = rest {
+        ThisCpu::<Real<A>>::mine()
+            .drain_list
+            .has_its_rest_again(rest)
     }
 }
 /// For a mistake. The thread has used more than 10 KiB of its stack when it leaves, wherever it comes from.
@@ -3016,6 +3037,10 @@ impl<A: Arch> Desk<A> {
         loop {
             // Before anything else, because a thread that has left for good may owe the host a bell: `drain_quietly`.
             let Looked { now, first } = self.cpu.catch_up(at);
+            check(
+                !self.cpu.drain_list.has_a_rest(),
+                "REST: something ends in parts, and no thread is behind it",
+            );
             self.cpu.ground.memory.frames.check_all_is_back();
             if let Some(again) = again {
                 // It's in the middle of the kernel, and waits for nobody's program there.

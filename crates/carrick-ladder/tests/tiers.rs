@@ -469,6 +469,7 @@ fn the_workflow_does_what_the_script_says() {
             "miri",
             "mistakes-arm64",
             "soft-arm64",
+            "only-builds-arm64",
             "slices",
             "ships"
         ]

@@ -198,7 +198,8 @@ carrick_wire::mistakes! {
             says "a killed program waits for programs that compute"];
     /// Whoever has let go of the kernel's lock still seems to have it. So a call that sleeps meets the next one, which only comes
     /// after it.
-    TheLastOneStillHasTheLock => ["carrick-ladder storm" says "only one process waits"];
+    TheLastOneStillHasTheLock => ["carrick-ladder whoever_has_let_go_of_the_lock_hasnt_got_it"
+        says "it has noted somebody who has let go"];
     /// Whoever takes an object's lock doesn't ask whether another CPU looks at everything just then. So it may change the object meanwhile.
     AnObjectsLockSkipsTheChecker => ["carrick-ladder whoever_takes_an_objects_lock_asks_for_a_check"
         says "a CPU has left, and another one looks at everything, and changes an object"];

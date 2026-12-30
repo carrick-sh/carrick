@@ -565,7 +565,7 @@ impl Pooled for CrewThread {
     }
 }
 impl ThreadRole<Machine> for CrewThread {
-    fn load(&self, cx: &mut Cx<'_, Machine>, _: &Launch<Machine>) -> Result<(), StartError> {
+    fn load(&self, cx: &mut Cx<'_, Machine>, _: &Bytes<Machine>) -> Result<(), StartError> {
         load_code(cx, toy!("toy_keeps"))
     }
     fn syscall(&self, cx: &mut Cx<'_, Machine>, _: u16) {

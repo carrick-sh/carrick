@@ -3,7 +3,7 @@
 //!
 //! Nobody ever sleeps. A thread that is told something before it has left its CPU only reads it later.
 use super::*;
-use crate::{Alert, DrainList, MaySleep, ObjectL, RawLock};
+use crate::{Alert, ChangeL, DrainList, MaySleep, ObjectL, RawLock};
 use std::{
     boxed::Box,
     cell::{Cell, UnsafeCell},
@@ -75,7 +75,7 @@ unsafe impl Platform for Alone {
         unreachable!("somebody asks for a clock")
     }
     fn time_was_set(_: &Timers<Alone>, _: AlarmIs) {}
-    fn pauses_in_a_wait(_: &mut At<'_, Top>) {}
+    fn pauses_in_a_wait(_: &mut At<'_, ChangeL>) {}
     fn try_again(_: u32) -> bool {
         false
     }

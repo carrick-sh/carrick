@@ -8,6 +8,7 @@ mod boot;
 mod clock_page;
 mod container;
 mod control;
+mod description;
 mod drain;
 mod fork;
 mod halt;
@@ -23,6 +24,7 @@ pub mod model;
 /// The model compiles Linux's family, which knows this crate by its name.
 #[cfg(test)]
 extern crate self as carrick_kernel;
+pub mod lookout;
 mod panic;
 pub mod pipe;
 mod process;
@@ -42,6 +44,7 @@ pub use boot::*;
 pub use clock_page::{ClockFace, ClockMemory, ClockPage, ClockPages, Halves, Shows};
 pub use container::*;
 pub use control::ROOM as COMMAND_ROOM;
+pub use description::Description;
 pub use drain::*;
 pub use fork::*;
 pub use halt::*;

@@ -4,10 +4,9 @@
 //! slash is looked for in the environment's `PATH`, as Docker does it.
 use crate::{
     Brought, LinuxRegs, Start,
-    chain::{self, Chain, Given, NotRun, WalkFrom, look_up},
+    chain::{self, Chain, Given, NotRun, Ran, WalkFrom, look_up},
     linux::LinuxThread,
     load::{Loader, Steps},
-    node::Node,
     paths::{Last, Path, WalkEnd, walk},
     signal,
 };
@@ -48,7 +47,7 @@ fn enter<S: Sys>(
     by: &mut Steps<'_, '_, S>,
     me: &LinuxThread<S>,
     from: &WalkFrom<'_, S>,
-    Found { path, file }: Found<S>,
+    Found { path, ran }: Found<S>,
     payload: &Payload<'_>,
 ) -> Result<Start, StartError>
 where
@@ -60,13 +59,14 @@ where
         first: first.map_or(0, |text| text.to_bytes_with_nul().len()),
         room: None,
     };
-    let chain = match Chain::of(by, from, file, path.text(), &mut given) {
+    let chain = match Chain::of(by, from, ran, path.text(), &mut given) {
         Ok(chain) => chain,
         Err(why) => return Err(not_run(why)),
     };
     if !wrong!(TheFirstProgramHasNoName) {
         me.signals().set_name(&mut by.cx.at, chain.name)
     }
+    me.about().set_exe(&mut by.cx.at, chain.exe.clone());
     let taken = given.first.saturating_mul(chain.takes_away());
     let mut rest = Brought(payload.strings().get(taken..).unwrap_or_default());
     let space = by.cx.space.share();
@@ -107,7 +107,7 @@ fn goes_to<S: Sys>(
 /// The program's file, and the path that led there.
 struct Found<S: Sys> {
     path: Path<S>,
-    file: Node<S>,
+    ran: Ran<S>,
 }
 fn find<S: Sys>(
     by: &mut Steps<'_, '_, S>,
@@ -144,8 +144,8 @@ fn find_direct<S: Sys>(
     name: &[u8],
 ) -> Result<Found<S>, StartError> {
     let path = path_of(by, &[name])?;
-    let file = look_up(by, from.mounts, from.location.clone(), &path).map_err(no_file)?;
-    Ok(Found { path, file })
+    let ran = look_up(by, from.mounts, from.location.clone(), &path).map_err(no_file)?;
+    Ok(Found { path, ran })
 }
 /// `None` if it isn't there, or if nobody may run it. A later folder may have a better one.
 ///
@@ -164,7 +164,7 @@ fn find_in<S: Sys>(
         return Ok(None);
     };
     match look_up(by, from.mounts, from.location.clone(), &path) {
-        Ok(file) => Ok(Some(Found { path, file })),
+        Ok(ran) => Ok(Some(Found { path, ran })),
         Err(WalkEnd::Refused(why)) if why != Errno::ENOMEM => Ok(None),
         Err(why) => Err(no_file(why)),
     }
@@ -183,8 +183,12 @@ fn no_file(why: WalkEnd) -> StartError {
         WalkEnd::Refused(Errno::ENOMEM) | WalkEnd::File(FileEnd::NoMemory) => StartError::NoMemory,
         WalkEnd::Killed | WalkEnd::File(FileEnd::Ended(_)) => StartError::Killed,
         WalkEnd::Refused(_)
-        | WalkEnd::File(FileEnd::Damaged | FileEnd::OtherKind | FileEnd::Perm) => {
-            StartError::BadProgram
-        }
+        | WalkEnd::File(
+            FileEnd::Damaged
+            | FileEnd::OtherKind
+            | FileEnd::Perm
+            | FileEnd::Denied
+            | FileEnd::TooLong,
+        ) => StartError::BadProgram,
     }
 }

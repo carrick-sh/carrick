@@ -23,8 +23,8 @@ use crate::{
 };
 use carrick_arch::{Arch, Pages};
 use carrick_kernel::{
-    Cx, StreamEnd,
-    pipe::{self, Awaits, Begins, End, Moved, NoRoom, Reader, Seen, There, Writer},
+    Cx, StreamEnd, lookout,
+    pipe::{self, Awaits, Begins, Counts, End, Moved, NoRoom, Reader, Seen, There, Writer},
 };
 use carrick_linux_abi::{
     Access, CloseOnExec, ControlNumber, Cpu, Errno, Fd, FdWord, OpenFlag, PipeFlags, PipeSize,
@@ -99,17 +99,17 @@ impl Polled {
         }
     }
 }
-/// Until when somebody sleeps for whom this counts. `None` if nothing of it ever comes.
-fn awaits(says: &Polled, counts: PollEvents) -> Option<Awaits> {
+/// What it is at a pipe that counts for somebody. `None` if nothing of it ever comes.
+fn what_counts(says: &Polled, counts: PollEvents) -> Option<Counts> {
     if says.there.only(counts) != PollEvents::NONE || wrong!(APollForTheEndHearsOfBytes) {
         // The end wakes them too, so it has to count, or they would never sleep.
         check(
             counts.has(says.gone),
             "somebody waits for bytes or room, and not for the end",
         );
-        return Some(Awaits::Something);
+        return Some(Counts::All);
     }
-    counts.has(says.gone).then_some(Awaits::TheEnd)
+    counts.has(says.gone).then_some(Counts::TheEnd)
 }
 
 /// Why a pipe took or gave nothing.
@@ -194,7 +194,11 @@ impl<S: Sys> Reading<S> {
         me: &Current<'a, S>,
         counts: PollEvents,
     ) -> Option<Watch<'a, Seen, ObjectL, S>> {
-        Some(self.end.watch(me, awaits(&Self::POLLED, counts)?))
+        let counts = what_counts(&Self::POLLED, counts)?;
+        Some(
+            self.end
+                .watch(me, Awaits::new(counts, lookout::Awaits::Something)),
+        )
     }
     pub(crate) fn close(&self, at: &mut At<'_, Drain>) {
         self.end.close(at)
@@ -265,7 +269,11 @@ impl<S: Sys> Writing<S> {
         me: &Current<'a, S>,
         counts: PollEvents,
     ) -> Option<Watch<'a, Seen, ObjectL, S>> {
-        Some(self.end.watch(me, awaits(&Self::POLLED, counts)?))
+        let counts = what_counts(&Self::POLLED, counts)?;
+        Some(
+            self.end
+                .watch(me, Awaits::new(counts, lookout::Awaits::Something)),
+        )
     }
     pub(crate) fn close(&self, at: &mut At<'_, Drain>) {
         self.end.close(at)
@@ -322,7 +330,7 @@ fn pipe_of<S: Sys>(file: &OpenFile<S>) -> Result<&pipe::Pipe<S>, Early> {
     match file.what() {
         What::Reading(reading) => Ok(reading.end.pipe()),
         What::Writing(writing) => Ok(writing.end.pipe()),
-        What::Null(_) | What::File(..) | What::Folder(..) | What::Place(_) => {
+        What::Null(_) | What::File(..) | What::Folder(..) | What::Place(_) | What::Counter(_) => {
             Err(Errno::EBADF.into())
         }
         // To a program it's a pipe, and nobody has asked for its size yet.
