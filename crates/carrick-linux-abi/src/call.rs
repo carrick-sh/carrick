@@ -6,7 +6,7 @@
 use crate::{
     AltstackBounds, AltstackRestoreCheck, ClockTicks, Errno, EventArm, EventRecord, EventX86, Fd,
     FileInfo, Gives, Group, HandlerEntry, Pid, Position, RestorerPolicy, Seconds, Session, SigCode,
-    StatArm, StatX86, Tid, TimerSlack, frame,
+    Signal, StatArm, StatX86, Tid, TimerSlack, frame,
 };
 use carrick_arch::UserVa;
 use carrick_wire::{low_half, wrong};
@@ -780,6 +780,12 @@ impl From<ByteCount> for Answer {
 impl From<()> for Answer {
     fn from((): ()) -> Self {
         Answer::number(0)
+    }
+}
+/// What rt_sigtimedwait(2) has taken.
+impl From<Signal> for Answer {
+    fn from(taken: Signal) -> Self {
+        Answer::number(taken.get().into())
     }
 }
 impl From<Pid> for Answer {

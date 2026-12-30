@@ -97,7 +97,7 @@ Not in it: N6 (memory after N and 2N rounds), because the runner checks that aro
 | **5.8** | Timers | the clocks, and how much CPU time is used | 5.F, 5.W |
 | **5.9** | Signals and processes as descriptors | no | 5.4, 5.6 |
 | **5.10** | The files under `/proc` that the list opens | `stat`, `syscall`, `task/`, `status`, `comm` | –. `stat` comes before 5.5, and 5.5 adds its letter `T` |
-| **5.11** | Who ends when memory runs out | its plan (#4980) and two models (#5351), in work | – |
+| **5.11** | Who ends when memory runs out | built, in review (#4980) | – |
 | **5.12** | The stress, the exact counts, and Docker | no | 5.3, 5.5, 5.6, 5.7, 5.8, 5.11 |
 
 **Beside these, with their own issues:** the lock's split, a pipe's kept page and the CPUs' small stocks (#5401), and the page with the clock (#5402).
@@ -358,6 +358,7 @@ struct OfOne<P>   { /* as it is, and: */ waits_for: SignalSet, for_thread: Waiti
 - **Each process counts for itself,** and not for its container. So there is no new lock.
 - Before a hold that may tell 64 processes, the call takes 64 rooms. It doesn't count first and begin again. If memory runs out, it's as if too many waited.
 - A child's end takes no room along: a real-time signal from there waits as a standard one does, so two of one number are one.
+- `rt_sigtimedwait` and its table are as written here. The five places ask `told.rs`, which the model runs too, and the rest of the model is still a sketch. A thread that goes to sleep where no handler can run passes on only what goes by it.
 - To make it faster, begin with the rooms that a hold hasn't used: today they go back, and the next hold takes new ones.
 
 **There is no new wait and no new waker.** A thread in `rt_sigtimedwait` sleeps on nothing, as one in `rt_sigsuspend` does, and is woken by the same alert. What is new is one set in its own state: which signals it waits for.
@@ -488,7 +489,7 @@ A call that ends without a signal has nothing to pass on: by its time, by EINTR 
 
 sigtimedwait(2) tells a program to block what it waits for, so the right column is about programs with a mistake. For the third row whoever sends asks the set too, so this piece needs nothing of 5.5.
 
-**A stop ends the call, and doesn't pause it.** It answers EINTR as it's told to stand, and stands on its way out. So a signal that comes while the process stands is *not* its answer, though it's what it wanted. It waits, and the next call gets it. The same goes for a SIGCONT that it waits for *(record: `waits_for_signals-stops`)*. So 5.5's `EvenByAStop` is decided before the thread stands. Until 5.5 is there, no process stops.
+**A stop ends the call, and doesn't pause it.** It answers EINTR as it's told to stand, and stands on its way out. So a signal that comes while the process stands is *not* its answer, though it's what it wanted. It waits, and the next call gets it. The same goes for a SIGCONT that it waits for *(record: `waits_for_signals-stops`)*. So a look of a call that would sleep takes nothing of its set once a halt has begun, and that look is the call's last. A call with a time of 0 isn't cut short, and looks as ever.
 
 **What it brings along**
 
@@ -984,9 +985,9 @@ Other `/proc` files opened by probes outside 5.10's current scope (no code here)
 
 ### 5.11 Who ends when memory runs out
 
-**In work, with a plan and a review of its own** (#4980). The first draft's text is out of date, and isn't repeated here. What the other pieces need to know:
+**Built as its plan says** (#4980). How the line and the picker work is in `SLICE2.md`, 2.8, and what a program and an embedder see is in `docs/linux.md`, "No memory left". What the other pieces need to know:
 
-- The one who ends comes from the container that uses the most memory (owner, 2026-12-27). One place picks. Whoever needs a page only waits, and stands in a line that a kill can leave from the middle.
+- The one who ends comes from the container that uses the most memory (owner, 2026-12-27). One place picks, a thread of the kernel's own. Whoever needs a page only waits, and stands in a line that a kill can leave from the middle.
 - `mmap` and `fork` still answer ENOMEM, and never end anybody.
 - **An exit must never need memory,** or this can't end. A handler's frame is built only for a thread that goes on. 5.5 has the same duty: a thread that stands and is killed asks for no page before its last word.
 - A stop must end the wait in the line for memory, and the thread then stands without a place in it (`SLICE2.md`, 2.8). That is 5.5's test, on 5.11's line.

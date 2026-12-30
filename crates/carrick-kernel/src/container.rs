@@ -1,6 +1,6 @@
 //! Everything that one launch has started: its first process, and all that came from a fork in it.
 use crate::{AllIdle, Finding, Kill, Process, Thread, ThreadId, process::ProcessId};
-use carrick_mem::{Map, Nr, Pooled, Ref, Sys, TakeError, Tally, Vacant};
+use carrick_mem::{Map, Nr, Owners, Pooled, Ref, Sys, TakeError, Tally, Vacant};
 use carrick_sync::{At, ContainerL, Current, Drain, Ended, Gate, Owed, State, Top, Until};
 use carrick_wire::{End, StartError, check, must, stop, wrong};
 
@@ -151,6 +151,31 @@ impl<S: Sys> Container<S> {
                     from = number.next()
                 }
                 Some(from)
+            })
+        }
+    }
+    /// Ends each process in here that has this memory. A hold tells as few threads as in [`end`](Container::end), and looks at as few
+    /// processes.
+    pub(crate) fn ends_with_a_memory(&self, at: &mut At<'_, Top>, memory: &Owners<S>) {
+        let mut next = Some((ProcessId::NONE, ThreadId::NONE));
+        while let Some(from) = next {
+            next = self.census.with(at, |census, at| {
+                let ((mut from, mut thread), mut told) = (from, 0);
+                while told < AT_ONCE {
+                    let (&number, process) = census.all.starting_at(&from)?;
+                    let first = if number == from {
+                        thread
+                    } else {
+                        ThreadId::NONE
+                    };
+                    let (heard, rest) = process.ends_with_its_memory(at, memory, first);
+                    told += heard.max(1);
+                    (from, thread) = match rest {
+                        Some(thread) if !wrong!(OnlyTheFirstFewHearAtOnce) => (number, thread),
+                        _ => (number.next(), ThreadId::NONE),
+                    }
+                }
+                Some((from, thread))
             })
         }
     }

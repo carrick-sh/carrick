@@ -117,17 +117,26 @@ commit messages and the dated documents in `docs/design` still say it that way.
   - Each push to a draft gets the quick set, about ten minutes: the lints, the
     tests, and the planted mistakes that the change is about.
   - A change of locks, memory, signals, CPU code or the checks gets the full set
-    before it joins a batch, and a Mac's run too if it is risky (below). So does all
-    else that `scripts/quick.list` doesn't name, but for text. Mark the pull request
-    as ready, and run all jobs again. From then on each push gets the full set.
-  - A `batch/` branch gets everything, with every planted mistake. After a Mac's
-    run and a review, `main` moves from there. The next points say what else is
-    allowed. The night runs stay. Text alone has a job of its own, `documents`.
+    before it joins a batch. So does all else that `scripts/quick.list` doesn't
+    name, but for text. Mark the pull request as ready, and run all jobs again. From
+    then on each push gets the full set.
+  - A `batch/` branch gets everything, with every planted mistake. Once all of it is
+    green and every piece has its review, `main` moves from there. The night runs
+    stay. Text alone has a job of its own, `documents`.
+  - **No landing waits for a Mac** (owner, 2026-12-30). Everybody's change has to
+    compile for a Mac, which the lints look at, and the soft CPUs on GitHub cover
+    most of the host's side. A Mac tests the newest `main` after each landing.
+    - The HVF lead keeps `main` green there and looks after `crates/carrick-hvf`.
+      Only a change in that crate needs a Mac's run before it lands, because GitHub
+      can't run it.
+    - A red Mac holds nothing up by itself. If the kernel is at fault, and that is
+      still so after four hours, only the mend lands.
+    - A slice closes only with a green Mac on its last commit.
   - An admin merge may take the place of a repeated run (owner, 2026-12-29). The
     director uses it like this:
-    - A change needs its full set, its Mac's run and its review once, for its own
-      code. None of them is ever left out, and a check that was red or never
-      finished hasn't passed.
+    - A change needs its full set and its review once, for its own code. Neither of
+      them is ever left out, and a check that was red or never finished hasn't
+      passed.
     - If only `main` has changed since, and nothing new there is in the same files,
       numbers or rules, it may land without a batch. A change of locks, memory or
       signals still goes through one, and so does a stack.
@@ -135,20 +144,11 @@ commit messages and the dated documents in `docs/design` still say it that way.
       tests, and the tests that the change is about pass on it, exact counts too.
     - Such a change hasn't had every planted mistake tried. The next batch or the
       night does that, and what they find is mended first.
-  - **One Mac's run for a whole batch** (owner, 2026-12-30, after a trial). It counts
-    as the Mac's run of each piece in it, but not of a risky one, which needs its own
-    before it joins. Risky is the kernel's code for locks and wake-ups, memory,
-    signals, scheduling and CPU time, traps, or one type of CPU, and a new test that
-    starts a machine. An admin merge without a batch still needs the change's own run.
-  - **A batch without a risky piece may land before its Mac's run** (owner,
-    2026-12-30), once all of GitHub is green and every piece has its review. A Mac
-    tests that very commit right afterwards. If it is red, or if no Mac has answered
-    after four hours, nothing lands but the mend.
   - **A batch that is red only because of a known fault in a test may land** (owner,
     2026-12-30). The fault is in the test or in a tool, its cause is known, and it has
-    an issue. Every piece has its review, a Mac's run is green, and so is every other
-    check. The batch says in public what was red and why, and the mend comes next. It
-    never holds for a test that says that the kernel is wrong, or while nobody is sure.
+    an issue. Every piece has its review, and every other check is green. The batch
+    says in public what was red and why, and the mend comes next. It never holds for a
+    test that says that the kernel is wrong, or while nobody is sure.
   - Don't merge `main` into a finished change only to be up to date: that starts
     all its checks again.
   - The last line of the job `limits` says which set it was. Quick and green is

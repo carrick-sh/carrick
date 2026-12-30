@@ -15,7 +15,7 @@ use carrick_ladder::{
     one_each::{Place, own_errands},
 };
 use carrick_linux_abi::{
-    ExitCode, FromArg, Group, SigAction, SigActionFlag, SignalSet, WaitidOptions,
+    ExitCode, FromArg, Group, SigAction, SigActionFlag, SigCode, SigInfo, SignalSet, Uid, WaitidOptions,
 };
 use carrick_mem::{Bytes, STEPS_IN_ONE_HOLD, as_dyn};
 use carrick_wire::End;
@@ -6510,6 +6510,70 @@ fn proc_all_rows_and_questions_matrix() {
             goes(&p2, &mut at.lend(), end_of(p2.pid));
             goes(&high, &mut at.lend(), end_of(high.pid));
             gets_all(at, first, &[high.pid, p2.pid]);
+        })
+    })
+}
+/// What waits of every signal that can wait, for the process and for its first thread, each with a value.
+fn fills_its_queues(at: &mut At<'_, Top>, by: &Member<Fake>, whose: &Member<Fake>) {
+    let never = SignalSet::unstoppable().with(Signal::SIGCONT.into());
+    let info = SigInfo::sent(Signal::SIGUSR1, SigCode::USER, Pid::FIRST, Uid(0));
+    let value = signal::Brings::Said(info.said_with(None).expect("the rest is 0"));
+    whose.signals.holds_back_only(at, Nth::FIRST, SignalSet::EVERY);
+    for signal in Signal::all().filter(|signal| !never.has(*signal)) {
+        for to in [signal::To::Process, signal::To::Thread(Nth::FIRST)] {
+            let sent = by.sends_as(at, Whom::One(whose.pid), Some(signal), to, value);
+            assert!(sent.is_ok_and(|anybody| anybody), "it's there, and has a place")
+        }
+    }
+}
+/// More processes than one hold goes through get one signal more, and everything that can wait waits for each of them already. Each takes
+/// its way along all of that. SIGCONT also takes back what would stop them.
+///
+/// No mistake: `a_parents_end_is_short` notices if each process has looks of its own. This one says that full queues still fit in.
+#[test]
+fn a_kill_of_many_with_full_queues_is_short() {
+    alone("family::tests::a_kill_of_many_with_full_queues_is_short", || {
+        first_process(|at, first| {
+            let all: Vec<_> = (0..70).map(|_| has_a_child(at, first)).collect();
+            for one in &all {
+                fills_its_queues(at, first, one)
+            }
+            for signal in [Signal::new(64).expect("a signal"), Signal::SIGCONT] {
+                let sends = || first.send_to(at, Whom::Everybody, Some(signal), signal::To::Many);
+                let (sent, steps) = Fake::longest_hold(sends);
+                assert!(sent.is_ok_and(|anybody| anybody), "they are there");
+                assert!(steps <= STEPS_IN_ONE_HOLD.into(), "steps in one hold: {steps}, with {signal:?}")
+            }
+            for one in &all {
+                goes(one, &mut at.lend(), end_of(one.pid))
+            }
+            let all: Vec<_> = all.iter().map(|one| one.pid).collect();
+            gets_all(at, first, &all)
+        })
+    })
+}
+/// A process ends, and 7,000 of one signal still wait for it. They go once no lock is held, and nobody goes through them before.
+///
+/// No mistake: `rows_count_their_steps` notices if a whole row costs a step for each. This one asks for a whole process.
+#[test]
+fn an_end_with_a_long_queue_is_short() {
+    alone("family::tests::an_end_with_a_long_queue_is_short", || {
+        first_process(|at, first| {
+            const MANY: u32 = if cfg!(miri) { 70 } else { 7_000 };
+            let child = has_a_child(at, first);
+            child.signals.holds_back_only(at, Nth::FIRST, SignalSet::EVERY);
+            for _ in 0..MANY {
+                let sent = first.send_to(at, Whom::One(child.pid), Signal::new(64), signal::To::Process);
+                assert!(sent.is_ok_and(|anybody| anybody), "it's there")
+            }
+            let pid = child.pid;
+            let (_, steps) = Fake::longest_hold(|| {
+                goes(&child, &mut at.lend(), end_of(pid));
+                gets_all(at, first, &[pid]);
+                drop(child);
+                own_errands(&mut at.lend())
+            });
+            assert!(steps <= 100, "steps in one hold: {steps}, with {MANY} in a row")
         })
     })
 }
