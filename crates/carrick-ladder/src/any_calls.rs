@@ -641,7 +641,8 @@ impl Told {
 /// So many the kernel answers with if a call isn't written.
 const ENOSYS: i64 = 38;
 /// Of all calls of the lists, at least one in so many has to have an answer. A child may end in any call, so there can't be one for each.
-const ONE_IN: u64 = 4;
+/// Where nothing is wrong, about three in four have one (seen on KVM).
+const ONE_IN: u64 = 2;
 /// How often each call was made, and what came of it.
 #[derive(Clone, Debug, Default)]
 pub struct Tally {

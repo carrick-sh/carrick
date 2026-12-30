@@ -153,15 +153,16 @@ fn a_run_that_tries_nothing_is_red() {
         Tally::default(),
         after(0, 0),
         after(STEPS, ToldPage::BEGUN),
-        after(STEPS / 4 - 1, 0),
+        after(STEPS / 2 - 1, 0),
     ];
     for tally in nothing {
         let says = tally.has_tried_enough();
         assert!(says.is_err(), "a run without answers is green: {tally}");
     }
-    let mut enough = after(STEPS / 2, -14);
-    assert_eq!(enough.has_tried_enough(), Ok(()));
-    assert!(enough.in_short().starts_with("512 of 1024 calls have"));
+    let half = after(STEPS / 2, -14);
+    assert_eq!(half.has_tried_enough(), Ok(()));
+    assert!(half.in_short().starts_with("512 of 1024 calls have"));
+    let mut enough = after(STEPS, -14);
     // Those that are cut short count as lists that have tried nothing.
     enough.add(&list, &Played::CutShort, &table);
     assert_eq!(enough.has_tried_enough(), Ok(()));
