@@ -8,7 +8,7 @@ use crate::{
 };
 use carrick_arch::{KernelStack, Pages};
 use carrick_mem::{
-    Held, Map, Owner, Owners, Pooled, Ref, Space, StillHas, Sys, TakeError, Tally, Vacant,
+    Bytes, Held, Map, Owner, Owners, Pooled, Ref, Space, StillHas, Sys, TakeError, Tally, Vacant,
     gives_soon,
 };
 use carrick_sync::{
@@ -636,6 +636,13 @@ fn never_ran(why: StartError) -> End {
     End { how, code: 0 }
 }
 
+/// Every process has left, and nothing starts any more. Only `Kernel::waits_for_the_last` says so.
+pub struct AllHaveLeft(());
+impl AllHaveLeft {
+    /// A model of the [`Rests`](crate::shown::Rests) has no processes.
+    #[cfg(test)]
+    pub(crate) const IN_A_MODEL: AllHaveLeft = AllHaveLeft(());
+}
 impl<S: Sys> Kernel<S> {
     /// How long the threads of this process have had a CPU, those too that have gone, and what else is counted of them.
     pub fn used(&self, process: &Process<S>, at: &mut At<'_, Drain>) -> Usage {
@@ -661,6 +668,22 @@ impl<S: Sys> Kernel<S> {
         let kind = kind.ok_or(StartError::NoPersonality)?;
         let Roles { process, thread } = kind.admit(at, &what)?;
         let container = self.one_more_container(at)?;
+        let begun = self.begins_in(at, &container, process, thread, what.payload);
+        if begun.is_err() {
+            // Whoever ends the machine may have found it already, and waits until it's empty.
+            container.nobody_comes(at)
+        }
+        begun
+    }
+    /// The first process of a new container, and its thread.
+    fn begins_in(
+        &'static self,
+        at: &mut At<'_, Top>,
+        container: &Ref<Container<S>>,
+        process: Ref<dyn ProcessRole<S>>,
+        thread: Ref<dyn ThreadRole<S>>,
+        payload: Ref<Bytes<S>>,
+    ) -> Result<Ref<Process<S>>, StartError> {
         let space = Space::new_for(at, container.tally())?;
         // Not before the container is there: `end_all`.
         let id = self.id_for_a_launch(at).ok_or(StartError::Killed)?;
@@ -672,8 +695,7 @@ impl<S: Sys> Kernel<S> {
             None,
             Pages(0),
         );
-        let (thread, places) =
-            self.begins_with(at, process, thread, Begin::Load(what.payload, None))?;
+        let (thread, places) = self.begins_with(at, process, thread, Begin::Load(payload, None))?;
         container.begin(at, places, &thread)?;
         let program = must(thread.program.as_ref(), "a launch's thread has a program");
         Ok(program.process.clone())
@@ -715,6 +737,22 @@ impl<S: Sys> Kernel<S> {
         }
         let closed = self.start_no_more(at);
         self.end_each(at, &closed)
+    }
+    /// Returns once every process has left, after [`end_all`](Self::end_all). Only for the control thread, which nobody ends.
+    ///
+    /// A launch that comes too late leaves a container where nobody ever was. It says so itself: [`Container::nobody_comes`].
+    pub(crate) fn waits_for_the_last(
+        &self,
+        at: &mut At<'_, Top>,
+        me: &Current<'_, S>,
+    ) -> AllHaveLeft {
+        let mut last = None;
+        while let Some(container) = self.containers.after(&mut at.lend(), last.as_ref()) {
+            let ended = container.has_nobody_left(at, me);
+            must(ended.ok(), "something ended a wait of the control thread");
+            last = Some(container)
+        }
+        AllHaveLeft(())
     }
     /// This memory ends as a whole, and its programs with it. False if all of it has gone, or if it ends already.
     ///
