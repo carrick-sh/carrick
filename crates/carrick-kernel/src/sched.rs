@@ -600,6 +600,13 @@ unsafe impl<A: Arch> Platform for Real<A> {
         _: &mut At<'_, H>,
         park: impl FnOnce() -> bool,
     ) {
+        let thread = seat.thread.get().cast::<Thread<Real<A>>>();
+        let wait_turn = if thread.is_null() {
+            None
+        } else {
+            // SAFETY: `seat` is the running thread's own seat; `seat.thread` points to its `Thread`.
+            unsafe { (*thread).enter_wait() }
+        };
         // Another CPU may run the thread as soon as that has said that it sleeps.
         let park = || {
             let here = Desk::<A>::here().seat.get();
@@ -616,6 +623,10 @@ unsafe impl<A: Arch> Platform for Real<A> {
         } else {
             // SAFETY: the running thread's own seat. `park` stays on this stack until it has been called.
             unsafe { step_aside::<A>(seat, Left::sleeps(&mut ManuallyDrop::new(park))) }
+        }
+        if !thread.is_null() {
+            // SAFETY: `seat` is still this running thread's own seat.
+            unsafe { (*thread).leave_wait(wait_turn) }
         }
     }
     unsafe fn queue(seat: *const Seat, at: &mut At<'_, Drain>) {

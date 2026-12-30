@@ -7,7 +7,8 @@ on purpose, and what is missing.
 Carrick is an experiment. Most of Linux isn't there yet, and nobody has reviewed
 its security. **Never run untrusted code in it.**
 
-Containers in one machine share one kernel. Nothing keeps them apart against side
+Containers in one machine share one kernel, and trust each other. By default nothing limits
+how much of the machine one of them uses. Nothing keeps them apart against side
 channels of the CPU, such as Meltdown and Spectre: a program might guess what is in
 another container's memory, or in that of the process that runs the machine. **Use one
 machine for each level of trust**, on a Mac one process. That is only a precaution:
@@ -206,6 +207,10 @@ These work, within the limits that are named, and on both CPUs unless it says ot
 
 - **`tgkill`:** The same.
 
+- **`rt_sigqueueinfo`:** A signal with a value, for a process: sigqueue(3) stands on it. 48 bytes of the `siginfo_t` arrive, the kernel writes the signal's number itself, and the rest is 0. If the rest isn't 0, the answer is E2BIG for a code that Linux doesn't know. Only to its own number may a thread say that the kernel has sent it, or `tkill`: EPERM for any other *(records: `rt_sigqueueinfo`, `rt_sigqueueinfo-queue`)*. Real-time signals wait in a queue, whoever sends them: the lowest first, and those of one number in the order in which they came. `RLIMIT_SIGPENDING` of the receiver says how many may wait, and one more is EAGAIN for `tkill` and for a value.
+
+- **`rt_tgsigqueueinfo`:** The same for one thread of a process: pthread_sigqueue(3) stands on it *(record: `rt_sigqueueinfo`)*.
+
 - **`sigaltstack`:** Remembers the alternate stack, runs `SA_ONSTACK` handlers on it, disarms on entry with `SS_AUTODISARM`, and restores `uc_stack` on `rt_sigreturn`.
 
 - **`futex`:** Sleeps and wakes at a number (`FUTEX_WAIT`, `FUTEX_WAKE` and both with bits), moves sleepers to another one (`FUTEX_REQUEUE`, `FUTEX_CMP_REQUEUE`), and changes a number on the way (`FUTEX_WAKE_OP`). It works in one process and across shared memory. Two processes that run in one memory (`CLONE_VM`) also meet there with `FUTEX_PRIVATE_FLAG`, though futex(2) says that this flag is for one process *(record: `lent-wakes`)*. A sleeper that was moved and is then stopped (`SIGSTOP`, a debugger, `docker pause`) begins its call again when it goes on, and with the address that it was called with. So it's back at its first number, or hears EAGAIN if that has changed *(record: `futex_requeue-stopped`)*. Locks that know their owner (`FUTEX_LOCK_PI` and its family) are ENOSYS, and counted as unknown.
@@ -322,6 +327,7 @@ Three of them belong to the memory: `PR_SET_DUMPABLE`, `PR_SET_THP_DISABLE` and 
 | `PR_SET_THP_DISABLE` `PR_GET_THP_DISABLE` | It remembers whether the process wants no huge pages, and nothing goes by it. EINVAL for the flag that Linux has since 6.18, and that is counted |
 | `PR_SET_MDWE` `PR_GET_MDWE` | No new code: memory that can be written can't be run, and none that wasn't code becomes it. EACCES from `mmap` and `mprotect`. There is no way back. With `PR_MDWE_NO_INHERIT` that is only for the memory that the process has: neither a child nor the next program has it. For `execve`, see "Different on purpose" |
 | `PR_MCE_KILL` `PR_MCE_KILL_GET` | It remembers when the thread wants to hear of broken memory. It never hears of any. A call that is refused changes nothing. On Linux 6.12 it does if the time isn't one of the three, such as 3 or 2^32: that is EINVAL, and a thread that has said neither "early" nor "late" hears "late" from then on |
+| `PR_SET_PTRACER` | EINVAL, as on Linux without the Yama security module (Ubuntu/GitHub's Linux with Yama returns 0 for `PR_SET_PTRACER_ANY`; `another` and `regroup` accept either) |
 
 ### What a handler does to a call that waits
 
@@ -639,6 +645,14 @@ at any time, and so may the store's `clean_up`: a machine that has the file keep
   If the signal is for the process and another thread lets it through, that one runs the handler at once. On Linux it waited for the first thread, which ran the handler after its `vfork`, while another one slept in `rt_sigsuspend` with nothing held back *(record: `vfork_signal_sibling`)*.
   *Why:* Such a call can wait for a host that takes long, and a thread that could run the handler is there. kill(2) promises no program which thread it will be.
 
+- **How many signals may wait** (`RLIMIT_SIGPENDING`).
+  Each process counts what waits for it and its threads. Linux counts for all processes of a user together. Here only a real-time signal and one with a value count, and on Linux a SIGUSR1 from `kill` does too.
+  *Why:* The limit is there to guard the kernel's memory, and other signals take none here. A program sees it only if it sets a low limit and sends both kinds, or to many processes.
+
+- **A real-time signal that nobody has sent with a call.**
+  A child's end may be one (`clone`), and a parent's end too (`PR_SET_PDEATHSIG`). Two of one number that come so, and that nobody has taken in between, are one. On Linux both wait.
+  *Why:* A process that ends takes no memory for it. No program that we know asks for more than one.
+
 - **A long `mmap` over old memory, or a long `mprotect`, that another thread sees.**
   It goes from the lowest page to the highest, and other threads go on meanwhile. So one of them can find a low page that is new, or closed, and after that a high one that is still as before. On Linux whoever finds the first waits until all of it has changed: on 6.12 no thread ever saw that, in 15,500 looks during an `mmap` of 1 GiB and 44,860 during an `mprotect`. An `munmap` is like that on Linux too, 650,881 times in 1.3 million looks.
   *Why:* Nobody waits for a whole gigabyte to touch a page. A program whose threads use memory while another one replaces it can't rely on either.
@@ -822,7 +836,7 @@ Nobody has chosen these for good. Don't rely on them.
   *Why:* The one that asks for the last page often uses the least, and says nothing about who has the memory.
 
 - **A signal with a handler.**
-  Sent signals run their handlers on both CPUs (following Linux on each: x86-64 resets vectors and `DF`/`TF` on entry and refuses alternate-stack spills below `ss_sp` with SIGSEGV, while arm64 Linux 7.0 keeps `v0`–`v31`, `fpcr`, `fpsr` and `NZCV` unchanged and writes spills below `ss_sp` unless the page is unwritable, and reports `SEGV_ACCERR` rather than `SI_KERNEL` on bad `rt_sigreturn`). A handler for SIGCHLD runs when a child ends, and hears which one and how; the two times in its `siginfo_t` are 0. Still missing for now: handlers for faults, who has sent a signal (`siginfo_t` always says process 1 and user 0, also if a child ends whose last signal isn't SIGCHLD), and real-time signal queues.
+  Sent signals run their handlers on both CPUs (following Linux on each: x86-64 resets vectors and `DF`/`TF` on entry and refuses alternate-stack spills below `ss_sp` with SIGSEGV, while arm64 Linux 7.0 keeps `v0`–`v31`, `fpcr`, `fpsr` and `NZCV` unchanged and writes spills below `ss_sp` unless the page is unwritable, and reports `SEGV_ACCERR` rather than `SI_KERNEL` on bad `rt_sigreturn`). A handler for SIGCHLD runs when a child ends, and hears which one and how; the two times in its `siginfo_t` are 0. Still missing for now: handlers for faults, who has sent a signal (`siginfo_t` always says process 1 and user 0, also if a child ends whose last signal isn't SIGCHLD).
 
 - **A signal that stops a process.**
   `kill` answers ENOSYS for SIGSTOP, SIGTSTP, SIGTTIN and SIGTTOU, unless whoever would get one ignores it, holds it back or is process 1. Nothing ever stops, so SIGCONT does nothing. `clone` takes one of the four as the child's last signal. When the child ends, its parent goes on, and the signal is lost. On Linux the parent stops.
@@ -963,11 +977,15 @@ Nobody has chosen these for good. Don't rely on them.
 - **`/proc/<pid>/stat` and `/proc/<pid>/task/<tid>/stat`.**
   All 52 fields of `proc_pid_stat(5)` are formatted. Real values are reported for `pid` (field 1), `comm` (field 2, in parentheses, verbatim including spaces and `)`), `state` (field 3: `R`, `S`, or `Z`; `T` comes with job-control stops), `ppid` (field 4), `pgrp` (field 5), `session` (field 6), `priority` (field 18: `20`), and `num_threads` (field 20). The remaining fields are currently reported as `0` because the kernel does not track them yet (no terminal, no per-process CPU/fault/memory accounting, no real-time scheduling, and no recorded ELF address layout): `tty_nr` (7), `tpgid` (8 — without a terminal Linux reports `-1`, here `0`), `flags` (9), `minflt` (10), `cminflt` (11), `majflt` (12), `cmajflt` (13), `utime` (14), `stime` (15), `cutime` (16), `cstime` (17), `nice` (19), `itrealvalue` (21), `starttime` (22), `vsize` (23), `rss` (24), `rsslim` (25), `startcode` (26), `endcode` (27), `startstack` (28), `kstkesp` (29), `kstkeip` (30), `signal` (31), `blocked` (32), `sigignore` (33), `sigcatch` (34), `wchan` (35), `nswap` (36), `cnswap` (37), `exit_signal` (38), `processor` (39), `rt_priority` (40), `policy` (41), `delayacct_blkio_ticks` (42), `guest_time` (43), `cguest_time` (44), `start_data` (45), `end_data` (46), `start_brk` (47), `arg_start` (48), `arg_end` (49), `env_start` (50), `env_end` (51), and `exit_code` (52). Entries under `/proc` report a fixed timestamp (`2001-09-09T01:46:40Z`, instead of the current time) and `st_nlink = 2` on folders (instead of counting subdirectories). Mounting on or inside a folder whose key carries a birth (such as `/proc/<pid>`) is refused: on Linux such a mount goes together with the process; fixed folders without a birth are unaffected. `stat("..")` and `open("..", O_PATH)` from `/proc/T/task/U` after `T` has exited (or `/proc/P/task/T` after `P` has exited) return `ESRCH` here (matching `chdir("..")` and `open("..", O_DIRECTORY)`), whereas Linux 7.0 returns `0`.
 
+- **`/proc/<pid>/syscall` and `/proc/<pid>/task/<tid>/syscall`.**
+  Reports mode `0o100400` and size `0`. For a thread currently waiting in a system call (or for a thread reading its own `/proc/self/syscall`), formats `<nr> 0x<a0> 0x<a1> 0x<a2> 0x<a3> 0x<a4> 0x<a5> 0x<sp> 0x<pc>\n` from the thread's saved user registers; for a thread waiting outside a system call (such as a page fault or stop), formats `-1 0x<sp> 0x<pc>\n`; for a running thread, formats `running\n`; for a zombie, formats `-1 0x0 0x0\n`. On Linux 7.0 a job-control stopped thread reports 9 fields on x86-64 and `-1 0x<sp> 0x<pc>` on arm64 (job-control stops are piece 5.5). Who may read another process's file goes by the same rule as `get_robust_list`: as root, `open` succeeds and `read` returns `EPERM` when access is denied; a user who isn't root gets `EACCES` on `open` instead (later, with users).
+
 ## Missing, and often wanted
 
 - **Files that can be written.** A program can read the files of its image, and can't write any or
-  make a new one. Only `/proc/self`, `/proc/<pid>/stat`, `/proc/<pid>/task/<tid>/stat`, and
-  `/proc/<pid>/task` exist under `/proc`, and nothing can be put into `/tmp`.
+  make a new one. Only `/proc/self`, `/proc/<pid>/stat`, `/proc/<pid>/syscall`,
+  `/proc/<pid>/task`, `/proc/<pid>/task/<tid>/stat`, and `/proc/<pid>/task/<tid>/syscall` exist
+  under `/proc`, and nothing can be put into `/tmp`.
 
 - **Shared memory with a name.** A program shares memory only with its children. There is no
   `memfd_create`, no `/dev/shm`, and no System V shared memory.
@@ -983,7 +1001,7 @@ Nobody has chosen these for good. Don't rely on them.
   The handler hears who has sent it, `SI_TKILL` and the program's own number, as on Linux *(record: `who_sent`)*.
 
 - **Signals.** A program can catch the signals that others send, hold them back and ignore them.
-  Its handler hears who has sent it. Handlers for faults, stopping and real-time queues are not there yet. How long a
+  Its handler hears who has sent it. Handlers for faults and stopping are not there yet. How long a
   child has run is 0 in the `siginfo_t` of its SIGCHLD.
 
 - **Time.** A program can ask what time it is and how long it has worked, and it can sleep. There are no

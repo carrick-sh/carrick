@@ -68,6 +68,8 @@ pub struct Thread<S: Sys> {
     pub(crate) loan: Locked<Borrowed<S>, ObjectL, S>,
     /// 1 while it waits for memory that is on its way back. Only the thread changes it, and whoever queues it reads it.
     pub(crate) wants_memory: S::U64,
+    /// 1 while it sees to a page fault of its program. Only the thread itself uses it.
+    pub(crate) has_fault: S::U64,
     /// How much of its time was its program's. Only the thread itself writes it.
     pub(crate) share: Share<S::U64>,
     /// 1 if its program hasn't run since the thread got a CPU: a new one, or one that has left its CPU meanwhile. Only the thread itself
@@ -75,6 +77,14 @@ pub struct Thread<S: Sys> {
     pub(crate) got_a_cpu: S::U64,
     /// Only a build with planted mistakes keeps anything there.
     pub(crate) errand: Errand,
+    /// Where this thread came in while it is waiting (written only on sleep/wake, never on fast calls).
+    waiting_at: crate::WaitingAt<S>,
+    /// Pointer to the stack-pinned user registers while inside `run_program`. Written once at thread start,
+    /// cleared on exit; only read by this thread itself in `enter_wait` when no `&mut` borrow is active.
+    regs_ptr: S::Ptr<<S::A as Arch>::Regs>,
+    /// 1 outside user syscalls (`load`, `attention`, `comes_back`, `trouble`, `leave`); 0 during the
+    /// normal `run` loop so `Trap::Syscall` pays zero stores. Only the thread itself touches this.
+    not_in_call: S::U64,
 }
 impl<S: Sys<Seat = Seat>> Thread<S> {
     /// Fills in what `map` says of each thread.
@@ -189,9 +199,13 @@ impl<S: Sys> Thread<S> {
             wall_node: Node::new(),
             loan: Locked::new(Borrowed::NOTHING),
             wants_memory: S::U64::new(0),
+            has_fault: S::U64::new(0),
             share: Share::new(),
             got_a_cpu: S::U64::new(1),
             errand: Errand::new(),
+            waiting_at: crate::WaitingAt::new(),
+            regs_ptr: S::Ptr::new(null_mut()),
+            not_in_call: S::U64::new(1),
         }
     }
     /// What it does first. It's large, so it goes straight to where the new thread stays (STACK).
@@ -223,6 +237,45 @@ impl<S: Sys> Thread<S> {
     /// `false`.
     pub fn is_waiting(&self) -> bool {
         self.word.is_waiting()
+    }
+    /// Where this thread came in if it is currently waiting, or `None` if running, woken, or
+    /// changed during the read.
+    pub fn waiting_in(&self) -> Option<crate::WaitingIn> {
+        if !wrong!(WaitingInIgnoresIsWaiting) && !self.is_waiting() {
+            return None;
+        }
+        self.waiting_at.read()
+    }
+    /// Publishes where the running thread came in just before `park()`. Returns the odd seqlock turn.
+    pub(crate) fn enter_wait(&self) -> Option<crate::WaitTurn> {
+        let ptr = self.regs_ptr.load(Relaxed);
+        if ptr.is_null() {
+            return None;
+        }
+        // SAFETY: `regs_ptr` is non-null only while this thread is inside `run_program`, and
+        // `enter_wait` runs on this thread itself inside `switch_away` with no `&mut` borrow of `regs` live.
+        let regs = unsafe { &*ptr };
+        let what = if self.has_fault.load(Relaxed) == 0 && self.not_in_call.load(Relaxed) == 0 {
+            let (nr, args) = regs.call_words();
+            crate::WaitingIn::Call {
+                nr: crate::RegWord::new(nr),
+                args: args.map(crate::RegWord::new),
+                sp: crate::RegWord::new(regs.sp()),
+                pc: crate::RegWord::new(regs.pc()),
+            }
+        } else {
+            crate::WaitingIn::Other {
+                sp: crate::RegWord::new(regs.sp()),
+                pc: crate::RegWord::new(regs.pc()),
+            }
+        };
+        Some(self.waiting_at.enter(what))
+    }
+    /// Marks the running thread as no longer waiting right after `switch_away` returns.
+    pub(crate) fn leave_wait(&self, odd: Option<crate::WaitTurn>) {
+        if let Some(odd) = odd {
+            self.waiting_at.leave(odd);
+        }
     }
     pub(crate) fn kernel(&self) -> &'static Kernel<S> {
         self.kernel
@@ -310,10 +363,10 @@ impl<S: Sys> Thread<S> {
             Begin::Load(what) => {
                 let nowhere = must(UserVa::new(0), "zero is a user address");
                 let mut regs = UserRegs::start(nowhere, nowhere);
-                Self::run_program(this, at, me, &mut regs, |cx| cx.load(what));
+                Self::run_program(this, at, me, &raw mut regs, |cx| cx.load(what));
             }
             Begin::Copy(mut regs, copied) => {
-                Self::run_program(this, at, me, &mut regs, |cx| cx.go_on(copied));
+                Self::run_program(this, at, me, &raw mut regs, |cx| cx.go_on(copied));
             }
         }
     }
@@ -322,10 +375,11 @@ impl<S: Sys> Thread<S> {
         this: &'a Ref<Self>,
         mut at: At<'a, Top>,
         me: Current<'a, S>,
-        regs: &'a mut <S::A as Arch>::Regs,
+        regs: *mut <S::A as Arch>::Regs,
         begin: impl FnOnce(&mut Cx<'a, S>) -> bool,
     ) {
         let program = must(this.program.as_ref(), "it runs a program, and has none");
+        this.regs_ptr.store(regs, Relaxed);
         let mut cx = Cx {
             space: ActiveSpace::enter(this, &mut at, &program.process),
             at,
@@ -336,8 +390,11 @@ impl<S: Sys> Thread<S> {
             goes: None,
         };
         if begin(&mut cx) {
+            this.not_in_call.store(0, Relaxed);
             cx.run()
         }
+        this.not_in_call.store(1, Relaxed);
+        this.regs_ptr.store(null_mut(), Relaxed);
         cx.leave()
     }
 }
@@ -403,7 +460,7 @@ pub struct Cx<'a, S: Sys> {
     pub space: ActiveSpace<S>,
     thread: &'a Ref<Thread<S>>,
     program: &'a Program<S>,
-    regs: &'a mut <S::A as Arch>::Regs,
+    regs: *mut <S::A as Arch>::Regs,
     /// The thread has said that it wants to go, and how its process has ended if it's the last one.
     goes: Option<End>,
 }
@@ -420,7 +477,20 @@ impl<'a, S: Sys> Cx<'a, S> {
         self.thread
     }
     pub fn regs(&mut self) -> &mut <S::A as Arch>::Regs {
-        self.regs
+        // SAFETY: `regs` points to the stack-pinned `Regs` in `Thread::live`, outliving `Cx`, and
+        // only this thread accesses it (and `enter_wait` only reads it when no `&mut` borrow is live).
+        unsafe { &mut *self.regs }
+    }
+    /// The caller's own active call registers (number, up to six arguments, `sp`, `pc`).
+    pub fn current_call(&mut self) -> crate::WaitingIn {
+        let regs = self.regs();
+        let (nr, args) = regs.call_words();
+        crate::WaitingIn::Call {
+            nr: crate::RegWord::new(nr),
+            args: args.map(crate::RegWord::new),
+            sp: crate::RegWord::new(regs.sp()),
+            pc: crate::RegWord::new(regs.pc()),
+        }
     }
     /// Only a process sets its own code. The thread ends when it next leaves the kernel. It has been killed from
     /// now on, so until then each wait that a kill can end does so with [`Killed`], in this call too.
@@ -601,7 +671,7 @@ impl<'a, S: Sys> Cx<'a, S> {
         }
         drop(copied);
         if wrong!(ChildSkipsTheLook) {
-            let trap = S::A::enter_user(self.regs);
+            let trap = S::A::enter_user(self.regs());
             self.see_to(trap)
         }
         true
@@ -658,13 +728,13 @@ impl<'a, S: Sys> Cx<'a, S> {
                 let hz = self.thread.kernel.times.hz.get();
                 ThisCpu::<S>::mine().alarm_by(Ticks(now.0 + hz / 250))
             }
-            trace::<S>(now, Event::EnterUser, self.regs.pc(), 0);
+            trace::<S>(now, Event::EnterUser, self.regs().pc(), 0);
             if !wrong!(NobodySaysThatItGoesIn) {
                 self.thread.share.goes_in(now)
             }
-            let trap = S::A::enter_user(self.regs);
+            let trap = S::A::enter_user(self.regs());
             let now = S::A::now();
-            trace::<S>(now, Event::LeaveUser, self.regs.pc(), 0);
+            trace::<S>(now, Event::LeaveUser, self.regs().pc(), 0);
             if !wrong!(NobodySaysThatItComesOut) {
                 self.thread.share.comes_out(now)
             }
@@ -693,7 +763,9 @@ impl<'a, S: Sys> Cx<'a, S> {
             }
             let alerts = word.take_attention();
             if alerts != Alerts::NONE {
+                self.thread.not_in_call.store(1, Relaxed);
                 self.program.role.attention(self, alerts);
+                self.thread.not_in_call.store(0, Relaxed);
                 if wrong!(EntersWithoutLookingAgain) {
                     return true;
                 }
@@ -715,7 +787,9 @@ impl<'a, S: Sys> Cx<'a, S> {
                 return true;
             }
             got_a_cpu.store(0, Relaxed);
+            self.thread.not_in_call.store(1, Relaxed);
             let may_have_slept = self.program.role.comes_back(self, left_at);
+            self.thread.not_in_call.store(0, Relaxed);
             if !may_have_slept || wrong!(ComesBackOnlyOnce) {
                 return true;
             }
@@ -732,7 +806,9 @@ impl<'a, S: Sys> Cx<'a, S> {
             Trap::PageFault { va, access } => {
                 S::is_about(Doing::Fault);
                 count::<S>(Count::Fault);
+                self.thread.has_fault.store(1, Relaxed);
                 let done = self.space.resolve(&mut self.at, &self.me, va, access);
+                self.thread.has_fault.store(0, Relaxed);
                 match done {
                     Ok(refusal) => {
                         let is_forgotten = match refusal {
@@ -755,16 +831,22 @@ impl<'a, S: Sys> Cx<'a, S> {
                         }
                     }
                     Err(TouchError::PastTheEnd) if !wrong!(TheEndIsAFault) => {
-                        role.trouble(self, Trouble::PastTheEnd { va, access })
+                        self.thread.not_in_call.store(1, Relaxed);
+                        role.trouble(self, Trouble::PastTheEnd { va, access });
+                        self.thread.not_in_call.store(0, Relaxed);
                     }
                     Err(TouchError::Fault | TouchError::PastTheEnd) => {
                         if !wrong!(FaultEndsNobody) {
-                            role.trouble(self, Trouble::Memory { va, access })
+                            self.thread.not_in_call.store(1, Relaxed);
+                            role.trouble(self, Trouble::Memory { va, access });
+                            self.thread.not_in_call.store(0, Relaxed);
                         }
                     }
                     Err(TouchError::Killed(_)) => {} // it won't go on
                     Err(TouchError::NoMemory) if wrong!(NoMemoryIsAFault) => {
-                        role.trouble(self, Trouble::Memory { va, access })
+                        self.thread.not_in_call.store(1, Relaxed);
+                        role.trouble(self, Trouble::Memory { va, access });
+                        self.thread.not_in_call.store(0, Relaxed);
                     }
                     Err(TouchError::NoMemory) if wrong!(NoMemoryEndsNobody) => {}
                     // No memory is left that could end for it.
@@ -781,7 +863,11 @@ impl<'a, S: Sys> Cx<'a, S> {
                     }
                 }
             }
-            Trap::Fault(fault) => role.trouble(self, Trouble::Cpu(fault)),
+            Trap::Fault(fault) => {
+                self.thread.not_in_call.store(1, Relaxed);
+                role.trouble(self, Trouble::Cpu(fault));
+                self.thread.not_in_call.store(0, Relaxed);
+            }
             Trap::Pending if wrong!(ProgramHidesTheClock) => {
                 S::A::cpu().pending.swap(0, SeqCst);
             }

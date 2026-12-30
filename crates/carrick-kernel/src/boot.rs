@@ -341,6 +341,7 @@ impl<S: Sys> Kernel<S> {
         })
     }
     /// A new thread with its stack, which nobody runs before [`Thread::start`]. To give it up, drop it.
+    #[inline(never)]
     pub(crate) fn new_thread(
         &'static self,
         at: &mut At<'_, Top>,

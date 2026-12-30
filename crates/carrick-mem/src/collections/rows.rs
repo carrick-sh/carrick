@@ -27,6 +27,8 @@ pub struct Lone<K: Ord, T, S: Sys>(Own<Place<K, T, S>, S>);
 /// Values that nobody wants any more, in no order. They are only there to be dropped, one after the other.
 pub struct Loose<K: Ord, T, S: Sys> {
     top: Link<K, T, S>,
+    /// Bare: a count of values.
+    many: u64,
 }
 
 type Link<K, T, S> = Option<Own<Place<K, T, S>, S>>;
@@ -41,6 +43,10 @@ struct Head<K: Ord, T, S: Sys> {
     key: K,
     /// The last one of this row, which may be the first. The row owns it.
     last: NonNull<Place<K, T, S>>,
+    /// How many this row has.
+    ///
+    /// Bare: a count of values.
+    many: u64,
     /// The first one of the next row, which has a higher key.
     below: Link<K, T, S>,
 }
@@ -109,13 +115,19 @@ impl<K: Ord, T, S: Sys> Rows<K, T, S> {
             if !wrong!(ARowForgetsItsLast) {
                 head.last = last
             }
+            head.many = head.many.saturating_add(1);
             // SAFETY: this row owns it, and we have the row alone. It may be the first one, and that isn't borrowed any more.
             unsafe { (*before.as_ptr()).next = Some(new.0) };
             return;
         }
         let below = place.take();
         let below = below.filter(|_| !wrong!(ANewRowHasNoneBelow));
-        new.0.head = Some(Head { key, last, below });
+        new.0.head = Some(Head {
+            key,
+            last,
+            many: 1,
+            below,
+        });
         *place = Some(new.0)
     }
     /// Whether anything has this key.
@@ -135,7 +147,8 @@ impl<K: Ord, T, S: Sys> Rows<K, T, S> {
     pub fn takes(&mut self, key: &K) -> Option<Lone<K, T, S>> {
         let (place, is_there) = self.place_of(key);
         let mut first = place.take_if(|_| is_there)?;
-        let head = must(first.head.take(), FIRST);
+        let mut head = must(first.head.take(), FIRST);
+        head.many = head.many.saturating_sub(1);
         *place = match first.next.take() {
             Some(mut next) => {
                 next.head = Some(head);
@@ -152,8 +165,20 @@ impl<K: Ord, T, S: Sys> Rows<K, T, S> {
             Self::first_row_goes(place, gone)
         }
     }
+    /// The rows of all these keys go. That is a step for each key that there is, however long the rows are.
+    pub fn loses_all_of(&mut self, these: impl Fn(&K) -> bool, gone: &mut Loose<K, T, S>) {
+        let mut place = &mut self.top;
+        while let Some(row) = place.as_ref() {
+            S::step();
+            if these(&row.head().key) {
+                Self::first_row_goes(place, gone)
+            } else {
+                place = &mut must(place.as_mut(), "it was just there").head_mut().below
+            }
+        }
+    }
     /// Everything goes. That is a step for each key.
-    fn loses_all(&mut self, gone: &mut Loose<K, T, S>) {
+    pub fn loses_all(&mut self, gone: &mut Loose<K, T, S>) {
         while self.top.is_some() {
             S::step();
             Self::first_row_goes(&mut self.top, gone)
@@ -163,7 +188,13 @@ impl<K: Ord, T, S: Sys> Rows<K, T, S> {
         let Some(mut first) = place.take() else {
             return;
         };
-        let Head { last, below, .. } = must(first.head.take(), FIRST);
+        let head = must(first.head.take(), FIRST);
+        let Head {
+            last, below, many, ..
+        } = head;
+        gone.many = gone
+            .many
+            .saturating_add(if wrong!(ALongRowCountsAsOne) { 1 } else { many });
         *place = below.filter(|_| !wrong!(ARowTakesThoseBelow));
         let others = gone.top.take().filter(|_| !wrong!(ALooseRowHidesOthers));
         // SAFETY: the row owns it, and we have the row alone. Nothing is borrowed from it.
@@ -185,12 +216,19 @@ impl<K: Ord, T, S: Sys> Drop for Rows<K, T, S> {
 
 impl<K: Ord, T, S: Sys> Loose<K, T, S> {
     pub const fn new() -> Self {
-        Loose { top: None }
+        Loose { top: None, many: 0 }
     }
     pub fn is_empty(&self) -> bool {
         self.top.is_none()
     }
+    /// How many they are. That is one look, however many.
+    ///
+    /// Bare: a count of values.
+    pub fn how_many(&self) -> u64 {
+        self.many
+    }
     pub fn adds(&mut self, mut one: Lone<K, T, S>) {
+        self.many = self.many.saturating_add(1);
         one.0.next = mem::take(&mut self.top).filter(|_| !wrong!(OneMoreHidesTheOthers));
         self.top = Some(one.0)
     }
@@ -201,6 +239,7 @@ impl<K: Ord, T, S: Sys> Loose<K, T, S> {
             S::step()
         }
         self.top = one.next.take();
+        self.many = self.many.saturating_sub(1);
         Some(Lone(one))
     }
 }

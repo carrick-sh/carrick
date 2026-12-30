@@ -149,4 +149,19 @@ carrick_wire::mistakes! {
     ARecordEndsWithItsPage => ["carrick-ladder robust::a_list_across_two_pages_takes_no_memory" says "a child without memory is killed, and the first one hears so"];
     /// A lock is marked through its page's frame, and nothing is written there.
     AMarkThroughTheFrameIsLost => ["carrick-ladder robust::a_mark_takes_no_memory_if_the_page_is_there" says "a child without memory is killed, and the first one hears so"];
+    /// `WaitingAt::read` skips the second seqlock counter check, returning a torn mixture of two sleeps.
+    WaitingAtSkipsSecondLook => [
+        "carrick-kernel model::waiting::reader_never_sees_a_mixture_of_two_calls"
+            says "reader saw a mixture of two sleeps",
+        "carrick-kernel model::waiting::reader_never_sees_a_mixture_of_call_and_fault"
+            says "reader saw a mixture of call and fault"];
+    /// `WaitingAt::leave` omits the release fence after advancing `turn` to even.
+    WaitingAtSkipsWriteFence => ["carrick-kernel model::waiting::reader_never_sees_a_mixture_of_two_calls"
+        says "reader saw a mixture of two sleeps"];
+    /// `WaitingAt::read` omits the acquire fence before re-reading `turn`.
+    WaitingAtSkipsReadFence => ["carrick-kernel model::waiting::reader_never_sees_a_mixture_of_two_calls"
+        says "reader saw a mixture of two sleeps"];
+    /// `Thread::waiting_in` skips `is_waiting()`, showing the old call for a woken thread before it gets a CPU.
+    WaitingInIgnoresIsWaiting => ["carrick-ladder cuts::a_woken_thread_says_running_in_proc_syscall"
+        says "woken thread must say running before it gets a CPU"];
 }

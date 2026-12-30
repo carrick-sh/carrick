@@ -159,6 +159,9 @@ carrick_wire::mistakes! {
     AThreadKeepsItsOldNumber => [
         "carrick-guest-linux family::tests::only_another_thread_gets_the_name" says "the number that the thread itself knows",
         "carrick-guest-linux names::ships::a_name_beside_a_fork_elsewhere" says "a thread leaves, and its number is somebody else's"];
+    /// Whoever takes a signal back looks for the next thread, and then goes down the tree once more to change it. With many threads and full
+    /// rows such a hold would be too long.
+    ALookGoesDownTwice => ["carrick-guest-linux signal::state::tests::the_longest_hold_fits_a_thousand_threads" says "a look goes down once"];
     /// A walk also goes to threads that came after it had begun. If they come fast enough, it never ends.
     AWalkFollowsNewThreads => [
         "carrick-guest-linux signal::state::tests::new_threads_hold_no_walk_up" says "still goes after threads that came later"];
@@ -355,4 +358,22 @@ carrick_wire::mistakes! {
     /// A new thread has the other stack of the one that has made it. Two handlers would run on it at once.
     ANewThreadHasItsMakersStack => ["carrick-ladder threads::a_new_thread_has_no_other_stack"
         says "how the parent ended"];
+    /// Nobody asks how many wait already.
+    NobodysQueueIsFull => ["carrick-guest-linux signal::state::tests::a_full_queue_says_so" says "a third one waits beside two"];
+    /// Too many wait, and whoever sends one more hears that all is well.
+    AFullQueueSaysNothing => ["carrick-guest-linux signal::state::tests::a_full_queue_says_so" says "a third one waits beside two"];
+    /// A signal has gone, and still counts as one that waits.
+    APlaceNeverComesBack => [
+        "carrick-guest-linux signal::state::tests::a_full_queue_says_so" says "one has gone, and its place is taken",
+        "carrick-guest-linux signal::state::tests::what_sigcont_takes_back_leaves_its_place" says "it has gone, and still counts",
+        "carrick-guest-linux signal::state::tests::what_is_ignored_leaves_its_place" says "it has gone, and still counts",
+        "carrick-guest-linux signal::state::tests::what_goes_with_a_thread_leaves_its_place" says "it has gone, and still counts"];
+    /// What waits no more keeps its memory, and the next one takes some of its own. So a process that never takes a signal needs more and more.
+    WhatIsGonePilesUp => ["carrick-guest-linux signal::state::tests::what_is_gone_makes_room_for_the_next" says "they pile up"];
+    /// There is no memory for a real-time signal from `tkill`. It waits like a standard one, so two are one, and both calls say that all is well.
+    NobodyHearsThatATkillIsLost => ["carrick-guest-linux signal::state::tests::tkill_says_that_there_is_no_memory" says "one is lost, and nobody hears it"];
+    /// Two real-time signals of one number are one, as two standard ones are.
+    RealTimeSignalsMerge => ["carrick-ladder cases_that_run_already" says "rt_sigqueueinfo-queue: not as on Linux"];
+    /// A program tells another one that the kernel has sent a signal.
+    AnybodyMaySayItWasTheKernel => ["carrick-ladder cases_that_run_already" says "rt_sigqueueinfo: not as on Linux"];
 }

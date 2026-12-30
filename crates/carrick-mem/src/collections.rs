@@ -509,6 +509,21 @@ impl<K: Ord, V, S: Sys, A: About<K, V>> Map<K, V, S, A> {
         }
         best
     }
+    /// The same, to change its value. As for [`get_mut`](Self::get_mut), an `A` isn't made of what changes.
+    pub fn starting_at_mut(&mut self, key: &K) -> Option<(&K, &mut V)> {
+        let (mut place, mut best) = (self.top.as_deref_mut(), None);
+        while let Some(entry) = place {
+            S::step();
+            entry.check();
+            place = if entry.key >= *key {
+                best = Some((&entry.key, &mut entry.value));
+                entry.left.as_deref_mut()
+            } else {
+                entry.right.as_deref_mut()
+            }
+        }
+        best
+    }
     pub fn remove(&mut self, key: &K) -> Option<V> {
         self.take(key).map(|(_, v)| v)
     }
