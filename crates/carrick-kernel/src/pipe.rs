@@ -1,5 +1,5 @@
 //! One pipe, whoever's programs have its ends. It knows bytes, pages and waits. What a call answers, and which flags and signals there are, is
-//! its personality's: `pipe.rs`. This file is on its way into the core, and so it takes nothing from this crate (#5219).
+//! its personality's.
 //!
 //! **A pipe has room for so many pages, and not for so many bytes.** Each page has bytes of one write, or of several short ones:
 //!
@@ -20,10 +20,9 @@
 //! **Whoever only watches is in no line,** because it takes nothing away from those behind it. It sleeps where the first in line does.
 //! The same lock hold wakes all who watch, and tells each what is there at that moment.
 //!
-//! `model.rs` beside this file tries it in every order, as a sketch. `tests/model/pipe.rs` runs this file itself in a few.
-use super::{fewer_in_the_model, wrong};
+//! `pipe/model.rs` tries it in every order, as a sketch. `model/pipes.rs` runs this file itself in a few.
+use crate::StreamEnd;
 use carrick_arch::{PAGE, Pages};
-use carrick_kernel::StreamEnd;
 use carrick_mem::{
     AccessError, Array, Counted, Held, Pool, Pooled, Ref, Sys, TakeError, Tally, Transfer,
     UserRange,
@@ -32,11 +31,11 @@ use carrick_sync::{
     At, Current, Drain, Ended, Gate, Level, MayWaitForever, Mutex, ObjectL, PositionL, SizeL,
     State, Top, Until,
 };
-use carrick_wire::{Racy, check, must};
+use carrick_wire::{Racy, check, must, wrong};
 use core::ops::Range;
 
 /// Where all pipes come from.
-pub(crate) struct Pipes<S: Sys>(Pool<Pipe<S>>);
+pub struct Pipes<S: Sys>(Pool<Pipe<S>>);
 impl<S: Sys> Default for Pipes<S> {
     fn default() -> Self {
         Pipes(Pool::new::<S>())
@@ -44,7 +43,7 @@ impl<S: Sys> Default for Pipes<S> {
 }
 impl<S: Sys> Pipes<S> {
     /// A new one. Each end belongs into one open file, which closes it. What is in it counts for `by`.
-    pub(crate) fn open(
+    pub fn open(
         &'static self,
         at: &mut At<'_, Top>,
         room: Pages,
@@ -63,8 +62,8 @@ impl<S: Sys> Pipes<S> {
 
 /// Why a call is over.
 #[derive(Debug)]
-pub(crate) enum End {
-    /// It has done all that it can.
+pub enum End {
+    /// It has done all that it can. A reader that asked for bytes has some.
     Done,
     /// Others should have this CPU for once. Then the call [goes on](Begins::GoesOn). It has no turn and no place in the line.
     Pause,
@@ -72,6 +71,8 @@ pub(crate) enum End {
     WouldWait,
     /// Nobody has a reading end any more.
     NobodyReads,
+    /// Nobody has a writing end any more, and all bytes are gone.
+    NobodyWrites,
     /// There is no memory for a page of the pipe.
     NoPage,
     /// The same can happen with a stream.
@@ -99,14 +100,14 @@ impl From<TakeError> for End {
 /// How far a call came, and why no further. Its caller needs both: some bytes may be there, and nobody reads them.
 #[derive(Debug)]
 #[must_use]
-pub(crate) struct Moved {
+pub struct Moved {
     /// Bare: a count of bytes.
-    pub(crate) bytes: usize,
-    pub(crate) end: End,
+    pub bytes: usize,
+    pub end: End,
 }
 /// Why a pipe hasn't got other room.
 #[derive(Debug)]
-pub(crate) enum NoRoom {
+pub enum NoRoom {
     /// What is in it doesn't fit.
     Busy,
     NoMemory,
@@ -126,7 +127,7 @@ impl From<TakeError> for NoRoom {
     }
 }
 
-pub(crate) struct Pipe<S: Sys> {
+pub struct Pipe<S: Sys> {
     /// Whoever has it only looks and copies. It never waits for a reader or a writer: see [`Side::sleeps`].
     turn: Mutex<Ring<S>, SizeL, S>,
     readers: Side<S>,
@@ -146,24 +147,24 @@ struct Side<S: Sys> {
 }
 /// Is there something for this side: bytes, or a free page?
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum There {
+pub enum There {
     Nothing,
     Something,
 }
 /// What this side can see without a turn.
 #[derive(Clone, Copy)]
-pub(crate) struct Seen {
+pub struct Seen {
     /// As the last turn left it.
-    pub(crate) there: There,
+    pub there: There,
     /// The other side's last end is closed.
-    pub(crate) others_gone: bool,
-    /// Planted mistake `PollBlindAfterFailedWrite`: a write to this pipe failed.
+    pub others_gone: bool,
+    /// Planted mistake `AWatcherIsBlindAfterAFailedWrite`: a write to this pipe failed.
     #[cfg(carrick_planted)]
     failed_write: bool,
 }
 /// Until when somebody sleeps.
 #[derive(Clone, Copy, Debug)]
-pub(crate) enum Awaits {
+pub enum Awaits {
     /// Something is there, or nothing can come any more. It may be gone again by the time of the turn.
     Something,
     /// Nothing can come any more. Whoever only looks hears that, whatever it has asked for.
@@ -189,7 +190,7 @@ impl Seen {
     /// What somebody hears who takes nothing.
     #[cfg(carrick_planted)]
     fn shown(self) -> Seen {
-        let blind = wrong!(PollBlindAfterFailedWrite) && self.failed_write;
+        let blind = wrong!(AWatcherIsBlindAfterAFailedWrite) && self.failed_write;
         Seen {
             there: if blind { There::Nothing } else { self.there },
             ..self
@@ -240,7 +241,7 @@ impl<S: Sys> Side<S> {
         awaits: Awaits,
         until: Until,
     ) -> Result<Seen, Ended> {
-        let seen = if wrong!(APollStandsInLine) {
+        let seen = if wrong!(AWatcherStandsInLine) {
             let waits = |(): &mut (), at: &mut At<'_, _>| self.seen.wait(at, me, awaits, until);
             self.line.with(at, me, until, waits)??
         } else {
@@ -252,10 +253,11 @@ impl<S: Sys> Side<S> {
 
 /// Whether a call is a new one.
 #[derive(Clone, Copy)]
-pub(crate) enum Begins {
+pub enum Begins {
     /// It looks first, and lines up only if it finds nothing. So it may go past those who sleep.
     New,
-    /// It went on [for long](End::Pause). So it lines up behind the others before it looks, and may wait so long for that.
+    /// It has been here before: it went on [for long](End::Pause), or something else than the pipe ended its wait. So it lines up behind the
+    /// others before it looks, and may wait so long for that.
     GoesOn(Until),
 }
 /// How a turn ended.
@@ -265,8 +267,8 @@ enum Turn {
     FoundNothing(Option<Until>),
 }
 /// So many bytes go in before a writer pauses. It may never sleep, if somebody reads as fast as it writes. The largest pipe
-/// holds as many.
-const UNTIL_A_PAUSE: usize = 256 * PAGE;
+/// holds as many. In the model it pauses after each turn, so that others come in between.
+const UNTIL_A_PAUSE: usize = if cfg!(test) { 1 } else { 256 * PAGE };
 impl<S: Sys> Pipe<S> {
     /// Takes turns until the call is done, and sleeps in between, first come, first served. If a turn finds nothing and
     /// mustn't wait, it [hears that](End::WouldWait).
@@ -281,8 +283,8 @@ impl<S: Sys> Pipe<S> {
         mut turn: impl FnMut(&mut Ring<S>, &mut At<'_, SizeL>) -> Result<Turn, End>,
     ) -> Result<End, End> {
         let until = match begins {
-            Begins::GoesOn(until) => until,
-            Begins::New => match self.turn(at, me, &mut turn)? {
+            Begins::GoesOn(until) if !wrong!(WhoGoesOnLooksFirst) => until,
+            Begins::GoesOn(_) | Begins::New => match self.turn(at, me, &mut turn)? {
                 Turn::Over(end) => return Ok(end),
                 Turn::FoundNothing(until) => until.ok_or(End::WouldWait)?,
             },
@@ -337,20 +339,19 @@ impl<S: Sys> Pipe<S> {
 
 impl<S: Sys> Pipe<S> {
     /// How many pages it has room for.
-    pub(crate) fn room(&self, at: &mut At<'_, Top>, me: &Current<'_, S>) -> Result<Pages, Ended> {
+    pub fn room(&self, at: &mut At<'_, Top>, me: &Current<'_, S>) -> Result<Pages, Ended> {
         let room = |ring: &mut Ring<S>, _: &mut At<'_, SizeL>| Pages(ring.slots.len());
         self.turn.with(at, me, Until::default(), room)
     }
     /// How many bytes are in it.
     ///
     /// Bare: a count of bytes.
-    pub(crate) fn bytes(&self, at: &mut At<'_, Top>, me: &Current<'_, S>) -> Result<usize, Ended> {
+    pub fn bytes(&self, at: &mut At<'_, Top>, me: &Current<'_, S>) -> Result<usize, Ended> {
         let bytes = |ring: &mut Ring<S>, _: &mut At<'_, SizeL>| ring.bytes();
         self.turn.with(at, me, Until::default(), bytes)
     }
     /// For a test: as many as it says that it has, and as many as there are.
-    #[cfg(test)]
-    pub(crate) fn pages(
+    pub fn pages(
         &self,
         at: &mut At<'_, Top>,
         me: &Current<'_, S>,
@@ -361,7 +362,7 @@ impl<S: Sys> Pipe<S> {
         })
     }
     /// It has room for so many pages from now on, if what is in it fits. If it grows, a writer that sleeps goes on.
-    pub(crate) fn set_room(
+    pub fn set_room(
         &self,
         at: &mut At<'_, Top>,
         me: &Current<'_, S>,
@@ -421,6 +422,9 @@ struct Ring<S: Sys> {
     first: usize,
     /// How many pages are in it. They count for the container whose program has made the pipe.
     held: Held<S>,
+    /// Planted mistake `ANewSizeTellsNobody`: what it had room for at first.
+    #[cfg(carrick_planted)]
+    first_room: Pages,
 }
 impl<S: Sys> Ring<S> {
     fn new(at: &mut At<'_, Top>, room: Pages, held: Held<S>) -> Result<Ring<S>, TakeError> {
@@ -433,6 +437,8 @@ impl<S: Sys> Ring<S> {
             slots,
             first: 0,
             held,
+            #[cfg(carrick_planted)]
+            first_room: room,
         })
     }
     /// Bare: a count of pages.
@@ -440,9 +446,9 @@ impl<S: Sys> Ring<S> {
         self.held.here().0
     }
     fn has_room(&self) -> bool {
+        #[cfg(carrick_planted)]
         if wrong!(ANewSizeTellsNobody) {
-            // As many as it had at first.
-            return self.len() < 16;
+            return self.len() < self.first_room.0;
         }
         self.len() < self.slots.len()
     }
@@ -455,6 +461,10 @@ impl<S: Sys> Ring<S> {
             && let Some(page) = self.pop()
         {
             other.push(page)
+        }
+        #[cfg(carrick_planted)]
+        {
+            other.first_room = self.first_room;
         }
         *self = other;
         Ok(())
@@ -543,7 +553,8 @@ impl<S: Sys> Ring<S> {
         // What is no whole page goes first, if it can go into the last one.
         let odd = from.left() % PAGE;
         let room = self.has_room();
-        if matches!(begins, Begins::New)
+        let is_new = matches!(begins, Begins::New) || wrong!(WhoGoesOnFillsAPage);
+        if is_new
             && *done == 0
             && odd > 0
             && let Some(page) = self.last()
@@ -573,20 +584,20 @@ impl<S: Sys> Ring<S> {
 }
 
 /// The reading end.
-pub(crate) struct Reader<S: Sys>(Ref<Pipe<S>>);
+pub struct Reader<S: Sys>(Ref<Pipe<S>>);
 impl<S: Sys> Reader<S> {
-    pub(crate) fn pipe(&self) -> &Pipe<S> {
+    pub fn pipe(&self) -> &Pipe<S> {
         &self.0
     }
-    /// Waits for bytes, and takes all that there are, if there's room for them. [`Done`](End::Done) without any is the end. Once it finds
-    /// nothing it asks how long it may wait. With `None` it mustn't wait for a writer.
+    /// Waits for bytes, and takes all that there are, if there's room for them. Once it finds nothing it asks how long it may wait. With `None` it mustn't wait for a writer.
     ///
     /// It asks only once. So whoever changes that answer while it sleeps changes nothing for it, also when somebody else has been faster.
-    pub(crate) fn read<H: MayWaitForever>(
+    pub fn read<H: MayWaitForever>(
         &self,
         at: &mut At<'_, H>,
         me: &Current<'_, S>,
         to: &mut Transfer<'_, S, impl Iterator<Item = UserRange>>,
+        begins: Begins,
         until: impl Fn(&mut At<'_, SizeL>) -> Option<Until>,
     ) -> Moved {
         let (pipe, mut bytes, mut asked) = (&*self.0, 0, None);
@@ -594,15 +605,18 @@ impl<S: Sys> Reader<S> {
             let end = End::Done;
             return Moved { bytes, end };
         }
-        let all = pipe.call(at, me, &pipe.readers, Begins::New, |ring, at| {
+        let all = pipe.call(at, me, &pipe.readers, begins, |ring, at| {
             // Before the look at the bytes: whoever wrote the last ones did so before it went.
             let is_over = pipe.readers.others_gone(at);
             if wrong!(EndBeforeTheBytes) && is_over {
-                return Ok(Turn::Over(End::Done));
+                return Ok(Turn::Over(End::NobodyWrites));
             }
             ring.read(at, me, to, &mut bytes)?;
-            if bytes > 0 || is_over {
+            if bytes > 0 {
                 return Ok(Turn::Over(End::Done));
+            }
+            if is_over {
+                return Ok(Turn::Over(End::NobodyWrites));
             }
             if wrong!(BlockingReadNeverWaits) {
                 return Ok(Turn::FoundNothing(None));
@@ -615,11 +629,11 @@ impl<S: Sys> Reader<S> {
         let (Ok(end) | Err(end)) = all;
         Moved { bytes, end }
     }
-    pub(crate) fn look<H: Level>(&self, at: &mut At<'_, H>) -> Seen {
+    pub fn look<H: Level>(&self, at: &mut At<'_, H>) -> Seen {
         self.0.readers.look(at)
     }
     /// Sleeps until there is what it awaits, takes nothing, and says all that is there then.
-    pub(crate) fn watches(
+    pub fn watches(
         &self,
         at: &mut At<'_, Top>,
         me: &Current<'_, S>,
@@ -629,7 +643,7 @@ impl<S: Sys> Reader<S> {
         self.0.readers.watches(at, me, awaits, until)
     }
     /// Nobody reads any more. What is there stays until the writing end closes too, and so does what this side sees.
-    pub(crate) fn close(&self, at: &mut At<'_, Drain>) {
+    pub fn close(&self, at: &mut At<'_, Drain>) {
         if !wrong!(HangUpTellsNoWriter) {
             self.0.writers.others_go(at)
         }
@@ -637,9 +651,9 @@ impl<S: Sys> Reader<S> {
 }
 
 /// The writing end.
-pub(crate) struct Writer<S: Sys>(Ref<Pipe<S>>);
+pub struct Writer<S: Sys>(Ref<Pipe<S>>);
 impl<S: Sys> Writer<S> {
-    pub(crate) fn pipe(&self) -> &Pipe<S> {
+    pub fn pipe(&self) -> &Pipe<S> {
         &self.0
     }
     /// Waits until all of it is in the pipe. Up to [`PAGE`] bytes go in as one or not at all, and nobody else's come in
@@ -647,7 +661,7 @@ impl<S: Sys> Writer<S> {
     ///
     /// Whenever some of it has gone in, it asks again. So whoever changes that answer ends a write that sleeps, but only once somebody has
     /// read a page.
-    pub(crate) fn write<H: MayWaitForever>(
+    pub fn write<H: MayWaitForever>(
         &self,
         at: &mut At<'_, H>,
         me: &Current<'_, S>,
@@ -667,7 +681,7 @@ impl<S: Sys> Writer<S> {
             let before = bytes;
             let wrote = ring.write(at, me, from, begins, &mut bytes);
             #[cfg(carrick_planted)]
-            if wrong!(PollBlindAfterFailedWrite) && wrote.is_err() {
+            if wrong!(AWatcherIsBlindAfterAFailedWrite) && wrote.is_err() {
                 pipe.readers
                     .seen
                     .with(at, |seen, _| seen.failed_write = true);
@@ -680,7 +694,7 @@ impl<S: Sys> Writer<S> {
                 asked = None
             }
             let until = *asked.get_or_insert_with(|| until(at));
-            let long = bytes >= fewer_in_the_model!(UNTIL_A_PAUSE);
+            let long = bytes >= UNTIL_A_PAUSE;
             Ok(if long && until.is_some() {
                 Turn::Over(End::Pause)
             } else {
@@ -690,11 +704,11 @@ impl<S: Sys> Writer<S> {
         let (Ok(end) | Err(end)) = all;
         Moved { bytes, end }
     }
-    pub(crate) fn look<H: Level>(&self, at: &mut At<'_, H>) -> Seen {
+    pub fn look<H: Level>(&self, at: &mut At<'_, H>) -> Seen {
         self.0.writers.look(at)
     }
     /// As for a [reading end](Reader::watches).
-    pub(crate) fn watches(
+    pub fn watches(
         &self,
         at: &mut At<'_, Top>,
         me: &Current<'_, S>,
@@ -704,9 +718,12 @@ impl<S: Sys> Writer<S> {
         self.0.writers.watches(at, me, awaits, until)
     }
     /// Nobody writes any more. What is there can still be read.
-    pub(crate) fn close(&self, at: &mut At<'_, Drain>) {
+    pub fn close(&self, at: &mut At<'_, Drain>) {
         if !wrong!(HangUpTellsNoReader) {
             self.0.readers.others_go(at)
         }
     }
 }
+
+#[cfg(test)]
+mod model;

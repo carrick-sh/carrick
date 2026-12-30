@@ -26,7 +26,7 @@ The signatures of 4.1 to 4.8 compile, in `crates/`. Slices 1 to 3 are built. A m
 | Lost wake-ups | 38 | No code sends wake-ups. Whoever changes a state hands the result to the waiter, under the same lock |
 | A page written or reused too early | 27 | A page can't be reused until every CPU has let go of it |
 
-**What it doesn't fix.** Plain mistakes about Linux (32 of the 367), which only real Linux can show us. The breadth of Linux, which is most of the work. Slow soft CPUs. Isolation between containers: they share one kernel, and nobody has reviewed this for security. Don't run untrusted code.
+**What it doesn't fix.** Plain mistakes about Linux (32 of the 367), which only real Linux can show us. The breadth of Linux, which is most of the work. Slow soft CPUs. Isolation between containers: they share one kernel and trust each other (owner, 2026-12-29). Whoever must keep programs apart gives each its own machine. Don't run untrusted code, not in a machine of its own either: nobody has shown yet that this is safe.
 
 ## 2. The architecture
 

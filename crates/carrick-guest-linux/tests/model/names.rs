@@ -86,13 +86,16 @@ fn a_name_beside_sigcont<const SHIPS: bool>() {
         holds_back(cx, its, STOP);
         holds_back(cx, its, CONT);
         let other = has_another(cx, its);
-        let sent = its
-            .member()
-            .sends_to_one(&mut cx.at, None, other.tid(), Some(STOP));
-        assert!(sent, "the other thread is there");
+        let sent = its.member().sends_to_one(
+            &mut cx.at,
+            (None, other.tid()),
+            Some(STOP),
+            crate::signal::Sender::ToOneThread(Pid::FIRST).into(),
+        );
+        assert_eq!(sent, Ok(true), "the other thread is there");
         let (waits, _) = has_the_name_beside(cx, its, other, |member, _| {
             let sent = member.send_to(&mut top(), Whom::One(Pid::FIRST), Some(CONT), To::Process);
-            assert!(sent, "the process is there all the time");
+            assert_eq!(sent, Ok(true), "the process is there all the time");
         });
         assert!(!waits.has(STOP), "SIGCONT has left a stop signal behind");
         assert!(waits.has(CONT), "SIGCONT is gone");
@@ -106,7 +109,7 @@ fn a_name_beside_a_signal_for_all<const SHIPS: bool>() {
         holds_back(cx, its, OLD);
         let (_, was_told) = has_the_name_beside(cx, its, other, |member, _| {
             let sent = member.send_to(&mut top(), Whom::One(Pid::FIRST), Some(OLD), To::Process);
-            assert!(sent, "the process is there all the time");
+            assert_eq!(sent, Ok(true), "the process is there all the time");
         });
         assert!(
             was_told,
@@ -267,5 +270,6 @@ fn has_handlers<const SHIPS: bool>(cx: Cpu<'_, '_, SHIPS>, its: &Its<Loom<SHIPS>
 }
 /// As `tkill` does it. Says whether anybody has the number.
 fn is_sent_one<const SHIPS: bool>(member: &Member<Loom<SHIPS>>, to: Tid, signal: Signal) -> bool {
-    member.sends_to_one(&mut top(), None, to, Some(signal))
+    let from = crate::signal::Sender::ToOneThread(Pid::FIRST).into();
+    member.sends_to_one(&mut top(), (None, to), Some(signal), from) == Ok(true)
 }
