@@ -175,7 +175,7 @@ carrick_wire::mistakes! {
         "carrick-guest-linux names::ships::a_name_beside_sigcont" says "SIGCONT has left a stop signal behind",
         "carrick-guest-linux names::many::a_name_beside_a_signal_for_all" says "somebody could take the signal, and never hears of it",
         "carrick-guest-linux names::ships::a_name_beside_a_signal_for_all" says "somebody could take the signal, and never hears of it",
-        "carrick-ladder each_scenario_ends_as_on_linux" says "every live thread has signal state"];
+        "carrick-ladder s2_ends_as_on_linux" says "every live thread has signal state"];
     /// A thread has its process's name, and that still leads to the signals of the first one, which has gone.
     ANameStaysWithTheFirst => [
         "carrick-guest-linux names::many::a_name_beside_a_signal_for_it" says "the process's own number, and what waits",
