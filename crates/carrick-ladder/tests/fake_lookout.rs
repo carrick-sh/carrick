@@ -1,5 +1,6 @@
 //! The core's lookout on the fake CPU, without any personality: what a hold costs, memory that runs out, and who frees an entry. Where two CPUs
 //! meet there, `model/lookouts.rs` of the kernel tries all orders (`SLICE5.md`, 5.7).
+use carrick_arch::PAGE;
 use carrick_kernel::{
     AllIdle, Finding, finishes,
     lookout::{
@@ -289,34 +290,42 @@ fn a_container_watches_so_many_things() {
     })
 }
 /// Whoever adds something hears that there is no memory, at each place where some is taken. Nothing has changed then.
+///
+/// Only a request for a frame can be refused, and the heap makes none while it has a spare piece. So this adds so many that the spare ones of
+/// each size run out, and each place has to ask.
 #[test]
 fn whoever_adds_may_find_no_memory() {
+    /// More than a page has of the smallest pieces.
+    const MANY: u32 = 2 * (PAGE / 64) as u32;
     once("whoever_adds_may_find_no_memory", 8 << 20, |cx| {
         let lookout = cx.lookout();
         let its = nothing_there();
         cx.comes(its);
-        let mut n = 0;
-        loop {
-            let before = out()[1];
-            let (added, refused) = Refuse::From(n).during(|| cx.adds(&lookout, 7, its));
-            match added {
-                Ok(entry) => {
-                    assert!(!refused, "it has all that it wants");
-                    drop(entry);
-                    break;
-                }
-                Err(why) => {
-                    assert!(matches!(why, NotAdded::NoMemory), "{why:?}");
-                    cx.drains();
-                    assert_eq!(out()[1], before, "place {n}: pieces stayed behind");
-                    assert_eq!(cx.takes(&lookout), 0, "place {n}: nothing is watched")
+        let mut refusals = 0;
+        for key in 0..MANY {
+            for n in 0.. {
+                let before = out()[1];
+                let (added, refused) = Refuse::From(n).during(|| cx.adds(&lookout, key, its));
+                match added {
+                    Ok(entry) => {
+                        assert!(!refused, "it has all that it wants");
+                        drop(entry);
+                        break;
+                    }
+                    Err(why) => {
+                        assert!(matches!(why, NotAdded::NoMemory), "{why:?}");
+                        cx.drains();
+                        assert_eq!(out()[1], before, "{key}, place {n}: pieces stayed behind");
+                        let watched = cx.takes(&lookout);
+                        assert_eq!(watched, key as usize, "{key}, place {n}: what is watched");
+                        refusals += 1
+                    }
                 }
             }
-            n += 1
         }
-        assert!(n > 0, "nobody was refused");
+        assert!(refusals > 0, "nobody was refused");
         cx.drains();
-        assert_eq!(cx.takes(&lookout), 1, "and now something is");
+        assert_eq!(cx.takes(&lookout), MANY as usize, "and now all are");
         cx.ends(lookout)
     })
 }
