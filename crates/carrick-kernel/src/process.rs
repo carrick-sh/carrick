@@ -279,7 +279,16 @@ impl<S: Sys> Process<S> {
     /// Its own program says so, or has made a mistake. The first one wins.
     pub(crate) fn ends_itself(&self, at: &mut At<'_, Top>, end: End) {
         self.members.with(at, |members, at| {
-            if wrong!(AnExitOverridesAKill) && matches!(members.phase, Phase::Ending(_)) {
+            let is_overridden = match members.phase {
+                Phase::Ending(_) if wrong!(AnExitOverridesAKill) => true,
+                Phase::Ending(End {
+                    how: How::OutOfMemory,
+                    ..
+                }) => wrong!(AnExitHidesThatMemoryRanOut),
+                Phase::Ending(_) => false,
+                Phase::Open | Phase::Narrowing(_) | Phase::Closed(_) => false,
+            };
+            if is_overridden {
                 members.phase = Phase::Ending(end)
             }
             _ = members.end(at, end)

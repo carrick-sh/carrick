@@ -1,0 +1,44 @@
+{
+  "program": "bsd_signal_xlate",
+  "arch": "aarch64",
+  "program_sha256": "d4e0ecaf855d554d1f74af4d23fcdfe7bab25c42f887afae0174ad9355cd51c6",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 133,
+  "stdout_sha256": "43b2f59ff6bd4a7aa24f3ea97e6e5e070917192d72edffbd2f86207cc1b244d2",
+  "stdout": "child_handlers_installed=true\nkill_sigstkflt_ok=true\nkill_sigpwr_ok=true\nkill_sigio_ok=true\nchild_waited=true\nchild_exited_zero=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "38da60850921665c0d190346469cca74193bfe45bc182d7cf7d45ae4bd8478e0",
+    "noticed": [
+      57,
+      59,
+      63,
+      64,
+      73,
+      129,
+      133,
+      134,
+      135,
+      220,
+      222,
+      226,
+      260
+    ],
+    "unnoticed": [
+      96,
+      132,
+      214,
+      215
+    ]
+  }
+}
