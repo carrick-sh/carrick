@@ -1,0 +1,44 @@
+{
+  "program": "clone3signalflight",
+  "arch": "aarch64",
+  "program_sha256": "5d463f30d556e42a0dab2f9f5abd53b35712317ae429256eee499c69b0084381",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 110,
+  "stdout_sha256": "a11ae4f0472d4c780be103f68a283858da5e6d7f739edd3d6e8885f21947f297",
+  "stdout": "setup_vfork_ok=true\ninstall_ok=true\nclone3_sequence_ok=true\nchild_payload_ok=true\nparent_exit_signals_ok=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "d9b45378d2dc233cc31e4aa6821f25b48a284a63dc927e970de06e9e13a42214",
+    "noticed": [
+      57,
+      59,
+      63,
+      64,
+      73,
+      133,
+      134,
+      135,
+      222,
+      226,
+      260,
+      424,
+      435
+    ],
+    "unnoticed": [
+      96,
+      132,
+      214,
+      215
+    ]
+  }
+}

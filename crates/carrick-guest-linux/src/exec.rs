@@ -226,6 +226,7 @@ fn file_at<S: Sys>(
 }
 /// All of the new program, in a space that nobody runs in yet. If this process may not have so much memory, there is no such space at
 /// all.
+// In a function of its own, or `execve` would keep room for all of this on its stack until its end.
 #[inline(never)]
 fn new_program<S: Sys>(
     by: &mut Steps<'_, '_, S>,

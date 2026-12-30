@@ -709,8 +709,8 @@ unsafe impl Arch for Cpu {
     type Pte = Pte;
     type Root = ();
     type Flush = Nobody;
-    fn enter_user(_: &mut Regs) -> Trap {
-        Trap::Syscall { imm: 0 }
+    fn enter_user(_: &mut Regs) -> Left {
+        Left::without_a_fault(Trap::Syscall { imm: 0 })
     }
     fn save_extra(_: &mut ()) {}
     fn load_extra(_: &()) {}

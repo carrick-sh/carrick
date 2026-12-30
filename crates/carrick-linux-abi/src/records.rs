@@ -1268,6 +1268,24 @@ impl SigCode {
     pub const KERNEL: SigCode = SigCode(128);
     /// Access error (`SEGV_ACCERR`, reported by arm64 Linux on bad `rt_sigreturn`).
     pub const SEGV_ACCERR: SigCode = SigCode(2);
+    /// Nothing is mapped there (`SEGV_MAPERR`). This one and those that follow have their names from sigaction(2), and which mistake gets which
+    /// of them is in the records of `faults`.
+    pub const SEGV_MAPERR: SigCode = SigCode(1);
+    /// The mapping has no such page, because its file ends before it.
+    pub const BUS_ADRERR: SigCode = SigCode(2);
+    pub const BUS_ADRALN: SigCode = SigCode(1);
+    /// Any instruction that arm64 doesn't know or doesn't let a program use.
+    pub const ILL_ILLOPC: SigCode = SigCode(1);
+    /// The same on x86-64.
+    pub const ILL_ILLOPN: SigCode = SigCode(2);
+    pub const TRAP_BRKPT: SigCode = SigCode(1);
+    pub const TRAP_TRACE: SigCode = SigCode(2);
+    pub const FPE_INTDIV: SigCode = SigCode(1);
+    pub const FPE_FLTDIV: SigCode = SigCode(3);
+    pub const FPE_FLTOVF: SigCode = SigCode(4);
+    pub const FPE_FLTUND: SigCode = SigCode(5);
+    pub const FPE_FLTRES: SigCode = SigCode(6);
+    pub const FPE_FLTINV: SigCode = SigCode(7);
     /// Bare: the signed C `si_code` integer.
     pub const fn get(self) -> i32 {
         self.0

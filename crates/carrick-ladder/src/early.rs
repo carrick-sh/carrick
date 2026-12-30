@@ -15,7 +15,7 @@ use crate::facts::{self, Due, Facts, Program};
 use crate::images::Official;
 use crate::programs::{Case, MANUALS, Spec, TargetArch, slice_2};
 use carrick_wire::wrong;
-use std::{sync::LazyLock, time::Duration};
+use std::{collections::BTreeSet, sync::LazyLock, time::Duration};
 
 /// What programs find beside themselves.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -148,15 +148,22 @@ pub static CPUS_DIFFER: LazyLock<Vec<&str>> =
     LazyLock::new(|| SLICES.iter().flat_map(Early::differ).collect());
 
 /// Every program that is only recorded, once. One that also has a case that must pass is in `programs::MANUALS`.
+static ALL: LazyLock<Vec<&'static Spec>> = LazyLock::new(|| {
+    let mut seen: BTreeSet<&'static str> = MANUALS.iter().map(|spec| spec.name).collect();
+    let mut out = Vec::new();
+    for early in SLICES.iter() {
+        for spec in early.programs {
+            if !seen.contains(spec.name) {
+                out.push(spec);
+            }
+        }
+        seen.extend(early.programs.iter().map(|spec| spec.name));
+    }
+    out
+});
+
 pub fn all() -> impl Iterator<Item = &'static Spec> {
-    SLICES.iter().enumerate().flat_map(|(at, early)| {
-        let before = SLICES[..at].iter().flat_map(|early| early.programs);
-        let others: Vec<_> = before.chain(MANUALS.iter()).map(|spec| spec.name).collect();
-        early
-            .programs
-            .iter()
-            .filter(move |spec| !others.contains(&spec.name))
-    })
+    ALL.iter().copied()
 }
 impl Early {
     /// Is this case one of its own?
