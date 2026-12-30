@@ -78,17 +78,12 @@ fn file_of<S: Sys>(
     cx: &mut Cx<'_, S>,
     me: &LinuxThread<S>,
     its: Opened<S>,
-    nonblocking: bool,
+    flags: FileFlags,
 ) -> Result<Descriptor<S>, TakeError> {
     let what = What::Somebody(Somebody { its });
     let file = OpenFile::new(what, Access::Both);
     let file = Ref::new(&mut cx.at, &me.process.linux.files, file)?;
-    file.change_flags(&mut cx.at, |now| {
-        *now = FileFlags {
-            nonblocking: nonblocking && !wrong!(APidfdForgetsItsFlag),
-            ..FileFlags::default()
-        }
-    });
+    file.change_flags(&mut cx.at, |now| *now = flags);
     let closes = CloseOnExec(!wrong!(APidfdStaysAtAnExec));
     Ok(Descriptor { file, closes })
 }
@@ -113,7 +108,11 @@ pub(crate) fn pidfd_open<S: Sys>(
         IsOf::Process
     };
     let its = me.process.family.member.opens(&mut cx.at, who, is)?;
-    let Descriptor { file, closes } = file_of(cx, me, its, flags.never_waits())?;
+    let flags = FileFlags {
+        nonblocking: flags.never_waits() && !wrong!(APidfdForgetsItsFlag),
+        ..FileFlags::default()
+    };
+    let Descriptor { file, closes } = file_of(cx, me, its, flags)?;
     let numbers = files::from(cx, me, Fd::STDIN);
     let open = &me.process.files.open;
     Ok(open.open(&mut cx.at, file, numbers, closes)?)
@@ -125,7 +124,7 @@ pub(crate) fn of_a_new_one<S: Sys>(
     its: Opened<S>,
     (place, fd): (Place<FdWord>, Fd),
 ) -> Result<Descriptor<S>, Early> {
-    let descriptor = file_of(cx, me, its, false)?;
+    let descriptor = file_of(cx, me, its, FileFlags::default())?;
     let put = place.put(cx, fd.into());
     if !wrong!(ABadPlaceForAPidfdWillDo) {
         put?
