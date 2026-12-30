@@ -7,6 +7,11 @@ const WAITS: Facts = Facts {
         until: Slice(5),
         why: SIGNALS,
     }),
+    after: After::ends(
+        &[exits(0), exits(1)],
+        "a signal comes without memory too, and it says by which one each child has ended",
+    ),
+    may_never_end: Some("it waits until a child sleeps in the call"),
     ..Facts::of(Case::plain("waits_for_signals"))
 };
 
@@ -28,6 +33,7 @@ pub const PROGRAM: Program = Program::manual(
                 args: &["rows"],
                 ..WAITS.case
             },
+            may_never_end: None,
             ..WAITS
         },
         Facts {
