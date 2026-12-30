@@ -27,6 +27,7 @@ checks isn't a proof.
 | **I14** | A state that knows its line hears once of each thread that came: by `take`, or by `left`, in the hold in which it goes. |
 | **I15** | One thread at most waits beside a queue. It goes only when nobody in the queue can, and never while the first one has been killed and hasn't left yet. |
 | **I16** | Where everybody only looks, those at whom nobody has looked since the last change stand in front, and whoever made that change goes on until there is none. |
+| **I17** | A queue with an order has a tree beside it, with the same places in the same order. |
 
 **A line that a kill ends.** `wait_prompt` is deaf to a kill, because it is short. `wait_unless_killed` is for a line that may take
 longer, where somebody may stand who has what others need promptly. A kill ends it, and its result says so: `Killed` is another answer than
