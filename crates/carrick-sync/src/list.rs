@@ -10,9 +10,36 @@ use core::{
     fmt,
     marker::PhantomPinned,
     ptr::{self, NonNull},
-    sync::atomic::Ordering::Relaxed,
+    sync::atomic::{AtomicU64, Ordering::Relaxed},
 };
 
+/// Which queue a place is in, for the [objects](Node) that wait there. No two queues ever have the same, and one that has been empty is another
+/// queue from then on.
+///
+/// An object has it from when it joins, and so has the first place in its queue, whoever waits there: whoever leaves as the first one gives it to
+/// the next. So it stays with the places, wherever a gate itself is moved, and a queue has no more in it than its two ends.
+///
+/// **It's beside what a gate's lock guards,** because somebody may ask with another gate in its hand. It changes only under the lock of the gate
+/// that has the place in its queue, and an object's stays the same until it has left. No model has to try orders of it: nothing goes by it but
+/// that one check.
+#[derive(Default)]
+struct QueueNr(AtomicU64);
+impl QueueNr {
+    const NONE: u64 = 0;
+    /// Bare: a number that nobody reckons with.
+    fn get(&self) -> u64 {
+        self.0.load(Relaxed)
+    }
+    /// Bare: as above.
+    fn is(&self, nr: u64) {
+        self.0.store(nr, Relaxed)
+    }
+    /// Bare: as above.
+    fn new_one() -> u64 {
+        static LAST: AtomicU64 = AtomicU64::new(QueueNr::NONE);
+        LAST.fetch_add(1, Relaxed).wrapping_add(1)
+    }
+}
 /// Who waits in a place.
 pub(crate) enum Who<T: State, L: Spin, P: Platform> {
     /// And what a claim for this place would mean to the thread.
@@ -30,6 +57,7 @@ pub(crate) struct Place<T: State, L: Spin, P: Platform> {
     /// The gate whose queue it is in, or was in last. It changes only under that gate's lock.
     /// For an object, it is compared and never followed, alongside checking the gate's own queue.
     home: P::Ptr<Gate<T, L, P>>,
+    queue: QueueNr,
     inner: P::Cell<Inner<T, L, P>>,
     _pin: PhantomPinned,
 }
@@ -75,6 +103,7 @@ impl<T: State, L: Spin, P: Platform> Place<T, L, P> {
         };
         Place {
             home: AtomPtr::new(ptr::null_mut()),
+            queue: QueueNr::default(),
             inner: Slot::new(inner),
             _pin: PhantomPinned,
         }
@@ -222,22 +251,41 @@ impl<T: State, L: Spin, P: Platform> Queue<T, L, P> {
         // SAFETY: both are in the queue.
         unsafe { place.inner(|i| i.next).as_ref() }
     }
-    /// True if `place` is linked in this queue. Only compares pointers, never follows `place`.
-    pub fn has(&self, place: &Place<T, L, P>) -> bool {
-        let mut next = self.first();
-        while let Some(p) = next {
-            if ptr::eq(p, place) {
-                return true;
-            }
-            next = self.after(p);
+    /// An object has just joined, in `place`.
+    pub fn knows(&self, place: &Place<T, L, P>) {
+        let first = &must(self.first(), "somebody has just joined").queue;
+        if first.get() == QueueNr::NONE {
+            first.is(QueueNr::new_one())
         }
-        false
+        place.queue.is(first.get())
+    }
+    /// True if `place` is in this queue. It's an object's, and in this queue or in another one. However many wait here, it looks at the first
+    /// one only. It never follows `place`.
+    pub fn has(&self, place: &Place<T, L, P>) -> bool {
+        P::looks_at_one();
+        #[cfg(carrick_planted)]
+        if wrong!(WhoeverLeavesIsLookedFor) {
+            let mut before = self.first();
+            while let Some(one) = before.filter(|one| !ptr::eq(*one, place)) {
+                P::looks_at_one();
+                before = self.after(one)
+            }
+        }
+        let its = place.queue.get();
+        let first = self.first().map(|first| first.queue.get());
+        its != QueueNr::NONE && first == Some(its)
     }
     /// Inserts `place` right after `after`, or at the front when `after` is `None`.
     ///
     /// # Safety
     /// The place neither moves nor goes away until `unlink`.
     pub unsafe fn insert_after(&mut self, after: Option<&Place<T, L, P>>, place: &Place<T, L, P>) {
+        // Whoever comes first from now on has what the first one had. What it had in another queue is over.
+        let nr = match (after, self.first()) {
+            (None, Some(first)) => first.queue.get(),
+            _ => QueueNr::NONE,
+        };
+        place.queue.is(nr);
         // SAFETY: it is in no queue yet, and the caller is about to wait in it. `after` and its
         // neighbours are in this queue.
         unsafe {
@@ -332,7 +380,12 @@ impl<T: State, L: Spin, P: Platform> Queue<T, L, P> {
                 None => self.first = next,
             }
             match next.as_ref() {
-                Some(n) => n.inner(|i| i.prev = prev),
+                Some(n) => {
+                    n.inner(|i| i.prev = prev);
+                    if prev.is_null() && !wrong!(TheFirstTakesTheNumberAlong) {
+                        n.queue.is(place.queue.get())
+                    }
+                }
                 None => self.last = prev,
             }
         }

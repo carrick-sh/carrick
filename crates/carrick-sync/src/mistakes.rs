@@ -496,6 +496,10 @@ carrick_wire::mistakes! {
             says "it didn't stop",
         "carrick-sync model::objects::stops::many::gate_replaced_and_checked"
             says "it didn't stop"];
+    /// The first one of a queue leaves, and the next one doesn't hear which queue this is. So nobody finds the objects behind it.
+    TheFirstTakesTheNumberAlong => ["carrick-sync gate::looks::whoever_leaves_looks_at_one" says "O4: a node isn't in this gate's queue"];
+    /// Whoever leaves is looked for from the front of its queue, however many stand before it.
+    WhoeverLeavesIsLookedFor => ["carrick-sync gate::looks::whoever_leaves_looks_at_one" says "how many left, and looks for one"];
     /// An object that joins a gate that is ready for it isn't noticed.
     ObjectNobodyChecks => ["carrick-sync model::objects::many::object_enrols_as_it_becomes_ready"
         says "I2: somebody waits for what is there"];

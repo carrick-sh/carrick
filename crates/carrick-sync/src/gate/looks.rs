@@ -3,13 +3,17 @@
 //!
 //! Nobody ever sleeps. A thread that is told something before it has left its CPU only reads it later.
 use super::*;
-use crate::{Alert, ChangeL, DrainList, MaySleep, ObjectL, RawLock};
+use crate::{Alert, ChangeL, DrainList, Keep, MaySleep, Node, ObjectL, Observer, RawLock};
 use std::{
     boxed::Box,
     cell::{Cell, UnsafeCell},
     mem::ManuallyDrop,
     ops::Deref,
-    sync::atomic::{AtomicPtr, AtomicU64},
+    ptr::NonNull,
+    sync::{
+        Arc,
+        atomic::{AtomicPtr, AtomicU64},
+    },
     vec::Vec,
 };
 
@@ -758,5 +762,83 @@ fn futexes_do_as_a_list_does() {
             both.check(&mut random)
         }
         both.ends()
+    }
+}
+
+// ---- objects ------------------------------------------------------------------------------------
+
+/// An object that waits, and does nothing with what it gets. Its count is an `Arc`'s.
+struct Still(Node<Bucket, ObjectL, Alone>);
+#[derive(Clone)]
+struct Counted(Arc<Still>);
+impl Deref for Counted {
+    type Target = Still;
+    fn deref(&self) -> &Still {
+        &self.0
+    }
+}
+// SAFETY: an `Arc` neither moves nor drops what it has while there is a clone.
+unsafe impl Keep<Still> for Counted {
+    fn into_raw(self) -> NonNull<Still> {
+        NonNull::from(ManuallyDrop::new(self).0.as_ref())
+    }
+    unsafe fn from_raw(raw: NonNull<Still>) -> Self {
+        // SAFETY: `into_raw` has kept one count of an `Arc`, and this takes it.
+        Counted(unsafe { Arc::from_raw(raw.as_ptr()) })
+    }
+}
+impl Observer<Bucket> for Still {
+    type Ref = Counted;
+    fn granted(_: &Counted, _: &mut At<'_, Drain>, _: ()) {}
+}
+
+/// A thousand objects wait at one gate, and some threads between them. Whoever leaves is asked whether it's in this queue at all, and that is
+/// one look, wherever it stands: from the back, from the front, and from the middle.
+#[test]
+fn whoever_leaves_looks_at_one() {
+    let futex = Kept::new(Futex::new(Bucket::default()));
+    let new = |_| Counted(Arc::new(Still(Node::new())));
+    let all = Kept::new((0..MANY).map(new).collect::<Vec<_>>());
+    let threads = Kept::new((0..MANY / 100).map(|_| Sleeper::new()).collect::<Vec<_>>());
+    let joins = |one: &Counted| futex.enrol(&mut top(), one, |it: &Still| &it.0, 1);
+    let mut others = threads.iter();
+    // The first one of all is a thread.
+    for (n, one) in all.iter().enumerate() {
+        if n.is_multiple_of(100) {
+            let thread = others.next().expect("one for each hundred");
+            assert!(thread.as_ref().waits(&futex, 1), "nobody has woken it")
+        }
+        joins(one)
+    }
+    let (front, back) = all.split_at(MANY / 2);
+    let (most, left) = (Cell::new(0), Cell::new(0));
+    let leaves = |one: &Counted| {
+        let n = looks(|| {
+            let got = futex.withdraw(&mut top(), &(**one).0);
+            assert!(got.is_none(), "nobody has given it anything")
+        });
+        most.set(n.max(most.get()));
+        left.set(left.get() + 1)
+    };
+    back.iter().rev().step_by(2).for_each(leaves);
+    front.iter().step_by(2).for_each(leaves);
+    // The first thread goes, and then whoever is first is an object.
+    let (first, rest) = threads.split_first().expect("ten of them");
+    first.is_told();
+    assert!(!first.as_ref().goes());
+    front.iter().skip(1).step_by(2).for_each(leaves);
+    back.iter().rev().skip(1).step_by(2).for_each(leaves);
+    assert_eq!(
+        (left.get(), most.get()),
+        (MANY, 1),
+        "how many left, and looks for one"
+    );
+    // Only threads are left, and it is one more time the turn of an object.
+    joins(&all[0]);
+    leaves(&all[0]);
+    assert_eq!(most.get(), 1, "looks behind those who are left");
+    for one in rest {
+        one.is_told();
+        assert!(!one.as_ref().goes())
     }
 }

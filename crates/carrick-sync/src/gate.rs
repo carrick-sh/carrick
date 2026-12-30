@@ -241,6 +241,9 @@ impl<T: State, L: Spin, P: Platform> Waiting<T, L, P> {
         unsafe { place.inner(|i| i.waiter = Some((who, want))) };
         // SAFETY: the caller's.
         unsafe { self.link(home, place, want) }
+        if matches!(who, Who::Object(_)) {
+            self.queue.knows(place)
+        }
         self.state.comes(&want)
     }
     /// The same where it says.
@@ -400,7 +403,7 @@ impl<T: State, L: Spin, P: Platform> Waiting<T, L, P> {
         // SAFETY: the caller's.
         unsafe { self.queue.unlink(place, self.state.crowd()) }
     }
-    /// True if `place` is linked in this gate's queue. Only compares pointers.
+    /// `place` is an object's. True if it is in this gate's queue: [`Queue::has`].
     pub(crate) fn has(&self, place: &Place<T, L, P>) -> bool {
         self.queue.has(place)
     }
