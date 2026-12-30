@@ -6,6 +6,7 @@ use carrick_kernel::{
         After, Asked, Awaits, Entry, Grants, Kind, Leaves, Lookout, Lookouts, NotAdded, Nth, Saw,
         There, Thing, Times, Turn,
     },
+    shown::Rests,
 };
 use carrick_ladder::{
     alone::alone,
@@ -92,7 +93,8 @@ impl Cx<'_, '_> {
         })
     }
     fn lookout(&mut self) -> Ref<All> {
-        static FROM: LazyLock<Lookouts<Toys, Fake>> = LazyLock::new(Lookouts::default);
+        static FROM: LazyLock<Lookouts<Toys, Fake>> = LazyLock::new(|| Lookouts::new(&RESTS));
+        static RESTS: LazyLock<Rests<Fake>> = LazyLock::new(Rests::default);
         let by = Tally::new(self.at).expect("there is memory");
         Lookout::new(self.at, &FROM, by).expect("there is memory")
     }
@@ -278,7 +280,7 @@ fn an_entry_goes_in_each_order() {
                         }
                         1 => {
                             let entry = entry.take().expect("its thing ends once");
-                            lookout.loses(cx.at, &entry)
+                            lookout.loses(&mut cx.at.lend(), &entry)
                         }
                         _ => cx.ends(lookout.clone()),
                     }
