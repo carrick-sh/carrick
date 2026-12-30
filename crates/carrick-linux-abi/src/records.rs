@@ -60,6 +60,7 @@ macro_rules! flags {
         }
     )+};
 }
+pub(crate) use flags;
 
 record! {
     /// An address or a length as the program wrote it, so any number at all. The door makes an argument of it, as if it

@@ -157,7 +157,7 @@ fn a_name_beside_a_fork_elsewhere<const SHIPS: bool>() {
         // That comes first: it's about this process's signals, and whoever takes a number doesn't look at them. All locks are one for the model,
         // so each hold beside the other CPU makes many more orders.
         (member.signals).thread_goes_alone(&mut cx.at.lend(), Nth::FIRST, Numbered::AsItsProcess);
-        member.takes_no_more(&mut cx.at.lend(), other.nth(), Goes::ItAlone);
+        member.takes_no_more(&mut cx.at.lend(), other.nth());
         // The memory that all of this has left goes back now.
         drain();
         beside::<SHIPS>(move || {

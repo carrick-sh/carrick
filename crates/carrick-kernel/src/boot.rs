@@ -288,7 +288,7 @@ impl<S: Sys> Kernel<S> {
     }
 }
 /// One that knows who is live. It isn't in the [`Kernel`] itself, which has to fit on a stack while it's made.
-fn pool<S: Sys, T: Pooled>(at: &mut At<'_, Top>) -> Result<&'static Pool<T>, TakeError> {
+pub(crate) fn pool<S: Sys, T: Pooled>(at: &mut At<'_, Top>) -> Result<&'static Pool<T>, TakeError> {
     let pool = Pool::listed::<S, _>(at)?;
     S::memory().keep(at, pool)
 }

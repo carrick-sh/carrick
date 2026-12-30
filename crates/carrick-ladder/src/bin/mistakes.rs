@@ -25,7 +25,9 @@ fn main() -> ExitCode {
         slow_no_more, test_uses_vm, undisturbed_no_more, watch, who_is_close,
     };
     use carrick_ladder::programs::TargetArch;
-    use carrick_ladder::reach::{Asked, Change, Rule, Tree, Why, left_alone, who_left_it_out};
+    use carrick_ladder::reach::{
+        Asked, Change, Rule, Tree, Why, left_alone, named_in_vain, who_left_it_out,
+    };
     use carrick_ladder::sources::{missing_somewhere, only_with, run_by_nobody, tests_in};
     use carrick_wire::Planted;
     use std::{
@@ -90,6 +92,12 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    let tree = (since.is_some() || asked.as_deref() == Some("list"))
+        .then(|| Tree::read(&root).expect("our own files"));
+    // A whole run tries each mistake, and so it says that anyway.
+    if let Some(tree) = &tree {
+        wrong.append(&mut named_in_vain(&all, &tests, tree))
+    }
     let has_filter_args = asked.is_some() || since.is_some() || near || try_all;
     let prebuilt_mode = match resolve_prebuilt_mode(
         env::var_os("CARRICK_MISTAKES_PREBUILT_READ").as_deref(),
@@ -104,10 +112,10 @@ fn main() -> ExitCode {
         }
     };
     // Why each of them is tried, if somebody wants to know what a change can reach.
-    let reached = since.as_deref().map(|commit| -> Result<_, String> {
-        let tree = Tree::read(&root).map_err(|why| why.to_string())?;
+    let reached = since.as_deref().zip(tree.as_ref());
+    let reached = reached.map(|(commit, tree)| -> Result<_, String> {
         let change = Change::since(commit, &root, &all)?;
-        let reached = Rule::new(&tests, &tree).reach(&all, &change);
+        let reached = Rule::new(&tests, tree).reach(&all, &change);
         Ok((reached, change))
     });
     let (reached, change): (Option<Vec<Option<Why>>>, _) = match reached.transpose() {
