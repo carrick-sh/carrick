@@ -1,0 +1,43 @@
+{
+  "program": "stop_short",
+  "arch": "aarch64",
+  "program_sha256": "39f0fdcf50f0f6ab3f93124b7d86bcea9db72193aee238cc01536c422397d18c",
+  "args": [
+    "ppoll"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 111,
+  "stdout_sha256": "a746f69594d8de41f7c064b6d4dfb8c2f821732aeb8402b03034382008cf8e9b",
+  "stdout": "it can write what is left of its time\n  after a stop its call waits 1\nit can't\n  after a stop its call says -4\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "31fbe256721992168db9870c6bd5602d7eabddd226b6e441bfa818cc02b0c976",
+    "noticed": [
+      56,
+      63,
+      64,
+      73,
+      95,
+      113,
+      124,
+      129,
+      220,
+      222,
+      226,
+      260
+    ],
+    "unnoticed": [
+      57
+    ]
+  }
+}

@@ -1,0 +1,20 @@
+{
+  "program": "waits_at_the_door",
+  "arch": "aarch64",
+  "program_sha256": "a822103321975d498ba6a3824a8d238e18398790b1f2eef333242da10ee6a123",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 635,
+  "stdout_sha256": "2ea2fb860671d341513831b2c4944813dc7234f5b880afdda9894980dcd49d57",
+  "stdout": "the first thread lets SIGCHLD through, and another one waits for it\n  whoever waits for it has got 0\nan older thread lets it through, and a younger one waits for it\n  whoever lets it through has got 0\n  whoever waits for it has got 0\nan older thread waits for it, and a younger one lets it through\n  whoever waits for it has got 17\n  whoever lets it through has got 0\nit comes for one thread, which waits for it and lets it through\n  whoever does both has got 0\nit comes for one thread, which waits for it and blocks it\n  whoever waits for it has got 17\nthe same, and the first thread lets it through\n  whoever waits for it has got 17\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": ""
+}
