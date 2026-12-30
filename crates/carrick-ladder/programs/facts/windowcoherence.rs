@@ -6,8 +6,8 @@ pub const PROGRAM: Program = Program::old(
     &[Facts {
         due: Due::AlreadyIn(Slice(5)),
         after: After::ends(
-            &[exits(0), exits(101), ABORTS],
-            "without its child or memory it panics or aborts, and else it prints what happened",
+            &[exits(0), exits(1), exits(101), ABORTS],
+            "without its child, threads or memory it exits 1, panics or aborts, and else it prints what happened",
         ),
         may_miss: &[FUTEX, GETTID],
         ..Facts::of(Case::plain("windowcoherence"))
