@@ -25,6 +25,10 @@ pub const PROGRAM: Program = Program::manual(
         },
         Facts {
             due: Due::AlreadyIn(Slice(5)),
+            after: After::ends(
+                &[exits(0), exits(1)],
+                "it prints what kill answered when memory ran out and goes on",
+            ),
             ..Facts::of(Case {
                 name: "rt_sigprocmask-waits",
                 args: &["waits"],
