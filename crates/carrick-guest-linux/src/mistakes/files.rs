@@ -64,7 +64,8 @@ carrick_wire::mistakes! {
     /// `ppoll` sleeps, and holds back what the program does. So a shell that reads a line hears no SIGTERM.
     APollForgetsItsMask => ["carrick-ladder polls::a_poll_lets_a_signal_through" says "a signal comes before the sleep"];
     /// A handler with `SA_RESTART` ends a `poll`, and that is made again. No kernel of Linux does so.
-    APollIsMadeAgain => ["carrick-ladder polls::a_handler_ends_a_poll" says "Poll, with SA_RESTART"];
+    APollIsMadeAgain => ["carrick-ladder polls::a_handler_ends_a_poll" says "Poll, with SA_RESTART",
+        "carrick-ladder each_scenario_ends_as_on_linux" says "a signal has come, and it says 1"];
     /// A handler ends a `poll`, and the list still says what the program had there before.
     ACutPollTellsNothing => ["carrick-ladder polls::a_handler_ends_a_poll" says "Poll, with SA_RESTART"];
     /// `FIONREAD` says that nothing of an input is there, however much is.
@@ -97,5 +98,6 @@ carrick_wire::mistakes! {
     GetFlForgetsAppend => ["carrick-ladder fixed_seeds_match_linux" says "fixed seed mismatch"] only_on "x86_64";
     /// `read` looks up its descriptor number again after waiting, reading from a newly opened pipe.
     ReadLooksUpFdAgain => ["carrick-ladder meetings::a_call_keeps_its_file_after_close_and_reuse"
-        says "the read got a byte from the new pipe"];
+        says "the read got a byte from the new pipe",
+        "carrick-ladder each_scenario_ends_as_on_linux" says "it reads from the wrong pipe: 2"];
 }
