@@ -17,7 +17,7 @@ fn main() -> ExitCode {
     };
     use carrick_ladder::part::Part;
     use carrick_ladder::plant::{
-        PrebuiltMode, Ran, Report, SLOW, Schedule, Signer, Told, Took, WAITS, build_jobs,
+        Machines, PrebuiltMode, Ran, Report, SLOW, Schedule, Signer, Told, Took, WAITS, build_jobs,
         build_tests, by_first_test, check, check_healthy, check_planted_rustflags, check_scheduled,
         every_mistake, forgotten, git_head, left_to_nobody, listed, load_manifest, parts_missing,
         required_prebuilt_extras, resolve_prebuilt_mode, run_built, save_manifest, share,
@@ -405,6 +405,7 @@ fn main() -> ExitCode {
     };
 
     let workers = thread::available_parallelism().map_or(1, usize::from);
+    let machines = Machines::on(env::consts::OS);
     let is_vm = |test: &'static str| test_uses_vm(&binaries, test);
     let run = |test: &str, plant: Option<&str>| -> Ran {
         let its = plant.and_then(|name| all.iter().find(|mistake| mistake.name == name));
@@ -444,6 +445,7 @@ fn main() -> ExitCode {
         let schedule = Schedule {
             cpu,
             workers,
+            machines,
             on_github: carrick_ladder::directly::is_possible(),
             is_vm: &is_vm,
         };
@@ -537,7 +539,7 @@ fn main() -> ExitCode {
         );
     }
     println!(
-        "\nPhases ({workers} workers): prep {:.2}s  nothing planted {:.2}s ({} runs)  planted: non-VM parallel {:.2}s ({} runs)  VM serial {:.2}s ({} runs)  VM waits {:.2}s ({} runs)",
+        "\nPhases ({workers} workers): prep {:.2}s  nothing planted {:.2}s ({} runs)  planted: non-VM parallel {:.2}s ({} runs)  VM serial {:.2}s ({} runs, {} at a time)  VM waits {:.2}s ({} runs)",
         prep_took.as_secs_f64(),
         report.phases.healthy.as_secs_f64(),
         report.phases.healthy_runs,
@@ -545,6 +547,7 @@ fn main() -> ExitCode {
         report.phases.non_vm_runs,
         report.phases.vm_serial.as_secs_f64(),
         report.phases.vm_serial_runs,
+        machines.0,
         report.phases.vm_waits.as_secs_f64(),
         report.phases.vm_waits_runs,
     );
@@ -563,7 +566,7 @@ fn main() -> ExitCode {
 
     for (name, took) in &report.slow_alone {
         println!(
-            "\nSLOW      {name} took {took:.1?} alone. If it only waits, its list should say `only_waits`. If it only builds, it belongs into `tests/only_builds.rs`."
+            "\nSLOW      {name} took {took:.1?}. If it only waits, its list should say `only_waits`. If it only builds, it belongs into `tests/only_builds.rs`."
         );
     }
     for (name, took) in &report.hardly_waited {

@@ -1,8 +1,8 @@
 #!/bin/sh
 # Plants every mistake that our crates list, one in each run, and wants their tests to fail. CI runs this file
 # too. It builds all test programs once and starts them itself. Tests without a machine run side by side, and those
-# with one run alone. Only the mistakes that do nothing but wait for a limit share the CPUs with each other, and before
-# that their tests do so with nothing planted (docs/design/SLICES.md, 1.0e).
+# with one run alone, or three at a time on a Mac. The mistakes that do nothing but wait for a limit share the CPUs with each other,
+# and before that their tests do so with nothing planted (docs/design/SLICES.md, 1.0e).
 # To try one by hand, set these two variables and CARRICK_PLANTED=crate_name::Name for `cargo test`.
 # If its list wants words like `heirs: not as on Linux`, set CARRICK_CASE=heirs too, or an earlier case may notice it first.
 # With `again at Clone: ...` that is CARRICK_CASE='again at Clone', or chance says where memory runs out first.

@@ -116,6 +116,10 @@ carrick_wire::mistakes! {
     AnyoneMayOnlyBuild => ["carrick-ladder whoever_only_builds_has_no_machine" says "nobody hears of it"];
     /// The runner takes the list's word for it. So a test that starts a machine runs beside others, and each disturbs the others' counts.
     ABuildMayHaveAMachine => ["carrick-ladder a_build_with_a_machine_is_refused" says "a machine goes unnoticed"];
+    /// The runner starts one machine more than it may. On Linux two tests share the CPUs that each wants to itself.
+    OneMachineTooMany => ["carrick-ladder only_so_many_machines_run_at_once" says "a machine too many"];
+    /// Every host runs three tests with a machine at once, and nobody has measured that but on a Mac.
+    ThreeMachinesAnywhere => ["carrick-ladder only_a_mac_runs_several_machines" says "how many run at once on linux"];
     /// The runner lets two builds run beside each other. The second waits for the first one's folder, inside its own limit.
     BuildsMeet => ["carrick-ladder builds_never_meet" says "two builds at once"];
     /// The builds start after all others. They go one at a time, so in the end everybody waits for the last ones.

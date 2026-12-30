@@ -7,9 +7,9 @@ use carrick_ladder::lanes::{LANES, Lane, misplaced};
 use carrick_ladder::named;
 use carrick_ladder::part::Part;
 use carrick_ladder::plant::{
-    How, Ran, Report, Schedule, Slow, TestBinary, Told, Took, WAITS, build_jobs, by_first_test,
-    check, check_scheduled, errors_of, forgotten, left_to_nobody, list_tests, listed,
-    parse_artifacts, parse_package_ids, parse_test_list, parts_missing, run_built, share,
+    How, Machines, Ran, Report, Schedule, Slow, TestBinary, Told, Took, WAITS, build_jobs,
+    by_first_test, check, check_scheduled, errors_of, forgotten, left_to_nobody, list_tests,
+    listed, parse_artifacts, parse_package_ids, parse_test_list, parts_missing, run_built, share,
     slow_no_more, symbol_links_vm, test_uses_vm, uses_vm, watch,
 };
 use carrick_ladder::programs::TargetArch;
@@ -26,7 +26,7 @@ use std::{
     slice,
     sync::{
         Arc, Condvar, Mutex,
-        atomic::{AtomicUsize, Ordering::SeqCst},
+        atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
         mpsc::channel,
     },
     thread,
@@ -180,13 +180,20 @@ struct Meeting {
 }
 impl Meeting {
     fn two(&self) {
+        self.all(2)
+    }
+    /// Returns once so many have come.
+    fn all(&self, many: usize) {
         let mut came = self.came.lock().expect("nobody panics here");
         *came += 1;
         self.news.notify_all();
-        let waits = |came: &mut usize| *came < 2;
+        let waits = |came: &mut usize| *came < many;
         let (came, _) = (self.news.wait_timeout_while(came, LONG, waits)).expect("as above");
         let came = *came;
-        assert!(came >= 2, "the runner doesn't run two of them side by side");
+        assert!(
+            came >= many,
+            "the runner doesn't run {many} of them side by side"
+        );
     }
 }
 fn run_with(limit: Duration) -> impl Fn(&str, Option<&str>) -> Ran {
@@ -454,6 +461,7 @@ fn a_mistake_for_githubs_machines_is_left_out_elsewhere() {
         let schedule = Schedule {
             cpu: "x86_64",
             workers: 1,
+            machines: Machines::ONE,
             on_github,
             is_vm: &|_| false,
         };
@@ -887,6 +895,7 @@ fn a_build_with_a_machine_is_refused() {
     let schedule = Schedule {
         cpu: "x86_64",
         workers: 3,
+        machines: Machines::ONE,
         on_github: false,
         is_vm: &|test| test != "p builds",
     };
@@ -897,6 +906,67 @@ fn a_build_with_a_machine_is_refused() {
     assert_eq!(report.phases.vm_serial_runs, 1, "it runs alone");
     assert_eq!(report.phases.vm_waits_runs, 2);
     assert_eq!(report.hardly_waited, [], "it doesn't have to wait");
+}
+/// Three tests with a machine meet if three may run at once, and there are never more. A build that has a machine comes between them in
+/// the list. It has nobody beside it, so it waits until all three are done. If there were room for one more, it would start beside the first,
+/// which stays until the other two have come.
+#[test]
+fn only_so_many_machines_run_at_once() {
+    const fn named(test: &'static str) -> Witness {
+        Witness {
+            test,
+            says: SAYS,
+            only_on: None,
+        }
+    }
+    let all = [
+        planted("v::A", &[const { named("p a") }]),
+        building(1, planted("b::Starts", &[const { named("p builds") }])),
+        planted("v::B", &[const { named("p b") }]),
+        planted("v::C", &[const { named("p c") }]),
+    ];
+    let (healthy, with_mistakes) = (Meeting::default(), Meeting::default());
+    let (now, most) = (AtomicUsize::new(0), AtomicUsize::new(0));
+    let done = AtomicUsize::new(0);
+    // Noted, and not a panic: the first one would wait a minute for the others then.
+    let has_company = AtomicBool::new(false);
+    let run = |test: &str, plant: Option<&str>| {
+        if test == "p builds" {
+            // The healthy ones come first. Then the same again, with the mistakes.
+            let before = if plant.is_some() { 6 } else { 3 };
+            if done.load(SeqCst) != before {
+                has_company.store(true, SeqCst)
+            }
+        } else {
+            most.fetch_max(now.fetch_add(1, SeqCst) + 1, SeqCst);
+            plant.map_or(&healthy, |_| &with_mistakes).all(3);
+            now.fetch_sub(1, SeqCst);
+            done.fetch_add(1, SeqCst);
+        }
+        Ran {
+            how: plant.map_or(How::Passed, |_| How::Failed),
+            said: plant.map_or("", |_| SAYS).to_owned(),
+            took: Duration::from_millis(5),
+        }
+    };
+    let schedule = Schedule {
+        cpu: "x86_64",
+        workers: 8,
+        machines: Machines(3),
+        on_github: false,
+        is_vm: &|_| true,
+    };
+    let report = check_scheduled(&all, &schedule, &run);
+    assert_eq!(report.noticed.len(), all.len());
+    assert_eq!(report.phases.vm_serial_runs, 4);
+    assert!(!has_company.load(SeqCst), "a machine too many");
+    assert_eq!(most.load(SeqCst), 3, "how many machines ran at once");
+}
+#[test]
+fn only_a_mac_runs_several_machines() {
+    for (os, at_once) in [("macos", Machines(3)), ("linux", Machines::ONE)] {
+        assert_eq!(Machines::on(os), at_once, "how many run at once on {os}");
+    }
 }
 /// Cargo lets one of them at a time into a folder, and the others would wait for that inside their own limit. Here the first stays until
 /// another run has begun, so two of them would meet if the runner let them.
@@ -943,6 +1013,7 @@ fn builds_never_meet() {
     let schedule = Schedule {
         cpu: "x86_64",
         workers: 3,
+        machines: Machines::ONE,
         on_github: false,
         is_vm: &|test| test.starts_with("p waits_"),
     };
@@ -984,6 +1055,7 @@ fn whoever_needs_no_core_runs_beside_a_big_build() {
     let schedule = Schedule {
         cpu: "x86_64",
         workers: 4,
+        machines: Machines::ONE,
         on_github: false,
         is_vm: &|test| test == "p waits",
     };
@@ -1369,6 +1441,7 @@ fn run_built_reports_every_failure_mode() {
         let schedule = Schedule {
             cpu: "x86_64",
             workers: 4,
+            machines: Machines::ONE,
             on_github: false,
             is_vm: &|_| machine,
         };
@@ -1439,6 +1512,7 @@ fn run_built_reports_every_test_that_is_broken_anyway() {
             let schedule = Schedule {
                 cpu: "x86_64",
                 workers: 4,
+                machines: Machines::ONE,
                 on_github: false,
                 is_vm: &|_| machine,
             };
@@ -1630,6 +1704,7 @@ fn a_waiter_without_a_machine_is_reported() {
     let schedule = Schedule {
         cpu: "x86_64",
         workers: 2,
+        machines: Machines::ONE,
         on_github: false,
         is_vm: &|_| false,
     };
@@ -1699,6 +1774,7 @@ fn a_program_that_cant_be_started_ends_the_runner() {
             let schedule = Schedule {
                 cpu: "x86_64",
                 workers: 1,
+                machines: Machines::ONE,
                 on_github: false,
                 is_vm: &|_| machine,
             };
@@ -2037,6 +2113,7 @@ fn check_scheduled_runs_non_vm_in_parallel_vm_serially_and_waits_within_budget()
         &Schedule {
             cpu: "x86_64",
             workers: 3, // wait core budget = 2
+            machines: Machines::ONE,
             on_github: false,
             is_vm: &|test| !test.starts_with("p non_vm_"),
         },
@@ -2093,6 +2170,7 @@ fn a_test_that_is_too_slow_in_company_is_reported() {
     let schedule = Schedule {
         cpu: "x86_64",
         workers: 2,
+        machines: Machines::ONE,
         on_github: false,
         is_vm: &|_| true,
     };
@@ -2137,6 +2215,7 @@ fn a_test_that_is_broken_anyway_ends_the_run() {
     let schedule = Schedule {
         cpu: "x86_64",
         workers: 1,
+        machines: Machines::ONE,
         on_github: false,
         is_vm: &|test| test.starts_with("p vm_"),
     };
@@ -2180,6 +2259,7 @@ fn a_test_runs_healthy_in_each_company() {
     let schedule = Schedule {
         cpu: "x86_64",
         workers: 8,
+        machines: Machines::ONE,
         on_github: false,
         is_vm: &|_| true,
     };
@@ -2216,6 +2296,7 @@ fn a_mistake_in_the_wrong_lane_is_named() {
     let schedule = Schedule {
         cpu: "x86_64",
         workers: 2,
+        machines: Machines::ONE,
         on_github: false,
         is_vm: &|_| true,
     };
@@ -2258,6 +2339,7 @@ fn a_mistake_waits_if_one_of_its_tests_does() {
     let schedule = Schedule {
         cpu: "x86_64",
         workers: 2,
+        machines: Machines::ONE,
         on_github: false,
         is_vm: &|_| true,
     };

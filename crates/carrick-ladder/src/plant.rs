@@ -710,11 +710,33 @@ impl fmt::Display for Report {
     }
 }
 
-/// How [`check_scheduled`] partitions runs across non-VM parallel workers, the serial VM lane,
-/// and the concurrent batches of known waiting VM mistakes.
+/// How many tests with a machine run at once, each in a process of its own. Those that only wait have `workers` instead.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Machines(pub usize);
+impl Machines {
+    pub const ONE: Machines = Machines(1);
+    /// Three on a Mac, where each process may have a machine. On an M4 with 10 cores, a whole run's phases took 1,335, 1,218 and 1,217 s
+    /// with three, and 2,044 s with one. The mistakes in tests with a machine took 357 s of that instead of 731 s. Only one mistake was ever
+    /// missed, once, and its test has no machine.
+    ///
+    /// One anywhere else, because nobody has measured KVM.
+    ///
+    /// Nothing here looks at how many cores or how much memory the Mac has. Some of these machines have 1 GiB, and some have 8 CPUs, so a
+    /// Mac with fewer cores or little memory needs a measurement of its own.
+    pub fn on(os: &str) -> Machines {
+        if os == "macos" || wrong!(ThreeMachinesAnywhere) {
+            Machines(3)
+        } else {
+            Machines::ONE
+        }
+    }
+}
+
+/// How [`check_scheduled`] shares the host between the tests without a machine, those with one, and those that only wait or build.
 pub struct Schedule<'a> {
     pub cpu: &'a str,
     pub workers: usize,
+    pub machines: Machines,
     /// Whether this is a machine of GitHub's: `directly::is_possible`.
     pub on_github: bool,
     pub is_vm: &'a (dyn Fn(&'static str) -> bool + Sync),
@@ -852,6 +874,7 @@ pub fn check(
         &Schedule {
             cpu,
             workers: 1,
+            machines: Machines::ONE,
             on_github: crate::directly::is_possible(),
             is_vm: &|_| true,
         },
@@ -1049,10 +1072,10 @@ fn side_by_side<J: Send, R: Send>(
 /// that is the end: whatever is wrong with it would be wrong with its mistakes too, and somebody waits for this answer. Then the
 /// mistakes are planted, each in the company in which its test has passed:
 /// 1. Tests without a machine run side by side, on `schedule.workers` cores.
-/// 2. Tests with a machine run strictly one at a time.
+/// 2. Tests with a machine run `schedule.machines` at a time.
 /// 3. Mistakes with [`Beside::Waits`] only wait for a limit. They do so beside each other, on all cores
 ///    but one. Those with [`Beside::Builds`] only build, and do it there too, one at a time. If the program of such a
-///    test could start a machine, that is an error.
+///    test could start a machine, that is an error, and it runs with nobody beside it.
 ///
 /// # Panics
 /// If `run` does.
@@ -1097,7 +1120,8 @@ pub fn check_scheduled(
                 continue;
             }
             ran_any = true;
-            let (lane, cores) = match ((schedule.is_vm)(test), mistake.beside) {
+            let has_machine = (schedule.is_vm)(test);
+            let (lane, cores) = match (has_machine, mistake.beside) {
                 (false, None) => (&mut without, 1),
                 (true, None) => (&mut alone, 1),
                 (true, Some(Beside::Waits { cores })) => (&mut waiting, cores),
@@ -1111,7 +1135,7 @@ pub fn check_scheduled(
                 (true, Some(Beside::Builds { .. })) => {
                     let what = "should only build, and its program can start a machine";
                     report.errors.push(format!("{name}: `{test}` {what}"));
-                    (&mut alone, 1)
+                    (&mut alone, schedule.machines.0)
                 }
                 (false, Some(Beside::Waits { .. })) => {
                     let what = "should wait beside other machines, and has none";
@@ -1119,7 +1143,8 @@ pub fn check_scheduled(
                     (&mut without, 1)
                 }
             };
-            let builds = matches!(mistake.beside, Some(Beside::Builds { .. }));
+            // One with a machine is an error, and has nobody beside it anyway.
+            let builds = !has_machine && matches!(mistake.beside, Some(Beside::Builds { .. }));
             let mistake = states.len();
             let one = Try {
                 mistake,
@@ -1155,11 +1180,16 @@ pub fn check_scheduled(
     };
     // One core stays free for whoever has to look at a clock.
     let waiters = schedule.workers.saturating_sub(1).max(1);
+    let machines = if wrong!(OneMachineTooMany) {
+        schedule.machines.0 + 1
+    } else {
+        schedule.machines.0
+    };
     let phases = &mut report.phases;
 
     let started = Instant::now();
     let (without, first) = board.all_healthy(without, schedule.workers.max(1));
-    let (alone, second) = board.all_healthy(alone, 1);
+    let (alone, second) = board.all_healthy(alone, machines);
     let (waiting, third) = board.all_healthy(waiting, waiters);
     phases.healthy = started.elapsed();
     phases.healthy_runs = first + second + third;
@@ -1177,7 +1207,7 @@ pub fn check_scheduled(
     phases.non_vm_parallel = started.elapsed();
 
     let started = Instant::now();
-    let took = board.all_planted(alone, 1);
+    let took = board.all_planted(alone, machines);
     phases.vm_serial = started.elapsed();
     phases.vm_serial_runs = took.len();
     let slow = took.into_iter().filter(|(_, took)| *took > WAITS);
