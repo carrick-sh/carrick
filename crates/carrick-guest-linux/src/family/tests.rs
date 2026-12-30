@@ -4578,8 +4578,9 @@ fn many_sleepers_hear_of_orphans_in_a_short_hold() {
             // "clone" children, and half of all only their thread's own.
             let each = [(ORPHANS + 1, 0), (0, MANY / 3), (0, MANY / 3)][what];
             assert_eq!((gets, look), each, "who gets one, and who looks");
-            // Whoever only looks later looks at nothing in this hold, however many they are. Those that get one find it, and it goes.
-            let most = 120 * (gets + 1);
+            // Whoever only looks later looks at nothing in this hold, however many they are. Those that get one find it once,
+            // and it goes: about 80 steps for each, and 104 if somebody looks twice.
+            let most = 92 * gets.max(1);
             assert!(
                 steps <= most as u64,
                 "steps in one hold: {steps}, with {MANY} sleepers and {ORPHANS} orphans of sort {what}"
