@@ -2,7 +2,8 @@
 //! is due, and no test waits for a time.
 use super::*;
 use carrick_ladder::toy::{
-    CLOCK, COUNT, EXEC, IS_OVER, LET_ME_WRITE, NOW, SINCE, SLEEP, TOY_WITH_A_CLOCK, WALL_IS_THERE,
+    CLOCK, COUNT, EXEC, IS_OVER, LET_ME_WRITE, NOW, SINCE, SLEEP, TOY_WITH_A_CLOCK, ToyWithAClock,
+    WALL_IS_THERE,
 };
 use carrick_wire::{Cursor, Setting, WallTime};
 
@@ -20,7 +21,7 @@ const BEHIND: Ticks = Ticks(900);
 fn boot_with_a_clock(cpus: u32) -> Host {
     let mut host = boot_with(cpus, 64 << 20, |record, cpu| {
         run::<FakeCpu>(record, cpu, |kinds, at| {
-            let with_a_clock = Toy::with_a_clock(kinds);
+            let with_a_clock = ToyWithAClock::new(kinds);
             kinds.add(at, with_a_clock)?;
             kinds.add(at, Toy::new(|| ()))
         })

@@ -11,7 +11,7 @@ use carrick::{Inside, Machine, NotAsked, Running, System};
 use carrick_bare::{HangLimit, alone, build_kernel};
 use carrick_ladder::{
     native::RecordStatus,
-    run::{launch_timed, status},
+    run::{ANSWERS, launch_timed, status},
     soft_arm64::cpus_say_where_they_are,
     times::timed,
 };
@@ -97,7 +97,7 @@ fn each_question_ends_once() {
             program.join().expect("the program ends well");
         });
         inside.ask_no_more();
-        let halted = machine.shutdown_counted(Duration::ZERO);
+        let halted = machine.shutdown_counted(Duration::ZERO, ANSWERS.time());
         halted.expect("every CPU halts, and the kernel has nothing left");
         let more = answers.try_recv();
         assert!(more.is_err(), "an answer that nobody asked for: {more:?}");
@@ -128,7 +128,7 @@ fn a_machine_answers_while_it_sleeps_and_while_it_works() {
             }
         });
         inside.ask_no_more();
-        let halted = machine.shutdown_counted(Duration::ZERO);
+        let halted = machine.shutdown_counted(Duration::ZERO, ANSWERS.time());
         halted.expect("every CPU halts, and the kernel has nothing left");
         assert!(
             answers.try_recv().is_err(),

@@ -82,9 +82,11 @@ dependencies = [
  "carrick-hvf",
  "carrick-kvm",
  "carrick-machine",
+ "carrick-model",
  "carrick-soft-arm64",
  "carrick-wire",
  "libc",
+ "loom",
 ]
 
 [[package]]
@@ -131,6 +133,17 @@ version = "0.0.0"
 dependencies = [
  "carrick-arch",
  "carrick-wire",
+]
+
+[[package]]
+name = "carrick-d"
+version = "0.0.0"
+dependencies = [
+ "carrick-inspect",
+ "carrick-look",
+ "carrick-machine",
+ "carrick-wire",
+ "serde_json",
 ]
 
 [[package]]
@@ -225,8 +238,6 @@ dependencies = [
  "carrick-cpu-x86",
  "carrick-guest-linux",
  "carrick-kernel",
- "carrick-linux-abi",
- "carrick-wire",
 ]
 
 [[package]]
@@ -251,6 +262,7 @@ dependencies = [
  "carrick-cpu-arm64",
  "carrick-cpu-model",
  "carrick-cpu-x86",
+ "carrick-d",
  "carrick-elf",
  "carrick-files",
  "carrick-frames",
@@ -269,6 +281,7 @@ dependencies = [
  "carrick-soft-arm64",
  "carrick-soft-x86",
  "carrick-sync",
+ "carrick-toy",
  "carrick-wire",
  "libc",
  "loom",
@@ -392,6 +405,20 @@ dependencies = [
  "carrick-model",
  "carrick-wire",
  "loom",
+]
+
+[[package]]
+name = "carrick-toy"
+version = "0.0.0"
+dependencies = [
+ "carrick-arch",
+ "carrick-cpu-arm64",
+ "carrick-cpu-x86",
+ "carrick-files",
+ "carrick-kernel",
+ "carrick-mem",
+ "carrick-sync",
+ "carrick-wire",
 ]
 
 [[package]]

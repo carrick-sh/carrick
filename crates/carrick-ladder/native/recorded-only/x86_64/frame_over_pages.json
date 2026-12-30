@@ -1,0 +1,32 @@
+{
+  "program": "frame_over_pages",
+  "arch": "x86_64",
+  "program_sha256": "35bdfdd26357af5112192eaf31da36f4f2c821a665035cf040dd16b0253700df",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 240,
+  "stdout_sha256": "a3b647cd50e0660fb95cf16662072eb93a5d88c89dd27b6629f1e790a7fd186c",
+  "stdout": "before\n    the page below the edge 0\n    the page above it 0\nit writes where it may not\n  the handler of signal 11\n    its frame begins below the edge 1\n    the page below the edge 1\n    the page above it 1\n  it goes on, and the page has 7\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "bf8f37cfb9d8cdee3926c739737bb8d5f25965b01a21902bf0f34ebdb11771b6",
+    "noticed": [
+      1,
+      9,
+      10,
+      13,
+      27,
+      131
+    ],
+    "unnoticed": []
+  }
+}

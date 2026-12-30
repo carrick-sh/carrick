@@ -45,6 +45,7 @@ std::thread_local! {
     /// How often a sleeping lock tries before it queues.
     static TRIES: Cell<u32> = const { Cell::new(0) };
     /// How many times `Platform::fast_path_check` has been called in this run.
+    static PAUSES: Cell<u32> = const { Cell::new(0) };
     static FAST_CHECKS: Cell<u32> = const { Cell::new(0) };
     /// Whether the next `Stumble::WaitOnce` check says yes (cleared after firing once).
     static WAIT_ONCE: Cell<bool> = const { Cell::new(false) };
@@ -256,6 +257,9 @@ unsafe impl<const SHIPS: bool> Platform for Loom<SHIPS> {
     fn fast_path_check() {
         FAST_CHECKS.set(FAST_CHECKS.get().wrapping_add(1));
     }
+    fn fence(o: Ordering) {
+        loom::sync::atomic::fence(o)
+    }
     unsafe fn switch_away<H: MaySleep>(
         seat: &Seat,
         at: &mut At<'_, H>,
@@ -326,6 +330,10 @@ unsafe impl<const SHIPS: bool> Platform for Loom<SHIPS> {
     fn stumbles(what: Stumble) -> bool {
         matches!(what, Stumble::WaitOnce) && WAIT_ONCE.replace(false)
     }
+    fn pauses_in_a_wait(_: &mut At<'_, Top>) {
+        PAUSES.set(PAUSES.get().wrapping_add(1));
+        yield_now()
+    }
     #[cfg(carrick_planted)]
     fn others_run<H: MaySleep>(_: &mut At<'_, H>) {
         note!("late");
@@ -378,6 +386,10 @@ pub fn set_tries(n: u32) {
 pub fn fast_checks() -> u32 {
     FAST_CHECKS.get()
 }
+/// So often a thread of this CPU let others go on in the middle of its waits.
+pub fn pauses() -> u32 {
+    PAUSES.get()
+}
 /// From now on, in this order.
 pub fn set_desk(desk: Option<Desk>) {
     DESK.set(desk)
@@ -411,6 +423,7 @@ fn begin() {
     ENROLLED.set(0);
     TRIES.set(0);
     FAST_CHECKS.set(0);
+    PAUSES.set(0);
     WAIT_ONCE.set(false);
     set_desk(None);
     #[cfg(carrick_planted)]

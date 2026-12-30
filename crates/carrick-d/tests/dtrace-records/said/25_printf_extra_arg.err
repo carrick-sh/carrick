@@ -1,0 +1,3 @@
+dtrace: system integrity protection is on, some features will not be available
+dtrace: failed to compile script 25_printf_extra_arg.d: line 1: printf( ) prototype mismatch: only 1 arguments required by this format string
+exit 1

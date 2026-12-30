@@ -688,3 +688,59 @@ fn a_signal_by_hand_tells_of_no_child() {
         stop(one.host)
     })
 }
+
+#[test]
+fn a_woken_thread_says_running_in_proc_syscall() {
+    const FILE: u32 = 7;
+    let run = |one: &mut OneByOne, name: &[u8], wakes: bool, len: usize| {
+        let mut all = Family::new();
+        let child = all.here();
+        all.moves(WRITE, [6, 1], FAR + 0x800, bytes(1));
+        all.moves(READ, [3, 1], FAR + 0x800, bytes(1));
+        all.ends();
+        let begins = all.here();
+        all.pipes(OWN, 0, [3, 4]);
+        all.pipes(OWN, 0, [5, 6]);
+        alone_with_its_cpu(&mut all);
+        all.forks(child, 2);
+        all.moves(READ, [5, 1], FAR + 0x800, bytes(1));
+        all.asks(
+            [257, with_a_third(-100_i32 as u32, 0), FAR],
+            Fd::new(FILE.into()).expect("small").into(),
+        );
+        if wakes {
+            all.moves(WRITE, [4, 1], FAR + 0x800, bytes(1));
+        }
+        all.moves(READ, [FILE, 512], FAR + 0x900, bytes(len));
+        all.ends();
+        one.ran += 1;
+        let ran = one.ran;
+        one.host.hold(FIRST);
+        launch_linux(
+            &mut one.host,
+            ran,
+            [0; 3],
+            &program_with(name, &all.0, begins.0),
+        );
+        one.slow.serve(&mut one.host, |_, _| ());
+        one.host.let_go(FIRST);
+        one.slow.serve(&mut one.host, |_, _| ());
+        one.slow.news.last() == Some(&(ran, EXITED))
+    };
+    alone("cuts::a_woken_thread_says_running_in_proc_syscall", || {
+        let mut one = OneByOne::on(linux_then(1));
+        // Sleeping child is in `READ` (0) with a0=0x100000003, a1=0x80000800, a2..a5=0x0,
+        // 12-hex-digit user sp (0x7fffffffff..), and 6-hex-digit pc (AT + step*Step::LEN): 65 bytes.
+        const SLEEP_LINE: usize =
+            "0 0x100000003 0x80000800 0x0 0x0 0x0 0x0 0x7fffffffff00 0x100000\n".len();
+        assert!(
+            run(&mut one, b"/proc/2/syscall\0", false, SLEEP_LINE),
+            "sleeping child must report its exact {SLEEP_LINE}-byte syscall line"
+        );
+        assert!(
+            run(&mut one, b"/proc/2/syscall\0", true, 8),
+            "woken thread must say running before it gets a CPU"
+        );
+        stop(one.host)
+    })
+}

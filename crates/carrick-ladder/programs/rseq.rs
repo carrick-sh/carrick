@@ -747,13 +747,16 @@ fn sequences() {
     }
 }
 
-/// What a child leaves behind, however it ends.
+/// What a child leaves behind, however it ends. It may end between any two steps of a handler, so each child begins with an
+/// [empty one](Left::forgets).
 #[repr(C)]
 struct Left {
     /// How often it has added one.
     rounds: AtomicU64,
     /// How often it had been off its CPU before it began, and as its first handler began.
     switches: [AtomicU64; 2],
+    /// The first signal that a handler has heard. It is there before `count` says that there was one.
+    first: AtomicI64,
     count: AtomicU64,
     /// 1 once a handler has come back, and 2 once the sequence has been left.
     far: AtomicU64,
@@ -761,6 +764,24 @@ struct Left {
     /// whether that one would have a handler.
     heard: [[AtomicI64; 5]; 8],
 }
+impl Left {
+    /// No child has left anything yet, or the next one's silence would look like what the last one has said.
+    fn forgets(&self) {
+        // Each has all of `MOST` for itself. Together they could reach it on a fast CPU, and the last one would end before the kernel looks.
+        self.rounds.store(0, Ordering::SeqCst);
+        for switches in &self.switches {
+            switches.store(NOBODY_KNOWS, Ordering::SeqCst)
+        }
+        self.first.store(0, Ordering::SeqCst);
+        self.count.store(0, Ordering::SeqCst);
+        self.far.store(0, Ordering::SeqCst);
+        for place in self.heard.as_flattened() {
+            place.store(0, Ordering::SeqCst)
+        }
+    }
+}
+/// No process is off its CPU so often.
+const NOBODY_KNOWS: u64 = u64::MAX;
 const READ_WRITE: u64 = 3;
 const GETRUSAGE: u64 = number(98, 165);
 /// Memory that a child has together with its parent.
@@ -827,6 +848,9 @@ extern "C" fn keeps(signal: i32, info: *const Info, _: u64) {
     let left = unsafe { &*(LEFT.load(Ordering::SeqCst) as *const Left) };
     // SAFETY: the same.
     let sequence = unsafe { &*(SEEN_AT.load(Ordering::SeqCst) as *const AtomicU64) };
+    // If the sequence can't be read, the kernel ends this child once it loses its CPU, and that may be behind any line here. So which signal
+    // it was comes before the count. Whoever finds a count then knows the first signal too.
+    let _ = (left.first).compare_exchange(0, signal.into(), Ordering::SeqCst, Ordering::SeqCst);
     let which = left.count.fetch_add(1, Ordering::SeqCst) as usize;
     if which == 0 {
         left.switches[1].store(switches(), Ordering::SeqCst)
@@ -969,10 +993,7 @@ fn a_victim(cpus: [u32; 2], wrong: Wrong, segv: Segv, by: By, left: &Left) -> u3
     let end = time_by(MONOTONIC) + 60_000_000_000;
     loop {
         goes_to(0, cpus[0]);
-        left.count.store(0, Ordering::SeqCst);
-        left.far.store(0, Ordering::SeqCst);
-        // Each has all of `MOST` for itself. Together they could reach it on a fast CPU, and the last one would end before the kernel looks.
-        left.rounds.store(0, Ordering::SeqCst);
+        left.forgets();
         let child = fork();
         if child == 0 {
             is_a_victim(wrong, segv, by, left)
@@ -985,7 +1006,8 @@ fn a_victim(cpus: [u32; 2], wrong: Wrong, segv: Segv, by: By, left: &Left) -> u3
             .switches
             .each_ref()
             .map(|one| one.load(Ordering::SeqCst));
-        let is_sure = left.count.load(Ordering::SeqCst) != 0 && before == then;
+        let is_known = before != NOBODY_KNOWS && then != NOBODY_KNOWS;
+        let is_sure = left.count.load(Ordering::SeqCst) != 0 && is_known && before == then;
         if by != By::ASignal || wrong.is_unheard(by) || is_sure {
             break status;
         }
@@ -1060,8 +1082,10 @@ fn last_words(cpus: [u32; 2], by: By) {
         }
         if is_unreadable {
             say(b"    so many handlers have run ", count as i64);
-            let first = left.heard[0][0].load(Ordering::SeqCst);
-            say(b"      the first one for signal ", first);
+            say(
+                b"      the first one for signal ",
+                left.first.load(Ordering::SeqCst),
+            );
             continue;
         }
         for [signal, code, _, waits, is_kept] in &left.heard[..count.min(8)] {

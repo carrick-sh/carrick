@@ -18,6 +18,8 @@ use carrick_sync::{
     MaySleep, MembersL, OnCpu, Owed, Platform, RawLock, Spin, SpinLock, Timers, Top, Words,
     is_apart,
 };
+#[cfg(carrick_planted)]
+use carrick_wire::ForAPage;
 use carrick_wire::{
     Count, CrashRecord, Doing, EndOfSleep, Errand, Event, Noted, Out, Stumble, ThreadMap, WakeKind,
     check, must, stop, stumbling, wrong,
@@ -433,6 +435,7 @@ impl<A: Arch> Sys for Real<A> {
     fn pocket_size() -> PocketSize {
         ThisCpu::<Self>::mine().ground.pocket
     }
+    /// With the bell: an errand may have started something at the host, and this CPU may sleep right after its answer.
     fn drains(at: &mut At<'_, Drain>) {
         drain_here::<Self>(at)
     }
@@ -489,6 +492,12 @@ impl<A: Arch> Sys for Real<A> {
             && let Some(errand) = errand::<A>()
         {
             errand.note(what)
+        }
+    }
+    #[cfg(carrick_planted)]
+    fn for_a_page(what: ForAPage) {
+        if let Some(errand) = errand::<A>() {
+            errand.for_a_page(what)
         }
     }
     fn stays_for_a_kill() -> bool {
@@ -605,6 +614,13 @@ unsafe impl<A: Arch> Platform for Real<A> {
         _: &mut At<'_, H>,
         park: impl FnOnce() -> bool,
     ) {
+        let thread = seat.thread.get().cast::<Thread<Real<A>>>();
+        let wait_turn = if thread.is_null() {
+            None
+        } else {
+            // SAFETY: `seat` is the running thread's own seat; `seat.thread` points to its `Thread`.
+            unsafe { (*thread).enter_wait() }
+        };
         // Another CPU may run the thread as soon as that has said that it sleeps.
         let park = || {
             let here = Desk::<A>::here().seat.get();
@@ -621,6 +637,10 @@ unsafe impl<A: Arch> Platform for Real<A> {
         } else {
             // SAFETY: the running thread's own seat. `park` stays on this stack until it has been called.
             unsafe { step_aside::<A>(seat, Left::sleeps(&mut ManuallyDrop::new(park))) }
+        }
+        if !thread.is_null() {
+            // SAFETY: `seat` is still this running thread's own seat.
+            unsafe { (*thread).leave_wait(wait_turn) }
         }
     }
     unsafe fn queue(seat: *const Seat, at: &mut At<'_, Drain>) {
@@ -649,6 +669,10 @@ unsafe impl<A: Arch> Platform for Real<A> {
         if alarm == AlarmIs::TooLate && !wrong!(EarlierTimeForgotten) {
             A::cpu().pending.fetch_or(CpuHead::EARLIER, SeqCst);
         }
+    }
+    /// No slice ends before others want the CPU, so this is mostly a look at one number.
+    fn pauses_in_a_wait(at: &mut At<'_, Top>) {
+        <Self as Sys>::pauses(&mut at.lend())
     }
     fn try_again(tries: u32) -> bool {
         spin_loop();

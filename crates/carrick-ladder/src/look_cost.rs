@@ -1,6 +1,9 @@
 //! What `look-cost` makes of its times: how much more a program takes while somebody asks its machine's CPUs where they are.
+use carrick_wire::wrong;
 use std::{
+    collections::VecDeque,
     fmt,
+    io::{self, ErrorKind, Read},
     time::{Duration, Instant},
 };
 
@@ -68,6 +71,94 @@ impl Beat {
         self.next += self.every;
         (wait, missed)
     }
+}
+
+/// What whoever asks hears while a program runs. Each may come at any time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Heard {
+    /// The program has been loaded, and runs from now on.
+    ItBegins,
+    /// The next round is due.
+    TimeIsUp,
+    /// The program is over. Or it never began, and never will.
+    ItIsOver,
+}
+/// And what it does then.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Next {
+    Waits,
+    AsksOnce,
+    /// Nobody has asked while the program ran. So there is this one round, and it says nothing about the program.
+    AsksAfterItsEnd,
+    Stops,
+}
+/// When all CPUs are asked in one run of a program: from its beginning on, whenever [`Beat`] says so, until its end.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Turns {
+    #[default]
+    NotBegun,
+    /// It runs, and nobody has asked yet.
+    Runs,
+    HasAsked,
+    Over,
+}
+impl Turns {
+    pub fn hears(&mut self, what: Heard) -> Next {
+        let (then, next) = match (*self, what) {
+            (Turns::Over, _) | (Turns::NotBegun | Turns::HasAsked, Heard::ItIsOver) => {
+                (Turns::Over, Next::Stops)
+            }
+            (Turns::NotBegun, Heard::ItBegins) => (Turns::Runs, Next::Waits),
+            // What a CPU does while the program is still being loaded isn't the program's.
+            (Turns::NotBegun, Heard::TimeIsUp) => (Turns::NotBegun, Next::Waits),
+            (Turns::Runs | Turns::HasAsked, Heard::ItBegins) => (*self, Next::Waits),
+            (Turns::Runs | Turns::HasAsked, Heard::TimeIsUp) => (Turns::HasAsked, Next::AsksOnce),
+            (Turns::Runs, Heard::ItIsOver) if wrong!(ARoundAfterItsEndIsLikeAnyOther) => {
+                (Turns::Over, Next::AsksOnce)
+            }
+            (Turns::Runs, Heard::ItIsOver) => (Turns::Over, Next::AsksAfterItsEnd),
+        };
+        *self = then;
+        next
+    }
+}
+/// What somebody wrote, but only the end of it was kept.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Wrote {
+    /// Bare: a count of bytes, of all that came.
+    pub bytes: u64,
+    /// Bare: nobody has looked whether it is text.
+    pub last: Vec<u8>,
+}
+impl Wrote {
+    /// Bare: a count of bytes.
+    pub fn left_out(&self) -> u64 {
+        self.bytes.saturating_sub(self.last.len() as u64)
+    }
+}
+/// Reads all of it until its end, however much that is, so whoever writes never finds the pipe closed. Only the last bytes are kept.
+///
+/// Bare: `most` is a count of bytes.
+pub fn reads_all(mut from: impl Read, most: usize) -> io::Result<Wrote> {
+    let mut last = VecDeque::new();
+    let mut bytes = 0u64;
+    let mut some = [0; 1 << 14];
+    loop {
+        let came = match from.read(&mut some) {
+            Ok(0) => break,
+            Ok(len) => some.get(..len).unwrap_or(&some),
+            Err(why) if why.kind() == ErrorKind::Interrupted => continue,
+            Err(why) => return Err(why),
+        };
+        bytes = bytes.saturating_add(came.len() as u64);
+        last.extend(came);
+        last.drain(..last.len().saturating_sub(most));
+        if wrong!(WhoeverReadsHasEnough) && last.len() == most {
+            break;
+        }
+    }
+    let last = last.into();
+    Ok(Wrote { bytes, last })
 }
 
 /// What became of the questions in one run.
@@ -311,6 +402,61 @@ mod tests {
         assert_eq!(turns("5"), Ok(5));
         for wrong in ["4", "1", "0", "", "-5"] {
             assert!(turns(wrong).is_err(), "{wrong:?} turns");
+        }
+    }
+    /// What whoever asks does for these, one after the other.
+    fn does(heard: &[Heard]) -> Vec<Next> {
+        let mut turns = Turns::default();
+        heard.iter().map(|what| turns.hears(*what)).collect()
+    }
+    /// The program ends before a round is due, just when it is, after it, and it never begins. No clock is in it.
+    #[test]
+    fn a_round_after_the_end_is_no_round_of_the_program() {
+        use {Heard::*, Next::*};
+        assert_eq!(does(&[ItBegins, ItIsOver]), [Waits, AsksAfterItsEnd]);
+        // Both at once: one of them is heard first.
+        assert_eq!(
+            does(&[ItBegins, ItIsOver, TimeIsUp]),
+            [Waits, AsksAfterItsEnd, Stops]
+        );
+        assert_eq!(
+            does(&[ItBegins, TimeIsUp, ItIsOver]),
+            [Waits, AsksOnce, Stops]
+        );
+        assert_eq!(
+            does(&[ItBegins, TimeIsUp, TimeIsUp, ItIsOver, TimeIsUp]),
+            [Waits, AsksOnce, AsksOnce, Stops, Stops]
+        );
+        // Nobody asks while it is being loaded, or if that fails.
+        assert_eq!(
+            does(&[TimeIsUp, ItBegins, ItIsOver]),
+            [Waits, Waits, AsksAfterItsEnd]
+        );
+        assert_eq!(does(&[ItIsOver, TimeIsUp]), [Stops, Stops]);
+        assert_eq!(does(&[TimeIsUp, ItIsOver]), [Waits, Stops]);
+    }
+    /// It writes far more than anybody keeps, in pieces of every size.
+    #[test]
+    fn all_is_read_and_the_end_is_kept() {
+        struct Pieces<'a>(&'a [u8], usize);
+        impl Read for Pieces<'_> {
+            fn read(&mut self, to: &mut [u8]) -> io::Result<usize> {
+                self.1 += 1;
+                if self.1.is_multiple_of(5) {
+                    return Err(ErrorKind::Interrupted.into());
+                }
+                let len = to.len().min(self.1);
+                self.0.read(&mut to[..len])
+            }
+        }
+        let all: Vec<u8> = (0..100_000u32).map(|n| (n % 251) as u8).collect();
+        for (len, most) in [(0, 10), (9, 10), (10, 10), (11, 10), (100_000, 4096)] {
+            let wrote = &all[..len];
+            let read = reads_all(Pieces(wrote, 0), most).expect("it can be read");
+            assert_eq!(read.bytes, len as u64, "all of it is read");
+            let kept = len.min(most);
+            assert_eq!(read.last, wrote[len - kept..], "its end is kept");
+            assert_eq!(read.left_out(), (len - kept) as u64);
         }
     }
     /// The asker is held up for ten periods. It leaves out ten rounds, and keeps its time.

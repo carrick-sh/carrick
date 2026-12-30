@@ -98,6 +98,8 @@ mod lends;
 mod linux_family;
 pub mod machine;
 #[cfg(test)]
+mod marked;
+#[cfg(test)]
 mod memory;
 #[cfg(test)]
 mod picks;
@@ -139,6 +141,8 @@ mod threads;
 mod turns;
 #[cfg(test)]
 mod visits;
+#[cfg(test)]
+mod waiting;
 #[cfg(test)]
 mod wall;
 #[cfg(test)]
