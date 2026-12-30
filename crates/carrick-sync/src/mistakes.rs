@@ -640,6 +640,12 @@ carrick_wire::mistakes! {
     /// A CPU gives its pocket back while its thread has something to finish. That counts as something on the CPU's way, though it's the thread's.
     ARestIsOnItsWay => ["carrick-kernel model::lookouts::many::a_pocket_goes_between_two_parts" says "PAGE: a CPU says that its pocket is empty, and something is on its list",
         "carrick-kernel model::lookouts::ships::a_pocket_goes_between_two_parts" says "PAGE: a CPU says that its pocket is empty, and something is on its list"];
+    /// A thread has got what it waits for, and finishes all that it has let go before it goes on.
+    AllPartsComeFirst => ["carrick-sync model::rest::many::a_grant_ends_the_finishing" says "it goes on with its call",
+        "carrick-sync model::rest::ships::a_grant_ends_the_finishing" says "it goes on with its call"];
+    /// A thread is killed after a part, and leaves the others for later.
+    AKilledOneStops => ["carrick-sync model::rest::many::a_kill_doesnt_end_the_finishing" says "a killed one does them all",
+        "carrick-sync model::rest::ships::a_kill_doesnt_end_the_finishing" says "a killed one does them all"];
     /// Nobody looks first whether there is anything to finish. So each sleep pays for a door that it doesn't need.
     EverySleepGoesThroughTheDoor => ["carrick-ladder a_reader_with_nothing_to_finish_looks_once" says "BeforeItLeft { looks: "];
     /// Whoever finishes what it has let go stops after one part.
@@ -659,6 +665,9 @@ carrick_wire::mistakes! {
     /// Something changes while another change is still on its way along the queue. Nobody goes back to those who have been looked at already.
     ANewChangeIsTheOldRound => ["carrick-sync model::rounds::many::a_newer_change_takes_over" says "I2: somebody waits for what is there",
         "carrick-sync model::rounds::ships::a_newer_change_takes_over" says "I2: somebody waits for what is there"];
+    /// One drain changes many gates, and each of them looks at a few there. Whoever hears of one may change the next, and nobody pauses.
+    EachChangeInADrainLooks => ["carrick-kernel model::shown::many::one_drain_looks_once" says "who has heard in one drain",
+        "carrick-kernel model::shown::ships::one_drain_looks_once" says "who has heard in one drain"];
     /// One hold looks at all who are old, however many they are.
     APortionIsAll => ["carrick-ladder a_byte_with_a_long_list_takes_short_holds" says "holds with 1000 lines",
         "carrick-ladder poll_lists::a_wake_looks_at_a_portion_of_a_long_list" says "looks in one hold"];

@@ -801,7 +801,7 @@ On Linux the child sends its SIGCHLD for a continue itself, once it runs, and a 
 
 **The waiting set is neutral, and the key belongs to the personality** (director, 2026-12-28). The plan and its reading are on #5400 (29 December), and what was decided there stands here.
 
-*Files:* `carrick-kernel/src/lookout.rs` with `model/lookout.rs` (new), `carrick-kernel/src/pipe.rs`, `carrick-guest-linux/src/epoll.rs` (new), `descriptors.rs`.
+*Files:* `carrick-kernel/src/lookout.rs` and `shown.rs`, with `model/lookouts.rs` and `model/shown.rs`, `carrick-kernel/src/pipe.rs`, `carrick-guest-linux/src/epoll.rs` (new), `descriptors.rs`.
 
 **In the core: a `Lookout`, a list of entries that somebody can take now, and each is taken by exactly one.** An entry comes there in one of two ways. It *watches* something: then it's an object that waits at that thing's gate (D4.4), never a thread, and puts itself in line. Or somebody *puts it there*, once, because something is done.
 
@@ -819,16 +819,14 @@ So the core has the entries, their line, what happens after a take, and a gate t
 
 ```rust
 // carrick-kernel/src/lookout.rs. `P` is what a personality brings: its key, its things, and which of their signs count.
-pub struct Lookout<P, S> { list: Locked<List<P, S>, WatchL, S>, shown: Gate<Shown, ObjectL, S>, by: Ref<Tally<S>> }
+pub struct Lookout<P, S> { list: Locked<List<P, S>, WatchL, S>, watching: Ref<Watching<There, S>>, by: Ref<Tally<S>> }
 struct List<P, S> {
     all: Map<P::Key, Ref<Entry<P, S>>, S>,
     line: Map<Ticket, InLine<P, S>, S>, next: Ticket,
-    /// Each change of the line has one. `news` grows only when an entry comes into the line.
-    version: Version, news: Times,
+    /// It's news only when an entry comes into the line.
+    shown: Shown<There>,
     held: Held<S>,
 }
-/// Whether something is in line. A version older than the one that is here changes nothing.
-struct Shown { there: There, version: Version, news: Times }
 /// At a thing's gate. The number of the first one is how much news there had been when somebody last heard of it.
 pub enum Awaits { SomethingNewerThan(Times), Something, NothingAnyMore }
 pub enum After { Stays, WaitsForNewer, WaitsToBeAsked, IsGone }
@@ -846,8 +844,8 @@ impl<P, S> Entry<P, S> {
 - **Out of the line, an entry waits at all its gates for something. In line, it waits at one, one that still says something, for "nothing any more".** Then it looks at the others, and goes on to the next that has something, or leaves the line. So a set is readable exactly as long as something in it is. A set in a set needs that *(record)*: read the inner one's data, and the outer one isn't ready any more. To wait at two would never end: a stream's end with bytes to read and no room says "nothing" at the second gate already.
 - **`looks` has the list's lock from its first step to its last.** The entry with this key leaves its gates, looks at its thing, moves, and enrols again. It leaves them first, so it doesn't matter whether another CPU has enrolled it meanwhile. After DEL and an ADD with the same key, a late grant looks at the new entry, which is right at any time (row 22). Only an end and a settling have to know that it's still the same one. Two may run at once, and the second finds that nothing is left to do.
 - **News is a number in the gate that is there already.** Whoever changes a thing counts in the same hold: a pipe's readers' side for each write that put bytes in, its writers' side each time a full pipe has a free page again or somebody sets its size, and both when the other side has gone. It only grows. **"Newer" always means "newer than this number, and something is there".** Otherwise an edge that somebody has emptied before `looks` runs would be granted again at once, for ever. An eventfd, a stream and a timer get their number with the first set that watches them.
-- **What the lookout shows changes after the list's lock has opened,** so nobody is woken inside the kernel's lock. Two CPUs may then come in the wrong order, and the older version is dropped. The number of news travels with the version, from under the list's lock. The version itself is no news: it grows too when something leaves.
-- **Whoever finds the line empty shows that itself, with the version that it has just read, before it sleeps.** Otherwise it would go round until the CPU that emptied the line has come to it. With no time to wait, a call looks at the list and never at `shown`.
+- **What the lookout shows changes after the list's lock has opened,** so nobody is woken inside the kernel's lock. How that goes is the same for everything that can be watched: `Shown`, below.
+- **Whoever finds the line empty shows that itself, with what it has just read, before it sleeps.** Otherwise it would go round until the CPU that emptied the line has come to it. With no time to wait, a call looks at the list and never at `shown`.
 - **A thread in `epoll_wait`** sleeps at `shown`, and stands in no line. So something new wakes all who sleep there. With one thread to a set, as most programs have it, that costs nothing. With many, each of them looks once, and all but one sleep again. Waking one alone comes only with a measurement that asks for it. With no time to wait, a call never sleeps there. With the set's turn (`SizeL`) it looks at up to 64 entries, copies them out, and then settles each: to the end of the line, or out of it. For an edge it keeps the number of the look that was *reported*. **It takes only entries that were in line when the call began:** one ticket, read once, also if it comes back for the next 64.
 - **ADD, MOD and DEL need the turn too,** so nothing changes between a look and its copy, but for the end of a file.
 - **Memory counts for the container of whoever made the set:** the set, its entries, its line, and an entry's place in a file's list. DEL, a file's end and a set's end each give theirs back. Only ADD can hear that there is none, before anything is joined. `Map::take` gives a place's memory to the next that goes in, so an entry moves without any.
@@ -889,11 +887,21 @@ impl<P, S> Entry<P, S> {
    | An input's gate | Its readers take the turn there, and an answer of the host changes it. No thread is there who would own the rest | A gate of its own for those who only watch, and an owner for the rest of an answer |
    | An eventfd (5.6) | A reader takes the number in the hold that lets it go on, so whoever goes changes what the next one finds | A second gate for those who only watch |
 
+**`Shown`: one gate for everything that can be watched** (`shown.rs`, built with its model and used by the lookout; the page is in #5179). A thing keeps its state, with its own lock. What everybody may see of it is a copy, in a gate of its own.
+
+- **`Shown` says what is there, and `Wants` says what counts** for whoever waits, and until when. One function says if a want is met, for the gate and for whoever asks the thing.
+- **`Shown::becomes` makes the next one, in the hold that changes the thing.** If nothing is different, there is nothing to show. **Each flag that wasn't there before is news,** so no thing can forget to say so: also the end behind bytes that nobody has read. Only the thing knows if more has come of what was there already.
+- **It's shown after that hold.** Two CPUs may come in the wrong order then. Each change has a version, and an older one changes nothing.
+- **Whoever looks asks the thing, and shows what it has read before it sleeps.** Otherwise something older could end its wait at once, again and again.
+- **Each hold looks at 64 who wait, and whoever has changed the thing goes on.** At a drain point nobody can pause. So the rest goes on a list, `Rests`, for a thread of the kernel's own: one hold of one thing, and then the next thing. The list has a count on each. In one drain only the first change looks at anybody there, so what happens between two pauses doesn't grow with the number of things.
+- **That thread doesn't exist yet.** It comes with epoll's calls, which are the first to need it. Until then only the models go round.
+- *Planted:* `AnOlderOneIsShown`, `AnOlderOneLosesItsNews`, `WhoeverLooksLeavesTheOldOne`, `WhatDoesntCountEndsAWait`, `SomethingNewIsNoNews`, `TheEndBehindBytesIsNoNews`, `TheListIsForgotten`, `ItIsInTheListTwice`, `OneThingAtATime`, `TheListHoldsNobody`, `EachChangeInADrainLooks`.
+
 **What a thread has let go ends in parts** (`finishes`, built with its models). One owner: the thread whose call let it go, wherever it runs.
 
 - The scheduler takes a thread's rest along (`takes_its_rest`, `has_its_rest_again`). *Test:* `each_finishes_what_it_has_let_go`, on the real scheduler: two threads on one CPU, and each does only its own parts. *Planted:* `ARestStaysOnItsCpu`.
 - It is finished in three places: before a call goes back, before a thread leaves for good, and in `Word::sleep` before a sleep that may be long. Each kind of long sleep has its own scenario and its own planted mistake: at one gate, with another deadline, at several gates, and beside a line. *Planted:* `ACallGoesBackWithARest`, `AnEndLeavesItsRest`, `ALongSleepIsMarkedShort`, `ARearmingSleepIsMarkedShort`, `ASleepAtManyIsMarkedShort`, `ASleepBesideIsMarkedShort`. A short sleep takes the rest along, and the next long one finishes it (`ARestComesBackUnseen`).
-- **At the third one the thread stands in its queues already.** So it may be woken, killed or granted its turn between two parts, and its time may be over. It keeps what it was granted, and hears of the others after the last part. *Models:* `carrick-sync`'s `rest.rs`, and `the_first_in_line_has_a_rest` in `line.rs`. *Planted:* `ADoorForgetsTheWake`.
+- **At the third one the thread stands in its queues already.** So it may be woken, killed or granted its turn between two parts, and its time may be over. If its wait is over after a part, it goes on with its call, and finishes the others at the call's end or before its next long sleep. It does at least one part each time, so it comes to an end. One that is killed does them all there, because it has nothing else to do (`AllPartsComeFirst`, `AKilledOneStops`). *Models:* `carrick-sync`'s `rest.rs`, and `the_first_in_line_has_a_rest` in `line.rs`. *Planted:* `ADoorForgetsTheWake`.
 - **One part takes at most as long as a hold,** and the test counts it: 32 entries of a set, with all that they let go, take about 4,000 of the 6,000 steps. **How many parts there are has no limit.**
 - **With nothing to finish, a sleep pays one look at one word.** *Tests:* `a_futex_wait_looks_once` and `a_reader_with_nothing_to_finish_looks_once` have the exact count.
 - A thread drains on its own stack before it sleeps, so the deepest wait and the deepest errand count together: at most 10 KiB. If it's more, the errand gets a smaller frame.
@@ -912,7 +920,7 @@ impl<P, S> Entry<P, S> {
 
 *Model `lookouts` (built), over the shipped file:* things that are only a gate with a number, one with two gates of which one has something. A write, a read, the file's end, the set's end, a DEL, a DEL with an ADD after it, and a take, two at a time, also with a grant on another CPU's list. An edge that is emptied before `looks` runs. One edge and two takers. An entry in two sets, and a set in a set. What real Linux says in the records `epoll_line` and `epoll_line-news`, line by line: who comes first with little room, what a MOD does, and what a set in a set hears. **One CPU puts an entry in line as another one takes the last one out, with a thread asleep in the call:** it is woken if anything is in line at the end, and `shown` agrees with the list once nobody is on the way. Who frees an entry isn't the model's: loom doesn't see the counts of a `Ref`. *Miri:* the life of an entry in each order of file's end, set's end and DEL.
 
-*Planted:* `AnEdgeIsTakenTwice`, `AnEventIsLostByABadAddress`, `ReadyItemsAreNeverLookedAt`, `AClosedFileStays`, `MovedToTheFront`, `OneShotFiresAgain`, `ALevelItemLeaves`, `TheInnerSetIsForgotten`, `AnOldEndTakesTheNewOne`, `AWayHasNoEnd`, `AnEdgeWithNothingThere`, `InLineAtTwoGates`, `AnOlderVersionWins`, `AnOlderVersionLosesItsNews`, `AnEmptyLineIsntShown`, `TheNewsIsTakenAtTheEnd` (the number of a later look), `EachRoundHasItsOwnEnd`, `AnEntryKeepsItsFileOpen`, `AnEntryCountsForNobody`, `AnEmptyLookoutCountsForNobody`, `ComingIntoLineIsNoNews`, `WhoeverAsksAnewHasHeard`, `WhoeverIsTakenStaysInFront`, `OnlyTheFirstGateIsTold`, `ANewSizeIsNoNews`, `AWalkGoesEachWay`.
+*Planted:* `AnEdgeIsTakenTwice`, `AnEventIsLostByABadAddress`, `ReadyItemsAreNeverLookedAt`, `AClosedFileStays`, `MovedToTheFront`, `OneShotFiresAgain`, `ALevelItemLeaves`, `TheInnerSetIsForgotten`, `AnOldEndTakesTheNewOne`, `AWayHasNoEnd`, `AnEdgeWithNothingThere`, `InLineAtTwoGates`, `TheNewsIsTakenAtTheEnd` (the number of a later look), `EachRoundHasItsOwnEnd`, `AnEntryKeepsItsFileOpen`, `AnEntryCountsForNobody`, `AnEmptyLookoutCountsForNobody`, `ComingIntoLineIsNoNews`, `WhoeverAsksAnewHasHeard`, `WhoeverIsTakenStaysInFront`, `OnlyTheFirstGateIsTold`, `ANewSizeIsNoNews`, `AWalkGoesEachWay`.
 
 ### 5.8 Timers
 

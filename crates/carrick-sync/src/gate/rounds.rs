@@ -5,7 +5,7 @@
 //! that are old stand in front: whoever joins has looked, and whoever is looked at and can't go goes to the back. So a change makes everybody
 //! old by counting one up, and nobody has to remember where a hold has stopped.
 use super::*;
-use crate::{ChangeL, Law};
+use crate::{ChangeL, DrainList, Law};
 use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 /// Which change of a gate. None has the first number, so nobody is old at a gate that hasn't changed yet.
@@ -67,6 +67,21 @@ impl Round {
     /// There is nobody left for it to look at.
     pub fn is_over(&self) -> bool {
         self.0.is_none()
+    }
+}
+/// Is there anybody at whom nobody has looked since the last change?
+#[must_use = "nobody else looks at those who are left"]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Left {
+    Nobody,
+    Some,
+}
+impl From<Round> for Left {
+    fn from(round: Round) -> Left {
+        match round.0 {
+            None => Left::Nobody,
+            Some(_) => Left::Some,
+        }
     }
 }
 /// So many places one hold looks at, but for a model.
@@ -153,21 +168,49 @@ impl<T: OnlyLooks, L: Spin, P: Platform> Gate<T, L, P> {
                 "whoever only looks stands in no order",
             )
         };
+        self.hold_raw(at, |w, at| match self.is_new(w, f) {
+            Some(nr) => w.looks_at_a_few(&self.shared, at, nr),
+            None => Round(None),
+        })
+    }
+    /// Changes the state, and says for which change everybody is looked at now. `None` if there is none, or nobody waits.
+    fn is_new(&self, w: &mut Waiting<T, L, P>, f: impl FnOnce(&mut T)) -> Option<RoundNr> {
+        let before = w.state;
+        f(&mut w.state);
+        let is_new = before != w.state || wrong!(TheSameIsNews);
+        if !is_new || w.queue.is_empty() {
+            return None;
+        }
+        let rounds = &self.shared;
+        let was_left = w.queue.first().is_some_and(|it| w.is_old(rounds, it));
+        Some(if was_left && wrong!(ANewChangeIsTheOldRound) {
+            rounds.now()
+        } else {
+            rounds.next()
+        })
+    }
+    /// The same for whoever may not pause, and so can't [go on](Self::goes_on). Whoever is left is somebody else's: [`looks_on`](Self::looks_on).
+    ///
+    /// One drain may change many gates, because whoever goes may be an object that changes another one. **Only the first of them looks at anybody
+    /// there** (`DrainList::looks`). So what happens between two pauses doesn't grow with them.
+    pub fn changes_at_a_drain(&self, at: &mut At<'_, Drain>, f: impl FnOnce(&mut T)) -> Left {
         self.hold_raw(at, |w, at| {
-            let before = w.state;
-            f(&mut w.state);
-            let is_new = before != w.state || wrong!(TheSameIsNews);
-            if !is_new || w.queue.is_empty() {
-                return Round(None);
-            }
-            let rounds = &self.shared;
-            let was_left = w.queue.first().is_some_and(|it| w.is_old(&self.shared, it));
-            let nr = if was_left && wrong!(ANewChangeIsTheOldRound) {
-                rounds.now()
-            } else {
-                rounds.next()
+            let Some(nr) = self.is_new(w, f) else {
+                return Left::Nobody;
             };
-            w.looks_at_a_few(&self.shared, at, nr)
+            // SAFETY: it only looks at a mark.
+            let is_first = unsafe { P::drain_list(DrainList::looks) };
+            if !is_first && !wrong!(EachChangeInADrainLooks) {
+                return Left::Some;
+            }
+            w.looks_at_a_few(&self.shared, at, nr).into()
+        })
+    }
+    /// The next few at whom nobody has looked since the last change, whoever made that.
+    pub fn looks_on(&self, at: &mut At<'_, Drain>) -> Left {
+        self.hold_raw(at, |w, at| {
+            let now = self.shared.now();
+            w.looks_at_a_few(&self.shared, at, now).into()
         })
     }
     /// One more hold of `round`. For whoever can't [go on](Self::goes_on) here, because nobody may pause where they are.

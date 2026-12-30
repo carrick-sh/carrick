@@ -24,7 +24,7 @@ use core::{
 #[cfg(test)]
 pub(crate) mod looks;
 mod rounds;
-pub use rounds::{A_PORTION, Beside, OnlyLooks, Round, RoundNr, Rounds};
+pub use rounds::{A_PORTION, Beside, Left, OnlyLooks, Round, RoundNr, Rounds};
 
 /// Whether a gate's queue still holds any waiter when a hold ends.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
