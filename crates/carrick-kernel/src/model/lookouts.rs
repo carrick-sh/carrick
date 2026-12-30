@@ -8,7 +8,7 @@ use super::{
     platform::{Loom, World, pauses_of, top, whole},
 };
 use crate::{
-    drain_here, finishes,
+    AllIdle, Finding, drain_here, finishes,
     lookout::{
         After, Asked, Awaits, Entry, Kind, Lookout, Lookouts, NotAdded, Nth, Onlookers, Saw, Sight,
         Taken, There, Thing, Times, Turn,
@@ -192,6 +192,14 @@ impl<const SHIPS: bool> Thing<Toys, S<SHIPS>> for Watched<SHIPS> {
             toy.withdraw(at, place(gate)(entry));
         }
     }
+    /// No model asks the idle check.
+    fn audits(
+        _: &Entry<Toys, S<SHIPS>>,
+        _: Nth,
+        _: &mut AllIdle<'_, S<SHIPS>>,
+    ) -> Result<(), Finding> {
+        Ok(())
+    }
 }
 
 fn asked<const SHIPS: bool>(after: After, data: u8) -> Asked<Toys, S<SHIPS>> {
@@ -219,9 +227,14 @@ fn another<const SHIPS: bool>() -> Ref<All<SHIPS>> {
     let by = Tally::new(&mut top()).expect("there is memory");
     another_of(by, 100)
 }
+/// Bare: so many things may a container watch.
+fn lookouts<const SHIPS: bool>(most: usize) -> &'static Lookouts<Toys, S<SHIPS>> {
+    let all = Lookouts::new(&mut top(), rests(), most).expect("there is memory");
+    Box::leak(Box::new(all))
+}
 /// Its container has this tally, and may watch so many things.
 fn another_of<const SHIPS: bool>(by: Ref<Tally<S<SHIPS>>>, most: usize) -> Ref<All<SHIPS>> {
-    let from: &'static Lookouts<Toys, S<SHIPS>> = Box::leak(Box::new(Lookouts::new(rests(), most)));
+    let from: &'static Lookouts<Toys, S<SHIPS>> = lookouts(most);
     let lookout = Lookout::new(&mut top(), from, by).expect("there is memory");
     drains::<SHIPS>();
     lookout
@@ -253,7 +266,7 @@ fn in_turn<const SHIPS: bool, R>(
 }
 /// Of a file that nobody has watched yet. The entries keep it, once somebody does.
 fn onlookers<const SHIPS: bool>() -> Ref<Onlookers<Toys, S<SHIPS>>> {
-    let from: &'static Lookouts<Toys, S<SHIPS>> = Box::leak(Box::new(Lookouts::new(rests(), 0)));
+    let from: &'static Lookouts<Toys, S<SHIPS>> = lookouts(0);
     Onlookers::new(&mut top(), from).expect("there is memory")
 }
 /// The end of the file that this one watches.

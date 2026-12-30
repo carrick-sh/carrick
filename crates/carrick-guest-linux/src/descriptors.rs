@@ -7,6 +7,7 @@
 //! through the first `use`, and the model has something there that goes by the same name.
 use super::{
     counter::{Counter, Seen},
+    epoll::{Set, Watchers},
     fewer_in_the_model,
     node::{Place, Shown},
     pipe::{PipeId, Reading, Writing},
@@ -37,6 +38,8 @@ pub(crate) struct OpenFile<S: Sys> {
     flags: Locked<FileFlags, ObjectL, S>,
     /// What else it was opened with. That never changes either.
     kept: Kept,
+    /// The sets that watch it.
+    watchers: Watchers<S>,
     /// Only in a planted build (`AStatusIsKept`): what `open` saw before any later wait.
     #[cfg(carrick_planted)]
     kept_attr: Option<Attr>,
@@ -54,6 +57,8 @@ pub(crate) enum What<S: Sys> {
     Writing(Writing<S>),
     /// eventfd(2).
     Counter(Counter<S>),
+    /// epoll(7): a set of other files.
+    Set(Set<S>),
     /// A file in a tree (image or made-up), and its read state.
     File(Place<S>, Reads<S>),
     /// The same for a list of its names. Whoever lists has this place until the names are copied, and whoever seeks waits for that, as
@@ -109,11 +114,14 @@ impl Law for FileFlags {
 impl<S: Sys> Pooled for OpenFile<S> {
     /// A stream has a last of its own.
     fn last(&mut self, at: &mut At<'_, Drain>) {
+        // First, so that no set hears of this file's own end.
+        self.watchers.close(at);
         match &self.what {
             What::Null(_) | What::Input(_) | What::Output(_) | What::Counter(_) => {}
             What::File(..) | What::Folder(..) | What::Place(_) => {}
             What::Reading(end) => end.close(at),
             What::Writing(end) => end.close(at),
+            What::Set(set) => set.close(at),
         }
     }
 }
@@ -134,6 +142,7 @@ impl<S: Sys> OpenFile<S> {
             access,
             flags,
             kept,
+            watchers: Watchers::default(),
             #[cfg(carrick_planted)]
             kept_attr: None,
         }
@@ -149,6 +158,9 @@ impl<S: Sys> OpenFile<S> {
     }
     pub(crate) fn what(&self) -> &What<S> {
         &self.what
+    }
+    pub(crate) fn watchers(&self) -> &Watchers<S> {
+        &self.watchers
     }
     pub(crate) fn access(&self) -> Access {
         self.access
@@ -192,7 +204,7 @@ impl<S: Sys> OpenFile<S> {
             | What::Folder(place, _)
             | What::Place(place)
             | What::Null(Some(place)) => return Err(NoInfo::Of(place)),
-            What::Counter(_) => return Err(NoInfo::NobodyKnows),
+            What::Counter(_) | What::Set(_) => return Err(NoInfo::NobodyKnows),
         })
     }
     /// What poll(2) finds now, whether or not anybody has asked for it.
@@ -209,6 +221,7 @@ impl<S: Sys> OpenFile<S> {
             What::Reading(end) => end.look(at),
             What::Writing(end) => end.look(at),
             What::Counter(counter) => found_of(counter.look(at)),
+            What::Set(set) => set.look(at),
         }
     }
 }

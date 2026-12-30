@@ -79,6 +79,7 @@ is missing.
 | Segments in the program's file | 73 |
 | Addresses | 47 bits |
 | Lowest address that a program may have | 64 KiB |
+| Entries in all `epoll` sets of a container together (`max_user_watches` in epoll(7)) | As many as fit into 4 % of the machine's memory |
 | A `write` or `writev` that nobody else's bytes can split, at most | 4 KiB |
 
 If the first is too much, you get `Error::TooBig`.
@@ -162,6 +163,16 @@ These work, within the limits that are named, and on both CPUs unless it says ot
 - **`eventfd`, only on x86-64:** The same as `eventfd2` without a flag.
 
 - **`eventfd2`:** All of the number and its three flags, for `read`, `readv`, `write`, `writev`, `poll`, `ppoll`, `dup`, `fcntl`, `lseek`, `pread64` and `close`. A `write` has to bring exactly 8 bytes, and more than that is EINVAL too, which eventfd(2) doesn't say. In a `writev` each piece is such a write of its own. ENOSYS, and counted, for what nobody has asked real Linux yet: `fstat`, `fstatfs`, `fadvise64` and `FIONREAD`.
+
+- **`epoll_create`, only on x86-64:** The same as `epoll_create1` without a flag. Its size has to be above 0, and says nothing else.
+
+- **`epoll_create1`:** All of it. What the other calls say of a set: `poll` and `ppoll` find it readable when something in it is ready, and `dup`, `fcntl` and `close` do what they always do. ENOSYS, and counted, for what nobody has asked real Linux yet: `read`, `write`, `pread64`, `lseek`, `fstat`, `fstatfs`, `fadvise64` and `FIONREAD`, and for a `poll` that would have to wait for a set.
+
+- **`epoll_ctl`:** Pipes, with every flag: `EPOLLET`, `EPOLLONESHOT` and `EPOLLEXCLUSIVE` too, and `EPOLLWAKEUP` does nothing. ENOSYS, and counted, for an eventfd, another set, and the program's input and outputs. EPERM for a file, a folder and the null device, as on Linux. ENOSPC if the container has too many entries ("Limits").
+
+- **`epoll_wait`, only on x86-64:** All of it. If the program has no memory where an event should go, the call says how many there were before, and EFAULT if there was none. That event is the first of the next call.
+
+- **`epoll_pwait`:** The same. While it waits, the thread has the signal mask that the call brings. With a time of 0 it runs no handler, and that is so on Linux too.
 
 - **`socket`:** There are no sockets yet, so every family is EAFNOSUPPORT. As on Linux, an unknown flag comes before that, and is EINVAL. So is a type that there isn't, if the family has a number below 46, which Linux could know.
 
@@ -338,6 +349,7 @@ A handler that runs ends the wait, and its action says what the program hears:
 | `read` and `write` of an eventfd | It's made once more | EINTR |
 | `wait4`, `waitid` | It's made once more | EINTR |
 | `poll`, `ppoll` | EINTR | EINTR |
+| `epoll_wait`, `epoll_pwait` | EINTR | EINTR |
 | `rt_sigsuspend`, `pause` | EINTR | EINTR |
 | `nanosleep`, `clock_nanosleep` | EINTR | EINTR |
 
@@ -816,7 +828,14 @@ at any time, and so may the store's `clean_up`: a machine that has the file keep
   It is 1,488 bytes on x86-64 (from the guest CPU's 832-byte AVX `XSAVE` state, regardless of host AVX-512) and 4,720 bytes on arm64 (matching Linux 7.0 without SVE).
   *Why:* Signal frames have the same layout and size on every host of the same CPU.
 
-- **With `EPOLLET` for a set in a set, only something new in line is news.** *(`epoll` itself comes with slice 5.)*
+- **`EPOLLEXCLUSIVE` wakes every thread that waits.**
+  It's taken with all its rules, and then something new wakes whoever waits for a set with such an entry. Linux wakes at least one of them, and mostly not all. Whoever finds nothing left goes on waiting, so a program sees no difference but in time.
+  *Why:* epoll_ctl(2) promises one or more. Waking one alone is built once a measurement asks for it.
+
+- **`max_user_watches` counts for a container, and not for a user.**
+  *Why:* The kernel counts what a container has, and no user has anything of its own.
+
+- **With `EPOLLET` for a set in a set, only something new in line is news.** *(A set in a set comes with slice 5.)*
   An outer set watches an inner one with `EPOLLET`, and the inner one has told of a pipe. If somebody writes to that pipe again before its bytes are taken, Linux tells of it at the outer set once more. Here it doesn't. **So a program that leaves something in the inner set, and then waits at the outer one for more, can wait there for ever although something new has come.** A program that takes from the inner set, and from what it names, until there is nothing hears of everything, as on Linux. An `EPOLL_CTL_MOD` in the inner set does the same as on Linux too: it's news at the outer one only if the inner one has the thing in its line again because of it *(record: `epoll_line-untaken`, and `epoll_line-news` for all the rest)*.
   *Why:* epoll(7) asks for that with `EPOLLET`: take until the answer is EAGAIN. And each write to something that nobody has taken yet would cost more. If a program needs it, it's built then: `SLICE5.md`, 5.7.
 
@@ -1017,7 +1036,7 @@ Nobody has chosen these for good. Don't rely on them.
 - **Mutexes that lend their owner a priority** (`PTHREAD_PRIO_INHERIT`). They need `FUTEX_LOCK_PI`, which isn't
   there. glibc's `pthread_mutex_init` says "not supported" then.
 
-- **Go programs.** They don't run yet. Go's runtime ends itself if it can't have `epoll`, and there is none.
+- **Go programs.** They don't run yet. Go's runtime ends itself if it can't put an eventfd into an `epoll` set, and that isn't there yet.
 
 - **`pthread_cancel`.** Don't rely on it: nobody has tried it here. What it needs is there only in part. A C library
   sends the thread a signal of its own, 32 or 33 (signal(7)). Such a signal reaches that one thread, can have a

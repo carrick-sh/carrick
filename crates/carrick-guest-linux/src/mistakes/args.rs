@@ -50,4 +50,6 @@ carrick_wire::mistakes! {
     APieceLiesInTwoPages => ["carrick-ladder cases_that_run_already" says "clone3-order: not as on Linux"];
     /// A bad second number in `clone3`'s `set_tid` is EINVAL, though Linux doesn't get as far as that number.
     EachChosenNumberCounts => ["carrick-ladder clone3::only_the_first_number_is_a_mistake" says "which numbers are a mistake"];
+    /// There is room for more events than an `int` can count the bytes of, and the call takes that.
+    RoomForAnyCountOfEvents => ["carrick-ladder epolls::a_set_refuses_what_linux_refuses" says "what a set refuses"];
 }

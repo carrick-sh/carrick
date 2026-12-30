@@ -11,12 +11,15 @@
 //!
 //! **What it shows changes after the list's lock has opened,** or everybody would be woken inside the kernel's lock. [`Watching`] sees to it
 //! that an older change is dropped then.
-use crate::shown::{Comes, Rests, Says, Shown, Wants, Watching};
+use crate::{
+    AllIdle, Finding,
+    shown::{Comes, Rests, Says, Shown, Wants, Watching},
+};
 use carrick_arch::{PAGE, Pages};
 use carrick_mem::{Held, Map, Nr, OneOf, Pool, Pooled, Ref, Sys, TakeError, Tally, Vacant};
 use carrick_sync::{
     At, Current, Drain, Ended, Errand, Keep, Killed, Law, Level, Locked, MayAllocate,
-    MayWaitForever, Mutex, NextPart, Observer, SizeL, State, Until, WatchL,
+    MayWaitForever, Mutex, NextPart, ObjectL, Observer, SizeL, State, Until, Watch, WatchL,
 };
 use carrick_wire::{must, wrong};
 use core::{
@@ -128,6 +131,8 @@ pub trait Thing<K: Kind<S>, S: Sys>: Send + Sync + 'static {
     );
     /// The entry doesn't wait at this gate any more, if it did.
     fn withdraws(entry: &Entry<K, S>, gate: Nth, at: &mut At<'_, WatchL>);
+    /// Shows [the idle check](AllIdle::look) the entry's node at this gate.
+    fn audits(entry: &Entry<K, S>, gate: Nth, idle: &mut AllIdle<'_, S>) -> Result<(), Finding>;
 }
 /// Which gate of a thing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -344,25 +349,36 @@ pub struct Lookouts<K: Kind<S>, S: Sys> {
     most: usize,
 }
 impl<K: Kind<S>, S: Sys> Lookouts<K, S> {
-    /// What one entry takes, wherever it lies. Each piece of the heap is a power of two.
-    ///
-    /// Bare: a count of bytes.
-    pub const EACH: usize = Pool::<Entry<K, S>>::EACH
+    /// So many bytes one entry takes, wherever it lies. Each piece of the heap is a power of two.
+    pub const EACH: usize = Pool::<Entry<K, S>>::EACH_LISTED
         + Vacant::<K::Key, Kept<K, S>, S>::LEN.next_power_of_two()
         + Vacant::<Ticket, K::Key, S>::LEN.next_power_of_two()
         + Vacant::<Ticket, Ref<Entry<K, S>>, S>::LEN.next_power_of_two();
     /// `rests` is the kernel's.
     ///
     /// Bare: `most` is how many things all the lookouts of a container may watch together.
-    pub fn new(rests: &'static Rests<S>, most: usize) -> Self {
-        Lookouts {
+    pub fn new<H: MayAllocate>(
+        at: &mut At<'_, H>,
+        rests: &'static Rests<S>,
+        most: usize,
+    ) -> Result<Self, TakeError> {
+        Ok(Lookouts {
             most,
             all: Pool::new::<S>(),
-            entries: Pool::new::<S>(),
+            // For the idle check. It asks for each object that waits.
+            entries: Pool::listed::<S, _>(at)?,
             onlookers: Pool::new::<S>(),
             watching: Pool::new::<S>(),
             rests,
-        }
+        })
+    }
+    /// For whoever has them, while every CPU is idle: should one of the entries have been put in line, or have left it?
+    pub fn audit(&self, idle: &mut AllIdle<'_, S>) -> Result<(), Finding> {
+        idle.each(&self.entries, |entry, idle| {
+            GATES
+                .into_iter()
+                .try_for_each(|gate| K::Thing::audits(entry, gate, idle))
+        })
     }
 }
 /// See above. Its entries hold it, so it has to [end](Self::ends) before it goes.
@@ -418,6 +434,10 @@ pub struct Way {
     /// The first one that isn't its.
     end: Ticket,
 }
+const IN_LINE_NOW: Wants<There> = Wants {
+    counts: There::Something,
+    until: Awaits::Something,
+};
 /// The turn of a lookout.
 pub struct Turn<'l, K: Kind<S>, S: Sys>(&'l Ref<Lookout<K, S>>);
 
@@ -458,6 +478,10 @@ impl<K: Kind<S>, S: Sys> Lookout<K, S> {
         this.turn
             .with(at, me, Until::default(), |(), at| f(&Turn(this), at))
     }
+    /// Is anything in line now?
+    pub fn looks<H: Level>(&self, at: &mut At<'_, H>) -> There {
+        self.list.with(at, |list, _| list.shown).is()
+    }
     /// Sleeps until something is in line. Somebody else may have it by then.
     pub fn sleeps<H: MayWaitForever>(
         &self,
@@ -465,15 +489,24 @@ impl<K: Kind<S>, S: Sys> Lookout<K, S> {
         me: &Current<'_, S>,
         until: Until,
     ) -> Result<(), Ended> {
-        let wants = Wants {
-            counts: There::Something,
-            until: Awaits::Something,
-        };
         let read = self.list.with(at, |list, _| list.shown);
-        if wants.is_met(&read) {
+        if IN_LINE_NOW.is_met(&read) {
             return Ok(());
         }
-        self.watching.sleeps(at, me, read, wants, until)
+        self.watching.sleeps(at, me, read, IN_LINE_NOW, until)
+    }
+    /// The same for one of several things that somebody waits for, or for a wait with more to it. `None` if something is in line now.
+    pub fn watch<'a, H: MayAllocate>(
+        &'a self,
+        at: &mut At<'_, H>,
+        me: &Current<'a, S>,
+    ) -> Option<Watch<'a, Shown<There>, ObjectL, S>> {
+        let read = self.list.with(at, |list, _| list.shown);
+        if IN_LINE_NOW.is_met(&read) {
+            return None;
+        }
+        self.watching.shows(at, read);
+        Some(self.watching.watch(me, IN_LINE_NOW))
     }
     /// One hold of the list, and then all may see what it has done.
     fn changes<H: MayAllocate, R>(
@@ -730,6 +763,10 @@ impl<K: Kind<S>, S: Sys> Turn<'_, K, S> {
             ((), list.moves(key, at))
         });
         Ok(entry)
+    }
+    /// The one with this key.
+    pub fn entry(&self, at: &mut At<'_, SizeL>, key: K::Key) -> Option<Ref<Entry<K, S>>> {
+        (self.0.list).with(at, |list, _| Some(list.all.get(&key)?.entry.clone()))
     }
     /// Something else counts for it from now on, and all that is there is news.
     pub fn asks_anew(

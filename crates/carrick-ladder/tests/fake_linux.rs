@@ -38,6 +38,8 @@ mod clone3;
 mod cuts;
 #[path = "fake_linux/debts.rs"]
 mod debts;
+#[path = "fake_linux/epolls.rs"]
+mod epolls;
 #[path = "fake_linux/eventfds.rs"]
 mod eventfds;
 #[path = "fake_linux/execs.rs"]

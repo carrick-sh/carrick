@@ -118,13 +118,13 @@ fn polls<S: Sys>(
 
 /// How long a call may wait. It says so once, and no round begins anew.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum HowLong {
+pub(crate) enum HowLong {
     NotAtAll,
     Until(Moment),
     Forever,
 }
 impl HowLong {
-    fn from_now<S: Sys>(cx: &Cx<'_, S>, patience: Patience) -> HowLong {
+    pub(crate) fn from_now<S: Sys>(cx: &Cx<'_, S>, patience: Patience) -> HowLong {
         match patience {
             Patience::None => HowLong::NotAtAll,
             Patience::For(time) => HowLong::Until(cx.moment_after(time)),
@@ -170,10 +170,53 @@ impl<S: Sys> Asks<S> for LongList<PollFd, S> {
     }
 }
 
-/// Whether something is there now, and otherwise sleeps until something comes, for as long as the caller may wait.
-///
-/// `meanwhile` is what the thread holds back for as long as it sleeps, if there is such a set. So a shell that holds back every signal hears
-/// them here, and nowhere else. A handler ends the sleep with EINTR, whatever its flags say.
+/// What a call looks for, again and again until something is there.
+pub(crate) trait Rounds<S: Sys> {
+    type Found;
+    /// `None` if there is nothing now.
+    fn looks(
+        &mut self,
+        cx: &mut Cx<'_, S>,
+        me: &LinuxThread<S>,
+    ) -> Result<Option<Self::Found>, Early>;
+    /// Sleeps until a look may find something. As for [`rests`], `meanwhile` is empty after that.
+    fn sleeps(
+        &mut self,
+        cx: &mut Cx<'_, S>,
+        me: &LinuxThread<S>,
+        until: Until,
+        meanwhile: &mut Option<SignalSet>,
+    ) -> Result<Slept, Early>;
+}
+/// The descriptors of a list.
+struct OfAList<'a, A> {
+    asked: &'a mut A,
+    /// How many there are at most.
+    ///
+    /// Bare: a count of lines.
+    lines: usize,
+}
+impl<S: Sys, A: Asks<S>> Rounds<S> for OfAList<'_, A> {
+    type Found = ReadyCount;
+    fn looks(
+        &mut self,
+        cx: &mut Cx<'_, S>,
+        me: &LinuxThread<S>,
+    ) -> Result<Option<ReadyCount>, Early> {
+        let (ready, lines) = look(cx, me, self.asked)?;
+        self.lines = lines;
+        Ok((ready != ReadyCount(0)).then_some(ready))
+    }
+    fn sleeps(
+        &mut self,
+        cx: &mut Cx<'_, S>,
+        me: &LinuxThread<S>,
+        until: Until,
+        meanwhile: &mut Option<SignalSet>,
+    ) -> Result<Slept, Early> {
+        sleeps(cx, me, self.asked, self.lines, until, meanwhile)
+    }
+}
 fn answers<S: Sys>(
     cx: &mut Cx<'_, S>,
     me: &LinuxThread<S>,
@@ -181,11 +224,31 @@ fn answers<S: Sys>(
     how_long: HowLong,
     meanwhile: Option<SignalSet>,
 ) -> Result<ReadyCount, Early> {
-    let (ready, lines) = look(cx, me, asked)?;
+    let found = in_rounds(
+        cx,
+        me,
+        &mut OfAList { asked, lines: 0 },
+        how_long,
+        meanwhile,
+    )?;
+    Ok(found.unwrap_or(ReadyCount(0)))
+}
+/// Whether something is there now, and otherwise sleeps until something comes, for as long as the caller may wait. `None` if nothing has come by then.
+///
+/// `meanwhile` is what the thread holds back for as long as it sleeps, if there is such a set. So a shell that holds back every signal hears
+/// them here, and nowhere else. A handler ends the sleep with EINTR, whatever its flags say.
+pub(crate) fn in_rounds<S: Sys, R: Rounds<S>>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    asked: &mut R,
+    how_long: HowLong,
+    meanwhile: Option<SignalSet>,
+) -> Result<Option<R::Found>, Early> {
+    let ready = asked.looks(cx, me)?;
     // A signal that only the set lets through ends the call, also if it has no time to wait.
     let has_a_set = meanwhile.is_some() && !wrong!(ALookForgetsItsSet);
     let looks_only = how_long == HowLong::NotAtAll && !has_a_set;
-    if ready != ReadyCount(0) || looks_only || wrong!(PollNeverWaits) {
+    if ready.is_some() || looks_only || wrong!(PollNeverWaits) {
         return Ok(ready);
     }
     let ends = match how_long {
@@ -207,7 +270,7 @@ fn answers<S: Sys>(
                 rests(cx, me, &NoGate, until, &mut meanwhile)
             }
             HowLong::NotAtAll | HowLong::Until(_) | HowLong::Forever => {
-                sleeps(cx, me, asked, lines, until, &mut meanwhile)
+                asked.sleeps(cx, me, until, &mut meanwhile)
             }
         };
         let slept = match slept {
@@ -215,12 +278,11 @@ fn answers<S: Sys>(
             Err(why) => break Err(why),
         };
         if slept == Slept::UntilTheTimeWasOver && wrong!(WhoeverIsLateFindsNothing) {
-            break Ok(ReadyCount(0));
+            break Ok(None);
         }
-        match look(cx, me, asked) {
-            Ok((ReadyCount(0), _))
-                if slept == Slept::UntilSomethingCame && !wrong!(AWakeIsAnAnswer) => {}
-            Ok((ready, _)) => break Ok(ready),
+        match asked.looks(cx, me) {
+            Ok(None) if slept == Slept::UntilSomethingCame && !wrong!(AWakeIsAnAnswer) => {}
+            Ok(ready) => break Ok(ready),
             Err(why) => break Err(why),
         }
     };
@@ -255,7 +317,7 @@ fn look<S: Sys>(
     Ok((ready, lines))
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Slept {
+pub(crate) enum Slept {
     /// Or a number that somebody has closed. The next look says what it is.
     UntilSomethingCame,
     UntilTheTimeWasOver,
@@ -365,8 +427,15 @@ impl<S: Sys> WatchSet<S> for NoGate {
         None
     }
 }
+/// The only thing that could come.
+pub(crate) struct One<'a, S: Sys>(pub(crate) Pin<&'a dyn Watched<S>>);
+impl<S: Sys> WatchSet<S> for One<'_, S> {
+    fn nth(&self, n: usize) -> Option<Pin<&dyn Watched<S>>> {
+        (n == 0).then_some(self.0)
+    }
+}
 /// Sleeps until one of these comes. It takes `meanwhile` out once the thread holds that back.
-fn rests<S: Sys>(
+pub(crate) fn rests<S: Sys>(
     cx: &mut Cx<'_, S>,
     me: &LinuxThread<S>,
     watches: &dyn WatchSet<S>,
@@ -427,7 +496,7 @@ fn watch<'a, S: Sys>(
         }
         // Nobody hears of an input's end before its bytes are read, so whoever asks for nothing else could sleep for ever. And nobody has
         // written yet how to wait for an output.
-        What::Input(_) | What::Output(_) => return Err(Early::Unwritten),
+        What::Input(_) | What::Output(_) | What::Set(_) => return Err(Early::Unwritten),
         What::Null(_) | What::File(..) | What::Folder(..) | What::Place(_) => None,
     })
 }

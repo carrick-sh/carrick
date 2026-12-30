@@ -23,7 +23,7 @@
 //!
 //! `pipe/model.rs` tries it in every order, as a sketch. `model/pipes.rs` runs this file itself in a few.
 use crate::{
-    StreamEnd,
+    AllIdle, Finding, StreamEnd,
     lookout::{self, Sight, Times},
 };
 use carrick_arch::{PAGE, Pages};
@@ -33,8 +33,8 @@ use carrick_mem::{
 };
 use carrick_sync::{
     At, Current, Drain, Ended, Errand, Gate, InRounds, Keep, Level, Locked, MayWaitForever, Mutex,
-    NextPart, ObjectL, OnlyLooks, PositionL, Round, Rounds, SizeL, State, Top, Until, Watch,
-    WatchL,
+    NextPart, Node, ObjectL, Observer, OnlyLooks, PositionL, Round, Rounds, SizeL, State, Top,
+    Until, Watch, WatchL,
 };
 use carrick_wire::{Racy, check, must, wrong};
 use core::{
@@ -761,9 +761,47 @@ impl<S: Sys> Ring<S> {
     }
 }
 
+/// What one end sees, for an object that waits there. **It keeps no end open.** So whoever has it hears of the end, and never delays it.
+pub struct Sees<S: Sys> {
+    pipe: Ref<Pipe<S>>,
+    of: Of,
+}
+impl<S: Sys> Sees<S> {
+    fn gate(&self) -> &Gate<Seen, ObjectL, S> {
+        &self.pipe.side(self.of).seen
+    }
+    pub fn look<H: Level>(&self, at: &mut At<'_, H>) -> Seen {
+        self.pipe.side(self.of).look(at)
+    }
+    pub fn enrol<H: Level, O: Observer<Seen>>(
+        &self,
+        at: &mut At<'_, H>,
+        of: &O::Ref,
+        node: fn(&O) -> &Node<Seen, ObjectL, S>,
+        awaits: Awaits,
+    ) {
+        self.gate().enrol(at, of, node, awaits)
+    }
+    pub fn withdraw<H: Level>(&self, at: &mut At<'_, H>, node: &Node<Seen, ObjectL, S>) {
+        self.gate().withdraw(at, node);
+    }
+    /// For the idle check.
+    pub fn audit(
+        &self,
+        idle: &mut AllIdle<'_, S>,
+        node: &Node<Seen, ObjectL, S>,
+    ) -> Result<(), Finding> {
+        idle.look(self.gate(), node)
+    }
+}
+
 /// The reading end.
 pub struct Reader<S: Sys>(Ref<Pipe<S>>);
 impl<S: Sys> Reader<S> {
+    pub fn sees(&self) -> Sees<S> {
+        let (pipe, of) = (self.0.clone(), Of::Readers);
+        Sees { pipe, of }
+    }
     pub fn pipe(&self) -> &Pipe<S> {
         &self.0
     }
@@ -829,6 +867,10 @@ impl<S: Sys> Reader<S> {
 /// The writing end.
 pub struct Writer<S: Sys>(Ref<Pipe<S>>);
 impl<S: Sys> Writer<S> {
+    pub fn sees(&self) -> Sees<S> {
+        let (pipe, of) = (self.0.clone(), Of::Writers);
+        Sees { pipe, of }
+    }
     pub fn pipe(&self) -> &Pipe<S> {
         &self.0
     }

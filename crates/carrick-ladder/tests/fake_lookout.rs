@@ -1,7 +1,7 @@
 //! The core's lookout on the fake CPU, without any personality: what a hold costs, memory that runs out, and who frees an entry. Where two CPUs
 //! meet there, `model/lookouts.rs` of the kernel tries all orders (`SLICE5.md`, 5.7).
 use carrick_kernel::{
-    finishes,
+    AllIdle, Finding, finishes,
     lookout::{
         After, Asked, Awaits, Entry, Kind, Lookout, Lookouts, NotAdded, Nth, Onlookers, Saw, Sight,
         There, Thing, Times, Turn,
@@ -16,7 +16,7 @@ use carrick_ladder::{
 use carrick_mem::{Ref, STEPS_IN_ONE_HOLD, TakeError, Tally};
 use carrick_sync::{At, Current, Gate, Node, ObjectL, SizeL, State, Top, WatchL};
 use carrick_wire::Count;
-use std::sync::LazyLock;
+use std::sync::{LazyLock, OnceLock};
 
 /// The smallest thing that there can be: a gate that says something or nothing.
 struct Toy {
@@ -74,16 +74,21 @@ impl Thing<Toys, Fake> for One {
             entry.thing.0.withdraw(at, &entry.places.0);
         }
     }
+    /// Nobody asks the idle check here.
+    fn audits(_: &Of, _: Nth, _: &mut AllIdle<'_, Fake>) -> Result<(), Finding> {
+        Ok(())
+    }
 }
 /// So many things may a container watch here. The tests with many need a few more than ten thousand.
 const MOST: usize = 10_001;
 type Of = Entry<Toys, Fake>;
 type All = Lookout<Toys, Fake>;
 
-fn from() -> &'static Lookouts<Toys, Fake> {
-    static FROM: LazyLock<Lookouts<Toys, Fake>> = LazyLock::new(|| Lookouts::new(&RESTS, MOST));
+/// Where all of them come from. Each test has a process and a machine of its own.
+fn from(at: &mut At<'_, Top>) -> &'static Lookouts<Toys, Fake> {
+    static FROM: OnceLock<Lookouts<Toys, Fake>> = OnceLock::new();
     static RESTS: LazyLock<Rests<Fake>> = LazyLock::new(Rests::default);
-    &FROM
+    FROM.get_or_init(|| Lookouts::new(at, &RESTS, MOST).expect("there is memory"))
 }
 /// The only CPU.
 struct Cx<'a, 'b> {
@@ -106,9 +111,8 @@ impl Cx<'_, '_> {
     }
     /// For the container with this tally.
     fn lookout_of(&mut self, by: Ref<Tally<Fake>>) -> Ref<All> {
-        static FROM: LazyLock<Lookouts<Toys, Fake>> = LazyLock::new(|| Lookouts::new(&RESTS, MOST));
-        static RESTS: LazyLock<Rests<Fake>> = LazyLock::new(Rests::default);
-        Lookout::new(self.at, &FROM, by).expect("there is memory")
+        let from = from(self.at);
+        Lookout::new(self.at, from, by).expect("there is memory")
     }
     fn in_turn<R>(
         &mut self,
@@ -123,7 +127,8 @@ impl Cx<'_, '_> {
     }
     /// One that somebody may watch.
     fn file(&mut self) -> Result<Ref<Onlookers<Toys, Fake>>, TakeError> {
-        Onlookers::new(self.at, from())
+        let from = from(self.at);
+        Onlookers::new(self.at, from)
     }
     fn adds_in(
         &mut self,

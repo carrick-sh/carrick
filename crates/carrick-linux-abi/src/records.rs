@@ -10,7 +10,7 @@ use carrick_arch::{CpuId, UserVa};
 use carrick_wire::{
     MAX_CPUS, Record, WallTime, Writer, check, laid_out, low_half, must, record, wrong,
 };
-use core::{array::from_fn, ffi::CStr, mem::offset_of, time::Duration};
+use core::{array::from_fn, ffi::CStr, mem::offset_of, ops::BitOr, time::Duration};
 
 /// Records in which each bit says something, and a type of its own for one bit. Whoever asks for a flag asks for one, so
 /// there are no two ways to read the answer. And [`NONE`](PollEvents::NONE) is no flag: whether it's set has no answer.
@@ -480,6 +480,13 @@ flags! {
         WRNORM = 0x100,
         WRBAND = 0x200,
         RDHUP = 0x2000,
+    }
+}
+/// All that is in either of them.
+impl BitOr for PollEvents {
+    type Output = PollEvents;
+    fn bitor(self, other: PollEvents) -> PollEvents {
+        PollEvents(self.0 | other.0)
     }
 }
 /// How long poll(2) and ppoll(2) wait if nothing is ready.

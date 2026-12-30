@@ -4,6 +4,7 @@ use crate::{
     about::{self, About, OfTheMemory},
     descriptors::{Closing, OpenFile},
     door,
+    epoll::{self, Sets},
     family::{BEGINS, Families, Family, Goes, Member},
     farewell::{self, Leaves},
     files,
@@ -19,7 +20,7 @@ use crate::{
 };
 use carrick_arch::{Arch, UserFault, UserRegs};
 use carrick_files::{MountError, Name, Writable};
-use carrick_kernel::*;
+use carrick_kernel::{lookout::Lookouts, *};
 use carrick_linux_abi::{Errno, Features, ItsMemory, LINUX, Payload, Status, ThreadName};
 use carrick_mem::{Bytes, Pool, Pooled, Ref, Sys, TakeError, as_dyn};
 use carrick_sync::{Alerts, At, Drain, Top};
@@ -36,15 +37,20 @@ pub struct Linux<S: Sys> {
     procs: Pool<Proc<S>>,
     pub(crate) pipes: Pipes<S>,
     futexes: Futexes<S>,
+    pub(crate) sets: Lookouts<Sets, S>,
 }
 impl<S: Sys> Linux<S> {
     pub fn new(kinds: &Kinds<S>, at: &mut At<'_, Top>) -> Result<Self, TakeError> {
-        Ok(Linux::with(Futexes::new(kinds, at)?))
+        Ok(Linux::with(
+            Futexes::new(kinds, at)?,
+            epoll::all_sets(kinds, at)?,
+        ))
     }
     /// All but its futexes is there without memory.
-    fn with(futexes: Futexes<S>) -> Self {
+    fn with(futexes: Futexes<S>, sets: Lookouts<Sets, S>) -> Self {
         Linux {
             futexes,
+            sets,
             families: Families::new(),
             threads: Pool::new::<S>(),
             processes: Pool::new::<S>(),
@@ -387,9 +393,12 @@ where
     ) -> Result<Roles<S>, StartError> {
         self.admit_inner(at, what).map(|(roles, _)| roles)
     }
-    /// Only threads wait for a pipe, and the kernel asks each of those by itself. No object of Linux's waits yet.
-    fn audit(&self, _: &mut AllIdle<'_, S>) -> Result<(), Finding> {
-        Ok(())
+    /// The kernel asks each thread by itself. An entry of a set waits too, and has none.
+    fn audit(&self, idle: &mut AllIdle<'_, S>) -> Result<(), Finding> {
+        if wrong!(NobodyShowsASetsEntries) {
+            return Ok(());
+        }
+        self.sets.audit(idle)
     }
 }
 
@@ -579,7 +588,11 @@ impl<S: Sys> ProcessRole<S> for LinuxProcess<S> {
         // Whoever hears of its end may do something at once that others see. By then its files are closed for them too, the host
         // included. Without a parent nobody hears, and the kernel does this together with the rest.
         if somebody_hears && !wrong!(ClosesAfterTheStatus) {
-            drain_here::<S>(&mut last.at())
+            drain_here::<S>(&mut last.at());
+            // One of them may have had more entries in sets than go at once, or more who wait for it.
+            if !wrong!(TheStatusBeforeTheRest) {
+                last.finishes()
+            }
         }
         if !wrong!(StatusBeforeTheFiles) {
             leaves(last)
