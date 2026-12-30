@@ -63,6 +63,8 @@ Slice 5's fault programs (`faultaddr`, `mprotectexec`, `roprotect`, `mremapshrin
 - **`mprotectexec` executes the page once before `mprotect` drops `PROT_EXEC`**, synchronizes the arm64 instruction cache, and drops the unused `jit`/`jit-concurrent`/`status` subcommands.
 - **`mremapshrink` checks the first page past the new end**, and **`faultaddr` faults at `0x4008`** so page-rounding bugs are caught.
 
+Slice 5's wait, `epoll`, and clock programs (`blockingpipewrite`, `epollclosenodel`, `epolletblockedhup`, `epolletchildhup`, `epolletmanyhup`, `epolletpipeeof`, `epollforkeventfd`, `epollinmemwake`, `epollstaledel`, `epollstopcont`, `epollzoneclose`, `epollzoneeintr`, `epollzonepingpong`, `epollzonesigmask`, `epollzonetimeout`, `epollzonetrigger`, `pipelargewrite`, `pollevent`, `ppollunblock`, `ringclockchild`, `timeclock`, from `early-tests/slice5-waits`) live in `../std-slice5-waits.x86_64.tar.xz` and `../std-slice5-waits.aarch64.tar.xz`.
+
 ## Three of our own
 
 `first_mutex`, `mutex_rounds` and `trees` aren't from the old carrick. They are here because they need a C library: the first two ask for musl's threads and its mutex, and the last one for its allocator, which has one lock for all threads. `mutex_rounds` is `first_mutex` with few steps, for whoever wants a million rounds of it. Their files are in slice 4's archives.
