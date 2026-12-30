@@ -55,6 +55,10 @@ impl<P: Platform, N: Word<u32>, W: Word<u64>> Timed for Sleepers<P, N, W> {
                 this.alarm.stop(at)
             }
             #[cfg(carrick_planted)]
+            if wrong!(TheTimeOfTheLastRingIsBelieved) {
+                wall.now = wall.times.at(wall.began).wall
+            }
+            #[cfg(carrick_planted)]
             if wrong!(TheAlarmIsBelieved)
                 && let Some(for_when) = wall.was_first
             {
@@ -134,14 +138,20 @@ impl<P: Platform, N: Word<u32>, W: Word<u64>> State for Wall<P, N, W> {
             return false;
         };
         let is_due = self.now >= *until;
-        self.looks.set(left);
+        if !(is_due && wrong!(ThoseWhoHaveGoneCostNothing)) {
+            self.looks.set(left)
+        }
         is_due
     }
     /// It counts no look.
     fn ready_for_audit(&self, _: &(), until: &WallTime) -> bool {
         self.now >= *until && self.looks.get() > 0
     }
-    fn take(&mut self, _: &(), _: &WallTime) {}
+    fn take(&mut self, _: &(), _: &WallTime) {
+        if wrong!(ThoseWhoHaveGoneCostNothing) {
+            self.looks.set(self.looks.get().saturating_sub(1))
+        }
+    }
     fn is_over(&self) -> bool {
         self.looks.get() == 0
     }

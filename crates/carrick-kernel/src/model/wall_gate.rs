@@ -11,8 +11,9 @@ use crate::{time::Times, wall::Sleepers};
 use carrick_arch::Ticks;
 use carrick_sync::{At, Drain, Ended, Node, Observer, Until, WallL};
 use carrick_wire::{Setting, WallClock, WallTime};
+use loom::sync::atomic::AtomicU64;
 use std::{
-    cell::Cell,
+    convert::Infallible,
     num::NonZeroU64,
     sync::{
         Arc,
@@ -22,25 +23,31 @@ use std::{
 };
 
 scenarios! {
-    an_earlier_one_comes = earlier::<SHIPS>, Some(3);
+    an_earlier_one_comes = earlier::<SHIPS>, Some(2);
     the_clock_goes_ahead = ahead::<SHIPS>, Some(3);
     the_clock_goes_ahead_as_the_first_comes = ahead_as_one_comes::<SHIPS>, Some(3);
     the_clock_goes_back = back::<SHIPS>, Some(3);
     one_comes_after_the_clock_went_back = comes_after_back::<SHIPS>, Some(3);
     an_earlier_one_comes_beside_a_ring = earlier_beside_a_ring::<SHIPS>, Some(3);
-    the_first_is_killed_beside_a_ring = killed_beside_a_ring::<SHIPS>, Some(3);
+    the_first_is_killed_beside_a_ring = killed_beside_a_ring::<SHIPS>, Some(2);
     more_are_due_than_a_hold_looks_at = many_are_due::<SHIPS>, Some(2);
     the_last_one_leaves = last_leaves::<SHIPS>, Some(3);
-    the_last_leaves_beside_a_late_ring = last_leaves_beside_a_ring::<SHIPS>, Some(3);
+    another_one_leaves_as_one_is_due = leaves_as_one_is_due::<SHIPS>, None;
+    the_last_goes_with_a_late_ring = last_goes_with_a_late_ring::<SHIPS>, Some(3);
+    one_who_has_gone_costs_a_look = gone_costs_a_look::<SHIPS>, Some(3);
 }
 
 type Wall<const SHIPS: bool> = &'static Sleepers<Loom<SHIPS>, Number, Long>;
 type Its<const SHIPS: bool> = crate::wall::Wall<Loom<SHIPS>, Number, Long>;
 const HZ: NonZeroU64 = NonZeroU64::new(1_000_000_000).expect("a second has some");
 
-std::thread_local! { static NOW: Cell<u64> = const { Cell::new(0) }; }
+loom::lazy_static! {
+    /// One of loom's, so that it tries both orders of a step of the time and of whoever reads it.
+    static ref NOW: AtomicU64 = AtomicU64::new(0);
+}
+/// Always the newest, also on another CPU.
 fn counter() -> Ticks {
-    Ticks(NOW.get())
+    Ticks(NOW.fetch_add(0, SeqCst))
 }
 struct Machine<const SHIPS: bool> {
     world: Arc<World<SHIPS>>,
@@ -58,7 +65,6 @@ impl<const SHIPS: bool> Clone for Machine<SHIPS> {
 impl<const SHIPS: bool> Machine<SHIPS> {
     /// The counter and the wall clock show 0.
     fn new() -> Self {
-        NOW.set(0);
         let host = a_wall();
         let wall: Wall<SHIPS> = std::boxed::Box::leak(std::boxed::Box::new(Sleepers::new(
             Times { hz: HZ, wall: host },
@@ -83,7 +89,7 @@ impl<const SHIPS: bool> Machine<SHIPS> {
     }
     /// So late is it now, and whatever alarm is due rings. One ring may set another alarm, which may be due as well.
     fn it_is(&self, now: u64) {
-        NOW.set(now);
+        NOW.swap(now, SeqCst);
         for _ in 0..2 {
             for cpu in [0, 1] {
                 self.world.clock(cpu).tick(&mut top(), Ticks(now));
@@ -125,27 +131,25 @@ impl<const SHIPS: bool> Machine<SHIPS> {
             "the host still has to say that its clock was set"
         );
         for cpu in [0, 1] {
-            let next = self.world.clock(cpu).tick(&mut top(), Ticks(NOW.get()));
+            let next = self.world.clock(cpu).tick(&mut top(), counter());
             assert_eq!(next, None, "an alarm is set, and nobody sleeps")
         }
     }
 }
 const EARLY: &str = "it wakes before the clock shows its time";
 
-/// One sleeps until 9 on the other CPU, and then this one until 5.
+/// One sleeps until 9 on the other CPU, and this one until 5. It's 5 for as long as this one sleeps.
 fn earlier<const SHIPS: bool>() {
     let it = Machine::<SHIPS>::new();
     let later = go!([it] {
         has_the_second_clock();
         it.sleeps(0, 9)
     });
-    let time = go!([it] {
-        it.it_is(5);
-        it.it_is(9)
-    });
+    let time = go!([it] it.it_is(5));
     it.sleeps(1, 5);
-    join(later);
     join(time);
+    it.it_is(9);
+    join(later);
     it.is_over()
 }
 /// One sleeps until 100, and nobody comes or leaves. At 5 the clock is set to show 100.
@@ -274,25 +278,75 @@ fn last_leaves<const SHIPS: bool>() {
     drop(bell);
     it.is_over()
 }
-/// The alarm rings at the first CPU for 5. The second CPU has taken that sleeper back meanwhile. It lets it sleep until 1,000, and takes it back
-/// again.
-fn last_leaves_beside_a_ring<const SHIPS: bool>() {
+/// One sleeps until 5 and another one until 9. At 5, and before the alarm rings, the second one is taken back. That hold changes nothing for the
+/// first one, but it has read the clock anew. So the first one goes with it.
+fn leaves_as_one_is_due<const SHIPS: bool>() {
     let it = Machine::<SHIPS>::new();
-    let (bell, _) = it.has_a_bell(5);
+    let [(first, rung), (second, _)] = [it.has_a_bell(5), it.has_a_bell(9)];
+    NOW.swap(5, SeqCst);
+    assert_eq!(it.wall.gate().withdraw(&mut top(), &second.node), None);
+    drain();
+    assert_eq!(rung.load(SeqCst), 1, "it's due, and sleeps on");
+    drop((first, second));
+    it.is_over()
+}
+/// The alarm rings at the first CPU for 5. The second CPU has taken that sleeper back meanwhile, and lets it sleep until 100. That sets the alarm
+/// at its own clock. Then the clock is set to show 100, and the late ring lets the sleeper go.
+fn last_goes_with_a_late_ring<const SHIPS: bool>() {
+    let it = Machine::<SHIPS>::new();
+    let (bell, rung) = it.has_a_bell(5);
     let other = go!([it, bell] {
         has_the_second_clock();
-        let takes_back = || {
-            // The ring may have been faster.
-            let _it_was = it.wall.gate().withdraw(&mut top(), &bell.node);
-            drain()
-        };
-        takes_back();
-        it.enrols(&bell, 1_000);
-        takes_back();
+        // The ring may have been faster.
+        let _it_was = it.wall.gate().withdraw(&mut top(), &bell.node);
+        drain();
+        it.enrols(&bell, 100);
+        it.is_set(95);
+        drain();
         drop(bell)
     });
     it.it_is(5);
-    drop(bell);
     join(other);
+    drain();
+    assert!(
+        rung.load(SeqCst) > 0,
+        "it sleeps on although its time has come"
+    );
+    drop(bell);
+    it.is_over()
+}
+/// One sleeps until 4 and two until 5. At 5 a hold begins, and in its middle the first one is killed. It still stands in the queue, and to find
+/// that out is a look too. So only one of the others goes with this hold.
+fn gone_costs_a_look<const SHIPS: bool>() {
+    let it = Machine::<SHIPS>::new();
+    let bells = [it.has_a_bell(5), it.has_a_bell(5)];
+    let have_rung = || bells.iter().map(|(_, rung)| rung.load(SeqCst)).sum::<u32>();
+    let has_come = Arc::new(AtomicU32::new(0));
+    let one = go!([it, has_come] {
+        let me = it.world.me(0);
+        // This runs in the hold that queues it.
+        let comes = |_: &mut Its<SHIPS>, _: &mut At<'_, _>| {
+            // If its time has come by then, it goes at once.
+            has_come.store(u32::from(counter() < Ticks(4)), SeqCst);
+            Ok::<_, Infallible>(())
+        };
+        let Ok(ended) = it.wall.gate().wait_unless(&mut top(), &me, WallTime(4), Until::default(), comes);
+        assert!(matches!(ended, Ok(()) | Err(Ended::Killed(_))), "{ended:?}")
+    });
+    NOW.swap(5, SeqCst);
+    let was_there = it.wall.gate().with(&mut top(), |_, at| {
+        it.world.word[0].kill(at);
+        has_come.load(SeqCst) == 1
+    });
+    drain();
+    if was_there {
+        assert_eq!(have_rung(), 1, "one hold looks at two")
+    }
+    for later in [50_005, 100_005] {
+        it.it_is(later)
+    }
+    assert_eq!(have_rung(), 2, "some sleep on");
+    join(one);
+    drop(bells);
     it.is_over()
 }
