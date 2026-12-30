@@ -4,7 +4,7 @@
 //! in `carrick-kernel` can run this very file, by its path. Whatever this takes from its own crate comes through the first `use`,
 //! and the model has something there that goes by the same name.
 use super::{
-    about::{About, Memory, OfTheMemory},
+    about::{About, ExePath, Memory, OfTheMemory},
     fewer_in_the_model,
     signal::{self, FromAChild, ItsPlace, Message, Nth, Numbered, Sender, Sent},
     tests_beside, wrong,
@@ -1440,7 +1440,7 @@ impl<S: Sys> Member<S> {
         &self,
         at: &mut At<'_, Top>,
         way_back: Option<UserVa>,
-        exe: Option<crate::about::ExePath<S>>,
+        exe: Option<ExePath<S>>,
     ) -> Result<Ref<OfTheMemory<S>>, TakeError> {
         OfTheMemory::new(at, &self.all.memories, way_back, exe)
     }
@@ -4464,7 +4464,7 @@ impl<S: Sys> Family<S> {
         at: &mut At<'_, Drain>,
         target: ProcNamed,
         asker_pid: Option<Pid>,
-    ) -> Result<crate::about::ExePath<S>, ProcReadRefused> {
+    ) -> Result<ExePath<S>, ProcReadRefused> {
         self.known.with(at, |known, at| {
             let checked = known.check_named(target).ok_or(ProcReadRefused::Gone)?;
             let about = Self::proc_may_read(at, &checked, asker_pid, ProcLook::Exe)?;
