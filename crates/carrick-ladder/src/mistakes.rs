@@ -470,6 +470,8 @@ carrick_wire::mistakes! {
     APartLosesOne => ["carrick-ladder every_mistake_is_in_one_part" says "times instead of once"];
     /// The slowest tests come in one part, and everybody waits for that one.
     TheSlowOnesMeet => ["carrick-ladder every_mistake_is_in_one_part" says "the slow ones meet"];
+    /// The longest test has as long as all others, and a slow machine ends it.
+    NobodyMayTakeLonger => ["carrick-ladder a_long_test_has_a_longer_limit" says "may take"];
     /// A test fails with nothing planted, and everybody waits until all others have run too.
     ABrokenTestStopsNobody => ["carrick-ladder a_test_that_is_broken_anyway_ends_the_run" says "nobody runs after it"];
     /// CI starts fewer parts than there are, and nobody tries what the others have.
