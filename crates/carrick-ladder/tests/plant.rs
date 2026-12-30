@@ -7,10 +7,10 @@ use carrick_ladder::lanes::{LANES, Lane, misplaced};
 use carrick_ladder::named;
 use carrick_ladder::part::Part;
 use carrick_ladder::plant::{
-    How, Ran, Report, Schedule, Slow, TestBinary, Took, WAITS, by_first_test, check,
-    check_scheduled, errors_of, forgotten, left_to_nobody, list_tests, listed, parse_artifacts,
-    parse_package_ids, parse_test_list, parts_missing, run_built, share, slow_no_more,
-    symbol_links_vm, test_uses_vm, uses_vm, watch,
+    How, LONGER, Ran, Report, Schedule, Slow, TestBinary, Took, WAITS, by_first_test, check,
+    check_scheduled, errors_of, forgotten, left_to_nobody, limit_of, list_tests, listed,
+    long_no_more, parse_artifacts, parse_package_ids, parse_test_list, parts_missing, run_built,
+    share, slow_no_more, symbol_links_vm, test_uses_vm, uses_vm, watch,
 };
 use carrick_ladder::programs::TargetArch;
 use carrick_ladder::reach::refused_calls;
@@ -2102,6 +2102,31 @@ fn every_mistake_is_in_one_part() {
     let renamed = slow_no_more(&all[..5], SLOW);
     assert_eq!(renamed.len(), 1, "{renamed:?}");
     assert!(renamed[0].contains("\"p four\""), "{renamed:?}");
+}
+
+/// A test that takes nearly as long as all may take has a longer limit of its own, for as long as a mistake names it. A renamed one would
+/// have the usual one again, and nobody would notice.
+#[test]
+fn a_long_test_has_a_longer_limit() {
+    const USUAL: Duration = Duration::from_secs(300);
+    for (test, times) in LONGER {
+        assert!(*times > 1, "{test} needs no line");
+        assert_eq!(
+            limit_of(test, USUAL),
+            USUAL * *times,
+            "how long {test} may take"
+        );
+    }
+    assert_eq!(limit_of("carrick-ladder another", USUAL), USUAL);
+    let (first, _) = LONGER[0];
+    let names = [Witness {
+        test: first,
+        says: SAYS,
+        only_on: None,
+    }];
+    let all = [planted("a::A", Box::leak(Box::new(names)))];
+    assert_eq!(long_no_more(&all, &LONGER[..1]), [""; 0]);
+    assert_eq!(long_no_more(&[], &LONGER[..1]).len(), 1, "nobody names it")
 }
 
 /// The slowest first tests are what `SLOW` is made from. A mistake's time counts for its first test alone.

@@ -272,6 +272,11 @@ pub const NEEDS_CHECKS: &[NeedsChecks] = &[
         says: NOBODY_COUNTS,
     },
     NeedsChecks {
+        test: "carrick-ladder nothing_is_left_after_two_thousand_clones",
+        why: COUNTS,
+        says: NOBODY_COUNTS,
+    },
+    NeedsChecks {
         test: "carrick-ladder threads_leave_nothing::two_thousand_are_killed",
         why: COUNTS,
         says: NOBODY_COUNTS,
