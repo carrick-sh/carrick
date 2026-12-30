@@ -202,3 +202,6 @@ pub trait Sys: Platform {
 /// that object waits. If the kernel's lock is held around it, its steps count for both. On a machine of today the limit is about 15 us.
 /// The most that we know of is 4,885: a fork copies 64 of 524,288 descriptors.
 pub const STEPS_IN_ONE_HOLD: u32 = 6_000;
+/// So many of these steps is it to look at one who waits at a gate: that takes about 15 ns, and a step 2.5. So those who wait count towards
+/// [`STEPS_IN_ONE_HOLD`] too.
+pub const STEPS_OF_A_LOOK: u32 = 6;

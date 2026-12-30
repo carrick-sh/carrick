@@ -15,11 +15,13 @@ use crate::{
 use carrick_arch::{
     Arch, CpuHead, CpuId, HaltCode, KernelStack, LockOf, OwnerCount, SavedSp, Ticks,
 };
-use carrick_mem::{Memory, Pocket, PocketSize, Ref, STEPS_IN_ONE_HOLD, Space, Sys};
+use carrick_mem::{
+    Memory, Pocket, PocketSize, Ref, STEPS_IN_ONE_HOLD, STEPS_OF_A_LOOK, Space, Sys,
+};
 use carrick_sync::{
-    AlarmIs, AskFor, At, ChangeL, Clock, Counts, CpuL, Current, Drain, DrainList, Keep, Keeps, Law,
-    Level, Locked, MaySleep, MembersL, OnCpu, Owed, Platform, RawLock, Spin, SpinLock, TimerL,
-    Timers, Top, Words, is_apart,
+    AlarmIs, AskFor, At, ChangeL, Clock, CpuL, Current, Drain, DrainList, Keep, Keeps, Law, Level,
+    Locked, MaySleep, MembersL, OnCpu, Owed, Platform, RawLock, Spin, SpinLock, TimerL, Timers,
+    Top, WhichWork, Words, is_apart,
 };
 #[cfg(carrick_planted)]
 use carrick_wire::ForAPage;
@@ -530,8 +532,7 @@ impl<A: Arch> Sys for Real<A> {
     }
     fn step() {
         if cfg!(debug_assertions) {
-            let steps = &Desk::<A>::here().steps;
-            steps.set(steps.get().saturating_add(1))
+            Desk::<A>::here().goes_on_by(1)
         }
     }
     fn has_an_object() -> bool {
@@ -714,7 +715,10 @@ unsafe impl<A: Arch> Platform for Real<A> {
     }
     fn looks_at_one() {
         if cfg!(debug_assertions) {
-            A::looks_at_one()
+            A::looks_at_one();
+            if !wrong!(ALookIsNoStep) {
+                Desk::<A>::here().goes_on_by(STEPS_OF_A_LOOK)
+            }
         }
     }
     fn stumbles(what: Stumble) -> bool {
@@ -2473,7 +2477,7 @@ pub(crate) fn usage<A: Arch>(account: &Account, at: &mut At<'_, Drain>) -> Usage
 /// See [`bells::sets`].
 pub(crate) fn sets_goal<A: Arch>(
     account: &Account,
-    of: Counts,
+    of: WhichWork,
     ask: AskFor,
     at: &mut At<'_, TimerL>,
 ) {
@@ -2821,6 +2825,10 @@ pub(crate) struct Desk<A: Arch> {
     slice_ticks: Ticks,
 }
 impl<A: Arch> Desk<A> {
+    /// Bare: a count of steps.
+    fn goes_on_by(&self, steps: u32) {
+        self.steps.set(self.steps.get().saturating_add(steps))
+    }
     /// # Safety
     /// As for [`ThisCpu::install`]. `place` is this CPU's in a row of desks, which has one for each CPU, the first CPU's first.
     pub(crate) unsafe fn install(

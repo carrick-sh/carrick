@@ -15,7 +15,7 @@ use crate::{
     worked::{Account, Leaves, Share},
 };
 use carrick_sync::{
-    At, Counts, Drain, Law, Level, Locked, Meter, Node, Observer, Rang, SignalsL, TimerL,
+    At, Drain, Goal, Law, Level, Locked, Meter, Node, Observer, Rang, SignalsL, TimerL, WhichWork,
 };
 use carrick_wire::{CpuId, Ticks};
 use loom::sync::{
@@ -133,9 +133,17 @@ impl<const SHIPS: bool> Machine<SHIPS> {
     fn asks(&self, n: usize, who: &Ref<Waits<SHIPS>>, when: u64) {
         who.set.with(&mut top(), |set, at| {
             set.0 = Some(Ticks(when));
-            let gate = self.bells.gate(Counts::All);
-            let ask = gate.enrol_for::<Waits<SHIPS>, _>(at, who, |who| &who.node, Ticks(when));
-            sets(at, &self.on(n), &self.account, Counts::All, ask)
+            let gate = self.bells.gate(WhichWork::All);
+            let ask = gate.enrol_for::<Waits<SHIPS>, _>(
+                at,
+                who,
+                |who| &who.node,
+                Goal {
+                    of: WhichWork::All,
+                    when: Ticks(when),
+                },
+            );
+            sets(at, &self.on(n), &self.account, WhichWork::All, ask)
         })
     }
     /// All CPUs have done what they were about to. Now nothing comes but what somebody has been called for, and what a CPU has reckoned.
@@ -152,7 +160,7 @@ impl<const SHIPS: bool> Machine<SHIPS> {
             .usage(&self.account, || self.now.get())
             .time
             .all();
-        let goal = self.account.goals.at(Counts::All);
+        let goal = self.account.goals.at(WhichWork::All);
         let Some(Ticks(first)) = first else {
             assert!(goal.is_none(), "the goal stays at a time that is over");
             return;
@@ -178,7 +186,7 @@ impl<const SHIPS: bool> Machine<SHIPS> {
         for who in waiting {
             who.set.with(&mut top(), |set, at| {
                 set.0 = None;
-                let _it_has_rung = self.bells.gate(Counts::All).withdraw(at, &who.node);
+                let _it_has_rung = self.bells.gate(WhichWork::All).withdraw(at, &who.node);
             })
         }
     }

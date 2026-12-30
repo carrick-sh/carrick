@@ -308,7 +308,7 @@ fn killed_with_a_change<const SHIPS: bool>() {
     assert_eq!(long(&row), 0, "somebody is still in line")
 }
 /// The first in line has the change of its memory, and something to finish. A frame comes at any moment, maybe between two parts. It gets that
-/// frame, whatever it's at, and the second one gets it from the first.
+/// frame, goes on, and does the other part later. The second one gets the frame from the first.
 fn the_first_in_line_has_a_rest<const SHIPS: bool>() {
     let (w, row) = (World::<SHIPS>::new(), gate(Row::default()));
     let change = Arc::new(Mutex::<(), ChangeL, Loom<SHIPS>>::new(()));
@@ -317,7 +317,10 @@ fn the_first_in_line_has_a_rest<const SHIPS: bool>() {
         let got = change.with_prompt(&mut top(), &w.me(0), |_, at| {
             let done = has_to_finish::<SHIPS>(2);
             let got = stands(&row, at, &w.me(0), Hears::EachKill);
-            assert_eq!(done.load(std::sync::atomic::Ordering::Relaxed), 2, "how many parts are done");
+            let how_many = || done.load(std::sync::atomic::Ordering::Relaxed);
+            assert!(how_many() >= 1, "it slept before it had done a part");
+            finishes::<_, Loom<SHIPS>>(at);
+            assert_eq!(how_many(), 2, "how many parts are done");
             got
         });
         frees(&row, 1);

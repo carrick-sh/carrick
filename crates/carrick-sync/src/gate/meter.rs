@@ -8,7 +8,7 @@ use core::{cmp::Ordering, fmt};
 
 /// Whose time a [`Meter`] counts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Counts {
+pub enum WhichWork {
     /// All that a process has used.
     All,
     /// Only its programs' own instructions.
@@ -17,29 +17,38 @@ pub enum Counts {
 /// So much has been used, and somebody waited for that.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Rang {
-    pub of: Counts,
+    pub of: WhichWork,
     pub used: Ticks,
 }
+/// What somebody waits for. It says whose time that is, because the gate doesn't: each process has two gates, and pays for what is in there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Goal {
+    pub of: WhichWork,
+    /// So much has to be used.
+    pub when: Ticks,
+}
 /// How much has been used, as the last look has said.
-pub struct Meter(Rang);
+pub struct Meter(Ticks);
 impl State for Meter {
     type Shared = ();
-    /// So much has to be used.
-    type Want = Ticks;
+    type Want = Goal;
     type Got = Rang;
     const NAME: &'static str = "CPU time that is used";
     /// So nobody enrols but with [`Gate::enrol_for`], and no thread waits here without a deadline.
     const TELLS_THE_TIME: bool = true;
     /// The least comes first.
     const SORTED: bool = true;
-    fn cmp_want(a: &Ticks, b: &Ticks) -> Ordering {
-        a.cmp(b)
+    fn cmp_want(a: &Goal, b: &Goal) -> Ordering {
+        a.when.cmp(&b.when)
     }
-    fn ready(&self, _: &(), when: &Ticks) -> bool {
-        self.0.used >= *when
+    fn ready(&self, _: &(), goal: &Goal) -> bool {
+        self.0 >= goal.when
     }
-    fn take(&mut self, _: &(), _: &Ticks) -> Rang {
-        self.0
+    fn take(&mut self, _: &(), goal: &Goal) -> Rang {
+        Rang {
+            of: goal.of,
+            used: self.0,
+        }
     }
 }
 pub type Meters<P> = Gate<Meter, TimerL, P>;
@@ -48,8 +57,8 @@ pub type Meters<P> = Gate<Meter, TimerL, P>;
 pub struct AskFor(pub Ticks);
 impl<P: Platform> Meters<P> {
     /// Nothing has been used yet.
-    pub fn of(of: Counts) -> Self {
-        Gate::new(Meter(Rang { of, used: Ticks(0) }))
+    pub fn unused() -> Self {
+        Gate::new(Meter(Ticks(0)))
     }
     /// The owner hears once so much has been used. As with a [`Timer`](crate::Timer), it has a lock around each call here, and a call for an old
     /// time may come late. So it looks again at what it waits for.
@@ -58,10 +67,10 @@ impl<P: Platform> Meters<P> {
         at: &mut At<'_, H>,
         owner: &O::Ref,
         node: fn(&O) -> &Node<Meter, TimerL, P>,
-        when: Ticks,
+        goal: Goal,
     ) -> AskFor {
-        node(owner).enrol::<O, H>(at, owner.clone(), self, when);
-        AskFor(when)
+        node(owner).enrol::<O, H>(at, owner.clone(), self, goal);
+        AskFor(goal.when)
     }
     /// For the idle check: each object that waits here is shown to `f`, and what it waits for is in `out`. So whoever has enrolled one needn't show
     /// it himself.
@@ -86,11 +95,11 @@ impl<P: Platform> Meters<P> {
     /// enrols just then asks for a look, and hears from that one.
     pub fn has_used<H: Level>(&self, at: &mut At<'_, H>, used: Ticks) -> Option<AskFor> {
         self.hold_raw(at, |w, at| {
-            w.state.0.used = used;
+            w.state.0 = used;
             w.settle(&self.shared, at);
             let first = w.queue.first()?;
             // SAFETY: we hold the lock, and it is in our queue.
-            Some(AskFor(unsafe { first.waiter().1 }))
+            Some(AskFor(unsafe { first.waiter().1.when }))
         })
     }
 }

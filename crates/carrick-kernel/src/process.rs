@@ -13,8 +13,8 @@ use carrick_mem::{
     gives_soon,
 };
 use carrick_sync::{
-    At, ContainerL, Counts, Current, Drain, Ended, Gate, Killed, Level, Locked, MembersL, Meter,
-    Node, ObjectL, Observer, Spin, State, Ticks, TimerL, Top, Until,
+    At, ContainerL, Current, Drain, Ended, Gate, Goal, Killed, Level, Locked, MembersL, Meter,
+    Node, ObjectL, Observer, Spin, State, Ticks, TimerL, Top, Until, WhichWork,
 };
 use carrick_wire::{Count, End, How, Noted, PersonalityName, StartError, check, must, stop, wrong};
 
@@ -141,7 +141,12 @@ impl<S: Sys> Process<S> {
     }
     /// The node of [`Kernel::enrol_for`] waits for nothing afterwards. Whoever ends a process takes all of them off before its last thread has
     /// gone: the gate goes with the process.
-    pub fn forgets<H: Level>(&self, at: &mut At<'_, H>, of: Counts, node: &Node<Meter, TimerL, S>) {
+    pub fn forgets<H: Level>(
+        &self,
+        at: &mut At<'_, H>,
+        of: WhichWork,
+        node: &Node<Meter, TimerL, S>,
+    ) {
         let _it_was_too_late = self.bells.gate(of).withdraw(at, node);
     }
     /// Anyone who has a `Ref` may. The first one wins, and its code is 0.
@@ -659,13 +664,13 @@ impl<S: Sys> Kernel<S> {
         process: &Process<S>,
         owner: &O::Ref,
         node: fn(&O) -> &Node<Meter, TimerL, S>,
-        of: Counts,
+        of: WhichWork,
         when: Ticks,
     ) {
         let ask = process
             .bells
             .gate(of)
-            .enrol_for::<O, H>(at, owner, node, when);
+            .enrol_for::<O, H>(at, owner, node, Goal { of, when });
         (self.sched.sets_goal)(&process.account, of, ask, &mut at.lend())
     }
     /// All that this process has used, until now. It may have ended.
@@ -1232,6 +1237,11 @@ impl<S: Sys> OldSpace<S> {
             still = space.owners().becomes_another(at, self.then)
         }
         if wrong!(AnOldSpaceIsKept) {
+            // Its count goes all the same. Or the picker may choose this memory, which nobody has any more, and wait for it for ever. Then it's
+            // luck whether the test ends: it depends on who finds that there is none left, an `execve` or a page fault.
+            if let Some(space) = &space {
+                space.owners().closes(at)
+            }
             let _for_ever = ManuallyDrop::new(space);
         } else if let Some(space) = space {
             if wrong!(AnExecCountsNoSpaceThatStays) {

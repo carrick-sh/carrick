@@ -13,7 +13,7 @@ use crate::{
 use carrick_arch::*;
 use carrick_mem::{Memory, Pocket, PocketSize, Ref, Sys};
 use carrick_sync::{
-    Alerts, Apart, At, ChangeL, Counts, Current, Drain, Keep, MembersL, SpinLock, Word,
+    Alerts, Apart, At, ChangeL, Current, Drain, Keep, MembersL, SpinLock, WhichWork, Word,
 };
 use carrick_wire::{Atomics, Count, Reply, Request, Seed, SlotId, SlotTable, TraceRing, WallClock};
 use loom::{
@@ -103,7 +103,7 @@ pub fn it_is(now: Ticks) {
 /// here: `bells.rs` has that.
 pub fn has_worked<const SHIPS: bool>(process: &Process<Loom<SHIPS>>, used: Ticks) {
     WORKED.set(WORKED.get().max(used));
-    for of in [Counts::All, Counts::Program] {
+    for of in [WhichWork::All, WhichWork::Program] {
         let _next = process.bells.gate(of).has_used(&mut top(), used);
     }
 }
