@@ -4,6 +4,7 @@
 //! Each time the sleeper is asleep before anybody does anything about it.
 use super::cuts::{SORTS, USR1, number};
 use super::sleeping::{HZ, InTime, somebody_comes};
+use super::threads::THIRD;
 use super::*;
 
 const EPOLL_CREATE1: u64 = 291;
@@ -202,6 +203,56 @@ fn a_handler_ends_a_wait_for_a_set() {
             all.ends();
             let end = one.goes_through(&all, begins, &[FIRST, SECOND]);
             assert_eq!(end, (EXITED, Gaps::NONE), "{sort}")
+        }
+        stop(one.host)
+    })
+}
+/// A process stops while its thread waits for a set. As it goes on, the call says EINTR *(record: `epollstopcont`)*, also if a byte has come
+/// meanwhile, or if its time is over by then: Linux 6.12 says so too, asked in Docker. The byte is there for the next call.
+#[test]
+fn a_stop_ends_a_wait_for_a_set() {
+    /// One second.
+    const TIME: u32 = 1_000;
+    alone("epolls::a_stop_ends_a_wait_for_a_set", || {
+        let mut one = OneByOne::new();
+        for (time, comes) in [
+            (FOR_EVER, false),
+            (FOR_EVER, true),
+            (TIME, false),
+            (TIME, true),
+        ] {
+            let mut all = Family::new();
+            let sleeper = all.here();
+            all.asks_for_events(ROOM, time, Errno::EINTR.into());
+            all.hears_of(FROM, EPOLLIN);
+            all.ends();
+            let begins = all.here();
+            all.has_a_set();
+            all.adds_to_the_set(FROM, EPOLLIN);
+            all.forks(sleeper, 2);
+            all.comes_to(FIRST);
+            all.does([KILL, 2, number(Signal::SIGSTOP)]);
+            all.waits_for_a_stop(2, stopped_by(Signal::SIGSTOP));
+            if comes {
+                all.gives()
+            }
+            all.comes_to(SECOND);
+            all.does([KILL, 2, number(Signal::SIGCONT)]);
+            all.comes_to(THIRD);
+            if !comes {
+                all.gives()
+            }
+            all.waits_for_a_good_one(2);
+            all.ends();
+            // The time of one second is over while it stands.
+            let places = [
+                (FIRST, Ticks(0)),
+                (SECOND, Ticks(2 * HZ)),
+                (THIRD, Ticks(0)),
+            ];
+            let end = one.goes_through_in_time(&all, begins, &places);
+            let name = format!("for {time} ms, and a byte comes meanwhile: {comes}");
+            assert_eq!(end, (EXITED, Gaps::NONE), "{name}")
         }
         stop(one.host)
     })

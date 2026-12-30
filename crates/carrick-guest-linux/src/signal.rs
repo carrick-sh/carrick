@@ -197,7 +197,7 @@ pub(crate) fn waits<S: Sys, T>(
 pub(crate) enum BehindAStop {
     /// It waits on.
     GoesOn,
-    /// It ends there with [`OrStood::Stood`], because its caller has something to do before it's made again.
+    /// It ends there with [`OrStood::Stood`], because its caller has something to do before it's made again, or before it's over.
     IsMadeAgain,
 }
 /// Why a wait has ended without what it waited for.
