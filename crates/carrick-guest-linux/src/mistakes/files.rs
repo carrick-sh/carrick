@@ -49,9 +49,7 @@ carrick_wire::mistakes! {
     /// A handler ends a `ppoll` whose process stood meanwhile, and what is left of the time is measured only then.
     AHandlersStopCounts => ["carrick-ladder poll_lists::a_stop_holds_up_the_time_of_a_ppoll" says "how the parent ended"];
     /// A `ppoll` can't write what is left of its time, and is made again behind a stop all the same.
-    ACallBegunAgainHasItsWholeTime => [
-        "carrick-ladder cases_that_run_already" says "stop_short-ppoll: not as on Linux",
-        "carrick-ladder cases_that_run_already" says "stop_short-select: not as on Linux"];
+    ACallBegunAgainHasItsWholeTime => ["carrick-ladder cases_that_run_already" says "stop_short-ppoll: not as on Linux"];
     /// `ppoll` says that all of its time is left, however long it slept.
     APollSaysItsWholeTime => ["carrick-ladder poll_lists::a_wake_leaves_the_time_as_it_was"
         says "how the parent ended"];
