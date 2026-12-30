@@ -185,7 +185,8 @@ impl<T: State, L: Spin, P: Platform> Node<T, L, P> {
                 old
             });
             if !lawless && goes {
-                w.settle(gate.shared(), at);
+                // SAFETY: it has just joined, and nothing below uses it.
+                unsafe { w.goes_as_it_comes(gate.shared(), at, NonNull::from(&self.place)) }
             }
             (true, old)
         });

@@ -23,6 +23,10 @@ use core::{
 
 #[cfg(test)]
 pub(crate) mod looks;
+mod rounds;
+pub(crate) use rounds::RoundNr;
+use rounds::rounds;
+pub use rounds::{A_PORTION, OnlyLooks, Round, Rounds};
 
 /// Whether a gate's queue still holds any waiter when a hold ends.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -55,7 +59,7 @@ enum Stand {
 pub trait State: Send + 'static {
     /// Atomic state kept beside the gate's lock so fast paths can read or update it without taking the lock.
     /// Most states keep all their data inside `self` and use `()`.
-    type Shared: Sync + Default;
+    type Shared: Sync + Default + 'static;
     type Want: Copy + Debug + Send;
     type Got: Send;
     const NAME: &'static str;
@@ -241,6 +245,8 @@ impl<T: State, L: Spin, P: Platform> Waiting<T, L, P> {
         unsafe { place.inner(|i| i.waiter = Some((who, want))) };
         // SAFETY: the caller's.
         unsafe { self.link(home, place, want) }
+        // SAFETY: it has just joined.
+        unsafe { self.has_looked(&home.shared, place) }
         if matches!(who, Who::Object(_)) {
             self.queue.knows(place)
         }
@@ -408,8 +414,16 @@ impl<T: State, L: Spin, P: Platform> Waiting<T, L, P> {
         self.queue.has(place)
     }
 
-    /// The law: nobody is left waiting for something that is already true.
+    /// The law: nobody is left waiting for something that is already true. Whoever changes a state that [`OnlyLooks`] sees to that in
+    /// [rounds](Gate::changes), and no other hold changes it.
     pub(crate) fn settle(&mut self, shared: &T::Shared, at: &mut At<'_, L>) {
+        #[cfg(carrick_planted)]
+        let is_late = self.catches_up;
+        #[cfg(not(carrick_planted))]
+        let is_late = false;
+        if rounds(shared).is_some() && !is_late {
+            return;
+        }
         #[cfg(carrick_planted)]
         if self.late || core::mem::take(&mut self.lawless) {
             return;
@@ -601,11 +615,20 @@ impl<T: State, L: Spin, P: Platform> Waiting<T, L, P> {
         let (mut next, mut before) = (self.queue.first(), None);
         let mut long = 0;
         let mut before_want = None;
+        let mut all_have_looked = false;
         while let Some(place) = next {
             // SAFETY: we hold the lock, and it is in our queue.
             let (_, want) = unsafe { place.waiter() };
             let first = self.queue.first().is_some_and(|f| ptr::eq(f, place));
-            let overlooked = self.state.ready_for_audit(shared, &want) && (!T::FIFO || first);
+            let is_old = self.is_old(shared, place);
+            check(
+                !(is_old && all_have_looked),
+                "I16: an old one stands behind one who has looked",
+            );
+            all_have_looked = !is_old;
+            // Whoever made the change is on the way to all that are old.
+            let overlooked =
+                !is_old && self.state.ready_for_audit(shared, &want) && (!T::FIFO || first);
             check(!overlooked, "I2: somebody waits for what is there");
             let due = as_ticks::<T>(&want);
             check(before <= due, "I2: a clock's queue is out of order");
@@ -977,12 +1000,17 @@ impl<T: State, L: Spin, P: Platform> Gate<T, L, P> {
     pub fn others_want_it(&self, at: &At<'_, L>) -> bool {
         self.inner.others_want_it(at)
     }
-    /// Looks at or changes the state. Waiters it satisfies are granted before the lock opens.
+    /// Looks at or changes the state. Waiters it satisfies are granted before the lock opens. Where everybody [only looks](OnlyLooks), this
+    /// isn't for anybody.
     pub fn with<H: Level, R>(
         &self,
         at: &mut At<'_, H>,
         f: impl FnOnce(&mut T, &mut At<'_, L>) -> R,
     ) -> R {
+        check(
+            rounds(&self.shared).is_none(),
+            "a gate where everybody only looks is changed in rounds",
+        );
         let r = self.hold(at, |w, at| f(&mut w.state, at));
         #[cfg(carrick_planted)]
         if wrong!(GrantOutsideLock) {

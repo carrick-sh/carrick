@@ -68,4 +68,9 @@ carrick_wire::mistakes! {
     ThePipesEndIsNoNews => ["carrick-ladder a_pipe_says_how_often_there_was_news" says "nobody writes any more"];
     /// Whoever hears that bytes have come takes the news along. So whoever only watches leaves a reader behind it asleep.
     WhoeverHearsTakesTheNews => ["carrick-kernel model::pipes::many::a_poller_beside_a_reader" says "a thread sleeps for ever"];
+    /// A write fills a pipe, and sleeps for a reader. That one stands behind the first who watch, and nobody has looked at it yet.
+    TheRestComesAfterTheCall => ["carrick-ladder poll_lists::a_long_write_reaches_a_reader_behind_many" says "a thread sleeps that should have gone on"];
+    /// The last writer goes, and many watch the pipe. Only the first few hear of it.
+    APipesEndForgetsTheRest => ["carrick-ladder poll_lists::a_closed_pipe_reaches_all_who_watch" says "a thread sleeps that should have gone on",
+        "carrick-ladder poll_lists::a_program_ends_and_reaches_all_who_watch" says "a thread sleeps that should have gone on"];
 }

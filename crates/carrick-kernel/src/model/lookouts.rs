@@ -17,8 +17,8 @@ use crate::{
 use carrick_arch::Pages;
 use carrick_mem::{PocketSize, Pool, Pooled, Ref, Sys, Tally};
 use carrick_sync::{
-    At, Current, Drain, DrainList, Gate, Node, ObjectL, Platform, Prompt, SizeL, State, Until,
-    WatchL,
+    At, Current, Drain, DrainList, Gate, Node, ObjectL, OnlyLooks, Platform, Prompt, Rounds, SizeL,
+    State, Until, WatchL,
 };
 use std::boxed::Box;
 
@@ -40,6 +40,9 @@ crate::scenarios! {
     a_lookout_that_is_watched_for_news = a_lookout_that_is_watched_for_news::<SHIPS>, None;
     something_comes_as_the_inner_one_is_asked = something_comes_as_the_inner_one_is_asked::<SHIPS>, Some(2);
     what_it_takes_counts = what_it_takes_counts::<SHIPS>, Some(2);
+    one_in_line_is_behind_a_portion = one_in_line_is_behind_a_portion::<SHIPS>, Some(2);
+    an_edge_is_behind_a_portion = an_edge_is_behind_a_portion::<SHIPS>, Some(2);
+    a_grant_comes_after_the_end_of_an_entry = a_grant_comes_after_the_end_of_an_entry::<SHIPS>, Some(2);
     killed_between_two_parts = killed_between_two_parts::<SHIPS>, Some(2);
     a_thing_ends_between_two_parts = a_thing_ends_between_two_parts::<SHIPS>, Some(2);
     each_finishes_its_own = each_finishes_its_own::<SHIPS>, Some(2);
@@ -50,19 +53,23 @@ crate::scenarios! {
 
 type S<const SHIPS: bool> = Loom<SHIPS>;
 
+#[derive(Clone, Copy, PartialEq)]
 struct Toy {
     there: There,
     news: Times,
 }
+impl OnlyLooks for Toy {
+    const A_PORTION: usize = 1;
+}
 impl State for Toy {
-    type Shared = ();
+    type Shared = Rounds;
     type Want = Awaits;
     type Got = ();
     const NAME: &'static str = "a thing of the model";
-    fn ready(&self, _: &(), awaits: &Awaits) -> bool {
+    fn ready(&self, _: &Rounds, awaits: &Awaits) -> bool {
         awaits.is_met(self.there, self.news)
     }
-    fn take(&mut self, _: &(), _: &Awaits) {}
+    fn take(&mut self, _: &Rounds, _: &Awaits) {}
 }
 /// The model brings it soon.
 impl Prompt for Toy {}
@@ -74,16 +81,20 @@ fn nothing_there<const SHIPS: bool>() -> Its<SHIPS> {
         news: Times::default(),
     })))
 }
-/// What a write does. This CPU hears of it at its next drain point.
+fn changes<const SHIPS: bool>(at: Its<SHIPS>, f: impl FnOnce(&mut Toy)) {
+    let round = at.changes(&mut top(), f);
+    at.goes_on(&mut top(), round)
+}
+/// What a write does. This CPU hears of it at its next drain point, and that's before the next portion.
 fn comes<const SHIPS: bool>(at: Its<SHIPS>) {
-    at.with(&mut top(), |toy, _| {
+    changes(at, |toy| {
         toy.there = There::Something;
         toy.news.once_more()
     })
 }
 /// What a read of everything does.
 fn goes<const SHIPS: bool>(at: Its<SHIPS>) {
-    at.with(&mut top(), |toy, _| toy.there = There::Nothing)
+    changes(at, |toy| toy.there = There::Nothing)
 }
 
 struct Toys;
@@ -140,9 +151,8 @@ impl<const SHIPS: bool> Thing<Toys, S<SHIPS>> for Watched<SHIPS> {
             let news = another.shown.with(at, |shown, _| shown.news())?;
             return Some(Saw { signs, news });
         }
-        let news = (self.toy(gate)?).with(at, |toy, _| {
-            (toy.there == There::Something).then_some(toy.news)
-        })?;
+        let toy = self.toy(gate)?.reads(at);
+        let news = (toy.there == There::Something).then_some(toy.news)?;
         Some(Saw { signs, news })
     }
     fn enrols(
@@ -391,7 +401,7 @@ fn something_comes_after_the_look<const SHIPS: bool>() {
     });
     join_all::<SHIPS>();
     drains::<SHIPS>();
-    let news = toy.with(&mut top(), |toy, _| toy.news);
+    let news = toy.reads(&mut top()).news;
     let next = takes(&lookout, &me).len();
     assert_eq!(
         next,
@@ -781,6 +791,82 @@ fn one_thing_in_two_of_them<const SHIPS: bool>() {
     over([first, second], entries)
 }
 
+/// Two of them have the same thing in line, and wait until it says nothing any more. It does so as somebody takes from the second one, which is
+/// behind the first portion. In the end neither has anything in line.
+fn one_in_line_is_behind_a_portion<const SHIPS: bool>() {
+    let (world, me, first) = begins::<SHIPS>();
+    let (second, toy) = (another(), nothing_there());
+    let entries = [
+        adds(&first, &me, 1, Watched::One(toy), After::Stays),
+        adds(&second, &me, 2, Watched::One(toy), After::Stays),
+    ];
+    comes(toy);
+    drains::<SHIPS>();
+    beside::<SHIPS>(move || {
+        runs(world.me(1));
+        goes(toy);
+        drains::<SHIPS>()
+    });
+    let all = takes(&second, &me);
+    assert!(matches!(&*all, [] | [(2, 1)]), "{all:?}");
+    join_all::<SHIPS>();
+    for lookout in [&first, &second] {
+        agrees(lookout);
+        assert!(
+            lookout
+                .shown
+                .with(&mut top(), |shown, _| shown.news().is_none())
+        );
+        assert_eq!(takes(lookout, &me), [], "nothing is there")
+    }
+    over([first, second], entries)
+}
+/// Something comes, goes and comes again, and the one that watches for news is behind the first portion each time. It hears of it once.
+fn an_edge_is_behind_a_portion<const SHIPS: bool>() {
+    let (world, me, first) = begins::<SHIPS>();
+    let (second, toy) = (another(), nothing_there());
+    let entries = [
+        adds(&first, &me, 1, Watched::One(toy), After::WaitsForNewer),
+        adds(&second, &me, 2, Watched::One(toy), After::WaitsForNewer),
+    ];
+    beside::<SHIPS>(move || {
+        runs(world.me(1));
+        comes(toy);
+        goes(toy);
+        comes(toy);
+        drains::<SHIPS>()
+    });
+    let all = takes(&first, &me);
+    assert!(matches!(&*all, [] | [(1, 1)]), "{all:?}");
+    join_all::<SHIPS>();
+    drains::<SHIPS>();
+    assert_eq!(takes(&second, &me), [(2, 1)], "it's there");
+    assert_eq!(takes(&second, &me), [], "somebody has heard of it");
+    let _ = takes(&first, &me);
+    // One change alone, so no later one can look at the second one in its place.
+    comes(toy);
+    drains::<SHIPS>();
+    assert_eq!(takes(&first, &me), [(1, 1)], "news for the first one");
+    assert_eq!(takes(&second, &me), [(2, 1)], "news for the second one");
+    over([first, second], entries)
+}
+/// Something comes for an entry, goes again, and the entry is taken out. Whoever was told of it by then finds nothing to do.
+fn a_grant_comes_after_the_end_of_an_entry<const SHIPS: bool>() {
+    let (world, me, lookout) = begins::<SHIPS>();
+    let toy = nothing_there();
+    let entry = adds(&lookout, &me, 7, Watched::One(toy), After::Stays);
+    beside::<SHIPS>(move || {
+        runs(world.me(1));
+        comes(toy);
+        drains::<SHIPS>()
+    });
+    goes(toy);
+    in_turn(&lookout, &me, |turn, at| turn.removes(at, 7)).expect("it's there");
+    join_all::<SHIPS>();
+    assert_eq!(takes(&lookout, &me), [], "nothing is watched");
+    comes(toy);
+    over([lookout], entry)
+}
 /// A thread ends a lookout in parts, and is killed at any moment meanwhile. It finishes that all the same.
 fn killed_between_two_parts<const SHIPS: bool>() {
     let (world, me, lookout) = begins::<SHIPS>();

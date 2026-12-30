@@ -842,3 +842,101 @@ fn whoever_leaves_looks_at_one() {
         assert!(!one.as_ref().goes())
     }
 }
+
+// ---- portions -----------------------------------------------------------------------------------
+
+/// Which numbers are up. Whoever waits for one of them takes nothing.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct Up(u64);
+impl State for Up {
+    type Shared = Rounds;
+    type Want = u32;
+    type Got = ();
+    const NAME: &'static str = "what is up";
+    fn ready(&self, _: &Rounds, n: &u32) -> bool {
+        self.0 & (1 << n) != 0
+    }
+    fn take(&mut self, _: &Rounds, _: &u32) {}
+}
+impl OnlyLooks for Up {
+    const A_PORTION: usize = 1;
+}
+
+/// A thousand wait at one gate for what doesn't come. One hold looks at a portion of them, and a change at each of them once. Whoever only reads,
+/// or writes what is there already, looks at nobody, and nor does an older change once there is a newer one.
+#[test]
+fn a_hold_looks_at_a_portion() {
+    let gate = Kept::new(Gate::<Up, ObjectL, Alone>::new(Up::default()));
+    let all = Kept::new((0..=MANY).map(|_| Sleeper::new()).collect::<Vec<_>>());
+    let (late, all) = all.split_last().expect("more than a thousand");
+    for one in all {
+        assert!(one.as_ref().waits(&gate, 0), "it doesn't come")
+    }
+    let portion = u32::try_from(Up::A_PORTION).expect("a few");
+    let mut first = Round::default();
+    let n = looks(|| first = gate.changes(&mut top(), |up| up.0 = 2));
+    assert_eq!(n, portion, "looks of a change");
+    let mut again = Round::default();
+    let n = looks(|| {
+        again = gate.changes(&mut top(), |up| up.0 = 2);
+        assert!(gate.reads(&mut top()) == Up(2));
+    });
+    assert_eq!(n, 0, "looks where nothing changes");
+    assert!(again.is_over(), "that was no change");
+    let rest = looks(|| gate.goes_on(&mut top(), first));
+    let every = u32::try_from(MANY).expect("a few");
+    assert_eq!(rest + portion, every, "looks of a whole round");
+    // Somebody comes who has looked just now.
+    assert!(late.as_ref().waits(&gate, 0), "it doesn't come");
+    let old = gate.changes(&mut top(), |up| up.0 = 4);
+    let mut end = Round::default();
+    let new = gate.changes(&mut top(), |up| up.0 = 8);
+    let n = looks(|| end = gate.a_portion(&mut top(), old));
+    assert_eq!(n, 0, "looks of an older change");
+    assert!(end.is_over(), "there is a newer one");
+    gate.goes_on(&mut top(), new);
+    for one in all.iter().chain([late]) {
+        one.is_told();
+        assert!(!one.as_ref().goes(), "nobody has given it anything")
+    }
+}
+/// A newer change comes after each portion, a thousand times. The one at the back is reached all the same, because each begins where the one
+/// before has stopped.
+#[test]
+fn whoever_stands_at_the_back_is_reached() {
+    let gate = Kept::new(Gate::<Up, ObjectL, Alone>::new(Up::default()));
+    let all = Kept::new((0..MANY).map(|_| Sleeper::new()).collect::<Vec<_>>());
+    let (last, others) = all.split_last().expect("a thousand");
+    for one in others {
+        assert!(one.as_ref().waits(&gate, 0), "it doesn't come")
+    }
+    assert!(last.as_ref().waits(&gate, 1), "it hasn't come yet");
+    for n in 0..MANY / Up::A_PORTION {
+        let next = 2 | u64::from(n.is_multiple_of(2)) << 2;
+        let _: Round = gate.changes(&mut top(), |up| up.0 = next);
+    }
+    assert!(last.as_ref().goes(), "nobody has looked at the last one");
+    for one in others {
+        one.is_told();
+        assert!(!one.as_ref().goes(), "nobody has given it anything")
+    }
+}
+/// Everybody has been looked at, and then all go. They go in the order in which they came.
+#[test]
+fn a_round_keeps_the_order() {
+    let gate = Kept::new(Gate::<Up, ObjectL, Alone>::new(Up::default()));
+    let all = Kept::new((0..8).map(|_| Sleeper::new()).collect::<Vec<_>>());
+    for one in all.iter() {
+        assert!(one.as_ref().waits(&gate, 0), "it hasn't come yet")
+    }
+    for next in [2, 4] {
+        let round = gate.changes(&mut top(), |up| up.0 = next);
+        gate.goes_on(&mut top(), round)
+    }
+    let mut round = gate.changes(&mut top(), |up| up.0 = 1);
+    for one in all.iter() {
+        assert!(one.as_ref().goes(), "it's the next one's turn");
+        round = gate.a_portion(&mut top(), round)
+    }
+    assert!(round.is_over(), "somebody is left")
+}

@@ -232,7 +232,6 @@ fn a_poll_of_very_many_sleeps_until_one_comes() {
     const MANY: usize = 1_000;
     let list_at = FAR;
     let entry = |fd: u32, found: u64| one(fd, IN, found);
-    let word = |[fd, asked, found]: One| fd | asked << 32 | found << 48;
     let mut list = [word(entry(FROM, UNKNOWN)); MANY];
     list[MANY - 1] = word(entry(OUT_OF, UNKNOWN));
     let at = |n: usize| list_at + 8 * n as u64;
@@ -270,12 +269,9 @@ fn a_poll_of_very_many_sleeps_until_one_comes() {
         },
     )
 }
-/// Somebody sleeps in a `poll` that has one pipe in it a thousand times, and a byte comes. The one hold that lets it go on looks at every line.
-/// So whoever may have long lists can hold a lock for too long: `SLICE5.md`, 5.7, has that open. Then this counts fewer.
-///
-/// No mistake: it's no rule that this holds, but what is still missing.
+/// Somebody sleeps in a `poll` that has one pipe in it a thousand times, and a byte comes. No hold looks at more lines than a portion has.
 #[test]
-fn a_wake_looks_at_all_of_a_long_list() {
+fn a_wake_looks_at_a_portion_of_a_long_list() {
     const LINES: usize = 1_000;
     let [fd, asked, _] = one(FROM, IN, NOTHING);
     let list = [fd | asked << 32; LINES];
@@ -294,29 +290,150 @@ fn a_wake_looks_at_all_of_a_long_list() {
     all.comes_to(SECOND);
     all.waits_for_a_good_one(2);
     all.ends();
-    alone("poll_lists::a_wake_looks_at_all_of_a_long_list", || {
-        let (mut host, mut slow) = (linux(), Slow::new(PAGE));
-        host.hold(FIRST);
-        host.hold(SECOND);
-        let program = program_with(bytes_of(&list), &all.0, begins.0);
-        launch_linux(&mut host, 1, [0; 3], &program);
-        slow.serve(&mut host, |_, _| ());
-        only_one_is_at(&host, FIRST);
+    alone(
+        "poll_lists::a_wake_looks_at_a_portion_of_a_long_list",
+        || {
+            let (mut host, mut slow) = (linux(), Slow::new(PAGE));
+            host.hold(FIRST);
+            host.hold(SECOND);
+            let program = program_with(bytes_of(&list), &all.0, begins.0);
+            launch_linux(&mut host, 1, [0; 3], &program);
+            slow.serve(&mut host, |_, _| ());
+            only_one_is_at(&host, FIRST);
+            _ = host.take_most_looks();
+            host.let_go(FIRST);
+            slow.serve(&mut host, |_, _| ());
+            only_one_is_at(&host, SECOND);
+            let looks = host.take_most_looks();
+            assert_eq!(looks, 64, "looks in one hold");
+            host.let_go(SECOND);
+            slow.serve(&mut host, |_, _| ());
+            assert_eq!(slow.news.last(), Some(&(1, EXITED)), "how it ended");
+            stop(host)
+        },
+    )
+}
+/// More lines than one hold looks at.
+const MORE: usize = 100;
+const THIRD: u64 = SECOND + 8;
+/// A child that asks about one end [`MORE`] times, and only its end is news for it. The other side's end isn't open there.
+fn watches_for_the_end(all: &mut Family) -> Begin {
+    let begins = all.here();
+    all.closes(TO);
+    all.asks(
+        [POLL, with_a_third(half(FAR), FOR_EVER), MORE as u64],
+        bytes(MORE),
+    );
+    all.finds_at(FAR + 8 * (MORE as u64 - 1), word(one(FROM, NOTHING, HUP)));
+    all.ends();
+    begins
+}
+fn word([fd, asked, found]: One) -> u64 {
+    fd | asked << 32 | found << 48
+}
+/// Its first process goes on past one place after the other, each time once everybody else sleeps. Says how many places the longest hold
+/// looked at after the last one.
+fn once_the_others_sleep(all: &Family, begins: Begin, places: &[u64]) -> u64 {
+    let (mut host, mut slow) = (linux(), Slow::new(PAGE));
+    places.iter().for_each(|place| host.hold(*place));
+    let list = [word(one(FROM, NOTHING, UNKNOWN)); MORE];
+    let program = program_with(bytes_of(&list), &all.0, begins.0);
+    launch_linux(&mut host, 1, [0; 3], &program);
+    slow.serve(&mut host, |_, _| ());
+    for place in places {
+        only_one_is_at(&host, *place);
         _ = host.take_most_looks();
-        host.let_go(FIRST);
-        slow.serve(&mut host, |_, _| ());
-        only_one_is_at(&host, SECOND);
-        let looks = host.take_most_looks();
-        let lines = LINES as u64;
-        assert!(
-            (lines..lines + 100).contains(&looks),
-            "{looks} looks in one hold"
-        );
-        host.let_go(SECOND);
-        slow.serve(&mut host, |_, _| ());
-        assert_eq!(slow.news.last(), Some(&(1, EXITED)), "how it ended");
-        stop(host)
+        host.let_go(*place);
+        slow.serve(&mut host, |_, _| ())
+    }
+    assert_eq!(slow.news.last(), Some(&(1, EXITED)), "how it ended");
+    let looks = host.take_most_looks();
+    stop(host);
+    looks
+}
+/// A write is longer than the pipe, so its writer sleeps for a reader. That one sleeps already, behind more lines than one hold looks at. The
+/// writer looks at the rest before it sleeps, or neither would ever go on.
+#[test]
+fn a_long_write_reaches_a_reader_behind_many() {
+    let buffer = FAR + PAGE as u64;
+    let mut all = Family::new();
+    let watcher = watches_for_the_end(&mut all);
+    let reader = all.here();
+    for _ in 0..=FULL / PAGE {
+        all.moves(READ, [FROM, PAGE as u32], buffer, bytes(PAGE))
+    }
+    all.ends();
+    let begins = all.here();
+    has_two_pipes(&mut all);
+    all.forks(watcher, 2);
+    all.comes_to(FIRST);
+    all.forks(reader, 3);
+    all.comes_to(SECOND);
+    all.lists(OWN + 0x400, &[(buffer, FULL as u64), (buffer, PAGE as u64)]);
+    all.moves(WRITEV, [TO, 2], OWN + 0x400, bytes(FULL + PAGE));
+    all.waits_for_a_good_one(3);
+    all.closes(TO);
+    all.waits_for_a_good_one(2);
+    all.ends();
+    alone(
+        "poll_lists::a_long_write_reaches_a_reader_behind_many",
+        || {
+            let looks = once_the_others_sleep(&all, begins, &[FIRST, SECOND]);
+            assert_eq!(looks, 64, "looks in one hold")
+        },
+    )
+}
+/// How a program lets the last writing end go.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Goes {
+    Closes,
+    Ends,
+}
+/// The last writer of a pipe goes, and two watch it. The second one stands behind more lines than one hold looks at, and hears of it too.
+fn reaches_all_who_watch(goes: Goes) {
+    let mut all = Family::new();
+    let watcher = watches_for_the_end(&mut all);
+    let second = all.here();
+    all.closes(TO);
+    all.waits_for_these(&[one(FROM, NOTHING, HUP)]);
+    all.ends();
+    let writer = all.here();
+    all.comes_to(THIRD);
+    if goes == Goes::Closes {
+        all.closes(TO);
+        // The others have to hear of it now, and not only as it ends.
+        all.takes_a_byte()
+    }
+    all.ends();
+    let begins = all.here();
+    has_two_pipes(&mut all);
+    all.forks(watcher, 2);
+    all.comes_to(FIRST);
+    all.forks(second, 3);
+    all.comes_to(SECOND);
+    all.forks(writer, 4);
+    all.closes(TO);
+    all.waits_for_a_good_one(2);
+    all.waits_for_a_good_one(3);
+    all.gives_a_byte();
+    all.waits_for_a_good_one(4);
+    all.ends();
+    let looks = once_the_others_sleep(&all, begins, &[FIRST, SECOND, THIRD]);
+    assert_eq!(looks, 64, "looks in one hold")
+}
+#[test]
+fn a_closed_pipe_reaches_all_who_watch() {
+    alone("poll_lists::a_closed_pipe_reaches_all_who_watch", || {
+        reaches_all_who_watch(Goes::Closes)
     })
+}
+/// The program doesn't close it. It ends, and never comes back from a call.
+#[test]
+fn a_program_ends_and_reaches_all_who_watch() {
+    alone(
+        "poll_lists::a_program_ends_and_reaches_all_who_watch",
+        || reaches_all_who_watch(Goes::Ends),
+    )
 }
 /// Nothing comes. The call ends with the first tick that isn't too early, and says so: 0, nothing found, and for `ppoll` no time left.
 #[test]

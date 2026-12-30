@@ -1,7 +1,9 @@
 //! A gate's queue, in the order they came. A thread's place in it is on the thread's own stack, and
 //! an object's is in the object. Each is linked through itself.
 use crate::{
-    At, AtomPtr, Drain, Gate, Node, Platform, Slot, Spin, State, Waits, Word, check, must,
+    At, AtomPtr, Drain, Gate, Node, Platform, Slot, Spin, State, Waits, Word, check,
+    gate::RoundNr,
+    must,
     word::{Look, Source},
     wrong,
 };
@@ -73,6 +75,8 @@ pub(crate) struct Inner<T: State, L: Spin, P: Platform> {
     pub got: Option<T::Got>,
     /// The next place of the same thread's wait, for the idle check.
     pub also: Option<NonNull<dyn Look>>,
+    /// For which change somebody has looked at it last, if its gate [counts them](crate::Rounds).
+    pub(crate) seen: RoundNr,
     #[cfg(test)]
     gone: bool,
 }
@@ -98,6 +102,7 @@ impl<T: State, L: Spin, P: Platform> Place<T, L, P> {
             waiter: None,
             got: None,
             also: None,
+            seen: RoundNr::default(),
             #[cfg(test)]
             gone: false,
         };
@@ -347,6 +352,17 @@ impl<T: State, L: Spin, P: Platform> Queue<T, L, P> {
         let last = unsafe { self.last.as_ref() };
         // SAFETY: the caller's.
         unsafe { self.insert_after(last, place) }
+    }
+    /// It stays in this queue, behind all others. Whoever moves an object asks for its [number](Self::knows) again.
+    ///
+    /// # Safety
+    /// It is in this queue, and that has no crowd.
+    pub unsafe fn moves_to_the_back(&mut self, place: &Place<T, L, P>) {
+        // SAFETY: the caller's.
+        unsafe {
+            self.unlink(place, None);
+            self.push(place, None)
+        }
     }
     /// Does nothing if it is in no queue.
     ///

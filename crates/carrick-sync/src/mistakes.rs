@@ -653,4 +653,22 @@ carrick_wire::mistakes! {
         "carrick-sync model::rest::ships::a_wake_between_two_parts" says "a thread sleeps for ever",
         "carrick-sync model::line::many::the_first_in_line_has_a_rest" says "a thread sleeps for ever",
         "carrick-sync model::line::ships::the_first_in_line_has_a_rest" says "a thread sleeps for ever"];
+    /// Whoever has changed a gate looks at the first few, and at nobody else.
+    TheRestIsForgotten => ["carrick-sync model::rounds::many::a_change_reaches_all" says "a thread sleeps for ever",
+        "carrick-sync model::rounds::ships::a_change_reaches_all" says "a thread sleeps for ever"];
+    /// Something changes while another change is still on its way along the queue. Nobody goes back to those who have been looked at already.
+    ANewChangeIsTheOldRound => ["carrick-sync model::rounds::many::a_newer_change_takes_over" says "I2: somebody waits for what is there",
+        "carrick-sync model::rounds::ships::a_newer_change_takes_over" says "I2: somebody waits for what is there"];
+    /// One hold looks at all who are old, however many they are.
+    APortionIsAll => ["carrick-ladder a_byte_with_a_long_list_takes_short_holds" says "holds with 1000 lines",
+        "carrick-ladder poll_lists::a_wake_looks_at_a_portion_of_a_long_list" says "looks in one hold"];
+    /// Somebody joins who has just looked, and doesn't say so. So an old one stands behind those who have looked.
+    WhoeverComesIsOld => ["carrick-sync gate::looks::a_hold_looks_at_a_portion" says "I16: an old one stands behind one who has looked"];
+    /// Whoever was looked at stays in front, and hides all that are behind.
+    WhoeverIsLookedAtStaysInFront => ["carrick-sync model::rounds::many::one_comes_between_two_portions" says "I16: an old one stands behind one who has looked",
+        "carrick-sync model::rounds::ships::one_comes_between_two_portions" says "I16: an old one stands behind one who has looked"];
+    /// Somebody writes what is there already, and that counts as a change. So all who wait are looked at for nothing.
+    TheSameIsNews => ["carrick-sync gate::looks::a_hold_looks_at_a_portion" says "looks where nothing changes"];
+    /// Somebody else has changed the gate meanwhile, and goes over all who wait. The first one goes on all the same.
+    AnOldRoundGoesOn => ["carrick-sync gate::looks::a_hold_looks_at_a_portion" says "looks of an older change"];
 }
