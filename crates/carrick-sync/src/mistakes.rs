@@ -179,6 +179,12 @@ carrick_wire::mistakes! {
     /// Waiting on several, leaves only the gate that won.
     AnyStays => ["carrick-sync model::threads::many::any"
         says "I6: a waiter went away while it was in a queue"];
+    /// A thread waits at its own gate and in a set, and a kill doesn't end that.
+    ASetIsDeafToAKill => ["carrick-sync model::threads::many::own_gate_and_only_a_kill" says "a thread sleeps for ever",
+        "carrick-sync model::threads::ships::own_gate_and_only_a_kill" says "a thread sleeps for ever"];
+    /// Such a wait has a time, and nobody sets the alarm for it.
+    ASetForgetsItsTime => ["carrick-sync model::threads::many::own_gate_and_only_a_time" says "a thread sleeps for ever",
+        "carrick-sync model::threads::ships::own_gate_and_only_a_time" says "a thread sleeps for ever"];
     /// A watch has something as it joins, and the wait forgets that it has joined it.
     AReadyWatchIsntRemembered => ["carrick-sync model::threads::many::own_gate_beside_a_ready_watch"
         says "I6: a wait leaves a place that it doesn't have"];

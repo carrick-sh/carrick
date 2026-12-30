@@ -42,6 +42,8 @@ scenarios! {
     own_gate_and_a_set = own_gate_and_a_set(), Some(3);
     own_gate_beside_a_ready_watch = own_gate_beside_a_ready_watch(), Some(4);
     own_gate_and_a_kill = own_gate_and_a_kill(), Some(3);
+    own_gate_and_only_a_kill = own_gate_and_only_a_kill(), None;
+    own_gate_and_only_a_time = own_gate_and_only_a_time(), None;
     own_gate_and_a_signal = own_gate_and_a_signal(), None;
     own_gate_forgets_what_is_old = own_gate_forgets_what_is_old(), None;
     a_set_gives_another_watch = a_set_gives_another_watch(), None;
@@ -713,6 +715,28 @@ fn own_gate_and_a_kill<const SHIPS: bool>() {
         2,
         "I4: a token was lost or made up"
     );
+}
+/// Nobody ever gives anything. The thread has no time and listens to nothing, so only the kill can end this wait.
+fn own_gate_and_only_a_kill<const SHIPS: bool>() {
+    let w = World::<SHIPS>::new();
+    let [own, a, b] = [(); 3].map(|()| gate(Tokens::<false>(0)));
+    let t = go!([w, own, a, b] {
+        let ended = any_token(&w.me(0), &own, [&a, &b], FOREVER);
+        matches!(ended, Err(Ended::Killed(_))) as u32
+    });
+    w.kill(0);
+    assert_eq!(join(t), 1, "it ended without the kill")
+}
+/// The same without a kill, and only a time that ends.
+fn own_gate_and_only_a_time<const SHIPS: bool>() {
+    let w = World::<SHIPS>::new();
+    let [own, a, b] = [(); 3].map(|()| gate(Tokens::<false>(0)));
+    let t = go!([w, own, a, b] {
+        let ended = any_token(&w.me(0), &own, [&a, &b], SOON);
+        matches!(ended, Err(Ended::TimedOut)) as u32
+    });
+    w.tick();
+    assert_eq!(join(t), 1, "it ended before its time")
 }
 /// A signal waits already as the wait begins. Every gate is asked before it counts, and the thread can wait again afterwards.
 fn own_gate_and_a_signal<const SHIPS: bool>() {

@@ -1078,19 +1078,15 @@ impl<T: State, L: Spin, P: Platform> Gate<T, L, P> {
         want: impl FnOnce(&mut T, &mut At<'_, L>) -> Result<T::Want, E>,
     ) -> Result<Result<Won<T::Got>, Ended>, E> {
         const { has_no_line::<T>() };
-        let accept = until.accept.or(Alerts::KILL);
+        let accept = if wrong!(ASetIsDeafToAKill) {
+            until.accept
+        } else {
+            until.accept.or(Alerts::KILL)
+        };
+        let deadline = (until.deadline).filter(|_| !wrong!(ASetForgetsItsTime));
         let goes = Goes::here::<P>();
         let stand = Stand::InLine;
-        self.wait_among(
-            at,
-            me,
-            stand,
-            until.deadline,
-            accept,
-            goes,
-            &Among(set),
-            want,
-        )
+        self.wait_among(at, me, stand, deadline, accept, goes, &Among(set), want)
     }
     /// As [`Self::wait_with`], but when a wait ends by the clock or by an alert, `rearm` may
     /// supply a new deadline so the thread sleeps on **without leaving this gate's queue**.
