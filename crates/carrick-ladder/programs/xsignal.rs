@@ -73,10 +73,13 @@ fn run_case(label: &[u8], flags: u64, write_after: bool) {
         if shared_flag().load(Ordering::Acquire) == 1 {
             return true;
         }
-        if state_of(child, child) == Ok(b'Z') && shared_flag().load(Ordering::Acquire) == 0 {
-            stop(b"child exited before handler ran", 0);
+        match state_of(child, child) {
+            Ok(b'Z') if shared_flag().load(Ordering::Acquire) == 0 => {
+                stop(b"child exited before handler ran", 0)
+            }
+            Ok(_) => false,
+            Err(e) => stop(b"state_of failed", e),
         }
-        false
     });
     if write_after {
         w.give(42);
