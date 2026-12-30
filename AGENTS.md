@@ -121,8 +121,8 @@ commit messages and the dated documents in `docs/design` still say it that way.
     else that `scripts/quick.list` doesn't name, but for text. Mark the pull request
     as ready, and run all jobs again. From then on each push gets the full set.
   - A `batch/` branch gets everything, with every planted mistake. After a Mac's
-    run and a review, `main` moves from there, and in one other case (the next
-    point). The night runs stay. Text alone has a job of its own, `documents`.
+    run and a review, `main` moves from there. The next points say what else is
+    allowed. The night runs stay. Text alone has a job of its own, `documents`.
   - An admin merge may take the place of a repeated run (owner, 2026-12-29). The
     director uses it like this:
     - A change needs its full set, its Mac's run and its review once, for its own
@@ -140,6 +140,10 @@ commit messages and the dated documents in `docs/design` still say it that way.
     before it joins. Risky is the kernel's code for locks and wake-ups, memory,
     signals, scheduling and CPU time, traps, or one type of CPU, and a new test that
     starts a machine. An admin merge without a batch still needs the change's own run.
+  - **A batch without a risky piece may land before its Mac's run** (owner,
+    2026-12-30), once all of GitHub is green and every piece has its review. A Mac
+    tests that very commit right afterwards. If it is red, or if no Mac has answered
+    after four hours, nothing lands but the mend.
   - **A batch that is red only because of a known fault in a test may land** (owner,
     2026-12-30). The fault is in the test or in a tool, its cause is known, and it has
     an issue. Every piece has its review, a Mac's run is green, and so is every other
