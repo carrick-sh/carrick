@@ -158,7 +158,9 @@ These work, within the limits that are named, and on both CPUs unless it says ot
 
 - **`ppoll`:** The same. While it waits, the thread has the signal mask that the call brings. With a time of 0 it is EINTR if the mask lets a signal through that was waiting, and nothing is ready.
 
-- **`eventfd`, only on x86-64, and `eventfd2`:** All of the number and its three flags, for `read`, `write`, `poll`, `ppoll`, `dup`, `fcntl` and `close`. ENOSYS, and counted, for what nobody has asked real Linux yet: `readv` and `writev` whose first piece isn't all of the buffer, `pread64`, `lseek`, `fstat`, `fstatfs`, `fadvise64` and `FIONREAD`.
+- **`eventfd`, only on x86-64:** The same as `eventfd2` without a flag.
+
+- **`eventfd2`:** All of the number and its three flags, for `read`, `write`, `poll`, `ppoll`, `dup`, `fcntl` and `close`. ENOSYS, and counted, for what nobody has asked real Linux yet: `readv` and `writev` whose first piece isn't all of the buffer, `pread64`, `lseek`, `fstat`, `fstatfs`, `fadvise64` and `FIONREAD`.
 
 - **`socket`:** There are no sockets yet, so every family is EAFNOSUPPORT. As on Linux, an unknown flag comes before that, and is EINVAL. So is a type that there isn't, if the family has a number below 46, which Linux could know.
 
