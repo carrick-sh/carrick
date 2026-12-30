@@ -42,7 +42,8 @@ carrick_wire::mistakes! {
         "carrick-kernel model::forks::ships::a_kill_of_the_parent"
             says "a process forks after its end",
         "carrick-kernel model::forks::ships::a_kill_of_everybody"
-            says "1 children, and so many made a step"];
+            says "1 children, and so many made a step",
+        "carrick-ladder a_killed_maker_has_no_child" says "a killed maker has a child"];
     /// A container is being ended, and hasn't come to a process yet that forks.
     JoinsWhileEnding => [
         "carrick-ladder a_container_ends_as_a_process_forks"
@@ -65,8 +66,10 @@ carrick_wire::mistakes! {
         says "the family refuses"];
     /// A piece of the heap stays for each parent and not for each child. So two parents have the same, unless one of them never
     /// had a child.
-    FirstChildLeavesAPiece => ["carrick-ladder nothing_is_left_after_two_thousand_children"
-        says "what a process has after 1000 children, on 1 CPUs"];
+    FirstChildLeavesAPiece => [
+        "carrick-ladder nothing_is_left_after_two_thousand_children"
+        says "what a process has after 1000 children, on 1 CPUs",
+        "carrick-ladder inside_launches_leave_nothing" says "what is out after 1,000 and after 2,000"];
     /// There is no memory for a thread's record, and the place that it already had among the threads of its process never goes back.
     AThreadsPlaceStays => [
         "carrick-ladder threads::a_clone_without_memory_is_refused" says "are out after a fork has failed",
@@ -75,4 +78,26 @@ carrick_wire::mistakes! {
     /// Whoever counts what comes of missing memory takes a program's second thread for a child of it.
     ASiblingIsAChilds => ["carrick-ladder memory_may_run_out_anywhere"
         says "two_threads at Fault: Ended, and then the program ends with End { how: OutOfMemory"];
+    /// A process that begins empty counts as loaded from the start, so its maker doesn't wait.
+    AnInsideLaunchCountsAsLoaded => ["carrick-kernel model::inside::ships::nobody_is_killed" says "it counts as loaded, and so many have loaded"];
+    /// It gets a count on its maker's memory, as a child of `vfork` does.
+    AnInsideLaunchHasItsMakersMemory => [
+        "carrick-ladder an_inside_launch_begins_empty" says "its maker's page is in its memory",
+        "carrick-ladder a_child_in_the_same_container_says_how_it_ended" says "it gets another answer than 7",
+        "carrick-ladder an_inside_launch_runs" says "how the maker left"];
+    /// It gets a container of its own, as a program that the host launches does.
+    AnInsideLaunchGetsAContainer => ["carrick-ladder an_inside_launch_begins_empty" says "its container"];
+    /// It counts as one that has used as much memory as its maker, which it never had.
+    AnInsideLaunchHasItsMakersMost => ["carrick-ladder an_inside_launch_begins_empty" says "the most that it has had"];
+    /// Its maker counts as one that has lent its memory, as after `vfork`, and can't make another child until this one has ended.
+    AnInsideLaunchBorrows => ["carrick-ladder an_inside_launch_outlives_its_maker"
+        says "a thread that waits for a child makes another"];
+    /// Its maker keeps to some CPUs, and the child doesn't hear of that.
+    AnInsideLaunchRunsAnywhere => ["carrick-ladder an_inside_launch_begins_empty" says "where it may run"];
+    /// What a program has copied from another's memory, to be loaded, is nobody's.
+    ADescriptionIsntCounted => ["carrick-ladder a_description_counts_for_the_container" says "with a copy of 1 bytes"];
+    /// The same for bytes that the kernel had already.
+    AReadyDescriptionIsntCounted => ["carrick-ladder a_description_counts_for_the_container" says "with 1 bytes that it had"];
+    /// Whoever waits hears that the program has loaded, and what it was loaded from still counts for a moment.
+    ADescriptionCountsTooLong => ["carrick-kernel model::inside::ships::nobody_is_killed" says "the description still counts"];
 }

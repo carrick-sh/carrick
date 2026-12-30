@@ -3,17 +3,22 @@
 extern crate std;
 
 use crate::{
-    calls::{DATA, F_SETFL, PAGE, Texts, boot_on, call, forks, maps, no, program, runs, runs_in},
+    calls::{
+        DATA, F_SETFL, PAGE, Texts, boot_on, call, ends_with, forks, maps, no, program, runs,
+        runs_in,
+    },
     read::tests::{numbers, words},
 };
+use carrick_arch::OwnerCount;
 use carrick_ladder::{
     alone::alone,
-    fake_cpu::Step,
+    fake_cpu::{FakeCpu, Step},
     hosted::{ROOM, Slow, launch_linux_in, stop},
 };
+use carrick_linux::Packer;
 use carrick_linux_abi::{Errno, x86_64::*};
 use carrick_wire::{End, How, News, bytes_of};
-use std::vec::Vec;
+use std::{vec, vec::Vec};
 
 const P: u32 = PAGE as u32;
 const READ: u32 = 1;
@@ -646,6 +651,199 @@ fn a_childs_write_reaches_its_parent() {
     })
 }
 
+/// For the tests of a page's owners: the page's first place, and many others for it, also in other blocks of 2 MiB.
+const PLACE: u32 = FREE;
+/// Bare: in bytes, how far one block is from the next.
+const BLOCK: u32 = 0x20_0000;
+/// Shared memory of one page, with a 7 in it. The object has the page, and so has its first place.
+fn one_shared_page() -> [Step; 2] {
+    let page = maps(PLACE, P, READ | WRITE, SHARED | ANONYMOUS | FIXED, 0, 0);
+    [page, Step::Store(PLACE.into(), 7)]
+}
+/// The same page is at this place too, once somebody touches it there (mremap(2), with an old length of 0).
+fn one_more_place(to: u32) -> Step {
+    moves(PLACE, 0, P, to)
+}
+fn moves(from: u32, old: u32, new: u32, to: u32) -> Step {
+    const MAY_MOVE_TO: u32 = 1 | 2;
+    let Step::Call([number, one, two]) = call(SYS_MREMAP, [from, old, new, MAY_MOVE_TO]) else {
+        unreachable!("a call is one")
+    };
+    Step::Call([number | u64::from(to) << 32, one, two])
+}
+/// The page's word goes to the output. If the page isn't there yet, this touches it.
+fn shows(place: u32) -> Step {
+    call(SYS_WRITE, [OUT, place, 8])
+}
+/// Waits for a child, and shows how it ended.
+fn hears() -> [Step; 2] {
+    [call(SYS_WAIT4, [u32::MAX, DATA + 8, 0, 0]), shows(DATA + 8)]
+}
+/// A program that finds no memory for a page ends as after a SIGKILL.
+const NO_MEMORY: u64 = 9;
+
+/// A page counts its owners up to a limit. One more is refused, as if there were no memory, and the count stays exact: once one owner
+/// goes, there is room for one, and not for two.
+#[test]
+fn a_page_has_only_so_many_owners() {
+    alone("memory::tests::a_page_has_only_so_many_owners", || {
+        let mut host = boot_on(1);
+        FakeCpu::has_few_owners(OwnerCount(8));
+        // With the object and the first place that is all of them.
+        let near = |n: u32| PLACE + n * P;
+        let far = |n: u32| PLACE + BLOCK + n * P;
+        let mut steps = one_shared_page().to_vec();
+        for place in (1..7).map(near) {
+            steps.extend([one_more_place(place), shows(place)])
+        }
+        steps.extend((0..2).map(|n| one_more_place(far(n))));
+        // Each child ends as it touches one more place, and says nothing.
+        let ends_there = |place: u32| forks(&[shows(place), shows(DATA)], &hears());
+        steps.extend(ends_there(far(0)));
+        steps.push(call(SYS_MUNMAP, [near(3), P]));
+        steps.push(shows(far(0)));
+        steps.extend(ends_there(far(1)));
+        let (out, _) = runs(&mut host, 1, &program(&steps, &[]));
+        let want = [&[7; 6][..], &[NO_MEMORY, 7, NO_MEMORY]].concat();
+        assert_eq!(words(&out), want, "who finds the page");
+
+        // The same without a child: it ends there itself.
+        let mut steps = one_shared_page().to_vec();
+        for place in (1..8).map(near) {
+            steps.extend([one_more_place(place), shows(place)])
+        }
+        let what = program(&steps, &[]);
+        let (out, _, end) = ends_with(&mut host, 2, |host| {
+            launch_linux_in(host, Packer::new(), 2, [0, 1, 0], &what)
+        });
+        let out_of_memory = News::Ended(End {
+            how: How::OutOfMemory,
+            code: 0,
+        });
+        assert_eq!((words(&out), end), (vec![7; 6], out_of_memory));
+        // All frames have to be back when it stops.
+        stop(host)
+    })
+}
+
+/// After a fork both programs have one list of pages. Whoever changes it gets a list of its own, and that is one more owner for each page
+/// in there. If a page has no room for those, that is as if there were no memory: a write ends its program, and a call says so.
+/// Nothing has changed then, and what the new list had counted already is counted no more.
+#[test]
+fn a_list_of_ones_own_needs_room_for_its_owners() {
+    const OWN: u32 = PLACE + 100 * P;
+    /// Pages of the program's own, right before the block with the shared page.
+    const BEFORE: u32 = PLACE - BLOCK;
+    const ELSEWHERE: u32 = PLACE + 4 * BLOCK;
+    const BOTH: u32 = READ | WRITE;
+    const DONTNEED: u32 = 4;
+    alone(
+        "memory::tests::a_list_of_ones_own_needs_room_for_its_owners",
+        || {
+            let mut host = boot_on(1);
+            FakeCpu::has_few_owners(OwnerCount(8));
+            let near = |n: u32| PLACE + n * P;
+            let far = |n: u32| PLACE + BLOCK + n * P;
+            let own = |at: u32| maps(at, P, BOTH, PRIVATE | ANONYMOUS | FIXED, 0, 0);
+            // The object has the page, and so have four places in one block: five owners. A second list with those would make nine.
+            let mut first = one_shared_page().to_vec();
+            for place in (1..4).map(near) {
+                first.extend([one_more_place(place), shows(place)])
+            }
+            for at in [OWN, BEFORE] {
+                first.extend([own(at), Step::Store(at.into(), 5)])
+            }
+            first.extend((0..4).map(|n| one_more_place(far(n))));
+            first.push(one_more_place(near(4)));
+
+            // A write needs a list, and so does one more place for the page in the same block. Then there is room for three more owners, and
+            // not for four.
+            let writes = forks(&[Step::Store(OWN.into(), 6), shows(OWN)], &hears());
+            let touches = forks(&[shows(near(4)), shows(DATA)], &hears());
+            let three_more = [0, 1, 2].map(|n| shows(far(n)));
+            let one_more = forks(&[shows(far(3)), shows(DATA)], &hears());
+            let steps = [
+                &first[..],
+                &writes,
+                &touches,
+                &three_more,
+                &one_more,
+                &[shows(OWN)],
+            ]
+            .concat();
+            let (out, _) = runs(&mut host, 1, &program(&steps, &[]));
+            let want = [7, 7, 7, NO_MEMORY, NO_MEMORY, 7, 7, 7, NO_MEMORY, 5];
+            assert_eq!(words(&out), want, "a write into a list that both have");
+
+            // The first of these also takes all of the block before, in pieces that come first.
+            let calls = [
+                maps(BEFORE, BLOCK + P, BOTH, PRIVATE | ANONYMOUS | FIXED, 0, 0),
+                moves(near(1), P, P, ELSEWHERE),
+                call(SYS_MADVISE, [near(2), P, DONTNEED]),
+                // A program that gives memory back never hears that there is none (brk(2)).
+                call(SYS_MUNMAP, [near(3), P]),
+            ];
+            let still_there = [BEFORE, near(0), near(1), near(2), OWN].map(shows);
+            let child = [&calls[..], &still_there].concat();
+            let last = [&hears()[..], &three_more, &one_more, &[shows(near(3))]].concat();
+            let steps = [&first[..], &forks(&child, &last)].concat();
+            let (out, answers) = runs(&mut host, 2, &program(&steps, &[]));
+            let want = [
+                &[7, 7, 7][..],
+                &[5, 7, 7, 7, 5],
+                &[0, 7, 7, 7, NO_MEMORY, 7],
+            ];
+            assert_eq!(words(&out), want.concat(), "after calls that are refused");
+            let refused = [Errno::ENOMEM, Errno::ENOMEM, Errno::EAGAIN].map(no);
+            let refused = [&refused[..], &[0]].concat();
+            let has_them = answers.windows(refused.len()).any(|some| some == refused);
+            assert!(has_them, "what the calls answer: {answers:?}");
+            stop(host)
+        },
+    )
+}
+
+/// A list counts the programs that have it, up to the same limit. A fork that needs one more is refused, and works once one of them has
+/// gone. So it is also for a child that has unmapped a page without a list of its own.
+#[test]
+fn a_list_has_only_so_many_owners() {
+    alone("memory::tests::a_list_has_only_so_many_owners", || {
+        let mut host = boot_on(1);
+        FakeCpu::has_few_owners(OwnerCount(3));
+        let (from, to) = (FILE, FILE + 1);
+        let waits = call(SYS_READ, [from, DATA + 64, 1]);
+        let lets_one_go = call(SYS_WRITE, [to, DATA, 1]);
+        let wait = call(SYS_WAIT4, [u32::MAX, 0, 0, 0]);
+        let nobody = call(SYS_FORK, []);
+        let mut steps = one_shared_page().to_vec();
+        // The page has all its owners now.
+        steps.extend([one_more_place(PLACE + P), shows(PLACE + P)]);
+        steps.push(call(SYS_PIPE2, [DATA + 128, 0]));
+        // The first child stays, so with the second one there are three. That one can't have a child. It writes to its data first, so that
+        // it has a list of its own there. What it unmaps is in a list that all three have.
+        let second = [
+            Step::Store((DATA + 200).into(), 1),
+            call(SYS_MUNMAP, [PLACE + P, P]),
+            nobody,
+        ];
+        let then = [wait];
+        // Two stay, and the parent can't have a third.
+        let again = forks(&[waits], &[nobody, lets_one_go, wait]);
+        let last = forks(&[], &[wait, lets_one_go, wait, wait]);
+        let parent = [&forks(&second, &then)[..], &again, &last].concat();
+        steps.extend(forks(&[waits], &parent));
+        let (out, answers) = runs(&mut host, 1, &program(&steps, &[]));
+        assert_eq!(words(&out), [7]);
+        let refused = answers.iter().filter(|its| **its == no(Errno::ENOMEM));
+        assert_eq!(refused.count(), 2, "forks that are refused: {answers:?}");
+        let none = answers.iter().filter(|its| **its == no(Errno::ECHILD));
+        assert_eq!(none.count(), 1, "nobody is left at the end: {answers:?}");
+        let others = answers.iter().filter(|its| **its < 0).count();
+        assert_eq!(others, 3, "{answers:?}");
+        stop(host)
+    })
+}
+
 /// Two concurrent `mremap`s (`A -> B` then `B -> C`) on a shared address space whose arm64
 /// sigreturn page (`way_back`) starts at `A`: `mremap` must update `way_back` inside
 /// `Space::change` before releasing `ChangeL`, so `B -> C` sees `Some(B)` and moves it to
@@ -667,7 +865,7 @@ fn way_back_moves_inside_space_change() {
         toy::{Toy, map_pages},
     };
     use carrick_linux_abi::X86_64;
-    use carrick_mem::{AccessError, Pool, Pooled, Ref, Transfer, UserRange, as_dyn};
+    use carrick_mem::{AccessError, Bytes, Pool, Pooled, Ref, Transfer, UserRange, as_dyn};
     use carrick_sync::{
         Alerts, At, Drain, FamilyL, Gate, Killed, Law, Level, Locked, ObjectL, State, Top, Until,
     };
@@ -749,7 +947,7 @@ fn way_back_moves_inside_space_change() {
             what: &Launch<Fakes>,
         ) -> Result<Roles<Fakes>, StartError> {
             let process = self.toy.admit(at, what)?.process;
-            let mem = OfTheMemory::new(at, &self.of_memory, UserVa::new(PAGE_A))?;
+            let mem = OfTheMemory::new(at, &self.of_memory, UserVa::new(PAGE_A), None)?;
             let about = Ref::new(at, &self.abouts, About::first(mem))?;
             let thread = Ref::new(at, &self.threads, WayBackThread { host: self, about })?;
             Ok(Roles {
@@ -763,7 +961,7 @@ fn way_back_moves_inside_space_change() {
     }
 
     impl ThreadRole<Fakes> for WayBackThread {
-        fn load(&self, cx: &mut Cx<'_, Fakes>, what: &Launch<Fakes>) -> Result<(), StartError> {
+        fn load(&self, cx: &mut Cx<'_, Fakes>, payload: &Bytes<Fakes>) -> Result<(), StartError> {
             let rw = Rights {
                 write: true,
                 execute: false,
@@ -783,7 +981,7 @@ fn way_back_moves_inside_space_change() {
             map_pages(&cx.space, &mut cx.at, &cx.me, code_range, rw)?;
             map_pages(&cx.space, &mut cx.at, &cx.me, data_range, rw)?;
             let mut copy = vec![0u8; PAGE];
-            copy[..what.payload.len()].copy_from_slice(&what.payload);
+            copy[..payload.len()].copy_from_slice(payload);
             #[expect(
                 clippy::disallowed_methods,
                 reason = "test loader, not a Linux syscall"
@@ -1070,7 +1268,7 @@ fn fork_copies_way_back_with_memory() {
         hosted::{EXITED, Part, ROOM, Slow, boot_with, code, launch_linux, linux_program},
     };
     use carrick_linux_abi::{Features, LINUX, Pid, Tid};
-    use carrick_mem::{Pool, Pooled, Ref, as_dyn};
+    use carrick_mem::{Bytes, Pool, Pooled, Ref, as_dyn};
     use carrick_sync::{Alerts, At, Drain, Killed, Top};
     use carrick_wire::{PersonalityName, StartError};
     use core::sync::atomic::{AtomicU64, Ordering::SeqCst};
@@ -1151,8 +1349,8 @@ fn fork_copies_way_back_with_memory() {
         }
     }
     impl ThreadRole<Fakes> for HoldLinuxThread {
-        fn load(&self, cx: &mut Cx<'_, Fakes>, what: &Launch<Fakes>) -> Result<(), StartError> {
-            self.inner.load(cx, what)
+        fn load(&self, cx: &mut Cx<'_, Fakes>, payload: &Bytes<Fakes>) -> Result<(), StartError> {
+            self.inner.load(cx, payload)
         }
         fn syscall(&self, cx: &mut Cx<'_, Fakes>, imm: u16) {
             match cx.regs().call[0] {

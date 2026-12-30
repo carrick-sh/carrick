@@ -1481,12 +1481,17 @@ impl Parent {
         assert_eq!((end.how, end.code, rest), (How::Exited, 0, 256 << 10))
     }
 }
-/// Each way to end, for no children, for some, and for twice as many.
-const WAYS: [[[&str; 2]; 3]; 9] = [
+/// A way to end, for no children, for some, and for twice as many.
+type Way = [[&'static str; 2]; 3];
+/// For the children of a `fork`.
+const WAYS: [Way; 4] = [
     [["exit", "0"], ["exit", "1000"], ["exit", "2000"]],
     [["orphan", "0"], ["orphan", "1000"], ["orphan", "2000"]],
     [["exec", "0"], ["exec", "1000"], ["exec", "2000"]],
     [["kill", "0"], ["kill", "1000"], ["kill", "2000"]],
+];
+/// For those of a `clone`, which have their parent's memory, or for which it waits.
+const WAYS_OF_A_CLONE: [Way; 5] = [
     [
         ["beside-exit", "0"],
         ["beside-exit", "1000"],
@@ -1522,12 +1527,22 @@ const WAYS: [[[&str; 2]; 3]; 9] = [
 ///
 /// All of that is counted while the parents live. Once one has ended, whatever a child had left with it would have gone too,
 /// and nobody would see it.
+///
+/// The ways of a `clone` have a test of their own, and so a limit of their own. All nine together came near one on a slow arm64 machine.
 #[test]
 fn nothing_is_left_after_two_thousand_children() {
+    nothing_is_left_after(&WAYS)
+}
+/// The same for the children of a `clone`.
+#[test]
+fn nothing_is_left_after_two_thousand_clones() {
+    nothing_is_left_after(&WAYS_OF_A_CLONE)
+}
+fn nothing_is_left_after(ways: &'static [Way]) {
     alone(|| {
         for (cpus, way) in [1, 4]
             .into_iter()
-            .flat_map(|cpus| WAYS.iter().map(move |way| (cpus, way)))
+            .flat_map(|cpus| ways.iter().map(move |way| (cpus, way)))
         {
             let machine = machine(cpus, 64 << 20);
             let mut before = in_use(&machine);

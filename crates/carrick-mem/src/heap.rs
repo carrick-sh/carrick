@@ -298,7 +298,7 @@ impl<S: Sys> Heap<S> {
             spare.out += 1;
             let page = from.frame_at(piece);
             spare.whole -= usize::from(!from.is_shared(page));
-            from.share(page);
+            from.has_a_piece_out(page);
             Some(piece)
         })
     }
@@ -322,7 +322,7 @@ impl<S: Sys> Heap<S> {
         self.changes(at, size, |spare| {
             spare.pages += 1;
             spare.out += 1;
-            from.share(frame);
+            from.has_a_piece_out(frame);
             for i in (size.bytes()..end).step_by(size.bytes()) {
                 // SAFETY: as above.
                 unsafe { spare.pieces.push(page.add(i)) }

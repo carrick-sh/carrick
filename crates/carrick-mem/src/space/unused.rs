@@ -435,10 +435,10 @@ impl<S: Sys> Block<S> {
     }
     /// Shares a block that has `left_behind` bits only if another space still has its list too (preserving `MARKED`
     /// and copying `left_behind`). Returns `None` if this space is now alone so the fork settles `left_behind` first.
-    pub(super) fn share_if_shared(&self) -> Option<Block<S>> {
+    pub(super) fn share_if_shared(&self) -> Result<Option<Block<S>>, NoMemory> {
         let settled = must(self.settled(), TWO_OWNERS);
         let list = List::share_if_shared(&settled)?;
-        Some(Block {
+        Ok(list.map(|list| Block {
             list,
             names: InAList::has(self.names_now()),
             is_open: false,
@@ -448,7 +448,7 @@ impl<S: Sys> Block<S> {
             } else {
                 self.left_behind
             },
-        })
+        }))
     }
     /// Bare: which of the turns of a block.
     pub(super) fn has_unused(&mut self, turn: usize) {

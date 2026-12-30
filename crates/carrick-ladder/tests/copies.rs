@@ -205,7 +205,7 @@ impl<S: Sys> ThreadRole<S> for Thread
 where
     <S::A as Arch>::Regs: ToyRegs,
 {
-    fn load(&self, cx: &mut Cx<'_, S>, what: &Launch<S>) -> Result<(), StartError> {
+    fn load(&self, cx: &mut Cx<'_, S>, payload: &Bytes<S>) -> Result<(), StartError> {
         let room = VaRange {
             start: UserVa::new(ROOM).ok_or(StartError::BadProgram)?,
             pages: Pages(1),
@@ -216,7 +216,7 @@ where
         };
         let mapped = map_pages(&cx.space, &mut cx.at, &cx.me, room, rights);
         mapped.or(Err(StartError::NoMemory))?;
-        load_code(cx, &what.payload)
+        load_code(cx, payload)
     }
     fn syscall(&self, cx: &mut Cx<'_, S>, _: u16) {
         let [call, a, b] = cx.regs().call();
