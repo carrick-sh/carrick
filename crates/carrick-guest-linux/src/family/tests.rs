@@ -31,6 +31,8 @@ use std::{
     vec::Vec,
 };
 
+mod ties;
+
 /// The first process of a new family gets this machine for itself. In the end nobody is left.
 fn first_process(test: impl Fn(&mut At<'_, Top>, &Ref<Member<Fake>>) + Sync) {
     first_process_of_each(1, |_, at, first| test(at, first))
@@ -1453,6 +1455,7 @@ impl<'a> World<'a> {
             group: Some(Group::made_by(pid(group))).filter(|_| group != who),
         };
         let says = self.get(me).moves(at, to);
+        self.has_helped(at);
         let before = self.plain.0.clone();
         let want = self.plain.setpgid(me, who, group);
         assert_eq!(
@@ -1462,6 +1465,7 @@ impl<'a> World<'a> {
     }
     fn setsid(&mut self, at: &mut At<'_, Top>, me: u32) {
         let says = self.get(me).begins_a_session(at);
+        self.has_helped(at);
         let before = self.plain.0.clone();
         let want = self.plain.setsid(me);
         assert_eq!(says, want, "what setsid says to {me}, with {before:?}")
@@ -1723,7 +1727,7 @@ fn what_a_sleeper_hears() {
 }
 /// Up to three parents end at one moment, and then perhaps process 1 as well. Some have more children than go in one hold of the lock, and
 /// some want those of others. Whatever happens between two holds happens before all of that end or after it: another child ends, goes to
-/// another group or becomes another program, a parent that stays begins to want orphans, and process 1 forks, waits, sleeps in a wait, or
+/// another group, which comes after it, or becomes another program, a parent that stays begins to want orphans, and process 1 forks, waits, sleeps in a wait, or
 /// begins to ignore SIGCHLD. Above all it gets its own children as if nobody were just leaving it others (#4722).
 ///
 /// Some children want a signal when their parent ends, and some change their mind meanwhile, or ask who their parent is. Once a parent has
@@ -2200,7 +2204,7 @@ fn is_as_plain(at: &mut At<'_, Top>, members: &[Ref<Member<Fake>>], plain: &Plai
 }
 
 /// A signal to a group finds everybody in it between any two holds of a parent's end, also those that are on their way to process 1.
-/// One of them moves to another group meanwhile, and from then on it's found there.
+/// One of them moves to another group meanwhile, and from then on it's found there. It helps the parent to its end first.
 #[test]
 fn a_signal_to_a_group_while_a_parent_leaves() {
     alone("family::tests::a_signal_to_a_group_while_a_parent_leaves", || {
@@ -2230,14 +2234,16 @@ fn a_signal_to_a_group_while_a_parent_leaves() {
                 }
                 assert_eq!(all, old, "who is in the group after {holds} holds");
                 assert_eq!(found(at, moves.pid), new, "who is in the new one after {holds}");
-                if holds == 1 {
+                assert_eq!(is_done, holds == 3, "whether {holds} holds are enough");
+                if is_done {
+                    break;
+                }
+                if holds == 2 {
+                    assert!(known.with(at, |known, _| known.leaving.is_some()), "it's still leaving");
                     let to = ToGroup { who: None, group: None };
                     assert_eq!(moves.moves(at, to), Ok(()));
+                    assert!(known.with(at, |known, _| known.leaving.is_none()), "it has left before that");
                     new.extend(old.pop())
-                }
-                if is_done {
-                    assert!(holds > 2, "{holds} holds are too few");
-                    break;
                 }
             }
             for one in &children {
@@ -2737,6 +2743,79 @@ fn a_signal_to_a_thread_finds_it_in_one_hold() {
             !reached.acted_after_gone,
             "a signal reached a thread after it had left"
         );
+    })
+}
+
+/// `kill` finds a process by its number and tells it in one hold of the family's lock. Right after that hold the process ends, its parent waits
+/// for it, and a new child gets the number. That one hears nothing. SIGCONT has more to do than fits into one hold, as the process has 200
+/// threads, and what is left stays with the old process too.
+#[test]
+fn a_kill_never_reaches_whoever_has_the_number_next() {
+    alone("family::tests::a_kill_never_reaches_whoever_has_the_number_next", || {
+        const CASES: [(Signal, u32); 2] = [(Signal::SIGUSR1, 0), (Signal::SIGCONT, 199)];
+        static ALL: LazyLock<Families<Fake>> = LazyLock::new(Families::new);
+        let setup = Setup {
+            cpus: 2,
+            ram: 32 << 20,
+            drain: own_errands,
+        };
+        type Two = (Ref<Member<Fake>>, Ref<Member<Fake>>);
+        let both: Mutex<Option<Two>> = Mutex::new(None);
+        let meeting = Barrier::new();
+        Fake::run(setup, |cpu, at, _| {
+            for (signal, more) in CASES {
+                if cpu.0 == 0 {
+                    let first = ALL.first(at).expect("memory");
+                    Member::begins(&first, at);
+                    let old = has_a_child(at, &first);
+                    has_threads(at, &old, more, signal.into());
+                    *both.lock().unwrap() = Some((first.clone(), old.clone()));
+                    let mut has_met = false;
+                    let number_changes_hands = || {
+                        if Fake::holds_one_in(&raw const first.family.known) {
+                            return false;
+                        }
+                        come(&meeting);
+                        come(&meeting);
+                        has_met = true;
+                        true
+                    };
+                    let sent = Fake::during_if(Place::Opens, number_changes_hands, || {
+                        first.send_to(at, Whom::One(old.pid), Some(signal), signal::To::Process)
+                    });
+                    assert!(has_met, "nobody came between two holds");
+                    assert_eq!(sent, Ok(true), "{signal:?}: the old one was there");
+                    let (_, new) = both.lock().unwrap().take().unwrap();
+                    assert_eq!(new.pid, old.pid, "the number is used again");
+                    let has_come = new.signals.waiting(at, Nth::FIRST);
+                    assert_eq!(
+                        has_come,
+                        SignalSet::EMPTY,
+                        "a kill has reached whoever had the number next"
+                    );
+                    goes(&new, &mut at.lend(), end_of(new.pid));
+                    gets_all(at, &first, &[new.pid]);
+                    Member::never_ran(&first, &mut at.lend());
+                    drop((old, new, first));
+                    own_errands(&mut at.lend());
+                    assert_eq!((ALL.members.live(), ALL.families.live()), (0, 0));
+                    come(&meeting);
+                } else {
+                    come(&meeting);
+                    let (first, old) = both.lock().unwrap().take().unwrap();
+                    goes(&old, &mut at.lend(), end_of(old.pid));
+                    gets_all(at, &first, &[old.pid]);
+                    first.gave_out_last(at, pid(old.pid.get() - 1));
+                    let new = has_a_child(at, &first);
+                    has_threads(at, &new, more, signal.into());
+                    *both.lock().unwrap() = Some((first, new));
+                    drop(old);
+                    own_errands(&mut at.lend());
+                    come(&meeting);
+                    come(&meeting)
+                }
+            }
+        });
     })
 }
 
@@ -3284,6 +3363,9 @@ fn a_parent_hears_of_a_stop_once() {
             first.signals.holds_back(at, CHLD);
             let child = has_a_child(at, first);
             has_a_process(at, &child);
+            // In a group of its own, or SIGTSTP would do nothing: nobody ties the first process's.
+            let own = ToGroup { who: None, group: None };
+            assert_eq!(child.moves(at, own), Ok(()));
             let says = |at: &mut At<'_, Top>, flags| {
                 let got = asks(at, first, &wants(Whom::Everybody, flags | HANG));
                 got.expect("it doesn't wait")
@@ -3636,6 +3718,56 @@ fn late_news_changes_no_end() {
     })
 }
 
+/// A child has stopped, or gone on, and nobody has asked for that yet. By now it has no process any more, and its parent hasn't got its end. So a wait has
+/// nothing to say.
+#[test]
+fn a_child_without_a_process_has_no_news() {
+    alone("family::tests::a_child_without_a_process_has_no_news", || {
+        first_process_of_each(2, |what, at, first| {
+            const HANG: u64 = 1;
+            const NEWS: u64 = 2 | 8;
+            let child = has_a_child(at, first);
+            let news = [Life::Stands(Signal::SIGSTOP), Life::WentOn][what];
+            first.children.pulse(at, |all| all.does(child.pid, news), Children::all_is_told);
+            let got = asks(at, first, &wants(Whom::Everybody, NEWS | HANG));
+            assert_eq!(got, Some(Got::NotYet), "news of a process that has gone");
+            goes(&child, &mut at.lend(), end_of(child.pid));
+            gets_all(at, first, &[child.pid])
+        })
+    })
+}
+/// Two threads sleep in waits for an end or a stop: one for all children, and one for the group of a child that ends. An orphan of another group comes with that
+/// end, and has stopped. The first one is woken to look, and the second one gets the end.
+#[test]
+fn an_orphans_stop_concerns_its_group() {
+    alone("family::tests::an_orphans_stop_concerns_its_group", || {
+        first_process(|at, first| {
+            const STOPS: u64 = 2;
+            first.signals.holds_back(at, Signal::SIGCHLD);
+            let parent = has_a_child(at, first);
+            let group = Group::made_by(parent.pid);
+            (first.children).pulse(at, |all| all.moves(parent.pid, group), Children::all_is_told);
+            let orphan = has_a_child(at, &parent);
+            has_a_process(at, &orphan);
+            stands_by(at, &parent, &orphan, Signal::SIGSTOP);
+            let all = wants(Whom::Everybody, STOPS);
+            let its_group = Wants { whom: Means::Group(group), ..wants(Whom::Everybody, STOPS) };
+            let sleepers = [all, its_group].map(|wants| falls_asleep(at, first, wants));
+            goes(&parent, &mut at.lend(), end_of(parent.pid));
+            own_errands(&mut at.lend());
+            let got = sleepers.map(|one| {
+                first.children.withdraw(at, &one.node);
+                one.was_woken()
+            });
+            goes(&orphan, &mut at.lend(), end_of(orphan.pid));
+            for one in [&parent, &orphan] {
+                first.forgets(at, one.pid)
+            }
+            let end = Handed::Its(gets(parent.pid));
+            assert_eq!(got, [Some(Handed::LooksItself), Some(end)], "what each of the two hears")
+        })
+    })
+}
 /// Threads of process 1 sleep in waits, and it gets an orphan that stands or has gone on. Nobody has asked for that yet. Whoever
 /// waits for just this wakes and has it, as with an orphan that has ended, and a new wait has it once too. No SIGCHLD comes. On Linux those who
 /// sleep already sleep on: `stop_heir`, docs/linux.md.

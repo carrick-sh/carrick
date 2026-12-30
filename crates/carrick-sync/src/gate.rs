@@ -28,7 +28,7 @@ mod holds;
 pub(crate) mod looks;
 mod rounds;
 pub use rounds::{
-    A_PORTION, AlsoInRounds, Beside, Counts, InRounds, OnlyLooks, Round, RoundNr, Rounds,
+    A_PORTION, AlsoInRounds, Beside, Counts, InRounds, Left, OnlyLooks, Round, RoundNr, Rounds,
 };
 
 /// Whether a gate's queue still holds any waiter when a hold ends.
