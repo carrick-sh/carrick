@@ -648,6 +648,11 @@ carrick_wire::mistakes! {
     /// The same for a wait that may go on with another deadline.
     ARearmingSleepIsMarkedShort => ["carrick-sync model::rest::many::a_rearming_sleeper_waits_for_its_own_rest" says "a thread sleeps for ever",
         "carrick-sync model::rest::ships::a_rearming_sleeper_waits_for_its_own_rest" says "a thread sleeps for ever"];
+    /// Such a wait gets what it wants before it stands ready again, and its thread's word still names its place.
+    AGrantedRearmKeepsItsPlace => ["carrick-sync model::rest::many::a_wake_before_it_rearms_leaves_no_place" says "its word still names a place that has gone",
+        "carrick-sync model::rest::ships::a_wake_before_it_rearms_leaves_no_place" says "its word still names a place that has gone",
+        "carrick-sync model::rest::many::a_wake_before_it_rearms_and_another_wait" says "I6: a thread begins a wait, and still has a place of an earlier one",
+        "carrick-sync model::rest::ships::a_wake_before_it_rearms_and_another_wait" says "I6: a thread begins a wait, and still has a place of an earlier one"];
     /// The same for a wait at several gates.
     ASleepAtManyIsMarkedShort => ["carrick-sync model::rest::many::a_sleeper_at_two_gates_waits_for_its_own_rest" says "a thread sleeps for ever",
         "carrick-sync model::rest::ships::a_sleeper_at_two_gates_waits_for_its_own_rest" says "a thread sleeps for ever"];

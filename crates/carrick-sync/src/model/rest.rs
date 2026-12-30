@@ -22,6 +22,8 @@ scenarios! {
     a_sleeper_at_two_gates_waits_for_its_own_rest = a_sleeper_waits_for_its_own_rest(AtTwoGates), None;
     a_sleeper_beside_a_line_waits_for_its_own_rest = a_sleeper_waits_for_its_own_rest(BesideTheLine), None;
     a_short_sleep_and_then_a_long_one = a_short_sleep_and_then_a_long_one(), Some(3);
+    a_wake_before_it_rearms_leaves_no_place = a_wake_before_it_rearms(false), Some(3);
+    a_wake_before_it_rearms_and_another_wait = a_wake_before_it_rearms(true), Some(3);
 }
 
 type Last = Box<dyn FnOnce(&mut At<'_, Drain>)>;
@@ -239,4 +241,31 @@ fn a_short_sleep_and_then_a_long_one<const SHIPS: bool>() {
     let got = tokens.wait(&mut top(), &w.me(0), (), FOREVER);
     join(t);
     assert!(got.is_ok(), "nobody has killed it")
+}
+/// Its time is over, and what it waited for comes before it stands ready again. So it goes with that, and its word names no place any more. The
+/// thread's next wait would put its own before one that has gone.
+fn a_wake_before_it_rearms<const SHIPS: bool>(waits_again: bool) {
+    const SOON: Until = Until {
+        deadline: Some(Ticks(5)),
+        ..FOREVER
+    };
+    let (w, tokens) = (World::<SHIPS>::new(), gate::<_, SHIPS>(Few(0)));
+    let t = go!([w, tokens] {
+        let me = w.me(0);
+        let ready = |_: &mut Few, _: &mut At<'_, _>| Ok::<_, Infallible>(());
+        let Ok(got) = tokens.wait_with_rearm(&mut top(), &me, SOON, ready, |at, _| {
+            adds(&tokens, at);
+            ControlFlow::Continue(None)
+        });
+        assert!(got.is_ok(), "it got a token");
+        if waits_again {
+            adds(&tokens, &mut top());
+            let again = tokens.wait(&mut top(), &me, (), FOREVER);
+            assert!(again.is_ok(), "nobody has killed it")
+        } else {
+            assert!(me.word().last().is_none(), "its word still names a place that has gone")
+        }
+    });
+    w.tick();
+    join(t)
 }

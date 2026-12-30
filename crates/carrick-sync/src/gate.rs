@@ -1217,7 +1217,13 @@ impl<T: State, L: Spin, P: Platform> Gate<T, L, P> {
                                 deadline = next_deadline;
                                 break;
                             }
-                            Rearm::Granted(got) => return Ok(Ok(got)),
+                            Rearm::Granted(got) => {
+                                if !wrong!(AGrantedRearmKeepsItsPlace) {
+                                    // SAFETY: whoever granted it has taken it out of its queue.
+                                    unsafe { me.word().left(ptr::NonNull::from(place.get_ref())) }
+                                }
+                                return Ok(Ok(got));
+                            }
                             Rearm::Refused(new_due) => {
                                 ended = Ended::by(new_due);
                             }
@@ -1990,7 +1996,7 @@ fn rearm_in_place<T: State, L: Spin, P: Platform, H: Level>(
             if !linked {
                 stop("I3: a re-arming waiter left its queue without a result");
             }
-            match me.word().arm(accept) {
+            match me.word().arm_again(accept) {
                 Ok(()) => Some(Rearm::Armed),
                 Err(due) => Some(Rearm::Refused(due)),
             }

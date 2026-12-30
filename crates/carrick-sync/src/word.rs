@@ -337,8 +337,16 @@ impl<P: Platform> Word<P> {
         }
     }
 
-    /// Running -> Arming. Refused if an accepted alert is already posted.
+    /// Running -> Arming, as a wait begins. Refused if an accepted alert is already posted.
     pub(crate) fn arm(&self, accept: Alerts) -> Result<(), Alerts> {
+        check(
+            self.last().is_none(),
+            "I6: a thread begins a wait, and still has a place of an earlier one",
+        );
+        self.arm_again(accept)
+    }
+    /// The same for a wait that goes on in the places that it has.
+    pub(crate) fn arm_again(&self, accept: Alerts) -> Result<(), Alerts> {
         #[cfg(carrick_planted)]
         if wrong!(ArmChecksFirst) {
             let due = Bits(self.word.load(Relaxed)).alerts().both(accept);
