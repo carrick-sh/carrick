@@ -583,8 +583,8 @@ fn a_call_wakes_the_kernels_own_thread() {
     runs("a_call_wakes_the_kernels_own_thread", it)
 }
 
-/// One CPU, and two programs. Each lets go of something that ends in parts, and loses its CPU to the other one before the first part. So
-/// both have a rest at once, and each finishes its own: before its call goes back, also if the program has ended in that call, and before
+/// One CPU, and two programs. Each lets go of something that ends in parts, and in its first call it keeps that until the other one has let go
+/// too. So both have a rest at once, whoever gets the CPU how often. Each finishes its own: before its call goes back, also if the program has ended in that call, and before
 /// its last thread leaves for good.
 #[test]
 fn each_finishes_what_it_has_let_go() {
@@ -597,6 +597,8 @@ fn each_finishes_what_it_has_let_go() {
     static PARTS_LEFT: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
     static CALLS: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
     static LOADED: AtomicU32 = AtomicU32::new(0);
+    /// So many programs have let go of something in their first call.
+    static LET_GO: AtomicU32 = AtomicU32::new(0);
     /// So often a program found the other one with a rest.
     static MET: AtomicU32 = AtomicU32::new(0);
     #[repr(C)]
@@ -666,7 +668,15 @@ fn each_finishes_what_it_has_let_go() {
                 "a call has gone back, and its thread has something to finish"
             );
             lets_go(who);
-            cx.give_way();
+            if CALLS[who].load(Relaxed) == 0 {
+                // The second one goes on at once, and the first one still has all of it.
+                LET_GO.fetch_add(1, Relaxed);
+                while LET_GO.load(Relaxed) < 2 {
+                    cx.give_way()
+                }
+            } else {
+                cx.give_way()
+            }
             if PARTS_LEFT[1 - who].load(Relaxed) > 0 {
                 MET.fetch_add(1, Relaxed);
             }
