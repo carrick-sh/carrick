@@ -7,6 +7,9 @@
 //! **Only whoever puts one thing into another takes that lock.** Whatever ends or is taken out just goes. It only makes rows shorter. So a look
 //! beside it may refuse what would just be allowed, as if it had come first, and it never allows what mustn't be.
 //!
+//! **The way down says what is so.** Whoever takes one out cuts that first, and the way up after it. So for a moment the way up still shows what is
+//! just going, and may even go round in a ring. A look there ends with the longest row all the same.
+//!
 //! **Whoever has the lock waits for nobody.** All memory is there before, and the change gets a token with which nothing sleeps or allocates. A
 //! look has a limit too: [`STEPS`].
 use carrick_mem::Sys;

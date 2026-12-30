@@ -12,6 +12,7 @@ use std::{boxed::Box, cell::Cell, rc::Rc, sync::Arc, vec::Vec};
 
 crate::scenarios! {
     two_close_a_ring = two_close_a_ring::<SHIPS>, Some(2);
+    one_goes_as_two_come = one_goes_as_two_come::<SHIPS>, Some(2);
     two_make_a_row_too_long = two_make_a_row_too_long::<SHIPS>, Some(2);
     killed_in_line = killed_in_line::<SHIPS>, Some(2);
     killed_with_the_lock = killed_with_the_lock::<SHIPS>, Some(2);
@@ -60,15 +61,22 @@ impl<const SHIPS: bool> Set<SHIPS> {
         self.list(way)
             .with(at, |list, _| list.all.retain(|(_, one)| !one.is(other)))
     }
-    /// All of its list, for whoever has the lock of the shape or is alone.
+    /// All of its list, for whoever has the lock of the shape or is alone. **The way down says what is so.** Whoever takes one out cuts that first.
+    /// So upwards some may show that hold this one no more, and they don't count.
     fn all(&self, at: &mut At<'_, Drain>, way: Way) -> Vec<Set<SHIPS>> {
         let mut all = Vec::new();
         let mut behind = None;
         while let Some((place, one)) = self.finds(at, way, behind) {
-            all.push(one);
+            if way == Way::Down || one.has(at, self) {
+                all.push(one)
+            }
             behind = Some(place)
         }
         all
+    }
+    fn has(&self, at: &mut At<'_, Drain>, other: &Set<SHIPS>) -> bool {
+        let list = self.list(Way::Down);
+        list.with(at, |list, _| list.all.iter().any(|(_, one)| one.is(other)))
     }
     fn finds(&self, at: &mut At<'_, Drain>, way: Way, behind: Option<u32>) -> Option<(u32, Self)> {
         self.list(way).with(at, |list, _| {
@@ -168,6 +176,12 @@ impl<const SHIPS: bool> All<SHIPS> {
             puts,
         )
     }
+    /// `EPOLL_CTL_DEL`. It asks nobody for the shape.
+    fn takes_out(outer: &File<SHIPS>, inner: &File<SHIPS>) {
+        let at = &mut top();
+        outer.set().loses(&mut at.lend(), Way::Down, inner.set());
+        inner.set().loses(&mut at.lend(), Way::Up, outer.set())
+    }
     /// The same beside others.
     fn puts_beside(
         &'static self,
@@ -223,6 +237,32 @@ fn two_close_a_ring<const SHIPS: bool>() {
         other => panic!("what the two hear: {other:?}"),
     }
     over([std::vec![first, third]])
+}
+/// The first set holds the second one, and that the third one. One thread takes the second out of the first. Another one puts a fourth into the
+/// third, and one more the first into the fourth. If the first two sets are apart by then, all of that is right.
+///
+/// Between the two cuts of whoever takes one out, the ways up may go round in a ring. A look there ends all the same, and at most it refuses.
+fn one_goes_as_two_come<const SHIPS: bool>() {
+    let all = All::<SHIPS>::new();
+    let files: Vec<_> = (0..4).map(|_| File::new()).collect();
+    let [first, second, third, fourth] = &files[..] else {
+        unreachable!("four")
+    };
+    for (outer, inner) in [(first, second), (second, third)] {
+        all.puts(0, outer.clone(), inner.clone())
+            .expect("nothing is in the way")
+    }
+    let one = all.puts_beside(1, third, fourth);
+    let (outer, inner) = (first.clone(), second.clone());
+    beside::<SHIPS>(move || All::takes_out(&outer, &inner));
+    let other = all.puts(0, fourth.clone(), first.clone());
+    join_all::<SHIPS>();
+    match (one.take().expect("it has heard"), other) {
+        (Ok(()), Ok(()) | Err(Refused::ARing | Refused::TooLong))
+        | (Err(Refused::ARing | Refused::TooLong), Ok(())) => {}
+        other => panic!("what the two hear: {other:?}"),
+    }
+    over([files])
 }
 /// Three rows of two. One thread puts the second behind the first, and another one the third behind the second. Each alone is right, and both would
 /// make six.
