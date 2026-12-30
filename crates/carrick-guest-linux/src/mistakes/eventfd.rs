@@ -5,6 +5,5 @@ carrick_wire::mistakes! {
     /// 9 bytes or more are written, and the first 8 of them are added.
     ALongerWriteIsTaken => ["carrick-ladder cases_that_run_already" says "eventfd2: not as on Linux"];
     /// The first piece of a `writev` is added, and a later one isn't. The program hears of the later one alone.
-    WhatWasAddedIsForgotten => ["carrick-ladder cases_that_run_already" says "eventfd2: not as on Linux",
-        "carrick-ladder eventfds::a_handler_ends_a_writev" says "the first piece is there"];
+    WhatWasAddedIsForgotten => ["carrick-ladder eventfds::a_handler_ends_a_writev" says "the first piece is there"];
 }
