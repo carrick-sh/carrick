@@ -956,10 +956,10 @@ enum RealTimer {
 | Who waits for which time | the process's two gates, in the core's `Process` beside its `Account` | that gate's |
 | **The goal:** the earliest of those times, one for each gate | the process's `Account`, beside what it has used | the run queue's |
 | When this CPU looks next | the CPU, beside its timer's time, its slice and its brake | none, it's the CPU's own |
-| What a timer is set to, and its interval | the process, in its `Signals`, beside `RealTimer` | the signals' |
+| What a timer is set to, and its interval | the process, in an object of its own: `AtWork`. It gets one with the first such timer that it sets, and keeps it until it ends. So `Member` stays within 1 KiB, and a process that never asks has nothing for it | that object's, at the signals' level. Nobody has both |
 | The limit in seconds | the process, where its other limits are | as today |
 
-The order is the signals' lock, a gate's (as a clock's), and the run queue's innermost. None is new.
+The order is the family's lock, `AtWork`'s, a gate's (as a clock's), and the run queue's innermost. No level is new.
 
 **A type of its own: `Meter`, and not `Clock`.** Time used and time passed can't be mixed up then, and nothing builds that enrols for one at the other.
 
@@ -976,7 +976,7 @@ The order is the signals' lock, a gate's (as a clock's), and the run queue's inn
 | A CPU gets a thread, or keeps it after a look at the queue | that CPU, before the thread goes on, and after the hold in which it got it | If there is a goal, it reckons when to look: below. Without a goal that's one more word to read, and no process has one unless it asked |
 | The CPU's time to look has come | that CPU, in `catch_up` | In one hold it asks what is used. Not enough yet: it reckons again. Enough: it **takes the goal away**, and so only one CPU rings |
 | It rings | the same CPU, without that lock | It moves the gate on to what is used, which grants all whose time has come. Then it sets the goal to the gate's next time, exactly as above: **with a nudge for each CPU that runs the process** |
-| A timer is granted | the drain point, as in layer a | It takes the family's lock and the signals', and looks at the state again. It sends the signal, code 128, and enrols again **in the same hold** |
+| A timer is granted | the drain point, as in layer a | It takes the family's lock and `AtWork`'s, and looks at the state again. It enrols again **in the same hold**, and then sends the signal, code 128, still under the family's lock |
 
 **Why no ring is lost.** The goal is taken *before* the gate is looked at, and set *after* the enrolling. Whoever enrols before the look is seen by it. Whoever enrols after it sets the goal behind the taking, so it stays. The goal can be too early, and that costs one look. It's never too late, because outside of the taking it only goes down. It's the rule of a CPU's alarm, once more.
 
@@ -993,6 +993,7 @@ The order is the signals' lock, a gate's (as a clock's), and the run queue's inn
 **The signals**
 
 - **PROF and VIRTUAL go on by themselves,** unlike `ITIMER_REAL`: ignored or held back, they are there again as soon as there is a handler, or it's let through *(record: `itimer_prof_threads`)*. So there is no `HasRung`, and whoever takes the signal does nothing. The next time is the first multiple of the interval that isn't used up. So one look sends one signal, however many were missed.
+- **One that is off keeps its interval,** if a program sets no time until the first signal and names one between two *(record: `getitimer`)*. `ITIMER_REAL` forgets it.
 - **They go to the process,** and a thread that doesn't hold them back gets them, whether it's the one that works or one that sleeps *(record: the same)*. That is how every signal to a process goes already.
 - **`RLIMIT_CPU`** stands at the clock for all time, with the lesser of both limits. At the soft one it sends SIGXCPU, and the soft one goes up by a second *(record: `cpu_limit`)*. At the hard one it sends SIGKILL, and no SIGXCPU if both are the same. SIGXCPU held back or ignored changes nothing about that *(records: `cpu_limit`, `cpu_limit_signals`)*. A soft limit of 0 rings at the first look.
 
@@ -1014,10 +1015,10 @@ The order is the signals' lock, a gate's (as a clock's), and the run queue's inn
 | 4 | Two ask at once, the later time last | The lesser stays | `TheLastGoalCounts` |
 | 5 | Two CPUs find that it's enough | One takes the goal and rings | `EachCpuRings` |
 | 6 | A thread joins and leaves again | The look isn't late | `ALookGoesByWhoRunsNow` |
-| 7 | It rings as `setitimer` sets a later time, or as the process ends | The state is looked at again, as in layer a | `AnOldTimeRings`, for these too |
-| 8 | Everybody sleeps, and one of them by CPU time, or an `ITIMER_PROF` is set | Nobody works, so it never rings. The idle check hears of it as somebody who waits, and never as a hope: a machine with nothing else to wait for is stuck, and says so | `UsedTimeIsAHope`, with a test where everybody sleeps and only such a timer is set |
+| 7 | It rings as `setitimer` sets a later time, or as the process ends | The state is looked at again, as in layer a | `AnOldWorkTimeRings`, and `AWorkTimerOutlivesItsProcess` |
+| 8 | Everybody sleeps, and one of them by CPU time, or an `ITIMER_PROF` is set | Nobody works, so it never rings. The idle check hears of it as somebody who waits, and never as a hope: a machine with nothing else to wait for is stuck, and says so | `NobodyShowsWhoWaitsForWork`, with a test where everybody sleeps and only such a timer is set |
 | 9 | **A CPU looks, or gets a thread, while another one rings** | It gets the nudge for the next goal | `ARingSetsItsGoalUnsaid` |
-| 10 | A fork fails after the child's limit has enrolled | It takes the limit off again. The child's process never had a thread, so nobody else would | `AFailedForkKeepsItsLimit` |
+| 10 | A fork fails after the child's limit has enrolled | It takes the limit off again. The child's process never had a thread, so nobody else would | `AFailedForkKeepsItsLimit`, with step 2 |
 
 **Steps, each right by itself:** (1) the two gates, the goal, the look and `bells`, with `ITIMER_PROF` and `ITIMER_VIRTUAL`. (2) `RLIMIT_CPU`. (3) `clock_nanosleep` by a process's clock, then by a thread's, with the same goal in the thread's `Worked`.
 
