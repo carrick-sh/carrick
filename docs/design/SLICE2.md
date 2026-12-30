@@ -692,7 +692,7 @@ What others see of a reserved number is what Linux 7.0 on x86-64 says of an `ope
 
 ### 2.5 Pipes (A)
 
-*Files:* `carrick-guest-linux/src/pipe.rs`, with what is Linux's, and `pipe/neutral.rs`, with the pipe itself. That one is on its way into the core (#5219).
+*Files:* `carrick-kernel/src/pipe.rs`, with the pipe itself, and `carrick-guest-linux/src/pipe.rs`, with what is Linux's (#5219).
 
 **The first plan had one ring of 64 KiB, and a writer had its turn before it waited for room.** Linux does otherwise, and a program can see that. So #4662's question went to real Linux first.
 
@@ -774,7 +774,7 @@ There is no "given to a sleeper", no "being filled" and no "growing". Whoever ha
 - *The last end closes:* `the_last_writer_goes_as_the_readers_fall_asleep`, `the_last_reader_goes_as_the_writers_fall_asleep`, `the_last_writer_ends_in_a_child`.
 - *Nothing arranged:* `many_short_writes_all_fit`, `small_writes_stay_whole`, `long_writes_mix_in_whole_pages`, `long_writes_that_fit_dont_mix`.
 
-*Planted:* `SmallWritesSplit`, `NobodyGoesPast`, `TheNextOneDoesntLook`, `AFaultTellsNobody`, `HalfAWriteShows`, `BytesGoBeforeTheCopy`, `ACountHidesTheEnd`, `EndBeforeTheBytes`, `HangUpTellsNoReader`, `HangUpTellsNoWriter`.
+*Planted:* `SmallWritesSplit`, `WhoGoesOnLooksFirst`, `NobodyGoesPast`, `TheNextOneDoesntLook`, `AFaultTellsNobody`, `HalfAWriteShows`, `BytesGoBeforeTheCopy`, `ACountHidesTheEnd`, `EndBeforeTheBytes`, `HangUpTellsNoReader`, `HangUpTellsNoWriter`.
 
 Three of them run under Miri too, in 4 orders: `small_writes_stay_whole`, `a_reader_beside_a_copy_into_the_last_page` and `the_last_writer_goes_as_the_readers_fall_asleep`. The others move too many bytes for it.
 

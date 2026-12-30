@@ -7,19 +7,24 @@
     reason = "values are moved into raw memory and out of it, and never made of bytes"
 )]
 use crate::{
-    AccessError, NoMemory, Pooled, Ref, Space, Sys, TakeError, Transfer, UserRange,
+    AccessError, Held, NoMemory, Pooled, Ref, Space, Sys, TakeError, Transfer, UserRange,
     frames::{LONGEST_RUN, NotAtOnce},
     heap::{Piece, Room, Size},
 };
-use carrick_arch::PAGE;
-use carrick_sync::{At, Current, Drain, Hears, Killed, MayAllocate, MaySleep, MayWaitForever};
+use carrick_arch::{PAGE, Pages};
+use carrick_sync::{
+    At, Current, Drain, Hears, Killed, MayAllocate, MaySleep, MayWaitForever, Top, WatchSet,
+    Watched,
+};
 use carrick_wire::{Count, InARow, Racy, check, must, stop, wrong};
 use core::{
     alloc::Layout,
     cmp::Ordering,
     marker::PhantomData,
     mem,
+    num::NonZeroUsize,
     ops::{Deref, DerefMut},
+    pin::Pin,
     ptr::NonNull,
     slice,
 };
@@ -120,8 +125,15 @@ fn count<S: Sys>(memory: &Room<S>, what: Count) {
 }
 impl<T, S: Sys> Drop for Array<T, S> {
     fn drop(&mut self) {
-        while let Some(v) = self.pop() {
+        while wrong!(WhatGoesMovesFirst)
+            && let Some(v) = self.pop()
+        {
             drop(v)
+        }
+        while let Some(len) = self.len.checked_sub(1) {
+            self.len = len;
+            // SAFETY: it was the last value, and isn't one any more. It goes where it is, because it may be [`Pinned`].
+            unsafe { self.first.add(len).drop_in_place() }
         }
         self.give_back()
     }
@@ -142,6 +154,97 @@ impl<T, S: Sys> DerefMut for Array<T, S> {
     fn deref_mut(&mut self) -> &mut [T] {
         // SAFETY: as above, and nobody else has them.
         unsafe { slice::from_raw_parts_mut(self.first.as_ptr(), self.len) }
+    }
+}
+
+/// A list of any length whose values never move, from [`push`](Pinned::push) until all of them go. Each page of it lies anywhere, because so
+/// many frames side by side are often not there.
+///
+/// Nobody gets a `&mut` to a value, so nobody can move one out.
+///
+/// It counts each page for a container, from when it has it until the page goes: how long such a list is, is up to a program.
+pub struct Pinned<T, S: Sys> {
+    held: Held<S>,
+    pages: Map<NthPage, Array<T, S>, S>,
+    /// Bare: a count of values.
+    len: usize,
+    /// So many will come at most.
+    ///
+    /// Bare: a count of values.
+    most: usize,
+}
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct NthPage(usize);
+impl<T, S: Sys> Pinned<T, S> {
+    /// So many are in a page.
+    const IN_A_PAGE: NonZeroUsize = {
+        check(size_of::<T>() > 0, "a list of values without a size");
+        match NonZeroUsize::new(PAGE / size_of::<T>()) {
+            Some(n) => n,
+            None => stop(TOO_BIG),
+        }
+    };
+    /// Bare: a count of values. Memory comes with the first one, and only for as many.
+    pub fn with_room_for(most: usize, held: Held<S>) -> Self {
+        Pinned {
+            held,
+            pages: Map::new(),
+            len: 0,
+            most,
+        }
+    }
+    /// It stays there. More than there is room for stop the kernel.
+    pub fn push<H: MayAllocate>(&mut self, at: &mut At<'_, H>, v: T) -> Result<(), TakeError> {
+        let left = self.most.checked_sub(self.len).filter(|left| *left > 0);
+        let left = must(left, "more values came than somebody has said");
+        let nth = NthPage(self.len / Self::IN_A_PAGE);
+        if self.len.is_multiple_of(Self::IN_A_PAGE.get()) {
+            let mut page = Array::new();
+            page.reserve(at, left.min(Self::IN_A_PAGE.get()))?;
+            if !wrong!(WhatIsPinnedIsFree) {
+                self.held.more(Pages(1))
+            }
+            let before = self.pages.insert(Vacant::new(at)?, nth, page);
+            check(before.is_none(), "each page is there once");
+        }
+        let page = must(self.pages.get_mut(&nth), "it's there, or has just come");
+        check(page.push(v).is_ok(), "there is room for all of a page");
+        self.len = self.len.saturating_add(1);
+        Ok(())
+    }
+    /// Bare: a count of values.
+    pub fn len(&self) -> usize {
+        self.len
+    }
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+    /// All of them go, a page of them after the other. In between others may have the CPU: a program can make such a list very long. Whoever
+    /// drops it instead keeps the CPU until the last one has gone.
+    pub fn goes(mut self, at: &mut At<'_, Top>) {
+        for nth in (0..self.len.div_ceil(Self::IN_A_PAGE.get())).rev() {
+            drop(self.pages.remove(&NthPage(nth)));
+            if !wrong!(WhatIsPinnedIsFree) {
+                self.held.fewer(Pages(1))
+            }
+            if nth > 0 && !wrong!(ALongListGoesAtOnce) {
+                S::pauses_in_a_wait(at)
+            }
+        }
+    }
+    /// Bare: a place in the list.
+    pub fn get(&self, n: usize) -> Option<Pin<&T>> {
+        let page = self.pages.get(&NthPage(n / Self::IN_A_PAGE))?;
+        let v = page.get(n % Self::IN_A_PAGE)?;
+        // SAFETY: an array moves its values only for more room, and a page has had all of its room from the start. It drops them where they
+        // are.
+        Some(unsafe { Pin::new_unchecked(v) })
+    }
+}
+/// Several things that a thread waits for: `poll` has such a list.
+impl<W: Watched<S>, S: Sys> WatchSet<S> for Pinned<W, S> {
+    fn nth(&self, n: usize) -> Option<Pin<&dyn Watched<S>>> {
+        self.get(n).map(|watch| watch as Pin<&dyn Watched<S>>)
     }
 }
 
@@ -494,6 +597,21 @@ impl<K: Ord, V, S: Sys, A: About<K, V>> Map<K, V, S, A> {
                 &entry.left
             } else {
                 &entry.right
+            }
+        }
+        best
+    }
+    /// The same, to change its value. As for [`get_mut`](Self::get_mut), an `A` isn't made of what changes.
+    pub fn starting_at_mut(&mut self, key: &K) -> Option<(&K, &mut V)> {
+        let (mut place, mut best) = (self.top.as_deref_mut(), None);
+        while let Some(entry) = place {
+            S::step();
+            entry.check();
+            place = if entry.key >= *key {
+                best = Some((&entry.key, &mut entry.value));
+                entry.left.as_deref_mut()
+            } else {
+                entry.right.as_deref_mut()
             }
         }
         best

@@ -368,10 +368,10 @@ impl<S: Sys> Crowded<S> {
         assert!(end.is_err(), "it never comes")
     }
 }
+impl<S: Sys> Named for Crowded<S> {
+    const NAME: PersonalityName = CROWDED;
+}
 impl<S: Sys> Personality<S> for Crowded<S> {
-    fn name(&self) -> PersonalityName {
-        CROWDED
-    }
     fn admit(
         &'static self,
         at: &mut At<'_, Top>,

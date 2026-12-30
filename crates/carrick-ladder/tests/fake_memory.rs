@@ -39,9 +39,9 @@ use carrick_ladder::{
 };
 use carrick_mem::{
     About, AccessError, Allowed, Array, Buffer, Bytes, Counted, Goes, Leaves, Lone, Loose, Map,
-    MapError, Mapped, Mark, MemObject, Memory, NewMapping, NoFork, PageNr, Pieces, PocketCpus,
-    PocketSize, Pool, Pooled, Ref, Rows, STEPS_IN_ONE_HOLD, Source, Sys, TakeError, TouchError,
-    Transfer, Vacant,
+    MapError, Mapped, Mark, MemObject, Memory, NewMapping, NoFork, PageNr, Pieces, Pinned,
+    PocketCpus, PocketSize, Pool, Pooled, Ref, Rows, STEPS_IN_ONE_HOLD, Source, Sys, TakeError,
+    TouchError, Transfer, Vacant,
 };
 use carrick_sync::{At, Current, Drain, Law, Level, Locked, ObjectL, Top, Word};
 use carrick_wire::{Count, Racy, bytes_of};
@@ -59,7 +59,7 @@ use std::{
     hint::spin_loop,
     iter, mem,
     ops::{ControlFlow, Range},
-    ptr::null_mut,
+    ptr::{self, null_mut},
     rc::Rc,
     sync::{
         Condvar, LazyLock, Mutex,
@@ -891,13 +891,15 @@ fn a_map_keeps_its_order() {
             }
         }
     }
-    fn agree(map: &Map<usize, usize, Fake>, there: &BTreeSet<usize>) {
+    fn agree(map: &mut Map<usize, usize, Fake>, there: &BTreeSet<usize>) {
         for key in 0..KEYS {
             let below = there.range(..=key).next_back().map(|k| (*k, k * 3));
             let above = there.range(key..).next().map(|k| (*k, k * 3));
             let near = [map.up_to(&key), map.starting_at(&key)].map(|e| e.map(|(k, v)| (*k, *v)));
             let value = there.contains(&key).then_some(key * 3);
-            let right = near == [below, above] && map.get(&key).copied() == value;
+            let to_change = map.starting_at_mut(&key).map(|(k, v)| (*k, *v));
+            let right =
+                near == [below, above] && to_change == above && map.get(&key).copied() == value;
             assert!(right, "a map isn't what it should be");
         }
     }
@@ -910,13 +912,13 @@ fn a_map_keeps_its_order() {
                     let room = Vacant::new(&mut cx.at).expect("room");
                     assert_eq!(map.insert(room, key, key * 3), None);
                     there.insert(key);
-                    agree(&map, &there);
+                    agree(&mut map, &there);
                 }
                 // They go in the order that came just before this one, so each is tried here too.
                 for key in mem::replace(&mut last, order.to_vec()) {
                     assert_eq!(map.remove(&key), Some(key * 3));
                     there.remove(&key);
-                    agree(&map, &there);
+                    agree(&mut map, &there);
                 }
                 drop(map);
                 cx.drain();
@@ -938,6 +940,8 @@ fn rows_are_what_a_plain_list_would_be() {
         Comes(u8),
         First(u8),
         Row(u8),
+        /// All rows but this one.
+        Others(u8),
     }
     type Value = (u32, Rc<()>);
     fn round(cx: &mut Cx, steps: &[Does]) {
@@ -960,11 +964,22 @@ fn rows_are_what_a_plain_list_would_be() {
                     rows.loses(&key, &mut gone);
                     plain_gone.extend(plain.remove(&key).unwrap_or_default())
                 }
+                Does::Others(but) => {
+                    rows.loses_all_of(|&key| key != but, &mut gone);
+                    for key in KEYS.iter().filter(|&&key| key != but) {
+                        plain_gone.extend(plain.remove(key).unwrap_or_default())
+                    }
+                }
             }
             for &key in KEYS {
                 let there = plain.get(&key).is_some_and(|row| !row.is_empty());
                 assert_eq!(rows.has(&key), there, "a row isn't what it should be")
             }
+            assert_eq!(
+                gone.how_many(),
+                plain_gone.len() as u64,
+                "how many have gone"
+            );
         }
         // Half of the rounds take the rest out one by one, and the others leave it to `drop`.
         if steps.len() % 2 == 1 {
@@ -975,7 +990,8 @@ fn rows_are_what_a_plain_list_would_be() {
             }
             assert_eq!(gone.is_empty(), plain_gone.is_empty());
             let went: BTreeSet<u32> = iter::from_fn(|| gone.takes().map(|one| one.0)).collect();
-            assert_eq!(went, plain_gone, "what goes isn't all on one heap")
+            assert_eq!(went, plain_gone, "what goes isn't all on one heap");
+            assert_eq!(gone.how_many(), 0, "how many have gone")
         }
         drop((rows, gone));
         cx.drain();
@@ -993,6 +1009,9 @@ fn rows_are_what_a_plain_list_would_be() {
                 steps.pop();
             }
         }
+        steps.push(Does::Others(2));
+        tries(cx, steps);
+        steps.pop();
     }
     alone("rows_are_what_a_plain_list_would_be", || {
         once(SMALL, |cx| {
@@ -1242,6 +1261,83 @@ fn a_map_that_fails_changes_nothing() {
             }
             println!("{refused} times there was no memory");
             assert!(refused > 0);
+        })
+    })
+}
+/// 1,000 values, each of which knows where it was put. None of them ever moves, also not as it goes. Memory runs out at each step once, and then
+/// all that are there go in the same way.
+#[test]
+fn what_is_pinned_never_moves() {
+    const MANY: usize = 1_000;
+    /// As large as what `poll` has for a descriptor, about.
+    struct Here {
+        at: Cell<usize>,
+        seen: std::rc::Rc<Cell<usize>>,
+        _more: [u64; 14],
+    }
+    impl Here {
+        fn is_at(&self) -> usize {
+            ptr::from_ref(self).addr()
+        }
+    }
+    impl Drop for Here {
+        fn drop(&mut self) {
+            // One that found no room has never been anywhere.
+            if self.at.get() != 0 {
+                assert_eq!(self.at.get(), self.is_at(), "a pinned value has moved")
+            }
+            self.seen.set(self.seen.get() + 1)
+        }
+    }
+    alone("what_is_pinned_never_moves", || {
+        once(16 << 20, |cx| {
+            let seen = std::rc::Rc::new(Cell::new(0));
+            let tally = carrick_mem::Tally::new(&mut cx.at).expect("there is memory");
+            let mut refused = 0;
+            for n in 0.. {
+                seen.set(0);
+                let held = carrick_mem::Held::nothing(tally.clone());
+                let mut all = Pinned::<Here, Fake>::with_room_for(MANY, held);
+                let (made, no) = Refuse::Only(n).during(|| {
+                    (0..MANY).try_for_each(|nth| {
+                        let (at, seen) = (Cell::new(0), seen.clone());
+                        let _more = [0; 14];
+                        all.push(&mut cx.at, Here { at, seen, _more })?;
+                        let here = all.get(nth).expect("it has just come");
+                        here.at.set(here.is_at());
+                        Ok::<_, TakeError>(())
+                    })
+                });
+                assert_eq!(made.is_err(), no);
+                let there = all.len();
+                for nth in 0..there {
+                    let here = all.get(nth).expect("it's one of them");
+                    assert_eq!(here.at.get(), here.is_at(), "a pinned value has moved")
+                }
+                assert!(all.get(there).is_none(), "one more than there are");
+                let before = seen.get();
+                let mut pauses = 0;
+                let pause = || {
+                    pauses += 1;
+                    false
+                };
+                Fake::during_if(Place::Pauses, pause, || all.goes(&mut cx.at));
+                let pages = there.div_ceil(PAGE / size_of::<Here>());
+                assert_eq!(
+                    pauses,
+                    pages.saturating_sub(1),
+                    "how often others may have the CPU"
+                );
+                assert_eq!(seen.get() - before, there, "each of them goes once");
+                assert_eq!(finding(cx), Ok(()));
+                if !no {
+                    assert_eq!(there, MANY);
+                    break;
+                }
+                refused += 1
+            }
+            println!("{refused} times there was no memory");
+            assert!(refused > 0)
         })
     })
 }

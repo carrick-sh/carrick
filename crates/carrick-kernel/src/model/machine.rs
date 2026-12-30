@@ -651,6 +651,12 @@ impl UserRegs for Regs {
     fn pc(&self) -> u64 {
         0
     }
+    fn sp(&self) -> u64 {
+        0
+    }
+    fn call_words(&self) -> (u64, [u64; 6]) {
+        (0, [0; 6])
+    }
 }
 /// The frame's number is behind [`Pte::BITS`], and what kind of entry it is in the lowest of those. No program here runs any code.
 pub struct Pte;
@@ -703,8 +709,8 @@ unsafe impl Arch for Cpu {
     type Pte = Pte;
     type Root = ();
     type Flush = Nobody;
-    fn enter_user(_: &mut Regs) -> Trap {
-        Trap::Syscall { imm: 0 }
+    fn enter_user(_: &mut Regs) -> Left {
+        Left::without_a_fault(Trap::Syscall { imm: 0 })
     }
     fn save_extra(_: &mut ()) {}
     fn load_extra(_: &()) {}

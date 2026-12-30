@@ -1,5 +1,9 @@
 //! What can go wrong in this crate, and who notices.
 carrick_wire::mistakes! {
+    /// A program may read a page that it has written to, and writes to it again. It hears that nobody has touched the page.
+    ARefusedPageIsNew => ["carrick-ladder cases_that_run_already" says "faults: not as on Linux"];
+    /// A page is there, and it may not be used like that. The program hears that nothing is there.
+    EveryFaultIsNothingThere => ["carrick-ladder cases_that_run_already" says "faults: not as on Linux"];
     /// The list of threads counts a change only as it begins. So two of them look like none, and each second time a list that stands still seems to change.
     AChangeIsCountedOnce => ["carrick-mem live::model::the_first_leaves_and_its_place_is_taken" says "it never was like that"];
     /// The count says that a change is over before the first link has changed.
@@ -269,6 +273,8 @@ carrick_wire::mistakes! {
     ARowTakesThoseBelow => ["carrick-ladder rows_are_what_a_plain_list_would_be" says "a row isn't what it should be"];
     /// A whole row goes where others wait to be dropped, and only the row is still found there.
     ALooseRowHidesOthers => ["carrick-ladder rows_are_what_a_plain_list_would_be" says "what goes isn't all on one heap"];
+    /// A whole row goes, and it counts as one value, however long it was.
+    ALongRowCountsAsOne => ["carrick-ladder rows_are_what_a_plain_list_would_be" says "how many have gone"];
     /// One more goes where others wait to be dropped, and those are lost.
     OneMoreHidesTheOthers => ["carrick-ladder rows_are_what_a_plain_list_would_be" says "what goes isn't all on one heap"];
     /// Thousands of values go while a lock is held, and the check for that sees none of them.
@@ -306,6 +312,13 @@ carrick_wire::mistakes! {
     /// The last count on a frame goes, and nobody gives the frame back.
     TheLastCountForgetsTheFrame => ["carrick-ladder frames_that_come_back_are_all_there"
         says "PAGE: a frame got lost"];
+    /// The kernel keeps a list for a program that may make it very long, and it counts for nobody.
+    WhatIsPinnedIsFree => ["carrick-ladder uses::a_sleeper_with_a_long_list_uses_more"
+        says "a long list counts for the container"];
+    /// Such a list goes, and nobody else gets the CPU before all of it has gone.
+    ALongListGoesAtOnce => ["carrick-ladder what_is_pinned_never_moves" says "how often others may have the CPU"];
+    /// A list takes each value out before it goes, also one that must not move.
+    WhatGoesMovesFirst => ["carrick-ladder what_is_pinned_never_moves" says "a pinned value has moved"];
     /// A page of the heap comes back whole, and stays cut into its old size.
     AnEmptyPageStays => [
         "carrick-ladder the_heap_gives_its_pages_back" says "PAGE: the heap keeps a page that nobody needs",
@@ -690,7 +703,8 @@ carrick_wire::mistakes! {
         says "ParentFirst: frames, unused ones, copies"];
     /// A frame that was taken for nothing looks like one that was needed.
     UnusedIsntCounted => ["carrick-ladder rows::whoever_writes_first_copies"
-        says "ParentBetween: frames, unused ones, copies"];
+        says "ParentBetween: frames, unused ones, copies",
+        "carrick-ladder a_handlers_frame_may_lack_either_page" says "frames of them went back unused"];
     /// Whoever writes to a shared page gets only a part of it.
     ACopyIsHalfAPage => ["carrick-ladder rows::both_write_and_neither_sees_it" says "bytes of page 0 got lost"];
     /// Whoever keeps its page may write to it again, and every CPU is interrupted for that (#5214).
@@ -758,6 +772,9 @@ carrick_wire::mistakes! {
     /// A touch has a frame, and finds no memory for the rest. Then nobody has that frame any more.
     ATouchLosesItsFrame => ["carrick-ladder a_touch_without_memory_beside_a_fork"
         says "something stayed behind"];
+    /// The same, if it has a list for its block and finds no memory for the page tables.
+    AMissingTableLosesTheList => ["carrick-ladder a_handlers_frame_may_lack_either_page"
+        says "frames are out, and it was"];
     /// Whoever changes a page of 2 MiB changes the list that another space has too.
     ASharedListIsChanged => ["carrick-ladder rows::both_write_and_neither_sees_it"
         says "a fault that never ends",

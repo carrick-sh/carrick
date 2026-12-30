@@ -45,6 +45,15 @@ impl UserRegs for Regs {
     fn pc(&self) -> u64 {
         self.rip
     }
+    fn sp(&self) -> u64 {
+        self.rsp
+    }
+    fn call_words(&self) -> (u64, [u64; 6]) {
+        (
+            self.rax,
+            [self.rdi, self.rsi, self.rdx, self.r10, self.r8, self.r9],
+        )
+    }
 }
 
 /// What this CPU can do, as CPUID says it in EDX for function 1. A program may ask that itself, and hears the same.

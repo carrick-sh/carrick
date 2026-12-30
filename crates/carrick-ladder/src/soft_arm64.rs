@@ -216,6 +216,10 @@ pub const WANTS_ANSWERS: &[(TestFile, &str)] = &[
         ladder("whole_stacks"),
         "at_the_cpus::whoever_waits_for_the_lock_has_a_name",
     ),
+    (
+        ladder("whole_stacks"),
+        "at_the_cpus::scripts_say_who_waits_on_a_running_machine",
+    ),
 ];
 
 /// The tests of this program that arm64 Linux ignores, by what our sources say. Each of them has its reason beside it.
@@ -338,10 +342,12 @@ pub const NO_MACHINE: &[TestFile] = &[
     ladder("ask_linux"),
     ladder("bare"),
     ladder("container"),
+    ladder("d_scripts"),
     ladder("fake_cpu"),
     ladder("fake_kernel"),
     ladder("fake_linux"),
     ladder("fake_memory"),
+    ladder("fake_pipe"),
     ladder("fake_programs"),
     ladder("fake_threads"),
     ladder("facts"),

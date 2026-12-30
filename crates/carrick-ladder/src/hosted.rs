@@ -9,17 +9,17 @@ use carrick_arch::{Arch, CpuId, Ticks, UserVa};
 use carrick_cpu_x86::Regs;
 use carrick_elf::*;
 use carrick_guest_linux::{
-    Arg, Base, Begins, FrameInputs, Linux, LinuxRegs, RestoreVectors, SigreturnFailed,
+    Arg, Base, Begins, FrameInputs, Linux, LinuxRegs, Mistake, RestoreVectors, SigreturnFailed,
     SigreturnRead, SigreturnReady, SigreturnStage, SigreturnStep,
 };
 use carrick_kernel::{
-    AllIdle, Cx, Exiting, Finding, Kinds, Launch, Personality, Real, Roles, ThreadRole, Trouble,
-    drain_here, run,
+    AllIdle, Cx, Exiting, Finding, Kinds, Launch, Named, Personality, Real, Roles, ThreadRole,
+    Trouble, drain_here, run,
 };
 use carrick_linux::Packer;
 use carrick_linux_abi::{
     Answer, Call, ChildStack, ChosenStack, CpuCan, Errno, Feature, Features, First, FrameBuf,
-    FramePlaces, FrameView, LINUX, Payload, RegVal, SegmentBase, Word, X86_64, frame,
+    FramePlaces, FrameView, LINUX, LastFault, Payload, RegVal, SegmentBase, Word, X86_64, frame,
 };
 use carrick_mem::{Array, Counted, Pool, Pooled, Ref, Sys, TakeError, as_dyn};
 use carrick_sync::{Alerts, At, Drain, Ended, Gate, ObjectL, State, Top, Until};
@@ -123,6 +123,13 @@ impl LinuxRegs for FakeRegs {
         extra.0 = to.address().ok_or(Errno::EPERM)?.get();
         Ok(())
     }
+    fn mistake(&self, trouble: Trouble, _: &FakeExtra, before: LastFault) -> Mistake {
+        let on_x86 = carrick_cpu_x86::Regs {
+            rip: self.pc,
+            ..Default::default()
+        };
+        on_x86.mistake(trouble, &Default::default(), before)
+    }
     fn frame_below(chosen: ChosenStack) -> Option<FramePlaces> {
         frame::x86_64::frame_below(chosen)
     }
@@ -161,6 +168,7 @@ impl LinuxRegs for FakeRegs {
                 stack: inputs.stack,
                 mask: inputs.mask,
                 info: inputs.info,
+                fault: inputs.fault,
                 vectors: &xsave,
             },
         )
@@ -533,7 +541,7 @@ pub fn boot_without_pockets(
 /// With Linux as its only personality.
 pub fn boot_linux(cpus: u32) -> Host {
     boot_with(cpus, 64 << 20, |record, cpu| {
-        run::<FakeCpu>(record, cpu, Linux::add)
+        run::<FakeCpu>(record, cpu, Kinds::link::<Linux<_>>)
     })
 }
 /// A machine that has run for long may have few free frames side by side. In this one there are never more than `RUN`,
@@ -991,13 +999,13 @@ where
         toy.load(cx, what)
     }
 }
+impl<S: Sys> Named for Sleeper<S> {
+    const NAME: PersonalityName = SLEEPER;
+}
 impl<S: Sys> Personality<S> for Sleeper<S>
 where
     <S::A as Arch>::Regs: ToyRegs,
 {
-    fn name(&self) -> PersonalityName {
-        SLEEPER
-    }
     fn admit(
         &'static self,
         at: &mut At<'_, Top>,

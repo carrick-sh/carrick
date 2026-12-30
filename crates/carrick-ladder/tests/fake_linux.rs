@@ -3,8 +3,8 @@ use carrick_arch::{Arch, CpuId, KernelStack, Pages, Ticks, UserVa};
 use carrick_elf::SegmentFlags;
 use carrick_guest_linux::Linux;
 use carrick_kernel::{
-    AllIdle, Cx, Exiting, Finding, Launch, Personality, Real, Roles, ThreadRole, Trouble,
-    drain_here, run,
+    AllIdle, Cx, Exiting, Finding, Kinds, Launch, Named, Personality, Real, Roles, ThreadRole,
+    Trouble, drain_here, run,
 };
 use carrick_ladder::{
     alone::alone,
@@ -50,6 +50,8 @@ mod holds;
 mod in_line;
 #[path = "fake_linux/meetings.rs"]
 mod meetings;
+#[path = "fake_linux/poll_lists.rs"]
+mod poll_lists;
 #[path = "fake_linux/polls.rs"]
 mod polls;
 #[path = "fake_linux/rights.rs"]
@@ -114,13 +116,13 @@ fn size_of_piece(len: usize) -> usize {
 impl<S: Sys> Pooled for Thread<S> {
     fn last(&mut self, _: &mut At<'_, Drain>) {}
 }
+impl<S: Sys> Named for Thief<S> {
+    const NAME: PersonalityName = TOY;
+}
 impl<S: Sys> Personality<S> for Thief<S>
 where
     <S::A as Arch>::Regs: ToyRegs,
 {
-    fn name(&self) -> PersonalityName {
-        TOY
-    }
     fn admit(
         &'static self,
         at: &mut At<'_, Top>,
@@ -335,7 +337,7 @@ fn with_a_thief(cpus: u32) -> Host {
             let (toy, threads) = (Toy::new(|| ()), Pool::new::<S>());
             let has = Has::default();
             kinds.add(at, Thief { toy, threads, has })?;
-            Linux::add(kinds, at)
+            kinds.link::<Linux<_>>(at)
         })
     })
 }
@@ -603,7 +605,7 @@ fn linux() -> Host {
 }
 fn linux_with(cpus: u32) -> Host {
     boot_with(cpus, RAM, |record, cpu| {
-        run::<FakeCpu>(record, cpu, Linux::add)
+        run::<FakeCpu>(record, cpu, Kinds::link::<Linux<_>>)
     })
 }
 /// A wait takes the children in the order in which they came, or the first process doesn't end well.
@@ -939,29 +941,15 @@ fn gaps_of(all: &Family, begins: Begin) -> Gaps {
     stop(one.host);
     gaps
 }
-/// What nobody has written, and a program would have needed it. Each kind has a count of its own.
+/// What nobody has written, and a program would have needed it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Gaps {
-    /// Calls, and all else but handlers.
     unwritten: u64,
-    handlers: u64,
 }
 impl Gaps {
-    const NONE: Gaps = Gaps {
-        unwritten: 0,
-        handlers: 0,
-    };
+    const NONE: Gaps = Gaps { unwritten: 0 };
     fn unwritten(unwritten: u64) -> Self {
-        Gaps {
-            unwritten,
-            ..Gaps::NONE
-        }
-    }
-    fn handlers(handlers: u64) -> Self {
-        Gaps {
-            handlers,
-            ..Gaps::NONE
-        }
+        Gaps { unwritten }
     }
 }
 /// A machine that runs such containers one after the other.
@@ -1006,10 +994,7 @@ impl OneByOne {
         places: &[(u64, Ticks)],
         looks: impl Fn(&Host, u64, &[u64]),
     ) -> (News, Gaps) {
-        let counted = |host: &Host| {
-            let counts = host.counts();
-            [Count::UnknownCall, Count::HandlerMissed].map(|what| counts[what as usize])
-        };
+        let counted = |host: &Host| host.counts()[Count::UnknownCall as usize];
         let before = counted(&self.host);
         places.iter().for_each(|&(at, _)| self.host.hold(at));
         self.ran += 1;
@@ -1034,8 +1019,7 @@ impl OneByOne {
         assert_eq!(whose, self.ran, "news of another one");
         let after = counted(&self.host);
         let gaps = Gaps {
-            unwritten: after[0] - before[0],
-            handlers: after[1] - before[1],
+            unwritten: after - before,
         };
         (news, gaps)
     }
@@ -1133,7 +1117,7 @@ fn hears_what_there_is(boots: fn(u32, u64, Main) -> Host, kept: Pages) {
     let host = boots(2, RAM, |record, cpu| {
         run::<FakeCpu>(record, cpu, |kinds, at| {
             HAS.store(Real::<FakeCpu>::memory().frames.all().bytes(), Relaxed);
-            Linux::add(kinds, at)
+            kinds.link::<Linux<_>>(at)
         })
     });
     let (mut host, mut slow) = (at_that_time(host), Slow::new(PAGE));
@@ -1356,15 +1340,27 @@ fn nobody_becomes_somebody_else() {
         )
     })
 }
-/// A child has its parent's handler, and makes a mistake. The handler doesn't run before slice 5, so that is counted, and the
-/// parent hears which signal it was. A child that holds the signal back, or has taken the handler back, ends in the same way on
-/// Linux too, so nobody counts those.
+/// A child has its parent's handler, and makes a mistake. The handler runs, and ends the child with a number of its own. A child that holds the
+/// signal back, or has no handler any more, ends by the signal. With `SA_RESETHAND` the handler is gone when it begins *(record:
+/// `faults-order`)*.
 #[test]
-fn a_childs_handler_that_doesnt_run_is_counted() {
+fn a_childs_mistake_runs_its_handler() {
+    const RESETHAND: u64 = 0x8000_0000;
     const NOWHERE: u64 = 8;
+    const ITS_END: u64 = 5;
     let segv = Signal::SIGSEGV;
     let mut all = Family::new();
+    let handler = all.here();
+    all.0.push(Step::Call([EXIT_GROUP, ITS_END, 0]));
+    // It asks who hears the signal from now on. If that is still this one, it ends with another number.
+    let handler_for_once = all.here();
+    all.does(action(segv, 0, GIVES));
+    all.finds_at(GIVES.into(), 0);
+    all.0.push(Step::Call([EXIT_GROUP, ITS_END, 0]));
     let with_a_handler = all.here();
+    all.0.push(Step::Load(NOWHERE));
+    let once = all.here();
+    all.catches(segv, handler_for_once, RESETHAND, 0);
     all.0.push(Step::Load(NOWHERE));
     let holds_it_back = all.here();
     all.puts(&[1 << (segv.get() - 1)]);
@@ -1375,19 +1371,19 @@ fn a_childs_handler_that_doesnt_run_is_counted() {
     all.does(action(segv, TAKES, 0));
     all.0.push(Step::Load(NOWHERE));
     let begins = all.here();
-    all.puts(&[0x1111, 0, 0, 0]);
-    all.does(action(segv, TAKES, 0));
-    for (child, number) in [(with_a_handler, 2), (holds_it_back, 3), (without, 4)] {
+    all.catches(segv, handler, 0, 0);
+    for (child, number, status) in [
+        (with_a_handler, 2, ITS_END << 8),
+        (holds_it_back, 3, segv.get().into()),
+        (without, 4, segv.get().into()),
+        (once, 5, ITS_END << 8),
+    ] {
         all.forks(child, number);
-        all.waits_for_one_that(number, segv.get().into())
+        all.waits_for_one_that(number, status)
     }
     all.ends();
-    alone("a_childs_handler_that_doesnt_run_is_counted", || {
-        assert_eq!(
-            gaps_of(&all, begins),
-            Gaps::handlers(1),
-            "handlers were counted"
-        )
+    alone("a_childs_mistake_runs_its_handler", || {
+        assert_eq!(gaps_of(&all, begins), Gaps::NONE)
     })
 }
 /// A program with a handler for SIGCHLD hears of its child's end, and not before it lets the signal through. If it ignores the signal, or has
@@ -1451,7 +1447,7 @@ fn a_handler_hears_of_a_childs_end() {
     })
 }
 /// A program has a handler for a signal that somebody sends. It runs on the way out when the signal isn't held back,
-/// returns via `rt_sigreturn`, and leaves `HandlerMissed` at 0.
+/// returns via `rt_sigreturn`.
 #[test]
 fn a_handler_for_a_sent_signal_runs() {
     const CHILD: u32 = 2;
@@ -2580,7 +2576,7 @@ fn a_sleeper_comes_before_the_parent(name: &str, all: &Family, begins: Begin) {
     alone(name, || {
         let mut host = boot_with(1, RAM, |record, cpu| {
             run::<FakeCpu>(record, cpu, |kinds, at| {
-                Linux::add(kinds, at)?;
+                kinds.link::<Linux<_>>(at)?;
                 kinds.add(at, Sleeper::default())
             })
         });
@@ -4063,8 +4059,6 @@ fn a_handler_cuts_a_read_of_the_input_short() {
                 "how the parent ended with flags {flags:#x}"
             )
         }
-        let handlers = host.counts()[Count::HandlerMissed as usize];
-        assert_eq!(handlers, 0, "no missed handlers");
         stop(host)
     })
 }
@@ -4122,8 +4116,6 @@ fn a_handler_cuts_a_write_short() {
                 "how the parent ended"
             );
         }
-        let handlers = host.counts()[Count::HandlerMissed as usize];
-        assert_eq!(handlers, 0, "no missed handlers");
         stop(host)
     })
 }
@@ -5825,7 +5817,7 @@ fn a_kill_beside_a_fork() {
         let mut host = boot_with(2, RAM, |record, cpu| {
             run::<FakeCpu>(record, cpu, |kinds, at| {
                 kinds.add(at, Toy::new(|| ()))?;
-                Linux::add(kinds, at)
+                kinds.link::<Linux<_>>(at)
             })
         });
         let mut slow = Slow::new(PAGE);
@@ -5925,10 +5917,10 @@ const HAS_ITS_OWN_IN_A_VFORK: u64 = 1 << 17 | 1 << 19;
 impl Pooled for ShortThread {
     fn last(&mut self, _: &mut At<'_, Drain>) {}
 }
+impl<const LAUNCHES: bool> Named for Short<LAUNCHES> {
+    const NAME: PersonalityName = LINUX;
+}
 impl<const LAUNCHES: bool> Personality<Real<FakeCpu>> for Short<LAUNCHES> {
-    fn name(&self) -> PersonalityName {
-        LINUX
-    }
     fn admit(
         &'static self,
         at: &mut At<'_, Top>,
@@ -6213,6 +6205,9 @@ fn a_parent_without_memory_for_the_number_is_killed() {
     };
     alone("a_parent_without_memory_for_the_number_is_killed", || {
         let (mut host, mut slow) = (short::<false>(), Slow::new(PAGE));
+        // A fork here takes five frames, and one more for each page that the heap has to buy for it. Which pages the heap has kept depends on
+        // whether the program before went on beside its child. So no slice may end, or the counts below aren't one run.
+        host.stop_the_clock();
         let mut job = 0;
         let mut ends_the_parent = |frames: &u32| {
             job += 1;

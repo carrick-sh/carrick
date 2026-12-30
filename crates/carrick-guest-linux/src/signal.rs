@@ -11,11 +11,11 @@ use crate::{
     linux::{Early, LinuxThread},
     tests_beside,
 };
-use carrick_arch::Arch;
-use carrick_kernel::{Cx, Process, Thread};
+use carrick_arch::{Arch, UserVa};
+use carrick_kernel::{Cx, Process, Thread, Trouble};
 use carrick_linux_abi::{
-    Cpu, Does, Errno, MaskChange, Pid, SigAction, SigStack, Signal, SignalSet, Status, Tid, Whom,
-    Word,
+    Cpu, Does, Errno, LastFault, MaskChange, Pid, Resource, SigAction, SigStack, Signal, SignalSet,
+    Tid, Whom, Word,
 };
 use carrick_mem::Sys;
 use carrick_sync::{
@@ -23,7 +23,7 @@ use carrick_sync::{
 };
 use carrick_wire::{Count, must, stop, wrong};
 use deliver::FrameRoom;
-use state::{Then, WaitSignal, misses_a_handler};
+use state::{TakenInfo, Then, WaitSignal};
 
 mod deliver;
 pub(crate) mod queue;
@@ -31,15 +31,24 @@ mod state;
 mod way_back;
 pub(crate) use deliver::{on_the_way_out, rt_sigreturn};
 pub(crate) use state::{
-    Budget, ForThread, FromAChild, ItsPlace, Message, Nth, Numbered, OfProcess, Rest, Sender, Sent,
-    SentToMany, ThreadPlace, To, Unwritten, Whose, goes_on_at_once, others_go_first,
-    until_a_signal,
+    AtMost, Brings, Budget, ForThread, FromAChild, ItsPlace, Message, Needs, NotSent, Nth,
+    Numbered, OfProcess, Rest, Sender, Sent, SentToMany, ThreadPlace, To, Unwritten, Whose,
+    goes_on_at_once, others_go_first, until_a_signal,
 };
 pub(crate) use way_back::{counts, maps};
 
 impl From<Unwritten> for Early {
     fn from(_: Unwritten) -> Self {
         Early::Unwritten
+    }
+}
+impl From<NotSent> for Early {
+    fn from(why: NotSent) -> Self {
+        match why {
+            NotSent::Unwritten => Early::Unwritten,
+            NotSent::TooManyWait => Errno::EAGAIN.into(),
+            NotSent::NoMemory => Early::NoMemory(Errno::EAGAIN),
+        }
     }
 }
 /// The signal ends the process. Linux also writes what the program had in its memory into a file, if it's such a signal and
@@ -292,15 +301,35 @@ pub(crate) fn breathe<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>) -> Result
     }
     Ok(())
 }
-/// The program has made a mistake, and the CPU says so. The signal ends it: signal(7). It doesn't help to ignore one that comes
-/// from a fault, to hold it back, or to be process 1 (#4698, fact 19). If the program has a handler, Linux runs that. Here nobody has
-/// written it yet for a program's own mistakes (#4825, step d). So the program ends all the same, and it's counted.
-pub(crate) fn by_mistake<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>, signal: Signal) {
-    if me.signals().has_handler(&mut cx.at, signal) && !wrong!(AHandlerIsForgotten) {
-        misses_a_handler::<S>()
+/// The program has made a mistake, and the CPU says so. This thread gets the signal at once, before any other, and nobody else can take it:
+/// signal(7). If the program has no handler for it, or ignores it or holds it back, the signal ends it, also if it's process 1 (#4698, fact
+/// 19). Otherwise the handler finds the program where it has made the mistake, and that's where it goes on after it *(record:
+/// `faults-order`)*.
+pub(crate) fn by_mistake<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>, trouble: Trouble)
+where
+    <S::A as Arch>::Regs: LinuxRegs<Extra = <S::A as Arch>::Extra>,
+{
+    let before = me.signal.last_fault(&mut cx.at);
+    let regs = cx.regs().clone();
+    let mut mistake = None;
+    cx.extra(|extra| mistake = Some(regs.mistake(trouble, extra, before)));
+    let mistake = must(mistake, "every mistake is one of Linux's");
+    me.signal.shows(&mut cx.at, mistake.shows);
+    if wrong!(TheHandlerSkipsTheInstruction)
+        && let Some(behind) = UserVa::new(carrick_arch::UserRegs::pc(&regs).wrapping_add(4))
+    {
+        cx.regs().goes_on_at(behind)
     }
-    leaves_no_core(cx, me, signal);
-    cx.end_process(Status::Signalled(signal).into())
+    let (process, thread) = (cx.process(), cx.thread());
+    let info = TakenInfo::Fault {
+        code: mistake.code,
+        addr: mistake.address,
+    };
+    let has_handler =
+        (me.signals()).queues_a_mistake(&mut cx.at, process, thread, mistake.signal, info);
+    if !has_handler {
+        leaves_no_core(cx, me, mistake.signal)
+    }
 }
 /// Whoever writes, for the moment when nobody reads any more.
 pub(crate) struct Writer<'a, S: Sys> {
@@ -327,7 +356,7 @@ impl<'a, S: Sys> Writer<'a, S> {
             let message = Message {
                 signal: Signal::SIGPIPE,
                 to: To::Thread(self.nth),
-                from: Sender::Process(self.pid),
+                from: Sender::Process(self.pid).into(),
             };
             let sent = (self.signals).gets(at, self.process, message);
             must(sent.ok(), "SIGPIPE stops nobody")
@@ -339,9 +368,17 @@ impl<'a, S: Sys> Writer<'a, S> {
 pub(crate) struct OfThread<S: Sys> {
     said: Locked<Said<S>, SignalsL, S>,
 }
+/// What a frame says of its thread, beside the registers.
+#[derive(Clone, Copy)]
+struct InAFrame {
+    stack: SigStack,
+    fault: LastFault,
+}
 struct Said<S: Sys> {
     /// Another stack for its handlers.
     stack: SigStack,
+    /// What the CPU has said about its last mistake. It stays for ever: a new thread and a child begin with it, and so does the next program.
+    last_fault: LastFault,
     /// Per-thread scratch buffer for one signal frame, lazily allocated on first handler or
     /// `rt_sigreturn` and freed on exit or `execve` (never copied on `fork`).
     frame_room: Option<FrameRoom<S>>,
@@ -354,6 +391,7 @@ impl<S: Sys> Default for OfThread<S> {
     fn default() -> Self {
         let said = Locked::new(Said {
             stack: SigStack::NONE,
+            last_fault: LastFault::NONE,
             frame_room: None,
         });
         OfThread { said }
@@ -380,9 +418,13 @@ impl<S: Sys> OfThread<S> {
         if wrong!(AChildHasNoOtherStack) {
             return OfThread::default();
         }
-        let stack = self.said.with(at, |said, _| said.stack);
+        let InAFrame {
+            stack,
+            fault: last_fault,
+        } = self.for_a_frame(at);
         let said = Locked::new(Said {
             stack,
+            last_fault,
             frame_room: None,
         });
         OfThread { said }
@@ -392,10 +434,28 @@ impl<S: Sys> OfThread<S> {
         if wrong!(ANewThreadHasItsMakersStack) {
             return self.copy(at);
         }
-        OfThread::default()
+        let said = Locked::new(Said {
+            stack: SigStack::NONE,
+            last_fault: self.last_fault(at),
+            frame_room: None,
+        });
+        OfThread { said }
     }
-    pub(super) fn stack(&self, at: &mut At<'_, Top>) -> SigStack {
-        self.said.with(at, |said, _| said.stack)
+    fn last_fault(&self, at: &mut At<'_, Top>) -> LastFault {
+        if wrong!(NobodyKnowsTheLastFault) {
+            return LastFault::NONE;
+        }
+        self.said.with(at, |said, _| said.last_fault)
+    }
+    fn shows(&self, at: &mut At<'_, Top>, fault: LastFault) {
+        self.said.with(at, |said, _| said.last_fault = fault)
+    }
+    /// Both in one hold.
+    fn for_a_frame(&self, at: &mut At<'_, Top>) -> InAFrame {
+        self.said.with(at, |said, _| InAFrame {
+            stack: said.stack,
+            fault: said.last_fault,
+        })
     }
     pub(super) fn disarm_stack(&self, at: &mut At<'_, Top>) {
         self.said.with(at, |said, _| said.stack = SigStack::NONE)
@@ -441,16 +501,17 @@ pub(crate) fn kill<S: Sys>(
         Whom::OwnGroup | Whom::Group(_) if wrong!(AGroupIsOneProcess) => To::Process,
         Whom::OwnGroup | Whom::Everybody | Whom::Group(_) => To::Many,
     };
-    send(cx, me, whom, args.signal.read(), to)
+    let from = Sender::Process(me.process.family.member.pid());
+    send(cx, me, (whom, to), args.signal.read(), from.into())
 }
 /// Nobody there (ESRCH) comes before a bad signal (EINVAL). Whoever has ended and hasn't been waited for is still there, and does
 /// nothing with it.
 fn send<S: Sys>(
     cx: &mut Cx<'_, S>,
     me: &LinuxThread<S>,
-    whom: Whom,
+    (whom, to): (Whom, To),
     signal: Result<Option<Signal>, Errno>,
-    to: To,
+    from: Brings,
 ) -> Result<(), Early> {
     if wrong!(ABadSignalComesFirst) {
         signal?;
@@ -460,7 +521,7 @@ fn send<S: Sys>(
         .process
         .family
         .member
-        .send_to(&mut cx.at, whom, to_send, to);
+        .sends_as(&mut cx.at, whom, to_send, to, from);
     let anybody = match result {
         Ok(anybody) => anybody,
         Err(why) => {
@@ -487,7 +548,8 @@ pub(crate) fn tkill<S: Sys>(
     args: TkillArgs,
 ) -> Result<(), Early> {
     let thread = args.thread.read()?;
-    send_to_thread(at, member, None, thread, args.signal.read())
+    let from = Sender::ToOneThread(member.pid());
+    send_to_thread(at, member, (None, thread), args.signal.read(), from.into())
 }
 arguments! {
     pub(crate) struct TgkillArgs {
@@ -505,43 +567,53 @@ pub(crate) fn tgkill<S: Sys>(
 ) -> Result<(), Early> {
     let (first, thread) = (args.process.read()?, args.thread.read()?);
     let process = (!wrong!(AnyProcessHasTheThread)).then_some(first);
-    send_to_thread(at, member, process, thread, args.signal.read())
+    let from = Sender::ToOneThread(member.pid());
+    send_to_thread(
+        at,
+        member,
+        (process, thread),
+        args.signal.read(),
+        from.into(),
+    )
 }
 /// As [`send`], for one thread, found and reached in one hold of the family's lock.
 fn send_to_thread<S: Sys>(
     at: &mut At<'_, Top>,
     member: &Member<S>,
-    process: Option<Tid>,
-    thread: Tid,
+    (process, thread): (Option<Tid>, Tid),
     signal: Result<Option<Signal>, Errno>,
+    from: Brings,
 ) -> Result<(), Early> {
     if wrong!(ABadSignalComesFirst) {
         signal?;
     }
     let mut sent = Ok(());
     let mut rest = None;
-    let by = member.pid();
+    let mut budget = Budget::of_one_hold();
+    let needs = Needs::new(signal.ok().flatten(), from.into());
+    budget.renews(at, needs, AtMost::One, from);
     let found = member.reaches(at, process, thread, |at, who, found| {
         let to = who.nth.map(To::Thread);
         if let (Ok(Some(signal)), Some(to), Found::Lives { member, process }) = (signal, to, found)
         {
-            let budget = &mut Budget::of_one_hold();
-            let from = Sender::ToOneThread(by);
+            let from = from.into();
             let message = Message { signal, to, from };
-            match (member.signals).tells(at, process, message, budget) {
+            budget.is_for(member.about.limit(at, Resource::PendingSignals).soft);
+            match (member.signals).tells(at, process, message, &mut budget) {
                 Ok(more) => rest = more.map(|more| (member.clone(), more)),
                 Err(why) => sent = Err(why),
             }
         }
     });
     if let Some((member, rest)) = rest {
-        sent = rest.finishes(at, &member.signals, others_go_first::<S>)
+        sent = rest.finishes(at, &member.signals, &mut budget, others_go_first::<S>)
     }
     if !found {
         return Err(Errno::ESRCH.into());
     }
     signal?;
-    Ok(sent?)
+    sent?;
+    Ok(budget.says_so()?)
 }
 arguments! {
     pub(crate) struct RtSigactionArgs {

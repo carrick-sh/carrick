@@ -1069,7 +1069,7 @@ pub fn what_a_space_refuses(cx: &mut Cx) {
 pub fn run(at: UserVa) -> (Trap, <Cpu as Arch>::Regs) {
     let mut regs = <Cpu as Arch>::Regs::start(at, at);
     loop {
-        let trap = Cpu::enter_user(&mut regs);
+        let trap = Cpu::enter_user(&mut regs).trap;
         if trap == Trap::Pending {
             Cpu::cpu().pending.swap(0, SeqCst);
             continue;

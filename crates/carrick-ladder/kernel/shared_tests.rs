@@ -605,7 +605,7 @@ fn an_old_entry_does_no_harm(cx: &mut Cx) {
                 ReadOnly => {
                     assert_eq!(see(cx, &space, [0]), [value], "{what:?}");
                     let no = write(cx, &space, at, 9);
-                    assert!(matches!(no, Err(TouchError::Fault)), "{what:?}: {no:?}")
+                    assert!(matches!(no, Err(TouchError::Fault(_))), "{what:?}: {no:?}")
                 }
                 AWord => {
                     // The byte that everybody writes, and three from the start.
