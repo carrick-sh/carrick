@@ -87,10 +87,19 @@ fn two_threads() {
 }
 /// The first thread sleeps in a `read`, and holds these back no more. Another one sends.
 fn not_held_back() {
+    const IS_OVER: u64 = 2;
     static FIRST: AtomicU64 = AtomicU64::new(0);
     extern "C" fn sends(signal: u64) {
         let (process, first) = (must(call(GETPID, [])), FIRST.load(SeqCst));
-        until(|| shared_proc::sleeps_in(process, first) == Ok(Some(READ)));
+        until(|| {
+            // Its call is over already. It says why.
+            let is_over = STEP.load(SeqCst) == IS_OVER;
+            is_over
+                || match shared_proc::sleeps_in(process, first) {
+                    Ok(call) => call == Some(READ),
+                    Err(why) => stop(b"nobody says in which call it sleeps: ", why),
+                }
+        });
         if signal == SIGURG {
             send(SIGURG);
             // Nobody wakes for that. If somebody does, `read` says so.
@@ -107,16 +116,20 @@ fn not_held_back() {
     ));
     title(b"a read sleeps, and its thread doesn't hold the signal back");
     Action::heard(0).set(SIGUSR1);
+    STEP.store(0, SeqCst);
     let sender = Thread::new(sends, SIGUSR1);
     block_only(!only(SIGUSR1));
     let answer = next(one);
+    STEP.store(IS_OVER, SeqCst);
     block_only(EVERY_ONE);
     say(b"  it has a handler. read ", answer);
     say(b"    heard ", how_many());
     sender.join();
+    STEP.store(0, SeqCst);
     let sender = Thread::new(sends, SIGURG);
     block_only(!only(SIGURG));
     let answer = next(one);
+    STEP.store(IS_OVER, SeqCst);
     block_only(EVERY_ONE);
     say(
         b"  it's ignored by default. read, after SIGUSR2 too ",

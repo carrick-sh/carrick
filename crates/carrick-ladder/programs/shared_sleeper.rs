@@ -85,7 +85,12 @@ impl<'a> Sleeper<'a> {
     /// Whoever was woken may still look asleep for a moment. So "it sleeps" never says that nobody has woken it.
     pub fn is_asleep(&self) -> bool {
         let process = must(call(GETPID, []));
-        sleeps_in(process, self.thread.id) == Ok(Some(self.call))
+        match sleeps_in(process, self.thread.id) {
+            Ok(call) => call == Some(self.call),
+            // It has just gone.
+            Err(_) if self.is_done() => false,
+            Err(why) => stop(b"nobody says in which call it sleeps: ", why),
+        }
     }
     pub fn id(&self) -> u64 {
         self.thread.id
