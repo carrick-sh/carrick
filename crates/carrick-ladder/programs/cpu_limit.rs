@@ -7,6 +7,8 @@
 //! - `cpu_limit` asks what comes at the two limits.
 //! - `cpu_limit keeps` asks what counts after a `fork` and an `execve`, and what a limit does that is over already.
 //! - `cpu_limit threads` asks whether threads count together.
+//! - `cpu_limit over` asks how a soft limit that is long over catches up.
+//! - `cpu_limit first` asks what the soft limit does to process 1 of a container.
 //!
 //! No limit is less than a second, so the questions of a part run side by side. Every time is said in whole seconds, and rounded: what
 //! comes after one second may come after half of one more or less.
@@ -239,6 +241,32 @@ fn two_threads(_: &CStr) {
     child.say_end()
 }
 
+/// It gets a limit of a second after more than two. The first signal comes at once, and makes it two. That is over too.
+fn long_over(_: &CStr) {
+    let child = Child::new(|| {
+        computes_until(2_200);
+        hears_it();
+        may_compute(0, 1, NO_LIMIT);
+        computes_until(3_200)
+    });
+    child.say_end()
+}
+/// A signal without a handler does nothing to process 1. The hard limit ends it, and then nobody is left here who could say so. Whoever asks
+/// takes such an end for want of memory, so this one stops before that.
+fn first() {
+    const GETPID: u64 = number(39, 172);
+    if must(call(GETPID, [])) != 1 {
+        title(b"this has to be process 1");
+        exit(1)
+    }
+    counts();
+    may_compute(0, 1, NO_LIMIT);
+    computes_until(1_500);
+    let [soft, _] = limits();
+    title(b"process 1 has a limit of a second, and goes on after that");
+    say(b"  the soft limit is now ", soft as i64)
+}
+
 /// Everybody writes to a pipe of its own, and this one copies them one after the other.
 fn side_by_side<const N: usize>(path: &CStr, questions: [(&[u8], fn(&CStr)); N]) {
     const DUP3: u64 = number(292, 24);
@@ -300,6 +328,8 @@ fn main(start: Start) {
         ),
         b"later" => later(),
         b"threads" => side_by_side(path, [(b"1 second for two threads", two_threads)]),
+        b"over" => side_by_side(path, [(b"1 second, after more than two", long_over)]),
+        b"first" => first(),
         _ => no_such_part(),
     }
 }
