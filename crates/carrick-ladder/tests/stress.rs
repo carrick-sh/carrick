@@ -50,6 +50,20 @@ fn each_round_ends_as_on_linux() {
         }
     })
 }
+/// Each kind of each scenario, and nobody else beside it. So each of them has a mistake in the kernel that it notices itself.
+#[test]
+fn each_scenario_ends_as_on_linux() {
+    LazyLock::force(&KERNEL);
+    carrick_bare::alone(HANGS * 2, || {
+        let machine = Stressed::new(2);
+        // Those that run a new program come last. Whatever is wrong with a call shows there too, and says less.
+        for scenario in ["S6", "S1", "S5", "S9", "S2"] {
+            machine.plays(&["1", "12", "4", scenario].map(String::from));
+            machine.has_all_back()
+        }
+        machine.ends()
+    })
+}
 /// Another seed each time.
 #[test]
 #[ignore = "it takes as long as you like, and 30 minutes if you don't say"]
