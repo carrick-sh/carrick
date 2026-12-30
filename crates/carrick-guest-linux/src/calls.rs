@@ -1257,34 +1257,27 @@ fn times_reports_own_and_child_ticks() {
         );
         assert!(answers[2] >= 0, "times(before) succeeds: {answers:?}");
 
+        use core::time::Duration;
         let bytes = &slow.closed[0];
-        assert_eq!(bytes.len(), 128, "child 64 bytes + parent 64 bytes");
-        let parent = &bytes[64..128];
-        let read_i64 = |off: usize| {
-            parent[off..off + 8]
-                .iter()
-                .enumerate()
-                .fold(0u64, |acc, (i, &b)| acc | (u64::from(b) << (i * 8)))
-                .cast_signed()
-        };
-        let before_cutime = read_i64(16);
-        let before_cstime = read_i64(24);
-        let after_utime = read_i64(32);
-        let after_stime = read_i64(32 + 8);
-        let after_cutime = read_i64(32 + 16);
-        let after_cstime = read_i64(32 + 24);
+        let mut cursor = carrick_wire::Cursor::starting(bytes, 0).expect("valid cursor");
+        let [_, _, before, after] = cursor
+            .take::<[carrick_linux_abi::Tms; 4]>()
+            .expect("child 2 Tms records + parent 2 Tms records");
+        assert!(cursor.is_empty(), "exact 4 Tms records");
+        let before = before.values();
+        let after = after.values();
         assert_eq!(
-            (before_cutime, before_cstime),
-            (0, 0),
+            (before.child_program, before.child_kernel),
+            (Duration::ZERO, Duration::ZERO),
             "no child time before reaping"
         );
         assert!(
-            after_utime + after_stime >= 5,
-            "own time must include the 50 ms burned by parent: utime={after_utime} stime={after_stime}"
+            after.program + after.kernel >= Duration::from_millis(50),
+            "own time must include the 50 ms burned by parent: {after:?}"
         );
         assert!(
-            after_cutime + after_cstime >= 5,
-            "reaped child time must include the 50 ms burned by child: cutime={after_cutime} cstime={after_cstime}"
+            after.child_program + after.child_kernel >= Duration::from_millis(50),
+            "reaped child time must include the 50 ms burned by child: {after:?}"
         );
         stop(host)
     })
