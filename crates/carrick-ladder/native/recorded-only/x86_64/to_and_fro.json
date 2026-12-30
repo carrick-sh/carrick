@@ -1,7 +1,7 @@
 {
   "program": "to_and_fro",
   "arch": "x86_64",
-  "program_sha256": "eb892e2b4a65ed14e20d0a4ea0d7e8d93f45855434555ddfe281667f91cfce10",
+  "program_sha256": "85316114da649f5ce0e62c9586020d59d3c1a28facf57821a8e11938def494ab",
   "kernel": "7.0.0-1020-azure",
   "taken": {
     "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
@@ -18,7 +18,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "44e2bc6800345f8e4472689c21ebfdfe2681a82b2f7cefa1ddaa0248da574818",
+    "by_sha256": "ee77716ce20674186f8f91ebb780599f89f2296230c8ba7a76fa19a56503b277",
     "noticed": [
       0,
       1,

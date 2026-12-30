@@ -1,7 +1,7 @@
 {
   "program": "cut_short",
   "arch": "aarch64",
-  "program_sha256": "670f1105b726fbedfb478edfecebaaffe0b9f995647832d233e007c3c63487f8",
+  "program_sha256": "786fcdfa38b1bc3fd080a177857330067f5275810d375b0568ccbe7c561b7372",
   "args": [
     "part"
   ],
@@ -21,7 +21,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "a486238de5441d71e5031f890dc3b0b615289890730ebcd0e27eb0e22d9cc41f",
+    "by_sha256": "0a482ee89133c8026f6be999096dfe28514d8db3f57c45993da36ee4c34b616b",
     "noticed": [
       25,
       56,

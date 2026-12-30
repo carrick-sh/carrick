@@ -1018,6 +1018,15 @@ fn an_embedder_launches_again_at_once_at_the_stream_limit() {
                     launch(&mut host, (idx + 1) as u32, [0, 1, 2], &ok_code);
                 }
                 while let Some(asked) = host.next_request() {
+                    if let Request::Report { job, news, .. } = asked.request {
+                        // Without this the machine that has no memory left says nothing of it, and wants no command.
+                        let begins = !matches!(news, News::NotStarted(_));
+                        assert!(
+                            begins,
+                            "job {}: {news:?}, and there are streams left",
+                            job.0
+                        );
+                    }
                     if matches!(asked.request, Request::Close { .. }) {
                         held_closes.push(asked);
                     } else {
