@@ -6108,6 +6108,7 @@ impl ShortThread {
     /// its parent. If it needs a page, then its parent ends, because that has more.
     fn tries_on(&self, cx: &mut Cx<'_, Real<FakeCpu>>, imm: u16) {
         let mut all = Hoard::<Real<FakeCpu>>::new(&mut cx.at, RAM);
+        all.stocks_up(&mut cx.at);
         while cx.me.word().alive().is_ok() {
             let now = TRIES.lock().unwrap().now;
             let (frames, stacks, short) = match now {
