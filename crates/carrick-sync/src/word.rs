@@ -1,7 +1,7 @@
 //! The thread's word: the only record of whether it sleeps, and of how its wait ends.
 use crate::{
     At, AtomU64, Drain, Errand, Level, MaySleep, Owed, Platform, Slot, Spin, State, Ticks, check,
-    drain::{Sleeps, nothing_is_left, nothing_woken, queue_woken},
+    drain::{Next, Sleeps, nothing_is_left, nothing_woken, queue_woken},
     list::Place,
     order, wrong,
 };
@@ -518,7 +518,7 @@ impl<P: Platform> Word<P> {
     pub(crate) fn sleep<H: MaySleep>(&self, at: &mut At<'_, H>, sleeps: Sleeps<H>) {
         #[cfg(carrick_planted)]
         let still_waited = self.waiting();
-        nothing_is_left::<H, P>(at, sleeps);
+        nothing_is_left::<H, P>(at, sleeps, &|| self.after_a_part());
         #[cfg(carrick_planted)]
         if still_waited && wrong!(ADoorForgetsTheWake) {
             // It doesn't matter what the old one was.
@@ -531,6 +531,16 @@ impl<P: Platform> Word<P> {
         unsafe { P::switch_away(&self.seat, at, move || Self::park(this)) };
     }
 
+    /// This thread finishes something before it sleeps. Is its wait over meanwhile?
+    fn after_a_part(&self) -> Next {
+        let now = Bits(self.word.load(Relaxed));
+        let is_killed = now.alerts().both(Alerts::KILLS).any() && !wrong!(AKilledOneStops);
+        if now.waiting() || is_killed {
+            Next::APart
+        } else {
+            Next::ItsCall
+        }
+    }
     /// Woken -> Running. Says who won, and the alerts that were due.
     pub(crate) fn disarm(&self) -> (Source, Alerts) {
         if !wrong!(OldPlacesStay) {

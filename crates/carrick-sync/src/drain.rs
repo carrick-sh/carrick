@@ -82,6 +82,8 @@ pub struct DrainList {
     errands: Errands,
     /// What the running thread still has to finish: [`Rest`].
     rest: Errands,
+    /// This drain has [looked](DrainList::looks) at some who wait at a gate.
+    has_looked: Cell<bool>,
     /// There may be errands, or a rest. Whoever falls asleep looks only at this.
     is_loose: Cell<bool>,
     /// What to do once there are no errands left.
@@ -115,6 +117,7 @@ impl DrainList {
             woken: Errands::new(),
             errands: Errands::new(),
             rest: Errands::new(),
+            has_looked: Cell::new(false),
             is_loose: Cell::new(false),
             at_the_end: Cell::new(None),
             enrolled: Cell::new(0),
@@ -159,6 +162,7 @@ impl DrainList {
             self.errands.run(at);
         }
         while wrong!(ADrainFinishesToo) && self.does_a_part(at) {}
+        self.has_looked.set(false);
         if wrong!(ADrainForgetsTheRest) {
             self.is_loose.set(false)
         } else {
@@ -168,6 +172,10 @@ impl DrainList {
     }
     pub fn is_empty(&self) -> bool {
         self.errands.is_empty() && self.woken.is_empty()
+    }
+    /// Somebody changes a gate at a drain point, and wants to look at who waits there. True for the first one since the list was empty.
+    pub(crate) fn looks(&self) -> bool {
+        !self.has_looked.replace(true)
     }
     /// A part of something is done, and there is more. The running thread [finishes] it before its call goes back, and before it sleeps
     /// for long.
@@ -263,8 +271,8 @@ pub(crate) struct Sleeps<H: Level>(HowLong<H>);
 enum HowLong<H: Level> {
     /// Until somebody gives back what they hold, and whoever holds it always does.
     Promptly,
-    /// Perhaps for ever. This is [`finishes`], for whoever has something to finish.
-    ForLong(fn(&mut At<'_, H>)),
+    /// Perhaps for ever. This is [`finishes_until`], for whoever has something to finish.
+    ForLong(fn(&mut At<'_, H>, &dyn Fn() -> Next) -> Went),
 }
 impl<H: Level> Sleeps<H> {
     /// What it sleeps for says that by its type.
@@ -284,7 +292,7 @@ impl<H: Level> Sleeps<H> {
 impl<H: MayAllocate> Sleeps<H> {
     /// Whoever finishes something [pauses](Platform::pauses_in_a_wait) in between, and with a space's list in hand nobody may.
     pub(crate) const fn for_long<P: Platform>() -> Self {
-        Sleeps(HowLong::ForLong(finishes::<H, P>))
+        Sleeps(HowLong::ForLong(finishes_until::<H, P>))
     }
 }
 /// Finishes what the running thread has let go, with a [pause](Platform::pauses_in_a_wait) after each part. A kill changes nothing: whoever is
@@ -294,19 +302,47 @@ impl<H: MayAllocate> Sleeps<H> {
 /// before a thread leaves for good.
 ///
 /// **How many parts there are has no limit here.** A part is short, and each one ends something and begins nothing new. So the last one comes.
-/// A thread that is about to sleep stands in its queues meanwhile. If it's woken, or its time is over, it hears so after the last part.
+///
+/// **A thread that is about to sleep** stands in its queues meanwhile. If its wait is over after a part, it goes on with its call, and finishes the
+/// others at the call's end or before its next long sleep. It does at least one part each time, so it comes to an end. One that is killed does
+/// them all here, because it has nothing else to do.
 pub fn finishes<H: MayAllocate, P: Platform>(at: &mut At<'_, H>) {
+    // Nobody asks for its call here, so nothing is left.
+    finishes_until::<H, P>(at, &|| Next::APart);
+}
+/// What a thread does after a part.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Next {
+    APart,
+    /// The wait that it was about to sleep in is over.
+    ItsCall,
+}
+/// How a thread went through the door before a long sleep.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Went {
+    /// It has done all its parts.
+    WithNothing,
+    /// Its wait was over after a part. It has the others still.
+    ToItsCall,
+}
+fn finishes_until<H: MayAllocate, P: Platform>(
+    at: &mut At<'_, H>,
+    next: &dyn Fn() -> Next,
+) -> Went {
     loop {
         // What a part has let go may be the last of something else, which ends in parts too.
         // SAFETY: an errand gets a token that can't sleep.
         unsafe { P::drain_list(|list| list.run(&mut at.lend())) };
         // SAFETY: as above.
         if !unsafe { P::drain_list(|list| list.does_a_part(&mut at.lend())) } {
-            return;
+            return Went::WithNothing;
         }
         P::pauses_in_a_wait(&mut at.lend());
+        if next() == Next::ItsCall && !wrong!(AllPartsComeFirst) {
+            return Went::ToItsCall;
+        }
         if wrong!(ADoorForOnePart) {
-            return;
+            return Went::WithNothing;
         }
     }
 }
@@ -314,7 +350,14 @@ pub fn finishes<H: MayAllocate, P: Platform>(at: &mut At<'_, H>) {
 /// not its CPU's. With nothing in hand it looks at one word.
 ///
 /// A short sleep may be between two parts of an end. A long one never is.
-pub(crate) fn nothing_is_left<H: Level, P: Platform>(at: &mut At<'_, H>, sleeps: Sleeps<H>) {
+///
+/// **Whether the wait is over is asked once, at the door.** What that said holds for the check too: a thread that has gone on with its call may be
+/// killed right after that, and asking again would say something else.
+pub(crate) fn nothing_is_left<H: Level, P: Platform>(
+    at: &mut At<'_, H>,
+    sleeps: Sleeps<H>,
+    next: &dyn Fn() -> Next,
+) {
     // SAFETY: looking doesn't sleep.
     let is_loose = unsafe { P::drain_list(|list| list.is_loose.get()) }
         || wrong!(EverySleepGoesThroughTheDoor);
@@ -329,19 +372,26 @@ pub(crate) fn nothing_is_left<H: Level, P: Platform>(at: &mut At<'_, H>, sleeps:
     if is_early && let Some(door) = door {
         // SAFETY: looking doesn't sleep.
         if unsafe { P::drain_list(DrainList::has_a_rest) } {
-            door(at)
+            door(at, next);
         }
     }
     // SAFETY: an errand gets a token that can't sleep.
     unsafe { P::drain_list(|list| list.run(&mut at.lend())) };
     let Some(door) = door else { return };
-    if !is_early {
-        door(at)
-    }
+    let went = if is_early {
+        Went::WithNothing
+    } else {
+        door(at, next)
+    };
+    let goes_on = if wrong!(TheDoorIsAskedTwice) {
+        next() == Next::ItsCall
+    } else {
+        went == Went::ToItsCall
+    };
     // SAFETY: looking doesn't sleep.
     let has_a_rest = unsafe { P::drain_list(DrainList::has_a_rest) };
     check(
-        !has_a_rest,
+        !has_a_rest || goes_on,
         "REST: a thread goes to sleep, and has something to finish",
     )
 }
