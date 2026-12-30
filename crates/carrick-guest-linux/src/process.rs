@@ -585,6 +585,8 @@ fn after_memory_mistakes<S: Sys>(
             .has_any(at, me.family.called.nth())
 }
 /// All that the child needs of its family, and what the two have to do before its program begins.
+// In a function of its own, or `new_process` would keep room for this while the child gets its memory.
+#[inline(never)]
 fn expects<S: Sys>(
     cx: &mut Cx<'_, S>,
     me: &LinuxThread<S>,
