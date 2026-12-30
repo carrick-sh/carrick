@@ -209,6 +209,8 @@ These work, within the limits that are named, and on both CPUs unless it says ot
 
 - **`tgkill`:** The same.
 
+- **`rt_sigtimedwait`:** All of it: sigwait(3), sigwaitinfo(2) and sigtimedwait(2) stand on it. It takes the lowest signal of its set, the thread's own before those of the process, and no handler hears of that one. EAGAIN once its time is over. With a time of 0 it only looks, and never says EINTR. If the place for the `siginfo_t` is bad, the answer is EFAULT and the signal is gone *(records: `rt_sigtimedwait`, `rt_sigtimedwait-sleeps`)*. A stop ends it with EINTR too, once the process goes on, and what came meanwhile is for the next call *(record: `waits_for_signals-stops`)*. It never gets SIGKILL or SIGSTOP, also if its set has them.
+
 - **`rt_sigqueueinfo`:** A signal with a value, for a process: sigqueue(3) stands on it. 48 bytes of the `siginfo_t` arrive, the kernel writes the signal's number itself, and the rest is 0. If the rest isn't 0, the answer is E2BIG for a code that Linux doesn't know. Only to its own number may a thread say that the kernel has sent it, or `tkill`: EPERM for any other *(records: `rt_sigqueueinfo`, `rt_sigqueueinfo-queue`)*. Real-time signals wait in a queue, whoever sends them: the lowest first, and those of one number in the order in which they came. `RLIMIT_SIGPENDING` of the receiver says how many may wait, and one more is EAGAIN for `tkill` and for a value.
 
 - **`rt_tgsigqueueinfo`:** The same for one thread of a process: pthread_sigqueue(3) stands on it *(record: `rt_sigqueueinfo`)*.
@@ -345,6 +347,7 @@ A handler that runs ends the wait, and its action says what the program hears:
 | `wait4`, `waitid` | It's made once more | EINTR |
 | `poll`, `ppoll`, `select`, `pselect6` | EINTR | EINTR |
 | `rt_sigsuspend`, `pause` | EINTR | EINTR |
+| `rt_sigtimedwait` | EINTR | EINTR |
 | `nanosleep`, `clock_nanosleep` | EINTR | EINTR |
 
 - If a part is done already, such as half of a `write`, the call answers how much that was, whatever the action says.
@@ -653,6 +656,14 @@ at any time, and so may the store's `clean_up`: a machine that has the file keep
 - **A signal with a handler, while a thread is in a call that goes on until it's done,** such as a read of a file or the sleep of a parent in `vfork`.
   If the signal is for the process and another thread lets it through, that one runs the handler at once. On Linux it waited for the first thread, which ran the handler after its `vfork`, while another one slept in `rt_sigsuspend` with nothing held back *(record: `vfork_signal_sibling`)*.
   *Why:* Such a call can wait for a host that takes long, and a thread that could run the handler is there. kill(2) promises no program which thread it will be.
+
+- **Which thread gets a signal for the process,** if several could.
+  Here it's always the one that was made first. On Linux it's so only at first, and later it begins with the thread that got the process's last signal *(record: `waits_for_signals-last`)*.
+  *Why:* The kernel would have to keep that thread, and know what becomes of it if it ends. signal(7) says that the kernel chooses any thread, and sigtimedwait(2) that nobody knows which one gets it.
+
+- **Two threads wait in `rt_sigtimedwait` for the same signal, and it comes once.**
+  One gets it, and the other one sleeps on. On Linux that one wakes too and hears EINTR, though no handler has run *(record: `waits_at_the_door-woken`)*.
+  *Why:* Nothing has cut its call short. Whoever calls again after EINTR sees no difference.
 
 - **How many signals may wait** (`RLIMIT_SIGPENDING`).
   Each process counts what waits for it and its threads. Linux counts for all processes of a user together. Here only a real-time signal and one with a value count, and on Linux a SIGUSR1 from `kill` does too.
