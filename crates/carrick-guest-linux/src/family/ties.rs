@@ -64,7 +64,9 @@ impl Look {
             group,
             since,
             ahead: Some((maker, highest)),
-            then: before.map(|before| (Pid::FIRST, before)),
+            then: before
+                .filter(|_| !wrong!(OnlyWhoComesAfterTheMakerIsAsked))
+                .map(|before| (Pid::FIRST, before)),
             stands: Stood::No,
             #[cfg(carrick_planted)]
             has_found_one: false,
@@ -299,12 +301,11 @@ impl<S: Sys> Known<S> {
                 return Some(rest);
             }
             let (pid, person) = self.between(first, highest).next()?;
-            // Whoever was next has gone meanwhile, and this is another one.
-            let signal = if pid == first {
-                signal
-            } else {
-                LetsGo::HangsUp
-            };
+            // Between its two signals nobody goes: processes leave one after the other, and one is just leaving.
+            check(
+                pid == first || signal == LetsGo::HangsUp,
+                "somebody has gone who had only SIGHUP",
+            );
             let behind = pid.after().map(|pid| (pid, LetsGo::HangsUp));
             let is_in = person.belongs().is_some_and(|its| its.group == group) && pid != leaves;
             let Person::Lives {
@@ -323,6 +324,12 @@ impl<S: Sys> Known<S> {
             let (which, then) = match signal {
                 LetsGo::HangsUp => (Signal::SIGHUP, Some((pid, LetsGo::GoesOn))),
                 LetsGo::GoesOn => (Signal::SIGCONT, behind),
+            };
+            #[cfg(carrick_planted)]
+            let which = match which {
+                Signal::SIGHUP if wrong!(ItGoesOnBeforeItHangsUp) => Signal::SIGCONT,
+                Signal::SIGCONT if wrong!(ItGoesOnBeforeItHangsUp) => Signal::SIGHUP,
+                which => which,
             };
             next = then;
             if signal == LetsGo::GoesOn && wrong!(AnOrphanedGroupStandsOn) {

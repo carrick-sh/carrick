@@ -1,6 +1,7 @@
 //! What ties a group to its session, and what is heard once nothing does. The first process is in another session than all others, and gets the
 //! children that they leave behind.
 use super::*;
+use core::sync::atomic::{AtomicU32, Ordering};
 
 const TERMINALS: [Signal; 3] = [Signal::SIGTSTP, Signal::SIGTTIN, Signal::SIGTTOU];
 type One = Ref<Member<Fake>>;
@@ -332,3 +333,75 @@ fn whoever_was_killed_doesnt_stand() {
         })
     })
 }
+/// The group's tie has a smaller number than whoever has made the group. It counts, and once it ends too, nobody ties the group.
+#[test]
+fn a_tie_that_is_older_than_its_group_counts() {
+    alone("family::tests::ties::a_tie_that_is_older_than_its_group_counts", || {
+        first_process(|at, first| {
+            let (mut world, leader) = World::begins(at, first);
+            let older = world.child(at, &leader);
+            let maker = world.child_in(at, &leader, None);
+            let member = world.orphan_in(at, &leader, &maker);
+            moves(at, &leader, &older, Some(&maker));
+            stands_by(at, first, &member, Signal::SIGSTOP);
+            world.ends(at, &maker);
+            assert_eq!(hears(at, &member), (None, true), "what the member hears after 1 end");
+            world.ends(at, &older);
+            assert_eq!(hears(at, &member), LET_GO, "what the member hears after 2 ends");
+            world.ends_all(at)
+        })
+    })
+}
+/// Many stand, and their last tie ends. Between any two holds each of them either stands or has heard SIGHUP. In one of the two ways a hold ends between
+/// the two signals of a member, because one process more has been passed before. Then that member is killed. It goes only after the tie, and those behind
+/// it hear both signals too.
+#[test]
+fn whoever_goes_on_has_hung_up() {
+    alone("family::tests::ties::whoever_goes_on_has_hung_up", || {
+        first_process_of_each(2, |what, at, first| {
+            const MANY: usize = if cfg!(miri) { 70 } else { 200 };
+            let (mut world, leader) = World::begins(at, first);
+            for _ in 0..what {
+                world.child(at, &leader);
+            }
+            let tie = world.child(at, &leader);
+            let maker = world.child_in(at, &tie, None);
+            let mut all: Vec<_> = (1..MANY).map(|_| world.child(at, &maker)).collect();
+            all.push(maker);
+            for one in &all {
+                stands_by(at, first, one, Signal::SIGSTOP)
+            }
+            // A look takes the signal, so this remembers who has heard it.
+            let mut has_heard = [false; MANY];
+            let mut halfway = None;
+            while halfway.is_none() && !tie.leaves(&mut at.lend(), end_of(tie.pid)) {
+                for (one, has_heard) in all.iter().zip(&mut has_heard) {
+                    let (hangs_up, stands) = hears(at, one);
+                    *has_heard |= hangs_up.is_some();
+                    assert!(stands || *has_heard, "one goes on and hasn't heard SIGHUP");
+                    if stands && *has_heard {
+                        halfway = Some(one.pid)
+                    }
+                }
+            }
+            MET.fetch_add(u32::from(halfway.is_some()), Ordering::Relaxed);
+            for one in all.iter().filter(|one| Some(one.pid) == halfway) {
+                is_killed(at, first, one);
+                world.ends(at, one)
+            }
+            world.ends(at, &tie);
+            for (one, has_heard) in all.iter().zip(has_heard) {
+                if Some(one.pid) != halfway {
+                    let (hangs_up, stands) = hears(at, one);
+                    assert_eq!((hangs_up.is_some() || has_heard, stands), (true, false), "each of the others")
+                }
+            }
+            if what == 1 {
+                assert!(MET.load(Ordering::Relaxed) > 0, "no hold ends between a member's two signals")
+            }
+            world.ends_all(at)
+        });
+    })
+}
+/// So often [`whoever_goes_on_has_hung_up`] has met somebody halfway.
+static MET: AtomicU32 = AtomicU32::new(0);

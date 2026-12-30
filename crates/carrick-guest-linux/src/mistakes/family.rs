@@ -604,6 +604,12 @@ carrick_wire::mistakes! {
         "carrick-guest-linux stops::ships::a_group_is_orphaned_as_a_member_stops" says "a thread sleeps for ever"];
     /// Somebody looks at a big group in two holds. Its tie goes from one who is still ahead to one who has been looked at, and nobody finds it.
     ALookMissesAMove => ["carrick-guest-linux family::tests::ties::a_tie_that_moves_is_found" says "the group has always had a tie"];
+    /// The only tie of a group is older than whoever has made it, and nobody asks that one.
+    OnlyWhoComesAfterTheMakerIsAsked => [
+        "carrick-guest-linux family::tests::ties::a_tie_that_is_older_than_its_group_counts" says "what the member hears after 1 end"];
+    /// A group is let go, SIGCONT first. So a member goes on, and SIGHUP isn't there yet.
+    ItGoesOnBeforeItHangsUp => [
+        "carrick-guest-linux family::tests::ties::whoever_goes_on_has_hung_up" says "one goes on and hasn't heard SIGHUP"];
     /// A process ends, and has tied the group of a child that stands. The child stands for ever.
     AnEndUntiesNoChild => [
         "carrick-guest-linux family::tests::ties::the_last_tie_lets_all_go_on" says "what the first one hears, by way 2",
