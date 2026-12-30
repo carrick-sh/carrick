@@ -71,8 +71,8 @@ struct Table {
     results: [AtomicU64; 8],
 }
 impl Table {
-    /// Whoever comes to a line goes on once so many are there. In between it gives up its turn, because there may be fewer CPUs. A leader also
-    /// looks whether one of its children has failed.
+    /// Whoever comes to a line goes on once so many are there. In between it gives up its turn, because there may be fewer CPUs. It also
+    /// looks whether whoever is missing may still come.
     fn line(&self, which: usize, all: u64) {
         let line = &self.lines[which];
         line.fetch_add(1, SeqCst);
@@ -84,8 +84,11 @@ impl Table {
                 core::hint::spin_loop()
             }
             must(call(SCHED_YIELD, []));
-            if LEADS.load(SeqCst) == 1 {
-                one_ends(WNOHANG);
+            if HEARS_OF_ITS_CHILDREN.load(SeqCst) == 1 {
+                one_ends(WNOHANG, None);
+            } else if call(KILL, [LEADER.load(SeqCst), 0]) != 0 {
+                // Something is wrong, and all go. An orphan has nobody else who would tell it.
+                exit(1)
             }
         }
     }
@@ -237,7 +240,7 @@ fn child(does: impl FnOnce()) -> u64 {
 fn outlives(does: impl FnOnce()) -> u64 {
     let answer = call(CLONE, [SIGCHLD]);
     if answer == 0 {
-        LEADS.store(0, SeqCst);
+        HEARS_OF_ITS_CHILDREN.store(0, SeqCst);
         // Whoever comes from a child has let go of it already.
         call(CLOSE, [DONE.load(SeqCst)]);
         does();
@@ -253,15 +256,16 @@ fn dies_with(its: u64) {
         exit(1)
     }
 }
-/// 1 in a leader. It hears of any child that ends, also while it waits for another one. A child that has seen something wrong ends with 1,
-/// and nobody ends so otherwise.
-static LEADS: AtomicU32 = AtomicU32::new(0);
+/// 1 in a leader, and in whoever else has one thread and meets its child at a line. It hears of any child that ends, also while it waits for
+/// another one. A child that has seen something wrong ends with 1, and nobody ends so otherwise. Nor does a signal end anybody but the one that
+/// is waited for.
+static HEARS_OF_ITS_CHILDREN: AtomicU32 = AtomicU32::new(0);
 /// Those children of a leader that have ended before it has asked for them: their numbers and statuses.
 static HAVE_ENDED: [(AtomicU64, AtomicU32); 8] =
     [const { (AtomicU64::new(0), AtomicU32::new(0)) }; 8];
 /// The end of this child, or of any.
 fn waits_for(child: u64) -> (i64, u32) {
-    if LEADS.load(SeqCst) == 0 {
+    if HEARS_OF_ITS_CHILDREN.load(SeqCst) == 0 {
         return wait4(child, 0);
     }
     loop {
@@ -272,21 +276,19 @@ fn waits_for(child: u64) -> (i64, u32) {
                 return (its as i64, status.load(SeqCst));
             }
         }
-        let answer = one_ends(0);
+        let answer = one_ends(0, Some(child));
         if answer <= 0 {
             return (answer, 0);
         }
     }
 }
-/// A leader hears of one more end, and keeps it.
-fn one_ends(options: u64) -> i64 {
+/// It hears of one more end, and keeps it.
+fn one_ends(options: u64, wanted: Option<u64>) -> i64 {
     let (who, how) = wait4(ANYBODY, options);
     if who > 0 {
-        is_right(
-            how != code(1),
-            b"it has seen something wrong: process ",
-            who,
-        );
+        let is_wanted = wanted == Some(ANYBODY) || wanted == Some(who as u64);
+        let is_well = how != code(1) && (how & 0x7f == 0 || is_wanted);
+        is_right(is_well, b"it has gone too early: process ", who);
         let place = HAVE_ENDED.iter().find(|(who, _)| who.load(SeqCst) == 0);
         let Some((its, status)) = place else {
             wrong(b"more children than places: ", HAVE_ENDED.len() as i64)
@@ -414,6 +416,7 @@ mod s1 {
                 );
                 exit(3)
             });
+            HEARS_OF_ITS_CHILDREN.store(1, SeqCst);
             table().line(0, 2);
             exits.wait();
             exit(0)
@@ -1231,7 +1234,7 @@ fn leads(group: u64, scenario: usize, hears: Reader, says: Writer) -> ! {
     const SET_CHILD_SUBREAPER: u64 = 36;
     must(call(PRCTL, [SET_CHILD_SUBREAPER, 1]));
     LEADER.store(pid(), SeqCst);
-    LEADS.store(1, SeqCst);
+    HEARS_OF_ITS_CHILDREN.store(1, SeqCst);
     SCENARIO.store(scenario as u64, SeqCst);
     GROUP.store(group, SeqCst);
     DONE.store(says.descriptor(), SeqCst);
