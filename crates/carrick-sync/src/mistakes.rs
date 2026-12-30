@@ -185,6 +185,27 @@ carrick_wire::mistakes! {
     /// Waiting on several, leaves only the gate that won.
     AnyStays => ["carrick-sync model::threads::many::any"
         says "I6: a waiter went away while it was in a queue"];
+    /// A thread waits at its own gate and in a set, and a kill doesn't end that.
+    ASetIsDeafToAKill => ["carrick-sync model::threads::many::own_gate_and_only_a_kill" says "a thread sleeps for ever",
+        "carrick-sync model::threads::ships::own_gate_and_only_a_kill" says "a thread sleeps for ever"];
+    /// Such a wait has a time, and nobody sets the alarm for it.
+    ASetForgetsItsTime => ["carrick-sync model::threads::many::own_gate_and_only_a_time" says "a thread sleeps for ever",
+        "carrick-sync model::threads::ships::own_gate_and_only_a_time" says "a thread sleeps for ever"];
+    /// A watch has something as it joins, and the wait forgets that it has joined it.
+    AReadyWatchIsntRemembered => ["carrick-sync model::threads::many::own_gate_beside_a_ready_watch"
+        says "I6: a wait leaves a place that it doesn't have"];
+    /// One watch is listed twice, and nobody looks whether the wait has it already.
+    NobodyNoticesASecondListing => ["carrick-sync model::threads::stops::many::one_watch_twice"
+        says "I6: a place joined two queues"];
+    /// A watch forgets its old result before anybody looks whether the wait has it already. By then a grant may be writing there.
+    ASecondListingForgetsTheFirst => ["carrick-sync model::threads::stops::many::one_watch_granted_and_listed_again"
+        says "Causality violation: Concurrent"];
+    /// The set is asked for each watch once more, to leave it.
+    TheSetIsAskedAgain => ["carrick-sync model::threads::many::a_set_gives_another_watch"
+        says "I6: a place leaves a queue that it never joined"];
+    /// The word has the last place first, and the winner's number is counted as if the first came first.
+    TheWinnerIsCountedFromTheFront => ["carrick-sync model::threads::many::any"
+        says "assertion `left == right` failed"];
     /// A thread that waits for several lines up, and nobody hears that somebody waits for this.
     AWatchAsksNobody => ["carrick-sync model::threads::many::whoever_lines_up_among_several_is_heard"
         says "I2: somebody waits for what is there"];
@@ -212,8 +233,11 @@ carrick_wire::mistakes! {
     /// A thread was told something that ends its wait, and sleeps on. The idle check takes it for any sleeper.
     AToldThreadIsForgotten => ["carrick-sync model::threads::many::idle_check_finds_a_told_thread"
         says "nobody saw that a wake was lost"];
-    /// A wait is over, and the idle check still looks where it was.
+    /// A wait is over, and its thread's word still names where it was. The next one would put its own places before those.
     OldPlacesStay => ["carrick-sync model::threads::many::idle_check"
+        says "I6: a thread begins a wait, and still has a place of an earlier one"];
+    /// A thread sleeps in several places, and the idle check looks only at one of them.
+    OnePlaceIsNamed => ["carrick-sync model::threads::many::idle_check"
         says "it doesn't say what the thread waits for"];
     /// A `take` that lets an earlier waiter go isn't noticed.
     OnePass => [
@@ -639,6 +663,11 @@ carrick_wire::mistakes! {
     /// The same for a wait that may go on with another deadline.
     ARearmingSleepIsMarkedShort => ["carrick-sync model::rest::many::a_rearming_sleeper_waits_for_its_own_rest" says "a thread sleeps for ever",
         "carrick-sync model::rest::ships::a_rearming_sleeper_waits_for_its_own_rest" says "a thread sleeps for ever"];
+    /// Such a wait gets what it wants before it stands ready again, and its thread's word still names its place.
+    AGrantedRearmKeepsItsPlace => ["carrick-sync model::rest::many::a_wake_before_it_rearms_leaves_no_place" says "its word still names a place that has gone",
+        "carrick-sync model::rest::ships::a_wake_before_it_rearms_leaves_no_place" says "its word still names a place that has gone",
+        "carrick-sync model::rest::many::a_wake_before_it_rearms_and_another_wait" says "I6: a thread begins a wait, and still has a place of an earlier one",
+        "carrick-sync model::rest::ships::a_wake_before_it_rearms_and_another_wait" says "I6: a thread begins a wait, and still has a place of an earlier one"];
     /// The same for a wait at several gates.
     ASleepAtManyIsMarkedShort => ["carrick-sync model::rest::many::a_sleeper_at_two_gates_waits_for_its_own_rest" says "a thread sleeps for ever",
         "carrick-sync model::rest::ships::a_sleeper_at_two_gates_waits_for_its_own_rest" says "a thread sleeps for ever"];

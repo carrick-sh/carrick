@@ -1,5 +1,5 @@
 //! Slice 5's waits, written out from the outside: one thread that waits for two unlike things, and an object that watches one. Nothing here
-//! runs, because `Gate::wait_or_any` has no body yet. It only has to compile.
+//! runs: how these waits go is what carrick-sync's own models show. It only has to compile.
 use super::*;
 use std::pin::Pin;
 
