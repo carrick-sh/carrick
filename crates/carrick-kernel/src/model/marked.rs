@@ -5,7 +5,7 @@ use super::{
         beside, catches_up, enable_pockets, faults, idle_until_wake, join_all, on_count, on_pause,
         reach, register_wake, runs, sets_pockets, start_with, wait_for, wake_cpu,
     },
-    memory::{Frame, TwoWithAList, pocket_over, range, refused, take, two_with_a_list},
+    memory::{Frame, Has, TwoWithAList, pocket_over, range, refused, take, two_with_a_list},
     pieces::{answers_until, begins_a_pocket, drains, takes_the_rest},
     platform::{Loom, World, top, whole},
 };
@@ -20,6 +20,8 @@ scenarios! {
     a_list_becomes_alone_on_a_cpu_with_a_pocket = a_list::<SHIPS>, Some(1), Some(1);
     a_refill_with_something_on_the_list = a_refill::<SHIPS>, Some(1), Some(1);
     a_space_goes_on_a_cpu_with_a_pocket = a_space::<SHIPS>, Some(1), Some(1);
+    a_space_goes_and_its_pages_stay_in_a_pocket = a_space_stays::<SHIPS>, Some(1), Some(1);
+    a_refused_thread_goes_on_a_cpu_with_a_pocket = a_thread::<SHIPS>, Some(1), Some(1);
 }
 
 /// Each CPU may keep pieces, but no page of its own.
@@ -166,9 +168,32 @@ fn a_list<const SHIPS: bool>() {
     drop((child, parent, keep_heap, piece));
     pocket_over(all)
 }
-/// A program was refused a page. The last count on its space goes on CPU 1, which has got a pocket since. Whoever comes later is refused only when
-/// all of that is back, and has to hear that it is.
+/// What of a refused program goes last, and that's on CPU 1. The other one goes on CPU 0 before.
+#[derive(Clone, Copy)]
+enum Last {
+    Space,
+    Thread,
+}
+/// What becomes of a page that comes back on CPU 1.
+#[derive(Clone, Copy)]
+enum ItsPages {
+    /// It goes back in a hold of its own, and that says all that there is to say.
+    GoBack,
+    /// It stays there, without a hold. So only the end of the list can say anything.
+    Stay,
+}
 fn a_space<const SHIPS: bool>() {
+    a_refused_program::<SHIPS>(Last::Space, ItsPages::GoBack)
+}
+fn a_space_stays<const SHIPS: bool>() {
+    a_refused_program::<SHIPS>(Last::Space, ItsPages::Stay)
+}
+fn a_thread<const SHIPS: bool>() {
+    a_refused_program::<SHIPS>(Last::Thread, ItsPages::Stay)
+}
+/// A program was refused a page. The last that is left of it goes on CPU 1, which has got a pocket since. Whoever comes later is refused only when
+/// all of that is back, and has to hear that it is.
+fn a_refused_program<const SHIPS: bool>(last: Last, its_pages: ItsPages) {
     let (world, mut all, space, note) = refused::<SHIPS>();
     drop(all.split_off(all.len() - 12));
     drains::<SHIPS>();
@@ -179,22 +204,38 @@ fn a_space<const SHIPS: bool>() {
     space.lets_go(None);
     space.lets_go(Some(note));
     space.goes();
+    let (first, second) = match last {
+        Last::Space => (None, Some(of_a_cpu)),
+        Last::Thread => (Some(of_a_cpu), None),
+    };
+    // Without a space it's the thread.
+    let goes = |what: Option<Has<SHIPS>>| match what {
+        Some(space) => space.goes(),
+        None => note.goes(),
+    };
     beside::<SHIPS>(move || {
         runs(world.me(1));
         register_wake();
         begins_a_pocket::<SHIPS>();
         reach::<SHIPS>(1);
         wait_for::<SHIPS>(2);
-        of_a_cpu.goes();
+        goes(second);
         answers_until::<SHIPS>(&its)
     });
     wait_for::<SHIPS>(1);
     for _ in 0..12 {
         all.push(take::<SHIPS>().expect("12 are free"))
     }
-    note.goes();
+    goes(first);
     drains::<SHIPS>();
     faults::<SHIPS>(Box::leak(Box::default()));
+    if let ItsPages::Stay = its_pages {
+        // Not before: CPU 1 would keep pages that this one wants.
+        sets_pockets::<SHIPS>(PocketSize {
+            pages: Pages(8),
+            pieces: Pieces(4),
+        })
+    }
     reach::<SHIPS>(2);
     // The last of these would wait for ever.
     let its: Vec<_> = iter::from_fn(take::<SHIPS>).collect();
