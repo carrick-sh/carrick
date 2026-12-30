@@ -144,6 +144,7 @@ pub(crate) fn prctl<S: Sys>(
             zeros([value, third, fourth, fifth])?;
             about.its_memory(at, |its| its.new_code()).into()
         }
+        Prctl::SetPtracer => return Err(Errno::EINVAL.into()),
         Prctl::Unknown => return Err(Errno::EINVAL.into()),
         Prctl::Unwritten => return Err(unwritten::<S>()),
     };
