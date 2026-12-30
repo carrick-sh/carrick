@@ -1052,16 +1052,16 @@ impl Place<FdBits> {
             .ok_or(Errno::EFAULT)
     }
 }
-impl Place<SetForPselect> {
-    /// The signals that `pselect6` holds back. Nobody looks at their length if there are none.
-    pub(crate) fn signals<S: Sys>(self, cx: &mut Cx<'_, S>) -> Result<Option<SignalSet>, Early> {
-        let SetForPselect { at, len } = self.get(cx)?;
-        if at == Word::ZERO {
-            return Ok(None);
-        }
-        left_in_memory(len).length_of::<SignalSet>()?;
-        Ok(Some(left_in_memory(at).place::<SignalSet>().get(cx)?))
+/// The signals that `pselect6` holds back. Nobody looks at their length if there are none.
+pub(crate) fn held_back_by<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    SetForPselect { at, len }: SetForPselect,
+) -> Result<Option<SignalSet>, Early> {
+    if at == Word::ZERO {
+        return Ok(None);
     }
+    left_in_memory(len).length_of::<SignalSet>()?;
+    Ok(Some(left_in_memory(at).place::<SignalSet>().get(cx)?))
 }
 /// Where a record has come from, and where it goes once the call has changed it. It can't be read, because it has been.
 pub struct PlaceToPut<T>(Place<T>);

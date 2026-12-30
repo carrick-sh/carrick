@@ -67,6 +67,8 @@ carrick_wire::mistakes! {
     APollIsMadeAgain => ["carrick-ladder polls::a_handler_ends_a_poll" says "Poll, with SA_RESTART"];
     /// A handler ends a `poll`, and the list still says what the program had there before.
     ACutPollTellsNothing => ["carrick-ladder polls::a_handler_ends_a_poll" says "Poll, with SA_RESTART"];
+    /// `pselect6` looks at its time before it knows where its signals are. So a program with two mistakes hears of the other one.
+    TheTimeIsReadFirst => ["carrick-ladder cases_that_run_already" says "select-signals: not as on Linux"];
     /// `select` of an input for what is special there says ENOSYS, because nobody has written how to wait for its end alone.
     WhatNeverComesIsUnwritten => ["carrick-ladder selects::what_never_comes_holds_nobody_up"
         says "how it ended"];

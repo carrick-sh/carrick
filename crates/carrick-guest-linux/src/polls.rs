@@ -7,7 +7,7 @@
 //! **Nobody here knows more about a file than its own gate does.** What a pipe or an input shows is what its readers and writers go by.
 use crate::{
     LengthOf, NotCopied, Place, PlaceOrNull, PollList,
-    args::{PlaceToPut, tell_all, tell_what_poll_found},
+    args::{PlaceToPut, held_back_by, tell_all, tell_what_poll_found},
     arguments,
     descriptors::{Files, OpenFile, What},
     eventfd,
@@ -493,9 +493,18 @@ pub(crate) fn pselect6<S: Sys>(
     me: &LinuxThread<S>,
     args: Pselect6Args,
 ) -> Result<ReadyCount, Early> {
+    // Where the set is and how long comes before the time, and the set itself after it, as on Linux *(record: `select-signals`)*.
+    let mut mask = None;
+    if let Some(place) = args.mask.read().filter(|_| !wrong!(TheTimeIsReadFirst)) {
+        mask = Some(place.get(cx)?)
+    }
     let (how_long, rest) = time_of(cx, args.time.read(), TimeSpec::duration)?;
-    let meanwhile = match args.mask.read() {
-        Some(mask) => mask.signals(cx)?,
+    #[cfg(carrick_planted)]
+    if let Some(place) = args.mask.read().filter(|_| wrong!(TheTimeIsReadFirst)) {
+        mask = Some(place.get(cx)?)
+    }
+    let meanwhile = match mask {
+        Some(mask) => held_back_by(cx, mask)?,
         None => None,
     };
     let sets = [args.read.read(), args.write.read(), args.special.read()];
