@@ -251,6 +251,8 @@ These work, within the limits that are named, and on both CPUs unless it says ot
 
 - **`getrusage`:** For the process and the thread: both times, the most memory that the process ever had, faults, and how often it has slept and given way. Those of its children count once somebody has waited for them. For what is always 0 see "Different for now".
 
+- **`times`:** Own process CPU time and reaped children's CPU time in 10 ms ticks (`USER_HZ = 100`), with elapsed ticks from the machine's own monotonic clock. A `NULL` pointer returns the elapsed ticks alone; an unmapped or read-only pointer answers `EFAULT`.
+
 - **`clock_gettime`:** Every clock. Those that say how long somebody has worked go by its number: any process of the container, also one that has ended until its parent has waited for it, and any living thread of the own process. For a first thread that has left see "Different for now". A coarse clock goes on every 4 ms, as on Debian, and shows until then what it was at that moment. The clocks for a device are EINVAL, because there is none.
 
 - **`clock_getres`:** The same.

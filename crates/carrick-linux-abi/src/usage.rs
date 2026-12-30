@@ -118,6 +118,7 @@ impl ClockTicks {
         let ticks = duration.as_nanos() / NS_PER_TICK;
         ClockTicks(u64::try_from(ticks).unwrap_or(u64::MAX))
     }
+    /// Bare: clock tick count.
     pub(crate) const fn get(self) -> u64 {
         self.0
     }
@@ -134,7 +135,8 @@ pub struct TmsValues {
 record! {
     /// `struct tms` of times(2), in ticks of 10 ms (`USER_HZ = 100`).
     ///
-    /// Bare: four signed 64-bit tick counts (`clock_t` on 64-bit Linux).
+    /// Bare: `utime`, `stime`, `cutime` and `cstime` are signed 64-bit tick counts (clock_t on
+    /// 64-bit Linux). Only a program reads these.
     pub struct Tms {
         utime: i64,
         stime: i64,
