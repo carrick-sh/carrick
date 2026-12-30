@@ -1,7 +1,7 @@
 {
   "program": "proc_stat",
   "arch": "aarch64",
-  "program_sha256": "9b4ef49ea570dd7ffc70a76cc2c4482763be6f7b44ea0ae784542e20115e3d7e",
+  "program_sha256": "73ffa7ac661081547e24d93f40b1d7a2723f3aecc63f9e46f4ef94f806e06a60",
   "kernel": "7.0.0-1020-azure",
   "status": {
     "kind": "exited",
@@ -14,7 +14,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "4457758038672f87568cf42815e17fcc69a7e1d6f251aebb09f039a8c4c6da20",
+    "by_sha256": "9814ef68fd25eb1f523ab784f661106397b5c868e5ca75dbb4b86548eec41e79",
     "noticed": [
       56,
       57,
