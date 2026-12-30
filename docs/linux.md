@@ -249,6 +249,8 @@ These work, within the limits that are named, and on both CPUs unless it says ot
 
 - **`getrusage`:** For the process and the thread: both times, the most memory that the process ever had, faults, and how often it has slept and given way. Those of its children count once somebody has waited for them. For what is always 0 see "Different for now".
 
+- **`times`:** Own process CPU time and reaped children's CPU time in 10 ms ticks (`USER_HZ = 100`), with elapsed ticks from the machine's own monotonic clock (starting at 0 when the machine boots, whereas Linux starts `(2^32 / HZ) - 300 s` before boot). A `NULL` pointer returns the elapsed ticks alone; an unmapped or read-only pointer answers `EFAULT`.
+
 - **`clock_gettime`:** Every clock. Those that say how long somebody has worked go by its number: any process of the container, also one that has ended until its parent has waited for it, and any living thread of the own process. For a first thread that has left see "Different for now". A coarse clock goes on every 4 ms, as on Debian, and shows until then what it was at that moment. The clocks for a device are EINVAL, because there is none.
 
 - **`clock_getres`:** The same.
@@ -812,6 +814,10 @@ at any time, and so may the store's `clean_up`: a machine that has the file keep
   It is 1,488 bytes on x86-64 (from the guest CPU's 832-byte AVX `XSAVE` state, regardless of host AVX-512) and 4,720 bytes on arm64 (matching Linux 7.0 without SVE).
   *Why:* Signal frames have the same layout and size on every host of the same CPU.
 
+- **With `EPOLLET` for a set in a set, only something new in line is news.** *(`epoll` itself comes with slice 5.)*
+  An outer set watches an inner one with `EPOLLET`, and the inner one has told of a pipe. If somebody writes to that pipe again before its bytes are taken, Linux tells of it at the outer set once more. Here it doesn't. **So a program that leaves something in the inner set, and then waits at the outer one for more, can wait there for ever although something new has come.** A program that takes from the inner set, and from what it names, until there is nothing hears of everything, as on Linux. An `EPOLL_CTL_MOD` in the inner set does the same as on Linux too: it's news at the outer one only if the inner one has the thing in its line again because of it *(record: `epoll_line-untaken`, and `epoll_line-news` for all the rest)*.
+  *Why:* epoll(7) asks for that with `EPOLLET`: take until the answer is EAGAIN. And each write to something that nobody has taken yet would cost more. If a program needs it, it's built then: `SLICE5.md`, 5.7.
+
 ## Different for now
 
 Nobody has chosen these for good. Don't rely on them.
@@ -849,6 +855,10 @@ Nobody has chosen these for good. Don't rely on them.
 
 - **A call in which a thread stands.**
   Once the process goes on, the call waits on. Whether each call then ends as on Linux, such as `rt_sigsuspend` and `ppoll` with a signal that came meanwhile, hasn't been compared yet.
+
+- **The time of a `ppoll` whose process stands.**
+  It goes on, as that of a `poll` does. On Linux the time of `poll` goes on, and that of `ppoll` and `select` stands still with the process: with 1,000 ms for the call and a stop of 600 ms, `poll` came back after 1,000 ms and `ppoll` after 1,600 *(asked in Docker on 6.12, no record)*.
+  *Why:* Nobody has written it yet.
 
 - **The last word of a thread that is killed** can be missing.
   Its word becomes 0 as it ends, as on Linux. But if the CPU doesn't have the page yet, somebody who has been killed doesn't wait for it. That can only show in memory that another process has too, because a kill ends all threads.

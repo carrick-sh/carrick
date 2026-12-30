@@ -472,14 +472,8 @@ where
         let member = &self.process.family.member;
         let called = &self.family.called;
         // Whoever joins it goes on as soon as its farewell has been said. By then no signal may find it.
-        let takes_no_more = |exiting: &mut Exiting<'_, S>| {
-            let goes = if exiting.its_process_ends() {
-                Goes::ItsProcess
-            } else {
-                Goes::ItAlone
-            };
-            member.takes_no_more(&mut exiting.at(), called.nth(), goes)
-        };
+        let takes_no_more =
+            |exiting: &mut Exiting<'_, S>| member.takes_no_more(&mut exiting.at(), called.nth());
         if !wrong!(WhoeverLeavesStillTakesSignals) {
             takes_no_more(exiting)
         }
