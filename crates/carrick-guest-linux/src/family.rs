@@ -4249,14 +4249,16 @@ mod planted {
 pub(crate) enum ThreadState {
     Running,
     Sleeping,
+    Stopped,
     Zombie,
 }
 impl ThreadState {
-    /// Bare: ASCII state letter (`R`, `S`, `Z`).
+    /// Bare: ASCII state letter (`R`, `S`, `T`, `Z`).
     pub(crate) const fn letter(self) -> u8 {
         match self {
             ThreadState::Running => b'R',
             ThreadState::Sleeping => b'S',
+            ThreadState::Stopped => b'T',
             ThreadState::Zombie => b'Z',
         }
     }
@@ -4526,7 +4528,9 @@ impl<S: Sys> Family<S> {
                 } => {
                     let nth = checked.nth.unwrap_or(*main);
                     if let Some(ts) = member.signals.proc_thread_stat(at, nth, *main) {
-                        let state = if ts.waiting {
+                        let state = if ts.stopped {
+                            ThreadState::Stopped
+                        } else if ts.waiting {
                             ThreadState::Sleeping
                         } else {
                             ThreadState::Running
@@ -4727,7 +4731,9 @@ impl<S: Sys> Family<S> {
             }
         };
         let ts = member.signals.proc_thread_stat(at, nth, main)?;
-        let state = if ts.waiting {
+        let state = if ts.stopped {
+            ThreadState::Stopped
+        } else if ts.waiting {
             ThreadState::Sleeping
         } else {
             ThreadState::Running

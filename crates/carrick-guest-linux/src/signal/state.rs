@@ -464,6 +464,7 @@ impl<'a, S: Sys> ForThread<'a, S> {
 #[derive(Clone, Copy)]
 pub(crate) struct ThreadStat {
     pub(crate) name: ThreadName,
+    pub(crate) stopped: bool,
     pub(crate) waiting: bool,
     /// Bare: count of threads in this process (including an exited leader while siblings live).
     pub(crate) threads: u32,
@@ -2207,10 +2208,13 @@ impl<S: Sys> OfProcess<S> {
     ) -> Option<ThreadStat> {
         self.all.with(at, |all, _| {
             let one = all.each.get(&nth)?;
+            let stood = all.halt.has_counted(&one.stood) || wrong!(ProcToldToStopShowsTAlready);
+            let stopped = all.halt.is_on() && stood && !wrong!(ProcStoppedShowsAsSleeping);
             let waiting = one.runs.as_ref().is_some_and(|thread| thread.is_waiting());
             let leader_gone = all.each.get(&main).is_none();
             Some(ThreadStat {
                 name: one.name,
+                stopped,
                 waiting,
                 threads: all.count.saturating_add(u32::from(leader_gone)),
             })
