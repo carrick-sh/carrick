@@ -660,6 +660,11 @@ carrick_wire::mistakes! {
     WhoeverGetsOneLooksTwice => [
         "carrick-guest-linux family::tests::many_sleepers_hear_of_orphans_in_a_short_hold" says "steps in one hold",
         "carrick-guest-linux family::tests::a_portion_of_sleepers_is_asked_in_a_short_hold" says "steps in one hold"];
+    /// Somebody looks for a sleeper whose wait a signal has just ended, and finds a stop. The next wait that finds an end gets that.
+    AWaitGetsWhatAnotherLeft => [
+        "carrick-guest-linux family::tests::a_wait_gets_only_what_it_has_found" says "only an end is taken here",
+        "carrick-guest-linux stops::many::a_wait_beside_one_that_lost_its_sleep" says "only an end is taken here",
+        "carrick-guest-linux stops::ships::a_wait_beside_one_that_lost_its_sleep" says "only an end is taken here"];
     /// A thread sleeps in a wait for a stop. It gets an orphan that has stopped before, and sleeps on.
     ASleepingHeirHearsOnlyOfEnds => [
         "carrick-guest-linux family::tests::an_heir_finds_that_an_orphan_has_stopped" says "I2: somebody waits for what is there",
