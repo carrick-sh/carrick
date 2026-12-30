@@ -75,7 +75,9 @@ Slice 5's process and memory programs (`brkbeyondbreak`, `childrusage`, `childsu
 
 - **`childrusage` spins until `getrusage(RUSAGE_SELF)` reports positive user time** (capped at 500 ms of process CPU time) instead of 50 ms of `CLOCK_PROCESS_CPUTIME_ID`, which could be consumed by system time under `ptrace`.
 
-Slice 5's wait, `epoll`, and clock programs (`blockingpipewrite`, `epollclosenodel`, `epolletblockedhup`, `epolletchildhup`, `epolletmanyhup`, `epolletpipeeof`, `epollforkeventfd`, `epollinmemwake`, `epollstaledel`, `epollstopcont`, `epollzoneclose`, `epollzoneeintr`, `epollzonepingpong`, `epollzonesigmask`, `epollzonetimeout`, `epollzonetrigger`, `pipelargewrite`, `pollevent`, `ppollunblock`, `ringclockchild`, `timeclock`, from `early-tests/slice5-waits`) live in `../std-slice5-waits.x86_64.tar.xz` and `../std-slice5-waits.aarch64.tar.xz`.
+Slice 5's wait, `epoll`, and clock programs (`blockingpipewrite`, `epollclosenodel`, `epolletblockedhup`, `epolletchildhup`, `epolletmanyhup`, `epolletpipeeof`, `epollforkeventfd`, `epollinmemwake`, `epollstaledel`, `epollstopcont`, `epollzoneclose`, `epollzoneeintr`, `epollzonepingpong`, `epollzonesigmask`, `epollzonetimeout`, `epollzonetrigger`, `pipelargewrite`, `pollevent`, `ppollunblock`, `ringclockchild`, `timeclock`, from `early-tests/slice5-waits`) live in `../std-slice5-waits.x86_64.tar.xz` and `../std-slice5-waits.aarch64.tar.xz`. What we changed:
+
+- **`timeclock` checks whether each clock is above zero (seconds or nanoseconds)** instead of `tv_sec > 0`, because a freshly booted machine's monotonic and boottime clocks are still in their first second.
 
 Slice 5's `rt_sigtimedwait` and interval-timer signal programs (`itimerprofidle`, `nanosleeprem`, `preemptsigstorm`, `rtsigtimedwaitsiginfo`, `signalcalls`, `sigwaitalarm`, `sigwaitmatrix`, `sigwaitthread`, from `early-tests/slice5a`) live in `../std-slice5-signals2.x86_64.tar.xz` and `../std-slice5-signals2.aarch64.tar.xz`.
 
