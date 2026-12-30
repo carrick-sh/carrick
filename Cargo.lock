@@ -253,6 +253,7 @@ dependencies = [
  "carrick-machine",
  "carrick-mem",
  "carrick-oci",
+ "carrick-pack",
  "carrick-soft",
  "carrick-soft-arm64",
  "carrick-soft-x86",
