@@ -15,6 +15,7 @@ pub const PROGRAM: Program = Program::old(
             &[exits(0), exits(101), ABORTS],
             "without its child or memory it panics or aborts, and else it prints what happened",
         ),
+        may_never_end: Some("it polls a pipe without a time for what another thread writes"),
         may_miss: &[FUTEX, GETTID, MREMAP],
         ..Facts::of(Case::plain("pipelargewrite"))
     }],
