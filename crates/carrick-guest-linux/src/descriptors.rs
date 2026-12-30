@@ -520,6 +520,11 @@ impl<S: Sys> Files<S> {
     ) -> Result<Ref<OpenFile<S>>, Errno> {
         self.table.with(at, |table, _| table.file(fd))
     }
+    /// The highest number that means a file, or that had meant one and is kept. `None` if there is none.
+    pub(crate) fn highest<H: Level>(&self, at: &mut At<'_, H>) -> Option<Fd> {
+        self.table
+            .with(at, |table, _| table.all.up_to(&Fd::LAST).map(|(&fd, _)| fd))
+    }
     /// The lowest free number for a new file. EMFILE if there is none.
     ///
     /// A process's first three don't go by its limit: they are there before the program is, and execve(2) keeps

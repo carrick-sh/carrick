@@ -258,7 +258,7 @@ impl Linux {
                 if !may_end(facts, &ended) {
                     let at = names.get(&at).cloned().unwrap_or(format!("call {at}"));
                     let lost = match does {
-                        Does::Kills { time } => {
+                        Does::Kills { time } | Does::KillsOnce { time, .. } => {
                             format!("a child was killed before call {time} of all children, {at}")
                         }
                         Does::NoMemory { time, .. } => format!("{at} had no memory, time {time}"),
@@ -364,7 +364,10 @@ mod tests {
                     Does::NoMemory { call: 1, time } => of_write.push(time),
                     Does::NoMemory { call: 57, time } => of_fork.push(time),
                     Does::Kills { time } => kills.push(time),
-                    Does::Nothing | Does::Without(_) | Does::NoMemory { .. } => {
+                    Does::Nothing
+                    | Does::Without(_)
+                    | Does::NoMemory { .. }
+                    | Does::KillsOnce { .. } => {
                         panic!("nobody asked for that: {does:?}")
                     }
                 }
