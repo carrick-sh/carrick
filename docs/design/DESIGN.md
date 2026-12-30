@@ -63,7 +63,8 @@ carrick-kvm | -hvf | -soft-*  <==========>   carrick-cpu-x86 | -arm64
 | `carrick-look` | where the CPUs and threads of a running machine are, and who waits for a lock: the tracer's looks *(#5429)* | inspect, machine, wire |
 | `carrick-kvm`, `-hvf` | hypervisor adapters (leaves) | machine, cpu-model, wire |
 | `carrick` | embedding API, streams, reactor | machine, backends, wire; from outside, `libc` |
-| `carrick-linux` | host side: Linux container builder, and the packer of images. Its build script builds `carrick-kernel-linux` and takes the file in, which Cargo and `layers.rs` can't see | carrick, linux-abi, wire |
+| `carrick-pack` | host side: packs a tree of files into one, for every kind of program. Whose a file is are bytes that only a personality understands *(#5425)* | wire |
+| `carrick-linux` | host side: Linux container builder, and what Linux says of the files in an image. Its build script builds `carrick-kernel-linux` and takes the file in, which Cargo and `layers.rs` can't see | carrick, pack, linux-abi, wire |
 | `carrick-oci` | image pull and store *(#4693)*, unpack *(#4806)*, pack: its files have the types of `carrick-linux` | carrick-linux, wire; from outside, an HTTP client with TLS, `serde`, `sha2` and `miniz_oxide`, which unpacks gzip |
 | `carrick-cli` | command line | oci, carrick-linux |
 | `carrick-ladder` | test runner, fake CPU, the test kernels, the runner of planted mistakes | anything |
