@@ -260,7 +260,11 @@ where
         root: Node<S>,
         family: Ref<crate::family::Family<S>>,
     ) -> Result<Ref<Mounts<S>>, StartError> {
-        let proc_tree = Ref::new(at, &self.procs, Proc::new(family))?;
+        let proc_tree = Ref::new(
+            at,
+            &self.procs,
+            Proc::new(family, <S::A as Arch>::Regs::STOPPED_IN_A_CALL),
+        )?;
         let mut mounts = Mounts::new(root, Writable::No);
         let root_place = mounts.root();
         let proc_name = must(Name::new(b"proc").ok(), "proc is a valid name");

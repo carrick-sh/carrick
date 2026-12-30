@@ -8,7 +8,7 @@ use super::{
         HAS_STOOD, Its, LEAVES_AFTER, LEAVES_ONCE_TOLD, Leaves, Program, holds_back, leaves,
         leaves_now, leaves_with, put_off, runs_where, runs_with_threads, waits_by,
     },
-    linux_family::{Begins, Got, Look, Wants},
+    linux_family::{Begins, Got, Look, ProcSyscall, Wants},
     machine::{beside, join_all, on_pause, reach, run_the_last, runs_beside, wait_for},
     platform::{Loom, top, whole},
     signal::{ItsTimer, Nth, SIGNAL, Sender, To, WaitSignal},
@@ -91,10 +91,24 @@ fn stops_once_and<const SHIPS: bool>(
         (child, ChildDid::Stopped(STOP)),
         "what the parent hears first"
     );
+    shows_where(cx, its, child);
     stands();
     goes_on(cx, its, child);
     assert_eq!(hears(cx, its, 0), (child, ENDS), "what it hears then");
     leaves(cx, its)
+}
+/// The parent has heard of the stop. No thread of the child runs any more, and `/proc/<pid>/syscall` says so of the first one, also if that is still
+/// on its way to its sleep.
+fn shows_where<const SHIPS: bool>(cx: Cpu<'_, '_, SHIPS>, its: &Its<Loom<SHIPS>>, child: Pid) {
+    let (me, family) = (its.called(), its.member().family());
+    let asker = (its.member().pid(), me.tid(), cx.current_call());
+    let at = &mut cx.at.lend();
+    let named = family.proc_find_root(at, child).expect("it's there");
+    let said = family.proc_syscall(at, named, Some(asker));
+    assert!(
+        matches!(said, Ok(ProcSyscall::Stands(_))),
+        "a child has stopped, and it says {said:?}"
+    )
 }
 const WUNTRACED: u64 = 2;
 const WCONTINUED: u64 = 8;

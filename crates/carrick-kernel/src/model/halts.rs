@@ -108,6 +108,10 @@ impl<S: Sys> House<S> {
         assert!(
             do_stand,
             "a thread still runs, and it's said that all stand"
+        );
+        assert!(
+            (self.threads.iter()).all(|(thread, _)| thread.stands_in().is_some()),
+            "a thread stands, and nobody can say where"
         )
     }
     /// Whether this thread may go on. If not, it's counted.

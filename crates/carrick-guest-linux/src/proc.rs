@@ -13,6 +13,7 @@ use crate::{
     family::{Birth, Family, ProcCommError, ProcNamed, ProcStat, ProcStatus, ProcSyscall},
     linux::LinuxThread,
     node::TextAsker,
+    regs::StoppedInACall,
 };
 use carrick_files::{
     Asker, Asks, Attr, FileEnd, FileId, Key, Kind, MadeUp, Mark, More, Name, NameBuf, Named, Node,
@@ -228,15 +229,18 @@ fn from_proc(n: ProcNamed) -> Named {
 pub(crate) struct Proc<S: Sys> {
     tree: TreeId,
     family: Ref<Family<S>>,
+    /// As on this CPU.
+    stopped: StoppedInACall,
 }
 impl<S: Sys> Pooled for Proc<S> {
     fn last(&mut self, _: &mut At<'_, Drain>) {}
 }
 impl<S: Sys> Proc<S> {
-    pub(crate) fn new(family: Ref<Family<S>>) -> Self {
+    pub(crate) fn new(family: Ref<Family<S>>, stopped: StoppedInACall) -> Self {
         Proc {
             tree: PROC_TREE,
             family,
+            stopped,
         }
     }
     /// Root node of this `/proc` mount.
@@ -974,7 +978,7 @@ fn write_syscall_row<S: Sys>(
         Err(carrick_linux_abi::Errno::EPERM) => return Err(FileEnd::Perm),
         Err(_) => return Err(FileEnd::Gone),
     };
-    write_syscall(at, snap, to)
+    write_syscall(at, snap, proc.stopped, to)
 }
 
 /// Formats `proc_pid_syscall(5)` output into `to`, with trailing `\n`.
@@ -983,8 +987,15 @@ fn write_syscall_row<S: Sys>(
 fn write_syscall<S: Sys>(
     at: &mut At<'_, ChangeL>,
     snap: ProcSyscall,
+    stopped: StoppedInACall,
     to: &mut Array<u8, S>,
 ) -> Result<(), FileEnd> {
+    let its = match snap {
+        ProcSyscall::Running => return push_bytes(at, to, b"running\n"),
+        ProcSyscall::Zombie => return push_bytes(at, to, b"-1 0x0 0x0\n"),
+        ProcSyscall::Waiting(its) => its,
+        ProcSyscall::Stands(its) => stopped.shows(its),
+    };
     let mut buf = [0u8; 256];
     let mut len = 0usize;
     let mut append = |bytes: &[u8]| {
@@ -998,17 +1009,15 @@ fn write_syscall<S: Sys>(
         }
     };
     let mut tmp = [0u8; 24];
-    match snap {
-        ProcSyscall::Running => append(b"running\n"),
-        ProcSyscall::Zombie => append(b"-1 0x0 0x0\n"),
-        ProcSyscall::Waiting(WaitingIn::Other { sp, pc }) => {
+    match its {
+        WaitingIn::Other { sp, pc } => {
             append(b"-1 ");
             append(format_hex_u64(sp.get(), &mut tmp));
             append(b" ");
             append(format_hex_u64(pc.get(), &mut tmp));
             append(b"\n");
         }
-        ProcSyscall::Waiting(WaitingIn::Call { nr, args, sp, pc }) => {
+        WaitingIn::Call { nr, args, sp, pc } => {
             append(format_u64(nr.get(), &mut tmp));
             for arg in args {
                 append(b" ");
