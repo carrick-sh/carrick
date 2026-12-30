@@ -106,8 +106,7 @@ impl<S: Sys> Known<S> {
     /// The parent of `who` hears of its halt: a wait finds it, and SIGCHLD comes, whatever signal the child sends at its end *(record:
     /// `stop_news`)*. What comes back is what is left of that signal.
     ///
-    /// All news of a halt comes through here, and [`HaltNews::of`] keeps some of it back. The family's lock is held from that question until the parent
-    /// can see it.
+    /// The entry gets the news in any case, because a wait asks before it tells of it. SIGCHLD only comes if the process still goes on.
     fn tells_of_a_halt(
         &self,
         at: &mut At<'_, FamilyL>,
@@ -115,7 +114,7 @@ impl<S: Sys> Known<S> {
         news: OfAHalt,
         budget: &mut signal::Budget<S>,
     ) -> Option<ToldOfAChild<S>> {
-        let news = HaltNews::of(at, self.process(who).map(|process| &**process), news)?;
+        let news = HaltNews::of(news);
         if wrong!(NobodyHearsOfAStop) {
             return None;
         }
@@ -123,13 +122,14 @@ impl<S: Sys> Known<S> {
             return None;
         }
         let parent = self.stands_with(who)?;
-        let sent = FromAChild::default().and_sigchld(Sender::AChild {
-            child: who,
-            did: news.did(),
-        });
+        let goes_on = self.still_goes_on(at, who);
+        let goes_on = goes_on.or_else(|| wrong!(ADeadProcessHasStopped).then(GoesOn::by_mistake));
+        let sent = goes_on.map(|goes_on| news.sigchld(who, &goes_on));
+        let sent = sent.map(|sent| FromAChild::default().and_sigchld(sent));
+        let sent = sent.unwrap_or_default();
         let process = self.process(parent.pid);
         let hears = |at: &mut At<'_, _>, _| {
-            (parent.children).pulse(at, |all| all.does(who, &news), Children::all_is_told)
+            (parent.children).pulse(at, |all| all.does(who, news.life()), Children::all_is_told)
         };
         let ((), rest, news) = (parent.signals).hears_of_a_child(at, process, sent, budget, hears);
         check(news.is_none(), "SIGCHLD ends no halt");
