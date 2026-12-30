@@ -2029,10 +2029,11 @@ impl<S: Sys> Signals<S> {
             set.without(SignalSet::unstoppable())
         };
         // It may have slept for these.
-        self.one_mut(nth).waits_for = set;
-        // A halt cuts it short, as any signal does. What comes meanwhile is for the next call *(record: `waits_for_signals-stops`)*.
-        let stands =
-            self.halt.is_on() && time != ItsTime::None && !wrong!(AStoppedWaitTakesASignal);
+        let has_slept = !mem::replace(&mut self.one_mut(nth).waits_for, set).is_empty();
+        // A halt cuts a sleep short, as any signal does. What comes meanwhile is for the next call *(record: `waits_for_signals-stops`)*. But
+        // the first look has whatever is there already: sigwaitinfo(2). With a time of 0 there is only that one.
+        let is_cut = has_slept || time != ItsTime::None && wrong!(AStopHidesWhatIsThere);
+        let stands = self.halt.is_on() && is_cut && !wrong!(AStoppedWaitTakesASignal);
         let its = (!stands).then(|| self.takes_one_of(nth, set)).flatten();
         let looked = if let Some((signal, info)) = its {
             Looked::Got(signal, info)

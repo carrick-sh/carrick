@@ -1074,6 +1074,26 @@ fn a_stop_comes_before_what_it_waits_for() {
         });
     })
 }
+/// A process has to stop, and a signal waits there. Its other thread is only on its way into rt_sigtimedwait(2), and has that signal at once:
+/// sigwaitinfo(2).
+#[test]
+fn a_stop_hides_nothing_from_a_first_look() {
+    const IT: Signal = Signal::SIGUSR1;
+    alone("signal::state::tests::a_stop_hides_nothing_from_a_first_look", || {
+        Fake::run(SETUP, |_, at, _| {
+            for time in [ItsTime::IsLeft, ItsTime::None] {
+                let it = with_threads(at, 2, IT.into());
+                assert!(it.is_sent_one(at, IT, To::Process).is_over());
+                assert!(it.is_sent_one(at, Signal::SIGSTOP, To::Process).is_over());
+                it.begins_to_stop_alone(at);
+                let first = it.looks_to_its_end(at, nth(2), IT.into(), time, |_, _| WaitSignal::HasToStand);
+                drop(it);
+                own_errands(&mut at.lend());
+                assert!(matches!(first, Looked::Got(IT, _)), "what is there before the call: {first:?}")
+            }
+        });
+    })
+}
 /// The 70th thread blocks SIGTSTP and has one. SIGCONT comes, and its first hold ends before that thread. If it asks for SIGTSTP now, there is none.
 #[test]
 fn nobody_waits_for_a_void_stop() {

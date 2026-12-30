@@ -24,6 +24,9 @@ carrick_wire::mistakes! {
     /// A process stops while its thread waits for a signal, and the signal comes too. The call has it, and Linux says EINTR.
     AStoppedWaitTakesASignal => [
         "carrick-guest-linux signal::state::tests::a_stop_comes_before_what_it_waits_for" says "what the call says that a stop has cut short"];
+    /// A process has to stop, and a signal waits there too. A thread is only on its way into its call for that one, and the call says EINTR.
+    AStopHidesWhatIsThere => [
+        "carrick-guest-linux signal::state::tests::a_stop_hides_nothing_from_a_first_look" says "what is there before the call"];
     /// SIGCONT has taken back a stop that waits for a thread, and hasn't been there yet. The thread asks for that stop, and gets it.
     AVoidStopIsAnAnswer => [
         "carrick-guest-linux signal::state::tests::nobody_waits_for_a_void_stop" says "what a call gets that asks for a stop after SIGCONT"];
