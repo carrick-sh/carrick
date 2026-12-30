@@ -8,6 +8,7 @@ const PROF: u64 = 2;
 const VIRTUAL: u64 = 1;
 const HZ: u64 = FakeCpu::HZ;
 const MILLI: u64 = HZ / 1_000;
+const MICRO: u64 = HZ / 1_000_000;
 
 impl Family {
     /// A timer of so many seconds, and then every so many.
@@ -57,6 +58,47 @@ fn it_keeps_its_beat() {
         let steps = [HZ - 1, 1, HZ - 1, 1, 3 * HZ / 2, HZ / 2 - 1, 1];
         let rings = steps.map(|ticks| computes(&mut host, &mut slow, ticks));
         assert_eq!(rings, [0, 1, 0, 1, 1, 0, 1], "how often it rings");
+        assert_eq!(slow.news.last(), Some(&(1, EXITED)), "how it ended");
+        stop(host)
+    })
+}
+/// It wants a signal every 10 microseconds. After one has come, 100 are used, and the CPU looks: a second timer makes it. That is no time for the next
+/// signal yet, because each of them uses CPU time too. It comes when a millisecond is over.
+#[test]
+fn a_short_interval_leaves_time_to_work() {
+    let mut all = Family::new();
+    let handler = all.handler_marks(HANDLED, 1);
+    let begins = all.here();
+    all.0.push(Step::Store(HANDLED, 0));
+    all.catches(Signal::SIGPROF, handler, 0, 0);
+    all.puts(&[0, 10, 1, 0]);
+    all.does([SETITIMER, PROF, TAKES.into()]);
+    all.computes_until_it_hears();
+    all.comes_to(SECOND);
+    all.sets(VIRTUAL, 100, 0);
+    // The handler would have run by now, and the program hears of its interval as it is.
+    all.is_told(GETPID, 1);
+    all.does([GETITIMER, PROF, GIVES.into()]);
+    all.finds(&[0, 10, 0, 1]);
+    all.finds_at(HANDLED, 0);
+    all.computes_until_it_hears();
+    all.ends();
+    alone("work::a_short_interval_leaves_time_to_work", move || {
+        let (mut host, mut slow) = (linux_then(1), Slow::new(PAGE));
+        host.hold(FIRST);
+        host.hold(SECOND);
+        launch_linux(&mut host, 1, [0; 3], &program(&all.0, begins.0));
+        slow.serve(&mut host, |_, _| ());
+        assert_eq!(computes(&mut host, &mut slow, HZ), 1, "the first one");
+        only_one_is_at(&host, SECOND);
+        host.time_passes(Ticks(100 * MICRO));
+        assert_eq!(host.ring_due(), 0, "too early");
+        host.let_go(SECOND);
+        slow.serve(&mut host, |_, _| ());
+        assert!(!host.held().is_empty(), "it rings at each look");
+        let rest = MILLI - 100 * MICRO;
+        assert_eq!(computes(&mut host, &mut slow, rest - 1), 0, "too early");
+        assert_eq!(computes(&mut host, &mut slow, 1), 1, "it never rings");
         assert_eq!(slow.news.last(), Some(&(1, EXITED)), "how it ended");
         stop(host)
     })

@@ -1070,7 +1070,9 @@ The order is the family's lock, `AtWork`'s, a gate's (as a clock's), and the run
 **When to look: what is left, divided by the CPUs of the machine, and at least 1 ms.** The first draft divided by how many of its threads run *now*. That is wrong: A works alone, with 100 ms to go, and looks in 100 ms. B joins, reckons 50, and leaves after 49. Then 98 are used, but A still looks at 100, when 149 are. However many threads come and go, a process can't use more than all CPUs give. So no look is too late by more than the 1 ms, and nobody has to be told when a thread comes or goes.
 
 - *It costs* a few looks more: with 8 CPUs and one thread about 45 on the way to a second, and never more than 1,000 a second on a CPU. *Where to begin once it has to be faster:* divide by the threads that the process has, if they are fewer.
-- *It's late* by at most 1 ms on each CPU that runs the process, and never early. An interval of 1 ms gives fewer signals than that says. So does Linux: 196 for 200 ms *(asked once)*. A CPU that computes for nobody with a goal has no alarm, and neither has an idle process.
+- *It's late* by at most 1 ms on each CPU that runs the process, and never early. An interval of 1 ms gives fewer signals than that says. So does Linux: 196 for 200 ms *(asked once)*.
+- *A timer rings at least 1 ms after it rang before,* however short its interval is. That is a rule of its own, because a CPU also looks when it is called, and whoever rings calls it. A ring uses CPU time too. With an interval of 3 µs and 200 threads that hold the signal back, the next one was due before the program had done anything, and it never ended.
+- A CPU that computes for nobody with a goal has no alarm, and neither has an idle process.
 - *If the last thread goes to sleep in that last millisecond,* the ring comes when one runs again. A program can't tell that from having used a little less.
 
 **The signals**

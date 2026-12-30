@@ -203,13 +203,17 @@ impl RealTimer {
 }
 /// Something has its time, and its signal hasn't come. With nothing left it would look like a timer that is switched off.
 const HARDLY: Duration = Duration::from_micros(1);
+/// A timer that goes by CPU time rings no more often than that, however short its interval is. Each ring uses CPU time itself, and the next one would
+/// come before the program has done anything.
+const BETWEEN_TWO_LOOKS: Duration = Duration::from_millis(1);
 /// A process's timer that goes by the time that its threads work: `ITIMER_PROF` for all of it, and `ITIMER_VIRTUAL` for the program's share. Only
 /// [`AtWork::changes`] changes it, together with its place at the process's gate.
 ///
 /// It goes on by itself, whether anybody takes its signal or not *(record: `itimer_prof_threads`)*. So it's never like [`RealTimer::HasRung`].
 ///
-/// Its moments are by the clock of what is used, which begins with the process. `at` is what `then` is there in ticks. When it rings, nobody is
-/// there who knows the kernel, so whoever has set it leaves that here.
+/// Its moments are by the clock of what is used, which begins with the process. `then` is what the program hears of, and `at` is when it rings, in
+/// ticks: then, or [`BETWEEN_TWO_LOOKS`] after the last time. When it rings, nobody is there who knows the kernel, so whoever has set it leaves that
+/// here.
 enum WorkTimer<S: Sys> {
     /// It doesn't ring. A program may still have named a time between two signals, and is told of it. No [`RealTimer`] keeps one *(record:
     /// `getitimer`)*.
@@ -225,8 +229,9 @@ impl<S: Sys> WorkTimer<S> {
     const NONE: Self = WorkTimer::Off {
         every: Duration::ZERO,
     };
-    fn rings(by: &'static Kernel<S>, then: Moment, every: Duration) -> Self {
-        let at = by.deadline(then);
+    /// It rings then, but not before `earliest`.
+    fn rings(by: &'static Kernel<S>, then: Moment, every: Duration, earliest: Moment) -> Self {
+        let at = by.deadline(then.max(earliest));
         WorkTimer::Rings {
             by,
             at,
@@ -320,7 +325,7 @@ impl<S: Sys> AtWork<S> {
             } else if left.is_zero() {
                 WorkTimer::Off { every }
             } else {
-                WorkTimer::rings(its.kernel, used.and(left), every)
+                WorkTimer::rings(its.kernel, used.and(left), every, used)
             };
             Self::changes(this, timers, at, its.process, (of, new));
             old
@@ -369,7 +374,12 @@ impl<S: Sys> AtWork<S> {
             let next = if every.is_zero() || wrong!(AWorkTimerRingsOnce) {
                 WorkTimer::NONE
             } else {
-                WorkTimer::rings(kernel, then.next_beat(used, every), every)
+                let earliest = if wrong!(AWorkTimerRingsWithoutABreak) {
+                    used
+                } else {
+                    used.and(BETWEEN_TWO_LOOKS)
+                };
+                WorkTimer::rings(kernel, then.next_beat(used, every), every, earliest)
             };
             Self::changes(this, timers, at, process, (of, next));
             Some(match of {
@@ -2471,7 +2481,12 @@ impl<S: Sys> Signals<S> {
             }
             says
         };
-        match self.takes_and_sets(at, nth, its) {
+        let next = if wrong!(AnAlarmThatWakesIsTheLast) {
+            self.takes(nth).0
+        } else {
+            self.takes_and_sets(at, nth, its)
+        };
+        match next {
             Next::Nothing => WaitSignal::Nothing,
             Next::Stops => has_to_stand(at, WaitSignal::Stops),
             Next::HasToStand => has_to_stand(at, WaitSignal::HasToStand),
@@ -3461,6 +3476,9 @@ impl<S: Sys> OfProcess<S> {
             }
             if wrong!(AnExecForgetsTheStop) {
                 mem::take(&mut all.halt);
+            }
+            if wrong!(AnExecEndsTheAlarm) {
+                all.timer = RealTimer::Off
             }
             if wrong!(AnExecForgetsWhatWaits) {
                 all.for_process = SignalSet::EMPTY
