@@ -97,6 +97,6 @@ pub use load::{Brought, Loader, Opened, STACK, Start, Strings, place};
 pub use memory::{Most, begin_heap, move_heap};
 use regs::CpuOf;
 pub use regs::{
-    Base, Begins, FrameInputs, Heard, LinuxRegs, RestoreVectors, SigreturnFailed, SigreturnRead,
-    SigreturnReady, SigreturnStage, SigreturnStep,
+    Base, Begins, FrameInputs, Heard, LinuxRegs, Mistake, RestoreVectors, SigreturnFailed,
+    SigreturnRead, SigreturnReady, SigreturnStage, SigreturnStep,
 };
