@@ -4450,7 +4450,11 @@ impl<S: Sys> State for Children<S> {
         Handed::Its(Got::Child(pid, over.how.into(), spent))
     }
 }
-impl<S: Sys> InRounds for Children<S> {}
+impl<S: Sys> InRounds for Children<S> {
+    /// A look here is a whole wait: it asks the row up to 36 times, for each half, each sort, and each place where a thread's children may stand. With
+    /// 1,000 children the dearest one takes about 420 steps, and a hold may take 6,000. With this many there is room for a row that is 20 deep.
+    const A_PORTION: usize = 8;
+}
 impl<S: Sys> Children<S> {
     /// Whoever sleeps and hasn't been asked yet doesn't get it too.
     fn is_no_news_any_more(&mut self, pid: Pid) {

@@ -301,7 +301,7 @@ impl<T: State, L: Spin, P: Platform> Waiting<T, L, P> {
     unsafe fn gives_up(&mut self, shared: &T::Shared, place: &Place<T, L, P>) -> bool {
         let was_first = self.is_fifo_head(place);
         // SAFETY: the caller's.
-        let (is_there, waiter) = unsafe { place.inner(|i| (i.linked, i.waiter)) };
+        let (is_there, waiter) = (place.is_linked(), unsafe { place.inner(|i| i.waiter) });
         // SAFETY: the caller's.
         unsafe { self.queue.unlink(place, self.state.crowd()) };
         if !T::KNOWS_ITS_LINE || !is_there {
@@ -567,7 +567,7 @@ impl<T: State, L: Spin, P: Platform> Waiting<T, L, P> {
                 // — woken first, then killed — are valid).
                 false => {
                     // SAFETY: we hold the lock, and `place` stays valid until the thread leaves.
-                    if unsafe { place.is_rearmable() } && !wrong!(WakeSkipsRearmable) {
+                    if place.is_rearmable() && !wrong!(WakeSkipsRearmable) {
                         let got = self.state.take(shared, &want);
                         // SAFETY: as above.
                         unsafe { place.inner(|i| i.got = Some(got)) };
@@ -1952,7 +1952,7 @@ fn rearm_in_place<T: State, L: Spin, P: Platform, H: Level>(
                 return None;
             }
             // SAFETY: we hold the lock of its home.
-            let (linked, got) = unsafe { place.inner(|i| (i.linked, i.got.take())) };
+            let (linked, got) = (place.is_linked(), unsafe { place.inner(|i| i.got.take()) });
             if let Some(got) = got {
                 return Some(Rearm::Granted(got));
             }
