@@ -1,0 +1,39 @@
+{
+  "program": "nanosleeprem",
+  "arch": "aarch64",
+  "program_sha256": "a0c4c04d1333e159eeef7ff10d948bf5f85db12a2150cf4346a5b19867d2a418",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 166,
+  "stdout_sha256": "351e4688d515f1a123fa062492292c7129d2f6547839c47fc088deca3df7050d",
+  "stdout": "nanosleeprem_handler_installed=true\nnanosleeprem_interrupted=true\nnanosleeprem_handler_ran=true\nnanosleeprem_is_what_is_left=true\nnanosleeprem_less_than_request=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "5244264cc87e1efc6e05c6664fa15a6fd113e3683216bd87a2ce231e2920e16c",
+    "noticed": [
+      64,
+      73,
+      101,
+      103,
+      134,
+      222,
+      226
+    ],
+    "unnoticed": [
+      96,
+      132,
+      135,
+      214,
+      215
+    ]
+  }
+}
