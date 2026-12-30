@@ -3482,6 +3482,33 @@ fn all_who_sleep_look_as_a_child_stops() {
         })
     })
 }
+/// Somebody looks for a sleeper and finds that a child has stopped. The sleeper's wait has just ended otherwise, so nobody takes that. The next wait
+/// means another child, which has ended, and gets that one. `stops::a_wait_beside_one_that_lost_its_sleep` in the models has the whole way there.
+#[test]
+fn a_wait_gets_only_what_it_has_found() {
+    alone("family::tests::a_wait_gets_only_what_it_has_found", || {
+        first_process(|at, first| {
+            let [ends, stops] = [(); 2].map(|()| has_a_child(at, first));
+            goes(&ends, &mut at.lend(), end_of(ends.pid));
+            let got = first.children.with(at, |all, _| {
+                all.puts_life(stops.pid, Life::Stands(Signal::SIGSTOP));
+                let sleeper = wants(Whom::One(stops.pid), 2);
+                assert!(all.ready(&AlsoInRounds::default(), &sleeper), "the stop is there");
+                let got = if let super::Answer::Says(Got::Child(who, did, _)) = all.answers(&just(ends.pid)) {
+                    Some((who, did))
+                } else {
+                    None
+                };
+                all.puts_life(stops.pid, Life::Lives);
+                got
+            });
+            assert_eq!(got, Some((ends.pid, end_of(ends.pid).into())), "whom a wait gets");
+            first.forgets(at, ends.pid);
+            goes(&stops, &mut at.lend(), end_of(stops.pid));
+            gets_all(at, first, &[stops.pid])
+        })
+    })
+}
 /// The most that a sleeper can cost as a child stops, with all that a hold does for it: the look, and what it's told if that finds something. One
 /// hold does this for [`A_PORTION`](InRounds::A_PORTION) of them. The test goes
 /// through every place where a thread and the one child that it means can stand to each other, and every sort of wait. The other children have ended,

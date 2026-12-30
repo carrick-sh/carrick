@@ -4289,7 +4289,7 @@ impl<S: Sys> Children<S> {
         if let Some(pid) = self.found(wants) {
             return match self.all.get(&pid) {
                 Some(child) if child.has_news() => Begun::HasNews(pid),
-                _ => Begun::Takes,
+                _ => Begun::Takes(pid),
             };
         }
         let at_once = wants.how.at_once() && !wrong!(AtOnceWaits);
@@ -4305,17 +4305,23 @@ impl<S: Sys> Children<S> {
     /// A wait begins. It may take one that has ended, or sleep if one of those that it means still lives.
     fn can_sleep(&self, wants: &Wants<Means>) -> Result<(), CantSleep> {
         match self.begins(wants) {
-            Begun::Takes | Begun::Sleeps => Ok(()),
+            Begun::Takes(_) | Begun::Sleeps => Ok(()),
             Begun::HasNews(_) | Begun::Hears(_) => Err(CantSleep),
         }
     }
     /// What a new wait hears.
     fn answers(&mut self, wants: &Wants<Means>) -> Answer {
         match self.begins(wants) {
-            Begun::Takes => match self.take(&AlsoInRounds::default(), wants) {
-                Handed::Its(got) => Answer::Says(got),
-                Handed::LooksItself => stop("only an end is taken here"),
-            },
+            Begun::Takes(pid) => {
+                // `ready` may have found something for a sleeper whose wait had just ended otherwise. Nobody has taken that, and it isn't for this wait.
+                if !wrong!(AWaitGetsWhatAnotherLeft) {
+                    self.news.has_said.set(Some(Hears::This(pid)))
+                }
+                match self.take(&AlsoInRounds::default(), wants) {
+                    Handed::Its(got) => Answer::Says(got),
+                    Handed::LooksItself => stop("only an end is taken here"),
+                }
+            }
             Begun::HasNews(pid) => Answer::HasNews(pid),
             Begun::Sleeps => Answer::Sleeps,
             Begun::Hears(got) => Answer::Says(got),
@@ -4324,8 +4330,8 @@ impl<S: Sys> Children<S> {
 }
 /// See [`Children::begins`].
 enum Begun {
-    /// It gets one that has ended.
-    Takes,
+    /// It gets this one, which has ended.
+    Takes(Pid),
     HasNews(Pid),
     Sleeps,
     Hears(Got),
