@@ -436,12 +436,13 @@ enum Goes {
     Closes,
     Ends,
 }
-/// The last writer or the last reader of a pipe goes, and two watch the other end. The second one stands behind more lines than three holds
-/// look at, and hears of it too.
+/// The last writer or the last reader of a pipe goes, and three watch the other end. The last one stands behind two with more lines each than
+/// three holds look at, and hears of it too. The first one may have gone, with all its lines, before the second hold. That one then looks at the
+/// lines of the second, and never at the last.
 fn reaches_all_who_watch(last: Last, goes: Goes) {
     let mut all = Family::new();
     let watcher = watches_for_the_end(&mut all, last);
-    let second = all.here();
+    let third = all.here();
     all.closes(last.goes());
     all.waits_for_these(&[last.is_news()]);
     all.ends();
@@ -456,15 +457,17 @@ fn reaches_all_who_watch(last: Last, goes: Goes) {
     let begins = all.here();
     has_two_pipes(&mut all);
     all.forks(watcher, 2);
+    all.forks(watcher, 3);
     all.comes_to(FIRST);
-    all.forks(second, 3);
+    all.forks(third, 4);
     all.comes_to(SECOND);
-    all.forks(leaver, 4);
+    all.forks(leaver, 5);
     all.closes(last.goes());
     all.waits_for_a_good_one(2);
     all.waits_for_a_good_one(3);
-    all.gives_a_byte();
     all.waits_for_a_good_one(4);
+    all.gives_a_byte();
+    all.waits_for_a_good_one(5);
     all.ends();
     let looks = once_the_others_sleep(&all, last, begins, &[FIRST, SECOND, THIRD]);
     assert_eq!(looks, 64, "looks in one hold")
