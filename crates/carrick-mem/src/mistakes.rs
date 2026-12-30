@@ -691,7 +691,7 @@ carrick_wire::mistakes! {
         "carrick-ladder rows::the_last_one_keeps_the_page" says "it was the last one's",
         "carrick-ladder rows::a_cut_mapping_forks_its_pages_once" says "it's the only one that has page 0",
         "carrick-ladder a_fork_costs_exactly_this" says "copies too many, where 0 pages can cost one",
-        "carrick-ladder each_scenario_ends_as_on_linux" says "a child's copy is too old by"];
+        "carrick-ladder s7_ends_as_on_linux" says "a child's copy is too old by"];
     /// Nobody asks whether a piece of the heap may be taken. So no test ever tries what happens without one.
     APieceComesUnasked => ["carrick-ladder whatever_is_taken_has_a_place"
         says "something was taken, and nobody had asked"];
@@ -973,7 +973,7 @@ carrick_wire::mistakes! {
     /// between ended the whole run (#4374).
     ASecondRefusalIsAFault => ["carrick-ladder meetings::a_call_gives_its_answer_beside_forks"
         says "what a call says beside forks",
-        "carrick-ladder each_scenario_ends_as_on_linux" says "a read says -14"];
+        "carrick-ladder s6_ends_as_on_linux" says "a read says -14"];
     /// Whoever sees that it is the last one with a page doesn't look what the others did with it.
     TheLastOwnerDoesntLook => ["carrick-ladder the_last_owner_sees_what_the_others_did"
         says "Data race detected"] only_on "miri";
