@@ -1,0 +1,30 @@
+{
+  "program": "eventfd2",
+  "arch": "aarch64",
+  "program_sha256": "da2d44825663e3926d0f710f8bdd3441518fd476e078fa9b1b7e57d9ccb4e928",
+  "args": [
+    "old"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 34,
+  "stdout_sha256": "ec1186b457a9b83803626fa4744277ec8e42676e1d23b4397a6d32894a5cf793",
+  "stdout": "this CPU's Linux has no such call\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "19933133144abc1e2f3fdca5572f24c622b9c022d21d1954ed2f3042982924d3",
+    "noticed": [
+      64
+    ],
+    "unnoticed": []
+  }
+}

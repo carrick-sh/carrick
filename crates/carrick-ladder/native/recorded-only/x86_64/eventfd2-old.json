@@ -1,0 +1,33 @@
+{
+  "program": "eventfd2",
+  "arch": "x86_64",
+  "program_sha256": "2669afd9513374555e0c119007a3e072d28761b93464b2bcf316cc2793ee221c",
+  "args": [
+    "old"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 101,
+  "stdout_sha256": "5f75c52f8650c933fd5ebcabad41fb2b84fff9afc9a0759d78b34eca0dc0f261",
+  "stdout": "5, and what would be a wrong flag 0\n  it waits 1\n  a new program has it 1\n  read 8\n      and gives 5\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "6b661d5252dfdd9deb9aa463e18838574a30affe521d2fbdc908347d6cb03507",
+    "noticed": [
+      0,
+      1,
+      72,
+      284
+    ],
+    "unnoticed": []
+  }
+}

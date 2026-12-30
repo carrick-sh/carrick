@@ -1,0 +1,42 @@
+{
+  "program": "eventfd2",
+  "arch": "aarch64",
+  "program_sha256": "da2d44825663e3926d0f710f8bdd3441518fd476e078fa9b1b7e57d9ccb4e928",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 5233,
+  "stdout_sha256": "6715651f2fa97a69b4fd5a960b7196a9d05b5f7d5e4ed21f9b7abe96047c316b",
+  "stdout": "flags\n  none 0\n    it waits 1\n    it's for reading and writing 1\n    a new program has it 1\n  EFD_NONBLOCK 0\n    it waits 0\n    it's for reading and writing 1\n    a new program has it 1\n  EFD_CLOEXEC 0\n    it waits 1\n    it's for reading and writing 1\n    a new program has it 0\n  EFD_SEMAPHORE 0\n    it waits 1\n    it's for reading and writing 1\n    a new program has it 1\n  all three 0\n    it waits 0\n    it's for reading and writing 1\n    a new program has it 0\neach other bit\n  bit 1\n    -22\n  bit 2\n    -22\n  bit 3\n    -22\n  bit 4\n    -22\n  bit 5\n    -22\n  bit 6\n    -22\n  bit 7\n    -22\n  bit 8\n    -22\n  bit 9\n    -22\n  bit 10\n    -22\n  bit 12\n    -22\n  bit 13\n    -22\n  bit 14\n    -22\n  bit 15\n    -22\n  bit 16\n    -22\n  bit 17\n    -22\n  bit 18\n    -22\n  bit 20\n    -22\n  bit 21\n    -22\n  bit 22\n    -22\n  bit 23\n    -22\n  bit 24\n    -22\n  bit 25\n    -22\n  bit 26\n    -22\n  bit 27\n    -22\n  bit 28\n    -22\n  bit 29\n    -22\n  bit 30\n    -22\n  bit 31\n    -22\nthe number at the beginning\n  0 -11\n      and gives 42405\n  5 8\n      and gives 5\n  2^32 - 1 8\n      and gives 4294967295\n  2^32 + 7 8\n      and gives 7\na child may have no more descriptors\n  a new one -24\n    and a wrong flag -22\nthe first two numbers are free\n  the first new one, and the second 1\nsome are added\n  poll 0\n  3 8\n  0 8\n  4 8\n  poll 1\n  read 8\n      and gives 7\n  once more -11\n      and gives 42405\n  0, and nothing else 8\n  poll 0\n  read -11\n      and gives 42405\nEFD_SEMAPHORE: one after the other\n  read 8\n      and gives 1\n  poll 1\n  read 8\n      and gives 1\n  poll 0\n  read -11\n      and gives 42405\nit's full\n  the largest 8\n    what one can do 1\n  0 more 8\n  1 more -11\n  read 8\n      and gives -2\n  one less than that 8\n    what one can do 5\n  2 more -11\n  1 more 8\n  read 8\n      and gives -2\n    what one can do 4\n  2^64 - 1, which is no number -22\n  read -11\n      and gives 42405\nfewer than 8 bytes\n  0 -22\n    to write -22\n  4 -22\n    to write -22\n  7 -22\n    to write -22\n  nothing is written 1\nroom for more than 8\n  16 8\n    it gives 6\n    the rest is as before 1\nmore than 8 to write, each of them with a 1 in front\n  9 -22\n  16 -22\n  4096 -22\n  9 from nowhere -22\n  the number is as before -11\n      and gives 42405\nplaces\n  from nowhere -14\n  from no address -14\n  from the kernel -14\n  half of it is in a hole -14\n  the number is as before 8\n      and gives 9\n  from an odd address 8\n  nothing is in it, and it goes nowhere -11\n  to nowhere -14\n    what is left of the number -11\n      and gives 42405\n  to the kernel -14\n    what is left of the number 8\n      and gives 2\n  where one may only read -14\n    what is left of the number -11\n      and gives 42405\n    written there 0\nwritev, of 1 and then 2\n  no piece 0\n    read -11\n      and gives 42405\n  0 0\n    read -11\n      and gives 42405\n  0 and 0 0\n    read -11\n      and gives 42405\n  8 8\n    read 8\n      and gives 1\n  9 -22\n    read -11\n      and gives 42405\n  4 and 4 -22\n    read -11\n      and gives 42405\n  4 and 3 -22\n    read -11\n      and gives 42405\n  7 and 9 -22\n    read -11\n      and gives 42405\n  8 and 1 8\n    read 8\n      and gives 1\n  8 and 8 16\n    read 8\n      and gives 3\n  0 and 8 -22\n    read -11\n      and gives 42405\n  8, and 8 from nowhere 8\n    read 8\n      and gives 1\n  4, and 8 from nowhere -22\n    read -11\n      and gives 42405\nwritev, and the second has no room\n  8 and 8 8\n    read 8\n      and gives -2\nwritev, and the second is no number\n  8 and 8 8\n    read 8\n      and gives 5\nreadv, of 0x0102030405060708\n  no piece 0\n    it gives 42405\n    the rest is as before 1\n    read 8\n      and gives 72623859790382856\n  0 0\n    it gives 42405\n    the rest is as before 1\n    read 8\n      and gives 72623859790382856\n  0 and 0 0\n    it gives 42405\n    the rest is as before 1\n    read 8\n      and gives 72623859790382856\n  8 8\n    it gives 72623859790382856\n    the rest is as before 1\n    read -11\n      and gives 42405\n  9 8\n    it gives 72623859790382856\n    the rest is as before 1\n    read -11\n      and gives 42405\n  4 and 4 8\n    it gives 72623859790382856\n    the rest is as before 1\n    read -11\n      and gives 42405\n  4 and 3 -22\n    it gives 42405\n    the rest is as before 1\n    read 8\n      and gives 72623859790382856\n  7 and 9 8\n    it gives 72623859790382856\n    the rest is as before 1\n    read -11\n      and gives 42405\n  8 and 1 8\n    it gives 72623859790382856\n    the rest is as before 1\n    read -11\n      and gives 42405\n  8 and 8 8\n    it gives 72623859790382856\n    the rest is as before 1\n    read -11\n      and gives 42405\n  0 and 8 8\n    it gives 72623859790382856\n    the rest is as before 1\n    read -11\n      and gives 42405\n  8, and 8 from nowhere 8\n    it gives 72623859790382856\n    the rest is as before 1\n    read -11\n      and gives 42405\n  4, and 8 from nowhere -14\n    it gives 84281096\n    the rest is as before 1\n    read -11\n      and gives 42405\nlseek\n  to 5 0\n  below 0 0\n  on from here 0\n  to the end 0\n  counted from nothing that there is -22\npread64\n  at 0 -29\n  at 8 -29\n  below 0 -22\n  the number is as before 8\n      and gives 5\na second descriptor has the same number\n  read 8\n      and gives 2\n  the first one is closed 8\n      and gives 5\na child has the same number\n  read 8\n      and gives 8\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "6ed1f31177f18a14a1ace2d9c54ddd51bc4c8d2bac115459a35a0707b8194270",
+    "noticed": [
+      19,
+      23,
+      25,
+      57,
+      62,
+      63,
+      64,
+      65,
+      66,
+      67,
+      73,
+      215,
+      220,
+      222,
+      260,
+      261
+    ],
+    "unnoticed": []
+  }
+}
