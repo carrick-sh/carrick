@@ -28,7 +28,7 @@ carrick_kernel::scenarios! {
     a_ring_beside_the_end_of_its_process = || with_clocks(beside_an_end::<SHIPS>), None;
     enough_work_beside_a_later_time = || with_clocks(work_beside_a_later_time::<SHIPS>), None;
     enough_work_beside_the_end = || with_clocks(work_beside_the_end::<SHIPS>), None;
-    a_limit_beside_the_end = || with_clocks(limit_beside_the_end::<SHIPS>), None;
+    a_limit_beside_the_end = || with_clocks(limit_beside_the_end::<SHIPS>), Some(3);
     two_limits_at_once = || with_clocks(two_limits::<SHIPS>), None;
 }
 
