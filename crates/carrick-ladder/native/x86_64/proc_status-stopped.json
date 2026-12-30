@@ -1,7 +1,7 @@
 {
   "program": "proc_status",
   "arch": "x86_64",
-  "program_sha256": "ef6d87fbf083316be5cd1f932f3c3471a9810eb3b6de88314dc949084bde35e5",
+  "program_sha256": "3fbba0736baf1e5761d8c6907095c0c105a26a28d49422068ca2c7ed13ca7843",
   "args": [
     "stopped"
   ],
@@ -17,7 +17,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "4aaa266762bba77c7d3d322a2efc5046d3a20072e0d29185c5d10b86a6efc754",
+    "by_sha256": "04ec4ef5f60962890246bd0c028431d9213781a5720323eacc096ebe08bc0827",
     "noticed": [
       0,
       1,
