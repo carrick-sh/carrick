@@ -5,10 +5,10 @@
 //! The first thread's end is only what the signals see of it. How a thread waits until it's the only one is in `threads.rs`.
 use super::{
     family::{Its, all_but_leave, holds_back, leaves, leaves_now, runs, usual, who_is},
-    linux_family::{Begins, Called, Found, Got, Member},
+    linux_family::{Begins, Called, Got, Member},
     machine::{beside, join_all, run_the_last, takes_attention},
     platform::{Loom, top, whole},
-    signal::{Budget, Message, Nth, Numbered, To},
+    signal::{Nth, Numbered, To},
 };
 use carrick_kernel::Cx;
 use carrick_linux_abi::{
@@ -86,21 +86,16 @@ fn a_name_beside_sigcont<const SHIPS: bool>() {
         holds_back(cx, its, STOP);
         holds_back(cx, its, CONT);
         let other = has_another(cx, its);
-        let process = cx.process().clone();
-        let signals = &its.member().signals;
-        let sent = signals.gets(
+        let sent = its.member().sends_to_one(
             &mut cx.at,
-            &process,
-            Message::of_process_1(STOP, To::Thread(other.nth())),
+            (None, other.tid()),
+            Some(STOP),
+            crate::signal::Sender::ToOneThread(Pid::FIRST).into(),
         );
-        assert!(sent.is_ok(), "it's held back");
-        drop(process);
+        assert_eq!(sent, Ok(true), "the other thread is there");
         let (waits, _) = has_the_name_beside(cx, its, other, |member, _| {
             let sent = member.send_to(&mut top(), Whom::One(Pid::FIRST), Some(CONT), To::Process);
-            assert!(
-                matches!(sent, Ok(true)),
-                "the process is there all the time"
-            );
+            assert_eq!(sent, Ok(true), "the process is there all the time");
         });
         assert!(!waits.has(STOP), "SIGCONT has left a stop signal behind");
         assert!(waits.has(CONT), "SIGCONT is gone");
@@ -114,10 +109,7 @@ fn a_name_beside_a_signal_for_all<const SHIPS: bool>() {
         holds_back(cx, its, OLD);
         let (_, was_told) = has_the_name_beside(cx, its, other, |member, _| {
             let sent = member.send_to(&mut top(), Whom::One(Pid::FIRST), Some(OLD), To::Process);
-            assert!(
-                matches!(sent, Ok(true)),
-                "the process is there all the time"
-            );
+            assert_eq!(sent, Ok(true), "the process is there all the time");
         });
         assert!(
             was_told,
@@ -162,11 +154,12 @@ fn a_name_beside_a_fork_elsewhere<const SHIPS: bool>() {
         member.gave_out_last(&mut cx.at, elsewhere.pid());
         let new = Rc::new(RefCell::new(None));
         let (takes, has) = (elsewhere.clone(), new.clone());
+        // That comes first: it's about this process's signals, and whoever takes a number doesn't look at them.
+        (member.signals).thread_goes_alone(&mut cx.at.lend(), Nth::FIRST, Numbered::AsItsProcess);
         beside::<SHIPS>(move || {
             let expects = takes.expects_a_thread(&mut top(), Begins::AtOnce);
             *has.borrow_mut() = expects.ok()
         });
-        (member.signals).thread_goes_alone(&mut cx.at.lend(), Nth::FIRST, Numbered::AsItsProcess);
         let named = member.gives_its_name_unproven(&mut cx.at, &other);
         assert_eq!(named, Ok(()), "it's another thread of this process");
         member.thread_goes_alone(&mut cx.at.lend(), &other);
@@ -278,14 +271,6 @@ fn has_handlers<const SHIPS: bool>(cx: Cpu<'_, '_, SHIPS>, its: &Its<Loom<SHIPS>
 }
 /// As `tkill` does it. Says whether anybody has the number.
 fn is_sent_one<const SHIPS: bool>(member: &Member<Loom<SHIPS>>, to: Tid, signal: Signal) -> bool {
-    member.reaches(&mut top(), None, to, |at, who, found| {
-        let Found::Lives { member, process } = found else {
-            panic!("its process goes on")
-        };
-        let process = process.map(|process| &**process);
-        let to = To::Thread(who.nth.expect("its process lives"));
-        let what = Message::of_process_1(signal, to);
-        let sent = (member.signals).is_told(at, process, what, &mut Budget::of_one_hold());
-        assert!(sent.is_ok_and(|walk| walk.is_over()), "it's for one thread");
-    })
+    let from = crate::signal::Sender::ToOneThread(Pid::FIRST).into();
+    member.sends_to_one(&mut top(), (None, to), Some(signal), from) == Ok(true)
 }

@@ -375,7 +375,7 @@ carrick_wire::mistakes! {
         "carrick-guest-linux family::tests::what_a_sleeper_hears" says "it hears of",
         "carrick-ladder a_wait_sleeps_on_when_a_child_leaves_its_group" says "regroup: not as on Linux"];
     /// A child ends, and each thread that sleeps in a wait looks through all children again.
-    ASleeperLooksAtAll => ["carrick-guest-linux family::tests::many_sleepers_hear_in_a_short_hold" says "steps in one hold"];
+    ASleeperLooksAtAll => ["carrick-guest-linux family::tests::strangers_hear_in_a_short_hold" says "steps in one hold"];
     /// The oldest thread leaves while the next one sleeps in a wait with `__WNOTHREAD`. What the first one had is that one's now, and one of
     /// these has ended. It sleeps on.
     TheNextOldestIsntTold => [
@@ -579,6 +579,48 @@ carrick_wire::mistakes! {
     OnlyItsFirstThreadIsAsked => [
         "carrick-guest-linux family::tests::each_thread_of_a_child_may_ask_for_a_signal"
             says "what a child gets"];
+    /// A child has stopped, and its parent waits for that. Then its number is nobody's, as if it had ended, and no signal finds it.
+    WhoeverStopsIsForgotten => [
+        "carrick-guest-linux stops::many::one_leaves_as_the_other_stops" says "the child is there",
+        "carrick-guest-linux stops::ships::one_leaves_as_the_other_stops" says "the child is there"];
+    /// A child stops, and its parent sleeps on.
+    NobodyHearsOfAStop => [
+        "carrick-guest-linux stops::many::one_leaves_as_the_other_stops" says "a thread sleeps for ever",
+        "carrick-guest-linux stops::ships::one_leaves_as_the_other_stops" says "a thread sleeps for ever"];
+    /// A thread is on its way out as its process has to stand. All others stand, and wait for it for ever.
+    WhoeverHasGoneStillCounts => [
+        "carrick-guest-linux stops::many::one_is_leaving_as_the_other_stops" says "a thread has gone, and its process's halt still counts it",
+        "carrick-guest-linux stops::ships::one_is_leaving_as_the_other_stops" says "a thread has gone, and its process's halt still counts it"];
+    /// The parent has many threads, and the signal for it isn't finished in one hold. The rest of them never hear of it.
+    TheParentsRestIsForgotten => [
+        "carrick-guest-linux stops::many::only_the_last_thread_hears_of_the_stop" says "a thread sleeps for ever",
+        "carrick-guest-linux stops::ships::only_the_last_thread_hears_of_the_stop" says "a thread sleeps for ever"];
+    /// A child stops as its parent is just leaving it to another one. That one never hears of the stop.
+    TheHeirCantSeeItYet => [
+        "carrick-guest-linux stops::many::a_child_stops_as_its_parent_leaves" says "a thread sleeps for ever",
+        "carrick-guest-linux stops::ships::a_child_stops_as_its_parent_leaves" says "a thread sleeps for ever"];
+    /// A process ends while it has to stand. Its last thread says that all stand, and the parent hears of a stop first.
+    ADeadProcessHasStopped => [
+        "carrick-guest-linux stops::many::a_process_ends_as_it_stops" says "what the parent hears",
+        "carrick-guest-linux stops::ships::a_process_ends_as_it_stops" says "what the parent hears"];
+    /// A plain wait hears of a stop too.
+    EveryWaitAsksForStops => [
+        "carrick-guest-linux family::tests::a_parent_hears_of_a_stop_once" says "a plain wait, beside a stop"];
+    /// Two threads wait for one child that stops, and both hear of it.
+    BothWaitersHearIt => [
+        "carrick-guest-linux family::tests::a_parent_hears_of_a_stop_once" says "a second wait for one stop"];
+    /// An orphan has stopped before it got this parent, and a wait for that doesn't find it.
+    AnOrphansStopIsForgotten => [
+        "carrick-guest-linux family::tests::an_heir_finds_that_an_orphan_has_stopped" says "what a new wait finds"];
+    /// Many sleep in waits as orphans come. Whoever gets one looks for it twice in the same hold.
+    WhoeverGetsOneLooksTwice => [
+        "carrick-guest-linux family::tests::many_sleepers_hear_of_orphans_in_a_short_hold" says "steps in one hold"];
+    /// A thread sleeps in a wait for a stop. It gets an orphan that has stopped before, and sleeps on.
+    ASleepingHeirHearsOnlyOfEnds => [
+        "carrick-guest-linux family::tests::an_heir_finds_that_an_orphan_has_stopped" says "I2: somebody waits for what is there",
+        "carrick-guest-linux family::tests::a_sleeping_heir_hears_of_a_stop_between_two_holds" says "I2: somebody waits for what is there",
+        "carrick-guest-linux stops::many::a_child_stops_as_its_parent_leaves" says "I2: somebody waits for what is there",
+        "carrick-guest-linux stops::ships::a_child_stops_as_its_parent_leaves" says "I2: somebody waits for what is there"];
     /// `/proc/.../stat` reads `FamilyL` and `SignalsL` in two separate holds instead of one.
     ProcLooksInTwoHolds => ["carrick-guest-linux family::tests::proc_stat_never_sees_unreaped_child_as_gone" says "must never vanish"];
     /// `/proc/<pid>/task` skips an entry when continuing a listing across portions.
@@ -604,4 +646,12 @@ carrick_wire::mistakes! {
         says "sleeping child must report its exact 65-byte syscall line"];
     /// Reading `/proc/.../syscall` skips the access check that `get_robust_list` uses.
     ProcSyscallIgnoresMayLook => ["carrick-ladder programs_from_the_manuals" says "proc_syscall: not as on Linux"];
+    /// Reading `/proc/<pid>/exe` skips the access check that `get_robust_list` uses.
+    ProcExeIgnoresMayLook => ["carrick-ladder programs_from_the_manuals" says "proc_exe: not as on Linux"];
+    /// Reading `/proc/<pid>/exe` ignores that the process's first thread has exited while siblings live.
+    ProcExeIgnoresExitedLeader => ["carrick-guest-linux family::tests::proc_exe_returns_gone_when_leader_exits_while_sibling_lives" says "exited leader must return Gone"];
+    /// `execve` fails with `ENAMETOOLONG` when `/proc/<pid>/exe`'s canonical path exceeds 4,096 bytes.
+    ExecFailsOnLongExePath => ["carrick-guest-linux paths::tests::walk_way_records_too_long_without_failing" says "walk_way must succeed on >4096 byte path"];
+    /// `execve` keeps the old program's `/proc/<pid>/exe` path instead of replacing it with the new one.
+    ExecKeepsOldExe => ["carrick-ladder execve_updates_proc_self_exe" says "execve must update /proc/self/exe"];
 }

@@ -33,6 +33,7 @@ carrick-machine = { path = "crates/carrick-machine" }
 carrick-mem = { path = "crates/carrick-mem" }
 carrick-model = { path = "crates/carrick-model" }
 carrick-oci = { path = "crates/carrick-oci" }
+carrick-pack = { path = "crates/carrick-pack" }
 carrick-soft = { path = "crates/carrick-soft" }
 carrick-soft-arm64 = { path = "crates/carrick-soft-arm64" }
 carrick-soft-x86 = { path = "crates/carrick-soft-x86" }

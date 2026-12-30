@@ -48,7 +48,6 @@ pub const LEFT: &[Left] = &[
     ),
     left("crates/carrick-kernel/src/model/sleeps.rs", LINUXS),
     left("crates/carrick-mem/src/mistakes.rs", A_LIST),
-    left("crates/carrick-wire/src/mistakes.rs", A_LIST),
 ];
 
 fn is_linuxs(krate: &str) -> bool {

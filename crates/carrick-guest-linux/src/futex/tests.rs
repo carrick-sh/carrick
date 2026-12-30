@@ -95,7 +95,7 @@ fn a_kernel_page_key_has_its_container() {
         fake_cpu::FakeCpu,
         hosted::{Slow, boot_with, launch_as},
     };
-    use carrick_mem::{Pool, Pooled, Ref, as_dyn};
+    use carrick_mem::{Bytes, Pool, Pooled, Ref, as_dyn};
     use carrick_sync::{Alerts, Drain};
     use carrick_wire::{End, PersonalityName, StartError};
     use std::sync::Mutex;
@@ -128,7 +128,7 @@ fn a_kernel_page_key_has_its_container() {
         fn describe(&self, _: &mut StallReport) {}
     }
     impl ThreadRole<S> for Thr {
-        fn load(&self, cx: &mut Cx<'_, S>, _: &Launch<S>) -> Result<(), StartError> {
+        fn load(&self, cx: &mut Cx<'_, S>, _: &Bytes<S>) -> Result<(), StartError> {
             SEEN.lock()
                 .expect("lock")
                 .push((cx.process().container().number(), cx.space.number()));
