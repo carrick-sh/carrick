@@ -44,6 +44,7 @@ const FOR_EVER: HangLimit = HangLimit::secs(120);
 const ALL: Stdio = Stdio::Captured { most: 4 << 20 };
 
 fn alone(test: impl FnOnce() + Send + 'static) {
+    LazyLock::force(&KERNEL);
     carrick_bare::alone(LIMIT, test)
 }
 fn machine(cpus: u32) -> Machine {
