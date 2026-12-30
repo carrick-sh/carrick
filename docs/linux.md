@@ -159,9 +159,13 @@ These work, within the limits that are named, and on both CPUs unless it says ot
 
 - **`ppoll`:** The same. While it waits, the thread has the signal mask that the call brings. With a time of 0 it is EINTR if the mask lets a signal through that was waiting, and nothing is ready.
 
+- **`select`, only on x86-64:** The same as `pselect6` without signals, but for the time: it is a `struct timeval`.
+
+- **`pselect6`:** All of it, with the three sets, the time that is left, and the signals. It waits as `poll` does, and answers ENOSYS for the same few things that can't be waited for yet. A descriptor that is closed when the call begins is EBADF. If another thread closes one later, nobody wakes for that, and the next look puts it into every set that has asked for it, as on Linux. One thing is different on purpose: Linux ignores the bits behind the room that a process's table of descriptors has, and that room never shrinks. Here the room ends with the 64 descriptors in which the highest open one is. So a closed descriptor far above that one is ignored where Linux may say EBADF, if the process once had more of them open. select(2) says that it's ignored.
+
 - **`eventfd`, only on x86-64:** The same as `eventfd2` without a flag.
 
-- **`eventfd2`:** All of the number and its three flags, for `read`, `readv`, `write`, `writev`, `poll`, `ppoll`, `dup`, `fcntl`, `lseek`, `pread64` and `close`. A `write` has to bring exactly 8 bytes, and more than that is EINVAL too, which eventfd(2) doesn't say. In a `writev` each piece is such a write of its own. ENOSYS, and counted, for what nobody has asked real Linux yet: `fstat`, `fstatfs`, `fadvise64` and `FIONREAD`.
+- **`eventfd2`:** All of the number and its three flags, for `read`, `readv`, `write`, `writev`, `poll`, `ppoll`, `select`, `pselect6`, `dup`, `fcntl`, `lseek`, `pread64` and `close`. A `write` has to bring exactly 8 bytes, and more than that is EINVAL too, which eventfd(2) doesn't say. In a `writev` each piece is such a write of its own. ENOSYS, and counted, for what nobody has asked real Linux yet: `fstat`, `fstatfs`, `fadvise64` and `FIONREAD`.
 
 - **`socket`:** There are no sockets yet, so every family is EAFNOSUPPORT. As on Linux, an unknown flag comes before that, and is EINVAL. So is a type that there isn't, if the family has a number below 46, which Linux could know.
 
@@ -337,13 +341,13 @@ A handler that runs ends the wait, and its action says what the program hears:
 | `write`, `writev` to a pipe or to an output | It's made once more | EINTR |
 | `read` and `write` of an eventfd | It's made once more | EINTR |
 | `wait4`, `waitid` | It's made once more | EINTR |
-| `poll`, `ppoll` | EINTR | EINTR |
+| `poll`, `ppoll`, `select`, `pselect6` | EINTR | EINTR |
 | `rt_sigsuspend`, `pause` | EINTR | EINTR |
 | `nanosleep`, `clock_nanosleep` | EINTR | EINTR |
 
 - If a part is done already, such as half of a `write`, the call answers how much that was, whatever the action says.
 - What is ready wins: a child that has ended, or bytes that are there, come before the signal. The handler runs all the same, and the call keeps its answer.
-- A `poll` that is ended writes its list back all the same, and it says that nothing was found.
+- A `poll` that is ended writes its list back all the same, and it says that nothing was found. A `select` leaves its sets as they were.
 - If several signals wait, the action of the first one that is taken decides. One for the thread itself comes before one for its process, then one of a mistake such as SIGSEGV, and then the lowest number.
 - A signal without a handler that does nothing ends no wait. A sleep doesn't begin anew then.
 - A sleep that was to last for so long says how much of it is left. One until a time says nothing.
