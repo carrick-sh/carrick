@@ -2354,6 +2354,27 @@ impl<S: Sys> OfProcess<S> {
     pub(crate) fn has_been_told(&self, at: &mut At<'_, Top>, nth: Nth) -> bool {
         self.all.with(at, |all, _| all.one_mut(nth).is_told.take())
     }
+    /// Whether this signal has come since the last time. From now on it's held back, so that it waits.
+    #[cfg(test)]
+    pub(crate) fn has_come(&self, at: &mut At<'_, Top>, signal: Signal) -> bool {
+        self.came_from(at, signal).is_some()
+    }
+    /// The same, and who has sent it.
+    #[cfg(test)]
+    pub(crate) fn came_from(&self, at: &mut At<'_, Top>, signal: Signal) -> Option<Sender> {
+        self.all.with(at, |all, _| {
+            let first = *all
+                .each
+                .starting_at(&Nth::FIRST)
+                .expect("a process has a thread")
+                .0;
+            let one = all.one_mut(first);
+            one.held_back = one.held_back.with(signal.into());
+            let has_come = all.for_process.has(signal);
+            all.for_process = all.for_process.without(signal.into());
+            has_come.then(|| must(*all.senders.of(signal), "somebody has sent it"))
+        })
+    }
     /// Another thread's entry, for tests.
     #[cfg(test)]
     pub(crate) fn adds_an_entry(&self, at: &mut At<'_, Top>, held_back: SignalSet) -> Nth {
