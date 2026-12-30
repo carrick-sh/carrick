@@ -106,6 +106,10 @@ impl Cx<'_, '_> {
             toy.news.once_more()
         })
     }
+    /// Somebody else has taken what was there. That's no news.
+    fn goes(&mut self, its: Its) {
+        its.with(self.at, |toy, _| toy.there = There::Nothing)
+    }
     fn lookout(&mut self) -> Ref<All> {
         let by = Tally::new(self.at).expect("there is memory");
         self.lookout_of(by)
@@ -288,6 +292,43 @@ fn a_container_watches_so_many_things() {
         }
         cx.drains()
     })
+}
+/// Something comes for one of those that are watched, somebody hears of that, and it goes again. All of this costs the same with 10 and with 1,000
+/// of them, in every step that the kernel takes. The others have nothing.
+#[test]
+fn an_event_costs_the_same_however_many_are_watched() {
+    once(
+        "an_event_costs_the_same_however_many_are_watched",
+        32 << 20,
+        |cx| {
+            let [few, many] = [10, 1_000].map(|watched| {
+                let lookout = cx.lookout();
+                let all: Vec<_> = (0..watched).map(|_| nothing_there()).collect();
+                for (key, its) in (0..).zip(&all) {
+                    drop(cx.adds(&lookout, key, its).expect("there is memory"));
+                }
+                cx.drains();
+                // The first, one in the middle, and the last.
+                let steps = [0, all.len() / 2, all.len() - 1].map(|which| {
+                    let its = all[which];
+                    let ((), steps) = OneEach::steps_of(|| {
+                        cx.comes(its);
+                        cx.drains();
+                        assert_eq!(cx.takes(&lookout), 1, "who has something");
+                        cx.goes(its);
+                        cx.drains();
+                        assert_eq!(cx.takes(&lookout), 0, "and now nobody has")
+                    });
+                    steps
+                });
+                cx.ends(lookout);
+                cx.drains();
+                steps
+            });
+            eprintln!("{few:?} {many:?}");
+            assert_eq!(few, many, "steps with 10 and with 1,000")
+        },
+    )
 }
 /// Whoever adds something hears that there is no memory, at each place where some is taken. Nothing has changed then.
 ///
