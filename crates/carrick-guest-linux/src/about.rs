@@ -125,13 +125,29 @@ pub(crate) enum Memory {
 pub(crate) struct OfTheMemory<S: Sys> {
     said: Locked<Said<S>, ObjectL, S>,
 }
+/// Executable path stored on a process's memory for `/proc/<pid>/exe`.
+pub(crate) enum ExePath<S: Sys> {
+    Path(Ref<Bytes<S>>),
+    /// The canonical path exceeded `PATH_MAX` (4,096 bytes); `execve` still succeeded, and
+    /// reading `/proc/<pid>/exe` reports `ENAMETOOLONG`.
+    TooLong,
+}
+impl<S: Sys> Clone for ExePath<S> {
+    fn clone(&self) -> Self {
+        match self {
+            ExePath::Path(bytes) => ExePath::Path(bytes.clone()),
+            ExePath::TooLong => ExePath::TooLong,
+        }
+    }
+}
+
 struct Said<S: Sys> {
     its: ItsMemory,
     /// Where a handler goes back to that brings no way of its own: `signal/way_back.rs`. Its program has a page there from its start,
     /// if its CPU is an arm64.
     way_back: Option<UserVa>,
     /// Canonical path of the running executable for `/proc/<pid>/exe`.
-    exe: Option<Ref<Bytes<S>>>,
+    exe: Option<ExePath<S>>,
 }
 impl<S: Sys> Clone for Said<S> {
     fn clone(&self) -> Self {
@@ -155,7 +171,7 @@ impl<S: Sys> OfTheMemory<S> {
         at: &mut At<'_, Top>,
         all: &'static Pool<Self>,
         way_back: Option<UserVa>,
-        exe: Option<Ref<Bytes<S>>>,
+        exe: Option<ExePath<S>>,
     ) -> Result<Ref<Self>, TakeError> {
         let its = ItsMemory::FIRST;
         OfTheMemory::that_says(at, all, Said { its, way_back, exe })
@@ -174,7 +190,7 @@ impl<S: Sys> OfTheMemory<S> {
     fn way_back(&self, at: &mut At<'_, SignalsL>) -> Option<UserVa> {
         self.said.with(at, |said, _| said.way_back)
     }
-    fn exe(&self, at: &mut At<'_, SignalsL>) -> Option<Ref<Bytes<S>>> {
+    fn exe(&self, at: &mut At<'_, SignalsL>) -> Option<ExePath<S>> {
         self.said.with(at, |said, _| said.exe.clone())
     }
     /// What a child with a copy of this memory gets: `ItsMemory::copied()` (clearing
@@ -348,7 +364,7 @@ impl<S: Sys> About<S> {
         })
     }
     /// Sets the executable path for the first program of a container.
-    pub(crate) fn set_exe(&self, at: &mut At<'_, Top>, exe: Option<Ref<Bytes<S>>>) {
+    pub(crate) fn set_exe(&self, at: &mut At<'_, Top>, exe: Option<ExePath<S>>) {
         let old = self.all.with(at, |all, at| {
             let memory = all.memory.memory();
             memory
@@ -358,7 +374,7 @@ impl<S: Sys> About<S> {
         drop(old)
     }
     /// Canonical path of the running executable, or `None` once the process has ended.
-    pub(crate) fn exe<H: Level>(&self, at: &mut At<'_, H>) -> Option<Ref<Bytes<S>>> {
+    pub(crate) fn exe<H: Level>(&self, at: &mut At<'_, H>) -> Option<ExePath<S>> {
         self.all.with(at, |all, at| match &all.memory {
             Whose::ItsMemorys(memory) => memory.exe(at),
             Whose::ItsOwn(_) => None,

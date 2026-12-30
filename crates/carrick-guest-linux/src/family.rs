@@ -17,7 +17,7 @@ use carrick_linux_abi::{
     AtItsParentsEnd, Errno, Group, Orphans, Pid, Resource, Sees, Session, Signal, Status,
     ThreadName, Tid, ToGroup, WaitOptions, Whom, Word, Worker,
 };
-use carrick_mem::{Bytes, Map, NoMemory, Pool, Pooled, Ref, Row, Sys, TakeError, Vacant};
+use carrick_mem::{Map, NoMemory, Pool, Pooled, Ref, Row, Sys, TakeError, Vacant};
 use carrick_sync::{
     Alert, At, AtomU64, Current, Drain, Ended, FamilyL, Gate, Killed, Law, Level, Locked, ObjectL,
     State, Top, Until,
@@ -1440,7 +1440,7 @@ impl<S: Sys> Member<S> {
         &self,
         at: &mut At<'_, Top>,
         way_back: Option<UserVa>,
-        exe: Option<Ref<Bytes<S>>>,
+        exe: Option<crate::about::ExePath<S>>,
     ) -> Result<Ref<OfTheMemory<S>>, TakeError> {
         OfTheMemory::new(at, &self.all.memories, way_back, exe)
     }
@@ -4146,7 +4146,7 @@ impl ProcBatch {
 }
 
 /// Why `/proc` access to a process's state was refused.
-enum ProcReadRefused {
+pub(crate) enum ProcReadRefused {
     Gone,
     Denied,
 }
@@ -4455,23 +4455,28 @@ impl<S: Sys> Family<S> {
     /// Single-hold lookup of `target`'s executable path for `/proc/<pid>/exe`
     /// under `FamilyL -> SignalsL -> ObjectL`.
     ///
-    /// Uses [`Self::proc_may_read`] (refusing with `EACCES`, even for an undumpable zombie),
-    /// and returns `ENOENT` once a dumpable process has ended and dropped its memory.
+    /// Uses [`Self::proc_may_read`] first (refusing with `Denied` -> `EACCES`, even for an
+    /// undumpable zombie or exited-leader process), then checks that the target thread itself
+    /// still lives (once a process's first thread has ended while siblings live, `/proc/<pid>/exe`
+    /// returns `Gone` -> `ENOENT`), and finally returns the process's `ExePath`.
     pub(crate) fn proc_exe(
         &self,
         at: &mut At<'_, Drain>,
         target: ProcNamed,
         asker_pid: Option<Pid>,
-    ) -> Result<Ref<Bytes<S>>, Errno> {
+    ) -> Result<crate::about::ExePath<S>, ProcReadRefused> {
         self.known.with(at, |known, at| {
-            let checked = known.check_named(target).ok_or(Errno::ENOENT)?;
-            let about = Self::proc_may_read(at, &checked, asker_pid, ProcLook::Exe).map_err(
-                |why| match why {
-                    ProcReadRefused::Gone => Errno::ENOENT,
-                    ProcReadRefused::Denied => Errno::EACCES,
-                },
-            )?;
-            about.exe(at).ok_or(Errno::ENOENT)
+            let checked = known.check_named(target).ok_or(ProcReadRefused::Gone)?;
+            let about = Self::proc_may_read(at, &checked, asker_pid, ProcLook::Exe)?;
+            if !wrong!(ProcExeIgnoresExitedLeader)
+                && let Person::Lives { member, main, .. } = &checked.owner.person
+            {
+                let nth = checked.nth.unwrap_or(*main);
+                if !member.signals.thread_is_alive(at, nth) {
+                    return Err(ProcReadRefused::Gone);
+                }
+            }
+            about.exe(at).ok_or(ProcReadRefused::Gone)
         })
     }
 

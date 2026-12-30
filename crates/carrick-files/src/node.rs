@@ -157,6 +157,8 @@ pub enum FileEnd {
     Perm,
     /// Access to this node is denied.
     Denied,
+    /// The generated path or link target exceeds the maximum length.
+    TooLong,
 }
 /// Why a read to a program's memory came to nothing.
 #[derive(Debug)]

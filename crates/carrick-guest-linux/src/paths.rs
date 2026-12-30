@@ -240,6 +240,7 @@ pub(crate) fn early<S: Sys>(
         FileEnd::Gone => Errno::ESRCH.into(),
         FileEnd::Perm => Errno::EPERM.into(),
         FileEnd::Denied => Errno::EACCES.into(),
+        FileEnd::TooLong => Errno::ENAMETOOLONG.into(),
     }
 }
 
@@ -263,7 +264,8 @@ pub(crate) fn walk<S: Sys>(
 }
 
 /// Like [`walk`], also writing the canonical absolute path of the found file (without a NUL byte)
-/// into `exe` for `/proc/<pid>/exe`.
+/// into `exe` for `/proc/<pid>/exe`. A path longer than `PATH_MAX` (4,096 bytes) is recorded as
+/// [`ExePath::TooLong`] so `execve` still succeeds and only `readlink` reports `ENAMETOOLONG`.
 #[inline(never)]
 pub(crate) fn walk_way<S: Sys>(
     by: &mut impl Loader<S>,
@@ -271,7 +273,7 @@ pub(crate) fn walk_way<S: Sys>(
     from: Location<S>,
     path: &Path<S>,
     last: Last,
-    exe: &mut Option<Ref<Bytes<S>>>,
+    exe: &mut Option<crate::about::ExePath<S>>,
 ) -> Result<Found<S>, WalkEnd> {
     let root = from.root.clone();
     let mut step = None;
@@ -290,18 +292,36 @@ fn build_way<S: Sys>(
     mounts: &Mounts<S>,
     root: Place<S>,
     LastStep { parent, name }: LastStep<S>,
-) -> Result<Ref<Bytes<S>>, WalkEnd> {
-    let mut full = way_to(
+) -> Result<crate::about::ExePath<S>, WalkEnd> {
+    let mut full = match way_to(
         by,
         mounts,
         Location {
             root,
             folder: parent,
         },
-    )?;
+    ) {
+        Ok(full) => full,
+        Err(WalkEnd::Refused(Errno::ENAMETOOLONG)) if !wrong!(ExecFailsOnLongExePath) => {
+            return Ok(crate::about::ExePath::TooLong);
+        }
+        Err(why) => return Err(why),
+    };
     // `way_to` ends with a NUL byte; strip it before appending the file name.
     let _ = full.pop();
-    if full.last() != Some(&b'/') {
+    let needs_slash = full.last() != Some(&b'/');
+    let final_len = full
+        .len()
+        .saturating_add(usize::from(needs_slash))
+        .saturating_add(name.len());
+    // Include the NUL terminator in the PATH_MAX check, matching `way_to` / Linux.
+    if final_len.saturating_add(1) > LONGEST_PATH {
+        if wrong!(ExecFailsOnLongExePath) {
+            return Err(Errno::ENAMETOOLONG.into());
+        }
+        return Ok(crate::about::ExePath::TooLong);
+    }
+    if needs_slash {
         by.with(|at, _| full.reserve(at, 1))?;
         must(full.push(b'/').ok(), "room reserved");
     }
@@ -309,7 +329,9 @@ fn build_way<S: Sys>(
     for &byte in &*name {
         must(full.push(byte).ok(), "room reserved");
     }
-    Ok(by.with(|at, _| Bytes::from_array(full).share(at))?)
+    Ok(crate::about::ExePath::Path(
+        by.with(|at, _| Bytes::from_array(full).share(at))?,
+    ))
 }
 
 #[inline(never)]
@@ -565,6 +587,7 @@ impl<'p, S: Sys> Walk<'p, '_, S> {
         let way = link.target_by(by).map_err(|why| match why {
             FileEnd::Gone => WalkEnd::Refused(Errno::ENOENT),
             FileEnd::Denied => WalkEnd::Refused(Errno::EACCES),
+            FileEnd::TooLong => WalkEnd::Refused(Errno::ENAMETOOLONG),
             other @ (FileEnd::Ended(_)
             | FileEnd::NoMemory
             | FileEnd::Damaged
@@ -703,7 +726,8 @@ pub(crate) fn way_to<S: Sys>(
         | FileEnd::Damaged
         | FileEnd::OtherKind
         | FileEnd::Perm
-        | FileEnd::Denied) => WalkEnd::File(other),
+        | FileEnd::Denied
+        | FileEnd::TooLong) => WalkEnd::File(other),
     })?;
     // It climbs from folder to folder, so this grows from the end to the front.
     let (mut here, mut way) = (folder, Array::new());
@@ -716,7 +740,8 @@ pub(crate) fn way_to<S: Sys>(
             | FileEnd::Damaged
             | FileEnd::OtherKind
             | FileEnd::Perm
-            | FileEnd::Denied) => WalkEnd::File(other),
+            | FileEnd::Denied
+            | FileEnd::TooLong) => WalkEnd::File(other),
         })?;
         let Some(Called { above, name }) = above else {
             break;

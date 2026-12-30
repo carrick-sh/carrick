@@ -206,7 +206,8 @@ impl From<FileEnd> for Early {
             | FileEnd::OtherKind
             | FileEnd::Gone
             | FileEnd::Perm
-            | FileEnd::Denied => Refusal::NoFile.into(),
+            | FileEnd::Denied
+            | FileEnd::TooLong => Refusal::NoFile.into(),
         }
     }
 }

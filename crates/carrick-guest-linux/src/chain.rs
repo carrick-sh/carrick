@@ -20,7 +20,7 @@ use carrick_files::Kind;
 use carrick_linux_abi::{
     Errno, FirstStack, Program, Script, ThreadName, Told, Wanted, path_of_interpreter,
 };
-use carrick_mem::{Array, Bytes, Ref, Space, Sys};
+use carrick_mem::{Array, Space, Sys};
 use carrick_wire::{StartError, must, wrong};
 use core::{ffi::CStr, iter::once};
 
@@ -43,7 +43,7 @@ impl<E: Into<WalkEnd>> From<E> for NotRun {
 /// A resolved executable file and its canonical absolute path (without NUL) for `/proc/<pid>/exe`.
 pub(crate) struct Ran<S: Sys> {
     pub(crate) file: Node<S>,
-    pub(crate) exe: Option<Ref<Bytes<S>>>,
+    pub(crate) exe: Option<crate::about::ExePath<S>>,
 }
 /// What a path leads to, if it may be run.
 pub(crate) fn look_up<S: Sys>(
@@ -140,7 +140,7 @@ struct Front<S: Sys> {
 }
 /// What `Front::open_all` loaded: the final ELF's canonical path, the program, and any PT_INTERP.
 struct Loaded<S: Sys> {
-    exe: Option<Ref<Bytes<S>>>,
+    exe: Option<crate::about::ExePath<S>>,
     program: Opened<S>,
     interpreter: Option<Opened<S>>,
 }
@@ -251,7 +251,7 @@ pub(crate) struct Chain<S: Sys> {
     /// What the thread is called that runs all this. A script has a name of its own, and not that of whoever runs it.
     pub(crate) name: ThreadName,
     /// Canonical absolute path of the loaded executable (without NUL) for `/proc/<pid>/exe`.
-    pub(crate) exe: Option<Ref<Bytes<S>>>,
+    pub(crate) exe: Option<crate::about::ExePath<S>>,
     program: Opened<S>,
     interpreter: Option<Opened<S>>,
     front: Front<S>,

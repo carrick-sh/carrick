@@ -643,15 +643,15 @@ fn write_exe_link<S: Sys>(
     } else {
         by.who.downcast_ref::<TextAsker>().map(|asker| asker.pid)
     };
-    let exe = match proc
+    match proc
         .family
         .proc_exe(&mut at.lend::<Drain>(), to_proc(target), asker_pid)
     {
-        Ok(exe) => exe,
-        Err(carrick_linux_abi::Errno::EACCES) => return Err(FileEnd::Denied),
-        Err(_) => return Err(FileEnd::Gone),
-    };
-    push_bytes(at, to, &exe)
+        Ok(crate::about::ExePath::Path(exe)) => push_bytes(at, to, &exe),
+        Ok(crate::about::ExePath::TooLong) => Err(FileEnd::TooLong),
+        Err(crate::family::ProcReadRefused::Denied) => Err(FileEnd::Denied),
+        Err(crate::family::ProcReadRefused::Gone) => Err(FileEnd::Gone),
+    }
 }
 
 /// Bare: generated `/proc/<pid>/stat` or `/proc/<pid>/task/<tid>/stat` bytes.

@@ -275,6 +275,7 @@ impl NodeEnd {
             NodeEnd::File(FileEnd::Gone) => Errno::ESRCH.into(),
             NodeEnd::File(FileEnd::Perm) => Errno::EPERM.into(),
             NodeEnd::File(FileEnd::Denied) => Errno::EACCES.into(),
+            NodeEnd::File(FileEnd::TooLong) => Errno::ENAMETOOLONG.into(),
             NodeEnd::File(FileEnd::Ended(_)) => stop("wait_until_fatal handles Ended"),
         }
     }

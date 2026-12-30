@@ -410,7 +410,8 @@ fn way_of<S: Sys>(
             | FileEnd::Damaged
             | FileEnd::OtherKind
             | FileEnd::Perm
-            | FileEnd::Denied,
+            | FileEnd::Denied
+            | FileEnd::TooLong,
         )) => other.into_early(Errno::ENOENT),
     })?;
     put(cx, to.first(way.len())?, &way)

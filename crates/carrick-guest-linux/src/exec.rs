@@ -51,7 +51,7 @@ use carrick_kernel::Cx;
 use carrick_linux_abi::{
     BEHIND, Errno, FirstStack, LONGEST_PATH, Limit, Resource, ThreadName, Tid, Told,
 };
-use carrick_mem::{AccessError, Array, Bytes, Ref, Space, Sys};
+use carrick_mem::{AccessError, Array, Ref, Space, Sys};
 use carrick_wire::{StartError, index, must, stop, wrong};
 use core::{ffi::CStr, ops::Range};
 
@@ -148,11 +148,16 @@ fn new_memory<S: Sys>(
     cx: &mut Cx<'_, S>,
     me: &LinuxThread<S>,
     space: &Space<S>,
-    exe: Option<Ref<Bytes<S>>>,
+    exe: Option<crate::about::ExePath<S>>,
 ) -> Result<Ref<OfTheMemory<S>>, Early>
 where
     <S::A as Arch>::Regs: LinuxRegs,
 {
+    let exe = if wrong!(ExecKeepsOldExe) {
+        me.about().exe(&mut cx.at)
+    } else {
+        exe
+    };
     let way_back = signal::maps(space, &mut Steps::new(cx, me)).map_err(not_started)?;
     let way_back = way_back.filter(|_| !wrong!(ANewProgramHasNoWayBack));
     let member = &me.process.family.member;
@@ -167,7 +172,7 @@ struct New<S: Sys> {
     space: Ref<Space<S>>,
     start: Start,
     name: ThreadName,
-    exe: Option<Ref<Bytes<S>>>,
+    exe: Option<crate::about::ExePath<S>>,
 }
 /// Up to the new program in its own space. The old one doesn't change.
 fn new_program_for<S: Sys>(

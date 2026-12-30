@@ -183,8 +183,12 @@ fn no_file(why: WalkEnd) -> StartError {
         WalkEnd::Refused(Errno::ENOMEM) | WalkEnd::File(FileEnd::NoMemory) => StartError::NoMemory,
         WalkEnd::Killed | WalkEnd::File(FileEnd::Ended(_)) => StartError::Killed,
         WalkEnd::Refused(_)
-        | WalkEnd::File(FileEnd::Damaged | FileEnd::OtherKind | FileEnd::Perm | FileEnd::Denied) => {
-            StartError::BadProgram
-        }
+        | WalkEnd::File(
+            FileEnd::Damaged
+            | FileEnd::OtherKind
+            | FileEnd::Perm
+            | FileEnd::Denied
+            | FileEnd::TooLong,
+        ) => StartError::BadProgram,
     }
 }
