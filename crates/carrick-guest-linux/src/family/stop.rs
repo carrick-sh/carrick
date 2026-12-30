@@ -7,7 +7,6 @@
 //! with the child, wherever that stands by then, and goes along with it. If it's the heir who hears of it, a wait of its helps the other one to leave
 //! first, as after an orphan's end ([`Known::knows_of_half_an_end`]). And whoever sleeps in a wait looks when the orphans come.
 use super::*;
-use crate::signal::SIGNAL;
 use carrick_kernel::Cx;
 
 /// What a thread finds when it looks at its process's signals.
@@ -157,7 +156,7 @@ impl<S: Sys> Member<S> {
         mut look: impl FnMut(&mut At<'_, Top>, &Process<S>, &Thread<S>) -> Look<T>,
     ) -> Result<(T, HasStood), Killed> {
         let mut stood = HasStood::No;
-        cx.stands_still(SIGNAL, |cx| {
+        cx.stands_still(signal::SIGNAL, |cx| {
             let (process, thread) = (cx.process(), cx.thread());
             let said = self.looks(&mut cx.at, nth, |at| {
                 let said = look(at, process, thread);

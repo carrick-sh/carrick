@@ -3494,6 +3494,56 @@ fn late_news_changes_no_end() {
     })
 }
 
+/// A child has stopped, or gone on, and nobody has asked for that yet. By now it has no process any more, and its parent hasn't got its end. So a wait has
+/// nothing to say.
+#[test]
+fn a_child_without_a_process_has_no_news() {
+    alone("family::tests::a_child_without_a_process_has_no_news", || {
+        first_process_of_each(2, |what, at, first| {
+            const HANG: u64 = 1;
+            const NEWS: u64 = 2 | 8;
+            let child = has_a_child(at, first);
+            let news = [Life::Stands(Signal::SIGSTOP), Life::WentOn][what];
+            first.children.pulse(at, |all| all.does(child.pid, news), Children::all_is_told);
+            let got = asks(at, first, &wants(Whom::Everybody, NEWS | HANG));
+            assert_eq!(got, Some(Got::NotYet), "news of a process that has gone");
+            goes(&child, &mut at.lend(), end_of(child.pid));
+            gets_all(at, first, &[child.pid])
+        })
+    })
+}
+/// Two threads sleep in waits for an end or a stop: one for all children, and one for the group of a child that ends. An orphan of another group comes with that
+/// end, and has stopped. The first one is woken to look, and the second one gets the end.
+#[test]
+fn an_orphans_stop_concerns_its_group() {
+    alone("family::tests::an_orphans_stop_concerns_its_group", || {
+        first_process(|at, first| {
+            const STOPS: u64 = 2;
+            first.signals.holds_back(at, Signal::SIGCHLD);
+            let parent = has_a_child(at, first);
+            let group = Group::made_by(parent.pid);
+            (first.children).pulse(at, |all| all.moves(parent.pid, group), Children::all_is_told);
+            let orphan = has_a_child(at, &parent);
+            has_a_process(at, &orphan);
+            stands_by(at, &parent, &orphan, Signal::SIGSTOP);
+            let all = wants(Whom::Everybody, STOPS);
+            let its_group = Wants { whom: Means::Group(group), ..wants(Whom::Everybody, STOPS) };
+            let sleepers = [all, its_group].map(|wants| falls_asleep(at, first, wants));
+            goes(&parent, &mut at.lend(), end_of(parent.pid));
+            own_errands(&mut at.lend());
+            let got = sleepers.map(|one| {
+                first.children.withdraw(at, &one.node);
+                one.was_woken()
+            });
+            goes(&orphan, &mut at.lend(), end_of(orphan.pid));
+            for one in [&parent, &orphan] {
+                first.forgets(at, one.pid)
+            }
+            let end = Handed::Its(gets(parent.pid));
+            assert_eq!(got, [Some(Handed::LooksItself), Some(end)], "what each of the two hears")
+        })
+    })
+}
 /// Threads of process 1 sleep in waits, and it gets an orphan that stands or has gone on. Nobody has asked for that yet. Whoever
 /// waits for just this wakes and has it, as with an orphan that has ended, and a new wait has it once too. No SIGCHLD comes. On Linux those who
 /// sleep already sleep on: `stop_heir`, docs/linux.md.
