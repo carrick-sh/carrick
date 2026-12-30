@@ -1,7 +1,7 @@
 {
   "program": "proc_status",
   "arch": "x86_64",
-  "program_sha256": "c0d52d425be4c7ffeebea5bcf5aee89d151c0353f992ef6da2b95d2c204c2be5",
+  "program_sha256": "ef6d87fbf083316be5cd1f932f3c3471a9810eb3b6de88314dc949084bde35e5",
   "args": [
     "sigtimedwait"
   ],
@@ -21,13 +21,14 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "0189fb1620c4cdb7021bed4f6d3f897e71859bd62ee8a6e2c12d463b0bc50759",
+    "by_sha256": "15763aaf6168ac8d1789ad2cf0633a2991ac59ad5c9773e13986c5fe80f8dac9",
     "noticed": [
       0,
       1,
       3,
       9,
       14,
+      24,
       39,
       56,
       128,
@@ -36,9 +37,6 @@
       234,
       257
     ],
-    "unnoticed": [],
-    "sometimes": [
-      24
-    ]
+    "unnoticed": []
   }
 }
