@@ -1,7 +1,7 @@
 {
   "program": "proc_status",
   "arch": "x86_64",
-  "program_sha256": "379d0dce5e3959f23f7dc8a210b27407f278684dfa2bdfc40039c58c501d14d1",
+  "program_sha256": "ce6786b98119d40cdaa31c5299b82dc21882d3d62a4d13cc2580ea723d65c579",
   "kernel": "6.12.115+deb13.1-cloud-amd64",
   "status": {
     "kind": "exited",
@@ -14,7 +14,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "4c423518bd96378733674335a64dceff6e7fedcd305e7ea1d6f7745fe0604475",
+    "by_sha256": "1b5f5182367c853541acc27e69609dc345453873e72dd03e6e5914077e506d26",
     "noticed": [
       0,
       1,

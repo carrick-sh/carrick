@@ -1,8 +1,8 @@
 {
   "program": "epoll_closed",
   "arch": "x86_64",
-  "program_sha256": "73de5c2dc34a827ac0eeeec79ec9e927c2bc84f38796232205873eff829d5cd7",
-  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "program_sha256": "3e799b9413cf41ffb1438f76b1324395e754ea589323247159c6e3858d4be993",
+  "kernel": "7.0.0-1020-azure",
   "taken": {
     "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
     "runs": 20
@@ -18,7 +18,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "38197819ad9a79b02e982592945525a0de5167138e41fb9041b23ad1dee28797",
+    "by_sha256": "2577f254d1bd049d2808964df74f5590c578dfd22ca9495e89ca1a002a70a35a",
     "noticed": [
       0,
       1,

@@ -282,7 +282,7 @@ impl<K: Kind<S>, S: Sys> List<K, S> {
                     comes = Comes::More
                 }
             }
-            (Place::InLine(ticket), false) => {
+            (Place::InLine(ticket), false) if !wrong!(WhoeverHasNothingStaysInLine) => {
                 let (room, _) = must(self.line.take(&ticket), IN_LINE);
                 kept.place = Place::Out(room)
             }

@@ -27,6 +27,8 @@ carrick_wire::mistakes! {
     /// What somebody has taken stays in front, as long as something is there. So a call with little room takes the same few each time.
     WhoeverIsTakenStaysInFront => ["carrick-kernel model::lookouts::many::a_line_and_little_room" says "the second time",
         "carrick-kernel model::lookouts::ships::a_line_and_little_room" says "the second time"];
+    /// Something was there, and has gone. The entry stays in line, and each call asks it again, as all others that have ever had something.
+    WhoeverHasNothingStaysInLine => ["carrick-ladder an_event_costs_a_way_down_a_tree_however_many_are_watched" says "with 1,000"];
     /// A thing says something at both of its gates, and whoever takes it hears of one.
     OnlyTheFirstGateIsTold => ["carrick-kernel model::lookouts::many::one_of_two_gates_says_something" says "both",
         "carrick-kernel model::lookouts::ships::one_of_two_gates_says_something" says "both"];

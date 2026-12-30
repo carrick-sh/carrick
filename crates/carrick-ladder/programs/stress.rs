@@ -348,16 +348,11 @@ fn sleep() -> ! {
     }
 }
 
-/// This process asks about a child of its own, or about one of its threads. The first answer names the call also if the thread has only lost its
-/// CPU at the beginning of that, before it has looked at anything. The second one comes later, and says that it sleeps: `S`, or `D` for a parent
-/// in `vfork`, proc_pid_stat(5).
+/// This process asks about a child of its own, or about one of its threads.
 fn until_it_sleeps_in(process: u64, thread: u64, wanted: u64) {
-    fn has<T>(answer: Result<T, i64>) -> T {
-        answer.unwrap_or_else(|why| stop(b"  nobody says where a thread is: ", why))
-    }
-    table().waits_until(|| {
-        has(sleeps_in(process, thread)) == Some(wanted)
-            && matches!(has(state_of(process, thread)), b'S' | b'D')
+    table().waits_until(|| match sleeps_in(process, thread) {
+        Ok(its) => its == Some(wanted),
+        Err(why) => stop(b"  nobody says where a thread is: ", why),
     })
 }
 

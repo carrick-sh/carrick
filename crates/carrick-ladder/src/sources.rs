@@ -359,7 +359,11 @@ pub(crate) fn entries(folder: &Path) -> io::Result<Vec<PathBuf>> {
     if !folder.is_dir() {
         return Ok(Vec::new());
     }
-    let all = fs::read_dir(folder)?.map(|entry| Ok(entry?.path()));
+    let at_folder =
+        |why: io::Error| io::Error::new(why.kind(), format!("{}: {why}", folder.display()));
+    let all = fs::read_dir(folder)
+        .map_err(at_folder)?
+        .map(|entry| Ok(entry.map_err(at_folder)?.path()));
     let mut all = all.collect::<io::Result<Vec<_>>>()?;
     all.sort();
     Ok(all)

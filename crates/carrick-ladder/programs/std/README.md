@@ -74,6 +74,7 @@ Slice 5's signal programs (`bsd_signal_xlate`, `execsig`, `killreap`, `killrt`, 
 Slice 5's process and memory programs (`brkbeyondbreak`, `childrusage`, `childsubreaper`, `cloneexitsig`, `execvereset`, `forkchildkernelcow`, `forkexecstorm`, `forkprotectexec`, `forksleepfork`, `maskfork`, `nxwritableimage`, `pidnswait`, `procladder`, `procladder_mt`, `procstatstate`, `setpgidparentgroup`, `timeschildren`, `tlbibroadcast`, `vforkpid`, `windowcoherence`, from `early-tests/slice5c`) live in `../std-slice5-procs.x86_64.tar.xz` and `../std-slice5-procs.aarch64.tar.xz`. What we changed:
 
 - **`childrusage` spins until `getrusage(RUSAGE_SELF)` reports positive user time** (capped at 500 ms of process CPU time) instead of 50 ms of `CLOCK_PROCESS_CPUTIME_ID`, which could be consumed by system time under `ptrace`.
+- **`windowcoherence` makes 100 threads beside its first touches,** not 1,500. Each of them waits for its turn behind four that never sleep, and the case took 37 to 50 of its 60 seconds with that (#5668).
 
 Slice 5's wait, `epoll`, and clock programs (`blockingpipewrite`, `epollclosenodel`, `epolletblockedhup`, `epolletchildhup`, `epolletmanyhup`, `epolletpipeeof`, `epollforkeventfd`, `epollinmemwake`, `epollstaledel`, `epollstopcont`, `epollzoneclose`, `epollzoneeintr`, `epollzonepingpong`, `epollzonesigmask`, `epollzonetimeout`, `epollzonetrigger`, `pipelargewrite`, `pollevent`, `ppollunblock`, `ringclockchild`, `timeclock`, from `early-tests/slice5-waits`) live in `../std-slice5-waits.x86_64.tar.xz` and `../std-slice5-waits.aarch64.tar.xz`.
 

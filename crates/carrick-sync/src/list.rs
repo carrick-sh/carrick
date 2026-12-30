@@ -1,9 +1,9 @@
 //! A gate's queue, in the order they came. A thread's place in it is on the thread's own stack, and
 //! an object's is in the object. Each is linked through itself.
 use crate::{
-    At, AtomPtr, Drain, Gate, Node, Platform, Slot, Spin, State, Waits, Word, check,
-    gate::Beside,
-    must,
+    At, AtomPtr, ChangeL, Drain, Gate, Node, Platform, Slot, Spin, State, Waits, Word, check,
+    gate::{Beside, leave},
+    must, stop,
     word::{Look, Source},
     wrong,
 };
@@ -11,6 +11,7 @@ use core::{
     cell::Cell,
     fmt,
     marker::PhantomPinned,
+    pin::Pin,
     ptr::{self, NonNull},
     sync::atomic::{AtomicU64, Ordering::Relaxed},
 };
@@ -89,6 +90,11 @@ pub(crate) struct Place<T: State, L: Spin, P: Platform> {
     home: P::Ptr<Gate<T, L, P>>,
     stands: Stands,
     inner: P::Cell<Inner<T, L, P>>,
+    /// Only its thread changes it, under no lock, and only the idle check reads it besides. An object's is always free.
+    ///
+    /// The place that the same wait has joined before this one, and the first one's is itself. That's [`InAWait`] in the room of a pointer: each
+    /// node of an object has this too, and with one word more fewer streams fit into a page.
+    wait: P::Cell<Option<NonNull<dyn Look>>>,
     _pin: PhantomPinned,
 }
 pub(crate) struct Inner<T: State, L: Spin, P: Platform> {
@@ -98,12 +104,17 @@ pub(crate) struct Inner<T: State, L: Spin, P: Platform> {
     pub waiter: Option<(Who<T, L, P>, T::Want)>,
     /// For a thread, which takes it as it leaves. An object's result is in its node.
     pub got: Option<T::Got>,
-    /// The next place of the same thread's wait, for the idle check.
-    pub also: Option<NonNull<dyn Look>>,
     /// For which change somebody has looked at it last, if its gate [counts them](crate::Rounds).
     pub(crate) seen: <T::Shared as Beside>::Seen,
     #[cfg(test)]
     gone: bool,
+}
+
+/// Whether a wait of its thread has this place, from before it looks at the gate until it has left the queue.
+enum InAWait {
+    No,
+    /// And the place that the same wait joined before this one.
+    After(Option<NonNull<dyn Look>>),
 }
 
 enum Rearm {
@@ -125,7 +136,6 @@ impl<T: State, L: Spin, P: Platform> Place<T, L, P> {
             next: ptr::null(),
             waiter: None,
             got: None,
-            also: None,
             seen: Default::default(),
             #[cfg(test)]
             gone: false,
@@ -134,6 +144,7 @@ impl<T: State, L: Spin, P: Platform> Place<T, L, P> {
             home: AtomPtr::new(ptr::null_mut()),
             stands: Stands::nowhere(rearm),
             inner: Slot::new(inner),
+            wait: Slot::new(None),
             _pin: PhantomPinned,
         }
     }
@@ -162,6 +173,29 @@ impl<T: State, L: Spin, P: Platform> Place<T, L, P> {
         // SAFETY: the caller's.
         let waiter = unsafe { self.inner(|i| i.waiter) };
         must(waiter, "a place in a queue has no waiter")
+    }
+    /// Its thread's wait has it from now on.
+    pub fn is_joined(&self, before: Option<NonNull<dyn Look>>) {
+        self.check_free();
+        let before = before.unwrap_or(NonNull::from(self));
+        // SAFETY: only its thread uses this.
+        self.wait.with(|w| unsafe { *w = Some(before) })
+    }
+    fn is_in_a_wait(&self, wait: Option<NonNull<dyn Look>>) -> InAWait {
+        match wait {
+            None => InAWait::No,
+            Some(first) if ptr::addr_eq(first.as_ptr(), self) => InAWait::After(None),
+            Some(before) => InAWait::After(Some(before)),
+        }
+    }
+    /// Only for its thread. If its wait has this place already, somebody has listed one watch twice.
+    pub fn check_free(&self) {
+        // SAFETY: only its thread changes this.
+        let wait = self.wait.with(|w| unsafe { *w });
+        check(
+            wait.is_none() || wrong!(NobodyNoticesASecondListing),
+            "a wait has one watch twice",
+        )
     }
     pub fn home(&self) -> *const Gate<T, L, P> {
         self.home.load(Relaxed)
@@ -195,7 +229,25 @@ impl<T: State, L: Spin, P: Platform> Look for Place<T, L, P> {
     }
     unsafe fn also(&self) -> Option<NonNull<dyn Look>> {
         // SAFETY: as above.
-        unsafe { self.inner(|i| i.also) }
+        match self.is_in_a_wait(self.wait.with(|w| unsafe { *w })) {
+            InAWait::No => None,
+            InAWait::After(before) => before,
+        }
+    }
+    unsafe fn leave(&self, at: &mut At<'_, ChangeL>) -> bool {
+        // SAFETY: the caller's.
+        let got = leave(unsafe { Pin::new_unchecked(self) }, at);
+        let some = got.is_some();
+        // SAFETY: it's in no queue now, and it's this thread's.
+        unsafe { self.inner(|i| i.got = got) };
+        some
+    }
+    unsafe fn is_free(&self) -> Option<NonNull<dyn Look>> {
+        // SAFETY: the caller's.
+        match self.is_in_a_wait(self.wait.with(|w| unsafe { (*w).take() })) {
+            InAWait::After(before) => before,
+            InAWait::No => stop("I6: a wait leaves a place that it doesn't have"),
+        }
     }
 }
 

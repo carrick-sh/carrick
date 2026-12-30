@@ -1,7 +1,7 @@
 {
   "program": "stop_short",
   "arch": "x86_64",
-  "program_sha256": "e632a8697c8d2e7f47c74d5ad3ad9e8d32a92e96962c053b7956049920659790",
+  "program_sha256": "cdb0c92865b361b7ae6606eaa5b062935524b0507c66546a2806c8b94fadeba2",
   "args": [
     "select"
   ],
@@ -21,7 +21,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "b965e57cf3b9cafd437332a4efd1908d609fed1a74f1a93556904d6232da47bd",
+    "by_sha256": "47034be27596315b25bf8513fbaf4e32706c4fa0db026886364168b427b92418",
     "noticed": [
       0,
       1,

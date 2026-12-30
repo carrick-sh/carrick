@@ -351,9 +351,8 @@ impl<S: Sys> Kernel<S> {
         if wrong!(NobodyHasTheRests) {
             return;
         }
-        let goes_round: First<S> = |at, me, kernel| kernel.rests.goes_round(at, me);
         let id = self.next_id(at);
-        let thread = self.new_thread(at, id, None, Begin::Kernel(goes_round));
+        let thread = self.new_thread(at, id, None, Begin::Rests);
         let thread = must(
             thread.ok(),
             "no memory for the thread that has what is left",

@@ -73,6 +73,38 @@ fn every_program_has_a_file_or_a_name() {
     }
 }
 
+/// These programs read `/proc/PID/syscall` by themselves.
+const ASK_BY_THEMSELVES: [(&str, &str); 4] = [
+    ("shared_proc", "it's the one that all others ask"),
+    ("proc_syscall", "it is about that file"),
+    ("another", "it also wants to see the letter `S`"),
+    ("regroup", "it also wants to see the letter `S`"),
+];
+/// Whether a program's text has the file's name in it, and not only in a comment.
+///
+/// Bare: a program's text.
+fn asks_for_the_call(text: &str) -> bool {
+    let code = text
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("//"));
+    code.into_iter().any(|line| line.contains("/syscall"))
+}
+/// The file names the call of a thread that has only lost its CPU at the call's beginning, too. Whoever goes on then is too early.
+/// `sleeps_in` in `shared_proc.rs` knows that, so everybody asks there.
+#[test]
+fn nobody_asks_by_hand_where_a_thread_sleeps() {
+    let programs = ladder().join("programs");
+    let text = |name: &String| fs::read_to_string(programs.join(format!("{name}.rs")));
+    let mut found = files(&programs, ".rs");
+    found.retain(|name| asks_for_the_call(&text(name).expect("a program")));
+    let known = names(ASK_BY_THEMSELVES.iter().map(|(name, _)| *name));
+    assert_eq!(found, known, "ask `sleeps_in` in programs/shared_proc.rs");
+    assert!(asks_for_the_call(
+        "    let file = open(c\"/proc/7/syscall\");"
+    ));
+    assert!(!asks_for_the_call("    /// `/proc/7/syscall` says it."));
+}
+
 /// The cases that nobody runs, and whose record nobody misses.
 fn on_no_list<'a>(all: impl Iterator<Item = &'a Facts>) -> Vec<&'a str> {
     let mut listed: Vec<Case> = Vec::new();
