@@ -1,5 +1,11 @@
 use crate::facts::*;
 
+const CLOSE: Miss = Miss {
+    name: "close",
+    call: both(3, 57),
+    why: "close: this case only closes what it has read from in `/proc`",
+};
+
 pub const PROGRAM: Program = Program::manual(
     "epoll_line",
     &[
@@ -9,6 +15,7 @@ pub const PROGRAM: Program = Program::manual(
         },
         Facts {
             due: Due::With(Slice(5)),
+            may_miss: &[CLOSE],
             ..Facts::of(Case {
                 name: "epoll_line-threads",
                 args: &["threads"],

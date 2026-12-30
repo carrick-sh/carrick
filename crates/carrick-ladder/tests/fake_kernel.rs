@@ -1252,46 +1252,85 @@ fn an_old_space_goes_beside_a_busy_cpu() {
     runs("an_old_space_goes_beside_a_busy_cpu", it)
 }
 
-/// One CPU, and another program is ready the whole time. Whoever waits for memory loses its CPU, and may have a turn that others wait
-/// for. So it goes on before that program, which may compute for ever. But that's for this one wait: when it gives way, it's the other
-/// one's turn.
+/// Another program is ready the whole time. Whoever waits for memory loses its CPU, and may have a turn that others wait for. So it goes on
+/// before that program, which may compute for ever. But that's for this one wait: when it gives way, it's the other one's turn.
+///
+/// What a thread has let go itself comes back before it leaves its CPU. So `GIVES` keeps a second CPU, and has the only frame that is on its
+/// way. All others are on the first CPU, in the order of their numbers, and each step waits for the one before.
 #[test]
 fn whoever_waited_for_memory_goes_on_first() {
-    const WANTS: u8 = 0;
-    const WAKER: u8 = 1;
-    const COMPUTES: u8 = 2;
+    const GIVES: u8 = 0;
+    const WANTS: u8 = 1;
+    const HOLDS_THE_CPU: u8 = 2;
+    const WAKER: u8 = 3;
+    const COMPUTES: u8 = 4;
+    const HAS_A_GIFT: u32 = 1;
+    const IS_ON_ITS_WAY: u32 = 2;
+    const SLEEPS: u32 = 3;
+    const IS_BACK: u32 = 4;
+    const OVER: u32 = 5;
+    static STEP: AtomicU32 = AtomicU32::new(0);
+    static GIFT: Mutex<Option<Counted<Machine>>> = Mutex::new(None);
     static RAN: AtomicBool = AtomicBool::new(false);
+    fn waits_for(step: u32) {
+        while STEP.load(Acquire) < step {
+            thread::yield_now()
+        }
+    }
     let it = Test {
         first: |row| {
-            let all = [WANTS, WAKER, COMPUTES].map(|who| row.launch(who));
-            all.iter().for_each(|one| _ = row.end_of(one))
+            let gives = row.launch(GIVES);
+            meet(row.at, row.me);
+            let all = [WANTS, HOLDS_THE_CPU, WAKER, COMPUTES].map(|who| row.launch(who));
+            all.iter()
+                .chain([&gives])
+                .for_each(|one| _ = row.end_of(one))
         },
         program: |cx, who| {
-            if who == WAKER {
-                admit_go().with(&mut cx.at, |go, _| go.0 = true);
-                return Err(StartError::BadProgram);
-            }
-            if who == COMPUTES {
-                RAN.store(true, Relaxed);
-                return Err(StartError::BadProgram);
-            }
             let frames = &Machine::memory().frames;
-            let mut all: Vec<_> = iter::from_fn(|| frames.take(&mut cx.at).ok()).collect();
-            assert!(!RAN.load(Relaxed), "the other program came first");
-            drop(all.pop());
-            let frame = frames.take(&mut cx.at);
-            assert!(frame.is_ok(), "no memory, and some was on its own list");
-            let ran = RAN.load(Relaxed);
-            assert!(!ran, "a program ran before whoever had its memory");
-            drop((frame, all));
-            // Sleep until WAKER wakes us while COMPUTES is already queued: without `wants_memory`,
-            // we join behind COMPUTES and COMPUTES runs first.
-            let _ = admit_go().wait(&mut cx.at, &cx.me, (), Until::default());
-            let ran = RAN.load(Relaxed);
-            assert!(ran, "it gives way, and no other program runs");
+            match who {
+                GIVES => {
+                    frames.empty_pocket(&mut cx.at.lend());
+                    meet(&mut cx.at, &cx.me);
+                    waits_for(HAS_A_GIFT);
+                    drop(GIFT.lock().unwrap().take());
+                    STEP.store(IS_ON_ITS_WAY, Release);
+                    waits_for(SLEEPS);
+                    Machine::drains(&mut cx.at.lend());
+                    frames.empty_pocket(&mut cx.at.lend());
+                    STEP.store(IS_BACK, Release);
+                    waits_for(OVER)
+                }
+                HOLDS_THE_CPU => {
+                    STEP.store(SLEEPS, Release);
+                    waits_for(IS_BACK)
+                }
+                WAKER => admit_go().with(&mut cx.at, |go, _| go.0 = true),
+                COMPUTES => RAN.store(true, Relaxed),
+                _ => {
+                    let mut all: Vec<_> = iter::from_fn(|| frames.take(&mut cx.at).ok()).collect();
+                    assert!(!RAN.load(Relaxed), "the other program came first");
+                    drop(all.pop());
+                    let frame = frames.take(&mut cx.at);
+                    assert!(frame.is_ok(), "no memory, and some was on its own list");
+                    *GIFT.lock().unwrap() = frame.ok();
+                    STEP.store(HAS_A_GIFT, Release);
+                    waits_for(IS_ON_ITS_WAY);
+                    let frame = frames.take(&mut cx.at);
+                    assert!(frame.is_ok(), "no memory, and some was on its way");
+                    assert_eq!(STEP.load(Acquire), IS_BACK, "it has never slept");
+                    let ran = RAN.load(Relaxed);
+                    assert!(!ran, "a program ran before whoever had its memory");
+                    drop((frame, all));
+                    // WAKER is next, and wakes us while COMPUTES is ready.
+                    let _ = admit_go().wait(&mut cx.at, &cx.me, (), Until::default());
+                    let ran = RAN.load(Relaxed);
+                    STEP.store(OVER, Release);
+                    assert!(ran, "it gives way, and no other program runs")
+                }
+            }
             Err(StartError::BadProgram)
         },
-        cpus: 1,
         ..PLAIN
     };
     runs("whoever_waited_for_memory_goes_on_first", it)

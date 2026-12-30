@@ -394,14 +394,17 @@ impl<S: Sys> Process<S> {
             kernel: thread.kernel(),
         };
         self.role.ending(&mut last, end);
-        // Nobody else could finish what this thread has let go.
-        if !wrong!(AnEndLeavesItsRest) {
+        loop {
+            if !wrong!(ClosedBesideErrands) {
+                drain_quietly::<S>(&mut last.at.lend())
+            }
+            // Nobody else could finish what this thread has let go.
+            if !ThisCpu::<S>::mine().has_a_rest() || wrong!(AnEndLeavesItsRest) {
+                break;
+            }
             last.finishes()
         }
         let LastOut { mut at, .. } = last;
-        if !wrong!(ClosedBesideErrands) {
-            drain_quietly::<S>(&mut at.lend())
-        }
         if wrong!(ItsOutputsRingAlone) {
             drain_here::<S>(&mut at.lend())
         }

@@ -192,12 +192,16 @@ pub trait EventRecord: Record {
 }
 record! {
     /// On x86-64 there is nothing between the two, so that a program for 32 bits has the same.
+    ///
+    /// Bare: `low` and `high` are the halves of the program's own number.
     pub struct EventX86 {
         events: EpollEvents,
         low: u32,
         high: u32,
     }
     /// Everywhere else the number stands where a C compiler puts it.
+    ///
+    /// Bare: `gap` is what the compiler leaves between the two, and says nothing.
     pub struct EventArm {
         events: EpollEvents,
         gap: u32,

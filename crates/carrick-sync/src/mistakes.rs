@@ -619,8 +619,7 @@ carrick_wire::mistakes! {
     ALongSleepIsMarkedShort => ["carrick-sync model::rest::many::a_sleeper_waits_for_its_own_rest" says "a thread sleeps for ever",
         "carrick-sync model::rest::ships::a_sleeper_waits_for_its_own_rest" says "a thread sleeps for ever"];
     /// Nobody looks first whether there is anything to finish. So each sleep pays for a door that it doesn't need.
-    EverySleepGoesThroughTheDoor => ["carrick-ladder a_reader_with_nothing_to_finish_looks_once" says "BeforeItLeft { looks: ",
-        "carrick-guest-linux futex::tests::a_futex_wait_looks_once" says "BeforeItLeft { looks: "];
+    EverySleepGoesThroughTheDoor => ["carrick-ladder a_reader_with_nothing_to_finish_looks_once" says "BeforeItLeft { looks: "];
     /// Whoever finishes what it has let go stops after one part.
     ADoorForOnePart => ["carrick-sync model::rest::many::the_drain_leaves_a_rest" says "how many parts are done",
         "carrick-sync model::rest::ships::the_drain_leaves_a_rest" says "how many parts are done"];

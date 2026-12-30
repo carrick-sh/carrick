@@ -103,7 +103,7 @@ pub enum Nth {
     First,
     Second,
 }
-/// Bare: how many gates a thing can have.
+/// How many gates a thing can have.
 const MOST: usize = 2;
 const GATES: [Nth; MOST] = [Nth::First, Nth::Second];
 /// What a gate says.
@@ -519,8 +519,6 @@ impl<K: Kind<S>, S: Sys> Lookout<K, S> {
 }
 /// So many holds, and then whoever ends something may do something else. With what each one lets go they take about 4,000 steps, and
 /// `a_part_of_an_end_is_short_however_many_were_watched` counts them.
-///
-/// Bare: a count.
 const A_FEW: usize = if cfg!(test) { 1 } else { 32 };
 impl<K: Kind<S>, S: Sys> List<K, S> {
     /// It waits nowhere any more, and is in no line.
