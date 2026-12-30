@@ -619,12 +619,22 @@ fn poll_ready_exact_counts() {
             let one = measure(files, 1);
             let more = measure(files, 1 + EXTRA as usize);
             let diff = |what: Count| more[what as usize] as i64 - one[what as usize] as i64;
+            // Today's count: `poll` copies each `pollfd` in and out one by one, not the least possible.
             let copies_per_round = 2 * files as i64;
+            // Two heap pieces per page of `pollfd` entries; a `poll` that queues at gates
+            // even when something is ready would allocate more.
+            let pages = (files * 8).div_ceil(PAGE) as i64;
+            let pieces_per_round = 2 * pages;
             assert_eq!(diff(Count::Call), EXTRA, "{files} files: 1 call per round");
             assert_eq!(
                 diff(Count::Copy),
                 copies_per_round * EXTRA,
-                "{files} files: {copies_per_round} copies per round"
+                "{files} files: today's count is {copies_per_round} copies per round"
+            );
+            assert_eq!(
+                diff(Count::PieceOut),
+                pieces_per_round * EXTRA,
+                "{files} files: {pieces_per_round} heap pieces per round (2 per list page)"
             );
             for zero in [
                 Count::Switch,
@@ -633,6 +643,7 @@ fn poll_ready_exact_counts() {
                 Count::Fault,
                 Count::Request,
                 Count::Reply,
+                Count::FrameOut,
             ] {
                 assert_eq!(
                     diff(zero),
