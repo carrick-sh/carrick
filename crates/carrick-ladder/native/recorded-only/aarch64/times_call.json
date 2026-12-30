@@ -1,0 +1,35 @@
+{
+  "program": "times_call",
+  "arch": "aarch64",
+  "program_sha256": "709f4d7a3495bb3bed00f86884cef04f549e2e3dc83e508f0714081b573d5bb9",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 190,
+  "stdout_sha256": "6eefe21376db48467a7b2f79f6a56d488debf65b7fdc372acf7a0f2ddd80f61c",
+  "stdout": "null_nonneg=1\nbad_unmapped=-14\nbad_readonly=-14\nbefore_ok=1\nbefore_cutime=0\nbefore_cstime=0\nunwaited_ok=1\nunwaited_cutime=0\nunwaited_cstime=0\nreaped=1\nwaited_monotonic=1\nwaited_cutime_pos=1\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "daae307a5946dcadf11b98087052e9901f409e8c7329c31d6d06f33b7d1753ad",
+    "noticed": [
+      56,
+      57,
+      63,
+      64,
+      153,
+      220,
+      260
+    ],
+    "unnoticed": [
+      124
+    ]
+  }
+}
