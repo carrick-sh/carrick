@@ -1,7 +1,7 @@
 {
   "program": "waits_for_signals",
   "arch": "aarch64",
-  "program_sha256": "7f782f1bf2ae400c9d7668d1db712273e69d65d7e03ed39df41ae951413b4ec5",
+  "program_sha256": "dad9351641e4f6be1d395ae6bb5bd23761e0ec69f74347a20f43983677a37d6f",
   "kernel": "7.0.0-1020-azure",
   "taken": {
     "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",

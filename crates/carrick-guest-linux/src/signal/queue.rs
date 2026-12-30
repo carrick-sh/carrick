@@ -103,7 +103,8 @@ fn has_an_answer<S: Sys>(
         match sleeps(at) {
             // Before the look. Whoever sends one after it tells the thread once more.
             Ended::Attention(_) => {
-                if !(wrong!(TheAlertStays) || wrong!(TheAlertGoesAfterTheLook)) {
+                let went_already = wrong!(TheAlertGoesAfterTheLook);
+                if !wrong!(TheAlertStays) && !went_already {
                     word.take_attention();
                 }
             }
