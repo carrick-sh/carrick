@@ -27,6 +27,54 @@ const WUNTRACED: u64 = 2;
 const END: i64 = 0;
 const CATCH: i64 = -1;
 
+/// What the member, this process and the leader need to talk to each other.
+struct Ends {
+    /// Who the member is.
+    hears: Reader,
+    tells: Writer,
+    /// What it has to do.
+    told: Reader,
+    tell: Writer,
+    /// So many of these things it has done, and one more once it's there.
+    done: Together,
+}
+impl Ends {
+    fn new() -> Ends {
+        let (hears, tells) = Pipe::ends();
+        let (told, tell) = Pipe::ends();
+        Ends {
+            hears,
+            tells,
+            told,
+            tell,
+            done: Together::new(),
+        }
+    }
+}
+/// Stops this program if one of its children has ended and nobody knows of that. It would wait in vain for that one.
+#[track_caller]
+fn nobody_has_gone() {
+    const P_ALL: u64 = 0;
+    const WEXITED: u64 = 4;
+    const WNOWAIT: u64 = 1 << 24;
+    let mut info = Info::EMPTY;
+    let options = WEXITED | WNOHANG | WNOWAIT;
+    must(call(WAITID, [P_ALL, 0, &raw mut info as u64, options]));
+    if info.pid != 0 {
+        stop(b"  somebody has gone ", 0)
+    }
+}
+#[track_caller]
+fn until_all_do(is_so: impl Fn() -> bool) {
+    until(|| {
+        let is_so = is_so();
+        if !is_so {
+            nobody_has_gone()
+        }
+        is_so
+    })
+}
+
 /// Whoever is asked. It does what it's told, and says when it has done it.
 struct Member {
     id: u64,
@@ -36,7 +84,11 @@ struct Member {
 }
 impl Member {
     /// What it does all the time.
-    fn does(told: &Reader, done: Together) -> ! {
+    fn does(ends: &Ends) -> ! {
+        // So it hears if nobody is there any more who could tell it something, and so does whoever listens to it.
+        must(call(CLOSE, [ends.tell.0]));
+        must(call(CLOSE, [ends.tells.0]));
+        let (told, done) = (&ends.told, ends.done);
         block_only(only(SIGHUP) | only(SIGCONT));
         loop {
             done.add();
@@ -55,8 +107,12 @@ impl Member {
             }
         }
     }
-    fn is_ready(id: u64, told: Writer, done: Together) -> Member {
-        until(|| done.get() == 1);
+    /// The leader has made it.
+    fn is_ready(ends: Ends) -> Member {
+        ends.tells.close();
+        let id = ends.hears.take() as u64;
+        let (told, done) = (ends.tell, ends.done);
+        until_all_do(|| done.get() == 1);
         Member {
             id,
             told,
@@ -66,7 +122,7 @@ impl Member {
     }
     fn goes_on(&mut self) {
         self.did += 1;
-        until(|| self.done.get() == self.did)
+        until_all_do(|| self.done.get() == self.did)
     }
     /// Whether the signal stops it. Then it goes on after that.
     fn sends_itself(&mut self, words: &[u8], signal: u64) {
@@ -77,6 +133,7 @@ impl Member {
             if must(call(WAIT4, args)) == self.id {
                 return Some(true);
             }
+            nobody_has_gone();
             (self.done.get() > self.did).then_some(false)
         });
         say(words, stops.into());
@@ -131,7 +188,7 @@ impl Leader {
     /// It has done what comes before its next step.
     fn is_there(&mut self) {
         self.did += 1;
-        until(|| self.done.get() == self.did)
+        until_all_do(|| self.done.get() == self.did)
     }
     /// It takes that step now.
     fn goes_on(&mut self, words: &[u8]) {
@@ -178,7 +235,8 @@ enum Parent {
 }
 /// Somebody whose parent has ended by the time that this returns. That one has told who it is. The two were in `group`, or in a new one if it's 0.
 /// Or the member had one for itself.
-fn a_member(group: u64, parent: Parent, tells: &Writer, told: &Reader, done: Together) {
+fn a_member(group: u64, parent: Parent, ends: &Ends) {
+    let done = ends.done;
     let one = fork();
     if one == 0 {
         if parent == Parent::IsInTheGroup {
@@ -186,12 +244,12 @@ fn a_member(group: u64, parent: Parent, tells: &Writer, told: &Reader, done: Tog
         }
         let member = fork();
         if member == 0 {
-            Member::does(told, done)
+            Member::does(ends)
         }
-        tells.give(member as i64);
+        ends.tells.give(member as i64);
         if parent == Parent::IsATie {
             must(call(SETPGID, [member, member]));
-            until(|| done.get() == 1);
+            until_all_do(|| done.get() == 1);
             must(call(KILL, [member, SIGSTOP]));
             let mut status = 0u32;
             must(call(WAIT4, [member, &raw mut status as u64, WUNTRACED]));
@@ -203,15 +261,13 @@ fn a_member(group: u64, parent: Parent, tells: &Writer, told: &Reader, done: Tog
 
 fn no_parent_counts() {
     title(b"a group whose only parent is in it");
-    let (hears, tells) = Pipe::ends();
-    let (told, tell) = Pipe::ends();
-    let done = Together::new();
+    let ends = Ends::new();
     let mut leader = Leader::new(|next| {
-        a_member(0, Parent::IsInTheGroup, &tells, &told, done);
+        a_member(0, Parent::IsInTheGroup, &ends);
         next()
     });
     leader.is_there();
-    let mut member = Member::is_ready(hears.take() as u64, tell, done);
+    let mut member = Member::is_ready(ends);
     member.sends_itself(b"  SIGTSTP stops it ", SIGTSTP);
     member.sends_itself(b"  SIGTTIN stops it ", SIGTTIN);
     member.sends_itself(b"  SIGTTOU stops it ", SIGTTOU);
@@ -227,12 +283,10 @@ fn no_parent_counts() {
 
 fn whoever_has_ended() {
     title(b"a group with one tie");
-    let (hears, tells) = Pipe::ends();
-    let (told, tell) = Pipe::ends();
-    let done = Together::new();
+    let ends = Ends::new();
     let mut leader = Leader::new(|next| {
         let tie = Tie::new(None);
-        a_member(tie.id, Parent::IsInTheGroup, &tells, &told, done);
+        a_member(tie.id, Parent::IsInTheGroup, &ends);
         next();
         tie.ends();
         next();
@@ -240,7 +294,7 @@ fn whoever_has_ended() {
         next()
     });
     leader.is_there();
-    let mut member = Member::is_ready(hears.take() as u64, tell, done);
+    let mut member = Member::is_ready(ends);
     member.sends_itself(b"    SIGTSTP stops the member ", SIGTSTP);
     leader.goes_on(b"  the tie ends, and nobody has waited for it yet");
     member.sends_itself(b"    SIGTSTP stops the member ", SIGTSTP);
@@ -254,13 +308,11 @@ fn whoever_has_ended() {
 
 fn one_after_the_other() {
     title(b"a group with two ties, and a member stands");
-    let (hears, tells) = Pipe::ends();
-    let (told, tell) = Pipe::ends();
-    let done = Together::new();
+    let ends = Ends::new();
     let mut leader = Leader::new(|next| {
         let tie = Tie::new(None);
         let other = Tie::new(Some(tie.id));
-        a_member(tie.id, Parent::IsInTheGroup, &tells, &told, done);
+        a_member(tie.id, Parent::IsInTheGroup, &ends);
         next();
         tie.ends();
         other.ends();
@@ -270,7 +322,7 @@ fn one_after_the_other() {
         next()
     });
     leader.is_there();
-    let member = Member::is_ready(hears.take() as u64, tell, done);
+    let member = Member::is_ready(ends);
     member.stands();
     leader.goes_on(b"  both end, and nobody has waited for the first one yet");
     let id = member.id;
@@ -282,12 +334,10 @@ fn one_after_the_other() {
 
 fn moved_away() {
     title(b"a group with one tie, and a member stands");
-    let (hears, tells) = Pipe::ends();
-    let (told, tell) = Pipe::ends();
-    let done = Together::new();
+    let ends = Ends::new();
     let mut leader = Leader::new(|next| {
         let tie = Tie::new(None);
-        a_member(tie.id, Parent::IsInTheGroup, &tells, &told, done);
+        a_member(tie.id, Parent::IsInTheGroup, &ends);
         next();
         must(call(SETPGID, [tie.id, must(call(GETPID, []))]));
         next();
@@ -296,7 +346,7 @@ fn moved_away() {
         next()
     });
     leader.is_there();
-    let member = Member::is_ready(hears.take() as u64, tell, done);
+    let member = Member::is_ready(ends);
     member.stands();
     leader.goes_on(b"  the tie is moved to another group");
     leader.goes_on(b"  and then it ends");
@@ -310,14 +360,12 @@ fn moved_away() {
 /// because it's the leader, or this process.
 fn a_new_parent(words: &[u8], reaps: bool) {
     title(words);
-    let (hears, tells) = Pipe::ends();
-    let (told, tell) = Pipe::ends();
-    let done = Together::new();
+    let ends = Ends::new();
     let mut leader = Leader::new(|next| {
         if reaps {
             must(call(PRCTL, [PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0]));
         }
-        a_member(0, Parent::IsATie, &tells, &told, done);
+        a_member(0, Parent::IsATie, &ends);
         next();
         if reaps {
             let mut status = 0u32;
@@ -326,7 +374,7 @@ fn a_new_parent(words: &[u8], reaps: bool) {
         next()
     });
     leader.is_there();
-    let member = Member::is_ready(hears.take() as u64, tell, done);
+    let member = Member::is_ready(ends);
     let id = member.id;
     member.ends();
     if !reaps {
