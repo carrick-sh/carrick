@@ -964,6 +964,8 @@ mod tests {
     const RAM: u64 = 64 << 20;
     /// Far longer than any test takes.
     const LIMIT: HangLimit = HangLimit::secs(20);
+    /// How long the kernel has to answer. More than the whole test has, so that one that hangs always ends in the same words.
+    const ANSWERS: HangLimit = HangLimit::secs(40);
 
     static KERNEL: LazyLock<Vec<u8>> =
         LazyLock::new(|| carrick_bare::build_kernel("carrick-bare", "peer"));
@@ -1073,7 +1075,7 @@ mod tests {
             let program = machine.run(nothing()).expect("it was launched");
             fell_off(program.wait().expect_err("nobody has rung"));
             match machine
-                .shutdown(Duration::ZERO, LIMIT.time())
+                .shutdown(Duration::ZERO, ANSWERS.time())
                 .expect_err("it broke")
             {
                 ShutdownError::Failed(why) => fell_off(why),
@@ -1099,7 +1101,7 @@ mod tests {
                 let why = program.wait().expect_err("a thread is broken").to_string();
                 assert!(why.contains(&words), "{why}");
                 match machine
-                    .shutdown(Duration::ZERO, LIMIT.time())
+                    .shutdown(Duration::ZERO, ANSWERS.time())
                     .expect_err("it broke")
                 {
                     ShutdownError::Failed(why) => {
@@ -1129,7 +1131,7 @@ mod tests {
             assert_eq!(wreck.registers.len(), 2, "{wreck}");
             // And it's gone, so the next one can start.
             machine()
-                .shutdown(Duration::ZERO, LIMIT.time())
+                .shutdown(Duration::ZERO, ANSWERS.time())
                 .expect("it stops");
         });
     }
@@ -1150,7 +1152,7 @@ mod tests {
             );
             // And it's gone, so the next one can start.
             machine()
-                .shutdown(Duration::ZERO, LIMIT.time())
+                .shutdown(Duration::ZERO, ANSWERS.time())
                 .expect("it stops");
         });
     }
@@ -1168,7 +1170,7 @@ mod tests {
             assert_eq!(most(all + (2 << 20)), all);
             let machine = with(all).expect("a kernel can have that much");
             machine
-                .shutdown(Duration::ZERO, LIMIT.time())
+                .shutdown(Duration::ZERO, ANSWERS.time())
                 .expect("it stops");
         });
     }
@@ -1195,7 +1197,7 @@ mod tests {
                 "{why:?}"
             );
             machine()
-                .shutdown(Duration::ZERO, LIMIT.time())
+                .shutdown(Duration::ZERO, ANSWERS.time())
                 .expect("it stops");
         });
     }
@@ -1208,10 +1210,10 @@ mod tests {
             let why = builder().start(LIMIT.time() / 2).err();
             assert!(matches!(why, Some(Error::OneMachinePerProcess)), "{why:?}");
             first
-                .shutdown(Duration::ZERO, LIMIT.time())
+                .shutdown(Duration::ZERO, ANSWERS.time())
                 .expect("it stops");
             machine()
-                .shutdown(Duration::ZERO, LIMIT.time())
+                .shutdown(Duration::ZERO, ANSWERS.time())
                 .expect("it stops");
         });
     }
@@ -1295,7 +1297,7 @@ mod tests {
             assert_ne!(second, first, "two images are in one place");
             assert_eq!([at(&one), at(&another)], [first, second]);
             machine
-                .shutdown(Duration::ZERO, LIMIT.time())
+                .shutdown(Duration::ZERO, ANSWERS.time())
                 .expect("it stops");
         });
     }
@@ -1319,7 +1321,7 @@ mod tests {
             assert!(most <= 16 << 30, "{most:#x}");
             drop(with(2 << 20).expect("it was launched"));
             machine
-                .shutdown(Duration::ZERO, LIMIT.time())
+                .shutdown(Duration::ZERO, ANSWERS.time())
                 .expect("it stops");
         });
     }
@@ -1343,7 +1345,7 @@ mod tests {
                 "it has another length, and is taken: {why:?}"
             );
             machine
-                .shutdown(Duration::ZERO, LIMIT.time())
+                .shutdown(Duration::ZERO, ANSWERS.time())
                 .expect("it stops");
         });
     }
@@ -1354,7 +1356,7 @@ mod tests {
             let machine = machine();
             let other = machine.clone();
             machine
-                .shutdown(Duration::ZERO, LIMIT.time())
+                .shutdown(Duration::ZERO, ANSWERS.time())
                 .expect("it stops");
             let why = other.image_at(&zeros(2 << 20)[0]).err();
             assert!(matches!(why, Some(Error::Stopped)), "{why:?}");
@@ -1385,7 +1387,7 @@ mod tests {
                 assert!(matches!(why, Error::Host(_)), "{why}");
             }
             machine
-                .shutdown(Duration::ZERO, LIMIT.time())
+                .shutdown(Duration::ZERO, ANSWERS.time())
                 .expect("it stops");
         });
     }
@@ -1398,7 +1400,7 @@ mod tests {
             let other = machine.clone();
             assert_eq!(lock(&other.0.threads).len(), 2);
             machine
-                .shutdown(Duration::ZERO, LIMIT.time())
+                .shutdown(Duration::ZERO, ANSWERS.time())
                 .expect("it stops");
             let left = take(&mut *lock(&other.0.threads));
             assert!(left.is_empty(), "nobody waited for {left:?}");
@@ -1420,7 +1422,7 @@ mod tests {
             let both = [0; 2].map(|_| {
                 let (machine, tell) = (machine.clone(), tell.clone());
                 thread::spawn(move || {
-                    machine.give_up(LIMIT.time());
+                    machine.give_up(ANSWERS.time());
                     tell.send(()).expect("it hears that");
                 })
             });
@@ -1591,7 +1593,7 @@ mod tests {
                 assert_eq!(board.sizes(), [0, 0, 0]);
             }
             machine
-                .shutdown(Duration::ZERO, LIMIT.time())
+                .shutdown(Duration::ZERO, ANSWERS.time())
                 .expect("it stops");
         });
     }
