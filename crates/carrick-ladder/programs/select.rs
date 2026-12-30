@@ -452,6 +452,20 @@ fn signals() {
             [-1i64 as u64, 0, 0, 0, at_once, nowhere.as_ptr() as u64],
         ),
     );
+    title(b"and a time that there isn't");
+    let no_time = [-1i64, 0];
+    let no_time = no_time.as_ptr() as u64;
+    for (words, mask) in [
+        (&b"  length 4 "[..], [set, 4]),
+        (b"  nowhere ", nowhere),
+        (b"  a good set ", [set, SET_LEN]),
+    ] {
+        say(words, with(no_time, mask));
+    }
+    say(
+        b"  the structure itself is nowhere ",
+        wait(no_time, NOWHERE),
+    );
     after();
     let (reader, writer) = Pipe::ends();
     writer.give(1);

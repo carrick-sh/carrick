@@ -188,7 +188,7 @@ The other programs of the list were left out on purpose, and #4692 says why. The
 | `whose`, `stops`, `ticks`, `polls`, `epolls` | 5.3, 5.5 to 5.8 | Mostly in the ladder as records without a slice that needs them yet: `several_signals threads`, `stop_threads`, `stops_and_conts`, `orphaned_group`, `epoll_numbers`, the timers. **Whoever builds a piece looks there first,** and adds only what is missing |
 | `faults` | 5.2 | In the ladder: `faults`, `faults-instructions`, `faults-order`, `faults-at-once` |
 | `queues` | 5.4 | In the ladder, with `RLIMIT_SIGPENDING` 0 |
-| `stress` | 5.12 | There, with S1, S2, S5, S6 and S9. The others wait for their pieces |
+| `stress` | 5.12 | There, with S1, S2, S3 without timers, `epoll` and `rt_sigtimedwait`, S5, S6, S7, S8, S9 and N8. The others wait for their pieces |
 | `to_and_fro` | 5.12 | Not there: two processes send each other a signal, each with a handler. The timed row |
 
 - **`queues` sets the limit inside a user namespace of its own.** Without one, the limit counts what the same user has waiting elsewhere.
@@ -789,7 +789,7 @@ On Linux the child sends its SIGCHLD for a continue itself, once it runs, and a 
 - **The first look asks nobody to wait.** If something is ready, no watch joins, and there's no wake and no request. A `ppoll` with a set and no time asks no gate at all: it only hears a signal.
 - **Each descriptor counts once for each line of the list,** also if it's there twice. −1 is skipped, a closed one is `POLLNVAL`, and `POLLHUP` and `POLLERR` come unasked (poll(2)).
 - **The files stay open while it waits.** `poll` holds a reference to each. If another thread closes one, `poll` goes on with it. select(2) calls the result unspecified. On Linux the close itself wakes nobody, and then the number is looked up again: with a byte for the old file, or when the time is over, the answer was `POLLNVAL` *(record: `epoll_numbers threads`)*. We do the same.
-- **`select` and `pselect6`** are the same with other lists: "readable" is IN, HUP or ERR, "writable" OUT or ERR, "exceptional" PRI (select(2)). Bits above the first argument aren't read. A closed descriptor is EBADF.
+- **`select` and `pselect6`** are the same with other lists: "readable" is IN, HUP or ERR, "writable" OUT or ERR, "exceptional" PRI (select(2)). Bits above the first argument aren't read. A closed descriptor is EBADF, but only when the call begins. If somebody closes one later, the next look puts it into each set that has asked for it. One opened with `O_PATH` is in all of them from the start *(asked: Linux 6.12)*.
 - **A temporary mask** is 5.1's. If something is ready, the answer is that, and a waiting signal's handler doesn't run in the call *(record)*.
 - **`eventfd`** is a counter with one gate. Readers, writers and whoever polls sleep there, and nobody has a turn. Whoever goes on changes the number in the same hold, so two readers never get the same, and a `poll` only looks: it's never in anybody's way. Writers wait when it would pass 2⁶⁴−2. A `read` gives all and leaves 0, or 1 with `EFD_SEMAPHORE`. All ones is EINVAL, and so is a buffer below 8 bytes *(record)*.
 

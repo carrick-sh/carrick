@@ -62,6 +62,8 @@ mod polls;
 mod rights;
 #[path = "fake_linux/robust.rs"]
 mod robust;
+#[path = "fake_linux/selects.rs"]
+mod selects;
 #[path = "fake_linux/shared.rs"]
 mod shared;
 #[path = "fake_linux/sleeping.rs"]
