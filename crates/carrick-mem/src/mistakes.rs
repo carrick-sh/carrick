@@ -83,6 +83,12 @@ carrick_wire::mistakes! {
     /// Somebody has the last frame and cuts it into pieces, and nobody in line hears of that. A memory ends before they are there.
     ACutTellsNobody => ["carrick-kernel model::memory::many::a_page_is_cut_for_two"
         says "a memory ends, and a piece was there"];
+    /// A CPU has put a piece back and its list is empty. It says so, but not that the heap has a spare piece now.
+    AnEmptyListTellsOfNoPiece => ["carrick-kernel model::memory::many::a_piece_is_enough_for_whoever_waits"
+        says "a memory ends, and a piece was there"];
+    /// Somebody was faster, and whoever gets in line again still goes by the note of that piece. So it looks at once, and for ever.
+    WhoeverGetsInLineGoesByOldNotes => ["carrick-kernel model::memory::many::a_piece_is_enough_for_whoever_waits"
+        says "Model exceeded maximum number of branches"];
     /// Two CPUs have something on their lists, and whoever waits goes on after the first one.
     TheFirstToGiveWillDo => ["carrick-ladder a_touch_waits_for_each_cpu"
         says "a second CPU still had some",

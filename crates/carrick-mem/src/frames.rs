@@ -676,10 +676,14 @@ struct FreeFrames<S: Sys> {
 ///    A look has a count on the space that it is in. If that program ends meanwhile, all that it had goes with the look, on the CPU that
 ///    lets go of the space. So as a look is over, the first in line waits for that CPU too.
 ///
-///    Whoever wants a piece of the heap stands here for a frame to cut, and a piece will do as well. So a CPU that says that its list or its
-///    pocket is empty also says of which sizes the heap has a spare piece ([`notes_pieces`](FreeFrames::notes_pieces)). The first in line goes
-///    then and looks for it. If somebody was faster, it gets in line again. Whoever takes a frame to cut it counts as somebody who looks until
-///    the pieces are there ([`has_cut`](Frames::has_cut)), because the next one may need no more than one of those.
+///    Whoever wants a piece of the heap stands here for a frame to cut, and a piece will do as well. So a CPU that says that its list is empty
+///    also says of which sizes the heap has a spare piece ([`notes_pieces`](FreeFrames::notes_pieces)). The first in line goes then and looks
+///    for it. If somebody was faster, it gets in line again, at the back, and notes the sizes anew: it would go round for ever by the old ones.
+///    Whoever takes a frame to cut it counts as somebody who looks until the pieces are there ([`has_cut`](Frames::has_cut)), because the next
+///    one may need no more than one of those.
+///
+///    Nobody else has to note them. A pocket's pieces are in the heap before its CPU answers, and whoever has waited for an answer gets in
+///    line once more after that.
 /// 4. **Who hears that there is no memory.** Whoever [can do without](Need::CanDoWithout), as soon as the line is dry. It undoes what it has
 ///    begun, and its program goes on. Nobody ends for that, and nothing is noted.
 /// 5. **Who ends.** Whoever [can't do without](Need::CantDoWithout) only waits. It never hears that its program has to end: that it's the
@@ -936,8 +940,7 @@ impl<S: Sys> State for FreeFrames<S> {
                 } else {
                     self.pockets
                 };
-                (self.line).next(S::memory().frames.gives.load(Relaxed), pockets);
-                self.notes_pieces()
+                (self.line).next(S::memory().frames.gives.load(Relaxed), pockets)
             }
             Stood::Behind => self.line.one_less(),
         }
@@ -975,7 +978,6 @@ impl<S: Sys> State for FreeFrames<S> {
         let is_refused = self.is_refused(wish.wants);
         self.line
             .next(S::memory().frames.gives.load(Relaxed), self.pockets);
-        self.notes_pieces();
         let has_missed_some = |seen| seen != self.unused && !wrong!(OneLookIsEnough);
         match found {
             Some(found) => {
@@ -1300,8 +1302,7 @@ impl<S: Sys> Frames<S> {
         self.free.with(at, |free, _| {
             free.chosen = chosen;
             if !wrong!(ThePickerGoesByOldNotes) {
-                free.line.waits_for_these_too(self.gives.load(Relaxed));
-                free.notes_pieces()
+                free.line.waits_for_these_too(self.gives.load(Relaxed))
             }
         });
         let answer = self.free.wait_beside(at, me, Wish::Marks(turn));
@@ -1488,8 +1489,7 @@ impl<S: Sys> Frames<S> {
             if !wrong!(AsksPocketStaysSet) && !nobody_hears {
                 (self.asks_pocket).clear_bits(PocketCpus::of(cpu).0, Relaxed);
             }
-            free.line.emptied_pocket(cpu);
-            free.notes_pieces()
+            free.line.emptied_pocket(cpu)
         })
     }
     /// So many of this CPU's [`Pocket`] are free again. Nobody outside has them, so they need no drain point.
@@ -1846,7 +1846,9 @@ impl<S: Sys> Frames<S> {
                             }
                             free.has_looked(gives);
                             free.line.join(gives, free.pockets);
-                            free.notes_pieces()
+                            if !wrong!(WhoeverGetsInLineGoesByOldNotes) {
+                                free.notes_pieces()
+                            }
                         });
                 if answer.is_err() && wrong!(AKillIsNoMemory) {
                     return Ok(Answer::Refused);
@@ -2566,7 +2568,9 @@ fn gave_all<S: Sys>(free: &mut FreeFrames<S>) {
     }
     if !wrong!(NobodySaysThatAllIsBack) {
         free.line.gave_all(cpu);
-        free.notes_pieces()
+        if !wrong!(AnEmptyListTellsOfNoPiece) {
+            free.notes_pieces()
+        }
     }
     frames.begins_a_pocket(free)
 }

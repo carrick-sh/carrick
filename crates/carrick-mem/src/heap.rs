@@ -181,8 +181,8 @@ impl<S: Sys> Heap<S> {
         at: &mut At<'_, Drain>,
         frames: &Frames<S>,
     ) -> Result<(), &'static str> {
-        for (size, spare) in self.spare.iter().enumerate() {
-            let each = PAGE / (SMALLEST << size);
+        for (size, spare) in Size::each().zip(&self.spare) {
+            let each = PAGE / (SMALLEST << size.0);
             spare.with(at, |spare, _| {
                 let mut in_whole = 0;
                 let n = spare.pieces.walk(|piece| {
@@ -194,6 +194,9 @@ impl<S: Sys> Heap<S> {
                 }
                 if in_whole != spare.whole * each || spare.whole > STAY {
                     return Err("PAGE: the heap keeps a page that nobody needs");
+                }
+                if (n == 0) == self.spare_sizes().has(size) {
+                    return Err("PAGE: the heap's note of its spare pieces is wrong");
                 }
                 Ok(())
             })?
