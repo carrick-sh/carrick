@@ -1,7 +1,7 @@
 {
   "program": "waits_at_the_door",
   "arch": "x86_64",
-  "program_sha256": "1fdc404069c4eea0bfacd0df367a326604d3a05ee4d786d7aaeedff8d39f1471",
+  "program_sha256": "9780f26b2e81d57a6e053686228e231afdcbbae6cb52a3285a6630bcbc293d92",
   "args": [
     "woken"
   ],

@@ -1,7 +1,7 @@
 {
   "program": "epoll_numbers",
   "arch": "aarch64",
-  "program_sha256": "642eebb0ea1a354f7c06ac29d4f133bfb61a061424a225b90989e3de412dcd8b",
+  "program_sha256": "43eae63ce366eab0ecf2867060d49cbbc66960a9dc562a7b83d9f8fbe717712a",
   "kernel": "7.0.0-1020-azure",
   "taken": {
     "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
@@ -18,7 +18,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "a97e7d0b3d7b49ba8acbf6a70fcf55c416a3a17283d2c86ee7c6912da078c50c",
+    "by_sha256": "29cd60afd426afd894d67368196d356f5f33aa0596387f319ab116cd94a94ae9",
     "noticed": [
       20,
       21,

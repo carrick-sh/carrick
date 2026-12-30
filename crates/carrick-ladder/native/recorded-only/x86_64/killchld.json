@@ -1,7 +1,7 @@
 {
   "program": "killchld",
   "arch": "x86_64",
-  "program_sha256": "a3d069cf188839db167aeb0266d7fbf3e1bf82d7b3907ab899c5ce7725448710",
+  "program_sha256": "0cce0e44994941d8677976efc8526350fbbbf9af41d273f00da6d6fa1938a4b3",
   "kernel": "7.0.0-1020-azure",
   "taken": {
     "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
@@ -18,7 +18,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "54b844c7cfa9d0b0a88e53294dd1165ebdec44eaf0bfd3fb588c929968dc5130",
+    "by_sha256": "b835cf02f2744ebdc93fcfad748980ecdad032e3c6ba0586cc6099ef0c3cb7db",
     "noticed": [
       0,
       1,
