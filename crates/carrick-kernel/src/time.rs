@@ -525,11 +525,12 @@ mod tests {
             (seconds(3_600), 3_601),
         ] {
             let then = Moment::since_zero(seconds(then));
+            let now = Moment::since_zero(now);
             assert_eq!(next(now), then, "the next one after {now:?}");
         }
         let last = Moment::since_zero(Duration::MAX);
         assert_eq!(
-            last.next_beat(Moment::LAST, Duration::MAX),
+            last.next_beat(last, Duration::MAX),
             last,
             "no moment is later"
         );

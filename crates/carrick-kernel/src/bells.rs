@@ -61,9 +61,14 @@ impl Goals {
     /// If so much is enough for it, there is none from now on. So only one CPU rings.
     fn takes(&self, of: Counts, used: Ticks) -> Option<Ticks> {
         self.at(of).filter(|goal| *goal <= used)?;
-        if !wrong!(EachCpuRings) && !wrong!(TheGoalIsTakenAfterTheLook) {
-            self.of(of).store(Self::NONE, Relaxed)
+        if wrong!(EachCpuRings) {
+            return Some(used);
         }
+        #[cfg(carrick_planted)]
+        if wrong!(TheGoalIsTakenAfterTheLook) {
+            return Some(used);
+        }
+        self.of(of).store(Self::NONE, Relaxed);
         Some(used)
     }
 }
