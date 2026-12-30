@@ -203,6 +203,8 @@ carrick_wire::mistakes! {
     /// Whoever takes an object's lock doesn't ask whether another CPU looks at everything just then. So it may change the object meanwhile.
     AnObjectsLockSkipsTheChecker => ["carrick-ladder whoever_takes_an_objects_lock_asks_for_a_check"
         says "a CPU has left, and another one looks at everything, and changes an object"];
+    /// However many wait at a gate, looking at them doesn't count towards the limit of a hold.
+    ALookIsNoStep => ["carrick-ladder a_look_counts_as_steps" says "nobody has counted them"];
     /// Nobody hears of it if a CPU does too much while it has an object's lock.
     AnObjectsHoldCountsNoSteps => ["carrick-ladder an_objects_hold_counts_its_steps"
         says "nobody has counted them"];

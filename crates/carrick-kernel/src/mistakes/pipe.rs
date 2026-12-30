@@ -58,6 +58,26 @@ carrick_wire::mistakes! {
     WhoGoesOnFillsAPage => ["carrick-ladder a_writer_that_goes_on_lines_up" says "a page for each",
         "carrick-kernel model::pipes::many::a_pause_beside_the_others" says "a byte of each",
         "carrick-kernel model::pipes::ships::a_pause_beside_the_others" says "a byte of each"];
+    /// Bytes come to a pipe that has some already. Whoever waits for news hears of none.
+    MoreBytesAreNoNews => ["carrick-ladder a_pipe_says_how_often_there_was_news" says "somebody writes once more"];
+    /// Somebody reads from a pipe that wasn't full, and writers hear that there is room again.
+    AnyTurnIsRoom => ["carrick-ladder a_pipe_says_how_often_there_was_news" says "somebody writes"];
+    /// Somebody sets how much room a pipe has. It had some before, so nobody hears of it.
+    ANewSizeIsNoNews => ["carrick-ladder a_pipe_says_how_often_there_was_news" says "it's larger, and had room"];
+    /// The last writer goes. Whoever has heard of all bytes and waits for news sleeps on.
+    ThePipesEndIsNoNews => ["carrick-ladder a_pipe_says_how_often_there_was_news" says "nobody writes any more"];
     /// Whoever hears that bytes have come takes the news along. So whoever only watches leaves a reader behind it asleep.
     WhoeverHearsTakesTheNews => ["carrick-kernel model::pipes::many::a_poller_beside_a_reader" says "a thread sleeps for ever"];
+    /// A write fills a pipe, and sleeps for a reader. That one stands behind the first who watch, and nobody has looked at it yet.
+    TheRestComesAfterTheCall => ["carrick-ladder poll_lists::a_long_write_reaches_a_reader_behind_many" says "a thread sleeps that should have gone on"];
+    /// The last writer goes, and many watch the pipe. Only the first few hear of it.
+    APipesEndForgetsTheRest => ["carrick-ladder poll_lists::a_closed_pipe_reaches_all_who_watch" says "a thread sleeps that should have gone on",
+        "carrick-ladder poll_lists::a_program_ends_and_reaches_all_who_watch" says "a thread sleeps that should have gone on"];
+    /// The same, and it's the last reader who goes. Whoever watches the writers' side for an error sleeps on.
+    TheLastReaderForgetsTheRest => ["carrick-ladder poll_lists::the_last_reader_goes_and_reaches_all_who_watch" says "a thread sleeps that should have gone on"];
+    /// The end of a pipe tells the first few and then a few more, and that's all.
+    AnEndHasTwoPortions => ["carrick-ladder poll_lists::a_closed_pipe_reaches_all_who_watch" says "a thread sleeps that should have gone on",
+        "carrick-ladder poll_lists::the_last_reader_goes_and_reaches_all_who_watch" says "a thread sleeps that should have gone on"];
+    /// A write has put bytes into a pipe, and then comes to a bad address. Only the first few hear of the bytes.
+    AnErrorForgetsTheRest => ["carrick-ladder poll_lists::a_write_with_a_bad_end_reaches_a_reader_behind_many" says "a thread sleeps that should have gone on"];
 }

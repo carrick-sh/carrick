@@ -704,6 +704,10 @@ at any time, and so may the store's `clean_up`: a machine that has the file keep
   It says `POLLIN`, and `POLLHUP` only once they are read. Linux says both at once if nobody can write any more. So a `poll` that asks for no bytes would wait for an end that nobody hears of, and it answers ENOSYS.
   *Why:* Nobody asks the host for more before a program wants it. What nobody wants, somebody else may still read.
 
+- **Who hears first of a pipe, if more than 64 lines of `poll` wait for it.**
+  Up to 64 are told in the order in which they came. If there are more, and somebody comes while they are being told, that one may hear before some who were there first.
+  *Why:* The kernel tells 64 at a time, and lets others go on in between. poll(2) promises no order.
+
 - **`FIONREAD` before the first `read` of an input.**
   It says 0, although somebody may have written already. From then on the bytes are on their way, and the next time it counts them. `poll` with time 0 is the same. On Linux both know at once what is in a pipe.
   *Why:* Nobody asks the host for bytes before a program wants some.
@@ -811,6 +815,10 @@ at any time, and so may the store's `clean_up`: a machine that has the file keep
 - **`AT_MINSIGSTKSZ` follows carrick's fixed CPU model.**
   It is 1,488 bytes on x86-64 (from the guest CPU's 832-byte AVX `XSAVE` state, regardless of host AVX-512) and 4,720 bytes on arm64 (matching Linux 7.0 without SVE).
   *Why:* Signal frames have the same layout and size on every host of the same CPU.
+
+- **With `EPOLLET` for a set in a set, only something new in line is news.** *(`epoll` itself comes with slice 5.)*
+  An outer set watches an inner one with `EPOLLET`, and the inner one has told of a pipe. If somebody writes to that pipe again before its bytes are taken, Linux tells of it at the outer set once more. Here it doesn't. **So a program that leaves something in the inner set, and then waits at the outer one for more, can wait there for ever although something new has come.** A program that takes from the inner set, and from what it names, until there is nothing hears of everything, as on Linux. An `EPOLL_CTL_MOD` in the inner set does the same as on Linux too: it's news at the outer one only if the inner one has the thing in its line again because of it *(record: `epoll_line-untaken`, and `epoll_line-news` for all the rest)*.
+  *Why:* epoll(7) asks for that with `EPOLLET`: take until the answer is EAGAIN. And each write to something that nobody has taken yet would cost more. If a program needs it, it's built then: `SLICE5.md`, 5.7.
 
 ## Different for now
 

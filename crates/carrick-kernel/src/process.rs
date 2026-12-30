@@ -3,7 +3,7 @@ use crate::{
     Begin, ClockPage, Container, Cx, Finding, Kernel, Launch, NoMoreStarts, ProcessRole, Program,
     Roles, Spent, ThisCpu, Thread, ThreadId, ThreadRole, Usage,
     container::Places,
-    drain::{drain_here, drain_quietly},
+    drain::{drain_here, drain_quietly, finishes},
     worked::Account,
 };
 use carrick_arch::{KernelStack, Pages};
@@ -406,10 +406,17 @@ impl<S: Sys> Process<S> {
         if !is_skipped {
             self.role.ending(&mut last, end)
         }
-        let LastOut { mut at, .. } = last;
-        if !wrong!(ClosedBesideErrands) {
-            drain_quietly::<S>(&mut at.lend())
+        loop {
+            if !wrong!(ClosedBesideErrands) {
+                drain_quietly::<S>(&mut last.at.lend())
+            }
+            // Nobody else could finish what this thread has let go.
+            if !ThisCpu::<S>::mine().has_a_rest() || wrong!(AnEndLeavesItsRest) {
+                break;
+            }
+            last.finishes()
         }
+        let LastOut { mut at, .. } = last;
         if wrong!(ItsOutputsRingAlone) {
             drain_here::<S>(&mut at.lend())
         }
@@ -1170,5 +1177,9 @@ impl<S: Sys> LastOut<'_, S> {
             return;
         }
         S::pauses(&mut self.at.lend())
+    }
+    /// Finishes what the thread has let go, however long that takes. For whoever wants it done before others hear of the end.
+    pub fn finishes(&mut self) {
+        finishes::<S>(&mut self.at.lend())
     }
 }

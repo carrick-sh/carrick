@@ -3,6 +3,7 @@
 use crate::{
     AlarmIs, Alerts, At, Current, Drain, Ended, Keep, Killed, Level, Locked, MayAllocate, MaySleep,
     MayWaitForever, Node, Observer, Owed, Platform, Spin, Ticks, TimerL, Top, Waits, Word, check,
+    drain::Sleeps,
     list::{Crowd, Place, Queue, Who},
     must, stop,
     word::{Source, say},
@@ -22,6 +23,8 @@ use core::{
 
 #[cfg(test)]
 pub(crate) mod looks;
+mod rounds;
+pub use rounds::{A_PORTION, Beside, OnlyLooks, Round, RoundNr, Rounds};
 
 /// Whether a gate's queue still holds any waiter when a hold ends.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -54,7 +57,7 @@ enum Stand {
 pub trait State: Send + 'static {
     /// Atomic state kept beside the gate's lock so fast paths can read or update it without taking the lock.
     /// Most states keep all their data inside `self` and use `()`.
-    type Shared: Sync + Default;
+    type Shared: Beside;
     type Want: Copy + Debug + Send;
     type Got: Send;
     const NAME: &'static str;
@@ -240,6 +243,11 @@ impl<T: State, L: Spin, P: Platform> Waiting<T, L, P> {
         unsafe { place.inner(|i| i.waiter = Some((who, want))) };
         // SAFETY: the caller's.
         unsafe { self.link(home, place, want) }
+        // SAFETY: it has just joined.
+        unsafe { self.has_looked(&home.shared, place) }
+        if matches!(who, Who::Object(_)) {
+            self.queue.knows(place)
+        }
         self.state.comes(&want)
     }
     /// The same where it says.
@@ -399,13 +407,21 @@ impl<T: State, L: Spin, P: Platform> Waiting<T, L, P> {
         // SAFETY: the caller's.
         unsafe { self.queue.unlink(place, self.state.crowd()) }
     }
-    /// True if `place` is linked in this gate's queue. Only compares pointers.
+    /// `place` is an object's. True if it is in this gate's queue: [`Queue::has`].
     pub(crate) fn has(&self, place: &Place<T, L, P>) -> bool {
         self.queue.has(place)
     }
 
-    /// The law: nobody is left waiting for something that is already true.
+    /// The law: nobody is left waiting for something that is already true. Whoever changes a state that [`OnlyLooks`] sees to that in
+    /// [rounds](Gate::changes), and no other hold changes it.
     pub(crate) fn settle(&mut self, shared: &T::Shared, at: &mut At<'_, L>) {
+        #[cfg(carrick_planted)]
+        let is_late = self.catches_up;
+        #[cfg(not(carrick_planted))]
+        let is_late = false;
+        if T::Shared::COUNTS_CHANGES && !is_late {
+            return;
+        }
         #[cfg(carrick_planted)]
         if self.late || core::mem::take(&mut self.lawless) {
             return;
@@ -597,11 +613,20 @@ impl<T: State, L: Spin, P: Platform> Waiting<T, L, P> {
         let (mut next, mut before) = (self.queue.first(), None);
         let mut long = 0;
         let mut before_want = None;
+        let mut all_have_looked = false;
         while let Some(place) = next {
             // SAFETY: we hold the lock, and it is in our queue.
             let (_, want) = unsafe { place.waiter() };
             let first = self.queue.first().is_some_and(|f| ptr::eq(f, place));
-            let overlooked = self.state.ready_for_audit(shared, &want) && (!T::FIFO || first);
+            let is_old = self.is_old(shared, place);
+            check(
+                !(is_old && all_have_looked),
+                "I16: an old one stands behind one who has looked",
+            );
+            all_have_looked = !is_old;
+            // Whoever made the change is on the way to all that are old.
+            let overlooked =
+                !is_old && self.state.ready_for_audit(shared, &want) && (!T::FIFO || first);
             check(!overlooked, "I2: somebody waits for what is there");
             let due = as_ticks::<T>(&want);
             check(before <= due, "I2: a clock's queue is out of order");
@@ -973,12 +998,19 @@ impl<T: State, L: Spin, P: Platform> Gate<T, L, P> {
     pub fn others_want_it(&self, at: &At<'_, L>) -> bool {
         self.inner.others_want_it(at)
     }
-    /// Looks at or changes the state. Waiters it satisfies are granted before the lock opens.
+    /// Looks at or changes the state. Waiters it satisfies are granted before the lock opens. Where everybody [only looks](OnlyLooks), this
+    /// isn't for anybody.
     pub fn with<H: Level, R>(
         &self,
         at: &mut At<'_, H>,
         f: impl FnOnce(&mut T, &mut At<'_, L>) -> R,
     ) -> R {
+        const {
+            check(
+                !T::Shared::COUNTS_CHANGES,
+                "a gate where everybody only looks is changed in rounds",
+            )
+        };
         let r = self.hold(at, |w, at| f(&mut w.state, at));
         #[cfg(carrick_planted)]
         if wrong!(GrantOutsideLock) {
@@ -1152,7 +1184,14 @@ impl<T: State, L: Spin, P: Platform> Gate<T, L, P> {
         }
         let mut deadline = until.deadline;
         loop {
-            sleep(at, me, deadline);
+            let sleeps = Sleeps::for_long::<P>();
+            #[cfg(carrick_planted)]
+            let sleeps = if wrong!(ARearmingSleepIsMarkedShort) {
+                sleeps.marked_short()
+            } else {
+                sleeps
+            };
+            sleep(at, me, deadline, sleeps);
             let (won, due) = me.word().disarm();
             let mut ended = match won {
                 Source::Gate => {
@@ -1217,7 +1256,23 @@ impl<T: State, L: Spin, P: Platform> Gate<T, L, P> {
         } else {
             until.accept.or(Alerts::KILL)
         };
-        self.wait_for(at, me, Stand::InLine, until.deadline, accept, goes, want)
+        let sleeps = Sleeps::for_long::<P>();
+        #[cfg(carrick_planted)]
+        let sleeps = if wrong!(ALongSleepIsMarkedShort) {
+            sleeps.marked_short()
+        } else {
+            sleeps
+        };
+        self.wait_for(
+            at,
+            me,
+            Stand::InLine,
+            until.deadline,
+            accept,
+            sleeps,
+            goes,
+            want,
+        )
     }
     /// Sleeps until granted, even if the thread is killed.
     pub fn wait_prompt<H: MaySleep>(
@@ -1267,7 +1322,16 @@ impl<T: State, L: Spin, P: Platform> Gate<T, L, P> {
             first(state);
             Ok::<_, Infallible>(want)
         };
-        let Ok(r) = self.wait_for(at, me, Stand::InLine, None, accept, goes, veto);
+        let Ok(r) = self.wait_for(
+            at,
+            me,
+            Stand::InLine,
+            None,
+            accept,
+            Sleeps::promptly::<T>(),
+            goes,
+            veto,
+        );
         must(r.ok(), "I8: a prompt wait ended without its result")
     }
     /// As [`Self::wait_prompt_after`], but a kill ends it. So it may sleep where the thread keeps something that others need promptly, and
@@ -1294,7 +1358,16 @@ impl<T: State, L: Spin, P: Platform> Gate<T, L, P> {
             Ok::<_, Infallible>(want)
         };
         let goes = Goes::here::<P>();
-        let Ok(r) = self.wait_for(at, me, Stand::InLine, None, accept, goes, veto);
+        let Ok(r) = self.wait_for(
+            at,
+            me,
+            Stand::InLine,
+            None,
+            accept,
+            Sleeps::for_long::<P>(),
+            goes,
+            veto,
+        );
         r.map_err(|ended| match ended {
             Ended::Killed(killed) => killed,
             Ended::Attention(_) | Ended::TimedOut => {
@@ -1317,7 +1390,23 @@ impl<T: State, L: Spin, P: Platform> Gate<T, L, P> {
         const { check(T::FIFO, "a queue without an order has no place beside it") };
         let veto = |_: &mut T, _: &mut At<'_, L>| Ok::<_, Infallible>(want);
         let goes = Goes::here::<P>();
-        let Ok(r) = self.wait_for(at, me, Stand::Beside, None, Alerts::NONE, goes, veto);
+        let sleeps = Sleeps::for_long::<P>();
+        #[cfg(carrick_planted)]
+        let sleeps = if wrong!(ASleepBesideIsMarkedShort) {
+            sleeps.marked_short()
+        } else {
+            sleeps
+        };
+        let Ok(r) = self.wait_for(
+            at,
+            me,
+            Stand::Beside,
+            None,
+            Alerts::NONE,
+            sleeps,
+            goes,
+            veto,
+        );
         must(r.ok(), "I8: a wait beside a queue ended without its result")
     }
 
@@ -1333,6 +1422,7 @@ impl<T: State, L: Spin, P: Platform> Gate<T, L, P> {
         stand: Stand,
         deadline: Option<Ticks>,
         accept: Alerts,
+        sleeps: Sleeps<H>,
         #[cfg_attr(
             not(carrick_planted),
             expect(unused_variables, reason = "no test wants anything here")
@@ -1417,7 +1507,7 @@ impl<T: State, L: Spin, P: Platform> Gate<T, L, P> {
             }
         }
         // 2. Sleep until something has claimed the word.
-        sleep(at, me, deadline);
+        sleep(at, me, deadline, sleeps);
         // 3. Leave the queue and read the result, in one hold of the lock.
         let got = leave(place, at);
         Ok(end(me, got, deadline))
@@ -1774,16 +1864,17 @@ fn sleep<H: MaySleep, P: Platform>(
     at: &mut At<'_, H>,
     me: &Current<'_, P>,
     deadline: Option<Ticks>,
+    sleeps: Sleeps<H>,
 ) {
     let Some(deadline) = deadline else {
-        return me.word().sleep(at);
+        return me.word().sleep(at, sleeps);
     };
     let clock = P::clock();
     let timer = pin!(Place::new());
     let timer = timer.as_ref();
     // SAFETY: we leave below.
     unsafe { clock.join(at, me, Source::Clock, timer, deadline) };
-    me.word().sleep(at);
+    me.word().sleep(at, sleeps);
     #[cfg(carrick_planted)]
     if wrong!(LeavesThisCpusClock) {
         timer.move_to(P::clock())
@@ -2093,7 +2184,14 @@ pub fn wait_any_of<P: Platform>(
         usize::MAX,
         |at, w| unsafe { w.join(at, me) } || !me.word().waiting() || wrong!(OnlyTheFirstIsJoined),
     );
-    sleep(at, me, until.deadline);
+    let sleeps = Sleeps::for_long::<P>();
+    #[cfg(carrick_planted)]
+    let sleeps = if wrong!(ASleepAtManyIsMarkedShort) {
+        sleeps.marked_short()
+    } else {
+        sleeps
+    };
+    sleep(at, me, until.deadline, sleeps);
     let mut won = None;
     let mut nth = 0usize;
     let _: WentThrough = walk(at, set, joined.seen, |at, w| {
@@ -2128,7 +2226,7 @@ fn walk<P: Platform>(
         && let Some(watch) = set.nth(seen)
     {
         if seen > 0 && seen.is_multiple_of(A_FEW) && !wrong!(ALongWaitKeepsItsCpu) {
-            P::pauses_in_a_wait(at)
+            P::pauses_in_a_wait(&mut at.lend())
         }
         let nth = seen;
         seen = seen.saturating_add(1);

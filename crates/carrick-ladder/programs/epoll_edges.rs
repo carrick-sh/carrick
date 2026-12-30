@@ -12,6 +12,7 @@ mod shared_signals;
 use shared::*;
 use shared_signals::*;
 
+const F_SETPIPE_SZ: u64 = 1031;
 const EVENTFD2: u64 = number(290, 19);
 const TIMERFD_CREATE: u64 = number(283, 85);
 const TIMERFD_SETTIME: u64 = number(286, 86);
@@ -110,6 +111,7 @@ fn room() {
     is.say(b"  it was full, and somebody has read everything ");
     is.end();
     must(call(CLOSE, [reader]));
+    new_sizes();
 
     title(b"a stream's end, EPOLLOUT");
     const AF_UNIX: u64 = 1;
@@ -142,6 +144,38 @@ fn room() {
     takes(eventfd);
     is.say(b"  somebody has read ");
     is.end();
+}
+
+/// fcntl(2) has what `F_SETPIPE_SZ` does to a pipe, and not what whoever watches it hears of that.
+fn new_sizes() {
+    title(b"a pipe with room, EPOLLOUT, and somebody sets its size");
+    let [reader, writer] = pipe();
+    let is = Watched::new(writer, EPOLLOUT);
+    is.say(b"  it's empty ");
+    let set = |words: &[u8], pages: usize| {
+        must(call(FCNTL, [writer, F_SETPIPE_SZ, (pages * PAGE) as u64]));
+        is.say(words)
+    };
+    set(b"  room for 32 pages ", 32);
+    set(b"  room for 32 pages once more ", 32);
+    set(b"  room for 2 pages ", 2);
+    must(call(WRITE, [writer, &raw const PIECE as u64, PAGE as u64]));
+    is.say(b"  one of them is full ");
+    set(b"  room for 1 page, which is full ", 1);
+    set(b"  room for 1 page once more ", 1);
+    set(b"  room for 2 pages ", 2);
+    is.end();
+    must(call(CLOSE, [reader]));
+
+    title(b"the same, EPOLLIN");
+    let [reader, writer] = pipe();
+    let is = Watched::new(reader, EPOLLIN);
+    must(call(WRITE, [writer, &raw const PIECE as u64, 1]));
+    is.say(b"  somebody has written ");
+    must(call(FCNTL, [writer, F_SETPIPE_SZ, 32 * PAGE as u64]));
+    is.say(b"  room for 32 pages ");
+    is.end();
+    must(call(CLOSE, [writer]));
 }
 
 /// Something is there still, and more comes.
@@ -185,6 +219,8 @@ fn more() {
     is.say(b"  somebody writes ");
     is.end();
 
+    each_call_of_an_eventfd();
+
     title(b"a timer that nobody reads");
     let timer = must(call(TIMERFD_CREATE, [MONOTONIC, O_NONBLOCK]));
     let is = Watched::new(timer, EPOLLIN);
@@ -218,6 +254,42 @@ fn more() {
     send(SIGUSR2);
     is.say(b"  SIGUSR2 comes ");
     is.end();
+}
+
+/// Which calls are an edge, also if they change nothing that a program could see.
+fn each_call_of_an_eventfd() {
+    const EFD_SEMAPHORE: u64 = 1;
+    for (words, events) in [
+        (
+            &b"an eventfd that gives one at a time, EPOLLIN"[..],
+            EPOLLIN,
+        ),
+        (b"the same, EPOLLOUT", EPOLLOUT),
+    ] {
+        title(words);
+        let eventfd = must(call(EVENTFD2, [2, O_NONBLOCK | EFD_SEMAPHORE]));
+        let is = Watched::new(eventfd, events);
+        is.say(b"  it's 2 ");
+        gives(eventfd, 0);
+        is.say(b"  somebody writes 0 ");
+        takes(eventfd);
+        is.say(b"  somebody reads, and 1 is left ");
+        takes(eventfd);
+        is.say(b"  somebody reads, and nothing is left ");
+        let mut number = 0u64;
+        let read = call(READ, [eventfd, &raw mut number as u64, 8]);
+        say(b"  somebody reads once more ", read);
+        is.say(b"    and then ");
+        gives(eventfd, 0);
+        is.say(b"  somebody writes 0, and there is nothing ");
+        gives(eventfd, u64::MAX - 1);
+        is.say(b"  it has the greatest number ");
+        let one = 1u64;
+        let write = call(WRITE, [eventfd, &raw const one as u64, 8]);
+        say(b"  somebody writes, and it has no room ", write);
+        is.say(b"    and then ");
+        is.end();
+    }
 }
 
 /// Each set has its own edges.
