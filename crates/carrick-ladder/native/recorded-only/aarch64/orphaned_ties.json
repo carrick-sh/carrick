@@ -1,0 +1,43 @@
+{
+  "program": "orphaned_ties",
+  "arch": "aarch64",
+  "program_sha256": "afdfa5607d930b370a6c0dd69ca20713c5b33c960bc83f0210515e80c76f1e6c",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 1005,
+  "stdout_sha256": "0f2bcc2dd5a6bd3c6372ed625123bfee47a7430cf337a2fa814890267d08cec0",
+  "stdout": "a group whose only parent is in it\n  SIGTSTP stops it 0\n  SIGTTIN stops it 0\n  SIGTTOU stops it 0\n  SIGSTOP stops it 1\n    its handler hears 1\n      20\n  SIGTSTP with a handler stops it 0\n    these wait for the member 1\n      18\na group with one tie\n    SIGTSTP stops the member 1\n  the tie ends, and nobody has waited for it yet\n    SIGTSTP stops the member 0\n  somebody has waited for it\n    SIGTSTP stops the member 0\n    these wait for the member 1\n      18\na group with two ties, and a member stands\n  both end, and nobody has waited for the first one yet\n    these wait for the member 2\n      1\n      18\n  somebody has waited for both\na group with one tie, and a member stands\n  the tie is moved to another group\n  and then it ends\n    these wait for the member 1\n      18\na member stands, and its parent ends, the only tie. The new parent is in another session\n    these wait for the member 2\n      1\n      18\nthe same, and the new parent leads the session\n    these wait for the member 1\n      18\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "6bb65cce59bcfe66fe6678a4bf9d8f0f31ac4a6eb1c2deb5075757f5dc992433",
+    "noticed": [
+      57,
+      59,
+      63,
+      64,
+      95,
+      124,
+      129,
+      134,
+      135,
+      136,
+      154,
+      157,
+      167,
+      172,
+      220,
+      222,
+      260
+    ],
+    "unnoticed": []
+  }
+}
