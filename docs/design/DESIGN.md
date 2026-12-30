@@ -726,7 +726,7 @@ One interface for every tree of files (charter, point 17). Slice 6 builds the in
 
 `carrick-files` has a `Node` that is one of two things, written out in an enum: a place in a packed image, or a key into a made-up tree behind the trait `MadeUp` (`node.rs`, `made.rs`). `Mounts` goes from tree to tree and says whether a mount may be written (`mounts.rs`). Nothing can be written yet.
 
-Five places ask which kind a node is. Four are outside `carrick-files`, in `carrick-guest-linux`: `attributes.rs`, `open.rs`, `node.rs` and `file_systems.rs`. One is in `mounts.rs`, inside the crate. With a third and a fourth kind, each such question becomes a place to forget one.
+Several places ask which kind a node is. Outside `carrick-files` they are in `carrick-guest-linux`: `attributes.rs`, `open.rs` and `file_systems.rs`, and `node.rs` passes the question on. Inside the crate, `mounts.rs` asks three times: `has_birth` is such a question too. With a third and a fourth kind, each of them becomes a place to forget one.
 
 **The interface**
 
@@ -757,7 +757,7 @@ One trait, `Tree`, in `carrick-files`. A `Node` is a tree and a key, as a made-u
 - **Whoever mounts one says its limit in bytes, or that there is none.** The call has no form that leaves it open. At the limit a write answers "no room", and `space` tells the truth. Its frames are in the container's `Tally`, with a limit or without.
 - **A container's own writable layer has no limit unless somebody sets one,** like the container's memory (#4980). It counts all the same.
 - **It lives as long as its mount.**
-- **An embedder mounts one over a path** when it starts a container. **The builder has no `mount` today:** `Container` in `carrick-linux` has `new`, `command`, `as_root` and `launch`, and nothing else. So this call is new in slice 6, and the launch's payload gets a list of mounts:
+- **An embedder mounts one over a path** when it starts a container. **The builder has no `mount` today:** `Container` in `carrick-linux` has the calls `new`, `command`, `as_root` and `launch`, and public fields such as `env` and `folder`, but nothing for a mount. So this call is new in slice 6, and the launch's payload gets a list of mounts:
 
 ```rust
 Container::new(image)
@@ -792,7 +792,7 @@ One record, in neutral words. A tree answers it once, when it is mounted.
 These follow the six of 4.10.
 
 7. **Writing can wait too.** Every operation of the writing half takes what a wait needs, and can end early, though a memory tree never does.
-8. **Nobody outside `carrick-files` asks which kind a tree is.** They ask what it can do. The five places above become questions to `Can`, or to the tree. A test holds this, as `the_core_names_no_linux` holds its rule.
+8. **Nobody outside `carrick-files` asks which kind a tree is.** They ask what it can do. The places above become questions to `Can`, or to the tree. A test holds this, as `the_core_names_no_linux` holds its rule. It refuses `is_made`, `has_birth` and `Node::tree::<T>()` alike.
 9. **An answer of Linux's that depends on the file system comes from `Can`,** and never from a kind.
 10. **A layer takes any two trees.**
 11. **Who may remember what is the custody's to say.** Frozen: for ever. Owned: yes, and written back later. Shared: nothing (charter, point 11). Code that keeps a name, an attribute or a page asks the custody first. Slice 6 has no such code for a memory tree, because that tree is the store.
@@ -802,16 +802,30 @@ These follow the six of 4.10.
 **What isn't built in slice 6**
 
 - Owned trees, with names and data written back later.
-- `Can` for a host's file systems. Slice 6 has two answers only: an image's and a memory tree's.
+- `Can` for a host's file systems. In slice 6 an image, a made-up tree, a memory tree and a layer answer.
 - An embedder's own file system. The trait `Fs` that `host.md` 1.3 plans is that interface. It is a design, and no code yet.
 - Snapshots and copies of a whole tree. Those are the embedder's own calls on its own file system. No program asks for one through the guest.
 
 **How it is tested**
 
 - Each planted mistake of slice 6 is noticed on the memory tree.
-- The records for the memory tree come from real Linux on a tmpfs.
-- **One list of programs runs on every writable tree.** In slice 6 that is one tree. From slice 9 on, the same list runs on a host tree, and the answers may differ only where `Can` does.
+- The records for the memory tree come from real Linux on a tmpfs, and those for a container's root from Docker's root. The two differ: a folder that comes from the image can't be renamed there (`EXDEV`), and one on a tmpfs can.
+- **One list of programs runs on every writable tree.** In slice 6 those are a memory tree and a container's root, which is a layer. From slice 9 on, the same list runs on a host tree, and the answers may differ only where `Can` does.
 - The test for rule 8.
+
+**To decide before slice 6 is built**
+
+The first pull request of this piece answers these, and its plan says how.
+
+1. *What `space` says without a limit.* Linux's tmpfs says 0 bytes free then, and `apt` refuses to download ("You don't have enough free space", asked on Linux 6.12). What the container can still get of the machine's memory would be true, and of use.
+2. *What a write gets if there is no limit and the memory is full.* Ending a program frees none of the files, so the next one would be ended too. #4980 doesn't speak of files.
+3. *Which file system `statfs` names.* It gives a number for the kind, and rules 8 and 9 forbid asking for that. A way out: whoever mounts a tree gives it a word that only the personality reads.
+4. *What the interface lacks for slice 6's own calls:* keeping room, copying between files, named extras, writing at the end in one step (`At::End` in `host.md`), and a place for what belongs to one open file, such as the text of an open `/proc` file.
+5. *How `cut` finds the programs that have a page mapped,* and who counts a page of a file that nobody has mapped. The `Tally` counts shared memory only where somebody has it mapped. If the tree counts too, a mapped page counts twice.
+6. *The layer:* its `Can`, its custody, how it notes a name that is gone, and whether a file keeps its number when it's copied up.
+7. *`/dev` and `/dev/shm`:* both are memory trees, so somebody says their limits. Docker gives `/dev/shm` 64 MiB.
+8. *What a touch gets* that needs a page beyond the limit, and what becomes of an open or mapped file once its mount is gone.
+9. *Names:* `Tree` is also a type for embedders in `host.md`, and `Memory` one in `carrick-mem`.
 
 **Still open**
 

@@ -169,7 +169,7 @@ pub enum RenameMode { Replace, KeepExisting, Exchange }
 pub enum NewNode<'a> { File, Dir, Link(&'a [u8]), Special }   // with `owner_data` and `runnable`
 ```
 
-`can` and `custody` have no default, because that would be a guess about somebody's file system. The defaults of the writing half are against the same rule of `SLICES.md`, and whoever builds `Fs` decides about them.
+`can` and `custody` have no default, because that would be a guess about somebody's file system. The defaults of the writing half are against the same rule of `SLICES.md`, and whoever builds `Fs` decides about them. The one of `sync` has to go: it says "done", and whoever forgets to write it would tell programs that their data is safe.
 
 A complete custom tree, to show the size of the job:
 
@@ -520,7 +520,7 @@ pub enum Custody {
 
 Whoever knows nothing about a tree says `Shared`, because that is always right. *Rejected: caching for a second or so, as FUSE allows through its cache durations.* That is a chosen amount of wrongness. *Later:* the host watches a shared tree and withdraws cached entries as they change. That still leaves a short stale window, so it needs evidence that programs tolerate it.
 
-The first proof needs only these two, plus an in-guest tmpfs as the scratch layer. `Owned` (disk-backed scratch, volumes) comes after.
+The first proof needs only `Shared` and `Frozen`, plus an in-guest tmpfs as the scratch layer. `Owned` (disk-backed scratch, volumes) comes after.
 
 ### 3.5 Pages
 
