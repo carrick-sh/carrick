@@ -53,7 +53,7 @@ build)
         RUSTFLAGS="$planted" cargo build --locked --profile checked --target x86_64-unknown-none -p carrick-ladder --bin kernel-test --bin rows --bin memory
         ;;
     esac
-    RUSTFLAGS="$planted" cargo build --locked -p carrick-ladder --bin mistakes --bin large-frames --bin on-linux
+    RUSTFLAGS="$planted" cargo build --locked -p carrick-ladder --bin mistakes --bin on-linux -p carrick-frames --bin large-frames
     exec env CARRICK_MISTAKES_PREBUILT_WRITE="${CARRICK_MISTAKES_PREBUILT_WRITE:-$CARGO_TARGET_DIR/manifest.json}" \
         CARRICK_MISTAKES_PREBUILT_FILES="${CARRICK_MISTAKES_PREBUILT_FILES:-$CARGO_TARGET_DIR/manifest.files}" \
         RUSTUP_TOOLCHAIN="$RUSTUP_TOOLCHAIN" \
@@ -72,6 +72,7 @@ aarch64-linux) RUSTFLAGS="$arm" cargo build --locked --profile checked --target 
     fi
     RUSTFLAGS="$planted" cargo build --locked --profile checked --target x86_64-unknown-none -p carrick-bare
     RUSTFLAGS="$arm" cargo build --locked --profile checked --target aarch64-unknown-none-softfloat -p carrick-bare
+    RUSTFLAGS="$planted" cargo build --locked -p carrick-frames --bin large-frames
     ;;
 esac
 # The tests build the kernel of the machine that they run on.

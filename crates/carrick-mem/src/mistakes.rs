@@ -1,5 +1,9 @@
 //! What can go wrong in this crate, and who notices.
 carrick_wire::mistakes! {
+    /// A program may read a page that it has written to, and writes to it again. It hears that nobody has touched the page.
+    ARefusedPageIsNew => ["carrick-ladder cases_that_run_already" says "faults: not as on Linux"];
+    /// A page is there, and it may not be used like that. The program hears that nothing is there.
+    EveryFaultIsNothingThere => ["carrick-ladder cases_that_run_already" says "faults: not as on Linux"];
     /// The list of threads counts a change only as it begins. So two of them look like none, and each second time a list that stands still seems to change.
     AChangeIsCountedOnce => ["carrick-mem live::model::the_first_leaves_and_its_place_is_taken" says "it never was like that"];
     /// The count says that a change is over before the first link has changed.
@@ -308,6 +312,13 @@ carrick_wire::mistakes! {
     /// The last count on a frame goes, and nobody gives the frame back.
     TheLastCountForgetsTheFrame => ["carrick-ladder frames_that_come_back_are_all_there"
         says "PAGE: a frame got lost"];
+    /// The kernel keeps a list for a program that may make it very long, and it counts for nobody.
+    WhatIsPinnedIsFree => ["carrick-ladder uses::a_sleeper_with_a_long_list_uses_more"
+        says "a long list counts for the container"];
+    /// Such a list goes, and nobody else gets the CPU before all of it has gone.
+    ALongListGoesAtOnce => ["carrick-ladder what_is_pinned_never_moves" says "how often others may have the CPU"];
+    /// A list takes each value out before it goes, also one that must not move.
+    WhatGoesMovesFirst => ["carrick-ladder what_is_pinned_never_moves" says "a pinned value has moved"];
     /// A page of the heap comes back whole, and stays cut into its old size.
     AnEmptyPageStays => [
         "carrick-ladder the_heap_gives_its_pages_back" says "PAGE: the heap keeps a page that nobody needs",
@@ -692,7 +703,8 @@ carrick_wire::mistakes! {
         says "ParentFirst: frames, unused ones, copies"];
     /// A frame that was taken for nothing looks like one that was needed.
     UnusedIsntCounted => ["carrick-ladder rows::whoever_writes_first_copies"
-        says "ParentBetween: frames, unused ones, copies"];
+        says "ParentBetween: frames, unused ones, copies",
+        "carrick-ladder a_handlers_frame_may_lack_either_page" says "frames of them went back unused"];
     /// Whoever writes to a shared page gets only a part of it.
     ACopyIsHalfAPage => ["carrick-ladder rows::both_write_and_neither_sees_it" says "bytes of page 0 got lost"];
     /// Whoever keeps its page may write to it again, and every CPU is interrupted for that (#5214).
@@ -760,6 +772,9 @@ carrick_wire::mistakes! {
     /// A touch has a frame, and finds no memory for the rest. Then nobody has that frame any more.
     ATouchLosesItsFrame => ["carrick-ladder a_touch_without_memory_beside_a_fork"
         says "something stayed behind"];
+    /// The same, if it has a list for its block and finds no memory for the page tables.
+    AMissingTableLosesTheList => ["carrick-ladder a_handlers_frame_may_lack_either_page"
+        says "frames are out, and it was"];
     /// Whoever changes a page of 2 MiB changes the list that another space has too.
     ASharedListIsChanged => ["carrick-ladder rows::both_write_and_neither_sees_it"
         says "a fault that never ends",
@@ -833,7 +848,18 @@ carrick_wire::mistakes! {
     TheFirstEmptiesTheList => [
         "carrick-ladder rows::both_write_and_neither_sees_it"
         says "one of them sees what the other wrote",
-        "carrick-ladder a_parent_comes_in_while_its_child_finds_no_memory" says "what the child has, done: false"];
+        "carrick-ladder a_parent_comes_in_while_its_child_finds_no_memory_to_write"
+        says "what the child has, done: false",
+        "carrick-ladder a_parent_comes_in_while_its_child_finds_no_memory_to_touch"
+        says "what the child has, done: false",
+        "carrick-ladder a_parent_comes_in_while_its_child_finds_no_memory_to_fork"
+        says "what the child has in the end",
+        "carrick-ladder a_parent_comes_in_while_its_child_finds_no_memory_to_unmap"
+        says "PAGE: an entry names another page than the mapping",
+        "carrick-ladder a_parent_comes_in_while_its_child_finds_no_memory_to_map_over"
+        says "PAGE: an entry names another page than the mapping",
+        "carrick-ladder a_parent_comes_in_while_its_child_finds_no_memory_to_open"
+        says "PAGE: an entry names another page than the mapping"];
     /// An entry lets a program write, and the next fork doesn't hear of it. So it leaves out that block.
     AnOpenEntryIsForgotten => ["carrick-ladder rows::a_fork_finds_each_open_page"
         says "PAGE: a shared page may still be written"];
@@ -1345,15 +1371,61 @@ carrick_wire::mistakes! {
     EachPieceGoesToAll => [
         "carrick-ladder holds::whoever_goes_by_the_limit_on_open_files_takes_no_lock_for_it"
             says "how often `open` takes the kernel's lock"];
+    /// The heap goes over all pieces of a page that goes, and says nothing of it. So no test sees how long an answer holds the lock.
+    NobodyCountsAPageThatGoes => ["carrick-ladder an_answer_is_a_short_hold"
+        says "steps in one hold of an answer"];
+    /// Holds that move free pages say nothing of how much they do. So no test sees how long a refill has the lock.
+    NobodyCountsFreePages => ["carrick-ladder a_hold_that_moves_free_pages_is_short"
+        says "steps in a hold that fills a pocket: 0"];
     /// A pocket takes every piece that comes back on its CPU. All of them go back in one hold some day, and everybody else waits for that.
     APocketOfPiecesIsNeverFull => ["carrick-ladder a_pocket_keeps_16_pieces_of_a_size"
-        says "holds for 40 pieces that come back"];
+        says "holds for 41 pieces that come back"];
     /// Each piece that finds the pocket full goes to the heap by itself, in a hold of its own.
     AFullPocketTakesNoPiece => ["carrick-ladder a_pocket_keeps_16_pieces_of_a_size"
-        says "holds for 40 pieces that come back"];
+        says "holds for 41 pieces that come back"];
     /// A full pocket gives all of its pieces back. So the next ones that its CPU wants come from the heap again.
     AFullPocketGivesAllPieces => ["carrick-ladder a_pocket_keeps_16_pieces_of_a_size"
-        says "holds for 40 pieces that come back"];
+        says "holds for 41 pieces that come back"];
+    /// A CPU with a pocket says too that something is on its way. So each drain ends with a hold that nobody needs.
+    APocketsCpuGivesToo => [
+        "carrick-ladder holds::whoever_goes_by_the_limit_on_open_files_takes_no_lock_for_it"
+            says "how often `open` takes the kernel's lock"];
+    /// A CPU takes back the bit of its pocket while its list still has a page. Whoever has asked it hears that there is no memory.
+    TheBitGoesBeforeTheList => [
+        "carrick-kernel model::marked::many::a_page_is_on_the_list_of_a_cpu_with_a_pocket"
+            says "no memory, and a page was on its way",
+        "carrick-kernel model::marked::ships::a_page_is_on_the_list_of_a_cpu_with_a_pocket"
+            says "no memory, and a page was on its way"];
+    /// A list has only one owner now, so a page that was left behind there can come back. Its CPU has a pocket, and tells nobody.
+    APocketsCpuHidesAList => [
+        "carrick-kernel model::marked::many::a_list_becomes_alone_on_a_cpu_with_a_pocket"
+            says "no memory, and a list had become alone",
+        "carrick-kernel model::marked::ships::a_list_becomes_alone_on_a_cpu_with_a_pocket"
+            says "no memory, and a list had become alone"];
+    /// Only pieces of the heap stay with their CPU. So each byte through an empty pipe waits twice for whoever has the kernel's lock.
+    NoPageStaysWithItsCpu => ["carrick-ladder holds::a_byte_through_a_pipe_takes_no_lock_for_its_page"
+        says "how often a byte takes the kernel's lock"];
+    /// A refill takes only neighbours. So it goes on to new memory while used pages lie about one by one, and the host has to find more and more.
+    ARefillWantsNeighbours => ["carrick-ladder a_refill_takes_used_pages_first"
+        says "pages that somebody has had"];
+    /// A refill brought two pages, and the CPU gets no bit for the one that stays. So nobody asks for that page.
+    ARefillOfTwoIsntNoted => ["carrick-ladder a_refill_of_two_pages_is_noted"
+        says "one page stays, and nobody would ask for it"];
+    /// A CPU has said that a page is on its way there. Then it fetches some for its pocket, and never says that the first one is back.
+    ARefillHidesTheList => [
+        "carrick-kernel model::marked::many::a_refill_with_something_on_the_list"
+            says "a thread sleeps for ever",
+        "carrick-kernel model::marked::ships::a_refill_with_something_on_the_list"
+            says "a thread sleeps for ever"];
+    /// All that a refused program had is back, and the CPU where its space went has a pocket, and tells nobody.
+    APocketsCpuHidesANote => [
+        "carrick-kernel model::marked::many::a_space_goes_on_a_cpu_with_a_pocket"
+            says "a thread sleeps for ever",
+        "carrick-kernel model::marked::ships::a_space_goes_on_a_cpu_with_a_pocket"
+            says "a thread sleeps for ever"];
+    /// A CPU with a pocket goes to sleep, and something is still on its list. Nobody notices, because only `gives` is looked at.
+    OnlyTheBitSaysWhatIsOnItsWay => ["carrick-ladder a_cpu_with_a_pocket_has_nothing_on_its_way"
+        says "and should stop with"];
     /// Whoever finds no memory uses the stack down to 10.5 KiB to empty the pocket. That's more than a call may need, and less than the kernel
     /// stops at.
     APocketNeedsMuchStack => ["carrick-ladder memory_may_run_out_anywhere" says "fresh at Execve: a thread used"];

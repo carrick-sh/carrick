@@ -350,6 +350,18 @@ impl Row<'_, '_, '_> {
 const RING: Alert = Alert::new(1);
 /// Its role takes note, and waits for something that never comes.
 const SLEEP: Alert = Alert::new(2);
+/// How long a program of [`Does::Calls`] waits, once it has its turn, before it ends itself.
+static EXITS_LATER: AtomicI32 = AtomicI32::new(0);
+/// Which program of [`Does::Calls`] stays in its call until this says [`NOBODY_STAYS`]. Its thread hasn't left yet by then, so whoever ends the
+/// process meanwhile could still change how.
+static WHO_STAYS: AtomicU32 = AtomicU32::new(NOBODY_STAYS);
+const NOBODY_STAYS: u32 = 0;
+const WHO_EXITS: u32 = 1;
+const WHO_DOESNT: u32 = 2;
+/// It has its turn, and exits only after its stay.
+const WHO_IS_ABOUT_TO: u32 = 3;
+/// One stays.
+static HAS_STAYED: AtomicBool = AtomicBool::new(false);
 /// The program of [`Does::Listen`] may still make calls.
 static GOES_ON: AtomicBool = AtomicBool::new(true);
 const WELL: End = End {
@@ -1091,8 +1103,20 @@ impl ThreadRole<Machine> for Role {
         if RUNS_ON.swap(here, Release) == NOWHERE {
             Cpu::alarm(Some(Cpu::now()))
         }
-        if turn().try_now(&mut cx.at, &0).is_some() {
-            cx.end_process(SEVEN)
+        let exits = turn().try_now(&mut cx.at, &0).is_some();
+        let stays = |who| {
+            if WHO_STAYS.load(Acquire) == who {
+                HAS_STAYED.store(true, Release);
+                spin_until(|| WHO_STAYS.load(Acquire) == NOBODY_STAYS)
+            }
+        };
+        if exits {
+            stays(WHO_IS_ABOUT_TO);
+            loiter(EXITS_LATER.load(Relaxed));
+            cx.end_process(SEVEN);
+            stays(WHO_EXITS)
+        } else {
+            stays(WHO_DOESNT)
         }
     }
     fn trouble(&self, _: &mut Cx<'_, Machine>, _: Trouble) {

@@ -1,0 +1,5 @@
+dtrace: system integrity protection is on, some features will not be available
+dtrace: failed to compile script 26_agg_key_mismatch.d: line 1: @a[ ] key #1 is incompatible with prototype:
+	prototype: int
+	      key: string
+exit 1
