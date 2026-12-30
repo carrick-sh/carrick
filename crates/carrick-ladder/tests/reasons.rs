@@ -5,7 +5,7 @@
 //! ```
 use carrick_ladder::{
     frames::{Build, build},
-    reasons::{Found, Mistake, mistakes, stops_in},
+    reasons::{At, Found, Mistake, mistakes, promises, stops_in},
     sources::tests_in,
 };
 use std::path::{Path, PathBuf};
@@ -68,6 +68,8 @@ fn bad(there: Option<u8>, why: Reason) {
     there.unwrap(); //~ this stops, and gives no reason
     todo!(); //~ this stops, and gives no reason
     matches!(there, Some(_) if { assert!(true); true }); //~ hides where it is
+    Option::expect(there, "it is there"); //~ this stops, and gives no reason
+    unsafe { core::hint::unreachable_unchecked() }; //~ this stops, and gives no reason
     vec![unreachable!()]; //~ this stops, and gives no reason
     laid_out(true); //~ only a `const` may ask the compiler
 }
@@ -78,8 +80,17 @@ const ONE: NonZeroU8 = NonZeroU8::new(1).unwrap();
 macro_rules! hides {
     ($it:expr) => { must($it, WHY) }; //~ hides where it is
     () => { panic!("here") }; //~ hides where it is
+    ($it:ident) => { $it.unwrap() }; //~ hides where it is
+    (by name) => { Option::expect(None, "") }; //~ hides where it is
+    (unchecked) => { unsafe { unreachable_unchecked() } }; //~ hides where it is
+    (fn) => { #[track_caller] fn made() {} }; //~ `track_caller` hides where this stops
+    (attribute) => { #[expect(dead_code, reason = "it's no call")] fn made() {} };
     (good) => { $crate::builds_if(true, "yes") };
 }
+#[track_caller] //~ `track_caller` hides where this stops
+fn has_the_place_of_its_caller(table: &[u8]) -> u8 { table[0] }
+#[cfg_attr(debug_assertions, track_caller)] //~ `track_caller` hides where this stops
+fn only_in_a_checked_build() {}
 #[cfg(test)]
 mod tests { fn stops() { panic!() } }
 #[cfg(all(carrick_planted, target_arch = "x86_64"))]
@@ -113,6 +124,55 @@ fn relies(there: Option<u8>) {
     );
 }
 
+/// Rust gives a sum the place where it begins. If an index begins there too, that may be what stops.
+#[test]
+fn an_index_doesnt_pass_for_a_sum() {
+    let mut found = Found::default();
+    found.gives_reasons("crates/example");
+    let text = "fn sums(table: &[u8], one: u8) -> u8 {\n\
+                table[0] + 1;\n\
+                one + table[0];\n\
+                one / one\n\
+                }";
+    found.read("crates/example/src/lib.rs", text).unwrap();
+    let at = |line, column| At {
+        file: "crates/example/src/lib.rs".into(),
+        line,
+        column,
+    };
+    // The kernel can stop at the first sum, at the second one and its index, and at the division.
+    let unknown = found.unknown(&[at(2, 1), at(3, 1), at(3, 7), at(4, 1)].into());
+    let is_named = |at: At| unknown.iter().any(|it| it.starts_with(&format!("{at}: ")));
+    assert!(is_named(at(2, 1)), "an index passes for a sum");
+    assert!(is_named(at(3, 7)), "an index passes");
+    assert_eq!(unknown.len(), 2, "a sum is only listed: {unknown:?}");
+}
+
+/// Whoever promises its reasons is looked at, or it's an error.
+#[test]
+fn no_promise_is_lost() {
+    let says = |linted: &str, promise: &str| promises(&format!("linted = [{linted}]\n{promise}\n"));
+    assert_eq!(
+        says("\"host\", \"guest\"", "gives_reasons = true"),
+        Ok(true)
+    );
+    assert_eq!(says("\"guest\"", "# gives_reasons = true"), Ok(false));
+    assert_eq!(says("\"host\"", ""), Ok(false));
+    for odd in [
+        "gives_reasons=true",
+        "gives_reasons = true # all of them",
+        " gives_reasons = true",
+        "gives_reasons = \"yes\"",
+    ] {
+        assert!(
+            says("\"guest\"", odd).is_err(),
+            "nobody hears of this promise: {odd}"
+        );
+    }
+    let on_the_host = says("\"host\"", "gives_reasons = true");
+    assert!(on_the_host.is_err(), "nobody looks at a crate for the host");
+}
+
 /// Then the same for our own sources, and for the kernel that ships. It prints the whole list.
 #[test]
 fn the_kernel_stops_only_where_somebody_says_why() {
@@ -132,8 +192,9 @@ fn the_kernel_stops_only_where_somebody_says_why() {
     });
     let kernels: Vec<_> = kernels.collect();
     for (cpu, stops) in &kernels {
-        let [ours, reasons, sums] = found.known(stops);
-        println!("{cpu}: of {ours} stops here, {reasons} give a reason, and {sums} are sums");
+        let (reasons, sums) = found.known(stops);
+        println!("{cpu}: {reasons} stops here give a reason, and these are sums or divisions:");
+        sums.iter().for_each(|at| println!("    {at}"));
         let unknown = found.unknown(stops);
         assert!(unknown.is_empty(), "{cpu}: {unknown:#?}");
     }

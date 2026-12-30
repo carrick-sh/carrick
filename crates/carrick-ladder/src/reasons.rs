@@ -6,9 +6,16 @@
 //!
 //! **Then it looks into a built kernel.** Rust keeps the file, the line and the column of each stop there. If one of them isn't in the
 //! list, the reader of the sources has missed something, or the compiler has put a stop where nobody wrote one. A sum that may run over is
-//! such a stop too. Those are only counted for now.
+//! such a stop too, and so is a division by 0. Those are only listed for now.
 //!
-//! **What it doesn't see,** so the reviewer has to: whether a reason is true, and whatever stops inside Rust's own library.
+//! **What it doesn't see,** so the reviewer has to:
+//! - whether a reason is true,
+//! - whatever stops inside Rust's own library, if Rust keeps the library's place and not ours,
+//! - a function of the library that stops, if a sum begins with its call, as in `Duration::from_nanos_u128(x) + y`. Rust gives both one
+//!   place, so it passes for the sum,
+//! - one that is handed on by its name, as in `.map(Option::unwrap)`: Rust keeps a place in the library,
+//! - an index in a macro's own text, if only a crate without the promise uses that macro: Rust keeps the place where it's used,
+//! - what `unsafe` code promises the compiler. If that isn't true, nothing stops. Only `unreachable_unchecked` is refused.
 #![expect(
     clippy::wildcard_enum_match_arm,
     reason = "Rust's grammar has many more cases than this looks for"
@@ -33,7 +40,7 @@ use syn::{
 /// The functions that stop, by either form of their names.
 const STOPS: [&str; 3] = ["stop", "check", "must"];
 /// They stop too, and give no reason.
-const OTHER_WAYS: [&str; 11] = [
+const OTHER_WAYS: [&str; 10] = [
     "panic",
     "assert",
     "assert_eq",
@@ -44,8 +51,11 @@ const OTHER_WAYS: [&str; 11] = [
     "todo",
     "unimplemented",
     "unreachable",
-    "unreachable_unchecked",
 ];
+/// So do these methods.
+const METHODS: [&str; 4] = ["unwrap", "expect", "unwrap_err", "expect_err"];
+/// What the compiler takes for a place where nobody ever comes. If somebody does, the kernel doesn't even stop.
+const UNCHECKED: &str = "unreachable_unchecked";
 /// Where the functions themselves are.
 const HOW_TO_STOP: [&str; 2] = [
     "crates/carrick-wire/src/reason.rs",
@@ -92,8 +102,10 @@ pub struct Mistake {
 pub struct Found {
     places: BTreeMap<At, Why>,
     laws: Vec<Law>,
-    /// Sums that may run over. The compiler knows which of them can't.
+    /// Sums that may run over, and divisions. The compiler knows which of them can't stop.
     sums: BTreeSet<At>,
+    /// Where an index begins. If a sum begins with it, Rust gives both one place, and nobody can tell which of them stops.
+    indexes: BTreeSet<At>,
     /// `crates/carrick-wire/`, for each crate that gives its reasons.
     done: Vec<String>,
     /// What is wrong already.
@@ -133,11 +145,8 @@ impl Found {
         for package in entries(&root.join("crates")).map_err(|why| why.to_string())? {
             let says = package.join("Cargo.toml");
             let says = fs::read_to_string(&says).map_err(|why| format!("{says:?}: {why}"))?;
-            let linted = says.lines().find(|line| line.starts_with("linted = "));
-            let runs_in_a_guest = ["\"guest\"", "\"kernel\"", "\"leaf\"", "\"personality\""];
-            let is_guest = linted.is_some_and(|it| runs_in_a_guest.iter().any(|w| it.contains(w)));
-            let is_done = says.lines().any(|line| line == "gives_reasons = true");
-            if !is_guest {
+            let is_done = promises(&says).map_err(|why| format!("{}: {why}", package.display()))?;
+            if !is_guest(&says) {
                 continue;
             }
             let name = |path: &Path| {
@@ -216,7 +225,7 @@ impl Found {
     /// Those stops of a built kernel that nobody gives a reason for, in the crates that give theirs.
     pub fn unknown(&self, stops: &BTreeSet<At>) -> Vec<String> {
         let ours = stops.iter().filter(|at| self.is_done(at));
-        let unknown = ours.filter(|at| !self.places.contains_key(at) && !self.sums.contains(at));
+        let unknown = ours.filter(|at| !self.places.contains_key(at) && !self.is_sum(at));
         unknown
             .filter(|_| !wrong!(NobodyLooksIntoTheKernel))
             .map(|at| format!("{at}: the kernel can stop here, and nobody says why it doesn't"))
@@ -226,13 +235,16 @@ impl Found {
     fn is_done(&self, at: &At) -> bool {
         self.done.iter().any(|its| at.file.starts_with(its))
     }
-    /// How many of these stops are in crates that give their reasons, how many of those are in the list, and how many are sums.
-    pub fn known(&self, stops: &BTreeSet<At>) -> [usize; 3] {
-        let ours: Vec<_> = stops.iter().filter(|at| self.is_done(at)).collect();
-        let listed = ours.iter().filter(|at| self.places.contains_key(at));
-        let is_sum = |at: &&&At| self.sums.contains(at) && !self.places.contains_key(at);
-        let sums = ours.iter().filter(is_sum);
-        [ours.len(), listed.count(), sums.count()]
+    /// Can only a sum or a division stop there?
+    fn is_sum(&self, at: &At) -> bool {
+        self.sums.contains(at) && (!self.indexes.contains(at) || wrong!(AnIndexPassesForASum))
+    }
+    /// How many of these stops give a reason, in the crates that give theirs, and all those that are sums or divisions.
+    pub fn known<'a>(&self, stops: &'a BTreeSet<At>) -> (usize, Vec<&'a At>) {
+        let ours = stops.iter().filter(|at| self.is_done(at));
+        let (listed, others): (Vec<_>, Vec<_>) = ours.partition(|at| self.places.contains_key(at));
+        let sums = others.into_iter().filter(|at| self.is_sum(at));
+        (listed.len(), sums.collect())
     }
     /// Takes the reason at the first of these stops away, as if the reader had missed it.
     pub fn forget_one(&mut self, stops: &BTreeSet<At>) -> Option<At> {
@@ -241,6 +253,33 @@ impl Found {
         self.places.remove(one);
         Some(one.clone())
     }
+}
+/// Is it linted as code that runs in a guest?
+fn is_guest(manifest: &str) -> bool {
+    let linted = manifest.lines().find(|line| line.starts_with("linted = "));
+    let runs_in_a_guest = ["\"guest\"", "\"kernel\"", "\"leaf\"", "\"personality\""];
+    linted.is_some_and(|it| runs_in_a_guest.iter().any(|word| it.contains(word)))
+}
+/// Does the crate with this `Cargo.toml` promise a reason for each stop?
+///
+/// # Errors
+/// If it says so in another way than all others, or if nobody would look at it.
+pub fn promises(manifest: &str) -> Result<bool, String> {
+    let is_comment = |line: &&str| line.trim_start().starts_with('#');
+    let mut lines = manifest.lines().filter(|line| !is_comment(line));
+    let Some(line) = lines.find(|line| line.contains("gives_reasons")) else {
+        return Ok(false);
+    };
+    if line != "gives_reasons = true" {
+        return match wrong!(AnOddPromiseIsNone) {
+            true => Ok(false),
+            false => Err(format!("write `gives_reasons = true`, and not `{line}`")),
+        };
+    }
+    if !is_guest(manifest) {
+        return Err("it gives its reasons, and isn't linted as guest code, so nobody looks".into());
+    }
+    Ok(true)
 }
 impl Law {
     /// Is what shows it there, and does it say the same?
@@ -434,33 +473,43 @@ impl Reader<'_> {
     }
     /// Those that stop, in text that is no expression, such as a macro's own.
     fn tokens(&mut self, tokens: TokenStream) {
-        let mut before = String::new();
+        const HIDES: &str = "a macro has a stop in it, and hides where it is";
+        // The last name, and the sign before it.
+        let mut before = (None, String::new());
         for token in tokens {
             match token {
                 TokenTree::Group(group) => {
-                    let stops = STOPS.contains(&before.as_str())
-                        && group.delimiter() == Delimiter::Parenthesis;
-                    if stops {
-                        self.refuse(
-                            group.span(),
-                            "a macro has a stop in it, and hides where it is",
-                        )
+                    let (sign, name) = mem::take(&mut before);
+                    let name = name.as_str();
+                    // `expect` is an attribute too.
+                    let is_method = matches!(sign, Some('.' | ':')) && METHODS.contains(&name);
+                    let stops = STOPS.contains(&name) || name == UNCHECKED || is_method;
+                    if stops && group.delimiter() == Delimiter::Parenthesis {
+                        self.refuse(group.span(), HIDES)
                     }
-                    self.tokens(group.stream());
-                    before.clear()
+                    self.tokens(group.stream())
                 }
-                TokenTree::Punct(sign) if sign.as_char() == '!' => {
-                    if OTHER_WAYS.contains(&before.as_str()) {
-                        self.refuse(
-                            sign.span(),
-                            "a macro has a stop in it, and hides where it is",
-                        )
+                TokenTree::Punct(sign) => {
+                    let (_, name) = mem::take(&mut before);
+                    if sign.as_char() == '!' && OTHER_WAYS.contains(&name.as_str()) {
+                        self.refuse(sign.span(), HIDES)
                     }
-                    before.clear()
+                    before.0 = Some(sign.as_char())
                 }
-                TokenTree::Ident(name) => before = name.to_string(),
-                _ => before.clear(),
+                TokenTree::Ident(name) => {
+                    if name == "track_caller" {
+                        self.keeps_the_callers_place(name.span())
+                    }
+                    before.1 = name.to_string();
+                }
+                _ => before = (None, String::new()),
             }
+        }
+    }
+    /// Then a stop in it has the place of whoever calls it. If that is in a crate without the promise, nobody asks for its reason.
+    fn keeps_the_callers_place(&mut self, span: Span) {
+        if self.is_done && !wrong!(TheCallersPlaceWillDo) {
+            self.refuse(span, "`track_caller` hides where this stops")
         }
     }
 }
@@ -474,6 +523,15 @@ fn is_called(call: &syn::ExprCall, its: &str) -> bool {
     name(call).is_some_and(|name| name == its)
 }
 impl<'ast> Visit<'ast> for Reader<'_> {
+    fn visit_attribute(&mut self, attribute: &'ast Attribute) {
+        if attribute.path().is_ident("track_caller") {
+            self.keeps_the_callers_place(attribute.path().span())
+        } else if attribute.path().is_ident("cfg_attr")
+            && let Meta::List(list) = &attribute.meta
+        {
+            self.tokens(list.tokens.clone())
+        }
+    }
     fn visit_item(&mut self, item: &'ast Item) {
         let attributes = match item {
             Item::Const(it) => &it.attrs,
@@ -562,6 +620,10 @@ impl<'ast> Visit<'ast> for Reader<'_> {
                 .take(others)
                 .for_each(|it| self.visit_expr(it));
         }
+        let stops = name == UNCHECKED || METHODS.contains(&name.as_str());
+        if self.is_done && !self.in_const && stops {
+            self.refuse(call.func.span(), "this stops, and gives no reason")
+        }
         match name.as_str() {
             "because" => self.refuse(
                 call.span(),
@@ -576,8 +638,7 @@ impl<'ast> Visit<'ast> for Reader<'_> {
         visit::visit_expr_call(self, call)
     }
     fn visit_expr_method_call(&mut self, call: &'ast syn::ExprMethodCall) {
-        let stops = ["unwrap", "expect", "unwrap_err", "expect_err"];
-        if self.is_done && !self.in_const && stops.iter().any(|it| call.method == it) {
+        if self.is_done && !self.in_const && METHODS.iter().any(|it| call.method == it) {
             self.refuse(call.method.span(), "this stops, and gives no reason")
         }
         visit::visit_expr_method_call(self, call)
@@ -605,6 +666,10 @@ impl<'ast> Visit<'ast> for Reader<'_> {
             self.found.sums.insert(self.at(sum.span()));
         }
         visit::visit_expr_binary(self, sum)
+    }
+    fn visit_expr_index(&mut self, index: &'ast syn::ExprIndex) {
+        self.found.indexes.insert(self.at(index.span()));
+        visit::visit_expr_index(self, index)
     }
     fn visit_expr_unary(&mut self, it: &'ast syn::ExprUnary) {
         if matches!(it.op, syn::UnOp::Neg(_)) {

@@ -201,15 +201,14 @@ macro_rules! mistakes {
 /// const BOTH: &[carrick_wire::Planted] = carrick_wire::not_joined(&[&[], &[]]);
 /// ```
 pub const fn not_joined(list: &'static [&'static [Planted]]) -> &'static [Planted] {
-    let (all, others) = match list {
-        [all, others @ ..] => (*all, others),
-        [] => (&[] as &[_], list),
-    };
     crate::builds_if(
-        others.is_empty(),
+        list.len() == 1,
         "this list joins others itself: join those here instead",
     );
-    all
+    match list {
+        [all, ..] => all,
+        [] => &[],
+    }
 }
 
 /// The mistakes of a crate that has a list for each part of its code. [`wrong!`](crate::wrong!) finds a name in any of

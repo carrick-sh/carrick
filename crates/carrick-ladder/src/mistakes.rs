@@ -859,6 +859,12 @@ carrick_wire::mistakes! {
     AStopNeedsNoReason => ["carrick-ladder every_stop_gives_a_reason" says "this stop gives no reason"];
     /// Somebody stops with `todo!` or `assert!`.
     OtherWaysToStopPass => ["carrick-ladder every_stop_gives_a_reason" says "this stops, and gives no reason"];
+    /// An index that may stop the kernel has the same place as the sum that begins with it, and is taken for one.
+    AnIndexPassesForASum => ["carrick-ladder an_index_doesnt_pass_for_a_sum" says "an index passes for a sum"];
+    /// A function has `track_caller`, so the kernel has the place of its caller and not of its stop.
+    TheCallersPlaceWillDo => ["carrick-ladder every_stop_gives_a_reason" says "`track_caller` hides where this stops"];
+    /// A crate writes its promise a little differently, and is left out without a word.
+    AnOddPromiseIsNone => ["carrick-ladder no_promise_is_lost" says "nobody hears of this promise"];
     /// The kernel can stop at a place that the reader of the sources has missed.
     NobodyLooksIntoTheKernel => ["carrick-ladder the_kernel_stops_only_where_somebody_says_why"
         says "nobody misses the reason at"];
