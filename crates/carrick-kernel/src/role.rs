@@ -4,8 +4,8 @@ use crate::{
     AllIdle, ClockFace, ClockPage, ClockPages, Cx, Exiting, Finding, LastOut, Secret, StallReport,
     Stream, random::Random,
 };
-use carrick_arch::{Access, Trap, UserFault, UserVa};
-use carrick_mem::{Bytes, ImageBytes, Ref, Sys, TakeError};
+use carrick_arch::{Access, Cause, Trap, UserFault, UserVa};
+use carrick_mem::{Bytes, ImageBytes, NoAccess, Ref, Sys, TakeError};
 use carrick_sync::{Alerts, At, Top};
 use carrick_wire::{
     Atomics, Cursor, End, MAX_PERSONALITIES, PersonalityName, StartError, must, wrong,
@@ -18,12 +18,12 @@ pub trait ThreadRole<S: Sys>: Send + Sync {
     /// [`process`](Cx::process) and its [`thread`](Cx::thread) here. For a copy, [`ForkReady::commit`](crate::ForkReady::commit)
     /// gives out both.
     fn begins(&self, _: &mut Cx<'_, S>) {}
-    /// Puts the program of a launch into its process, on the first thread, which then enters user mode. Only that one's role is
-    /// ever asked. If nothing may run, it says why.
+    /// Puts a program into its new process, on the first thread, which then enters user mode. Only that one's role is
+    /// ever asked. If nothing may run, it says why. The bytes that say what to load are gone once it is over.
     ///
     /// The vector state and the thread pointer are those after a reset when this begins, and the program begins with whatever
     /// [`Cx::extra`] makes of them here.
-    fn load(&self, cx: &mut Cx<'_, S>, what: &Launch<S>) -> Result<(), StartError>;
+    fn load(&self, cx: &mut Cx<'_, S>, payload: &Bytes<S>) -> Result<(), StartError>;
     /// Every call from every thread comes here (DOOR). `imm` is the number in the instruction.
     ///
     /// Bare: the number in the CPU's instruction, which Linux never looks at.
@@ -250,8 +250,8 @@ impl<S: Sys> Kinds<S> {
     }
 }
 
+/// What a launch asks a personality for: [`Personality::admit`].
 pub struct Launch<S: Sys> {
-    pub personality: PersonalityName,
     /// Only the personality reads it. It's gone once the program has loaded, unless a role keeps it.
     pub payload: Ref<Bytes<S>>,
     /// Standard input, output and error. `None` is an output that nobody wants. A program that writes there
@@ -288,17 +288,19 @@ impl LeftAt {
 /// A fault that the core couldn't resolve.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Trouble {
-    /// Nothing is mapped there, or the mapping doesn't allow it.
     Memory {
         va: UserVa,
         access: Access,
+        why: NoAccess,
+        cause: Cause,
     },
     /// It may do that there, but what is mapped has no such page: [`TouchError::PastTheEnd`](carrick_mem::TouchError).
     PastTheEnd {
         va: UserVa,
         access: Access,
+        cause: Cause,
     },
-    Cpu(UserFault),
+    Cpu(UserFault, Cause),
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Ask {

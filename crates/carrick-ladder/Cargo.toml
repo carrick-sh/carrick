@@ -47,6 +47,9 @@ carrick-wire.workspace = true
 carrick-cpu-arm64.workspace = true
 carrick-cpu-model.workspace = true
 carrick-cpu-x86.workspace = true
+# For its list of mistakes.
+carrick-d.workspace = true
+carrick-frames.workspace = true
 carrick-hvf.workspace = true
 # For its list of mistakes.
 carrick-inspect.workspace = true
@@ -57,6 +60,7 @@ carrick-linux.workspace = true
 carrick-machine.workspace = true
 # For its list of mistakes.
 carrick-oci.workspace = true
+carrick-pack.workspace = true
 carrick-soft.workspace = true
 carrick-soft-arm64.workspace = true
 carrick-soft-x86.workspace = true

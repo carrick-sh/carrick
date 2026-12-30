@@ -156,7 +156,7 @@ pub const RUN: [Part; 12] = [
     },
     // It took the part with `line` to its limit. Alone it takes six minutes.
     Part {
-        files: &[ladder("exec"), ladder("slice3")],
+        files: &[ladder("exec"), ladder("slice3"), ladder("stress")],
         long: &[],
         libraries: &[],
     },
@@ -167,6 +167,10 @@ pub const RUN: [Part; 12] = [
             (
                 ladder("children"),
                 "nothing_is_left_after_two_thousand_children",
+            ),
+            (
+                ladder("children"),
+                "nothing_is_left_after_two_thousand_clones",
             ),
             (
                 ladder("forms"),
@@ -215,6 +219,10 @@ pub const WANTS_ANSWERS: &[(TestFile, &str)] = &[
     (
         ladder("whole_stacks"),
         "at_the_cpus::whoever_waits_for_the_lock_has_a_name",
+    ),
+    (
+        ladder("whole_stacks"),
+        "at_the_cpus::scripts_say_who_waits_on_a_running_machine",
     ),
 ];
 
@@ -338,6 +346,7 @@ pub const NO_MACHINE: &[TestFile] = &[
     ladder("ask_linux"),
     ladder("bare"),
     ladder("container"),
+    ladder("d_scripts"),
     ladder("fake_cpu"),
     ladder("fake_kernel"),
     ladder("fake_linux"),
@@ -352,6 +361,7 @@ pub const NO_MACHINE: &[TestFile] = &[
     ladder("frames"),
     ladder("habits"),
     ladder("inputs"),
+    ladder("inside"),
     ladder("interface"),
     ladder("jobs"),
     ladder("last_count"),
@@ -359,6 +369,8 @@ pub const NO_MACHINE: &[TestFile] = &[
     ladder("limits"),
     ladder("long_calls"),
     ladder("native"),
+    // The job `only-builds-arm64` runs it there.
+    ladder("only_builds"),
     ladder("plant"),
     ladder("soft_arm64"),
     ladder("soft_x86"),

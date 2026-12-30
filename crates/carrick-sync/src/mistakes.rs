@@ -120,6 +120,12 @@ carrick_wire::mistakes! {
     OneHoldLooksAtAll => [
         "carrick-sync gate::looks::a_walk_goes_on_where_it_stopped" says "one hold looks at",
         "carrick-ladder futexes::a_hold_looks_at_a_few_sleepers" says "one hold looks at"];
+    /// Two walks share a hold, and each looks at as many as the hold may. So a wake at two keys holds everybody up twice as long.
+    EachWalkHasItsOwnLooks => [
+        "carrick-sync gate::looks::two_walks_share_what_a_hold_may_look_at" says "looks of the first hold"];
+    /// A walk looks at whoever waits for the turn too, before it comes to the crowd.
+    AWalkBeginsAtTheLine => [
+        "carrick-sync gate::looks::two_walks_share_what_a_hold_may_look_at" says "a walk looks at the line"];
     /// Whoever waits for a turn stands behind the crowd. So nobody ever gives it the turn, because nobody looks there.
     TheLineIsBehindTheCrowd => [
         "carrick-sync gate::looks::nobody_looks_at_the_crowd" says "I2: somebody waits for what is there"];
@@ -179,12 +185,24 @@ carrick_wire::mistakes! {
     /// Waiting on several, leaves only the gate that won.
     AnyStays => ["carrick-sync model::threads::many::any"
         says "I6: a waiter went away while it was in a queue"];
+    /// A thread that waits for several lines up, and nobody hears that somebody waits for this.
+    AWatchAsksNobody => ["carrick-sync model::threads::many::whoever_lines_up_among_several_is_heard"
+        says "I2: somebody waits for what is there"];
+    /// Waiting on several, a thread hears only of the first.
+    OnlyTheFirstIsJoined => ["carrick-kernel model::pipes::many::one_thread_at_two_pipes"
+        says "a thread sleeps for ever",
+        "carrick-ladder poll_lists::a_poll_of_several_sleeps_until_one_comes" says "the last one's bytes come",
+        "carrick-ladder poll_lists::a_poll_of_very_many_sleeps_until_one_comes" says "how it ended"];
+    /// Waiting on many, a thread keeps its CPU until it has gone through all of them.
+    ALongWaitKeepsItsCpu => ["carrick-sync model::threads::many::a_long_wait_gives_way"
+        says "how often a long wait gives way"];
     /// `wait_any` lets an alert hide a ready gate.
     AnyRefusedBlind => ["carrick-sync model::threads::many::any_ready_and_signalled"
         says "a pending signal hid a ready descriptor"];
     /// Waiting on several, a kill is only noted.
     AnyIgnoresAKill => ["carrick-sync model::threads::many::any_killed"
-        says "a thread sleeps for ever"];
+        says "a thread sleeps for ever",
+        "carrick-ladder poll_lists::whoever_polls_several_is_killed" says "a wait takes them in the order"];
     /// A thread waits in several places. The idle check goes by the last one that it looks at.
     TheLastPlaceDecides => ["carrick-sync model::threads::many::idle_check"
         says "nobody saw that a wake was lost"];

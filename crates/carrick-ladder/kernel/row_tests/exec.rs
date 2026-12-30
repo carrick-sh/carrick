@@ -356,7 +356,7 @@ impl Pooled for ExecThread {
     fn last(&mut self, _: &mut At<'_, Drain>) {}
 }
 impl ThreadRole<Machine> for ExecThread {
-    fn load(&self, cx: &mut Cx<'_, Machine>, _: &Launch<Machine>) -> Result<(), StartError> {
+    fn load(&self, cx: &mut Cx<'_, Machine>, _: &Bytes<Machine>) -> Result<(), StartError> {
         if self.does == Execs::KeepsItsCpu {
             keeps_no_memory(cx);
             STEP.store(1, Release);

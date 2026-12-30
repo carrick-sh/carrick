@@ -43,7 +43,7 @@ use carrick_ladder::{
     images::Official,
     native::{Linux, RecordStatus},
     programs::{self, Finds, Rounds, Runs, Spec, Starts, TIMES, TargetArch, Timed},
-    run::{launch, launch_timed, status},
+    run::{ANSWERS, launch, launch_timed, status},
     times::{
         self, Alone, Answer, Asked, Calls, InDocker, MEMORY, Measured, OnCarrick, Right, Run,
         Setting, TURNS, by_turns, commit_of, cpu_time, has_small_pages, judge_for, timed,
@@ -160,7 +160,7 @@ Where that has `seccomp`, and not `unconfined`, Linux looks at each of their cal
     // Or somebody without KVM would hear of that only after Docker's first turn.
     let first = machine(&kernel, &side).start(LIMIT);
     let first = first.map_err(|why| format!("carrick can't start a machine here: {why}"))?;
-    let halted = first.shutdown(Duration::ZERO);
+    let halted = first.shutdown(Duration::ZERO, ANSWERS.time());
     halted.map_err(|why| format!("carrick's first machine doesn't halt: {why}"))?;
 
     let images = Images::new(side.clone(), &programs);
@@ -356,7 +356,9 @@ fn once_on_carrick(kernel: &System, timed: &Timed, side: &SideCpus, has_been: Ha
     let output = output.expect("it runs");
     let refused = machine.entry_refusals();
     let calls = Calls(machine.count_so_far(Count::Call) - before);
-    machine.shutdown(Duration::ZERO).expect("every CPU halts");
+    machine
+        .shutdown(Duration::ZERO, ANSWERS.time())
+        .expect("every CPU halts");
     Once {
         took,
         cpu,

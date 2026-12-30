@@ -1,0 +1,44 @@
+{
+  "program": "epolletpipeeof",
+  "arch": "aarch64",
+  "program_sha256": "40bd4ed0bf8f997dc6e290da4e0da04fa411d3814496cc5fdbedef07f2c4a560",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 97,
+  "stdout_sha256": "0be72c72e21a7e94347dd557aca509e5132164d6c8ea597a118173ff4a35d221",
+  "stdout": "woke_on_first_write=true\nwoke_on_writer_close=true\nreported_in_or_hup=true\nread_returns_eof=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "36dac32f39014b49f53388d79d2ccb0ec53d650c6ecc290a8127ec069065a7cb",
+    "noticed": [
+      20,
+      21,
+      22,
+      25,
+      57,
+      59,
+      63,
+      64,
+      73,
+      134,
+      222,
+      226
+    ],
+    "unnoticed": [
+      96,
+      132,
+      135,
+      214,
+      215
+    ]
+  }
+}

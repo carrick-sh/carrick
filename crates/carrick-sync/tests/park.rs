@@ -151,6 +151,7 @@ unsafe impl Platform for Os {
     fn time_was_set(_: &Timers<Self>, _: AlarmIs) {
         unreachable!("nobody has a deadline")
     }
+    fn pauses_in_a_wait(_: &mut At<'_, Top>) {}
     fn try_again(_: u32) -> bool {
         unreachable!("nobody wants a sleeping lock")
     }

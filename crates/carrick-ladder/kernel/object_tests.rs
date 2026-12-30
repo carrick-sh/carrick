@@ -420,7 +420,10 @@ fn what_is_left_shows_the_same_pages(cx: &mut Cx) {
     }
     Active::with(cx, &parent, |cx, space| {
         let no = write(cx, space, place(3), 9);
-        assert!(matches!(no, Err(TouchError::Fault)), "it may only be read")
+        assert!(
+            matches!(no, Err(TouchError::Fault(_))),
+            "it may only be read"
+        )
     });
     let one = |cx: &mut Cx, space: &Space, first: usize, pages: usize| {
         let all = first_in(cx, space, range(place(first), pages)).expect("it's mapped");
@@ -494,7 +497,7 @@ fn shared_memory_goes_elsewhere(cx: &mut Cx) {
         for (page, why) in [(1, "it has moved"), (AGAIN + 4, "behind the object")] {
             let no = read(cx, space, place(page));
             let is_right = match no {
-                Err(TouchError::Fault) => page == 1,
+                Err(TouchError::Fault(_)) => page == 1,
                 Err(TouchError::PastTheEnd) => page != 1,
                 Ok(_) | Err(TouchError::Killed(_) | TouchError::NoMemory) => false,
             };

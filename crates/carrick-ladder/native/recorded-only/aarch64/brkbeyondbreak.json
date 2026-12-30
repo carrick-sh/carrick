@@ -1,0 +1,40 @@
+{
+  "program": "brkbeyondbreak",
+  "arch": "aarch64",
+  "program_sha256": "540d73b0b2d78d834e3de009015359578ba9162a61c0d3e5846951fe25a0d622",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 965,
+  "stdout_sha256": "196d28bfc98d58fe2d6548f33a6d1191b42194566b6b079e3cf76461be38474c",
+  "stdout": "brk_moves=true written=true\nsame_page_read signal=0 code=0\nsame_page_write signal=0 code=0\nsame_page_exec signal=11 code=2\nnext_page_read signal=11 code=1\nnext_page_write signal=11 code=1\nnext_page_exec signal=11 code=1\nafter_shrink_read signal=11 code=1\nafter_shrink_write signal=11 code=1\nafter_shrink_exec signal=11 code=1\nregrown_zero=true\nchild_inside_read=true\nchild_beyond_faults=true\nchild_shrunk_faults=true\nparent_read signal=0 code=0\nexec_fill=true\nafter_exec_next_page_read signal=11 code=1\nafter_exec_next_page_write signal=11 code=1\nafter_exec_next_page_exec signal=11 code=1\nafter_exec_plus_64k_read signal=11 code=1\nafter_exec_plus_64k_write signal=11 code=1\nafter_exec_plus_64k_exec signal=11 code=1\nafter_exec_plus_1m_read signal=11 code=1\nafter_exec_plus_1m_write signal=11 code=1\nafter_exec_plus_1m_exec signal=11 code=1\nafter_exec_plus_3m_read signal=11 code=1\nafter_exec_plus_3m_write signal=11 code=1\nafter_exec_plus_3m_exec signal=11 code=1\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "6814914d96e7b249be34c94e83b13cd9094df99e67c85eb18577f1b80f803c6d",
+    "noticed": [
+      64,
+      73,
+      134,
+      214,
+      220,
+      221,
+      222,
+      226,
+      260
+    ],
+    "unnoticed": [
+      96,
+      132,
+      135,
+      215
+    ]
+  }
+}

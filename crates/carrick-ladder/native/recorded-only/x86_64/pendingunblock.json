@@ -1,0 +1,39 @@
+{
+  "program": "pendingunblock",
+  "arch": "x86_64",
+  "program_sha256": "ce1d027241844f8baadeab6abc367e4d114f714c61e76c02987a4597773d0687",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 62,
+  "stdout_sha256": "1aa9acb5f5e79409722ff407194ae54badeadff19d51843d71fb9fa61e1458d3",
+  "stdout": "standard_coalesced_to_one=true\nrealtime_queued_all_three=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "d7e567504703a24b1b0e1d22df80afdfb3deaa846fc5c1ea3d4199f118de5219",
+    "noticed": [
+      1,
+      7,
+      9,
+      10,
+      13,
+      14,
+      158,
+      200,
+      218
+    ],
+    "unnoticed": [
+      11,
+      12,
+      131
+    ]
+  }
+}

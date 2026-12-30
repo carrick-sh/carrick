@@ -36,8 +36,10 @@ pub use tables::*;
 pub use tally::*;
 pub use transfer::*;
 
-use carrick_arch::{Arch, Pages};
+use carrick_arch::{Arch, OwnerCount, Pages};
 use carrick_sync::{At, ChangeL, Current, Drain, Platform};
+#[cfg(carrick_planted)]
+use carrick_wire::ForAPage;
 use carrick_wire::{Count, Doing, Noted, Ticks};
 use core::sync::atomic::Ordering::SeqCst;
 
@@ -85,6 +87,9 @@ pub trait Sys: Platform {
     fn is_about_nothing() {}
     /// For the same tests: this has happened to the running thread.
     fn notes(_: Noted) {}
+    /// For the same tests: the running thread does this for a page that its program needs.
+    #[cfg(carrick_planted)]
+    fn for_a_page(_: ForAPage) {}
     /// For the same tests: the running thread has just lacked memory, and is to stay there until somebody else has ended its process.
     fn stays_for_a_kill() -> bool {
         false
@@ -135,8 +140,8 @@ pub trait Sys: Platform {
     fn looks_at_the_work(_: &mut At<'_, Drain>) -> Option<Ticks> {
         None
     }
-    /// Called between releasing `HeapL` after a [`Pocket`] refill and storing the remaining frames
-    /// in the CPU's pocket, so the loom model can force the mid-refill interleaving.
+    /// Called between releasing `HeapL` after a [`Pocket`] refill and the CPU's own mark that it has
+    /// one, so the loom model can force the mid-refill interleaving.
     fn before_pocket_fill() {}
     /// Called right after `Space::duplicate_with` finishes copying memory and before its closure
     /// runs, so tests on a fake CPU can stop at that boundary.
@@ -158,6 +163,10 @@ pub trait Sys: Platform {
     ///
     /// Bare: a count of threads told in one hold.
     fn told_in_one_hold(_count: usize) {}
+    /// See `Arch::fewer_owners`.
+    fn fewer_owners() -> Option<OwnerCount> {
+        None
+    }
     /// Drives a host page wait so fatal signals (not just kills) end it while caught signals leave
     /// the wait running and stay pending for the way out. Only present in planted builds until
     /// slice 9 brings real host-backed page waits.

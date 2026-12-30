@@ -27,6 +27,7 @@
 //! | several threads in one process: one that comes, one that goes, an end, and one that wants to be alone (`SLICE4.md` 5, 1 to 9) | `threads.rs` |
 //! | a sleep that ends at another CPU, beside a page that shows the time (#5402) | `clock_page.rs` |
 //! | somebody waits until a process has used so much CPU time, beside CPUs that look, ring, begin and end a turn (`SLICE5.md` 5.8 b) | `bells.rs` |
+//! | a process that begins empty inside a container, beside a kill of its maker or of itself, and the container's end (#5219) | `inside.rs` |
 //! | the one place that picks who ends when memory runs out, before its code (#4980) | `picks.rs` |
 //! | a page that comes back into its CPU's pocket, beside somebody who wants memory (#5401) | `pockets.rs` |
 //! | threads that have to stand still: two halts, one that comes or goes meanwhile, a kill (`SLICE5.md` 5.5) | `halts.rs` |
@@ -89,6 +90,8 @@ mod halts;
 #[cfg(test)]
 mod heap;
 #[cfg(test)]
+mod inside;
+#[cfg(test)]
 #[path = "../../../carrick-guest-linux/tests/model/instead.rs"]
 mod instead;
 #[cfg(test)]
@@ -100,6 +103,8 @@ mod lends;
 #[expect(dead_code, reason = "no scenario asks about a process")]
 mod linux_family;
 pub mod machine;
+#[cfg(test)]
+mod marked;
 #[cfg(test)]
 mod memory;
 #[cfg(test)]

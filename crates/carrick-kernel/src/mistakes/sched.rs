@@ -67,9 +67,9 @@ carrick_wire::mistakes! {
     /// The same, but the kernel thinks that it has moved the alarm. Only a clock shows that.
     AnEarlierAlarmIsOnlyNoted => ["carrick-ladder an_earlier_time_moves_the_alarm"
         says "an earlier time waited for the later alarm"];
-    /// The clock has let an object go, and the CPU sleeps before it has told it.
+    /// The clock has let an object go, and the CPU sleeps before it has told it. Its list isn't empty then, and the check before the sleep sees that.
     IdleSleepsOnErrands => ["carrick-ladder a_wait_ends_in_time_on_an_idle_cpu"
-        says "an object waits for nothing: it was granted, and it never ran"];
+        says "a CPU goes on, and memory is still on its way there"];
     /// An idle CPU keeps the last space that it had, and all its memory, though the process is long gone.
     IdleKeepsItsSpace => ["carrick-ladder an_idle_cpu_keeps_no_space" says "an idle CPU keeps a program's space"];
     /// A CPU takes a thread, and keeps the space of the one before it.
@@ -198,7 +198,8 @@ carrick_wire::mistakes! {
             says "a killed program waits for programs that compute"];
     /// Whoever has let go of the kernel's lock still seems to have it. So a call that sleeps meets the next one, which only comes
     /// after it.
-    TheLastOneStillHasTheLock => ["carrick-ladder storm" says "only one process waits"];
+    TheLastOneStillHasTheLock => ["carrick-ladder whoever_has_let_go_of_the_lock_hasnt_got_it"
+        says "it has noted somebody who has let go"];
     /// Whoever takes an object's lock doesn't ask whether another CPU looks at everything just then. So it may change the object meanwhile.
     AnObjectsLockSkipsTheChecker => ["carrick-ladder whoever_takes_an_objects_lock_asks_for_a_check"
         says "a CPU has left, and another one looks at everything, and changes an object"];

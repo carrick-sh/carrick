@@ -86,6 +86,12 @@ pub trait State: Send + 'static {
     fn ready_for_audit(&self, shared: &Self::Shared, want: &Self::Want) -> bool {
         self.ready(shared, want)
     }
+    /// Somebody waits for this from now on, in the hold in which they line up. True if that has changed something, so that somebody else may
+    /// go: whoever fetches what they wait for sleeps at the same gate. **Never true for nothing:** the gate then looks at its whole queue, and
+    /// that costs the square of its length if everybody who lines up says so.
+    fn comes(&mut self, _want: &Self::Want) -> bool {
+        false
+    }
     /// Nobody who still waits can be `ready` any more, whatever it wants. Then nobody looks at the rest of the queue.
     /// Only builds with debug assertions notice a state that says it too early; in others it is a silent lost wake-up.
     fn is_over(&self) -> bool {
@@ -214,7 +220,8 @@ impl<T: State, L: Spin, P: Platform> Waiting<T, L, P> {
         T::FIFO && self.queue.first().is_some_and(|f| ptr::eq(f, place))
     }
 
-    /// Joins the queue: sorted by deadline for [`Clock`], and at the back for everything else.
+    /// Joins the queue: sorted by deadline for [`Clock`], and at the back for everything else. True if somebody else may go because of that:
+    /// [`State::comes`]. Every hold settles at its end, so only [`hold_raw`](Gate::hold_raw) needs to know.
     ///
     /// # Safety
     /// `place` is the caller's own and in no queue, and neither moves nor goes away until it has left
@@ -225,7 +232,7 @@ impl<T: State, L: Spin, P: Platform> Waiting<T, L, P> {
         place: &Place<T, L, P>,
         who: Who<T, L, P>,
         want: T::Want,
-    ) {
+    ) -> bool {
         if let Who::Thread(word, _) = who {
             // SAFETY: the caller's.
             unsafe { (*word).remember(place) }
@@ -235,6 +242,7 @@ impl<T: State, L: Spin, P: Platform> Waiting<T, L, P> {
         unsafe { place.inner(|i| i.waiter = Some((who, want))) };
         // SAFETY: the caller's.
         unsafe { self.link(home, place, want) }
+        self.state.comes(&want)
     }
     /// The same where it says.
     ///
@@ -251,7 +259,8 @@ impl<T: State, L: Spin, P: Platform> Waiting<T, L, P> {
         let who = Who::Thread(word, Source::Gate);
         if stand == Stand::InLine {
             // SAFETY: the caller's.
-            return unsafe { self.queue_up(home, place, who, want) };
+            unsafe { self.queue_up(home, place, who, want) };
+            return;
         }
         check(
             self.beside.is_none() || wrong!(ASecondOneBesideTheQueue),
@@ -261,7 +270,8 @@ impl<T: State, L: Spin, P: Platform> Waiting<T, L, P> {
         place.move_to(home);
         // SAFETY: the caller's.
         unsafe { place.inner(|i| i.waiter = Some((who, want))) };
-        self.beside = Some(place.into())
+        self.beside = Some(place.into());
+        self.state.comes(&want);
     }
     /// Somebody was about to wait, and is told something else. It has said already that it comes.
     fn refuses<G>(&mut self, shared: &T::Shared, want: &T::Want, due: Alerts) -> First<G> {
@@ -711,6 +721,7 @@ impl<T: State, L: Spin, P: Platform> Waiting<T, L, P> {
         const NO_CROWD: &str = "a walk of several holds needs a state with a crowd";
         let is_new = from == Begins::AtTheFront || wrong!(EachHoldBeginsAtTheFront);
         let mut next = match self.state.crowd() {
+            Some(_) if is_new && wrong!(AWalkBeginsAtTheLine) => self.queue.first(),
             Some(crowd) if is_new => self.queue.crowds_first(crowd),
             Some(crowd) => self.queue.goes_on(crowd),
             None => {
@@ -806,6 +817,8 @@ pub struct Both<'a, 'h, T: State, L: Spin, P: Platform> {
     at: &'a mut At<'h, L>,
     /// So many places this hold may still look at.
     looks: u32,
+    #[cfg(carrick_planted)]
+    most: u32,
 }
 impl<T: State, L: Spin, P: Platform> Both<'_, '_, T, L, P> {
     /// The second one is there only if it's another gate.
@@ -833,6 +846,10 @@ impl<T: State, L: Spin, P: Platform> Both<'_, '_, T, L, P> {
             (Side::Other, Some(it)) => (it, Some(&mut *self.one), [other, one]),
         };
         let [from_gate, to_gate] = gates;
+        #[cfg(carrick_planted)]
+        if wrong!(EachWalkHasItsOwnLooks) {
+            self.looks = self.most
+        }
         here.walk(
             to,
             &from_gate.shared,
@@ -1485,6 +1502,8 @@ impl<T: State, L: Spin, P: Platform> Gate<T, L, P> {
                 other: b.as_deref_mut(),
                 at: &mut *at,
                 looks,
+                #[cfg(carrick_planted)]
+                most: looks,
             });
             if !wrong!(TwoAreHeldWithoutLaw) {
                 a.settle(&self.shared, at);
@@ -1598,7 +1617,11 @@ impl<T: State, L: Spin, P: Platform> Gate<T, L, P> {
         self.hold_raw(at, |w, at| {
             if !w.may_go(&self.shared, &want) {
                 // SAFETY: it is pinned, and the caller's.
-                unsafe { w.queue_up(self, &place, Who::Thread(me.word(), source), want) };
+                let others =
+                    unsafe { w.queue_up(self, &place, Who::Thread(me.word(), source), want) };
+                if others && !wrong!(AWatchAsksNobody) {
+                    w.settle(&self.shared, at)
+                }
                 return false;
             }
             place.move_to(self);
@@ -1895,8 +1918,14 @@ pub struct Watch<'g, T: State, L: Spin, P: Platform> {
 }
 impl<'g, T: State, L: Spin, P: Platform> Watch<'g, T, L, P> {
     pub fn new(gate: &'g Gate<T, L, P>, _: &Current<'g, P>, want: T::Want) -> Self {
-        const { no_clock::<T>() }
-        const { has_no_line::<T>() };
+        const {
+            no_clock::<T>();
+            has_no_line::<T>();
+            check(
+                !T::FIFO && !T::SORTED,
+                "whoever waits for several never hears of this one behind another who can't go yet",
+            )
+        };
         Watch {
             gate,
             want,
@@ -1955,20 +1984,68 @@ impl<T: State, L: Spin, P: Platform> sealed::Watched<P> for Watch<'_, T, L, P> {
         self.keep(None);
     }
     fn leave(self: Pin<&Self>, at: &mut At<'_, Top>) -> bool {
-        self.keep(leave(self.place(), at))
+        let place = self.place();
+        check(
+            !place.home().is_null(),
+            "a set gave a watch that it hadn't given before",
+        );
+        self.keep(leave(place, at))
     }
 }
 
-/// Several watches of one thread, all of them distinct. Whoever has many keeps them in one array with whatever else it knows of
+/// Several watches of one thread, all of them distinct. Whoever has many keeps them in one list with whatever else it knows of
 /// each, and needs no second one that only points at them.
 pub trait WatchSet<P: Platform> {
     /// `None` behind the last one, and only there.
     ///
     /// **It must give the same watch for the same place, from the beginning of a wait to its end.** The wait asks once to join the
-    /// watch's queue, and once more to leave it. With another watch the second time, the first one would stay in its queue.
+    /// watch's queue, and once more to leave it. With another watch the second time, the kernel stops.
     ///
     /// Bare: a place in the set, which only its owner knows how to read.
     fn nth(&self, n: usize) -> Option<Pin<&dyn Watched<P>>>;
+}
+/// A few, for [`wait_any`].
+struct Few<'a, 'w, P: Platform>(&'a [Pin<&'w dyn Watched<P>>]);
+impl<P: Platform> WatchSet<P> for Few<'_, '_, P> {
+    fn nth(&self, n: usize) -> Option<Pin<&dyn Watched<P>>> {
+        self.0.get(n).copied()
+    }
+}
+/// One of two kinds of watch, for a list that has both.
+pub enum Either<A, B> {
+    This(A),
+    That(B),
+}
+impl<A, B> Either<A, B> {
+    fn watch<'a, P: Platform>(self: Pin<&'a Self>) -> Pin<&'a dyn Watched<P>>
+    where
+        A: Watched<P> + 'a,
+        B: Watched<P> + 'a,
+    {
+        // SAFETY: whichever is there is pinned with it. Nobody moves it out, and `Either` has no `Drop` of its own.
+        unsafe {
+            match self.get_ref() {
+                Either::This(a) => Pin::new_unchecked(a),
+                Either::That(b) => Pin::new_unchecked(b),
+            }
+        }
+    }
+}
+impl<P: Platform, A: Watched<P>, B: Watched<P>> Watched<P> for Either<A, B> {}
+impl<P: Platform, A: Watched<P>, B: Watched<P>> sealed::Watched<P> for Either<A, B> {
+    unsafe fn join(self: Pin<&Self>, at: &mut At<'_, Top>, me: &Current<'_, P>) -> bool {
+        // SAFETY: the caller's.
+        unsafe { self.watch().join(at, me) }
+    }
+    fn try_now(self: Pin<&Self>, at: &mut At<'_, Top>) -> bool {
+        self.watch::<P>().try_now(at)
+    }
+    fn forget(self: Pin<&Self>) {
+        self.watch::<P>().forget()
+    }
+    fn leave(self: Pin<&Self>, at: &mut At<'_, Top>) -> bool {
+        self.watch::<P>().leave(at)
+    }
 }
 /// What has ended a [`wait_or_any`](Gate::wait_or_any).
 pub enum Won<G> {
@@ -1988,8 +2065,22 @@ pub fn wait_any<P: Platform>(
     set: &[Pin<&dyn Watched<P>>],
     until: Until,
 ) -> Result<usize, Ended> {
+    wait_any_of(at, me, &Few(set), until)
+}
+/// The same for a set of any length. After every few (`A_FEW`) of them it lets others have the CPU.
+///
+/// Bare: a place in the set.
+pub fn wait_any_of<P: Platform>(
+    at: &mut At<'_, Top>,
+    me: &Current<'_, P>,
+    set: &dyn WatchSet<P>,
+    until: Until,
+) -> Result<usize, Ended> {
     // Forget every old result before any watch is in a queue: one may be listed twice.
-    set.iter().for_each(|w| w.forget());
+    let _: WentThrough = walk(at, set, usize::MAX, |_, w| {
+        w.forget();
+        false
+    });
     let accept = if wrong!(AnyIgnoresAKill) {
         until.accept
     } else {
@@ -2001,23 +2092,63 @@ pub fn wait_any<P: Platform>(
         let ready = if wrong!(AnyRefusedBlind) {
             None
         } else {
-            set.iter().position(|w| w.try_now(at))
+            walk(at, set, usize::MAX, |at, w| w.try_now(at)).found
         };
         return ready.ok_or(Ended::by(due));
     }
+    // It stops at one that has decided the wait. If another one does that, or a kill, it stops a little later.
     // SAFETY: we leave below.
-    let decided = set.iter().position(|w| unsafe { w.join(at, me) });
-    let joined = decided.map_or(set.len(), |i| i + 1);
+    let joined = walk(
+        at,
+        set,
+        usize::MAX,
+        |at, w| unsafe { w.join(at, me) } || !me.word().waiting() || wrong!(OnlyTheFirstIsJoined),
+    );
     sleep(at, me, until.deadline);
     let mut won = None;
-    for (i, w) in set.iter().take(joined).enumerate() {
-        if wrong!(AnyStays) && won.is_some() {
-            break;
-        }
+    let mut nth = 0usize;
+    let _: WentThrough = walk(at, set, joined.seen, |at, w| {
         if w.leave(at) {
             check(won.is_none(), "I1: two gates won one wait");
-            won = Some(i);
+            won = Some(nth);
+        }
+        nth = nth.saturating_add(1);
+        wrong!(AnyStays) && won.is_some()
+    });
+    end(me, won, until.deadline)
+}
+/// So many watches go by, and then others may have the CPU.
+///
+/// Bare: a count.
+const A_FEW: usize = if cfg!(test) { 1 } else { 64 };
+struct WentThrough {
+    /// Bare: a count of watches.
+    seen: usize,
+    /// Bare: the place of the one at which it stopped.
+    found: Option<usize>,
+}
+/// Goes through the first `most` of the set, and stops at the first one for which `each` says yes.
+fn walk<P: Platform>(
+    at: &mut At<'_, Top>,
+    set: &dyn WatchSet<P>,
+    most: usize,
+    mut each: impl FnMut(&mut At<'_, Top>, Pin<&dyn Watched<P>>) -> bool,
+) -> WentThrough {
+    let mut seen = 0usize;
+    while seen < most
+        && let Some(watch) = set.nth(seen)
+    {
+        if seen > 0 && seen.is_multiple_of(A_FEW) && !wrong!(ALongWaitKeepsItsCpu) {
+            P::pauses_in_a_wait(at)
+        }
+        let nth = seen;
+        seen = seen.saturating_add(1);
+        if each(at, watch) {
+            return WentThrough {
+                seen,
+                found: Some(nth),
+            };
         }
     }
-    end(me, won, until.deadline)
+    WentThrough { seen, found: None }
 }

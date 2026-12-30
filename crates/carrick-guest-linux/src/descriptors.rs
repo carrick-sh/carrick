@@ -6,14 +6,13 @@
 //! A loom model compiles this file too, by its path (`tests/model/open_files.rs`). So whatever is from its own crate comes
 //! through the first `use`, and the model has something there that goes by the same name.
 use super::{
+    counter::{Counter, Seen},
     fewer_in_the_model,
-    linux::Early,
     node::{Place, Shown},
     pipe::{PipeId, Reading, Writing},
-    signal::{self, NotYet},
-    tests_beside, wrong,
+    signal, tests_beside, wrong,
 };
-use carrick_kernel::{Cx, Found, Look, Stream};
+use carrick_kernel::{Found, Look, Stream};
 use carrick_linux_abi::{
     Access, Blocks, CloseOnExec, CloseRangeFlags, Device, Errno, Fd, FdRange, FileInfo, Gid, Inode,
     Limit, Links, Mode, PollEvent, PollEvents, Position, Uid,
@@ -53,6 +52,8 @@ pub(crate) enum What<S: Sys> {
     /// pipe(7). Each of its two ends is one open file.
     Reading(Reading<S>),
     Writing(Writing<S>),
+    /// eventfd(2).
+    Counter(Counter<S>),
     /// A file in a tree (image or made-up), and its read state.
     File(Place<S>, Reads<S>),
     /// The same for a list of its names. Whoever lists has this place until the names are copied, and whoever seeks waits for that, as
@@ -109,7 +110,7 @@ impl<S: Sys> Pooled for OpenFile<S> {
     /// A stream has a last of its own.
     fn last(&mut self, at: &mut At<'_, Drain>) {
         match &self.what {
-            What::Null(_) | What::Input(_) | What::Output(_) => {}
+            What::Null(_) | What::Input(_) | What::Output(_) | What::Counter(_) => {}
             What::File(..) | What::Folder(..) | What::Place(_) => {}
             What::Reading(end) => end.close(at),
             What::Writing(end) => end.close(at),
@@ -180,7 +181,7 @@ impl<S: Sys> OpenFile<S> {
 
 impl<S: Sys> OpenFile<S> {
     /// For fstat(2). What is in an image says itself what it is, so whoever wants to know that asks the node.
-    pub(crate) fn info(&self) -> Result<FileInfo, &Place<S>> {
+    pub(crate) fn info(&self) -> Result<FileInfo, NoInfo<'_, S>> {
         Ok(match &self.what {
             What::Null(None) => the_null_device(),
             What::Null(Some(_)) if wrong!(AnOpenNullIsAnotherFile) => the_null_device(),
@@ -190,7 +191,8 @@ impl<S: Sys> OpenFile<S> {
             What::File(place, _)
             | What::Folder(place, _)
             | What::Place(place)
-            | What::Null(Some(place)) => return Err(place),
+            | What::Null(Some(place)) => return Err(NoInfo::Of(place)),
+            What::Counter(_) => return Err(NoInfo::NobodyKnows),
         })
     }
     /// What poll(2) finds now, whether or not anybody has asked for it.
@@ -206,36 +208,16 @@ impl<S: Sys> OpenFile<S> {
             What::Output(to) => found_at(to.look(at)),
             What::Reading(end) => end.look(at),
             What::Writing(end) => end.look(at),
+            What::Counter(counter) => found_of(counter.look(at)),
         }
     }
-    /// Sleeps until poll(2) finds something of `wanted`, and says all that it finds then. `O_NONBLOCK` is about reads and writes, and
-    /// changes nothing here.
-    ///
-    /// Only a pipe can wait so far, and an input if somebody asks for its bytes. Nobody hears of an input's end before its bytes are read,
-    /// so whoever asks for nothing else could sleep for ever.
-    pub(crate) fn polls(
-        &self,
-        cx: &mut Cx<'_, S>,
-        wanted: PollEvents,
-        until: Until,
-    ) -> Result<PollEvents, NotYet> {
-        let bytes = PollEvent::IN.with(PollEvent::RDNORM);
-        Ok(match &self.what {
-            What::Reading(end) => end.polls(&mut cx.at, &cx.me, wanted, until)?,
-            What::Writing(end) => end.polls(&mut cx.at, &cx.me, wanted, until)?,
-            What::Input(from)
-                if bytes.only(wanted) != PollEvents::NONE || wrong!(AnyPollOfAnInputWaits) =>
-            {
-                found_in(from.wait_for_bytes(&mut cx.at, &cx.me, until)?)
-            }
-            What::Input(_)
-            | What::Output(_)
-            | What::Null(_)
-            | What::File(..)
-            | What::Folder(..)
-            | What::Place(_) => return Err(Early::Unwritten.into()),
-        })
-    }
+}
+/// Why an open file doesn't say what it is.
+pub(crate) enum NoInfo<'a, S: Sys> {
+    /// It's in a tree, so the node says it.
+    Of(&'a Place<S>),
+    /// Nobody has asked real Linux yet.
+    NobodyKnows,
 }
 /// Like a pipe's writing end. Without a reader, a full pipe of Linux isn't writable, and this one says that it is. Both say
 /// ERR, and no write waits.
@@ -246,6 +228,17 @@ fn found_at(Look { room, broken }: Look) -> PollEvents {
     }
     if broken {
         found = found.with(PollEvent::ERR)
+    }
+    found
+}
+/// It has neither RDNORM nor WRNORM, as on Linux.
+fn found_of(Seen { something, room }: Seen) -> PollEvents {
+    let mut found = PollEvents::NONE;
+    if something {
+        found = found.with(PollEvent::IN)
+    }
+    if room {
+        found = found.with(PollEvent::OUT)
     }
     found
 }

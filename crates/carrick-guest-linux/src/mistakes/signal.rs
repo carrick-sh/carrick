@@ -74,12 +74,29 @@ carrick_wire::mistakes! {
     NobodyHearsOfABrokenPipe => [
         "carrick-ladder a_broken_pipe_ends_its_writer" says "how the parent ended",
         "carrick-ladder a_writer_hears_how_much_went_in" says "it holds SIGPIPE back"];
-    /// A program has a handler for a fault, it doesn't run, and nobody hears of that.
-    AHandlerIsForgotten => ["carrick-ladder on_carrick::a_handler_that_doesnt_run_is_counted"
-        says "handlers were counted"];
-    /// A handler that should have run counts as a call that nobody has written.
-    AMissedHandlerIsACall => [
-        "carrick-ladder a_childs_handler_that_doesnt_run_is_counted" says "handlers were counted"];
+    /// A program holds SIGSEGV back and makes a mistake. Its handler runs all the same, where Linux ends the process.
+    AFaultRunsAHeldBackHandler => ["carrick-ladder a_childs_mistake_runs_its_handler" says "how: Exited, code: 3"];
+    /// A handler with `SA_RESETHAND` runs for a mistake, and stays. So the same mistake brings it back again and again, where Linux ends the
+    /// process at the second one.
+    AFaultForgetsOneShot => ["carrick-ladder a_childs_mistake_runs_its_handler" says "how: Exited, code: 3"];
+    /// The handler hears in which page the mistake is, and not where.
+    TheAddressIsThePages => ["carrick-ladder cases_that_run_already" says "faults: not as on Linux"];
+    /// A handler has mended a page, and the program goes on behind the instruction that needed it.
+    TheHandlerSkipsTheInstruction => ["carrick-ladder cases_that_run_already" says "faults: not as on Linux"];
+    /// A vector mistake that the program has masked, and that was noted before, is taken for the one that has just happened.
+    MaskedMistakesCount => ["carrick-guest-linux regs::tests::an_older_mistake_that_is_masked_doesnt_count" says "which mistake"];
+    /// On x86-64 a program runs data that nobody has touched yet, and the error code says that no page is there.
+    DataIsNeverThere => ["carrick-guest-linux regs::tests::each_mistake_has_its_signal_on_x86" says "only data"];
+    /// A signal comes later, and its frame doesn't say what the CPU said about the thread's last mistake.
+    NobodyKnowsTheLastFault => ["carrick-ladder cases_that_run_already" says "after_a_fault: not as on Linux"];
+    /// On x86-64 the error code of a mistake in the kernel's half says whether our kernel has something there.
+    TheKernelsHalfIsEmpty => ["carrick-guest-linux regs::tests::each_mistake_has_its_signal_on_x86" says "the kernel's half"];
+    /// On arm64 a breakpoint takes away what the CPU said about the thread's last mistake.
+    ABreakpointIsTheLastFault => ["carrick-guest-linux regs::tests::each_mistake_has_its_signal_on_arm64" says "a breakpoint"];
+    /// On arm64 a frame has another level than Linux's for an address outside of the program's half.
+    AnotherLevelOutside => ["carrick-guest-linux regs::tests::each_mistake_has_its_signal_on_arm64" says "one fixed level"];
+    /// On arm64 a frame has a syndrome for an instruction that doesn't exist.
+    EachMistakeHasASyndrome => ["carrick-guest-linux regs::tests::each_mistake_has_its_signal_on_arm64" says "what the frame shows"];
     /// SIGSTOP comes to a process that isn't process 1. `kill` says that all is well, and the process goes on.
     AStopDoesNothing => ["carrick-ladder a_process_stops_and_goes_on" says "how the parent ended"];
     /// A process has held SIGTSTP back and lets it through. It goes on, and nobody hears that it should have stopped.
@@ -131,6 +148,9 @@ carrick_wire::mistakes! {
         "carrick-guest-linux signal::state::tests::each_order_of_leaving_misses_nobody" says "a signal waits, and nobody will hear of it",
         "carrick-guest-linux signal::state::tests::a_thread_made_beside_a_walk_misses_nothing" says "a new thread never hears of",
         "carrick-ladder threads::whoever_was_told_holds_it_back" says "all paths passed the signal on"];
+    /// Each change of a mask takes the kernel's lock twice, the second time to pass on nothing.
+    AnEmptySetTakesTheLock => ["carrick-ladder holds::a_changed_mask_takes_one_hold"
+        says "how often two new masks take the kernel's lock"];
     /// A thread was told of a signal, and falls asleep in `rt_sigsuspend` with a mask that holds it back. No other thread hears of it.
     AShortMaskIsNobodysNews => ["carrick-ladder threads::whoever_was_told_falls_asleep_without_it"
         says "the other thread took it, and woke the first one"];
@@ -154,7 +174,8 @@ carrick_wire::mistakes! {
         "carrick-guest-linux names::many::a_name_beside_sigcont" says "SIGCONT has left a stop signal behind",
         "carrick-guest-linux names::ships::a_name_beside_sigcont" says "SIGCONT has left a stop signal behind",
         "carrick-guest-linux names::many::a_name_beside_a_signal_for_all" says "somebody could take the signal, and never hears of it",
-        "carrick-guest-linux names::ships::a_name_beside_a_signal_for_all" says "somebody could take the signal, and never hears of it"];
+        "carrick-guest-linux names::ships::a_name_beside_a_signal_for_all" says "somebody could take the signal, and never hears of it",
+        "carrick-ladder each_scenario_ends_as_on_linux" says "every live thread has signal state"];
     /// A thread has its process's name, and that still leads to the signals of the first one, which has gone.
     ANameStaysWithTheFirst => [
         "carrick-guest-linux names::many::a_name_beside_a_signal_for_it" says "the process's own number, and what waits",
@@ -241,9 +262,11 @@ carrick_wire::mistakes! {
         says "ppoll lets the signal through: true"];
     /// A handler with `SA_RESTART` runs in the middle of a `read`, and that answers EINTR. Most programs don't expect it.
     RestartIsForgotten => ["carrick-ladder cuts::a_handler_decides_what_a_call_answers" says "read, with SA_RESTART",
-        "carrick-ladder meetings::a_read_of_the_input_goes_on_beside_a_signal" says "the thread hears of it, and its read goes on (BehindAHandler)"];
+        "carrick-ladder meetings::a_read_of_the_input_goes_on_beside_a_signal" says "the thread hears of it, and its read goes on (BehindAHandler)",
+        "carrick-ladder eventfds::a_handler_ends_a_sleep_at_an_eventfd" says "with SA_RESTART, it reads: true"];
     /// A handler without `SA_RESTART` runs in the middle of a `read`, and that sleeps on. So Ctrl-C ends no prompt.
-    EveryCallIsMadeAgain => ["carrick-ladder cuts::a_handler_decides_what_a_call_answers" says "read, without SA_RESTART"];
+    EveryCallIsMadeAgain => ["carrick-ladder cuts::a_handler_decides_what_a_call_answers" says "read, without SA_RESTART",
+        "carrick-ladder eventfds::a_handler_ends_a_sleep_at_an_eventfd" says "without SA_RESTART, it reads: true"];
     /// `rt_sigsuspend` is made again behind a handler with `SA_RESTART`. The signal has gone by then, and nothing wakes the program.
     ASleepGoesOnBehindItsHandler => ["carrick-ladder cuts::a_child_ends_and_its_parent_wakes" says "with SA_RESTART"];
     /// Two signals come at once, and the handler of the second one says whether the call is made again.
@@ -350,11 +373,11 @@ carrick_wire::mistakes! {
     /// A handler comes without `SA_RESTORER`, and goes back to whatever its action says all the same. On x86-64 it should never run.
     EveryActionHasARestorer => ["carrick-ladder cases_that_run_already" says "way_back: not as on Linux"];
     /// A child has a copy of its parent's memory, and nobody says where the page is in there that a handler goes back to.
-    AChildHasNoWayBack => [
-        "carrick-ladder cases_that_run_already" says "each program has one from its start"] only_on "aarch64";
+    AChildHasNoWayBack => ["carrick-ladder cases_that_run_already"
+        says "way_back: the kernel gives up: each program has one from its start"] only_on "aarch64";
     /// The same for a program that has taken another one's place.
-    ANewProgramHasNoWayBack => [
-        "carrick-ladder cases_that_run_already" says "each program has one from its start"] only_on "aarch64";
+    ANewProgramHasNoWayBack => ["carrick-ladder cases_that_run_already"
+        says "way_back: the kernel gives up: each program has one from its start"] only_on "aarch64";
     /// A program has moved the page where its handlers go back to, and the next handler goes to the old place, where nothing is.
     AMovedWayBackIsForgotten => [
         "carrick-ladder cases_that_run_already" says "moved_way_back: not as on Linux"] only_on "aarch64";

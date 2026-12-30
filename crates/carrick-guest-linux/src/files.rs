@@ -2,12 +2,12 @@
 //!
 //! Each declaration has its call's arguments in the order of its man page.
 use crate::{
-    Arg, CpuOf, Dup3Fds, LengthOf, LinuxRegs, PieceList, PlaceOrNull, PollList, ReadOrWriteBuffer,
-    args::{NotYet, list_of_pieces, tell_what_poll_found},
+    Arg, CpuOf, Dup3Fds, LinuxRegs, PieceList, ReadOrWriteBuffer,
+    args::list_of_pieces,
     arguments,
     descriptors::{Copying, FileFlags, Files, NoChange, Numbers, OpenFile, What},
+    eventfd,
     linux::{Early, LinuxThread},
-    long_list::LongList,
     pieces_of, pipe, read,
     signal::{self, Cut, waits},
     write::{self, split},
@@ -17,11 +17,11 @@ use carrick_kernel::{Cx, Found, Stream, StreamEnd};
 use carrick_linux_abi::{
     Access, Answer, ByteCount, CloseOnExec, CloseRangeFlags, Control, ControlNumber, Cpu,
     Dup3Flags, Errno, Fd, FdRange, Feature, FileAdvice, FileCommand, Limit, Offset, OpenFlag,
-    OpenFlags, Patience, PollEvent, PollEvents, PollFd, ReadyCount, SignalSet, TimeSpec, Umask,
+    OpenFlags, Umask,
 };
 use carrick_mem::{Pool, Ref, Sys, TakeError, Transfer, UserRange};
 use carrick_sync::{At, Law, Level, Locked, ObjectL, Top};
-use carrick_wire::{must, wrong};
+use carrick_wire::wrong;
 use core::{iter, mem::replace};
 
 const STAYS: CloseOnExec = CloseOnExec(false);
@@ -223,6 +223,7 @@ fn take<S: Sys>(
             }
             got.map(ByteCount::capped)
         }
+        What::Counter(counter) => eventfd::read(cx, me, (file, counter), len, buffers),
         What::File(node, next) => read::on(cx, me, (file, node, next), asked, len, buffers),
         What::Folder(_, next) => Err(read::of_a_folder(cx, me, next, asked)),
         What::Input(from) => waits(cx, me, Cut::Restarts, |cx| {
@@ -512,9 +513,11 @@ where
         What::Null(_) | What::File(..) | What::Folder(..) => {
             (file.access(), Some(OpenFlag::LARGEFILE))
         }
-        What::Input(_) | What::Output(_) | What::Reading(_) | What::Writing(_) => {
-            (file.access(), None)
-        }
+        What::Input(_)
+        | What::Output(_)
+        | What::Reading(_)
+        | What::Writing(_)
+        | What::Counter(_) => (file.access(), None),
         What::Place(_) => (Access::Read, Some(OpenFlag::PATH)),
     };
     let all = [
@@ -546,7 +549,11 @@ fn set_flags<S: Sys, C: Cpu>(
         What::Null(_) => to.has(OpenFlag::NOATIME),
         What::File(..) | What::Folder(..) | What::Place(_) => false,
         // An input or an output is a pipe to the program.
-        What::Input(_) | What::Output(_) | What::Reading(_) | What::Writing(_) => {
+        What::Input(_)
+        | What::Output(_)
+        | What::Reading(_)
+        | What::Writing(_)
+        | What::Counter(_) => {
             let ours = [OpenFlag::NOATIME, OpenFlag::DIRECT, OpenFlag::ASYNC];
             ours.iter().any(|flag| to.has(*flag))
         }
@@ -637,7 +644,7 @@ pub(crate) fn ioctl<S: Sys>(
                 }
                 What::Input(from) => count_of(from.count_bytes(&mut cx.at)),
                 // How much of its output nobody has taken yet.
-                What::Output(_) => return Err(Early::Unwritten),
+                What::Output(_) | What::Counter(_) => return Err(Early::Unwritten),
             };
             args.with.read().place::<ControlNumber>().put(cx, ready)?
         }
@@ -676,169 +683,13 @@ pub(crate) fn fadvise64<S: Sys>(
         What::Input(_) | What::Output(_) | What::Reading(_) | What::Writing(_) => {
             return Err(Errno::ESPIPE.into());
         }
+        What::Counter(_) => return Err(Early::Unwritten),
     }
     if !wrong!(AnyLengthWillDo) {
         args.len.read().as_a_place().ok_or(Errno::EINVAL)?;
     }
     let _: FileAdvice = args.advice.read()?;
     Ok(())
-}
-arguments! {
-    pub(crate) struct PollArgs {
-        list(at, count): PollList,
-        time: Patience,
-    }
-}
-/// poll(2). `Arg::polled` is where the list is. It goes by the process's `RLIMIT_NOFILE`, and too many (EINVAL) come before
-/// a bad address (EFAULT).
-pub(crate) fn poll<S: Sys>(
-    cx: &mut Cx<'_, S>,
-    me: &LinuxThread<S>,
-    args: PollArgs,
-) -> Result<ReadyCount, Early> {
-    look(cx, me, args.list.read(), args.time.read(), None)
-}
-arguments! {
-    pub(crate) struct PpollArgs {
-        list(at, count): PollList,
-        time: PlaceOrNull<TimeSpec>,
-        mask: PlaceOrNull<SignalSet>,
-        mask_len: LengthOf<SignalSet>,
-    }
-}
-/// ppoll(2), like `poll`. Its fifth argument is one that only the kernel knows: poll(2), "C library/kernel differences".
-///
-/// Linux's order: the time (EFAULT, then EINVAL), how long the mask is (EINVAL), the mask (EFAULT), and then the list as in
-/// `poll`. Without a mask nobody looks at its length.
-///
-/// If the time wasn't zero, Linux writes the rest back once it has looked at the list — even if that failed with EINVAL or
-/// EFAULT, and ignoring EFAULT on the write-back itself. A time of zero is never written back.
-pub(crate) fn ppoll<S: Sys>(
-    cx: &mut Cx<'_, S>,
-    me: &LinuxThread<S>,
-    args: PpollArgs,
-) -> Result<ReadyCount, Early> {
-    let (mut patience, mut rest) = (Patience::Forever, None);
-    if let Some(time) = args.time.read() {
-        let (time, back) = time.get_to_change(cx)?;
-        patience = time.duration().ok_or(Errno::EINVAL)?.into();
-        if patience != Patience::None || wrong!(ALookWritesItsTime) {
-            rest = Some((time, back))
-        }
-    }
-    let mut meanwhile = None;
-    if let Some(mask) = args.mask.read() {
-        args.mask_len.read()?;
-        meanwhile = Some(mask.get(cx)?)
-    }
-    let found = look(cx, me, args.list.read(), patience, meanwhile);
-    let writes = match &found {
-        Ok(_) => true,
-        Err(Early::Refused(_) | Early::NoMemory(_)) => !wrong!(AnErrorKeepsTheTime),
-        Err(Early::Dying | Early::Unwritten | Early::Again | Early::Moved) => false,
-    };
-    if writes && let Some((time, back)) = rest {
-        match back.put(cx, time) {
-            Ok(()) | Err(crate::args::NotCopied::Fault) => {}
-            Err(why) => return Err(why.into()),
-        }
-    }
-    found
-}
-/// Whether each of them is ready now. If none is, the thread sleeps until the only one is, without a time limit: [`sleeps`]. Nobody has
-/// written yet how to wait for several, or for a time.
-///
-/// `meanwhile` is what the thread holds back for as long as it sleeps.
-fn look<S: Sys>(
-    cx: &mut Cx<'_, S>,
-    me: &LinuxThread<S>,
-    asked: PollList,
-    patience: Patience,
-    meanwhile: Option<SignalSet>,
-) -> Result<ReadyCount, Early> {
-    let range = asked.within(me.about().open_files(&mut cx.at))?;
-    let mut all = LongList::<PollFd, S>::copy(cx, range)?;
-    let for_ever = patience == Patience::Forever || wrong!(ATimeLimitIsForEver);
-    let may_sleep = for_ever && all.only_one().is_some();
-    let (mut ready, mut only) = (0u32, None);
-    all.each_page(cx, |cx, page, _| {
-        for one in page.iter_mut() {
-            one.revents = PollEvents::NONE;
-            // A program leaves one out with a negative number.
-            if let Some(fd) = one.fd.fd() {
-                one.revents = match me.process.files.open.get(&mut cx.at, fd) {
-                    Ok(file) => {
-                        // These come whether or not anybody has asked.
-                        let wanted = one.events.with(PollEvent::ERR).with(PollEvent::HUP);
-                        let wanted = wanted.with(PollEvent::NVAL);
-                        let found = file.found(&mut cx.at).only(wanted);
-                        if may_sleep {
-                            only = Some((file, wanted))
-                        }
-                        found
-                    }
-                    Err(_) => PollEvent::NVAL.into(),
-                }
-            }
-            if one.revents != PollEvents::NONE {
-                ready = ready.saturating_add(1)
-            }
-        }
-        Ok(())
-    })?;
-    let mut cut = None;
-    if ready == 0 && patience != Patience::None && !wrong!(PollNeverWaits) {
-        let (file, wanted) = only.ok_or(Early::Unwritten)?;
-        match sleeps(cx, me, &file, wanted, meanwhile) {
-            Ok(found) => {
-                must(all.only_one(), "it was the only one").revents = found;
-                ready = 1
-            }
-            // A handler has ended the sleep. The list says all the same that nothing was found.
-            Err(Early::Refused(why)) if !wrong!(ACutPollTellsNothing) => cut = Some(why),
-            Err(why) => return Err(why),
-        }
-    }
-    all.each_page(cx, |cx, page, part| tell_what_poll_found(cx, part, page))?;
-    match cut {
-        Some(why) => Err(why.into()),
-        None => Ok(ReadyCount(ready)),
-    }
-}
-/// Until poll(2) finds something of `wanted` in this file. `file` stays open meanwhile, whoever closes its descriptor. A handler ends the
-/// sleep with EINTR, whatever its flags say.
-///
-/// The thread holds back `meanwhile` for as long as it sleeps, if there is such a set. So a shell that holds back every signal hears them
-/// here, and nowhere else.
-fn sleeps<S: Sys>(
-    cx: &mut Cx<'_, S>,
-    me: &LinuxThread<S>,
-    file: &OpenFile<S>,
-    wanted: PollEvents,
-    meanwhile: Option<SignalSet>,
-) -> Result<PollEvents, Early> {
-    if wrong!(APollMindsItsFlag) && file.waits(&mut cx.at).is_none() {
-        return Ok(PollEvents::NONE);
-    }
-    if let Some(these) = meanwhile
-        && !wrong!(APollForgetsItsMask)
-    {
-        let thread = cx.thread();
-        me.signals().suspends(&mut cx.at, these, thread);
-    }
-    let cut = if wrong!(APollIsMadeAgain) {
-        Cut::Restarts
-    } else {
-        Cut::Interrupted
-    };
-    let found = signal::waits(cx, me, cut, |cx| {
-        file.polls(cx, wanted, signal::until_a_signal())
-    });
-    if meanwhile.is_some() {
-        let thread = cx.thread();
-        me.signals().wakes(&mut cx.at, thread)
-    }
-    Ok(found?.only(wanted))
 }
 arguments! {
     pub(crate) struct UmaskArgs { mask: Umask }
@@ -854,36 +705,5 @@ pub(crate) fn umask<S: Sys>(
     Ok(mask.with(&mut cx.at, |now, _| replace(&mut now.0, new)))
 }
 
-/// `ppoll`'s own declaration has room for what it does with the time. This only has to build. Its name begins with `_`
-/// because then the compiler still counts the arguments as unread, which they are.
-#[cfg(test)]
-mod the_time_goes_back {
-    use super::{Cx, Early, PpollArgs, Sys};
-
-    fn _ppoll<S: Sys>(cx: &mut Cx<'_, S>, args: PpollArgs) -> Result<(), Early> {
-        if let Some(time) = args.time.read() {
-            let (left, back) = time.get_to_change(cx)?;
-            let _ = back.put(cx, left);
-        }
-        Ok(())
-    }
-}
-
-/// select(2). SLICE5.md, 5.6, writes it.
-pub(crate) fn select<S: Sys>(
-    _: &mut Cx<'_, S>,
-    _: &LinuxThread<S>,
-    _: NotYet,
-) -> Result<Answer, Early> {
-    Err(Early::Unwritten)
-}
-/// pselect6(2). SLICE5.md, 5.6, writes it.
-pub(crate) fn pselect6<S: Sys>(
-    _: &mut Cx<'_, S>,
-    _: &LinuxThread<S>,
-    _: NotYet,
-) -> Result<Answer, Early> {
-    Err(Early::Unwritten)
-}
 #[cfg(test)]
 mod tests;

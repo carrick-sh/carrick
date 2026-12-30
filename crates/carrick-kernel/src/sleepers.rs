@@ -172,19 +172,23 @@ impl<K: SleepKey, M: SleepMark> Walk<K, M> {
         to: K,
         meant: ToFind,
     ) -> Self {
-        let bucket = match (side, hold.states()) {
-            (Side::Other, (_, Some(other))) => other,
-            (_, (one, _)) => one,
-        };
         Walk {
             side,
             whom,
             to,
-            cut: bucket.next_epoch(),
+            cut: Self::now(hold, side),
             meant,
             left: meant,
             stands: Stands::NotBegun,
         }
+    }
+    /// Whoever comes after this hold is later.
+    fn now<S: Sys>(hold: &mut Hold<'_, '_, K, M, S>, side: Side) -> Epoch {
+        let bucket = match (side, hold.states()) {
+            (Side::Other, (_, Some(other))) => other,
+            (_, (one, _)) => one,
+        };
+        bucket.next_epoch()
     }
     /// As far as this hold may look.
     fn goes_on<S: Sys>(&mut self, hold: &mut Hold<'_, '_, K, M, S>) -> Walked {
@@ -193,6 +197,9 @@ impl<K: SleepKey, M: SleepMark> Walk<K, M> {
             Stands::OnItsWay => Begins::WhereItStopped,
             Stands::AtItsEnd => return Walked::ToItsEnd,
         };
+        if self.stands == Stands::NotBegun && wrong!(TheSecondWalkBeginsLater) {
+            self.cut = Self::now(hold, self.side)
+        }
         let (whom, to, cut) = (self.whom, self.to, self.cut);
         let walked = hold.walk(self.side, from, &mut self.left, |there, it| {
             S::step();

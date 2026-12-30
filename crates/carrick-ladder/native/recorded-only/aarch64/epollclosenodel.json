@@ -1,0 +1,42 @@
+{
+  "program": "epollclosenodel",
+  "arch": "aarch64",
+  "program_sha256": "b9facfb07885e6e129515c02d92f7e2ac988231002cc57b9dbca3574454f2529",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 180,
+  "stdout_sha256": "020c4010e6e4114b101401142e57166cf74d78ac5f5f91dfad24e80643584b22",
+  "stdout": "epoll_create_ok=true\neventfd_ok=true\nadd_ok=true\nevent_before_close=1\nevent_is_its=true\nclose_ok=true\nevent_after_close=0\nreused_fd_number=true\nreadd_ok=true\nreadd_not_eexist=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "cdf3d1357a413ca64eaf2e5088959733a104f89b57e126a3878cf1ef0ed6d65f",
+    "noticed": [
+      19,
+      20,
+      21,
+      22,
+      57,
+      64,
+      73,
+      134,
+      222,
+      226
+    ],
+    "unnoticed": [
+      96,
+      132,
+      135,
+      214,
+      215
+    ]
+  }
+}
