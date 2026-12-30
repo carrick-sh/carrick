@@ -848,7 +848,18 @@ carrick_wire::mistakes! {
     TheFirstEmptiesTheList => [
         "carrick-ladder rows::both_write_and_neither_sees_it"
         says "one of them sees what the other wrote",
-        "carrick-ladder a_parent_comes_in_while_its_child_finds_no_memory" says "what the child has, done: false"];
+        "carrick-ladder a_parent_comes_in_while_its_child_finds_no_memory_to_write"
+        says "what the child has, done: false",
+        "carrick-ladder a_parent_comes_in_while_its_child_finds_no_memory_to_touch"
+        says "what the child has, done: false",
+        "carrick-ladder a_parent_comes_in_while_its_child_finds_no_memory_to_fork"
+        says "what the child has in the end",
+        "carrick-ladder a_parent_comes_in_while_its_child_finds_no_memory_to_unmap"
+        says "PAGE: an entry names another page than the mapping",
+        "carrick-ladder a_parent_comes_in_while_its_child_finds_no_memory_to_map_over"
+        says "PAGE: an entry names another page than the mapping",
+        "carrick-ladder a_parent_comes_in_while_its_child_finds_no_memory_to_open"
+        says "PAGE: an entry names another page than the mapping"];
     /// An entry lets a program write, and the next fork doesn't hear of it. So it leaves out that block.
     AnOpenEntryIsForgotten => ["carrick-ladder rows::a_fork_finds_each_open_page"
         says "PAGE: a shared page may still be written"];
