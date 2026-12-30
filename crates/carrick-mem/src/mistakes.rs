@@ -972,8 +972,7 @@ carrick_wire::mistakes! {
     /// The same, and a page that is refused once more after its repair counts as one that isn't there. In the old carrick a fork in
     /// between ended the whole run (#4374).
     ASecondRefusalIsAFault => ["carrick-ladder meetings::a_call_gives_its_answer_beside_forks"
-        says "what a call says beside forks",
-        "carrick-ladder s6_ends_as_on_linux" says "a read says -14"];
+        says "what a call says beside forks"];
     /// Whoever sees that it is the last one with a page doesn't look what the others did with it.
     TheLastOwnerDoesntLook => ["carrick-ladder the_last_owner_sees_what_the_others_did"
         says "Data race detected"] only_on "miri";
@@ -1047,7 +1046,8 @@ carrick_wire::mistakes! {
     RepairForgetsTheRest => [
         "carrick-ladder rows::a_copy_into_another_space" says "a new page is empty",
         "carrick-ladder handlers::a_signal_in_the_middle_of_an_mmap" says "nobody has come to place 4",
-        "carrick-ladder handlers::a_frame_is_written_beside_a_change" says "the frame is half written before the change"];
+        "carrick-ladder handlers::a_frame_is_written_beside_a_change" says "the frame is half written before the change",
+        "carrick-ladder s6_ends_as_on_linux" says "a wrong byte after a fork, at "];
     /// A program that only reads a file takes a page of memory for each page of it.
     AReadTakesACopy => [
         "carrick-ladder objects::a_page_that_is_only_read_takes_no_frame"
