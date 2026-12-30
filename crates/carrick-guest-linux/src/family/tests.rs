@@ -758,7 +758,7 @@ fn wants_with_sigchld(at: &mut At<'_, Top>, who: &Member<Fake>, what: ChildSigna
     who.signals.wants(at, Signal::SIGCHLD, new);
 }
 /// Whoever has a descriptor of a process sees that it has ended, and that nothing is left of it: somebody has waited for it, its parent doesn't
-/// want to hear of its children, or its parent ends without an heir.
+/// want to hear of its children, its parent ends and nobody waits for orphans, or it never ran.
 #[test]
 fn each_way_in_which_a_process_is_gone() {
     alone(
@@ -790,6 +790,10 @@ fn each_way_in_which_a_process_is_gone() {
                 stage(at, &lives, Stage::Lives, "it has another parent");
                 ends(at, &lives);
                 stage(at, &lives, Stage::Gone, "nobody will wait for it");
+                let never = has_a_child(at, first);
+                Member::never_ran(&never, &mut at.lend());
+                stage(at, &never, Stage::Gone, "it never ran");
+                first.children.with(at, |all, _| drop(all.loses(never.pid)));
             })
         },
     )

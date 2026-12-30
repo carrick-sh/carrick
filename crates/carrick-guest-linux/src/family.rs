@@ -584,9 +584,13 @@ impl<S: Sys> Known<S> {
         };
         number.birth = None;
         let gone = mem::replace(&mut number.person, Person::OnlyAName(belongs.session));
-        if let Some(about) = gone.about()
-            && !wrong!(NobodySeesThatItHasGone)
-        {
+        let about = match &gone {
+            Person::Lives { member, .. } => Some(&member.about),
+            Person::Left { about, .. } => Some(about),
+            // Nobody has a descriptor of it yet, or it's a thread's number.
+            Person::Comes | Person::Thread { .. } | Person::OnlyAName(_) => None,
+        };
+        if let Some(about) = about.filter(|_| !wrong!(NobodySeesThatItHasGone)) {
             about.comes_to(at, Stage::Gone)
         }
         self.one_less(belongs);
