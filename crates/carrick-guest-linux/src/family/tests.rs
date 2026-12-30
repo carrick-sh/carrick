@@ -63,7 +63,7 @@ impl Member<Fake> {
         its: &Called<Fake>,
         who: Goes,
     ) -> Result<(), RowOf> {
-        self.takes_no_more(at, its.nth, who);
+        self.takes_no_more(at, its.nth);
         self.thread_goes(at, its, who)
     }
 }
@@ -2978,7 +2978,7 @@ fn stands_by(at: &mut At<'_, Top>, first: &Member<Fake>, child: &Member<Fake>, b
 /// This one of its threads counts itself.
 fn one_stands(at: &mut At<'_, Top>, child: &Member<Fake>, nth: Nth) {
     let stands = |signals: &signal::OfProcess<Fake>, at: &mut At<'_, _>| signals.stands(at, nth);
-    child.counts(at, || Goes::ItAlone, stands, signal::others_go_first::<Fake>)
+    child.counts(at, |_, _| false, stands, signal::others_go_first::<Fake>)
 }
 /// The last thread is just counting itself, and another one ends the process at that moment. The parent hears of no stop: a thread that has ended the
 /// process has done so before it comes off the count, and whoever counts itself asks only then.
@@ -2993,15 +2993,11 @@ fn a_kill_comes_before_the_last_one_stands() {
             assert_eq!(first.send_to(at, whom, Some(Signal::SIGSTOP), signal::To::Process), Ok(true));
             child.begins_to_stop(at, Nth::FIRST);
             let is_killed = Cell::new(false);
-            let goes = || match is_killed.get() {
-                true => Goes::ItsProcess,
-                false => Goes::ItAlone,
-            };
             let stands = |signals: &signal::OfProcess<Fake>, at: &mut At<'_, _>| {
                 is_killed.set(true);
                 signals.stands(at, Nth::FIRST)
             };
-            child.counts(at, goes, stands, signal::others_go_first::<Fake>);
+            child.counts(at, |_, _| is_killed.get(), stands, signal::others_go_first::<Fake>);
             let is_told = first.signals.has_come(at, CHLD);
             self::goes(&child, &mut at.lend(), end_of(child.pid));
             gets_all(at, first, &[child.pid]);
@@ -3173,6 +3169,26 @@ fn sigcont_says_something_to_one_of_many_threads() {
             goes(&child, &mut at.lend(), end_of(child.pid));
             gets_all(at, first, &[child.pid]);
             assert!(says, "SIGCONT waits for one thread, and says what it said")
+        })
+    })
+}
+/// A real-time signal goes to one thread, with a value, and there is no memory for it. Its sender hears that.
+#[test]
+fn a_signal_to_one_thread_without_memory() {
+    alone("family::tests::a_signal_to_one_thread_without_memory", || {
+        first_process(|at, first| {
+            let child = has_a_child(at, first);
+            const HIGHEST: Signal = Signal::new(64).expect("a signal");
+            child.signals.holds_back(at, HIGHEST);
+            let tid = Tid::first_of(child.pid);
+            let sends = |at: &mut At<'_, Top>| {
+                first.sends_to_one(at, (Some(tid), tid), Some(HIGHEST), signal::OfProcess::a_value())
+            };
+            let none = (0..SIZES).map(|size| with_few(at, (size, 0), sends)).collect::<Vec<_>>();
+            let refused = none.iter().filter(|sent| **sent == Err(signal::NotSent::NoMemory)).count();
+            goes(&child, &mut at.lend(), end_of(child.pid));
+            gets_all(at, first, &[child.pid]);
+            assert_eq!(refused, 1, "how many times a sender hears that there is no memory")
         })
     })
 }
@@ -3704,7 +3720,7 @@ fn a_threads_end_is_short() {
                 has_one(at, first, number, goes)
             }
             let its = Called::new(pid(50), goes);
-            first.takes_no_more(&mut at.lend(), goes, Goes::ItAlone);
+            first.takes_no_more(&mut at.lend(), goes);
             let (goes, steps) = Fake::longest_hold(|| first.thread_goes(&mut at.lend(), &its, Goes::ItAlone));
             assert_eq!(goes, Ok(()));
             assert!(steps <= 100, "steps in the hold in which it leaves: {steps}, with {MANY} children");

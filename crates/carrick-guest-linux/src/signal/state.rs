@@ -1359,9 +1359,10 @@ impl<S: Sys> Signals<S> {
         #[cfg(carrick_planted)]
         let next =
             next.or(wrong!(AStopIsntLookedForAgain).then_some((Signal::SIGTSTP, Source::Process)));
-        let next = next.filter(|_| !self.halt.is_on());
+        let next = next.filter(|_| !self.halt.is_on() || wrong!(TheSecondStopBeginsToo));
         let stops = |&(signal, _): &(Signal, Source)| {
-            !self.is_caught(signal) && self.does(signal) == Does::Stops
+            let is_caught = self.is_caught(signal) && !wrong!(AStopIgnoresALaterHandler);
+            !is_caught && self.does(signal) == Does::Stops
         };
         let Some(next) = next.filter(stops) else {
             return Phase::Over;

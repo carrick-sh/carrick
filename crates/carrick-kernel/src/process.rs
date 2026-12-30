@@ -245,7 +245,9 @@ impl<S: Sys> Process<S> {
         self.members.with(at, |members, _| !members.has_only(me))
     }
     /// Somebody has ended it, or its last thread has.
-    pub(crate) fn is_ending(&self, at: &mut At<'_, Drain>) -> bool {
+    ///
+    /// Its threads hear of that only a few at a time. So whoever asks one of them may be told that the process goes on.
+    pub fn is_ending<H: Level>(&self, at: &mut At<'_, H>) -> bool {
         self.members.with(at, |members, _| !members.goes_on())
     }
     /// Nobody has ended it.

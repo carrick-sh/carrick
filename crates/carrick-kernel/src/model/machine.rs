@@ -397,7 +397,11 @@ pub fn has_come_to<S: Sys>(step: u32) {
 }
 /// This CPU does nothing before that.
 pub fn wait_for<const SHIPS: bool>(step: u32) {
-    while home::<Loom<SHIPS>>().step.load(Acquire) < step {
+    waits_until::<Loom<SHIPS>>(step)
+}
+/// The same, for a personality.
+pub fn waits_until<S: Sys>(step: u32) {
+    while home::<S>().step.load(Acquire) < step {
         park()
     }
 }

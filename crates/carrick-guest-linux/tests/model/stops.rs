@@ -5,10 +5,10 @@
 //! library's code. Only the few lines that go from there to a register or to a file are the model's.
 use super::{
     family::{
-        Its, LEAVES_ONCE_TOLD, Leaves, Program, holds_back, leaves, leaves_with, put_off,
-        runs_where, runs_with_threads,
+        Its, LEAVES_AFTER, LEAVES_ONCE_TOLD, Leaves, Program, holds_back, leaves, leaves_with,
+        put_off, runs_where, runs_with_threads,
     },
-    linux_family::{Begins, Goes, Got, Look},
+    linux_family::{Begins, Got, Look},
     machine::{beside, join_all, on_pause, reach, run_the_last, runs_beside, wait_for},
     platform::{Loom, top, whole},
     signal::{Nth, SIGNAL, To, WaitSignal},
@@ -31,6 +31,8 @@ carrick_kernel::scenarios! {
     a_signal_beside_the_end_of_a_stop = beside_the_walk::<SHIPS>, Some(0);
     a_process_ends_as_it_stops = ends_as_it_stops::<SHIPS>, Some(0);
     a_process_is_killed_before_all_stand = is_killed_before_all_stand::<SHIPS>, Some(0);
+    a_process_is_killed_as_another_one_leaves = is_killed_as_another_leaves::<SHIPS>, Some(0);
+    a_process_is_killed_and_one_isnt_told = is_killed_and_one_isnt_told::<SHIPS>, Some(0);
     a_stop_beside_a_wait_for_a_turn = beside_a_turn::<SHIPS>, Some(0);
     a_stop_beside_a_fork_that_begins_again = beside_a_fork::<SHIPS>, Some(0);
     a_stop_beside_an_execve = beside_an_execve::<SHIPS>, Some(0);
@@ -427,13 +429,98 @@ fn is_killed_before_all_stand<const SHIPS: bool>() {
                             reach::<SHIPS>(ENDS_IT);
                             wait_for::<SHIPS>(HAS_ENDED_IT);
                             let other = Nth::FIRST.after().expect("a second one");
-                            member.takes_no_more(&mut at.lend(), other, Goes::ItsProcess);
+                            member.takes_no_more(&mut at.lend(), other);
                             Look::HasToStand
                         }
                         _ => Look::Got(()),
                     }
                 };
-                member.looks(&mut cx.at, (Nth::FIRST, &cx.me), look);
+                member.looks(&mut cx.at, Nth::FIRST, look);
+            }
+            _ => panic!("nobody lets it go on"),
+        });
+        runs_beside::<SHIPS>();
+        assert_eq!(
+            hears(cx, its, WUNTRACED),
+            (child, ENDS),
+            "what the parent hears"
+        );
+        leaves(cx, its)
+    })
+}
+/// This thread looks at its signals, and finds these. The kernel's own look would find that it stands by then, and the thread would sleep.
+fn finds<const SHIPS: bool, const N: usize>(
+    cx: Cpu<'_, '_, SHIPS>,
+    its: &Its<Loom<SHIPS>>,
+    these: [Look<()>; N],
+) {
+    let mut these = these.into_iter();
+    let look = |_: &mut At<'_, Top>| these.next().unwrap_or(Look::Got(()));
+    its.member().looks(&mut cx.at, its.called().nth(), look);
+}
+/// One of two threads stops the process and stands. The other one leaves by itself, and has begun with that as the parent kills the process. So when
+/// it comes off the count, all that are left stand. The parent hears of the end alone.
+fn is_killed_as_another_leaves<const SHIPS: bool>() {
+    const RUNS: u32 = 1;
+    const STANDS: u32 = 2;
+    const IS_LEAVING: u32 = 3;
+    const IS_KILLED: u32 = 4;
+    runs_with_threads::<SHIPS>(|cx, its| {
+        LEAVES_AFTER.set(Some((IS_LEAVING, IS_KILLED)));
+        let child = its.forks(cx, |cx, its| match its.calls_before() {
+            0 => {
+                has_another(cx, its, |cx, _| {
+                    reach::<SHIPS>(RUNS);
+                    wait_for::<SHIPS>(STANDS);
+                    cx.end_thread(WELL.into())
+                });
+                // Whoever hasn't begun by then would stand before its first step.
+                wait_for::<SHIPS>(RUNS);
+                stops_itself(cx, its);
+                finds(cx, its, [Look::Stops, Look::HasToStand]);
+                reach::<SHIPS>(STANDS);
+                wait_for::<SHIPS>(IS_KILLED)
+            }
+            _ => panic!("nobody lets it go on"),
+        });
+        runs_beside::<SHIPS>();
+        wait_for::<SHIPS>(IS_LEAVING);
+        let kill = Some(Signal::SIGKILL);
+        let sent = (its.member()).send_to(&mut cx.at, Whom::One(child), kill, To::Process);
+        assert_eq!(sent, Ok(true), "it hasn't ended yet");
+        reach::<SHIPS>(IS_KILLED);
+        let end = ChildDid::Ended(Status::Signalled(Signal::SIGKILL));
+        assert_eq!(
+            hears(cx, its, WUNTRACED),
+            (child, end),
+            "what the parent hears"
+        );
+        leaves(cx, its)
+    })
+}
+/// The first of two threads begins with a stop, ends the process and comes off the count. The other one is the last that has to stand, and hasn't been
+/// told of the end: that tells one thread at once here. The parent hears of the end alone.
+fn is_killed_and_one_isnt_told<const SHIPS: bool>() {
+    const RUNS: u32 = 1;
+    const HAS_ENDED_IT: u32 = 2;
+    const IS_COUNTED: u32 = 3;
+    runs_with_threads::<SHIPS>(|cx, its| {
+        let child = its.forks(cx, |cx, its| match its.calls_before() {
+            0 => {
+                has_another(cx, its, |cx, its| {
+                    reach::<SHIPS>(RUNS);
+                    wait_for::<SHIPS>(HAS_ENDED_IT);
+                    finds(cx, its, [Look::HasToStand]);
+                    reach::<SHIPS>(IS_COUNTED)
+                });
+                wait_for::<SHIPS>(RUNS);
+                stops_itself(cx, its);
+                finds(cx, its, [Look::Stops]);
+                leaves_with(cx, 0);
+                (its.member()).takes_no_more(&mut cx.at.lend(), Nth::FIRST);
+                reach::<SHIPS>(HAS_ENDED_IT);
+                // As it goes, it tells the other one.
+                wait_for::<SHIPS>(IS_COUNTED)
             }
             _ => panic!("nobody lets it go on"),
         });

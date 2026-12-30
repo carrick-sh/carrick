@@ -607,6 +607,14 @@ carrick_wire::mistakes! {
     AKilledOneStillStands => [
         "carrick-guest-linux stops::many::a_process_is_killed_before_all_stand" says "what the parent hears",
         "carrick-guest-linux stops::ships::a_process_is_killed_before_all_stand" says "what the parent hears"];
+    /// The same, and that thread leaves by itself.
+    ALeavingOneSaysTheyStand => [
+        "carrick-guest-linux stops::many::a_process_is_killed_as_another_one_leaves" says "what the parent hears",
+        "carrick-guest-linux stops::ships::a_process_is_killed_as_another_one_leaves" says "what the parent hears"];
+    /// A process has been killed, and only a few of its threads have heard so far. The last one that counts itself goes by what it has heard itself.
+    WhoeverStandsAsksOnlyItself => [
+        "carrick-guest-linux stops::many::a_process_is_killed_and_one_isnt_told" says "what the parent hears",
+        "carrick-guest-linux stops::ships::a_process_is_killed_and_one_isnt_told" says "what the parent hears"];
     /// A thread looks whether its process has been killed, and only then takes the family's lock and counts itself. In between another thread has
     /// ended the process and has come off the count.
     ItLooksForTheKillTooEarly => ["carrick-guest-linux family::tests::a_kill_comes_before_the_last_one_stands"

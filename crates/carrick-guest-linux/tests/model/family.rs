@@ -6,7 +6,7 @@ use super::{
     linux_family::{self, Called, Families, Found, Got, Look, Member, NotNow, Unborn, Wants},
     machine::{
         beside, first_program, has_been_told, has_come_to, join_all, join_the_last, kernel,
-        nothing_is_left, run_all, run_the_first, start, starts_with, waits_until_told,
+        nothing_is_left, run_all, run_the_first, start, starts_with, waits_until, waits_until_told,
     },
     platform::{Loom, top},
     signal::{Next, Nth, SIGNAL, To},
@@ -77,6 +77,8 @@ std::thread_local! {
     static THREADS_LEAVE: Cell<bool> = const { Cell::new(false) };
     /// So one that isn't the first says with this step that it's on its way out, and waits there until somebody tells it to look.
     pub static LEAVES_ONCE_TOLD: Cell<Option<u32>> = const { Cell::new(None) };
+    /// One that isn't the first leaves by itself. It says so with the first step, and goes on as somebody has made the second one.
+    pub static LEAVES_AFTER: Cell<Option<(u32, u32)>> = const { Cell::new(None) };
 }
 /// Whoever ends in `f` does everything but the last part.
 pub fn put_off(f: impl FnOnce()) -> Vec<Leaves> {
@@ -169,6 +171,7 @@ pub fn runs<const SHIPS: bool>(first: Program<Loom<SHIPS>>) {
 /// The same, and each thread takes its signals and leaves under its own name.
 pub fn runs_with_threads<const SHIPS: bool>(first: Program<Loom<SHIPS>>) {
     LEAVES_ONCE_TOLD.set(None);
+    LEAVES_AFTER.set(None);
     THREADS_LEAVE.set(true);
     runs_all(first)
 }
@@ -412,7 +415,7 @@ impl<S: Sys> ThreadRole<S> for Its<S> {
         // Whoever is killed goes, and so does one whose signal ends the process.
         let _ = cx.stands_still(SIGNAL, |cx| {
             let process = cx.process();
-            member.looks(&mut cx.at, (nth, &cx.me), |at| {
+            member.looks(&mut cx.at, nth, |at| {
                 match member.signals.takes(at, nth, process) {
                     Next::Nothing | Next::Ends(_) | Next::Runs(_) => Look::Got(()),
                     Next::Stops => Look::Stops,
@@ -440,8 +443,14 @@ impl<S: Sys> ThreadRole<S> for Its<S> {
             });
             waits_until_told(&its.expect("it's still there"))
         }
-        let goes = who(exiting);
-        member.takes_no_more(&mut exiting.at(), called.nth(), goes);
+        if let Some((says, waits)) = LEAVES_AFTER.get()
+            && self.of == Of::ASibling
+            && !exiting.its_process_ends()
+        {
+            has_come_to::<S>(says);
+            waits_until::<S>(waits)
+        }
+        member.takes_no_more(&mut exiting.at(), called.nth());
         let goes = who(exiting);
         while let Err(before) = member.thread_goes(&mut exiting.at(), called, goes) {
             while !member.sorts(&mut exiting.at(), before) {}

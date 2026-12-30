@@ -2516,7 +2516,7 @@ impl<S: Sys> Member<S> {
     /// All that a thread does with its children when it leaves, and nothing in between (used by the loom model).
     #[cfg(test)]
     pub(crate) fn thread_goes_alone(&self, at: &mut At<'_, Drain>, its: &Called<S>) {
-        self.takes_no_more(at, its.nth, Goes::ItAlone);
+        self.takes_no_more(at, its.nth);
         while let Err(row) = self.thread_goes(at, its, Goes::ItAlone) {
             while !self.sorts(at, row) {}
         }

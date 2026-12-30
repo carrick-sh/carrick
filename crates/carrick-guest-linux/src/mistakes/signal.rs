@@ -438,6 +438,12 @@ carrick_wire::mistakes! {
     AThreadsOwnStopKeepsItsPlace => ["carrick-guest-linux signal::state::tests::a_stop_that_is_taken_leaves_its_place" says "it has gone, and still counts"];
     /// A void stop goes, and whatever else a program has said to this thread goes with it.
     AVoidStopTakesAllAlong => ["carrick-guest-linux signal::state::tests::a_void_stop_leaves_the_others" says "another signal has gone with the stop"];
+    /// There is no memory for a signal to one thread. It's lost, and its sender hears that all is well.
+    OneThreadsSignalIsLostUnsaid => ["carrick-guest-linux family::tests::a_signal_to_one_thread_without_memory" says "how many times a sender hears that there is no memory"];
+    /// A thread has seen a stop, and another one has set a handler for it since. The process stops all the same.
+    AStopIgnoresALaterHandler => ["carrick-guest-linux signal::state::tests::a_stop_that_has_a_handler_by_now_stops_nobody" says "it has a handler by now, and a thread has to stand"];
+    /// Two threads have each seen a stop, and the second one begins a halt although one is on.
+    TheSecondStopBeginsToo => ["carrick-guest-linux signal::state::tests::two_stops_are_one_halt" says "it was off a moment ago"];
     /// A thread has seen a stop, and SIGCONT has taken it back since. The thread stops the process all the same, and nobody lets it go on.
     AStopIsntLookedForAgain => ["carrick-guest-linux signal::state::tests::a_stop_that_is_gone_again_stops_nobody" says "SIGCONT came first, and a thread has to stand"];
     /// Two threads want a signal at their parent's end. The first one ends a halt, and the second one comes in the same hold. So nobody hears that the
