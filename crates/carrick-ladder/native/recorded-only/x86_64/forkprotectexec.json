@@ -1,0 +1,41 @@
+{
+  "program": "forkprotectexec",
+  "arch": "x86_64",
+  "program_sha256": "de266bece052d0a86083b3943eb033848e7cd36a3e121a715f294d427144c291",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 158,
+  "stdout_sha256": "cbab55376c9a00ff791f957f42ad139da4d945d9dde8cd24313a3a72217a396d",
+  "stdout": "rwx=0\nrw=11\nrwx_child_drops_exec=11\nrw_child_adds_exec=0\nfirst_of_two_child_drops_exec=11\nbeside_the_page_that_drops_exec=0\nrwx_after_that=0\nrw_after_that=11\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "0868c93f3618d2b8eaf084f8eae5a94ec0e334bd5fd2084ba3125faf34778e8e",
+    "noticed": [
+      1,
+      7,
+      9,
+      10,
+      13,
+      57,
+      61,
+      157,
+      158
+    ],
+    "unnoticed": [
+      11,
+      12,
+      14,
+      131,
+      218
+    ]
+  }
+}

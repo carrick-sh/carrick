@@ -1,0 +1,45 @@
+{
+  "program": "sigpairrace",
+  "arch": "x86_64",
+  "program_sha256": "62e2d0501b9e0415a7a505d9dff1c716e7e9665801c2d760e49fc1bdea8d7395",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 67,
+  "stdout_sha256": "888148a2c504d05642b06edabbdf58133af4b1bab525406013545f1dcc2419b5",
+  "stdout": "both_wait=true handled_early=0\nusr1=1 usr2=1\nchild_ended_well=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "6fa9cdc98c2dedf018116cb1dc3e29162f5dd39a84fe154ce5fd07678d8b8b43",
+    "noticed": [
+      0,
+      1,
+      7,
+      9,
+      10,
+      13,
+      14,
+      22,
+      39,
+      57,
+      61,
+      62,
+      127,
+      158
+    ],
+    "unnoticed": [
+      11,
+      12,
+      131,
+      218
+    ]
+  }
+}

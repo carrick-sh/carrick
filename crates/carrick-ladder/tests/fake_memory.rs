@@ -5772,14 +5772,22 @@ fn the_next_in_line_is_not_refused_too() {
 }
 /// The first in line wants two neighbours, and the next one a single frame. A single frame comes back. The first one is refused, and
 /// the frame is the next one's. Whoever comes then doesn't pass them.
+///
+/// CPU 3 comes last. Before it's in line, or has passed it, CPU 0 gives nothing back, so nobody in line has an answer. So if CPU 3 has a
+/// frame before CPU 0 has begun with that, it has passed the line. If it gets one later, CPU 2 was refused, and says so itself. CPU 2 waits
+/// with its answer, and keeps its frame, until CPU 3 has said what it got, or that one might get the same frame. CPU 1 waits for nobody.
 #[test]
 fn a_long_run_holds_nobody_up() {
     static STEPS: Steps = Steps::new();
+    static GIVES_BACK: AtomicBool = AtomicBool::new(false);
     in_line("a_long_run_holds_nobody_up", 4, |cx, has| {
         match cx.cpu.0 {
             0 => {
                 STEPS.does(0, || has.small = None);
-                STEPS.does(4, || cx.drain());
+                STEPS.after(3);
+                STEPS.sleep(&[3], 4);
+                GIVES_BACK.store(true, Release);
+                cx.drain()
             }
             1 => {
                 STEPS.after(1);
@@ -5790,8 +5798,8 @@ fn a_long_run_holds_nobody_up() {
                 STEPS.after(1);
                 STEPS.sleep(&[1], 9);
                 let frame = take(cx);
-                assert!(frame.is_some(), "refused, because the first was too long");
-                STEPS.does(5, || ());
+                STEPS.after(4);
+                assert!(frame.is_some(), "refused, because the first was too long")
             }
             _ => {
                 STEPS.after(1);
@@ -5799,10 +5807,11 @@ fn a_long_run_holds_nobody_up() {
                 // It's free from here on, and the first in line has no use for it.
                 STEPS.does(1, || has.frame = None);
                 STEPS.does(2, || cx.drain());
-                STEPS.does(3, || ());
                 let late = take(cx);
-                assert!(late.is_none(), "somebody passed the line");
-                STEPS.after(6)
+                let was_in_line = GIVES_BACK.load(Acquire);
+                assert!(late.is_none() || was_in_line, "somebody passed the line");
+                STEPS.does(3, || ());
+                assert!(late.is_none(), "the last in line has the next one's frame")
             }
         }
     })

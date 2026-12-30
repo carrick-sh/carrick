@@ -21,7 +21,7 @@ pub struct Planted {
     /// It takes long, and nobody has to stand still for it.
     pub beside: Option<Beside>,
 }
-/// Why the runner lets long runs go beside each other, though everything with a machine has its turn alone. Each keeps so many cores busy.
+/// Why the runner lets long runs go beside each other, though only so many machines may run at once. Each keeps so many cores busy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Beside {
     /// `only_waits`: with this mistake the test waits for a limit. The runner takes nobody's word for it, and names those that don't wait.
