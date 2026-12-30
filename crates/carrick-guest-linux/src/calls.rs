@@ -1282,7 +1282,7 @@ fn times_reports_own_and_child_ticks() {
                 child_program: Duration::from_millis(100),
                 child_kernel: Duration::ZERO,
             }),
-            "after reaping: own time 50 ms, child time 100 ms"
+            "after reaping: own time 50 ms, reaped child time 100 ms"
         );
         stop(host)
     })
