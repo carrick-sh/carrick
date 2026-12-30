@@ -9,6 +9,7 @@ use crate::{
     files,
     futex::Futexes,
     launch, memory,
+    news::News,
     node::{Mounts, Node},
     paths,
     pipe::{self, Pipes},
@@ -35,6 +36,7 @@ pub struct Linux<S: Sys> {
     mounts: Pool<Mounts<S>>,
     procs: Pool<Proc<S>>,
     pub(crate) pipes: Pipes<S>,
+    pub(crate) news: Pool<News<S>>,
     futexes: Futexes<S>,
 }
 impl<S: Sys> Linux<S> {
@@ -52,6 +54,7 @@ impl<S: Sys> Linux<S> {
             mounts: Pool::new::<S>(),
             procs: Pool::new::<S>(),
             pipes: Pipes::default(),
+            news: Pool::new::<S>(),
         }
     }
 }

@@ -13,7 +13,9 @@ use crate::{
     eventfd,
     linux::{Early, LinuxThread},
     long_list::{LongList, held_for},
+    news::{Heard, News},
     signal::{self, BehindAStop, Cut, OrStood},
+    signalfd,
 };
 use carrick_kernel::{Cx, Moment};
 use carrick_linux_abi::{
@@ -312,7 +314,15 @@ fn look<S: Sys>(
     let ready = asked.each(cx, &mut |cx, fd, counts| {
         lines = lines.saturating_add(1);
         Ok(match me.process.files.open.get(&mut cx.at, fd) {
-            Ok(file) => Finds::These(file.found(&mut cx.at).only(counts)),
+            Ok(file) => {
+                let found = if let What::Signals(watches) = file.what() {
+                    let set = watches.set(&mut cx.at);
+                    signalfd::found(&mut cx.at, me, set)
+                } else {
+                    file.found(&mut cx.at)
+                };
+                Finds::These(found.only(counts))
+            }
             Err(_) => Finds::Closed,
         })
     })?;
@@ -341,9 +351,24 @@ fn sleeps<S: Sys>(
     // All that has a gate for this.
     let mut files = Kepts::<S>::with_room_for(lines, held_for(cx));
     let mut has_changed = false;
+    let mut signals = None;
     let all = asked.each(cx, &mut |cx, fd, counts| {
         let open = &me.process.files.open;
-        match keeps(&mut cx.at, &cx.me, open, &mut files, (fd, counts))? {
+        let kept = keeps(&mut cx.at, &cx.me, open, &mut files, (fd, counts))?;
+        // Whatever comes behind this count wakes it, and what came before is seen here. The file may be another than at the last look.
+        if let Kept::Signals(file) = &kept
+            && let What::Signals(watches) = file.what()
+        {
+            let news = signalfd::news(cx, me)?;
+            let (found, before) = news.looks(&mut cx.at, watches, |at, set| {
+                signalfd::found(at, me, set).only(counts)
+            });
+            has_changed |= found != PollEvents::NONE;
+            // The first count is the lowest one, so it's right for all of them.
+            signals.get_or_insert((news, before));
+        }
+        match kept {
+            Kept::Signals(_) => {}
             Kept::Open => {}
             Kept::HasGone => has_changed = true,
         }
@@ -352,13 +377,17 @@ fn sleeps<S: Sys>(
     let slept = match all {
         Err(why) => Err(why),
         Ok(_) if has_changed => Ok(Slept::UntilSomethingCame),
-        Ok(_) => sleeps_at(cx, me, &files, until, meanwhile),
+        Ok(_) => sleeps_at(cx, me, (&files, signals.as_ref()), until, meanwhile),
     };
     files.goes(&mut cx.at);
     slept
 }
-enum Kept {
+/// Where the signals of all signalfds are counted, and how many had come before the first of these was looked at.
+type BeforeTheLook<S> = (Ref<News<S>>, Heard);
+enum Kept<S: Sys> {
     Open,
+    /// It's a signalfd, and one of its signals may come. There is one gate for all of them.
+    Signals(Ref<OpenFile<S>>),
     /// Somebody has closed it since the look. Nobody would hear of it in a sleep.
     HasGone,
 }
@@ -370,7 +399,7 @@ fn keeps<S: Sys>(
     open: &Files<S>,
     files: &mut Kepts<S>,
     (fd, counts): (Fd, PollEvents),
-) -> Result<Kept, Early> {
+) -> Result<Kept<S>, Early> {
     let Ok(file) = open.get(at, fd) else {
         return Ok(if wrong!(WhatIsClosedIsForgotten) {
             Kept::Open
@@ -378,6 +407,13 @@ fn keeps<S: Sys>(
             Kept::HasGone
         });
     };
+    if let What::Signals(_) = file.what() {
+        return Ok(if counts.has(PollEvent::IN) {
+            Kept::Signals(file)
+        } else {
+            Kept::Open
+        });
+    }
     if watch(&file, me, counts)?.is_some() {
         files.push(at, (file, counts))?
     }
@@ -387,7 +423,7 @@ fn keeps<S: Sys>(
 fn sleeps_at<S: Sys>(
     cx: &mut Cx<'_, S>,
     me: &LinuxThread<S>,
-    files: &Kepts<S>,
+    (files, signals): (&Kepts<S>, Option<&BeforeTheLook<S>>),
     until: (Until, &mut Waits),
     meanwhile: &mut Option<SignalSet>,
 ) -> Result<Slept, Early> {
@@ -397,7 +433,8 @@ fn sleeps_at<S: Sys>(
     {
         return Ok(Slept::UntilTheTimeWasOver);
     }
-    let mut watches = Pinned::with_room_for(files.len(), held_for(cx));
+    let many = files.len().saturating_add(signals.iter().len());
+    let mut watches = Pinned::with_room_for(many, held_for(cx));
     let mut nth = 0usize;
     let all = loop {
         let Some(one) = files.get(nth) else {
@@ -405,7 +442,7 @@ fn sleeps_at<S: Sys>(
         };
         let (file, counts) = one.get_ref();
         let added = match watch(file, &cx.me, *counts) {
-            Ok(Some(watch)) => watches.push(&mut cx.at, watch).map_err(Early::from),
+            Ok(Some(watch)) => (watches.push(&mut cx.at, Either::This(watch))).map_err(Early::from),
             Ok(None) => Ok(()),
             Err(why) => Err(why),
         };
@@ -418,6 +455,13 @@ fn sleeps_at<S: Sys>(
             break goes_on;
         }
     };
+    let all = all.and_then(|()| {
+        let Some((news, before)) = signals else {
+            return Ok(());
+        };
+        let watch = Either::That(news.watch(&cx.me, *before));
+        watches.push(&mut cx.at, watch).map_err(Early::from)
+    });
     let slept = all.and_then(|()| rests(cx, me, &watches, until, meanwhile));
     watches.goes(&mut cx.at);
     slept
@@ -531,6 +575,8 @@ fn watch<'a, S: Sys>(
         // Nobody hears of an input's end before its bytes are read, so whoever asks for nothing else could sleep for ever. And nobody has
         // written yet how to wait for an output.
         What::Input(_) | What::Output(_) => return Err(Early::Unwritten),
+        // Its signals have one gate for the whole call: `Kept::Signals`.
+        What::Signals(_) => None,
         What::Null(_) | What::File(..) | What::Folder(..) | What::Place(_) => None,
     })
 }

@@ -12,7 +12,7 @@ use crate::{
     family::{HasStood, Look, Member, Remains},
     fewer_in_the_model,
     linux::{Early, LinuxThread},
-    tests_beside,
+    news, tests_beside,
 };
 use carrick_arch::{Arch, UserVa};
 use carrick_kernel::{Cx, Process, Thread, Trouble};

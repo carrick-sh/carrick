@@ -1000,7 +1000,7 @@ fn nobody_waits_for_a_stop_or_a_kill() {
                 // The sender would end the process at once. Here only the call looks.
                 let from = Message::of_process_1(signal, To::Process).from;
                 let budget = &mut Budget::of_one_hold();
-                let waits = (it.all).with(at, |all, _| all.waits_from_now_on(None, signal, from, budget));
+                let waits = (it.all).with(at, |all, at| all.waits_from_now_on(at, None, signal, from, budget));
                 assert!(waits, "there is room for it");
                 let looked = it.looks_to_its_end(at, nth(2), set, ItsTime::IsLeft, |_, _| WaitSignal::Stops);
                 drop(it);
@@ -1357,10 +1357,10 @@ fn default_ignored_sigchld_clears_child_news_in_later_portion() {
                 });
                 assert!(!more.is_over());
                 it.finishes_alone(at, more, others_go_first::<Fake>);
-                let has = |all: &mut Signals<Fake>, _: &mut At<'_, _>| {
+                let has = |all: &mut Signals<Fake>, at: &mut At<'_, _>| {
                     let waits = all.for_process.has(chld);
                     let by_hand = Message::of_process_1(chld, To::Process);
-                    let _ = all.is_sent(by_hand, &mut Budget::of_one_hold());
+                    let _ = all.is_sent(at, by_hand, &mut Budget::of_one_hold());
                     (waits, *all.senders.of(chld) != Some(Sender::Process(Pid::FIRST)))
                 };
                 let (has_chld, has_news) = it.all.with(at, has);
