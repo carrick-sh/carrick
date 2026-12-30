@@ -5,6 +5,10 @@ pub const PROGRAM: Program = Program::manual(
     &[
         Facts {
             due: Due::AlreadyIn(Slice(5)),
+            after: After::ends(
+                &[exits(0), exits(1)],
+                "it prints what `setitimer` says, also that there is no memory, and goes on",
+            ),
             ..Facts::of(Case::plain("getitimer"))
         },
         Facts {
