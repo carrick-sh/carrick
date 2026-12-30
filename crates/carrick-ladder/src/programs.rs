@@ -1027,6 +1027,7 @@ pub const TIMED: &[Timed] = &[
     ),
     Timed::forks_with("forks-512-mib", 512, Then::Nothing, Rounds(6_000)),
     Timed::plain("pingpong", Some(Rounds(300_000))),
+    Timed::plain("to_and_fro", Some(Rounds(100_000))),
     Timed {
         takes: 64,
         ..Timed::plain("rewrite", Some(Rounds(100)))

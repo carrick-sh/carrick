@@ -437,7 +437,10 @@ fn each_timed_program_runs() {
             }
             stop(machine);
         }
-        assert_eq!(others, ["forks", "pingpong", "rewrite", "starts"]);
+        assert_eq!(
+            others,
+            ["forks", "pingpong", "to_and_fro", "rewrite", "starts"]
+        );
         let want = [
             "contended",
             "contended-long",
@@ -584,6 +587,60 @@ fn bytes_alone_exact_counts() {
             Count::FrameUnused,
         ] {
             assert_eq!(diff(zero), 0, "{zero:?} must stay 0 per round");
+        }
+    })
+}
+/// Exact counts for `to_and_fro`: two processes ping-pong `SIGUSR1` with a handler via
+/// `rt_sigsuspend`, making 6 syscalls per round (kill + rt_sigsuspend + rt_sigreturn each),
+/// 2 wakes per round (1 per signal to a waiting thread), and 0 faults or host trips.
+#[test]
+fn to_and_fro_exact_counts() {
+    alone(|| {
+        let base = programs::TIMED
+            .iter()
+            .find(|timed| timed.name == "to_and_fro")
+            .expect("to_and_fro is in TIMED");
+        let run_rounds = |rounds: u32| {
+            let timed = programs::Timed {
+                rounds: Some(programs::Rounds(rounds)),
+                ..*base
+            };
+            let m = machine(1, MEMORY);
+            let output = m
+                .run(launch_timed(&timed).expect("its image"))
+                .expect("a launch")
+                .wait_with_output()
+                .expect("it runs");
+            assert_eq!(status(output.end), RecordStatus::Exited(0));
+            assert_eq!(
+                String::from_utf8_lossy(&output.stdout.bytes),
+                format!("to_and_fro\n  rounds {rounds}\n  handled {rounds}\n")
+            );
+            stop(m)
+        };
+        let one = run_rounds(1);
+        let more = run_rounds(101);
+        let diff =
+            |what: Count| more.kernel[what as usize] as i64 - one.kernel[what as usize] as i64;
+        assert_eq!(diff(Count::Call), 100 * 6, "6 syscalls per round");
+        assert_eq!(
+            diff(Count::Copy),
+            100 * 10,
+            "10 copies per round (sigset + 2 frame writes + 2 frame reads, each side)"
+        );
+        assert_eq!(diff(Count::Switch), 100 * 2, "2 switches per round");
+        assert_eq!(diff(Count::Slept), 100 * 2, "2 sleeps per round");
+        for zero in [
+            Count::Request,
+            Count::Reply,
+            Count::UnknownCall,
+            Count::FrameUnused,
+            Count::Fault,
+            Count::Wake,
+            Count::FrameOut,
+            Count::PieceOut,
+        ] {
+            assert_eq!(diff(zero), 0, "{zero:?} must stay 0 per round on 1 CPU");
         }
     })
 }
