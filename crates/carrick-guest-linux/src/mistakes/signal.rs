@@ -318,7 +318,8 @@ carrick_wire::mistakes! {
         "carrick-ladder handlers::a_handler_runs_at_every_way_out" says "handler ran",
         "carrick-ladder cuts::a_child_ends_and_its_parent_wakes" says "how the parent ended"];
     /// There is no memory for a handler's frame. The signal is lost, and the program goes on as if nobody had sent one.
-    NobodyHearsOfALostFrame => ["carrick-ladder handlers::a_frame_runs_out_of_memory_anywhere" says "child OOM on frame ended with SIGSEGV"];
+    NobodyHearsOfALostFrame => ["carrick-ladder memory_may_run_out_anywhere"
+        says "abort at Tgkill: nobody has said that this may come of it"];
     /// A thread is killed while it waits for a frame's memory, and that ends its process as if there were none. A sibling's `execve` may have
     /// killed it, and then the new program ends.
     AKilledFrameEndsTheProcess => ["carrick-ladder in_line::an_exec_ends_a_sibling_whose_handler_wants_memory"
@@ -329,7 +330,10 @@ carrick_wire::mistakes! {
     /// where no two free frames are side by side.
     AFrameLiesInOnePiece => [
         "carrick-guest-linux signal::deliver::tests::a_long_frame_lies_in_two_pages" says "room for a frame, and no two free frames",
-        "carrick-ladder a_handler_needs_no_neighbours" says "first_handler: not as on Linux"];
+        "carrick-ladder a_handler_needs_no_neighbours" says "PAGE: somebody can't do without a long run"];
+    /// Room for a handler's frame asks as a call does that can go on without it. So the program ends for want of memory, and not the largest one.
+    AFramesRoomCanDoWithout => ["carrick-ladder handlers::a_frame_runs_out_of_memory_anywhere"
+        says "a child without memory for a frame is killed"];
     /// Only the first page of a frame is copied, and arm64's is longer.
     TheEndOfAFrameStaysBehind => [
         "carrick-guest-linux signal::deliver::tests::a_long_frame_lies_in_two_pages" says "the program has another frame"];
@@ -468,6 +472,10 @@ carrick_wire::mistakes! {
     AVoidStopTakesAllAlong => ["carrick-guest-linux signal::state::tests::a_void_stop_leaves_the_others" says "another signal has gone with the stop"];
     /// There is no memory for a signal to one thread. It's lost, and its sender hears that all is well.
     OneThreadsSignalIsLostUnsaid => ["carrick-guest-linux family::tests::a_signal_to_one_thread_without_memory" says "how many times a sender hears that there is no memory"];
+    /// A thread has taken a signal for its handler, and its process has to stand before that runs. The handler runs all the same.
+    ATakenSignalRunsBeforeTheHalt => ["carrick-guest-linux signal::state::tests::a_taken_signal_outlasts_a_halt" says "a handler runs, and its process has to stand"];
+    /// The same, and once the process goes on, nobody knows of that signal any more.
+    AHaltForgetsATakenSignal => ["carrick-guest-linux signal::state::tests::a_taken_signal_outlasts_a_halt" says "its handler runs as the process goes on"];
     /// A thread has seen a stop, and another one has set a handler for it since. The process stops all the same.
     AStopIgnoresALaterHandler => ["carrick-guest-linux signal::state::tests::a_stop_that_has_a_handler_by_now_stops_nobody" says "it has a handler by now, and a thread has to stand"];
     /// Two threads have each seen a stop, and the second one begins a halt although one is on.

@@ -184,8 +184,10 @@ fn two() {
     both.say_both();
     title(b"both wait for 40, and it comes twice");
     let both = Both::new([only(REAL_TIME); 2], true);
-    send(REAL_TIME);
-    send(REAL_TIME);
+    // Not `kill`: without memory that says nothing, and the second one is lost. Then somebody would wait for ever.
+    for _ in 0..2 {
+        must(queue(must(call(GETPID, [])), REAL_TIME, 0));
+    }
     both.say_both();
     say_set(b"waiting are ", waiting());
     a_handler_beside_it()

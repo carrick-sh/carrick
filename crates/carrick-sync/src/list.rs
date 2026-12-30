@@ -2,7 +2,7 @@
 //! an object's is in the object. Each is linked through itself.
 use crate::{
     At, AtomPtr, ChangeL, Drain, Gate, Node, Platform, Slot, Spin, State, Waits, Word, check,
-    gate::leave,
+    gate::{Beside, leave},
     must, stop,
     word::{Look, Source},
     wrong,
@@ -13,9 +13,64 @@ use core::{
     marker::PhantomPinned,
     pin::Pin,
     ptr::{self, NonNull},
-    sync::atomic::Ordering::Relaxed,
+    sync::atomic::{AtomicU64, Ordering::Relaxed},
 };
 
+/// How a place stands: in a queue or in none, which queue that is, and whether its wait may [begin anew](Place::new_rearmable) there.
+///
+/// **The queue's number is for the [objects](Node) that wait there.** No two queues ever have the same, and one that has been empty is another queue
+/// from then on. An object has it from when it joins, and so has the first place in its queue, whoever waits there: whoever leaves as the first
+/// one gives it to the next. So it stays with the places, wherever a gate itself is moved, and a queue has no more in it than its two ends.
+///
+/// **It's beside what a gate's lock guards,** because somebody may ask for the number with another gate in its hand. It changes only under the lock of
+/// the gate that has the place in its queue, and an object's number stays the same until it has left. No model has to try orders of it: under
+/// another gate's lock nothing goes by it but that one check, and whoever asks for the rest also reads what the lock guards.
+///
+/// All of it is one word, because every node of every object has one of these: see `Queue::IS_SMALL`.
+struct Stands(AtomicU64);
+impl Stands {
+    const LINKED: u64 = 1;
+    const REARMABLE: u64 = 2;
+    const FLAGS: u64 = Self::LINKED | Self::REARMABLE;
+    /// The number of no queue.
+    const NONE: u64 = 0;
+    fn nowhere(rearm: Rearm) -> Self {
+        Stands(AtomicU64::new(match rearm {
+            Rearm::No => 0,
+            Rearm::Yes => Self::REARMABLE,
+        }))
+    }
+    fn has(&self, flag: u64) -> bool {
+        self.0.load(Relaxed) & flag != 0
+    }
+    /// Bare: a number that nobody reckons with.
+    fn queue(&self) -> u64 {
+        self.0.load(Relaxed) & !Self::FLAGS
+    }
+    /// Only whoever has the lock writes it, so nothing comes in between.
+    ///
+    /// Bare: as above.
+    fn is_in(&self, queue: u64) {
+        let flags = self.0.load(Relaxed) & Self::FLAGS;
+        self.0.store(queue | flags, Relaxed)
+    }
+    fn joins(&self) {
+        check(!self.has(Self::LINKED), "I6: a place joined two queues");
+        self.0.store(self.0.load(Relaxed) | Self::LINKED, Relaxed)
+    }
+    /// True if it was in one.
+    fn leaves(&self) -> bool {
+        let before = self.0.load(Relaxed);
+        self.0.store(before & !Self::LINKED, Relaxed);
+        before & Self::LINKED != 0
+    }
+    /// Bare: as above.
+    fn another_queue() -> u64 {
+        static LAST: AtomicU64 = AtomicU64::new(Stands::NONE);
+        const ONE: u64 = Stands::FLAGS + 1;
+        LAST.fetch_add(ONE, Relaxed).wrapping_add(ONE)
+    }
+}
 /// Who waits in a place.
 pub(crate) enum Who<T: State, L: Spin, P: Platform> {
     /// And what a claim for this place would mean to the thread.
@@ -33,6 +88,7 @@ pub(crate) struct Place<T: State, L: Spin, P: Platform> {
     /// The gate whose queue it is in, or was in last. It changes only under that gate's lock.
     /// For an object, it is compared and never followed, alongside checking the gate's own queue.
     home: P::Ptr<Gate<T, L, P>>,
+    stands: Stands,
     inner: P::Cell<Inner<T, L, P>>,
     /// Only its thread changes it, under no lock, and only the idle check reads it besides. An object's is always free.
     ///
@@ -44,13 +100,12 @@ pub(crate) struct Place<T: State, L: Spin, P: Platform> {
 pub(crate) struct Inner<T: State, L: Spin, P: Platform> {
     prev: *const Place<T, L, P>,
     next: *const Place<T, L, P>,
-    pub(crate) linked: bool,
-    /// Set by `wait_with_rearm` so a concurrent wake or requeue still counts/moves this waiter while it re-arms.
-    pub(crate) rearmable: bool,
     /// Set before it is linked.
     pub waiter: Option<(Who<T, L, P>, T::Want)>,
     /// For a thread, which takes it as it leaves. An object's result is in its node.
     pub got: Option<T::Got>,
+    /// For which change somebody has looked at it last, if its gate [counts them](crate::Rounds).
+    pub(crate) seen: <T::Shared as Beside>::Seen,
     #[cfg(test)]
     gone: bool,
 }
@@ -71,6 +126,7 @@ impl<T: State, L: Spin, P: Platform> Place<T, L, P> {
     pub fn new() -> Self {
         Self::make(Rearm::No)
     }
+    /// For `wait_with_rearm`: a wake or a move to another gate still counts this one while it sets its alarm anew.
     pub fn new_rearmable() -> Self {
         Self::make(Rearm::Yes)
     }
@@ -78,25 +134,26 @@ impl<T: State, L: Spin, P: Platform> Place<T, L, P> {
         let inner = Inner {
             prev: ptr::null(),
             next: ptr::null(),
-            linked: false,
-            rearmable: matches!(rearm, Rearm::Yes),
             waiter: None,
             got: None,
+            seen: Default::default(),
             #[cfg(test)]
             gone: false,
         };
         Place {
             home: AtomPtr::new(ptr::null_mut()),
+            stands: Stands::nowhere(rearm),
             inner: Slot::new(inner),
             wait: Slot::new(None),
             _pin: PhantomPinned,
         }
     }
-    /// # Safety
-    /// As for `inner`.
-    pub unsafe fn is_rearmable(&self) -> bool {
-        // SAFETY: the caller's.
-        unsafe { self.inner(|i| i.rearmable) }
+    pub fn is_rearmable(&self) -> bool {
+        self.stands.has(Stands::REARMABLE)
+    }
+    /// Whether it's in its home's queue. For whoever has that lock.
+    pub fn is_linked(&self) -> bool {
+        self.stands.has(Stands::LINKED)
     }
     /// # Safety
     /// The caller holds the lock of the gate that has this place in its queue. If none has, the
@@ -153,7 +210,11 @@ impl<T: State, L: Spin, P: Platform> Drop for Place<T, L, P> {
         self.inner.with(|i| {
             // SAFETY: we have the only reference.
             let i = unsafe { &mut *i };
-            check(!i.linked, "I6: a waiter went away while it was in a queue");
+            let stands_alone = i.prev.is_null() && i.next.is_null() && !self.is_linked();
+            check(
+                stands_alone,
+                "I6: a waiter went away while it was in a queue",
+            );
             #[cfg(test)]
             {
                 i.gone = true
@@ -276,32 +337,49 @@ impl<T: State, L: Spin, P: Platform> Queue<T, L, P> {
         // SAFETY: both are in the queue.
         unsafe { place.inner(|i| i.next).as_ref() }
     }
-    /// True if `place` is linked in this queue. Only compares pointers, never follows `place`.
-    pub fn has(&self, place: &Place<T, L, P>) -> bool {
-        let mut next = self.first();
-        while let Some(p) = next {
-            if ptr::eq(p, place) {
-                return true;
-            }
-            next = self.after(p);
+    /// An object has just joined, in `place`.
+    pub fn knows(&self, place: &Place<T, L, P>) {
+        let first = &must(self.first(), "somebody has just joined").stands;
+        if first.queue() == Stands::NONE {
+            first.is_in(Stands::another_queue())
         }
-        false
+        place.stands.is_in(first.queue())
+    }
+    /// True if `place` is in this queue. It's an object's, and in this queue or in another one. However many wait here, it looks at the first
+    /// one only. It never follows `place`.
+    pub fn has(&self, place: &Place<T, L, P>) -> bool {
+        P::looks_at_one();
+        #[cfg(carrick_planted)]
+        if wrong!(WhoeverLeavesIsLookedFor) {
+            let mut before = self.first();
+            while let Some(one) = before.filter(|one| !ptr::eq(*one, place)) {
+                P::looks_at_one();
+                before = self.after(one)
+            }
+        }
+        let its = place.stands.queue();
+        let first = self.first().map(|first| first.stands.queue());
+        its != Stands::NONE && first == Some(its)
     }
     /// Inserts `place` right after `after`, or at the front when `after` is `None`.
     ///
     /// # Safety
     /// The place neither moves nor goes away until `unlink`.
     pub unsafe fn insert_after(&mut self, after: Option<&Place<T, L, P>>, place: &Place<T, L, P>) {
+        // Whoever comes first from now on has what the first one had. What it had in another queue is over.
+        let nr = match (after, self.first()) {
+            (None, Some(first)) if !wrong!(ANewFirstHasNoNumber) => first.stands.queue(),
+            _ => Stands::NONE,
+        };
+        place.stands.is_in(nr);
+        place.stands.joins();
         // SAFETY: it is in no queue yet, and the caller is about to wait in it. `after` and its
         // neighbours are in this queue.
         unsafe {
             match after {
                 Some(prev) => {
                     let next = prev.inner(|i| i.next);
-                    place.inner(|i| {
-                        check(!i.linked, "I6: a place joined two queues");
-                        (i.prev, i.next, i.linked) = (prev, next, true);
-                    });
+                    place.inner(|i| (i.prev, i.next) = (prev, next));
                     prev.inner(|i| i.next = place);
                     match next.as_ref() {
                         Some(n) => n.inner(|i| i.prev = place),
@@ -310,10 +388,7 @@ impl<T: State, L: Spin, P: Platform> Queue<T, L, P> {
                 }
                 None => {
                     let old = self.first;
-                    place.inner(|i| {
-                        check(!i.linked, "I6: a place joined two queues");
-                        (i.prev, i.next, i.linked) = (ptr::null(), old, true);
-                    });
+                    place.inner(|i| (i.prev, i.next) = (ptr::null(), old));
                     match old.as_ref() {
                         Some(first) => first.inner(|i| i.prev = place),
                         None => self.last = place,
@@ -354,6 +429,17 @@ impl<T: State, L: Spin, P: Platform> Queue<T, L, P> {
         // SAFETY: the caller's.
         unsafe { self.insert_after(last, place) }
     }
+    /// It stays in this queue, behind all others. Whoever moves an object asks for its [number](Self::knows) again.
+    ///
+    /// # Safety
+    /// It is in this queue, and that has no crowd.
+    pub unsafe fn moves_to_the_back(&mut self, place: &Place<T, L, P>) {
+        // SAFETY: the caller's.
+        unsafe {
+            self.unlink(place, None);
+            self.push(place, None)
+        }
+    }
     /// Does nothing if it is in no queue.
     ///
     /// # Safety
@@ -361,12 +447,12 @@ impl<T: State, L: Spin, P: Platform> Queue<T, L, P> {
     pub unsafe fn unlink(&mut self, place: &Place<T, L, P>, crowd: Option<&Crowd>) {
         // SAFETY: the caller's, and its neighbours are in this queue too.
         unsafe {
-            let (prev, next, linked) = place.inner(|i| {
-                let old = (i.prev, i.next, i.linked);
-                (i.prev, i.next, i.linked) = (ptr::null(), ptr::null(), false);
+            let (prev, next) = place.inner(|i| {
+                let old = (i.prev, i.next);
+                (i.prev, i.next) = (ptr::null(), ptr::null());
                 old
             });
-            if !linked {
+            if !place.stands.leaves() {
                 return;
             }
             let ours = (!prev.is_null() || ptr::eq(self.first, place))
@@ -386,7 +472,12 @@ impl<T: State, L: Spin, P: Platform> Queue<T, L, P> {
                 None => self.first = next,
             }
             match next.as_ref() {
-                Some(n) => n.inner(|i| i.prev = prev),
+                Some(n) => {
+                    n.inner(|i| i.prev = prev);
+                    if prev.is_null() && !wrong!(TheFirstTakesTheNumberAlong) {
+                        n.stands.is_in(place.stands.queue())
+                    }
+                }
                 None => self.last = prev,
             }
         }

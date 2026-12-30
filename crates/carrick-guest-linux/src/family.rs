@@ -21,8 +21,8 @@ use carrick_linux_abi::{
 };
 use carrick_mem::{Map, NoMemory, Pool, Pooled, Ref, Row, Sys, TakeError, Vacant};
 use carrick_sync::{
-    Alert, At, AtomU64, Current, Drain, Ended, FamilyL, Gate, Killed, Law, Level, Locked, ObjectL,
-    State, Top, Until,
+    Alert, AlsoInRounds, At, AtomU64, Current, Drain, Ended, FamilyL, Gate, InRounds, Killed, Law,
+    Level, Locked, ObjectL, Round, State, Top, Until,
 };
 use carrick_wire::{InARow, check, low_half, must, stop};
 use core::{
@@ -250,8 +250,10 @@ enum Person<S: Sys> {
         parent: Option<Pid>,
         belongs: Belongs,
         about: Ref<About<S>>,
-        /// Leader's name at exit, for `/proc/<pid>/stat`.
+        /// Leader's name at exit, for `/proc/<pid>/stat` and `/proc/<pid>/status`.
         name: ThreadName,
+        /// Leader's five signal masks at exit, for `/proc/<pid>/status`.
+        masks: signal::SignalMasks,
         /// How long it has worked, for whoever asks for its clock.
         worked: Used,
         /// Its first thread could run there: sched_getaffinity(2).
@@ -698,19 +700,14 @@ impl<S: Sys> Known<S> {
             }
         }
     }
-    /// It has ended, and its parent hears of that in this same hold. If its `heir` has got its children, that one finds them from now
-    /// on. Drop what comes back once the lock is open.
-    #[must_use]
-    fn loses(
-        &mut self,
+    /// Turns a living `person` into `Person::Left` and returns what the caller needs to notify.
+    #[inline(never)]
+    fn take_living(
+        person: &mut Person<S>,
         at: &mut At<'_, FamilyL>,
-        pid: Pid,
         how: Status,
-        heir: Option<Pid>,
-        (budget, unfinished): (&mut signal::Budget<S>, &mut Unfinished<S>),
-    ) -> Person<S> {
-        let person = &mut must(self.people.get_mut(&pid), "nobody knows who leaves").person;
-        let (parent, belongs, about, (the_rest, over, worked), ran_on, name, _kept_list) =
+    ) -> (Person<S>, Option<Pid>, Orphans, Option<Sender>, Over) {
+        let (parent, belongs, about, (the_rest, over, worked), ran_on, (name, masks), _kept_list) =
             match person {
                 Person::Lives {
                     parent,
@@ -736,7 +733,7 @@ impl<S: Sys> Known<S> {
                         member.about.clone(),
                         the_rest,
                         member.signals.the_first_ran_on(at),
-                        member.signals.first_name(at, *main),
+                        member.signals.first_status(at, *main),
                         *robust_list,
                     )
                 }
@@ -751,6 +748,7 @@ impl<S: Sys> Known<S> {
             belongs,
             about,
             name,
+            masks,
             worked,
             ran_on,
             #[cfg(carrick_planted)]
@@ -761,6 +759,21 @@ impl<S: Sys> Known<S> {
             },
         };
         let gone = mem::replace(person, left);
+        (gone, parent, wish, the_rest, over)
+    }
+    /// It has ended, and its parent hears of that in this same hold. If its `heir` has got its children, that one finds them from now
+    /// on. Drop what comes back once the lock is open.
+    #[must_use]
+    fn loses(
+        &mut self,
+        at: &mut At<'_, FamilyL>,
+        pid: Pid,
+        how: Status,
+        heir: Option<Pid>,
+        (budget, unfinished): (&mut signal::Budget<S>, &mut Unfinished<S>),
+    ) -> Person<S> {
+        let person = &mut must(self.people.get_mut(&pid), "nobody knows who leaves").person;
+        let (gone, parent, wish, the_rest, over) = Self::take_living(person, at, how);
         if !wrong!(WhoHasLeftStillWants) {
             self.hears_a_wish(pid, wish, Orphans::GoOn)
         }
@@ -871,7 +884,7 @@ impl<S: Sys> Known<S> {
                 (heir.children).pulse(at, Children::orphans_are_here, Children::all_is_told)
             });
         check(news.is_none(), "SIGCHLD ends no halt");
-        unfinished.heir = rest.map(|rest| ToldOfAChild::new(heir, rest));
+        unfinished.heir = ToldOfAChild::new(heir, Round::default(), rest);
     }
     /// Its parent has ended, and it's just getting another one. Or it's still there, and only the thread has left that had this child. If the
     /// child wants a signal then, it gets that: PR_SET_PDEATHSIG(2const). It does what it would do if `kill` had sent it.
@@ -1036,8 +1049,7 @@ impl<S: Sys> Known<S> {
             let is_first = self.leaving.is_none();
             let has_children = !who.children.with(at, |all, _| all.is_empty());
             if !has_children && (is_first || wrong!(AnEndOvertakesAnother)) {
-                let does = (&mut signal::Budget::of_one_hold(), &mut hold.unfinished);
-                hold.gone.0 = Some(self.loses(at, who.pid, how, None, does));
+                self.leaves_alone(at, who.pid, how, &mut hold);
                 return hold;
             }
             if has_children && (is_first || wrong!(TwoLeaveAtOnce)) {
@@ -1052,6 +1064,18 @@ impl<S: Sys> Known<S> {
         }
         self.goes_on(at, who, &mut hold);
         hold
+    }
+    /// It has no children, and nobody else is leaving. Separate so `leaves` keeps its own stack small.
+    #[inline(never)]
+    fn leaves_alone(
+        &mut self,
+        at: &mut At<'_, FamilyL>,
+        pid: Pid,
+        how: Status,
+        hold: &mut AHold<S>,
+    ) {
+        let does = (&mut signal::Budget::of_one_hold(), &mut hold.unfinished);
+        hold.gone.0 = Some(self.loses(at, pid, how, None, does));
     }
     /// It has children, and nobody else is leaving. A function of its own, so that its caller has no room for this on its stack.
     #[inline(never)]
@@ -1888,7 +1912,9 @@ impl<S: Sys> Member<S> {
         needs: signal::Needs,
         budget: &mut signal::Budget<S>,
     ) -> (Option<signal::Rest<S>>, Option<OfAHalt>) {
-        if needs == signal::Needs::Room {
+        // If too many wait, nobody hears who has sent one by `tkill`, whichever signal it is *(record: `told_with_signals-full`)*.
+        let is_by_tkill = matches!(message.from, signal::Comes::Its(Sender::ToOneThread(_)));
+        if needs == signal::Needs::Room || is_by_tkill {
             budget.is_for(self.about.limit(at, Resource::PendingSignals).soft)
         }
         self.signals.tells(at, process, message, budget)
@@ -4120,23 +4146,35 @@ impl Wants<Means> {
 const ASKS: &str = "a process that nobody knows asks";
 const NOT_IN_THE_ROW: &str = "a child isn't in its parent's row, or only there";
 impl<S: Sys> State for Children<S> {
-    type Shared = ();
+    /// Of a stop and of going on they hear in rounds, because nobody takes that as they are looked at. Of all else they hear in one hold.
+    type Shared = AlsoInRounds;
     type Want = Wants<Means>;
     type Got = Handed;
     const NAME: &'static str = "the end of a child";
     /// A new wait looks at all children, and whoever sleeps already hears only of what has just happened.
-    fn ready(&self, _: &(), wants: &Wants<Means>) -> bool {
+    fn ready(&self, _: &AlsoInRounds, wants: &Wants<Means>) -> bool {
         #[cfg(carrick_planted)]
         if self.planted.looks_away() {
             return false;
         }
+        #[cfg(carrick_planted)]
+        if self.news.is_nothing() && self.planted.nobody_else_hears() {
+            return false;
+        }
         if self.news.is_nothing() || wrong!(ASleeperLooksAtAll) {
-            return self.found(wants).is_some()
-                || wrong!(WhoeverLeavesIsGone) && self.has_nobody(wants);
+            let says = self.first_found(wants);
+            self.news.has_said.set(says);
+            return says.is_some() || wrong!(WhoeverLeavesIsGone) && self.has_nobody(wants);
         }
         let says = self.hears(wants).ok();
         self.news.has_said.set(says);
         says.is_some()
+    }
+    /// The check isn't fooled by the mistake that hides news from all but one.
+    #[cfg(carrick_planted)]
+    fn ready_for_audit(&self, shared: &AlsoInRounds, wants: &Wants<Means>) -> bool {
+        let is_hidden = self.news.is_nothing() && self.planted.nobody_else_hears();
+        self.ready(shared, wants) || is_hidden && self.found(wants).is_some()
     }
     /// Nothing has happened that a sleeper could mean.
     fn is_over(&self) -> bool {
@@ -4146,31 +4184,32 @@ impl<S: Sys> State for Children<S> {
         }
         self.news.is_nothing() && !wrong!(WhoeverLeavesIsGone)
     }
-    fn take(&mut self, _: &(), wants: &Wants<Means>) -> Handed {
+    fn take(&mut self, _: &AlsoInRounds, wants: &Wants<Means>) -> Handed {
         let whom = if wrong!(AnyChildWillDo) {
             Means::All
         } else {
             wants.whom
         };
         let wants = &Wants { whom, ..*wants };
-        // `ready` has just asked the same.
+        // `ready` has just asked the same, and a look may be dear.
         let said = self.news.has_said.take();
         let said = said.filter(|_| !wrong!(AnyChildWillDo));
         let said = said.filter(|_| !wrong!(WhoeverGetsOneLooksTwice));
-        let got = if self.news.is_nothing() {
-            self.first_found(wants).unwrap_or(Hears::Nobody)
-        } else {
-            said.unwrap_or_else(|| self.hears(wants).unwrap_or(Hears::Nobody))
-        };
+        let got = said.unwrap_or_else(|| {
+            let again = if self.news.is_nothing() {
+                self.first_found(wants)
+            } else {
+                self.hears(wants).ok()
+            };
+            again.unwrap_or(Hears::Nobody)
+        });
         let pid = match got {
             Hears::This(pid) => pid,
             // The news stays, and everybody is woken who sleeps for it. If only one were, it might find another child first, and the rest would sleep on.
             Hears::ThereIsNews => {
                 #[cfg(carrick_planted)]
-                if wrong!(OneSleeperLooksForAll)
-                    && let Some(OfAChild { pid, .. }) = self.news.child
-                {
-                    self.is_no_news_any_more(pid)
+                if wrong!(OneSleeperLooksForAll) {
+                    self.planted.one_has_heard()
                 }
                 return Handed::LooksItself;
             }
@@ -4202,6 +4241,12 @@ impl<S: Sys> State for Children<S> {
         Handed::Its(Got::Child(pid, over.how.into(), spent))
     }
 }
+impl<S: Sys> InRounds for Children<S> {
+    /// A look here is a whole wait: it asks the row up to 36 times, for each half, each sort, and each place where a thread's children may stand. With
+    /// 1,000 children the dearest one takes about 420 steps, and a hold may take 6,000. Whoever finds something is told what the look has found, and nobody
+    /// looks again for that. With this many there is room for a row that is 20 deep.
+    const A_PORTION: usize = 8;
+}
 impl<S: Sys> Children<S> {
     /// Whoever sleeps and hasn't been asked yet doesn't get it too.
     fn is_no_news_any_more(&mut self, pid: Pid) {
@@ -4223,18 +4268,12 @@ impl<S: Sys> Children<S> {
         self.puts(place, pid, child);
         Some(child)
     }
-    /// It stands, or goes on. That takes the place of what nobody has asked for yet: wait(2). Whoever sleeps in a wait for it is woken. If another
-    /// parent is just leaving it these, whoever sleeps hears of it once that one [has left](Children::orphans_are_here).
+    /// It stands, or goes on. That takes the place of what nobody has asked for yet: wait(2). Whoever sleeps in a wait finds it in the round that
+    /// this begins. If another parent is just leaving it these, whoever sleeps hears of it once that one [has left](Children::orphans_are_here).
     fn does(&mut self, pid: Pid, life: Life) {
-        let child = self.puts_life(pid, life);
-        self.news.child = child
-            .filter(|child| self.is_here(child.turn))
-            .map(|child| OfAChild {
-                pid,
-                child,
-                is_there: true,
-                has_ended: false,
-            })
+        self.puts_life(pid, life);
+        #[cfg(carrick_planted)]
+        self.planted.news_comes()
     }
     /// A wait gets the news of one that has stopped or gone on. It lives. Unless this wait only looks, nobody else hears of that.
     fn takes_news(&mut self, pid: Pid, wants: &Wants<Means>, _: &GoesOn<'_>) -> Got {
@@ -4276,7 +4315,7 @@ impl<S: Sys> Children<S> {
         if let Some(pid) = self.found(wants) {
             return match self.all.get(&pid) {
                 Some(child) if child.has_news() => Begun::HasNews(pid),
-                _ => Begun::Takes,
+                _ => Begun::Takes(pid),
             };
         }
         let at_once = wants.how.at_once() && !wrong!(AtOnceWaits);
@@ -4292,17 +4331,23 @@ impl<S: Sys> Children<S> {
     /// A wait begins. It may take one that has ended, or sleep if one of those that it means still lives.
     fn can_sleep(&self, wants: &Wants<Means>) -> Result<(), CantSleep> {
         match self.begins(wants) {
-            Begun::Takes | Begun::Sleeps => Ok(()),
+            Begun::Takes(_) | Begun::Sleeps => Ok(()),
             Begun::HasNews(_) | Begun::Hears(_) => Err(CantSleep),
         }
     }
     /// What a new wait hears.
     fn answers(&mut self, wants: &Wants<Means>) -> Answer {
         match self.begins(wants) {
-            Begun::Takes => match self.take(&(), wants) {
-                Handed::Its(got) => Answer::Says(got),
-                Handed::LooksItself => stop("only an end is taken here"),
-            },
+            Begun::Takes(pid) => {
+                // `ready` may have found something for a sleeper whose wait had just ended otherwise. Nobody has taken that, and it isn't for this wait.
+                if !wrong!(AWaitGetsWhatAnotherLeft) {
+                    self.news.has_said.set(Some(Hears::This(pid)))
+                }
+                match self.take(&AlsoInRounds::default(), wants) {
+                    Handed::Its(got) => Answer::Says(got),
+                    Handed::LooksItself => stop("only an end is taken here"),
+                }
+            }
             Begun::HasNews(pid) => Answer::HasNews(pid),
             Begun::Sleeps => Answer::Sleeps,
             Begun::Hears(got) => Answer::Says(got),
@@ -4311,8 +4356,8 @@ impl<S: Sys> Children<S> {
 }
 /// See [`Children::begins`].
 enum Begun {
-    /// It gets one that has ended.
-    Takes,
+    /// It gets this one, which has ended.
+    Takes(Pid),
     HasNews(Pid),
     Sleeps,
     Hears(Got),
@@ -4328,13 +4373,25 @@ mod planted {
         /// Bare: a count of ends.
         ends: u32,
         now: Cell<bool>,
+        /// Somebody has heard of a stop, and nobody else shall.
+        one_has: bool,
     }
     impl Unseen {
         pub(super) const fn new() -> Self {
             Unseen {
                 ends: 0,
                 now: Cell::new(false),
+                one_has: false,
             }
+        }
+        pub(super) fn news_comes(&mut self) {
+            self.one_has = false
+        }
+        pub(super) fn one_has_heard(&mut self) {
+            self.one_has = true
+        }
+        pub(super) fn nobody_else_hears(&self) -> bool {
+            self.one_has
         }
         pub(super) fn one_more_ends(&mut self) {
             self.ends = self.ends.wrapping_add(1) % 8;
@@ -4393,6 +4450,32 @@ pub(crate) struct ProcStat {
     pub(crate) session: Session,
     /// Bare: count of threads in this process.
     pub(crate) num_threads: u32,
+}
+
+/// Read-only snapshot of one process or thread for `/proc/.../status`.
+#[derive(Clone, Copy)]
+pub(crate) struct ProcStatus {
+    pub(crate) tgid: Pid,
+    pub(crate) tid: Tid,
+    pub(crate) ppid: Option<Pid>,
+    pub(crate) name: ThreadName,
+    pub(crate) state: ThreadState,
+    /// Bare: count of threads in this process.
+    pub(crate) num_threads: u32,
+    pub(crate) sig_pnd: carrick_linux_abi::SignalSet,
+    pub(crate) shd_pnd: carrick_linux_abi::SignalSet,
+    pub(crate) sig_blk: carrick_linux_abi::SignalSet,
+    pub(crate) sig_ign: carrick_linux_abi::SignalSet,
+    pub(crate) sig_cgt: carrick_linux_abi::SignalSet,
+}
+
+/// Why writing `/proc/<pid>/comm` or `/proc/<pid>/task/<tid>/comm` was refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ProcCommError {
+    /// Target belongs to a different process (`EINVAL`).
+    OtherProcess,
+    /// Target thread or process has exited (`ESRCH`).
+    Gone,
 }
 
 /// Monotonic birth sequence number never given out twice to a process or thread.
@@ -4677,6 +4760,134 @@ impl<S: Sys> Family<S> {
                     }
                 }
                 Person::Comes | Person::Thread { .. } | Person::OnlyAName(_) => None,
+            }
+        })
+    }
+
+    /// Single-hold snapshot of `target` for `/proc/.../status` under `FamilyL -> SignalsL`
+    /// (or `FamilyL` alone for a zombie). Never wakes, stops, or waits for any thread.
+    pub(crate) fn proc_status(
+        &self,
+        at: &mut At<'_, Drain>,
+        target: ProcNamed,
+    ) -> Option<ProcStatus> {
+        self.known.with(at, |known, at| {
+            let checked = known.check_named(target)?;
+            match &checked.owner.person {
+                Person::Left {
+                    parent,
+                    name,
+                    masks,
+                    ..
+                } => {
+                    if !checked.is_leader {
+                        return None;
+                    }
+                    let masks = if wrong!(ProcStatusZombieZeroMasks) {
+                        signal::SignalMasks::EMPTY
+                    } else {
+                        *masks
+                    };
+                    Some(ProcStatus {
+                        tgid: checked.owner_pid,
+                        tid: checked.tid,
+                        ppid: *parent,
+                        name: *name,
+                        state: ThreadState::Zombie,
+                        num_threads: 1,
+                        sig_pnd: masks.sig_pnd,
+                        shd_pnd: masks.shd_pnd,
+                        sig_blk: masks.sig_blk,
+                        sig_ign: masks.sig_ign,
+                        sig_cgt: masks.sig_cgt,
+                    })
+                }
+                Person::Lives {
+                    member,
+                    parent,
+                    main,
+                    ..
+                } => {
+                    let nth = checked.nth.unwrap_or(*main);
+                    if let Some(ts) = member.signals.proc_thread_status(at, nth, *main) {
+                        let state = if ts.waiting {
+                            ThreadState::Sleeping
+                        } else {
+                            ThreadState::Running
+                        };
+                        Some(ProcStatus {
+                            tgid: checked.owner_pid,
+                            tid: checked.tid,
+                            ppid: *parent,
+                            name: ts.name,
+                            state,
+                            num_threads: ts.threads,
+                            sig_pnd: ts.masks.sig_pnd,
+                            shd_pnd: ts.masks.shd_pnd,
+                            sig_blk: ts.masks.sig_blk,
+                            sig_ign: ts.masks.sig_ign,
+                            sig_cgt: ts.masks.sig_cgt,
+                        })
+                    } else if checked.is_leader {
+                        let ts = member.signals.exited_leader_status(at);
+                        Some(ProcStatus {
+                            tgid: checked.owner_pid,
+                            tid: checked.tid,
+                            ppid: *parent,
+                            name: ts.name,
+                            state: ThreadState::Zombie,
+                            num_threads: ts.threads,
+                            sig_pnd: ts.masks.sig_pnd,
+                            shd_pnd: ts.masks.shd_pnd,
+                            sig_blk: ts.masks.sig_blk,
+                            sig_ign: ts.masks.sig_ign,
+                            sig_cgt: ts.masks.sig_cgt,
+                        })
+                    } else {
+                        None
+                    }
+                }
+                Person::Comes | Person::Thread { .. } | Person::OnlyAName(_) => None,
+            }
+        })
+    }
+
+    /// Updates a thread's name via `/proc/<pid>/comm` or `/proc/<pid>/task/<tid>/comm`,
+    /// including an exited leader while sibling threads still live. Only threads of the same
+    /// process may write (`ProcCommError::OtherProcess` -> `EINVAL`); an exited non-leader
+    /// thread or exited process returns `ProcCommError::Gone` (`ESRCH`).
+    pub(crate) fn proc_set_comm(
+        &self,
+        at: &mut At<'_, Drain>,
+        asker_pid: Pid,
+        target: ProcNamed,
+        name: ThreadName,
+    ) -> Result<(), ProcCommError> {
+        self.known.with(at, |known, at| {
+            let Some(checked) = known.check_named(target) else {
+                return Err(ProcCommError::Gone);
+            };
+            if checked.owner_pid != asker_pid && !wrong!(ProcCommAllowsOtherProcess) {
+                return Err(ProcCommError::OtherProcess);
+            }
+            match &checked.owner.person {
+                Person::Lives { member, main, .. } => {
+                    let nth = checked.nth.unwrap_or(*main);
+                    let numbered = if checked.is_leader {
+                        signal::Numbered::AsItsProcess
+                    } else {
+                        signal::Numbered::ByItself
+                    };
+                    if member.signals.set_thread_name(at, nth, numbered, name) {
+                        Ok(())
+                    } else {
+                        Err(ProcCommError::Gone)
+                    }
+                }
+                Person::Left { .. }
+                | Person::Comes
+                | Person::Thread { .. }
+                | Person::OnlyAName(_) => Err(ProcCommError::Gone),
             }
         })
     }

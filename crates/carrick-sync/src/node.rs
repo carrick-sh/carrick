@@ -185,7 +185,8 @@ impl<T: State, L: Spin, P: Platform> Node<T, L, P> {
                 old
             });
             if !lawless && goes {
-                w.settle(gate.shared(), at);
+                // SAFETY: it has just joined, and nothing below uses it.
+                unsafe { w.goes_as_it_comes(gate.shared(), at, NonNull::from(&self.place)) }
             }
             (true, old)
         });
@@ -349,8 +350,8 @@ impl<T: State, L: Spin, P: Platform> Node<T, L, P> {
     pub(crate) fn home(&self) -> *const Gate<T, L, P> {
         self.place.home()
     }
-    /// Its home is compared and never followed: that gate may have moved or gone. It is also
-    /// looked for in this gate's own queue, because `mem::replace` or `mem::swap` can put another
+    /// Its home is compared and never followed: that gate may have moved or gone. This gate's own
+    /// queue is asked for it too, because `mem::replace` or `mem::swap` can put another
     /// gate at the same address. The queue check alone is what keeps this memory-safe (a moved
     /// gate takes its queue with it); the address check is a rule we chose to stop on.
     fn must_be_in(&self, w: &Waiting<T, L, P>, gate: &Gate<T, L, P>) {

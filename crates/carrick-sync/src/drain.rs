@@ -159,7 +159,11 @@ impl DrainList {
             self.errands.run(at);
         }
         while wrong!(ADrainFinishesToo) && self.does_a_part(at) {}
-        self.settles();
+        if wrong!(ADrainForgetsTheRest) {
+            self.is_loose.set(false)
+        } else {
+            self.settles()
+        }
         ran
     }
     pub fn is_empty(&self) -> bool {
@@ -209,7 +213,7 @@ impl DrainList {
     pub fn is_over(&self) -> bool {
         let then = self.at_the_end.take();
         self.at_the_end.set(then);
-        let is_over = self.errands.is_empty() && then.is_none();
+        let is_over = self.errands.is_empty() && (then.is_none() || wrong!(OnlyErrandsAreOnTheWay));
         is_over && !(wrong!(ARestIsOnItsWay) && self.has_a_rest())
     }
     /// Nodes that were enrolled on this CPU, less those that were granted or withdrawn on it. The

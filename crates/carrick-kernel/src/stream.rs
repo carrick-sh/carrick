@@ -199,7 +199,6 @@ impl<S: Sys> Stream<S> {
             // Whoever asks for the rest hears of it. Only a fault of the program's own buffer answers a count; running out
             // of memory or a kill ends the thread instead.
             Err(AccessError::Fault { .. }) if n > 0 && !wrong!(PartialCopyLost) => Ok(n),
-            Err(AccessError::NoMemory) if n > 0 && wrong!(NoMemoryAnswersAPart) => Ok(n),
             Err(AccessError::Killed(_)) if n > 0 && wrong!(AKilledCopyAnswersAPart) => Ok(n),
             Err(why) => Err(why.into()),
             Ok(()) => Ok(n),
@@ -339,9 +338,6 @@ impl<S: Sys> Stream<S> {
             // A pipe's page comes out whole or not at all.
             n -= n % PAGE
         }
-        if matches!(copied, Err(AccessError::NoMemory)) && wrong!(NoMemoryCountsTheRest) {
-            n = before.min(there.iter().map(|span| index(span.len.into())).sum())
-        }
         if wrong!(AKilledCopyKeepsTheTurn) {
             me.word().alive().map_err(Ended::Killed)?
         }
@@ -361,7 +357,6 @@ impl<S: Sys> Stream<S> {
             // Whoever asks for the rest hears of it. Only a fault of the program's own buffer answers a count; running out
             // of memory or a kill ends the thread instead.
             Err(AccessError::Fault { .. }) if n > 0 => Ok(Some(n)),
-            Err(AccessError::NoMemory) if n > 0 && wrong!(NoMemoryAnswersAPart) => Ok(Some(n)),
             Err(AccessError::Killed(_)) if n > 0 && wrong!(AKilledCopyAnswersAPart) => Ok(Some(n)),
             Err(why) => Err(why.into()),
             Ok(()) => Ok(Some(n)),

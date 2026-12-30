@@ -6,9 +6,6 @@ carrick_wire::mistakes! {
     ARecordIsFetchedTwice => ["carrick-ladder a_record_is_copied_once" says "copies for a record, twice"];
     /// A page of a record has no memory, and the program goes on without it.
     NobodyHearsOfNoMemory => [
-        "carrick-ladder a_place_without_memory_ends_the_program" says "a page without memory",
-        "carrick-ladder no_memory_for_a_childs_record" says "a child without memory is killed",
-        "carrick-ladder no_memory_for_a_childs_exec" says "a child without memory is killed",
         "carrick-ladder a_clone_may_end_its_caller" says "1 pages missing, 0 processes ended"];
     /// `writev` looks where its pieces are, although there are none.
     NoPiecesNeedAPlace => ["carrick-guest-linux each_call_counts_its_records_in_its_own_way"
@@ -18,6 +15,9 @@ carrick_wire::mistakes! {
     /// `poll` takes as many descriptors as the process could allow itself, and not as many as it may have open.
     PollGoesByTheHardLimit => ["carrick-guest-linux each_call_counts_its_records_in_its_own_way"
         says "1001 descriptors at 0x1000"];
+    /// `poll` with a list of nothing takes any address for it, as `writev` does.
+    NoListIsAnywhere => ["carrick-guest-linux each_call_counts_its_records_in_its_own_way"
+        says "0 descriptors at 0x1000"];
     /// `getrandom` with a very long length is a bad address, and not as many bytes as there is room for.
     GetrandomTakesAllOfItsLength => ["carrick-guest-linux a_length_is_read_as_its_call_does"
         says "getrandom, 0x7ffff001 bytes"];

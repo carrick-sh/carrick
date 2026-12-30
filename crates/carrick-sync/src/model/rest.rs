@@ -24,6 +24,7 @@ scenarios! {
     a_short_sleep_and_then_a_long_one = a_short_sleep_and_then_a_long_one(), Some(3);
     a_wake_before_it_rearms_leaves_no_place = a_wake_before_it_rearms(false), Some(3);
     a_wake_before_it_rearms_and_another_wait = a_wake_before_it_rearms(true), Some(3);
+    a_drain_and_then_a_long_sleep = a_drain_and_then_a_long_sleep(), Some(3);
 }
 
 type Last = Box<dyn FnOnce(&mut At<'_, Drain>)>;
@@ -269,4 +270,15 @@ fn a_wake_before_it_rearms<const SHIPS: bool>(waits_again: bool) {
     });
     w.tick();
     join(t)
+}
+/// A drain leaves a rest where it is. The next sleep is long, and only the last part of that rest ends it.
+fn a_drain_and_then_a_long_sleep<const SHIPS: bool>() {
+    let w = World::<SHIPS>::new();
+    let tokens = gate::<_, SHIPS>(Few(0));
+    let its = tokens.clone();
+    has_to_bring::<SHIPS>(move |at| adds(&its, at));
+    // SAFETY: an errand gets a token that can't sleep.
+    unsafe { Loom::<SHIPS>::drain_list(|list| list.run(&mut top().lend())) };
+    let got = tokens.wait(&mut top(), &w.me(0), (), FOREVER);
+    assert!(got.is_ok(), "nobody has killed it")
 }
