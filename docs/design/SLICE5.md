@@ -940,13 +940,13 @@ enum RealTimer {
 
 `ITIMER_PROF`, `ITIMER_VIRTUAL`, `RLIMIT_CPU`, and `clock_nanosleep` by the clock of a process or a thread. All four ask for one thing that isn't there yet: somebody rings when so much CPU time *is used*. The model is `bells`.
 
-**The idea: time used is a clock, like a CPU's.** A process gets two gates of the kind that each CPU has, one for all its time and one for its program's share. Timers, the limit and sleepers enrol there with a node and a time, and are granted in order. So Linux's half is the one of layer a, and only one thing is new: who looks at such a clock, and when. A thread gets one such gate too, for `clock_nanosleep` by its clock. That's a step of its own, after the rest.
+**The idea: time used is a clock, though not a CPU's.** A process gets two gates, one for all its time and one for its program's share. Timers, the limit and sleepers enrol there with a node and a time, and are granted in order. So Linux's half is nearly the one of layer a. What is new is who looks at such a clock, and when. A thread gets one such gate too, for `clock_nanosleep` by its clock. That's a step of its own, after the rest.
 
 **Who owns what**
 
 | State | Owner | Lock |
 |---|---|---|
-| Who waits for which time | the process's two gates | that gate's |
+| Who waits for which time | the process's two gates, in the core's `Process` beside its `Account` | that gate's |
 | **The goal:** the earliest of those times, one for each gate | the process's `Account`, beside what it has used | the run queue's |
 | When this CPU looks next | the CPU, beside its timer's time, its slice and its brake | none, it's the CPU's own |
 | What a timer is set to, and its interval | the process, in its `Signals`, beside `RealTimer` | the signals' |
@@ -954,19 +954,28 @@ enum RealTimer {
 
 The order is the signals' lock, a gate's (as a clock's), and the run queue's innermost. None is new.
 
+**A type of its own: `Meter`, and not `Clock`.** Time used and time passed can't be mixed up then, and nothing builds that enrols for one at the other.
+
+- *Its news go another way.* A clock tells its CPU of an earlier time (`time_was_set`), and the kernel stops if that isn't the caller's own. That check stays as it is, and a `Meter` never comes there. There is one function to enrol at a process's gate, and that one sets the goal itself.
+- *Whoever is granted hears which it was.* What it gets is `Rang`: whose time, all or the program's, and how much is used. A bare `Ticks` couldn't say that. A limit and an `ITIMER_PROF` stand at the same gate, so a ring for all time looks at both.
+
+**How long a gate lives: as long as its process, and nobody follows a node there.** A CPU's clock never goes away, so a `Timer` may remember where it stands. A process does go, and its `Member` may stay until the parent has asked. So these nodes have no `Timer` around them. Whoever sets one or takes it off names the process, and has a reference to it. The last thread takes them all off while it still is in the process, in the hold that marks the end, and nobody sets one after that. The idle check asks only processes that are there. If one is forgotten, the kernel stops as the gate goes, and not later at a wrong address. A sleeper by another process's clock (step 3) keeps a reference to that process for as long as it stands there.
+
 **Who wakes whom**
 
 | What happens | Who does it | How |
 |---|---|---|
-| Somebody asks for a time | the caller | It enrols. Then, in one hold of the run queue's lock, the goal becomes the *lesser* of itself and the new time, and the CPUs that run this process are read. Each of those gets a nudge, the caller's own too |
+| Somebody asks for a time | the caller | It enrols, and then **sets the goal**: in one hold of the run queue's lock the goal becomes the *lesser* of itself and the new time, and if that changes it, the CPUs that run this process are read. Each of those gets a nudge, the caller's own too |
 | A CPU gets a thread, or keeps it after a look at the queue | that CPU, in the hold in which it does so | If there is a goal, it reckons when to look: below. Without a goal that's one more word to read, and no process has one unless it asked |
 | The CPU's time to look has come | that CPU, in `catch_up` | In one hold it asks what is used. Not enough yet: it reckons again. Enough: it **takes the goal away**, and so only one CPU rings |
-| It rings | the same CPU, without that lock | It moves the gate on to what is used, which grants all whose time has come. Then the goal becomes the lesser of itself and the gate's next time, as above |
+| It rings | the same CPU, without that lock | It moves the gate on to what is used, which grants all whose time has come. Then it sets the goal to the gate's next time, exactly as above: **with a nudge for each CPU that runs the process** |
 | A timer is granted | the drain point, as in layer a | It takes the family's lock and the signals', and looks at the state again. It sends the signal, code 128, and enrols again **in the same hold** |
 
 **Why no ring is lost.** The goal is taken *before* the gate is looked at, and set *after* the enrolling. Whoever enrols before the look is seen by it. Whoever enrols after it sets the goal behind the taking, so it stays. The goal can be too early, and that costs one look. It's never too late, because outside of the taking it only goes down. It's the rule of a CPU's alarm, once more.
 
 **Why no CPU is overlooked.** The goal and the set of CPUs are in the same lock. A CPU that gets a thread later finds the goal there. One that has a thread already is in the set and gets the nudge. If its thread leaves before that comes, the nudge finds nothing to do.
+
+**While a CPU rings there is no goal.** Another CPU may look just then, or get a thread. It finds none, and sets itself no time. That's right only because whoever sets the next goal nudges it. Without that nudge, the thread of the CPU that rang goes to sleep, the other one computes for ever, and nobody looks. So setting a goal is one function with the nudge in it, for whoever asks and for whoever rings.
 
 **When to look: what is left, divided by the CPUs of the machine, and at least 1 ms.** The first draft divided by how many of its threads run *now*. That is wrong: A works alone, with 100 ms to go, and looks in 100 ms. B joins, reckons 50, and leaves after 49. Then 98 are used, but A still looks at 100, when 149 are. However many threads come and go, a process can't use more than all CPUs give. So no look is too late by more than the 1 ms, and nobody has to be told when a thread comes or goes.
 
@@ -984,7 +993,7 @@ The order is the signals' lock, a gate's (as a clock's), and the run queue's inn
 
 | | Timers | Limit |
 |---|---|---|
-| A child process | has none *(record: `getitimer-exec`)* | has its parent's, and its own time begins at 0 *(record: `cpu_limit-keeps`)*. So it enrols before it first runs |
+| A child process | has none *(record: `getitimer-exec`)* | has its parent's, and its own time begins at 0 *(record: `cpu_limit-keeps`)*. So it enrols before it first runs. A fork that fails after that takes it off |
 | `execve` | go on *(record: the same)* | goes on, and so does the time used |
 | The end | the hold that takes the alarm of layer a off its clock takes these off too. A node keeps its `Member`, so one that is forgotten keeps both for ever | the same |
 
@@ -999,11 +1008,13 @@ The order is the signals' lock, a gate's (as a clock's), and the run queue's inn
 | 5 | Two CPUs find that it's enough | One rings | `EachCpuRings` |
 | 6 | A thread joins and leaves again | The look isn't late | `ALookGoesByWhoRunsNow` |
 | 7 | It rings as `setitimer` sets a later time, or as the process ends | The state is looked at again, as in layer a | `AnOldTimeRings`, for these too |
-| 8 | Everybody sleeps, and one of them by CPU time | Nobody works, so it never rings. A machine with nothing else to wait for is stuck, and says so | none: a test only |
+| 8 | Everybody sleeps, and one of them by CPU time, or an `ITIMER_PROF` is set | Nobody works, so it never rings. The idle check hears of it as somebody who waits, and never as a hope: a machine with nothing else to wait for is stuck, and says so | `UsedTimeIsAHope`, with a test where everybody sleeps and only such a timer is set |
+| 9 | **A CPU looks, or gets a thread, while another one rings** | It gets the nudge for the next goal | `ARingSetsItsGoalUnsaid` |
+| 10 | A fork fails after the child's limit has enrolled | It takes the limit off again. The child's process never had a thread, so nobody else would | `AFailedForkKeepsItsLimit` |
 
 **Steps, each right by itself:** (1) the two gates, the goal, the look and `bells`, with `ITIMER_PROF` and `ITIMER_VIRTUAL`. (2) `RLIMIT_CPU`. (3) `clock_nanosleep` by a process's clock, then by a thread's, with the same goal in the thread's `Worked`.
 
-**What proves it.** *Model:* `bells`, with the real `Account`, run queue and gate: one asks while another works, joins, leaves and ends. Each time rings once, never early, and never later than said. *On the fake CPU, with exact ticks:* the number of looks on the way to a second, none at all for a process without a goal, and a thread that joins and leaves. *Programs:* `getitimer`, `getitimer ends`, `getitimer exec`, the three of `cpu_limit`, `cpu_limit_signals`, `itimer_prof_threads`, `itimer`, `itimerprofidle`, `clock_nanosleep threads` and `forks_under_a_timer`. *Nothing is left:* 2,000 processes that each end with a timer and a limit.
+**What proves it.** *Model:* `bells`, with the real `Account`, run queue and gate: one asks while another works, joins, leaves and ends, and two times stand at one gate while two threads work. Each time rings once, never early, and never later than said. *On the fake CPU, with exact ticks:* the number of looks on the way to a second, none at all for a process without a goal, and a thread that joins and leaves. *Programs:* `getitimer`, `getitimer ends`, `getitimer exec`, the three of `cpu_limit`, `cpu_limit_signals`, `itimer_prof_threads`, `itimer`, `itimerprofidle`, `clock_nanosleep threads` and `forks_under_a_timer`. *Nothing is left:* 2,000 processes that each end with a timer and a limit.
 
 **Still to be asked of Linux:** what a sleeper hears if it goes by the clock of a child, and the child ends. Step 3 waits for that, and nothing else does.
 
