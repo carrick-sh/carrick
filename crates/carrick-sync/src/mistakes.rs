@@ -737,6 +737,13 @@ carrick_wire::mistakes! {
     NobodyComesBetweenPortions => ["carrick-sync gate::looks::a_hold_looks_at_a_portion" says "pauses of a whole round"];
     /// Somebody goes to the front of a queue in which objects wait, and doesn't get the queue's number.
     ANewFirstHasNoNumber => ["carrick-sync gate::looks::an_object_leaves_behind_a_new_first_one" says "O4: a node isn't in this gate's queue"];
+    /// A clock's tree grows on one side, and nobody mends that. So it is as long as the queue.
+    ATreeNeverTurns => ["carrick-sync gate::looks::whoever_comes_to_a_long_clock_looks_at_few" says "how many it looks at",
+        "carrick-sync tree::tests::among_seven_thousand_it_looks_at_18" says "looks for one that comes"];
+    /// Two places of a clock's tree change their places, and what was between them is lost.
+    ATurnLosesASide => ["carrick-sync tree::tests::it_does_what_a_plain_list_does" says "one after the other"];
+    /// Whoever leaves a clock's queue is still in its tree. So the next one who comes looks at somebody who may have gone.
+    WhoLeavesStaysInTheTree => ["carrick-sync gate::looks::clocks_do_as_a_list_does" says "I17: a queue's tree isn't its queue"];
     /// A thread drains while it has something to finish, and nobody notices that at its next long sleep.
     ADrainForgetsTheRest => ["carrick-sync model::rest::many::a_drain_and_then_a_long_sleep" says "a thread sleeps for ever",
         "carrick-sync model::rest::ships::a_drain_and_then_a_long_sleep" says "a thread sleeps for ever"];
