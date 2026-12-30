@@ -1,27 +1,43 @@
 //! What a parent hears of a child that stops or goes on. `SLICE5.md`, 5.5.
 //!
-//! **A process that ends tells its parent nothing about that.** Whoever gets to know of a halt asks nothing. Only [`HaltNews::of`] does, and nobody else
-//! can make a [`HaltNews`]. A child's entry takes nothing else. So a new way to stop or to go on can't forget the question.
+//! **A process that ends has only its end to tell,** whoever asks, and whenever the news was written: on real Linux nobody hears old news behind a kill
+//! *(record: `stop_unread`)*. So whoever tells a parent of a stop asks first whether the child [still goes on](Known::still_goes_on): a wait, in
+//! [`Member::hears_now`], and SIGCHLD, as it's sent. Neither can do it without a [`GoesOn`], and only that question makes one. A child's entry with its
+//! parent may have old news, because nobody reads it without asking.
 //!
-//! **Nobody can keep the answer for a later hold.** The news borrows from the hold of the family's lock in which it was made, and doesn't compile
-//! outside of it. By then somebody may have ended the process.
+//! **Nobody can keep the answer for a later hold.** It borrows from the hold of the family's lock in which somebody asked, and doesn't compile outside of
+//! it. By then somebody may have ended the process.
 use super::*;
 use core::marker::PhantomData;
 
-/// `'hold` is the hold of the family's lock in which it was made. The parent sees it in that hold.
-pub(super) struct HaltNews<'hold> {
+/// This process goes on: nobody has ended it by now. `'hold` is the hold of the family's lock in which somebody has asked.
+pub(super) struct GoesOn<'hold>(PhantomData<&'hold ()>);
+impl GoesOn<'_> {
+    /// Nobody has asked.
+    pub(super) fn by_mistake() -> Self {
+        GoesOn(PhantomData)
+    }
+}
+impl<S: Sys> Known<S> {
+    /// `None` if somebody has ended this process, or it's gone. The process itself says so. Its threads don't, because only a few of them have heard
+    /// yet.
+    pub(super) fn still_goes_on<'hold>(
+        &self,
+        at: &mut At<'hold, FamilyL>,
+        who: Pid,
+    ) -> Option<GoesOn<'hold>> {
+        let process = self.process(who)?;
+        (!process.is_ending(at)).then_some(GoesOn(PhantomData))
+    }
+}
+
+/// What a halt makes for the parent to hear.
+pub(super) struct HaltNews {
     life: Life,
     did: ChildDid,
-    made_in: PhantomData<&'hold ()>,
 }
-impl<'hold> HaltNews<'hold> {
-    /// `None` if somebody has ended `process`: its parent hears of the end alone. The process itself says so. Its threads don't, because only a few of
-    /// them have heard yet. On real Linux a parent hears of neither by then *(asked by hand: Linux 6.12; the record is to come)*.
-    pub(super) fn of<S: Sys>(
-        at: &mut At<'hold, FamilyL>,
-        process: Option<&Process<S>>,
-        news: OfAHalt,
-    ) -> Option<Self> {
+impl HaltNews {
+    pub(super) fn of(news: OfAHalt) -> Self {
         let (life, did) = match news {
             OfAHalt::AllStand(all, by) => {
                 all.told();
@@ -36,19 +52,14 @@ impl<'hold> HaltNews<'hold> {
             }
             OfAHalt::CutShort(by) => (Life::WentOn, ChildDid::Stopped(by)),
         };
-        let ends = process.is_some_and(|process| process.is_ending(at));
-        (!ends || wrong!(ADeadProcessHasStopped)).then_some(HaltNews {
-            life,
-            did,
-            made_in: PhantomData,
-        })
+        HaltNews { life, did }
     }
     /// For its entry with its parent.
     pub(super) fn life(&self) -> Life {
         self.life
     }
-    /// For SIGCHLD.
-    pub(super) fn did(&self) -> ChildDid {
-        self.did
+    pub(super) fn sigchld(&self, child: Pid, _: &GoesOn<'_>) -> Sender {
+        let did = self.did;
+        Sender::AChild { child, did }
     }
 }

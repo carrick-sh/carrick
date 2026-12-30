@@ -11,7 +11,7 @@ use super::{
     linux_family::{Begins, Got, Look},
     machine::{beside, join_all, on_pause, reach, run_the_last, runs_beside, wait_for},
     platform::{Loom, top, whole},
-    signal::{Nth, SIGNAL, To, WaitSignal},
+    signal::{Nth, SIGNAL, Sender, To, WaitSignal},
 };
 use carrick_kernel::Cx;
 use carrick_linux_abi::{
@@ -35,6 +35,11 @@ carrick_kernel::scenarios! {
     a_process_is_killed_as_another_one_leaves = is_killed_as_another_leaves::<SHIPS>, Some(0);
     a_process_is_killed_and_one_isnt_told = is_killed_and_one_isnt_told::<SHIPS>, Some(0);
     a_process_that_stood_is_killed_and_goes_on = is_killed_and_goes_on::<SHIPS>, Some(0);
+    a_stop_that_nobody_asked_for_and_a_kill = is_killed_and_nobody_has_asked::<WUNTRACED, 1, SHIPS>, Some(0);
+    a_stop_that_nobody_asked_for_a_kill_and_sigcont = is_killed_and_nobody_has_asked::<WUNTRACED, 2, SHIPS>, Some(0);
+    a_wait_for_all_news_behind_a_kill = is_killed_and_nobody_has_asked::<{ WUNTRACED | WCONTINUED }, 2, SHIPS>, Some(0);
+    an_heir_gets_old_news_behind_a_kill = an_heir_gets_old_news::<SHIPS>, Some(0);
+    two_threads_wait_for_one_stop = two_wait_for_one_stop::<SHIPS>, Some(0);
     a_stop_beside_a_wait_for_a_turn = beside_a_turn::<SHIPS>, Some(0);
     a_stop_beside_a_fork_that_begins_again = beside_a_fork::<SHIPS>, Some(0);
     a_stop_beside_an_execve = beside_an_execve::<SHIPS>, Some(0);
@@ -104,6 +109,34 @@ fn hears<const SHIPS: bool>(
         Got::Child(pid, did, _) => (pid, did),
         Got::NotYet | Got::Nobody => panic!("there is a child, and the wait may sleep"),
     }
+}
+/// SIGCHLD waits, because the parent holds it back. The first one that has come since the last look says this. If it came for a stop or for going on,
+/// that is what waits, because the end's comes behind it and adds nothing.
+fn sigchld_says<const SHIPS: bool>(
+    cx: Cpu<'_, '_, SHIPS>,
+    its: &Its<Loom<SHIPS>>,
+) -> Option<ChildDid> {
+    let signals = &its.member().signals;
+    match signals.came_from(&mut cx.at, Signal::SIGCHLD)? {
+        Sender::AChild { did, .. } => Some(did),
+        Sender::Process(_) | Sender::ToOneThread(_) | Sender::Nobody => {
+            panic!("only a child sends it here")
+        }
+    }
+}
+/// The parent hears of the end alone, whatever its wait asks for besides, and SIGCHLD has come for nothing else.
+fn hears_only_of<const SHIPS: bool>(
+    cx: Cpu<'_, '_, SHIPS>,
+    its: &Its<Loom<SHIPS>>,
+    options: u64,
+    (child, end): (Pid, ChildDid),
+) {
+    assert_eq!(
+        hears(cx, its, options),
+        (child, end),
+        "what the parent hears"
+    );
+    assert_eq!(sigchld_says(cx, its), Some(end), "what SIGCHLD says")
 }
 /// The parent has seen it stand.
 fn goes_on<const SHIPS: bool>(cx: Cpu<'_, '_, SHIPS>, its: &Its<Loom<SHIPS>>, child: Pid) {
@@ -383,6 +416,7 @@ fn beside_the_walk<const SHIPS: bool>() {
 /// One of two threads stops the process, and the other one ends it. Its last thread goes behind one that stands. The parent hears of the end alone.
 fn ends_as_it_stops<const SHIPS: bool>() {
     runs_with_threads::<SHIPS>(|cx, its| {
+        holds_back(cx, its, Signal::SIGCHLD);
         GOES_ON.set(false);
         let child = its.forks(cx, |cx, its| match its.calls_before() {
             0 => {
@@ -397,11 +431,7 @@ fn ends_as_it_stops<const SHIPS: bool>() {
             _ => panic!("nobody lets it go on"),
         });
         runs_beside::<SHIPS>();
-        assert_eq!(
-            hears(cx, its, WUNTRACED),
-            (child, ENDS),
-            "what the parent hears"
-        );
+        hears_only_of(cx, its, WUNTRACED, (child, ENDS));
         leaves(cx, its)
     })
 }
@@ -412,6 +442,7 @@ fn ends_thread_by_thread<const SHIPS: bool>() {
     const RUNS: u32 = 1;
     const STOPS: u32 = 2;
     runs_with_threads::<SHIPS>(|cx, its| {
+        holds_back(cx, its, Signal::SIGCHLD);
         let child = its.forks(cx, |cx, its| match its.calls_before() {
             0 => {
                 has_another(cx, its, |cx, _| {
@@ -429,11 +460,7 @@ fn ends_thread_by_thread<const SHIPS: bool>() {
             _ => panic!("nobody lets it go on"),
         });
         runs_beside::<SHIPS>();
-        assert_eq!(
-            hears(cx, its, WUNTRACED),
-            (child, ENDS),
-            "what the parent hears"
-        );
+        hears_only_of(cx, its, WUNTRACED, (child, ENDS));
         leaves(cx, its)
     })
 }
@@ -443,6 +470,7 @@ fn is_killed_before_all_stand<const SHIPS: bool>() {
     const ENDS_IT: u32 = WAITS + 1;
     const HAS_ENDED_IT: u32 = WAITS + 2;
     runs_with_threads::<SHIPS>(|cx, its| {
+        holds_back(cx, its, Signal::SIGCHLD);
         GOES_ON.set(false);
         let child = its.forks(cx, |cx, its| match its.calls_before() {
             0 => {
@@ -476,11 +504,7 @@ fn is_killed_before_all_stand<const SHIPS: bool>() {
             _ => panic!("nobody lets it go on"),
         });
         runs_beside::<SHIPS>();
-        assert_eq!(
-            hears(cx, its, WUNTRACED),
-            (child, ENDS),
-            "what the parent hears"
-        );
+        hears_only_of(cx, its, WUNTRACED, (child, ENDS));
         leaves(cx, its)
     })
 }
@@ -502,6 +526,7 @@ fn is_killed_as_another_leaves<const SHIPS: bool>() {
     const IS_LEAVING: u32 = 3;
     const IS_KILLED: u32 = 4;
     runs_with_threads::<SHIPS>(|cx, its| {
+        holds_back(cx, its, Signal::SIGCHLD);
         LEAVES_AFTER.set(Some((IS_LEAVING, IS_KILLED)));
         let child = its.forks(cx, |cx, its| match its.calls_before() {
             0 => {
@@ -526,11 +551,7 @@ fn is_killed_as_another_leaves<const SHIPS: bool>() {
         assert_eq!(sent, Ok(true), "it hasn't ended yet");
         reach::<SHIPS>(IS_KILLED);
         let end = ChildDid::Ended(Status::Signalled(Signal::SIGKILL));
-        assert_eq!(
-            hears(cx, its, WUNTRACED),
-            (child, end),
-            "what the parent hears"
-        );
+        hears_only_of(cx, its, WUNTRACED, (child, end));
         leaves(cx, its)
     })
 }
@@ -541,6 +562,7 @@ fn is_killed_and_one_isnt_told<const SHIPS: bool>() {
     const HAS_ENDED_IT: u32 = 2;
     const IS_COUNTED: u32 = 3;
     runs_with_threads::<SHIPS>(|cx, its| {
+        holds_back(cx, its, Signal::SIGCHLD);
         let child = its.forks(cx, |cx, its| match its.calls_before() {
             0 => {
                 has_another(cx, its, |cx, its| {
@@ -561,17 +583,14 @@ fn is_killed_and_one_isnt_told<const SHIPS: bool>() {
             _ => panic!("nobody lets it go on"),
         });
         runs_beside::<SHIPS>();
-        assert_eq!(
-            hears(cx, its, WUNTRACED),
-            (child, ENDS),
-            "what the parent hears"
-        );
+        hears_only_of(cx, its, WUNTRACED, (child, ENDS));
         leaves(cx, its)
     })
 }
 /// A process stands, and its parent has heard of that. Then the parent kills it, and sends SIGCONT at once. It hears of the end alone.
 fn is_killed_and_goes_on<const SHIPS: bool>() {
     runs_with_threads::<SHIPS>(|cx, its| {
+        holds_back(cx, its, Signal::SIGCHLD);
         let child = its.forks(cx, |cx, its| match its.calls_before() {
             0 => stops_itself(cx, its),
             _ => panic!("nobody lets it go on"),
@@ -579,16 +598,120 @@ fn is_killed_and_goes_on<const SHIPS: bool>() {
         runs_beside::<SHIPS>();
         let stopped = ChildDid::Stopped(STOP);
         assert_eq!(hears(cx, its, WUNTRACED), (child, stopped), "a stop");
+        assert_eq!(sigchld_says(cx, its), Some(stopped), "SIGCHLD for a stop");
         for signal in [Signal::SIGKILL, Signal::SIGCONT] {
             let whom = Whom::One(child);
             let sent = (its.member()).send_to(&mut cx.at, whom, Some(signal), To::Process);
             assert_eq!(sent, Ok(true), "nobody has waited for it yet")
         }
         let end = ChildDid::Ended(Status::Signalled(Signal::SIGKILL));
+        hears_only_of(cx, its, WCONTINUED, (child, end));
+        leaves(cx, its)
+    })
+}
+/// A process stands. Its parent has only looked at that, and so it's still there to be heard. Then the parent kills it, and perhaps sends SIGCONT too.
+/// Each wait behind that hears of the end alone, whatever it asks for: `stop_unread`.
+fn is_killed_and_nobody_has_asked<const WAITS_FOR: u64, const SIGNALS: usize, const SHIPS: bool>() {
+    runs_with_threads::<SHIPS>(|cx, its| {
+        holds_back(cx, its, Signal::SIGCHLD);
+        let child = its.forks(cx, |cx, its| match its.calls_before() {
+            0 => stops_itself(cx, its),
+            _ => panic!("nobody lets it go on"),
+        });
+        runs_beside::<SHIPS>();
+        // `WNOWAIT`.
+        let only_looks = WaitidOptions::from_arg(WUNTRACED | 1 << 24)
+            .expect("good ones")
+            .0;
+        let Got::Child(who, did, _) = its.waits(cx, Whom::Everybody, only_looks) else {
+            panic!("a child stops")
+        };
+        let stopped = ChildDid::Stopped(STOP);
+        assert_eq!((who, did), (child, stopped), "a look at a stop");
+        assert_eq!(sigchld_says(cx, its), Some(stopped), "SIGCHLD for a stop");
+        for signal in [Signal::SIGKILL, Signal::SIGCONT].into_iter().take(SIGNALS) {
+            let whom = Whom::One(child);
+            let sent = (its.member()).send_to(&mut cx.at, whom, Some(signal), To::Process);
+            assert_eq!(sent, Ok(true), "nobody has waited for it yet")
+        }
+        let end = ChildDid::Ended(Status::Signalled(Signal::SIGKILL));
+        hears_only_of(cx, its, WAITS_FOR, (child, end));
+        leaves(cx, its)
+    })
+}
+/// Process 2 is just leaving as its child 3 stops, and as somebody kills that one. Process 1 gets the orphan, and sleeps in a wait for a stop, for going
+/// on or for an end. The news comes to it with the orphan. Whenever that is, the kill is older, so it hears of the end alone.
+fn an_heir_gets_old_news<const SHIPS: bool>() {
+    const STANDS: u32 = 1;
+    const IS_KILLED: u32 = 2;
+    runs_with_threads::<SHIPS>(|cx, its| {
+        let parent = its.forks(cx, |cx, its| {
+            let child = its.forks(cx, |cx, its| match its.calls_before() {
+                0 => {
+                    stops_itself(cx, its);
+                    finds(cx, its, [Look::Stops, Look::HasToStand]);
+                    reach::<SHIPS>(STANDS);
+                    wait_for::<SHIPS>(IS_KILLED)
+                }
+                _ => panic!("nobody lets it go on"),
+            });
+            runs_beside::<SHIPS>();
+            wait_for::<SHIPS>(STANDS);
+            let kill = Some(Signal::SIGKILL);
+            let sent = (its.member()).send_to(&mut cx.at, Whom::One(child), kill, To::Process);
+            assert_eq!(sent, Ok(true), "it hasn't ended yet");
+            leaves_with(cx, 0)
+        });
+        let parts = put_off(run_the_last::<SHIPS>);
+        let rest: Vec<_> = parts.into_iter().map(leaves_beside::<SHIPS>).collect();
+        beside::<SHIPS>(|| reach::<SHIPS>(IS_KILLED));
+        let killed = ChildDid::Ended(Status::Signalled(Signal::SIGKILL));
+        let mut ends = [(); 2].map(|()| hears(cx, its, WUNTRACED | WCONTINUED));
+        ends.sort_by_key(|(who, _)| *who);
+        let [(one, did), (orphan, its_end)] = ends;
+        assert_eq!((one, did), (parent, ENDS), "who left it an orphan");
+        assert_ne!(orphan, parent, "one end for each");
+        assert_eq!(its_end, killed, "what an heir hears");
+        join_all::<SHIPS>();
+        drop(rest);
+        leaves(cx, its)
+    })
+}
+/// Two threads of the parent sleep in waits as its child stops. Both are woken, and one of them hears of it. That one lets the child go on, and the other
+/// one hears of the end.
+fn two_wait_for_one_stop<const SHIPS: bool>() {
+    const HAS_HEARD: u32 = 1;
+    /// What each of the two does with what it hears first. Whoever hears of the stop hears of nothing else.
+    fn hears_once<const SHIPS: bool>(cx: Cpu<'_, '_, SHIPS>, its: &Its<Loom<SHIPS>>) -> ChildDid {
+        let (child, did) = hears(cx, its, WUNTRACED);
+        if did == ChildDid::Stopped(STOP) {
+            goes_on(cx, its, child)
+        }
+        HEARD.with_borrow_mut(|heard| heard.push(did));
+        did
+    }
+    std::thread_local! {
+        static HEARD: std::cell::RefCell<Vec<ChildDid>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    runs_with_threads::<SHIPS>(|cx, its| {
+        GOES_ON.set(false);
+        HEARD.take();
+        its.forks(cx, |cx, its| match its.calls_before() {
+            0 => stops_itself(cx, its),
+            _ => works(cx),
+        });
+        has_another(cx, its, |cx, its| {
+            hears_once(cx, its);
+            reach::<SHIPS>(HAS_HEARD);
+            cx.end_thread(WELL.into())
+        });
+        runs_beside::<SHIPS>();
+        hears_once(cx, its);
+        wait_for::<SHIPS>(HAS_HEARD);
         assert_eq!(
-            hears(cx, its, WCONTINUED),
-            (child, end),
-            "what the parent hears"
+            HEARD.take(),
+            [ChildDid::Stopped(STOP), ENDS],
+            "what the two hear"
         );
         leaves(cx, its)
     })
