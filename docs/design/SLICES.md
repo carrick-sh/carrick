@@ -486,7 +486,7 @@ struct Private<S: Sys> { blocks: Array<PageSlot<S>, S> }                        
 | `System`, `Machine::{new, builder, run}`, `Builder::{cpus, memory, seed, start}`, `LaunchSpec`. The caller says how long `start` may take | `Builder::kick_signal`, and what the library mustn't change |
 | `Stdio::{Null, Captured { most }}` | `Piped`, `Inherit`, the reactor, lent descriptors |
 | `Running::{loaded, wait, wait_with_output}` | `kill`, `take_stdout`, `take_stderr` |
-| `shutdown` and `shutdown_counted`: programs may go on for `grace`, then the kernel gets `Stop` | `give_up`, for a kernel that goes quiet: `run` and `shutdown` wait for it, however long that takes |
+| `shutdown` and `shutdown_counted`: programs may go on for `grace`, then the kernel gets `Stop` | `give_up`, for a kernel that goes quiet: `run` waits for it, however long that takes. `shutdown` did too, until #5573 gave it a limit |
 | `Link`, `ReplyTo`, `GuestBuf`, the host's own list of slots, and an `Error` that carries the wreck | the errors of 1.3e |
 
 **Interrupts and kicks get their promise here** (D4.3), before the first reply rests on it. Each adapter puts a full fence before the hypervisor's call, unless its maker's documentation promises as much. Apple's text for `hv_gic_set_spi` says nothing about it. `Kick::send` becomes a `swap`: by Rust's rules, a second kicker's plain `store` cuts off what the first one did.
@@ -1240,6 +1240,7 @@ A job is an object, not a thread. Every step is a grant:
 - **A command that makes no sense stops the kernel,** because only a broken host sends one. A `Kill` for a job that has ended is no mistake.
 - **A busy machine still takes commands:** D4.6, `give_way`.
 - **A kill is done once the kernel asks for its next command,** and `Running::kill` waits for that. From then on the program can't end by itself any more, whatever the host does. 1.4 needs this: after a kill, nobody waits for a reader, and the kernel hears `Closed`. If it heard that before the kill, the program could leave because of it. That happened to 44 of 900.
+- **The board remembers a kill, and not whoever called it** (#5573). It hands it out with the kernel's next question, and lets go of the program's pipes at the one after that. So `kill(within)` can come back with `NoAnswer`, and the kill is still done. Nothing else ends because of that.
 
 *Tests,* in `carrick-ladder/tests/jobs.rs`, on the fake CPU with 1.3b's host. At the end the kernel looks itself whether every program, job, slot and stream's number is back, and the host whether every frame, piece of the heap and kernel stack is:
 
@@ -1294,9 +1295,9 @@ pub struct Machine;                         // `Clone`. The last one to go stops
 impl Machine {
     pub fn new(system: System, within: Duration) -> Result<Machine, Error>;   pub fn builder(system: System) -> Builder;
     pub fn run(&self, what: impl Into<LaunchSpec>) -> Result<Running, Error>;
-    pub fn shutdown(self, grace: Duration) -> Result<(), ShutdownError>;   pub fn give_up(&self) -> Error;
+    pub fn shutdown(self, grace: Duration, within: Duration) -> Result<(), ShutdownError>;   pub fn give_up(&self, within: Duration) -> Error;
     pub fn entry_refusals(&self) -> u64;
-    #[doc(hidden)] pub fn shutdown_counted(self, grace: Duration) -> Result<Counts, ShutdownError>;   // for exact tests
+    #[doc(hidden)] pub fn shutdown_counted(self, grace: Duration, within: Duration) -> Result<Counts, ShutdownError>;   // for exact tests
 }
 impl Builder {                              // two CPUs and 1 GiB, unless told otherwise
     pub fn cpus(self, n: u32) -> Builder;   pub fn memory(self, bytes: u64) -> Builder;
@@ -1306,7 +1307,7 @@ impl Builder {                              // two CPUs and 1 GiB, unless told o
 pub struct LaunchSpec { pub personality: PersonalityName, pub payload: Vec<u8>, pub stdout: Stdio, pub stderr: Stdio }   // `new` leaves both `Null`
 pub enum Stdio { Null, Captured { most: usize }, Piped, Inherit }   // `Inherit` lends this process's own
 impl Running {
-    pub fn loaded(&self) -> Result<(), Error>;                     pub fn kill(&self) -> Result<(), Error>;
+    pub fn loaded(&self) -> Result<(), Error>;                     pub fn kill(&self, within: Duration) -> Result<(), Error>;
     pub fn wait(&self) -> Result<End, Error>;                      pub fn wait_with_output(self) -> Result<Output, Error>;
     pub fn take_stdout(&mut self) -> Option<PipeReader>;           pub fn take_stderr(&mut self) -> Option<PipeReader>;
 }
@@ -1314,9 +1315,9 @@ pub struct Output { pub end: End, pub stdout: Kept, pub stderr: Kept }          
 pub struct Kept { pub bytes: Vec<u8>, pub cut: bool }                           // `cut`: the program wrote more than this
 pub struct Counts { pub kernel: [u64; Count::ALL], pub doorbells: u64, pub exits: u64 }   // `exits`: how often a CPU came back from the guest
 pub enum Error { NoHypervisor, NoPermission, OneMachinePerProcess, TooManyMachines, SignalInUse(i32), TooMuchMemory { most: u64 }, TooLittleMemory { least: u64 },
-                 HostLacks(&'static str), BadKernel(BadKernel), TooBig { most: usize }, NotStarted(StartError), Kernel(Arc<Wreck>), Stopped, Host(io::Error) }
+                 HostLacks(&'static str), BadKernel(BadKernel), TooBig { most: usize }, NotStarted(StartError), Kernel(Arc<Wreck>), Stopped, NoAnswer, Host(io::Error) }
 impl From<CreateError> for Error;                                   // one for one, so nothing has to be guessed
-pub enum ShutdownError { Stuck(Vec<Lent>), Failed(Error) }          pub enum Lent { Stdout, Stderr }
+pub enum ShutdownError { Stuck(Vec<Lent>), Failed(Error) }          pub enum Lent { Stdin, Stdout, Stderr, WallClock }
 pub use carrick_wire::{End, How, NameTooLong, PersonalityName, StartError};      pub use carrick_machine::{Crash, RegisterFile, Wreck};   // the same types, not new ones
 
 // inside: link.rs
@@ -1342,7 +1343,7 @@ pub(crate) struct Ended;                    // these never run again. Only with 
 - **A reader that the embedder has taken** is a plain pipe, and there we can't help: beside a forked child it finds no end. `Machine` says so.
 - **A lent descriptor's thread writes from a copy.** So a write that hangs holds nothing of the machine: the kernel gets its answer, and guest memory is free. Two lent files are one place if device and inode say so. On a Mac a TCP socket has neither, so two of those stay two.
 - **If standard output and error lead to the same place, they are one offer.** Then the kernel makes one stream of them, which keeps their order.
-- **`give_up` is a choice, never a timer** (charter, decision 10). It asks no kernel. Everybody who waits for something in that machine gets the same error, with what the CPUs were doing, and what everybody waited for at that moment: each program and each output, what the host still owes the kernel, what lies in the rings, and what each CPU had noted last, and how long ago (`Wreck::stood`). On KVM the registers also say whether the CPU slept, and which interrupts waited for it. They are read later, once everybody has been kicked, so such an interrupt may have come only since.
+- **Only whoever ends the machine gives up on it.** `give_up` does so at once, and `shutdown` once the time is up that its caller named (#5573). No program that takes long does, and no `kill`. It asks no kernel. Everybody who waits for something in that machine gets the same error, with what the CPUs were doing, and what everybody waited for at that moment: each program and each output, what the host still owes the kernel, what lies in the rings, and what each CPU had noted last, and how long ago (`Wreck::stood`). On KVM the registers also say whether the CPU slept, and which interrupts waited for it. They are read later, once everybody has been kicked, so such an interrupt may have come only since.
 - **`std::io::pipe`** makes our pipes, closed on exec. Only our own end becomes non-blocking.
 - **Every carrick thread blocks all signals** from its first moment, but for those that a thread gets for a fault of its own. That goes for the thread that Apple's library starts for a machine too. So an embedder's handlers run on the embedder's threads, and one that writes crash reports still hears of ours. The kick signal is D4.2's, and 1.3e has the refusal.
 - **A Mac can't make a pipe that is closed on exec from the start.** Whatever the embedder starts at that very moment keeps it, and a reader finds its end later. Nor does `SIGPIPE` go to the thread that writes there: our own pipes have a flag against it, and for lent ones `Stdio::Inherit` says what happens (DESIGN 4.9).
@@ -1353,7 +1354,7 @@ pub(crate) struct Ended;                    // these never run again. Only with 
 - **A panic on any thread of ours ends the machine at once,** with an error that names the thread and has its words: a CPU's, the one for the pipes, and those for lent descriptors. `threads::spawn` is the only way to start one, and it sees to that. The machine hears of it first, and only then the kernel gets the answers that the thread still owed. What was still to go into a pipe is marked as lost. It holds for the last CPU's last step too, in which it tells everybody that the machine is over.
 - **A `Send` may be answered with less than all, and without an error.** That's no cut: a pipe had room for so much, and the kernel sends the rest again. On a Mac that begins at 513 bytes, on Linux at 4,097.
 - **`Wreck`** comes from whoever noticed first. A halt with `FATAL` brings the crash records, `Stop::Broken` the backend's words, and a bad request the link's. Each CPU's `on_stop` adds that CPU's registers.
-- **`shutdown`:** programs may go on for `grace`. Then each is killed, one after the other, because only after a kill does the kernel say that it's done. `Stop` comes last, for what they have started. Threads of lent streams get the same time again. If one still blocks, the machine has stopped, but `Stuck` says which stream. Another clone of the `Machine` answers `Stopped` from then on.
+- **`shutdown`:** programs may go on for `grace`. Then each is killed, one after the other, because only after a kill does the kernel say that it's done. `Stop` comes last, for what they have started. Threads of lent streams get the same time again, and the kernel has that time and `within` to halt. If it hasn't, the rest is as with `give_up`. If a lent stream's thread still blocks, the machine has stopped, but `Stuck` says which stream. Another clone of the `Machine` answers `Stopped` from then on.
 - **`shutdown_counted`** reads the counts after the kernel has halted. Its last act before that is the idle check, so the numbers are final.
 - **`Machine::new` returns** when the first `NextCommand` arrives. If the kernel dies first, or the caller's time is up, the error carries the kernel's last words and each CPU's registers.
 
@@ -1499,7 +1500,7 @@ pub struct Program { pub file: Vec<u8>, pub args: Vec<CString>, pub env: Vec<CSt
   - *What nobody sees but the man page and real Linux:* two arguments of the same type that change places, such as `prlimit64`'s two limits, and a declaration that has them in the wrong order itself.
   - *A function that is called often* is `#[inline]`, reads its arguments and hands typed values on, as `write` does.
 - **Two calls,** `write` and `exit_group`. Anything else answers ENOSYS and is counted. A 32-bit call, `int 0x80` on x86-64, is a fault. Linux takes it.
-- **Nobody checks alignment on x86-64 yet.** A program may set the AC flag, and then Linux ends it with SIGBUS as soon as it reads a number from an odd address. Here it reads the number, because `CR0` has no `AM` bit. That comes when a program asks for it.
+- **Nobody checked alignment on x86-64 before slice 5.** A program may set the AC flag, and then Linux ends it with SIGBUS as soon as it reads a number from an odd address. Here it read the number, because `CR0` had no `AM` bit. Since 5.2 it has one.
 - **What a call does with a mistake is Linux's order:** first the descriptor, then whether the whole buffer is in the user half, then whether anybody reads, and only then the bytes. `edges` in 1.6a shows it.
 - **`write` takes a buffer page by page, and each page whole or not at all,** as Linux does with an empty pipe. If the pipe isn't empty, Linux may begin with the odd bytes, so that 4097 are 1 and 4096. That depends on how far the reader is, and no program can rely on it.
 - **An output that nobody wants (`Stdio::Null`, on the wire `Offer::NONE`) is `/dev/null`:** the kernel takes everything, looks at nothing but the buffer's place, and never goes to the host. That goes for every personality, so the toy's `WRITE` does it too. It isn't "there is no output": a program that checks its writes would fail as soon as nobody asks for what it prints. Descriptor 0 can't be written to.

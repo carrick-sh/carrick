@@ -516,7 +516,7 @@ impl Wreck {
     /// no note that we have says it, or if one of them makes no sense and may have said it. That doesn't mean that the CPU never slept.
     ///
     /// `registers` is `null` if nobody read any. `programs` is `null` if nobody looked how the machine stood. If somebody did and `requests`
-    /// is `null`, there was no kernel yet.
+    /// is `null`, there was no kernel yet. `left_behind` has the numbers of the CPUs that the machine ended without.
     pub fn json(&self) -> String {
         let registers = Some(&self.registers[..]).filter(|all| !all.is_empty());
         json(
@@ -524,13 +524,14 @@ impl Wreck {
             Some(&self.crashes),
             registers,
             self.stood.as_ref(),
+            Some(&self.left_behind),
         )
     }
 }
 impl Stand {
-    /// As [`Wreck::json`], before anybody has looked for a crash or read a register. So both are `null`.
+    /// As [`Wreck::json`], before anybody has looked for a crash, read a register or waited for a CPU. So all three are `null`.
     pub fn json(&self, why: &str) -> String {
-        json(why, None, None, Some(self))
+        json(why, None, None, Some(self), None)
     }
 }
 /// `None` is what nobody has looked for.
@@ -539,6 +540,7 @@ fn json(
     crashes: Option<&[Crash]>,
     registers: Option<&[(CpuId, RegisterFile)]>,
     stood: Option<&Stand>,
+    left_behind: Option<&[CpuId]>,
 ) -> String {
     let mut json = Json(String::new());
     json.raw("{\"form\":1,\"why\":");
@@ -579,6 +581,10 @@ fn json(
         Some(kernel) => kernel.json(&mut json),
         None => json.raw(",\"requests\":null,\"cpus\":null,\"flight\":null"),
     }
+    json.raw(",\"left_behind\":");
+    json.or_null(left_behind, |json, all| {
+        json.all(all, |json, cpu| json.number(cpu.0))
+    });
     json.raw("}");
     json.0
 }

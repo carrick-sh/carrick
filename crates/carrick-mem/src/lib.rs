@@ -38,6 +38,8 @@ pub use transfer::*;
 
 use carrick_arch::{Arch, Pages};
 use carrick_sync::{At, ChangeL, Current, Drain, Platform};
+#[cfg(carrick_planted)]
+use carrick_wire::ForAPage;
 use carrick_wire::{Count, Doing, Noted};
 use core::sync::atomic::Ordering::SeqCst;
 
@@ -85,6 +87,9 @@ pub trait Sys: Platform {
     fn is_about_nothing() {}
     /// For the same tests: this has happened to the running thread.
     fn notes(_: Noted) {}
+    /// For the same tests: the running thread does this for a page that its program needs.
+    #[cfg(carrick_planted)]
+    fn for_a_page(_: ForAPage) {}
     /// For the same tests: the running thread has just lacked memory, and is to stay there until somebody else has ended its process.
     fn stays_for_a_kill() -> bool {
         false
@@ -130,8 +135,8 @@ pub trait Sys: Platform {
     fn take_pending() -> u32 {
         Self::A::cpu().pending.swap(0, SeqCst)
     }
-    /// Called between releasing `HeapL` after a [`Pocket`] refill and storing the remaining frames
-    /// in the CPU's pocket, so the loom model can force the mid-refill interleaving.
+    /// Called between releasing `HeapL` after a [`Pocket`] refill and the CPU's own mark that it has
+    /// one, so the loom model can force the mid-refill interleaving.
     fn before_pocket_fill() {}
     /// Called right after `Space::duplicate_with` finishes copying memory and before its closure
     /// runs, so tests on a fake CPU can stop at that boundary.

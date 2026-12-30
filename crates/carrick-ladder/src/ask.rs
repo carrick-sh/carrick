@@ -11,7 +11,11 @@ use crate::{
     programs::{Case, TargetArch, asked_of_linux, slice_2},
 };
 use carrick_wire::wrong;
-use std::{collections::BTreeSet, env, fmt, sync::Mutex};
+use std::{
+    collections::BTreeSet,
+    env, fmt,
+    sync::{LazyLock, Mutex},
+};
 
 /// The command that gets the records of these programs.
 pub const COMMAND: &str = "scripts/ask-linux.sh";
@@ -46,10 +50,12 @@ impl Questions {
         if names.is_empty() {
             return Err("it names no program".to_owned());
         }
-        let all: Vec<_> = TargetArch::ALL.into_iter().flat_map(all_of).collect();
-        let unknown = names
-            .iter()
-            .filter(|name| !all.iter().any(|case| is_of(case, name)));
+        let unknown = names.iter().filter(|name| {
+            !TargetArch::ALL
+                .into_iter()
+                .flat_map(all_of_cached)
+                .any(|case| is_of(case, name))
+        });
         let unknown: Vec<_> = unknown.map(String::as_str).collect();
         if !unknown.is_empty() && !wrong!(AnUnknownNameIsFine) {
             return Err(format!(
@@ -89,10 +95,22 @@ pub fn in_a_child(arch: TargetArch) -> impl Iterator<Item = Case> {
     slice_2(arch).map(|case| case.in_a_child())
 }
 /// All that [`TESTS`] ask on this CPU. Only a name that is in here is any good.
+#[cfg(test)]
 fn all_of(arch: TargetArch) -> impl Iterator<Item = Case> {
+    all_of_cached(arch).iter().copied()
+}
+fn all_of_cached(arch: TargetArch) -> &'static [Case] {
+    static X86: LazyLock<Vec<Case>> = LazyLock::new(|| compute_all_of(TargetArch::X86_64));
+    static ARM: LazyLock<Vec<Case>> = LazyLock::new(|| compute_all_of(TargetArch::Aarch64));
+    match arch {
+        TargetArch::X86_64 => &X86,
+        TargetArch::Aarch64 => &ARM,
+    }
+}
+fn compute_all_of(arch: TargetArch) -> Vec<Case> {
     let early = SLICES.iter().flat_map(move |early| early.cases(arch));
     let must_pass = asked_of_linux(arch).into_iter().chain(in_a_child(arch));
-    must_pass.chain(early.copied())
+    must_pass.chain(early.copied()).collect()
 }
 
 /// What came of one question.
@@ -286,10 +304,12 @@ mod tests {
     /// Every name that somebody could read off a list or a record's file. Without a question the answer would be that all is well.
     #[test]
     fn somebody_asks_about_each_name() {
+        let mut checked = 0usize;
         for arch in TargetArch::ALL {
             let early = SLICES.iter().flat_map(|early| early.cases(arch));
             for case in recorded(arch).chain(early.copied()) {
                 for name in [case.name, case.program] {
+                    checked += 1;
                     let asked = Questions::about(name).map(|about| about.of(all_of(arch)).len());
                     let on = arch.name();
                     assert!(
@@ -299,6 +319,7 @@ mod tests {
                 }
             }
         }
+        println!("somebody_asks_about_each_name: checked {checked} (CPU, name) pairs");
     }
 
     #[test]

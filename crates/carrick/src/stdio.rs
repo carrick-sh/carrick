@@ -38,6 +38,8 @@ pub enum Lent {
     Stdout,
     /// Its standard error, likewise.
     Stderr,
+    /// What [`Builder::wall_clock`](crate::Builder::wall_clock) was given. As long as a thread is in there, the machine's memory stays.
+    WallClock,
 }
 /// One of its two outputs.
 #[derive(Clone, Copy, Debug)]
