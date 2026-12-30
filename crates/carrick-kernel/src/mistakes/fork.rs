@@ -7,7 +7,7 @@ carrick_wire::mistakes! {
     /// A child should have its parent's space, and gets a copy. Its parent waits all the same, and never sees what the child has written.
     ALentSpaceIsACopy => [
         "carrick-ladder vfork::a_vfork_has_its_parents_memory" says "how the parent ended",
-        "carrick-ladder each_scenario_ends_as_on_linux" says "a vfork says another number than its child has",
+        "carrick-ladder s9_ends_as_on_linux" says "a vfork says another number than its child has",
         "carrick-ladder a_vfork_costs_exactly_this" says "rights came back beside 0, where a child can be first at 0 pages"];
     /// Whoever makes a child with a copy of its memory never waits for it, though it said that it would.
     ACopysMakerGoesOn => [
@@ -30,8 +30,8 @@ carrick_wire::mistakes! {
     /// With more than one CPU, whoever forks is queued five times for nothing. A fork takes at least one turn there and at most five,
     /// so these are the fewest that always show.
     AForkTakesFiveMore => [
-        "carrick-ladder a_fork_costs_exactly_this" says "in the machine's whole life, and 1005 are the most",
-        "carrick-ladder a_vfork_costs_exactly_this" says "in the machine's whole life, and 605 are the most"];
+        "carrick-ladder a_fork_costs_exactly_this" says "in the machine's whole life, and 1007 are the most",
+        "carrick-ladder a_vfork_costs_exactly_this" says "in the machine's whole life, and 607 are the most"];
     /// Its parent has been killed, and the child is there nevertheless.
     CommitsBesideAKill => [
         "carrick-ladder a_parent_killed_before_the_commit_has_no_child"
@@ -74,8 +74,8 @@ carrick_wire::mistakes! {
     /// There is no memory for a thread's record, and the place that it already had among the threads of its process never goes back.
     AThreadsPlaceStays => [
         "carrick-ladder threads::a_clone_without_memory_is_refused" says "are out after a fork has failed",
-        "carrick-ladder memory_may_run_out_anywhere" says "first_thread at Clone: 2 pieces of the heap are out",
-        "carrick-ladder each_place_of_threads_may_lack_memory" says "at Clone: 2 pieces of the heap are out"];
+        "carrick-ladder memory_may_run_out_anywhere" says "first_thread at Clone: 3 pieces of the heap are out",
+        "carrick-ladder each_place_of_threads_may_lack_memory" says "at Clone: 3 pieces of the heap are out"];
     /// Whoever counts what comes of missing memory takes a program's second thread for a child of it.
     ASiblingIsAChilds => ["carrick-ladder memory_may_run_out_anywhere"
         says "two_threads at Fault: Ended, and then the program ends with End { how: OutOfMemory"];

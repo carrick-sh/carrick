@@ -7,7 +7,7 @@ use super::{
     platform::{Loom, World, top, whole},
 };
 use crate::{
-    drain_here,
+    AllHaveLeft, drain_here,
     lookout::{Awaits, Times},
     shown::{Comes, Rests, Says, Shown, Wants, Watching},
 };
@@ -15,6 +15,7 @@ use carrick_mem::{Pool, Pooled, Ref};
 use carrick_sync::{
     At, Current, Drain, Law, Level, Locked, Node, ObjectL, Observer, Until, WatchL,
 };
+use loom::sync::atomic::{AtomicUsize, Ordering::AcqRel};
 use std::{
     boxed::Box,
     sync::{Arc, Mutex},
@@ -32,6 +33,8 @@ crate::scenarios! {
     it_changes_while_it_is_in_the_list = it_changes_while_it_is_in_the_list::<SHIPS>, None;
     each_thing_has_one_turn = each_thing_has_one_turn::<SHIPS>, None;
     a_thing_goes_while_it_has_a_rest = a_thing_goes_while_it_has_a_rest::<SHIPS>, Some(3);
+    it_leaves_the_list_as_it_ends = it_leaves_the_list_as_it_ends::<SHIPS>, None;
+    nobody_waits_at_the_end = nobody_waits_at_the_end::<SHIPS>, None;
     one_drain_looks_once = one_drain_looks_once::<SHIPS>, None;
 }
 type S<const SHIPS: bool> = Loom<SHIPS>;
@@ -83,7 +86,7 @@ impl<const SHIPS: bool> Thing<SHIPS> {
     }
     fn changes_at_a_drain(&self, at: &mut At<'_, Drain>, is: What, comes: Comes) {
         if let Some(now) = self.becomes(is, comes) {
-            Watching::shows_at_a_drain(&self.watching, at, now)
+            Watching::shows_without_a_pause(&self.watching, at, now)
         }
     }
     fn is(&self) -> Shown<What> {
@@ -307,7 +310,7 @@ fn the_thread_has_the_rest<const SHIPS: bool>() {
     let three = [1, 2, 3].map(|who| machine.hears(&thing, who, something(ALL), None));
     machine.the_thread_goes_round(1);
     thing.changes_at_a_drain(&mut top().lend(), BYTES, Comes::Nothing);
-    machine.rests.is_over(&mut top());
+    machine.rests.is_over(&mut top(), AllHaveLeft::IN_A_MODEL);
     drains::<SHIPS>();
     join_all::<SHIPS>();
     let mut heard = machine.heard();
@@ -322,21 +325,28 @@ fn two_drains_change_one_thing<const SHIPS: bool>() {
     let three = [(1, 0), (2, 1), (3, 1)]
         .map(|(who, heard)| machine.hears(&thing, who, newer_than(heard), None));
     machine.the_thread_goes_round(1);
-    let its = thing.clone();
+    let (its, rests) = (thing.clone(), machine.rests);
+    let leave = Arc::new(AtomicUsize::new(0));
+    // The last of the two says that nobody comes any more.
+    let leaves = move |leave: &AtomicUsize| {
+        if leave.fetch_add(1, AcqRel) == 1 {
+            rests.is_over(&mut top(), AllHaveLeft::IN_A_MODEL)
+        }
+    };
+    let other = leave.clone();
     beside::<SHIPS>(move || {
         runs(world.me(2));
         its.changes_at_a_drain(&mut top().lend(), BYTES, Comes::More);
         drop(its);
         drains::<SHIPS>();
+        leaves(&other);
+        drains::<SHIPS>()
     });
     thing.changes_at_a_drain(&mut top().lend(), BYTES, Comes::More);
     drains::<SHIPS>();
     thing.waits(&machine.me, newer_than(1));
-    // The other one may come to the list only now. Whoever is left there then is for this CPU, once the thread has gone.
-    machine.rests.is_over(&mut top());
+    leaves(&leave);
     join_all::<SHIPS>();
-    machine.rests.goes_round(&mut top(), &machine.me);
-    drains::<SHIPS>();
     let mut heard = machine.heard();
     heard.sort_unstable();
     assert_eq!(heard, [1, 2, 3], "who has heard");
@@ -356,7 +366,7 @@ fn it_changes_while_it_is_in_the_list<const SHIPS: bool>() {
         things[nth].changes_at_a_drain(&mut top().lend(), BYTES, Comes::More);
         drains::<SHIPS>()
     }
-    machine.rests.is_over(&mut top());
+    machine.rests.is_over(&mut top(), AllHaveLeft::IN_A_MODEL);
     machine.rests.goes_round(&mut top(), &machine.me);
     drains::<SHIPS>();
     let heard = machine.heard();
@@ -376,7 +386,7 @@ fn each_thing_has_one_turn<const SHIPS: bool>() {
         drains::<SHIPS>()
     }
     assert_eq!(machine.heard(), [11, 21], "the first of each, at a drain");
-    machine.rests.is_over(&mut top());
+    machine.rests.is_over(&mut top(), AllHaveLeft::IN_A_MODEL);
     machine.rests.goes_round(&mut top(), &machine.me);
     drains::<SHIPS>();
     assert_eq!(
@@ -398,9 +408,39 @@ fn a_thing_goes_while_it_has_a_rest<const SHIPS: bool>() {
     }
     drop((two, thing));
     drains::<SHIPS>();
-    machine.rests.is_over(&mut top());
+    machine.rests.is_over(&mut top(), AllHaveLeft::IN_A_MODEL);
     join_all::<SHIPS>();
     machine.ends(())
+}
+/// The last count goes while there is a rest. The thing has gone by the end of that drain, whenever the kernel's thread gets a CPU.
+fn it_leaves_the_list_as_it_ends<const SHIPS: bool>() {
+    let machine = Machine::<SHIPS>::new();
+    let things = [machine.thing(), machine.thing(), machine.thing()];
+    for thing in things {
+        let two = [1, 2].map(|who| machine.hears(&thing, who, something(ALL), None));
+        thing.changes_at_a_drain(&mut top().lend(), BYTES, Comes::Nothing);
+        drains::<SHIPS>();
+        assert!(!machine.rests.is_empty(&mut top()), "one is left");
+        for one in &two {
+            thing.watching.withdraw(&mut top(), &one.node)
+        }
+        let before = machine.things.live();
+        drop((two, thing));
+        drains::<SHIPS>();
+        assert_eq!(machine.things.live(), before - 1, "the list has kept it");
+        assert!(machine.rests.is_empty(&mut top()), "a rest is left behind")
+    }
+    machine.ends(())
+}
+/// All have left. A thing that still ends changes twice in one drain, and nobody waits for it.
+fn nobody_waits_at_the_end<const SHIPS: bool>() {
+    let machine = Machine::<SHIPS>::new();
+    let thing = machine.thing();
+    machine.rests.is_over(&mut top(), AllHaveLeft::IN_A_MODEL);
+    thing.changes_at_a_drain(&mut top().lend(), BYTES, Comes::More);
+    thing.changes_at_a_drain(&mut top().lend(), ALL, Comes::Nothing);
+    drains::<SHIPS>();
+    machine.ends(thing)
 }
 /// Whoever hears of the first thing changes another one, all in one drain. Only the first one looks at anybody there.
 fn one_drain_looks_once<const SHIPS: bool>() {
@@ -413,7 +453,7 @@ fn one_drain_looks_once<const SHIPS: bool>() {
     things[0].changes_at_a_drain(&mut top().lend(), BYTES, Comes::Nothing);
     drains::<SHIPS>();
     assert_eq!(machine.heard(), [1], "who has heard in one drain");
-    machine.rests.is_over(&mut top());
+    machine.rests.is_over(&mut top(), AllHaveLeft::IN_A_MODEL);
     machine.rests.goes_round(&mut top(), &machine.me);
     drains::<SHIPS>();
     assert_eq!(machine.heard(), [1, 2], "who has heard in the end");

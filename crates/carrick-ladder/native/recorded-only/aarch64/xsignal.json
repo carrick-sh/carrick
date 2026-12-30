@@ -1,7 +1,7 @@
 {
   "program": "xsignal",
   "arch": "aarch64",
-  "program_sha256": "3f1e2fb509028ec0d6ac977e0b72a0913f1e8d0585343d5a1547ef6264c04e1b",
+  "program_sha256": "8460be12cbfe8041b6c3fee5d20dac25844e18e5a46e72e5c8792f57fa1152bf",
   "kernel": "7.0.0-1020-azure",
   "taken": {
     "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
@@ -18,7 +18,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "01f4f0fd3d461806ab14cf4a8a6a7d7a9f5f2c85cb709321d0799f88c9bc491c",
+    "by_sha256": "bea352d11b6e4909cb7e98e625601c533d7336fbaf45e8d521e0daaba3d0c34c",
     "noticed": [
       56,
       57,

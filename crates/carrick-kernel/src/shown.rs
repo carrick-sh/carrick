@@ -9,13 +9,17 @@
 //!
 //! **Each hold looks at 64 who wait.** If there are more, whoever has changed the thing goes on, with a pause before each hold. At a drain point
 //! nobody may pause. There the rest goes to a thread of the kernel's own, which does nothing else: [`Rests`].
-use crate::lookout::{Awaits, There, Times};
+use crate::{
+    AllHaveLeft,
+    drain::finishes,
+    lookout::{Awaits, There, Times},
+};
 use carrick_mem::{Pool, Pooled, Ref, Sys, TakeError};
 use carrick_sync::{
-    At, Current, Drain, Ended, Gate, InRounds, Keep, Left, Level, MayAllocate, MayWaitForever,
-    Node, ObjectL, Observer, OnlyLooks, Round, Rounds, State, Until, Watch,
+    At, Current, Drain, DrainList, Ended, Gate, InRounds, Keep, Left, Level, MayAllocate,
+    MayWaitForever, Node, ObjectL, Observer, OnlyLooks, Round, Rounds, State, Until, Watch,
 };
-use carrick_wire::wrong;
+use carrick_wire::{check, wrong};
 use core::{cell::Cell, fmt::Debug, marker::PhantomData, ptr::NonNull};
 
 /// What can be there: a small set of flags of the thing's own, such as "bytes" and "the others have gone".
@@ -136,7 +140,16 @@ pub struct Watching<W: Says, S: Sys> {
     rests: &'static Rests<S>,
 }
 impl<W: Says, S: Sys> Pooled for Watching<W, S> {
-    fn last(&mut self, _: &mut At<'_, Drain>) {}
+    /// Nobody waits here any more, so its rest is nobody's.
+    fn last(&mut self, at: &mut At<'_, Drain>) {
+        if self.link.was_ever_on.get() && !wrong!(TheListKeepsWhatHasGone) {
+            let link = NonNull::from(&*self).cast();
+            // SAFETY: it has been on this list, and on no other one.
+            self.rests
+                .line
+                .with(at, |line, _| unsafe { line.remove(link) })
+        }
+    }
 }
 impl<W: Says, S: Sys> Watching<W, S> {
     /// `is` is what the thing has at first.
@@ -148,8 +161,11 @@ impl<W: Says, S: Sys> Watching<W, S> {
     ) -> Result<Ref<Self>, TakeError> {
         let new = Watching {
             link: Link {
+                before: Cell::new(None),
                 next: Cell::new(None),
                 is_on: Cell::new(false),
+                was_ever_on: Cell::new(false),
+                counts: Self::counts,
                 looks: Self::looks_on,
                 platform: PhantomData,
             },
@@ -171,11 +187,15 @@ impl<W: Says, S: Sys> Watching<W, S> {
     pub fn goes_on<H: MayAllocate>(&self, at: &mut At<'_, H>, round: Round) {
         self.shown.goes_on(at, round)
     }
-    /// The same at a drain point, whoever runs there. Nobody can pause, so whoever is left is for the kernel's thread.
-    pub fn shows_at_a_drain(this: &Ref<Self>, at: &mut At<'_, Drain>, now: Shown<W>) {
+    /// The same for whoever can't pause: at a drain point, whoever runs there, or in a hold of something else. So whoever is left is for the kernel's
+    /// thread.
+    ///
+    /// The first one looks at a few, and marks that for its CPU. **Only the next drain takes the mark back.** In a hold it's the drain after that, so
+    /// until then every other change here is for the thread too.
+    pub fn shows_without_a_pause<H: Level>(this: &Ref<Self>, at: &mut At<'_, H>, now: Shown<W>) {
         let left = (this.shown).changes_at_a_drain(at, |shown| shown.takes(now));
         if left == Left::Some && !wrong!(TheListIsForgotten) {
-            Rests::add(this, at)
+            Rests::add(this, at, By::AChange)
         }
     }
     /// For somebody who has asked the thing, and `read` says that `wants` isn't met. Sleeps until it is. That may be over by the time that this
@@ -221,15 +241,24 @@ impl<W: Says, S: Sys> Watching<W, S> {
     pub fn withdraw<H: Level>(&self, at: &mut At<'_, H>, node: &Node<Shown<W>, ObjectL, S>) {
         self.shown.withdraw(at, node);
     }
-    /// The kernel's thread has taken this from the list, with the list's count.
+    /// One more count, for a turn. False if the last one has gone.
     ///
     /// # Safety
-    /// `link` is that of a `Self`, from [`Rests::add`], and this is called once for each time.
+    /// `link` is that of a `Self` which is on the list, and the caller has the list's lock.
+    unsafe fn counts(link: NonNull<Link<S>>) -> bool {
+        // SAFETY: the caller's. It leaves the list before its `last` is over, and for that it needs the lock.
+        let this: Option<Ref<Self>> = unsafe { Ref::if_it_lives(link.cast()) };
+        this.map(Keep::into_raw).is_some()
+    }
+    /// The kernel's thread has taken this from the list, with a count of its own.
+    ///
+    /// # Safety
+    /// `link` is that of a `Self`, and [`counts`](Self::counts) has said yes, once for each time.
     unsafe fn looks_on(link: NonNull<Link<S>>, at: &mut At<'_, Drain>) {
         // SAFETY: the caller's. The link is the first field, and the pointer is the whole object's.
         let this: Ref<Self> = unsafe { Keep::from_raw(link.cast()) };
         if this.shown.looks_on(at) == Left::Some {
-            Rests::add(&this, at)
+            Rests::add(&this, at, By::ATurn)
         }
     }
 }
@@ -249,12 +278,16 @@ impl<W: Says> Shown<W> {
 
 /// For the list. All of it belongs to whoever has the list's lock.
 struct Link<S: Sys> {
+    before: Cell<Option<NonNull<Link<S>>>>,
     next: Cell<Option<NonNull<Link<S>>>>,
     is_on: Cell<bool>,
+    /// It never goes back. So a thing's end reads this without the lock: whoever wrote it had a count, and the last one has gone.
+    was_ever_on: Cell<bool>,
+    counts: unsafe fn(NonNull<Link<S>>) -> bool,
     looks: unsafe fn(NonNull<Link<S>>, &mut At<'_, Drain>),
     platform: PhantomData<fn() -> S>,
 }
-// SAFETY: only whoever has the lock of `Rests` uses what is in it, but for `looks`, which never changes.
+// SAFETY: only whoever has the lock of `Rests` uses what is in it, but for the two functions, which never change, and `was_ever_on`, which says why.
 unsafe impl<S: Sys> Send for Link<S> {}
 // SAFETY: as above.
 unsafe impl<S: Sys> Sync for Link<S> {}
@@ -263,7 +296,11 @@ unsafe impl<S: Sys> Sync for Link<S> {}
 /// thread that [goes round](Self::goes_round).
 ///
 /// **Each has one turn, and then it goes to the end.** So whoever waits here waits for one hold of each other thing, and not for all of its rest. A
-/// thing is on it once, and with a count of its own.
+/// thing is on it once. If it changes during its own turn, it goes to the end like any other.
+///
+/// **The list counts nothing.** Whoever waits for a thing has a count on it. So a thing that ends has nobody left to tell, and takes itself off the
+/// list. If the list had a count, that could be the last one, and memory that nobody uses would wait for this thread's turn. The thread has one
+/// only during a turn, with its CPU.
 pub struct Rests<S: Sys> {
     line: Gate<Line<S>, ObjectL, S>,
 }
@@ -273,62 +310,110 @@ struct Line<S: Sys> {
     /// Nothing comes any more, and the thread goes once nothing is left.
     is_over: bool,
 }
-// SAFETY: what it points at has a count of the list's, and only whoever has the lock goes there.
+// SAFETY: what it points at leaves it before it goes, and only whoever has the lock goes there.
 unsafe impl<S: Sys> Send for Line<S> {}
-/// The next one, for the thread. It has the list's count.
+/// The next one, for the thread, with a count for its turn.
 struct Next<S: Sys>(NonNull<Link<S>>);
-// SAFETY: as `Line`.
-unsafe impl<S: Sys> Send for Next<S> {}
 impl<S: Sys> Next<S> {
     fn has_its_turn(self, at: &mut At<'_, Drain>) {
         let Next(link) = self;
-        // SAFETY: it has just come from the list, with the list's count.
+        // SAFETY: it has just come from the list, with a count.
         unsafe { (link.as_ref().looks)(link, at) }
     }
 }
 impl<S: Sys> Line<S> {
+    /// Makes `next` come right behind `before`. `None` is an end of the list.
+    ///
     /// # Safety
-    /// `link` has a count, and is on no list.
+    /// Both are on this list, or are just coming to it.
+    unsafe fn joins(&mut self, before: Option<NonNull<Link<S>>>, next: Option<NonNull<Link<S>>>) {
+        match before {
+            // SAFETY: the caller's.
+            Some(before) => unsafe { before.as_ref() }.next.set(next),
+            None => self.first = next,
+        }
+        match next {
+            // SAFETY: the caller's.
+            Some(next) => unsafe { next.as_ref() }.before.set(before),
+            None => self.last = before,
+        }
+    }
+    /// # Safety
+    /// `link` is on no list, and leaves this one before it goes.
     unsafe fn push(&mut self, link: NonNull<Link<S>>) {
         // SAFETY: the caller's.
         let new = unsafe { link.as_ref() };
         new.is_on.set(true);
-        if wrong!(OneThingAtATime) {
-            new.next.set(self.first.replace(link));
-            self.last = self.last.or(Some(link));
-            return;
-        }
-        new.next.set(None);
-        match self.last.replace(link) {
-            // SAFETY: it's on the list, with a count.
-            Some(last) => unsafe { last.as_ref() }.next.set(Some(link)),
-            None => self.first = Some(link),
+        new.was_ever_on.set(true);
+        let (before, next) = if wrong!(OneThingAtATime) {
+            (None, self.first)
+        } else {
+            (self.last, None)
+        };
+        // SAFETY: the two ends of the list, and the one that comes.
+        unsafe {
+            self.joins(before, Some(link));
+            self.joins(Some(link), next)
         }
     }
-    fn pop(&mut self) -> Option<Next<S>> {
-        let first = self.first?;
-        // SAFETY: it's on the list, with a count.
-        let link = unsafe { first.as_ref() };
-        self.first = link.next.take();
-        if self.first.is_none() {
-            self.last = None
+    /// # Safety
+    /// `link` has been on this list, and on no other one.
+    unsafe fn remove(&mut self, link: NonNull<Link<S>>) {
+        // SAFETY: the caller's.
+        let old = unsafe { link.as_ref() };
+        if !old.is_on.replace(false) {
+            return;
         }
-        link.is_on.set(false);
-        Some(Next(first))
+        let (before, next) = (old.before.take(), old.next.take());
+        // SAFETY: they were its neighbours.
+        unsafe { self.joins(before, next) }
+    }
+    /// The first one that still lives. One that ends just now leaves by itself, or has left the way here.
+    fn pop(&mut self) -> Option<Next<S>> {
+        while let Some(first) = self.first {
+            // SAFETY: it's on the list, and we have its lock.
+            let lives = unsafe {
+                let lives = (first.as_ref().counts)(first);
+                self.remove(first);
+                lives
+            };
+            if lives {
+                return Some(Next(first));
+            }
+        }
+        None
     }
 }
 impl<S: Sys> State for Line<S> {
     type Shared = ();
     type Want = ();
-    /// `None` once it's over.
-    type Got = Option<Next<S>>;
+    type Got = Told;
     const NAME: &'static str = "things where somebody hasn't looked yet";
     fn ready(&self, _: &(), _: &()) -> bool {
         self.first.is_some() || self.is_over
     }
-    fn take(&mut self, _: &(), _: &()) -> Option<Next<S>> {
-        self.pop()
+    /// It takes nothing off the list. Whoever hears this may get a CPU only later, and would have a count until then.
+    fn take(&mut self, _: &(), _: &()) -> Told {
+        if self.first.is_some() {
+            Told::SomethingIsThere
+        } else {
+            Told::ItsOver
+        }
     }
+}
+/// What the kernel's thread hears.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Told {
+    SomethingIsThere,
+    ItsOver,
+}
+/// Who puts a thing on the list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum By {
+    /// Somebody waits for it who has yet to hear.
+    AChange,
+    /// The kernel's thread itself, which goes only once the list is empty.
+    ATurn,
 }
 impl<S: Sys> Default for Rests<S> {
     fn default() -> Self {
@@ -342,39 +427,44 @@ impl<S: Sys> Default for Rests<S> {
     }
 }
 impl<S: Sys> Rests<S> {
-    fn add<W: Says>(of: &Ref<Watching<W, S>>, at: &mut At<'_, Drain>) {
-        // It's dropped after the hold if the thing is on the list already.
-        let mut count = Some(of.clone());
+    fn add<W: Says, H: Level>(of: &Ref<Watching<W, S>>, at: &mut At<'_, H>, by: By) {
         of.rests.line.with(at, |line, _| {
+            let is_late = line.is_over && by == By::AChange;
+            check(
+                !is_late,
+                "LEAVE: somebody still waits for a thing, and all have left",
+            );
             if of.link.is_on.get() && !wrong!(ItIsInTheListTwice) {
                 return;
             }
-            if wrong!(TheListHoldsNobody) {
-                // SAFETY: none. That's the mistake.
-                return unsafe { line.push(NonNull::from(&**of).cast()) };
+            if wrong!(TheListHasACount) {
+                Keep::into_raw(of.clone());
             }
-            if let Some(count) = count.take() {
-                // SAFETY: that is its count, and it's on no list.
-                unsafe { line.push(Keep::into_raw(count).cast()) }
-            }
+            // SAFETY: it's on no list. Its `last` takes it off this one.
+            unsafe { line.push(NonNull::from(&**of).cast()) }
         });
     }
     /// What the kernel's thread does, until the list [is over](Self::is_over).
     pub fn goes_round<H: MayWaitForever>(&self, at: &mut At<'_, H>, me: &Current<'_, S>) {
-        while let Ok(Some(next)) = self.line.wait(at, me, (), Until::default()) {
-            next.has_its_turn(&mut at.lend());
-            S::pauses_in_a_wait(&mut at.lend())
+        while let Ok(Told::SomethingIsThere) = self.line.wait(at, me, (), Until::default()) {
+            self.has_a_turn(&mut at.lend());
+            S::pauses_in_a_wait(&mut at.lend());
+            // Its turn may have let go of something that ends in parts, and with a list that is never empty it doesn't sleep.
+            // SAFETY: looking doesn't sleep.
+            if unsafe { S::drain_list(DrainList::has_a_rest) } {
+                finishes::<S>(&mut at.lend())
+            }
         }
     }
-    /// The machine stops. The thread does what is left, and goes.
-    pub fn is_over<H: Level>(&self, at: &mut At<'_, H>) {
-        self.line.with(at, |line, _| line.is_over = true)
-    }
-    /// For a model without that thread: one turn, if anything is on the list. False if nothing is.
-    #[cfg(test)]
-    pub fn has_a_turn(&self, at: &mut At<'_, Drain>) -> bool {
+    /// One turn, if anything is on the list. False if nothing is: it may have gone meanwhile.
+    pub(crate) fn has_a_turn(&self, at: &mut At<'_, Drain>) -> bool {
         let next = self.line.with(at, |line, _| line.pop());
         next.map(|next| next.has_its_turn(at)).is_some()
+    }
+    /// The machine stops. The thread does what is left, and goes. Whoever still leaves may put something on the list, and nobody would be there for it.
+    /// So this comes after the last one, and not before.
+    pub fn is_over<H: Level>(&self, at: &mut At<'_, H>, _: AllHaveLeft) {
+        self.line.with(at, |line, _| line.is_over = true)
     }
     /// Nobody is left anywhere. That's so whenever all CPUs are idle.
     pub fn is_empty<H: Level>(&self, at: &mut At<'_, H>) -> bool {

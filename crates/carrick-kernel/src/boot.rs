@@ -14,13 +14,14 @@ use crate::{
         hurry, inherits, last_usage, leaves, may_run, out_if_alone, prepare, restrict, restrict_me,
         runs_here, usage, usage_here, usage_of,
     },
+    shown::Rests,
     time::Times,
     worked::{Account, Usage},
 };
 use carrick_arch::{Arch, CpuId, Frame, Gpa, KernelStack, PAGE, Ticks};
 use carrick_mem::{Memory, PocketSize, Pool, Pooled, Ref, Sys, TakeError};
 use carrick_sync::{
-    Apart, At, ChangeL, CpuL, Current, Drain, Gate, Law, Level, Locked, MembersL, ObjectL,
+    Apart, At, AtomU64, ChangeL, CpuL, Current, Drain, Gate, Law, Level, Locked, MembersL, ObjectL,
     SpinLock, Top,
 };
 use carrick_wire::{
@@ -33,7 +34,7 @@ use core::{
     ptr::NonNull,
     sync::atomic::{
         AtomicU32,
-        Ordering::{Acquire, Release, SeqCst},
+        Ordering::{Acquire, Relaxed, Release, SeqCst},
     },
 };
 
@@ -41,7 +42,7 @@ use core::{
 pub type Add<S> = fn(&mut Kinds<S>, &mut At<'_, Top>) -> Result<(), TakeError>;
 /// The machine's first thread, which belongs to no program. When it returns, the thread ends.
 pub type First<S> = fn(&mut At<'_, Top>, &Current<'_, S>, &'static Kernel<S>);
-/// So many threads: the first one, and the one that [picks](crate::picker) who ends when memory runs out. That one never ends.
+/// So many threads from the start: the first one, and the one that [picks](crate::picker) who ends when memory runs out. That one never ends.
 const OWN_THREADS: usize = 2;
 /// Called once, when every thread sleeps or has ended, and nothing is coming that could wake one: no time
 /// that somebody waits for, and no reply. When it returns, every CPU halts with
@@ -66,6 +67,10 @@ fn all_is_over<S: Sys>(idle: &mut AllIdle<'_, S>) {
     check(
         kernel.jobs.live() == 0,
         "the machine is over, and nobody has heard of a job's end",
+    );
+    check(
+        kernel.rests.is_empty(&mut idle.at()),
+        "the machine is over, and somebody who waits hasn't been looked at",
     );
     check(
         kernel.requests.all_are_back(&mut idle.at()),
@@ -169,6 +174,9 @@ pub struct Kernel<S: Sys> {
     pub(crate) channels: &'static Pool<Channel<S>>,
     pub(crate) copies: &'static Pool<Copied<S>>,
     pub(crate) requests: &'static Requests<S>,
+    pub(crate) rests: &'static Rests<S>,
+    /// Its own threads, which belong to no program: [`OWN_THREADS`], and the one that has the [`Rests`] once it's there.
+    own_threads: S::U64,
     last: Locked<LastId, ObjectL, S>,
     random: &'static Random<S>,
     pub(crate) times: Times,
@@ -283,7 +291,8 @@ impl<S: Sys> Kernel<S> {
         random: &'static Random<S>,
         times: Times,
     ) -> Result<Self, TakeError> {
-        let mut all = Kinds::new(random, times.hz);
+        let rests = S::memory().keep(at, Rests::default())?;
+        let mut all = Kinds::new(random, rests, times.hz);
         kinds(&mut all, at)?;
         Ok(Kernel {
             kinds: all,
@@ -294,6 +303,8 @@ impl<S: Sys> Kernel<S> {
             channels: pool::<S, _>(at)?,
             copies: S::memory().keep(at, Pool::new::<S>())?,
             requests: ThisCpu::here(at).0.ground.requests,
+            rests,
+            own_threads: S::U64::new(OWN_THREADS as u64),
             last: Locked::new(LastId {
                 id: ThreadId(0),
                 closed: false,
@@ -325,7 +336,27 @@ impl<S: Sys> Kernel<S> {
         if wrong!(OnlyProcessesCount) {
             return self.processes.live();
         }
-        self.threads.live().saturating_sub(OWN_THREADS)
+        self.threads.live().saturating_sub(self.own_threads())
+    }
+    /// Bare: a count of threads.
+    fn own_threads(&self) -> usize {
+        if wrong!(ItsOwnThreadIsAPrograms) {
+            return OWN_THREADS;
+        }
+        index(self.own_threads.load(Relaxed))
+    }
+    /// The first thread begins one more, which has the [`Rests`] and sleeps nearly always. It ends once
+    /// [that is over](Rests::is_over).
+    pub(crate) fn has_the_rests(&'static self, at: &mut At<'_, Top>) {
+        let goes_round: First<S> = |at, me, kernel| kernel.rests.goes_round(at, me);
+        let id = self.next_id(at);
+        let thread = self.new_thread(at, id, None, Begin::Kernel(goes_round));
+        let thread = must(
+            thread.ok(),
+            "no memory for the thread that has what is left",
+        );
+        self.own_threads.store(OWN_THREADS as u64 + 1, Relaxed);
+        Thread::start(&thread, at)
     }
     /// All that the machine has, whoever runs there. Every thread may run on each of them.
     pub fn cpus(&self, at: &mut At<'_, Top>) -> CpuSet {
@@ -375,7 +406,7 @@ impl<S: Sys> Kernel<S> {
     /// For when every CPU is idle.
     pub(crate) fn is_empty(&self, at: &mut At<'_, Drain>) -> bool {
         self.processes.live() + self.containers.live() + self.jobs.live() == 0
-            && self.threads.live() == OWN_THREADS
+            && self.threads.live() == self.own_threads()
             && self.requests.only_a_command_is_out(at)
     }
     /// For a new thread. Also after [`start_no_more`](Kernel::start_no_more), because a fork needs one then too: its

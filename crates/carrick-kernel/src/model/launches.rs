@@ -4,10 +4,10 @@
 //! personality whose `ProcessRole` holds `stdio` until `ProcessRole::ending`, as Linux's and the toy's do.
 use super::{
     machine::{
-        beside, join_all, kernel, nothing_is_left, reach, reply, run_the_first, start,
+        beside, join_all, kernel, nothing_is_left, reach, reply, run_the_first, runs, start,
         take_requests, use_host, wait_for,
     },
-    platform::{Loom, top, whole},
+    platform::{Loom, World, top, whole},
 };
 use crate::{
     AllIdle, Ask, Cx, Exiting, Finding, Kernel, Kinds, LastOut, Launch, Named, Personality,
@@ -19,7 +19,7 @@ use carrick_sync::{Alerts, At, Drain, Gate, Law, Level, Locked, ObjectL, State, 
 use carrick_wire::{
     End, HostError, JobId, News, Offer, PersonalityName, Reply, Request, StartError, StreamId,
 };
-use std::mem::take;
+use std::{boxed::Box, mem::take};
 
 scenarios! {
     load_fails_input = load_fails::<true, false, SHIPS>, Some(3), Some(3);
@@ -33,11 +33,14 @@ scenarios! {
     admit_fails_output = follow_fails::<false, false, SHIPS>, None, None;
     launch_fails_after_admit_input = follow_fails::<true, true, SHIPS>, None, None;
     launch_fails_after_admit_output = follow_fails::<false, true, SHIPS>, None, None;
+    a_stop_comes_before_its_number = a_stop_comes_before_its_number::<SHIPS>, Some(3), Some(3);
 }
 
 const PROBE: PersonalityName = PersonalityName::of(b"probe");
 const ADMIT_FAILS: u8 = 0;
 const LOAD_FAILS: u8 = 1;
+/// It never comes that far.
+const DONT_LOAD: u8 = LOAD_FAILS;
 const WAIT_IN_LOAD: u8 = 2;
 const DONE: Reply = Reply {
     count: 0,
@@ -165,6 +168,31 @@ fn payload<const SHIPS: bool>(kind: u8) -> Ref<Bytes<Loom<SHIPS>>> {
     Bytes::new(at, &[kind])
         .and_then(|bytes| bytes.share(at))
         .expect("room")
+}
+
+/// The machine stops while somebody launches a program. That one gets no number any more, so nobody ever comes to its container. The control
+/// thread may have found that, and waits for the last one to leave.
+fn a_stop_comes_before_its_number<const SHIPS: bool>() {
+    start::<SHIPS>(add);
+    use_host();
+    let world: &'static World<SHIPS> = Box::leak(Box::new(World::new()));
+    runs(world.me(0));
+    let kernel = kernel::<SHIPS>();
+    kernel.end_all(&mut top());
+    let what = Launch {
+        payload: payload::<SHIPS>(DONT_LOAD),
+        stdio: [None, None, None],
+        image: None,
+    };
+    beside::<SHIPS>(move || {
+        let started = kernel.launch(&mut top(), PROBE, what);
+        assert_eq!(started.err(), Some(StartError::Killed), "after a stop");
+        drain_here::<Loom<SHIPS>>(&mut top().lend())
+    });
+    kernel.waits_for_the_last(&mut top(), &world.me(0));
+    join_all::<SHIPS>();
+    drain_here::<Loom<SHIPS>>(&mut top().lend());
+    nothing_is_left::<SHIPS>()
 }
 
 /// `Job::follow` and the host's answer to `Open` meet the loading thread failing `load` on another CPU.

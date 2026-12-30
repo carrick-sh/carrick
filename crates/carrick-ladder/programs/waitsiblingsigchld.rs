@@ -53,12 +53,14 @@ extern "C" fn helper_main(arg: u64) {
         Err(e) => stop(b"state_of failed", e),
     });
 
-    let still = match sleeps_in(ctx.pid, ctx.main_tid) {
-        Ok(Some(n)) if n == WAIT4 => 1,
-        Ok(_) => 0,
+    // B's end wakes the wait for a moment. So either it sleeps again, or it is over.
+    until(|| match sleeps_in(ctx.pid, ctx.main_tid) {
+        Ok(Some(n)) if n == WAIT4 => true,
+        Ok(_) => ctx.main_done.load(Ordering::Acquire) == 1,
         Err(e) => stop(b"sleeps_in after B exit failed", e),
-    };
-    ctx.still_waiting.store(still, Ordering::Release);
+    });
+    let still = ctx.main_done.load(Ordering::Acquire) == 0;
+    ctx.still_waiting.store(still.into(), Ordering::Release);
 
     // Now let child A exit so wait4(child_a) finishes.
     must(call(WRITE, [ctx.w_a, &raw const one as u64, 8]));

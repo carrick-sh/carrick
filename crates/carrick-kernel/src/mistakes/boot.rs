@@ -20,4 +20,7 @@ carrick_wire::mistakes! {
     /// `sysinfo(2)` `procs` counts only processes instead of live user threads.
     OnlyProcessesCount => ["carrick-ladder sysinfo_counts_threads_not_processes"
         says "sysinfo.procs must count live user threads"];
+    /// `sysinfo` counts the kernel's own second thread as one of a program.
+    ItsOwnThreadIsAPrograms => ["carrick-ladder sysinfo_counts_threads_not_processes"
+        says "sysinfo.procs must count live user threads"];
 }

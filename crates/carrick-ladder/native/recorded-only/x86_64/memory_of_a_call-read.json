@@ -1,7 +1,7 @@
 {
   "program": "memory_of_a_call",
   "arch": "x86_64",
-  "program_sha256": "5c3ca0078af68f8cc5b465a46d557cf83e8b8c9f95d563a25a0810cbd2d5c201",
+  "program_sha256": "de909281f0586b4e0396ffba85f006b766b13fe18158c67ea0634714a2869ec6",
   "args": [
     "read"
   ],
@@ -21,7 +21,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "7a50b03703722f36f5de7f4f1eda07158b1627f641bfa5b1170b0a6cb32e690a",
+    "by_sha256": "13a558d5ada74a5c2788a15527af31341cae4da95d7bede7d7eb2eb74e437fc2",
     "noticed": [
       0,
       1,

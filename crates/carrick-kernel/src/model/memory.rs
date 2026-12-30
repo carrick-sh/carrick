@@ -49,6 +49,7 @@ scenarios! {
     // `AForkSettlesTooEarly` is found with one lock. With many and three switches, that took most of the runner's limit (#5323).
     a_frame_comes_as_somebody_is_picked = comes_late::<SHIPS>, Some(1), Some(1);
     nobody_could_end = nobody_is_left::<SHIPS>, Some(3), Some(3);
+    nobody_could_end_for_two = nobody_is_left_for_two::<SHIPS>, Some(1), Some(1);
     // Only a check that all is well: with one forced switch it stays green with `TheMarkForgetsWhoWent`. The next one shows that.
     a_parent_ends_beside_the_choice = || moves_on::<SHIPS>(By::AFork, Picks::Once), Some(1), Some(1);
     // `TheMarkForgetsWhoWent` takes two forced switches, and those take about two minutes. So only this one has them, with the kernel's one lock.
@@ -222,18 +223,26 @@ pub(super) fn picker_is_through<const SHIPS: bool>(space: Ref<Space<Loom<SHIPS>>
     let its: Vec<_> = iter::from_fn(|| frames.take_needed(&mut top()).ok()).collect();
     drop(its)
 }
+fn half<const SHIPS: bool>() -> Option<Bytes<Loom<SHIPS>>> {
+    Bytes::new(&mut top(), &[0; HALF_A_PAGE]).ok()
+}
+/// Takes every free frame, and then every half of a page that is spare. There may be some from the start: how big the kernel's own objects are
+/// depends on the CPU and on the build, and one of them may have the other half (#5677).
+fn has_every_half<const SHIPS: bool>(all: &mut Vec<Frame<SHIPS>>) -> Vec<Bytes<Loom<SHIPS>>> {
+    all.extend(iter::from_fn(take::<SHIPS>));
+    iter::from_fn(half::<SHIPS>).collect()
+}
 /// Somebody can't do without a piece of the heap. No piece is spare and no frame is free, but another CPU has a piece on its list, and nothing
 /// else. It brings no frame, because somebody has the other half of its page. The piece is enough, so nobody ends.
 fn piece_is_enough<const SHIPS: bool>() {
     let (world, mut all) = with_free::<SHIPS>(4);
     let space = could_end::<SHIPS>();
-    let half = || Bytes::<Loom<SHIPS>>::new(&mut top(), &[0; HALF_A_PAGE]).ok();
-    let mut pieces = vec![half().expect("a frame to cut")];
-    all.extend(iter::from_fn(take::<SHIPS>));
-    // From here on none is spare.
-    pieces.extend(iter::from_fn(half));
-    let last = pieces.pop();
-    assert!(!pieces.is_empty(), "somebody has the other half");
+    let mut pieces = has_every_half(&mut all);
+    // One page is cut now, and both halves are out.
+    drop(all.pop());
+    drain_here::<Loom<SHIPS>>(&mut top().lend());
+    let last = half::<SHIPS>().expect("a frame to cut");
+    pieces.push(half::<SHIPS>().expect("somebody has the other half"));
     picks_nobody::<SHIPS>(world, 1);
     beside::<SHIPS>(move || {
         drop(last);
@@ -249,10 +258,7 @@ fn piece_is_enough<const SHIPS: bool>() {
 fn cut_for_two<const SHIPS: bool>() {
     let (world, mut all) = with_free::<SHIPS>(4);
     let space = could_end::<SHIPS>();
-    let half = || Bytes::<Loom<SHIPS>>::new(&mut top(), &[0; HALF_A_PAGE]).ok();
-    let mut pieces = vec![half().expect("a frame to cut")];
-    all.extend(iter::from_fn(take::<SHIPS>));
-    pieces.extend(iter::from_fn(half));
+    let pieces = has_every_half(&mut all);
     drop(all.pop());
     drain_here::<Loom<SHIPS>>(&mut top().lend());
     picks_nobody::<SHIPS>(world, 1);
@@ -394,6 +400,33 @@ fn nobody_is_left<const SHIPS: bool>() {
     assert_eq!(heard, Some(TakeError::NoMemory), "what it hears");
     over(all)
 }
+/// The same with two in line. "Nobody is left" is for the first of them alone: by the time that the other one is the first, something may have
+/// come, so the picker looks again. Here nothing comes, and it says so twice.
+fn nobody_is_left_for_two<const SHIPS: bool>() {
+    let (world, all) = with_free::<SHIPS>(0);
+    let frames = &Loom::<SHIPS>::memory().frames;
+    frames.somebody_picks(&mut top());
+    beside::<SHIPS>(move || {
+        let me = world.me(1);
+        runs(world.me(1));
+        for _ in 0..2 {
+            let turn = frames.waits_until_dry(&mut top(), &me);
+            let chosen = Loom::<SHIPS>::memory().who_ends(&mut top().lend());
+            let picked = frames.marks(&mut top(), &me, turn, chosen);
+            assert!(matches!(picked, Picked::NobodyIsLeft), "it says so")
+        }
+    });
+    let asks = move || {
+        let heard = frames.take_needed(&mut top()).err();
+        assert_eq!(heard, Some(TakeError::NoMemory), "what it hears")
+    };
+    beside::<SHIPS>(move || {
+        runs(world.me(2));
+        asks()
+    });
+    asks();
+    over(all)
+}
 /// How a program goes on in another memory than before.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum By {
@@ -462,7 +495,6 @@ fn moves_on<const SHIPS: bool>(by: By, picks: Picks) {
             }
             let chosen = Loom::<SHIPS>::memory().who_ends(&mut top().lend());
             sees();
-            drain_here::<Loom<SHIPS>>(&mut top().lend());
             match frames.marks(&mut top(), &me, turn, chosen) {
                 Picked::Ends(memory) if ptr::eq(&*memory, &**new.owners()) => break true,
                 // It hadn't gone yet, and does so by itself.
