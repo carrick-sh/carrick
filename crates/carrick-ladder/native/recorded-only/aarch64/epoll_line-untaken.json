@@ -1,0 +1,35 @@
+{
+  "program": "epoll_line",
+  "arch": "aarch64",
+  "program_sha256": "aff5e64fd373c6cd52ec01c10f9aba0a98530c115039b295abfb984bc52076c4",
+  "args": [
+    "untaken"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 323,
+  "stdout_sha256": "0fef268ff9db5497b24cf51bcfd6c6f22a055f7a46456f7576cb209104e271f7",
+  "stdout": "a set in a set. EPOLLET in the outer one\n  somebody writes. The outer one says 1\n      for 9\n  once more. The outer one says 1\n      for 9\n  the inner one says 1\n      for 1\nEPOLLET in both\n  somebody writes. The outer one says 1\n      for 9\n  once more. The outer one says 1\n      for 9\n  the inner one says 1\n      for 1\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "75ca13ad9408d7af80b3fac141a42b715282a228a149b9c2c07d863511405c59",
+    "noticed": [
+      20,
+      21,
+      22,
+      57,
+      59,
+      64
+    ],
+    "unnoticed": []
+  }
+}

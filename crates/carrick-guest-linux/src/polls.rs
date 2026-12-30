@@ -6,21 +6,23 @@
 //!
 //! **Nobody here knows more about a file than its own gate does.** What a pipe or an input shows is what its readers and writers go by.
 use crate::{
-    LengthOf, PlaceOrNull, PollList,
-    args::{NotYet, tell_what_poll_found},
+    LengthOf, NotCopied, Place, PlaceOrNull, PollList,
+    args::{PlaceToPut, held_back_by, tell_all, tell_what_poll_found},
     arguments,
     descriptors::{Files, OpenFile, What},
+    eventfd,
     linux::{Early, LinuxThread},
     long_list::{LongList, held_for},
-    signal::{self, Cut},
+    signal::{self, BehindAStop, Cut, OrStood},
 };
 use carrick_kernel::{Cx, Moment};
 use carrick_linux_abi::{
-    Answer, Errno, Fd, Patience, PollEvent, PollEvents, PollFd, ReadyCount, SignalSet, TimeSpec,
+    Errno, Fd, FdBits, Gives, Patience, PollEvent, PollEvents, PollFd, ReadyCount, SelectBelow,
+    SetForPselect, SignalSet, TimeSpec, TimeVal,
 };
 use carrick_mem::{Pinned, Ref, Sys};
 use carrick_sync::{At, Current, Either, Ended, Top, Until, WatchSet, Watched, wait_any_of};
-use carrick_wire::wrong;
+use carrick_wire::{index, must, wrong};
 use core::{pin::Pin, time::Duration};
 
 arguments! {
@@ -36,8 +38,8 @@ pub(crate) fn poll<S: Sys>(
     me: &LinuxThread<S>,
     args: PollArgs,
 ) -> Result<ReadyCount, Early> {
-    let how_long = HowLong::from_now(cx, args.time.read());
-    polls(cx, me, args.list.read(), how_long, None)
+    let mut how_long = Waits::from_now(cx, args.time.read(), InAStop::GoesOn);
+    polls(cx, me, args.list.read(), &mut how_long, None)
 }
 arguments! {
     pub(crate) struct PpollArgs {
@@ -54,30 +56,57 @@ arguments! {
 ///
 /// If the time wasn't zero, Linux writes the rest back once it has looked at the list — even if that failed with EINVAL or
 /// EFAULT, and ignoring EFAULT on the write-back itself. A time of zero is never written back.
+///
+/// If its process has to stand, the call is made again once that goes on, also without a time. In between the thread holds back what it did before the
+/// call, as for [`rt_sigsuspend`](signal::rt_sigsuspend). The time stands still too: the call writes down what is left, and is made again with that. If it
+/// can't write that, it answers EINTR then *(record: `stop_short-ppoll`)*.
 pub(crate) fn ppoll<S: Sys>(
     cx: &mut Cx<'_, S>,
     me: &LinuxThread<S>,
     args: PpollArgs,
 ) -> Result<ReadyCount, Early> {
-    let (mut how_long, mut rest) = (HowLong::Forever, None);
-    if let Some(time) = args.time.read() {
-        let (time, back) = time.get_to_change(cx)?;
-        let whole = time.duration().ok_or(Errno::EINVAL)?;
-        how_long = HowLong::from_now(cx, whole.into());
-        if how_long != HowLong::NotAtAll || wrong!(ALookWritesItsTime) {
-            rest = Some((whole, back))
-        }
-    }
+    let (mut how_long, rest) = time_of(cx, args.time.read(), TimeSpec::duration)?;
     let mut meanwhile = None;
     if let Some(mask) = args.mask.read() {
         args.mask_len.read()?;
         meanwhile = Some(mask.get(cx)?)
     }
-    let found = polls(cx, me, args.list.read(), how_long, meanwhile);
+    let found = polls(cx, me, args.list.read(), &mut how_long, meanwhile);
+    tells_the_rest(cx, &how_long, rest, found)
+}
+/// What is left of a time goes back to its place, once the call is over. `None` if nobody writes it.
+type Rest<T> = Option<(Duration, PlaceToPut<T>)>;
+/// How long `ppoll` or `select` may wait. EFAULT, and then EINVAL for a time that there isn't. All that ask here stand still in a stop *(record:
+/// `stopmatrix-clocks`)*.
+fn time_of<S: Sys, T: Gives>(
+    cx: &mut Cx<'_, S>,
+    time: Option<Place<T>>,
+    to_wait: impl FnOnce(T) -> Option<Duration>,
+) -> Result<(Waits, Rest<T>), Early> {
+    let waits = |cx: &Cx<'_, S>, patience| Waits::from_now(cx, patience, InAStop::StandsStill);
+    let Some(time) = time else {
+        return Ok((waits(cx, Patience::Forever), None));
+    };
+    let (time, back) = time.get_to_change(cx)?;
+    let whole = to_wait(time).ok_or(Errno::EINVAL)?;
+    let how_long = waits(cx, whole.into());
+    let writes = how_long.how_long != HowLong::NotAtAll || wrong!(ALookWritesItsTime);
+    Ok((how_long, writes.then_some((whole, back))))
+}
+/// Says how much time is left, if the call has an answer or an error. Nobody hears of a place that can't be written. A call that is made again behind a
+/// stop goes by what stands there, so without that it answers EINTR *(record: `stop_short-ppoll`)*.
+fn tells_the_rest<S: Sys, T: Gives + From<Duration>>(
+    cx: &mut Cx<'_, S>,
+    how_long: &Waits,
+    rest: Rest<T>,
+    found: Result<ReadyCount, Early>,
+) -> Result<ReadyCount, Early> {
+    let is_made_again = matches!(found, Err(Early::Again)) && how_long.was_left.is_some();
     let writes = match &found {
         Ok(_) => true,
         Err(Early::Refused(_) | Early::NoMemory(_)) => !wrong!(AnErrorKeepsTheTime),
-        Err(Early::Dying | Early::Unwritten | Early::Again | Early::Moved) => false,
+        Err(Early::Again) => is_made_again,
+        Err(Early::Dying | Early::Unwritten | Early::Moved) => false,
     };
     if writes && let Some((whole, back)) = rest {
         let is_left = if wrong!(APollSaysItsWholeTime) {
@@ -86,7 +115,10 @@ pub(crate) fn ppoll<S: Sys>(
             how_long.is_left(cx)
         };
         match back.put(cx, is_left.into()) {
-            Ok(()) | Err(crate::args::NotCopied::Fault) => {}
+            Err(NotCopied::Fault) if is_made_again && !wrong!(ACallBegunAgainHasItsWholeTime) => {
+                return Err(Errno::EINTR.into());
+            }
+            Ok(()) | Err(NotCopied::Fault) => {}
             Err(why) => return Err(why.into()),
         }
     }
@@ -97,7 +129,7 @@ fn polls<S: Sys>(
     cx: &mut Cx<'_, S>,
     me: &LinuxThread<S>,
     asked: PollList,
-    how_long: HowLong,
+    how_long: &mut Waits,
     meanwhile: Option<SignalSet>,
 ) -> Result<ReadyCount, Early> {
     let range = asked.within(me.about().open_files(&mut cx.at))?;
@@ -122,17 +154,41 @@ enum HowLong {
     Until(Moment),
     Forever,
 }
-impl HowLong {
-    fn from_now<S: Sys>(cx: &Cx<'_, S>, patience: Patience) -> HowLong {
-        match patience {
+/// How a call waits.
+struct Waits {
+    how_long: HowLong,
+    in_a_stop: InAStop,
+    /// A signal has cut the sleep, and so much was left then. If the process stood after that, it doesn't count.
+    was_left: Option<Duration>,
+}
+/// What becomes of a call whose process stands, with a time or without one. Each call says which it is: real Linux has both *(record:
+/// `stopmatrix-clocks`)*.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InAStop {
+    /// The call waits on. If its time is over by then, it ends as soon as the process goes on.
+    GoesOn,
+    /// The call is made again, with what was left as its process began to stand. In between the thread holds back what it did before the call.
+    StandsStill,
+}
+impl Waits {
+    fn from_now<S: Sys>(cx: &Cx<'_, S>, patience: Patience, in_a_stop: InAStop) -> Waits {
+        let how_long = match patience {
             Patience::None => HowLong::NotAtAll,
             Patience::For(time) => HowLong::Until(cx.moment_after(time)),
             Patience::Forever => HowLong::Forever,
+        };
+        Waits {
+            how_long,
+            in_a_stop,
+            was_left: None,
         }
     }
-    /// What is left of it now.
-    fn is_left<S: Sys>(self, cx: &Cx<'_, S>) -> Duration {
-        match self {
+    /// What is left of its time: as a signal cut it, or now.
+    fn is_left<S: Sys>(&self, cx: &Cx<'_, S>) -> Duration {
+        if let Some(left) = self.was_left {
+            return left;
+        }
+        match self.how_long {
             HowLong::Until(then) => cx.left_until(then).unwrap_or_default(),
             HowLong::NotAtAll | HowLong::Forever => Duration::ZERO,
         }
@@ -144,7 +200,13 @@ trait Asks<S: Sys> {
     /// Goes through all of it, and keeps what `each` finds about a descriptor and what counts for that. Says for how many something is there.
     fn each(&mut self, cx: &mut Cx<'_, S>, each: &mut Each<'_, S>) -> Result<ReadyCount, Early>;
 }
-type Each<'a, S> = dyn FnMut(&mut Cx<'_, S>, Fd, PollEvents) -> Result<PollEvents, Early> + 'a;
+type Each<'a, S> = dyn FnMut(&mut Cx<'_, S>, Fd, PollEvents) -> Result<Finds, Early> + 'a;
+/// What there is about one descriptor.
+enum Finds {
+    /// It's closed. Each call has its own word for that.
+    Closed,
+    These(PollEvents),
+}
 impl<S: Sys> Asks<S> for LongList<PollFd, S> {
     fn each(&mut self, cx: &mut Cx<'_, S>, each: &mut Each<'_, S>) -> Result<ReadyCount, Early> {
         let mut ready = 0u32;
@@ -158,7 +220,10 @@ impl<S: Sys> Asks<S> for LongList<PollFd, S> {
                     // These come whether or not anybody has asked.
                     counts = counts.with(PollEvent::ERR).with(PollEvent::HUP);
                 }
-                one.revents = each(cx, fd, counts.with(PollEvent::NVAL))?;
+                one.revents = match each(cx, fd, counts.with(PollEvent::NVAL))? {
+                    Finds::Closed => PollEvent::NVAL.into(),
+                    Finds::These(found) => found,
+                };
                 if one.revents != PollEvents::NONE {
                     ready = ready.saturating_add(1)
                 }
@@ -177,17 +242,17 @@ fn answers<S: Sys>(
     cx: &mut Cx<'_, S>,
     me: &LinuxThread<S>,
     asked: &mut impl Asks<S>,
-    how_long: HowLong,
+    how_long: &mut Waits,
     meanwhile: Option<SignalSet>,
 ) -> Result<ReadyCount, Early> {
     let (ready, lines) = look(cx, me, asked)?;
     // A signal that only the set lets through ends the call, also if it has no time to wait.
     let has_a_set = meanwhile.is_some() && !wrong!(ALookForgetsItsSet);
-    let looks_only = how_long == HowLong::NotAtAll && !has_a_set;
+    let looks_only = how_long.how_long == HowLong::NotAtAll && !has_a_set;
     if ready != ReadyCount(0) || looks_only || wrong!(PollNeverWaits) {
         return Ok(ready);
     }
-    let ends = match how_long {
+    let ends = match how_long.how_long {
         HowLong::NotAtAll => Some(cx.moment_after(Duration::ZERO)),
         HowLong::Until(then) => Some(then),
         HowLong::Forever => None,
@@ -201,12 +266,12 @@ fn answers<S: Sys>(
     let mut meanwhile = meanwhile.filter(|_| !wrong!(APollForgetsItsMask));
     let has_a_set = meanwhile.is_some();
     let end = loop {
-        let slept = match how_long {
+        let slept = match how_long.how_long {
             HowLong::NotAtAll if !wrong!(AMereLookSleeps) => {
-                rests(cx, me, &NoGate, until, &mut meanwhile)
+                rests(cx, me, &NoGate, (until, how_long), &mut meanwhile)
             }
             HowLong::NotAtAll | HowLong::Until(_) | HowLong::Forever => {
-                sleeps(cx, me, asked, lines, until, &mut meanwhile)
+                sleeps(cx, me, asked, lines, (until, how_long), &mut meanwhile)
             }
         };
         let slept = match slept {
@@ -247,8 +312,8 @@ fn look<S: Sys>(
     let ready = asked.each(cx, &mut |cx, fd, counts| {
         lines = lines.saturating_add(1);
         Ok(match me.process.files.open.get(&mut cx.at, fd) {
-            Ok(file) => file.found(&mut cx.at).only(counts),
-            Err(_) => PollEvent::NVAL.into(),
+            Ok(file) => Finds::These(file.found(&mut cx.at).only(counts)),
+            Err(_) => Finds::Closed,
         })
     })?;
     Ok((ready, lines))
@@ -270,7 +335,7 @@ fn sleeps<S: Sys>(
     me: &LinuxThread<S>,
     asked: &mut impl Asks<S>,
     lines: usize,
-    until: Until,
+    until: (Until, &mut Waits),
     meanwhile: &mut Option<SignalSet>,
 ) -> Result<Slept, Early> {
     // All that has a gate for this.
@@ -282,7 +347,7 @@ fn sleeps<S: Sys>(
             Kept::Open => {}
             Kept::HasGone => has_changed = true,
         }
-        Ok(PollEvents::NONE)
+        Ok(Finds::These(PollEvents::NONE))
     });
     let slept = match all {
         Err(why) => Err(why),
@@ -323,7 +388,7 @@ fn sleeps_at<S: Sys>(
     cx: &mut Cx<'_, S>,
     me: &LinuxThread<S>,
     files: &Kepts<S>,
-    until: Until,
+    until: (Until, &mut Waits),
     meanwhile: &mut Option<SignalSet>,
 ) -> Result<Slept, Early> {
     if wrong!(APollMindsItsFlag)
@@ -365,29 +430,69 @@ impl<S: Sys> WatchSet<S> for NoGate {
     }
 }
 /// Sleeps until one of these comes. It takes `meanwhile` out once the thread holds that back.
+///
+/// If the process stands meanwhile, a call that [stands still](InAStop::StandsStill) has to be made again, also if it has no time. Once a signal has cut such a call,
+/// `how_long` has what was left of it before that.
 fn rests<S: Sys>(
     cx: &mut Cx<'_, S>,
     me: &LinuxThread<S>,
     watches: &dyn WatchSet<S>,
-    until: Until,
+    (until, how_long): (Until, &mut Waits),
     meanwhile: &mut Option<SignalSet>,
 ) -> Result<Slept, Early> {
     if let Some(these) = meanwhile.take() {
         let thread = cx.thread();
-        me.signals().suspends(&mut cx.at, these, thread)?
+        me.signals().suspends(&mut cx.at, these, thread)
     }
     let cut = if wrong!(APollIsMadeAgain) {
         Cut::Restarts
     } else {
         Cut::Interrupted
     };
-    signal::waits(cx, me, cut, |cx| {
+    #[cfg(carrick_planted)]
+    let began = cx.kernel().deadline(cx.moment_after(Duration::ZERO));
+    let (behind, stands_still) = match (how_long.in_a_stop, how_long.how_long) {
+        (InAStop::StandsStill, HowLong::Until(then)) if !wrong!(ATimeGoesOnInAStop) => {
+            (BehindAStop::IsMadeAgain, Some(then))
+        }
+        (InAStop::StandsStill, HowLong::NotAtAll | HowLong::Forever)
+            if !wrong!(OnlyATimeStandsStill) =>
+        {
+            (BehindAStop::IsMadeAgain, None)
+        }
+        (InAStop::StandsStill | InAStop::GoesOn, _) => (BehindAStop::GoesOn, None),
+    };
+    // The thread stands only after this.
+    let mut left = None;
+    let slept = signal::waits_unless_it_stands(cx, me, (cut, behind), |cx| {
+        #[cfg(carrick_planted)]
+        let until = match (cx.kernel().deadline(cx.moment_after(Duration::ZERO)), began) {
+            (Some(now), Some(began)) if wrong!(AStopGivesAPollItsTimeAgain) => {
+                let again = |then: carrick_wire::Ticks| {
+                    carrick_wire::Ticks(then.0.saturating_add(now.0.saturating_sub(began.0)))
+                };
+                let deadline = until.deadline.map(again);
+                Until { deadline, ..until }
+            }
+            _ => until,
+        };
         match wait_any_of(&mut cx.at, &cx.me, watches, until) {
             Ok(_) => Ok(Slept::UntilSomethingCame),
             Err(Ended::TimedOut) => Ok(Slept::UntilTheTimeWasOver),
-            Err(why) => Err(why.into()),
+            Err(why) => {
+                left = stands_still.map(|then| cx.left_until(then).unwrap_or_default());
+                Err(why.into())
+            }
         }
-    })
+    });
+    let why = match slept {
+        Ok(slept) => return Ok(slept),
+        Err(OrStood::Early(why)) => why,
+        Err(OrStood::Stood) => Early::Again,
+    };
+    how_long.was_left =
+        left.filter(|_| matches!(why, Early::Again) || !wrong!(AHandlersStopCounts));
+    Err(why)
 }
 /// So many files, and then others may have the CPU.
 const A_FEW: usize = 64;
@@ -401,13 +506,24 @@ fn watch<'a, S: Sys>(
     counts: PollEvents,
 ) -> Result<Option<impl Watched<S> + 'a>, Early> {
     let bytes = PollEvent::IN.with(PollEvent::RDNORM);
+    let room = PollEvent::OUT.with(PollEvent::WRNORM);
     Ok(match file.what() {
         What::Reading(end) => end.watch(me, counts).map(Either::This),
         What::Writing(end) => end.watch(me, counts).map(Either::This),
+        What::Counter(counter) => (eventfd::to_see(counts))
+            .map(|sees| Either::That(Either::That(counter.watch(me, sees)))),
         What::Input(from)
             if bytes.only(counts) != PollEvents::NONE || wrong!(AnyPollOfAnInputWaits) =>
         {
-            Some(Either::That(from.watch_for_bytes(me)))
+            Some(Either::That(Either::This(from.watch_for_bytes(me))))
+        }
+        // `select` may ask for nothing that ever comes there: whether an input has room, or whether something is special about it.
+        What::Input(_) if !counts.has(PollEvent::HUP) && !wrong!(WhatNeverComesIsUnwritten) => None,
+        What::Output(_)
+            if room.with(PollEvent::ERR).only(counts) == PollEvents::NONE
+                && !wrong!(WhatNeverComesIsUnwritten) =>
+        {
+            None
         }
         // Nobody hears of an input's end before its bytes are read, so whoever asks for nothing else could sleep for ever. And nobody has
         // written yet how to wait for an output.
@@ -416,21 +532,256 @@ fn watch<'a, S: Sys>(
     })
 }
 
-/// select(2). SLICE5.md, 5.6, writes it.
-pub(crate) fn select<S: Sys>(
-    _: &mut Cx<'_, S>,
-    _: &LinuxThread<S>,
-    _: NotYet,
-) -> Result<Answer, Early> {
-    Err(Early::Unwritten)
+arguments! {
+    pub(crate) struct SelectArgs {
+        below: SelectBelow | EINVAL,
+        read: PlaceOrNull<FdBits>,
+        write: PlaceOrNull<FdBits>,
+        special: PlaceOrNull<FdBits>,
+        time: PlaceOrNull<TimeVal>,
+    }
+    pub(crate) struct Pselect6Args {
+        below: SelectBelow | EINVAL,
+        read: PlaceOrNull<FdBits>,
+        write: PlaceOrNull<FdBits>,
+        special: PlaceOrNull<FdBits>,
+        time: PlaceOrNull<TimeSpec>,
+        mask: PlaceOrNull<SetForPselect>,
+    }
 }
-/// pselect6(2). SLICE5.md, 5.6, writes it.
+/// select(2). The time comes first, as in [`pselect6`].
+pub(crate) fn select<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    args: SelectArgs,
+) -> Result<ReadyCount, Early> {
+    let (mut how_long, rest) = time_of(cx, args.time.read(), TimeVal::to_wait)?;
+    if wrong!(ASelectsTimeGoesOnInAStop) {
+        how_long.in_a_stop = InAStop::GoesOn
+    }
+    let sets = [args.read.read(), args.write.read(), args.special.read()];
+    let found = selects(cx, me, (args.below.read(), sets), &mut how_long, None);
+    tells_the_rest(cx, &how_long, rest, found)
+}
+/// pselect6(2).
+///
+/// Linux's order: where the signals are (EFAULT), the time (EFAULT, then EINVAL), their length (EINVAL), the signals (EFAULT), a negative
+/// count (EINVAL), the three sets one after the other (EFAULT), and a descriptor that is closed (EBADF).
 pub(crate) fn pselect6<S: Sys>(
-    _: &mut Cx<'_, S>,
-    _: &LinuxThread<S>,
-    _: NotYet,
-) -> Result<Answer, Early> {
-    Err(Early::Unwritten)
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    args: Pselect6Args,
+) -> Result<ReadyCount, Early> {
+    // Where the set is and how long comes before the time, and the set itself after it, as on Linux *(record: `select-signals`)*.
+    let (mut place, mut mask) = (args.mask.read(), None);
+    if !wrong!(TheTimeIsReadFirst)
+        && let Some(place) = place.take()
+    {
+        mask = Some(place.get(cx)?)
+    }
+    let (mut how_long, rest) = time_of(cx, args.time.read(), TimeSpec::duration)?;
+    #[cfg(carrick_planted)]
+    if let Some(place) = place {
+        mask = Some(place.get(cx)?)
+    }
+    let meanwhile = match mask {
+        Some(mask) => held_back_by(cx, mask)?,
+        None => None,
+    };
+    let sets = [args.read.read(), args.write.read(), args.special.read()];
+    let found = selects(cx, me, (args.below.read(), sets), &mut how_long, meanwhile);
+    tells_the_rest(cx, &how_long, rest, found)
+}
+/// What select(2) says, once there is an answer. An error leaves the sets as they were.
+fn selects<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    (below, sets): (Result<SelectBelow, Errno>, [Option<Place<FdBits>>; 3]),
+    how_long: &mut Waits,
+    meanwhile: Option<SignalSet>,
+) -> Result<ReadyCount, Early> {
+    let highest = me.process.files.open.highest(&mut cx.at);
+    let words = highest.map_or(0, |fd| fd.get() / FdBits::DESCRIPTORS);
+    let words = if wrong!(ASelectLooksPastTheLast) {
+        words.saturating_add(16)
+    } else {
+        words
+    };
+    let there_are = words.saturating_add(1).saturating_mul(FdBits::DESCRIPTORS);
+    let mut all = Sets::of_nobody(below?.at_most(there_are));
+    all.copy(cx, sets)?;
+    let ready = answers(cx, me, &mut all, how_long, meanwhile);
+    if ready.is_ok() || wrong!(ACutSelectEmptiesItsSets) {
+        all.tell(cx)?
+    }
+    ready
+}
+/// What a call of select(2) asks for.
+struct Sets<S: Sys> {
+    /// The descriptors below this one.
+    ///
+    /// Bare: a count of descriptors.
+    below: u32,
+    to_read: Option<OneSet<S>>,
+    to_write: Option<OneSet<S>>,
+    special: Option<OneSet<S>>,
+    a_closed_one: AClosedOne,
+}
+struct OneSet<S: Sys> {
+    asked: LongList<FdBits, S>,
+    found: LongList<FdBits, S>,
+}
+/// What a closed descriptor is to `select`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AClosedOne {
+    /// EBADF, if it's closed when the call begins.
+    IsNone,
+    /// Somebody has closed it meanwhile. Then it's in every set that asks for it, and the read or write behind that says EBADF.
+    IsInAllSets,
+}
+/// What puts a descriptor into each of the three: select(2), "Correspondence between select() and poll() notifications". One that nobody can
+/// read or write, with `O_PATH`, is in all of them.
+fn what_counts() -> [PollEvents; 3] {
+    let to_read = (PollEvent::IN.with(PollEvent::RDNORM))
+        .with(PollEvent::RDBAND)
+        .with(PollEvent::HUP);
+    let to_write = (PollEvent::OUT.with(PollEvent::WRNORM)).with(PollEvent::WRBAND);
+    let special = PollEvents::NONE.with(PollEvent::PRI);
+    let broken = PollEvents::NONE.with(PollEvent::ERR);
+    let to_read = if wrong!(WhoeverReadsHearsNoError) {
+        to_read
+    } else {
+        to_read.or(broken)
+    };
+    [to_read, to_write.or(broken), special].map(|set| set.with(PollEvent::NVAL))
+}
+impl<S: Sys> OneSet<S> {
+    /// Bare: a count of words.
+    fn copy(
+        cx: &mut Cx<'_, S>,
+        words: usize,
+        at: Option<Place<FdBits>>,
+    ) -> Result<Option<Self>, Early> {
+        // Without a word of it, nobody looks where it is.
+        let Some(at) = at.filter(|_| words > 0) else {
+            return Ok(None);
+        };
+        let asked = LongList::copy(cx, at.so_many(words)?)?;
+        let found = asked.as_long(cx, FdBits::NONE)?;
+        Ok(Some(OneSet { asked, found }))
+    }
+    fn tell(&mut self, cx: &mut Cx<'_, S>) -> Result<(), Early> {
+        self.found
+            .each_page(cx, |cx, page, part| tell_all(cx, part, page))
+    }
+}
+impl<S: Sys> Sets<S> {
+    /// None of them yet.
+    ///
+    /// Bare: `below` is a count of descriptors.
+    fn of_nobody(below: u32) -> Self {
+        Sets {
+            below,
+            to_read: None,
+            to_write: None,
+            special: None,
+            a_closed_one: AClosedOne::IsNone,
+        }
+    }
+    /// Takes the program's sets, one after the other. They stay where they are from the start, because all of this is large for a stack.
+    fn copy(
+        &mut self,
+        cx: &mut Cx<'_, S>,
+        [to_read, to_write, special]: [Option<Place<FdBits>>; 3],
+    ) -> Result<(), Early> {
+        let words = index(self.below.div_ceil(FdBits::DESCRIPTORS).into());
+        self.to_read = OneSet::copy(cx, words, to_read)?;
+        self.to_write = OneSet::copy(cx, words, to_write)?;
+        self.special = OneSet::copy(cx, words, special)?;
+        Ok(())
+    }
+    fn all(&mut self) -> [&mut Option<OneSet<S>>; 3] {
+        [&mut self.to_read, &mut self.to_write, &mut self.special]
+    }
+    /// Whole words, also with descriptors that the call doesn't mean. Those are in no set afterwards.
+    fn tell(&mut self, cx: &mut Cx<'_, S>) -> Result<(), Early> {
+        for set in self.all().into_iter().flatten() {
+            set.tell(cx)?
+        }
+        Ok(())
+    }
+    /// One word of each set. Says which of its descriptors are now in which set.
+    ///
+    /// Bare: a count, of the descriptors before this word.
+    fn word(
+        &self,
+        cx: &mut Cx<'_, S>,
+        (first, asked): (u32, [FdBits; 3]),
+        each: &mut Each<'_, S>,
+    ) -> Result<[FdBits; 3], Early> {
+        let mut found = [FdBits::NONE; 3];
+        let any = asked.into_iter().fold(FdBits::NONE, FdBits::or);
+        for nth in any.each() {
+            let fd = Fd::new(u64::from(first.saturating_add(nth)));
+            let fd = must(fd, "there is an open one behind it, or in its word");
+            let wanted = || asked.into_iter().zip(what_counts());
+            let counts = (wanted().filter(|(set, _)| set.has(nth)))
+                .fold(PollEvents::NONE, |all, (_, counts)| all.or(counts));
+            let shows = match each(cx, fd, counts)? {
+                Finds::These(shows) => shows,
+                Finds::Closed => match self.a_closed_one {
+                    AClosedOne::IsNone => return Err(Errno::EBADF.into()),
+                    AClosedOne::IsInAllSets => PollEvent::NVAL.into(),
+                },
+            };
+            for ((asked, counts), found) in wanted().zip(&mut found) {
+                if asked.has(nth) && shows.only(counts) != PollEvents::NONE {
+                    *found = found.with(nth)
+                }
+            }
+        }
+        Ok(found)
+    }
+}
+impl<S: Sys> Asks<S> for Sets<S> {
+    fn each(&mut self, cx: &mut Cx<'_, S>, each: &mut Each<'_, S>) -> Result<ReadyCount, Early> {
+        /// So many descriptors and words, and then others may have the CPU.
+        const AT_ONCE: usize = 512;
+        const SHORT: &str = "each set has all of its words";
+        let (mut ready, mut done) = (0usize, 0usize);
+        let firsts = (0..self.below).step_by(index(FdBits::DESCRIPTORS.into()));
+        for (nth, first) in firsts.enumerate() {
+            let meant = self.below.saturating_sub(first);
+            let asked = self.all().map(|set| {
+                set.as_ref().map_or(FdBits::NONE, |set| {
+                    let bits = *must(set.asked.get(nth), SHORT);
+                    if wrong!(SelectReadsWholeWords) {
+                        bits
+                    } else {
+                        bits.first(meant)
+                    }
+                })
+            });
+            let found = self.word(cx, (first, asked), each)?;
+            for (set, found) in self.all().into_iter().zip(found) {
+                if let Some(set) = set {
+                    *must(set.found.get_mut(nth), SHORT) = found
+                }
+                ready = ready.saturating_add(found.each().count())
+            }
+            let some = asked.into_iter().fold(FdBits::NONE, FdBits::or);
+            done = done.saturating_add(some.each().count()).saturating_add(1);
+            if done >= AT_ONCE && !wrong!(ALongSelectNeverBreathes) {
+                cx.breathe()?;
+                done = 0
+            }
+        }
+        if !wrong!(ALaterCloseIsAnError) {
+            self.a_closed_one = AClosedOne::IsInAllSets
+        }
+        let ready = u32::try_from(ready).ok();
+        Ok(ReadyCount(must(ready, "three bits for each descriptor")))
+    }
 }
 /// `ppoll`'s own declaration has room for what it does with the time. This only has to build. Its name begins with `_`
 /// because then the compiler still counts the arguments as unread, which they are.

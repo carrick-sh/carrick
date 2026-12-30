@@ -277,6 +277,7 @@ dependencies = [
  "carrick-machine",
  "carrick-mem",
  "carrick-oci",
+ "carrick-pack",
  "carrick-soft",
  "carrick-soft-arm64",
  "carrick-soft-x86",
@@ -297,6 +298,7 @@ version = "0.0.0"
 dependencies = [
  "carrick",
  "carrick-linux-abi",
+ "carrick-pack",
  "carrick-wire",
 ]
 
@@ -363,6 +365,13 @@ dependencies = [
  "serde_json",
  "sha2",
  "ureq",
+]
+
+[[package]]
+name = "carrick-pack"
+version = "0.0.0"
+dependencies = [
+ "carrick-wire",
 ]
 
 [[package]]

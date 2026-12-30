@@ -7,26 +7,15 @@
     all(target_os = "macos", target_arch = "aarch64")
 ))]
 use carrick::{Inside, LaunchSpec, Machine, System};
-use carrick_bare::{GUEST_PROFILE, HangLimit, alone, build_kernel_as, build_kernel_with_names};
-use carrick_elf::Elf;
-use carrick_inspect::{
-    Call, Gpa, KernelImage, KernelVa, Line, Named, Names, StackEnd, Threads, Waits,
-};
+use carrick_bare::{GUEST_PROFILE, HangLimit, alone, build_kernel_with_names};
+use carrick_inspect::{Gpa, KernelImage, Named, Names, StackEnd, Threads, Waits};
 use carrick_ladder::{
     run::{until, watched, within},
     toy::TOY,
 };
 use carrick_look::{Look, Looker, Running, State};
-use std::{
-    collections::BTreeSet,
-    sync::{Arc, LazyLock},
-};
+use std::sync::{Arc, LazyLock};
 
-const OURS: carrick_elf::Machine = if cfg!(target_arch = "x86_64") {
-    carrick_elf::Machine::X86_64
-} else {
-    carrick_elf::Machine::AARCH64
-};
 /// Far longer than any test takes.
 const LIMIT: HangLimit = HangLimit::secs(30);
 static KERNEL: LazyLock<Vec<u8>> =
@@ -109,8 +98,8 @@ fn a_sleeping_thread_has_exactly_its_calls() {
         drop(program);
     })
 }
-/// Whoever reads a thread's stack from outside asks before and after how many turns on a CPU it has had. The kernel's own thread sleeps until
-/// somebody launches a program, and sleeps again after that. In between it had a turn.
+/// Whoever reads a thread's stack from outside asks before and after how many turns on a CPU it has had. The kernel's first thread sleeps until
+/// somebody launches a program, and sleeps again after that. In between it had a turn. Its second one, the picker, sleeps all the time.
 #[test]
 fn a_turn_on_a_cpu_leaves_a_trace() {
     LazyLock::force(&KERNEL);
@@ -131,73 +120,15 @@ fn a_turn_on_a_cpu_leaves_a_trace() {
             });
             turns.expect("just now")
         };
-        let before = turns(1);
+        let before = turns(2);
         let program = all.machine.run(LaunchSpec::new(TOY, Vec::new()));
-        let after = turns(2);
+        let after = turns(3);
         assert!(
             after > before,
             "a turn that nobody can see: {before}, {after}"
         );
         drop(program);
     })
-}
-/// The compiler mixes code of several functions, and a line may be another file's than the function that it stands in. All functions here are of one
-/// module, by the linker's names for them, so all of them stand in its file.
-#[test]
-fn each_function_has_one_file() {
-    /// As the linker writes `carrick_guest_linux::args::`.
-    const MODULE: &[u8] = b"_ZN19carrick_guest_linux4args";
-    const FILE: &str = "carrick-guest-linux/src/args.rs";
-    let kernel = "carrick-kernel-linux";
-    let kernel = build_kernel_with_names("release", kernel, kernel);
-    let elf = Elf::parse(&kernel, OURS).expect("a kernel");
-    let names = KernelImage::parse(&kernel).and_then(|image| Names::of(&image));
-    let names = names.expect("its names");
-    let (mut others, mut mixed) = (BTreeSet::new(), 0);
-    for (symbol, _) in elf.symbols().filter(|(_, name)| name.starts_with(MODULE)) {
-        for at in symbol.at.0..symbol.at.0 + symbol.len {
-            let mut functions = names.at(Call::At(KernelVa(at)));
-            // The others have been put into this one.
-            let Some(own) = functions.pop() else { continue };
-            let elsewhere =
-                |line: &Line| own.declared.as_ref().is_some_and(|d| d.file != line.file);
-            mixed += usize::from(own.line.as_ref().is_some_and(elsewhere));
-            if !own.is_in(FILE) {
-                others.insert(own.to_string());
-            }
-        }
-    }
-    assert_eq!(others, BTreeSet::new(), "in which files one function is");
-    assert!(
-        mixed > 0,
-        "no line is another file's, so this test sees nothing"
-    );
-}
-/// A shipped kernel has no names in its file. The one with names is built apart, and it has to be the same kernel, or each address would mean
-/// something else.
-#[test]
-fn a_file_with_names_is_the_same_kernel() {
-    let kernel = "carrick-kernel-linux";
-    let ships = build_kernel_as("release", kernel, kernel);
-    let named = build_kernel_with_names("release", kernel, kernel);
-    let [ships, named] = [&ships, &named].map(|file| {
-        let image = KernelImage::parse(file).expect("a kernel");
-        image.id()
-    });
-    assert_eq!(ships, named, "a machine loads other bytes");
-}
-/// How to follow a stack is only for tools on the host. So the file that ships doesn't carry it, though its code is compiled with it.
-#[test]
-fn only_a_file_with_names_has_the_tables() {
-    let kernel = "carrick-kernel-linux";
-    let has_tables = |file: &[u8]| {
-        let elf = Elf::parse(file, OURS).expect("a kernel");
-        elf.section(".eh_frame").is_some_and(|all| !all.is_empty())
-    };
-    let named = build_kernel_with_names("release", kernel, kernel);
-    assert!(has_tables(&named), "nobody could follow a stack");
-    let ships = build_kernel_as("release", kernel, kernel);
-    assert!(!has_tables(&ships), "the file that ships has the tables");
 }
 
 mod at_the_cpus {

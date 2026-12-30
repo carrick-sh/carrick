@@ -157,7 +157,7 @@ pub const RUN: [Part; 12] = [
     },
     // It took the part with `line` to its limit. Alone it takes six minutes.
     Part {
-        files: &[ladder("exec"), ladder("slice3")],
+        files: &[ladder("exec"), ladder("slice3"), ladder("stress")],
         long: &[],
         libraries: &[],
     },
@@ -351,6 +351,7 @@ pub const NO_MACHINE: &[TestFile] = &[
     ladder("fake_cpu"),
     ladder("fake_kernel"),
     ladder("fake_linux"),
+    ladder("fake_lookout"),
     ladder("fake_memory"),
     ladder("fake_pipe"),
     ladder("fake_programs"),
@@ -362,6 +363,7 @@ pub const NO_MACHINE: &[TestFile] = &[
     ladder("frames"),
     ladder("habits"),
     ladder("inputs"),
+    ladder("inside"),
     ladder("interface"),
     ladder("jobs"),
     ladder("last_count"),
@@ -369,6 +371,8 @@ pub const NO_MACHINE: &[TestFile] = &[
     ladder("limits"),
     ladder("long_calls"),
     ladder("native"),
+    // The job `only-builds-arm64` runs it there.
+    ladder("only_builds"),
     ladder("plant"),
     ladder("soft_arm64"),
     ladder("soft_x86"),

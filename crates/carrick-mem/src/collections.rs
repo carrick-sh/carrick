@@ -8,7 +8,7 @@
 )]
 use crate::{
     AccessError, Held, NoMemory, Pooled, Ref, Space, Sys, TakeError, Transfer, UserRange,
-    frames::{LONGEST_RUN, NotAtOnce},
+    frames::{LONGEST_RUN, Need, NotAtOnce},
     heap::{Piece, Room, Size},
 };
 use carrick_arch::{PAGE, Pages};
@@ -65,7 +65,18 @@ impl<T, S: Sys> Array<T, S> {
         at: &mut At<'_, H>,
         n: usize,
     ) -> Result<(), TakeError> {
-        self.reserve_as(at, n, Hears::EachKill)
+        self.reserve_as(at, n, Need::CanDoWithout)
+    }
+    /// The same for what a program can't go on without, as with a page that it touches. So it waits until there is memory, and another program
+    /// may end for that. No more than a page.
+    ///
+    /// Bare: a count of values.
+    pub fn reserve_needed<H: MayAllocate>(
+        &mut self,
+        at: &mut At<'_, H>,
+        n: usize,
+    ) -> Result<(), TakeError> {
+        self.reserve_as(at, n, Need::CantDoWithout(Hears::EachKill))
     }
     /// The same for somebody who may be killed already, and stays for this.
     ///
@@ -74,14 +85,14 @@ impl<T, S: Sys> Array<T, S> {
         &mut self,
         at: &mut At<'_, H>,
         n: usize,
-        hears: Hears,
+        need: Need,
     ) -> Result<(), TakeError> {
         let all = self.len.checked_add(n).ok_or(NoMemory)?;
         if all <= self.room {
             return Ok(());
         }
         let what = Layout::array::<T>(all).map_err(|_| NoMemory)?;
-        let memory = Room::new_as(at, what, hears)?;
+        let memory = Room::new_as(at, what, need)?;
         let first = memory.at().cast::<T>();
         // SAFETY: the new memory has room for them, and is nobody else's. The old is only given back.
         unsafe { first.copy_from_nonoverlapping(self.first, self.len) };
@@ -228,7 +239,7 @@ impl<T, S: Sys> Pinned<T, S> {
                 self.held.fewer(Pages(1))
             }
             if nth > 0 && !wrong!(ALongListGoesAtOnce) {
-                S::pauses_in_a_wait(at)
+                S::pauses_in_a_wait(&mut at.lend())
             }
         }
     }
@@ -264,10 +275,10 @@ impl<T, S: Sys> Own<T, S> {
         Some(size) => size,
         None => stop(TOO_BIG),
     };
-    fn room<H: MayAllocate>(at: &mut At<'_, H>, hears: Hears) -> Result<Piece<S>, TakeError> {
+    fn room<H: MayAllocate>(at: &mut At<'_, H>, need: Need) -> Result<Piece<S>, TakeError> {
         const { check(Self::SIZE.bytes() <= PAGE, TOO_BIG) };
         let memory = S::memory();
-        memory.heap.take(at, &memory.frames, Self::SIZE, hears)
+        memory.heap.take(at, &memory.frames, Self::SIZE, need)
     }
     fn room_at_once<H: MaySleep>(at: &mut At<'_, H>) -> Result<Piece<S>, NotAtOnce> {
         let memory = S::memory();
@@ -477,15 +488,17 @@ pub struct Vacant<K: Ord, V, S: Sys, A: About<K, V> = ()> {
     entry: PhantomData<Later<K, V, A>>,
 }
 impl<K: Ord, V, S: Sys, A: About<K, V>> Vacant<K, V, S, A> {
+    /// So many bytes does it take, with the links of its tree.
+    pub const LEN: usize = size_of::<Later<K, V, A>>();
     pub fn new<H: MayAllocate>(at: &mut At<'_, H>) -> Result<Self, TakeError> {
-        Self::new_as(at, Hears::EachKill)
+        Self::new_as(at, Need::CanDoWithout)
     }
     /// The same for somebody who may be killed already, and stays for this.
     pub(crate) fn new_as<H: MayAllocate>(
         at: &mut At<'_, H>,
-        hears: Hears,
+        need: Need,
     ) -> Result<Self, TakeError> {
-        Owned::<K, V, S, A>::room(at, hears).map(Vacant::of)
+        Owned::<K, V, S, A>::room(at, need).map(Vacant::of)
     }
     /// If there is memory for it right now. For whoever has a space's list.
     pub(crate) fn at_once<H: MaySleep>(at: &mut At<'_, H>) -> Result<Self, NotAtOnce> {
@@ -572,6 +585,16 @@ impl<K: Ord, V, S: Sys, A: About<K, V>> Map<K, V, S, A> {
             }
         }
         None
+    }
+    /// The entry with the lowest key of all.
+    pub fn first(&self) -> Option<(&K, &V)> {
+        let (mut place, mut best) = (&self.top, None);
+        while let Some(entry) = place {
+            S::step();
+            best = Some((&entry.key, &entry.value));
+            place = &entry.left
+        }
+        best
     }
     /// The entry with the highest key that is `key` or lower.
     pub fn up_to(&self, key: &K) -> Option<(&K, &V)> {
@@ -801,6 +824,12 @@ impl<S: Sys> Pooled for Bytes<S> {
 impl<S: Sys> Bytes<S> {
     /// The longest there can be: they lie in one run of frames.
     pub const MOST: usize = LONGEST_RUN.0 * PAGE;
+    /// So many frames hold that many bytes: a power of two past a page. Whoever has less shares its frame with others, and counts one.
+    ///
+    /// Bare: a count of bytes, at most [`MOST`](Self::MOST).
+    pub const fn pages_of(len: usize) -> Pages {
+        Pages(len.div_ceil(PAGE).next_power_of_two())
+    }
     /// Bare: bytes that mean something only to whoever wants them kept.
     pub fn new<H: MayAllocate>(at: &mut At<'_, H>, from: &[u8]) -> Result<Bytes<S>, TakeError> {
         let mut bytes = Array::new();

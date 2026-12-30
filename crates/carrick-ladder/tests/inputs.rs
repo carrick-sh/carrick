@@ -16,7 +16,7 @@ use carrick_ladder::{
     toy::{AWAIT, COPY, COPY_NOW, KILL, Refusal, START_BESIDE},
 };
 use carrick_mem::{
-    Allowed, Goes, Mapped, Mark, NewMapping, Pool, Pooled, Ref, Sys, TakeError, Transfer,
+    Allowed, Bytes, Goes, Mapped, Mark, NewMapping, Pool, Pooled, Ref, Sys, TakeError, Transfer,
     UserRange, as_dyn,
 };
 use carrick_sync::{
@@ -835,7 +835,7 @@ impl<S: Sys> ThreadRole<S> for MidThread<S>
 where
     S: Sys<A = FakeCpu>,
 {
-    fn load(&self, cx: &mut Cx<'_, S>, what: &Launch<S>) -> Result<(), StartError> {
+    fn load(&self, cx: &mut Cx<'_, S>, payload: &Bytes<S>) -> Result<(), StartError> {
         let range = VaRange {
             start: UserVa::new(CODE).expect("code va"),
             pages: Pages(1),
@@ -853,7 +853,7 @@ where
                 all.map(at, &cx.me, range, new)
             })
             .expect("code map");
-        let bytes = &*what.payload;
+        let bytes = &**payload;
         let to = mid_range(CODE, bytes.len());
         let mut transfer = Transfer::new(&cx.space, to);
         transfer
@@ -1222,16 +1222,11 @@ fn a_write_killed_in_the_middle_of_a_copy() {
     copy_killed_in_the_middle("a_write_killed_in_the_middle_of_a_copy", 1)
 }
 
-/// A `Stream::write` of more than `WHOLE` bytes whose second page has no memory returns `NoMemory`, not a partial count,
-/// and still releases its turn.
+/// A `Stream::write` of more than `WHOLE` bytes whose second page has no memory. The writer's own memory ends for that, so it hears that it
+/// was killed, and not a partial count. What came before that still goes out. That its turn is free again is `a_killed_writer_leaves_its_room`'s.
 #[test]
 fn a_write_with_memory_for_one_page() {
-    let steps = [
-        Step::Call([MID_SETUP, 0, 0]),
-        Step::Call([MID_COPY, 2, 0]),
-        Step::Call([MID_WRITE_AFTER, 0, 0]),
-        Step::Call([MID_EXIT, 0, 0]),
-    ];
+    let steps = [Step::Call([MID_SETUP, 0, 0]), Step::Call([MID_COPY, 2, 0])];
     alone("a_write_with_memory_for_one_page", || {
         *LAST_OUTCOME.lock().expect("outcome lock") = None;
         let (mut host, mut slow) = (boot_mid(1), Slow::new(ROOM));
@@ -1239,15 +1234,16 @@ fn a_write_with_memory_for_one_page() {
         slow.serve(&mut host, |_, _| ());
         assert_eq!(
             *LAST_OUTCOME.lock().expect("outcome lock"),
-            Some(MidOutcome::NoMemory),
+            Some(MidOutcome::Killed),
             "no memory during a write returned a partial count"
         );
-        assert_eq!(slow.news, [LOADED, (1, EXITED)]);
-        let want = [&[b'z'; PAGE][..], b"after"].concat();
+        let (how, code) = (How::OutOfMemory, 0);
+        let ends = News::Ended(End { how, code });
+        assert_eq!(slow.news, [LOADED, (1, ends)], "how it ended");
         assert_eq!(
             slow.closed.concat(),
-            want,
-            "first page did not go out before no memory, or the turn was not released"
+            [b'z'; PAGE],
+            "first page did not go out before no memory"
         );
         stop(host)
     })

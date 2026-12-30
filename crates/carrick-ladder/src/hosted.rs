@@ -21,7 +21,7 @@ use carrick_linux_abi::{
     Answer, Call, ChildStack, ChosenStack, CpuCan, Errno, Feature, Features, First, FrameBuf,
     FramePlaces, FrameView, LINUX, LastFault, Payload, RegVal, SegmentBase, Word, X86_64, frame,
 };
-use carrick_mem::{Array, Counted, Pool, Pooled, Ref, Sys, TakeError, as_dyn};
+use carrick_mem::{Array, Bytes, Counted, Pool, Pooled, Ref, Sys, TakeError, as_dyn};
 use carrick_sync::{Alerts, At, Drain, Ended, Gate, ObjectL, State, Top, Until};
 use carrick_wire::{
     BootRecord, Command, Count, End, Gpa, HostError, How, JobId, MOST_BYTES, News, Offer,
@@ -520,13 +520,17 @@ pub fn boot(cpus: u32) -> Host {
     })
 }
 /// A kernel that has other personalities, or less memory.
+///
+/// Its own threads sleep by now. If one of them still ran, it would be luck which CPU is free for a test's first program.
 pub fn boot_with(cpus: u32, ram: u64, main: fn(&'static BootRecord, CpuId) -> !) -> Host {
     let setup = Setup {
         cpus,
         ram,
         drain: |_| unreachable!("the kernel has its own"),
     };
-    Host::boot(setup, main)
+    let host = Host::boot(setup, main);
+    host.waits_until_it_rests();
+    host
 }
 /// The same, and no CPU keeps free memory for itself. That's for a test in which somebody takes all the memory while a CPU is
 /// [held](Host::hold): that one hears of no wake, so it could never give back what it has.
@@ -917,7 +921,7 @@ pub trait Loads<S: Sys>: Send + Sync {
     fn loads(
         &self,
         cx: &mut Cx<'_, S>,
-        what: &Launch<S>,
+        payload: &Bytes<S>,
         toy: &dyn ThreadRole<S>,
     ) -> Result<(), StartError>;
 }
@@ -943,8 +947,8 @@ impl<S: Sys> Pooled for Thread<S> {
     fn last(&mut self, _: &mut At<'_, Drain>) {}
 }
 impl<S: Sys> ThreadRole<S> for Thread<S> {
-    fn load(&self, cx: &mut Cx<'_, S>, what: &Launch<S>) -> Result<(), StartError> {
-        self.all.loads(cx, what, &*self.toy)
+    fn load(&self, cx: &mut Cx<'_, S>, payload: &Bytes<S>) -> Result<(), StartError> {
+        self.all.loads(cx, payload, &*self.toy)
     }
     fn syscall(&self, cx: &mut Cx<'_, S>, imm: u16) {
         self.toy.syscall(cx, imm)
@@ -987,7 +991,7 @@ where
     fn loads(
         &self,
         cx: &mut Cx<'_, S>,
-        what: &Launch<S>,
+        payload: &Bytes<S>,
         toy: &dyn ThreadRole<S>,
     ) -> Result<(), StartError> {
         let until = Until {
@@ -996,7 +1000,7 @@ where
         };
         let slept = self.2.wait(&mut cx.at, &cx.me, (), until);
         assert!(matches!(slept, Err(Ended::TimedOut)), "nobody ends it");
-        toy.load(cx, what)
+        toy.load(cx, payload)
     }
 }
 impl<S: Sys> Named for Sleeper<S> {

@@ -9,11 +9,18 @@
 //! What this doesn't see: how the calls add up, which the idle check measures. And the few functions that come with Rust ready
 //! made, such as those that write numbers, because nobody asked for their sizes when they were built.
 pub mod mistakes;
+pub mod objects;
 
 use carrick_bare::target_dir;
 use carrick_elf::{Address, Elf, FileOffset, Machine};
 use carrick_wire::{Cursor, index, record, wrong};
-use std::{collections::BTreeMap, env, fs, iter, process::Command};
+use std::{
+    collections::BTreeMap,
+    env,
+    fs::{self, File},
+    iter,
+    process::Command,
+};
 
 /// So many bytes may a function of the kernel have for itself: an eighth of the 12 KiB that a thread may use.
 ///
@@ -21,7 +28,7 @@ use std::{collections::BTreeMap, env, fs, iter, process::Command};
 /// of its CPU for itself. On 2026-12-25 the deepest that a thread went was 8,520 bytes, on arm64. If one more frame of this size came just there, it would still be under the
 /// 10 KiB at which a test is red. Two functions had more, and each kept the vector state twice or three times. They have it once now.
 pub const MOST: u64 = 1_536;
-/// The same for the kernel that finds the planted mistakes, on arm64. It is the largest frame that was there when this limit came, and it
+/// The same for the kernel that finds the planted mistakes, for both CPUs. It is the largest frame that was there when this limit came, and it
 /// only shrinks.
 ///
 /// The two builds differ. Each planted mistake is a question in the code, and each place where a test may stumble is one more. So a function
@@ -61,15 +68,12 @@ pub const CPUS: [Cpu; 2] = [
 pub enum Build {
     /// As it ships, for both CPUs.
     Ships,
-    /// As the tests have it that find the planted mistakes, for arm64. Its frames are the larger ones.
+    /// As the tests have it that find the planted mistakes, for both CPUs. Its frames are the larger ones.
     WithMistakes,
 }
 impl Build {
     fn cpus(self) -> &'static [Cpu] {
-        match self {
-            Build::Ships => &CPUS,
-            Build::WithMistakes => &CPUS[1..],
-        }
+        &CPUS
     }
     fn profile(self) -> &'static str {
         match self {
@@ -108,10 +112,19 @@ impl Build {
     }
 }
 
+/// Flags shared with `objects::measure` so both tools reuse the compiled dependency crates in `target/frames`.
+pub(crate) const LEGACY_NAMES: &str = "-Z unstable-options -C symbol-mangling-version=legacy";
+
 /// Builds one of `package`'s kernels like this, with these sizes in it.
 pub fn build(how: Build, package: &str, program: &str) -> Result<Vec<(Cpu, Vec<u8>)>, String> {
     let asks = env::current_exe().map_err(|why| format!("this program has no name: {why}"))?;
     let into = target_dir(&asks).join("frames");
+    // On a Mac, Cargo takes a finished file away for a moment, even if nothing is new. So one at a time, from the build to the read, as in
+    // `build_kernel_as`.
+    let turn = fs::create_dir_all(&into)
+        .and_then(|()| File::create(into.join("kernel.lock")))
+        .and_then(|file| file.lock().map(|()| file));
+    let _turn = turn.map_err(|why| format!("no turn in {}: {why}", into.display()))?;
     let mut cargo = Command::new(env!("CARGO"));
     cargo
         .args(["build", "--locked", "--profile", how.profile()])
@@ -125,8 +138,7 @@ pub fn build(how: Build, package: &str, program: &str) -> Result<Vec<(Cpu, Vec<u
     for cpu in how.cpus() {
         let target = cpu.target.to_uppercase().replace('-', "_");
         // The older way to write a function's name can be read as it is, and has no types in it.
-        let names = "-Z unstable-options -C symbol-mangling-version=legacy";
-        let flags = [cpu.flags, how.flags(), "-Z emit-stack-sizes ", names].concat();
+        let flags = [cpu.flags, how.flags(), "-Z emit-stack-sizes ", LEGACY_NAMES].concat();
         cargo
             .args(["--target", cpu.target])
             .env(format!("CARGO_TARGET_{target}_RUSTFLAGS"), flags);

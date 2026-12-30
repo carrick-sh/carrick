@@ -7,15 +7,16 @@ use carrick_ladder::lanes::{LANES, Lane, misplaced};
 use carrick_ladder::named;
 use carrick_ladder::part::Part;
 use carrick_ladder::plant::{
-    How, LONGER, Ran, Report, Schedule, Slow, TestBinary, Took, WAITS, by_first_test, check,
-    check_scheduled, errors_of, forgotten, left_to_nobody, limit_of, list_tests, listed,
-    long_no_more, parse_artifacts, parse_package_ids, parse_test_list, parts_missing, run_built,
-    share, slow_no_more, symbol_links_vm, test_uses_vm, uses_vm, watch,
+    How, LONGER, Machines, Ran, Report, Schedule, Slow, TestBinary, Told, Took, UNDISTURBED, WAITS,
+    build_jobs, by_first_test, check, check_scheduled, errors_of, forgotten, left_to_nobody,
+    limit_of, list_tests, listed, long_no_more, parse_artifacts, parse_package_ids,
+    parse_test_list, parts_missing, run_built, share, slow_no_more, symbol_links_vm, test_uses_vm,
+    undisturbed_no_more, uses_vm, watch,
 };
 use carrick_ladder::programs::TargetArch;
 use carrick_ladder::reach::refused_calls;
 use carrick_ladder::sources::{Build, missing_somewhere, only_with, run_by_nobody, tests_in};
-use carrick_wire::{Planted, Witness, mistake_number};
+use carrick_wire::{Beside, Planted, Witness, mistake_number};
 use std::{
     collections::BTreeSet,
     env, fs,
@@ -26,7 +27,7 @@ use std::{
     slice,
     sync::{
         Arc, Condvar, Mutex,
-        atomic::{AtomicUsize, Ordering::SeqCst},
+        atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
         mpsc::channel,
     },
     thread,
@@ -44,6 +45,11 @@ mod stand_in {
     #[ignore = "a stand-in, for the tests below"]
     fn wants_the_case_of_heirs() {
         assert_eq!(std::env::var("CARRICK_CASE").as_deref(), Ok("heirs"))
+    }
+    #[test]
+    #[ignore = "a stand-in, for the tests below"]
+    fn wants_three_jobs() {
+        assert_eq!(env::var("CARGO_BUILD_JOBS").as_deref(), Ok("3"))
     }
     /// As `programs_from_the_manuals` does, but it runs none of them.
     #[test]
@@ -150,13 +156,20 @@ const fn planted(name: &'static str, tests: &'static [Witness]) -> Planted {
         list: "",
         tests,
         only_on: None,
-        only_waits: None,
+        beside: None,
     }
 }
 /// It only waits, with so many cores busy.
 const fn waiting(cores: usize, mistake: Planted) -> Planted {
     Planted {
-        only_waits: Some(cores),
+        beside: Some(Beside::Waits { cores }),
+        ..mistake
+    }
+}
+/// It only builds, with so many cores busy.
+const fn building(cores: usize, mistake: Planted) -> Planted {
+    Planted {
+        beside: Some(Beside::Builds { cores }),
         ..mistake
     }
 }
@@ -168,13 +181,20 @@ struct Meeting {
 }
 impl Meeting {
     fn two(&self) {
+        self.all(2)
+    }
+    /// Returns once so many have come.
+    fn all(&self, many: usize) {
         let mut came = self.came.lock().expect("nobody panics here");
         *came += 1;
         self.news.notify_all();
-        let waits = |came: &mut usize| *came < 2;
+        let waits = |came: &mut usize| *came < many;
         let (came, _) = (self.news.wait_timeout_while(came, LONG, waits)).expect("as above");
         let came = *came;
-        assert!(came >= 2, "the runner doesn't run two of them side by side");
+        assert!(
+            came >= many,
+            "the runner doesn't run {many} of them side by side"
+        );
     }
 }
 fn run_with(limit: Duration) -> impl Fn(&str, Option<&str>) -> Ran {
@@ -442,6 +462,7 @@ fn a_mistake_for_githubs_machines_is_left_out_elsewhere() {
         let schedule = Schedule {
             cpu: "x86_64",
             workers: 1,
+            machines: Machines::ONE,
             on_github,
             is_vm: &|_| false,
         };
@@ -763,9 +784,9 @@ fn whoever_only_waits_has_a_machine() {
     test("carrick/src/lib.rs", "a_unit");
     test("carrick-bare/tests/kvm.rs", "a_row");
     let tests = tests_in(&root).expect("our own files");
-    let errors = |only_waits, test| {
+    let errors = |beside, test| {
         let mistake = Planted {
-            only_waits,
+            beside,
             ..planted(
                 "a::B",
                 vec![Witness {
@@ -776,7 +797,7 @@ fn whoever_only_waits_has_a_machine() {
                 .leak(),
             )
         };
-        carrick_ladder::sources::waits_without_a_machine(&tests, &[mistake])
+        carrick_ladder::sources::in_the_wrong_company(&tests, &[mistake])
     };
     let without = [
         "carrick-ladder a_unit",
@@ -784,7 +805,7 @@ fn whoever_only_waits_has_a_machine() {
         "carrick-sync in_a_storm",
     ];
     for test in without {
-        let said = errors(Some(1), test);
+        let said = errors(Some(Beside::Waits { cores: 1 }), test);
         assert_eq!(said.len(), 1, "nobody hears of it: {test}");
         let what = format!("`{test}` has no machine to wait beside, and a::B says `only_waits`");
         assert!(said[0].contains(&what), "{said:?}");
@@ -797,8 +818,281 @@ fn whoever_only_waits_has_a_machine() {
         // Nobody finds this one. The runner does.
         "carrick-ladder made_by_a_macro",
     ] {
-        assert_eq!(errors(Some(1), test), [""; 0], "{test}");
+        assert_eq!(
+            errors(Some(Beside::Waits { cores: 1 }), test),
+            [""; 0],
+            "{test}"
+        );
     }
+}
+/// And the other way round: whoever only builds runs beside others, and a machine there would disturb their counts.
+#[test]
+fn whoever_only_builds_has_no_machine() {
+    let root = Folder::new("sources").expect("a folder");
+    let test = |file: &str, name: &str| {
+        let file = root.join("crates").join(file);
+        fs::create_dir_all(file.parent().expect("a folder")).expect("a folder in it");
+        fs::write(file, format!("#[test]\nfn {name}() {{}}\n")).expect("a file in that");
+    };
+    test("carrick-ladder/tests/only_builds.rs", "builds");
+    test("carrick-ladder/tests/embedder.rs", "runs_it_too");
+    let tests = tests_in(&root).expect("our own files");
+    let errors = |test| {
+        let witness = Witness {
+            test,
+            says: SAYS,
+            only_on: None,
+        };
+        let mistake = building(1, planted("a::B", vec![witness].leak()));
+        carrick_ladder::sources::in_the_wrong_company(&tests, &[mistake])
+    };
+    assert_eq!(errors("carrick-ladder builds"), [""; 0]);
+    let said = errors("carrick-ladder runs_it_too");
+    assert_eq!(said.len(), 1, "nobody hears of it");
+    let what = "`carrick-ladder runs_it_too` may start a machine, and a::B says `only_builds`";
+    assert!(said[0].contains(what), "{said:?}");
+}
+/// A list says that a mistake only builds, and the runner looks at the program of its test. If that could start a machine, it runs alone, and
+/// the run is red. One that really only builds meets one that waits, and nobody asks why it ends sooner.
+#[test]
+fn a_build_with_a_machine_is_refused() {
+    const TESTS: [&[Witness]; 3] = [
+        &[Witness {
+            test: "p builds",
+            says: SAYS,
+            only_on: None,
+        }],
+        &[Witness {
+            test: "p waits",
+            says: SAYS,
+            only_on: None,
+        }],
+        &[Witness {
+            test: "p starts_a_machine",
+            says: SAYS,
+            only_on: None,
+        }],
+    ];
+    let [builds, waits, starts] = TESTS;
+    let all = [
+        building(1, planted("b::Builds", builds)),
+        waiting(1, planted("w::Waits", waits)),
+        building(1, planted("b::Starts", starts)),
+    ];
+    let (healthy, with_mistakes) = (Meeting::default(), Meeting::default());
+    let run = |test: &str, plant: Option<&str>| {
+        match (test, plant) {
+            ("p starts_a_machine", _) => {}
+            (_, None) => healthy.two(),
+            (_, Some(_)) => with_mistakes.two(),
+        }
+        let waits = test == "p waits";
+        Ran {
+            how: plant.map_or(How::Passed, |_| How::Failed),
+            said: plant.map_or(String::new(), |_| SAYS.to_owned()),
+            took: if waits { WAITS } else { Duration::ZERO },
+        }
+    };
+    let schedule = Schedule {
+        cpu: "x86_64",
+        workers: 3,
+        machines: Machines::ONE,
+        on_github: false,
+        is_vm: &|test| test != "p builds",
+    };
+    let report = check_scheduled(&all, &schedule, &run);
+    let why =
+        "b::Starts: `p starts_a_machine` should only build, and its program can start a machine";
+    assert_eq!(report.errors, [why], "a machine goes unnoticed");
+    assert_eq!(report.phases.vm_serial_runs, 1, "it runs alone");
+    assert_eq!(report.phases.vm_waits_runs, 2);
+    assert_eq!(report.hardly_waited, [], "it doesn't have to wait");
+}
+/// Three tests with a machine that meet, and `who` comes between them in the list. Says whether `who` had somebody beside it, and how many of
+/// the three ran at once.
+///
+/// If there were room for `who`, it would start beside the first one, which stays until the other two have come. So this needs no luck.
+fn beside_three_machines(who: Planted) -> (bool, usize) {
+    const fn named(test: &'static str) -> Witness {
+        Witness {
+            test,
+            says: SAYS,
+            only_on: None,
+        }
+    }
+    let all = [
+        planted("v::A", &[const { named("p a") }]),
+        who,
+        planted("v::B", &[const { named("p b") }]),
+        planted("v::C", &[const { named("p c") }]),
+    ];
+    let (healthy, with_mistakes) = (Meeting::default(), Meeting::default());
+    let (now, most) = (AtomicUsize::new(0), AtomicUsize::new(0));
+    let done = AtomicUsize::new(0);
+    // Noted, and not a panic: the first one would wait a minute for the others then.
+    let has_company = AtomicBool::new(false);
+    let run = |test: &str, plant: Option<&str>| {
+        if test == who.tests[0].test {
+            // The healthy ones come first. Then the same again, with the mistakes.
+            let before = if plant.is_some() { 6 } else { 3 };
+            if done.load(SeqCst) != before {
+                has_company.store(true, SeqCst)
+            }
+        } else {
+            most.fetch_max(now.fetch_add(1, SeqCst) + 1, SeqCst);
+            plant.map_or(&healthy, |_| &with_mistakes).all(3);
+            now.fetch_sub(1, SeqCst);
+            done.fetch_add(1, SeqCst);
+        }
+        Ran {
+            how: plant.map_or(How::Passed, |_| How::Failed),
+            said: plant.map_or("", |_| SAYS).to_owned(),
+            took: Duration::from_millis(5),
+        }
+    };
+    let schedule = Schedule {
+        cpu: "x86_64",
+        workers: 8,
+        machines: Machines(3),
+        on_github: false,
+        is_vm: &|_| true,
+    };
+    let report = check_scheduled(&all, &schedule, &run);
+    assert_eq!(report.noticed.len(), all.len());
+    assert_eq!(report.phases.vm_serial_runs, 4);
+    (has_company.load(SeqCst), most.load(SeqCst))
+}
+/// There are never more than three. A build that has a machine has nobody beside it, so it waits until all three are done.
+#[test]
+fn only_so_many_machines_run_at_once() {
+    const BUILDS: &[Witness] = &[Witness {
+        test: "p builds",
+        says: SAYS,
+        only_on: None,
+    }];
+    let (has_company, most) = beside_three_machines(building(1, planted("b::Starts", BUILDS)));
+    assert!(!has_company, "a machine too many");
+    assert_eq!(most, 3, "how many machines ran at once");
+}
+/// And so does a test that needs CPUs which run at the same moment, or whose own short limit says the same as its mistake.
+#[test]
+fn some_have_the_host_to_themselves() {
+    const FIRST: &[Witness] = &[Witness {
+        test: UNDISTURBED[0].test,
+        says: SAYS,
+        only_on: None,
+    }];
+    let its = planted("u::First", FIRST);
+    let (has_company, most) = beside_three_machines(its);
+    assert!(!has_company, "somebody runs beside it");
+    assert_eq!(most, 3, "how many of the others ran at once");
+
+    // The runner says so of our own list.
+    assert_eq!(undisturbed_no_more(&[its], &UNDISTURBED[..1]), [""; 0]);
+    let renamed = undisturbed_no_more(&[its], &UNDISTURBED[..2]);
+    assert_eq!(renamed.len(), 1, "{renamed:?}");
+    assert!(renamed[0].contains(UNDISTURBED[1].test), "{renamed:?}");
+}
+#[test]
+fn only_a_mac_runs_several_machines() {
+    for (os, at_once) in [("macos", Machines(3)), ("linux", Machines::ONE)] {
+        assert_eq!(Machines::on(os), at_once, "how many run at once on {os}");
+    }
+}
+/// Cargo lets one of them at a time into a folder, and the others would wait for that inside their own limit. Here the first stays until
+/// another run has begun, so two of them would meet if the runner let them.
+#[test]
+fn builds_never_meet() {
+    const fn named(test: &'static str) -> Witness {
+        Witness {
+            test,
+            says: SAYS,
+            only_on: None,
+        }
+    }
+    let all = [
+        waiting(1, planted("w::A", &[const { named("p waits_a") }])),
+        waiting(1, planted("w::B", &[const { named("p waits_b") }])),
+        building(1, planted("b::A", &[const { named("p builds_a") }])),
+        building(1, planted("b::B", &[const { named("p builds_b") }])),
+    ];
+    // How many build now, how many ever did at once, and in which order those with a mistake began.
+    let (now, most) = (AtomicUsize::new(0), AtomicUsize::new(0));
+    let (healthy, with_mistakes) = (Meeting::default(), Meeting::default());
+    let order = Mutex::new(Vec::new());
+    let run = |test: &str, plant: Option<&str>| {
+        let builds = test.starts_with("p builds_");
+        if builds {
+            most.fetch_max(now.fetch_add(1, SeqCst) + 1, SeqCst);
+        }
+        // There is room for two. So a build meets the other one if that may start, and one that waits if not.
+        if plant.is_some() {
+            order.lock().expect("nobody panics").push(builds);
+            with_mistakes.two()
+        } else {
+            healthy.two()
+        }
+        if builds {
+            now.fetch_sub(1, SeqCst);
+        }
+        Ran {
+            how: plant.map_or(How::Passed, |_| How::Failed),
+            said: plant.map_or(String::new(), |_| SAYS.to_owned()),
+            took: WAITS,
+        }
+    };
+    let schedule = Schedule {
+        cpu: "x86_64",
+        workers: 3,
+        machines: Machines::ONE,
+        on_github: false,
+        is_vm: &|test| test.starts_with("p waits_"),
+    };
+    let report = check_scheduled(&all, &schedule, &run);
+    assert_eq!(report.errors, [""; 0]);
+    assert_eq!(report.noticed.len(), all.len());
+    assert_eq!(most.load(SeqCst), 1, "two builds at once");
+    let mut first = order.into_inner().expect("nobody panics");
+    first.truncate(2);
+    first.sort();
+    assert_eq!(first, [false, true], "a build is among the first");
+}
+/// GitHub's machines have fewer cores than such a list says. Those that need none don't wait for the end of a build there.
+///
+/// No mistake: the two would wait a minute for each other before this is red.
+#[test]
+fn whoever_needs_no_core_runs_beside_a_big_build() {
+    let named = |test| -> &'static [Witness] {
+        vec![Witness {
+            test,
+            says: SAYS,
+            only_on: None,
+        }]
+        .leak()
+    };
+    let all = [
+        building(9, planted("b::Big", named("p builds"))),
+        waiting(0, planted("w::Waits", named("p waits"))),
+    ];
+    let (healthy, with_mistakes) = (Meeting::default(), Meeting::default());
+    let run = |_: &str, plant: Option<&str>| {
+        plant.map_or(&healthy, |_| &with_mistakes).two();
+        Ran {
+            how: plant.map_or(How::Passed, |_| How::Failed),
+            said: plant.map_or(String::new(), |_| SAYS.to_owned()),
+            took: WAITS,
+        }
+    };
+    let schedule = Schedule {
+        cpu: "x86_64",
+        workers: 4,
+        machines: Machines::ONE,
+        on_github: false,
+        is_vm: &|test| test == "p waits",
+    };
+    let report = check_scheduled(&all, &schedule, &run);
+    assert_eq!(report.errors, [""; 0]);
+    assert_eq!(report.noticed.len(), all.len());
 }
 
 /// Under Miri each program of carrick-ladder takes most of a second to say that it doesn't have the test, and there are dozens.
@@ -971,8 +1265,10 @@ fn run_ours(binaries: &[TestBinary], test: &str, plant: Option<&str>) -> Ran {
     run_built(
         binaries,
         test,
-        plant,
-        None,
+        Told {
+            plant,
+            ..Told::default()
+        },
         cargo,
         &["--include-ignored"],
         limit,
@@ -1012,8 +1308,11 @@ fn a_test_hears_which_case_is_meant() {
         run_built(
             &binaries,
             its,
-            Some("m::Any"),
-            case,
+            Told {
+                plant: Some("m::Any"),
+                case,
+                jobs: None,
+            },
             env!("CARGO"),
             args,
             LONG,
@@ -1024,6 +1323,38 @@ fn a_test_hears_which_case_is_meant() {
     assert_eq!(run(Some("nested")), How::Failed);
     assert_eq!(run(None), How::Failed);
 }
+/// The number in the list is a promise to whoever runs beside it, and Cargo keeps it only if somebody tells it.
+#[test]
+fn a_build_hears_how_many_cores_it_has() {
+    const ITS: &str = "carrick-ladder stand_in::wants_three_jobs";
+    const TESTS: &[Witness] = &[Witness {
+        test: ITS,
+        says: SAYS,
+        only_on: None,
+    }];
+    let all = [
+        building(3, planted("b::A", TESTS)),
+        building(2, planted("b::B", TESTS)),
+        waiting(7, planted("w::C", TESTS)),
+    ];
+    let jobs = build_jobs(&all, ITS);
+    assert_eq!(jobs, Some(3), "the most that a list says");
+    assert_eq!(build_jobs(&all[2..], ITS), None, "it doesn't build");
+    assert_eq!(build_jobs(&all, "p another"), None);
+    // With nothing planted as well as with a mistake.
+    for plant in [None, Some("b::A")] {
+        let told = Told {
+            plant,
+            case: None,
+            jobs,
+        };
+        let args = &["--include-ignored"];
+        let ran = run_built(&[ours()], ITS, told, env!("CARGO"), args, LONG);
+        // In one line, because the runner of the mistakes reads this and counts results.
+        let why = "how many jobs Cargo may start";
+        assert_eq!(ran.how, How::Passed, "{why}: {:?}", ran.said);
+    }
+}
 /// Somebody has tried a mistake by hand, and `CARRICK_CASE` is still set. An ordinary run would go through one case and pass.
 #[test]
 fn a_case_that_somebody_left_behind_is_an_error() {
@@ -1031,7 +1362,12 @@ fn a_case_that_somebody_left_behind_is_an_error() {
     let run = |plant, case| {
         let its = "carrick-ladder stand_in::goes_through_cases";
         let args = &["--include-ignored"];
-        run_built(&binaries, its, plant, case, env!("CARGO"), args, LONG)
+        let told = Told {
+            plant,
+            case,
+            jobs: None,
+        };
+        run_built(&binaries, its, told, env!("CARGO"), args, LONG)
     };
     let all = run(None, None);
     assert_eq!(all.how, How::Passed, "{}", all.said);
@@ -1124,14 +1460,19 @@ fn run_built_reports_every_failure_mode() {
         ),
     ];
     // Side by side with others, alone, and among those that wait.
-    for (machine, waits) in [(false, None), (true, None), (true, Some(1))] {
+    for (machine, waits) in [
+        (false, None),
+        (true, None),
+        (true, Some(Beside::Waits { cores: 1 })),
+    ] {
         let all = all.map(|mistake| Planted {
-            only_waits: waits,
+            beside: waits,
             ..mistake
         });
         let schedule = Schedule {
             cpu: "x86_64",
             workers: 4,
+            machines: Machines::ONE,
             on_github: false,
             is_vm: &|_| machine,
         };
@@ -1190,14 +1531,19 @@ fn run_built_reports_every_test_that_is_broken_anyway() {
         ),
     ];
     for (tests, says) in all {
-        for (machine, waits) in [(false, None), (true, None), (true, Some(1))] {
+        for (machine, waits) in [
+            (false, None),
+            (true, None),
+            (true, Some(Beside::Waits { cores: 1 })),
+        ] {
             let one = Planted {
-                only_waits: waits,
+                beside: waits,
                 ..planted("m::Broken", tests)
             };
             let schedule = Schedule {
                 cpu: "x86_64",
                 workers: 4,
+                machines: Machines::ONE,
                 on_github: false,
                 is_vm: &|_| machine,
             };
@@ -1389,6 +1735,7 @@ fn a_waiter_without_a_machine_is_reported() {
     let schedule = Schedule {
         cpu: "x86_64",
         workers: 2,
+        machines: Machines::ONE,
         on_github: false,
         is_vm: &|_| false,
     };
@@ -1435,11 +1782,11 @@ fn a_program_that_cant_be_started_ends_the_runner() {
         (false, None, true, 3),
         (true, None, false, 1),
         (true, None, true, 3),
-        (true, Some(1), false, 1),
-        (true, Some(1), true, 3),
+        (true, Some(Beside::Waits { cores: 1 }), false, 1),
+        (true, Some(Beside::Waits { cores: 1 }), true, 3),
     ] {
         let all = all.map(|mistake| Planted {
-            only_waits: waits,
+            beside: waits,
             ..mistake
         });
         let started = Arc::new(AtomicUsize::new(0));
@@ -1458,6 +1805,7 @@ fn a_program_that_cant_be_started_ends_the_runner() {
             let schedule = Schedule {
                 cpu: "x86_64",
                 workers: 1,
+                machines: Machines::ONE,
                 on_github: false,
                 is_vm: &|_| machine,
             };
@@ -1637,7 +1985,8 @@ fn symbol_links_vm_distinguishes_hypervisor_binaries() {
         ("", None),
         ("\n", None),
     ] {
-        assert_eq!(symbol_links_vm(nm), machine, "{nm:?}");
+        let found = symbol_links_vm(nm);
+        assert_eq!(found, machine, "whether it has a machine: {nm:?}");
     }
     let exe = env::current_exe().expect("this program");
     assert_eq!(uses_vm(&exe), Ok(false), "{}", exe.display());
@@ -1795,6 +2144,7 @@ fn check_scheduled_runs_non_vm_in_parallel_vm_serially_and_waits_within_budget()
         &Schedule {
             cpu: "x86_64",
             workers: 3, // wait core budget = 2
+            machines: Machines::ONE,
             on_github: false,
             is_vm: &|test| !test.starts_with("p non_vm_"),
         },
@@ -1851,6 +2201,7 @@ fn a_test_that_is_too_slow_in_company_is_reported() {
     let schedule = Schedule {
         cpu: "x86_64",
         workers: 2,
+        machines: Machines::ONE,
         on_github: false,
         is_vm: &|_| true,
     };
@@ -1895,6 +2246,7 @@ fn a_test_that_is_broken_anyway_ends_the_run() {
     let schedule = Schedule {
         cpu: "x86_64",
         workers: 1,
+        machines: Machines::ONE,
         on_github: false,
         is_vm: &|test| test.starts_with("p vm_"),
     };
@@ -1938,6 +2290,7 @@ fn a_test_runs_healthy_in_each_company() {
     let schedule = Schedule {
         cpu: "x86_64",
         workers: 8,
+        machines: Machines::ONE,
         on_github: false,
         is_vm: &|_| true,
     };
@@ -1957,7 +2310,9 @@ fn a_mistake_in_the_wrong_lane_is_named() {
     }];
     let names = ["v::Quick", "v::Slow", "w::Quick", "w::Slow"];
     let all = names.map(|name| Planted {
-        only_waits: name.starts_with("w::").then_some(1),
+        beside: name
+            .starts_with("w::")
+            .then_some(Beside::Waits { cores: 1 }),
         ..planted(name, test)
     });
     let (quick, slow) = (WAITS - Duration::from_millis(1), WAITS * 2);
@@ -1972,6 +2327,7 @@ fn a_mistake_in_the_wrong_lane_is_named() {
     let schedule = Schedule {
         cpu: "x86_64",
         workers: 2,
+        machines: Machines::ONE,
         on_github: false,
         is_vm: &|_| true,
     };
@@ -2014,6 +2370,7 @@ fn a_mistake_waits_if_one_of_its_tests_does() {
     let schedule = Schedule {
         cpu: "x86_64",
         workers: 2,
+        machines: Machines::ONE,
         on_github: false,
         is_vm: &|_| true,
     };

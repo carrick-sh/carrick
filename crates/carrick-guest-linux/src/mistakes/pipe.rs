@@ -3,7 +3,7 @@ carrick_wire::mistakes! {
     /// With more than one CPU, whoever writes to a pipe is queued four times for nothing. A byte there and back takes at most six turns
     /// there, and maybe none, so seven more always show. It has two writes, so this makes eight.
     AByteTakesFourMore => ["carrick-ladder a_pipe_costs_exactly_this"
-        says "in the machine's whole life, and 1207 are the most"];
+        says "in the machine's whole life, and 1208 are the most"];
     /// The program has no memory for its own buffer, and hears a count instead of ending.
     ACountHidesTheEnd => ["carrick-guest-linux pipe::tests::no_memory_for_a_page_of_the_program" says "left: Bytes(4096)"];
     /// Nobody reads a pipe any more, and a writer has some bytes in it already. It hears their count and no SIGPIPE.

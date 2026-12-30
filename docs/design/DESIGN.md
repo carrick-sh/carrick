@@ -63,7 +63,8 @@ carrick-kvm | -hvf | -soft-*  <==========>   carrick-cpu-x86 | -arm64
 | `carrick-look` | where the CPUs and threads of a running machine are, and who waits for a lock: the tracer's looks *(#5429)* | inspect, machine, wire |
 | `carrick-kvm`, `-hvf` | hypervisor adapters (leaves) | machine, cpu-model, wire |
 | `carrick` | embedding API, streams, reactor | machine, backends, wire; from outside, `libc` |
-| `carrick-linux` | host side: Linux container builder, and the packer of images. Its build script builds `carrick-kernel-linux` and takes the file in, which Cargo and `layers.rs` can't see | carrick, linux-abi, wire |
+| `carrick-pack` | host side: packs a tree of files into one, for every kind of program. Whose a file is are bytes that only a personality understands *(#5425)* | wire |
+| `carrick-linux` | host side: Linux container builder, and what Linux says of the files in an image. Its build script builds `carrick-kernel-linux` and takes the file in, which Cargo and `layers.rs` can't see | carrick, pack, linux-abi, wire |
 | `carrick-oci` | image pull and store *(#4693)*, unpack *(#4806)*, pack: its files have the types of `carrick-linux` | carrick-linux, wire; from outside, an HTTP client with TLS, `serde`, `sha2` and `miniz_oxide`, which unpacks gzip |
 | `carrick-cli` | command line | oci, carrick-linux |
 | `carrick-ladder` | test runner, fake CPU, the test kernels, the runner of planted mistakes | anything |
@@ -84,7 +85,7 @@ Cite them by name in review. *Type* means it doesn't compile. *Check* means the 
 |---|---|---|
 | **OWNER** | Every fact has one home, in the guest. The host knows a program it started only by a job number | Type: `carrick-wire` has no thread, wait, signal or address space |
 | **DOOR** | Every call from every thread enters through `ThreadRole::syscall`. An unwritten call answers ENOSYS and is counted | Type. Test: each program runs as first process, forked child, child of a second thread, and exec'd child |
-| **GATE** | One way to wait, for threads and objects. Whoever changes the state grants the waiter, in the same lock hold | Type: there's no wake function that safe code can call. Test: loom; whenever all CPUs are idle, every waiter is re-checked |
+| **GATE** | One way to wait, for threads and objects. Whoever changes the state grants the waiter, in the same lock hold. Where everybody only looks, it grants 64 in each hold and goes on until it has looked at all | Type: there's no wake function that safe code can call. Test: loom; whenever all CPUs are idle, every waiter is re-checked |
 | **NOT-YET** | "Not ready" is never a value. An operation starts again only after a wait that finished, and each restart is counted | Type: `Ended` doesn't convert to an error code. Test: say "not yet" at the *n*th place, for every *n*, including `try_now` and every allocation |
 | **LEAVE** | A thread is a member of its process until its last act. The end status travels with the event | Type: `Members`, `Sole`, `Closed(End)`. Test: exec beside a sibling at each stage of leaving |
 | **PAGE** | An entry is added only under the lock that keeps its page there. A page leaves only inside a `Shootdown`, which owns it until every CPU has flushed. Nobody lets go of the list of mappings before that, unless the list says that a longer change isn't over. **One change needs no `Shootdown`:** a page that is still the same one, and may only be written now. A CPU with its old entry reads the right page, and looks again after it has refused a write | Type: `Tables` is private. Check: a dropped `Shootdown`, and `LayoutLock` each time that somebody lets go of the list. `Tables::adds_write` looks, decides and writes in one place. Test: freed frames are poisoned |
@@ -130,7 +131,7 @@ A lint is here only if it finds real mistakes and little else. **A rule that peo
 | **Unsafe code without a reason** | `undocumented_unsafe_blocks`. The 2024 edition already wants a block inside an `unsafe fn` |
 | **Forgetting what must be spent** | `mem_forget` |
 | **Clever atomics** | `disallowed_types`, in `mem`, `kernel`, `files`, `net` and `guest-linux`: state goes behind a lock or a gate. A file that can't do without says so once, at its top, and names the partner. Four do so far: `ref_` and `frames` for their counts, `sched` for the word that says the kernel is there, `host` for who owns a slot |
-| **Big locals** | `large-frames` in `carrick-frames`: it builds the kernel that ships, for both CPUs, and reads there how much of the stack each function takes for itself. `MOST` in `crates/carrick-frames/src/lib.rs` is the limit, with its reason. The tests' own kernel with the planted mistakes, which has larger frames, is looked at too, for arm64, and has a limit of its own. And clippy's `large_stack_frames` at 2 KiB, in all guest code. That one counts before the optimizer runs, and knows only one function at a time, without what is put into it |
+| **Big locals** | `large-frames` in `carrick-frames`: it builds the kernel that ships, for both CPUs, and reads there how much of the stack each function takes for itself. `MOST` in `crates/carrick-frames/src/lib.rs` is the limit, with its reason. The tests' own kernel with the planted mistakes, which has larger frames, is looked at too, for both CPUs, and has a limit of its own. And clippy's `large_stack_frames` at 2 KiB, in all guest code. That one counts before the optimizer runs, and knows only one function at a time, without what is put into it |
 | **A bare number or bare bytes in a signature or a field** | `carrick-ladder/tests/bare.rs`, for the kernel, the memory and the Linux crates. No clippy lint can say "not in a signature", so this one reads what rustdoc knows of each function and field: private ones, what a macro makes, and behind an alias. Another crate's alias, such as `c_int`, is found too, and what an implementation chooses itself, such as `From<Fd> for u32`. It leaves alone the one field that a type is made of, a field that begins with `_`, atomics, and what a trait dictates. The file's header lists what it doesn't see. Any other exception says at its place what the number is: `/// Bare: a count of pages.` On a type it names its fields, so one that comes later is found. `/// Bare until #1:` is for a number that ought to have a type and names the issue. The test has the exact count of those, and it only falls. rustdoc's JSON may change with a new compiler, and then the test says so |
 | **Bools that change places** | `fn_params_excessive_bools`, with none allowed. Use an enum |
 | **Hiding a finding** | `allow_attributes`, `allow_attributes_without_reason`. An `#[expect]` complains when its reason has gone. An `#[allow]` stays for ever |
@@ -546,7 +547,7 @@ impl<A: Arch> Kernel<A> { pub fn launch(&'static self, at: &mut At<Top>, what: L
 
 ```rust
 pub trait ThreadRole<A: Arch>: Send + Sync {
-    fn load(&self, cx: &mut Cx<A>, what: &Launch) -> Result<(), StartError>;  // only on a launch's first thread
+    fn load(&self, cx: &mut Cx<A>, payload: &Bytes) -> Result<(), StartError>;  // only on a process's first thread, if it began empty
     fn syscall(&self, cx: &mut Cx<A>, imm: u16);
     fn trouble(&self, cx: &mut Cx<A>, t: Trouble);  // a fault the core couldn't resolve
     fn attention(&self, cx: &mut Cx<A>, bits: Alerts);

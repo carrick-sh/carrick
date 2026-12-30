@@ -6,6 +6,7 @@
 //! A loom model compiles this file too, by its path (`tests/model/open_files.rs`). So whatever is from its own crate comes
 //! through the first `use`, and the model has something there that goes by the same name.
 use super::{
+    counter::{Counter, Seen},
     fewer_in_the_model,
     node::{Place, Shown},
     pipe::{PipeId, Reading, Writing},
@@ -51,6 +52,8 @@ pub(crate) enum What<S: Sys> {
     /// pipe(7). Each of its two ends is one open file.
     Reading(Reading<S>),
     Writing(Writing<S>),
+    /// eventfd(2).
+    Counter(Counter<S>),
     /// A file in a tree (image or made-up), and its read state.
     File(Place<S>, Reads<S>),
     /// The same for a list of its names. Whoever lists has this place until the names are copied, and whoever seeks waits for that, as
@@ -107,7 +110,7 @@ impl<S: Sys> Pooled for OpenFile<S> {
     /// A stream has a last of its own.
     fn last(&mut self, at: &mut At<'_, Drain>) {
         match &self.what {
-            What::Null(_) | What::Input(_) | What::Output(_) => {}
+            What::Null(_) | What::Input(_) | What::Output(_) | What::Counter(_) => {}
             What::File(..) | What::Folder(..) | What::Place(_) => {}
             What::Reading(end) => end.close(at),
             What::Writing(end) => end.close(at),
@@ -178,7 +181,7 @@ impl<S: Sys> OpenFile<S> {
 
 impl<S: Sys> OpenFile<S> {
     /// For fstat(2). What is in an image says itself what it is, so whoever wants to know that asks the node.
-    pub(crate) fn info(&self) -> Result<FileInfo, &Place<S>> {
+    pub(crate) fn info(&self) -> Result<FileInfo, NoInfo<'_, S>> {
         Ok(match &self.what {
             What::Null(None) => the_null_device(),
             What::Null(Some(_)) if wrong!(AnOpenNullIsAnotherFile) => the_null_device(),
@@ -188,7 +191,8 @@ impl<S: Sys> OpenFile<S> {
             What::File(place, _)
             | What::Folder(place, _)
             | What::Place(place)
-            | What::Null(Some(place)) => return Err(place),
+            | What::Null(Some(place)) => return Err(NoInfo::Of(place)),
+            What::Counter(_) => return Err(NoInfo::NobodyKnows),
         })
     }
     /// What poll(2) finds now, whether or not anybody has asked for it.
@@ -204,8 +208,16 @@ impl<S: Sys> OpenFile<S> {
             What::Output(to) => found_at(to.look(at)),
             What::Reading(end) => end.look(at),
             What::Writing(end) => end.look(at),
+            What::Counter(counter) => found_of(counter.look(at)),
         }
     }
+}
+/// Why an open file doesn't say what it is.
+pub(crate) enum NoInfo<'a, S: Sys> {
+    /// It's in a tree, so the node says it.
+    Of(&'a Place<S>),
+    /// Nobody has asked real Linux yet.
+    NobodyKnows,
 }
 /// Like a pipe's writing end. Without a reader, a full pipe of Linux isn't writable, and this one says that it is. Both say
 /// ERR, and no write waits.
@@ -216,6 +228,17 @@ fn found_at(Look { room, broken }: Look) -> PollEvents {
     }
     if broken {
         found = found.with(PollEvent::ERR)
+    }
+    found
+}
+/// It has neither RDNORM nor WRNORM, as on Linux.
+fn found_of(Seen { something, room }: Seen) -> PollEvents {
+    let mut found = PollEvents::NONE;
+    if something {
+        found = found.with(PollEvent::IN)
+    }
+    if room {
+        found = found.with(PollEvent::OUT)
     }
     found
 }
@@ -483,6 +506,11 @@ impl<S: Sys> Files<S> {
         fd: Fd,
     ) -> Result<Ref<OpenFile<S>>, Errno> {
         self.table.with(at, |table, _| table.file(fd))
+    }
+    /// The highest number that means a file, or that had meant one and is kept. `None` if there is none.
+    pub(crate) fn highest<H: Level>(&self, at: &mut At<'_, H>) -> Option<Fd> {
+        self.table
+            .with(at, |table, _| table.all.up_to(&Fd::LAST).map(|(&fd, _)| fd))
     }
     /// The lowest free number for a new file. EMFILE if there is none.
     ///

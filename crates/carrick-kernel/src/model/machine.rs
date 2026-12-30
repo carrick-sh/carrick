@@ -5,10 +5,13 @@
 use super::platform::{Loom, Seat, cpu, join, top};
 use crate::{
     Add, CpuSet, Cx, Ground, Kernel, Owners, Process, Requests, Scheduler, ThisCpu, Thread,
-    ThreadId, drain_here, time::Times, trace::count,
+    ThreadId, drain_here,
+    process::{Got, Want},
+    time::Times,
+    trace::count,
 };
 use carrick_arch::*;
-use carrick_mem::{Memory, Note, Pocket, PocketSize, Ref, Sys};
+use carrick_mem::{Memory, Pocket, PocketSize, Ref, Sys};
 use carrick_sync::{Alerts, Apart, At, ChangeL, Current, Drain, Keep, MembersL, SpinLock, Word};
 use carrick_wire::{Atomics, Count, Reply, Request, Seed, SlotId, SlotTable, TraceRing, WallClock};
 use loom::{
@@ -119,8 +122,6 @@ loom::thread_local! {
     static RUNS: Cell<Option<ThreadId>> = Cell::new(None);
     /// This CPU's thread, for whoever waits for memory. Null if the scenario doesn't say.
     static ME: Cell<*const ()> = Cell::new(null());
-    /// Its note, if it sees to a page fault. Then its program ends unless there is memory.
-    static NOTE: Cell<*const ()> = Cell::new(null());
     static ON_COUNT: Cell<Option<fn(Count)>> = Cell::new(None);
     static ON_PAUSE: Cell<Option<fn()>> = Cell::new(None);
     static ON_CLAIM: Cell<Option<fn()>> = Cell::new(None);
@@ -296,10 +297,6 @@ fn sit_down<const SHIPS: bool>(cpu: usize) {
 pub fn runs<const SHIPS: bool>(me: Current<'static, Loom<SHIPS>>) {
     ME.with(|this| this.set(ptr::from_ref(me.word()).cast()))
 }
-/// It sees to a page fault from now on, and this is its note.
-pub fn faults<const SHIPS: bool>(note: &'static Note<Loom<SHIPS>>) {
-    NOTE.with(|this| this.set(ptr::from_ref(note).cast()))
-}
 /// Called on this CPU whenever `Sys::count` runs.
 pub fn on_count(f: Option<fn(Count)>) {
     ON_COUNT.with(|slot| slot.set(f))
@@ -397,7 +394,11 @@ pub fn has_come_to<S: Sys>(step: u32) {
 }
 /// This CPU does nothing before that.
 pub fn wait_for<const SHIPS: bool>(step: u32) {
-    while home::<Loom<SHIPS>>().step.load(Acquire) < step {
+    waits_until::<Loom<SHIPS>>(step)
+}
+/// The same, for a personality.
+pub fn waits_until<S: Sys>(step: u32) {
+    while home::<S>().step.load(Acquire) < step {
         park()
     }
 }
@@ -492,9 +493,22 @@ pub fn is_empty<const SHIPS: bool>(process: &Process<Loom<SHIPS>>) -> bool {
     let census = &process.container().census;
     census.try_now(&mut top(), &()).is_some()
 }
+/// How it has ended, once its last thread has left.
+pub fn has_closed<const SHIPS: bool>(process: &Process<Loom<SHIPS>>) -> Option<carrick_wire::End> {
+    match process.members.try_now(&mut top(), &Want::Closed)? {
+        Got::Closed(end) => Some(end),
+        Got::Sole(_) | Got::Loaded(_) => panic!("it asked for the end"),
+    }
+}
 /// Nobody has ended this thread.
 pub fn goes_on<const SHIPS: bool>(thread: &Thread<Loom<SHIPS>>) -> bool {
     thread.word().alive().is_ok()
+}
+/// A thread on its way out does nothing before it's told to look. It never looks again, so the alert is gone.
+pub fn waits_until_told<S: Sys>(thread: &Thread<S>) {
+    while thread.word().take_attention() == Alerts::NONE {
+        yield_now()
+    }
 }
 /// Whether this thread has something to look for. It has not from now on.
 pub fn takes_attention<const SHIPS: bool>(thread: &Thread<Loom<SHIPS>>) -> bool {
@@ -586,14 +600,11 @@ impl<const SHIPS: bool> Sys for Loom<SHIPS> {
             f();
         }
     }
-    fn with_me<R>(f: impl FnOnce(&Current<'_, Self>, Option<&Note<Self>>) -> R) -> Option<R> {
+    fn with_me<R>(f: impl FnOnce(&Current<'_, Self>) -> R) -> Option<R> {
         let me = ME.with(Cell::get).cast::<Word<Self>>();
         // SAFETY: `runs` got it from this CPU's thread, for ever, and of this order's type.
         let me = unsafe { Current::new(me.as_ref()?) };
-        // SAFETY: as above, from `faults`.
-        Some(f(&me, unsafe {
-            NOTE.with(Cell::get).cast::<Note<Self>>().as_ref()
-        }))
+        Some(f(&me))
     }
     fn before_claim() {
         home::<Self>()

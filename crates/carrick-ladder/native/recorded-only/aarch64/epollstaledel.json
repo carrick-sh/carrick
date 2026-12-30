@@ -1,0 +1,42 @@
+{
+  "program": "epollstaledel",
+  "arch": "aarch64",
+  "program_sha256": "336585987af1d2efdbfde86b105f811366e4cdb7b49f0bba176fe969795624e1",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 93,
+  "stdout_sha256": "6e49ba6f5b1c4a40c6c7a04d35c0d4ebc3f6f29698c03b2f41c38262fecf4dc4",
+  "stdout": "setup_ok=true\nfirst_returned_one=true\nfirst_data_is_token=true\nno_stale_event_after_del=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "95670a669b318f59e5c87e8f667fcefd1b8dd0d11b618ed4e56fd57042052483",
+    "noticed": [
+      20,
+      21,
+      22,
+      57,
+      59,
+      64,
+      73,
+      134,
+      222,
+      226
+    ],
+    "unnoticed": [
+      96,
+      132,
+      135,
+      214,
+      215
+    ]
+  }
+}

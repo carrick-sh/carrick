@@ -15,7 +15,9 @@ mod list;
 mod live;
 #[cfg(carrick_planted)]
 pub mod mistakes;
+mod most;
 mod object;
+mod owners;
 mod ref_;
 mod soon;
 mod space;
@@ -29,6 +31,7 @@ pub use frames::*;
 pub use heap::Pieces;
 pub use image::*;
 pub use object::{KernelPage, LivePage, Mapped, MemObject, ObjectName, ObjectPlace, Source, Whose};
+pub use owners::*;
 pub use ref_::*;
 pub use space::*;
 pub use stacks::*;
@@ -36,7 +39,7 @@ pub use tables::*;
 pub use tally::*;
 pub use transfer::*;
 
-use carrick_arch::{Arch, Pages};
+use carrick_arch::{Arch, OwnerCount, Pages};
 use carrick_sync::{At, ChangeL, Current, Drain, Platform};
 #[cfg(carrick_planted)]
 use carrick_wire::ForAPage;
@@ -76,8 +79,8 @@ pub trait Sys: Platform {
     /// CPU has let go of, and not after the wait. It says nothing of a kill: whoever goes on looks for one.
     fn pauses(at: &mut At<'_, ChangeL>);
     /// Lends `f` the running thread, which may have to wait until memory comes back. `None` if none runs on this CPU, as while
-    /// the machine boots, and then nobody waits. With it comes its [`Note`], if its program ends unless there is memory.
-    fn with_me<R>(_: impl FnOnce(&Current<'_, Self>, Option<&Note<Self>>) -> R) -> Option<R> {
+    /// the machine boots, and then nobody waits.
+    fn with_me<R>(_: impl FnOnce(&Current<'_, Self>) -> R) -> Option<R> {
         None
     }
     /// What the running thread is about from now on, for tests that try each place of that:
@@ -158,6 +161,10 @@ pub trait Sys: Platform {
     ///
     /// Bare: a count of threads told in one hold.
     fn told_in_one_hold(_count: usize) {}
+    /// See `Arch::fewer_owners`.
+    fn fewer_owners() -> Option<OwnerCount> {
+        None
+    }
     /// Drives a host page wait so fatal signals (not just kills) end it while caught signals leave
     /// the wait running and stay pending for the way out. Only present in planted builds until
     /// slice 9 brings real host-backed page waits.
@@ -190,3 +197,6 @@ pub trait Sys: Platform {
 /// that object waits. If the kernel's lock is held around it, its steps count for both. On a machine of today the limit is about 15 us.
 /// The most that we know of is 4,885: a fork copies 64 of 524,288 descriptors.
 pub const STEPS_IN_ONE_HOLD: u32 = 6_000;
+/// So many of these steps is it to look at one who waits at a gate: that takes about 15 ns, and a step 2.5. So those who wait count towards
+/// [`STEPS_IN_ONE_HOLD`] too.
+pub const STEPS_OF_A_LOOK: u32 = 6;

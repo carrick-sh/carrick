@@ -2,15 +2,14 @@
 //!
 //! Each declaration has its call's arguments in the order of its man page.
 use crate::{
-    Place,
-    args::NotYet,
-    arguments,
+    Place, PlaceOrNull, arguments,
     linux::{Early, LinuxThread},
 };
 use carrick_kernel::{Cx, HowOften, Kernel, Spent, Switches, Usage};
-use carrick_linux_abi::{Answer, Errno, InUse, Rusage, WhoseUsage};
+use carrick_linux_abi::{ClockTicks, Errno, InUse, Rusage, Tms, TmsValues, WhoseUsage};
 use carrick_mem::Sys;
 use carrick_wire::wrong;
+use core::time::Duration;
 
 arguments! {
     pub(crate) struct GetrusageArgs {
@@ -42,13 +41,46 @@ pub(crate) fn getrusage<S: Sys>(
     };
     Ok(to.put(cx, as_rusage(cx.kernel(), spent))?)
 }
-/// times(2): the same in ticks of 10 ms. SLICE5.md, 5.8, writes it.
+arguments! {
+    pub(crate) struct TimesArgs {
+        to: PlaceOrNull<Tms>,
+    }
+}
+/// times(2): process and reaped-children CPU times in ticks of 10 ms, plus elapsed monotonic ticks.
 pub(crate) fn times<S: Sys>(
-    _: &mut Cx<'_, S>,
-    _: &LinuxThread<S>,
-    _: NotYet,
-) -> Result<Answer, Early> {
-    Err(Early::Unwritten)
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    args: TimesArgs,
+) -> Result<ClockTicks, Early> {
+    if let Some(to) = args.to.read() {
+        let process = cx.process();
+        let own = cx.kernel().spent(process, &mut cx.at.lend());
+        let children = me.process.family.member.waited_for(&mut cx.at);
+        let (program, kernel) = if wrong!(TimesOmitsOwn) {
+            (Duration::ZERO, Duration::ZERO)
+        } else {
+            (
+                cx.kernel().time_of(own.usage.time.program),
+                cx.kernel().time_of(own.usage.time.kernel),
+            )
+        };
+        let (child_program, child_kernel) = if wrong!(TimesOmitsChildren) {
+            (Duration::ZERO, Duration::ZERO)
+        } else {
+            (
+                cx.kernel().time_of(children.usage.time.program),
+                cx.kernel().time_of(children.usage.time.kernel),
+            )
+        };
+        let tms = Tms::from(TmsValues {
+            program,
+            kernel,
+            child_program,
+            child_kernel,
+        });
+        to.put(cx, tms)?;
+    }
+    Ok(ClockTicks::of(cx.kernel().now().since_zero))
 }
 /// As a program reads it.
 pub(crate) fn as_rusage<S: Sys>(kernel: &Kernel<S>, spent: Spent) -> Rusage {

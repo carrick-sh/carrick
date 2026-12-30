@@ -4,9 +4,10 @@
 //! user half, then whether anybody reads, and only then the bytes.
 use crate::{
     NotCopied, PieceList, ReadOrWriteBuffer,
-    args::list_of_pieces,
+    args::{Pieces, list_of_pieces},
     arguments,
     descriptors::{OpenFile, What},
+    eventfd,
     linux::{Early, LinuxThread},
     pieces_of,
     signal::{self, Cut, NotYet, waits},
@@ -46,7 +47,14 @@ pub(crate) fn write<S: Sys>(
     } else {
         (to_write(cx, me, args.fd.read()?)?, args.data.read()?)
     };
+    if let What::Counter(counter) = file.what() {
+        return eventfd::write(cx, me, (&file, counter), all);
+    }
     let (all, _) = split(all, ByteCount::MAX);
+    if let What::File(place, crate::descriptors::Reads::Text(_)) = file.what() {
+        let limit = place.write_limit().ok_or(Errno::EINVAL)?;
+        return write_made_up_one(cx, me, place, all, limit);
+    }
     send_all(cx, me, &file, all.len(), iter::once(all))
 }
 arguments! {
@@ -64,10 +72,26 @@ pub(crate) fn writev<S: Sys>(
     let file = to_write(cx, me, args.fd.read()?)?;
     let at = args.list.read()?;
     let all = list_of_pieces(cx, at)?;
+    send_list(cx, me, &file, &all)
+}
+/// It has a frame of its own, because the list is a large part of its caller's.
+#[inline(never)]
+fn send_list<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    file: &OpenFile<S>,
+    all: &Pieces<S>,
+) -> Result<ByteCount, Early> {
+    if let What::Counter(counter) = file.what() {
+        return eventfd::writev(cx, me, (file, counter), pieces_of(all)?);
+    }
+    if let What::File(place, crate::descriptors::Reads::Text(_)) = file.what() {
+        return writev_made_up(cx, me, place, all);
+    }
     if wrong!(EachPieceIsAWrite) {
         let mut done = 0usize;
-        for piece in pieces_of(&all)? {
-            match send_all(cx, me, &file, piece.len(), iter::once(piece)) {
+        for piece in pieces_of(all)? {
+            match send_all(cx, me, file, piece.len(), iter::once(piece)) {
                 Ok(n) => done = done.saturating_add(n.get()),
                 Err(Early::Refused(_)) if done > 0 => break,
                 Err(why) => return Err(why),
@@ -75,8 +99,30 @@ pub(crate) fn writev<S: Sys>(
         }
         return Ok(ByteCount::capped(done));
     }
-    let len = pieces_of(&all)?.map(UserRange::len).sum();
-    send_all(cx, me, &file, len, pieces_of(&all)?)
+    let len = pieces_of(all)?.map(UserRange::len).sum();
+    send_all(cx, me, file, len, pieces_of(all)?)
+}
+/// Piece-by-piece `writev(2)` to a made-up `/proc` file.
+#[inline(never)]
+fn writev_made_up<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    place: &crate::node::Place<S>,
+    all: &crate::args::Pieces<S>,
+) -> Result<ByteCount, Early> {
+    let limit = place.write_limit().ok_or(Errno::EINVAL)?;
+    let mut done = 0usize;
+    for piece in pieces_of(all)? {
+        if piece.is_empty() {
+            continue;
+        }
+        match write_made_up_one(cx, me, place, piece, limit) {
+            Ok(n) => done = done.saturating_add(n.get()),
+            Err(Early::Refused(_)) if done > 0 => break,
+            Err(why) => return Err(why),
+        }
+    }
+    Ok(ByteCount::capped(done))
 }
 /// EBADF if it isn't open for writing.
 fn to_write<S: Sys>(
@@ -128,11 +174,13 @@ fn send_all<S: Sys>(
                 }
             });
         }
-        What::File(_, crate::descriptors::Reads::Text(_)) => {
-            return Err(Errno::EINVAL.into());
-        }
-        // None of these is ever open for writing.
-        What::Input(_) | What::Reading(_) | What::File(..) | What::Folder(..) | What::Place(_) => {
+        // Made-up text files are handled directly in `write` and `send_list`; none of the rest is open for writing.
+        What::Input(_)
+        | What::Reading(_)
+        | What::File(..)
+        | What::Folder(..)
+        | What::Place(_)
+        | What::Counter(_) => {
             return Err(Early::Unwritten);
         }
     };
@@ -247,6 +295,34 @@ impl From<NotCopied> for Early {
         }
     }
 }
+/// Writes one buffer to a writable made-up file (for example `/proc/<pid>/comm`), reading at
+/// most `limit` bytes from the caller's buffer as declared by the row's `write_limit`.
+///
+/// Bare: byte count limit from the row.
+#[inline(never)]
+fn write_made_up_one<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    place: &crate::node::Place<S>,
+    piece: UserRange,
+    limit: usize,
+) -> Result<ByteCount, Early> {
+    let want = piece.len().min(limit);
+    let mut stack = [0u8; 64];
+    let dst = Racy::of(&mut stack);
+    let dst = must(dst.part(0, want), "write_limit fits in stack buffer");
+    if want > 0 {
+        let (head, _) = split(piece, want);
+        let end = Transfer::new(&cx.space, head).get(&mut cx.at, &cx.me, &dst);
+        end.map_err(|why| crate::args::not_copied(cx, why))?;
+    }
+    let slice = must(stack.get(..want), "want fits in stack buffer");
+    place
+        .write(cx, me, slice)
+        .map_err(|why| why.into_early(Errno::EINVAL))?;
+    Ok(ByteCount::capped(piece.len()))
+}
+
 /// What a call answers whose read or write has ended before its time.
 pub(crate) fn early<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>, why: StreamEnd) -> NotYet {
     match why {

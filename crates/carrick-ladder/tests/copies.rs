@@ -205,7 +205,7 @@ impl<S: Sys> ThreadRole<S> for Thread
 where
     <S::A as Arch>::Regs: ToyRegs,
 {
-    fn load(&self, cx: &mut Cx<'_, S>, what: &Launch<S>) -> Result<(), StartError> {
+    fn load(&self, cx: &mut Cx<'_, S>, payload: &Bytes<S>) -> Result<(), StartError> {
         let room = VaRange {
             start: UserVa::new(ROOM).ok_or(StartError::BadProgram)?,
             pages: Pages(1),
@@ -216,7 +216,7 @@ where
         };
         let mapped = map_pages(&cx.space, &mut cx.at, &cx.me, room, rights);
         mapped.or(Err(StartError::NoMemory))?;
-        load_code(cx, &what.payload)
+        load_code(cx, payload)
     }
     fn syscall(&self, cx: &mut Cx<'_, S>, _: u16) {
         let [call, a, b] = cx.regs().call();
@@ -360,11 +360,17 @@ fn has_run_one() -> (Host, Slow) {
 }
 /// Runs one program with these steps to its end, and wants as much in use as before.
 fn runs(host: &mut Host, slow: &mut Slow, job: u32, steps: &[Step], end: News) {
+    assert_eq!(end_of(host, slow, job, steps), end, "how it ended")
+}
+/// The same, and says how it has ended.
+fn end_of(host: &mut Host, slow: &mut Slow, job: u32, steps: &[Step]) -> News {
     let before = host.out();
     launch(host, job, [0; 3], &code(steps));
     slow.serve(host, |_, _| ());
-    assert_eq!(slow.news.last(), Some(&(job, end)), "how it ended");
-    assert_eq!(host.out(), before, "what is out after it")
+    assert_eq!(host.out(), before, "what is out after it");
+    let (who, end) = slow.news.pop().expect("the host hears of its end");
+    assert_eq!(who, job, "whose end it is");
+    end
 }
 /// Each byte is where it was, wherever the range begins and ends, and each portion is one copy. A range without bytes is one too.
 #[test]
@@ -449,7 +455,8 @@ fn a_kill_ends_a_long_copy() {
     })
 }
 /// Somebody else has all the memory but for so many frames, one more each time. First there is none for the room, and nobody looks at
-/// the program's memory. Then there is none for a page of the program's own. Nothing is left behind each time, and the program goes on.
+/// the program's memory: it goes on. Then there is none for a page of the program's own. It can't do without that, and it's the one that has
+/// the most, so it ends. Nothing is left behind each time.
 #[test]
 fn no_memory_for_a_long_copy() {
     /// Two frames for the room, so that there are fewer left than its pages need.
@@ -464,19 +471,27 @@ fn no_memory_for_a_long_copy() {
             let without = Step::Call([TAKE_WITHOUT, LEN as u64, frames]);
             let steps = [Step::Call([SOW, 0, 0]), without, LEAVE];
             let before = copies(&host);
-            runs(&mut host, &mut slow, job, &steps, EXITED);
+            let end = end_of(&mut host, &mut slow, job, &steps);
             let all = copies(&host) - before;
             let has_begun = all > *others.get_or_insert(all);
             let how = took().pop().expect("the call has come back");
             let is_there = matches!(how, Took::All(_));
-            ways.push((has_begun, how));
+            ways.push((has_begun, how, end));
             if is_there {
                 break;
             }
         }
         ways.dedup();
         let all = Took::All(vec![0; LEN]);
-        let want = [(false, Took::NoRoom), (true, Took::NoMemory), (true, all)];
+        let no_page = News::Ended(End {
+            how: How::OutOfMemory,
+            code: 0,
+        });
+        let want = [
+            (false, Took::NoRoom, EXITED),
+            (true, Took::Killed, no_page),
+            (true, all, EXITED),
+        ];
         assert!(ways == want, "no room, then no page, then neither");
         stop(host)
     })

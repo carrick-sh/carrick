@@ -3,8 +3,8 @@
 //! A program may have written anything into a record that it passes. So its fields are types that any bits are a
 //! value of, and a call makes something else of them.
 use crate::{
-    Answer, Cpu, Errno, FdWord, FileKind, FromAnyArg, FromArg, Pid, Position, Signal, SignalSet,
-    Status, call::only_here::OnlyHere,
+    Answer, ChildDid, Cpu, Errno, FdWord, FileKind, FromAnyArg, FromArg, Pid, Position, Signal,
+    SignalSet, Status, call::only_here::OnlyHere,
 };
 use carrick_arch::{CpuId, UserVa};
 use carrick_wire::{
@@ -51,6 +51,10 @@ macro_rules! flags {
             }
             /// Those that are in both.
             #[must_use]
+            /// All that is in one of the two.
+            pub const fn or(self, others: $set) -> $set {
+                $set(self.0 | others.0)
+            }
             pub fn only(self, these: $set) -> $set {
                 if wrong!(OnlyAddsThemAll) {
                     return $set(self.0 | these.0);
@@ -60,6 +64,7 @@ macro_rules! flags {
         }
     )+};
 }
+pub(crate) use flags;
 
 record! {
     /// An address or a length as the program wrote it, so any number at all. The door makes an argument of it, as if it
@@ -505,6 +510,64 @@ impl FromAnyArg for Patience {
             Ok(time) => Duration::from_millis(time).into(),
             Err(_) => Patience::Forever,
         }
+    }
+}
+record! {
+    /// A part of a set of descriptors: a bit for each of 64 of them, the lowest one first. select(2) has `fd_set`, which is so many of these.
+    pub struct FdBits(u64);
+}
+record! {
+    /// Where `pselect6` finds its set of signals, and how long the program says that is. It has no register left for two more arguments:
+    /// select(2), "C library/kernel differences".
+    pub struct SetForPselect {
+        pub at: Word,
+        pub len: Word,
+    }
+}
+impl FdBits {
+    pub const NONE: FdBits = FdBits(0);
+    /// How many descriptors one of these is about.
+    pub const DESCRIPTORS: u32 = u64::BITS;
+
+    /// Only the first `n` of them.
+    ///
+    /// Bare: a count of descriptors.
+    pub fn first(self, n: u32) -> FdBits {
+        let behind = u64::MAX.checked_shl(n).unwrap_or(0);
+        FdBits(self.0 & !behind)
+    }
+    pub const fn or(self, others: FdBits) -> FdBits {
+        FdBits(self.0 | others.0)
+    }
+    /// Bare: the place of a descriptor among the 64.
+    pub fn has(self, nth: u32) -> bool {
+        1u64.checked_shl(nth).is_some_and(|bit| self.0 & bit != 0)
+    }
+    /// Bare: as [`has`](FdBits::has).
+    pub fn with(self, nth: u32) -> FdBits {
+        FdBits(self.0 | 1u64.checked_shl(nth).unwrap_or(0))
+    }
+    /// Bare: the places of all that are in it.
+    pub fn each(self) -> impl Iterator<Item = u32> {
+        (0..FdBits::DESCRIPTORS).filter(move |nth| self.has(*nth))
+    }
+}
+/// The first argument of select(2): one more than the largest descriptor that it means. It's an `int`, and a negative one is none.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SelectBelow(u32);
+impl SelectBelow {
+    /// So many descriptors, or `most` if that's less.
+    ///
+    /// Bare: two counts of descriptors.
+    pub fn at_most(self, most: u32) -> u32 {
+        self.0.min(most)
+    }
+}
+impl OnlyHere for SelectBelow {}
+impl FromArg for SelectBelow {
+    fn from_arg(raw: u64) -> Option<SelectBelow> {
+        let below = low_half(raw);
+        (below.cast_signed() >= 0).then_some(SelectBelow(below))
     }
 }
 /// How many of the descriptors have an answer: poll(2). 0 if the time was up first.
@@ -1491,9 +1554,11 @@ pub struct ChildNews {
     child: SigChild,
 }
 impl ChildNews {
-    /// `CLD_EXITED` and `CLD_KILLED`.
+    /// `CLD_EXITED`, `CLD_KILLED`, `CLD_STOPPED` and `CLD_CONTINUED`.
     const EXITED: u32 = 1;
     const KILLED: u32 = 2;
+    const STOPPED: u32 = 5;
+    const CONTINUED: u32 = 6;
     /// What `waitid` says with `WNOHANG` if no child has ended yet.
     pub const NOBODY: ChildNews = ChildNews {
         what: SigWhat {
@@ -1508,10 +1573,13 @@ impl ChildNews {
         },
     };
 
-    pub fn new(pid: Pid, user: Uid, how: Status) -> ChildNews {
-        let (code, status) = match how {
-            Status::Exited(code) => (Self::EXITED, code.get()),
-            Status::Signalled(signal) => (Self::KILLED, signal.get()),
+    /// The status is a code or a signal. For one that goes on it's SIGCONT: sigaction(2).
+    pub fn new(pid: Pid, user: Uid, did: impl Into<ChildDid>) -> ChildNews {
+        let (code, status) = match did.into() {
+            ChildDid::Ended(Status::Exited(code)) => (Self::EXITED, code.get()),
+            ChildDid::Ended(Status::Signalled(signal)) => (Self::KILLED, signal.get()),
+            ChildDid::Stopped(signal) => (Self::STOPPED, signal.get()),
+            ChildDid::WentOn => (Self::CONTINUED, Signal::SIGCONT.get()),
         };
         ChildNews {
             what: SigWhat {

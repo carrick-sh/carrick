@@ -1,0 +1,49 @@
+{
+  "program": "epollstopcont",
+  "arch": "aarch64",
+  "program_sha256": "99524760a735369c51a9fef58a16901d3080d454368a194a3b27ab52a620e22f",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 176,
+  "stdout_sha256": "034af694a330b839723945c0d687e99c86cfb9c010731b9ca4d6593ea78d31f6",
+  "stdout": "epoll_rc=-1\nepoll_errno=4\nepoll_later_rc=1\nepoll_later_errno=0\nepoll_later_event_delivered=true\nepoll_waiter_ended_well=true\npipe_rc=1\npipe_errno=0\npipe_waiter_ended_well=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "a98ce80734458a66655df962eb0e984b4a818d5dca39cece1501e8539da24703",
+    "noticed": [
+      20,
+      21,
+      22,
+      57,
+      59,
+      63,
+      64,
+      73,
+      129,
+      134,
+      220,
+      222,
+      226,
+      260
+    ],
+    "unnoticed": [
+      96,
+      98,
+      101,
+      132,
+      135,
+      178,
+      214,
+      215
+    ]
+  }
+}

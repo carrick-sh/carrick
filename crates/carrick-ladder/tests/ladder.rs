@@ -48,6 +48,7 @@ const OURS: carrick_elf::Machine = if cfg!(target_arch = "x86_64") {
 /// Far longer than any test takes.
 const LIMIT: HangLimit = HangLimit::secs(120);
 fn alone(test: impl FnOnce() + Send + 'static) {
+    // Its build takes none of the test's time.
     LazyLock::force(&KERNEL);
     carrick_bare::alone(LIMIT, test)
 }
@@ -336,6 +337,27 @@ fn nothing_is_left_after_two_thousand_programs() {
         };
         assert_eq!(after(2_000), Out::NOTHING);
         assert_eq!(after(1_000), Out::NOTHING);
+    })
+}
+/// A child wants four times as much as there is, and its parent only a few pages now and then. The child ends for that each time, and the
+/// parent never does, whoever of the two asks first. Nothing of either is left (#4980).
+///
+/// Each start comes after all that the one before had is back. On four CPUs, so the two ask at the same moment too.
+#[test]
+fn whoever_wants_too_much_ends_and_not_its_parent() {
+    const STARTS: u32 = 1_000;
+    const KILL: u8 = 9;
+    alone(|| {
+        let machine = with_memory(4, SMALL);
+        let want = format!(
+            "a child writes to 18 MiB, and its parent waits\n  how the child has ended {KILL}\n  new pages of its parent 32\n"
+        );
+        for n in 0..STARTS {
+            let output = ends_well(start(&machine, "too_much", &[]));
+            let said = String::from_utf8_lossy(&output.stdout.bytes);
+            assert_eq!((&*said, output.end.code), (&*want, 0), "start {n}")
+        }
+        assert_eq!(left(&stop(machine)), Out::NOTHING);
     })
 }
 /// A short `write` while nothing is on its way costs one request and one trip, and not once more.
@@ -683,6 +705,10 @@ fn silences(call: Call, args: [u64; 3]) -> bool {
         }
         // It has no heap to lose. And without flags, which are never passed here, nothing is mapped.
         Call::Brk | Call::Mmap => false,
+        // There is nobody else to add something, so a `read` of it could wait for ever, and a `write` too.
+        Call::Eventfd | Call::Eventfd2 => true,
+        // Nobody gives them a time here, so one that finds nothing would sleep for ever.
+        Call::Select | Call::Pselect6 => true,
         // They change nothing that the program needs: 0 is the null device, so `read` brings no bytes.
         Call::Read | Call::Readv | Call::Write | Call::Writev | Call::Dup => false,
         // It came without a path, so it can't become anything.
@@ -769,10 +795,6 @@ fn silences(call: Call, args: [u64; 3]) -> bool {
         Call::RtSigtimedwait
         | Call::RtSigqueueinfo
         | Call::RtTgsigqueueinfo
-        | Call::Select
-        | Call::Pselect6
-        | Call::Eventfd
-        | Call::Eventfd2
         | Call::EpollCreate
         | Call::EpollCreate1
         | Call::EpollCtl

@@ -1,0 +1,42 @@
+{
+  "program": "forkexecstorm",
+  "arch": "aarch64",
+  "program_sha256": "300e0e029bafeef9e116ece492a514f79ff05c24396b1ef90b48b7535524aaa6",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 41,
+  "stdout_sha256": "8e015dea872f1a1a16dd04c72769fb3f9fac76d5bc96ababc62f6af09028ca17",
+  "stdout": "children_ended_well=200\nall_of_them=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "0dbf0c8de81af664e9d728665b85ad0514d612ce15053e33b95551b237ac7d08",
+    "noticed": [
+      64,
+      73,
+      134,
+      220,
+      221,
+      222,
+      226,
+      260
+    ],
+    "unnoticed": [
+      96,
+      98,
+      132,
+      135,
+      178,
+      214,
+      215
+    ]
+  }
+}

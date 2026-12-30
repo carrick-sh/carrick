@@ -30,6 +30,8 @@ pub const LEFT_OUT: &str = "left out: ";
 const BY_HAND: &str = "Whoever changes a case with parts runs all of them by hand once, and puts the output into the pull request";
 /// What stands behind the name of a case that differs.
 const DIFFERS: &str = ": not as on Linux";
+/// And behind that of one in which the kernel itself gives up: [`gives_up`](crate::run::gives_up).
+const GIVES_UP: &str = ": the kernel gives up: ";
 /// A test that tries some places of each case says this of all of them together. No single place shows it.
 pub const OF_ALL: &str = "runs of all programs never got to their place";
 
@@ -50,7 +52,7 @@ enum Tries {
 /// What a list names that wants words of this test.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Names {
-    /// The case that differs, unless the kernel says these words itself.
+    /// The case that differs, or in which the kernel gives up. Without a name the kernel may say these words in any case.
     ACase,
     /// Always a [`Spot`], because chance says where this test stumbles first, and so what it says.
     APlace,
@@ -326,14 +328,23 @@ fn is_done(arch: TargetArch, doing: &str) -> bool {
         TargetArch::Aarch64 => aarch64::call,
     };
     let is_it = |number| format!("{:?}", call(number, [(); 6]).0) == doing;
-    ["Begins", "Fault"].contains(&doing) || (0..NUMBERS).any(is_it) || wrong!(EveryCallIsThere)
+    ["Begins", "Fault", "Leaves"].contains(&doing)
+        || (0..NUMBERS).any(is_it)
+        || wrong!(EveryCallIsThere)
 }
 
-/// The case that has to notice this, or its [`Spot`]. `None` if the whole test does, or if the kernel itself says these words.
+/// The case that has to notice this, or its [`Spot`]. `None` if the whole test does, or if the list names none because the kernel says these
+/// words in any of them.
 pub fn case_of(witness: &Witness) -> Option<&'static str> {
     let by = BY_CASE.iter().find(|by| by.test == witness.test)?;
     let case = match by.names {
-        Names::ACase => witness.says.split_once(DIFFERS)?.0,
+        Names::ACase => {
+            let crashes = || {
+                let its = witness.says.split_once(GIVES_UP);
+                its.filter(|_| !wrong!(ACrashIsNobodysCase))
+            };
+            witness.says.split_once(DIFFERS).or_else(crashes)?.0
+        }
         Names::APlace => {
             let (words, _) = witness.says.split_once(": ")?;
             Spot::of(words).map(|_| words)?
@@ -520,6 +531,12 @@ mod tests {
         let already = "carrick-ladder cases_that_run_already";
         let stack = "other_stack: not as on Linux";
         assert_eq!(named(already, stack), Some("other_stack"));
+        let crash = "way_back: the kernel gives up: each program has one";
+        assert_eq!(
+            named(already, crash),
+            Some("way_back"),
+            "all others run before the one that crashes"
+        );
         // This one doesn't go through cases by itself.
         assert_eq!(named("carrick-ladder thousand", heirs), None);
         // Here the case alone isn't enough.
@@ -739,7 +756,7 @@ mod tests {
                 name: "a::Mistake",
                 tests,
                 only_on,
-                only_waits: None,
+                beside: None,
                 list: "",
             }
         }
@@ -788,7 +805,7 @@ mod tests {
                 name: "a::Mistake",
                 tests,
                 only_on,
-                only_waits: None,
+                beside: None,
                 list: "",
             }
         }
@@ -796,6 +813,7 @@ mod tests {
         const HERE: &[Witness] = &[
             by(STUMBLES, "again at Clone: nobody has said"),
             by(STUMBLES, "again from Fault on: nobody has said"),
+            by(STUMBLES, "last_word at Leaves: it still ran for"),
             by(STUMBLES, OF_ALL),
             by(
                 "carrick-ladder thousand",

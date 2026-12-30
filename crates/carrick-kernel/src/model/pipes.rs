@@ -7,8 +7,8 @@ use super::{
     platform::{Loom, World, top, whole},
 };
 use crate::{
-    StreamEnd, drain_here,
-    pipe::{Awaits, Begins, End, Moved, Pipes, Reader, There, Writer},
+    StreamEnd, drain_here, lookout,
+    pipe::{Awaits, Begins, Counts, End, Moved, Pipes, Reader, There, Writer},
 };
 use carrick_arch::{PAGE, Pages, Rights, UserVa, VaRange};
 use carrick_mem::{MapError, Mapped, Mark, NewMapping, Ref, Space, Tally, Transfer, UserRange};
@@ -30,6 +30,7 @@ crate::scenarios! {
     a_watcher_beside_a_reader = a_watcher_beside_a_reader::<SHIPS>, Some(1);
     a_poller_beside_a_reader = a_poller_beside_a_reader::<SHIPS>, Some(1);
     one_thread_at_two_pipes = one_thread_at_two_pipes::<SHIPS>, Some(1);
+    a_newer_turn_beside_two_rests = a_newer_turn_beside_two_rests::<SHIPS>, Some(1);
     a_pause_beside_the_others = a_pause_beside_the_others::<SHIPS>, Some(2);
 }
 
@@ -262,7 +263,10 @@ fn a_watcher_beside_a_reader<const SHIPS: bool>() {
     let [its, another] = [reader.clone(), reader.clone()];
     beside::<SHIPS>(move || {
         runs(world.me(1));
-        let watch = pin!(its.watch(&second.me, Awaits::TheEnd));
+        let watch = pin!(its.watch(
+            &second.me,
+            Awaits::new(Counts::TheEnd, lookout::Awaits::Something)
+        ));
         let set = [watch.as_ref() as Pin<&dyn Watched<_>>];
         let came = wait_any(&mut top(), &second.me, &set, Until::default());
         assert_eq!(came.expect("nobody ends it"), 0);
@@ -300,7 +304,8 @@ fn a_poller_beside_a_reader<const SHIPS: bool>() {
     beside::<SHIPS>(move || {
         runs(world.me(1));
         while its.look(&mut top()).there != There::Something {
-            let watch = pin!(its.watch(&second.me, Awaits::Something));
+            let any = Awaits::new(Counts::All, lookout::Awaits::Something);
+            let watch = pin!(its.watch(&second.me, any));
             let set = [watch.as_ref() as Pin<&dyn Watched<_>>];
             let came = wait_any(&mut top(), &second.me, &set, Until::default());
             assert_eq!(came.expect("nobody ends it"), 0)
@@ -358,8 +363,14 @@ fn one_thread_at_two_pipes<const SHIPS: bool>() {
         reach::<SHIPS>(1)
     }
     while before != [true; 2] {
-        let bytes = pin!(reader.watch(&first.me, Awaits::Something));
-        let room = pin!(full.watch(&first.me, Awaits::Something));
+        let bytes = pin!(reader.watch(
+            &first.me,
+            Awaits::new(Counts::All, lookout::Awaits::Something)
+        ));
+        let room = pin!(full.watch(
+            &first.me,
+            Awaits::new(Counts::All, lookout::Awaits::Something)
+        ));
         let both = [
             bytes.as_ref() as Pin<&dyn Watched<_>>,
             room.as_ref() as Pin<&dyn Watched<_>>,
@@ -380,6 +391,49 @@ fn one_thread_at_two_pipes<const SHIPS: bool>() {
     reach::<SHIPS>(2);
     join_all::<SHIPS>();
     over::<SHIPS>((first, reader, full))
+}
+/// Somebody reads a full page, so both sides change, and at each of them somebody watches for the end alone. Then whoever has waited for the room
+/// writes, before the reader has told all of the bytes that are gone. Whoever watches for news hears of the new ones.
+fn a_newer_turn_beside_two_rests<const SHIPS: bool>() {
+    let (world, all) = begins::<SHIPS>();
+    let Scenario {
+        programs: [first, second, third],
+        reader,
+        writer,
+    } = all;
+    first.writes(&writer, PAGE);
+    let (reader, writer) = (Arc::new(reader), Arc::new(writer));
+    let [from, to, room] = [reader.clone(), reader.clone(), reader.clone()];
+    let [its, another] = [writer.clone(), writer.clone()];
+    let heard = reader.look(&mut top()).news;
+    beside::<SHIPS>(move || {
+        runs(world.me(1));
+        let end = Awaits::new(Counts::TheEnd, lookout::Awaits::Something);
+        let newer = Awaits::new(Counts::All, lookout::Awaits::SomethingNewerThan(heard));
+        let ends = [
+            pin!(from.watch(&second.me, end)) as Pin<&mut _>,
+            pin!(to.watch(&second.me, end)),
+        ];
+        let its_end = pin!(its.watch(&second.me, end));
+        let bytes = pin!(room.watch(&second.me, newer));
+        let [one, two] = ends.each_ref().map(|end| end.as_ref());
+        let set: [Pin<&dyn Watched<_>>; 4] = [one, two, its_end.as_ref(), bytes.as_ref()];
+        let came = wait_any(&mut top(), &second.me, &set, Until::default());
+        assert_eq!(came.expect("nobody ends it"), 3);
+        drop((second, from, to, room, its));
+        drains::<SHIPS>()
+    });
+    beside::<SHIPS>(move || {
+        runs(world.me(2));
+        let wrote = third.writes(&another, 1);
+        assert!(matches!(wrote, End::Done), "{wrote:?}");
+        drop((third, another));
+        drains::<SHIPS>()
+    });
+    assert_eq!(first.reads(&reader, PAGE).bytes, PAGE);
+    join_all::<SHIPS>();
+    assert_eq!(first.reads(&reader, PAGE).bytes, 1, "the new one");
+    over::<SHIPS>((first, reader, writer))
 }
 /// A long write pauses after its first page. Meanwhile it has neither the turn nor a place in the line: somebody else reads that page, and writes
 /// a byte. Then the long one goes on, beside a reader.

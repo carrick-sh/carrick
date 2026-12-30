@@ -25,7 +25,9 @@ mod arm64_cpu;
 mod call;
 mod clock;
 mod clone;
+mod epoll;
 mod errno;
+mod eventfd;
 mod fd;
 #[deny(
     missing_docs,
@@ -68,7 +70,12 @@ pub use clone::{
     Asked, ChildStack, ChosenTid, ChosenTids, CloneFlags, CloneRecord, CloneRecordLen, Makes,
     NotAsked,
 };
+pub use epoll::{
+    EpollAsks, EpollChange, EpollEvent, EpollEvents, EpollFlags, EpollRoom, EpollSize, Event,
+    EventArm, EventRecord, EventX86, TellsAgain,
+};
 pub use errno::{Errno, Refusal, or};
+pub use eventfd::{EventCount, EventFdFlags, FirstCount};
 pub use fd::{
     Access, CloseOnExec, CloseRangeFlags, Dup3Flags, Fd, FdRange, FdWord, FileCommand, OpenFlag,
     OpenFlags, PipeFlags, PipeSize,
@@ -110,8 +117,8 @@ pub use script::Script;
 pub use signal::{Does, MaskChange, Signal, SignalSet};
 pub use socket::{SocketFamily, SocketKind};
 pub use stack::{Aux, AuxKey, BEHIND, CpuCan, Ends, FirstStack};
-pub use status::{BadEnd, ExitCode, Status, WaitStatus};
-pub use usage::{InUse, Rusage, WhoseUsage};
+pub use status::{BadEnd, ChildDid, ExitCode, Status, WaitStatus};
+pub use usage::{ClockTicks, InUse, Rusage, Tms, TmsValues, WhoseUsage};
 
 /// What every container is called, until there are UTS namespaces. uname(2) and an image's `/etc/hostname` say the same.
 pub const HOST_NAME: &core::ffi::CStr = c"carrick";
