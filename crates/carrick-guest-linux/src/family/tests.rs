@@ -6081,7 +6081,7 @@ fn proc_exe_returns_gone_when_leader_exits_while_sibling_lives() {
 
                 // Leader exits while sibling `ct` still lives:
                 let leader_row = Called::as_the_first(p_pid);
-                assert_eq!(p.thread_goes(&mut at.lend(), &leader_row, Goes::ItAlone), Ok(()));
+                assert_eq!(p.takes_no_more_and_goes(&mut at.lend(), &leader_row, Goes::ItAlone), Ok(()));
                 while !p.sorts(&mut at.lend(), leader_row.row()) {}
 
                 // Dumpable exited leader -> Gone (ENOENT) for both self/sibling and another process.
@@ -6117,7 +6117,7 @@ fn proc_exe_returns_gone_when_leader_exits_while_sibling_lives() {
                     "undumpable exited leader must still return Gone for sibling"
                 );
 
-                assert_eq!(p.thread_goes(&mut at.lend(), &ct, Goes::ItAlone), Ok(()));
+                assert_eq!(p.takes_no_more_and_goes(&mut at.lend(), &ct, Goes::ItAlone), Ok(()));
                 while !p.sorts(&mut at.lend(), ct.row()) {}
                 drop(proc);
                 goes(&p, &mut at.lend(), end_of(p_pid));
