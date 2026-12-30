@@ -7,6 +7,7 @@
 //! - whether a member that has ended still counts, as long as nobody has waited for it
 //! - whether a new parent counts, if the old one has just ended
 //! - what a group hears if somebody only moves its last tie to another group
+//! - whether a member that is killed while it stands is one that stands
 //!
 //! This process is in another session than all others here. It gets the children that they leave behind, so it can wait for them.
 
@@ -356,6 +357,30 @@ fn moved_away() {
     leader.ends()
 }
 
+/// Nobody else in the group stands. So does anybody there hear of its end?
+fn killed_while_it_stands() {
+    title(b"a group with one tie. That one stands, and the member doesn't");
+    let ends = Ends::new();
+    let mut leader = Leader::new(|next| {
+        let tie = Tie::new(None);
+        a_member(tie.id, Parent::IsInTheGroup, &ends);
+        let mut status = 0u32;
+        must(call(KILL, [tie.id, SIGSTOP]));
+        must(call(WAIT4, [tie.id, &raw mut status as u64, WUNTRACED]));
+        next();
+        must(call(KILL, [tie.id, SIGKILL]));
+        must(call(WAIT4, [tie.id, &raw mut status as u64, 0]));
+        next()
+    });
+    leader.is_there();
+    let member = Member::is_ready(ends);
+    leader.goes_on(b"  the tie is killed");
+    let id = member.id;
+    member.ends();
+    ended(id, 3);
+    leader.ends()
+}
+
 /// The member's own parent is a tie, and the group has no other one. `reaps` says who gets the member: somebody who is a tie again,
 /// because it's the leader, or this process.
 fn a_new_parent(words: &[u8], reaps: bool) {
@@ -394,6 +419,7 @@ fn main(start: Start) {
     whoever_has_ended();
     one_after_the_other();
     moved_away();
+    killed_while_it_stands();
     a_new_parent(
         b"a member stands, and its parent ends, the only tie. The new parent is in another session",
         false,
