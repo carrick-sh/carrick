@@ -644,6 +644,9 @@ carrick_wire::mistakes! {
         "carrick-guest-linux family::tests::everybody_looks_who_waits_for_a_stop" says "I2: somebody waits for what is there",
         "carrick-guest-linux stops::many::two_threads_wait_for_one_stop" says "I2: somebody waits for what is there",
         "carrick-guest-linux stops::ships::two_threads_wait_for_one_stop" says "I2: somebody waits for what is there"];
+    /// A child stops, and many sleep in waits for that. The first few are woken, and whoever sent the news goes away.
+    TheOtherSleepersArentWoken => [
+        "carrick-guest-linux family::tests::all_who_sleep_look_as_a_child_stops" says "who looks as a child stops"];
     /// A child has ended, and somebody tells its parent only then that it has stopped. The end is lost.
     LateNewsHidesAnEnd => [
         "carrick-guest-linux family::tests::late_news_changes_no_end" says "an end, and then late news"];
@@ -653,9 +656,15 @@ carrick_wire::mistakes! {
     /// An orphan has stopped before it got this parent, and a wait for that doesn't find it.
     AnOrphansStopIsForgotten => [
         "carrick-guest-linux family::tests::an_heir_finds_that_an_orphan_has_stopped" says "what a wait finds"];
-    /// Many sleep in waits as orphans come. Whoever gets one looks for it twice in the same hold.
+    /// Many sleep in waits as orphans come, or as a child stops. Whoever finds one looks for it twice in the same hold.
     WhoeverGetsOneLooksTwice => [
-        "carrick-guest-linux family::tests::many_sleepers_hear_of_orphans_in_a_short_hold" says "steps in one hold"];
+        "carrick-guest-linux family::tests::many_sleepers_hear_of_orphans_in_a_short_hold" says "steps in one hold",
+        "carrick-guest-linux family::tests::a_portion_of_sleepers_is_asked_in_a_short_hold" says "steps in one hold"];
+    /// Somebody looks for a sleeper whose wait a signal has just ended, and finds a stop. The next wait that finds an end gets that.
+    AWaitGetsWhatAnotherLeft => [
+        "carrick-guest-linux family::tests::a_wait_gets_only_what_it_has_found" says "only an end is taken here",
+        "carrick-guest-linux stops::many::a_wait_beside_one_that_lost_its_sleep" says "only an end is taken here",
+        "carrick-guest-linux stops::ships::a_wait_beside_one_that_lost_its_sleep" says "only an end is taken here"];
     /// A thread sleeps in a wait for a stop. It gets an orphan that has stopped before, and sleeps on.
     ASleepingHeirHearsOnlyOfEnds => [
         "carrick-guest-linux family::tests::an_heir_finds_that_an_orphan_has_stopped" says "I2: somebody waits for what is there",

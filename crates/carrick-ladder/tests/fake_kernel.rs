@@ -14,8 +14,8 @@ use carrick_ladder::{
 };
 use carrick_machine::Noted;
 use carrick_mem::{
-    Bytes, Counted, Pool, Pooled, Ref, STEPS_IN_ONE_HOLD, Space, Sys, TakeError, Transfer,
-    UserRange, as_dyn,
+    Bytes, Counted, Pool, Pooled, Ref, STEPS_IN_ONE_HOLD, STEPS_OF_A_LOOK, Space, Sys, TakeError,
+    Transfer, UserRange, as_dyn,
 };
 use carrick_sync::{
     Alerts, At, ContainerL, Current, Drain, Ended, Errand, Gate, Law, Level, Locked, ObjectL,
@@ -860,6 +860,24 @@ fn an_objects_hold_counts_its_steps() {
         ..PLAIN
     };
     stops("an_objects_hold_counts_its_steps", TOO_LONG, || boots(it))
+}
+/// Whoever looks at those who wait at a gate has its lock all the while. So that counts too.
+#[test]
+fn a_look_counts_as_steps() {
+    let it = Test {
+        first: |row| {
+            let looks = STEPS_IN_ONE_HOLD / STEPS_OF_A_LOOK;
+            let looks = || (0..looks).for_each(|_| <Machine as Platform>::looks_at_one());
+            OBJECT.with(row.at, |_, _| looks());
+            OBJECT.with(row.at, |_, _| {
+                looks();
+                Machine::step()
+            });
+            panic!("nobody has counted them")
+        },
+        ..PLAIN
+    };
+    stops("a_look_counts_as_steps", TOO_LONG, || boots(it))
 }
 /// Whoever waits for the kernel's lock waits for all that its holder does meanwhile, also with an object.
 #[test]
