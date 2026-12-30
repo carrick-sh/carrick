@@ -1,0 +1,43 @@
+{
+  "program": "signalfd_says",
+  "arch": "x86_64",
+  "program_sha256": "c806ca8bcebbbe261b45b5061ed523ed006882c9ad5e66b51bb8db7570659826",
+  "args": [
+    "sleeps"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 75,
+  "stdout_sha256": "a5d4bffaac45921e6e817ed43d7dfe4779d8117490aecd69a92b0d39800abaf3",
+  "stdout": "a handler without SA_RESTART\n  read -4\na handler with SA_RESTART\n  read 10\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "f592eab04bc4aedd0348ba6a52602375297db84b3e9a74d4314da06b2255394a",
+    "noticed": [
+      0,
+      1,
+      3,
+      9,
+      13,
+      14,
+      24,
+      39,
+      56,
+      62,
+      200,
+      202,
+      257,
+      289
+    ],
+    "unnoticed": []
+  }
+}
