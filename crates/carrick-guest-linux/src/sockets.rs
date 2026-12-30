@@ -41,6 +41,7 @@ pub(crate) fn getpeername<S: Sys>(
         | What::Output(_)
         | What::Reading(_)
         | What::Writing(_)
+        | What::Counter(_)
         | What::File(..)
         | What::Folder(..) => Errno::ENOTSOCK,
     };

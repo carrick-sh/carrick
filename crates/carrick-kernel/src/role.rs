@@ -18,12 +18,12 @@ pub trait ThreadRole<S: Sys>: Send + Sync {
     /// [`process`](Cx::process) and its [`thread`](Cx::thread) here. For a copy, [`ForkReady::commit`](crate::ForkReady::commit)
     /// gives out both.
     fn begins(&self, _: &mut Cx<'_, S>) {}
-    /// Puts the program of a launch into its process, on the first thread, which then enters user mode. Only that one's role is
-    /// ever asked. If nothing may run, it says why.
+    /// Puts a program into its new process, on the first thread, which then enters user mode. Only that one's role is
+    /// ever asked. If nothing may run, it says why. The bytes that say what to load are gone once it is over.
     ///
     /// The vector state and the thread pointer are those after a reset when this begins, and the program begins with whatever
     /// [`Cx::extra`] makes of them here.
-    fn load(&self, cx: &mut Cx<'_, S>, what: &Launch<S>) -> Result<(), StartError>;
+    fn load(&self, cx: &mut Cx<'_, S>, payload: &Bytes<S>) -> Result<(), StartError>;
     /// Every call from every thread comes here (DOOR). `imm` is the number in the instruction.
     ///
     /// Bare: the number in the CPU's instruction, which Linux never looks at.
@@ -250,8 +250,8 @@ impl<S: Sys> Kinds<S> {
     }
 }
 
+/// What a launch asks a personality for: [`Personality::admit`].
 pub struct Launch<S: Sys> {
-    pub personality: PersonalityName,
     /// Only the personality reads it. It's gone once the program has loaded, unless a role keeps it.
     pub payload: Ref<Bytes<S>>,
     /// Standard input, output and error. `None` is an output that nobody wants. A program that writes there

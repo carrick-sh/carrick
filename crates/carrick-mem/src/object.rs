@@ -1,6 +1,7 @@
 //! What a space can map beside pages of its own: a file's, or memory that several programs share.
 use crate::{
-    Counted, ImageBytes, Map, PageNr, PageRef, Pooled, Ref, Singles, Sys, TakeError, Vacant,
+    Counted, ImageBytes, Map, NoMemory, PageNr, PageRef, Pooled, Ref, Singles, Sys, TakeError,
+    Vacant,
     frames::Nr,
     list::List,
     space::{BlockNr, Shows},
@@ -10,7 +11,6 @@ use carrick_sync::{At, Drain, Hears, Law, Level, Locked, MayAllocate, PagesL};
 use carrick_wire::{Atomics, Record, check, image::FileBytes, must, stop, wrong};
 use core::{
     marker::PhantomData,
-    mem::ManuallyDrop,
     ptr::{self, NonNull},
 };
 
@@ -95,7 +95,10 @@ impl<S: Sys, T: Atomics> LivePage<S, T> {
             stop("a page was there, and shared memory didn't take it")
         };
         if wrong!(ALivePageStays) {
-            let _stays = ManuallyDrop::new(page.clone());
+            must(
+                S::memory().frames.share(page.frame()).ok(),
+                "there is room for one more",
+            );
         }
         Ok(LivePage {
             object,
@@ -305,12 +308,13 @@ impl<S: Sys> Source<S> {
     pub(crate) fn is_there<H: Level>(&self, at: &mut At<'_, H>, before: Pages) -> bool {
         self.object.is_there(at, self.first.behind(before))
     }
-    /// The page behind so many of these, for one more, if it's everybody's and somebody has touched it. It brings none.
+    /// The page behind so many of these, if it's everybody's and somebody has touched it. It brings none, and counts nobody: the object
+    /// keeps each page for as long as it's there itself, and so does whoever has this.
     pub(crate) fn everybodys_if_there<H: Level>(
         &self,
         at: &mut At<'_, H>,
         before: Pages,
-    ) -> Option<Counted<S>> {
+    ) -> Option<Frame> {
         let first = if wrong!(ALookBeginsAtTheObjectsFirstPage) {
             PageNr(0)
         } else {
@@ -321,7 +325,7 @@ impl<S: Sys> Source<S> {
         };
         let (block, place) = BlockNr::of_page(page.nr);
         page.touched.with(at, |Touched(all), _| {
-            all.get(&block)?.slots().get(place)?.for_one_more()
+            all.get(&block)?.slots().get(place)?.frame()
         })
     }
     fn place(&self, at: Within) -> ObjectPlace {
@@ -415,10 +419,17 @@ pub(crate) struct Brings<'a, S: Sys> {
     pub pages: &'a mut Singles<S>,
     pub block: &'a mut Option<NewBlock<S>>,
 }
-/// What has to be there first.
-pub(crate) struct Lacks {
-    pub page: bool,
-    pub block: bool,
+/// Why nobody gets the page now.
+pub(crate) enum NoPage {
+    /// This has to be there first.
+    Lacks { page: bool, block: bool },
+    /// It has as many owners as a page may have.
+    NoMemory,
+}
+impl From<NoMemory> for NoPage {
+    fn from(_: NoMemory) -> Self {
+        NoPage::NoMemory
+    }
 }
 impl<S: Sys> Everybodys<'_, S> {
     /// The page, for one more. If nobody has touched it yet, it comes from `brings`. If that isn't enough, nothing has changed.
@@ -428,7 +439,7 @@ impl<S: Sys> Everybodys<'_, S> {
         self,
         at: &mut At<'_, H>,
         brings: Brings<'_, S>,
-    ) -> Result<PageRef<S>, Lacks> {
+    ) -> Result<PageRef<S>, NoPage> {
         let (block, place) = BlockNr::of_page(self.nr);
         self.touched.with(at, |Touched(all), _| {
             let there = all.get(&block);
@@ -436,14 +447,15 @@ impl<S: Sys> Everybodys<'_, S> {
             let page = slot.and_then(|slot| slot.for_one_more());
             let brings_another = wrong!(TheSecondBringsItsOwn) && brings.pages.left().0 > 0;
             if let Some(page) = page.filter(|_| !brings_another) {
-                return Ok(PageRef::Everybodys(page));
+                return Ok(PageRef::Everybodys(page?));
             }
-            let lacks = Lacks {
-                page: brings.pages.left().0 == 0,
-                block: there.is_none() && brings.block.is_none(),
-            };
-            if lacks.page || lacks.block {
-                return Err(lacks);
+            let lacks_page = brings.pages.left().0 == 0;
+            let lacks_block = there.is_none() && brings.block.is_none();
+            if lacks_page || lacks_block {
+                return Err(NoPage::Lacks {
+                    page: lacks_page,
+                    block: lacks_block,
+                });
             }
             if there.is_none() {
                 let NewBlock(room, list) = must(brings.block.take(), "it's there");
@@ -453,7 +465,7 @@ impl<S: Sys> Everybodys<'_, S> {
             let page = must(brings.pages.next(), "it's there");
             let slots = all.get_mut(&block).and_then(List::slots_mut);
             let slot = slots.and_then(|slots| slots.get_mut(place));
-            Ok(must(slot, "a block has a place for it").begins_with(page))
+            Ok(must(slot, "a block has a place for it").begins_with(page)?)
         })
     }
 }

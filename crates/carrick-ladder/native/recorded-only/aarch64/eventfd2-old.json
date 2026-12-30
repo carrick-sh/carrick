@@ -1,7 +1,7 @@
 {
   "program": "eventfd2",
   "arch": "aarch64",
-  "program_sha256": "d99c944dd35e105ef844f95819133c9befde8633b32e3098776fc0b5c4d675ff",
+  "program_sha256": "da2d44825663e3926d0f710f8bdd3441518fd476e078fa9b1b7e57d9ccb4e928",
   "args": [
     "old"
   ],
@@ -21,7 +21,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "50aa8dcad2b1c98927da39840ab7e54bd865da17e9984099d7deaa3f3aad3385",
+    "by_sha256": "19933133144abc1e2f3fdca5572f24c622b9c022d21d1954ed2f3042982924d3",
     "noticed": [
       64
     ],

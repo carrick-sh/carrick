@@ -159,6 +159,10 @@ These work, within the limits that are named, and on both CPUs unless it says ot
 
 - **`ppoll`:** The same. While it waits, the thread has the signal mask that the call brings. With a time of 0 it is EINTR if the mask lets a signal through that was waiting, and nothing is ready.
 
+- **`eventfd`, only on x86-64:** The same as `eventfd2` without a flag.
+
+- **`eventfd2`:** All of the number and its three flags, for `read`, `readv`, `write`, `writev`, `poll`, `ppoll`, `dup`, `fcntl`, `lseek`, `pread64` and `close`. A `write` has to bring exactly 8 bytes, and more than that is EINVAL too, which eventfd(2) doesn't say. In a `writev` each piece is such a write of its own. ENOSYS, and counted, for what nobody has asked real Linux yet: `fstat`, `fstatfs`, `fadvise64` and `FIONREAD`.
+
 - **`socket`:** There are no sockets yet, so every family is EAFNOSUPPORT. As on Linux, an unknown flag comes before that, and is EINVAL. So is a type that there isn't, if the family has a number below 46, which Linux could know.
 
 - **`getpeername`:** All that there is to say without sockets: EBADF if the number isn't open, or if it was opened with `O_PATH`, and ENOTSOCK for anything else.
@@ -331,6 +335,7 @@ A handler that runs ends the wait, and its action says what the program hears:
 |---|---|---|
 | `read`, `readv` from a pipe or the program's input | It's made once more | EINTR |
 | `write`, `writev` to a pipe or to an output | It's made once more | EINTR |
+| `read` and `write` of an eventfd | It's made once more | EINTR |
 | `wait4`, `waitid` | It's made once more | EINTR |
 | `poll`, `ppoll` | EINTR | EINTR |
 | `rt_sigsuspend`, `pause` | EINTR | EINTR |
@@ -874,6 +879,9 @@ Nobody has chosen these for good. Don't rely on them.
 - **How many mappings a program may have.**
   Only the machine's memory is a limit. On Linux it's 65,530 unless an administrator says otherwise (`max_map_count`), and `mmap` answers ENOMEM then. So one program that maps without end can use up the memory of the others.
 
+- **How many owners a page may have.**
+  A page counts its owners up to a limit, and so does a list of pages that a parent and its children have together. One more is refused, as if there were no memory: a touch ends the program, and a call says that there is none. No record says what Linux does then.
+
 - **How much CPU time a process may use.**
   A limit below 2^32 seconds is ENOSYS, and counted, because nobody rings when a process has worked for so long. The timers of slice 5 need that too. Linux takes it, and ends the process when the time is up.
 
@@ -985,10 +993,13 @@ Nobody has chosen these for good. Don't rely on them.
 - **`/proc/<pid>/syscall` and `/proc/<pid>/task/<tid>/syscall`.**
   Reports mode `0o100400` and size `0`. For a thread currently waiting in a system call (or for a thread reading its own `/proc/self/syscall`), formats `<nr> 0x<a0> 0x<a1> 0x<a2> 0x<a3> 0x<a4> 0x<a5> 0x<sp> 0x<pc>\n` from the thread's saved user registers; for a thread waiting outside a system call (such as a page fault or stop), formats `-1 0x<sp> 0x<pc>\n`; for a running thread, formats `running\n`; for a zombie, formats `-1 0x0 0x0\n`. On Linux 7.0 a job-control stopped thread reports 9 fields on x86-64 and `-1 0x<sp> 0x<pc>` on arm64 (job-control stops are piece 5.5). Who may read another process's file goes by the same rule as `get_robust_list`: as root, `open` succeeds and `read` returns `EPERM` when access is denied; a user who isn't root gets `EACCES` on `open` instead (later, with users).
 
+- **`/proc/<pid>/exe` and `/proc/self/exe`.**
+  Reports a symlink (`0o120777`, size `0`) to the resolved canonical path of the running ELF executable (inherited across `fork`, shared under `CLONE_VM`, updated on `execve`, and cleared when a process ends so `lstat` succeeds while `readlink`/`stat`/`open` return `ENOENT`). Following the link (`stat`, `open`, `execve`) resolves that stored path name rather than keeping a handle to the original file, so it opens whatever currently has that name; this is accurate while container images are read-only, and will need to keep the file itself once files can be renamed, removed, or mounted over (slice 6). If the canonical path exceeds 4,096 bytes, `execve` still succeeds and reading the link returns `ENAMETOOLONG`. Once a process's first thread has ended while sibling threads still live, reading `/proc/<pid>/exe` returns `ENOENT` (or `EACCES` for an undumpable process from another process). Who may read another process's link goes by the same rule as `get_robust_list` and `/proc/<pid>/syscall`, returning `EACCES` on `readlink`/`stat`/`open` (including for an undumpable zombie). `/proc/<pid>/task/<tid>/exe` is not exposed yet. Nobody has recorded a renamed or removed executable yet because our test containers run with a read-only root until writable filesystems arrive in slice 6.
+
 ## Missing, and often wanted
 
 - **Files that can be written.** A program can read the files of its image, and can't write any or
-  make a new one. Only `/proc/self`, `/proc/<pid>/stat`, `/proc/<pid>/syscall`,
+  make a new one. Only `/proc/self`, `/proc/<pid>/exe`, `/proc/<pid>/stat`, `/proc/<pid>/syscall`,
   `/proc/<pid>/task`, `/proc/<pid>/task/<tid>/stat`, and `/proc/<pid>/task/<tid>/syscall` exist
   under `/proc`, and nothing can be put into `/tmp`.
 

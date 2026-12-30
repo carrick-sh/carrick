@@ -21,7 +21,7 @@ use carrick_arch::{Arch, UserFault, UserRegs};
 use carrick_files::{MountError, Name, Writable};
 use carrick_kernel::*;
 use carrick_linux_abi::{Errno, Features, ItsMemory, LINUX, Payload, Status, ThreadName};
-use carrick_mem::{Pool, Pooled, Ref, Sys, TakeError, as_dyn};
+use carrick_mem::{Bytes, Pool, Pooled, Ref, Sys, TakeError, as_dyn};
 use carrick_sync::{Alerts, At, Drain, Top};
 use carrick_wire::{Doing, End, PersonalityName, StartError, must, wrong};
 use core::fmt::Write;
@@ -342,10 +342,10 @@ where
     pub(crate) fn thread_with_mounts(
         &'static self,
         at: &mut At<'_, Top>,
-        what: &Launch<S>,
+        payload: &Bytes<S>,
         mounts: Mounts<S>,
     ) -> Result<Ref<LinuxThread<S>>, StartError> {
-        let payload = Payload::read(&what.payload).ok_or(StartError::BadProgram)?;
+        let payload = Payload::read(payload).ok_or(StartError::BadProgram)?;
         let features = payload.first().features;
         let mounts = Ref::new(at, &self.mounts, mounts)?;
         let member = self.families.first(at)?;
@@ -353,7 +353,7 @@ where
             linux: self,
             features,
             family: process::OfProcess { member },
-            files: files::OfProcess::first(at, &self.files, &what.stdio)?,
+            files: files::OfProcess::first(at, &self.files, &[None, None, None])?,
             pipe: Default::default(),
             paths: paths::OfProcess::new(mounts),
             memory: Default::default(),
@@ -437,8 +437,8 @@ where
         let member = &self.process.family.member;
         member.runs_on(&mut cx.at, Forked { process, thread })
     }
-    fn load(&self, cx: &mut Cx<'_, S>, what: &Launch<S>) -> Result<(), StartError> {
-        let payload = Payload::read(&what.payload).ok_or(StartError::BadProgram)?;
+    fn load(&self, cx: &mut Cx<'_, S>, payload: &Bytes<S>) -> Result<(), StartError> {
+        let payload = Payload::read(payload).ok_or(StartError::BadProgram)?;
         let start = launch::begin(cx, self, &payload)?;
         *cx.regs() = UserRegs::start(start.pc, start.sp);
         Ok(())

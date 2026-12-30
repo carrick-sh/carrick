@@ -88,14 +88,13 @@ struct Row<'a, 'b, 'c> {
 impl Row<'_, '_, '_> {
     fn launch(&mut self, number: u8) -> Ref<Process<Machine>> {
         let what = Launch {
-            personality: NAME,
             payload: Bytes::new(self.at, &[number])
                 .and_then(|payload| payload.share(self.at))
                 .expect("room"),
             stdio: [None, None, None],
             image: None,
         };
-        self.kernel.launch(self.at, what).expect("a program")
+        self.kernel.launch(self.at, NAME, what).expect("a program")
     }
     fn end_of(&mut self, process: &Process<Machine>) -> End {
         let end = process.closed(self.at, self.me, Until::default());
@@ -211,8 +210,8 @@ impl ThreadRole<Machine> for Role {
     fn begins(&self, cx: &mut Cx<'_, Machine>) {
         (test().begins)(cx)
     }
-    fn load(&self, cx: &mut Cx<'_, Machine>, what: &Launch<Machine>) -> Result<(), StartError> {
-        (test().program)(cx, what.payload[0])
+    fn load(&self, cx: &mut Cx<'_, Machine>, payload: &Bytes<Machine>) -> Result<(), StartError> {
+        (test().program)(cx, payload[0])
     }
     fn syscall(&self, cx: &mut Cx<'_, Machine>, _: u16) {
         (test().call)(cx)
@@ -782,27 +781,28 @@ fn no_page_ends_while_an_object_is_locked() {
         || boots(it),
     )
 }
+/// How often this CPU has noted who has the kernel's lock.
+fn has_noted_who(cpu: CpuId) -> usize {
+    let nth = usize::try_from(cpu.0).expect("a small number");
+    let its_ring = each_cpus::<TraceRing>(|record| record.trace).nth(nth);
+    let entries = its_ring.expect("it's there").entries.iter();
+    let is_one = |entry: &&Entry| entry.event.load(Acquire) == Event::WaitsForLock as u32;
+    entries.filter(is_one).count()
+}
 /// One CPU has the kernel's lock and is through with an object, and another one waits for the kernel's lock. That one notes who has it.
 /// Nobody waits for the object.
 #[test]
 fn an_objects_lock_isnt_the_kernels() {
     static WANTS_IT: AtomicBool = AtomicBool::new(false);
     static IS_HELD: AtomicBool = AtomicBool::new(false);
-    fn waits(on: &TraceRing) -> usize {
-        let entries = on.entries.iter();
-        let is_one = |entry: &&Entry| entry.event.load(Acquire) == Event::WaitsForLock as u32;
-        entries.filter(is_one).count()
-    }
     let it = Test {
         first: |row| {
             let other = row.launch(0);
             while !WANTS_IT.load(Acquire) {
                 thread::yield_now()
             }
-            let its_ring = usize::try_from(1 - FakeCpu::cpu().id.0).expect("0 or 1");
-            let its_ring = each_cpus::<TraceRing>(|record| record.trace).nth(its_ring);
-            let its_ring = its_ring.expect("there are two");
-            let before = waits(its_ring);
+            let waiter = CpuId(1 - FakeCpu::cpu().id.0);
+            let before = has_noted_who(waiter);
             KERNELS.with(row.at, |_, at| {
                 OBJECT.with(at, |_, _| ());
                 IS_HELD.store(true, Release);
@@ -810,7 +810,7 @@ fn an_objects_lock_isnt_the_kernels() {
                     spin_loop()
                 }
                 // It has looked many times before it stands in line, and it notes that only once.
-                let noted = waits(its_ring) - before;
+                let noted = has_noted_who(waiter) - before;
                 assert_eq!(noted, 1, "how often it has noted who has the lock");
                 OBJECT.with(at, |_, at| {
                     let wanted = OBJECT.others_want_it(at);
@@ -831,6 +831,50 @@ fn an_objects_lock_isnt_the_kernels() {
         ..PLAIN
     };
     runs("an_objects_lock_isnt_the_kernels", it)
+}
+/// A thread has let go of the kernel's lock. Then a CPU without a thread has it, and the first one waits. What a CPU does between two
+/// threads belongs to nobody, so there is nobody to note. Whoever had it before isn't at it any more.
+///
+/// The other CPU sleeps for good, as in [`whoever_takes_an_objects_lock_asks_for_a_check`], and a host thread takes the lock for it.
+#[test]
+fn whoever_has_let_go_of_the_lock_hasnt_got_it() {
+    static IS_HELD: AtomicBool = AtomicBool::new(false);
+    fn has_it(other: CpuId) {
+        FakeCpu::as_if_on(other, || {
+            // SAFETY: that CPU sleeps, so nothing is held there.
+            #[expect(clippy::disallowed_methods, reason = "as if on that one's stack")]
+            let at = &mut unsafe { At::enter() };
+            KERNELS.with(at, |_, at| {
+                IS_HELD.store(true, Release);
+                // Whoever stands in line has looked many times before.
+                while !KERNELS.others_want_it(at) {
+                    spin_loop()
+                }
+            })
+        })
+    }
+    let it = Test {
+        first: |row| {
+            let me = FakeCpu::cpu().id;
+            let other = CpuId(1 - me.0);
+            while !FakeCpu::sleeps_on(other) {
+                thread::yield_now()
+            }
+            KERNELS.with(row.at, |_, _| ());
+            let before = has_noted_who(me);
+            thread::scope(|s| {
+                s.spawn(|| has_it(other));
+                while !IS_HELD.load(Acquire) {
+                    thread::yield_now()
+                }
+                KERNELS.with(row.at, |_, _| ())
+            });
+            let noted = has_noted_who(me) - before;
+            assert_eq!(noted, 0, "it has noted somebody who has let go");
+        },
+        ..PLAIN
+    };
+    runs("whoever_has_let_go_of_the_lock_hasnt_got_it", it)
 }
 
 /// First, one CPU sleeps on an alarm an hour ahead while the other sleeps with none, so the last CPU to sleep has to
@@ -1323,8 +1367,8 @@ impl ProcessRole<Machine> for ProbeRole {
     fn describe(&self, _: &mut StallReport) {}
 }
 impl ThreadRole<Machine> for ProbeRole {
-    fn load(&self, cx: &mut Cx<'_, Machine>, what: &Launch<Machine>) -> Result<(), StartError> {
-        let kind = what.payload.first().copied().expect("kind byte");
+    fn load(&self, cx: &mut Cx<'_, Machine>, payload: &Bytes<Machine>) -> Result<(), StartError> {
+        let kind = payload.first().copied().expect("kind byte");
         match kind {
             LOAD_FAILS => Err(StartError::BadProgram),
             LOAD_BLOCKS => {
@@ -1385,7 +1429,8 @@ impl ThreadRole<Machine> for ProbeRole {
                 load_code(cx, &code)
             }
             WAKE_ADMIT => {
-                let stdin = what.stdio[0].as_ref().expect("waker stdin");
+                let stdin = self.stdio.with(&mut cx.at, |all, _| all.0[0].clone());
+                let stdin = stdin.expect("waker stdin");
                 let mut to = Transfer::new(&cx.space, one_byte_range());
                 let n = stdin
                     .read(&mut cx.at, &cx.me, &mut to, Until::default())

@@ -24,7 +24,7 @@ fn is_ready() -> Result<bool, String> {
     use carrick_bare::HangLimit;
     use carrick_ladder::{
         named,
-        plant::{build_tests, every_mistake, run_built},
+        plant::{Told, build_tests, every_mistake, run_built},
         programs::TargetArch,
         reach::{Change, Rule, Tree, Why, git},
         ready::{
@@ -242,7 +242,11 @@ fn is_ready() -> Result<bool, String> {
                     Err(why) => return vec![format!("no busy processes: {why}")],
                 };
                 wrong = again_and_again(&tests, OFTEN, |(test, case)| {
-                    run_built(&binaries, test, None, case, &cargo, &[], LIMIT.time())
+                    let told = Told {
+                        case,
+                        ..Told::default()
+                    };
+                    run_built(&binaries, test, told, &cargo, &[], LIMIT.time())
                 })
             }
             if programs.is_empty() {

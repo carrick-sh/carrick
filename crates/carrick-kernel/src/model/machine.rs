@@ -5,7 +5,10 @@
 use super::platform::{Loom, Seat, cpu, join, top};
 use crate::{
     Add, CpuSet, Cx, Ground, Kernel, Owners, Process, Requests, Scheduler, ThisCpu, Thread,
-    ThreadId, drain_here, time::Times, trace::count,
+    ThreadId, drain_here,
+    process::{Got, Want},
+    time::Times,
+    trace::count,
 };
 use carrick_arch::*;
 use carrick_mem::{Memory, Note, Pocket, PocketSize, Ref, Sys};
@@ -495,6 +498,13 @@ pub fn reply(cpu: usize, slot: SlotId, answer: Reply) {
 pub fn is_empty<const SHIPS: bool>(process: &Process<Loom<SHIPS>>) -> bool {
     let census = &process.container().census;
     census.try_now(&mut top(), &()).is_some()
+}
+/// How it has ended, once its last thread has left.
+pub fn has_closed<const SHIPS: bool>(process: &Process<Loom<SHIPS>>) -> Option<carrick_wire::End> {
+    match process.members.try_now(&mut top(), &Want::Closed)? {
+        Got::Closed(end) => Some(end),
+        Got::Sole(_) | Got::Loaded(_) => panic!("it asked for the end"),
+    }
 }
 /// Nobody has ended this thread.
 pub fn goes_on<const SHIPS: bool>(thread: &Thread<Loom<SHIPS>>) -> bool {

@@ -261,9 +261,11 @@ carrick_wire::mistakes! {
         says "ppoll lets the signal through: true"];
     /// A handler with `SA_RESTART` runs in the middle of a `read`, and that answers EINTR. Most programs don't expect it.
     RestartIsForgotten => ["carrick-ladder cuts::a_handler_decides_what_a_call_answers" says "read, with SA_RESTART",
-        "carrick-ladder meetings::a_read_of_the_input_goes_on_beside_a_signal" says "the thread hears of it, and its read goes on (BehindAHandler)"];
+        "carrick-ladder meetings::a_read_of_the_input_goes_on_beside_a_signal" says "the thread hears of it, and its read goes on (BehindAHandler)",
+        "carrick-ladder eventfds::a_handler_ends_a_sleep_at_an_eventfd" says "with SA_RESTART, it reads: true"];
     /// A handler without `SA_RESTART` runs in the middle of a `read`, and that sleeps on. So Ctrl-C ends no prompt.
-    EveryCallIsMadeAgain => ["carrick-ladder cuts::a_handler_decides_what_a_call_answers" says "read, without SA_RESTART"];
+    EveryCallIsMadeAgain => ["carrick-ladder cuts::a_handler_decides_what_a_call_answers" says "read, without SA_RESTART",
+        "carrick-ladder eventfds::a_handler_ends_a_sleep_at_an_eventfd" says "without SA_RESTART, it reads: true"];
     /// `rt_sigsuspend` is made again behind a handler with `SA_RESTART`. The signal has gone by then, and nothing wakes the program.
     ASleepGoesOnBehindItsHandler => ["carrick-ladder cuts::a_child_ends_and_its_parent_wakes" says "with SA_RESTART"];
     /// Two signals come at once, and the handler of the second one says whether the call is made again.
@@ -370,11 +372,11 @@ carrick_wire::mistakes! {
     /// A handler comes without `SA_RESTORER`, and goes back to whatever its action says all the same. On x86-64 it should never run.
     EveryActionHasARestorer => ["carrick-ladder cases_that_run_already" says "way_back: not as on Linux"];
     /// A child has a copy of its parent's memory, and nobody says where the page is in there that a handler goes back to.
-    AChildHasNoWayBack => [
-        "carrick-ladder cases_that_run_already" says "each program has one from its start"] only_on "aarch64";
+    AChildHasNoWayBack => ["carrick-ladder cases_that_run_already"
+        says "way_back: the kernel gives up: each program has one from its start"] only_on "aarch64";
     /// The same for a program that has taken another one's place.
-    ANewProgramHasNoWayBack => [
-        "carrick-ladder cases_that_run_already" says "each program has one from its start"] only_on "aarch64";
+    ANewProgramHasNoWayBack => ["carrick-ladder cases_that_run_already"
+        says "way_back: the kernel gives up: each program has one from its start"] only_on "aarch64";
     /// A program has moved the page where its handlers go back to, and the next handler goes to the old place, where nothing is.
     AMovedWayBackIsForgotten => [
         "carrick-ladder cases_that_run_already" says "moved_way_back: not as on Linux"] only_on "aarch64";
