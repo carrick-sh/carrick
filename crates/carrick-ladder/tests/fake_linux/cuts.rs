@@ -104,6 +104,8 @@ fn a_stop_gives_a_signal_to_a_call_that_holds_it_back() {
         "cuts::a_stop_gives_a_signal_to_a_call_that_holds_it_back",
         || {
             let mut one = OneByOne::new();
+            // One of the calls has a time of its own, and that mustn't pass before the parent has done its steps.
+            one.host.stop_the_clock();
             for call in calls {
                 let mut all = Family::new();
                 let first = all.handler(|_| ());
