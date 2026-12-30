@@ -4,7 +4,7 @@
 //! woken first. Linux's `epoll` is one, and a port of another personality would be a second one (`SLICE5.md`, 5.7).
 //!
 //! **The gate of a thing is the one truth.** An entry waits there as an object. A grant says only "look", because it may be old by the time that
-//! it's heard. [`List::moves`] looks, and is the only function that moves an entry. It's right whoever calls it and however often.
+//! it's heard. `List::moves` looks, and is the only function that moves an entry. It's right whoever calls it and however often.
 //!
 //! **Out of the line, an entry waits at all gates of its thing for something. In line, it waits at one that still says something, until that
 //! says nothing any more.** So a lookout shows something exactly as long as something in it is there, and can be watched itself.
@@ -120,7 +120,7 @@ pub enum After {
     Stays,
     /// It leaves the line until something newer comes.
     WaitsForNewer,
-    /// It leaves the line, and nothing counts until somebody [asks for it anew](Lookout::asks_anew).
+    /// It leaves the line, and nothing counts until somebody [asks for it anew](Turn::asks_anew).
     WaitsToBeAsked,
 }
 /// What becomes of an entry in line if its thing has nothing any more.
@@ -351,7 +351,7 @@ impl<K: Kind<S>, S: Sys> Default for Lookouts<K, S> {
         }
     }
 }
-/// See above. Its entries hold it, so it has to [end](Self::loses_a_few) before it goes.
+/// See above. Its entries hold it, so it has to [end](Self::ends) before it goes.
 pub struct Lookout<K: Kind<S>, S: Sys> {
     from: &'static Lookouts<K, S>,
     /// Whoever takes something out, or changes what is watched.
