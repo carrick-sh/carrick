@@ -156,7 +156,7 @@ pub const RUN: [Part; 12] = [
     },
     // It took the part with `line` to its limit. Alone it takes six minutes.
     Part {
-        files: &[ladder("exec"), ladder("slice3")],
+        files: &[ladder("exec"), ladder("slice3"), ladder("stress")],
         long: &[],
         libraries: &[],
     },
@@ -350,6 +350,7 @@ pub const NO_MACHINE: &[TestFile] = &[
     ladder("fake_cpu"),
     ladder("fake_kernel"),
     ladder("fake_linux"),
+    ladder("fake_lookout"),
     ladder("fake_memory"),
     ladder("fake_pipe"),
     ladder("fake_programs"),

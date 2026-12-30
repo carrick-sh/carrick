@@ -1,0 +1,42 @@
+{
+  "program": "vforkpid",
+  "arch": "x86_64",
+  "program_sha256": "ecf6850e898c70bb0d9e2271fec2a3e35d6a36b34f183cc332b87111151f2174",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 197,
+  "stdout_sha256": "c03b67d348ab46e546f6c1d48891e482ac942551a833e6eabbb6629789a6f1aa",
+  "stdout": "vfork_child_created=true\nvfork_child_reaped=true\ngetpid_stable_after_vfork=true\nkill_getpid_after_vfork_rc_zero=true\nkill_getpid_after_vfork_not_esrch=true\nkill_getpid_after_vfork_handler_ran=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "2f7e1eac62ff8277f98b8e493feb03ffd27bbd5872cc14c81ee3733a4e5eb790",
+    "noticed": [
+      1,
+      7,
+      9,
+      10,
+      13,
+      39,
+      56,
+      61,
+      62,
+      158
+    ],
+    "unnoticed": [
+      11,
+      12,
+      14,
+      131,
+      218
+    ]
+  }
+}

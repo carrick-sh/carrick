@@ -464,7 +464,8 @@ impl<S: Sys> Kernel<S> {
 mod tests {
     use super::*;
     use carrick_sync::{
-        AlarmIs, Drain, DrainList, Keep, MaySleep, Node, Observer, Platform, RawLock, Spin, Timers,
+        AlarmIs, ChangeL, Drain, DrainList, Keep, MaySleep, Node, Observer, Platform, RawLock,
+        Spin, Timers,
     };
     use core::{
         cell::{Cell, UnsafeCell},
@@ -522,7 +523,7 @@ mod tests {
                 unreachable!("somebody asks for a clock")
             }
             fn time_was_set(_: &Timers<Alone>, _: AlarmIs) {}
-            fn pauses_in_a_wait(_: &mut At<'_, Top>) {}
+            fn pauses_in_a_wait(_: &mut At<'_, ChangeL>) {}
             fn try_again(_: u32) -> bool {
                 false
             }

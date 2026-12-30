@@ -116,6 +116,12 @@ carrick_wire::mistakes! {
     AnyoneMayOnlyBuild => ["carrick-ladder whoever_only_builds_has_no_machine" says "nobody hears of it"];
     /// The runner takes the list's word for it. So a test that starts a machine runs beside others, and each disturbs the others' counts.
     ABuildMayHaveAMachine => ["carrick-ladder a_build_with_a_machine_is_refused" says "a machine goes unnoticed"];
+    /// The runner starts one machine more than it may. On Linux two tests share the CPUs that each wants to itself.
+    OneMachineTooMany => ["carrick-ladder only_so_many_machines_run_at_once" says "a machine too many"];
+    /// A test needs CPUs that run at the same moment, or has a short limit of its own, and two others with a machine run beside it.
+    AnybodyHasNeighbours => ["carrick-ladder some_have_the_host_to_themselves" says "somebody runs beside it"];
+    /// Every host runs three tests with a machine at once, and nobody has measured that but on a Mac.
+    ThreeMachinesAnywhere => ["carrick-ladder only_a_mac_runs_several_machines" says "how many run at once on linux"];
     /// The runner lets two builds run beside each other. The second waits for the first one's folder, inside its own limit.
     BuildsMeet => ["carrick-ladder builds_never_meet" says "two builds at once"];
     /// The builds start after all others. They go one at a time, so in the end everybody waits for the last ones.
@@ -328,6 +334,8 @@ carrick_wire::mistakes! {
     /// a part of the product, and what those tests notice is left out.
     AnyModuleShips => ["carrick-ladder reach::tests::a_change_reaches_what_it_touches"
         says "after a change of ", "carrick-ladder reach::tests::a_helper_reaches_whoever_tests_with_it" says "is left out"];
+    /// A test has moved to another package, and nobody says that a mistake still looks for it at the old place.
+    AnyNameIsATest => ["carrick-ladder reach::tests::a_mistake_names_a_test_that_is_there" says "one that a macro makes is there"];
     /// The models of one crate have a file in them that belongs to another one's tests. It changes, and only those tests count.
     NobodyBorrowsATest => ["carrick-ladder reach::tests::a_change_reaches_what_it_touches"
         says "after a change of crates/carrick-lends/tests/lent.rs",
@@ -762,6 +770,8 @@ carrick_wire::mistakes! {
     MemoryNeverRunsOut => ["carrick-ladder who_listens_can_take_something_away" says "it had no memory"] only_on "x86_64";
     /// Whoever listens says that a child was killed, and it goes on.
     NobodyIsKilled => ["carrick-ladder who_listens_can_take_something_away" says "it was killed"] only_on "x86_64";
+    /// A child is killed, its container ends because of that, and whoever killed it can't say so any more. Then nobody was killed.
+    ACutKillTookNothing => ["carrick-ladder a_container_may_end_before_whoever_kills_says_so" says "it was killed"] only_on "x86_64";
     /// Whoever listens lets the call through that he has to refuse.
     NobodyIsRefused => ["carrick-ladder who_listens_can_refuse_a_call" says "it was refused"] only_on "x86_64";
     /// Whoever listens keeps a program's input to himself. It finds the null device, and says something else than its record.

@@ -3,7 +3,7 @@
 //!
 //! Nobody ever sleeps. A thread that is told something before it has left its CPU only reads it later.
 use super::*;
-use crate::{Alert, DrainList, MaySleep, ObjectL, RawLock};
+use crate::{Alert, ChangeL, DrainList, MaySleep, ObjectL, RawLock};
 use std::{
     boxed::Box,
     cell::{Cell, UnsafeCell},
@@ -75,7 +75,7 @@ unsafe impl Platform for Alone {
         unreachable!("somebody asks for a clock")
     }
     fn time_was_set(_: &Timers<Alone>, _: AlarmIs) {}
-    fn pauses_in_a_wait(_: &mut At<'_, Top>) {}
+    fn pauses_in_a_wait(_: &mut At<'_, ChangeL>) {}
     fn try_again(_: u32) -> bool {
         false
     }
@@ -329,6 +329,60 @@ fn a_walk_goes_on_where_it_stopped() {
     assert_eq!(met as usize, looked_at, "looks at each of them once");
     assert!(last.as_ref().goes(), "it's woken");
     for (_, one) in (all.iter().enumerate()).filter(|(nr, _)| !gone.contains(nr)) {
+        one.is_told();
+        assert!(!one.as_ref().goes(), "nobody has woken it")
+    }
+}
+
+/// Two sleep in each of two tables, and somebody waits for each one's turn. One hold walks along both, and may look at three.
+#[test]
+fn two_walks_share_what_a_hold_may_look_at() {
+    const AT_ONCE: u32 = 3;
+    const NOBODYS: Wants = Wants::Sleeps(2);
+    let tables = Kept::new([(); 2].map(|()| Table::new(Turned::new())));
+    // SAFETY: the gates go last, when nobody waits any more.
+    let [one, other]: &'static [Table; 2] = unsafe { &*ptr::from_ref(&*tables) };
+    let all = Kept::new([(); 6].map(|()| Sleeper::new()));
+    for (table, its) in [one, other].into_iter().zip(all.chunks(3)) {
+        table.with(&mut top(), |it, _| it.turn_held = true);
+        let wants = [Wants::Turn, Wants::Sleeps(1), Wants::Sleeps(1)];
+        for (one, want) in its.iter().zip(wants) {
+            assert!(one.as_ref().waits(table, want), "it waits")
+        }
+    }
+    let meets = |_: &Turned, want: &Wants| match want {
+        want if *want == NOBODYS => Meets::This(NOBODYS),
+        Wants::Sleeps(_) | Wants::Turn => Meets::NotThis,
+    };
+    let walk = |sides: &[(Side, Begins)]| {
+        let mut ends = Vec::new();
+        let n = looks(|| {
+            one.hold_two(other, &mut top(), AT_ONCE, |both| {
+                for (side, from) in sides {
+                    let mut left = ToFind { wakes: 1, moves: 0 };
+                    ends.push(both.walk(*side, *from, &mut left, meets))
+                }
+            })
+        });
+        (n, ends)
+    };
+    let front = Begins::AtTheFront;
+    let alone = walk(&[(Side::One, front)]);
+    assert_eq!(
+        alone,
+        (2, [Walked::ToItsEnd].into()),
+        "a walk looks at the line"
+    );
+    let first = walk(&[(Side::One, front), (Side::Other, front)]);
+    let ends = [Walked::ToItsEnd, Walked::NotAll];
+    assert_eq!(first, (AT_ONCE, ends.into()), "looks of the first hold");
+    let second = walk(&[(Side::Other, Begins::WhereItStopped)]);
+    assert_eq!(
+        second,
+        (1, [Walked::ToItsEnd].into()),
+        "looks of the second hold"
+    );
+    for one in all.iter() {
         one.is_told();
         assert!(!one.as_ref().goes(), "nobody has woken it")
     }

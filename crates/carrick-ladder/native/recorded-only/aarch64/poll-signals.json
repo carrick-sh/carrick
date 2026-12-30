@@ -1,7 +1,7 @@
 {
   "program": "poll",
   "arch": "aarch64",
-  "program_sha256": "930aaf421cb4e3a23bf118130d328e133026ead0497d3ebe4b7ee1913ced4afc",
+  "program_sha256": "d7c906cab260fc893d1ce57b7eab743b9e0cfa2351ef0ae2a79885531c0ff2fa",
   "args": [
     "signals"
   ],

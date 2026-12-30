@@ -685,6 +685,8 @@ fn silences(call: Call, args: [u64; 3]) -> bool {
         Call::Brk | Call::Mmap => false,
         // There is nobody else to add something, so a `read` of it could wait for ever, and a `write` too.
         Call::Eventfd | Call::Eventfd2 => true,
+        // Nobody gives them a time here, so one that finds nothing would sleep for ever.
+        Call::Select | Call::Pselect6 => true,
         // They change nothing that the program needs: 0 is the null device, so `read` brings no bytes.
         Call::Read | Call::Readv | Call::Write | Call::Writev | Call::Dup => false,
         // It came without a path, so it can't become anything.
@@ -771,8 +773,6 @@ fn silences(call: Call, args: [u64; 3]) -> bool {
         Call::RtSigtimedwait
         | Call::RtSigqueueinfo
         | Call::RtTgsigqueueinfo
-        | Call::Select
-        | Call::Pselect6
         | Call::EpollCreate
         | Call::EpollCreate1
         | Call::EpollCtl

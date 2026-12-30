@@ -1,0 +1,37 @@
+{
+  "program": "killfault",
+  "arch": "aarch64",
+  "program_sha256": "8bbbb4c49700533fda8b7428b078a0d894221d9b63eb44f79e8a75e0158b9ebf",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 171,
+  "stdout_sha256": "286bc62678972481dbd256edf42d0f53cdadb15e76883e82d74474acf6ccbb49",
+  "stdout": "kill ignored fault signals\n  sig 4\n  kill ret 0\n  sig 5\n  kill ret 0\n  sig 6\n  kill ret 0\n  sig 7\n  kill ret 0\n  sig 8\n  kill ret 0\n  sig 11\n  kill ret 0\n  child_exited 0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "66e241083b917d41c99e3d6380280e488ddda4b6f7b08b46bdd7f30369b65e64",
+    "noticed": [
+      56,
+      57,
+      59,
+      63,
+      64,
+      124,
+      129,
+      134,
+      172,
+      220,
+      260
+    ],
+    "unnoticed": []
+  }
+}
