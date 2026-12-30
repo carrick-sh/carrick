@@ -1,7 +1,7 @@
 {
   "program": "epoll_line",
   "arch": "aarch64",
-  "program_sha256": "aff5e64fd373c6cd52ec01c10f9aba0a98530c115039b295abfb984bc52076c4",
+  "program_sha256": "4b21f7d6d277f926af00de5eeb404e9bf7c03ca2e323c915d5ccaadcd6a90442",
   "args": [
     "threads"
   ],
@@ -21,7 +21,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "c8efcd79b1dd0a09273859892a1fca99528ee65af4efe370327c66fbe91b2346",
+    "by_sha256": "8a19684aefa3113a470dcb0fd449bae48b3274657f899e92c4ddc0b34cfba60e",
     "noticed": [
       20,
       21,

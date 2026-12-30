@@ -262,7 +262,8 @@ impl<S: Sys> Observer<Members<S>> for Job<S> {
 }
 impl<S: Sys> Observer<Census<S>> for Job<S> {
     type Ref = Ref<Self>;
-    fn granted(this: &Ref<Self>, at: &mut At<'_, Drain>, end: End) {
+    fn granted(this: &Ref<Self>, at: &mut At<'_, Drain>, end: Option<End>) {
+        let end = must(end, "a job waits for a process that never came");
         let failed = this.now.with(at, |now, _| now.news);
         Job::over(this, at, failed.unwrap_or(News::Ended(end)))
     }
