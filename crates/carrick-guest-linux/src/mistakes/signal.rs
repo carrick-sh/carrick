@@ -250,6 +250,9 @@ carrick_wire::mistakes! {
     ASleepOverWhatWaits => [
         "carrick-kernel model::sleeps::many::a_child_ends_beside_a_sleep" says "a thread sleeps for ever",
         "carrick-ladder cuts::a_child_ends_and_its_parent_wakes" says "before its parent's sleep"];
+    /// A process stops in the middle of `rt_sigsuspend` and goes on. A signal that only the call's mask holds back came meanwhile, and its handler
+    /// doesn't run until something else ends the call.
+    AStopKeepsTheMaskOfACall => ["carrick-ladder cuts::a_stop_gives_a_signal_to_a_call_that_holds_it_back" says "nobody has come to place 1"];
     /// Behind `rt_sigsuspend` and its handler a program still holds back what it said for its sleep. A shell then takes the next SIGCHLD while it
     /// looks at its list of jobs.
     TheOldMaskIsLost => [

@@ -78,16 +78,16 @@ impl Family {
         self.asks_about(Waits::Poll(FOR_EVER), all, bytes(ready))
     }
 }
-fn has_two_pipes(all: &mut Family) {
+pub(super) fn has_two_pipes(all: &mut Family) {
     all.pipes(OWN, 0, [FROM, TO]);
     all.pipes(OWN, 0, [OUT_OF, INTO])
 }
 /// The one that says so has the only CPU, and nobody takes that away. So it's asleep before whoever waits for it here goes on.
-fn is_about_to_sleep(all: &mut Family) {
+pub(super) fn is_about_to_sleep(all: &mut Family) {
     all.moves(WRITE, [SAYS, 1], FAR, bytes(1))
 }
 /// A child that says that it's about to sleep, and does.
-fn forks_a_sleeper(all: &mut Family, sleeper: Begin) {
+pub(super) fn forks_a_sleeper(all: &mut Family, sleeper: Begin) {
     all.pipes(OWN, 0, [HEARS, SAYS]);
     all.forks(sleeper, 2);
     all.moves(READ, [HEARS, 1], FAR, bytes(1))
@@ -489,6 +489,57 @@ fn a_stop_leaves_the_time_of_a_poll_as_it_was() {
             stop(machine.one.host)
         },
     )
+}
+/// A process stops one second after its `ppoll` of five began, and stands for two or for seven. Then it goes on, and the call has four seconds left: the
+/// time stands still with the process *(record: `stopmatrix-clocks`)*. If a handler comes meanwhile, the call ends with EINTR as the process goes on, and
+/// says that four are left: Linux 6.12 had 1.69 s of 2 for a stop of 0.6 after 0.3 (asked in Docker).
+#[test]
+fn a_stop_holds_up_the_time_of_a_ppoll() {
+    alone("poll_lists::a_stop_holds_up_the_time_of_a_ppoll", || {
+        let mut machine = InTime::new(1);
+        for (stands, handler_comes) in [(2, false), (7, false), (2, true), (7, true)] {
+            let name = format!("it stands for {stands} seconds, with a handler: {handler_comes}");
+            let (answer, left) = match handler_comes {
+                true => (Errno::EINTR.into(), [4, 0]),
+                false => (bytes(0), [0, 0]),
+            };
+            machine.next_second();
+            let mut all = Family::new();
+            let handler = all.handler_marks(HANDLED, 1);
+            let sleeper = all.here();
+            is_about_to_sleep(&mut all);
+            all.asks_about(Waits::Ppoll(5, left), &[one(OUT_OF, IN, NOTHING)], answer);
+            all.ends();
+            let begins = all.here();
+            has_two_pipes(&mut all);
+            all.catches(USR1, handler, SA_RESTART, 0);
+            forks_a_sleeper(&mut all, sleeper);
+            all.comes_to(FIRST);
+            all.does([KILL, 2, Signal::SIGSTOP.get().into()]);
+            all.waits_for_a_stop(2, stopped_by(Signal::SIGSTOP));
+            all.comes_to(SECOND);
+            if handler_comes {
+                all.does([KILL, 2, number(USR1)])
+            }
+            all.does([KILL, 2, Signal::SIGCONT.get().into()]);
+            all.waits_for_a_good_one(2);
+            all.ends();
+            let places = [(FIRST, Ticks(HZ)), (SECOND, Ticks(stands * HZ))];
+            let (_, gaps) = (machine.one).goes_through_in_time(&all, begins, &places);
+            let job = machine.one.ran;
+            machine.now += (1 + stands) * HZ;
+            assert_eq!(gaps, Gaps::NONE, "{name}");
+            if !handler_comes {
+                machine.passes(4 * HZ - 1);
+                somebody_comes(&mut machine.one);
+                assert!(!machine.has_ended_well(job), "{name}: a tick too early");
+                machine.passes(1);
+                somebody_comes(&mut machine.one)
+            }
+            assert!(machine.has_ended_well(job), "{name}: how the parent ended")
+        }
+        stop(machine.one.host)
+    })
 }
 /// Somebody is killed while it sleeps at several descriptors, one of them listed twice. Nothing of it is left: [`stop`] looks.
 #[test]

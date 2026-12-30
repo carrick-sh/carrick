@@ -147,13 +147,13 @@ As in slice 2: an unwritten *case* of a call answers ENOSYS and counts as `Unkno
 
 ### 3.4 How each wait is cut short
 
-**This table is the contract between the pieces.** Whoever writes a wait gives it one of four kinds (`Cut`, `signal.rs`), and does nothing else about signals. The first two columns have records for every call that is named *(record: `cut_short`, `several_signals`, and the programs of each call)*. The third has its record in `stopmatrix`. `Anew` and `EvenByAStop` come with 5.5. The other two are there.
+**This table is the contract between the pieces.** Whoever writes a wait gives it one of four kinds (`Cut`, `signal.rs`), and does nothing else about signals. The first two columns have records for every call that is named *(record: `cut_short`, `several_signals`, and the programs of each call)*. The third has its record in `stopmatrix`. What is made again says so beside its `Cut` (`BehindAStop`). `EvenByAStop` comes with `rt_sigtimedwait`.
 
 | Kind | Calls | After a handler with `SA_RESTART` | After one without | After a stop and a continue without a handler |
 |---|---|---|---|---|
 | **`Restarts`** | `read` and `write` of a pipe, `wait4`, `waitid`, `futex` without a time, `read` and `write` of an eventfd, `read` of a timerfd and of a signalfd | It's made again | EINTR | It goes on |
 | **`Interrupted`** | `nanosleep`, `clock_nanosleep`, `futex` with a time, `poll`, `pause` | EINTR | EINTR | It goes on, with its old deadline |
-| **`Anew`** | `ppoll`, `select`, `pselect6`, `rt_sigsuspend` | EINTR | EINTR | It's made again, with the time that was left |
+| **`Interrupted`, with `BehindAStop::IsMadeAgain`** | `ppoll`, `select`, `pselect6`, `rt_sigsuspend` | EINTR | EINTR | It's made again, with the time that was left |
 | **`EvenByAStop`** | `epoll_wait`, `epoll_pwait`, `epoll_pwait2`, `rt_sigtimedwait` | EINTR | EINTR | EINTR |
 | no kind: it hears a kill and nothing else | a parent in `vfork`; a page fault; the wait for a sleeping lock of the kernel | the handler runs when it's over | the same | it stops when it's over, and not at all if a SIGCONT comes before that *(record for `vfork`: `stop_threads-vfork`)* |
 
@@ -698,12 +698,12 @@ impl<S: Sys> Cx<'_, S> {
 | Kind | After a mere stop |
 |---|---|
 | `Restarts` and `Interrupted` | The thread tries again inside the call, with the old deadline. A `futex` that was moved meanwhile is back at its first number *(record: `futex_requeue stopped`)* |
-| `Anew`, which is new: `rt_sigsuspend`, `ppoll`, `pselect6`, `select` | It's made again from the start, behind whatever its old mask lets through |
+| `BehindAStop::IsMadeAgain`: `rt_sigsuspend`, `ppoll`, and `pselect6` and `select` once they are there | It's made again from the start, behind whatever its old mask lets through |
 | `EvenByAStop` | EINTR, and that is decided before it stands. A signal that comes while it stands isn't this call's any more: it waits for the next one *(asked, for 5.4)* |
 
-- **`Anew` explains three things that looked odd.** The handler of a signal that only the call's own mask blocks runs after the stop, and the call still waits. The time that it stood doesn't count, because the call writes back what is left and begins with that. And a signal that the call's mask lets through still ends it with EINTR, because the first look after the stop goes by that mask.
+- **That explains three things that looked odd.** The handler of a signal that only the call's own mask blocks runs after the stop, and the call still waits. The time that it stood doesn't count, because the call writes back what is left and begins with that. And a signal that the call's mask lets through still ends it with EINTR, because the first look after the stop goes by that mask.
 - **If `ppoll` or a `select` can't write what is left, it answers EINTR** instead *(asked: `stop_short ppoll`)*. Otherwise it would begin with its whole time again, and a program that is stopped often enough would never come to its end.
-- **A sleep writes what is left before it stands,** so the time that it stands isn't in there. If it can't write, it ends with EFAULT, and the thread stands on its way out. If a handler ends it after the stop, it doesn't write again.
+- **A sleep writes what was left before it stood,** so the time that it stands isn't in there. If it can't write, it ends with EFAULT. Linux writes before the process stands, and we do once it goes on (`docs/linux.md`). If a handler ends it after the stop, it doesn't write again.
 - **A `write` that has put some bytes into a pipe** answers how many, as for any signal.
 
 **Signals while a process has to stand.** All but SIGKILL wait, also one that would end it. A second stop signal waits too, and SIGCONT takes it back.
@@ -763,7 +763,7 @@ On Linux the child sends its SIGCHLD for a continue itself, once it runs, and a 
 |---|---|---|
 | a | `Halt`, `stands_still` and the model `halts` | the model |
 | b | A process stops and goes on, and its parent hears of it: `wait4`, `waitid`, SIGCHLD | `kill stopped`, `wait4 signals`, `stops_and_conts`, `stop_news`, `stop_heir`, `nanosleep stopped`. With the letter T of layer e also `stop_threads`, `stop_threads waits`, `stop_threads vfork` and `stop_short` |
-| c | What becomes of each call | `stop_short ppoll`, and `stopmatrix` for the calls that are there |
+| c | What becomes of each call | `stop_short ppoll`. The three parts of `stopmatrix` also ask `pselect6`, `select`, `epoll` or the letter T, and come with the last of those. Until then each call has a test on the fake CPU |
 | d | Orphaned groups | `orphaned_group`, `stop_short tie`, `sigstopjobcontrol` |
 | e | The letter T in `/proc`, on top of 5.10's `stat` | `proclife`, `killpgz` |
 

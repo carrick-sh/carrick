@@ -183,8 +183,39 @@ pub(crate) fn waits<S: Sys, T>(
     cx: &mut Cx<'_, S>,
     me: &LinuxThread<S>,
     cut: Cut,
-    mut once: impl FnMut(&mut Cx<'_, S>) -> Result<T, NotYet>,
+    once: impl FnMut(&mut Cx<'_, S>) -> Result<T, NotYet>,
 ) -> Result<T, Early> {
+    waits_unless_it_stands(cx, me, (cut, BehindAStop::GoesOn), once).map_err(|end| match end {
+        OrStood::Early(why) => why,
+        OrStood::Stood => stop("only a call that is made again ends with a stop"),
+    })
+}
+/// What a call does once its process stood in the middle of it, and goes on.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BehindAStop {
+    /// It waits on.
+    GoesOn,
+    /// It ends there with [`OrStood::Stood`], because its caller has something to do before it's made again.
+    IsMadeAgain,
+}
+/// Why a wait has ended without what it waited for.
+pub(crate) enum OrStood {
+    Early(Early),
+    /// Its process stood and goes on, and no signal ends the call.
+    Stood,
+}
+impl<Why: Into<Early>> From<Why> for OrStood {
+    fn from(why: Why) -> Self {
+        OrStood::Early(why.into())
+    }
+}
+/// [`waits`], for a call that says what it does behind a stop.
+pub(crate) fn waits_unless_it_stands<S: Sys, T>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    (cut, behind): (Cut, BehindAStop),
+    mut once: impl FnMut(&mut Cx<'_, S>) -> Result<T, NotYet>,
+) -> Result<T, OrStood> {
     loop {
         let mut end = once(cx);
         if let Err(NotYet::Ended(Ended::Attention(_))) = end
@@ -194,7 +225,7 @@ pub(crate) fn waits<S: Sys, T>(
         }
         match end {
             Ok(got) => return Ok(got),
-            Err(NotYet::Early(why)) => return Err(why),
+            Err(NotYet::Early(why)) => return Err(why.into()),
             Err(NotYet::Ended(Ended::Killed(why))) => return Err(why.into()),
             Err(NotYet::Ended(Ended::TimedOut)) => stop("no call has a time limit yet"),
             Err(NotYet::Ended(Ended::Attention(_))) => {}
@@ -202,28 +233,33 @@ pub(crate) fn waits<S: Sys, T>(
         match next_for_a_wait(cx, me)? {
             Awake::Ends(signal) => {
                 leaves_no_core(cx, me, signal);
-                return Err(Early::Dying);
+                return Err(Early::Dying.into());
             }
             // It runs on the way out, over the call as it stands then.
-            Awake::Runs(then) => return Err(cut.answers(then)),
+            Awake::Runs(then) => return Err(cut.answers(then).into()),
+            Awake::Stood if behind == BehindAStop::IsMadeAgain => return Err(OrStood::Stood),
             // Another thread of the process was faster, and nothing has happened to this one. Or all of them stood, and go on.
-            Awake::Nothing => {}
+            Awake::Stood | Awake::Nothing => {}
         }
     }
 }
 /// What a thread goes on with after its look, once it needn't stand any more.
 enum Awake {
     Nothing,
+    /// The same, and the thread stood before that.
+    Stood,
     Ends(Signal),
     Runs(Then),
 }
 /// What a wait hears of a signal. The thread takes its alert before each look, so whoever tells it something behind that ends its next sleep.
 fn next_for_a_wait<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>) -> Result<Awake, Killed> {
     let member = &me.process.family.member;
+    let mut stood = false;
     cx.stands_still(SIGNAL, |cx| {
         let (process, thread) = (cx.process(), cx.thread());
-        member.looks(&mut cx.at, me.family.called.nth(), |at| {
+        let said = member.looks(&mut cx.at, me.family.called.nth(), |at| {
             match me.signals().takes_for_wait(at, process, thread) {
+                WaitSignal::Nothing if stood => Look::Got(Awake::Stood),
                 WaitSignal::Nothing => Look::Got(Awake::Nothing),
                 WaitSignal::Ends(signal) => Look::Got(Awake::Ends(signal)),
                 WaitSignal::Runs(then) => Look::Got(Awake::Runs(then)),
@@ -231,7 +267,9 @@ fn next_for_a_wait<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>) -> Result<Aw
                 WaitSignal::HasToStand => Look::HasToStand,
                 WaitSignal::Stands => Look::Stands,
             }
-        })
+        });
+        stood |= said.is_none();
+        said
     })
 }
 /// The same on the way out, where the thread takes a signal to run its handler.
@@ -725,6 +763,9 @@ arguments! {
 ///
 /// The thread holds back `mask` for as long as it sleeps, and while its handler runs that and what the handler adds. Behind the handler it
 /// holds back what it did before. A shell waits for its children like this. So no signal may come between its look and its sleep.
+///
+/// If its process has to stand, the call is made again once that goes on. In between the thread holds back what it did before the call. So a handler runs
+/// that only `mask` held up, and the call sleeps on behind it *(record: `stopmatrix-edges`)*.
 pub(crate) fn rt_sigsuspend<S: Sys>(
     cx: &mut Cx<'_, S>,
     me: &LinuxThread<S>,
@@ -734,16 +775,30 @@ pub(crate) fn rt_sigsuspend<S: Sys>(
     let these = args.mask.read().get(cx)?;
     let thread = cx.thread();
     me.signals().suspends(&mut cx.at, these, thread);
-    pause(cx, me)
+    let behind = if wrong!(AStopKeepsTheMaskOfACall) {
+        BehindAStop::GoesOn
+    } else {
+        BehindAStop::IsMadeAgain
+    };
+    match waits_unless_it_stands(cx, me, (Cut::Interrupted, behind), sleeps_for_nothing) {
+        Ok(()) => Ok(()),
+        Err(OrStood::Early(why)) => Err(why),
+        Err(OrStood::Stood) => {
+            let thread = cx.thread();
+            me.signals().wakes(&mut cx.at, thread);
+            Err(Early::Again)
+        }
+    }
 }
 /// pause(2). Only x86-64 has it, and elsewhere the C library asks `rt_sigsuspend` or `ppoll`.
 ///
 /// It sleeps until a handler has run, and there is no other answer than EINTR. A signal that does nothing doesn't end it.
 pub(crate) fn pause<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>) -> Result<(), Early> {
-    waits(cx, me, Cut::Interrupted, |cx| {
-        let slept = wait_any(&mut cx.at, &cx.me, &[], until_a_signal());
-        Ok(slept.map(|_| stop("it waits for nothing, and that has come"))?)
-    })
+    waits(cx, me, Cut::Interrupted, sleeps_for_nothing)
+}
+fn sleeps_for_nothing<S: Sys>(cx: &mut Cx<'_, S>) -> Result<(), NotYet> {
+    let slept = wait_any(&mut cx.at, &cx.me, &[], until_a_signal());
+    Ok(slept.map(|_| stop("it waits for nothing, and that has come"))?)
 }
 arguments! {
     pub(crate) struct RtSigpendingArgs {

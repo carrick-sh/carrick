@@ -280,6 +280,73 @@ fn a_handler_ends_a_sleep_and_says_what_is_left() {
         stop(machine.one.host)
     })
 }
+/// A process stops one second after its sleep of five began, and stands for two or for seven. The sleep ends when it would have ended without that, or
+/// as soon as the process goes on. The program hears that four seconds were left as the stop came. A handler that comes meanwhile changes nothing about
+/// that, and a bad place for it ends the sleep as the process goes on *(records: `stopmatrix-edges`, `stopmatrix-clocks`)*.
+#[test]
+fn a_stop_says_what_is_left_of_a_sleep() {
+    #[derive(Clone, Copy, Debug)]
+    enum Behind {
+        ItSleepsOn,
+        AHandlerRuns,
+        ItSaysSoNowhere,
+    }
+    use Behind::*;
+    alone("sleeping::a_stop_says_what_is_left_of_a_sleep", || {
+        let mut machine = InTime::new(1);
+        for (stands, behind) in [
+            (2, ItSleepsOn),
+            (7, ItSleepsOn),
+            (2, AHandlerRuns),
+            (2, ItSaysSoNowhere),
+        ] {
+            let name = std::format!("it stands for {stands} seconds, {behind:?}");
+            machine.next_second();
+            let mut all = Family::new();
+            let handler = all.handler_marks(HANDLED, 1);
+            let sleeper = all.here();
+            all.empties(2);
+            all.puts(&[5, 0]);
+            let (place, answer, given) = match behind {
+                ItSleepsOn => (GIVES, bytes(0), [4, 0]),
+                AHandlerRuns => (GIVES, Errno::EINTR.into(), [4, 0]),
+                ItSaysSoNowhere => (NOWHERE, Errno::EFAULT.into(), [NOT_YET; 2]),
+            };
+            poll_lists::is_about_to_sleep(&mut all);
+            all.asks(nanosleep(TAKES, place), answer);
+            all.finds(&given);
+            all.ends();
+            let begins = all.here();
+            poll_lists::has_two_pipes(&mut all);
+            all.catches(Signal::SIGUSR1, handler, SA_RESTART, 0);
+            poll_lists::forks_a_sleeper(&mut all, sleeper);
+            all.comes_to(FIRST);
+            all.does([KILL, 2, Signal::SIGSTOP.get().into()]);
+            all.waits_for_a_stop(2, stopped_by(Signal::SIGSTOP));
+            all.comes_to(SECOND);
+            if let AHandlerRuns = behind {
+                all.does([KILL, 2, Signal::SIGUSR1.get().into()])
+            }
+            all.does([KILL, 2, Signal::SIGCONT.get().into()]);
+            all.waits_for_a_good_one(2);
+            all.ends();
+            let places = [(FIRST, Ticks(HZ)), (SECOND, Ticks(stands * HZ))];
+            let (_, gaps) = (machine.one).goes_through_in_time(&all, begins, &places);
+            let job = machine.one.ran;
+            machine.now += (1 + stands) * HZ;
+            assert_eq!(gaps, Gaps::NONE, "{name}");
+            if let (2, ItSleepsOn) = (stands, behind) {
+                machine.passes(2 * HZ - 1);
+                somebody_comes(&mut machine.one);
+                assert!(!machine.has_ended_well(job), "{name}: a tick too early");
+                machine.passes(1);
+                somebody_comes(&mut machine.one)
+            }
+            assert!(machine.has_ended_well(job), "{name}: how the parent ended")
+        }
+        stop(machine.one.host)
+    })
+}
 /// Whoever sleeps can be killed, from another CPU too, and then nothing of it is left: [`stop`] looks.
 /// No mistake: sleeping uses `Cx::wait_any`, whose kill handling has its own planted mistakes in `carrick-kernel`.
 #[test]
