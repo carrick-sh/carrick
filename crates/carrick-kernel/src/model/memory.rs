@@ -50,6 +50,7 @@ scenarios! {
     a_frame_comes_as_somebody_is_picked = comes_late::<SHIPS>, Some(1), Some(1);
     nobody_could_end = nobody_is_left::<SHIPS>, Some(3), Some(3);
     nobody_could_end_for_two = nobody_is_left_for_two::<SHIPS>, Some(1), Some(1);
+    the_picker_has_the_last_count = picker_has_the_last::<SHIPS>, Some(1), Some(1);
     // Only a check that all is well: with one forced switch it stays green with `TheMarkForgetsWhoWent`. The next one shows that.
     a_parent_ends_beside_the_choice = || moves_on::<SHIPS>(By::AFork, Picks::Once), Some(1), Some(1);
     // `TheMarkForgetsWhoWent` takes two forced switches, and those take about two minutes. So only this one has them, with the kernel's one lock.
@@ -375,6 +376,48 @@ fn comes_late<const SHIPS: bool>() {
     drain_here::<Loom<SHIPS>>(&mut top().lend());
     owners.closes(&mut top());
     drop(owners);
+    over(all)
+}
+/// A fork is given up while the picker looks at what it has made. No program ever had that, so its end is no new turn of the line. If the picker lets
+/// go of it last, all of it is on the picker's own CPU, and that's enough for whoever is in line. So the program that is there lives on.
+fn picker_has_the_last<const SHIPS: bool>() {
+    let (world, mut all) = with_free::<SHIPS>(4);
+    let space = || Space::<Loom<SHIPS>>::new(&mut top()).expect("two roots, and two to cut");
+    let lives = space();
+    lives.is_for_one_more(&mut top());
+    let given_up = space();
+    all.extend(iter::from_fn(take::<SHIPS>));
+    let frames = &Loom::<SHIPS>::memory().frames;
+    frames.somebody_picks(&mut top());
+    let has_gone: &AtomicBool = Box::leak(Box::new(AtomicBool::new(false)));
+    beside::<SHIPS>(move || {
+        wait_for::<SHIPS>(1);
+        drop(given_up);
+        has_gone.store(true, Release);
+        drain_here::<Loom<SHIPS>>(&mut top().lend())
+    });
+    beside::<SHIPS>(move || {
+        let me = world.me(1);
+        runs(world.me(1));
+        let turn = frames.waits_until_dry(&mut top(), &me);
+        reach::<SHIPS>(1);
+        let chosen = Loom::<SHIPS>::memory().who_ends(&mut top().lend());
+        let was_enough = has_gone.load(Acquire);
+        let picked = frames.marks(&mut top(), &me, turn, chosen);
+        let ends = matches!(picked, Picked::Ends(_));
+        assert!(
+            !(ends && was_enough),
+            "a program ends, and memory was on its way"
+        );
+        drop(picked);
+        let owners = lives.owners().clone();
+        owners.has_to_go(&mut top());
+        let _nobody_has_it = lives.lets_go(&mut top());
+        drop(lives);
+        owners.closes(&mut top())
+    });
+    all.push(frames.take_needed(&mut top()).expect("something ends"));
+    join_all::<SHIPS>();
     over(all)
 }
 /// Somebody can't do without a page, and there is no memory that could end. The picker says so, and nobody waits for ever.
