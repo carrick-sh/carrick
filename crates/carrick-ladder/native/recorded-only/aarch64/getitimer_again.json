@@ -1,0 +1,42 @@
+{
+  "program": "getitimer_again",
+  "arch": "aarch64",
+  "program_sha256": "1f973bee60c82f563012ffa1ab578da9d79b4e19b527bf97ec524060a37ecbd9",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 794,
+  "stdout_sha256": "d3987f9c908a0be69c5b77b4c2fa56d117bf6c1079b097318fe4d2ed3463fcb2",
+  "stdout": "SIGALRM waits, and then it's ignored, so it's gone\n  waiting are 0\n  from now on it has a handler, and nothing is blocked\n  the handler runs within a hundred times 0\n    the timer stands still 1\n  the timer is set once more\n  the handler runs within a hundred times 1\n    the timer stands still 0\nSIGALRM is ignored as it comes, and has a handler after that\n  the handler runs within a hundred times 0\n    the timer stands still 1\n  now one comes for this thread alone\n  the handler runs within a hundred times 0\n    the timer stands still 1\n  now one comes for the process\n  the handler runs within a hundred times 1\n    the timer stands still 0\na process stands still for a hundred times\n  so many handlers run meanwhile 0\n  it goes on, and the timer comes again and again 1\n  it ends with 9\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "d73c142f48d9dbb3cf0209e6a40ed22926acfd89038e2ad1f1809a8675a61f00",
+    "noticed": [
+      64,
+      95,
+      102,
+      103,
+      113,
+      124,
+      129,
+      130,
+      134,
+      135,
+      136,
+      172,
+      178,
+      220,
+      222,
+      260
+    ],
+    "unnoticed": []
+  }
+}

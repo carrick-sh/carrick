@@ -34,6 +34,7 @@ mod signal;
 mod sleep;
 mod sockets;
 mod start;
+mod timers;
 mod told;
 mod turns;
 mod usage;
@@ -75,6 +76,7 @@ carrick_wire::mistakes_of!(
     sleep,
     sockets,
     start,
+    timers,
     told,
     turns,
     usage,

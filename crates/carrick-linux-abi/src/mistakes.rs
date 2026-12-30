@@ -49,6 +49,13 @@ carrick_wire::mistakes! {
     /// A program may ask for a time with a second or more in its nanoseconds, and gets a longer one.
     ASecondOfNanoseconds => ["carrick-linux-abi a_time_has_less_than_a_second_of_nanoseconds"
         says "0 s, 1000000000 ns"];
+    /// The same for a timer, which has microseconds.
+    ASecondOfMicroseconds => ["carrick-linux-abi a_timer_has_less_than_a_second_of_microseconds"
+        says "[0, 0, 5, 1000000]"];
+    /// A timer's number has something in the upper half of the register, where Linux doesn't look. The program hears EINVAL.
+    ATimersNumberIsAWholeRegister => ["carrick-linux-abi only_the_low_half_names_a_timer" says "0x100000000"];
+    /// Less than half a second is left of an alarm, and `alarm` says that there was none.
+    NothingIsLeftOfHalfASecond => ["carrick-linux-abi alarm_answers_in_whole_seconds" says "1 ms"];
     /// Each negative number is the clock of some process. So a program hears that nobody has written it, and there is no such clock.
     AnyNegativeNumberIsAClock => ["carrick-linux-abi a_number_is_a_clock_or_isnt" says "clock 0xfffffffb"];
     /// A program sleeps until the clock shows a time. It sleeps for that long instead.

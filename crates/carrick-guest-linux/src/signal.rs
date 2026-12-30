@@ -104,7 +104,11 @@ impl<H: MayWaitForever, S: Sys> AtWait<S>
 pub(crate) fn comes_first<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>) -> Early {
     cx.me.word().take_attention();
     let (process, thread) = (cx.process(), cx.thread());
-    match me.signals().takes_for_wait(&mut cx.at, process, thread) {
+    let kernel = cx.kernel();
+    match me
+        .signals()
+        .takes_for_wait(&mut cx.at, process, thread, kernel)
+    {
         WaitSignal::Ends(signal) => {
             leaves_no_core(cx, me, signal);
             Early::Dying
@@ -221,9 +225,9 @@ enum Awake {
 fn next_for_a_wait<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>) -> Result<Awake, Killed> {
     let member = &me.process.family.member;
     cx.stands_still(SIGNAL, |cx| {
-        let (process, thread) = (cx.process(), cx.thread());
+        let (process, thread, kernel) = (cx.process(), cx.thread(), cx.kernel());
         member.looks(&mut cx.at, me.family.called.nth(), |at| {
-            match me.signals().takes_for_wait(at, process, thread) {
+            match me.signals().takes_for_wait(at, process, thread, kernel) {
                 WaitSignal::Nothing => Look::Got(Awake::Nothing),
                 WaitSignal::Ends(signal) => Look::Got(Awake::Ends(signal)),
                 WaitSignal::Runs(then) => Look::Got(Awake::Runs(then)),
@@ -245,9 +249,9 @@ fn next_on_the_way_out<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>) -> Resul
     #[cfg(carrick_planted)]
     let mut has_stood = false;
     cx.stands_still(SIGNAL, |cx| {
-        let process = cx.process();
+        let (process, kernel) = (cx.process(), cx.kernel());
         member.looks(&mut cx.at, me.family.called.nth(), |at| {
-            match me.signals().takes(at, process) {
+            match me.signals().takes(at, process, kernel) {
                 #[cfg(carrick_planted)]
                 Next::Runs(_) if has_stood && wrong!(ASignalDuringTheStopIsForgotten) => {
                     Look::Got(Leaving::Nothing)
@@ -342,7 +346,11 @@ pub(crate) fn breathe<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>) -> Result
     if wrong!(ABreathTakesAHandlersSignal) {
         if cx.me.word().take_attention() != Alerts::NONE {
             let (process, thread) = (cx.process(), cx.thread());
-            match me.signals().takes_for_wait(&mut cx.at, process, thread) {
+            let kernel = cx.kernel();
+            match me
+                .signals()
+                .takes_for_wait(&mut cx.at, process, thread, kernel)
+            {
                 WaitSignal::Nothing
                 | WaitSignal::Stops
                 | WaitSignal::HasToStand

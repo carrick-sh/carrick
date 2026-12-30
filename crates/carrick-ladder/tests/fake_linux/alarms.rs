@@ -1,0 +1,237 @@
+//! The alarm of a process, `ITIMER_REAL`: setitimer(2) and alarm(2). The clock stands still here and only a test moves it, so each answer is exact, and
+//! so is how often a CPU was interrupted. `getitimer` and `getitimer_again` in `programs` ask real Linux, which can't say that.
+use super::*;
+
+const ALARM: u64 = 37;
+const SETITIMER: u64 = 38;
+const GETITIMER: u64 = 36;
+const TKILL: u64 = 200;
+const SIGALRM: u64 = 14;
+/// Which of the three timers it is.
+const REAL: u64 = 0;
+const HZ: u64 = FakeCpu::HZ;
+/// Where a handler is that ignores its signal, for `sigaction`.
+const IGNORE: u64 = 1;
+
+/// A `struct itimerval`, in seconds and microseconds: how long from one to the next, and what is left until the next one.
+type Interval = [u64; 4];
+impl Family {
+    fn sets_an_alarm(&mut self, to: Interval) {
+        self.puts(&to);
+        self.does([SETITIMER, REAL, TAKES.into()])
+    }
+    fn finds_an_alarm(&mut self, now: Interval) {
+        self.does([GETITIMER, REAL, GIVES.into()]);
+        self.finds(&now)
+    }
+    /// It hears of whatever has come by now, and its handler has run, or hasn't.
+    fn has_heard(&mut self, handled: u64) {
+        self.is_told(GETPID, 1);
+        self.finds_at(HANDLED, handled);
+        self.0.push(Step::Store(HANDLED, 0))
+    }
+}
+
+/// Runs it on so many CPUs. Behind each place comes how much time passes while it's held there, and how many CPUs are interrupted then.
+fn interrupts(
+    cpus: u32,
+    all: &Family,
+    begins: Begin,
+    places: &[(u64, &[(u64, usize)])],
+    what: &str,
+) {
+    let mut host = linux_then(cpus);
+    let mut slow = Slow::new(PAGE);
+    places.iter().for_each(|&(at, _)| host.hold(at));
+    launch_linux(&mut host, 1, [0; 3], &program(&all.0, begins.0));
+    slow.serve(&mut host, |_, _| ());
+    for &(at, times) in places {
+        assert!(
+            !host.held().is_empty(),
+            "{what}: it has ended before its time"
+        );
+        only_one_is_at(&host, at);
+        for &(passes, rings) in times {
+            host.time_passes(Ticks(passes));
+            assert_eq!(host.ring_due(), rings, "{what}: {passes} ticks later");
+        }
+        host.let_go(at);
+        slow.serve(&mut host, |_, _| ())
+    }
+    assert_eq!(slow.news.last(), Some(&(1, EXITED)), "{what}");
+    stop(host)
+}
+
+/// A timer of a second, whose first handler runs two and a half seconds late. The next one comes in half a second, and those between are gone.
+#[test]
+fn a_late_handler_keeps_the_beat() {
+    let mut all = Family::new();
+    let handler = all.handler_marks(HANDLED, 1);
+    let begins = all.here();
+    all.0.push(Step::Store(HANDLED, 0));
+    all.catches(Signal::SIGALRM, handler, 0, 0);
+    all.sets_an_alarm([1, 0, 1, 0]);
+    all.finds_an_alarm([1, 0, 1, 0]);
+    all.comes_to(FIRST);
+    all.has_heard(1);
+    all.finds_an_alarm([1, 0, 0, 500_000]);
+    all.comes_to(SECOND);
+    all.has_heard(1);
+    all.finds_an_alarm([1, 0, 1, 0]);
+    all.ends();
+    alone("alarms::a_late_handler_keeps_the_beat", move || {
+        let first = [(HZ - 1, 0), (1, 1), (5 * HZ / 2, 0)];
+        let places: [(u64, &[_]); 2] = [(FIRST, &first), (SECOND, &[(HZ / 2 - 1, 0), (1, 1)])];
+        interrupts(1, &all, begins, &places, "after a late handler")
+    })
+}
+
+/// It rings once, and then nobody is interrupted any more, although it would come a thousand times. A SIGALRM for this thread alone changes
+/// nothing. One for the process sets it going again, and it's still in step.
+#[test]
+fn an_ignored_alarm_doesnt_ring() {
+    let mut all = Family::new();
+    let handler = all.handler_marks(HANDLED, 1);
+    let begins = all.here();
+    all.0.push(Step::Store(HANDLED, 0));
+    all.puts(&[IGNORE, 0, 0, 0]);
+    all.does(action(Signal::SIGALRM, TAKES, 0));
+    all.sets_an_alarm([0, 1_000, 0, 1_000]);
+    all.comes_to(FIRST);
+    all.has_heard(0);
+    // The CPU has taken its interrupt by now. Whatever it waits for next, its alarm says.
+    all.comes_to(SECOND);
+    all.finds_an_alarm([0, 1_000, 0, 0]);
+    all.catches(Signal::SIGALRM, handler, 0, 0);
+    all.has_heard(0);
+    all.does([TKILL, 1, SIGALRM]);
+    all.has_heard(1);
+    all.finds_an_alarm([0, 1_000, 0, 0]);
+    all.does([KILL, 1, SIGALRM]);
+    all.has_heard(1);
+    all.finds_an_alarm([0, 1_000, 0, 250]);
+    all.ends();
+    alone("alarms::an_ignored_alarm_doesnt_ring", move || {
+        let milli = HZ / 1_000;
+        let then = [(milli, 0), (998 * milli + 3 * milli / 4, 0)];
+        let places: [(u64, &[_]); 2] = [(FIRST, &[(milli, 1)]), (SECOND, &then)];
+        interrupts(1, &all, begins, &places, "it rings on")
+    })
+}
+
+/// Every thread sleeps, and only an alarm is there to end that. The check of an idle machine asks each process for its own, and finds that all is well.
+#[test]
+fn a_machine_with_only_an_alarm_isnt_stuck() {
+    let mut all = Family::new();
+    let handler = all.handler_marks(HANDLED, 1);
+    let begins = all.here();
+    all.0.push(Step::Store(HANDLED, 0));
+    all.catches(Signal::SIGALRM, handler, 0, 0);
+    all.asks([ALARM, 1, 0], threads::so_many(0));
+    all.asks([cuts::PAUSE, 0, 0], Errno::EINTR.into());
+    all.has_heard(1);
+    all.ends();
+    alone(
+        "alarms::a_machine_with_only_an_alarm_isnt_stuck",
+        move || {
+            let mut host = linux_then(2);
+            let mut slow = Slow::new(PAGE);
+            launch_linux(&mut host, 1, [0; 3], &program(&all.0, begins.0));
+            slow.serve(&mut host, |_, _| ());
+            host.time_passes(Ticks(HZ - 1));
+            assert_eq!(host.ring_due(), 0, "a tick too early");
+            host.time_passes(Ticks(1));
+            assert_eq!(host.ring_due(), 1, "its time has come");
+            slow.serve(&mut host, |_, _| ());
+            assert_eq!(
+                slow.news.last(),
+                Some(&(1, EXITED)),
+                "an alarm ends its sleep"
+            );
+            stop(host)
+        },
+    )
+}
+
+/// A program sets its alarm on one CPU, and takes it back on another. Its handler never runs.
+#[test]
+fn an_alarm_is_taken_back_on_another_cpu() {
+    const LEN: u64 = 8;
+    let mut all = Family::new();
+    let runs_on = |all: &mut Family, cpu: u64| {
+        all.puts(&[1 << cpu]);
+        all.does([SCHED_SETAFFINITY, with_a_third(0, TAKES), LEN])
+    };
+    let handler = all.handler_marks(HANDLED, 1);
+    let begins = all.here();
+    all.0.push(Step::Store(HANDLED, 0));
+    all.catches(Signal::SIGALRM, handler, 0, 0);
+    runs_on(&mut all, 0);
+    all.asks([ALARM, 5, 0], threads::so_many(0));
+    // Not a whole second is left any more, and `alarm` says so many as there are begun.
+    all.comes_to(FIRST);
+    runs_on(&mut all, 1);
+    all.asks([ALARM, 7, 0], threads::so_many(4));
+    runs_on(&mut all, 0);
+    all.asks([ALARM, 0, 0], threads::so_many(7));
+    all.asks([ALARM, 0, 0], threads::so_many(0));
+    all.comes_to(SECOND);
+    all.has_heard(0);
+    all.ends();
+    alone("alarms::an_alarm_is_taken_back_on_another_cpu", move || {
+        let mut host = linux_then(2);
+        let mut slow = Slow::new(PAGE);
+        host.hold(FIRST);
+        host.hold(SECOND);
+        launch_linux(&mut host, 1, [0; 3], &program(&all.0, begins.0));
+        slow.serve(&mut host, |_, _| ());
+        only_one_is_at(&host, FIRST);
+        host.time_passes(Ticks(HZ + 1));
+        host.let_go(FIRST);
+        slow.serve(&mut host, |_, _| ());
+        only_one_is_at(&host, SECOND);
+        host.time_passes(Ticks(60 * HZ));
+        // A CPU leaves its own alarm as it is, so one may ring for nothing.
+        let _for_nothing = host.ring_due();
+        host.let_go(SECOND);
+        slow.serve(&mut host, |_, _| ());
+        assert_eq!(slow.news.last(), Some(&(1, EXITED)), "nobody rings");
+        stop(host)
+    })
+}
+
+/// 2,000 processes end, each with an alarm that would come in 1,000 seconds. No time passes, and then there is as much in use as after half of them.
+#[test]
+fn an_alarm_goes_with_its_process() {
+    let mut all = Family::new();
+    let begins = all.here();
+    all.puts(&[0, 0, 1_000, 0]);
+    let round = all.here();
+    all.0.push(Step::Call([CLONE, SIGCHLD, 0]));
+    let is_it_the_child = all.here();
+    all.0.push(Step::Until { back: 0, n: 0 });
+    all.does([SETITIMER, REAL, TAKES.into()]);
+    all.ends();
+    // The parent goes past the child's steps.
+    let back = (all.here().0 - is_it_the_child.0).wrapping_neg();
+    all.0[is_it_the_child.0 as usize] = Step::Until { back, n: 0 };
+    all.0.push(Step::Store(OWN, u64::MAX));
+    all.0.push(Step::Call([WAIT4, ANY.into(), OWN]));
+    all.finds_at(OWN, u64::MAX << 32);
+    let back = all.here().0 - round.0;
+    let times = 999;
+    all.0.push(Step::Repeat { back, times });
+    all.ends();
+    alone("alarms::an_alarm_goes_with_its_process", move || {
+        let mut host = linux_then(2);
+        let mut slow = Slow::new(PAGE);
+        let has = [1, 2].map(|job| {
+            launch_linux(&mut host, job, [0; 3], &program(&all.0, begins.0));
+            slow.serve(&mut host, |_, _| ());
+            assert_eq!(slow.news.last(), Some(&(job, EXITED)));
+            host.out()
+        });
+        assert_eq!(has[1], has[0], "what is left");
+        stop(host)
+    })
+}

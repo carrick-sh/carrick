@@ -88,7 +88,7 @@ fn does(at: &mut At<'_, Top>, it: &OfProcess<Fake>, step: &Step<'_>) -> Option<S
         match now {
             Now::Nothing => None,
             Now::Ends(signal) => Some(signal),
-            Now::TakeIt(_) => match all.takes(Nth::FIRST) {
+            Now::TakeIt(_) => match all.takes(Nth::FIRST).0 {
                 Next::Ends(signal) => Some(signal),
                 Next::Nothing => None,
                 Next::Runs { .. } => panic!("nobody has a handler"),
@@ -619,7 +619,7 @@ fn a_full_queue_says_so() {
             assert!(sends(at, 2) && sends(at, 3), "there is a place for two");
             assert!(!sends(at, 4), "a third one waits beside two");
             it.holds_back_only(at, Nth::FIRST, SignalSet::EMPTY);
-            let first = it.all.with(at, |all, _| all.takes(Nth::FIRST));
+            let (first, _) = it.all.with(at, |all, _| all.takes(Nth::FIRST));
             assert!(matches!(first, Next::Runs(Taken { info: TakenInfo::Sent { pid, .. }, .. }) if pid.get() == 2), "the first one comes first");
             it.holds_back_only(at, Nth::FIRST, IT.into());
             let has_place = sends(at, 5);
@@ -687,7 +687,7 @@ fn a_void_stop_leaves_its_place() {
             assert!(queues(at, &it, Signal::SIGTSTP, To::Thread(last), a_value(), Limit(1)), "there is a place");
             let more = it.is_sent_one(at, Signal::SIGCONT, To::Process);
             assert!(!more.is_over(), "SIGCONT clears more than 64 threads");
-            let next = it.all.with(at, |all, _| all.takes(last));
+            let (next, _) = it.all.with(at, |all, _| all.takes(last));
             assert!(matches!(next, Next::Nothing), "a stop outlives SIGCONT");
             it.holds_back_only(at, Nth::FIRST, SignalSet::EVERY);
             let to = To::Thread(Nth::FIRST);
@@ -707,7 +707,7 @@ fn a_stop_that_is_taken_leaves_its_place() {
             for to in [To::Process, To::Thread(Nth::FIRST)] {
                 let it = with_threads(at, 1, HIGHEST.into());
                 assert!(queues(at, &it, Signal::SIGTSTP, to, a_value(), Limit(1)), "there is a place");
-                let takes = |at: &mut At<'_, Top>| it.all.with(at, |all, _| all.takes(Nth::FIRST));
+                let takes = |at: &mut At<'_, Top>| it.all.with(at, |all, _| all.takes(Nth::FIRST).0);
                 assert!(matches!(takes(at), Next::Stops), "it stops the process");
                 it.begins_to_stop_alone(at);
                 assert!(matches!(takes(at), Next::HasToStand), "the process has to stand");
@@ -723,7 +723,7 @@ fn a_stop_that_is_gone_again_stops_nobody() {
         Fake::run(SETUP, |_, at, _| {
             let it = with_threads(at, 1, SignalSet::EMPTY);
             assert!(queues(at, &it, Signal::SIGTSTP, To::Process, a_value(), Limit(1)), "there is a place");
-            let takes = |at: &mut At<'_, Top>| it.all.with(at, |all, _| all.takes(Nth::FIRST));
+            let takes = |at: &mut At<'_, Top>| it.all.with(at, |all, _| all.takes(Nth::FIRST).0);
             assert!(matches!(takes(at), Next::Stops), "it sees the stop");
             let more = it.is_sent_one(at, Signal::SIGCONT, To::Process);
             it.finishes_alone(at, more, others_go_first::<Fake>);
@@ -742,7 +742,7 @@ fn a_stop_that_has_a_handler_by_now_stops_nobody() {
         Fake::run(SETUP, |_, at, _| {
             let it = with_threads(at, 1, SignalSet::EMPTY);
             assert!(it.is_sent_one(at, Signal::SIGTSTP, To::Process).is_over());
-            let takes = |at: &mut At<'_, Top>| it.all.with(at, |all, _| all.takes(Nth::FIRST));
+            let takes = |at: &mut At<'_, Top>| it.all.with(at, |all, _| all.takes(Nth::FIRST).0);
             assert!(matches!(takes(at), Next::Stops), "it sees the stop");
             it.wants(at, Signal::SIGTSTP, catches());
             it.begins_to_stop_alone(at);
@@ -763,14 +763,14 @@ fn two_stops_are_one_halt() {
             let its = [(Nth::FIRST, Signal::SIGTSTP), (nth(2), Signal::SIGTTIN)];
             for (who, stop) in its {
                 assert!(it.is_sent_one(at, stop, To::Thread(who)).is_over());
-                let next = it.all.with(at, |all, _| all.takes(who));
+                let next = it.all.with(at, |all, _| all.takes(who).0);
                 assert!(matches!(next, Next::Stops), "it sees its stop")
             }
             for (who, _) in its {
                 it.begins_to_stop_as(at, who)
             }
             let waits = it.all.with(at, |all, _| all.one(nth(2)).for_thread);
-            let next = it.all.with(at, |all, _| all.takes(nth(2)));
+            let next = it.all.with(at, |all, _| all.takes(nth(2)).0);
             drop(it);
             own_errands(&mut at.lend());
             assert!(matches!(next, Next::HasToStand), "the process stops");
@@ -790,7 +790,7 @@ fn a_void_stop_leaves_the_others() {
             }
             let more = it.is_sent_one(at, Signal::SIGCONT, To::Process);
             assert!(!more.is_over(), "SIGCONT clears more than 64 threads");
-            let next = it.all.with(at, |all, _| all.takes(last));
+            let next = it.all.with(at, |all, _| all.takes(last).0);
             assert!(matches!(next, Next::Nothing), "a stop outlives SIGCONT");
             let still_says = it.has_something_said_to(at, last, HIGHEST);
             it.finishes_alone(at, more, others_go_first::<Fake>);
@@ -928,7 +928,7 @@ fn a_stop_is_void_after_sigcont() {
             it.finishes_alone(at, comes, others_go_first::<Fake>);
             let more = it.is_sent_one(at, Signal::SIGCONT, To::Process);
             assert!(!more.is_over(), "SIGCONT clears more than 64 threads");
-            let next = it.all.with(at, |all, _| all.takes(last));
+            let next = it.all.with(at, |all, _| all.takes(last).0);
             it.finishes_alone(at, more, others_go_first::<Fake>);
             drop(it);
             own_errands(&mut at.lend());
@@ -974,7 +974,7 @@ fn a_halt_comes_before_everything() {
             let child = it.copy(at, other).expect("memory");
             assert!(child.is_none(), "a fork, and its process has to stand");
             assert!(it.is_sent_one(at, usr1, To::Thread(other)).is_over());
-            let next = |at: &mut At<'_, Top>| it.all.with(at, |all, _| all.takes(other));
+            let next = |at: &mut At<'_, Top>| it.all.with(at, |all, _| all.takes(other).0);
             assert!(matches!(next(at), Next::HasToStand), "a handler runs, and its process has to stand");
             let all_stand = family.with(at, |_, at| it.stands(at, other));
             assert!(all_stand.is_none(), "the first one doesn't yet");
@@ -1237,7 +1237,7 @@ impl Crowd {
             if sleeps {
                 return all.sleeps_deeper(who).1;
             }
-            while let Next::Runs(_) = all.takes(who) {}
+            while let Next::Runs(_) = all.takes(who).0 {}
             SignalSet::EMPTY
         });
         self.passes_on(at, who, orphan)

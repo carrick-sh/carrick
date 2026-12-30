@@ -30,6 +30,8 @@ use carrick_wire::{
 };
 #[cfg(carrick_planted)]
 use carrick_wire::{Doing, Spots, Stumble, Turns};
+#[path = "fake_linux/alarms.rs"]
+mod alarms;
 #[path = "fake_linux/clocks.rs"]
 mod clocks;
 #[path = "fake_linux/clone3.rs"]
@@ -5940,23 +5942,24 @@ struct Short<const LAUNCHES: bool> {
 }
 /// The first thread of such a program. Whatever its children do is just Linux.
 struct ShortThread(Ref<dyn ThreadRole<Real<FakeCpu>>>);
-/// So often does a fork of this program need memory: nine times for its family, what it wants done with its signals, who has sent
-/// what waits for it and for its first thread, what others may ask about it and what is said of its memory among them, five times for
+/// So often does a fork of this program need memory: ten times for its family, what it wants done with its signals, who has sent
+/// what waits for it and for its first thread, what others may ask about it, what is said of its memory and the signals' own piece
+/// among them, five times for
 /// its three descriptors, twice for what Linux knows of a process and its thread, and the rest for the kernel's half. That part grows
 /// by one for each mapping, and by one for each 2 MiB in which the program has touched a page. The list of those pages needs nothing,
 /// because the child gets its parent's. It has touched its code, which is a page of the image, and its stack. With a page at [`FAR`]
 /// there would be one more.
-const PLACES: u32 = 33;
-/// The first seventeen are the same for a `vfork`, but for the one that is about the memory: that is its parent's. The kernel's half
+const PLACES: u32 = 34;
+/// The first eighteen are the same for a `vfork`, but for the one that is about the memory: that is its parent's. The kernel's half
 /// is six there: the vector state, the process, its place in the container, the thread, its place in the process, and its stack. Nobody
 /// copies a mapping or a page table.
-const PLACES_OF_A_VFORK: u32 = 22;
+const PLACES_OF_A_VFORK: u32 = 23;
 /// A bit for each of those where it goes on all the same. It wants 64 bytes there, and has given as many back earlier in the same
 /// call, so they are on its own CPU's drain list, and it waits for them (#4964). `stumble` refuses it the memory at these too. What
 /// Linux knows of a thread is larger, since the child's number may have a place to go to. So there it is refused.
-const HAS_ITS_OWN: u64 = 1 << 18 | 0b11 << 27;
+const HAS_ITS_OWN: u64 = 1 << 19 | 0b11 << 28;
 /// The vector state, and the place in the container.
-const HAS_ITS_OWN_IN_A_VFORK: u64 = 1 << 17 | 1 << 19;
+const HAS_ITS_OWN_IN_A_VFORK: u64 = 1 << 18 | 1 << 20;
 
 impl Pooled for ShortThread {
     fn last(&mut self, _: &mut At<'_, Drain>) {}
@@ -5983,10 +5986,10 @@ impl<const LAUNCHES: bool> Personality<Real<FakeCpu>> for Short<LAUNCHES> {
     }
 }
 /// So often does Linux need memory for the first process of a launch: once for its table of mounts, once for `/proc` and twice for its
-/// mount entry, three times for its family, six times for its three descriptors, four times for its signals (actions, first thread, and who
-/// has sent what waits for each of the two), once for what others may ask about it, once for what is said of its memory, and twice for what
+/// mount entry, three times for its family, six times for its three descriptors, five times for its signals (actions, first thread, who
+/// has sent what waits for each of the two, and all the rest), once for what others may ask about it, once for what is said of its memory, and twice for what
 /// Linux knows of a process and its thread.
-const ADMITS: u32 = 21;
+const ADMITS: u32 = 22;
 impl<const LAUNCHES: bool> Short<LAUNCHES> {
     /// The kernel's own half of the launch hasn't begun by then.
     fn admits_without_memory(&'static self, at: &mut At<'_, Top>, what: &Launch<Real<FakeCpu>>) {

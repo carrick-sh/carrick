@@ -167,6 +167,15 @@ impl From<Duration> for TimeVal {
         }
     }
 }
+impl TimeVal {
+    /// `None` if a number is negative, or if there's a whole second in the microseconds.
+    pub fn duration(self) -> Option<Duration> {
+        let secs = i64::try_from(self.secs).ok()?.unsigned_abs();
+        let micros = u32::try_from(self.micros).ok()?;
+        let good = micros < 1_000_000 || wrong!(ASecondOfMicroseconds);
+        good.then(|| Duration::from_secs(secs).saturating_add(Duration::from_micros(micros.into())))
+    }
+}
 impl From<WallTime> for Seconds {
     fn from(at: WallTime) -> Seconds {
         Seconds(TimeSpec::from(at).secs)

@@ -9,7 +9,7 @@ use super::{
         nothing_is_left, run_all, run_the_first, start, starts_with, waits_until, waits_until_told,
     },
     platform::{Loom, top},
-    signal::{Next, Nth, SIGNAL, To},
+    signal::{ItsTimer, Next, Nth, SIGNAL, To},
 };
 use carrick_arch::Pages;
 use carrick_kernel::*;
@@ -414,8 +414,12 @@ impl<S: Sys> ThreadRole<S> for Its<S> {
         // Whoever is killed goes, and so does one whose signal ends the process.
         let _ = cx.stands_still(SIGNAL, |cx| {
             let process = cx.process();
+            let its = ItsTimer {
+                kernel: cx.kernel(),
+                member,
+            };
             member.looks(&mut cx.at, nth, |at| {
-                match member.signals.takes(at, nth, process) {
+                match member.signals.takes(at, nth, process, &its) {
                     Next::Nothing | Next::Ends(_) | Next::Runs(_) => Look::Got(()),
                     Next::Stops => Look::Stops,
                     Next::HasToStand => Look::HasToStand,
