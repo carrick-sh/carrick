@@ -1,14 +1,14 @@
 {
   "program": "stress",
   "arch": "x86_64",
-  "program_sha256": "9e01b969490d705fd5e58ae4a02899055d75cedead6d79f3e73d7a7f17429373",
+  "program_sha256": "69c984d36d844c1a108babfb88099cca49a69c5a87ff44a7a8be69995390f665",
   "args": [
     "1",
     "20",
     "8"
   ],
   "brings": {
-    "stress": "9e01b969490d705fd5e58ae4a02899055d75cedead6d79f3e73d7a7f17429373"
+    "stress": "69c984d36d844c1a108babfb88099cca49a69c5a87ff44a7a8be69995390f665"
   },
   "kernel": "7.0.0-1020-azure",
   "taken": {
@@ -26,7 +26,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "d86706314b11067f6c2024e053d85c4523f478cb9b59ab4b1486b84d1be0f959",
+    "by_sha256": "957975f53163939b5d4d736d69f28801d68deb717038e5a6249e2b2bb7a09eb7",
     "noticed": [
       0,
       1,
@@ -45,6 +45,7 @@
       61,
       62,
       110,
+      127,
       130,
       157,
       186,

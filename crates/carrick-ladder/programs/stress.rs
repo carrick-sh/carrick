@@ -909,15 +909,15 @@ mod s3 {
     /// To a line that the sender has to come to as well. It sends nothing before both are there. So if there is a signal and the line isn't full, a child
     /// has gone too early, such as one that found no memory for a page. Nobody else would hear of it: with `SA_RESTART` the sleeper sleeps on,
     /// and its parent would wait here for ever, also on Linux.
-    fn meets_the_sender(which: usize) {
-        let line = &table().lines[which];
+    fn meets_the_sender(nth: usize) {
+        let line = &table().lines[nth];
         line.fetch_add(1, SeqCst);
         table().waits_until(|| {
             // In this order: a signal that comes behind the line is fine.
-            let has_come = heard() > 0 || is_pending();
-            let is_full = line.load(SeqCst) >= 2;
-            is_right(is_full || !has_come, b"the sender never came to line ", which as i64);
-            is_full
+            let came = heard() > 0 || is_pending();
+            let full = line.load(SeqCst) >= 2;
+            is_right(full || !came, b"the sender never came to line ", nth as i64);
+            full
         })
     }
     /// Whether a signal waits, because the sleeper takes it only in its call.
