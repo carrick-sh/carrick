@@ -7,10 +7,11 @@ use carrick_ladder::lanes::{LANES, Lane, misplaced};
 use carrick_ladder::named;
 use carrick_ladder::part::Part;
 use carrick_ladder::plant::{
-    How, Machines, Ran, Report, Schedule, Slow, TestBinary, Told, Took, WAITS, build_jobs,
-    by_first_test, check, check_scheduled, errors_of, forgotten, left_to_nobody, list_tests,
-    listed, parse_artifacts, parse_package_ids, parse_test_list, parts_missing, run_built, share,
-    slow_no_more, symbol_links_vm, test_uses_vm, uses_vm, watch,
+    How, Machines, Ran, Report, Schedule, Slow, TestBinary, Told, Took, UNDISTURBED, WAITS,
+    build_jobs, by_first_test, check, check_scheduled, errors_of, forgotten, left_to_nobody,
+    list_tests, listed, parse_artifacts, parse_package_ids, parse_test_list, parts_missing,
+    run_built, share, slow_no_more, symbol_links_vm, test_uses_vm, undisturbed_no_more, uses_vm,
+    watch,
 };
 use carrick_ladder::programs::TargetArch;
 use carrick_ladder::reach::refused_calls;
@@ -907,11 +908,11 @@ fn a_build_with_a_machine_is_refused() {
     assert_eq!(report.phases.vm_waits_runs, 2);
     assert_eq!(report.hardly_waited, [], "it doesn't have to wait");
 }
-/// Three tests with a machine meet if three may run at once, and there are never more. A build that has a machine comes between them in
-/// the list. It has nobody beside it, so it waits until all three are done. If there were room for one more, it would start beside the first,
-/// which stays until the other two have come.
-#[test]
-fn only_so_many_machines_run_at_once() {
+/// Three tests with a machine that meet, and `who` comes between them in the list. Says whether `who` had somebody beside it, and how many of
+/// the three ran at once.
+///
+/// If there were room for `who`, it would start beside the first one, which stays until the other two have come. So this needs no luck.
+fn beside_three_machines(who: Planted) -> (bool, usize) {
     const fn named(test: &'static str) -> Witness {
         Witness {
             test,
@@ -921,7 +922,7 @@ fn only_so_many_machines_run_at_once() {
     }
     let all = [
         planted("v::A", &[const { named("p a") }]),
-        building(1, planted("b::Starts", &[const { named("p builds") }])),
+        who,
         planted("v::B", &[const { named("p b") }]),
         planted("v::C", &[const { named("p c") }]),
     ];
@@ -931,7 +932,7 @@ fn only_so_many_machines_run_at_once() {
     // Noted, and not a panic: the first one would wait a minute for the others then.
     let has_company = AtomicBool::new(false);
     let run = |test: &str, plant: Option<&str>| {
-        if test == "p builds" {
+        if test == who.tests[0].test {
             // The healthy ones come first. Then the same again, with the mistakes.
             let before = if plant.is_some() { 6 } else { 3 };
             if done.load(SeqCst) != before {
@@ -959,8 +960,38 @@ fn only_so_many_machines_run_at_once() {
     let report = check_scheduled(&all, &schedule, &run);
     assert_eq!(report.noticed.len(), all.len());
     assert_eq!(report.phases.vm_serial_runs, 4);
-    assert!(!has_company.load(SeqCst), "a machine too many");
-    assert_eq!(most.load(SeqCst), 3, "how many machines ran at once");
+    (has_company.load(SeqCst), most.load(SeqCst))
+}
+/// There are never more than three. A build that has a machine has nobody beside it, so it waits until all three are done.
+#[test]
+fn only_so_many_machines_run_at_once() {
+    const BUILDS: &[Witness] = &[Witness {
+        test: "p builds",
+        says: SAYS,
+        only_on: None,
+    }];
+    let (has_company, most) = beside_three_machines(building(1, planted("b::Starts", BUILDS)));
+    assert!(!has_company, "a machine too many");
+    assert_eq!(most, 3, "how many machines ran at once");
+}
+/// And so does a test that needs CPUs which run at the same moment, or whose own short limit says the same as its mistake.
+#[test]
+fn some_have_the_host_to_themselves() {
+    const FIRST: &[Witness] = &[Witness {
+        test: UNDISTURBED[0].test,
+        says: SAYS,
+        only_on: None,
+    }];
+    let its = planted("u::First", FIRST);
+    let (has_company, most) = beside_three_machines(its);
+    assert!(!has_company, "somebody runs beside it");
+    assert_eq!(most, 3, "how many of the others ran at once");
+
+    // The runner says so of our own list.
+    assert_eq!(undisturbed_no_more(&[its], &UNDISTURBED[..1]), [""; 0]);
+    let renamed = undisturbed_no_more(&[its], &UNDISTURBED[..2]);
+    assert_eq!(renamed.len(), 1, "{renamed:?}");
+    assert!(renamed[0].contains(UNDISTURBED[1].test), "{renamed:?}");
 }
 #[test]
 fn only_a_mac_runs_several_machines() {

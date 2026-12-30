@@ -721,6 +721,8 @@ impl Machines {
     ///
     /// One anywhere else, because nobody has measured KVM.
     ///
+    /// All of these runs were before [`UNDISTURBED`] was there. Those tests have nobody beside them, on a Mac too.
+    ///
     /// Nothing here looks at how many cores or how much memory the Mac has. Some of these machines have 1 GiB, and some have 8 CPUs, so a
     /// Mac with fewer cores or little memory needs a measurement of its own.
     pub fn on(os: &str) -> Machines {
@@ -730,6 +732,99 @@ impl Machines {
             Machines::ONE
         }
     }
+}
+
+/// Why a test with a machine wants the whole host to itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Because {
+    /// It needs CPUs that run at the same moment. If the host gives it one after the other, too few of them meet, and it says so or its
+    /// mistake doesn't show.
+    CpusHaveToMeet,
+    /// It has a short time limit of its own, and says the same words if the host is slow as if somebody has made its mistake.
+    SlowLooksWrong,
+}
+/// A test that never runs beside another one with a machine, also where [`Machines`] says that several may run at once.
+#[derive(Clone, Copy, Debug)]
+pub struct Undisturbed {
+    pub test: &'static str,
+    pub because: Because,
+}
+const fn undisturbed(test: &'static str, because: Because) -> Undisturbed {
+    Undisturbed { test, because }
+}
+/// All of them. A test that waits for as long as it takes, or sees to it that two meet, isn't here, and nor is one whose limit is only there
+/// for a machine that hangs.
+///
+/// This is about the mistakes that need a machine and do more than wait. One that says `only_waits` waits beside others all the same.
+pub const UNDISTURBED: &[Undisturbed] = &[
+    // A copy has to be in the middle of a page as it goes, and only the CPU knows when that is.
+    undisturbed(
+        "carrick-bare flush_waits_for_readers",
+        Because::CpusHaveToMeet,
+    ),
+    // "they met too seldom". If the host stops the one that stands in line, somebody else gets the lock.
+    undisturbed(
+        "carrick-ladder a_token_between_two_cpus",
+        Because::CpusHaveToMeet,
+    ),
+    // Each round that comes too late gives the next one more time, and after a few of them it's the mistake's words.
+    undisturbed(
+        "carrick-ladder an_earlier_time_moves_the_alarm",
+        Because::SlowLooksWrong,
+    ),
+    // Both CPUs have to be asleep at one moment in more than half of its rounds.
+    undisturbed(
+        "carrick-ladder nobody_leaves_idle_during_the_check",
+        Because::CpusHaveToMeet,
+    ),
+    // "too few have met", after a hundred rounds.
+    undisturbed("carrick-ladder storm", Because::CpusHaveToMeet),
+    // "they never met": a kill, and a program's own exit.
+    undisturbed(
+        "carrick-ladder the_first_to_end_a_process_wins",
+        Because::CpusHaveToMeet,
+    ),
+    // `TwoLeaveAtOnce` shows only if one parent comes in between while the other one leaves.
+    undisturbed(
+        "carrick-ladder two_parents_end_at_the_same_moment",
+        Because::CpusHaveToMeet,
+    ),
+    // "they never met in between": one goes to sleep, and the other one hands it the token.
+    undisturbed(
+        "carrick-ladder two_threads_pass_a_token",
+        Because::CpusHaveToMeet,
+    ),
+    // An unmap has to cut a copy short, and only the CPU knows how far that one is.
+    undisturbed(
+        "carrick-ladder unmap_beside_a_copy",
+        Because::CpusHaveToMeet,
+    ),
+    // Of its nine machines the last one has the longest, and that is 256 ms until one CPU computes and the other one sleeps.
+    undisturbed(
+        "carrick-ladder whoever_gives_up_hears_how_it_stood",
+        Because::SlowLooksWrong,
+    ),
+    // It has to hear within a second that the machine has stopped.
+    undisturbed(
+        "carrick-ladder whoever_waits_hears_that_the_machine_has_stopped",
+        Because::SlowLooksWrong,
+    ),
+];
+fn is_undisturbed(test: &str) -> bool {
+    UNDISTURBED.iter().any(|one| one.test == test) && !wrong!(AnybodyHasNeighbours)
+}
+/// Those of `list` that no mistake names any more. A renamed one would run beside others, and nobody would notice.
+pub fn undisturbed_no_more(all: &[Planted], list: &[Undisturbed]) -> Vec<String> {
+    let named: BTreeSet<_> = all.iter().flat_map(|it| it.tests).map(|w| w.test).collect();
+    list.iter()
+        .filter(|one| !named.contains(one.test))
+        .map(|one| {
+            format!(
+                "`UNDISTURBED` has {:?}, and no mistake names that test",
+                one.test
+            )
+        })
+        .collect()
 }
 
 /// How [`check_scheduled`] shares the host between the tests without a machine, those with one, and those that only wait or build.
@@ -1070,9 +1165,9 @@ fn side_by_side<J: Send, R: Send>(
 
 /// Tries every mistake that can show on `schedule.cpu`. First each test runs with nothing planted, and it must pass. If one doesn't,
 /// that is the end: whatever is wrong with it would be wrong with its mistakes too, and somebody waits for this answer. Then the
-/// mistakes are planted, each in the company in which its test has passed:
+/// mistakes are planted, each beside as many others as its test had when it passed:
 /// 1. Tests without a machine run side by side, on `schedule.workers` cores.
-/// 2. Tests with a machine run `schedule.machines` at a time.
+/// 2. Tests with a machine run `schedule.machines` at a time, and those in [`UNDISTURBED`] with nobody beside them.
 /// 3. Mistakes with [`Beside::Waits`] only wait for a limit. They do so beside each other, on all cores
 ///    but one. Those with [`Beside::Builds`] only build, and do it there too, one at a time. If the program of such a
 ///    test could start a machine, that is an error, and it runs with nobody beside it.
@@ -1123,6 +1218,7 @@ pub fn check_scheduled(
             let has_machine = (schedule.is_vm)(test);
             let (lane, cores) = match (has_machine, mistake.beside) {
                 (false, None) => (&mut without, 1),
+                (true, None) if is_undisturbed(test) => (&mut alone, schedule.machines.0),
                 (true, None) => (&mut alone, 1),
                 (true, Some(Beside::Waits { cores })) => (&mut waiting, cores),
                 (false, Some(Beside::Builds { cores })) => {

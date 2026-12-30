@@ -17,11 +17,12 @@ fn main() -> ExitCode {
     };
     use carrick_ladder::part::Part;
     use carrick_ladder::plant::{
-        Machines, PrebuiltMode, Ran, Report, SLOW, Schedule, Signer, Told, Took, WAITS, build_jobs,
-        build_tests, by_first_test, check, check_healthy, check_planted_rustflags, check_scheduled,
-        every_mistake, forgotten, git_head, left_to_nobody, listed, load_manifest, parts_missing,
-        required_prebuilt_extras, resolve_prebuilt_mode, run_built, save_manifest, share,
-        slow_no_more, test_uses_vm, watch, who_is_close,
+        Machines, PrebuiltMode, Ran, Report, SLOW, Schedule, Signer, Told, Took, UNDISTURBED,
+        WAITS, build_jobs, build_tests, by_first_test, check, check_healthy,
+        check_planted_rustflags, check_scheduled, every_mistake, forgotten, git_head,
+        left_to_nobody, listed, load_manifest, parts_missing, required_prebuilt_extras,
+        resolve_prebuilt_mode, run_built, save_manifest, share, slow_no_more, test_uses_vm,
+        undisturbed_no_more, watch, who_is_close,
     };
     use carrick_ladder::programs::TargetArch;
     use carrick_ladder::reach::{Asked, Change, Rule, Tree, Why, left_alone, who_left_it_out};
@@ -67,6 +68,7 @@ fn main() -> ExitCode {
         &night.expect("what the night does"),
     ));
     wrong.append(&mut slow_no_more(&all, SLOW));
+    wrong.append(&mut undisturbed_no_more(&all, UNDISTURBED));
     wrong.append(&mut never_run(&all));
     let tests = tests_in(&root).expect("our own tests");
     wrong.append(&mut run_by_nobody(&tests, &all, &steps));
@@ -539,7 +541,7 @@ fn main() -> ExitCode {
         );
     }
     println!(
-        "\nPhases ({workers} workers): prep {:.2}s  nothing planted {:.2}s ({} runs)  planted: non-VM parallel {:.2}s ({} runs)  VM serial {:.2}s ({} runs, {} at a time)  VM waits {:.2}s ({} runs)",
+        "\nPhases ({workers} workers): prep {:.2}s  nothing planted {:.2}s ({} runs)  planted: non-VM parallel {:.2}s ({} runs)  VM {:.2}s ({} runs, up to {} at a time)  VM waits {:.2}s ({} runs)",
         prep_took.as_secs_f64(),
         report.phases.healthy.as_secs_f64(),
         report.phases.healthy_runs,
