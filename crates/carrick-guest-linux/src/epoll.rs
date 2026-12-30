@@ -8,7 +8,7 @@
 //! **An entry never keeps the file open.** It holds what is behind it ([`Side`]), and the file's end takes it out ([`Watchers`]).
 use crate::{
     CpuOf, LengthOf, LinuxRegs, Place, PlaceOrNull,
-    args::{NotCopied, NotYet, RoomForEvents, not_copied},
+    args::{NotCopied, RoomForEvents, not_copied},
     arguments,
     descriptors::{OpenFile, What},
     files,
@@ -27,9 +27,9 @@ use carrick_kernel::{
     pipe::{Counts, Seen},
 };
 use carrick_linux_abi::{
-    Access, Answer, CloseOnExec, Cpu, EpollAsks, EpollChange, EpollEvents, EpollFlags, EpollSize,
-    Errno, Event, EventRecord, Fd, Patience, PollEvent, PollEvents, ReadyCount, SignalSet,
-    TellsAgain, Word,
+    Access, CloseOnExec, Cpu, EpollAsks, EpollChange, EpollEvents, EpollFlags, EpollSize, Errno,
+    Event, EventRecord, Fd, Patience, PollEvent, PollEvents, ReadyCount, SignalSet, TellsAgain,
+    TimeSpec, Word,
 };
 use carrick_mem::{Nr, Ref, Sys, TakeError, Transfer};
 use carrick_sync::{At, Drain, Law, Level, Locked, Node, ObjectL, Top, Until, WatchL};
@@ -330,6 +330,13 @@ arguments! {
         mask: PlaceOrNull<SignalSet>,
         mask_len: LengthOf<SignalSet>,
     }
+    pub(crate) struct EpollPwait2Args<C: Cpu> {
+        set: Fd | EBADF,
+        events(at, room): RoomForEvents<C>,
+        time: PlaceOrNull<TimeSpec>,
+        mask: PlaceOrNull<SignalSet>,
+        mask_len: LengthOf<SignalSet>,
+    }
 }
 /// epoll_wait(2). Only x86-64 has it.
 pub(crate) fn epoll_wait<S: Sys>(
@@ -359,6 +366,33 @@ where
         meanwhile = Some(mask.get(cx)?)
     }
     let how_long = HowLong::from_now(cx, args.time.read());
+    let events = args.events.read();
+    hears(cx, me, events, args.set.read(), how_long, meanwhile)
+}
+/// epoll_pwait2(2). Its time is in memory and in nanoseconds, and none means for ever. That comes before all else: where it is (EFAULT), and whether
+/// there is such a time (EINVAL). Nobody says what was left of it, as `ppoll` does (record: `epoll-nanoseconds`).
+pub(crate) fn epoll_pwait2<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    args: EpollPwait2Args<CpuOf<S>>,
+) -> Result<ReadyCount, Early>
+where
+    <S::A as Arch>::Regs: LinuxRegs,
+{
+    let mut time = Patience::Forever;
+    if let Some(place) = args.time.read() {
+        let whole = place.get(cx)?.duration();
+        if whole.is_none() && !wrong!(AWrongTimeIsForEver) {
+            return Err(Errno::EINVAL.into());
+        }
+        time = whole.map_or(Patience::Forever, Patience::from)
+    }
+    let mut meanwhile = None;
+    if let Some(mask) = args.mask.read() {
+        args.mask_len.read()?;
+        meanwhile = Some(mask.get(cx)?)
+    }
+    let how_long = HowLong::from_now(cx, time);
     let events = args.events.read();
     hears(cx, me, events, args.set.read(), how_long, meanwhile)
 }
@@ -461,12 +495,4 @@ where
         let watch = pin!(watch);
         rests(cx, me, &One(watch.as_ref()), until, meanwhile)
     }
-}
-/// epoll_pwait2(2).
-pub(crate) fn epoll_pwait2<S: Sys>(
-    _: &mut Cx<'_, S>,
-    _: &LinuxThread<S>,
-    _: NotYet,
-) -> Result<Answer, Early> {
-    Err(Early::Unwritten)
 }

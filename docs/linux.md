@@ -174,6 +174,8 @@ These work, within the limits that are named, and on both CPUs unless it says ot
 
 - **`epoll_pwait`:** The same. While it waits, the thread has the signal mask that the call brings. With a time of 0 it runs no handler, and that is so on Linux too.
 
+- **`epoll_pwait2`:** The same, with its time in nanoseconds. Nobody says what was left of it, also as on Linux.
+
 - **`socket`:** There are no sockets yet, so every family is EAFNOSUPPORT. As on Linux, an unknown flag comes before that, and is EINVAL. So is a type that there isn't, if the family has a number below 46, which Linux could know.
 
 - **`getpeername`:** All that there is to say without sockets: EBADF if the number isn't open, or if it was opened with `O_PATH`, and ENOTSOCK for anything else.
@@ -351,7 +353,7 @@ A handler that runs ends the wait, and its action says what the program hears:
 | `read` and `write` of an eventfd | It's made once more | EINTR |
 | `wait4`, `waitid` | It's made once more | EINTR |
 | `poll`, `ppoll` | EINTR | EINTR |
-| `epoll_wait`, `epoll_pwait` | EINTR | EINTR |
+| `epoll_wait`, `epoll_pwait`, `epoll_pwait2` | EINTR | EINTR |
 | `rt_sigsuspend`, `pause` | EINTR | EINTR |
 | `nanosleep`, `clock_nanosleep` | EINTR | EINTR |
 

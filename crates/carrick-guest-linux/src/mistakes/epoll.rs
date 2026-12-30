@@ -13,4 +13,6 @@ carrick_wire::mistakes! {
     AHoleHidesWhatWasTold => ["carrick-ladder cases_that_run_already" says "epoll_line-hole: not as on Linux"];
     /// `epoll_pwait` with no time to wait runs a handler that only its set of signals lets through, as `ppoll` does.
     ALookAtASetHearsASignal => ["carrick-ladder cases_that_run_already" says "epoll-signals: not as on Linux"];
+    /// `epoll_pwait2` takes a time that there isn't, such as -1 second, for one that never comes.
+    AWrongTimeIsForEver => ["carrick-ladder cases_that_run_already" says "epoll-nanoseconds: not as on Linux"];
 }
