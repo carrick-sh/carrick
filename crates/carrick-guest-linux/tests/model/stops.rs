@@ -8,7 +8,7 @@ use super::{
         Its, LEAVES_ONCE_TOLD, Leaves, Program, holds_back, leaves, leaves_with, put_off,
         runs_where, runs_with_threads,
     },
-    linux_family::{Begins, Got},
+    linux_family::{Begins, Goes, Got, Look},
     machine::{beside, join_all, on_pause, reach, run_the_last, runs_beside, wait_for},
     platform::{Loom, top, whole},
     signal::{Nth, SIGNAL, To, WaitSignal},
@@ -18,7 +18,8 @@ use carrick_linux_abi::{
     ChildDid, ExitCode, FromArg, Pid, SigAction, Signal, Status, ThreadName, WaitOptions,
     WaitidOptions, Whom,
 };
-use carrick_sync::{Alert, Alerts, Ended, Until, wait_any};
+use carrick_sync::{Alert, Alerts, At, Ended, Top, Until, wait_any};
+use carrick_wire::InARow;
 use std::{any::Any, cell::Cell};
 
 carrick_kernel::scenarios! {
@@ -29,6 +30,7 @@ carrick_kernel::scenarios! {
     only_the_last_thread_hears_of_the_stop = only_the_last_hears::<SHIPS>, Some(0);
     a_signal_beside_the_end_of_a_stop = beside_the_walk::<SHIPS>, Some(0);
     a_process_ends_as_it_stops = ends_as_it_stops::<SHIPS>, Some(0);
+    a_process_is_killed_before_all_stand = is_killed_before_all_stand::<SHIPS>, Some(0);
     a_stop_beside_a_wait_for_a_turn = beside_a_turn::<SHIPS>, Some(0);
     a_stop_beside_a_fork_that_begins_again = beside_a_fork::<SHIPS>, Some(0);
     a_stop_beside_an_execve = beside_an_execve::<SHIPS>, Some(0);
@@ -385,6 +387,53 @@ fn ends_as_it_stops<const SHIPS: bool>() {
                 });
                 wait_for::<SHIPS>(WAITS);
                 stops_itself(cx, its)
+            }
+            _ => panic!("nobody lets it go on"),
+        });
+        runs_beside::<SHIPS>();
+        assert_eq!(
+            hears(cx, its, WUNTRACED),
+            (child, ENDS),
+            "what the parent hears"
+        );
+        leaves(cx, its)
+    })
+}
+/// One of two threads stops the process. Before it stands itself, the other one has ended the process and has come off the count. So all stand once
+/// it does, and the parent hears of the end alone.
+fn is_killed_before_all_stand<const SHIPS: bool>() {
+    const ENDS_IT: u32 = WAITS + 1;
+    const HAS_ENDED_IT: u32 = WAITS + 2;
+    runs_with_threads::<SHIPS>(|cx, its| {
+        GOES_ON.set(false);
+        let child = its.forks(cx, |cx, its| match its.calls_before() {
+            0 => {
+                has_another(cx, its, |cx, _| {
+                    reach::<SHIPS>(WAITS);
+                    wait_for::<SHIPS>(ENDS_IT);
+                    leaves_with(cx, 0);
+                    reach::<SHIPS>(HAS_ENDED_IT)
+                });
+                wait_for::<SHIPS>(WAITS);
+                stops_itself(cx, its);
+                // It begins with the stop, and looks again. Then it has to stand, and in the end it's on its way out.
+                let member = its.member();
+                let mut each = 0;
+                let look = |at: &mut At<'_, Top>| {
+                    each += 1;
+                    match each {
+                        1 => Look::Stops,
+                        2 => {
+                            reach::<SHIPS>(ENDS_IT);
+                            wait_for::<SHIPS>(HAS_ENDED_IT);
+                            let other = Nth::FIRST.after().expect("a second one");
+                            member.takes_no_more(&mut at.lend(), other, Goes::ItsProcess);
+                            Look::HasToStand
+                        }
+                        _ => Look::Got(()),
+                    }
+                };
+                member.looks(&mut cx.at, (Nth::FIRST, &cx.me), look);
             }
             _ => panic!("nobody lets it go on"),
         });

@@ -1027,12 +1027,14 @@ fn a_stop_waits_for_whoever_waits_for_a_folder() {
             let both = |other: u32| [other, to].map(u64::from);
             assert_eq!(goes(&mut host, None), [waits, kills, to].map(u64::from));
             assert_eq!(goes(&mut host, Some(waits)), both(kills), "it waits");
-            assert_eq!(goes(&mut host, Some(kills)), both(has_sent), "it's sent");
-            assert_eq!(
-                goes(&mut host, Some(has_sent)),
-                both(goes_on),
-                "whether the other thread goes on until the first one is back"
-            );
+            // If somebody else takes the stop, this thread stands before its next step or behind it.
+            for (from, other) in [(kills, has_sent), (has_sent, goes_on)] {
+                assert_eq!(
+                    goes(&mut host, Some(from)),
+                    both(other),
+                    "whether the other thread goes on until the first one is back"
+                )
+            }
             goes(&mut host, Some(goes_on));
             assert_eq!(goes(&mut host, Some(to)), [0; 0], "all are through");
             assert_eq!(slow.news.last(), Some(&(1, ENDED)));

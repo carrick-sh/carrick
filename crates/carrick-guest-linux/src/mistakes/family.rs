@@ -603,6 +603,14 @@ carrick_wire::mistakes! {
     ADeadProcessHasStopped => [
         "carrick-guest-linux stops::many::a_process_ends_as_it_stops" says "what the parent hears",
         "carrick-guest-linux stops::ships::a_process_ends_as_it_stops" says "what the parent hears"];
+    /// The same, but the thread that counts itself last has only looked at its signals. It forgets that its process has been killed.
+    AKilledOneStillStands => [
+        "carrick-guest-linux stops::many::a_process_is_killed_before_all_stand" says "what the parent hears",
+        "carrick-guest-linux stops::ships::a_process_is_killed_before_all_stand" says "what the parent hears"];
+    /// A thread looks whether its process has been killed, and only then takes the family's lock and counts itself. In between another thread has
+    /// ended the process and has come off the count.
+    ItLooksForTheKillTooEarly => ["carrick-guest-linux family::tests::a_kill_comes_before_the_last_one_stands"
+        says "a process is killed, and its parent hears of a stop"];
     /// A plain wait hears of a stop too.
     EveryWaitAsksForStops => [
         "carrick-guest-linux family::tests::a_parent_hears_of_a_stop_once" says "a plain wait, beside a stop"];

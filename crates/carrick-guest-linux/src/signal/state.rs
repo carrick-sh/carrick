@@ -1181,8 +1181,8 @@ impl<S: Sys> Signals<S> {
             if wrong!(AVoidStopKeepsItsPlace) {
                 return;
             }
-            one.rows
-                .loses_all_of(|signal| stops.has(*signal), &mut self.gone)
+            let goes = |signal: &Signal| stops.has(*signal) || wrong!(AVoidStopTakesAllAlong);
+            one.rows.loses_all_of(goes, &mut self.gone)
         }
     }
     /// Whether this signal, which ends the process, does so now. As long as the process has to stand, only SIGKILL does. All others wait, and the end
@@ -1342,7 +1342,11 @@ impl<S: Sys> Signals<S> {
         budget: &mut Budget<S>,
     ) -> Phase {
         let key = self.key_of(nth);
-        let next = self.next_for(key).filter(|_| !self.halt.is_on());
+        let next = self.next_for(key);
+        #[cfg(carrick_planted)]
+        let next =
+            next.or(wrong!(AStopIsntLookedForAgain).then_some((Signal::SIGTSTP, Source::Process)));
+        let next = next.filter(|_| !self.halt.is_on());
         let stops = |&(signal, _): &(Signal, Source)| {
             !self.is_caught(signal) && self.does(signal) == Does::Stops
         };
@@ -1673,7 +1677,7 @@ impl<S: Sys> Signals<S> {
             now.happens_to(at, process);
             walk.stage = Stage::Goes(phase);
             // Whoever has this hold tells its parent first.
-            if family.news.is_some() {
+            if family.news.is_some() && !wrong!(TheNextSignalHidesTheNews) {
                 break;
             }
         }
@@ -1856,7 +1860,9 @@ impl<S: Sys> Signals<S> {
                     "every live thread has signal state",
                 );
                 one.for_thread = one.for_thread.without(signal.into());
-                one.rows.loses(&signal, &mut self.gone)
+                if !wrong!(AThreadsOwnStopKeepsItsPlace) {
+                    one.rows.loses(&signal, &mut self.gone)
+                }
             }
         }
     }

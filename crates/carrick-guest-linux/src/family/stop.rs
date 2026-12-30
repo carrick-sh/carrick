@@ -72,6 +72,9 @@ impl<S: Sys> Heard<S> {
             let told = (member.family.known).with(at, |known, at| {
                 let mut budget = signal::Budget::of_one_hold();
                 let news = rest.sends(at, &member.signals, &mut budget)?;
+                if wrong!(ALaterHoldTellsNoParent) {
+                    return None;
+                }
                 known.tells_of_a_halt(at, member.pid, news, &mut budget)
             });
             ToldOfAChild::finishes(told, at, between)
@@ -152,14 +155,15 @@ impl<S: Sys> Member<S> {
                 Look::Got(what) => return Some(what),
                 Look::Stands => return None,
                 Look::HasToStand => {
-                    let ends = match me.word().alive() {
+                    let goes = || match me.word().alive() {
                         Ok(()) => Goes::ItAlone,
+                        Err(_) if wrong!(AKilledOneStillStands) => Goes::ItAlone,
                         Err(_) => Goes::ItsProcess,
                     };
                     let news = |signals: &signal::OfProcess<S>, at: &mut At<'_, _>| {
                         signals.stands(at, nth)
                     };
-                    self.counts(at, ends, news, signal::others_go_first::<S>)
+                    self.counts(at, goes, news, signal::others_go_first::<S>)
                 }
                 Look::Stops => self.begins_to_stop(at, nth),
             }
@@ -178,17 +182,20 @@ impl<S: Sys> Member<S> {
         self.signals.tells_all_to_stand(at, walk)
     }
     /// A thread counts itself, or comes off the count. If all stand now, its process's parent hears of it in this hold. But if the process has
-    /// ended, it hears of that alone.
+    /// ended, it hears of that alone. So `goes` is only asked in this hold, once all stand. Whoever has ended the process may be the one that
+    /// they were waiting for, and has said so before it came off the count.
     pub(super) fn counts<H: Level>(
         &self,
         at: &mut At<'_, H>,
-        goes: Goes,
+        goes: impl Fn() -> Goes,
         counts: impl FnOnce(&signal::OfProcess<S>, &mut At<'_, FamilyL>) -> Option<OfAHalt>,
         between: fn(&mut At<'_, H>),
     ) {
+        let early = wrong!(ItLooksForTheKillTooEarly).then(&goes);
         let told = (self.family.known).with(at, |known, at| match counts(&self.signals, at)? {
             OfAHalt::AllStand(all, _)
-                if goes == Goes::ItsProcess && !wrong!(ADeadProcessHasStopped) =>
+                if early.unwrap_or_else(&goes) == Goes::ItsProcess
+                    && !wrong!(ADeadProcessHasStopped) =>
             {
                 all.told();
                 None
@@ -214,7 +221,7 @@ impl<S: Sys> Member<S> {
         let news = |signals: &signal::OfProcess<S>, at: &mut At<'_, _>| {
             signals.comes_off_the_count(at, nth, still)
         };
-        self.counts(at, goes, news, signal::goes_on_at_once)
+        self.counts(at, || goes, news, signal::goes_on_at_once)
     }
     /// Sends a signal to the one thread with this number, if it belongs to `process` (when given): tkill(2), tgkill(2), rt_tgsigqueueinfo(2). Says
     /// whether that thread was there. If not, it's ESRCH.
@@ -244,6 +251,12 @@ impl<S: Sys> Member<S> {
                 known.has_heard(at, member, sent, (&mut budget, &mut heard))
             }
         });
+        if wrong!(OneThreadsWalkIsForgotten) {
+            return Ok(found);
+        }
+        if wrong!(OneThreadsWalkForgetsWhatWasSaid) {
+            budget = signal::Budget::of_one_hold()
+        }
         heard.finishes(at, &mut budget, signal::others_go_first::<S>);
         budget.says_so()?;
         Ok(found)
