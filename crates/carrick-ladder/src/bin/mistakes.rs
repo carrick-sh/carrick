@@ -17,22 +17,22 @@ fn main() -> ExitCode {
     };
     use carrick_ladder::part::Part;
     use carrick_ladder::plant::{
-        LONGER, Machines, PrebuiltMode, Ran, Report, SLOW, Schedule, Signer, Told, Took,
+        LONGER, Machines, OwnFiles, PrebuiltMode, Ran, Report, SLOW, Schedule, Signer, Told, Took,
         UNDISTURBED, WAITS, build_jobs, build_tests, by_first_test, check, check_healthy,
         check_planted_rustflags, check_scheduled, every_mistake, forgotten, git_head,
         left_to_nobody, limit_of, listed, load_manifest, long_no_more, parts_missing,
-        required_prebuilt_extras, resolve_prebuilt_mode, run_built, save_manifest, share,
-        slow_no_more, test_uses_vm, undisturbed_no_more, watch, who_is_close,
+        read_own_files, required_prebuilt_extras, resolve_prebuilt_mode, run_built, save_manifest,
+        share, slow_no_more, test_uses_vm, undisturbed_no_more, watch, who_is_close,
     };
     use carrick_ladder::programs::TargetArch;
     use carrick_ladder::reach::{
-        Asked, Change, Rule, Tree, Why, left_alone, named_in_vain, who_left_it_out,
+        Asked, Change, Rule, Why, left_alone, named_in_vain, who_left_it_out,
     };
-    use carrick_ladder::sources::{missing_somewhere, only_with, run_by_nobody, tests_in};
+    use carrick_ladder::sources::{missing_somewhere, only_with, run_by_nobody};
     use carrick_wire::Planted;
     use std::{
         collections::{BTreeMap, BTreeSet},
-        env, fs,
+        env,
         path::Path,
         process::Command,
         thread,
@@ -47,39 +47,6 @@ fn main() -> ExitCode {
     const ARM_LINUX: &str = "aarch64-linux";
     const LIST_LIMIT: Duration = Duration::from_secs(60);
 
-    let all = every_mistake();
-
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let has_a_list =
-        |src: &Path| src.join("mistakes.rs").exists() || src.join("mistakes/mod.rs").exists();
-    let have_a_list: BTreeSet<String> = ["crates", "third_party"]
-        .iter()
-        .flat_map(|dir| fs::read_dir(root.join(dir)).expect("our crates"))
-        .map(|krate| krate.expect("a crate"))
-        .filter(|krate| has_a_list(&krate.path().join("src")))
-        .map(|krate| krate.file_name().into_string().expect("a crate's name"))
-        .collect();
-    let mut wrong = forgotten(&have_a_list, &all);
-    wrong.append(&mut misplaced(LANES, &all));
-    let steps = fs::read_to_string(root.join(".github/workflows/checks.yml"));
-    let steps = steps.expect("what CI does");
-    wrong.append(&mut left_to_nobody(&all, &steps));
-    let night = fs::read_to_string(root.join(".github/workflows/night.yml"));
-    wrong.append(&mut parts_missing(
-        &steps,
-        &night.expect("what the night does"),
-    ));
-    wrong.append(&mut slow_no_more(&all, SLOW));
-    wrong.append(&mut undisturbed_no_more(&all, UNDISTURBED));
-    wrong.append(&mut long_no_more(&all, LONGER));
-    wrong.append(&mut never_run(&all));
-    let tests = tests_in(&root).expect("our own tests");
-    wrong.append(&mut run_by_nobody(&tests, &all, &steps));
-    wrong.append(&mut missing_somewhere(&tests, &all));
-    wrong.append(&mut carrick_ladder::sources::in_the_wrong_company(
-        &tests, &all,
-    ));
-
     let Asked {
         what: asked,
         since,
@@ -92,8 +59,37 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let tree = (since.is_some() || asked.as_deref() == Some("list"))
-        .then(|| Tree::read(&root).expect("our own files"));
+
+    let all = every_mistake();
+
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let need_tree = since.is_some() || asked.as_deref() == Some("list");
+    let OwnFiles {
+        have_a_list,
+        steps,
+        night,
+        tests,
+        tree,
+    } = match read_own_files(&root, need_tree) {
+        Ok(files) => files,
+        Err(why) => {
+            eprintln!("mistakes.sh: {why}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let mut wrong = forgotten(&have_a_list, &all);
+    wrong.append(&mut misplaced(LANES, &all));
+    wrong.append(&mut left_to_nobody(&all, &steps));
+    wrong.append(&mut parts_missing(&steps, &night));
+    wrong.append(&mut slow_no_more(&all, SLOW));
+    wrong.append(&mut undisturbed_no_more(&all, UNDISTURBED));
+    wrong.append(&mut long_no_more(&all, LONGER));
+    wrong.append(&mut never_run(&all));
+    wrong.append(&mut run_by_nobody(&tests, &all, &steps));
+    wrong.append(&mut missing_somewhere(&tests, &all));
+    wrong.append(&mut carrick_ladder::sources::in_the_wrong_company(
+        &tests, &all,
+    ));
     // A whole run tries each mistake, and so it says that anyway.
     if let Some(tree) = &tree {
         wrong.append(&mut named_in_vain(&all, &tests, tree))

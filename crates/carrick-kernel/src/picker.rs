@@ -5,7 +5,7 @@
 //! loses its largest memory, with every program that has it. What a program asks for says nothing about whether it ends.
 //!
 //! It has its stack from the start, and never asks for memory itself.
-use crate::{Kernel, Thread, drain_here};
+use crate::{Kernel, Thread};
 use carrick_mem::{Picked, Ref, Sys};
 use carrick_sync::{At, Current, Top};
 use carrick_wire::wrong;
@@ -25,9 +25,9 @@ pub(crate) fn picks<S: Sys>(
     drop(first);
     loop {
         let turn = frames.waits_until_dry(at, me);
+        // What ended while the choice still had it is on this CPU's list, and may be enough. The mark notes that, and this thread's next sleep
+        // empties the list.
         let chosen = S::memory().who_ends(&mut at.lend());
-        // What ended while the choice still had it is on this CPU's list, and may be enough.
-        drain_here::<S>(&mut at.lend());
         match frames.marks(at, me, turn, chosen) {
             Picked::Ends(memory) => kernel.tells_its_programs(at, &memory),
             Picked::NobodyIsLeft => (),

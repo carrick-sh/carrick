@@ -1004,7 +1004,10 @@ fn test_compound_retirement() {
 /// anonymous chunks of random page counts, write and read back the first
 /// word, and `munmap`; one thread creating and joining short-lived siblings
 /// `SIBLING_HANDOFF_SPAWNS` times. A SIGSEGV ends the program; a wrong byte counts as a mismatch.
-const SIBLING_HANDOFF_SPAWNS: usize = 1500;
+///
+/// The old program made 1,500. Each new thread waits for its turn behind the four that never sleep, so nearly all of the program's time
+/// went by with that (#5668). With two CPUs, 99 of 100 threads are made while a touch goes on.
+const SIBLING_HANDOFF_SPAWNS: usize = 100;
 static SIBLING_HANDOFF_TOUCH_MISMATCHES: AtomicUsize = AtomicUsize::new(0);
 
 fn test_sibling_handoff_first_touch() {

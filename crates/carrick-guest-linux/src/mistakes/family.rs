@@ -371,7 +371,7 @@ carrick_wire::mistakes! {
         "carrick-ladder a_signal_reaches_whom_it_means" says "not as on Linux"];
     /// A process that ignores SIGCHLD still has a child that has ended, and so its number is never free again: nobody waits.
     IgnoredChildStays => ["carrick-guest-linux family::tests::ignored_children_leave_nothing" says "a number after an ignored end",
-        "carrick-ladder each_scenario_ends_as_on_linux" says "the last wait says"];
+        "carrick-ladder s1_ends_as_on_linux" says "the last wait says"];
     /// Process 1 ignores SIGCHLD and gets an orphan that has ended already. Nobody waits for that one either.
     IgnoredOrphanStays => ["carrick-guest-linux family::tests::ignored_children_leave_nothing" says "an orphan that had ended"];
     /// Process 1 gets an orphan that has ended already, and no SIGCHLD for it. A program that waits only once that signal has come
