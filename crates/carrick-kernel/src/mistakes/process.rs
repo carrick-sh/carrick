@@ -138,18 +138,6 @@ carrick_wire::mistakes! {
     /// A program becomes another one, and still counts as one that has its old space.
     AnOldSpaceStaysCounted => ["carrick-ladder vfork::an_execve_gives_the_memory_back"
         says "LEAVE: a space goes, and a program still has it"];
-    /// A program was refused a page, and lets go of a space that another one still has. Whoever is next in line is refused at once, and a
-    /// pipe's pages come back a moment later.
-    TheNoteGoesWithTheSpace => [
-        "carrick-ladder vfork::a_refused_borrowers_pipe_is_for_the_next" says "left: Some((1, Ended(End { how: Exited, code: 3 })))",
-        "carrick-ladder vfork::a_refused_borrowers_stack_is_for_the_next" says "left: Some((1, Ended(End { how: Exited, code: 3 })))"];
-    /// The same, but with all that the program had, and only its stack comes back later.
-    TheNoteGoesBeforeTheStack => ["carrick-ladder vfork::a_refused_borrowers_stack_is_for_the_next"
-        says "left: Some((1, Ended(End { how: Exited, code: 3 })))"];
-    /// A program was refused a page, and ends as the last one in its space, but a CPU still has that. Whoever wants a page next is refused,
-    /// and all the program's pages come back a moment later.
-    TheSpaceGetsNoNote => ["carrick-ladder an_end_waits_for_a_cpu_that_has_the_space"
-        says "nobody waits for a CPU that has the space"];
     /// Whoever has an old space drops it without a word, and a parent may wait for that.
     NobodyMissesARelease => ["carrick-ladder an_old_space_has_to_be_released"
         says "LEAVE: a space goes, and a program still has it"];
@@ -277,8 +265,29 @@ carrick_wire::mistakes! {
         "carrick-ladder another_container_ends_and_leaves_nothing"
             says "what is in use after a container beside another one, and before it, on 1 CPUs (waits, killed: false)",
         "carrick-ladder some_of_the_first_quarter" says "LEAVE: the machine is over, and a program isn't"];
+    /// A memory ends as a whole, and a program there goes on making children that have it too. Whoever ends it may never come to the last one.
+    AChildJoinsAMemoryThatEnds => ["carrick-kernel model::ends::ships::a_child_comes_after_the_mark"
+        says "a child joins a memory that ends"];
+    /// Whoever ends a memory ends each program that it comes by.
+    WhoeverIsThereEndsWithIt => ["carrick-kernel model::ends::ships::an_exec_out_of_a_memory_that_ends"
+        says "it has another memory, and ends with its old one"];
+    /// A thread was killed long ago, and stands in line for its last word. Its memory ends as a whole, and whoever ends that skips it.
+    OnlyTheLivingHearAtOnce => ["carrick-kernel model::ends::ships::two_stay_for_their_last_words"
+        says "a thread sleeps for ever"];
+    /// The first few threads of a process hear that its memory ends, and nobody comes back for the others.
+    OnlyTheFirstFewHearAtOnce => ["carrick-kernel model::ends::ships::two_stay_for_their_last_words"
+        says "a thread sleeps for ever"];
     /// A thread has gone, and its stack in the kernel still counts.
     AStackCountsForEver => [
         "carrick-ladder uses::whoever_ends_uses_nothing_any_more" says "the thread has gone",
         "carrick-ladder an_inside_load_without_memory_says_so" says "what is left of it"];
+    /// A program is launched, and its memory ends because there is none left. The host hears that somebody has killed it.
+    ALaunchHidesWhyItEnded => ["carrick-ladder no_memory_for_a_launch_is_reported" says "NotStarted(Killed)"];
+    /// The kernel's own thread that picks who ends never begins. So whoever finds no memory ends, however little it has.
+    NobodyPicks => ["carrick-ladder ends::a_small_one_asks_and_a_large_one_ends"
+        says "a child without memory is killed, and the first one hears so"];
+    /// The kernel's own two threads begin at the same time. On one CPU one of them has to wait, so an alarm is set for the other, and rings
+    /// long after both sleep.
+    TheFirstBeginsBesideThePicker => ["carrick-ladder a_slice_ends_each_three_ms_and_never_alone"
+        says "alone on its CPU arms no slice alarm"];
 }

@@ -5,8 +5,8 @@
 //! between two pieces of work, [`catches_up`]. A CPU may sleep with a full pocket: whoever wants that memory wakes it.
 use super::{
     machine::{
-        beside, catches_up, enable_pockets, faults, idle_until_wake, join_the_last, reach,
-        register_wake, runs, wait_for, wake_cpu,
+        beside, catches_up, enable_pockets, idle_until_wake, join_the_last, reach, register_wake,
+        runs, wait_for, wake_cpu,
     },
     memory::{Frame, pocket_over, take, take_filler_after_refill, with_pocket_12},
     platform::{Desk, Loom, set_desk, top, whole},
@@ -16,7 +16,7 @@ use crate::{
     sched::{Joins, Question, Rest, RunQueue, Seat, Wakes},
 };
 use carrick_arch::Pages;
-use carrick_mem::{Buffer, Note, PocketCpus, Sys, TakeError};
+use carrick_mem::{Buffer, PocketCpus, Space, Sys, TakeError};
 use carrick_sync::{CpuL, Locked};
 use carrick_wire::CpuId;
 use loom::sync::atomic::{AtomicBool, Ordering::SeqCst};
@@ -261,30 +261,33 @@ fn answers_nobody<const SHIPS: bool>() {
     pocket_over(all)
 }
 
-/// CPU 1's program was refused a page, and it ends of it. What it had goes into the pocket of its CPU, and its end is over once
+/// Nobody has a free page, and CPU 1's program was chosen to end. What it had goes into the pocket of its CPU, and its end is over once
 /// that CPU says that all is back. CPU 0's program wants a page meanwhile, and gets one.
 fn ends_into_a_pocket<const SHIPS: bool>() {
     let (world, all) = with_pocket_12::<SHIPS>(4);
     let over = Arc::new(AtomicBool::new(false));
     let its = Arc::clone(&over);
+    let space = Space::<Loom<SHIPS>>::new(&mut top()).expect("room");
+    space.is_for_one_more(&mut top());
     let theirs: Vec<Frame<SHIPS>> = (0..2).map(|_| take::<SHIPS>().expect("room")).collect();
     let rest: Vec<Frame<SHIPS>> = std::iter::from_fn(take::<SHIPS>).collect();
     enable_pockets::<SHIPS>(Pages(4));
     beside::<SHIPS>(move || {
         runs(world.me(1));
         register_wake();
-        let note: &'static Note<Loom<SHIPS>> = Box::leak(Box::default());
-        faults(note);
         assert!(take::<SHIPS>().is_none(), "nothing was free");
-        assert!(note.is_here(), "its program goes on");
+        let owners = space.owners().clone();
+        owners.has_to_go(&mut top());
+        assert!(owners.ends_as_a_whole(&mut top()), "one program has it");
         reach::<SHIPS>(1);
         drop(theirs);
-        note.goes();
+        space.lets_go(&mut top());
+        drop(space);
+        owners.closes(&mut top());
+        drop(owners);
         answers_until::<SHIPS>(&its)
     });
     wait_for::<SHIPS>(1);
-    let mine: &'static Note<Loom<SHIPS>> = Box::leak(Box::default());
-    faults(mine);
     let page = take::<SHIPS>();
     assert!(
         page.is_some(),
