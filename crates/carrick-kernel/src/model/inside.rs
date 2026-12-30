@@ -12,6 +12,7 @@ use super::{
     platform::{Loom, top, whole},
 };
 use crate::{Cx, Kill, Process};
+use carrick_arch::{KernelStack, Pages};
 use carrick_mem::Ref;
 use carrick_sync::{Ended, Until};
 use carrick_wire::{How, StartError};
@@ -80,6 +81,7 @@ fn beside_a_load<const WHO: u8, const STAYS: bool, const SHIPS: bool>() {
         } else {
             Ok(())
         };
+        let before = is_held(cx);
         let ready = its.launches(cx, load, |cx, its| {
             wait_for::<SHIPS>(if STAYS { HEARD } else { LEFT });
             makes_a_step(cx, its)
@@ -98,7 +100,7 @@ fn beside_a_load<const WHO: u8, const STAYS: bool, const SHIPS: bool>() {
         if ends.container {
             beside::<SHIPS>(move || container.end(&mut top(), Kill::Asked))
         }
-        hears(cx, &child, ends);
+        hears(cx, &child, ends, before);
         drop(child);
         reach::<SHIPS>(HEARD);
         if STAYS {
@@ -120,11 +122,16 @@ fn beside_a_load<const WHO: u8, const STAYS: bool, const SHIPS: bool>() {
     drop(first);
     nothing_is_left::<SHIPS>()
 }
+/// What the caller's container holds beside its memories: stacks, and what is still to be loaded.
+fn is_held<const SHIPS: bool>(cx: &Cx<'_, Loom<SHIPS>>) -> Pages {
+    cx.process().container().tally().held()
+}
 /// What a personality's call does after the commit.
 fn hears<const SHIPS: bool>(
     cx: &mut Cx<'_, Loom<SHIPS>>,
     child: &Ref<Process<Loom<SHIPS>>>,
     ends: Ends,
+    before: Pages,
 ) {
     let ended_itself = ends.caller || ends.container;
     match child.loaded_or_gone(&mut cx.at, &cx.me, Until::default()) {
@@ -134,6 +141,12 @@ fn hears<const SHIPS: bool>(
                 take_loads(),
                 1,
                 "it counts as loaded, and so many have loaded"
+            );
+            // The child's stack may be gone already, if somebody has ended it.
+            let more = is_held(cx).0 - before.0;
+            assert!(
+                [0, KernelStack::PAGES].contains(&more),
+                "it has loaded, and the container holds {more} pages more: the description still counts"
             )
         }
         Ok(Err(why)) => {

@@ -357,11 +357,7 @@ impl<S: Sys> Thread<S> {
             Begin::Load(payload, held) => {
                 let nowhere = must(UserVa::new(0), "zero is a user address");
                 let mut regs = UserRegs::start(nowhere, nowhere);
-                Self::run_program(this, at, me, &raw mut regs, |cx| {
-                    let may_run = cx.load(payload);
-                    drop(held);
-                    may_run
-                });
+                Self::run_program(this, at, me, &raw mut regs, |cx| cx.load(payload, held));
             }
             Begin::Copy(mut regs, copied) => {
                 Self::run_program(this, at, me, &raw mut regs, |cx| cx.go_on(copied));
@@ -636,7 +632,9 @@ impl<'a, S: Sys> Cx<'a, S> {
     /// Says whether the new program may run. The CPU's other registers are reset first, because the personality may set some of
     /// them for its program, such as the thread pointer. Those stay, also if it sleeps after that: the thread has a space by now, and
     /// whoever has one keeps these registers over a sleep.
-    fn load(&mut self, payload: Ref<Bytes<S>>) -> bool {
+    ///
+    /// `payload` goes before anybody hears that the program has loaded, and so does `held`, which counts it.
+    fn load(&mut self, payload: Ref<Bytes<S>>, held: Option<Held<S>>) -> bool {
         let is_reset_late = wrong!(TheResetComesAfterTheLoad);
         if !is_reset_late && !wrong!(NewProgramSeesOldVectors) {
             fresh_extra::<S::A>()
@@ -654,6 +652,8 @@ impl<'a, S: Sys> Cx<'a, S> {
         } else {
             drop(payload)
         }
+        // Otherwise it goes here.
+        let _too_long = wrong!(ADescriptionCountsTooLong).then_some(held);
         if is_reset_late {
             fresh_extra::<S::A>()
         }

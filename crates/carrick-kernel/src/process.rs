@@ -434,10 +434,12 @@ impl<S: Sys> Process<S> {
         }
     }
     /// As [`loaded`](Self::loaded), but after a failure it also waits until the process has [`closed`](Self::closed), so all that it had is
-    /// back. The answer says why nothing runs. How the process ended doesn't: that is [`How::Killed`], also if its program was a bad
-    /// one.
+    /// back. The answer says why nothing runs. How the process ended doesn't: that is [`How::OutOfMemory`] if there was no memory for the
+    /// load, and [`How::Killed`] otherwise, also if its program was a bad one.
     ///
-    /// A process fails to load only once, and its one thread goes straight to its end from there. So the second wait is short.
+    /// A process fails to load only once, and its one thread goes straight to its end from there. So the second wait is short. If the
+    /// time of `until` is over in it, the answer is [`Ended::TimedOut`], although it's known by then that the load has failed. Whoever
+    /// asks again hears that.
     pub fn loaded_or_gone(
         &self,
         at: &mut At<'_, Top>,

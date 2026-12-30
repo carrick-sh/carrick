@@ -87,10 +87,17 @@ carrick_wire::mistakes! {
         "carrick-ladder an_inside_launch_runs" says "how the maker left"];
     /// It gets a container of its own, as a program that the host launches does.
     AnInsideLaunchGetsAContainer => ["carrick-ladder an_inside_launch_begins_empty" says "its container"];
+    /// It counts as one that has used as much memory as its maker, which it never had.
+    AnInsideLaunchHasItsMakersMost => ["carrick-ladder an_inside_launch_begins_empty" says "the most that it has had"];
+    /// Its maker counts as one that has lent its memory, as after `vfork`, and can't make another child until this one has ended.
+    AnInsideLaunchBorrows => ["carrick-ladder an_inside_launch_outlives_its_maker"
+        says "a thread that waits for a child makes another"];
     /// Its maker keeps to some CPUs, and the child doesn't hear of that.
     AnInsideLaunchRunsAnywhere => ["carrick-ladder an_inside_launch_begins_empty" says "where it may run"];
     /// What a program has copied from another's memory, to be loaded, is nobody's.
     ADescriptionIsntCounted => ["carrick-ladder a_description_counts_for_the_container" says "with a copy of 1 bytes"];
     /// The same for bytes that the kernel had already.
     AReadyDescriptionIsntCounted => ["carrick-ladder a_description_counts_for_the_container" says "with 1 bytes that it had"];
+    /// Whoever waits hears that the program has loaded, and what it was loaded from still counts for a moment.
+    ADescriptionCountsTooLong => ["carrick-kernel model::inside::ships::nobody_is_killed" says "the description still counts"];
 }

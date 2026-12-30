@@ -95,8 +95,8 @@ enum Child {
     NeverLoads,
     /// Its load wants a page.
     WantsAPage,
-    /// Has a child that sleeps, and exits.
-    MakesOne,
+    /// Has two children that sleep, and exits. It makes the second one while the first still lives.
+    MakesTwo,
 }
 #[derive(Clone, Copy)]
 enum Does {
@@ -245,6 +245,8 @@ impl<S: Sys> Nest<S> {
         assert!(found.is_err(), "its maker's page is in its memory");
         let its = cx.process().container().number();
         assert_eq!(its, makers, "its container");
+        let most = cx.process().clone().most_pages(&mut cx.at);
+        assert_eq!(most, cx.space.pages_now(), "the most that it has had");
         let thread = cx.thread().clone();
         let may = (self.family).with(&mut cx.at, |_, at| thread.allowed(&mut at.lend()));
         assert_eq!(may, CpuSet::only(CpuId(1)), "where it may run");
@@ -406,9 +408,9 @@ impl<S: Sys> Nest<S> {
         drop(child);
         assert_eq!(uses(cx), before, "what is left of it")
     }
-    /// Its maker exits, and it goes on. The first process does, and it goes too.
+    /// The maker of two exits, and they go on. The first process does, and they go too.
     fn outlives(&'static self, cx: &mut Cx<'_, S>) {
-        let maker = self.child(cx, Child::MakesOne);
+        let maker = self.child(cx, Child::MakesTwo);
         assert_eq!(Self::hears(cx, &maker), Ok(()), "how it loaded");
         assert_eq!(Self::sees_its_end(cx, &maker), How::Exited);
         assert_eq!(ends(), [How::Exited], "only the maker has ended")
@@ -462,7 +464,7 @@ impl<S: Sys> ThreadRole<S> for Member<S> {
             }
             Child::HasCode => return load_code(cx, &code(&[LEAVE])),
             Child::WantsAPage => return has_pages(cx, 1),
-            Child::Loads | Child::Sleeps | Child::MakesOne => {}
+            Child::Loads | Child::Sleeps | Child::MakesTwo => {}
         }
         Ok(())
     }
@@ -487,7 +489,7 @@ impl<S: Sys> ThreadRole<S> for Member<S> {
                 STEPS.fetch_add(1, Relaxed);
                 match child {
                     Child::Sleeps => return all.sleeps(cx),
-                    Child::MakesOne => drop(all.child(cx, Child::Sleeps)),
+                    Child::MakesTwo => drop([(); 2].map(|()| all.child(cx, Child::Sleeps))),
                     Child::Looks(_)
                     | Child::Loads
                     | Child::HasCode
@@ -591,7 +593,7 @@ fn an_inside_load_without_memory_says_so() {
 fn an_inside_launch_outlives_its_maker() {
     alone("an_inside_launch_outlives_its_maker", || {
         does(Test::Outlives, 1);
-        assert_eq!(ends(), [How::Killed], "and goes with the first process")
+        assert_eq!(ends(), [How::Killed; 2], "and goes with the first process")
     })
 }
 /// Half of them load, and half of them fail. As much is out after 2,000 as after 1,000.

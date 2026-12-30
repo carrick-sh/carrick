@@ -166,7 +166,18 @@ impl<'a, S: Sys> Cx<'a, S> {
         let (payload, held) = what.into_parts();
         let loaded = wrong!(AnInsideLaunchCountsAsLoaded).then_some(Ok(()));
         let begin = Begin::Load(payload, Some(held));
-        self.child(begin, space, child, (loaded, Pages(0)))
+        let has = if wrong!(AnInsideLaunchHasItsMakersMost) {
+            self.process().most_pages(&mut self.at)
+        } else {
+            Pages(0)
+        };
+        let ready = self.child(begin, space, child, (loaded, has))?;
+        #[cfg(carrick_planted)]
+        if wrong!(AnInsideLaunchBorrows) {
+            let maker = Maker::Waits;
+            return Ok(ForkReady { maker, ..ready });
+        }
+        Ok(ready)
     }
     fn finish_child(
         &mut self,
