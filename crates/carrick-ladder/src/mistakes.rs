@@ -25,6 +25,10 @@ carrick_wire::mistakes! {
         "carrick-ladder clocks::a_cut_in_a_fork_with_three_pages" says "with 1 cuts at",
         "carrick-ladder clocks::a_cut_in_a_start" says "with 1 cuts at",
         "carrick-ladder clocks::a_cut_in_a_pipe" says "with 1 cuts at"];
+    /// A program was over before anybody asked. The one round after its end passes for one of the program's.
+    ARoundAfterItsEndIsLikeAnyOther => ["carrick-ladder look_cost::tests::a_round_after_the_end_is_no_round_of_the_program" says "AsksAfterItsEnd"];
+    /// Whoever reads a program's output stops once there is enough of it. Then the program writes into a pipe that nobody has.
+    WhoeverReadsHasEnough => ["carrick-ladder look_cost::tests::all_is_read_and_the_end_is_kept" says "all of it is read"];
     /// A layer that takes a name away has none of the marks for it.
     AMarkIsForgotten => ["carrick-ladder yardstick::tests::the_layers_make_the_same_image"
         says "nobody has taken these away"];
@@ -86,6 +90,10 @@ carrick_wire::mistakes! {
     APlaceIsLeftToChance => ["carrick-ladder whoever_misses_a_place_of_threads_is_wrong" says "chance decides about"];
     /// A run doesn't get to its place, and nobody finds that odd.
     AnyRunMayMiss => ["carrick-ladder whoever_misses_a_place_of_threads_is_wrong" says "nobody minds that no run got there"];
+    /// A run has missed its place, and the slices that ended are told as other losses of a CPU.
+    TheLossesAreSwapped => ["carrick-ladder a_miss_says_how_a_cpu_was_lost" says "5 times as its slice ended, and 3 times otherwise"];
+    /// It says 0 and 0 each time, and whoever reads that looks for another cause.
+    ARunNotesNoLoss => ["carrick-ladder a_run_notes_how_it_lost_its_cpu" says "a run has lost its CPU and doesn't note it"];
     /// The facts of a program don't say any more that it has places of threads, so chance decides about these again.
     AProgramLosesItsMark => [
         "carrick-ladder each_place_of_threads_may_lack_memory" says "execve_threads-fails-in-turns doesn't go to each place",
@@ -120,9 +128,6 @@ carrick_wire::mistakes! {
     /// A stack that is prepared again goes on with whoever was there before.
     TheOldLifeGoesOn => ["carrick-ladder a_stack_lives_twice"
         says "somebody came back from the dead"];
-    /// A toy program has ended, and its object still has its input. So its job is over before the host has answered the last `Recv`.
-    AToyKeepsItsStreams => ["carrick-ladder a_close_overtakes_a_recv" says "it says too early that it's over",
-        "carrick-ladder a_close_comes_before_the_recv_that_it_counts" says "it says too early that it's over"];
     /// A machine is over at the first halt, whatever the other CPUs still do.
     TheFirstHaltEndsIt => ["carrick-ladder a_crash_after_a_halt_counts" says "passes, and should stop"];
     /// A CPU has found that something is wrong and halts, and the machine waits for one that waits for that CPU.
@@ -323,6 +328,8 @@ carrick_wire::mistakes! {
     EverythingIsNear => ["carrick-ladder reach::tests::a_change_is_about_some_of_what_it_reaches" says "it is about these"];
     /// Pull requests leave out what they can't reach, and nobody notices that the night doesn't try it either.
     NobodyTriesThemAll => ["carrick-ladder every_part_is_started" says "nobody tries what they leave out"];
+    /// The job that tries the mistakes leaves a part out, or is green though one of them is red. Nobody notices.
+    WhoTriesThemMayBeExcused => ["carrick-ladder whoever_tries_the_mistakes_has_no_excuse" says "nobody notices"];
     /// A new program is tried at some places like all the others, so another choice makes the next pull request red.
     ChanceDecidesAboutNewOnes => ["carrick-ladder named::tests::a_new_program_runs_alone_too" says "chance decides about a new one"];
     /// Each part of a run tries every case of a new program alone, and not only its share. For one with a long case that takes a part past its limit.
@@ -385,6 +392,20 @@ carrick_wire::mistakes! {
     TheyStayBusy => ["carrick-ladder ready::tests::nobody_stays_busy" says "they stay busy"];
     /// Half an hour goes by before somebody hears that the tree isn't clean.
     ASlowPointIsTriedAnyway => ["carrick-ladder ready::tests::what_takes_minutes_waits_for_the_rest" says "nobody needs it"];
+    /// `ready` ignores a failing GitHub check run and calls the commit green.
+    RedCheckIsIgnored => ["carrick-ladder ready::tests::github_checks_reports_red_checks" says "red check"];
+    /// `ready` treats a still-running GitHub check as green.
+    RunningCheckIsGreen => ["carrick-ladder ready::tests::github_checks_still_running_is_not_ready" says "still running"];
+    /// `ready` counts a skipped GitHub job as a green one.
+    SkippedCheckIsGreen => ["carrick-ladder ready::tests::github_checks_skipped_is_no_green" says "must never count as green"];
+    /// `ready` treats a missing `gh`, failed `gh`, or commit with no check runs as green.
+    NoAnswerFromGitHubIsGreen => ["carrick-ladder ready::tests::github_checks_no_pr_or_no_answer_is_not_ready" says "no answer"];
+    /// `ready` counts non-quick-set jobs (such as `miri` or `ships`) toward the quick-set green count.
+    FullSetCountsForReady => ["carrick-ladder ready::tests::github_checks_only_lints_and_quick_set_count" says "only lints and quick set"];
+    /// `ready` reports green even when GitHub's lint jobs have not both passed.
+    MissingLintIsGreen => ["carrick-ladder ready::tests::github_checks_requires_lints" says "lints required"];
+    /// `ready` reports green even when GitHub's `limits` job has not passed (so other checks may still be pending or failed).
+    MissingLimitsIsGreen => ["carrick-ladder ready::tests::github_checks_requires_limits" says "limits required"];
     /// All mistakes of a test are left out, and with them the test, which runs nowhere else.
     NobodyRunsItAnyMore => ["carrick-ladder reach::tests::a_test_that_only_a_planted_build_runs_isnt_left_alone"
         says "left: []"];
@@ -449,6 +470,8 @@ carrick_wire::mistakes! {
     APartLosesOne => ["carrick-ladder every_mistake_is_in_one_part" says "times instead of once"];
     /// The slowest tests come in one part, and everybody waits for that one.
     TheSlowOnesMeet => ["carrick-ladder every_mistake_is_in_one_part" says "the slow ones meet"];
+    /// The longest test has as long as all others, and a slow machine ends it.
+    NobodyMayTakeLonger => ["carrick-ladder a_long_test_has_a_longer_limit" says "may take"];
     /// A test fails with nothing planted, and everybody waits until all others have run too.
     ABrokenTestStopsNobody => ["carrick-ladder a_test_that_is_broken_anyway_ends_the_run" says "nobody runs after it"];
     /// CI starts fewer parts than there are, and nobody tries what the others have.
@@ -660,19 +683,21 @@ carrick_wire::mistakes! {
     NobodySaysWhatIsMissing => ["carrick-ladder a_rust_that_lacks_the_target_says_so"
         says "nobody says what to do"];
     /// The linker's script is looked for beside the package that asks. Only our own `crates` have it there. `build/kernel-file.rs` has
-    /// this mistake and the next one.
+    /// this mistake and the next two.
     AKernelFileLiesBesideItsLeaf => ["carrick-ladder a_kernel_file_from_elsewhere"
         says "no kernel file from elsewhere"];
     /// Somebody's kernel file lacks its CPU's crate, and all they get is what the compiler or the linker says about that.
     NobodySaysThatACpuIsMissing => ["carrick-ladder a_kernel_file_without_its_cpu"
         says "nobody says what is missing"];
+    /// Our small personality needs a crate of Linux's. Then nobody can leave Linux out, and nobody hears of it.
+    TheToyBringsLinux => ["carrick-ladder a_kernel_file_without_linux"
+        says "crates of Linux's in a kernel without it"];
+    /// Cargo hears that the kernel depends on which mistake is planted. So it builds one for each of them, and all of them together take
+    /// hours.
+    EachMistakeBuildsItsKernel => ["carrick-ladder all_mistakes_share_a_kernel" says "it builds the kernel again"];
     /// A test waits for something that a machine tells nobody. The machine has stopped, and the test sees that only once its time is over.
     NobodyLooksWhetherItRuns => ["carrick-ladder whoever_waits_hears_that_the_machine_has_stopped"
         says "it heard that the machine has stopped only after"];
-    /// The lint for large frames lets every one pass. The tree looks clean, until some thread is deep in the kernel.
-    AnyFrameWillDo => ["carrick-ladder a_large_frame_is_named" says "a large frame passes on x86-64"];
-    /// The compiler no longer writes how large the frames are. So the lint has none to look at, and that looks clean too.
-    ASizeMayBeMissing => ["carrick-ladder a_kernel_without_sizes_isnt_clean" says "a kernel without sizes passes"];
     /// Linux says something else than the record that is here, and the new one takes its place without a word.
     AChangedAnswerIsTaken => ["carrick-ladder take::tests::an_answer_that_changed_is_no_new_record"
         says "nobody saw that the answer changed"];
@@ -793,10 +818,52 @@ carrick_wire::mistakes! {
     /// Somebody ends a run before its program is in the cgroup, and the program doesn't look once it's there.
     NobodyLooksAfterTheMove => ["carrick-ladder without_a_container_a_run_that_was_ended_never_begins"
         says "the program ran" only_on "github"] only_on "x86_64";
+    /// The planted runner ignores a missing `--cfg carrick_planted` flag in `RUSTFLAGS`, so runtime kernel builds run unplanted.
+    MissingPlantedFlagIgnored => ["carrick-ladder plant::tests::planted_rustflags_required"
+        says "missing carrick_planted flag must be refused"];
+    /// Prebuilt manifest loading ignores a commit SHA mismatch.
+    WrongCommitIgnored => ["carrick-ladder plant::tests::manifest_round_trip_and_verification"
+        says "wrong commit must be refused"];
+    /// Prebuilt manifest loading ignores a binary digest mismatch.
+    WrongDigestIgnored => ["carrick-ladder plant::tests::manifest_round_trip_and_verification"
+        says "digest mismatch must be refused"];
+    /// Prebuilt manifest loading skips verifying extra binaries (runner, kernels, large-frames, on-linux).
+    MissingExtraIgnored => ["carrick-ladder plant::tests::manifest_round_trip_and_verification"
+        says "missing extra must be refused"];
+    /// Prebuilt manifest loading skips checking that required kernels (`kernel-test`, `rows`, `memory`, `guest`, `peer`) are in `extras`.
+    MissingRequiredKernelIgnored => ["carrick-ladder plant::tests::manifest_round_trip_and_verification"
+        says "missing required kernel must be refused"];
+    /// Empty `CARRICK_MISTAKES_PREBUILT_READ`/`WRITE` env var is treated as set instead of unset.
+    EmptyPrebuiltVarCountsAsSet => ["carrick-ladder plant::tests::prebuilt_mode_refusals"
+        says "empty prebuilt env var must count as unset"];
+    /// Setting both `CARRICK_MISTAKES_PREBUILT_READ` and `CARRICK_MISTAKES_PREBUILT_WRITE` is accepted.
+    BothPrebuiltVarsAllowed => ["carrick-ladder plant::tests::prebuilt_mode_refusals"
+        says "both read and write must be refused"];
+    /// `CARRICK_MISTAKES_PREBUILT_WRITE` is accepted alongside a part, lane, `--since`, `--near`, or `--all`.
+    WriteWithFilterAllowed => ["carrick-ladder plant::tests::prebuilt_mode_refusals"
+        says "write with filter args must be refused"];
+    /// A mistakes run whose accounted count (`noticed + left_out`) is less than expected still passes.
+    UntriedMistakesPass => ["carrick-ladder plant::tests::prebuilt_mode_refusals"
+        says "untried mistakes must be refused"];
+    /// `tiers` skips checking that `mistakes-build` writes the pack and `mistakes` reads it.
+    MistakesPackWorkflowNotChecked => ["carrick-ladder workflow_pack_lines_are_checked"
+        says "workflow without pack wiring must be refused"];
     /// `on-linux kill` skips checking whether the process is in the run's cgroup, so a process outside it is killed.
     KillOutsideCgroup => ["carrick-ladder without_a_container_kill_one_refuses_outside_or_gone"
         says "a live process outside the run's cgroup is refused" only_on "github"] only_on "x86_64";
     /// The runner tries a mistake that shows only on GitHub's machines anywhere, and there nobody can notice it.
     AnywhereIsGithub => ["carrick-ladder a_mistake_for_githubs_machines_is_left_out_elsewhere"
         says "who tried it?"];
+    /// An arm64 test step is dropped from `checks.yml`, and the workflow check doesn't notice.
+    AnArm64StepIsMissed => ["carrick-ladder part::tests::arm64_jobs_run_all_their_steps"
+        says "dropped step must be noticed"];
+    /// `on-linux kill` accepts a cgroup name like `.` or `..` that could leave the run's cgroup folder.
+    AllowBadGroupName => ["carrick-ladder directly::tests::kill_one_refuses_bad_names_and_low_pids"
+        says "bad cgroup name must be refused"];
+    /// `on-linux kill` accepts process numbers below 2 (0 or 1).
+    AllowLowPid => ["carrick-ladder directly::tests::kill_one_refuses_bad_names_and_low_pids"
+        says "pid below 2 must be refused"];
+    /// `is_in_group` matches a substring of a PID line instead of the whole line.
+    MatchPidSubstring => ["carrick-ladder directly::tests::is_in_group_matches_whole_lines_only"
+        says "prefix must not match"];
 }

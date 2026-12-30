@@ -42,6 +42,8 @@ where
     me.about().comes_back_to(&mut by.cx.at, way_back);
     Ok(start)
 }
+// In a function of its own, or `begin` would have room for this and for its own at once.
+#[inline(never)]
 fn enter<S: Sys>(
     by: &mut Steps<'_, '_, S>,
     me: &LinuxThread<S>,
@@ -63,7 +65,7 @@ where
         Err(why) => return Err(not_run(why)),
     };
     if !wrong!(TheFirstProgramHasNoName) {
-        me.about_thread().is_called(&mut by.cx.at, chain.name)
+        me.signals().set_name(&mut by.cx.at, chain.name)
     }
     let taken = given.first.saturating_mul(chain.takes_away());
     let mut rest = Brought(payload.strings().get(taken..).unwrap_or_default());
@@ -75,10 +77,11 @@ where
 /// Bare: a path without a zero.
 fn path_of<S: Sys>(by: &mut Steps<'_, '_, S>, parts: &[&[u8]]) -> Result<Path<S>, StartError> {
     let path = by.with(|at, _| Path::of(at, parts));
-    let path = path.or(Err(StartError::NoMemory))?;
-    path.ok_or(StartError::BadProgram)
+    path?.ok_or(StartError::BadProgram)
 }
 /// The folder that the launch names is the process's own from now on.
+// In a function of its own, or `begin` would keep room for its walk while the program is loaded.
+#[inline(never)]
 fn goes_to<S: Sys>(
     by: &mut Steps<'_, '_, S>,
     me: &LinuxThread<S>,
@@ -157,7 +160,7 @@ fn find_in<S: Sys>(
     let is_whole = folder.is_empty() || folder.ends_with(b"/");
     let slash: &[u8] = if is_whole { b"" } else { b"/" };
     let path = by.with(|at, _| Path::of(at, &[folder, slash, name]));
-    let Some(path) = path.or(Err(StartError::NoMemory))? else {
+    let Some(path) = path? else {
         return Ok(None);
     };
     match look_up(by, from.mounts, from.location.clone(), &path) {
@@ -174,10 +177,13 @@ fn not_run(why: NotRun) -> StartError {
 }
 fn no_file(why: WalkEnd) -> StartError {
     match why {
-        WalkEnd::Refused(Errno::ENOENT | Errno::ENOTDIR) => StartError::NotFound,
+        WalkEnd::Refused(Errno::ENOENT | Errno::ENOTDIR) | WalkEnd::File(FileEnd::Gone) => {
+            StartError::NotFound
+        }
         WalkEnd::Refused(Errno::ENOMEM) | WalkEnd::File(FileEnd::NoMemory) => StartError::NoMemory,
         WalkEnd::Killed | WalkEnd::File(FileEnd::Ended(_)) => StartError::Killed,
-        WalkEnd::Refused(_) | WalkEnd::File(FileEnd::Damaged | FileEnd::OtherKind) => {
+        WalkEnd::Refused(_)
+        | WalkEnd::File(FileEnd::Damaged | FileEnd::OtherKind | FileEnd::Perm) => {
             StartError::BadProgram
         }
     }

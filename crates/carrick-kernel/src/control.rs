@@ -10,7 +10,7 @@ use crate::{
     job::{Job, Stdio, report},
 };
 use carrick_arch::PAGE;
-use carrick_mem::{Bytes, ImageBytes, NoMemory, Ref, Sys};
+use carrick_mem::{Bytes, ImageBytes, Ref, Sys, TakeError};
 use carrick_sync::{At, Current, Gate, ObjectL, State, Top, Until};
 use carrick_wire::{
     Command, Doing, Gpa, JobId, MOST_BYTES, News, Offer, PersonalityName, Racy, Span, StartError,
@@ -123,7 +123,7 @@ fn read<S: Sys>(
     at: &mut At<'_, Top>,
     buffer: &Racy<'_>,
     len: u64,
-) -> (Verb, Command, Result<Bytes<S>, NoMemory>) {
+) -> (Verb, Command, Result<Bytes<S>, TakeError>) {
     let command: Command = must(buffer.read(0), "there's room for a command");
     let verb = must(Verb::numbered(command.verb), SENSELESS);
     let payload = buffer.part(size_of::<Command>(), index(command.payload.into()));
@@ -157,7 +157,7 @@ fn launch<S: Sys>(
     me: &Current<'_, S>,
     kernel: &'static Kernel<S>,
     command: &Command,
-    payload: Result<Bytes<S>, NoMemory>,
+    payload: Result<Bytes<S>, TakeError>,
 ) {
     // First, or there might be a program that nobody follows.
     let Ok(job) = Job::new(at, kernel, command.job) else {
@@ -193,7 +193,7 @@ fn try_to_launch<S: Sys>(
     at: &mut At<'_, Top>,
     kernel: &'static Kernel<S>,
     command: &Command,
-    payload: Result<Bytes<S>, NoMemory>,
+    payload: Result<Bytes<S>, TakeError>,
     stdio: &mut Stdio<S>,
 ) -> Result<Ref<Process<S>>, StartError> {
     let image = match (command.image, command.image_len) {
@@ -220,7 +220,7 @@ fn open<S: Sys>(
     kernel: &'static Kernel<S>,
     offers: [Offer; 3],
     stdio: &mut Stdio<S>,
-) -> Result<(), NoMemory> {
+) -> Result<(), TakeError> {
     let ways = [Way::In, Way::Out, Way::Out];
     for (n, (offer, way)) in offers.into_iter().zip(ways).enumerate() {
         if offer == Offer::NONE {

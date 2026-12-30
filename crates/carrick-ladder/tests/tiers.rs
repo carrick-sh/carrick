@@ -450,29 +450,66 @@ fn the_workflow_does_what_the_script_says() {
     };
     let text = with("needs.what.outputs.code == 'false'");
     let quick = with("needs.what.outputs.code == 'true'");
+    let mistakes_with_pack = with(
+        "needs.what.outputs.code == 'true' && !cancelled() && (needs.what.outputs.full != 'true' || needs.mistakes-build.result == 'success')",
+    );
     let full = with("needs.what.outputs.full == 'true'");
     let last = with("always() && needs.what.outputs.code != 'false'");
     assert_eq!(text, ["documents"]);
     assert_eq!(
         quick,
+        ["lint", "checks", "native-arm64", "guest-arm64", "records"]
+    );
+    assert_eq!(mistakes_with_pack, ["mistakes"]);
+    assert_eq!(
+        full,
         [
-            "lint",
-            "checks",
-            "mistakes",
-            "native-arm64",
-            "guest-arm64",
-            "records"
+            "sync",
+            "mistakes-build",
+            "miri",
+            "mistakes-arm64",
+            "soft-arm64",
+            "slices",
+            "ships"
         ]
     );
-    assert_eq!(full, ["sync", "miri", "soft-arm64", "slices", "ships"]);
     assert_eq!(last, ["limits"]);
-    let known = text.len() + quick.len() + full.len() + last.len();
+    let known = text.len() + quick.len() + mistakes_with_pack.len() + full.len() + last.len();
     assert_eq!(known, kinds.len(), "an `if` that nobody knows: {kinds:?}");
-    // The one step that waits for the full set. The job itself always runs.
-    let step = "      - if: needs.what.outputs.full == 'true'\n        run: scripts/mistakes.sh aarch64-linux\n";
-    assert_eq!(workflow.matches(step).count(), 1);
     let steps = workflow
         .lines()
         .filter(|line| line.starts_with("      - if: needs."));
-    assert_eq!(steps.count(), 1, "another step that a quick run leaves out")
+    assert_eq!(steps.count(), 0, "another step that a quick run leaves out");
+    carrick_ladder::plant::check_pack_wiring(&workflow).expect("checks.yml pack wiring");
+}
+
+#[test]
+fn workflow_pack_lines_are_checked() {
+    use carrick_ladder::plant::check_pack_wiring;
+    let good = "\njobs:\n  mistakes-build:\n    steps:\n      - run: scripts/mistakes.sh\n        env:\n          CARRICK_MISTAKES_PREBUILT_WRITE: target/planted/manifest.json\n  mistakes:\n    steps:\n      - run: scripts/mistakes.sh ${{ matrix.part }} --since HEAD^1\n        env:\n          CARRICK_MISTAKES_PREBUILT_READ: ${{ needs.what.outputs.full == 'true' && 'target/planted/manifest.json' || '' }}\n";
+    assert!(check_pack_wiring(good).is_ok());
+
+    let list_only = good.replace(
+        "- run: scripts/mistakes.sh\n",
+        "- run: scripts/mistakes.sh list\n",
+    );
+    check_pack_wiring(&list_only).expect_err("workflow without pack wiring must be refused");
+
+    let shard_list_only = good.replace(
+        "- run: scripts/mistakes.sh ${{ matrix.part }} --since HEAD^1\n",
+        "- run: scripts/mistakes.sh list\n",
+    );
+    check_pack_wiring(&shard_list_only).expect_err("workflow without pack wiring must be refused");
+
+    let no_read = good.replace(
+        "CARRICK_MISTAKES_PREBUILT_READ: ${{ needs.what.outputs.full == 'true' && 'target/planted/manifest.json' || '' }}",
+        "OTHER: 1",
+    );
+    check_pack_wiring(&no_read).expect_err("workflow without pack wiring must be refused");
+
+    let swapped = good.replace(
+        "CARRICK_MISTAKES_PREBUILT_READ:",
+        "CARRICK_MISTAKES_PREBUILT_WRITE:",
+    );
+    check_pack_wiring(&swapped).expect_err("workflow without pack wiring must be refused");
 }

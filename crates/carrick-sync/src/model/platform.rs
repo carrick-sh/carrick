@@ -45,9 +45,12 @@ std::thread_local! {
     /// How often a sleeping lock tries before it queues.
     static TRIES: Cell<u32> = const { Cell::new(0) };
     /// How many times `Platform::fast_path_check` has been called in this run.
+    static PAUSES: Cell<u32> = const { Cell::new(0) };
     static FAST_CHECKS: Cell<u32> = const { Cell::new(0) };
     /// Whether the next `Stumble::WaitOnce` check says yes (cleared after firing once).
     static WAIT_ONCE: Cell<bool> = const { Cell::new(false) };
+    /// The scheduler of this order, if it has one. Only one thread may sleep there.
+    static DESK: Cell<Option<Desk>> = const { Cell::new(None) };
     /// Optional Loom atomic flag set when `others_run` runs (for `Goes::Late` tests).
     #[cfg(carrick_planted)]
     static LATE_FLAG: RefCell<Option<Arc<AtomicBool>>> = const { RefCell::new(None) };
@@ -57,6 +60,16 @@ loom::thread_local! {
     static LIST: DrainList = DrainList::new();
     static HELD: Cell<u32> = Cell::new(0);
     static CPU: Cell<usize> = Cell::new(0);
+}
+/// What a scheduler hears of a thread that sleeps. A scenario without one has none, and then a CPU whose thread sleeps just stands still.
+#[derive(Clone, Copy)]
+pub struct Desk {
+    /// Its thread is about to sleep, and the CPU has nobody else.
+    pub sleeps: fn(),
+    /// The thread that sleeps may run again. Whoever has woken it says so.
+    pub is_queued: fn(),
+    /// The thread goes on.
+    pub comes: fn(),
 }
 loom::lazy_static! {
     static ref KERNEL: Mutex<()> = Mutex::new(());
@@ -203,6 +216,9 @@ impl AtomU64 for Atom {
     fn cas(&self, old: u64, new: u64, ok: Ordering, err: Ordering) -> Result<u64, u64> {
         self.0.compare_exchange(old, new, ok, err)
     }
+    fn fence(o: Ordering) {
+        fence(o)
+    }
 }
 pub struct Ptr<T>(AtomicPtr<T>);
 impl<T> AtomPtr<T> for Ptr<T> {
@@ -241,6 +257,9 @@ unsafe impl<const SHIPS: bool> Platform for Loom<SHIPS> {
     fn fast_path_check() {
         FAST_CHECKS.set(FAST_CHECKS.get().wrapping_add(1));
     }
+    fn fence(o: Ordering) {
+        loom::sync::atomic::fence(o)
+    }
     unsafe fn switch_away<H: MaySleep>(
         seat: &Seat,
         at: &mut At<'_, H>,
@@ -251,8 +270,14 @@ unsafe impl<const SHIPS: bool> Platform for Loom<SHIPS> {
         // SAFETY: loom checks it.
         seat.saved.with_mut(|s| unsafe { *s = Some(current()) });
         if wait() {
+            if let Some(desk) = DESK.get() {
+                (desk.sleeps)()
+            }
             while !seat.queued.swap(false, SeqCst) {
                 park()
+            }
+            if let Some(desk) = DESK.get() {
+                (desk.comes)()
             }
         }
         let cpu = seat.moves_to.get();
@@ -267,6 +292,9 @@ unsafe impl<const SHIPS: bool> Platform for Loom<SHIPS> {
         // SAFETY: loom checks it.
         let thread = seat.saved.with(|s| unsafe { (*s).clone() });
         let thread = thread.expect("I5: queued before its registers were saved");
+        if let Some(desk) = DESK.get() {
+            (desk.is_queued)()
+        }
         // From here on it may run, and save them again.
         assert!(!seat.queued.swap(true, queues()), "I5: queued twice");
         thread.unpark();
@@ -301,6 +329,10 @@ unsafe impl<const SHIPS: bool> Platform for Loom<SHIPS> {
     }
     fn stumbles(what: Stumble) -> bool {
         matches!(what, Stumble::WaitOnce) && WAIT_ONCE.replace(false)
+    }
+    fn pauses_in_a_wait(_: &mut At<'_, Top>) {
+        PAUSES.set(PAUSES.get().wrapping_add(1));
+        yield_now()
     }
     #[cfg(carrick_planted)]
     fn others_run<H: MaySleep>(_: &mut At<'_, H>) {
@@ -354,6 +386,14 @@ pub fn set_tries(n: u32) {
 pub fn fast_checks() -> u32 {
     FAST_CHECKS.get()
 }
+/// So often a thread of this CPU let others go on in the middle of its waits.
+pub fn pauses() -> u32 {
+    PAUSES.get()
+}
+/// From now on, in this order.
+pub fn set_desk(desk: Option<Desk>) {
+    DESK.set(desk)
+}
 pub fn set_wait_once() {
     WAIT_ONCE.set(true)
 }
@@ -383,7 +423,9 @@ fn begin() {
     ENROLLED.set(0);
     TRIES.set(0);
     FAST_CHECKS.set(0);
+    PAUSES.set(0);
     WAIT_ONCE.set(false);
+    set_desk(None);
     #[cfg(carrick_planted)]
     LATE_FLAG.with(|f| *f.borrow_mut() = None);
 }

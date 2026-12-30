@@ -99,8 +99,20 @@ commit messages and the dated documents in `docs/design` still say it that way.
   - A stack lands through a `batch/` branch like everything else, from the bottom
     up, and never with `gh stack merge`: that would go past the batch's checks.
 - Never use `git stash`, `git add -A` or `--no-verify`, whatever a tool suggests.
-- **Before each push,** run `scripts/lint.sh` and the tests that your change is
-  about. GitHub runs the rest.
+- **Before each push,** check the format and run the tests that your change is
+  about. GitHub runs `scripts/lint.sh` and the rest (owner, 2026-12-29).
+  - The format is `cargo fmt --all --check`, and for the ladder's programs
+    `rustfmt --edition 2024 --check crates/carrick-ladder/programs/*.rs`.
+  - GitHub checks a branch only once it has a pull request against `main`. A draft
+    is enough. A layer of a stack that is based on another branch gets no checks,
+    so run `scripts/lint.sh` yourself there.
+- **Look at what GitHub says about your branch** (owner, 2026-12-29), with
+  `gh pr checks NUMBER`. In practice:
+  - Look before you push again, and before you ask for a review.
+  - A red check comes before new work. Read its log, and mend the cause.
+  - Don't sit and wait for a run. Go on, and look again at the next step.
+  - A new push ends the run of the one before. So don't push while a run is
+    about to tell you something that you need.
 - **Checks come in tiers** (owner, 2026-12-27).
   - Each push to a draft gets the quick set, about ten minutes: the lints, the
     tests, and the planted mistakes that the change is about.
@@ -123,6 +135,15 @@ commit messages and the dated documents in `docs/design` still say it that way.
       tests, and the tests that the change is about pass on it, exact counts too.
     - Such a change hasn't had every planted mistake tried. The next batch or the
       night does that, and what they find is mended first.
+  - **A trial over three batches** (owner, 2026-12-30): a batch's Mac run counts as
+    the Mac run of its pieces, "if it holds as improvements". For these three it
+    takes the place of the Mac's run before a piece joins, and all else stays as it
+    is. The first one is the batch that replaces #5598. The director's rules for it:
+    - A piece may still have a run of its own, if a Mac is free or it is risky.
+    - An admin merge still needs the change's own Mac run.
+    - The trial ends at once if more than one of the three is red because of a
+      piece that no Mac had run. After the third, the director says what it has
+      gained and lost, and the owner decides.
   - Don't merge `main` into a finished change only to be up to date: that starts
     all its checks again.
   - The last line of the job `limits` says which set it was. Quick and green is

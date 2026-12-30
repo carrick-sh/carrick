@@ -1064,7 +1064,13 @@ fn a_program_does_its_steps() {
             FakeCpu::cpu().pending.swap(0, SeqCst);
 
             let load = 1 << 63;
-            for wrong in [[0; 3], [load, DATA, 1], [load + 6, 0, 0], [u64::MAX; 3]] {
+            for wrong in [
+                [0; 3],
+                [load, DATA, 1],
+                [load + 6, DATA, 1],
+                [load + 7, 0, 0],
+                [u64::MAX; 3],
+            ] {
                 assert_eq!(Step::read(wrong), None);
                 write_words(program, &[wrong]);
                 FakeCpu::publish_code(program);

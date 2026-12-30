@@ -46,7 +46,7 @@ pub const PROGRAM: Program = Program::manual(
         },
         // Only SIGCHLD says which child it's about so far.
         Facts {
-            due: Due::With(Slice(5)),
+            due: Due::AlreadyIn(Slice(5)),
             otherwise_in_a_child: Some(FIRST),
             ..part("cuts-last-signal", &["last-signal"])
         },

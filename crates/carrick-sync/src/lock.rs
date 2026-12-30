@@ -38,6 +38,12 @@ unsafe impl<T: Send, L: Spin, P: Platform> Send for Locked<T, L, P> {}
 // SAFETY: as above.
 unsafe impl<T: Send, L: Spin, P: Platform> Sync for Locked<T, L, P> {}
 
+impl<T, L: Spin, P: Platform> Locked<T, L, P> {
+    /// How far the value lies behind the beginning, for a [`ThreadMap`](carrick_wire::ThreadMap).
+    ///
+    /// Bare: a count of bytes.
+    pub const VALUE: usize = core::mem::offset_of!(Self, value);
+}
 impl<T: Law, L: Spin, P: Platform> Locked<T, L, P> {
     pub fn with<H: Level, R>(
         &self,
@@ -417,6 +423,11 @@ pub enum Upgrade<E> {
 }
 /// Only at `LayoutL`, the one level whose holder may sleep but can't wait for ever.
 impl<T, P: Platform> RwMutex<T, LayoutL, P> {
+    /// For a destructor, which has the value to itself.
+    pub fn last_look<R>(&mut self, f: impl FnOnce(&mut T) -> R) -> R {
+        // SAFETY: we have the only reference.
+        self.value.with(|v| f(unsafe { &mut *v }))
+    }
     pub fn new(value: T) -> Self {
         RwMutex {
             turn: Gate::new(RwTurn::default()),
@@ -821,14 +832,25 @@ impl<P: Platform, W: Words> SpinLock<P, W> {
     }
     #[inline]
     fn taken(&self) -> &P::U64 {
+        #[cfg(carrick_planted)]
+        if let Some(beside) = [
+            (wrong!(TakenLiesBesideTheState), &self.state),
+            (wrong!(TakenLiesBesideNext), &self.next),
+        ]
+        .into_iter()
+        .find_map(|(planted, place)| W::beside(place).filter(|_| planted))
+        {
+            return beside;
+        }
         W::word(&self.taken)
     }
     /// Each of its words has a [`LINE`] for itself: no other word of it is there, and nothing of its neighbours.
     pub fn has_its_lines(&self) -> bool {
         let words = [self.state(), self.next(), self.taken()];
         let [state, next, taken] = words.map(|word| ptr::from_ref(word).addr() / LINE);
-        let ends_with_a_line = align_of::<Self>() >= LINE && size_of::<Self>().is_multiple_of(LINE);
-        ends_with_a_line && state != next && next != taken && taken != state
+        // So it also ends with a line: how long a type is, is a multiple of this.
+        let begins_with_a_line = align_of::<Self>() >= LINE || wrong!(ALockMayBeginAnywhere);
+        begins_with_a_line && state != next && next != taken && taken != state
     }
     /// `relax` is told how long it has been spinning.
     ///
@@ -838,6 +860,11 @@ impl<P: Platform, W: Words> SpinLock<P, W> {
         if self.state().cas(OPEN, HELD, Acquire, Relaxed).is_err() {
             self.wait(relax)
         }
+        self.open_after(f)
+    }
+    /// For whoever holds it.
+    #[inline]
+    fn open_after<R>(&self, f: impl FnOnce() -> R) -> R {
         let r = f();
         if self.next().load(Relaxed) == 0 {
             self.state().store(OPEN, order!(Release, UnlockRelaxed))
@@ -848,6 +875,14 @@ impl<P: Platform, W: Words> SpinLock<P, W> {
             self.next().store(0, Relaxed)
         }
         r
+    }
+    /// `None` if somebody has it, or has just left it for whoever is next in line. For what can as well be left to that one.
+    ///
+    /// # Safety
+    /// As for [`RawLock::hold`].
+    pub unsafe fn try_hold<R>(&self, f: impl FnOnce() -> R) -> Option<R> {
+        self.state().cas(OPEN, HELD, Acquire, Relaxed).ok()?;
+        Some(self.open_after(f))
     }
     /// A function of its own keeps this a branch, so that nobody else waits for what the look says.
     #[cold]

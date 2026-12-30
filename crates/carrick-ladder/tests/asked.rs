@@ -9,15 +9,21 @@ use carrick_bare::{HangLimit, alone, build_kernel};
 use carrick_ladder::{
     native::RecordStatus,
     programs,
-    run::{launch, status, watched},
+    run::{ANSWERS, launch, status, watched},
 };
-use std::io::{BufRead, BufReader, PipeReader, PipeWriter, Write};
+use std::{
+    io::{BufRead, BufReader, PipeReader, PipeWriter, Write},
+    sync::LazyLock,
+};
 
 /// Far longer than any test takes.
 const LIMIT: HangLimit = HangLimit::secs(60);
 
+/// Each test builds it before its time begins.
+static KERNEL: LazyLock<Vec<u8>> = LazyLock::new(|| build_kernel("carrick-ladder", "kernel-test"));
+
 fn machine() -> Machine {
-    let kernel = System::from_kernel_file(build_kernel("carrick-ladder", "kernel-test"));
+    let kernel = System::from_kernel_file(KERNEL.clone());
     let machine = Machine::builder(kernel).cpus(2).memory(128 << 20);
     watched(machine.start(LIMIT.time() / 2).expect("a machine"))
 }
@@ -60,6 +66,7 @@ const fn heard(signal: &'static str) -> [&'static str; 5] {
 /// Two of them run, and only the one that is asked hears of it.
 #[test]
 fn a_program_is_asked() {
+    LazyLock::force(&KERNEL);
     alone(LIMIT, || {
         let machine = machine();
         let (first, first_input, mut first_says) = asked(&machine, "outside");
@@ -88,33 +95,46 @@ fn a_program_is_asked() {
         ] {
             let [(one, its), (other, the_others)] = signals;
             // The kernel has told it when this comes back. So it's there before the byte is.
-            running.ask(one).expect("the kernel hears it");
+            running
+                .ask(one, ANSWERS.time())
+                .expect("the kernel hears it");
             input.write_all(b"x").expect("it reads");
             says(program, &["  read 1"]);
             says(program, &heard(its));
             says(program, &["once more"]);
-            running.ask(other).expect("the kernel hears it");
+            running
+                .ask(other, ANSWERS.time())
+                .expect("the kernel hears it");
             says(program, &["  rt_sigsuspend -4"]);
             says(program, &heard(the_others));
             says(program, &["done"]);
             ends_well(running);
         }
         // It's over, so nothing happens.
-        first.ask(Ask::Finish).expect("it's over already");
-        machine.shutdown(LIMIT.time()).expect("it stops");
-        first.ask(Ask::Finish).expect("it's over already")
+        first
+            .ask(Ask::Finish, ANSWERS.time())
+            .expect("it's over already");
+        machine
+            .shutdown(LIMIT.time(), ANSWERS.time())
+            .expect("it stops");
+        first
+            .ask(Ask::Finish, ANSWERS.time())
+            .expect("it's over already")
     })
 }
 /// pid_namespaces(7): process 1 gets only signals for which it has a handler. So it has to be killed, as with `docker stop`.
 #[test]
 fn a_program_without_a_handler_goes_on() {
+    LazyLock::force(&KERNEL);
     alone(LIMIT, || {
         let machine = machine();
         let (running, input, mut program) = asked(&machine, "deaf");
         says(&mut program, &["ready"]);
         for ask in [Ask::Interrupt, Ask::Finish] {
             // The kernel has carried it out when this comes back.
-            running.ask(ask).expect("the kernel hears it")
+            running
+                .ask(ask, ANSWERS.time())
+                .expect("the kernel hears it")
         }
         drop(input);
         says(&mut program, &["  read 0", "it goes on"]);

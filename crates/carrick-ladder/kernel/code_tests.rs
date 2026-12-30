@@ -275,7 +275,8 @@ fn file(cx: &mut Cx, name: &str) -> Node<OneEach> {
     let image = unsafe { ImageBytes::new::<OneEach>(images.start, IMAGE) };
     let root = Node::root_of(image.expect("it's in the area for images")).expect("a good image");
     let name = Name::new(name.as_bytes()).expect("a name");
-    let file = root.lookup(&mut cx.at, &cx.me, name, Until::default());
+    let asker = carrick_files::Asker::nobody(&cx.me);
+    let file = root.lookup(&mut cx.at, &asker, name, Until::default());
     file.expect("it isn't damaged").expect("it's there")
 }
 /// Private pages over a file, from its page `first` on.

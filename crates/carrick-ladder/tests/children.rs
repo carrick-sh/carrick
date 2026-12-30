@@ -17,7 +17,7 @@ use carrick_ladder::{
     packed::ForCarrick,
     programs::{self, Case, TargetArch},
     rounds::{self, Cuts, Did, cut_of},
-    run::{launch, launch_case, launch_timed, status, watched},
+    run::{ANSWERS, launch, launch_case, launch_timed, status, watched},
     times::MEMORY,
     toy::{InUse, WAS_APART},
 };
@@ -59,7 +59,7 @@ fn machine(cpus: u32, memory: u64) -> Machine {
 /// Nothing is left of its programs, or the kernel doesn't halt with `DONE`, and then this fails.
 #[track_caller]
 fn stop(machine: Machine) -> Counts {
-    let stopped = machine.shutdown_counted(Duration::ZERO);
+    let stopped = machine.shutdown_counted(Duration::ZERO, ANSWERS.time());
     let counts = stopped.expect("every CPU halts");
     tells_nobody_twice(&counts);
     counts
@@ -130,7 +130,7 @@ fn does_as(
                 let mut latest = Meetings::default();
                 latest.look(machine);
                 let (last, limit) = (latest.last_words(places), HANGS.time());
-                let (name, cpus) = (case.name, machine.give_up());
+                let (name, cpus) = (case.name, machine.give_up(ANSWERS.time()));
                 panic!("{name} hasn't ended after {limit:?}\n{last}{cpus}")
             }
             Err(RecvTimeoutError::Disconnected) => panic!("nobody waits for it any more"),
@@ -494,7 +494,7 @@ fn each_measured_program_runs() {
                     };
                     (few, programs::pairs_says(once, pairs))
                 }
-                _ => panic!("{} is neither touches nor pairs", timed.name),
+                _ => panic!("{} is not a known measured row", timed.name),
             };
             let machine = machine(4, MEMORY);
             let running = machine.run(launch_timed(&few).expect("its image"));
@@ -508,6 +508,83 @@ fn each_measured_program_runs() {
             ran += 1
         }
         assert_eq!(ran, programs::MEASURED.len(), "measured rows that ran")
+    })
+}
+/// Each 8-CPU row that closes slice 5 (`programs::TIMED_EIGHT`) runs on carrick and checks its own output, once.
+#[test]
+fn each_eight_cpu_program_runs() {
+    alone(|| {
+        let mut ran = 0;
+        for timed in programs::TIMED_EIGHT {
+            let once = programs::Rounds(1);
+            let few = programs::Timed {
+                rounds: Some(once),
+                ..*timed
+            };
+            let want = match timed.name {
+                "bytes-8-alone" => {
+                    programs::bytes_alone_says(once, timed.alone.expect("bytes_alone"))
+                }
+                "shells-8" => "shells-8: 1600\n1 rounds\n".to_owned(),
+                "reads-8" => "reads-8: 80000\n1 rounds\n".to_owned(),
+                "pipelines-8" => "pipelines-8: 160000\n1 rounds\n".to_owned(),
+                other => panic!("{other} is not a known 8-CPU row"),
+            };
+            let machine = machine(4, MEMORY);
+            let running = machine.run(launch_timed(&few).expect("its image"));
+            let output = running.expect("a launch").wait_with_output();
+            let output = output.expect("it runs");
+            let end = status(output.end);
+            let says = String::from_utf8_lossy(&output.stdout.bytes);
+            assert_eq!(end, RecordStatus::Exited(0), "{}: {says}", few.name);
+            assert_eq!(says, want, "{}", few.name);
+            stop(machine);
+            ran += 1
+        }
+        assert_eq!(ran, programs::TIMED_EIGHT.len(), "8-CPU rows that ran")
+    })
+}
+/// Exact counts for `bytes-8-alone`: 8 processes writing and reading 1 byte on their own pipe make
+/// 16 syscalls per round, 0 wakes, and 0 trips to the host.
+#[test]
+fn bytes_alone_exact_counts() {
+    alone(|| {
+        let base = programs::TIMED_EIGHT
+            .iter()
+            .find(|timed| timed.name == "bytes-8-alone")
+            .expect("bytes-8-alone is in TIMED_EIGHT");
+        let run_rounds = |rounds: u32| {
+            let timed = programs::Timed {
+                rounds: Some(programs::Rounds(rounds)),
+                ..*base
+            };
+            let m = machine(1, MEMORY);
+            let output = m
+                .run(launch_timed(&timed).expect("its image"))
+                .expect("a launch")
+                .wait_with_output()
+                .expect("it runs");
+            assert_eq!(status(output.end), RecordStatus::Exited(0));
+            assert_eq!(
+                String::from_utf8_lossy(&output.stdout.bytes),
+                programs::bytes_alone_says(programs::Rounds(rounds), 8)
+            );
+            stop(m)
+        };
+        let one = run_rounds(1);
+        let more = run_rounds(101);
+        let diff =
+            |what: Count| more.kernel[what as usize] as i64 - one.kernel[what as usize] as i64;
+        assert_eq!(diff(Count::Call), 100 * 8 * 2, "16 calls per round");
+        for zero in [
+            Count::Request,
+            Count::Reply,
+            Count::Wake,
+            Count::UnknownCall,
+            Count::FrameUnused,
+        ] {
+            assert_eq!(diff(zero), 0, "{zero:?} must stay 0 per round");
+        }
     })
 }
 /// 400 children do random things to their signals, and then process 1 does: which of them wait, and which one ends it.
@@ -603,8 +680,7 @@ fn groups_and_sessions_as_on_linux() {
 }
 /// A wait for a group sleeps on when the last child in there goes, and it looks again only when somebody ends that it means.
 ///
-/// Only on one CPU. There whoever tells the children what to do runs only once process 1 sleeps in its wait. On real Linux it asks
-/// `/proc` whether it does, and carrick has none yet. `what_a_sleeper_hears` in `family.rs` has far more cases.
+/// Runs on one CPU; `programs/regroup.rs` asks `/proc` whether process 1 sleeps in its wait. `what_a_sleeper_hears` in `family.rs` has far more cases.
 ///
 /// In `regroup-ignored` process 1 ignores SIGCHLD. Not here yet is a wait that only a handler ends after the last child has gone, which
 /// says ECHILD on Linux and not EINTR: slice 5.
@@ -1048,7 +1124,7 @@ fn an_input_comes_through_a_named_pipe() {
                 output.expect("it runs")
             }
             Err(RecvTimeoutError::Timeout) => {
-                let cpus = machine.give_up();
+                let cpus = machine.give_up(ANSWERS.time());
                 let _ = waits.join();
                 panic!("{why} after {limit:?}\n{cpus}")
             }
@@ -1117,7 +1193,7 @@ fn an_input_comes_through_a_named_pipe() {
                     Ok(line) if line == "none 0" => break,
                     Ok(_) => {}
                     Err(_) => {
-                        let cpus = machine.give_up();
+                        let cpus = machine.give_up(ANSWERS.time());
                         panic!(
                             "reads_input didn't reach `none 0` before closing the named pipe\n{cpus}"
                         );
@@ -1144,7 +1220,7 @@ fn an_input_comes_through_a_named_pipe() {
                     }
                     Err(RecvTimeoutError::Disconnected) => break,
                     Err(RecvTimeoutError::Timeout) => {
-                        let cpus = machine.give_up();
+                        let cpus = machine.give_up(ANSWERS.time());
                         panic!(
                             "a program waiting on a named pipe didn't hear the named pipe's end after {WAIT:?}\n{cpus}"
                         );
@@ -1273,7 +1349,7 @@ fn a_terminal_where_nobody_types() {
         let machine = machine(2, 64 << 20);
         let killed = machine.run(reads(Stdin::Inherit)).expect("a launch");
         killed.loaded().expect("it starts");
-        killed.kill().expect("the kernel answers");
+        killed.kill(ANSWERS.time()).expect("the kernel answers");
         assert_eq!(killed.wait().expect("it runs").how, How::Killed);
         types.write_all(b"typed\n").expect("a terminal");
         let mut next = machine
@@ -1323,7 +1399,7 @@ fn an_input_that_never_comes() {
         for _ in 0..50 {
             let (running, writes) = reads_a_pipe(&machine);
             running.loaded().expect("it starts");
-            running.kill().expect("the kernel answers");
+            running.kill(ANSWERS.time()).expect("the kernel answers");
             let end = running.wait().expect("it runs");
             assert_eq!(end.how, How::Killed);
             nobody_reads(writes);
@@ -1405,12 +1481,17 @@ impl Parent {
         assert_eq!((end.how, end.code, rest), (How::Exited, 0, 256 << 10))
     }
 }
-/// Each way to end, for no children, for some, and for twice as many.
-const WAYS: [[[&str; 2]; 3]; 9] = [
+/// A way to end, for no children, for some, and for twice as many.
+type Way = [[&'static str; 2]; 3];
+/// For the children of a `fork`.
+const WAYS: [Way; 4] = [
     [["exit", "0"], ["exit", "1000"], ["exit", "2000"]],
     [["orphan", "0"], ["orphan", "1000"], ["orphan", "2000"]],
     [["exec", "0"], ["exec", "1000"], ["exec", "2000"]],
     [["kill", "0"], ["kill", "1000"], ["kill", "2000"]],
+];
+/// For those of a `clone`, which have their parent's memory, or for which it waits.
+const WAYS_OF_A_CLONE: [Way; 5] = [
     [
         ["beside-exit", "0"],
         ["beside-exit", "1000"],
@@ -1446,12 +1527,22 @@ const WAYS: [[[&str; 2]; 3]; 9] = [
 ///
 /// All of that is counted while the parents live. Once one has ended, whatever a child had left with it would have gone too,
 /// and nobody would see it.
+///
+/// The ways of a `clone` have a test of their own, and so a limit of their own. All nine together came near one on a slow arm64 machine.
 #[test]
 fn nothing_is_left_after_two_thousand_children() {
+    nothing_is_left_after(&WAYS)
+}
+/// The same for the children of a `clone`.
+#[test]
+fn nothing_is_left_after_two_thousand_clones() {
+    nothing_is_left_after(&WAYS_OF_A_CLONE)
+}
+fn nothing_is_left_after(ways: &'static [Way]) {
     alone(|| {
         for (cpus, way) in [1, 4]
             .into_iter()
-            .flat_map(|cpus| WAYS.iter().map(move |way| (cpus, way)))
+            .flat_map(|cpus| ways.iter().map(move |way| (cpus, way)))
         {
             let machine = machine(cpus, 64 << 20);
             let mut before = in_use(&machine);
@@ -1668,7 +1759,7 @@ fn another_container_ends_and_leaves_nothing() {
             ] {
                 let (a, input) = reads_much(&machine, how);
                 let want = if is_killed {
-                    a.kill().expect("the kernel answers");
+                    a.kill(ANSWERS.time()).expect("the kernel answers");
                     How::Killed
                 } else {
                     drop(input);
@@ -1822,7 +1913,7 @@ fn kernel_memory_comes_back() {
                     panic!("{why:?}: {pipes} pipes on {cpus} CPUs: {end:?} {count:?}")
                 }
                 assert_eq!(&said, b"taken\n");
-                running.kill().expect("it is still there");
+                running.kill(ANSWERS.time()).expect("it is still there");
                 assert_eq!(running.wait().expect("it ends").how, How::Killed);
                 let after = count(&machine);
                 let missing = before.free.saturating_sub(after.free);

@@ -201,8 +201,8 @@ fn look<'a>(process: u64, file: &[u8], into: &'a mut [u8]) -> Result<&'a [u8], i
 
 /// Its letter in proc_pid_stat(5): `S` for one that sleeps, `Z` for one that has ended. `None` if it has gone, or if there is no `/proc`.
 ///
-/// Carrick has no `/proc` yet, and with one CPU it doesn't need any here: a process runs until it sleeps or ends, and then the next one
-/// does, in the order in which they were woken. So process 1 sleeps in its wait as soon as anybody else runs.
+/// `until_it_has_ended` reads real `/proc/<pid>/stat` states; `is_in_a_wait` reads
+/// `/proc/<pid>/syscall` and falls back only when `/proc` is absent.
 fn letter(process: u64) -> Option<u8> {
     let mut stat = [0u8; 512];
     let stat = match look(process, b"/stat", &mut stat) {

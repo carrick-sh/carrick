@@ -61,6 +61,9 @@ impl AtomU64 for Slow {
     fn sub(&self, v: u64, o: Ordering) -> u64 {
         self.0.fetch_sub(v, o)
     }
+    fn fence(o: Ordering) {
+        std::sync::atomic::fence(o)
+    }
 }
 struct Lock;
 impl RawLock for Lock {
@@ -148,6 +151,7 @@ unsafe impl Platform for Os {
     fn time_was_set(_: &Timers<Self>, _: AlarmIs) {
         unreachable!("nobody has a deadline")
     }
+    fn pauses_in_a_wait(_: &mut At<'_, Top>) {}
     fn try_again(_: u32) -> bool {
         unreachable!("nobody wants a sleeping lock")
     }

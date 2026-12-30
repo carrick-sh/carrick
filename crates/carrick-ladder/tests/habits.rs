@@ -111,8 +111,9 @@ fn script_with(mode: Option<&str>, fail_at: usize) -> (ExitStatus, Vec<String>) 
 }
 
 /// What the script asks for beside `clippy`: how large the kernel's frames are, and all documentation, with no warning in it.
-const BESIDE: [&str; 2] = [
-    " run --locked -p carrick-ladder --bin large-frames",
+const BESIDE: [&str; 3] = [
+    " run --locked -p carrick-frames --bin large-frames -- with-mistakes",
+    " run --locked -p carrick-frames --bin large-frames",
     " docs -D warnings doc --locked --workspace --no-deps",
 ];
 /// Everything that the script asks `clippy` for: as the tree is, and with the planted mistakes.
@@ -336,26 +337,119 @@ fn a_library_explains_its_names() {
     }
 }
 
+/// What is wrong with the `lint` job in `checks.yml`: both halves must run `scripts/lint.sh` unconditionally,
+/// and the only step `if:` in the job must be `matrix.mode == 'normal'` on the three normal-only guest checks (#5435 P2).
+fn lint_job_lacks(job: &str) -> Vec<String> {
+    let mut lacks = Vec::new();
+    if !job.contains("\n        mode: [normal, planted]\n") {
+        lacks.push("lint job lacks `mode: [normal, planted]`".to_owned());
+    }
+    let Some((_, steps_text)) = job.split_once("\n    steps:\n") else {
+        lacks.push("lint job lacks `steps:`".to_owned());
+        return lacks;
+    };
+    let mut steps: Vec<Vec<&str>> = Vec::new();
+    for raw in steps_text.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("- ") {
+            steps.push(vec![rest]);
+        } else if let Some(last) = steps.last_mut() {
+            last.push(line);
+        }
+    }
+    let lint_step = steps
+        .iter()
+        .find(|step| step.contains(&"run: scripts/lint.sh ${{ matrix.mode }}"));
+    match lint_step {
+        None => lacks.push("lint job lacks `scripts/lint.sh ${{ matrix.mode }}`".to_owned()),
+        Some(step) => {
+            if step
+                .iter()
+                .any(|line| line.starts_with("if:") || line.starts_with("continue-on-error:"))
+            {
+                lacks.push(
+                    "`scripts/lint.sh` must have no `if:` or `continue-on-error:`".to_owned(),
+                );
+            }
+        }
+    }
+    for step in &steps {
+        for line in step {
+            if let Some(cond) = line.strip_prefix("if:")
+                && cond.trim() != "matrix.mode == 'normal'"
+            {
+                lacks.push(format!("unexpected `if:` in lint job: `{line}`"));
+            }
+        }
+    }
+    for required in [
+        "run: cargo check --locked --target x86_64-unknown-none $GUEST_CRATES -p carrick-cpu-x86",
+        "run: cargo check --locked --target aarch64-unknown-none-softfloat $GUEST_CRATES -p carrick-cpu-arm64",
+        "run: cargo build --locked --release --target aarch64-unknown-none-softfloat -p carrick-bare",
+    ] {
+        let ok = steps
+            .iter()
+            .any(|step| step.contains(&required) && step.contains(&"if: matrix.mode == 'normal'"));
+        if !ok {
+            lacks.push(format!(
+                "lint job lacks `{required}` under `if: matrix.mode == 'normal'`"
+            ));
+        }
+    }
+    lacks
+}
+
 /// Both halves of `lint.sh` must stay in CI, and together they must ask everything that `both` asks.
 #[test]
 fn both_halves_of_lint_run_in_ci_and_match_both() {
     let checks = include_str!("../../../.github/workflows/checks.yml");
     let (_, job) = checks.split_once("\n  lint:\n").expect("the job `lint`");
     let job = job.split("\n\n").next().expect("its lines");
-    assert!(
-        job.contains("\n        mode: [normal, planted]\n"),
-        "lint job must run both halves: `mode: [normal, planted]`"
+    assert_eq!(lint_job_lacks(job), [""; 0]);
+    // Every wrong `if:` from #5435's review must be noticed.
+    let typo_bare = job.replacen(
+        "- if: matrix.mode == 'normal'\n        run: cargo build --locked --release --target aarch64-unknown-none-softfloat -p carrick-bare",
+        "- if: matrix.mode == 'norma'\n        run: cargo build --locked --release --target aarch64-unknown-none-softfloat -p carrick-bare",
+        1,
     );
-    assert!(
-        job.contains("scripts/lint.sh ${{ matrix.mode }}"),
-        "lint job must pass `${{{{ matrix.mode }}}}` to scripts/lint.sh"
+    assert_ne!(typo_bare, job);
+    assert!(!lint_job_lacks(&typo_bare).is_empty(), "typo on bare build");
+    let wrong_guest = job.replacen(
+        "- if: matrix.mode == 'normal'\n        run: cargo check --locked --target x86_64-unknown-none $GUEST_CRATES -p carrick-cpu-x86",
+        "- if: matrix.mode == 'both'\n        run: cargo check --locked --target x86_64-unknown-none $GUEST_CRATES -p carrick-cpu-x86",
+        1,
     );
+    assert_ne!(wrong_guest, job);
+    assert!(
+        !lint_job_lacks(&wrong_guest).is_empty(),
+        "wrong if on guest check"
+    );
+    let guarded_lint = job.replacen(
+        "- run: scripts/lint.sh ${{ matrix.mode }}",
+        "- if: matrix.mode == 'normal'\n        run: scripts/lint.sh ${{ matrix.mode }}",
+        1,
+    );
+    assert_ne!(guarded_lint, job);
+    assert!(!lint_job_lacks(&guarded_lint).is_empty(), "if on lint.sh");
+
     let (normal_ok, normal) = script_with(Some("normal"), 0);
     assert!(normal_ok.success(), "{normal_ok}");
     let (planted_ok, planted) = script_with(Some("planted"), 0);
     assert!(planted_ok.success(), "{planted_ok}");
     let (both_ok, mut both) = script_with(Some("both"), 0);
     assert!(both_ok.success(), "{both_ok}");
+    let (bogus_ok, bogus) = script_with(Some("bogus"), 0);
+    assert!(
+        !bogus_ok.success(),
+        "an unknown mode must fail scripts/lint.sh"
+    );
+    assert!(
+        bogus.is_empty(),
+        "an unknown mode must run no cargo commands: {bogus:?}"
+    );
     let mut combined = [normal, planted].concat();
     combined.sort();
     both.sort();

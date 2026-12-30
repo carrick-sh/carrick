@@ -8,6 +8,7 @@ use carrick_machine::{
 use carrick_wire::{Atomics, BootRecord, Gpa, TraceRing, bytes_of, image::BLOCK, wrong};
 use std::{
     any::Any,
+    cell::Cell,
     ffi::OsStr,
     fmt,
     fs::File,
@@ -155,8 +156,38 @@ pub fn build_kernel(package: &str, program: &str) -> Vec<u8> {
     let asked = std::env::var_os(KERNEL);
     build_kernel_as(asked_profile(asked.as_deref()), package, program)
 }
+/// Filters an optional environment variable value, treating empty text as unset.
+fn non_empty_os(val: Option<std::ffi::OsString>) -> Option<std::ffi::OsString> {
+    val.filter(|v| !v.is_empty() || wrong!(BareEmptyEnvCountsAsSet))
+}
+
+/// Returns `Some(val)` for a non-empty environment variable, treating empty text as unset.
+pub fn non_empty_env(name: &str) -> Option<std::ffi::OsString> {
+    non_empty_os(std::env::var_os(name))
+}
+
 /// The profile of the kernel that ships is `release`.
 pub fn build_kernel_as(profile: &str, package: &str, program: &str) -> Vec<u8> {
+    builds(profile, package, program, None)
+}
+/// The same kernel with everything in its file that a tool on the host wants to know of it: how to follow each function's stack, and names and
+/// lines. A machine loads the same bytes from both files, because the ordinary one is compiled with the tables for stacks
+/// too, and only its link leaves them out: see `.cargo/config.toml`. That's not so if the flags stand in a profile, or with all of the types: the
+/// compiler makes other code then. With nothing but line tables, nobody could say in which file a function stands.
+pub fn build_kernel_with_names(profile: &str, package: &str, program: &str) -> Vec<u8> {
+    builds(profile, package, program, Some("names"))
+}
+const NAMES: [&str; 3] = [
+    "-Cforce-unwind-tables=yes",
+    "-Cdebuginfo=limited",
+    "-Cstrip=none",
+];
+/// `apart` is a folder of its own, for a kernel with [`NAMES`]. Beside the ordinary one, each would throw away what the other has built.
+fn builds(profile: &str, package: &str, program: &str, apart: Option<&str>) -> Vec<u8> {
+    assert!(
+        !IN_ALONE.get() || wrong!(BuildKernelInsideAlone),
+        "build_kernel called inside alone(): build or force the kernel before starting the test's time limit"
+    );
     let target = if cfg!(target_arch = "x86_64") {
         "x86_64-unknown-none"
     } else {
@@ -164,11 +195,39 @@ pub fn build_kernel_as(profile: &str, package: &str, program: &str) -> Vec<u8> {
     };
     let asks = std::env::current_exe().expect("this program");
     let all = target_dir(&asks);
+    let all = &apart.map_or(all.to_owned(), |apart| all.join(apart));
+    std::fs::create_dir_all(all).expect("a folder for it");
+    let file = all.join(target).join(profile).join(program);
+    // These came ready-made, and nobody writes them here, so they need no turn. A file with names isn't among them, and another test may be
+    // building it right now.
+    if apart.is_none()
+        && non_empty_env("CARRICK_MISTAKES_PREBUILT_READ").is_some()
+        && profile == "checked"
+        && matches!(program, "kernel-test" | "rows" | "memory")
+        && file.is_file()
+    {
+        return std::fs::read(&file)
+            .unwrap_or_else(|why| panic!("no kernel at {}: {why}", file.display()));
+    }
     // Cargo takes the file away for a moment, even if nothing is new (seen on a Mac), and other tests ask for theirs
     // meanwhile. So one at a time, from the build to the read.
     let turn = File::create(all.join("kernel.lock")).and_then(|file| file.lock().map(|()| file));
     let _turn = turn.expect("a turn");
-    let built = Command::new(env!("CARGO"))
+    let mut cargo = Command::new(env!("CARGO"));
+    if apart.is_some() || wrong!(TheTablesShipToo) {
+        // Its link keeps the tables: `build/kernel-file.rs`.
+        cargo.env("CARRICK_KERNEL_WITH_NAMES", "1");
+    }
+    if apart.is_some() {
+        // What stands in the environment replaces everything else. What is given here comes behind the lines of `.cargo/config.toml`.
+        if let Ok(flags) = std::env::var("RUSTFLAGS") {
+            cargo.env("RUSTFLAGS", format!("{flags} {}", NAMES.join(" ")));
+        } else {
+            let flags = format!("target.{target}.rustflags={NAMES:?}");
+            cargo.args(["--config", &flags]);
+        }
+    }
+    let built = cargo
         .args(["build", "--locked", "--profile", profile])
         .args(["--target", target, "--package", package, "--bin", program])
         .arg("--target-dir")
@@ -180,7 +239,6 @@ pub fn build_kernel_as(profile: &str, package: &str, program: &str) -> Vec<u8> {
         .expect("run cargo");
     let said = String::from_utf8_lossy(&built.stderr);
     assert!(built.status.success(), "building {program} failed: {said}");
-    let file = all.join(target).join(profile).join(program);
     std::fs::read(&file).unwrap_or_else(|why| panic!("no kernel at {}: {why}", file.display()))
 }
 
@@ -211,6 +269,10 @@ pub fn if_it_hangs(asks: impl FnOnce(&mut dyn FnMut(String)) + Send + 'static) {
 /// The test that runs [`alone`] has come one step further. If it never ends, that tells a slow one from one that hangs.
 pub fn step() {
     TURNS.step()
+}
+thread_local! {
+    /// Whether this thread is running inside [`alone`]'s timed turn. Building a kernel here counts cargo's build time against the test's limit (#5592).
+    static IN_ALONE: Cell<bool> = const { Cell::new(false) };
 }
 /// This process's. A test of the turns themselves has its own: what others do in this process mustn't count there.
 static TURNS: Turns = Turns::new();
@@ -258,6 +320,7 @@ impl Turns {
         let begin = Instant::now();
         let (tell, news) = channel();
         let test = thread::spawn(move || {
+            IN_ALONE.set(true);
             test();
             let _ = tell.send(());
         });
@@ -1563,5 +1626,41 @@ mod tests {
             assert_eq!(said.last(), Some(&nobody));
             assert_eq!(said.into_iter().flatten().count(), 1);
         }
+    }
+
+    #[test]
+    fn empty_env_counts_as_unset() {
+        use std::ffi::OsString;
+        assert_eq!(
+            non_empty_os(Some(OsString::new())),
+            None,
+            "empty env var must count as unset"
+        );
+        assert_eq!(non_empty_os(None), None);
+        assert_eq!(
+            non_empty_os(Some(OsString::from("target/planted/manifest.json"))),
+            Some(OsString::from("target/planted/manifest.json"))
+        );
+        assert_eq!(non_empty_env("CARRICK_UNSET_TEST_VAR_5438"), None);
+    }
+
+    #[test]
+    fn build_kernel_inside_alone_is_refused() {
+        let turns = Turns::new();
+        let err = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            turns.alone(HangLimit::secs(30), || {
+                let _ = build_kernel("carrick-bare", "peer");
+            });
+        }));
+        let why = err.expect_err("build_kernel called inside alone() was not refused");
+        let msg = why
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| why.downcast_ref::<&str>().copied())
+            .unwrap_or("");
+        assert!(
+            msg.contains("build_kernel called inside alone()"),
+            "unexpected panic: {msg}"
+        );
     }
 }

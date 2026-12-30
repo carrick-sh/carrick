@@ -132,6 +132,7 @@ unsafe impl<const SHIPS: bool> Platform for Os<SHIPS> {
     }
     /// Somebody ticks every clock all the time.
     fn time_was_set(_: &Timers<Self>, _: AlarmIs) {}
+    fn pauses_in_a_wait(_: &mut At<'_, Top>) {}
     fn try_again(tries: u32) -> bool {
         std::hint::spin_loop();
         tries < 50
@@ -298,7 +299,7 @@ impl<const SHIPS: bool> Alarm<SHIPS> {
         if let Some(when) = to {
             let clock = Os::<SHIPS>::clock();
             *set = Some((clock, when));
-            clock.enrol(at, this, |a: &Self| &a.node, Ticks(when))
+            clock.enrol_timer(at, this, |a: &Self| &a.node, Ticks(when))
         }
     }
     fn set<H: Level>(this: &Shared<Self>, at: &mut At<'_, H>, to: Option<u64>) {
@@ -306,13 +307,16 @@ impl<const SHIPS: bool> Alarm<SHIPS> {
             .with(at, |Own(set), at| Self::change(this, set, at, to))
     }
 }
-impl<const SHIPS: bool> Observer<Clock> for Alarm<SHIPS> {
+impl<const SHIPS: bool> Timed for Alarm<SHIPS> {
+    type P = Os<SHIPS>;
     type Ref = Shared<Self>;
-    fn granted(this: &Shared<Self>, at: &mut At<'_, Drain>, _: ()) {
+    fn owed(&self) -> Option<&Owed<Self::P>> {
+        None
+    }
+    fn time_is_over(this: &Shared<Self>, at: &mut At<'_, Drain>, Ticks(now): Ticks) {
         no_lock_is_held("O5: `granted` runs");
         this.set.with(at, |Own(set), at| {
             // It may have been set again since the grant. So it goes by the time, not by the call.
-            let now = this.world.time.load(SeqCst);
             if set.is_some_and(|(_, when)| now >= when) {
                 add(&this.world.n.fired, 1);
                 Self::change(this, set, at, Some(now + 2))
@@ -627,23 +631,32 @@ impl<const SHIPS: bool> World<SHIPS> {
             5 | 6 => {
                 let (from, to) = (&self.futex[one_of(rng, 2)], &self.futex[one_of(rng, 2)]);
                 let (key, budget) = (rng.below(2) as u8, rng.below(3) as u32);
-                let set = |b: &mut Bucket| {
-                    *b = Bucket {
+                let moves = rng.below(3) as u32;
+                let mut left = ToFind {
+                    wakes: budget,
+                    moves,
+                };
+                let woken = from.hold_two(to, at, u32::MAX, |both| {
+                    *both.states().0 = Bucket {
                         key,
                         budget,
                         woken: 0,
                     };
-                    Ok::<_, std::convert::Infallible>(())
-                };
-                let clear = |b: &mut Bucket| {
-                    b.budget = 0;
-                    b.woken
-                };
-                let pick = |k: &u8| (*k == key).then_some(1 - key);
-                let moves = rng.below(3) as u32;
-                let Ok((woken, moved)) = from.pulse_and_requeue(to, at, moves, set, pick, clear);
+                    let begins = Begins::AtTheFront;
+                    let end = both.walk(Side::One, begins, &mut left, |_, k| {
+                        if *k == key {
+                            Meets::This(1 - key)
+                        } else {
+                            Meets::NotThis
+                        }
+                    });
+                    assert_eq!(end, Walked::ToItsEnd);
+                    let (bucket, _) = both.states();
+                    bucket.budget = 0;
+                    bucket.woken
+                });
                 add(&n.woken, woken);
-                add(&n.moved, moved)
+                add(&n.moved, moves - left.moves)
             }
             7 => Taker::turn(&takers[one_of(rng, takers.len())], at, rng.below(3) != 0),
             8 => {

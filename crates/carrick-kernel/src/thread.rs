@@ -1,24 +1,34 @@
 //! Threads, and what kernel code running on one can reach.
 use crate::{
-    ContainerNr, CpuSet, First, Kernel, Kill, Launch, LeftAt, Moved, Process, ThisCpu, ThreadRole,
-    Trouble, WallWaiters, drain_here,
+    ContainerNr, CpuSet, First, Kernel, Kill, Launch, LeftAt, Moved, Process, Seat, ThisCpu,
+    ThreadRole, Trouble, WallWaiters, drain_here,
     process::{Borrowed, Goes, Lent, Sole},
     trace::{count, trace},
     worked::{Share, Usage},
 };
-use carrick_arch::{Access, Arch, CpuId, Left, Rights, Trap, UserOp, UserRegs, UserVa};
+use carrick_arch::{
+    Access, Arch, CpuId, Left, PAGE, Rights, Ticks, Trap, UserOp, UserRegs, UserVa,
+};
 use carrick_mem::{
-    AccessError, NoAccess, NoMemory, Note, Pooled, Ref, Refusal, Space, SpaceNr, Staying, Sys,
-    TouchError, Transfer, UserRange, Whose,
+    AccessError, Bytes, NoAccess, NotTaken, Note, Pool, Pooled, Ref, Refusal, Space, SpaceNr,
+    Staying, Sys, TakeError, TouchError, Transfer, Unfilled, UserRange, Whose,
 };
 use carrick_sync::{
     Alert, Alerts, At, AtomPtr, AtomU64, Current, Drain, Gate, Keep, Killed, Law, Level, Locked,
     MembersL, Node, ObjectL, Observer, Top, Word,
 };
-use carrick_wire::{Count, Doing, End, Errand, Event, Out, Racy, Stumble, check, must, wrong};
+use carrick_wire::{
+    Count, Doing, End, Errand, Event, Out, Racy, Stumble, ThreadMap, check, index, must, wrong,
+};
+#[expect(
+    clippy::disallowed_types,
+    reason = "a program's own number, whose partners are the programs that have the page"
+)]
+use core::sync::atomic::AtomicU32;
 use core::{
     marker::PhantomData,
-    mem::ManuallyDrop,
+    mem::{ManuallyDrop, offset_of},
+    num::NonZeroUsize,
     ops::Deref,
     ptr::null_mut,
     sync::atomic::Ordering::{Relaxed, SeqCst},
@@ -70,6 +80,25 @@ pub struct Thread<S: Sys> {
     pub(crate) note: Note<S>,
     /// Only a build with planted mistakes keeps anything there.
     pub(crate) errand: Errand,
+    /// Where this thread came in while it is waiting (written only on sleep/wake, never on fast calls).
+    waiting_at: crate::WaitingAt<S>,
+    /// Pointer to the stack-pinned user registers while inside `run_program`. Written once at thread start,
+    /// cleared on exit; only read by this thread itself in `enter_wait` when no `&mut` borrow is active.
+    regs_ptr: S::Ptr<<S::A as Arch>::Regs>,
+    /// 1 outside user syscalls (`load`, `attention`, `comes_back`, `trouble`, `leave`); 0 during the
+    /// normal `run` loop so `Trap::Syscall` pays zero stores. Only the thread itself touches this.
+    not_in_call: S::U64,
+}
+impl<S: Sys<Seat = Seat>> Thread<S> {
+    /// Fills in what `map` says of each thread.
+    pub(crate) const fn shown_to(map: &mut ThreadMap) {
+        let behind = Pool::<Thread<S>>::BEHIND_ITS_LINKS;
+        map.list = Pool::<Thread<S>>::LIST as u64;
+        map.after = Pool::<Thread<S>>::AFTER as u64;
+        map.changes = Pool::<Thread<S>>::CHANGES as u64;
+        map.id = (behind + offset_of!(Thread<S>, id)) as u64;
+        Seat::shown_to(map, behind + offset_of!(Thread<S>, word) + Word::<S>::SEAT);
+    }
 }
 /// What a thread runs, on whose behalf.
 pub(crate) struct Program<S: Sys> {
@@ -91,7 +120,7 @@ pub(crate) struct Copied<S: Sys>(<S::A as Arch>::Extra);
 impl<S: Sys> Copied<S> {
     /// Those that this CPU has now. A function of its own, so that a fork doesn't keep the room for them (STACK).
     #[inline(never)]
-    pub(crate) fn new(at: &mut At<'_, Top>, kernel: &Kernel<S>) -> Result<Ref<Self>, NoMemory> {
+    pub(crate) fn new(at: &mut At<'_, Top>, kernel: &Kernel<S>) -> Result<Ref<Self>, TakeError> {
         Copied::with(at, kernel, |_| {})
     }
     /// The same, and `change` says what is different in them.
@@ -100,7 +129,7 @@ impl<S: Sys> Copied<S> {
         at: &mut At<'_, Top>,
         kernel: &Kernel<S>,
         change: impl FnOnce(&mut <S::A as Arch>::Extra),
-    ) -> Result<Ref<Self>, NoMemory> {
+    ) -> Result<Ref<Self>, TakeError> {
         Ref::made(
             at,
             kernel.copies,
@@ -158,14 +187,13 @@ impl<S: Sys> Thread<S> {
         id: ThreadId,
         seat: S::Seat,
         program: Option<Program<S>>,
-        begin: Begin<S>,
     ) -> Thread<S> {
         Thread {
             id,
             word: Word::new(seat),
             kernel,
             program,
-            begin: Locked::new(NotYet(Some(begin))),
+            begin: Locked::new(NotYet(None)),
             space: S::Ptr::new(null_mut()),
             lent: Gate::new(Lent(false)),
             wall_node: Node::new(),
@@ -176,7 +204,14 @@ impl<S: Sys> Thread<S> {
             got_a_cpu: S::U64::new(1),
             note: Note::default(),
             errand: Errand::new(),
+            waiting_at: crate::WaitingAt::new(),
+            regs_ptr: S::Ptr::new(null_mut()),
+            not_in_call: S::U64::new(1),
         }
+    }
+    /// What it does first. It's large, so it goes straight to where the new thread stays (STACK).
+    pub(crate) fn begins_with(&mut self, begin: Begin<S>) {
+        self.begin = Locked::new(NotYet(Some(begin)))
     }
     /// Any CPU may run it from now on, once this one has opened its last spinlock. Can't fail, and is called once.
     pub(crate) fn start<H: Level>(this: &Ref<Self>, at: &mut At<'_, H>) {
@@ -195,6 +230,53 @@ impl<S: Sys> Thread<S> {
     }
     pub(crate) fn word(&self) -> &Word<S> {
         &self.word
+    }
+    /// Whether this thread is currently in a wait (`Arming` or `Parked`).
+    ///
+    /// Lock-free `Relaxed` load: never wakes, stops, or waits for the thread; a concurrent state
+    /// change may be observed one step late. A thread that was woken and has no CPU yet reports
+    /// `false`.
+    pub fn is_waiting(&self) -> bool {
+        self.word.is_waiting()
+    }
+    /// Where this thread came in if it is currently waiting, or `None` if running, woken, or
+    /// changed during the read.
+    pub fn waiting_in(&self) -> Option<crate::WaitingIn> {
+        if !wrong!(WaitingInIgnoresIsWaiting) && !self.is_waiting() {
+            return None;
+        }
+        self.waiting_at.read()
+    }
+    /// Publishes where the running thread came in just before `park()`. Returns the odd seqlock turn.
+    pub(crate) fn enter_wait(&self) -> Option<crate::WaitTurn> {
+        let ptr = self.regs_ptr.load(Relaxed);
+        if ptr.is_null() {
+            return None;
+        }
+        // SAFETY: `regs_ptr` is non-null only while this thread is inside `run_program`, and
+        // `enter_wait` runs on this thread itself inside `switch_away` with no `&mut` borrow of `regs` live.
+        let regs = unsafe { &*ptr };
+        let what = if self.has_fault.load(Relaxed) == 0 && self.not_in_call.load(Relaxed) == 0 {
+            let (nr, args) = regs.call_words();
+            crate::WaitingIn::Call {
+                nr: crate::RegWord::new(nr),
+                args: args.map(crate::RegWord::new),
+                sp: crate::RegWord::new(regs.sp()),
+                pc: crate::RegWord::new(regs.pc()),
+            }
+        } else {
+            crate::WaitingIn::Other {
+                sp: crate::RegWord::new(regs.sp()),
+                pc: crate::RegWord::new(regs.pc()),
+            }
+        };
+        Some(self.waiting_at.enter(what))
+    }
+    /// Marks the running thread as no longer waiting right after `switch_away` returns.
+    pub(crate) fn leave_wait(&self, odd: Option<crate::WaitTurn>) {
+        if let Some(odd) = odd {
+            self.waiting_at.leave(odd);
+        }
     }
     pub(crate) fn kernel(&self) -> &'static Kernel<S> {
         self.kernel
@@ -266,16 +348,20 @@ impl<S: Sys> Thread<S> {
         // itself.
         #[expect(clippy::disallowed_methods, reason = "here a stack begins")]
         let (mut at, me) = unsafe { (At::enter(), Current::new(&this.word)) };
+        let me = match &this.program {
+            Some(program) => me.owing(program.process.container().owed()),
+            None => me,
+        };
         let begin = this.begin.with(&mut at, |begin, _| begin.0.take());
         match must(begin, "a thread began twice") {
             Begin::Kernel(first) => first(&mut at, &me, this.kernel),
             Begin::Load(what) => {
                 let nowhere = must(UserVa::new(0), "zero is a user address");
                 let mut regs = UserRegs::start(nowhere, nowhere);
-                Self::run_program(this, at, me, &mut regs, |cx| cx.load(what));
+                Self::run_program(this, at, me, &raw mut regs, |cx| cx.load(what));
             }
             Begin::Copy(mut regs, copied) => {
-                Self::run_program(this, at, me, &mut regs, |cx| cx.go_on(copied));
+                Self::run_program(this, at, me, &raw mut regs, |cx| cx.go_on(copied));
             }
         }
     }
@@ -284,10 +370,11 @@ impl<S: Sys> Thread<S> {
         this: &'a Ref<Self>,
         mut at: At<'a, Top>,
         me: Current<'a, S>,
-        regs: &'a mut <S::A as Arch>::Regs,
+        regs: *mut <S::A as Arch>::Regs,
         begin: impl FnOnce(&mut Cx<'a, S>) -> bool,
     ) {
         let program = must(this.program.as_ref(), "it runs a program, and has none");
+        this.regs_ptr.store(regs, Relaxed);
         let mut cx = Cx {
             space: ActiveSpace::enter(this, &mut at, &program.process),
             at,
@@ -298,8 +385,11 @@ impl<S: Sys> Thread<S> {
             goes: None,
         };
         if begin(&mut cx) {
+            this.not_in_call.store(0, Relaxed);
             cx.run()
         }
+        this.not_in_call.store(1, Relaxed);
+        this.regs_ptr.store(null_mut(), Relaxed);
         cx.leave()
     }
 }
@@ -365,7 +455,7 @@ pub struct Cx<'a, S: Sys> {
     pub space: ActiveSpace<S>,
     thread: &'a Ref<Thread<S>>,
     program: &'a Program<S>,
-    regs: &'a mut <S::A as Arch>::Regs,
+    regs: *mut <S::A as Arch>::Regs,
     /// The thread has said that it wants to go, and how its process has ended if it's the last one.
     goes: Option<End>,
 }
@@ -382,7 +472,20 @@ impl<'a, S: Sys> Cx<'a, S> {
         self.thread
     }
     pub fn regs(&mut self) -> &mut <S::A as Arch>::Regs {
-        self.regs
+        // SAFETY: `regs` points to the stack-pinned `Regs` in `Thread::live`, outliving `Cx`, and
+        // only this thread accesses it (and `enter_wait` only reads it when no `&mut` borrow is live).
+        unsafe { &mut *self.regs }
+    }
+    /// The caller's own active call registers (number, up to six arguments, `sp`, `pc`).
+    pub fn current_call(&mut self) -> crate::WaitingIn {
+        let regs = self.regs();
+        let (nr, args) = regs.call_words();
+        crate::WaitingIn::Call {
+            nr: crate::RegWord::new(nr),
+            args: args.map(crate::RegWord::new),
+            sp: crate::RegWord::new(regs.sp()),
+            pc: crate::RegWord::new(regs.pc()),
+        }
     }
     /// Only a process sets its own code. The thread ends when it next leaves the kernel. It has been killed from
     /// now on, so until then each wait that a kill can end does so with [`Killed`], in this call too.
@@ -461,6 +564,46 @@ impl<'a, S: Sys> Cx<'a, S> {
         }
         self.me.word().alive()
     }
+    /// Goes over a long range of the program's in portions of so many bytes, the last one of what is left. It [breathes](Cx::breathe)
+    /// between two of them, so others have their turn and a kill ends it there. `each` has let go of every lock by then: it can't
+    /// keep one, because `breathe` needs the token. As `breathe`, it isn't for anybody who has a turn that others wait for.
+    ///
+    /// Bare: a count of bytes.
+    pub fn in_portions<E: From<Killed>>(
+        &mut self,
+        range: UserRange,
+        portion: NonZeroUsize,
+        mut each: impl FnMut(&mut Self, UserRange) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let mut rest = range;
+        while !rest.is_empty() {
+            let some = rest.len().min(portion.get());
+            let (part, later) = must(rest.split_at(some), "it's no longer than the rest");
+            each(self, part)?;
+            rest = later;
+            if !rest.is_empty() && !wrong!(PortionsNeverBreathe) {
+                self.breathe()?
+            }
+        }
+        Ok(())
+    }
+    /// These bytes of the calling program's memory, at most as many as [`Bytes`] can hold. Each is copied once, a page's worth at
+    /// a time, with [`in_portions`](Cx::in_portions).
+    ///
+    /// Another thread may change the memory meanwhile. Then the copy has some of each. Whoever checks it checks the copy, and never
+    /// reads the program's memory a second time.
+    ///
+    /// All the room is there before the first byte, and lies in one piece: [`Unfilled`]. [`NotTaken`] tells apart whether that is missing or
+    /// a page of the program's own.
+    pub fn bytes_from(&mut self, from: UserRange) -> Result<Bytes<S>, NotTaken> {
+        const PORTION: NonZeroUsize = NonZeroUsize::new(PAGE).unwrap();
+        let mut all = Unfilled::new(&mut self.at, from.len())?;
+        self.in_portions(from, PORTION, |cx, part| {
+            all.take(&mut cx.at, &cx.me, &cx.space, part)
+                .map_err(NotTaken::from)
+        })?;
+        Ok(must(all.filled(), "each portion has come"))
+    }
     /// Withdraws this thread's wall-clock observer and clears any pending [`WALL_CLOCK_ALERT`]
     /// without disturbing other alerts (such as signals).
     pub fn withdraw_wall_wait(&mut self) {
@@ -523,7 +666,7 @@ impl<'a, S: Sys> Cx<'a, S> {
         }
         drop(copied);
         if wrong!(ChildSkipsTheLook) {
-            let left = S::A::enter_user(self.regs);
+            let left = S::A::enter_user(self.regs());
             self.see_to(left)
         }
         true
@@ -584,13 +727,22 @@ impl<'a, S: Sys> Cx<'a, S> {
                 "PAGE: a program goes on, and it was refused a page",
             );
             let now = S::A::now();
-            trace::<S>(now, Event::EnterUser, self.regs.pc(), 0);
+            // Last of all, because the program may read the page at once.
+            if let Some(page) = &self.program.process.clock {
+                let (cpu, mut at) = ThisCpu::<S>::here(&mut self.at);
+                let owed = self.program.process.container().owed();
+                cpu.passes_the_door(&mut at, page, now, owed, &self.thread.kernel.times)
+            } else if wrong!(EveryProgramComesOutForThePage) {
+                let hz = self.thread.kernel.times.hz.get();
+                ThisCpu::<S>::mine().alarm_by(Ticks(now.0 + hz / 250))
+            }
+            trace::<S>(now, Event::EnterUser, self.regs().pc(), 0);
             if !wrong!(NobodySaysThatItGoesIn) {
                 self.thread.share.goes_in(now)
             }
-            let left = S::A::enter_user(self.regs);
+            let left = S::A::enter_user(self.regs());
             let now = S::A::now();
-            trace::<S>(now, Event::LeaveUser, self.regs.pc(), 0);
+            trace::<S>(now, Event::LeaveUser, self.regs().pc(), 0);
             if !wrong!(NobodySaysThatItComesOut) {
                 self.thread.share.comes_out(now)
             }
@@ -619,7 +771,9 @@ impl<'a, S: Sys> Cx<'a, S> {
             }
             let alerts = word.take_attention();
             if alerts != Alerts::NONE {
+                self.thread.not_in_call.store(1, Relaxed);
                 self.program.role.attention(self, alerts);
+                self.thread.not_in_call.store(0, Relaxed);
                 if wrong!(EntersWithoutLookingAgain) {
                     return true;
                 }
@@ -641,11 +795,19 @@ impl<'a, S: Sys> Cx<'a, S> {
                 return true;
             }
             got_a_cpu.store(0, Relaxed);
+            self.thread.not_in_call.store(1, Relaxed);
             let may_have_slept = self.program.role.comes_back(self, left_at);
+            self.thread.not_in_call.store(0, Relaxed);
             if !may_have_slept || wrong!(ComesBackOnlyOnce) {
                 return true;
             }
         }
+    }
+    /// Its role sees to a mistake of the program's. The thread is in no call meanwhile, and `/proc` says so.
+    fn has_trouble(&mut self, trouble: Trouble) {
+        self.thread.not_in_call.store(1, Relaxed);
+        self.program.role.trouble(self, trouble);
+        self.thread.not_in_call.store(0, Relaxed);
     }
     fn see_to(&mut self, Left { trap, cause }: Left) {
         let role = &self.program.role;
@@ -664,8 +826,16 @@ impl<'a, S: Sys> Cx<'a, S> {
                 match done {
                     Ok(refusal) => {
                         let is_forgotten = match refusal {
-                            Refusal::Repaired => false,
+                            Refusal::Repaired => {
+                                if wrong!(NoFaultIsAnErrand) {
+                                    S::is_about_nothing()
+                                }
+                                false
+                            }
                             Refusal::OldEntry => {
+                                if !wrong!(AnOldEntryIsAnErrand) {
+                                    S::is_about_nothing()
+                                }
                                 count::<S>(Count::StaleRefusal);
                                 wrong!(AnOldEntryIsNoFault)
                             }
@@ -677,41 +847,35 @@ impl<'a, S: Sys> Cx<'a, S> {
                     Err(TouchError::PastTheEnd) => {
                         if wrong!(TheEndIsAFault) {
                             let why = NoAccess::NothingThere;
-                            return role.trouble(
-                                self,
-                                Trouble::Memory {
-                                    va,
-                                    access,
-                                    why,
-                                    cause,
-                                },
-                            );
-                        }
-                        role.trouble(self, Trouble::PastTheEnd { va, access, cause })
-                    }
-                    Err(TouchError::Fault(why)) => {
-                        if !wrong!(FaultEndsNobody) {
-                            let trouble = Trouble::Memory {
+                            self.has_trouble(Trouble::Memory {
                                 va,
                                 access,
                                 why,
                                 cause,
-                            };
-                            role.trouble(self, trouble)
+                            });
+                            return;
+                        }
+                        self.has_trouble(Trouble::PastTheEnd { va, access, cause })
+                    }
+                    Err(TouchError::Fault(why)) => {
+                        if !wrong!(FaultEndsNobody) {
+                            self.has_trouble(Trouble::Memory {
+                                va,
+                                access,
+                                why,
+                                cause,
+                            })
                         }
                     }
                     Err(TouchError::Killed(_)) => {} // it won't go on
                     Err(TouchError::NoMemory) if wrong!(NoMemoryIsAFault) => {
                         let why = NoAccess::NothingThere;
-                        role.trouble(
-                            self,
-                            Trouble::Memory {
-                                va,
-                                access,
-                                why,
-                                cause,
-                            },
-                        )
+                        self.has_trouble(Trouble::Memory {
+                            va,
+                            access,
+                            why,
+                            cause,
+                        })
                     }
                     Err(TouchError::NoMemory) if wrong!(NoMemoryEndsNobody) => {}
                     // Whoever needed the page dies of it, until slice 5 picks a better victim.
@@ -731,7 +895,7 @@ impl<'a, S: Sys> Cx<'a, S> {
                     }
                 }
             }
-            Trap::Fault(fault) => role.trouble(self, Trouble::Cpu(fault, cause)),
+            Trap::Fault(fault) => self.has_trouble(Trouble::Cpu(fault, cause)),
             Trap::Pending if wrong!(ProgramHidesTheClock) => {
                 S::A::cpu().pending.swap(0, SeqCst);
             }
@@ -827,6 +991,10 @@ impl<'a, S: Sys> Exiting<'a, S> {
     pub fn at(&mut self) -> At<'_, Drain> {
         self.at.lend()
     }
+    /// For a wait that ends by itself, such as one for a turn. It's killed already, so nothing else would end it.
+    pub fn may_sleep(&mut self) -> (&mut At<'a, Top>, &Current<'a, S>) {
+        (&mut self.at, &self.me)
+    }
     /// Whether the whole process is on its way out, and not only this thread. If one of its threads is about to run another program, only the
     /// others go.
     pub fn its_process_ends(&mut self) -> bool {
@@ -900,21 +1068,48 @@ impl<'a, S: Sys> Exiting<'a, S> {
     }
 }
 
-/// Tries the CPU's own access first. If that fails and the thread's program was already refused
-/// memory (`note.is_here()`), returns [`AccessError::NoMemory`] without asking for more (and
+/// Tries the CPU's own access first. If that fails, the page may be there all the same, and only this space's entry for it is missing, as in
+/// a child that hasn't touched it since the fork. Then `through_its_frame` does it, which takes no memory. If the page isn't there and the
+/// thread's program was already refused memory (`note.is_here()`), returns [`AccessError::NoMemory`] without asking for more (and
 /// before entering any wait on `Space::change`); otherwise runs `repair`.
 fn user_access<S: Sys, T>(
+    at: &mut At<'_, Top>,
     note: &Note<S>,
     try_cpu: impl FnOnce() -> Option<T>,
-    repair: impl FnOnce() -> Result<T, AccessError>,
+    through_its_frame: impl FnOnce(&mut At<'_, Top>) -> Option<T>,
+    repair: impl FnOnce(&mut At<'_, Top>) -> Result<T, AccessError>,
 ) -> Result<T, AccessError> {
     if let Some(done) = try_cpu() {
+        return Ok(done);
+    }
+    let is_turned_away = wrong!(ARefusedOneIsTurnedAway) && note.is_here();
+    if !is_turned_away && let Some(done) = through_its_frame(at) {
         return Ok(done);
     }
     if note.is_here() {
         return Err(AccessError::NoMemory);
     }
-    repair()
+    repair(at)
+}
+/// What [`Arch::user_u32`] does, to a number of a program that this CPU has no address for.
+///
+/// Bare: a word of the program's, that means something only to its personality.
+#[expect(
+    clippy::disallowed_types,
+    reason = "its partners are the programs that have the page"
+)]
+fn does(op: UserOp, number: &AtomicU32) -> u32 {
+    match op {
+        UserOp::Load => number.load(SeqCst),
+        UserOp::CompareAndSwap { .. } if wrong!(AMarkThroughTheFrameIsLost) => number.load(SeqCst),
+        UserOp::CompareAndSwap { old, new } => {
+            let (Ok(was) | Err(was)) = number.compare_exchange(old, new, SeqCst, SeqCst);
+            if wrong!(ALostSwapSaysItsDone) {
+                return old;
+            }
+            was
+        }
+    }
 }
 
 /// [`Exiting::user_u32`] and [`Cx::user_u32_sole`] have the rules.
@@ -936,9 +1131,15 @@ fn user_u32_in<S: Sys>(
     // Each round but the first comes after a repair that has worked. Only another thread can undo that.
     loop {
         if let Some(before) = user_access(
+            at,
             note,
             || S::A::user_u32(addr, op).ok().map(Some),
-            || {
+            |at| {
+                let place = (addr, size_of::<u32>());
+                let does = |bytes: &Racy<'_>| Some(does(op, bytes.view(0)?));
+                space.with_what_is_there(at, me, place, access, does)
+            },
+            |at| {
                 let done = space.resolve_staying(at, me, staying, addr, access);
                 done.map_err(|why| match why {
                     TouchError::Killed(why) => AccessError::Killed(why),
@@ -970,6 +1171,7 @@ fn read_user_in<S: Sys>(
         return Ok(());
     }
     user_access(
+        at,
         note,
         || {
             // SAFETY: `range` is a `UserRange` with `to.len() <= range.len()`, so all bytes are
@@ -982,6 +1184,42 @@ fn read_user_in<S: Sys>(
                 None
             }
         },
-        || Transfer::new(space, range).get_staying(at, me, staying, to),
+        |at| {
+            // A record may go on in the next page.
+            let (mut from, mut done) = (range, 0);
+            while done < to.len() {
+                let start = from.first()?;
+                let in_this_page = PAGE - index(start.get() % PAGE as u64);
+                let len = in_this_page.min(to.len() - done);
+                let ours = to.part(done, len)?;
+                let copy = |bytes: &Racy<'_>| bytes.move_to(&ours);
+                space.with_what_is_there(at, me, (start, len), Access::Read, copy)?;
+                if wrong!(ARecordEndsWithItsPage) {
+                    break;
+                }
+                (_, from) = from.split_at(len)?;
+                done += len
+            }
+            count::<S>(Count::Copy);
+            Some(())
+        },
+        |at| Transfer::new(space, range).get_staying(at, me, staying, to),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Somebody else has changed the number since the caller has looked. Then it stays as it is, and the caller hears what it says now, as it
+    /// would from the CPU. Otherwise a leaving thread would take a lock for marked that it hasn't marked, and whoever waits there sleeps on.
+    #[test]
+    fn a_swap_that_comes_too_late_says_so() {
+        let number = AtomicU32::new(7);
+        let swap = |old, new| does(UserOp::CompareAndSwap { old, new }, &number);
+        assert_eq!(swap(6, 9), 7, "it says that it has swapped");
+        assert_eq!(number.load(SeqCst), 7, "it has swapped all the same");
+        assert_eq!(swap(7, 9), 7);
+        assert_eq!(does(UserOp::Load, &number), 9);
+    }
 }

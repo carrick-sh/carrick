@@ -10,7 +10,7 @@ const SIGSEGV: u64 = 11;
 const SIGUSR2: u64 = 12;
 /// Page-aligned base for two-page alternate stacks (`2 * PAGE = 8192` bytes).
 const ALT_AT: u32 = 0x1000_0000;
-const ALT_LEN: u32 = 2 * PAGE as u32;
+pub(super) const ALT_LEN: u32 = 2 * PAGE as u32;
 /// Nothing is there at first.
 const NEW: u32 = 0x1400_0000;
 /// Known x86-64 frame offsets inside an 8192-byte alternate stack starting at `ALT_AT`.
@@ -21,10 +21,10 @@ const UCONTEXT_RAX: u64 = UCONTEXT_AT + 144;
 const UCONTEXT_RSP: u64 = UCONTEXT_AT + 160;
 const UCONTEXT_RIP: u64 = UCONTEXT_AT + 168;
 const UCONTEXT_MASK: u64 = UCONTEXT_AT + 296;
-const FPSTATE_AT: u64 = ALT_AT as u64 + 7296;
+pub(super) const FPSTATE_AT: u64 = ALT_AT as u64 + 7296;
 
 /// Maps `ALT_LEN` bytes at `ALT_AT` (`SHARED` or `PRIVATE`) and registers it as the alternate stack.
-fn install_altstack(all: &mut Family, map_flags: u32, size: u64) {
+pub(super) fn install_altstack(all: &mut Family, map_flags: u32, size: u64) {
     let len = with_a_fourth(ALT_LEN, map_flags | FIXED | ANONYMOUS);
     let at = UserVa::new(ALT_AT.into()).expect("user address");
     all.asks([MMAP, with_a_third(ALT_AT, 3), len], at.into());

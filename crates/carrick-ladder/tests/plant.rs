@@ -7,10 +7,10 @@ use carrick_ladder::lanes::{LANES, Lane, misplaced};
 use carrick_ladder::named;
 use carrick_ladder::part::Part;
 use carrick_ladder::plant::{
-    How, Ran, Report, Schedule, Slow, TestBinary, Took, WAITS, by_first_test, check,
-    check_scheduled, errors_of, forgotten, left_to_nobody, list_tests, listed, parse_artifacts,
-    parse_package_ids, parse_test_list, parts_missing, run_built, share, slow_no_more,
-    symbol_links_vm, test_uses_vm, uses_vm, watch,
+    How, LONGER, Ran, Report, Schedule, Slow, TestBinary, Took, WAITS, by_first_test, check,
+    check_scheduled, errors_of, forgotten, left_to_nobody, limit_of, list_tests, listed,
+    long_no_more, parse_artifacts, parse_package_ids, parse_test_list, parts_missing, run_built,
+    share, slow_no_more, symbol_links_vm, test_uses_vm, uses_vm, watch,
 };
 use carrick_ladder::programs::TargetArch;
 use carrick_ladder::reach::refused_calls;
@@ -2104,6 +2104,31 @@ fn every_mistake_is_in_one_part() {
     assert!(renamed[0].contains("\"p four\""), "{renamed:?}");
 }
 
+/// A test that takes nearly as long as all may take has a longer limit of its own, for as long as a mistake names it. A renamed one would
+/// have the usual one again, and nobody would notice.
+#[test]
+fn a_long_test_has_a_longer_limit() {
+    const USUAL: Duration = Duration::from_secs(300);
+    for (test, times) in LONGER {
+        assert!(*times > 1, "{test} needs no line");
+        assert_eq!(
+            limit_of(test, USUAL),
+            USUAL * *times,
+            "how long {test} may take"
+        );
+    }
+    assert_eq!(limit_of("carrick-ladder another", USUAL), USUAL);
+    let (first, _) = LONGER[0];
+    let names = [Witness {
+        test: first,
+        says: SAYS,
+        only_on: None,
+    }];
+    let all = [planted("a::A", Box::leak(Box::new(names)))];
+    assert_eq!(long_no_more(&all, &LONGER[..1]), [""; 0]);
+    assert_eq!(long_no_more(&[], &LONGER[..1]).len(), 1, "nobody names it")
+}
+
 /// The slowest first tests are what `SLOW` is made from. A mistake's time counts for its first test alone.
 #[test]
 fn the_slowest_tests_are_named() {
@@ -2307,4 +2332,81 @@ jobs:
         [""; 0],
         "the night lacks a part"
     )
+}
+
+/// Every part starts, and the job is green all the same: a part is left out, or it's red and that doesn't count.
+#[test]
+fn whoever_tries_the_mistakes_has_no_excuse() {
+    let good = "\
+jobs:
+  mistakes:
+    # In parts.
+    needs: what
+    if: needs.what.outputs.code == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1/2, 2/2]
+    steps:
+      - if: failure()
+        run: lscpu
+      - run: scripts/mistakes.sh ${{ matrix.part }}
+        env:
+          MORE: words
+      # What machine this was.
+      - if: failure()
+        run: lscpu
+  others:
+    if: false
+";
+    let runs = "      - run: scripts/mistakes.sh ${{ matrix.part }}";
+    let some = " --since HEAD^1 ${{ startsWith(github.head_ref, 'batch/') && '--all' || needs.what.outputs.full == 'false' && '--near' || '' }}";
+    let some = good.replace(runs, &format!("          fetch-depth: 2\n{runs}{some}"));
+    let night = good.replace(
+        "    needs: what\n    if: needs.what.outputs.code == 'true'\n",
+        "",
+    );
+    assert_eq!(parts_missing(good, ""), [""; 0]);
+    assert_eq!(parts_missing(&some, &night), [""; 0]);
+
+    // Each of these is one more line, before or after one that is there.
+    let (needs, steps) = ("    runs-on:", "    steps:\n");
+    let (step, env) = ("        env:\n", "          MORE: words\n");
+    for (at, more, before) in [
+        (needs, "    continue-on-error: true\n", true),
+        (needs, "    \"continue-on-error\": true\n", true),
+        (needs, "    defaults: {run: {shell: \"true {0}\"}}\n", true),
+        (steps, "        exclude: [{part: 1/2}]\n", true),
+        (steps, "        exclude:\n", true),
+        (step, "        if: matrix.part != '1/2'\n", true),
+        (step, "        continue-on-error: true\n", true),
+        (step, "        shell: \"true {0}\"\n", true),
+        // It still belongs to the command.
+        (step, "          || true\n", true),
+        (env, "        if: false\n", false),
+        (env, "        continue-on-error: true\n", false),
+    ] {
+        let is_wrong = |workflow: &str, other: &dyn Fn(&str) -> Vec<String>, of: &str| {
+            let line = if before {
+                format!("{more}{at}")
+            } else {
+                format!("{at}{more}")
+            };
+            let bad = workflow.replacen(at, &line, 1);
+            assert_ne!(bad, workflow, "{at:?} isn't there");
+            let error = format!("{of}`mistakes` has `{}`", more.trim());
+            assert_eq!(other(&bad), [error], "nobody notices")
+        };
+        is_wrong(good, &|bad| parts_missing(bad, ""), "");
+        is_wrong(&some, &|bad| parts_missing(bad, &night), "");
+        is_wrong(&night, &|bad| parts_missing(&some, bad), "night.yml: ")
+    }
+    // A pull request without code needs none, and `limits` asks how each job ended. The night has nobody who asks.
+    for more in ["if: false", "needs: others"] {
+        let bad = night.replacen(needs, &format!("    {more}\n{needs}"), 1);
+        let error = format!("night.yml: `mistakes` has `{more}`");
+        assert_eq!(parts_missing(&some, &bad), [error], "nobody notices")
+    }
 }

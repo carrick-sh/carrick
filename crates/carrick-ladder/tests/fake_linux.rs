@@ -1,10 +1,10 @@
 //! Linux programs on the fake CPU, where a test says who comes first, and when the memory runs out.
-use carrick_arch::{Arch, CpuId, Pages, Ticks, UserVa};
+use carrick_arch::{Arch, CpuId, KernelStack, Pages, Ticks, UserVa};
 use carrick_elf::SegmentFlags;
 use carrick_guest_linux::Linux;
 use carrick_kernel::{
-    AllIdle, Cx, Exiting, Finding, Launch, Personality, Real, Roles, ThreadRole, Trouble,
-    drain_here, run,
+    AllIdle, Cx, Exiting, Finding, Kinds, Launch, Named, Personality, Real, Roles, ThreadRole,
+    Trouble, drain_here, run,
 };
 use carrick_ladder::{
     alone::alone,
@@ -12,9 +12,9 @@ use carrick_ladder::{
     hoard::{ENOUGH, Free, Hoard, SIZES},
     hosted::{
         DONE, Dice, EXITED, File, HERE, HOUR, KILLED, LEAVE, LinuxLaunch, PAGE, Part, ROOM,
-        SLEEPER, Sleeper, Slow, THERE, boot_linux, boot_with, code, kill, launch, launch_as,
-        launch_linux, linux_file, linux_files, linux_program, only_one_is_at, refused, stop,
-        with_a_far_third, with_a_fifth, with_a_fourth, with_a_third, with_far_args,
+        SLEEPER, Sleeper, Slow, THERE, boot_linux, boot_with, boot_without_pockets, code, kill,
+        launch, launch_as, launch_linux, linux_file, linux_files, linux_program, only_one_is_at,
+        refused, stop, with_a_far_third, with_a_fifth, with_a_fourth, with_a_third, with_far_args,
     },
     toy::{TOY, Toy, ToyRegs, load_code},
 };
@@ -22,12 +22,14 @@ use carrick_linux_abi::{
     Access, Answer, ByteCount, CloseOnExec, Errno, Fd, Features, FromAnyArg, LINUX, MoreRights,
     NewCode, OpenFlag, OpenFlags, Pid, Resource, Seconds, Signal, Umask, X86_64,
 };
-use carrick_mem::{Bytes, Pool, Pooled, Ref, Sys, as_dyn};
+use carrick_mem::{Bytes, PocketSize, Pool, Pooled, Ref, Sys, Walk, as_dyn};
 use carrick_sync::{Alerts, At, Drain, Top};
 use carrick_wire::{
-    Count, Cursor, End, HostError, How, News, PersonalityName, Request, StartError, WallTime,
-    bytes_of,
+    BootRecord, Count, Cursor, End, HostError, How, News, PersonalityName, Request, StartError,
+    WallTime, bytes_of,
 };
+#[cfg(carrick_planted)]
+use carrick_wire::{Doing, Spots, Stumble, Turns};
 #[path = "fake_linux/clocks.rs"]
 mod clocks;
 #[path = "fake_linux/clone3.rs"]
@@ -44,8 +46,12 @@ mod futexes;
 mod handlers;
 #[path = "fake_linux/holds.rs"]
 mod holds;
+#[path = "fake_linux/in_line.rs"]
+mod in_line;
 #[path = "fake_linux/meetings.rs"]
 mod meetings;
+#[path = "fake_linux/poll_lists.rs"]
+mod poll_lists;
 #[path = "fake_linux/polls.rs"]
 mod polls;
 #[path = "fake_linux/rights.rs"]
@@ -60,9 +66,13 @@ mod sleeping;
 mod tgkills;
 #[path = "fake_linux/threads.rs"]
 mod threads;
+#[path = "fake_linux/uses.rs"]
+mod uses;
 #[path = "fake_linux/vfork.rs"]
 mod vfork;
 
+#[cfg(carrick_planted)]
+use std::collections::BTreeSet;
 use std::{
     hint::spin_loop,
     mem,
@@ -88,6 +98,7 @@ struct Thief<S: Sys> {
 /// What the thief has taken. It stays there when the program ends, and the next one can give it back.
 type Has<S> = Arc<Mutex<Option<Hoard<S>>>>;
 struct Thread<S: Sys>(Has<S>);
+/// Its second argument is a count of bytes: no piece of the heap for so many stays. 0 is for nobody.
 const TAKE: u64 = 1;
 const GIVE: u64 = 2;
 /// Takes it, and ends.
@@ -97,16 +108,21 @@ const DROP_ONE: u64 = 4;
 const HAS_DROPPED: u64 = Host::A_TESTS_OWN;
 const RAM: u64 = 64 << 20;
 
+/// Which piece of the heap holds so many bytes, counted from those of 64.
+fn size_of_piece(len: usize) -> usize {
+    (len.next_power_of_two().max(64) / 64).ilog2() as usize
+}
+
 impl<S: Sys> Pooled for Thread<S> {
     fn last(&mut self, _: &mut At<'_, Drain>) {}
+}
+impl<S: Sys> Named for Thief<S> {
+    const NAME: PersonalityName = TOY;
 }
 impl<S: Sys> Personality<S> for Thief<S>
 where
     <S::A as Arch>::Regs: ToyRegs,
 {
-    fn name(&self) -> PersonalityName {
-        TOY
-    }
     fn admit(
         &'static self,
         at: &mut At<'_, Top>,
@@ -135,10 +151,11 @@ where
         };
         let mut hoard = self.0.lock().expect("a panic ends the process");
         match cx.regs().call() {
-            [call @ (TAKE | TAKE_AWAY), frames, ..] => {
+            [call @ (TAKE | TAKE_AWAY), frames, none_of] => {
                 let mut all = Hoard::new(&mut cx.at, RAM);
                 // Side by side, because a launch wants several at once.
-                all.leave(&mut cx.at, Free::SideBySide(frames as usize), None, None);
+                let short = (none_of > 0).then(|| (size_of_piece(none_of as usize), 0));
+                all.leave(&mut cx.at, Free::SideBySide(frames as usize), None, short);
                 *hoard = Some(all);
                 if call == TAKE_AWAY {
                     end(cx)
@@ -311,14 +328,16 @@ fn no_memory_for_a_childs_exec() {
     })
 }
 /// So many CPUs with Linux, and the thief as the toy.
+///
+/// The places where these tests stop a program are in its code, and a CPU that is stopped there hears nothing. So no CPU keeps any memory.
 fn with_a_thief(cpus: u32) -> Host {
-    boot_with(cpus, RAM, |record, cpu| {
+    boot_without_pockets(cpus, RAM, |record, cpu| {
         run::<FakeCpu>(record, cpu, |kinds, at| {
             type S = Real<FakeCpu>;
             let (toy, threads) = (Toy::new(|| ()), Pool::new::<S>());
             let has = Has::default();
             kinds.add(at, Thief { toy, threads, has })?;
-            Linux::add(kinds, at)
+            kinds.link::<Linux<_>>(at)
         })
     })
 }
@@ -586,7 +605,7 @@ fn linux() -> Host {
 }
 fn linux_with(cpus: u32) -> Host {
     boot_with(cpus, RAM, |record, cpu| {
-        run::<FakeCpu>(record, cpu, Linux::add)
+        run::<FakeCpu>(record, cpu, Kinds::link::<Linux<_>>)
     })
 }
 /// A wait takes the children in the order in which they came, or the first process doesn't end well.
@@ -1036,6 +1055,27 @@ fn a_program_hears_of_each_cpu() {
 /// each other, and these are from the kernel's own lists.
 #[test]
 fn a_program_hears_what_its_machine_has() {
+    // What a CPU keeps for itself counts as used, and that changes with each call. So the exact numbers need a machine without that.
+    alone("a_program_hears_what_its_machine_has", || {
+        hears_what_there_is(boot_without_pockets, Pages(0))
+    })
+}
+/// The same with what each CPU keeps for itself: `free` may be wrong by that much, and that is less than a thirtieth of the memory
+/// (`docs/linux.md`).
+#[test]
+fn a_program_hears_what_there_is_beside_pockets() {
+    alone("a_program_hears_what_there_is_beside_pockets", || {
+        let all = Pages(RAM as usize / PAGE);
+        let Pages(each) = PocketSize::of(all, 2).pages;
+        let kept = Pages(2 * each);
+        assert!(each > 0 && kept.0 * 30 < all.0, "{kept:?} of {all:?}");
+        hears_what_there_is(boot_with, kept)
+    })
+}
+/// What a CPU does from its start.
+type Main = fn(&'static BootRecord, CpuId) -> !;
+/// `kept`: so many pages may count as used at one time and not at another.
+fn hears_what_there_is(boots: fn(u32, u64, Main) -> Host, kept: Pages) {
     /// [`THEN`] is 41 ns later than a second, and the one that has begun counts.
     const UP: u64 = 100_001;
     const WORDS: usize = 14;
@@ -1072,64 +1112,63 @@ fn a_program_hears_what_its_machine_has() {
     asks(&mut all);
     all.waits_for_a_good_one(2);
     all.ends();
-    alone("a_program_hears_what_its_machine_has", || {
-        // Only a CPU of the machine can look at its memory.
-        static HAS: AtomicU64 = AtomicU64::new(0);
-        let host = boot_with(2, RAM, |record, cpu| {
-            run::<FakeCpu>(record, cpu, |kinds, at| {
-                HAS.store(Real::<FakeCpu>::memory().frames.all().bytes(), Relaxed);
-                Linux::add(kinds, at)
-            })
-        });
-        let (mut host, mut slow) = (at_that_time(host), Slow::new(PAGE));
-        // Whoever has ended is gone once every CPU has let go of it. So the other one is idle before the program goes on.
-        [FIRST, SECOND].into_iter().for_each(|at| host.hold(at));
-        launch_linux(&mut host, 1, [0, 1, 0], &program(&all.0, begins.0));
-        slow.serve(&mut host, |_, _| ());
-        for (at, held) in [(FIRST, 2), (SECOND, 1)] {
-            assert_eq!(host.held().len(), held, "whoever has come so far");
-            host.let_go(at);
-            slow.serve(&mut host, |_, _| ())
-        }
-        assert_eq!(slow.news.last(), Some(&(1, EXITED)), "how it ended");
-        assert_eq!(host.counts()[Count::UnknownCall as usize], 0);
-        let has = HAS.load(Relaxed);
-        let said = slow.closed.concat();
-        let mut said = Cursor::new(&said);
-        let heard: [[u64; WORDS]; 4] = std::array::from_fn(|_| said.take().expect("four times"));
-        for [up, loads @ .., _, _, _, _, _, _, _, _, _, _] in heard {
-            assert_eq!(up, UP, "how long it's up");
-            assert_eq!(loads, [0; 3], "nobody counts it");
-        }
-        let rest = heard.map(|[_, _, _, _, all, free, rest @ ..]| {
-            assert_eq!(all, has, "how much memory it has");
-            assert!(free < all, "what is free: {free} of {all}");
-            (free, rest)
-        });
-        // Beside the pages there are tables for them.
-        let used = rest[0].0 - rest[1].0;
-        let may = Pages(TOUCHED as usize).bytes()..=Pages(TOUCHED as usize + 3).bytes();
-        assert!(
-            may.contains(&used),
-            "what is free: {used} less, and not {may:?}"
-        );
-        for ((_, rest), processes) in rest.into_iter().zip([1, 1, 2, 1]) {
-            let [
-                shared,
-                buffers,
-                swap,
-                free_swap,
-                count,
-                high,
-                free_high,
-                unit,
-            ] = rest;
-            assert_eq!(count, processes, "how many processes");
-            assert_eq!([shared, buffers, swap, free_swap, high, free_high], [0; 6]);
-            assert_eq!(unit, 1, "it counts bytes");
-        }
-        stop(host)
-    })
+    // Only a CPU of the machine can look at its memory.
+    static HAS: AtomicU64 = AtomicU64::new(0);
+    let host = boots(2, RAM, |record, cpu| {
+        run::<FakeCpu>(record, cpu, |kinds, at| {
+            HAS.store(Real::<FakeCpu>::memory().frames.all().bytes(), Relaxed);
+            kinds.link::<Linux<_>>(at)
+        })
+    });
+    let (mut host, mut slow) = (at_that_time(host), Slow::new(PAGE));
+    // Whoever has ended is gone once every CPU has let go of it. So the other one is idle before the program goes on.
+    [FIRST, SECOND].into_iter().for_each(|at| host.hold(at));
+    launch_linux(&mut host, 1, [0, 1, 0], &program(&all.0, begins.0));
+    slow.serve(&mut host, |_, _| ());
+    for (at, held) in [(FIRST, 2), (SECOND, 1)] {
+        assert_eq!(host.held().len(), held, "whoever has come so far");
+        host.let_go(at);
+        slow.serve(&mut host, |_, _| ())
+    }
+    assert_eq!(slow.news.last(), Some(&(1, EXITED)), "how it ended");
+    assert_eq!(host.counts()[Count::UnknownCall as usize], 0);
+    let has = HAS.load(Relaxed);
+    let said = slow.closed.concat();
+    let mut said = Cursor::new(&said);
+    let heard: [[u64; WORDS]; 4] = std::array::from_fn(|_| said.take().expect("four times"));
+    for [up, loads @ .., _, _, _, _, _, _, _, _, _, _] in heard {
+        assert_eq!(up, UP, "how long it's up");
+        assert_eq!(loads, [0; 3], "nobody counts it");
+    }
+    let rest = heard.map(|[_, _, _, _, all, free, rest @ ..]| {
+        assert_eq!(all, has, "how much memory it has");
+        assert!(free < all, "what is free: {free} of {all}");
+        (free, rest)
+    });
+    // Beside the pages there are tables for them.
+    let used = rest[0].0 - rest[1].0;
+    let may =
+        Pages(TOUCHED as usize - kept.0).bytes()..=Pages(TOUCHED as usize + 3 + kept.0).bytes();
+    assert!(
+        may.contains(&used),
+        "what is free: {used} less, and not {may:?}"
+    );
+    for ((_, rest), processes) in rest.into_iter().zip([1, 1, 2, 1]) {
+        let [
+            shared,
+            buffers,
+            swap,
+            free_swap,
+            count,
+            high,
+            free_high,
+            unit,
+        ] = rest;
+        assert_eq!(count, processes, "how many processes");
+        assert_eq!([shared, buffers, swap, free_swap, high, free_high], [0; 6]);
+        assert_eq!(unit, 1, "it counts bytes");
+    }
+    stop(host)
 }
 /// sysinfo(2) `procs` counts live user threads across the machine (not only processes, row N19).
 #[test]
@@ -2537,7 +2576,7 @@ fn a_sleeper_comes_before_the_parent(name: &str, all: &Family, begins: Begin) {
     alone(name, || {
         let mut host = boot_with(1, RAM, |record, cpu| {
             run::<FakeCpu>(record, cpu, |kinds, at| {
-                Linux::add(kinds, at)?;
+                kinds.link::<Linux<_>>(at)?;
                 kinds.add(at, Sleeper::default())
             })
         });
@@ -5778,7 +5817,7 @@ fn a_kill_beside_a_fork() {
         let mut host = boot_with(2, RAM, |record, cpu| {
             run::<FakeCpu>(record, cpu, |kinds, at| {
                 kinds.add(at, Toy::new(|| ()))?;
-                Linux::add(kinds, at)
+                kinds.link::<Linux<_>>(at)
             })
         });
         let mut slow = Slow::new(PAGE);
@@ -5878,10 +5917,10 @@ const HAS_ITS_OWN_IN_A_VFORK: u64 = 1 << 17 | 1 << 19;
 impl Pooled for ShortThread {
     fn last(&mut self, _: &mut At<'_, Drain>) {}
 }
+impl<const LAUNCHES: bool> Named for Short<LAUNCHES> {
+    const NAME: PersonalityName = LINUX;
+}
 impl<const LAUNCHES: bool> Personality<Real<FakeCpu>> for Short<LAUNCHES> {
-    fn name(&self) -> PersonalityName {
-        LINUX
-    }
     fn admit(
         &'static self,
         at: &mut At<'_, Top>,
@@ -5899,10 +5938,11 @@ impl<const LAUNCHES: bool> Personality<Real<FakeCpu>> for Short<LAUNCHES> {
         self.linux.audit(idle)
     }
 }
-/// So often does Linux need memory for the first process of a launch: once for its table of mounts, three times for its family, six times for
-/// its three descriptors, four times for its signals (actions, first thread, and who has sent what waits for each of the two), once for what
-/// others may ask about it, once for what is said of its memory, and twice for what Linux knows of a process and its thread.
-const ADMITS: u32 = 18;
+/// So often does Linux need memory for the first process of a launch: once for its table of mounts, once for `/proc` and twice for its
+/// mount entry, three times for its family, six times for its three descriptors, four times for its signals (actions, first thread, and who
+/// has sent what waits for each of the two), once for what others may ask about it, once for what is said of its memory, and twice for what
+/// Linux knows of a process and its thread.
+const ADMITS: u32 = 21;
 impl<const LAUNCHES: bool> Short<LAUNCHES> {
     /// The kernel's own half of the launch hasn't begun by then.
     fn admits_without_memory(&'static self, at: &mut At<'_, Top>, what: &Launch<Real<FakeCpu>>) {
@@ -6165,6 +6205,9 @@ fn a_parent_without_memory_for_the_number_is_killed() {
     };
     alone("a_parent_without_memory_for_the_number_is_killed", || {
         let (mut host, mut slow) = (short::<false>(), Slow::new(PAGE));
+        // A fork here takes five frames, and one more for each page that the heap has to buy for it. Which pages the heap has kept depends on
+        // whether the program before went on beside its child. So no slice may end, or the counts below aren't one run.
+        host.stop_the_clock();
         let mut job = 0;
         let mut ends_the_parent = |frames: &u32| {
             job += 1;
@@ -7381,6 +7424,39 @@ fn records_at_the_end_write_what_fits() {
             slow.news.last(),
             Some(&(1, EXITED)),
             "records at the end of the user half didn't match x86-64 Linux"
+        );
+        stop(host)
+    })
+}
+
+/// 2,000 containers with `/proc` mounted leave no leaked objects behind.
+#[test]
+fn proc_containers_leave_nothing_behind() {
+    const ROUNDS: u32 = 1_000;
+    let code = code(&[Step::Call([EXIT_GROUP, 0, 0])]);
+    let parts = [Part {
+        at: AT,
+        may: SegmentFlags::EXECUTE,
+        bytes: &code[..],
+        len: code.len().next_multiple_of(PAGE),
+    }];
+    let program = linux_program(Features::default(), &parts, AT);
+    alone("proc_containers_leave_nothing_behind", || {
+        let (mut host, mut slow) = (linux(), Slow::new(PAGE));
+        let mut next = 1u32;
+        let has = [(); 2].map(|()| {
+            for _ in 0..ROUNDS {
+                let id = next;
+                next += 1;
+                launch_linux(&mut host, id, [0; 3], &program);
+                slow.serve(&mut host, |_, _| ());
+                assert_eq!(slow.news.last(), Some(&(id, EXITED)));
+            }
+            host.out()
+        });
+        assert_eq!(
+            has[0], has[1],
+            "objects left after 1,000 and after 2,000 containers"
         );
         stop(host)
     })

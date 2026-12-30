@@ -28,6 +28,10 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
+/// Only a Mac's hypervisor is asked where a CPU is as yet.
+#[cfg(target_os = "macos")]
+mod look;
+
 const BLOCK: u64 = 2 << 20;
 /// With room for what the loader puts behind a kernel.
 const RAM: u64 = 8 * BLOCK;
@@ -384,13 +388,16 @@ impl Machine {
     /// Runs every CPU on a thread of its own while `f` runs here. Each kick is counted, and the
     /// last one ends it. Also returns how often each stopped.
     fn while_running(&self, program: Program, f: impl FnOnce(&[AtomicU64])) {
+        self.while_each_runs(|_| self.entry(program.start()), f)
+    }
+    /// The same, and each CPU begins where `entry` says.
+    fn while_each_runs(&self, entry: impl Fn(CpuId) -> EntryState, f: impl FnOnce(&[AtomicU64])) {
         let (roster, seats) = Roster::new(self.cpus);
         let stops: Arc<Vec<AtomicU64>> = Arc::new(seats.iter().map(|_| 0.into()).collect());
         let over = Arc::new(AtomicBool::new(false));
-        let entry = self.entry(program.start());
         let (done, news) = channel::<()>();
         for seat in seats {
-            let (vm, roster, entry) = (self.vm.clone(), roster.clone(), entry.clone());
+            let (vm, roster, entry) = (self.vm.clone(), roster.clone(), entry(seat.id()));
             let (stops, over, done) = (stops.clone(), over.clone(), done.clone());
             thread::spawn(move || {
                 let _done = done;
@@ -415,7 +422,7 @@ impl Machine {
     }
 }
 /// Looks until it is so. It fails if that never happens.
-fn until(what: &str, so: impl Fn() -> bool) {
+fn until(what: &str, mut so: impl FnMut() -> bool) {
     let start = Instant::now();
     while !so() {
         assert!(start.elapsed() < STUCK, "{what}");
@@ -486,6 +493,7 @@ fn a_dead_cpu_shows_its_registers() {
         crashes: Vec::new(),
         registers: vec![(CpuId(0), RegisterFile(registers))],
         stood: None,
+        left_behind: Vec::new(),
     };
     let mut want = "it halted\ncpu 0 registers:".to_owned();
     for n in 0..=30 {

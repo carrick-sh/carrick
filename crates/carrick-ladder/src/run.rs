@@ -6,9 +6,10 @@ use crate::{
         Case, Files, Finds, Form, ProgramKind, Runs, Spec, TargetArch, Timed, brought,
         committed_bytes, named,
     },
-    toy::TOY,
+    toy::{TOY, TOY_WITH_A_CLOCK},
 };
 use carrick::{End, Error, LaunchSpec, Machine, Output, Stdin, Stdio};
+use carrick_bare::HangLimit;
 use carrick_elf::{
     Address, FileHeader, FileKind, FileOffset, Ident, Machine as Cpu, Segment, SegmentFlags,
     SegmentKind,
@@ -31,11 +32,18 @@ use std::{
 /// More than any program of the list writes, but for the timed ones.
 const ALL: Stdio = Stdio::Captured { most: 1 << 20 };
 
+/// How long the kernel has to answer, whenever a test or a tool kills a program or ends a machine. It's no measure of anything: it only
+/// ends what would hang otherwise.
+///
+/// A kernel that is well needs far less, on our own arm64 CPU too, where this is three times as long ([`HangLimit::time`]). A whole test
+/// of `line.rs` takes 25 s there on a slow day, with all of its programs. A test that has less time than this in all says itself that it
+/// hangs, as before.
+pub const ANSWERS: HangLimit = HangLimit::secs(60);
 /// The test that runs [`alone`](carrick_bare::alone) waits for this machine from now on, and that is a step. If it never ends, it says
 /// what everybody waited for.
 pub fn watched(machine: Machine) -> Machine {
     let watched = machine.watched();
-    carrick_bare::if_it_hangs(move |says| watched.gives_up(says));
+    carrick_bare::if_it_hangs(move |says| watched.gives_up(ANSWERS.time(), says));
     carrick_bare::step();
     machine
 }
@@ -58,7 +66,7 @@ pub fn until<Late: Display>(
             return Err(last_words(why));
         }
         if let Some(late) = late {
-            let why = last_words(machine.give_up());
+            let why = last_words(machine.give_up(ANSWERS.time()));
             return Err(format!("the machine still ran {late}. {why}"));
         }
         thread::yield_now()
@@ -104,6 +112,7 @@ fn launch_with(features: Features, spec: &Spec, args: &[&str]) -> LaunchSpec {
             linux(features, image, spec.name, args)
         }
         ProgramKind::Toy => with_output(LaunchSpec::new(TOY, file)),
+        ProgramKind::ToyWithAClock => with_output(LaunchSpec::new(TOY_WITH_A_CLOCK, file)),
         ProgramKind::Front => panic!("{} isn't a whole program", spec.name),
     }
 }

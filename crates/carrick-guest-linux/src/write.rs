@@ -128,6 +128,9 @@ fn send_all<S: Sys>(
                 }
             });
         }
+        What::File(_, crate::descriptors::Reads::Text(_)) => {
+            return Err(Errno::EINVAL.into());
+        }
         // None of these is ever open for writing.
         What::Input(_) | What::Reading(_) | What::File(..) | What::Folder(..) | What::Place(_) => {
             return Err(Early::Unwritten);
@@ -257,7 +260,8 @@ pub(crate) fn early<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>, why: Stream
         }
         StreamEnd::Host(HostError::Closed) => {
             let writer = signal::Writer::new(cx, me);
-            writer.finds_nobody(&mut cx.at).into()
+            writer.finds_nobody(&mut cx.at);
+            Errno::EPIPE.into()
         }
         StreamEnd::Host(
             HostError::Denied | HostError::Unsupported | HostError::Unanswered | HostError::Failed,

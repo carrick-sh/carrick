@@ -26,7 +26,7 @@ The signatures of 4.1 to 4.8 compile, in `crates/`. Slices 1 to 3 are built. A m
 | Lost wake-ups | 38 | No code sends wake-ups. Whoever changes a state hands the result to the waiter, under the same lock |
 | A page written or reused too early | 27 | A page can't be reused until every CPU has let go of it |
 
-**What it doesn't fix.** Plain mistakes about Linux (32 of the 367), which only real Linux can show us. The breadth of Linux, which is most of the work. Slow soft CPUs. Isolation between containers: they share one kernel, and nobody has reviewed this for security. Don't run untrusted code.
+**What it doesn't fix.** Plain mistakes about Linux (32 of the 367), which only real Linux can show us. The breadth of Linux, which is most of the work. Slow soft CPUs. Isolation between containers: they share one kernel and trust each other (owner, 2026-12-29). Whoever must keep programs apart gives each its own machine. Don't run untrusted code, not in a machine of its own either: nobody has shown yet that this is safe.
 
 ## 2. The architecture
 
@@ -53,17 +53,20 @@ carrick-kvm | -hvf | -soft-*  <==========>   carrick-cpu-x86 | -arm64
 | `carrick-mem` | `Ref`, frames, page maps, spaces, kernel stacks, copies, collections that can fail | sync, arch, wire |
 | `carrick-kernel` | threads, scheduler, processes, containers, requests, `Stream` | the four above |
 | `carrick-cpu-x86`, `-arm64` | registers, entry, switch, page-table entries, interrupts, flushes (leaves) | arch, wire |
-| `carrick-files` | names, image reader, scratch files, overlay, mounts | kernel and below |
+| `carrick-files` | names, image reader, scratch files, overlay, mounts, made-up files | kernel and below |
+| `carrick-toy` | a small personality for tests of the core. A kernel file with it alone has nothing of Linux's | files, kernel and below, the CPU leaves |
 | `carrick-net` | sockets, ports, loopback | kernel and below |
 | `carrick-linux-abi` | numbers, structures, signal frames per CPU (leaf) | wire, elf, arch, the CPU leaves |
 | `carrick-guest-linux` | the Linux personality | everything above |
 | `carrick-machine` | backend trait, RAM, CPU threads, loader | wire, elf |
+| `carrick-inspect` | reads a kernel's memory from outside, of a machine that runs or of a file: address spaces, stacks, names. For the tracer and the debugger *(#5429)* | machine, elf, wire; from outside, `gimli`, `addr2line`, `rustc-demangle` and `sha2` |
+| `carrick-look` | where the CPUs and threads of a running machine are, and who waits for a lock: the tracer's looks *(#5429)* | inspect, machine, wire |
 | `carrick-kvm`, `-hvf` | hypervisor adapters (leaves) | machine, cpu-model, wire |
 | `carrick` | embedding API, streams, reactor | machine, backends, wire; from outside, `libc` |
 | `carrick-linux` | host side: Linux container builder, and the packer of images. Its build script builds `carrick-kernel-linux` and takes the file in, which Cargo and `layers.rs` can't see | carrick, linux-abi, wire |
 | `carrick-oci` | image pull and store *(#4693)*, unpack *(#4806)*, pack: its files have the types of `carrick-linux` | carrick-linux, wire; from outside, an HTTP client with TLS, `serde`, `sha2` and `miniz_oxide`, which unpacks gzip |
 | `carrick-cli` | command line | oci, carrick-linux |
-| `carrick-ladder` | test runner, fake CPU, toy personality, the test kernels, the runner of planted mistakes | anything |
+| `carrick-ladder` | test runner, fake CPU, the test kernels, the runner of planted mistakes | anything |
 | `carrick-model` | tests only: runs a protocol under loom with planted mistakes | loom |
 | `carrick-soft`, `-soft-x86`, `-soft-arm64` | soft TLB, code arena, the two engines, mostly imported (leaves) | wire, machine, cpu-model; from outside, `libc` and `iced-x86` |
 
@@ -127,7 +130,7 @@ A lint is here only if it finds real mistakes and little else. **A rule that peo
 | **Unsafe code without a reason** | `undocumented_unsafe_blocks`. The 2024 edition already wants a block inside an `unsafe fn` |
 | **Forgetting what must be spent** | `mem_forget` |
 | **Clever atomics** | `disallowed_types`, in `mem`, `kernel`, `files`, `net` and `guest-linux`: state goes behind a lock or a gate. A file that can't do without says so once, at its top, and names the partner. Four do so far: `ref_` and `frames` for their counts, `sched` for the word that says the kernel is there, `host` for who owns a slot |
-| **Big locals** | `large-frames` in the ladder: it builds the kernel that ships, for both CPUs, and reads there how much of the stack each function takes for itself. `MOST` in `frames.rs` is the limit, with its reason. And clippy's `large_stack_frames` at 2 KiB, in all guest code. That one counts before the optimizer runs, and knows only one function at a time, without what is put into it |
+| **Big locals** | `large-frames` in `carrick-frames`: it builds the kernel that ships, for both CPUs, and reads there how much of the stack each function takes for itself. `MOST` in `crates/carrick-frames/src/lib.rs` is the limit, with its reason. The tests' own kernel with the planted mistakes, which has larger frames, is looked at too, for arm64, and has a limit of its own. And clippy's `large_stack_frames` at 2 KiB, in all guest code. That one counts before the optimizer runs, and knows only one function at a time, without what is put into it |
 | **A bare number or bare bytes in a signature or a field** | `carrick-ladder/tests/bare.rs`, for the kernel, the memory and the Linux crates. No clippy lint can say "not in a signature", so this one reads what rustdoc knows of each function and field: private ones, what a macro makes, and behind an alias. Another crate's alias, such as `c_int`, is found too, and what an implementation chooses itself, such as `From<Fd> for u32`. It leaves alone the one field that a type is made of, a field that begins with `_`, atomics, and what a trait dictates. The file's header lists what it doesn't see. Any other exception says at its place what the number is: `/// Bare: a count of pages.` On a type it names its fields, so one that comes later is found. `/// Bare until #1:` is for a number that ought to have a type and names the issue. The test has the exact count of those, and it only falls. rustdoc's JSON may change with a new compiler, and then the test says so |
 | **Bools that change places** | `fn_params_excessive_bools`, with none allowed. Use an enum |
 | **Hiding a finding** | `allow_attributes`, `allow_attributes_without_reason`. An `#[expect]` complains when its reason has gone. An `#[allow]` stays for ever |
@@ -184,8 +187,8 @@ pub enum How { Exited, Faulted, Killed, OutOfMemory }
 
 // record.rs: one of each per CPU, at the boot record's `trace` and `crash`
 #[repr(C)] pub struct Entry { time: AtomicU64, event: AtomicU32, thread: AtomicU32, a: AtomicU64, b: AtomicU64 }
-#[repr(C, align(128))] pub struct TraceRing { next: AtomicU64, counts: [AtomicU64; Count::ALL], _room: [AtomicU64; 31 - Count::ALL], entries: [Entry; 2048] }
-pub enum Count { Call, UnknownCall, Fault, Switch, Wake, Request, Doorbell, Reply, Flush, PageCopied, FrameOut, FrameBack, PieceOut, PieceBack, StackOut, StackBack, Copy, FrameUnused, ListCopied, WantedSoon, RightBack, LostTooMuch, StaleRefusal, SpaceStays }
+#[repr(C, align(128))] pub struct TraceRing { next: AtomicU64, counts: [AtomicU64; Count::ALL], _room: [AtomicU64; 47 - Count::ALL], entries: [Entry; 2048] }
+pub enum Count { Call, UnknownCall, Fault, Switch, Wake, Request, Doorbell, Reply, Flush, PageCopied, FrameOut, FrameBack, PieceOut, PieceBack, StackOut, StackBack, Copy, FrameUnused, ListCopied, WantedSoon, RightBack, LostTooMuch, StaleRefusal, SpaceStays, ClockPageWritten }
 #[repr(C, align(512))] pub struct CrashRecord {
     text_len: AtomicU32, _pad: AtomicU32, thread: AtomicU64,
     site: [AtomicU64; 5],  // pc, sp, frame, cause, address; all zero for a panic
@@ -330,6 +333,7 @@ Interrupts stay on in the kernel, and a handler only sets a bit in `pending`. **
 | `Arch::may_write_now` | A CPU that refuses a write to this page after it has returned finds the new entry the next time, or the one after that if it had just looked ahead. Whoever reads finds the right page all the while |
 | `Flush::wait` | When it returns, no CPU reaches an old page, and everything that was written through an old entry is visible to the caller. Fork copies pages right after it |
 | `Arch::publish_code` | When it returns, every CPU that runs this frame runs the bytes that were there at the call, if the frame becomes executable only afterwards |
+| `Arch::store_halves` | One instruction stores both halves. All CPUs see one step if the first half lies at a multiple of 8. Elsewhere a reader has to be ready for one new half beside an old one |
 | `Arch::map_stack` | When it returns, every CPU can use the stack |
 | `Arch::doorbell`, and `Bell::ring` | `ring` sees everything that this CPU did before |
 | `Arch::halt`, and `Stop::Halted` | The same, for this CPU only. Another CPU may still be writing. So a reader of crash records loads `text_len` first, with acquire, and takes a record only if it isn't 0. The counts are exact once every CPU's thread has ended |
@@ -355,7 +359,7 @@ impl<T: State, L: Spin> Gate<T, L> {  // `Spin`: a spinlock's own level, after `
     pub fn enrol<O: Observer<T>, H: Level>(&self, at: &mut At<H>, owner: &O::Ref, node: fn(&O) -> &Node<T>, want: T::Want);
     pub fn withdraw<H: Level>(&self, at: &mut At<H>, node: &Node<T>) -> Option<T::Got>;
     pub fn check<H: Level>(&self, at: &mut At<H>, node: &Node<T>, out: &mut dyn fmt::Write) -> Waits;  // for the idle check
-}  // also wait_unless (futex), pulse (FUTEX_WAKE), pulse_and_requeue (FUTEX_CMP_REQUEUE), wait_any, and wait_or_any (this gate and a set, SLICE5.md 5.W)
+}  // also wait_unless (futex), pulse, hold_two (one hold of two gates, and a walk along their queues that looks at a few: FUTEX_WAKE and FUTEX_CMP_REQUEUE), wait_any, and wait_or_any (this gate and a set, SLICE5.md 5.W)
 pub trait Observer<T: State>: Send + Sync { type Ref: Keep<Self>; fn granted(this: &Self::Ref, at: &mut At<Drain>, got: T::Got); }  // `Ref` is ours, which sync can't name
 pub enum Ended { Killed(Killed), Attention(Attention), TimedOut }
 pub enum Waits { No, Rightly, Overlooked }  // from Gate::check, and from Word::check, which is unsafe: every CPU must be idle
@@ -471,6 +475,7 @@ impl<S: Sys> Shootdown<'_, S> { pub fn release<H: MaySleep>(&mut self, at: &mut 
 - **All memory comes from `Sys::memory()`,** and every type that allocates names its `Sys`. There's no global allocator, so one place can count everything, and refuse any of it. A pool lives as long as the machine, because its objects go back to it. What must never be freed, such as a personality, comes from `Memory::keep`.
 - **A pool is a counter and a way to the heap.** Taking and giving back both have a token, so the heap's lists sit under ordinary locks, and nothing here is lock-free. A `Ref` reaches its pool without knowing `S`, through function pointers that the pool was made with.
 - **A dead thing carries its own errand.** `Drop` has no token, so it only puts the thing on this CPU's drain list, and the memory goes back at the next drain point. An object has room for that in front of it. A frame or a run uses its own first bytes: nobody else can reach them, because its last count has gone.
+- **Each CPU keeps a few free pages and pieces for itself** *(#5401)*. A dead piece of the heap goes into the CPU's own pocket, and the next one of that size comes from there. So does a single page. Neither takes the kernel's lock. If a pocket has no page, one hold brings as many as it has room for, side by side or not, and fewer only if memory is short. Pages that somebody has had come first, because the host has yet to find memory for new ones. If it's full, one hold gives half of its pages back. A pocket has at most 32 pages, and 16 pieces of each size, and all pockets together have at most a quarter of the memory. A machine without half a mebibyte for each CPU has none. Whoever finds no memory asks every CPU that has a pocket, also one that sleeps, and nobody is refused before all of them have given it back. While less than a sixteenth of the memory is free no new pocket begins, so then each page and each piece takes the lock again. Whoever wants a long run may find none although much is free. Each such wish asks every CPU that has let go of something since the last one. **A CPU with a pocket doesn't say that something is on its way there.** Whoever finds no memory waits for that CPU's answer, and it answers only when its list is empty too. So the end of its list needs no lock, but for two things that nobody else could tell: a list of pages that has only one owner now, and the end of a program that was refused a page.
 - **Who counts a frame:** a table at the start of free memory, 4 bytes for each frame, which is 0.1% of RAM. It also says which frames are free. A frame's own bytes can't say that, because a program may have written them.
 - **A `Shootdown` needs no memory.** It holds up to 64 pages itself, and whoever removes more goes round again. One flush for 64 pages costs little beside freeing them. It borrows its space, so the space can't go first.
 - **It is released where a thread may sleep,** although nothing sleeps there. Waiting for a flush gives up no CPU: it takes microseconds, and interrupts stay on, so two CPUs that wait for each other both answer. Under a spinlock it doesn't build, because everybody else would wait too. At a drain point it doesn't build either, and nobody needs it there.
@@ -554,7 +559,7 @@ pub trait ProcessRole<A: Arch>: Send + Sync {
     fn describe(&self, out: &mut StallReport);
 }
 pub trait Personality<A: Arch>: Send + Sync {
-    fn name(&self) -> PersonalityName;
+    // Its name is `Named::NAME`. `kernel!` puts it into the note, and `Kinds::add` keeps it beside the personality.
     fn admit(&'static self, at: &mut At<Top>, what: &Launch) -> Result<Roles<A>, StartError>;  // it lives as long as the machine
     fn audit(&self, idle: &mut AllIdle<A>) -> Result<(), Finding>;  // for what two processes may share
 }
@@ -648,11 +653,11 @@ let out = machine.run(Container::new(Image::pack("rootfs")?).command(["/bin/echo
 impl Machine {  // also builder: cpus, memory limit, backend, kick signal, clock, entropy
     pub fn new(system: System, within: Duration) -> Result<Machine, Error>;  // a kernel file; its note lists its personalities
     pub fn run(&self, what: impl Into<LaunchSpec>) -> Result<Running, Error>;  // returns before the program has loaded
-    pub fn shutdown(self, grace: Duration) -> Result<(), ShutdownError>;  // joins every thread
-    pub fn give_up(&self) -> Error;  // ends a machine that no longer answers. Never by itself, after some time
+    pub fn shutdown(self, grace: Duration, within: Duration) -> Result<(), ShutdownError>;  // joins every thread that leaves in time
+    pub fn give_up(&self, within: Duration) -> Error;  // ends a machine that no longer answers
 }
 impl Running {  // also exec, signal, resize, stop, publish
-    pub fn loaded(&self) -> Result<(), Error>;  pub fn wait(&self) -> Result<End, Error>;  pub fn kill(&self) -> Result<(), Error>;
+    pub fn loaded(&self) -> Result<(), Error>;  pub fn wait(&self) -> Result<End, Error>;  pub fn kill(&self, within: Duration) -> Result<(), Error>;
 }
 pub trait Net: Send + Sync + 'static { fn connect(&self, to: SocketAddr) -> Result<HostSocket, HostError>; /* listen, datagram */ }
 ```
@@ -665,7 +670,16 @@ Its handlers run on its own threads. Those that we start hear no signals, nor do
 
 **A program can be started without some of Linux** (charter, decision 14). `Container::features` in `carrick-linux` says what it has, and the default is everything. `without(["internet", "ptrace"])` makes such a set from names, and `Features::without` from the enum's own. A set in which something lacks what it needs can't be made: the error names both, before anything starts. A name that nobody knows is named too. The set goes along in the launch's payload, which only the Linux side reads. The shared kernel, `LaunchSpec` and the requests don't know of it.
 
-`run` returns a handle at once, so a slow load can be killed. Exit and "all output delivered" are two events, and `wait` needs both. For a pipe, delivered means that the bytes are in it, not that somebody has read them. So whoever waits before they read may wait for ever if the program says more than the pipe holds, as with any child process. After a `kill`, and once the machine is to stop, nobody waits for a reader any more: what doesn't fit is lost, and `Kept::cut` says so. The library installs no signal handler and keeps no global state.
+**Every stop has an end** (#5573). `grace` is for the programs, and `within` is for the machine. No `within` has a default: whoever calls says how long, and `Duration::MAX` is no limit.
+
+- `shutdown`: the programs have `grace`. Then the kernel has `grace` and `within` to kill them and halt, and what they wrote to a lent stream has `grace` to go out once it has killed them all. No write is cut before that, because a program that still runs would see it. If the kernel hasn't halted by then, the machine is ended without it, as `give_up` does. So that takes at most twice `grace` and twice `within`.
+- `give_up`: every CPU is called back from the guest, and all threads have `within` to leave. That reaches a CPU wherever it is in the guest. It doesn't reach a thread in the host's kernel, such as one that waits for a page of an image on a disk that hangs. Then the machine is over without that CPU, and `Wreck::left_behind` names it. The threads of all CPUs stay until the host lets go of that one, and so do the guest's memory and the machine's place at the hypervisor. On a Mac no other machine starts in that process until then.
+- Whoever else waits for something in that machine hears the same error, and it never changes. A CPU that comes back later runs nothing of the guest, and nobody takes a request from it.
+- The embedder's own `wall_clock` may hang too. The machine has stopped then, and `ShutdownError::Stuck` names `WallClock`.
+- `run`, `loaded` and `wait` have no limit of their own, because a program may take as long as it likes. Any of the calls above ends them.
+- The drop of the last clone has nobody to tell, so it waits for every CPU. After a `shutdown` or a `give_up` nothing is left for it to wait for.
+
+`run` returns a handle at once, so a slow load can be killed. If the kernel hasn't done that `within` its time, the caller hears `NoAnswer`. The kill stays asked, and the machine goes on. Exit and "all output delivered" are two events, and `wait` needs both. For a pipe, delivered means that the bytes are in it, not that somebody has read them. So whoever waits before they read may wait for ever if the program says more than the pipe holds, as with any child process. After a `kill`, and once the machine is to stop, nobody waits for a reader any more: what doesn't fit is lost, and `Kept::cut` says so. The library installs no signal handler and keeps no global state.
 
 `ask` tells a program to stop what it is doing or to end, and the program decides (#4825). For Linux that is SIGINT and SIGTERM to process 1 of its container. Without a handler for it that one goes on, as in Docker, so whoever wants an end asks, waits for a time of their own, and then kills. `ask` returns once the kernel has told the program.
 
@@ -715,6 +729,122 @@ By my arithmetic, 5,000 compiles that each open 300 project headers make 6 milli
 6. A thread may one day ignore a kill for a while (charter decision 10), so exec, a container's end and `shutdown` all cope with one that stays.
 
 Slice 3 tests 1 and 4 by injection: a lookup, an attribute or a page says "not yet" once (`SLICE3.md`, 3.12).
+
+### 4.11 Trees (slice 6)
+
+One interface for every tree of files (charter, point 17). Slice 6 builds the interface and the memory tree. The rest here are rules that slice 6 mustn't rule out. No signature here has been compiled: the first pull request of this piece is the trait with stubs, for both CPUs.
+
+**What is there today**
+
+`carrick-files` has a `Node` that is one of two things, written out in an enum: a place in a packed image, or a key into a made-up tree behind the trait `MadeUp` (`node.rs`, `made.rs`). `Mounts` goes from tree to tree and says whether a mount may be written (`mounts.rs`). Nothing can be written yet.
+
+Several places ask which kind a node is. Outside `carrick-files` they are in `carrick-guest-linux`: `attributes.rs`, `open.rs` and `file_systems.rs`, and `node.rs` passes the question on. Inside the crate, `mounts.rs` asks three times: `has_birth` is such a question too. With a third and a fourth kind, each of them becomes a place to forget one.
+
+**The interface**
+
+One trait, `Tree`, in `carrick-files`. A `Node` is a tree and a key, as a made-up node is today. This is a sketch. The code decides the signatures.
+
+| Half | What it has | Who implements it |
+|---|---|---|
+| Reading | `id`, `attr`, `alive`, `above`, `find`, `list`, `read`, `object` (to map it), `target` (of a link) | every tree |
+| Writing | `make`, `remove`, `rename`, `link`, `change` (attributes), `write`, `cut` (to a length), `sync` | a tree that can be written. The others answer "read-only" |
+| About itself | `can`, `custody`, `space` | every tree |
+
+- **Every operation can wait and can end early,** as `Node`'s do now (4.10, rule 1). An image and a memory tree never wait.
+- **The four kinds:**
+
+| Tree | Where its files are | Written | Slice |
+|---|---|---|---|
+| Image | the packed image, mapped read-only | never | 3, there |
+| Made-up | nowhere: text on demand | never, or by its own rules | 3, there |
+| Memory | the machine's own frames | yes | **6** |
+| Host | wherever the host says | if the host lets it | 9 |
+
+- **A layer over another is a tree of two trees.** A container's root in slice 6 is a memory tree over its image. Neither half knows of the other, and either may be any tree. So a root over a tree on disk later needs no new code here.
+- **`MadeUp` stays** as the short way to write a made-up tree. One adapter makes any of them a `Tree`.
+
+**The memory tree**
+
+- **Its pages are ordinary frames,** and they are the file: there is no cache in front of it, and nothing to write back. `fsync` has nothing to do. A file is one `MemObject` with a list of its own pages, as shared memory is already (`core.md` 6.2), so a `write` and a shared mapping agree exactly.
+- **Whoever mounts one says its limit in bytes, or that there is none.** The call has no form that leaves it open. At the limit a write answers "no room", and `space` tells the truth. Its frames are in the container's `Tally`, with a limit or without.
+- **A container's own writable layer has no limit unless somebody sets one,** like the container's memory (#4980). It counts all the same.
+- **It lives as long as its mount.**
+- **An embedder mounts one over a path** when it starts a container. **The builder has no `mount` today:** `Container` in `carrick-linux` has the calls `new`, `command`, `as_root` and `launch`, and public fields such as `env` and `folder`, but nothing for a mount. So this call is new in slice 6, and the launch's payload gets a list of mounts:
+
+```rust
+Container::new(image)
+    .mount("/work", Memory::with_limit(Bytes::mib(64)))   // or Memory::without_limit()
+```
+
+- **Two names.** `host.md` plans a `MemFs`: a tree in the *host's* memory that the embedder fills and reads. That one is a host tree. This one, `Memory`, is in the guest, and the host never sees it.
+
+**What a tree can do: `Can`**
+
+One record, in neutral words. A tree answers it once, when it is mounted.
+
+| About | What it says |
+|---|---|
+| Names | exact, or folded and how; the longest name; which bytes a name may have |
+| Links | several names for one file; links by name; devices, pipes and sockets as files |
+| The owner's bytes | how many it keeps for a personality (`Attr::owner`), and named extras with their limit |
+| Times | which it keeps, and how finely |
+| Data | holes; making a hole; keeping room; two files that share their data; the largest file |
+| Renaming | over an existing name in one step; only if the name is free; two names changing places |
+| Lasting | whether a `sync` reaches a disk, and at which levels |
+| Numbers | whether a file's number stays the same for as long as the tree does |
+
+`custody` is beside it: **frozen** (nobody changes it), **shared** (anybody may, so the host is asked each time) or **owned** (only this machine does).
+
+- **A personality turns `Can` into its own words,** and the core names none. For Linux that is what `statfs`, `copy_file_range`, `fallocate`, `renameat2`, `link` and the extended attributes answer. For NT it is a volume's flags.
+- **Nothing is made up.** If the tree can't, the program gets what real Linux answers on a file system that can't. Each such answer is a record from real Linux on such a file system, as for everything else. Until there is a record, it is a claim.
+- **A host tree asks its file system, and doesn't guess from its name.** Whether XFS shares data between files depends on how it was made, and whether APFS folds names is set for each volume. So the host's own `Tree::dir` tries what it can try, and takes the name only for what can't be tried.
+
+**What slice 6 mustn't rule out**
+
+These follow the six of 4.10.
+
+7. **Writing can wait too.** Every operation of the writing half takes what a wait needs, and can end early, though a memory tree never does.
+8. **Nobody outside `carrick-files` asks which kind a tree is.** They ask what it can do. The places above become questions to `Can`, or to the tree. A test holds this, as `the_core_names_no_linux` holds its rule. It refuses `is_made`, `has_birth` and `Node::tree::<T>()` alike.
+9. **An answer of Linux's that depends on the file system comes from `Can`,** and never from a kind.
+10. **A layer takes any two trees.**
+11. **Who may remember what is the custody's to say.** Frozen: for ever. Owned: yes, and written back later. Shared: nothing (charter, point 11). Code that keeps a name, an attribute or a page asks the custody first. Slice 6 has no such code for a memory tree, because that tree is the store.
+12. **A `sync` has a level and can fail,** and the failure reaches whoever wrote (`host.md` 3.6).
+13. **Every tree that takes the machine's memory is counted,** and can have a limit.
+
+**What isn't built in slice 6**
+
+- Owned trees, with names and data written back later.
+- `Can` for a host's file systems. In slice 6 an image, a made-up tree, a memory tree and a layer answer.
+- An embedder's own file system. The trait `Fs` that `host.md` 1.3 plans is that interface. It is a design, and no code yet.
+- Snapshots and copies of a whole tree. Those are the embedder's own calls on its own file system. No program asks for one through the guest.
+
+**How it is tested**
+
+- Each planted mistake of slice 6 is noticed on the memory tree.
+- The records for the memory tree come from real Linux on a tmpfs, and those for a container's root from Docker's root. The two differ: a folder that comes from the image can't be renamed there (`EXDEV`), and one on a tmpfs can.
+- **One list of programs runs on every writable tree.** In slice 6 those are a memory tree and a container's root, which is a layer. From slice 9 on, the same list runs on a host tree, and the answers may differ only where `Can` does.
+- The test for rule 8.
+
+**To decide before slice 6 is built**
+
+The first pull request of this piece answers these, and its plan says how.
+
+1. *What `space` says without a limit.* Linux's tmpfs says 0 bytes free then, and `apt` refuses to download ("You don't have enough free space", asked on Linux 6.12). What the container can still get of the machine's memory would be true, and of use.
+2. *What a write gets if there is no limit and the memory is full.* Ending a program frees none of the files, so the next one would be ended too. #4980 doesn't speak of files.
+3. *Which file system `statfs` names.* It gives a number for the kind, and rules 8 and 9 forbid asking for that. A way out: whoever mounts a tree gives it a word that only the personality reads.
+4. *What the interface lacks for slice 6's own calls:* keeping room, copying between files, named extras, writing at the end in one step (`At::End` in `host.md`), and a place for what belongs to one open file, such as the text of an open `/proc` file.
+5. *How `cut` finds the programs that have a page mapped,* and who counts a page of a file that nobody has mapped. The `Tally` counts shared memory only where somebody has it mapped. If the tree counts too, a mapped page counts twice.
+6. *The layer:* its `Can`, its custody, how it notes a name that is gone, and whether a file keeps its number when it's copied up.
+7. *`/dev` and `/dev/shm`:* both are memory trees, so somebody says their limits. Docker gives `/dev/shm` 64 MiB.
+8. *What a touch gets* that needs a page beyond the limit, and what becomes of an open or mapped file once its mount is gone.
+9. *Names:* `Tree` is also a type for embedders in `host.md`, and `Memory` one in `carrick-mem`.
+
+**Still open**
+
+- *What `statfs` says a host tree is:* the name of the file system under it, or one of carrick's. A live folder calls itself a network file system (4.10), so that tools poll. Decided with slice 9. The memory tree says what Linux's tmpfs says.
+- *Whether two containers may have the same memory tree.* Nothing forbids it, since containers in one machine trust each other. It's built when a program needs it.
+- *What an image costs behind the trait.* It answers thousands of lookups for each exec, so the extra step is counted first, and slice 3's exact counts stay.
+- *Rights.* Every program is root until slice 7. A host tree that can be written comes after that.
 
 ## 5. Six traces, end to end
 
@@ -820,7 +950,7 @@ The sizes help us share out the work. No slice stops or closes because of one.
 | **7** | `/dev/ptmx` `/dev/pts/<n>` `/dev/tty` `/dev/log` `/dev/fd/<n>` `/dev/stdin` `/dev/stdout` `/dev/stderr` `/proc` `/proc/<pid>` `/proc/<pid>/cgroup` `/proc/<pid>/cmdline` `/proc/<pid>/comm` `/proc/<pid>/exe` `/proc/<pid>/fd` `/proc/<pid>/fd/<n>` `/proc/<pid>/loginuid` `/proc/<pid>/maps` `/proc/<pid>/mountinfo` `/proc/<pid>/root` `/proc/<pid>/status` `/proc/<pid>/task/<tid>/comm` `/proc/<pid>/task/<tid>/status` `/proc/cmdline` `/proc/meminfo` `/proc/sys/fs/nr_open` `/proc/sys/kernel/cap_last_cap` `/proc/sys/kernel/ngroups_max` `/proc/sys/kernel/random/boot_id` `/proc/sys/kernel/random/uuid` `/proc/sys/net/core/somaxconn` `/proc/sys/vm/overcommit_memory` `/proc/version_signature` `/sys/devices/system/cpu/online` `/sys/fs/smackfs` `/sys/kernel/mm/transparent_hugepage/enabled` `/sys/kernel/mm/transparent_hugepage/hpage_pmd_size` |
 | **later** | `/dev/carrick/shm` `/dev/tty0` `/proc/<pid>/gid_map` `/proc/<pid>/mem` `/proc/<pid>/ns/<name>` `/proc/<pid>/oom_score_adj` `/proc/<pid>/pagemap` `/proc/<pid>/setgroups` `/proc/<pid>/statm` `/proc/<pid>/timerslack_ns` `/proc/<pid>/uid_map` `/proc/config.gz` `/proc/cpuinfo` `/proc/net/igmp6` `/proc/stat` `/proc/sys/fs/aio-max-nr` `/proc/sys/kernel/core_pattern` `/proc/sys/kernel/random/entropy_avail` `/proc/sysvipc/msg` `/proc/sysvipc/sem` `/proc/version` `/sys/fs/cgroup/<group>/cgroup.controllers` `/sys/fs/cgroup/<group>/cpu.max` `/sys/fs/cgroup/<group>/memory.high` `/sys/fs/cgroup/<group>/memory.max` |
 
-`/proc/self` is `/proc/<pid>` here, and `/proc/thread-self` is `/proc/<pid>/task/<tid>`. Some of these aren't there on an ordinary machine, such as `/sys/fs/selinux`, and then the answer is ENOENT. None of the jobs I traced opens a file under "later". The old carrick's programs do, and a language's runtime that no slice runs. So do `ps` and `top`, which no slice names. Each of these files comes when a program needs it.
+`/proc/self` is `/proc/<pid>` here, and `/proc/thread-self` is `/proc/<pid>/task/<tid>`. A file under `/proc` or `/sys` is a row in a table of Linux's part. `/dev` is a writable tree, filled at the launch; only `/dev/pts` is made up. Some of these aren't there on an ordinary machine, such as `/sys/fs/selinux`, and then the answer is ENOENT. None of the jobs I traced opens a file under "later". The old carrick's programs do, and a language's runtime that no slice runs. So do `ps` and `top`, which no slice names. Each of these files comes when a program needs it.
 
 Programs built with musl also call `fork`, `pipe` and `tkill` on x86-64, which the census never saw. They belong to slice 2, too. So does `readv`, which is `read` with a list. Any other call that isn't in the table gets its slice when the first program needs it. **A name alone isn't enough to sort by,** because some calls come in stages: `clone` makes threads from slice 4 on, a handler for a signal that somebody sends runs from slice 3 on and one for a fault from slice 5 on, `poll` waits for one descriptor from slice 3 on and for several from slice 5 on, and `fcntl` locks records from slice 7 on.
 
@@ -942,7 +1072,7 @@ The counts beyond slice 2 are my predictions. The builder who first measures one
 - *Parallel:* what several pieces share came first, in one change (5.F). Then side by side: a program's own mistakes, then signals and threads, then job control (5.2, 5.3, 5.5); `poll` and then `epoll` (5.6, 5.7); the wall clock's gate and then timers (5.W, 5.8); the files under `/proc` (5.10); who ends when memory runs out (5.11). The stress comes last (5.12).
 - *Stop if* any stress failure has no explanation.
 
-**Slices 6 to 8. Files, terminals and packages, network.** Scratch has a byte limit per container, answers ENOSPC, and tells `statfs` the truth. Slice 8 needs about 2 GiB of guest RAM. The guest sees a made-up DNS server address, and the host side sends those queries to its real one. *Must pass:* 6: rows 9, 25, 27, trace 5. 7: rows 26 and 28, N10. 8: rows 23 and 29, S8, N11, N12. *Parallel:* the lanes of section 8. *Stop if* a family needs a second owner, a shim or a retry, or a mechanism this design doesn't have.
+**Slices 6 to 8. Files, terminals and packages, network.** Scratch counts for its container. It has a byte limit if somebody sets one, answers ENOSPC there, and tells `statfs` the truth (4.11). Slice 8 needs about 2 GiB of guest RAM. The guest sees a made-up DNS server address, and the host side sends those queries to its real one. *Must pass:* 6: rows 9, 25, 27, trace 5. 7: rows 26 and 28, N10. 8: rows 23 and 29, S8, N11, N12. *Parallel:* the lanes of section 8. *Stop if* a family needs a second owner, a shim or a retry, or a mechanism this design doesn't have.
 
 ### The soft engines
 
@@ -1109,7 +1239,7 @@ The owner approved this design on 2026-12-22. The charter records each decision.
 | S4 Linux undercounted | Adopted | Section 9, from gVisor and the census. Its own guess was too high |
 | S5 one lock per space for copies | Adopted, and I changed sides | The CPU's copy goes first. Table pages live as long as the space. Slice 0 measures |
 | S6 convoys on handed-over locks | Changed | 6.3. Try briefly, then queue. Never a free lock with a sleeper |
-| S7 scratch has no limit | Adopted | Slice 6 |
+| S7 scratch has no limit | Adopted in part: it's counted, and whoever starts a container can set a limit (owner, 2026-12-29) | Slice 6 |
 | S8 soft on the critical path | Changed by the owner | Soft never blocks a slice, but the proof needs it in parallel (section 7) |
 | S9 exit gives up, or can't be killed | Changed | 4.6. A reserve of frames, since the thread waiting for memory may be the one that must exit to free it. Waits for the host come only in slice 9 |
 | S10 an embedder that forks | Adopted | `Backend::ram`, tested in slice 1 |

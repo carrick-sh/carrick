@@ -156,10 +156,39 @@ jobs:
         env:
           RUSTC_BOOTSTRAP: 1
 
+  # Builds the planted kernels, runner, and workspace test binaries once on full runs so the 10 `mistakes` shards
+  # share one compiled pack instead of building from scratch ten times (#5438). The artifact is kept for 1 day,
+  # so re-running failed shards after a day requires re-running all jobs.
+  mistakes-build:
+    needs: what
+    if: needs.what.outputs.full == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install --no-self-update
+      # Ubuntu starts a program of 126 MB for each crash, whatever the limit for core dumps is: #4877.
+      - run: sudo sysctl -w kernel.core_pattern=core
+      - run: scripts/mistakes.sh
+        env:
+          CARRICK_MISTAKES_PREBUILT_WRITE: target/planted/manifest.json
+          CARRICK_MISTAKES_PREBUILT_FILES: target/planted/manifest.files
+      - name: Pack prebuilt planted binaries
+        run: |
+          tar -cf - -T target/planted/manifest.files target/planted/manifest.json | gzip -1 > "$RUNNER_TEMP/planted.tar.gz"
+          ls -lh "$RUNNER_TEMP/planted.tar.gz"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: planted-mistakes-pack
+          path: ${{ runner.temp }}/planted.tar.gz
+          retention-days: 1
+
   # Plants each mistake that our crates list. The tests that it names must fail. The parts share them, and any number of parts will do.
   mistakes:
-    needs: what
-    if: needs.what.outputs.code == 'true'
+    needs: [what, mistakes-build]
+    if: needs.what.outputs.code == 'true' && !cancelled() && (needs.what.outputs.full != 'true' || needs.mistakes-build.result == 'success')
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     strategy:
@@ -180,8 +209,21 @@ jobs:
       - run: rustup toolchain install --no-self-update
       # Ubuntu starts a program of 126 MB for each crash, whatever the limit for core dumps is: #4877.
       - run: sudo sysctl -w kernel.core_pattern=core
+      - name: Download prebuilt planted binaries
+        if: needs.what.outputs.full == 'true'
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: planted-mistakes-pack
+          path: ${{ runner.temp }}
+      - name: Unpack prebuilt planted binaries
+        if: needs.what.outputs.full == 'true'
+        run: |
+          gzip -dc "$RUNNER_TEMP/planted.tar.gz" | tar -xf -
+          cargo fetch --locked
       # A quick run tries what the change is about, a full one what it can reach, and a batch tries them all (#5011).
       - run: scripts/mistakes.sh ${{ matrix.part }} --since HEAD^1 ${{ startsWith(github.head_ref, 'batch/') && '--all' || needs.what.outputs.full == 'false' && '--near' || '' }}
+        env:
+          CARRICK_MISTAKES_PREBUILT_READ: ${{ needs.what.outputs.full == 'true' && 'target/planted/manifest.json' || '' }}
 
   # Undefined behaviour that no ordinary run can see. `scripts/miri.list` says which tests Miri looks at, in which part and how.
   miri:
@@ -239,9 +281,21 @@ jobs:
       # Ubuntu starts a program of 126 MB for each crash, whatever the limit for core dumps is: #4877.
       - run: sudo sysctl -w kernel.core_pattern=core
       - run: cargo test --locked -p carrick-guest-linux --tests -- --nocapture
-      # About half of this job. So a quick run has only the tests.
-      - if: needs.what.outputs.full == 'true'
-        run: scripts/mistakes.sh aarch64-linux
+
+  # Planted mistakes that only show on arm64 (split from `guest-arm64` to keep both under 60% of 15 min).
+  mistakes-arm64:
+    needs: what
+    if: needs.what.outputs.full == 'true'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install --no-self-update
+      # Ubuntu starts a program of 126 MB for each crash, whatever the limit for core dumps is: #4877.
+      - run: sudo sysctl -w kernel.core_pattern=core
+      - run: scripts/mistakes.sh aarch64-linux
 
   # Asks real Linux about every program, and prints the records that are missing. That takes minutes, so it is in parts, on
   # a machine each. The other jobs leave it to this one: `CARRICK_PART` in carrick-ladder's `src/part.rs`.
@@ -317,6 +371,10 @@ jobs:
     if: needs.what.outputs.full == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1/2, 2/2]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -333,23 +391,25 @@ jobs:
       - run: rustup toolchain install --no-self-update
       # Ubuntu starts a program of 126 MB for each crash, whatever the limit for core dumps is: #4877.
       - run: sudo sysctl -w kernel.core_pattern=core
-      - run: cargo run --locked -p carrick-ladder --bin ships
+      - run: cargo run --locked -p carrick-ladder --bin ships -- ${{ matrix.part }}
       # The product doesn't check whether a Shootdown was dropped: it flushes then. And it does check that a page
       # table that goes is empty. Both tests are ignored in any other build, so look that they ran.
-      - run: >-
+      - if: matrix.part == '2/2'
+        run: >-
           cargo test --locked --release -p carrick-ladder --test fake_memory --
           product::a_dropped_shootdown_still_flushes product::a_page_table_goes_empty
           | tee /dev/stderr | grep 'test result: ok. 2 passed'
         env:
-          RUSTFLAGS: --cfg carrick_planted
+          RUSTFLAGS: --cfg carrick_planted -C force-unwind-tables=yes
       # A kernel without debug checks is so fast that a long call may be over before a test has done its part. These three make
       # their situation themselves, so they hold in a release build too: #5303.
-      - run: >-
+      - if: matrix.part == '2/2'
+        run: >-
           cargo test --locked --release -p carrick-ladder --test fake_linux -- --exact
           a_long_fork_gives_way a_kill_ends_a_long_fork whoever_closes_many_gives_way
           | tee /dev/stderr | grep 'test result: ok. 3 passed'
         env:
-          RUSTFLAGS: --cfg carrick_planted
+          RUSTFLAGS: --cfg carrick_planted -C force-unwind-tables=yes
       # What machine this was, and what its KVM had to say.
       - if: failure()
         run: |
@@ -362,7 +422,7 @@ jobs:
   # names every other job, and `tests/limits.rs` notices if one is missing.
   limits:
     if: always() && needs.what.outputs.code != 'false'
-    needs: [what, documents, lint, checks, sync, ships, mistakes, miri, native-arm64, guest-arm64, records, soft-arm64, slices]
+    needs: [what, documents, lint, checks, sync, ships, mistakes-build, mistakes, miri, native-arm64, guest-arm64, mistakes-arm64, records, soft-arm64, slices]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
@@ -376,3 +436,10 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           RESULTS: ${{ toJSON(needs) }}
+      # It only tells how long the tests took, so it never changes what this job says.
+      - if: ${{ !cancelled() }}
+        continue-on-error: true
+        timeout-minutes: 2
+        run: scripts/test-times.sh
+        env:
+          GH_TOKEN: ${{ github.token }}

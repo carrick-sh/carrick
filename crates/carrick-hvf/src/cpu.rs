@@ -19,11 +19,11 @@ const _: () = assert!(size_of::<hv_exit_reason_t>() == size_of::<u32>());
 
 pub struct HvfCpu {
     /// Keeps the VM, RAM and images alive past this CPU's drop (and past `mem::forget`).
-    vm: Arc<Hvf>,
+    pub(crate) vm: Arc<Hvf>,
     cpu: hv_vcpu_t,
     /// Why it last stopped. The hypervisor's own memory, for as long as the CPU.
     exit: *const hv_vcpu_exit_t,
-    seat: Seated,
+    pub(crate) seat: Seated,
     /// True once `Kick::listen` succeeded for this CPU, so a refused bind never unregisters an
     /// existing listener on `Drop`.
     listening: bool,
@@ -71,7 +71,7 @@ impl HvfCpu {
         // SAFETY: only this field is read, and it holds only `u64` fields.
         unsafe { (*self.exit).exception }
     }
-    fn get(&self, register: hv_reg_t) -> io::Result<u64> {
+    pub(crate) fn get(&self, register: hv_reg_t) -> io::Result<u64> {
         let mut value = 0;
         // SAFETY: this thread's own CPU, which isn't running.
         check(unsafe { hv_vcpu_get_reg(self.cpu, register, &mut value) })?;
@@ -81,7 +81,7 @@ impl HvfCpu {
         // SAFETY: as above.
         check(unsafe { hv_vcpu_set_reg(self.cpu, register, value) })
     }
-    fn get_special(&self, register: hv_sys_reg_t) -> io::Result<u64> {
+    pub(crate) fn get_special(&self, register: hv_sys_reg_t) -> io::Result<u64> {
         let mut value = 0;
         // SAFETY: as above.
         check(unsafe { hv_vcpu_get_sys_reg(self.cpu, register, &mut value) })?;
@@ -175,6 +175,17 @@ impl Cpu for HvfCpu {
     }
     fn run(&mut self, _: &Sealed) -> Stop {
         loop {
+            // Both are asked for before every entry, whatever ended the last run: its reason may be a ring, although an exit was sent for a look
+            // or a kick at the same moment. The answer comes first and leaves `wanted` alone, so a kick is found right after it. The other way
+            // round, a kick would leave with the look unanswered.
+            if !wrong!(OnlyACancelledRunAnswers)
+                || self.exit_reason() == hv_exit_reason_t::CANCELED as u32
+            {
+                self.answer();
+            }
+            if wrong!(ALookTakesTheKick) {
+                self.vm.kick_of(self.seat.id()).wanted();
+            }
             if self.vm.kick_of(self.seat.id()).wanted() {
                 return Stop::Kicked;
             }
@@ -184,7 +195,7 @@ impl Cpu for HvfCpu {
             }
             self.vm.exits.fetch_add(1, Relaxed);
             if self.exit_reason() == hv_exit_reason_t::CANCELED as u32 {
-                continue; // a kick, or the rest of one that was taken before it got here
+                continue; // a look, a kick, or the rest of one that was taken before it got here
             }
             match self.left() {
                 // Straight back in, after the instruction.

@@ -124,3 +124,54 @@ mod here {
     }
 }
 pub(crate) use here::{Vm, create};
+
+#[cfg(any(
+    all(target_os = "linux", target_arch = "x86_64"),
+    all(target_os = "macos", target_arch = "aarch64")
+))]
+mod look {
+    use super::Vm;
+    use crate::link::NotAsked;
+    use carrick_machine::{CpuId, Ended, LooksAtCpus, Sees};
+    use std::sync::Arc;
+
+    /// Asks these CPUs where they are, all in one round.
+    pub(crate) fn ask(
+        vm: &Vm,
+        cpus: impl Iterator<Item = CpuId>,
+        to: &Arc<dyn Sees>,
+    ) -> Result<Ended, NotAsked> {
+        Ok(vm.ask(cpus, to))
+    }
+    /// Whatever hasn't been answered yet was too late.
+    pub(crate) fn asks_no_more(vm: &Vm) -> Ended {
+        vm.lookout().close()
+    }
+}
+/// The soft CPU can't say it yet.
+#[cfg(not(any(
+    all(target_os = "linux", target_arch = "x86_64"),
+    all(target_os = "macos", target_arch = "aarch64")
+)))]
+mod look {
+    use super::Vm;
+    use crate::link::NotAsked;
+    use carrick_machine::{CpuId, Ended, Sees};
+    use carrick_wire::wrong;
+    use std::sync::Arc;
+
+    pub(crate) fn ask(
+        _: &Vm,
+        _: impl Iterator<Item = CpuId>,
+        _: &Arc<dyn Sees>,
+    ) -> Result<Ended, NotAsked> {
+        if wrong!(ASoftCpuTakesAQuestion) {
+            return Ok(Ended::default());
+        }
+        Err(NotAsked::NotOnThisHost)
+    }
+    pub(crate) fn asks_no_more(_: &Vm) -> Ended {
+        Ended::default()
+    }
+}
+pub(crate) use look::{ask, asks_no_more};

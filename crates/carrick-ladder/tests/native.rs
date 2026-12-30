@@ -113,7 +113,10 @@ fn the_programs_are_built_from_their_source() {
                     built1.len(),
                     committed.len()
                 );
-                if matches!(spec.kind, ProgramKind::Toy | ProgramKind::Front) {
+                if matches!(
+                    spec.kind,
+                    ProgramKind::Toy | ProgramKind::ToyWithAClock | ProgramKind::Front
+                ) {
                     assert!(
                         committed.len() <= carrick_ladder::toy::MAX_CODE,
                         "{} for {} exceeds MAX_CODE",
@@ -1333,12 +1336,13 @@ fn each_measured_program_does_its_share() {
         let arch = TargetArch::host().expect("supported Linux architecture");
         for timed in MEASURED {
             let name = timed.name;
+            let spec = timed.ours().expect("only ours are measured");
             let once = Rounds(1);
             let few = programs::Timed {
                 rounds: Some(once),
                 ..*timed
             };
-            let program = committed_path(timed.ours().expect("it's one of ours"), arch);
+            let program = committed_path(spec, arch);
             let output = Command::new(program).args(few.args()).output();
             let output = output.expect("Linux runs it");
             let said = String::from_utf8_lossy(&output.stdout);
@@ -1346,10 +1350,53 @@ fn each_measured_program_does_its_share() {
             let want = match (timed.touches, timed.pairs) {
                 (Some(touches), None) => touches.says(once),
                 (None, Some(pairs)) => programs::pairs_says(once, pairs),
-                _ => panic!("{name} is neither touches nor pairs"),
+                _ => panic!("{name} is not a known measured program"),
             };
             assert_eq!(said, want, "not what {name} asks for");
         }
+    }
+}
+
+/// The same for our own program in `TIMED_EIGHT` (`bytes-8-alone`). The Alpine shell lines need Alpine's `/etc/alpine-release` and run in `children::each_eight_cpu_program_runs`.
+#[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "needs Linux")]
+fn each_eight_cpu_program_does_its_share() {
+    #[cfg(target_os = "linux")]
+    {
+        use carrick_ladder::programs::{self, Rounds, TIMED_EIGHT, TargetArch, committed_path};
+        use std::process::Command;
+
+        let arch = TargetArch::host().expect("supported Linux architecture");
+        let mut ran = 0;
+        for timed in TIMED_EIGHT {
+            let Some(spec) = timed.ours() else {
+                continue;
+            };
+            let once = Rounds(1);
+            let few = programs::Timed {
+                rounds: Some(once),
+                ..*timed
+            };
+            let program = committed_path(spec, arch);
+            let output = Command::new(program).args(few.args()).output();
+            let output = output.expect("Linux runs it");
+            let said = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success(),
+                "{}: {} {said}",
+                timed.name,
+                output.status
+            );
+            let alone = timed.alone.expect("bytes_alone");
+            assert_eq!(
+                said,
+                programs::bytes_alone_says(once, alone),
+                "not what {} asks for",
+                timed.name
+            );
+            ran += 1;
+        }
+        assert_eq!(ran, 1, "our own 8-CPU program");
     }
 }
 
@@ -1392,7 +1439,7 @@ fn each_timed_thread_does_its_share() {
 fn three_rounds(line: &'static str) -> (Option<i32>, String) {
     use carrick_ladder::{
         images::Official,
-        programs::{Finds, Rounds, Runs, Starts, Timed},
+        programs::{Finds, Limit, Rounds, Runs, Starts, Timed},
     };
     let words = Timed {
         name: "three-rounds",
@@ -1402,10 +1449,12 @@ fn three_rounds(line: &'static str) -> (Option<i32>, String) {
         takes: 0,
         touches: None,
         pairs: None,
+        alone: None,
         beside: None,
         threads: None,
         starts: Starts(1),
         finds: Finds::OnlyItsOwn,
+        limit: Limit::TWO,
     }
     .words();
     let (path, args) = words.split_first().expect("a program");

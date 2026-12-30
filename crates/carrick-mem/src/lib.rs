@@ -21,23 +21,27 @@ mod soon;
 mod space;
 mod stacks;
 mod tables;
+mod tally;
 mod transfer;
 
 pub use collections::*;
 pub use frames::*;
+pub use heap::Pieces;
 pub use image::*;
-pub use object::{KernelPage, Mapped, MemObject, ObjectName, ObjectPlace, Source, Whose};
+pub use object::{KernelPage, LivePage, Mapped, MemObject, ObjectName, ObjectPlace, Source, Whose};
 pub use ref_::*;
 pub use space::*;
 pub use stacks::*;
 pub use tables::*;
+pub use tally::*;
 pub use transfer::*;
 
 use carrick_arch::{Arch, Pages};
-use carrick_sync::{At, ChangeL, Current, Platform};
+use carrick_sync::{At, ChangeL, Current, Drain, Platform};
 #[cfg(carrick_planted)]
 use carrick_wire::ForAPage;
 use carrick_wire::{Count, Doing, Noted};
+use core::sync::atomic::Ordering::SeqCst;
 
 /// The one parameter of everything above `carrick-sync`: the machine underneath.
 pub trait Sys: Platform {
@@ -47,6 +51,9 @@ pub trait Sys: Platform {
     /// A model has only a few threads, so its machine says 1. No feature of a crate decides that: cargo would switch it on for whatever it
     /// builds beside the models too, and other tests would run another kernel than the one that ships (#5442).
     const TOLD_AT_ONCE: usize = 16;
+    /// So many who sleep by a key does somebody look at in one hold of their gate's lock, who wants to wake or to move some. A model's machine
+    /// says 1 here too, and with 0 nothing builds that has a table of sleepers.
+    const LOOKS_AT_ONCE: u32 = 64;
     /// Where everything that allocates gets its memory, so that a test can count it all, and refuse
     /// any of it. There from before the first allocation until the machine stops.
     fn memory() -> &'static Memory<Self>;
@@ -76,6 +83,8 @@ pub trait Sys: Platform {
     /// What the running thread is about from now on, for tests that try each place of that:
     /// [`stumbles`](Platform::stumbles).
     fn is_about(_: Doing) {}
+    /// For the same tests: what the running thread is about was a refusal of its CPU by an old entry, and so nothing at all.
+    fn is_about_nothing() {}
     /// For the same tests: this has happened to the running thread.
     fn notes(_: Noted) {}
     /// For the same tests: the running thread does this for a page that its program needs.
@@ -106,19 +115,28 @@ pub trait Sys: Platform {
     /// Called between chunks of copying an address space while `layout.is_forking` is true, so
     /// tests on a fake CPU can stop mid-fork.
     fn in_fork() {}
-    /// Lends `f` this CPU's [`Pocket`]. Only the current CPU ever touches it, and it must not sleep
-    /// while the borrow lasts. Returns `None` while no pocket is wired (the kernel doesn't wire one
-    /// yet, so callers go straight to `FreeFrames`).
+    /// Lends `f` this CPU's [`Pocket`]. No other CPU ever touches it, and `f` neither sleeps nor borrows it again. `None` if there are
+    /// no pockets here, as on a test's machine.
     fn with_pocket<R>(_: impl FnOnce(&mut Pocket<Self>) -> R) -> Option<R> {
         None
     }
-    /// How many frames a single CPU's [`Pocket`] may refill at once on a machine with `all` frames.
-    /// `FreeFrames::for_a_wish` still caps every refill so little free memory disables pockets.
-    fn pocket_limit(_all: Pages) -> Pages {
-        Pages(0)
+    /// How much may be in it.
+    fn pocket_size() -> PocketSize {
+        PocketSize::NONE
     }
-    /// Called between releasing `HeapL` after a [`Pocket`] refill and storing the remaining frames
-    /// in the CPU's pocket, so the loom model can force the mid-refill interleaving.
+    /// Does all that is on this CPU's list. A kernel rings the host's bell too, if something for the host was there.
+    fn drains(at: &mut At<'_, Drain>) {
+        // SAFETY: an errand gets a token that can't sleep.
+        let _ = unsafe { Self::drain_list(|list| list.run(at)) };
+    }
+    /// What others want of this CPU, which has heard it now ([`CpuHead::pending`](carrick_arch::CpuHead::pending)).
+    ///
+    /// Bare: the bits of that word.
+    fn take_pending() -> u32 {
+        Self::A::cpu().pending.swap(0, SeqCst)
+    }
+    /// Called between releasing `HeapL` after a [`Pocket`] refill and the CPU's own mark that it has
+    /// one, so the loom model can force the mid-refill interleaving.
     fn before_pocket_fill() {}
     /// Called right after `Space::duplicate_with` finishes copying memory and before its closure
     /// runs, so tests on a fake CPU can stop at that boundary.
@@ -143,6 +161,11 @@ pub trait Sys: Platform {
     /// Drives a host page wait so fatal signals (not just kills) end it while caught signals leave
     /// the wait running and stay pending for the way out. Only present in planted builds until
     /// slice 9 brings real host-backed page waits.
+    /// Only for a mistake: whether this CPU has nobody to run.
+    #[cfg(carrick_planted)]
+    fn sleeps(_: carrick_arch::CpuId) -> bool {
+        false
+    }
     #[cfg(carrick_planted)]
     fn wait_until_fatal<H: carrick_sync::MayWaitForever>(
         at: &mut At<'_, H>,

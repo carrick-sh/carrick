@@ -1,0 +1,23 @@
+{
+  "program": "waits_for_signals",
+  "arch": "aarch64",
+  "program_sha256": "7f782f1bf2ae400c9d7668d1db712273e69d65d7e03ed39df41ae951413b4ec5",
+  "args": [
+    "stops"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 566,
+  "stdout_sha256": "cd399cf3c53530fa74baf108ecaaba7a39b4d956b40478ebd1bc0d2bdda2266f",
+  "stdout": "it waits for SIGUSR1, and nothing comes\n  it has stopped 1\n  the call says -4\n  a handler has heard 0\n  one more call, which doesn't wait -11\nSIGUSR1 comes while it has stopped\n  it has stopped 1\n  the call says -4\n  a handler has heard 0\n  one more call, which doesn't wait 10\nit waits for SIGCONT, and blocks it\n  it has stopped 1\n  the call says -4\n  a handler has heard 0\n  one more call, which doesn't wait 18\nit waits for SIGCONT, and has a handler\n  it has stopped 1\n  the call says -4\n  a handler has heard 1\n      18\n  one more call, which doesn't wait -11\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": ""
+}

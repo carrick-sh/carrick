@@ -10,11 +10,11 @@ use super::{
     platform::{Loom, top, whole},
 };
 use crate::{
-    AllIdle, Ask, Cx, Exiting, Finding, Kernel, Kinds, LastOut, Launch, Personality, ProcessRole,
-    Roles, StallReport, Stream, ThreadRole, Trouble, Way, drain_here,
+    AllIdle, Ask, Cx, Exiting, Finding, Kernel, Kinds, LastOut, Launch, Named, Personality,
+    ProcessRole, Roles, StallReport, Stream, ThreadRole, Trouble, Way, drain_here,
     job::{Job, Stdio},
 };
-use carrick_mem::{Bytes, NoMemory, Pool, Pooled, Ref, Sys, as_dyn};
+use carrick_mem::{Bytes, Pool, Pooled, Ref, Sys, TakeError, as_dyn};
 use carrick_sync::{Alerts, At, Drain, Gate, Law, Level, Locked, ObjectL, State, Top, Until};
 use carrick_wire::{
     End, HostError, JobId, News, Offer, PersonalityName, Reply, Request, StartError, StreamId,
@@ -74,10 +74,10 @@ struct ProbeRole<S: Sys> {
 impl<S: Sys> Pooled for ProbeRole<S> {
     fn last(&mut self, _: &mut At<'_, Drain>) {}
 }
+impl<S: Sys> Named for Probe<S> {
+    const NAME: PersonalityName = PROBE;
+}
 impl<S: Sys> Personality<S> for Probe<S> {
-    fn name(&self) -> PersonalityName {
-        PROBE
-    }
     fn admit(
         &'static self,
         at: &mut At<'_, Top>,
@@ -140,7 +140,7 @@ impl<S: Sys> ThreadRole<S> for ProbeRole<S> {
     fn ending(&self, _: &mut Exiting<'_, S>) {}
 }
 
-fn add<S: Sys>(kinds: &mut Kinds<S>, at: &mut At<'_, Top>) -> Result<(), NoMemory> {
+fn add<S: Sys>(kinds: &mut Kinds<S>, at: &mut At<'_, Top>) -> Result<(), TakeError> {
     kinds.add(
         at,
         Probe {

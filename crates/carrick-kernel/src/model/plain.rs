@@ -2,16 +2,19 @@
 //! memory. They make threads, wait, and end. A program is a function here.
 //!
 //! It keeps one list of who lives, under a lock at the family's level. A child is committed and gets onto that list in one hold, as
-//! [`ForkReady::commit`] asks of every personality. There is no parent, no signal, no wait for a child's end and no number that a program
+//! [`ForkReady::commit`] asks of every personality. It also has a [`House`], for scenarios whose threads
+//! have to stand still. There is no parent, no signal, no wait for a child's end and no number that a program
 //! could see: no scenario of the core needs one. What a personality makes of these is its own, and so are the scenarios about that.
 use super::{
+    halts::House,
     machine::{first_program, has_been_told, starts_with},
     platform::top,
 };
 use crate::*;
-use carrick_mem::{Bytes, Goes, NoMemory, Pool, Pooled, Ref, Sys, as_dyn};
+use carrick_mem::{Bytes, Goes, Pool, Pooled, Ref, Sys, TakeError, as_dyn};
 use carrick_sync::{
-    Alerts, At, Drain, Ended, FamilyL, Gate, Killed, Law, Level, Locked, ObjectL, State, Top, Until,
+    Alerts, At, Drain, Ended, FamilyL, Gate, Killed, Law, Level, Locked, ObjectL, SignalsL, State,
+    Top, Until,
 };
 use carrick_wire::{End, How, PersonalityName, StartError};
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
@@ -83,6 +86,7 @@ struct Plain<S: Sys> {
     /// How many processes were to be. A child that nobody commits has its number too.
     numbers: AtomicU32,
     never: Gate<Nothing, ObjectL, S>,
+    house: Locked<House<S>, SignalsL, S>,
     roles: Pool<Its<S>>,
 }
 /// What the personality keeps for a process, and for each of its threads.
@@ -100,11 +104,12 @@ pub struct Ready<'a, S: Sys> {
     child: Nth,
 }
 
-pub fn add<S: Sys>(kinds: &mut Kinds<S>, at: &mut At<'_, Top>) -> Result<(), NoMemory> {
+pub fn add<S: Sys>(kinds: &mut Kinds<S>, at: &mut At<'_, Top>) -> Result<(), TakeError> {
     let plain = Plain {
         lives: Locked::new(Everybody(Vec::new())),
         numbers: AtomicU32::new(0),
         never: Gate::new(Nothing),
+        house: Locked::new(House::new()),
         roles: Pool::new::<S>(),
     };
     kinds.add(at, plain)
@@ -192,6 +197,9 @@ impl<S: Sys> Its<S> {
         let killed = never.wait(&mut cx.at, &cx.me, (), Until::default());
         assert!(matches!(killed, Err(Ended::Killed(_))), "nothing comes")
     }
+    pub fn house(&self) -> &'static Locked<House<S>, SignalsL, S> {
+        &self.plain.house
+    }
     pub fn lives(&self) -> Lives<S> {
         Lives(self.plain)
     }
@@ -226,7 +234,7 @@ impl<S: Sys> Plain<S> {
         &'static self,
         at: &mut At<'_, Top>,
         program: Program<S>,
-    ) -> (Nth, Result<Roles<S>, NoMemory>) {
+    ) -> (Nth, Result<Roles<S>, TakeError>) {
         let nth = Nth(self.numbers.fetch_add(1, Relaxed) + 1);
         (nth, self.roles(at, nth, program))
     }
@@ -235,7 +243,7 @@ impl<S: Sys> Plain<S> {
         at: &mut At<'_, Top>,
         process: Nth,
         program: Program<S>,
-    ) -> Result<Roles<S>, NoMemory> {
+    ) -> Result<Roles<S>, TakeError> {
         let its = Its {
             plain: self,
             process,
@@ -249,10 +257,10 @@ impl<S: Sys> Plain<S> {
     }
 }
 
+impl<S: Sys> Named for Plain<S> {
+    const NAME: PersonalityName = PLAIN;
+}
 impl<S: Sys> Personality<S> for Plain<S> {
-    fn name(&self) -> PersonalityName {
-        PLAIN
-    }
     fn admit(&'static self, at: &mut At<'_, Top>, _: &Launch<S>) -> Result<Roles<S>, StartError> {
         let (nth, roles) = self.process(at, first_program::<S, Program<S>>());
         assert_eq!(nth, Nth::FIRST, "there is one launch in each order");
@@ -278,10 +286,12 @@ impl<S: Sys> ThreadRole<S> for Its<S> {
     fn trouble(&self, _: &mut Cx<'_, S>, t: Trouble) {
         unreachable!("no program here makes a mistake: {t:?}")
     }
-    fn attention(&self, _: &mut Cx<'_, S>, _: Alerts) {
-        unreachable!("nobody here has news for a thread")
+    fn attention(&self, cx: &mut Cx<'_, S>, _: Alerts) {
+        House::stands_if_it_has_to(self.house(), cx)
     }
-    fn ending(&self, _: &mut Exiting<'_, S>) {}
+    fn ending(&self, exit: &mut Exiting<'_, S>) {
+        (self.house()).with(&mut exit.at(), |house, _| house.somebody_leaves())
+    }
 }
 impl<S: Sys> ProcessRole<S> for Its<S> {
     fn ending(&self, last: &mut LastOut<'_, S>, _: End) {

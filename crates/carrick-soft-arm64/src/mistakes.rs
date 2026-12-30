@@ -45,6 +45,12 @@ carrick_wire::mistakes! {
     BlocksForAnySctlr => ["carrick-soft-arm64 a_block_is_for_its_sctlr" says "an odd load went through"] only_on "aarch64-linux";
     /// Translated code gets an image's pages to write to, as if they were RAM.
     CodeWritesIntoImages => ["carrick-soft-arm64 memory::tests::nobody_writes_into_an_image" says "code may write to page 0 of an image"] only_on "x86_64";
+    /// Before a block, V30 and V31 come from somewhere else than their own place in the frame, as they once did (#5486).
+    TheLastVectorsComeFromElsewhere => ["carrick-soft-arm64 translate::inline_pair_tests::each_vector_register_has_its_own_place" says "before a block: a vector register is somewhere else"] only_on "x86_64";
+    /// The code before a block uses X1 once more after it has loaded the guest's.
+    TheVectorsKeepTheGuestsX1 => ["carrick-soft-arm64 translate::inline_pair_tests::the_guests_x1_comes_last_and_goes_first" says "the block begins with something else in X1"] only_on "x86_64";
+    /// Behind a block, V30 and V31 go somewhere else.
+    TheLastVectorsGoElsewhere => ["carrick-soft-arm64 every_vector_register_gets_there_and_back" says "these vector registers were lost"] only_on "aarch64-linux";
     /// A CPU that gives up in the middle of its blocks counts as running for ever.
     PanicStaysInside => ["carrick-soft-arm64 memory::tests::whoever_gives_up_holds_up_nobody" says "it still waits for a CPU that is gone"] only_on "x86_64";
     /// A CPU that waits for another one keeps its core until the host takes it away.
@@ -145,4 +151,8 @@ carrick_wire::mistakes! {
         says "it ran again after a panic",
         "carrick-soft-arm64 a_soft_cpu_that_panicked_in_bell_never_runs_again"
         says "it ran again after a panic"] only_on "aarch64-linux";
+    /// A number that is too large for its instruction loses its upper bits, and nobody hears of it (#5486, #5501).
+    NumbersAreCutOff => [
+        "carrick-soft-arm64 translate::inline_pair_tests::a_number_out_of_reach_is_refused"
+        says "these were cut off: ["] only_on "x86_64";
 }

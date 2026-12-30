@@ -26,7 +26,7 @@ pub const PROGRAM: Program = Program::manual(
             })
         },
         Facts {
-            due: Due::With(Slice(5)),
+            due: Due::AlreadyIn(Slice(5)),
             container: Some(Container::Never("it sends signals to everybody")),
             ..Facts::of(Case {
                 name: "kill_everyone-threads",

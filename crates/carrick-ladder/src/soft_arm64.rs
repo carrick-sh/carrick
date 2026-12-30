@@ -102,9 +102,11 @@ pub const RUN: [Part; 12] = [
             ladder("kernel_members"),
             ladder("kernel_threads"),
             ladder("linux"),
+            ladder("looks"),
             ladder("memory"),
             ladder("moves"),
             ladder("stumble"),
+            ladder("whole_stacks"),
         ],
         long: &[(ladder("space"), "somebody_writes_as_a_page_goes")],
         libraries: &[],
@@ -168,6 +170,10 @@ pub const RUN: [Part; 12] = [
                 "nothing_is_left_after_two_thousand_children",
             ),
             (
+                ladder("children"),
+                "nothing_is_left_after_two_thousand_clones",
+            ),
+            (
                 ladder("forms"),
                 "every_form_of_every_program::after_an_exec",
             ),
@@ -199,6 +205,27 @@ pub const NOT_YET: [(TestFile, &str); 1] = [(
     ladder("kernel_times"),
     "it isn't built for arm64 Linux. It measures real CPUs, and only when a person asks",
 )];
+
+/// Whether this host's CPUs can say where they are when somebody asks them from outside. Only the soft CPU can't as yet.
+pub fn cpus_say_where_they_are() -> bool {
+    !here()
+}
+/// The tests that need such an answer. arm64 Linux ignores these and no others, and each says so itself: once that CPU can answer, they go from
+/// here.
+pub const WANTS_ANSWERS: &[(TestFile, &str)] = &[
+    (
+        ladder("looks"),
+        "a_machine_answers_while_it_sleeps_and_while_it_works",
+    ),
+    (
+        ladder("whole_stacks"),
+        "at_the_cpus::whoever_waits_for_the_lock_has_a_name",
+    ),
+    (
+        ladder("whole_stacks"),
+        "at_the_cpus::scripts_say_who_waits_on_a_running_machine",
+    ),
+];
 
 /// The tests of this program that arm64 Linux ignores, by what our sources say. Each of them has its reason beside it.
 ///
@@ -320,10 +347,12 @@ pub const NO_MACHINE: &[TestFile] = &[
     ladder("ask_linux"),
     ladder("bare"),
     ladder("container"),
+    ladder("d_scripts"),
     ladder("fake_cpu"),
     ladder("fake_kernel"),
     ladder("fake_linux"),
     ladder("fake_memory"),
+    ladder("fake_pipe"),
     ladder("fake_programs"),
     ladder("fake_threads"),
     ladder("facts"),

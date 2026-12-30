@@ -15,10 +15,11 @@ use carrick_bare::{HangLimit, build_kernel, step};
 use carrick_elf::{Elf, Segment, SegmentKind};
 use carrick_ladder::{
     programs::{TOY as PROGRAMS, TargetArch, committed_bytes},
-    run::{until, watched, within},
-    toy::{AGAIN, TOY},
+    run::{ANSWERS, until, watched, within},
+    toy::{AGAIN, MAX_CODE, TOY, TOY_WITH_A_CLOCK},
 };
 use carrick_linux::{About, Contents, Gid, Image, Mode, Packer, TreePath, Uid, WallTime};
+use carrick_linux_abi::LINUX;
 use carrick_machine::{CpuCount, GuestRam, HostFacts, KernelFile, RAM_BASE, Start};
 use carrick_oci::{Digest, Limits, Platform, Reference, Step, Store, TreeLimits};
 use carrick_wire::{Count, End, How, KERNEL_NEEDS, PersonalityName, bytes_of, index};
@@ -105,7 +106,7 @@ const KILLED: End = End {
 /// Nothing is left of its programs, or the kernel doesn't halt with `DONE`, and then this fails.
 fn stop(machine: Machine) -> Counts {
     machine
-        .shutdown_counted(Duration::ZERO)
+        .shutdown_counted(Duration::ZERO, ANSWERS.time())
         .expect("both CPUs halt")
 }
 /// How many frames, pieces of the heap and kernel stacks are still out in the end.
@@ -297,9 +298,36 @@ fn an_image_comes_while_programs_run() {
             let output = running.expect("a launch").wait_with_output();
             is(&output.expect("it ends").stdout.bytes, text.as_bytes());
         }
-        computes.kill().expect("the kernel hears it");
+        computes.kill(ANSWERS.time()).expect("the kernel hears it");
         assert_eq!(computes.wait().expect("it was running"), KILLED);
         assert_eq!(left(&stop(machine)), NOTHING);
+    })
+}
+/// Whoever reads the kernel file knows whose programs it runs. The names come from the file itself.
+#[test]
+fn each_name_in_the_note_is_a_personality() {
+    alone(|| {
+        let file = KernelFile::parse(&KERNEL, OURS).expect("a kernel file");
+        let nobody = PersonalityName::of(b"");
+        let names = file.note().personalities;
+        let named: Vec<_> = names.into_iter().filter(|name| *name != nobody).collect();
+        assert_eq!(
+            named,
+            [TOY, TOY_WITH_A_CLOCK, LINUX],
+            "the order of `test_kernel.rs`"
+        );
+        let machine = machine();
+        for personality in named {
+            // Longer than a toy may be, and no program of Linux's.
+            let nothing = LaunchSpec::new(personality, vec![0; MAX_CODE + 1]);
+            let why = machine.run(nothing).expect("a launch").wait();
+            let is_there = matches!(why, Err(Error::NotStarted(StartError::BadProgram)));
+            assert!(
+                is_there,
+                "the kernel file names it, and the kernel has no such personality: {personality:?}, {why:?}"
+            )
+        }
+        assert_eq!(left(&stop(machine)), NOTHING)
     })
 }
 /// Two launches that fail, each in a part of the kernel of its own. Both programs have two streams.
@@ -309,7 +337,7 @@ fn never_run(machine: &Machine) {
         ..program("toy_hello")
     };
     let too_long = LaunchSpec {
-        payload: vec![0; 257],
+        payload: vec![0; MAX_CODE + 1],
         ..program("toy_hello")
     };
     for (spec, wanted) in [
@@ -417,7 +445,7 @@ fn a_closed_host_end_is_an_error_and_no_hang() {
         drop(running);
         // Longer than the test has. At the end of this time the kernel kills the program, and nobody would see that it hangs.
         let counts = machine
-            .shutdown_counted(LIMIT.time() * 100)
+            .shutdown_counted(LIMIT.time() * 100, ANSWERS.time())
             .expect("both CPUs halt");
         assert_eq!(left(&counts), NOTHING);
     })
@@ -452,7 +480,7 @@ fn a_kill_ends_any_program() {
             let all = busy(&machine);
             let late = machine.run(program("toy_hello")).expect("a launch");
             for running in all.iter().chain([&late]) {
-                running.kill().expect("the kernel hears it");
+                running.kill(ANSWERS.time()).expect("the kernel hears it");
             }
             for running in all {
                 let output = running.wait_with_output().expect("it was running");
@@ -473,13 +501,8 @@ fn a_kill_ends_any_program() {
 /// the program hears of its reader's end at the start of a line, with nothing of that gone. With lines of 11 bytes a
 /// part of one would have gone, and that is the answer then, as on any system.
 const LINE: &[u8; 8] = b"forever\n";
-const _: () = assert!(4096 % LINE.len() == 0);
-/// It prints for ever, or at least more than a pipe and a stream hold. Nobody reads that, and it has filled the pipe. How
-/// much a pipe holds is for the host to say, so this looks how much is in there. Once another program has printed far more
-/// than that, and nothing has come in meanwhile, it takes the pipe for full.
-///
-/// That's likely, and nobody has said so. Only whoever writes to the pipe can know, and that is the host library, which
-/// tells nobody. If this was wrong, `kill_then_wait_with_unread_output` could find that nothing was cut.
+const _: () = assert!(PAGE.is_multiple_of(LINE.len()));
+/// It prints for ever, or at least more than a pipe and a stream hold. Nobody reads that, and it has [filled](fills) the pipe.
 fn full(machine: &Machine, name: &str) -> (Running, PipeReader) {
     let running = machine.run(LaunchSpec {
         stdout: Stdio::Piped,
@@ -487,23 +510,76 @@ fn full(machine: &Machine, name: &str) -> (Running, PipeReader) {
     });
     let mut running = running.expect("a launch");
     let reader = running.take_stdout().expect("a pipe");
-    let in_there = || {
-        let mut len: libc::c_int = 0;
-        // SAFETY: it fills in one number, about a file that is open.
-        let done = unsafe { libc::ioctl(reader.as_raw_fd(), libc::FIONREAD, &raw mut len) };
-        assert_eq!(done, 0, "{}", io::Error::last_os_error());
-        len
+    fills(machine, &reader, None);
+    (running, reader)
+}
+/// How much is in this pipe.
+fn in_there(reader: &PipeReader) -> usize {
+    let mut len: libc::c_int = 0;
+    // SAFETY: it fills in one number, about a file that is open.
+    let done = unsafe { libc::ioctl(reader.as_raw_fd(), libc::FIONREAD, &raw mut len) };
+    assert_eq!(done, 0, "{}", io::Error::last_os_error());
+    usize::try_from(len).expect("a count")
+}
+/// So much fits into one place of a pipe of Linux's. The kernel's own buffer for a stream is as long.
+const PAGE: usize = 4096;
+/// Whoever writes to this pipe has filled it, or has written `rest`, which is all that is still to come. Nobody reads.
+///
+/// **Linux is asked for that: the writing end can't be written to any more.** How many bytes are in there doesn't say it. A pipe has room for
+/// 16 pages, and a write that doesn't fit behind the last bytes begins a new page. So with writes of 3,000 bytes it's full at 48,000 of
+/// 65,536. Once it's full, less than a page fits behind the last bytes, and it stays full until somebody reads.
+#[cfg(target_os = "linux")]
+fn fills(_: &Machine, reader: &PipeReader, rest: Option<usize>) {
+    use std::os::unix::fs::OpenOptionsExt;
+    // The same pipe, and its other end. It never waits, and nobody writes through it.
+    let mut writes = File::options();
+    writes.write(true).custom_flags(libc::O_NONBLOCK);
+    let writes = writes.open(format!("/proc/self/fd/{}", reader.as_raw_fd()));
+    let writes = writes.expect("the other end of a pipe");
+    let has_room = || {
+        let mut asks = libc::pollfd {
+            fd: writes.as_raw_fd(),
+            events: libc::POLLOUT,
+            revents: 0,
+        };
+        // SAFETY: there is one of them.
+        let done = unsafe { libc::poll(&raw mut asks, 1, 0) };
+        assert!(done >= 0, "{}", io::Error::last_os_error());
+        asks.revents & libc::POLLOUT != 0
     };
+    while has_room() && rest != Some(in_there(reader)) {
+        thread::yield_now()
+    }
+}
+/// The same on a Mac, which can't be asked. Once another program has printed far more than a pipe holds, and nothing has come in meanwhile,
+/// this takes the pipe for full. That's likely, and nobody has said so.
+#[cfg(target_os = "macos")]
+fn fills(machine: &Machine, reader: &PipeReader, _: Option<usize>) {
     let mut before = 0;
     loop {
         says(machine, "toy_pages", &pages());
-        let now = in_there();
+        let now = in_there(reader);
         if now > 0 && now == before {
-            return (running, reader);
+            return;
         }
         before = now;
     }
 }
+/// The machine's only program so far is `toy_endless`, and its pipe is [full](fills). From here on some of what it has written is lost if
+/// nobody reads.
+///
+/// A full pipe takes less than a page more. So once a whole page is on the way, it can't all get in. Each call before the latest has written
+/// its line, and the kernel counts them. A page is also what the kernel's buffer takes before the program has to wait, so it gets there.
+#[cfg(target_os = "linux")]
+fn has_more_than_fits(machine: &Machine, reader: &PipeReader) {
+    let is_written = || (machine.count_so_far(Count::Call) as usize).saturating_sub(1) * LINE.len();
+    while is_written() < in_there(reader) + PAGE {
+        thread::yield_now()
+    }
+}
+/// On a Mac [`fills`] has made it likely.
+#[cfg(target_os = "macos")]
+fn has_more_than_fits(_: &Machine, _: &PipeReader) {}
 /// It waits for a reader who never comes. That's over with the program.
 #[test]
 fn kill_then_wait_with_unread_output() {
@@ -511,7 +587,8 @@ fn kill_then_wait_with_unread_output() {
         for _ in 0..5 {
             let machine = machine();
             let (running, mut reader) = full(&machine, "toy_endless");
-            running.kill().expect("the kernel hears it");
+            has_more_than_fits(&machine, &reader);
+            running.kill(ANSWERS.time()).expect("the kernel hears it");
             assert_eq!(running.wait().expect("it was running"), KILLED);
             let output = running.wait_with_output().expect("it was running");
             assert!(output.stdout.cut, "nobody says that it is cut");
@@ -524,16 +601,31 @@ fn kill_then_wait_with_unread_output() {
         }
     })
 }
-/// Somebody reads its output slowly, or goes on reading only after the kill. In each round, less of it is left then:
-/// from more than a pipe holds down to nothing. So the program waits for the reader, or it has ended by itself and its
+/// Reads in small pieces, until it has all of this or nothing more comes.
+fn in_pieces(from: &mut impl Read, got: &mut Vec<u8>) {
+    let mut piece = [0; 100];
+    while let Ok(len @ 1..) = from.read(&mut piece) {
+        got.extend_from_slice(&piece[..len])
+    }
+}
+/// The kill comes while somebody reads its output, or while they stand still. In each round, less of it is left then:
+/// from twice what a pipe holds down to nothing. So the program waits for the reader, or it has ended by itself and its
 /// last bytes wait, or all of it is in the pipe. In any case, what came is what it wrote, and if some is missing, the
 /// host says so.
+///
+/// The two wait for each other, so it doesn't matter how fast they are (#5491): whoever reads beside the kill has a third of
+/// the rest before it, and takes the last third only once the kernel has heard it.
+///
+/// **Whoever stands still** does so until the program's end is told. The host tries once more to write what fits, after the kill and before
+/// that. With a reader who goes on as soon as the kernel has heard the kill, all of it could still fit, and chance would say whether anything
+/// is lost. The pipe is full before the kill, so what is behind it is lost for certain, and at least one round has to say so.
 #[test]
-fn a_kill_beside_a_slow_reader() {
+fn a_kill_beside_a_reader() {
     alone(|| {
         let wanted = pages();
         let machine = machine();
-        for rest in (0..72_000).rev().step_by(1_000) {
+        let mut are_cut = 0;
+        for rest in (0..144_000).rev().step_by(2_000) {
             let running = machine.run(LaunchSpec {
                 stdout: Stdio::Piped,
                 ..program("toy_pages")
@@ -543,25 +635,25 @@ fn a_kill_beside_a_slow_reader() {
             let mut got = vec![0; wanted.len() - rest];
             reader.read_exact(&mut got).expect("it writes that much");
             // Meanwhile it writes as much as it can.
-            says(&machine, "toy_pages", &wanted);
-            let (goes, waits) = mpsc::channel();
+            fills(&machine, &reader, Some(rest));
+            let stands_still = rest / 2_000 % 2 == 0;
+            let (reads, is_reading) = mpsc::channel();
+            let (goes_on, may_go_on) = mpsc::channel();
             let reads = thread::spawn(move || {
-                waits.recv().expect("somebody says it");
-                let mut piece = [0; 100];
-                while let Ok(len @ 1..) = reader.read(&mut piece) {
-                    got.extend_from_slice(&piece[..len]);
-                    thread::yield_now()
-                }
+                let third = if stands_still { 0 } else { rest as u64 / 3 };
+                in_pieces(&mut reader.by_ref().take(third), &mut got);
+                reads.send(()).expect("somebody waits for it");
+                in_pieces(&mut reader.by_ref().take(third), &mut got);
+                may_go_on.recv().expect("somebody says it");
+                in_pieces(&mut reader, &mut got);
                 got
             });
-            let after = rest / 1_000 % 2 == 0;
-            if !after {
-                goes.send(()).expect("it waits");
+            is_reading.recv().expect("it gets there");
+            running.kill(ANSWERS.time()).expect("the kernel hears it");
+            if stands_still {
+                running.wait().expect("it was running");
             }
-            running.kill().expect("the kernel hears it");
-            if after {
-                goes.send(()).expect("it waits");
-            }
+            goes_on.send(()).expect("it waits");
             let output = running.wait_with_output().expect("it was running");
             let got = reads.join().expect("no panic");
             assert!(wanted.starts_with(&got), "something else came");
@@ -572,11 +664,17 @@ fn a_kill_beside_a_slow_reader() {
                 "some is missing in silence"
             );
             assert!([EXITED, KILLED].contains(&output.end), "{:?}", output.end);
+            are_cut += usize::from(stands_still && cut);
             eprintln!(
-                "CASE {:?} cut={cut} all={all} after={after}",
+                "CASE {:?} cut={cut} all={all} stands_still={stands_still}",
                 output.end.how
             );
         }
+        eprintln!("the end of the output was lost in {are_cut} rounds");
+        assert!(
+            are_cut > 0,
+            "no round has lost any output, or all did in silence"
+        );
         assert_eq!(left(&stop(machine)), NOTHING);
     })
 }
@@ -644,12 +742,14 @@ fn whoever_gives_up_hears_how_it_stood() {
         )]
         thread::sleep(time);
         let mut all = Vec::new();
-        machine.watched().gives_up(|said| all.push(said));
+        machine
+            .watched()
+            .gives_up(ANSWERS.time(), |said| all.push(said));
         let Ok([stood, cpus]) = <[_; 2]>::try_from(all) else {
             panic!("it says two things")
         };
         let times = time..begin.elapsed();
-        let wreck = machine.give_up().to_string();
+        let wreck = machine.give_up(ANSWERS.time()).to_string();
         Heard {
             stood,
             cpus,
@@ -739,12 +839,19 @@ fn whoever_gives_up_hears_how_it_stood() {
 fn a_kill_for_a_program_that_is_over() {
     alone(|| {
         let machine = machine();
-        let running = machine.run(program("toy_hello")).expect("a launch");
-        assert_eq!(running.wait().expect("it ends"), EXITED);
-        running.kill().expect("it's over already");
+        // One for each. The board remembers a kill, so a second one for the same program says nothing new.
+        let [first, second] = [(); 2].map(|()| {
+            let running = machine.run(program("toy_hello")).expect("a launch");
+            assert_eq!(running.wait().expect("it ends"), EXITED);
+            running
+        });
+        first.kill(ANSWERS.time()).expect("it's over already");
         assert_eq!(left(&stop(machine)), NOTHING);
-        running.kill().expect("it's over already");
-        assert_eq!(running.wait().expect("it has ended"), EXITED);
+        // There is no kernel any more that could answer.
+        second.kill(ANSWERS.time()).expect("it's over already");
+        for running in [first, second] {
+            assert_eq!(running.wait().expect("it has ended"), EXITED);
+        }
     })
 }
 /// The machine is to stop once its program has ended, and that never does.
@@ -756,14 +863,16 @@ fn a_kill_ends_the_grace() {
         // Or the kill may come first on a busy machine, and then it never started.
         running.loaded().expect("it has loaded");
         let other = machine.clone();
-        let stops = thread::spawn(|| machine.shutdown_counted(LIMIT.time() * 100));
+        let stops = thread::spawn(|| machine.shutdown_counted(LIMIT.time() * 100, ANSWERS.time()));
         // The kernel never sees this one, but the machine says when it takes no more.
         let too_long = || LaunchSpec::new(TOY, vec![0; 1 << 20]);
         until(&other, within(LIMIT.time() / 2), || {
             matches!(other.run(too_long()), Err(Error::Stopped))
         })
         .expect("it takes no more");
-        running.kill().expect("it can still be killed");
+        running
+            .kill(ANSWERS.time())
+            .expect("it can still be killed");
         let counts = stops.join().expect("no panic").expect("both CPUs halt");
         assert_eq!(left(&counts), NOTHING);
         assert_eq!(running.wait().expect("it has loaded"), KILLED);
@@ -862,7 +971,7 @@ fn a_storm_on_more_cpus_than_the_host_has() {
         storm(|which, n| in_a_storm(&machine, which, n));
         // Whoever has lost its reader may still run, and has to end by itself.
         let counts = machine
-            .shutdown_counted(LIMIT.time() * 100)
+            .shutdown_counted(LIMIT.time() * 100, ANSWERS.time())
             .expect("every CPU halts");
         assert_eq!(left(&counts), NOTHING);
     })
@@ -1114,7 +1223,7 @@ fn a_failed_start_doesnt_stand_in_line_behind_other_streams() {
                 .expect("launch waiting")
         });
         says_hello(&machine);
-        killed.kill().expect("kill waiting");
+        killed.kill(ANSWERS.time()).expect("kill waiting");
         let got = killed.wait();
         assert!(
             matches!(got, Err(Error::NotStarted(StartError::Killed))),
@@ -1154,7 +1263,7 @@ fn a_program_runs_beside_five_spinners_on_two_cpus() {
             says_hello(&machine);
         }
         for s in spinners {
-            s.kill().expect("the kernel hears it");
+            s.kill(ANSWERS.time()).expect("the kernel hears it");
             assert_eq!(s.wait().expect("it was running"), KILLED);
         }
         assert_eq!(left(&stop(machine)), NOTHING);

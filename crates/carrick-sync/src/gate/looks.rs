@@ -18,10 +18,6 @@ std::thread_local! {
     static INSERT_STEPS: Cell<usize> = const { Cell::new(0) };
     static LIST: DrainList = const { DrainList::new() };
 }
-/// Somebody has looked at one place in a queue.
-pub(crate) fn look() {
-    LOOKS.set(LOOKS.get() + 1)
-}
 /// Somebody compared one place during a sorted queue insertion.
 pub(crate) fn insert_step() {
     INSERT_STEPS.set(INSERT_STEPS.get() + 1);
@@ -79,8 +75,12 @@ unsafe impl Platform for Alone {
         unreachable!("somebody asks for a clock")
     }
     fn time_was_set(_: &Timers<Alone>, _: AlarmIs) {}
+    fn pauses_in_a_wait(_: &mut At<'_, Top>) {}
     fn try_again(_: u32) -> bool {
         false
+    }
+    fn looks_at_one() {
+        LOOKS.set(LOOKS.get() + 1)
     }
 }
 fn top() -> At<'static, Top> {
@@ -210,81 +210,128 @@ fn a_wake_of_one_looks_at_few() {
     assert_eq!(gone, 12);
 }
 
-/// A bucket that also has a per-gate turn, as the shipping futex table does. With nobody waiting for a turn, `is_over` is true when idle so
-/// a new sleeper walks past nobody.
-#[derive(Default)]
-struct TurnedBucket {
-    key: u32,
-    left: u32,
+/// A table's gate in small. Whoever waits for the turn stands before those who sleep, and only a walk gets at the sleepers.
+struct Turned {
     turn_held: bool,
-    turn_waiters: u32,
+    crowd: Crowd,
 }
-#[derive(Clone, Copy, Debug)]
-enum TurnedWant {
+impl Turned {
+    fn new() -> Turned {
+        Turned {
+            turn_held: false,
+            // SAFETY: nobody here takes it out of its state.
+            crowd: unsafe { Crowd::new() },
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Wants {
     Sleeps(u32),
     Turn,
 }
-impl State for TurnedBucket {
+impl State for Turned {
     type Shared = ();
-    type Want = TurnedWant;
+    type Want = Wants;
     type Got = ();
-    const NAME: &'static str = "a turned futex";
-    fn ready(&self, _: &(), want: &TurnedWant) -> bool {
-        match want {
-            TurnedWant::Turn => !self.turn_held && self.left == 0,
-            TurnedWant::Sleeps(key) => self.left > 0 && self.key == *key,
-        }
+    const NAME: &'static str = "a futex, or its turn";
+    fn crowd(&self) -> Option<&Crowd> {
+        Some(&self.crowd)
     }
-    fn take(&mut self, _: &(), want: &TurnedWant) {
-        match want {
-            TurnedWant::Turn => {
-                self.turn_held = true;
-                self.turn_waiters -= 1;
-            }
-            TurnedWant::Sleeps(_) => self.left -= 1,
+    fn stands_before(want: &Wants) -> bool {
+        *want == Wants::Turn
+    }
+    fn ready(&self, _: &(), want: &Wants) -> bool {
+        *want == Wants::Turn && !self.turn_held
+    }
+    fn take(&mut self, _: &(), want: &Wants) {
+        if *want == Wants::Turn {
+            self.turn_held = true
         }
     }
     fn is_over(&self) -> bool {
-        if self.left > 0 {
-            false
-        } else {
-            self.turn_held || self.turn_waiters == 0
-        }
+        self.turn_held
     }
 }
+type Table = Gate<Turned, ObjectL, Alone>;
+fn all_sleep(table: &Table) -> Kept<Vec<Sleeps<Turned, ObjectL>>> {
+    let all = Kept::new((0..MANY).map(|_| Sleeper::new()).collect::<Vec<_>>());
+    for one in all.iter() {
+        let sleeps = one.as_ref().waits(table, Wants::Sleeps(1));
+        assert!(sleeps, "nobody has woken it")
+    }
+    all
+}
 
-/// A thousand sleep at a turned futex. Each new sleeper and each idle hold walks past nobody when no caller waits for the turn.
+/// A thousand sleep in a table. Whoever comes looks at nobody, and whoever gives the turn on looks at the one who gets it.
 #[test]
-fn a_new_sleeper_walks_past_nobody() {
-    let futex: Kept<Gate<TurnedBucket, ObjectL, Alone>> =
-        Kept::new(Gate::new(TurnedBucket::default()));
-    let all: Vec<_> = (0..MANY).map(|_| Sleeper::new()).collect();
-    let all = Kept::new(all);
-    let on_the_way = looks(|| {
-        for one in all.iter() {
-            assert!(
-                one.as_ref().waits(&futex, TurnedWant::Sleeps(1)),
-                "nobody has woken it"
-            )
-        }
-    });
+fn nobody_looks_at_the_crowd() {
+    let table = Kept::new(Table::new(Turned::new()));
+    let mut all = None;
+    let on_the_way = looks(|| all = Some(all_sleep(&table)));
+    let all = all.expect("they sleep");
     assert_eq!(on_the_way, 0, "looks at others on the way to sleep");
-    let idle = looks(|| futex.with(&mut top(), |_, _| ()));
-    assert_eq!(idle, 0, "idle hold walks past nobody");
-    // When a turn is held and a turn waiter stands in line, releasing the turn wakes it.
-    let waiter = Kept::new(Sleeper::new());
-    futex.with(&mut top(), |b, _| {
-        b.turn_held = true;
-        b.turn_waiters = 1;
-    });
-    assert!(
-        waiter.as_ref().waits(&futex, TurnedWant::Turn),
-        "turn is held"
-    );
-    futex.with(&mut top(), |b, _| b.turn_held = false);
-    assert!(waiter.as_ref().goes(), "turn waiter was granted");
+    let idle = looks(|| table.with(&mut top(), |_, _| ()));
+    assert_eq!(idle, 0, "a hold that changes nothing looks at somebody");
+    let waits = Kept::new([Sleeper::new(), Sleeper::new()]);
+    table.with(&mut top(), |it, _| it.turn_held = true);
+    for one in waits.iter() {
+        assert!(one.as_ref().waits(&table, Wants::Turn), "somebody has it")
+    }
+    let held = looks(|| table.with(&mut top(), |_, _| ()));
+    assert_eq!(held, 0, "a hold that has no turn to give looks at the line");
+    for one in waits.iter() {
+        let n = looks(|| table.with(&mut top(), |it, _| it.turn_held = false));
+        assert_eq!(n, 1, "looks to give the turn on");
+        assert!(one.as_ref().goes(), "they get it in the order they came")
+    }
     all.iter().for_each(|one| one.is_told());
     assert_eq!(all.iter().filter(|one| one.as_ref().goes()).count(), 0);
+}
+
+/// Somebody wants the last one of a thousand. No hold looks at more than it may, and none looks at anybody twice, although the one where it
+/// would go on leaves each time.
+#[test]
+fn a_walk_goes_on_where_it_stopped() {
+    const AT_ONCE: u32 = 64;
+    let table = Kept::new(Table::new(Turned::new()));
+    // SAFETY: the gate goes last, when nobody waits any more.
+    let table: &'static Table = unsafe { &*ptr::from_ref(&*table) };
+    let all = all_sleep(table);
+    let last = Kept::new(Sleeper::new());
+    assert!(last.as_ref().waits(table, Wants::Sleeps(2)), "it sleeps");
+    let mut left = ToFind { wakes: 1, moves: 0 };
+    let (mut from, mut met, mut gone) = (Begins::AtTheFront, 0, Vec::new());
+    loop {
+        let mut end = Walked::NotAll;
+        let n = looks(|| {
+            end = table.hold_two(table, &mut top(), AT_ONCE, |both| {
+                both.walk(Side::One, from, &mut left, |_, want| match want {
+                    Wants::Sleeps(2) => Meets::This(*want),
+                    Wants::Sleeps(_) | Wants::Turn => Meets::NotThis,
+                })
+            })
+        });
+        assert!(n <= AT_ONCE, "one hold looks at {n}");
+        met += n;
+        if end == Walked::ToItsEnd {
+            break;
+        }
+        from = Begins::WhereItStopped;
+        let next = met as usize + gone.len();
+        assert!(next < MANY, "a walk gets no further");
+        gone.push(next);
+        let next = &all[next];
+        next.is_told();
+        assert!(!next.as_ref().goes(), "nobody has woken it")
+    }
+    assert_eq!(left, ToFind::default(), "it hasn't found the last one");
+    let looked_at = MANY + 1 - gone.len();
+    assert_eq!(met as usize, looked_at, "looks at each of them once");
+    assert!(last.as_ref().goes(), "it's woken");
+    for (_, one) in (all.iter().enumerate()).filter(|(nr, _)| !gone.contains(nr)) {
+        one.is_told();
+        assert!(!one.as_ref().goes(), "nobody has woken it")
+    }
 }
 
 /// A sorted queue stops at the first non-ready waiter even when 1,000 non-ready waiters sit behind it.
@@ -475,7 +522,7 @@ struct One<W> {
     is_told: bool,
 }
 /// Two gates and those who wait there, and the same once more as simple lists.
-struct Both<T: State, L: Spin> {
+struct TwoGates<T: State, L: Spin> {
     /// Each in a box of its own, because those who wait lead to it, and nobody else may borrow it alone meanwhile.
     gates: Kept<[Box<Gate<T, L, Alone>>; 2]>,
     all: Kept<Vec<Sleeps<T, L>>>,
@@ -484,12 +531,12 @@ struct Both<T: State, L: Spin> {
     out: Vec<(usize, bool)>,
     free: Vec<usize>,
 }
-impl<T: State, L: Spin> Both<T, L>
+impl<T: State, L: Spin> TwoGates<T, L>
 where
     T::Want: PartialEq,
 {
     fn new(state: impl Fn() -> T) -> Self {
-        Both {
+        TwoGates {
             gates: Kept::new([(); 2].map(|()| Box::new(Gate::new(state())))),
             all: Kept::new((0..FEW).map(|_| Sleeper::new()).collect()),
             lists: [Vec::new(), Vec::new()],
@@ -550,15 +597,7 @@ where
         pick: impl Fn(&T::Want) -> Option<T::Want>,
         behind: impl Fn(&[One<T::Want>], &T::Want) -> usize,
     ) {
-        let there = |_: &mut T| Ok::<_, Infallible>(());
-        let Ok((_, moved)) = self.gate(from).pulse_and_requeue(
-            self.gate(to),
-            &mut top(),
-            most,
-            there,
-            &pick,
-            |_| (),
-        );
+        let moved = (self.gate(from)).moves_some(self.gate(to), &mut top(), most, &pick);
         let mut n = 0;
         for one in self.lists[from].clone() {
             if n == most {
@@ -640,7 +679,7 @@ where
 fn clocks_do_as_a_list_does() {
     for seed in 0..12 {
         let mut random = Random(seed);
-        let mut both = Both::new(|| Clock::new(Ticks(0)));
+        let mut both = TwoGates::new(|| Clock::new(Ticks(0)));
         let mut now = [0, 0];
         // From many equal times to hardly any.
         let far = [3, 20, 1_000][seed as usize % 3];
@@ -685,7 +724,7 @@ fn clocks_do_as_a_list_does() {
 fn futexes_do_as_a_list_does() {
     for seed in 0..12 {
         let mut random = Random(seed);
-        let mut both = Both::<Bucket, ObjectL>::new(Bucket::default);
+        let mut both = TwoGates::<Bucket, ObjectL>::new(Bucket::default);
         let last = |list: &[One<u32>], _: &u32| list.len();
         for _ in 0..ROUNDS {
             let (at, key, most) = (
@@ -701,7 +740,10 @@ fn futexes_do_as_a_list_does() {
                 4 => both.is_told(at, &mut random),
                 5 => {
                     let (to, new) = (random.below(2) as usize, random.below(3) as u32);
-                    both.moves((at, to), most, |it| (*it == key).then_some(new), last)
+                    // It would meet those again whom it has just moved. A table that allows that has to know them.
+                    if (at, key) != (to, new) {
+                        both.moves((at, to), most, |it| (*it == key).then_some(new), last)
+                    }
                 }
                 _ => {
                     let (woken, mut n) = (wake(both.gate(at), key, most), 0);

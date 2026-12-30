@@ -17,6 +17,9 @@ carrick_wire::mistakes! {
     /// Somebody asks for tests of the kernel that ships, and they run with the one that checks itself. All are green.
     NobodyBootsWhatShips => ["carrick-bare host::tests::one_switch_says_which_kernel_a_test_boots"
         says "it isn't the one that ships"];
+    /// The kernel file that ships has the tables for tools on the host in it, which no machine loads.
+    TheTablesShipToo => ["carrick-ladder only_a_file_with_names_has_the_tables"
+        says "the file that ships has the tables"];
     /// A test that never ends doesn't say how far it got.
     NobodyCountsSteps => ["carrick-bare host::tests::whoever_never_ends_says_how_far_it_got"
         says "nobody hears how far it got"];
@@ -34,4 +37,10 @@ carrick_wire::mistakes! {
         "carrick-ladder whoever_comes_close_to_a_limit_says_so" says "a run close to its limit",
         "carrick-ladder alone::tests::a_test_close_to_its_limit_is_named" says "who is close",
         "carrick-ladder alone::tests::a_test_that_passes_can_warn" says "nobody hears who is close"];
+    /// `build_kernel_as` treats an empty `CARRICK_MISTAKES_PREBUILT_READ` as set, taking a stale kernel without cargo or lock.
+    BareEmptyEnvCountsAsSet => ["carrick-bare host::tests::empty_env_counts_as_unset"
+        says "empty env var must count as unset"];
+    /// `build_kernel` does not notice when called inside `alone`'s time limit (#5592).
+    BuildKernelInsideAlone => ["carrick-bare host::tests::build_kernel_inside_alone_is_refused"
+        says "build_kernel called inside alone()"];
 }

@@ -16,7 +16,7 @@ carrick_wire::mistakes! {
         says "2 wakes for one thread, and its CPU was asleep"];
     /// A thread is ready and no CPU sleeps. One is told all the same, though each looks for itself before it sleeps.
     WakesABusyCpu => ["carrick-ladder a_sleeping_cpu_is_woken_once"
-        says "1 wakes for one thread, and its CPU's alarm had woken that"];
+        says "1 wakes for one thread, and no CPU slept"];
     /// The same, but only if none of the others is about to look: each has a thread already.
     WakesACpuThatRuns => ["carrick-ladder a_sleeping_cpu_is_woken_once"
         says "1 wakes for one thread, and no CPU slept"];
@@ -46,6 +46,14 @@ carrick_wire::mistakes! {
         "carrick-ladder a_time_that_is_taken_back_keeps_nobody"
             says "the machine was over, and stayed until a time that nobody waits for",
         "carrick-ladder a_machine_stops_before_an_old_alarm" says "how the CPUs halted"];
+    /// Somebody wants memory, asks a CPU for its pocket, and sleeps. That one sleeps too, or is about to, and the last of them says that the
+    /// machine is over.
+    TheLastOneForgetsTheQuestion => [
+        "carrick-kernel sched::tests::it_isnt_over_while_a_question_is_out" says "0 will answer",
+        "carrick-kernel model::pockets::many::all_sleep_and_a_question_is_out"
+            says "the machine is over, and a CPU has the memory that a program waits for",
+        "carrick-kernel model::pockets::ships::all_sleep_and_a_question_is_out"
+            says "the machine is over, and a CPU has the memory that a program waits for"];
     /// The last CPU goes to sleep, and looks only at its own clock. Somebody still waits for a time on another one, and the
     /// machine seems over.
     OnlyItsOwnClockCounts => [
@@ -59,9 +67,9 @@ carrick_wire::mistakes! {
     /// The same, but the kernel thinks that it has moved the alarm. Only a clock shows that.
     AnEarlierAlarmIsOnlyNoted => ["carrick-ladder an_earlier_time_moves_the_alarm"
         says "an earlier time waited for the later alarm"];
-    /// The clock has let an object go, and the CPU sleeps before it has told it.
+    /// The clock has let an object go, and the CPU sleeps before it has told it. Its list isn't empty then, and the check before the sleep sees that.
     IdleSleepsOnErrands => ["carrick-ladder a_wait_ends_in_time_on_an_idle_cpu"
-        says "an object waits for nothing: it was granted, and it never ran"];
+        says "a CPU goes on, and memory is still on its way there"];
     /// An idle CPU keeps the last space that it had, and all its memory, though the process is long gone.
     IdleKeepsItsSpace => ["carrick-ladder an_idle_cpu_keeps_no_space" says "an idle CPU keeps a program's space"];
     /// A CPU takes a thread, and keeps the space of the one before it.
@@ -121,6 +129,10 @@ carrick_wire::mistakes! {
     IdleForgetsTheHost => ["carrick-ladder the_first_line" says "SLOT: the machine is over"];
     /// A CPU takes the replies, and only then clears the note that brought it there.
     LooksThenClears => ["carrick-ladder an_answer_as_its_cpu_rings_is_heard" says "nobody has heard the answer"];
+    /// A CPU looks whether somebody wants its pocket, and only then clears the note that brought it there.
+    AnswersThenClears => [
+        "carrick-kernel model::memory::many::a_pocket_holder_that_is_idle" says "a thread sleeps for ever",
+        "carrick-kernel model::memory::ships::a_pocket_holder_that_is_idle" says "a thread sleeps for ever"];
     /// A thread waits for a CPU, and the program that an interrupt has stopped goes on.
     ProgramKeepsItsCpu => [
         "carrick-ladder a_command_gets_a_cpu"
@@ -135,6 +147,10 @@ carrick_wire::mistakes! {
     LateAlarmsDontCount => [
         "carrick-ladder a_time_comes_before_its_alarm" says "it still sleeps, beside a program that computes",
         "carrick-ladder debts::the_clocks_wake_isnt_the_programs" says "wakes by one that has shown it"];
+    /// A test wants no slice to end, and an interrupt of the host still takes the CPU from a thread if another one is ready. So the threads
+    /// have another order now and then, and a run misses its place.
+    AnInterruptTakesTheCpu => ["carrick-ladder an_interrupt_takes_no_cpu_if_no_slice_ends"
+        says "no slice ends: CPUs that an interrupt has taken away"];
     /// A program gives way between any two steps, and nobody keeps its registers.
     GivesWayWithoutItsRegisters => ["carrick-ladder a_program_that_gives_way_keeps_its_registers"
         says "it has lost its number"];
@@ -382,4 +398,8 @@ carrick_wire::mistakes! {
     AnIdleCpuTakesItsAlarmBack => [
         "carrick-ladder threads::an_idle_cpu_keeps_its_alarm" says "alarms for 20 programs and as many sleeps",
         "carrick-ladder threads::a_pipe_writes_no_extra_alarm" says "pipe rounds write one alarm"];
+    /// A thread that is about to run, or gives its CPU away, looks from outside as if somebody had to wake it.
+    WhoeverIsBetweenSleeps => ["carrick-kernel sched::tests::a_thread_that_a_cpu_has_taken_doesnt_sleep" says "it is about to run"];
+    /// A thread gets a CPU, and nobody outside can see that. So a tool on the host takes a stack for whole that changed while it read it.
+    ATurnLeavesNoTrace => ["carrick-ladder a_turn_on_a_cpu_leaves_a_trace" says "a turn that nobody can see"];
 }

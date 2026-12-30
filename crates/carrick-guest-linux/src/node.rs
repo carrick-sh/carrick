@@ -8,16 +8,30 @@ use crate::{
     load::Loader,
     signal::{self, AtWait},
 };
+pub(crate) use carrick_files::Shown;
 use carrick_files::{
-    Attr, BadImage, FileEnd, FileId, Listed, Mark, Name, PlaceCalled, ReadEnd, TreeSize, Writable,
+    Asker, Attr, BadImage, FileEnd, FileId, Key, Listed, ListedEnd, MadeUp, Mark, Name,
+    PlaceCalled, ReadEnd, TreeSize, Writable,
 };
-use carrick_linux_abi::Errno;
+use carrick_kernel::WaitingIn;
+use carrick_linux_abi::{Errno, Pid, Tid};
 use carrick_mem::{
     AccessError, Bytes, ImageBytes, MemObject, Pooled, Ref, Sys, Transfer, UserRange,
 };
 use carrick_sync::{At, Current, Drain, Top, Until};
 use carrick_wire::{must, stop, wrong};
 use core::ops::ControlFlow;
+
+/// Context passed through [`Asker::who`] when generating a made-up file's text.
+///
+/// Carries the calling thread's PID/TID and its own active call registers so self-reads of
+/// `/proc/self/syscall` report the real `read`/`pread64`/`readv` call without inventing numbers.
+#[derive(Clone, Copy)]
+pub(crate) struct TextAsker {
+    pub(crate) pid: Pid,
+    pub(crate) tid: Tid,
+    pub(crate) call: WaitingIn,
+}
 
 /// A node in an image or filesystem whose waiting operations always honor fatal signals.
 #[repr(transparent)]
@@ -52,11 +66,71 @@ impl<S: Sys> Place<S> {
     pub(crate) fn node(&self) -> Node<S> {
         Node(self.0.node().clone())
     }
+    pub(crate) fn is_made(&self) -> bool {
+        self.0.node().is_made()
+    }
+    pub(crate) fn is_image(&self) -> bool {
+        self.0.node().is_image()
+    }
+    pub(crate) fn tree<T: MadeUp<S>>(&self) -> Option<(&T, Key)> {
+        self.0.node().tree::<T>()
+    }
+    /// Checks whether a made-up node still exists for `asks`.
+    pub(crate) fn alive<W: AtWait<S>>(
+        &self,
+        at: &mut W,
+        me: &LinuxThread<S>,
+        asks: carrick_files::Asks,
+    ) -> Result<(), NodeEnd> {
+        wait_file(at, me, |tok, asker, _until| {
+            self.0.node().alive(tok, asker, asks)
+        })
+    }
+    /// Generates the full text of a made-up file into `shown`, swapping atomically on success.
+    pub(crate) fn fill<W: AtWait<S>>(
+        &self,
+        at: &mut W,
+        me: &LinuxThread<S>,
+        call: WaitingIn,
+        shown: &mut Shown<S>,
+    ) -> Result<(), NodeEnd> {
+        let who = TextAsker {
+            pid: me.process.family.member.pid(),
+            tid: me.family.called.tid(),
+            call,
+        };
+        let mut non_wait = None;
+        let got = signal::wait_until_fatal(at, me, |at, _fatal| {
+            at.with_wait(|tok, current, _, _| {
+                let asker = Asker::new(current, &who);
+                match shown.fill(self.0.node(), tok, &asker) {
+                    Ok(()) => Ok(Some(())),
+                    Err(FileEnd::Ended(why)) => Err(why),
+                    Err(other) => {
+                        non_wait = Some(other);
+                        Ok(None)
+                    }
+                }
+            })
+        });
+        match got {
+            Ok(Some(())) => Ok(()),
+            Ok(None) => Err(NodeEnd::File(must(non_wait, "non-wait error recorded"))),
+            Err(early) => Err(NodeEnd::Early(early)),
+        }
+    }
     pub(crate) fn into_node(self) -> Node<S> {
         Node(self.0.into_node())
     }
     pub(crate) fn attr_by(&self, by: &mut impl Loader<S>) -> Result<Attr, FileEnd> {
         self.node().attr_by(by)
+    }
+    pub(crate) fn alive_by(
+        &self,
+        by: &mut impl Loader<S>,
+        asks: carrick_files::Asks,
+    ) -> Result<(), FileEnd> {
+        by.file_wait(|at, asker, _| self.0.node().alive(at, asker, asks))
     }
     pub(crate) fn target_by(&self, by: &mut impl Loader<S>) -> Result<Bytes<S>, FileEnd> {
         self.node().target_by(by)
@@ -90,8 +164,8 @@ impl<S: Sys> Place<S> {
         at: &mut W,
         me: &LinuxThread<S>,
     ) -> Result<Node<S>, NodeEnd> {
-        wait_file(at, me, |tok, current, until| {
-            self.0.node().parent(tok, current, until).map(Node)
+        wait_file(at, me, |tok, asker, until| {
+            self.0.node().parent(tok, asker, until).map(Node)
         })
     }
     pub(crate) fn list<W: AtWait<S>, B>(
@@ -100,7 +174,7 @@ impl<S: Sys> Place<S> {
         me: &LinuxThread<S>,
         after: Mark,
         each: impl FnMut(&mut At<'_, W::Level>, &Current<'_, S>, Listed<'_>) -> ControlFlow<B>,
-    ) -> Result<ControlFlow<B>, NodeEnd> {
+    ) -> Result<ListedEnd<B>, NodeEnd> {
         self.node().list(at, me, after, each)
     }
     /// Bare: byte offset into the file, and count of bytes read.
@@ -127,16 +201,17 @@ impl<S: Sys> Mounts<S> {
     pub(crate) fn new(root: Node<S>, writable: Writable) -> Self {
         Mounts(carrick_files::Mounts::new(root.0, writable))
     }
-    #[cfg(test)]
     pub(crate) fn mount(
         &mut self,
         at: &mut At<'_, impl carrick_sync::MayAllocate>,
         parent: Place<S>,
         name: Name<'_>,
+        covered: Option<&Node<S>>,
         root: Node<S>,
         writable: Writable,
     ) -> Result<carrick_files::MountNr, carrick_files::MountError> {
-        self.0.mount(at, parent.0, name, root.0, writable)
+        self.0
+            .mount(at, parent.0, name, covered.map(|n| &n.0), root.0, writable)
     }
     pub(crate) fn root(&self) -> Place<S> {
         Place(self.0.root())
@@ -197,6 +272,8 @@ impl NodeEnd {
             NodeEnd::File(FileEnd::NoMemory) => Errno::ENOMEM.into(),
             NodeEnd::File(FileEnd::Damaged) => Errno::EIO.into(),
             NodeEnd::File(FileEnd::OtherKind) => other_kind.into(),
+            NodeEnd::File(FileEnd::Gone) => Errno::ESRCH.into(),
+            NodeEnd::File(FileEnd::Perm) => Errno::EPERM.into(),
             NodeEnd::File(FileEnd::Ended(_)) => stop("wait_until_fatal handles Ended"),
         }
     }
@@ -219,20 +296,21 @@ fn until_for_file(until: Until) -> Until {
 fn wait_file<S: Sys, W: AtWait<S>, T>(
     at: &mut W,
     me: &LinuxThread<S>,
-    mut op: impl FnMut(&mut At<'_, W::Level>, &Current<'_, S>, Until) -> Result<T, FileEnd>,
+    mut op: impl FnMut(&mut At<'_, W::Level>, &Asker<'_, S>, Until) -> Result<T, FileEnd>,
 ) -> Result<T, NodeEnd> {
     let mut non_wait = None;
     let got = signal::wait_until_fatal(at, me, |at, fatal| {
-        at.with_wait(
-            |tok, current, _, _| match op(tok, current, until_for_file(fatal.until())) {
+        at.with_wait(|tok, current, _, _| {
+            let asker = Asker::new(current, me);
+            match op(tok, &asker, until_for_file(fatal.until())) {
                 Ok(val) => Ok(Some(val)),
                 Err(FileEnd::Ended(why)) => Err(why),
                 Err(other) => {
                     non_wait = Some(other);
                     Ok(None)
                 }
-            },
-        )
+            }
+        })
     });
     match got {
         Ok(Some(val)) => Ok(val),
@@ -261,17 +339,15 @@ impl<S: Sys> Node<S> {
         at: &mut W,
         me: &LinuxThread<S>,
     ) -> Result<Attr, NodeEnd> {
-        wait_file(at, me, |tok, current, until| {
-            self.0.attr(tok, current, until)
-        })
+        wait_file(at, me, |tok, asker, until| self.0.attr(tok, asker, until))
     }
     pub(crate) fn whole_tree<W: AtWait<S>>(
         &self,
         at: &mut W,
         me: &LinuxThread<S>,
     ) -> Result<TreeSize, NodeEnd> {
-        wait_file(at, me, |tok, current, until| {
-            self.0.whole_tree(tok, current, until)
+        wait_file(at, me, |tok, asker, until| {
+            self.0.whole_tree(tok, asker.me, until)
         })
     }
     pub(crate) fn target<W: AtWait<S>>(
@@ -279,9 +355,7 @@ impl<S: Sys> Node<S> {
         at: &mut W,
         me: &LinuxThread<S>,
     ) -> Result<Bytes<S>, NodeEnd> {
-        wait_file(at, me, |tok, current, until| {
-            self.0.target(tok, current, until)
-        })
+        wait_file(at, me, |tok, asker, until| self.0.target(tok, asker, until))
     }
     /// `Ended` only comes before anything has been handed out, so retrying from `after` after a
     /// caught signal never yields a name twice.
@@ -291,10 +365,10 @@ impl<S: Sys> Node<S> {
         me: &LinuxThread<S>,
         after: Mark,
         mut each: impl FnMut(&mut At<'_, W::Level>, &Current<'_, S>, Listed<'_>) -> ControlFlow<B>,
-    ) -> Result<ControlFlow<B>, NodeEnd> {
-        wait_file(at, me, |tok, current, until| {
-            self.0.list(tok, current, after, until, |tok, one| {
-                each(tok, current, one)
+    ) -> Result<ListedEnd<B>, NodeEnd> {
+        wait_file(at, me, |tok, asker, until| {
+            self.0.list(tok, asker, after, until, |tok, one| {
+                each(tok, asker.me, one)
             })
         })
     }
@@ -347,6 +421,9 @@ impl<S: Sys> Node<S> {
         from: u64,
         into: &mut [u8],
     ) -> Result<usize, FileEnd> {
-        by.file_wait(|at, me, until| self.0.look_at(at, me, from, into, until_for_file(until)))
+        by.file_wait(|at, asker, until| {
+            self.0
+                .look_at(at, asker.me, from, into, until_for_file(until))
+        })
     }
 }

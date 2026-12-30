@@ -1,10 +1,16 @@
 //! What a personality supplies. Each thread and each process carries its own object, so two kinds
 //! run side by side, and there is no "which kind" to ask.
-use crate::{AllIdle, Cx, Exiting, Finding, LastOut, StallReport, Stream, random::Random};
+use crate::{
+    AllIdle, ClockFace, ClockPage, ClockPages, Cx, Exiting, Finding, LastOut, Secret, StallReport,
+    Stream, random::Random,
+};
 use carrick_arch::{Access, Cause, Trap, UserFault, UserVa};
-use carrick_mem::{Bytes, ImageBytes, NoAccess, NoMemory, Ref, Sys};
+use carrick_mem::{Bytes, ImageBytes, NoAccess, Ref, Sys, TakeError};
 use carrick_sync::{Alerts, At, Top};
-use carrick_wire::{Cursor, End, MAX_PERSONALITIES, PersonalityName, StartError, must, wrong};
+use carrick_wire::{
+    Atomics, Cursor, End, MAX_PERSONALITIES, PersonalityName, StartError, must, wrong,
+};
+use core::num::NonZeroU64;
 
 pub trait ThreadRole<S: Sys>: Send + Sync {
     /// The first thread of a launch is there, and will load its program next. That may take long, because [`load`](Self::load)
@@ -69,10 +75,18 @@ pub trait ProcessRole<S: Sys>: Send + Sync {
     /// Checks the process's own laws while every CPU is idle, and shows what waits and is its alone.
     fn audit(&self, idle: &mut AllIdle<'_, S>) -> Result<(), Finding>;
     fn describe(&self, out: &mut StallReport);
+    /// The page in which its program reads the time, from [`Kinds::clock_pages`]. All programs of a container that have one have the same, and
+    /// nothing is promised between the pages of two containers. The core asks once, when the process is made, so a copy of
+    /// the process is asked too.
+    ///
+    /// Nobody notes a moment for a container that has no page yet. So either a container's first process has one, or no process does that hears
+    /// of a time before the first page is there: a later one could show less than such a process has heard.
+    fn clock_page(&self) -> Option<Ref<ClockPage<S>>> {
+        None
+    }
 }
 
 pub trait Personality<S: Sys>: Send + Sync {
-    fn name(&self) -> PersonalityName;
     /// It lives as long as the machine, so its pools and tables do too.
     ///
     /// The launch can still fail after this, and then no thread ever comes that could call
@@ -85,41 +99,153 @@ pub trait Personality<S: Sys>: Send + Sync {
     fn audit(&self, idle: &mut AllIdle<'_, S>) -> Result<(), Finding>;
 }
 
+/// What a launch asks for, and what a kernel file says it has. A kind of personality has one name, and it stands nowhere else.
+pub trait Named {
+    const NAME: PersonalityName;
+}
+/// A personality that a kernel file can name: [`kernel!`](crate::kernel).
+///
+/// It only makes one of itself. [`Kinds::link`] adds that, so the kernel has just what the file names:
+///
+/// ```
+/// # use carrick_kernel::{AllIdle, Finding, Kinds, Launch, Linked, Named, Personality, Roles};
+/// # use carrick_mem::{Sys, TakeError};
+/// # use carrick_sync::{At, Top};
+/// # use carrick_wire::{PersonalityName, StartError};
+/// # struct Mine;
+/// # impl Named for Mine { const NAME: PersonalityName = PersonalityName::of(b"mine"); }
+/// # impl<S: Sys> Personality<S> for Mine {
+/// #     fn admit(&'static self, _: &mut At<'_, Top>, _: &Launch<S>) -> Result<Roles<S>, StartError> { todo!() }
+/// #     fn audit(&self, _: &mut AllIdle<'_, S>) -> Result<(), Finding> { todo!() }
+/// # }
+/// impl<S: Sys> Linked<S> for Mine {
+///     fn make(kinds: &Kinds<S>, at: &mut At<'_, Top>) -> Result<Self, TakeError> {
+///         Ok(Mine)
+///     }
+/// }
+/// ```
+/// It can't add another one:
+/// ```compile_fail,E0596
+/// # use carrick_kernel::{AllIdle, Finding, Kinds, Launch, Linked, Named, Personality, Roles};
+/// # use carrick_mem::{Sys, TakeError};
+/// # use carrick_sync::{At, Top};
+/// # use carrick_wire::{PersonalityName, StartError};
+/// # struct Mine;
+/// # impl Named for Mine { const NAME: PersonalityName = PersonalityName::of(b"mine"); }
+/// # impl<S: Sys> Personality<S> for Mine {
+/// #     fn admit(&'static self, _: &mut At<'_, Top>, _: &Launch<S>) -> Result<Roles<S>, StartError> { todo!() }
+/// #     fn audit(&self, _: &mut AllIdle<'_, S>) -> Result<(), Finding> { todo!() }
+/// # }
+/// impl<S: Sys> Linked<S> for Mine {
+///     fn make(kinds: &Kinds<S>, at: &mut At<'_, Top>) -> Result<Self, TakeError> {
+///         kinds.add(at, Mine)?;
+///         Ok(Mine)
+///     }
+/// }
+/// ```
+/// And it can't say that all went well without one:
+/// ```compile_fail,E0308
+/// # use carrick_kernel::{AllIdle, Finding, Kinds, Launch, Linked, Named, Personality, Roles};
+/// # use carrick_mem::{Sys, TakeError};
+/// # use carrick_sync::{At, Top};
+/// # use carrick_wire::{PersonalityName, StartError};
+/// # struct Mine;
+/// # impl Named for Mine { const NAME: PersonalityName = PersonalityName::of(b"mine"); }
+/// # impl<S: Sys> Personality<S> for Mine {
+/// #     fn admit(&'static self, _: &mut At<'_, Top>, _: &Launch<S>) -> Result<Roles<S>, StartError> { todo!() }
+/// #     fn audit(&self, _: &mut AllIdle<'_, S>) -> Result<(), Finding> { todo!() }
+/// # }
+/// impl<S: Sys> Linked<S> for Mine {
+///     fn make(kinds: &Kinds<S>, at: &mut At<'_, Top>) -> Result<Self, TakeError> {
+///         Ok(())
+///     }
+/// }
+/// ```
+pub trait Linked<S: Sys>: Personality<S> + Named + Sized + 'static {
+    /// Makes it, with whatever it needs.
+    ///
+    /// # Errors
+    /// If there is no memory.
+    fn make(kinds: &Kinds<S>, at: &mut At<'_, Top>) -> Result<Self, TakeError>;
+}
+
+struct Kind<S: Sys> {
+    name: PersonalityName,
+    personality: &'static dyn Personality<S>,
+}
 /// The personalities in one kernel file.
 pub struct Kinds<S: Sys> {
-    kinds: [Option<&'static dyn Personality<S>>; MAX_PERSONALITIES],
+    kinds: [Option<Kind<S>>; MAX_PERSONALITIES],
     random: &'static Random<S>,
+    /// Bare: so many ticks has a second.
+    hz: NonZeroU64,
 }
 impl<S: Sys> Kinds<S> {
-    pub(crate) fn new(random: &'static Random<S>) -> Self {
+    /// Bare: so many ticks has a second.
+    pub(crate) fn new(random: &'static Random<S>, hz: NonZeroU64) -> Self {
         Kinds {
-            kinds: [None; MAX_PERSONALITIES],
+            kinds: [const { None }; MAX_PERSONALITIES],
             random,
+            hz,
         }
     }
+    /// Pages in which programs read the time, for a personality whose programs do. Its processes say so:
+    /// [`ProcessRole::clock_page`]. Without one, nobody ever pays for it.
+    pub fn clock_pages<F: ClockFace + Atomics + 'static>(&self) -> ClockPages<S, F> {
+        ClockPages::new(self.hz)
+    }
     /// For a personality that needs a secret of its own from the start. As [`Kernel::random`](crate::Kernel::random), which isn't there yet.
-    ///
-    /// Bare: random bits.
-    pub fn random(&self, at: &mut At<'_, Top>) -> [u64; 2] {
+    pub fn random(&self, at: &mut At<'_, Top>) -> Secret {
         let mut bytes = [0; 16];
         self.random.fill(at, &mut bytes);
-        must(Cursor::new(&bytes).take(), "as long as both numbers")
+        Secret::new(must(Cursor::new(&bytes).take(), "as long as both numbers"))
     }
     pub(crate) fn find(&self, name: PersonalityName) -> Option<&'static dyn Personality<S>> {
-        self.each().find(|kind| kind.name() == name)
+        let mut kinds = self.kinds.iter().flatten();
+        kinds
+            .find(|kind| kind.name == name)
+            .map(|kind| kind.personality)
     }
     pub(crate) fn each(&self) -> impl Iterator<Item = &'static dyn Personality<S>> {
-        self.kinds.iter().copied().flatten()
+        self.kinds.iter().flatten().map(|kind| kind.personality)
     }
-    /// Keeps it for ever.
-    pub fn add<P: Personality<S> + 'static>(
+    /// What a kernel file does with each type that it names.
+    ///
+    /// # Errors
+    /// If there is no memory.
+    ///
+    /// On a stack frame of its own, or whoever makes the kernel would have room for all of a large personality beside its own parts
+    /// (STACK).
+    #[inline(never)]
+    pub fn link<P: Linked<S>>(&mut self, at: &mut At<'_, Top>) -> Result<(), TakeError> {
+        let made = P::make(self, at);
+        self.keep(at, made)
+    }
+    /// Keeps it for ever. Whoever launches a program finds it by its [`NAME`](Named::NAME).
+    pub fn add<P: Personality<S> + Named + 'static>(
         &mut self,
         at: &mut At<'_, Top>,
         p: P,
-    ) -> Result<(), NoMemory> {
+    ) -> Result<(), TakeError> {
+        self.keep(at, Ok(p))
+    }
+    /// A function of its own, and it takes the answer as it came: Linux is large, and each time that it moves, it needs room on the stack
+    /// once more.
+    #[inline(never)]
+    fn keep<P: Personality<S> + Named + 'static>(
+        &mut self,
+        at: &mut At<'_, Top>,
+        made: Result<P, TakeError>,
+    ) -> Result<(), TakeError> {
+        let first = self.kinds.first().and_then(|kind| kind.as_ref());
+        let name = match first {
+            Some(first) if wrong!(TheSecondKindHasTheFirstName) => first.name,
+            Some(_) | None => P::NAME,
+        };
         let place = self.kinds.iter_mut().find(|place| place.is_none());
         let place = must(place, "a kernel file has too many personalities");
-        *place = Some(S::memory().keep(at, p)?);
+        let personality = S::memory().keep(at, made?)?;
+        *place = Some(Kind { name, personality });
         Ok(())
     }
 }

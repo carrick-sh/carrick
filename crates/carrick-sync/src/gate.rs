@@ -1,9 +1,9 @@
 //! A piece of state, its lock and its waiters (GATE). Whoever changes the state hands each waiter
 //! its result in the same lock hold.
 use crate::{
-    AlarmIs, Alerts, At, Current, Drain, Ended, Killed, Level, Locked, MayAllocate, MaySleep,
-    MayWaitForever, Node, Observer, Platform, Spin, Ticks, TimerL, Top, Waits, Word, check,
-    list::{Place, Queue, Who},
+    AlarmIs, Alerts, At, Current, Drain, Ended, Keep, Killed, Level, Locked, MayAllocate, MaySleep,
+    MayWaitForever, Node, Observer, Owed, Platform, Spin, Ticks, TimerL, Top, Waits, Word, check,
+    list::{Crowd, Place, Queue, Who},
     must, stop,
     word::{Source, say},
     wrong,
@@ -60,6 +60,8 @@ pub trait State: Send + 'static {
     const NAME: &'static str;
     /// Nobody overtakes the first waiter.
     const FIFO: bool = false;
+    /// It says that a time is over. An object waits for that with [`Timers::enrol_timer`], and no other way builds.
+    const TELLS_THE_TIME: bool = false;
     /// Waiters are kept ordered by [`Self::cmp_want`], so `settle` stops at the first non-ready
     /// waiter without blocking later-arriving ready waiters in `may_go`.
     const SORTED: bool = false;
@@ -82,6 +84,12 @@ pub trait State: Send + 'static {
     fn ready_for_audit(&self, shared: &Self::Shared, want: &Self::Want) -> bool {
         self.ready(shared, want)
     }
+    /// Somebody waits for this from now on, in the hold in which they line up. True if that has changed something, so that somebody else may
+    /// go: whoever fetches what they wait for sleeps at the same gate. **Never true for nothing:** the gate then looks at its whole queue, and
+    /// that costs the square of its length if everybody who lines up says so.
+    fn comes(&mut self, _want: &Self::Want) -> bool {
+        false
+    }
     /// Nobody who still waits can be `ready` any more, whatever it wants. Then nobody looks at the rest of the queue.
     /// Only builds with debug assertions notice a state that says it too early; in others it is a silent lost wake-up.
     fn is_over(&self) -> bool {
@@ -93,6 +101,18 @@ pub trait State: Send + 'static {
     /// Only threads can wait for such a state, each for this alone. Nobody can be moved to another gate. And nobody overtakes the first
     /// one ([`FIFO`](State::FIFO)), because without an order nobody is the first.
     const KNOWS_ITS_LINE: bool = false;
+    /// Some of those who wait here stand before all others: whoever [`stands_before`](State::stands_before). The others are its crowd. Nobody
+    /// in the crowd is ever `ready`: only a [walk](Both::walk) gets at them. So nobody else looks at them either, however many they are.
+    ///
+    /// Such a state has a [`Crowd`] and lends it here, always the same one. The gate keeps in it where the crowd begins. So no other gate pays
+    /// for that: there is one in each container, process and stream, and its size decides which piece of the heap they need.
+    fn crowd(&self) -> Option<&Crowd> {
+        None
+    }
+    /// Whoever wants this stands behind those who came before with such a want, and before the crowd.
+    fn stands_before(_want: &Self::Want) -> bool {
+        false
+    }
     /// So many are in the queue, if it [knows its line](State::KNOWS_ITS_LINE). A test build counts them at the end of each hold.
     fn in_line(&self) -> u32 {
         0
@@ -110,7 +130,9 @@ pub(crate) const fn has_no_line<T: State>() {
 /// A state whose waiters never wait for a program or the host.
 pub trait Prompt: State {}
 /// A state for which somebody may wait who has what others need promptly, although a program may have to end first. That's all right only
-/// because a kill ends the wait: [`Gate::wait_unless_killed`]. If it knows its line, no other wait for it builds.
+/// because a kill ends the wait: [`Gate::wait_unless_killed`]. If it knows its line, whoever waits has to join that in the hold that
+/// enrols it. So only the waits that run something of the caller's in there build: this one, [`Gate::wait_unless`] and
+/// [`Gate::wait_with`].
 pub trait UnlessKilled: State {}
 
 /// The deadline is absolute, so waiting again after an interruption doesn't start it over.
@@ -196,7 +218,8 @@ impl<T: State, L: Spin, P: Platform> Waiting<T, L, P> {
         T::FIFO && self.queue.first().is_some_and(|f| ptr::eq(f, place))
     }
 
-    /// Joins the queue: sorted by deadline for [`Clock`], and at the back for everything else.
+    /// Joins the queue: sorted by deadline for [`Clock`], and at the back for everything else. True if somebody else may go because of that:
+    /// [`State::comes`]. Every hold settles at its end, so only [`hold_raw`](Gate::hold_raw) needs to know.
     ///
     /// # Safety
     /// `place` is the caller's own and in no queue, and neither moves nor goes away until it has left
@@ -207,7 +230,7 @@ impl<T: State, L: Spin, P: Platform> Waiting<T, L, P> {
         place: &Place<T, L, P>,
         who: Who<T, L, P>,
         want: T::Want,
-    ) {
+    ) -> bool {
         if let Who::Thread(word, _) = who {
             // SAFETY: the caller's.
             unsafe { (*word).remember(place) }
@@ -217,6 +240,7 @@ impl<T: State, L: Spin, P: Platform> Waiting<T, L, P> {
         unsafe { place.inner(|i| i.waiter = Some((who, want))) };
         // SAFETY: the caller's.
         unsafe { self.link(home, place, want) }
+        self.state.comes(&want)
     }
     /// The same where it says.
     ///
@@ -233,7 +257,8 @@ impl<T: State, L: Spin, P: Platform> Waiting<T, L, P> {
         let who = Who::Thread(word, Source::Gate);
         if stand == Stand::InLine {
             // SAFETY: the caller's.
-            return unsafe { self.queue_up(home, place, who, want) };
+            unsafe { self.queue_up(home, place, who, want) };
+            return;
         }
         check(
             self.beside.is_none() || wrong!(ASecondOneBesideTheQueue),
@@ -243,7 +268,8 @@ impl<T: State, L: Spin, P: Platform> Waiting<T, L, P> {
         place.move_to(home);
         // SAFETY: the caller's.
         unsafe { place.inner(|i| i.waiter = Some((who, want))) };
-        self.beside = Some(place.into())
+        self.beside = Some(place.into());
+        self.state.comes(&want);
     }
     /// Somebody was about to wait, and is told something else. It has said already that it comes.
     fn refuses<G>(&mut self, shared: &T::Shared, want: &T::Want, due: Alerts) -> First<G> {
@@ -267,7 +293,7 @@ impl<T: State, L: Spin, P: Platform> Waiting<T, L, P> {
         // SAFETY: the caller's.
         let (is_there, waiter) = unsafe { place.inner(|i| (i.linked, i.waiter)) };
         // SAFETY: the caller's.
-        unsafe { self.queue.unlink(place) };
+        unsafe { self.queue.unlink(place, self.state.crowd()) };
         if !T::KNOWS_ITS_LINE || !is_there {
             return was_first;
         }
@@ -356,16 +382,22 @@ impl<T: State, L: Spin, P: Platform> Waiting<T, L, P> {
             };
             // SAFETY: the caller's.
             unsafe { self.queue.insert_after(prev, place) };
+        } else if let Some(crowd) = self.state.crowd()
+            && T::stands_before(&want)
+            && !wrong!(TheLineIsBehindTheCrowd)
+        {
+            // SAFETY: the caller's.
+            unsafe { self.queue.push_before_the_crowd(place, crowd) };
         } else {
             // SAFETY: the caller's.
-            unsafe { self.queue.push(place) };
+            unsafe { self.queue.push(place, self.state.crowd()) };
         }
     }
     /// # Safety
     /// `place` isn't in another gate's queue.
     pub(crate) unsafe fn leave(&mut self, place: &Place<T, L, P>) {
         // SAFETY: the caller's.
-        unsafe { self.queue.unlink(place) }
+        unsafe { self.queue.unlink(place, self.state.crowd()) }
     }
     /// True if `place` is linked in this gate's queue. Only compares pointers.
     pub(crate) fn has(&self, place: &Place<T, L, P>) -> bool {
@@ -424,8 +456,12 @@ impl<T: State, L: Spin, P: Platform> Waiting<T, L, P> {
             let mut next = self.queue.first();
             while let Some(place) = next
                 && !(changed && self.is_over())
+                && !self
+                    .state
+                    .crowd()
+                    .is_some_and(|crowd| crowd.begins_at(place))
             {
-                look!();
+                P::looks_at_one();
                 next = self.queue.after(place);
                 // SAFETY: we hold the lock, and it is in our queue.
                 let (who, want) = unsafe { place.waiter() };
@@ -444,61 +480,90 @@ impl<T: State, L: Spin, P: Platform> Waiting<T, L, P> {
                 if wrong!(SettleSkipsAnObject) && matches!(who, Who::Object(_)) {
                     continue;
                 }
-                let is_first = self.queue.first().is_some_and(|f| ptr::eq(f, place));
-                let stood = if is_first && !wrong!(WhoIsPassedOverStoodBehind) {
-                    Stood::First
-                } else {
-                    Stood::Behind
-                };
-                // SAFETY: as above. It has gone, whoever decided so.
-                unsafe { self.queue.unlink(place) };
-                match who {
-                    // SAFETY: a thread in our queue is in its wait. It can't end before it has had
-                    // our lock.
-                    Who::Thread(word, source) => match unsafe { (*word).claim(source) } {
-                        #[cfg(carrick_planted)]
-                        true if wrong!(GrantOutsideLock) => self.owed = Some(place.into()),
-                        true => {
-                            if self.queue.is_empty() && wrong!(ParkedClearedBeforeLastGrant) {
-                                self.state.leave_hold(shared, Line::Empty);
-                            }
-                            let got = self.state.take(shared, &want);
-                            // SAFETY: as above.
-                            unsafe { place.inner(|i| i.got = Some(got)) };
-                            changed = true;
-                        }
-                        #[cfg(carrick_planted)]
-                        false if wrong!(TakeBeforeClaim) => drop(self.state.take(shared, &want)),
-                        // Something else ended its wait. For a plain wait it is on its way here to leave,
-                        // so the wake skips it and moves on to the next sleeper. For a `wait_with_rearm`
-                        // wait it may re-arm in place, so grant and count it (a re-armable sleeper that
-                        // has just been killed while still queued therefore uses up a wake; both orders
-                        // — woken first, then killed — are valid).
-                        false => {
-                            // SAFETY: we hold the lock, and `place` stays valid until the thread leaves.
-                            if unsafe { place.is_rearmable() } && !wrong!(WakeSkipsRearmable) {
-                                let got = self.state.take(shared, &want);
-                                // SAFETY: as above.
-                                unsafe { place.inner(|i| i.got = Some(got)) };
-                                changed = true;
-                            } else if T::KNOWS_ITS_LINE && !wrong!(ADeadOneIsSkippedInSilence) {
-                                self.state.left(shared, &want, stood);
-                                changed = true
-                            }
-                        }
-                    },
-                    Who::Object(node) => {
-                        let got = self.state.take(shared, &want);
-                        // SAFETY: a node in our queue holds a count on its owner. After this, the
-                        // object may run on another CPU, and be gone.
-                        unsafe { Node::grant(node, at, got) };
-                        changed = true;
-                    }
-                }
+                // SAFETY: it is in our queue. If it's an object's, nobody uses `place` after this.
+                changed |= unsafe { self.goes(shared, at, place.into()) }
             }
             // A `take` can let somebody else go, and so can a `left`.
             if !changed || wrong!(OnePass) {
                 break;
+            }
+        }
+    }
+    /// Whoever waits in `place`, in this queue, leaves it with what it wants. False if something else had ended its wait before, and so
+    /// nothing has changed for anybody.
+    ///
+    /// An object's place is in the object. After the grant that may run on another CPU, and be gone before we have returned. A reference
+    /// among the arguments would have to stay valid until then. So this gets a pointer, as [`Node::grant`] does.
+    ///
+    /// # Safety
+    /// `place` is in this queue. The caller uses it no more if an object waits there.
+    unsafe fn goes(
+        &mut self,
+        shared: &T::Shared,
+        at: &mut At<'_, L>,
+        place: ptr::NonNull<Place<T, L, P>>,
+    ) -> bool {
+        // SAFETY: we hold the lock, and it is in our queue. This is a local, and nothing below uses it after a grant.
+        let place = unsafe { place.as_ref() };
+        // SAFETY: as above.
+        let (who, want) = unsafe { place.waiter() };
+        let is_first = self.queue.first().is_some_and(|f| ptr::eq(f, place));
+        let stood = if is_first && !wrong!(WhoIsPassedOverStoodBehind) {
+            Stood::First
+        } else {
+            Stood::Behind
+        };
+        // SAFETY: as above. It has gone, whoever decided so.
+        unsafe { self.queue.unlink(place, self.state.crowd()) };
+        match who {
+            // SAFETY: a thread in our queue is in its wait. It can't end before it has had
+            // our lock.
+            Who::Thread(word, source) => match unsafe { (*word).claim(source) } {
+                #[cfg(carrick_planted)]
+                true if wrong!(GrantOutsideLock) => {
+                    self.owed = Some(place.into());
+                    false
+                }
+                true => {
+                    if self.queue.is_empty() && wrong!(ParkedClearedBeforeLastGrant) {
+                        self.state.leave_hold(shared, Line::Empty);
+                    }
+                    let got = self.state.take(shared, &want);
+                    // SAFETY: as above.
+                    unsafe { place.inner(|i| i.got = Some(got)) };
+                    true
+                }
+                #[cfg(carrick_planted)]
+                false if wrong!(TakeBeforeClaim) => {
+                    drop(self.state.take(shared, &want));
+                    false
+                }
+                // Something else ended its wait. For a plain wait it is on its way here to leave,
+                // so the wake skips it and moves on to the next sleeper. For a `wait_with_rearm`
+                // wait it may re-arm in place, so grant and count it (a re-armable sleeper that
+                // has just been killed while still queued therefore uses up a wake; both orders
+                // — woken first, then killed — are valid).
+                false => {
+                    // SAFETY: we hold the lock, and `place` stays valid until the thread leaves.
+                    if unsafe { place.is_rearmable() } && !wrong!(WakeSkipsRearmable) {
+                        let got = self.state.take(shared, &want);
+                        // SAFETY: as above.
+                        unsafe { place.inner(|i| i.got = Some(got)) };
+                        !wrong!(WakeDoesntCountRearmable)
+                    } else if T::KNOWS_ITS_LINE && !wrong!(ADeadOneIsSkippedInSilence) {
+                        self.state.left(shared, &want, stood);
+                        true
+                    } else {
+                        wrong!(AWakeCountsWhoHasGone)
+                    }
+                }
+            },
+            Who::Object(node) => {
+                let got = self.state.take(shared, &want);
+                // SAFETY: a node in our queue holds a count on its owner. After this, the
+                // object may run on another CPU, and be gone.
+                unsafe { Node::grant(node, at, got) };
+                true
             }
         }
     }
@@ -602,57 +667,190 @@ impl<T: State, L: Spin, P: Platform> Waiting<T, L, P> {
         }
     }
 
-    /// Moves up to `n` waiting threads whose want `pick` changes to `to`, or to the back of this
-    /// queue.
-    fn shift(
+    /// Whoever waits in `place`, in this queue, goes to the back of the one of `home` and wants this there. That is `to`, or this queue again.
+    /// False if its wait was over already. Then it's in no queue any more.
+    fn moves(
+        &mut self,
+        to: Option<&mut Self>,
+        home: &Gate<T, L, P>,
+        place: &Place<T, L, P>,
+        want: T::Want,
+    ) -> bool {
+        // SAFETY: we hold the lock, and it is in our queue.
+        let (who, _) = unsafe { place.waiter() };
+        let Who::Thread(word, _) = who else {
+            // It would have to be withdrawn from a gate that it never joined.
+            stop("an object can't be moved to another gate")
+        };
+        // SAFETY: we hold both locks. A place stays valid until its thread leaves, under the
+        // lock of the gate that it calls home.
+        unsafe {
+            self.queue.unlink(place, self.state.crowd());
+            let rearmable = place.is_rearmable() && !wrong!(RequeueSkipsRearmable);
+            if !(*word).waiting() && !rearmable && !wrong!(RequeueMovesClaimed) {
+                return false; // it has its answer already
+            }
+            note!("a waiter is moved");
+            place.inner(|i| i.waiter = Some((who, want)));
+            place.move_to(home);
+            match to {
+                Some(to) => to.link(home, place, want),
+                None => self.link(home, place, want),
+            }
+        }
+        true
+    }
+    /// See [`Both::walk`]. `looks` is how many this hold may still look at.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "two gates, and what one hold may do there"
+    )]
+    fn walk(
         &mut self,
         mut to: Option<&mut Self>,
+        shared: &T::Shared,
         home: &Gate<T, L, P>,
-        n: u32,
-        pick: impl Fn(&T::Want, &T) -> Option<T::Want>,
-    ) -> u32 {
-        let (mut moved, last) = (0, self.queue.last());
-        let mut next = self.queue.first();
-        while let Some(place) = next
-            && moved < n
-        {
-            next = if ptr::eq(place, last) && !wrong!(RequeueMovesTwice) {
-                None
-            } else {
-                self.queue.after(place)
-            };
-            // SAFETY: we hold the lock, and it is in our queue.
-            let (who, want) = unsafe { place.waiter() };
-            let dest = to.as_deref().map_or(&self.state, |b| &b.state);
-            let Some(want) = pick(&want, dest) else {
-                if wrong!(TheLastWaiterMustMove) {
-                    next = self.queue.after(place) // it only stops at one that has moved
-                }
-                continue;
-            };
-            let Who::Thread(word, _) = who else {
-                // It would have to be withdrawn from a gate that it never joined.
-                stop("an object can't be moved to another gate")
-            };
-            // SAFETY: we hold both locks. A place stays valid until its thread leaves, under the
-            // lock of the gate that it calls home.
-            unsafe {
-                self.queue.unlink(place);
-                let rearmable = place.is_rearmable() && !wrong!(RequeueSkipsRearmable);
-                if !(*word).waiting() && !rearmable && !wrong!(RequeueMovesClaimed) {
-                    continue; // it has its answer already
-                }
-                note!("a waiter is moved");
-                place.inner(|i| i.waiter = Some((who, want)));
-                place.move_to(home);
-                match &mut to {
-                    Some(to) => to.link(home, place, want),
-                    None => self.link(home, place, want),
-                }
+        at: &mut At<'_, L>,
+        looks: &mut u32,
+        from: Begins,
+        left: &mut ToFind,
+        mut meets: impl FnMut(&T, &T::Want) -> Meets<T::Want>,
+    ) -> Walked {
+        const NO_CROWD: &str = "a walk of several holds needs a state with a crowd";
+        let is_new = from == Begins::AtTheFront || wrong!(EachHoldBeginsAtTheFront);
+        let mut next = match self.state.crowd() {
+            Some(crowd) if is_new => self.queue.crowds_first(crowd),
+            Some(crowd) => self.queue.goes_on(crowd),
+            None => {
+                check(is_new, NO_CROWD);
+                self.queue.first()
             }
-            moved += 1;
+        };
+        while !left.is_none()
+            && let Some(place) = next
+        {
+            if *looks == 0 && !wrong!(OneHoldLooksAtAll) {
+                must(self.state.crowd(), NO_CROWD).goes_on_at(Some(place));
+                return Walked::NotAll;
+            }
+            *looks = looks.saturating_sub(1);
+            P::looks_at_one();
+            next = self.queue.after(place);
+            // SAFETY: we hold the lock, and it is in our queue.
+            let (_, want) = unsafe { place.waiter() };
+            let there = to.as_deref().map_or(&self.state, |to| &to.state);
+            match meets(there, &want) {
+                Meets::NotThis => {}
+                Meets::This(_) if left.wakes > 0 => {
+                    // SAFETY: it is in our queue. If it's an object's, nobody uses `place` after this.
+                    if unsafe { self.goes(shared, at, place.into()) } {
+                        left.wakes = left.wakes.saturating_sub(1)
+                    }
+                }
+                Meets::This(want) => {
+                    if self.moves(to.as_deref_mut(), home, place, want) {
+                        left.moves = left.moves.saturating_sub(1)
+                    }
+                }
+                Meets::NobodyFromHere => break,
+            }
         }
-        moved
+        if let Some(crowd) = self.state.crowd() {
+            crowd.goes_on_at::<T, L, P>(None)
+        }
+        Walked::ToItsEnd
+    }
+}
+/// How many a [walk](Both::walk) still has to find. The first ones are woken, and those after them move.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ToFind {
+    /// Bare: a count of waiters.
+    pub wakes: u32,
+    /// Bare: a count of waiters.
+    pub moves: u32,
+}
+impl ToFind {
+    fn is_none(self) -> bool {
+        self == ToFind::default()
+    }
+}
+/// What a [walk](Both::walk) does with somebody whom it meets.
+#[derive(Clone, Copy, Debug)]
+pub enum Meets<W> {
+    /// It passes.
+    NotThis,
+    /// It wakes this one. If it has woken all that it should, this one moves, and wants this from then on.
+    This(W),
+    /// It ends here, and has nothing to do with this one or whoever stands behind.
+    NobodyFromHere,
+}
+/// Where a hold of a [walk](Both::walk) begins.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Begins {
+    /// At the crowd's first.
+    AtTheFront,
+    /// Where the hold before has stopped, or behind that one if they have left since.
+    WhereItStopped,
+}
+/// How far a hold of a [walk](Both::walk) has come.
+#[must_use = "a walk that isn't at its end goes on in the next hold"]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Walked {
+    ToItsEnd,
+    /// This hold has looked at as many as it may, and there are more.
+    NotAll,
+}
+/// One of two gates.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Side {
+    One,
+    Other,
+}
+/// One hold of two gates' locks, or of one if the two are the same: [`Gate::hold_two`].
+pub struct Both<'a, 'h, T: State, L: Spin, P: Platform> {
+    gates: [&'a Gate<T, L, P>; 2],
+    one: &'a mut Waiting<T, L, P>,
+    other: Option<&'a mut Waiting<T, L, P>>,
+    at: &'a mut At<'h, L>,
+    /// So many places this hold may still look at.
+    looks: u32,
+}
+impl<T: State, L: Spin, P: Platform> Both<'_, '_, T, L, P> {
+    /// The second one is there only if it's another gate.
+    pub fn states(&mut self) -> (&mut T, Option<&mut T>) {
+        let other = self.other.as_deref_mut().map(|it| &mut it.state);
+        (&mut self.one.state, other)
+    }
+    /// Walks along the crowd of one gate, and wakes those whom `meets` says, or moves them to the other gate. `meets` also hears the state of
+    /// the gate to which it would move them. It ends once nobody is `left` to find.
+    ///
+    /// All walks of one hold together look at as many as [`Gate::hold_two`] says, and no more. A walk that hasn't come to its end by then goes
+    /// on in another hold, [`Begins::WhereItStopped`]. A gate remembers one such place. So whoever walks there needs some way to keep other walks
+    /// out until its own is at its end.
+    pub fn walk(
+        &mut self,
+        side: Side,
+        from: Begins,
+        left: &mut ToFind,
+        meets: impl FnMut(&T, &T::Want) -> Meets<T::Want>,
+    ) -> Walked {
+        let [one, other] = self.gates;
+        let (here, to, gates) = match (side, self.other.as_deref_mut()) {
+            (_, None) => (&mut *self.one, None, [one, one]),
+            (Side::One, Some(it)) => (&mut *self.one, Some(it), [one, other]),
+            (Side::Other, Some(it)) => (it, Some(&mut *self.one), [other, one]),
+        };
+        let [from_gate, to_gate] = gates;
+        here.walk(
+            to,
+            &from_gate.shared,
+            to_gate,
+            self.at,
+            &mut self.looks,
+            from,
+            left,
+            meets,
+        )
     }
 }
 
@@ -797,6 +995,7 @@ impl<T: State, L: Spin, P: Platform> Gate<T, L, P> {
     }
     /// For calls that may not block. `None` means "not there", and nothing else.
     pub fn try_now<H: Level>(&self, at: &mut At<'_, H>, want: &T::Want) -> Option<T::Got> {
+        const { no_clock::<T>() }
         const { has_no_line::<T>() };
         self.hold_raw(at, |w, at| {
             let got = w
@@ -899,6 +1098,7 @@ impl<T: State, L: Spin, P: Platform> Gate<T, L, P> {
         want: impl FnOnce(&mut T, &mut At<'_, L>) -> Result<T::Want, E>,
         mut rearm: impl FnMut(&mut At<'_, H>, Ended) -> ControlFlow<Ended, Option<Ticks>>,
     ) -> Result<Result<T::Got, RearmEnd>, E> {
+        const { no_clock::<T>() }
         const { has_no_line::<T>() };
         let accept = until.accept.or(Alerts::KILL);
         #[cfg(carrick_planted)]
@@ -959,10 +1159,7 @@ impl<T: State, L: Spin, P: Platform> Gate<T, L, P> {
                     let got = leave(place, at);
                     return Ok(Ok(must(got, "I3: a gate won, but left no result")));
                 }
-                Source::Clock => {
-                    check(deadline.is_some(), "I3: timed out without a deadline");
-                    Ended::TimedOut
-                }
+                Source::Clock => timed_out(me, deadline),
                 Source::Alert => {
                     check(due.any(), "I3: an alert won, but none is due");
                     Ended::by(due)
@@ -1013,6 +1210,7 @@ impl<T: State, L: Spin, P: Platform> Gate<T, L, P> {
         goes: Goes,
         want: impl FnOnce(&mut T, &mut At<'_, L>) -> Result<T::Want, E>,
     ) -> Result<Result<T::Got, Ended>, E> {
+        const { no_clock::<T>() }
         // `Mutex` is the only one who waits for its turn here.
         let accept = if wrong!(MutexHidesAKill) && T::NAME == "a sleeping lock" {
             until.accept
@@ -1242,109 +1440,44 @@ impl<T: State, L: Spin, P: Platform> Gate<T, L, P> {
             clear(&mut w.state)
         })
     }
-    /// A `pulse` that `set` may refuse. The same hold then moves up to `n` of the waiters that
-    /// `pick` gives a new want to `to`, which may be this gate, and says how many.
-    ///
-    /// Both gates must be in a table that is never freed, and only threads may wait in them: moving
-    /// an object stops the kernel.
-    pub fn pulse_and_requeue<H: Level, R, E>(
+    /// Moves up to `n` of those whose want `pick` changes, in one hold however many wait, and says how many that were. Whoever has moved
+    /// within this gate must not be picked again.
+    #[cfg(test)]
+    pub(crate) fn moves_some<H: Level>(
         &'static self,
         to: &'static Self,
         at: &mut At<'_, H>,
         n: u32,
-        set: impl FnOnce(&mut T) -> Result<(), E>,
         pick: impl Fn(&T::Want) -> Option<T::Want>,
-        clear: impl FnOnce(&mut T) -> R,
-    ) -> Result<(R, u32), E> {
-        self.pulse_and_requeue_with(
-            to,
-            at,
-            n,
-            |a, _| set(a),
-            |w, _| pick(w),
-            clear,
-            |_, _, _, _| (),
-        )
+    ) -> u32 {
+        let mut left = ToFind { wakes: 0, moves: n };
+        let walked = self.hold_two(to, at, u32::MAX, |both| {
+            both.walk(Side::One, Begins::AtTheFront, &mut left, |_, want| {
+                pick(want).map_or(Meets::NotThis, Meets::This)
+            })
+        });
+        assert_eq!(walked, Walked::ToItsEnd);
+        n - left.moves
     }
-    /// As [`Self::pulse_and_requeue`], giving `set` and `finish` both gates' states and `pick` the destination gate's state.
-    #[expect(clippy::too_many_arguments, reason = "two gates, each with its step")]
-    pub fn pulse_and_requeue_with<H: Level, R, E>(
+    /// Holds this gate and `other`, which may be the same. In this hold the caller may change both states, and [walk](Both::walk) along those who
+    /// wait there. All walks together look at so many of them at most. Then the law holds for both gates, as after every hold.
+    ///
+    /// Both gates must be in a table that is never freed, and only threads may wait in them: moving an object stops the kernel.
+    ///
+    /// Bare: `looks` is a count of places.
+    pub fn hold_two<H: Level, R>(
         &'static self,
-        to: &'static Self,
+        other: &'static Self,
         at: &mut At<'_, H>,
-        n: u32,
-        set: impl FnOnce(&mut T, Option<&mut T>) -> Result<(), E>,
-        pick: impl Fn(&T::Want, &T) -> Option<T::Want>,
-        clear: impl FnOnce(&mut T) -> R,
-        finish: impl FnOnce(&mut T, Option<&mut T>, &R, u32),
-    ) -> Result<(R, u32), E> {
+        looks: u32,
+        f: impl FnOnce(&mut Both<'_, '_, T, L, P>) -> R,
+    ) -> R {
         const {
             check(
                 !T::EXTERNAL_RELEASE,
                 "a pair hold doesn't support external release",
             );
             has_no_line::<T>()
-        };
-        self.inner.hold_pair(&to.inner, at, |a, mut b, at| {
-            #[cfg(carrick_planted)]
-            {
-                a.catch_up(&self.shared, at);
-                if let Some(b) = &mut b {
-                    b.catch_up(&to.shared, at)
-                }
-            }
-            let done = set(&mut a.state, b.as_deref_mut().map(|b| &mut b.state)).map(|()| {
-                if !wrong!(RequeueWakesWithoutLaw) {
-                    a.settle(&self.shared, at);
-                }
-                a.audit(&self.shared);
-                let r = clear(&mut a.state);
-                let moved = a.shift(b.as_deref_mut(), to, n, pick);
-                finish(
-                    &mut a.state,
-                    b.as_deref_mut().map(|b| &mut b.state),
-                    &r,
-                    moved,
-                );
-                (r, moved)
-            });
-            if !wrong!(RequeueMovesWithoutLaw) {
-                a.settle(&self.shared, at);
-            }
-            a.audit(&self.shared);
-            if let Some(b) = b {
-                if !wrong!(RequeueMovesWithoutLaw) {
-                    b.settle(&to.shared, at);
-                }
-                b.audit(&to.shared)
-            }
-            done
-        })
-    }
-    /// Changes and settles `self` and optionally `other` in one hold of both gates (`FUTEX_WAKE_OP`).
-    ///
-    /// Both gates must be in a table that is never freed, and are locked in the same address order as [`Self::pulse_and_requeue`].
-    /// `prepare` runs under the lock before any wake and may refuse, releasing both gates without waking anybody.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "two gates, each with set and clear"
-    )]
-    pub fn pulse_pair<H: Level, C, R1, R2, E>(
-        &'static self,
-        other: &'static Self,
-        at: &mut At<'_, H>,
-        prepare: impl FnOnce(&mut T, Option<&mut T>) -> Result<C, E>,
-        set_first: impl FnOnce(&mut T, &C),
-        clear_first: impl FnOnce(&mut T) -> R1,
-        set_second: impl FnOnce(&mut T, C) -> bool,
-        clear_second: impl FnOnce(&mut T) -> R2,
-        finish: impl FnOnce(&mut T, Option<&mut T>, &R1, &Option<R2>),
-    ) -> Result<(R1, Option<R2>), E> {
-        const {
-            check(
-                !T::EXTERNAL_RELEASE,
-                "a pair hold doesn't support external release",
-            )
         };
         self.inner.hold_pair(&other.inner, at, |a, mut b, at| {
             #[cfg(carrick_planted)]
@@ -1354,24 +1487,24 @@ impl<T: State, L: Spin, P: Platform> Gate<T, L, P> {
                     b.catch_up(&other.shared, at)
                 }
             }
-            let ctx = prepare(&mut a.state, b.as_deref_mut().map(|b| &mut b.state))?;
-            set_first(&mut a.state, &ctx);
-            a.settle(&self.shared, at);
+            let done = f(&mut Both {
+                gates: [self, other],
+                one: &mut *a,
+                other: b.as_deref_mut(),
+                at: &mut *at,
+                looks,
+            });
+            if !wrong!(TwoAreHeldWithoutLaw) {
+                a.settle(&self.shared, at);
+            }
             a.audit(&self.shared);
-            let first = clear_first(&mut a.state);
-            let (target, target_shared) = match b.as_deref_mut() {
-                Some(b) => (b, &other.shared),
-                None => (&mut *a, &self.shared),
-            };
-            let second = if set_second(&mut target.state, ctx) {
-                target.settle(target_shared, at);
-                target.audit(target_shared);
-                Some(clear_second(&mut target.state))
-            } else {
-                None
-            };
-            finish(&mut a.state, b.map(|b| &mut b.state), &first, &second);
-            Ok((first, second))
+            if let Some(b) = b {
+                if !wrong!(TwoAreHeldWithoutLaw) {
+                    b.settle(&other.shared, at);
+                }
+                b.audit(&other.shared)
+            }
+            done
         })
     }
 
@@ -1396,6 +1529,7 @@ impl<T: State, L: Spin, P: Platform> Gate<T, L, P> {
         node: fn(&O) -> &Node<T, L, P>,
         want: T::Want,
     ) {
+        const { no_clock::<T>() }
         node(owner).enrol::<O, H>(at, owner.clone(), self, want)
     }
     /// As [`Self::enrol`], but checks `keep(&state, &want)` under the gate's lock before
@@ -1408,6 +1542,7 @@ impl<T: State, L: Spin, P: Platform> Gate<T, L, P> {
         want: T::Want,
         keep: impl FnOnce(&T, &T::Want) -> bool,
     ) -> bool {
+        const { no_clock::<T>() }
         node(owner).enrol_if::<O, H>(at, owner.clone(), self, want, keep)
     }
     /// The node waits for nothing afterwards. If it was granted and [`Observer::granted`] hasn't
@@ -1416,7 +1551,7 @@ impl<T: State, L: Spin, P: Platform> Gate<T, L, P> {
     ///
     /// After a `None`, one last `granted` may still be on its way on another CPU, even once the node
     /// has been enrolled again. So an object that enrols again must be able to tell which wait a
-    /// call belongs to: by its `Got`, or, for a timer, by looking at the time.
+    /// call belongs to, by its `Got`. For a timer that's a time: [`Timed`].
     pub fn withdraw<H: Level>(&self, at: &mut At<'_, H>, node: &Node<T, L, P>) -> Option<T::Got> {
         node.withdraw(at, self)
     }
@@ -1471,7 +1606,11 @@ impl<T: State, L: Spin, P: Platform> Gate<T, L, P> {
         self.hold_raw(at, |w, at| {
             if !w.may_go(&self.shared, &want) {
                 // SAFETY: it is pinned, and the caller's.
-                unsafe { w.queue_up(self, &place, Who::Thread(me.word(), source), want) };
+                let others =
+                    unsafe { w.queue_up(self, &place, Who::Thread(me.word(), source), want) };
+                if others && !wrong!(AWatchAsksNobody) {
+                    w.settle(&self.shared, at)
+                }
                 return false;
             }
             place.move_to(self);
@@ -1516,12 +1655,16 @@ impl Clock {
 impl State for Clock {
     type Shared = ();
     type Want = Ticks;
-    type Got = ();
+    /// What this clock showed then. It's no earlier than the deadline.
+    type Got = Ticks;
     const NAME: &'static str = "the clock";
+    const TELLS_THE_TIME: bool = true;
     fn ready(&self, _: &(), deadline: &Ticks) -> bool {
         self.now >= *deadline
     }
-    fn take(&mut self, _: &(), _: &Ticks) {}
+    fn take(&mut self, _: &(), _: &Ticks) -> Ticks {
+        self.now
+    }
 }
 pub type Timers<P> = Gate<Clock, TimerL, P>;
 impl<P: Platform> Waiting<Clock, TimerL, P> {
@@ -1532,7 +1675,56 @@ impl<P: Platform> Waiting<Clock, TimerL, P> {
         Some(unsafe { first.waiter().1 })
     }
 }
+/// An object that waits for a time, such as a timer whose end lets others go or runs a handler.
+///
+/// Programs may hear of that time from it, or see that it's over without any wait. So [`Self::owed`] hears of it first, and only then is the
+/// object told. No page with the time is behind what the object says after that.
+///
+/// **The rule: it goes by the `now` that it's given, and by no counter of its own.** That moment is noted. The object may have been set again
+/// since the clock called, so it compares its present time with `now`. If it read a counter itself, a late call for its old time could tell
+/// of the new one, and nobody has noted that yet. A late call is no loss, because the new time has a call of its own.
+pub trait Timed: Send + Sync + Sized + 'static {
+    type P: Platform;
+    /// As [`Observer::Ref`].
+    type Ref: Keep<Self>;
+    /// Of the container whose programs hear of this time. `None` if no program ever does.
+    fn owed(&self) -> Option<&Owed<Self::P>>;
+    /// As [`Observer::granted`]. `now` is noted.
+    fn time_is_over(this: &Self::Ref, at: &mut At<'_, Drain>, now: Ticks);
+}
+impl<O: Timed> Observer<Clock> for O {
+    type Ref = O::Ref;
+    fn granted(this: &O::Ref, at: &mut At<'_, Drain>, now: Ticks) {
+        let owed = this.owed().filter(|_| !wrong!(ATimerSaysNothing));
+        if wrong!(ATimerNotesTooLate) {
+            O::time_is_over(this, at, now);
+            return owed.map_or((), |owed| owed.has_come(now));
+        }
+        if let Some(owed) = owed {
+            owed.has_come(now)
+        }
+        O::time_is_over(this, at, now)
+    }
+}
+/// Whoever waits for a time itself would hear that it has come, and nobody would note that: [`Owed`].
+const fn no_clock<T: State>() {
+    check(
+        !T::TELLS_THE_TIME,
+        "a thread waits for a time with a deadline, and an object with `enrol_timer`",
+    )
+}
 impl<P: Platform> Timers<P> {
+    /// As [`Gate::enrol`], for a time. Whoever takes the object back with [`Gate::withdraw`], and hears that its time was over, tells nobody
+    /// so.
+    pub fn enrol_timer<O: Timed<P = P>, H: Level>(
+        &self,
+        at: &mut At<'_, H>,
+        owner: &O::Ref,
+        node: fn(&O) -> &Node<Clock, TimerL, P>,
+        deadline: Ticks,
+    ) {
+        node(owner).enrol::<O, H>(at, owner.clone(), self, deadline)
+    }
     /// Does anybody wait for a time here? For whoever holds the one lock under every spinlock, and has to know that of another CPU's
     /// clock. It's true until that lock opens.
     ///
@@ -1554,7 +1746,7 @@ impl<P: Platform> Timers<P> {
                 let place = w.queue.first()?;
                 // SAFETY: we hold the lock, and it is in our queue.
                 unsafe {
-                    w.queue.unlink(place);
+                    w.queue.unlink(place, w.state.crowd());
                     Some(place.waiter().0)
                 }
             });
@@ -1675,6 +1867,15 @@ fn rearm_in_place<T: State, L: Spin, P: Platform, H: Level>(
     }
 }
 
+/// Its time is over. It notes that before anybody hears of it, or its page with the time could be behind: [`Owed`]. If something else has ended
+/// the wait at the same moment, it hears nothing of a time, and has nothing to note.
+fn timed_out<P: Platform>(me: &Current<'_, P>, deadline: Option<Ticks>) -> Ended {
+    let deadline = must(deadline, "I3: timed out without a deadline");
+    if !wrong!(WhoTimesOutSaysNothing) {
+        me.has_come(deadline)
+    }
+    Ended::TimedOut
+}
 /// Every queue has been left. Says how the wait ended.
 fn end<P: Platform, R>(
     me: &Current<'_, P>,
@@ -1688,10 +1889,7 @@ fn end<P: Platform, R>(
     );
     match won {
         Source::Gate => Ok(must(got, "I3: a gate won, but left no result")),
-        Source::Clock => {
-            check(deadline.is_some(), "I3: timed out without a deadline");
-            Err(Ended::TimedOut)
-        }
+        Source::Clock => Err(timed_out(me, deadline)),
         Source::Alert => {
             check(due.any(), "I3: an alert won, but none is due");
             Err(Ended::by(due))
@@ -1709,7 +1907,14 @@ pub struct Watch<'g, T: State, L: Spin, P: Platform> {
 }
 impl<'g, T: State, L: Spin, P: Platform> Watch<'g, T, L, P> {
     pub fn new(gate: &'g Gate<T, L, P>, _: &Current<'g, P>, want: T::Want) -> Self {
-        const { has_no_line::<T>() };
+        const {
+            no_clock::<T>();
+            has_no_line::<T>();
+            check(
+                !T::FIFO && !T::SORTED,
+                "whoever waits for several never hears of this one behind another who can't go yet",
+            )
+        };
         Watch {
             gate,
             want,
@@ -1768,20 +1973,68 @@ impl<T: State, L: Spin, P: Platform> sealed::Watched<P> for Watch<'_, T, L, P> {
         self.keep(None);
     }
     fn leave(self: Pin<&Self>, at: &mut At<'_, Top>) -> bool {
-        self.keep(leave(self.place(), at))
+        let place = self.place();
+        check(
+            !place.home().is_null(),
+            "a set gave a watch that it hadn't given before",
+        );
+        self.keep(leave(place, at))
     }
 }
 
-/// Several watches of one thread, all of them distinct. Whoever has many keeps them in one array with whatever else it knows of
+/// Several watches of one thread, all of them distinct. Whoever has many keeps them in one list with whatever else it knows of
 /// each, and needs no second one that only points at them.
 pub trait WatchSet<P: Platform> {
     /// `None` behind the last one, and only there.
     ///
     /// **It must give the same watch for the same place, from the beginning of a wait to its end.** The wait asks once to join the
-    /// watch's queue, and once more to leave it. With another watch the second time, the first one would stay in its queue.
+    /// watch's queue, and once more to leave it. With another watch the second time, the kernel stops.
     ///
     /// Bare: a place in the set, which only its owner knows how to read.
     fn nth(&self, n: usize) -> Option<Pin<&dyn Watched<P>>>;
+}
+/// A few, for [`wait_any`].
+struct Few<'a, 'w, P: Platform>(&'a [Pin<&'w dyn Watched<P>>]);
+impl<P: Platform> WatchSet<P> for Few<'_, '_, P> {
+    fn nth(&self, n: usize) -> Option<Pin<&dyn Watched<P>>> {
+        self.0.get(n).copied()
+    }
+}
+/// One of two kinds of watch, for a list that has both.
+pub enum Either<A, B> {
+    This(A),
+    That(B),
+}
+impl<A, B> Either<A, B> {
+    fn watch<'a, P: Platform>(self: Pin<&'a Self>) -> Pin<&'a dyn Watched<P>>
+    where
+        A: Watched<P> + 'a,
+        B: Watched<P> + 'a,
+    {
+        // SAFETY: whichever is there is pinned with it. Nobody moves it out, and `Either` has no `Drop` of its own.
+        unsafe {
+            match self.get_ref() {
+                Either::This(a) => Pin::new_unchecked(a),
+                Either::That(b) => Pin::new_unchecked(b),
+            }
+        }
+    }
+}
+impl<P: Platform, A: Watched<P>, B: Watched<P>> Watched<P> for Either<A, B> {}
+impl<P: Platform, A: Watched<P>, B: Watched<P>> sealed::Watched<P> for Either<A, B> {
+    unsafe fn join(self: Pin<&Self>, at: &mut At<'_, Top>, me: &Current<'_, P>) -> bool {
+        // SAFETY: the caller's.
+        unsafe { self.watch().join(at, me) }
+    }
+    fn try_now(self: Pin<&Self>, at: &mut At<'_, Top>) -> bool {
+        self.watch::<P>().try_now(at)
+    }
+    fn forget(self: Pin<&Self>) {
+        self.watch::<P>().forget()
+    }
+    fn leave(self: Pin<&Self>, at: &mut At<'_, Top>) -> bool {
+        self.watch::<P>().leave(at)
+    }
 }
 /// What has ended a [`wait_or_any`](Gate::wait_or_any).
 pub enum Won<G> {
@@ -1801,8 +2054,22 @@ pub fn wait_any<P: Platform>(
     set: &[Pin<&dyn Watched<P>>],
     until: Until,
 ) -> Result<usize, Ended> {
+    wait_any_of(at, me, &Few(set), until)
+}
+/// The same for a set of any length. After every few (`A_FEW`) of them it lets others have the CPU.
+///
+/// Bare: a place in the set.
+pub fn wait_any_of<P: Platform>(
+    at: &mut At<'_, Top>,
+    me: &Current<'_, P>,
+    set: &dyn WatchSet<P>,
+    until: Until,
+) -> Result<usize, Ended> {
     // Forget every old result before any watch is in a queue: one may be listed twice.
-    set.iter().for_each(|w| w.forget());
+    let _: WentThrough = walk(at, set, usize::MAX, |_, w| {
+        w.forget();
+        false
+    });
     let accept = if wrong!(AnyIgnoresAKill) {
         until.accept
     } else {
@@ -1814,23 +2081,63 @@ pub fn wait_any<P: Platform>(
         let ready = if wrong!(AnyRefusedBlind) {
             None
         } else {
-            set.iter().position(|w| w.try_now(at))
+            walk(at, set, usize::MAX, |at, w| w.try_now(at)).found
         };
         return ready.ok_or(Ended::by(due));
     }
+    // It stops at one that has decided the wait. If another one does that, or a kill, it stops a little later.
     // SAFETY: we leave below.
-    let decided = set.iter().position(|w| unsafe { w.join(at, me) });
-    let joined = decided.map_or(set.len(), |i| i + 1);
+    let joined = walk(
+        at,
+        set,
+        usize::MAX,
+        |at, w| unsafe { w.join(at, me) } || !me.word().waiting() || wrong!(OnlyTheFirstIsJoined),
+    );
     sleep(at, me, until.deadline);
     let mut won = None;
-    for (i, w) in set.iter().take(joined).enumerate() {
-        if wrong!(AnyStays) && won.is_some() {
-            break;
-        }
+    let mut nth = 0usize;
+    let _: WentThrough = walk(at, set, joined.seen, |at, w| {
         if w.leave(at) {
             check(won.is_none(), "I1: two gates won one wait");
-            won = Some(i);
+            won = Some(nth);
+        }
+        nth = nth.saturating_add(1);
+        wrong!(AnyStays) && won.is_some()
+    });
+    end(me, won, until.deadline)
+}
+/// So many watches go by, and then others may have the CPU.
+///
+/// Bare: a count.
+const A_FEW: usize = if cfg!(test) { 1 } else { 64 };
+struct WentThrough {
+    /// Bare: a count of watches.
+    seen: usize,
+    /// Bare: the place of the one at which it stopped.
+    found: Option<usize>,
+}
+/// Goes through the first `most` of the set, and stops at the first one for which `each` says yes.
+fn walk<P: Platform>(
+    at: &mut At<'_, Top>,
+    set: &dyn WatchSet<P>,
+    most: usize,
+    mut each: impl FnMut(&mut At<'_, Top>, Pin<&dyn Watched<P>>) -> bool,
+) -> WentThrough {
+    let mut seen = 0usize;
+    while seen < most
+        && let Some(watch) = set.nth(seen)
+    {
+        if seen > 0 && seen.is_multiple_of(A_FEW) && !wrong!(ALongWaitKeepsItsCpu) {
+            P::pauses_in_a_wait(at)
+        }
+        let nth = seen;
+        seen = seen.saturating_add(1);
+        if each(at, watch) {
+            return WentThrough {
+                seen,
+                found: Some(nth),
+            };
         }
     }
-    end(me, won, until.deadline)
+    WentThrough { seen, found: None }
 }

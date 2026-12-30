@@ -65,13 +65,17 @@ carrick_wire::mistakes! {
     /// The free part of a ring goes on where the ring begins, and nothing comes there.
     OnlyToTheEndOfTheRing => ["carrick jobs::tests::bytes_that_are_here_already" says "left: (1, 10, None)"];
     /// A program is over, and so is its machine. To kill it, the host waits for the kernel all the same.
-    KillsWhatIsOver => ["carrick-ladder a_kill_for_a_program_that_is_over" says "it's over already"];
+    KillsWhatIsOver => [
+        "carrick-ladder a_kill_for_a_program_that_is_over" says "it's over already",
+        "carrick jobs::tests::whoever_is_over_needs_no_kill" says "it's over already"];
     /// The kernel has got the kill, and may not have carried it out yet.
     KillReturnsTooEarly => ["carrick jobs::tests::a_kill_returns_once_it_is_done"
         says "the kernel hasn't carried it out yet"];
     /// The kernel has got it, and may not have told the program yet.
     AnAskReturnsTooEarly => ["carrick jobs::tests::an_ask_returns_once_it_is_done"
         says "the kernel hasn't carried it out yet"];
+    /// A program has been asked once, and is never asked again.
+    ASecondAskIsForgotten => ["carrick jobs::tests::an_ask_that_is_late_is_heard_and_so_is_the_next" says "an ask is lost"];
     /// The machine is to stop, and its programs may go on for a while. Nobody can end them sooner.
     NoKillInTheGrace => ["carrick-ladder a_kill_ends_the_grace" says "it can still be killed"];
     /// The thread for the pipes looks for work first, and empties what wakes it after that. So what came in between
@@ -123,7 +127,7 @@ carrick_wire::mistakes! {
     AKillCutsWhatWasLent => ["carrick process::a_kill_loses_nothing_that_goes_to_our_own_output"
         says "the kill has cut its last bytes"];
     /// One program is killed, and all others hear that nobody reads their pipes any more.
-    AKillLetsGoOfAll => ["carrick jobs::tests::a_kill_is_for_one_and_a_stop_for_each" says "the other one goes on"];
+    AKillLetsGoOfAll => ["carrick jobs::tests::a_kill_is_for_one_and_a_stop_for_each" says "the others go on"];
     /// The machine stops, and only the first of its programs is killed before that.
     AStopKillsOne => ["carrick jobs::tests::a_kill_is_for_one_and_a_stop_for_each"
         says "each is killed before the stop"];
@@ -172,7 +176,10 @@ carrick_wire::mistakes! {
     /// Nobody will ever read a pipe, and its program waits for that all the same, because a forked child has it too.
     WaitsForWhoeverHasGone => ["carrick process::a_forked_child_holds_up_nobody" says "it is still waiting"] only_waits 0;
     /// The kernel hears that nobody takes the rest of a program's output, and whoever reads it doesn't.
-    LostInSilence => ["carrick output::a_stop_cuts_no_output_in_silence" says "nobody says that it is cut"];
+    LostInSilence => [
+        "carrick output::a_stop_cuts_no_output_in_silence" says "nobody says that it is cut",
+        "carrick-ladder a_kill_beside_a_reader" says "in silence",
+        "carrick-ladder kill_then_wait_with_unread_output" says "nobody says that it is cut"];
     /// The thread for the pipes ends only once nobody has the other end of what wakes it. A child that was forked may
     /// have that for as long as it lives.
     AChildHoldsUpTheEnd => ["carrick process::a_forked_child_holds_up_nobody" says "it is still waiting"] only_waits 0;
@@ -310,4 +317,69 @@ carrick_wire::mistakes! {
     PipeEofForgottenForSiblings => [
         "carrick tap::tests::a_named_pipes_end_reaches_siblings_after_read_clears_readiness"
             says "sibling waiters of a named pipe missed its end"];
+    /// The soft CPU takes a question, and never answers it. So whoever asked waits for good.
+    ASoftCpuTakesAQuestion => ["carrick-ladder each_question_ends_once" says "how a question to a soft CPU ends"] only_on "aarch64-linux";
+
+    // The end of a machine (#5573): what `src/model.rs` says of it, and what the library does.
+    /// A stop asks the kernel, and waits for as long as the answer takes.
+    AStopWaitsForTheKernel => [
+        "carrick model::holds::a_kernel_that_never_asks" says "a thread sleeps for ever",
+        "carrick jobs::tests::a_stop_ends_without_the_kernel" says "nobody told it"];
+    /// Whoever stops the machine says how long it may take, and nobody listens.
+    AStopHasNoLimit => ["carrick a_stop_ends_a_kernel_that_never_answers" says "it is still waiting for the kernel"] only_waits 0;
+    /// It kicks the CPUs then, and waits for one that is in the host.
+    AStopWaitsForEachCpu => ["carrick model::holds::a_cpu_that_the_host_keeps" says "a thread sleeps for ever"];
+    /// The same in the library.
+    GivingUpWaitsForEachCpu => ["carrick api::tests::a_stop_ends_without_a_cpu_that_the_host_keeps"
+        says "it is still waiting for the kernel"] only_waits 0;
+    /// The machine has stopped, and whoever stopped it waits for a thread that is in the embedder's clock.
+    AStopWaitsForTheClock => ["carrick api::tests::a_stop_ends_without_a_clock_that_hangs"
+        says "it is still waiting for the kernel"] only_waits 0;
+    /// Two end the machine. The second one waits for as long as the first may.
+    TheFirstOnesTimeIsForAll => ["carrick api::tests::each_has_its_own_time" says "it is still waiting for the kernel"] only_waits 0;
+    /// It gives up on that thread, and whoever else waits for it still does.
+    TheNextOneWaitsForTheClock => ["carrick jobs::tests::a_clock_that_hangs_holds_up_nobody" says "nobody told it"];
+    /// It goes on without that CPU, and doesn't say which one it was.
+    NobodyNamesTheCpu => [
+        "carrick jobs::tests::the_end_without_a_cpu_never_changes" says "nobody says which CPU",
+        "carrick api::tests::a_stop_ends_without_a_cpu_that_the_host_keeps" says "nobody says which CPU"];
+    /// It goes on without that CPU, and nobody tells the others who wait for the machine.
+    OnlyWhoeverStopsItHears => [
+        "carrick model::holds::a_cpu_that_the_host_keeps" says "a thread sleeps for ever",
+        "carrick jobs::tests::the_end_without_a_cpu_never_changes" says "nobody told it"];
+    /// The kernel has halted just as the time is up, and whoever stops it hears that it was late.
+    TheTimeCountsMoreThanTheAnswer => [
+        "carrick model::holds::an_answer_as_the_time_is_up" says "two hear of different ends",
+        "carrick jobs::tests::an_answer_counts_when_the_time_is_up" says "it is over, and the time counts more"];
+    /// The CPU that was in the host leaves in the end, and the machine is over for another reason.
+    TheLastCpuSaysItAgain => [
+        "carrick model::holds::a_cpu_that_the_host_keeps" says "the end has changed",
+        "carrick jobs::tests::the_end_without_a_cpu_never_changes" says "the end has changed"];
+    /// That CPU still brings a request, and somebody takes it.
+    ALateCpuIsHeard => [
+        "carrick model::holds::a_cpu_that_the_host_keeps" says "a CPU is heard after the end",
+        "carrick jobs::tests::the_end_without_a_cpu_never_changes" says "a CPU is heard after the end"];
+    /// The kernel hears that it is to stop, and never of a kill that somebody waits for.
+    AStopOvertakesTheKills => [
+        "carrick model::holds::a_stop_that_is_answered" says "each program is killed before the stop",
+        "carrick jobs::tests::a_kill_is_for_one_and_a_stop_for_each" says "each is killed before the stop"];
+    /// The machine stops, and the kernel hasn't ended the programs yet. What they write to our own output is cut already, and they see it.
+    TheCutOvertakesTheKills => ["carrick jobs::tests::nothing_is_cut_while_a_program_may_run" says "a program sees the cut"];
+    /// Somebody has killed a program already, and the machine stops. The kernel hears of the same kill once more.
+    AKillIsToldTwice => ["carrick jobs::tests::a_stop_beside_a_kill_kills_once" says "it hears of the same kill twice"];
+    /// Whoever killed the program has gone, and it waits for its reader for ever.
+    OnlyWhoeverKillsLetsGo => [
+        "carrick model::holds::a_kill_that_takes_too_long" says "the program's end waits for whoever reads its pipe",
+        "carrick jobs::tests::a_kill_that_is_late_is_done_all_the_same"
+            says "the program's end waits for whoever reads its pipe"];
+    /// One program isn't killed in time, and all others end with the machine.
+    AKillGivesUpTheMachine => [
+        "carrick model::holds::a_kill_that_takes_too_long" says "a kill that took too long has ended the machine",
+        "carrick jobs::tests::a_kill_that_is_late_is_done_all_the_same"
+            says "a kill that took too long has ended the machine"];
+    /// The time is up, and a program hears that nobody knows what became of its change.
+    TheTimeGivesUpAChange => ["carrick model::holds::a_change_on_its_way" says "the time gave up a change"];
+    /// The host still makes a change, and whoever has stopped the machine takes it for done.
+    NobodySaysWhatIsOnItsWay => ["carrick model::holds::a_change_on_its_way"
+        says "nobody hears that a change is still on its way"];
 }

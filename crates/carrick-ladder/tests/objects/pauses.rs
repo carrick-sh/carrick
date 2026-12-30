@@ -237,8 +237,9 @@ fn an_object_page_waits_without_the_layout() {
                     let files = Files::new(&[('a', text('a', PAGE + 17))]);
                     let damaged_root = files.damaged(&text('a', PAGE + 17), 3, 0x55);
                     let name = Name::new(b"a").expect("name");
+                    let asker = carrick_files::Asker::nobody(&cx.me);
                     let damaged_obj = damaged_root
-                        .lookup(&mut cx.at, &cx.me, name, Until::default())
+                        .lookup(&mut cx.at, &asker, name, Until::default())
                         .expect("ok")
                         .expect("found")
                         .object(&mut cx.at)

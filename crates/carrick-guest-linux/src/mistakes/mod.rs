@@ -23,6 +23,7 @@ mod open;
 mod paths;
 mod pipe;
 mod prctl;
+mod proc;
 mod process;
 mod read;
 mod regs;
@@ -31,6 +32,7 @@ mod signal;
 mod sleep;
 mod sockets;
 mod start;
+mod told;
 mod turns;
 mod usage;
 mod users;
@@ -60,6 +62,7 @@ carrick_wire::mistakes_of!(
     paths,
     pipe,
     prctl,
+    proc,
     process,
     read,
     regs,
@@ -68,6 +71,7 @@ carrick_wire::mistakes_of!(
     sleep,
     sockets,
     start,
+    told,
     turns,
     usage,
     users,

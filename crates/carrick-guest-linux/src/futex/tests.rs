@@ -38,6 +38,15 @@ fn no_change_is_lost() {
     assert_eq!(number, 5 + 1 + 16);
 }
 
+/// The core's table knows no bits. It asks [`Bits`], and so whoever sleeps with others than a wake names is passed.
+#[test]
+fn the_table_asks_the_bits() {
+    let bits = |raw| Bits(FutexBits::from_arg(raw).expect("not 0"));
+    assert!(!bits(1).meets(bits(6)), "they have no bit together");
+    assert!(bits(3).meets(bits(6)), "they have one together");
+    assert!(Bits::ALL.meets(bits(1 << 31)) && bits(1 << 31).meets(Bits::ALL));
+}
+
 /// The operations for a lock that knows its owner, and two newer calls that wait for a number too. Nobody has written those, so a program
 /// hears ENOSYS, and each one is counted.
 /// No mistake: checks that each unwritten futex operation and newer futex syscall answers ENOSYS and is counted.
@@ -79,8 +88,8 @@ fn what_nobody_has_written_is_counted() {
 fn a_kernel_page_key_has_its_container() {
     use carrick_arch::{Frame, PAGE, Rights};
     use carrick_kernel::{
-        AllIdle, Ask, Finding, LastOut, Launch, Personality, ProcessRole, Real, Roles, StallReport,
-        ThreadRole, Trouble, run,
+        AllIdle, Ask, Finding, LastOut, Launch, Named, Personality, ProcessRole, Real, Roles,
+        StallReport, ThreadRole, Trouble, run,
     };
     use carrick_ladder::{
         fake_cpu::FakeCpu,
@@ -94,9 +103,7 @@ fn a_kernel_page_key_has_its_container() {
     type S = Real<FakeCpu>;
     static SEEN: Mutex<Vec<(ContainerNr, SpaceNr)>> = Mutex::new(Vec::new());
 
-    fn probe_name() -> PersonalityName {
-        PersonalityName::new("kkey").expect("short name")
-    }
+    const PROBE: PersonalityName = PersonalityName::of(b"kkey");
     struct Probe {
         processes: Pool<Proc>,
         threads: Pool<Thr>,
@@ -132,10 +139,10 @@ fn a_kernel_page_key_has_its_container() {
         fn attention(&self, _: &mut Cx<'_, S>, _: Alerts) {}
         fn ending(&self, _: &mut carrick_kernel::Exiting<'_, S>) {}
     }
+    impl Named for Probe {
+        const NAME: PersonalityName = PROBE;
+    }
     impl Personality<S> for Probe {
-        fn name(&self) -> PersonalityName {
-            probe_name()
-        }
         fn admit(
             &'static self,
             at: &mut At<'_, Top>,
@@ -167,7 +174,7 @@ fn a_kernel_page_key_has_its_container() {
         });
         let mut slow = Slow::new(PAGE);
         for job in [1, 2] {
-            launch_as(&mut host, probe_name(), job, [0; 3], &[]);
+            launch_as(&mut host, PROBE, job, [0; 3], &[]);
             slow.serve(&mut host, |_, _| ());
         }
         let got = SEEN.lock().expect("lock");
@@ -187,12 +194,4 @@ fn a_kernel_page_key_has_its_container() {
         drop(got);
         stop(host)
     })
-}
-
-/// An idle bucket with nobody waiting for a turn reports `is_over() == true`, so a new sleeper walks past nobody in `settle`.
-#[test]
-fn an_idle_futex_is_over() {
-    use carrick_sync::State;
-    let bucket = table::Bucket::<u32>::NOTHING;
-    assert!(bucket.is_over(), "an idle futex is over");
 }

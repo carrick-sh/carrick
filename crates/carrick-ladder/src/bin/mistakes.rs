@@ -17,9 +17,11 @@ fn main() -> ExitCode {
     };
     use carrick_ladder::part::Part;
     use carrick_ladder::plant::{
-        Ran, Report, SLOW, Schedule, Signer, Took, WAITS, build_tests, by_first_test, check,
-        check_healthy, check_scheduled, every_mistake, forgotten, left_to_nobody, listed,
-        parts_missing, run_built, share, slow_no_more, test_uses_vm, watch, who_is_close,
+        LONGER, PrebuiltMode, Ran, Report, SLOW, Schedule, Signer, Took, WAITS, build_tests,
+        by_first_test, check, check_healthy, check_planted_rustflags, check_scheduled,
+        every_mistake, forgotten, git_head, left_to_nobody, limit_of, listed, load_manifest,
+        long_no_more, parts_missing, required_prebuilt_extras, resolve_prebuilt_mode, run_built,
+        save_manifest, share, slow_no_more, test_uses_vm, watch, who_is_close,
     };
     use carrick_ladder::programs::TargetArch;
     use carrick_ladder::reach::{Asked, Change, Rule, Tree, Why, left_alone, who_left_it_out};
@@ -34,7 +36,7 @@ fn main() -> ExitCode {
         time::{Duration, Instant},
     };
 
-    /// Far longer than any test takes. Each has a limit of its own, and says what it waited for.
+    /// Far longer than nearly any test takes, and [`limit_of`] knows the others. Each has a limit of its own, and says what it waited for.
     const LIMIT: HangLimit = HangLimit::secs(300);
     /// The compiler that has Miri. `scripts/miri.sh install` installs it.
     const NIGHTLY: &str = "+nightly-2026-12-22";
@@ -65,6 +67,7 @@ fn main() -> ExitCode {
         &night.expect("what the night does"),
     ));
     wrong.append(&mut slow_no_more(&all, SLOW));
+    wrong.append(&mut long_no_more(&all, LONGER));
     wrong.append(&mut never_run(&all));
     let tests = tests_in(&root).expect("our own tests");
     wrong.append(&mut run_by_nobody(&tests, &all, &steps));
@@ -82,6 +85,19 @@ fn main() -> ExitCode {
         Ok(asked) => asked,
         Err(why) => {
             eprintln!("mistakes.sh: {why}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let has_filter_args = asked.is_some() || since.is_some() || near || try_all;
+    let prebuilt_mode = match resolve_prebuilt_mode(
+        env::var_os("CARRICK_MISTAKES_PREBUILT_READ").as_deref(),
+        env::var_os("CARRICK_MISTAKES_PREBUILT_WRITE").as_deref(),
+        env::var_os("CARRICK_MISTAKES_PREBUILT_FILES").as_deref(),
+        has_filter_args,
+    ) {
+        Ok(mode) => mode,
+        Err(why) => {
+            eprintln!("{why}");
             return ExitCode::FAILURE;
         }
     };
@@ -292,26 +308,102 @@ fn main() -> ExitCode {
     #[cfg(not(target_os = "macos"))]
     let sign: Option<Signer<'_>> = None;
 
-    // A package has had this long to build and run a test since there is a runner. All of them build in one go.
-    let build_limit = LIMIT.time() * packages.len() as u32;
-    let built = build_tests(&root, &packages, &cargo, build_limit, LIST_LIMIT, sign);
-    let (binaries, prep) = match built {
-        Ok(built) => built,
-        Err(why) => {
-            eprintln!("{why}");
-            return ExitCode::FAILURE;
-        }
+    if let Err(why) = check_planted_rustflags(env::var("RUSTFLAGS").ok().as_deref()) {
+        eprintln!("{why}");
+        return ExitCode::FAILURE;
+    }
+
+    let host_target = if cfg!(target_arch = "x86_64") {
+        "x86_64-unknown-none"
+    } else {
+        "aarch64-unknown-none-softfloat"
     };
-    println!(
-        "built {} test binaries ({} link a hypervisor) for {} packages in {:.2}s (signed in {:.2}s, listed {} tests in {:.2}s)",
-        prep.binaries,
-        prep.vm_binaries,
-        packages.len(),
-        prep.build.as_secs_f64(),
-        prep.sign.as_secs_f64(),
-        prep.tests,
-        prep.list.as_secs_f64(),
-    );
+
+    let (binaries, prep_took) = if let PrebuiltMode::Read(ref manifest_path) = prebuilt_mode {
+        let verify_started = Instant::now();
+        let commit = match git_head(&root) {
+            Ok(commit) => commit,
+            Err(why) => {
+                eprintln!("{why}");
+                return ExitCode::FAILURE;
+            }
+        };
+        let required = required_prebuilt_extras(host_target);
+        match load_manifest(&root, &commit, manifest_path, &required) {
+            Ok(binaries) => {
+                println!(
+                    "verified {} prebuilt test binaries for commit {commit} from {}",
+                    binaries.len(),
+                    manifest_path.display()
+                );
+                (binaries, verify_started.elapsed())
+            }
+            Err(why) => {
+                eprintln!("{why}");
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        // A package has had this long to build and run a test since there is a runner. All of them build in one go.
+        let build_limit = LIMIT.time() * packages.len() as u32;
+        let built = build_tests(&root, &packages, &cargo, build_limit, LIST_LIMIT, sign);
+        let (binaries, prep) = match built {
+            Ok(built) => built,
+            Err(why) => {
+                eprintln!("{why}");
+                return ExitCode::FAILURE;
+            }
+        };
+        println!(
+            "built {} test binaries ({} link a hypervisor) for {} packages in {:.2}s (signed in {:.2}s, listed {} tests in {:.2}s)",
+            prep.binaries,
+            prep.vm_binaries,
+            packages.len(),
+            prep.build.as_secs_f64(),
+            prep.sign.as_secs_f64(),
+            prep.tests,
+            prep.list.as_secs_f64(),
+        );
+        if let PrebuiltMode::Write {
+            ref manifest,
+            ref files,
+        } = prebuilt_mode
+        {
+            let commit = match git_head(&root) {
+                Ok(commit) => commit,
+                Err(why) => {
+                    eprintln!("{why}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let extra_paths: Vec<std::path::PathBuf> = required_prebuilt_extras(host_target)
+                .into_iter()
+                .map(|rel| root.join(rel))
+                .collect();
+            let extras: Vec<&Path> = extra_paths
+                .iter()
+                .map(std::path::PathBuf::as_path)
+                .collect();
+            if let Err(why) = save_manifest(
+                &root,
+                &commit,
+                &extras,
+                &binaries,
+                manifest,
+                files.as_deref(),
+            ) {
+                eprintln!("{why}");
+                return ExitCode::FAILURE;
+            }
+            println!(
+                "saved prebuilt manifest for commit {commit} to {} ({} binaries)",
+                manifest.display(),
+                binaries.len()
+            );
+            return ExitCode::SUCCESS;
+        }
+        (binaries, prep.build + prep.sign + prep.list)
+    };
 
     let workers = thread::available_parallelism().map_or(1, usize::from);
     let is_vm = |test: &'static str| test_uses_vm(&binaries, test);
@@ -319,7 +411,8 @@ fn main() -> ExitCode {
         let its = plant.and_then(|name| all.iter().find(|mistake| mistake.name == name));
         let its = its.and_then(|mistake| mistake.tests.iter().find(|by| by.test == test));
         let case = its.and_then(case_of);
-        run_built(&binaries, test, plant, case, &cargo, &[], LIMIT.time())
+        let limit = limit_of(test, LIMIT.time());
+        run_built(&binaries, test, plant, case, &cargo, &[], limit)
     };
     // All places of one case may take longer than some of all: `everywhere` in tests/stumble.rs.
     let its_limit = LIMIT.time() * 4;
@@ -440,7 +533,7 @@ fn main() -> ExitCode {
     }
     println!(
         "\nPhases ({workers} workers): prep {:.2}s  nothing planted {:.2}s ({} runs)  planted: non-VM parallel {:.2}s ({} runs)  VM serial {:.2}s ({} runs)  VM waits {:.2}s ({} runs)",
-        (prep.build + prep.sign + prep.list).as_secs_f64(),
+        prep_took.as_secs_f64(),
         report.phases.healthy.as_secs_f64(),
         report.phases.healthy_runs,
         report.phases.non_vm_parallel.as_secs_f64(),
@@ -490,6 +583,11 @@ fn outcome(
     match only {
         None => println!("\nOf {whole}: {report}"),
         Some((only, tried)) => println!("\n{}", report.of_a_part(only, tried, whole)),
+    }
+    let expected = only.map_or(whole, |(_, tried)| tried);
+    if let Err(why) = carrick_ladder::plant::check_tried_count(expected, report) {
+        eprintln!("\n{why}");
+        return ExitCode::FAILURE;
     }
     if report.errors.is_empty() {
         ExitCode::SUCCESS
