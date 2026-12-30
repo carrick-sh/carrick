@@ -16,12 +16,8 @@ use carrick_sync::{
 use carrick_wire::{must, stop, wrong};
 
 /// So many may be in a row, the first and the last one too.
-///
-/// Bare: a count of things.
 pub const LONGEST: usize = 5;
 /// So many looks at a list may a change take, both ways together. Whatever can be reached in two ways is looked at twice.
-///
-/// Bare: a count of looks.
 pub const STEPS: usize = if cfg!(test) { 24 } else { 4_096 };
 
 /// In which direction.
