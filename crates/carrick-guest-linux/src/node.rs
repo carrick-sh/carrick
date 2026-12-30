@@ -89,6 +89,13 @@ impl<S: Sys> Place<S> {
     /// Writes bytes to a writable made-up node.
     ///
     /// Bare: raw bytes written by the caller.
+    /// Maximum number of bytes a single [`write`](Self::write) reads from the caller's buffer,
+    /// or `None` if this node is read-only.
+    ///
+    /// Bare: byte count.
+    pub(crate) fn write_limit(&self) -> Option<usize> {
+        self.0.node().write_limit()
+    }
     pub(crate) fn write<W: AtWait<S>>(
         &self,
         at: &mut W,

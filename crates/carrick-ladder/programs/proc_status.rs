@@ -27,9 +27,11 @@ use shared_signals::*;
 
 const EXIT_THREAD: u64 = number(60, 93);
 const RT_SIGTIMEDWAIT: u64 = number(128, 137);
+const RT_SIGSUSPEND: u64 = number(130, 133);
 const PR_SET_NAME: u64 = 15;
 const SEEK_SET: u64 = 0;
 const SIGALRM: u64 = 14;
+const SIGTERM: u64 = 15;
 const OUR_SIGNALS: u64 = only(SIGUSR1) | only(SIGUSR2) | only(SIGALRM);
 
 struct PathBuf {
@@ -170,6 +172,27 @@ fn parse_hex_u64(s: &[u8]) -> Option<u64> {
     Some(v)
 }
 
+fn say_bytes_hex(label: &[u8], bytes: &[u8]) {
+    put_bytes(label);
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut pair = [0u8; 2];
+    for &b in bytes {
+        pair[0] = HEX[usize::from(b >> 4)];
+        pair[1] = HEX[usize::from(b & 0xf)];
+        put_bytes(&pair);
+    }
+    put_bytes(b"\n");
+}
+
+fn say_field_hex_bytes(prefix: &[u8], content: &[u8], key: &[u8]) {
+    put_bytes(prefix);
+    put_bytes(key);
+    match find_field(content, key) {
+        Some(val) => say_bytes_hex(b"", val),
+        None => put_bytes(b"<missing>\n"),
+    }
+}
+
 fn say_field_text(prefix: &[u8], content: &[u8], key: &[u8]) {
     put_bytes(prefix);
     put_bytes(key);
@@ -202,10 +225,15 @@ fn say_field_hex_masked(prefix: &[u8], content: &[u8], key: &[u8], mask: u64) {
 
 fn wait_sleeps_in(pid: u64, tid: u64, wanted: u64) {
     loop {
-        match sleeps_in(pid, tid) {
-            Ok(Some(n)) if n == wanted => return,
+        match state_of(pid, tid) {
+            Ok(b'Z') => stop(b"thread exited while waiting to sleep", 0),
+            Ok(b'S') => match sleeps_in(pid, tid) {
+                Ok(Some(n)) if n == wanted => return,
+                Ok(_) => {}
+                Err(e) => stop(b"sleeps_in failed", e),
+            },
             Ok(_) => {}
-            Err(e) => stop(b"sleeps_in failed", e),
+            Err(e) => stop(b"state_of failed", e),
         }
         must(call(SCHED_YIELD, []));
     }
@@ -262,12 +290,6 @@ struct TimedWaitCtx {
     result: AtomicU64,
 }
 
-#[repr(C)]
-struct Timespec {
-    sec: i64,
-    nsec: i64,
-}
-
 extern "C" fn sigtimedwait_sibling(arg: u64) {
     // SAFETY: pointer to stack-pinned TimedWaitCtx outliving the thread.
     let ctx = unsafe { &*(arg as *const TimedWaitCtx) };
@@ -279,14 +301,22 @@ extern "C" fn sigtimedwait_sibling(arg: u64) {
     ctx.tid.store(must(call(GETTID, [])), Ordering::Release);
     ctx.ready.store(1, Ordering::Release);
     let wait_set = only(SIGUSR1);
-    let ts = Timespec { sec: 10, nsec: 0 };
-    let r = call(
-        RT_SIGTIMEDWAIT,
-        [&raw const wait_set as u64, 0, &raw const ts as u64, SET_LEN],
-    );
+    let r = call(RT_SIGTIMEDWAIT, [&raw const wait_set as u64, 0, 0, SET_LEN]);
     ctx.result.store(r as u64, Ordering::Release);
     call(EXIT_THREAD, [0]);
     exit(97);
+}
+
+struct ExitedLeaderCtx {
+    pipe_r: u64,
+}
+
+extern "C" fn exited_leader_sibling(arg: u64) {
+    // SAFETY: pointer to stack-pinned ExitedLeaderCtx outliving the thread.
+    let ctx = unsafe { &*(arg as *const ExitedLeaderCtx) };
+    let mut b = [0u8; 8];
+    let _ = call(READ, [ctx.pipe_r, b.as_mut_ptr() as u64, 8]);
+    exit(0);
 }
 
 fn make_pipe() -> [u64; 2] {
@@ -447,14 +477,75 @@ fn check_basic() {
     let n = must(read_file(c"/proc/self/status", &mut buf)) as usize;
     say_field_text(b"  after exit leader ", &buf[..n], b"Threads:\t");
 
-    // 5. Zombie child: /proc/<child>/status, then ENOENT after reap.
+    // 4. Escaping of Name: in /proc/self/status for bytes 1..=31, '\\', 127, and a\nb\c.
+    title(b"escaped name in status");
+    let name_a: [u8; 16] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 0];
+    let name_b: [u8; 16] = [
+        16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 0,
+    ];
+    let name_c: [u8; 9] = [31, b'\\', 127, b'a', b'\n', b'b', b'\\', b'c', 0];
+    for (label, name) in [
+        (&b"  bytes 1..15 "[..], &name_a[..]),
+        (&b"  bytes 16..30 "[..], &name_b[..]),
+        (&b"  bytes 31,bs,127,nl "[..], &name_c[..]),
+    ] {
+        must(call(PRCTL, [PR_SET_NAME, name.as_ptr() as u64, 0, 0, 0]));
+        let n = must(read_file(c"/proc/self/status", &mut buf)) as usize;
+        say_field_hex_bytes(label, &buf[..n], b"Name:\t");
+        say_field_text(label, &buf[..n], b"State:\t");
+    }
+    must(call(
+        PRCTL,
+        [PR_SET_NAME, c"status_main".as_ptr() as u64, 0, 0, 0],
+    ));
+
+    // 5. Live child sleeping in rt_sigsuspend with distinct signal masks.
+    title(b"sleeping child in sigsuspend");
+    let child = fork();
+    if child == 0 {
+        let cpid = must(call(GETPID, []));
+        must(call(
+            PRCTL,
+            [PR_SET_NAME, c"suspend_kid".as_ptr() as u64, 0, 0, 0],
+        ));
+        Action::plain(IGNORE).set(SIGALRM);
+        Action::plain(usr2_handler as *const () as u64).set(SIGUSR2);
+        Action::heard(0).set(SIGTERM);
+        block_only(only(SIGUSR1) | only(SIGUSR2));
+        must(call(TGKILL, [cpid, cpid, SIGUSR1]));
+        must(call(KILL, [cpid, SIGUSR2]));
+        let susp = only(SIGUSR1) | only(SIGUSR2);
+        let _ = call(RT_SIGSUSPEND, [&raw const susp as u64, SET_LEN]);
+        exit(0);
+    }
+    wait_sleeps_in(child, child, RT_SIGSUSPEND);
+    let s_path = path_pid_status(child);
+    let n = must(read_file(s_path.as_cstr(), &mut buf)) as usize;
+    let content = &buf[..n];
+    say_field_text(b"  ", content, b"Name:\t");
+    say_field_text(b"  ", content, b"State:\t");
+    say_field_hex_masked(b"  ", content, b"SigPnd:\t", OUR_SIGNALS);
+    say_field_hex_masked(b"  ", content, b"ShdPnd:\t", OUR_SIGNALS);
+    say_field_hex_masked(b"  ", content, b"SigBlk:\t", OUR_SIGNALS);
+    say_field_hex_masked(b"  ", content, b"SigIgn:\t", OUR_SIGNALS);
+    say_field_hex_masked(b"  ", content, b"SigCgt:\t", OUR_SIGNALS);
+    must(call(KILL, [child, SIGTERM]));
+    ended(child, 0);
+
+    // 6. Zombie child: /proc/<child>/status with signal masks, then ENOENT after reap.
     title(b"zombie child");
     let child = fork();
     if child == 0 {
+        let cpid = must(call(GETPID, []));
         must(call(
             PRCTL,
             [PR_SET_NAME, c"zombie_kid".as_ptr() as u64, 0, 0, 0],
         ));
+        Action::plain(IGNORE).set(SIGALRM);
+        Action::plain(usr2_handler as *const () as u64).set(SIGUSR2);
+        block_only(only(SIGUSR1) | only(SIGUSR2));
+        must(call(TGKILL, [cpid, cpid, SIGUSR1]));
+        must(call(KILL, [cpid, SIGUSR2]));
         exit(0);
     }
     wait_zombie(child);
@@ -467,7 +558,55 @@ fn check_basic() {
     say_field_diff(b"  ", content, b"Pid:\t", child);
     say_field_diff(b"  ", content, b"PPid:\t", pid);
     say_field_text(b"  ", content, b"Threads:\t");
+    say_field_hex_masked(b"  ", content, b"SigPnd:\t", OUR_SIGNALS);
+    say_field_hex_masked(b"  ", content, b"ShdPnd:\t", OUR_SIGNALS);
+    say_field_hex_masked(b"  ", content, b"SigBlk:\t", OUR_SIGNALS);
+    say_field_hex_masked(b"  ", content, b"SigIgn:\t", OUR_SIGNALS);
+    say_field_hex_masked(b"  ", content, b"SigCgt:\t", OUR_SIGNALS);
 
     ended(child, 0);
     say(b"  after reap open ", open(z_path.as_cstr(), 0));
+
+    // 7. Exited first thread while sibling thread still lives.
+    title(b"exited leader while sibling lives");
+    let el_pipe = make_pipe();
+    let child = fork();
+    if child == 0 {
+        must(call(CLOSE, [el_pipe[1]]));
+        let cpid = must(call(GETPID, []));
+        must(call(
+            PRCTL,
+            [PR_SET_NAME, c"dead_leader".as_ptr() as u64, 0, 0, 0],
+        ));
+        Action::plain(IGNORE).set(SIGALRM);
+        Action::plain(usr2_handler as *const () as u64).set(SIGUSR2);
+        block_only(only(SIGUSR1) | only(SIGUSR2));
+        must(call(TGKILL, [cpid, cpid, SIGUSR1]));
+        must(call(KILL, [cpid, SIGUSR2]));
+        static mut EL_CTX: ExitedLeaderCtx = ExitedLeaderCtx { pipe_r: 0 };
+        // SAFETY: only this child process accesses EL_CTX before spawning its sibling.
+        let ptr = unsafe {
+            EL_CTX.pipe_r = el_pipe[0];
+            &raw const EL_CTX as u64
+        };
+        let _ = must(clone_does(A_THREAD, [0, 0, 0], exited_leader_sibling, ptr));
+        call(EXIT_THREAD, [0]);
+        exit(96);
+    }
+    must(call(CLOSE, [el_pipe[0]]));
+    wait_zombie(child);
+    let el_path = path_pid_status(child);
+    let n = must(read_file(el_path.as_cstr(), &mut buf)) as usize;
+    let content = &buf[..n];
+    say_field_text(b"  ", content, b"Name:\t");
+    say_field_text(b"  ", content, b"State:\t");
+    say_field_text(b"  ", content, b"Threads:\t");
+    say_field_hex_masked(b"  ", content, b"SigPnd:\t", OUR_SIGNALS);
+    say_field_hex_masked(b"  ", content, b"ShdPnd:\t", OUR_SIGNALS);
+    say_field_hex_masked(b"  ", content, b"SigBlk:\t", OUR_SIGNALS);
+    say_field_hex_masked(b"  ", content, b"SigIgn:\t", OUR_SIGNALS);
+    say_field_hex_masked(b"  ", content, b"SigCgt:\t", OUR_SIGNALS);
+    must(call(WRITE, [el_pipe[1], one.as_ptr() as u64, 1]));
+    must(call(CLOSE, [el_pipe[1]]));
+    ended(child, 0);
 }

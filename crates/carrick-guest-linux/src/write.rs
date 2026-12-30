@@ -47,6 +47,10 @@ pub(crate) fn write<S: Sys>(
         (to_write(cx, me, args.fd.read()?)?, args.data.read()?)
     };
     let (all, _) = split(all, ByteCount::MAX);
+    if let What::File(place, crate::descriptors::Reads::Text(_)) = file.what() {
+        let limit = place.write_limit().ok_or(Errno::EINVAL)?;
+        return write_made_up_one(cx, me, place, all, limit);
+    }
     send_all(cx, me, &file, all.len(), iter::once(all))
 }
 arguments! {
@@ -64,6 +68,21 @@ pub(crate) fn writev<S: Sys>(
     let file = to_write(cx, me, args.fd.read()?)?;
     let at = args.list.read()?;
     let all = list_of_pieces(cx, at)?;
+    if let What::File(place, crate::descriptors::Reads::Text(_)) = file.what() {
+        let limit = place.write_limit().ok_or(Errno::EINVAL)?;
+        let mut done = 0usize;
+        for piece in pieces_of(&all)? {
+            if piece.is_empty() {
+                continue;
+            }
+            match write_made_up_one(cx, me, place, piece, limit) {
+                Ok(n) => done = done.saturating_add(n.get()),
+                Err(Early::Refused(_)) if done > 0 => break,
+                Err(why) => return Err(why),
+            }
+        }
+        return Ok(ByteCount::capped(done));
+    }
     if wrong!(EachPieceIsAWrite) {
         let mut done = 0usize;
         for piece in pieces_of(&all)? {
@@ -128,10 +147,7 @@ fn send_all<S: Sys>(
                 }
             });
         }
-        What::File(place, crate::descriptors::Reads::Text(_)) => {
-            return write_made_up(cx, me, place, len, buffers);
-        }
-        // None of these is ever open for writing.
+        // Made-up text files are handled directly in `write` and `writev`; none of the rest is open for writing.
         What::Input(_) | What::Reading(_) | What::File(..) | What::Folder(..) | What::Place(_) => {
             return Err(Early::Unwritten);
         }
@@ -247,30 +263,45 @@ impl From<NotCopied> for Early {
         }
     }
 }
-/// Writes to a made-up file (for example `/proc/<pid>/comm`). Read-only rows answer `EINVAL`.
+/// Writes one buffer to a writable made-up file (for example `/proc/<pid>/comm`), reading at
+/// most `limit` bytes from the caller's buffer as declared by the row's `write_limit`.
 ///
-/// Bare: byte count requested by the caller.
+/// Bare: byte count limit from the row.
 #[inline(never)]
-fn write_made_up<S: Sys>(
+fn write_made_up_one<S: Sys>(
     cx: &mut Cx<'_, S>,
     me: &LinuxThread<S>,
     place: &crate::node::Place<S>,
-    len: usize,
-    buffers: impl Iterator<Item = UserRange>,
+    piece: UserRange,
+    limit: usize,
 ) -> Result<ByteCount, Early> {
-    let mut buffer = [0u8; 16];
-    let want = len.min(buffer.len());
-    if want > 0 {
-        let dst = Racy::of(&mut buffer);
-        let dst = must(dst.part(0, want), "at most as long as the buffer");
-        let end = Transfer::of_pieces(&cx.space, buffers, want).get(&mut cx.at, &cx.me, &dst);
+    let want = piece.len().min(limit);
+    let mut stack = [0u8; 64];
+    let mut heap = carrick_mem::Array::<u8, S>::new();
+    let slice: &[u8] = if want <= stack.len() {
+        if want > 0 {
+            let (head, _) = split(piece, want);
+            let dst = Racy::of(&mut stack);
+            let dst = must(dst.part(0, want), "at most as long as the stack buffer");
+            let end = Transfer::new(&cx.space, head).get(&mut cx.at, &cx.me, &dst);
+            end.map_err(|why| crate::args::not_copied(cx, why))?;
+        }
+        must(stack.get(..want), "want fits in stack buffer")
+    } else {
+        heap.reserve(&mut cx.at, want).map_err(|_| Errno::ENOMEM)?;
+        for _ in 0..want {
+            let _ = heap.push(0);
+        }
+        let (head, _) = split(piece, want);
+        let dst = Racy::of(&mut *heap);
+        let end = Transfer::new(&cx.space, head).get(&mut cx.at, &cx.me, &dst);
         end.map_err(|why| crate::args::not_copied(cx, why))?;
-    }
-    let slice = must(buffer.get(..want), "want fits in buffer");
+        &*heap
+    };
     place
         .write(cx, me, slice)
         .map_err(|why| why.into_early(Errno::EINVAL))?;
-    Ok(ByteCount::capped(len))
+    Ok(ByteCount::capped(piece.len()))
 }
 
 /// What a call answers whose read or write has ended before its time.

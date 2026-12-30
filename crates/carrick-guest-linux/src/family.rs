@@ -230,8 +230,10 @@ enum Person<S: Sys> {
         parent: Option<Pid>,
         belongs: Belongs,
         about: Ref<About<S>>,
-        /// Leader's name at exit, for `/proc/<pid>/stat`.
+        /// Leader's name at exit, for `/proc/<pid>/stat` and `/proc/<pid>/status`.
         name: ThreadName,
+        /// Leader's five signal masks at exit, for `/proc/<pid>/status`.
+        masks: signal::SignalMasks,
         /// How long it has worked, for whoever asks for its clock.
         worked: Used,
         /// Its first thread could run there: sched_getaffinity(2).
@@ -690,7 +692,7 @@ impl<S: Sys> Known<S> {
         (budget, unfinished): (&mut signal::Budget<S>, &mut Unfinished<S>),
     ) -> Person<S> {
         let person = &mut must(self.people.get_mut(&pid), "nobody knows who leaves").person;
-        let (parent, belongs, about, (the_rest, over, worked), ran_on, name, _kept_list) =
+        let (parent, belongs, about, (the_rest, over, worked), ran_on, (name, masks), _kept_list) =
             match person {
                 Person::Lives {
                     parent,
@@ -716,7 +718,7 @@ impl<S: Sys> Known<S> {
                         member.about.clone(),
                         the_rest,
                         member.signals.the_first_ran_on(at),
-                        member.signals.first_name(at, *main),
+                        member.signals.first_status(at, *main),
                         *robust_list,
                     )
                 }
@@ -731,6 +733,7 @@ impl<S: Sys> Known<S> {
             belongs,
             about,
             name,
+            masks,
             worked,
             ran_on,
             #[cfg(carrick_planted)]
@@ -4394,14 +4397,23 @@ impl<S: Sys> Family<S> {
         at: &mut At<'_, Drain>,
         target: ProcNamed,
     ) -> Option<ProcStatus> {
-        use carrick_linux_abi::SignalSet;
         self.known.with(at, |known, at| {
             let checked = known.check_named(target)?;
             match &checked.owner.person {
-                Person::Left { parent, name, .. } => {
+                Person::Left {
+                    parent,
+                    name,
+                    masks,
+                    ..
+                } => {
                     if !checked.is_leader {
                         return None;
                     }
+                    let masks = if wrong!(ProcStatusZombieZeroMasks) {
+                        signal::SignalMasks::EMPTY
+                    } else {
+                        *masks
+                    };
                     Some(ProcStatus {
                         tgid: checked.owner_pid,
                         tid: checked.tid,
@@ -4409,11 +4421,11 @@ impl<S: Sys> Family<S> {
                         name: *name,
                         state: ThreadState::Zombie,
                         num_threads: 1,
-                        sig_pnd: SignalSet::EMPTY,
-                        shd_pnd: SignalSet::EMPTY,
-                        sig_blk: SignalSet::EMPTY,
-                        sig_ign: SignalSet::EMPTY,
-                        sig_cgt: SignalSet::EMPTY,
+                        sig_pnd: masks.sig_pnd,
+                        shd_pnd: masks.shd_pnd,
+                        sig_blk: masks.sig_blk,
+                        sig_ign: masks.sig_ign,
+                        sig_cgt: masks.sig_cgt,
                     })
                 }
                 Person::Lives {
@@ -4436,11 +4448,11 @@ impl<S: Sys> Family<S> {
                             name: ts.name,
                             state,
                             num_threads: ts.threads,
-                            sig_pnd: ts.sig_pnd,
-                            shd_pnd: ts.shd_pnd,
-                            sig_blk: ts.sig_blk,
-                            sig_ign: ts.sig_ign,
-                            sig_cgt: ts.sig_cgt,
+                            sig_pnd: ts.masks.sig_pnd,
+                            shd_pnd: ts.masks.shd_pnd,
+                            sig_blk: ts.masks.sig_blk,
+                            sig_ign: ts.masks.sig_ign,
+                            sig_cgt: ts.masks.sig_cgt,
                         })
                     } else if checked.is_leader {
                         let ts = member.signals.exited_leader_status(at);
@@ -4451,11 +4463,11 @@ impl<S: Sys> Family<S> {
                             name: ts.name,
                             state: ThreadState::Zombie,
                             num_threads: ts.threads,
-                            sig_pnd: ts.sig_pnd,
-                            shd_pnd: ts.shd_pnd,
-                            sig_blk: ts.sig_blk,
-                            sig_ign: ts.sig_ign,
-                            sig_cgt: ts.sig_cgt,
+                            sig_pnd: ts.masks.sig_pnd,
+                            shd_pnd: ts.masks.shd_pnd,
+                            sig_blk: ts.masks.sig_blk,
+                            sig_ign: ts.masks.sig_ign,
+                            sig_cgt: ts.masks.sig_cgt,
                         })
                     } else {
                         None
@@ -4466,9 +4478,10 @@ impl<S: Sys> Family<S> {
         })
     }
 
-    /// Updates a live thread's name via `/proc/<pid>/comm` or `/proc/<pid>/task/<tid>/comm`.
-    /// Only threads of the same process may write (`Err(false)` -> `EINVAL`); an exited
-    /// thread or process returns `Err(true)` (`Gone`).
+    /// Updates a thread's name via `/proc/<pid>/comm` or `/proc/<pid>/task/<tid>/comm`,
+    /// including an exited leader while sibling threads still live. Only threads of the same
+    /// process may write (`ProcCommError::OtherProcess` -> `EINVAL`); an exited non-leader
+    /// thread or exited process returns `ProcCommError::Gone` (`ESRCH`).
     pub(crate) fn proc_set_comm(
         &self,
         at: &mut At<'_, Drain>,
@@ -4486,7 +4499,10 @@ impl<S: Sys> Family<S> {
             match &checked.owner.person {
                 Person::Lives { member, main, .. } => {
                     let nth = checked.nth.unwrap_or(*main);
-                    if member.signals.set_thread_name(at, nth, name) {
+                    if member
+                        .signals
+                        .set_thread_name(at, nth, checked.is_leader, name)
+                    {
                         Ok(())
                     } else {
                         Err(ProcCommError::Gone)

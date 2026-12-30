@@ -240,6 +240,16 @@ impl<S: Sys> Node<S> {
     /// Writes `bytes` to a writable made-up node (returns [`FileEnd::OtherKind`] for read-only or image nodes).
     ///
     /// Bare: raw bytes written by the caller.
+    /// Maximum number of bytes a single [`write`](Self::write) reads from the caller's buffer,
+    /// or `None` if this node is read-only.
+    ///
+    /// Bare: byte count.
+    pub fn write_limit(&self) -> Option<usize> {
+        match &self.0 {
+            In::Image(..) => None,
+            In::Made(tree, key) => tree.write_limit(*key),
+        }
+    }
     pub fn write<H: MayWaitForever>(
         &self,
         at: &mut At<'_, H>,

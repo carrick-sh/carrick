@@ -635,6 +635,23 @@ impl<S: Sys> MadeUp<S> for Proc<S> {
             Is::Folder | Is::Threads | Is::Processes => Err(FileEnd::OtherKind),
         }
     }
+    fn write_limit(&self, key: Key) -> Option<usize> {
+        let row = ProcRow::from_nr(key.row)?;
+        match row {
+            ProcRow::PidComm | ProcRow::TidComm => Some(ThreadName::LONGEST),
+            ProcRow::Root
+            | ProcRow::SelfLink
+            | ProcRow::Pid
+            | ProcRow::PidStat
+            | ProcRow::PidSyscall
+            | ProcRow::PidStatus
+            | ProcRow::Task
+            | ProcRow::Tid
+            | ProcRow::TidStat
+            | ProcRow::TidSyscall
+            | ProcRow::TidStatus => None,
+        }
+    }
     fn write(
         &self,
         at: &mut At<'_, Drain>,
@@ -811,7 +828,17 @@ fn write_status_head<S: Sys>(
         crate::family::ThreadState::Zombie => b"Z (zombie)",
     };
     push_bytes(at, to, b"Name:\t")?;
-    push_bytes(at, to, snap.name.bytes())?;
+    if wrong!(ProcStatusRawName) {
+        push_bytes(at, to, snap.name.bytes())?;
+    } else {
+        for &b in snap.name.bytes() {
+            match b {
+                b'\n' => push_bytes(at, to, b"\\n")?,
+                b'\\' => push_bytes(at, to, b"\\\\")?,
+                other => push_bytes(at, to, &[other])?,
+            }
+        }
+    }
     push_bytes(at, to, b"\nState:\t")?;
     push_bytes(at, to, state_text)?;
     push_bytes(at, to, b"\nTgid:\t")?;
@@ -839,6 +866,14 @@ fn write_status_masks<S: Sys>(
             (b"\nSigBlk:\t", zero),
             (b"\nSigIgn:\t", zero),
             (b"\nSigCgt:\t", zero),
+        ]
+    } else if wrong!(ProcStatusSwapsThreadAndSharedPending) {
+        [
+            (&b"\nSigPnd:\t"[..], snap.shd_pnd),
+            (b"\nShdPnd:\t", snap.sig_pnd),
+            (b"\nSigBlk:\t", snap.sig_blk),
+            (b"\nSigIgn:\t", snap.sig_ign),
+            (b"\nSigCgt:\t", snap.sig_cgt),
         ]
     } else {
         [

@@ -28,9 +28,22 @@ use shared_proc::{sleeps_in, state_of};
 use shared_signals::*;
 
 const EXIT_THREAD: u64 = number(60, 93);
+const WRITEV: u64 = number(20, 66);
 const PR_SET_NAME: u64 = 15;
 const PR_GET_NAME: u64 = 16;
 const SEEK_SET: u64 = 0;
+const PROT_NONE: u64 = 0;
+const PROT_READ: u64 = 1;
+const PROT_WRITE: u64 = 2;
+const MAP_PRIVATE: u64 = 2;
+const MAP_ANONYMOUS: u64 = 0x20;
+const PAGE: usize = 4096;
+
+#[repr(C)]
+struct IoVec {
+    base: u64,
+    len: u64,
+}
 
 struct PathBuf {
     buf: [u8; 96],
@@ -207,6 +220,27 @@ extern "C" fn sleeping_sibling(arg: u64) {
     exit(98);
 }
 
+fn writev_comm(path: &CStr, iovs: &[IoVec]) -> i64 {
+    let fd = open(path, O_WRONLY);
+    if fd < 0 {
+        return fd;
+    }
+    let r = call(WRITEV, [fd as u64, iovs.as_ptr() as u64, iovs.len() as u64]);
+    must(call(CLOSE, [fd as u64]));
+    r
+}
+
+extern "C" fn exited_leader_comm_sibling(arg: u64) {
+    let pid = arg;
+    wait_zombie(pid);
+    say(
+        b"  write dead leader ",
+        write_comm(c"/proc/self/comm", b"still_named\n"),
+    );
+    say_comm(b"  dead leader after ", c"/proc/self/comm");
+    exit(0);
+}
+
 fn make_pipe() -> [u64; 2] {
     let mut fds = [0u32; 2];
     must(call(PIPE2, [fds.as_mut_ptr() as u64, 0]));
@@ -276,6 +310,71 @@ fn main(_: Start) {
 
     say(b"  write empty ", write_comm(c"/proc/self/comm", b""));
     say_comm(b"  after empty ", c"/proc/self/comm");
+
+    // 2b. writev to /proc/self/comm: each non-empty piece is its own write; empty leaves name.
+    title(b"writev /proc/self/comm");
+    let one_s = b"one";
+    let two_s = b"two";
+    let two_pieces = [
+        IoVec {
+            base: one_s.as_ptr() as u64,
+            len: one_s.len() as u64,
+        },
+        IoVec {
+            base: two_s.as_ptr() as u64,
+            len: two_s.len() as u64,
+        },
+    ];
+    say(
+        b"  writev one+two ",
+        writev_comm(c"/proc/self/comm", &two_pieces),
+    );
+    say_comm(b"  after one+two ", c"/proc/self/comm");
+
+    let zero_piece = [IoVec {
+        base: one_s.as_ptr() as u64,
+        len: 0,
+    }];
+    say(
+        b"  writev zero-len ",
+        writev_comm(c"/proc/self/comm", &zero_piece),
+    );
+    say_comm(b"  after zero-len ", c"/proc/self/comm");
+
+    say(b"  writev empty ", writev_comm(c"/proc/self/comm", &[]));
+    say_comm(b"  after empty list ", c"/proc/self/comm");
+
+    // 2c. 100-byte write with only 15 bytes mapped (succeeds, returns 100) vs 14 bytes (EFAULT).
+    title(b"write /proc/self/comm at page edge");
+    let base = must(call(
+        MMAP,
+        [
+            0,
+            (2 * PAGE) as u64,
+            PROT_READ | PROT_WRITE,
+            MAP_PRIVATE | MAP_ANONYMOUS,
+            !0u64,
+            0,
+        ],
+    ));
+    must(call(MPROTECT, [base + PAGE as u64, PAGE as u64, PROT_NONE]));
+    let edge15 = (base + PAGE as u64 - 15) as *mut u8;
+    // SAFETY: 15 bytes before the guard page are mapped read-write.
+    unsafe {
+        core::ptr::copy_nonoverlapping(b"fifteen_bytes15".as_ptr(), edge15, 15);
+    }
+    let fd = must(open(c"/proc/self/comm", O_WRONLY));
+    say(
+        b"  write 100 at -15 ",
+        call(WRITE, [fd, edge15 as u64, 100]),
+    );
+    say(
+        b"  write 100 at -14 ",
+        call(WRITE, [fd, (base + PAGE as u64 - 14), 100]),
+    );
+    must(call(CLOSE, [fd]));
+    say_comm(b"  after edge15 ", c"/proc/self/comm");
+    must(call(MUNMAP, [base, (2 * PAGE) as u64]));
 
     // 3. Sibling thread: per-thread comm read & write.
     title(b"sibling thread comm");
@@ -360,6 +459,26 @@ fn main(_: Start) {
     say_comm(b"  zombie ", child_path.as_cstr());
     ended(child, 0);
     say(b"  after reap open ", open(child_path.as_cstr(), 0));
+
+    // 5. Writing comm of an ended first thread while a sibling thread still lives.
+    title(b"exited leader comm write");
+    let child = fork();
+    if child == 0 {
+        let cpid = must(call(GETPID, []));
+        must(call(
+            PRCTL,
+            [PR_SET_NAME, c"dead_lead".as_ptr() as u64, 0, 0, 0],
+        ));
+        let _ = must(clone_does(
+            A_THREAD,
+            [0, 0, 0],
+            exited_leader_comm_sibling,
+            cpid,
+        ));
+        call(EXIT_THREAD, [0]);
+        exit(96);
+    }
+    ended(child, 0);
 
     exit(0);
 }

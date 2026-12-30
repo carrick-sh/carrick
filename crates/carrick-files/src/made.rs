@@ -411,6 +411,13 @@ pub trait MadeUp<S: Sys>: Any + Send + Sync {
         after: Mark,
         to: &mut Array<u8, S>,
     ) -> Result<More, FileEnd>;
+    /// Maximum number of bytes a single [`write`](Self::write) to `key` reads from the caller's
+    /// buffer, or `None` if `key` is read-only.
+    ///
+    /// Bare: byte count.
+    fn write_limit(&self, _key: Key) -> Option<usize> {
+        None
+    }
     /// Writes `bytes` to a writable made-up file. Read-only rows return [`FileEnd::OtherKind`].
     ///
     /// Bare: raw bytes written by the caller.

@@ -468,17 +468,32 @@ pub(crate) struct ThreadStat {
     pub(crate) threads: u32,
 }
 /// Snapshot of a live thread's fields and signal masks for `/proc/.../status`.
+/// The five signal masks shown in `/proc/<pid>/status` and `/proc/<pid>/task/<tid>/status`.
+#[derive(Clone, Copy)]
+pub(crate) struct SignalMasks {
+    pub(crate) sig_pnd: SignalSet,
+    pub(crate) shd_pnd: SignalSet,
+    pub(crate) sig_blk: SignalSet,
+    pub(crate) sig_ign: SignalSet,
+    pub(crate) sig_cgt: SignalSet,
+}
+impl SignalMasks {
+    pub(crate) const EMPTY: Self = Self {
+        sig_pnd: SignalSet::EMPTY,
+        shd_pnd: SignalSet::EMPTY,
+        sig_blk: SignalSet::EMPTY,
+        sig_ign: SignalSet::EMPTY,
+        sig_cgt: SignalSet::EMPTY,
+    };
+}
+/// Snapshot of a thread's state and signal masks for `/proc/<pid>/status`.
 #[derive(Clone, Copy)]
 pub(crate) struct ThreadStatus {
     pub(crate) name: ThreadName,
     pub(crate) waiting: bool,
     /// Bare: count of threads in this process (including an exited leader while siblings live).
     pub(crate) threads: u32,
-    pub(crate) sig_pnd: SignalSet,
-    pub(crate) shd_pnd: SignalSet,
-    pub(crate) sig_blk: SignalSet,
-    pub(crate) sig_ign: SignalSet,
-    pub(crate) sig_cgt: SignalSet,
+    pub(crate) masks: SignalMasks,
 }
 /// A handler should run now, and nobody has written that yet: one for a fault. It has a count of its own, or nobody could tell it from
 /// a call that isn't written.
@@ -670,6 +685,9 @@ pub(crate) struct OfOne<S: Sys> {
     /// It has [handed its children over](OfProcess::hands_over), and is here only until those of them have heard of its end that want to. So it's nobody's
     /// heir, and wants nothing more itself.
     has_handed_over: bool,
+    /// `(for_thread, held_back)` saved when `begins_to_leave` clears the thread's masks so
+    /// `/proc/.../status` keeps reporting what the thread had at exit.
+    left_masks: Option<(SignalSet, SignalSet)>,
     /// It has an [alert](SIGNAL) and hasn't looked yet. A test without a kernel has no thread that would know.
     #[cfg(test)]
     is_told: core::cell::Cell<bool>,
@@ -715,6 +733,7 @@ impl<S: Sys> OfOne<S> {
             at_its_parents_end: AtItsParentsEnd(None),
             name,
             has_handed_over: false,
+            left_masks: None,
             #[cfg(test)]
             is_told: Default::default(),
         }
@@ -784,6 +803,11 @@ struct Signals<S: Sys> {
     the_first_ran_on: Option<CpuSet>,
     /// What the thread with the process's number was called, kept once that one has gone.
     the_first_name: ThreadName,
+    /// Thread-pending and blocked signal masks of the thread with the process's number, kept once
+    /// that one has gone so `/proc/<pid>/status` still reports them while siblings live or the
+    /// process is a zombie.
+    the_first_pnd: SignalSet,
+    the_first_blk: SignalSet,
 }
 /// How many signals have come to a process that were sent to many and that it has to take. A fork compares: if one has come since
 /// it began, it was sent to a group that the child isn't in yet, and the child would never hear of it.
@@ -959,6 +983,8 @@ impl<S: Sys> Signals<S> {
             count: 0,
             the_first_ran_on: None,
             the_first_name: ThreadName::new(&[]),
+            the_first_pnd: SignalSet::EMPTY,
+            the_first_blk: SignalSet::EMPTY,
         })
     }
     fn new(at: &mut At<'_, Top>, whose: Whose) -> Result<Self, TakeError> {
@@ -1934,12 +1960,32 @@ impl<S: Sys> OfProcess<S> {
     pub(crate) fn name(&self, at: &mut At<'_, Top>, nth: Nth) -> ThreadName {
         self.all.with(at, |all, _| all.one(nth).name)
     }
-    /// Name of the thread numbered as the process, or what it was called before it left.
-    pub(crate) fn first_name(&self, at: &mut At<'_, FamilyL>, main: Nth) -> ThreadName {
+    /// Name and five signal masks of the thread numbered as the process, or what it had before it left.
+    pub(crate) fn first_status(
+        &self,
+        at: &mut At<'_, FamilyL>,
+        main: Nth,
+    ) -> (ThreadName, SignalMasks) {
         self.all.with(at, |all, _| {
-            all.each
-                .get(&main)
-                .map_or(all.the_first_name, |one| one.name)
+            let (name, sig_pnd, sig_blk) = all.each.get(&main).map_or(
+                (all.the_first_name, all.the_first_pnd, all.the_first_blk),
+                |one| {
+                    let (sig_pnd, sig_blk) =
+                        one.left_masks.unwrap_or((one.for_thread, one.held_back));
+                    (one.name, sig_pnd, sig_blk)
+                },
+            );
+            let (sig_ign, sig_cgt) = all.actions.ignored_and_caught();
+            (
+                name,
+                SignalMasks {
+                    sig_pnd,
+                    shd_pnd: all.for_process,
+                    sig_blk,
+                    sig_ign,
+                    sig_cgt,
+                },
+            )
         })
     }
     /// Read-only snapshot of a live thread for `/proc/.../stat`. Never wakes, stops, or waits.
@@ -1994,15 +2040,18 @@ impl<S: Sys> OfProcess<S> {
             let waiting = one.runs.as_ref().is_some_and(|thread| thread.is_waiting());
             let leader_gone = all.each.get(&main).is_none();
             let (sig_ign, sig_cgt) = all.actions.ignored_and_caught();
+            let (sig_pnd, sig_blk) = one.left_masks.unwrap_or((one.for_thread, one.held_back));
             Some(ThreadStatus {
                 name: one.name,
                 waiting,
                 threads: all.count.saturating_add(u32::from(leader_gone)),
-                sig_pnd: one.for_thread,
-                shd_pnd: all.for_process,
-                sig_blk: one.held_back,
-                sig_ign,
-                sig_cgt,
+                masks: SignalMasks {
+                    sig_pnd,
+                    shd_pnd: all.for_process,
+                    sig_blk,
+                    sig_ign,
+                    sig_cgt,
+                },
             })
         })
     }
@@ -2010,31 +2059,44 @@ impl<S: Sys> OfProcess<S> {
     pub(crate) fn exited_leader_status(&self, at: &mut At<'_, FamilyL>) -> ThreadStatus {
         self.all.with(at, |all, _| {
             let (sig_ign, sig_cgt) = all.actions.ignored_and_caught();
+            let (sig_pnd, sig_blk) = if wrong!(ProcStatusZombieZeroMasks) {
+                (SignalSet::EMPTY, SignalSet::EMPTY)
+            } else {
+                (all.the_first_pnd, all.the_first_blk)
+            };
             ThreadStatus {
                 name: all.the_first_name,
                 waiting: false,
                 threads: all.count.saturating_add(1),
-                sig_pnd: SignalSet::EMPTY,
-                shd_pnd: all.for_process,
-                sig_blk: SignalSet::EMPTY,
-                sig_ign,
-                sig_cgt,
+                masks: SignalMasks {
+                    sig_pnd,
+                    shd_pnd: all.for_process,
+                    sig_blk,
+                    sig_ign,
+                    sig_cgt,
+                },
             }
         })
     }
-    /// Updates a live thread's name (`comm`). Returns `false` if the thread has already exited.
+    /// Updates a thread's name (`comm`), including an exited leader while siblings still live.
+    /// Returns `false` if a non-leader thread has already exited.
     pub(crate) fn set_thread_name<H: Level>(
         &self,
         at: &mut At<'_, H>,
         nth: Nth,
+        is_leader: bool,
         name: ThreadName,
     ) -> bool {
         self.all.with(at, |all, _| {
-            let Some(one) = all.each.get_mut(&nth) else {
-                return false;
-            };
-            one.name = name;
-            true
+            if let Some(one) = all.each.get_mut(&nth) {
+                one.name = name;
+                true
+            } else if is_leader {
+                all.the_first_name = name;
+                true
+            } else {
+                false
+            }
         })
     }
     /// From now on this thread may run there. The machine has some of these CPUs. If it has gone and is numbered as its process, that number still
@@ -2149,6 +2211,9 @@ impl<S: Sys> OfProcess<S> {
                 return Phase::Over;
             };
             let before = one.held_back;
+            if one.left_masks.is_none() {
+                one.left_masks = Some((one.for_thread, before));
+            }
             if !wrong!(TheDeadStillAnswer) {
                 one.held_back = SignalSet::EVERY
             }
@@ -2196,6 +2261,10 @@ impl<S: Sys> OfProcess<S> {
                 all.count = all.count.saturating_sub(1);
                 if numbered == Numbered::AsItsProcess {
                     all.the_first_name = gone.name;
+                    let (sig_pnd, sig_blk) =
+                        gone.left_masks.unwrap_or((gone.for_thread, gone.held_back));
+                    all.the_first_pnd = sig_pnd;
+                    all.the_first_blk = sig_blk;
                     if !wrong!(TheDeadMayRunAnywhere) {
                         all.the_first_ran_on = gone
                             .runs
