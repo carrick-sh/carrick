@@ -47,6 +47,9 @@ pub(crate) fn write<S: Sys>(
     } else {
         (to_write(cx, me, args.fd.read()?)?, args.data.read()?)
     };
+    if let What::Counter(counter) = file.what() {
+        return eventfd::write(cx, me, (&file, counter), all);
+    }
     let (all, _) = split(all, ByteCount::MAX);
     send_all(cx, me, &file, all.len(), iter::once(all))
 }
@@ -65,6 +68,9 @@ pub(crate) fn writev<S: Sys>(
     let file = to_write(cx, me, args.fd.read()?)?;
     let at = args.list.read()?;
     let all = list_of_pieces(cx, at)?;
+    if let What::Counter(counter) = file.what() {
+        return eventfd::writev(cx, me, (&file, counter), pieces_of(&all)?);
+    }
     if wrong!(EachPieceIsAWrite) {
         let mut done = 0usize;
         for piece in pieces_of(&all)? {
@@ -106,9 +112,6 @@ fn send_all<S: Sys>(
         // It takes everything and looks at nothing.
         What::Null(_) => return Ok(ByteCount::capped(len)),
         What::Output(to) => to,
-        What::Counter(counter) => {
-            return eventfd::write(cx, me, (file, counter), len, buffers);
-        }
         What::Writing(end) => {
             #[cfg(carrick_planted)]
             if wrong!(AByteTakesFourMore) {
@@ -135,8 +138,13 @@ fn send_all<S: Sys>(
         What::File(_, crate::descriptors::Reads::Text(_)) => {
             return Err(Errno::EINVAL.into());
         }
-        // None of these is ever open for writing.
-        What::Input(_) | What::Reading(_) | What::File(..) | What::Folder(..) | What::Place(_) => {
+        // None of these is ever open for writing, or gets here.
+        What::Input(_)
+        | What::Reading(_)
+        | What::File(..)
+        | What::Folder(..)
+        | What::Place(_)
+        | What::Counter(_) => {
             return Err(Early::Unwritten);
         }
     };

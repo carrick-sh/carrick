@@ -158,6 +158,45 @@ fn a_handler_ends_a_sleep_at_an_eventfd() {
         stop(one.host)
     })
 }
+/// The first piece of a `writev` is in, and the second sleeps until there is room. A handler ends that, and the answer is what the first one brought,
+/// also with `SA_RESTART`. Made again, the call would add it twice.
+#[test]
+fn a_handler_ends_a_writev() {
+    alone("eventfds::a_handler_ends_a_writev", || {
+        let mut one = OneByOne::new();
+        for (sort, flags) in SORTS {
+            let mut all = Family::new();
+            let handler = all.handler_marks(HANDLED, 1);
+            let sleeper = all.here();
+            for (n, number) in [1, MOST].into_iter().enumerate() {
+                let here = FAR + 8 * n as u64;
+                all.0.push(Step::Store(here, number));
+                all.0.push(Step::Store(LIST + 16 * n as u64, here));
+                all.0.push(Step::Store(LIST + 16 * n as u64 + 8, 8));
+            }
+            all.moves(WRITEV, [ONE, 2], LIST, bytes(8));
+            all.finds_at(HANDLED, 1);
+            all.ends();
+            let begins = all.here();
+            all.has_an_eventfd();
+            all.catches(USR1, handler, flags, 0);
+            all.forks(sleeper, 2);
+            all.comes_to(FIRST);
+            all.does([KILL, 2, number(USR1)]);
+            all.waits_for_a_good_one(2);
+            all.takes_from_it(1);
+            all.polls(ONE.into(), IN, NOTHING);
+            all.ends();
+            let end = one.goes_through(&all, begins, &[FIRST]);
+            assert_eq!(
+                end,
+                (EXITED, Gaps::NONE),
+                "{sort}: the first piece is there"
+            )
+        }
+        stop(one.host)
+    })
+}
 /// Somebody is killed while it sleeps there, and takes nothing along. Nothing of it is left: [`stop`] looks.
 /// No mistake: the sleep and the kill are the core's, and its models have theirs. An eventfd adds nothing to them.
 #[test]
