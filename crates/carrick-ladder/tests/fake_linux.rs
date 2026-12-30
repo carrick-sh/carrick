@@ -1534,6 +1534,8 @@ fn a_process_stops_and_goes_on() {
     let mut all = Family::new();
     let handler = all.handler_marks(HANDLED, MARKED);
     let child = all.here();
+    // SIGTSTP stops only somebody whose group has a tie to the session: its parent is in another one.
+    all.does([SETPGID, 0, 0]);
     all.catches(Signal::SIGUSR1, handler, 0, 0);
     all.does(sends(1, stop_it));
     all.does(sends(2, stop_it));

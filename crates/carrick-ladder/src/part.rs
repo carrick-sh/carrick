@@ -354,11 +354,13 @@ pub fn nobody_compiles(files: &BTreeMap<String, String>, programs: &[String]) ->
         .collect();
     while let Some((file, beside)) = next.pop() {
         if let Some(code) = files.get(&file)
-            && seen.insert(file.clone())
+            && seen.insert((file.clone(), beside.clone()))
         {
             next.extend(modules(&file, &beside, code))
         }
     }
+    // Two crates may have the same file, by its path, and its modules are at another place in each.
+    let seen: BTreeSet<_> = seen.into_iter().map(|(file, _)| file).collect();
     let is_a_test = |file: &&String| file.split('/').rev().skip(1).any(|it| it == "tests");
     let lost = files.keys().filter(is_a_test);
     let lost = lost.filter(|file| !seen.contains(*file) && !wrong!(AFileOfTestsIsLost));
@@ -377,6 +379,12 @@ fn modules(file: &str, beside: &str, code: &str) -> Vec<(String, String)> {
     for line in code.lines() {
         let words = line.trim_start();
         let right = line.len() - words.len();
+        // Linux's crate has a macro for this line, because a model compiles the same file without its tests.
+        let words = if words == "tests_beside!();" {
+            "mod tests;"
+        } else {
+            words
+        };
         if words == "}" {
             around.retain(|(its, _)| *its < right)
         }
@@ -782,13 +790,25 @@ jobs:
             ("one/tests/whole/main.rs", "mod l;"),
             ("one/tests/whole/l.rs", ""),
             ("two/tests/j.rs", ""),
+            // A macro names this one's tests, and they have a file of their own. A model has the same file, without them.
+            ("two/src/lib.rs", "mod m;"),
+            ("two/tests/model.rs", "#[path = \"../src/m.rs\"]\nmod m;"),
+            ("two/src/m.rs", "tests_beside!();"),
+            ("two/src/m/tests.rs", "mod n;"),
+            ("two/src/m/tests/n.rs", ""),
             // These two are lost, and the last one is no test.
             ("one/tests/lost.rs", ""),
             ("one/tests/without_main/things.rs", ""),
             ("one/src/tests.rs", ""),
         ];
         let files = files.map(|(name, code)| (name.to_owned(), code.to_owned()));
-        let programs = ["one/tests/a.rs", "one/tests/whole/main.rs"].map(str::to_owned);
+        let programs = [
+            "one/tests/a.rs",
+            "one/tests/whole/main.rs",
+            "two/src/lib.rs",
+            "two/tests/model.rs",
+        ]
+        .map(str::to_owned);
         let lost = nobody_compiles(&files.into(), &programs);
         let these = ["one/tests/lost.rs", "one/tests/without_main/things.rs"];
         assert_eq!(lost, these, "nobody compiles these");
