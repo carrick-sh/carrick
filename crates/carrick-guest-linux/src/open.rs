@@ -435,6 +435,7 @@ fn itself<S: Sys>(
         | What::Output(_)
         | What::Reading(_)
         | What::Writing(_)
+        | What::Counter(_)
         | What::File(..)
         | What::Folder(..) => Err(Errno::ENOENT),
     }

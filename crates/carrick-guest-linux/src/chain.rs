@@ -302,6 +302,9 @@ where
     }
 }
 /// The first program of a container, which nobody has to ask whether it fits.
+///
+/// It has a frame of its own: its caller's is one of the largest that there are.
+#[inline(never)]
 pub(crate) fn begin<'a, 'b, S: Sys, F: Strings<Steps<'a, 'b, S>>>(
     chain: &Chain<S>,
     space: &Space<S>,
