@@ -9,6 +9,7 @@
 //! What this doesn't see: how the calls add up, which the idle check measures. And the few functions that come with Rust ready
 //! made, such as those that write numbers, because nobody asked for their sizes when they were built.
 pub mod mistakes;
+pub mod objects;
 
 use carrick_bare::target_dir;
 use carrick_elf::{Address, Elf, FileOffset, Machine};
@@ -111,6 +112,9 @@ impl Build {
     }
 }
 
+/// Flags shared with `objects::measure` so both tools reuse the compiled dependency crates in `target/frames`.
+pub(crate) const LEGACY_NAMES: &str = "-Z unstable-options -C symbol-mangling-version=legacy";
+
 /// Builds one of `package`'s kernels like this, with these sizes in it.
 pub fn build(how: Build, package: &str, program: &str) -> Result<Vec<(Cpu, Vec<u8>)>, String> {
     let asks = env::current_exe().map_err(|why| format!("this program has no name: {why}"))?;
@@ -134,8 +138,7 @@ pub fn build(how: Build, package: &str, program: &str) -> Result<Vec<(Cpu, Vec<u
     for cpu in how.cpus() {
         let target = cpu.target.to_uppercase().replace('-', "_");
         // The older way to write a function's name can be read as it is, and has no types in it.
-        let names = "-Z unstable-options -C symbol-mangling-version=legacy";
-        let flags = [cpu.flags, how.flags(), "-Z emit-stack-sizes ", names].concat();
+        let flags = [cpu.flags, how.flags(), "-Z emit-stack-sizes ", LEGACY_NAMES].concat();
         cargo
             .args(["--target", cpu.target])
             .env(format!("CARGO_TARGET_{target}_RUSTFLAGS"), flags);
