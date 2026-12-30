@@ -222,18 +222,26 @@ pub(super) fn picker_is_through<const SHIPS: bool>(space: Ref<Space<Loom<SHIPS>>
     let its: Vec<_> = iter::from_fn(|| frames.take_needed(&mut top()).ok()).collect();
     drop(its)
 }
+fn half<const SHIPS: bool>() -> Option<Bytes<Loom<SHIPS>>> {
+    Bytes::new(&mut top(), &[0; HALF_A_PAGE]).ok()
+}
+/// Takes every free frame, and then every half of a page that is spare. There may be some from the start: how big the kernel's own objects are
+/// depends on the CPU and on the build, and one of them may have the other half (#5677).
+fn has_every_half<const SHIPS: bool>(all: &mut Vec<Frame<SHIPS>>) -> Vec<Bytes<Loom<SHIPS>>> {
+    all.extend(iter::from_fn(take::<SHIPS>));
+    iter::from_fn(half::<SHIPS>).collect()
+}
 /// Somebody can't do without a piece of the heap. No piece is spare and no frame is free, but another CPU has a piece on its list, and nothing
 /// else. It brings no frame, because somebody has the other half of its page. The piece is enough, so nobody ends.
 fn piece_is_enough<const SHIPS: bool>() {
     let (world, mut all) = with_free::<SHIPS>(4);
     let space = could_end::<SHIPS>();
-    let half = || Bytes::<Loom<SHIPS>>::new(&mut top(), &[0; HALF_A_PAGE]).ok();
-    let mut pieces = vec![half().expect("a frame to cut")];
-    all.extend(iter::from_fn(take::<SHIPS>));
-    // From here on none is spare.
-    pieces.extend(iter::from_fn(half));
-    let last = pieces.pop();
-    assert!(!pieces.is_empty(), "somebody has the other half");
+    let mut pieces = has_every_half(&mut all);
+    // One page is cut now, and both halves are out.
+    drop(all.pop());
+    drain_here::<Loom<SHIPS>>(&mut top().lend());
+    let last = half::<SHIPS>().expect("a frame to cut");
+    pieces.push(half::<SHIPS>().expect("somebody has the other half"));
     picks_nobody::<SHIPS>(world, 1);
     beside::<SHIPS>(move || {
         drop(last);
@@ -249,10 +257,7 @@ fn piece_is_enough<const SHIPS: bool>() {
 fn cut_for_two<const SHIPS: bool>() {
     let (world, mut all) = with_free::<SHIPS>(4);
     let space = could_end::<SHIPS>();
-    let half = || Bytes::<Loom<SHIPS>>::new(&mut top(), &[0; HALF_A_PAGE]).ok();
-    let mut pieces = vec![half().expect("a frame to cut")];
-    all.extend(iter::from_fn(take::<SHIPS>));
-    pieces.extend(iter::from_fn(half));
+    let pieces = has_every_half(&mut all);
     drop(all.pop());
     drain_here::<Loom<SHIPS>>(&mut top().lend());
     picks_nobody::<SHIPS>(world, 1);
