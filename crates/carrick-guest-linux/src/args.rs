@@ -1192,6 +1192,9 @@ impl Arg {
         };
         let count = count.read::<Many>(Errno::EINVAL)?;
         let count = count.up_to(may_be_open).ok_or(Errno::EINVAL)?;
+        if count.is_none() && wrong!(NoListIsAnywhere) {
+            return Arg(0).range(0);
+        }
         self.range(count.bytes_of::<PollFd>() as u64)
     }
     /// Some calls want to hear how long a record is, and answer EINVAL to any other length than ours.

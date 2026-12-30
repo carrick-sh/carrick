@@ -241,13 +241,32 @@ fn two_threads(_: &CStr) {
     child.say_end()
 }
 
-/// It gets a limit of a second after more than two. The first signal comes at once, and makes it two. That is over too.
+/// It gets a limit of a second after more than two. Linux makes that two seconds, and then three, which are ahead. It takes a few milliseconds for
+/// that, so this doesn't ask how often the signal has come.
 fn long_over(_: &CStr) {
+    extern "C" fn hears(_: i32, info: &Info, _: u64) {
+        HEARD.store(info.signal as usize, Ordering::SeqCst)
+    }
+    static HEARD: AtomicUsize = AtomicUsize::new(0);
     let child = Child::new(|| {
+        Action {
+            handler: hears as *const () as u64,
+            ..Action::heard(0)
+        }
+        .set(SIGXCPU);
         computes_until(2_200);
-        hears_it();
         may_compute(0, 1, NO_LIMIT);
-        computes_until(3_200)
+        for (time, words) in [
+            (2_600, b"  before the third second is over, it is "),
+            (3_400, b"  and after that                       "),
+        ] {
+            computes_until(time);
+            say(
+                b"  it has heard the signal ",
+                HEARD.swap(0, Ordering::SeqCst) as i64,
+            );
+            say(words, limits()[0] as i64)
+        }
     });
     child.say_end()
 }

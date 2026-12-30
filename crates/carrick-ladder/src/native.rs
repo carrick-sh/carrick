@@ -873,6 +873,8 @@ pub struct Linux {
     with_files: Option<Box<Linux>>,
     /// Which cases run without a container here.
     directly: Directly,
+    /// Whoever kills a child in a container says so only once that container has ended.
+    says_it_late: bool,
 }
 /// Whether a case may run without a container: [`directly`].
 enum Directly {
@@ -955,6 +957,12 @@ impl Linux {
             plain_files(root)
         })
         .map(Linux::each_as_it_needs)
+    }
+    /// From now on whoever kills a child in a container comes back only once the container has ended, as it can happen on a busy machine.
+    /// So the case has to end when it loses that child, without another call that somebody listens to.
+    pub fn says_it_late(mut self) -> Linux {
+        self.says_it_late = true;
+        self
     }
     /// These programs and nobody else's, a few files, and then what `more` writes.
     fn small<'a>(
@@ -1080,6 +1088,7 @@ impl Linux {
             create: options(more),
             with_files: None,
             directly: Directly::Nobody,
+            says_it_late: false,
         })
     }
     /// An image of these layers, the lowest first. Docker puts them together, by its own rules.
@@ -1130,6 +1139,7 @@ impl Linux {
             create: options(more),
             with_files: None,
             directly: Directly::Nobody,
+            says_it_late: false,
         })
     }
 
@@ -1418,6 +1428,7 @@ impl Linux {
             create: linux.create.clone(),
             with_files: None,
             directly: Directly::Nobody,
+            says_it_late: false,
         })
     }
     fn run_as(&self, way: Way, case: &Case, most: Duration) -> io::Result<RunDigest> {
@@ -1457,15 +1468,16 @@ impl Linux {
                     Whom::One(whom) => unpacked.kill_one(&name, whom),
                 };
             }
-            let mut command = Command::new("docker");
             match whom {
-                Whom::All => command.args(["kill", &name]),
-                Whom::One(whom) => {
-                    let kills = format!("/{}", KILLS_ONE.name);
-                    command.args(["exec", &name, &kills, &whom.to_string()])
+                Whom::All => docker(Command::new("docker").args(["kill", &name])).map(drop),
+                Whom::One(whom) if self.says_it_late => {
+                    kill_one(&name, whom)?;
+                    // If it's no longer there, it has ended too.
+                    drop(docker(Command::new("docker").args(["wait", &name])));
+                    kill_one(&name, whom)
                 }
-            };
-            docker(&mut command).map(drop)
+                Whom::One(whom) => kill_one(&name, whom),
+            }
         };
         // `refuses` puts the null device where Docker would have the input, so it's whoever listens that brings it. Only letters
         // come through Docker all the same, as number 3.
@@ -1768,17 +1780,7 @@ pub fn unpacks() -> io::Result<Unpacks> {
 /// What it says, without the newline. It is an error if it takes too long, so that we hear which command that was. If it fails, the
 /// error has its reason.
 fn docker(command: &mut Command) -> io::Result<String> {
-    let child = command
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
-    let (tx, rx) = mpsc::channel();
-    thread::spawn(move || _ = tx.send(child.wait_with_output()));
-    let ran = rx.recv_timeout(DOCKER_TIMEOUT);
-    let ran = ran.map_err(|_| {
-        let busy = how_busy();
-        io::Error::other(format!("{command:?} doesn't end: {busy}"))
-    })??;
+    let ran = docker_ends(command)?;
     let why = String::from_utf8_lossy(&ran.stderr);
     let why = why.trim_end();
     if !ran.status.success() {
@@ -1790,6 +1792,37 @@ fn docker(command: &mut Command) -> io::Result<String> {
     }
     let said = String::from_utf8(ran.stdout).map_err(io::Error::other)?;
     Ok(said.trim_end().to_owned())
+}
+/// Kills one process of this container, from inside: [`KILLS_ONE`].
+#[cfg(target_os = "linux")]
+fn kill_one(container: &str, whom: u32) -> io::Result<()> {
+    let kills = format!("/{}", KILLS_ONE.name);
+    let mut command = Command::new("docker");
+    command.args(["exec", container, &kills, &whom.to_string()]);
+    let ran = docker_ends(&mut command)?;
+    let why = String::from_utf8_lossy(&ran.stderr);
+    let why = format!("{command:?}: {}: {}", ran.status, why.trim_end());
+    match ran.status.code() {
+        Some(0) => Ok(()),
+        // The program itself says so, without a word: nobody has this number, or it's none that it may kill.
+        Some(1 | 2) if ran.stderr.is_empty() => Err(io::Error::other(why)),
+        // The program was killed with its container, or Docker found no container any more.
+        _ => Err(listen::cut_off(why)),
+    }
+}
+/// Waits until this command has ended, however it ends.
+fn docker_ends(command: &mut Command) -> io::Result<process::Output> {
+    let child = command
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || _ = tx.send(child.wait_with_output()));
+    let ran = rx.recv_timeout(DOCKER_TIMEOUT);
+    ran.map_err(|_| {
+        let busy = how_busy();
+        io::Error::other(format!("{command:?} doesn't end: {busy}"))
+    })?
 }
 
 /// How process 1 ended, from the code that `docker start` ends with. That is 128 and the number of a signal if one
