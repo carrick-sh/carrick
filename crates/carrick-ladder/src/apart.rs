@@ -36,6 +36,7 @@ pub const LEFT: &[Left] = &[
         "crates/carrick-kernel/Cargo.toml",
         "for the models that are Linux's",
     ),
+    left("crates/carrick-kernel/src/mistakes/pipe.rs", A_LIST),
     left("crates/carrick-kernel/src/mistakes/process.rs", A_LIST),
     left("crates/carrick-kernel/src/mistakes/stream.rs", A_LIST),
     left("crates/carrick-kernel/src/mistakes/thread.rs", A_LIST),

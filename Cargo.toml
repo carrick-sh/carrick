@@ -36,6 +36,7 @@ carrick-soft = { path = "crates/carrick-soft" }
 carrick-soft-arm64 = { path = "crates/carrick-soft-arm64" }
 carrick-soft-x86 = { path = "crates/carrick-soft-x86" }
 carrick-sync = { path = "crates/carrick-sync" }
+carrick-toy = { path = "crates/carrick-toy" }
 carrick-wire = { path = "crates/carrick-wire" }
 # A model checker for tests. Ours, because the published one skips orders. MIT
 loom = { path = "third_party/loom" }

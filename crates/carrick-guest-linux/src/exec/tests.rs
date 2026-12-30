@@ -104,10 +104,10 @@ struct Short {
     linux: Linux<Fakes>,
     threads: Pool<ShortThread>,
 }
+impl Named for Short {
+    const NAME: PersonalityName = LINUX;
+}
 impl Personality<Fakes> for Short {
-    fn name(&self) -> PersonalityName {
-        LINUX
-    }
     fn admit(
         &'static self,
         at: &mut At<'_, Top>,
