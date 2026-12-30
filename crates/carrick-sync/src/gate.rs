@@ -1153,7 +1153,14 @@ impl<T: State, L: Spin, P: Platform> Gate<T, L, P> {
         }
         let mut deadline = until.deadline;
         loop {
-            sleep(at, me, deadline, Sleeps::for_long::<P>());
+            let sleeps = Sleeps::for_long::<P>();
+            #[cfg(carrick_planted)]
+            let sleeps = if wrong!(ARearmingSleepIsMarkedShort) {
+                sleeps.marked_short()
+            } else {
+                sleeps
+            };
+            sleep(at, me, deadline, sleeps);
             let (won, due) = me.word().disarm();
             let mut ended = match won {
                 Source::Gate => {
@@ -1218,10 +1225,12 @@ impl<T: State, L: Spin, P: Platform> Gate<T, L, P> {
         } else {
             until.accept.or(Alerts::KILL)
         };
+        let sleeps = Sleeps::for_long::<P>();
+        #[cfg(carrick_planted)]
         let sleeps = if wrong!(ALongSleepIsMarkedShort) {
-            Sleeps::Promptly
+            sleeps.marked_short()
         } else {
-            Sleeps::for_long::<P>()
+            sleeps
         };
         self.wait_for(
             at,
@@ -1350,13 +1359,20 @@ impl<T: State, L: Spin, P: Platform> Gate<T, L, P> {
         const { check(T::FIFO, "a queue without an order has no place beside it") };
         let veto = |_: &mut T, _: &mut At<'_, L>| Ok::<_, Infallible>(want);
         let goes = Goes::here::<P>();
+        let sleeps = Sleeps::for_long::<P>();
+        #[cfg(carrick_planted)]
+        let sleeps = if wrong!(ASleepBesideIsMarkedShort) {
+            sleeps.marked_short()
+        } else {
+            sleeps
+        };
         let Ok(r) = self.wait_for(
             at,
             me,
             Stand::Beside,
             None,
             Alerts::NONE,
-            Sleeps::for_long::<P>(),
+            sleeps,
             goes,
             veto,
         );
@@ -2137,7 +2153,14 @@ pub fn wait_any_of<P: Platform>(
         usize::MAX,
         |at, w| unsafe { w.join(at, me) } || !me.word().waiting() || wrong!(OnlyTheFirstIsJoined),
     );
-    sleep(at, me, until.deadline, Sleeps::for_long::<P>());
+    let sleeps = Sleeps::for_long::<P>();
+    #[cfg(carrick_planted)]
+    let sleeps = if wrong!(ASleepAtManyIsMarkedShort) {
+        sleeps.marked_short()
+    } else {
+        sleeps
+    };
+    sleep(at, me, until.deadline, sleeps);
     let mut won = None;
     let mut nth = 0usize;
     let _: WentThrough = walk(at, set, joined.seen, |at, w| {

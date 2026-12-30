@@ -4,6 +4,9 @@ use super::{platform::*, scenarios};
 use crate::*;
 use core::{
     cell::Cell,
+    convert::Infallible,
+    ops::ControlFlow,
+    pin::{Pin, pin},
     ptr::NonNull,
     sync::atomic::{AtomicU32, Ordering::Relaxed},
 };
@@ -14,7 +17,11 @@ scenarios! {
     a_kill_between_two_parts = a_kill_between_two_parts(), Some(3);
     its_time_is_over_between_two_parts = its_time_is_over_between_two_parts(), Some(3);
     the_drain_leaves_a_rest = the_drain_leaves_a_rest(), Some(3);
-    a_sleeper_waits_for_its_own_rest = a_sleeper_waits_for_its_own_rest(), None;
+    a_sleeper_waits_for_its_own_rest = a_sleeper_waits_for_its_own_rest(InLine), None;
+    a_rearming_sleeper_waits_for_its_own_rest = a_sleeper_waits_for_its_own_rest(Rearming), None;
+    a_sleeper_at_two_gates_waits_for_its_own_rest = a_sleeper_waits_for_its_own_rest(AtTwoGates), None;
+    a_sleeper_beside_a_line_waits_for_its_own_rest = a_sleeper_waits_for_its_own_rest(BesideTheLine), None;
+    a_short_sleep_and_then_a_long_one = a_short_sleep_and_then_a_long_one(), Some(3);
 }
 
 type Last = Box<dyn FnOnce(&mut At<'_, Drain>)>;
@@ -76,6 +83,34 @@ impl State for Few {
         self.0 -= 1
     }
 }
+/// The same with an order, so it has a place beside its line.
+struct InOrder(u32);
+impl State for InOrder {
+    type Shared = ();
+    type Want = ();
+    type Got = ();
+    const NAME: &'static str = "tokens in an order";
+    const FIFO: bool = true;
+    fn ready(&self, _: &(), _: &()) -> bool {
+        self.0 > 0
+    }
+    fn take(&mut self, _: &(), _: &()) {
+        self.0 -= 1
+    }
+}
+/// Another CPU always brings it.
+struct Soon(bool);
+impl State for Soon {
+    type Shared = ();
+    type Want = ();
+    type Got = ();
+    const NAME: &'static str = "something that comes soon";
+    fn ready(&self, _: &(), _: &()) -> bool {
+        self.0
+    }
+    fn take(&mut self, _: &(), _: &()) {}
+}
+impl Prompt for Soon {}
 const FOREVER: Until = Until {
     deadline: None,
     accept: Alerts::NONE,
@@ -144,14 +179,64 @@ fn the_drain_leaves_a_rest<const SHIPS: bool>() {
     adds(&tokens, &mut top());
     assert!(join(t).is_ok(), "nobody has killed it")
 }
+/// Each of these is a wait with a sleep of its own.
+#[derive(Clone, Copy)]
+enum Stands {
+    InLine,
+    Rearming,
+    AtTwoGates,
+    BesideTheLine,
+}
+use Stands::*;
 /// Only its own last part brings what it waits for. If it slept first, nobody would ever wake it.
-fn a_sleeper_waits_for_its_own_rest<const SHIPS: bool>() {
+fn a_sleeper_waits_for_its_own_rest<const SHIPS: bool>(stands: Stands) {
     let (w, tokens) = (World::<SHIPS>::new(), gate::<_, SHIPS>(Few(0)));
-    let its = tokens.clone();
-    let brings: Last = Box::new(move |at| adds(&its, at));
-    let (errand, _) = Parts::<SHIPS>::in_so_many(3, Some(brings));
+    let (others, line) = (gate::<_, SHIPS>(Few(0)), gate::<_, SHIPS>(InOrder(0)));
+    let (its, its_line) = (tokens.clone(), line.clone());
+    has_to_bring::<SHIPS>(move |at| {
+        if let BesideTheLine = stands {
+            its_line.with(at, |line, _| line.0 += 1)
+        } else {
+            adds(&its, at)
+        }
+    });
+    let (at, me) = (&mut top(), &w.me(0));
+    let got = match stands {
+        InLine => tokens.wait(at, me, (), FOREVER).is_ok(),
+        Rearming => {
+            let ready = |_: &mut Few, _: &mut At<'_, _>| Ok::<_, Infallible>(());
+            let Ok(got) = tokens
+                .wait_with_rearm(at, me, FOREVER, ready, |_, ended| ControlFlow::Break(ended));
+            got.is_ok()
+        }
+        AtTwoGates => {
+            let first = pin!(Watch::new(&**others, me, ()));
+            let second = pin!(Watch::new(&**tokens, me, ()));
+            let set: [Pin<&dyn Watched<_>>; 2] = [first.as_ref(), second.as_ref()];
+            matches!(wait_any(at, me, &set, FOREVER), Ok(1))
+        }
+        BesideTheLine => {
+            line.wait_beside(at, me, ());
+            true
+        }
+    };
+    assert!(got, "nobody has killed it")
+}
+/// From now on this thread has three parts to finish, and this comes with the last one.
+fn has_to_bring<const SHIPS: bool>(brings: impl FnOnce(&mut At<'_, Drain>) + 'static) {
+    let (errand, _) = Parts::<SHIPS>::in_so_many(3, Some(Box::new(brings)));
     // SAFETY: it's new, and it stays until its last part.
     unsafe { Loom::<SHIPS>::drain_list(|list| list.push_rest(errand)) };
+}
+/// A short sleep finishes nothing: the thread takes its rest along. The next sleep is long, and only the last part of that rest ends it.
+fn a_short_sleep_and_then_a_long_one<const SHIPS: bool>() {
+    let (w, soon) = (World::<SHIPS>::new(), gate::<_, SHIPS>(Soon(false)));
+    let tokens = gate::<_, SHIPS>(Few(0));
+    let its = tokens.clone();
+    has_to_bring::<SHIPS>(move |at| adds(&its, at));
+    let t = go!([soon] soon.with(&mut top(), |soon, _| soon.0 = true));
+    soon.wait_prompt(&mut top(), &w.me(0), ());
     let got = tokens.wait(&mut top(), &w.me(0), (), FOREVER);
+    join(t);
     assert!(got.is_ok(), "nobody has killed it")
 }

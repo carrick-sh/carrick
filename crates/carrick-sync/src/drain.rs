@@ -198,7 +198,9 @@ impl DrainList {
         check(!self.has_a_rest(), "REST: a thread left one behind");
         self.rest.first.set(rest.0.first.take());
         self.rest.last.set(rest.0.last.take());
-        self.settles()
+        if !wrong!(ARestComesBackUnseen) {
+            self.settles()
+        }
     }
     /// Nodes that were enrolled on this CPU, less those that were granted or withdrawn on it. The
     /// sum over all CPUs is how many nodes wait.
@@ -241,9 +243,11 @@ pub(crate) fn queue_woken<H: Level, P: Platform>(at: &mut At<'_, H>) {
         woken.run(&mut at);
     }
 }
-/// How long a thread may sleep.
-pub(crate) enum Sleeps<H: Level> {
-    /// Until somebody gives back what they hold, and whoever holds it always does. Only [`promptly`](Sleeps::promptly) says so.
+/// How long a thread may sleep. Nobody outside this file can make one by hand: it's [`promptly`](Sleeps::promptly), which asks for a
+/// [`Prompt`], or [`for_long`](Sleeps::for_long).
+pub(crate) struct Sleeps<H: Level>(HowLong<H>);
+enum HowLong<H: Level> {
+    /// Until somebody gives back what they hold, and whoever holds it always does.
     Promptly,
     /// Perhaps for ever. This is [`finishes`], for whoever has something to finish.
     ForLong(fn(&mut At<'_, H>)),
@@ -255,13 +259,18 @@ impl<H: Level> Sleeps<H> {
         reason = "that `T` is `Prompt` is all that it asks"
     )]
     pub(crate) const fn promptly<T: Prompt>() -> Self {
-        Sleeps::Promptly
+        Sleeps(HowLong::Promptly)
+    }
+    /// The mistake of a wait that isn't short.
+    #[cfg(carrick_planted)]
+    pub(crate) fn marked_short(self) -> Self {
+        Sleeps(HowLong::Promptly)
     }
 }
 impl<H: MayAllocate> Sleeps<H> {
     /// Whoever finishes something [pauses](Platform::pauses_in_a_wait) in between, and with a space's list in hand nobody may.
     pub(crate) const fn for_long<P: Platform>() -> Self {
-        Sleeps::ForLong(finishes::<H, P>)
+        Sleeps(HowLong::ForLong(finishes::<H, P>))
     }
 }
 /// Finishes what the running thread has let go, with a [pause](Platform::pauses_in_a_wait) after each part. A kill changes nothing: whoever is
@@ -298,9 +307,9 @@ pub(crate) fn nothing_is_left<H: Level, P: Platform>(at: &mut At<'_, H>, sleeps:
     if !is_loose || wrong!(EndsAfterItsThreadHasGone) {
         return;
     }
-    let door = match sleeps {
-        Sleeps::ForLong(door) => Some(door),
-        Sleeps::Promptly => None,
+    let door = match sleeps.0 {
+        HowLong::ForLong(door) => Some(door),
+        HowLong::Promptly => None,
     };
     let is_early = wrong!(TheDoorStandsBeforeTheDrain);
     if is_early && let Some(door) = door {

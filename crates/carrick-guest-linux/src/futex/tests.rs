@@ -198,6 +198,9 @@ fn a_kernel_page_key_has_its_container() {
 
 /// Whoever sleeps at a number and has nothing to finish pays for that with one look. `a_reader_with_nothing_to_finish_looks_once` is the same for
 /// a pipe.
+///
+/// No mistake: `EverySleepGoesThroughTheDoor` belongs to `carrick-sync`, which may not name the Linux part. Its witness is that other test, and
+/// this one notices it too.
 #[test]
 fn a_futex_wait_looks_once() {
     use carrick_kernel::Secret;

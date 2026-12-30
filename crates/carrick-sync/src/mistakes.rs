@@ -618,6 +618,18 @@ carrick_wire::mistakes! {
     /// A wait that may take for ever says that it's short. So its thread sleeps first, and finishes later what it has let go.
     ALongSleepIsMarkedShort => ["carrick-sync model::rest::many::a_sleeper_waits_for_its_own_rest" says "a thread sleeps for ever",
         "carrick-sync model::rest::ships::a_sleeper_waits_for_its_own_rest" says "a thread sleeps for ever"];
+    /// The same for a wait that may go on with another deadline.
+    ARearmingSleepIsMarkedShort => ["carrick-sync model::rest::many::a_rearming_sleeper_waits_for_its_own_rest" says "a thread sleeps for ever",
+        "carrick-sync model::rest::ships::a_rearming_sleeper_waits_for_its_own_rest" says "a thread sleeps for ever"];
+    /// The same for a wait at several gates.
+    ASleepAtManyIsMarkedShort => ["carrick-sync model::rest::many::a_sleeper_at_two_gates_waits_for_its_own_rest" says "a thread sleeps for ever",
+        "carrick-sync model::rest::ships::a_sleeper_at_two_gates_waits_for_its_own_rest" says "a thread sleeps for ever"];
+    /// The same for the one place beside a line.
+    ASleepBesideIsMarkedShort => ["carrick-sync model::rest::many::a_sleeper_beside_a_line_waits_for_its_own_rest" says "a thread sleeps for ever",
+        "carrick-sync model::rest::ships::a_sleeper_beside_a_line_waits_for_its_own_rest" says "a thread sleeps for ever"];
+    /// A thread has taken what it has to finish over a short sleep, and nobody says that something is loose again. So its next long sleep looks at one word, and sleeps.
+    ARestComesBackUnseen => ["carrick-sync model::rest::many::a_short_sleep_and_then_a_long_one" says "a thread sleeps for ever",
+        "carrick-sync model::rest::ships::a_short_sleep_and_then_a_long_one" says "a thread sleeps for ever"];
     /// Nobody looks first whether there is anything to finish. So each sleep pays for a door that it doesn't need.
     EverySleepGoesThroughTheDoor => ["carrick-ladder a_reader_with_nothing_to_finish_looks_once" says "BeforeItLeft { looks: "];
     /// Whoever finishes what it has let go stops after one part.
