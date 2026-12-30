@@ -1,0 +1,39 @@
+{
+  "program": "select_gone",
+  "arch": "x86_64",
+  "program_sha256": "3bcb6bc935338b4120ecfb576699259f19703fe270d501a0d0414038c9d4b8fe",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 848,
+  "stdout_sha256": "3cdbc3c019ce52791c4bacea4222e41b5c95c56688735d132c51f6c611a3a027",
+  "stdout": "a thread waits in select, and another one closes a number of its first and last set\n  it waits still 1\n  select says 3\n    the closed one\n      to read 1\n      to write 0\n      special 1\n    the other one\n      to read 1\n      to write 0\n      special 0\nthe same, and then the closed one has something to read\n  it waits still 1\n  select says 2\n    the closed one\n      to read 1\n      to write 0\n      special 1\n    the other one\n      to read 0\n      to write 0\n      special 0\nit was closed before\n  select says -9\n    the closed one\n      to read 1\n      to write 0\n      special 1\n    the other one\n      to read 1\n      to write 0\n      special 1\none that is open with O_PATH, and nothing else is ready\n  select says 3\n    it\n      to read 1\n      to write 1\n      special 1\n    the other one\n      to read 0\n      to write 0\n      special 0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "aefa724b7c062fdb859e54765c6981eaefaa7ce39339466d1d2446ec204aba75",
+    "noticed": [
+      0,
+      1,
+      3,
+      9,
+      24,
+      32,
+      39,
+      56,
+      202,
+      257,
+      270,
+      292,
+      293
+    ],
+    "unnoticed": []
+  }
+}
