@@ -1,0 +1,38 @@
+{
+  "program": "execsig",
+  "arch": "aarch64",
+  "program_sha256": "c6614f57c47c2e93e1f21088a4e08fde92a5812da9bfe3ebd1f1957653407300",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 82,
+  "stdout_sha256": "45b26b2b23bad08ff07f8971b0e0e0f8acfe031ba9d5beda89e0316ddaacc307",
+  "stdout": "execve_caught_handler_reset_to_dfl=true\nexecve_ignored_disposition_preserved=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "49250ce73c2134757b6328e08f09d4041082c4f8c48404d2d0f756011f418658",
+    "noticed": [
+      64,
+      73,
+      134,
+      221,
+      222,
+      226
+    ],
+    "unnoticed": [
+      96,
+      132,
+      135,
+      214,
+      215
+    ]
+  }
+}

@@ -1,0 +1,48 @@
+{
+  "program": "epollinmemwake",
+  "arch": "x86_64",
+  "program_sha256": "426682f0f652fdbffe42ea229dfe095e71999a44869f790f9300aa15acca578f",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 22,
+  "stdout_sha256": "9fdde900637ec9932a7bf827686a3b77ecfac3bad18ec1d6c5b687006c7cd751",
+  "stdout": "woke_via_eventfd=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "eaf74b9a524398adc72e81199a592c5b392c7ca4c0a34527de06a5886544e07b",
+    "noticed": [
+      0,
+      1,
+      3,
+      7,
+      9,
+      10,
+      13,
+      56,
+      158,
+      230,
+      233
+    ],
+    "unnoticed": [
+      11,
+      12,
+      14,
+      131,
+      186,
+      202,
+      218,
+      281,
+      290,
+      291
+    ]
+  }
+}

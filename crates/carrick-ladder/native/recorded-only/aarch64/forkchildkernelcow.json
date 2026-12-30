@@ -1,0 +1,45 @@
+{
+  "program": "forkchildkernelcow",
+  "arch": "aarch64",
+  "program_sha256": "3f42219f63ef2719c87563eb6ee0d45194fdd1017dc58bc0980499cc2d655c11",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 245,
+  "stdout_sha256": "f086c5cdf3f7c0ebda0494b0cd47be6e1b3ca511105e40cdfbca1dd1c2ec4a9e",
+  "stdout": "map_ok=true\npipes_ok=true\naltstack_set=true\nhandler_set=true\ncopies=64\ncopy_failures=0\nstraddle_failures=0\ncopy_errno=0\nparent_copies_landed=true\nhandler_ran=true\nhandler_on_the_alternate_stack=true\nholder_kept_pre_fork_bytes=true\nholder_exit=0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "0fdf3ff6bf62d896c86656f80e4d08e11310ce4462b1d9eac484cd1bcfaf285d",
+    "noticed": [
+      57,
+      59,
+      63,
+      64,
+      73,
+      113,
+      130,
+      132,
+      134,
+      178,
+      220,
+      222,
+      226,
+      260
+    ],
+    "unnoticed": [
+      96,
+      135,
+      214,
+      215
+    ]
+  }
+}
