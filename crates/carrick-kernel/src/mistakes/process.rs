@@ -42,6 +42,9 @@ carrick_wire::mistakes! {
     /// A program is killed in a call, goes on there and exits. Its own word counts, and not that of whoever has killed it.
     AnExitOverridesAKill => ["carrick-ladder the_first_to_end_a_process_wins"
         says "the first one to end it hasn't won"];
+    /// The same, but only if there was no memory for it. So nobody hears of that.
+    AnExitHidesThatMemoryRanOut => ["carrick-ladder the_first_to_end_a_process_wins"
+        says "the first one to end it hasn't won"];
     /// A load fails, and its process doesn't end.
     FailedLoadStaysOpen => [
         "carrick-ladder a_load_that_fails_ends_the_process"

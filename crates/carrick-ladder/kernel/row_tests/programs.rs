@@ -1,9 +1,9 @@
 //! Rows about programs: what they call, how they lose their CPU, and what ends them.
 use super::{
     BEGAN_ON, Does, EXITS_LATER, FAULTED, FIRST, GOES_ON, HAS_SET, HAS_STAYED, KILLED, Machine,
-    NOBODY_STAYS, NOBODYS, NOWHERE, RANG, RING, RUNS_ON, Row, SEVEN, SLEEP, SLEPT_ON, WELL,
-    WHO_DOESNT, WHO_EXITS, WHO_IS_ABOUT_TO, WHO_STAYS, last_event, late, loiter, record,
-    round_done, rounds, rounds_done, shared, spin_until, spin_until_or, trace_of, turn,
+    NOBODY_STAYS, NOBODYS, NOWHERE, OUT_OF_MEMORY, RANG, RING, RUNS_ON, Row, SEVEN, SLEEP,
+    SLEPT_ON, WELL, WHO_DOESNT, WHO_EXITS, WHO_IS_ABOUT_TO, WHO_STAYS, last_event, late, loiter,
+    record, round_done, rounds, rounds_done, shared, spin_until, spin_until_or, trace_of, turn,
 };
 use carrick_arch::Arch;
 use carrick_kernel::{Kill, Process, Thread};
@@ -32,6 +32,40 @@ pub fn row(row: &mut Row<'_, '_, '_>, test: &str) -> bool {
     }
     true
 }
+
+/// Who ends a process first, in one round of `the_first_to_end_a_process_wins`.
+///
+/// Where one of them surely comes first, the program stays in its call until all of them have come. If it left, the process could be over before
+/// the second one, and that one couldn't win any more.
+#[derive(Clone, Copy)]
+enum Sort {
+    /// A kill. The program goes on in its call, and only leaves.
+    KillThenItLeaves,
+    /// A kill. The program goes on in its call, and exits there all the same.
+    KillThenItExits,
+    ExitThenKill,
+    /// Nobody knows. The kill aims at the exit itself.
+    BothAim,
+    /// Nobody knows. The kill comes at any moment from the program's last call until it has long gone.
+    AtAnyMoment,
+}
+impl Sort {
+    fn aims(self) -> bool {
+        matches!(self, Sort::BothAim)
+    }
+}
+/// The sorts by turns. The last one has the most, because it goes through all moments.
+const ROUNDS: [Sort; 9] = [
+    Sort::KillThenItLeaves,
+    Sort::ExitThenKill,
+    Sort::BothAim,
+    Sort::BothAim,
+    Sort::AtAnyMoment,
+    Sort::AtAnyMoment,
+    Sort::AtAnyMoment,
+    Sort::AtAnyMoment,
+    Sort::KillThenItExits,
+];
 
 impl Row<'_, '_, '_> {
     fn nothing_is_left_after_a_program(&mut self) {
@@ -249,14 +283,7 @@ impl Row<'_, '_, '_> {
         let ends = self.toys([toy!("toy_keeps"); 2]);
         assert_eq!(ends, [WELL; 2], "how the programs left");
     }
-    /// A kill, and its own exit. By turns, the kill comes first, then the exit, and then nobody knows. After a kill that comes first, the program
-    /// goes on in its call. By turns it exits there all the same, or only leaves.
-    ///
-    /// Where one of them surely comes first, the program stays in its call until all of them have come. If it left, the
-    /// process could be over before the second one, and that one couldn't win any more.
-    ///
-    /// Where nobody knows, a few kills aim at the exit itself. The others come at all moments from the program's last call until it has
-    /// long gone.
+    /// A kill, and its own exit: see [`Sort`]. Two kills come, a plain one and one for want of memory. By turns one of them is the first.
     fn the_first_to_end_a_process_wins(&mut self) {
         // Far more than a call takes, and far less than a round may take.
         const MOST: i32 = 1 << 20;
@@ -273,13 +300,20 @@ impl Row<'_, '_, '_> {
             let here = Cpu::cpu().id.0;
             RUNS_ON.store(here, Relaxed);
             spin_until(|| RUNS_ON.load(Relaxed) != here);
-            let (first, stays) = match n % 9 {
-                0 => (Some(KILLED), WHO_DOESNT),
-                8 => (Some(KILLED), WHO_IS_ABOUT_TO),
-                1 => (Some(SEVEN), WHO_EXITS),
-                _ => (None, NOBODY_STAYS),
+            let sort = ROUNDS[n as usize % ROUNDS.len()];
+            // Both kills come each time. In every second round of a sort the other one is the first.
+            let kills = [(Kill::Asked, KILLED), (Kill::OutOfMemory, OUT_OF_MEMORY)];
+            let [one, other] = kills;
+            let is_turned = n as usize / ROUNDS.len() % 2 == 1 && !sort.aims();
+            let kills = if is_turned { [other, one] } else { kills };
+            let killed = kills[0].1;
+            let (first, stays) = match sort {
+                Sort::KillThenItLeaves => (Some(killed), WHO_DOESNT),
+                Sort::KillThenItExits => (Some(killed), WHO_IS_ABOUT_TO),
+                Sort::ExitThenKill => (Some(SEVEN), WHO_EXITS),
+                Sort::BothAim | Sort::AtAnyMoment => (None, NOBODY_STAYS),
             };
-            let aims = matches!(n % 9, 2 | 3);
+            let aims = sort.aims();
             let waits = if first.is_some() {
                 0
             } else if aims {
@@ -299,12 +333,13 @@ impl Row<'_, '_, '_> {
             } else {
                 loiter(waits)
             }
-            process.end(self.at, Kill::Asked);
-            process.end(self.at, Kill::OutOfMemory);
+            for (why, _) in kills {
+                process.end(self.at, why)
+            }
             WHO_STAYS.store(NOBODY_STAYS, Release);
             let end = self.end_of(&process);
             assert!(
-                first.map_or([KILLED, SEVEN].contains(&end), |first| end == first),
+                first.map_or([killed, SEVEN].contains(&end), |first| end == first),
                 "the first one to end it hasn't won: {end:?}"
             );
             if aims {
