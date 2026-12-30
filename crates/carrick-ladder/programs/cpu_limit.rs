@@ -256,16 +256,13 @@ fn long_over(_: &CStr) {
         .set(SIGXCPU);
         computes_until(2_200);
         may_compute(0, 1, NO_LIMIT);
-        for (time, words) in [
-            (2_600, b"  before the third second is over, it is "),
-            (3_400, b"  and after that                       "),
-        ] {
+        for time in [2_400, 3_400] {
             computes_until(time);
-            say(
-                b"  it has heard the signal ",
-                HEARD.swap(0, Ordering::SeqCst) as i64,
-            );
-            say(words, limits()[0] as i64)
+            let signal = HEARD.swap(0, Ordering::SeqCst);
+            let [soft, _] = limits();
+            say(b"  so many milliseconds are over: ", time as i64);
+            say(b"    it has heard the signal ", signal as i64);
+            say(b"    the soft limit is now ", soft as i64)
         }
     });
     child.say_end()
