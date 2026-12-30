@@ -5,12 +5,12 @@
 )]
 use crate::{
     Sys, TakeError,
-    frames::on_its_way,
+    frames::{Need, on_its_way},
     heap::Size,
     live::{Ends, Links, List, Live, Real, Way},
 };
 use carrick_arch::PAGE;
-use carrick_sync::{At, ChangeL, Drain, Errand, Hears, Keep, Locked, MayAllocate};
+use carrick_sync::{At, ChangeL, Drain, Errand, Keep, Locked, MayAllocate};
 use carrick_wire::{check, must, order, stop, wrong};
 use core::{
     alloc::Layout,
@@ -254,7 +254,7 @@ impl Common {
                 let memory = S::memory();
                 Ok(memory
                     .heap
-                    .take(at, &memory.frames, size, Hears::EachKill)?
+                    .take(at, &memory.frames, size, Need::CanDoWithout)?
                     .into_raw())
             },
             give: |at, piece, size| {
@@ -302,6 +302,9 @@ struct Listed<T> {
     inner: Inner<T>,
 }
 impl<T: Pooled> Pool<T> {
+    /// How large a piece of the heap one of them has, in a pool [with a list](Pool::listed). That is a count of bytes, and all that it has in front of
+    /// it is in there.
+    pub const EACH_LISTED: usize = Self::size_with_links().bytes();
     /// It allocates nothing yet. Only [`live`](Pool::live) knows anything of its objects.
     pub const fn new<S: Sys>() -> Pool<T> {
         let size = const { Self::size::<Inner<T>>() };

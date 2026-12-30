@@ -1,0 +1,43 @@
+{
+  "program": "signalcalls",
+  "arch": "x86_64",
+  "program_sha256": "4ffafe486a30a8695bf23a8342ca6bd4da38eaaee4d984ef277da57f89d32f8c",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 243,
+  "stdout_sha256": "89b8738c07a5b9dd052b226434d256af44a4a59b813ae85ec3cb8993ae8bfa24",
+  "stdout": "sigprocmask_usr1_blocked=true\nsigprocmask_usr1_absent=true\nsigaction_handler_ran=true\nsigaction_restore_rc=0\nsigign_usr2_survived=true\nsigaltstack_size_match=true\nsigaltstack_rc=0\nsigpending_usr1=true\nkill_self_sig0_rc=0\nsigtimedwait_signo=10\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "66894bcabc23ee9e8fefada07907ebb63502bc2d8ccf1fd22382fd2ef9ba60dc",
+    "noticed": [
+      1,
+      7,
+      9,
+      10,
+      13,
+      14,
+      39,
+      62,
+      127,
+      128,
+      131,
+      158,
+      200,
+      218
+    ],
+    "unnoticed": [
+      11,
+      12
+    ]
+  }
+}

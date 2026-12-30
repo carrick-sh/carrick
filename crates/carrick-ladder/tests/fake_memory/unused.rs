@@ -2043,7 +2043,8 @@ fn a_move_reclaims_its_own_left_behind_pages() {
 fn empty_blocks_go_after_left_behind_reclaim() {
     alone("unused::empty_blocks_go_after_left_behind_reclaim", || {
         once(SMALL, |cx| {
-            const BLOCKS: u64 = 16;
+            // So few that one page of the heap has room for all of them, and for a child's, and for who has the two memories.
+            const BLOCKS: u64 = 12;
             let parent = Active::own(cx);
             // Warm the block-map slab page on a whole block so the frame delta below measures only lists and tables.
             map(cx, &parent, Some(pages(100 * 512, 1).start), 1, WRITE).expect("room");
@@ -2055,7 +2056,7 @@ fn empty_blocks_go_after_left_behind_reclaim() {
             cx.drain();
             let before = memory().frames.free(&mut cx.at.lend());
 
-            // Touch page 1 of each of 16 blocks (leaving page 0 mapped and untouched in each block).
+            // Touch page 1 of each block (leaving page 0 mapped and untouched in each block).
             for block in 0..BLOCKS {
                 write(cx, &parent, pages(block * 512 + 1, 1).start, 1).expect("written");
             }
@@ -2069,7 +2070,7 @@ fn empty_blocks_go_after_left_behind_reclaim() {
             cx.drain();
             let its_own = all_frames(cx);
             let came = as_many_as_there_are(cx);
-            // 16 data pages + 16 empty list frames + 16 leaf tables + 1 PD + 1 PDPT = 50 frames.
+            // For each block a page, an empty list frame and a leaf table, and 1 PD + 1 PDPT.
             assert_eq!(
                 came.len(),
                 (BLOCKS as usize) * 3 + 2,
@@ -2129,7 +2130,8 @@ fn empty_blocks_go_after_left_behind_reclaim() {
 fn empty_blocks_go_after_unused_reclaim() {
     alone("unused::empty_blocks_go_after_unused_reclaim", || {
         once(SMALL, |cx| {
-            const BLOCKS: u64 = 16;
+            // So few that one page of the heap has room for all of them, and for a child's, and for who has the two memories.
+            const BLOCKS: u64 = 12;
             let space = Active::own(cx);
             // Warm the block-map slab page on a whole block so frame counts below measure only lists and tables.
             map(cx, &space, Some(pages(100 * 512, 1).start), 1, WRITE).expect("room");
@@ -2141,7 +2143,7 @@ fn empty_blocks_go_after_unused_reclaim() {
             cx.drain();
             let before = memory().frames.free(&mut cx.at.lend());
 
-            // Part 1: touch `0..BEGUN` in 16 blocks (bringing unused zero pages), forget `0..BEGUN` with
+            // Part 1: touch `0..BEGUN` in each block (bringing unused zero pages), forget `0..BEGUN` with
             // `MADV_DONTNEED`, then reclaim the remaining unused pages.
             for block in 0..BLOCKS {
                 for page in 0..BEGUN {
@@ -2153,7 +2155,7 @@ fn empty_blocks_go_after_unused_reclaim() {
             cx.drain();
             let others = all_frames(cx);
             let came = as_many_as_there_are(cx);
-            // 16 * (CAME_ALONG unused pages + 1 empty list + 1 leaf table) + 1 PD + 1 PDPT.
+            // BLOCKS * (CAME_ALONG unused pages + 1 empty list + 1 leaf table) + 1 PD + 1 PDPT.
             assert_eq!(
                 came.len(),
                 (BLOCKS as usize) * (CAME_ALONG + 2) + 2,
@@ -2176,7 +2178,7 @@ fn empty_blocks_go_after_unused_reclaim() {
                 "fork after reclaim leaves no empty block"
             );
 
-            // Part 2: forget `0..BEGUN` in 16 blocks and fork immediately (before any OOM look):
+            // Part 2: forget `0..BEGUN` in each block and fork immediately (before any OOM look):
             // `fork` settles each block and removes empty blocks instead of sharing empty lists with the child.
             for block in 0..BLOCKS {
                 for page in 0..BEGUN {

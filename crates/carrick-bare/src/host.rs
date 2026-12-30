@@ -9,7 +9,7 @@ use carrick_wire::{Atomics, BootRecord, Gpa, TraceRing, bytes_of, image::BLOCK, 
 use std::{
     any::Any,
     cell::Cell,
-    ffi::OsStr,
+    ffi::{OsStr, OsString},
     fmt,
     fs::File,
     io::{self, Write},
@@ -167,7 +167,16 @@ pub fn non_empty_env(name: &str) -> Option<std::ffi::OsString> {
 }
 
 /// The profile of the kernel that ships is `release`.
+///
+/// Cargo takes the flags for it from the environment, and not from the program that asks. So a test with planted mistakes that is started
+/// without them would get a kernel that never stumbles, and would wait for it until its time is over.
 pub fn build_kernel_as(profile: &str, package: &str, program: &str) -> Vec<u8> {
+    let flags = ["CARGO_ENCODED_RUSTFLAGS", "RUSTFLAGS"].map(std::env::var_os);
+    if cfg!(carrick_planted) && !say_planted(&flags) {
+        panic!(
+            "this test was built with planted mistakes, and its kernel wouldn't be: start it with RUSTFLAGS=\"--cfg carrick_planted\""
+        )
+    }
     builds(profile, package, program, None)
 }
 /// The same kernel with everything in its file that a tool on the host wants to know of it: how to follow each function's stack, and names and
@@ -240,6 +249,12 @@ fn builds(profile: &str, package: &str, program: &str, apart: Option<&str>) -> V
     let said = String::from_utf8_lossy(&built.stderr);
     assert!(built.status.success(), "building {program} failed: {said}");
     std::fs::read(&file).unwrap_or_else(|why| panic!("no kernel at {}: {why}", file.display()))
+}
+
+/// Whether Cargo builds a kernel with planted mistakes. It goes by the first of its variables that is there.
+fn say_planted(flags: &[Option<OsString>]) -> bool {
+    let first = flags.iter().flatten().next();
+    first.is_some_and(|flags| flags.to_string_lossy().contains("carrick_planted"))
 }
 
 /// A file of so many bytes, all of them zero, opened twice, and nobody can write to it. It has no name any more, so nothing
@@ -1111,6 +1126,25 @@ mod tests {
         assert_eq!(ships, "release", "it isn't the one that ships");
         let other = std::panic::catch_unwind(|| asked_profile(Some(OsStr::new("release"))));
         assert!(other.is_err(), "nobody knows this word");
+    }
+
+    /// Started by hand, such a test had a kernel without planted mistakes. It hung for 10 s, and nobody could see why.
+    #[test]
+    fn a_test_knows_whether_its_kernel_is_planted() {
+        let planted = || Some(OsString::from("--cfg carrick_planted -C debuginfo=0"));
+        let encoded = || Some(OsString::from("--cfg\u{1f}carrick_planted"));
+        let other = || Some(OsString::from("-C debuginfo=0"));
+        for (flags, is) in [
+            ([None, None], false),
+            ([None, other()], false),
+            ([None, planted()], true),
+            ([encoded(), None], true),
+            ([encoded(), other()], true),
+            // Cargo doesn't look at the second one then.
+            ([other(), planted()], false),
+        ] {
+            assert_eq!(say_planted(&flags), is, "{flags:?}")
+        }
     }
 
     const MACHINE: Machine = if cfg!(target_arch = "x86_64") {

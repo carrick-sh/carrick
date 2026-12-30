@@ -14,7 +14,9 @@ use crate::{
 use carrick_arch::{
     Arch, CpuHead, CpuId, HaltCode, KernelStack, LockOf, OwnerCount, SavedSp, Ticks,
 };
-use carrick_mem::{Memory, Note, Pocket, PocketSize, Ref, STEPS_IN_ONE_HOLD, Space, Sys};
+use carrick_mem::{
+    Memory, Pocket, PocketSize, Ref, STEPS_IN_ONE_HOLD, STEPS_OF_A_LOOK, Space, Sys,
+};
 use carrick_sync::{
     AlarmIs, At, ChangeL, Clock, CpuL, Current, Drain, DrainList, Keep, Keeps, Law, Level, Locked,
     MaySleep, MembersL, OnCpu, Owed, Platform, RawLock, Spin, SpinLock, Timers, Top, Words,
@@ -209,6 +211,10 @@ impl<S: Sys> ThisCpu<S> {
         let this = NonNull::new(S::A::cpu().kernel().cast::<ThisCpu<S>>());
         // SAFETY: `install` put it there, and it stays.
         unsafe { must(this, "this CPU has no record yet").as_ref() }
+    }
+    /// The running thread has let something go that ends in parts, and there is more of it.
+    pub(crate) fn has_a_rest(&self) -> bool {
+        self.drain_list.has_a_rest()
     }
     /// Does all that others want of this CPU, and looks at its clock. Returns that, and the next time that somebody here waits
     /// for. It has set the alarm to that. So whatever comes from now on is in [`CpuHead::pending`], which ends a
@@ -439,6 +445,9 @@ impl<A: Arch> Sys for Real<A> {
     }
     /// With the bell: an errand may have started something at the host, and this CPU may sleep right after its answer.
     fn drains(at: &mut At<'_, Drain>) {
+        if wrong!(AnAnswerRingsForNobody) {
+            return crate::drain::drain_quietly::<Self>(at);
+        }
         drain_here::<Self>(at)
     }
     fn count(what: Count) {
@@ -458,18 +467,13 @@ impl<A: Arch> Sys for Real<A> {
             give_way::<A>(at)
         }
     }
-    fn with_me<R>(f: impl FnOnce(&Current<'_, Self>, Option<&Note<Self>>) -> R) -> Option<R> {
+    fn with_me<R>(f: impl FnOnce(&Current<'_, Self>) -> R) -> Option<R> {
         let seat = Desk::<A>::here().seat.get()?;
         // SAFETY: the thread runs here and asks for itself, so it is there until `f` has returned, even if it sleeps meanwhile.
         let thread = unsafe { seat.as_ref().thread::<A>().as_ref() };
-        check(
-            !thread.note.is_here(),
-            "PAGE: a program that ends for want of memory asks for more",
-        );
-        let or_ends = Some(&thread.note).filter(|_| thread.has_fault.load(Relaxed) != 0);
         thread.wants_memory.store(1, Relaxed);
         // SAFETY: its own word.
-        let done = f(&unsafe { Current::new(thread.word()) }, or_ends);
+        let done = f(&unsafe { Current::new(thread.word()) });
         if !wrong!(MemoryStaysInFront) {
             thread.wants_memory.store(0, Relaxed);
         }
@@ -508,8 +512,7 @@ impl<A: Arch> Sys for Real<A> {
     }
     fn step() {
         if cfg!(debug_assertions) {
-            let steps = &Desk::<A>::here().steps;
-            steps.set(steps.get().saturating_add(1))
+            Desk::<A>::here().goes_on_by(1)
         }
     }
     fn has_an_object() -> bool {
@@ -677,7 +680,7 @@ unsafe impl<A: Arch> Platform for Real<A> {
         }
     }
     /// No slice ends before others want the CPU, so this is mostly a look at one number.
-    fn pauses_in_a_wait(at: &mut At<'_, Top>) {
+    fn pauses_in_a_wait(at: &mut At<'_, ChangeL>) {
         <Self as Sys>::pauses(&mut at.lend())
     }
     fn try_again(tries: u32) -> bool {
@@ -692,7 +695,10 @@ unsafe impl<A: Arch> Platform for Real<A> {
     }
     fn looks_at_one() {
         if cfg!(debug_assertions) {
-            A::looks_at_one()
+            A::looks_at_one();
+            if !wrong!(ALookIsNoStep) {
+                Desk::<A>::here().goes_on_by(STEPS_OF_A_LOOK)
+            }
         }
     }
     fn stumbles(what: Stumble) -> bool {
@@ -2519,6 +2525,11 @@ pub(crate) fn out_if_alone<A: Arch>(at: &mut At<'_, Top>) -> Option<Out> {
 unsafe fn step_aside<A: Arch>(seat: *const Seat, left: Left) {
     // SAFETY: the caller's.
     let thread = unsafe { (*seat).thread::<A>().as_ref() };
+    // What it still has to finish is its own, and it may come back on another CPU.
+    let rest = (!wrong!(ARestStaysOnItsCpu)).then(|| {
+        let list = &ThisCpu::<Real<A>>::mine().drain_list;
+        list.takes_its_rest()
+    });
     // The kernel itself never uses the other registers. So only a program can miss them.
     if thread.space.load(Relaxed).is_null() {
         // SAFETY: the caller's.
@@ -2529,6 +2540,12 @@ unsafe fn step_aside<A: Arch>(seat: *const Seat, left: Left) {
     } else {
         // SAFETY: the caller's.
         unsafe { leave_a_program::<A>(seat, left) }
+    }
+    // Asked for anew: this may be another CPU.
+    if let Some(rest) = rest {
+        ThisCpu::<Real<A>>::mine()
+            .drain_list
+            .has_its_rest_again(rest)
     }
 }
 /// For a mistake. The thread has used more than 10 KiB of its stack when it leaves, wherever it comes from.
@@ -2745,6 +2762,10 @@ pub(crate) struct Desk<A: Arch> {
     slice_ticks: Ticks,
 }
 impl<A: Arch> Desk<A> {
+    /// Bare: a count of steps.
+    fn goes_on_by(&self, steps: u32) {
+        self.steps.set(self.steps.get().saturating_add(steps))
+    }
     /// # Safety
     /// As for [`ThisCpu::install`]. `place` is this CPU's in a row of desks, which has one for each CPU, the first CPU's first.
     pub(crate) unsafe fn install(
@@ -3019,6 +3040,10 @@ impl<A: Arch> Desk<A> {
         loop {
             // Before anything else, because a thread that has left for good may owe the host a bell: `drain_quietly`.
             let Looked { now, first } = self.cpu.catch_up(at);
+            check(
+                !self.cpu.drain_list.has_a_rest(),
+                "REST: something ends in parts, and no thread is behind it",
+            );
             self.cpu.ground.memory.frames.check_all_is_back();
             if let Some(again) = again {
                 // It's in the middle of the kernel, and waits for nobody's program there.
@@ -3247,10 +3272,12 @@ impl<A: Arch> Desk<A> {
             (this.stack.take(), Ref::from_raw(this.thread::<A>()))
         };
         let stack = must(stack, "a thread that ran had no stack");
+        if thread.program.is_some() {
+            Real::<A>::memory().frames.check_says_that_it_gives()
+        }
         if !wrong!(StackNotGivenBack) {
             Real::<A>::memory().stacks.give(at, stack);
         }
-        thread.note.goes();
         drop(thread);
     }
 }

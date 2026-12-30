@@ -28,11 +28,7 @@ pub const PROGRAM: Program = Program::manual(
                 "it polls /proc/<pid>/syscall until the sibling sleeps in rt_sigtimedwait",
             ),
             may_miss: &[SCHED_YIELD],
-            due: Due::Later {
-                slice: Slice(5),
-                until: Until::ItsCalls,
-                why: "sleeps in rt_sigtimedwait (5.4)",
-            },
+            due: Due::AlreadyIn(Slice(5)),
             ..Facts::of(Case {
                 name: "proc_status-sigtimedwait",
                 args: &["sigtimedwait"],

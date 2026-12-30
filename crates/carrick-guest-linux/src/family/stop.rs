@@ -25,15 +25,25 @@ pub(super) struct Heard<S: Sys> {
     itself: Option<Told<S>>,
     its_parent: Option<ToldOfAChild<S>>,
 }
-/// Who was told what a child did, or that orphans have come, and what is still to do for that signal.
+/// Who was told what a child did, or that orphans have come, and what is still to do for that: who sleeps in a wait there and hasn't been looked at,
+/// and who hasn't heard of the signal.
 pub(super) struct ToldOfAChild<S: Sys> {
     parent: Ref<Member<S>>,
-    rest: signal::RestOfSigchld<S>,
+    sleepers: Round,
+    rest: Option<signal::RestOfSigchld<S>>,
 }
 impl<S: Sys> ToldOfAChild<S> {
-    pub(super) fn new(parent: &Ref<Member<S>>, rest: signal::Rest<S>) -> Self {
-        let (parent, rest) = (parent.clone(), rest.of_sigchld());
-        ToldOfAChild { parent, rest }
+    /// `None` if nothing is left to do.
+    pub(super) fn new(
+        parent: &Ref<Member<S>>,
+        sleepers: Round,
+        rest: Option<signal::Rest<S>>,
+    ) -> Option<Self> {
+        (!sleepers.is_over() || rest.is_some()).then(|| ToldOfAChild {
+            parent: parent.clone(),
+            sleepers,
+            rest: rest.map(signal::Rest::of_sigchld),
+        })
     }
     /// `between` comes before each hold.
     pub(super) fn finishes<H: Level>(
@@ -41,7 +51,21 @@ impl<S: Sys> ToldOfAChild<S> {
         at: &mut At<'_, H>,
         between: fn(&mut At<'_, H>),
     ) {
-        if let Some(ToldOfAChild { parent, rest }) = told {
+        let Some(told) = told else { return };
+        let ToldOfAChild {
+            parent,
+            mut sleepers,
+            rest,
+        } = told;
+        // Whoever sleeps there looks for itself, however late it's woken.
+        while !sleepers.is_over() {
+            between(at);
+            sleepers = parent.children.a_portion(at, sleepers);
+            if wrong!(TheOtherSleepersArentWoken) {
+                break;
+            }
+        }
+        if let Some(rest) = rest {
             rest.finishes(at, &parent.signals, between)
         }
     }
@@ -72,6 +96,9 @@ impl<S: Sys> Heard<S> {
             let told = (member.family.known).with(at, |known, at| {
                 let mut budget = signal::Budget::of_one_hold();
                 let news = rest.sends(at, &member.signals, &mut budget)?;
+                if wrong!(ALaterHoldTellsNoParent) {
+                    return None;
+                }
                 known.tells_of_a_halt(at, member.pid, news, &mut budget)
             });
             ToldOfAChild::finishes(told, at, between)
@@ -102,6 +129,12 @@ impl<S: Sys> Known<S> {
     }
     /// The parent of `who` hears of its halt: a wait finds it, and SIGCHLD comes, whatever signal the child sends at its end *(record:
     /// `stop_news`)*. What comes back is what is left of that signal.
+    ///
+    /// The entry gets the news in any case, because a wait asks before it tells of it. SIGCHLD only comes if the process still goes on.
+    ///
+    /// **Nobody who sleeps is woken in this hold,** because it may have much to do already: all threads of the child have their queues looked through. It
+    /// goes over them afterwards, a few in each hold ([`ToldOfAChild::finishes`]). Each of them is looked at as a new wait looks, so it finds the news of
+    /// every child, and a newer round has all that an older one had to say.
     fn tells_of_a_halt(
         &self,
         at: &mut At<'_, FamilyL>,
@@ -109,17 +142,7 @@ impl<S: Sys> Known<S> {
         news: OfAHalt,
         budget: &mut signal::Budget<S>,
     ) -> Option<ToldOfAChild<S>> {
-        let (life, did) = match news {
-            OfAHalt::AllStand(all, by) => {
-                all.told();
-                (Life::Stands(by), ChildDid::Stopped(by))
-            }
-            OfAHalt::GoesOn => (Life::WentOn, ChildDid::WentOn),
-            OfAHalt::CutShort(by) if wrong!(AStopCutShortStands) => {
-                (Life::Stands(by), ChildDid::Stopped(by))
-            }
-            OfAHalt::CutShort(by) => (Life::WentOn, ChildDid::Stopped(by)),
-        };
+        let news = HaltNews::of(news);
         if wrong!(NobodyHearsOfAStop) {
             return None;
         }
@@ -127,15 +150,20 @@ impl<S: Sys> Known<S> {
             return None;
         }
         let parent = self.stands_with(who)?;
-        let sent = FromAChild::default().and_sigchld(Sender::AChild { child: who, did });
+        let goes_on = self.still_goes_on(at, who);
+        let goes_on = goes_on.or_else(|| wrong!(ADeadProcessHasStopped).then(GoesOn::by_mistake));
+        let sent = goes_on.map(|goes_on| news.sigchld(who, &goes_on));
+        let sent = sent.map(|sent| FromAChild::default().and_sigchld(sent));
+        let sent = sent.unwrap_or_default();
         let process = self.process(parent.pid);
         let hears = |at: &mut At<'_, _>, _| {
-            (parent.children).pulse(at, |all| all.does(who, life), Children::all_is_told)
+            (parent.children).begins_a_round(at, |all| all.does(who, news.life()))
         };
-        let ((), rest, news) = (parent.signals).hears_of_a_child(at, process, sent, budget, hears);
+        let (((), sleepers), rest, news) =
+            (parent.signals).hears_of_a_child(at, process, sent, budget, hears);
         check(news.is_none(), "SIGCHLD ends no halt");
         let rest = rest.filter(|_| !wrong!(TheParentsRestIsForgotten));
-        rest.map(|rest| ToldOfAChild::new(parent, rest))
+        ToldOfAChild::new(parent, sleepers, rest)
     }
 }
 impl<S: Sys> Member<S> {
@@ -144,7 +172,7 @@ impl<S: Sys> Member<S> {
     pub(crate) fn looks<T>(
         &self,
         at: &mut At<'_, Top>,
-        (nth, me): (Nth, &Current<'_, S>),
+        nth: Nth,
         mut look: impl FnMut(&mut At<'_, Top>) -> Look<T>,
     ) -> Option<T> {
         loop {
@@ -152,14 +180,10 @@ impl<S: Sys> Member<S> {
                 Look::Got(what) => return Some(what),
                 Look::Stands => return None,
                 Look::HasToStand => {
-                    let ends = match me.word().alive() {
-                        Ok(()) => Goes::ItAlone,
-                        Err(_) => Goes::ItsProcess,
-                    };
                     let news = |signals: &signal::OfProcess<S>, at: &mut At<'_, _>| {
                         signals.stands(at, nth)
                     };
-                    self.counts(at, ends, news, signal::others_go_first::<S>)
+                    self.counts(at, news, signal::others_go_first::<S>)
                 }
                 Look::Stops => self.begins_to_stop(at, nth),
             }
@@ -177,44 +201,35 @@ impl<S: Sys> Member<S> {
         }
         self.signals.tells_all_to_stand(at, walk)
     }
-    /// A thread counts itself, or comes off the count. If all stand now, its process's parent hears of it in this hold. But if the process has
-    /// ended, it hears of that alone.
+    /// A thread counts itself, or comes off the count. If all stand now, its process's parent hears of it in this hold.
     pub(super) fn counts<H: Level>(
         &self,
         at: &mut At<'_, H>,
-        goes: Goes,
         counts: impl FnOnce(&signal::OfProcess<S>, &mut At<'_, FamilyL>) -> Option<OfAHalt>,
         between: fn(&mut At<'_, H>),
     ) {
-        let told = (self.family.known).with(at, |known, at| match counts(&self.signals, at)? {
-            OfAHalt::AllStand(all, _)
-                if goes == Goes::ItsProcess && !wrong!(ADeadProcessHasStopped) =>
-            {
-                all.told();
-                None
-            }
-            news @ (OfAHalt::AllStand(..) | OfAHalt::GoesOn | OfAHalt::CutShort(_)) => {
-                known.tells_of_a_halt(at, self.pid, news, &mut signal::Budget::of_one_hold())
-            }
+        let told = (self.family.known).with(at, |known, at| {
+            let news = counts(&self.signals, at)?;
+            known.tells_of_a_halt(at, self.pid, news, &mut signal::Budget::of_one_hold())
         });
         ToldOfAChild::finishes(told, at, between)
     }
     /// This thread leaves: see [`takes_no_more`](signal::OfProcess::takes_no_more). If the process has to stand, it may be the last for which the others
     /// have waited.
-    pub(crate) fn takes_no_more(&self, at: &mut At<'_, Drain>, nth: Nth, goes: Goes) {
+    pub(crate) fn takes_no_more(&self, at: &mut At<'_, Drain>, nth: Nth) {
         if let Err(still) = self.signals.takes_no_more(at, nth)
             && !wrong!(WhoeverHasGoneStillCounts)
         {
-            self.leaves_the_count(at, nth, goes, still)
+            self.leaves_the_count(at, nth, still)
         }
     }
     // Nearly always no halt is on.
     #[cold]
-    fn leaves_the_count(&self, at: &mut At<'_, Drain>, nth: Nth, goes: Goes, still: StillCounts) {
+    fn leaves_the_count(&self, at: &mut At<'_, Drain>, nth: Nth, still: StillCounts) {
         let news = |signals: &signal::OfProcess<S>, at: &mut At<'_, _>| {
             signals.comes_off_the_count(at, nth, still)
         };
-        self.counts(at, goes, news, signal::goes_on_at_once)
+        self.counts(at, news, signal::goes_on_at_once)
     }
     /// Sends a signal to the one thread with this number, if it belongs to `process` (when given): tkill(2), tgkill(2), rt_tgsigqueueinfo(2). Says
     /// whether that thread was there. If not, it's ESRCH.
@@ -244,8 +259,16 @@ impl<S: Sys> Member<S> {
                 known.has_heard(at, member, sent, (&mut budget, &mut heard))
             }
         });
+        if wrong!(OneThreadsWalkIsForgotten) {
+            return Ok(found);
+        }
+        if wrong!(OneThreadsWalkForgetsWhatWasSaid) {
+            budget = signal::Budget::of_one_hold()
+        }
         heard.finishes(at, &mut budget, signal::others_go_first::<S>);
-        budget.says_so()?;
+        if !wrong!(OneThreadsSignalIsLostUnsaid) {
+            budget.says_so()?
+        }
         Ok(found)
     }
 }

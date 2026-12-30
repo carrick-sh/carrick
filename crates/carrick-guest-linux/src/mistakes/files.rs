@@ -38,6 +38,8 @@ carrick_wire::mistakes! {
     /// `ppoll` has no time to wait, and never lets a signal through.
     ALookForgetsItsSet => ["carrick-ladder poll_lists::a_look_with_a_set_lets_a_signal_through"
         says "a wait takes them in the order"];
+    /// A process stops in the middle of a `poll` and goes on, and the time of the call begins anew.
+    AStopGivesAPollItsTimeAgain => ["carrick-ladder poll_lists::a_stop_leaves_the_time_of_a_poll_as_it_was" says "a tick too late"];
     /// `ppoll` says that all of its time is left, however long it slept.
     APollSaysItsWholeTime => ["carrick-ladder poll_lists::a_wake_leaves_the_time_as_it_was"
         says "how the parent ended"];
@@ -64,9 +66,27 @@ carrick_wire::mistakes! {
     /// `ppoll` sleeps, and holds back what the program does. So a shell that reads a line hears no SIGTERM.
     APollForgetsItsMask => ["carrick-ladder polls::a_poll_lets_a_signal_through" says "a signal comes before the sleep"];
     /// A handler with `SA_RESTART` ends a `poll`, and that is made again. No kernel of Linux does so.
-    APollIsMadeAgain => ["carrick-ladder polls::a_handler_ends_a_poll" says "Poll, with SA_RESTART"];
+    APollIsMadeAgain => ["carrick-ladder polls::a_handler_ends_a_poll" says "Poll, with SA_RESTART",
+        "carrick-ladder each_scenario_ends_as_on_linux" says "a signal has come, and it says 1"];
     /// A handler ends a `poll`, and the list still says what the program had there before.
     ACutPollTellsNothing => ["carrick-ladder polls::a_handler_ends_a_poll" says "Poll, with SA_RESTART"];
+    /// `pselect6` looks at its time before it knows where its signals are. So a program with two mistakes hears of the other one.
+    TheTimeIsReadFirst => ["carrick-ladder cases_that_run_already" says "select-signals: not as on Linux"];
+    /// `select` of an input for what is special there says ENOSYS, because nobody has written how to wait for its end alone.
+    WhatNeverComesIsUnwritten => ["carrick-ladder selects::what_never_comes_holds_nobody_up"
+        says "how it ended"];
+    /// The last reader of a pipe goes, and `select` doesn't put its writing end into the set to read, where Linux has it.
+    WhoeverReadsHearsNoError => ["carrick-ladder selects::a_select_sleeps_until_something_comes" says "the last reader goes"];
+    /// A handler ends a `select`, and its sets are empty then, as `poll`'s list is.
+    ACutSelectEmptiesItsSets => ["carrick-ladder selects::a_handler_ends_a_select" says "23, flags 0"];
+    /// `select` goes by the bits above its first argument too.
+    SelectReadsWholeWords => ["carrick-ladder selects::a_select_goes_by_its_first_argument" says "below 3"];
+    /// `select` hears EBADF of a closed descriptor far above the last one that is open.
+    ASelectLooksPastTheLast => ["carrick-ladder selects::a_select_goes_by_its_first_argument" says "only the first is open"];
+    /// A `select` of hundreds of descriptors never gives way.
+    ALongSelectNeverBreathes => ["carrick-ladder selects::a_long_select_gives_way" says "a long select gives way"];
+    /// Somebody closes a descriptor while a `select` sleeps at it, and that says EBADF at the end.
+    ALaterCloseIsAnError => ["carrick-ladder selects::a_descriptor_goes_while_somebody_selects_it" says "code: 3"];
     /// `FIONREAD` says that nothing of an input is there, however much is.
     AnInputIsNeverCounted => ["carrick-ladder a_program_counts_its_input" says "how often it asks for bytes"];
     /// `ioctl` with `FIONBIO` sets `O_NONBLOCK`, and clears what else `F_SETFL` has set.
@@ -97,5 +117,6 @@ carrick_wire::mistakes! {
     GetFlForgetsAppend => ["carrick-ladder fixed_seeds_match_linux" says "fixed seed mismatch"] only_on "x86_64";
     /// `read` looks up its descriptor number again after waiting, reading from a newly opened pipe.
     ReadLooksUpFdAgain => ["carrick-ladder meetings::a_call_keeps_its_file_after_close_and_reuse"
-        says "the read got a byte from the new pipe"];
+        says "the read got a byte from the new pipe",
+        "carrick-ladder each_scenario_ends_as_on_linux" says "it reads from the wrong pipe: 2"];
 }

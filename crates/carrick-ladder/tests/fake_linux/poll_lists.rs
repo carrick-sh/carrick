@@ -6,8 +6,8 @@ use super::sleeping::{HZ, InTime, somebody_comes};
 use super::*;
 
 /// The pipe that the list has beside [`OUT_OF`] and [`INTO`].
-const FROM: u32 = 3;
-const TO: u32 = 4;
+pub(super) const FROM: u32 = 3;
+pub(super) const TO: u32 = 4;
 /// One more, for [`is_about_to_sleep`].
 const HEARS: u32 = 7;
 const SAYS: u32 = 8;
@@ -15,7 +15,7 @@ const NVAL: u64 = 0x20;
 /// So many milliseconds of `poll`.
 const FOR_EVER: u32 = u32::MAX;
 /// The time of `ppoll`, and its set.
-const TIME: u64 = OWN + 0x4c0;
+pub(super) const TIME: u64 = OWN + 0x4c0;
 const SET_AT: u64 = OWN + 0x480;
 
 /// A descriptor, what the list asks about it, and what it says in the end.
@@ -23,7 +23,7 @@ type One = [u64; 3];
 const fn one(fd: u32, asked: u64, found: u64) -> One {
     [fd as u64, asked, found]
 }
-fn half(at: u64) -> u32 {
+pub(super) fn half(at: u64) -> u32 {
     u32::try_from(at).expect("half a register")
 }
 /// How long it waits, by which call.
@@ -78,16 +78,16 @@ impl Family {
         self.asks_about(Waits::Poll(FOR_EVER), all, bytes(ready))
     }
 }
-fn has_two_pipes(all: &mut Family) {
+pub(super) fn has_two_pipes(all: &mut Family) {
     all.pipes(OWN, 0, [FROM, TO]);
     all.pipes(OWN, 0, [OUT_OF, INTO])
 }
 /// The one that says so has the only CPU, and nobody takes that away. So it's asleep before whoever waits for it here goes on.
-fn is_about_to_sleep(all: &mut Family) {
+pub(super) fn is_about_to_sleep(all: &mut Family) {
     all.moves(WRITE, [SAYS, 1], FAR, bytes(1))
 }
 /// A child that says that it's about to sleep, and does.
-fn forks_a_sleeper(all: &mut Family, sleeper: Begin) {
+pub(super) fn forks_a_sleeper(all: &mut Family, sleeper: Begin) {
     all.pipes(OWN, 0, [HEARS, SAYS]);
     all.forks(sleeper, 2);
     all.moves(READ, [HEARS, 1], FAR, bytes(1))
@@ -232,7 +232,6 @@ fn a_poll_of_very_many_sleeps_until_one_comes() {
     const MANY: usize = 1_000;
     let list_at = FAR;
     let entry = |fd: u32, found: u64| one(fd, IN, found);
-    let word = |[fd, asked, found]: One| fd | asked << 32 | found << 48;
     let mut list = [word(entry(FROM, UNKNOWN)); MANY];
     list[MANY - 1] = word(entry(OUT_OF, UNKNOWN));
     let at = |n: usize| list_at + 8 * n as u64;
@@ -270,12 +269,9 @@ fn a_poll_of_very_many_sleeps_until_one_comes() {
         },
     )
 }
-/// Somebody sleeps in a `poll` that has one pipe in it a thousand times, and a byte comes. The one hold that lets it go on looks at every line.
-/// So whoever may have long lists can hold a lock for too long: `SLICE5.md`, 5.7, has that open. Then this counts fewer.
-///
-/// No mistake: it's no rule that this holds, but what is still missing.
+/// Somebody sleeps in a `poll` that has one pipe in it a thousand times, and a byte comes. No hold looks at more lines than a portion has.
 #[test]
-fn a_wake_looks_at_all_of_a_long_list() {
+fn a_wake_looks_at_a_portion_of_a_long_list() {
     const LINES: usize = 1_000;
     let [fd, asked, _] = one(FROM, IN, NOTHING);
     let list = [fd | asked << 32; LINES];
@@ -294,29 +290,207 @@ fn a_wake_looks_at_all_of_a_long_list() {
     all.comes_to(SECOND);
     all.waits_for_a_good_one(2);
     all.ends();
-    alone("poll_lists::a_wake_looks_at_all_of_a_long_list", || {
-        let (mut host, mut slow) = (linux(), Slow::new(PAGE));
-        host.hold(FIRST);
-        host.hold(SECOND);
-        let program = program_with(bytes_of(&list), &all.0, begins.0);
-        launch_linux(&mut host, 1, [0; 3], &program);
-        slow.serve(&mut host, |_, _| ());
-        only_one_is_at(&host, FIRST);
+    alone(
+        "poll_lists::a_wake_looks_at_a_portion_of_a_long_list",
+        || {
+            let (mut host, mut slow) = (linux(), Slow::new(PAGE));
+            host.hold(FIRST);
+            host.hold(SECOND);
+            let program = program_with(bytes_of(&list), &all.0, begins.0);
+            launch_linux(&mut host, 1, [0; 3], &program);
+            slow.serve(&mut host, |_, _| ());
+            only_one_is_at(&host, FIRST);
+            _ = host.take_most_looks();
+            host.let_go(FIRST);
+            slow.serve(&mut host, |_, _| ());
+            only_one_is_at(&host, SECOND);
+            let looks = host.take_most_looks();
+            assert_eq!(looks, 64, "looks in one hold");
+            host.let_go(SECOND);
+            slow.serve(&mut host, |_, _| ());
+            assert_eq!(slow.news.last(), Some(&(1, EXITED)), "how it ended");
+            stop(host)
+        },
+    )
+}
+/// More lines than three holds look at.
+const MORE: usize = 200;
+const THIRD: u64 = SECOND + 8;
+/// The end of a pipe that goes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Last {
+    Writer,
+    Reader,
+}
+impl Last {
+    fn goes(self) -> u32 {
+        match self {
+            Last::Writer => TO,
+            Last::Reader => FROM,
+        }
+    }
+    /// A line for the other end that asks for nothing, and what it says.
+    fn is_heard(self, found: u64) -> One {
+        match self {
+            Last::Writer => one(FROM, NOTHING, found),
+            Last::Reader => one(TO, NOTHING, found),
+        }
+    }
+    fn is_news(self) -> One {
+        self.is_heard(match self {
+            Last::Writer => HUP,
+            Last::Reader => ERR,
+        })
+    }
+}
+/// A child that asks about one end [`MORE`] times, and only that the other one goes is news for it. It hasn't got that one open itself.
+fn watches_for_the_end(all: &mut Family, last: Last) -> Begin {
+    let begins = all.here();
+    all.closes(last.goes());
+    all.asks(
+        [POLL, with_a_third(half(FAR), FOR_EVER), MORE as u64],
+        bytes(MORE),
+    );
+    all.finds_at(FAR + 8 * (MORE as u64 - 1), word(last.is_news()));
+    all.ends();
+    begins
+}
+fn word([fd, asked, found]: One) -> u64 {
+    fd | asked << 32 | found << 48
+}
+/// Its first process goes on past one place after the other, each time once everybody else sleeps. Says how many places the longest hold
+/// looked at after the last one.
+fn once_the_others_sleep(all: &Family, last: Last, begins: Begin, places: &[u64]) -> u64 {
+    let (mut host, mut slow) = (linux(), Slow::new(PAGE));
+    places.iter().for_each(|place| host.hold(*place));
+    let list = [word(last.is_heard(UNKNOWN)); MORE];
+    let program = program_with(bytes_of(&list), &all.0, begins.0);
+    launch_linux(&mut host, 1, [0; 3], &program);
+    slow.serve(&mut host, |_, _| ());
+    for place in places {
+        only_one_is_at(&host, *place);
         _ = host.take_most_looks();
-        host.let_go(FIRST);
-        slow.serve(&mut host, |_, _| ());
-        only_one_is_at(&host, SECOND);
-        let looks = host.take_most_looks();
-        let lines = LINES as u64;
-        assert!(
-            (lines..lines + 100).contains(&looks),
-            "{looks} looks in one hold"
-        );
-        host.let_go(SECOND);
-        slow.serve(&mut host, |_, _| ());
-        assert_eq!(slow.news.last(), Some(&(1, EXITED)), "how it ended");
-        stop(host)
+        host.let_go(*place);
+        slow.serve(&mut host, |_, _| ())
+    }
+    assert_eq!(slow.news.last(), Some(&(1, EXITED)), "how it ended");
+    let looks = host.take_most_looks();
+    stop(host);
+    looks
+}
+/// Somebody reads a pipe, behind more lines than three holds look at. What a parent writes with this reaches it, also if it writes no more and
+/// goes on to something else.
+fn reaches_a_reader_behind_many(reads: usize, writes: impl FnOnce(&mut Family, u64)) {
+    let buffer = FAR + PAGE as u64;
+    let mut all = Family::new();
+    let watcher = watches_for_the_end(&mut all, Last::Writer);
+    let reader = all.here();
+    for _ in 0..reads {
+        all.moves(READ, [FROM, PAGE as u32], buffer, bytes(PAGE))
+    }
+    all.ends();
+    let begins = all.here();
+    has_two_pipes(&mut all);
+    all.forks(watcher, 2);
+    all.comes_to(FIRST);
+    all.forks(reader, 3);
+    all.comes_to(SECOND);
+    writes(&mut all, buffer);
+    all.waits_for_a_good_one(3);
+    all.closes(TO);
+    all.waits_for_a_good_one(2);
+    all.ends();
+    let looks = once_the_others_sleep(&all, Last::Writer, begins, &[FIRST, SECOND]);
+    assert_eq!(looks, 64, "looks in one hold")
+}
+/// A write is longer than the pipe, so its writer sleeps for a reader. That one sleeps already, behind many. The writer looks at the rest before
+/// it sleeps, or neither would ever go on.
+#[test]
+fn a_long_write_reaches_a_reader_behind_many() {
+    let name = "poll_lists::a_long_write_reaches_a_reader_behind_many";
+    alone(name, || {
+        reaches_a_reader_behind_many(FULL / PAGE + 1, |all, buffer| {
+            all.lists(OWN + 0x400, &[(buffer, FULL as u64), (buffer, PAGE as u64)]);
+            all.moves(WRITEV, [TO, 2], OWN + 0x400, bytes(FULL + PAGE))
+        })
     })
+}
+/// A write has a page, and then a place where nothing is. The page is in the pipe, and the reader hears of it.
+#[test]
+fn a_write_with_a_bad_end_reaches_a_reader_behind_many() {
+    const NOWHERE: u64 = 8;
+    let name = "poll_lists::a_write_with_a_bad_end_reaches_a_reader_behind_many";
+    alone(name, || {
+        reaches_a_reader_behind_many(1, |all, buffer| {
+            all.lists(
+                OWN + 0x400,
+                &[(buffer, PAGE as u64), (NOWHERE, PAGE as u64)],
+            );
+            all.moves(WRITEV, [TO, 2], OWN + 0x400, bytes(PAGE))
+        })
+    })
+}
+/// How a program lets the last one of an end go.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Goes {
+    Closes,
+    Ends,
+}
+/// The last writer or the last reader of a pipe goes, and three watch the other end. The last one stands behind two with more lines each than
+/// three holds look at, and hears of it too. The first one may have gone, with all its lines, before the second hold. That one then looks at the
+/// lines of the second, and never at the last.
+fn reaches_all_who_watch(last: Last, goes: Goes) {
+    let mut all = Family::new();
+    let watcher = watches_for_the_end(&mut all, last);
+    let third = all.here();
+    all.closes(last.goes());
+    all.waits_for_these(&[last.is_news()]);
+    all.ends();
+    let leaver = all.here();
+    all.comes_to(THIRD);
+    if goes == Goes::Closes {
+        all.closes(last.goes());
+        // The others have to hear of it now, and not only as it ends.
+        all.takes_a_byte()
+    }
+    all.ends();
+    let begins = all.here();
+    has_two_pipes(&mut all);
+    all.forks(watcher, 2);
+    all.forks(watcher, 3);
+    all.comes_to(FIRST);
+    all.forks(third, 4);
+    all.comes_to(SECOND);
+    all.forks(leaver, 5);
+    all.closes(last.goes());
+    all.waits_for_a_good_one(2);
+    all.waits_for_a_good_one(3);
+    all.waits_for_a_good_one(4);
+    all.gives_a_byte();
+    all.waits_for_a_good_one(5);
+    all.ends();
+    let looks = once_the_others_sleep(&all, last, begins, &[FIRST, SECOND, THIRD]);
+    assert_eq!(looks, 64, "looks in one hold")
+}
+#[test]
+fn a_closed_pipe_reaches_all_who_watch() {
+    alone("poll_lists::a_closed_pipe_reaches_all_who_watch", || {
+        reaches_all_who_watch(Last::Writer, Goes::Closes)
+    })
+}
+/// The program doesn't close it. It ends, and never comes back from a call.
+#[test]
+fn a_program_ends_and_reaches_all_who_watch() {
+    alone(
+        "poll_lists::a_program_ends_and_reaches_all_who_watch",
+        || reaches_all_who_watch(Last::Writer, Goes::Ends),
+    )
+}
+/// Whoever watches the writers' end hears of an error, and that is said under another gate than what readers hear.
+#[test]
+fn the_last_reader_goes_and_reaches_all_who_watch() {
+    let name = "poll_lists::the_last_reader_goes_and_reaches_all_who_watch";
+    alone(name, || reaches_all_who_watch(Last::Reader, Goes::Closes))
 }
 /// Nothing comes. The call ends with the first tick that isn't too early, and says so: 0, nothing found, and for `ppoll` no time left.
 #[test]
@@ -446,6 +620,50 @@ fn a_wake_leaves_the_time_as_it_was() {
         stop(machine.one.host)
     })
 }
+/// A process stops in the middle of its `poll`, and goes on two seconds later. The time of the call ends when it would have ended without that: a
+/// probe in Docker had 1,000 ms for a stop of 600 ms in a `poll` of 1,000. If the process still stands then, the call ends as soon as it goes on.
+#[test]
+fn a_stop_leaves_the_time_of_a_poll_as_it_was() {
+    alone(
+        "poll_lists::a_stop_leaves_the_time_of_a_poll_as_it_was",
+        || {
+            let mut machine = InTime::new(1);
+            for (seconds, stands) in [(5, 2), (5, 7)] {
+                let name = format!("it stands for {stands} of {seconds} seconds");
+                machine.next_second();
+                let mut all = Family::new();
+                let sleeper = all.here();
+                is_about_to_sleep(&mut all);
+                let time = Waits::Poll(seconds as u32 * 1_000);
+                all.asks_about(time, &[one(OUT_OF, IN, NOTHING)], bytes(0));
+                all.ends();
+                let begins = all.here();
+                has_two_pipes(&mut all);
+                forks_a_sleeper(&mut all, sleeper);
+                all.does([KILL, 2, Signal::SIGSTOP.get().into()]);
+                all.waits_for_a_stop(2, stopped_by(Signal::SIGSTOP));
+                all.comes_to(FIRST);
+                all.does([KILL, 2, Signal::SIGCONT.get().into()]);
+                all.waits_for_a_good_one(2);
+                all.ends();
+                let places = [(FIRST, Ticks(stands * HZ))];
+                let (_, gaps) = (machine.one).goes_through_in_time(&all, begins, &places);
+                let job = machine.one.ran;
+                machine.now += stands * HZ;
+                assert_eq!(gaps, Gaps::NONE, "{name}");
+                if stands < seconds {
+                    machine.passes((seconds - stands) * HZ - 1);
+                    somebody_comes(&mut machine.one);
+                    assert!(!machine.has_ended_well(job), "{name}: a tick too early");
+                    machine.passes(1);
+                    somebody_comes(&mut machine.one)
+                }
+                assert!(machine.has_ended_well(job), "{name}: a tick too late")
+            }
+            stop(machine.one.host)
+        },
+    )
+}
 /// Somebody is killed while it sleeps at several descriptors, one of them listed twice. Nothing of it is left: [`stop`] looks.
 #[test]
 fn whoever_polls_several_is_killed() {
@@ -553,6 +771,105 @@ fn no_memory_for_a_long_poll() {
         launch(&mut host, 3, [0; 3], &code(&[Step::Call([GIVE, 0, 0])]));
         slow.serve(&mut host, |_, _| ());
         assert_eq!(slow.news.last(), Some(&(3, EXITED)));
+        stop(host)
+    })
+}
+/// Exact counts for `poll` with 1 file and with 1,000 files when one pipe is ready:
+/// no switches, no sleeps, no wakes, no faults, and no host requests.
+/// No mistake: exact work counts; any extra call, copy, switch, sleep, wake, fault or host trip fails this test directly.
+#[test]
+fn poll_ready_exact_counts() {
+    const READY_OUT: u32 = FROM;
+    const READY_IN: u32 = TO;
+    const IDLE_OUT: u32 = 5;
+    const IDLE_IN: u32 = 6;
+    const BYTE_AT: u64 = FAR + 3 * PAGE as u64;
+
+    let build = |files: usize, rounds: usize| {
+        let mut list = [u64::from(IDLE_OUT) | IN << 32; 1_000];
+        list[0] = u64::from(READY_OUT) | IN << 32;
+        let mut all = Family::new();
+        let begins = all.here();
+        // Touch the byte buffer once before the timed rounds.
+        all.0.push(Step::Store(BYTE_AT, 1));
+        all.asks([PIPE2, LIST, 0], bytes(0));
+        all.finds_at(LIST, u64::from(READY_OUT) | u64::from(READY_IN) << 32);
+        all.asks([PIPE2, LIST, 0], bytes(0));
+        all.finds_at(LIST, u64::from(IDLE_OUT) | u64::from(IDLE_IN) << 32);
+        all.moves(WRITE, [READY_IN, 1], BYTE_AT, bytes(1));
+        for _ in 0..rounds {
+            all.asks(
+                [POLL, with_a_third(half(FAR), FOR_EVER), files as u64],
+                bytes(1),
+            );
+            all.finds_at(FAR, u64::from(READY_OUT) | IN << 32 | IN << 48);
+        }
+        all.ends();
+        program_with(bytes_of(&list), &all.0, begins.0)
+    };
+
+    alone("poll_lists::poll_ready_exact_counts", || {
+        const EXTRA: i64 = 10;
+        let mut host = linux_with(1);
+        host.stop_the_clock();
+        let mut slow = Slow::new(PAGE);
+        let mut job = 0u32;
+        let mut measure = |files: usize, rounds: usize| -> Vec<u64> {
+            job += 1;
+            let elf = build(files, rounds);
+            let before = host.counts();
+            launch_linux(&mut host, job, [0; 3], &elf);
+            slow.serve(&mut host, |_, _| ());
+            assert_eq!(
+                slow.news.last(),
+                Some(&(job, EXITED)),
+                "files={files} rounds={rounds}"
+            );
+            let after = host.counts();
+            after
+                .iter()
+                .zip(before.iter())
+                .map(|(a, b)| a - b)
+                .collect()
+        };
+        let _warm = measure(1, 1);
+        for files in [1usize, 1_000usize] {
+            let one = measure(files, 1);
+            let more = measure(files, 1 + EXTRA as usize);
+            let diff = |what: Count| more[what as usize] as i64 - one[what as usize] as i64;
+            // Today's count: `poll` copies each `pollfd` in and out one by one, not the least possible.
+            let copies_per_round = 2 * files as i64;
+            // Two heap pieces per page of `pollfd` entries; a `poll` that queues at gates
+            // even when something is ready would allocate more.
+            let pages = (files * 8).div_ceil(PAGE) as i64;
+            let pieces_per_round = 2 * pages;
+            assert_eq!(diff(Count::Call), EXTRA, "{files} files: 1 call per round");
+            assert_eq!(
+                diff(Count::Copy),
+                copies_per_round * EXTRA,
+                "{files} files: today's count is {copies_per_round} copies per round"
+            );
+            assert_eq!(
+                diff(Count::PieceOut),
+                pieces_per_round * EXTRA,
+                "{files} files: {pieces_per_round} heap pieces per round (2 per list page)"
+            );
+            for zero in [
+                Count::Switch,
+                Count::Slept,
+                Count::Wake,
+                Count::Fault,
+                Count::Request,
+                Count::Reply,
+                Count::FrameOut,
+            ] {
+                assert_eq!(
+                    diff(zero),
+                    0,
+                    "{files} files: {zero:?} must stay 0 per round"
+                );
+            }
+        }
         stop(host)
     })
 }

@@ -159,9 +159,13 @@ These work, within the limits that are named, and on both CPUs unless it says ot
 
 - **`ppoll`:** The same. While it waits, the thread has the signal mask that the call brings. With a time of 0 it is EINTR if the mask lets a signal through that was waiting, and nothing is ready.
 
+- **`select`, only on x86-64:** The same as `pselect6` without signals, but for the time: it is a `struct timeval`.
+
+- **`pselect6`:** All of it, with the three sets, the time that is left, and the signals. It waits as `poll` does, and answers ENOSYS for the same few things that can't be waited for yet. A descriptor that is closed when the call begins is EBADF. If another thread closes one later, nobody wakes for that, and the next look puts it into every set that has asked for it, as on Linux. One thing is different on purpose: Linux ignores the bits behind the room that a process's table of descriptors has, and that room never shrinks. Here the room ends with the 64 descriptors in which the highest open one is. So a closed descriptor far above that one is ignored where Linux may say EBADF, if the process once had more of them open. select(2) says that it's ignored.
+
 - **`eventfd`, only on x86-64:** The same as `eventfd2` without a flag.
 
-- **`eventfd2`:** All of the number and its three flags, for `read`, `readv`, `write`, `writev`, `poll`, `ppoll`, `dup`, `fcntl`, `lseek`, `pread64` and `close`. A `write` has to bring exactly 8 bytes, and more than that is EINVAL too, which eventfd(2) doesn't say. In a `writev` each piece is such a write of its own. ENOSYS, and counted, for what nobody has asked real Linux yet: `fstat`, `fstatfs`, `fadvise64` and `FIONREAD`.
+- **`eventfd2`:** All of the number and its three flags, for `read`, `readv`, `write`, `writev`, `poll`, `ppoll`, `select`, `pselect6`, `dup`, `fcntl`, `lseek`, `pread64` and `close`. A `write` has to bring exactly 8 bytes, and more than that is EINVAL too, which eventfd(2) doesn't say. In a `writev` each piece is such a write of its own. ENOSYS, and counted, for what nobody has asked real Linux yet: `fstat`, `fstatfs`, `fadvise64` and `FIONREAD`.
 
 - **`socket`:** There are no sockets yet, so every family is EAFNOSUPPORT. As on Linux, an unknown flag comes before that, and is EINVAL. So is a type that there isn't, if the family has a number below 46, which Linux could know.
 
@@ -204,6 +208,8 @@ These work, within the limits that are named, and on both CPUs unless it says ot
 - **`tkill`:** The same, for one thread. What waits for it is its own, and a deadly signal still ends the process.
 
 - **`tgkill`:** The same.
+
+- **`rt_sigtimedwait`:** All of it: sigwait(3), sigwaitinfo(2) and sigtimedwait(2) stand on it. It takes the lowest signal of its set, the thread's own before those of the process, and no handler hears of that one. EAGAIN once its time is over. With a time of 0 it only looks, and never says EINTR. If the place for the `siginfo_t` is bad, the answer is EFAULT and the signal is gone *(records: `rt_sigtimedwait`, `rt_sigtimedwait-sleeps`)*. A stop ends it with EINTR too, once the process goes on, and what came meanwhile is for the next call *(record: `waits_for_signals-stops`)*. It never gets SIGKILL or SIGSTOP, also if its set has them.
 
 - **`rt_sigqueueinfo`:** A signal with a value, for a process: sigqueue(3) stands on it. 48 bytes of the `siginfo_t` arrive, the kernel writes the signal's number itself, and the rest is 0. If the rest isn't 0, the answer is E2BIG for a code that Linux doesn't know. Only to its own number may a thread say that the kernel has sent it, or `tkill`: EPERM for any other *(records: `rt_sigqueueinfo`, `rt_sigqueueinfo-queue`)*. Real-time signals wait in a queue, whoever sends them: the lowest first, and those of one number in the order in which they came. `RLIMIT_SIGPENDING` of the receiver says how many may wait, and one more is EAGAIN for `tkill` and for a value.
 
@@ -248,6 +254,8 @@ These work, within the limits that are named, and on both CPUs unless it says ot
 - **`sysinfo`:** How long the machine is up, how much memory it has, how much of that is free, and how many threads there are. The rest is 0: see "Different for now".
 
 - **`getrusage`:** For the process and the thread: both times, the most memory that the process ever had, faults, and how often it has slept and given way. Those of its children count once somebody has waited for them. For what is always 0 see "Different for now".
+
+- **`times`:** Own process CPU time and reaped children's CPU time in 10 ms ticks (`USER_HZ = 100`), with elapsed ticks from the machine's own monotonic clock (starting at 0 when the machine boots, whereas Linux starts `(2^32 / HZ) - 300 s` before boot). A `NULL` pointer returns the elapsed ticks alone; an unmapped or read-only pointer answers `EFAULT`.
 
 - **`clock_gettime`:** Every clock. Those that say how long somebody has worked go by its number: any process of the container, also one that has ended until its parent has waited for it, and any living thread of the own process. For a first thread that has left see "Different for now". A coarse clock goes on every 4 ms, as on Debian, and shows until then what it was at that moment. The clocks for a device are EINVAL, because there is none.
 
@@ -337,13 +345,14 @@ A handler that runs ends the wait, and its action says what the program hears:
 | `write`, `writev` to a pipe or to an output | It's made once more | EINTR |
 | `read` and `write` of an eventfd | It's made once more | EINTR |
 | `wait4`, `waitid` | It's made once more | EINTR |
-| `poll`, `ppoll` | EINTR | EINTR |
+| `poll`, `ppoll`, `select`, `pselect6` | EINTR | EINTR |
 | `rt_sigsuspend`, `pause` | EINTR | EINTR |
+| `rt_sigtimedwait` | EINTR | EINTR |
 | `nanosleep`, `clock_nanosleep` | EINTR | EINTR |
 
 - If a part is done already, such as half of a `write`, the call answers how much that was, whatever the action says.
 - What is ready wins: a child that has ended, or bytes that are there, come before the signal. The handler runs all the same, and the call keeps its answer.
-- A `poll` that is ended writes its list back all the same, and it says that nothing was found.
+- A `poll` that is ended writes its list back all the same, and it says that nothing was found. A `select` leaves its sets as they were.
 - If several signals wait, the action of the first one that is taken decides. One for the thread itself comes before one for its process, then one of a mistake such as SIGSEGV, and then the lowest number.
 - A signal without a handler that does nothing ends no wait. A sleep doesn't begin anew then.
 - A sleep that was to last for so long says how much of it is left. One until a time says nothing.
@@ -609,7 +618,7 @@ at any time, and so may the store's `clean_up`: a machine that has the file keep
 
 - **A thread makes another one while a third is in the middle of an `execve`.**
   Here the call does what it always does: there is a new thread, or the caller has to go before it hears an answer. Linux may answer EAGAIN for a moment (seen on 6.12 and 7.0, x86-64, and never without an `execve`). If that `execve` then fails, the caller is still there and has the error.
-  *Why:* EAGAIN says that there are too many threads, and there aren't. `execve_crowd` takes either answer.
+  *Why:* EAGAIN says that there are too many threads, and there aren't. `execve_crowd` and `stress` (N8) take either answer.
 
 - **The signal at a parent's end** (`PR_SET_PDEATHSIG`).
   16 children get theirs at a time, and their parent's end comes after the last. So one can have its signal while another one has none yet, and is still the old parent's child. Linux shows that too now and then (6.12, x86-64), but there all of them come without a pause. Whoever has its signal finds that its parent has ended, and so does whoever waits for that parent or for such a child. Whoever ends meanwhile ends after the parent.
@@ -647,6 +656,14 @@ at any time, and so may the store's `clean_up`: a machine that has the file keep
 - **A signal with a handler, while a thread is in a call that goes on until it's done,** such as a read of a file or the sleep of a parent in `vfork`.
   If the signal is for the process and another thread lets it through, that one runs the handler at once. On Linux it waited for the first thread, which ran the handler after its `vfork`, while another one slept in `rt_sigsuspend` with nothing held back *(record: `vfork_signal_sibling`)*.
   *Why:* Such a call can wait for a host that takes long, and a thread that could run the handler is there. kill(2) promises no program which thread it will be.
+
+- **Which thread gets a signal for the process,** if several could.
+  Here it's always the one that was made first. On Linux it's so only at first, and later it begins with the thread that got the process's last signal *(record: `waits_for_signals-last`)*.
+  *Why:* The kernel would have to keep that thread, and know what becomes of it if it ends. signal(7) says that the kernel chooses any thread, and sigtimedwait(2) that nobody knows which one gets it.
+
+- **Two threads wait in `rt_sigtimedwait` for the same signal, and it comes once.**
+  One gets it, and the other one sleeps on. On Linux that one wakes too and hears EINTR, though no handler has run *(record: `waits_at_the_door-woken`)*.
+  *Why:* Nothing has cut its call short. Whoever calls again after EINTR sees no difference.
 
 - **How many signals may wait** (`RLIMIT_SIGPENDING`).
   Each process counts what waits for it and its threads. Linux counts for all processes of a user together. Here only a real-time signal and one with a value count, and on Linux a SIGUSR1 from `kill` does too.
@@ -703,6 +720,10 @@ at any time, and so may the store's `clean_up`: a machine that has the file keep
 - **`poll` at the last bytes of an input.**
   It says `POLLIN`, and `POLLHUP` only once they are read. Linux says both at once if nobody can write any more. So a `poll` that asks for no bytes would wait for an end that nobody hears of, and it answers ENOSYS.
   *Why:* Nobody asks the host for more before a program wants it. What nobody wants, somebody else may still read.
+
+- **Who hears first of a pipe, if more than 64 lines of `poll` wait for it.**
+  Up to 64 are told in the order in which they came. If there are more, and somebody comes while they are being told, that one may hear before some who were there first.
+  *Why:* The kernel tells 64 at a time, and lets others go on in between. poll(2) promises no order.
 
 - **`FIONREAD` before the first `read` of an input.**
   It says 0, although somebody may have written already. From then on the bytes are on their way, and the next time it counts them. `poll` with time 0 is the same. On Linux both know at once what is in a pipe.
@@ -812,6 +833,10 @@ at any time, and so may the store's `clean_up`: a machine that has the file keep
   It is 1,488 bytes on x86-64 (from the guest CPU's 832-byte AVX `XSAVE` state, regardless of host AVX-512) and 4,720 bytes on arm64 (matching Linux 7.0 without SVE).
   *Why:* Signal frames have the same layout and size on every host of the same CPU.
 
+- **With `EPOLLET` for a set in a set, only something new in line is news.** *(`epoll` itself comes with slice 5.)*
+  An outer set watches an inner one with `EPOLLET`, and the inner one has told of a pipe. If somebody writes to that pipe again before its bytes are taken, Linux tells of it at the outer set once more. Here it doesn't. **So a program that leaves something in the inner set, and then waits at the outer one for more, can wait there for ever although something new has come.** A program that takes from the inner set, and from what it names, until there is nothing hears of everything, as on Linux. An `EPOLL_CTL_MOD` in the inner set does the same as on Linux too: it's news at the outer one only if the inner one has the thing in its line again because of it *(record: `epoll_line-untaken`, and `epoll_line-news` for all the rest)*.
+  *Why:* epoll(7) asks for that with `EPOLLET`: take until the answer is EAGAIN. And each write to something that nobody has taken yet would cost more. If a program needs it, it's built then: `SLICE5.md`, 5.7.
+
 ## Different for now
 
 Nobody has chosen these for good. Don't rely on them.
@@ -832,7 +857,11 @@ Nobody has chosen these for good. Don't rely on them.
   `open` and `openat` say what is wrong with the path itself: an address with nothing at it, no name at all, or a name that is too long. So does Linux 6.12. Linux 7.0 says EMFILE. carrick will answer as the newest Linux does, once that has been asked about everything ([#4936](https://github.com/carrick-sh/carrick/issues/4936)).
 
 - **No memory left.**
-  The process that touches a new page then is ended. If it's the first one, you get `How::OutOfMemory`. If it's a child, its parent sees that SIGKILL ended it, and you hear nothing. If it's a handler that has no memory for what Linux puts onto its stack, SIGSEGV ends the process, as on Linux if nobody may write there. You get `How::Faulted` then, and nothing says that memory was the reason. A `fork` or an `execve` without memory answers ENOMEM. Only if a thread of a process that shares its memory calls `execve`, and there is none for the page where its number becomes 0 (`set_tid_address`), is it too late for an answer. Then SIGKILL ends the process. Its parent gets the signal that `clone` has named, and not yet SIGCHLD. A thread that ends while others of its process go on needs that page too. If there is no memory for it, SIGKILL ends the whole process, because whoever waits for that 0 would wait for ever. Nobody has asked Linux what comes in either case. Linux chooses which process to end, and that may be another one ([#4980](https://github.com/carrick-sh/carrick/issues/4980)). It also ends whoever shares that one's memory: if a child of `vfork` finds no memory, its parent is killed too *(asked by hand, Linux 6.12 on x86-64 with a memory limit)*. Here only the child is ended, and its parent goes on in the memory as the child left it. The same goes for the two that have one memory with `CLONE_VM` alone. When memory is full and a program with several threads is ended for it, another one may be ended too, although memory is on its way back.
+  One memory ends then, with every program that has it. On Linux too, the parent is killed with its child of `vfork` *(asked by hand, Linux 6.12 on x86-64 with a memory limit)*. It's the largest memory of the container that uses the most, and of two of one size the newer one. Shared memory counts once for the container whose program made it, and in the size of each memory that has touched it. So ending the largest memory may bring little back, and then the next one is chosen. Linux chooses by rules of its own, which nobody has asked it for, so it may be another one there. Process 1 of a container is like any other, and the container ends with it. If all programs of some memory have been killed already, that memory is waited for, and nobody else ends.
+  If the first program of a launch ends that way, you get `How::OutOfMemory`. If it's a child, its parent sees that SIGKILL ended it, and you hear nothing. A program that is still being loaded may be chosen too. Then the launch says that there was no memory.
+  A `fork`, an `execve`, an `mmap` or a pipe that finds no memory answers ENOMEM, and nobody ends for it. If a call has already come too far to be undone, it waits, as a touch does.
+  What a program uses is what it has touched, with its page tables and what the kernel keeps for it, such as the data in its pipes. A page that several memories share counts for each of them. Small records of the kernel, such as those of open files, count for nobody, and neither does the page that shows a container the time. If they are what fills the memory, one program ends after the other until there is enough.
+  *Why:* The one that asks for the last page often uses the least, and says nothing about who has the memory.
 
 - **A signal with a handler.**
   Sent signals run their handlers on both CPUs (following Linux on each: x86-64 resets vectors and `DF`/`TF` on entry and refuses alternate-stack spills below `ss_sp` with SIGSEGV, while arm64 Linux 7.0 keeps `v0`–`v31`, `fpcr`, `fpsr` and `NZCV` unchanged and writes spills below `ss_sp` unless the page is unwritable, and reports `SEGV_ACCERR` rather than `SI_KERNEL` on bad `rt_sigreturn`). A handler for SIGCHLD runs when a child ends, and hears which one and how; the two times in its `siginfo_t` are 0. A handler for a program's own mistake runs too, and finds the CPU's own words for it in its context, as on Linux *(record: `faults`, `faults-instructions`, `after_a_fault`)*.
@@ -849,6 +878,10 @@ Nobody has chosen these for good. Don't rely on them.
 
 - **A call in which a thread stands.**
   Once the process goes on, the call waits on. Whether each call then ends as on Linux, such as `rt_sigsuspend` and `ppoll` with a signal that came meanwhile, hasn't been compared yet.
+
+- **The time of a `ppoll` whose process stands.**
+  It goes on, as that of a `poll` does. On Linux the time of `poll` goes on, and that of `ppoll` and `select` stands still with the process: with 1,000 ms for the call and a stop of 600 ms, `poll` came back after 1,000 ms and `ppoll` after 1,600 *(asked in Docker on 6.12, no record)*.
+  *Why:* Nobody has written it yet.
 
 - **The last word of a thread that is killed** can be missing.
   Its word becomes 0 as it ends, as on Linux. But if the CPU doesn't have the page yet, somebody who has been killed doesn't wait for it. That can only show in memory that another process has too, because a kill ends all threads.

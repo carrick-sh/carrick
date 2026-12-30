@@ -203,6 +203,8 @@ carrick_wire::mistakes! {
     /// Whoever takes an object's lock doesn't ask whether another CPU looks at everything just then. So it may change the object meanwhile.
     AnObjectsLockSkipsTheChecker => ["carrick-ladder whoever_takes_an_objects_lock_asks_for_a_check"
         says "a CPU has left, and another one looks at everything, and changes an object"];
+    /// However many wait at a gate, looking at them doesn't count towards the limit of a hold.
+    ALookIsNoStep => ["carrick-ladder a_look_counts_as_steps" says "nobody has counted them"];
     /// Nobody hears of it if a CPU does too much while it has an object's lock.
     AnObjectsHoldCountsNoSteps => ["carrick-ladder an_objects_hold_counts_its_steps"
         says "nobody has counted them"];
@@ -401,6 +403,8 @@ carrick_wire::mistakes! {
         "carrick-ladder threads::a_pipe_writes_no_extra_alarm" says "pipe rounds write one alarm"];
     /// A thread that is about to run, or gives its CPU away, looks from outside as if somebody had to wake it.
     WhoeverIsBetweenSleeps => ["carrick-kernel sched::tests::a_thread_that_a_cpu_has_taken_doesnt_sleep" says "it is about to run"];
+    /// A CPU's answer starts something at the host, and the CPU sleeps after it. Nobody has told the host.
+    AnAnswerRingsForNobody => ["carrick-ladder an_answer_rings_for_what_it_starts" says "bells of an answer"];
     /// A thread gets a CPU, and nobody outside can see that. So a tool on the host takes a stack for whole that changed while it read it.
     ATurnLeavesNoTrace => ["carrick-ladder a_turn_on_a_cpu_leaves_a_trace" says "a turn that nobody can see"];
 }

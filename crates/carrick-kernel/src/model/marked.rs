@@ -2,10 +2,10 @@
 //! list is empty. So these are the models of what must have come back, or been said, by then.
 use super::{
     machine::{
-        beside, catches_up, enable_pockets, faults, idle_until_wake, join_all, on_count, on_pause,
-        reach, register_wake, runs, sets_pockets, start_with, wait_for, wake_cpu,
+        beside, catches_up, enable_pockets, idle_until_wake, join_all, on_count, on_pause, reach,
+        register_wake, runs, sets_pockets, start_with, wait_for, wake_cpu,
     },
-    memory::{Frame, TwoWithAList, pocket_over, range, refused, take, two_with_a_list},
+    memory::{Frame, TwoWithAList, pocket_over, range, take, two_with_a_list},
     pieces::{answers_until, begins_a_pocket, drains, takes_the_rest},
     platform::{Loom, World, top, whole},
 };
@@ -13,13 +13,12 @@ use carrick_arch::Pages;
 use carrick_mem::{Leaves, Pieces, PocketSize, Sys};
 use carrick_wire::Count;
 use loom::sync::atomic::{AtomicBool, Ordering::SeqCst};
-use std::{boxed::Box, iter, sync::Arc, vec::Vec};
+use std::{iter, sync::Arc, vec::Vec};
 
 scenarios! {
     a_page_is_on_the_list_of_a_cpu_with_a_pocket = a_page::<SHIPS>, Some(2), Some(2);
     a_list_becomes_alone_on_a_cpu_with_a_pocket = a_list::<SHIPS>, Some(1), Some(1);
     a_refill_with_something_on_the_list = a_refill::<SHIPS>, Some(1), Some(1);
-    a_space_goes_on_a_cpu_with_a_pocket = a_space::<SHIPS>, Some(1), Some(1);
 }
 
 /// Each CPU may keep pieces, but no page of its own.
@@ -164,42 +163,5 @@ fn a_list<const SHIPS: bool>() {
     drop((page, rest));
     join_all::<SHIPS>();
     drop((child, parent, keep_heap, piece));
-    pocket_over(all)
-}
-/// A program was refused a page. The last count on its space goes on CPU 1, which has got a pocket since. Whoever comes later is refused only when
-/// all of that is back, and has to hear that it is.
-fn a_space<const SHIPS: bool>() {
-    let (world, mut all, space, note) = refused::<SHIPS>();
-    drop(all.split_off(all.len() - 12));
-    drains::<SHIPS>();
-    has_pockets::<SHIPS>();
-    let over = Arc::new(AtomicBool::new(false));
-    let its = Arc::clone(&over);
-    let of_a_cpu = space.clone();
-    space.lets_go(None);
-    space.lets_go(Some(note));
-    space.goes();
-    beside::<SHIPS>(move || {
-        runs(world.me(1));
-        register_wake();
-        begins_a_pocket::<SHIPS>();
-        reach::<SHIPS>(1);
-        wait_for::<SHIPS>(2);
-        of_a_cpu.goes();
-        answers_until::<SHIPS>(&its)
-    });
-    wait_for::<SHIPS>(1);
-    for _ in 0..12 {
-        all.push(take::<SHIPS>().expect("12 are free"))
-    }
-    note.goes();
-    drains::<SHIPS>();
-    faults::<SHIPS>(Box::leak(Box::default()));
-    reach::<SHIPS>(2);
-    // The last of these would wait for ever.
-    let its: Vec<_> = iter::from_fn(take::<SHIPS>).collect();
-    drop(its);
-    over.store(true, SeqCst);
-    wake_cpu(1);
     pocket_over(all)
 }

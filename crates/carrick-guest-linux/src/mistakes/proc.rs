@@ -26,6 +26,8 @@ carrick_wire::mistakes! {
     ProcStatusZombieZeroMasks => ["carrick-ladder programs_from_the_manuals" says "proc_status: not as on Linux"];
     /// `/proc/.../status` swaps `SigPnd` and `ShdPnd`.
     ProcStatusSwapsThreadAndSharedPending => ["carrick-ladder programs_from_the_manuals" says "proc_status: not as on Linux"];
+    /// A thread sleeps in `rt_sigtimedwait`, and `SigBlk` still has what it waits for.
+    ProcStatusShowsWhatItWaitsFor => ["carrick-ladder cases_that_run_already" says "proc_status-sigtimedwait: not as on Linux"];
     /// Writing `/proc/<pid>/comm` skips the same-process check and lets another process rename it.
     ProcCommAllowsOtherProcess => ["carrick-ladder programs_from_the_manuals" says "proc_comm: not as on Linux"];
 }

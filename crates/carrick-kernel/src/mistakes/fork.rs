@@ -7,6 +7,7 @@ carrick_wire::mistakes! {
     /// A child should have its parent's space, and gets a copy. Its parent waits all the same, and never sees what the child has written.
     ALentSpaceIsACopy => [
         "carrick-ladder vfork::a_vfork_has_its_parents_memory" says "how the parent ended",
+        "carrick-ladder each_scenario_ends_as_on_linux" says "a vfork says another number than its child has",
         "carrick-ladder a_vfork_costs_exactly_this" says "rights came back beside 0, where a child can be first at 0 pages"];
     /// Whoever makes a child with a copy of its memory never waits for it, though it said that it would.
     ACopysMakerGoesOn => [
@@ -21,7 +22,7 @@ carrick_wire::mistakes! {
             says "LEAVE: a space goes, and a program still has it",
         "carrick-ladder vfork::a_child_beside_its_parent_without_memory_is_refused"
             says "LEAVE: a space goes, and a program still has it",
-        "carrick-ladder a_parent_without_memory_for_the_number_is_killed"
+        "carrick-ladder a_parent_without_memory_for_the_number_ends_with_its_lender"
             says "LEAVE: a space goes, and a program still has it"];
     /// A child counts as one more program in its space only once whoever made it has let go of all locks. By then it may run, and end.
     ASpaceIsCountedTooLate => ["carrick-kernel model::forks::ships::a_child_runs_at_once"
@@ -29,8 +30,8 @@ carrick_wire::mistakes! {
     /// With more than one CPU, whoever forks is queued five times for nothing. A fork takes at least one turn there and at most five,
     /// so these are the fewest that always show.
     AForkTakesFiveMore => [
-        "carrick-ladder a_fork_costs_exactly_this" says "in the machine's whole life, and 1004 are the most",
-        "carrick-ladder a_vfork_costs_exactly_this" says "in the machine's whole life, and 604 are the most"];
+        "carrick-ladder a_fork_costs_exactly_this" says "in the machine's whole life, and 1005 are the most",
+        "carrick-ladder a_vfork_costs_exactly_this" says "in the machine's whole life, and 605 are the most"];
     /// Its parent has been killed, and the child is there nevertheless.
     CommitsBesideAKill => [
         "carrick-ladder a_parent_killed_before_the_commit_has_no_child"

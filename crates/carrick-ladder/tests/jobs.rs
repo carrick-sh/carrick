@@ -1692,6 +1692,14 @@ where
         self.0.audit(idle)
     }
 }
+/// How a launch went beside a program that has all the memory but for a little.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Went {
+    Ran,
+    /// It wanted a page of its program's, which nobody goes on without. So the largest program ended, and it ran.
+    EndedTheOther,
+    HadNoMemory,
+}
 /// A machine on which each launch finds just so much memory.
 ///
 /// One CPU, or the control thread would give memory back while the program loads, and nobody could say where that
@@ -1714,9 +1722,9 @@ impl Tight {
         serve(&mut host, &mut slow);
         Tight { host, slow, job: 0 }
     }
-    /// A program with two outputs. How much its launch got, whether it got a stack, and whether all that was enough.
+    /// A program with two outputs. How much its launch got, whether it got a stack, and how it went.
     /// Then a kill frees all the memory again.
-    fn launch_with(&mut self, frames: Free, size: usize, few: usize) -> (u64, bool, bool) {
+    fn launch_with(&mut self, frames: Free, size: usize, few: usize) -> (u64, bool, Went) {
         let Tight { host, slow, job } = self;
         let left = (frames, size, few);
         let [apart, side_by_side] = match frames {
@@ -1735,15 +1743,22 @@ impl Tight {
         let got = |what: Count| has[what as usize] - had[what as usize];
         kill(host, *job);
         serve(host, slow);
-        assert_eq!(slow.news.pop(), Some((*job, NEVER_RAN)));
-        let news: Vec<_> = slow.news.drain(..).map(|(_, news)| news).collect();
-        let ran = news == [News::Loaded, EXITED];
-        let failed = news == [News::NotStarted(StartError::NoMemory)];
-        assert!(ran || failed, "with {left:?}: {news:?}");
+        let news: Vec<_> = slow.news.drain(..).collect();
+        let the_other = (*job, NEVER_RAN);
+        let own = |news| (*job + 1, news);
+        let went = if news == [own(News::Loaded), own(EXITED), the_other] {
+            Went::Ran
+        } else if news == [the_other, own(News::Loaded), own(EXITED)] {
+            Went::EndedTheOther
+        } else if news == [own(News::NotStarted(StartError::NoMemory)), the_other] {
+            Went::HadNoMemory
+        } else {
+            panic!("with {left:?}: {news:?}")
+        };
         let what = "frames, pieces of the heap and kernel stacks";
         assert_eq!(host.out(), before, "{what}, with {left:?}");
         let memory = got(Count::PieceOut) + got(Count::FrameOut);
-        (memory, got(Count::StackOut) != 0, ran)
+        (memory, got(Count::StackOut) != 0, went)
     }
 }
 /// Everything that a launch allocates, one after the other, isn't there. The host hears that, and nothing is lost.
@@ -1754,8 +1769,8 @@ fn no_memory_for_a_launch_is_reported() {
         let mut tight = Tight::boot();
         let mut launch_with = |frames, size, few| tight.launch_with(Free::Apart(frames), size, few);
         let mut places = BTreeSet::new();
-        let mut note = |(got, _, ran): (u64, bool, bool)| {
-            if !ran {
+        let mut note = |(got, _, went): (u64, bool, Went)| {
+            if went == Went::HadNoMemory {
                 places.insert(got);
             }
         };
@@ -1777,7 +1792,7 @@ fn no_memory_for_a_launch_is_reported() {
         let all = loop {
             let enough = launch_with(frames, 0, ENOUGH);
             note(enough);
-            let (got, has_stack, ran) = enough;
+            let (got, has_stack, went) = enough;
             if has_stack && takes_a_stack.is_none() {
                 takes_a_stack = Some(frames)
             }
@@ -1791,7 +1806,7 @@ fn no_memory_for_a_launch_is_reported() {
                     }
                 }
             }
-            if ran {
+            if went == Went::Ran {
                 break got;
             }
             frames += 1
@@ -1817,7 +1832,7 @@ fn no_memory_for_a_launch_is_reported() {
 fn the_streams_of_a_launch_take_theirs_first() {
     alone("the_streams_of_a_launch_take_theirs_first", || {
         let mut tight = Tight::boot();
-        let mut enough = |frames| tight.launch_with(frames, 0, ENOUGH).2;
+        let mut enough = |frames| tight.launch_with(frames, 0, ENOUGH).2 == Went::Ran;
         // Its stack stays for all others.
         assert!(enough(Free::SideBySide(100)));
         let apart = (0..100).find(|n| enough(Free::Apart(*n)));

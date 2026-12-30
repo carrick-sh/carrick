@@ -3,18 +3,23 @@
 //!
 //! Nobody ever sleeps. A thread that is told something before it has left its CPU only reads it later.
 use super::*;
-use crate::{Alert, DrainList, MaySleep, ObjectL, RawLock};
+use crate::{Alert, ChangeL, DrainList, Keep, MaySleep, Node, ObjectL, Observer, RawLock};
 use std::{
     boxed::Box,
     cell::{Cell, UnsafeCell},
     mem::ManuallyDrop,
     ops::Deref,
-    sync::atomic::{AtomicPtr, AtomicU64},
+    ptr::NonNull,
+    sync::{
+        Arc,
+        atomic::{AtomicPtr, AtomicU64},
+    },
     vec::Vec,
 };
 
 std::thread_local! {
     static LOOKS: Cell<u32> = const { Cell::new(0) };
+    static PAUSES: Cell<u32> = const { Cell::new(0) };
     static INSERT_STEPS: Cell<usize> = const { Cell::new(0) };
     static LIST: DrainList = const { DrainList::new() };
 }
@@ -75,7 +80,9 @@ unsafe impl Platform for Alone {
         unreachable!("somebody asks for a clock")
     }
     fn time_was_set(_: &Timers<Alone>, _: AlarmIs) {}
-    fn pauses_in_a_wait(_: &mut At<'_, Top>) {}
+    fn pauses_in_a_wait(_: &mut At<'_, ChangeL>) {
+        PAUSES.set(PAUSES.get() + 1)
+    }
     fn try_again(_: u32) -> bool {
         false
     }
@@ -329,6 +336,60 @@ fn a_walk_goes_on_where_it_stopped() {
     assert_eq!(met as usize, looked_at, "looks at each of them once");
     assert!(last.as_ref().goes(), "it's woken");
     for (_, one) in (all.iter().enumerate()).filter(|(nr, _)| !gone.contains(nr)) {
+        one.is_told();
+        assert!(!one.as_ref().goes(), "nobody has woken it")
+    }
+}
+
+/// Two sleep in each of two tables, and somebody waits for each one's turn. One hold walks along both, and may look at three.
+#[test]
+fn two_walks_share_what_a_hold_may_look_at() {
+    const AT_ONCE: u32 = 3;
+    const NOBODYS: Wants = Wants::Sleeps(2);
+    let tables = Kept::new([(); 2].map(|()| Table::new(Turned::new())));
+    // SAFETY: the gates go last, when nobody waits any more.
+    let [one, other]: &'static [Table; 2] = unsafe { &*ptr::from_ref(&*tables) };
+    let all = Kept::new([(); 6].map(|()| Sleeper::new()));
+    for (table, its) in [one, other].into_iter().zip(all.chunks(3)) {
+        table.with(&mut top(), |it, _| it.turn_held = true);
+        let wants = [Wants::Turn, Wants::Sleeps(1), Wants::Sleeps(1)];
+        for (one, want) in its.iter().zip(wants) {
+            assert!(one.as_ref().waits(table, want), "it waits")
+        }
+    }
+    let meets = |_: &Turned, want: &Wants| match want {
+        want if *want == NOBODYS => Meets::This(NOBODYS),
+        Wants::Sleeps(_) | Wants::Turn => Meets::NotThis,
+    };
+    let walk = |sides: &[(Side, Begins)]| {
+        let mut ends = Vec::new();
+        let n = looks(|| {
+            one.hold_two(other, &mut top(), AT_ONCE, |both| {
+                for (side, from) in sides {
+                    let mut left = ToFind { wakes: 1, moves: 0 };
+                    ends.push(both.walk(*side, *from, &mut left, meets))
+                }
+            })
+        });
+        (n, ends)
+    };
+    let front = Begins::AtTheFront;
+    let alone = walk(&[(Side::One, front)]);
+    assert_eq!(
+        alone,
+        (2, [Walked::ToItsEnd].into()),
+        "a walk looks at the line"
+    );
+    let first = walk(&[(Side::One, front), (Side::Other, front)]);
+    let ends = [Walked::ToItsEnd, Walked::NotAll];
+    assert_eq!(first, (AT_ONCE, ends.into()), "looks of the first hold");
+    let second = walk(&[(Side::Other, Begins::WhereItStopped)]);
+    assert_eq!(
+        second,
+        (1, [Walked::ToItsEnd].into()),
+        "looks of the second hold"
+    );
+    for one in all.iter() {
         one.is_told();
         assert!(!one.as_ref().goes(), "nobody has woken it")
     }
@@ -759,4 +820,242 @@ fn futexes_do_as_a_list_does() {
         }
         both.ends()
     }
+}
+
+// ---- objects ------------------------------------------------------------------------------------
+
+/// An object that waits, and does nothing with what it gets. Its count is an `Arc`'s.
+struct Still(Node<Bucket, ObjectL, Alone>);
+#[derive(Clone)]
+struct Counted(Arc<Still>);
+impl Deref for Counted {
+    type Target = Still;
+    fn deref(&self) -> &Still {
+        &self.0
+    }
+}
+// SAFETY: an `Arc` neither moves nor drops what it has while there is a clone.
+unsafe impl Keep<Still> for Counted {
+    fn into_raw(self) -> NonNull<Still> {
+        NonNull::from(ManuallyDrop::new(self).0.as_ref())
+    }
+    unsafe fn from_raw(raw: NonNull<Still>) -> Self {
+        // SAFETY: `into_raw` has kept one count of an `Arc`, and this takes it.
+        Counted(unsafe { Arc::from_raw(raw.as_ptr()) })
+    }
+}
+impl Observer<Bucket> for Still {
+    type Ref = Counted;
+    fn granted(_: &Counted, _: &mut At<'_, Drain>, _: ()) {}
+}
+
+/// A thousand objects wait at one gate, and some threads between them. Whoever leaves is asked whether it's in this queue at all, and that is
+/// one look, wherever it stands: from the back, from the front, and from the middle.
+#[test]
+fn whoever_leaves_looks_at_one() {
+    let futex = Kept::new(Futex::new(Bucket::default()));
+    let new = |_| Counted(Arc::new(Still(Node::new())));
+    let all = Kept::new((0..MANY).map(new).collect::<Vec<_>>());
+    let threads = Kept::new((0..MANY / 100).map(|_| Sleeper::new()).collect::<Vec<_>>());
+    let joins = |one: &Counted| futex.enrol(&mut top(), one, |it: &Still| &it.0, 1);
+    let mut others = threads.iter();
+    // The first one of all is a thread.
+    for (n, one) in all.iter().enumerate() {
+        if n.is_multiple_of(100) {
+            let thread = others.next().expect("one for each hundred");
+            assert!(thread.as_ref().waits(&futex, 1), "nobody has woken it")
+        }
+        joins(one)
+    }
+    let (front, back) = all.split_at(MANY / 2);
+    let (most, left) = (Cell::new(0), Cell::new(0));
+    let leaves = |one: &Counted| {
+        let n = looks(|| {
+            let got = futex.withdraw(&mut top(), &(**one).0);
+            assert!(got.is_none(), "nobody has given it anything")
+        });
+        most.set(n.max(most.get()));
+        left.set(left.get() + 1)
+    };
+    back.iter().rev().step_by(2).for_each(leaves);
+    front.iter().step_by(2).for_each(leaves);
+    // The first thread goes, and then whoever is first is an object.
+    let (first, rest) = threads.split_first().expect("ten of them");
+    first.is_told();
+    assert!(!first.as_ref().goes());
+    front.iter().skip(1).step_by(2).for_each(leaves);
+    back.iter().rev().skip(1).step_by(2).for_each(leaves);
+    assert_eq!(
+        (left.get(), most.get()),
+        (MANY, 1),
+        "how many left, and looks for one"
+    );
+    // Only threads are left, and it is one more time the turn of an object.
+    joins(&all[0]);
+    leaves(&all[0]);
+    assert_eq!(most.get(), 1, "looks behind those who are left");
+    for one in rest {
+        one.is_told();
+        assert!(!one.as_ref().goes())
+    }
+}
+
+/// A queue in the order of what they want: whoever wants less goes in front of those who are there.
+#[derive(Default)]
+struct InOrder;
+impl State for InOrder {
+    type Shared = ();
+    type Want = u32;
+    type Got = ();
+    const NAME: &'static str = "a queue in order";
+    const SORTED: bool = true;
+    fn cmp_want(a: &u32, b: &u32) -> core::cmp::Ordering {
+        a.cmp(b)
+    }
+    fn ready(&self, _: &(), _: &u32) -> bool {
+        false
+    }
+    fn take(&mut self, _: &(), _: &u32) {}
+}
+/// An object of that queue.
+struct Placed(Node<InOrder, ObjectL, Alone>);
+#[derive(Clone)]
+struct CountedToo(Arc<Placed>);
+impl Deref for CountedToo {
+    type Target = Placed;
+    fn deref(&self) -> &Placed {
+        &self.0
+    }
+}
+// SAFETY: as for `Counted`.
+unsafe impl Keep<Placed> for CountedToo {
+    fn into_raw(self) -> NonNull<Placed> {
+        NonNull::from(ManuallyDrop::new(self).0.as_ref())
+    }
+    unsafe fn from_raw(raw: NonNull<Placed>) -> Self {
+        // SAFETY: `into_raw` has kept one count of an `Arc`, and this takes it.
+        CountedToo(unsafe { Arc::from_raw(raw.as_ptr()) })
+    }
+}
+impl Observer<InOrder> for Placed {
+    type Ref = CountedToo;
+    fn granted(_: &CountedToo, _: &mut At<'_, Drain>, _: ()) {}
+}
+/// An object waits, and a thread goes to the front of the queue. The object is still in it.
+#[test]
+fn an_object_leaves_behind_a_new_first_one() {
+    let gate = Kept::new(Gate::<InOrder, ObjectL, Alone>::new(InOrder));
+    let object = CountedToo(Arc::new(Placed(Node::new())));
+    let thread = Kept::new([Sleeper::new()]);
+    gate.enrol(&mut top(), &object, |it: &Placed| &it.0, 2);
+    assert!(thread[0].as_ref().waits(&gate, 1), "it doesn't come");
+    let got = gate.withdraw(&mut top(), &object.0.0);
+    assert!(got.is_none(), "nobody has given it anything");
+    thread[0].is_told();
+    assert!(!thread[0].as_ref().goes(), "nobody has given it anything")
+}
+
+// ---- portions -----------------------------------------------------------------------------------
+
+/// Which numbers are up. Whoever waits for one of them takes nothing.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct Up(u64);
+impl State for Up {
+    type Shared = Rounds;
+    type Want = u32;
+    type Got = ();
+    const NAME: &'static str = "what is up";
+    fn ready(&self, _: &Rounds, n: &u32) -> bool {
+        self.0 & (1 << n) != 0
+    }
+    fn take(&mut self, _: &Rounds, _: &u32) {}
+}
+impl InRounds for Up {
+    const A_PORTION: usize = 1;
+}
+impl OnlyLooks for Up {}
+
+/// A thousand wait at one gate for what doesn't come. One hold looks at a portion of them, and a change at each of them once. Whoever only reads,
+/// or writes what is there already, looks at nobody, and nor does an older change once there is a newer one.
+#[test]
+fn a_hold_looks_at_a_portion() {
+    let gate = Kept::new(Gate::<Up, ObjectL, Alone>::new(Up::default()));
+    let all = Kept::new((0..=MANY).map(|_| Sleeper::new()).collect::<Vec<_>>());
+    let (late, all) = all.split_last().expect("more than a thousand");
+    for one in all {
+        assert!(one.as_ref().waits(&gate, 0), "it doesn't come")
+    }
+    let portion = u32::try_from(Up::A_PORTION).expect("a few");
+    let mut first = Round::default();
+    let n = looks(|| first = gate.changes(&mut top(), |up| up.0 = 2));
+    assert_eq!(n, portion, "looks of a change");
+    let mut again = Round::default();
+    let n = looks(|| {
+        again = gate.changes(&mut top(), |up| up.0 = 2);
+        assert!(gate.reads(&mut top()) == Up(2));
+    });
+    assert_eq!(n, 0, "looks where nothing changes");
+    assert!(again.is_over(), "that was no change");
+    PAUSES.set(0);
+    let rest = looks(|| gate.goes_on(&mut top(), first));
+    let every = u32::try_from(MANY).expect("a few");
+    assert_eq!(
+        PAUSES.get(),
+        every.div_ceil(portion) - 1,
+        "pauses of a whole round"
+    );
+    assert_eq!(rest + portion, every, "looks of a whole round");
+    // Somebody comes who has looked just now.
+    assert!(late.as_ref().waits(&gate, 0), "it doesn't come");
+    let old = gate.changes(&mut top(), |up| up.0 = 4);
+    let mut end = Round::default();
+    let new = gate.changes(&mut top(), |up| up.0 = 8);
+    let n = looks(|| end = gate.a_portion(&mut top(), old));
+    assert_eq!(n, 0, "looks of an older change");
+    assert!(end.is_over(), "there is a newer one");
+    gate.goes_on(&mut top(), new);
+    for one in all.iter().chain([late]) {
+        one.is_told();
+        assert!(!one.as_ref().goes(), "nobody has given it anything")
+    }
+}
+/// A newer change comes after each portion, a thousand times. The one at the back is reached all the same, because each begins where the one
+/// before has stopped.
+#[test]
+fn whoever_stands_at_the_back_is_reached() {
+    let gate = Kept::new(Gate::<Up, ObjectL, Alone>::new(Up::default()));
+    let all = Kept::new((0..MANY).map(|_| Sleeper::new()).collect::<Vec<_>>());
+    let (last, others) = all.split_last().expect("a thousand");
+    for one in others {
+        assert!(one.as_ref().waits(&gate, 0), "it doesn't come")
+    }
+    assert!(last.as_ref().waits(&gate, 1), "it hasn't come yet");
+    for n in 0..MANY / Up::A_PORTION {
+        let next = 2 | u64::from(n.is_multiple_of(2)) << 2;
+        let _: Round = gate.changes(&mut top(), |up| up.0 = next);
+    }
+    assert!(last.as_ref().goes(), "nobody has looked at the last one");
+    for one in others {
+        one.is_told();
+        assert!(!one.as_ref().goes(), "nobody has given it anything")
+    }
+}
+/// Everybody has been looked at, and then all go. They go in the order in which they came.
+#[test]
+fn a_round_keeps_the_order() {
+    let gate = Kept::new(Gate::<Up, ObjectL, Alone>::new(Up::default()));
+    let all = Kept::new((0..8).map(|_| Sleeper::new()).collect::<Vec<_>>());
+    for one in all.iter() {
+        assert!(one.as_ref().waits(&gate, 0), "it hasn't come yet")
+    }
+    for next in [2, 4] {
+        let round = gate.changes(&mut top(), |up| up.0 = next);
+        gate.goes_on(&mut top(), round)
+    }
+    let mut round = gate.changes(&mut top(), |up| up.0 = 1);
+    for one in all.iter() {
+        assert!(one.as_ref().goes(), "it's the next one's turn");
+        round = gate.a_portion(&mut top(), round)
+    }
+    assert!(round.is_over(), "somebody is left")
 }
