@@ -742,6 +742,8 @@ carrick_wire::mistakes! {
     MemoryNeverRunsOut => ["carrick-ladder who_listens_can_take_something_away" says "it had no memory"] only_on "x86_64";
     /// Whoever listens says that a child was killed, and it goes on.
     NobodyIsKilled => ["carrick-ladder who_listens_can_take_something_away" says "it was killed"] only_on "x86_64";
+    /// A child is killed, its container ends because of that, and whoever killed it can't say so any more. Then nobody was killed.
+    ACutKillTookNothing => ["carrick-ladder a_container_may_end_before_whoever_kills_says_so" says "it was killed"] only_on "x86_64";
     /// Whoever listens lets the call through that he has to refuse.
     NobodyIsRefused => ["carrick-ladder who_listens_can_refuse_a_call" says "it was refused"] only_on "x86_64";
     /// Whoever listens keeps a program's input to himself. It finds the null device, and says something else than its record.

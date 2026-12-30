@@ -81,9 +81,19 @@ pub enum Whom {
     One(u32),
 }
 
+/// The container ended before whoever killed one of its processes could say how it went. This can be because of that kill: if the first
+/// process ends when it loses a child, Linux ends all others too, and whoever killed the child is one of them (#5205).
+pub fn cut_off(why: String) -> io::Error {
+    io::Error::new(io::ErrorKind::ConnectionAborted, why)
+}
+fn was_cut_off(why: &io::Error) -> bool {
+    why.kind() == io::ErrorKind::ConnectionAborted
+}
+
 /// `ear` listens for so long to what `run` starts, which gets the path of the socket. The time begins when the program does. `run` comes
 /// back once nobody of the container is there any more. The program finds `input` on its descriptor 0, or the null device. `end` has to
-/// end the container, as in [`Ear::listen`], or one process of it.
+/// end the container, as in [`Ear::listen`], or one process of it. If the container ended before it knew about that one, it says so with
+/// [`cut_off`].
 pub fn while_it_runs<T>(
     ear: Ear,
     most: Duration,
@@ -288,6 +298,10 @@ fn hear(
                     // It hears no answer any more.
                     Ok(()) => hit = Some(call),
                     Err(why) if still_waits(filter, &heard)? => return Err(why),
+                    // It was held here until its container ended, so it never made this call.
+                    Err(why) if was_cut_off(&why) && !wrong!(ACutKillTookNothing) => {
+                        hit = Some(call)
+                    }
                     // Somebody else had ended it before we came.
                     Err(_) => {}
                 }
