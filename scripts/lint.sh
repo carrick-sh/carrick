@@ -85,8 +85,10 @@ done
 # mistakes, whose frames are larger, and the one that ships, for both CPUs.
 if [ "$mode" = "both" ] || [ "$mode" = "planted" ]; then
     cargo run --locked -p carrick-frames --bin large-frames -- with-mistakes
+    cargo run --locked -p carrick-frames --bin object-sizes -- with-mistakes
 fi
 if [ "$mode" = "both" ] || [ "$mode" = "normal" ]; then
     cargo run --locked -p carrick-frames --bin large-frames
+    cargo run --locked -p carrick-frames --bin object-sizes
     RUSTDOCFLAGS="-D warnings" cargo doc --locked --workspace --no-deps
 fi

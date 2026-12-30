@@ -15,7 +15,7 @@ use carrick_ladder::{
     one_each::{Place, own_errands},
 };
 use carrick_linux_abi::{
-    ExitCode, FromArg, Group, SigAction, SigActionFlag, SignalSet, WaitidOptions,
+    ExitCode, FromArg, Group, SigAction, SigActionFlag, SigCode, SigInfo, SignalSet, Uid, WaitidOptions,
 };
 use carrick_mem::{Bytes, STEPS_IN_ONE_HOLD, as_dyn};
 use carrick_wire::End;
@@ -6282,22 +6282,28 @@ fn proc_all_rows_and_questions_matrix() {
             let p_stat = find(at, p_dir, "stat").unwrap().unwrap();
             let p_syscall = find(at, p_dir, "syscall").unwrap().unwrap();
             let p_exe = find(at, p_dir, "exe").unwrap().unwrap();
+            let p_status = find(at, p_dir, "status").unwrap().unwrap();
+            let p_comm = find(at, p_dir, "comm").unwrap().unwrap();
             let p_task = find(at, p_dir, "task").unwrap().unwrap();
             let pt_dir = find(at, p_task, &t.get().to_string()).unwrap().unwrap();
             let pt_stat = find(at, pt_dir, "stat").unwrap().unwrap();
             let pt_syscall = find(at, pt_dir, "syscall").unwrap().unwrap();
+            let pt_status = find(at, pt_dir, "status").unwrap().unwrap();
+            let pt_comm = find(at, pt_dir, "comm").unwrap().unwrap();
 
             let check_matrix = |at: &mut At<'_, Top>,
                                 stage: &str,
                                 p_alive: bool,
                                 t_alive: bool| {
-                let cases: [(&str, Key, [bool; 3]); 10] = [
+                let cases: [(&str, Key, [bool; 3]); 14] = [
                     ("root", root, [true, true, true]),
                     ("self", self_link, [true, true, true]),
                     ("pid", p_dir, [p_alive, p_alive, p_alive]),
                     ("pid/stat", p_stat, [p_alive, p_alive, p_alive]),
                     ("pid/syscall", p_syscall, [p_alive, p_alive, p_alive]),
                     ("pid/exe", p_exe, [p_alive, p_alive, p_alive]),
+                    ("pid/status", p_status, [p_alive, p_alive, p_alive]),
+                    ("pid/comm", p_comm, [p_alive, p_alive, p_alive]),
                     ("pid/task", p_task, [p_alive, p_alive, p_alive]),
                     ("pid/task/tid", pt_dir, [true, t_alive, t_alive]),
                     ("pid/task/tid/stat", pt_stat, [t_alive, t_alive, t_alive]),
@@ -6306,6 +6312,8 @@ fn proc_all_rows_and_questions_matrix() {
                         pt_syscall,
                         [t_alive, t_alive, t_alive],
                     ),
+                    ("pid/task/tid/status", pt_status, [t_alive, t_alive, t_alive]),
+                    ("pid/task/tid/comm", pt_comm, [t_alive, t_alive, t_alive]),
                 ];
                 let questions = [
                     ("Stands", Asks::Stands),
@@ -6360,6 +6368,70 @@ fn proc_all_rows_and_questions_matrix() {
             goes(&p2, &mut at.lend(), end_of(p2.pid));
             goes(&high, &mut at.lend(), end_of(high.pid));
             gets_all(at, first, &[high.pid, p2.pid]);
+        })
+    })
+}
+/// What waits of every signal that can wait, for the process and for its first thread, each with a value.
+fn fills_its_queues(at: &mut At<'_, Top>, by: &Member<Fake>, whose: &Member<Fake>) {
+    let never = SignalSet::unstoppable().with(Signal::SIGCONT.into());
+    let info = SigInfo::sent(Signal::SIGUSR1, SigCode::USER, Pid::FIRST, Uid(0));
+    let value = signal::Brings::Said(info.said_with(None).expect("the rest is 0"));
+    whose.signals.holds_back_only(at, Nth::FIRST, SignalSet::EVERY);
+    for signal in Signal::all().filter(|signal| !never.has(*signal)) {
+        for to in [signal::To::Process, signal::To::Thread(Nth::FIRST)] {
+            let sent = by.sends_as(at, Whom::One(whose.pid), Some(signal), to, value);
+            assert!(sent.is_ok_and(|anybody| anybody), "it's there, and has a place")
+        }
+    }
+}
+/// More processes than one hold goes through get one signal more, and everything that can wait waits for each of them already. Each takes
+/// its way along all of that. SIGCONT also takes back what would stop them.
+///
+/// No mistake: `a_parents_end_is_short` notices if each process has looks of its own. This one says that full queues still fit in.
+#[test]
+fn a_kill_of_many_with_full_queues_is_short() {
+    alone("family::tests::a_kill_of_many_with_full_queues_is_short", || {
+        first_process(|at, first| {
+            let all: Vec<_> = (0..70).map(|_| has_a_child(at, first)).collect();
+            for one in &all {
+                fills_its_queues(at, first, one)
+            }
+            for signal in [Signal::new(64).expect("a signal"), Signal::SIGCONT] {
+                let sends = || first.send_to(at, Whom::Everybody, Some(signal), signal::To::Many);
+                let (sent, steps) = Fake::longest_hold(sends);
+                assert!(sent.is_ok_and(|anybody| anybody), "they are there");
+                assert!(steps <= STEPS_IN_ONE_HOLD.into(), "steps in one hold: {steps}, with {signal:?}")
+            }
+            for one in &all {
+                goes(one, &mut at.lend(), end_of(one.pid))
+            }
+            let all: Vec<_> = all.iter().map(|one| one.pid).collect();
+            gets_all(at, first, &all)
+        })
+    })
+}
+/// A process ends, and 7,000 of one signal still wait for it. They go once no lock is held, and nobody goes through them before.
+///
+/// No mistake: `rows_count_their_steps` notices if a whole row costs a step for each. This one asks for a whole process.
+#[test]
+fn an_end_with_a_long_queue_is_short() {
+    alone("family::tests::an_end_with_a_long_queue_is_short", || {
+        first_process(|at, first| {
+            const MANY: u32 = if cfg!(miri) { 70 } else { 7_000 };
+            let child = has_a_child(at, first);
+            child.signals.holds_back_only(at, Nth::FIRST, SignalSet::EVERY);
+            for _ in 0..MANY {
+                let sent = first.send_to(at, Whom::One(child.pid), Signal::new(64), signal::To::Process);
+                assert!(sent.is_ok_and(|anybody| anybody), "it's there")
+            }
+            let pid = child.pid;
+            let (_, steps) = Fake::longest_hold(|| {
+                goes(&child, &mut at.lend(), end_of(pid));
+                gets_all(at, first, &[pid]);
+                drop(child);
+                own_errands(&mut at.lend())
+            });
+            assert!(steps <= 100, "steps in one hold: {steps}, with {MANY} in a row")
         })
     })
 }

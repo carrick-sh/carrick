@@ -96,7 +96,7 @@ Not in it: N6 (memory after N and 2N rounds), because the runner checks that aro
 | **5.W** | The wall clock's gate, with one alarm, and the body of `wait_or_any` | `wall_waiters`, whose sleepers all wake when the clock is set | 5.F, 5.2, and a review of its page |
 | **5.8** | Timers | the clocks, and how much CPU time is used | 5.F, 5.W |
 | **5.9** | Signals and processes as descriptors | no | 5.4, 5.6 |
-| **5.10** | The files under `/proc` that the list opens | no | –. `stat` comes before 5.5, and 5.5 adds its letter |
+| **5.10** | The files under `/proc` that the list opens | `stat`, `syscall`, `task/`, `status`, `comm` | –. `stat` comes before 5.5, and 5.5 adds its letter `T` |
 | **5.11** | Who ends when memory runs out | built, in review (#4980) | – |
 | **5.12** | The stress, the exact counts, and Docker | no | 5.3, 5.5, 5.6, 5.7, 5.8, 5.11 |
 
@@ -188,7 +188,7 @@ The other programs of the list were left out on purpose, and #4692 says why. The
 | `whose`, `stops`, `ticks`, `polls`, `epolls` | 5.3, 5.5 to 5.8 | Mostly in the ladder as records without a slice that needs them yet: `several_signals threads`, `stop_threads`, `stops_and_conts`, `orphaned_group`, `epoll_numbers`, the timers. **Whoever builds a piece looks there first,** and adds only what is missing |
 | `faults` | 5.2 | In the ladder: `faults`, `faults-instructions`, `faults-order`, `faults-at-once` |
 | `queues` | 5.4 | In the ladder, with `RLIMIT_SIGPENDING` 0 |
-| `stress` | 5.12 | There, with S1, S2, S5, S6 and S9. The others wait for their pieces |
+| `stress` | 5.12 | There, with S1, S2, S3 without timers, `epoll` and `rt_sigtimedwait`, S5, S6, S7, S8, S9 and N8. The others wait for their pieces |
 | `to_and_fro` | 5.12 | Not there: two processes send each other a signal, each with a handler. The timed row |
 
 - **`queues` sets the limit inside a user namespace of its own.** Without one, the limit counts what the same user has waiting elsewhere.
@@ -358,6 +358,7 @@ struct OfOne<P>   { /* as it is, and: */ waits_for: SignalSet, for_thread: Waiti
 - **Each process counts for itself,** and not for its container. So there is no new lock.
 - Before a hold that may tell 64 processes, the call takes 64 rooms. It doesn't count first and begin again. If memory runs out, it's as if too many waited.
 - A child's end takes no room along: a real-time signal from there waits as a standard one does, so two of one number are one.
+- `rt_sigtimedwait` and its table are as written here. The five places ask `told.rs`, which the model runs too, and the rest of the model is still a sketch. A thread that goes to sleep where no handler can run passes on only what goes by it.
 - To make it faster, begin with the rooms that a hold hasn't used: today they go back, and the next hold takes new ones.
 
 **There is no new wait and no new waker.** A thread in `rt_sigtimedwait` sleeps on nothing, as one in `rt_sigsuspend` does, and is woken by the same alert. What is new is one set in its own state: which signals it waits for.
@@ -488,7 +489,7 @@ A call that ends without a signal has nothing to pass on: by its time, by EINTR 
 
 sigtimedwait(2) tells a program to block what it waits for, so the right column is about programs with a mistake. For the third row whoever sends asks the set too, so this piece needs nothing of 5.5.
 
-**A stop ends the call, and doesn't pause it.** It answers EINTR as it's told to stand, and stands on its way out. So a signal that comes while the process stands is *not* its answer, though it's what it wanted. It waits, and the next call gets it. The same goes for a SIGCONT that it waits for *(record: `waits_for_signals-stops`)*. So 5.5's `EvenByAStop` is decided before the thread stands. Until 5.5 is there, no process stops.
+**A stop ends the call, and doesn't pause it.** It answers EINTR as it's told to stand, and stands on its way out. So a signal that comes while the process stands is *not* its answer, though it's what it wanted. It waits, and the next call gets it. The same goes for a SIGCONT that it waits for *(record: `waits_for_signals-stops`)*. So a look of a call that would sleep takes nothing of its set once a halt has begun, and that look is the call's last. A call with a time of 0 isn't cut short, and looks as ever.
 
 **What it brings along**
 
@@ -789,7 +790,7 @@ On Linux the child sends its SIGCHLD for a continue itself, once it runs, and a 
 - **The first look asks nobody to wait.** If something is ready, no watch joins, and there's no wake and no request. A `ppoll` with a set and no time asks no gate at all: it only hears a signal.
 - **Each descriptor counts once for each line of the list,** also if it's there twice. −1 is skipped, a closed one is `POLLNVAL`, and `POLLHUP` and `POLLERR` come unasked (poll(2)).
 - **The files stay open while it waits.** `poll` holds a reference to each. If another thread closes one, `poll` goes on with it. select(2) calls the result unspecified. On Linux the close itself wakes nobody, and then the number is looked up again: with a byte for the old file, or when the time is over, the answer was `POLLNVAL` *(record: `epoll_numbers threads`)*. We do the same.
-- **`select` and `pselect6`** are the same with other lists: "readable" is IN, HUP or ERR, "writable" OUT or ERR, "exceptional" PRI (select(2)). Bits above the first argument aren't read. A closed descriptor is EBADF.
+- **`select` and `pselect6`** are the same with other lists: "readable" is IN, HUP or ERR, "writable" OUT or ERR, "exceptional" PRI (select(2)). Bits above the first argument aren't read. A closed descriptor is EBADF, but only when the call begins. If somebody closes one later, the next look puts it into each set that has asked for it. One opened with `O_PATH` is in all of them from the start *(asked: Linux 6.12)*.
 - **A temporary mask** is 5.1's. If something is ready, the answer is that, and a waiting signal's handler doesn't run in the call *(record)*.
 - **`eventfd`** is a counter with one gate. Readers, writers and whoever polls sleep there, and nobody has a turn. Whoever goes on changes the number in the same hold, so two readers never get the same, and a `poll` only looks: it's never in anybody's way. Writers wait when it would pass 2⁶⁴−2. A `read` gives all and leaves 0, or 1 with `EFD_SEMAPHORE`. All ones is EINVAL, and so is a buffer below 8 bytes *(record)*.
 
@@ -947,7 +948,16 @@ fn passed(set: &mut Set, now: Ticks) -> u64;
 
 *Files:* `proc.rs` (new). `/proc` is a mounted made-up tree where each file is a row in a table and its text is generated at the first `read` and on seeking back to 0.
 
-`/proc/<pid>/stat`, `/proc/<pid>/syscall`, `/proc/<pid>/task/<tid>/stat`, `/proc/<pid>/task/<tid>/syscall` (which `shared_proc.rs`, `several_signals`, `handler_helps`, and others read), and `/proc/<pid>/task` *(from the traces)*. `stat` has 52 fields (proc_pid_stat(5)). What we don't know is 0, and `docs/linux.md` lists it. The letter for the state comes from the thread's word: R, S and Z. **This lands before 5.5,** whose matrix reads it, and 5.5 adds T. **A look must not wake or stop anybody:** it reads under the family's and the signals' lock, and copies out before it writes. `syscall` reads a lock-free atomic snapshot written only when a thread sleeps (zero writes on non-blocking calls).
+`/proc/<pid>/stat`, `/proc/<pid>/status`, `/proc/<pid>/comm`, `/proc/<pid>/syscall`, `/proc/<pid>/task/<tid>/stat`, `/proc/<pid>/task/<tid>/status`, `/proc/<pid>/task/<tid>/comm`, `/proc/<pid>/task/<tid>/syscall` (which `shared_proc.rs`, `several_signals`, `handler_helps`, and others read), and `/proc/<pid>/task` *(from the traces)*. `stat` has 52 fields (proc_pid_stat(5)). What we don't know is 0, and `docs/linux.md` lists it. The letter for the state comes from the thread's word: R, S and Z. **This lands before 5.5,** whose matrix reads it, and 5.5 adds T. **A look must not wake or stop anybody:** it reads under the family's and the signals' lock, and copies out before it writes. `syscall` reads a lock-free atomic snapshot written only when a thread sleeps (zero writes on non-blocking calls). `status` emits only the lines the probes read (`Name`, `State`, `Tgid`, `Pid`, `PPid`, `Threads`, and the five signal masks); `comm` reads and writes the thread's 15-byte name for threads of the caller's own process.
+
+Other `/proc` files opened by probes outside 5.10's current scope (no code here):
+
+| File | Needed by |
+|---|---|
+| `/proc/<pid>/fd` and `/proc/<pid>/fd/<n>` | Slice 6+ (descriptor-path opens, `openat2`, `statfs` lifetime, `procexeidentity`) |
+| `/proc/<pid>/cmdline` | Slice 6+ (`execfailsurvive`, argv inspection) |
+| `/proc/<pid>/statm` (and `VmSize`/`VmRSS` in `status`) | Slice 6+ (`accounting`, memory accounting) |
+| `/proc/cpuinfo` and `/proc/stat` | Slice 6+ (`cpucount`, system CPU topology) |
 
 *Planted:* `AStoppedOneSleeps`, `TheNameEndsTheField` (a program's name may have a bracket and a space).
 

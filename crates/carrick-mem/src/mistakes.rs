@@ -690,7 +690,8 @@ carrick_wire::mistakes! {
     LastHolderCopies => [
         "carrick-ladder rows::the_last_one_keeps_the_page" says "it was the last one's",
         "carrick-ladder rows::a_cut_mapping_forks_its_pages_once" says "it's the only one that has page 0",
-        "carrick-ladder a_fork_costs_exactly_this" says "copies too many, where 0 pages can cost one"];
+        "carrick-ladder a_fork_costs_exactly_this" says "copies too many, where 0 pages can cost one",
+        "carrick-ladder each_scenario_ends_as_on_linux" says "a child's copy is too old by"];
     /// Nobody asks whether a piece of the heap may be taken. So no test ever tries what happens without one.
     APieceComesUnasked => ["carrick-ladder whatever_is_taken_has_a_place"
         says "something was taken, and nobody had asked"];
