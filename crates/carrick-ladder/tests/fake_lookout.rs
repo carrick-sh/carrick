@@ -293,12 +293,14 @@ fn a_container_watches_so_many_things() {
         cx.drains()
     })
 }
-/// Something comes for one of those that are watched, somebody hears of that, and it goes again. All of this costs the same with 10 and with 1,000
-/// of them, in every step that the kernel takes. The others have nothing.
+/// Something comes for one of those that are watched, somebody hears of that, and it goes again. The others have nothing, and nobody asks them.
+///
+/// So 1,000 of them cost more than 10 only where the kernel goes down a tree: that has 10 levels then, and not 4. That a whole machine does exactly
+/// the same work for both is `an_event_costs_exactly_this`.
 #[test]
-fn an_event_costs_the_same_however_many_are_watched() {
+fn an_event_costs_a_way_down_a_tree_however_many_are_watched() {
     once(
-        "an_event_costs_the_same_however_many_are_watched",
+        "an_event_costs_a_way_down_a_tree_however_many_are_watched",
         32 << 20,
         |cx| {
             let [few, many] = [10, 1_000].map(|watched| {
@@ -307,6 +309,12 @@ fn an_event_costs_the_same_however_many_are_watched() {
                 for (key, its) in (0..).zip(&all) {
                     drop(cx.adds(&lookout, key, its).expect("there is memory"));
                 }
+                // Each has had something once, and then nothing any more.
+                all.iter().for_each(|its| cx.comes(*its));
+                cx.drains();
+                assert_eq!(cx.takes(&lookout), watched, "all of them");
+                all.iter().for_each(|its| cx.goes(*its));
+                assert_eq!(cx.takes(&lookout), 0, "and none");
                 cx.drains();
                 // The first, one in the middle, and the last.
                 let steps = [0, all.len() / 2, all.len() - 1].map(|which| {
@@ -325,8 +333,13 @@ fn an_event_costs_the_same_however_many_are_watched() {
                 cx.drains();
                 steps
             });
-            eprintln!("{few:?} {many:?}");
-            assert_eq!(few, many, "steps with 10 and with 1,000")
+            println!("steps with 10: {few:?}, and with 1,000: {many:?}");
+            for (few, many) in few.into_iter().zip(many) {
+                assert!(
+                    many <= 3 * few,
+                    "{few} steps with 10, and {many} with 1,000"
+                )
+            }
         },
     )
 }
