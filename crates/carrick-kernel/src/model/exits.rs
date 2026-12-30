@@ -709,7 +709,7 @@ fn a_group_signal_beside_an_end<const SHIPS: bool>() {
             Some(IT),
             super::signal::To::Many,
         );
-        assert!(sent, "somebody is there");
+        assert_eq!(sent, Ok(true), "somebody is there");
         let has_it = three.signals.waiting(&mut cx.at, Nth::FIRST).has(IT);
         assert!(
             has_it,
