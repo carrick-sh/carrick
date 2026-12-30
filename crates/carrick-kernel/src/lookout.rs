@@ -252,7 +252,9 @@ impl<K: Kind<S>, S: Sys> List<K, S> {
                 self.next = ticket.next();
                 self.line.insert(room, ticket, key);
                 kept.place = Place::InLine(ticket);
-                self.news.once_more()
+                if !wrong!(ComingIntoLineIsNoNews) {
+                    self.news.once_more()
+                }
             }
             (Place::InLine(ticket), false) => {
                 let (room, _) = must(self.line.take(&ticket), IN_LINE);
@@ -290,14 +292,23 @@ impl<K: Kind<S>, S: Sys> List<K, S> {
             news: self.news,
         }
     }
-    /// So many frames would all of it take.
+    /// So many frames would all of it take, with the lookout itself. So an empty one counts too.
     fn counts(&mut self) {
-        let each = size_of::<Entry<K, S>>() + size_of::<Kept<K, S>>() + size_of::<K::Key>();
-        let now = Pages(self.many.saturating_mul(each).div_ceil(PAGE));
+        let each = size_of::<Entry<K, S>>()
+            + Vacant::<K::Key, Kept<K, S>, S>::LEN
+            + Vacant::<Ticket, K::Key, S>::LEN;
+        let entries = if wrong!(AnEntryCountsForNobody) {
+            0
+        } else {
+            self.many.saturating_mul(each)
+        };
+        let itself = if wrong!(AnEmptyLookoutCountsForNobody) {
+            0
+        } else {
+            size_of::<Lookout<K, S>>()
+        };
+        let now = Pages(entries.saturating_add(itself).div_ceil(PAGE));
         let before = self.held.here();
-        if wrong!(AnEntryCountsForNobody) {
-            return;
-        }
         self.held.more(Pages(now.0.saturating_sub(before.0)));
         self.held.fewer(Pages(before.0.saturating_sub(now.0)))
     }
@@ -409,7 +420,7 @@ impl<K: Kind<S>, S: Sys> Lookout<K, S> {
         from: &'static Lookouts<K, S>,
         by: Ref<Tally<S>>,
     ) -> Result<Ref<Self>, TakeError> {
-        let list = List {
+        let mut list = List {
             all: Map::new(),
             line: Map::new(),
             next: Ticket(0),
@@ -420,6 +431,7 @@ impl<K: Kind<S>, S: Sys> Lookout<K, S> {
             by: by.clone(),
             held: Held::nothing(by),
         };
+        list.counts();
         let shown = Gate::new(list.shows());
         let new = Lookout {
             from,
@@ -588,7 +600,8 @@ impl<K: Kind<S>, S: Sys> Turn<'_, K, S> {
     ) -> Result<(), NotThere> {
         self.0.changes(at, |list, at| {
             let kept = list.all.get_mut(&key).ok_or(NotThere)?;
-            (kept.asked, kept.is_asked, kept.heard) = (asked, true, None);
+            let heard = kept.heard.filter(|_| wrong!(WhoeverAsksAnewHasHeard));
+            (kept.asked, kept.is_asked, kept.heard) = (asked, true, heard);
             list.moves(key, at);
             Ok(())
         })
@@ -658,7 +671,11 @@ impl<K: Kind<S>, S: Sys> List<K, S> {
             };
             is_news |= before.is_none_or(|before| saw.news > before);
             *now = saw.news;
-            signs = Some(signs.map_or(saw.signs, |signs| signs | saw.signs))
+            signs = match signs {
+                Some(first) if wrong!(OnlyTheFirstGateIsTold) => Some(first),
+                Some(first) => Some(first | saw.signs),
+                None => Some(saw.signs),
+            }
         }
         Some(Taken {
             data: kept.asked.data,
@@ -672,6 +689,7 @@ impl<K: Kind<S>, S: Sys> List<K, S> {
         let key = taken.entry.key;
         let kept = must(self.all.get_mut(&key), "it was just there");
         match kept.asked.after {
+            After::Stays if wrong!(WhoeverIsTakenStaysInFront) => return,
             After::Stays => {
                 // To the end. It may have left the line since, and come back.
                 if matches!(kept.place, Place::InLine(ticket) if ticket == taken.ticket) {

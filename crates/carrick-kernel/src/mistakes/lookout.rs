@@ -24,9 +24,24 @@ carrick_wire::mistakes! {
     /// An entry that wants to be asked anew after each time stays in line.
     OneShotFiresAgain => ["carrick-kernel model::lookouts::many::an_entry_is_asked_for_anew" says "nobody has asked for it",
         "carrick-kernel model::lookouts::ships::an_entry_is_asked_for_anew" says "nobody has asked for it"];
+    /// An entry comes into the line, and whoever watches the lookout for news hears of none.
+    ComingIntoLineIsNoNews => ["carrick-kernel model::lookouts::many::a_lookout_that_is_watched_for_news" says "to the second one",
+        "carrick-kernel model::lookouts::ships::a_lookout_that_is_watched_for_news" says "to the second one"];
+    /// Somebody asks anew for what they have heard of already, and that still counts as heard.
+    WhoeverAsksAnewHasHeard => ["carrick-kernel model::lookouts::many::somebody_asks_anew_for_an_edge" says "asked anew",
+        "carrick-kernel model::lookouts::ships::somebody_asks_anew_for_an_edge" says "asked anew"];
+    /// What somebody has taken stays in front, as long as something is there. So a call with little room takes the same few each time.
+    WhoeverIsTakenStaysInFront => ["carrick-kernel model::lookouts::many::a_line_and_little_room" says "the second time",
+        "carrick-kernel model::lookouts::ships::a_line_and_little_room" says "the second time"];
+    /// A thing says something at both of its gates, and whoever takes it hears of one.
+    OnlyTheFirstGateIsTold => ["carrick-kernel model::lookouts::many::one_of_two_gates_says_something" says "both",
+        "carrick-kernel model::lookouts::ships::one_of_two_gates_says_something" says "both"];
+    /// Only the entries of a lookout count. So a program can have as many empty ones as it likes, and they are in no sum.
+    AnEmptyLookoutCountsForNobody => ["carrick-kernel model::lookouts::many::what_it_takes_counts" says "an empty one",
+        "carrick-kernel model::lookouts::ships::what_it_takes_counts" says "an empty one"];
     /// Nobody pays for what somebody lets a lookout watch.
-    AnEntryCountsForNobody => ["carrick-kernel model::lookouts::many::what_it_takes_counts" says "one entry",
-        "carrick-kernel model::lookouts::ships::what_it_takes_counts" says "one entry"];
+    AnEntryCountsForNobody => ["carrick-kernel model::lookouts::many::what_it_takes_counts" says "many entries",
+        "carrick-kernel model::lookouts::ships::what_it_takes_counts" says "many entries"];
     /// A call with much room takes until the line is empty. What stays in line is reported again and again, for ever.
     AWayHasNoEnd => ["carrick-kernel model::lookouts::many::one_thing_in_two_of_them" says "Model exceeded maximum number of branches",
         "carrick-kernel model::lookouts::ships::one_thing_in_two_of_them" says "Model exceeded maximum number of branches"];

@@ -477,6 +477,8 @@ pub struct Vacant<K: Ord, V, S: Sys, A: About<K, V> = ()> {
     entry: PhantomData<Later<K, V, A>>,
 }
 impl<K: Ord, V, S: Sys, A: About<K, V>> Vacant<K, V, S, A> {
+    /// So many bytes does it take, with the links of its tree.
+    pub const LEN: usize = size_of::<Later<K, V, A>>();
     pub fn new<H: MayAllocate>(at: &mut At<'_, H>) -> Result<Self, TakeError> {
         Self::new_as(at, Hears::EachKill)
     }

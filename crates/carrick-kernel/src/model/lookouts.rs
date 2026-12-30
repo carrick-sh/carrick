@@ -30,6 +30,11 @@ crate::scenarios! {
     a_lookout_in_another_one = a_lookout_in_another_one::<SHIPS>, Some(2);
     one_thing_in_two_of_them = one_thing_in_two_of_them::<SHIPS>, Some(2);
     an_entry_is_asked_for_anew = an_entry_is_asked_for_anew::<SHIPS>, Some(2);
+    a_line_and_little_room = a_line_and_little_room::<SHIPS>, None;
+    a_line_of_edges_and_little_room = a_line_of_edges_and_little_room::<SHIPS>, None;
+    somebody_asks_anew_for_an_edge = somebody_asks_anew_for_an_edge::<SHIPS>, None;
+    a_lookout_that_is_watched_for_news = a_lookout_that_is_watched_for_news::<SHIPS>, None;
+    something_comes_as_the_inner_one_is_asked = something_comes_as_the_inner_one_is_asked::<SHIPS>, Some(2);
     what_it_takes_counts = what_it_takes_counts::<SHIPS>, Some(2);
     killed_between_two_parts = killed_between_two_parts::<SHIPS>, Some(2);
     a_thing_ends_between_two_parts = a_thing_ends_between_two_parts::<SHIPS>, Some(2);
@@ -215,9 +220,19 @@ fn takes<const SHIPS: bool>(
     of: &Ref<All<SHIPS>>,
     me: &Current<'static, S<SHIPS>>,
 ) -> std::vec::Vec<(u8, Signs)> {
+    takes_so_many(of, me, usize::MAX)
+}
+/// The same with little room.
+fn takes_so_many<const SHIPS: bool>(
+    of: &Ref<All<SHIPS>>,
+    me: &Current<'static, S<SHIPS>>,
+    room: usize,
+) -> std::vec::Vec<(u8, Signs)> {
     let all = in_turn(of, me, |turn, at| {
         let (mut way, mut all) = (turn.begins(at), std::vec![]);
-        while let Some(taken) = turn.next(at, &mut way) {
+        while all.len() < room
+            && let Some(taken) = turn.next(at, &mut way)
+        {
             let Taken { data, signs, .. } = taken;
             all.push((data, signs));
             turn.settles(at, taken)
@@ -427,6 +442,10 @@ fn one_of_two_gates_says_something<const SHIPS: bool>() {
     drains::<SHIPS>();
     join_all::<SHIPS>();
     assert_eq!(takes(&lookout, &me), [(7, 2)], "the second one");
+    comes(first);
+    drains::<SHIPS>();
+    assert_eq!(takes(&lookout, &me), [(7, 3)], "both");
+    goes(first);
     goes(second);
     drains::<SHIPS>();
     assert_eq!(takes(&lookout, &me), [], "neither");
@@ -534,23 +553,207 @@ fn an_entry_is_asked_for_anew<const SHIPS: bool>() {
     assert_eq!(takes(&lookout, &me), [(8, 1)], "somebody has asked for it");
     over([lookout], entry)
 }
-/// All that a lookout keeps counts for whoever made it, until the entries are gone.
+/// Five things, and room for two. As real Linux has it: `epoll_line`.
+const COME: [u8; 5] = [3, 1, 5, 2, 4];
+fn five<const SHIPS: bool>(
+    of: &Ref<All<SHIPS>>,
+    me: &Current<'static, S<SHIPS>>,
+    after: After,
+) -> [Its<SHIPS>; 5] {
+    let toys = [1, 2, 3, 4, 5].map(|key| {
+        let toy = nothing_there();
+        drop(adds(of, me, key, Watched::One(toy), after));
+        toy
+    });
+    for key in COME {
+        comes(toys[usize::from(key) - 1]);
+        drains::<SHIPS>()
+    }
+    toys
+}
+/// Whom a call with so much room hears of.
+fn hears<const SHIPS: bool>(
+    of: &Ref<All<SHIPS>>,
+    me: &Current<'static, S<SHIPS>>,
+    room: usize,
+) -> std::vec::Vec<u8> {
+    let all = takes_so_many(of, me, room);
+    all.into_iter().map(|(key, _)| key).collect()
+}
+/// They come first in, first out. What has been taken goes to the end, as long as something is there.
+fn a_line_and_little_room<const SHIPS: bool>() {
+    let (_, me, lookout) = begins::<SHIPS>();
+    let toys = five(&lookout, &me, After::Stays);
+    assert_eq!(hears(&lookout, &me, 2), [3, 1], "the first time");
+    assert_eq!(hears(&lookout, &me, 2), [5, 2], "the second time");
+    assert_eq!(hears(&lookout, &me, 2), [4, 3], "the third time");
+    assert_eq!(hears(&lookout, &me, 2), [1, 5], "the fourth time");
+    comes(toys[0]);
+    drains::<SHIPS>();
+    assert_eq!(hears(&lookout, &me, 8), [2, 4, 3, 1, 5], "all of them");
+    over([lookout], ());
+
+    // Somebody takes what one of them has before anybody has heard of it. When it has something again, it comes last.
+    let lookout = another::<SHIPS>();
+    let toys = five(&lookout, &me, After::Stays);
+    assert_eq!(hears(&lookout, &me, 2), [3, 1], "the first time");
+    goes(toys[4]);
+    drains::<SHIPS>();
+    assert_eq!(hears(&lookout, &me, 2), [2, 4], "5 has nothing");
+    comes(toys[4]);
+    drains::<SHIPS>();
+    assert_eq!(hears(&lookout, &me, 8), [3, 1, 2, 4, 5], "5 has something");
+    // Whoever asks anew for one that is in line leaves it at its place.
+    asks_anew(&lookout, &me, 2, After::Stays);
+    assert_eq!(hears(&lookout, &me, 8), [3, 1, 2, 4, 5], "2 was asked anew");
+    over([lookout], ())
+}
+fn asks_anew<const SHIPS: bool>(
+    of: &Ref<All<SHIPS>>,
+    me: &Current<'static, S<SHIPS>>,
+    key: u8,
+    after: After,
+) {
+    let asked = in_turn(of, me, |turn, at| {
+        turn.asks_anew(at, key, asked(after, key))
+    });
+    assert_eq!(asked, Ok(()), "it's there");
+    drains::<SHIPS>()
+}
+/// Each comes once, and whoever had no room for it hears of it the next time.
+fn a_line_of_edges_and_little_room<const SHIPS: bool>() {
+    for (after, once_more) in [
+        (After::WaitsForNewer, &[1][..]),
+        (After::WaitsToBeAsked, &[]),
+    ] {
+        let (_, me, lookout) = begins::<SHIPS>();
+        let toys = five(&lookout, &me, after);
+        assert_eq!(hears(&lookout, &me, 2), [3, 1], "the first time");
+        assert_eq!(hears(&lookout, &me, 2), [5, 2], "the second time");
+        assert_eq!(hears(&lookout, &me, 2), [4], "the third time");
+        assert_eq!(hears(&lookout, &me, 2), [], "each has come once");
+        comes(toys[0]);
+        drains::<SHIPS>();
+        assert_eq!(hears(&lookout, &me, 8), once_more, "something newer");
+        assert_eq!(hears(&lookout, &me, 8), [], "nothing newer");
+        over([lookout], ())
+    }
+}
+/// Somebody has heard of an edge, and asks for it anew. All that is there is news to them.
+fn somebody_asks_anew_for_an_edge<const SHIPS: bool>() {
+    let (_, me, lookout) = begins::<SHIPS>();
+    let toy = nothing_there();
+    let entry = adds(&lookout, &me, 7, Watched::One(toy), After::WaitsForNewer);
+    comes(toy);
+    drains::<SHIPS>();
+    assert_eq!(hears(&lookout, &me, 8), [7], "the first time");
+    assert_eq!(hears(&lookout, &me, 8), [], "heard already");
+    asks_anew(&lookout, &me, 7, After::WaitsForNewer);
+    assert_eq!(hears(&lookout, &me, 8), [7], "asked anew");
+    assert_eq!(hears(&lookout, &me, 8), [], "heard already");
+    goes(toy);
+    asks_anew(&lookout, &me, 7, After::WaitsForNewer);
+    assert_eq!(hears(&lookout, &me, 8), [], "nothing is there");
+    over([lookout], entry)
+}
+/// The outer one hears of whatever comes into the inner one's line, once each. As real Linux has it: `epoll_line news`.
+fn a_lookout_that_is_watched_for_news<const SHIPS: bool>() {
+    for inner_after in [After::Stays, After::WaitsForNewer] {
+        let (_, me, outer) = begins::<SHIPS>();
+        let (inner, toys) = (another(), [nothing_there(), nothing_there()]);
+        for (key, toy) in [1, 2].into_iter().zip(toys) {
+            drop(adds(&inner, &me, key, Watched::One(toy), inner_after))
+        }
+        let watched = Watched::Another(inner.clone());
+        let entry = adds(&outer, &me, 9, watched, After::WaitsForNewer);
+        let once = |who: &[u8], about: &str| {
+            drains::<SHIPS>();
+            assert_eq!(hears(&outer, &me, 8), who, "{about}");
+            assert_eq!(hears(&outer, &me, 8), [], "{about}, and once more")
+        };
+        let [first, second] = toys;
+        once(&[], "nothing has happened");
+        comes(first);
+        once(&[9], "to the first one");
+        // It's in line already, or nobody has heard of it.
+        asks_anew(&inner, &me, 1, inner_after);
+        once(&[], "asked anew for the first one");
+        comes(second);
+        once(&[9], "to the second one");
+        assert_eq!(hears(&inner, &me, 8), [1, 2], "what the inner one has");
+        once(&[], "somebody has asked the inner one");
+        asks_anew(&inner, &me, 1, inner_after);
+        let is_edge = inner_after == After::WaitsForNewer;
+        once(
+            if is_edge { &[9] } else { &[] },
+            "asked anew once it was heard",
+        );
+        let _ = hears(&inner, &me, 8);
+        goes(first);
+        once(&[], "the first one has nothing");
+        goes(second);
+        once(&[], "neither has anything");
+        assert_eq!(hears(&inner, &me, 8), [], "what the inner one has");
+        comes(first);
+        once(&[9], "to the first one again");
+        goes(first);
+        drains::<SHIPS>();
+        comes(first);
+        once(&[9], "it had nothing, and has something");
+        over([outer, inner], entry)
+    }
+}
+/// Somebody takes from the inner one until it has nothing, and something new comes meanwhile. Either they have it, or the outer one says so.
+fn something_comes_as_the_inner_one_is_asked<const SHIPS: bool>() {
+    let (world, me, outer) = begins::<SHIPS>();
+    let (inner, toy) = (another(), nothing_there());
+    let watched = Watched::Another(inner.clone());
+    let entries = [
+        adds(&inner, &me, 1, Watched::One(toy), After::WaitsForNewer),
+        adds(&outer, &me, 2, watched, After::WaitsForNewer),
+    ];
+    comes(toy);
+    drains::<SHIPS>();
+    assert_eq!(hears(&outer, &me, 8), [2], "the first time");
+    beside::<SHIPS>(move || {
+        runs(world.me(1));
+        comes(toy);
+        drains::<SHIPS>()
+    });
+    while !hears(&inner, &me, 8).is_empty() {}
+    join_all::<SHIPS>();
+    drains::<SHIPS>();
+    let says = hears(&outer, &me, 8).len();
+    let has = hears(&inner, &me, 8).len();
+    assert!(has <= says, "something new is there, and nobody says so");
+    over([outer, inner], entries)
+}
+/// All that a lookout keeps counts for whoever made it, until the lookout is gone.
 fn what_it_takes_counts<const SHIPS: bool>() {
     let (_, me, lookout) = begins::<SHIPS>();
     let by = lookout.held(&mut top());
-    assert_eq!(by.held(), Pages(0), "nothing is watched");
-    let entry = adds(
-        &lookout,
-        &me,
-        7,
-        Watched::One(nothing_there()),
-        After::Stays,
+    assert_eq!(by.held(), Pages(1), "an empty one");
+    // An entry is much smaller than a page, and has more than a hundred bytes.
+    const MANY: u8 = 40;
+    for key in 0..MANY {
+        let toy = Watched::One(nothing_there());
+        drop(adds(&lookout, &me, key, toy, After::Stays))
+    }
+    let many = by.held();
+    assert!(
+        many > Pages(1) && many < Pages(MANY.into()),
+        "many entries take {many:?}"
     );
-    assert_eq!(by.held(), Pages(1), "one entry");
-    in_turn(&lookout, &me, |turn, at| turn.removes(at, 7)).expect("it's there");
+    for key in 0..MANY {
+        in_turn(&lookout, &me, |turn, at| turn.removes(at, key)).expect("it's there")
+    }
     drains::<SHIPS>();
-    assert_eq!(by.held(), Pages(0), "it's gone");
-    over([lookout], (entry, by))
+    assert_eq!(by.held(), Pages(1), "they are gone");
+    agrees(&lookout);
+    ends(lookout);
+    drains::<SHIPS>();
+    assert_eq!(by.held(), Pages(0), "and so is the lookout");
+    over::<SHIPS, 0>([], by)
 }
 /// Two of them watch one thing. Each hears of it, whatever the other one does with it, and a call hears once of what stays in line.
 fn one_thing_in_two_of_them<const SHIPS: bool>() {
