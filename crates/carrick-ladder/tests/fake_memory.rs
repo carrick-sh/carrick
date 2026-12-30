@@ -4796,6 +4796,11 @@ fn a_parent_comes_in(name: &str, childs: Does) {
                                 done || no,
                                 "it says there is no memory, and nobody refused any: {name}"
                             );
+                            // Only an unmap does without what it's refused. Whoever does anything else hears of it.
+                            if no {
+                                let unmaps = matches!(childs, UnmapsOne(_));
+                                assert_eq!(done, unmaps, "whether it's done all the same: {name}")
+                            }
                             any |= no;
                             refused += u32::from(!done);
                             spared += u32::from(no && done);
