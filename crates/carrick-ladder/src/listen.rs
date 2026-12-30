@@ -71,6 +71,12 @@ pub enum Does {
     Kills {
         time: u32,
     },
+    /// The same, but it's held before that call until somebody has made this one too, and that has been let through. Otherwise that caller may
+    /// still wait for the listener, who does nothing else until the kill is done.
+    KillsOnce {
+        time: u32,
+        heard: u32,
+    },
 }
 /// Whom the listener wants to be ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -259,6 +265,8 @@ fn hear(
     let mut calls = BTreeMap::new();
     let mut of_others = 0;
     let mut who = Who::default();
+    // This one is to be killed, and waits here for a call of somebody else.
+    let mut held = None;
     // The first one is the `execveat` with which `refuses` becomes the program.
     let mut started = false;
     let late = loop {
@@ -287,23 +295,30 @@ fn hear(
             {
                 Some(libc::ENOMEM)
             }
-            Does::Nothing | Does::Without(_) | Does::NoMemory { .. } | Does::Kills { .. } => None,
+            Does::Nothing
+            | Does::Without(_)
+            | Does::NoMemory { .. }
+            | Does::Kills { .. }
+            | Does::KillsOnce { .. } => None,
         };
-        if let Does::Kills { time } = does
+        let kills = match does {
+            Does::Kills { time } => Some((time, None)),
+            Does::KillsOnce { time, heard } => Some((time, Some(heard))),
+            Does::Nothing | Does::Without(_) | Does::NoMemory { .. } => None,
+        };
+        let is_due = |calls: &BTreeMap<_, _>| {
+            let first = kills.and_then(|(_, first)| first);
+            first.is_none_or(|first| calls.contains_key(&first))
+        };
+        if let Some((time, _)) = kills
             && let Some(other) = who.is_not_the_first(filter, &heard)?
         {
             of_others += 1;
             if of_others == time && !wrong!(NobodyIsKilled) {
-                match kill(other) {
-                    // It hears no answer any more.
-                    Ok(()) => hit = Some(call),
-                    Err(why) if still_waits(filter, &heard)? => return Err(why),
-                    // It was held here until its container ended, so it never made this call.
-                    Err(why) if was_cut_off(&why) && !wrong!(ACutKillTookNothing) => {
-                        hit = Some(call)
-                    }
-                    // Somebody else had ended it before we came.
-                    Err(_) => {}
+                if is_due(&calls) {
+                    hit = is_killed(filter, &heard, &kill, other)?
+                } else {
+                    held = Some((heard, other))
                 }
                 continue;
             }
@@ -327,6 +342,9 @@ fn hear(
         if refuses.is_some() && hears {
             hit = Some(call)
         }
+        if let Some((heard, other)) = held.take_if(|_| is_due(&calls)) {
+            hit = is_killed(filter, &heard, &kill, other)?
+        }
     };
     Ok(Heard {
         calls,
@@ -334,6 +352,24 @@ fn hear(
         late,
         hit,
     })
+}
+/// Kills whoever waits with this call. Says before which call that was, or `None` if somebody else was faster.
+fn is_killed(
+    filter: &OwnedFd,
+    heard: &libc::seccomp_notif,
+    kill: &impl Fn(u32) -> io::Result<()>,
+    whom: u32,
+) -> io::Result<Option<u32>> {
+    let call = Some(heard.data.nr as u32);
+    match kill(whom) {
+        // It hears no answer any more.
+        Ok(()) => Ok(call),
+        Err(why) if still_waits(filter, heard)? => Err(why),
+        // It was held here until its container ended, so it never made this call.
+        Err(why) if was_cut_off(&why) && !wrong!(ACutKillTookNothing) => Ok(call),
+        // Somebody else had ended it before we came.
+        Err(_) => Ok(None),
+    }
 }
 /// Whether whoever made this call is still there, and hears its answer.
 fn still_waits(filter: &OwnedFd, heard: &libc::seccomp_notif) -> io::Result<bool> {

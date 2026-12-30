@@ -2110,7 +2110,12 @@ fn a_container_may_end_before_whoever_kills_says_so() {
         let case = Case::plain("subshell");
         assert!(directly::needs_a_container(&case).is_some());
         let most = std::time::Duration::from_secs(60);
-        let ran = linux.run_but(&case, Does::Kills { time: 1 }, most);
+        // It has no other call to make after this one but `exit_group`, and nobody listens to that.
+        let heard = match arch {
+            TargetArch::X86_64 => 61,
+            TargetArch::Aarch64 => 260,
+        };
+        let ran = linux.run_but(&case, Does::KillsOnce { time: 1, heard }, most);
         let (run, heard) = ran.expect("it ends");
         assert_eq!(run.status, Exited(1), "it ends without its child");
         assert!(heard.hit.is_some(), "it was killed: {heard:?}");
