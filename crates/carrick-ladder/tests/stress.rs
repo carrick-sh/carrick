@@ -139,6 +139,18 @@ fn a_sender_that_never_came_is_missed() {
         machine.ends()
     })
 }
+/// In round 55 the sleeper has another child, whose end is a SIGCHLD as well. The sender comes late to its line, and nobody takes the other one's end
+/// for its signal.
+#[test]
+fn a_late_sender_isnt_a_lost_one() {
+    LazyLock::force(&KERNEL);
+    carrick_bare::alone(HANGS * 2, || {
+        let machine = Stressed::new(2);
+        machine.plays(&["1", "1", "1", "S3/0/55", "late"].map(String::from));
+        machine.has_all_back();
+        machine.ends()
+    })
+}
 /// The program may end with 0 only if nobody has said anything else.
 #[test]
 fn only_its_own_lines_are_fine() {

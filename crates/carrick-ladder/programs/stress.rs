@@ -12,7 +12,7 @@
 //! from these four numbers, whoever else is there.
 //!
 //! `broken` lets one child of `S1` end too early, without a word, and in `S3` the child whose end is the signal, as if there had been no memory
-//! for it. So a test sees that somebody hears of it.
+//! for it. So a test sees that somebody hears of it. `late` lets that child come to its line a little later than everybody else, and all is well.
 //!
 //! | | What meets in one round |
 //! |---|---|
@@ -529,6 +529,9 @@ static ALL: [Scenario; 10] = [
 
 /// 1 if a child is to end too early: `broken`.
 static IS_BROKEN: AtomicU32 = AtomicU32::new(0);
+/// 1 if the child whose end is the signal comes late to its line: `late`.
+static IS_LATE: AtomicU32 = AtomicU32::new(0);
+
 mod s1 {
     use super::*;
 
@@ -991,6 +994,10 @@ mod s3 {
                 if IS_BROKEN.load(SeqCst) == 1 {
                     must(call(KILL, [pid(), SIGKILL]));
                 }
+                if IS_LATE.load(SeqCst) == 1 {
+                    let time = [0u64, 20_000_000];
+                    must(call(NANOSLEEP, [time.as_ptr() as u64, 0]));
+                }
                 round.comes()
             })
         });
@@ -1172,7 +1179,14 @@ mod s3 {
         }
         match wait {
             Reads | Polls => gives_a_byte(&has),
-            Child if !round.its_own => gives_a_byte(&has),
+            Child if !round.its_own => {
+                if from == AChildsEnd && round.when == AllAtOnce {
+                    // The byte ends another child, and that is a SIGCHLD too. Before the sender is at its line, it would look as if that had gone.
+                    let line = &table().lines[0];
+                    table().waits_until(|| line.load(SeqCst) >= 2)
+                }
+                gives_a_byte(&has)
+            }
             Futex => {
                 let word = &table().words[0];
                 word.store(1, SeqCst);
@@ -2762,6 +2776,10 @@ fn main(start: Start) {
         }
         if word == c"broken" {
             IS_BROKEN.store(1, SeqCst);
+            continue;
+        }
+        if word == c"late" {
+            IS_LATE.store(1, SeqCst);
             continue;
         }
         let mut parts = word.to_bytes().split(|byte| *byte == b'/');
