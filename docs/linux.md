@@ -826,7 +826,7 @@ at any time, and so may the store's `clean_up`: a machine that has the file keep
   *Why:* A program shouldn't fail by chance.
 
 - **`rt_sigreturn` checks the whole frame before changing anything.**
-  If a forged selector, `rip`/`pc`, `pstate`, `fpstate`, or arm64 extension record is rejected, the signal mask, alternate stack, and registers stay untouched before SIGSEGV is sent, and a non-canonical `rsp` on x86-64 is left to fault when used rather than sending SIGBUS in `rt_sigreturn`. Linux may update the mask before failing and sends SIGBUS for a non-canonical `rsp`.
+  If a forged selector, a `rip` that is in neither half of the addresses, `pstate`, `fpstate`, or arm64 extension record is rejected, the signal mask, alternate stack, and registers stay untouched before SIGSEGV is sent, and a non-canonical `rsp` on x86-64 is left to fault when used rather than sending SIGBUS in `rt_sigreturn`. Linux may update the mask before failing and sends SIGBUS for a non-canonical `rsp`.
   *Why:* No untrusted value from user memory may partially change thread state or reach the kernel.
 
 - **`AT_MINSIGSTKSZ` follows carrick's fixed CPU model.**
