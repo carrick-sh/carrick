@@ -997,7 +997,11 @@ fn nobody_waits_for_a_stop_or_a_kill() {
             for signal in [Signal::SIGSTOP, Signal::SIGKILL] {
                 let it = with_threads(at, 2, SignalSet::EMPTY);
                 let set = SignalSet::unstoppable().with(Signal::SIGUSR1.into());
-                it.all.with(at, |all, _| all.for_process = signal.into());
+                // The sender would end the process at once. Here only the call looks.
+                let from = Message::of_process_1(signal, To::Process).from;
+                let budget = &mut Budget::of_one_hold();
+                let waits = (it.all).with(at, |all, _| all.waits_from_now_on(None, signal, from, budget));
+                assert!(waits, "there is room for it");
                 let looked = it.looks_to_its_end(at, nth(2), set, ItsTime::IsLeft, |_, _| WaitSignal::Stops);
                 drop(it);
                 own_errands(&mut at.lend());
