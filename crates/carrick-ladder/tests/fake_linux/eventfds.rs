@@ -237,6 +237,7 @@ fn whoever_sleeps_at_an_eventfd_is_killed() {
 }
 /// Exact counts for one round of `eventfd` write and read between two processes on one CPU:
 /// parent writes A and sleeps on B; child reads A and writes B.
+/// No mistake: exact work counts; any extra call, copy, switch, sleep, wake, fault or host trip fails this test directly.
 #[test]
 fn round_between_two_processes_exact_counts() {
     const A: u32 = ONE;

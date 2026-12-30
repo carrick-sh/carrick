@@ -558,6 +558,7 @@ fn no_memory_for_a_long_poll() {
 }
 /// Exact counts for `poll` with 1 file and with 1,000 files when one pipe is ready:
 /// no switches, no sleeps, no wakes, no faults, and no host requests.
+/// No mistake: exact work counts; any extra call, copy, switch, sleep, wake, fault or host trip fails this test directly.
 #[test]
 fn poll_ready_exact_counts() {
     const READY_OUT: u32 = FROM;
