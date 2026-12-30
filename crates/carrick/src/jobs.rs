@@ -63,6 +63,8 @@ struct Now {
     stopping: bool,
     /// The kernel is to hear that it should halt, after all kills.
     stop_wanted: bool,
+    /// The kernel has got it, and so has ended every program that it was told to kill.
+    stop_told: bool,
     /// The host has moved the wall clock ahead while another command was in flight.
     wall_changed: bool,
     /// Every CPU is to leave, and nobody has asked the kernel.
@@ -252,6 +254,10 @@ impl Until {
     pub fn after(time: Duration) -> Until {
         Until(Instant::now().checked_add(time))
     }
+    /// Whichever is over first.
+    fn or(self, other: Until) -> Until {
+        Until(self.0.into_iter().chain(other.0).min())
+    }
 }
 /// What becomes of some bytes.
 pub(crate) enum Sent<'a> {
@@ -419,6 +425,7 @@ impl Board {
                 lenders: Lenders::default(),
                 stopping: false,
                 stop_wanted: false,
+                stop_told: false,
                 wall_changed: false,
                 leaving: false,
                 fault: None,
@@ -478,11 +485,14 @@ impl Board {
     }
     /// Without the lock, because it copies.
     fn goes(&self, answer: Option<Answer>) {
-        let ended = answer.and_then(Answer::goes);
-        if let Some(ended) = ended
-            && !wrong!(NobodyHurries)
-        {
-            self.now().let_go(&ended);
+        // Only a `Stop` ends them all.
+        if let Some(ended) = answer.and_then(Answer::goes) {
+            let mut now = self.now();
+            now.stop_told = true;
+            if !wrong!(NobodyHurries) {
+                now.let_go(&ended);
+            }
+            self.changed.notify_all();
         }
     }
 }
@@ -621,7 +631,8 @@ impl Board {
         }
     }
     /// Programs may go on for `grace`. Then the kernel has the same time again and `within` to end them and halt. What they wrote to
-    /// something that we were lent has only the first of the two to go out.
+    /// something that we were lent has that first time to go out, from when the kernel has ended them all. Before that, a program that
+    /// still runs could see that its write is cut.
     ///
     /// [`Error::NoAnswer`] if the kernel hasn't halted by then.
     pub fn stop(&self, grace: Duration, within: Duration) -> Result<(), Error> {
@@ -653,19 +664,21 @@ impl Board {
         } else {
             grace
         };
-        let (cut, halted) = (
-            Until::after(again),
-            Until::after(grace.saturating_add(within)),
-        );
-        self.goes(answer);
-        self.over_in_time(cut);
-        // If the kernel has halted by now, nothing is left to cut.
-        self.cut_lent();
-        let why = self.over_in_time(if wrong!(AStopWaitsForTheKernel) {
+        let halted = if wrong!(AStopWaitsForTheKernel) {
             Until::DONE
         } else {
-            halted
+            Until::after(grace.saturating_add(within))
+        };
+        self.goes(answer);
+        let told = self.wait(halted, |now| {
+            (now.stop_told || wrong!(TheCutOvertakesTheKills)).then_some(())
         });
+        if told.is_ok() {
+            self.over_in_time(Until::after(again).or(halted));
+            // If the kernel has halted by now, nothing is left to cut.
+            self.cut_lent();
+        }
+        let why = self.over_in_time(halted);
         if matches!(why, Error::Stopped) {
             Ok(())
         } else {
@@ -1802,6 +1815,21 @@ mod tests {
         let killed = board.kill(JOB, Duration::ZERO);
         assert!(killed.is_ok(), "it is over, and the time counts more");
     }
+    /// The program has ended, and then the machine. Nobody could answer any more, and nobody has to.
+    #[test]
+    fn whoever_is_over_needs_no_kill() {
+        let board = board();
+        let end = End {
+            how: How::Exited,
+            code: 3,
+        };
+        for news in [News::Loaded, News::Ended(end)] {
+            board.report(JOB, news).unwrap();
+        }
+        board.end(None, Vec::new());
+        let killed = board.kill(JOB, Duration::MAX);
+        killed.expect("it's over already");
+    }
     /// Somebody kills a program, and the kernel has heard that. Then the machine stops.
     #[test]
     fn a_stop_beside_a_kill_kills_once() {
@@ -2271,6 +2299,43 @@ mod tests {
             assert!(matches!(stops.hears(), Err(Error::NoAnswer)));
             // Nobody else has given up on it.
             assert!(board.over_by_now().is_none());
+        }
+    }
+    /// The machine is to stop, and the kernel hasn't ended the program yet. Its writes to what we were lent aren't cut before that, or it
+    /// could see that. They are after it.
+    #[test]
+    fn nothing_is_cut_while_a_program_may_run() {
+        for ends in [false, true] {
+            let (board, kernel) = (board(), Kernel::new());
+            let (mut reader, writer) = io::pipe().unwrap();
+            let file = Arc::new(File::from(OwnedFd::from(writer)));
+            let desk = board.now().lenders.desk(OwnOutput::Stdout, &board.alarm);
+            let desk = desk.unwrap();
+            let sends = |slot: u32, bytes: &[u8]| {
+                let from = kernel.bytes(u64::from(slot) << 20, bytes);
+                desk.send(file.clone(), from, kernel.reply_to(slot))
+            };
+            asks(&board, &kernel);
+            if ends {
+                // This one has begun, and can't end.
+                sends(1, &[b'x'; 1 << 20]);
+                reader.read_exact(&mut [0]).unwrap();
+                let stops = Waits::new(&board, |board| board.stop(Duration::ZERO, Duration::MAX));
+                assert_eq!(kernel.hears().0, 0, "the kill");
+                asks(&board, &kernel);
+                assert_eq!(kernel.hears().0, 0, "the stop");
+                assert_eq!(kernel.hears(), (1, 0, CLOSED));
+                board.end(None, Vec::new());
+                stops.hears().unwrap();
+            } else {
+                let within = Duration::from_millis(50);
+                let why = board.stop(Duration::ZERO, within).unwrap_err();
+                assert!(matches!(why, Error::NoAnswer), "{why}");
+                assert_eq!(kernel.hears().0, 0, "the kill");
+                sends(1, b"it still runs");
+                assert_eq!(kernel.hears(), (1, 13, None), "a program sees the cut");
+            }
+            drop(reader);
         }
     }
     /// One CPU has left the guest, and the other one hangs in the host. Everybody hears the same end, which names that one. Then it comes

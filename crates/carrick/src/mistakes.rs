@@ -65,7 +65,9 @@ carrick_wire::mistakes! {
     /// The free part of a ring goes on where the ring begins, and nothing comes there.
     OnlyToTheEndOfTheRing => ["carrick jobs::tests::bytes_that_are_here_already" says "left: (1, 10, None)"];
     /// A program is over, and so is its machine. To kill it, the host waits for the kernel all the same.
-    KillsWhatIsOver => ["carrick-ladder a_kill_for_a_program_that_is_over" says "it's over already"];
+    KillsWhatIsOver => [
+        "carrick-ladder a_kill_for_a_program_that_is_over" says "it's over already",
+        "carrick jobs::tests::whoever_is_over_needs_no_kill" says "it's over already"];
     /// The kernel has got the kill, and may not have carried it out yet.
     KillReturnsTooEarly => ["carrick jobs::tests::a_kill_returns_once_it_is_done"
         says "the kernel hasn't carried it out yet"];
@@ -355,6 +357,8 @@ carrick_wire::mistakes! {
     AStopOvertakesTheKills => [
         "carrick model::holds::a_stop_that_is_answered" says "each program is killed before the stop",
         "carrick jobs::tests::a_kill_is_for_one_and_a_stop_for_each" says "each is killed before the stop"];
+    /// The machine stops, and the kernel hasn't ended the programs yet. What they write to our own output is cut already, and they see it.
+    TheCutOvertakesTheKills => ["carrick jobs::tests::nothing_is_cut_while_a_program_may_run" says "a program sees the cut"];
     /// Somebody has killed a program already, and the machine stops. The kernel hears of the same kill once more.
     AKillIsToldTwice => ["carrick jobs::tests::a_stop_beside_a_kill_kills_once" says "it hears of the same kill twice"];
     /// Whoever killed the program has gone, and it waits for its reader for ever.

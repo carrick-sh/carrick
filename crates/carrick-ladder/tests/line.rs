@@ -767,12 +767,19 @@ fn whoever_gives_up_hears_how_it_stood() {
 fn a_kill_for_a_program_that_is_over() {
     alone(|| {
         let machine = machine();
-        let running = machine.run(program("toy_hello")).expect("a launch");
-        assert_eq!(running.wait().expect("it ends"), EXITED);
-        running.kill(ANSWERS.time()).expect("it's over already");
+        // One for each. The board remembers a kill, so a second one for the same program says nothing new.
+        let [first, second] = [(); 2].map(|()| {
+            let running = machine.run(program("toy_hello")).expect("a launch");
+            assert_eq!(running.wait().expect("it ends"), EXITED);
+            running
+        });
+        first.kill(ANSWERS.time()).expect("it's over already");
         assert_eq!(left(&stop(machine)), NOTHING);
-        running.kill(ANSWERS.time()).expect("it's over already");
-        assert_eq!(running.wait().expect("it has ended"), EXITED);
+        // There is no kernel any more that could answer.
+        second.kill(ANSWERS.time()).expect("it's over already");
+        for running in [first, second] {
+            assert_eq!(running.wait().expect("it has ended"), EXITED);
+        }
     })
 }
 /// The machine is to stop once its program has ended, and that never does.
