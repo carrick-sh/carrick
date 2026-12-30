@@ -12,19 +12,23 @@ use super::{
         Its, Leaves, Program, all_but_leave, holds_back, leaves_now as leaves, leaves_with, runs,
         used_by, usual, waits_as, waits_by, who_is,
     },
-    linux_family::{Called, Got, Member, Stays},
+    linux_family::{Called, Got, Member, Opened, Stays},
     machine::{beside, join_all, join_the_last, reach, run_all, run_the_last, wait_for},
     platform::{Loom, top, whole},
     signal::Nth,
 };
-use crate::{Cx, Spent};
+use crate::{Cx, Spent, shown::Says};
 use carrick_linux_abi::{
     AtItsParentsEnd, ExitCode, FromArg, MaskChange, Orphans, Pid, SigAction, Signal, SignalSet,
     Status, Tid, ToGroup, WaitOptions, WaitidOptions, Whom,
 };
 use carrick_mem::Ref;
-use carrick_sync::Until;
-use std::{any::Any, cell::RefCell};
+use carrick_sync::{Until, Watched, wait_any};
+use std::{
+    any::Any,
+    cell::RefCell,
+    pin::{Pin, pin},
+};
 
 scenarios! {
     a_wait_beside_a_parent_and_its_child = a_parent_and_its_child::<Anybody, SHIPS>, Some(2), Some(2);
@@ -56,6 +60,7 @@ scenarios! {
     the_oldest_waits_beside_two_that_leave = the_oldest_waits_beside_two_that_leave::<SHIPS>, Some(1), Some(1);
     the_parent_and_the_heir_are_two_and_the_heir_waits = the_parent_and_the_heir_are_two::<false, SHIPS>, Some(2), Some(2);
     whoever_sees_an_end_can_wait = whoever_sees_an_end_can_wait::<SHIPS>, Some(2), Some(2);
+    whoever_opens_it_as_it_ends = whoever_opens_it_as_it_ends::<SHIPS>, Some(2), Some(2);
     whoever_sees_that_it_has_gone = whoever_sees_that_it_has_gone::<SHIPS>, Some(2), Some(2);
 }
 
@@ -884,32 +889,73 @@ fn the_oldest_waits_beside_two_that_leave<const SHIPS: bool>() {
     })
 }
 
-/// Sleeps until this process has come so far, as whoever has a descriptor of it does in `poll`.
+/// A descriptor of its child 2, as `CLONE_PIDFD` gives one.
+fn opens<const SHIPS: bool>(cx: Cpu<'_, '_, SHIPS>, its: &Its<Loom<SHIPS>>) -> OfAChild<SHIPS> {
+    let child = who_is(its.member(), pid(2));
+    let opened = its.member().opens_a_child(&mut cx.at, &child);
+    opened.expect("there is memory")
+}
+type OfAChild<const SHIPS: bool> = Opened<Loom<SHIPS>>;
+/// What somebody asks for who doesn't mind the end itself.
+const ONLY_GONE: Stage = Stage {
+    has_ended: false,
+    has_gone: true,
+};
+/// Sleeps until its process has come so far, as `poll` does: it looks, and sleeps if it has found nothing.
 fn sees<const SHIPS: bool>(
     cx: Cpu<'_, '_, SHIPS>,
-    who: &Member<Loom<SHIPS>>,
-    stage: Stage,
+    whose: &OfAChild<SHIPS>,
+    counts: Stage,
 ) -> Stage {
-    let seen = who.waits_for_stage(&mut cx.at, &cx.me, stage, Until::default());
-    seen.unwrap_or_else(|_| panic!("somebody ends whoever waits here"))
+    loop {
+        let now = whose.stage(&mut cx.at);
+        if now.and(counts) != Stage::LIVES {
+            return now;
+        }
+        let watch = pin!(whose.watch(&cx.me, counts));
+        let set = [watch.as_ref() as Pin<&dyn Watched<_>>];
+        let slept = wait_any(&mut cx.at, &cx.me, &set, Until::default());
+        assert!(slept.is_ok(), "nobody ends whoever waits here")
+    }
 }
 /// Process 1 has a descriptor of its child 2, and 2 ends. As soon as that says so, a wait that doesn't sleep finds 2. And as soon as that is
 /// over, the descriptor says that nothing is left of it.
 fn whoever_sees_an_end_can_wait<const SHIPS: bool>() {
     runs::<SHIPS>(|cx, its| {
         its.forks(cx, |cx, _| leaves_with(cx, 2));
+        let child = opens(cx, its);
+        let rest: Vec<_> = (all_but_leave::<SHIPS>().into_iter())
+            .map(leaves_beside::<SHIPS>)
+            .collect();
+        let seen = sees(cx, &child, Stage::ENDED);
+        assert_eq!(seen, Stage::ENDED, "nobody has waited for it");
+        let got = its.waits(cx, Whom::One(pid(2)), at_once());
+        assert_eq!(got, has_ended(2), "it has seen the end");
+        assert_eq!(sees(cx, &child, Stage::ENDED), Stage::GONE, "after a wait");
+        join_all::<SHIPS>();
+        everybody_was_heard_of(cx, its);
+        drop((rest, child));
+        leaves_with(cx, 0)
+    })
+}
+/// Process 1 gets the first descriptor of its child 2 as that ends. Whatever comes first, the place where whoever has it waits says how far the end
+/// is.
+fn whoever_opens_it_as_it_ends<const SHIPS: bool>() {
+    runs::<SHIPS>(|cx, its| {
+        its.forks(cx, |cx, _| leaves_with(cx, 2));
         let child = who_is(its.member(), pid(2));
         let rest: Vec<_> = (all_but_leave::<SHIPS>().into_iter())
             .map(leaves_beside::<SHIPS>)
             .collect();
-        let seen = sees(cx, &child, Stage::Ended);
-        assert_eq!(seen, Stage::Ended, "nobody has waited for it");
-        let got = its.waits(cx, Whom::One(pid(2)), at_once());
-        assert_eq!(got, has_ended(2), "it has seen the end");
-        assert_eq!(sees(cx, &child, Stage::Ended), Stage::Gone, "after a wait");
+        let watched = child.watched(&mut cx.at).expect("there is memory");
         join_all::<SHIPS>();
+        let now = child.about.end.stage(&mut cx.at);
+        assert_eq!(now.is(), Stage::ENDED, "it has ended");
+        let shown = watched.reads(&mut cx.at);
+        assert_eq!(shown, now, "what whoever waits goes by");
+        assert_eq!(hears(cx, its), 2, "whom it hears of");
         everybody_was_heard_of(cx, its);
-        drop((rest, child));
+        drop((rest, child, watched));
         leaves_with(cx, 0)
     })
 }
@@ -923,15 +969,14 @@ fn whoever_sees_that_it_has_gone<const SHIPS: bool>() {
         its.gets_a_sibling(cx, |cx, its| {
             CHILD.with_borrow(|child| {
                 let child = child.as_ref().and_then(|child| child.downcast_ref());
-                let child: &Ref<Member<Loom<SHIPS>>> =
-                    child.expect("the first thread has put it there");
-                assert_eq!(sees(cx, child, Stage::Gone), Stage::Gone);
+                let child: &OfAChild<SHIPS> = child.expect("the first thread has put it there");
+                assert_eq!(sees(cx, child, ONLY_GONE), Stage::GONE);
             });
             let names = its.member().finds(&mut cx.at, Some(Tid::first_of(pid(2))));
             assert!(names.is_none(), "its number still names it");
             cx.end_thread(Status::Exited(ExitCode::new(0).expect("a code")).into())
         });
-        CHILD.set(Some(Box::new(who_is(its.member(), pid(2)))));
+        CHILD.set(Some(Box::new(opens(cx, its))));
         let rest: Vec<_> = ends.into_iter().map(leaves).collect();
         beside::<SHIPS>(run_the_last::<SHIPS>);
         assert_eq!(hears(cx, its), 2, "whom it hears of");

@@ -32,8 +32,19 @@ carrick_wire::mistakes! {
     AnEndIsSeenTooEarly => [
         "carrick-kernel model::exits::many::whoever_sees_an_end_can_wait" says "it has seen the end",
         "carrick-kernel model::exits::ships::whoever_sees_an_end_can_wait" says "it has seen the end"];
+    /// A process ends as somebody gets the first descriptor of it. The place where they'd wait says that it lives, and nobody comes to change that.
+    WhoeverComesLateSeesTheOldStage => [
+        "carrick-kernel model::exits::many::whoever_opens_it_as_it_ends" says "what whoever waits goes by",
+        "carrick-kernel model::exits::ships::whoever_opens_it_as_it_ends" says "what whoever waits goes by"];
     /// A wait for a descriptor goes by the number. That is another child's by now, and the wait gets that one.
     APidfdIsANumber => ["carrick-guest-linux family::tests::a_pidfd_is_no_number" says "the old one has gone"];
+    /// A signal by a descriptor goes by the number too.
+    APidfdReachesWhoeverHasTheNumber => ["carrick-guest-linux family::tests::a_pidfd_is_no_number"
+        says "a signal goes to the one it's for"];
+    /// A thread that isn't the first has gone, and whoever has a descriptor of it never hears that.
+    NobodySeesThatAThreadHasGone => ["carrick-ladder cases_that_run_already" says "pidfd_wakes: "];
+    /// Any thread's number will do for a descriptor of a process.
+    AThreadIsItsProcess => ["carrick-ladder cases_that_run_already" says "pidfd_wakes: not as on Linux"];
     /// Somebody has waited for a process, and whoever has a descriptor of it never hears that.
     NobodySeesThatItHasGone => [
         "carrick-kernel model::exits::many::whoever_sees_that_it_has_gone" says "a thread sleeps for ever",

@@ -19,7 +19,7 @@ use crate::{
 };
 use carrick_arch::{Arch, UserFault, UserRegs};
 use carrick_files::{MountError, Name, Writable};
-use carrick_kernel::*;
+use carrick_kernel::{shown::Rests, *};
 use carrick_linux_abi::{Errno, Features, ItsMemory, LINUX, Payload, Status, ThreadName};
 use carrick_mem::{Bytes, Pool, Pooled, Ref, Sys, TakeError, as_dyn};
 use carrick_sync::{Alerts, At, Drain, Top};
@@ -39,13 +39,13 @@ pub struct Linux<S: Sys> {
 }
 impl<S: Sys> Linux<S> {
     pub fn new(kinds: &Kinds<S>, at: &mut At<'_, Top>) -> Result<Self, TakeError> {
-        Ok(Linux::with(Futexes::new(kinds, at)?))
+        Ok(Linux::with(Futexes::new(kinds, at)?, kinds.rests()))
     }
     /// All but its futexes is there without memory.
-    fn with(futexes: Futexes<S>) -> Self {
+    fn with(futexes: Futexes<S>, rests: &'static Rests<S>) -> Self {
         Linux {
             futexes,
-            families: Families::new(),
+            families: Families::new(rests),
             threads: Pool::new::<S>(),
             processes: Pool::new::<S>(),
             files: Pool::new::<S>(),

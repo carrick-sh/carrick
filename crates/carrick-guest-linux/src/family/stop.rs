@@ -225,12 +225,38 @@ impl<S: Sys> Member<S> {
         signal: Option<Signal>,
         from: signal::Brings,
     ) -> Result<bool, signal::NotSent> {
+        self.sends_to_whom(at, (process, thread, None), signal, from)
+    }
+    /// The same for whoever was born with this, and for nobody who has the number later: pidfd_send_signal(2).
+    pub(crate) fn sends_to_this_one(
+        &self,
+        at: &mut At<'_, Top>,
+        (thread, birth): (Tid, Birth),
+        signal: Option<Signal>,
+        from: signal::Brings,
+    ) -> Result<bool, signal::NotSent> {
+        self.sends_to_whom(at, (None, thread, Some(birth)), signal, from)
+    }
+    fn sends_to_whom(
+        &self,
+        at: &mut At<'_, Top>,
+        (process, thread, birth): (Option<Tid>, Tid, Option<Birth>),
+        signal: Option<Signal>,
+        from: signal::Brings,
+    ) -> Result<bool, signal::NotSent> {
         let comes = from.into();
         let needs = signal::Needs::new(signal, comes);
         let mut budget = signal::Budget::of_one_hold();
         budget.renews(at, needs, signal::AtMost::One, from);
         let mut heard = Heard::NOTHING;
+        let mut is_another = false;
         let found = self.reaches(at, process, thread, |known, at, who| {
+            if let Some(birth) = birth
+                && !known.is_still(thread.as_any_of_a_process(), birth)
+            {
+                is_another = true;
+                return;
+            }
             let Some(Found::Lives { member, process }) = known.found_one(who.process) else {
                 return;
             };
@@ -246,6 +272,6 @@ impl<S: Sys> Member<S> {
         });
         heard.finishes(at, &mut budget, signal::others_go_first::<S>);
         budget.says_so()?;
-        Ok(found)
+        Ok(found && !is_another)
     }
 }
