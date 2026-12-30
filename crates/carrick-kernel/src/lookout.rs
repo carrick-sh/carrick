@@ -475,7 +475,7 @@ impl<K: Kind<S>, S: Sys> Lookout<K, S> {
     ) -> R {
         let (done, now) = self.list.with(at, |list, at| list.changes(at, f));
         if let Some(now) = now {
-            Watching::shows_at_a_drain(&self.watching, at, now)
+            Watching::shows_without_a_pause(&self.watching, at, now)
         }
         done
     }

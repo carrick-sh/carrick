@@ -38,6 +38,7 @@ pub(crate) fn control<S: Sys>(
     let words = S::memory().keep_zeroed(at, room / size_of::<AtomicU64>());
     let words = must(words.ok(), "no memory for the first command");
     let (buffer, into) = shared::<S>(words);
+    kernel.has_the_rests(at);
     requests.ask_for_command(at, into);
     let mut forgotten = None;
     loop {
@@ -48,7 +49,10 @@ pub(crate) fn control<S: Sys>(
         }
         let (verb, command, payload) = read(at, &buffer, len);
         if verb == Verb::Stop {
-            return kernel.end_all(at);
+            kernel.end_all(at);
+            // Whoever still leaves may leave something for that thread.
+            let have_left = kernel.waits_for_the_last(at, me);
+            return kernel.rests.is_over(at, have_left);
         }
         if verb == Verb::Kill {
             // Before the next question: that tells the host that it's done.

@@ -1,7 +1,7 @@
 {
   "program": "futexcheckpointexit",
   "arch": "aarch64",
-  "program_sha256": "ec7bab30cace834ff3321b0daf3e2cb5cd115c8a824612eb5f8a019c45e5a90e",
+  "program_sha256": "402804b745dda89fcda73fbbd430474e5bafef1a13bb2549cbf6341f1c78863e",
   "kernel": "7.0.0-1020-azure",
   "taken": {
     "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
@@ -18,7 +18,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "2a1a695069f467400e369a6fd8ab868b0ae4d1dfe59e228e54a01a106c993581",
+    "by_sha256": "00cbae39d13b8b6a28351b2273c956f0926ad64e808124715c1db9a604ff103a",
     "noticed": [
       56,
       57,

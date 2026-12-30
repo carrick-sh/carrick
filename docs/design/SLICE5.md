@@ -899,9 +899,9 @@ impl<P, S> Entry<P, S> {
 - **`Shown::becomes` makes the next one, in the hold that changes the thing.** If nothing is different, there is nothing to show. **Each flag that wasn't there before is news,** so no thing can forget to say so: also the end behind bytes that nobody has read. Only the thing knows if more has come of what was there already.
 - **It's shown after that hold.** Two CPUs may come in the wrong order then. Each change has a version, and an older one changes nothing.
 - **Whoever looks asks the thing, and shows what it has read before it sleeps.** Otherwise something older could end its wait at once, again and again.
-- **Each hold looks at 64 who wait, and whoever has changed the thing goes on.** At a drain point nobody can pause. So the rest goes on a list, `Rests`, for a thread of the kernel's own: one hold of one thing, and then the next thing. The list has a count on each. In one drain only the first change looks at anybody there, so what happens between two pauses doesn't grow with the number of things.
-- **That thread doesn't exist yet.** It comes with epoll's calls, which are the first to need it. Until then only the models go round.
-- *Planted:* `AnOlderOneIsShown`, `AnOlderOneLosesItsNews`, `WhoeverLooksLeavesTheOldOne`, `WhatDoesntCountEndsAWait`, `SomethingNewIsNoNews`, `TheEndBehindBytesIsNoNews`, `TheListIsForgotten`, `ItIsInTheListTwice`, `OneThingAtATime`, `TheListHoldsNobody`, `EachChangeInADrainLooks`.
+- **Each hold looks at 64 who wait, and whoever has changed the thing goes on.** At a drain point nobody can pause. So the rest goes on a list, `Rests`, for a thread of the kernel's own: one hold of one thing, and then the next thing. **The list counts nothing:** whoever waits for a thing has a count on it, so a thing that ends has nobody left to tell, and takes itself off. The thread counts one only for its turn. If the list had the last count, memory that nobody uses would wait for that thread. In one drain only the first change looks at anybody there, so what happens between two pauses doesn't grow with the number of things.
+- **The control thread begins that one** (`Kernel::has_the_rests`), before the first command. Only the list's gate wakes it. It has no process, and `sysinfo` doesn't count it. When the machine stops, the control thread waits until every process has left, and only then says that the list is over. A launch that comes too late says of its container that nobody ever comes. After that a thing may still change, but nobody waits for it, and the hold of the change sees that: nothing comes on the list any more, or the kernel stops. *Planted:* `AFailedLaunchSaysNothing`, `AnEmptyQueueHasARest`, `ItsOwnThreadIsAPrograms`.
+- *Planted:* `AnOlderOneIsShown`, `AnOlderOneLosesItsNews`, `WhoeverLooksLeavesTheOldOne`, `WhatDoesntCountEndsAWait`, `SomethingNewIsNoNews`, `TheEndBehindBytesIsNoNews`, `TheListIsForgotten`, `ItIsInTheListTwice`, `OneThingAtATime`, `TheListHasACount`, `TheListKeepsWhatHasGone`, `EachChangeInADrainLooks`.
 
 **What a thread has let go ends in parts** (`finishes`, built with its models). One owner: the thread whose call let it go, wherever it runs.
 
@@ -927,6 +927,67 @@ impl<P, S> Entry<P, S> {
 *Model `lookouts` (built), over the shipped file:* things that are only a gate with a number, one with two gates of which one has something. A write, a read, the file's end, the set's end, a DEL, a DEL with an ADD after it, and a take, two at a time, also with a grant on another CPU's list. An edge that is emptied before `looks` runs. One edge and two takers. An entry in two sets, and a set in a set. What real Linux says in the records `epoll_line` and `epoll_line-news`, line by line: who comes first with little room, what a MOD does, and what a set in a set hears. **One CPU puts an entry in line as another one takes the last one out, with a thread asleep in the call:** it is woken if anything is in line at the end, and `shown` agrees with the list once nobody is on the way. Who frees an entry isn't the model's: loom doesn't see the counts of a `Ref`. *Miri:* the life of an entry in each order of file's end, set's end and DEL.
 
 *Planted:* `AnEdgeIsTakenTwice`, `AnEventIsLostByABadAddress`, `ReadyItemsAreNeverLookedAt`, `AClosedFileStays`, `MovedToTheFront`, `OneShotFiresAgain`, `ALevelItemLeaves`, `TheInnerSetIsForgotten`, `AnOldEndTakesTheNewOne`, `AWayHasNoEnd`, `AnEdgeWithNothingThere`, `InLineAtTwoGates`, `TheNewsIsTakenAtTheEnd` (the number of a later look), `EachRoundHasItsOwnEnd`, `AnEntryKeepsItsFileOpen`, `AnEntryCountsForNobody`, `AnEmptyLookoutCountsForNobody`, `ComingIntoLineIsNoNews`, `WhoeverAsksAnewHasHeard`, `WhoeverIsTakenStaysInFront`, `OnlyTheFirstGateIsTold`, `ANewSizeIsNoNews`, `AWalkGoesEachWay`.
+
+### 5.W The wall clock's gate, and one body for every wait
+
+*Files:* `carrick-sync/src/gate.rs`, `list.rs`, `level.rs`, `carrick-kernel/src/time.rs`, `futex.rs`, `sleep.rs`. **Two reviews have read this page, and their changes are in it.** Both halves change how a thread waits, so a model comes before the code of each. Layer 1 is built. Its text is here, and layer 2 brings its own.
+
+**What is wrong today.** Whoever sleeps until a time on the wall clock (`clock_nanosleep`, a futex wait with `FUTEX_CLOCK_REALTIME`) sleeps until a tick that it has reckoned itself. If the host sets the clock ahead, all of them wake and reckon again. For that there is a gate of setting numbers, a walk in portions, an alert, a node in each thread, and `wait_with_rearm`, which lets a futex sleeper go on without leaving its queue. A timer on the wall clock (`timerfd`, 5.8 c) would need all of that once more, and it has no thread to wake.
+
+**In two layers,** each right by itself, and layer 1 lands first. The second one replaces both users of the old way at once, so there are never two ways.
+
+| | Layer | What goes away | After |
+|---|---|---|---|
+| 1 | One body for every wait: `wait`, `wait_with` and `wait_any` are `wait_or_any` with an empty set, or with no gate of its own | the second copy of join, sleep and leave in `wait_any` | #5546 and `poll` (5.6), which change the same functions |
+| 2 | The wall clock is a gate with one alarm | `WallVersion`, `WallWaiters`, `WALL_CLOCK_ALERT`, `Thread::wall_node`, `wait_with_rearm`, the core's question whether a gate is a CPU's clock, and the race of a wake against a sleeper that sets its time anew | layer 1, and 5.8 a for its `Timer` |
+
+**All of several objects isn't part of this.** Nothing may be taken there before all are ready at the same moment, and here the first one that is ready decides. It gets a page of its own once a program needs it.
+
+#### Layer 1: one body for every wait
+
+`wait_with_rearm` still has a body of its own, for the futex sleepers by the wall clock. It goes with layer 2.
+
+**Who owns what.** Nothing new. A thread's word owns whether its wait is decided, and each gate owns its queue. A wait leaves every queue that it has joined before it returns.
+
+1. Its own gate comes first: the look (`want`) and the queue are one hold. If it refuses or has something already, nobody has joined anything.
+2. Then each watch of the set joins, in order, until one has decided the wait.
+3. The thread sleeps, with its deadline at this CPU's clock.
+4. It leaves each queue. At most one has a result, because the word is claimed once.
+
+**It leaves along the word's own list.** The trait `WatchSet` can't be `unsafe`, because a personality forbids unsafe code and implements it for `poll`. So the body can't rely on `nth` giving the same watch twice. It asks for each one once: it joins until one has decided the wait, and each one behind that only forgets what it still has. The word has a list of the places where its thread waits already, for the idle check *(code: `Word::places`, `also`)*. The set is borrowed for the whole wait and a watch is pinned, so no place goes away meanwhile. Four rules make that list enough:
+
+- **A join always puts its place into the list, and each leave takes the last one off,** the clock's too. So the list is empty when a wait ends, and no pointer to a place outlives it. A join does so also if the watch is ready as it joins and never queues. Otherwise the body leaves without finding that result.
+- **One watch is listed once, and its place says so.** Mark and list are one field in the place: "no wait has me", or "a wait has me, and joined that one before me". Only its thread touches it, under no lock, because the place may still stand in a queue when it's asked. The join sets it, and the leave clears it. A join looks at that mark before it does anything else, and if it's there, the kernel stops with a clear message, whether the watch still queues or was granted between the two joins. Without the mark nobody could tell: in the second case the place isn't queued any more, and the first one of a list points at nobody. Then it would point at itself, and leaving would never end. The two models for that stay: `one_watch_twice` and `one_watch_granted_and_listed_again`.
+- **Which one has won is a number that the caller knows.** The list has the last one first. So the body counts back from how many have joined.
+- **A result that nobody has fetched** is forgotten at the join, behind that look at the mark. Whoever isn't joined, because the wait is decided already, forgets it too: otherwise a program's poll could later take an answer from a wait before. The model `old_result_of_a_watch_that_never_joined` found that. Today it is a walk of its own through the set. If it came before the look at the mark, a watch that is listed twice and was granted in between would lose the very result that has won the wait.
+
+**A signal that waits already as the wait begins.** Every gate and every watch is asked first, and only then does an alert count. `wait_any` does so today, because Linux says "ready" before "interrupted". For a futex wait whose time is over already, real Linux was asked (6.12, x86-64, 200 calls of each; a tracer posted the signal as the call began, so it was surely there):
+
+| The call, with a signal that waits | Linux says |
+|---|---|
+| A futex wait until a moment that is over, on the wall clock or the monotonic one | ETIMEDOUT, each time |
+| A futex wait where another number stands | EAGAIN, each time |
+| A sleep until a moment that is over | 0, each time |
+| A futex wait or a sleep *for* no time | EINTR, nearly always |
+| `ppoll` for no time, with nothing ready | EINTR, each time |
+
+The handler runs on the way out each time, also where the call says that the time is over. A second person has asked the same in the same way, with the program stopped at the call's start, and got the same answers. A program by itself can't make sure that a signal comes just there. So this is no record, and stands only here.
+
+One case it can make sure of: `ppoll` for no time, whose mask lets a signal through that waits already. With nothing ready it says EINTR, and the handler runs. With something ready it says 1, and **no** handler runs, and the signal waits on. Real Linux has said both on both CPUs *(record: `poll-signals`)*. There the second one is asked with no end to its time, and not with no time.
+
+So a moment that is over is looked at before a signal, as every gate is here, and after the number. The wall clock's alarm in the set does that by itself. **On the monotonic clock carrick says EINTR today** *(code: `futex.rs`, `FutexTime::Moment`)*: layer 2 looks at that time too, in the hold in which it looks at the number. For how long somebody waits is another matter: that time is never over as the call begins, and `EINTR` is right.
+
+**It may run with a file's position or size held.** `join` and `leave` want `At<ChangeL>`, and not the token for "no lock held". Whoever holds a position or a size can lend that. It can't be `At<Drain>`: the walk over a set gives its CPU away after 64 watches *(code: 5.6)*, and nobody may do that with a spinlock held. Giving the CPU away with a position held is right. Others who want that position sleep until it's free, as they do while its holder waits for a full pipe, and a kill ends their wait. It costs those in that line one turn of the CPU for each 64 watches. `MayWaitForever` still says who may wait for ever at all.
+
+**What it may cost:** nothing for a wait without a set. `each_wait_holds_a_lock_so_often` counts how often a lock is held in each kind of wait: a read, a futex wait with a time, a sleep, and a `poll` of two. The numbers are the same as before.
+
+**Model, before the code:** its own gate and a set of two. One of them is ready as it joins; one is listed twice, still in the queue or granted already; and a set gives something else each time. Beside each: a wake, a kill, and a wake at the own gate behind its hold and before the set joins. *Planted:* `AReadyWatchIsntRemembered`, `NobodyNoticesASecondListing`, `ASecondListingForgetsTheFirst`, `TheSetIsAskedAgain`, `TheWinnerIsCountedFromTheFront`, and `AnyStays`, which is there.
+
+#### Layer 2: the wall clock is a gate with one alarm
+
+Its page comes with it. One of its changes is in the core:
+
+**A watch at a sorted gate.** Today `Watch::new` refuses every gate where a wait may have to stand in line. For `FIFO` that is right: whoever is in a set doesn't hold up a line. In a queue sorted by time nobody is overlooked, because whoever stands behind one that isn't due isn't due either. So in layer 2 the refusal stays for `FIFO` alone. A `SORTED` state promises that `ready` never says no to one and yes to another behind it. The check at the end of each hold looks at everybody in a test build, and holds it to that.
 
 ### 5.8 Timers
 

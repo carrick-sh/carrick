@@ -55,12 +55,14 @@ extern "C" fn helper_main(arg: u64) {
         Err(e) => stop(b"state_of failed", e),
     });
 
-    let still = match sleeps_in(ctx.pid, ctx.main_tid) {
-        Ok(Some(n)) if n == FUTEX => 1,
-        Ok(_) => 0,
+    // The child's end may wake the wait for a moment. So either it sleeps again, or it is over.
+    until(|| match sleeps_in(ctx.pid, ctx.main_tid) {
+        Ok(Some(n)) if n == FUTEX => true,
+        Ok(_) => ctx.main_done.load(Ordering::Acquire) == 1,
         Err(e) => stop(b"sleeps_in after child exit failed", e),
-    };
-    ctx.still_sleeping.store(still, Ordering::Release);
+    });
+    let still = ctx.main_done.load(Ordering::Acquire) == 0;
+    ctx.still_sleeping.store(still.into(), Ordering::Release);
 
     ctx.futex.store(1, Ordering::Release);
     let _ = call(
