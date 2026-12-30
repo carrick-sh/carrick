@@ -1244,7 +1244,13 @@ fn times_reports_own_and_child_ticks() {
         let bytes = &slow.closed[0];
         assert_eq!(bytes.len(), 128, "child 64 bytes + parent 64 bytes");
         let parent = &bytes[64..128];
-        let read_i64 = |off: usize| i64::from_ne_bytes(parent[off..off + 8].try_into().unwrap());
+        let read_i64 = |off: usize| {
+            parent[off..off + 8]
+                .iter()
+                .enumerate()
+                .fold(0u64, |acc, (i, &b)| acc | (u64::from(b) << (i * 8)))
+                .cast_signed()
+        };
         let before_cutime = read_i64(16);
         let before_cstime = read_i64(24);
         let after_cutime = read_i64(32 + 16);
