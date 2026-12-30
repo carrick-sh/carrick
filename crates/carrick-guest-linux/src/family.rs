@@ -1884,7 +1884,9 @@ impl<S: Sys> Member<S> {
         needs: signal::Needs,
         budget: &mut signal::Budget<S>,
     ) -> (Option<signal::Rest<S>>, Option<OfAHalt>) {
-        if needs == signal::Needs::Room {
+        // If too many wait, nobody hears who has sent one by `tkill`, whichever signal it is *(record: `told_with_signals-full`)*.
+        let is_by_tkill = matches!(message.from, signal::Comes::Its(Sender::ToOneThread(_)));
+        if needs == signal::Needs::Room || is_by_tkill {
             budget.is_for(self.about.limit(at, Resource::PendingSignals).soft)
         }
         self.signals.tells(at, process, message, budget)

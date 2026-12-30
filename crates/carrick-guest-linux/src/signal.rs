@@ -36,7 +36,7 @@ mod told;
 mod way_back;
 pub(crate) use deliver::{on_the_way_out, rt_sigreturn};
 pub(crate) use state::{
-    AtMost, Brings, Budget, ForThread, FromAChild, ItsPlace, Message, Needs, NotSent, Nth,
+    AtMost, Brings, Budget, Comes, ForThread, FromAChild, ItsPlace, Message, Needs, NotSent, Nth,
     Numbered, OfAHalt, OfProcess, Rest, RestOfSigchld, Sender, Sent, SentToMany, StillCounts,
     ThreadPlace, To, Whose, goes_on_at_once, others_go_first, until_a_signal,
 };
