@@ -18,6 +18,10 @@ carrick_wire::mistakes! {
     /// `poll` takes as many descriptors as the process could allow itself, and not as many as it may have open.
     PollGoesByTheHardLimit => ["carrick-guest-linux each_call_counts_its_records_in_its_own_way"
         says "1001 descriptors at 0x1000"];
+    /// `poll` with a list of nothing takes any address for it, as `writev` does.
+    NoListIsAnywhere => ["carrick-guest-linux each_call_counts_its_records_in_its_own_way"
+        says "0 descriptors at 0xffffffffffffffff",
+        "carrick-ladder programs_from_the_manuals" says "poll: not as on Linux"];
     /// `getrandom` with a very long length is a bad address, and not as many bytes as there is room for.
     GetrandomTakesAllOfItsLength => ["carrick-guest-linux a_length_is_read_as_its_call_does"
         says "getrandom, 0x7ffff001 bytes"];
