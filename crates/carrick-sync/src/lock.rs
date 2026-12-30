@@ -237,7 +237,9 @@ impl<T, L: crate::level::MayAllocate, P: Platform> Mutex<T, L, P> {
         let mut inner = at.take::<L>();
         // SAFETY: the turn is ours alone.
         let r = self.value.with(|v| f(unsafe { &mut *v }, &mut inner));
-        self.turn.with(at, |t, _| t.give_back());
+        if !(wrong!(AKilledHolderKeepsItsLock) && me.word().alive().is_err()) {
+            self.turn.with(at, |t, _| t.give_back())
+        }
         Ok(r)
     }
 }

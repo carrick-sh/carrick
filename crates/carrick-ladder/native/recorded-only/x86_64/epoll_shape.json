@@ -1,0 +1,32 @@
+{
+  "program": "epoll_shape",
+  "arch": "x86_64",
+  "program_sha256": "e351d0d77d3d8b4c8924c1a76ebaa4b2c1cbc54b166e814d3caed0fbfe2ab009",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 1455,
+  "stdout_sha256": "5a2521b3bfbafa5741c8647d6c42345ac31ec48c9fbbf0e8e6687b76e52112fb",
+  "stdout": "two rows are joined\n  three and three -40\n  three and the last two 0\n  one and five -40\n  five and one -40\n  the fourth of five and one 0\n  two and four -40\n  the second of the four is closed 0\nrings\n  the first one into the last -40\n  the first one into the second -40\n  the last one into the first, beside the row 0\n  the second one is closed. The first one into the last -40\n  the last one is out of the first. Once more 0\ntwo mistakes at once\n  into a row of five, and it's there -17\n  a ring, and no place for the event -14\n  a ring, and EPOLLEXCLUSIVE -22\n  too long, and EPOLLEXCLUSIVE -22\n  a ring by EPOLL_CTL_MOD -2\n  a ring by EPOLL_CTL_DEL -2\n  itself, and no place for the event -14\nthe inner one's only thing is closed\n  it's closed. The outer one 0\n    the inner one 0\n    the outer one again 0\n  another one is there. The outer one 1\n  the inner one is closed. The outer one 0\n  first the outer one says 1\n  it's closed. The outer one 0\n    the inner one 0\n    the outer one again 0\n  another one is there. The outer one 1\n  the inner one is closed. The outer one 0\nthe same, and only news\n  it's closed. The outer one 0\n    the inner one 0\n    the outer one again 0\n  another one is there. The outer one 1\n  the inner one is closed. The outer one 0\n  first the outer one says 1\n  it's closed. The outer one 0\n    the inner one 0\n    the outer one again 0\n  another one is there. The outer one 1\n  the inner one is closed. The outer one 0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "e539a75d22d481b0db1ad8269f09ffb28e6752c9db75509a18b2d00e87cb599d",
+    "noticed": [
+      1,
+      3,
+      233,
+      281,
+      290,
+      291
+    ],
+    "unnoticed": []
+  }
+}
