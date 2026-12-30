@@ -14,8 +14,8 @@ use carrick_ladder::{
 };
 use carrick_machine::Noted;
 use carrick_mem::{
-    Bytes, Counted, Pool, Pooled, Ref, STEPS_IN_ONE_HOLD, Space, Sys, TakeError, Transfer,
-    UserRange, as_dyn,
+    Bytes, Counted, Pool, Pooled, Ref, STEPS_IN_ONE_HOLD, STEPS_OF_A_LOOK, Space, Sys, TakeError,
+    Transfer, UserRange, as_dyn,
 };
 use carrick_sync::{
     Alerts, At, ContainerL, Current, Drain, Ended, Errand, Gate, Law, Level, Locked, ObjectL,
@@ -861,6 +861,24 @@ fn an_objects_hold_counts_its_steps() {
     };
     stops("an_objects_hold_counts_its_steps", TOO_LONG, || boots(it))
 }
+/// Whoever looks at those who wait at a gate has its lock all the while. So that counts too.
+#[test]
+fn a_look_counts_as_steps() {
+    let it = Test {
+        first: |row| {
+            let looks = STEPS_IN_ONE_HOLD / STEPS_OF_A_LOOK;
+            let looks = || (0..looks).for_each(|_| <Machine as Platform>::looks_at_one());
+            OBJECT.with(row.at, |_, _| looks());
+            OBJECT.with(row.at, |_, _| {
+                looks();
+                Machine::step()
+            });
+            panic!("nobody has counted them")
+        },
+        ..PLAIN
+    };
+    stops("a_look_counts_as_steps", TOO_LONG, || boots(it))
+}
 /// Whoever waits for the kernel's lock waits for all that its holder does meanwhile, also with an object.
 #[test]
 fn a_hold_counts_what_is_done_with_an_object() {
@@ -1310,7 +1328,11 @@ fn an_old_space_goes_beside_a_busy_cpu() {
 /// before that program, which may compute for ever. But that's for this one wait: when it gives way, it's the other one's turn.
 ///
 /// What a thread has let go itself comes back before it leaves its CPU. So `GIVES` keeps a second CPU, and has the only frame that is on its
-/// way. All others are on the first CPU, in the order of their numbers, and each step waits for the one before.
+/// way. All others are on the other CPU, in the order of their numbers, and each step waits for the one before.
+///
+/// `GIVES` may come back from the meeting on the other CPU, and a CPU's pocket may have pages. If `WANTS` found those missing, it would sleep
+/// too early, and nobody answers for a CPU whose thread waits for a step. So `GIVES` fills its pocket and empties it again once it keeps its
+/// CPU, and the others begin after that.
 #[test]
 fn whoever_waited_for_memory_goes_on_first() {
     const GIVES: u8 = 0;
@@ -1318,11 +1340,12 @@ fn whoever_waited_for_memory_goes_on_first() {
     const HOLDS_THE_CPU: u8 = 2;
     const WAKER: u8 = 3;
     const COMPUTES: u8 = 4;
-    const HAS_A_GIFT: u32 = 1;
-    const IS_ON_ITS_WAY: u32 = 2;
-    const SLEEPS: u32 = 3;
-    const IS_BACK: u32 = 4;
-    const OVER: u32 = 5;
+    const KEEPS_NOTHING: u32 = 1;
+    const HAS_A_GIFT: u32 = 2;
+    const IS_ON_ITS_WAY: u32 = 3;
+    const SLEEPS: u32 = 4;
+    const IS_BACK: u32 = 5;
+    const OVER: u32 = 6;
     static STEP: AtomicU32 = AtomicU32::new(0);
     static GIFT: Mutex<Option<Counted<Machine>>> = Mutex::new(None);
     static RAN: AtomicBool = AtomicBool::new(false);
@@ -1335,6 +1358,7 @@ fn whoever_waited_for_memory_goes_on_first() {
         first: |row| {
             let gives = row.launch(GIVES);
             meet(row.at, row.me);
+            waits_for(KEEPS_NOTHING);
             let all = [WANTS, HOLDS_THE_CPU, WAKER, COMPUTES].map(|who| row.launch(who));
             all.iter()
                 .chain([&gives])
@@ -1344,8 +1368,11 @@ fn whoever_waited_for_memory_goes_on_first() {
             let frames = &Machine::memory().frames;
             match who {
                 GIVES => {
-                    frames.empty_pocket(&mut cx.at.lend());
                     meet(&mut cx.at, &cx.me);
+                    drop(frames.take(&mut cx.at));
+                    let had_some = frames.empty_pocket(&mut cx.at.lend());
+                    assert!(had_some, "its CPU has a pocket by now");
+                    STEP.store(KEEPS_NOTHING, Release);
                     waits_for(HAS_A_GIFT);
                     drop(GIFT.lock().unwrap().take());
                     STEP.store(IS_ON_ITS_WAY, Release);

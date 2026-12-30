@@ -96,7 +96,7 @@ commit messages and the dated documents in `docs/design` still say it that way.
     and never takes `main` in by merging. After a rebase its checks run again, and
     the reviewer looks at what differs. Any other branch still takes `main` in by
     merging.
-  - A stack lands through a `batch/` branch like everything else, from the bottom
+  - A stack always lands through a `batch/` branch, from the bottom
     up, and never with `gh stack merge`: that would go past the batch's checks.
 - Never use `git stash`, `git add -A` or `--no-verify`, whatever a tool suggests.
 - **Before each push,** check the format and run the tests that your change is
@@ -118,11 +118,21 @@ commit messages and the dated documents in `docs/design` still say it that way.
     tests, and the planted mistakes that the change is about.
   - A change of locks, memory, signals, CPU code or the checks gets the full set
     before it joins a batch. So does all else that `scripts/quick.list` doesn't
-    name, but for text. Mark the pull request as ready, and run all jobs again. From
+    name, but for text and for what the next point says. Mark the pull request as ready, and run all jobs again. From
     then on each push gets the full set.
+  - A change that only touches tests, lists of planted mistakes or our test tools
+    needs the quick set and a review before it joins a batch, and gets the full set
+    there, once (owner, 2026-12-30). That is so for the tests of the checks too. Not so if it has a line of the kernel, a build
+    file, or anything in `scripts/` or `.github/`, which choose what is run.
   - A `batch/` branch gets everything, with every planted mistake. Once all of it is
     green and every piece has its review, `main` moves from there. The night runs
     stay. Text alone has a job of its own, `documents`.
+  - **One change that is ready alone may land without a batch** (owner, 2026-12-30),
+    also one of locks, memory or signals. Three things have to be true of one and the
+    same commit: somebody else's published review says that it can land, it has the
+    newest `main` in it, and its full set is green. Only the mistakes that it can
+    reach were tried then, and the next batch tries them all. Two or more that are
+    ready go into a batch, and so does a stack.
   - **No landing waits for a Mac** (owner, 2026-12-30). Everybody's change has to
     compile for a Mac, which the lints look at, and the soft CPUs on GitHub cover
     most of the host's side. A Mac tests the newest `main` after each landing.
@@ -138,8 +148,8 @@ commit messages and the dated documents in `docs/design` still say it that way.
       them is ever left out, and a check that was red or never finished hasn't
       passed.
     - If only `main` has changed since, and nothing new there is in the same files,
-      numbers or rules, it may land without a batch. A change of locks, memory or
-      signals still goes through one, and so does a stack.
+      numbers or rules, it may land without `main` in it. A change of locks, memory or
+      signals never does, and neither does a stack.
     - Before that, `scripts/lint.sh` is clean on the joined tree, which builds all
       tests, and the tests that the change is about pass on it, exact counts too.
     - Such a change hasn't had every planted mistake tried. The next batch or the
