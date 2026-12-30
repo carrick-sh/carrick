@@ -15,7 +15,7 @@ pub const PROGRAM: Program = Program::ours(
     "stop_short",
     &[
         Facts {
-            due: Due::With(Slice(5)),
+            due: Due::AlreadyIn(Slice(5)),
             may_miss: &[NANOSLEEP],
             ..Facts::of(Case::plain("stop_short"))
         },
