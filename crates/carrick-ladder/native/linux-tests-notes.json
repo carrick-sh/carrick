@@ -615,6 +615,10 @@
   "sigbadstack": {
     "note": "Covered on main by `sigframe` (`sigframe.rs`) and `sigaltstack-handler` (`sigaltstack.rs`)."
   },
+  "signals": {
+    "called": "signalcalls",
+    "note": "The old carrick calls it `signals`. Slice 2 has a new one with that name."
+  },
   "sigpipewrite": {
     "note": "Covered on main by `sigpipe` and `sigpipe-threads` (`sigpipe.rs`)."
   },

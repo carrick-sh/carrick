@@ -1,0 +1,49 @@
+{
+  "program": "pipelargewrite",
+  "arch": "x86_64",
+  "program_sha256": "ae8be29516d047c7961d7a209f634ab83af1bac85323db8e1586659dc9ebeee8",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 1020,
+  "stdout_sha256": "39ecbb87dd3070d510b769ddc7a9089408b24d9007ba6f96e902fa1f5279cc25",
+  "stdout": "pipe_large_write_intact=true\npipe_large_writer_ended_well=true\npipe_writev_bad_tail_return=262144\npipe_writev_bad_tail_bytes=262144\npipe_writev_bad_tail_prefix_intact=true\npipe_writev_page_tail_return=266240\npipe_writev_page_tail_bytes=266240\npipe_writev_page_tail_prefix_intact=true\npipe_writev_capacity_tail_return=327680\npipe_writev_capacity_tail_bytes=327680\npipe_writev_capacity_tail_prefix_intact=true\npipe_writev_unaligned_before_return=262144\npipe_writev_unaligned_before_bytes=262144\npipe_writev_unaligned_before_prefix_intact=true\npipe_writev_unaligned_after_return=266240\npipe_writev_unaligned_after_bytes=266240\npipe_writev_unaligned_after_prefix_intact=true\npipe_writev_page_plus_one_return=266240\npipe_writev_page_plus_one_bytes=266240\npipe_writev_page_plus_one_prefix_intact=true\npipe_writev_current_partial_page_return=262144\npipe_writev_current_partial_page_bytes=262144\npipe_writev_current_partial_page_prefix_intact=true\npipe_closed_writer_inflight_endpoint=true\npipe_concurrent_writers_progress=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "1f2cb2d85afb7b35a7228d1c8b1319ec359efcfb9a8bc1c1a1af8507c558812d",
+    "noticed": [
+      0,
+      1,
+      3,
+      7,
+      9,
+      10,
+      13,
+      20,
+      22,
+      56,
+      57,
+      61,
+      158,
+      230
+    ],
+    "unnoticed": [
+      11,
+      12,
+      14,
+      25,
+      131,
+      186,
+      202,
+      218
+    ]
+  }
+}

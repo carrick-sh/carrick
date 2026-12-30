@@ -1,0 +1,45 @@
+{
+  "program": "sigqueueusr1",
+  "arch": "x86_64",
+  "program_sha256": "8650e0fb21cf613ef8f33fbef6239ad052f475f6030b594d0cc6f16455ebd325",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 110,
+  "stdout_sha256": "80745b3d92c25a92e8ec5de0dff077304fb6d4dcb0fb83b19c9b794ba214f432",
+  "stdout": "sigqueue_usr1_code_is_queue=true\nsigqueue_usr1_payload=true\nsigqueue_usr1_queue_ok=true\nchild_ended_well=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "d433e88f71b6f7ab63668bd71cb71dd332dea1a1ac118fc3768760949a8bedf8",
+    "noticed": [
+      1,
+      7,
+      9,
+      10,
+      13,
+      14,
+      39,
+      57,
+      61,
+      129,
+      130,
+      158
+    ],
+    "unnoticed": [
+      11,
+      12,
+      35,
+      102,
+      131,
+      218
+    ]
+  }
+}
