@@ -2,8 +2,8 @@
 use super::{
     BEGAN_ON, Does, EXITS_LATER, FAULTED, FIRST, GOES_ON, HAS_SET, HAS_STAYED, KILLED, Machine,
     NOBODY_STAYS, NOBODYS, NOWHERE, RANG, RING, RUNS_ON, Row, SEVEN, SLEEP, SLEPT_ON, WELL,
-    WHO_DOESNT, WHO_EXITS, WHO_STAYS, last_event, late, loiter, record, round_done, rounds,
-    rounds_done, shared, spin_until, spin_until_or, trace_of, turn,
+    WHO_DOESNT, WHO_EXITS, WHO_IS_ABOUT_TO, WHO_STAYS, last_event, late, loiter, record,
+    round_done, rounds, rounds_done, shared, spin_until, spin_until_or, trace_of, turn,
 };
 use carrick_arch::Arch;
 use carrick_kernel::{Kill, Process, Thread};
@@ -249,7 +249,8 @@ impl Row<'_, '_, '_> {
         let ends = self.toys([toy!("toy_keeps"); 2]);
         assert_eq!(ends, [WELL; 2], "how the programs left");
     }
-    /// A kill, and its own exit. By turns, the kill comes first, then the exit, and then nobody knows.
+    /// A kill, and its own exit. By turns, the kill comes first, then the exit, and then nobody knows. After a kill that comes first, the program
+    /// goes on in its call. By turns it exits there all the same, or only leaves.
     ///
     /// Where one of them surely comes first, the program stays in its call until all of them have come. If it left, the
     /// process could be over before the second one, and that one couldn't win any more.
@@ -272,12 +273,13 @@ impl Row<'_, '_, '_> {
             let here = Cpu::cpu().id.0;
             RUNS_ON.store(here, Relaxed);
             spin_until(|| RUNS_ON.load(Relaxed) != here);
-            let (first, stays) = match n % 8 {
+            let (first, stays) = match n % 9 {
                 0 => (Some(KILLED), WHO_DOESNT),
+                8 => (Some(KILLED), WHO_IS_ABOUT_TO),
                 1 => (Some(SEVEN), WHO_EXITS),
                 _ => (None, NOBODY_STAYS),
             };
-            let aims = matches!(n % 8, 2 | 3);
+            let aims = matches!(n % 9, 2 | 3);
             let waits = if first.is_some() {
                 0
             } else if aims {
@@ -289,7 +291,7 @@ impl Row<'_, '_, '_> {
             EXITS_LATER.store((-waits).max(0), Relaxed);
             HAS_STAYED.store(false, Relaxed);
             WHO_STAYS.store(stays, Release);
-            if first != Some(KILLED) {
+            if stays != WHO_DOESNT {
                 self.give_turn_to(0)
             }
             if first.is_some() {

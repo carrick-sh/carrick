@@ -45,6 +45,10 @@ fn a_child_killed_before_its_first_step() {
     passes("a_child_killed_before_its_first_step", 200);
 }
 #[test]
+fn an_inside_launch_runs() {
+    passes("an_inside_launch_runs", 200);
+}
+#[test]
 fn an_abandoned_child_leaves_nothing() {
     passes("an_abandoned_child_leaves_nothing", 200);
 }

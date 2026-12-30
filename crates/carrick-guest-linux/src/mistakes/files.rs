@@ -28,7 +28,7 @@ carrick_wire::mistakes! {
     /// A `poll` that would have to wait says that nothing is ready, as if its time were up.
     PollNeverWaits => ["carrick-ladder poll_lists::a_poll_of_several_sleeps_until_one_comes"
         says "the first one's bytes come",
-        "carrick-ladder poll_lists::a_descriptor_goes_while_somebody_polls_it" says "nobody has come to place 1"];
+        "carrick-ladder poll_lists::a_descriptor_goes_while_somebody_polls_it" says "nobody has come to place"];
     /// A wake says "look again". Here it's the answer, and somebody else has read the byte meanwhile.
     AWakeIsAnAnswer => ["carrick-ladder poll_lists::a_poll_of_several_sleeps_until_one_comes"
         says "somebody else has the byte before it looks"];

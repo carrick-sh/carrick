@@ -1028,13 +1028,16 @@ fn a_stop_waits_for_whoever_waits_for_a_folder() {
             assert_eq!(goes(&mut host, None), [waits, kills, to].map(u64::from));
             assert_eq!(goes(&mut host, Some(waits)), both(kills), "it waits");
             // If somebody else takes the stop, this thread stands before its next step or behind it.
-            for (from, other) in [(kills, has_sent), (has_sent, goes_on)] {
-                assert_eq!(
-                    goes(&mut host, Some(from)),
-                    both(other),
-                    "whether the other thread goes on until the first one is back"
-                )
-            }
+            assert_eq!(
+                goes(&mut host, Some(kills)),
+                both(has_sent),
+                "whether the other thread goes on until the first one is back: it has just sent the signal"
+            );
+            assert_eq!(
+                goes(&mut host, Some(has_sent)),
+                both(goes_on),
+                "whether the other thread goes on until the first one is back"
+            );
             goes(&mut host, Some(goes_on));
             assert_eq!(goes(&mut host, Some(to)), [0; 0], "all are through");
             assert_eq!(slow.news.last(), Some(&(1, ENDED)));
@@ -1131,7 +1134,7 @@ fn dots_at_mount_top_stay_in_the_mount() {
     };
     use carrick_ladder::fake_cpu::FakeCpu;
     use carrick_linux_abi::{LINUX, Position};
-    use carrick_mem::{Pool, Pooled, Ref};
+    use carrick_mem::{Bytes, ImageBytes, Pool, Pooled, Ref};
     use carrick_sync::{Alerts, At, Drain, Top};
     use carrick_wire::{PersonalityName, StartError};
     use core::ops::ControlFlow::Continue;
@@ -1144,6 +1147,7 @@ fn dots_at_mount_top_stay_in_the_mount() {
     }
     struct CheckThread {
         linux: &'static Linux<Real<FakeCpu>>,
+        image: ImageBytes,
         inner: Ref<dyn ThreadRole<Real<FakeCpu>>>,
     }
     impl Pooled for CheckDots {
@@ -1167,6 +1171,7 @@ fn dots_at_mount_top_stay_in_the_mount() {
                 &self.threads,
                 CheckThread {
                     linux: &self.linux,
+                    image: what.image.expect("outer image"),
                     inner: thread,
                 },
             )?;
@@ -1181,15 +1186,15 @@ fn dots_at_mount_top_stay_in_the_mount() {
         fn load(
             &self,
             cx: &mut Cx<'_, Real<FakeCpu>>,
-            what: &Launch<Real<FakeCpu>>,
+            payload: &Bytes<Real<FakeCpu>>,
         ) -> Result<(), StartError> {
-            let outer_img = what.image.expect("outer image");
+            let outer_img = self.image;
             let outer_root = Node::root_of(outer_img).expect("outer root");
             let mut mounts = Mounts::new(outer_root.clone(), Writable::No);
             let top = mounts.root();
             let probe = self.linux.thread_with_mounts(
                 &mut cx.at,
-                what,
+                payload,
                 Mounts::new(outer_root.clone(), Writable::No),
             )?;
             let a_place = mounts
@@ -1223,7 +1228,7 @@ fn dots_at_mount_top_stay_in_the_mount() {
                 sub.id().nr,
                 "/a and mounted /a/sub have distinct inodes"
             );
-            let mounted_thread = self.linux.thread_with_mounts(&mut cx.at, what, mounts)?;
+            let mounted_thread = self.linux.thread_with_mounts(&mut cx.at, payload, mounts)?;
             let mut dotdot = None;
             let _ = super::entries(cx, &mounted_thread, &sub, Position::START, |_, _, entry| {
                 if entry.name == b".." {
@@ -1240,7 +1245,7 @@ fn dots_at_mount_top_stay_in_the_mount() {
                 "getdents64 `..` at mount top must stay in the mount's own tree"
             );
             CHECKED.store(true, Relaxed);
-            self.inner.load(cx, what)
+            self.inner.load(cx, payload)
         }
         fn syscall(&self, cx: &mut Cx<'_, Real<FakeCpu>>, imm: u16) {
             self.inner.syscall(cx, imm)
