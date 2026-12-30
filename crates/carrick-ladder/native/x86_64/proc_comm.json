@@ -1,0 +1,36 @@
+{
+  "program": "proc_comm",
+  "arch": "x86_64",
+  "program_sha256": "bba259abb895d5d1703fe4384835e0f39c3755b9c14c5cb1b0770292202f3fb9",
+  "kernel": "7.0.0-1020-azure",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 1053,
+  "stdout_sha256": "7b3706728b26bbf088a3f25fe6d631389a4cfc163abcce2e02636f09b8ab4ef5",
+  "stdout": "self /proc/self/comm\n  mode 33188\n  size 0\n  first len 10\n  first text comm_init\n  second read 0\n  lseek 0 0\n  after lseek len 10\n  prctl truncated len 16\n  prctl truncated text 0123456789abcde (nl)\nwrite /proc/self/comm\n  write nl 13\n  after nl len 14\n  after nl text written_self\n (nl)\n  prctl after nl written_self\n\n  write no-nl 10\n  after no-nl len 11\n  after no-nl text no_newline (nl)\n  write long 22\n  after long len 16\n  after long text 0123456789abcde (nl)\n  write empty 0\n  after empty len 1\n  after empty text  (nl)\nsibling thread comm\n  leader len 12\n  leader text leader_comm (nl)\n  task/tid len 8\n  task/tid text sib_one (nl)\n  /proc/tid len 8\n  /proc/tid text sib_one (nl)\n  write task/tid 8\n  task/tid after len 9\n  task/tid after text sib_two\n (nl)\n  leader after len 12\n  leader after text leader_comm (nl)\n  after exit open -2\nchild process comm\n  living len 11\n  living text child_comm (nl)\n  write child -22\n  after write len 11\n  after write text child_comm (nl)\n  zombie len 11\n  zombie text child_comm (nl)\n  after reap open -2\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "72023b98f939b6aec80fe7872f593177480df80bdb462ca930e754c162e2a5a9",
+    "noticed": [
+      0,
+      1,
+      3,
+      5,
+      8,
+      9,
+      24,
+      39,
+      56,
+      61,
+      157,
+      186,
+      257,
+      293
+    ],
+    "unnoticed": []
+  }
+}
