@@ -229,6 +229,19 @@ pub const CLOCK_NANOSLEEP: Miss = Miss {
     call: both(230, 115),
     why: "clock_nanosleep: a thread is asleep when the program ends, or hasn't got that far",
 };
+pub const GETUID: Miss = Miss {
+    name: "getuid",
+    call: both(102, 174),
+    why: "getuid: the C library puts it into the signal, and nobody looks at it there",
+};
+pub const PAUSE: Miss = Miss {
+    name: "pause",
+    call: Number {
+        x86_64: Some(34),
+        aarch64: None,
+    },
+    why: "pause: the program then asks again and again until its signal comes",
+};
 
 /// What a call is called, if an exception names it. Otherwise it is its number.
 pub fn name(call: u32, arch: TargetArch) -> String {
