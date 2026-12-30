@@ -310,10 +310,10 @@ fn an_event_costs_a_way_down_a_tree_however_many_are_watched() {
                     drop(cx.adds(&lookout, key, its).expect("there is memory"));
                 }
                 // Each has had something once, and then nothing any more.
-                all.iter().for_each(|its| cx.comes(*its));
+                all.iter().for_each(|its| cx.comes(its));
                 cx.drains();
                 assert_eq!(cx.takes(&lookout), watched, "all of them");
-                all.iter().for_each(|its| cx.goes(*its));
+                all.iter().for_each(|its| cx.goes(its));
                 assert_eq!(cx.takes(&lookout), 0, "and none");
                 cx.drains();
                 // The first, one in the middle, and the last.

@@ -1243,6 +1243,11 @@ impl<S: Sys> OldSpace<S> {
             still = space.owners().becomes_another(at, self.then)
         }
         if wrong!(AnOldSpaceIsKept) {
+            // Its count goes all the same. Or the picker may choose this memory, which nobody has any more, and wait for it for ever. Then it's
+            // luck whether the test ends: it depends on who finds that there is none left, an `execve` or a page fault.
+            if let Some(space) = &space {
+                space.owners().closes(at)
+            }
             let _for_ever = ManuallyDrop::new(space);
         } else if let Some(space) = space {
             if wrong!(AnExecCountsNoSpaceThatStays) {

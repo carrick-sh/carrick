@@ -1014,7 +1014,7 @@ Row, S and N numbers are from `lessons.md` sections 6 and 7.
 | **2** | A fork whose child waits for a byte and ends: 10 frames, 1 copied page, 1 copied list of pages, 3 faults, 2 flushes, 1 stack, no request. Each further page costs what SLICE2.md, 2.10 says. A byte through a pipe and back: 4 calls, 2 frames, no fault, flush or request. On one CPU 2 switches and no wake | Fork, exit and wait, also with 1, 64 and 512 MiB in use, and with a child that reads 64 MiB. A byte to and fro between two processes. #4394's 64 MiB program |
 | **3** | Opening and reading an image's file: no request. An exec: a fixed number of flushes, and no frame for a page that is only read. On KVM, one trip to the host for each 256 KiB of an image that the machine uses for the first time, and none after that | A short pipeline, again and again. Starting a dynamically linked program |
 | **4** | A lock nobody wants: no call. A futex wake: 1 wake. Unmapping what was never touched: no flush | `sort --parallel=4`. A contended lock. Go's allocator |
-| **5** | A signal to a waiting thread: 1 wake. `poll` on something ready: no request | The stress: work done in a minute. A signal to and fro |
+| **5** | A signal to a waiting thread: 1 wake. `poll` on something ready: no request. A byte to a process that waits at an `epoll` set, and back: 5 calls, 5 copies, 2 frames, no fault, flush or request, with 10 watched and with 1,000 | The stress: work done in a minute. A signal to and fro |
 | **6** | `stat`, `open`, create and rename on scratch: no request | `find`, `tar`, a build tree |
 | **7** | A round trip on a Unix socket: no request. A key press: 1 request each way | `apt` with local packages |
 | **8** | A round trip on loopback: no request. A download: 1 request for each 64 KiB at most | A compile. A download. Loopback HTTP |
@@ -1072,6 +1072,8 @@ The counts beyond slice 2 are my predictions. The builder who first measures one
 - *Stop if* any stress failure has no explanation.
 
 **Slices 6 to 8. Files, terminals and packages, network.** Scratch counts for its container. It has a byte limit if somebody sets one, answers ENOSPC there, and tells `statfs` the truth (4.11). Slice 8 needs about 2 GiB of guest RAM. The guest sees a made-up DNS server address, and the host side sends those queries to its real one. *Must pass:* 6: rows 9, 25, 27, trace 5. 7: rows 26 and 28, N10. 8: rows 23 and 29, S8, N11, N12. *Parallel:* the lanes of section 8. *Stop if* a family needs a second owner, a shim or a retry, or a mechanism this design doesn't have.
+
+**The network inside the machine comes earlier than slice 8** (owner, 2026-12-30): right after a container's files can be written. It is loopback, ports, listeners and streams with two directions between programs in the machine, all in the guest kernel (`carrick-net`), and it never asks the host. Web servers with their client beside them need it, so do Go's network tests on Linux and Node's own tests on Windows. Slice 8 keeps what crosses to the host: connections to and from outside, published ports, DNS and downloads. Rows and stress tests that need only the inner part may close with it. The order of the first proof doesn't change otherwise.
 
 ### The soft engines
 

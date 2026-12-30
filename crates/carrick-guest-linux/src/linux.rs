@@ -105,10 +105,7 @@ impl<S: Sys> LinuxThread<S> {
     }
     /// Its process's signals, bound to this thread.
     pub(crate) fn signals(&self) -> signal::ForThread<'_, S> {
-        signal::ForThread::new(
-            &self.process.family.member.signals,
-            self.family.called.nth(),
-        )
+        signal::ForThread::new(&self.process.family.member, self.family.called.nth())
     }
     /// What a child of this process starts with, which `member` will be in its family, and its first thread `family`. Whoever
     /// gives a part something that a fork doesn't just copy says here what becomes of it: its `clone` no longer builds then, or
@@ -397,7 +394,8 @@ where
     ) -> Result<Roles<S>, StartError> {
         self.admit_inner(at, what).map(|(roles, _)| roles)
     }
-    /// The kernel asks each thread by itself. An entry of a set waits too, and has none.
+    /// The kernel asks each thread by itself. An alarm is shown by its process. An entry of a set waits too, and has
+    /// no thread.
     fn audit(&self, idle: &mut AllIdle<'_, S>) -> Result<(), Finding> {
         if wrong!(NobodyShowsASetsEntries) {
             return Ok(());
@@ -609,8 +607,12 @@ impl<S: Sys> ProcessRole<S> for LinuxProcess<S> {
     fn oom_weight(&self) -> u8 {
         1
     }
-    fn audit(&self, _: &mut AllIdle<'_, S>) -> Result<(), Finding> {
-        Ok(())
+    /// Its alarm waits by itself, without a thread.
+    fn audit(&self, idle: &mut AllIdle<'_, S>) -> Result<(), Finding> {
+        if wrong!(NobodyShowsAnAlarm) {
+            return Ok(());
+        }
+        idle.look_at_a_timer(&self.family.member.timer)
     }
     fn describe(&self, out: &mut StallReport) {
         // A report that is full has no room to say so.

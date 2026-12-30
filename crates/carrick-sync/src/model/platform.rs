@@ -384,6 +384,10 @@ macro_rules! go {
     ([$($v:ident),*] $body:expr) => {{ $(let $v = $v.clone();)* loom::thread::spawn(move || cpu(|| $body)) }};
 }
 pub(super) use go;
+/// From now on, this is the CPU with the second clock.
+pub fn has_the_second_clock() {
+    CPU.with(|cpu| cpu.set(1))
+}
 /// Waits for another CPU to stop.
 pub fn join<T>(t: loom::thread::JoinHandle<T>) -> T {
     drain();
