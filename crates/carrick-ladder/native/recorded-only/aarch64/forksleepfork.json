@@ -1,0 +1,40 @@
+{
+  "program": "forksleepfork",
+  "arch": "aarch64",
+  "program_sha256": "d59420b02b4a55919c57fca6c942d7232f5500ee4e384dffff40fd9ee72d2ce5",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 73,
+  "stdout_sha256": "c0be9ced00453eccdeef623e35daf585763c7dff306ebed46856ca2daa4c74e7",
+  "stdout": "thread_created=true\nforked=true\nchild_reaped=true\nchild_exit_code_7=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "edfbb2b7779fe73d58c580725e91e1e5f2265ac790d5a80b9e4e7bf65a5bb7fc",
+    "noticed": [
+      64,
+      73,
+      134,
+      220,
+      222,
+      226,
+      260
+    ],
+    "unnoticed": [
+      96,
+      101,
+      132,
+      135,
+      214,
+      215
+    ]
+  }
+}

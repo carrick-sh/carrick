@@ -1,0 +1,43 @@
+{
+  "program": "timeschildren",
+  "arch": "aarch64",
+  "program_sha256": "04bec1dd6795b46e4855b41b9a3bca0c7fb3cd2abca77c7dee4dea8618cd64ba",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 289,
+  "stdout_sha256": "0053675f73e3a67c331595039cee77f1d0ccc54767765093bf901b537c7d3f5f",
+  "stdout": "fork_ok=true\nreaped_the_child=true\nchild_exited_zero=true\ntimes_rc_valid=true\ntimes_children_nonzero=true\ntimes_self_below_children=true\nrusage_children_nonzero=true\nrusage_self_delta_below_children=true\nreaped_syscall_child=true\nchildren_system_advanced=true\nchildren_system_nonzero=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "2c558ed4dd898ad972bc87c00ae273e9f62d0423f67a42a65a4e9964b2aa654c",
+    "noticed": [
+      64,
+      73,
+      113,
+      134,
+      153,
+      165,
+      172,
+      220,
+      222,
+      226,
+      260
+    ],
+    "unnoticed": [
+      96,
+      132,
+      135,
+      214,
+      215
+    ]
+  }
+}

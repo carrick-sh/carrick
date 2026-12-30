@@ -7,8 +7,8 @@ use super::{
     platform::{Loom, World, top, whole},
 };
 use crate::{
-    StreamEnd, drain_here,
-    pipe::{Awaits, Begins, End, Moved, Pipes, Reader, There, Writer},
+    StreamEnd, drain_here, lookout,
+    pipe::{Awaits, Begins, Counts, End, Moved, Pipes, Reader, There, Writer},
 };
 use carrick_arch::{PAGE, Pages, Rights, UserVa, VaRange};
 use carrick_mem::{MapError, Mapped, Mark, NewMapping, Ref, Space, Tally, Transfer, UserRange};
@@ -262,7 +262,10 @@ fn a_watcher_beside_a_reader<const SHIPS: bool>() {
     let [its, another] = [reader.clone(), reader.clone()];
     beside::<SHIPS>(move || {
         runs(world.me(1));
-        let watch = pin!(its.watch(&second.me, Awaits::TheEnd));
+        let watch = pin!(its.watch(
+            &second.me,
+            Awaits::new(Counts::TheEnd, lookout::Awaits::Something)
+        ));
         let set = [watch.as_ref() as Pin<&dyn Watched<_>>];
         let came = wait_any(&mut top(), &second.me, &set, Until::default());
         assert_eq!(came.expect("nobody ends it"), 0);
@@ -300,7 +303,8 @@ fn a_poller_beside_a_reader<const SHIPS: bool>() {
     beside::<SHIPS>(move || {
         runs(world.me(1));
         while its.look(&mut top()).there != There::Something {
-            let watch = pin!(its.watch(&second.me, Awaits::Something));
+            let any = Awaits::new(Counts::All, lookout::Awaits::Something);
+            let watch = pin!(its.watch(&second.me, any));
             let set = [watch.as_ref() as Pin<&dyn Watched<_>>];
             let came = wait_any(&mut top(), &second.me, &set, Until::default());
             assert_eq!(came.expect("nobody ends it"), 0)
@@ -358,8 +362,14 @@ fn one_thread_at_two_pipes<const SHIPS: bool>() {
         reach::<SHIPS>(1)
     }
     while before != [true; 2] {
-        let bytes = pin!(reader.watch(&first.me, Awaits::Something));
-        let room = pin!(full.watch(&first.me, Awaits::Something));
+        let bytes = pin!(reader.watch(
+            &first.me,
+            Awaits::new(Counts::All, lookout::Awaits::Something)
+        ));
+        let room = pin!(full.watch(
+            &first.me,
+            Awaits::new(Counts::All, lookout::Awaits::Something)
+        ));
         let both = [
             bytes.as_ref() as Pin<&dyn Watched<_>>,
             room.as_ref() as Pin<&dyn Watched<_>>,
