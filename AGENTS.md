@@ -120,6 +120,10 @@ commit messages and the dated documents in `docs/design` still say it that way.
     before it joins a batch. So does all else that `scripts/quick.list` doesn't
     name, but for text. Mark the pull request as ready, and run all jobs again. From
     then on each push gets the full set.
+  - A change that only touches tests, lists of planted mistakes or our test tools
+    needs the quick set and a review before it joins a batch, and gets the full set
+    there, once (owner, 2026-12-30). Not so if it has a line of the kernel, a build
+    file, or anything in `scripts/` or `.github/`, which choose what is run.
   - A `batch/` branch gets everything, with every planted mistake. Once all of it is
     green and every piece has its review, `main` moves from there. The night runs
     stay. Text alone has a job of its own, `documents`.
