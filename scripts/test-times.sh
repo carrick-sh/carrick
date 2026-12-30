@@ -14,6 +14,9 @@
 #   scripts/test-times.sh --from-dir DIR [--baseline-dir BASE_DIR]
 set -eu
 exec python3 - "$@" <<'PY'
+# The Python of macOS is 3.9, and reads `str | None` only like this.
+from __future__ import annotations
+
 import argparse
 import concurrent.futures
 import datetime
