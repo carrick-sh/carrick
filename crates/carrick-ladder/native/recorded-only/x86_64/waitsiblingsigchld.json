@@ -1,7 +1,7 @@
 {
   "program": "waitsiblingsigchld",
   "arch": "x86_64",
-  "program_sha256": "9edfd295584efebcf8302de1fa81e6ac99c17f00f4d7f9d2eb9ba94c5d03d0e5",
+  "program_sha256": "1fb2f8162035eb38805a8f7127c4e65c6e3634feb2e45381451cb42898a5ce61",
   "kernel": "7.0.0-1020-azure",
   "taken": {
     "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
@@ -18,7 +18,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "7a60a20a3938f6d08cd2fd79b58e28582f25dc8eaf3dbb05bb405d25158e3625",
+    "by_sha256": "a2a5a8d53b1ec0b69dac6f1f0d411a619b49fb9d705e0477b5df7f325f863687",
     "noticed": [
       0,
       1,
