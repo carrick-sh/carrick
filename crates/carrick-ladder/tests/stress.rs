@@ -13,7 +13,7 @@
     all(target_os = "macos", target_arch = "aarch64")
 ))]
 use carrick::{Machine, System};
-use carrick_bare::{HangLimit, build_kernel, step};
+use carrick_bare::{ANSWERS, HangLimit, build_kernel, step};
 use carrick_ladder::{
     native::RecordStatus,
     programs::Case,
@@ -130,7 +130,7 @@ impl Stressed {
         let (tell, ended) = channel();
         thread::spawn(move || tell.send(running.wait_with_output()));
         let Ok(output) = ended.recv_timeout(HANGS.time()) else {
-            let says = self.machine.give_up();
+            let says = self.machine.give_up(ANSWERS.time());
             panic!(
                 "`stress {}` on {} CPUs hangs\n{says}",
                 words.join(" "),
@@ -163,7 +163,9 @@ impl Stressed {
         }
     }
     fn ends(self) {
-        let counts = self.machine.shutdown_counted(Duration::ZERO);
+        let counts = self
+            .machine
+            .shutdown_counted(Duration::ZERO, ANSWERS.time());
         let counts = counts.expect("every CPU halts, and the kernel finds nothing wrong");
         let unknown = counts.kernel[Count::UnknownCall as usize];
         assert_eq!(unknown, 0, "calls that carrick doesn't know");
