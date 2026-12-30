@@ -641,4 +641,9 @@ carrick_wire::mistakes! {
     TaskListLosesTail => ["carrick-guest-linux family::tests::proc_task_list_across_portions_keeps_all" says "all threads"];
     /// `/proc/self` always points to process 1 instead of the caller's own PID.
     ProcSelfAlwaysLeadsToOne => ["carrick-guest-linux read::tests::proc_child_sees_own_self" says "child pid"];
+    /// `/proc/.../syscall` reports "running" even when another thread is sleeping in a call.
+    ProcSyscallAlwaysRunning => ["carrick-ladder cuts::a_woken_thread_says_running_in_proc_syscall"
+        says "sleeping child must report its exact 65-byte syscall line"];
+    /// Reading `/proc/.../syscall` skips the access check that `get_robust_list` uses.
+    ProcSyscallIgnoresMayLook => ["carrick-ladder programs_from_the_manuals" says "proc_syscall: not as on Linux"];
 }

@@ -154,11 +154,12 @@ fn a_name_beside_a_fork_elsewhere<const SHIPS: bool>() {
         member.gave_out_last(&mut cx.at, elsewhere.pid());
         let new = Rc::new(RefCell::new(None));
         let (takes, has) = (elsewhere.clone(), new.clone());
+        // That comes first: it's about this process's signals, and whoever takes a number doesn't look at them.
+        (member.signals).thread_goes_alone(&mut cx.at.lend(), Nth::FIRST, Numbered::AsItsProcess);
         beside::<SHIPS>(move || {
             let expects = takes.expects_a_thread(&mut top(), Begins::AtOnce);
             *has.borrow_mut() = expects.ok()
         });
-        (member.signals).thread_goes_alone(&mut cx.at.lend(), Nth::FIRST, Numbered::AsItsProcess);
         let named = member.gives_its_name_unproven(&mut cx.at, &other);
         assert_eq!(named, Ok(()), "it's another thread of this process");
         member.thread_goes_alone(&mut cx.at.lend(), &other);

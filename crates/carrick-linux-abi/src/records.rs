@@ -219,6 +219,8 @@ pub enum Prctl {
     SetNewCode,
     /// `PR_GET_MDWE`
     NewCode,
+    /// `PR_SET_PTRACER`
+    SetPtracer,
     /// Linux knows it, and nobody has written it. Or a later Linux will: its numbers go up one by one.
     Unwritten,
     /// Linux doesn't know it.
@@ -260,7 +262,8 @@ impl FromAnyArg for Prctl {
             65 => Prctl::SetNewCode,
             66 => Prctl::NewCode,
             0 => Prctl::Unknown,
-            Prctl::SET_VMA | Prctl::SET_PTRACER => Prctl::Unwritten,
+            Prctl::SET_VMA => Prctl::Unwritten,
+            Prctl::SET_PTRACER => Prctl::SetPtracer,
             Prctl::NO_MORE.. if !wrong!(EveryNumberIsLinuxs) => Prctl::Unknown,
             _ => Prctl::Unwritten,
         }

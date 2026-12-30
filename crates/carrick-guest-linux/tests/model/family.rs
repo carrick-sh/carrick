@@ -377,10 +377,10 @@ impl<S: Sys> Kin<S> {
     }
 }
 
+impl<S: Sys> Named for Kin<S> {
+    const NAME: PersonalityName = KIN;
+}
 impl<S: Sys> Personality<S> for Kin<S> {
-    fn name(&self) -> PersonalityName {
-        KIN
-    }
     fn admit(&'static self, at: &mut At<'_, Top>, _: &Launch<S>) -> Result<Roles<S>, StartError> {
         let member = self.families.first(at)?;
         let roles = self.roles(at, member.clone(), first_program::<S, Program<S>>())?;

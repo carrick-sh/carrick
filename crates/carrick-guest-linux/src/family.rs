@@ -12,7 +12,9 @@ use super::{
     tests_beside, wrong,
 };
 use carrick_arch::UserVa;
-use carrick_kernel::{CpuSet, ForkReady, Forked, Process, SiblingReady, Sole, Spent, Thread, Used};
+use carrick_kernel::{
+    CpuSet, ForkReady, Forked, Process, SiblingReady, Sole, Spent, Thread, Used, WaitingIn,
+};
 use carrick_linux_abi::{
     AtItsParentsEnd, ChildDid, Errno, Group, Orphans, Pid, Resource, Sees, Session, Signal, Status,
     ThreadName, Tid, ToGroup, WaitOptions, Whom, Word, Worker,
@@ -1000,7 +1002,7 @@ impl<S: Sys> AHold<S> {
         unfinished: Unfinished::NOTHING,
     };
     /// Whoever hears of something in this hold hears of all of it. `between` comes before each hold that this takes.
-    // In a function of its own, or whoever helps one that leaves would have room for this twice on its stack.
+    // In a function of its own, or whoever helps would have room for what is heard twice on its stack.
     #[inline(never)]
     fn finish<H: Level>(&mut self, at: &mut At<'_, H>, between: fn(&mut At<'_, H>)) {
         let Unfinished {
@@ -4416,6 +4418,15 @@ impl<S: Sys> Known<S> {
 /// Maximum number of `Known::people` entries scanned in one `FamilyL` hold for `/proc` listings.
 const PROC_SCAN_LIMIT: usize = 64;
 
+/// Snapshot of a thread's active system call for `/proc/<pid>/syscall` and
+/// `/proc/<pid>/task/<tid>/syscall` (`proc_pid_syscall(5)`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ProcSyscall {
+    Running,
+    Waiting(WaitingIn),
+    Zombie,
+}
+
 impl<S: Sys> Family<S> {
     /// Planted mistake `AProcessKeepsItsProc`: holds a self-reference in `Known` so the container's
     /// `/proc` / `Family` ring never tears down.
@@ -4566,6 +4577,61 @@ impl<S: Sys> Family<S> {
                     }
                 }
                 Person::Comes | Person::Thread { .. } | Person::OnlyAName(_) => None,
+            }
+        })
+    }
+
+    /// Single-hold snapshot of `target` for `/proc/.../syscall` under `FamilyL -> SignalsL`
+    /// (or `FamilyL` alone for a zombie). Never wakes, stops, or waits for any thread.
+    ///
+    /// Who may read another process's file goes by the same rule as `get_robust_list`.
+    /// When `asker` is `Some((asker_pid, asker_tid, call))` and `target` is that same live thread,
+    /// returns `ProcSyscall::Waiting(call)` using the caller's own active call registers.
+    pub(crate) fn proc_syscall(
+        &self,
+        at: &mut At<'_, Drain>,
+        target: ProcNamed,
+        asker: Option<(Pid, Tid, WaitingIn)>,
+    ) -> Result<ProcSyscall, Errno> {
+        self.known.with(at, |known, at| {
+            let checked = known.check_named(target).ok_or(Errno::ESRCH)?;
+            let Some((asker_pid, asker_tid, call)) = asker else {
+                return Err(Errno::EPERM);
+            };
+            if checked.owner_pid != asker_pid && !wrong!(ProcSyscallIgnoresMayLook) {
+                let about = checked.owner.person.about().ok_or(Errno::ESRCH)?;
+                if !about.may_look(at) {
+                    return Err(Errno::EPERM);
+                }
+            }
+            match &checked.owner.person {
+                Person::Left { .. } => {
+                    if !checked.is_leader {
+                        return Err(Errno::ESRCH);
+                    }
+                    Ok(ProcSyscall::Zombie)
+                }
+                Person::Lives { member, main, .. } => {
+                    let nth = checked.nth.unwrap_or(*main);
+                    let Some(waiting) = member.signals.proc_thread_syscall(at, nth) else {
+                        return if checked.is_leader {
+                            Ok(ProcSyscall::Zombie)
+                        } else {
+                            Err(Errno::ESRCH)
+                        };
+                    };
+                    if checked.tid == asker_tid {
+                        return Ok(ProcSyscall::Waiting(call));
+                    }
+                    if wrong!(ProcSyscallAlwaysRunning) {
+                        return Ok(ProcSyscall::Running);
+                    }
+                    Ok(match waiting {
+                        Some(w) => ProcSyscall::Waiting(w),
+                        None => ProcSyscall::Running,
+                    })
+                }
+                Person::Comes | Person::Thread { .. } | Person::OnlyAName(_) => Err(Errno::ESRCH),
             }
         })
     }

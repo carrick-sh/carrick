@@ -1124,7 +1124,8 @@ fn dots_at_mount_top_stay_in_the_mount() {
     };
     use carrick_files::{Name, Writable};
     use carrick_kernel::{
-        AllIdle, Cx, Exiting, Finding, Launch, Personality, Real, Roles, ThreadRole, Trouble, run,
+        AllIdle, Cx, Exiting, Finding, Launch, Named, Personality, Real, Roles, ThreadRole,
+        Trouble, run,
     };
     use carrick_ladder::fake_cpu::FakeCpu;
     use carrick_linux_abi::{LINUX, Position};
@@ -1149,10 +1150,10 @@ fn dots_at_mount_top_stay_in_the_mount() {
     impl Pooled for CheckThread {
         fn last(&mut self, _: &mut At<'_, Drain>) {}
     }
+    impl Named for CheckDots {
+        const NAME: PersonalityName = LINUX;
+    }
     impl Personality<Real<FakeCpu>> for CheckDots {
-        fn name(&self) -> PersonalityName {
-            LINUX
-        }
         fn admit(
             &'static self,
             at: &mut At<'_, Top>,

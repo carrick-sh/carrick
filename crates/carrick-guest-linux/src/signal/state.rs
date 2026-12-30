@@ -6,7 +6,7 @@
 use super::{Member, Remains, fewer_in_the_model, tests_beside, wrong};
 use carrick_arch::Ticks;
 use carrick_kernel::{
-    AllStand, CpuSet, Halt, Kernel, Kill, Moment, Moved, Process, Stood, Thread, Was,
+    AllStand, CpuSet, Halt, Kernel, Kill, Moment, Moved, Process, Stood, Thread, WaitingIn, Was,
 };
 use carrick_linux_abi::{
     AtItsParentsEnd, ChildDid, ChildNews, Does, Interval, Limit, MaskChange, Pid, SaidInfo,
@@ -2451,6 +2451,20 @@ impl<S: Sys> OfProcess<S> {
                 waiting,
                 threads: all.count.saturating_add(u32::from(leader_gone)),
             })
+        })
+    }
+    /// Read-only snapshot of a live thread for `/proc/.../syscall`. Never wakes, stops, or waits.
+    ///
+    /// Returns `None` if `nth` has already exited, `Some(None)` if it is running, or
+    /// `Some(Some(waiting_in))` if it is currently parked in a wait.
+    pub(crate) fn proc_thread_syscall<H: Level>(
+        &self,
+        at: &mut At<'_, H>,
+        nth: Nth,
+    ) -> Option<Option<WaitingIn>> {
+        self.all.with(at, |all, _| {
+            let one = all.each.get(&nth)?;
+            Some(one.runs.as_ref().and_then(|thread| thread.waiting_in()))
         })
     }
     /// Snapshot of an exited thread-group leader while sibling threads still live.
