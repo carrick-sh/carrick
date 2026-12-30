@@ -79,7 +79,7 @@ fn sets_by_work<S: Sys>(
 ) -> Result<Interval, Early> {
     let at_work = match me.signals().at_work(&mut cx.at) {
         Some(at_work) => at_work,
-        None if new.left.is_zero() => return Ok(Interval::default()),
+        None if new == Interval::default() => return Ok(Interval::default()),
         None => {
             let member = &me.process.family.member;
             let made = Member::wants_its_work(member, &mut cx.at)?;

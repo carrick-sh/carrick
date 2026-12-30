@@ -201,7 +201,9 @@ const HARDLY: Duration = Duration::from_micros(1);
 /// Its moments are by the clock of what is used, which begins with the process. `at` is what `then` is there in ticks. When it rings, nobody is
 /// there who knows the kernel, so whoever has set it leaves that here.
 enum WorkTimer<S: Sys> {
-    Off,
+    /// It doesn't ring. A program may still have named a time between two signals, and is told of it. No [`RealTimer`] keeps one *(record:
+    /// `getitimer`)*.
+    Off { every: Duration },
     Rings {
         by: &'static Kernel<S>,
         at: Option<Ticks>,
@@ -210,6 +212,9 @@ enum WorkTimer<S: Sys> {
     },
 }
 impl<S: Sys> WorkTimer<S> {
+    const NONE: Self = WorkTimer::Off {
+        every: Duration::ZERO,
+    };
     fn rings(by: &'static Kernel<S>, then: Moment, every: Duration) -> Self {
         let at = by.deadline(then);
         WorkTimer::Rings {
@@ -222,7 +227,10 @@ impl<S: Sys> WorkTimer<S> {
     /// What a program hears of it, which has used so much.
     fn when(&self, used: Moment) -> Interval {
         match *self {
-            WorkTimer::Off => Interval::default(),
+            WorkTimer::Off { every } => Interval {
+                every,
+                left: Duration::ZERO,
+            },
             WorkTimer::Rings { then, every, .. } => Interval {
                 every,
                 left: then.left_from(used).unwrap_or(HARDLY).max(HARDLY),
@@ -267,8 +275,8 @@ impl<S: Sys> AtWork<S> {
         AtWork {
             member: member.clone(),
             timers: Locked::new(WorkTimers {
-                all: WorkTimer::Off,
-                program: WorkTimer::Off,
+                all: WorkTimer::NONE,
+                program: WorkTimer::NONE,
             }),
             all: Node::new(),
             program: Node::new(),
@@ -292,8 +300,10 @@ impl<S: Sys> AtWork<S> {
         let Interval { every, left } = new;
         this.timers.with(at, |timers, at| {
             let old = timers.of(of).when(used);
-            let new = if left.is_zero() {
-                WorkTimer::Off
+            let new = if left.is_zero() && wrong!(AWorkTimerThatIsOffForgetsAll) {
+                WorkTimer::NONE
+            } else if left.is_zero() {
+                WorkTimer::Off { every }
             } else {
                 WorkTimer::rings(its.kernel, used.and(left), every)
             };
@@ -338,11 +348,11 @@ impl<S: Sys> AtWork<S> {
                     then,
                     every,
                 } if used >= when || wrong!(AnOldWorkTimeRings) => (by, then, every),
-                WorkTimer::Rings { .. } | WorkTimer::Off => return None,
+                WorkTimer::Rings { .. } | WorkTimer::Off { .. } => return None,
             };
             let used = Moment::since_zero(kernel.time_of(used));
             let next = if every.is_zero() || wrong!(AWorkTimerRingsOnce) {
-                WorkTimer::Off
+                WorkTimer::NONE
             } else {
                 WorkTimer::rings(kernel, then.next_beat(used, every), every)
             };
@@ -357,7 +367,7 @@ impl<S: Sys> AtWork<S> {
     fn is_over(this: &Ref<Self>, at: &mut At<'_, FamilyL>, process: &Process<S>) {
         this.timers.with(at, |timers, at| {
             for of in [Counts::All, Counts::Program] {
-                Self::changes(this, timers, at, process, (of, WorkTimer::Off))
+                Self::changes(this, timers, at, process, (of, WorkTimer::NONE))
             }
         })
     }

@@ -133,6 +133,28 @@ fn one_that_begins_a_turn_finds_the_goal() {
         stop(host)
     })
 }
+/// With no time until the first signal it's off, and the time between two is still told. `ITIMER_REAL` forgets it.
+#[test]
+fn one_that_is_off_keeps_the_time_between() {
+    let mut all = Family::new();
+    let begins = all.here();
+    for (which, every) in [(PROF, 500), (VIRTUAL, 500), (0, 0)] {
+        all.sets(which, 0, 500);
+        all.does([GETITIMER, which, GIVES.into()]);
+        all.finds(&[every, 0, 0, 0]);
+        all.sets(which, 0, 0);
+        all.does([GETITIMER, which, GIVES.into()]);
+        all.finds(&[0; 4]);
+    }
+    all.ends();
+    alone("work::one_that_is_off_keeps_the_time_between", move || {
+        let (mut host, mut slow) = (linux_then(1), Slow::new(PAGE));
+        launch_linux(&mut host, 1, [0; 3], &program(&all.0, begins.0));
+        slow.serve(&mut host, |_, _| ());
+        assert_eq!(slow.news.last(), Some(&(1, EXITED)), "how it ended");
+        stop(host)
+    })
+}
 /// Everybody sleeps, one of them with such a timer. The check of an idle machine finds that all is well, and no CPU has an alarm for it.
 #[test]
 fn a_timer_by_work_is_no_hope() {

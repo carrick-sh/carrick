@@ -19,6 +19,8 @@ carrick_wire::mistakes! {
     AnIgnoredTimerRingsOn => ["carrick-ladder alarms::an_ignored_alarm_doesnt_ring" says "it rings on"];
     /// A process has used so much, and that was enough for a time that a program has changed meanwhile.
     AnOldWorkTimeRings => ["carrick-guest-linux timers::many::enough_work_beside_a_later_time" says "it rang for a time that was gone"];
+    /// With no time until the first signal it's off, and forgets the time between two.
+    AWorkTimerThatIsOffForgetsAll => ["carrick-ladder work::one_that_is_off_keeps_the_time_between" says "how it ended"];
     /// `ITIMER_PROF` waits for a handler before it goes on, as `ITIMER_REAL` does, and nobody hears it any more.
     AWorkTimerRingsOnce => ["carrick-ladder work::it_keeps_its_beat" says "how often it rings"];
     /// A process ends, and its timers stay at its gates.
