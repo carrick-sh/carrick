@@ -2,7 +2,8 @@
 #![cfg(all(any(target_os = "macos", target_os = "linux"), target_arch = "aarch64"))]
 
 use carrick_bare::{
-    End, GUEST_PROFILE, ODD_PARTS, TESTS, TestKernel, passes, run as run_raw, run_told,
+    End, GUEST_PROFILE, ODD_PARTS, TESTS, TestKernel, build_kernel_as, passes, run as run_raw,
+    run_told,
     switch_cost::{self, SwitchCost},
 };
 #[cfg(target_os = "macos")]
@@ -12,66 +13,19 @@ use carrick_soft_arm64::Soft as Vm;
 use carrick_wire::{CpuId, HaltCode};
 use std::{
     path::PathBuf,
-    process::Command,
     sync::{Mutex, OnceLock},
 };
-
-fn find_guest_executable(stdout: &str) -> Option<PathBuf> {
-    for line in stdout.lines() {
-        if !line.contains("\"reason\":\"compiler-artifact\"")
-            || !line.contains("\"name\":\"guest\"")
-            || line.contains("\"executable\":null")
-        {
-            continue;
-        }
-        let rest = line.split_once("\"executable\":\"")?.1;
-        let mut path = String::new();
-        let mut chars = rest.chars();
-        while let Some(c) = chars.next() {
-            match c {
-                '"' => return Some(PathBuf::from(path)),
-                '\\' => path.push(chars.next()?),
-                other => path.push(other),
-            }
-        }
-    }
-    None
-}
 
 fn guest() -> &'static TestKernel {
     static GUEST: OnceLock<TestKernel> = OnceLock::new();
     GUEST.get_or_init(|| {
-        let path = match std::env::var_os("CARRICK_BARE_GUEST") {
-            Some(path) => PathBuf::from(path),
-            None => {
-                let output = Command::new(env!("CARGO"))
-                    .args([
-                        "build",
-                        "--locked",
-                        "--profile",
-                        GUEST_PROFILE,
-                        "--message-format=json",
-                        "--target",
-                        "aarch64-unknown-none-softfloat",
-                        "-p",
-                        "carrick-bare",
-                        "--bin",
-                        "guest",
-                    ])
-                    .output()
-                    .expect("run cargo build for bare guest");
-                assert!(
-                    output.status.success(),
-                    "building carrick-bare guest failed: {}",
-                    String::from_utf8_lossy(&output.stderr)
-                );
-                let stdout = String::from_utf8(output.stdout).expect("utf-8 cargo json output");
-                find_guest_executable(&stdout)
-                    .expect("cargo json output did not name the built guest executable")
+        let file = match std::env::var_os("CARRICK_BARE_GUEST").map(PathBuf::from) {
+            Some(path) => {
+                std::fs::read(&path).unwrap_or_else(|why| panic!("read {}: {why}", path.display()))
             }
+            // Another process may ask for it at the same moment, and this one takes turns with it.
+            None => build_kernel_as(GUEST_PROFILE, "carrick-bare", "guest"),
         };
-        let file =
-            std::fs::read(&path).unwrap_or_else(|why| panic!("read {}: {why}", path.display()));
         TestKernel {
             file,
             tests: TESTS,
