@@ -1,0 +1,42 @@
+{
+  "program": "cpu_limit",
+  "arch": "aarch64",
+  "program_sha256": "38dd387c5b44ddb180ab79279e0ec4b286fbcf238359907f4a3d883f0dad3f28",
+  "args": [
+    "over"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 269,
+  "stdout_sha256": "ff46dd1eb7a9d2e02c18535189fcdeac9f15c57ca3b08b6878b0c4c25534c3a2",
+  "stdout": "1 second, after more than two\n  so many milliseconds are over: 2400\n    it has heard the signal 24\n    the soft limit is now 3\n  so many milliseconds are over: 3400\n    it has heard the signal 24\n    the soft limit is now 4\n  it ends with 0\n    after so many seconds 3\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "993de8061332cb77dc0bb09f1de97afbabd0a95b8816e2e99380699bd9eb7dcd",
+    "noticed": [
+      24,
+      57,
+      59,
+      63,
+      64,
+      102,
+      103,
+      134,
+      167,
+      220,
+      222,
+      260,
+      261
+    ],
+    "unnoticed": []
+  }
+}

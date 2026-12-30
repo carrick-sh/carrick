@@ -1,0 +1,34 @@
+{
+  "program": "cpu_limit",
+  "arch": "x86_64",
+  "program_sha256": "660ae7f614d44a3dd0f5d258a35b60e861ab461e0cc7af28b1b22d61cb0939a2",
+  "args": [
+    "first"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 84,
+  "stdout_sha256": "24da0bd7f3b5e6dce0f0326acf2d97637df689fbcd71b346412c26124c99ff02",
+  "stdout": "process 1 has a limit of a second, and goes on after that\n  the soft limit is now 2\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "11a7203d0858b318ddcd9c3ceaf6a98ddf1c894cce8f853dd483aeb991194bf4",
+    "noticed": [
+      1,
+      36,
+      38,
+      39,
+      302
+    ],
+    "unnoticed": []
+  }
+}

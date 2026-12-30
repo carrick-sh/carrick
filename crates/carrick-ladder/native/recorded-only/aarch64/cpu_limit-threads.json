@@ -1,0 +1,42 @@
+{
+  "program": "cpu_limit",
+  "arch": "aarch64",
+  "program_sha256": "38dd387c5b44ddb180ab79279e0ec4b286fbcf238359907f4a3d883f0dad3f28",
+  "args": [
+    "threads"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 71,
+  "stdout_sha256": "9b27b49d57dda8ca8d61c866bf5aecf0040a30ff64d582e955b1f21fa6ae944d",
+  "stdout": "1 second for two threads\n  it ends with 24\n    after so many seconds 1\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "5b3ab50c6781ebf829c61e6ac4f79e7684e78f0903591440fabc784e9adcda1e",
+    "noticed": [
+      24,
+      57,
+      59,
+      63,
+      64,
+      98,
+      102,
+      103,
+      167,
+      220,
+      222,
+      260,
+      261
+    ],
+    "unnoticed": []
+  }
+}
