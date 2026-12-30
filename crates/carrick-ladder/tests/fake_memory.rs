@@ -39,9 +39,9 @@ use carrick_ladder::{
 };
 use carrick_mem::{
     About, AccessError, Allowed, Array, Buffer, Bytes, Counted, Goes, Leaves, Lone, Loose, Map,
-    MapError, Mapped, Mark, MemObject, Memory, NewMapping, NoFork, PageNr, Pieces, PocketCpus,
-    PocketSize, Pool, Pooled, Ref, Rows, STEPS_IN_ONE_HOLD, Source, Sys, TakeError, TouchError,
-    Transfer, Vacant,
+    MapError, Mapped, Mark, MemObject, Memory, NewMapping, NoFork, PageNr, Pieces, Pinned,
+    PocketCpus, PocketSize, Pool, Pooled, Ref, Rows, STEPS_IN_ONE_HOLD, Source, Sys, TakeError,
+    TouchError, Transfer, Vacant,
 };
 use carrick_sync::{At, Current, Drain, Law, Level, Locked, ObjectL, Top, Word};
 use carrick_wire::{Count, Racy, bytes_of};
@@ -59,7 +59,7 @@ use std::{
     hint::spin_loop,
     iter, mem,
     ops::{ControlFlow, Range},
-    ptr::null_mut,
+    ptr::{self, null_mut},
     rc::Rc,
     sync::{
         Condvar, LazyLock, Mutex,
@@ -1261,6 +1261,83 @@ fn a_map_that_fails_changes_nothing() {
             }
             println!("{refused} times there was no memory");
             assert!(refused > 0);
+        })
+    })
+}
+/// 1,000 values, each of which knows where it was put. None of them ever moves, also not as it goes. Memory runs out at each step once, and then
+/// all that are there go in the same way.
+#[test]
+fn what_is_pinned_never_moves() {
+    const MANY: usize = 1_000;
+    /// As large as what `poll` has for a descriptor, about.
+    struct Here {
+        at: Cell<usize>,
+        seen: std::rc::Rc<Cell<usize>>,
+        _more: [u64; 14],
+    }
+    impl Here {
+        fn is_at(&self) -> usize {
+            ptr::from_ref(self).addr()
+        }
+    }
+    impl Drop for Here {
+        fn drop(&mut self) {
+            // One that found no room has never been anywhere.
+            if self.at.get() != 0 {
+                assert_eq!(self.at.get(), self.is_at(), "a pinned value has moved")
+            }
+            self.seen.set(self.seen.get() + 1)
+        }
+    }
+    alone("what_is_pinned_never_moves", || {
+        once(16 << 20, |cx| {
+            let seen = std::rc::Rc::new(Cell::new(0));
+            let tally = carrick_mem::Tally::new(&mut cx.at).expect("there is memory");
+            let mut refused = 0;
+            for n in 0.. {
+                seen.set(0);
+                let held = carrick_mem::Held::nothing(tally.clone());
+                let mut all = Pinned::<Here, Fake>::with_room_for(MANY, held);
+                let (made, no) = Refuse::Only(n).during(|| {
+                    (0..MANY).try_for_each(|nth| {
+                        let (at, seen) = (Cell::new(0), seen.clone());
+                        let _more = [0; 14];
+                        all.push(&mut cx.at, Here { at, seen, _more })?;
+                        let here = all.get(nth).expect("it has just come");
+                        here.at.set(here.is_at());
+                        Ok::<_, TakeError>(())
+                    })
+                });
+                assert_eq!(made.is_err(), no);
+                let there = all.len();
+                for nth in 0..there {
+                    let here = all.get(nth).expect("it's one of them");
+                    assert_eq!(here.at.get(), here.is_at(), "a pinned value has moved")
+                }
+                assert!(all.get(there).is_none(), "one more than there are");
+                let before = seen.get();
+                let mut pauses = 0;
+                let pause = || {
+                    pauses += 1;
+                    false
+                };
+                Fake::during_if(Place::Pauses, pause, || all.goes(&mut cx.at));
+                let pages = there.div_ceil(PAGE / size_of::<Here>());
+                assert_eq!(
+                    pauses,
+                    pages.saturating_sub(1),
+                    "how often others may have the CPU"
+                );
+                assert_eq!(seen.get() - before, there, "each of them goes once");
+                assert_eq!(finding(cx), Ok(()));
+                if !no {
+                    assert_eq!(there, MANY);
+                    break;
+                }
+                refused += 1
+            }
+            println!("{refused} times there was no memory");
+            assert!(refused > 0)
         })
     })
 }

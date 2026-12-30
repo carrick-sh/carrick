@@ -56,7 +56,6 @@ mod linux;
 mod load;
 mod long_list;
 mod machine;
-mod marks;
 mod memory;
 #[cfg(carrick_planted)]
 pub mod mistakes;
@@ -65,6 +64,7 @@ mod open;
 mod paths;
 mod pidfd;
 mod pipe;
+mod polls;
 mod prctl;
 mod proc;
 mod process;

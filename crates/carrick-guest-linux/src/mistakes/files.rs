@@ -26,12 +26,38 @@ carrick_wire::mistakes! {
     ALongForkNeverBreathes => ["carrick-ladder a_long_fork_gives_way"
         says "a long fork gives way"];
     /// A `poll` that would have to wait says that nothing is ready, as if its time were up.
-    PollNeverWaits => ["carrick-guest-linux calls::an_unwritten_case_is_counted"
-        says "what isn't written"];
+    PollNeverWaits => ["carrick-ladder poll_lists::a_poll_of_several_sleeps_until_one_comes"
+        says "the first one's bytes come",
+        "carrick-ladder poll_lists::a_descriptor_goes_while_somebody_polls_it" says "nobody has come to place 1"];
+    /// A wake says "look again". Here it's the answer, and somebody else has read the byte meanwhile.
+    AWakeIsAnAnswer => ["carrick-ladder poll_lists::a_poll_of_several_sleeps_until_one_comes"
+        says "somebody else has the byte before it looks"];
+    /// Nobody hears that the other side has gone, unless they have asked for it.
+    HupHasToBeAsked => ["carrick-ladder polls::a_poll_sleeps_until_something_comes"
+        says "somebody waits for bytes or room, and not for the end"];
+    /// `ppoll` has no time to wait, and never lets a signal through.
+    ALookForgetsItsSet => ["carrick-ladder poll_lists::a_look_with_a_set_lets_a_signal_through"
+        says "a wait takes them in the order"];
+    /// `ppoll` says that all of its time is left, however long it slept.
+    APollSaysItsWholeTime => ["carrick-ladder poll_lists::a_wake_leaves_the_time_as_it_was"
+        says "how the parent ended"];
     /// A `poll` with a time limit sleeps as if it had none.
-    ATimeLimitIsForEver => ["carrick-ladder polls::what_no_poll_can_wait_for_yet" says "how it ended"];
+    ATimeLimitIsForEver => ["carrick-ladder poll_lists::the_time_of_a_poll_ends_with_its_tick"
+        says "a tick too late"];
     /// Nobody wants an input's bytes, and its end can't show before they are read. A `poll` waits for that end all the same.
     AnyPollOfAnInputWaits => ["carrick-ladder polls::what_no_poll_can_wait_for_yet" says "how it ended"];
+    /// `ppoll` has no time to wait, and still asks each gate, as if it could sleep. So a line that nobody can wait for yet is ENOSYS.
+    AMereLookSleeps => ["carrick-ladder polls::a_look_with_a_set_waits_for_nothing" says "a look of ppoll with a set"];
+    /// Somebody closes a descriptor just before a `poll` sleeps, and it sleeps without that line.
+    WhatIsClosedIsForgotten => ["carrick-guest-linux polls::tests::a_descriptor_goes_before_the_sleep"
+        says "nobody hears that it has gone"];
+    /// Something comes just as the time of a `poll` ends, and the call says that nothing did.
+    WhoeverIsLateFindsNothing => ["carrick-ladder poll_lists::a_byte_comes_as_the_time_ends" says "the byte is there"];
+    /// The time of a `ppoll` is over, and from then on the program holds back what it wanted only for the call.
+    ATimeOutKeepsTheSet => ["carrick-ladder poll_lists::the_time_of_a_poll_ends_with_its_tick" says "a tick too late"];
+    /// The same after ENOMEM.
+    NoMemoryKeepsTheSet => ["carrick-ladder poll_lists::no_memory_for_a_long_poll"
+        says "ENOMEM, and the old set"];
     /// The end of a pipe has `O_NONBLOCK`, and a `poll` of it doesn't wait. A program that waits with `poll` and then reads would run in
     /// circles.
     APollMindsItsFlag => ["carrick-ladder polls::a_poll_sleeps_until_something_comes" says "and its reads don't wait"];
