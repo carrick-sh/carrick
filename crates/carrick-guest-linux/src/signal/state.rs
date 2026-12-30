@@ -1301,8 +1301,8 @@ impl<S: Sys> Signals<S> {
             if wrong!(AVoidStopKeepsItsPlace) {
                 return;
             }
-            one.rows
-                .loses_all_of(|signal| stops.has(*signal), &mut self.gone)
+            let goes = |signal: &Signal| stops.has(*signal) || wrong!(AVoidStopTakesAllAlong);
+            one.rows.loses_all_of(goes, &mut self.gone)
         }
     }
     /// Whether this signal, which ends the process, does so now. As long as the process has to stand, only SIGKILL does. All others wait, and the end
@@ -1462,9 +1462,14 @@ impl<S: Sys> Signals<S> {
         budget: &mut Budget<S>,
     ) -> Phase {
         let key = self.key_of(nth);
-        let next = self.next_for(key).filter(|_| !self.halt.is_on());
+        let next = self.next_for(key);
+        #[cfg(carrick_planted)]
+        let next =
+            next.or(wrong!(AStopIsntLookedForAgain).then_some((Signal::SIGTSTP, Source::Process)));
+        let next = next.filter(|_| !self.halt.is_on() || wrong!(TheSecondStopBeginsToo));
         let stops = |&(signal, _): &(Signal, Source)| {
-            !self.is_caught(signal) && self.does(signal) == Does::Stops
+            let is_caught = self.is_caught(signal) && !wrong!(AStopIgnoresALaterHandler);
+            !is_caught && self.does(signal) == Does::Stops
         };
         let Some(next) = next.filter(stops) else {
             return Phase::Over;
@@ -1793,7 +1798,7 @@ impl<S: Sys> Signals<S> {
             now.happens_to(at, process);
             walk.stage = Stage::Goes(phase);
             // Whoever has this hold tells its parent first.
-            if family.news.is_some() {
+            if family.news.is_some() && !wrong!(TheNextSignalHidesTheNews) {
                 break;
             }
         }
@@ -2023,7 +2028,9 @@ impl<S: Sys> Signals<S> {
                     "every live thread has signal state",
                 );
                 one.for_thread = one.for_thread.without(signal.into());
-                one.rows.loses(&signal, &mut self.gone)
+                if !wrong!(AThreadsOwnStopKeepsItsPlace) {
+                    one.rows.loses(&signal, &mut self.gone)
+                }
             }
         }
     }
@@ -2339,6 +2346,27 @@ impl<S: Sys> OfProcess<S> {
     #[cfg(test)]
     pub(crate) fn has_been_told(&self, at: &mut At<'_, Top>, nth: Nth) -> bool {
         self.all.with(at, |all, _| all.one_mut(nth).is_told.take())
+    }
+    /// Whether this signal has come since the last time. From now on it's held back, so that it waits.
+    #[cfg(test)]
+    pub(crate) fn has_come(&self, at: &mut At<'_, Top>, signal: Signal) -> bool {
+        self.came_from(at, signal).is_some()
+    }
+    /// The same, and who has sent it.
+    #[cfg(test)]
+    pub(crate) fn came_from(&self, at: &mut At<'_, Top>, signal: Signal) -> Option<Sender> {
+        self.all.with(at, |all, _| {
+            let first = *all
+                .each
+                .starting_at(&Nth::FIRST)
+                .expect("a process has a thread")
+                .0;
+            let one = all.one_mut(first);
+            one.held_back = one.held_back.with(signal.into());
+            let has_come = all.for_process.has(signal);
+            all.for_process = all.for_process.without(signal.into());
+            has_come.then(|| must(*all.senders.of(signal), "somebody has sent it"))
+        })
     }
     /// Another thread's entry, for tests.
     #[cfg(test)]

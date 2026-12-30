@@ -60,6 +60,7 @@ loom::thread_local! {
     static LIST: DrainList = DrainList::new();
     static HELD: Cell<u32> = Cell::new(0);
     static CPU: Cell<usize> = Cell::new(0);
+    static MANY_PAUSES: Cell<u32> = Cell::new(0);
 }
 /// What a scheduler hears of a thread that sleeps. A scenario without one has none, and then a CPU whose thread sleeps just stands still.
 #[derive(Clone, Copy)]
@@ -266,7 +267,13 @@ unsafe impl<const SHIPS: bool> Platform for Loom<SHIPS> {
         wait: impl FnOnce() -> bool,
     ) {
         no_lock_is_held("a thread sleeps");
+        // From here on it's the CPU, and not the thread.
+        let rest = LIST.with(DrainList::takes_its_rest);
         drain_with(&mut at.lend());
+        assert!(
+            !LIST.with(DrainList::has_a_rest),
+            "REST: something ends in parts, and no thread is behind it"
+        );
         // SAFETY: loom checks it.
         seat.saved.with_mut(|s| unsafe { *s = Some(current()) });
         if wait() {
@@ -281,7 +288,8 @@ unsafe impl<const SHIPS: bool> Platform for Loom<SHIPS> {
             }
         }
         let cpu = seat.moves_to.get();
-        seat.goes_on(cpu)
+        seat.goes_on(cpu);
+        LIST.with(|list| list.has_its_rest_again(rest))
     }
     unsafe fn queue(seat: *const Seat, _: &mut At<'_, Drain>) {
         no_lock_is_held("a thread is queued");
@@ -330,8 +338,9 @@ unsafe impl<const SHIPS: bool> Platform for Loom<SHIPS> {
     fn stumbles(what: Stumble) -> bool {
         matches!(what, Stumble::WaitOnce) && WAIT_ONCE.replace(false)
     }
-    fn pauses_in_a_wait(_: &mut At<'_, Top>) {
+    fn pauses_in_a_wait(_: &mut At<'_, ChangeL>) {
         PAUSES.set(PAUSES.get().wrapping_add(1));
+        MANY_PAUSES.with(|many| many.set(many.get() + 1));
         yield_now()
     }
     #[cfg(carrick_planted)]
@@ -390,7 +399,14 @@ pub fn set_tries(n: u32) {
 pub fn fast_checks() -> u32 {
     FAST_CHECKS.get()
 }
-/// So often a thread of this CPU let others go on in the middle of its waits.
+/// How often this CPU alone lets others go on in the middle of a wait, or between two parts of an end, while `does` runs.
+pub fn pauses_of(does: impl FnOnce()) -> u32 {
+    let many = || MANY_PAUSES.with(Cell::get);
+    let before = many();
+    does();
+    many() - before
+}
+/// So often a thread let others go on in the middle of its waits, whichever CPU it was on.
 pub fn pauses() -> u32 {
     PAUSES.get()
 }
