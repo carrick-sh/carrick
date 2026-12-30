@@ -18,7 +18,8 @@
 //! however it leaves the line, and each lock hold wakes one reader or writer.
 //!
 //! **Whoever only watches is in no line,** because it takes nothing away from those behind it. It sleeps where the first in line does.
-//! The same lock hold wakes all who watch, and tells each what is there at that moment.
+//! A turn that changes what a side sees tells all who watch there what is there at that moment: 64 in one lock hold, and the next ones after
+//! the turn. If somebody else has a turn meanwhile and changes it again, that one tells the rest.
 //!
 //! `pipe/model.rs` tries it in every order, as a sketch. `model/pipes.rs` runs this file itself in a few.
 use crate::{
@@ -31,11 +32,16 @@ use carrick_mem::{
     UserRange,
 };
 use carrick_sync::{
-    At, Current, Drain, Ended, Gate, Level, MayWaitForever, Mutex, ObjectL, PositionL, SizeL,
-    State, Top, Until, Watch,
+    At, Current, Drain, Ended, Errand, Gate, InRounds, Keep, Level, Locked, MayWaitForever, Mutex,
+    NextPart, ObjectL, OnlyLooks, PositionL, Round, Rounds, SizeL, State, Top, Until, Watch,
+    WatchL,
 };
 use carrick_wire::{Racy, check, must, wrong};
-use core::ops::Range;
+use core::{
+    mem::{offset_of, take},
+    ops::Range,
+    ptr::NonNull,
+};
 
 /// Where all pipes come from.
 pub struct Pipes<S: Sys>(Pool<Pipe<S>>);
@@ -54,8 +60,8 @@ impl<S: Sys> Pipes<S> {
     ) -> Result<(Reader<S>, Writer<S>), TakeError> {
         let pipe = Pipe {
             turn: Mutex::new(Ring::new(at, room, Held::nothing(by.clone()))?),
-            readers: Side::new(There::Nothing),
-            writers: Side::new(There::Something),
+            readers: Side::new(There::Nothing, Pipe::<S>::readers_go_on),
+            writers: Side::new(There::Something, Pipe::<S>::writers_go_on),
             by: by.clone(),
         };
         let pipe = Ref::new(at, &self.0, pipe)?;
@@ -147,11 +153,14 @@ struct Side<S: Sys> {
     /// Whoever has it is the first in line, and the only one of its side who sleeps at `seen` to read or write.
     line: Mutex<(), PositionL, S>,
     seen: Gate<Seen, ObjectL, S>,
+    /// The other side has gone, and somebody still has to look at some who wait here. For the thread that has let it go.
+    rest: NextPart,
+    left: Locked<Round, WatchL, S>,
 }
 /// Is there something for this side: bytes, or a free page?
 pub use lookout::There;
 /// What this side can see without a turn.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Seen {
     /// As the last turn left it.
     pub there: There,
@@ -191,13 +200,21 @@ impl Awaits {
         }
     }
 }
+impl InRounds for Seen {
+    const A_PORTION: usize = if cfg!(test) {
+        1
+    } else {
+        carrick_sync::A_PORTION
+    };
+}
+impl OnlyLooks for Seen {}
 impl State for Seen {
-    type Shared = ();
+    type Shared = Rounds;
     type Want = Awaits;
     /// As it was when the sleep was over.
     type Got = Seen;
     const NAME: &'static str = "a pipe's other side";
-    fn ready(&self, _: &(), awaits: &Awaits) -> bool {
+    fn ready(&self, _: &Rounds, awaits: &Awaits) -> bool {
         #[cfg(carrick_planted)]
         let this = &if awaits.shown { self.shown() } else { *self };
         #[cfg(not(carrick_planted))]
@@ -209,7 +226,7 @@ impl State for Seen {
         let there = There::from(something);
         awaits.until.is_met(there, this.news)
     }
-    fn take(&mut self, _: &(), _: &Awaits) -> Seen {
+    fn take(&mut self, _: &Rounds, _: &Awaits) -> Seen {
         let seen = *self;
         if wrong!(WhoeverHearsTakesTheNews) {
             self.there = There::Nothing
@@ -233,7 +250,7 @@ impl Seen {
     }
 }
 impl<S: Sys> Side<S> {
-    fn new(there: There) -> Side<S> {
+    fn new(there: There, rest: unsafe fn(NonNull<Errand>, &mut At<'_, Drain>)) -> Side<S> {
         let others_gone = false;
         Side {
             line: Mutex::new(()),
@@ -244,13 +261,15 @@ impl<S: Sys> Side<S> {
                 #[cfg(carrick_planted)]
                 failed_write: false,
             }),
+            rest: NextPart::new(rest),
+            left: Locked::new(Round::default()),
         }
     }
     fn others_gone<H: Level>(&self, at: &mut At<'_, H>) -> bool {
-        self.seen.with(at, |seen, _| seen.others_gone)
+        self.seen.reads(at).others_gone
     }
-    fn others_go(&self, at: &mut At<'_, Drain>) {
-        self.seen.with(at, |seen, _| {
+    fn others_go(&self, at: &mut At<'_, Drain>) -> Round {
+        self.seen.changes(at, |seen| {
             seen.others_gone = true;
             if !wrong!(ThePipesEndIsNoNews) {
                 seen.news.once_more()
@@ -269,7 +288,7 @@ impl<S: Sys> Side<S> {
         self.seen.wait(at, me, awaits, until).map(|_| ())
     }
     fn look<H: Level>(&self, at: &mut At<'_, H>) -> Seen {
-        self.seen.with(at, |seen, _| *seen).shown()
+        self.seen.reads(at).shown()
     }
     /// For somebody who takes nothing. It has no place in the line.
     fn watch<'a>(&'a self, me: &Current<'a, S>, awaits: Awaits) -> Watch<'a, Seen, ObjectL, S> {
@@ -348,7 +367,8 @@ impl<S: Sys> Pipe<S> {
         me: &Current<'_, S>,
         turn: impl FnOnce(&mut Ring<S>, &mut At<'_, SizeL>) -> Result<R, E>,
     ) -> Result<R, E> {
-        self.turn.with(at, me, Until::default(), |ring, at| {
+        let mut rounds = [Round::default(), Round::default()];
+        let end = self.turn.with(at, me, Until::default(), |ring, at| {
             #[cfg(carrick_planted)]
             let tracks_turn = carrick_mem::later::Later::<S>::pipe_turn_mistake();
             #[cfg(carrick_planted)]
@@ -375,24 +395,109 @@ impl<S: Sys> Pipe<S> {
             let has_room_again =
                 room == There::Something && (was_full || has_a_size || wrong!(AnyTurnIsRoom));
             // In one hold: whoever waits for news looks at both.
-            self.readers.seen.with(at, |seen, _| {
+            let to_readers = self.readers.seen.changes(at, |seen| {
                 seen.there = bytes;
                 if has_come {
                     seen.news.once_more()
                 }
             });
-            self.writers.seen.with(at, |seen, _| {
+            let to_writers = self.writers.seen.changes(at, |seen| {
                 seen.there = room;
                 if has_room_again {
                     seen.news.once_more()
                 }
             });
+            rounds = [to_readers, to_writers];
             end
-        })?
+        });
+        if wrong!(AnErrorForgetsTheRest) && end.as_ref().map_or(true, Result::is_err) {
+            return end?;
+        }
+        // Without the turn, and before anything else, because the caller may sleep next. Then it waits for one of these.
+        for (side, round) in [&self.readers, &self.writers].into_iter().zip(rounds) {
+            #[cfg(carrick_planted)]
+            if wrong!(TheRestComesAfterTheCall) {
+                side.left.with(at, |left, _| *left = round);
+                continue;
+            }
+            side.seen.goes_on(at, round)
+        }
+        end?
     }
 }
 
+/// Those of one side.
+#[derive(Clone, Copy)]
+enum Of {
+    Readers,
+    Writers,
+}
 impl<S: Sys> Pipe<S> {
+    /// Planted mistake `TheRestComesAfterTheCall`.
+    #[cfg(carrick_planted)]
+    fn after_the_call<H: MayWaitForever>(&self, at: &mut At<'_, H>) {
+        if !wrong!(TheRestComesAfterTheCall) {
+            return;
+        }
+        for side in [&self.readers, &self.writers] {
+            let round = side.left.with(at, |left, _| take(left));
+            side.seen.goes_on(at, round)
+        }
+    }
+    fn side(&self, of: Of) -> &Side<S> {
+        match of {
+            Of::Readers => &self.readers,
+            Of::Writers => &self.writers,
+        }
+    }
+    /// Where the rest of that side is.
+    ///
+    /// Bare: as `offset_of` says it.
+    const fn rest(of: Of) -> usize {
+        let side = match of {
+            Of::Readers => offset_of!(Self, readers),
+            Of::Writers => offset_of!(Self, writers),
+        };
+        side.wrapping_add(offset_of!(Side<S>, rest))
+    }
+    /// The other side of `of` has gone, and nobody may pause here. So the running thread [finishes](crate::finishes) the rest of `round`. It
+    /// keeps the pipe until then.
+    fn ends(this: &Ref<Self>, of: Of, at: &mut At<'_, Drain>, round: Round) {
+        if round.is_over() || wrong!(APipesEndForgetsTheRest) {
+            return;
+        }
+        if matches!(of, Of::Writers) && wrong!(TheLastReaderForgetsTheRest) {
+            return;
+        }
+        this.side(of).left.with(at, |left, _| *left = round);
+        // SAFETY: `into_raw` has kept a count, so the pipe is there until `goes_on` takes that. The whole pipe's pointer, moved to the field.
+        let errand = unsafe { Keep::into_raw(this.clone()).byte_add(Self::rest(of)).cast() };
+        // SAFETY: a side goes once, and this is on no list between two portions. It's valid until it runs, as above.
+        unsafe { S::drain_list(|list| list.push_rest(errand)) }
+    }
+    /// The next portion.
+    ///
+    /// # Safety
+    /// `errand` is from `ends`, for the same side, and this is called once for each push.
+    unsafe fn goes_on(errand: NonNull<Errand>, of: Of, at: &mut At<'_, Drain>) {
+        // SAFETY: the caller's. The pointer goes back by as much as `ends` has moved it.
+        let this: Ref<Self> = unsafe { Keep::from_raw(errand.byte_sub(Self::rest(of)).cast()) };
+        let side = this.side(of);
+        let round = side.left.with(at, |left, _| take(left));
+        let round = side.seen.a_portion(at, round);
+        if wrong!(AnEndHasTwoPortions) {
+            return;
+        }
+        Self::ends(&this, of, at, round)
+    }
+    unsafe fn readers_go_on(errand: NonNull<Errand>, at: &mut At<'_, Drain>) {
+        // SAFETY: only the readers' side has this one.
+        unsafe { Self::goes_on(errand, Of::Readers, at) }
+    }
+    unsafe fn writers_go_on(errand: NonNull<Errand>, at: &mut At<'_, Drain>) {
+        // SAFETY: only the writers' side has this one.
+        unsafe { Self::goes_on(errand, Of::Writers, at) }
+    }
     /// How many pages it has room for.
     pub fn room(&self, at: &mut At<'_, Top>, me: &Current<'_, S>) -> Result<Pages, Ended> {
         let room = |ring: &mut Ring<S>, _: &mut At<'_, SizeL>| Pages(ring.slots.len());
@@ -693,6 +798,8 @@ impl<S: Sys> Reader<S> {
             }
             Ok(Turn::FoundNothing(*asked.get_or_insert_with(|| until(at))))
         });
+        #[cfg(carrick_planted)]
+        pipe.after_the_call(at);
         let (Ok(end) | Err(end)) = all;
         Moved { bytes, end }
     }
@@ -707,7 +814,8 @@ impl<S: Sys> Reader<S> {
     /// Nobody reads any more. What is there stays until the writing end closes too, and so does what this side sees.
     pub fn close(&self, at: &mut At<'_, Drain>) {
         if !wrong!(HangUpTellsNoWriter) {
-            self.0.writers.others_go(at)
+            let round = self.0.writers.others_go(at);
+            Pipe::ends(&self.0, Of::Writers, at, round)
         }
     }
 }
@@ -744,9 +852,9 @@ impl<S: Sys> Writer<S> {
             let wrote = ring.write(at, me, from, begins, &mut bytes);
             #[cfg(carrick_planted)]
             if wrong!(AWatcherIsBlindAfterAFailedWrite) && wrote.is_err() {
-                pipe.readers
-                    .seen
-                    .with(at, |seen, _| seen.failed_write = true);
+                let seen = &pipe.readers.seen;
+                let round = seen.changes(at, |seen| seen.failed_write = true);
+                seen.goes_on(at, round)
             }
             wrote?;
             if from.left() == 0 {
@@ -763,6 +871,8 @@ impl<S: Sys> Writer<S> {
                 Turn::FoundNothing(until)
             })
         });
+        #[cfg(carrick_planted)]
+        pipe.after_the_call(at);
         let (Ok(end) | Err(end)) = all;
         Moved { bytes, end }
     }
@@ -776,7 +886,8 @@ impl<S: Sys> Writer<S> {
     /// Nobody writes any more. What is there can still be read.
     pub fn close(&self, at: &mut At<'_, Drain>) {
         if !wrong!(HangUpTellsNoReader) {
-            self.0.readers.others_go(at)
+            let round = self.0.readers.others_go(at);
+            Pipe::ends(&self.0, Of::Readers, at, round)
         }
     }
 }

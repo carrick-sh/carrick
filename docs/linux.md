@@ -726,6 +726,10 @@ at any time, and so may the store's `clean_up`: a machine that has the file keep
   It says `POLLIN`, and `POLLHUP` only once they are read. Linux says both at once if nobody can write any more. So a `poll` that asks for no bytes would wait for an end that nobody hears of, and it answers ENOSYS.
   *Why:* Nobody asks the host for more before a program wants it. What nobody wants, somebody else may still read.
 
+- **Who hears first of a pipe, if more than 64 lines of `poll` wait for it.**
+  Up to 64 are told in the order in which they came. If there are more, and somebody comes while they are being told, that one may hear before some who were there first.
+  *Why:* The kernel tells 64 at a time, and lets others go on in between. poll(2) promises no order.
+
 - **`FIONREAD` before the first `read` of an input.**
   It says 0, although somebody may have written already. From then on the bytes are on their way, and the next time it counts them. `poll` with time 0 is the same. On Linux both know at once what is in a pipe.
   *Why:* Nobody asks the host for bytes before a program wants some.

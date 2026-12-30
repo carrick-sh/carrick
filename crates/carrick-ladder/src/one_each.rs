@@ -8,7 +8,7 @@ use carrick_arch::{Arch, CpuId, Gpa, Pages};
 pub use carrick_cpu_arm64::Arm64 as Cpu;
 #[cfg(all(target_os = "none", target_arch = "x86_64"))]
 pub use carrick_cpu_x86::X86 as Cpu;
-use carrick_mem::{Memory, Sys};
+use carrick_mem::{Memory, STEPS_OF_A_LOOK, Sys};
 #[cfg(not(target_os = "none"))]
 use carrick_mem::{Pieces, PocketSize};
 use carrick_sync::{
@@ -94,6 +94,8 @@ struct OneCpu {
     depth: AtomicUsize,
     /// Entries of maps that this CPU has looked at.
     steps: AtomicU64,
+    /// The same for its looks at those who wait at a gate. They take their time in a hold, and are no steps to entries.
+    steps_of_looks: AtomicU64,
     /// The most of them in one hold of a spinlock.
     longest_hold: AtomicU64,
     /// How many spinlocks this CPU has taken.
@@ -139,6 +141,7 @@ static ALL: All = All {
             depth: AtomicUsize::new(0),
             counts: [const { AtomicU64::new(0) }; Count::ALL],
             steps: AtomicU64::new(0),
+            steps_of_looks: AtomicU64::new(0),
             longest_hold: AtomicU64::new(0),
             taken: AtomicU64::new(0),
             exclusive_touches: AtomicU64::new(0),
@@ -158,25 +161,29 @@ fn here() -> &'static OneCpu {
     &ALL.cpus[Cpu::cpu().id.0 as usize]
 }
 impl OneCpu {
+    fn all_steps(&self) -> u64 {
+        self.steps.load(Relaxed) + self.steps_of_looks.load(Relaxed)
+    }
     /// It opens a spinlock, or somebody has a look at it in between.
     fn opens(&self) {
-        let steps = self.steps.load(Relaxed);
+        let steps = self.all_steps();
         let before = self.opened.swap(steps, Relaxed);
         self.longest_way.fetch_max(steps - before, Relaxed);
         self.looks_then.store(self.looks.load(Relaxed), Relaxed)
     }
     /// It pauses, or somebody has a look at it in between.
     fn pauses(&self) {
-        let steps = self.steps.load(Relaxed);
+        let steps = self.all_steps();
         let before = self.paused.swap(steps, Relaxed);
         self.longest_part.fetch_max(steps - before, Relaxed);
     }
     /// Its thread leaves it, and has done everything that comes before that.
     fn is_left(&self) {
         let [looks, steps] = &self.left;
-        let since = |now: &AtomicU64, then: &AtomicU64| now.load(Relaxed) - then.load(Relaxed);
-        looks.store(since(&self.looks, &self.looks_then), Relaxed);
-        steps.store(since(&self.steps, &self.opened), Relaxed)
+        let since = |now: u64, then: &AtomicU64| now - then.load(Relaxed);
+        let now = self.looks.load(Relaxed);
+        looks.store(since(now, &self.looks_then), Relaxed);
+        steps.store(since(self.all_steps(), &self.opened), Relaxed)
     }
 }
 impl OneEach {
@@ -315,7 +322,7 @@ impl OneEach {
     /// Bare: a count of steps.
     pub fn longest_way<R>(body: impl FnOnce() -> R) -> (R, u64) {
         let here = here();
-        here.opened.store(here.steps.load(Relaxed), Relaxed);
+        here.opened.store(here.all_steps(), Relaxed);
         here.longest_way.store(0, Relaxed);
         let done = body();
         here.opens();
@@ -326,7 +333,7 @@ impl OneEach {
     /// Bare: a count of steps.
     pub fn longest_part<R>(body: impl FnOnce() -> R) -> (R, u64) {
         let here = here();
-        here.paused.store(here.steps.load(Relaxed), Relaxed);
+        here.paused.store(here.all_steps(), Relaxed);
         here.longest_part.store(0, Relaxed);
         let done = body();
         here.pauses();
@@ -534,6 +541,10 @@ unsafe impl Platform for OneEach {
         spin_loop();
         tries < 100
     }
+    fn looks_at_one() {
+        let steps = &here().steps_of_looks;
+        steps.store(steps.load(Relaxed) + u64::from(STEPS_OF_A_LOOK), Relaxed)
+    }
 }
 /// Lets the thread run, and only then looks for its CPU. By that time the seat holds something else.
 #[cfg(carrick_planted)]
@@ -557,7 +568,7 @@ impl RawLock for OwnLock {
         OwnLock(SpinLock::new())
     }
     unsafe fn hold<R>(&self, f: impl FnOnce() -> R) -> R {
-        let steps = || here().steps.load(Relaxed);
+        let steps = || here().all_steps();
         // SAFETY: the caller's.
         let done = unsafe {
             self.0.hold_with(
