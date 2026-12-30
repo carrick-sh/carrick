@@ -185,7 +185,9 @@ impl Stressed {
         let (end, said) = self.runs(args);
         let is_right = match end {
             RecordStatus::Exited(0) => is_as_on_linux(args, &said),
-            other => Err(format!("it ends with {other:?}")),
+            other @ (RecordStatus::Exited(_) | RecordStatus::Signalled(_)) => {
+                Err(format!("it ends with {other:?}"))
+            }
         };
         if let Err(why) = is_right {
             panic!(
