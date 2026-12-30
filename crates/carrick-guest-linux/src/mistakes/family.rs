@@ -590,7 +590,9 @@ carrick_wire::mistakes! {
     /// A thread is on its way out as its process has to stand. All others stand, and wait for it for ever.
     WhoeverHasGoneStillCounts => [
         "carrick-guest-linux stops::many::one_is_leaving_as_the_other_stops" says "a thread has gone, and its process's halt still counts it",
-        "carrick-guest-linux stops::ships::one_is_leaving_as_the_other_stops" says "a thread has gone, and its process's halt still counts it"];
+        "carrick-guest-linux stops::ships::one_is_leaving_as_the_other_stops" says "a thread has gone, and its process's halt still counts it",
+        "carrick-guest-linux stops::many::a_process_ends_thread_by_thread_in_a_stop" says "a thread has gone, and its process's halt still counts it",
+        "carrick-guest-linux stops::ships::a_process_ends_thread_by_thread_in_a_stop" says "a thread has gone, and its process's halt still counts it"];
     /// The parent has many threads, and the signal for it isn't finished in one hold. The rest of them never hear of it.
     TheParentsRestIsForgotten => [
         "carrick-guest-linux stops::many::only_the_last_thread_hears_of_the_stop" says "a thread sleeps for ever",
@@ -599,26 +601,19 @@ carrick_wire::mistakes! {
     TheHeirCantSeeItYet => [
         "carrick-guest-linux stops::many::a_child_stops_as_its_parent_leaves" says "a thread sleeps for ever",
         "carrick-guest-linux stops::ships::a_child_stops_as_its_parent_leaves" says "a thread sleeps for ever"];
-    /// A process ends while it has to stand. Its last thread says that all stand, and the parent hears of a stop first.
+    /// A process ends, and still tells its parent that it stands or goes on. Each of those who make such news is here: a thread that counts itself,
+    /// one that leaves, one that hasn't heard of the end yet, and whoever sends SIGCONT.
     ADeadProcessHasStopped => [
         "carrick-guest-linux stops::many::a_process_ends_as_it_stops" says "what the parent hears",
-        "carrick-guest-linux stops::ships::a_process_ends_as_it_stops" says "what the parent hears"];
-    /// The same, but the thread that counts itself last has only looked at its signals. It forgets that its process has been killed.
-    AKilledOneStillStands => [
+        "carrick-guest-linux stops::ships::a_process_ends_as_it_stops" says "what the parent hears",
         "carrick-guest-linux stops::many::a_process_is_killed_before_all_stand" says "what the parent hears",
-        "carrick-guest-linux stops::ships::a_process_is_killed_before_all_stand" says "what the parent hears"];
-    /// The same, and that thread leaves by itself.
-    ALeavingOneSaysTheyStand => [
+        "carrick-guest-linux stops::ships::a_process_is_killed_before_all_stand" says "what the parent hears",
         "carrick-guest-linux stops::many::a_process_is_killed_as_another_one_leaves" says "what the parent hears",
-        "carrick-guest-linux stops::ships::a_process_is_killed_as_another_one_leaves" says "what the parent hears"];
-    /// A process has been killed, and only a few of its threads have heard so far. The last one that counts itself goes by what it has heard itself.
-    WhoeverStandsAsksOnlyItself => [
+        "carrick-guest-linux stops::ships::a_process_is_killed_as_another_one_leaves" says "what the parent hears",
         "carrick-guest-linux stops::many::a_process_is_killed_and_one_isnt_told" says "what the parent hears",
-        "carrick-guest-linux stops::ships::a_process_is_killed_and_one_isnt_told" says "what the parent hears"];
-    /// A thread looks whether its process has been killed, and only then takes the family's lock and counts itself. In between another thread has
-    /// ended the process and has come off the count.
-    ItLooksForTheKillTooEarly => ["carrick-guest-linux family::tests::a_kill_comes_before_the_last_one_stands"
-        says "a process is killed, and its parent hears of a stop"];
+        "carrick-guest-linux stops::ships::a_process_is_killed_and_one_isnt_told" says "what the parent hears",
+        "carrick-guest-linux stops::many::a_process_that_stood_is_killed_and_goes_on" says "what the parent hears",
+        "carrick-guest-linux stops::ships::a_process_that_stood_is_killed_and_goes_on" says "what the parent hears"];
     /// A plain wait hears of a stop too.
     EveryWaitAsksForStops => [
         "carrick-guest-linux family::tests::a_parent_hears_of_a_stop_once" says "a plain wait, beside a stop"];

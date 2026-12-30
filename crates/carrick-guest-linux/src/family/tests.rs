@@ -2978,32 +2978,7 @@ fn stands_by(at: &mut At<'_, Top>, first: &Member<Fake>, child: &Member<Fake>, b
 /// This one of its threads counts itself.
 fn one_stands(at: &mut At<'_, Top>, child: &Member<Fake>, nth: Nth) {
     let stands = |signals: &signal::OfProcess<Fake>, at: &mut At<'_, _>| signals.stands(at, nth);
-    child.counts(at, |_, _| false, stands, signal::others_go_first::<Fake>)
-}
-/// The last thread is just counting itself, and another one ends the process at that moment. The parent hears of no stop: a thread that has ended the
-/// process has done so before it comes off the count, and whoever counts itself asks only then.
-#[test]
-fn a_kill_comes_before_the_last_one_stands() {
-    alone("family::tests::a_kill_comes_before_the_last_one_stands", || {
-        first_process(|at, first| {
-            const CHLD: Signal = Signal::SIGCHLD;
-            first.signals.holds_back(at, CHLD);
-            let child = has_a_child(at, first);
-            let whom = Whom::One(child.pid);
-            assert_eq!(first.send_to(at, whom, Some(Signal::SIGSTOP), signal::To::Process), Ok(true));
-            child.begins_to_stop(at, Nth::FIRST);
-            let is_killed = Cell::new(false);
-            let stands = |signals: &signal::OfProcess<Fake>, at: &mut At<'_, _>| {
-                is_killed.set(true);
-                signals.stands(at, Nth::FIRST)
-            };
-            child.counts(at, |_, _| is_killed.get(), stands, signal::others_go_first::<Fake>);
-            let is_told = first.signals.has_come(at, CHLD);
-            self::goes(&child, &mut at.lend(), end_of(child.pid));
-            gets_all(at, first, &[child.pid]);
-            assert!(!is_told, "a process is killed, and its parent hears of a stop")
-        })
-    })
+    child.counts(at, stands, signal::others_go_first::<Fake>)
 }
 /// So many threads, from the oldest one on.
 fn the_first_threads(so_many: usize) -> Vec<Nth> {
@@ -3039,7 +3014,13 @@ fn sigcont_comes_before_all_stand() {
             let look = threads.iter().filter(|&&one| child.signals.has_been_told(at, one));
             assert_eq!(look.count(), threads.len(), "who looks after SIGCONT, and {stood} stood");
             let hears = stood > 0;
-            assert_eq!(first.signals.has_come(at, CHLD), hears, "SIGCHLD if so many stood: {stood}");
+            let did = match all_stood {
+                true => ChildDid::WentOn,
+                // Real Linux says so in SIGCHLD, and in no wait.
+                false => ChildDid::Stopped(Signal::SIGSTOP),
+            };
+            let news = hears.then_some(signal::Sender::AChild { child: child.pid, did });
+            assert_eq!(first.signals.came_from(at, CHLD), news, "SIGCHLD if so many stood: {stood}");
             let says = |at: &mut At<'_, Top>, flags| {
                 let got = asks(at, first, &wants(Whom::Everybody, flags | HANG));
                 got.expect("it doesn't wait")

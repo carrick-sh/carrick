@@ -177,6 +177,10 @@ impl OfProcess<Fake> {
     }
     /// Whether this signal has come since the last time. From now on it's held back, so that it waits.
     pub(crate) fn has_come(&self, at: &mut At<'_, Top>, signal: Signal) -> bool {
+        self.came_from(at, signal).is_some()
+    }
+    /// The same, and who has sent it.
+    pub(crate) fn came_from(&self, at: &mut At<'_, Top>, signal: Signal) -> Option<Sender> {
         self.all.with(at, |all, _| {
             let first = *all
                 .each
@@ -187,7 +191,7 @@ impl OfProcess<Fake> {
             one.held_back = one.held_back.with(signal.into());
             let has_come = all.for_process.has(signal);
             all.for_process = all.for_process.without(signal.into());
-            has_come
+            has_come.then(|| must(*all.senders.of(signal), "somebody has sent it"))
         })
     }
 }

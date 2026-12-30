@@ -30,12 +30,15 @@ carrick_kernel::scenarios! {
     only_the_last_thread_hears_of_the_stop = only_the_last_hears::<SHIPS>, Some(0);
     a_signal_beside_the_end_of_a_stop = beside_the_walk::<SHIPS>, Some(0);
     a_process_ends_as_it_stops = ends_as_it_stops::<SHIPS>, Some(0);
+    a_process_ends_thread_by_thread_in_a_stop = ends_thread_by_thread::<SHIPS>, Some(0);
     a_process_is_killed_before_all_stand = is_killed_before_all_stand::<SHIPS>, Some(0);
     a_process_is_killed_as_another_one_leaves = is_killed_as_another_leaves::<SHIPS>, Some(0);
     a_process_is_killed_and_one_isnt_told = is_killed_and_one_isnt_told::<SHIPS>, Some(0);
+    a_process_that_stood_is_killed_and_goes_on = is_killed_and_goes_on::<SHIPS>, Some(0);
     a_stop_beside_a_wait_for_a_turn = beside_a_turn::<SHIPS>, Some(0);
     a_stop_beside_a_fork_that_begins_again = beside_a_fork::<SHIPS>, Some(0);
     a_stop_beside_an_execve = beside_an_execve::<SHIPS>, Some(0);
+    a_stop_is_cut_short_in_an_execve = is_cut_short_in_an_execve::<SHIPS>, Some(0);
 }
 
 type Cpu<'a, 'b, const SHIPS: bool> = &'a mut Cx<'b, Loom<SHIPS>>;
@@ -86,6 +89,7 @@ fn stops_once_and<const SHIPS: bool>(
     leaves(cx, its)
 }
 const WUNTRACED: u64 = 2;
+const WCONTINUED: u64 = 8;
 /// As each of these children ends in the end.
 const ENDS: ChildDid = ChildDid::Ended(WELL);
 const WELL: Status = Status::Exited(ExitCode::from_arg(0));
@@ -401,6 +405,38 @@ fn ends_as_it_stops<const SHIPS: bool>() {
         leaves(cx, its)
     })
 }
+/// One of two threads takes the signal that stops the process. Then both leave, each by its own `exit`, and nobody ends the process. As the last one
+/// comes off the count, the process doesn't say yet that it ends. But nobody is left who could stand, so there is no news, and the parent hears of the
+/// end alone.
+fn ends_thread_by_thread<const SHIPS: bool>() {
+    const RUNS: u32 = 1;
+    const STOPS: u32 = 2;
+    runs_with_threads::<SHIPS>(|cx, its| {
+        let child = its.forks(cx, |cx, its| match its.calls_before() {
+            0 => {
+                has_another(cx, its, |cx, _| {
+                    reach::<SHIPS>(RUNS);
+                    wait_for::<SHIPS>(STOPS);
+                    cx.end_thread(WELL.into())
+                });
+                // Whoever hasn't begun by then would stand before its first step.
+                wait_for::<SHIPS>(RUNS);
+                stops_itself(cx, its);
+                finds(cx, its, [Look::Stops]);
+                reach::<SHIPS>(STOPS);
+                cx.end_thread(WELL.into())
+            }
+            _ => panic!("nobody lets it go on"),
+        });
+        runs_beside::<SHIPS>();
+        assert_eq!(
+            hears(cx, its, WUNTRACED),
+            (child, ENDS),
+            "what the parent hears"
+        );
+        leaves(cx, its)
+    })
+}
 /// One of two threads stops the process. Before it stands itself, the other one has ended the process and has come off the count. So all stand once
 /// it does, and the parent hears of the end alone.
 fn is_killed_before_all_stand<const SHIPS: bool>() {
@@ -533,6 +569,30 @@ fn is_killed_and_one_isnt_told<const SHIPS: bool>() {
         leaves(cx, its)
     })
 }
+/// A process stands, and its parent has heard of that. Then the parent kills it, and sends SIGCONT at once. It hears of the end alone.
+fn is_killed_and_goes_on<const SHIPS: bool>() {
+    runs_with_threads::<SHIPS>(|cx, its| {
+        let child = its.forks(cx, |cx, its| match its.calls_before() {
+            0 => stops_itself(cx, its),
+            _ => panic!("nobody lets it go on"),
+        });
+        runs_beside::<SHIPS>();
+        let stopped = ChildDid::Stopped(STOP);
+        assert_eq!(hears(cx, its, WUNTRACED), (child, stopped), "a stop");
+        for signal in [Signal::SIGKILL, Signal::SIGCONT] {
+            let whom = Whom::One(child);
+            let sent = (its.member()).send_to(&mut cx.at, whom, Some(signal), To::Process);
+            assert_eq!(sent, Ok(true), "nobody has waited for it yet")
+        }
+        let end = ChildDid::Ended(Status::Signalled(Signal::SIGKILL));
+        assert_eq!(
+            hears(cx, its, WCONTINUED),
+            (child, end),
+            "what the parent hears"
+        );
+        leaves(cx, its)
+    })
+}
 /// It leaves its family on a CPU of its own. What comes back has to stay until that one is through.
 fn leaves_beside<const SHIPS: bool>(Leaves { now, rest }: Leaves) -> Box<dyn Any> {
     beside::<SHIPS>(move || now(&mut top().lend()));
@@ -557,6 +617,46 @@ fn beside_an_execve<const SHIPS: bool>() {
             _ => works(cx),
         };
         stops_once(cx, its, child, |_, _| ())
+    })
+}
+/// One of two threads stands. The other one is in `execve`, and takes it away. Before it comes off the count, SIGCONT comes from the parent. The process
+/// goes on all this time, so the parent hears of that.
+fn is_cut_short_in_an_execve<const SHIPS: bool>() {
+    const RUNS: u32 = 1;
+    const STANDS: u32 = 2;
+    const IS_LEAVING: u32 = 3;
+    const HAS_GONE_ON: u32 = 4;
+    runs_with_threads::<SHIPS>(|cx, its| {
+        LEAVES_AFTER.set(Some((IS_LEAVING, HAS_GONE_ON)));
+        let child = its.forks(cx, |cx, its| match its.calls_before() {
+            0 => {
+                has_another(cx, its, |cx, its| {
+                    reach::<SHIPS>(RUNS);
+                    stops_itself(cx, its);
+                    finds(cx, its, [Look::Stops, Look::HasToStand]);
+                    reach::<SHIPS>(STANDS)
+                });
+                // Whoever hasn't begun by then would stand before its first step.
+                wait_for::<SHIPS>(RUNS);
+                wait_for::<SHIPS>(STANDS);
+                let sole = cx.narrow().expect("a stop ends no process");
+                let (signals, nth) = (&its.member().signals, its.called().nth());
+                signals.begin_again(&mut cx.at, nth, ThreadName::new(&[]));
+                cx.reopen(sole)
+            }
+            _ => leaves(cx, its),
+        });
+        runs_beside::<SHIPS>();
+        wait_for::<SHIPS>(IS_LEAVING);
+        let (whom, cont) = (Whom::One(child), Some(Signal::SIGCONT));
+        let sent = (its.member()).send_to(&mut cx.at, whom, cont, To::Process);
+        assert_eq!(sent, Ok(true), "the child is there");
+        // Its end can't take the place of that before it has gone on.
+        let first = hears(cx, its, WCONTINUED);
+        reach::<SHIPS>(HAS_GONE_ON);
+        assert_eq!(first, (child, ChildDid::WentOn), "what the parent hears");
+        assert_eq!(hears(cx, its, 0), (child, ENDS), "what it hears then");
+        leaves(cx, its)
     })
 }
 /// Its process gets the signal, and not only this thread.
