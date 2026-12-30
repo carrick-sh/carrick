@@ -4690,8 +4690,8 @@ mod planted {
 
     /// Whoever looks next after every eighth end doesn't see it.
     pub(super) struct Unseen {
-        /// Bare: a count of ends.
-        ends: u32,
+        /// Bare: a count of ends, up to 8. It's one byte, so that a planted build's [`Member`] fits into the same block as any other's.
+        ends: u8,
         now: Cell<bool>,
         /// Somebody has heard of a stop, and nobody else shall.
         one_has: bool,
