@@ -59,7 +59,7 @@ fn machine(cpus: u32, memory: u64) -> Machine {
 /// Nothing is left of its programs, or the kernel doesn't halt with `DONE`, and then this fails.
 #[track_caller]
 fn stop(machine: Machine) -> Counts {
-    let stopped = machine.shutdown_counted(Duration::ZERO);
+    let stopped = machine.shutdown_counted(Duration::ZERO, ANSWERS.time());
     let counts = stopped.expect("every CPU halts");
     tells_nobody_twice(&counts);
     counts
@@ -130,7 +130,7 @@ fn does_as(
                 let mut latest = Meetings::default();
                 latest.look(machine);
                 let (last, limit) = (latest.last_words(places), HANGS.time());
-                let (name, cpus) = (case.name, machine.give_up());
+                let (name, cpus) = (case.name, machine.give_up(ANSWERS.time()));
                 panic!("{name} hasn't ended after {limit:?}\n{last}{cpus}")
             }
             Err(RecvTimeoutError::Disconnected) => panic!("nobody waits for it any more"),
@@ -1126,7 +1126,7 @@ fn an_input_comes_through_a_named_pipe() {
                 output.expect("it runs")
             }
             Err(RecvTimeoutError::Timeout) => {
-                let cpus = machine.give_up();
+                let cpus = machine.give_up(ANSWERS.time());
                 let _ = waits.join();
                 panic!("{why} after {limit:?}\n{cpus}")
             }
@@ -1195,7 +1195,7 @@ fn an_input_comes_through_a_named_pipe() {
                     Ok(line) if line == "none 0" => break,
                     Ok(_) => {}
                     Err(_) => {
-                        let cpus = machine.give_up();
+                        let cpus = machine.give_up(ANSWERS.time());
                         panic!(
                             "reads_input didn't reach `none 0` before closing the named pipe\n{cpus}"
                         );
@@ -1222,7 +1222,7 @@ fn an_input_comes_through_a_named_pipe() {
                     }
                     Err(RecvTimeoutError::Disconnected) => break,
                     Err(RecvTimeoutError::Timeout) => {
-                        let cpus = machine.give_up();
+                        let cpus = machine.give_up(ANSWERS.time());
                         panic!(
                             "a program waiting on a named pipe didn't hear the named pipe's end after {WAIT:?}\n{cpus}"
                         );

@@ -652,8 +652,8 @@ let out = machine.run(Container::new(Image::pack("rootfs")?).command(["/bin/echo
 impl Machine {  // also builder: cpus, memory limit, backend, kick signal, clock, entropy
     pub fn new(system: System, within: Duration) -> Result<Machine, Error>;  // a kernel file; its note lists its personalities
     pub fn run(&self, what: impl Into<LaunchSpec>) -> Result<Running, Error>;  // returns before the program has loaded
-    pub fn shutdown(self, grace: Duration) -> Result<(), ShutdownError>;  // joins every thread
-    pub fn give_up(&self) -> Error;  // ends a machine that no longer answers. Never by itself, after some time
+    pub fn shutdown(self, grace: Duration, within: Duration) -> Result<(), ShutdownError>;  // joins every thread that leaves in time
+    pub fn give_up(&self, within: Duration) -> Error;  // ends a machine that no longer answers
 }
 impl Running {  // also exec, signal, resize, stop, publish
     pub fn loaded(&self) -> Result<(), Error>;  pub fn wait(&self) -> Result<End, Error>;  pub fn kill(&self, within: Duration) -> Result<(), Error>;
@@ -668,6 +668,15 @@ Its handlers run on its own threads. Those that we start hear no signals, nor do
 *One thing differs on a Mac.* There `SIGPIPE` goes to the whole process and not to the thread that writes, and so does `SIGXFSZ`. Our own pipes have a flag against it. The flag belongs to the open file, so on a lent one everybody who shares it would have it too, and it would stay if our process were killed. So if nobody reads a lent stream any more, the embedder's process hears of it as after a write of its own, and `Stdio::Inherit` says so. Whoever doesn't want that ignores the signal, or takes a pipe.
 
 **A program can be started without some of Linux** (charter, decision 14). `Container::features` in `carrick-linux` says what it has, and the default is everything. `without(["internet", "ptrace"])` makes such a set from names, and `Features::without` from the enum's own. A set in which something lacks what it needs can't be made: the error names both, before anything starts. A name that nobody knows is named too. The set goes along in the launch's payload, which only the Linux side reads. The shared kernel, `LaunchSpec` and the requests don't know of it.
+
+**Every stop has an end** (#5573). `grace` is for the programs, and `within` is for the machine. No `within` has a default: whoever calls says how long, and `Duration::MAX` is no limit.
+
+- `shutdown`: the programs have `grace`. Then the kernel has `grace` and `within` to kill them and halt, and what they wrote to a lent stream has that second `grace` to go out. If the kernel hasn't halted by then, the machine is ended without it, as `give_up` does. So that takes at most twice `grace` and twice `within`.
+- `give_up`: every CPU is called back from the guest, and all threads have `within` to leave. That reaches a CPU wherever it is in the guest. It doesn't reach a thread in the host's kernel, such as one that waits for a page of an image on a disk that hangs. Then the machine is over without that CPU, and `Wreck::left_behind` names it. The threads of all CPUs stay until the host lets go of that one, and so do the guest's memory and the machine's place at the hypervisor. On a Mac no other machine starts in that process until then.
+- Whoever else waits for something in that machine hears the same error, and it never changes. A CPU that comes back later runs nothing of the guest, and nobody takes a request from it.
+- The embedder's own `wall_clock` may hang too. The machine has stopped then, and `ShutdownError::Stuck` names `WallClock`.
+- `run`, `loaded` and `wait` have no limit of their own, because a program may take as long as it likes. Any of the calls above ends them.
+- The drop of the last clone has nobody to tell, so it waits for every CPU. After a `shutdown` or a `give_up` nothing is left for it to wait for.
 
 `run` returns a handle at once, so a slow load can be killed. If the kernel hasn't done that `within` its time, the caller hears `NoAnswer`. The kill stays asked, and the machine goes on. Exit and "all output delivered" are two events, and `wait` needs both. For a pipe, delivered means that the bytes are in it, not that somebody has read them. So whoever waits before they read may wait for ever if the program says more than the pipe holds, as with any child process. After a `kill`, and once the machine is to stop, nobody waits for a reader any more: what doesn't fit is lost, and `Kept::cut` says so. The library installs no signal handler and keeps no global state.
 

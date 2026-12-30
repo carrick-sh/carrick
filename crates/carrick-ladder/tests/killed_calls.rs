@@ -10,7 +10,7 @@ use carrick_bare::{HangLimit, alone, build_kernel};
 use carrick_ladder::{
     native::RecordStatus,
     programs,
-    run::{launch, status, watched},
+    run::{ANSWERS, launch, status, watched},
 };
 use std::time::Duration;
 
@@ -46,7 +46,7 @@ fn ends_in_the_middle(call: &'static str, besides: &'static [&'static str]) {
                 "a long {call} on one CPU: not {line:?}, but\n{said}"
             )
         }
-        let stopped = machine.shutdown_counted(Duration::ZERO);
+        let stopped = machine.shutdown_counted(Duration::ZERO, ANSWERS.time());
         stopped.expect("every CPU halts");
     })
 }

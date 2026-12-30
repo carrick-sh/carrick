@@ -101,7 +101,9 @@ fn does(case: &Case) -> Result<Did, String> {
     hangs?;
     let output = running.wait_with_output().map_err(says)?;
     // Nothing is left of its programs, or the kernel doesn't halt with `DONE`, and then this fails.
-    let counts = machine.shutdown_counted(Duration::ZERO).map_err(says)?;
+    let counts = machine
+        .shutdown_counted(Duration::ZERO, ANSWERS.time())
+        .map_err(says)?;
     let unwritten = gaps(|what| counts.kernel[what as usize]);
     if unwritten > without {
         return Ok(Did::Unwritten);
@@ -140,7 +142,10 @@ fn watches(
     let mut killed = false;
     while ended.recv_timeout(LOOKS) == Err(RecvTimeoutError::Timeout) {
         if let Some(stuck) = gets_on.looks(clock(), Work::of(machine)) {
-            return Err(format!("it still ran {stuck}\n{}", machine.give_up()));
+            return Err(format!(
+                "it still ran {stuck}\n{}",
+                machine.give_up(ANSWERS.time())
+            ));
         }
         if !killed && gaps(|what| machine.count_so_far(what)) > without {
             program.kill(ANSWERS.time()).map_err(says)?;

@@ -43,7 +43,7 @@ pub const ANSWERS: HangLimit = HangLimit::secs(60);
 /// what everybody waited for.
 pub fn watched(machine: Machine) -> Machine {
     let watched = machine.watched();
-    carrick_bare::if_it_hangs(move |says| watched.gives_up(says));
+    carrick_bare::if_it_hangs(move |says| watched.gives_up(ANSWERS.time(), says));
     carrick_bare::step();
     machine
 }
@@ -66,7 +66,7 @@ pub fn until<Late: Display>(
             return Err(last_words(why));
         }
         if let Some(late) = late {
-            let why = last_words(machine.give_up());
+            let why = last_words(machine.give_up(ANSWERS.time()));
             return Err(format!("the machine still ran {late}. {why}"));
         }
         thread::yield_now()

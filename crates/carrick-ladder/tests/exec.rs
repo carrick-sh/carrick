@@ -62,7 +62,7 @@ fn left(counts: &Counts) -> [u64; 3] {
 }
 /// Nothing is left of its programs, or the kernel doesn't halt with `DONE`, and then this fails.
 fn stop(machine: Machine) -> Counts {
-    let stopped = machine.shutdown_counted(Duration::ZERO);
+    let stopped = machine.shutdown_counted(Duration::ZERO, ANSWERS.time());
     stopped.expect("every CPU halts")
 }
 fn host() -> TargetArch {
@@ -117,7 +117,7 @@ fn as_on_linux_in_its_own_time(machine: &Machine, case: &Case) {
             Ok(output) => break output.expect("it runs"),
             Err(RecvTimeoutError::Timeout) => {
                 if let Some(stuck) = gets_on.looks(Instant::now(), work()) {
-                    let does = machine.give_up();
+                    let does = machine.give_up(ANSWERS.time());
                     panic!("{} still ran {stuck}\n{does}", case.name)
                 }
             }

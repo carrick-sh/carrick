@@ -57,7 +57,7 @@ fn machine_with(cpus: u32, memory: u64) -> Machine {
 /// Nothing is left of its programs, and none of them has asked for anything that nobody has written.
 #[track_caller]
 fn stop(machine: Machine) -> Counts {
-    let stopped = machine.shutdown_counted(Duration::ZERO);
+    let stopped = machine.shutdown_counted(Duration::ZERO, ANSWERS.time());
     let counts = stopped.expect("every CPU halts");
     let count = |what: Count| counts.kernel[what as usize];
     assert_eq!(
@@ -159,11 +159,11 @@ fn waits(machine: &Machine, mut over: impl FnMut() -> bool) {
     let mut gets_on = GetsOn::new(limits, Instant::now(), work());
     while !over() {
         if let Some(stuck) = gets_on.looks(Instant::now(), work()) {
-            let why = last_words(machine.give_up());
+            let why = last_words(machine.give_up(ANSWERS.time()));
             panic!("the machine still ran {stuck}. {why}")
         }
         if machine.count_so_far(Count::UnknownCall) > 0 {
-            let why = last_words(machine.give_up());
+            let why = last_words(machine.give_up(ANSWERS.time()));
             panic!("a program makes a call that nobody has written. {why}")
         }
     }

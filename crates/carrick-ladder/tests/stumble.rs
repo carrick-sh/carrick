@@ -498,7 +498,7 @@ impl Stumbles {
     /// It's stuck, and that may be the kernel itself. Then it hears of no kill, and whoever asked for one would wait for ever. Nobody
     /// needs this machine any more. Everybody who waits for something in it hears so now.
     fn gives_up(&self) -> String {
-        last_words(self.machine.give_up())
+        last_words(self.machine.give_up(ANSWERS.time()))
     }
     /// Its end, and whether we had to end it.
     fn waits_for(&self, running: Running, never_ends: bool) -> Result<(Output, bool), String> {
@@ -2444,7 +2444,7 @@ fn whoever_runs_stumbles_too() {
             let cpus = if one { 1 } else { 2 };
             let machine = machine(cpus);
             let running = program.runs_in(&machine).ok()?;
-            machine.shutdown(CLEANS_UP).ok()?;
+            machine.shutdown(CLEANS_UP, ANSWERS.time()).ok()?;
             let output = running.wait_with_output().ok()?;
             program.is_as_on_linux(&output).ok()?;
             Some(program.name)

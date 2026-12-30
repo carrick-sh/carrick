@@ -15,7 +15,7 @@ use carrick_elf::{Elf, Segment, SegmentKind};
 use carrick_ladder::{
     native::{NativeRecord, RecordStatus, compare_run, sha256_hex},
     programs::{self, CHILDREN, LINUX, Spec},
-    run::{if_it_brings, launch, launch_file, on_carrick, on_linux, watched},
+    run::{ANSWERS, if_it_brings, launch, launch_file, on_carrick, on_linux, watched},
     times::not_timed_yet,
     toy::TOY,
 };
@@ -60,7 +60,7 @@ fn with_memory(cpus: u32, bytes: u64) -> Machine {
 }
 /// Nothing is left of its programs, or the kernel doesn't halt with `DONE`, and then this fails.
 fn stop(machine: Machine) -> Counts {
-    let stopped = machine.shutdown_counted(Duration::ZERO);
+    let stopped = machine.shutdown_counted(Duration::ZERO, ANSWERS.time());
     stopped.expect("every CPU halts")
 }
 /// The smallest machine that has room for a program. With 2 MiB less, which is one step, the kernel's own 3 MiB don't

@@ -105,7 +105,7 @@ const KILLED: End = End {
 /// Nothing is left of its programs, or the kernel doesn't halt with `DONE`, and then this fails.
 fn stop(machine: Machine) -> Counts {
     machine
-        .shutdown_counted(Duration::ZERO)
+        .shutdown_counted(Duration::ZERO, ANSWERS.time())
         .expect("both CPUs halt")
 }
 /// How many frames, pieces of the heap and kernel stacks are still out in the end.
@@ -417,7 +417,7 @@ fn a_closed_host_end_is_an_error_and_no_hang() {
         drop(running);
         // Longer than the test has. At the end of this time the kernel kills the program, and nobody would see that it hangs.
         let counts = machine
-            .shutdown_counted(LIMIT.time() * 100)
+            .shutdown_counted(LIMIT.time() * 100, ANSWERS.time())
             .expect("both CPUs halt");
         assert_eq!(left(&counts), NOTHING);
     })
@@ -670,12 +670,14 @@ fn whoever_gives_up_hears_how_it_stood() {
         )]
         thread::sleep(time);
         let mut all = Vec::new();
-        machine.watched().gives_up(|said| all.push(said));
+        machine
+            .watched()
+            .gives_up(ANSWERS.time(), |said| all.push(said));
         let Ok([stood, cpus]) = <[_; 2]>::try_from(all) else {
             panic!("it says two things")
         };
         let times = time..begin.elapsed();
-        let wreck = machine.give_up().to_string();
+        let wreck = machine.give_up(ANSWERS.time()).to_string();
         Heard {
             stood,
             cpus,
@@ -782,7 +784,7 @@ fn a_kill_ends_the_grace() {
         // Or the kill may come first on a busy machine, and then it never started.
         running.loaded().expect("it has loaded");
         let other = machine.clone();
-        let stops = thread::spawn(|| machine.shutdown_counted(LIMIT.time() * 100));
+        let stops = thread::spawn(|| machine.shutdown_counted(LIMIT.time() * 100, ANSWERS.time()));
         // The kernel never sees this one, but the machine says when it takes no more.
         let too_long = || LaunchSpec::new(TOY, vec![0; 1 << 20]);
         until(&other, within(LIMIT.time() / 2), || {
@@ -890,7 +892,7 @@ fn a_storm_on_more_cpus_than_the_host_has() {
         storm(|which, n| in_a_storm(&machine, which, n));
         // Whoever has lost its reader may still run, and has to end by itself.
         let counts = machine
-            .shutdown_counted(LIMIT.time() * 100)
+            .shutdown_counted(LIMIT.time() * 100, ANSWERS.time())
             .expect("every CPU halts");
         assert_eq!(left(&counts), NOTHING);
     })

@@ -86,7 +86,8 @@ fn main() -> Result<(), carrick::Error> {
 
     web.stop(Duration::from_secs(5))?;                     // ask, then kill
     job.kill(Duration::from_secs(10))?;                   // or NoAnswer, and the machine goes on
-    machine.shutdown(Duration::from_secs(10))?;            // returns once every thread is joined
+    // Ten seconds for the programs, and ten for the machine. Every thread is joined, or named.
+    machine.shutdown(Duration::from_secs(10), Duration::from_secs(10))?;
     Ok(())
 }
 ```
@@ -107,7 +108,7 @@ impl Machine {
     pub fn run(&self, what: impl Launch) -> Result<Container, Error>;   // returns once the program is loaded
     pub fn pause(&self) -> Result<Paused<'_>, Error>;      // dropping `Paused` resumes
     pub fn inspect(&self) -> Result<Snapshot, Error>;
-    pub fn shutdown(self, grace: Duration) -> Result<(), ShutdownError>;
+    pub fn shutdown(self, grace: Duration, within: Duration) -> Result<(), ShutdownError>;
 }
 impl Container {
     pub fn exec(&self, what: impl Launch) -> Result<Process, Error>;
@@ -644,9 +645,9 @@ The host can't call the guest, so the guest keeps one `NextCommand` outstanding,
 
 - **Pause** needs no guest help. The machine layer parks all CPUs. Host requests under way finish and wait in the ring. Monotonic time stops.
 - **Container stop** is a command: ask politely, then kill at the deadline. Freezing and limits are the guest's own control groups.
-- **`shutdown`** stops containers, waits for shared writes, closes streams, parks CPUs and joins threads.
+- **`shutdown`** stops containers, waits for shared writes, closes streams, parks CPUs and joins threads. If the kernel or a CPU takes longer than `within`, it ends the machine without them and says so (`DESIGN.md` 4.9).
 - **Dropping the last `Machine`** skips the politeness. Only scratch data is lost.
-- **Two threads can't be hurried:** a worker inside a host disk call that never returns, and the stdin helper. `shutdown` then returns `ShutdownError::Stuck { tree, .. }`. Guest memory stays allocated until that call ends, because the OS may still write to it.
+- **Three threads can't be hurried:** a worker inside a host disk call that never returns, the stdin helper, and a CPU whose thread waits in the host for a page. For the last one, `Wreck::left_behind` has its number. For the others, `shutdown` returns `ShutdownError::Stuck { tree, .. }`. Guest memory stays allocated until that call ends, because the OS may still write to it.
 
 **Limits an embedder sets:** CPUs, memory, nodes (65,536), streams (4,096), workers per tree (4), bytes in flight (64 MiB), log rate, and bytes stored per tree. Host descriptors use at most half the process's soft limit, which is only 256 by default on macOS. Numbers in brackets are starting guesses.
 

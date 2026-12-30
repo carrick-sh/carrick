@@ -1,8 +1,10 @@
 //! The end of a machine in every order of its threads: a stop and a kill that come back within a time that their caller knows (#5573).
 //!
-//! **This is a plan, and not the library's own code yet.** [`Board`] has the part of `jobs.rs` that this is about, as it is to become: one
-//! lock, one condition, and the kernel's question. Once the library does it like this, these scenarios are to run its own code. The mistakes
-//! that each must notice are in `src/mistakes.rs`.
+//! [`Board`] is a model of the one in `jobs.rs`, with what `api.rs` does with it: one lock, one condition, and the kernel's question. **It
+//! doesn't run the library's own code,** because that one's lock also covers programs, streams and threads that loom can't have. What holds the
+//! two together is that mistakes have the same names here and there: most of them are planted in both, and tests on either side notice them.
+//! They are in `src/mistakes.rs`. The host makes no changes for anybody yet, so [`Change`] is only here: it's how that has to be when shared
+//! folders come.
 //!
 //! What must hold:
 //! - Whoever stops the machine comes back, also if the kernel never says anything, and if a CPU never comes out of the host.
@@ -15,6 +17,7 @@
 //!   kernel that answers. If a wake-up is lost there, no clock hides it.
 //! - The time that programs may go on, and the time for what they wrote to something that we were lent. Both have an end already.
 //! - More than one CPU, but for `a_cpu_that_the_host_keeps`. Loom has five threads at most.
+//! - The embedder's clock, whose thread may hang too. That is one more wait of the same kind, and `jobs.rs` has a test for it.
 //! - The kick itself. `carrick-machine` and each backend have tests for that.
 use carrick_wire::wrong;
 use loom::{

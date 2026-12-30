@@ -22,7 +22,7 @@
 //! })?;
 //! let output = program.wait_with_output()?;
 //! assert!(!output.stdout.cut, "it said more than 1 MiB");
-//! machine.shutdown(Duration::ZERO)?;
+//! machine.shutdown(Duration::ZERO, Duration::from_secs(10))?;
 //! # Ok(())
 //! # }
 //! ```

@@ -80,7 +80,7 @@ fn a_full_pipe_stops_one_program() {
         assert!(all.len() < MUCH as usize, "a pipe that holds everything");
         assert!(all.ends_with(b"hello"), "the last bytes are missing");
         assert_eq!(first.wait().unwrap(), DONE);
-        machine.shutdown(Duration::ZERO).unwrap();
+        machine.shutdown(Duration::ZERO, LIMIT.time()).unwrap();
     });
 }
 
@@ -97,7 +97,7 @@ fn a_reader_that_goes_is_an_error_of_that_program() {
         drop(first.take_stdout().unwrap());
         assert_eq!(machine.run(second()).unwrap().wait().unwrap(), DONE);
         assert_eq!(first.wait().unwrap(), DONE);
-        machine.shutdown(Duration::ZERO).unwrap();
+        machine.shutdown(Duration::ZERO, LIMIT.time()).unwrap();
     });
 }
 
@@ -126,7 +126,7 @@ fn whoever_waits_for_the_output_gets_all_of_it() {
             let mut pieces = bytes.chunks(PIECE as usize);
             assert!(pieces.all(|piece| piece.starts_with(b"it says")));
         }
-        machine.shutdown(Duration::ZERO).unwrap();
+        machine.shutdown(Duration::ZERO, LIMIT.time()).unwrap();
     });
 }
 
@@ -146,7 +146,7 @@ fn whoever_waits_for_the_output_waits_only_for_the_program() {
         assert_eq!(output.end, DONE);
         let next = machine.run(script().loaded(2).ended(2).end()).unwrap();
         assert_eq!(next.wait().unwrap(), DONE);
-        machine.shutdown(Duration::ZERO).unwrap();
+        machine.shutdown(Duration::ZERO, LIMIT.time()).unwrap();
     });
 }
 
@@ -164,7 +164,7 @@ fn a_stop_cuts_no_output_in_silence() {
             .start(LIMIT.time() / 2)
             .unwrap();
         let program = machine.run(piped(all)).unwrap();
-        machine.shutdown(Duration::ZERO).unwrap();
+        machine.shutdown(Duration::ZERO, LIMIT.time()).unwrap();
         let output = program.wait_with_output().unwrap();
         assert!(output.stdout.cut, "nobody says that it is cut");
         assert_eq!(output.stderr, all_of([0; 5]));
@@ -191,7 +191,7 @@ fn a_stop_waits_for_no_reader() {
                 .start(LIMIT.time() / 2)
                 .unwrap();
             let mut program = machine.run(piped(all)).unwrap();
-            machine.shutdown(Duration::ZERO).unwrap();
+            machine.shutdown(Duration::ZERO, LIMIT.time()).unwrap();
             let mut all = Vec::new();
             let stdout = program.take_stdout().unwrap();
             { stdout }.read_to_end(&mut all).unwrap();
@@ -224,7 +224,7 @@ fn a_kill_waits_for_no_reader() {
             }
             assert!(!bytes.is_empty(), "what was written is gone");
             assert!(cut, "nobody says that it is cut");
-            machine.shutdown(Duration::ZERO).unwrap();
+            machine.shutdown(Duration::ZERO, LIMIT.time()).unwrap();
         }
     });
 }
@@ -283,7 +283,7 @@ fn a_stop_waits_for_nobody_who_reads_later() {
             .start(LIMIT.time() / 2)
             .unwrap();
         let program = machine.run(piped(all)).unwrap();
-        machine.shutdown(Duration::ZERO).unwrap();
+        machine.shutdown(Duration::ZERO, LIMIT.time()).unwrap();
         drop(program);
     });
 }

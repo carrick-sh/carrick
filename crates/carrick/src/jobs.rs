@@ -72,11 +72,42 @@ struct Now {
     /// The embedder waits no longer for the kernel. Any other reason is a better one.
     late: Option<Late>,
     registers: Vec<(CpuId, RegisterFile)>,
+    cpus: u32,
+    /// These have left the guest for good.
+    out: Vec<CpuId>,
     /// How many CPUs' threads are still there.
     here: u32,
+    /// The machine ended without these. Then no CPU's thread is waited for: each of them stays until all have left.
+    left_behind: Vec<CpuId>,
+    clock: ClockThread,
     over: Option<Over>,
 
     doorbells: u64,
+}
+/// The thread that asks the embedder what time it is. It may hang in there.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ClockThread {
+    Gone,
+    Here,
+    /// Whoever ended the machine had no more time for it.
+    LeftBehind,
+}
+/// It's there for as long as this is, and the last of all that it has.
+pub(crate) struct ClockIsHere(Arc<Board>);
+impl ClockIsHere {
+    pub fn new(board: Arc<Board>) -> ClockIsHere {
+        board.now().clock = ClockThread::Here;
+        ClockIsHere(board)
+    }
+    pub fn board(&self) -> &Board {
+        &self.0
+    }
+}
+impl Drop for ClockIsHere {
+    fn drop(&mut self) {
+        self.0.now().clock = ClockThread::Gone;
+        self.0.changed.notify_all();
+    }
 }
 #[derive(Clone)]
 struct Late {
@@ -393,7 +424,11 @@ impl Board {
                 fault: None,
                 late: None,
                 registers: Vec::new(),
+                cpus,
+                out: Vec::new(),
                 here: cpus,
+                left_behind: Vec::new(),
+                clock: ClockThread::Gone,
                 over: None,
                 doorbells: 0,
             }),
@@ -408,28 +443,32 @@ impl Board {
         lock(&self.now)
     }
     /// Until `ready` has an answer, or there's no machine to wait for. Or until the time is up, and that's [`Error::NoAnswer`].
-    /// Whatever has come by then counts.
     fn wait<T>(
         &self,
         until: Until,
         mut ready: impl FnMut(&mut Now) -> Option<T>,
     ) -> Result<T, Error> {
+        let or_over = |now: &mut Now| {
+            let answer = ready(now).map(Ok);
+            answer.or_else(|| now.over.as_ref().map(|over| Err(over.error())))
+        };
+        self.in_time(until, or_over).unwrap_or(Err(Error::NoAnswer))
+    }
+    /// Until `ready` has an answer, whether there's a machine or not. `None` if the time is up. Whatever has come by then counts.
+    fn in_time<T>(&self, until: Until, mut ready: impl FnMut(&mut Now) -> Option<T>) -> Option<T> {
         let mut now = self.now();
         loop {
             let left = (until.0).map(|end| end.saturating_duration_since(Instant::now()));
             let is_up = left == Some(Duration::ZERO);
             if is_up && wrong!(TheTimeCountsMoreThanTheAnswer) {
-                return Err(Error::NoAnswer);
+                return None;
             }
             if let Some(answer) = ready(&mut now) {
-                return Ok(answer);
-            }
-            if let Some(over) = &now.over {
-                return Err(over.error());
+                return Some(answer);
             }
             now = match left {
                 None => (self.changed.wait(now)).unwrap_or_else(PoisonError::into_inner),
-                Some(_) if is_up => return Err(Error::NoAnswer),
+                Some(_) if is_up => return None,
                 Some(left) => {
                     let again = self.changed.wait_timeout(now, left);
                     again.unwrap_or_else(PoisonError::into_inner).0
@@ -468,9 +507,13 @@ impl Board {
             None => Ok(now.asking.is_some()),
         }
     }
-    /// Waits until every CPU has left, and says why they have.
+    /// Waits until every CPU has left, or whoever ended the machine has gone on without one. Says why there is no machine any more.
     pub fn over(&self) -> Error {
-        match self.wait(Until::DONE, |_| None::<Infallible>) {
+        self.over_in_time(Until::DONE)
+    }
+    /// The same, or [`Error::NoAnswer`] if there still is one when the time is up.
+    pub fn over_in_time(&self, until: Until) -> Error {
+        match self.wait(until, |_| None::<Infallible>) {
             Err(why) => why,
         }
     }
@@ -577,9 +620,11 @@ impl Board {
             now.clear(job);
         }
     }
-    /// Programs may go on for `grace`. Then the kernel ends them, and halts. What they wrote to something that
-    /// we were lent has the same time again to go out.
-    pub fn stop(&self, grace: Duration) -> Result<(), Error> {
+    /// Programs may go on for `grace`. Then the kernel has the same time again and `within` to end them and halt. What they wrote to
+    /// something that we were lent has only the first of the two to go out.
+    ///
+    /// [`Error::NoAnswer`] if the kernel hasn't halted by then.
+    pub fn stop(&self, grace: Duration, within: Duration) -> Result<(), Error> {
         let mut now = self.now();
         if let Some(over) = &now.over {
             return Err(over.error());
@@ -603,15 +648,24 @@ impl Board {
             now.stop_wanted = true;
             now.answers()
         };
+        let again = if wrong!(NoSecondGrace) {
+            Duration::ZERO
+        } else {
+            grace
+        };
+        let (cut, halted) = (
+            Until::after(again),
+            Until::after(grace.saturating_add(within)),
+        );
         self.goes(answer);
-        if wrong!(NoSecondGrace) {
-            self.cut_lent();
-        }
-        let goes_on = |now: &mut Now| now.over.is_none();
-        drop((self.changed).wait_timeout_while(self.now(), grace, goes_on));
+        self.over_in_time(cut);
         // If the kernel has halted by now, nothing is left to cut.
         self.cut_lent();
-        let why = self.over();
+        let why = self.over_in_time(if wrong!(AStopWaitsForTheKernel) {
+            Until::DONE
+        } else {
+            halted
+        });
         if matches!(why, Error::Stopped) {
             Ok(())
         } else {
@@ -628,6 +682,43 @@ impl Board {
     pub fn end_lenders(&self) -> Vec<Lent> {
         let lenders = take(&mut self.now().lenders);
         lenders.end()
+    }
+    /// The time is up, and a CPU's thread is still there. Everybody hears that the machine is over, and nobody waits for that thread.
+    pub fn leave_behind(&self, crashes: Vec<Crash>) {
+        {
+            let mut now = self.now();
+            if now.over.is_some() {
+                return;
+            }
+            let all = || (0..now.cpus).map(CpuId);
+            let mut kept: Vec<_> = all().filter(|cpu| !now.out.contains(cpu)).collect();
+            if kept.is_empty() {
+                // They have all left the guest, and one of them hangs on its way out.
+                kept = all().collect();
+            }
+            now.left_behind = kept;
+        }
+        self.end(None, crashes);
+    }
+    pub fn has_left_some_behind(&self) -> bool {
+        !self.now().left_behind.is_empty()
+    }
+    /// True once the clock's thread has gone. False if the time is up before that, for whoever else waits for it too: from then on nobody does.
+    pub fn clock_has_gone(&self, until: Until) -> bool {
+        let ends = |now: &mut Now| match now.clock {
+            ClockThread::Here => None,
+            ClockThread::Gone => Some(true),
+            ClockThread::LeftBehind => Some(false),
+        };
+        self.in_time(until, ends).unwrap_or_else(|| {
+            let mut now = self.now();
+            // It may have gone just now.
+            if now.clock == ClockThread::Here && !wrong!(TheNextOneWaitsForTheClock) {
+                now.clock = ClockThread::LeftBehind;
+                self.changed.notify_all();
+            }
+            now.clock == ClockThread::Gone
+        })
     }
     /// Without asking the kernel. Whoever calls it kicks the CPUs after that.
     pub fn leave(&self) {
@@ -1215,9 +1306,13 @@ impl Board {
         let now = self.now();
         now.leaving || now.has_failed()
     }
-    /// The embedder waits no longer. Whoever calls it kicks the CPUs after that.
+    /// The embedder waits no longer. Whoever calls it kicks the CPUs after that. The first one counts.
     pub fn note_late(&self, why: String, stood: Option<Stand>) {
-        self.now().late = Some(Late { why, stood });
+        self.now().late.get_or_insert(Late { why, stood });
+    }
+    /// This CPU never goes back to the guest.
+    pub fn is_out(&self, cpu: CpuId) {
+        self.now().out.push(cpu);
     }
     /// What everybody waits for, for people. It takes nobody's word but the kernel's requests and our own answers.
     pub fn stands(&self) -> Vec<String> {
@@ -1323,8 +1418,8 @@ impl Board {
             self.end(None, Vec::new());
         }
     }
-    /// All have left. Whoever waits for anything hears of it, and by then the last words of the programs are in
-    /// their pipes.
+    /// All have left, or the machine ends without some. Whoever waits for anything hears of it. If all have left, the last words of the
+    /// programs are in their pipes by then. If a CPU comes back later and is the last one, this runs once more, and nobody hears anything else.
     pub fn end(&self, no_cpu: Option<(CpuId, CpuError)>, crashes: Vec<Crash>) {
         let mut now = self.now();
         // Without this, nothing starts any more. Its answer isn't among the last words: nobody waits for that.
@@ -1333,15 +1428,20 @@ impl Board {
             now.let_go(&Ended::with_the_machine());
         }
         let reactor = now.reactor.take();
+        let all_have_left = now.left_behind.is_empty();
         let sinks =
             (!wrong!(ReadersFindNoEnd)).then(|| [take(&mut now.offers), take(&mut now.streams)]);
         drop(now);
-        let last_words = || {
+        let last_words = move || {
             // Nobody else asks the reactor for anything. It writes what fits, closes the pipes, and ends.
             drop(sinks);
             if let Some((reactor, thread)) = reactor {
                 drop(reactor);
-                drop(thread.join());
+                // It writes into the guest's memory too, and that may wait for a CPU (`GuestRam::wrote`). So if one is left behind, nobody
+                // waits for this thread either, and the last words may come a little after the end.
+                if all_have_left {
+                    drop(thread.join());
+                }
             }
         };
         if wrong!(OverBeforeTheLastWords) {
@@ -1352,6 +1452,7 @@ impl Board {
 
         let mut now = self.now();
         let registers = take(&mut now.registers);
+        let left_behind = now.left_behind.clone();
         let late = now.late.clone();
         let (late, stood) = late
             .map(|late| (Some(late.why), late.stood))
@@ -1362,6 +1463,11 @@ impl Board {
                 crashes,
                 registers,
                 stood,
+                left_behind: if wrong!(NobodyNamesTheCpu) {
+                    Vec::new()
+                } else {
+                    left_behind
+                },
             }))
         };
         // They stay, in case we panic and come again. The thread for the pipes may have panicked just now.
@@ -1372,13 +1478,19 @@ impl Board {
             (None, None, None) if now.stopping => Over::Stopped,
             (None, None, None) => wreck("every CPU has left, and nobody said why".into()),
         };
+        if wrong!(TheLastCpuSaysItAgain) {
+            now.over = None;
+        }
         now.over.get_or_insert(over);
+        let hears = all_have_left || !wrong!(OnlyWhoeverStopsItHears);
         let readers = now.jobs.values().filter_map(|job| job.reader.as_ref());
         if !wrong!(ReadersMissTheMachinesEnd) {
             readers.for_each(Wake::wake);
         }
         drop(now);
-        self.changed.notify_all();
+        if hears {
+            self.changed.notify_all();
+        }
         // It answers, and there is nobody left to hear it.
         drop(asking);
     }
@@ -1504,11 +1616,11 @@ mod tests {
             let board = board();
             let first = Waits::new(&board, launch);
             later(round);
-            let stop = Waits::new(&board, |board| board.stop(Duration::MAX));
+            let stop = Waits::new(&board, |board| board.stop(Duration::MAX, Duration::MAX));
             assert!(matches!(first.hears(), Err(Error::Stopped)));
             let next = Waits::new(&board, launch);
             assert!(matches!(next.hears(), Err(Error::Stopped)));
-            let again = Waits::new(&board, |board| board.stop(Duration::ZERO));
+            let again = Waits::new(&board, |board| board.stop(Duration::ZERO, Duration::MAX));
             assert!(matches!(again.hears(), Err(Error::Stopped)));
 
             // It hears of the end too, and not only of the program's.
@@ -1575,7 +1687,7 @@ mod tests {
             };
             asks();
             let ends = Waits::new(&board, move |board| match stops {
-                true => board.stop(Duration::ZERO),
+                true => board.stop(Duration::ZERO, Duration::MAX),
                 false => board.kill(JOB, Duration::MAX),
             });
             assert_eq!(kernel.hears().0, 0, "its pipe goes first");
@@ -1618,7 +1730,7 @@ mod tests {
         assert_eq!(early, None, "the others go on");
 
         // Nobody has reported their ends.
-        let stops = Waits::new(&board, |board| board.stop(Duration::ZERO));
+        let stops = Waits::new(&board, |board| board.stop(Duration::ZERO, Duration::MAX));
         let mut killed = Vec::new();
         loop {
             // The answers to the others' bytes may come in between.
@@ -1697,7 +1809,7 @@ mod tests {
         asks(&board, &kernel);
         let kills = Waits::new(&board, |board| board.kill(JOB, Duration::MAX));
         assert_eq!(kernel.hears().0, 0);
-        let stops = Waits::new(&board, |board| board.stop(Duration::ZERO));
+        let stops = Waits::new(&board, |board| board.stop(Duration::ZERO, Duration::MAX));
         while !board.now().stop_wanted {
             thread::yield_now()
         }
@@ -2144,6 +2256,74 @@ mod tests {
         assert!(ends(None, None).contains("too late"));
         assert!(ends(None, Some("no room")).contains("CPU 3 couldn't be made: no room"));
         assert!(ends(Some("it broke"), None).contains("it broke"));
+    }
+
+    /// It has programs, and doesn't ask. Or it has asked, heard of a kill, and doesn't ask again. The stop comes back, and says so.
+    #[test]
+    fn a_stop_ends_without_the_kernel() {
+        for has_asked in [false, true] {
+            let (board, kernel) = (board(), Kernel::new());
+            if has_asked {
+                asks(&board, &kernel)
+            }
+            let within = Duration::from_millis(50);
+            let stops = Waits::new(&board, move |board| board.stop(Duration::ZERO, within));
+            assert!(matches!(stops.hears(), Err(Error::NoAnswer)));
+            // Nobody else has given up on it.
+            assert!(board.over_by_now().is_none());
+        }
+    }
+    /// One CPU has left the guest, and the other one hangs in the host. Everybody hears the same end, which names that one. Then it comes
+    /// back with a request, and leaves too. Nobody hears anything else.
+    #[test]
+    fn the_end_without_a_cpu_never_changes() {
+        let board = Board::new(2, crate::threads::no_alarm());
+        launched(&board, JOB);
+        let board = Arc::new(board);
+        let waits = Waits::new(&board, |board| board.ended(JOB));
+        assert!(waits.hears_early().is_none(), "nothing has ended yet");
+        board.note_late("too late".into(), None);
+        board.is_out(CpuId(1));
+        board.leave_behind(Vec::new());
+        let wreck = |why| match why {
+            Err(Error::Kernel(wreck)) => wreck,
+            other => panic!("a CPU is heard after the end: {other:?}"),
+        };
+        let first = wreck(waits.hears());
+        assert_eq!(first.why, "too late");
+        assert_eq!(first.left_behind, [CpuId(0)], "nobody says which CPU");
+
+        let end = End {
+            how: How::Exited,
+            code: 3,
+        };
+        for news in [News::Loaded, News::Ended(end)] {
+            assert_eq!(board.report(JOB, news).unwrap(), TAKEN);
+        }
+        let later = wreck(board.ended(JOB));
+        assert!(Arc::ptr_eq(&first, &later), "the end has changed");
+        assert!(board.one_has_left());
+        assert!(!board.one_has_left());
+        board.end(None, Vec::new());
+        let last = wreck(board.ended(JOB));
+        assert!(Arc::ptr_eq(&first, &last), "the end has changed");
+    }
+    /// The clock's thread is in the embedder's code and stays there. Whoever has time waits for it, and after that nobody does.
+    #[test]
+    fn a_clock_that_hangs_holds_up_nobody() {
+        let board = board();
+        let clock = ClockIsHere::new(board.clone());
+        let forever = Waits::new(&board, |board| board.clock_has_gone(Until::DONE));
+        assert!(forever.hears_early().is_none(), "it's still there");
+        let short = Duration::from_millis(50);
+        let gives_up = Waits::new(&board, move |board| {
+            board.clock_has_gone(Until::after(short))
+        });
+        assert!(!gives_up.hears(), "it hasn't gone");
+        assert!(!forever.hears(), "it hasn't gone");
+        assert!(!board.clock_has_gone(Until::DONE));
+        drop(clock);
+        assert!(board.clock_has_gone(Until::DONE));
     }
 
     /// The last CPU's thread panics before it has told anybody.

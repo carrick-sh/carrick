@@ -19,7 +19,7 @@ use carrick_ladder::{
     look_cost::{Beat, Rate},
     native::RecordStatus,
     programs::{MEASURED, TIMED, Timed},
-    run::{launch_timed, status},
+    run::{ANSWERS, launch_timed, status},
     times::MEMORY,
 };
 use carrick_look::{
@@ -222,7 +222,7 @@ fn once(asked: &Asked, image: &KernelImage<'_>, names: &Names) -> Fails<Sums> {
         None => None,
     };
     // Only then has every CPU answered that was in the middle of it.
-    machine.shutdown(Duration::ZERO)?;
+    machine.shutdown(Duration::ZERO, ANSWERS.time())?;
     let end = status(output.end);
     if end != RecordStatus::Exited(0) {
         return Err(format!("the program ended with {end:?}").into());

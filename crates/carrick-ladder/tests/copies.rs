@@ -603,7 +603,7 @@ mod on_carrick {
     use carrick_bare::{HangLimit, alone, build_kernel};
     use carrick_ladder::{
         programs::{ASKS, TargetArch, committed_bytes},
-        run::{launch_file, parsed, watched},
+        run::{ANSWERS, launch_file, parsed, watched},
     };
     use carrick_wire::{Count, How};
     use std::time::Duration;
@@ -636,7 +636,7 @@ mod on_carrick {
                     (output.end.how, output.stdout.bytes.len()),
                     (How::Exited, len)
                 );
-                let counts = machine.shutdown_counted(Duration::ZERO);
+                let counts = machine.shutdown_counted(Duration::ZERO, ANSWERS.time());
                 counts.expect("the CPU halts").kernel[Count::Copy as usize]
             };
             let nothing = life(0);

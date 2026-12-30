@@ -2039,7 +2039,7 @@ impl PlayRunner {
                         if killed.is_err()
                             && let Some(m) = &self.machine
                         {
-                            let _ = m.give_up();
+                            let _ = m.give_up(ANSWERS.time());
                         }
                         let res = end_rx
                             .recv()
@@ -2066,7 +2066,7 @@ impl PlayRunner {
 
             if Instant::now() >= safety_deadline {
                 if let Some(m) = self.machine.take() {
-                    let _ = m.give_up();
+                    let _ = m.give_up(ANSWERS.time());
                 }
                 let _ = waiter.join();
                 let _ = reader.join();
@@ -2081,7 +2081,7 @@ impl PlayRunner {
 impl Drop for PlayRunner {
     fn drop(&mut self) {
         if let Some(m) = self.machine.take() {
-            let _ = m.shutdown(Duration::from_secs(2));
+            let _ = m.shutdown(Duration::from_secs(2), ANSWERS.time());
         }
     }
 }

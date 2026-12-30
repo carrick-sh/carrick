@@ -10,7 +10,7 @@ use carrick_bare::HangLimit;
 use carrick_ladder::{
     native::compare_run,
     programs::named,
-    run::{on_carrick, on_linux, watched},
+    run::{ANSWERS, on_carrick, on_linux, watched},
 };
 use carrick_linux::Features;
 use std::{
@@ -110,7 +110,9 @@ fn a_kernel_file_from_elsewhere() {
         let did = on_carrick(&machine, Features::default(), hello).expect("it runs");
         let record = on_linux(hello);
         compare_run(&record, &record.kernel, &did).expect("as on Linux");
-        machine.shutdown(Duration::ZERO).expect("every CPU halts")
+        machine
+            .shutdown(Duration::ZERO, ANSWERS.time())
+            .expect("every CPU halts")
     })
 }
 
