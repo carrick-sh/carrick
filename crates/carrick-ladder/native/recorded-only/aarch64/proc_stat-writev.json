@@ -1,0 +1,33 @@
+{
+  "program": "proc_stat",
+  "arch": "aarch64",
+  "program_sha256": "73ffa7ac661081547e24d93f40b1d7a2723f3aecc63f9e46f4ef94f806e06a60",
+  "args": [
+    "writev"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 599,
+  "stdout_sha256": "c924a0003b14863d861b1659f3b61b2c3537dbfee80338cfaef734775cb50272",
+  "stdout": "O_RDONLY /proc/self/stat\n  open_ok 1\n  write valid -9\n  write bad_buf -9\n  writev valid -9\n  writev bad_iov -9\n  writev bad_piece -9\n  writev zero_cnt -9\n  writev neg_cnt -9\n  writev huge_cnt -9\nO_WRONLY /proc/self/stat\n  open_ok 1\n  write valid -22\n  write bad_buf -22\n  writev valid -22\n  writev bad_iov -22\n  writev bad_piece -22\n  writev zero_cnt -22\n  writev neg_cnt -22\n  writev huge_cnt -22\nO_RDWR /proc/self/stat\n  open_ok 1\n  write valid -22\n  write bad_buf -22\n  writev valid -22\n  writev bad_iov -22\n  writev bad_piece -22\n  writev zero_cnt -22\n  writev neg_cnt -22\n  writev huge_cnt -22\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "0bb38b758074b2cd2d7262a2a8085483b4884b37997ad7143f1f42eb34905f5a",
+    "noticed": [
+      56,
+      57,
+      64,
+      66
+    ],
+    "unnoticed": []
+  }
+}
