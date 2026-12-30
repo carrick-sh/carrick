@@ -12,7 +12,7 @@ pub const PROGRAM: Program = Program::manual(
             ..Facts::of(Case::plain("getitimer"))
         },
         Facts {
-            due: Due::With(Slice(5)),
+            due: Due::AlreadyIn(Slice(5)),
             otherwise_on_arm64: Some("it asks for calls that only x86-64 has"),
             ..Facts::of(Case {
                 name: "getitimer-alarm",
@@ -21,7 +21,11 @@ pub const PROGRAM: Program = Program::manual(
             })
         },
         Facts {
-            due: Due::With(Slice(5)),
+            due: Due::AlreadyIn(Slice(5)),
+            after: After::ends(
+                &[exits(0), exits(1)],
+                "its last child is there to be ended by an alarm, and it only says how that one has ended",
+            ),
             ..Facts::of(Case {
                 name: "getitimer-ends",
                 args: &["ends"],

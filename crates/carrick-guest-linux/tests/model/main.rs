@@ -12,7 +12,8 @@
 //! | a process stops, beside whatever else its threads do (`SLICE5.md` 5.5) | `stops.rs` |
 //! | an alarm that rings, beside whoever sets it, hears it or ends (`SLICE5.md` 5.8) | `timers.rs` |
 //! | a table of descriptors, beside a close, a call that has the file, and a fork's copy (`SLICE4.md` 4.14) | `open_files.rs` |
-//! | who hears of a signal that threads wait for, before its code (`SLICE5.md` 5.4) | `signals.rs` |
+//! | who hears of a signal that threads wait for, with the library's table and a process that is a sketch (`SLICE5.md` 5.4) | `signals.rs` |
+//! | a pipe's end, beside a close, a kill, a pause and somebody who only watches (#5219) | `pipe.rs` |
 //! | a call that sleeps at a number, beside the wall clock's alert, and beside a thread that dies with a lock (`SLICE4.md` 4.5) | `futexes.rs` |
 //! | somebody polls an eventfd, beside a reader, a writer and a kill (`SLICE5.md` 5.6) | `counters.rs` |
 //!
@@ -37,6 +38,7 @@ mod signal;
 mod signals;
 mod stops;
 mod timers;
+#[path = "../../src/signal/told.rs"]
 mod told;
 use carrick_kernel::model::{machine, platform};
 use instead::{fewer_in_the_model, tests_beside, wrong};

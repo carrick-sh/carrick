@@ -1,7 +1,7 @@
 {
   "program": "getitimer_again",
   "arch": "x86_64",
-  "program_sha256": "3bebbe9605e2658fc3d383b74d48d992bca2f15370deea3ccdd64f59746ad8af",
+  "program_sha256": "ce3d8e987bae2ce63c2332127c7ff032961de5852b79f9b9755f5e069a459b8a",
   "kernel": "7.0.0-1020-azure",
   "taken": {
     "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
@@ -11,14 +11,14 @@
     "kind": "exited",
     "code": 0
   },
-  "stdout_bytes": 794,
-  "stdout_sha256": "d3987f9c908a0be69c5b77b4c2fa56d117bf6c1079b097318fe4d2ed3463fcb2",
-  "stdout": "SIGALRM waits, and then it's ignored, so it's gone\n  waiting are 0\n  from now on it has a handler, and nothing is blocked\n  the handler runs within a hundred times 0\n    the timer stands still 1\n  the timer is set once more\n  the handler runs within a hundred times 1\n    the timer stands still 0\nSIGALRM is ignored as it comes, and has a handler after that\n  the handler runs within a hundred times 0\n    the timer stands still 1\n  now one comes for this thread alone\n  the handler runs within a hundred times 0\n    the timer stands still 1\n  now one comes for the process\n  the handler runs within a hundred times 1\n    the timer stands still 0\na process stands still for a hundred times\n  so many handlers run meanwhile 0\n  it goes on, and the timer comes again and again 1\n  it ends with 9\n",
+  "stdout_bytes": 1580,
+  "stdout_sha256": "99d38e0a3087e1dea84f318a3d297eb3b70af39ead0f48a997612c00ed33c177",
+  "stdout": "SIGALRM waits, and then it's ignored, so it's gone\n  waiting are 0\n  from now on it has a handler, and nothing is blocked\n  the handler runs within a hundred times 0\n    the timer stands still 1\n  the timer is set once more\n  the handler runs within a hundred times 1\n    the timer stands still 0\nSIGALRM is ignored as it comes, and has a handler after that\n  the handler runs within a hundred times 0\n    the timer stands still 1\n  now one comes for this thread alone\n  the handler runs within a hundred times 0\n    the timer stands still 1\n  now one comes for the process\n  the handler runs within a hundred times 1\n    the timer stands still 0\nSIGALRM is held back, and a call takes it\n  a call takes 14\n  a call takes 14\n  a call takes 14\n  a call takes 14\n    the timer goes on 1\nthe same, and it's ignored\n  a call takes 14\n  a call takes 14\n  a call takes 14\n  a call takes 14\n    the timer goes on 1\nSIGALRM is ignored and held back, and then it's let through\n    the timer goes on 0\n  now it's let through\n    the timer goes on 1\nit's ignored as it comes\n    the timer goes on 0\n  a handler hears another signal\n    the timer goes on 0\n  a call takes a SIGALRM for this thread alone\n    it is 14\n    the timer goes on 0\n  a call takes one for the process\n    it is 14\n    the timer goes on 1\na timer comes again after 1,099,511,627,776 seconds\n  the timer says that these are seconds: 9223372036\n    and microseconds 854775\na process stands still for a hundred times\n  so many handlers run meanwhile 0\n  it goes on, and the timer comes again and again 1\n  it ends with 9\n",
   "stderr_bytes": 0,
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "f0ae71e00060cfc4c419a444cafd7d5f0f6552f5bf1fd4abe18bcb1acadef05a",
+    "by_sha256": "7f6d99a01a59adc9f057287429e30e4b682f700abca4c411680e8df9d97afe66",
     "noticed": [
       1,
       9,
@@ -32,6 +32,7 @@
       61,
       62,
       127,
+      128,
       186,
       200,
       228,
