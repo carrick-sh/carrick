@@ -514,6 +514,8 @@ carrick_wire::mistakes! {
     /// One round of the drain list, without what the errands added.
     DrainsOnce => ["carrick-sync model::objects::many::object_before_idle"
         says "O7: a CPU went on with something left to do"];
+    /// A CPU has said nothing yet of what comes at the end of its list. Nobody notices, because no errand is left.
+    OnlyErrandsAreOnTheWay => ["carrick-sync a_list_is_over_once_its_end_has_come" says "its end has yet to come"];
     /// Whoever wants to know when the list is empty hears it before the first errand has run.
     TheEndComesFirst => ["carrick-ladder a_touch_waits_for_an_unmap"
         says "no memory, and some was on its way back"];

@@ -1012,11 +1012,20 @@ Nobody has chosen these for good. Don't rely on them.
 - **`/proc/<pid>/exe` and `/proc/self/exe`.**
   Reports a symlink (`0o120777`, size `0`) to the resolved canonical path of the running ELF executable (inherited across `fork`, shared under `CLONE_VM`, updated on `execve`, and cleared when a process ends so `lstat` succeeds while `readlink`/`stat`/`open` return `ENOENT`). Following the link (`stat`, `open`, `execve`) resolves that stored path name rather than keeping a handle to the original file, so it opens whatever currently has that name; this is accurate while container images are read-only, and will need to keep the file itself once files can be renamed, removed, or mounted over (slice 6). If the canonical path exceeds 4,096 bytes, `execve` still succeeds and reading the link returns `ENAMETOOLONG`. Once a process's first thread has ended while sibling threads still live, reading `/proc/<pid>/exe` returns `ENOENT` (or `EACCES` for an undumpable process from another process). Who may read another process's link goes by the same rule as `get_robust_list` and `/proc/<pid>/syscall`, returning `EACCES` on `readlink`/`stat`/`open` (including for an undumpable zombie). `/proc/<pid>/task/<tid>/exe` is not exposed yet. Nobody has recorded a renamed or removed executable yet because our test containers run with a read-only root until writable filesystems arrive in slice 6.
 
+- **`/proc/<pid>/status` and `/proc/<pid>/task/<tid>/status`.**
+  Reports mode `0o100444` and size `0`, emitting only the lines currently read by tests and probes: `Name` (escaping `\n` as `\n` and `\` as `\\`, leaving all other bytes verbatim as on Linux), `State` (`R (running)`, `S (sleeping)`, `Z (zombie)`), `Tgid`, `Pid`, `PPid`, `Threads`, `SigPnd`, `ShdPnd`, `SigBlk`, `SigIgn`, and `SigCgt`. Every other line of `proc_pid_status(5)` (`Uid`/`Gid`, `Vm*`, `Cap*`, `Cpus_allowed`, `Seccomp`, etc.) is omitted until its subsystem exists. A zombie process or exited leader keeps `ShdPnd`, `SigBlk`, `SigIgn`, and `SigCgt`, while `SigPnd` is `0` (matching Linux 7.0; Linux 6.12 keeps `SigPnd`, recorded in `proc_status-linux-6.12.json`). While a thread sleeps in `rt_sigtimedwait(2)` (piece 5.4), Linux clears the signals being waited for from `SigBlk` (`proc_status-sigtimedwait` records this).
+
+- **`/proc/<pid>/comm` and `/proc/<pid>/task/<tid>/comm`.**
+  Reports mode `0o100644` and size `0`. Reading returns `<name>\n` (matching `PR_GET_NAME`). Writing is allowed only for threads of the caller's own process (another process gets `EINVAL`), copies up to 15 bytes verbatim without stripping a trailing `\n` (matching Linux 7.0's `proc_comm` record), and returns the full requested write length.
+
 ## Missing, and often wanted
 
 - **Files that can be written.** A program can read the files of its image, and can't write any or
-  make a new one. Only `/proc/self`, `/proc/<pid>/exe`, `/proc/<pid>/stat`, `/proc/<pid>/syscall`,
-  `/proc/<pid>/task`, `/proc/<pid>/task/<tid>/stat`, and `/proc/<pid>/task/<tid>/syscall` exist
+  make a new one (except `/proc/<pid>/comm` and `/proc/<pid>/task/<tid>/comm` for its own process).
+  Only `/proc/self`, `/proc/<pid>/exe`, `/proc/<pid>/stat`, `/proc/<pid>/status`, `/proc/<pid>/comm`,
+  `/proc/<pid>/syscall`, `/proc/<pid>/task`, `/proc/<pid>/task/<tid>/stat`,
+  `/proc/<pid>/task/<tid>/status`, `/proc/<pid>/task/<tid>/comm`, and `/proc/<pid>/task/<tid>/syscall`
+  exist
   under `/proc`, and nothing can be put into `/tmp`.
 
 - **Shared memory with a name.** A program shares memory only with its children. There is no

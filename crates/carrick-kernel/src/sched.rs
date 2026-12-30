@@ -452,6 +452,9 @@ impl<A: Arch> Sys for Real<A> {
     }
     /// With the bell: an errand may have started something at the host, and this CPU may sleep right after its answer.
     fn drains(at: &mut At<'_, Drain>) {
+        if wrong!(AnAnswerRingsForNobody) {
+            return crate::drain::drain_quietly::<Self>(at);
+        }
         drain_here::<Self>(at)
     }
     fn count(what: Count) {

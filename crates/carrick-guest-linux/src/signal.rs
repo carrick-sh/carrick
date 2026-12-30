@@ -37,7 +37,8 @@ pub(crate) use deliver::{on_the_way_out, rt_sigreturn};
 pub(crate) use state::{
     AtMost, AtWork, Brings, Budget, ForThread, FromAChild, ItsPlace, ItsWork, Message, Needs,
     NotSent, Nth, Numbered, OfAHalt, OfProcess, Rest, RestOfSigchld, Sender, Sent, SentToMany,
-    StillCounts, ThreadPlace, To, Whose, goes_on_at_once, others_go_first, until_a_signal,
+    SignalMasks, StillCounts, ThreadPlace, To, Whose, goes_on_at_once, others_go_first,
+    until_a_signal,
 };
 pub(crate) use way_back::{counts, maps};
 

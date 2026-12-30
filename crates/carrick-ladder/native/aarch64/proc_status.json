@@ -1,0 +1,41 @@
+{
+  "program": "proc_status",
+  "arch": "aarch64",
+  "program_sha256": "3c27373480b62ecd29ea1db010c789609ccd72075f6f719658206a4019b27e34",
+  "kernel": "7.0.0-1020-azure",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 1769,
+  "stdout_sha256": "79223904981c6a75ff1aeb30f29ab3fd10a49c8d911cb56a84ec62b419c7125e",
+  "stdout": "self /proc/self/status\n  mode 33060\n  size 0\n  Name:\tstatus_main\n  State:\tR (running)\n  Tgid:\tdiff 0\n  Pid:\tdiff 0\n  Threads:\t1\n  second read 0\n  lseek 0 0\n  after lseek Name:\tstatus_main\n  after lseek State:\tR (running)\nsignal masks on self\n  SigPnd:\t0x0000000000000800\n  ShdPnd:\t0x0000000000002000\n  SigBlk:\t0x0000000000002a00\n  SigIgn:\t0x0000000000000200\n  SigCgt:\t0x0000000000000800\nsleeping sibling thread\n  leader Threads:\t2\n  task/tid Name:\tsib_status\n  task/tid State:\tS (sleeping)\n  task/tid Tgid:\tdiff 0\n  task/tid Pid:\tdiff 0\n  task/tid Threads:\t2\n  /proc/tid Name:\tsib_status\n  /proc/tid State:\tS (sleeping)\n  /proc/tid Tgid:\tdiff 0\n  /proc/tid Pid:\tdiff 0\n  after exit open task/tid -2\n  after exit open /proc/tid -2\n  after exit leader Threads:\t1\nescaped name in status\n  bytes 1..15 Name:\t0102030405060708095c6e0b0c0d0e0f\n  bytes 1..15 State:\tR (running)\n  bytes 16..30 Name:\t101112131415161718191a1b1c1d1e\n  bytes 16..30 State:\tR (running)\n  bytes 31,bs,127,nl Name:\t1f5c5c7f615c6e625c5c63\n  bytes 31,bs,127,nl State:\tR (running)\nsleeping child in sigsuspend\n  Name:\tsuspend_kid\n  State:\tS (sleeping)\n  SigPnd:\t0x0000000000000200\n  ShdPnd:\t0x0000000000000800\n  SigBlk:\t0x0000000000002a00\n  SigIgn:\t0x0000000000002000\n  SigCgt:\t0x0000000000000800\nzombie child\n  Name:\tzombie_kid\n  State:\tZ (zombie)\n  Tgid:\tdiff 0\n  Pid:\tdiff 0\n  PPid:\tdiff 0\n  Threads:\t1\n  SigPnd:\t0x0000000000000000\n  ShdPnd:\t0x0000000000000800\n  SigBlk:\t0x0000000000000a00\n  SigIgn:\t0x0000000000002000\n  SigCgt:\t0x0000000000000800\n  after reap open -2\nexited leader while sibling lives\n  Name:\tdead_leader\n  State:\tZ (zombie)\n  Threads:\t2\n  SigPnd:\t0x0000000000000000\n  ShdPnd:\t0x0000000000000800\n  SigBlk:\t0x0000000000000a00\n  SigIgn:\t0x0000000000002000\n  SigCgt:\t0x0000000000000800\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "e906a557ca9fba910e2356b8facea86cd0cb88849b765bd1740f29ebdb079b54",
+    "noticed": [
+      56,
+      57,
+      59,
+      62,
+      63,
+      64,
+      80,
+      124,
+      129,
+      131,
+      133,
+      134,
+      135,
+      167,
+      172,
+      178,
+      220,
+      222,
+      260
+    ],
+    "unnoticed": []
+  }
+}
