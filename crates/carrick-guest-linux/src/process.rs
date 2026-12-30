@@ -553,7 +553,6 @@ where
     <S::A as Arch>::Regs: LinuxRegs<Extra = <S::A as Arch>::Extra>,
 {
     regs.answer(().into());
-    let member = &me.process.family.member;
     let child = expects(cx, me, as_a, &told)?;
     let Told {
         to_its_parent,
@@ -569,21 +568,7 @@ where
     let ready = gets_ready(cx, me, &child, its, regs, pointer, as_a);
     let ready = match ready {
         Ok(ready) => ready,
-        Err(why) => {
-            let is_refused = matches!(why, Early::Refused(_));
-            let keeps_it = is_refused && wrong!(ARefusedPointerKeepsTheNumber);
-            if !keeps_it && !wrong!(FailedForkKeepsTheNumber) {
-                member.never_comes(&mut cx.at, child)
-            }
-            if wrong!(RefusedForkEndsItsCaller) {
-                cx.process().end(&mut cx.at, carrick_kernel::Kill::Asked)
-            }
-            if wrong!(RefusedForkHasAChild) {
-                // There is memory again.
-                return fork(cx, me).and(Err(Errno::ENOMEM.into()));
-            }
-            return Err(why);
-        }
+        Err(why) => return has_no_child(cx, me, child, why),
     };
     #[cfg(carrick_planted)]
     let mut to_its_parent = to_its_parent;
@@ -615,6 +600,32 @@ where
         }
     }
     Ok(child)
+}
+/// The child never comes, and `why` says what the call answers. It has a number already, and that goes back.
+// In a function of its own, so that a fork that works has no room for this.
+#[inline(never)]
+fn has_no_child<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    child: Unborn<S>,
+    why: Early,
+) -> Result<Pid, Early>
+where
+    <S::A as Arch>::Regs: LinuxRegs<Extra = <S::A as Arch>::Extra>,
+{
+    let is_refused = matches!(why, Early::Refused(_));
+    let keeps_it = is_refused && wrong!(ARefusedPointerKeepsTheNumber);
+    if !keeps_it && !wrong!(FailedForkKeepsTheNumber) {
+        me.process.family.member.never_comes(&mut cx.at, child)
+    }
+    if wrong!(RefusedForkEndsItsCaller) {
+        cx.process().end(&mut cx.at, carrick_kernel::Kill::Asked)
+    }
+    if wrong!(RefusedForkHasAChild) {
+        // There is memory again.
+        return fork(cx, me).and(Err(Errno::ENOMEM.into()));
+    }
+    Err(why)
 }
 fn commit<S: Sys>(
     cx: &mut Cx<'_, S>,

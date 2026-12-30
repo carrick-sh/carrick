@@ -2176,9 +2176,10 @@ impl<S: Sys> Member<S> {
         to: signal::To,
         from: signal::Brings,
     ) -> Result<bool, signal::NotSent> {
+        let whom = whom.into();
         #[cfg(carrick_planted)]
         if wrong!(AKillLooksTwice)
-            && let Whom::One(one) = whom
+            && let OfWhom::These(Whom::One(one)) = whom
             && (self.family.known).with(at, |known, _| known.find(Tid::first_of(one)).is_none())
         {
             return Ok(false);
@@ -2186,7 +2187,6 @@ impl<S: Sys> Member<S> {
         let highest = must(Pid::new(HIGHEST), IS_A_NUMBER);
         let mut anybody = false;
         let mut means = None;
-        let whom = whom.into();
         let most = match whom {
             OfWhom::These(Whom::One(_)) | OfWhom::ThisOne(..) => signal::AtMost::One,
             OfWhom::These(Whom::OwnGroup | Whom::Everybody | Whom::Group(_)) => {
