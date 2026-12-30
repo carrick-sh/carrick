@@ -870,9 +870,6 @@ Nobody has chosen these for good. Don't rely on them.
   After a mistake about memory, the two lowest bits of the syndrome in a handler's context say that. For a page of the program's own the number can be another one than on Linux. There it isn't the same each time either: in one run of a program, Linux 7.0 said 0, 1 and 3 for the same kind of mistake.
   *Why:* On carrick it's the level at which carrick's own tables end. It depends on which tables a kernel has filled by then, and each does that in its own time.
 
-- **A signal that stops a process whose group is orphaned.**
-  SIGTSTP, SIGTTIN and SIGTTOU stop it, as SIGSTOP does. On Linux they do nothing there. And if a group becomes orphaned while one of its processes stands, nobody gets SIGHUP and SIGCONT for that *(record: `orphaned_group`)*.
-
 - **What a child has used that has stopped or goes on.**
   `wait4` and `waitid` have the news, and every number in the `rusage` is 0. The man page promises what the child has used so far. Once it has ended, all of it is there.
 
