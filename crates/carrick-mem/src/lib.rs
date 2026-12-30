@@ -38,7 +38,7 @@ pub use transfer::*;
 
 use carrick_arch::{Arch, Pages};
 use carrick_sync::{At, ChangeL, Current, Drain, Platform};
-use carrick_wire::{Count, Doing, Noted};
+use carrick_wire::{Count, Doing, Noted, Ticks};
 use core::sync::atomic::Ordering::SeqCst;
 
 /// The one parameter of everything above `carrick-sync`: the machine underneath.
@@ -129,6 +129,11 @@ pub trait Sys: Platform {
     /// Bare: the bits of that word.
     fn take_pending() -> u32 {
         Self::A::cpu().pending.swap(0, SeqCst)
+    }
+    /// If this CPU has a thread of a process and somebody waits for how much that uses, it looks how much that is, and rings. Says when it looks
+    /// again. A model's machine has no such time of its own.
+    fn looks_at_the_work(_: &mut At<'_, Drain>) -> Option<Ticks> {
+        None
     }
     /// Called between releasing `HeapL` after a [`Pocket`] refill and storing the remaining frames
     /// in the CPU's pocket, so the loom model can force the mid-refill interleaving.

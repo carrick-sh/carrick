@@ -12,7 +12,7 @@ use crate::{
     sched::{
         CpuSet, Desk, Lengths, Moved, OfEachCpu, Real, RunQueue, SLICE, allowed, cpus, give_way,
         hurry, inherits, last_usage, leaves, may_run, out_if_alone, prepare, restrict, restrict_me,
-        runs_here, usage, usage_here, usage_of,
+        runs_here, sets_goal, usage, usage_here, usage_of,
     },
     time::Times,
     worked::{Account, Usage},
@@ -20,8 +20,8 @@ use crate::{
 use carrick_arch::{Arch, CpuId, Frame, Gpa, KernelStack, PAGE, Ticks};
 use carrick_mem::{Memory, PocketSize, Pool, Pooled, Ref, Sys, TakeError};
 use carrick_sync::{
-    Apart, At, ChangeL, CpuL, Current, Drain, Gate, Law, Level, Locked, MembersL, ObjectL,
-    SpinLock, Top,
+    Apart, AskFor, At, ChangeL, Counts, CpuL, Current, Drain, Gate, Law, Level, Locked, MembersL,
+    ObjectL, SpinLock, TimerL, Top,
 };
 use carrick_wire::{
     BootRecord, CrashRecord, KERNEL_NEEDS, MAX_CPUS, Out, Seed, SlotTable, ThreadMap, WallClock,
@@ -176,6 +176,8 @@ pub(crate) struct Scheduler<S: Sys> {
     pub(crate) usage_of: fn(&S::Seat, &mut At<'_, Drain>) -> Usage,
     pub(crate) usage_here: fn() -> Usage,
     pub(crate) last_usage: fn(&Account, &mut At<'_, Drain>) -> Usage,
+    /// See [`bells::sets`](crate::bells::sets).
+    pub(crate) sets_goal: fn(&Account, Counts, AskFor, &mut At<'_, TimerL>),
     #[cfg(carrick_planted)]
     pub(crate) turns_for_nothing: fn(&mut At<'_, Top>, u32),
     pub(crate) hurry: fn(&S::Seat, &mut At<'_, MembersL>),
@@ -223,6 +225,7 @@ impl<A: Arch> Real<A> {
         usage_of: usage_of::<A>,
         usage_here: usage_here::<A>,
         last_usage: last_usage::<A>,
+        sets_goal: sets_goal::<A>,
         #[cfg(carrick_planted)]
         turns_for_nothing: crate::sched::turns_for_nothing::<A>,
         hurry: hurry::<A>,

@@ -1,0 +1,15 @@
+//! What can go wrong in `bells.rs`, and who notices.
+carrick_wire::mistakes! {
+    /// Somebody asks to hear of a time, and only notes it. The CPU that runs the process has no time to look, and nobody tells it.
+    AGoalIsOnlyNoted => ["carrick-kernel model::bells::somebody_asks_beside_a_turn" says "a CPU works on, and never looks again"];
+    /// A CPU rings, and sets the next goal without a word. Another one has looked meanwhile, and found none.
+    ARingSetsItsGoalUnsaid => ["carrick-kernel model::bells::two_work_and_two_times_come" says "a CPU works on, and never looks again"];
+    /// A CPU rings and leaves the goal where it is. So every other CPU rings for it too, again and again.
+    EachCpuRings => ["carrick-kernel model::bells::two_work_and_two_times_come" says "the goal stays at a time that is over"];
+    /// The goal goes away after the gate was looked at, and with it the one of somebody who has just enrolled.
+    TheGoalIsTakenAfterTheLook => ["carrick-kernel model::bells::somebody_asks_beside_a_ring" says "somebody waits, and there is no goal"];
+    /// Two ask at one moment, and the later time is the last word.
+    TheLastGoalCounts => ["carrick-kernel model::bells::two_ask_at_once" says "the goal is later than the first time"];
+    /// A CPU reckons with the threads that work now. One that works alone looks late if another one has joined and left meanwhile.
+    ALookGoesByWhoRunsNow => ["carrick-kernel bells::tests::one_that_joins_and_leaves_makes_no_look_late" says "is over by"];
+}

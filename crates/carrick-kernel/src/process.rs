@@ -2,6 +2,7 @@
 use crate::{
     Begin, ClockPage, Container, Cx, Finding, Kernel, Launch, NoMoreStarts, ProcessRole, Program,
     Roles, Spent, ThisCpu, Thread, ThreadId, ThreadRole, Usage,
+    bells::Bells,
     container::Places,
     drain::{drain_here, drain_quietly},
     worked::Account,
@@ -9,8 +10,8 @@ use crate::{
 use carrick_arch::{KernelStack, Pages};
 use carrick_mem::{Held, Map, Note, Pooled, Ref, Space, StillHas, Sys, TakeError, Tally, Vacant};
 use carrick_sync::{
-    At, ContainerL, Current, Drain, Ended, Gate, Killed, Level, Locked, MembersL, ObjectL, Spin,
-    State, Top, Until,
+    At, ContainerL, Counts, Current, Drain, Ended, Gate, Killed, Level, Locked, MembersL, Meter,
+    Node, ObjectL, Observer, Spin, State, Ticks, TimerL, Top, Until,
 };
 use carrick_wire::{Count, End, How, Noted, StartError, check, must, stop, wrong};
 
@@ -51,6 +52,8 @@ pub struct Process<S: Sys> {
     pub(crate) clock: Option<Ref<ClockPage<S>>>,
     /// How long its threads have worked.
     pub(crate) account: Account,
+    /// Who waits until they have worked for so long.
+    pub(crate) bells: Bells<S>,
 }
 
 /// Why anybody else ends a process. That it has exited or made a mistake, only its own program can say.
@@ -127,7 +130,13 @@ impl<S: Sys> Process<S> {
             container,
             clock,
             account: Account::new(),
+            bells: Bells::new(),
         }
+    }
+    /// The node of [`Kernel::enrol_for`] waits for nothing afterwards. Whoever ends a process takes all of them off before its last thread has
+    /// gone: the gate goes with the process.
+    pub fn forgets<H: Level>(&self, at: &mut At<'_, H>, of: Counts, node: &Node<Meter, TimerL, S>) {
+        let _it_was_too_late = self.bells.gate(of).withdraw(at, node);
     }
     /// Anyone who has a `Ref` may. The first one wins, and its code is 0.
     pub fn end<H: Level>(&self, at: &mut At<'_, H>, why: Kill) {
@@ -533,6 +542,24 @@ impl<S: Sys> Kernel<S> {
     /// How long the threads of this process have had a CPU, those too that have gone, and what else is counted of them.
     pub fn used(&self, process: &Process<S>, at: &mut At<'_, Drain>) -> Usage {
         (self.sched.usage)(&process.account, at)
+    }
+    /// The owner hears once this process has used so much. It has a lock around this and around [`Process::forgets`], the same one each time.
+    ///
+    /// A call may come late, as with a [`Timer`](carrick_sync::Timer): the owner looks again at what it waits for.
+    pub fn enrol_for<O: Observer<Meter>, H: Spin>(
+        &self,
+        at: &mut At<'_, H>,
+        process: &Process<S>,
+        owner: &O::Ref,
+        node: fn(&O) -> &Node<Meter, TimerL, S>,
+        of: Counts,
+        when: Ticks,
+    ) {
+        let ask = process
+            .bells
+            .gate(of)
+            .enrol_for::<O, H>(at, owner, node, when);
+        (self.sched.sets_goal)(&process.account, of, ask, &mut at.lend())
     }
     /// All that this process has used, until now. It may have ended.
     pub fn spent(&self, process: &Process<S>, at: &mut At<'_, Drain>) -> Spent {

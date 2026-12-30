@@ -215,6 +215,7 @@ pub fn start_with<const SHIPS: bool>(frames: usize, kinds: Add<Loom<SHIPS>>) {
             usage: |_, _| unreachable!("nobody here asks for the time"),
             usage_of: |_, _| unreachable!("nobody here asks for the time"),
             last_usage: |_, _| unreachable!("nobody here asks for the time"),
+            sets_goal: |_, _, _, _| unreachable!("nobody here asks for the time"),
             usage_here: || unreachable!("nobody here asks for the time"),
             #[cfg(carrick_planted)]
             turns_for_nothing: |_, _| unreachable!("nobody here has a turn to give"),

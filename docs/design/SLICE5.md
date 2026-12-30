@@ -966,14 +966,14 @@ The order is the signals' lock, a gate's (as a clock's), and the run queue's inn
 | What happens | Who does it | How |
 |---|---|---|
 | Somebody asks for a time | the caller | It enrols, and then **sets the goal**: in one hold of the run queue's lock the goal becomes the *lesser* of itself and the new time, and if that changes it, the CPUs that run this process are read. Each of those gets a nudge, the caller's own too |
-| A CPU gets a thread, or keeps it after a look at the queue | that CPU, in the hold in which it does so | If there is a goal, it reckons when to look: below. Without a goal that's one more word to read, and no process has one unless it asked |
+| A CPU gets a thread, or keeps it after a look at the queue | that CPU, before the thread goes on, and after the hold in which it got it | If there is a goal, it reckons when to look: below. Without a goal that's one more word to read, and no process has one unless it asked |
 | The CPU's time to look has come | that CPU, in `catch_up` | In one hold it asks what is used. Not enough yet: it reckons again. Enough: it **takes the goal away**, and so only one CPU rings |
 | It rings | the same CPU, without that lock | It moves the gate on to what is used, which grants all whose time has come. Then it sets the goal to the gate's next time, exactly as above: **with a nudge for each CPU that runs the process** |
 | A timer is granted | the drain point, as in layer a | It takes the family's lock and the signals', and looks at the state again. It sends the signal, code 128, and enrols again **in the same hold** |
 
 **Why no ring is lost.** The goal is taken *before* the gate is looked at, and set *after* the enrolling. Whoever enrols before the look is seen by it. Whoever enrols after it sets the goal behind the taking, so it stays. The goal can be too early, and that costs one look. It's never too late, because outside of the taking it only goes down. It's the rule of a CPU's alarm, once more.
 
-**Why no CPU is overlooked.** The goal and the set of CPUs are in the same lock. A CPU that gets a thread later finds the goal there. One that has a thread already is in the set and gets the nudge. If its thread leaves before that comes, the nudge finds nothing to do.
+**Why no CPU is overlooked.** The goal and the set of CPUs are in the same lock. A CPU that gets a thread later finds the goal there: it looks after that hold. One that has a thread already is in the set and gets the nudge. If its thread leaves before that comes, the nudge finds nothing to do.
 
 **While a CPU rings there is no goal.** Another CPU may look just then, or get a thread. It finds none, and sets itself no time. That's right only because whoever sets the next goal nudges it. Without that nudge, the thread of the CPU that rang goes to sleep, the other one computes for ever, and nobody looks. So setting a goal is one function with the nudge in it, for whoever asks and for whoever rings.
 
@@ -1005,7 +1005,7 @@ The order is the signals' lock, a gate's (as a clock's), and the run queue's inn
 | 2 | A thread gets a CPU just as the goal is set | It finds the goal, or is in the set | `ACpuTakesAThreadWithoutItsGoal` |
 | 3 | Somebody asks for an earlier time as a CPU rings | The goal is taken before the look | `TheGoalIsTakenAfterTheLook` |
 | 4 | Two ask at once, the later time last | The lesser stays | `TheLastGoalCounts` |
-| 5 | Two CPUs find that it's enough | One rings | `EachCpuRings` |
+| 5 | Two CPUs find that it's enough | One takes the goal and rings | `EachCpuRings` |
 | 6 | A thread joins and leaves again | The look isn't late | `ALookGoesByWhoRunsNow` |
 | 7 | It rings as `setitimer` sets a later time, or as the process ends | The state is looked at again, as in layer a | `AnOldTimeRings`, for these too |
 | 8 | Everybody sleeps, and one of them by CPU time, or an `ITIMER_PROF` is set | Nobody works, so it never rings. The idle check hears of it as somebody who waits, and never as a hope: a machine with nothing else to wait for is stuck, and says so | `UsedTimeIsAHope`, with a test where everybody sleeps and only such a timer is set |

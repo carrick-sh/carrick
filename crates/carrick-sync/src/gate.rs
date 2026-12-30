@@ -22,6 +22,8 @@ use core::{
 
 #[cfg(test)]
 pub(crate) mod looks;
+mod meter;
+pub use meter::*;
 
 /// Whether a gate's queue still holds any waiter when a hold ends.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
