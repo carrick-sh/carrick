@@ -58,7 +58,7 @@ fn each_scenario_ends_as_on_linux() {
     carrick_bare::alone(HANGS * 2, || {
         let machine = Stressed::new(2);
         // Those that run a new program come last. Whatever is wrong with a call shows there too, and says less.
-        for scenario in ["S6", "S1", "S5", "S9", "S2"] {
+        for scenario in ["S8", "S3", "S6", "S1", "S5", "S9", "S2"] {
             machine.plays(&["1", "12", "4", scenario].map(String::from));
             machine.has_all_back()
         }
