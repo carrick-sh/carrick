@@ -511,7 +511,10 @@ fn watch<'a, S: Sys>(
         What::Reading(end) => end.watch(me, counts).map(Either::This),
         What::Writing(end) => end.watch(me, counts).map(Either::This),
         What::Counter(counter) => (eventfd::to_see(counts))
-            .map(|sees| Either::That(Either::That(counter.watch(me, sees)))),
+            .map(|sees| Either::That(Either::That(Either::This(counter.watch(me, sees))))),
+        What::Timer(bell) => counts
+            .has(PollEvent::IN)
+            .then(|| Either::That(Either::That(Either::That(bell.watch(me))))),
         What::Input(from)
             if bytes.only(counts) != PollEvents::NONE || wrong!(AnyPollOfAnInputWaits) =>
         {

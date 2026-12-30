@@ -89,7 +89,6 @@ const LATER: &[(libc::c_long, &str)] = &[
     (libc::SYS_sync_file_range, "sync_file_range"),
     (libc::SYS_tee, "tee"),
     (libc::SYS_timer_create, "timer_create"),
-    (libc::SYS_timerfd_create, "timerfd_create"),
     (libc::SYS_umount2, "umount2"),
     (libc::SYS_unlinkat, "unlinkat"),
     (libc::SYS_unshare, "unshare"),

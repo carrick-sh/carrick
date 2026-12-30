@@ -315,7 +315,8 @@ pub(crate) fn pread64<S: Sys>(
     | What::Output(_)
     | What::Reading(_)
     | What::Writing(_)
-    | What::Counter(_) = open.what()
+    | What::Counter(_)
+    | What::Timer(_) = open.what()
     {
         return Err(Errno::ESPIPE.into());
     }
@@ -334,6 +335,7 @@ pub(crate) fn pread64<S: Sys>(
         | What::Reading(_)
         | What::Writing(_)
         | What::Counter(_)
+        | What::Timer(_)
         | What::Place(_) => {
             return Err(Early::Unwritten);
         }
@@ -426,6 +428,8 @@ pub(crate) fn lseek<S: Sys>(
     match open.what() {
         // An eventfd has no places either, as `pread64` says of it. But it's 0 for every place, and no error.
         What::Null(_) | What::Counter(_) => Ok(Position::START),
+        // Nobody has asked Linux yet.
+        What::Timer(_) => Err(Early::Unwritten),
         What::Input(_) | What::Output(_) | What::Reading(_) | What::Writing(_) | What::Place(_) => {
             Err(Errno::ESPIPE.into())
         }

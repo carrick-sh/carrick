@@ -76,6 +76,7 @@ pub const LANES: &[Lane] = &[
             "carrick_oci",
             "carrick_pack",
             "carrick_guest_linux::attributes",
+            "carrick_guest_linux::bell",
             "carrick_guest_linux::counter",
             "carrick_guest_linux::descriptors",
             "carrick_guest_linux::eventfd",

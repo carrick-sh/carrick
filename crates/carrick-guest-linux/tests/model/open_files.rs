@@ -18,7 +18,7 @@ use std::{boxed::Box, cell::Cell};
 #[path = "../../src/descriptors.rs"]
 #[expect(dead_code, reason = "the scenarios only open, close, look up and copy")]
 mod descriptors;
-use super::counters::counter;
+use super::{bells::bell, counters::counter};
 use around::{node, pipe, signal};
 #[cfg(carrick_planted)]
 use node::Attr;

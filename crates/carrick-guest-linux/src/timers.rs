@@ -3,16 +3,23 @@
 //! Each declaration has its call's arguments in the order of its man page. What an alarm does when its time has come is with the signals.
 use crate::{
     Place, PlaceOrNull,
-    args::NotYet,
+    args::not_copied,
     arguments,
+    bell::{Bell, SetTo},
+    descriptors::{FileFlags, OpenFile, What},
     family::Member,
+    files,
     linux::{Early, LinuxThread},
-    signal::{AtWork, ItsWork},
+    signal::{AtWork, Cut, ItsWork, waits},
 };
-use carrick_kernel::Cx;
-use carrick_linux_abi::{AlarmIn, AlarmLeft, Answer, Errno, Interval, IntervalTimer, ItimerVal};
-use carrick_mem::Sys;
+use carrick_kernel::{Cx, Moment};
+use carrick_linux_abi::{
+    Access, AlarmIn, AlarmLeft, ByteCount, ClockId, Errno, Fd, Interval, IntervalTimer, ItimerSpec,
+    ItimerVal, SleepTime, TimerCount, TimerFdFlags, TimerFdTime,
+};
+use carrick_mem::{Ref, Sys, Transfer, UserRange};
 use carrick_sync::WhichWork;
+use carrick_wire::sent;
 use core::time::Duration;
 
 arguments! {
@@ -119,27 +126,137 @@ pub(crate) fn getitimer<S: Sys>(
     };
     Ok(to.read().put(cx, now.into())?)
 }
-/// timerfd_create(2).
+arguments! {
+    pub(crate) struct TimerfdCreateArgs {
+        clock: ClockId | EINVAL,
+        flags: TimerFdFlags | EINVAL,
+    }
+    pub(crate) struct TimerfdSettimeArgs {
+        fd: Fd | EBADF,
+        flags: TimerFdTime | EINVAL,
+        new: Place<ItimerSpec>,
+        old: PlaceOrNull<ItimerSpec>,
+    }
+    pub(crate) struct TimerfdGettimeArgs {
+        fd: Fd | EBADF,
+        to: Place<ItimerSpec>,
+    }
+}
+/// timerfd_create(2). Linux's order: the clock and the flags (EINVAL), and then whether a descriptor is free (EMFILE) *(record: `timerfd_create`)*.
+///
+/// Only a clock that nobody sets will do. Whoever sleeps by the wall clock has to hear that somebody has set it, and a timer can't yet.
 pub(crate) fn timerfd_create<S: Sys>(
-    _: &mut Cx<'_, S>,
-    _: &LinuxThread<S>,
-    _: NotYet,
-) -> Result<Answer, Early> {
-    Err(Early::Unwritten)
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    args: TimerfdCreateArgs,
+) -> Result<Fd, Early> {
+    let (clock, flags) = (args.clock.read()?, args.flags.read()?);
+    match clock {
+        // Nothing here ever sleeps with the machine, so the two are one.
+        ClockId::Monotonic | ClockId::Boottime => {}
+        ClockId::Realtime => return Err(Early::Unwritten),
+        // As `clock_nanosleep` has it.
+        ClockId::RealtimeAlarm | ClockId::BoottimeAlarm => return Err(Errno::EPERM.into()),
+        ClockId::ProcessCpuTime
+        | ClockId::ThreadCpuTime
+        | ClockId::MonotonicRaw
+        | ClockId::RealtimeCoarse
+        | ClockId::MonotonicCoarse
+        | ClockId::Tai
+        | ClockId::CpuTimeOfOne(_) => return Err(Errno::EINVAL.into()),
+    }
+    let linux = me.process.linux;
+    let bell = Ref::new(&mut cx.at, &linux.bells, Bell::new())?;
+    let file = OpenFile::new(What::Timer(bell), Access::Both);
+    let file = Ref::new(&mut cx.at, &linux.files, file)?;
+    file.change_flags(&mut cx.at, |now| {
+        *now = FileFlags {
+            nonblocking: flags.never_waits(),
+            ..FileFlags::default()
+        }
+    });
+    let numbers = files::from(cx, me, Fd::STDIN);
+    let open = &me.process.files.open;
+    Ok(open.open(&mut cx.at, file, numbers, flags.closes())?)
 }
-/// timerfd_settime(2).
+/// timerfd_settime(2). Linux's order *(record: `timerfd_create`)*: the place of the new one (EFAULT), the flags and the times (EINVAL), the descriptor
+/// (EBADF, and EINVAL if it's no timer). Then the timer is set, and only after that the old one goes to its place. So if that's a bad one (EFAULT), the
+/// new one counts all the same.
 pub(crate) fn timerfd_settime<S: Sys>(
-    _: &mut Cx<'_, S>,
-    _: &LinuxThread<S>,
-    _: NotYet,
-) -> Result<Answer, Early> {
-    Err(Early::Unwritten)
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    args: TimerfdSettimeArgs,
+) -> Result<(), Early> {
+    let new = args.new.read().get(cx)?;
+    let TimerFdTime(means) = args.flags.read()?;
+    let Interval { every, left } = new.interval().ok_or(Errno::EINVAL)?;
+    let file = me.process.files.open.get(&mut cx.at, args.fd.read()?)?;
+    let bell = bell_of(&file)?;
+    let kernel = cx.kernel();
+    let every = every.min(Moment::LAST);
+    let new = if left.is_zero() {
+        SetTo::Off { every }
+    } else {
+        let then = match means {
+            SleepTime::HowLong => kernel.moment_after(left),
+            SleepTime::UntilWhen => Moment::since_zero(left),
+        };
+        SetTo::Comes { then, every }
+    };
+    let before = Bell::sets(bell, &mut cx.at, kernel, new);
+    if let Some(old) = args.old.read() {
+        old.put(cx, before.into())?
+    }
+    Ok(())
 }
-/// timerfd_gettime(2).
+/// timerfd_gettime(2). The descriptor comes before the place (EFAULT).
 pub(crate) fn timerfd_gettime<S: Sys>(
-    _: &mut Cx<'_, S>,
-    _: &LinuxThread<S>,
-    _: NotYet,
-) -> Result<Answer, Early> {
-    Err(Early::Unwritten)
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    args: TimerfdGettimeArgs,
+) -> Result<(), Early> {
+    let file = me.process.files.open.get(&mut cx.at, args.fd.read()?)?;
+    let kernel = cx.kernel();
+    let now = bell_of(&file)?.asks(&mut cx.at, kernel);
+    Ok(args.to.read().put(cx, now.into())?)
+}
+fn bell_of<S: Sys>(file: &OpenFile<S>) -> Result<&Ref<Bell<S>>, Errno> {
+    match file.what() {
+        What::Timer(bell) => Ok(bell),
+        What::Null(_)
+        | What::Input(_)
+        | What::Output(_)
+        | What::Reading(_)
+        | What::Writing(_)
+        | What::Counter(_)
+        | What::File(..)
+        | What::Folder(..) => Err(Errno::EINVAL),
+        // Whoever has only the place of a file can do nothing else with it: open(2), `O_PATH`.
+        What::Place(_) => Err(Errno::EBADF),
+    }
+}
+/// read(2) and readv(2) of one: how often it has come. As for an eventfd, a buffer with less room than the number is EINVAL, and the number is gone once
+/// somebody has taken it, also if its place then has a hole: EFAULT *(record: `timerfd_create-expires`)*.
+///
+/// Bare: `len` is a count of bytes.
+pub(crate) fn read<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    (file, bell): (&OpenFile<S>, &Ref<Bell<S>>),
+    len: usize,
+    buffers: impl Iterator<Item = UserRange>,
+) -> Result<ByteCount, Early> {
+    const ALL: ByteCount = ByteCount::capped(size_of::<TimerCount>());
+    if len < ALL.get() {
+        return Err(Errno::EINVAL.into());
+    }
+    let count = waits(cx, me, Cut::Restarts, |cx| {
+        let (until, kernel) = (file.waits(&mut cx.at), cx.kernel());
+        let got = Bell::read(bell, &mut cx.at, &cx.me, kernel, until)?;
+        got.ok_or(Errno::EAGAIN.into())
+    })?;
+    let mut to = Transfer::of_pieces(&cx.space, buffers, ALL.get());
+    let done = sent(count, |from| to.put(&mut cx.at, &cx.me, from));
+    done.map_err(|why| not_copied(cx, why))?;
+    Ok(ALL)
 }

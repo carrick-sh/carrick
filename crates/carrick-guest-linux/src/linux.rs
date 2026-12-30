@@ -2,6 +2,7 @@
 use crate::{
     LinuxRegs,
     about::{self, About, OfTheMemory},
+    bell::Bell,
     descriptors::{Closing, OpenFile},
     door,
     family::{BEGINS, Families, Family, Goes, Member},
@@ -35,15 +36,21 @@ pub struct Linux<S: Sys> {
     mounts: Pool<Mounts<S>>,
     procs: Pool<Proc<S>>,
     pub(crate) pipes: Pipes<S>,
+    /// Each shows its timer to the check of an idle machine: a file may belong to many processes.
+    pub(crate) bells: Pool<Bell<S>>,
     futexes: Futexes<S>,
 }
 impl<S: Sys> Linux<S> {
     pub fn new(kinds: &Kinds<S>, at: &mut At<'_, Top>) -> Result<Self, TakeError> {
-        Ok(Linux::with(Futexes::new(kinds, at)?))
+        Ok(Linux::with(
+            Futexes::new(kinds, at)?,
+            Pool::listed::<S, _>(at)?,
+        ))
     }
-    /// All but its futexes is there without memory.
-    fn with(futexes: Futexes<S>) -> Self {
+    /// All but these is there without memory.
+    fn with(futexes: Futexes<S>, bells: Pool<Bell<S>>) -> Self {
         Linux {
+            bells,
             futexes,
             families: Families::new(),
             threads: Pool::new::<S>(),
@@ -385,8 +392,11 @@ where
         self.admit_inner(at, what).map(|(roles, _)| roles)
     }
     /// Only threads wait for a pipe, and the kernel asks each of those by itself. An alarm is shown by its process.
-    fn audit(&self, _: &mut AllIdle<'_, S>) -> Result<(), Finding> {
-        Ok(())
+    fn audit(&self, idle: &mut AllIdle<'_, S>) -> Result<(), Finding> {
+        if wrong!(NobodyShowsABell) {
+            return Ok(());
+        }
+        idle.each(&self.bells, |bell, idle| idle.look_at_a_timer(&bell.timer))
     }
 }
 

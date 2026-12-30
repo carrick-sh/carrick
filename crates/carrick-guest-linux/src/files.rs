@@ -10,6 +10,7 @@ use crate::{
     linux::{Early, LinuxThread},
     pieces_of, pipe, read,
     signal::{self, Cut, waits},
+    timers,
     write::{self, split},
 };
 use carrick_arch::{Arch, PAGE};
@@ -224,6 +225,7 @@ fn take<S: Sys>(
             got.map(ByteCount::capped)
         }
         What::Counter(counter) => eventfd::read(cx, me, (file, counter), len, buffers),
+        What::Timer(bell) => timers::read(cx, me, (file, bell), len, buffers),
         What::File(node, next) => read::on(cx, me, (file, node, next), asked, len, buffers),
         What::Folder(_, next) => Err(read::of_a_folder(cx, me, next, asked)),
         What::Input(from) => waits(cx, me, Cut::Restarts, |cx| {
@@ -517,7 +519,8 @@ where
         | What::Output(_)
         | What::Reading(_)
         | What::Writing(_)
-        | What::Counter(_) => (file.access(), None),
+        | What::Counter(_)
+        | What::Timer(_) => (file.access(), None),
         What::Place(_) => (Access::Read, Some(OpenFlag::PATH)),
     };
     let all = [
@@ -553,7 +556,8 @@ fn set_flags<S: Sys, C: Cpu>(
         | What::Output(_)
         | What::Reading(_)
         | What::Writing(_)
-        | What::Counter(_) => {
+        | What::Counter(_)
+        | What::Timer(_) => {
             let ours = [OpenFlag::NOATIME, OpenFlag::DIRECT, OpenFlag::ASYNC];
             ours.iter().any(|flag| to.has(*flag))
         }
@@ -644,7 +648,9 @@ pub(crate) fn ioctl<S: Sys>(
                 }
                 What::Input(from) => count_of(from.count_bytes(&mut cx.at)),
                 // How much of its output nobody has taken yet.
-                What::Output(_) | What::Counter(_) => return Err(Early::Unwritten),
+                What::Output(_) | What::Counter(_) | What::Timer(_) => {
+                    return Err(Early::Unwritten);
+                }
             };
             args.with.read().place::<ControlNumber>().put(cx, ready)?
         }
@@ -683,7 +689,7 @@ pub(crate) fn fadvise64<S: Sys>(
         What::Input(_) | What::Output(_) | What::Reading(_) | What::Writing(_) => {
             return Err(Errno::ESPIPE.into());
         }
-        What::Counter(_) => return Err(Early::Unwritten),
+        What::Counter(_) | What::Timer(_) => return Err(Early::Unwritten),
     }
     if !wrong!(AnyLengthWillDo) {
         args.len.read().as_a_place().ok_or(Errno::EINVAL)?;

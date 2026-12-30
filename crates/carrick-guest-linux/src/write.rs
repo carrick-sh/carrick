@@ -50,6 +50,10 @@ pub(crate) fn write<S: Sys>(
     if let What::Counter(counter) = file.what() {
         return eventfd::write(cx, me, (&file, counter), all);
     }
+    if let What::Timer(_) = file.what() {
+        // It's open for that too, and has nothing that anybody could write *(record: `timerfd_create`)*.
+        return Err(Errno::EINVAL.into());
+    }
     let (all, _) = split(all, ByteCount::MAX);
     if let What::File(place, crate::descriptors::Reads::Text(_)) = file.what() {
         let limit = place.write_limit().ok_or(Errno::EINVAL)?;
@@ -180,7 +184,8 @@ fn send_all<S: Sys>(
         | What::File(..)
         | What::Folder(..)
         | What::Place(_)
-        | What::Counter(_) => {
+        | What::Counter(_)
+        | What::Timer(_) => {
             return Err(Early::Unwritten);
         }
     };

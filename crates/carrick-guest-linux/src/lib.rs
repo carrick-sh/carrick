@@ -36,6 +36,7 @@ use {
 mod about;
 mod args;
 mod attributes;
+mod bell;
 #[cfg(test)]
 mod calls;
 mod chain;

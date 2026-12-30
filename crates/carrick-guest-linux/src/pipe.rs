@@ -330,9 +330,12 @@ fn pipe_of<S: Sys>(file: &OpenFile<S>) -> Result<&pipe::Pipe<S>, Early> {
     match file.what() {
         What::Reading(reading) => Ok(reading.end.pipe()),
         What::Writing(writing) => Ok(writing.end.pipe()),
-        What::Null(_) | What::File(..) | What::Folder(..) | What::Place(_) | What::Counter(_) => {
-            Err(Errno::EBADF.into())
-        }
+        What::Null(_)
+        | What::File(..)
+        | What::Folder(..)
+        | What::Place(_)
+        | What::Counter(_)
+        | What::Timer(_) => Err(Errno::EBADF.into()),
         // To a program it's a pipe, and nobody has asked for its size yet.
         What::Input(_) | What::Output(_) => Err(Early::Unwritten),
     }
