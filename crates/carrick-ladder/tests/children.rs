@@ -1963,10 +1963,11 @@ struct Rounds {
     /// What the clock may change.
     cuts: Cuts,
 }
-/// So often is a CPU given to a thread, whatever `costs` does. That's three times for the kernel's own thread, which begins, hears
-/// `Launch`, and hears `Stop`, and once for the program, which begins. Nobody else has a turn, but for
+/// So often is a CPU given to a thread, whatever `costs` does. That's three times for the kernel's first thread, which begins, hears
+/// `Launch`, and hears `Stop`, once for the one that picks who ends when memory runs out, which begins and then only waits, and once for the
+/// program, which begins. Nobody else has a turn, but for
 /// [the thread below](TURNS_FOR_THE_RESTS), and there are no other commands.
-const TURNS_OF_A_LAUNCH: i64 = 4;
+const TURNS_OF_A_LAUNCH: i64 = 5;
 /// And so often to the kernel's thread for the `Rests` (`shown.rs`): once as the machine begins, and once as it stops, so that the thread can end.
 /// It has nothing to do with a launch, and between those two it sleeps, unless somebody has left it something.
 const TURNS_FOR_THE_RESTS: i64 = 2;
