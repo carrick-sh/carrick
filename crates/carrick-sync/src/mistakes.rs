@@ -630,6 +630,12 @@ carrick_wire::mistakes! {
     /// A thread has taken what it has to finish over a short sleep, and nobody says that something is loose again. So its next long sleep looks at one word, and sleeps.
     ARestComesBackUnseen => ["carrick-sync model::rest::many::a_short_sleep_and_then_a_long_one" says "a thread sleeps for ever",
         "carrick-sync model::rest::ships::a_short_sleep_and_then_a_long_one" says "a thread sleeps for ever"];
+    /// Whoever runs a CPU's list does what the thread there has to finish too, however many parts that is, and nobody can pause.
+    ADrainFinishesToo => ["carrick-kernel model::lookouts::many::a_pocket_goes_between_two_parts" says "a CPU has done what a thread has to finish",
+        "carrick-kernel model::lookouts::ships::a_pocket_goes_between_two_parts" says "a CPU has done what a thread has to finish"];
+    /// A CPU gives its pocket back while its thread has something to finish. That counts as something on the CPU's way, though it's the thread's.
+    ARestIsOnItsWay => ["carrick-kernel model::lookouts::many::a_pocket_goes_between_two_parts" says "PAGE: a CPU says that its pocket is empty, and something is on its list",
+        "carrick-kernel model::lookouts::ships::a_pocket_goes_between_two_parts" says "PAGE: a CPU says that its pocket is empty, and something is on its list"];
     /// Nobody looks first whether there is anything to finish. So each sleep pays for a door that it doesn't need.
     EverySleepGoesThroughTheDoor => ["carrick-ladder a_reader_with_nothing_to_finish_looks_once" says "BeforeItLeft { looks: "];
     /// Whoever finishes what it has let go stops after one part.

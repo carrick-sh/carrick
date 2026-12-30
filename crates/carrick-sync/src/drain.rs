@@ -158,6 +158,7 @@ impl DrainList {
             // It may have added some, and they may ask for the same.
             self.errands.run(at);
         }
+        while wrong!(ADrainFinishesToo) && self.does_a_part(at) {}
         self.settles();
         ran
     }
@@ -203,10 +204,13 @@ impl DrainList {
         }
     }
     /// Nothing is on its way here, and nobody has asked for anything [`at_the_end`](DrainList::at_the_end). It takes nothing.
+    ///
+    /// What the running thread has to [finish](finishes) isn't on its way: the thread has it, as it has all that it uses.
     pub fn is_over(&self) -> bool {
         let then = self.at_the_end.take();
         self.at_the_end.set(then);
-        self.errands.is_empty() && then.is_none()
+        let is_over = self.errands.is_empty() && then.is_none();
+        is_over && !(wrong!(ARestIsOnItsWay) && self.has_a_rest())
     }
     /// Nodes that were enrolled on this CPU, less those that were granted or withdrawn on it. The
     /// sum over all CPUs is how many nodes wait.

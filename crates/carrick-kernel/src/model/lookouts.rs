@@ -3,7 +3,8 @@
 //! The things that are watched are the smallest that there can be: a gate that says something or nothing, and counts how often something has
 //! come. A pipe's end is no more than that for a lookout. One kind of thing has two of these, and one is another lookout.
 use super::{
-    machine::{beside, join_all, nothing_is_left, runs, start_with},
+    machine::{beside, join_all, nothing_is_left, runs, sets_pockets, start_with},
+    memory::take,
     platform::{Loom, World, pauses_of, top, whole},
 };
 use crate::{
@@ -14,8 +15,11 @@ use crate::{
     },
 };
 use carrick_arch::Pages;
-use carrick_mem::{Pool, Pooled, Ref, Tally};
-use carrick_sync::{At, Current, Drain, Gate, Node, ObjectL, Prompt, SizeL, State, Until, WatchL};
+use carrick_mem::{PocketSize, Pool, Pooled, Ref, Sys, Tally};
+use carrick_sync::{
+    At, Current, Drain, DrainList, Gate, Node, ObjectL, Platform, Prompt, SizeL, State, Until,
+    WatchL,
+};
 use std::boxed::Box;
 
 crate::scenarios! {
@@ -40,6 +44,7 @@ crate::scenarios! {
     a_thing_ends_between_two_parts = a_thing_ends_between_two_parts::<SHIPS>, Some(2);
     each_finishes_its_own = each_finishes_its_own::<SHIPS>, Some(2);
     a_short_sleep_between_two_parts = a_short_sleep_between_two_parts::<SHIPS>, Some(2);
+    a_pocket_goes_between_two_parts = a_pocket_goes_between_two_parts::<SHIPS>, Some(2);
     a_long_sleep_after_an_end = a_long_sleep_after_an_end::<SHIPS>, Some(2);
 }
 
@@ -843,6 +848,36 @@ fn a_short_sleep_between_two_parts<const SHIPS: bool>() {
     // The first part is done as the thread falls asleep, and not before that.
     drop(handle);
     toy.wait_prompt(&mut top(), &me, Awaits::Something);
+    finishes::<S<SHIPS>>(&mut top().lend());
+    join_all::<SHIPS>();
+    over([lookout], ())
+}
+/// A thread has ended a lookout, and its CPU gives its pocket back between two parts, because another one finds no memory. That CPU has nothing on
+/// its way then. The other parts are the thread's, which has them as it has all that it uses.
+fn a_pocket_goes_between_two_parts<const SHIPS: bool>() {
+    let (world, me, lookout) = begins::<SHIPS>();
+    sets_pockets::<SHIPS>(PocketSize {
+        pages: Pages(4),
+        ..PocketSize::NONE
+    });
+    let (handle, toys) = full(&me, 3);
+    // A CPU gets its pocket at the end of a drain, and this is the first page for it.
+    drop(take::<SHIPS>().expect("there is memory"));
+    drains::<SHIPS>();
+    let toy = toys[0];
+    beside::<SHIPS>(move || {
+        runs(world.me(1));
+        comes(toy);
+        drains::<SHIPS>()
+    });
+    drop(handle);
+    drains::<SHIPS>();
+    // SAFETY: looking doesn't sleep.
+    let has_a_rest = || unsafe { S::<SHIPS>::drain_list(DrainList::has_a_rest) };
+    assert!(has_a_rest(), "a CPU has done what a thread has to finish");
+    let gives = S::<SHIPS>::memory().frames.empty_pocket(&mut top().lend());
+    assert!(gives, "this CPU had no pocket");
+    assert!(has_a_rest(), "a CPU has done what a thread has to finish");
     finishes::<S<SHIPS>>(&mut top().lend());
     join_all::<SHIPS>();
     over([lookout], ())
