@@ -1455,6 +1455,7 @@ impl<'a> World<'a> {
             group: Some(Group::made_by(pid(group))).filter(|_| group != who),
         };
         let says = self.get(me).moves(at, to);
+        self.has_helped(at);
         let before = self.plain.0.clone();
         let want = self.plain.setpgid(me, who, group);
         assert_eq!(
@@ -1464,6 +1465,7 @@ impl<'a> World<'a> {
     }
     fn setsid(&mut self, at: &mut At<'_, Top>, me: u32) {
         let says = self.get(me).begins_a_session(at);
+        self.has_helped(at);
         let before = self.plain.0.clone();
         let want = self.plain.setsid(me);
         assert_eq!(says, want, "what setsid says to {me}, with {before:?}")
@@ -1725,7 +1727,7 @@ fn what_a_sleeper_hears() {
 }
 /// Up to three parents end at one moment, and then perhaps process 1 as well. Some have more children than go in one hold of the lock, and
 /// some want those of others. Whatever happens between two holds happens before all of that end or after it: another child ends, goes to
-/// another group or becomes another program, a parent that stays begins to want orphans, and process 1 forks, waits, sleeps in a wait, or
+/// another group, which comes after it, or becomes another program, a parent that stays begins to want orphans, and process 1 forks, waits, sleeps in a wait, or
 /// begins to ignore SIGCHLD. Above all it gets its own children as if nobody were just leaving it others (#4722).
 ///
 /// Some children want a signal when their parent ends, and some change their mind meanwhile, or ask who their parent is. Once a parent has
@@ -2202,7 +2204,7 @@ fn is_as_plain(at: &mut At<'_, Top>, members: &[Ref<Member<Fake>>], plain: &Plai
 }
 
 /// A signal to a group finds everybody in it between any two holds of a parent's end, also those that are on their way to process 1.
-/// One of them moves to another group meanwhile, and from then on it's found there.
+/// One of them moves to another group meanwhile, and from then on it's found there. It helps the parent to its end first.
 #[test]
 fn a_signal_to_a_group_while_a_parent_leaves() {
     alone("family::tests::a_signal_to_a_group_while_a_parent_leaves", || {
@@ -2232,14 +2234,16 @@ fn a_signal_to_a_group_while_a_parent_leaves() {
                 }
                 assert_eq!(all, old, "who is in the group after {holds} holds");
                 assert_eq!(found(at, moves.pid), new, "who is in the new one after {holds}");
-                if holds == 1 {
+                assert_eq!(is_done, holds == 3, "whether {holds} holds are enough");
+                if is_done {
+                    break;
+                }
+                if holds == 2 {
+                    assert!(known.with(at, |known, _| known.leaving.is_some()), "it's still leaving");
                     let to = ToGroup { who: None, group: None };
                     assert_eq!(moves.moves(at, to), Ok(()));
+                    assert!(known.with(at, |known, _| known.leaving.is_none()), "it has left before that");
                     new.extend(old.pop())
-                }
-                if is_done {
-                    assert!(holds > 2, "{holds} holds are too few");
-                    break;
                 }
             }
             for one in &children {

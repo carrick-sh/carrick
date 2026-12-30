@@ -621,6 +621,12 @@ carrick_wire::mistakes! {
         "carrick-guest-linux stops::ships::a_group_is_orphaned_as_a_member_stops" says "a thread sleeps for ever"];
     /// A process stops while its parent is leaving it to somebody else. It finds the parent as its tie, and that one doesn't find it.
     AStopOvertakesAnEnd => ["carrick-guest-linux family::tests::ties::whoever_leaves_is_no_tie" says "its tie is leaving"];
+    /// Whoever ties a group is just leaving, and one of its children goes to another group before its own turn comes. Nobody looks at the group.
+    AMoveOvertakesAnEnd => [
+        "carrick-guest-linux family::tests::ties::a_move_beside_an_end_leaves_nobody_standing" says "what is left of the group hears, by way 0"];
+    /// A process is killed while it stands, and its group hears SIGHUP as if it still stood.
+    TheKilledStandOn => [
+        "carrick-guest-linux family::tests::ties::whoever_was_killed_doesnt_stand" says "what the one that runs hears, by way 0"];
     /// A process stands, and its group doesn't know. So whoever ends doesn't look at the group.
     NobodyCountsWhoStands => [
         "carrick-guest-linux family::tests::ties::the_last_tie_lets_all_go_on" says "what the first one hears, by way 0",

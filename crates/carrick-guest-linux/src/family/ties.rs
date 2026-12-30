@@ -7,7 +7,7 @@
 //! **Nobody keeps the ties.** Whoever needs to know [`Look`]s at the members, so many in each hold of the family's lock. A tie that it finds counts only in
 //! that hold. That there is none is known only after the last one, and only if no member can have got one meanwhile: [`Moves`].
 //!
-//! **Whoever is just leaving ties nobody any more,** and may have left some of its children to an heir who does. So a stop helps it to its end first. Then the
+//! **Whoever is just leaving ties nobody any more,** and may have left some of its children to an heir who does. So whoever goes to another group, and a stop, help it to its end first. Then the
 //! two can't miss each other: either the process has a tie and counts as one that may stand, in the hold in which its halt begins, and whoever ends later finds
 //! it there. Or the end came first, and the signal does nothing.
 use super::*;
@@ -163,10 +163,11 @@ impl<S: Sys> Known<S> {
         }
         Tie::MayBe
     }
-    /// Whether it does just now. If not, nobody has to ask again before it begins the next time.
+    /// Whether it does just now. If not, nobody has to ask again before it begins the next time. Whoever was killed goes out, and stands no more.
     fn has_to_stand(&mut self, at: &mut At<'_, FamilyL>, who: Pid) -> bool {
         let member = self.living(who);
-        if member.is_some_and(|member| member.signals.has_to_stand_still(at)) {
+        let stands = member.is_some_and(|member| member.signals.has_to_stand_still(at));
+        if stands && (self.still_goes_on(at, who).is_some() || wrong!(TheKilledStandOn)) {
             return true;
         }
         self.stands_perhaps(who, Stood::No);

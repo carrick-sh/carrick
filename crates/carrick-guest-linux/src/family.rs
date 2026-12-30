@@ -1722,7 +1722,7 @@ impl<S: Sys> Member<S> {
     /// leader hears EPERM even if it wouldn't move at all. And of two mistakes that a child makes, its session comes first, then
     /// that it is another program, and then the group. The number of a thread that isn't its process's first is EINVAL, whoever has it.
     pub(crate) fn moves(&self, at: &mut At<'_, Top>, to: ToGroup) -> Result<(), Stays> {
-        self.family.known.with(at, |known, at| {
+        self.beside_no_end(at, |known, at| {
             let who = match to.who {
                 None => self.pid,
                 Some(thread) => {
@@ -1794,7 +1794,7 @@ impl<S: Sys> Member<S> {
     /// setsid(2): a session of its own, and a group of its own in it. Not if there is a group with its number, also if it has left
     /// that itself, and if only those are in it that have ended (Linux 6.12, x86-64).
     pub(crate) fn begins_a_session(&self, at: &mut At<'_, Top>) -> Result<Session, Stays> {
-        self.family.known.with(at, |known, at| {
+        self.beside_no_end(at, |known, at| {
             let own = Belongs::to_itself(self.pid);
             if known.session_of(own.group).is_some() && !wrong!(ALeaderBeginsASession) {
                 return Err(Stays::NotAllowed);
@@ -2644,6 +2644,24 @@ impl<S: Sys> Member<S> {
                 }
             }
             Some(())
+        })
+    }
+    /// For somebody who goes to another group or session. Whoever is just leaving leaves first, as with [`says`](Self::says).
+    ///
+    /// Its children go to their heir one hold after the other, and the last one of a group says that somebody has to look whether anything still ties
+    /// that. If this one went away in between, nobody would say so, and a member that stands would stand for ever.
+    fn beside_no_end<T>(
+        &self,
+        at: &mut At<'_, Top>,
+        moves: impl FnOnce(&mut Known<S>, &mut At<'_, FamilyL>) -> T,
+    ) -> T {
+        let mut moves = Some(moves);
+        self.helps_until(at, |known, at| {
+            if known.leaving.is_some() && !wrong!(AMoveOvertakesAnEnd) {
+                return None;
+            }
+            let moves = must(moves.take(), "one answer is enough");
+            Some(moves(known, at))
         })
     }
     /// Whoever is just leaving has left after this. It does nothing for those who begin later.

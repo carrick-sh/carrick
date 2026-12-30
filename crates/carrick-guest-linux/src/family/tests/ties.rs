@@ -280,3 +280,54 @@ fn a_big_group_is_let_go_in_short_holds() {
         })
     })
 }
+/// The last tie is just leaving. The member that stands has got its new parent already, and another one of the group is still to come. That one goes to
+/// another group or session first. So it isn't there any more as its own turn comes, and yet somebody looks at the group.
+#[test]
+fn a_move_beside_an_end_leaves_nobody_standing() {
+    alone("family::tests::ties::a_move_beside_an_end_leaves_nobody_standing", || {
+        first_process_of_each(2, |what, at, first| {
+            let (mut world, leader) = World::begins(at, first);
+            let tie = world.child(at, &leader);
+            let stands = world.child_in(at, &tie, None);
+            // Its threads don't stand yet, so its parent takes it for one that runs, and hands it over with those.
+            assert!(stops_by(at, &stands, Signal::SIGSTOP));
+            for _ in 0..2 * AT_ONCE {
+                world.child(at, &tie);
+            }
+            let other = world.child_in(at, &tie, Some(&stands));
+            let is_new_ones = |known: &mut Known<Fake>, _: &mut At<'_, _>| {
+                [&stands, &other].map(|one| known.stands_with(one.pid).is_some_and(|its| its.pid == first.pid))
+            };
+            while !(first.family.known).with(at, is_new_ones)[0] {
+                assert!(!tie.leaves(&mut at.lend(), end_of(tie.pid)), "it's gone already")
+            }
+            assert!(!(first.family.known).with(at, is_new_ones)[1], "one hold takes them all");
+            if what == 0 {
+                assert_eq!(other.moves(at, ToGroup { who: None, group: None }), Ok(()))
+            } else {
+                drop(other.begins_a_session(at).expect("it leads no group"))
+            }
+            world.ends(at, &tie);
+            assert_eq!(hears(at, &stands), LET_GO, "what is left of the group hears, by way {what}");
+            world.ends_all(at)
+        })
+    })
+}
+/// Whoever was killed stands no more, though nobody has told it to go on. It may be the tie itself, or another member *(record: `orphaned_ties`)*.
+#[test]
+fn whoever_was_killed_doesnt_stand() {
+    alone("family::tests::ties::whoever_was_killed_doesnt_stand", || {
+        first_process_of_each(2, |what, at, first| {
+            let (mut world, leader) = World::begins(at, first);
+            let tie = world.child_in(at, &leader, None);
+            let rest = world.child(at, &tie);
+            let member = world.child(at, &tie);
+            let killed = if what == 0 { &tie } else { &member };
+            stands_by(at, first, killed, Signal::SIGSTOP);
+            is_killed(at, first, killed);
+            world.ends(at, &tie);
+            assert_eq!(hears(at, &rest), (None, false), "what the one that runs hears, by way {what}");
+            world.ends_all(at)
+        })
+    })
+}
