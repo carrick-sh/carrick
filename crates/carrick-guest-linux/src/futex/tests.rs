@@ -197,3 +197,56 @@ fn a_kernel_page_key_has_its_container() {
         stop(host)
     })
 }
+
+/// Whoever sleeps at a number and has nothing to finish pays for that with one look. `a_reader_with_nothing_to_finish_looks_once` is the same for
+/// a pipe.
+#[test]
+fn a_futex_wait_looks_once() {
+    use carrick_kernel::Secret;
+    use carrick_ladder::{
+        barrier::Barrier,
+        fake_cpu::{Fake, Setup},
+        one_each::{NOTHING_TO_FINISH, Place, own_errands},
+    };
+    use std::{boxed::Box, thread::yield_now};
+
+    alone("futex::tests::a_futex_wait_looks_once", || {
+        let gates: Vec<_> = iter::repeat_with(SleepGate::empty).take(GATES).collect();
+        let table = Sleepers::new(Secret::new([1, 2]), Box::leak(gates.into()));
+        let futexes: Futexes<Fake> = Futexes(table);
+        let sleeps = Barrier::new();
+        let meet = || {
+            let waits = || {
+                yield_now();
+                true
+            };
+            assert!(sleeps.come(2, waits))
+        };
+        let setup = Setup {
+            cpus: 2,
+            ram: 8 << 20,
+            drain: own_errands,
+        };
+        Fake::run(setup, |cpu, at, me| {
+            let key = Key::Shared(ObjectPlace::kernel_page(carrick_arch::Frame(1)));
+            if cpu.0 == 1 {
+                meet();
+                return futexes.wakes_one(at, me, key);
+            }
+            let whom = Whom {
+                key,
+                mark: Bits::ALL,
+            };
+            let until = Until {
+                deadline: None,
+                accept: Alerts::NONE,
+            };
+            let ended = Fake::during(Place::FallsAsleep, meet, || {
+                let look = || Ok::<_, core::convert::Infallible>(());
+                futexes.0.sleep(at, me, whom, until, look)
+            });
+            assert!(matches!(ended, Ok(Ok(()))), "somebody has woken it");
+            assert_eq!(Fake::before_it_left(), NOTHING_TO_FINISH)
+        });
+    })
+}

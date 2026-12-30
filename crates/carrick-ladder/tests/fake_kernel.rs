@@ -18,21 +18,23 @@ use carrick_mem::{
     UserRange, as_dyn,
 };
 use carrick_sync::{
-    Alerts, At, ContainerL, Current, Drain, Ended, Gate, Law, Level, Locked, ObjectL, State, Top,
-    Until,
+    Alerts, At, ContainerL, Current, Drain, Ended, Errand, Gate, Law, Level, Locked, ObjectL,
+    Platform, State, Top, Until,
 };
 use carrick_wire::{
     Atomics, BootRecord, Count, CrashRecord, End, EndOfSleep, Entry, Event, HostError, How, JobId,
     News, Offer, PersonalityName, Request, StartError, TraceRing,
 };
 use std::{
+    cell::Cell,
     hint::spin_loop,
     iter,
     mem::take,
+    ptr::NonNull,
     sync::{
         LazyLock, Mutex, OnceLock,
         atomic::{
-            AtomicBool, AtomicU32, AtomicU64,
+            AtomicBool, AtomicU32, AtomicU64, AtomicUsize,
             Ordering::{AcqRel, Acquire, Relaxed, Release},
             fence,
         },
@@ -57,6 +59,8 @@ struct Test {
     comes_back: fn(&mut Cx<'_, Machine>, LeftAt) -> bool,
     /// What becomes of a fault that the core can't resolve.
     trouble: fn(&mut Cx<'_, Machine>, Trouble),
+    /// On a program's last thread, once its memory has gone.
+    ending: fn(&mut LastOut<'_, Machine>),
     audit: fn(),
     cpus: u32,
     runs_clock: bool,
@@ -69,6 +73,7 @@ const PLAIN: Test = Test {
     call: |_| unreachable!("no program ever loads"),
     comes_back: |_, _| false,
     trouble: |_, _| unreachable!("no program makes a mistake"),
+    ending: |_| {},
     audit: || {},
     cpus: 2,
     runs_clock: false,
@@ -229,7 +234,9 @@ impl ThreadRole<Machine> for Role {
     fn ending(&self, _: &mut Exiting<'_, Machine>) {}
 }
 impl ProcessRole<Machine> for Role {
-    fn ending(&self, _: &mut LastOut<'_, Machine>, _: End) {}
+    fn ending(&self, last: &mut LastOut<'_, Machine>, _: End) {
+        (test().ending)(last)
+    }
     fn ask(&self, _: &mut At<'_, Top>, _: Ask) {}
     fn oom_weight(&self) -> u8 {
         1
@@ -575,6 +582,112 @@ fn a_call_wakes_the_kernels_own_thread() {
         ..PLAIN
     };
     runs("a_call_wakes_the_kernels_own_thread", it)
+}
+
+/// One CPU, and two programs. Each lets go of something that ends in parts, and loses its CPU to the other one before the first part. So
+/// both have a rest at once, and each finishes its own: before its call goes back, also if the program has ended in that call, and before
+/// its last thread leaves for good.
+#[test]
+fn each_finishes_what_it_has_let_go() {
+    const PARTS: u32 = 3;
+    const EXITED: End = End {
+        how: How::Exited,
+        code: 0,
+    };
+    /// What each program has still to finish. The program's number is its place.
+    static PARTS_LEFT: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
+    static CALLS: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
+    static LOADED: AtomicU32 = AtomicU32::new(0);
+    /// So often a program found the other one with a rest.
+    static MET: AtomicU32 = AtomicU32::new(0);
+    #[repr(C)]
+    struct Parts {
+        errand: Errand,
+        /// Bare: the address of its thread's word, only to compare it.
+        of: usize,
+        left: &'static AtomicU32,
+    }
+    fn me() -> usize {
+        Machine::with_me(|me, _| (&raw const *me.word()).addr()).expect("a thread runs here")
+    }
+    fn does_one(errand: NonNull<Errand>, _: &mut At<'_, Drain>) {
+        // SAFETY: `lets_go` made it, and only its thread has it.
+        let parts = unsafe { errand.cast::<Parts>().as_ref() };
+        assert_eq!(parts.of, me(), "somebody else finishes it");
+        if parts.left.fetch_sub(1, Relaxed) > 1 {
+            // SAFETY: it's on no list now, and it's there for good.
+            unsafe { Machine::drain_list(|list| list.push_rest(errand)) }
+        }
+    }
+    fn lets_go(who: usize) {
+        let left = &PARTS_LEFT[who];
+        left.store(PARTS, Relaxed);
+        let parts: &'static Parts = Box::leak(Box::new(Parts {
+            errand: Errand {
+                next: Cell::new(None),
+                run: does_one,
+            },
+            of: me(),
+            left,
+        }));
+        // SAFETY: it's new, and it's there for good.
+        unsafe { Machine::drain_list(|list| list.push_rest(NonNull::from(parts).cast())) }
+    }
+    /// Which program runs. Bare: a place in the lists above.
+    fn who() -> usize {
+        static FIRST: AtomicUsize = AtomicUsize::new(0);
+        let me = me();
+        let first = FIRST.compare_exchange(0, me, Relaxed, Relaxed);
+        usize::from(first.is_err_and(|first| first != me))
+    }
+    let it = Test {
+        first: |row| {
+            let both = [row.launch(0), row.launch(1)];
+            for process in both {
+                assert_eq!(row.end_of(&process), EXITED)
+            }
+            let left = PARTS_LEFT.each_ref().map(|left| left.load(Relaxed));
+            assert_eq!(left, [0; 2], "nobody has finished it");
+            assert!(MET.load(Relaxed) > 0, "never two at once")
+        },
+        program: |cx, _| {
+            load_code(cx, &code(&[Step::Call([0; 3]); 2]))?;
+            // Both are there before the first of them makes a call.
+            LOADED.fetch_add(1, Relaxed);
+            while LOADED.load(Relaxed) < 2 {
+                cx.give_way()
+            }
+            Ok(())
+        },
+        call: |cx| {
+            let who = who();
+            let left = PARTS_LEFT[who].load(Relaxed);
+            assert_eq!(
+                left, 0,
+                "a call has gone back, and its thread has something to finish"
+            );
+            lets_go(who);
+            cx.give_way();
+            if PARTS_LEFT[1 - who].load(Relaxed) > 0 {
+                MET.fetch_add(1, Relaxed);
+            }
+            if CALLS[who].fetch_add(1, Relaxed) == 1 {
+                cx.end_process(EXITED)
+            }
+        },
+        ending: |_| {
+            let who = who();
+            let left = PARTS_LEFT[who].load(Relaxed);
+            assert_eq!(
+                left, 0,
+                "it has left its program, and has something to finish"
+            );
+            lets_go(who)
+        },
+        cpus: 1,
+        ..PLAIN
+    };
+    runs("each_finishes_what_it_has_let_go", it)
 }
 
 /// Both CPUs sleep until the same moment, and whichever went to sleep last looks at everything just then.

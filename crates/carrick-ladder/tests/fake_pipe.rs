@@ -12,7 +12,7 @@ use carrick_ladder::{
     alone::alone,
     barrier::Barrier,
     fake_cpu::{Fake, Setup},
-    one_each::{Place, own_errands},
+    one_each::{NOTHING_TO_FINISH, Place, own_errands},
 };
 use carrick_mem::{Space, Tally, Transfer, UserRange};
 use carrick_sync::{Alerts, At, Current, SizeL, Top, Until};
@@ -234,6 +234,22 @@ fn whoever_comes_to_the_front_looks() {
                 meet(&second);
                 meet(&first)
             }
+        }
+    })
+}
+/// Whoever has nothing to finish pays for that with one look before it sleeps. `a_futex_wait_looks_once` of the Linux part is the other one.
+#[test]
+fn a_reader_with_nothing_to_finish_looks_once() {
+    let sleeps = Barrier::new();
+    on("a_reader_with_nothing_to_finish_looks_once", 2, |program| {
+        if program.cpu == 0 {
+            let reads = |program: &mut Program| program.reads(Begins::New, FULL);
+            let bytes = program.falls_asleep(|| meet(&sleeps), reads);
+            assert_eq!(bytes, b"a");
+            assert_eq!(Fake::before_it_left(), NOTHING_TO_FINISH)
+        } else {
+            meet(&sleeps);
+            program.writes(Begins::New, b'a', 1)
         }
     })
 }

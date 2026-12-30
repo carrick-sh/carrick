@@ -271,7 +271,7 @@ So 5.F gets the signature of `wait_or_any`: a gate with its look under the lock,
 
 **5.W, the wall clock's gate, is a layer of its own,** after 5.2 and before 5.8.
 
-**Open for 5.W, from 5.7:** what a thread still has to finish before it sleeps, because its own call has let it go, is done in `signal::waits` until there is one body for every wait. Then it belongs there, so that nobody can write a wait past it.
+**From 5.7, for 5.W's one body of every wait:** a thread finishes what its own calls have let go in `Word::sleep`, just before it leaves its CPU. So no wait can go past it, and 5.W has nothing to add. A wait only says whether it may be long: `Sleeps::for_long`, or `Sleeps::promptly` for what the types call `Prompt`.
 
 - **First its page, and a review of that page. Only then the code.** The page is about both: the gate with its alarm, and what every wait goes through from then on.
 - **Its model comes before the code too.** It has to find what the trial's model didn't: a sleeper with an earlier time comes and doesn't move the alarm. That is planted, and red in the model and in a test on the fake CPU with exact ticks.
@@ -625,11 +625,16 @@ impl<P, S> Entry<P, S> {
 4. A place knows which queue it's in, so whoever leaves needs no walk to check that (#5557). The check stays, with its planted mistake, and a leave counts its steps.
 5. **A gate that wakes in portions** (#5179): if all who wait only look, a hold looks at 64, and whoever changed the thing goes on with the next after it has opened the lock. The mark where it goes on moves if the place under it leaves. If somebody else changes the thing meanwhile, that one takes over, and the first may go. **5.7 isn't closed before this.** It gets a model in `carrick-sync`: somebody joins, leaves or is killed between two portions, or the state changes back, and nobody is missed. 5.9 uses it too.
 
-**Open, and it comes with epoll's calls (change 3):** a thread finishes in parts what its own calls let go (`finishes`, built with its model).
+**What a thread has let go ends in parts** (`finishes`, built with its models). One owner: the thread whose call let it go, wherever it runs.
 
-- The scheduler takes a thread's rest along (`takes_its_rest`, `has_its_rest_again`), with a scenario on the real scheduler: two threads on one CPU, and each does only its own parts.
-- The three places that call `finishes`: before a call goes back, in `signal::waits` before a sleep, and before `LastOut`. *Planted:* a long wait past the second one.
-- A thread drains on its own stack before it sleeps. **That is measured before anything stands on it:** the deepest wait and the deepest errand together, on both CPUs, and at most 10 KiB. If it's more, the errand gets a smaller frame.
+- The scheduler takes a thread's rest along (`takes_its_rest`, `has_its_rest_again`). *Test:* `each_finishes_what_it_has_let_go`, on the real scheduler: two threads on one CPU, and each does only its own parts. *Planted:* `ARestStaysOnItsCpu`.
+- It is finished in three places: before a call goes back, before a thread leaves for good, and in `Word::sleep` before a sleep that may be long. *Planted:* `ACallGoesBackWithARest`, `AnEndLeavesItsRest`, `ALongSleepIsMarkedShort`.
+- **At the third one the thread stands in its queues already.** So it may be woken, killed or granted its turn between two parts, and its time may be over. It keeps what it was granted, and hears of the others after the last part. *Models:* `carrick-sync`'s `rest.rs`, and `the_first_in_line_has_a_rest` in `line.rs`. *Planted:* `ADoorForgetsTheWake`.
+- **One part takes at most as long as a hold,** and the test counts it: 32 entries of a set, with all that they let go, take about 4,000 of the 6,000 steps. **How many parts there are has no limit.**
+- **With nothing to finish, a sleep pays one look at one word.** *Tests:* `a_futex_wait_looks_once` and `a_reader_with_nothing_to_finish_looks_once` have the exact count.
+- A thread drains on its own stack before it sleeps, so the deepest wait and the deepest errand count together: at most 10 KiB. If it's more, the errand gets a smaller frame.
+
+**Open, and it comes with epoll's calls (change 3):** a program's end closes its files, and that may leave a rest. Linux's part finishes it before the program's status is there.
 
 **A difference on purpose, until a program needs it** (director, 2026-12-29): with `EPOLLET` for a set in a set, a write to something that is in the inner one's line already is no news to the outer one. On Linux it is *(record: `epoll_line-untaken`)*. How it would be built:
 

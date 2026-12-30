@@ -515,8 +515,15 @@ impl<P: Platform> Word<P> {
         }
     }
 
-    pub(crate) fn sleep<H: MaySleep>(&self, at: &mut At<'_, H>, sleeps: Sleeps) {
-        nothing_is_left::<P>(at, sleeps);
+    pub(crate) fn sleep<H: MaySleep>(&self, at: &mut At<'_, H>, sleeps: Sleeps<H>) {
+        #[cfg(carrick_planted)]
+        let still_waited = self.waiting();
+        nothing_is_left::<H, P>(at, sleeps);
+        #[cfg(carrick_planted)]
+        if still_waited && wrong!(ADoorForgetsTheWake) {
+            // It doesn't matter what the old one was.
+            let (Ok(_) | Err(_)) = Self::update(&self.word, Relaxed, |b| Some(b.to(Phase::Arming)));
+        }
         nothing_woken::<P>();
         let this: *const Self = self;
         // SAFETY: a `Current` led here, so the word is the running thread's. Whoever claims it after

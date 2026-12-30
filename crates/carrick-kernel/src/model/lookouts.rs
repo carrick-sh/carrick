@@ -3,8 +3,8 @@
 //! The things that are watched are the smallest that there can be: a gate that says something or nothing, and counts how often something has
 //! come. A pipe's end is no more than that for a lookout. One kind of thing has two of these, and one is another lookout.
 use super::{
-    machine::{beside, join_all, nothing_is_left, on_pause, runs, start_with},
-    platform::{Loom, World, top, whole},
+    machine::{beside, join_all, nothing_is_left, runs, start_with},
+    platform::{Loom, World, pauses_of, top, whole},
 };
 use crate::{
     drain_here, finishes,
@@ -16,7 +16,7 @@ use crate::{
 use carrick_arch::Pages;
 use carrick_mem::{Pool, Pooled, Ref, Tally};
 use carrick_sync::{At, Current, Drain, Gate, Node, ObjectL, Prompt, SizeL, State, Until, WatchL};
-use std::{boxed::Box, cell::Cell};
+use std::boxed::Box;
 
 crate::scenarios! {
     a_sleeper_hears_of_it = a_sleeper_hears_of_it::<SHIPS>, Some(2);
@@ -36,22 +36,6 @@ crate::scenarios! {
     each_finishes_its_own = each_finishes_its_own::<SHIPS>, Some(2);
     a_short_sleep_between_two_parts = a_short_sleep_between_two_parts::<SHIPS>, Some(2);
     a_long_sleep_after_an_end = a_long_sleep_after_an_end::<SHIPS>, Some(2);
-}
-
-/// These have to stop, and say why.
-mod stops {
-    use super::{a_long_sleep_between_two_parts, whole};
-    const WHY: &str = "REST: a thread goes to sleep, and has something to finish";
-    fn many() {
-        whole(a_long_sleep_between_two_parts::<false>)
-    }
-    fn ships() {
-        whole(a_long_sleep_between_two_parts::<true>)
-    }
-    carrick_model::stops! {
-        a_long_sleep_with_many_locks = many, WHY;
-        a_long_sleep_as_it_ships = ships, WHY;
-    }
 }
 
 type S<const SHIPS: bool> = Loom<SHIPS>;
@@ -285,15 +269,6 @@ fn full<const SHIPS: bool>(
     });
     let toys = toys.collect();
     (handle(lookout), toys)
-}
-/// How often this CPU has paused.
-fn pauses_of(does: impl FnOnce()) -> u32 {
-    loom::thread_local! { static MANY: Cell<u32> = Cell::new(0); }
-    MANY.with(|many| many.set(0));
-    on_pause(Some(|| MANY.with(|many| many.set(many.get() + 1))));
-    does();
-    on_pause(None);
-    MANY.with(Cell::get)
 }
 /// Nobody is on the way any more. So what everybody sees is what is in the list.
 fn agrees<const SHIPS: bool>(of: &Ref<All<SHIPS>>) {
@@ -669,7 +644,7 @@ fn a_short_sleep_between_two_parts<const SHIPS: bool>() {
     join_all::<SHIPS>();
     over([lookout], ())
 }
-/// A thread has ended a lookout, and sleeps for long. It finishes the first before the second.
+/// A thread has ended a lookout, and sleeps for long. It finishes the first before that, and nobody has to remind it.
 fn a_long_sleep_after_an_end<const SHIPS: bool>() {
     let (world, me, lookout) = begins::<SHIPS>();
     let toy = nothing_there();
@@ -681,24 +656,8 @@ fn a_long_sleep_after_an_end<const SHIPS: bool>() {
         drains::<SHIPS>()
     });
     drop(handle);
-    finishes::<S<SHIPS>>(&mut top().lend());
     assert_eq!(waits(&lookout, &me), [(7, 1)], "what somebody heard");
-    join_all::<SHIPS>();
-    over([lookout], entry)
-}
-/// A thread has something to finish, and sleeps for long all the same. That's never right.
-fn a_long_sleep_between_two_parts<const SHIPS: bool>() {
-    let (world, me, lookout) = begins::<SHIPS>();
-    let toy = nothing_there();
-    let entry = adds(&lookout, &me, 7, Watched::One(toy), After::Stays);
-    let (handle, _) = full(&me, 3);
-    beside::<SHIPS>(move || {
-        runs(world.me(1));
-        comes(toy);
-        drains::<SHIPS>()
-    });
-    drop(handle);
-    waits(&lookout, &me);
+    // If something was there at once, it hasn't slept.
     finishes::<S<SHIPS>>(&mut top().lend());
     join_all::<SHIPS>();
     over([lookout], entry)

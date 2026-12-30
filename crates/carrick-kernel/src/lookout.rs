@@ -4,7 +4,7 @@
 //! woken first. Linux's `epoll` is one, and a port of another personality would be a second one (`SLICE5.md`, 5.7).
 //!
 //! **The gate of a thing is the one truth.** An entry waits there as an object. A grant says only "look", because it may be old by the time that
-//! it's heard. [`List::moves`] looks, and is the only function that moves an entry. It's right whoever calls it and however often.
+//! it's heard. `List::moves` looks, and is the only function that moves an entry. It's right whoever calls it and however often.
 //!
 //! **Out of the line, an entry waits at all gates of its thing for something. In line, it waits at one that still says something, until that
 //! says nothing any more.** So a lookout shows something exactly as long as something in it is there, and can be watched itself.
@@ -39,9 +39,8 @@ pub enum There {
     Nothing,
     Something,
 }
-impl There {
-    /// Bare: a yes or no about something of the caller's.
-    pub const fn is(something: bool) -> There {
+impl From<bool> for There {
+    fn from(something: bool) -> There {
         if something {
             There::Something
         } else {
@@ -121,7 +120,7 @@ pub enum After {
     Stays,
     /// It leaves the line until something newer comes.
     WaitsForNewer,
-    /// It leaves the line, and nothing counts until somebody [asks for it anew](Lookout::asks_anew).
+    /// It leaves the line, and nothing counts until somebody [asks for it anew](Turn::asks_anew).
     WaitsToBeAsked,
 }
 /// What becomes of an entry in line if its thing has nothing any more.
@@ -352,7 +351,7 @@ impl<K: Kind<S>, S: Sys> Default for Lookouts<K, S> {
         }
     }
 }
-/// See above. Its entries hold it, so it has to [end](Self::loses_a_few) before it goes.
+/// See above. Its entries hold it, so it has to [end](Self::ends) before it goes.
 pub struct Lookout<K: Kind<S>, S: Sys> {
     from: &'static Lookouts<K, S>,
     /// Whoever takes something out, or changes what is watched.
@@ -474,7 +473,11 @@ impl<K: Kind<S>, S: Sys> Lookout<K, S> {
     /// Nobody can take or add anything any more, and all its entries go: a few now, and the others as the running thread
     /// [finishes](crate::finishes) that. The caller had the last count that a program can reach, so nobody else calls this.
     pub fn ends(this: Ref<Self>, at: &mut At<'_, Drain>) {
-        if !this.loses_a_few(at) {
+        let mut has_more = this.loses_a_few(at);
+        while wrong!(AnEndIsOnePart) && has_more {
+            has_more = this.loses_a_few(at)
+        }
+        if !has_more {
             return;
         }
         let raw = Keep::into_raw(this);
@@ -514,10 +517,11 @@ impl<K: Kind<S>, S: Sys> Lookout<K, S> {
         true
     }
 }
-/// So many holds, and then whoever ends something may do something else.
+/// So many holds, and then whoever ends something may do something else. With what each one lets go they take about 4,000 steps, and
+/// `a_part_of_an_end_is_short_however_many_were_watched` counts them.
 ///
 /// Bare: a count.
-const A_FEW: usize = if cfg!(test) { 1 } else { 64 };
+const A_FEW: usize = if cfg!(test) { 1 } else { 32 };
 impl<K: Kind<S>, S: Sys> List<K, S> {
     /// It waits nowhere any more, and is in no line.
     fn loses(&mut self, key: K::Key, at: &mut At<'_, WatchL>) -> Option<Kept<K, S>> {

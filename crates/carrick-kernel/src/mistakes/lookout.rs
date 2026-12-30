@@ -32,6 +32,8 @@ carrick_wire::mistakes! {
         "carrick-kernel model::lookouts::ships::one_thing_in_two_of_them" says "Model exceeded maximum number of branches"];
     /// All that a lookout watches goes in one hold, however much that is.
     AllThatIsWatchedGoesAtOnce => ["carrick-ladder a_hold_is_short_however_many_are_ready" says "steps in one hold"];
+    /// An end has short holds, and never pauses between them.
+    AnEndIsOnePart => ["carrick-ladder a_part_of_an_end_is_short_however_many_were_watched" says "steps in one part"];
     /// Something is in line, so nobody looks whether it still waits at its thing. It does: for the moment when nothing is there any more.
     WhoeverIsInLineWaitsNowhere => ["carrick-ladder an_entry_goes_in_each_order" says "pieces stayed behind"];
     /// There is memory for the entry, and none for its place in line. Whoever asked hears that, and the entry stays for ever.
@@ -42,7 +44,10 @@ carrick_wire::mistakes! {
     /// A thread is killed between two parts of an end, and leaves the others. Nobody else has them.
     AKilledThreadLeavesItsRest => ["carrick-kernel model::lookouts::many::killed_between_two_parts" says "what is out",
         "carrick-kernel model::lookouts::ships::killed_between_two_parts" says "what is out"];
-    /// A thread does one part of an end, and sleeps for long.
-    ASleepAfterOnePart => ["carrick-kernel model::lookouts::many::a_long_sleep_after_an_end" says "REST: a thread goes to sleep, and has something to finish",
-        "carrick-kernel model::lookouts::ships::a_long_sleep_after_an_end" says "REST: a thread goes to sleep, and has something to finish"];
+    /// A thread leaves its CPU, and what it has to finish stays there.
+    ARestStaysOnItsCpu => ["carrick-ladder each_finishes_what_it_has_let_go" says "REST: something ends in parts, and no thread is behind it"];
+    /// A call goes back, and its thread has let something go that isn't finished.
+    ACallGoesBackWithARest => ["carrick-ladder each_finishes_what_it_has_let_go" says "a call has gone back, and its thread has something to finish"];
+    /// A program's last thread leaves for good, and hasn't finished what it has let go at its end.
+    AnEndLeavesItsRest => ["carrick-ladder each_finishes_what_it_has_let_go" says "REST: something ends in parts, and no thread is behind it"];
 }

@@ -613,7 +613,21 @@ carrick_wire::mistakes! {
     /// others.
     EndsAfterItsThreadHasGone => ["carrick-kernel model::lookouts::many::a_short_sleep_between_two_parts" says "REST: something ends in parts, and no thread is behind it",
         "carrick-kernel model::lookouts::ships::a_short_sleep_between_two_parts" says "REST: something ends in parts, and no thread is behind it"];
-    /// A wait that may take for ever says that it's short. So nobody looks whether its thread has something to finish.
-    ALongSleepIsMarkedShort => ["carrick-kernel model::lookouts::stops::a_long_sleep_with_many_locks" says "it didn't stop",
-        "carrick-kernel model::lookouts::stops::a_long_sleep_as_it_ships" says "it didn't stop"];
+    /// A wait that may take for ever says that it's short. So its thread sleeps first, and finishes later what it has let go.
+    ALongSleepIsMarkedShort => ["carrick-sync model::rest::many::a_sleeper_waits_for_its_own_rest" says "a thread sleeps for ever",
+        "carrick-sync model::rest::ships::a_sleeper_waits_for_its_own_rest" says "a thread sleeps for ever"];
+    /// Nobody looks first whether there is anything to finish. So each sleep pays for a door that it doesn't need.
+    EverySleepGoesThroughTheDoor => ["carrick-ladder a_reader_with_nothing_to_finish_looks_once" says "BeforeItLeft { looks: ",
+        "carrick-guest-linux futex::tests::a_futex_wait_looks_once" says "BeforeItLeft { looks: "];
+    /// Whoever finishes what it has let go stops after one part.
+    ADoorForOnePart => ["carrick-sync model::rest::many::the_drain_leaves_a_rest" says "how many parts are done",
+        "carrick-sync model::rest::ships::the_drain_leaves_a_rest" says "how many parts are done"];
+    /// Before it sleeps, a thread finishes what it has let go, and only then come its errands. One of those leaves a rest too.
+    TheDoorStandsBeforeTheDrain => ["carrick-sync model::rest::many::the_drain_leaves_a_rest" says "REST: a thread goes to sleep, and has something to finish",
+        "carrick-sync model::rest::ships::the_drain_leaves_a_rest" says "REST: a thread goes to sleep, and has something to finish"];
+    /// What a thread waits for comes while it finishes something, and it goes to sleep all the same.
+    ADoorForgetsTheWake => ["carrick-sync model::rest::many::a_wake_between_two_parts" says "a thread sleeps for ever",
+        "carrick-sync model::rest::ships::a_wake_between_two_parts" says "a thread sleeps for ever",
+        "carrick-sync model::line::many::the_first_in_line_has_a_rest" says "a thread sleeps for ever",
+        "carrick-sync model::line::ships::the_first_in_line_has_a_rest" says "a thread sleeps for ever"];
 }

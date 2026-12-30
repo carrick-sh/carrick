@@ -10,7 +10,7 @@ use carrick_kernel::{
 use carrick_ladder::{
     alone::alone,
     fake_cpu::{Fake, Refuse, Setup},
-    one_each::{OneEach, own_errands},
+    one_each::{OneEach, Place as Comes, own_errands},
 };
 use carrick_mem::{Ref, STEPS_IN_ONE_HOLD, Tally};
 use carrick_sync::{At, Current, Gate, Node, ObjectL, SizeL, State, Top, WatchL};
@@ -180,6 +180,40 @@ fn a_hold_is_short_however_many_are_ready() {
             longest <= 200,
             "{longest} steps, so a hold is about more than one"
         );
+        drop(lookout);
+        cx.drains()
+    })
+}
+/// Ten thousand things were watched, and nobody has them any more. Their end pauses again and again, and between two pauses it is as short as a
+/// hold may be. How many parts that is has no limit: [`finishes`] says so.
+#[test]
+fn a_part_of_an_end_is_short_however_many_were_watched() {
+    const MANY: u32 = 10_000;
+    /// So many entries are a part.
+    const A_PART: u32 = 32;
+    let name = "a_part_of_an_end_is_short_however_many_were_watched";
+    once(name, 64 << 20, |cx| {
+        let lookout = cx.lookout();
+        for key in 0..MANY {
+            let its = nothing_there();
+            drop(cx.adds(&lookout, key, its).expect("there is memory"));
+            cx.comes(its);
+            cx.drains()
+        }
+        let mut pauses = 0;
+        let count = || {
+            pauses += 1;
+            false
+        };
+        let ((), longest) = OneEach::longest_part(|| {
+            OneEach::during_if(Comes::Pauses, count, || cx.ends(lookout.clone()))
+        });
+        println!("{longest} steps in the longest part, and {pauses} pauses");
+        assert!(
+            longest <= STEPS_IN_ONE_HOLD.into(),
+            "{longest} steps in one part"
+        );
+        assert_eq!(pauses, MANY / A_PART, "so many parts come after the first");
         drop(lookout);
         cx.drains()
     })

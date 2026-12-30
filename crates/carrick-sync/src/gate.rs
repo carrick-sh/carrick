@@ -1152,7 +1152,7 @@ impl<T: State, L: Spin, P: Platform> Gate<T, L, P> {
         }
         let mut deadline = until.deadline;
         loop {
-            sleep(at, me, deadline, Sleeps::ForLong);
+            sleep(at, me, deadline, Sleeps::for_long::<P>());
             let (won, due) = me.word().disarm();
             let mut ended = match won {
                 Source::Gate => {
@@ -1220,7 +1220,7 @@ impl<T: State, L: Spin, P: Platform> Gate<T, L, P> {
         let sleeps = if wrong!(ALongSleepIsMarkedShort) {
             Sleeps::Promptly
         } else {
-            Sleeps::ForLong
+            Sleeps::for_long::<P>()
         };
         self.wait_for(
             at,
@@ -1323,7 +1323,7 @@ impl<T: State, L: Spin, P: Platform> Gate<T, L, P> {
             Stand::InLine,
             None,
             accept,
-            Sleeps::ForLong,
+            Sleeps::for_long::<P>(),
             goes,
             veto,
         );
@@ -1355,7 +1355,7 @@ impl<T: State, L: Spin, P: Platform> Gate<T, L, P> {
             Stand::Beside,
             None,
             Alerts::NONE,
-            Sleeps::ForLong,
+            Sleeps::for_long::<P>(),
             goes,
             veto,
         );
@@ -1374,7 +1374,7 @@ impl<T: State, L: Spin, P: Platform> Gate<T, L, P> {
         stand: Stand,
         deadline: Option<Ticks>,
         accept: Alerts,
-        sleeps: Sleeps,
+        sleeps: Sleeps<H>,
         #[cfg_attr(
             not(carrick_planted),
             expect(unused_variables, reason = "no test wants anything here")
@@ -1816,7 +1816,7 @@ fn sleep<H: MaySleep, P: Platform>(
     at: &mut At<'_, H>,
     me: &Current<'_, P>,
     deadline: Option<Ticks>,
-    sleeps: Sleeps,
+    sleeps: Sleeps<H>,
 ) {
     let Some(deadline) = deadline else {
         return me.word().sleep(at, sleeps);
@@ -2136,7 +2136,7 @@ pub fn wait_any_of<P: Platform>(
         usize::MAX,
         |at, w| unsafe { w.join(at, me) } || !me.word().waiting() || wrong!(OnlyTheFirstIsJoined),
     );
-    sleep(at, me, until.deadline, Sleeps::ForLong);
+    sleep(at, me, until.deadline, Sleeps::for_long::<P>());
     let mut won = None;
     let mut nth = 0usize;
     let _: Went = walk(at, set, joined.seen, |at, w| {
@@ -2171,7 +2171,7 @@ fn walk<P: Platform>(
         && let Some(watch) = set.nth(seen)
     {
         if seen > 0 && seen.is_multiple_of(A_FEW) && !wrong!(ALongWaitKeepsItsCpu) {
-            P::pauses_in_a_wait(at)
+            P::pauses_in_a_wait(&mut at.lend())
         }
         let nth = seen;
         seen = seen.saturating_add(1);
