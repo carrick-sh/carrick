@@ -1,11 +1,9 @@
 //! The number of an eventfd, and what `eventfd2` takes: `eventfd2` in `programs` asked real Linux.
 use carrick_linux_abi::*;
-use carrick_wire::Cursor;
+use carrick_wire::{Cursor, bytes_of};
 
 fn count(number: u64) -> EventCount {
-    Cursor::new(&number.to_ne_bytes())
-        .take()
-        .expect("eight bytes")
+    Cursor::new(bytes_of(&number)).take().expect("eight bytes")
 }
 #[test]
 fn what_is_in_an_eventfd() {
