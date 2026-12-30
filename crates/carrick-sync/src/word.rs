@@ -2,7 +2,7 @@
 use crate::{
     At, AtomU64, ChangeL, Drain, Errand, Level, MaySleep, Owed, Platform, Slot, Spin, State, Ticks,
     check,
-    drain::{nothing_woken, queue_woken},
+    drain::{Sleeps, nothing_is_left, nothing_woken, queue_woken},
     list::Place,
     order, wrong,
 };
@@ -554,7 +554,15 @@ impl<P: Platform> Word<P> {
         self.places.with(|p| unsafe { *p = before })
     }
 
-    pub(crate) fn sleep<H: MaySleep>(&self, at: &mut At<'_, H>) {
+    pub(crate) fn sleep<H: MaySleep>(&self, at: &mut At<'_, H>, sleeps: Sleeps<H>) {
+        #[cfg(carrick_planted)]
+        let still_waited = self.waiting();
+        nothing_is_left::<H, P>(at, sleeps);
+        #[cfg(carrick_planted)]
+        if still_waited && wrong!(ADoorForgetsTheWake) {
+            // It doesn't matter what the old one was.
+            let (Ok(_) | Err(_)) = Self::update(&self.word, Relaxed, |b| Some(b.to(Phase::Arming)));
+        }
         nothing_woken::<P>();
         let this: *const Self = self;
         // SAFETY: a `Current` led here, so the word is the running thread's. Whoever claims it after

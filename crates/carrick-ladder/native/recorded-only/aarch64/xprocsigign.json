@@ -1,0 +1,41 @@
+{
+  "program": "xprocsigign",
+  "arch": "aarch64",
+  "program_sha256": "7ab7b1b594254b2281f6840cfe9b0f4414c0d76e26153cecfd4a87e03121e73d",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 35,
+  "stdout_sha256": "800cfbba09c8a82f7f3e5d8ace7f5fdd3176e4a8248f590046abca1229b0922d",
+  "stdout": "ignored_status=0\ndefault_status=12\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "6fa670f092baf8c4a355aab79658553f55388867164caae99eaafffdca76bb33",
+    "noticed": [
+      64,
+      73,
+      129,
+      134,
+      172,
+      220,
+      222,
+      226,
+      260
+    ],
+    "unnoticed": [
+      96,
+      132,
+      135,
+      214,
+      215
+    ]
+  }
+}

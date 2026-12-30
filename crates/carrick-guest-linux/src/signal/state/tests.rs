@@ -175,21 +175,6 @@ impl OfProcess<Fake> {
             one.held_back = one.held_back.with(signal.into());
         })
     }
-    /// Whether this signal has come since the last time. From now on it's held back, so that it waits.
-    pub(crate) fn has_come(&self, at: &mut At<'_, Top>, signal: Signal) -> bool {
-        self.all.with(at, |all, _| {
-            let first = *all
-                .each
-                .starting_at(&Nth::FIRST)
-                .expect("a process has a thread")
-                .0;
-            let one = all.one_mut(first);
-            one.held_back = one.held_back.with(signal.into());
-            let has_come = all.for_process.has(signal);
-            all.for_process = all.for_process.without(signal.into());
-            has_come
-        })
-    }
 }
 /// Real Linux has said what waits after each of thousands of random steps, and which signal ended whom. The table says the same.
 ///
@@ -299,6 +284,22 @@ impl OfProcess<Fake> {
     /// This one waits for the process, and brings what a program said.
     pub(crate) fn has_something_said(&self, at: &mut At<'_, Top>, signal: Signal) -> bool {
         self.all.with(at, |all, _| all.for_process.has(signal) && all.rows.has(&signal))
+    }
+    /// The same for this thread alone.
+    pub(crate) fn has_something_said_to(&self, at: &mut At<'_, Top>, nth: Nth, signal: Signal) -> bool {
+        self.all.with(at, |all, _| {
+            let one = all.one(nth);
+            one.for_thread.has(signal) && one.rows.has(&signal)
+        })
+    }
+    /// The first thread begins with a stop that it has seen, and tells everybody.
+    fn begins_to_stop_alone(&self, at: &mut At<'_, Top>) {
+        self.begins_to_stop_as(at, Nth::FIRST)
+    }
+    fn begins_to_stop_as(&self, at: &mut At<'_, Top>, nth: Nth) {
+        let budget = &mut Budget::of_one_hold();
+        let phase = self.all.with(at, |all, at| all.begins_to_stop(at, nth, budget));
+        self.finishes_alone(at, self.walk(phase), others_go_first::<Fake>)
     }
     /// Nothing waits for anybody any more.
     fn forgets_all(&self, at: &mut At<'_, Top>) {
@@ -698,19 +699,104 @@ fn a_void_stop_leaves_its_place() {
         });
     })
 }
-/// SIGTSTP comes with a value, and stops the process.
+/// SIGTSTP comes with a value, for the process or for one thread alone, and stops the process.
 #[test]
 fn a_stop_that_is_taken_leaves_its_place() {
     alone("signal::state::tests::a_stop_that_is_taken_leaves_its_place", || {
         Fake::run(SETUP, |_, at, _| {
-            let it = with_threads(at, 1, HIGHEST.into());
+            for to in [To::Process, To::Thread(Nth::FIRST)] {
+                let it = with_threads(at, 1, HIGHEST.into());
+                assert!(queues(at, &it, Signal::SIGTSTP, to, a_value(), Limit(1)), "there is a place");
+                let takes = |at: &mut At<'_, Top>| it.all.with(at, |all, _| all.takes(Nth::FIRST));
+                assert!(matches!(takes(at), Next::Stops), "it stops the process");
+                it.begins_to_stop_alone(at);
+                assert!(matches!(takes(at), Next::HasToStand), "the process has to stand");
+                has_its_place_again(at, it)
+            }
+        });
+    })
+}
+/// A thread has seen a stop. SIGCONT takes it back before the thread begins with it, and so nobody has to stand.
+#[test]
+fn a_stop_that_is_gone_again_stops_nobody() {
+    alone("signal::state::tests::a_stop_that_is_gone_again_stops_nobody", || {
+        Fake::run(SETUP, |_, at, _| {
+            let it = with_threads(at, 1, SignalSet::EMPTY);
             assert!(queues(at, &it, Signal::SIGTSTP, To::Process, a_value(), Limit(1)), "there is a place");
             let takes = |at: &mut At<'_, Top>| it.all.with(at, |all, _| all.takes(Nth::FIRST));
-            assert!(matches!(takes(at), Next::Stops), "it stops the process");
-            let all = it.all.with(at, |all, at| all.begins_to_stop(at, Nth::FIRST, &mut Budget::of_one_hold()));
-            it.finishes_alone(at, it.walk(all), others_go_first::<Fake>);
-            assert!(matches!(takes(at), Next::HasToStand), "the process has to stand");
-            has_its_place_again(at, it)
+            assert!(matches!(takes(at), Next::Stops), "it sees the stop");
+            let more = it.is_sent_one(at, Signal::SIGCONT, To::Process);
+            it.finishes_alone(at, more, others_go_first::<Fake>);
+            it.begins_to_stop_alone(at);
+            let next = takes(at);
+            drop(it);
+            own_errands(&mut at.lend());
+            assert!(matches!(next, Next::Nothing), "SIGCONT came first, and a thread has to stand")
+        });
+    })
+}
+/// A thread has seen a stop. Before it begins with that, another thread sets a handler for it. So the handler runs, and nobody has to stand.
+#[test]
+fn a_stop_that_has_a_handler_by_now_stops_nobody() {
+    alone("signal::state::tests::a_stop_that_has_a_handler_by_now_stops_nobody", || {
+        Fake::run(SETUP, |_, at, _| {
+            let it = with_threads(at, 1, SignalSet::EMPTY);
+            assert!(it.is_sent_one(at, Signal::SIGTSTP, To::Process).is_over());
+            let takes = |at: &mut At<'_, Top>| it.all.with(at, |all, _| all.takes(Nth::FIRST));
+            assert!(matches!(takes(at), Next::Stops), "it sees the stop");
+            it.wants(at, Signal::SIGTSTP, catches());
+            it.begins_to_stop_alone(at);
+            let next = takes(at);
+            drop(it);
+            own_errands(&mut at.lend());
+            assert!(matches!(next, Next::Runs(_)), "it has a handler by now, and a thread has to stand")
+        });
+    })
+}
+/// Two threads have each seen a stop of their own. The first one begins with its, and then the second one. That one only has to stand, and its own
+/// stop still waits.
+#[test]
+fn two_stops_are_one_halt() {
+    alone("signal::state::tests::two_stops_are_one_halt", || {
+        Fake::run(SETUP, |_, at, _| {
+            let it = with_threads(at, 2, SignalSet::EMPTY);
+            let its = [(Nth::FIRST, Signal::SIGTSTP), (nth(2), Signal::SIGTTIN)];
+            for (who, stop) in its {
+                assert!(it.is_sent_one(at, stop, To::Thread(who)).is_over());
+                let next = it.all.with(at, |all, _| all.takes(who));
+                assert!(matches!(next, Next::Stops), "it sees its stop")
+            }
+            for (who, _) in its {
+                it.begins_to_stop_as(at, who)
+            }
+            let waits = it.all.with(at, |all, _| all.one(nth(2)).for_thread);
+            let next = it.all.with(at, |all, _| all.takes(nth(2)));
+            drop(it);
+            own_errands(&mut at.lend());
+            assert!(matches!(next, Next::HasToStand), "the process stops");
+            assert_eq!(waits, Signal::SIGTTIN.into(), "what waits behind the first stop")
+        });
+    })
+}
+/// The 70th thread holds a signal back that says something, and a stop waits for it too. SIGCONT makes the stop void, and only that one goes.
+#[test]
+fn a_void_stop_leaves_the_others() {
+    alone("signal::state::tests::a_void_stop_leaves_the_others", || {
+        Fake::run(SETUP, |_, at, _| {
+            let last = nth(70);
+            let it = with_threads(at, 70, HIGHEST.into());
+            for signal in [HIGHEST, Signal::SIGTSTP] {
+                assert!(queues(at, &it, signal, To::Thread(last), a_value(), Limit(2)), "there is a place")
+            }
+            let more = it.is_sent_one(at, Signal::SIGCONT, To::Process);
+            assert!(!more.is_over(), "SIGCONT clears more than 64 threads");
+            let next = it.all.with(at, |all, _| all.takes(last));
+            assert!(matches!(next, Next::Nothing), "a stop outlives SIGCONT");
+            let still_says = it.has_something_said_to(at, last, HIGHEST);
+            it.finishes_alone(at, more, others_go_first::<Fake>);
+            drop(it);
+            own_errands(&mut at.lend());
+            assert!(still_says, "another signal has gone with the stop")
         });
     })
 }

@@ -3,7 +3,7 @@ use crate::{
     Begin, ClockPage, Container, Cx, Finding, Kernel, Launch, NoMoreStarts, ProcessRole, Program,
     Roles, Spent, ThisCpu, Thread, ThreadId, ThreadRole, Usage,
     container::Places,
-    drain::{drain_here, drain_quietly},
+    drain::{drain_here, drain_quietly, finishes},
     worked::Account,
 };
 use carrick_arch::{KernelStack, Pages};
@@ -244,9 +244,14 @@ impl<S: Sys> Process<S> {
     pub(crate) fn has_another(&self, at: &mut At<'_, Drain>, me: ThreadId) -> bool {
         self.members.with(at, |members, _| !members.has_only(me))
     }
-    /// Somebody has ended it, or its last thread has.
-    pub(crate) fn is_ending(&self, at: &mut At<'_, Drain>) -> bool {
-        self.members.with(at, |members, _| !members.goes_on())
+    /// Somebody has ended it, or its last thread has. One that only becomes another program goes on.
+    ///
+    /// Its threads hear of that only a few at a time. So whoever asks one of them may be told that the process goes on.
+    pub fn is_ending<H: Level>(&self, at: &mut At<'_, H>) -> bool {
+        self.members.with(at, |members, _| {
+            let is_alone = matches!(members.phase, Phase::Narrowing(_));
+            !members.goes_on() || is_alone && wrong!(AnExecIsAnEnd)
+        })
     }
     /// Nobody has ended it.
     pub(crate) fn is_open(&self, at: &mut At<'_, ContainerL>) -> bool {
@@ -279,7 +284,16 @@ impl<S: Sys> Process<S> {
     /// Its own program says so, or has made a mistake. The first one wins.
     pub(crate) fn ends_itself(&self, at: &mut At<'_, Top>, end: End) {
         self.members.with(at, |members, at| {
-            if wrong!(AnExitOverridesAKill) && matches!(members.phase, Phase::Ending(_)) {
+            let is_overridden = match members.phase {
+                Phase::Ending(_) if wrong!(AnExitOverridesAKill) => true,
+                Phase::Ending(End {
+                    how: How::OutOfMemory,
+                    ..
+                }) => wrong!(AnExitHidesThatMemoryRanOut),
+                Phase::Ending(_) => false,
+                Phase::Open | Phase::Narrowing(_) | Phase::Closed(_) => false,
+            };
+            if is_overridden {
                 members.phase = Phase::Ending(end)
             }
             _ = members.end(at, end)
@@ -406,10 +420,17 @@ impl<S: Sys> Process<S> {
         if !is_skipped {
             self.role.ending(&mut last, end)
         }
-        let LastOut { mut at, .. } = last;
-        if !wrong!(ClosedBesideErrands) {
-            drain_quietly::<S>(&mut at.lend())
+        loop {
+            if !wrong!(ClosedBesideErrands) {
+                drain_quietly::<S>(&mut last.at.lend())
+            }
+            // Nobody else could finish what this thread has let go.
+            if !ThisCpu::<S>::mine().has_a_rest() || wrong!(AnEndLeavesItsRest) {
+                break;
+            }
+            last.finishes()
         }
+        let LastOut { mut at, .. } = last;
         if wrong!(ItsOutputsRingAlone) {
             drain_here::<S>(&mut at.lend())
         }
@@ -1170,5 +1191,9 @@ impl<S: Sys> LastOut<'_, S> {
             return;
         }
         S::pauses(&mut self.at.lend())
+    }
+    /// Finishes what the thread has let go, however long that takes. For whoever wants it done before others hear of the end.
+    pub fn finishes(&mut self) {
+        finishes::<S>(&mut self.at.lend())
     }
 }

@@ -1,0 +1,50 @@
+{
+  "program": "preemptsigstorm",
+  "arch": "aarch64",
+  "program_sha256": "4617ad82f3a93e5c4ef6804d948b040f9ae452d10574b6fb7578279d206d8ab5",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 54,
+  "stdout_sha256": "683506ef89810382835eb7a928c1cd82ea71cf3dc3c609e2480e37ceb46434ec",
+  "stdout": "failed_kills=0\nwrong_answers=0\nall_threads_ended=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "52e6e0f175f8c519cfebac9556679d7a891f776ceb84dc4ee65a7ecbfc7f1ad2",
+    "noticed": [
+      56,
+      57,
+      64,
+      73,
+      103,
+      115,
+      124,
+      131,
+      134,
+      172,
+      178,
+      220,
+      222,
+      226
+    ],
+    "unnoticed": [
+      96,
+      98,
+      132,
+      135,
+      214,
+      215
+    ],
+    "sometimes": [
+      128
+    ]
+  }
+}

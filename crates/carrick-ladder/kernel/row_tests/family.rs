@@ -251,10 +251,6 @@ const LEAVERS: u32 = 4;
 const LOADER: u32 = 5;
 /// What [`Kins::SetsAsItLoads`] gives its program. No other program gets such a number.
 const GIVEN: u64 = 0x1234_5670;
-const OUT_OF_MEMORY: End = End {
-    how: How::OutOfMemory,
-    code: 0,
-};
 /// How often a commit has refused though the parent was alive when it began, by who ended the container. The commit holds the
 /// kernel's one lock, so nobody kills the parent meanwhile: the container had ended before.
 static MET_IN_A_COMMIT: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];

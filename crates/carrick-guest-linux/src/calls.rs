@@ -1206,3 +1206,85 @@ fn small_writev_and_readv_need_no_memory() {
         stop(host)
     })
 }
+
+/// `times(2)` accepts NULL, rejects an unmapped pointer with EFAULT, and reports both own and reaped-child CPU ticks.
+#[test]
+fn times_reports_own_and_child_ticks() {
+    alone("calls::times_reports_own_and_child_ticks", || {
+        let mut host = boot_on(1);
+        let before_at = DATA;
+        let after_at = DATA + 32;
+        let hold = DATA + 64;
+        let parent_hold = DATA + 72;
+        // First the parent stops at `parent_hold` where we advance the clock by 50 ms (its own CPU
+        // time). After fork, the child's wait4(-1) returns ECHILD at once, so it reaches `hold`
+        // first where we advance the clock by 50 ms; after the child exits, the parent wakes from
+        // wait4(-1), passes `hold`, calls times(after_at), and writes its 64 bytes behind the child's.
+        let steps = [
+            call(SYS_TIMES, [0]),
+            call(SYS_TIMES, [1]),
+            call(SYS_TIMES, [before_at]),
+            Step::Load(parent_hold.into()),
+            call(SYS_FORK, []),
+            call(SYS_WAIT4, [u32::MAX, 0, 0, 0]),
+            Step::Load(hold.into()),
+            call(SYS_TIMES, [after_at]),
+            call(SYS_WRITE, [1, before_at, 64]),
+            call(SYS_EXIT_GROUP, [0]),
+        ];
+        let program = program(&steps, &[0u8; 96]);
+        host.stop_the_clock();
+        host.hold(parent_hold.into());
+        host.hold(hold.into());
+        let mut slow = Slow::new(ROOM);
+        launch_linux(&mut host, 1, [0, 1, 0], &program);
+        slow.serve(&mut host, |_, _| ());
+        assert_eq!(host.held().len(), 1, "parent stopped at parent_hold");
+        host.time_passes(carrick_wire::Ticks(FakeCpu::HZ / 20)); // 50 ms = 5 ticks
+        host.let_go(parent_hold.into());
+        slow.serve(&mut host, |_, _| ());
+        assert_eq!(host.held().len(), 1, "child stopped at hold point");
+        host.time_passes(carrick_wire::Ticks(FakeCpu::HZ / 10)); // 100 ms = 10 ticks
+        host.let_go(hold.into());
+        slow.serve(&mut host, |_, _| ());
+        assert_eq!(slow.news.last(), Some(&(1, ENDED)));
+
+        let answers = core::mem::take(&mut *ANSWERS.lock().expect("nobody panicked"));
+        assert!(answers[0] >= 0, "times(NULL) succeeds: {answers:?}");
+        assert_eq!(
+            answers[1],
+            Answer::from(Errno::EFAULT).register().cast_signed(),
+            "times(bad) returns EFAULT: {answers:?}"
+        );
+        assert!(answers[2] >= 0, "times(before) succeeds: {answers:?}");
+
+        use core::time::Duration;
+        let bytes = &slow.closed[0];
+        let mut cursor = carrick_wire::Cursor::starting(bytes, 0).expect("valid cursor");
+        let [_, _, before, after] = cursor
+            .take::<[carrick_linux_abi::Tms; 4]>()
+            .expect("child 2 Tms records + parent 2 Tms records");
+        assert!(cursor.is_empty(), "exact 4 Tms records");
+        assert_eq!(
+            before,
+            carrick_linux_abi::Tms::from(carrick_linux_abi::TmsValues {
+                program: Duration::ZERO,
+                kernel: Duration::ZERO,
+                child_program: Duration::ZERO,
+                child_kernel: Duration::ZERO,
+            }),
+            "before burning time or reaping: all four counts are zero"
+        );
+        assert_eq!(
+            after,
+            carrick_linux_abi::Tms::from(carrick_linux_abi::TmsValues {
+                program: Duration::from_millis(50),
+                kernel: Duration::ZERO,
+                child_program: Duration::from_millis(100),
+                child_kernel: Duration::ZERO,
+            }),
+            "after reaping: own time 50 ms, reaped child time 100 ms"
+        );
+        stop(host)
+    })
+}

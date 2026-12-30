@@ -975,7 +975,8 @@ carrick_wire::mistakes! {
     /// The same, and a page that is refused once more after its repair counts as one that isn't there. In the old carrick a fork in
     /// between ended the whole run (#4374).
     ASecondRefusalIsAFault => ["carrick-ladder meetings::a_call_gives_its_answer_beside_forks"
-        says "what a call says beside forks"];
+        says "what a call says beside forks",
+        "carrick-ladder each_scenario_ends_as_on_linux" says "a read says -14"];
     /// Whoever sees that it is the last one with a page doesn't look what the others did with it.
     TheLastOwnerDoesntLook => ["carrick-ladder the_last_owner_sees_what_the_others_did"
         says "Data race detected"] only_on "miri";

@@ -1,0 +1,33 @@
+{
+  "program": "stop_killed",
+  "arch": "aarch64",
+  "program_sha256": "0550d7bb879c5e3b05016f9facdeb158383723e90caf82bee7e20d2b399a50ba",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 921,
+  "stdout_sha256": "9e75958ab0f47240592e1fcf9f18852c1658778299e7bfd06ff717eade3a4b4c",
+  "stdout": "it stopped, and nobody asked before it was killed\n  a wait for a stop -10\n  one for going on -10\n  one for all three 0\n      its code 2\n      and what goes with it 9\n  once more -10\nit stopped and went on, and nobody asked for either\n  a wait for a stop -10\n  one for going on -10\n  one for all three 0\n      its code 2\n      and what goes with it 9\n  once more -10\nits parent asked for the stop, and not for its going on\n  a wait for a stop -10\n  one for going on -10\n  one for all three 0\n      its code 2\n      and what goes with it 9\n  once more -10\nit still stood, and SIGCONT came right behind the kill\n  a wait for a stop -10\n  one for going on -10\n  one for all three 0\n      its code 2\n      and what goes with it 9\n  once more -10\nthe same, and its parent had asked for the stop\n  a wait for a stop -10\n  one for going on -10\n  one for all three 0\n      its code 2\n      and what goes with it 9\n  once more -10\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "7dcfc13ebcef562efe4be61b2c1fd052948011eb9b2c0ad10cbff04a0052fd2e",
+    "noticed": [
+      64,
+      95,
+      129,
+      220
+    ],
+    "unnoticed": [
+      101,
+      128
+    ]
+  }
+}

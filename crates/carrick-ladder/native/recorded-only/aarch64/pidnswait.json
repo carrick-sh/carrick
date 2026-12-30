@@ -1,0 +1,40 @@
+{
+  "program": "pidnswait",
+  "arch": "aarch64",
+  "program_sha256": "b3cab5942466c478570636f526456e06a1c6f00a3dbc2c9efe06a0e0a7c5fa46",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 115,
+  "stdout_sha256": "90bb0bdaf6dc3f6e70b383ac98534383152cc555243abef6b294bb011bbdd905",
+  "stdout": "both_children_alive=true\nforeign_pid_esrch=true\nwait_a_eq_fork_a=true\nwait_b_eq_fork_b=true\nchildren_distinct=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "4d9738400306c23be8a6b08ce61c00541478ff8d41b8f5ef5bf7f95036f8cf86",
+    "noticed": [
+      64,
+      73,
+      129,
+      134,
+      220,
+      222,
+      226,
+      260
+    ],
+    "unnoticed": [
+      96,
+      132,
+      135,
+      214,
+      215
+    ]
+  }
+}
