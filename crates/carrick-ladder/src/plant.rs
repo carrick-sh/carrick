@@ -809,6 +809,16 @@ pub const UNDISTURBED: &[Undisturbed] = &[
         "carrick-ladder whoever_waits_hears_that_the_machine_has_stopped",
         Because::SlowLooksWrong,
     ),
+    // "have slept". Threads that come one after the other find the mutex free, and nobody sleeps.
+    undisturbed(
+        "carrick-ladder threads_sleep_until_a_mutex_is_free",
+        Because::CpusHaveToMeet,
+    ),
+    // It gives the sleeper about 3 s, and then it says the mistake's words.
+    undisturbed(
+        "carrick-ladder a_wall_sleeper_wakes_when_the_host_moves_the_clock",
+        Because::SlowLooksWrong,
+    ),
 ];
 fn is_undisturbed(test: &str) -> bool {
     UNDISTURBED.iter().any(|one| one.test == test) && !wrong!(AnybodyHasNeighbours)
