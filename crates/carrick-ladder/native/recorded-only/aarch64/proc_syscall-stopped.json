@@ -1,0 +1,41 @@
+{
+  "program": "proc_syscall",
+  "arch": "aarch64",
+  "program_sha256": "fa13add4b84316e6130dbb830ffb788859118611f00b4cc8ecb3fde92195471e",
+  "args": [
+    "stopped"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 459,
+  "stdout_sha256": "4ab2270821d86631885c2724e8562520803938f9fcba94641465b6426b4286d2",
+  "stdout": "stopped while sleeping in read\n  stopped in read ends_nl 1\n  stopped in read running 0\n  stopped in read is_read 0\n  stopped in read is_neg1 1\n  stopped in read fields 3\n  stopped in read hex_ok 1\n  stopped in read all_zero_hex 0\nstopped while spinning\n  stopped spinning ends_nl 1\n  stopped spinning running 0\n  stopped spinning is_read 0\n  stopped spinning is_neg1 1\n  stopped spinning fields 3\n  stopped spinning hex_ok 1\n  stopped spinning all_zero_hex 0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "4dfdffe3082a86e9ac760f195265e45a8ae45b2074450db14173369d3179341a",
+    "noticed": [
+      56,
+      57,
+      59,
+      63,
+      64,
+      129,
+      220,
+      222,
+      260
+    ],
+    "unnoticed": [],
+    "sometimes": [
+      124
+    ]
+  }
+}

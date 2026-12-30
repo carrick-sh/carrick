@@ -269,6 +269,8 @@ carrick_wire::mistakes! {
     ARowTakesThoseBelow => ["carrick-ladder rows_are_what_a_plain_list_would_be" says "a row isn't what it should be"];
     /// A whole row goes where others wait to be dropped, and only the row is still found there.
     ALooseRowHidesOthers => ["carrick-ladder rows_are_what_a_plain_list_would_be" says "what goes isn't all on one heap"];
+    /// A whole row goes, and it counts as one value, however long it was.
+    ALongRowCountsAsOne => ["carrick-ladder rows_are_what_a_plain_list_would_be" says "how many have gone"];
     /// One more goes where others wait to be dropped, and those are lost.
     OneMoreHidesTheOthers => ["carrick-ladder rows_are_what_a_plain_list_would_be" says "what goes isn't all on one heap"];
     /// Thousands of values go while a lock is held, and the check for that sees none of them.

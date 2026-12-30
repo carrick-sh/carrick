@@ -26,7 +26,7 @@ The signatures of 4.1 to 4.8 compile, in `crates/`. Slices 1 to 3 are built. A m
 | Lost wake-ups | 38 | No code sends wake-ups. Whoever changes a state hands the result to the waiter, under the same lock |
 | A page written or reused too early | 27 | A page can't be reused until every CPU has let go of it |
 
-**What it doesn't fix.** Plain mistakes about Linux (32 of the 367), which only real Linux can show us. The breadth of Linux, which is most of the work. Slow soft CPUs. Isolation between containers: they share one kernel, and nobody has reviewed this for security. Don't run untrusted code.
+**What it doesn't fix.** Plain mistakes about Linux (32 of the 367), which only real Linux can show us. The breadth of Linux, which is most of the work. Slow soft CPUs. Isolation between containers: they share one kernel and trust each other (owner, 2026-12-29). Whoever must keep programs apart gives each its own machine. Don't run untrusted code, not in a machine of its own either: nobody has shown yet that this is safe.
 
 ## 2. The architecture
 
@@ -54,6 +54,7 @@ carrick-kvm | -hvf | -soft-*  <==========>   carrick-cpu-x86 | -arm64
 | `carrick-kernel` | threads, scheduler, processes, containers, requests, `Stream` | the four above |
 | `carrick-cpu-x86`, `-arm64` | registers, entry, switch, page-table entries, interrupts, flushes (leaves) | arch, wire |
 | `carrick-files` | names, image reader, scratch files, overlay, mounts, made-up files | kernel and below |
+| `carrick-toy` | a small personality for tests of the core. A kernel file with it alone has nothing of Linux's | files, kernel and below, the CPU leaves |
 | `carrick-net` | sockets, ports, loopback | kernel and below |
 | `carrick-linux-abi` | numbers, structures, signal frames per CPU (leaf) | wire, elf, arch, the CPU leaves |
 | `carrick-guest-linux` | the Linux personality | everything above |
@@ -65,7 +66,7 @@ carrick-kvm | -hvf | -soft-*  <==========>   carrick-cpu-x86 | -arm64
 | `carrick-linux` | host side: Linux container builder, and the packer of images. Its build script builds `carrick-kernel-linux` and takes the file in, which Cargo and `layers.rs` can't see | carrick, linux-abi, wire |
 | `carrick-oci` | image pull and store *(#4693)*, unpack *(#4806)*, pack: its files have the types of `carrick-linux` | carrick-linux, wire; from outside, an HTTP client with TLS, `serde`, `sha2` and `miniz_oxide`, which unpacks gzip |
 | `carrick-cli` | command line | oci, carrick-linux |
-| `carrick-ladder` | test runner, fake CPU, toy personality, the test kernels, the runner of planted mistakes | anything |
+| `carrick-ladder` | test runner, fake CPU, the test kernels, the runner of planted mistakes | anything |
 | `carrick-model` | tests only: runs a protocol under loom with planted mistakes | loom |
 | `carrick-soft`, `-soft-x86`, `-soft-arm64` | soft TLB, code arena, the two engines, mostly imported (leaves) | wire, machine, cpu-model; from outside, `libc` and `iced-x86` |
 
@@ -558,7 +559,7 @@ pub trait ProcessRole<A: Arch>: Send + Sync {
     fn describe(&self, out: &mut StallReport);
 }
 pub trait Personality<A: Arch>: Send + Sync {
-    fn name(&self) -> PersonalityName;
+    // Its name is `Named::NAME`. `kernel!` puts it into the note, and `Kinds::add` keeps it beside the personality.
     fn admit(&'static self, at: &mut At<Top>, what: &Launch) -> Result<Roles<A>, StartError>;  // it lives as long as the machine
     fn audit(&self, idle: &mut AllIdle<A>) -> Result<(), Finding>;  // for what two processes may share
 }

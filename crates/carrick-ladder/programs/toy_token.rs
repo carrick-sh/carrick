@@ -6,7 +6,7 @@
 //! Contract (`SLICES.md` 1.2):
 //! - x86-64: `syscall` with `rax=call`, `rdi=a`, `rsi=b`, answer in `rax`
 //! - aarch64: `svc #0` with `x8=call`, `x0=a`, `x1=b`, answer in `x0`
-//! - `EXIT = 2` (from `crates/carrick-ladder/src/toy.rs`)
+//! - `EXIT = 2` (from `crates/carrick-toy/src/lib.rs`)
 //! - `PASS = 4`: takes nothing; waits for the token, hands it on, and answers with how often the
 //!   token has been handed on in all, this time included.
 //! - Calls `PASS` until the answer is at least `1_000_000`, then `EXIT`s with `0`.

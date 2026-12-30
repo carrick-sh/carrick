@@ -155,8 +155,7 @@ fn an_unknown_operation_is_far_behind_all_others() {
         65, 66,
     ];
     assert_eq!(written, ours);
-    // PR_SET_VMA and PR_SET_PTRACER
-    for number in [0x5356_4d41, 0x5961_6d61] {
-        assert_eq!(is(number), Prctl::Unwritten, "operation {number:#x}");
-    }
+    // PR_SET_VMA is unwritten; PR_SET_PTRACER is recognized (returns EINVAL without Yama).
+    assert_eq!(is(0x5356_4d41), Prctl::Unwritten, "operation 0x53564d41");
+    assert_eq!(is(0x5961_6d61), Prctl::SetPtracer, "operation 0x59616d61");
 }

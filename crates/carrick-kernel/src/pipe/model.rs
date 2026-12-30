@@ -1,4 +1,4 @@
-//! The protocol of `neutral.rs` as a model: a pipe of 2 pages with 4 bytes each, and every order in which a few programs
+//! The protocol of `pipe.rs` as a model: a pipe of 2 pages with 4 bytes each, and every order in which a few programs
 //! can use it.
 //!
 //! One step is one lock hold, or one copy. What happens inside a hold nobody sees, so this needs no model of memory,
@@ -637,6 +637,7 @@ fn starts() -> Vec<(String, Pipe)> {
     all
 }
 
+/// No mistake: it tries the sketch in this file, which has none planted. The test below has the wrong shapes.
 #[test]
 fn one_turn_is_as_good_as_linux() {
     let mut tried = 0;
@@ -654,6 +655,8 @@ fn one_turn_is_as_good_as_linux() {
 }
 /// The two mistakes that the review found (#4697), one that this model found in the first mend, a signal that is missing, a breath in
 /// the wrong place, and a poll that stands in the way of others.
+///
+/// No mistake: these shapes are the mistakes, and it notices each of them.
 #[test]
 fn other_shapes_are_found_out() {
     let sleeps = |end: &End, who: usize| end.0[who].2 == "sleeps for ever";
