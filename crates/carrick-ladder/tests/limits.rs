@@ -623,11 +623,11 @@ fn a_part_doesnt_name_a_file_that_is_gone() {
 #[test]
 fn a_split_word_that_no_test_has_is_red() {
     for (env_var, want) in [
-        ("NO_ONE", "no test has the first word"),
-        ("NO_TURNS", "no other test has the second word"),
-        ("NO_OTHER", "every test has one of them"),
+        ("NO_ONE", "no test has only the word \"model::memory::\""),
+        ("NO_TURNS", "no test has only the word \"model::pieces::\""),
+        ("NO_OTHER", "no test has none of them"),
     ] {
-        for part in ["kernel", "waits", "pages", "turns", "models"] {
+        for part in ["kernel", "waits", "pages", "turns", "models", "long-models"] {
             let mut sh = checks(&root(), part);
             sh.env(env_var, "yes");
             let out = sh.output().expect("sh");
