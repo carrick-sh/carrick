@@ -1459,7 +1459,11 @@ fn an_answer_rings_for_what_it_starts() {
                     sent += 1;
                     Reply { count: 1, ..DONE }
                 }
-                _ => DONE,
+                Request::Open { .. }
+                | Request::Close { .. }
+                | Request::Recv { .. }
+                | Request::NextCommand { .. }
+                | Request::Report { .. } => DONE,
             };
             host.answer(asked, answer)
         }

@@ -6366,7 +6366,7 @@ fn a_hold_that_moves_free_pages_is_short() {
             cx.drain();
             OneEach::set_pocket_limit(Pages(MANY));
             let (page, fills) = OneEach::longest_hold(|| take(cx));
-            let mut ends =
+            let ends =
                 |cx: &mut Cx| OneEach::longest_hold(|| frames.empty_pocket(&mut cx.at.lend())).1;
             let alone = ends(cx);
             // Now all the memory is in one piece, and what a refill brings is side by side.
