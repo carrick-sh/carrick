@@ -1,0 +1,23 @@
+{
+  "program": "waits_at_the_door",
+  "arch": "x86_64",
+  "program_sha256": "127c064321f2bae01d8819c75ba1f65a7191e2534367235aa66895e7ff54fa0b",
+  "args": [
+    "polls"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 149,
+  "stdout_sha256": "70879205f97647cc868a9ac8d9e2d613c41e7002952420f3a38be23b43aa068f",
+  "stdout": "SIGUSR1 has a handler, and comes all the time. A call with a time of 0 asks for SIGUSR2\n  something else than EAGAIN: 0\n  the child has ended with 0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": ""
+}
