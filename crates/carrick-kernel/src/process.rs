@@ -574,7 +574,7 @@ fn never_ran(why: StartError) -> End {
     End { how, code: 0 }
 }
 
-/// Every process has left, and nothing starts any more. Only [`Kernel::waits_for_the_last`] says so.
+/// Every process has left, and nothing starts any more. Only `Kernel::waits_for_the_last` says so.
 pub struct AllHaveLeft(());
 impl AllHaveLeft {
     /// A model of the [`Rests`](crate::shown::Rests) has no processes.
