@@ -26,6 +26,7 @@ mod call;
 mod clock;
 mod clone;
 mod errno;
+mod eventfd;
 mod fd;
 #[deny(
     missing_docs,
@@ -69,6 +70,7 @@ pub use clone::{
     NotAsked,
 };
 pub use errno::{Errno, Refusal, or};
+pub use eventfd::{EventCount, EventFdFlags, FirstCount};
 pub use fd::{
     Access, CloseOnExec, CloseRangeFlags, Dup3Flags, Fd, FdRange, FdWord, FileCommand, OpenFlag,
     OpenFlags, PipeFlags, PipeSize,

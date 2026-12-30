@@ -38,6 +38,8 @@ mod clone3;
 mod cuts;
 #[path = "fake_linux/debts.rs"]
 mod debts;
+#[path = "fake_linux/eventfds.rs"]
+mod eventfds;
 #[path = "fake_linux/execs.rs"]
 mod execs;
 #[path = "fake_linux/futexes.rs"]
@@ -143,8 +145,8 @@ impl<S: Sys> ThreadRole<S> for Thread<S>
 where
     <S::A as Arch>::Regs: ToyRegs,
 {
-    fn load(&self, cx: &mut Cx<'_, S>, what: &Launch<S>) -> Result<(), StartError> {
-        load_code(cx, &what.payload)
+    fn load(&self, cx: &mut Cx<'_, S>, payload: &Bytes<S>) -> Result<(), StartError> {
+        load_code(cx, payload)
     }
     fn syscall(&self, cx: &mut Cx<'_, S>, _: u16) {
         let end = |cx: &mut Cx<'_, S>| {
@@ -6041,9 +6043,9 @@ impl ThreadRole<Real<FakeCpu>> for ShortThread {
     fn load(
         &self,
         cx: &mut Cx<'_, Real<FakeCpu>>,
-        what: &Launch<Real<FakeCpu>>,
+        payload: &Bytes<Real<FakeCpu>>,
     ) -> Result<(), StartError> {
-        self.0.load(cx, what)
+        self.0.load(cx, payload)
     }
     /// First comes the program's own fork, with memory enough, and only that one's answer is for the program. Of an `mmap`
     /// only the last one is the program's own. If it says `vfork`, its child has as many frames as the first argument says, until
@@ -7813,12 +7815,130 @@ fn image_operations_work_counts() {
 
         // [PieceOut, FrameOut, Copy, Request, WantedSoon]
         // Note: Copy counts user<->kernel copies (kernel-internal copies show only if they allocate).
-        // execve compares /exec against /other, so it includes loading the second program and its page faults.
+        // execve compares /exec against /other, so it includes loading the second program, its page faults,
+        // and the 3 PieceOut allocations that record `/proc/<pid>/exe` (last-step name, `way_to`, shared `Bytes`).
         assert_eq!(open_delta, [3, 0, 1, 0, 0], "open(+close) on image");
         assert_eq!(stat_delta, [2, 0, 2, 0, 0], "stat on image");
         assert_eq!(read_delta, [0, 0, 1, 0, 0], "read on image");
         assert_eq!(dir_delta, [0, 0, 15, 0, 0], "getdents64 on image");
-        assert_eq!(exec_delta, [16, 13, 11, 0, 0], "execve on image");
+        assert_eq!(exec_delta, [19, 13, 11, 0, 0], "execve on image");
+
+        stop(host)
+    })
+}
+
+/// `execve` through a symlink to a `#!` script must update `/proc/self/exe` to the interpreter's
+/// canonical path (not keep the previous executable's path).
+#[test]
+fn execve_updates_proc_self_exe() {
+    use carrick_ladder::hosted::{launch_in, linux_file as elf_bytes, with_a_fourth};
+    use carrick_linux::{About, Contents, Gid, Image, Mode, Packer, TreePath, Uid, WallTime};
+
+    const AT_FDCWD: u32 = (-100i32) as u32;
+    const EXECVE: u64 = 59;
+    const READLINKAT: u64 = 267;
+    const WRITE: u64 = 1;
+
+    const PATH_LINK: u32 = FAR as u32; // "/by_link\0"
+    const PATH_EXE: u32 = PATH_LINK + 16; // "/proc/self/exe\0"
+    const BUF: u32 = PATH_LINK + 64;
+
+    let mut data_page = vec![0u8; PAGE];
+    data_page[0..9].copy_from_slice(b"/by_link\0");
+    data_page[16..31].copy_from_slice(b"/proc/self/exe\0");
+
+    let build_elf = |steps: &[Step], begins: u64| {
+        let code = code(steps);
+        let parts = [
+            Part {
+                at: AT,
+                may: SegmentFlags::EXECUTE,
+                bytes: &code[..],
+                len: code.len().next_multiple_of(PAGE),
+            },
+            Part {
+                at: FAR,
+                may: SegmentFlags::WRITE,
+                bytes: &data_page[..],
+                len: PAGE,
+            },
+        ];
+        elf_bytes(&parts, AT + begins * Step::LEN)
+    };
+
+    // `/first`: execve("/by_link", NULL, NULL)
+    let mut first_prog = Family::new();
+    let first_begins = first_prog.here();
+    first_prog.asks([EXECVE, u64::from(PATH_LINK), 0], ().into());
+    first_prog.ends();
+    let first_elf = build_elf(&first_prog.0, first_begins.0);
+
+    // `/interp`: readlinkat(AT_FDCWD, "/proc/self/exe", BUF, 64), then write(1, BUF, 16)
+    let mut interp_prog = Family::new();
+    let interp_begins = interp_prog.here();
+    interp_prog.0.push(Step::Call([
+        READLINKAT,
+        with_a_third(AT_FDCWD, BUF),
+        with_a_fourth(PATH_EXE, 64),
+    ]));
+    interp_prog
+        .0
+        .push(Step::Call([WRITE, with_a_third(1, 16), u64::from(BUF)]));
+    interp_prog.ends();
+    let interp_elf = build_elf(&interp_prog.0, interp_begins.0);
+
+    alone("execve_updates_proc_self_exe", || {
+        let mut host = boot_linux(1);
+        let mut slow = Slow::new(1);
+
+        let mut packer = Packer::new();
+        let exec_about = About {
+            user: Uid(0),
+            group: Gid(0),
+            mode: Mode(0o755),
+            modified: WallTime(0),
+        };
+        let link_about = About {
+            mode: Mode(0o777),
+            ..exec_about
+        };
+        packer
+            .file(
+                &TreePath::new("/first").unwrap(),
+                exec_about,
+                Contents::Here(first_elf),
+            )
+            .unwrap();
+        packer
+            .file(
+                &TreePath::new("/interp").unwrap(),
+                exec_about,
+                Contents::Here(interp_elf),
+            )
+            .unwrap();
+        packer
+            .file(
+                &TreePath::new("/script").unwrap(),
+                exec_about,
+                Contents::Here(b"#!/interp\n".to_vec()),
+            )
+            .unwrap();
+        packer
+            .link(&TreePath::new("/by_link").unwrap(), link_about, b"/script")
+            .unwrap();
+
+        let img = Image::of(packer).expect("pack image");
+        let there = host.map_image(img.file());
+
+        let c = carrick_linux::Container::new(Image::of(Packer::new()).expect("empty"))
+            .command(["/first"]);
+        let spec = c.launch().expect("launch spec");
+        launch_in(&mut host, LINUX, Some(&there), 1, [0, 1, 0], &spec.payload);
+        slow.serve(&mut host, |_, _| ());
+        assert_eq!(slow.news.last(), Some(&(1, EXITED)), "job 1 exited 0");
+        let out = slow.closed.first().map(Vec::as_slice).unwrap_or(&[]);
+        let nul = out.iter().position(|&b| b == 0).unwrap_or(out.len());
+        assert_eq!(&out[..nul], b"/interp", "execve must update /proc/self/exe");
 
         stop(host)
     })

@@ -1,5 +1,4 @@
-//! Reads a packed file on the host. The tests of `carrick-oci` have it too.
-use carrick_linux_abi::Owner;
+//! Reads a packed file on the host. The tests of `carrick-linux` and `carrick-oci` have it too, with what Linux says of a file.
 use carrick_wire::{
     Cursor, Record,
     image::{
@@ -9,16 +8,14 @@ use carrick_wire::{
 };
 use std::{cmp::Ordering, collections::BTreeMap, fs::File, os::unix::fs::FileExt};
 
-/// What the packed file has for one path.
+/// What the packed file has for one path. `O` is what a personality understands by the owner's bytes.
 #[derive(Clone, Debug, PartialEq)]
-pub struct Found {
+pub struct Found<O> {
     pub nr: u32,
     pub links: u32,
     pub runnable: bool,
     pub modified: i64,
-    pub mode: u32,
-    pub owner: (u32, u32),
-    pub is: u64,
+    pub owner: O,
     pub what: Inside,
 }
 #[derive(Clone, Debug, PartialEq)]
@@ -110,7 +107,7 @@ impl Packed {
         Ok(())
     }
     /// Every path in it.
-    pub fn tree(&self) -> Result<BTreeMap<Vec<u8>, Found>, Damage> {
+    pub fn tree<O: Record>(&self) -> Result<BTreeMap<Vec<u8>, Found<O>>, Damage> {
         let mut tree = BTreeMap::new();
         let mut folders = vec![(NodeNr::ROOT, Vec::new())];
         tree.insert(b"/".to_vec(), self.found(NodeNr::ROOT)?);
@@ -129,7 +126,7 @@ impl Packed {
         }
         Ok(tree)
     }
-    pub fn found(&self, nr: NodeNr) -> Result<Found, Damage> {
+    pub fn found<O: Record>(&self, nr: NodeNr) -> Result<Found<O>, Damage> {
         let (node, what) = self.node(nr)?;
         let what = match what {
             What::Folder(_) => Inside::Folder,
@@ -138,15 +135,12 @@ impl Packed {
             What::Special => Inside::Special,
         };
         let facts = node.facts();
-        let owner: Owner = facts.owner.read();
         Ok(Found {
             nr: nr.get(),
             links: facts.links,
             runnable: facts.runnable,
             modified: facts.modified.0,
-            mode: owner.mode.0,
-            owner: (owner.user.0, owner.group.0),
-            is: owner.is.0,
+            owner: facts.owner.read(),
             what,
         })
     }

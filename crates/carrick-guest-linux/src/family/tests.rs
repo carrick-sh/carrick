@@ -5967,9 +5967,14 @@ fn proc_all_rows_reject_reused_process_and_thread() {
                 let p_dir = find(at, root, &p_pid.get().to_string()).unwrap().unwrap();
                 let p_stat = find(at, p_dir, "stat").unwrap().unwrap();
                 let p_syscall = find(at, p_dir, "syscall").unwrap().unwrap();
+                let p_exe = find(at, p_dir, "exe").unwrap().unwrap();
                 assert!(
                     matches!(read_text(at, p_syscall), Err(FileEnd::Perm)),
                     "unknown asker must be refused with FileEnd::Perm on live /proc/<pid>/syscall"
+                );
+                assert!(
+                    matches!(read_text(at, p_exe), Err(FileEnd::Denied)),
+                    "unknown asker must be refused with FileEnd::Denied on live /proc/<pid>/exe"
                 );
                 let p_task = find(at, p_dir, "task").unwrap().unwrap();
                 let pt_dir = find(at, p_task, &t.get().to_string()).unwrap().unwrap();
@@ -5986,6 +5991,7 @@ fn proc_all_rows_reject_reused_process_and_thread() {
                 let old_p_id = MadeUp::id(&proc, p_dir);
                 let old_p_stat_id = MadeUp::id(&proc, p_stat);
                 let old_p_syscall_id = MadeUp::id(&proc, p_syscall);
+                let old_p_exe_id = MadeUp::id(&proc, p_exe);
                 let old_p_task_id = MadeUp::id(&proc, p_task);
                 let old_pt_dir_id = MadeUp::id(&proc, pt_dir);
                 let old_pt_stat_id = MadeUp::id(&proc, pt_stat);
@@ -6049,11 +6055,20 @@ fn proc_all_rows_reject_reused_process_and_thread() {
                 assert!(matches!(MadeUp::alive(&proc, &mut at.lend(), &by, p_dir, Asks::Stands), Err(FileEnd::Gone)));
                 assert!(matches!(find(at, p_dir, "stat"), Err(FileEnd::Gone)));
                 assert!(matches!(find(at, p_dir, "syscall"), Err(FileEnd::Gone)));
+                assert!(matches!(find(at, p_dir, "exe"), Err(FileEnd::Gone)));
                 assert!(matches!(MadeUp::list(&proc, &mut at.lend(), &by, p_dir, Mark(0), &mut po), Err(FileEnd::Gone)));
                 assert!(matches!(MadeUp::alive(&proc, &mut at.lend(), &by, p_stat, Asks::Stands), Err(FileEnd::Gone)));
                 assert!(matches!(read_text(at, p_stat), Err(FileEnd::Gone)));
                 assert!(matches!(MadeUp::alive(&proc, &mut at.lend(), &by, p_syscall, Asks::Stands), Err(FileEnd::Gone)));
                 assert!(matches!(read_text(at, p_syscall), Err(FileEnd::Gone)));
+                assert!(matches!(MadeUp::alive(&proc, &mut at.lend(), &by, p_exe, Asks::Stands), Err(FileEnd::Gone)));
+                assert!(matches!(read_text(at, p_exe), Err(FileEnd::Gone)));
+                let new_p_exe = find(at, new_p_dir, "exe").unwrap().unwrap();
+                assert_ne!(
+                    old_p_exe_id,
+                    MadeUp::id(&proc, new_p_exe),
+                    "reused process exe has distinct FileId"
+                );
                 assert!(matches!(MadeUp::alive(&proc, &mut at.lend(), &by, p_task, Asks::Stands), Err(FileEnd::Gone)));
                 assert!(matches!(find(at, p_task, &p_pid.get().to_string()), Err(FileEnd::Gone)));
                 assert!(matches!(MadeUp::list(&proc, &mut at.lend(), &by, p_task, Mark(0), &mut po), Err(FileEnd::Gone)));
@@ -6266,6 +6281,7 @@ fn proc_all_rows_and_questions_matrix() {
             let p_dir = find(at, root, &p_pid.get().to_string()).unwrap().unwrap();
             let p_stat = find(at, p_dir, "stat").unwrap().unwrap();
             let p_syscall = find(at, p_dir, "syscall").unwrap().unwrap();
+            let p_exe = find(at, p_dir, "exe").unwrap().unwrap();
             let p_task = find(at, p_dir, "task").unwrap().unwrap();
             let pt_dir = find(at, p_task, &t.get().to_string()).unwrap().unwrap();
             let pt_stat = find(at, pt_dir, "stat").unwrap().unwrap();
@@ -6275,12 +6291,13 @@ fn proc_all_rows_and_questions_matrix() {
                                 stage: &str,
                                 p_alive: bool,
                                 t_alive: bool| {
-                let cases: [(&str, Key, [bool; 3]); 9] = [
+                let cases: [(&str, Key, [bool; 3]); 10] = [
                     ("root", root, [true, true, true]),
                     ("self", self_link, [true, true, true]),
                     ("pid", p_dir, [p_alive, p_alive, p_alive]),
                     ("pid/stat", p_stat, [p_alive, p_alive, p_alive]),
                     ("pid/syscall", p_syscall, [p_alive, p_alive, p_alive]),
+                    ("pid/exe", p_exe, [p_alive, p_alive, p_alive]),
                     ("pid/task", p_task, [p_alive, p_alive, p_alive]),
                     ("pid/task/tid", pt_dir, [true, t_alive, t_alive]),
                     ("pid/task/tid/stat", pt_stat, [t_alive, t_alive, t_alive]),
@@ -6409,4 +6426,89 @@ fn an_end_with_a_long_queue_is_short() {
             assert!(steps <= 100, "steps in one hold: {steps}, with {MANY} in a row")
         })
     })
+}
+
+#[test]
+fn proc_exe_returns_gone_when_leader_exits_while_sibling_lives() {
+    use crate::about::ExePath;
+    use crate::proc::Proc;
+    use carrick_files::{Asker, Key, MadeUp, Name, RowNr};
+    use carrick_linux_abi::Dumpable;
+    use carrick_mem::Bytes;
+    use std::string::ToString;
+
+    alone(
+        "family::tests::proc_exe_returns_gone_when_leader_exits_while_sibling_lives",
+        || {
+            with_proc_machine(|at, me, first| {
+                let by_first = Asker::nobody(me);
+                let proc = Proc::new(first.family());
+                let root = Key::row(RowNr::new(0));
+                let find = |at: &mut At<'_, Top>, k: Key, n: &str| {
+                    MadeUp::find(&proc, &mut at.lend(), &by_first, k, Name::new(n.as_bytes()).unwrap())
+                };
+
+                let p = has_a_child(at, first);
+                let p_pid = p.pid;
+                let exe_bytes = Bytes::new(at, b"/bin/demo").unwrap().share(at).unwrap();
+                p.about.set_exe(at, Some(ExePath::Path(exe_bytes)));
+                let t = has_a_thread(at, &p);
+                let ct = enter_named_thread(at, &p, t, b"sib");
+
+                let p_dir = find(at, root, &p_pid.get().to_string()).unwrap().unwrap();
+                let p_exe = find(at, p_dir, "exe").unwrap().unwrap();
+                let target = ProcNamed::new(p_pid.get(), Birth::new(p_exe.of().unwrap().birth()));
+
+                // While leader lives, proc_exe returns Path("/bin/demo").
+                assert!(matches!(
+                    first.family().proc_exe(&mut at.lend(), target, Some(p_pid)),
+                    Ok(ExePath::Path(_))
+                ));
+
+                // Leader exits while sibling `ct` still lives:
+                let leader_row = Called::as_the_first(p_pid);
+                assert_eq!(p.takes_no_more_and_goes(&mut at.lend(), &leader_row, Goes::ItAlone), Ok(()));
+                while !p.sorts(&mut at.lend(), leader_row.row()) {}
+
+                // Dumpable exited leader -> Gone (ENOENT) for both self/sibling and another process.
+                assert!(
+                    matches!(
+                        first.family().proc_exe(&mut at.lend(), target, Some(p_pid)),
+                        Err(ProcReadRefused::Gone)
+                    ),
+                    "exited leader must return Gone for sibling"
+                );
+                assert!(
+                    matches!(
+                        first.family().proc_exe(&mut at.lend(), target, Some(first.pid)),
+                        Err(ProcReadRefused::Gone)
+                    ),
+                    "exited leader must return Gone for parent"
+                );
+
+                // Undumpable exited leader -> Denied (EACCES) for another process, Gone (ENOENT) for sibling.
+                p.about.its_memory(at, |its| its.dumpable = Dumpable::No);
+                assert!(
+                    matches!(
+                        first.family().proc_exe(&mut at.lend(), target, Some(first.pid)),
+                        Err(ProcReadRefused::Denied)
+                    ),
+                    "undumpable exited leader must return Denied for parent"
+                );
+                assert!(
+                    matches!(
+                        first.family().proc_exe(&mut at.lend(), target, Some(p_pid)),
+                        Err(ProcReadRefused::Gone)
+                    ),
+                    "undumpable exited leader must still return Gone for sibling"
+                );
+
+                assert_eq!(p.takes_no_more_and_goes(&mut at.lend(), &ct, Goes::ItAlone), Ok(()));
+                while !p.sorts(&mut at.lend(), ct.row()) {}
+                drop(proc);
+                goes(&p, &mut at.lend(), end_of(p_pid));
+                gets_all(at, first, &[p_pid]);
+            })
+        },
+    )
 }

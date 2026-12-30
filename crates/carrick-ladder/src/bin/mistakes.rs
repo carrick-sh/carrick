@@ -17,8 +17,8 @@ fn main() -> ExitCode {
     };
     use carrick_ladder::part::Part;
     use carrick_ladder::plant::{
-        LONGER, PrebuiltMode, Ran, Report, SLOW, Schedule, Signer, Took, WAITS, build_tests,
-        by_first_test, check, check_healthy, check_planted_rustflags, check_scheduled,
+        LONGER, PrebuiltMode, Ran, Report, SLOW, Schedule, Signer, Told, Took, WAITS, build_jobs,
+        build_tests, by_first_test, check, check_healthy, check_planted_rustflags, check_scheduled,
         every_mistake, forgotten, git_head, left_to_nobody, limit_of, listed, load_manifest,
         long_no_more, parts_missing, required_prebuilt_extras, resolve_prebuilt_mode, run_built,
         save_manifest, share, slow_no_more, test_uses_vm, watch, who_is_close,
@@ -72,7 +72,7 @@ fn main() -> ExitCode {
     let tests = tests_in(&root).expect("our own tests");
     wrong.append(&mut run_by_nobody(&tests, &all, &steps));
     wrong.append(&mut missing_somewhere(&tests, &all));
-    wrong.append(&mut carrick_ladder::sources::waits_without_a_machine(
+    wrong.append(&mut carrick_ladder::sources::in_the_wrong_company(
         &tests, &all,
     ));
 
@@ -411,8 +411,19 @@ fn main() -> ExitCode {
         let its = plant.and_then(|name| all.iter().find(|mistake| mistake.name == name));
         let its = its.and_then(|mistake| mistake.tests.iter().find(|by| by.test == test));
         let case = its.and_then(case_of);
-        let limit = limit_of(test, LIMIT.time());
-        run_built(&binaries, test, plant, case, &cargo, &[], limit)
+        let told = Told {
+            plant,
+            case,
+            jobs: build_jobs(&all, test),
+        };
+        run_built(
+            &binaries,
+            test,
+            told,
+            &cargo,
+            &[],
+            limit_of(test, LIMIT.time()),
+        )
     };
     // All places of one case may take longer than some of all: `everywhere` in tests/stumble.rs.
     let its_limit = LIMIT.time() * 4;
@@ -421,8 +432,10 @@ fn main() -> ExitCode {
         run_built(
             &binaries,
             new.test,
-            None,
-            Some(new.case),
+            Told {
+                case: Some(new.case),
+                ..Told::default()
+            },
             &cargo,
             &[],
             its_limit,
@@ -558,7 +571,7 @@ fn main() -> ExitCode {
 
     for (name, took) in &report.slow_alone {
         println!(
-            "\nSLOW      {name} took {took:.1?} alone. If it only waits, its list should say `only_waits`."
+            "\nSLOW      {name} took {took:.1?} alone. If it only waits, its list should say `only_waits`. If it only builds, it belongs into `tests/only_builds.rs`."
         );
     }
     for (name, took) in &report.hardly_waited {

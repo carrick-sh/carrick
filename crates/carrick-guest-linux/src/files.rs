@@ -6,6 +6,7 @@ use crate::{
     args::list_of_pieces,
     arguments,
     descriptors::{Copying, FileFlags, Files, NoChange, Numbers, OpenFile, What},
+    eventfd,
     linux::{Early, LinuxThread},
     pieces_of, pipe, read,
     signal::{self, Cut, waits},
@@ -222,6 +223,7 @@ fn take<S: Sys>(
             }
             got.map(ByteCount::capped)
         }
+        What::Counter(counter) => eventfd::read(cx, me, (file, counter), len, buffers),
         What::File(node, next) => read::on(cx, me, (file, node, next), asked, len, buffers),
         What::Folder(_, next) => Err(read::of_a_folder(cx, me, next, asked)),
         What::Input(from) => waits(cx, me, Cut::Restarts, |cx| {
@@ -511,9 +513,11 @@ where
         What::Null(_) | What::File(..) | What::Folder(..) => {
             (file.access(), Some(OpenFlag::LARGEFILE))
         }
-        What::Input(_) | What::Output(_) | What::Reading(_) | What::Writing(_) => {
-            (file.access(), None)
-        }
+        What::Input(_)
+        | What::Output(_)
+        | What::Reading(_)
+        | What::Writing(_)
+        | What::Counter(_) => (file.access(), None),
         What::Place(_) => (Access::Read, Some(OpenFlag::PATH)),
     };
     let all = [
@@ -545,7 +549,11 @@ fn set_flags<S: Sys, C: Cpu>(
         What::Null(_) => to.has(OpenFlag::NOATIME),
         What::File(..) | What::Folder(..) | What::Place(_) => false,
         // An input or an output is a pipe to the program.
-        What::Input(_) | What::Output(_) | What::Reading(_) | What::Writing(_) => {
+        What::Input(_)
+        | What::Output(_)
+        | What::Reading(_)
+        | What::Writing(_)
+        | What::Counter(_) => {
             let ours = [OpenFlag::NOATIME, OpenFlag::DIRECT, OpenFlag::ASYNC];
             ours.iter().any(|flag| to.has(*flag))
         }
@@ -636,7 +644,7 @@ pub(crate) fn ioctl<S: Sys>(
                 }
                 What::Input(from) => count_of(from.count_bytes(&mut cx.at)),
                 // How much of its output nobody has taken yet.
-                What::Output(_) => return Err(Early::Unwritten),
+                What::Output(_) | What::Counter(_) => return Err(Early::Unwritten),
             };
             args.with.read().place::<ControlNumber>().put(cx, ready)?
         }
@@ -675,6 +683,7 @@ pub(crate) fn fadvise64<S: Sys>(
         What::Input(_) | What::Output(_) | What::Reading(_) | What::Writing(_) => {
             return Err(Errno::ESPIPE.into());
         }
+        What::Counter(_) => return Err(Early::Unwritten),
     }
     if !wrong!(AnyLengthWillDo) {
         args.len.read().as_a_place().ok_or(Errno::EINVAL)?;

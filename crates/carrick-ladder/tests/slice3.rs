@@ -18,7 +18,7 @@ use carrick_ladder::{
     native::{Conversation, Linux, NativeRecord, RunDigest, compare_run, early_record_of},
     packed::ForCarrick,
     programs::{Case, Input, TargetArch},
-    run::{ANSWERS, status},
+    run::{ANSWERS, gives_up, status},
 };
 use carrick_wire::Count;
 use std::{
@@ -68,7 +68,7 @@ fn alone_in_a_machine(
         ));
     };
     waits.join().expect("it has told us").expect("we listen");
-    let mut output = output.expect("it runs");
+    let mut output = output.map_err(|why| gives_up(&why))?;
     if let Some(talk) = talk {
         output.stdout.bytes = talk.join().expect("it listens").expect("a pipe");
     }

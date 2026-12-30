@@ -2489,6 +2489,10 @@ impl<S: Sys> OfProcess<S> {
             Some(one.runs.as_ref().and_then(|thread| thread.waiting_in()))
         })
     }
+    /// Whether `nth` is still a live thread in this process.
+    pub(crate) fn thread_is_alive<H: Level>(&self, at: &mut At<'_, H>, nth: Nth) -> bool {
+        self.all.with(at, |all, _| all.each.get(&nth).is_some())
+    }
     /// Snapshot of an exited thread-group leader while sibling threads still live.
     ///
     /// Bare: thread count.

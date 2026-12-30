@@ -242,12 +242,11 @@ impl Row<'_, '_, '_> {
         payload: &[u8],
     ) -> Result<Ref<Process<Machine>>, StartError> {
         let what = Launch {
-            personality,
             payload: Bytes::new(self.at, payload)?.share(self.at)?,
             stdio: [None, None, None],
             image: None,
         };
-        self.kernel.launch(self.at, what)
+        self.kernel.launch(self.at, personality, what)
     }
     /// Launches toy programs, and says how each has ended.
     fn toys<const N: usize>(&mut self, all: [&[u8]; N]) -> [End; N] {
@@ -977,8 +976,8 @@ impl Pooled for Role {
 }
 impl ThreadRole<Machine> for Role {
     /// A program that has done all it does here says that it never loaded.
-    fn load(&self, cx: &mut Cx<'_, Machine>, what: &Launch<Machine>) -> Result<(), StartError> {
-        match Does::read(&what.payload) {
+    fn load(&self, cx: &mut Cx<'_, Machine>, payload: &Bytes<Machine>) -> Result<(), StartError> {
+        match Does::read(payload) {
             Does::Meet => {
                 MET_ON[Cpu::cpu().id.0 as usize].store(cx.thread().id().0, Relaxed);
                 meet()

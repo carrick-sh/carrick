@@ -361,6 +361,7 @@ pub const NO_MACHINE: &[TestFile] = &[
     ladder("frames"),
     ladder("habits"),
     ladder("inputs"),
+    ladder("inside"),
     ladder("interface"),
     ladder("jobs"),
     ladder("last_count"),
@@ -368,6 +369,8 @@ pub const NO_MACHINE: &[TestFile] = &[
     ladder("limits"),
     ladder("long_calls"),
     ladder("native"),
+    // The job `only-builds-arm64` runs it there.
+    ladder("only_builds"),
     ladder("plant"),
     ladder("soft_arm64"),
     ladder("soft_x86"),

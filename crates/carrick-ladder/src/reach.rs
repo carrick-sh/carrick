@@ -1114,7 +1114,7 @@ mod tests {
             list: "carrick_mem::mistakes",
             tests,
             only_on: None,
-            only_waits: None,
+            beside: None,
         }
     }
     const fn by(test: &'static str) -> Witness {
