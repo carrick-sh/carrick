@@ -1,8 +1,8 @@
 //! The rows of slice 2's processes, with a personality of their own. As in the files beside this one, the machine's first
 //! thread runs each.
 use super::*;
-use carrick_kernel::ForkReady;
 use carrick_kernel::Named;
+use carrick_kernel::{Description, ForkReady};
 use carrick_ladder::{
     hoard::{ENOUGH, Free, Hoard, SIZES},
     toy::{EXIT, PASS, ToyRegs},
@@ -25,6 +25,7 @@ pub(super) fn row(row: &mut Row<'_, '_, '_>, test: &str) -> bool {
             a_parent_killed_before_the_commit_has_no_child(row)
         }
         "a_child_killed_before_its_first_step" => a_child_killed_before_its_first_step(row),
+        "an_inside_launch_runs" => an_inside_launch_runs(row),
         "an_abandoned_child_leaves_nothing" => an_abandoned_child_leaves_nothing(row),
         "a_fork_without_memory_leaves_nothing" => a_fork_without_memory_leaves_nothing(row),
         "a_container_ends_with_its_first_process" => a_container_ends_with_its_first_process(row),
@@ -161,6 +162,15 @@ fn a_child_killed_before_its_first_step(row: &mut Row<'_, '_, '_>) {
         round_done()
     }
 }
+/// Its program keeps numbers in all kinds of registers over many calls, beside its maker's, which sleeps meanwhile. Then its maker sees how it
+/// ended, and goes on with its own.
+fn an_inside_launch_runs(row: &mut Row<'_, '_, '_>) {
+    for _ in 0..rounds() {
+        let maker = launch(row, Kins::LaunchesInside);
+        assert_eq!(empty(row, &maker), WELL, "how the maker left");
+        round_done()
+    }
+}
 /// Under no lock, under one, and after a sleep in which every CPU was idle. The idle check looks at it then. Or the
 /// family refuses it, in the middle of its commit.
 fn an_abandoned_child_leaves_nothing(row: &mut Row<'_, '_, '_>) {
@@ -294,6 +304,8 @@ enum Kins {
     KillsItsChild,
     GivesUp,
     HasNoMemory,
+    /// Its child loads `toy_keeps` into a memory of its own.
+    LaunchesInside,
     LeavesAChild,
     /// Has 40 children that sleep, and one that forks for ever.
     Crowd,
@@ -320,6 +332,7 @@ impl Kins {
             Kins::KillsItsChild,
             Kins::GivesUp,
             Kins::HasNoMemory,
+            Kins::LaunchesInside,
             Kins::LeavesAChild,
             Kins::Crowd,
         ];
@@ -584,6 +597,27 @@ impl KinThread {
         assert_eq!(steps, 0, "a killed child runs its program");
         cx.end_process(WELL)
     }
+    /// Once, at its second call, when its registers have the first number. After that it goes on, and sees whether it has them still.
+    fn launches_inside(&self, cx: &mut Cx<'_, Machine>) {
+        if self.calls.load(Relaxed) == 1 {
+            let child = KinThread {
+                kin: self.kin,
+                does: Kins::Keeps,
+                how: 0,
+                calls: AtomicU32::new(0),
+            };
+            let roles = self.kin.roles(&mut cx.at, child).expect("there is memory");
+            let what = Bytes::new(&mut cx.at, &[]).expect("there is memory");
+            let what = Description::of(cx, what).expect("there is memory");
+            let ready = cx.launch_inside(roles, what);
+            let child = self.commit(cx, ready).expect("nobody kills it");
+            let loaded = child.loaded_or_gone(&mut cx.at, &cx.me, Until::default());
+            assert_eq!(loaded.ok(), Some(Ok(())), "how the child loaded");
+            let end = child.closed(&mut cx.at, &cx.me, Until::default());
+            assert_eq!(end.ok(), Some(WELL), "how the child left")
+        }
+        self.answers(cx)
+    }
     fn gives_up(&self, cx: &mut Cx<'_, Machine>) {
         let ready = self.fork(cx, Kins::IsKilled, |_| {});
         let ready = ready.expect("nobody kills the parent");
@@ -752,7 +786,7 @@ impl Pooled for KinThread {
 }
 impl ThreadRole<Machine> for KinThread {
     /// A program that has done all it does here says that it never loaded.
-    fn load(&self, cx: &mut Cx<'_, Machine>, _: &Launch<Machine>) -> Result<(), StartError> {
+    fn load(&self, cx: &mut Cx<'_, Machine>, _: &Bytes<Machine>) -> Result<(), StartError> {
         match self.does {
             Kins::KeepsItsCpu => {
                 keeps_no_memory(cx);
@@ -771,6 +805,7 @@ impl ThreadRole<Machine> for KinThread {
             | Kins::KillsItsChild
             | Kins::GivesUp
             | Kins::HasNoMemory
+            | Kins::LaunchesInside
             | Kins::LeavesAChild
             | Kins::Crowd => return load_code(cx, toy!("toy_keeps")),
             Kins::ForksForEver | Kins::Sleeps | Kins::Leaves | Kins::IsKilled => {
@@ -786,6 +821,7 @@ impl ThreadRole<Machine> for KinThread {
                 Kins::KillsItsChild => self.kills_its_child(cx),
                 Kins::GivesUp => self.gives_up(cx),
                 Kins::HasNoMemory => self.has_no_memory(cx),
+                Kins::LaunchesInside => self.launches_inside(cx),
                 Kins::LeavesAChild => {
                     let child = self.fork(cx, Kins::Sleeps, |_| {});
                     let child = self.commit(cx, child).expect("nobody kills it");

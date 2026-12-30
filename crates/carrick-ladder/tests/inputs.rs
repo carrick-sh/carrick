@@ -16,7 +16,7 @@ use carrick_ladder::{
     toy::{AWAIT, COPY, COPY_NOW, KILL, Refusal, START_BESIDE},
 };
 use carrick_mem::{
-    Allowed, Goes, Mapped, Mark, NewMapping, Pool, Pooled, Ref, Sys, TakeError, Transfer,
+    Allowed, Bytes, Goes, Mapped, Mark, NewMapping, Pool, Pooled, Ref, Sys, TakeError, Transfer,
     UserRange, as_dyn,
 };
 use carrick_sync::{
@@ -835,7 +835,7 @@ impl<S: Sys> ThreadRole<S> for MidThread<S>
 where
     S: Sys<A = FakeCpu>,
 {
-    fn load(&self, cx: &mut Cx<'_, S>, what: &Launch<S>) -> Result<(), StartError> {
+    fn load(&self, cx: &mut Cx<'_, S>, payload: &Bytes<S>) -> Result<(), StartError> {
         let range = VaRange {
             start: UserVa::new(CODE).expect("code va"),
             pages: Pages(1),
@@ -853,7 +853,7 @@ where
                 all.map(at, &cx.me, range, new)
             })
             .expect("code map");
-        let bytes = &*what.payload;
+        let bytes = &**payload;
         let to = mid_range(CODE, bytes.len());
         let mut transfer = Transfer::new(&cx.space, to);
         transfer

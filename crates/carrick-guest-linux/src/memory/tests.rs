@@ -667,7 +667,7 @@ fn way_back_moves_inside_space_change() {
         toy::{Toy, map_pages},
     };
     use carrick_linux_abi::X86_64;
-    use carrick_mem::{AccessError, Pool, Pooled, Ref, Transfer, UserRange, as_dyn};
+    use carrick_mem::{AccessError, Bytes, Pool, Pooled, Ref, Transfer, UserRange, as_dyn};
     use carrick_sync::{
         Alerts, At, Drain, FamilyL, Gate, Killed, Law, Level, Locked, ObjectL, State, Top, Until,
     };
@@ -763,7 +763,7 @@ fn way_back_moves_inside_space_change() {
     }
 
     impl ThreadRole<Fakes> for WayBackThread {
-        fn load(&self, cx: &mut Cx<'_, Fakes>, what: &Launch<Fakes>) -> Result<(), StartError> {
+        fn load(&self, cx: &mut Cx<'_, Fakes>, payload: &Bytes<Fakes>) -> Result<(), StartError> {
             let rw = Rights {
                 write: true,
                 execute: false,
@@ -783,7 +783,7 @@ fn way_back_moves_inside_space_change() {
             map_pages(&cx.space, &mut cx.at, &cx.me, code_range, rw)?;
             map_pages(&cx.space, &mut cx.at, &cx.me, data_range, rw)?;
             let mut copy = vec![0u8; PAGE];
-            copy[..what.payload.len()].copy_from_slice(&what.payload);
+            copy[..payload.len()].copy_from_slice(payload);
             #[expect(
                 clippy::disallowed_methods,
                 reason = "test loader, not a Linux syscall"
@@ -1070,7 +1070,7 @@ fn fork_copies_way_back_with_memory() {
         hosted::{EXITED, Part, ROOM, Slow, boot_with, code, launch_linux, linux_program},
     };
     use carrick_linux_abi::{Features, LINUX, Pid, Tid};
-    use carrick_mem::{Pool, Pooled, Ref, as_dyn};
+    use carrick_mem::{Bytes, Pool, Pooled, Ref, as_dyn};
     use carrick_sync::{Alerts, At, Drain, Killed, Top};
     use carrick_wire::{PersonalityName, StartError};
     use core::sync::atomic::{AtomicU64, Ordering::SeqCst};
@@ -1151,8 +1151,8 @@ fn fork_copies_way_back_with_memory() {
         }
     }
     impl ThreadRole<Fakes> for HoldLinuxThread {
-        fn load(&self, cx: &mut Cx<'_, Fakes>, what: &Launch<Fakes>) -> Result<(), StartError> {
-            self.inner.load(cx, what)
+        fn load(&self, cx: &mut Cx<'_, Fakes>, payload: &Bytes<Fakes>) -> Result<(), StartError> {
+            self.inner.load(cx, payload)
         }
         fn syscall(&self, cx: &mut Cx<'_, Fakes>, imm: u16) {
             match cx.regs().call[0] {

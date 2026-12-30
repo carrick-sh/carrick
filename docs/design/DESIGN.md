@@ -546,7 +546,7 @@ impl<A: Arch> Kernel<A> { pub fn launch(&'static self, at: &mut At<Top>, what: L
 
 ```rust
 pub trait ThreadRole<A: Arch>: Send + Sync {
-    fn load(&self, cx: &mut Cx<A>, what: &Launch) -> Result<(), StartError>;  // only on a launch's first thread
+    fn load(&self, cx: &mut Cx<A>, payload: &Bytes) -> Result<(), StartError>;  // only on a process's first thread, if it began empty
     fn syscall(&self, cx: &mut Cx<A>, imm: u16);
     fn trouble(&self, cx: &mut Cx<A>, t: Trouble);  // a fault the core couldn't resolve
     fn attention(&self, cx: &mut Cx<A>, bits: Alerts);

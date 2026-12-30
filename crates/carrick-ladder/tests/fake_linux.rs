@@ -143,8 +143,8 @@ impl<S: Sys> ThreadRole<S> for Thread<S>
 where
     <S::A as Arch>::Regs: ToyRegs,
 {
-    fn load(&self, cx: &mut Cx<'_, S>, what: &Launch<S>) -> Result<(), StartError> {
-        load_code(cx, &what.payload)
+    fn load(&self, cx: &mut Cx<'_, S>, payload: &Bytes<S>) -> Result<(), StartError> {
+        load_code(cx, payload)
     }
     fn syscall(&self, cx: &mut Cx<'_, S>, _: u16) {
         let end = |cx: &mut Cx<'_, S>| {
@@ -6041,9 +6041,9 @@ impl ThreadRole<Real<FakeCpu>> for ShortThread {
     fn load(
         &self,
         cx: &mut Cx<'_, Real<FakeCpu>>,
-        what: &Launch<Real<FakeCpu>>,
+        payload: &Bytes<Real<FakeCpu>>,
     ) -> Result<(), StartError> {
-        self.0.load(cx, what)
+        self.0.load(cx, payload)
     }
     /// First comes the program's own fork, with memory enough, and only that one's answer is for the program. Of an `mmap`
     /// only the last one is the program's own. If it says `vfork`, its child has as many frames as the first argument says, until
