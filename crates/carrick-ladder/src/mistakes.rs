@@ -50,6 +50,10 @@ carrick_wire::mistakes! {
     ABadRoundIsTimed => ["carrick-ladder a_timed_line_that_fails_ends_the_shell" says "a line that fails"];
     /// The runner doesn't say which case has to notice a mistake. So whichever comes first does, and the words are another one's.
     AnyCaseMayNotice => ["carrick-ladder named::tests::a_list_names_the_case" says "any case may notice it"];
+    /// A list names the case in which the kernel crashes, and the runner doesn't see that it's one. So the test goes through all others first.
+    ACrashIsNobodysCase => ["carrick-ladder named::tests::a_list_names_the_case" says "all others run before the one that crashes"];
+    /// A test says of a crash first where it was, in a line of its own. That changes with the code, so no list can name the case and the words.
+    ItsPlaceComesFirst => ["carrick-ladder run::tests::a_crash_has_its_case_and_its_words_in_one_line" says "no list can name both"];
     /// The longer time that `starts` needs on our own arm64 CPU goes to every case. So one that hangs is noticed later.
     AnyCaseHasLonger => ["carrick-ladder early::tests::only_starts_has_longer_and_only_on_our_arm_cpu"
         says "who has longer there"];
