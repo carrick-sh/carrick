@@ -31,7 +31,8 @@ carrick_wire::mistakes! {
         "carrick-ladder poll_lists::a_descriptor_goes_while_somebody_polls_it" says "nobody has come to place"];
     /// A wake says "look again". Here it's the answer, and somebody else has read the byte meanwhile.
     AWakeIsAnAnswer => ["carrick-ladder poll_lists::a_poll_of_several_sleeps_until_one_comes"
-        says "somebody else has the byte before it looks"];
+        says "somebody else has the byte before it looks",
+        "carrick-ladder each_scenario_ends_as_on_linux" says "nothing is ready at the new counter, and a poll finds 0"];
     /// Nobody hears that the other side has gone, unless they have asked for it.
     HupHasToBeAsked => ["carrick-ladder polls::a_poll_sleeps_until_something_comes"
         says "somebody waits for bytes or room, and not for the end"];

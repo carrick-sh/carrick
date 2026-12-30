@@ -24,6 +24,7 @@
 //! | `S8` | A pipe's number is closed as a `read` sleeps there, and another pipe gets it |
 //! | `S9` | Two threads `vfork` at once while a third one maps and unmaps. Or a thread ends the process meanwhile |
 //! | `N8` | A thread makes threads or processes as another one calls `execve` or ends the process |
+//! | `N12` | A pipe's or a counter's number is closed as a `poll` sleeps there or begins, and another counter gets it |
 //!
 //! **Each scenario knows all that Linux may answer.** If it sees anything else, it says the seed, the scenario, the round and what it saw, and
 //! the program ends with 1. The lists are those of `docs/design/lessons.md`, section 7.
@@ -371,7 +372,7 @@ impl Scenario {
         number_in(&self.name[1..])
     }
 }
-static ALL: [Scenario; 9] = [
+static ALL: [Scenario; 10] = [
     Scenario {
         name: b"S1",
         threads: 4,
@@ -506,6 +507,21 @@ static ALL: [Scenario; 9] = [
             b"an exit_group comes before the first clone",
             b"an exit_group comes between the clones",
             b"an exit_group comes after the last clone",
+        ],
+    },
+    Scenario {
+        name: b"N12",
+        threads: 3,
+        kinds: &n12::KINDS,
+        results: &[
+            b"a poll has slept through its close, and finds no file",
+            b"a poll has slept through its close, and finds the new file",
+            b"a poll has slept through its close, finds nothing at the new file, and finds it later",
+            b"a poll has slept through its close, its own pipe ends, and it finds the new file",
+            b"a poll has slept through its close, and is killed there",
+            b"a poll that begins beside a close finds the first pipe",
+            b"a poll that begins beside a close finds the new file",
+            b"a poll that begins beside a close finds no file",
         ],
     },
 ];
@@ -2313,6 +2329,229 @@ mod n8 {
         |chance| plays(chance, true, ByExitGroup),
         |chance| plays(chance, false, ByExecve),
         |chance| plays(chance, false, ByExitGroup),
+    ];
+}
+
+mod n12 {
+    use super::*;
+
+    const SIGPIPE: u64 = 13;
+    const EPIPE: i64 = -32;
+    const EVENTFD2: u64 = number(290, 19);
+    /// `struct pollfd`, `events` and `revents`: poll(2).
+    const POLLIN: u64 = 1;
+    const POLLOUT: u64 = 4;
+    const BOTH: u64 = POLLIN | POLLOUT;
+    const POLLNVAL: u64 = 32;
+    /// What the number stands for until it's closed. A counter takes its place, of eventfd(2).
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum First {
+        APipe,
+        ACounter,
+    }
+    use First::*;
+    /// What the poll has to do with it. It looks at the number again each time that it wakes, and sleeps at the file that it has found first. So
+    /// the first file wakes it, and it answers for the new one.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Then {
+        NobodyHasTheNumber,
+        TheNewOneIsReady,
+        /// It wakes once more before that, and finds nothing.
+        TheNewOneIsReadyLater,
+        /// Nobody can write to the first pipe any more.
+        TheFirstOneEnds,
+        ItIsKilled,
+        /// The poll begins about when the number is closed. Both files are ready, and each says something else.
+        ItBegins,
+        /// The same, and nothing is ready, and nobody gets the number. It may go between the poll's look and its sleep.
+        ItBeginsWithNothingReady,
+    }
+    use Then::*;
+    impl Then {
+        fn is_a_beginning(self) -> bool {
+            matches!(self, ItBegins | ItBeginsWithNothingReady)
+        }
+        fn has_a_new_one(self) -> bool {
+            !matches!(self, NobodyHasTheNumber | ItBeginsWithNothingReady)
+        }
+    }
+    /// In the table: what the poll has said, what it has found, and then 1.
+    const ANSWER: usize = 0;
+    const FOUND: usize = 1;
+    const HAS_SAID: usize = 2;
+
+    struct Poll {
+        at: u64,
+        asks: u64,
+        begins: Option<Pause>,
+    }
+    extern "C" fn polls(what: u64) {
+        // SAFETY: the first thread waits for this one's end, or the process is killed.
+        let what = unsafe { &*(what as *const Poll) };
+        if let Some(pause) = what.begins {
+            table().line(0, 2);
+            pause.wait()
+        }
+        let mut one = what.at | what.asks << 32;
+        let answer = call(PPOLL, [&raw mut one as u64, 1]);
+        table().seen[ANSWER].store(answer as u64, SeqCst);
+        table().seen[FOUND].store(one >> 48, SeqCst);
+        table().seen[HAS_SAID].store(1, SeqCst)
+    }
+    fn counter(begins_with: u64) -> u64 {
+        must(call(EVENTFD2, [begins_with, 0]))
+    }
+    fn adds_one(to: u64) -> i64 {
+        let one = 1u64;
+        call(WRITE, [to, &raw const one as u64, 8])
+    }
+    /// Its thread polls the number, and it closes that meanwhile, and gets it again.
+    fn closes(number: u64, then: Then, [begins, closes, opens]: [Pause; 3]) {
+        let poll = Poll {
+            at: number,
+            // Only a counter can be written to, so its answer isn't that of a pipe.
+            asks: if then == ItBegins { BOTH } else { POLLIN },
+            begins: then.is_a_beginning().then_some(begins),
+        };
+        let thread = Thread::new(polls, &raw const poll as u64);
+        let has_said = || table().seen[HAS_SAID].load(SeqCst) == 1;
+        if then.is_a_beginning() {
+            table().line(0, 2);
+            closes.wait()
+        } else {
+            until_it_sleeps_in(pid(), thread.id, PPOLL)
+        }
+        must(call(CLOSE, [number]));
+        opens.wait();
+        if then.has_a_new_one() {
+            let new = counter(u64::from(then != TheNewOneIsReadyLater));
+            is_right(
+                new == number,
+                b"a new counter has another number: ",
+                new as i64,
+            )
+        }
+        table().line(1, 2);
+        if then == TheNewOneIsReadyLater {
+            table().line(2, 2);
+            // The first file has woken it. A thread that has gone sleeps nowhere, and has said something.
+            table().waits_until(|| has_said() || sleeps_in(pid(), thread.id) == Ok(Some(PPOLL)));
+            is_right(
+                !has_said(),
+                b"nothing is ready at the new counter, and a poll finds ",
+                table().seen[FOUND].load(SeqCst) as i64,
+            );
+            let answer = adds_one(number);
+            is_right(answer == 8, b"a write to the new counter says ", answer);
+            table().line(3, 2)
+        }
+        thread.join();
+        let [answer, found] = [ANSWER, FOUND].map(|which| table().seen[which].load(SeqCst));
+        is_right(
+            answer == 1,
+            b"a poll whose number is closed says ",
+            answer as i64,
+        );
+        result(match (then, found) {
+            (NobodyHasTheNumber, POLLNVAL) => 0,
+            (TheNewOneIsReady, POLLIN) => 1,
+            (TheNewOneIsReadyLater, POLLIN) => 2,
+            (TheFirstOneEnds, POLLIN) => 3,
+            (ItBegins, POLLIN) => 5,
+            (ItBegins, BOTH) => 6,
+            (ItBegins | ItBeginsWithNothingReady, POLLNVAL) => 7,
+            _ => wrong(b"a poll whose number is closed finds ", found as i64),
+        });
+        if then.has_a_new_one() {
+            must(call(CLOSE, [number]));
+        }
+    }
+    fn plays(chance: &mut Chance, first: First, then: Then) {
+        Action::plain(IGNORE).set(SIGPIPE);
+        let pauses = [(); 3].map(|()| chance.pause());
+        // The number that is closed, and where this process wakes whoever polls.
+        let (number, wakes) = match first {
+            APipe => {
+                let (hears, says) = Pipe::ends();
+                (hears.descriptor(), says.descriptor())
+            }
+            ACounter => {
+                let its = counter(0);
+                (its, its)
+            }
+        };
+        let gives = || adds_one(wakes);
+        if then == ItBegins {
+            let answer = gives();
+            is_right(answer == 8, b"a write before the poll says ", answer)
+        }
+        let closer = child(|| {
+            if first == APipe {
+                must(call(CLOSE, [wakes]));
+            }
+            closes(number, then, pauses)
+        });
+        if first == APipe {
+            must(call(CLOSE, [number]));
+        }
+        table().line(1, 2);
+        match then {
+            ItBeginsWithNothingReady => {
+                // Without this a poll that sleeps would sleep for ever. One that has seen the close is through already.
+                let answer = gives();
+                is_right(
+                    [8, EPIPE].contains(&answer),
+                    b"a write beside a poll says ",
+                    answer,
+                )
+            }
+            NobodyHasTheNumber | TheNewOneIsReady => {
+                // Whoever polls has the first file until it's through.
+                let answer = gives();
+                is_right(answer == 8, b"a write under a poll says ", answer)
+            }
+            TheNewOneIsReadyLater => {
+                let answer = gives();
+                is_right(answer == 8, b"a write under a poll says ", answer);
+                table().line(2, 2);
+                table().line(3, 2);
+                // The first write may wake it as late as now, and then the poll is through.
+                let answer = gives();
+                is_right(
+                    [8, EPIPE].contains(&answer),
+                    b"a second write under a poll says ",
+                    answer,
+                )
+            }
+            ItIsKilled => {
+                must(call(KILL, [closer, SIGKILL]));
+                ends_with(closer, BY_SIGKILL, b"whoever is killed in a poll: ");
+                let answer = gives();
+                is_right(
+                    answer == EPIPE,
+                    b"whoever polled a pipe is dead, and a write says ",
+                    answer,
+                );
+                result(4);
+                must(call(CLOSE, [wakes]));
+                return;
+            }
+            TheFirstOneEnds | ItBegins => {}
+        }
+        must(call(CLOSE, [wakes]));
+        ends_with(closer, code(0), b"whoever closes under a poll: ")
+    }
+    pub const KINDS: [fn(&mut Chance); 10] = [
+        |chance| plays(chance, APipe, TheNewOneIsReady),
+        |chance| plays(chance, APipe, ItBegins),
+        |chance| plays(chance, ACounter, TheNewOneIsReadyLater),
+        |chance| plays(chance, APipe, TheFirstOneEnds),
+        |chance| plays(chance, APipe, ItBeginsWithNothingReady),
+        |chance| plays(chance, ACounter, NobodyHasTheNumber),
+        |chance| plays(chance, APipe, ItBegins),
+        |chance| plays(chance, APipe, ItIsKilled),
+        |chance| plays(chance, ACounter, TheNewOneIsReady),
+        |chance| plays(chance, APipe, TheNewOneIsReadyLater),
     ];
 }
 
