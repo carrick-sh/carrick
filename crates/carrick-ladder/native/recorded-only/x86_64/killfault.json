@@ -1,7 +1,7 @@
 {
   "program": "killfault",
   "arch": "x86_64",
-  "program_sha256": "0cf78ea22f8de6ed2191c18f495140e057b34dee9484b6c1d624878d95848882",
+  "program_sha256": "0abdadd4ab062ea0c0d3e1a413e57fd11eedc2c9815283e6a9bce3d4e064a6fc",
   "kernel": "7.0.0-1020-azure",
   "taken": {
     "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
@@ -18,7 +18,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "1c3dc0c66d41c0fa763cc541230529e9be202545b025e20794274ee88606af91",
+    "by_sha256": "b8dd5e8e44a075589bd81583eb34318fd75b3a3e3d714e925b4e24912dea42d5",
     "noticed": [
       0,
       1,
