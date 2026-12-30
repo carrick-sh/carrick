@@ -81,6 +81,7 @@ fn watches<S: Sys>(
                 | What::Counter(_)
                 | What::File(..)
                 | What::Folder(..)
+                | What::Somebody(_)
                 | What::Place(_) => return Err(Errno::EINVAL.into()),
             };
             // The flags say nothing here, as on Linux.
