@@ -643,6 +643,9 @@ carrick_wire::mistakes! {
         "carrick-guest-linux family::tests::everybody_looks_who_waits_for_a_stop" says "I2: somebody waits for what is there",
         "carrick-guest-linux stops::many::two_threads_wait_for_one_stop" says "I2: somebody waits for what is there",
         "carrick-guest-linux stops::ships::two_threads_wait_for_one_stop" says "I2: somebody waits for what is there"];
+    /// A child stops, and many sleep in waits for that. The first few are woken, and whoever sent the news goes away.
+    TheOtherSleepersArentWoken => [
+        "carrick-guest-linux family::tests::all_who_sleep_look_as_a_child_stops" says "who looks as a child stops"];
     /// A child has ended, and somebody tells its parent only then that it has stopped. The end is lost.
     LateNewsHidesAnEnd => [
         "carrick-guest-linux family::tests::late_news_changes_no_end" says "an end, and then late news"];

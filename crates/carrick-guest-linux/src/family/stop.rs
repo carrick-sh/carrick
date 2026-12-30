@@ -25,15 +25,25 @@ pub(super) struct Heard<S: Sys> {
     itself: Option<Told<S>>,
     its_parent: Option<ToldOfAChild<S>>,
 }
-/// Who was told what a child did, or that orphans have come, and what is still to do for that signal.
+/// Who was told what a child did, or that orphans have come, and what is still to do for that: who sleeps in a wait there and hasn't been looked at,
+/// and who hasn't heard of the signal.
 pub(super) struct ToldOfAChild<S: Sys> {
     parent: Ref<Member<S>>,
-    rest: signal::RestOfSigchld<S>,
+    sleepers: Round,
+    rest: Option<signal::RestOfSigchld<S>>,
 }
 impl<S: Sys> ToldOfAChild<S> {
-    pub(super) fn new(parent: &Ref<Member<S>>, rest: signal::Rest<S>) -> Self {
-        let (parent, rest) = (parent.clone(), rest.of_sigchld());
-        ToldOfAChild { parent, rest }
+    /// `None` if nothing is left to do.
+    pub(super) fn new(
+        parent: &Ref<Member<S>>,
+        sleepers: Round,
+        rest: Option<signal::Rest<S>>,
+    ) -> Option<Self> {
+        (!sleepers.is_over() || rest.is_some()).then(|| ToldOfAChild {
+            parent: parent.clone(),
+            sleepers,
+            rest: rest.map(signal::Rest::of_sigchld),
+        })
     }
     /// `between` comes before each hold.
     pub(super) fn finishes<H: Level>(
@@ -41,7 +51,21 @@ impl<S: Sys> ToldOfAChild<S> {
         at: &mut At<'_, H>,
         between: fn(&mut At<'_, H>),
     ) {
-        if let Some(ToldOfAChild { parent, rest }) = told {
+        let Some(told) = told else { return };
+        let ToldOfAChild {
+            parent,
+            mut sleepers,
+            rest,
+        } = told;
+        // Whoever sleeps there looks for itself, however late it's woken.
+        while !sleepers.is_over() {
+            between(at);
+            sleepers = parent.children.a_portion(at, sleepers);
+            if wrong!(TheOtherSleepersArentWoken) {
+                break;
+            }
+        }
+        if let Some(rest) = rest {
             rest.finishes(at, &parent.signals, between)
         }
     }
@@ -107,6 +131,10 @@ impl<S: Sys> Known<S> {
     /// `stop_news`)*. What comes back is what is left of that signal.
     ///
     /// The entry gets the news in any case, because a wait asks before it tells of it. SIGCHLD only comes if the process still goes on.
+    ///
+    /// **Nobody who sleeps is woken in this hold,** because it may have much to do already: all threads of the child have their queues looked through. It
+    /// goes over them afterwards, a few in each hold ([`ToldOfAChild::finishes`]). Each of them is looked at as a new wait looks, so it finds the news of
+    /// every child, and a newer round has all that an older one had to say.
     fn tells_of_a_halt(
         &self,
         at: &mut At<'_, FamilyL>,
@@ -129,12 +157,13 @@ impl<S: Sys> Known<S> {
         let sent = sent.unwrap_or_default();
         let process = self.process(parent.pid);
         let hears = |at: &mut At<'_, _>, _| {
-            (parent.children).pulse(at, |all| all.does(who, news.life()), Children::all_is_told)
+            (parent.children).begins_a_round(at, |all| all.does(who, news.life()))
         };
-        let ((), rest, news) = (parent.signals).hears_of_a_child(at, process, sent, budget, hears);
+        let (((), sleepers), rest, news) =
+            (parent.signals).hears_of_a_child(at, process, sent, budget, hears);
         check(news.is_none(), "SIGCHLD ends no halt");
         let rest = rest.filter(|_| !wrong!(TheParentsRestIsForgotten));
-        rest.map(|rest| ToldOfAChild::new(parent, rest))
+        ToldOfAChild::new(parent, sleepers, rest)
     }
 }
 impl<S: Sys> Member<S> {

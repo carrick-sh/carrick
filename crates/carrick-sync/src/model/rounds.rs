@@ -22,6 +22,8 @@ scenarios! {
     two_changes_and_an_object = two_changes_and_an_object(), None;
     whoever_changes_waits_for_one_it_wakes = whoever_changes_waits_for_one_it_wakes(), None;
     one_with_two_watches = one_with_two_watches(), Some(4);
+    something_to_take_comes_between_two_portions = something_to_take_comes_between_two_portions(), Some(3);
+    two_rounds_with_different_news = two_rounds_with_different_news(), Some(3);
 }
 
 /// Two things that may be there. Whoever looks takes neither.
@@ -53,7 +55,41 @@ impl State for Sign {
         *self
     }
 }
-impl OnlyLooks for Sign {
+impl InRounds for Sign {
+    const A_PORTION: usize = 1;
+}
+impl OnlyLooks for Sign {}
+/// Tokens that somebody takes, and signs that nobody takes. Whoever sleeps hears of a token in the hold that brings it, and goes by that alone, so
+/// that many may sleep there. A sign goes over them in a round, and stays.
+#[derive(Default)]
+struct Both {
+    sign: Sign,
+    /// Only for one hold.
+    token_comes: bool,
+}
+impl State for Both {
+    type Shared = AlsoInRounds;
+    /// `None` is for a token.
+    type Want = Option<Want>;
+    type Got = ();
+    const NAME: &'static str = "a sign or a token";
+    fn ready(&self, _: &AlsoInRounds, want: &Option<Want>) -> bool {
+        match want {
+            _ if self.token_comes => want.is_none(),
+            Some(sign) => self.sign.ready(&Rounds::default(), sign),
+            None => false,
+        }
+    }
+    fn is_over(&self) -> bool {
+        !self.token_comes
+    }
+    fn take(&mut self, _: &AlsoInRounds, want: &Option<Want>) {
+        if want.is_none() {
+            self.token_comes = false
+        }
+    }
+}
+impl InRounds for Both {
     const A_PORTION: usize = 1;
 }
 type Signs<const SHIPS: bool> = G<Sign, SHIPS>;
@@ -265,4 +301,63 @@ fn one_with_two_watches<const SHIPS: bool>() {
         "how often the one beside it was told"
     );
     drop(behind)
+}
+/// A sign goes over all who sleep, one in each hold. This begins it, and goes on until its end.
+fn a_sign_comes<const SHIPS: bool>(both: &G<Both, SHIPS>, f: impl FnOnce(&mut Sign)) {
+    let ((), mut round) = both.begins_a_round(&mut top(), |both| f(&mut both.sign));
+    while !round.is_over() {
+        round = both.a_portion(&mut top(), round)
+    }
+}
+/// Two sleep for a sign, and one for a token. The token comes at any moment of the sign's round, and all three hear of what they wait for.
+fn something_to_take_comes_between_two_portions<const SHIPS: bool>() {
+    let (w, both) = (World::<SHIPS>::new(), gate(Both::default()));
+    let sleeps = |i: usize, want: Option<Want>| go!([w, both] both.wait(&mut top(), &w.me(i), want, FOREVER));
+    let two = [sleeps(0, Some(Want::Bytes)), sleeps(1, Some(Want::Bytes))];
+    let (token, has_come) = TakesAToken::at(&both);
+    let other = go!([both] {
+        both.pulse(&mut top(), |both| both.token_comes = true, |both| both.token_comes = false);
+        drain()
+    });
+    a_sign_comes(&both, |sign| sign.bytes = true);
+    for one in two {
+        assert!(join(one).is_ok(), "nobody has killed it")
+    }
+    join(other);
+    assert!(both.withdraw(&mut top(), &token.node).is_none());
+    assert_eq!(has_come.load(SeqCst), 1, "who got the token")
+}
+/// Two signs come at any moment of each other. Whoever hasn't been looked at for the first one yet hears of it from the second one's round.
+fn two_rounds_with_different_news<const SHIPS: bool>() {
+    let (w, both) = (World::<SHIPS>::new(), gate(Both::default()));
+    let one = go!([w, both] both.wait(&mut top(), &w.me(0), Some(Want::Bytes), FOREVER));
+    let two = go!([w, both] both.wait(&mut top(), &w.me(1), Some(Want::Room), FOREVER));
+    let other = go!([both] a_sign_comes(&both, |sign| sign.room = true));
+    a_sign_comes(&both, |sign| sign.bytes = true);
+    for one in [one, two] {
+        assert!(join(one).is_ok(), "nobody has killed it")
+    }
+    join(other)
+}
+/// It waits for a token, and counts what it gets.
+struct TakesAToken<const SHIPS: bool> {
+    node: Node<Both, ObjectL, Loom<SHIPS>>,
+    got: Arc<AtomicU32>,
+}
+impl<const SHIPS: bool> Observer<Both> for TakesAToken<SHIPS> {
+    type Ref = Ref<Self>;
+    fn granted(this: &Ref<Self>, _: &mut At<'_, Drain>, (): ()) {
+        this.got.fetch_add(1, SeqCst);
+    }
+}
+impl<const SHIPS: bool> TakesAToken<SHIPS> {
+    fn at(both: &G<Both, SHIPS>) -> (Ref<Self>, Arc<AtomicU32>) {
+        let got = Arc::new(AtomicU32::new(0));
+        let it = Ref::new(TakesAToken {
+            node: Node::new(),
+            got: got.clone(),
+        });
+        both.enrol(&mut top(), &it, |it: &Self| &it.node, None);
+        (it, got)
+    }
 }

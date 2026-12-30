@@ -24,7 +24,9 @@ use core::{
 #[cfg(test)]
 pub(crate) mod looks;
 mod rounds;
-pub use rounds::{A_PORTION, Beside, OnlyLooks, Round, RoundNr, Rounds};
+pub use rounds::{
+    A_PORTION, AlsoInRounds, Beside, Counts, InRounds, OnlyLooks, Round, RoundNr, Rounds,
+};
 
 /// Whether a gate's queue still holds any waiter when a hold ends.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -482,6 +484,10 @@ impl<T: State, L: Spin, P: Platform> Waiting<T, L, P> {
                 // SAFETY: we hold the lock, and it is in our queue.
                 let (who, want) = unsafe { place.waiter() };
                 if !self.state.ready(shared, &want) {
+                    if wrong!(AnyLookIsTheRounds) {
+                        // SAFETY: as above.
+                        unsafe { place.inner(|i| i.seen = shared.now()) }
+                    }
                     let fifo = T::FIFO && !wrong!(FifoSkipsFirst);
                     let sorted = if T::SORTED {
                         !wrong!(SortedScansAll)
