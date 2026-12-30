@@ -1038,8 +1038,7 @@ impl<S: Sys> Known<S> {
             let is_first = self.leaving.is_none();
             let has_children = !who.children.with(at, |all, _| all.is_empty());
             if !has_children && (is_first || wrong!(AnEndOvertakesAnother)) {
-                let does = (&mut signal::Budget::of_one_hold(), &mut hold.unfinished);
-                hold.gone.0 = Some(self.loses(at, who.pid, how, None, does));
+                self.leaves_alone(at, who.pid, how, &mut hold);
                 return hold;
             }
             if has_children && (is_first || wrong!(TwoLeaveAtOnce)) {
@@ -1054,6 +1053,18 @@ impl<S: Sys> Known<S> {
         }
         self.goes_on(at, who, &mut hold);
         hold
+    }
+    /// It has no children, and nobody else is leaving. Separate so `leaves` keeps its own stack small.
+    #[inline(never)]
+    fn leaves_alone(
+        &mut self,
+        at: &mut At<'_, FamilyL>,
+        pid: Pid,
+        how: Status,
+        hold: &mut AHold<S>,
+    ) {
+        let does = (&mut signal::Budget::of_one_hold(), &mut hold.unfinished);
+        hold.gone.0 = Some(self.loses(at, pid, how, None, does));
     }
     /// It has children, and nobody else is leaving. A function of its own, so that its caller has no room for this on its stack.
     #[inline(never)]
