@@ -157,7 +157,11 @@ unsafe fn run_exit_case(flags: u64, signal: i32, empty: &libc::sigset_t) {
     }
     wait_parent_signal(signal, empty);
     let mut st = 0i32;
-    let flags_w = if signal == libc::SIGCHLD { 0 } else { libc::__WALL };
+    let flags_w = if signal == libc::SIGCHLD {
+        0
+    } else {
+        libc::__WALL
+    };
     let pid = loop {
         let r = libc::waitpid(child as i32, &mut st, flags_w);
         if r == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
