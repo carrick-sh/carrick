@@ -13,7 +13,13 @@ pub mod mistakes;
 use carrick_bare::target_dir;
 use carrick_elf::{Address, Elf, FileOffset, Machine};
 use carrick_wire::{Cursor, index, record, wrong};
-use std::{collections::BTreeMap, env, fs, iter, process::Command};
+use std::{
+    collections::BTreeMap,
+    env,
+    fs::{self, File},
+    iter,
+    process::Command,
+};
 
 /// So many bytes may a function of the kernel have for itself: an eighth of the 12 KiB that a thread may use.
 ///
@@ -109,6 +115,12 @@ impl Build {
 pub fn build(how: Build, package: &str, program: &str) -> Result<Vec<(Cpu, Vec<u8>)>, String> {
     let asks = env::current_exe().map_err(|why| format!("this program has no name: {why}"))?;
     let into = target_dir(&asks).join("frames");
+    // On a Mac, Cargo takes a finished file away for a moment, even if nothing is new. So one at a time, from the build to the read, as in
+    // `build_kernel_as`.
+    let turn = fs::create_dir_all(&into)
+        .and_then(|()| File::create(into.join("kernel.lock")))
+        .and_then(|file| file.lock().map(|()| file));
+    let _turn = turn.map_err(|why| format!("no turn in {}: {why}", into.display()))?;
     let mut cargo = Command::new(env!("CARGO"));
     cargo
         .args(["build", "--locked", "--profile", how.profile()])

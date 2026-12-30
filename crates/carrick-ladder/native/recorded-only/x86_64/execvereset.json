@@ -1,0 +1,41 @@
+{
+  "program": "execvereset",
+  "arch": "x86_64",
+  "program_sha256": "5d3178971222d8c528e40b649b0abe9d255d3e099a62816b8b252752d5134e28",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 246,
+  "stdout_sha256": "45aebb111a56c1b6689461febc5a3601e3f40056a69fbf53f1a1d06a4a25a019",
+  "stdout": "sigchld_reset_to_dfl=true\nsigusr2_reset_to_dfl=true\nsigpipe_still_ign=true\naltstack_is_a_new_one=true\naltstack_size_is_nonzero=true\naltstack_sp_is_nonnull=true\naltstack_flag_enabled=true\nsigusr1_mask_preserved=true\nsigusr1_pending_preserved=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "cc400d097840bebf48dbf9e8ceaab1027129a7e678bcae5d006f4c407756f96d",
+    "noticed": [
+      1,
+      7,
+      9,
+      10,
+      13,
+      14,
+      59,
+      127,
+      131,
+      158,
+      200,
+      218
+    ],
+    "unnoticed": [
+      11,
+      12
+    ]
+  }
+}

@@ -86,6 +86,26 @@ impl<S: Sys> Place<S> {
             self.0.node().alive(tok, asker, asks)
         })
     }
+    /// Maximum number of bytes a single [`write`](Self::write) reads from the caller's buffer,
+    /// or `None` if this node is read-only.
+    ///
+    /// Bare: byte count.
+    pub(crate) fn write_limit(&self) -> Option<usize> {
+        self.0.node().write_limit()
+    }
+    /// Writes bytes to a writable made-up node.
+    ///
+    /// Bare: raw bytes written by the caller.
+    pub(crate) fn write<W: AtWait<S>>(
+        &self,
+        at: &mut W,
+        me: &LinuxThread<S>,
+        bytes: &[u8],
+    ) -> Result<(), NodeEnd> {
+        wait_file(at, me, |tok, asker, _until| {
+            self.0.node().write(tok, asker, bytes)
+        })
+    }
     /// Generates the full text of a made-up file into `shown`, swapping atomically on success.
     pub(crate) fn fill<W: AtWait<S>>(
         &self,

@@ -1,7 +1,7 @@
 //! Threads, and what kernel code running on one can reach.
 use crate::{
     ContainerNr, CpuSet, First, Kernel, Kill, LeftAt, Moved, Process, Seat, ThisCpu, ThreadRole,
-    Trouble, WallWaiters, drain_here,
+    Trouble, WallWaiters, drain_here, finishes,
     process::{Borrowed, Goes, Lent, Sole},
     trace::{count, trace},
     worked::{Share, Usage},
@@ -762,6 +762,10 @@ impl<'a, S: Sys> Cx<'a, S> {
             // time, `enter_user` is back at once, and `catch_up` sees to that.
             if !wrong!(CallsErrandsWait) {
                 drain_here::<S>(&mut self.at.lend())
+            }
+            // Before the look at the word, because this may take a while. Whoever has been killed comes here too.
+            if ThisCpu::<S>::mine().has_a_rest() && !wrong!(ACallGoesBackWithARest) {
+                finishes::<S>(&mut self.at.lend())
             }
             if wrong!(CallsTakeTheInterrupt) {
                 let (cpu, mut at) = ThisCpu::<S>::here(&mut self.at);

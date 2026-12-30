@@ -159,9 +159,13 @@ These work, within the limits that are named, and on both CPUs unless it says ot
 
 - **`ppoll`:** The same. While it waits, the thread has the signal mask that the call brings. With a time of 0 it is EINTR if the mask lets a signal through that was waiting, and nothing is ready.
 
+- **`select`, only on x86-64:** The same as `pselect6` without signals, but for the time: it is a `struct timeval`.
+
+- **`pselect6`:** All of it, with the three sets, the time that is left, and the signals. It waits as `poll` does, and answers ENOSYS for the same few things that can't be waited for yet. A descriptor that is closed when the call begins is EBADF. If another thread closes one later, nobody wakes for that, and the next look puts it into every set that has asked for it, as on Linux. One thing is different on purpose: Linux ignores the bits behind the room that a process's table of descriptors has, and that room never shrinks. Here the room ends with the 64 descriptors in which the highest open one is. So a closed descriptor far above that one is ignored where Linux may say EBADF, if the process once had more of them open. select(2) says that it's ignored.
+
 - **`eventfd`, only on x86-64:** The same as `eventfd2` without a flag.
 
-- **`eventfd2`:** All of the number and its three flags, for `read`, `readv`, `write`, `writev`, `poll`, `ppoll`, `dup`, `fcntl`, `lseek`, `pread64` and `close`. A `write` has to bring exactly 8 bytes, and more than that is EINVAL too, which eventfd(2) doesn't say. In a `writev` each piece is such a write of its own. ENOSYS, and counted, for what nobody has asked real Linux yet: `fstat`, `fstatfs`, `fadvise64` and `FIONREAD`.
+- **`eventfd2`:** All of the number and its three flags, for `read`, `readv`, `write`, `writev`, `poll`, `ppoll`, `select`, `pselect6`, `dup`, `fcntl`, `lseek`, `pread64` and `close`. A `write` has to bring exactly 8 bytes, and more than that is EINVAL too, which eventfd(2) doesn't say. In a `writev` each piece is such a write of its own. ENOSYS, and counted, for what nobody has asked real Linux yet: `fstat`, `fstatfs`, `fadvise64` and `FIONREAD`.
 
 - **`socket`:** There are no sockets yet, so every family is EAFNOSUPPORT. As on Linux, an unknown flag comes before that, and is EINVAL. So is a type that there isn't, if the family has a number below 46, which Linux could know.
 
@@ -248,6 +252,8 @@ These work, within the limits that are named, and on both CPUs unless it says ot
 - **`sysinfo`:** How long the machine is up, how much memory it has, how much of that is free, and how many threads there are. The rest is 0: see "Different for now".
 
 - **`getrusage`:** For the process and the thread: both times, the most memory that the process ever had, faults, and how often it has slept and given way. Those of its children count once somebody has waited for them. For what is always 0 see "Different for now".
+
+- **`times`:** Own process CPU time and reaped children's CPU time in 10 ms ticks (`USER_HZ = 100`), with elapsed ticks from the machine's own monotonic clock (starting at 0 when the machine boots, whereas Linux starts `(2^32 / HZ) - 300 s` before boot). A `NULL` pointer returns the elapsed ticks alone; an unmapped or read-only pointer answers `EFAULT`.
 
 - **`clock_gettime`:** Every clock. Those that say how long somebody has worked go by its number: any process of the container, also one that has ended until its parent has waited for it, and any living thread of the own process. For a first thread that has left see "Different for now". A coarse clock goes on every 4 ms, as on Debian, and shows until then what it was at that moment. The clocks for a device are EINVAL, because there is none.
 
@@ -337,13 +343,13 @@ A handler that runs ends the wait, and its action says what the program hears:
 | `write`, `writev` to a pipe or to an output | It's made once more | EINTR |
 | `read` and `write` of an eventfd | It's made once more | EINTR |
 | `wait4`, `waitid` | It's made once more | EINTR |
-| `poll`, `ppoll` | EINTR | EINTR |
+| `poll`, `ppoll`, `select`, `pselect6` | EINTR | EINTR |
 | `rt_sigsuspend`, `pause` | EINTR | EINTR |
 | `nanosleep`, `clock_nanosleep` | EINTR | EINTR |
 
 - If a part is done already, such as half of a `write`, the call answers how much that was, whatever the action says.
 - What is ready wins: a child that has ended, or bytes that are there, come before the signal. The handler runs all the same, and the call keeps its answer.
-- A `poll` that is ended writes its list back all the same, and it says that nothing was found.
+- A `poll` that is ended writes its list back all the same, and it says that nothing was found. A `select` leaves its sets as they were.
 - If several signals wait, the action of the first one that is taken decides. One for the thread itself comes before one for its process, then one of a mistake such as SIGSEGV, and then the lowest number.
 - A signal without a handler that does nothing ends no wait. A sleep doesn't begin anew then.
 - A sleep that was to last for so long says how much of it is left. One until a time says nothing.
@@ -812,6 +818,10 @@ at any time, and so may the store's `clean_up`: a machine that has the file keep
   It is 1,488 bytes on x86-64 (from the guest CPU's 832-byte AVX `XSAVE` state, regardless of host AVX-512) and 4,720 bytes on arm64 (matching Linux 7.0 without SVE).
   *Why:* Signal frames have the same layout and size on every host of the same CPU.
 
+- **With `EPOLLET` for a set in a set, only something new in line is news.** *(`epoll` itself comes with slice 5.)*
+  An outer set watches an inner one with `EPOLLET`, and the inner one has told of a pipe. If somebody writes to that pipe again before its bytes are taken, Linux tells of it at the outer set once more. Here it doesn't. **So a program that leaves something in the inner set, and then waits at the outer one for more, can wait there for ever although something new has come.** A program that takes from the inner set, and from what it names, until there is nothing hears of everything, as on Linux. An `EPOLL_CTL_MOD` in the inner set does the same as on Linux too: it's news at the outer one only if the inner one has the thing in its line again because of it *(record: `epoll_line-untaken`, and `epoll_line-news` for all the rest)*.
+  *Why:* epoll(7) asks for that with `EPOLLET`: take until the answer is EAGAIN. And each write to something that nobody has taken yet would cost more. If a program needs it, it's built then: `SLICE5.md`, 5.7.
+
 ## Different for now
 
 Nobody has chosen these for good. Don't rely on them.
@@ -990,11 +1000,20 @@ Nobody has chosen these for good. Don't rely on them.
 - **`/proc/<pid>/exe` and `/proc/self/exe`.**
   Reports a symlink (`0o120777`, size `0`) to the resolved canonical path of the running ELF executable (inherited across `fork`, shared under `CLONE_VM`, updated on `execve`, and cleared when a process ends so `lstat` succeeds while `readlink`/`stat`/`open` return `ENOENT`). Following the link (`stat`, `open`, `execve`) resolves that stored path name rather than keeping a handle to the original file, so it opens whatever currently has that name; this is accurate while container images are read-only, and will need to keep the file itself once files can be renamed, removed, or mounted over (slice 6). If the canonical path exceeds 4,096 bytes, `execve` still succeeds and reading the link returns `ENAMETOOLONG`. Once a process's first thread has ended while sibling threads still live, reading `/proc/<pid>/exe` returns `ENOENT` (or `EACCES` for an undumpable process from another process). Who may read another process's link goes by the same rule as `get_robust_list` and `/proc/<pid>/syscall`, returning `EACCES` on `readlink`/`stat`/`open` (including for an undumpable zombie). `/proc/<pid>/task/<tid>/exe` is not exposed yet. Nobody has recorded a renamed or removed executable yet because our test containers run with a read-only root until writable filesystems arrive in slice 6.
 
+- **`/proc/<pid>/status` and `/proc/<pid>/task/<tid>/status`.**
+  Reports mode `0o100444` and size `0`, emitting only the lines currently read by tests and probes: `Name` (escaping `\n` as `\n` and `\` as `\\`, leaving all other bytes verbatim as on Linux), `State` (`R (running)`, `S (sleeping)`, `Z (zombie)`), `Tgid`, `Pid`, `PPid`, `Threads`, `SigPnd`, `ShdPnd`, `SigBlk`, `SigIgn`, and `SigCgt`. Every other line of `proc_pid_status(5)` (`Uid`/`Gid`, `Vm*`, `Cap*`, `Cpus_allowed`, `Seccomp`, etc.) is omitted until its subsystem exists. A zombie process or exited leader keeps `ShdPnd`, `SigBlk`, `SigIgn`, and `SigCgt`, while `SigPnd` is `0` (matching Linux 7.0; Linux 6.12 keeps `SigPnd`, recorded in `proc_status-linux-6.12.json`). While a thread sleeps in `rt_sigtimedwait(2)` (piece 5.4), Linux clears the signals being waited for from `SigBlk` (`proc_status-sigtimedwait` records this).
+
+- **`/proc/<pid>/comm` and `/proc/<pid>/task/<tid>/comm`.**
+  Reports mode `0o100644` and size `0`. Reading returns `<name>\n` (matching `PR_GET_NAME`). Writing is allowed only for threads of the caller's own process (another process gets `EINVAL`), copies up to 15 bytes verbatim without stripping a trailing `\n` (matching Linux 7.0's `proc_comm` record), and returns the full requested write length.
+
 ## Missing, and often wanted
 
 - **Files that can be written.** A program can read the files of its image, and can't write any or
-  make a new one. Only `/proc/self`, `/proc/<pid>/exe`, `/proc/<pid>/stat`, `/proc/<pid>/syscall`,
-  `/proc/<pid>/task`, `/proc/<pid>/task/<tid>/stat`, and `/proc/<pid>/task/<tid>/syscall` exist
+  make a new one (except `/proc/<pid>/comm` and `/proc/<pid>/task/<tid>/comm` for its own process).
+  Only `/proc/self`, `/proc/<pid>/exe`, `/proc/<pid>/stat`, `/proc/<pid>/status`, `/proc/<pid>/comm`,
+  `/proc/<pid>/syscall`, `/proc/<pid>/task`, `/proc/<pid>/task/<tid>/stat`,
+  `/proc/<pid>/task/<tid>/status`, `/proc/<pid>/task/<tid>/comm`, and `/proc/<pid>/task/<tid>/syscall`
+  exist
   under `/proc`, and nothing can be put into `/tmp`.
 
 - **Shared memory with a name.** A program shares memory only with its children. There is no

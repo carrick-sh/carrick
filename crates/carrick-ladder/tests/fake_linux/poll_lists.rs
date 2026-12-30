@@ -6,8 +6,8 @@ use super::sleeping::{HZ, InTime, somebody_comes};
 use super::*;
 
 /// The pipe that the list has beside [`OUT_OF`] and [`INTO`].
-const FROM: u32 = 3;
-const TO: u32 = 4;
+pub(super) const FROM: u32 = 3;
+pub(super) const TO: u32 = 4;
 /// One more, for [`is_about_to_sleep`].
 const HEARS: u32 = 7;
 const SAYS: u32 = 8;
@@ -15,7 +15,7 @@ const NVAL: u64 = 0x20;
 /// So many milliseconds of `poll`.
 const FOR_EVER: u32 = u32::MAX;
 /// The time of `ppoll`, and its set.
-const TIME: u64 = OWN + 0x4c0;
+pub(super) const TIME: u64 = OWN + 0x4c0;
 const SET_AT: u64 = OWN + 0x480;
 
 /// A descriptor, what the list asks about it, and what it says in the end.
@@ -23,7 +23,7 @@ type One = [u64; 3];
 const fn one(fd: u32, asked: u64, found: u64) -> One {
     [fd as u64, asked, found]
 }
-fn half(at: u64) -> u32 {
+pub(super) fn half(at: u64) -> u32 {
     u32::try_from(at).expect("half a register")
 }
 /// How long it waits, by which call.
@@ -648,6 +648,105 @@ fn no_memory_for_a_long_poll() {
         launch(&mut host, 3, [0; 3], &code(&[Step::Call([GIVE, 0, 0])]));
         slow.serve(&mut host, |_, _| ());
         assert_eq!(slow.news.last(), Some(&(3, EXITED)));
+        stop(host)
+    })
+}
+/// Exact counts for `poll` with 1 file and with 1,000 files when one pipe is ready:
+/// no switches, no sleeps, no wakes, no faults, and no host requests.
+/// No mistake: exact work counts; any extra call, copy, switch, sleep, wake, fault or host trip fails this test directly.
+#[test]
+fn poll_ready_exact_counts() {
+    const READY_OUT: u32 = FROM;
+    const READY_IN: u32 = TO;
+    const IDLE_OUT: u32 = 5;
+    const IDLE_IN: u32 = 6;
+    const BYTE_AT: u64 = FAR + 3 * PAGE as u64;
+
+    let build = |files: usize, rounds: usize| {
+        let mut list = [u64::from(IDLE_OUT) | IN << 32; 1_000];
+        list[0] = u64::from(READY_OUT) | IN << 32;
+        let mut all = Family::new();
+        let begins = all.here();
+        // Touch the byte buffer once before the timed rounds.
+        all.0.push(Step::Store(BYTE_AT, 1));
+        all.asks([PIPE2, LIST, 0], bytes(0));
+        all.finds_at(LIST, u64::from(READY_OUT) | u64::from(READY_IN) << 32);
+        all.asks([PIPE2, LIST, 0], bytes(0));
+        all.finds_at(LIST, u64::from(IDLE_OUT) | u64::from(IDLE_IN) << 32);
+        all.moves(WRITE, [READY_IN, 1], BYTE_AT, bytes(1));
+        for _ in 0..rounds {
+            all.asks(
+                [POLL, with_a_third(half(FAR), FOR_EVER), files as u64],
+                bytes(1),
+            );
+            all.finds_at(FAR, u64::from(READY_OUT) | IN << 32 | IN << 48);
+        }
+        all.ends();
+        program_with(bytes_of(&list), &all.0, begins.0)
+    };
+
+    alone("poll_lists::poll_ready_exact_counts", || {
+        const EXTRA: i64 = 10;
+        let mut host = linux_with(1);
+        host.stop_the_clock();
+        let mut slow = Slow::new(PAGE);
+        let mut job = 0u32;
+        let mut measure = |files: usize, rounds: usize| -> Vec<u64> {
+            job += 1;
+            let elf = build(files, rounds);
+            let before = host.counts();
+            launch_linux(&mut host, job, [0; 3], &elf);
+            slow.serve(&mut host, |_, _| ());
+            assert_eq!(
+                slow.news.last(),
+                Some(&(job, EXITED)),
+                "files={files} rounds={rounds}"
+            );
+            let after = host.counts();
+            after
+                .iter()
+                .zip(before.iter())
+                .map(|(a, b)| a - b)
+                .collect()
+        };
+        let _warm = measure(1, 1);
+        for files in [1usize, 1_000usize] {
+            let one = measure(files, 1);
+            let more = measure(files, 1 + EXTRA as usize);
+            let diff = |what: Count| more[what as usize] as i64 - one[what as usize] as i64;
+            // Today's count: `poll` copies each `pollfd` in and out one by one, not the least possible.
+            let copies_per_round = 2 * files as i64;
+            // Two heap pieces per page of `pollfd` entries; a `poll` that queues at gates
+            // even when something is ready would allocate more.
+            let pages = (files * 8).div_ceil(PAGE) as i64;
+            let pieces_per_round = 2 * pages;
+            assert_eq!(diff(Count::Call), EXTRA, "{files} files: 1 call per round");
+            assert_eq!(
+                diff(Count::Copy),
+                copies_per_round * EXTRA,
+                "{files} files: today's count is {copies_per_round} copies per round"
+            );
+            assert_eq!(
+                diff(Count::PieceOut),
+                pieces_per_round * EXTRA,
+                "{files} files: {pieces_per_round} heap pieces per round (2 per list page)"
+            );
+            for zero in [
+                Count::Switch,
+                Count::Slept,
+                Count::Wake,
+                Count::Fault,
+                Count::Request,
+                Count::Reply,
+                Count::FrameOut,
+            ] {
+                assert_eq!(
+                    diff(zero),
+                    0,
+                    "{files} files: {zero:?} must stay 0 per round"
+                );
+            }
+        }
         stop(host)
     })
 }

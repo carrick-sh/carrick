@@ -1,0 +1,48 @@
+{
+  "program": "procstatstate",
+  "arch": "aarch64",
+  "program_sha256": "cbacd3a88cf26ba08ef11199ec93d288a4cec318b6b6aa3f95a857cd449a27ba",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 82,
+  "stdout_sha256": "39976d7589fde999a07e9ef1cd1f246b606b3f1482ec943774d791da034a0fc2",
+  "stdout": "child_pid_known=true\nchild_state=S\nchild_state_is_sleeping=true\nchild_reaped=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "4d9f04f86aaabc1fb16055213144b88126e94b8c320fa34bfea9c2976f435c18",
+    "noticed": [
+      56,
+      63,
+      64,
+      73,
+      98,
+      134,
+      215,
+      220,
+      222,
+      226,
+      260
+    ],
+    "unnoticed": [
+      25,
+      57,
+      80,
+      96,
+      132,
+      135,
+      214
+    ],
+    "sometimes": [
+      115
+    ]
+  }
+}

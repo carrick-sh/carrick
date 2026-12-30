@@ -30,6 +30,7 @@
 //! | the one place that picks who ends when memory runs out, before its code (#4980) | `picks.rs` |
 //! | a page that comes back into its CPU's pocket, beside somebody who wants memory (#5401) | `pockets.rs` |
 //! | threads that have to stand still: two halts, one that comes or goes meanwhile, a kill (`SLICE5.md` 5.5) | `halts.rs` |
+//! | something that is watched, beside whoever takes it, a second one, and every kind of end (`SLICE5.md` 5.7) | `lookouts.rs` |
 //! | a pipe's end, beside a close, a kill, a pause and somebody who only watches (#5219) | `pipes.rs` |
 //! | one that wants to be alone, beside two others or beside memory that is lent (`SLICE4.md` 4.9) | `alone.rs` |
 //!
@@ -100,6 +101,8 @@ mod lends;
 #[expect(dead_code, reason = "no scenario asks about a process")]
 mod linux_family;
 pub mod lone;
+#[cfg(test)]
+mod lookouts;
 pub mod machine;
 #[cfg(test)]
 mod marked;

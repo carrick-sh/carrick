@@ -14,4 +14,14 @@ carrick_wire::mistakes! {
     TaskFileNrUsesNumber => ["carrick-guest-linux family::tests::proc_all_rows_reject_reused_process_and_thread" says "reused process task has distinct FileId"];
     /// `file_nr` under `task/<tid>` uses the TID instead of the birth.
     TaskTidFileNrUsesNumber => ["carrick-guest-linux family::tests::proc_all_rows_reject_reused_process_and_thread" says "reused thread task/<tid> has distinct FileId"];
+    /// `/proc/.../status` writes zero for all signal masks (`SigPnd`, `ShdPnd`, `SigBlk`, `SigIgn`, `SigCgt`).
+    ProcStatusOmitsSignalMasks => ["carrick-ladder programs_from_the_manuals" says "proc_status: not as on Linux"];
+    /// `/proc/.../status` writes `Name:` raw instead of escaping newline (`\n`) and backslash (`\\`).
+    ProcStatusRawName => ["carrick-ladder programs_from_the_manuals" says "proc_status: not as on Linux"];
+    /// `/proc/.../status` writes zero signal masks for a zombie process or exited leader.
+    ProcStatusZombieZeroMasks => ["carrick-ladder programs_from_the_manuals" says "proc_status: not as on Linux"];
+    /// `/proc/.../status` swaps `SigPnd` and `ShdPnd`.
+    ProcStatusSwapsThreadAndSharedPending => ["carrick-ladder programs_from_the_manuals" says "proc_status: not as on Linux"];
+    /// Writing `/proc/<pid>/comm` skips the same-process check and lets another process rename it.
+    ProcCommAllowsOtherProcess => ["carrick-ladder programs_from_the_manuals" says "proc_comm: not as on Linux"];
 }

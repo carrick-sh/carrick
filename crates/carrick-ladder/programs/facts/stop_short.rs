@@ -34,6 +34,20 @@ pub const PROGRAM: Program = Program::ours(
         },
         Facts {
             due: Due::AlreadyIn(Slice(5)),
+            after: After::ends(
+                &[exits(0), exits(1)],
+                "it says what each call has answered, and ends",
+            ),
+            otherwise_on_arm64: Some("it has no `select`, only `pselect6`"),
+            may_miss: &[CLOSE],
+            ..Facts::of(Case {
+                name: "stop_short-select",
+                args: &["select"],
+                ..Case::plain("stop_short")
+            })
+        },
+        Facts {
+            due: Due::AlreadyIn(Slice(5)),
             container: Some(Container::Otherwise("it has to be process 1, and says so")),
             after: After::ends(
                 &[exits(0), exits(1)],

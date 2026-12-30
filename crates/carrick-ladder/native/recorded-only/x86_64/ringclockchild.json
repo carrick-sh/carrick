@@ -1,0 +1,43 @@
+{
+  "program": "ringclockchild",
+  "arch": "x86_64",
+  "program_sha256": "2a2c2afb3ddb90a8a9259ad5e287348bb50d760fa510d5a646091e10e019b0ab",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 690,
+  "stdout_sha256": "7997b67f8854687ab9dd0f35ca6fe6b3d0fd71163a6a690e28c157915758e3c0",
+  "stdout": "root_calls_ok=true\nroot_realtime_unix=true\nroot_gettimeofday_unix=true\nroot_gettimeofday_is_between_two_of_realtime=true\nroot_burned=true\nroot_monotonic_advances=true\nroot_realtime_follows_monotonic=true\nroot_cputime_advances=true\nroot_cputime_within_wall=true\nroot_times_cpu_advances=true\nroot_times_elapsed_monotonic=true\nchild_calls_ok=true\nchild_realtime_unix=true\nchild_gettimeofday_unix=true\nchild_gettimeofday_is_between_two_of_realtime=true\nchild_burned=true\nchild_monotonic_advances=true\nchild_realtime_follows_monotonic=true\nchild_cputime_advances=true\nchild_cputime_within_wall=true\nchild_times_cpu_advances=true\nchild_times_elapsed_monotonic=true\nchild_exited=true\nchild_exit=0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "637a7e73ed5750cc92f2aad4b23afcfe83d3efb2a3c7362aeebaabc7b69799fb",
+    "noticed": [
+      1,
+      7,
+      9,
+      10,
+      13,
+      57,
+      61,
+      96,
+      100,
+      158,
+      228
+    ],
+    "unnoticed": [
+      11,
+      12,
+      14,
+      131,
+      218
+    ]
+  }
+}

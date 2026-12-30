@@ -1281,8 +1281,8 @@ impl<S: Sys> Frames<S> {
             wrong!(ARefillHidesTheList) && S::with_pocket(|its| its.is_marked).unwrap_or(false);
         has(&self.gives) && !hides
             || has(&self.alone) && !wrong!(APocketsCpuHidesAList)
-            || is_gone(Whose::AThreads)
-            || is_gone(Whose::ASpaces)
+            || is_gone(Whose::AThreads) && !wrong!(ALookMissesAThreadsNote)
+            || is_gone(Whose::ASpaces) && !wrong!(ALookMissesASpacesNote)
     }
     fn gives_the_bit_back(&self, at: &mut At<'_, Drain>) {
         let cpu = S::A::cpu().id;
@@ -1787,7 +1787,9 @@ impl<S: Sys> Frames<S> {
             if self.now(other) != Some(Now::Free(n)) {
                 break;
             }
-            counts_a_step::<S>();
+            if !wrong!(AJoinIsNoStep) {
+                counts_a_step::<S>()
+            }
             // SAFETY: the table says that it's on this list.
             unsafe { free.runs(n).unlink(S::A::window(other)) };
             if !wrong!(AHalfStaysFree) {

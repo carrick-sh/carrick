@@ -57,6 +57,8 @@ carrick_wire::mistakes! {
         "carrick-ladder sleeping::a_sleep_ends_with_its_tick_and_not_before" says "until: a tick too late"];
     /// `gettimeofday` gives a time with nanoseconds where a program expects microseconds.
     MicrosecondsAreNanoseconds => ["carrick-linux-abi an_older_call_says_less_of_the_same_time" says "999 ns"];
+    /// `select` refuses a second and more in its microseconds, as `ppoll` does with nanoseconds.
+    TooManyMicrosecondsAreNone => ["carrick-ladder selects::the_time_of_a_select_ends_with_its_tick" says "[1, 2000000]"];
     /// Something above the low half of a count says that there are too many records.
     UpperHalfOfACount => ["carrick-guest-linux each_call_counts_its_records_in_its_own_way"
         says "4294967296 pieces at 0xffffffffffffffff"];
@@ -366,4 +368,16 @@ carrick_wire::mistakes! {
     TheSwitchesAreMixedUp => ["carrick-linux-abi a_usage_has_each_number_in_its_place" says "left == right"];
     /// Whoever asks for its children with the low half of -1, as a C library may, asks for nobody.
     ChildrenAreAWholeRegister => ["carrick-linux-abi whose_usage_is_an_int" says "left == right"];
+    /// `epoll_create1` takes flags that Linux doesn't know.
+    ASetTakesAnyFlag => ["carrick-linux-abi epoll::tests::a_set_takes_what_linux_takes" says "bit 0"];
+    /// A program has room for no event, and hears that nothing has come.
+    ASetHasRoomForNone => ["carrick-linux-abi epoll::tests::a_set_takes_what_linux_takes" says "a size of 0"];
+    /// What `epoll_ctl` does is a C `int`, and somebody looks at the whole register.
+    AChangeIsAWholeRegister => ["carrick-linux-abi epoll::tests::a_change_is_an_int" says "1 and 2^32 more"];
+    /// `EPOLLEXCLUSIVE` is taken beside `EPOLLPRI`, and for a file that is watched already.
+    ExclusiveGoesWithAll => ["carrick-linux-abi epoll::tests::exclusive_goes_with_few" says "EpollEvent(2)"];
+    /// `EPOLLONESHOT` counts for nothing.
+    OneShotIsLikeTheOthers => ["carrick-linux-abi epoll::tests::a_file_is_asked_for_what_poll_has" says "OnceAsked"];
+    /// The two halves of a program's number stand the wrong way round. On x86-64 an event has no gap, so they are two numbers here.
+    TheHalvesAreMixedUp => ["carrick-linux-abi epoll::tests::an_event_is_as_long_as_the_cpus" says "left == right"];
 }
