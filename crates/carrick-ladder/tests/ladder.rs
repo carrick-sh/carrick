@@ -13,6 +13,7 @@ use carrick::{Counts, LaunchSpec, Machine, Output, Running, System};
 use carrick_bare::{HangLimit, build_kernel};
 use carrick_elf::{Elf, Segment, SegmentKind};
 use carrick_ladder::{
+    facts,
     native::{NativeRecord, RecordStatus, compare_run, sha256_hex},
     programs::{self, CHILDREN, LINUX, Spec},
     run::{ANSWERS, if_it_brings, launch, launch_file, on_carrick, on_linux, watched},
@@ -791,11 +792,14 @@ fn silences(call: Call, args: [u64; 3]) -> bool {
         }
         // A record in its image would be written over each time that the program gets a CPU.
         Call::Rseq => IMAGE.contains(&args[0]) || STACK.contains(&args[0]),
-        // Nobody has written these yet, but they have their places (SLICE5.md, 5.F). Whoever writes one says here what it does.
-        Call::RtSigtimedwait
-        | Call::RtSigqueueinfo
-        | Call::RtTgsigqueueinfo
-        | Call::EpollCreate
+        // It writes four numbers there.
+        Call::Times => IMAGE.contains(&args[0]) || STACK.contains(&args[0]),
+        // The length of the set is a fourth argument. It passes three, so it's refused before it waits or writes.
+        Call::RtSigtimedwait => false,
+        // They only read. And no signal that it could send itself does anything to process 1.
+        Call::RtSigqueueinfo | Call::RtTgsigqueueinfo => false,
+        // Nobody has written these yet, but they have their places (SLICE5.md, 5.F). Whoever writes one says above what it does.
+        Call::EpollCreate
         | Call::EpollCreate1
         | Call::EpollCtl
         | Call::EpollWait
@@ -810,10 +814,24 @@ fn silences(call: Call, args: [u64; 3]) -> bool {
         | Call::Getitimer
         | Call::TimerfdCreate
         | Call::TimerfdSettime
-        | Call::TimerfdGettime
-        | Call::Times => false,
+        | Call::TimerfdGettime => {
+            assert!(
+                !facts::calls().any(|works| works.call == call),
+                "{call:?} works now, so say here whether it takes something that the program needs"
+            );
+            false
+        }
         // Nobody has written these.
         Call::Unknown(_) => false,
+    }
+}
+/// A call that works is in no list of those that nobody has written. `silences` notices that by itself, and here it hears of every number.
+#[test]
+fn each_call_that_works_says_what_it_takes() {
+    for cpu in [OnX86, OnArm] {
+        for call in 0..1_000 {
+            silences(cpu.name(call), [0; 3]);
+        }
     }
 }
 /// The seeds of 500 runs, and one that has met `close(2)`, with the numbers of both CPUs. Such calls are common before
@@ -835,6 +853,12 @@ fn no_random_call_silences_its_program() {
     assert!(silences(Call::Mremap, [0x40_0000, 0x40_1d79, 0x2a41]));
     // The second argument is where the old stack is written to.
     assert!(silences(Call::Sigaltstack, [0, (1 << 47) - 0x100, 0]));
+    // A run has met this one too: four of its arguments were there.
+    assert!(silences(Call::Times, [0x7fff_ffff_de2b, 0, 0]));
+    assert!(
+        !silences(Call::Times, [0x80_0000, 0, 0]),
+        "it needs none of that"
+    );
     // The length of the list has 32 bits, so this one is empty, and the time never ends.
     assert!(silences(Call::Poll, [1, 1 << 63, 0xffff_dd36]));
     assert!(silences(Call::Ppoll, [1, 1 << 63, 0]));
