@@ -540,6 +540,9 @@ carrick_wire::mistakes! {
             says "a signal reached a thread after it had left",
         "carrick-guest-linux family::tests::tkill_finds_a_thread_in_one_hold"
             says "one hold of the family's lock"];
+    /// `kill` looks for a process in one hold of the family's lock, and tells whoever has its number in the next one.
+    AKillLooksTwice => ["carrick-guest-linux family::tests::a_kill_never_reaches_whoever_has_the_number_next"
+        says "a kill has reached whoever had the number next"];
     /// A child gets a signal at its parent's end that only its parent has asked for.
     AChildGetsItsParentsSignal => [
         "carrick-ladder programs_from_the_manuals" says "itself: not as on Linux"];

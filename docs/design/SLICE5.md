@@ -43,7 +43,7 @@ So the program is this: **`stress SEED ROUNDS THREADS`**, one static Rust file l
 | **S9** | Two threads `vfork` at once while others map and unmap. The child runs a program, fails to, or is killed. Also: another thread calls `exit_group(5)` meanwhile |
 | **S10**, with **N2** | A group with three threads is stopped, continued or killed, while two threads of its parent wait for its news |
 | **N8** | `clone` in one thread as another calls `execve` or `exit_group` |
-| **N9** | A process number is used again between a look and a `kill` |
+| **N9** | A process number is used again between a look and a `kill`. No program can make that happen soon enough: there are 4,194,303 numbers. So the kernel's own test does it, `a_kill_never_reaches_whoever_has_the_number_next`. A pidfd is row 31 |
 | **N12** | `close` beside `poll` and `epoll_wait` on the same descriptor, here with pipes |
 
 Not in it: N6 (memory after N and 2N rounds), because the runner checks that around the whole program; N10, which needs a terminal (slice 7); N11, and sockets in S6, S8 and N12 (slice 8).

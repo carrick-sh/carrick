@@ -2740,6 +2740,79 @@ fn a_signal_to_a_thread_finds_it_in_one_hold() {
     })
 }
 
+/// `kill` finds a process by its number and tells it in one hold of the family's lock. Right after that hold the process ends, its parent waits
+/// for it, and a new child gets the number. That one hears nothing. SIGCONT has more to do than fits into one hold, as the process has 200
+/// threads, and what is left stays with the old process too.
+#[test]
+fn a_kill_never_reaches_whoever_has_the_number_next() {
+    alone("family::tests::a_kill_never_reaches_whoever_has_the_number_next", || {
+        const CASES: [(Signal, u32); 2] = [(Signal::SIGUSR1, 0), (Signal::SIGCONT, 199)];
+        static ALL: LazyLock<Families<Fake>> = LazyLock::new(Families::new);
+        let setup = Setup {
+            cpus: 2,
+            ram: 32 << 20,
+            drain: own_errands,
+        };
+        type Two = (Ref<Member<Fake>>, Ref<Member<Fake>>);
+        let both: Mutex<Option<Two>> = Mutex::new(None);
+        let meeting = Barrier::new();
+        Fake::run(setup, |cpu, at, _| {
+            for (signal, more) in CASES {
+                if cpu.0 == 0 {
+                    let first = ALL.first(at).expect("memory");
+                    Member::begins(&first, at);
+                    let old = has_a_child(at, &first);
+                    has_threads(at, &old, more, signal.into());
+                    *both.lock().unwrap() = Some((first.clone(), old.clone()));
+                    let mut has_met = false;
+                    let number_changes_hands = || {
+                        if Fake::holds_one_in(&raw const first.family.known) {
+                            return false;
+                        }
+                        come(&meeting);
+                        come(&meeting);
+                        has_met = true;
+                        true
+                    };
+                    let sent = Fake::during_if(Place::Opens, number_changes_hands, || {
+                        first.send_to(at, Whom::One(old.pid), Some(signal), signal::To::Process)
+                    });
+                    assert!(has_met, "nobody came between two holds");
+                    assert_eq!(sent, Ok(true), "{signal:?}: the old one was there");
+                    let (_, new) = both.lock().unwrap().take().unwrap();
+                    assert_eq!(new.pid, old.pid, "the number is used again");
+                    let has_come = new.signals.waiting(at, Nth::FIRST);
+                    assert_eq!(
+                        has_come,
+                        SignalSet::EMPTY,
+                        "a kill has reached whoever had the number next"
+                    );
+                    goes(&new, &mut at.lend(), end_of(new.pid));
+                    gets_all(at, &first, &[new.pid]);
+                    Member::never_ran(&first, &mut at.lend());
+                    drop((old, new, first));
+                    own_errands(&mut at.lend());
+                    assert_eq!((ALL.members.live(), ALL.families.live()), (0, 0));
+                    come(&meeting);
+                } else {
+                    come(&meeting);
+                    let (first, old) = both.lock().unwrap().take().unwrap();
+                    goes(&old, &mut at.lend(), end_of(old.pid));
+                    gets_all(at, &first, &[old.pid]);
+                    first.gave_out_last(at, pid(old.pid.get() - 1));
+                    let new = has_a_child(at, &first);
+                    has_threads(at, &new, more, signal.into());
+                    *both.lock().unwrap() = Some((first, new));
+                    drop(old);
+                    own_errands(&mut at.lend());
+                    come(&meeting);
+                    come(&meeting)
+                }
+            }
+        });
+    })
+}
+
 /// `Known::find` distinguishes living processes, ended processes, second threads, unborn numbers and names kept only for a group.
 /// `setpgid` (`Member::moves`) refuses a second thread's number with `Stays::IsAThread` (`EINVAL`), even on a child that could move.
 #[test]
