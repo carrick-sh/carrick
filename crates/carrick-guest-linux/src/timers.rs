@@ -5,7 +5,7 @@ use crate::{
     Place, PlaceOrNull,
     args::NotYet,
     arguments,
-    family::Member,
+    family::{ItsLimits, Member},
     linux::{Early, LinuxThread},
     signal::{AtWork, ItsWork},
     wrong,
@@ -109,7 +109,7 @@ pub(crate) fn limits_its_work<S: Sys>(
     new: Rlimit,
 ) -> Result<Rlimit, Early> {
     let found = me.process.family.member.finds_its_limits(&mut cx.at, who);
-    let (about, runs) = found.ok_or(Errno::ESRCH)?;
+    let ItsLimits { about, runs } = found.ok_or(Errno::ESRCH)?;
     if let Some(runs) = &runs {
         let kernel = cx.kernel();
         runs.may_get_a_limit(&mut cx.at, kernel, new)?

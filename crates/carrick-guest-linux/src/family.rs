@@ -375,6 +375,12 @@ pub(crate) struct Runs<S: Sys> {
     pub(crate) member: Ref<Member<S>>,
     pub(crate) process: Ref<Process<S>>,
 }
+/// Whose limits somebody changes, from one hold.
+pub(crate) struct ItsLimits<S: Sys> {
+    pub(crate) about: Ref<About<S>>,
+    /// `None` if it has ended.
+    pub(crate) runs: Option<Runs<S>>,
+}
 impl<S: Sys> Runs<S> {
     /// It's about to get such a limit on its CPU time. This is the memory that it needs for that, and nothing has been written yet.
     pub(crate) fn may_get_a_limit(
@@ -1705,7 +1711,7 @@ impl<S: Sys> Member<S> {
         &self,
         at: &mut At<'_, Top>,
         who: Option<Tid>,
-    ) -> Option<(Ref<About<S>>, Option<Runs<S>>)> {
+    ) -> Option<ItsLimits<S>> {
         (self.family.known).with(at, |known, _| {
             let pid = match who {
                 Some(who) => known.find(who)?.process,
@@ -1721,9 +1727,16 @@ impl<S: Sys> Member<S> {
                     member: member.clone(),
                     process: process.clone(),
                 }),
-                _ => None,
+                Person::Lives { process: None, .. }
+                | Person::Comes
+                | Person::Left { .. }
+                | Person::Thread { .. }
+                | Person::OnlyAName(_) => None,
             };
-            Some((person.about()?.clone(), runs))
+            Some(ItsLimits {
+                about: person.about()?.clone(),
+                runs,
+            })
         })
     }
     /// Where the thread with this number may run: sched_getaffinity(2). Whoever has ended still counts, until its parent has waited for

@@ -2405,7 +2405,8 @@ mod on_carrick {
                 limits.put(*TAKES, &limit);
                 limits.call(host::SYS_PRLIMIT64, [0, 0, *TAKES, *GIVES], answer);
             }
-            limits.finds(*GIVES, &[500, 500]);
+            // What the last one that was taken has found. One that is refused writes nothing there.
+            limits.finds(*GIVES, &[500, MINUS]);
             // Data and address space hold, so they are taken, and nothing is counted.
             for what in [2, 9] {
                 for (limit, answer) in [([MINUS - 1, MINUS], 0), ([6, 5], EINVAL)] {
@@ -2418,7 +2419,7 @@ mod on_carrick {
             let hears = machine();
             runs(&hears, &limits.case());
             let counted = stop(hears).kernel[Count::UnknownCall as usize];
-            assert_eq!(counted, 2, "limits were counted");
+            assert_eq!(counted, 0, "limits were counted");
             // The first process is number 1, and it may say so.
             let (mut own, old) = (Steps::default(), *GIVES);
             own.call(host::SYS_PRLIMIT64, [1, 4, 0, old], 0);
