@@ -519,6 +519,9 @@ fn watch<'a, S: Sys>(
         What::Writing(end) => end.watch(me, counts).map(Either::This),
         What::Counter(counter) => (eventfd::to_see(counts))
             .map(|of| Either::That(Either::That(counter.watch(at, me, of)))),
+        What::Set(set) => {
+            (set.watch(at, me, counts)).map(|watch| Either::That(Either::That(watch)))
+        }
         What::Input(from)
             if bytes.only(counts) != PollEvents::NONE || wrong!(AnyPollOfAnInputWaits) =>
         {
@@ -534,7 +537,7 @@ fn watch<'a, S: Sys>(
         }
         // Nobody hears of an input's end before its bytes are read, so whoever asks for nothing else could sleep for ever. And nobody has
         // written yet how to wait for an output.
-        What::Input(_) | What::Output(_) | What::Set(_) => return Err(Early::Unwritten),
+        What::Input(_) | What::Output(_) => return Err(Early::Unwritten),
         What::Null(_) | What::File(..) | What::Folder(..) | What::Place(_) => None,
     })
 }

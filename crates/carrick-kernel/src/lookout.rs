@@ -13,6 +13,7 @@
 //! that an older change is dropped then.
 use crate::{
     AllIdle, Finding,
+    shape::{self, Nests, Refused, Shape},
     shown::{Comes, Rests, Says, Shown, Wants, Watching},
 };
 use carrick_arch::{PAGE, Pages};
@@ -116,6 +117,8 @@ pub trait Thing<K: Kind<S>, S: Sys>: Send + Sync + 'static {
     type Places: Default + Send + Sync;
     /// What counts, as its gates know it.
     type Counts: Copy;
+    /// The lookout that this is, if it's one. The kernel keeps [the shape](crate::shape) of those.
+    fn lookout(&self) -> Option<&Ref<Lookout<K, S>>>;
     /// Which of these signs this gate can ever say. `None` if it's none of them, or if there is no such gate. Then nobody asks it, and nobody
     /// waits there.
     fn counts(&self, gate: Nth, signs: K::Signs) -> Option<Self::Counts>;
@@ -206,6 +209,7 @@ impl Ticket {
         Ticket(self.0.wrapping_add(1))
     }
 }
+type NestedRoom<K, S> = Vacant<Ticket, Ref<Lookout<K, S>>, S>;
 /// An entry, as its lookout knows it.
 struct Kept<K: Kind<S>, S: Sys> {
     entry: Ref<Entry<K, S>>,
@@ -215,6 +219,8 @@ struct Kept<K: Kind<S>, S: Sys> {
     place: Place<K, S>,
     /// What each gate had said when somebody last took this. `None` if nobody has.
     heard: Option<[Times; MOST]>,
+    /// Its place among those that are lookouts, if it's one.
+    nested: Option<Ticket>,
     /// It's one of so many that its container may have.
     _one: OneOf<S>,
 }
@@ -238,10 +244,17 @@ struct List<K: Kind<S>, S: Sys> {
     all: Map<K::Key, Kept<K, S>, S>,
     line: Map<Ticket, K::Key, S>,
     next: Ticket,
+    /// The lookouts that are watched here. So nobody goes through all entries for them.
+    nested: Map<Ticket, Ref<Lookout<K, S>>, S>,
+    next_nested: Ticket,
+    /// Those who watch this lookout's own file. It's here once a lookout has been among them, and its list says where this one is.
+    own: Option<Ref<Onlookers<K, S>>>,
     /// Is anything in line? **It's news whenever an entry has come there.**
     shown: Shown<There>,
     /// Bare: how many entries there are.
     many: usize,
+    /// Bare: how many of them are lookouts.
+    many_nested: usize,
     held: Held<S>,
 }
 impl<K: Kind<S>, S: Sys> Law for List<K, S> {
@@ -314,7 +327,13 @@ impl<K: Kind<S>, S: Sys> List<K, S> {
         let entries = if wrong!(AnEntryCountsForNobody) {
             0
         } else {
-            self.many.saturating_mul(each)
+            let nested = Vacant::<Ticket, Ref<Lookout<K, S>>, S>::LEN;
+            let nested = if wrong!(ANestedOneCountsForNobody) {
+                0
+            } else {
+                self.many_nested.saturating_mul(nested)
+            };
+            self.many.saturating_mul(each).saturating_add(nested)
         };
         let itself = if wrong!(AnEmptyLookoutCountsForNobody) {
             0
@@ -345,15 +364,17 @@ pub struct Lookouts<K: Kind<S>, S: Sys> {
     onlookers: Pool<Onlookers<K, S>>,
     watching: Pool<Watching<There, S>>,
     rests: &'static Rests<S>,
+    shape: Shape<S>,
     /// Bare: how many things all the lookouts of a container may watch together.
     most: usize,
 }
 impl<K: Kind<S>, S: Sys> Lookouts<K, S> {
-    /// So many bytes one entry takes, wherever it lies. Each piece of the heap is a power of two.
+    /// So many bytes one entry takes at most, wherever it lies. Each piece of the heap is a power of two.
     pub const EACH: usize = Pool::<Entry<K, S>>::EACH_LISTED
         + Vacant::<K::Key, Kept<K, S>, S>::LEN.next_power_of_two()
         + Vacant::<Ticket, K::Key, S>::LEN.next_power_of_two()
-        + Vacant::<Ticket, Ref<Entry<K, S>>, S>::LEN.next_power_of_two();
+        + Vacant::<Ticket, Ref<Entry<K, S>>, S>::LEN.next_power_of_two()
+        + Vacant::<Ticket, Ref<Lookout<K, S>>, S>::LEN.next_power_of_two();
     /// `rests` is the kernel's.
     ///
     /// Bare: `most` is how many things all the lookouts of a container may watch together.
@@ -370,6 +391,7 @@ impl<K: Kind<S>, S: Sys> Lookouts<K, S> {
             onlookers: Pool::new::<S>(),
             watching: Pool::new::<S>(),
             rests,
+            shape: Shape::default(),
         })
     }
     /// For whoever has them, while every CPU is idle: should one of the entries have been put in line, or have left it?
@@ -403,6 +425,8 @@ pub enum NotAdded {
     IsThere,
     /// Its container watches as much as it may: [`Lookouts`].
     TooMany,
+    /// It's a lookout, and [the shape](crate::shape) doesn't allow it there.
+    DoesntFit(Refused),
     NoMemory,
     /// Somebody has killed the thread while it waited for memory.
     Killed(Killed),
@@ -412,6 +436,14 @@ impl From<TakeError> for NotAdded {
         match why {
             TakeError::NoMemory => NotAdded::NoMemory,
             TakeError::Killed(why) => NotAdded::Killed(why),
+        }
+    }
+}
+impl From<Refused> for NotAdded {
+    fn from(why: Refused) -> Self {
+        match why {
+            Refused::Killed(why) => NotAdded::Killed(why),
+            Refused::ARing | Refused::TooLong | Refused::TooMany => NotAdded::DoesntFit(why),
         }
     }
 }
@@ -439,7 +471,39 @@ const IN_LINE_NOW: Wants<There> = Wants {
     until: Awaits::Something,
 };
 /// The turn of a lookout.
-pub struct Turn<'l, K: Kind<S>, S: Sys>(&'l Ref<Lookout<K, S>>);
+pub struct Turn<'l, K: Kind<S>, S: Sys> {
+    of: &'l Ref<Lookout<K, S>>,
+    me: &'l Current<'l, S>,
+}
+/// Which lookouts are in which.
+impl<K: Kind<S>, S: Sys> Nests for Ref<Lookout<K, S>> {
+    type Place = Ticket;
+    /// It's one hold downwards and two upwards, and each is short.
+    fn next(
+        &self,
+        at: &mut At<'_, Drain>,
+        way: shape::Way,
+        behind: Option<Ticket>,
+    ) -> Option<(Ticket, Self)> {
+        let from = behind.map_or(Ticket(0), Ticket::next);
+        match way {
+            shape::Way::Down => self.list.with(at, |list, _| {
+                let (nth, inner) = list.nested.starting_at(&from)?;
+                Some((*nth, inner.clone()))
+            }),
+            shape::Way::Up => {
+                let own = self.list.with(at, |list, _| list.own.clone())?;
+                own.list.with(at, |list, _| {
+                    let (nth, entry) = list.all.starting_at(&from)?;
+                    Some((*nth, entry.of.clone()))
+                })
+            }
+        }
+    }
+    fn is(&self, other: &Self) -> bool {
+        ptr::eq(&**self, &**other)
+    }
+}
 
 impl<K: Kind<S>, S: Sys> Lookout<K, S> {
     /// It counts for `by`, with all its entries.
@@ -452,8 +516,12 @@ impl<K: Kind<S>, S: Sys> Lookout<K, S> {
             all: Map::new(),
             line: Map::new(),
             next: Ticket(0),
+            nested: Map::new(),
+            next_nested: Ticket(0),
+            own: None,
             shown: Shown::new(There::Nothing),
             many: 0,
+            many_nested: 0,
             held: Held::nothing(by.clone()),
         };
         list.counts();
@@ -468,15 +536,17 @@ impl<K: Kind<S>, S: Sys> Lookout<K, S> {
         };
         Ref::new(at, &from.all, new)
     }
-    /// Only a kill ends the wait for it: whoever has it waits for nobody else.
+    /// Only a kill ends the wait for it. Whoever has it may wait for memory, for a copy, or for the lock of [the shape](crate::shape), and whoever has
+    /// that lock waits for nobody.
     pub fn in_turn<H: MayWaitForever, R>(
         this: &Ref<Self>,
         at: &mut At<'_, H>,
         me: &Current<'_, S>,
         f: impl FnOnce(&Turn<'_, K, S>, &mut At<'_, SizeL>) -> R,
     ) -> Result<R, Ended> {
-        this.turn
-            .with(at, me, Until::default(), |(), at| f(&Turn(this), at))
+        this.turn.with(at, me, Until::default(), |(), at| {
+            f(&Turn { of: this, me }, at)
+        })
     }
     /// Is anything in line now?
     pub fn looks<H: Level>(&self, at: &mut At<'_, H>) -> There {
@@ -502,11 +572,25 @@ impl<K: Kind<S>, S: Sys> Lookout<K, S> {
         me: &Current<'a, S>,
     ) -> Option<Watch<'a, Shown<There>, ObjectL, S>> {
         let read = self.list.with(at, |list, _| list.shown);
-        if IN_LINE_NOW.is_met(&read) {
-            return None;
-        }
+        (!IN_LINE_NOW.is_met(&read)).then(|| self.watch_from(at, me, read))
+    }
+    /// The same, whatever is in line. If something is, the wait is over at once.
+    pub fn watch_anyway<'a, H: MayAllocate>(
+        &'a self,
+        at: &mut At<'_, H>,
+        me: &Current<'a, S>,
+    ) -> Watch<'a, Shown<There>, ObjectL, S> {
+        let read = self.list.with(at, |list, _| list.shown);
+        self.watch_from(at, me, read)
+    }
+    fn watch_from<'a, H: MayAllocate>(
+        &'a self,
+        at: &mut At<'_, H>,
+        me: &Current<'a, S>,
+        read: Shown<There>,
+    ) -> Watch<'a, Shown<There>, ObjectL, S> {
         self.watching.shows(at, read);
-        Some(self.watching.watch(me, IN_LINE_NOW))
+        self.watching.watch(me, IN_LINE_NOW)
     }
     /// One hold of the list, and then all may see what it has done.
     fn changes<H: MayAllocate, R>(
@@ -686,6 +770,26 @@ impl<K: Kind<S>, S: Sys> List<K, S> {
         let is = There::from(self.line.starting_at(&Ticket(0)).is_some());
         (done, self.shown.becomes(is, comes))
     }
+    /// `among` is the lookout that this is, with room for it.
+    fn adds(
+        &mut self,
+        room: Vacant<K::Key, Kept<K, S>, S>,
+        mut kept: Kept<K, S>,
+        among: Option<(Ref<Lookout<K, S>>, NestedRoom<K, S>)>,
+    ) {
+        if let Some((inner, room)) = among
+            && !wrong!(NobodyKnowsWhatIsInIt)
+        {
+            let nth = self.next_nested;
+            self.next_nested = nth.next();
+            self.nested.insert(room, nth, inner);
+            self.many_nested = self.many_nested.saturating_add(1);
+            kept.nested = Some(nth)
+        }
+        self.all.insert(room, kept.entry.key, kept);
+        self.many = self.many.saturating_add(1);
+        self.counts()
+    }
     /// It waits nowhere any more, and is in no line.
     fn loses(&mut self, key: K::Key, at: &mut At<'_, WatchL>) -> Option<Kept<K, S>> {
         let kept = self.all.remove(&key)?;
@@ -695,6 +799,13 @@ impl<K: Kind<S>, S: Sys> List<K, S> {
         }
         if let Place::InLine(ticket) = kept.place {
             self.line.remove(&ticket);
+        }
+        if let Some(nth) = kept.nested
+            && !wrong!(WhatHasGoneIsStillInIt)
+        {
+            // The entry has a count on it too, so this is never the last one.
+            self.nested.remove(&nth);
+            self.many_nested = self.many_nested.saturating_sub(1)
         }
         self.many = self.many.saturating_sub(1);
         self.counts();
@@ -711,7 +822,7 @@ impl<K: Kind<S>, S: Sys> Turn<'_, K, S> {
         (thing, by): (K::Thing, &Ref<Onlookers<K, S>>),
         asked: Asked<K, S>,
     ) -> Result<Ref<Entry<K, S>>, NotAdded> {
-        let Turn(of) = self;
+        let Turn { of, me } = self;
         if of.list.with(at, |list, _| list.all.get(&key).is_some()) {
             return Err(NotAdded::IsThere);
         }
@@ -739,34 +850,59 @@ impl<K: Kind<S>, S: Sys> Turn<'_, K, S> {
         };
         let entry = Ref::new(at, &of.from.entries, entry)?;
         let (room, place, there) = (Vacant::new(at), Vacant::new(at), Vacant::new(at));
-        let has_room = room.is_ok() && place.is_ok() && there.is_ok();
+        let inner = entry.thing.lookout();
+        let among = inner.map(|inner| Vacant::new(at).map(|room| (inner.clone(), room)));
+        let has_room =
+            room.is_ok() && place.is_ok() && there.is_ok() && !matches!(among, Some(Err(_)));
         if wrong!(AnEntryWithoutRoomStays) && !has_room {
             #[expect(clippy::mem_forget, reason = "that's the mistake")]
             mem::forget(entry.clone())
         }
         let (room, place, there) = (room?, place?, there?);
-        by.list.with(at, |list, _| {
-            list.all.insert(there, entry.nth, entry.clone());
-        });
-        let kept = Kept {
-            entry: entry.clone(),
-            asked,
-            is_asked: true,
-            place: Place::Out(place),
-            heard: None,
-            _one: one,
+        let among = among.transpose()?;
+        let inner = among.as_ref().map(|(inner, _)| inner.clone());
+        // All that takes memory or a wait is over. This is only holds.
+        let puts = |at: &mut At<'_, Drain>| {
+            by.list.with(at, |list, _| {
+                list.all.insert(there, entry.nth, entry.clone());
+            });
+            if let Some((inner, _)) = &among
+                && !wrong!(NobodyKnowsWhoWatchesIt)
+            {
+                (inner.list).with(at, |list, _| {
+                    list.own.get_or_insert_with(|| by.clone());
+                });
+            }
+            let kept = Kept {
+                entry: entry.clone(),
+                asked,
+                is_asked: true,
+                place: Place::Out(place),
+                heard: None,
+                nested: None,
+                _one: one,
+            };
+            let ((), now) = of.list.with(at, |list, at| {
+                list.changes(at, |list, at| {
+                    list.adds(room, kept, among);
+                    ((), list.moves(key, at))
+                })
+            });
+            now
         };
-        of.changes(at, |list, at| {
-            list.all.insert(room, key, kept);
-            list.many = list.many.saturating_add(1);
-            list.counts();
-            ((), list.moves(key, at))
-        });
+        let now = match &inner {
+            None => puts(&mut at.lend()),
+            Some(inner) => (of.from.shape).puts(at, me, (*of, inner), puts)?,
+        };
+        // Whoever hears of it does so after the shape's lock, or everybody who wants that would wait for them.
+        if let Some(now) = now {
+            of.watching.shows(at, now)
+        }
         Ok(entry)
     }
     /// The one with this key.
     pub fn entry(&self, at: &mut At<'_, SizeL>, key: K::Key) -> Option<Ref<Entry<K, S>>> {
-        (self.0.list).with(at, |list, _| Some(list.all.get(&key)?.entry.clone()))
+        (self.of.list).with(at, |list, _| Some(list.all.get(&key)?.entry.clone()))
     }
     /// Something else counts for it from now on, and all that is there is news.
     pub fn asks_anew(
@@ -775,7 +911,7 @@ impl<K: Kind<S>, S: Sys> Turn<'_, K, S> {
         key: K::Key,
         asked: Asked<K, S>,
     ) -> Result<(), NotThere> {
-        self.0.changes(at, |list, at| {
+        self.of.changes(at, |list, at| {
             let Some(kept) = list.all.get_mut(&key) else {
                 return (Err(NotThere), Comes::Nothing);
             };
@@ -786,14 +922,14 @@ impl<K: Kind<S>, S: Sys> Turn<'_, K, S> {
     }
     pub fn removes(&self, at: &mut At<'_, SizeL>, key: K::Key) -> Result<(), NotThere> {
         let gone = self
-            .0
+            .of
             .changes(at, |list, at| (list.loses(key, at), Comes::Nothing));
         gone.ok_or(NotThere)?.entry.is_watched_no_more(at);
         Ok(())
     }
     /// What is in line now is for a call that begins now.
     pub fn begins(&self, at: &mut At<'_, SizeL>) -> Way {
-        let end = self.0.list.with(at, |list, _| list.next);
+        let end = self.of.list.with(at, |list, _| list.next);
         let from = Ticket(0);
         Way { from, end }
     }
@@ -801,7 +937,7 @@ impl<K: Kind<S>, S: Sys> Turn<'_, K, S> {
     ///
     /// `None` is the end of the way. Then everybody can see it if the line is empty, whoever has emptied it.
     pub fn next(&self, at: &mut At<'_, SizeL>, way: &mut Way) -> Option<Taken<K, S>> {
-        let Turn(of) = self;
+        let of = self.of;
         loop {
             let found = of.changes(at, |list, at| {
                 let first = list.line.starting_at(&way.from).map(|(t, key)| (*t, *key));
@@ -824,7 +960,7 @@ impl<K: Kind<S>, S: Sys> Turn<'_, K, S> {
     }
     /// Its copy is out.
     pub fn settles(&self, at: &mut At<'_, SizeL>, taken: Taken<K, S>) {
-        self.0.changes(at, |list, at| {
+        self.of.changes(at, |list, at| {
             // The end of what it watches can come at any time, and nobody else has the turn.
             let is_there = list.has(&taken.entry);
             let comes = is_there.then(|| list.settles(&taken, at));

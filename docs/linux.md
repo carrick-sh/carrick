@@ -170,9 +170,9 @@ These work, within the limits that are named, and on both CPUs unless it says ot
 
 - **`epoll_create`, only on x86-64:** The same as `epoll_create1` without a flag. Its size has to be above 0, and says nothing else.
 
-- **`epoll_create1`:** All of it. What the other calls say of a set: `poll` and `ppoll` find it readable when something in it is ready, and `dup`, `fcntl` and `close` do what they always do. ENOSYS, and counted, for what nobody has asked real Linux yet: `read`, `write`, `pread64`, `lseek`, `fstat`, `fstatfs`, `fadvise64` and `FIONREAD`, and for a `poll` that would have to wait for a set.
+- **`epoll_create1`:** All of it. What the other calls say of a set: `poll` and `ppoll` find it readable when something in it is ready, and `dup`, `fcntl` and `close` do what they always do. ENOSYS, and counted, for what nobody has asked real Linux yet: `read`, `write`, `pread64`, `lseek`, `fstat`, `fstatfs`, `fadvise64` and `FIONREAD`.
 
-- **`epoll_ctl`:** Pipes and eventfds, with every flag: `EPOLLET`, `EPOLLONESHOT` and `EPOLLEXCLUSIVE` too, and `EPOLLWAKEUP` does nothing. ENOSYS, and counted, for another set, and for the program's input and outputs. EPERM for a file, a folder and the null device, as on Linux. ENOSPC if the container has too many entries ("Limits").
+- **`epoll_ctl`:** Pipes, eventfds and other sets, with every flag: `EPOLLET`, `EPOLLONESHOT` and `EPOLLEXCLUSIVE` too, and `EPOLLWAKEUP` does nothing. ENOSYS, and counted, for the program's input and outputs. ELOOP for a set that would be in itself, or for more than five in a row, and EINVAL for a set with `EPOLLEXCLUSIVE`, as on Linux. EPERM for a file, a folder and the null device, as on Linux. ENOSPC if the container has too many entries ("Limits"), or for a set that others can be reached from in too many ways ("Different on purpose").
 
 - **`epoll_wait`, only on x86-64:** All of it. If the program has no memory where an event should go, the call says how many there were before, and EFAULT if there was none. That event is the first of the next call.
 
@@ -841,7 +841,15 @@ at any time, and so may the store's `clean_up`: a machine that has the file keep
 - **`max_user_watches` counts for a container, and not for a user.**
   *Why:* The kernel counts what a container has, and no user has anything of its own.
 
-- **With `EPOLLET` for a set in a set, only something new in line is news.** *(A set in a set comes with slice 5.)*
+- **A set goes into another one only if that is found out quickly.**
+  To put a set into another one, the kernel has to know the longest row of sets that would make. It takes at most 4,096 looks for that. A look finds the next set in a set, or the next one that has it, and what is reached in two ways counts twice. If that isn't enough, `EPOLL_CTL_ADD` is ENOSPC. So a set with some thousand sets in it can't go into another one, and neither can the first of four in a row that have 16 entries each for the next one.
+  *Why:* The kernel doesn't work through as many ways as a program can make for one call. epoll_ctl(2) has ENOSPC for a limit of its sets.
+
+- **If more than 64 have to hear of one change, a set in a set may tell of it a moment later.**
+  Somebody writes a byte, and that is news for a set, for all sets that have it, and for whoever waits there. The writing CPU tells 64 of them. A thread of the kernel tells the others, and the call may have gone back by then. So a program that asks an outer set at once, without waiting, may hear nothing yet. Whoever waits hears of it.
+  *Why:* What one CPU does without a pause has a limit.
+
+- **With `EPOLLET` for a set in a set, only something new in line is news.**
   An outer set watches an inner one with `EPOLLET`, and the inner one has told of a pipe. If somebody writes to that pipe again before its bytes are taken, Linux tells of it at the outer set once more. Here it doesn't. **So a program that leaves something in the inner set, and then waits at the outer one for more, can wait there for ever although something new has come.** A program that takes from the inner set, and from what it names, until there is nothing hears of everything, as on Linux. An `EPOLL_CTL_MOD` in the inner set does the same as on Linux too: it's news at the outer one only if the inner one has the thing in its line again because of it *(record: `epoll_line-untaken`, and `epoll_line-news` for all the rest)*.
   *Why:* epoll(7) asks for that with `EPOLLET`: take until the answer is EAGAIN. And each write to something that nobody has taken yet would cost more. If a program needs it, it's built then: `SLICE5.md`, 5.7.
 

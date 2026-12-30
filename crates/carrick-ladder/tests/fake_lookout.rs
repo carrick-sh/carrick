@@ -1,12 +1,14 @@
 //! The core's lookout on the fake CPU, without any personality: what a hold costs, memory that runs out, and who frees an entry. Where two CPUs
 //! meet there, `model/lookouts.rs` of the kernel tries all orders (`SLICE5.md`, 5.7).
+use carrick_arch::Pages;
 use carrick_kernel::{
     AllIdle, Finding, finishes,
     lookout::{
         After, Asked, Awaits, Entry, Kind, Lookout, Lookouts, NotAdded, Nth, Onlookers, Saw, Sight,
         There, Thing, Times, Turn,
     },
-    shown::Rests,
+    shape::Refused,
+    shown::{Rests, Shown, Wants},
 };
 use carrick_ladder::{
     alone::alone,
@@ -53,25 +55,55 @@ impl Kind<Fake> for Toys {
     type Signs = u8;
     type Thing = One;
 }
-struct One(Its);
+enum One {
+    Toy(Its),
+    Another(Ref<All>),
+}
 #[derive(Default)]
-struct Place(Node<Toy, ObjectL, Fake>);
+struct Place {
+    toy: Node<Toy, ObjectL, Fake>,
+    another: Node<Shown<There>, ObjectL, Fake>,
+}
 impl Thing<Toys, Fake> for One {
     type Places = Place;
     type Counts = ();
+    fn lookout(&self) -> Option<&Ref<All>> {
+        match self {
+            One::Toy(_) => None,
+            One::Another(another) => Some(another),
+        }
+    }
     fn counts(&self, gate: Nth, _: u8) -> Option<()> {
         (gate == Nth::First).then_some(())
     }
     fn looks(&self, _: Nth, at: &mut At<'_, WatchL>, (): ()) -> Saw<u8> {
-        let sight = self.0.with(at, |toy, _| toy.sight());
+        let sight = match self {
+            One::Toy(toy) => toy.with(at, |toy, _| toy.sight()),
+            One::Another(another) => another.watching.reads(at).sight(There::Something),
+        };
         Saw { sight, signs: 1 }
     }
     fn enrols(entry: &Ref<Of>, _: Nth, at: &mut At<'_, WatchL>, (): (), awaits: Awaits) {
-        (entry.thing.0).enrol(at, entry, |one: &Of| &one.places.0, awaits)
+        match &entry.thing {
+            One::Toy(toy) => toy.enrol(at, entry, |one: &Of| &one.places.toy, awaits),
+            One::Another(another) => {
+                let wants = Wants {
+                    counts: There::Something,
+                    until: awaits,
+                };
+                (another.watching).enrol(at, entry, |one: &Of| &one.places.another, wants)
+            }
+        }
     }
     fn withdraws(entry: &Of, gate: Nth, at: &mut At<'_, WatchL>) {
-        if gate == Nth::First {
-            entry.thing.0.withdraw(at, &entry.places.0);
+        match &entry.thing {
+            One::Toy(toy) if gate == Nth::First => {
+                toy.withdraw(at, &entry.places.toy);
+            }
+            One::Another(another) if gate == Nth::First => {
+                another.watching.withdraw(at, &entry.places.another)
+            }
+            One::Toy(_) | One::Another(_) => {}
         }
     }
     /// Nobody asks the idle check here.
@@ -137,12 +169,20 @@ impl Cx<'_, '_> {
         its: Its,
         by: &Ref<Onlookers<Toys, Fake>>,
     ) -> Result<Ref<Of>, NotAdded> {
+        self.adds_this(of, key, (One::Toy(its), by))
+    }
+    fn adds_this(
+        &mut self,
+        of: &Ref<All>,
+        key: u32,
+        what: (One, &Ref<Onlookers<Toys, Fake>>),
+    ) -> Result<Ref<Of>, NotAdded> {
         let asked = Asked {
             counts: 1,
             data: key,
             after: After::Stays,
         };
-        self.in_turn(of, |turn, at| turn.adds(at, key, (One(its), by), asked))
+        self.in_turn(of, |turn, at| turn.adds(at, key, what, asked))
     }
     /// How many a call with much room hears of.
     fn takes(&mut self, of: &Ref<All>) -> usize {
@@ -246,6 +286,56 @@ fn a_part_of_an_end_is_short_however_many_were_watched() {
         );
         assert_eq!(pauses, MANY / A_PART, "so many parts come after the first");
         drop(lookout);
+        cx.drains()
+    })
+}
+/// A lookout watches many others. Its end is as short between two pauses as that of any, and whoever has it pays for its list of them. And nobody
+/// puts it into another one: to find out whether that may be would take too long.
+#[test]
+fn what_a_lookout_of_lookouts_costs() {
+    const MANY: u32 = 5_000;
+    once("what_a_lookout_of_lookouts_costs", 64 << 20, |cx| {
+        let (inner, file) = (cx.lookout(), cx.file().expect("there is memory"));
+        let took = [false, true].map(|nested| {
+            let by = Tally::new(cx.at).expect("there is memory");
+            let lookout = cx.lookout_of(by.clone());
+            let ((), hold) = OneEach::longest_hold(|| {
+                for key in 0..MANY {
+                    let what = if nested {
+                        One::Another(inner.clone())
+                    } else {
+                        One::Toy(nothing_there())
+                    };
+                    drop(cx.adds_this(&lookout, key, (what, &file)).expect("room"));
+                    cx.drains()
+                }
+            });
+            let held = by.held();
+            let outer = cx.lookout();
+            let own = cx.file().expect("there is memory");
+            let ((), look) = OneEach::longest_part(|| {
+                let added = cx.adds_this(&outer, 1, (One::Another(lookout.clone()), &own));
+                match added {
+                    Err(NotAdded::DoesntFit(Refused::TooMany)) if nested => {}
+                    Ok(_) if !nested => {}
+                    other => panic!("nested: {nested}, and {:?}", other.map(drop)),
+                }
+            });
+            cx.ends(outer);
+            let ((), part) = OneEach::longest_part(|| cx.ends(lookout.clone()));
+            drop((lookout, own));
+            cx.drains();
+            println!("nested: {nested}. {held:?}, and steps: {hold} in a hold, {look} between two pauses of a look, {part} in a part of the end");
+            for steps in [hold, look, part] {
+                assert!(steps <= STEPS_IN_ONE_HOLD.into(), "{steps} steps in one part")
+            }
+            assert_eq!(by.held(), Pages(0), "all of it has gone");
+            held
+        });
+        let [others, nested] = took;
+        assert!(nested > others, "they count as others do");
+        cx.ends(inner);
+        drop(file);
         cx.drains()
     })
 }

@@ -4,6 +4,7 @@
 //! Each time the sleeper is asleep before anybody does anything about it.
 use super::cuts::{SORTS, USR1, number};
 use super::eventfds::{EVENTFD2, MOST};
+use super::polls::POLL;
 use super::sleeping::{HZ, InTime, somebody_comes};
 use super::*;
 
@@ -28,6 +29,8 @@ const OTHER: u32 = 6;
 const OTHERS: u32 = 7;
 /// An eventfd, if there is no other pipe.
 const NUMBER: u32 = 6;
+/// Another set, if there is neither.
+const INNER: u32 = 6;
 const FOR_EVER: u32 = u32::MAX;
 const EVENT: u64 = OWN + 0x440;
 /// Where the events come to. Many of them would reach [`FIRST`] on the program's own page, and somebody would be held as they are written.
@@ -45,10 +48,13 @@ impl Family {
     }
     /// The entry's own number is its descriptor's.
     fn asks_the_set(&mut self, change: u32, fd: u32, events: u32, answer: Answer) {
+        self.asks_a_set(SET, change, [fd, events], answer)
+    }
+    fn asks_a_set(&mut self, set: u32, change: u32, [fd, events]: [u32; 2], answer: Answer) {
         // x86-64 has the program's own number right behind the events.
         self.0.push(Step::Store(EVENT, with_a_third(events, fd)));
         self.0.push(Step::Store(EVENT + 8, 0));
-        let call = [with_a_third(SET, fd), with_a_fourth(change, half(EVENT))];
+        let call = [with_a_third(set, fd), with_a_fourth(change, half(EVENT))];
         self.asks([EPOLL_CTL, call[0], call[1]], answer)
     }
     fn adds_to_the_set(&mut self, fd: u32, events: u32) {
@@ -72,6 +78,12 @@ impl Family {
     }
     fn takes(&mut self) {
         self.moves(READ, [FROM, 1], FAR, bytes(1))
+    }
+    /// It watches the pipe, and the first set watches it.
+    fn has_an_inner_set(&mut self) {
+        self.asks([EPOLL_CREATE1, 0, 0], bytes(INNER as usize));
+        self.asks_a_set(INNER, ADD, [FROM, EPOLLIN], ().into());
+        self.adds_to_the_set(INNER, EPOLLIN)
     }
     /// It gives one at a time, and has this many.
     fn has_a_number(&mut self, first: u64) {
@@ -111,7 +123,7 @@ fn hears<const EVENTS: u32>(all: &mut Family) {
 }
 const EDGE: u32 = EPOLLIN | EPOLLET;
 const ONCE: u32 = EPOLLIN | EPOLLONESHOT;
-const ROWS: [Row; 10] = [
+const ROWS: [Row; 13] = [
     Row {
         name: "a byte comes",
         first: adds::<EPOLLIN>,
@@ -207,7 +219,38 @@ const ROWS: [Row; 10] = [
         sleeper: |all| all.hears_of(NUMBER, EPOLLIN | EPOLLOUT),
         comes: Family::takes_one,
     },
+    Row {
+        name: "a byte comes, and a set in the set hears of it",
+        first: Family::has_an_inner_set,
+        sleeper: |all| all.hears_of(INNER, EPOLLIN),
+        comes: Family::gives,
+    },
+    Row {
+        name: "an inner set with something comes",
+        first: |all| {
+            all.has_an_inner_set();
+            all.gives();
+            all.asks_the_set(DELETE, INNER, 0, ().into())
+        },
+        sleeper: |all| all.hears_of(INNER, EPOLLIN),
+        comes: |all| all.adds_to_the_set(INNER, EPOLLIN),
+    },
+    Row {
+        name: "somebody waits for a set in poll",
+        first: Family::has_an_inner_set,
+        sleeper: |all| all.waits_in_a_poll(SET),
+        comes: Family::gives,
+    },
 ];
+impl Family {
+    /// Until it can be read.
+    fn waits_in_a_poll(&mut self, fd: u32) {
+        let line = u64::from(fd) | IN << 32;
+        self.0.push(Step::Store(LIST, line));
+        self.asks([POLL, with_a_third(half(LIST), FOR_EVER), 1], bytes(1));
+        self.finds_at(LIST, line | IN << 48)
+    }
+}
 #[test]
 fn whoever_waits_for_a_set_goes_on() {
     alone("epolls::whoever_waits_for_a_set_goes_on", || {
@@ -422,6 +465,104 @@ fn a_set_refuses_what_linux_refuses() {
         let mut one = OneByOne::new();
         let end = one.goes_through(&all, begins, &[]);
         assert_eq!(end, (EXITED, Gaps::NONE), "what a set refuses");
+        stop(one.host)
+    })
+}
+/// What a set hears that shall go into another one. How long a row may be is in the record `epoll_shape`.
+#[test]
+fn a_set_goes_into_others() {
+    let mut all = Family::new();
+    let begins = all.here();
+    all.has_a_set();
+    all.has_an_inner_set();
+    all.asks_a_set(INNER, ADD, [SET, EPOLLIN], Errno::ELOOP.into());
+    all.asks_the_set(ADD, INNER, EPOLLIN, Errno::EEXIST.into());
+    all.asks_the_set(DELETE, INNER, 0, ().into());
+    all.asks_the_set(ADD, INNER, EPOLLIN | EPOLLEXCLUSIVE, Errno::EINVAL.into());
+    // It has gone, so the other way round is right.
+    all.asks_a_set(INNER, ADD, [SET, EPOLLIN], ().into());
+    all.asks_the_set(ADD, INNER, EPOLLIN, Errno::ELOOP.into());
+    all.ends();
+    alone("epolls::a_set_goes_into_others", || {
+        let mut one = OneByOne::new();
+        let end = one.goes_through(&all, begins, &[]);
+        assert_eq!(end, (EXITED, Gaps::NONE), "sets in sets");
+        stop(one.host)
+    })
+}
+/// Whoever writes a byte and asks at once hears of it, however long the row of sets is, and also if two of them watch the pipe. Nobody sleeps here.
+#[test]
+fn a_whole_row_of_sets_hears_of_a_byte_at_once() {
+    let mut all = Family::new();
+    let begins = all.here();
+    all.has_a_set();
+    let last = INNER + 3;
+    for set in INNER..=last {
+        all.asks([EPOLL_CREATE1, 0, 0], bytes(set as usize))
+    }
+    all.adds_to_the_set(INNER, EPOLLIN);
+    for outer in INNER..last {
+        all.asks_a_set(outer, ADD, [outer + 1, EPOLLIN], ().into())
+    }
+    all.asks_a_set(last, ADD, [FROM, EPOLLIN], ().into());
+    for _ in 0..2 {
+        all.hears_nothing();
+        all.gives();
+        for set in [SET].into_iter().chain(INNER..=last) {
+            let call = [with_a_third(set, ROOM), with_a_fourth(half(EVENTS), 0)];
+            all.asks([EPOLL_WAIT, call[0], call[1]], bytes(1))
+        }
+        all.takes()
+    }
+    all.hears_nothing();
+    all.ends();
+    alone(
+        "epolls::a_whole_row_of_sets_hears_of_a_byte_at_once",
+        || {
+            let mut one = OneByOne::new();
+            let end = one.goes_through(&all, begins, &[]);
+            assert_eq!(end, (EXITED, Gaps::NONE), "a row of sets");
+            stop(one.host)
+        },
+    )
+}
+/// Here it's different from Linux on purpose: `docs/linux.md`. Four sets are in a row, and each has 16 entries for the next one. To find out how long
+/// the longest row is would take more than 4,096 looks. So nobody can put the first one into another set, and all else goes on.
+#[test]
+fn a_set_with_too_many_ways_goes_nowhere() {
+    const EACH: u32 = 16;
+    const ROW: [u32; 4] = [SET, INNER, 7, 8];
+    const ANOTHER: u32 = 9;
+    let mut all = Family::new();
+    let begins = all.here();
+    all.has_a_set();
+    for set in INNER..=ANOTHER {
+        all.asks([EPOLL_CREATE1, 0, 0], bytes(set as usize))
+    }
+    for (two, from) in ROW.windows(2).zip((MANY_FROM..).step_by(EACH as usize)) {
+        let [outer, inner] = *two else {
+            unreachable!("two")
+        };
+        let next = all.here();
+        all.duplicates(inner, from);
+        all.back(next, from + EACH - 1);
+        all.0.push(Step::Store(EVENT, EPOLLIN.into()));
+        let change = with_a_fourth(ADD, half(EVENT));
+        for fd in from..from + EACH {
+            let call = [EPOLL_CTL, with_a_third(outer, fd), change];
+            all.does(call)
+        }
+    }
+    all.asks_a_set(ANOTHER, ADD, [ROW[0], EPOLLIN], Errno::ENOSPC.into());
+    all.asks_a_set(ANOTHER, ADD, [ROW[1], EPOLLIN], ().into());
+    all.asks_a_set(ROW[3], ADD, [FROM, EPOLLIN], ().into());
+    all.gives();
+    all.asks_for_events(1, FOR_EVER, bytes(1));
+    all.ends();
+    alone("epolls::a_set_with_too_many_ways_goes_nowhere", || {
+        let mut one = OneByOne::new();
+        let end = one.goes_through(&all, begins, &[]);
+        assert_eq!(end, (EXITED, Gaps::NONE), "a set with too many ways");
         stop(one.host)
     })
 }

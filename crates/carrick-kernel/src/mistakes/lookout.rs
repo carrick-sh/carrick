@@ -36,6 +36,17 @@ carrick_wire::mistakes! {
     /// Nobody pays for what somebody lets a lookout watch.
     AnEntryCountsForNobody => ["carrick-kernel model::lookouts::many::what_it_takes_counts" says "many entries",
         "carrick-kernel model::lookouts::ships::what_it_takes_counts" says "many entries"];
+    /// Whoever lets a lookout watch others pays only for the entries, and not for the list of those.
+    ANestedOneCountsForNobody => ["carrick-ladder what_a_lookout_of_lookouts_costs" says "they count as others do"];
+    /// A lookout is watched by another one, and doesn't know by whom. So nobody finds the way up.
+    NobodyKnowsWhoWatchesIt => ["carrick-kernel model::lookouts::many::so_many_of_them_in_a_row" says "one more behind",
+        "carrick-kernel model::lookouts::ships::so_many_of_them_in_a_row" says "one more behind"];
+    /// A lookout watches another one, and has it only among all its entries. So nobody finds the way down.
+    NobodyKnowsWhatIsInIt => ["carrick-kernel model::lookouts::many::so_many_of_them_in_a_row" says "one more in front",
+        "carrick-kernel model::lookouts::ships::so_many_of_them_in_a_row" says "one more in front"];
+    /// A lookout doesn't watch another one any more, and still has it on the way down.
+    WhatHasGoneIsStillInIt => ["carrick-kernel model::lookouts::many::so_many_of_them_in_a_row" says "one was taken out",
+        "carrick-kernel model::lookouts::ships::so_many_of_them_in_a_row" says "one was taken out"];
     /// A container may watch so many things, and nobody looks whether it does.
     AContainerWatchesWithoutEnd => ["carrick-ladder a_container_watches_so_many_things" says "one too many"];
     /// Whoever watches too much hears so, and has taken memory for it first.

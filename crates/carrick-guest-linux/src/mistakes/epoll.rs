@@ -4,6 +4,8 @@ carrick_wire::mistakes! {
     AClosedFileIsStillWatched => ["carrick-ladder cases_that_run_already" says "epoll_numbers: not as on Linux"];
     /// `EPOLL_CTL_MOD` changes an entry that was added with `EPOLLEXCLUSIVE`.
     WhatIsExclusiveChanges => ["carrick-ladder epolls::a_set_refuses_what_linux_refuses" says "what a set refuses"];
+    /// A set goes into another one with `EPOLLEXCLUSIVE`.
+    ASetIsExclusiveInAnother => ["carrick-ladder epolls::a_set_goes_into_others" says "sets in sets"];
     /// A call has room for many events, and it takes several turns. In each of them it also tells of what has come into line behind it, so it finds
     /// its own entries again.
     EachRoundHasItsOwnEnd => ["carrick-ladder epolls::a_long_call_tells_each_entry_once" says "one call tells each entry once"];

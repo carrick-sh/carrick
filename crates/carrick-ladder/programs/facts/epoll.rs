@@ -4,7 +4,7 @@ pub const PROGRAM: Program = Program::manual(
     "epoll",
     &[
         Facts {
-            due: Due::With(Slice(5)),
+            due: Due::AlreadyIn(Slice(5)),
             ..Facts::of(Case::plain("epoll"))
         },
         Facts {

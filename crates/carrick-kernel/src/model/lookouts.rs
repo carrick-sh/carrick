@@ -13,6 +13,7 @@ use crate::{
         After, Asked, Awaits, Entry, Kind, Lookout, Lookouts, NotAdded, Nth, Onlookers, Saw, Sight,
         Taken, There, Thing, Times, Turn,
     },
+    shape::{LONGEST, Refused},
     shown::{Rests, Shown, Wants},
 };
 use carrick_arch::Pages;
@@ -38,6 +39,8 @@ crate::scenarios! {
     a_new_one_with_the_same_key = a_new_one_with_the_same_key::<SHIPS>, Some(2);
     both_ends_at_once = both_ends_at_once::<SHIPS>, Some(2);
     a_lookout_in_another_one = a_lookout_in_another_one::<SHIPS>, Some(2);
+    two_of_them_in_each_other = two_of_them_in_each_other::<SHIPS>, Some(2);
+    so_many_of_them_in_a_row = so_many_of_them_in_a_row::<SHIPS>, None;
     one_thing_in_two_of_them = one_thing_in_two_of_them::<SHIPS>, Some(2);
     the_last_one_that_it_may_watch = the_last_one_that_it_may_watch::<SHIPS>, Some(2);
     an_entry_is_asked_for_anew = an_entry_is_asked_for_anew::<SHIPS>, Some(2);
@@ -157,6 +160,9 @@ fn place<const SHIPS: bool>(gate: Nth) -> fn(&One<SHIPS>) -> &Node<Toy, ObjectL,
 impl<const SHIPS: bool> Thing<Toys, S<SHIPS>> for Watched<SHIPS> {
     type Places = Places<SHIPS>;
     type Counts = ();
+    fn lookout(&self) -> Option<&Ref<All<SHIPS>>> {
+        self.another(Nth::First)
+    }
     fn counts(&self, gate: Nth, _: Signs) -> Option<()> {
         (self.another(gate).is_some() || self.toy(gate).is_some()).then_some(())
     }
@@ -287,6 +293,50 @@ fn adds<const SHIPS: bool>(
     });
     drains::<SHIPS>();
     added.expect("there is room")
+}
+/// Lookouts of one kernel, each with a file of its own.
+struct Nested<const SHIPS: bool> {
+    set: Ref<All<SHIPS>>,
+    file: Ref<Onlookers<Toys, S<SHIPS>>>,
+}
+impl<const SHIPS: bool> Nested<SHIPS> {
+    fn some<const N: usize>() -> [Self; N] {
+        let from: &'static Lookouts<Toys, S<SHIPS>> = lookouts(100);
+        [(); N].map(|()| {
+            let by = Tally::new(&mut top()).expect("there is memory");
+            let set = Lookout::new(&mut top(), from, by).expect("there is memory");
+            let file = Onlookers::new(&mut top(), from).expect("there is memory");
+            drains::<SHIPS>();
+            Nested { set, file }
+        })
+    }
+    fn also(&self) -> Self {
+        let Nested { set, file } = self;
+        Nested {
+            set: set.clone(),
+            file: file.clone(),
+        }
+    }
+    fn puts(&self, me: &Current<'static, S<SHIPS>>, key: u8, inner: &Self) -> Result<(), NotAdded> {
+        let what = (Watched::Another(inner.set.clone()), &inner.file);
+        let added = in_turn(&self.set, me, |turn, at| {
+            turn.adds(at, key, what, asked(After::Stays, key))
+        });
+        let added = added.map(drop);
+        drains::<SHIPS>();
+        added
+    }
+    fn takes_out(&self, me: &Current<'static, S<SHIPS>>, key: u8) {
+        in_turn(&self.set, me, |turn, at| turn.removes(at, key)).expect("it's there");
+        drains::<SHIPS>()
+    }
+    /// Its last descriptor is closed.
+    fn closes(&self) {
+        ends(self.set.clone());
+        Onlookers::ends(self.file.clone(), &mut top().lend());
+        finishes::<S<SHIPS>>(&mut top().lend());
+        drains::<SHIPS>()
+    }
 }
 /// Everything that is in line now, one after the other, as a call with much room does it: what each is, and its signs.
 fn takes<const SHIPS: bool>(
@@ -861,6 +911,61 @@ fn the_last_one_that_it_may_watch<const SHIPS: bool>() {
     in_turn(of, &me, |turn, at| turn.removes(at, 1)).expect("it's there");
     assert_eq!(tries(&one, &me), 1, "there is room again");
     over([first, one, two], by)
+}
+/// Two threads put two of them into each other. One is refused, whoever comes first.
+fn two_of_them_in_each_other<const SHIPS: bool>() {
+    let (world, me, lookout) = begins::<SHIPS>();
+    let all = Nested::<SHIPS>::some::<2>();
+    let [one, two] = &all;
+    let (one_too, two_too) = (one.also(), two.also());
+    let has = Arc::new(AtomicU8::new(0));
+    let tells = has.clone();
+    let hears = |added| match added {
+        Ok(()) => 1,
+        Err(NotAdded::DoesntFit(Refused::ARing)) => 0,
+        Err(why) => panic!("{why:?}"),
+    };
+    beside::<SHIPS>(move || {
+        runs(world.me(1));
+        tells.store(hears(two_too.puts(&world.me(1), 2, &one_too)), Relaxed);
+        drop((one_too, two_too));
+        drains::<SHIPS>()
+    });
+    let mine = hears(one.puts(&me, 1, two));
+    join_all::<SHIPS>();
+    assert_eq!(mine + has.load(Relaxed), 1, "so many are in the other one");
+    for one in &all {
+        one.closes()
+    }
+    over([lookout], all)
+}
+/// Rows are joined, cut and joined again. `shape.rs` has the rule, and this is about whether a lookout knows its neighbours.
+fn so_many_of_them_in_a_row<const SHIPS: bool>() {
+    let (_, me, lookout) = begins::<SHIPS>();
+    const ONE_MORE: usize = LONGEST + 1;
+    let row = Nested::<SHIPS>::some::<ONE_MORE>();
+    let [first, second, third, fourth, fifth, more] = &row;
+    for (outer, inner) in [(first, second), (second, third), (fourth, fifth)] {
+        outer.puts(&me, 1, inner).expect("two rows");
+    }
+    third.puts(&me, 1, fourth).expect("they are joined");
+    let is_long = |added| matches!(added, Err(NotAdded::DoesntFit(Refused::TooLong)));
+    let is_ring = |added| matches!(added, Err(NotAdded::DoesntFit(Refused::ARing)));
+    assert!(is_long(more.puts(&me, 1, first)), "one more in front");
+    assert!(is_long(fifth.puts(&me, 1, more)), "one more behind");
+    assert!(is_ring(fifth.puts(&me, 1, first)), "a ring");
+    let again = third.puts(&me, 1, fourth);
+    assert!(matches!(again, Err(NotAdded::IsThere)), "it's there");
+    // Where something has gone, there is room.
+    third.takes_out(&me, 1);
+    more.puts(&me, 1, first).expect("one was taken out");
+    fifth.puts(&me, 1, more).expect_err("four are behind it");
+    second.closes();
+    fifth.puts(&me, 1, more).expect("one was closed");
+    for one in [first, third, fourth, fifth, more] {
+        one.closes()
+    }
+    over([lookout], row)
 }
 /// Two of them watch one thing. Each hears of it, whatever the other one does with it, and a call hears once of what stays in line.
 fn one_thing_in_two_of_them<const SHIPS: bool>() {

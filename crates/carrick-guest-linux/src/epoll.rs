@@ -26,6 +26,7 @@ use carrick_kernel::{
         Onlookers, Saw, There, Way,
     },
     pipe::{Counts, Seen},
+    shape::Refused,
     shown::{Shown, Wants, Watching},
 };
 use carrick_linux_abi::{
@@ -34,7 +35,9 @@ use carrick_linux_abi::{
     TellsAgain, Word,
 };
 use carrick_mem::{Nr, Ref, Sys, TakeError, Transfer};
-use carrick_sync::{At, Drain, Law, Level, Locked, Node, ObjectL, Top, Until, WatchL};
+use carrick_sync::{
+    At, Current, Drain, Law, Level, Locked, Node, ObjectL, Top, Until, Watch, WatchL,
+};
 use carrick_wire::{must, sent, wrong};
 use core::{ops::ControlFlow, pin::pin};
 
@@ -64,6 +67,12 @@ enum Behind<S: Sys> {
     Pipe(Side<S>),
     /// An eventfd. It has a gate for whoever reads, and one for whoever writes.
     Counter(Ref<Counter<S>>),
+    /// Another set. **What it shows is all that anybody knows of it here,** because the lists of two sets have the same lock level.
+    Set(Ref<Lookout<Sets, S>>),
+}
+/// What a set can say.
+fn of_a_set() -> PollEvents {
+    PollEvent::IN.with(PollEvent::RDNORM)
 }
 /// Which of an eventfd's gates that is.
 fn side_of(gate: Nth) -> ToSee {
@@ -103,6 +112,12 @@ impl<S: Sys> Kind<S> for Sets {
 }
 impl<S: Sys> lookout::Thing<Sets, S> for Watched<S> {
     type Places = Places<S>;
+    fn lookout(&self) -> Option<&Ref<Lookout<Sets, S>>> {
+        match &self.behind {
+            Behind::Set(inner) => Some(inner),
+            Behind::Pipe(_) | Behind::Counter(_) => None,
+        }
+    }
     /// At an eventfd's gate there is only one thing that can count.
     type Counts = Counts;
     fn counts(&self, gate: Nth, signs: PollEvents) -> Option<Counts> {
@@ -114,6 +129,10 @@ impl<S: Sys> lookout::Thing<Sets, S> for Watched<S> {
                 let counts = signs.has(sign) || wrong!(WhatNobodyAskedForIsLookedAt);
                 counts.then_some(Counts::All)
             }
+            (Behind::Set(_), Nth::First) => {
+                (of_a_set().only(signs) != PollEvents::NONE).then_some(Counts::All)
+            }
+            (Behind::Set(_), Nth::Second) => None,
         }
     }
     fn looks(&self, gate: Nth, at: &mut At<'_, WatchL>, counts: Counts) -> Saw<PollEvents> {
@@ -125,6 +144,14 @@ impl<S: Sys> lookout::Thing<Sets, S> for Watched<S> {
                 let sight = Watching::looks(counter.watching(of), at, read, There::Something);
                 let signs = match sight.there {
                     There::Something => PollEvents::NONE.with(eventfd::sign(of)),
+                    There::Nothing => PollEvents::NONE,
+                };
+                Saw { sight, signs }
+            }
+            Behind::Set(inner) => {
+                let sight = inner.watching.reads(at).sight(There::Something);
+                let signs = match sight.there {
+                    There::Something => of_a_set(),
                     There::Nothing => PollEvents::NONE,
                 };
                 Saw { sight, signs }
@@ -159,6 +186,11 @@ impl<S: Sys> lookout::Thing<Sets, S> for Watched<S> {
                 };
                 (counter.watching(side_of(gate))).enrol::<_, E<S>>(at, entry, at_a_gate, wants)
             }
+            Behind::Set(inner) => {
+                let counts = There::Something;
+                let wants = Wants { counts, until };
+                (inner.watching).enrol::<_, E<S>>(at, entry, first, wants)
+            }
         }
     }
     fn withdraws(entry: &Entry<Sets, S>, gate: Nth, at: &mut At<'_, WatchL>) {
@@ -168,6 +200,8 @@ impl<S: Sys> lookout::Thing<Sets, S> for Watched<S> {
             (Behind::Counter(counter), gate) => {
                 (counter.watching(side_of(gate))).withdraw(at, entry.places.nth(gate))
             }
+            (Behind::Set(inner), Nth::First) => inner.watching.withdraw(at, &entry.places.first),
+            (Behind::Set(_), Nth::Second) => {}
         }
     }
     fn audits(entry: &Entry<Sets, S>, gate: Nth, idle: &mut AllIdle<'_, S>) -> Result<(), Finding> {
@@ -177,6 +211,8 @@ impl<S: Sys> lookout::Thing<Sets, S> for Watched<S> {
             (Behind::Counter(counter), gate) => {
                 (counter.watching(side_of(gate))).audit(idle, entry.places.nth(gate))
             }
+            (Behind::Set(inner), Nth::First) => inner.watching.audit(idle, &entry.places.first),
+            (Behind::Set(_), Nth::Second) => Ok(()),
         }
     }
 }
@@ -203,9 +239,18 @@ impl<S: Sys> Set<S> {
     /// What poll(2) finds.
     pub(crate) fn look<H: Level>(&self, at: &mut At<'_, H>) -> PollEvents {
         match self.0.looks(at) {
-            There::Something => PollEvent::IN.with(PollEvent::RDNORM),
+            There::Something => of_a_set(),
             There::Nothing => PollEvents::NONE,
         }
+    }
+    /// Where poll(2) waits for that. `None` if nothing of what counts ever comes.
+    pub(crate) fn watch<'a>(
+        &'a self,
+        at: &mut At<'_, Top>,
+        me: &Current<'a, S>,
+        counts: PollEvents,
+    ) -> Option<Watch<'a, Shown<There>, ObjectL, S>> {
+        (of_a_set().only(counts) != PollEvents::NONE).then(|| self.0.watch_anyway(at, me))
     }
     pub(crate) fn close(&self, at: &mut At<'_, Drain>) {
         Lookout::ends(self.0.clone(), at)
@@ -332,6 +377,13 @@ where
         None => None,
     };
     let behind = behind?;
+    // epoll_ctl(2) says so, and it comes before what the shape says *(record: `epoll_shape`)*.
+    if let (Behind::Set(_), Some((asks, _))) = (&behind, &asked)
+        && asks.exclusive
+        && !wrong!(ASetIsExclusiveInAnother)
+    {
+        return Err(Errno::EINVAL.into());
+    }
     let by = if change == EpollChange::Add {
         Some(file.watchers().or_new(&mut cx.at, &me.process.linux.sets)?)
     } else {
@@ -379,6 +431,10 @@ impl From<NotAdded> for Early {
         match why {
             NotAdded::IsThere => Errno::EEXIST.into(),
             NotAdded::TooMany => Errno::ENOSPC.into(),
+            // A set that is in too many others, or holds too many, is `docs/linux.md`'s.
+            NotAdded::DoesntFit(Refused::TooMany) => Errno::ENOSPC.into(),
+            NotAdded::DoesntFit(Refused::ARing | Refused::TooLong) => Errno::ELOOP.into(),
+            NotAdded::DoesntFit(Refused::Killed(why)) => why.into(),
             NotAdded::NoMemory => TakeError::NoMemory.into(),
             NotAdded::Killed(why) => why.into(),
         }
@@ -391,7 +447,8 @@ fn watchable<S: Sys>(file: &OpenFile<S>) -> Result<Result<Behind<S>, Early>, Err
         What::Reading(end) => Ok(Ok(Behind::Pipe(end.side()))),
         What::Writing(end) => Ok(Ok(Behind::Pipe(end.side()))),
         What::Counter(counter) => Ok(Ok(Behind::Counter(counter.clone()))),
-        What::Set(_) | What::Input(_) | What::Output(_) => Ok(Err(Early::Unwritten)),
+        What::Set(Set(inner)) => Ok(Ok(Behind::Set(inner.clone()))),
+        What::Input(_) | What::Output(_) => Ok(Err(Early::Unwritten)),
         What::Null(_) | What::File(..) | What::Folder(..) => Err(Errno::EPERM),
         // As every call that does more than to name a file: `O_PATH` in open(2).
         What::Place(_) => Err(Errno::EBADF),
