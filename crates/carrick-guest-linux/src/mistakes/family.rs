@@ -626,6 +626,7 @@ carrick_wire::mistakes! {
         "carrick-guest-linux family::tests::a_parent_hears_of_a_stop_once" says "a second wait for one stop"];
     /// A child has stopped, or gone on, and nobody has asked. Then somebody kills it. A wait still tells of the old news.
     OldNewsOutlivesAKill => [
+        "carrick-ladder cases_that_run_already" says "stop_unread: not as on Linux",
         "carrick-guest-linux family::tests::old_news_goes_with_a_kill" says "old news behind a kill",
         "carrick-guest-linux family::tests::a_wait_passes_old_news_and_gets_an_end" says "one wait, with old news of another child",
         "carrick-guest-linux family::tests::a_sleeping_heir_hears_no_old_news" says "old news of an orphan behind a kill",
