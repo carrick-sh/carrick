@@ -1,7 +1,7 @@
 {
   "program": "signalfd_says",
   "arch": "aarch64",
-  "program_sha256": "f6920e98ba3fbbff94ebd549196f1ab3963c3923eb3f95c4cf7895c0178e304f",
+  "program_sha256": "d6bf678847e11db7e5f9ba07074c8e8aaf1799cb7ea861f00ac02eb4da537d62",
   "args": [
     "sleeps"
   ],
@@ -21,7 +21,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "8a57c29285437dd6af2fa4d6369779216afa7a48184f408d43a7313117e2be3f",
+    "by_sha256": "1ca7e309e0ef58e53645f876314e1e990b52aaedbbfff58941a1e0e9a620a4de",
     "noticed": [
       56,
       57,

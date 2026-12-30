@@ -1,7 +1,7 @@
 {
   "program": "signalfd_epolls",
   "arch": "x86_64",
-  "program_sha256": "68ad244cbde73f08b577b0f78b80d158ee71b0a88971c9feec3e2f85f73a02c7",
+  "program_sha256": "439be65e0d68d06d98ff401481aabfe51ec8c63fab7658cd3c4e7d8031c2b020",
   "kernel": "7.0.0-1020-azure",
   "taken": {
     "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
@@ -18,7 +18,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "09b5ca98806722140bbe619978ffeb76e69626ab0f95aa21ce86ec12c6ce3c95",
+    "by_sha256": "2eff46981648fe28a3064c2912e3398661d0a51e4161bfcf8dc149876dee81e4",
     "noticed": [
       0,
       1,
