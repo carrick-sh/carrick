@@ -1548,6 +1548,9 @@ carrick_wire::mistakes! {
     /// No memory is left that could end, and nobody says so to the first in line.
     NobodySaysThatNobodyIsLeft => ["carrick-kernel model::memory::many::nobody_could_end" says "a thread sleeps for ever",
         "carrick-kernel model::memory::ships::nobody_could_end" says "a thread sleeps for ever"];
+    /// The picker has found nobody who could end, and says so to the first in line. Whoever is the next one hears it too, without another look.
+    NobodyIsLeftForAnybody => ["carrick-kernel model::memory::many::nobody_could_end_for_two" says "a thread sleeps for ever",
+        "carrick-kernel model::memory::ships::nobody_could_end_for_two" says "a thread sleeps for ever"];
     /// The picker marks what it has chosen without another look. Meanwhile memory has come, so a program ends for nothing.
     TheMarkDoesntLookAgain => ["carrick-kernel model::memory::many::a_frame_comes_as_somebody_is_picked" says "a memory ends, and a frame was on its way",
         "carrick-kernel model::memory::ships::a_frame_comes_as_somebody_is_picked" says "a memory ends, and a frame was on its way"];
