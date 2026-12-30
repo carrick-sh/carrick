@@ -8,9 +8,9 @@ use super::{
     platform::{Loom, World, pauses_of, top, whole},
 };
 use crate::{
-    drain_here, finishes,
+    AllIdle, Finding, drain_here, finishes,
     lookout::{
-        After, Asked, Awaits, Entry, Grants, Kind, Leaves, Lookout, Lookouts, NotAdded, Nth, Saw,
+        After, Asked, Awaits, Entry, Kind, Lookout, Lookouts, NotAdded, Nth, Onlookers, Saw, Sight,
         Taken, There, Thing, Times, Turn,
     },
     shown::{Rests, Shown, Wants},
@@ -21,8 +21,12 @@ use carrick_sync::{
     At, Current, Drain, DrainList, Gate, InRounds, Node, ObjectL, OnlyLooks, Platform, Prompt,
     Rounds, SizeL, State, Until, WatchL,
 };
-use core::{cell::Cell, ptr};
-use std::boxed::Box;
+use core::{
+    cell::Cell,
+    ptr,
+    sync::atomic::{AtomicU8, Ordering::Relaxed},
+};
+use std::{boxed::Box, sync::Arc};
 
 crate::scenarios! {
     a_sleeper_hears_of_it = a_sleeper_hears_of_it::<SHIPS>, Some(2);
@@ -35,6 +39,7 @@ crate::scenarios! {
     both_ends_at_once = both_ends_at_once::<SHIPS>, Some(2);
     a_lookout_in_another_one = a_lookout_in_another_one::<SHIPS>, Some(2);
     one_thing_in_two_of_them = one_thing_in_two_of_them::<SHIPS>, Some(2);
+    the_last_one_that_it_may_watch = the_last_one_that_it_may_watch::<SHIPS>, Some(2);
     an_entry_is_asked_for_anew = an_entry_is_asked_for_anew::<SHIPS>, Some(2);
     a_line_and_little_room = a_line_and_little_room::<SHIPS>, None;
     a_line_of_edges_and_little_room = a_line_of_edges_and_little_room::<SHIPS>, None;
@@ -60,6 +65,12 @@ struct Toy {
     there: There,
     news: Times,
 }
+impl Toy {
+    fn sight(&self) -> Sight {
+        let Toy { there, news } = *self;
+        Sight { there, news }
+    }
+}
 impl InRounds for Toy {
     const A_PORTION: usize = 1;
 }
@@ -70,7 +81,7 @@ impl State for Toy {
     type Got = ();
     const NAME: &'static str = "a thing of the model";
     fn ready(&self, _: &Rounds, awaits: &Awaits) -> bool {
-        awaits.is_met(self.there, self.news)
+        awaits.is_met(self.sight())
     }
     fn take(&mut self, _: &Rounds, _: &Awaits) {}
 }
@@ -145,26 +156,23 @@ fn place<const SHIPS: bool>(gate: Nth) -> fn(&One<SHIPS>) -> &Node<Toy, ObjectL,
 }
 impl<const SHIPS: bool> Thing<Toys, S<SHIPS>> for Watched<SHIPS> {
     type Places = Places<SHIPS>;
-    fn looks(&self, gate: Nth, at: &mut At<'_, WatchL>, _: Signs) -> Option<Saw<Signs>> {
+    type Counts = ();
+    fn counts(&self, gate: Nth, _: Signs) -> Option<()> {
+        (self.another(gate).is_some() || self.toy(gate).is_some()).then_some(())
+    }
+    fn looks(&self, gate: Nth, at: &mut At<'_, WatchL>, (): ()) -> Saw<Signs> {
         let signs = match gate {
             Nth::First => 1,
             Nth::Second => 2,
         };
-        if let Some(another) = self.another(gate) {
-            let news = another.watching.reads(at).news_of(There::Something)?;
-            return Some(Saw { signs, news });
-        }
-        let toy = self.toy(gate)?.reads(at);
-        let news = (toy.there == There::Something).then_some(toy.news)?;
-        Some(Saw { signs, news })
+        let sight = match (self.another(gate), self.toy(gate)) {
+            (Some(another), _) => another.watching.reads(at).sight(There::Something),
+            (None, Some(toy)) => toy.reads(at).sight(),
+            (None, None) => unreachable!("there is no such gate"),
+        };
+        Saw { sight, signs }
     }
-    fn enrols(
-        entry: &Ref<One<SHIPS>>,
-        gate: Nth,
-        at: &mut At<'_, WatchL>,
-        _: Signs,
-        awaits: Awaits,
-    ) {
+    fn enrols(entry: &Ref<One<SHIPS>>, gate: Nth, at: &mut At<'_, WatchL>, (): (), awaits: Awaits) {
         if let Some(another) = entry.thing.another(gate) {
             let wants = Wants {
                 counts: There::Something,
@@ -184,6 +192,14 @@ impl<const SHIPS: bool> Thing<Toys, S<SHIPS>> for Watched<SHIPS> {
             toy.withdraw(at, place(gate)(entry));
         }
     }
+    /// No model asks the idle check.
+    fn audits(
+        _: &Entry<Toys, S<SHIPS>>,
+        _: Nth,
+        _: &mut AllIdle<'_, S<SHIPS>>,
+    ) -> Result<(), Finding> {
+        Ok(())
+    }
 }
 
 fn asked<const SHIPS: bool>(after: After, data: u8) -> Asked<Toys, S<SHIPS>> {
@@ -191,8 +207,6 @@ fn asked<const SHIPS: bool>(after: After, data: u8) -> Asked<Toys, S<SHIPS>> {
         counts: 3,
         data,
         after,
-        leaves: Leaves::WithItsThing,
-        grants: Grants::Looks,
     }
 }
 /// A machine, and an empty lookout. This CPU has the first program.
@@ -210,8 +224,17 @@ fn begins<const SHIPS: bool>() -> (
     (world, world.me(0), lookout)
 }
 fn another<const SHIPS: bool>() -> Ref<All<SHIPS>> {
-    let from: &'static Lookouts<Toys, S<SHIPS>> = Box::leak(Box::new(Lookouts::new(rests())));
     let by = Tally::new(&mut top()).expect("there is memory");
+    another_of(by, 100)
+}
+/// Bare: so many things may a container watch.
+fn lookouts<const SHIPS: bool>(most: usize) -> &'static Lookouts<Toys, S<SHIPS>> {
+    let all = Lookouts::new(&mut top(), rests(), most).expect("there is memory");
+    Box::leak(Box::new(all))
+}
+/// Its container has this tally, and may watch so many things.
+fn another_of<const SHIPS: bool>(by: Ref<Tally<S<SHIPS>>>, most: usize) -> Ref<All<SHIPS>> {
+    let from: &'static Lookouts<Toys, S<SHIPS>> = lookouts(most);
     let lookout = Lookout::new(&mut top(), from, by).expect("there is memory");
     drains::<SHIPS>();
     lookout
@@ -241,6 +264,16 @@ fn in_turn<const SHIPS: bool, R>(
 ) -> R {
     Lookout::in_turn(of, &mut top(), me, f).expect("nobody is killed")
 }
+/// Of a file that nobody has watched yet. The entries keep it, once somebody does.
+fn onlookers<const SHIPS: bool>() -> Ref<Onlookers<Toys, S<SHIPS>>> {
+    let from: &'static Lookouts<Toys, S<SHIPS>> = lookouts(0);
+    Onlookers::new(&mut top(), from).expect("there is memory")
+}
+/// The end of the file that this one watches.
+fn file_ends<const SHIPS: bool>(entry: &One<SHIPS>) {
+    Onlookers::ends(entry.watched_by().clone(), &mut top().lend());
+    finishes::<S<SHIPS>>(&mut top().lend())
+}
 fn adds<const SHIPS: bool>(
     of: &Ref<All<SHIPS>>,
     me: &Current<'static, S<SHIPS>>,
@@ -248,8 +281,9 @@ fn adds<const SHIPS: bool>(
     thing: Watched<SHIPS>,
     after: After,
 ) -> Ref<One<SHIPS>> {
+    let by = onlookers();
     let added = in_turn(of, me, |turn, at| {
-        turn.adds(at, key, thing, asked(after, key))
+        turn.adds(at, key, (thing, &by), asked(after, key))
     });
     drains::<SHIPS>();
     added.expect("there is room")
@@ -500,14 +534,15 @@ fn a_new_one_with_the_same_key<const SHIPS: bool>() {
         runs(world.me(1));
         comes(old);
         drains::<SHIPS>();
-        of.loses(&mut top().lend(), &entry);
+        file_ends(&entry);
         drop((of, entry));
         drains::<SHIPS>()
     });
+    let by = onlookers();
     let entry = in_turn(&lookout, &me, |turn, at| {
         // The other CPU may have been faster.
         let _ = turn.removes(at, 7);
-        turn.adds(at, 7, Watched::One(new), asked(After::Stays, 8))
+        turn.adds(at, 7, (Watched::One(new), &by), asked(After::Stays, 8))
     });
     let entry = entry.unwrap_or_else(|why: NotAdded| panic!("{why:?}"));
     drains::<SHIPS>();
@@ -516,7 +551,7 @@ fn a_new_one_with_the_same_key<const SHIPS: bool>() {
     comes(new);
     drains::<SHIPS>();
     assert_eq!(takes(&lookout, &me), [(8, 1)], "the new one");
-    over([lookout], entry)
+    over([lookout], (entry, by))
 }
 /// A thing ends, the lookout ends, and something has come, all at once.
 ///
@@ -530,7 +565,7 @@ fn both_ends_at_once<const SHIPS: bool>() {
     beside::<SHIPS>(move || {
         runs(world.me(1));
         comes(toy);
-        of.loses(&mut top().lend(), &its);
+        file_ends(&its);
         drop((of, its));
         drains::<SHIPS>()
     });
@@ -770,7 +805,7 @@ fn something_comes_as_the_inner_one_is_asked<const SHIPS: bool>() {
 /// All that a lookout keeps counts for whoever made it, until the lookout is gone.
 fn what_it_takes_counts<const SHIPS: bool>() {
     let (_, me, lookout) = begins::<SHIPS>();
-    let by = lookout.held(&mut top());
+    let by = lookout.held();
     assert_eq!(by.held(), Pages(1), "an empty one");
     // An entry is much smaller than a page, and has more than a hundred bytes.
     const MANY: u8 = 40;
@@ -793,6 +828,39 @@ fn what_it_takes_counts<const SHIPS: bool>() {
     drains::<SHIPS>();
     assert_eq!(by.held(), Pages(0), "and so is the lookout");
     over::<SHIPS, 0>([], by)
+}
+/// A container may watch one thing more, and two CPUs add one each, to two lookouts. One of them hears that it's too many. Once the other has
+/// gone, there is room again.
+fn the_last_one_that_it_may_watch<const SHIPS: bool>() {
+    let (world, me, first) = begins::<SHIPS>();
+    let by = Tally::new(&mut top()).expect("there is memory");
+    let [one, two] = [(); 2].map(|()| another_of(by.clone(), 1));
+    let tries = |of: &Ref<All<SHIPS>>, me: &Current<'static, S<SHIPS>>| {
+        let (toy, by) = (Watched::One(nothing_there()), onlookers());
+        let added = in_turn(of, me, |turn, at| {
+            turn.adds(at, 1, (toy, &by), asked(After::Stays, 1))
+        });
+        match added {
+            Ok(_) => 1,
+            Err(NotAdded::TooMany) => 0,
+            Err(why) => panic!("{why:?}"),
+        }
+    };
+    let (theirs, has) = (two.clone(), Arc::new(AtomicU8::new(0)));
+    let tells = has.clone();
+    beside::<SHIPS>(move || {
+        runs(world.me(1));
+        tells.store(tries(&theirs, &world.me(1)), Relaxed);
+        drop(theirs);
+        drains::<SHIPS>()
+    });
+    let mine = tries(&one, &me);
+    join_all::<SHIPS>();
+    assert_eq!(mine + has.load(Relaxed), 1, "so many have got the last one");
+    let of = if mine == 1 { &one } else { &two };
+    in_turn(of, &me, |turn, at| turn.removes(at, 1)).expect("it's there");
+    assert_eq!(tries(&one, &me), 1, "there is room again");
+    over([first, one, two], by)
 }
 /// Two of them watch one thing. Each hears of it, whatever the other one does with it, and a call hears once of what stays in line.
 fn one_thing_in_two_of_them<const SHIPS: bool>() {
@@ -840,8 +908,9 @@ fn one_in_line_is_behind_a_portion<const SHIPS: bool>() {
             lookout
                 .watching
                 .reads(&mut top())
-                .news_of(There::Something)
-                .is_none()
+                .sight(There::Something)
+                .there
+                == There::Nothing
         );
         assert_eq!(takes(lookout, &me), [], "nothing is there")
     }
@@ -919,7 +988,7 @@ fn a_thing_ends_between_two_parts<const SHIPS: bool>() {
     beside::<SHIPS>(move || {
         runs(world.me(1));
         comes(toys[1]);
-        of.loses(&mut top().lend(), &its);
+        file_ends(&its);
         drop((of, its));
         drains::<SHIPS>()
     });

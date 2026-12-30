@@ -15,12 +15,45 @@ pub struct Tally<S: Sys> {
     walk: S::U64,
     /// What that walk has found of this container so far. Only the walk itself writes to these two.
     sum: S::U64,
+    /// So many small things it has of which a container may have only so many.
+    ones: S::U64,
+}
+/// One of them. It counts until it goes.
+pub struct OneOf<S: Sys>(Ref<Tally<S>>);
+impl<S: Sys> Drop for OneOf<S> {
+    fn drop(&mut self) {
+        if !wrong!(OneOfThemStaysCounted) {
+            self.0.ones.sub(1, Relaxed);
+        }
+    }
 }
 impl<S: Sys> Tally<S> {
+    /// `None` if the container has `most` of them already. Two CPUs never get the last one both.
+    ///
+    /// Bare: a count of whatever they are.
+    pub fn one_more(this: &Ref<Self>, most: usize) -> Option<OneOf<S>> {
+        let mut now = this.ones.load(Relaxed);
+        while index(now) < most {
+            if wrong!(TwoGetTheLastOne) {
+                this.ones.add(1, Relaxed);
+                return Some(OneOf(this.clone()));
+            }
+            match this.ones.cas(now, now.wrapping_add(1), Relaxed, Relaxed) {
+                Ok(_) => return Some(OneOf(this.clone())),
+                Err(newer) => now = newer,
+            }
+        }
+        None
+    }
     pub fn new<H: MayAllocate>(at: &mut At<'_, H>) -> Result<Ref<Tally<S>>, TakeError> {
         let none_yet = Nr::new::<S>();
-        let [held, walk, sum] = [0, none_yet.0, 0].map(S::U64::new);
-        let tally = Tally { held, walk, sum };
+        let [held, walk, sum, ones] = [0, none_yet.0, 0, 0].map(S::U64::new);
+        let tally = Tally {
+            held,
+            walk,
+            sum,
+            ones,
+        };
         Ref::new(at, &S::memory().tallies, tally)
     }
     /// How many frames are held beside the memories. It may be old as soon as this has answered.
@@ -146,6 +179,10 @@ impl<S: Sys> Pooled for Tally<S> {
         check(
             self.held() == Pages(0),
             "a container's frames are held by nobody",
+        );
+        check(
+            self.ones.load(Relaxed) == 0,
+            "a container has gone, and something still counts for it",
         )
     }
 }
