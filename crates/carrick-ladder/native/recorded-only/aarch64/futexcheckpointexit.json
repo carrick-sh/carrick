@@ -1,0 +1,38 @@
+{
+  "program": "futexcheckpointexit",
+  "arch": "aarch64",
+  "program_sha256": "80b8b173389278491e76a6d5ac1d9b2a229b1085ae1c94eb678fbf4dbba39709",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 62,
+  "stdout_sha256": "5591599c0dd359eaeeecade98e63a39fd621c9c16bb2451862234d667f3b7d66",
+  "stdout": "child exit during FUTEX_WAIT\n  futex ret 0\n  still_sleeping 1\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "985c926f3d7ebf39d78b59b9607ba86929173ca7199634cbff00cf8101177964",
+    "noticed": [
+      56,
+      57,
+      59,
+      63,
+      64,
+      98,
+      124,
+      172,
+      178,
+      220,
+      222,
+      260
+    ],
+    "unnoticed": []
+  }
+}
