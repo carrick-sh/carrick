@@ -123,15 +123,6 @@ commit messages and the dated documents in `docs/design` still say it that way.
   - A `batch/` branch gets everything, with every planted mistake. After a Mac's
     run and a review, `main` moves from there, and in one other case (the next
     point). The night runs stay. Text alone has a job of its own, `documents`.
-  - **A trial over three batches** (owner, 2026-12-30): a batch's Mac run counts as
-    the Mac run of its pieces. It stays only if it's an improvement.
-    - All else is as before: each piece has its full set on GitHub and its review
-      before it joins, and the batch passes on a Mac before `main` moves.
-    - A piece may still have a run of its own, if a Mac is free or the piece is
-      risky.
-    - It ends at once if more than one of the three is red because of a piece
-      that no Mac had run. After the third, the director says what it has gained
-      and lost, and the owner decides.
   - An admin merge may take the place of a repeated run (owner, 2026-12-29). The
     director uses it like this:
     - A change needs its full set, its Mac's run and its review once, for its own
@@ -144,6 +135,15 @@ commit messages and the dated documents in `docs/design` still say it that way.
       tests, and the tests that the change is about pass on it, exact counts too.
     - Such a change hasn't had every planted mistake tried. The next batch or the
       night does that, and what they find is mended first.
+  - **A trial over three batches** (owner, 2026-12-30): a batch's Mac run counts as
+    the Mac run of its pieces, "if it holds as improvements". For these three it
+    takes the place of the Mac's run before a piece joins, and all else stays as it
+    is. The first one is the batch that replaces #5598. The director's rules for it:
+    - A piece may still have a run of its own, if a Mac is free or it is risky.
+    - An admin merge still needs the change's own Mac run.
+    - The trial ends at once if more than one of the three is red because of a
+      piece that no Mac had run. After the third, the director says what it has
+      gained and lost, and the owner decides.
   - Don't merge `main` into a finished change only to be up to date: that starts
     all its checks again.
   - The last line of the job `limits` says which set it was. Quick and green is
