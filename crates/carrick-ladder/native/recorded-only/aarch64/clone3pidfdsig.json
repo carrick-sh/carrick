@@ -1,0 +1,44 @@
+{
+  "program": "clone3pidfdsig",
+  "arch": "aarch64",
+  "program_sha256": "1d090bb8450c708cacb0f1fc9d433a916698ce066bcf6c236bc92d47e89e13d5",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 141,
+  "stdout_sha256": "7b114d9328073d1279393a886dedd22c3c3e8a83e92c60338bcd0e40f3858f4f",
+  "stdout": "clone3_pidfd_created=true\npidfd_send_signal_ok=true\npidfd_siginfo_delivered=true\npidfd_siginfo_code_is_queue=true\npidfd_siginfo_payload=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "68e81c83b427aea4907b3f28a474b1478c38b2644519bbc1fecf510c2ce05518",
+    "noticed": [
+      57,
+      59,
+      63,
+      64,
+      73,
+      133,
+      134,
+      135,
+      222,
+      226,
+      260,
+      424,
+      435
+    ],
+    "unnoticed": [
+      96,
+      132,
+      214,
+      215
+    ]
+  }
+}

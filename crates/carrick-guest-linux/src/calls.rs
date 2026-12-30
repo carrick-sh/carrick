@@ -3,7 +3,7 @@
 extern crate std;
 
 use crate::{
-    Arg, Base, Begins, FrameInputs, Linux, LinuxRegs, RestoreVectors, SigreturnFailed,
+    Arg, Base, Begins, FrameInputs, Linux, LinuxRegs, Mistake, RestoreVectors, SigreturnFailed,
     SigreturnRead, SigreturnReady, SigreturnStage, SigreturnStep,
 };
 use carrick_arch::{Arch, UserVa};
@@ -20,7 +20,8 @@ use carrick_ladder::{
 use carrick_linux::Packer;
 use carrick_linux_abi::{
     Answer, Call, ChildStack, ChosenStack, CpuCan, Errno, Feature, Features, FrameBuf, FramePlaces,
-    FrameView, Iovec, LINUX, RegVal, SegmentBase, ThreadName, Word, X86_64, frame, x86_64::*,
+    FrameView, Iovec, LINUX, LastFault, RegVal, SegmentBase, ThreadName, Word, X86_64, frame,
+    x86_64::*,
 };
 use carrick_mem::{Ref, Sys};
 use carrick_sync::{At, Top};
@@ -114,6 +115,13 @@ impl LinuxRegs for FakeRegs {
     fn goes_on_at(&mut self, at: UserVa) {
         self.pc = at.get()
     }
+    fn mistake(&self, trouble: Trouble, _: &FakeExtra, before: LastFault) -> Mistake {
+        let on_x86 = carrick_cpu_x86::Regs {
+            rip: self.pc,
+            ..Default::default()
+        };
+        on_x86.mistake(trouble, &Default::default(), before)
+    }
     fn frame_below(chosen: ChosenStack) -> Option<FramePlaces> {
         frame::x86_64::frame_below(chosen)
     }
@@ -152,6 +160,7 @@ impl LinuxRegs for FakeRegs {
                 stack: inputs.stack,
                 mask: inputs.mask,
                 info: inputs.info,
+                fault: inputs.fault,
                 vectors: &xsave,
             },
         )

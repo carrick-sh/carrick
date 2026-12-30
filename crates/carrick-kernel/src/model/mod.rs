@@ -101,6 +101,8 @@ mod linux_family;
 mod lookouts;
 pub mod machine;
 #[cfg(test)]
+mod marked;
+#[cfg(test)]
 mod memory;
 #[cfg(test)]
 mod picks;

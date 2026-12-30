@@ -18,6 +18,8 @@ use carrick_sync::{
     MaySleep, MembersL, OnCpu, Owed, Platform, RawLock, Spin, SpinLock, Timers, Top, Words,
     is_apart,
 };
+#[cfg(carrick_planted)]
+use carrick_wire::ForAPage;
 use carrick_wire::{
     Count, CrashRecord, Doing, EndOfSleep, Errand, Event, Noted, Out, Stumble, ThreadMap, WakeKind,
     check, must, stop, stumbling, wrong,
@@ -437,6 +439,7 @@ impl<A: Arch> Sys for Real<A> {
     fn pocket_size() -> PocketSize {
         ThisCpu::<Self>::mine().ground.pocket
     }
+    /// With the bell: an errand may have started something at the host, and this CPU may sleep right after its answer.
     fn drains(at: &mut At<'_, Drain>) {
         drain_here::<Self>(at)
     }
@@ -493,6 +496,12 @@ impl<A: Arch> Sys for Real<A> {
             && let Some(errand) = errand::<A>()
         {
             errand.note(what)
+        }
+    }
+    #[cfg(carrick_planted)]
+    fn for_a_page(what: ForAPage) {
+        if let Some(errand) = errand::<A>() {
+            errand.for_a_page(what)
         }
     }
     fn stays_for_a_kill() -> bool {

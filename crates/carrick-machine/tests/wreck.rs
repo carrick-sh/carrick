@@ -159,6 +159,7 @@ fn a_crash_is_read_after_the_halt() {
         crashes: crashes(&ram, &record()),
         registers: registers.into_inner().unwrap(),
         stood: None,
+        left_behind: Vec::new(),
     };
     let [crash] = &wreck.crashes[..] else {
         panic!("one CPU died: {wreck}");
@@ -179,9 +180,22 @@ fn a_wreck_says_that_it_has_no_registers() {
         crashes: Vec::new(),
         registers: Vec::new(),
         stood: None,
+        left_behind: Vec::new(),
     };
     let want = "nobody answers\nnobody read the registers";
     assert_eq!(wreck.to_string(), want);
+}
+#[test]
+fn a_wreck_names_the_cpus_that_it_was_left_with() {
+    let wreck = Wreck {
+        why: "too late".to_owned(),
+        crashes: Vec::new(),
+        registers: Vec::new(),
+        stood: None,
+        left_behind: vec![CpuId(3)],
+    };
+    let says = wreck.to_string();
+    assert!(says.contains("\ncpu 3 hasn't left: "), "{says}");
 }
 
 /// A kernel that gives up may have broken this too.
@@ -749,6 +763,7 @@ fn the_json_has_one_form() {
         }],
         registers: vec![(CpuId(0), RegisterFile(vec![PC, ("SP", 0)]))],
         stood: Some(stood(2, 1, vec![noted(5, 9_000, Event::Idle, both)])),
+        left_behind: vec![CpuId(1)],
     };
     let want = concat!(
         r#"{"form":1,"why":"a \u0022quote\u0022\u000a\u202e","#,
@@ -760,7 +775,7 @@ fn the_json_has_one_form() {
         r#""cpus":[{"cpu":0,"notes":6,"unread":0,"last_note":"known","does":"sleep","last_note_us":1000,"sleep_ended_by":["wake","host"],"sleep_ended":"0x6","sleep_ended_us":1000},"#,
         r#"{"cpu":1,"notes":0,"unread":0,"last_note":"never","does":null,"last_note_us":null,"sleep_ended_by":null,"sleep_ended":null,"sleep_ended_us":null}],"#,
         r#""flight":[{"cpu":0,"notes":[{"number":5,"us":1000,"event":"Idle","unknown_event":null,"thread":"0x7","about":"0x10","and":"0x6","sleep_ended_by":["wake","host"]}]},"#,
-        r#"{"cpu":1,"notes":[]}]}"#
+        r#"{"cpu":1,"notes":[]}],"left_behind":[1]}"#
     );
     assert_eq!(wreck.json(), want);
     let early = wreck.stood.as_ref().expect("there is one").json("not yet");
@@ -769,9 +784,10 @@ fn the_json_has_one_form() {
     wreck.stood = None;
     wreck.crashes.clear();
     wreck.registers.clear();
+    wreck.left_behind.clear();
     let none = r#""crashes":[],"registers":null,"#;
     has(&wreck.json(), none);
-    let ends = r#""programs":null,"requests":null,"cpus":null,"flight":null}"#;
+    let ends = r#""programs":null,"requests":null,"cpus":null,"flight":null,"left_behind":[]}"#;
     assert!(wreck.json().ends_with(ends), "{}", wreck.json());
 }
 /// A CPU writes on and on, and we look until it has written over what we were reading a thousand times.
