@@ -24,5 +24,7 @@ carrick_wire::mistakes! {
     /// `ITIMER_PROF` waits for a handler before it goes on, as `ITIMER_REAL` does, and nobody hears it any more.
     AWorkTimerRingsOnce => ["carrick-ladder work::it_keeps_its_beat" says "how often it rings"];
     /// A process ends, and its timers stay at its gates.
-    AWorkTimerOutlivesItsProcess => ["carrick-ladder work::a_timer_by_work_goes_with_its_process" says "O4: a gate went away while something waited for it"];
+    AWorkTimerOutlivesItsProcess => [
+        "carrick-ladder work::a_timer_by_work_goes_with_its_process" says "O4: a gate went away while something waited for it",
+        "carrick-guest-linux timers::many::enough_work_beside_the_end" says "O4: a gate went away while something waited for it"];
 }
