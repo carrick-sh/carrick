@@ -23,8 +23,13 @@ pub const PROGRAM: Program = Program::manual(
             })
         },
         Facts {
-            due: Due::With(Slice(5)),
+            due: Due::AlreadyIn(Slice(5)),
             otherwise_on_arm64: Some("it asks for `poll`, which only x86-64 has"),
+            after: After::ends(
+                &[exits(0), exits(1)],
+                "it says how each child has ended, or what a call has answered, and goes on",
+            ),
+            may_never_end: Some("it waits for ever in poll for what a child writes or reads"),
             ..Facts::of(Case {
                 name: "poll-old-waits",
                 args: &["old-waits"],
@@ -48,7 +53,12 @@ pub const PROGRAM: Program = Program::manual(
             })
         },
         Facts {
-            due: Due::With(Slice(5)),
+            due: Due::AlreadyIn(Slice(5)),
+            after: After::ends(
+                &[exits(0), exits(1)],
+                "it says how each child has ended, or what a call has answered, and goes on",
+            ),
+            may_never_end: Some("it waits for ever in poll for what a child writes or reads"),
             ..Facts::of(Case {
                 name: "poll-waits",
                 args: &["waits"],

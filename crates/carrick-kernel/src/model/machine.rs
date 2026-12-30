@@ -11,7 +11,7 @@ use crate::{
     trace::count,
 };
 use carrick_arch::*;
-use carrick_mem::{Memory, Note, Pocket, PocketSize, Ref, Sys};
+use carrick_mem::{Memory, Pocket, PocketSize, Ref, Sys};
 use carrick_sync::{Alerts, Apart, At, ChangeL, Current, Drain, Keep, MembersL, SpinLock, Word};
 use carrick_wire::{Atomics, Count, Reply, Request, Seed, SlotId, SlotTable, TraceRing, WallClock};
 use loom::{
@@ -128,8 +128,6 @@ loom::thread_local! {
     static RUNS: Cell<Option<ThreadId>> = Cell::new(None);
     /// This CPU's thread, for whoever waits for memory. Null if the scenario doesn't say.
     static ME: Cell<*const ()> = Cell::new(null());
-    /// Its note, if it sees to a page fault. Then its program ends unless there is memory.
-    static NOTE: Cell<*const ()> = Cell::new(null());
     static ON_COUNT: Cell<Option<fn(Count)>> = Cell::new(None);
     static ON_PAUSE: Cell<Option<fn()>> = Cell::new(None);
     static ON_CLAIM: Cell<Option<fn()>> = Cell::new(None);
@@ -304,10 +302,6 @@ fn sit_down<const SHIPS: bool>(cpu: usize) {
 /// This CPU's thread is this one from now on. So it can wait for memory that is on its way back.
 pub fn runs<const SHIPS: bool>(me: Current<'static, Loom<SHIPS>>) {
     ME.with(|this| this.set(ptr::from_ref(me.word()).cast()))
-}
-/// It sees to a page fault from now on, and this is its note.
-pub fn faults<const SHIPS: bool>(note: &'static Note<Loom<SHIPS>>) {
-    NOTE.with(|this| this.set(ptr::from_ref(note).cast()))
 }
 /// Called on this CPU whenever `Sys::count` runs.
 pub fn on_count(f: Option<fn(Count)>) {
@@ -612,14 +606,11 @@ impl<const SHIPS: bool> Sys for Loom<SHIPS> {
             f();
         }
     }
-    fn with_me<R>(f: impl FnOnce(&Current<'_, Self>, Option<&Note<Self>>) -> R) -> Option<R> {
+    fn with_me<R>(f: impl FnOnce(&Current<'_, Self>) -> R) -> Option<R> {
         let me = ME.with(Cell::get).cast::<Word<Self>>();
         // SAFETY: `runs` got it from this CPU's thread, for ever, and of this order's type.
         let me = unsafe { Current::new(me.as_ref()?) };
-        // SAFETY: as above, from `faults`.
-        Some(f(&me, unsafe {
-            NOTE.with(Cell::get).cast::<Note<Self>>().as_ref()
-        }))
+        Some(f(&me))
     }
     fn before_claim() {
         home::<Self>()

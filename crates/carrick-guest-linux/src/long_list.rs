@@ -79,6 +79,41 @@ impl<T: Record, S: Sys> LongList<T, S> {
             pages,
         })
     }
+    /// A list of the same length, for the same place, with `one` in all of it.
+    pub(crate) fn as_long(&self, cx: &mut Cx<'_, S>, one: T) -> Result<Self, Early> {
+        let held = held_for(cx);
+        let mut all = LongList::empty(&mut cx.at, self.range, held)?;
+        all.each_page(cx, |_, page, part| {
+            let count = must(
+                part.len().checked_div(size_of::<T>()),
+                "a record has a size",
+            );
+            for _ in 0..count {
+                check(page.push(one).is_ok(), "there is room for all of them")
+            }
+            Ok(())
+        })?;
+        Ok(all)
+    }
+    /// The page of a record, and its place there.
+    ///
+    /// Bare: `n` counts the records of a list from its start.
+    fn place(n: usize) -> Option<(Nth, usize)> {
+        let page = u32::try_from(n.checked_div(Self::IN_A_PAGE)?).ok()?;
+        Some((Nth(page), n.checked_rem(Self::IN_A_PAGE)?))
+    }
+    /// `None` behind the end.
+    ///
+    /// Bare: a place in the list.
+    pub(crate) fn get(&self, n: usize) -> Option<&T> {
+        let (page, n) = Self::place(n)?;
+        self.pages.get(&page)?.get(n)
+    }
+    /// Bare: as [`get`](LongList::get).
+    pub(crate) fn get_mut(&mut self, n: usize) -> Option<&mut T> {
+        let (page, n) = Self::place(n)?;
+        self.pages.get_mut(&page)?.get_mut(n)
+    }
     /// One page after the other, and where in the program it came from.
     pub(crate) fn each_page(
         &mut self,

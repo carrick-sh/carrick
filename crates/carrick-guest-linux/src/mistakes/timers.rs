@@ -5,6 +5,16 @@ carrick_wire::mistakes! {
         "carrick-ladder alarms::a_late_handler_keeps_the_beat" says "after a late handler",
         "carrick-guest-linux timers::many::a_late_handler_keeps_the_beat" says "it has lost its beat",
         "carrick-guest-linux timers::many::a_late_ring_beside_a_new_time" says "its signal is still to come, and it looks as if it were off"];
+    /// The signal of a timer that comes again was ignored, and only waited because it was held back. Once it's let through, nobody sets the next one.
+    AnIgnoredAlarmIsTheLast => ["carrick-ladder alarms::an_ignored_alarm_that_waited_sets_the_next" says "it's let through"];
+    /// rt_sigtimedwait takes the signal, and nobody sets the next one.
+    AnAlarmForACallIsTheLast => ["carrick-ladder alarms::a_call_that_takes_an_alarm_sets_the_next" says "a call takes it"];
+    /// An ignored SIGALRM came to a call that waits for it, and the call has answered with another signal. The alarm goes by, and nobody sets the next one.
+    AnAlarmBesideAnAnswerIsTheLast => ["carrick-guest-linux signal::state::tests::an_alarm_beside_another_answer_sets_the_next" says "whether the timer goes on"];
+    /// The timer stands still, and any other signal of the process's sets it going.
+    AnySignalSetsTheTimer => ["carrick-ladder alarms::an_ignored_alarm_doesnt_ring" says "it rings on"];
+    /// An interval may be longer than Linux can count, and comes back like that.
+    AnIntervalMayBeLonger => ["carrick-ladder alarms::a_call_that_takes_an_alarm_sets_the_next" says "a call takes it"];
     /// A clock rings for a time that a program has changed meanwhile, and the signal comes all the same.
     AnOldTimeRings => ["carrick-guest-linux timers::many::a_ring_beside_a_later_time" says "it rang for a time that was gone"];
     /// A process ends, and its alarm goes on waiting for its time. Until then nobody can use the process's memory again.

@@ -23,7 +23,7 @@ use carrick_sync::{
 };
 use carrick_wire::{
     Atomics, BootRecord, Count, CrashRecord, End, EndOfSleep, Entry, Event, HostError, How, JobId,
-    News, Offer, PersonalityName, Request, StartError, TraceRing,
+    News, Offer, PersonalityName, Reply, Request, StartError, TraceRing,
 };
 use std::{
     cell::Cell,
@@ -609,7 +609,7 @@ fn each_finishes_what_it_has_let_go() {
         left: &'static AtomicU32,
     }
     fn me() -> usize {
-        Machine::with_me(|me, _| (&raw const *me.word()).addr()).expect("a thread runs here")
+        Machine::with_me(|me| (&raw const *me.word()).addr()).expect("a thread runs here")
     }
     fn does_one(errand: NonNull<Errand>, _: &mut At<'_, Drain>) {
         // SAFETY: `lets_go` made it, and only its thread has it.
@@ -1422,6 +1422,7 @@ const ADMIT_AFTER_OPEN: u8 = 6;
 const WAKE_ADMIT: u8 = 7;
 const ADMIT_OOM: u8 = 8;
 const RETRY_36: u8 = 9;
+const ANSWERS_WITH_A_WRITE: u8 = 10;
 
 /// Lets `ADMIT_AFTER_OPEN` wait until the host has answered `Open` and released `WAKE_ADMIT`, with zero timers.
 struct AdmitGo(bool);
@@ -1491,7 +1492,7 @@ impl Personality<Machine> for Probe {
         if kind == ADMIT_AFTER_OPEN {
             // Ring the already-queued `Open` requests and sleep until the host has answered them and released `WAKE_ADMIT`.
             drain_here::<Machine>(&mut at.lend());
-            let waited = Machine::with_me(|me, _| admit_go().wait(at, me, (), Until::default()));
+            let waited = Machine::with_me(|me| admit_go().wait(at, me, (), Until::default()));
             assert!(
                 matches!(waited, Some(Ok(()))),
                 "control thread waited for Open before admit fails"
@@ -1602,6 +1603,27 @@ impl ThreadRole<Machine> for ProbeRole {
                 let code = code(&[LEAVE]);
                 load_code(cx, &code)
             }
+            ANSWERS_WITH_A_WRITE => {
+                let both = self.stdio.with(&mut cx.at, |all, _| all.0.clone());
+                let stream = |n: usize| both[n].as_ref().expect("it has both");
+                let mut to = Transfer::new(&cx.space, one_byte_range());
+                let read = stream(0).read(&mut cx.at, &cx.me, &mut to, Until::default());
+                assert_eq!(read.expect("nobody ends it"), 0, "it only waits here");
+                load_code(cx, &code(&[LEAVE]))?;
+                let frames = &Machine::memory().frames;
+                drop(frames.take(&mut cx.at)?);
+                drain_here::<Machine>(&mut cx.at.lend());
+                let has_one = !frames.pocket_mask(&mut cx.at).is_empty();
+                assert!(has_one, "no pocket, so there's nothing to answer");
+                let before = total(Count::Doorbell);
+                let mut from = Transfer::new(&cx.space, one_byte_range());
+                let wrote = stream(1).write_at_once(&mut cx.at, &cx.me, &mut from);
+                assert_eq!(wrote.expect("the host takes it"), Some(1), "there is room");
+                assert_eq!(total(Count::Doorbell), before, "the list hasn't run yet");
+                assert!(frames.empty_pocket(&mut cx.at.lend()), "it has a pocket");
+                assert_eq!(total(Count::Doorbell), before + 1, "bells of an answer");
+                Ok(())
+            }
             other => panic!("unexpected probe kind {other}"),
         }
     }
@@ -1619,6 +1641,7 @@ impl ThreadRole<Machine> for ProbeRole {
 }
 fn boot_probe(cpus: u32, ram: u64) -> carrick_ladder::fake_cpu::Host {
     boot_with(cpus, ram, |record, cpu| {
+        RECORD.get_or_init(|| record);
         run::<FakeCpu>(record, cpu, |kinds, at| {
             kinds.add(
                 at,
@@ -1627,6 +1650,33 @@ fn boot_probe(cpus: u32, ram: u64) -> carrick_ladder::fake_cpu::Host {
                 },
             )
         })
+    })
+}
+
+/// A CPU gives its pocket back, and with that its list runs to the end. Something there has a request for the host. The CPU may sleep right after
+/// that, so the host has to hear of it now.
+#[test]
+fn an_answer_rings_for_what_it_starts() {
+    alone("an_answer_rings_for_what_it_starts", || {
+        let mut host = boot_probe(1, 16 << 20);
+        launch_as(&mut host, PROBE, 1, [1, 2, 0], &[ANSWERS_WITH_A_WRITE]);
+        let mut sent = 0;
+        while let Some(asked) = host.next_request() {
+            let answer = match asked.request {
+                Request::Send { .. } => {
+                    sent += 1;
+                    Reply { count: 1, ..DONE }
+                }
+                Request::Open { .. }
+                | Request::Close { .. }
+                | Request::Recv { .. }
+                | Request::NextCommand { .. }
+                | Request::Report { .. } => DONE,
+            };
+            host.answer(asked, answer)
+        }
+        assert_eq!(sent, 1, "writes that the host has heard of");
+        stop(host)
     })
 }
 

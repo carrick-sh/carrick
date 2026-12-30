@@ -2,11 +2,16 @@ use crate::facts::*;
 
 /// A child gets its signal as soon as it sleeps in the call. Whoever listens keeps it asleep a moment before that.
 const WAITS: Facts = Facts {
-    due: Due::With(Slice(5)),
+    due: Due::AlreadyIn(Slice(5)),
     unheard: Some(NotYetHeard {
         until: Slice(5),
         why: SIGNALS,
     }),
+    after: After::ends(
+        &[exits(0), exits(1)],
+        "a signal comes without memory too, and it says by which one each child has ended",
+    ),
+    may_never_end: Some("it waits until a child sleeps in the call"),
     ..Facts::of(Case::plain("waits_for_signals"))
 };
 
@@ -28,6 +33,7 @@ pub const PROGRAM: Program = Program::manual(
                 args: &["rows"],
                 ..WAITS.case
             },
+            may_never_end: None,
             ..WAITS
         },
         Facts {

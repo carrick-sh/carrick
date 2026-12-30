@@ -13,6 +13,15 @@ const HZ: u64 = FakeCpu::HZ;
 /// Where a handler is that ignores its signal, for `sigaction`.
 const IGNORE: u64 = 1;
 
+/// Which signals rt_sigtimedwait waits for, apart from what other calls read.
+const FOR: u32 = TAKES + 0x40;
+const ONLY_AN_ALARM: u64 = 1 << (SIGALRM - 1);
+/// rt_sigtimedwait(2) without a time.
+fn waits_for(these: u32) -> [u64; 3] {
+    const RT_SIGTIMEDWAIT: u64 = 128;
+    [RT_SIGTIMEDWAIT, these.into(), with_a_fourth(0, SET)]
+}
+
 /// A `struct itimerval`, in seconds and microseconds: how long from one to the next, and what is left until the next one.
 type Interval = [u64; 4];
 impl Family {
@@ -86,8 +95,8 @@ fn a_late_handler_keeps_the_beat() {
     })
 }
 
-/// It rings once, and then nobody is interrupted any more, although it would come a thousand times. A SIGALRM for this thread alone changes
-/// nothing. One for the process sets it going again, and it's still in step.
+/// It rings once, and then nobody is interrupted any more, although it would come a thousand times. Another signal changes
+/// nothing, and nor does a SIGALRM for this thread alone. One for the process sets it going again, and it's still in step.
 #[test]
 fn an_ignored_alarm_doesnt_ring() {
     let mut all = Family::new();
@@ -104,6 +113,10 @@ fn an_ignored_alarm_doesnt_ring() {
     all.finds_an_alarm([0, 1_000, 0, 0]);
     all.catches(Signal::SIGALRM, handler, 0, 0);
     all.has_heard(0);
+    all.catches(Signal::SIGUSR1, handler, 0, 0);
+    all.does([KILL, 1, Signal::SIGUSR1.get().into()]);
+    all.has_heard(1);
+    all.finds_an_alarm([0, 1_000, 0, 0]);
     all.does([TKILL, 1, SIGALRM]);
     all.has_heard(1);
     all.finds_an_alarm([0, 1_000, 0, 0]);
@@ -117,6 +130,63 @@ fn an_ignored_alarm_doesnt_ring() {
         let places: [(u64, &[_]); 2] = [(FIRST, &[(milli, 1)]), (SECOND, &then)];
         interrupts(1, &all, begins, &places, "it rings on")
     })
+}
+
+/// SIGALRM is ignored and held back, and rt_sigtimedwait takes it, late as well as in time. Each time that sets the next one, in the old beat *(record:
+/// `getitimer_again`)*. An interval is never longer than Linux can count.
+#[test]
+fn a_call_that_takes_an_alarm_sets_the_next() {
+    let mut all = Family::new();
+    let takes = |all: &mut Family| {
+        all.0.push(Step::Store(FOR.into(), ONLY_AN_ALARM));
+        all.asks(waits_for(FOR), Signal::SIGALRM.into())
+    };
+    let begins = all.here();
+    all.puts(&[IGNORE, 0, 0, 0]);
+    all.does(action(Signal::SIGALRM, TAKES, 0));
+    all.holds_back(&[Signal::SIGALRM]);
+    all.sets_an_alarm([1 << 40, 0, 1, 0]);
+    all.finds_an_alarm([9_223_372_036, 854_775, 1, 0]);
+    all.sets_an_alarm([1, 0, 1, 0]);
+    all.comes_to(FIRST);
+    takes(&mut all);
+    all.finds_an_alarm([1, 0, 0, 500_000]);
+    all.comes_to(SECOND);
+    takes(&mut all);
+    all.finds_an_alarm([1, 0, 1, 0]);
+    all.ends();
+    alone(
+        "alarms::a_call_that_takes_an_alarm_sets_the_next",
+        move || {
+            let first = [(HZ, 1), (3 * HZ / 2, 0)];
+            let places: [(u64, &[_]); 2] = [(FIRST, &first), (SECOND, &[(HZ / 2 - 1, 0), (1, 1)])];
+            interrupts(1, &all, begins, &places, "a call takes it")
+        },
+    )
+}
+/// SIGALRM is ignored, and waits because it's held back. Then it's let through. No handler runs, and still that sets the next one *(record:
+/// `getitimer_again`)*.
+#[test]
+fn an_ignored_alarm_that_waited_sets_the_next() {
+    let mut all = Family::new();
+    let begins = all.here();
+    all.puts(&[IGNORE, 0, 0, 0]);
+    all.does(action(Signal::SIGALRM, TAKES, 0));
+    all.holds_back(&[Signal::SIGALRM]);
+    all.sets_an_alarm([1, 0, 1, 0]);
+    all.comes_to(FIRST);
+    all.finds_an_alarm([1, 0, 0, 0]);
+    all.puts(&[ONLY_AN_ALARM]);
+    all.does(let_through(TAKES));
+    all.finds_an_alarm([1, 0, 0, 750_000]);
+    all.ends();
+    alone(
+        "alarms::an_ignored_alarm_that_waited_sets_the_next",
+        move || {
+            let places: [(u64, &[_]); 1] = [(FIRST, &[(HZ, 1), (HZ / 4, 0)])];
+            interrupts(1, &all, begins, &places, "it's let through")
+        },
+    )
 }
 
 /// Every thread sleeps, and only an alarm is there to end that. The check of an idle machine asks each process for its own, and finds that all is well.

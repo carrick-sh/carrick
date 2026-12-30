@@ -96,8 +96,8 @@ Not in it: N6 (memory after N and 2N rounds), because the runner checks that aro
 | **5.W** | The wall clock's gate, with one alarm, and the body of `wait_or_any` | `wall_waiters`, whose sleepers all wake when the clock is set | 5.F, 5.2, and a review of its page |
 | **5.8** | Timers | the clocks, and how much CPU time is used | 5.F. Only its later layers need 5.W, 5.6 and 5.4 |
 | **5.9** | Signals and processes as descriptors | no | 5.4, 5.6 |
-| **5.10** | The files under `/proc` that the list opens | no | –. `stat` comes before 5.5, and 5.5 adds its letter |
-| **5.11** | Who ends when memory runs out | its plan (#4980) and two models (#5351), in work | – |
+| **5.10** | The files under `/proc` that the list opens | `stat`, `syscall`, `task/`, `status`, `comm` | –. `stat` comes before 5.5, and 5.5 adds its letter `T` |
+| **5.11** | Who ends when memory runs out | built, in review (#4980) | – |
 | **5.12** | The stress, the exact counts, and Docker | no | 5.3, 5.5, 5.6, 5.7, 5.8, 5.11 |
 
 **Beside these, with their own issues:** the lock's split, a pipe's kept page and the CPUs' small stocks (#5401), and the page with the clock (#5402).
@@ -188,7 +188,7 @@ The other programs of the list were left out on purpose, and #4692 says why. The
 | `whose`, `stops`, `ticks`, `polls`, `epolls` | 5.3, 5.5 to 5.8 | Mostly in the ladder as records without a slice that needs them yet: `several_signals threads`, `stop_threads`, `stops_and_conts`, `orphaned_group`, `epoll_numbers`, the timers. **Whoever builds a piece looks there first,** and adds only what is missing |
 | `faults` | 5.2 | In the ladder: `faults`, `faults-instructions`, `faults-order`, `faults-at-once` |
 | `queues` | 5.4 | In the ladder, with `RLIMIT_SIGPENDING` 0 |
-| `stress` | 5.12 | There, with S1, S2, S5, S6 and S9. The others wait for their pieces |
+| `stress` | 5.12 | There, with S1, S2, S3 without timers, `epoll` and `rt_sigtimedwait`, S5, S6, S7, S8, S9 and N8. The others wait for their pieces |
 | `to_and_fro` | 5.12 | Not there: two processes send each other a signal, each with a handler. The timed row |
 
 - **`queues` sets the limit inside a user namespace of its own.** Without one, the limit counts what the same user has waiting elsewhere.
@@ -358,6 +358,7 @@ struct OfOne<P>   { /* as it is, and: */ waits_for: SignalSet, for_thread: Waiti
 - **Each process counts for itself,** and not for its container. So there is no new lock.
 - Before a hold that may tell 64 processes, the call takes 64 rooms. It doesn't count first and begin again. If memory runs out, it's as if too many waited.
 - A child's end takes no room along: a real-time signal from there waits as a standard one does, so two of one number are one.
+- `rt_sigtimedwait` and its table are as written here. The five places ask `told.rs`, which the model runs too, and the rest of the model is still a sketch. A thread that goes to sleep where no handler can run passes on only what goes by it.
 - To make it faster, begin with the rooms that a hold hasn't used: today they go back, and the next hold takes new ones.
 
 **There is no new wait and no new waker.** A thread in `rt_sigtimedwait` sleeps on nothing, as one in `rt_sigsuspend` does, and is woken by the same alert. What is new is one set in its own state: which signals it waits for.
@@ -488,7 +489,7 @@ A call that ends without a signal has nothing to pass on: by its time, by EINTR 
 
 sigtimedwait(2) tells a program to block what it waits for, so the right column is about programs with a mistake. For the third row whoever sends asks the set too, so this piece needs nothing of 5.5.
 
-**A stop ends the call, and doesn't pause it.** It answers EINTR as it's told to stand, and stands on its way out. So a signal that comes while the process stands is *not* its answer, though it's what it wanted. It waits, and the next call gets it. The same goes for a SIGCONT that it waits for *(record: `waits_for_signals-stops`)*. So 5.5's `EvenByAStop` is decided before the thread stands. Until 5.5 is there, no process stops.
+**A stop ends the call, and doesn't pause it.** It answers EINTR as it's told to stand, and stands on its way out. So a signal that comes while the process stands is *not* its answer, though it's what it wanted. It waits, and the next call gets it. The same goes for a SIGCONT that it waits for *(record: `waits_for_signals-stops`)*. So a look of a call that would sleep takes nothing of its set once a halt has begun, and that look is the call's last. A call with a time of 0 isn't cut short, and looks as ever.
 
 **What it brings along**
 
@@ -789,7 +790,7 @@ On Linux the child sends its SIGCHLD for a continue itself, once it runs, and a 
 - **The first look asks nobody to wait.** If something is ready, no watch joins, and there's no wake and no request. A `ppoll` with a set and no time asks no gate at all: it only hears a signal.
 - **Each descriptor counts once for each line of the list,** also if it's there twice. −1 is skipped, a closed one is `POLLNVAL`, and `POLLHUP` and `POLLERR` come unasked (poll(2)).
 - **The files stay open while it waits.** `poll` holds a reference to each. If another thread closes one, `poll` goes on with it. select(2) calls the result unspecified. On Linux the close itself wakes nobody, and then the number is looked up again: with a byte for the old file, or when the time is over, the answer was `POLLNVAL` *(record: `epoll_numbers threads`)*. We do the same.
-- **`select` and `pselect6`** are the same with other lists: "readable" is IN, HUP or ERR, "writable" OUT or ERR, "exceptional" PRI (select(2)). Bits above the first argument aren't read. A closed descriptor is EBADF.
+- **`select` and `pselect6`** are the same with other lists: "readable" is IN, HUP or ERR, "writable" OUT or ERR, "exceptional" PRI (select(2)). Bits above the first argument aren't read. A closed descriptor is EBADF, but only when the call begins. If somebody closes one later, the next look puts it into each set that has asked for it. One opened with `O_PATH` is in all of them from the start *(asked: Linux 6.12)*.
 - **A temporary mask** is 5.1's. If something is ready, the answer is that, and a waiting signal's handler doesn't run in the call *(record)*.
 - **`eventfd`** is a counter with one gate. Readers, writers and whoever polls sleep there, and nobody has a turn. Whoever goes on changes the number in the same hold, so two readers never get the same, and a `poll` only looks: it's never in anybody's way. Writers wait when it would pass 2⁶⁴−2. A `read` gives all and leaves 0, or 1 with `EFD_SEMAPHORE`. All ones is EINVAL, and so is a buffer below 8 bytes *(record)*.
 
@@ -939,7 +940,7 @@ enum RealTimer {
     Off,
     /// It stands at a clock. `at` is what that clock compares, and `then` is the exact time, so that no interval grows.
     Rings { at: Ticks, then: Moment, every: Option<Duration> },
-    /// It has rung, and stands still. Whoever takes a SIGALRM for a handler sets it again, whoever sent that one.
+    /// It has rung, and stands still. Whoever takes the process's SIGALRM sets it again, whoever sent that one.
     HasRung { then: Moment, every: Duration },
 }
 ```
@@ -955,13 +956,13 @@ enum RealTimer {
 | What happens | Who does it | How |
 |---|---|---|
 | The time comes | the CPU at whose clock the timer stands | its alarm rings, the clock grants the node, and `granted` runs at the drain point. The node's count keeps the `Member`, and `granted` takes the family's lock and then the signals', and looks at the state again: does it still ring, and has its time come? Then it sends SIGALRM to the process, with code 128 and no sender *(record: `getitimer-alarm`)*. With more than 64 threads it finishes the walk before it returns. *Why the family's lock:* the family keeps the kernel's `Process`, which SIGALRM ends if there is no handler, and every signal is sent under that lock. It finds the entry by the number, and only if that still holds this very `Member` |
-| The signal is taken | the thread that takes it for a handler | one function takes a process's signal out for a thread *(code: `is_gone`)*, and the same hold sets the timer again, at that thread's own CPU. The next time is the first multiple of the interval that hasn't passed. So however many were missed, one signal comes. Two other ways don't set it: SIGALRM that ends the process, and `rt_sigaction` that throws it away |
+| The signal is taken | the thread that takes it: for a handler, for `rt_sigtimedwait`, or because it's ignored and let through | whoever takes a signal out says what goes with it *(code: `Gone`)*, and the same hold sets the timer again, at that thread's own CPU. The next time is the first multiple of the interval that hasn't passed. So however many were missed, one signal comes. Two other ways don't set it: SIGALRM that ends the process, and `rt_sigaction` that throws it away |
 | `setitimer`, `alarm` | the caller | one hold: the timer leaves its clock, wherever that is, and enrols at the caller's CPU. The answer about the old one comes from that hold too |
 
 - **The other two timers are never on in this layer.** Programs stop all three as they begin. So `getitimer` says for `ITIMER_VIRTUAL` and `ITIMER_PROF` that there is none, and to stop one works. Only to set one is unwritten, and counted.
 - **What `getitimer` tells.** In `Rings`, what is left until `then`, and at least a microsecond: with nothing left and no interval, a program would take it for switched off, although its signal hasn't come. In `HasRung`, the interval, and nothing left *(record: `getitimer-late`, 1000 and 0)*. A timer without an interval that has rung is `Off`.
 - **It rings once, and again only when somebody has taken its signal.** While SIGALRM is held back, nothing rings: 50 ms with a timer of 1 ms gave one handler *(record: `getitimer-late`)*. So an interval of 1 µs costs one interrupt for each handler that runs, and none for a program that doesn't look.
-- **If SIGALRM is ignored as it comes, the timer stands still,** also if there is a handler meanwhile *(record: `getitimer-late`)*. `getitimer` still tells its interval, and that nothing is left. The same goes if the signal waits and `rt_sigaction` throws it away. **The next SIGALRM that a handler takes sets the timer going again, also one from `kill`** *(record: `getitimer_again`)*. So there is one state for all of this, and nobody has to remember whose signal it was.
+- **If SIGALRM is ignored as it comes, the timer stands still,** also if there is a handler meanwhile *(record: `getitimer-late`)*. `getitimer` still tells its interval, and that nothing is left. The same goes if the signal waits and `rt_sigaction` throws it away. **The next SIGALRM of the process's that somebody takes sets the timer going again, also one from `kill`** *(record: `getitimer_again`)*. Whatever becomes of it: a handler hears it, `rt_sigtimedwait` answers with it, or it was held back, and is ignored as a thread lets it through. One for a single thread changes nothing, and nor does any other signal. So there is one state for all of this, and nobody has to remember whose signal it was.
 - **If SIGALRM waits already,** from `kill`, the two are one, and the first sender stays. Whoever takes it sets the timer again.
 - **It counts as somebody who waits.** A machine in which everybody sleeps, and one has an alarm, isn't stuck. The look at each clock's queue covers a node already *(code: `has_a_waiter`)*.
 
@@ -994,6 +995,9 @@ enum RealTimer {
 1. SIGALRM waits, and `rt_sigaction` throws it away. The timer stands still from then on.
 2. SIGALRM was ignored, and the timer stands still. A SIGALRM for one thread alone (`tkill`) has a handler run, and changes nothing. After one from `kill` that a handler takes, it comes again and again.
 3. While the process stands, no handler runs, and the timer goes on after that.
+4. SIGALRM is held back, and `rt_sigtimedwait` takes it, ignored or not. Each time the timer goes on.
+5. SIGALRM is ignored and held back. As it's let through, no handler runs, and the timer goes on.
+6. An interval that is longer than 63 bits of nanoseconds comes back as 9,223,372,036.854775 seconds.
 
 **What proves it.** *Model:* `timers`, with `signal/state.rs` by its path, as `families` has it: it rings beside `setitimer` on another CPU, also with a time that is due at once and a signal that is taken after that, beside a thread that takes the signal, and beside the last exit. No thread sleeps for ever, no signal comes for an old time, and nothing is left. **A timer waits without a thread, so its process shows it** to the check of an idle machine, which counts everything that waits (`a_machine_with_only_an_alarm_isnt_stuck`). *On the fake CPU, with exact ticks:* `an_ignored_alarm_doesnt_ring`, which counts the interrupts, a timer that keeps its beat although each handler is late, one that is set on one CPU and taken away on another, and a SIGALRM for one thread alone (`tkill`), which sets nothing again. *Nothing is left:* 2,000 processes that each end with an alarm of 1,000 seconds, counted once every CPU has had a drain point. *Measured, beside Docker:* what is left of a CPU for others beside a timer of 1 µs whose handler always runs (section 4, item 4), and a storm at 1 ms, the interrupts counted. The numbers go into the pull request, and only more than four times Docker's time holds it up (owner, 2026-12-29).
 
@@ -1027,15 +1031,24 @@ enum RealTimer {
 
 *Files:* `proc.rs` (new). `/proc` is a mounted made-up tree where each file is a row in a table and its text is generated at the first `read` and on seeking back to 0.
 
-`/proc/<pid>/stat`, `/proc/<pid>/syscall`, `/proc/<pid>/task/<tid>/stat`, `/proc/<pid>/task/<tid>/syscall` (which `shared_proc.rs`, `several_signals`, `handler_helps`, and others read), and `/proc/<pid>/task` *(from the traces)*. `stat` has 52 fields (proc_pid_stat(5)). What we don't know is 0, and `docs/linux.md` lists it. The letter for the state comes from the thread's word: R, S and Z. **This lands before 5.5,** whose matrix reads it, and 5.5 adds T. **A look must not wake or stop anybody:** it reads under the family's and the signals' lock, and copies out before it writes. `syscall` reads a lock-free atomic snapshot written only when a thread sleeps (zero writes on non-blocking calls).
+`/proc/<pid>/stat`, `/proc/<pid>/status`, `/proc/<pid>/comm`, `/proc/<pid>/syscall`, `/proc/<pid>/task/<tid>/stat`, `/proc/<pid>/task/<tid>/status`, `/proc/<pid>/task/<tid>/comm`, `/proc/<pid>/task/<tid>/syscall` (which `shared_proc.rs`, `several_signals`, `handler_helps`, and others read), and `/proc/<pid>/task` *(from the traces)*. `stat` has 52 fields (proc_pid_stat(5)). What we don't know is 0, and `docs/linux.md` lists it. The letter for the state comes from the thread's word: R, S and Z. **This lands before 5.5,** whose matrix reads it, and 5.5 adds T. **A look must not wake or stop anybody:** it reads under the family's and the signals' lock, and copies out before it writes. `syscall` reads a lock-free atomic snapshot written only when a thread sleeps (zero writes on non-blocking calls). `status` emits only the lines the probes read (`Name`, `State`, `Tgid`, `Pid`, `PPid`, `Threads`, and the five signal masks); `comm` reads and writes the thread's 15-byte name for threads of the caller's own process.
+
+Other `/proc` files opened by probes outside 5.10's current scope (no code here):
+
+| File | Needed by |
+|---|---|
+| `/proc/<pid>/fd` and `/proc/<pid>/fd/<n>` | Slice 6+ (descriptor-path opens, `openat2`, `statfs` lifetime, `procexeidentity`) |
+| `/proc/<pid>/cmdline` | Slice 6+ (`execfailsurvive`, argv inspection) |
+| `/proc/<pid>/statm` (and `VmSize`/`VmRSS` in `status`) | Slice 6+ (`accounting`, memory accounting) |
+| `/proc/cpuinfo` and `/proc/stat` | Slice 6+ (`cpucount`, system CPU topology) |
 
 *Planted:* `AStoppedOneSleeps`, `TheNameEndsTheField` (a program's name may have a bracket and a space).
 
 ### 5.11 Who ends when memory runs out
 
-**In work, with a plan and a review of its own** (#4980). The first draft's text is out of date, and isn't repeated here. What the other pieces need to know:
+**Built as its plan says** (#4980). How the line and the picker work is in `SLICE2.md`, 2.8, and what a program and an embedder see is in `docs/linux.md`, "No memory left". What the other pieces need to know:
 
-- The one who ends comes from the container that uses the most memory (owner, 2026-12-27). One place picks. Whoever needs a page only waits, and stands in a line that a kill can leave from the middle.
+- The one who ends comes from the container that uses the most memory (owner, 2026-12-27). One place picks, a thread of the kernel's own. Whoever needs a page only waits, and stands in a line that a kill can leave from the middle.
 - `mmap` and `fork` still answer ENOMEM, and never end anybody.
 - **An exit must never need memory,** or this can't end. A handler's frame is built only for a thread that goes on. 5.5 has the same duty: a thread that stands and is killed asks for no page before its last word.
 - A stop must end the wait in the line for memory, and the thread then stands without a place in it (`SLICE2.md`, 2.8). That is 5.5's test, on 5.11's line.

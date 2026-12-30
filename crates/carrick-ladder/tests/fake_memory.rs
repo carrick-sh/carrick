@@ -6,6 +6,8 @@ mod cx;
 mod forgets;
 #[path = "../kernel/memory_tests.rs"]
 mod memory_tests;
+#[path = "fake_memory/most.rs"]
+mod most;
 #[path = "../kernel/move_tests.rs"]
 mod move_tests;
 #[path = "fake_memory/moves.rs"]
@@ -2314,11 +2316,11 @@ fn a_page_comes_as_a_fork_is_killed() {
                 let fork = |cx: &mut Cx| space.duplicate(&mut cx.at, &cx.me, |_| Goes::Too);
                 let victim = victim.as_ref().expect("it forks");
                 victim.new_thread(cx);
-                // The space and its one mapping are a piece of the heap each. Then each list takes one, for its place in the child.
+                // The space, who has it, and its one mapping are a piece of the heap each. Then each list takes one, for its place in the child.
                 let mut pieces = 0;
                 let killed = || {
                     pieces += 1;
-                    let is_now = pieces == 2 + KILLS[n].0;
+                    let is_now = pieces == 3 + KILLS[n].0;
                     if is_now {
                         victim.stays.borrow_mut().stay()
                     }
@@ -2922,7 +2924,7 @@ enum Does {
 /// Shared memory for that, if one of the two does it. Returns where that is.
 fn share_behind(cx: &mut Cx, space: &Space, both: [Does; 2]) -> Option<*const MemObject<OneEach>> {
     both.contains(&Does::Touches).then(|| {
-        let object = MemObject::zeros(&mut cx.at, Pages(1)).expect("room");
+        let object = MemObject::zeros(&mut cx.at, Pages(1), None).expect("room");
         let place = &raw const *object;
         object_tests::show(cx, space, pages(3, 1), WRITE, object);
         place
@@ -3891,7 +3893,7 @@ fn shared_memory_comes_only_where_it_has_a_place() {
 fn nobody_gets_a_copy_of_shared_memory() {
     alone("nobody_gets_a_copy_of_shared_memory", || {
         once(16 << 20, |cx| {
-            let object = MemObject::zeros(&mut cx.at, Pages(1)).expect("room");
+            let object = MemObject::zeros(&mut cx.at, Pages(1), None).expect("room");
             let space = Active::own(cx);
             let [shared, private] = [0, 1].map(|n| pages(n, 1));
             object_tests::show(cx, &space, shared, WRITE, object.clone());
@@ -6487,8 +6489,8 @@ fn a_refill_takes_used_pages_first() {
     })
 }
 
-/// The two holds that move the most free pages count what they do, as each other hold does: a refill of 32 pages that lie one by one, and the end of
-/// such a pocket. A refill looks at several lists for each page.
+/// The holds that move the most free pages count what they do, as each other hold does, and each step of it. There is a refill of 32 pages that lie one by
+/// one, which looks at several lists for each page. There is the end of that pocket, where no page has a free neighbour, and of one where all have.
 #[test]
 fn a_hold_that_moves_free_pages_is_short() {
     const MANY: usize = 32;
@@ -6507,15 +6509,26 @@ fn a_hold_that_moves_free_pages_is_short() {
             cx.drain();
             OneEach::set_pocket_limit(Pages(MANY));
             let (page, fills) = OneEach::longest_hold(|| take(cx));
-            let (_, ends) = OneEach::longest_hold(|| frames.empty_pocket(&mut cx.at.lend()));
-            for (steps, what) in [(fills, "fills"), (ends, "empties")] {
-                assert!(
-                    (MANY as u64 - 1..=STEPS_IN_ONE_HOLD.into()).contains(&steps),
-                    "steps in a hold that {what} a pocket: {steps}"
-                );
-            }
+            let ends =
+                |cx: &mut Cx| OneEach::longest_hold(|| frames.empty_pocket(&mut cx.at.lend())).1;
+            let alone = ends(cx);
+            // Now all the memory is in one piece, and what a refill brings is side by side.
             OneEach::set_pocket_limit(Pages(0));
             drop((page, pages));
+            cx.drain();
+            OneEach::set_pocket_limit(Pages(MANY));
+            let page = take(cx);
+            let joined = ends(cx);
+            for (steps, want, what) in [
+                (fills, 825, "fills a pocket"),
+                (alone, 31, "empties a pocket"),
+                (joined, 57, "empties a pocket of neighbours"),
+            ] {
+                assert_eq!(steps, want, "steps in a hold that {what}");
+                assert!(steps < STEPS_IN_ONE_HOLD.into(), "{what}: far too many")
+            }
+            OneEach::set_pocket_limit(Pages(0));
+            drop(page);
             nothing_is_out(cx, "pages in a pocket")
         })
     })
