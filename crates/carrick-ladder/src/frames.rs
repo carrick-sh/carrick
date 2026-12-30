@@ -34,7 +34,7 @@ const ON_PURPOSE: &str = "carrick_toy::go_down_at_once";
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Cpu {
     pub name: &'static str,
-    machine: Machine,
+    pub machine: Machine,
     target: &'static str,
     /// What `.cargo/config.toml` says for it. It doesn't count beside what stands in the environment.
     flags: &'static str,

@@ -3,7 +3,7 @@
 //! A [`Record`] is a plain value, and reading one always copies it. So whoever checks it checks what
 //! nobody can change any more. [`Racy::read`](crate::Racy::read) does the same for memory that
 //! somebody else may be writing. What both sides use *in place* is [`Atomics`](crate::Atomics).
-use crate::{Racy, check};
+use crate::{Racy, builds_if};
 use core::{ffi::CStr, mem, slice};
 
 /// Numbers in a fixed order. [`record!`](crate::record!) makes them, and checks what is promised
@@ -21,7 +21,7 @@ numbers!(u8 u16 u32 u64 i64);
 // SAFETY: neighbours in an array have no gap between them.
 unsafe impl<T: Record, const N: usize> Record for [T; N] {}
 
-const _: () = check(
+const _: () = builds_if(
     cfg!(target_endian = "little"),
     "every record is little-endian, and so are we",
 );
@@ -56,7 +56,7 @@ macro_rules! record {
             };
             // Only a union can be made of one field and have others. Safe code can't read it.
             let _ = ($(all.$field,)*);
-            $crate::check(
+            $crate::builds_if(
                 $crate::for_record::size_of::<$name>() == end,
                 "a gap after the last field"
             );
@@ -112,7 +112,7 @@ pub mod for_record {
 
     /// A field that begins at `at`, which must be where the one before it ended.
     pub const fn field<T: super::Record>(at: usize, end: &mut usize) -> T {
-        super::check(at == *end, "a gap before this field");
+        crate::builds_if(at == *end, "a gap before this field");
         // Both lie in one struct, so it can't wrap.
         *end = end.wrapping_add(size_of::<T>());
         // SAFETY: any bytes are a value, and so are zeros.

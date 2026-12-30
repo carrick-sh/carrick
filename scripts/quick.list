@@ -32,6 +32,7 @@ not crates/carrick-ladder/tests/layers.rs
 not crates/carrick-ladder/tests/limits.rs
 not crates/carrick-ladder/tests/native.rs
 not crates/carrick-ladder/tests/plant.rs
+not crates/carrick-ladder/tests/reasons.rs
 not crates/carrick-ladder/tests/soft_arm64.rs
 not crates/carrick-ladder/tests/stumble.rs
 not crates/carrick-ladder/tests/tiers.rs

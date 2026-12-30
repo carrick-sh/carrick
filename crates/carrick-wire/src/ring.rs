@@ -7,7 +7,11 @@
 //!
 //! `model.rs` tries that in every order, with this same `push` and `pop`. `tests/slots.rs` runs the ring on
 //! real CPUs.
-use crate::{BadSlot, SLOTS, SlotId, check, index, laid_out, must, order, wrong};
+use crate::{
+    BadSlot, SLOTS, SlotId, builds_if, index, laid_out, order,
+    reason::{because, check, must},
+    wrong,
+};
 use core::{
     mem::offset_of,
     sync::atomic::{
@@ -138,10 +142,19 @@ impl<A: Shared> Ends<'_, A> {
         let places = self.places.len();
         check(
             places.is_power_of_two(),
-            "a ring's places are a power of two",
+            because(
+                "a ring's places are a power of two",
+                "the only ring outside of a model is `Ring`, and below the compiler checks its number of places",
+            ),
         );
         let place = index(count.into()) & places.wrapping_sub(1);
-        must(self.places.get(place), "a place outside its ring")
+        must(
+            self.places.get(place),
+            because(
+                "a place outside its ring",
+                "it's cut to their number, and the check above says that this is a power of two",
+            ),
+        )
     }
 }
 
@@ -195,6 +208,10 @@ impl Ring {
 }
 
 const _: () = {
+    builds_if(
+        SLOTS.is_power_of_two(),
+        "a ring's places are a power of two",
+    );
     laid_out(offset_of!(Ring, tail) == 0 && offset_of!(Ring, head) == 128);
     laid_out(offset_of!(Ring, slots) == 256 && size_of::<Ring>() == 256 + SLOTS * 4);
 };

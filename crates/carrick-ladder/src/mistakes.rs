@@ -847,6 +847,21 @@ carrick_wire::mistakes! {
     /// `on-linux kill` accepts process numbers below 2 (0 or 1).
     AllowLowPid => ["carrick-ladder directly::tests::kill_one_refuses_bad_names_and_low_pids"
         says "pid below 2 must be refused"];
+    /// A law stays when nobody relies on it any more.
+    ALawNeedsNoPlace => ["carrick-ladder a_law_has_a_place_and_somebody_shows_it" says "nobody relies on OLD any more"];
+    /// A law names a planted mistake that isn't there, or a test.
+    NobodyShowsALaw => ["carrick-ladder a_law_has_a_place_and_somebody_shows_it" says "which isn't there"];
+    /// A law's planted mistake stops with another sentence, so it shows another law.
+    AMistakeMaySayAnything => ["carrick-ladder a_law_has_a_place_and_somebody_shows_it" says "a test hears"];
+    /// A reason is an empty text, or says only what is broken once more.
+    AnEmptyReasonWillDo => ["carrick-ladder every_stop_gives_a_reason" says "this reason says nothing"];
+    /// `stop`, `check` or `must` takes a bare text in a crate that gives its reasons.
+    AStopNeedsNoReason => ["carrick-ladder every_stop_gives_a_reason" says "this stop gives no reason"];
+    /// Somebody stops with `todo!` or `assert!`.
+    OtherWaysToStopPass => ["carrick-ladder every_stop_gives_a_reason" says "this stops, and gives no reason"];
+    /// The kernel can stop at a place that the reader of the sources has missed.
+    NobodyLooksIntoTheKernel => ["carrick-ladder the_kernel_stops_only_where_somebody_says_why"
+        says "nobody misses the reason at"];
     /// `is_in_group` matches a substring of a PID line instead of the whole line.
     MatchPidSubstring => ["carrick-ladder directly::tests::is_in_group_matches_whole_lines_only"
         says "prefix must not match"];

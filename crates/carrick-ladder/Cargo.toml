@@ -62,9 +62,12 @@ carrick-soft-arm64.workspace = true
 carrick-soft-x86.workspace = true
 libc = "0.2"
 loom.workspace = true
+# These two read our own sources, for `reasons.rs`, and say in which column something stands.
+proc-macro2 = { version = "1", features = ["span-locations"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
+syn = { version = "3", features = ["full", "visit"] }
 # Writes the archives of our own images: names of 255 bytes and names that are no text, which `tar` the command would spell its own way.
 tar = { version = "0.4", default-features = false }
 
