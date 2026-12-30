@@ -1,4 +1,4 @@
-//! The protocol of [`super`] as a model: a pipe of 2 pages with 4 bytes each, and every order in which a few programs
+//! The protocol of `pipe.rs` as a model: a pipe of 2 pages with 4 bytes each, and every order in which a few programs
 //! can use it.
 //!
 //! One step is one lock hold, or one copy. What happens inside a hold nobody sees, so this needs no model of memory,
@@ -100,7 +100,8 @@ enum No {
     Fault,
     NobodyReads,
 }
-type Said = Result<usize, No>;
+/// How many bytes, and why no more. Both, because some may have gone when nobody reads any more, and the caller has to hear of that.
+type Said = (usize, Result<(), No>);
 
 /// Where a call is.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
@@ -223,16 +224,13 @@ impl Pipe {
             self.there = [self.free > 0, self.readable()]
         }
     }
-    /// A call ends. If something has gone, that is what it says.
+    /// A call ends.
     fn ends(&mut self, who: usize, what: Result<(), No>) {
         self.free += std::mem::take(&mut self.programs[who].emptied);
         self.gives_back_the_turn(who);
         let program = &mut self.programs[who];
         let done = program.done;
-        program.said.push(
-            what.map(|()| done)
-                .or_else(|no| if done > 0 { Ok(done) } else { Err(no) }),
-        );
+        program.said.push((done, what));
         program.todo.remove(0);
         (program.step, program.done, program.emptied, program.front) = (Step::Begins, 0, 0, false)
     }
@@ -639,6 +637,7 @@ fn starts() -> Vec<(String, Pipe)> {
     all
 }
 
+/// No mistake: it tries the sketch in this file, which has none planted. The test below has the wrong shapes.
 #[test]
 fn one_turn_is_as_good_as_linux() {
     let mut tried = 0;
@@ -656,6 +655,8 @@ fn one_turn_is_as_good_as_linux() {
 }
 /// The two mistakes that the review found (#4697), one that this model found in the first mend, a signal that is missing, a breath in
 /// the wrong place, and a poll that stands in the way of others.
+///
+/// No mistake: these shapes are the mistakes, and it notices each of them.
 #[test]
 fn other_shapes_are_found_out() {
     let sleeps = |end: &End, who: usize| end.0[who].2 == "sleeps for ever";
@@ -666,7 +667,7 @@ fn other_shapes_are_found_out() {
     // Two short writes, and one page is free.
     let start = Pipe::new(PAGE, &[&[write(1)], &[write(1).now()]]);
     let again = wrong(Shape::HandedOver, &start);
-    let refused = |end: &End| end.0[1].0 == [Err(No::Again)];
+    let refused = |end: &End| end.0[1].0 == [(0, Err(No::Again))];
     assert!(again.iter().any(refused), "{again:#?}");
     // A reader takes a page's only bytes while somebody copies behind them. That page isn't free then, and has lost
     // room.

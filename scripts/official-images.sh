@@ -35,11 +35,12 @@ its images closing::a_loop_reads_all_of_a_pipeline closing::a_loop_waits_for_the
 its images closing::a_megabyte_is_sorted closing::a_neighbour_is_killed closing::nothing_is_left_of_two_thousand_starts
 its images closing::what_a_start_costs closing::what_a_first_use_asks_of_the_host closing::each_timed_line_runs
 # Only a build with planted mistakes has the places where memory runs out. `RUSTFLAGS` replaces what `.cargo/config.toml` says for the
-# arm64 kernel, so that is here too.
+# kernels, so that is here too.
 planted="--cfg carrick_planted"
 case "$(uname -m)" in
 arm64 | aarch64) planted="$planted -C target-feature=+lse" ;;
 esac
+planted="$planted -C force-unwind-tables=yes"
 export RUSTFLAGS="$planted" CARGO_TARGET_DIR="$PWD/target/planted"
 its stumble a_program_of_an_official_image_stumbles a_kill_ends_official_image_waits
 [ -z "$red" ] || { echo "red:$red" >&2; exit 1; }

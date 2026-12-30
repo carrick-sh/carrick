@@ -297,7 +297,7 @@ fn jobs(workflow: &str) -> Vec<(&str, Vec<&str>)> {
 /// What the night's job for the long cases has to say, beside these cases and their parts.
 const LONG_CASES: [&str; 6] = [
     "fail-fast: false",
-    "RUSTFLAGS: --cfg carrick_planted",
+    "RUSTFLAGS: --cfg carrick_planted -C force-unwind-tables=yes",
     "CARGO_TARGET_DIR: target/planted",
     "CARRICK_CASE: ${{ matrix.case }}",
     "CARRICK_ALONE: ${{ matrix.part }}",
@@ -805,8 +805,15 @@ jobs:
         "- run: cargo test --locked -p carrick-guest-linux --tests -- --nocapture",
     ];
 
-    /// What is wrong with the arm64 test jobs in `checks.yml`: both must run on `ubuntu-24.04-arm` and together
-    /// run every step in [`ARM64_STEPS`] unconditionally.
+    /// The arm64 planted-mistakes step that must run unconditionally and exactly once in `mistakes-arm64`.
+    const ARM64_MISTAKES_STEP: &str = "- run: scripts/mistakes.sh aarch64-linux";
+    /// The full-set job condition that `mistakes-arm64` must keep.
+    const ARM64_MISTAKES_IF: &str = "if: needs.what.outputs.full == 'true'";
+
+    /// What is wrong with the arm64 test jobs in `checks.yml`: `native-arm64`, `guest-arm64`, and
+    /// `mistakes-arm64` must run on `ubuntu-24.04-arm`; the first two together run every step in
+    /// [`ARM64_STEPS`] unconditionally; and `mistakes-arm64` runs [`ARM64_MISTAKES_STEP`] exactly
+    /// once, unconditionally, and only in the full set.
     fn arm64_lacks(workflow: &str) -> Vec<String> {
         if carrick_wire::wrong!(AnArm64StepIsMissed) {
             return Vec::new();
@@ -831,33 +838,68 @@ jobs:
         }
         // A step runs unconditionally when it starts with `- run: ...` and none of its following lines
         // before the next `- ` step is `if:` or `continue-on-error:`.
-        let runs_unconditionally = |lines: &[&str], step: &str| {
-            lines.iter().enumerate().any(|(at, line)| {
-                if *line != step {
-                    return false;
-                }
-                let rest = &lines[at + 1..];
-                let end = rest
-                    .iter()
-                    .position(|line| line.starts_with('-'))
-                    .unwrap_or(rest.len());
-                !rest[..end]
-                    .iter()
-                    .any(|line| line.starts_with("if:") || line.starts_with("continue-on-error:"))
-            })
+        let unconditional_count = |lines: &[&str], step: &str| {
+            lines
+                .iter()
+                .enumerate()
+                .filter(|&(at, line)| {
+                    if *line != step {
+                        return false;
+                    }
+                    let rest = &lines[at + 1..];
+                    let end = rest
+                        .iter()
+                        .position(|line| line.starts_with('-'))
+                        .unwrap_or(rest.len());
+                    !rest[..end].iter().any(|line| {
+                        line.starts_with("if:") || line.starts_with("continue-on-error:")
+                    })
+                })
+                .count()
         };
         for step in ARM64_STEPS {
             if !arm64_lines
                 .iter()
-                .any(|lines| runs_unconditionally(lines, step))
+                .any(|lines| unconditional_count(lines, step) >= 1)
             {
                 lacks.push(format!("arm64 jobs lack unconditional `{step}`"));
+            }
+        }
+        match jobs.iter().find(|(job, _)| *job == "mistakes-arm64") {
+            None => lacks.push("there is no job `mistakes-arm64`".to_owned()),
+            Some((_, its)) => {
+                let lines: Vec<&str> = its
+                    .iter()
+                    .copied()
+                    .filter(|line| !line.starts_with('#'))
+                    .collect();
+                if !lines.contains(&"runs-on: ubuntu-24.04-arm") {
+                    lacks.push("`mistakes-arm64` doesn't run on `ubuntu-24.04-arm`".to_owned());
+                }
+                if !lines.contains(&ARM64_MISTAKES_IF) {
+                    lacks.push(format!(
+                        "`mistakes-arm64` doesn't have `{ARM64_MISTAKES_IF}`"
+                    ));
+                }
+                if lines
+                    .iter()
+                    .any(|line| line.starts_with("continue-on-error:"))
+                {
+                    lacks.push("`mistakes-arm64` has `continue-on-error:`".to_owned());
+                }
+                let count = unconditional_count(&lines, ARM64_MISTAKES_STEP);
+                if count != 1 {
+                    lacks.push(format!(
+                        "`mistakes-arm64` has {count} unconditional `{ARM64_MISTAKES_STEP}` steps, expected 1"
+                    ));
+                }
             }
         }
         lacks
     }
 
-    /// Splitting or editing `native-arm64` / `guest-arm64` must not drop a test step or move it off arm64 (#5475 P2).
+    /// Splitting or editing `native-arm64` / `guest-arm64` / `mistakes-arm64` must not drop a test
+    /// step, guard it, run mistakes in the quick set, or move a job off arm64 (#5475 P2, #5540 P0).
     #[test]
     fn arm64_jobs_run_all_their_steps() {
         let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
@@ -889,6 +931,48 @@ jobs:
         assert_eq!(
             arm64_lacks(&wrong_arch),
             ["`guest-arm64` doesn't run on `ubuntu-24.04-arm`"]
+        );
+        // `mistakes-arm64` checks (#5540 P0): dropped step, guarded step, wrong arch, quick-set condition.
+        let no_mistakes = ours.replacen(ARM64_MISTAKES_STEP, "- run: true", 1);
+        assert_ne!(no_mistakes, ours, "mistakes-arm64 step");
+        assert_eq!(
+            arm64_lacks(&no_mistakes),
+            [format!(
+                "`mistakes-arm64` has 0 unconditional `{ARM64_MISTAKES_STEP}` steps, expected 1"
+            )]
+        );
+        let guarded_mistakes = ours.replacen(
+            &format!("{ARM64_MISTAKES_STEP}\n"),
+            &format!("{ARM64_MISTAKES_STEP}\n        if: false\n"),
+            1,
+        );
+        assert_eq!(
+            arm64_lacks(&guarded_mistakes),
+            [format!(
+                "`mistakes-arm64` has 0 unconditional `{ARM64_MISTAKES_STEP}` steps, expected 1"
+            )]
+        );
+        let mistakes_x86 = ours.replacen(
+            "  mistakes-arm64:\n    needs: what\n    if: needs.what.outputs.full == 'true'\n    runs-on: ubuntu-24.04-arm",
+            "  mistakes-arm64:\n    needs: what\n    if: needs.what.outputs.full == 'true'\n    runs-on: ubuntu-24.04",
+            1,
+        );
+        assert_ne!(mistakes_x86, ours, "mistakes-arm64 header");
+        assert_eq!(
+            arm64_lacks(&mistakes_x86),
+            ["`mistakes-arm64` doesn't run on `ubuntu-24.04-arm`"]
+        );
+        let mistakes_quick = ours.replacen(
+            "  mistakes-arm64:\n    needs: what\n    if: needs.what.outputs.full == 'true'",
+            "  mistakes-arm64:\n    needs: what\n    if: needs.what.outputs.code == 'true'",
+            1,
+        );
+        assert_ne!(mistakes_quick, ours, "mistakes-arm64 condition");
+        assert_eq!(
+            arm64_lacks(&mistakes_quick),
+            [format!(
+                "`mistakes-arm64` doesn't have `{ARM64_MISTAKES_IF}`"
+            )]
         );
     }
 }

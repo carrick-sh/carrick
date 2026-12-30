@@ -25,6 +25,8 @@ carrick-kvm = { path = "crates/carrick-kvm" }
 carrick-ladder = { path = "crates/carrick-ladder" }
 carrick-linux = { path = "crates/carrick-linux" }
 carrick-linux-abi = { path = "crates/carrick-linux-abi" }
+carrick-inspect = { path = "crates/carrick-inspect" }
+carrick-look = { path = "crates/carrick-look" }
 carrick-machine = { path = "crates/carrick-machine" }
 carrick-mem = { path = "crates/carrick-mem" }
 carrick-model = { path = "crates/carrick-model" }
@@ -33,6 +35,7 @@ carrick-soft = { path = "crates/carrick-soft" }
 carrick-soft-arm64 = { path = "crates/carrick-soft-arm64" }
 carrick-soft-x86 = { path = "crates/carrick-soft-x86" }
 carrick-sync = { path = "crates/carrick-sync" }
+carrick-toy = { path = "crates/carrick-toy" }
 carrick-wire = { path = "crates/carrick-wire" }
 # A model checker for tests. Ours, because the published one skips orders. MIT
 loom = { path = "third_party/loom" }

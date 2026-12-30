@@ -7,6 +7,7 @@ use crate::{
     about::{EVERYBODY, Memory},
     args::{CloneAsked, PlaceOfCloneRecord},
     arguments,
+    descriptors::NoChange,
     family::{Begins, Belongs, Called, Got, Member, NoChild, NotNow, Stays, Unborn, Wants},
     linux::{Early, LinuxThread},
     memory, rseq,
@@ -20,7 +21,7 @@ use carrick_linux_abi::{
     ParentTid, Pid, Rusage, Session, SigInfo, Signal, Status, Tid, ToGroup, WaitOptions,
     WaitStatus, WaitidOptions, WaitsFor, Whom,
 };
-use carrick_mem::{NoFork, NoMemory, Ref, Sys};
+use carrick_mem::{NoFork, NoMemory, Ref, Sys, TakeError};
 use carrick_sync::{At, Killed, Law, Level, Locked, ObjectL, Top};
 use carrick_wire::wrong;
 
@@ -71,9 +72,25 @@ impl From<Killed> for Early {
         Early::Dying
     }
 }
+impl From<TakeError> for Early {
+    fn from(why: TakeError) -> Self {
+        match why {
+            TakeError::NoMemory => NoMemory.into(),
+            TakeError::Killed(why) => why.into(),
+        }
+    }
+}
 impl From<NoMemory> for Early {
     fn from(_: NoMemory) -> Self {
         Errno::ENOMEM.into()
+    }
+}
+impl From<NoChange> for Early {
+    fn from(why: NoChange) -> Self {
+        match why {
+            NoChange::Refused(why) => why.into(),
+            NoChange::Killed(why) => why.into(),
+        }
     }
 }
 impl From<NoFork> for Early {
@@ -88,6 +105,7 @@ impl From<NoFork> for Early {
 fn no_child<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>, why: NoChild) -> Early {
     match why {
         NoChild::NoMemory => NoMemory.into(),
+        NoChild::Killed(why) => why.into(),
         NoChild::NoNumber => Errno::EAGAIN.into(),
         NoChild::Signal => signal::comes_first(cx, me),
     }
@@ -242,6 +260,9 @@ where
 ///
 /// What others may see of it comes at the end, when nothing can fail any more: the number in its maker's memory, and then the thread. So
 /// whoever shares this memory finds the number there, also the thread itself.
+///
+/// A function of its own, or [`makes_one`] would have its room for a new process too, which goes much deeper (STACK).
+#[inline(never)]
 fn new_thread<S: Sys>(
     cx: &mut Cx<'_, S>,
     me: &LinuxThread<S>,
@@ -564,6 +585,8 @@ fn after_memory_mistakes<S: Sys>(
             .has_any(at, me.family.called.nth())
 }
 /// All that the child needs of its family, and what the two have to do before its program begins.
+// In a function of its own, or `new_process` would keep room for this while the child gets its memory.
+#[inline(never)]
 fn expects<S: Sys>(
     cx: &mut Cx<'_, S>,
     me: &LinuxThread<S>,

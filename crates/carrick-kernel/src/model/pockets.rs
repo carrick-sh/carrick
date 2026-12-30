@@ -1,13 +1,12 @@
 //! A page that comes back stays with its CPU, in the same pocket as those that the CPU has fetched (#5401). The scenarios of a pocket that
 //! only takes are in `memory.rs`. This has the orders in which a page comes back just as somebody wants memory.
 //!
-//! The rules are at `Frames::pockets_it` and `pockets_in_a_hold` in `carrick-mem`, and they run here as they are. No kernel has a pocket yet.
-//! So what a CPU does between two pieces of work, [`catches_up`], is written down here, in the order that the kernel has to keep. A CPU may
-//! sleep with a full pocket: whoever wants that memory wakes it.
+//! The rules are at `Frames::pockets_it` and `pockets_in_a_hold` in `carrick-mem`, and they run here as they are. So does what a CPU does
+//! between two pieces of work, [`catches_up`]. A CPU may sleep with a full pocket: whoever wants that memory wakes it.
 use super::{
     machine::{
-        beside, enable_pockets, faults, idle_until_wake, join_the_last, reach, register_wake, runs,
-        take_wake, wait_for, wake_cpu,
+        beside, catches_up, enable_pockets, faults, idle_until_wake, join_the_last, reach,
+        register_wake, runs, wait_for, wake_cpu,
     },
     memory::{Frame, pocket_over, take, take_filler_after_refill, with_pocket_12},
     platform::{Desk, Loom, set_desk, top, whole},
@@ -17,7 +16,7 @@ use crate::{
     sched::{Joins, Question, Rest, RunQueue, Seat, Wakes},
 };
 use carrick_arch::Pages;
-use carrick_mem::{Buffer, Note, Sys};
+use carrick_mem::{Buffer, Note, PocketCpus, Sys, TakeError};
 use carrick_sync::{CpuL, Locked};
 use carrick_wire::CpuId;
 use loom::sync::atomic::{AtomicBool, Ordering::SeqCst};
@@ -35,6 +34,8 @@ scenarios! {
     a_page_comes_back_after_the_answer = after_the_answer::<SHIPS>, Some(2), Some(2);
     a_full_pocket_gives_half_after_the_question = half_after_the_question::<SHIPS>, Some(2), Some(2);
     two_in_line_while_pages_come_back = two_in_line::<SHIPS>, Some(2), Some(2);
+    the_first_is_killed_before_the_answer = killed_before_the_answer::<SHIPS>, Some(2), Some(2);
+    the_only_one_is_killed_before_the_answer = answers_nobody::<SHIPS>, Some(1), Some(1);
     a_program_ends_into_a_pocket = ends_into_a_pocket::<SHIPS>, Some(2), Some(2);
     all_sleep_and_a_question_is_out = all_sleep::<SHIPS>, Some(3), Some(3);
 }
@@ -43,18 +44,12 @@ fn drains<const SHIPS: bool>() {
     drain_here::<Loom<SHIPS>>(&mut top().lend())
 }
 fn answers<const SHIPS: bool>() {
-    (Loom::<SHIPS>::memory().frames).empty_pocket_if_asked(&mut top())
-}
-/// First the note that somebody wants something, then the list, then the question. That's `ThisCpu::catch_up`.
-fn catches_up<const SHIPS: bool>() {
-    let _ = take_wake();
-    drains::<SHIPS>();
-    answers::<SHIPS>()
+    let _ = (Loom::<SHIPS>::memory().frames).empty_pocket_if_asked(&mut top().lend());
 }
 /// The scenario is over, and nothing may be left.
 fn gives_all<const SHIPS: bool>() {
     drains::<SHIPS>();
-    (Loom::<SHIPS>::memory().frames).empty_pocket(&mut top());
+    (Loom::<SHIPS>::memory().frames).empty_pocket(&mut top().lend());
 }
 /// This CPU has nothing to do but to answer, until the scenario is over. It sleeps with whatever is in its pocket.
 fn answers_until<const SHIPS: bool>(over: &AtomicBool) {
@@ -178,6 +173,91 @@ fn two_in_line<const SHIPS: bool>() {
     join_the_last::<SHIPS>();
     is_over(&over);
     drop((page, kept.take(), filler));
+    pocket_over(all)
+}
+
+/// CPU 2 is the first in line, or CPU 0 is, and it has asked CPU 1 for its pocket. A kill takes CPU 2's thread out of the line just before
+/// CPU 1 answers. The question stays out, so CPU 0 waits for the answer and has a page. Whoever was killed hears so, or has a page too, and
+/// never that there is no memory.
+fn killed_before_the_answer<const SHIPS: bool>() {
+    let (world, all) = with_pocket_12::<SHIPS>(4);
+    let over = Arc::new(AtomicBool::new(false));
+    let its = Arc::clone(&over);
+    beside::<SHIPS>(move || {
+        runs(world.me(1));
+        register_wake();
+        let page = take::<SHIPS>().expect("a pocket of 4");
+        reach::<SHIPS>(1);
+        idle_until_wake();
+        world.me(2).word().kill(&mut top());
+        answers_until::<SHIPS>(&its);
+        drop(page);
+        gives_all::<SHIPS>()
+    });
+    wait_for::<SHIPS>(1);
+    let filler = take_filler_after_refill::<SHIPS>();
+    beside::<SHIPS>(move || {
+        runs(world.me(2));
+        let page = Loom::<SHIPS>::memory().frames.take(&mut top());
+        assert!(
+            !matches!(page, Err(TakeError::NoMemory)),
+            "it was killed, and hears that there is no memory"
+        )
+    });
+    let page = take::<SHIPS>();
+    assert!(
+        page.is_some(),
+        "no memory, and a CPU hasn't answered for its pocket"
+    );
+    join_the_last::<SHIPS>();
+    is_over(&over);
+    drop((page, filler));
+    pocket_over(all)
+}
+
+/// The same, but CPU 2's thread is the only one in line. So the answer finds nobody, and the pages just go back. The question is over with that:
+/// CPU 1 has a pocket again as soon as there is enough memory.
+fn answers_nobody<const SHIPS: bool>() {
+    let (world, all) = with_pocket_12::<SHIPS>(4);
+    beside::<SHIPS>(move || {
+        runs(world.me(1));
+        register_wake();
+        let page = take::<SHIPS>().expect("a pocket of 4");
+        reach::<SHIPS>(1);
+        idle_until_wake();
+        world.me(2).word().kill(&mut top());
+        catches_up::<SHIPS>();
+        wait_for::<SHIPS>(3);
+        let frames = &Loom::<SHIPS>::memory().frames;
+        assert!(
+            !frames.a_question_is_out(&top()),
+            "the pages are back, and the question is still out"
+        );
+        let next = take::<SHIPS>().expect("there is enough again");
+        let pockets = frames.pocket_mask(&mut top());
+        assert_eq!(
+            pockets,
+            PocketCpus::of(CpuId(1)),
+            "nobody is in line, and no pocket begins"
+        );
+        drop((page, next));
+        gives_all::<SHIPS>()
+    });
+    wait_for::<SHIPS>(1);
+    let filler = take_filler_after_refill::<SHIPS>();
+    beside::<SHIPS>(move || {
+        runs(world.me(2));
+        let page = Loom::<SHIPS>::memory().frames.take(&mut top());
+        assert!(
+            matches!(page, Err(TakeError::Killed(_))),
+            "it was killed before anybody answered"
+        );
+        reach::<SHIPS>(2)
+    });
+    wait_for::<SHIPS>(2);
+    drop(filler);
+    gives_all::<SHIPS>();
+    reach::<SHIPS>(3);
     pocket_over(all)
 }
 

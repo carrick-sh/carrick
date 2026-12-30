@@ -219,6 +219,8 @@ pub enum Prctl {
     SetNewCode,
     /// `PR_GET_MDWE`
     NewCode,
+    /// `PR_SET_PTRACER`
+    SetPtracer,
     /// Linux knows it, and nobody has written it. Or a later Linux will: its numbers go up one by one.
     Unwritten,
     /// Linux doesn't know it.
@@ -260,7 +262,8 @@ impl FromAnyArg for Prctl {
             65 => Prctl::SetNewCode,
             66 => Prctl::NewCode,
             0 => Prctl::Unknown,
-            Prctl::SET_VMA | Prctl::SET_PTRACER => Prctl::Unwritten,
+            Prctl::SET_VMA => Prctl::Unwritten,
+            Prctl::SET_PTRACER => Prctl::SetPtracer,
             Prctl::NO_MORE.. if !wrong!(EveryNumberIsLinuxs) => Prctl::Unknown,
             _ => Prctl::Unwritten,
         }
@@ -1287,15 +1290,34 @@ impl SigCode {
     pub const fn get(self) -> i32 {
         self.0
     }
+    /// Only the kernel says so, or `tkill`. A program may tell it to nobody but itself: rt_sigqueueinfo(2).
+    pub fn is_the_kernels(self) -> bool {
+        self.0 >= 0 || self == SigCode::TKILL
+    }
+    /// Whether Linux knows what the code says of this signal *(record: `told_with_signals-codes`)*.
+    fn is_known_for(self, signal: Option<Signal>) -> bool {
+        let highest = match signal {
+            Some(Signal::SIGILL) => 11,
+            Some(Signal::SIGBUS) => 5,
+            Some(Signal::SIGFPE) => 15,
+            Some(Signal::SIGSEGV) => 10,
+            Some(Signal::SIGSYS) => 2,
+            _ => 6,
+        };
+        self.0 == -60 || (-7..=highest).contains(&self.0) || self == SigCode::KERNEL
+    }
 }
 
 record! {
     /// Room for the `siginfo_t` of sigaction(2), which is 128 bytes long.
+    ///
+    /// Bare: `gap` and `rest` are 0, and nobody reads them as anything.
     pub struct SigInfo {
         what: SigWhat,
-        _gap: u32,
+        gap: u32,
         child: SigChild,
-        _rest: [u8; 100],
+        value: SigValue,
+        rest: [u64; 10],
     }
     /// Which signal it's about, and why it came.
     ///
@@ -1314,8 +1336,13 @@ record! {
         status: u32,
     }
 }
+record! {
+    /// What `sigqueue` brings along, and all else that Linux takes from a program. What it means goes by the code, and only the receiver knows.
+    pub struct SigValue([u32; 5]);
+}
 const _: () = {
     laid_out(size_of::<SigInfo>() == 128);
+    laid_out(offset_of!(SigInfo, rest) == 48);
     laid_out(offset_of!(SigInfo, what) == 0);
     laid_out(offset_of!(SigInfo, child) == 16);
 };
@@ -1327,14 +1354,58 @@ impl SigInfo {
             errno: 0,
             code: 0,
         },
-        _gap: 0,
+        gap: 0,
         child: SigChild {
             pid: 0,
             user: Uid(0),
             status: 0,
         },
-        _rest: [0; 100],
+        value: SigValue([0; 5]),
+        rest: [0; 10],
     };
+    /// It came, and nobody can say from whom: too many wait already *(record: `told_with_signals-full`)*.
+    pub const fn of_nobody(signal: Signal) -> SigInfo {
+        SigInfo {
+            what: SigWhat {
+                signal: signal.get() as u32,
+                ..SigInfo::EMPTY.what
+            },
+            ..SigInfo::EMPTY
+        }
+    }
+    /// What a program has said with a signal: rt_sigqueueinfo(2). The number is the kernel's, and what is behind the first 48 bytes is 0 *(record:
+    /// `told_with_signals`)*.
+    pub const fn of_said(signal: Signal, said: SaidInfo) -> SigInfo {
+        let SaidInfo {
+            what,
+            gap,
+            child,
+            value,
+        } = said;
+        SigInfo {
+            what: SigWhat {
+                signal: signal.get() as u32,
+                ..what
+            },
+            gap,
+            child,
+            value,
+            rest: [0; 10],
+        }
+    }
+    /// `None` is E2BIG: something is behind the first 48 bytes, and Linux doesn't know the code *(record: `told_with_signals-codes`)*.
+    pub fn said_with(self, signal: Option<Signal>) -> Option<SaidInfo> {
+        let is_known = SigCode(self.what.code.cast_signed()).is_known_for(signal);
+        if self.rest != [0; 10] && !is_known {
+            return None;
+        }
+        Some(SaidInfo {
+            what: self.what,
+            gap: self.gap,
+            child: self.child,
+            value: self.value,
+        })
+    }
     /// `siginfo_t` for a signal sent by a process (`kill`, `tkill`, `tgkill`, `SIGPIPE`).
     pub const fn sent(signal: Signal, code: SigCode, pid: Pid, user: Uid) -> SigInfo {
         SigInfo {
@@ -1343,13 +1414,12 @@ impl SigInfo {
                 errno: 0,
                 code: code.0.cast_unsigned(),
             },
-            _gap: 0,
             child: SigChild {
                 pid: pid.get(),
                 user,
                 status: 0,
             },
-            _rest: [0; 100],
+            ..SigInfo::EMPTY
         }
     }
     /// `siginfo_t` for a fault or kernel-generated signal with an associated address (`si_addr`).
@@ -1360,13 +1430,12 @@ impl SigInfo {
                 errno: 0,
                 code: code.0.cast_unsigned(),
             },
-            _gap: 0,
             child: SigChild {
                 pid: low_half(addr.0),
                 user: Uid(low_half(addr.0 >> 32)),
                 status: 0,
             },
-            _rest: [0; 100],
+            ..SigInfo::EMPTY
         }
     }
 }
@@ -1383,6 +1452,21 @@ impl SigInfo {
             child,
             ..SigInfo::EMPTY
         }
+    }
+}
+/// What a program says with a signal: the first 48 bytes of a [`SigInfo`]. Its number is what the call says, and not what stands there.
+///
+/// Bare: nobody reads `gap` as anything.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SaidInfo {
+    what: SigWhat,
+    gap: u32,
+    child: SigChild,
+    value: SigValue,
+}
+impl SaidInfo {
+    pub const fn code(&self) -> SigCode {
+        SigCode(self.what.code.cast_signed())
     }
 }
 /// What `waitid` says of a child: two parts of a [`SigInfo`], and **no other byte of it**. No page says so.

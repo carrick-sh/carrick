@@ -105,6 +105,7 @@ pub const RUN: [Part; 12] = [
             ladder("memory"),
             ladder("moves"),
             ladder("stumble"),
+            ladder("whole_stacks"),
         ],
         long: &[(ladder("space"), "somebody_writes_as_a_page_goes")],
         libraries: &[],
@@ -206,10 +207,16 @@ pub fn cpus_say_where_they_are() -> bool {
 }
 /// The tests that need such an answer. arm64 Linux ignores these and no others, and each says so itself: once that CPU can answer, they go from
 /// here.
-pub const WANTS_ANSWERS: &[(TestFile, &str)] = &[(
-    ladder("looks"),
-    "a_machine_answers_while_it_sleeps_and_while_it_works",
-)];
+pub const WANTS_ANSWERS: &[(TestFile, &str)] = &[
+    (
+        ladder("looks"),
+        "a_machine_answers_while_it_sleeps_and_while_it_works",
+    ),
+    (
+        ladder("whole_stacks"),
+        "at_the_cpus::whoever_waits_for_the_lock_has_a_name",
+    ),
+];
 
 /// The tests of this program that arm64 Linux ignores, by what our sources say. Each of them has its reason beside it.
 ///
@@ -335,6 +342,7 @@ pub const NO_MACHINE: &[TestFile] = &[
     ladder("fake_kernel"),
     ladder("fake_linux"),
     ladder("fake_memory"),
+    ladder("fake_pipe"),
     ladder("fake_programs"),
     ladder("fake_threads"),
     ladder("facts"),

@@ -5,15 +5,15 @@ use crate::{
     Linux,
     calls::{ANSWERS, CODE, DATA, PAGE, call, file, file_as, file_of, file_with, no, segment},
 };
-use carrick_arch::{Pages, Rights, UserVa, VaRange};
+use carrick_arch::{CpuId, Pages, Rights, UserVa, VaRange};
 use carrick_elf::{FileKind, Segment, SegmentKind};
 use carrick_kernel::*;
 use carrick_ladder::{
     alone::alone,
     fake_cpu::{FakeCpu, FakeRegs, Host, Step},
     hosted::{
-        File, LinuxLaunch, ROOM, Slow, boot_with, code, kill, launch_linux, launch_linux_in,
-        linux_files, linux_told, only_one_is_at, stop,
+        File, LinuxLaunch, ROOM, Slow, boot_with, boot_without_pockets, code, kill, launch_linux,
+        launch_linux_in, linux_files, linux_told, only_one_is_at, stop,
     },
     toy::map_pages,
 };
@@ -21,7 +21,7 @@ use carrick_linux::Packer;
 use carrick_linux_abi::{Errno, Features, LINUX, x86_64::*};
 use carrick_mem::{Array, Counted, Pool, Pooled, Ref, Space, Sys, as_dyn};
 use carrick_sync::{Alerts, At, Drain, Gate, ObjectL, State, Top, Until};
-use carrick_wire::{End, How, News, PersonalityName, StartError, bytes_of};
+use carrick_wire::{BootRecord, End, How, News, PersonalityName, StartError, bytes_of};
 use core::mem;
 use std::{
     ffi::CString,
@@ -104,10 +104,10 @@ struct Short {
     linux: Linux<Fakes>,
     threads: Pool<ShortThread>,
 }
+impl Named for Short {
+    const NAME: PersonalityName = LINUX;
+}
 impl Personality<Fakes> for Short {
-    fn name(&self) -> PersonalityName {
-        LINUX
-    }
     fn admit(
         &'static self,
         at: &mut At<'_, Top>,
@@ -177,11 +177,14 @@ impl ThreadRole<Fakes> for ShortThread {
     }
 }
 const RAM: usize = 16 << 20;
+/// What a CPU does from its start.
+type Main = fn(&'static BootRecord, CpuId) -> !;
 fn boot() -> Host {
-    boot_on(1)
+    boot_as(boot_with, 1)
 }
-fn boot_on(cpus: u32) -> Host {
-    boot_with(cpus, RAM as u64, |record, cpu| {
+/// `boots` is [`boot_with`], or [`boot_without_pockets`] if a CPU is held while there is no memory.
+fn boot_as(boots: fn(u32, u64, Main) -> Host, cpus: u32) -> Host {
+    boots(cpus, RAM as u64, |record, cpu| {
         run::<FakeCpu>(record, cpu, |kinds, at| {
             let (linux, threads) = (Linux::new(kinds, at)?, Pool::new::<Fakes>());
             kinds.add(at, Short { linux, threads })
@@ -417,7 +420,8 @@ fn an_argument_goes_while_it_is_copied() {
     alone(
         "exec::tests::an_argument_goes_while_it_is_copied",
         move || {
-            let mut host = boot_on(2);
+            // One CPU is held while the other one finds no memory.
+            let mut host = boot_as(boot_without_pockets, 2);
             for (job, (what, does, end, answers)) in (1..).step_by(2).zip([
                 (
                     "its page is gone",

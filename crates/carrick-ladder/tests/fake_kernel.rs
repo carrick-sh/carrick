@@ -1,9 +1,9 @@
 //! The whole kernel on the fake CPU: its scheduler, its clocks and its idle check, with real threads.
 use carrick_arch::{Arch, CpuId, Frame, HaltCode, PAGE, Ticks, UserVa};
 use carrick_kernel::{
-    AllIdle, Ask, Cx, Exiting, Finding, Kernel, Kill, Kinds, LastOut, Launch, LeftAt, Personality,
-    Process, ProcessRole, Real, Roles, StallReport, Stream, ThreadRole, Trouble, drain_here, run,
-    run_with,
+    AllIdle, Ask, Cx, Exiting, Finding, Kernel, Kill, Kinds, LastOut, Launch, LeftAt, Named,
+    Personality, Process, ProcessRole, Real, Roles, StallReport, Stream, ThreadRole, Trouble,
+    drain_here, run, run_with,
 };
 use carrick_ladder::{
     alone::{alone, stops},
@@ -14,7 +14,7 @@ use carrick_ladder::{
 };
 use carrick_machine::Noted;
 use carrick_mem::{
-    Bytes, Counted, NoMemory, Pool, Pooled, Ref, STEPS_IN_ONE_HOLD, Space, Sys, Transfer,
+    Bytes, Counted, Pool, Pooled, Ref, STEPS_IN_ONE_HOLD, Space, Sys, TakeError, Transfer,
     UserRange, as_dyn,
 };
 use carrick_sync::{
@@ -134,7 +134,7 @@ fn last_words() -> String {
     }
     said
 }
-fn add(kinds: &mut Kinds<Machine>, at: &mut At<'_, Top>) -> Result<(), NoMemory> {
+fn add(kinds: &mut Kinds<Machine>, at: &mut At<'_, Top>) -> Result<(), TakeError> {
     kinds.add(
         at,
         Hosted {
@@ -182,10 +182,10 @@ struct Hosted {
     threads: Pool<Role>,
     processes: Pool<Role>,
 }
+impl Named for Hosted {
+    const NAME: PersonalityName = NAME;
+}
 impl Personality<Machine> for Hosted {
-    fn name(&self) -> PersonalityName {
-        NAME
-    }
     fn admit(
         &'static self,
         at: &mut At<'_, Top>,
@@ -1259,10 +1259,10 @@ impl Pooled for ProbeRole {
 struct Probe {
     roles: Pool<ProbeRole>,
 }
+impl Named for Probe {
+    const NAME: PersonalityName = PROBE;
+}
 impl Personality<Machine> for Probe {
-    fn name(&self) -> PersonalityName {
-        PROBE
-    }
     fn admit(
         &'static self,
         at: &mut At<'_, Top>,
@@ -1278,7 +1278,7 @@ impl Personality<Machine> for Probe {
             loop {
                 match frames.take(at) {
                     Ok(frame) => held.push(frame),
-                    Err(NoMemory) => return Err(StartError::NoMemory),
+                    Err(why) => return Err(why.into()),
                 }
             }
         }
@@ -1339,7 +1339,7 @@ impl ThreadRole<Machine> for ProbeRole {
                 loop {
                     match frames.take(&mut cx.at) {
                         Ok(frame) => held.push(frame),
-                        Err(NoMemory) => return Err(StartError::NoMemory),
+                        Err(why) => return Err(why.into()),
                     }
                 }
             }

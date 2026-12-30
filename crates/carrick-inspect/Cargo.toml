@@ -1,0 +1,28 @@
+[package]
+name = "carrick-inspect"
+description = "Reads a kernel's memory from outside: address spaces, stacks and names"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[package.metadata.carrick]
+linted = ["host", "library"]
+
+[lints]
+workspace = true
+
+[dependencies]
+# Names lines, and the functions that the compiler has put into others. MIT or Apache-2.0
+addr2line = { version = "0.27", default-features = false, features = ["std"] }
+carrick-elf.workspace = true
+carrick-machine.workspace = true
+carrick-wire.workspace = true
+# Reads the compiler's tables for stacks. MIT or Apache-2.0
+gimli = { version = "0.34", default-features = false, features = ["read", "std", "endian-reader"] }
+# MIT or Apache-2.0
+rustc-demangle = "0.1"
+sha2 = "0.10"
+
+[dev-dependencies]
+gimli = { version = "0.34", default-features = false, features = ["read", "write"] }

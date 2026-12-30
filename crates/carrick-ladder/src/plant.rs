@@ -1187,6 +1187,8 @@ pub fn every_mistake() -> Vec<Planted> {
         crate::mistakes::MISTAKES,
         carrick_linux::mistakes::MISTAKES,
         carrick_linux_abi::mistakes::MISTAKES,
+        carrick_inspect::mistakes::MISTAKES,
+        carrick_look::mistakes::MISTAKES,
         carrick_machine::mistakes::MISTAKES,
         carrick_mem::mistakes::MISTAKES,
         carrick_oci::mistakes::MISTAKES,
@@ -1194,6 +1196,7 @@ pub fn every_mistake() -> Vec<Planted> {
         carrick_soft_arm64::mistakes::MISTAKES,
         carrick_soft_x86::mistakes::MISTAKES,
         carrick_sync::mistakes::MISTAKES,
+        carrick_toy::mistakes::MISTAKES,
         carrick_wire::mistakes::MISTAKES,
         loom::mistakes::MISTAKES,
     ]
@@ -1493,4 +1496,520 @@ pub fn listed(all: &[Planted]) -> String {
     }
     lines.sort();
     lines.concat()
+}
+
+/// Verifies that `rustflags` enables `--cfg carrick_planted`.
+/// Without it, runtime kernel builds (`build_kernel`) silently produce an unplanted kernel.
+pub fn check_planted_rustflags(rustflags: Option<&str>) -> Result<(), String> {
+    if wrong!(MissingPlantedFlagIgnored) {
+        return Ok(());
+    }
+    if let Some(flags) = rustflags {
+        let mut tokens = flags.split_whitespace();
+        while let Some(tok) = tokens.next() {
+            if tok == "--cfg=carrick_planted"
+                || (tok == "--cfg" && tokens.next() == Some("carrick_planted"))
+            {
+                return Ok(());
+            }
+        }
+    }
+    Err(format!(
+        "RUSTFLAGS must include `--cfg carrick_planted` when running planted mistakes (got {:?}); otherwise runtime kernel builds produce an unplanted kernel",
+        rustflags.unwrap_or("")
+    ))
+}
+
+/// An extra executable (runner or kernel) carried alongside the test binaries in a prebuilt bundle.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ExtraBinary {
+    pub path: String,
+    pub sha256: String,
+}
+
+/// One test binary in a prebuilt bundle, stored with a repo-relative path and SHA-256 digest.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PrebuiltEntry {
+    pub package: String,
+    pub target: String,
+    pub exe: String,
+    pub sha256: String,
+    pub manifest_dir: String,
+    pub manifest_path: String,
+    pub tests: BTreeSet<String>,
+    pub uses_vm: bool,
+}
+
+/// Manifest written by `mistakes-build` and verified by every `mistakes` shard.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PrebuiltManifest {
+    pub commit: String,
+    pub extras: Vec<ExtraBinary>,
+    pub binaries: Vec<PrebuiltEntry>,
+}
+
+/// Lowercase hex SHA-256 digest of a file's contents.
+pub fn sha256_file(path: &Path) -> Result<String, String> {
+    use sha2::{Digest, Sha256};
+    let mut file =
+        std::fs::File::open(path).map_err(|why| format!("open {}: {why}", path.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file
+            .read(&mut buf)
+            .map_err(|why| format!("read {}: {why}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let digest = hasher.finalize();
+    Ok(digest.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// Full 40-character SHA of `HEAD` in `root`.
+pub fn git_head(root: &Path) -> Result<String, String> {
+    let out = Command::new("git")
+        .args(["rev-parse", "HEAD"])
+        .current_dir(root)
+        .output()
+        .map_err(|why| format!("git rev-parse HEAD: {why}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "git rev-parse HEAD failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        ));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+}
+
+fn rel_string(root: &Path, path: &Path) -> Result<String, String> {
+    let canon_root = root
+        .canonicalize()
+        .map_err(|why| format!("canonicalize {}: {why}", root.display()))?;
+    let canon_path = path
+        .canonicalize()
+        .map_err(|why| format!("canonicalize {}: {why}", path.display()))?;
+    let rel = canon_path.strip_prefix(&canon_root).map_err(|_| {
+        format!(
+            "{} is not under {}",
+            canon_path.display(),
+            canon_root.display()
+        )
+    })?;
+    Ok(rel.to_string_lossy().into_owned())
+}
+
+/// Saves a verified prebuilt manifest and optionally writes the deduplicated list of files to pack.
+pub fn save_manifest(
+    root: &Path,
+    commit: &str,
+    extras: &[&Path],
+    binaries: &[TestBinary],
+    manifest_path: &Path,
+    files_list_path: Option<&Path>,
+) -> Result<(), String> {
+    let mut extra_entries = Vec::with_capacity(extras.len());
+    let mut pack_paths = BTreeSet::new();
+    for extra in extras {
+        let rel = rel_string(root, extra)?;
+        let sha256 = sha256_file(extra)?;
+        pack_paths.insert(rel.clone());
+        extra_entries.push(ExtraBinary { path: rel, sha256 });
+    }
+    let mut bin_entries = Vec::with_capacity(binaries.len());
+    for bin in binaries {
+        let exe = rel_string(root, &bin.exe)?;
+        let sha256 = sha256_file(&bin.exe)?;
+        let manifest_dir = rel_string(root, &bin.manifest_dir)?;
+        let manifest_path_rel = rel_string(root, &bin.manifest_path)?;
+        pack_paths.insert(exe.clone());
+        bin_entries.push(PrebuiltEntry {
+            package: bin.package.clone(),
+            target: bin.target.clone(),
+            exe,
+            sha256,
+            manifest_dir,
+            manifest_path: manifest_path_rel,
+            tests: bin.tests.clone(),
+            uses_vm: bin.uses_vm,
+        });
+    }
+    let manifest = PrebuiltManifest {
+        commit: commit.to_owned(),
+        extras: extra_entries,
+        binaries: bin_entries,
+    };
+    if let Some(parent) = manifest_path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|why| format!("mkdir {}: {why}", parent.display()))?;
+    }
+    let json =
+        serde_json::to_string(&manifest).map_err(|why| format!("serialize manifest: {why}"))?;
+    std::fs::write(manifest_path, json)
+        .map_err(|why| format!("write {}: {why}", manifest_path.display()))?;
+    if let Some(files_path) = files_list_path {
+        pack_paths.insert(rel_string(root, manifest_path)?);
+        let mut text = String::new();
+        for p in pack_paths {
+            text.push_str(&p);
+            text.push('\n');
+        }
+        std::fs::write(files_path, text)
+            .map_err(|why| format!("write {}: {why}", files_path.display()))?;
+    }
+    Ok(())
+}
+
+/// How a `mistakes` run interacts with a prebuilt pack of planted kernels and test binaries.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PrebuiltMode {
+    None,
+    Read(PathBuf),
+    Write {
+        manifest: PathBuf,
+        files: Option<PathBuf>,
+    },
+}
+
+/// Resolves `CARRICK_MISTAKES_PREBUILT_READ` / `WRITE` / `FILES` against CLI filter arguments.
+///
+/// Empty strings count as unset; setting both `READ` and `WRITE` is refused; setting `WRITE`
+/// alongside any part, lane, `--since`, `--near`, or `--all` filter is refused.
+pub fn resolve_prebuilt_mode(
+    read: Option<&std::ffi::OsStr>,
+    write: Option<&std::ffi::OsStr>,
+    files: Option<&std::ffi::OsStr>,
+    has_filter_args: bool,
+) -> Result<PrebuiltMode, String> {
+    fn filter_empty(v: Option<&std::ffi::OsStr>) -> Option<&std::ffi::OsStr> {
+        v.filter(|s| !s.is_empty() || wrong!(EmptyPrebuiltVarCountsAsSet))
+    }
+    let read = filter_empty(read);
+    let write = filter_empty(write);
+    let files = filter_empty(files);
+    if read.is_some() && write.is_some() && !wrong!(BothPrebuiltVarsAllowed) {
+        return Err(
+            "CARRICK_MISTAKES_PREBUILT_READ and CARRICK_MISTAKES_PREBUILT_WRITE cannot both be set"
+                .to_owned(),
+        );
+    }
+    if let Some(manifest) = write {
+        if has_filter_args && !wrong!(WriteWithFilterAllowed) {
+            return Err(
+                "CARRICK_MISTAKES_PREBUILT_WRITE cannot be used with a part, lane, --since, --near, or --all"
+                    .to_owned(),
+            );
+        }
+        return Ok(PrebuiltMode::Write {
+            manifest: PathBuf::from(manifest),
+            files: files.map(PathBuf::from),
+        });
+    }
+    if let Some(manifest) = read {
+        return Ok(PrebuiltMode::Read(PathBuf::from(manifest)));
+    }
+    Ok(PrebuiltMode::None)
+}
+
+/// Verifies that every mistake assigned to this run was either noticed or left out for another CPU.
+///
+/// Bare: expected mistake count for this run/shard.
+pub fn check_tried_count(expected: usize, report: &Report) -> Result<(), String> {
+    let accounted = report.noticed.len() + report.left_out.len();
+    if report.errors.is_empty() && accounted != expected && !wrong!(UntriedMistakesPass) {
+        return Err(format!(
+            "expected {expected} mistakes accounted for (noticed + left_out), got {accounted}"
+        ));
+    }
+    Ok(())
+}
+
+/// Relative paths under `root` of all extras (host tools and kernels) that a prebuilt pack writes and verifies.
+pub fn required_prebuilt_extras(host_target: &str) -> [String; 10] {
+    [
+        "target/planted/debug/mistakes".to_owned(),
+        "target/planted/debug/large-frames".to_owned(),
+        "target/planted/debug/on-linux".to_owned(),
+        "target/planted/x86_64-unknown-none/checked/guest".to_owned(),
+        "target/planted/x86_64-unknown-none/checked/peer".to_owned(),
+        "target/planted/aarch64-unknown-none-softfloat/checked/guest".to_owned(),
+        "target/planted/aarch64-unknown-none-softfloat/checked/peer".to_owned(),
+        format!("target/planted/{host_target}/checked/kernel-test"),
+        format!("target/planted/{host_target}/checked/rows"),
+        format!("target/planted/{host_target}/checked/memory"),
+    ]
+}
+
+/// Loads a prebuilt manifest and verifies its commit, required kernel extras, and every binary's SHA-256 digest.
+pub fn load_manifest(
+    root: &Path,
+    expected_commit: &str,
+    manifest_path: &Path,
+    required_extras: &[String],
+) -> Result<Vec<TestBinary>, String> {
+    let text = std::fs::read_to_string(manifest_path)
+        .map_err(|why| format!("read {}: {why}", manifest_path.display()))?;
+    let manifest: PrebuiltManifest =
+        serde_json::from_str(&text).map_err(|why| format!("parse manifest: {why}"))?;
+    if manifest.commit != expected_commit && !wrong!(WrongCommitIgnored) {
+        return Err(format!(
+            "prebuilt binaries are for commit {}, not {expected_commit}",
+            manifest.commit
+        ));
+    }
+    if !wrong!(MissingRequiredKernelIgnored) {
+        let present: BTreeSet<&str> = manifest.extras.iter().map(|e| e.path.as_str()).collect();
+        for needed in required_extras {
+            if !present.contains(needed.as_str()) {
+                return Err(format!("prebuilt manifest lacks required extra {needed}"));
+            }
+        }
+    }
+    if !wrong!(MissingExtraIgnored) {
+        for extra in &manifest.extras {
+            let full = root.join(&extra.path);
+            let got = sha256_file(&full)?;
+            if got != extra.sha256 && !wrong!(WrongDigestIgnored) {
+                return Err(format!(
+                    "prebuilt extra {} digest mismatch: want {}, got {got}",
+                    extra.path, extra.sha256
+                ));
+            }
+        }
+    }
+    let mut binaries = Vec::with_capacity(manifest.binaries.len());
+    for entry in manifest.binaries {
+        let exe = root.join(&entry.exe);
+        let got = sha256_file(&exe)?;
+        if got != entry.sha256 && !wrong!(WrongDigestIgnored) {
+            return Err(format!(
+                "prebuilt binary {} digest mismatch: want {}, got {got}",
+                entry.exe, entry.sha256
+            ));
+        }
+        binaries.push(TestBinary {
+            package: entry.package,
+            target: entry.target,
+            exe,
+            manifest_dir: root.join(entry.manifest_dir),
+            manifest_path: root.join(entry.manifest_path),
+            tests: entry.tests,
+            uses_vm: entry.uses_vm,
+        });
+    }
+    Ok(binaries)
+}
+
+/// Extracts the indented body of job `name:` from a GitHub Actions workflow.
+fn job_section<'a>(workflow: &'a str, name: &str) -> Option<&'a str> {
+    let (_, jobs) = workflow.split_once("\njobs:\n")?;
+    let header = format!("  {name}:\n");
+    let start = jobs.find(&header)?;
+    let rest = &jobs[start + header.len()..];
+    let mut offset = 0;
+    for line in rest.lines() {
+        if let Some(next) = line.strip_prefix("  ").and_then(|it| it.strip_suffix(':'))
+            && !next.starts_with([' ', '#'])
+        {
+            return Some(&rest[..offset]);
+        }
+        offset += line.len() + 1;
+    }
+    Some(rest)
+}
+
+/// Checks that `mistakes-build` builds and writes the prebuilt pack and `mistakes` shards read it.
+pub fn check_pack_wiring(workflow: &str) -> Result<(), String> {
+    if wrong!(MistakesPackWorkflowNotChecked) {
+        return Ok(());
+    }
+    let build_job = job_section(workflow, "mistakes-build")
+        .ok_or_else(|| "missing mistakes-build job".to_owned())?;
+    let has_build_cmd = build_job
+        .lines()
+        .any(|line| line.trim() == "- run: scripts/mistakes.sh");
+    if !has_build_cmd {
+        return Err("mistakes-build must run `scripts/mistakes.sh` (without arguments)".to_owned());
+    }
+    let has_write_env = build_job
+        .lines()
+        .any(|line| line.trim() == "CARRICK_MISTAKES_PREBUILT_WRITE: target/planted/manifest.json");
+    if !has_write_env {
+        return Err(
+            "mistakes-build must set CARRICK_MISTAKES_PREBUILT_WRITE: target/planted/manifest.json"
+                .to_owned(),
+        );
+    }
+    let mistakes_job =
+        job_section(workflow, "mistakes").ok_or_else(|| "missing mistakes job".to_owned())?;
+    let has_shard_cmd = mistakes_job.lines().any(|line| {
+        line.trim()
+            .starts_with("- run: scripts/mistakes.sh ${{ matrix.part }} ")
+    });
+    if !has_shard_cmd {
+        return Err(
+            "mistakes shard must run `scripts/mistakes.sh ${{ matrix.part }} ...`".to_owned(),
+        );
+    }
+    let want_read = "CARRICK_MISTAKES_PREBUILT_READ: ${{ needs.what.outputs.full == 'true' && 'target/planted/manifest.json' || '' }}";
+    if !mistakes_job.lines().any(|line| line.trim() == want_read) {
+        return Err(format!("mistakes job must set `{want_read}`"));
+    }
+    if mistakes_job
+        .lines()
+        .any(|line| line.contains("CARRICK_MISTAKES_PREBUILT_WRITE"))
+    {
+        return Err("mistakes shard must not set CARRICK_MISTAKES_PREBUILT_WRITE".to_owned());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::folder::Folder;
+
+    #[test]
+    fn planted_rustflags_required() {
+        assert!(check_planted_rustflags(Some("--cfg carrick_planted")).is_ok());
+        assert!(check_planted_rustflags(Some("--cfg=carrick_planted")).is_ok());
+        assert!(
+            check_planted_rustflags(Some("-C target-feature=+lse --cfg carrick_planted")).is_ok()
+        );
+        for missing in [None, Some(""), Some("--cfg other"), Some("-C opt-level=2")] {
+            let err = check_planted_rustflags(missing).expect_err(&format!(
+                "missing carrick_planted flag must be refused for {missing:?}"
+            ));
+            assert!(err.contains("--cfg carrick_planted"), "{err}");
+        }
+    }
+
+    #[test]
+    fn prebuilt_mode_refusals() {
+        use std::ffi::OsStr;
+        let empty = Some(OsStr::new(""));
+        let r = Some(OsStr::new("r.json"));
+        let w = Some(OsStr::new("w.json"));
+        assert_eq!(
+            resolve_prebuilt_mode(empty, empty, empty, false)
+                .expect("empty prebuilt env var must count as unset"),
+            PrebuiltMode::None,
+            "empty prebuilt env var must count as unset"
+        );
+        assert_eq!(
+            resolve_prebuilt_mode(empty, empty, empty, true)
+                .expect("empty prebuilt env var must count as unset"),
+            PrebuiltMode::None,
+            "empty prebuilt env var must count as unset"
+        );
+        resolve_prebuilt_mode(r, w, None, false).expect_err("both read and write must be refused");
+        resolve_prebuilt_mode(None, w, None, true)
+            .expect_err("write with filter args must be refused");
+        assert_eq!(
+            resolve_prebuilt_mode(None, w, None, false).expect("write without filter ok"),
+            PrebuiltMode::Write {
+                manifest: PathBuf::from("w.json"),
+                files: None,
+            }
+        );
+        assert_eq!(
+            resolve_prebuilt_mode(r, None, None, true).expect("read with filter ok"),
+            PrebuiltMode::Read(PathBuf::from("r.json"))
+        );
+
+        let empty_report = Report {
+            noticed: Vec::new(),
+            left_out: Vec::new(),
+            errors: Vec::new(),
+            not_tried: 0,
+            slow_alone: Vec::new(),
+            hardly_waited: Vec::new(),
+            took: Vec::new(),
+            phases: PhaseTiming::default(),
+            new_cases: (0, 0),
+        };
+        assert!(check_tried_count(0, &empty_report).is_ok());
+        check_tried_count(5, &empty_report).expect_err("untried mistakes must be refused");
+        let mut accounted = empty_report;
+        accounted.noticed.push("a");
+        accounted.left_out.push(("b", "aarch64"));
+        assert!(check_tried_count(2, &accounted).is_ok());
+    }
+
+    #[test]
+    fn manifest_round_trip_and_verification() {
+        let root = Folder::new("prebuilt-manifest").expect("temp folder");
+        let extra = root.join("extra-bin");
+        let exe = root.join("test-bin");
+        let manifest_path = root.join("manifest.json");
+        let files_path = root.join("manifest.files");
+        let manifest_toml = root.join("Cargo.toml");
+        std::fs::write(&extra, b"runner").expect("write extra");
+        std::fs::write(&exe, b"test-exe").expect("write exe");
+        std::fs::write(&manifest_toml, b"[package]").expect("write toml");
+
+        let original = vec![TestBinary {
+            package: "carrick-ladder".to_owned(),
+            target: "unit".to_owned(),
+            exe: exe.clone(),
+            manifest_dir: root.to_path_buf(),
+            manifest_path: manifest_toml,
+            tests: BTreeSet::from(["a::b".to_owned()]),
+            uses_vm: false,
+        }];
+        let commit = "0123456789abcdef0123456789abcdef01234567";
+        save_manifest(
+            &root,
+            commit,
+            &[extra.as_path()],
+            &original,
+            &manifest_path,
+            Some(&files_path),
+        )
+        .expect("save manifest");
+
+        let req = vec!["extra-bin".to_owned()];
+        let loaded = load_manifest(&root, commit, &manifest_path, &req).expect("load manifest");
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].package, "carrick-ladder");
+        assert_eq!(loaded[0].tests, original[0].tests);
+        let listed = std::fs::read_to_string(&files_path).expect("read files list");
+        assert!(listed.contains("extra-bin\n"), "{listed}");
+        assert!(listed.contains("test-bin\n"), "{listed}");
+        assert!(listed.contains("manifest.json\n"), "{listed}");
+
+        let missing_req = load_manifest(
+            &root,
+            commit,
+            &manifest_path,
+            &required_prebuilt_extras("x86_64-unknown-none"),
+        )
+        .expect_err("missing required kernel must be refused");
+        assert!(missing_req.contains("required extra"), "{missing_req}");
+
+        let wrong_commit = load_manifest(&root, "deadbeef", &manifest_path, &req)
+            .expect_err("wrong commit must be refused");
+        assert!(wrong_commit.contains("not deadbeef"), "{wrong_commit}");
+
+        std::fs::write(&exe, b"tampered-exe").expect("tamper exe");
+        let tampered_bin = load_manifest(&root, commit, &manifest_path, &req)
+            .expect_err("digest mismatch must be refused");
+        assert!(tampered_bin.contains("digest mismatch"), "{tampered_bin}");
+
+        std::fs::write(&exe, b"test-exe").expect("restore exe");
+        std::fs::remove_file(&extra).expect("remove extra");
+        let missing_extra = load_manifest(&root, commit, &manifest_path, &req)
+            .expect_err("missing extra must be refused");
+        assert!(missing_extra.contains("extra-bin"), "{missing_extra}");
+
+        std::fs::write(&extra, b"tampered-runner").expect("tamper extra");
+        let tampered_extra = load_manifest(&root, commit, &manifest_path, &req)
+            .expect_err("digest mismatch must be refused");
+        assert!(
+            tampered_extra.contains("digest mismatch"),
+            "{tampered_extra}"
+        );
+    }
 }

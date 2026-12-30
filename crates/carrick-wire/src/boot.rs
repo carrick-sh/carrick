@@ -15,7 +15,7 @@ use core::{
 /// image is (#4838). It is 7 because a `Recv` names its stream's ring, a `Close` says what came before it, and the
 /// record has the wall clock (#4862). It is 9 because the wall clock has a place of its own, where the host sets it (#5146).
 /// It is 10 because a test may say that no time slice ends (#5280). 11 was taken while this was written (#5295). It is 12 because the
-/// list of places where a program may stumble is longer (#5245). 13 was taken while this was written (#5421). It is 14 because nobody counts
+/// list of places where a program may stumble is longer (#5245). It is 13 because there is one more count (#5402). It is 14 because nobody counts
 /// handlers that should have run any more, so all counters behind that one have moved (#5400, 5.2).
 pub const PROTOCOL: u32 = 14;
 /// The most CPUs a machine can have.
@@ -216,5 +216,18 @@ impl PersonalityName {
         let mut bytes = [0; 16];
         bytes.split_at_mut(N).0.copy_from_slice(name);
         PersonalityName(bytes)
+    }
+    /// The same as `==`, for a constant.
+    pub const fn is(self, other: PersonalityName) -> bool {
+        let (mut ours, mut theirs) = (self.0.as_slice(), other.0.as_slice());
+        while let (Some((our, more)), Some((their, others))) =
+            (ours.split_first(), theirs.split_first())
+        {
+            if *our != *their {
+                return false;
+            }
+            (ours, theirs) = (more, others)
+        }
+        true
     }
 }

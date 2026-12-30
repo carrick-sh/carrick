@@ -176,6 +176,9 @@ carrick_wire::mistakes! {
     AThreadKeepsItsOldNumber => [
         "carrick-guest-linux family::tests::only_another_thread_gets_the_name" says "the number that the thread itself knows",
         "carrick-guest-linux names::ships::a_name_beside_a_fork_elsewhere" says "a thread leaves, and its number is somebody else's"];
+    /// Whoever takes a signal back looks for the next thread, and then goes down the tree once more to change it. With many threads and full
+    /// rows such a hold would be too long.
+    ALookGoesDownTwice => ["carrick-guest-linux signal::state::tests::the_longest_hold_fits_a_thousand_threads" says "a look goes down once"];
     /// A walk also goes to threads that came after it had begun. If they come fast enough, it never ends.
     AWalkFollowsNewThreads => [
         "carrick-guest-linux signal::state::tests::new_threads_hold_no_walk_up" says "still goes after threads that came later"];
@@ -209,6 +212,10 @@ carrick_wire::mistakes! {
     ClearIsFreeInBudget => [
         "carrick-guest-linux signal::state::tests::sigcont_stays_within_hold_budget" says "SIGCONT hold exceeded budget",
         "carrick-guest-linux family::tests::kill_past_others_stays_within_hold_budget" says "kill hold exceeded budget"];
+    /// A hold looks at fewer threads than it has time for. Nothing goes wrong, and a signal to many threads takes the lock more often.
+    AHoldLooksAtFewer => [
+        "carrick-guest-linux signal::state::tests::portioned_delivery_keeps_holds_short" says "200 threads, and 64 looks in a hold",
+        "carrick-guest-linux signal::state::tests::the_last_of_a_thousand_threads_is_found" says "1,000 threads, and 64 looks in a hold"];
     /// A process has very many threads, and SIGCONT clears their stop signals again and again. `kill` never comes back.
     AClearingBeginsAgain => [
         "carrick-guest-linux signal::state::tests::each_walk_comes_to_its_end" says "a walk gets on with each step",
@@ -299,6 +306,12 @@ carrick_wire::mistakes! {
         "carrick-ladder cuts::a_child_ends_and_its_parent_wakes" says "how the parent ended"];
     /// There is no memory for a handler's frame. The signal is lost, and the program goes on as if nobody had sent one.
     NobodyHearsOfALostFrame => ["carrick-ladder handlers::a_frame_runs_out_of_memory_anywhere" says "child OOM on frame ended with SIGSEGV"];
+    /// A thread is killed while it waits for a frame's memory, and that ends its process as if there were none. A sibling's `execve` may have
+    /// killed it, and then the new program ends.
+    AKilledFrameEndsTheProcess => ["carrick-ladder in_line::an_exec_ends_a_sibling_whose_handler_wants_memory"
+            says "the killed have left the line, and everybody else goes on",
+        "carrick-ladder in_line::an_exec_ends_a_sibling_whose_way_back_wants_memory"
+            says "the killed have left the line, and everybody else goes on"];
     /// The buffer for a signal's frame is one piece of more than a page, as arm64's frame needs it. So a program's first handler ends it
     /// where no two free frames are side by side.
     AFrameLiesInOnePiece => [
@@ -358,4 +371,22 @@ carrick_wire::mistakes! {
     /// A new thread has the other stack of the one that has made it. Two handlers would run on it at once.
     ANewThreadHasItsMakersStack => ["carrick-ladder threads::a_new_thread_has_no_other_stack"
         says "how the parent ended"];
+    /// Nobody asks how many wait already.
+    NobodysQueueIsFull => ["carrick-guest-linux signal::state::tests::a_full_queue_says_so" says "a third one waits beside two"];
+    /// Too many wait, and whoever sends one more hears that all is well.
+    AFullQueueSaysNothing => ["carrick-guest-linux signal::state::tests::a_full_queue_says_so" says "a third one waits beside two"];
+    /// A signal has gone, and still counts as one that waits.
+    APlaceNeverComesBack => [
+        "carrick-guest-linux signal::state::tests::a_full_queue_says_so" says "one has gone, and its place is taken",
+        "carrick-guest-linux signal::state::tests::what_sigcont_takes_back_leaves_its_place" says "it has gone, and still counts",
+        "carrick-guest-linux signal::state::tests::what_is_ignored_leaves_its_place" says "it has gone, and still counts",
+        "carrick-guest-linux signal::state::tests::what_goes_with_a_thread_leaves_its_place" says "it has gone, and still counts"];
+    /// What waits no more keeps its memory, and the next one takes some of its own. So a process that never takes a signal needs more and more.
+    WhatIsGonePilesUp => ["carrick-guest-linux signal::state::tests::what_is_gone_makes_room_for_the_next" says "they pile up"];
+    /// There is no memory for a real-time signal from `tkill`. It waits like a standard one, so two are one, and both calls say that all is well.
+    NobodyHearsThatATkillIsLost => ["carrick-guest-linux signal::state::tests::tkill_says_that_there_is_no_memory" says "one is lost, and nobody hears it"];
+    /// Two real-time signals of one number are one, as two standard ones are.
+    RealTimeSignalsMerge => ["carrick-ladder cases_that_run_already" says "rt_sigqueueinfo-queue: not as on Linux"];
+    /// A program tells another one that the kernel has sent a signal.
+    AnybodyMaySayItWasTheKernel => ["carrick-ladder cases_that_run_already" says "rt_sigqueueinfo: not as on Linux"];
 }

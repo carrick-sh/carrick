@@ -16,7 +16,7 @@ use core::{
     arch::{asm, global_asm},
     mem::offset_of,
     ptr::NonNull,
-    sync::atomic::{AtomicBool, AtomicU64, Ordering::*},
+    sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::*},
 };
 use interrupts::{mask, unmask};
 use segments::{TaskState, USER_CODE, USER_DATA};
@@ -601,6 +601,13 @@ unsafe impl Arch for X86 {
     }
     fn publish_code(_: Frame) {
         // This CPU's caches follow its stores, and so do the other CPUs'.
+    }
+    #[inline]
+    fn store_halves(to: &[AtomicU32; 2], value: u64) {
+        // SAFETY: all 8 bytes belong to atomics. The kernel never sets `CR0.AM`, so they may begin anywhere.
+        unsafe {
+            asm!("mov [{}], {}", in(reg) to.as_ptr(), in(reg) value, options(nostack, preserves_flags))
+        }
     }
     // The kernel needs this for every table and page that it touches, and a call took longer than the addition.
     #[inline]

@@ -3,8 +3,13 @@
 //!
 //! At the end of each machine the kernel looks itself whether every program, job, slot and stream is back. And
 //! [`Host::wait_for_the_end`] wants every frame, piece of the heap and kernel stack.
+#[path = "jobs/clock.rs"]
+mod clock;
+
 use carrick_arch::{Arch, KernelStack, Ticks};
-use carrick_kernel::{AllIdle, Cx, Finding, Launch, Personality, Real, Roles, ThreadRole, run};
+use carrick_kernel::{
+    AllIdle, Cx, Finding, Launch, Named, Personality, Real, Roles, ThreadRole, run,
+};
 use carrick_ladder::{
     alone::{alone, stops},
     barrier::Barrier,
@@ -20,7 +25,7 @@ use carrick_ladder::{
 };
 use carrick_mem::{Bytes, Goes, Pool, Pooled, Ref, Space, Sys};
 use carrick_sync::{
-    At, Clock, Drain, Law, Level, Locked, Node, ObjectL, Observer, Platform, TimerL, Timers, Top,
+    At, Clock, Drain, Law, Level, Locked, Node, ObjectL, Owed, Platform, Timed, TimerL, Timers, Top,
 };
 use carrick_wire::{
     Command, Count, CpuId, Cursor, End, HostError, How, News, Offer, PersonalityName, Request,
@@ -910,9 +915,13 @@ struct Waits(Node<Clock, TimerL, Machine>);
 impl Pooled for Waits {
     fn last(&mut self, _: &mut At<'_, Drain>) {}
 }
-impl Observer<Clock> for Waits {
+impl Timed for Waits {
+    type P = Machine;
     type Ref = Ref<Waits>;
-    fn granted(_: &Ref<Waits>, _: &mut At<'_, Drain>, (): ()) {
+    fn owed(&self) -> Option<&Owed<Machine>> {
+        None
+    }
+    fn time_is_over(_: &Ref<Waits>, _: &mut At<'_, Drain>, _: Ticks) {
         unreachable!("an hour is over")
     }
 }
@@ -927,7 +936,7 @@ impl Leaver {
         let (one, clock) = (Waits(Node::new()), Machine::clock());
         let one = Ref::new(at, self.waits, one)?;
         let later = Ticks(FakeCpu::now().0 + HOUR.0);
-        clock.enrol(at, &one, |one: &Waits| &one.0, later);
+        clock.enrol_timer(at, &one, |one: &Waits| &one.0, later);
         self.left.with(at, |left, _| left.0.push((one, clock)));
         Ok(())
     }
@@ -972,10 +981,10 @@ impl Loads<Machine> for Leaver {
         toy.load(cx, what)
     }
 }
+impl Named for Leaver {
+    const NAME: PersonalityName = LEAVER;
+}
 impl Personality<Machine> for Leaver {
-    fn name(&self) -> PersonalityName {
-        LEAVER
-    }
     fn admit(
         &'static self,
         at: &mut At<'_, Top>,
@@ -1630,13 +1639,13 @@ where
         toy.load(cx, &stuck)
     }
 }
+impl<S: Sys> Named for Hoarder<S> {
+    const NAME: PersonalityName = HOARDER;
+}
 impl<S: Sys> Personality<S> for Hoarder<S>
 where
     <S::A as Arch>::Regs: ToyRegs,
 {
-    fn name(&self) -> PersonalityName {
-        HOARDER
-    }
     fn admit(
         &'static self,
         at: &mut At<'_, Top>,
@@ -1828,13 +1837,13 @@ where
         Ok(())
     }
 }
+impl<S: Sys> Named for Sharer<S> {
+    const NAME: PersonalityName = SHARER;
+}
 impl<S: Sys> Personality<S> for Sharer<S>
 where
     <S::A as Arch>::Regs: ToyRegs,
 {
-    fn name(&self) -> PersonalityName {
-        SHARER
-    }
     fn admit(
         &'static self,
         at: &mut At<'_, Top>,

@@ -365,6 +365,7 @@ fn no_memory_for_a_child() {
                             Err(NoChild::NoMemory) => failed += 1,
                             Err(NoChild::NoNumber) => panic!("there are numbers"),
                             Err(NoChild::Signal) => panic!("nobody has sent one"),
+                            Err(NoChild::Killed(_)) => panic!("nobody kills it"),
                         }
                         let numbers = taken(at, first);
                         assert_eq!(numbers, [], "a child that never was has a number");
@@ -2272,14 +2273,18 @@ fn has_threads(at: &mut At<'_, Top>, who: &Member<Fake>, how_many: u32, held_bac
         who.signals.adds_an_entry(at, held_back);
     }
 }
+/// All children of one hold share one budget, and that costs fewer than 900 steps. With a budget for each it would be more than 5,000, about as
+/// long as any hold may be.
+const ONE_BUDGET: u64 = STEPS_IN_ONE_HOLD as u64 / 4;
 /// A parent ends. As many children as one hold takes want a signal then, and each has many threads. All of that has the looks of one
 /// hold together, and all of them have their signal in the end.
 #[test]
 fn a_parents_end_is_short() {
     alone("family::tests::a_parents_end_is_short", || {
-        const WHAT: [(Signal, u32); 9] = [
-            // Just as many as one hold can ask and tell for a single child.
+        const WHAT: [(Signal, u32); 10] = [
+            // About as many as one hold can ask and tell for a single child.
             (Signal::SIGCONT, 19),
+            (Signal::SIGUSR1, 31),
             (Signal::SIGUSR1, 0),
             (Signal::SIGUSR1, 8),
             (Signal::SIGUSR1, 60),
@@ -2300,7 +2305,7 @@ fn a_parents_end_is_short() {
             let (_, steps) =
                 Fake::longest_hold(|| goes(&parent, &mut at.lend(), end_of(parent.pid)));
             assert!(
-                steps <= STEPS_IN_ONE_HOLD.into(),
+                steps <= ONE_BUDGET,
                 "steps in one hold: {steps}, with {signal:?} to {threads} threads more in each child"
             );
             for child in &children {
@@ -2924,7 +2929,7 @@ fn a_walk_finds_a_thread_with_a_new_name() {
             };
             let stop = send(at, signal::Message::of_process_1(STOP, signal::To::Thread(nth)));
             let stopped = signal::Rest::of(None, stop).expect("100 threads take more than a hold");
-            assert!(stopped.finishes(at, &child.signals, signal::others_go_first::<Fake>).is_ok());
+            assert!(stopped.finishes(at, &child.signals, &mut signal::Budget::of_one_hold(), signal::others_go_first::<Fake>).is_ok());
             assert_eq!(child.signals.waiting(at, nth), STOP.into());
             let walk = send(at, signal::Message::of_process_1(CONT, signal::To::Process));
             let rest = signal::Rest::of(None, walk).expect("100 threads take more than a hold");
@@ -2935,7 +2940,7 @@ fn a_walk_finds_a_thread_with_a_new_name() {
             }
             let its = Called::new(pid(tid.get()), nth);
             assert_eq!(child.gives_its_name_unproven(at, &its), Ok(()));
-            assert!(rest.finishes(at, &child.signals, signal::others_go_first::<Fake>).is_ok());
+            assert!(rest.finishes(at, &child.signals, &mut signal::Budget::of_one_hold(), signal::others_go_first::<Fake>).is_ok());
             assert_eq!(first.find(at, tid), None, "its old number is nobody's");
             let waits = child.signals.first_waits_for(at);
             goes(&child, &mut at.lend(), end_of(child.pid));
@@ -4133,7 +4138,7 @@ fn a_threads_end_is_told_in_short_holds() {
             let its = Called::new(pid(50), other);
             let (_, steps) = Fake::longest_hold(|| leaves_alone(at, &parent, &its));
             assert!(
-                steps <= STEPS_IN_ONE_HOLD.into(),
+                steps <= ONE_BUDGET,
                 "steps in one hold: {steps}, as a thread leaves"
             );
             for child in &children {
@@ -5225,9 +5230,15 @@ fn proc_all_rows_reject_reused_process_and_thread() {
 
                 let p_dir = find(at, root, &p_pid.get().to_string()).unwrap().unwrap();
                 let p_stat = find(at, p_dir, "stat").unwrap().unwrap();
+                let p_syscall = find(at, p_dir, "syscall").unwrap().unwrap();
+                assert!(
+                    matches!(read_text(at, p_syscall), Err(FileEnd::Perm)),
+                    "unknown asker must be refused with FileEnd::Perm on live /proc/<pid>/syscall"
+                );
                 let p_task = find(at, p_dir, "task").unwrap().unwrap();
                 let pt_dir = find(at, p_task, &t.get().to_string()).unwrap().unwrap();
                 let pt_stat = find(at, pt_dir, "stat").unwrap().unwrap();
+                let pt_syscall = find(at, pt_dir, "syscall").unwrap().unwrap();
                 let t_dir = find(at, root, &t.get().to_string()).unwrap().unwrap();
                 let t_task = find(at, t_dir, "task").unwrap().unwrap();
                 let tt_dir = find(at, t_task, &t.get().to_string()).unwrap().unwrap();
@@ -5238,9 +5249,11 @@ fn proc_all_rows_reject_reused_process_and_thread() {
                 );
                 let old_p_id = MadeUp::id(&proc, p_dir);
                 let old_p_stat_id = MadeUp::id(&proc, p_stat);
+                let old_p_syscall_id = MadeUp::id(&proc, p_syscall);
                 let old_p_task_id = MadeUp::id(&proc, p_task);
                 let old_pt_dir_id = MadeUp::id(&proc, pt_dir);
                 let old_pt_stat_id = MadeUp::id(&proc, pt_stat);
+                let old_pt_syscall_id = MadeUp::id(&proc, pt_syscall);
 
                 // Upper 32 bits of birth must also affect `FileId` (no silent truncation).
                 let lo = Key::new(
@@ -5273,6 +5286,7 @@ fn proc_all_rows_reject_reused_process_and_thread() {
                 assert_eq!(reused.pid, p_pid, "PID reused");
                 let new_p_dir = find(at, root, &p_pid.get().to_string()).unwrap().unwrap();
                 let new_p_stat = find(at, new_p_dir, "stat").unwrap().unwrap();
+                let new_p_syscall = find(at, new_p_dir, "syscall").unwrap().unwrap();
                 let new_p_task = find(at, new_p_dir, "task").unwrap().unwrap();
                 assert_ne!(
                     old_p_id,
@@ -5285,6 +5299,11 @@ fn proc_all_rows_reject_reused_process_and_thread() {
                     "reused process stat must get a distinct inode number"
                 );
                 assert_ne!(
+                    old_p_syscall_id,
+                    MadeUp::id(&proc, new_p_syscall),
+                    "reused process syscall must get a distinct inode number"
+                );
+                assert_ne!(
                     old_p_task_id,
                     MadeUp::id(&proc, new_p_task),
                     "reused process task has distinct FileId"
@@ -5293,22 +5312,28 @@ fn proc_all_rows_reject_reused_process_and_thread() {
                 let mut po = Portion::new();
                 assert!(matches!(MadeUp::alive(&proc, &mut at.lend(), &by, p_dir, Asks::Stands), Err(FileEnd::Gone)));
                 assert!(matches!(find(at, p_dir, "stat"), Err(FileEnd::Gone)));
+                assert!(matches!(find(at, p_dir, "syscall"), Err(FileEnd::Gone)));
                 assert!(matches!(MadeUp::list(&proc, &mut at.lend(), &by, p_dir, Mark(0), &mut po), Err(FileEnd::Gone)));
                 assert!(matches!(MadeUp::alive(&proc, &mut at.lend(), &by, p_stat, Asks::Stands), Err(FileEnd::Gone)));
                 assert!(matches!(read_text(at, p_stat), Err(FileEnd::Gone)));
+                assert!(matches!(MadeUp::alive(&proc, &mut at.lend(), &by, p_syscall, Asks::Stands), Err(FileEnd::Gone)));
+                assert!(matches!(read_text(at, p_syscall), Err(FileEnd::Gone)));
                 assert!(matches!(MadeUp::alive(&proc, &mut at.lend(), &by, p_task, Asks::Stands), Err(FileEnd::Gone)));
                 assert!(matches!(find(at, p_task, &p_pid.get().to_string()), Err(FileEnd::Gone)));
                 assert!(matches!(MadeUp::list(&proc, &mut at.lend(), &by, p_task, Mark(0), &mut po), Err(FileEnd::Gone)));
                 assert!(matches!(find(at, pt_dir, "stat"), Ok(None)));
+                assert!(matches!(find(at, pt_dir, "syscall"), Ok(None)));
                 assert!(matches!(read_text(at, pt_stat), Err(FileEnd::Gone)));
+                assert!(matches!(read_text(at, pt_syscall), Err(FileEnd::Gone)));
 
-                // Reuse `t`'s TID inside `reused` and verify `task/<tid>` and `task/<tid>/stat` get distinct FileIds.
+                // Reuse `t`'s TID inside `reused` and verify `task/<tid>`, `task/<tid>/stat`, and `task/<tid>/syscall` get distinct FileIds.
                 first.gave_out_last(at, pid(t.get() - 1));
                 let t_again = has_a_thread(at, &reused);
                 assert_eq!(t_again, t, "TID reused inside reused process");
                 let ct_again = enter_named_thread(at, &reused, t_again, b"again");
                 let new_pt_dir = find(at, new_p_task, &t.get().to_string()).unwrap().unwrap();
                 let new_pt_stat = find(at, new_pt_dir, "stat").unwrap().unwrap();
+                let new_pt_syscall = find(at, new_pt_dir, "syscall").unwrap().unwrap();
                 assert_ne!(
                     old_pt_dir_id,
                     MadeUp::id(&proc, new_pt_dir),
@@ -5318,6 +5343,11 @@ fn proc_all_rows_reject_reused_process_and_thread() {
                     old_pt_stat_id,
                     MadeUp::id(&proc, new_pt_stat),
                     "reused thread task/<tid>/stat has distinct FileId"
+                );
+                assert_ne!(
+                    old_pt_syscall_id,
+                    MadeUp::id(&proc, new_pt_syscall),
+                    "reused thread task/<tid>/syscall has distinct FileId"
                 );
                 assert_eq!(reused.thread_goes(&mut at.lend(), &ct_again, Goes::ItAlone), Ok(()));
                 while !reused.sorts(&mut at.lend(), ct_again.row()) {}
@@ -5499,22 +5529,30 @@ fn proc_all_rows_and_questions_matrix() {
 
             let p_dir = find(at, root, &p_pid.get().to_string()).unwrap().unwrap();
             let p_stat = find(at, p_dir, "stat").unwrap().unwrap();
+            let p_syscall = find(at, p_dir, "syscall").unwrap().unwrap();
             let p_task = find(at, p_dir, "task").unwrap().unwrap();
             let pt_dir = find(at, p_task, &t.get().to_string()).unwrap().unwrap();
             let pt_stat = find(at, pt_dir, "stat").unwrap().unwrap();
+            let pt_syscall = find(at, pt_dir, "syscall").unwrap().unwrap();
 
             let check_matrix = |at: &mut At<'_, Top>,
                                 stage: &str,
                                 p_alive: bool,
                                 t_alive: bool| {
-                let cases: [(&str, Key, [bool; 3]); 7] = [
+                let cases: [(&str, Key, [bool; 3]); 9] = [
                     ("root", root, [true, true, true]),
                     ("self", self_link, [true, true, true]),
                     ("pid", p_dir, [p_alive, p_alive, p_alive]),
                     ("pid/stat", p_stat, [p_alive, p_alive, p_alive]),
+                    ("pid/syscall", p_syscall, [p_alive, p_alive, p_alive]),
                     ("pid/task", p_task, [p_alive, p_alive, p_alive]),
                     ("pid/task/tid", pt_dir, [true, t_alive, t_alive]),
                     ("pid/task/tid/stat", pt_stat, [t_alive, t_alive, t_alive]),
+                    (
+                        "pid/task/tid/syscall",
+                        pt_syscall,
+                        [t_alive, t_alive, t_alive],
+                    ),
                 ];
                 let questions = [
                     ("Stands", Asks::Stands),

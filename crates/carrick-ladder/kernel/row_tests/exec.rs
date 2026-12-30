@@ -5,6 +5,7 @@
 //! afterwards, because nothing here is about a load.
 use super::*;
 use carrick_arch::Pages;
+use carrick_kernel::Named;
 use carrick_kernel::Sole;
 use carrick_ladder::toy::{EXIT, PASS, ToyRegs};
 use carrick_mem::Space;
@@ -176,7 +177,7 @@ pub(super) struct Exec {
     processes: Pool<ExecProcess>,
 }
 impl Exec {
-    pub(super) fn new(at: &mut At<'_, Top>) -> Result<Exec, NoMemory> {
+    pub(super) fn new(at: &mut At<'_, Top>) -> Result<Exec, TakeError> {
         let lent = Machine::memory().keep(at, Gate::new(Lent(None)))?;
         LENT.store(ptr::from_ref(lent).cast_mut(), Relaxed);
         Ok(Exec {
@@ -186,10 +187,10 @@ impl Exec {
         })
     }
 }
+impl Named for Exec {
+    const NAME: PersonalityName = EXEC;
+}
 impl Personality<Machine> for Exec {
-    fn name(&self) -> PersonalityName {
-        EXEC
-    }
     fn admit(
         &'static self,
         at: &mut At<'_, Top>,
@@ -357,6 +358,7 @@ impl Pooled for ExecThread {
 impl ThreadRole<Machine> for ExecThread {
     fn load(&self, cx: &mut Cx<'_, Machine>, _: &Launch<Machine>) -> Result<(), StartError> {
         if self.does == Execs::KeepsItsCpu {
+            keeps_no_memory(cx);
             STEP.store(1, Release);
             spin_until(|| STEP.load(Acquire) == 2);
             return Err(StartError::BadProgram);

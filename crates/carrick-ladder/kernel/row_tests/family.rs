@@ -2,6 +2,7 @@
 //! thread runs each.
 use super::*;
 use carrick_kernel::ForkReady;
+use carrick_kernel::Named;
 use carrick_ladder::{
     hoard::{ENOUGH, Free, Hoard, SIZES},
     toy::{EXIT, PASS, ToyRegs},
@@ -356,7 +357,7 @@ impl Kin {
         &'static self,
         at: &mut At<'_, Top>,
         thread: KinThread,
-    ) -> Result<Roles<Machine>, NoMemory> {
+    ) -> Result<Roles<Machine>, TakeError> {
         let process = KinProcess { does: thread.does };
         let process = Ref::new(at, &self.processes, process)?;
         let thread = Ref::new(at, &self.threads, thread)?;
@@ -403,10 +404,10 @@ impl Kin {
         panic!("nobody else has had this CPU")
     }
 }
+impl Named for Kin {
+    const NAME: PersonalityName = KIN;
+}
 impl Personality<Machine> for Kin {
-    fn name(&self) -> PersonalityName {
-        KIN
-    }
     fn admit(
         &'static self,
         at: &mut At<'_, Top>,
@@ -754,6 +755,7 @@ impl ThreadRole<Machine> for KinThread {
     fn load(&self, cx: &mut Cx<'_, Machine>, _: &Launch<Machine>) -> Result<(), StartError> {
         match self.does {
             Kins::KeepsItsCpu => {
+                keeps_no_memory(cx);
                 KEPT.store(true, Release);
                 spin_until(|| !KEEPS.load(Relaxed))
             }

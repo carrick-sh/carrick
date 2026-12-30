@@ -200,9 +200,9 @@ const _: () = {
 unsafe impl Atomics for WallClock {}
 
 impl<N: Shared<u32>, W: Shared<u64>> WallClock<N, W> {
-    /// With other atomics, for a model. They are all 0, as in new memory.
-    #[cfg(test)]
-    pub(crate) fn new(number: fn(u32) -> N, word: fn(u64) -> W) -> WallClock<N, W> {
+    /// With other atomics, for a model, also of another crate. They are all 0, as in new memory.
+    #[doc(hidden)]
+    pub fn new(number: fn(u32) -> N, word: fn(u64) -> W) -> WallClock<N, W> {
         let words = || Words {
             from: word(0),
             before: word(0),

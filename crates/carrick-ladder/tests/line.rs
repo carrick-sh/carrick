@@ -16,9 +16,10 @@ use carrick_elf::{Elf, Segment, SegmentKind};
 use carrick_ladder::{
     programs::{TOY as PROGRAMS, TargetArch, committed_bytes},
     run::{until, watched, within},
-    toy::{AGAIN, TOY},
+    toy::{AGAIN, MAX_CODE, TOY, TOY_WITH_A_CLOCK},
 };
 use carrick_linux::{About, Contents, Gid, Image, Mode, Packer, TreePath, Uid, WallTime};
+use carrick_linux_abi::LINUX;
 use carrick_machine::{CpuCount, GuestRam, HostFacts, KernelFile, RAM_BASE, Start};
 use carrick_oci::{Digest, Limits, Platform, Reference, Step, Store, TreeLimits};
 use carrick_wire::{Count, End, How, KERNEL_NEEDS, PersonalityName, bytes_of, index};
@@ -302,6 +303,33 @@ fn an_image_comes_while_programs_run() {
         assert_eq!(left(&stop(machine)), NOTHING);
     })
 }
+/// Whoever reads the kernel file knows whose programs it runs. The names come from the file itself.
+#[test]
+fn each_name_in_the_note_is_a_personality() {
+    alone(|| {
+        let file = KernelFile::parse(&KERNEL, OURS).expect("a kernel file");
+        let nobody = PersonalityName::of(b"");
+        let names = file.note().personalities;
+        let named: Vec<_> = names.into_iter().filter(|name| *name != nobody).collect();
+        assert_eq!(
+            named,
+            [TOY, TOY_WITH_A_CLOCK, LINUX],
+            "the order of `test_kernel.rs`"
+        );
+        let machine = machine();
+        for personality in named {
+            // Longer than a toy may be, and no program of Linux's.
+            let nothing = LaunchSpec::new(personality, vec![0; MAX_CODE + 1]);
+            let why = machine.run(nothing).expect("a launch").wait();
+            let is_there = matches!(why, Err(Error::NotStarted(StartError::BadProgram)));
+            assert!(
+                is_there,
+                "the kernel file names it, and the kernel has no such personality: {personality:?}, {why:?}"
+            )
+        }
+        assert_eq!(left(&stop(machine)), NOTHING)
+    })
+}
 /// Two launches that fail, each in a part of the kernel of its own. Both programs have two streams.
 fn never_run(machine: &Machine) {
     let nobodys = LaunchSpec {
@@ -309,7 +337,7 @@ fn never_run(machine: &Machine) {
         ..program("toy_hello")
     };
     let too_long = LaunchSpec {
-        payload: vec![0; 257],
+        payload: vec![0; MAX_CODE + 1],
         ..program("toy_hello")
     };
     for (spec, wanted) in [
@@ -473,7 +501,7 @@ fn a_kill_ends_any_program() {
 /// the program hears of its reader's end at the start of a line, with nothing of that gone. With lines of 11 bytes a
 /// part of one would have gone, and that is the answer then, as on any system.
 const LINE: &[u8; 8] = b"forever\n";
-const _: () = assert!(4096 % LINE.len() == 0);
+const _: () = assert!(PAGE.is_multiple_of(LINE.len()));
 /// It prints for ever, or at least more than a pipe and a stream hold. Nobody reads that, and it has [filled](fills) the pipe.
 fn full(machine: &Machine, name: &str) -> (Running, PipeReader) {
     let running = machine.run(LaunchSpec {
@@ -482,33 +510,76 @@ fn full(machine: &Machine, name: &str) -> (Running, PipeReader) {
     });
     let mut running = running.expect("a launch");
     let reader = running.take_stdout().expect("a pipe");
-    fills(machine, &reader);
+    fills(machine, &reader, None);
     (running, reader)
 }
-/// Whoever writes to this pipe has filled it, or has no more to write, and nobody reads. How much a pipe holds is for the host to say, so
-/// this looks how much is in there. Once another program has printed far more than that, and nothing has come in meanwhile, it takes the
-/// pipe for full.
+/// How much is in this pipe.
+fn in_there(reader: &PipeReader) -> usize {
+    let mut len: libc::c_int = 0;
+    // SAFETY: it fills in one number, about a file that is open.
+    let done = unsafe { libc::ioctl(reader.as_raw_fd(), libc::FIONREAD, &raw mut len) };
+    assert_eq!(done, 0, "{}", io::Error::last_os_error());
+    usize::try_from(len).expect("a count")
+}
+/// So much fits into one place of a pipe of Linux's. The kernel's own buffer for a stream is as long.
+const PAGE: usize = 4096;
+/// Whoever writes to this pipe has filled it, or has written `rest`, which is all that is still to come. Nobody reads.
 ///
-/// That's likely, and nobody has said so. Only whoever writes to the pipe can know, and that is the host library, which
-/// tells nobody. If this was wrong, `kill_then_wait_with_unread_output` could find that nothing was cut.
-fn fills(machine: &Machine, reader: &PipeReader) {
-    let in_there = || {
-        let mut len: libc::c_int = 0;
-        // SAFETY: it fills in one number, about a file that is open.
-        let done = unsafe { libc::ioctl(reader.as_raw_fd(), libc::FIONREAD, &raw mut len) };
-        assert_eq!(done, 0, "{}", io::Error::last_os_error());
-        len
+/// **Linux is asked for that: the writing end can't be written to any more.** How many bytes are in there doesn't say it. A pipe has room for
+/// 16 pages, and a write that doesn't fit behind the last bytes begins a new page. So with writes of 3,000 bytes it's full at 48,000 of
+/// 65,536. Once it's full, less than a page fits behind the last bytes, and it stays full until somebody reads.
+#[cfg(target_os = "linux")]
+fn fills(_: &Machine, reader: &PipeReader, rest: Option<usize>) {
+    use std::os::unix::fs::OpenOptionsExt;
+    // The same pipe, and its other end. It never waits, and nobody writes through it.
+    let mut writes = File::options();
+    writes.write(true).custom_flags(libc::O_NONBLOCK);
+    let writes = writes.open(format!("/proc/self/fd/{}", reader.as_raw_fd()));
+    let writes = writes.expect("the other end of a pipe");
+    let has_room = || {
+        let mut asks = libc::pollfd {
+            fd: writes.as_raw_fd(),
+            events: libc::POLLOUT,
+            revents: 0,
+        };
+        // SAFETY: there is one of them.
+        let done = unsafe { libc::poll(&raw mut asks, 1, 0) };
+        assert!(done >= 0, "{}", io::Error::last_os_error());
+        asks.revents & libc::POLLOUT != 0
     };
+    while has_room() && rest != Some(in_there(reader)) {
+        thread::yield_now()
+    }
+}
+/// The same on a Mac, which can't be asked. Once another program has printed far more than a pipe holds, and nothing has come in meanwhile,
+/// this takes the pipe for full. That's likely, and nobody has said so.
+#[cfg(target_os = "macos")]
+fn fills(machine: &Machine, reader: &PipeReader, _: Option<usize>) {
     let mut before = 0;
     loop {
         says(machine, "toy_pages", &pages());
-        let now = in_there();
+        let now = in_there(reader);
         if now > 0 && now == before {
             return;
         }
         before = now;
     }
 }
+/// The machine's only program so far is `toy_endless`, and its pipe is [full](fills). From here on some of what it has written is lost if
+/// nobody reads.
+///
+/// A full pipe takes less than a page more. So once a whole page is on the way, it can't all get in. Each call before the latest has written
+/// its line, and the kernel counts them. A page is also what the kernel's buffer takes before the program has to wait, so it gets there.
+#[cfg(target_os = "linux")]
+fn has_more_than_fits(machine: &Machine, reader: &PipeReader) {
+    let is_written = || (machine.count_so_far(Count::Call) as usize).saturating_sub(1) * LINE.len();
+    while is_written() < in_there(reader) + PAGE {
+        thread::yield_now()
+    }
+}
+/// On a Mac [`fills`] has made it likely.
+#[cfg(target_os = "macos")]
+fn has_more_than_fits(_: &Machine, _: &PipeReader) {}
 /// It waits for a reader who never comes. That's over with the program.
 #[test]
 fn kill_then_wait_with_unread_output() {
@@ -516,6 +587,7 @@ fn kill_then_wait_with_unread_output() {
         for _ in 0..5 {
             let machine = machine();
             let (running, mut reader) = full(&machine, "toy_endless");
+            has_more_than_fits(&machine, &reader);
             running.kill().expect("the kernel hears it");
             assert_eq!(running.wait().expect("it was running"), KILLED);
             let output = running.wait_with_output().expect("it was running");
@@ -563,7 +635,7 @@ fn a_kill_beside_a_reader() {
             let mut got = vec![0; wanted.len() - rest];
             reader.read_exact(&mut got).expect("it writes that much");
             // Meanwhile it writes as much as it can.
-            fills(&machine, &reader);
+            fills(&machine, &reader, Some(rest));
             let stands_still = rest / 2_000 % 2 == 0;
             let (reads, is_reading) = mpsc::channel();
             let (goes_on, may_go_on) = mpsc::channel();

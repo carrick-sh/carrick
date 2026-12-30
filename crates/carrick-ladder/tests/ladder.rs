@@ -9,7 +9,7 @@
 #[path = "../../carrick-kvm/tests/refused/mod.rs"]
 mod refused;
 
-use carrick::{Counts, Machine, Output, Running, System};
+use carrick::{Counts, LaunchSpec, Machine, Output, Running, System};
 use carrick_bare::{HangLimit, build_kernel};
 use carrick_elf::{Elf, Segment, SegmentKind};
 use carrick_ladder::{
@@ -17,6 +17,7 @@ use carrick_ladder::{
     programs::{self, CHILDREN, LINUX, Spec},
     run::{if_it_brings, launch, launch_file, on_carrick, on_linux, watched},
     times::not_timed_yet,
+    toy::TOY,
 };
 use carrick_linux::{Feature, Features};
 use carrick_linux_abi::{
@@ -32,7 +33,7 @@ use std::{
         atomic::{AtomicBool, Ordering::Relaxed},
     },
     thread,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 /// It checks its own laws, and has the toy beside Linux.
@@ -425,6 +426,78 @@ fn a_token_beside_hello() {
         }
         eprintln!("{hellos} programs beside the token")
     })
+}
+/// These read the time from their memory, all at once on two CPUs. Each says itself whether it was right: a sleep is never shorter by the page,
+/// whoever reads it never sees a time before the last one, and a call never answers an earlier one than the page.
+///
+/// `clock` in `tests/jobs` makes each of the situations happen that this may or may not meet. Here it is the kernel for this CPU, with clocks that
+/// run. It takes less than two seconds.
+#[test]
+fn programs_read_the_time_from_their_memory() {
+    const ALL: [(&str, usize); 3] = [("clock_sleeps", 4), ("clock_reads", 2), ("clock_asks", 2)];
+    alone(|| {
+        let machine = machine(2);
+        let all = ALL.iter().flat_map(|&(name, times)| [name].repeat(times));
+        let all: Vec<_> = all.map(|name| (name, start(&machine, name, &[]))).collect();
+        let ends = all
+            .into_iter()
+            .map(|(name, runs)| (name, ends_well(runs).end.code));
+        let wrong: Vec<_> = ends.filter(|(_, code)| *code != 0).collect();
+        assert!(wrong.is_empty(), "the time was wrong for {wrong:?}");
+        let counts = stop(machine);
+        // Each sleep ends at another moment, or at one that it shares with the other three.
+        assert!(count(&counts, Count::ClockPageWritten) >= 250, "{counts:?}");
+        assert_eq!(left(&counts), Out::NOTHING);
+    })
+}
+/// It's alone on its CPU, and makes no call until the page says that 100 ms are over. A program without the page needs no alarm there.
+#[test]
+fn a_loop_waits_for_the_time_in_its_memory() {
+    alone(|| {
+        let counts = life(1, "clock_waits", &[]);
+        assert!(count(&counts, Count::Alarm) > 0, "{counts:?}");
+        let counts = life(1, "toy_hello", &[]);
+        let paid = [Count::Alarm, Count::ClockPageWritten].map(|what| count(&counts, what));
+        assert_eq!(paid, [0; 2], "what a program without the page pays");
+    })
+}
+/// What the alarm costs a program that has the page and computes. The same code runs without the page, by turns. It judges nothing: a person
+/// reads the numbers, on a machine that does nothing else.
+///
+/// `cargo test --locked --release -p carrick-ladder --test ladder -- --ignored --exact what_a_step_costs --nocapture`
+#[test]
+#[ignore = "it measures, and only a quiet machine can say"]
+fn what_a_step_costs() {
+    const PAIRS: usize = 100;
+    let spec = programs::all().find(|spec| spec.name == "clock_counts");
+    let spec = spec.expect("one of ours");
+    let host = programs::TargetArch::host().expect("one of our two CPUs");
+    let code = programs::committed_bytes(spec, host).expect("its file is committed");
+    let machine = machine(1);
+    let took = |launch: LaunchSpec| {
+        let began = Instant::now();
+        let running = machine.run(launch).expect("a launch");
+        assert_eq!(ends_well(running).end.code, 0);
+        began.elapsed()
+    };
+    // One right after the other, because a CPU's own speed changes from second to second.
+    let mut pairs: Vec<_> = (0..PAIRS)
+        .map(|_| {
+            let without = took(LaunchSpec::new(TOY, code.clone()));
+            (without, took(launch(spec, &[])))
+        })
+        .collect();
+    let more = |(without, with): &(Duration, Duration)| with.as_secs_f64() / without.as_secs_f64();
+    pairs.sort_by(|one, other| more(one).total_cmp(&more(other)));
+    let counts = stop(machine);
+    let alarms = count(&counts, Count::Alarm) as f64 / PAIRS as f64;
+    let at = |part: usize| pairs[PAIRS * part / 4];
+    let [low, middle, high] = [1, 2, 3].map(|part| 100.0 * (more(&at(part)) - 1.0));
+    let (without, with) = at(2);
+    println!(
+        "{middle:.2}% more with the page (half of the pairs: {low:.2}% to {high:.2}%), {alarms:.1} alarms a run. The middle pair: {without:?} \
+         without it, {with:?} with it"
+    );
 }
 /// They share this process, and nothing else. A Mac lets each process have only one.
 #[test]

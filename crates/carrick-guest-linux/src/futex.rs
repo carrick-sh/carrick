@@ -14,15 +14,15 @@ use crate::{
 };
 use carrick_arch::{Access, Arch, Refused, Rights, UserOp, UserVa};
 use carrick_kernel::{
-    ContainerNr, Cx, HowMany, Kinds, Moment, Moves, Rack, SleepMark, Sleepers, WALL_CLOCK_ALERT,
-    WakeTwo, Whom,
+    ContainerNr, Cx, GATES, HowMany, Kinds, Moment, Moves, SleepGate, SleepMark, Sleepers,
+    WALL_CLOCK_ALERT, WakeTwo, Whom,
 };
 use carrick_linux_abi::{
     Errno, FutexAmong, FutexBits, FutexChange, FutexCommand, FutexCount, FutexFound, FutexNumber,
     FutexOperation, Pid, TimeSpec,
 };
-use carrick_mem::{AccessError, NoMemory, ObjectPlace, Space, SpaceNr, Sys, TouchError, Whose};
-use carrick_sync::{Alerts, At, Current, Ended, Level, MaySleep, Top, Until};
+use carrick_mem::{AccessError, ObjectPlace, Space, SpaceNr, Sys, TakeError, TouchError, Whose};
+use carrick_sync::{Alerts, At, Current, Ended, MaySleep, Top, Until};
 use carrick_wire::{Ticks, WallDeadline, WallTime, must, wrong};
 use retry::{RetryLook, WaitEnd, finish_plain, finish_rearm};
 
@@ -135,27 +135,18 @@ impl Key {
     }
 }
 
-/// On a stack frame of its own, which is gone again before the next one.
-#[inline(never)]
-fn rack<S: Sys>(at: &mut At<'_, Top>) -> Result<&'static Rack<Key, Bits, S>, NoMemory> {
-    S::memory().keep(at, Rack::empty())
-}
 /// All who sleep at a number, in every container of the machine.
 pub(crate) struct Futexes<S: Sys>(Sleepers<Key, Bits, S>);
 impl<S: Sys> Futexes<S> {
-    pub(crate) fn new(kinds: &Kinds<S>, at: &mut At<'_, Top>) -> Result<Self, NoMemory> {
+    pub(crate) fn new(kinds: &Kinds<S>, at: &mut At<'_, Top>) -> Result<Self, TakeError> {
         let secret = kinds.random(at);
-        Sleepers::new(secret, || rack(at)).map(Futexes)
+        let gates = S::memory().keep_each(at, GATES, SleepGate::empty)?;
+        Ok(Futexes(Sleepers::new(secret, gates)))
     }
-    /// Wakes at most one sleeper (good under any lock above a gate's, and for a thread that ends).
-    pub(crate) fn wake<H: Level>(
-        &self,
-        at: &mut At<'_, H>,
-        key: Key,
-        bits: FutexBits,
-    ) -> FutexFound {
-        let mark = Bits(bits);
-        FutexFound(self.0.wake_one(at, Whom { key, mark }).0)
+    /// Wakes at most one sleeper, for a thread that ends. That one waits here until nobody else walks along the sleepers. It has no lock then.
+    pub(crate) fn wakes_one(&self, at: &mut At<'_, Top>, me: &Current<'_, S>, key: Key) {
+        let mark = Bits(FutexBits::ANY);
+        let _nobody_asks = self.0.wake(at, me, Whom { key, mark }, HowMany::ONE);
     }
 }
 

@@ -1552,7 +1552,7 @@ mod made_up_tests {
         Asker, Attr, FileEnd, FileId, Key, Kind, MadeUp, Mark, More, Mounts, Name, NameBuf,
         Node as RawNode, OwnerBytes, Portion, RowNr, Shown, TreeId, WallTime, Writable,
     };
-    use carrick_mem::{Array, NoMemory, Pool, Pooled, Ref, Sys, as_dyn};
+    use carrick_mem::{Array, Pool, Pooled, Ref, Sys, TakeError, as_dyn};
     use carrick_sync::{At, ChangeL, Drain, Mutex, PositionL, Until};
     use std::num::NonZeroU64;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -1972,7 +1972,7 @@ mod made_up_tests {
             |cx| {
                 let mut shown = Shown::<Fake>::new();
                 shown
-                    .anew(|buf| -> Result<(), NoMemory> {
+                    .anew(|buf| -> Result<(), TakeError> {
                         buf.reserve(cx.at, 20)?;
                         for &b in b"first complete text\n" {
                             buf.push(b).unwrap();
@@ -1984,7 +1984,7 @@ mod made_up_tests {
 
                 // Second refresh makes two page-backed allocations; refuse the second one (From(1)) after writing partial bytes.
                 let (res, _) = Refuse::From(1).during(|| {
-                    shown.anew(|buf| -> Result<(), NoMemory> {
+                    shown.anew(|buf| -> Result<(), TakeError> {
                         buf.reserve(cx.at, 4096)?;
                         for &b in b"partial!" {
                             buf.push(b).unwrap();

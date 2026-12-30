@@ -39,6 +39,7 @@ carrick-kernel.workspace = true
 carrick-linux-abi.workspace = true
 carrick-mem.workspace = true
 carrick-sync.workspace = true
+carrick-toy.workspace = true
 carrick-wire.workspace = true
 
 [target.'cfg(not(target_os = "none"))'.dependencies]
@@ -47,7 +48,10 @@ carrick-cpu-arm64.workspace = true
 carrick-cpu-model.workspace = true
 carrick-cpu-x86.workspace = true
 carrick-hvf.workspace = true
+# For its list of mistakes.
+carrick-inspect.workspace = true
 carrick-kvm.workspace = true
+carrick-look.workspace = true
 carrick.workspace = true
 carrick-linux.workspace = true
 carrick-machine.workspace = true
