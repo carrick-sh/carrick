@@ -69,6 +69,23 @@ carrick_wire::mistakes! {
     APollIsMadeAgain => ["carrick-ladder polls::a_handler_ends_a_poll" says "Poll, with SA_RESTART"];
     /// A handler ends a `poll`, and the list still says what the program had there before.
     ACutPollTellsNothing => ["carrick-ladder polls::a_handler_ends_a_poll" says "Poll, with SA_RESTART"];
+    /// `pselect6` looks at its time before it knows where its signals are. So a program with two mistakes hears of the other one.
+    TheTimeIsReadFirst => ["carrick-ladder cases_that_run_already" says "select-signals: not as on Linux"];
+    /// `select` of an input for what is special there says ENOSYS, because nobody has written how to wait for its end alone.
+    WhatNeverComesIsUnwritten => ["carrick-ladder selects::what_never_comes_holds_nobody_up"
+        says "how it ended"];
+    /// The last reader of a pipe goes, and `select` doesn't put its writing end into the set to read, where Linux has it.
+    WhoeverReadsHearsNoError => ["carrick-ladder selects::a_select_sleeps_until_something_comes" says "the last reader goes"];
+    /// A handler ends a `select`, and its sets are empty then, as `poll`'s list is.
+    ACutSelectEmptiesItsSets => ["carrick-ladder selects::a_handler_ends_a_select" says "23, flags 0"];
+    /// `select` goes by the bits above its first argument too.
+    SelectReadsWholeWords => ["carrick-ladder selects::a_select_goes_by_its_first_argument" says "below 3"];
+    /// `select` hears EBADF of a closed descriptor far above the last one that is open.
+    ASelectLooksPastTheLast => ["carrick-ladder selects::a_select_goes_by_its_first_argument" says "only the first is open"];
+    /// A `select` of hundreds of descriptors never gives way.
+    ALongSelectNeverBreathes => ["carrick-ladder selects::a_long_select_gives_way" says "a long select gives way"];
+    /// Somebody closes a descriptor while a `select` sleeps at it, and that says EBADF at the end.
+    ALaterCloseIsAnError => ["carrick-ladder selects::a_descriptor_goes_while_somebody_selects_it" says "code: 3"];
     /// `FIONREAD` says that nothing of an input is there, however much is.
     AnInputIsNeverCounted => ["carrick-ladder a_program_counts_its_input" says "how often it asks for bytes"];
     /// `ioctl` with `FIONBIO` sets `O_NONBLOCK`, and clears what else `F_SETFL` has set.

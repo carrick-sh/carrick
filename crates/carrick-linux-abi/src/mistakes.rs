@@ -63,6 +63,8 @@ carrick_wire::mistakes! {
         "carrick-ladder sleeping::a_sleep_ends_with_its_tick_and_not_before" says "until: a tick too late"];
     /// `gettimeofday` gives a time with nanoseconds where a program expects microseconds.
     MicrosecondsAreNanoseconds => ["carrick-linux-abi an_older_call_says_less_of_the_same_time" says "999 ns"];
+    /// `select` refuses a second and more in its microseconds, as `ppoll` does with nanoseconds.
+    TooManyMicrosecondsAreNone => ["carrick-ladder selects::the_time_of_a_select_ends_with_its_tick" says "[1, 2000000]"];
     /// Something above the low half of a count says that there are too many records.
     UpperHalfOfACount => ["carrick-guest-linux each_call_counts_its_records_in_its_own_way"
         says "4294967296 pieces at 0xffffffffffffffff"];

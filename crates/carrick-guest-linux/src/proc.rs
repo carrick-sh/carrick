@@ -10,7 +10,7 @@
 //! - Births belong to the process's number and outlive `execve` (including sibling `execve`),
 //!   so an open `/proc/<pid>/...` fd never silently speaks of a stranger if the PID is reused.
 use crate::{
-    family::{Birth, Family, ProcNamed, ProcStat, ProcSyscall},
+    family::{Birth, Family, ProcCommError, ProcNamed, ProcStat, ProcStatus, ProcSyscall},
     linux::LinuxThread,
     node::TextAsker,
 };
@@ -19,7 +19,9 @@ use carrick_files::{
     OwnerBytes, Portion, RowNr, TreeId, WallTime,
 };
 use carrick_kernel::WaitingIn;
-use carrick_linux_abi::{Device, FileSystem, FileSystemKind, Gid, Mode, Owner, Pid, Uid};
+use carrick_linux_abi::{
+    Device, FileSystem, FileSystemKind, Gid, Mode, Owner, Pid, SignalSet, ThreadName, Uid,
+};
 use carrick_mem::{Array, Pooled, Ref, Sys, as_dyn};
 use carrick_sync::{At, ChangeL, Drain};
 use carrick_wire::{must, wrong};
@@ -40,6 +42,10 @@ const ROW_TID_STAT: RowNr = RowNr::new(6);
 const ROW_PID_SYSCALL: RowNr = RowNr::new(7);
 const ROW_TID_SYSCALL: RowNr = RowNr::new(8);
 const ROW_PID_EXE: RowNr = RowNr::new(9);
+const ROW_PID_STATUS: RowNr = RowNr::new(10);
+const ROW_TID_STATUS: RowNr = RowNr::new(11);
+const ROW_PID_COMM: RowNr = RowNr::new(12);
+const ROW_TID_COMM: RowNr = RowNr::new(13);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ProcRow {
@@ -49,10 +55,14 @@ enum ProcRow {
     PidStat,
     PidSyscall,
     PidExe,
+    PidStatus,
+    PidComm,
     Task,
     Tid,
     TidStat,
     TidSyscall,
+    TidStatus,
+    TidComm,
 }
 impl ProcRow {
     fn from_nr(nr: RowNr) -> Option<ProcRow> {
@@ -63,10 +73,14 @@ impl ProcRow {
             ROW_PID_STAT => Some(ProcRow::PidStat),
             ROW_PID_SYSCALL => Some(ProcRow::PidSyscall),
             ROW_PID_EXE => Some(ProcRow::PidExe),
+            ROW_PID_STATUS => Some(ProcRow::PidStatus),
+            ROW_PID_COMM => Some(ProcRow::PidComm),
             ROW_TASK => Some(ProcRow::Task),
             ROW_TID => Some(ProcRow::Tid),
             ROW_TID_STAT => Some(ProcRow::TidStat),
             ROW_TID_SYSCALL => Some(ProcRow::TidSyscall),
+            ROW_TID_STATUS => Some(ProcRow::TidStatus),
+            ROW_TID_COMM => Some(ProcRow::TidComm),
             _ => None,
         }
     }
@@ -163,6 +177,30 @@ fn rows<S: Sys>() -> &'static [Row<S>] {
             rights: Mode(0o120_777),
             is: Is::Link(write_exe_link),
         },
+        Row {
+            name: c"status",
+            above: Some(ROW_PID),
+            rights: Mode(0o100_444),
+            is: Is::File(write_status_row),
+        },
+        Row {
+            name: c"status",
+            above: Some(ROW_TID),
+            rights: Mode(0o100_444),
+            is: Is::File(write_status_row),
+        },
+        Row {
+            name: c"comm",
+            above: Some(ROW_PID),
+            rights: Mode(0o100_644),
+            is: Is::File(write_comm_row),
+        },
+        Row {
+            name: c"comm",
+            above: Some(ROW_TID),
+            rights: Mode(0o100_644),
+            is: Is::File(write_comm_row),
+        },
     ]
 }
 
@@ -255,6 +293,8 @@ impl<S: Sys> Proc<S> {
                 | ProcRow::PidStat
                 | ProcRow::PidSyscall
                 | ProcRow::PidExe
+                | ProcRow::PidStatus
+                | ProcRow::PidComm
                 | ProcRow::Task,
                 Asks::Stands | Asks::Named | Asks::Used,
             ) => {
@@ -274,7 +314,10 @@ impl<S: Sys> Proc<S> {
                 self.check_entity(at, target)
             }
             (ProcRow::Tid, Asks::Used)
-            | (ProcRow::TidStat | ProcRow::TidSyscall, Asks::Stands | Asks::Named | Asks::Used) => {
+            | (
+                ProcRow::TidStat | ProcRow::TidSyscall | ProcRow::TidStatus | ProcRow::TidComm,
+                Asks::Stands | Asks::Named | Asks::Used,
+            ) => {
                 self.check_outer_for_mistake(at, key)?;
                 let target = key.inside().ok_or(FileEnd::Gone)?;
                 self.check_entity(at, target)
@@ -305,7 +348,9 @@ fn file_nr(key: Key) -> u64 {
     let mix_named = |named: Named| {
         let use_nr = match key.row {
             ROW_TASK => wrong!(TaskFileNrUsesNumber),
-            ROW_TID | ROW_TID_STAT | ROW_TID_SYSCALL => wrong!(TaskTidFileNrUsesNumber),
+            ROW_TID | ROW_TID_STAT | ROW_TID_SYSCALL | ROW_TID_STATUS | ROW_TID_COMM => {
+                wrong!(TaskTidFileNrUsesNumber)
+            }
             _ => false,
         };
         if use_nr {
@@ -600,6 +645,67 @@ impl<S: Sys> MadeUp<S> for Proc<S> {
             Is::Folder | Is::Threads | Is::Processes => Err(FileEnd::OtherKind),
         }
     }
+    fn write_limit(&self, key: Key) -> Option<usize> {
+        let row = ProcRow::from_nr(key.row)?;
+        match row {
+            ProcRow::PidComm | ProcRow::TidComm => Some(ThreadName::LONGEST),
+            ProcRow::Root
+            | ProcRow::SelfLink
+            | ProcRow::Pid
+            | ProcRow::PidStat
+            | ProcRow::PidSyscall
+            | ProcRow::PidStatus
+            | ProcRow::Task
+            | ProcRow::Tid
+            | ProcRow::TidStat
+            | ProcRow::TidSyscall
+            | ProcRow::PidExe
+            | ProcRow::TidStatus => None,
+        }
+    }
+    fn write(
+        &self,
+        at: &mut At<'_, Drain>,
+        by: &Asker<'_, S>,
+        key: Key,
+        bytes: &[u8],
+    ) -> Result<(), FileEnd> {
+        let row = ProcRow::from_nr(key.row).ok_or(FileEnd::Gone)?;
+        match row {
+            ProcRow::PidComm | ProcRow::TidComm => {
+                let target = Self::target_of(key)?;
+                self.check_outer_for_mistake(at, key)?;
+                let Some(thread) = by.who.downcast_ref::<LinuxThread<S>>() else {
+                    return Err(FileEnd::OtherKind);
+                };
+                if !thread.process.family.member.same_family(&self.family) {
+                    return Err(FileEnd::OtherKind);
+                }
+                let asker_pid = thread.process.family.member.pid();
+                let name = ThreadName::new(bytes);
+                match self
+                    .family
+                    .proc_set_comm(at, asker_pid, to_proc(target), name)
+                {
+                    Ok(()) => Ok(()),
+                    Err(ProcCommError::OtherProcess) => Err(FileEnd::OtherKind),
+                    Err(ProcCommError::Gone) => Err(FileEnd::Gone),
+                }
+            }
+            ProcRow::Root
+            | ProcRow::SelfLink
+            | ProcRow::Pid
+            | ProcRow::PidStat
+            | ProcRow::PidSyscall
+            | ProcRow::PidStatus
+            | ProcRow::Task
+            | ProcRow::Tid
+            | ProcRow::TidStat
+            | ProcRow::TidSyscall
+            | ProcRow::PidExe
+            | ProcRow::TidStatus => Err(FileEnd::OtherKind),
+        }
+    }
 }
 
 /// Bare: generated symlink target bytes.
@@ -679,6 +785,163 @@ fn write_stat_row<S: Sys>(
         return Err(FileEnd::Gone);
     };
     write_stat(at, &snap, to)
+}
+
+/// Bare: generated `/proc/<pid>/status` or `/proc/<pid>/task/<tid>/status` bytes.
+fn write_status_row<S: Sys>(
+    proc: &Proc<S>,
+    at: &mut At<'_, ChangeL>,
+    _by: &Asker<'_, S>,
+    key: Key,
+    to: &mut Array<u8, S>,
+) -> Result<(), FileEnd> {
+    let target = Proc::<S>::target_of(key)?;
+    if wrong!(TaskRowChecksOuterToo)
+        && key.inside().is_some()
+        && let Some(outer) = key.of()
+        && !proc
+            .family
+            .proc_check_named(&mut at.lend::<Drain>(), to_proc(outer))
+    {
+        return Err(FileEnd::Gone);
+    }
+    let Some(snap) = proc
+        .family
+        .proc_status(&mut at.lend::<Drain>(), to_proc(target))
+    else {
+        return Err(FileEnd::Gone);
+    };
+    write_status(at, &snap, to)
+}
+
+/// Bare: generated `/proc/<pid>/comm` or `/proc/<pid>/task/<tid>/comm` bytes.
+fn write_comm_row<S: Sys>(
+    proc: &Proc<S>,
+    at: &mut At<'_, ChangeL>,
+    _by: &Asker<'_, S>,
+    key: Key,
+    to: &mut Array<u8, S>,
+) -> Result<(), FileEnd> {
+    let target = Proc::<S>::target_of(key)?;
+    if wrong!(TaskRowChecksOuterToo)
+        && key.inside().is_some()
+        && let Some(outer) = key.of()
+        && !proc
+            .family
+            .proc_check_named(&mut at.lend::<Drain>(), to_proc(outer))
+    {
+        return Err(FileEnd::Gone);
+    }
+    let Some(snap) = proc
+        .family
+        .proc_stat(&mut at.lend::<Drain>(), to_proc(target))
+    else {
+        return Err(FileEnd::Gone);
+    };
+    push_bytes(at, to, snap.name.bytes())?;
+    push_bytes(at, to, b"\n")
+}
+
+/// Formats the implemented fields of proc_pid_status(5) without holding any spinlock.
+///
+/// Bare: generated `/proc/.../status` bytes.
+fn write_status<S: Sys>(
+    at: &mut At<'_, ChangeL>,
+    snap: &ProcStatus,
+    to: &mut Array<u8, S>,
+) -> Result<(), FileEnd> {
+    write_status_head(at, snap, to)?;
+    write_status_masks(at, snap, to)
+}
+
+/// Bare: generated `/proc/.../status` header fields.
+#[inline(never)]
+fn write_status_head<S: Sys>(
+    at: &mut At<'_, ChangeL>,
+    snap: &ProcStatus,
+    to: &mut Array<u8, S>,
+) -> Result<(), FileEnd> {
+    let mut num = [0u8; 16];
+    let state_text: &[u8] = match snap.state {
+        crate::family::ThreadState::Running => b"R (running)",
+        crate::family::ThreadState::Sleeping => b"S (sleeping)",
+        crate::family::ThreadState::Zombie => b"Z (zombie)",
+    };
+    push_bytes(at, to, b"Name:\t")?;
+    if wrong!(ProcStatusRawName) {
+        push_bytes(at, to, snap.name.bytes())?;
+    } else {
+        for &b in snap.name.bytes() {
+            match b {
+                b'\n' => push_bytes(at, to, b"\\n")?,
+                b'\\' => push_bytes(at, to, b"\\\\")?,
+                other => push_bytes(at, to, &[other])?,
+            }
+        }
+    }
+    push_bytes(at, to, b"\nState:\t")?;
+    push_bytes(at, to, state_text)?;
+    push_bytes(at, to, b"\nTgid:\t")?;
+    push_bytes(at, to, format_u32(snap.tgid.get(), &mut num))?;
+    push_bytes(at, to, b"\nPid:\t")?;
+    push_bytes(at, to, format_u32(snap.tid.get(), &mut num))?;
+    push_bytes(at, to, b"\nPPid:\t")?;
+    push_bytes(at, to, format_u32(snap.ppid.map_or(0, Pid::get), &mut num))?;
+    push_bytes(at, to, b"\nThreads:\t")?;
+    push_bytes(at, to, format_u32(snap.num_threads, &mut num))
+}
+
+/// Bare: generated `/proc/.../status` signal mask fields.
+#[inline(never)]
+fn write_status_masks<S: Sys>(
+    at: &mut At<'_, ChangeL>,
+    snap: &ProcStatus,
+    to: &mut Array<u8, S>,
+) -> Result<(), FileEnd> {
+    let zero = SignalSet::EMPTY;
+    let (sig_pnd, shd_pnd) = if wrong!(ProcStatusSwapsThreadAndSharedPending) {
+        (snap.shd_pnd, snap.sig_pnd)
+    } else {
+        (snap.sig_pnd, snap.shd_pnd)
+    };
+    let masks = if wrong!(ProcStatusOmitsSignalMasks) {
+        [
+            (&b"\nSigPnd:\t"[..], zero),
+            (b"\nShdPnd:\t", zero),
+            (b"\nSigBlk:\t", zero),
+            (b"\nSigIgn:\t", zero),
+            (b"\nSigCgt:\t", zero),
+        ]
+    } else {
+        [
+            (&b"\nSigPnd:\t"[..], sig_pnd),
+            (b"\nShdPnd:\t", shd_pnd),
+            (b"\nSigBlk:\t", snap.sig_blk),
+            (b"\nSigIgn:\t", snap.sig_ign),
+            (b"\nSigCgt:\t", snap.sig_cgt),
+        ]
+    };
+    for (label, set) in masks {
+        push_bytes(at, to, label)?;
+        let hex = format_hex16(set.bits());
+        push_bytes(at, to, &hex)?;
+    }
+    push_bytes(at, to, b"\n")
+}
+
+/// Bare: 16-character lowercase hex string for a 64-bit signal mask.
+fn format_hex16(value: u64) -> [u8; 16] {
+    let mut out = [b'0'; 16];
+    for (i, slot) in out.iter_mut().enumerate() {
+        let shift = (15usize.saturating_sub(i)).saturating_mul(4);
+        let nibble = ((value >> shift) & 0xf) as u8;
+        *slot = if nibble < 10 {
+            b'0'.saturating_add(nibble)
+        } else {
+            b'a'.saturating_add(nibble.saturating_sub(10))
+        };
+    }
+    out
 }
 
 /// Bare: generated `/proc/<pid>/syscall` or `/proc/<pid>/task/<tid>/syscall` bytes.

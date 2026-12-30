@@ -254,8 +254,10 @@ enum Person<S: Sys> {
         parent: Option<Pid>,
         belongs: Belongs,
         about: Ref<About<S>>,
-        /// Leader's name at exit, for `/proc/<pid>/stat`.
+        /// Leader's name at exit, for `/proc/<pid>/stat` and `/proc/<pid>/status`.
         name: ThreadName,
+        /// Leader's five signal masks at exit, for `/proc/<pid>/status`.
+        masks: signal::SignalMasks,
         /// How long it has worked, for whoever asks for its clock.
         worked: Used,
         /// Its first thread could run there: sched_getaffinity(2).
@@ -813,19 +815,14 @@ impl<S: Sys> Known<S> {
             }
         }
     }
-    /// It has ended, and its parent hears of that in this same hold. If its `heir` has got its children, that one finds them from now
-    /// on. Drop what comes back once the lock is open.
-    #[must_use]
-    fn loses(
-        &mut self,
+    /// Turns a living `person` into `Person::Left` and returns what the caller needs to notify.
+    #[inline(never)]
+    fn take_living(
+        person: &mut Person<S>,
         at: &mut At<'_, FamilyL>,
-        pid: Pid,
         how: Status,
-        heir: Option<Pid>,
-        (budget, unfinished): (&mut signal::Budget<S>, &mut Unfinished<S>),
-    ) -> Person<S> {
-        let person = &mut must(self.people.get_mut(&pid), "nobody knows who leaves").person;
-        let (parent, belongs, about, (the_rest, over, worked), ran_on, name, _kept_list) =
+    ) -> (Person<S>, Option<Pid>, Orphans, Option<Sender>, Over) {
+        let (parent, belongs, about, (the_rest, over, worked), ran_on, (name, masks), _kept_list) =
             match person {
                 Person::Lives {
                     parent,
@@ -851,7 +848,7 @@ impl<S: Sys> Known<S> {
                         member.about.clone(),
                         the_rest,
                         member.signals.the_first_ran_on(at),
-                        member.signals.first_name(at, *main),
+                        member.signals.first_status(at, *main),
                         *robust_list,
                     )
                 }
@@ -869,6 +866,7 @@ impl<S: Sys> Known<S> {
             belongs,
             about,
             name,
+            masks,
             worked,
             ran_on,
             #[cfg(carrick_planted)]
@@ -879,6 +877,21 @@ impl<S: Sys> Known<S> {
             },
         };
         let gone = mem::replace(person, left);
+        (gone, parent, wish, the_rest, over)
+    }
+    /// It has ended, and its parent hears of that in this same hold. If its `heir` has got its children, that one finds them from now
+    /// on. Drop what comes back once the lock is open.
+    #[must_use]
+    fn loses(
+        &mut self,
+        at: &mut At<'_, FamilyL>,
+        pid: Pid,
+        how: Status,
+        heir: Option<Pid>,
+        (budget, unfinished): (&mut signal::Budget<S>, &mut Unfinished<S>),
+    ) -> Person<S> {
+        let person = &mut must(self.people.get_mut(&pid), "nobody knows who leaves").person;
+        let (gone, parent, wish, the_rest, over) = Self::take_living(person, at, how);
         if !wrong!(WhoHasLeftStillWants) {
             self.hears_a_wish(pid, wish, Orphans::GoOn)
         }
@@ -1154,8 +1167,7 @@ impl<S: Sys> Known<S> {
             let is_first = self.leaving.is_none();
             let has_children = !who.children.with(at, |all, _| all.is_empty());
             if !has_children && (is_first || wrong!(AnEndOvertakesAnother)) {
-                let does = (&mut signal::Budget::of_one_hold(), &mut hold.unfinished);
-                hold.gone.0 = Some(self.loses(at, who.pid, how, None, does));
+                self.leaves_alone(at, who.pid, how, &mut hold);
                 return hold;
             }
             if has_children && (is_first || wrong!(TwoLeaveAtOnce)) {
@@ -1170,6 +1182,18 @@ impl<S: Sys> Known<S> {
         }
         self.goes_on(at, who, &mut hold);
         hold
+    }
+    /// It has no children, and nobody else is leaving. Separate so `leaves` keeps its own stack small.
+    #[inline(never)]
+    fn leaves_alone(
+        &mut self,
+        at: &mut At<'_, FamilyL>,
+        pid: Pid,
+        how: Status,
+        hold: &mut AHold<S>,
+    ) {
+        let does = (&mut signal::Budget::of_one_hold(), &mut hold.unfinished);
+        hold.gone.0 = Some(self.loses(at, pid, how, None, does));
     }
     /// It has children, and nobody else is leaving. A function of its own, so that its caller has no room for this on its stack.
     #[inline(never)]
@@ -4665,6 +4689,32 @@ pub(crate) struct ProcStat {
     pub(crate) num_threads: u32,
 }
 
+/// Read-only snapshot of one process or thread for `/proc/.../status`.
+#[derive(Clone, Copy)]
+pub(crate) struct ProcStatus {
+    pub(crate) tgid: Pid,
+    pub(crate) tid: Tid,
+    pub(crate) ppid: Option<Pid>,
+    pub(crate) name: ThreadName,
+    pub(crate) state: ThreadState,
+    /// Bare: count of threads in this process.
+    pub(crate) num_threads: u32,
+    pub(crate) sig_pnd: carrick_linux_abi::SignalSet,
+    pub(crate) shd_pnd: carrick_linux_abi::SignalSet,
+    pub(crate) sig_blk: carrick_linux_abi::SignalSet,
+    pub(crate) sig_ign: carrick_linux_abi::SignalSet,
+    pub(crate) sig_cgt: carrick_linux_abi::SignalSet,
+}
+
+/// Why writing `/proc/<pid>/comm` or `/proc/<pid>/task/<tid>/comm` was refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ProcCommError {
+    /// Target belongs to a different process (`EINVAL`).
+    OtherProcess,
+    /// Target thread or process has exited (`ESRCH`).
+    Gone,
+}
+
 /// Monotonic birth sequence number never given out twice to a process or thread.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Birth(NonZeroU64);
@@ -4947,6 +4997,134 @@ impl<S: Sys> Family<S> {
                     }
                 }
                 Person::Comes | Person::Thread { .. } | Person::OnlyAName(_) => None,
+            }
+        })
+    }
+
+    /// Single-hold snapshot of `target` for `/proc/.../status` under `FamilyL -> SignalsL`
+    /// (or `FamilyL` alone for a zombie). Never wakes, stops, or waits for any thread.
+    pub(crate) fn proc_status(
+        &self,
+        at: &mut At<'_, Drain>,
+        target: ProcNamed,
+    ) -> Option<ProcStatus> {
+        self.known.with(at, |known, at| {
+            let checked = known.check_named(target)?;
+            match &checked.owner.person {
+                Person::Left {
+                    parent,
+                    name,
+                    masks,
+                    ..
+                } => {
+                    if !checked.is_leader {
+                        return None;
+                    }
+                    let masks = if wrong!(ProcStatusZombieZeroMasks) {
+                        signal::SignalMasks::EMPTY
+                    } else {
+                        *masks
+                    };
+                    Some(ProcStatus {
+                        tgid: checked.owner_pid,
+                        tid: checked.tid,
+                        ppid: *parent,
+                        name: *name,
+                        state: ThreadState::Zombie,
+                        num_threads: 1,
+                        sig_pnd: masks.sig_pnd,
+                        shd_pnd: masks.shd_pnd,
+                        sig_blk: masks.sig_blk,
+                        sig_ign: masks.sig_ign,
+                        sig_cgt: masks.sig_cgt,
+                    })
+                }
+                Person::Lives {
+                    member,
+                    parent,
+                    main,
+                    ..
+                } => {
+                    let nth = checked.nth.unwrap_or(*main);
+                    if let Some(ts) = member.signals.proc_thread_status(at, nth, *main) {
+                        let state = if ts.waiting {
+                            ThreadState::Sleeping
+                        } else {
+                            ThreadState::Running
+                        };
+                        Some(ProcStatus {
+                            tgid: checked.owner_pid,
+                            tid: checked.tid,
+                            ppid: *parent,
+                            name: ts.name,
+                            state,
+                            num_threads: ts.threads,
+                            sig_pnd: ts.masks.sig_pnd,
+                            shd_pnd: ts.masks.shd_pnd,
+                            sig_blk: ts.masks.sig_blk,
+                            sig_ign: ts.masks.sig_ign,
+                            sig_cgt: ts.masks.sig_cgt,
+                        })
+                    } else if checked.is_leader {
+                        let ts = member.signals.exited_leader_status(at);
+                        Some(ProcStatus {
+                            tgid: checked.owner_pid,
+                            tid: checked.tid,
+                            ppid: *parent,
+                            name: ts.name,
+                            state: ThreadState::Zombie,
+                            num_threads: ts.threads,
+                            sig_pnd: ts.masks.sig_pnd,
+                            shd_pnd: ts.masks.shd_pnd,
+                            sig_blk: ts.masks.sig_blk,
+                            sig_ign: ts.masks.sig_ign,
+                            sig_cgt: ts.masks.sig_cgt,
+                        })
+                    } else {
+                        None
+                    }
+                }
+                Person::Comes | Person::Thread { .. } | Person::OnlyAName(_) => None,
+            }
+        })
+    }
+
+    /// Updates a thread's name via `/proc/<pid>/comm` or `/proc/<pid>/task/<tid>/comm`,
+    /// including an exited leader while sibling threads still live. Only threads of the same
+    /// process may write (`ProcCommError::OtherProcess` -> `EINVAL`); an exited non-leader
+    /// thread or exited process returns `ProcCommError::Gone` (`ESRCH`).
+    pub(crate) fn proc_set_comm(
+        &self,
+        at: &mut At<'_, Drain>,
+        asker_pid: Pid,
+        target: ProcNamed,
+        name: ThreadName,
+    ) -> Result<(), ProcCommError> {
+        self.known.with(at, |known, at| {
+            let Some(checked) = known.check_named(target) else {
+                return Err(ProcCommError::Gone);
+            };
+            if checked.owner_pid != asker_pid && !wrong!(ProcCommAllowsOtherProcess) {
+                return Err(ProcCommError::OtherProcess);
+            }
+            match &checked.owner.person {
+                Person::Lives { member, main, .. } => {
+                    let nth = checked.nth.unwrap_or(*main);
+                    let numbered = if checked.is_leader {
+                        signal::Numbered::AsItsProcess
+                    } else {
+                        signal::Numbered::ByItself
+                    };
+                    if member.signals.set_thread_name(at, nth, numbered, name) {
+                        Ok(())
+                    } else {
+                        Err(ProcCommError::Gone)
+                    }
+                }
+                Person::Left { .. }
+                | Person::Comes
+                | Person::Thread { .. }
+                | Person::OnlyAName(_) => Err(ProcCommError::Gone),
             }
         })
     }

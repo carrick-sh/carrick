@@ -6581,22 +6581,28 @@ fn proc_all_rows_and_questions_matrix() {
             let p_stat = find(at, p_dir, "stat").unwrap().unwrap();
             let p_syscall = find(at, p_dir, "syscall").unwrap().unwrap();
             let p_exe = find(at, p_dir, "exe").unwrap().unwrap();
+            let p_status = find(at, p_dir, "status").unwrap().unwrap();
+            let p_comm = find(at, p_dir, "comm").unwrap().unwrap();
             let p_task = find(at, p_dir, "task").unwrap().unwrap();
             let pt_dir = find(at, p_task, &t.get().to_string()).unwrap().unwrap();
             let pt_stat = find(at, pt_dir, "stat").unwrap().unwrap();
             let pt_syscall = find(at, pt_dir, "syscall").unwrap().unwrap();
+            let pt_status = find(at, pt_dir, "status").unwrap().unwrap();
+            let pt_comm = find(at, pt_dir, "comm").unwrap().unwrap();
 
             let check_matrix = |at: &mut At<'_, Top>,
                                 stage: &str,
                                 p_alive: bool,
                                 t_alive: bool| {
-                let cases: [(&str, Key, [bool; 3]); 10] = [
+                let cases: [(&str, Key, [bool; 3]); 14] = [
                     ("root", root, [true, true, true]),
                     ("self", self_link, [true, true, true]),
                     ("pid", p_dir, [p_alive, p_alive, p_alive]),
                     ("pid/stat", p_stat, [p_alive, p_alive, p_alive]),
                     ("pid/syscall", p_syscall, [p_alive, p_alive, p_alive]),
                     ("pid/exe", p_exe, [p_alive, p_alive, p_alive]),
+                    ("pid/status", p_status, [p_alive, p_alive, p_alive]),
+                    ("pid/comm", p_comm, [p_alive, p_alive, p_alive]),
                     ("pid/task", p_task, [p_alive, p_alive, p_alive]),
                     ("pid/task/tid", pt_dir, [true, t_alive, t_alive]),
                     ("pid/task/tid/stat", pt_stat, [t_alive, t_alive, t_alive]),
@@ -6605,6 +6611,8 @@ fn proc_all_rows_and_questions_matrix() {
                         pt_syscall,
                         [t_alive, t_alive, t_alive],
                     ),
+                    ("pid/task/tid/status", pt_status, [t_alive, t_alive, t_alive]),
+                    ("pid/task/tid/comm", pt_comm, [t_alive, t_alive, t_alive]),
                 ];
                 let questions = [
                     ("Stands", Asks::Stands),
