@@ -9,7 +9,7 @@ use carrick_bare::HangLimit;
 use carrick_ladder::{
     native::compare_run,
     programs::named,
-    run::{launch, on_carrick, on_linux, watched},
+    run::{ANSWERS, launch, on_carrick, on_linux, watched},
 };
 use carrick_linux::Features;
 use kernel_file::{LEAF, OF_LINUX, OF_TOY, build, build_with, only_the_toy};
@@ -37,7 +37,9 @@ fn a_kernel_file_from_elsewhere_runs() {
         let did = on_carrick(&machine, Features::default(), hello).expect("it runs");
         let record = on_linux(hello);
         compare_run(&record, &record.kernel, &did).expect("as on Linux");
-        machine.shutdown(Duration::ZERO).expect("every CPU halts")
+        machine
+            .shutdown(Duration::ZERO, ANSWERS.time())
+            .expect("every CPU halts")
     })
 }
 
@@ -58,6 +60,8 @@ fn a_kernel_file_without_linux_runs() {
         let output = running.expect("a launch").wait_with_output();
         let output = output.expect("it ends");
         assert_eq!(output.stdout.bytes, b"hello from toy\n", "what it prints");
-        machine.shutdown(Duration::ZERO).expect("every CPU halts")
+        machine
+            .shutdown(Duration::ZERO, ANSWERS.time())
+            .expect("every CPU halts")
     })
 }

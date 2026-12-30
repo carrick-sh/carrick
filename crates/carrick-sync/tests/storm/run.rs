@@ -132,6 +132,7 @@ unsafe impl<const SHIPS: bool> Platform for Os<SHIPS> {
     }
     /// Somebody ticks every clock all the time.
     fn time_was_set(_: &Timers<Self>, _: AlarmIs) {}
+    fn pauses_in_a_wait(_: &mut At<'_, Top>) {}
     fn try_again(tries: u32) -> bool {
         std::hint::spin_loop();
         tries < 50
