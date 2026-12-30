@@ -5,13 +5,11 @@
 //! proc_pid_status(5).
 //!
 //! Asks real Linux about:
-//! - mode, size, EOF, and lseek(0) re-read on `/proc/self/status`
-//! - `Name`, `State`, `Tgid`, `Pid`, `PPid`, `Threads` on self, a sleeping sibling thread
-//!   (via `/proc/self/task/<tid>/status` and `/proc/<tid>/status`), and a zombie child
-//! - `SigPnd`, `ShdPnd`, `SigBlk`, `SigIgn`, `SigCgt` for known test signals (`SIGUSR1`, `SIGUSR2`, `SIGALRM`)
-//! - `SigBlk` while a sibling thread sleeps in `rt_sigtimedwait(2)` waiting for `SIGUSR1` while
-//!   both `SIGUSR1` and `SIGUSR2` are blocked
-//! - `ENOENT` after a sibling thread ends and after a child is reaped
+//! - `proc_status`: mode, size, EOF, lseek(0), `Name`, `State`, `Tgid`, `Pid`, `PPid`, `Threads`,
+//!   `SigPnd`, `ShdPnd`, `SigBlk`, `SigIgn`, `SigCgt` on self, a sleeping sibling thread, and a
+//!   zombie child, plus `ENOENT` after exit/reap.
+//! - `proc_status sigtimedwait`: `SigBlk` while a sibling thread sleeps in `rt_sigtimedwait(2)`
+//!   waiting for `SIGUSR1` while both `SIGUSR1` and `SIGUSR2` are blocked.
 
 use core::{
     ffi::CStr,
@@ -297,7 +295,50 @@ fn make_pipe() -> [u64; 2] {
     [u64::from(fds[0]), u64::from(fds[1])]
 }
 
-fn main(_: Start) {
+fn main(start: Start) {
+    match start.part {
+        b"" => check_basic(),
+        b"sigtimedwait" => check_sigtimedwait(),
+        _ => no_such_part(),
+    }
+    exit(0);
+}
+
+fn check_sigtimedwait() {
+    let pid = must(call(GETPID, []));
+    let mut buf = [0u8; 4096];
+    title(b"rt_sigtimedwait SigBlk");
+    let tw_ctx = TimedWaitCtx {
+        tid: AtomicU64::new(0),
+        ready: AtomicU32::new(0),
+        result: AtomicU64::new(0),
+    };
+    let _ = must(clone_does(
+        A_THREAD,
+        [0, 0, 0],
+        sigtimedwait_sibling,
+        &raw const tw_ctx as u64,
+    ));
+    while tw_ctx.ready.load(Ordering::Acquire) == 0 {
+        must(call(SCHED_YIELD, []));
+    }
+    let tw_tid = tw_ctx.tid.load(Ordering::Acquire);
+    wait_sleeps_in(pid, tw_tid, RT_SIGTIMEDWAIT);
+    let tw_path = path_task_status(pid, tw_tid);
+    let n = must(read_file(tw_path.as_cstr(), &mut buf)) as usize;
+    let content = &buf[..n];
+    say_field_text(b"  ", content, b"Name:\t");
+    say_field_text(b"  ", content, b"State:\t");
+    say_field_hex_masked(b"  ", content, b"SigBlk:\t", only(SIGUSR1) | only(SIGUSR2));
+    must(call(TGKILL, [pid, tw_tid, SIGUSR1]));
+    wait_gone(tw_path.as_cstr());
+    say(
+        b"  rt_sigtimedwait ret ",
+        tw_ctx.result.load(Ordering::Acquire) as i64,
+    );
+}
+
+fn check_basic() {
     let pid = must(call(GETPID, []));
     must(call(
         PRCTL,
@@ -347,54 +388,15 @@ fn main(_: Start) {
     say_field_hex_masked(b"  ", content, b"SigIgn:\t", OUR_SIGNALS);
     say_field_hex_masked(b"  ", content, b"SigCgt:\t", OUR_SIGNALS);
 
-    // Drain pending signals before spawning threads.
-    let ts0 = Timespec { sec: 0, nsec: 0 };
-    let mut drain = only(SIGUSR2);
-    let _ = call(
-        RT_SIGTIMEDWAIT,
-        [&raw const drain as u64, 0, &raw const ts0 as u64, SET_LEN],
-    );
-    drain = only(SIGALRM);
-    let _ = call(
-        RT_SIGTIMEDWAIT,
-        [&raw const drain as u64, 0, &raw const ts0 as u64, SET_LEN],
-    );
+    // Discard pending signals by setting SIG_IGN before unblocking, without needing rt_sigtimedwait.
+    Action::plain(IGNORE).set(SIGUSR2);
+    Action::plain(IGNORE).set(SIGALRM);
     block_only(NONE_AT_ALL);
     Action::plain(DEFAULT).set(SIGUSR1);
     Action::plain(DEFAULT).set(SIGUSR2);
+    Action::plain(DEFAULT).set(SIGALRM);
 
-    // 3. Sibling thread sleeping in rt_sigtimedwait: check SigBlk while waiting.
-    title(b"rt_sigtimedwait SigBlk");
-    let tw_ctx = TimedWaitCtx {
-        tid: AtomicU64::new(0),
-        ready: AtomicU32::new(0),
-        result: AtomicU64::new(0),
-    };
-    let _ = must(clone_does(
-        A_THREAD,
-        [0, 0, 0],
-        sigtimedwait_sibling,
-        &raw const tw_ctx as u64,
-    ));
-    while tw_ctx.ready.load(Ordering::Acquire) == 0 {
-        must(call(SCHED_YIELD, []));
-    }
-    let tw_tid = tw_ctx.tid.load(Ordering::Acquire);
-    wait_sleeps_in(pid, tw_tid, RT_SIGTIMEDWAIT);
-    let tw_path = path_task_status(pid, tw_tid);
-    let n = must(read_file(tw_path.as_cstr(), &mut buf)) as usize;
-    let content = &buf[..n];
-    say_field_text(b"  ", content, b"Name:\t");
-    say_field_text(b"  ", content, b"State:\t");
-    say_field_hex_masked(b"  ", content, b"SigBlk:\t", only(SIGUSR1) | only(SIGUSR2));
-    must(call(TGKILL, [pid, tw_tid, SIGUSR1]));
-    wait_gone(tw_path.as_cstr());
-    say(
-        b"  rt_sigtimedwait ret ",
-        tw_ctx.result.load(Ordering::Acquire) as i64,
-    );
-
-    // 4. Sibling thread sleeping in read: /proc/self/status, /proc/<pid>/task/<tid>/status, /proc/<tid>/status.
+    // 3. Sibling thread sleeping in read: /proc/self/status, /proc/<pid>/task/<tid>/status, /proc/<tid>/status.
     title(b"sleeping sibling thread");
     let pipe = make_pipe();
     let s_ctx = SleepCtx {
@@ -468,6 +470,4 @@ fn main(_: Start) {
 
     ended(child, 0);
     say(b"  after reap open ", open(z_path.as_cstr(), 0));
-
-    exit(0);
 }
