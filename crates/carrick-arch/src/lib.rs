@@ -44,7 +44,7 @@ pub unsafe trait Arch: Sized + 'static {
     type Flush: Flush;
 
     /// Runs the program until it needs the kernel. An ordinary call that returns.
-    fn enter_user(regs: &mut Self::Regs) -> Trap;
+    fn enter_user(regs: &mut Self::Regs) -> Left;
     fn save_extra(out: &mut Self::Extra);
     fn load_extra(from: &Self::Extra);
 
@@ -241,6 +241,30 @@ pub enum Hears {
     Nothing,
 }
 
+/// How a program has left user mode.
+#[derive(Clone, Copy, Debug)]
+pub struct Left {
+    pub trap: Trap,
+    /// [`Cause::NONE`] if it's no fault.
+    pub cause: Cause,
+}
+impl Left {
+    /// A call, or something that isn't about the program at all.
+    pub const fn without_a_fault(trap: Trap) -> Left {
+        Left {
+            trap,
+            cause: Cause::NONE,
+        }
+    }
+}
+/// What the CPU itself says about a fault. The core only hands it on, to a personality that shows it to its programs.
+///
+/// Bare: x86-64 has the exception's number in the upper half and its error code in the lower one. arm64 has the syndrome, `ESR_EL1`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Cause(pub u64);
+impl Cause {
+    pub const NONE: Cause = Cause(0);
+}
 /// Why user mode stopped.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Trap {
@@ -274,8 +298,11 @@ pub enum UserFault {
     GeneralProtection,
     /// The same, for an address that it took from the stack pointer.
     Stack,
+    /// `None` if the CPU doesn't say where. x86-64 never does.
+    ///
+    /// Bare: an address that no [`UserVa`] may hold, as in `OutOfReach`.
     Unaligned {
-        va: u64,
+        va: Option<u64>,
     },
     /// An address outside the user half, which a [`UserVa`] can't hold.
     OutOfReach {

@@ -502,7 +502,7 @@ fn moves_on<const SHIPS: bool>(by: By, picks: Picks) {
 fn va(page: u64) -> UserVa {
     UserVa::new((1 << 21) + page * PAGE as u64).expect("user address")
 }
-fn range(first: u64, n: usize) -> VaRange {
+pub(super) fn range(first: u64, n: usize) -> VaRange {
     VaRange {
         start: va(first),
         pages: Pages(n),
@@ -518,6 +518,89 @@ fn range(first: u64, n: usize) -> VaRange {
 /// With `ORDERED = false`, all three CPUs run concurrently after setup, proving CPU 0 gets a frame or is refused cleanly
 /// and never sleeps for ever.
 fn list_alone<const SHIPS: bool, const ORDERED: bool>() {
+    let TwoWithAList {
+        world,
+        parent,
+        child,
+        keep_heap,
+        piece,
+        mut all,
+        ..
+    } = two_with_a_list::<SHIPS>(&[]);
+    drop(all.pop());
+    drain_here::<Loom<SHIPS>>(&mut top().lend());
+
+    let child_for_cpu1 = child.clone();
+    beside::<SHIPS>(move || {
+        runs(world.me(1));
+        let me1 = world.me(1);
+        on_count(Some(|what| {
+            if what == Count::FrameOut {
+                on_count(None);
+                reach::<SHIPS>(1);
+                wait_for::<SHIPS>(2);
+            }
+        }));
+        std::thread_local! {
+            static PAUSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        }
+        PAUSED.set(false);
+        on_pause(Some(|| {
+            on_pause(None);
+            PAUSED.set(true);
+            wait_for::<SHIPS>(3);
+        }));
+        child_for_cpu1
+            .change(&mut top(), &me1, |m, at| {
+                m.relocate(at, &me1, range(1, 1000), range(1600, 1000), Leaves::Nothing)
+            })
+            .expect("relocate succeeds");
+        assert!(PAUSED.get(), "CPU 1 must pause in make_step_ready");
+        drain_here::<Loom<SHIPS>>(&mut top().lend());
+    });
+
+    beside::<SHIPS>(move || {
+        runs(world.me(2));
+        wait_for::<SHIPS>(1);
+        // Sets `gives |= cpu2` without freeing any frame.
+        drop(piece);
+        reach::<SHIPS>(2);
+        if ORDERED {
+            wait_for::<SHIPS>(3);
+        }
+        drain_here::<Loom<SHIPS>>(&mut top().lend());
+    });
+
+    wait_for::<SHIPS>(2);
+    let frame = take::<SHIPS>();
+    if ORDERED {
+        assert!(frame.is_some(), "no memory, and a list had become alone");
+    }
+    drop(frame);
+    drop(all);
+    drain_here::<Loom<SHIPS>>(&mut top().lend());
+    reach::<SHIPS>(3);
+    join_all::<SHIPS>();
+    drop((child, parent, keep_heap));
+    nothing_is_left::<SHIPS>()
+}
+
+/// A parent and its child share a list of pages. Page 0 is in it, and neither of them has it any more, so it comes back once one of the two
+/// has the list alone. Nothing else is free.
+pub(super) struct TwoWithAList<const SHIPS: bool> {
+    pub(super) world: &'static World<SHIPS>,
+    pub(super) parent: Ref<Space<Loom<SHIPS>>>,
+    pub(super) child: Ref<Space<Loom<SHIPS>>>,
+    /// One page of the heap has both of these.
+    pub(super) keep_heap: Bytes<Loom<SHIPS>>,
+    pub(super) piece: Bytes<Loom<SHIPS>>,
+    /// Somebody has all the rest.
+    pub(super) all: Vec<Frame<SHIPS>>,
+    /// Runs of the lengths that were wanted.
+    pub(super) runs: Vec<Buffer<Loom<SHIPS>>>,
+}
+/// Bare: how many pages each run has.
+pub(super) fn two_with_a_list<const SHIPS: bool>(lengths: &[usize]) -> TwoWithAList<SHIPS> {
     start_with::<SHIPS>(64, |_, _| Ok(()));
     have_pages();
     // SAFETY: nobody ever drops it: this count stays.
@@ -578,6 +661,12 @@ fn list_alone<const SHIPS: bool, const ORDERED: bool>() {
     let piece = Bytes::<Loom<SHIPS>>::new(&mut top(), &[0; 64]).expect("piece");
     drain_here::<Loom<SHIPS>>(&mut top().lend());
 
+    let runs = lengths.iter().map(|&n| {
+        let run = Buffer::<Loom<SHIPS>>::new_exact(&mut top(), Pages(n));
+        run.expect("room for a run")
+    });
+    let runs = runs.collect();
+
     // Exhaust every free frame, then unmap `va(0)` in BOTH parent and child so `va(0)` stays left behind in their
     // shared list with frame count 1 and list count 2.
     let mut all: Vec<_> = iter::from_fn(take::<SHIPS>).collect();
@@ -586,65 +675,18 @@ fn list_alone<const SHIPS: bool, const ORDERED: bool>() {
             .change(&mut top(), &me0, |m, at| m.unmap(at, &me0, range(0, 1)))
             .expect("unmap under OOM succeeds");
     }
-    // Re-collect any heap page freed by `unmap` so that exactly 1 free frame remains (for CPU 1's `new_list`).
+    // Whatever the heap has given back meanwhile is taken too.
     drain_here::<Loom<SHIPS>>(&mut top().lend());
     all.extend(iter::from_fn(take::<SHIPS>));
-    drop(all.pop());
-    drain_here::<Loom<SHIPS>>(&mut top().lend());
-
-    let child_for_cpu1 = child.clone();
-    beside::<SHIPS>(move || {
-        runs(world.me(1));
-        let me1 = world.me(1);
-        on_count(Some(|what| {
-            if what == Count::FrameOut {
-                on_count(None);
-                reach::<SHIPS>(1);
-                wait_for::<SHIPS>(2);
-            }
-        }));
-        std::thread_local! {
-            static PAUSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-        }
-        PAUSED.set(false);
-        on_pause(Some(|| {
-            on_pause(None);
-            PAUSED.set(true);
-            wait_for::<SHIPS>(3);
-        }));
-        child_for_cpu1
-            .change(&mut top(), &me1, |m, at| {
-                m.relocate(at, &me1, range(1, 1000), range(1600, 1000), Leaves::Nothing)
-            })
-            .expect("relocate succeeds");
-        assert!(PAUSED.get(), "CPU 1 must pause in make_step_ready");
-        drain_here::<Loom<SHIPS>>(&mut top().lend());
-    });
-
-    beside::<SHIPS>(move || {
-        runs(world.me(2));
-        wait_for::<SHIPS>(1);
-        // Sets `gives |= cpu2` without freeing any frame.
-        drop(piece);
-        reach::<SHIPS>(2);
-        if ORDERED {
-            wait_for::<SHIPS>(3);
-        }
-        drain_here::<Loom<SHIPS>>(&mut top().lend());
-    });
-
-    wait_for::<SHIPS>(2);
-    let frame = take::<SHIPS>();
-    if ORDERED {
-        assert!(frame.is_some(), "no memory, and a list had become alone");
+    TwoWithAList {
+        world,
+        parent,
+        child,
+        keep_heap,
+        piece,
+        all,
+        runs,
     }
-    drop(frame);
-    drop(all);
-    drain_here::<Loom<SHIPS>>(&mut top().lend());
-    reach::<SHIPS>(3);
-    join_all::<SHIPS>();
-    drop((child, parent, keep_heap));
-    nothing_is_left::<SHIPS>()
 }
 
 /// A parent and its first child share a list with a left-behind page. While the parent forks a second child

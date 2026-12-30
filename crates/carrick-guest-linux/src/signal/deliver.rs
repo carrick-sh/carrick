@@ -5,8 +5,8 @@
 //! (never copied on `fork`). It lies in pieces of at most a page, because two free frames side by side are often not there. No lock is held across user-memory access, and no full frame lives
 //! on the kernel stack.
 use super::{
-    leaves_no_core,
-    state::{Next, Taken},
+    InAFrame, leaves_no_core,
+    state::{Next, Taken, TakenInfo},
 };
 use crate::{
     Begins, CpuOf, FrameInputs, LinuxRegs, RestoreVectors, SigreturnFailed, SigreturnStage,
@@ -181,7 +181,7 @@ fn write_signal_frame<S: Sys>(
     me: &LinuxThread<S>,
     current: &Taken,
     places: carrick_linux_abi::FramePlaces,
-    uc_stack: carrick_linux_abi::SigStack,
+    says: InAFrame,
     frame_mask: carrick_linux_abi::SignalSet,
     mut room: FrameRoom<S>,
 ) -> DeliverOutcome
@@ -193,9 +193,10 @@ where
     let inputs = FrameInputs {
         places,
         restorer: current.action.restorer,
-        stack: uc_stack,
+        stack: says.stack,
         mask: frame_mask,
         info: &siginfo,
+        fault: says.fault,
     };
     let mut built = false;
     cx.extra(|extra| {
@@ -265,7 +266,8 @@ where
             return DeliverOutcome::Stop;
         }
     };
-    let alt = me.signal.stack(&mut cx.at);
+    let its = me.signal.for_a_frame(&mut cx.at);
+    let alt = its.stack;
     let current_sp = cx.regs().sp();
     let stack_choice = if current.action.flags.has(SigActionFlag::ONSTACK) {
         StackChoice::Alternate
@@ -290,9 +292,12 @@ where
         places,
         // Not what `sigaltstack` would say here: a frame doesn't tell whether its thread is on that stack. `other_stack` has asked.
         if wrong!(AFrameSaysWhereItIs) {
-            alt.seen_from(current_sp)
+            InAFrame {
+                stack: alt.seen_from(current_sp),
+                ..its
+            }
         } else {
-            alt
+            its
         },
         frame_mask,
         room,
@@ -358,11 +363,14 @@ fn sigreturn_fault<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>, addr: Word) 
 where
     <S::A as Arch>::Regs: LinuxRegs,
 {
-    let code = CpuOf::<S>::SIGRETURN_FAULT_CODE;
+    let info = TakenInfo::Fault {
+        code: CpuOf::<S>::SIGRETURN_FAULT_CODE,
+        addr,
+    };
     let (process, thread) = (cx.process(), cx.thread());
     if me
         .signals()
-        .queue_sigsegv(&mut cx.at, process, thread, code, addr)
+        .queues_a_mistake(&mut cx.at, process, thread, Signal::SIGSEGV, info)
     {
         Early::Moved
     } else {
@@ -495,7 +503,7 @@ mod tests {
         one_each::own_errands,
     };
     use carrick_linux_abi::{
-        ChosenStack, Pid, SigInfo, SigStack, SignalSet, Uid,
+        ChosenStack, LastFault, Pid, SigInfo, SigStack, SignalSet, Uid,
         frame::aarch64::{FRAME_LEN, FrameData, RegsImage, UCONTEXT_LEN, frame_below, write_frame},
     };
     use carrick_mem::Counted;
@@ -547,6 +555,7 @@ mod tests {
                 vectors: &array::from_fn(|n| (n as u128 + 1) << 64 | 0x77),
                 fpcr,
                 fpsr,
+                fault: LastFault::NONE,
             };
             let mut whole = [0; FRAME_LEN];
             assert!(

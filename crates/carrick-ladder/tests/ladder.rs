@@ -15,7 +15,7 @@ use carrick_elf::{Elf, Segment, SegmentKind};
 use carrick_ladder::{
     native::{NativeRecord, RecordStatus, compare_run, sha256_hex},
     programs::{self, CHILDREN, LINUX, Spec},
-    run::{if_it_brings, launch, launch_file, on_carrick, on_linux, watched},
+    run::{ANSWERS, if_it_brings, launch, launch_file, on_carrick, on_linux, watched},
     times::not_timed_yet,
     toy::TOY,
 };
@@ -62,7 +62,7 @@ fn with_memory(cpus: u32, bytes: u64) -> Machine {
 }
 /// Nothing is left of its programs, or the kernel doesn't halt with `DONE`, and then this fails.
 fn stop(machine: Machine) -> Counts {
-    let stopped = machine.shutdown_counted(Duration::ZERO);
+    let stopped = machine.shutdown_counted(Duration::ZERO, ANSWERS.time());
     stopped.expect("every CPU halts")
 }
 /// The smallest machine that has room for a program. With 2 MiB less, which is one step, the kernel's own 3 MiB don't
@@ -208,9 +208,9 @@ fn leaves_only_for_that(counts: &Counts, cpus: u64) {
 fn count(counts: &Counts, what: Count) -> u64 {
     counts.kernel[what as usize]
 }
-/// Calls that aren't written, and handlers that should have run.
+/// Calls that aren't written.
 fn gaps(counts: &Counts) -> u64 {
-    count(counts, Count::UnknownCall) + count(counts, Count::HandlerMissed)
+    count(counts, Count::UnknownCall)
 }
 /// What is still out in the end.
 fn left(counts: &Counts) -> Out {
@@ -664,6 +664,9 @@ fn silences(call: Call, args: [u64; 3]) -> bool {
         // They write to memory. So there is never a pipe that it could wait for: nothing else of it can take the two numbers.
         // `prctl` writes a name, and `mincore` a byte for each page up to the first hole, which is fewer than `poll`'s.
         // A sleep writes nothing without a handler, but it could find a time there that is years away.
+        // `poll` with an empty list only sleeps, and nothing would wake it. The time is a count of milliseconds, and `ppoll` has none without an address.
+        Call::Poll if second == 0 && args[2] as u32 != 0 => true,
+        Call::Ppoll if second == 0 && args[2] == 0 => true,
         Call::Fstat
         | Call::Poll
         | Call::Ppoll
@@ -832,6 +835,13 @@ fn no_random_call_silences_its_program() {
     assert!(silences(Call::Mremap, [0x40_0000, 0x40_1d79, 0x2a41]));
     // The second argument is where the old stack is written to.
     assert!(silences(Call::Sigaltstack, [0, (1 << 47) - 0x100, 0]));
+    // The length of the list has 32 bits, so this one is empty, and the time never ends.
+    assert!(silences(Call::Poll, [1, 1 << 63, 0xffff_dd36]));
+    assert!(silences(Call::Ppoll, [1, 1 << 63, 0]));
+    assert!(
+        !silences(Call::Poll, [1, 1 << 63, 1 << 32]),
+        "it doesn't wait"
+    );
     for cpu in [OnX86, OnArm] {
         let (mut left_out, mut others) = (0, [0; 8]);
         for seed in (0..500).chain([MET]) {

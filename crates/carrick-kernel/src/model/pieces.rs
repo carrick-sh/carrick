@@ -30,7 +30,7 @@ scenarios! {
 
 type Piece<const SHIPS: bool> = Bytes<Loom<SHIPS>>;
 
-fn drains<const SHIPS: bool>() {
+pub(super) fn drains<const SHIPS: bool>() {
     drain_here::<Loom<SHIPS>>(&mut top().lend())
 }
 struct Start<const SHIPS: bool> {
@@ -66,16 +66,16 @@ fn start<const SHIPS: bool>() -> Start<SHIPS> {
     Start { world, all, halves }
 }
 /// A CPU gets its bit at the end of a drain, if there is enough memory.
-fn begins_a_pocket<const SHIPS: bool>() {
+pub(super) fn begins_a_pocket<const SHIPS: bool>() {
     drop(take::<SHIPS>().expect("12 are free"));
     drains::<SHIPS>()
 }
 /// Nobody else finds a page from here on, until this goes.
-fn takes_the_rest<const SHIPS: bool>() -> [Buffer<Loom<SHIPS>>; 2] {
+pub(super) fn takes_the_rest<const SHIPS: bool>() -> [Buffer<Loom<SHIPS>>; 2] {
     [8, 4].map(|n| Buffer::<Loom<SHIPS>>::new_exact(&mut top(), Pages(n)).expect("they are free"))
 }
 /// This CPU has nothing to do but to answer, until the scenario is over.
-fn answers_until<const SHIPS: bool>(over: &AtomicBool) {
+pub(super) fn answers_until<const SHIPS: bool>(over: &AtomicBool) {
     loop {
         catches_up::<SHIPS>();
         if over.load(SeqCst) {

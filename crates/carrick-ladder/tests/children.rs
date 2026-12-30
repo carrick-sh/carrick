@@ -17,7 +17,7 @@ use carrick_ladder::{
     packed::ForCarrick,
     programs::{self, Case, TargetArch},
     rounds::{self, Cuts, Did, cut_of},
-    run::{launch, launch_case, launch_timed, status, watched},
+    run::{ANSWERS, launch, launch_case, launch_timed, status, watched},
     times::MEMORY,
     toy::{InUse, WAS_APART},
 };
@@ -59,7 +59,7 @@ fn machine(cpus: u32, memory: u64) -> Machine {
 /// Nothing is left of its programs, or the kernel doesn't halt with `DONE`, and then this fails.
 #[track_caller]
 fn stop(machine: Machine) -> Counts {
-    let stopped = machine.shutdown_counted(Duration::ZERO);
+    let stopped = machine.shutdown_counted(Duration::ZERO, ANSWERS.time());
     let counts = stopped.expect("every CPU halts");
     tells_nobody_twice(&counts);
     counts
@@ -130,7 +130,7 @@ fn does_as(
                 let mut latest = Meetings::default();
                 latest.look(machine);
                 let (last, limit) = (latest.last_words(places), HANGS.time());
-                let (name, cpus) = (case.name, machine.give_up());
+                let (name, cpus) = (case.name, machine.give_up(ANSWERS.time()));
                 panic!("{name} hasn't ended after {limit:?}\n{last}{cpus}")
             }
             Err(RecvTimeoutError::Disconnected) => panic!("nobody waits for it any more"),
@@ -581,7 +581,6 @@ fn bytes_alone_exact_counts() {
             Count::Reply,
             Count::Wake,
             Count::UnknownCall,
-            Count::HandlerMissed,
             Count::FrameUnused,
         ] {
             assert_eq!(diff(zero), 0, "{zero:?} must stay 0 per round");
@@ -753,11 +752,11 @@ fn thousand() {
     })
 }
 fn has_all_its_calls(counts: &Counts) {
-    assert_eq!(gaps(counts), [0, 0], "it asks for what nobody has written")
+    assert_eq!(gaps(counts), 0, "it asks for what nobody has written")
 }
-/// Calls that aren't written, and handlers that should have run.
-fn gaps(counts: &Counts) -> [u64; 2] {
-    [Count::UnknownCall, Count::HandlerMissed].map(|what| counts.kernel[what as usize])
+/// Calls that aren't written.
+fn gaps(counts: &Counts) -> u64 {
+    counts.kernel[Count::UnknownCall as usize]
 }
 
 /// Where the program has its calls. It says so itself.
@@ -887,7 +886,7 @@ fn programs_from_the_manuals() {
             for &cpus in counts_of_cpus {
                 let counts = as_on_linux_with(cpus, 128 << 20, case);
                 let (name, without) = (case.name, programs::does_without(case, host()));
-                assert_eq!(gaps(&counts), [without, 0], "what {name} does without")
+                assert_eq!(gaps(&counts), without, "what {name} does without")
             }
         }
     })
@@ -1125,7 +1124,7 @@ fn an_input_comes_through_a_named_pipe() {
                 output.expect("it runs")
             }
             Err(RecvTimeoutError::Timeout) => {
-                let cpus = machine.give_up();
+                let cpus = machine.give_up(ANSWERS.time());
                 let _ = waits.join();
                 panic!("{why} after {limit:?}\n{cpus}")
             }
@@ -1194,7 +1193,7 @@ fn an_input_comes_through_a_named_pipe() {
                     Ok(line) if line == "none 0" => break,
                     Ok(_) => {}
                     Err(_) => {
-                        let cpus = machine.give_up();
+                        let cpus = machine.give_up(ANSWERS.time());
                         panic!(
                             "reads_input didn't reach `none 0` before closing the named pipe\n{cpus}"
                         );
@@ -1221,7 +1220,7 @@ fn an_input_comes_through_a_named_pipe() {
                     }
                     Err(RecvTimeoutError::Disconnected) => break,
                     Err(RecvTimeoutError::Timeout) => {
-                        let cpus = machine.give_up();
+                        let cpus = machine.give_up(ANSWERS.time());
                         panic!(
                             "a program waiting on a named pipe didn't hear the named pipe's end after {WAIT:?}\n{cpus}"
                         );
@@ -1350,7 +1349,7 @@ fn a_terminal_where_nobody_types() {
         let machine = machine(2, 64 << 20);
         let killed = machine.run(reads(Stdin::Inherit)).expect("a launch");
         killed.loaded().expect("it starts");
-        killed.kill().expect("the kernel answers");
+        killed.kill(ANSWERS.time()).expect("the kernel answers");
         assert_eq!(killed.wait().expect("it runs").how, How::Killed);
         types.write_all(b"typed\n").expect("a terminal");
         let mut next = machine
@@ -1400,7 +1399,7 @@ fn an_input_that_never_comes() {
         for _ in 0..50 {
             let (running, writes) = reads_a_pipe(&machine);
             running.loaded().expect("it starts");
-            running.kill().expect("the kernel answers");
+            running.kill(ANSWERS.time()).expect("the kernel answers");
             let end = running.wait().expect("it runs");
             assert_eq!(end.how, How::Killed);
             nobody_reads(writes);
@@ -1745,7 +1744,7 @@ fn another_container_ends_and_leaves_nothing() {
             ] {
                 let (a, input) = reads_much(&machine, how);
                 let want = if is_killed {
-                    a.kill().expect("the kernel answers");
+                    a.kill(ANSWERS.time()).expect("the kernel answers");
                     How::Killed
                 } else {
                     drop(input);
@@ -1899,7 +1898,7 @@ fn kernel_memory_comes_back() {
                     panic!("{why:?}: {pipes} pipes on {cpus} CPUs: {end:?} {count:?}")
                 }
                 assert_eq!(&said, b"taken\n");
-                running.kill().expect("it is still there");
+                running.kill(ANSWERS.time()).expect("it is still there");
                 assert_eq!(running.wait().expect("it ends").how, How::Killed);
                 let after = count(&machine);
                 let missing = before.free.saturating_sub(after.free);
@@ -2111,9 +2110,8 @@ impl Rounds {
 /// How often a CPU calls the host is exactly 0 on one CPU only. As a program starts and ends, two requests may go together, and on
 /// two CPUs that depends on who is faster. There [`tells_nobody_twice`] has the limit: a call needs a request, and no round makes
 /// one.
-const NEVER: [(Count, i64); 5] = [
+const NEVER: [(Count, i64); 4] = [
     (Count::UnknownCall, 0),
-    (Count::HandlerMissed, 0),
     (Count::FrameUnused, 0),
     (Count::Request, 0),
     (Count::Reply, 0),

@@ -25,6 +25,10 @@ carrick_wire::mistakes! {
         "carrick-ladder clocks::a_cut_in_a_fork_with_three_pages" says "with 1 cuts at",
         "carrick-ladder clocks::a_cut_in_a_start" says "with 1 cuts at",
         "carrick-ladder clocks::a_cut_in_a_pipe" says "with 1 cuts at"];
+    /// A program was over before anybody asked. The one round after its end passes for one of the program's.
+    ARoundAfterItsEndIsLikeAnyOther => ["carrick-ladder look_cost::tests::a_round_after_the_end_is_no_round_of_the_program" says "AsksAfterItsEnd"];
+    /// Whoever reads a program's output stops once there is enough of it. Then the program writes into a pipe that nobody has.
+    WhoeverReadsHasEnough => ["carrick-ladder look_cost::tests::all_is_read_and_the_end_is_kept" says "all of it is read"];
     /// A layer that takes a name away has none of the marks for it.
     AMarkIsForgotten => ["carrick-ladder yardstick::tests::the_layers_make_the_same_image"
         says "nobody has taken these away"];
@@ -388,6 +392,20 @@ carrick_wire::mistakes! {
     TheyStayBusy => ["carrick-ladder ready::tests::nobody_stays_busy" says "they stay busy"];
     /// Half an hour goes by before somebody hears that the tree isn't clean.
     ASlowPointIsTriedAnyway => ["carrick-ladder ready::tests::what_takes_minutes_waits_for_the_rest" says "nobody needs it"];
+    /// `ready` ignores a failing GitHub check run and calls the commit green.
+    RedCheckIsIgnored => ["carrick-ladder ready::tests::github_checks_reports_red_checks" says "red check"];
+    /// `ready` treats a still-running GitHub check as green.
+    RunningCheckIsGreen => ["carrick-ladder ready::tests::github_checks_still_running_is_not_ready" says "still running"];
+    /// `ready` counts a skipped GitHub job as a green one.
+    SkippedCheckIsGreen => ["carrick-ladder ready::tests::github_checks_skipped_is_no_green" says "must never count as green"];
+    /// `ready` treats a missing `gh`, failed `gh`, or commit with no check runs as green.
+    NoAnswerFromGitHubIsGreen => ["carrick-ladder ready::tests::github_checks_no_pr_or_no_answer_is_not_ready" says "no answer"];
+    /// `ready` counts non-quick-set jobs (such as `miri` or `ships`) toward the quick-set green count.
+    FullSetCountsForReady => ["carrick-ladder ready::tests::github_checks_only_lints_and_quick_set_count" says "only lints and quick set"];
+    /// `ready` reports green even when GitHub's lint jobs have not both passed.
+    MissingLintIsGreen => ["carrick-ladder ready::tests::github_checks_requires_lints" says "lints required"];
+    /// `ready` reports green even when GitHub's `limits` job has not passed (so other checks may still be pending or failed).
+    MissingLimitsIsGreen => ["carrick-ladder ready::tests::github_checks_requires_limits" says "limits required"];
     /// All mistakes of a test are left out, and with them the test, which runs nowhere else.
     NobodyRunsItAnyMore => ["carrick-ladder reach::tests::a_test_that_only_a_planted_build_runs_isnt_left_alone"
         says "left: []"];
@@ -678,10 +696,6 @@ carrick_wire::mistakes! {
     /// A test waits for something that a machine tells nobody. The machine has stopped, and the test sees that only once its time is over.
     NobodyLooksWhetherItRuns => ["carrick-ladder whoever_waits_hears_that_the_machine_has_stopped"
         says "it heard that the machine has stopped only after"];
-    /// The lint for large frames lets every one pass. The tree looks clean, until some thread is deep in the kernel.
-    AnyFrameWillDo => ["carrick-ladder a_large_frame_is_named" says "a large frame passes on x86-64"];
-    /// The compiler no longer writes how large the frames are. So the lint has none to look at, and that looks clean too.
-    ASizeMayBeMissing => ["carrick-ladder a_kernel_without_sizes_isnt_clean" says "a kernel without sizes passes"];
     /// Linux says something else than the record that is here, and the new one takes its place without a word.
     AChangedAnswerIsTaken => ["carrick-ladder take::tests::an_answer_that_changed_is_no_new_record"
         says "nobody saw that the answer changed"];

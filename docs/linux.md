@@ -7,7 +7,7 @@ on purpose, and what is missing.
 Carrick is an experiment. Most of Linux isn't there yet, and nobody has reviewed
 its security. **Never run untrusted code in it.**
 
-Containers in one machine share one kernel, and trust each other. By default nothing limits
+Containers in one machine share one kernel, and trust each other. Nothing limits yet
 how much of the machine one of them uses. Nothing keeps them apart against side
 channels of the CPU, such as Meltdown and Spectre: a program might guess what is in
 another container's memory, or in that of the process that runs the machine. **Use one
@@ -62,12 +62,6 @@ on x86-64, and the others on both CPUs:
   small ones such as `seq`, `sort`, `head` and `grep` say the same as under Docker. So does a
   shell with pipelines, loops, `$(...)` and `read`. Some ask for something that is missing, and
   most of those go on without it.
-
-- **`read -t` in Alpine's shell** doesn't wait yet. Its small programs and its shell are Busybox,
-  and that asks `poll` with a time limit, which answers ENOSYS here. Busybox takes that for the
-  end of the input: `read -t 5 line` ends with 1 at once if nothing is there yet. `read` without
-  `-t` waits as on Linux. Debian's `sh` has no `-t`. `bash` asks `pselect6`, which isn't there
-  either, and says so.
 
 An x86-64 host must have a CPU of the level x86-64-v3, or no machine starts on it. An
 arm64 host must have floating point, vectors, AES with PMULL, SHA-1, SHA-256, CRC32 and
@@ -161,9 +155,9 @@ These work, within the limits that are named, and on both CPUs unless it says ot
 
 - **`fadvise64`:** It takes any advice that Linux knows, and does nothing. All of an image is in memory.
 
-- **`poll`, only on x86-64:** It looks at any list. It waits for one thing only: a list with one descriptor, an end of a pipe or the program's input, and no time limit. ENOSYS if nothing is ready and it would have to wait for more than that: for several descriptors, for none, up to a time limit, for an input that nobody asks for its bytes, for room in an output that is full, or for a file, a folder, the null device or an output that is asked for what it never says. As on Linux, a list may have as many entries as the limit for open files says, so 524,288 at most. See "Which programs start" for what Busybox makes of an ENOSYS.
+- **`poll`, only on x86-64:** It looks at any list, and waits for any number of descriptors, also none, for as long as the call says. ENOSYS, if nothing is ready and one of them can't be waited for yet: an input that nobody asks for its bytes, or an output that doesn't have now what the call wants. As on Linux, a list may have as many entries as the limit for open files says, so 524,288 at most. If another thread closes a descriptor in the list, nobody wakes for that, and the next look says `POLLNVAL`.
 
-- **`ppoll`:** The same. While it waits, the thread has the signal mask that the call brings. If it doesn't have to wait, that mask changes nothing yet: with a time of 0, Linux answers EINTR if the mask lets a signal through that was waiting.
+- **`ppoll`:** The same. While it waits, the thread has the signal mask that the call brings. With a time of 0 it is EINTR if the mask lets a signal through that was waiting, and nothing is ready.
 
 - **`socket`:** There are no sockets yet, so every family is EAFNOSUPPORT. As on Linux, an unknown flag comes before that, and is EINVAL. So is a type that there isn't, if the family has a number below 46, which Linux could know.
 
@@ -750,7 +744,7 @@ at any time, and so may the store's `clean_up`: a machine that has the file keep
   *Why:* Each number is closed once, and a file closes with the last of them.
 
 - **New memory comes in groups.**
-  The first touch of a page brings at most 63 more behind it, as many as already lie right before it. They count as used, so `sysinfo` says that less is free than a program has touched, and `mincore` says of them that they are in memory. Before anybody is refused memory, all of them that nobody has used go back. They also go when the program forks. Linux may bring 2 MiB at once, and splits them if memory gets short.
+  The first touch of a page brings at most 63 more behind it, as many as already lie right before it. They count as used, so `sysinfo` says that less is free than a program has touched, and `mincore` says of them that they are in memory. The few free pages that each CPU keeps for itself count as used too, together less than a thirtieth of the memory (#5401). Before anybody is refused memory, all of them that nobody has used go back. They also go when the program forks. Linux may bring 2 MiB at once, and splits them if memory gets short.
   *Why:* A program that goes through new memory has a fault for each group, and not for each page. On a Mac that was most of the time that it took.
 
 - **Two alike mappings side by side.**
@@ -836,7 +830,11 @@ Nobody has chosen these for good. Don't rely on them.
   *Why:* The one that asks for the last page often uses the least, and says nothing about who has the memory.
 
 - **A signal with a handler.**
-  Sent signals run their handlers on both CPUs (following Linux on each: x86-64 resets vectors and `DF`/`TF` on entry and refuses alternate-stack spills below `ss_sp` with SIGSEGV, while arm64 Linux 7.0 keeps `v0`–`v31`, `fpcr`, `fpsr` and `NZCV` unchanged and writes spills below `ss_sp` unless the page is unwritable, and reports `SEGV_ACCERR` rather than `SI_KERNEL` on bad `rt_sigreturn`). A handler for SIGCHLD runs when a child ends, and hears which one and how; the two times in its `siginfo_t` are 0. Still missing for now: handlers for faults, who has sent a signal (`siginfo_t` always says process 1 and user 0, also if a child ends whose last signal isn't SIGCHLD).
+  Sent signals run their handlers on both CPUs (following Linux on each: x86-64 resets vectors and `DF`/`TF` on entry and refuses alternate-stack spills below `ss_sp` with SIGSEGV, while arm64 Linux 7.0 keeps `v0`–`v31`, `fpcr`, `fpsr` and `NZCV` unchanged and writes spills below `ss_sp` unless the page is unwritable, and reports `SEGV_ACCERR` rather than `SI_KERNEL` on bad `rt_sigreturn`). A handler for SIGCHLD runs when a child ends, and hears which one and how; the two times in its `siginfo_t` are 0. A handler for a program's own mistake runs too, and finds the CPU's own words for it in its context, as on Linux *(record: `faults`, `faults-instructions`, `after_a_fault`)*.
+
+- **How far an arm64 CPU has come in the page tables.**
+  After a mistake about memory, the two lowest bits of the syndrome in a handler's context say that. For a page of the program's own the number can be another one than on Linux. There it isn't the same each time either: in one run of a program, Linux 7.0 said 0, 1 and 3 for the same kind of mistake.
+  *Why:* On carrick it's the level at which carrick's own tables end. It depends on which tables a kernel has filled by then, and each does that in its own time.
 
 - **A signal that stops a process.**
   `kill` answers ENOSYS for SIGSTOP, SIGTSTP, SIGTTIN and SIGTTOU, unless whoever would get one ignores it, holds it back or is process 1. Nothing ever stops, so SIGCONT does nothing. `clone` takes one of the four as the child's last signal. When the child ends, its parent goes on, and the signal is lost. On Linux the parent stops.
@@ -926,11 +924,11 @@ Nobody has chosen these for good. Don't rely on them.
 - **More that `CPUID` hides.**
   RDRAND, RDTSCP, the CPU's name and the sizes of its caches, on every host ([#4715](https://github.com/carrick-sh/carrick/issues/4715)).
 
+- **`int1` and `int 4` on x86-64.**
+  Both are left from debuggers and old compilers. After `int1` a handler for SIGTRAP hears the code 2, as after a single step. Linux says 1. `int 4` ends in SIGSEGV as on Linux, but the context has trap 13 and an error code instead of trap 4 and 0. Our CPU layer can't tell them from their neighbours, and no program that we know asks. *(Asked by hand on Linux 6.12. There is no record.)*
+
 - **`sgdt`, `sidt`, `sldt`, `str` and `smsw` on x86-64.**
   If `CPUID` shows UMIP, they end the program with SIGSEGV. Linux gives made-up answers.
-
-- **Alignment checks on x86-64.**
-  A program can set the AC flag, and nothing happens. Linux then ends it with SIGBUS when it reads a number from an odd address.
 
 - **What a program can ask about its start.**
   The auxiliary vector has nothing about `rseq`, no vDSO, and on x86-64 no `AT_HWCAP2`.
@@ -1001,7 +999,7 @@ Nobody has chosen these for good. Don't rely on them.
   The handler hears who has sent it, `SI_TKILL` and the program's own number, as on Linux *(record: `who_sent`)*.
 
 - **Signals.** A program can catch the signals that others send, hold them back and ignore them.
-  Its handler hears who has sent it. Handlers for faults and stopping are not there yet. How long a
+  Its handler hears who has sent it. Stopping is not there yet. How long a
   child has run is 0 in the `siginfo_t` of its SIGCHLD.
 
 - **Time.** A program can ask what time it is and how long it has worked, and it can sleep. There are no

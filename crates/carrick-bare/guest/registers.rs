@@ -72,7 +72,7 @@ pub fn survive_a_trap(cx: &mut Cx) {
         let mut saw_alarm = false;
         let mut early_alarm = false;
         let stopped = loop {
-            match A::enter_user(&mut regs) {
+            match A::enter_user(&mut regs).trap {
                 Trap::Pending => {
                     assert!(
                         programs::kernel_is_kept_out(),

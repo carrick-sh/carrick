@@ -10,7 +10,7 @@ use crate::programs::TargetArch;
 #[cfg(target_os = "linux")]
 use crate::{
     programs::{self, ProgramKind, Spec},
-    run::{image_of, runs, watched},
+    run::{ANSWERS, image_of, runs, watched},
 };
 #[cfg(target_os = "linux")]
 use carrick::{End, How, Machine, Stdin, Stdio, System};
@@ -2034,7 +2034,13 @@ impl PlayRunner {
                         return Err("carrick waiter thread disconnected".to_owned());
                     }
                     Err(mpsc::TryRecvError::Empty) => {
-                        let _ = running.kill();
+                        let killed = running.kill(ANSWERS.time());
+                        // Or whoever waits for the program would never hear anything.
+                        if killed.is_err()
+                            && let Some(m) = &self.machine
+                        {
+                            let _ = m.give_up(ANSWERS.time());
+                        }
                         let res = end_rx
                             .recv()
                             .map_err(|_| "carrick waiter disconnected after kill".to_owned())?;
@@ -2060,7 +2066,7 @@ impl PlayRunner {
 
             if Instant::now() >= safety_deadline {
                 if let Some(m) = self.machine.take() {
-                    let _ = m.give_up();
+                    let _ = m.give_up(ANSWERS.time());
                 }
                 let _ = waiter.join();
                 let _ = reader.join();
@@ -2075,7 +2081,7 @@ impl PlayRunner {
 impl Drop for PlayRunner {
     fn drop(&mut self) {
         if let Some(m) = self.machine.take() {
-            let _ = m.shutdown(Duration::from_secs(2));
+            let _ = m.shutdown(Duration::from_secs(2), ANSWERS.time());
         }
     }
 }

@@ -14,6 +14,8 @@ use carrick_sync::{
     At, ChangeL, Current, Drain, Ended, Hears, Killed, LayoutL, Level, MayAllocate, MaySleep,
     MayWaitForever, Mutex, RwMutex, Top, Until, Upgrade,
 };
+#[cfg(carrick_planted)]
+use carrick_wire::ForAPage;
 use carrick_wire::{Count, Noted, Racy, StartError, check, index, must, stop, wrong};
 use core::{
     iter, mem,
@@ -659,6 +661,23 @@ impl<S: Sys> Layout<S> {
         let (start, mapping) = self.at(va)?;
         let rights = mapping.rights.filter(|rights| may(*rights, access))?;
         Some((start, mapping, rights))
+    }
+    /// Why nobody may do that there.
+    // In a function of its own, for the same reason.
+    #[inline(never)]
+    fn refuses(&self, va: UserVa, access: Access) -> NotYet {
+        let there = self.at(va).filter(|_| !wrong!(EveryFaultIsNothingThere));
+        let has_page = || {
+            let nobody = matches!(self.front.find(va), Found::NoBlock | Found::Nothing);
+            !nobody && !wrong!(ARefusedPageIsNew)
+        };
+        NotYet::Never(TouchError::Fault(match there {
+            None => NoAccess::NothingThere,
+            Some((_, mapping)) if mapping.rights.is_none() => NoAccess::NotAllowed,
+            Some(_) if has_page() => NoAccess::PageNotAllowed,
+            Some(_) if matches!(access, Access::Execute) => NoAccess::OnlyData,
+            Some(_) => NoAccess::NotAllowed,
+        }))
     }
     fn whose(&self, va: UserVa) -> Option<(Whose, Rights)> {
         const EVERYTHING: Rights = Rights {
@@ -2996,6 +3015,8 @@ impl<S: Sys> Space<S> {
         va: UserVa,
         access: Access,
     ) -> Result<Refusal, TouchError> {
+        #[cfg(carrick_planted)]
+        let _page = OnePage::<S>::begins();
         let mut has = Supplies::none(self.need(OnKill::End));
         let want = PageWant {
             va,
@@ -3076,6 +3097,8 @@ impl<S: Sys> Space<S> {
         on_kill: OnKill,
         f: impl Fn(&Racy<'_>) -> R,
     ) -> Result<R, TouchError> {
+        #[cfg(carrick_planted)]
+        let _page = OnePage::<S>::begins();
         let mut has = Supplies::none(self.need(on_kill));
         let want = PageWant {
             va,
@@ -3549,11 +3572,12 @@ impl<S: Sys> Space<S> {
         has: &mut Supplies<S>,
     ) -> Result<Frame, NotYet> {
         S::exclusive_touch();
-        const NO: NotYet = NotYet::Never(TouchError::Fault);
         if layout.moves.as_ref().is_some_and(|moves| moves.has(va)) && !wrong!(ATouchMeetsAMove) {
             return Err(NotYet::AChangeIsOver);
         }
-        let (start, mapping, rights) = layout.allows(va, access).ok_or(NO)?;
+        let Some((start, mapping, rights)) = layout.allows(va, access) else {
+            return Err(layout.refuses(va, access));
+        };
         let n = index((va.get() - start.get()) / PAGE as u64);
         let page = page_of(
             VaRange {
@@ -3568,7 +3592,7 @@ impl<S: Sys> Space<S> {
             // Somebody else has repaired it, or this CPU refused by what it still knew. It looks again if the program comes back
             // to it: every CPU has flushed since, or the refusal alone does it (`Arch::may_write_now`, DESIGN.md D7).
             if wrong!(StaleRefusalIsAFault) {
-                return Err(NO);
+                return Err(layout.refuses(va, access));
             }
             let waits =
                 matches!(mapping.what, Mapped::Private(_)) || !wrong!(OnlyPrivateMemoryWaits);
@@ -3985,6 +4009,22 @@ struct Supplies<S: Sys> {
     #[cfg(carrick_planted)]
     lacks_page: bool,
 }
+/// The running thread is about one page for as long as it has this. Whoever takes [`Supplies`] has it before them, and so for longer.
+#[cfg(carrick_planted)]
+struct OnePage<S: Sys>(core::marker::PhantomData<S>);
+#[cfg(carrick_planted)]
+impl<S: Sys> OnePage<S> {
+    fn begins() -> OnePage<S> {
+        S::for_a_page(ForAPage::Begins);
+        OnePage(core::marker::PhantomData)
+    }
+}
+#[cfg(carrick_planted)]
+impl<S: Sys> Drop for OnePage<S> {
+    fn drop(&mut self) {
+        S::for_a_page(ForAPage::Ends)
+    }
+}
 impl<S: Sys> Drop for Supplies<S> {
     fn drop(&mut self) {
         let lists = self.list.iter().count() + self.their_block.iter().count();
@@ -4012,7 +4052,9 @@ impl<S: Sys> Supplies<S> {
     fn are_unused(frames: usize) {
         for _ in 0..frames {
             if !wrong!(UnusedIsntCounted) {
-                S::count(Count::FrameUnused)
+                S::count(Count::FrameUnused);
+                #[cfg(carrick_planted)]
+                S::for_a_page(ForAPage::AFrameIsUnused)
             }
         }
     }
@@ -4076,7 +4118,13 @@ impl<S: Sys> Supplies<S> {
             self.their_block = Some(NewBlock::take(at, need)?)
         }
         if !self.tables.covers(needs.tables) {
-            self.tables.fill(at, needs.tables, need)?
+            let tables = self.tables.fill(at, needs.tables, need);
+            #[cfg(carrick_planted)]
+            if tables.is_err() && wrong!(AMissingTableLosesTheList) {
+                #[expect(clippy::mem_forget, reason = "that's the mistake")]
+                mem::forget(self.list.take())
+            }
+            tables?
         }
         // The last, because all others are needed, and of these only one is.
         if needs.pages.0 > 0 && self.pages.left().0 == 0 {
@@ -4158,10 +4206,23 @@ pub enum TouchError {
     Killed(Killed),
     /// As in [`AccessError`].
     NoMemory,
-    /// Nothing is mapped there, or the mapping doesn't allow it. That's the program's own mistake.
-    Fault,
+    /// That's the program's own mistake.
+    Fault(NoAccess),
     /// The mapping allows it, and what is mapped there has no such page: a file ends before it.
     PastTheEnd,
+}
+/// Why a program may not do that there. The list of mappings says it, and never what a CPU still remembers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NoAccess {
+    /// Nothing is mapped there.
+    NothingThere,
+    /// Something is, and it doesn't allow that. Nobody has touched it, or nobody may use it at all.
+    NotAllowed,
+    /// It may be read, and somebody has touched it. Whether this space's tables have the page already says nothing: a child gets its
+    /// entries when it touches them.
+    PageNotAllowed,
+    /// The program wants to run what it may read. Nobody has touched it.
+    OnlyData,
 }
 /// Why a copy to or from a program stopped.
 #[derive(Debug)]

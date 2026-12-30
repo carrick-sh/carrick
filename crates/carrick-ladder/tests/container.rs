@@ -19,6 +19,7 @@ use carrick_sync::{
 };
 use carrick_wire::{End, How, News, PersonalityName, Request, StartError};
 use std::{
+    hint::spin_loop,
     mem::take,
     sync::{Mutex, MutexGuard},
 };
@@ -71,7 +72,14 @@ const SMALL: isize = 4;
 fn looks<S: Sys>(cx: &mut Cx<'_, S>) -> [isize; 2] {
     drain_here::<S>(&mut cx.at.lend());
     let frames = &S::memory().frames;
-    let Pages(out) = Pages(frames.all().0 - frames.free(&mut cx.at.lend()).0);
+    // A page in a CPU's pocket is nobody's.
+    let free = loop {
+        if let Some(free) = frames.free_without_pockets(&mut cx.at.lend()) {
+            break free;
+        }
+        spin_loop()
+    };
+    let out = frames.all().0 - free.0;
     let Pages(uses) = uses_now(cx);
     [uses, out].map(usize::cast_signed)
 }

@@ -8,6 +8,7 @@ use carrick_machine::{
 use carrick_wire::{Atomics, BootRecord, Gpa, TraceRing, bytes_of, image::BLOCK, wrong};
 use std::{
     any::Any,
+    cell::Cell,
     ffi::OsStr,
     fmt,
     fs::File,
@@ -183,6 +184,10 @@ const NAMES: [&str; 3] = [
 ];
 /// `apart` is a folder of its own, for a kernel with [`NAMES`]. Beside the ordinary one, each would throw away what the other has built.
 fn builds(profile: &str, package: &str, program: &str, apart: Option<&str>) -> Vec<u8> {
+    assert!(
+        !IN_ALONE.get() || wrong!(BuildKernelInsideAlone),
+        "build_kernel called inside alone(): build or force the kernel before starting the test's time limit"
+    );
     let target = if cfg!(target_arch = "x86_64") {
         "x86_64-unknown-none"
     } else {
@@ -265,6 +270,10 @@ pub fn if_it_hangs(asks: impl FnOnce(&mut dyn FnMut(String)) + Send + 'static) {
 pub fn step() {
     TURNS.step()
 }
+thread_local! {
+    /// Whether this thread is running inside [`alone`]'s timed turn. Building a kernel here counts cargo's build time against the test's limit (#5592).
+    static IN_ALONE: Cell<bool> = const { Cell::new(false) };
+}
 /// This process's. A test of the turns themselves has its own: what others do in this process mustn't count there.
 static TURNS: Turns = Turns::new();
 /// The tests that take turns, and what is known of the one whose turn it is.
@@ -311,6 +320,7 @@ impl Turns {
         let begin = Instant::now();
         let (tell, news) = channel();
         let test = thread::spawn(move || {
+            IN_ALONE.set(true);
             test();
             let _ = tell.send(());
         });
@@ -1632,5 +1642,25 @@ mod tests {
             Some(OsString::from("target/planted/manifest.json"))
         );
         assert_eq!(non_empty_env("CARRICK_UNSET_TEST_VAR_5438"), None);
+    }
+
+    #[test]
+    fn build_kernel_inside_alone_is_refused() {
+        let turns = Turns::new();
+        let err = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            turns.alone(HangLimit::secs(30), || {
+                let _ = build_kernel("carrick-bare", "peer");
+            });
+        }));
+        let why = err.expect_err("build_kernel called inside alone() was not refused");
+        let msg = why
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| why.downcast_ref::<&str>().copied())
+            .unwrap_or("");
+        assert!(
+            msg.contains("build_kernel called inside alone()"),
+            "unexpected panic: {msg}"
+        );
     }
 }
