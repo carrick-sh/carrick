@@ -116,6 +116,10 @@ fn what_a_fork_asks_of_clone() {
             };
             let raw = raw | memory;
             assert_eq!(makes(raw), Ok(process), "{raw:#x}");
+            // The number and the descriptor would have one place.
+            if raw & PARENT_SETTID == 0 {
+                assert_eq!(makes(raw | PIDFD), Ok(process), "{raw:#x}")
+            }
             for nothing in NOTHING {
                 let raw = raw | nothing;
                 assert_eq!(makes(raw), Ok(process), "{raw:#x}")
@@ -134,18 +138,22 @@ fn what_a_thread_asks_of_clone() {
     for raw in [ALL, ALL | SIGCHLD, ALL | CHILD_SETTID, GLIBC, MUSL] {
         assert_eq!(makes(raw), Ok(Makes::Thread), "{raw:#x}")
     }
+    // Its maker gets a descriptor of it, and it's the same thread.
+    for raw in [ALL, ALL | PIDFD] {
+        let asked = CloneFlags::from_any_arg(raw).asked().expect("a thread");
+        let gives = (asked.makes, asked.gives_a_descriptor);
+        assert_eq!(gives, (Makes::Thread, raw & PIDFD != 0), "{raw:#x}")
+    }
     // Linux makes something of these.
     for raw in [
         ALL & !FS,
         ALL & !FILES,
         ALL | VFORK,
         ALL | PARENT,
-        ALL | PIDFD,
         VM | FS,
         VM | FILES,
         FILES,
         VM | SIGHAND,
-        PIDFD,
         PARENT | SIGCHLD,
         NEWNS,
     ] {
