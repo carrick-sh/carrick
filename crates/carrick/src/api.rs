@@ -287,13 +287,16 @@ impl Up {
         if !self.board.has_left_some_behind() {
             all.into_iter().for_each(joins);
         }
+        let threads = threads.filter(|_| !wrong!(SecondLeavesALentStream));
+        // Nobody waits for one that hangs in what we were lent, so this takes no time that the second one may not have.
+        let mut hang = self.board.end_lenders();
         // The clock may take the first one's whole time, and the second one may have less.
         let _first = wrong!(TheFirstOnesTimeIsForAll).then_some(threads);
         #[cfg(carrick_planted)]
         if wrong!(TheClocksThreadStays) {
             #[expect(clippy::mem_forget, reason = "that's the mistake")]
             std::mem::forget(lock(&self.clock).take());
-            return self.board.end_lenders();
+            return hang;
         }
         if let Some(clock) = &mut *lock(&self.clock) {
             clock.ends()
@@ -308,7 +311,6 @@ impl Up {
             let mut clock = lock(&self.clock);
             clock.take().map(Clock::thread).into_iter().for_each(joins);
         }
-        let mut hang = self.board.end_lenders();
         if !has_gone {
             hang.push(Lent::WallClock);
         }
@@ -360,7 +362,9 @@ impl Builder {
     /// The machine asks once a second, on a thread of its own, so it has to answer at once. If its own clock is up to 100 ms ahead or behind,
     /// that goes a little slower or faster for a second. If it's further away, it jumps. A program's monotonic clock doesn't go by this.
     ///
-    /// If it hangs, so does nobody else. Only the end of the machine waits for it, and says so then: [`Lent::WallClock`].
+    /// If it hangs, so does no program. Whoever ends the machine waits for it as long as they said, and hears so then: [`Lent::WallClock`].
+    /// Two have no such limit, and wait until it answers: the drop of the last [`Machine`] if nobody has ended that before, and
+    /// [`Builder::start`] if the kernel breaks down while it starts.
     pub fn wall_clock(mut self, says: impl Fn() -> SystemTime + Send + 'static) -> Builder {
         self.wall = Box::new(says);
         self
@@ -495,7 +499,7 @@ pub struct LaunchSpec {
     /// fails. All images of a machine have 16 GiB together.
     ///
     /// **Nobody may write to the file or shorten it in all that time.** That can end this whole process. The file may be
-    /// deleted.
+    /// deleted. If the machine ended without one of its CPUs ([`Wreck::left_behind`]), the file stays mapped until the host lets go of that one.
     pub image: Option<Arc<File>>,
 }
 impl LaunchSpec {
@@ -945,7 +949,10 @@ impl std::error::Error for ShutdownError {
 ))]
 mod tests {
     use super::*;
-    use crate::{jobs::Pipe, stdio::OwnOutput};
+    use crate::{
+        jobs::Pipe,
+        stdio::{Lenders, OwnOutput},
+    };
     use carrick_bare::{
         HangLimit,
         peer::{COMMAND_LEN, Step, data},
@@ -1433,6 +1440,34 @@ mod tests {
         });
     }
 
+    /// The CPUs have left, and the first still waits for the thread of a lent stream.
+    #[test]
+    fn the_second_waits_for_a_lent_stream_too() {
+        alone(|| {
+            let machine = machine();
+            let (goes, gone) = channel::<()>();
+            let slow = thread::spawn(move || {
+                gone.recv().expect_err("nobody sends anything");
+            });
+            machine.0.board.lends(Lenders::with_a_slow_one(slow));
+            let (tell, hear) = channel();
+            let both = [0; 2].map(|_| {
+                let (machine, tell) = (machine.clone(), tell.clone());
+                thread::spawn(move || {
+                    machine.give_up(LIMIT.time());
+                    tell.send(()).expect("it hears that");
+                })
+            });
+            let early = hear.recv_timeout(Duration::from_millis(200));
+            let left = "the thread of a lent stream is left";
+            assert_eq!(early, Err(RecvTimeoutError::Timeout), "{left}");
+            drop(goes);
+            for one in both {
+                one.join().expect("it gave up");
+            }
+        });
+    }
+
     /// A CPU's second ring never comes back, as if the host waited for a disk there. No kick gets a thread out of that.
     struct Keeps {
         link: Arc<Link>,
@@ -1542,10 +1577,17 @@ mod tests {
             let other = machine.clone();
             let first = thread::spawn(move || other.give_up(Duration::MAX));
             // From then on it's the first, whoever else comes.
-            while !lock(&machine.0.threads).is_empty() {
+            while (machine.0.threads.try_lock()).is_ok_and(|threads| !threads.is_empty()) {
                 thread::yield_now()
             }
-            machine.give_up(Duration::from_millis(100));
+            let (tell, hear) = channel();
+            let second = thread::spawn(move || {
+                machine.give_up(Duration::from_millis(100));
+                tell.send(()).expect("the test is there");
+            });
+            hear.recv_timeout(LIMIT.time() / 2)
+                .expect("the second one waits as long as the first");
+            second.join().expect("no panic");
             // The other one has heard that nobody waits any longer.
             first.join().expect("no panic");
             drop(answers);
