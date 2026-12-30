@@ -1,8 +1,8 @@
 {
   "program": "clone",
   "arch": "x86_64",
-  "program_sha256": "c7dc63947ad3792b7a434ded77c57bc8d173fda399609292bd42dfb16ef084bb",
-  "kernel": "7.0.0-1018-aws",
+  "program_sha256": "0cff1ebe345e87da1d89012f1681654508d1db51e36f0c436cb9f77cd1d815c2",
+  "kernel": "7.0.0-1020-azure",
   "taken": {
     "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
     "runs": 20
@@ -18,7 +18,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "4e0cf18bced709c93a086f2f8bb58c8ac846a2a99d1ccc2a21509d8a43b21706",
+    "by_sha256": "759b5af82eb94cedbff8c6dcde3efbed5405a04c9e05118c1563a77966a52fee",
     "noticed": [
       0,
       1,
