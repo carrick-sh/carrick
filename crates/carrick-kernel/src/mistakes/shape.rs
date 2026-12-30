@@ -12,7 +12,7 @@ carrick_wire::mistakes! {
     /// Two rows are joined, and there is one too many.
     SixInARow => ["carrick-kernel model::shape::many::five_in_a_row" says "so many are in a row",
         "carrick-kernel model::shape::ships::five_in_a_row" says "so many are in a row"];
-    /// A thing holds very many others, and whoever puts it somewhere has the lock for as long as that takes.
+    /// A thing holds very many others, and a look goes through all of them.
     TheWayHasNoEnd => ["carrick-kernel model::shape::many::a_look_has_an_end" says "too many below",
         "carrick-kernel model::shape::ships::a_look_has_an_end" says "too many below"];
     /// Many are below, many are above, and each way alone would do.
