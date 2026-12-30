@@ -11,8 +11,9 @@ use crate::{
     drain_here, finishes,
     lookout::{
         After, Asked, Awaits, Entry, Grants, Kind, Leaves, Lookout, Lookouts, NotAdded, Nth, Saw,
-        Shown, Taken, There, Thing, Times, Turn,
+        Taken, There, Thing, Times, Turn,
     },
+    shown::{Rests, Shown, Wants},
 };
 use carrick_arch::Pages;
 use carrick_mem::{PocketSize, Pool, Pooled, Ref, Sys, Tally};
@@ -20,6 +21,7 @@ use carrick_sync::{
     At, Current, Drain, DrainList, Gate, InRounds, Node, ObjectL, OnlyLooks, Platform, Prompt,
     Rounds, SizeL, State, Until, WatchL,
 };
+use core::{cell::Cell, ptr};
 use std::boxed::Box;
 
 crate::scenarios! {
@@ -110,7 +112,7 @@ enum Watched<const SHIPS: bool> {
 struct Places<const SHIPS: bool> {
     first: Node<Toy, ObjectL, S<SHIPS>>,
     second: Node<Toy, ObjectL, S<SHIPS>>,
-    another: Node<Shown, ObjectL, S<SHIPS>>,
+    another: Node<Shown<There>, ObjectL, S<SHIPS>>,
 }
 type All<const SHIPS: bool> = Lookout<Toys, S<SHIPS>>;
 type One<const SHIPS: bool> = Entry<Toys, S<SHIPS>>;
@@ -149,7 +151,7 @@ impl<const SHIPS: bool> Thing<Toys, S<SHIPS>> for Watched<SHIPS> {
             Nth::Second => 2,
         };
         if let Some(another) = self.another(gate) {
-            let news = another.shown.with(at, |shown, _| shown.news())?;
+            let news = another.watching.reads(at).news_of(There::Something)?;
             return Some(Saw { signs, news });
         }
         let toy = self.toy(gate)?.reads(at);
@@ -164,7 +166,11 @@ impl<const SHIPS: bool> Thing<Toys, S<SHIPS>> for Watched<SHIPS> {
         awaits: Awaits,
     ) {
         if let Some(another) = entry.thing.another(gate) {
-            (another.shown).enrol(at, entry, |one: &One<SHIPS>| &one.places.another, awaits)
+            let wants = Wants {
+                counts: There::Something,
+                until: awaits,
+            };
+            (another.watching).enrol(at, entry, |one: &One<SHIPS>| &one.places.another, wants)
         }
         if let Some(toy) = entry.thing.toy(gate) {
             toy.enrol(at, entry, place(gate), awaits)
@@ -172,7 +178,7 @@ impl<const SHIPS: bool> Thing<Toys, S<SHIPS>> for Watched<SHIPS> {
     }
     fn withdraws(entry: &One<SHIPS>, gate: Nth, at: &mut At<'_, WatchL>) {
         if let Some(another) = entry.thing.another(gate) {
-            another.shown.withdraw(at, &entry.places.another);
+            another.watching.withdraw(at, &entry.places.another);
         }
         if let Some(toy) = entry.thing.toy(gate) {
             toy.withdraw(at, place(gate)(entry));
@@ -198,18 +204,35 @@ fn begins<const SHIPS: bool>() -> (
     start_with::<SHIPS>(1024, |_, _| Ok(()));
     let world: &'static World<SHIPS> = Box::leak(Box::new(World::new()));
     runs(world.me(0));
+    let rests: &'static Rests<S<SHIPS>> = Box::leak(Box::default());
+    RESTS.set(ptr::from_ref(rests).cast());
     let lookout = another::<SHIPS>();
     (world, world.me(0), lookout)
 }
 fn another<const SHIPS: bool>() -> Ref<All<SHIPS>> {
-    let from: &'static Lookouts<Toys, S<SHIPS>> = Box::leak(Box::default());
+    let from: &'static Lookouts<Toys, S<SHIPS>> = Box::leak(Box::new(Lookouts::new(rests())));
     let by = Tally::new(&mut top()).expect("there is memory");
     let lookout = Lookout::new(&mut top(), from, by).expect("there is memory");
     drains::<SHIPS>();
     lookout
 }
+std::thread_local! {
+    /// This order's list of things with a rest. Loom runs all its threads on one.
+    static RESTS: Cell<*const ()> = const { Cell::new(ptr::null()) };
+}
+fn rests<const SHIPS: bool>() -> &'static Rests<S<SHIPS>> {
+    // SAFETY: `begins` has put it there for this order, and it's never dropped.
+    unsafe { &*RESTS.get().cast() }
+}
+/// What this CPU has to do before it goes on. There is no thread of the kernel's here, so each CPU also has a turn at what is left for that
+/// thread. `model/shown.rs` has the thread.
 fn drains<const SHIPS: bool>() {
-    drain_here::<S<SHIPS>>(&mut top().lend())
+    loop {
+        drain_here::<S<SHIPS>>(&mut top().lend());
+        if !rests::<SHIPS>().has_a_turn(&mut top().lend()) {
+            return;
+        }
+    }
 }
 fn in_turn<const SHIPS: bool, R>(
     of: &Ref<All<SHIPS>>,
@@ -477,7 +500,7 @@ fn a_new_one_with_the_same_key<const SHIPS: bool>() {
         runs(world.me(1));
         comes(old);
         drains::<SHIPS>();
-        of.loses(&mut top(), &entry);
+        of.loses(&mut top().lend(), &entry);
         drop((of, entry));
         drains::<SHIPS>()
     });
@@ -507,7 +530,7 @@ fn both_ends_at_once<const SHIPS: bool>() {
     beside::<SHIPS>(move || {
         runs(world.me(1));
         comes(toy);
-        of.loses(&mut top(), &its);
+        of.loses(&mut top().lend(), &its);
         drop((of, its));
         drains::<SHIPS>()
     });
@@ -815,8 +838,10 @@ fn one_in_line_is_behind_a_portion<const SHIPS: bool>() {
         agrees(lookout);
         assert!(
             lookout
-                .shown
-                .with(&mut top(), |shown, _| shown.news().is_none())
+                .watching
+                .reads(&mut top())
+                .news_of(There::Something)
+                .is_none()
         );
         assert_eq!(takes(lookout, &me), [], "nothing is there")
     }
@@ -894,7 +919,7 @@ fn a_thing_ends_between_two_parts<const SHIPS: bool>() {
     beside::<SHIPS>(move || {
         runs(world.me(1));
         comes(toys[1]);
-        of.loses(&mut top(), &its);
+        of.loses(&mut top().lend(), &its);
         drop((of, its));
         drains::<SHIPS>()
     });

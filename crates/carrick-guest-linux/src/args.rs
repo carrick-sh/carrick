@@ -759,6 +759,17 @@ impl<T: Record> Place<T> {
     {
         give(cx, self.at, record)
     }
+    /// The same, for a sleep, which writes there at each stop of its process.
+    pub(crate) fn put_each_time<S: Sys>(
+        &self,
+        cx: &mut Cx<'_, S>,
+        record: T,
+    ) -> Result<(), NotCopied>
+    where
+        T: Gives,
+    {
+        give(cx, self.at, record)
+    }
     fn copy<S: Sys, R>(
         &self,
         cx: &mut Cx<'_, S>,
