@@ -683,9 +683,18 @@ carrick_wire::mistakes! {
     /// Something changes while another change is still on its way along the queue. Nobody goes back to those who have been looked at already.
     ANewChangeIsTheOldRound => ["carrick-sync model::rounds::many::a_newer_change_takes_over" says "I2: somebody waits for what is there",
         "carrick-sync model::rounds::ships::a_newer_change_takes_over" says "I2: somebody waits for what is there"];
-    /// One drain changes many gates, and each of them looks at a few there. Whoever hears of one may change the next, and nobody pauses.
-    EachChangeInADrainLooks => ["carrick-kernel model::shown::many::one_drain_looks_once" says "who has heard in one drain",
+    /// One drain changes many gates, and each of them looks at a portion of its own. Whoever hears of one may change the next, and nobody pauses.
+    EachChangeInADrainLooks => ["carrick-sync gate::looks::one_drain_looks_at_a_portion_in_all" says "looks of one drain",
+        "carrick-kernel model::shown::many::one_drain_looks_once" says "who has heard in one drain",
         "carrick-kernel model::shown::ships::one_drain_looks_once" says "who has heard in one drain"];
+    /// A drain has looked at a portion, and the next one takes that for its own.
+    ADrainNeverForgetsItsLooks => ["carrick-sync gate::looks::one_drain_looks_at_a_portion_in_all" says "looks of the next drain"];
+    /// One drain changes many gates, and only the first one looks at anybody. Somebody writes a byte, and asks a set in a set in a set at once.
+    OnlyTheFirstChangeLooks => ["carrick-sync gate::looks::one_drain_looks_at_a_portion_in_all" says "looks of one drain",
+        "carrick-ladder epolls::a_whole_row_of_sets_hears_of_a_byte_at_once" says "a row of sets"];
+    /// A change gets only a part of the drain's portion, and says that nobody is left behind it. Whoever still waits there never hears.
+    APartOfAPortionLeavesNobody => ["carrick-sync gate::looks::a_change_gets_what_is_left_of_the_portion" says "how many hear in the end",
+        "carrick-sync gate::looks::one_drain_looks_at_a_portion_in_all" says "at so many gates somebody is left"];
     /// A gate changes at a drain point, nobody waits there, and it says that somebody is left.
     AnEmptyQueueHasARest => ["carrick-kernel model::shown::many::nobody_waits_at_the_end" says "LEAVE: somebody still waits for a thing, and all have left",
         "carrick-kernel model::shown::ships::nobody_waits_at_the_end" says "LEAVE: somebody still waits for a thing, and all have left"];

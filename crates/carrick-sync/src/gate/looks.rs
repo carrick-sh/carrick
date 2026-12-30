@@ -6,7 +6,7 @@ use super::*;
 use crate::{Alert, ChangeL, DrainList, Keep, MaySleep, Node, ObjectL, Observer, RawLock};
 use std::{
     boxed::Box,
-    cell::{Cell, UnsafeCell},
+    cell::{Cell, RefCell, UnsafeCell},
     mem::ManuallyDrop,
     ops::Deref,
     ptr::NonNull,
@@ -1058,4 +1058,164 @@ fn a_round_keeps_the_order() {
         round = gate.a_portion(&mut top(), round)
     }
     assert!(round.is_over(), "somebody is left")
+}
+
+/// How often something has come. It has a portion of the ordinary size.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct Comes(u64);
+impl State for Comes {
+    type Shared = Rounds;
+    /// So often it has to have come.
+    type Want = u64;
+    type Got = ();
+    const NAME: &'static str = "what comes";
+    fn ready(&self, _: &Rounds, often: &u64) -> bool {
+        self.0 >= *often
+    }
+    fn take(&mut self, _: &Rounds, _: &u64) {}
+}
+impl InRounds for Comes {}
+impl OnlyLooks for Comes {}
+/// It stays for ever. So if a test fails, its own words come out, and not that somebody still waits there.
+type Way = &'static Gate<Comes, ObjectL, Alone>;
+fn new_gate() -> Way {
+    Box::leak(Box::new(Gate::new(Comes::default())))
+}
+/// An object that changes another gate once it hears, as a set in a set does.
+struct Tells {
+    node: Node<Comes, ObjectL, Alone>,
+    to: Option<Way>,
+}
+std::thread_local! {
+    static GRANTS: Cell<u32> = const { Cell::new(0) };
+    /// The gates where a change has left somebody. Whoever isn't here is never looked at again.
+    static LEFT: RefCell<Vec<Way>> = const { RefCell::new(Vec::new()) };
+}
+#[derive(Clone)]
+struct CountedTells(Arc<Tells>);
+impl Deref for CountedTells {
+    type Target = Tells;
+    fn deref(&self) -> &Tells {
+        &self.0
+    }
+}
+// SAFETY: as for `Counted`.
+unsafe impl Keep<Tells> for CountedTells {
+    fn into_raw(self) -> NonNull<Tells> {
+        NonNull::from(ManuallyDrop::new(self).0.as_ref())
+    }
+    unsafe fn from_raw(raw: NonNull<Tells>) -> Self {
+        // SAFETY: `into_raw` has kept one count of an `Arc`, and this takes it.
+        CountedTells(unsafe { Arc::from_raw(raw.as_ptr()) })
+    }
+}
+impl Observer<Comes> for Tells {
+    type Ref = CountedTells;
+    fn granted(this: &CountedTells, at: &mut At<'_, Drain>, _: ()) {
+        GRANTS.set(GRANTS.get() + 1);
+        if let Some(to) = this.to {
+            comes(to, at)
+        }
+    }
+}
+fn comes<H: Level>(gate: Way, at: &mut At<'_, H>) {
+    if gate.changes_at_a_drain(at, |comes| comes.0 += 1) == Left::Some {
+        LEFT.with_borrow_mut(|left| left.push(gate))
+    }
+}
+fn drains() {
+    LIST.with(|list| list.run(&mut top().lend()));
+}
+/// What the kernel's thread does: it goes on at each gate where somebody is left, and at no other.
+fn finishes() {
+    for gate in LEFT.take() {
+        while gate.looks_on(&mut top().lend()) == Left::Some {}
+        drains()
+    }
+}
+/// Two gates change in one drain, and 40 wait at each. **The second change gets what the first one has left of the portion:** 24. It says that somebody
+/// is left there, so the other 16 hear too.
+#[test]
+fn a_change_gets_what_is_left_of_the_portion() {
+    const EACH: usize = 40;
+    let gates: [Way; 2] = [(); 2].map(|()| new_gate());
+    let waits = |at: Way| {
+        let (node, to) = (Node::new(), None);
+        let new = CountedTells(Arc::new(Tells { node, to }));
+        at.enrol(&mut top(), &new, |it: &Tells| &it.node, 1);
+        new
+    };
+    let all: Vec<_> = (gates.into_iter())
+        .flat_map(|gate| (0..EACH).map(move |_| (gate, waits(gate))))
+        .collect();
+    drains();
+    GRANTS.set(0);
+    let many = looks(|| {
+        for gate in gates {
+            comes(gate, &mut top().lend::<Drain>())
+        }
+        drains()
+    });
+    assert_eq!(many, A_PORTION as u32, "looks of one drain");
+    assert_eq!(GRANTS.get(), A_PORTION as u32, "how many go in one drain");
+    finishes();
+    assert_eq!(GRANTS.get(), 2 * EACH as u32, "how many hear in the end");
+    for (gate, one) in &all {
+        gate.withdraw(&mut top(), &one.node);
+    }
+}
+/// One drain changes a gate, and whoever hears of that changes many more, where very many wait. **All of these changes together look at one portion,
+/// and let no more than that go.** The next drain has a portion of its own. Whoever is left is found by somebody who goes on at each gate.
+#[test]
+fn one_drain_looks_at_a_portion_in_all() {
+    const PORTION: u32 = A_PORTION as u32;
+    /// So many gates hear of the first one, and so many wait at each.
+    const GATES: u32 = 20;
+    const EACH: u32 = 40;
+    // Those who wait at the others hear of the first change, or of none. A look is a look.
+    for (often, all_go) in [(1, GATES + GATES * EACH), (9, GATES)] {
+        let first = new_gate();
+        let others: Vec<Way> = (0..GATES).map(|_| new_gate()).collect();
+        let waits = |at: Way, often, to: Option<Way>| {
+            let node = Node::new();
+            let new = CountedTells(Arc::new(Tells { node, to }));
+            at.enrol(&mut top(), &new, |it: &Tells| &it.node, often);
+            new
+        };
+        let mut all = Vec::new();
+        for &other in &others {
+            all.push((first, waits(first, 1, Some(other))));
+            for _ in 0..EACH {
+                all.push((other, waits(other, often, None)))
+            }
+        }
+        drains();
+        GRANTS.set(0);
+        let many = looks(|| {
+            comes(first, &mut top());
+            drains()
+        });
+        assert_eq!(many, PORTION, "looks of one drain");
+        let go = if often == 1 { PORTION } else { GATES };
+        assert_eq!(GRANTS.get(), go, "how many go in one drain");
+        // The first gate took 20, and that leaves 44: the first of the others is done, and nobody else is.
+        let left = LEFT.with_borrow(Vec::len);
+        assert_eq!(
+            left,
+            (GATES - 1) as usize,
+            "at so many gates somebody is left"
+        );
+        // Another drain begins again.
+        let many = looks(|| {
+            comes(others[1], &mut top());
+            drains()
+        });
+        let left = if often == 1 { EACH - 4 } else { EACH };
+        assert_eq!(many, left, "looks of the next drain");
+        finishes();
+        assert_eq!(GRANTS.get(), all_go, "how many go in the end");
+        for (gate, one) in &all {
+            gate.withdraw(&mut top(), &one.node);
+        }
+    }
 }

@@ -5,7 +5,7 @@
 //! that are old stand in front: whoever joins has looked, and whoever is looked at and can't go goes to the back. So a change makes everybody
 //! old by counting one up, and nobody has to remember where a hold has stopped.
 use super::*;
-use crate::{ChangeL, DrainList, Law};
+use crate::{ChangeL, Law};
 use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 /// Which change of a gate. None has the first number, so nobody is old at a gate that hasn't changed yet.
@@ -150,9 +150,19 @@ impl<T: InRounds, L: Spin, P: Platform> Waiting<T, L, P> {
         } else {
             T::A_PORTION
         };
-        for _ in 0..few {
+        self.looks_at(shared, at, nr, few).0
+    }
+    /// Looks at so many that are old at most, and says at how many it has.
+    fn looks_at(
+        &mut self,
+        shared: &T::Shared,
+        at: &mut At<'_, L>,
+        nr: RoundNr,
+        few: usize,
+    ) -> (Round, usize) {
+        for looked_at in 0..few {
             let Some(first) = self.queue.first().filter(|it| self.is_old(shared, it)) else {
-                return Round(None);
+                return (Round(None), looked_at);
             };
             P::looks_at_one();
             // SAFETY: we hold the lock, and it is in our queue.
@@ -174,7 +184,7 @@ impl<T: InRounds, L: Spin, P: Platform> Waiting<T, L, P> {
             }
         }
         let is_left = self.queue.first().is_some_and(|it| self.is_old(shared, it));
-        Round(is_left.then_some(nr))
+        (Round(is_left.then_some(nr)), few)
     }
 }
 impl<T: OnlyLooks, L: Spin, P: Platform> Gate<T, L, P> {
@@ -213,8 +223,8 @@ impl<T: OnlyLooks, L: Spin, P: Platform> Gate<T, L, P> {
     }
     /// The same for whoever may not pause, and so can't [go on](Self::goes_on). Whoever is left is somebody else's: [`looks_on`](Self::looks_on).
     ///
-    /// One drain may change many gates, because whoever goes may be an object that changes another one. **Only the first of them looks at anybody
-    /// there** (`DrainList::looks`). So what happens between two pauses doesn't grow with them.
+    /// One drain may change many gates, because whoever goes may be an object that changes another one. **It looks at one portion in all,** whichever
+    /// gates they wait at (`DrainList::may_look_at`). So what happens between two pauses doesn't grow with them.
     pub fn changes_at_a_drain<H: Level>(&self, at: &mut At<'_, H>, f: impl FnOnce(&mut T)) -> Left {
         self.hold_raw(at, |w, at| {
             let nobody_waits = w.queue.is_empty();
@@ -227,11 +237,20 @@ impl<T: OnlyLooks, L: Spin, P: Platform> Gate<T, L, P> {
                 };
             };
             // SAFETY: it only looks at a mark.
-            let is_first = unsafe { P::drain_list(DrainList::looks) };
-            if !is_first && !wrong!(EachChangeInADrainLooks) {
-                return Left::Some;
+            let mut few = unsafe { P::drain_list(|list| list.may_look_at(T::A_PORTION)) };
+            if wrong!(EachChangeInADrainLooks) {
+                few = T::A_PORTION
             }
-            w.looks_at_a_few(&self.shared, at, nr).into()
+            if few < T::A_PORTION && wrong!(OnlyTheFirstChangeLooks) {
+                few = 0
+            }
+            let (round, many) = w.looks_at(&self.shared, at, nr, few);
+            // SAFETY: it only counts.
+            unsafe { P::drain_list(|list| list.has_looked_at(many)) }
+            if few < T::A_PORTION && wrong!(APartOfAPortionLeavesNobody) {
+                return Left::Nobody;
+            }
+            round.into()
         })
     }
     /// The next few at whom nobody has looked since the last change, whoever made that.

@@ -462,7 +462,7 @@ fn nobody_waits_at_the_end<const SHIPS: bool>() {
     drains::<SHIPS>();
     machine.ends(thing)
 }
-/// Whoever hears of the first thing changes another one, all in one drain. Only the first one looks at anybody there.
+/// Whoever hears of the first thing changes another one, all in one drain. A portion is one here, so the first change has used it up.
 fn one_drain_looks_once<const SHIPS: bool>() {
     let machine = Machine::<SHIPS>::new();
     let things = [machine.thing(), machine.thing()];
