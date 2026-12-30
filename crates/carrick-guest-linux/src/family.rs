@@ -4278,13 +4278,11 @@ pub(crate) enum ThreadState {
 }
 impl ThreadState {
     /// One rule for a live thread's state in both `/proc/.../stat` and `/proc/.../status`.
-    pub(crate) const fn of_live(stopped: bool, waiting: bool) -> ThreadState {
-        if stopped {
-            ThreadState::Stopped
-        } else if waiting {
-            ThreadState::Sleeping
-        } else {
-            ThreadState::Running
+    pub(crate) const fn of_live(live: signal::LiveState) -> ThreadState {
+        match live {
+            signal::LiveState::Stopped => ThreadState::Stopped,
+            signal::LiveState::Sleeping => ThreadState::Sleeping,
+            signal::LiveState::Running => ThreadState::Running,
         }
     }
     /// Bare: ASCII state letter (`R`, `S`, `T`, `Z`).
@@ -4588,7 +4586,7 @@ impl<S: Sys> Family<S> {
                 } => {
                     let nth = checked.nth.unwrap_or(*main);
                     if let Some(ts) = member.signals.proc_thread_stat(at, nth, *main) {
-                        let state = ThreadState::of_live(ts.stopped, ts.waiting);
+                        let state = ThreadState::of_live(ts.state);
                         Some(ProcStat {
                             tid: checked.tid,
                             name: ts.name,
@@ -4665,7 +4663,7 @@ impl<S: Sys> Family<S> {
                 } => {
                     let nth = checked.nth.unwrap_or(*main);
                     if let Some(ts) = member.signals.proc_thread_status(at, nth, *main) {
-                        let state = ThreadState::of_live(ts.stopped, ts.waiting);
+                        let state = ThreadState::of_live(ts.state);
                         Some(ProcStatus {
                             tgid: checked.owner_pid,
                             tid: checked.tid,
@@ -4909,7 +4907,7 @@ impl<S: Sys> Family<S> {
             }
         };
         let ts = member.signals.proc_thread_stat(at, nth, main)?;
-        let state = ThreadState::of_live(ts.stopped, ts.waiting);
+        let state = ThreadState::of_live(ts.state);
         Some(ProcStat {
             tid,
             name: ts.name,

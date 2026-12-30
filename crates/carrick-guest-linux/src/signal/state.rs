@@ -460,12 +460,18 @@ impl<'a, S: Sys> ForThread<'a, S> {
         self.process.name(at, self.nth)
     }
 }
+/// Live scheduling state of a thread for `/proc/.../stat` and `/proc/.../status`.
+#[derive(Clone, Copy)]
+pub(crate) enum LiveState {
+    Running,
+    Sleeping,
+    Stopped,
+}
 /// Snapshot of a live thread's name, wait state, and process thread count for `/proc/.../stat`.
 #[derive(Clone, Copy)]
 pub(crate) struct ThreadStat {
     pub(crate) name: ThreadName,
-    pub(crate) stopped: bool,
-    pub(crate) waiting: bool,
+    pub(crate) state: LiveState,
     /// Bare: count of threads in this process (including an exited leader while siblings live).
     pub(crate) threads: u32,
 }
@@ -491,8 +497,7 @@ impl SignalMasks {
 #[derive(Clone, Copy)]
 pub(crate) struct ThreadStatus {
     pub(crate) name: ThreadName,
-    pub(crate) stopped: bool,
-    pub(crate) waiting: bool,
+    pub(crate) state: LiveState,
     /// Bare: count of threads in this process (including an exited leader while siblings live).
     pub(crate) threads: u32,
     pub(crate) masks: SignalMasks,
@@ -2266,12 +2271,17 @@ impl<S: Sys> OfProcess<S> {
             )
         })
     }
-    /// One rule for whether a live thread is stopped or sleeping in `/proc/.../stat` and `/proc/.../status`.
-    fn thread_stopped_and_waiting(all: &Signals<S>, one: &OfOne<S>) -> (bool, bool) {
+    /// One rule for a live thread's state in `/proc/.../stat` and `/proc/.../status`.
+    fn thread_live_state(all: &Signals<S>, one: &OfOne<S>) -> LiveState {
         let stood = all.halt.has_counted(&one.stood) || wrong!(ProcToldToStopShowsTAlready);
         let stopped = all.halt.is_on() && stood && !wrong!(ProcStoppedShowsAsSleeping);
-        let waiting = one.runs.as_ref().is_some_and(|thread| thread.is_waiting());
-        (stopped, waiting)
+        if stopped {
+            LiveState::Stopped
+        } else if one.runs.as_ref().is_some_and(|thread| thread.is_waiting()) {
+            LiveState::Sleeping
+        } else {
+            LiveState::Running
+        }
     }
     /// Read-only snapshot of a live thread for `/proc/.../stat`. Never wakes, stops, or waits.
     pub(crate) fn proc_thread_stat<H: Level>(
@@ -2282,12 +2292,11 @@ impl<S: Sys> OfProcess<S> {
     ) -> Option<ThreadStat> {
         self.all.with(at, |all, _| {
             let one = all.each.get(&nth)?;
-            let (stopped, waiting) = Self::thread_stopped_and_waiting(all, one);
+            let state = Self::thread_live_state(all, one);
             let leader_gone = all.each.get(&main).is_none();
             Some(ThreadStat {
                 name: one.name,
-                stopped,
-                waiting,
+                state,
                 threads: all.count.saturating_add(u32::from(leader_gone)),
             })
         })
@@ -2327,14 +2336,13 @@ impl<S: Sys> OfProcess<S> {
     ) -> Option<ThreadStatus> {
         self.all.with(at, |all, _| {
             let one = all.each.get(&nth)?;
-            let (stopped, waiting) = Self::thread_stopped_and_waiting(all, one);
+            let state = Self::thread_live_state(all, one);
             let leader_gone = all.each.get(&main).is_none();
             let (sig_ign, sig_cgt) = all.actions.ignored_and_caught();
             let sig_blk = one.left_blk.unwrap_or(one.held_back);
             Some(ThreadStatus {
                 name: one.name,
-                stopped,
-                waiting,
+                state,
                 threads: all.count.saturating_add(u32::from(leader_gone)),
                 masks: SignalMasks {
                     sig_pnd: one.for_thread,
@@ -2357,8 +2365,7 @@ impl<S: Sys> OfProcess<S> {
             };
             ThreadStatus {
                 name: all.the_first_name,
-                stopped: false,
-                waiting: false,
+                state: LiveState::Running,
                 threads: all.count.saturating_add(1),
                 masks: SignalMasks {
                     sig_pnd: SignalSet::EMPTY,
