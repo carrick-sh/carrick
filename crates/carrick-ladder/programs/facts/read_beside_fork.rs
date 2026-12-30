@@ -9,7 +9,7 @@ pub const PROGRAM: Program = Program::manual(
             ..Facts::of(Case::plain("read_beside_fork"))
         },
         Facts {
-            due: Due::With(Slice(5)),
+            due: Due::AlreadyIn(Slice(5)),
             ..Facts::of(Case {
                 name: "read_beside_fork-epoll",
                 args: &["epoll"],
