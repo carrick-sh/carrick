@@ -1376,32 +1376,32 @@ record! {
     ///
     /// Bare: `gap` and `rest` are 0, and nobody reads them as anything.
     pub struct SigInfo {
-        what: SigWhat,
+        pub(crate) what: SigWhat,
         gap: u32,
-        child: SigChild,
-        value: SigValue,
+        pub(crate) child: SigChild,
+        pub(crate) value: SigValue,
         rest: [u64; 10],
     }
     /// Which signal it's about, and why it came.
     ///
     /// Bare: `signal`, `errno` and `code` are as C has them. Only one place fills them in, each by its name.
     pub struct SigWhat {
-        signal: u32,
-        errno: u32,
-        code: u32,
+        pub(crate) signal: u32,
+        pub(crate) errno: u32,
+        pub(crate) code: u32,
     }
     /// Which child, whose it was, and its code or the signal that ended it.
     ///
     /// Bare: `pid` and `status` are as C has them. Only one place fills them in, each by its name.
     pub struct SigChild {
-        pid: u32,
-        user: Uid,
-        status: u32,
+        pub(crate) pid: u32,
+        pub(crate) user: Uid,
+        pub(crate) status: u32,
     }
 }
 record! {
     /// What `sigqueue` brings along, and all else that Linux takes from a program. What it means goes by the code, and only the receiver knows.
-    pub struct SigValue([u32; 5]);
+    pub struct SigValue(pub(crate) [u32; 5]);
 }
 const _: () = {
     laid_out(size_of::<SigInfo>() == 128);

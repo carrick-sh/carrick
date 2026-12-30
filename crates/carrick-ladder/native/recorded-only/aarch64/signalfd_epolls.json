@@ -1,0 +1,42 @@
+{
+  "program": "signalfd_epolls",
+  "arch": "aarch64",
+  "program_sha256": "66531c3d2e39ff4bf105dbe15dd5ebb9791d84fdc288648b4b30ab2a72c0152a",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 422,
+  "stdout_sha256": "dc8214b482043bbc5d725a7a505c4fb6d4ab8a4bd63701f7c52a2150377ae524",
+  "stdout": "another thread has added it, and lives on\n  one for the process. This thread asks 1\n    the other one asks 1\n    read 10\n  one for the other one, which asks 1\n    read 10\n    it asks 0\nwhoever has added it has ended\n  one for the process 1\n    read 10\nEPOLLET\n  one has come 1\n    again 0\n  the same one again 0\n  one that isn't in its set 1\n    read 10\nSIGUSR2 waits, and somebody sleeps. Now another set has it\n  says 1\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "25acbc8561b7c0afdd6afc1a13a5ad1a59ead0f3633536df8eda41fba4d1826a",
+    "noticed": [
+      20,
+      21,
+      22,
+      56,
+      57,
+      63,
+      64,
+      74,
+      98,
+      124,
+      129,
+      130,
+      135,
+      172,
+      220,
+      222
+    ],
+    "unnoticed": []
+  }
+}

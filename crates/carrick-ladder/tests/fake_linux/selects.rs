@@ -15,17 +15,17 @@ const SETS: [u64; 3] = [OWN + 0x600, OWN + 0x620, OWN + 0x640];
 const MOST: u32 = 192;
 
 /// All three, to read, to write and special: the descriptors in each.
-type Three = [&'static [u32]; 3];
+pub(super) type Three = [&'static [u32]; 3];
 /// The seconds, and the rest of a second as the call counts it.
 type Time = [u64; 2];
 /// Which call, how many descriptors it means, and its time before and behind the call.
 #[derive(Clone, Copy, Debug)]
-struct Asks {
+pub(super) struct Asks {
     call: u64,
     below: u32,
     time: Option<[Time; 2]>,
 }
-const FOR_EVER: Asks = Asks {
+pub(super) const FOR_EVER: Asks = Asks {
     call: PSELECT6,
     below: 9,
     time: None,
@@ -36,7 +36,13 @@ fn word(set: &[u32], nth: u32) -> u64 {
 }
 impl Family {
     /// It asks for these, and `found` is in the sets afterwards, or what was there before if that is `None`.
-    fn selects(&mut self, asks: Asks, sets: Three, answer: Answer, found: Option<Three>) {
+    pub(super) fn selects(
+        &mut self,
+        asks: Asks,
+        sets: Three,
+        answer: Answer,
+        found: Option<Three>,
+    ) {
         let Asks { call, below, time } = asks;
         for (set, at) in sets.iter().zip(SETS) {
             for nth in 0..MOST / 64 {
