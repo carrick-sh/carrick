@@ -26,7 +26,7 @@ pub const PROGRAM: Program = Program::manual(
             otherwise_on_arm64: Some(
                 "when stopped by SIGSTOP while sleeping in read, Linux 7.0 on arm64 reports `-1 0x<sp> 0x<pc>` while x86-64 reports the read syscall with 9 fields",
             ),
-            due: Due::AlreadyIn(Slice(5)),
+            due: Due::With(Slice(5)),
             ..Facts::of(Case {
                 name: "proc_syscall-stopped",
                 args: &["stopped"],
