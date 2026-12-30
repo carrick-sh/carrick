@@ -1,8 +1,9 @@
 #![no_std]
 #![no_main]
 
-//! setitimer(2) (`ITIMER_PROF` at 1 ms) beside repeated `fork(2)`:
-//! a fork under a 1 ms profiling timer completes and its `SIGPROF` handler runs.
+//! setitimer(2) (`ITIMER_PROF` at 1 ms) beside `fork(2)` of a parent with many written pages:
+//! verifies that `ITIMER_PROF` hits while `fork(2)` is in progress, the fork still commits,
+//! and the `SIGPROF` handler runs on return from `fork(2)`.
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
@@ -45,7 +46,9 @@ fn main(start: Start) {
     }
     const READ_WRITE: u64 = 3;
     const PRIVATE_ANONYMOUS: u64 = 0x22;
-    const PAGES: usize = 16;
+    // 16384 written pages (64 MiB) so copying the page tables during fork(2) takes enough
+    // kernel CPU time to reliably overlap with the 1 ms ITIMER_PROF tick.
+    const PAGES: usize = 16384;
     let buf = must(call(
         MMAP,
         [
@@ -72,31 +75,30 @@ fn main(start: Start) {
     must(call(SETITIMER, [ITIMER_PROF, &raw const one_ms as u64, 0]));
 
     let mut forks = 0u64;
-    while forks < 32 || (PROF_HITS.load(Ordering::Relaxed) == 0 && forks < 512) {
+    let mut during_fork = 0u64;
+    while during_fork < 3 && forks < 2048 {
+        let before = PROF_HITS.load(Ordering::Relaxed);
         let child = fork();
         if child == 0 {
-            // SAFETY: child inherits the RW mapping.
-            unsafe { buf.write_volatile(1) };
             exit(0);
+        }
+        let after = PROF_HITS.load(Ordering::Relaxed);
+        if after > before {
+            during_fork += 1;
         }
         reap(child);
         forks += 1;
-        // Burn a small amount of CPU if SIGPROF has not fired yet so the 1 ms ITIMER_PROF fires.
-        if PROF_HITS.load(Ordering::Relaxed) == 0 {
-            for k in 0..50_000u32 {
-                core::hint::black_box(k);
-            }
-        }
     }
 
     let disarm: [i64; 4] = [0, 0, 0, 0];
     must(call(SETITIMER, [ITIMER_PROF, &raw const disarm as u64, 0]));
 
+    if during_fork < 3 {
+        stop(b"timer did not hit during fork", during_fork as i64);
+    }
+
     title(b"forks_under_a_timer");
     say(b"  all_forks_ok ", 1);
-    say(
-        b"  prof_fired ",
-        i64::from(PROF_HITS.load(Ordering::Relaxed) > 0),
-    );
+    say(b"  hit_during_fork ", 1);
     exit(0);
 }
