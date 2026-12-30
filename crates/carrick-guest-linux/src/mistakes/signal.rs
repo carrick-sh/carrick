@@ -175,7 +175,7 @@ carrick_wire::mistakes! {
         "carrick-guest-linux names::ships::a_name_beside_sigcont" says "SIGCONT has left a stop signal behind",
         "carrick-guest-linux names::many::a_name_beside_a_signal_for_all" says "somebody could take the signal, and never hears of it",
         "carrick-guest-linux names::ships::a_name_beside_a_signal_for_all" says "somebody could take the signal, and never hears of it",
-        "carrick-ladder each_scenario_ends_as_on_linux" says "every live thread has signal state"];
+        "carrick-ladder s2_ends_as_on_linux" says "every live thread has signal state"];
     /// A thread has its process's name, and that still leads to the signals of the first one, which has gone.
     ANameStaysWithTheFirst => [
         "carrick-guest-linux names::many::a_name_beside_a_signal_for_it" says "the process's own number, and what waits",
@@ -251,6 +251,9 @@ carrick_wire::mistakes! {
     ASleepOverWhatWaits => [
         "carrick-kernel model::sleeps::many::a_child_ends_beside_a_sleep" says "a thread sleeps for ever",
         "carrick-ladder cuts::a_child_ends_and_its_parent_wakes" says "before its parent's sleep"];
+    /// A process stops in the middle of `rt_sigsuspend` and goes on. A signal that only the call's mask holds back came meanwhile, and its handler
+    /// doesn't run until something else ends the call.
+    AStopKeepsTheMaskOfACall => ["carrick-ladder cuts::a_stop_gives_a_signal_to_a_call_that_holds_it_back" says "nobody has come to place 1"];
     /// Behind `rt_sigsuspend` and its handler a program still holds back what it said for its sleep. A shell then takes the next SIGCHLD while it
     /// looks at its list of jobs.
     TheOldMaskIsLost => [
@@ -425,6 +428,9 @@ carrick_wire::mistakes! {
     /// A signal with a handler comes to a process that stands. Once that goes on, the handler doesn't run.
     ASignalDuringTheStopIsForgotten => [
         "carrick-ladder a_process_stops_and_goes_on" says "how the parent ended"];
+    /// A thread is counted as one that stands, and its process goes on before it sleeps. So it takes its call for one that never stood.
+    OnlyWhoeverSleepsHasStood => [
+        "carrick-guest-linux stops::many::a_thread_hears_that_it_stood" says "its parent has seen it stand, and the thread doesn't know"];
     /// A process has to stand, and one of its threads calls `execve`. The new program runs, and its parent hears of no stop.
     AnExecForgetsTheStop => [
         "carrick-guest-linux stops::many::a_stop_beside_an_execve" says "a thread sleeps for ever",
