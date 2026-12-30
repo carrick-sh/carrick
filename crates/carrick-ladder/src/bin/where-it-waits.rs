@@ -29,7 +29,7 @@ use carrick_ladder::{
     look_cost::{Beat, Heard, Next, Rate, Turns, reads_all},
     native::RecordStatus,
     programs::{MEASURED, TIMED, Timed},
-    run::{launch_file, launch_timed, status},
+    run::{ANSWERS, launch_file, launch_timed, status},
     times::MEMORY,
 };
 use carrick_look::{
@@ -361,7 +361,7 @@ fn once(asked: &Asked, image: &KernelImage<'_>, names: &Names) -> Fails<Sums> {
     let asks = asks.map(thread::JoinHandle::join).transpose();
     let asked_them = asks.map_err(|_| "whoever asks has panicked")?.transpose()?;
     // Only then has every CPU answered that was in the middle of it.
-    let counts = machine.shutdown_counted(Duration::ZERO)?;
+    let counts = machine.shutdown_counted(Duration::ZERO, ANSWERS.time())?;
     let name = asked.program.name();
     let end = status(end);
     // It may have ended by itself in the last moment.
@@ -462,7 +462,7 @@ fn ended_after(running: &Running, limit: Duration) -> Result<bool, carrick::Erro
         let ends = scope.spawn(move || {
             let late = is_over.recv_timeout(limit) == Err(RecvTimeoutError::Timeout);
             if late {
-                running.kill()?
+                running.kill(ANSWERS.time())?
             }
             Ok(late)
         });

@@ -42,7 +42,7 @@ fn machine() -> Machine {
     let machine = builder(KERNEL.clone()).start(LIMIT.time() / 2);
     let machine = machine.expect("a machine");
     let watched = machine.watched();
-    if_it_hangs(move |says| watched.gives_up(says));
+    if_it_hangs(move |says| watched.gives_up(LIMIT.time(), says));
     machine
 }
 fn builder(kernel: Vec<u8>) -> Builder {
@@ -257,7 +257,7 @@ fn a_program_gets_its_bytes() {
         };
         let output = machine.run(spec).unwrap().wait_with_output().unwrap();
         assert_eq!(output.stdout, all_of(bytes));
-        machine.shutdown(Duration::ZERO).unwrap();
+        machine.shutdown(Duration::ZERO, LIMIT.time()).unwrap();
     })
 }
 /// The program waits for what is written to its pipe, twice, and then for the end. Once it has let go of its input, nobody can write
@@ -302,7 +302,7 @@ fn a_program_reads_what_is_written() {
         assert!(program.loaded().is_ok(), "the other one is still there");
         drop(other);
         assert_eq!(program.wait().unwrap(), DONE);
-        machine.shutdown(Duration::ZERO).unwrap();
+        machine.shutdown(Duration::ZERO, LIMIT.time()).unwrap();
     })
 }
 /// Nobody has taken the program's input. So whoever waits for the program's end ends that first, or both would wait for ever.
@@ -334,7 +334,7 @@ fn whoever_waits_ends_the_input() {
             };
             assert_eq!(end, DONE);
         }
-        machine.shutdown(Duration::ZERO).unwrap();
+        machine.shutdown(Duration::ZERO, LIMIT.time()).unwrap();
     })
 }
 /// The program never reads, and then the machine is gone. Whoever is still in a write hears of it.
@@ -352,7 +352,7 @@ fn whoever_writes_hears_of_the_machines_end() {
         program.loaded().unwrap();
         let mut writes = program.take_stdin().unwrap();
         let writer = thread::spawn(move || writes.write_all(&[7; 1 << 20]));
-        machine.give_up();
+        machine.give_up(LIMIT.time());
         let why = writer.join().unwrap().expect_err("nobody has read it");
         assert_eq!(why.kind(), io::ErrorKind::BrokenPipe);
     })
@@ -416,7 +416,7 @@ fn a_close_comes_before_the_recv() {
             ..all.end()
         };
         assert_eq!(machine.run(spec).unwrap().wait().unwrap(), DONE);
-        machine.shutdown(Duration::ZERO).unwrap();
+        machine.shutdown(Duration::ZERO, LIMIT.time()).unwrap();
     })
 }
 /// `peer` stops if a reply comes for a slot that isn't out, comes to the wrong CPU, or never comes. Many
@@ -453,7 +453,9 @@ fn each_slot_is_answered_once() {
                 .sum();
             assert_eq!(bytes, (wanted + 2 * EACH) as usize);
         }
-        let counts = machine.shutdown_counted(Duration::ZERO).unwrap();
+        let counts = machine
+            .shutdown_counted(Duration::ZERO, LIMIT.time())
+            .unwrap();
         // Six calls, a burst from each CPU, and the question for the next command. And one more for the
         // first command.
         assert_eq!(counts.doorbells, u64::from(LAUNCHES * (6 + 2 + 1) + 1));
@@ -614,7 +616,7 @@ fn captured_bytes_come_out_in_order() {
             "standard error isn't what was sent"
         );
         assert_eq!(output.end, DONE);
-        machine.shutdown(Duration::ZERO).unwrap();
+        machine.shutdown(Duration::ZERO, LIMIT.time()).unwrap();
     });
 }
 
@@ -653,7 +655,7 @@ fn a_program_that_prints_for_ever() {
             program.wait_with_output().unwrap().stdout,
             all_of(&text[..5])
         );
-        machine.shutdown(Duration::ZERO).unwrap();
+        machine.shutdown(Duration::ZERO, LIMIT.time()).unwrap();
     });
 }
 
@@ -699,7 +701,7 @@ fn an_error_of_a_program_is_only_its_own() {
         let all = script().loaded(3).open(2, 3).close(2).ended(3);
         let program = machine.run(of_length(most, all)).unwrap();
         assert_eq!(program.wait().unwrap(), DONE);
-        machine.shutdown(Duration::ZERO).unwrap();
+        machine.shutdown(Duration::ZERO, LIMIT.time()).unwrap();
     });
 }
 
@@ -714,7 +716,7 @@ fn a_ring_that_is_full() {
         let all = all.wait(SLOTS as u32).close(2).ended(1);
         let output = machine.run(all.end()).unwrap().wait_with_output().unwrap();
         assert_eq!(output.stdout, all_of([b'x'; SLOTS]));
-        machine.shutdown(Duration::ZERO).unwrap();
+        machine.shutdown(Duration::ZERO, LIMIT.time()).unwrap();
     });
 }
 /// One doorbell can't keep a CPU's thread for ever.
@@ -752,7 +754,7 @@ fn what_a_machine_starts_with() {
             let all = script().step(Step::SEED, 0, &[]).loaded(1).open(2, 1);
             let all = all.call(send, 32, None).close(2).ended(1);
             let output = machine.run(all.end()).unwrap().wait_with_output();
-            machine.shutdown(Duration::ZERO).unwrap();
+            machine.shutdown(Duration::ZERO, LIMIT.time()).unwrap();
             output.unwrap().stdout.bytes
         };
         let new = || builder(KERNEL.clone());
@@ -796,7 +798,7 @@ fn a_reply_wakes_the_cpu_that_asked() {
             assert_eq!(program.wait().unwrap(), DONE);
         }
         assert_eq!(first.wait().unwrap(), DONE);
-        machine.shutdown(Duration::ZERO).unwrap();
+        machine.shutdown(Duration::ZERO, LIMIT.time()).unwrap();
     });
 }
 
@@ -815,7 +817,7 @@ fn a_program_that_nobody_waits_for() {
         drop(program.unwrap());
         let second = machine.run(script().end()).unwrap();
         assert_eq!(second.wait().unwrap(), DONE);
-        machine.shutdown(Duration::ZERO).unwrap();
+        machine.shutdown(Duration::ZERO, LIMIT.time()).unwrap();
     });
 }
 
@@ -851,7 +853,9 @@ fn a_kernel_that_panics_says_why() {
         };
         the_same(program.wait_with_output().unwrap_err());
         the_same(machine.run(script().end()).err().unwrap());
-        let ShutdownError::Failed(why) = machine.shutdown(Duration::ZERO).unwrap_err() else {
+        let ShutdownError::Failed(why) =
+            machine.shutdown(Duration::ZERO, LIMIT.time()).unwrap_err()
+        else {
             panic!("nothing was lent")
         };
         the_same(why);
@@ -897,7 +901,7 @@ fn a_cpu_that_cant_be_made_is_an_error() {
             assert!(words.contains("sets register 0x7777"), "{words}");
         }
         // And the next machine is a good one.
-        machine().shutdown(Duration::ZERO).unwrap();
+        machine().shutdown(Duration::ZERO, LIMIT.time()).unwrap();
     });
 }
 
@@ -1007,12 +1011,12 @@ fn shutdown_joins_every_thread() {
             let program = first.run(good().end()).unwrap();
             assert_eq!(program.wait().unwrap(), DONE);
             let clone = first.clone();
-            first.shutdown(Duration::ZERO).unwrap();
+            first.shutdown(Duration::ZERO, LIMIT.time()).unwrap();
             nothing_is_left("after shutdown");
             // Others hear that it has stopped, and what has happened stays true.
             assert!(matches!(clone.run(good().end()), Err(Error::Stopped)));
             assert_eq!(program.wait().unwrap(), DONE);
-            let again = clone.shutdown(Duration::ZERO).unwrap_err();
+            let again = clone.shutdown(Duration::ZERO, LIMIT.time()).unwrap_err();
             assert!(
                 matches!(again, ShutdownError::Failed(Error::Stopped)),
                 "{again}"
@@ -1043,7 +1047,7 @@ fn nobody_asks_for_the_time_after_the_end() {
         });
         let machine = builder.start(LIMIT.time() / 2).unwrap();
         assert_eq!(Arc::strong_count(&mine), 2, "the machine has the clock");
-        machine.shutdown(Duration::ZERO).unwrap();
+        machine.shutdown(Duration::ZERO, LIMIT.time()).unwrap();
         let has = Arc::strong_count(&mine);
         assert_eq!(has, 1, "a thread still has the embedder's clock");
     })
@@ -1057,7 +1061,7 @@ fn a_program_may_go_on_for_a_while() {
         let program = first.run(script().loaded(1).end()).unwrap();
         program.loaded().unwrap();
         let (grace, start) = (Duration::from_millis(200), Instant::now());
-        first.shutdown(grace).unwrap();
+        first.shutdown(grace, LIMIT.time()).unwrap();
         assert!(
             start.elapsed() >= grace,
             "it had only {:?}",
@@ -1068,7 +1072,7 @@ fn a_program_may_go_on_for_a_while() {
         let second = machine();
         let program = second.run(good().end()).unwrap();
         program.wait().unwrap();
-        second.shutdown(LIMIT.time() * 100).unwrap();
+        second.shutdown(LIMIT.time() * 100, LIMIT.time()).unwrap();
     });
 }
 
@@ -1088,7 +1092,7 @@ fn whoever_gives_up_hears_what_nobody_took() {
         let all = asks.on(1).loaded(1).step(Step::LATE, 99, &[]);
         let program = machine.run(all.end()).unwrap();
         program.loaded().unwrap();
-        let says = machine.give_up().to_string();
+        let says = machine.give_up(LIMIT.time()).to_string();
         for part in [
             "cpu 0: 1 requests that we haven't taken, 2 answers that it hasn't taken",
             "cpu 1: 0 requests that we haven't taken, ",
@@ -1133,8 +1137,49 @@ fn whoever_gives_up_hears_how_an_input_stands() {
             });
             let program = program.unwrap();
             program.loaded().unwrap();
-            let says = machine.give_up().to_string();
+            let says = machine.give_up(LIMIT.time()).to_string();
             assert!(says.contains(part), "nobody says {part:?}: {says}")
+        }
+    });
+}
+
+/// The kernel has a program, and never asks for a command again. It sleeps for good, or it computes and looks at nothing else. The stop
+/// comes back all the same, and so does everybody else who waits. All hear the same.
+#[test]
+fn a_stop_ends_a_kernel_that_never_answers() {
+    // Every CPU has to be back in this time too, once it's called. That takes far less than a millisecond, and nobody wants to depend on it.
+    const WITHIN: HangLimit = HangLimit::secs(2);
+    alone(|| {
+        for (does, script) in [
+            ("sleeps", script().loaded(1).wait(1)),
+            ("computes", script().loaded(1).step(Step::LATE, 99, &[])),
+        ] {
+            eprintln!("a kernel that {does}:");
+            let machine = machine();
+            let program = machine.run(script.end()).unwrap();
+            program.loaded().unwrap();
+            let waits = thread::spawn(move || program.wait().unwrap_err());
+            let other = machine.clone();
+            let runs = thread::spawn(move || other.run(good().end()).err().unwrap());
+            let start = Instant::now();
+            let why = machine.shutdown(Duration::ZERO, WITHIN.time()).unwrap_err();
+            assert!(start.elapsed() >= WITHIN.time(), "{:?}", start.elapsed());
+            nothing_is_left("after a stop without the kernel");
+            let ShutdownError::Failed(why) = why else {
+                panic!("{why}")
+            };
+            // One that starts a program after the stop has begun hears of that.
+            let runs = Some(runs.join().unwrap()).filter(|why| !matches!(why, Error::Stopped));
+            for why in [why, waits.join().unwrap()].into_iter().chain(runs) {
+                let Error::Kernel(wreck) = &why else {
+                    panic!("{why}")
+                };
+                let words = format!("the kernel didn't answer within {:?}", WITHIN.time());
+                assert_eq!(wreck.why, words);
+                assert_eq!(wreck.registers.len(), 2, "{wreck}");
+                assert!(wreck.left_behind.is_empty(), "{wreck}");
+                assert!(wreck.stood.is_some(), "nobody says how it stood");
+            }
         }
     });
 }
@@ -1151,7 +1196,7 @@ fn giving_up_ends_every_wait() {
             let runs = thread::spawn(move || other.run(good().end()).err().unwrap());
             let waits = thread::spawn(move || program.wait().unwrap_err());
             let other = machine.clone();
-            let stops = thread::spawn(move || match other.shutdown(Duration::ZERO) {
+            let stops = thread::spawn(move || match other.shutdown(Duration::ZERO, LIMIT.time()) {
                 Err(ShutdownError::Failed(why)) => why,
                 other => panic!("it stopped: {other:?}"),
             });
@@ -1160,7 +1205,7 @@ fn giving_up_ends_every_wait() {
             while start.elapsed() < Duration::from_micros(20) * round {
                 std::hint::spin_loop();
             }
-            let own = machine.give_up();
+            let own = machine.give_up(LIMIT.time());
             nothing_is_left("after giving up");
             let [runs, waits, stops] = [runs, waits, stops].map(|other| other.join().unwrap());
             // Unless that came after the one that shuts the machine down.

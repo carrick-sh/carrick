@@ -70,7 +70,7 @@ use carrick_ladder::{
     packed::ForCarrick,
     part::Part,
     programs::{Case, Form, LINUX, ON_ONE, ProgramKind, TargetArch, slice_2, unfinished},
-    run::{last_words, launch, launch_case_once, status, until, watched, within},
+    run::{ANSWERS, last_words, launch, launch_case_once, status, until, watched, within},
 };
 use carrick_linux_abi::{Call, aarch64, x86_64};
 use carrick_wire::{
@@ -446,7 +446,7 @@ impl Stumbles {
         let is_stuck = || machine.looks(Instant::now(), Work(self.work()));
         until(&self.machine, is_stuck, || self.test().got_there())
             .map_err(|why| format!("it hasn't got there: {why}"))?;
-        running.kill().map_err(last_words)?;
+        running.kill(ANSWERS.time()).map_err(last_words)?;
         self.ends(Ok(running), false)
     }
     /// Kills `program` once a thread reaches `place`, or verifies it finished cleanly as on Linux
@@ -463,7 +463,7 @@ impl Stumbles {
         })
         .map_err(|why| format!("it hasn't got there: {why}"))?;
         if self.test().got_there() {
-            running.kill().map_err(last_words)?;
+            running.kill(ANSWERS.time()).map_err(last_words)?;
             let ran = self.ends(Ok(running), false)?;
             match ran.end {
                 Ok(output) if output.end.how == How::Killed => {
@@ -491,7 +491,7 @@ impl Stumbles {
     /// It's stuck, and that may be the kernel itself. Then it hears of no kill, and whoever asked for one would wait for ever. Nobody
     /// needs this machine any more. Everybody who waits for something in it hears so now.
     fn gives_up(&self) -> String {
-        last_words(self.machine.give_up())
+        last_words(self.machine.give_up(ANSWERS.time()))
     }
     /// Its end, and whether we had to end it.
     fn waits_for(&self, running: Running, never_ends: bool) -> Result<(Output, bool), String> {
@@ -516,7 +516,7 @@ impl Stumbles {
                         let why = self.gives_up();
                         return Err(format!("{HANGS_ON} {stuck}{lost}. {why}"));
                     }
-                    running.kill().map_err(last_words)?;
+                    running.kill(ANSWERS.time()).map_err(last_words)?;
                     return Ok(true);
                 }
             }
@@ -2539,7 +2539,7 @@ fn whoever_runs_stumbles_too() {
             let cpus = if one { 1 } else { 2 };
             let machine = machine(cpus);
             let running = program.runs_in(&machine).ok()?;
-            machine.shutdown(CLEANS_UP).ok()?;
+            machine.shutdown(CLEANS_UP, ANSWERS.time()).ok()?;
             let output = running.wait_with_output().ok()?;
             program.is_as_on_linux(&output).ok()?;
             Some(program.name)

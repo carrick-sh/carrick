@@ -256,7 +256,7 @@ mod carrick {
     use super::*;
     use ::carrick::{Counts, Error, LaunchSpec, Machine, Output, Stdio, System};
     use carrick_bare::{HangLimit, build_kernel, build_kernel_as};
-    use carrick_ladder::run::{self, InRoot, image_of, watched};
+    use carrick_ladder::run::{self, ANSWERS, InRoot, image_of, watched};
     use carrick_linux::{Features, Image};
     use carrick_linux_abi::First;
     use carrick_wire::End;
@@ -330,7 +330,7 @@ mod carrick {
         carrick_bare::alone(LIMIT, test)
     }
     pub fn stop(machine: Machine) -> Counts {
-        let stopped = machine.shutdown_counted(Duration::ZERO);
+        let stopped = machine.shutdown_counted(Duration::ZERO, ANSWERS.time());
         stopped.expect("both CPUs halt")
     }
     pub fn spec(file: &[u8], case: &Case) -> LaunchSpec {
@@ -2039,7 +2039,7 @@ fn a_wall_sleeper_wakes_when_the_host_moves_the_clock() {
             ended = done_rx.try_recv().ok();
         }
         let Some(end) = ended else {
-            let _ = machine.give_up();
+            let _ = machine.give_up(carrick_ladder::run::ANSWERS.time());
             let _ = waiter.join();
             panic!("a wall sleeper did not wake after the host moved the clock");
         };

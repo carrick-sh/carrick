@@ -3,7 +3,7 @@ use crate::{
     backend::{self, Vm},
     clock::{Clock, Wall},
     images::{Images, Place},
-    jobs::{Board, Launched, Theirs},
+    jobs::{Board, Launched, Theirs, Until},
     link::{Inside, Link},
     lock,
     reactor::read_until,
@@ -40,8 +40,9 @@ impl System {
 }
 
 /// A running machine. The last clone to go stops it, whatever its programs are doing, and waits until its
-/// threads have ended, but for one that hangs in a write to what we were lent. So keep a clone for as long as a
-/// program should run.
+/// threads have ended, but for one that hangs in a write to what we were lent. It has nobody to tell, so it has no limit either: if the
+/// host itself may hang, call [`Machine::shutdown`] or [`Machine::give_up`] first. They leave nothing to wait for. So keep a clone for as
+/// long as a program should run.
 ///
 /// After a `fork`, the child has none of its threads. All that the child may do is become another program. Until
 /// then it has both ends of each [`Stdio::Piped`]. So somebody who has taken one finds its end only after that, and
@@ -76,7 +77,7 @@ impl Machine {
     /// Returns as soon as the kernel has the program. What became of it is for [`Running`] to say, which
     /// doesn't keep the machine.
     ///
-    /// It waits for the kernel, for as long as that takes. [`Machine::give_up`] on another thread ends that.
+    /// It waits for the kernel, for as long as that takes. [`Machine::shutdown`] or [`Machine::give_up`] on another thread ends that.
     pub fn run(&self, what: impl Into<LaunchSpec>) -> Result<Running, Error> {
         let what = what.into();
         let image = what.image.as_deref();
@@ -153,18 +154,28 @@ impl Machine {
     /// What doesn't go out in that time is lost, and with no `grace` that may be nearly all of it. Nobody hears of that,
     /// not from [`Kept::cut`] either: this process has lent that output, and doesn't look at it.
     ///
-    /// It waits for the kernel, for as long as that takes. [`Machine::give_up`] ends that.
-    pub fn shutdown(self, grace: Duration) -> Result<(), ShutdownError> {
-        self.shutdown_counted(grace).map(drop)
+    /// `within` is for the machine itself. If the kernel hasn't halted so long after its programs' time, the machine is ended without it, as
+    /// [`Machine::give_up`] does, and this is [`ShutdownError::Failed`]. So it returns after twice `grace` and twice `within` at most.
+    /// [`Duration::MAX`] is no limit.
+    ///
+    /// A kernel that is well needs only a moment. But whoever writes a number here also says what happens if the host hangs: the machine ends,
+    /// and doesn't wait any longer for what the host still does for it.
+    pub fn shutdown(self, grace: Duration, within: Duration) -> Result<(), ShutdownError> {
+        self.shutdown_counted(grace, within).map(drop)
     }
     /// Ends a machine that no longer answers, without asking its kernel. Whoever waits for something in it, on
     /// whichever thread, gets the same error as this returns. It says what the CPUs were doing, and what everybody waited for ([`Wreck::stood`]).
     ///
-    /// Nothing here does this by itself, however long it takes. If there should be a limit, call it from a
-    /// thread of your own when the time is up. A thread that hangs in a write to what this process has lent goes
+    /// Each CPU is called back from the guest, and has `within` to come. One whose thread hangs in the host's own kernel can't. The
+    /// machine is over without it then, and [`Wreck::left_behind`] names it. [`Duration::MAX`] is no limit.
+    ///
+    /// Only a [`shutdown`](Machine::shutdown) or a [`start`](Builder::start) whose time is up does this by itself. A program that takes long
+    /// never ends a machine, and neither does a [`kill`](Running::kill). A thread that hangs in a write to what this process has lent goes
     /// once somebody takes it, as with [`ShutdownError::Stuck`].
-    pub fn give_up(&self) -> Error {
-        self.0.end_now("the embedder has given up on it".into())
+    pub fn give_up(&self, within: Duration) -> Error {
+        self.0
+            .end_now("the embedder has given up on it".into(), within)
+            .0
     }
     /// For a test that may hang. It doesn't keep the machine.
     #[doc(hidden)]
@@ -177,10 +188,35 @@ impl Machine {
     }
     /// For exact tests.
     #[doc(hidden)]
-    pub fn shutdown_counted(self, grace: Duration) -> Result<Counts, ShutdownError> {
+    pub fn shutdown_counted(
+        self,
+        grace: Duration,
+        within: Duration,
+    ) -> Result<Counts, ShutdownError> {
         let up = &self.0;
-        up.board.stop(grace).map_err(ShutdownError::Failed)?;
-        let hang = up.join();
+        let within = if wrong!(AStopHasNoLimit) {
+            Duration::MAX
+        } else {
+            within
+        };
+        let hang = match up.board.stop(grace, within) {
+            Ok(()) => up.join(Until::after(within)),
+            Err(Error::NoAnswer) => {
+                let why = format!("the kernel didn't answer within {within:?}");
+                match up.end_now(why, within) {
+                    // It has halted just now.
+                    (Error::Stopped, hang) => hang,
+                    (why, _) => return Err(ShutdownError::Failed(why)),
+                }
+            }
+            Err(why) => {
+                // Or somebody else is just stopping it, and sees to that.
+                if up.board.over_by_now().is_some() {
+                    up.join(Until::after(within));
+                }
+                return Err(ShutdownError::Failed(why));
+            }
+        };
         if !hang.is_empty() && !wrong!(StuckInSilence) {
             return Err(ShutdownError::Stuck(hang));
         }
@@ -195,17 +231,16 @@ impl Machine {
 #[doc(hidden)]
 pub struct Watched(Weak<Up>);
 impl Watched {
-    /// What everybody waits for, without asking anybody to do anything. Then as [`Machine::give_up`], which may hang too, if a CPU
-    /// doesn't leave.
-    pub fn gives_up(&self, mut says: impl FnMut(String)) {
+    /// What everybody waits for, without asking anybody to do anything. Then as [`Machine::give_up`].
+    pub fn gives_up(&self, within: Duration, mut says: impl FnMut(String)) {
         let Some(up) = self.0.upgrade() else {
             return says("the machine has gone".into());
         };
-        // Each thing that it says ends with a line of JSON, for a program. This one is all there is if a CPU doesn't leave.
+        // Each thing that it says ends with a line of JSON, for a program. This one is all there is until every CPU has left.
         let stood = up.link.stands();
         let json = stood.json("as it stood before we asked its CPUs to leave");
         says(format!("{stood}\n{json}"));
-        let why = Machine(up).give_up();
+        let why = Machine(up).give_up(within);
         let Error::Kernel(wreck) = &why else {
             return says(why.to_string());
         };
@@ -217,8 +252,9 @@ impl Watched {
     }
 }
 impl Up {
-    /// Without asking the kernel. This is why, unless there is a better reason.
-    fn end_now(&self, why: String) -> Error {
+    /// Without asking the kernel. This is why, unless there is a better reason. All threads have `within` to leave. Says which hang in
+    /// something that we were lent.
+    fn end_now(&self, why: String, within: Duration) -> (Error, Vec<Lent>) {
         // Before anybody is kicked, or answers.
         let stood = if wrong!(NobodySaysHowItStood) {
             None
@@ -229,35 +265,68 @@ impl Up {
         if !wrong!(GivingUpWaitsForTheKernel) {
             self.link.kick_all();
         }
-        let why = self.board.over();
-        self.join();
-        why
+        let until = if wrong!(GivingUpWaitsForEachCpu) {
+            Until::DONE
+        } else {
+            Until::after(within)
+        };
+        let mut why = self.board.over_in_time(until);
+        if matches!(why, Error::NoAnswer) {
+            self.board.leave_behind(self.link.crashes());
+            why = self.board.over();
+        }
+        (why, self.join(until))
     }
-    /// Every CPU leaves, or has left. Says which threads hang in a write to what we were lent.
-    fn join(&self) -> Vec<Lent> {
+    /// The machine is over, or is about to be. Waits for the CPUs' threads, unless it ended without one of them: then all of them stay until
+    /// that one leaves. The clock's thread has until then. Says which threads hang in something that we were lent.
+    fn join(&self, until: Until) -> Vec<Lent> {
         // Whoever comes second waits for the first, so that nothing is left for either.
         let mut threads = lock(&self.threads);
         let all = take(&mut *threads);
-        if wrong!(SecondDoesntWait) {
-            drop(threads);
+        let threads = (!wrong!(SecondDoesntWait)).then_some(threads);
+        if !self.board.has_left_some_behind() {
+            all.into_iter().for_each(joins);
         }
-        for thread in all {
-            // `threads::spawn` catches a panic, and the machine's error has its words. If the caller is on its
-            // way out of a panic too, a second one would end the whole process.
-            let good = thread.join().is_ok() || thread::panicking();
-            debug_assert!(good, "a CPU's thread panicked on its way out");
+        // The clock may take the first one's whole time, and the second one may have less.
+        let _first = wrong!(TheFirstOnesTimeIsForAll).then_some(threads);
+        #[cfg(carrick_planted)]
+        if wrong!(TheClocksThreadStays) {
+            #[expect(clippy::mem_forget, reason = "that's the mistake")]
+            std::mem::forget(lock(&self.clock).take());
+            return self.board.end_lenders();
         }
-        if let Some(clock) = lock(&self.clock).take() {
-            clock.end()
+        if let Some(clock) = &mut *lock(&self.clock) {
+            clock.ends()
         }
-        self.board.end_lenders()
+        let has_gone = self.board.clock_has_gone(if wrong!(AStopWaitsForTheClock) {
+            Until::DONE
+        } else {
+            until
+        });
+        if has_gone {
+            // Here too, the second waits for the first.
+            let mut clock = lock(&self.clock);
+            clock.take().map(Clock::thread).into_iter().for_each(joins);
+        }
+        let mut hang = self.board.end_lenders();
+        if !has_gone {
+            hang.push(Lent::WallClock);
+        }
+        hang
     }
+}
+/// It has nothing left to do, or is about to have nothing.
+fn joins(thread: JoinHandle<()>) {
+    // `threads::spawn` catches a panic, and the machine's error has its words. If the caller is on its
+    // way out of a panic too, a second one would end the whole process.
+    let good = thread.join().is_ok() || thread::panicking();
+    debug_assert!(good, "a thread of ours panicked on its way out");
 }
 impl Drop for Up {
     fn drop(&mut self) {
         self.board.leave();
         self.link.kick_all();
-        self.join();
+        self.join(Until::DONE);
     }
 }
 
@@ -290,6 +359,8 @@ impl Builder {
     ///
     /// The machine asks once a second, on a thread of its own, so it has to answer at once. If its own clock is up to 100 ms ahead or behind,
     /// that goes a little slower or faster for a second. If it's further away, it jumps. A program's monotonic clock doesn't go by this.
+    ///
+    /// If it hangs, so does nobody else. Only the end of the machine waits for it, and says so then: [`Lent::WallClock`].
     pub fn wall_clock(mut self, says: impl Fn() -> SystemTime + Send + 'static) -> Builder {
         self.wall = Box::new(says);
         self
@@ -303,7 +374,7 @@ impl Builder {
         self
     }
     /// Returns when the kernel is up. If it isn't after `within`, the machine is stopped, and the error says
-    /// what its CPUs were doing.
+    /// what its CPUs were doing. They have the same time again to leave.
     pub fn start(self, within: Duration) -> Result<Machine, Error> {
         self.start_with(within, |link| link)
     }
@@ -381,12 +452,18 @@ impl Builder {
             Ok(clock) => *lock(&up.clock) = Some(clock),
             Err(_) if wrong!(NoClockThreadIsFine) => {}
             // If there is no thread for a CPU either, the error says that.
-            Err(why) => return Err(up.end_now(format!("its clock has no thread: {why}"))),
+            Err(why) => {
+                return Err(up
+                    .end_now(format!("its clock has no thread: {why}"), within)
+                    .0);
+            }
         }
         if up.board.is_up(within.saturating_sub(start.elapsed()))? {
             return Ok(Machine(Arc::new(up)));
         }
-        Err(up.end_now(format!("the kernel wasn't up in {within:?}")))
+        Err(up
+            .end_now(format!("the kernel wasn't up in {within:?}"), within)
+            .0)
     }
 }
 fn chance() -> io::Result<[u8; 32]> {
@@ -534,7 +611,8 @@ pub struct Running {
     output: [Theirs; 2],
 }
 impl Running {
-    /// Waits until the program has loaded, or never will. [`Machine::give_up`] on another thread ends that.
+    /// Waits until the program has loaded, or never will. A [`Machine::shutdown`] or [`Machine::give_up`] on another
+    /// thread ends that.
     pub fn loaded(&self) -> Result<(), Error> {
         self.board.loaded(self.job)
     }
@@ -544,8 +622,8 @@ impl Running {
     ///
     /// If its input is [`Stdin::Piped`] and nobody has taken that, the program finds its end now.
     ///
-    /// There is no limit. [`Machine::give_up`] on another thread ends the wait, and the machine with it. To end only the
-    /// program, there is [`kill`](Running::kill).
+    /// There is no limit: a program may run for as long as it likes. [`Machine::shutdown`] or [`Machine::give_up`] on another thread ends
+    /// the wait, and the machine with it. To end only the program, there is [`kill`](Running::kill).
     pub fn wait(&self) -> Result<End, Error> {
         self.end_input();
         self.board.ended(self.job)
@@ -560,9 +638,11 @@ impl Running {
     /// [`Stdio::Inherit`] still goes out, however long that takes, and `wait` waits for it. Only the end of the machine
     /// cuts that short.
     ///
-    /// If the kernel no longer answers, [`Machine::give_up`] on another thread ends the wait for it.
-    pub fn kill(&self) -> Result<(), Error> {
-        self.board.kill(self.job)
+    /// If the kernel hasn't said that it's done after `within`, this is [`Error::NoAnswer`], and nothing else happens: the machine
+    /// and its other programs go on, and the program is still to be killed. `wait` says when it's over, and a second `kill` waits for the
+    /// same one. [`Duration::MAX`] is no limit. If you give up on the kernel, there is [`Machine::shutdown`], or [`Machine::give_up`].
+    pub fn kill(&self, within: Duration) -> Result<(), Error> {
+        self.board.kill(self.job, within)
     }
     /// Nobody writes any more what the program reads, unless somebody has taken that.
     fn end_input(&self) {
@@ -714,6 +794,8 @@ pub enum Error {
     Kernel(Arc<Wreck>),
     /// The machine has been stopped.
     Stopped,
+    /// The kernel hasn't done it in the time that it had. It may still do it, and the machine goes on.
+    NoAnswer,
     /// The host refused something.
     Host(io::Error),
 }
@@ -782,6 +864,7 @@ impl fmt::Display for Error {
             Error::NotStarted(why) => write!(f, "the program didn't start: {why:?}"),
             Error::Kernel(wreck) => write!(f, "the machine broke down: {wreck}"),
             Error::Stopped => f.write_str("the machine has been stopped"),
+            Error::NoAnswer => f.write_str("the kernel hasn't done it in time"),
             Error::Host(why) => write!(f, "the host refused: {why}"),
         }
     }
@@ -804,7 +887,8 @@ impl std::error::Error for Error {
             | Error::ImagesTooBig { .. }
             | Error::NotStarted(_)
             | Error::Kernel(_)
-            | Error::Stopped => None,
+            | Error::Stopped
+            | Error::NoAnswer => None,
         }
     }
 }
@@ -814,15 +898,17 @@ impl std::error::Error for Error {
 pub enum ShutdownError {
     /// The machine has stopped, and its memory is free. But a thread is still in a write to what this process has
     /// lent, because nobody has taken it in time, or in a read because somebody else was faster. The thread ends as soon as somebody does. Without any `grace` this
-    /// may only mean that the write isn't over yet.
+    /// may only mean that the write isn't over yet. If it's in [`Lent::WallClock`], the machine's memory stays until then.
     Stuck(Vec<Lent>),
-    /// It didn't stop because it was asked to: it was stopped before, or broke down.
+    /// It didn't stop because it was asked to: it was stopped before, or broke down, or its kernel didn't answer in time.
     Failed(Error),
 }
 impl fmt::Display for ShutdownError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            ShutdownError::Stuck(all) if all.contains(&Lent::Stdin) => {
+            ShutdownError::Stuck(all)
+                if all.contains(&Lent::Stdin) || all.contains(&Lent::WallClock) =>
+            {
                 write!(
                     f,
                     "the machine has stopped, but a thread still hangs in our {all:?}"
@@ -867,7 +953,13 @@ mod tests {
     };
     use carrick_machine::{CpuId, RAM_BASE};
     use carrick_wire::{MOST_BYTES, Offer, Racy, Request, Slot, Span, StreamId, bytes_of};
-    use std::{env, fs, process, sync::LazyLock};
+    use std::{
+        env, fs, process,
+        sync::{
+            LazyLock,
+            mpsc::{Receiver, RecvTimeoutError, Sender, channel},
+        },
+    };
 
     const RAM: u64 = 64 << 20;
     /// Far longer than any test takes.
@@ -980,7 +1072,10 @@ mod tests {
             let machine = start(1).expect("one ring is enough");
             let program = machine.run(nothing()).expect("it was launched");
             fell_off(program.wait().expect_err("nobody has rung"));
-            match machine.shutdown(Duration::ZERO).expect_err("it broke") {
+            match machine
+                .shutdown(Duration::ZERO, LIMIT.time())
+                .expect_err("it broke")
+            {
                 ShutdownError::Failed(why) => fell_off(why),
                 stuck => panic!("{stuck}"),
             }
@@ -1003,7 +1098,10 @@ mod tests {
                 let words = format!("the thread {name} panicked: these bytes are in RAM");
                 let why = program.wait().expect_err("a thread is broken").to_string();
                 assert!(why.contains(&words), "{why}");
-                match machine.shutdown(Duration::ZERO).expect_err("it broke") {
+                match machine
+                    .shutdown(Duration::ZERO, LIMIT.time())
+                    .expect_err("it broke")
+                {
                     ShutdownError::Failed(why) => {
                         assert!(why.to_string().contains(&words), "{why}")
                     }
@@ -1021,15 +1119,18 @@ mod tests {
             fn ring(&self, _: CpuId) {}
         }
         alone(|| {
-            let within = Duration::from_millis(100);
+            // The CPUs have the same time to leave after that.
+            let within = Duration::from_secs(2);
             let why = builder().start_with(within, |_| Arc::new(Deaf)).err();
             let Some(Error::Kernel(wreck)) = why else {
                 panic!("nobody has heard the kernel: {why:?}")
             };
-            assert_eq!(wreck.why, "the kernel wasn't up in 100ms");
+            assert_eq!(wreck.why, "the kernel wasn't up in 2s");
             assert_eq!(wreck.registers.len(), 2, "{wreck}");
             // And it's gone, so the next one can start.
-            machine().shutdown(Duration::ZERO).expect("it stops");
+            machine()
+                .shutdown(Duration::ZERO, LIMIT.time())
+                .expect("it stops");
         });
     }
 
@@ -1048,7 +1149,9 @@ mod tests {
                 wreck.why
             );
             // And it's gone, so the next one can start.
-            machine().shutdown(Duration::ZERO).expect("it stops");
+            machine()
+                .shutdown(Duration::ZERO, LIMIT.time())
+                .expect("it stops");
         });
     }
 
@@ -1064,7 +1167,9 @@ mod tests {
             let all = most(1 << 52);
             assert_eq!(most(all + (2 << 20)), all);
             let machine = with(all).expect("a kernel can have that much");
-            machine.shutdown(Duration::ZERO).expect("it stops");
+            machine
+                .shutdown(Duration::ZERO, LIMIT.time())
+                .expect("it stops");
         });
     }
 
@@ -1089,7 +1194,9 @@ mod tests {
                 matches!(why, Some(Error::SignalInUse(libc::SIGSTKFLT))),
                 "{why:?}"
             );
-            machine().shutdown(Duration::ZERO).expect("it stops");
+            machine()
+                .shutdown(Duration::ZERO, LIMIT.time())
+                .expect("it stops");
         });
     }
 
@@ -1100,8 +1207,12 @@ mod tests {
             let first = machine();
             let why = builder().start(LIMIT.time() / 2).err();
             assert!(matches!(why, Some(Error::OneMachinePerProcess)), "{why:?}");
-            first.shutdown(Duration::ZERO).expect("it stops");
-            machine().shutdown(Duration::ZERO).expect("it stops");
+            first
+                .shutdown(Duration::ZERO, LIMIT.time())
+                .expect("it stops");
+            machine()
+                .shutdown(Duration::ZERO, LIMIT.time())
+                .expect("it stops");
         });
     }
 
@@ -1183,7 +1294,9 @@ mod tests {
             let second = at(&other);
             assert_ne!(second, first, "two images are in one place");
             assert_eq!([at(&one), at(&another)], [first, second]);
-            machine.shutdown(Duration::ZERO).expect("it stops");
+            machine
+                .shutdown(Duration::ZERO, LIMIT.time())
+                .expect("it stops");
         });
     }
     /// Nothing starts then. The machine goes on, and has room for a good one.
@@ -1205,7 +1318,9 @@ mod tests {
             };
             assert!(most <= 16 << 30, "{most:#x}");
             drop(with(2 << 20).expect("it was launched"));
-            machine.shutdown(Duration::ZERO).expect("it stops");
+            machine
+                .shutdown(Duration::ZERO, LIMIT.time())
+                .expect("it stops");
         });
     }
     /// Whoever changes a file that is mapped breaks a promise. If the length tells, the next launch does too.
@@ -1227,7 +1342,9 @@ mod tests {
                 matches!(why, Some(Error::BadImage)),
                 "it has another length, and is taken: {why:?}"
             );
-            machine.shutdown(Duration::ZERO).expect("it stops");
+            machine
+                .shutdown(Duration::ZERO, LIMIT.time())
+                .expect("it stops");
         });
     }
     /// And not a wait, or a file that stays mapped with nobody to unmap it.
@@ -1236,7 +1353,9 @@ mod tests {
         alone(|| {
             let machine = machine();
             let other = machine.clone();
-            machine.shutdown(Duration::ZERO).expect("it stops");
+            machine
+                .shutdown(Duration::ZERO, LIMIT.time())
+                .expect("it stops");
             let why = other.image_at(&zeros(2 << 20)[0]).err();
             assert!(matches!(why, Some(Error::Stopped)), "{why:?}");
         });
@@ -1265,7 +1384,9 @@ mod tests {
                 let why = machine.run(nothing()).err().expect("no number is left");
                 assert!(matches!(why, Error::Host(_)), "{why}");
             }
-            machine.shutdown(Duration::ZERO).expect("it stops");
+            machine
+                .shutdown(Duration::ZERO, LIMIT.time())
+                .expect("it stops");
         });
     }
 
@@ -1276,7 +1397,9 @@ mod tests {
             let machine = machine();
             let other = machine.clone();
             assert_eq!(lock(&other.0.threads).len(), 2);
-            machine.shutdown(Duration::ZERO).expect("it stops");
+            machine
+                .shutdown(Duration::ZERO, LIMIT.time())
+                .expect("it stops");
             let left = take(&mut *lock(&other.0.threads));
             assert!(left.is_empty(), "nobody waited for {left:?}");
         });
@@ -1285,7 +1408,6 @@ mod tests {
     /// Whoever comes second finds no thread to join, and the first still waits for one.
     #[test]
     fn the_second_to_give_up_waits_too() {
-        use std::sync::mpsc::{RecvTimeoutError, channel};
         alone(|| {
             let machine = machine();
             let (goes, gone) = channel::<()>();
@@ -1298,7 +1420,7 @@ mod tests {
             let both = [0; 2].map(|_| {
                 let (machine, tell) = (machine.clone(), tell.clone());
                 thread::spawn(move || {
-                    machine.give_up();
+                    machine.give_up(LIMIT.time());
                     tell.send(()).expect("it hears that");
                 })
             });
@@ -1308,6 +1430,126 @@ mod tests {
             for one in both {
                 one.join().expect("it gave up");
             }
+        });
+    }
+
+    /// A CPU's second ring never comes back, as if the host waited for a disk there. No kick gets a thread out of that.
+    struct Keeps {
+        link: Arc<Link>,
+        rings: Mutex<u32>,
+        /// Says that it is in there, and goes with the machine.
+        there: Sender<()>,
+        /// The disk answers once the other end has gone.
+        disk: Mutex<Receiver<()>>,
+    }
+    impl Bell for Keeps {
+        fn ring(&self, cpu: CpuId) {
+            let second = {
+                let mut rings = lock(&self.rings);
+                *rings += 1;
+                *rings == 2
+            };
+            if second {
+                self.there.send(()).expect("the test is there");
+                lock(&self.disk).recv().expect_err("nobody sends anything");
+            }
+            self.link.ring(cpu);
+        }
+    }
+    /// The stop comes back without that CPU and names it. Whoever else waits hears the same. Later the host lets go of it, and only then all
+    /// of the machine goes. What everybody has heard stays.
+    #[test]
+    fn a_stop_ends_without_a_cpu_that_the_host_keeps() {
+        alone(|| {
+            let ((there, in_there), (answers, disk)) = (channel(), channel());
+            let bell = |link| -> Arc<dyn Bell> {
+                Arc::new(Keeps {
+                    link,
+                    rings: Mutex::new(0),
+                    there,
+                    disk: Mutex::new(disk),
+                })
+            };
+            // With another one, it would depend on the host whether that one is back in time.
+            let machine = builder().cpus(1).start_with(LIMIT.time() / 2, bell);
+            let machine = machine.expect("one ring is enough");
+            let program = machine.run(nothing()).expect("it was launched");
+            in_there.recv().expect("the kernel rings for the next one");
+            let waits = thread::spawn(move || program.wait().expect_err("it never ends"));
+            let other = machine.clone();
+            let within = Duration::from_millis(100);
+            let why = machine.shutdown(Duration::ZERO, within);
+            let wreck = |why| {
+                let Error::Kernel(wreck) = why else {
+                    panic!("it is no wreck: {why}")
+                };
+                wreck
+            };
+            let ShutdownError::Failed(why) = why.expect_err("nobody misses a CPU") else {
+                panic!("nobody has lent it anything")
+            };
+            let first = wreck(why);
+            assert_eq!(first.why, "the kernel didn't answer within 100ms");
+            assert_eq!(first.left_behind, [CpuId(0)], "nobody says which CPU");
+            let same = |why| Arc::ptr_eq(&first, &wreck(why));
+            assert!(same(waits.join().expect("no panic")));
+            assert!(same(other.give_up(within)));
+
+            // Its bell goes with it.
+            drop(answers);
+            in_there.recv().expect_err("it rings no more");
+            let after = other.over_by_now().expect("it's over");
+            assert!(same(after), "the end has changed");
+        });
+    }
+    /// A machine whose clock is asked, and never answers. It does once the sender has gone, and then the receiver hears that the clock has.
+    fn with_a_clock_that_hangs() -> (Machine, Sender<()>, Receiver<()>) {
+        let ((there, in_there), (answers, never)) = (channel(), channel::<()>());
+        let machine = builder().wall_clock(move || {
+            // Whoever starts the machine asks first.
+            if thread::current().name() == Some(crate::clock::NAME) {
+                there.send(()).expect("the test is there");
+                never.recv().expect_err("nobody sends anything");
+            }
+            SystemTime::now()
+        });
+        let machine = machine.start(LIMIT.time() / 2).expect("a machine");
+        in_there.recv().expect("it asks once a second");
+        (machine, answers, in_there)
+    }
+    /// The embedder's clock is asked, and never answers. The machine has stopped all the same, and whoever stops it hears of that thread.
+    #[test]
+    fn a_stop_ends_without_a_clock_that_hangs() {
+        alone(|| {
+            let (machine, answers, in_there) = with_a_clock_that_hangs();
+            // No program has to end, so all of the first time is the kernel's, and only the clock has so little.
+            let why = machine.shutdown(LIMIT.time(), Duration::from_millis(100));
+            assert_eq!(
+                why.expect_err("nobody says that a thread hangs")
+                    .to_string(),
+                "the machine has stopped, but a thread still hangs in our [WallClock]"
+            );
+            // The thread goes, and the embedder's clock with it.
+            drop(answers);
+            in_there.recv().expect_err("it asks no more");
+        });
+    }
+    /// One has no limit and waits for that clock. Another one has little time, and is back after it.
+    #[test]
+    fn each_has_its_own_time() {
+        alone(|| {
+            let (machine, answers, in_there) = with_a_clock_that_hangs();
+            let other = machine.clone();
+            let first = thread::spawn(move || other.give_up(Duration::MAX));
+            // From then on it's the first, whoever else comes.
+            while !lock(&machine.0.threads).is_empty() {
+                thread::yield_now()
+            }
+            machine.give_up(Duration::from_millis(100));
+            // The other one has heard that nobody waits any longer.
+            first.join().expect("no panic");
+            drop(answers);
+            in_there.recv().expect_err("it asks no more");
         });
     }
 
@@ -1348,7 +1590,9 @@ mod tests {
                 assert!(board.close(StreamId(9), 1, reply).is_ok(), "it is open");
                 assert_eq!(board.sizes(), [0, 0, 0]);
             }
-            machine.shutdown(Duration::ZERO).expect("it stops");
+            machine
+                .shutdown(Duration::ZERO, LIMIT.time())
+                .expect("it stops");
         });
     }
 }
