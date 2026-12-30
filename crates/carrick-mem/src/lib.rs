@@ -135,8 +135,8 @@ pub trait Sys: Platform {
     fn take_pending() -> u32 {
         Self::A::cpu().pending.swap(0, SeqCst)
     }
-    /// Called between releasing `HeapL` after a [`Pocket`] refill and storing the remaining frames
-    /// in the CPU's pocket, so the loom model can force the mid-refill interleaving.
+    /// Called between releasing `HeapL` after a [`Pocket`] refill and the CPU's own mark that it has
+    /// one, so the loom model can force the mid-refill interleaving.
     fn before_pocket_fill() {}
     /// Called right after `Space::duplicate_with` finishes copying memory and before its closure
     /// runs, so tests on a fake CPU can stop at that boundary.

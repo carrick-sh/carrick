@@ -40,4 +40,7 @@ carrick_wire::mistakes! {
     /// `build_kernel_as` treats an empty `CARRICK_MISTAKES_PREBUILT_READ` as set, taking a stale kernel without cargo or lock.
     BareEmptyEnvCountsAsSet => ["carrick-bare host::tests::empty_env_counts_as_unset"
         says "empty env var must count as unset"];
+    /// `build_kernel` does not notice when called inside `alone`'s time limit (#5592).
+    BuildKernelInsideAlone => ["carrick-bare host::tests::build_kernel_inside_alone_is_refused"
+        says "build_kernel called inside alone()"];
 }

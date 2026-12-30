@@ -224,6 +224,14 @@ pub const PIPE2: Miss = Miss {
     },
     why: "pipe2: the C library then takes the older `pipe`, which arm64 doesn't have",
 };
+pub const SIGNALFD4: Miss = Miss {
+    name: "signalfd4",
+    call: Number {
+        x86_64: Some(289),
+        aarch64: None,
+    },
+    why: "signalfd4: the C library then takes the older `signalfd`, which arm64 doesn't have",
+};
 pub const CLOCK_NANOSLEEP: Miss = Miss {
     name: "clock_nanosleep",
     call: both(230, 115),

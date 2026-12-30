@@ -1425,9 +1425,10 @@ impl<S: Sys> Signals<S> {
         #[cfg(carrick_planted)]
         let next =
             next.or(wrong!(AStopIsntLookedForAgain).then_some((Signal::SIGTSTP, Source::Process)));
-        let next = next.filter(|_| !self.halt.is_on());
+        let next = next.filter(|_| !self.halt.is_on() || wrong!(TheSecondStopBeginsToo));
         let stops = |&(signal, _): &(Signal, Source)| {
-            !self.is_caught(signal) && self.does(signal) == Does::Stops
+            let is_caught = self.is_caught(signal) && !wrong!(AStopIgnoresALaterHandler);
+            !is_caught && self.does(signal) == Does::Stops
         };
         let Some(next) = next.filter(stops) else {
             return Phase::Over;
@@ -2720,7 +2721,8 @@ impl<S: Sys> OfProcess<S> {
         assert!(counts.is_ok(), "nobody has to stand");
         self.thread_goes(at, nth, numbered)
     }
-    /// `not` was told of these, and doesn't take them now. So somebody else has to hear of them who does.
+    /// `not` was told of these, and doesn't take them now. So somebody else has to hear of them who does. Most often there are none, and then
+    /// this takes no lock.
     fn pass_on_signals<H: Level>(
         &self,
         at: &mut At<'_, H>,
@@ -2728,6 +2730,9 @@ impl<S: Sys> OfProcess<S> {
         signals: SignalSet,
         between: fn(&mut At<'_, H>),
     ) {
+        if signals.is_empty() && !wrong!(AnEmptySetTakesTheLock) {
+            return;
+        }
         let walk = self.begins_to_pass_on(at, not, signals, &mut Budget::of_one_hold());
         self.finishes_alone(at, walk, between)
     }

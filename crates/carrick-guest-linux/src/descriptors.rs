@@ -7,13 +7,11 @@
 //! through the first `use`, and the model has something there that goes by the same name.
 use super::{
     fewer_in_the_model,
-    linux::Early,
     node::{Place, Shown},
     pipe::{PipeId, Reading, Writing},
-    signal::{self, NotYet},
-    tests_beside, wrong,
+    signal, tests_beside, wrong,
 };
-use carrick_kernel::{Cx, Found, Look, Stream};
+use carrick_kernel::{Found, Look, Stream};
 use carrick_linux_abi::{
     Access, Blocks, CloseOnExec, CloseRangeFlags, Device, Errno, Fd, FdRange, FileInfo, Gid, Inode,
     Limit, Links, Mode, PollEvent, PollEvents, Position, Uid,
@@ -207,34 +205,6 @@ impl<S: Sys> OpenFile<S> {
             What::Reading(end) => end.look(at),
             What::Writing(end) => end.look(at),
         }
-    }
-    /// Sleeps until poll(2) finds something of `wanted`, and says all that it finds then. `O_NONBLOCK` is about reads and writes, and
-    /// changes nothing here.
-    ///
-    /// Only a pipe can wait so far, and an input if somebody asks for its bytes. Nobody hears of an input's end before its bytes are read,
-    /// so whoever asks for nothing else could sleep for ever.
-    pub(crate) fn polls(
-        &self,
-        cx: &mut Cx<'_, S>,
-        wanted: PollEvents,
-        until: Until,
-    ) -> Result<PollEvents, NotYet> {
-        let bytes = PollEvent::IN.with(PollEvent::RDNORM);
-        Ok(match &self.what {
-            What::Reading(end) => end.polls(&mut cx.at, &cx.me, wanted, until)?,
-            What::Writing(end) => end.polls(&mut cx.at, &cx.me, wanted, until)?,
-            What::Input(from)
-                if bytes.only(wanted) != PollEvents::NONE || wrong!(AnyPollOfAnInputWaits) =>
-            {
-                found_in(from.wait_for_bytes(&mut cx.at, &cx.me, until)?)
-            }
-            What::Input(_)
-            | What::Output(_)
-            | What::Null(_)
-            | What::File(..)
-            | What::Folder(..)
-            | What::Place(_) => return Err(Early::Unwritten.into()),
-        })
     }
 }
 /// Like a pipe's writing end. Without a reader, a full pipe of Linux isn't writable, and this one says that it is. Both say

@@ -18,7 +18,7 @@ use carrick_ladder::{
     programs::{
         Case, Did, Form, ON_ONE, TargetArch, does_without, findings, named, slice_2, unfinished,
     },
-    run::{digest, launch, launch_case_once, until, within},
+    run::{ANSWERS, digest, launch, launch_case_once, until, within},
     soft_arm64::too_slow_here,
 };
 use carrick_wire::Count;
@@ -44,11 +44,15 @@ const LIMIT: HangLimit = HangLimit::secs(7_200);
 /// How often somebody looks whether a program has asked for what isn't there.
 const LOOKS: Duration = Duration::from_millis(20);
 
+fn alone(limit: HangLimit, test: impl FnOnce() + Send + 'static) {
+    LazyLock::force(&KERNEL);
+    carrick_bare::alone(limit, test)
+}
+
 /// All of them, one after the other.
 fn all_did(form: Form) -> Vec<(&'static str, Did)> {
     let (tell, all) = channel();
-    carrick_bare::alone(LIMIT, move || {
-        LazyLock::force(&KERNEL);
+    alone(LIMIT, move || {
         let (begin, mut ran, mut longest) = (Instant::now(), 0, (Duration::ZERO, ""));
         for &case in slice_2(host()).filter(|case| !too_slow_here(case)) {
             let since = Instant::now();
@@ -101,7 +105,9 @@ fn does(case: &Case) -> Result<Did, String> {
     hangs?;
     let output = running.wait_with_output().map_err(says)?;
     // Nothing is left of its programs, or the kernel doesn't halt with `DONE`, and then this fails.
-    let counts = machine.shutdown_counted(Duration::ZERO).map_err(says)?;
+    let counts = machine
+        .shutdown_counted(Duration::ZERO, ANSWERS.time())
+        .map_err(says)?;
     let unwritten = gaps(|what| counts.kernel[what as usize]);
     if unwritten > without {
         return Ok(Did::Unwritten);
@@ -140,10 +146,13 @@ fn watches(
     let mut killed = false;
     while ended.recv_timeout(LOOKS) == Err(RecvTimeoutError::Timeout) {
         if let Some(stuck) = gets_on.looks(clock(), Work::of(machine)) {
-            return Err(format!("it still ran {stuck}\n{}", machine.give_up()));
+            return Err(format!(
+                "it still ran {stuck}\n{}",
+                machine.give_up(ANSWERS.time())
+            ));
         }
         if !killed && gaps(|what| machine.count_so_far(what)) > without {
-            program.kill().map_err(says)?;
+            program.kill(ANSWERS.time()).map_err(says)?;
             killed = true
         }
     }
@@ -155,7 +164,7 @@ fn watches(
 /// over, because it calls for ever.
 #[test]
 fn whoever_gets_on_has_its_time() {
-    carrick_bare::alone(HangLimit::secs(120), || {
+    alone(HangLimit::secs(120), || {
         let machine = Machine::builder(System::from_kernel_file(KERNEL.clone()));
         let machine = machine.start(AT_ALL.time()).expect("a machine");
         // It writes for ever, and nobody keeps it.

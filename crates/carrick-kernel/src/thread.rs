@@ -228,6 +228,11 @@ impl<S: Sys> Thread<S> {
     pub fn post<H: Level>(&self, at: &mut At<'_, H>, bit: Alert) {
         self.word.post(at, bit)
     }
+    /// Whether it has heard yet that it has to go: for a personality's planted mistake.
+    #[cfg(carrick_planted)]
+    pub fn has_heard_its_kill(&self) -> bool {
+        self.word.alive().is_err()
+    }
     pub(crate) fn word(&self) -> &Word<S> {
         &self.word
     }
@@ -998,7 +1003,7 @@ impl<'a, S: Sys> Exiting<'a, S> {
     /// Whether the whole process is on its way out, and not only this thread. If one of its threads is about to run another program, only the
     /// others go.
     pub fn its_process_ends(&mut self) -> bool {
-        self.process.is_ending(&mut self.at.lend())
+        self.process.is_ending(&mut self.at)
     }
     /// Whether anybody else has this memory: another thread of this process, or a program that this one has lent it to or has it from.
     /// If not, nobody can read there any more what this thread would still write.

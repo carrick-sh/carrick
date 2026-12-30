@@ -223,16 +223,15 @@ fn next_for_a_wait<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>) -> Result<Aw
     let member = &me.process.family.member;
     cx.stands_still(SIGNAL, |cx| {
         let (process, thread) = (cx.process(), cx.thread());
-        member.looks(&mut cx.at, (me.family.called.nth(), &cx.me), |at| match me
-            .signals()
-            .takes_for_wait(at, process, thread)
-        {
-            WaitSignal::Nothing => Look::Got(Awake::Nothing),
-            WaitSignal::Ends(signal) => Look::Got(Awake::Ends(signal)),
-            WaitSignal::Runs(then) => Look::Got(Awake::Runs(then)),
-            WaitSignal::Stops => Look::Stops,
-            WaitSignal::HasToStand => Look::HasToStand,
-            WaitSignal::Stands => Look::Stands,
+        member.looks(&mut cx.at, me.family.called.nth(), |at| {
+            match me.signals().takes_for_wait(at, process, thread) {
+                WaitSignal::Nothing => Look::Got(Awake::Nothing),
+                WaitSignal::Ends(signal) => Look::Got(Awake::Ends(signal)),
+                WaitSignal::Runs(then) => Look::Got(Awake::Runs(then)),
+                WaitSignal::Stops => Look::Stops,
+                WaitSignal::HasToStand => Look::HasToStand,
+                WaitSignal::Stands => Look::Stands,
+            }
         })
     })
 }
@@ -248,27 +247,26 @@ fn next_on_the_way_out<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>) -> Resul
     let mut has_stood = false;
     cx.stands_still(SIGNAL, |cx| {
         let process = cx.process();
-        member.looks(&mut cx.at, (me.family.called.nth(), &cx.me), |at| match me
-            .signals()
-            .takes(at, process)
-        {
-            #[cfg(carrick_planted)]
-            Next::Runs(_) if has_stood && wrong!(ASignalDuringTheStopIsForgotten) => {
-                Look::Got(Leaving::Nothing)
-            }
-            Next::Nothing => Look::Got(Leaving::Nothing),
-            Next::Ends(signal) => Look::Got(Leaving::Ends(signal)),
-            Next::Runs(taken) => Look::Got(Leaving::Runs(taken)),
-            Next::Stops => Look::Stops,
-            Next::HasToStand => {
-                // Its parent may hear of the stop at once, and make it go on before it looks again.
+        member.looks(&mut cx.at, me.family.called.nth(), |at| {
+            match me.signals().takes(at, process) {
                 #[cfg(carrick_planted)]
-                {
-                    has_stood = true
+                Next::Runs(_) if has_stood && wrong!(ASignalDuringTheStopIsForgotten) => {
+                    Look::Got(Leaving::Nothing)
                 }
-                Look::HasToStand
+                Next::Nothing => Look::Got(Leaving::Nothing),
+                Next::Ends(signal) => Look::Got(Leaving::Ends(signal)),
+                Next::Runs(taken) => Look::Got(Leaving::Runs(taken)),
+                Next::Stops => Look::Stops,
+                Next::HasToStand => {
+                    // Its parent may hear of the stop at once, and make it go on before it looks again.
+                    #[cfg(carrick_planted)]
+                    {
+                        has_stood = true
+                    }
+                    Look::HasToStand
+                }
+                Next::Stands => Look::Stands,
             }
-            Next::Stands => Look::Stands,
         })
     })
 }

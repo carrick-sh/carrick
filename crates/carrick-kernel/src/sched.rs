@@ -435,6 +435,7 @@ impl<A: Arch> Sys for Real<A> {
     fn pocket_size() -> PocketSize {
         ThisCpu::<Self>::mine().ground.pocket
     }
+    /// With the bell: an errand may have started something at the host, and this CPU may sleep right after its answer.
     fn drains(at: &mut At<'_, Drain>) {
         drain_here::<Self>(at)
     }
@@ -668,6 +669,10 @@ unsafe impl<A: Arch> Platform for Real<A> {
         if alarm == AlarmIs::TooLate && !wrong!(EarlierTimeForgotten) {
             A::cpu().pending.fetch_or(CpuHead::EARLIER, SeqCst);
         }
+    }
+    /// No slice ends before others want the CPU, so this is mostly a look at one number.
+    fn pauses_in_a_wait(at: &mut At<'_, Top>) {
+        <Self as Sys>::pauses(&mut at.lend())
     }
     fn try_again(tries: u32) -> bool {
         spin_loop();
