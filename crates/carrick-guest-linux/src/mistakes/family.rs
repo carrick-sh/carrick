@@ -653,6 +653,12 @@ carrick_wire::mistakes! {
     /// Many sleep in waits for a stop, and an orphan comes that has stopped. Each of them looks for it in the same hold.
     EachSleeperLooksForTheNews => [
         "carrick-guest-linux family::tests::many_sleepers_hear_of_orphans_in_a_short_hold" says "steps in one hold"];
+    /// Two sleep in waits for a stop, one for all children and one for a group. An orphan of another group has stopped, and both are woken.
+    EachGroupHearsNewsOfAll => [
+        "carrick-guest-linux family::tests::an_orphans_stop_concerns_its_group" says "what each of the two hears"];
+    /// A child has old news, and its process has gone. A wait still tells of that.
+    WhoeverIsGoneGoesOn => [
+        "carrick-guest-linux family::tests::a_child_without_a_process_has_no_news" says "news of a process that has gone"];
     /// An orphan has stopped before it got this parent, and a wait for that doesn't find it.
     AnOrphansStopIsForgotten => [
         "carrick-guest-linux family::tests::an_heir_finds_that_an_orphan_has_stopped" says "what a wait finds"];
