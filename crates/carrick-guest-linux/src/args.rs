@@ -21,9 +21,10 @@ use carrick_arch::{Arch, PAGE, Pages, UserVa};
 use carrick_kernel::{Cx, Kill};
 use carrick_linux_abi::{
     Asked, ByteCount, ChildNews, ChildStack, ChildTid, ChosenTid, ChosenTids, CloneRecord,
-    CloneRecordLen, Cpu, CpuMask, Errno, ExitCode, Fd, FdRange, FromAnyArg, FromArg, FutexNumber,
-    Gives, InMemory, Iovec, Many, ParentTid, PollFd, Refusal, Rlimit, RseqArea, RseqCpus,
-    RseqPlace, SigInfo, ToGroup, WaitKind, WaitidBounds, WaitsFor, Word,
+    CloneRecordLen, Cpu, CpuMask, Errno, ExitCode, Fd, FdBits, FdRange, FromAnyArg, FromArg,
+    FutexNumber, Gives, InMemory, Iovec, Many, ParentTid, PollFd, Refusal, Rlimit, RseqArea,
+    RseqCpus, RseqPlace, SetForPselect, SigInfo, SignalSet, ToGroup, WaitKind, WaitidBounds,
+    WaitsFor, Word,
 };
 use carrick_mem::{AccessError, Array, Space, Sys, Transfer, UserRange};
 use carrick_sync::{At, Current, Top};
@@ -1022,6 +1023,45 @@ pub(crate) fn tell_what_poll_found<S: Sys>(
         rest = later
     }
     Ok(())
+}
+/// All of a list, back to where it came from.
+pub(crate) fn tell_all<S: Sys, T: Gives>(
+    cx: &mut Cx<'_, S>,
+    range: UserRange,
+    all: &[T],
+) -> Result<(), Early> {
+    let mut rest = range;
+    for one in all {
+        let (this, later) = must(
+            rest.split_at(size_of::<T>()),
+            "the list is as long as it was",
+        );
+        give_in_range(cx, this, *one)?;
+        rest = later
+    }
+    Ok(())
+}
+impl Place<FdBits> {
+    /// So many of these, one behind the other: a set of descriptors for select(2).
+    ///
+    /// Bare: a count of records.
+    pub(crate) fn so_many(self, count: usize) -> Result<UserRange, Errno> {
+        let len = count.checked_mul(size_of::<FdBits>());
+        (self.at.zip(len))
+            .and_then(|(at, len)| range(at.get(), len))
+            .ok_or(Errno::EFAULT)
+    }
+}
+/// The signals that `pselect6` holds back. Nobody looks at their length if there are none.
+pub(crate) fn held_back_by<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    SetForPselect { at, len }: SetForPselect,
+) -> Result<Option<SignalSet>, Early> {
+    if at == Word::ZERO {
+        return Ok(None);
+    }
+    left_in_memory(len).length_of::<SignalSet>()?;
+    Ok(Some(left_in_memory(at).place::<SignalSet>().get(cx)?))
 }
 /// Where a record has come from, and where it goes once the call has changed it. It can't be read, because it has been.
 pub struct PlaceToPut<T>(Place<T>);

@@ -6,8 +6,8 @@ use super::sleeping::{HZ, InTime, somebody_comes};
 use super::*;
 
 /// The pipe that the list has beside [`OUT_OF`] and [`INTO`].
-const FROM: u32 = 3;
-const TO: u32 = 4;
+pub(super) const FROM: u32 = 3;
+pub(super) const TO: u32 = 4;
 /// One more, for [`is_about_to_sleep`].
 const HEARS: u32 = 7;
 const SAYS: u32 = 8;
@@ -15,7 +15,7 @@ const NVAL: u64 = 0x20;
 /// So many milliseconds of `poll`.
 const FOR_EVER: u32 = u32::MAX;
 /// The time of `ppoll`, and its set.
-const TIME: u64 = OWN + 0x4c0;
+pub(super) const TIME: u64 = OWN + 0x4c0;
 const SET_AT: u64 = OWN + 0x480;
 
 /// A descriptor, what the list asks about it, and what it says in the end.
@@ -23,7 +23,7 @@ type One = [u64; 3];
 const fn one(fd: u32, asked: u64, found: u64) -> One {
     [fd as u64, asked, found]
 }
-fn half(at: u64) -> u32 {
+pub(super) fn half(at: u64) -> u32 {
     u32::try_from(at).expect("half a register")
 }
 /// How long it waits, by which call.
@@ -78,16 +78,16 @@ impl Family {
         self.asks_about(Waits::Poll(FOR_EVER), all, bytes(ready))
     }
 }
-fn has_two_pipes(all: &mut Family) {
+pub(super) fn has_two_pipes(all: &mut Family) {
     all.pipes(OWN, 0, [FROM, TO]);
     all.pipes(OWN, 0, [OUT_OF, INTO])
 }
 /// The one that says so has the only CPU, and nobody takes that away. So it's asleep before whoever waits for it here goes on.
-fn is_about_to_sleep(all: &mut Family) {
+pub(super) fn is_about_to_sleep(all: &mut Family) {
     all.moves(WRITE, [SAYS, 1], FAR, bytes(1))
 }
 /// A child that says that it's about to sleep, and does.
-fn forks_a_sleeper(all: &mut Family, sleeper: Begin) {
+pub(super) fn forks_a_sleeper(all: &mut Family, sleeper: Begin) {
     all.pipes(OWN, 0, [HEARS, SAYS]);
     all.forks(sleeper, 2);
     all.moves(READ, [HEARS, 1], FAR, bytes(1))
