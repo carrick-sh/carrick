@@ -1233,6 +1233,7 @@ fn times_reports_own_and_child_ticks() {
             call(SYS_EXIT_GROUP, [0]),
         ];
         let program = program(&steps, &[0u8; 96]);
+        host.stop_the_clock();
         host.hold(parent_hold.into());
         host.hold(hold.into());
         let mut slow = Slow::new(ROOM);
