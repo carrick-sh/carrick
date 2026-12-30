@@ -441,7 +441,7 @@ pub struct First<'a> {
 **Four things that this piece does,** because they touch files that nobody opens afterwards:
 
 1. **It puts each new call into the last arm of `without_memory`** (`tests/stumble.rs`). A new call doesn't build otherwise. Since #4994 there is no such list: a call gets its file in `calls` when somebody writes it.
-2. **A handler that should have run gets a count of its own,** `Count::HandlerMissed`. As an `UnknownCall` nobody could tell it from a call that isn't written. A stop and a core file go on counting as `UnknownCall`. With this, `UnknownCall` can be 0 for a shell too. Slice 2's tests that expect the old count change with it. Built with the second part (#4862).
+2. **A handler that should have run gets a count of its own,** `Count::HandlerMissed`. As an `UnknownCall` nobody could tell it from a call that isn't written. A stop and a core file go on counting as `UnknownCall`. With this, `UnknownCall` can be 0 for a shell too. Slice 2's tests that expect the old count change with it. Built with the second part (#4862). It went again with 5.2 of slice 5, because every handler runs now.
 3. **The kernel counts what `Close` says in `after`,** and the host checks it. How the host answers `Recv` and `Close` came with 3.10.
 4. **The host fills in `wall`.** And it maps the image: 3.1 has brought that already, because everybody who builds on it needs a file in the kernel. `ladder`'s `tests/images.rs` takes one from the host's file into a toy's memory.
 

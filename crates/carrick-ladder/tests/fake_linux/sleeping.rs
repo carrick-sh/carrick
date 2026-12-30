@@ -15,7 +15,7 @@ const HOW_LONG: u32 = 0;
 const UNTIL: u32 = 1;
 const NOWHERE: u32 = 8;
 const NOBODY_ASKS: u32 = 0;
-const HZ: u64 = FakeCpu::HZ;
+pub(super) const HZ: u64 = FakeCpu::HZ;
 /// The longest time that a program can say.
 const LONGEST: [u64; 2] = [i64::MAX as u64, 999_999_999];
 
@@ -27,7 +27,7 @@ fn clock_nanosleep(clock: u32, means: u32, time: u32, left: u32) -> [u64; 3] {
     [CLOCK_NANOSLEEP, clock, means]
 }
 /// An alarm never rings here, so a CPU only looks at its clock when somebody wants something of it. This is a container that starts and ends.
-fn somebody_comes(one: &mut OneByOne) {
+pub(super) fn somebody_comes(one: &mut OneByOne) {
     let mut all = Family::new();
     let begins = all.here();
     all.ends();
@@ -39,28 +39,28 @@ fn somebody_comes(one: &mut OneByOne) {
 
 /// A machine whose clock stands a tick behind a whole second at the beginning of each case. No nanosecond is a whole tick, so a program
 /// sees 41 ns then.
-struct InTime {
-    one: OneByOne,
-    now: u64,
+pub(super) struct InTime {
+    pub(super) one: OneByOne,
+    pub(super) now: u64,
 }
 impl InTime {
-    fn new(cpus: u32) -> InTime {
+    pub(super) fn new(cpus: u32) -> InTime {
         InTime {
             one: OneByOne::on(linux_then(cpus)),
             now: THEN.0,
         }
     }
-    fn passes(&mut self, ticks: u64) {
+    pub(super) fn passes(&mut self, ticks: u64) {
         self.one.host.time_passes(Ticks(ticks));
         self.now += ticks
     }
     /// So many whole seconds it shows now.
-    fn next_second(&mut self) -> u64 {
+    pub(super) fn next_second(&mut self) -> u64 {
         let second = self.now / HZ + 1;
         self.passes(second * HZ + 1 - self.now);
         second
     }
-    fn has_ended_well(&self, job: u32) -> bool {
+    pub(super) fn has_ended_well(&self, job: u32) -> bool {
         self.one.slow.news.contains(&(job, EXITED))
     }
 }

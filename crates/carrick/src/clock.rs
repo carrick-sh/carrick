@@ -1,6 +1,6 @@
 //! The machine's wall clock goes by the host's, or by the one that an embedder has given it.
 use crate::{
-    jobs::Board,
+    jobs::{Board, ClockIsHere},
     link::Link,
     threads::{self, Alarm},
 };
@@ -11,7 +11,7 @@ use std::{
         Arc,
         mpsc::{RecvTimeoutError, Sender, channel},
     },
-    thread::{self, JoinHandle},
+    thread::JoinHandle,
     time::{Duration, SystemTime},
 };
 
@@ -21,11 +21,12 @@ pub(crate) type Wall = Box<dyn Fn() -> SystemTime + Send>;
 /// So often somebody looks whether the machine's clock is still right. A host has no common way to say that its clock was set or that it
 /// has slept, and two clocks never go equally fast for long.
 const EVERY: Duration = Duration::from_secs(1);
+pub(crate) const NAME: &str = "carrick clock";
 
 /// The thread that does that. It ends with this, and as soon as the machine's last CPU has left.
 pub(crate) struct Clock {
-    /// Nothing is ever sent.
-    ends: Sender<()>,
+    /// Nothing is ever sent. `None` once it has been told to end.
+    ends: Option<Sender<()>>,
     thread: JoinHandle<()>,
 }
 #[cfg(test)]
@@ -51,32 +52,26 @@ impl Clock {
         }
         let (ends, ended) = channel::<()>();
         let mut last = Setting::always(initial);
-        let life = move |(link, board, wall): &mut (Arc<Link>, Arc<Board>, Wall)| {
+        // It goes last, so whoever hears that the thread has gone finds nothing of it any more.
+        let its = (link, wall, ClockIsHere::new(board));
+        let life = move |(link, wall, here): &mut (Arc<Link>, Wall, ClockIsHere)| {
             while ended.recv_timeout(EVERY) == Err(RecvTimeoutError::Timeout)
-                && (link.sets_the_clock(wall, &mut last, board) || wrong!(TheClocksThreadStays))
-            {
-            }
+                && (link.sets_the_clock(wall, &mut last, here.board())
+                    || wrong!(TheClocksThreadStays))
+            {}
         };
-        let thread = threads::spawn(
-            "carrick clock".into(),
-            alarm,
-            (link, board, wall),
-            life,
-            drop,
-        )?;
-        Ok(Clock { ends, thread })
+        let thread = threads::spawn(NAME.into(), alarm, its, life, drop)?;
+        Ok(Clock {
+            ends: Some(ends),
+            thread,
+        })
     }
-    /// Returns once it has ended.
-    pub fn end(self) {
-        let Clock { ends, thread } = self;
-        #[cfg(carrick_planted)]
-        if wrong!(TheClocksThreadStays) {
-            #[expect(clippy::mem_forget, reason = "that's the mistake")]
-            return std::mem::forget((ends, thread));
-        }
-        drop(ends);
-        // As for a CPU's thread: the machine's error has its words.
-        let good = thread.join().is_ok() || thread::panicking();
-        debug_assert!(good, "the clock's thread panicked on its way out");
+    /// Tells it to end, and waits for nobody: it may be in the embedder's own code. [`Board::clock_has_gone`] says when it has.
+    pub fn ends(&mut self) {
+        self.ends = None
+    }
+    /// For whoever has heard that it has gone.
+    pub fn thread(self) -> JoinHandle<()> {
+        self.thread
     }
 }
