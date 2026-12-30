@@ -21,7 +21,7 @@ use std::{collections::BTreeMap, env, fs, iter, process::Command};
 /// of its CPU for itself. On 2026-12-25 the deepest that a thread went was 8,520 bytes, on arm64. If one more frame of this size came just there, it would still be under the
 /// 10 KiB at which a test is red. Two functions had more, and each kept the vector state twice or three times. They have it once now.
 pub const MOST: u64 = 1_536;
-/// The same for the kernel that finds the planted mistakes, on arm64. It is the largest frame that was there when this limit came, and it
+/// The same for the kernel that finds the planted mistakes, for both CPUs. It is the largest frame that was there when this limit came, and it
 /// only shrinks.
 ///
 /// The two builds differ. Each planted mistake is a question in the code, and each place where a test may stumble is one more. So a function
@@ -61,15 +61,12 @@ pub const CPUS: [Cpu; 2] = [
 pub enum Build {
     /// As it ships, for both CPUs.
     Ships,
-    /// As the tests have it that find the planted mistakes, for arm64. Its frames are the larger ones.
+    /// As the tests have it that find the planted mistakes, for both CPUs. Its frames are the larger ones.
     WithMistakes,
 }
 impl Build {
     fn cpus(self) -> &'static [Cpu] {
-        match self {
-            Build::Ships => &CPUS,
-            Build::WithMistakes => &CPUS[1..],
-        }
+        &CPUS
     }
     fn profile(self) -> &'static str {
         match self {
