@@ -3,6 +3,7 @@
 //! Each time the sleeper is asleep before anybody does anything about it. It's a child, and has the descriptor from its parent.
 use super::cuts::{HUP, SORTS, USR1, number, set};
 use super::polls::{NOTHING, Which};
+use super::selects::{FOR_EVER, Three};
 use super::*;
 
 const SIGNALFD4: u64 = 289;
@@ -43,10 +44,16 @@ fn whoever_sleeps_at_a_signalfd_goes_on() {
     alone("signalfds::whoever_sleeps_at_a_signalfd_goes_on", || {
         let mut one = OneByOne::new();
         type Sleeps = fn(&mut Family);
-        let ways: [(&str, Sleeps); 2] = [
+        let ways: [(&str, Sleeps); 3] = [
             ("a read", |all| all.reads(USR1)),
             ("a poll", |all| {
                 all.sleeps_until(Which::Poll, ONE, IN, HAS_ONE);
+                all.reads(USR1)
+            }),
+            // Nobody can ever write there, so it's in the first set alone.
+            ("a select", |all| {
+                let (asked, found): (Three, Three) = ([&[ONE], &[ONE], &[ONE]], [&[ONE], &[], &[]]);
+                all.selects(FOR_EVER, asked, bytes(1), Some(found));
                 all.reads(USR1)
             }),
         ];
