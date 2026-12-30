@@ -3,8 +3,8 @@
 use carrick_kernel::{
     finishes,
     lookout::{
-        After, Asked, Awaits, Entry, Grants, Kind, Leaves, Lookout, Lookouts, NotAdded, Nth, Saw,
-        There, Thing, Times, Turn,
+        After, Asked, Awaits, Entry, Kind, Lookout, Lookouts, NotAdded, Nth, Saw, Sight, There,
+        Thing, Times, Turn,
     },
     shown::Rests,
 };
@@ -29,9 +29,15 @@ impl State for Toy {
     type Got = ();
     const NAME: &'static str = "a thing of the test";
     fn ready(&self, _: &(), awaits: &Awaits) -> bool {
-        awaits.is_met(self.there, self.news)
+        awaits.is_met(self.sight())
     }
     fn take(&mut self, _: &(), _: &Awaits) {}
+}
+impl Toy {
+    fn sight(&self) -> Sight {
+        let Toy { there, news } = *self;
+        Sight { there, news }
+    }
 }
 type Its = &'static Gate<Toy, ObjectL, Fake>;
 fn nothing_there() -> Its {
@@ -52,21 +58,16 @@ struct One(Its);
 struct Place(Node<Toy, ObjectL, Fake>);
 impl Thing<Toys, Fake> for One {
     type Places = Place;
-    fn looks(&self, gate: Nth, at: &mut At<'_, WatchL>, _: u8) -> Option<Saw<u8>> {
-        let there = gate == Nth::First;
-        there.then_some(())?;
-        self.0.with(at, |toy, _| {
-            let saw = Saw {
-                signs: 1,
-                news: toy.news,
-            };
-            (toy.there == There::Something).then_some(saw)
-        })
+    type Counts = ();
+    fn counts(&self, gate: Nth, _: u8) -> Option<()> {
+        (gate == Nth::First).then_some(())
     }
-    fn enrols(entry: &Ref<Of>, gate: Nth, at: &mut At<'_, WatchL>, _: u8, awaits: Awaits) {
-        if gate == Nth::First {
-            (entry.thing.0).enrol(at, entry, |one: &Of| &one.places.0, awaits)
-        }
+    fn looks(&self, _: Nth, at: &mut At<'_, WatchL>, (): ()) -> Saw<u8> {
+        let sight = self.0.with(at, |toy, _| toy.sight());
+        Saw { sight, signs: 1 }
+    }
+    fn enrols(entry: &Ref<Of>, _: Nth, at: &mut At<'_, WatchL>, (): (), awaits: Awaits) {
+        (entry.thing.0).enrol(at, entry, |one: &Of| &one.places.0, awaits)
     }
     fn withdraws(entry: &Of, gate: Nth, at: &mut At<'_, WatchL>) {
         if gate == Nth::First {
@@ -74,6 +75,8 @@ impl Thing<Toys, Fake> for One {
         }
     }
 }
+/// So many things may a container watch here. The tests with many need a few more than ten thousand.
+const MOST: usize = 10_001;
 type Of = Entry<Toys, Fake>;
 type All = Lookout<Toys, Fake>;
 
@@ -93,9 +96,13 @@ impl Cx<'_, '_> {
         })
     }
     fn lookout(&mut self) -> Ref<All> {
-        static FROM: LazyLock<Lookouts<Toys, Fake>> = LazyLock::new(|| Lookouts::new(&RESTS));
-        static RESTS: LazyLock<Rests<Fake>> = LazyLock::new(Rests::default);
         let by = Tally::new(self.at).expect("there is memory");
+        self.lookout_of(by)
+    }
+    /// For the container with this tally.
+    fn lookout_of(&mut self, by: Ref<Tally<Fake>>) -> Ref<All> {
+        static FROM: LazyLock<Lookouts<Toys, Fake>> = LazyLock::new(|| Lookouts::new(&RESTS, MOST));
+        static RESTS: LazyLock<Rests<Fake>> = LazyLock::new(Rests::default);
         Lookout::new(self.at, &FROM, by).expect("there is memory")
     }
     fn in_turn<R>(
@@ -110,8 +117,6 @@ impl Cx<'_, '_> {
             counts: 1,
             data: key,
             after: After::Stays,
-            leaves: Leaves::WithItsThing,
-            grants: Grants::Looks,
         };
         self.in_turn(of, |turn, at| turn.adds(at, key, One(its), asked))
     }
@@ -217,6 +222,44 @@ fn a_part_of_an_end_is_short_however_many_were_watched() {
         );
         assert_eq!(pauses, MANY / A_PART, "so many parts come after the first");
         drop(lookout);
+        cx.drains()
+    })
+}
+/// All the lookouts of a container watch so many things together, and one more is refused, before it takes any memory. Another container has
+/// its own, and there is room at once for another one if one goes.
+#[test]
+fn a_container_watches_so_many_things() {
+    once("a_container_watches_so_many_things", 64 << 20, |cx| {
+        let by = Tally::new(cx.at).expect("there is memory");
+        let [one, two] = [(); 2].map(|()| cx.lookout_of(by.clone()));
+        for key in 0..MOST as u32 {
+            let of = if key.is_multiple_of(2) { &one } else { &two };
+            drop(cx.adds(of, key, nothing_there()).expect("it may have them"))
+        }
+        cx.drains();
+        let asked_for = || Fake::counts()[Count::PieceOut as usize];
+        let before = asked_for();
+        for of in [&one, &two] {
+            let more = cx.adds(of, u32::MAX, nothing_there());
+            assert!(matches!(more, Err(NotAdded::TooMany)), "one too many");
+        }
+        assert_eq!(asked_for(), before, "it took memory first");
+        let other = cx.lookout();
+        drop(
+            cx.adds(&other, 0, nothing_there())
+                .expect("another container"),
+        );
+        // Nothing drains between the two.
+        cx.in_turn(&one, |turn, at| turn.removes(at, 0))
+            .expect("it's there");
+        drop(
+            cx.adds(&two, 0, nothing_there())
+                .expect("there is room again"),
+        );
+        drop(by);
+        for of in [one, two, other] {
+            cx.ends(of)
+        }
         cx.drains()
     })
 }

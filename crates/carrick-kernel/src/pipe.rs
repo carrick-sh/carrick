@@ -24,7 +24,7 @@
 //! `pipe/model.rs` tries it in every order, as a sketch. `model/pipes.rs` runs this file itself in a few.
 use crate::{
     StreamEnd,
-    lookout::{self, Times},
+    lookout::{self, Sight, Times},
 };
 use carrick_arch::{PAGE, Pages};
 use carrick_mem::{
@@ -219,12 +219,7 @@ impl State for Seen {
         let this = &if awaits.shown { self.shown() } else { *self };
         #[cfg(not(carrick_planted))]
         let this = self;
-        let something = match awaits.counts {
-            Counts::All => this.there == There::Something || this.others_gone,
-            Counts::TheEnd => this.others_gone,
-        };
-        let there = There::from(something);
-        awaits.until.is_met(there, this.news)
+        awaits.until.is_met(this.sight(awaits.counts))
     }
     fn take(&mut self, _: &Rounds, _: &Awaits) -> Seen {
         let seen = *self;
@@ -235,6 +230,17 @@ impl State for Seen {
     }
 }
 impl Seen {
+    /// What it says of what counts.
+    pub fn sight(&self, counts: Counts) -> Sight {
+        let something = match counts {
+            Counts::All => self.there == There::Something || self.others_gone,
+            Counts::TheEnd => self.others_gone,
+        };
+        Sight {
+            there: something.into(),
+            news: self.news,
+        }
+    }
     /// What somebody hears who takes nothing.
     #[cfg(carrick_planted)]
     fn shown(self) -> Seen {

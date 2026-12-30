@@ -1510,6 +1510,11 @@ carrick_wire::mistakes! {
     /// A program gets a new memory, and that counts for no container.
     ANewMemoryIsNobodys => ["carrick-ladder a_container_knows_how_much_it_uses" says "a stack and the first table",
         "carrick-ladder uses::an_exec_brings_a_memory_that_counts" says "the other program has a memory"];
+    /// Something of which a container may have only so many has gone, and still counts. Then there is never room for another one.
+    OneOfThemStaysCounted => ["carrick-ladder a_container_watches_so_many_things" says "there is room again"];
+    /// A container may have one more, and two CPUs both see that. Each takes it.
+    TwoGetTheLastOne => ["carrick-kernel model::lookouts::many::the_last_one_that_it_may_watch" says "so many have got the last one",
+        "carrick-kernel model::lookouts::ships::the_last_one_that_it_may_watch" says "so many have got the last one"];
     /// A pipe goes with all that's in it, and its container seems to hold that for ever.
     WhatIsHeldStaysCounted => ["carrick-ladder a_container_knows_how_much_it_uses" says "what somebody holds for it",
         "carrick-guest-linux pipe::tests::its_pages_count_for_its_container" says "the pipe has gone"];

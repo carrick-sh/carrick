@@ -12,7 +12,7 @@
 use crate::{
     AllHaveLeft,
     drain::finishes,
-    lookout::{Awaits, There, Times},
+    lookout::{Awaits, Sight, There, Times},
 };
 use carrick_mem::{Pool, Pooled, Ref, Sys, TakeError};
 use carrick_sync::{
@@ -62,9 +62,17 @@ impl<W: Says> Shown<W> {
     pub fn news(&self) -> Times {
         self.news
     }
-    /// How often something has come, if anything is there that counts.
-    pub fn news_of(&self, counts: W) -> Option<Times> {
-        (self.is.and(counts) != W::NOTHING).then_some(self.news)
+    /// What it says of what counts.
+    pub fn sight(&self, counts: W) -> Sight {
+        let counts = if wrong!(WhatDoesntCountEndsAWait) {
+            self.is
+        } else {
+            self.is.and(counts)
+        };
+        Sight {
+            there: There::from(counts != W::NOTHING),
+            news: self.news,
+        }
     }
     /// The thing has changed, in the hold that this is called in. `Some` is what has to be [shown](Watching::shows) after that hold, and `None` if
     /// it's no change for anybody.
@@ -101,13 +109,7 @@ pub struct Wants<W> {
 impl<W: Says> Wants<W> {
     /// The only one who says so: for the gate, and for whoever has just asked the thing.
     pub fn is_met(self, by: &Shown<W>) -> bool {
-        let counts = if wrong!(WhatDoesntCountEndsAWait) {
-            by.is
-        } else {
-            by.is.and(self.counts)
-        };
-        let there = There::from(counts != W::NOTHING);
-        self.until.is_met(there, by.news)
+        self.until.is_met(by.sight(self.counts))
     }
 }
 impl<W: Says> State for Shown<W> {

@@ -36,6 +36,10 @@ carrick_wire::mistakes! {
     /// Nobody pays for what somebody lets a lookout watch.
     AnEntryCountsForNobody => ["carrick-kernel model::lookouts::many::what_it_takes_counts" says "many entries",
         "carrick-kernel model::lookouts::ships::what_it_takes_counts" says "many entries"];
+    /// A container may watch so many things, and nobody looks whether it does.
+    AContainerWatchesWithoutEnd => ["carrick-ladder a_container_watches_so_many_things" says "one too many"];
+    /// Whoever watches too much hears so, and has taken memory for it first.
+    WhoeverIsRefusedTakesMemory => ["carrick-ladder a_container_watches_so_many_things" says "it took memory first"];
     /// A call with much room takes until the line is empty. What stays in line is reported again and again, for ever.
     AWayHasNoEnd => ["carrick-kernel model::lookouts::many::one_thing_in_two_of_them" says "Model exceeded maximum number of branches",
         "carrick-kernel model::lookouts::ships::one_thing_in_two_of_them" says "Model exceeded maximum number of branches"];

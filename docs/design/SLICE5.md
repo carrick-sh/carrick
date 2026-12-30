@@ -812,12 +812,12 @@ On Linux the child sends its SIGCHLD for a continue itself, once it runs, and a 
 | An entry that watches | each `EPOLL_CTL_ADD` | "tell this port when that object is signalled" |
 | An entry that is put there | none | a packet that a program posts, and later the end of an operation that went on after its call. It has no key, and today's line is a list of keys, so the line gets a second kind of place then. Whoever posts it brings its memory along |
 | After it was taken (`After`) | stays (level), waits for something newer (edge), or for a new request (`EPOLLONESHOT`) | waits for a new request. A packet is gone |
-| If its thing has nothing any more (`Leaves`) | it leaves the line | it stays in line until somebody takes it |
-| What a grant does to the thing (`Grants`) | it only looks | it takes, if the object resets itself |
+| If its thing has nothing any more | it leaves the line | it stays in line until somebody takes it |
+| What a grant does to the thing | it only looks | it takes, if the object resets itself |
 | Its key, and what a program gets back | `{ file, fd }`, and 64 bits | its own |
 | Which thread is woken | all who sleep for the set, and the first to come takes the turn | its own rule |
 
-So the core has the entries, their line, what happens after a take, and a gate that says "something is in line". **The personality has the keys, the numbers, the errors and the order of its threads.** No `Fd` in the neutral half, in no field, no signature and no generic default. All values of the three types are there from the start. Only Linux's are built, and nobody can make one of the others yet (`NotBuilt`). The port's column comes from public documentation, and its real system is asked before anybody builds it. **Not now:** a time limit of the lookout's own, and the operation that goes on after its call. That one is an owner of a packet, and needs only "put it there".
+So the core has the entries, their line, what happens after a take, and a gate that says "something is in line". **The personality has the keys, the numbers, the errors and the order of its threads.** No `Fd` in the neutral half, in no field, no signature and no generic default. Only Linux's side of the rows about leaving the line and about grants is in the code. The first program that needs the other side brings a type for it. The port's column comes from public documentation, and its real system is asked before anybody builds it. **Not now:** a time limit of the lookout's own, and the operation that goes on after its call. That one is an owner of a packet, and needs only "put it there".
 
 ```rust
 // carrick-kernel/src/lookout.rs. `P` is what a personality brings: its key, its things, and which of their signs count.
@@ -832,8 +832,8 @@ struct List<P, S> {
 /// At a thing's gate. The number of the first one is how much news there had been when somebody last heard of it.
 pub enum Awaits { SomethingNewerThan(Times), Something, NothingAnyMore }
 pub enum After { Stays, WaitsForNewer, WaitsToBeAsked, IsGone }
-pub enum Leaves { WithItsThing, OnlyWhenTaken }
-pub enum Grants { Looks, Takes }
+/// What a gate says of what counts for somebody. One function says it, for whoever waits there and for whoever only looks.
+pub struct Sight { there: There, news: Times }
 impl<P, S> Entry<P, S> {
     /// The only function that moves an entry. Right in every situation, whoever calls it and however often.
     fn looks(this: &Ref<Self>, at: &mut At<'_, Drain>);
@@ -850,6 +850,8 @@ impl<P, S> Entry<P, S> {
 - **Whoever finds the line empty shows that itself, with what it has just read, before it sleeps.** Otherwise it would go round until the CPU that emptied the line has come to it. With no time to wait, a call looks at the list and never at `shown`.
 - **A thread in `epoll_wait`** sleeps at `shown`, and stands in no line. So something new wakes all who sleep there. With one thread to a set, as most programs have it, that costs nothing. With many, each of them looks once, and all but one sleep again. Waking one alone comes only with a measurement that asks for it. With no time to wait, a call never sleeps there. With the set's turn (`SizeL`) it looks at up to 64 entries, copies them out, and then settles each: to the end of the line, or out of it. For an edge it keeps the number of the look that was *reported*. **It takes only entries that were in line when the call began:** one ticket, read once, also if it comes back for the next 64.
 - **ADD, MOD and DEL need the turn too,** so nothing changes between a look and its copy, but for the end of a file.
+- **A gate has one function that says what is there** (`Sight`), and one says if that ends a wait (`Awaits::is_met`). Whoever waits at a gate and whoever only looks go by the same two. If they could differ, an entry would be granted, find nothing, and be granted again, without an end.
+- **A container may watch only so many things** (`Lookouts`), all its sets together, as `max_user_watches` in epoll(7). Whoever adds one more hears that before any memory is taken. The personality says how many: Linux reckons it from the machine's memory. *(Built.)* *Planted:* `AContainerWatchesWithoutEnd`, `WhoeverIsRefusedTakesMemory`, `OneOfThemStaysCounted`, `TwoGetTheLastOne`.
 - **Memory counts for the container of whoever made the set:** the set, its entries, its line, and an entry's place in a file's list. DEL, a file's end and a set's end each give theirs back. Only ADD can hear that there is none, before anything is joined. `Map::take` gives a place's memory to the next that goes in, so an entry moves without any.
 
 **Ends**

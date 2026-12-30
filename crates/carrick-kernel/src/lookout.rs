@@ -13,7 +13,7 @@
 //! that an older change is dropped then.
 use crate::shown::{Comes, Rests, Says, Shown, Wants, Watching};
 use carrick_arch::{PAGE, Pages};
-use carrick_mem::{Held, Map, Pool, Pooled, Ref, Sys, TakeError, Tally, Vacant};
+use carrick_mem::{Held, Map, OneOf, Pool, Pooled, Ref, Sys, TakeError, Tally, Vacant};
 use carrick_sync::{
     At, Current, Drain, Ended, Errand, Keep, Killed, Law, Level, Locked, MayAllocate,
     MayWaitForever, Mutex, NextPart, Observer, SizeL, State, Until, WatchL,
@@ -75,9 +75,17 @@ pub enum Awaits {
     SomethingNewerThan(Times),
     NothingAnyMore,
 }
+/// What a gate says of what counts for somebody. **It has one function for that,** and whoever waits there goes by the same one as whoever only
+/// looks. If the two could differ, an entry would be granted, find nothing, wait, and be granted again, without an end.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Sight {
+    pub there: There,
+    pub news: Times,
+}
 impl Awaits {
-    /// For the state of a gate.
-    pub fn is_met(self, there: There, news: Times) -> bool {
+    /// The only one who says so.
+    pub fn is_met(self, by: Sight) -> bool {
+        let Sight { there, news } = by;
         let something = there == There::Something;
         match self {
             Awaits::Something => something,
@@ -103,14 +111,19 @@ pub trait Kind<S: Sys>: Sized + Send + Sync + 'static {
 pub trait Thing<K: Kind<S>, S: Sys>: Send + Sync + 'static {
     /// The nodes of an entry at these gates.
     type Places: Default + Send + Sync;
-    /// What this gate says now of what counts. `None` if it says nothing of that, or if there is no such gate.
-    fn looks(&self, gate: Nth, at: &mut At<'_, WatchL>, counts: K::Signs) -> Option<Saw<K::Signs>>;
-    /// The entry waits at this gate from now on, if there is such a gate and it can ever say anything of what counts.
+    /// What counts, as its gates know it.
+    type Counts: Copy;
+    /// Which of these signs this gate can ever say. `None` if it's none of them, or if there is no such gate. Then nobody asks it, and nobody
+    /// waits there.
+    fn counts(&self, gate: Nth, signs: K::Signs) -> Option<Self::Counts>;
+    /// What this gate says now of what counts.
+    fn looks(&self, gate: Nth, at: &mut At<'_, WatchL>, counts: Self::Counts) -> Saw<K::Signs>;
+    /// The entry waits at this gate from now on.
     fn enrols(
         entry: &Ref<Entry<K, S>>,
         gate: Nth,
         at: &mut At<'_, WatchL>,
-        counts: K::Signs,
+        counts: Self::Counts,
         awaits: Awaits,
     );
     /// The entry doesn't wait at this gate any more, if it did.
@@ -125,11 +138,12 @@ pub enum Nth {
 /// How many gates a thing can have.
 const MOST: usize = 2;
 const GATES: [Nth; MOST] = [Nth::First, Nth::Second];
-/// What a gate says.
+/// What somebody saw at a gate.
 #[derive(Clone, Copy)]
 pub struct Saw<Signs> {
+    pub sight: Sight,
+    /// All that is there, also if nobody has asked for it.
     pub signs: Signs,
-    pub news: Times,
 }
 
 /// What happens to an entry after it was taken.
@@ -142,30 +156,11 @@ pub enum After {
     /// It leaves the line, and nothing counts until somebody [asks for it anew](Turn::asks_anew).
     WaitsToBeAsked,
 }
-/// What becomes of an entry in line if its thing has nothing any more.
-#[derive(Clone, Copy, Debug)]
-pub enum Leaves {
-    WithItsThing,
-    /// It stays until somebody takes it. For another personality.
-    OnlyWhenTaken(NotBuilt),
-}
-/// What an entry does to its thing when it comes into the line.
-#[derive(Clone, Copy, Debug)]
-pub enum Grants {
-    Looks,
-    /// It takes what is there, from a thing that resets itself. For another personality.
-    Takes(NotBuilt),
-}
-/// Nobody has this yet, so nobody can ask for it. The program that needs it comes first.
-#[derive(Clone, Copy, Debug)]
-pub enum NotBuilt {}
 /// What somebody wants to hear of an entry.
 pub struct Asked<K: Kind<S>, S: Sys> {
     pub counts: K::Signs,
     pub data: K::Data,
     pub after: After,
-    pub leaves: Leaves,
-    pub grants: Grants,
 }
 impl<K: Kind<S>, S: Sys> Clone for Asked<K, S> {
     fn clone(&self) -> Self {
@@ -212,6 +207,17 @@ struct Kept<K: Kind<S>, S: Sys> {
     place: Place<K, S>,
     /// What each gate had said when somebody last took this. `None` if nobody has.
     heard: Option<[Times; MOST]>,
+    /// It's one of so many that its container may have.
+    _one: OneOf<S>,
+}
+impl<K: Kind<S>, S: Sys> Kept<K, S> {
+    /// What this gate has to say for the entry to come into the line.
+    fn awaits(&self, gate: Nth) -> Awaits {
+        match &self.heard {
+            Some(heard) => Awaits::SomethingNewerThan(gate.of(heard)),
+            None => Awaits::Something,
+        }
+    }
 }
 enum Place<K: Kind<S>, S: Sys> {
     InLine(Ticket),
@@ -229,9 +235,6 @@ struct List<K: Kind<S>, S: Sys> {
     /// Bare: how many entries there are.
     many: usize,
     held: Held<S>,
-    /// For the model: whom `held` counts for.
-    #[cfg(test)]
-    by: Ref<Tally<S>>,
 }
 impl<K: Kind<S>, S: Sys> Law for List<K, S> {
     fn settle<L: Level>(&mut self, _: &mut At<'_, L>) {}
@@ -252,17 +255,15 @@ impl<K: Kind<S>, S: Sys> List<K, S> {
         for gate in GATES {
             K::Thing::withdraws(&entry, gate, at)
         }
-        let (counts, heard) = (kept.asked.counts, kept.heard);
-        let news = |gate: Nth, at: &mut At<'_, WatchL>| {
-            let heard = heard.map(|heard| gate.of(&heard));
-            (entry.thing.looks(gate, at, counts))
-                .is_some_and(|saw| heard.is_none_or(|h| saw.news > h))
-        };
-        let mut something = [false; MOST];
-        if kept.is_asked {
-            something = GATES.map(|gate| news(gate, at))
-        }
-        let is_there = something.contains(&true);
+        let asked = kept.asked.counts;
+        // Only the gates that can say anything of what counts. Has it something?
+        let all = GATES.map(|gate| {
+            let counts = entry.thing.counts(gate, asked).filter(|_| kept.is_asked)?;
+            let awaits = kept.awaits(gate);
+            let says = awaits.is_met(entry.thing.looks(gate, at, counts).sight);
+            Some((gate, counts, awaits, says))
+        });
+        let is_there = all.iter().flatten().any(|(_, _, _, says)| *says);
         match (mem::replace(&mut kept.place, Place::Moving), is_there) {
             (Place::Out(room), true) => {
                 let ticket = self.next;
@@ -279,14 +280,11 @@ impl<K: Kind<S>, S: Sys> List<K, S> {
             }
             (place, _) => kept.place = place,
         }
-        if !kept.is_asked {
-            return comes;
-        }
-        for (gate, says) in GATES.into_iter().zip(something) {
-            let awaits = match heard {
-                _ if is_there => Awaits::NothingAnyMore,
-                Some(heard) => Awaits::SomethingNewerThan(gate.of(&heard)),
-                None => Awaits::Something,
+        for (gate, counts, awaits, says) in all.into_iter().flatten() {
+            let awaits = if is_there {
+                Awaits::NothingAnyMore
+            } else {
+                awaits
             };
             // At a gate that says nothing already, it would be granted at once, look, and be here again.
             if is_there && !says && !wrong!(InLineAtTwoGates) {
@@ -337,11 +335,22 @@ pub struct Lookouts<K: Kind<S>, S: Sys> {
     entries: Pool<Entry<K, S>>,
     watching: Pool<Watching<There, S>>,
     rests: &'static Rests<S>,
+    /// Bare: how many things all the lookouts of a container may watch together.
+    most: usize,
 }
 impl<K: Kind<S>, S: Sys> Lookouts<K, S> {
+    /// What one entry takes, wherever it lies. Each piece of the heap is a power of two.
+    ///
+    /// Bare: a count of bytes.
+    pub const EACH: usize = Pool::<Entry<K, S>>::EACH
+        + Vacant::<K::Key, Kept<K, S>, S>::LEN.next_power_of_two()
+        + Vacant::<Ticket, K::Key, S>::LEN.next_power_of_two();
     /// `rests` is the kernel's.
-    pub fn new(rests: &'static Rests<S>) -> Self {
+    ///
+    /// Bare: `most` is how many things all the lookouts of a container may watch together.
+    pub fn new(rests: &'static Rests<S>, most: usize) -> Self {
         Lookouts {
+            most,
             all: Pool::new::<S>(),
             entries: Pool::new::<S>(),
             watching: Pool::new::<S>(),
@@ -357,6 +366,8 @@ pub struct Lookout<K: Kind<S>, S: Sys> {
     list: Locked<List<K, S>, WatchL, S>,
     /// For whoever ends it, in [parts](Self::ends).
     rest: NextPart,
+    /// Whom it counts for.
+    by: Ref<Tally<S>>,
     /// Where everybody waits who sleeps for it or watches it.
     pub watching: Ref<Watching<There, S>>,
 }
@@ -367,6 +378,8 @@ impl<K: Kind<S>, S: Sys> Pooled for Lookout<K, S> {
 #[derive(Debug)]
 pub enum NotAdded {
     IsThere,
+    /// Its container watches as much as it may: [`Lookouts`].
+    TooMany,
     NoMemory,
     /// Somebody has killed the thread while it waited for memory.
     Killed(Killed),
@@ -414,9 +427,7 @@ impl<K: Kind<S>, S: Sys> Lookout<K, S> {
             next: Ticket(0),
             shown: Shown::new(There::Nothing),
             many: 0,
-            #[cfg(test)]
-            by: by.clone(),
-            held: Held::nothing(by),
+            held: Held::nothing(by.clone()),
         };
         list.counts();
         let watching = Watching::new(at, &from.watching, from.rests, list.shown)?;
@@ -425,6 +436,7 @@ impl<K: Kind<S>, S: Sys> Lookout<K, S> {
             turn: Mutex::new(()),
             list: Locked::new(list),
             rest: NextPart::new(Self::goes_on),
+            by,
             watching,
         };
         Ref::new(at, &from.all, new)
@@ -578,6 +590,16 @@ impl<K: Kind<S>, S: Sys> Turn<'_, K, S> {
         if of.list.with(at, |list, _| list.all.get(&key).is_some()) {
             return Err(NotAdded::IsThere);
         }
+        // Before anything is allocated, so that nobody else runs short of memory for it.
+        if wrong!(WhoeverIsRefusedTakesMemory) {
+            drop(Vacant::<K::Key, Kept<K, S>, S>::new(at))
+        }
+        let most = if wrong!(AContainerWatchesWithoutEnd) {
+            usize::MAX
+        } else {
+            of.from.most
+        };
+        let one = Tally::one_more(&of.by, most).ok_or(NotAdded::TooMany)?;
         let entry = Entry {
             of: (*of).clone(),
             key,
@@ -597,6 +619,7 @@ impl<K: Kind<S>, S: Sys> Turn<'_, K, S> {
             is_asked: true,
             place: Place::Out(place),
             heard: None,
+            _one: one,
         };
         of.changes(at, |list, at| {
             list.all.insert(room, key, kept);
@@ -680,13 +703,17 @@ impl<K: Kind<S>, S: Sys> List<K, S> {
         let mut heard = [Times(0); MOST];
         let (mut signs, mut is_news) = (None, false);
         for (gate, now) in GATES.into_iter().zip(&mut heard) {
-            let before = kept.heard.map(|heard| gate.of(&heard));
-            *now = before.unwrap_or_default();
-            let Some(saw) = kept.entry.thing.looks(gate, at, kept.asked.counts) else {
+            *now = kept.heard.map(|heard| gate.of(&heard)).unwrap_or_default();
+            let thing = &kept.entry.thing;
+            let Some(counts) = thing.counts(gate, kept.asked.counts) else {
                 continue;
             };
-            is_news |= before.is_none_or(|before| saw.news > before);
-            *now = saw.news;
+            let saw = thing.looks(gate, at, counts);
+            if saw.sight.there == There::Nothing {
+                continue;
+            }
+            is_news |= kept.awaits(gate).is_met(saw.sight);
+            *now = saw.sight.news;
             signs = match signs {
                 Some(first) if wrong!(OnlyTheFirstGateIsTold) => Some(first),
                 Some(first) => Some(first | saw.signs),
@@ -720,8 +747,9 @@ impl<K: Kind<S>, S: Sys> List<K, S> {
             After::WaitsForNewer if wrong!(TheNewsIsTakenAtTheEnd) => {
                 let entry = &kept.entry;
                 let now = GATES.map(|gate| {
-                    let saw = entry.thing.looks(gate, at, kept.asked.counts);
-                    saw.map_or(gate.of(&taken.heard), |saw| saw.news)
+                    let counts = entry.thing.counts(gate, kept.asked.counts);
+                    let saw = counts.map(|counts| entry.thing.looks(gate, at, counts));
+                    saw.map_or(gate.of(&taken.heard), |saw| saw.sight.news)
                 });
                 kept.heard = Some(now)
             }
@@ -735,8 +763,8 @@ impl<K: Kind<S>, S: Sys> List<K, S> {
 #[cfg(test)]
 impl<K: Kind<S>, S: Sys> Lookout<K, S> {
     /// Whose it is.
-    pub fn held(&self, at: &mut At<'_, carrick_sync::Top>) -> Ref<Tally<S>> {
-        self.list.with(at, |list, _| list.by.clone())
+    pub fn held(&self) -> Ref<Tally<S>> {
+        self.by.clone()
     }
     /// What everybody may see is what is there. Nobody may be on the way.
     pub fn check(&self, at: &mut At<'_, carrick_sync::Top>) {
