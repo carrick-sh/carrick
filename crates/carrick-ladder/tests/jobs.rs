@@ -496,6 +496,8 @@ fn a_program_kills_another_one() {
         let (mut host, mut slow) = (boot(1), Slow::new(PAGE));
         // Kept stopped under short-slices.sh / CARRICK_FAKE_CLOCK=run.
         host.stop_the_clock();
+        // The CPU sleeps before the launch, and is woken for it. From then on nobody may count on it as one that still comes.
+        serve(&mut host, &mut slow);
         let first = [
             STUCK_CHILD,
             Step::Load(NEXT),
