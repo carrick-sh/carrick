@@ -200,7 +200,8 @@ carrick_wire::mistakes! {
     /// Waiting on several, a thread hears only of the first.
     OnlyTheFirstIsJoined => ["carrick-kernel model::pipes::many::one_thread_at_two_pipes"
         says "a thread sleeps for ever",
-        "carrick-ladder poll_lists::a_poll_of_several_sleeps_until_one_comes" says "the last one's bytes come"];
+        "carrick-ladder poll_lists::a_poll_of_several_sleeps_until_one_comes" says "the last one's bytes come",
+        "carrick-ladder poll_lists::a_poll_of_very_many_sleeps_until_one_comes" says "how it ended"];
     /// Waiting on many, a thread keeps its CPU until it has gone through all of them.
     ALongWaitKeepsItsCpu => ["carrick-sync model::threads::many::a_long_wait_gives_way"
         says "how often a long wait gives way"];
@@ -209,7 +210,8 @@ carrick_wire::mistakes! {
         says "a pending signal hid a ready descriptor"];
     /// Waiting on several, a kill is only noted.
     AnyIgnoresAKill => ["carrick-sync model::threads::many::any_killed"
-        says "a thread sleeps for ever"];
+        says "a thread sleeps for ever",
+        "carrick-ladder poll_lists::whoever_polls_several_is_killed" says "a wait takes them in the order"];
     /// A thread waits in several places. The idle check goes by the last one that it looks at.
     TheLastPlaceDecides => ["carrick-sync model::threads::many::idle_check"
         says "nobody saw that a wake was lost"];
@@ -415,6 +417,12 @@ carrick_wire::mistakes! {
         "carrick-sync the_words_of_a_busy_lock_lie_apart" says "a word shares its line",
         "carrick-ladder sysinfo_counts_threads_not_processes"
             says "LOCK: a word of the kernel's one lock shares its line"];
+    /// The word that is written each time somebody gets the lock is on the line that all others look at.
+    TakenLiesBesideTheState => ["carrick-sync the_words_of_a_busy_lock_lie_apart" says "a word shares its line"];
+    /// It is on the line that those in line write to.
+    TakenLiesBesideNext => ["carrick-sync the_words_of_a_busy_lock_lie_apart" says "a word shares its line"];
+    /// The words are far enough from each other, and nobody looks whether the lock begins with a line.
+    ALockMayBeginAnywhere => ["carrick-sync a_lock_that_begins_anywhere_has_no_lines" says "its neighbour is on its line"];
     /// A requeue whose two words share a gate.
     LocksOneGateTwice => ["carrick-sync model::threads::many::requeue_same_gate"
         says "a thread sleeps for ever"];
@@ -521,6 +529,13 @@ carrick_wire::mistakes! {
     /// Not in this crate: a timer that was set again takes a late call for the new time.
     TrustsALateCall => ["carrick-sync model::objects::many::object_timer_set_again_as_it_fires"
         says "it fired at 5 for 9"];
+    /// It reads a counter itself. So the call for its old time tells of the new one, which nobody has noted.
+    ATimerLooksForItself => ["carrick-sync model::objects::many::object_timer_set_again_as_its_counter_goes_on"
+        says "a timer says that its time is over, and nobody has noted it"];
+    ATimerSaysNothing => ["carrick-sync model::objects::many::object_timer_set_again_as_it_fires"
+        says "a timer says that its time is over, and nobody has noted it"];
+    ATimerNotesTooLate => ["carrick-sync model::objects::many::object_timer_set_again_as_it_fires"
+        says "a timer says that its time is over, and nobody has noted it"];
     /// `settle` unlinks a `wait_with_rearm` waiter whose word was claimed by an alert without leaving a result.
     WakeSkipsRearmable => [
         "carrick-kernel model::by_key::many::a_wake_counts_a_rearming_sleeper"
@@ -533,6 +548,31 @@ carrick_wire::mistakes! {
             says "I3: a re-arming waiter left its queue without a result",
         "carrick-kernel model::by_key::ships::a_requeue_moves_a_rearming_sleeper"
             says "I3: a re-arming waiter left its queue without a result"];
+    // Moments that have come.
+    /// A wait is over, and only its thread knows. Neither its own page nor that of another thread, whom it tells, is as late.
+    WhoTimesOutSaysNothing => [
+        "carrick-kernel model::clock_page::ships::a_sleep_ends_at_a_cpu_that_is_behind"
+            says "the page is older than the end of a sleep",
+        "carrick-sync model::line::many::a_time_is_up_in_line_beside_a_frame"
+            says "its time is up, and nobody has noted that",
+        "carrick-kernel model::clock_page::ships::a_sleep_is_over_before_it_begins"
+            says "the page is older than the end of a sleep",
+        "carrick-kernel model::clock_page::ships::who_has_slept_tells_another"
+            says "the page is older than what another thread has told",
+        "carrick-kernel model::clock_page::ships::a_wake_beside_the_end_of_its_time"
+            says "the page is older than the end of a sleep",
+        "carrick-kernel model::clock_page::ships::a_sleep_that_was_prolonged_ends"
+            says "the page is older than the end of a sleep",
+        "carrick-ladder clock::a_sleep_is_over_in_the_page"
+            says "the sleep is shorter by the page"];
+
+    /// Whoever notes a moment last wins, also if somebody has heard of a later one by then.
+    AnEarlierMomentWins => [
+        "carrick-kernel model::clock_page::ships::two_hear_of_moments_in_any_order"
+            says "the page is older than the end of a sleep"];
+    EachProcessBeginsAnew => [
+        "carrick-kernel model::clock_page::ships::another_process_begins_beside_a_sleep"
+            says "the page is older than the end of a sleep"];
 
     // A state that knows who waits for it, and the one place beside a queue.
     /// Whoever is killed in line goes, and the state never hears of it.
@@ -556,8 +596,11 @@ carrick_wire::mistakes! {
     WhoIsRefusedNeverLeaves => ["carrick-sync model::line::many::whoever_is_killed_already_doesnt_wait"
         says "I14: a state is wrong about who waits for it"];
     /// A frame comes for one who has just been killed. The next one gets it, and the state never hears that the first has gone.
-    ADeadOneIsSkippedInSilence => ["carrick-sync model::line::many::a_frame_beside_a_kill"
-        says "I14: a state is wrong about who waits for it"];
+    ADeadOneIsSkippedInSilence => [
+        "carrick-sync model::line::many::a_frame_beside_a_kill"
+            says "I14: a state is wrong about who waits for it",
+        "carrick-sync model::line::many::a_time_is_up_in_line_beside_a_frame"
+            says "I14: a state is wrong about who waits for it"];
     /// The first one is killed, and a frame comes before it has left. The next one goes by what the dead one had noted.
     WhoIsPassedOverStoodBehind => ["carrick-sync model::line::many::whoever_is_passed_over_was_the_first"
         says "the next one goes by what another has noted"];

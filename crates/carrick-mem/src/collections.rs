@@ -7,13 +7,14 @@
     reason = "values are moved into raw memory and out of it, and never made of bytes"
 )]
 use crate::{
-    AccessError, NoMemory, Pooled, Ref, Space, Sys, Transfer, UserRange,
+    AccessError, Held, NoMemory, Pooled, Ref, Space, Sys, TakeError, Transfer, UserRange,
     frames::{LONGEST_RUN, NotAtOnce},
     heap::{Piece, Room, Size},
 };
 use carrick_arch::{PAGE, Pages};
 use carrick_sync::{
-    At, Current, Drain, Killed, MayAllocate, MaySleep, MayWaitForever, WatchSet, Watched,
+    At, Current, Drain, Hears, Killed, MayAllocate, MaySleep, MayWaitForever, Top, WatchSet,
+    Watched,
 };
 use carrick_wire::{Count, InARow, Racy, check, must, stop, wrong};
 use core::{
@@ -63,13 +64,24 @@ impl<T, S: Sys> Array<T, S> {
         &mut self,
         at: &mut At<'_, H>,
         n: usize,
-    ) -> Result<(), NoMemory> {
+    ) -> Result<(), TakeError> {
+        self.reserve_as(at, n, Hears::EachKill)
+    }
+    /// The same for somebody who may be killed already, and stays for this.
+    ///
+    /// Bare: a count of values.
+    pub(crate) fn reserve_as<H: MayAllocate>(
+        &mut self,
+        at: &mut At<'_, H>,
+        n: usize,
+        hears: Hears,
+    ) -> Result<(), TakeError> {
         let all = self.len.checked_add(n).ok_or(NoMemory)?;
         if all <= self.room {
             return Ok(());
         }
         let what = Layout::array::<T>(all).map_err(|_| NoMemory)?;
-        let memory = Room::new(at, what)?;
+        let memory = Room::new_as(at, what, hears)?;
         let first = memory.at().cast::<T>();
         // SAFETY: the new memory has room for them, and is nobody else's. The old is only given back.
         unsafe { first.copy_from_nonoverlapping(self.first, self.len) };
@@ -149,7 +161,10 @@ impl<T, S: Sys> DerefMut for Array<T, S> {
 /// many frames side by side are often not there.
 ///
 /// Nobody gets a `&mut` to a value, so nobody can move one out.
+///
+/// It counts each page for a container, from when it has it until the page goes: how long such a list is, is up to a program.
 pub struct Pinned<T, S: Sys> {
+    held: Held<S>,
     pages: Map<NthPage, Array<T, S>, S>,
     /// Bare: a count of values.
     len: usize,
@@ -170,21 +185,25 @@ impl<T, S: Sys> Pinned<T, S> {
         }
     };
     /// Bare: a count of values. Memory comes with the first one, and only for as many.
-    pub fn with_room_for(most: usize) -> Self {
+    pub fn with_room_for(most: usize, held: Held<S>) -> Self {
         Pinned {
+            held,
             pages: Map::new(),
             len: 0,
             most,
         }
     }
     /// It stays there. More than there is room for stop the kernel.
-    pub fn push<H: MayAllocate>(&mut self, at: &mut At<'_, H>, v: T) -> Result<(), NoMemory> {
+    pub fn push<H: MayAllocate>(&mut self, at: &mut At<'_, H>, v: T) -> Result<(), TakeError> {
         let left = self.most.checked_sub(self.len).filter(|left| *left > 0);
         let left = must(left, "more values came than somebody has said");
         let nth = NthPage(self.len / Self::IN_A_PAGE);
         if self.len.is_multiple_of(Self::IN_A_PAGE.get()) {
             let mut page = Array::new();
             page.reserve(at, left.min(Self::IN_A_PAGE.get()))?;
+            if !wrong!(WhatIsPinnedIsFree) {
+                self.held.more(Pages(1))
+            }
             let before = self.pages.insert(Vacant::new(at)?, nth, page);
             check(before.is_none(), "each page is there once");
         }
@@ -200,9 +219,18 @@ impl<T, S: Sys> Pinned<T, S> {
     pub fn is_empty(&self) -> bool {
         self.len == 0
     }
-    /// So many frames hold it at most. Whoever keeps it for a program counts them for the program's container: [`Held`](crate::Held).
-    pub fn pages(&self) -> Pages {
-        Pages(self.len.div_ceil(Self::IN_A_PAGE.get()))
+    /// All of them go, a page of them after the other. In between others may have the CPU: a program can make such a list very long. Whoever
+    /// drops it instead keeps the CPU until the last one has gone.
+    pub fn goes(mut self, at: &mut At<'_, Top>) {
+        for nth in (0..self.len.div_ceil(Self::IN_A_PAGE.get())).rev() {
+            drop(self.pages.remove(&NthPage(nth)));
+            if !wrong!(WhatIsPinnedIsFree) {
+                self.held.fewer(Pages(1))
+            }
+            if nth > 0 && !wrong!(ALongListGoesAtOnce) {
+                S::pauses_in_a_wait(&mut at.lend())
+            }
+        }
     }
     /// Bare: a place in the list.
     pub fn get(&self, n: usize) -> Option<Pin<&T>> {
@@ -236,10 +264,10 @@ impl<T, S: Sys> Own<T, S> {
         Some(size) => size,
         None => stop(TOO_BIG),
     };
-    fn room<H: MayAllocate>(at: &mut At<'_, H>) -> Result<Piece<S>, NoMemory> {
+    fn room<H: MayAllocate>(at: &mut At<'_, H>, hears: Hears) -> Result<Piece<S>, TakeError> {
         const { check(Self::SIZE.bytes() <= PAGE, TOO_BIG) };
         let memory = S::memory();
-        memory.heap.take(at, &memory.frames, Self::SIZE)
+        memory.heap.take(at, &memory.frames, Self::SIZE, hears)
     }
     fn room_at_once<H: MaySleep>(at: &mut At<'_, H>) -> Result<Piece<S>, NotAtOnce> {
         let memory = S::memory();
@@ -248,7 +276,7 @@ impl<T, S: Sys> Own<T, S> {
     fn room_after<H: MayAllocate>(
         at: &mut At<'_, H>,
         why: NotAtOnce,
-    ) -> Result<Piece<S>, NoMemory> {
+    ) -> Result<Piece<S>, TakeError> {
         let memory = S::memory();
         memory.heap.take_after(at, &memory.frames, Self::SIZE, why)
     }
@@ -449,8 +477,15 @@ pub struct Vacant<K: Ord, V, S: Sys, A: About<K, V> = ()> {
     entry: PhantomData<Later<K, V, A>>,
 }
 impl<K: Ord, V, S: Sys, A: About<K, V>> Vacant<K, V, S, A> {
-    pub fn new<H: MayAllocate>(at: &mut At<'_, H>) -> Result<Self, NoMemory> {
-        Owned::<K, V, S, A>::room(at).map(Vacant::of)
+    pub fn new<H: MayAllocate>(at: &mut At<'_, H>) -> Result<Self, TakeError> {
+        Self::new_as(at, Hears::EachKill)
+    }
+    /// The same for somebody who may be killed already, and stays for this.
+    pub(crate) fn new_as<H: MayAllocate>(
+        at: &mut At<'_, H>,
+        hears: Hears,
+    ) -> Result<Self, TakeError> {
+        Owned::<K, V, S, A>::room(at, hears).map(Vacant::of)
     }
     /// If there is memory for it right now. For whoever has a space's list.
     pub(crate) fn at_once<H: MaySleep>(at: &mut At<'_, H>) -> Result<Self, NotAtOnce> {
@@ -460,7 +495,7 @@ impl<K: Ord, V, S: Sys, A: About<K, V>> Vacant<K, V, S, A> {
     pub(crate) fn after<H: MayAllocate>(
         at: &mut At<'_, H>,
         why: NotAtOnce,
-    ) -> Result<Self, NoMemory> {
+    ) -> Result<Self, TakeError> {
         Owned::<K, V, S, A>::room_after(at, why).map(Vacant::of)
     }
     fn of(memory: Piece<S>) -> Self {
@@ -562,6 +597,21 @@ impl<K: Ord, V, S: Sys, A: About<K, V>> Map<K, V, S, A> {
                 &entry.left
             } else {
                 &entry.right
+            }
+        }
+        best
+    }
+    /// The same, to change its value. As for [`get_mut`](Self::get_mut), an `A` isn't made of what changes.
+    pub fn starting_at_mut(&mut self, key: &K) -> Option<(&K, &mut V)> {
+        let (mut place, mut best) = (self.top.as_deref_mut(), None);
+        while let Some(entry) = place {
+            S::step();
+            entry.check();
+            place = if entry.key >= *key {
+                best = Some((&entry.key, &mut entry.value));
+                entry.left.as_deref_mut()
+            } else {
+                entry.right.as_deref_mut()
             }
         }
         best
@@ -751,8 +801,14 @@ impl<S: Sys> Pooled for Bytes<S> {
 impl<S: Sys> Bytes<S> {
     /// The longest there can be: they lie in one run of frames.
     pub const MOST: usize = LONGEST_RUN.0 * PAGE;
+    /// So many frames hold that many bytes: a power of two past a page. Whoever has less shares its frame with others, and counts one.
+    ///
+    /// Bare: a count of bytes, at most [`MOST`](Self::MOST).
+    pub const fn pages_of(len: usize) -> Pages {
+        Pages(len.div_ceil(PAGE).next_power_of_two())
+    }
     /// Bare: bytes that mean something only to whoever wants them kept.
-    pub fn new<H: MayAllocate>(at: &mut At<'_, H>, from: &[u8]) -> Result<Bytes<S>, NoMemory> {
+    pub fn new<H: MayAllocate>(at: &mut At<'_, H>, from: &[u8]) -> Result<Bytes<S>, TakeError> {
         let mut bytes = Array::new();
         bytes.reserve(at, from.len())?;
         // SAFETY: there is room for them, and it's new.
@@ -765,7 +821,10 @@ impl<S: Sys> Bytes<S> {
         Ok(Bytes { bytes })
     }
     /// A copy of what somebody else may be changing.
-    pub fn copy<H: MayAllocate>(at: &mut At<'_, H>, from: &Racy<'_>) -> Result<Bytes<S>, NoMemory> {
+    pub fn copy<H: MayAllocate>(
+        at: &mut At<'_, H>,
+        from: &Racy<'_>,
+    ) -> Result<Bytes<S>, TakeError> {
         let mut bytes = Array::new();
         bytes.reserve(at, from.len())?;
         // SAFETY: there is room for them, and nobody has a reference to it.
@@ -774,7 +833,7 @@ impl<S: Sys> Bytes<S> {
         Ok(Bytes { bytes })
     }
     /// For more than one owner. They never change, so nobody needs a copy.
-    pub fn share<H: MayWaitForever>(self, at: &mut At<'_, H>) -> Result<Ref<Bytes<S>>, NoMemory> {
+    pub fn share<H: MayWaitForever>(self, at: &mut At<'_, H>) -> Result<Ref<Bytes<S>>, TakeError> {
         Ref::new(at, &S::memory().bytes, self)
     }
     /// Adopts an existing byte array without copying.
@@ -797,7 +856,8 @@ impl<S: Sys> Deref for Bytes<S> {
 pub enum NotTaken {
     /// [`Bytes`] never hold so many. Nobody has taken any memory for it, or looked at the program's.
     TooLong,
-    /// There is no memory for the copy just now, or none in one piece. Nobody has looked at the program's.
+    /// There is no memory for the copy just now, or none in one piece. Nobody has looked at the program's. Whoever is killed as it waits for
+    /// some hears that instead, in [`Access`](NotTaken::Access).
     NoRoom,
     Access(AccessError),
 }
@@ -834,12 +894,13 @@ impl<S: Sys> Unfilled<S> {
         }
         let mut bytes = Array::new();
         let room = bytes.reserve(at, want);
-        room.map_err(|NoMemory| {
-            if wrong!(NoRoomIsNoPage) {
+        room.map_err(|why| match why {
+            TakeError::NoMemory if wrong!(NoRoomIsNoPage) => {
                 NotTaken::Access(AccessError::NoMemory)
-            } else {
-                NotTaken::NoRoom
             }
+            TakeError::NoMemory => NotTaken::NoRoom,
+            TakeError::Killed(_) if wrong!(AKillIsNoRoom) => NotTaken::NoRoom,
+            TakeError::Killed(why) => why.into(),
         })?;
         Ok(Unfilled { bytes, want })
     }

@@ -3,8 +3,13 @@
 //!
 //! At the end of each machine the kernel looks itself whether every program, job, slot and stream is back. And
 //! [`Host::wait_for_the_end`] wants every frame, piece of the heap and kernel stack.
+#[path = "jobs/clock.rs"]
+mod clock;
+
 use carrick_arch::{Arch, KernelStack, Ticks};
-use carrick_kernel::{AllIdle, Cx, Finding, Launch, Personality, Real, Roles, ThreadRole, run};
+use carrick_kernel::{
+    AllIdle, Cx, Finding, Launch, Named, Personality, Real, Roles, ThreadRole, run,
+};
 use carrick_ladder::{
     alone::{alone, stops},
     barrier::Barrier,
@@ -16,11 +21,14 @@ use carrick_ladder::{
         kill_without_interrupt, launch, launch_as, only_one_is_at, page, refused, short, sorted,
         stop, stop_beside, took, write, writers,
     },
-    toy::{FORK, KILL, PASS, Refusal, START, START_BESIDE, TOY, Toy, ToyRegs},
+    toy::{
+        EXIT, FORK, KILL, MAX_CODE, PASS, Refusal, START, START_BESIDE, START_INSIDE, TOY, Toy,
+        ToyRegs,
+    },
 };
 use carrick_mem::{Bytes, Goes, Pool, Pooled, Ref, Space, Sys};
 use carrick_sync::{
-    At, Clock, Drain, Law, Level, Locked, Node, ObjectL, Observer, Platform, TimerL, Timers, Top,
+    At, Clock, Drain, Law, Level, Locked, Node, ObjectL, Owed, Platform, Timed, TimerL, Timers, Top,
 };
 use carrick_wire::{
     Command, Count, CpuId, Cursor, End, HostError, How, News, Offer, PersonalityName, Request,
@@ -910,9 +918,13 @@ struct Waits(Node<Clock, TimerL, Machine>);
 impl Pooled for Waits {
     fn last(&mut self, _: &mut At<'_, Drain>) {}
 }
-impl Observer<Clock> for Waits {
+impl Timed for Waits {
+    type P = Machine;
     type Ref = Ref<Waits>;
-    fn granted(_: &Ref<Waits>, _: &mut At<'_, Drain>, (): ()) {
+    fn owed(&self) -> Option<&Owed<Machine>> {
+        None
+    }
+    fn time_is_over(_: &Ref<Waits>, _: &mut At<'_, Drain>, _: Ticks) {
         unreachable!("an hour is over")
     }
 }
@@ -927,7 +939,7 @@ impl Leaver {
         let (one, clock) = (Waits(Node::new()), Machine::clock());
         let one = Ref::new(at, self.waits, one)?;
         let later = Ticks(FakeCpu::now().0 + HOUR.0);
-        clock.enrol(at, &one, |one: &Waits| &one.0, later);
+        clock.enrol_timer(at, &one, |one: &Waits| &one.0, later);
         self.left.with(at, |left, _| left.0.push((one, clock)));
         Ok(())
     }
@@ -936,7 +948,7 @@ impl Loads<Machine> for Leaver {
     fn loads(
         &self,
         cx: &mut Cx<'_, Machine>,
-        what: &Launch<Machine>,
+        payload: &Bytes<Machine>,
         toy: &dyn ThreadRole<Machine>,
     ) -> Result<(), StartError> {
         static COME: AtomicU32 = AtomicU32::new(0);
@@ -945,12 +957,11 @@ impl Loads<Machine> for Leaver {
         if n == 0 {
             for _ in 1..CPUS {
                 let another = Launch {
-                    personality: LEAVER,
-                    payload: what.payload.clone(),
+                    payload: Bytes::new(&mut cx.at, payload)?.share(&mut cx.at)?,
                     stdio: [None, None, None],
                     image: None,
                 };
-                cx.kernel().launch(&mut cx.at, another)?;
+                cx.kernel().launch(&mut cx.at, LEAVER, another)?;
             }
         }
         if n < CPUS {
@@ -969,13 +980,13 @@ impl Loads<Machine> for Leaver {
                 assert!(clock.withdraw(&mut cx.at, &one.0).is_none())
             }
         }
-        toy.load(cx, what)
+        toy.load(cx, payload)
     }
 }
+impl Named for Leaver {
+    const NAME: PersonalityName = LEAVER;
+}
 impl Personality<Machine> for Leaver {
-    fn name(&self) -> PersonalityName {
-        LEAVER
-    }
     fn admit(
         &'static self,
         at: &mut At<'_, Top>,
@@ -1244,6 +1255,43 @@ fn a_child_that_faults_is_no_success() {
         serve(&mut host, &mut slow);
         let ended = [(1, News::Loaded), (1, EXITED)];
         assert_eq!(slow.news, ended, "it takes a child's fault for a success");
+        stop(host)
+    })
+}
+/// The toy's `START_INSIDE` answers with the exit code of the child, or refuses one that makes a mistake and one that is too long to load.
+#[test]
+fn a_child_in_the_same_container_says_how_it_ended() {
+    alone("a_child_in_the_same_container_says_how_it_ended", || {
+        const CHILD: u64 = CODE + 4 * Step::LEN;
+        const NOWHERE: u64 = 1 << 40;
+        let refuses = Refusal::NoStart as u64;
+        let cases = [
+            (Step::Call([EXIT, 7, 0]), Step::LEN, 7),
+            (Step::Load(NOWHERE), Step::LEN, refuses),
+            (Step::Call([EXIT, 7, 0]), MAX_CODE as u64 + 1, refuses),
+        ];
+        let (mut host, mut slow) = (boot(1), Slow::new(PAGE));
+        for (job, (child, len, n)) in (1..).zip(cases) {
+            let own = [
+                write(CODE, 10),
+                Step::Call([START_INSIDE, CHILD, len]),
+                // As long as it gets another answer, it writes one more line and starts another child.
+                Step::Until { back: 2, n },
+                LEAVE,
+            ];
+            let both = [&own, &[child][..]].concat();
+            launch(&mut host, job, [0, 1, 0], &code(&both));
+            // It is over, or it waits for room.
+            let sends = slow.keep(&mut host, |_, asked| matches!(asked, Request::Send { .. }));
+            kill(&mut host, job);
+            for send in sends {
+                slow.take(&mut host, send)
+            }
+            serve(&mut host, &mut slow);
+            let ended = [(job, News::Loaded), (job, EXITED)];
+            assert_eq!(slow.news, ended, "it gets another answer than {n}");
+            slow.news.clear()
+        }
         stop(host)
     })
 }
@@ -1608,10 +1656,10 @@ where
     fn loads(
         &self,
         cx: &mut Cx<'_, S>,
-        what: &Launch<S>,
+        payload: &Bytes<S>,
         toy: &dyn ThreadRole<S>,
     ) -> Result<(), StartError> {
-        let numbers = Cursor::new(&what.payload).take::<[u64; 4]>();
+        let numbers = Cursor::new(payload).take::<[u64; 4]>();
         let numbers = numbers.expect("four numbers");
         let [apart, side_by_side, size, few] = numbers.map(|n| n as usize);
         let frames = if side_by_side == 0 {
@@ -1619,24 +1667,19 @@ where
         } else {
             Free::SideBySide(side_by_side)
         };
-        let stuck = Launch {
-            personality: TOY,
-            payload: Bytes::new(&mut cx.at, STUCK)?.share(&mut cx.at)?,
-            stdio: [None, None, None],
-            image: None,
-        };
+        let stuck = Bytes::new(&mut cx.at, STUCK)?;
         let mut all = Hoard::<S>::new(&mut cx.at, LITTLE);
         all.leave(&mut cx.at, frames, None, Some((size, few)));
         toy.load(cx, &stuck)
     }
 }
+impl<S: Sys> Named for Hoarder<S> {
+    const NAME: PersonalityName = HOARDER;
+}
 impl<S: Sys> Personality<S> for Hoarder<S>
 where
     <S::A as Arch>::Regs: ToyRegs,
 {
-    fn name(&self) -> PersonalityName {
-        HOARDER
-    }
     fn admit(
         &'static self,
         at: &mut At<'_, Top>,
@@ -1811,16 +1854,16 @@ where
     fn loads(
         &self,
         cx: &mut Cx<'_, S>,
-        what: &Launch<S>,
+        payload: &Bytes<S>,
         toy: &dyn ThreadRole<S>,
     ) -> Result<(), StartError> {
-        if what.payload.is_empty() {
+        if payload.is_empty() {
             let _shared = self.2.with(&mut cx.at, |shared, _| shared.0.take());
             let mut all = Hoard::<S>::new(&mut cx.at, LITTLE);
             all.leave(&mut cx.at, Free::Apart(0), None, None);
-            return toy.load(cx, what);
+            return toy.load(cx, payload);
         }
-        toy.load(cx, what)?;
+        toy.load(cx, payload)?;
         let shared = cx.space.duplicate(&mut cx.at, &cx.me, |_| Goes::Too);
         let shared = shared.or(Err(StartError::NoMemory))?;
         let old = self.2.with(&mut cx.at, |known, _| known.0.replace(shared));
@@ -1828,13 +1871,13 @@ where
         Ok(())
     }
 }
+impl<S: Sys> Named for Sharer<S> {
+    const NAME: PersonalityName = SHARER;
+}
 impl<S: Sys> Personality<S> for Sharer<S>
 where
     <S::A as Arch>::Regs: ToyRegs,
 {
-    fn name(&self) -> PersonalityName {
-        SHARER
-    }
     fn admit(
         &'static self,
         at: &mut At<'_, Top>,

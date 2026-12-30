@@ -24,7 +24,8 @@
 use crate::StreamEnd;
 use carrick_arch::{PAGE, Pages};
 use carrick_mem::{
-    AccessError, Array, Counted, Held, NoMemory, Pool, Pooled, Ref, Sys, Tally, Transfer, UserRange,
+    AccessError, Array, Counted, Held, Pool, Pooled, Ref, Sys, TakeError, Tally, Transfer,
+    UserRange,
 };
 use carrick_sync::{
     At, Current, Drain, Ended, Gate, Level, MayWaitForever, Mutex, ObjectL, PositionL, SizeL,
@@ -47,7 +48,7 @@ impl<S: Sys> Pipes<S> {
         at: &mut At<'_, Top>,
         room: Pages,
         by: &Ref<Tally<S>>,
-    ) -> Result<(Reader<S>, Writer<S>), NoMemory> {
+    ) -> Result<(Reader<S>, Writer<S>), TakeError> {
         let pipe = Pipe {
             turn: Mutex::new(Ring::new(at, room, Held::nothing(by.clone()))?),
             readers: Side::new(There::Nothing),
@@ -87,10 +88,13 @@ impl From<AccessError> for End {
         End::Ended(why.into())
     }
 }
-impl From<NoMemory> for End {
+impl From<TakeError> for End {
     /// For a page of the pipe, and not for one of the program.
-    fn from(_: NoMemory) -> Self {
-        End::NoPage
+    fn from(why: TakeError) -> Self {
+        match why {
+            TakeError::NoMemory => End::NoPage,
+            TakeError::Killed(why) => Ended::Killed(why).into(),
+        }
     }
 }
 /// How far a call came, and why no further. Its caller needs both: some bytes may be there, and nobody reads them.
@@ -114,9 +118,12 @@ impl From<Ended> for NoRoom {
         NoRoom::Ended(why)
     }
 }
-impl From<NoMemory> for NoRoom {
-    fn from(_: NoMemory) -> Self {
-        NoRoom::NoMemory
+impl From<TakeError> for NoRoom {
+    fn from(why: TakeError) -> Self {
+        match why {
+            TakeError::NoMemory => NoRoom::NoMemory,
+            TakeError::Killed(why) => Ended::Killed(why).into(),
+        }
     }
 }
 
@@ -181,7 +188,11 @@ impl State for Seen {
         }
     }
     fn take(&mut self, _: &(), _: &Awaits) -> Seen {
-        *self
+        let seen = *self;
+        if wrong!(WhoeverHearsTakesTheNews) {
+            self.there = There::Nothing
+        }
+        seen
     }
 }
 impl Seen {
@@ -247,8 +258,12 @@ impl<S: Sys> Side<S> {
 pub enum Begins {
     /// It looks first, and lines up only if it finds nothing. So it may go past those who sleep.
     New,
-    /// It has been here before: it went on [for long](End::Pause), or something else than the pipe ended its wait. So it lines up behind the
-    /// others before it looks, and may wait so long for that.
+    /// It has been here before: it went on [for long](End::Pause). So it lines up behind the others before it looks, and may wait so long for
+    /// that. A reader may say it too if something else than the pipe ended its wait.
+    ///
+    /// A writer may not, as long as none of its bytes is in the pipe: what it writes counts as the rest of a long write, and that never goes into
+    /// the last page. It would sleep although a short write fits there. Whoever writes a personality with writers that come back like that needs
+    /// two values here.
     GoesOn(Until),
 }
 /// How a turn ended.
@@ -341,7 +356,8 @@ impl<S: Sys> Pipe<S> {
         let bytes = |ring: &mut Ring<S>, _: &mut At<'_, SizeL>| ring.bytes();
         self.turn.with(at, me, Until::default(), bytes)
     }
-    /// For a test: as many as it says that it has, and as many as there are.
+    /// For a test: as many as it says that it has, and as many as there are. The kernel that ships hasn't got this.
+    #[cfg(not(target_os = "none"))]
     pub fn pages(
         &self,
         at: &mut At<'_, Top>,
@@ -418,7 +434,7 @@ struct Ring<S: Sys> {
     first_room: Pages,
 }
 impl<S: Sys> Ring<S> {
-    fn new(at: &mut At<'_, Top>, room: Pages, held: Held<S>) -> Result<Ring<S>, NoMemory> {
+    fn new(at: &mut At<'_, Top>, room: Pages, held: Held<S>) -> Result<Ring<S>, TakeError> {
         let mut slots = Array::new();
         slots.reserve(at, room.0)?;
         for _ in 0..room.0 {

@@ -1,14 +1,18 @@
 //! What a space can map beside pages of its own: a file's, or memory that several programs share.
 use crate::{
-    Counted, ImageBytes, Map, NoMemory, PageNr, PageRef, Pooled, Ref, Singles, Sys, Vacant,
+    Counted, ImageBytes, Map, NoMemory, PageNr, PageRef, Pooled, Ref, Singles, Sys, TakeError,
+    Vacant,
     frames::Nr,
     list::List,
     space::{BlockNr, Shows},
 };
 use carrick_arch::{Frame, PAGE, Pages, Rights};
-use carrick_sync::{At, Drain, Law, Level, Locked, MayAllocate, PagesL};
-use carrick_wire::{Record, check, image::FileBytes, must, wrong};
-use core::ptr::{self, NonNull};
+use carrick_sync::{At, Drain, Hears, Law, Level, Locked, MayAllocate, PagesL};
+use carrick_wire::{Atomics, Record, check, image::FileBytes, must, stop, wrong};
+use core::{
+    marker::PhantomData,
+    ptr::{self, NonNull},
+};
 
 /// Pages that spaces can map: a file's, or shared memory.
 ///
@@ -61,6 +65,55 @@ impl<T: Record, const REST: usize> KernelPage<T, REST> {
         }
     }
 }
+/// A page that the kernel goes on writing, and that programs may map. It's an object of shared memory like any other, so it goes with the last
+/// mapping and the last of these. Each value in it is an atomic, because programs look at any moment. Behind `T` there are zeros.
+pub struct LivePage<S: Sys, T> {
+    object: Ref<MemObject<S>>,
+    page: Counted<S>,
+    begins_with: PhantomData<fn() -> T>,
+}
+impl<S: Sys, T: Atomics> LivePage<S, T> {
+    /// All of it is zeros at first.
+    pub fn new<H: carrick_sync::MayAllocate>(at: &mut At<'_, H>) -> Result<Self, TakeError> {
+        const {
+            check(
+                size_of::<T>() <= PAGE && align_of::<T>() <= PAGE,
+                "it fits into a page",
+            )
+        }
+        let object = MemObject::zeros(at, Pages(1))?;
+        let mut pages = Singles::of(S::memory().frames.take(at)?);
+        let mut block = Some(NewBlock::take(at, Hears::EachKill)?);
+        let Below::Everybodys(its) = object.page(PageNr(0)) else {
+            stop("shared memory has no page of its own")
+        };
+        let brings = Brings {
+            pages: &mut pages,
+            block: &mut block,
+        };
+        let Ok(PageRef::Everybodys(page)) = its.get(at, brings) else {
+            stop("a page was there, and shared memory didn't take it")
+        };
+        if wrong!(ALivePageStays) {
+            must(
+                S::memory().frames.share(page.frame()).ok(),
+                "there is room for one more",
+            );
+        }
+        Ok(LivePage {
+            object,
+            page,
+            begins_with: PhantomData,
+        })
+    }
+    pub fn values(&self) -> &T {
+        must(self.page.bytes().view(0), "it fits into a page")
+    }
+    /// For a mapping. Whoever makes that says that no program writes there.
+    pub fn object(&self) -> &Ref<MemObject<S>> {
+        &self.object
+    }
+}
 /// The pages of an object that somebody has touched. Nobody else ever has these lists: a space notes each page in its own.
 struct Touched<S: Sys>(Map<BlockNr, List<S>, S>);
 impl<S: Sys> Law for Touched<S> {
@@ -78,14 +131,14 @@ impl<S: Sys> MemObject<S> {
         at: &mut At<'_, H>,
         image: ImageBytes,
         file: FileBytes,
-    ) -> Result<Ref<MemObject<S>>, NoMemory> {
+    ) -> Result<Ref<MemObject<S>>, TakeError> {
         MemObject::new(at, Back::Image { image, file })
     }
     /// Memory that begins as zeros, for all who will map it.
     pub fn zeros<H: carrick_sync::MayAllocate>(
         at: &mut At<'_, H>,
         len: Pages,
-    ) -> Result<Ref<MemObject<S>>, NoMemory> {
+    ) -> Result<Ref<MemObject<S>>, TakeError> {
         let (nr, touched) = (Nr::new::<S>(), Locked::new(Touched(Map::new())));
         let object = MemObject::new(at, Back::Zeros { nr, len, touched })?;
         S::zero_object_at(ptr::from_ref(&*object).addr());
@@ -97,7 +150,7 @@ impl<S: Sys> MemObject<S> {
     pub fn of_the_kernel<H: carrick_sync::MayAllocate, T: Record, const REST: usize>(
         at: &mut At<'_, H>,
         page: &'static KernelPage<T, REST>,
-    ) -> Result<Ref<MemObject<S>>, NoMemory> {
+    ) -> Result<Ref<MemObject<S>>, TakeError> {
         let page = NonNull::from(page).cast();
         let frame = S::memory().frames.frame_of_the_kernel(page);
         MemObject::new(at, Back::Kernels(frame))
@@ -105,7 +158,7 @@ impl<S: Sys> MemObject<S> {
     fn new<H: carrick_sync::MayAllocate>(
         at: &mut At<'_, H>,
         back: Back<S>,
-    ) -> Result<Ref<MemObject<S>>, NoMemory> {
+    ) -> Result<Ref<MemObject<S>>, TakeError> {
         Ref::new(at, &S::memory().objects, MemObject { back })
     }
     fn name(&self) -> ObjectName {
@@ -255,12 +308,13 @@ impl<S: Sys> Source<S> {
     pub(crate) fn is_there<H: Level>(&self, at: &mut At<'_, H>, before: Pages) -> bool {
         self.object.is_there(at, self.first.behind(before))
     }
-    /// The page behind so many of these, for one more, if it's everybody's and somebody has touched it. It brings none.
+    /// The page behind so many of these, if it's everybody's and somebody has touched it. It brings none, and counts nobody: the object
+    /// keeps each page for as long as it's there itself, and so does whoever has this.
     pub(crate) fn everybodys_if_there<H: Level>(
         &self,
         at: &mut At<'_, H>,
         before: Pages,
-    ) -> Option<Counted<S>> {
+    ) -> Option<Frame> {
         let first = if wrong!(ALookBeginsAtTheObjectsFirstPage) {
             PageNr(0)
         } else {
@@ -271,7 +325,7 @@ impl<S: Sys> Source<S> {
         };
         let (block, place) = BlockNr::of_page(page.nr);
         page.touched.with(at, |Touched(all), _| {
-            all.get(&block)?.slots().get(place)?.for_one_more()
+            all.get(&block)?.slots().get(place)?.frame()
         })
     }
     fn place(&self, at: Within) -> ObjectPlace {
@@ -351,9 +405,13 @@ pub(crate) struct Everybodys<'a, S: Sys> {
 /// An object's list for 2 MiB without pages, and its place among the others. Both are taken before the lock.
 pub(crate) struct NewBlock<S: Sys>(Vacant<BlockNr, List<S>, S>, List<S>);
 impl<S: Sys> NewBlock<S> {
-    pub(crate) fn take<H: MayAllocate>(at: &mut At<'_, H>) -> Result<NewBlock<S>, NoMemory> {
-        let room = Vacant::new(at)?;
-        Ok(NewBlock(room, List::new(S::memory().frames.take(at)?)))
+    pub(crate) fn take<H: MayAllocate>(
+        at: &mut At<'_, H>,
+        hears: Hears,
+    ) -> Result<NewBlock<S>, TakeError> {
+        let room = Vacant::new_as(at, hears)?;
+        let list = S::memory().frames.take_as(at, hears)?;
+        Ok(NewBlock(room, List::new(list)))
     }
 }
 /// Memory for one, taken while nothing is held.
@@ -361,10 +419,17 @@ pub(crate) struct Brings<'a, S: Sys> {
     pub pages: &'a mut Singles<S>,
     pub block: &'a mut Option<NewBlock<S>>,
 }
-/// What has to be there first.
-pub(crate) struct Lacks {
-    pub page: bool,
-    pub block: bool,
+/// Why nobody gets the page now.
+pub(crate) enum NoPage {
+    /// This has to be there first.
+    Lacks { page: bool, block: bool },
+    /// It has as many owners as a page may have.
+    NoMemory,
+}
+impl From<NoMemory> for NoPage {
+    fn from(_: NoMemory) -> Self {
+        NoPage::NoMemory
+    }
 }
 impl<S: Sys> Everybodys<'_, S> {
     /// The page, for one more. If nobody has touched it yet, it comes from `brings`. If that isn't enough, nothing has changed.
@@ -374,7 +439,7 @@ impl<S: Sys> Everybodys<'_, S> {
         self,
         at: &mut At<'_, H>,
         brings: Brings<'_, S>,
-    ) -> Result<PageRef<S>, Lacks> {
+    ) -> Result<PageRef<S>, NoPage> {
         let (block, place) = BlockNr::of_page(self.nr);
         self.touched.with(at, |Touched(all), _| {
             let there = all.get(&block);
@@ -382,14 +447,15 @@ impl<S: Sys> Everybodys<'_, S> {
             let page = slot.and_then(|slot| slot.for_one_more());
             let brings_another = wrong!(TheSecondBringsItsOwn) && brings.pages.left().0 > 0;
             if let Some(page) = page.filter(|_| !brings_another) {
-                return Ok(PageRef::Everybodys(page));
+                return Ok(PageRef::Everybodys(page?));
             }
-            let lacks = Lacks {
-                page: brings.pages.left().0 == 0,
-                block: there.is_none() && brings.block.is_none(),
-            };
-            if lacks.page || lacks.block {
-                return Err(lacks);
+            let lacks_page = brings.pages.left().0 == 0;
+            let lacks_block = there.is_none() && brings.block.is_none();
+            if lacks_page || lacks_block {
+                return Err(NoPage::Lacks {
+                    page: lacks_page,
+                    block: lacks_block,
+                });
             }
             if there.is_none() {
                 let NewBlock(room, list) = must(brings.block.take(), "it's there");
@@ -399,7 +465,7 @@ impl<S: Sys> Everybodys<'_, S> {
             let page = must(brings.pages.next(), "it's there");
             let slots = all.get_mut(&block).and_then(List::slots_mut);
             let slot = slots.and_then(|slots| slots.get_mut(place));
-            Ok(must(slot, "a block has a place for it").begins_with(page))
+            Ok(must(slot, "a block has a place for it").begins_with(page)?)
         })
     }
 }

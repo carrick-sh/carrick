@@ -745,11 +745,18 @@ fn what_comes_as_a_poller_falls_asleep() {
                         | What::Output(_)
                         | What::File(..)
                         | What::Folder(..)
+                        | What::Counter(_)
                         | What::Place(_) => panic!("not an end of a pipe"),
                     };
                     let watch = pin!(watch.expect("something of that may come"));
                     let set = [watch.as_ref() as Pin<&dyn Watched<_>>];
                     wait_any(program.at, program.me, &set, Until::default())?;
+                    let heard = watch.as_ref().got().expect("it has won");
+                    let of_the_end = wanted == PollEvents::NONE;
+                    assert!(
+                        !of_the_end || heard.others_gone,
+                        "it woke too early: {name}"
+                    );
                     Ok::<_, Ended>(its.found(program.at))
                 };
                 let found = program.stops_at(ASLEEP, &meeting, 2, polls);

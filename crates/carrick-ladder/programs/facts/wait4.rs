@@ -92,11 +92,16 @@ pub const PROGRAM: Program = Program::manual(
             })
         },
         Facts {
-            due: Due::With(Slice(5)),
+            due: Due::AlreadyIn(Slice(5)),
             unheard: Some(NotYetHeard {
                 until: Slice(5),
                 why: SIGNALS,
             }),
+            after: After::ends(
+                &[exits(0), exits(1)],
+                "it says how each child has ended, and goes on",
+            ),
+            may_never_end: Some("a child's signals end one of its waits, and nothing else does"),
             ..Facts::of(Case {
                 name: "wait4-signals",
                 args: &["signals"],

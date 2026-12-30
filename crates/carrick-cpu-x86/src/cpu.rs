@@ -16,7 +16,7 @@ use core::{
     arch::{asm, global_asm},
     mem::offset_of,
     ptr::NonNull,
-    sync::atomic::{AtomicBool, AtomicU64, Ordering::*},
+    sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::*},
 };
 use interrupts::{mask, unmask};
 use segments::{TaskState, USER_CODE, USER_DATA};
@@ -366,19 +366,22 @@ unsafe impl Arch for X86 {
     type Root = Root;
     type Flush = Flushing;
 
-    fn enter_user(regs: &mut Regs) -> Trap {
+    fn enter_user(regs: &mut Regs) -> Left {
         // The way back to a program can't fault, so an address that would make it is caught here.
         // The program sees what a jump there gives it.
         if UserVa::new(regs.rip).is_none() {
-            return Trap::Fault(UserFault::OutOfReach {
-                va: regs.rip,
-                access: Access::Execute,
-            });
+            return Left {
+                trap: Trap::Fault(UserFault::OutOfReach {
+                    va: regs.rip,
+                    access: Access::Execute,
+                }),
+                cause: trap::RUNS_IN_THE_KERNELS_HALF,
+            };
         }
         mask();
         if here().head.pending.load(SeqCst) != 0 {
             unmask();
-            return Trap::Pending;
+            return Left::without_a_fault(Trap::Pending);
         }
         let flags = regs.rflags & USER_FLAGS | INTERRUPTS | ALWAYS_SET;
         // SAFETY: nothing in `regs` can keep the kernel, and it is ours until this returns.
@@ -389,16 +392,20 @@ unsafe impl Arch for X86 {
         if trap::is_interrupt(cause) {
             interrupts::on_interrupt(cause, [regs.rip, regs.rsp, regs.rbp]);
             unmask();
-            return Trap::Pending;
+            return Left::without_a_fault(Trap::Pending);
         }
         if !wrong!(TrapLeavesInterruptsOff) {
             unmask()
         }
-        trap::from_user(cause, error, address).unwrap_or_else(|| {
+        let trap = trap::from_user(cause, error, address).unwrap_or_else(|| {
             let site = [regs.rip, regs.rsp, regs.rbp, cause << 32 | error, address];
             crash::write(here().head.id, site, "a program broke the machine");
             Self::halt(HaltCode::FATAL)
-        })
+        });
+        Left {
+            trap,
+            cause: trap::in_its_words(cause, error),
+        }
     }
     fn save_extra(out: &mut Extra) {
         let (ds, es, fs, gs): (u16, u16, u16, u16);
@@ -594,6 +601,13 @@ unsafe impl Arch for X86 {
     }
     fn publish_code(_: Frame) {
         // This CPU's caches follow its stores, and so do the other CPUs'.
+    }
+    #[inline]
+    fn store_halves(to: &[AtomicU32; 2], value: u64) {
+        // SAFETY: all 8 bytes belong to atomics. The kernel never sets `CR0.AM`, so they may begin anywhere.
+        unsafe {
+            asm!("mov [{}], {}", in(reg) to.as_ptr(), in(reg) value, options(nostack, preserves_flags))
+        }
     }
     // The kernel needs this for every table and page that it touches, and a call took longer than the addition.
     #[inline]

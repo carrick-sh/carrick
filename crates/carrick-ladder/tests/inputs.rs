@@ -2,7 +2,7 @@
 //! CPU. The programs are the toy's.
 use carrick_arch::{CpuId, PAGE, Pages, Rights, Ticks, UserVa, VaRange};
 use carrick_kernel::{
-    AllIdle, Ask, Cx, Exiting, Finding, Kill, LastOut, Launch, Maker, Personality, Process,
+    AllIdle, Ask, Cx, Exiting, Finding, Kill, LastOut, Launch, Maker, Named, Personality, Process,
     ProcessRole, Real, Roles, StallReport, Stream, StreamEnd, ThreadRole, run,
 };
 use carrick_ladder::{
@@ -16,8 +16,8 @@ use carrick_ladder::{
     toy::{AWAIT, COPY, COPY_NOW, KILL, Refusal, START_BESIDE},
 };
 use carrick_mem::{
-    Allowed, Goes, Mapped, Mark, NewMapping, NoMemory, Pool, Pooled, Ref, Sys, Transfer, UserRange,
-    as_dyn,
+    Allowed, Bytes, Goes, Mapped, Mark, NewMapping, Pool, Pooled, Ref, Sys, TakeError, Transfer,
+    UserRange, as_dyn,
 };
 use carrick_sync::{
     At, Drain, Ended, FamilyL, Gate, Killed, Law, Level, Locked, ObjectL, State, Top, Until,
@@ -745,7 +745,7 @@ impl<S: Sys> MidPersonality<S> {
         &'static self,
         at: &mut At<'_, Top>,
         stdio: [Option<Ref<Stream<S>>>; 3],
-    ) -> Result<Roles<S>, NoMemory>
+    ) -> Result<Roles<S>, TakeError>
     where
         S: Sys<A = FakeCpu>,
     {
@@ -812,13 +812,13 @@ fn mid_map<S: Sys>(cx: &mut Cx<'_, S>, start: u64, pages: usize, write: bool) {
         .expect("map");
 }
 
+impl<S: Sys> Named for MidPersonality<S> {
+    const NAME: PersonalityName = MID;
+}
 impl<S: Sys> Personality<S> for MidPersonality<S>
 where
     S: Sys<A = FakeCpu>,
 {
-    fn name(&self) -> PersonalityName {
-        MID
-    }
     fn admit(
         &'static self,
         at: &mut At<'_, Top>,
@@ -835,7 +835,7 @@ impl<S: Sys> ThreadRole<S> for MidThread<S>
 where
     S: Sys<A = FakeCpu>,
 {
-    fn load(&self, cx: &mut Cx<'_, S>, what: &Launch<S>) -> Result<(), StartError> {
+    fn load(&self, cx: &mut Cx<'_, S>, payload: &Bytes<S>) -> Result<(), StartError> {
         let range = VaRange {
             start: UserVa::new(CODE).expect("code va"),
             pages: Pages(1),
@@ -853,7 +853,7 @@ where
                 all.map(at, &cx.me, range, new)
             })
             .expect("code map");
-        let bytes = &*what.payload;
+        let bytes = &**payload;
         let to = mid_range(CODE, bytes.len());
         let mut transfer = Transfer::new(&cx.space, to);
         transfer

@@ -67,6 +67,8 @@ struct EntryRefusals {
     moves: u64,
     /// Why it couldn't, the last time that it tried.
     stays: Option<Stays>,
+    /// How many tries were over at once because of a signal, as a look sends one. The refusals weren't in a row then.
+    interrupted: u64,
 }
 impl EntryRefusals {
     fn reset(&mut self) {
@@ -78,7 +80,10 @@ impl EntryRefusals {
         self.last = None;
         let ran = now.saturating_duration_since(try_started) > STRETCH_GAP;
         if ran || wrong!(ALookEndsTheRefusals) {
-            self.reset()
+            return self.reset();
+        }
+        if !wrong!(WhatCameBetweenIsUnsaid) {
+            self.interrupted = self.interrupted.saturating_add(1)
         }
     }
     fn decide(
@@ -111,7 +116,7 @@ impl EntryRefusals {
         if elapsed >= REFUSAL_LIMIT {
             self.host_cpus.sort_unstable();
             return EntryAction::Broken(format!(
-                "{}; refused {} times over {:?} on host CPUs {:?}; its thread went to another one {} times{}",
+                "{}; refused {} times over {:?} on host CPUs {:?}; its thread went to another one {} times{}{}",
                 format_fail_entry(reason, host_cpu),
                 self.count,
                 elapsed,
@@ -121,6 +126,10 @@ impl EntryRefusals {
                     .as_ref()
                     .map(|why| format!(", because {why}"))
                     .unwrap_or_default(),
+                match self.interrupted {
+                    0 => String::new(),
+                    n => format!("; {n} looks or other signals came between"),
+                },
             ));
         }
         EntryAction::EnterAgain {
@@ -905,6 +914,10 @@ mod tests {
             let does = r.decide(SEVEN, HostCpu(3), KickState::None, started, now);
             let gives_up = matches!(does, EntryAction::Broken(_));
             assert_eq!(gives_up, round == 2_000, "refused {round} times: {does:?}");
+            if let EntryAction::Broken(says) = does {
+                let between = "; 1999 looks or other signals came between";
+                assert!(says.ends_with(between), "it wasn't in a row: {says}");
+            }
             let started = now;
             now += STEP;
             r.interrupted(started, now);

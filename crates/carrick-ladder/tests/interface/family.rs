@@ -133,6 +133,14 @@ impl From<Killed> for Early {
         Early::Dying
     }
 }
+impl From<TakeError> for Early {
+    fn from(why: TakeError) -> Self {
+        match why {
+            TakeError::NoMemory => NoMemory.into(),
+            TakeError::Killed(why) => why.into(),
+        }
+    }
+}
 impl From<NoMemory> for Early {
     fn from(_: NoMemory) -> Self {
         Early::Refused(Refusal::NoMemory)
@@ -409,7 +417,7 @@ impl<S: Sys> ThreadRole<S> for Its<S>
 where
     <S::A as Arch>::Regs: ToyRegs,
 {
-    fn load(&self, cx: &mut Cx<'_, S>, _: &Launch<S>) -> Result<(), StartError> {
+    fn load(&self, cx: &mut Cx<'_, S>, _: &Bytes<S>) -> Result<(), StartError> {
         load(cx, &self.process)
     }
     fn syscall(&self, cx: &mut Cx<'_, S>, _: u16) {

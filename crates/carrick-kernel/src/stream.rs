@@ -9,7 +9,7 @@ use crate::{
     seen,
 };
 use carrick_arch::PAGE;
-use carrick_mem::{AccessError, Buffer, NoMemory, Pooled, Ref, Sys, Transfer, UserRange};
+use carrick_mem::{AccessError, Buffer, Pooled, Ref, Sys, TakeError, Transfer, UserRange};
 use carrick_sync::{
     At, Current, Drain, Ended, Gate, Level, MayWaitForever, Node, ObjectL, Observer, State, Top,
     Until, Watch, Watched,
@@ -44,7 +44,7 @@ impl<S: Sys> Stream<S> {
         kernel: &'static Kernel<S>,
         offer: Offer,
         way: Way,
-    ) -> Result<Ref<Stream<S>>, NoMemory> {
+    ) -> Result<Ref<Stream<S>>, TakeError> {
         let requests = kernel.requests;
         // All that can fail comes first, so the host hears nothing of a stream that never was.
         let ring = Buffer::new(at, FRAMES)?;
@@ -399,7 +399,7 @@ impl<S: Sys> Stream<S> {
             let found = inbox.found();
             let wants = found == Found::Nothing || wrong!(ALookAsksForMore);
             if wants && !wrong!(ALookAsksForNothing) {
-                inbox.want()
+                inbox.want();
             }
             found
         })
@@ -413,7 +413,7 @@ impl<S: Sys> Stream<S> {
             let found = inbox.found();
             let wants = found == Found::Nothing || !wrong!(OneByteIsEnoughToCount);
             if wants && !wrong!(ALookAsksForNothing) {
-                inbox.want_more()
+                inbox.want_more();
             }
             found
         })
@@ -730,7 +730,7 @@ impl<S: Sys> Incoming<S> {
             }
             Found::Nothing => {
                 if !wrong!(AReaderWantsNothing) {
-                    self.inbox.want()
+                    self.inbox.want();
                 }
                 InGot::Nothing
             }
@@ -1030,10 +1030,7 @@ impl<S: Sys> State for Flow<S> {
     /// Whoever wants to know when bytes come lines up because there are none. The channel sleeps here too, and asks the host for some.
     fn comes(&mut self, want: &FlowWant) -> bool {
         let looks = matches!(want, FlowWant::Look) && !wrong!(WhoeverWaitsHasAsked);
-        if looks {
-            self.incoming_mut().inbox.want()
-        }
-        looks
+        looks && self.incoming_mut().inbox.want()
     }
 }
 impl<S: Sys> Flow<S> {

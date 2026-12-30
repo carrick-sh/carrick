@@ -299,7 +299,7 @@ impl<const SHIPS: bool> Alarm<SHIPS> {
         if let Some(when) = to {
             let clock = Os::<SHIPS>::clock();
             *set = Some((clock, when));
-            clock.enrol(at, this, |a: &Self| &a.node, Ticks(when))
+            clock.enrol_timer(at, this, |a: &Self| &a.node, Ticks(when))
         }
     }
     fn set<H: Level>(this: &Shared<Self>, at: &mut At<'_, H>, to: Option<u64>) {
@@ -307,13 +307,16 @@ impl<const SHIPS: bool> Alarm<SHIPS> {
             .with(at, |Own(set), at| Self::change(this, set, at, to))
     }
 }
-impl<const SHIPS: bool> Observer<Clock> for Alarm<SHIPS> {
+impl<const SHIPS: bool> Timed for Alarm<SHIPS> {
+    type P = Os<SHIPS>;
     type Ref = Shared<Self>;
-    fn granted(this: &Shared<Self>, at: &mut At<'_, Drain>, _: ()) {
+    fn owed(&self) -> Option<&Owed<Self::P>> {
+        None
+    }
+    fn time_is_over(this: &Shared<Self>, at: &mut At<'_, Drain>, Ticks(now): Ticks) {
         no_lock_is_held("O5: `granted` runs");
         this.set.with(at, |Own(set), at| {
             // It may have been set again since the grant. So it goes by the time, not by the call.
-            let now = this.world.time.load(SeqCst);
             if set.is_some_and(|(_, when)| now >= when) {
                 add(&this.world.n.fired, 1);
                 Self::change(this, set, at, Some(now + 2))

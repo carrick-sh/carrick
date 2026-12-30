@@ -63,6 +63,10 @@ impl Tid {
     pub const fn first_of(process: Pid) -> Tid {
         Tid(process.0)
     }
+    /// The same number, for a call that means a process by any of its threads: kill(2).
+    pub const fn as_any_of_a_process(self) -> Pid {
+        Pid(self.0)
+    }
     /// `None` for 0, and for whatever is negative in C's `pid_t`.
     ///
     /// Bare: what the type is made of.
@@ -286,6 +290,14 @@ impl WaitOptions {
     /// the end too.
     pub const fn for_ends(self) -> bool {
         self.has(WaitOptions::WEXITED)
+    }
+    /// For a child that stands still: `WUNTRACED`, `WSTOPPED`.
+    pub const fn for_stops(self) -> bool {
+        self.has(WaitOptions::WSTOPPED)
+    }
+    /// For a child that goes on: `WCONTINUED`.
+    pub const fn for_continues(self) -> bool {
+        self.has(WaitOptions::WCONTINUED)
     }
     pub const fn sees(self) -> Sees {
         if self.has(WaitOptions::WALL) {

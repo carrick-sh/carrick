@@ -467,7 +467,9 @@ fn the_workflow_does_what_the_script_says() {
             "sync",
             "mistakes-build",
             "miri",
+            "mistakes-arm64",
             "soft-arm64",
+            "only-builds-arm64",
             "slices",
             "ships"
         ]
@@ -475,13 +477,10 @@ fn the_workflow_does_what_the_script_says() {
     assert_eq!(last, ["limits"]);
     let known = text.len() + quick.len() + mistakes_with_pack.len() + full.len() + last.len();
     assert_eq!(known, kinds.len(), "an `if` that nobody knows: {kinds:?}");
-    // The one step that waits for the full set. The job itself always runs.
-    let step = "      - if: needs.what.outputs.full == 'true'\n        run: scripts/mistakes.sh aarch64-linux\n";
-    assert_eq!(workflow.matches(step).count(), 1);
     let steps = workflow
         .lines()
         .filter(|line| line.starts_with("      - if: needs."));
-    assert_eq!(steps.count(), 1, "another step that a quick run leaves out");
+    assert_eq!(steps.count(), 0, "another step that a quick run leaves out");
     carrick_ladder::plant::check_pack_wiring(&workflow).expect("checks.yml pack wiring");
 }
 

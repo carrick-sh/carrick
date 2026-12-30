@@ -28,6 +28,10 @@ impl Pages {
     }
 }
 
+/// How many owners a frame has, or may have.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct OwnerCount(pub u32);
+
 /// One kind of CPU. A leaf crate implements it for real hardware, `carrick-ladder` for tests.
 ///
 /// # Safety
@@ -44,7 +48,7 @@ pub unsafe trait Arch: Sized + 'static {
     type Flush: Flush;
 
     /// Runs the program until it needs the kernel. An ordinary call that returns.
-    fn enter_user(regs: &mut Self::Regs) -> Trap;
+    fn enter_user(regs: &mut Self::Regs) -> Left;
     fn save_extra(out: &mut Self::Extra);
     fn load_extra(from: &Self::Extra);
 
@@ -117,6 +121,14 @@ pub unsafe trait Arch: Sized + 'static {
     fn may_write_now(root: &Self::Root, page: UserVa) -> Told;
     /// Call it before a frame is first mapped executable.
     fn publish_code(frame: Frame);
+    /// Stores a number of 64 bits into two neighbouring halves, the low one first in memory, with one instruction.
+    ///
+    /// If the first one lies at a multiple of 8, every CPU sees both change in one step. If it doesn't, that is a promise only of some: Intel's
+    /// inside a line of the cache, and arm64's with LSE2 inside 16 bytes. AMD promises it nowhere but inside 8 bytes that begin at a multiple
+    /// of 8. Whoever reads such a place has to be ready for one new half beside an old one.
+    ///
+    /// Bare: a value in the layout of whoever has the place.
+    fn store_halves(to: &[AtomicU32; 2], value: u64);
     /// Where the kernel sees this frame. The address never changes, and neighbouring frames are
     /// neighbours there too.
     fn window(frame: Frame) -> NonNull<u8>;
@@ -192,12 +204,21 @@ pub unsafe trait Arch: Sized + 'static {
     /// Called by `Members::tells_more` with the number of threads told in one hold of `MembersL`.
     /// Real CPUs do nothing; `FakeCpu` records it so tests can check portion sizes.
     fn told_in_one_hold(_count: usize) {}
+    /// How many owners one frame may have, if that is fewer than its count can say. Real CPUs say `None`; `FakeCpu` says what a test wants.
+    fn fewer_owners() -> Option<OwnerCount> {
+        None
+    }
     /// Whoever has just taken a gate's lock on this CPU looks at one more place in its queue. Only a checked build calls it.
     /// Real CPUs do nothing; `FakeCpu` counts for `Host::take_most_looks`.
     fn looks_at_one() {}
     /// This CPU has taken this spinlock. Only a checked build calls it.
     /// Real CPUs do nothing; `FakeCpu` counts for `Host::locks` and `Host::kernels_locks`.
     fn has_the_lock(_of: LockOf) {}
+    /// Whether this machine's CPUs may keep free memory for themselves. Whoever wants it wakes them, and each real CPU answers.
+    /// `FakeCpu` says no if a test keeps a CPU at a place in its program, where it hears nothing: `boot_without_pockets`.
+    fn may_have_pockets() -> bool {
+        true
+    }
 }
 /// Whose a spinlock is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -228,6 +249,30 @@ pub enum Hears {
     Nothing,
 }
 
+/// How a program has left user mode.
+#[derive(Clone, Copy, Debug)]
+pub struct Left {
+    pub trap: Trap,
+    /// [`Cause::NONE`] if it's no fault.
+    pub cause: Cause,
+}
+impl Left {
+    /// A call, or something that isn't about the program at all.
+    pub const fn without_a_fault(trap: Trap) -> Left {
+        Left {
+            trap,
+            cause: Cause::NONE,
+        }
+    }
+}
+/// What the CPU itself says about a fault. The core only hands it on, to a personality that shows it to its programs.
+///
+/// Bare: x86-64 has the exception's number in the upper half and its error code in the lower one. arm64 has the syndrome, `ESR_EL1`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Cause(pub u64);
+impl Cause {
+    pub const NONE: Cause = Cause(0);
+}
 /// Why user mode stopped.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Trap {
@@ -261,8 +306,11 @@ pub enum UserFault {
     GeneralProtection,
     /// The same, for an address that it took from the stack pointer.
     Stack,
+    /// `None` if the CPU doesn't say where. x86-64 never does.
+    ///
+    /// Bare: an address that no [`UserVa`] may hold, as in `OutOfReach`.
     Unaligned {
-        va: u64,
+        va: Option<u64>,
     },
     /// An address outside the user half, which a [`UserVa`] can't hold.
     OutOfReach {
@@ -289,6 +337,14 @@ pub trait UserRegs: Clone + Send + 'static {
     fn start(pc: UserVa, sp: UserVa) -> Self;
     /// Wherever the program jumped, so it may be no user address at all.
     fn pc(&self) -> u64;
+    /// The program's stack pointer register (may be any 64-bit value).
+    ///
+    /// Bare: raw register word.
+    fn sp(&self) -> u64;
+    /// The call number and up to six argument registers in this CPU's calling convention.
+    ///
+    /// Bare: raw register words.
+    fn call_words(&self) -> (u64, [u64; 6]);
 }
 
 /// How this CPU writes one page-table entry. Both CPUs have four levels of 512.

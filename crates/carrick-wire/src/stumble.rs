@@ -99,6 +99,36 @@ impl Noted {
         }
     }
 }
+/// What the kernel does for one page that a program needs. Whoever has two new pages in one errand, such as a handler's frame that lies
+/// over the edge between them, does all of that twice.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ForAPage {
+    /// From here on, whatever is taken is for this page.
+    Begins,
+    /// A frame that was taken for it goes back.
+    AFrameIsUnused,
+    /// The page is there or not, and nothing is left that was taken for it.
+    Ends,
+}
+/// What had come for the page that was missing, and only for that one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Missing {
+    /// Bare: a count of things, whatever their kind, before the one that wasn't there.
+    pub came: u32,
+    /// Bare: a count of frames that went back.
+    pub unused: u32,
+}
+impl Missing {
+    /// Bare: a word of [`Stumbling`]. 0 is none.
+    #[cfg(carrick_planted)]
+    const fn word(self) -> u64 {
+        1 << 63 | (self.came as u64) << 32 | self.unused as u64
+    }
+    fn of(word: u64) -> Option<Missing> {
+        let [came, unused] = [word << 1 >> 33, word].map(low_half);
+        (word != 0).then_some(Missing { came, unused })
+    }
+}
 /// Whose thread that is. If its process ends, then a launch ends with the program, and goes on without a child.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Whose {
@@ -403,6 +433,8 @@ pub struct Stumbling {
     deepest: AtomicU64,
     /// 1 if no time slice ends: [`Stumbling::no_slice_ends`].
     endless: AtomicU64,
+    /// The [`Missing`] one's word.
+    missing: AtomicU64,
     noted: [AtomicU64; Noted::ALL],
     /// The first of these.
     log: [AtomicU64; LOG],
@@ -413,6 +445,8 @@ pub struct Stumbling {
 }
 /// More than ever come of one stumble.
 const LOG: usize = 64;
+/// Stands in the list for a place that has no name after all. No place has this word, because no thread has so many errands.
+const TAKEN_BACK: u64 = u64::MAX;
 /// Far more than any program has.
 const KINDS: usize = 1 << KIND_BITS;
 const KIND_BITS: u32 = 11;
@@ -437,9 +471,26 @@ struct Row {
     first: AtomicU64,
     any: AtomicU64,
 }
-const _: () = laid_out(size_of::<Row>() == 32 && PROTOCOL == 12);
+impl Row {
+    /// The other place that it names stands for both then. If there is none, the next one that comes is its first.
+    ///
+    /// Bare: a [`Place`]'s word.
+    #[cfg(carrick_planted)]
+    fn takes_back(&self, word: u64) {
+        let (first, any) = (self.first.load(Relaxed), self.any.load(Relaxed));
+        match (first == word, any == word) {
+            (true, true) => return self.all.store(0, Relaxed),
+            (true, false) => self.first.store(any, Relaxed),
+            (false, true) if crate::wrong!(AnyMayBeTakenBack) => {}
+            (false, true) => self.any.store(first, Relaxed),
+            (false, false) => {}
+        }
+        self.all.fetch_sub(1, Relaxed);
+    }
+}
+const _: () = laid_out(size_of::<Row>() == 32 && PROTOCOL == 14);
 const _: () = laid_out(
-    size_of::<Stumbling>() == 136 + 8 * (LOG + Stumbling::LIST) + 32 * KINDS && PROTOCOL == 12,
+    size_of::<Stumbling>() == 144 + 8 * (LOG + Stumbling::LIST) + 32 * KINDS && PROTOCOL == 14,
 );
 // SAFETY: every field is an atomic, and nothing is between them.
 unsafe impl Atomics for Stumbling {}
@@ -459,7 +510,7 @@ impl Stumbling {
         self.how.store(how, Relaxed);
         self.at.store(at, Relaxed);
         self.lost.store(0, Relaxed);
-        let counts = [&self.places, &self.notes, &self.there].into_iter();
+        let counts = [&self.places, &self.notes, &self.there, &self.missing].into_iter();
         let counts = counts.chain(&self.noted);
         for word in counts.chain(&self.log).chain(&self.list) {
             word.store(0, Relaxed)
@@ -484,18 +535,24 @@ impl Stumbling {
         self.there.load(Relaxed) > 0
     }
     /// All places that a program had, in the order in which it came there. `None` if they are more than
-    /// [`LIST`](Stumbling::LIST).
+    /// [`LIST`](Stumbling::LIST). Those of a refusal that [was no errand](Errand::was_none) aren't in it.
     pub fn list(&self) -> Option<impl Iterator<Item = Place>> {
         let all = usize::try_from(self.places()).ok()?;
         let these = self.list.get(..all)?;
-        Some(these.iter().map(|word| Place::of(word.load(Relaxed))))
+        let words = these.iter().map(|word| word.load(Relaxed));
+        Some(words.filter(|word| *word != TAKEN_BACK).map(Place::of))
     }
     /// All kinds of places that a program had, in no order. `None` if there were too many.
     pub fn kinds(&self) -> Option<impl Iterator<Item = Turns>> {
         let turns = |row: &Row| {
+            let all = row.all.load(Relaxed);
+            // All of this kind were taken back.
+            if all == 0 {
+                return None;
+            }
             Some(Turns {
                 kind: Kind::of(row.kind.load(Relaxed))?,
-                all: row.all.load(Relaxed),
+                all,
                 first: Place::of(row.first.load(Relaxed)),
                 any: Place::of(row.any.load(Relaxed)),
             })
@@ -505,6 +562,10 @@ impl Stumbling {
     /// Bare: how often that has happened.
     pub fn noted(&self, what: Noted) -> u64 {
         self.noted.get(what as usize).map_or(0, |n| n.load(Relaxed))
+    }
+    /// What had come for the page that was missing, if one was.
+    pub fn missing(&self) -> Option<Missing> {
+        Missing::of(self.missing.load(Relaxed))
     }
     /// What has happened, one after another. Only the first few dozen.
     pub fn notes(&self) -> impl Iterator<Item = Note> {
@@ -562,10 +623,29 @@ impl Stumbling {
                     word == at && (place.is_of_a_launch() || !crate::wrong!(OnlyLaunchesStumble));
                 its && self.now_it_is(Spots::AT, Spots::NOWHERE)
             }
-            // Only the control thread comes to a place twice.
+            // The control thread comes to a place twice, and so does a thread whose CPU was refused by an old entry: its next errand has that
+            // name again. But whoever is late waits for its end, and has no next errand.
             Spots::LATE => word == at,
             Spots::FROM => word == at && self.now_it_is(Spots::FROM, Spots::often(NonZeroU32::MIN)),
             often => Spots::one_in(often).is_some_and(|all| is_one_of(all.into(), word, at)),
+        }
+    }
+    /// These places have no name after all: the next errand gets it. So nobody is sent there. They are the last ones of their thread, and
+    /// others may have come to some since.
+    #[cfg(carrick_planted)]
+    fn takes_back(&self, places: impl Iterator<Item = (Place, Kind)>) {
+        let all = usize::try_from(self.places()).unwrap_or(usize::MAX);
+        let list = self.list.get(..all).unwrap_or(&self.list);
+        for (place, kind) in places {
+            let word = place.word();
+            if let Some(its) = list.iter().rev().find(|its| its.load(Relaxed) == word) {
+                its.store(TAKEN_BACK, Relaxed)
+            }
+            if let Some(row) = self.row(kind.word())
+                && !crate::wrong!(AKindKeepsWhatIsTakenBack)
+            {
+                row.takes_back(word)
+            }
         }
     }
     /// False if it was another CPU.
@@ -629,6 +709,7 @@ mod build {
         }
         pub const fn is(&self, _: Doing) {}
         pub const fn is_beside(&self, _: &Errand) {}
+        pub const fn was_none(&self) {}
         /// Nothing ever happens in this build.
         pub const fn stumbles(&self, _: Stumble) -> bool {
             false
@@ -643,10 +724,16 @@ mod build {
     pub const fn stumbling() -> Option<&'static Stumbling> {
         None
     }
+    /// Never in this build.
+    pub const fn memory_may_run_out() -> bool {
+        false
+    }
 }
 #[cfg(carrick_planted)]
 mod build {
-    use super::{Doing, Kind, Note, Noted, Place, Spots, Stumble, Stumbling, Whose};
+    use super::{
+        Doing, ForAPage, Kind, Missing, Note, Noted, Place, Spots, Stumble, Stumbling, Whose,
+    };
     use crate::wrong;
     use core::{
         ptr,
@@ -670,10 +757,18 @@ mod build {
         before: AtomicU32,
         /// So many places it has come to since, of each sort.
         steps: [AtomicU32; Stumble::ALL],
+        /// `doing` and `steps`, as they were when the last errand ended.
+        last: (AtomicU32, [AtomicU32; Stumble::ALL]),
         /// There was no memory for something since.
         lacked: AtomicBool,
         /// And what came of that is noted.
         told: AtomicBool,
+        /// So many places it had come to when the page began that it needs now, of those where memory may be missing.
+        page_began: AtomicU32,
+        /// So many frames that were taken for this page have gone back.
+        page_unused: AtomicU32,
+        /// One more than what had come for this page before something was missing, or 0.
+        page_lacks: AtomicU32,
     }
     impl Errand {
         /// For a new thread, which begins. The launch makes the first one, and each other one is a child's, unless somebody says that it
@@ -687,8 +782,15 @@ mod build {
                 doing: AtomicU32::new(Doing::Begins.word()),
                 before: AtomicU32::new(0),
                 steps: [const { AtomicU32::new(0) }; Stumble::ALL],
+                last: (
+                    AtomicU32::new(Doing::Begins.word()),
+                    [const { AtomicU32::new(0) }; Stumble::ALL],
+                ),
                 lacked: AtomicBool::new(false),
                 told: AtomicBool::new(false),
+                page_began: AtomicU32::new(0),
+                page_unused: AtomicU32::new(0),
+                page_lacks: AtomicU32::new(0),
             }
         }
         /// Before it runs: it's in the same process as this one.
@@ -702,10 +804,37 @@ mod build {
             if doing != Doing::Command {
                 self.before.fetch_add(1, Relaxed);
             }
-            self.doing.store(doing.word(), Relaxed);
+            let (last, its_steps) = &self.last;
+            last.store(self.doing.swap(doing.word(), Relaxed), Relaxed);
             self.lacked.store(false, Relaxed);
-            for steps in &self.steps {
-                steps.store(0, Relaxed)
+            self.page_began.store(0, Relaxed);
+            for (steps, last) in self.steps.iter().zip(its_steps) {
+                last.store(steps.swap(0, Relaxed), Relaxed)
+            }
+        }
+        /// What it's about was no errand: its CPU has refused something that was allowed already. Whether a CPU does so is up to that CPU, so
+        /// it may not move the names of all that comes later (#5482). The errand before it goes on, and the next one gets this one's name.
+        ///
+        /// Whoever wants a place of that name finds the first that has it. If the refusal has one like that, it happens there.
+        pub fn was_none(&self) {
+            let doing = Doing::of(self.doing.load(Relaxed));
+            let (who, errand) = (self.who(doing), self.before.load(Relaxed));
+            if let Some(here) = stumbling()
+                && !wrong!(ARefusalsPlacesStay)
+            {
+                let steps = self.steps.iter().map(|steps| steps.load(Relaxed)).max();
+                let places = (0..steps.unwrap_or(0))
+                    .map(|step| (Place { who, errand, step }, Kind { who, doing, step }));
+                here.takes_back(places)
+            }
+            self.before.store(errand.saturating_sub(1), Relaxed);
+            let (last, its_steps) = &self.last;
+            self.doing.store(last.load(Relaxed), Relaxed);
+            if wrong!(ARefusalResetsTheSteps) {
+                return;
+            }
+            for (steps, last) in self.steps.iter().zip(its_steps) {
+                steps.store(last.load(Relaxed), Relaxed)
             }
         }
         /// The control thread was made before any program, and has no turn among theirs.
@@ -726,6 +855,10 @@ mod build {
             let step = steps.map_or(0, |n| n.fetch_add(1, Relaxed));
             let errand = self.before.load(Relaxed);
             let stumbles = here.stumbles(Place { who, errand, step }, Kind { who, doing, step });
+            if stumbles && what == Stumble::NoMemory {
+                let came = step.saturating_sub(self.page_began.load(Relaxed));
+                self.page_lacks.store(came.saturating_add(1), Relaxed)
+            }
             if stumbles {
                 self.lacked.store(what == Stumble::NoMemory, Relaxed);
                 self.told.store(false, Relaxed);
@@ -741,6 +874,31 @@ mod build {
             };
             let has_happened = what == Stumble::WaitOnce || self.lacked.load(Relaxed);
             has_happened && stumbling().is_some_and(is_late)
+        }
+        /// Its thread is about one page.
+        pub fn for_a_page(&self, what: ForAPage) {
+            match what {
+                ForAPage::Begins => {
+                    let [steps, _] = &self.steps;
+                    if !wrong!(APageBeginsWithItsErrand) {
+                        self.page_began.store(steps.load(Relaxed), Relaxed)
+                    }
+                    if !wrong!(UnusedCountsForTheNextPage) {
+                        self.page_unused.store(0, Relaxed)
+                    }
+                    self.page_lacks.store(0, Relaxed)
+                }
+                ForAPage::AFrameIsUnused => {
+                    self.page_unused.fetch_add(1, Relaxed);
+                }
+                ForAPage::Ends => {
+                    let lacks = self.page_lacks.swap(0, Relaxed);
+                    if let (Some(came), Some(here)) = (lacks.checked_sub(1), stumbling()) {
+                        let unused = self.page_unused.load(Relaxed);
+                        here.missing.store(Missing { came, unused }.word(), Relaxed)
+                    }
+                }
+            }
         }
         /// This has happened to its thread.
         pub fn note(&self, what: Noted) {
@@ -776,6 +934,10 @@ mod build {
     pub fn stumbling() -> Option<&'static Stumbling> {
         // SAFETY: only `stumble_by` writes it, and that has a reference which is good for ever.
         unsafe { HERE.load(Acquire).as_ref() }
+    }
+    /// Whether this machine is there to run out of memory.
+    pub fn memory_may_run_out() -> bool {
+        stumbling().is_some_and(|here| here.what.load(Relaxed) == Stumble::NoMemory.word())
     }
     /// Once, before the first program.
     pub fn stumble_by(here: &'static Stumbling) {

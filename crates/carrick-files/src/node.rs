@@ -5,7 +5,8 @@ use crate::{
     image::{Damaged, Reader},
 };
 use carrick_mem::{
-    AccessError, Array, Bytes, ImageBytes, MemObject, NoMemory, Ref, Sys, Transfer, UserRange,
+    AccessError, Array, Bytes, ImageBytes, MemObject, NoMemory, Ref, Sys, TakeError, Transfer,
+    UserRange,
 };
 use carrick_sync::{At, ChangeL, Current, Drain, Ended, MayWaitForever, Top, Until};
 use carrick_wire::{
@@ -152,6 +153,12 @@ pub enum FileEnd {
     OtherKind,
     /// The transient entity behind a made-up node no longer exists.
     Gone,
+    /// Not permitted at all, whatever the file's rights say.
+    Perm,
+    /// Access to this node is denied.
+    Denied,
+    /// The generated path or link target exceeds the maximum length.
+    TooLong,
 }
 /// Why a read to a program's memory came to nothing.
 #[derive(Debug)]
@@ -162,6 +169,14 @@ pub enum ReadEnd {
 impl From<Damaged> for FileEnd {
     fn from(_: Damaged) -> FileEnd {
         FileEnd::Damaged
+    }
+}
+impl From<TakeError> for FileEnd {
+    fn from(why: TakeError) -> Self {
+        match why {
+            TakeError::NoMemory => NoMemory.into(),
+            TakeError::Killed(why) => FileEnd::Ended(Ended::Killed(why)),
+        }
     }
 }
 impl From<NoMemory> for FileEnd {

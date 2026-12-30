@@ -4,8 +4,10 @@ mod args;
 mod attributes;
 mod chain;
 mod clock;
+mod counter;
 mod descriptors;
 mod door;
+mod eventfd;
 mod exec;
 mod family;
 mod farewell;
@@ -32,6 +34,7 @@ mod signal;
 mod sleep;
 mod sockets;
 mod start;
+mod told;
 mod turns;
 mod usage;
 mod users;
@@ -42,8 +45,10 @@ carrick_wire::mistakes_of!(
     attributes,
     chain,
     clock,
+    counter,
     descriptors,
     door,
+    eventfd,
     exec,
     family,
     farewell,
@@ -70,6 +75,7 @@ carrick_wire::mistakes_of!(
     sleep,
     sockets,
     start,
+    told,
     turns,
     usage,
     users,

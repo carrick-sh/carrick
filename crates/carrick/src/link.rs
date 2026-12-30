@@ -96,6 +96,7 @@ impl Link {
     }
     fn on_stop(&self, cpu: &mut <Vm as Backend>::Cpu, stop: Stop) -> Next {
         let id = cpu.seat().id();
+        self.board.is_out(id);
         let why = match stop {
             // Nobody kicks a CPU but to end the machine.
             Stop::Kicked => None,
@@ -142,6 +143,11 @@ impl Link {
             let crashes = self.wire.get().map(|wire| wire.disconnect());
             self.board.end(failed, crashes.unwrap_or_default());
         })
+    }
+    /// What the CPUs that gave up have said until now.
+    pub fn crashes(&self) -> Vec<Crash> {
+        let wire = self.wire.get();
+        wire.map_or(Vec::new(), |wire| crashes(&wire.ram, &wire.record))
     }
     pub fn entry_refusals(&self) -> u64 {
         self.wire.get().map_or(0, |wire| wire.says().refused)
@@ -368,6 +374,18 @@ struct Wire {
 #[derive(Clone)]
 pub struct Inside(Arc<Wire>);
 impl Inside {
+    /// The guest's memory.
+    pub fn ram(&self) -> &Arc<GuestRam> {
+        &self.0.ram
+    }
+    /// What the kernel was told when it started.
+    pub fn record(&self) -> &BootRecord {
+        &self.0.record
+    }
+    /// The machine's time. `None` once it's gone.
+    pub fn now(&self) -> Option<Ticks> {
+        self.0.with_vm(|vm| vm.now())
+    }
     /// One round: asks every CPU where it is, and doesn't wait. `to` hears it from each of them, on that CPU's own thread.
     ///
     /// Only one may ask a machine at a time. A CPU has room for one question, so whoever comes second makes the first one's late, and

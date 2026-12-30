@@ -5,7 +5,8 @@ carrick_wire::mistakes! {
         "carrick-ladder a_stop_before_a_child_has_a_thread"
             says "STACK: the threads don't have the stacks that are out",
         "carrick-kernel model::forks::ships::a_kill_of_the_parent"
-            says "what is out"];
+            says "what is out",
+        "carrick-ladder an_inside_launch_without_memory_leaves_nothing" says "a spare stack is still there"];
     /// A thread is made, and never comes into the run queue.
     NewThreadIsntQueued => [
         "carrick-ladder a_thread_is_whole_on_the_next_cpu"
@@ -41,6 +42,13 @@ carrick_wire::mistakes! {
     /// perhaps another thread has done the same one meanwhile.
     AFaultIsLikeACall => ["carrick-ladder a_fault_that_takes_the_cpu_is_no_call"
         says "behind a fault"];
+    /// A CPU goes by an old entry now and then, and refuses what is allowed. That counts as an errand, so all later places of the thread have
+    /// other names than in the last run, and whoever is sent there misses them.
+    AnOldEntryIsAnErrand => ["carrick-ladder threads::an_old_entry_moves_no_name"
+        says "the names of its places without memory"];
+    /// A fault that brings a page is no errand either. So the call after it has the same name.
+    NoFaultIsAnErrand => ["carrick-ladder threads::an_old_entry_moves_no_name"
+        says "a fault that brings a page has lost its name"];
     /// Nobody hears of a program's fault, and it's back at the same instruction for ever.
     FaultEndsNobody => ["carrick-ladder a_fault_ends_only_its_program"
         says "a program computes that should have ended"] only_waits 1;
@@ -147,4 +155,19 @@ carrick_wire::mistakes! {
     ARecordEndsWithItsPage => ["carrick-ladder robust::a_list_across_two_pages_takes_no_memory" says "a child without memory is killed, and the first one hears so"];
     /// A lock is marked through its page's frame, and nothing is written there.
     AMarkThroughTheFrameIsLost => ["carrick-ladder robust::a_mark_takes_no_memory_if_the_page_is_there" says "a child without memory is killed, and the first one hears so"];
+    /// `WaitingAt::read` skips the second seqlock counter check, returning a torn mixture of two sleeps.
+    WaitingAtSkipsSecondLook => [
+        "carrick-kernel model::waiting::reader_never_sees_a_mixture_of_two_calls"
+            says "reader saw a mixture of two sleeps",
+        "carrick-kernel model::waiting::reader_never_sees_a_mixture_of_call_and_fault"
+            says "reader saw a mixture of call and fault"];
+    /// `WaitingAt::leave` omits the release fence after advancing `turn` to even.
+    WaitingAtSkipsWriteFence => ["carrick-kernel model::waiting::reader_never_sees_a_mixture_of_two_calls"
+        says "reader saw a mixture of two sleeps"];
+    /// `WaitingAt::read` omits the acquire fence before re-reading `turn`.
+    WaitingAtSkipsReadFence => ["carrick-kernel model::waiting::reader_never_sees_a_mixture_of_two_calls"
+        says "reader saw a mixture of two sleeps"];
+    /// `Thread::waiting_in` skips `is_waiting()`, showing the old call for a woken thread before it gets a CPU.
+    WaitingInIgnoresIsWaiting => ["carrick-ladder cuts::a_woken_thread_says_running_in_proc_syscall"
+        says "woken thread must say running before it gets a CPU"];
 }

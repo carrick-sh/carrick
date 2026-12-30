@@ -10,11 +10,11 @@ use super::{
     platform::{Loom, top, whole},
 };
 use crate::{
-    AllIdle, Ask, Cx, Exiting, Finding, Kernel, Kinds, LastOut, Launch, Personality, ProcessRole,
-    Roles, StallReport, Stream, ThreadRole, Trouble, Way, drain_here,
+    AllIdle, Ask, Cx, Exiting, Finding, Kernel, Kinds, LastOut, Launch, Named, Personality,
+    ProcessRole, Roles, StallReport, Stream, ThreadRole, Trouble, Way, drain_here,
     job::{Job, Stdio},
 };
-use carrick_mem::{Bytes, NoMemory, Pool, Pooled, Ref, Sys, as_dyn};
+use carrick_mem::{Bytes, Pool, Pooled, Ref, Sys, TakeError, as_dyn};
 use carrick_sync::{Alerts, At, Drain, Gate, Law, Level, Locked, ObjectL, State, Top, Until};
 use carrick_wire::{
     End, HostError, JobId, News, Offer, PersonalityName, Reply, Request, StartError, StreamId,
@@ -74,10 +74,10 @@ struct ProbeRole<S: Sys> {
 impl<S: Sys> Pooled for ProbeRole<S> {
     fn last(&mut self, _: &mut At<'_, Drain>) {}
 }
+impl<S: Sys> Named for Probe<S> {
+    const NAME: PersonalityName = PROBE;
+}
 impl<S: Sys> Personality<S> for Probe<S> {
-    fn name(&self) -> PersonalityName {
-        PROBE
-    }
     fn admit(
         &'static self,
         at: &mut At<'_, Top>,
@@ -119,8 +119,8 @@ impl<S: Sys> ProcessRole<S> for ProbeRole<S> {
     fn describe(&self, _: &mut StallReport) {}
 }
 impl<S: Sys> ThreadRole<S> for ProbeRole<S> {
-    fn load(&self, cx: &mut Cx<'_, S>, what: &Launch<S>) -> Result<(), StartError> {
-        if what.payload.first() == Some(&WAIT_IN_LOAD) {
+    fn load(&self, cx: &mut Cx<'_, S>, payload: &Bytes<S>) -> Result<(), StartError> {
+        if payload.first() == Some(&WAIT_IN_LOAD) {
             let _ = self
                 .probe
                 .never
@@ -140,7 +140,7 @@ impl<S: Sys> ThreadRole<S> for ProbeRole<S> {
     fn ending(&self, _: &mut Exiting<'_, S>) {}
 }
 
-fn add<S: Sys>(kinds: &mut Kinds<S>, at: &mut At<'_, Top>) -> Result<(), NoMemory> {
+fn add<S: Sys>(kinds: &mut Kinds<S>, at: &mut At<'_, Top>) -> Result<(), TakeError> {
     kinds.add(
         at,
         Probe {
@@ -191,12 +191,13 @@ fn load_fails<const INPUT: bool, const REFUSE_OPEN: bool, const SHIPS: bool>() {
         "expected Open, got {open_req:?}"
     );
     let what = Launch {
-        personality: PROBE,
         payload: payload::<SHIPS>(LOAD_FAILS),
         stdio: stdio.clone(),
         image: None,
     };
-    let process = kernel.launch(&mut top(), what).expect("launch starts");
+    let process = kernel
+        .launch(&mut top(), PROBE, what)
+        .expect("launch starts");
 
     beside::<SHIPS>(|| {
         run_the_first::<SHIPS>();
@@ -316,12 +317,13 @@ fn load_fails_two<const SHIPS: bool>() {
     let opened = take_requests();
     assert_eq!(opened.len(), 2, "two Opens: {opened:?}");
     let what = Launch {
-        personality: PROBE,
         payload: payload::<SHIPS>(LOAD_FAILS),
         stdio: stdio.clone(),
         image: None,
     };
-    let process = kernel.launch(&mut top(), what).expect("launch starts");
+    let process = kernel
+        .launch(&mut top(), PROBE, what)
+        .expect("launch starts");
 
     beside::<SHIPS>(|| {
         run_the_first::<SHIPS>();
@@ -402,12 +404,13 @@ fn kill_in_load<const SHIPS: bool>() {
     assert_eq!(opened.len(), 1, "one Open: {opened:?}");
     let (open_cpu, open_slot, _) = opened[0];
     let what = Launch {
-        personality: PROBE,
         payload: payload::<SHIPS>(WAIT_IN_LOAD),
         stdio: stdio.clone(),
         image: None,
     };
-    let process = kernel.launch(&mut top(), what).expect("launch starts");
+    let process = kernel
+        .launch(&mut top(), PROBE, what)
+        .expect("launch starts");
 
     beside::<SHIPS>(|| {
         run_the_first::<SHIPS>();
@@ -480,12 +483,11 @@ fn refused_open_immediate_check<const SHIPS: bool>() {
     assert_eq!(opened.len(), 1, "one Open: {opened:?}");
     let (open_cpu, open_slot, _) = opened[0];
     let what = Launch {
-        personality: PROBE,
         payload: payload::<SHIPS>(ADMIT_FAILS),
         stdio: stdio.clone(),
         image: None,
     };
-    let started = kernel.launch(&mut top(), what);
+    let started = kernel.launch(&mut top(), PROBE, what);
     assert_eq!(started.as_ref().err(), Some(&StartError::BadProgram));
     reply(open_cpu, open_slot, REFUSED);
 
@@ -575,7 +577,6 @@ fn follow_fails<const INPUT: bool, const AFTER_ADMIT: bool, const SHIPS: bool>()
         kernel.end_all(&mut top());
     }
     let what = Launch {
-        personality: PROBE,
         payload: payload::<SHIPS>(if AFTER_ADMIT { LOAD_FAILS } else { ADMIT_FAILS }),
         stdio: stdio.clone(),
         image: None,
@@ -585,7 +586,7 @@ fn follow_fails<const INPUT: bool, const AFTER_ADMIT: bool, const SHIPS: bool>()
     } else {
         StartError::BadProgram
     };
-    let started = kernel.launch(&mut top(), what);
+    let started = kernel.launch(&mut top(), PROBE, what);
     assert_eq!(started.as_ref().err(), Some(&expected));
 
     Job::follow(&job, &mut top(), stdio, started);

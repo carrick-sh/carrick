@@ -1,9 +1,9 @@
 //! A piece of state, its lock and its waiters (GATE). Whoever changes the state hands each waiter
 //! its result in the same lock hold.
 use crate::{
-    AlarmIs, Alerts, At, ChangeL, Current, Drain, Ended, Killed, Level, Locked, MayAllocate,
-    MaySleep, MayWaitForever, Node, Observer, Platform, Spin, Ticks, TimerL, Top, Waits, Word,
-    check,
+    AlarmIs, Alerts, At, ChangeL, Current, Drain, Ended, Keep, Killed, Level, Locked, MayAllocate,
+    MaySleep, MayWaitForever, Node, Observer, Owed, Platform, Spin, Ticks, TimerL, Top, Waits,
+    Word, check,
     list::{Crowd, Place, Queue, Who},
     must, stop,
     word::{Source, say},
@@ -63,6 +63,8 @@ pub trait State: Send + 'static {
     const NAME: &'static str;
     /// Nobody overtakes the first waiter.
     const FIFO: bool = false;
+    /// It says that a time is over. An object waits for that with [`Timers::enrol_timer`], and no other way builds.
+    const TELLS_THE_TIME: bool = false;
     /// Waiters are kept ordered by [`Self::cmp_want`], so `settle` stops at the first non-ready
     /// waiter without blocking later-arriving ready waiters in `may_go`.
     const SORTED: bool = false;
@@ -85,8 +87,9 @@ pub trait State: Send + 'static {
     fn ready_for_audit(&self, shared: &Self::Shared, want: &Self::Want) -> bool {
         self.ready(shared, want)
     }
-    /// Somebody waits for this from now on, in the hold in which they line up. True if that may let somebody else go: whoever fetches what
-    /// they wait for sleeps at the same gate.
+    /// Somebody waits for this from now on, in the hold in which they line up. True if that has changed something, so that somebody else may
+    /// go: whoever fetches what they wait for sleeps at the same gate. **Never true for nothing:** the gate then looks at its whole queue, and
+    /// that costs the square of its length if everybody who lines up says so.
     fn comes(&mut self, _want: &Self::Want) -> bool {
         false
     }
@@ -130,7 +133,9 @@ pub(crate) const fn has_no_line<T: State>() {
 /// A state whose waiters never wait for a program or the host.
 pub trait Prompt: State {}
 /// A state for which somebody may wait who has what others need promptly, although a program may have to end first. That's all right only
-/// because a kill ends the wait: [`Gate::wait_unless_killed`]. If it knows its line, no other wait for it builds.
+/// because a kill ends the wait: [`Gate::wait_unless_killed`]. If it knows its line, whoever waits has to join that in the hold that
+/// enrols it. So only the waits that run something of the caller's in there build: this one, [`Gate::wait_unless`] and
+/// [`Gate::wait_with`].
 pub trait UnlessKilled: State {}
 
 /// The deadline is absolute, so waiting again after an interruption doesn't start it over.
@@ -990,6 +995,7 @@ impl<T: State, L: Spin, P: Platform> Gate<T, L, P> {
     }
     /// For calls that may not block. `None` means "not there", and nothing else.
     pub fn try_now<H: Level>(&self, at: &mut At<'_, H>, want: &T::Want) -> Option<T::Got> {
+        const { no_clock::<T>() }
         const { has_no_line::<T>() };
         self.hold_raw(at, |w, at| {
             let got = w
@@ -1101,6 +1107,7 @@ impl<T: State, L: Spin, P: Platform> Gate<T, L, P> {
         want: impl FnOnce(&mut T, &mut At<'_, L>) -> Result<T::Want, E>,
         mut rearm: impl FnMut(&mut At<'_, H>, Ended) -> ControlFlow<Ended, Option<Ticks>>,
     ) -> Result<Result<T::Got, RearmEnd>, E> {
+        const { no_clock::<T>() }
         const { has_no_line::<T>() };
         let accept = until.accept.or(Alerts::KILL);
         #[cfg(carrick_planted)]
@@ -1167,10 +1174,7 @@ impl<T: State, L: Spin, P: Platform> Gate<T, L, P> {
                     let got = leaves(me, place, at);
                     return Ok(Ok(must(got, "I3: a gate won, but left no result")));
                 }
-                Source::Clock => {
-                    check(deadline.is_some(), "I3: timed out without a deadline");
-                    Ended::TimedOut
-                }
+                Source::Clock => timed_out(me, deadline),
                 Source::Alert => {
                     check(due.any(), "I3: an alert won, but none is due");
                     Ended::by(due)
@@ -1221,6 +1225,7 @@ impl<T: State, L: Spin, P: Platform> Gate<T, L, P> {
         goes: Goes,
         want: impl FnOnce(&mut T, &mut At<'_, L>) -> Result<T::Want, E>,
     ) -> Result<Result<T::Got, Ended>, E> {
+        const { no_clock::<T>() }
         // `Mutex` is the only one who waits for its turn here.
         let accept = if wrong!(MutexHidesAKill) && T::NAME == "a sleeping lock" {
             until.accept
@@ -1565,6 +1570,7 @@ impl<T: State, L: Spin, P: Platform> Gate<T, L, P> {
         node: fn(&O) -> &Node<T, L, P>,
         want: T::Want,
     ) {
+        const { no_clock::<T>() }
         node(owner).enrol::<O, H>(at, owner.clone(), self, want)
     }
     /// As [`Self::enrol`], but checks `keep(&state, &want)` under the gate's lock before
@@ -1577,6 +1583,7 @@ impl<T: State, L: Spin, P: Platform> Gate<T, L, P> {
         want: T::Want,
         keep: impl FnOnce(&T, &T::Want) -> bool,
     ) -> bool {
+        const { no_clock::<T>() }
         node(owner).enrol_if::<O, H>(at, owner.clone(), self, want, keep)
     }
     /// The node waits for nothing afterwards. If it was granted and [`Observer::granted`] hasn't
@@ -1585,7 +1592,7 @@ impl<T: State, L: Spin, P: Platform> Gate<T, L, P> {
     ///
     /// After a `None`, one last `granted` may still be on its way on another CPU, even once the node
     /// has been enrolled again. So an object that enrols again must be able to tell which wait a
-    /// call belongs to: by its `Got`, or, for a timer, by looking at the time.
+    /// call belongs to, by its `Got`. For a timer that's a time: [`Timed`].
     pub fn withdraw<H: Level>(&self, at: &mut At<'_, H>, node: &Node<T, L, P>) -> Option<T::Got> {
         node.withdraw(at, self)
     }
@@ -1689,12 +1696,16 @@ impl Clock {
 impl State for Clock {
     type Shared = ();
     type Want = Ticks;
-    type Got = ();
+    /// What this clock showed then. It's no earlier than the deadline.
+    type Got = Ticks;
     const NAME: &'static str = "the clock";
+    const TELLS_THE_TIME: bool = true;
     fn ready(&self, _: &(), deadline: &Ticks) -> bool {
         self.now >= *deadline
     }
-    fn take(&mut self, _: &(), _: &Ticks) {}
+    fn take(&mut self, _: &(), _: &Ticks) -> Ticks {
+        self.now
+    }
 }
 pub type Timers<P> = Gate<Clock, TimerL, P>;
 impl<P: Platform> Waiting<Clock, TimerL, P> {
@@ -1705,7 +1716,56 @@ impl<P: Platform> Waiting<Clock, TimerL, P> {
         Some(unsafe { first.waiter().1 })
     }
 }
+/// An object that waits for a time, such as a timer whose end lets others go or runs a handler.
+///
+/// Programs may hear of that time from it, or see that it's over without any wait. So [`Self::owed`] hears of it first, and only then is the
+/// object told. No page with the time is behind what the object says after that.
+///
+/// **The rule: it goes by the `now` that it's given, and by no counter of its own.** That moment is noted. The object may have been set again
+/// since the clock called, so it compares its present time with `now`. If it read a counter itself, a late call for its old time could tell
+/// of the new one, and nobody has noted that yet. A late call is no loss, because the new time has a call of its own.
+pub trait Timed: Send + Sync + Sized + 'static {
+    type P: Platform;
+    /// As [`Observer::Ref`].
+    type Ref: Keep<Self>;
+    /// Of the container whose programs hear of this time. `None` if no program ever does.
+    fn owed(&self) -> Option<&Owed<Self::P>>;
+    /// As [`Observer::granted`]. `now` is noted.
+    fn time_is_over(this: &Self::Ref, at: &mut At<'_, Drain>, now: Ticks);
+}
+impl<O: Timed> Observer<Clock> for O {
+    type Ref = O::Ref;
+    fn granted(this: &O::Ref, at: &mut At<'_, Drain>, now: Ticks) {
+        let owed = this.owed().filter(|_| !wrong!(ATimerSaysNothing));
+        if wrong!(ATimerNotesTooLate) {
+            O::time_is_over(this, at, now);
+            return owed.map_or((), |owed| owed.has_come(now));
+        }
+        if let Some(owed) = owed {
+            owed.has_come(now)
+        }
+        O::time_is_over(this, at, now)
+    }
+}
+/// Whoever waits for a time itself would hear that it has come, and nobody would note that: [`Owed`].
+const fn no_clock<T: State>() {
+    check(
+        !T::TELLS_THE_TIME,
+        "a thread waits for a time with a deadline, and an object with `enrol_timer`",
+    )
+}
 impl<P: Platform> Timers<P> {
+    /// As [`Gate::enrol`], for a time. Whoever takes the object back with [`Gate::withdraw`], and hears that its time was over, tells nobody
+    /// so.
+    pub fn enrol_timer<O: Timed<P = P>, H: Level>(
+        &self,
+        at: &mut At<'_, H>,
+        owner: &O::Ref,
+        node: fn(&O) -> &Node<Clock, TimerL, P>,
+        deadline: Ticks,
+    ) {
+        node(owner).enrol::<O, H>(at, owner.clone(), self, deadline)
+    }
     /// Does anybody wait for a time here? For whoever holds the one lock under every spinlock, and has to know that of another CPU's
     /// clock. It's true until that lock opens.
     ///
@@ -1900,6 +1960,15 @@ fn goes_on<H: MaySleep, P: Platform, G>(
     end(me, won, deadline)
 }
 
+/// Its time is over. It notes that before anybody hears of it, or its page with the time could be behind: [`Owed`]. If something else has ended
+/// the wait at the same moment, it hears nothing of a time, and has nothing to note.
+fn timed_out<P: Platform>(me: &Current<'_, P>, deadline: Option<Ticks>) -> Ended {
+    let deadline = must(deadline, "I3: timed out without a deadline");
+    if !wrong!(WhoTimesOutSaysNothing) {
+        me.has_come(deadline)
+    }
+    Ended::TimedOut
+}
 /// Every queue has been left. Says how the wait ended.
 fn end<P: Platform, R>(
     me: &Current<'_, P>,
@@ -1913,10 +1982,7 @@ fn end<P: Platform, R>(
     );
     match won {
         Source::Gate => Ok(must(got, "I3: a gate won, but left no result")),
-        Source::Clock => {
-            check(deadline.is_some(), "I3: timed out without a deadline");
-            Err(Ended::TimedOut)
-        }
+        Source::Clock => Err(timed_out(me, deadline)),
         Source::Alert => {
             check(due.any(), "I3: an alert won, but none is due");
             Err(Ended::by(due))
@@ -1935,6 +2001,7 @@ pub struct Watch<'g, T: State, L: Spin, P: Platform> {
 impl<'g, T: State, L: Spin, P: Platform> Watch<'g, T, L, P> {
     pub fn new(gate: &'g Gate<T, L, P>, _: &Current<'g, P>, want: T::Want) -> Self {
         const {
+            no_clock::<T>();
             has_no_line::<T>();
             check(
                 !T::FIFO && !T::SORTED,

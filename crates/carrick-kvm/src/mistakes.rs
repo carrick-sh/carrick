@@ -77,4 +77,7 @@ carrick_wire::mistakes! {
     /// Whoever looks starts the second again that a CPU may be refused. So a machine that never gets in never ends.
     ALookEndsTheRefusals => ["carrick-kvm cpu::tests::looks_dont_keep_a_refused_cpu_alive"
         says "refused 2000 times"] only_on "x86_64";
+    /// A CPU gives up although looks came between, and says only how often it was refused. That reads as if it had been in a row.
+    WhatCameBetweenIsUnsaid => ["carrick-kvm cpu::tests::looks_dont_keep_a_refused_cpu_alive"
+        says "it wasn't in a row"] only_on "x86_64";
 }

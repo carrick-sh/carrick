@@ -30,12 +30,15 @@ fn main() -> ExitCode {
 
 fn build() -> Result<(), String> {
     let cpu = var("CARGO_CFG_TARGET_ARCH")?;
-    // The flags are those of `.cargo/config.toml`, where Arm's reason stands.
+    // The flags are those of `.cargo/config.toml`, where the reasons stand.
     let (target, flags) = match &*cpu {
-        "x86_64" => ("x86_64-unknown-none", &[][..]),
+        "x86_64" => (
+            "x86_64-unknown-none",
+            &["-C", "force-unwind-tables=yes"][..],
+        ),
         "aarch64" => (
             "aarch64-unknown-none-softfloat",
-            &["-C", "target-feature=+lse"][..],
+            &["-C", "target-feature=+lse", "-C", "force-unwind-tables=yes"][..],
         ),
         _ => return Err(format!("Carrick has no kernel for {cpu}")),
     };

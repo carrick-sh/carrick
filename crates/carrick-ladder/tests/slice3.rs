@@ -18,7 +18,7 @@ use carrick_ladder::{
     native::{Conversation, Linux, NativeRecord, RunDigest, compare_run, early_record_of},
     packed::ForCarrick,
     programs::{Case, Input, TargetArch},
-    run::status,
+    run::{ANSWERS, gives_up, status},
 };
 use carrick_wire::Count;
 use std::{
@@ -62,14 +62,17 @@ fn alone_in_a_machine(
     let (tell, ended) = channel();
     let waits = thread::spawn(move || tell.send(running.wait_with_output()));
     let Ok(output) = ended.recv_timeout(hangs_after(case, RunsOn::HERE)) else {
-        return Err(format!("it hasn't ended\n{}", machine.give_up()));
+        return Err(format!(
+            "it hasn't ended\n{}",
+            machine.give_up(ANSWERS.time())
+        ));
     };
     waits.join().expect("it has told us").expect("we listen");
-    let mut output = output.expect("it runs");
+    let mut output = output.map_err(|why| gives_up(&why))?;
     if let Some(talk) = talk {
         output.stdout.bytes = talk.join().expect("it listens").expect("a pipe");
     }
-    let counts = machine.shutdown_counted(Duration::ZERO);
+    let counts = machine.shutdown_counted(Duration::ZERO, ANSWERS.time());
     Ok((output, counts.expect("every CPU halts")))
 }
 /// How many frames, pieces of the heap and kernel stacks are still out in the end.
@@ -176,7 +179,7 @@ fn restarts_is_right(rounds: u32) {
                 let Ok(output) = ended.recv_timeout(HANGS) else {
                     panic!(
                         "round {round} on {cpus} CPUs hasn't ended\n{}",
-                        machine.give_up()
+                        machine.give_up(ANSWERS.time())
                     )
                 };
                 waits.join().expect("it has told us").expect("we listen");
@@ -194,7 +197,7 @@ fn restarts_is_right(rounds: u32) {
                 "{rounds} of {rounds} rounds on {cpus} CPUs are as on Linux, in {:.1?}",
                 begin.elapsed()
             );
-            let counts = machine.shutdown_counted(Duration::ZERO);
+            let counts = machine.shutdown_counted(Duration::ZERO, ANSWERS.time());
             assert_eq!(
                 left(&counts.expect("every CPU halts")),
                 [0; 3],

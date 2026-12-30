@@ -18,6 +18,7 @@ use carrick_ladder::{
     hosted::{File, linux_files, stop},
 };
 use carrick_linux_abi::{Aarch64, Features, FromAnyArg, Limit, Rlimit, X86_64, x86_64::*};
+use carrick_mem::Bytes;
 use carrick_wire::bytes_of;
 use std::{string::ToString, vec::Vec};
 
@@ -576,7 +577,8 @@ fn an_open_file_knows_its_flags() {
 fn a_failed_open_leaves_no_number_behind() {
     use crate::Linux;
     use carrick_kernel::{
-        AllIdle, Cx, Exiting, Finding, Launch, Personality, Real, Roles, ThreadRole, Trouble, run,
+        AllIdle, Cx, Exiting, Finding, Launch, Named, Personality, Real, Roles, ThreadRole,
+        Trouble, run,
     };
     use carrick_ladder::{
         fake_cpu::FakeCpu,
@@ -603,10 +605,10 @@ fn a_failed_open_leaves_no_number_behind() {
     impl carrick_mem::Pooled for ShortThread {
         fn last(&mut self, _: &mut At<'_, Drain>) {}
     }
+    impl Named for ShortOpen {
+        const NAME: PersonalityName = LINUX;
+    }
     impl Personality<Real<FakeCpu>> for ShortOpen {
-        fn name(&self) -> PersonalityName {
-            LINUX
-        }
         fn admit(
             &'static self,
             at: &mut At<'_, Top>,
@@ -625,9 +627,9 @@ fn a_failed_open_leaves_no_number_behind() {
         fn load(
             &self,
             cx: &mut Cx<'_, Real<FakeCpu>>,
-            what: &Launch<Real<FakeCpu>>,
+            payload: &Bytes<Real<FakeCpu>>,
         ) -> Result<(), StartError> {
-            self.0.load(cx, what)
+            self.0.load(cx, payload)
         }
         fn syscall(&self, cx: &mut Cx<'_, Real<FakeCpu>>, imm: u16) {
             let is_open = cx.regs().number() == SYS_OPEN;

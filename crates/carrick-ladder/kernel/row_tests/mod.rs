@@ -10,8 +10,9 @@ use carrick_cpu_arm64::note;
 #[cfg(target_arch = "x86_64")]
 use carrick_cpu_x86::note;
 use carrick_kernel::{
-    AllIdle, Ask, Cx, Exiting, Finding, Kernel, Kill, Kinds, LastOut, Launch, Personality, Process,
-    ProcessRole, Real, Roles, StallReport, Thread, ThreadRole, Trouble, panicked, run_with,
+    AllIdle, Ask, Cx, Exiting, Finding, Kernel, Kill, Kinds, LastOut, Launch, Named, Personality,
+    Process, ProcessRole, Real, Roles, StallReport, Thread, ThreadRole, Trouble, panicked,
+    run_with,
 };
 use carrick_ladder::{
     barrier::Barrier,
@@ -19,10 +20,10 @@ use carrick_ladder::{
     one_each::Cpu,
     toy::{TOY, Toy, load_code},
 };
-use carrick_mem::{Bytes, NoMemory, Pool, Pooled, Ref, Sys, as_dyn};
+use carrick_mem::{Bytes, Pool, Pooled, Ref, Sys, TakeError, as_dyn};
 use carrick_sync::{
     Alert, Alerts, At, Clock, Current, Drain, Ended, Gate, Keep, Law, Level, Locked, Node, ObjectL,
-    Observer, Platform, SpinLock, State, Ticks, TimerL, Timers, Top, Until,
+    Owed, Platform, SpinLock, State, Ticks, Timed, TimerL, Timers, Top, Until,
 };
 use carrick_wire::{
     BootRecord, Count, Cursor, ElfNote, End, Event, How, PersonalityName, StartError, TraceRing,
@@ -77,7 +78,7 @@ fn kernel_main(record: &'static BootRecord, cpu: CpuId) -> ! {
     }
     run_with::<Cpu>(record, cpu, add, first, quiet)
 }
-fn add(kinds: &mut Kinds<Machine>, at: &mut At<'_, Top>) -> Result<(), NoMemory> {
+fn add(kinds: &mut Kinds<Machine>, at: &mut At<'_, Top>) -> Result<(), TakeError> {
     let turn = Machine::memory().keep(at, Gate::new(Turn(0, None, None)))?;
     TURN.store(ptr::from_ref(turn).cast_mut(), Relaxed);
     let bells = Pool::listed::<Machine, _>(at)?;
@@ -241,12 +242,11 @@ impl Row<'_, '_, '_> {
         payload: &[u8],
     ) -> Result<Ref<Process<Machine>>, StartError> {
         let what = Launch {
-            personality,
             payload: Bytes::new(self.at, payload)?.share(self.at)?,
             stdio: [None, None, None],
             image: None,
         };
-        self.kernel.launch(self.at, what)
+        self.kernel.launch(self.at, personality, what)
     }
     /// Launches toy programs, and says how each has ended.
     fn toys<const N: usize>(&mut self, all: [&[u8]; N]) -> [End; N] {
@@ -349,6 +349,18 @@ impl Row<'_, '_, '_> {
 const RING: Alert = Alert::new(1);
 /// Its role takes note, and waits for something that never comes.
 const SLEEP: Alert = Alert::new(2);
+/// How long a program of [`Does::Calls`] waits, once it has its turn, before it ends itself.
+static EXITS_LATER: AtomicI32 = AtomicI32::new(0);
+/// Which program of [`Does::Calls`] stays in its call until this says [`NOBODY_STAYS`]. Its thread hasn't left yet by then, so whoever ends the
+/// process meanwhile could still change how.
+static WHO_STAYS: AtomicU32 = AtomicU32::new(NOBODY_STAYS);
+const NOBODY_STAYS: u32 = 0;
+const WHO_EXITS: u32 = 1;
+const WHO_DOESNT: u32 = 2;
+/// It has its turn, and exits only after its stay.
+const WHO_IS_ABOUT_TO: u32 = 3;
+/// One stays.
+static HAS_STAYED: AtomicBool = AtomicBool::new(false);
 /// The program of [`Does::Listen`] may still make calls.
 static GOES_ON: AtomicBool = AtomicBool::new(true);
 const WELL: End = End {
@@ -409,11 +421,15 @@ fn new_bell(at: &mut At<'_, Top>, pool: &'static Pool<Bell>, gives_turn: bool) -
 }
 fn ring_at(at: &mut At<'_, Top>, bell: &Ref<Bell>, clock: &'static Timers<Machine>, when: Ticks) {
     bell.clock.store(ptr::from_ref(clock).cast_mut(), Relaxed);
-    clock.enrol(at, bell, |bell: &Bell| &bell.node, when)
+    clock.enrol_timer(at, bell, |bell: &Bell| &bell.node, when)
 }
-impl Observer<Clock> for Bell {
+impl Timed for Bell {
+    type P = Machine;
     type Ref = Ref<Bell>;
-    fn granted(bell: &Ref<Bell>, at: &mut At<'_, Drain>, (): ()) {
+    fn owed(&self) -> Option<&Owed<Machine>> {
+        None
+    }
+    fn time_is_over(bell: &Ref<Bell>, at: &mut At<'_, Drain>, _: Ticks) {
         RANG.store(true, Relaxed);
         if HOLDS.load(Relaxed) {
             IS_HELD.store(true, Release);
@@ -748,6 +764,10 @@ impl Pooled for Mark {
     }
 }
 
+/// This CPU will answer nobody for a while. So whatever free memory it has goes to all.
+fn keeps_no_memory(cx: &mut Cx<'_, Machine>) {
+    let _ = Machine::memory().frames.empty_pocket(&mut cx.at.lend());
+}
 /// Keeps this CPU until another one has done something.
 fn spin_until(done: impl FnMut() -> bool) {
     spin_until_or(ONE_WAITS, done)
@@ -798,7 +818,7 @@ impl Rows {
             marks: Pool::new::<Machine>(),
         }
     }
-    fn role(&'static self, at: &mut At<'_, Top>, does: Does, step: u32) -> Result<Role, NoMemory> {
+    fn role(&'static self, at: &mut At<'_, Top>, does: Does, step: u32) -> Result<Role, TakeError> {
         let marked = matches!(does, Does::EndInOrder);
         let mark = marked.then(|| Ref::new(at, &self.marks, Mark(step)));
         let rings = if let Does::SetsATime(when) | Does::SetsItsEnd(when) = does {
@@ -814,10 +834,10 @@ impl Rows {
         Ok(Role { keeps, rings })
     }
 }
+impl Named for Rows {
+    const NAME: PersonalityName = ROW;
+}
 impl Personality<Machine> for Rows {
-    fn name(&self) -> PersonalityName {
-        ROW
-    }
     fn admit(
         &'static self,
         at: &mut At<'_, Top>,
@@ -956,8 +976,8 @@ impl Pooled for Role {
 }
 impl ThreadRole<Machine> for Role {
     /// A program that has done all it does here says that it never loaded.
-    fn load(&self, cx: &mut Cx<'_, Machine>, what: &Launch<Machine>) -> Result<(), StartError> {
-        match Does::read(&what.payload) {
+    fn load(&self, cx: &mut Cx<'_, Machine>, payload: &Bytes<Machine>) -> Result<(), StartError> {
+        match Does::read(payload) {
             Does::Meet => {
                 MET_ON[Cpu::cpu().id.0 as usize].store(cx.thread().id().0, Relaxed);
                 meet()
@@ -980,6 +1000,7 @@ impl ThreadRole<Machine> for Role {
             Does::PassAwake(who, times) => (0..times).for_each(|_| self.pass_awake(cx, who)),
             Does::SleepOnce => self.sleep_once(cx)?,
             Does::KeepsACpu => {
+                keeps_no_memory(cx);
                 IS_KEPT.store(true, Release);
                 spin_until(|| !KEEPS.load(Acquire) || RUNS_ON.load(Acquire) != NOWHERE)
             }
@@ -1081,8 +1102,20 @@ impl ThreadRole<Machine> for Role {
         if RUNS_ON.swap(here, Release) == NOWHERE {
             Cpu::alarm(Some(Cpu::now()))
         }
-        if turn().try_now(&mut cx.at, &0).is_some() {
-            cx.end_process(SEVEN)
+        let exits = turn().try_now(&mut cx.at, &0).is_some();
+        let stays = |who| {
+            if WHO_STAYS.load(Acquire) == who {
+                HAS_STAYED.store(true, Release);
+                spin_until(|| WHO_STAYS.load(Acquire) == NOBODY_STAYS)
+            }
+        };
+        if exits {
+            stays(WHO_IS_ABOUT_TO);
+            loiter(EXITS_LATER.load(Relaxed));
+            cx.end_process(SEVEN);
+            stays(WHO_EXITS)
+        } else {
+            stays(WHO_DOESNT)
         }
     }
     fn trouble(&self, _: &mut Cx<'_, Machine>, _: Trouble) {

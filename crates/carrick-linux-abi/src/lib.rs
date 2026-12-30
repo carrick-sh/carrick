@@ -26,6 +26,7 @@ mod call;
 mod clock;
 mod clone;
 mod errno;
+mod eventfd;
 mod fd;
 #[deny(
     missing_docs,
@@ -69,6 +70,7 @@ pub use clone::{
     NotAsked,
 };
 pub use errno::{Errno, Refusal, or};
+pub use eventfd::{EventCount, EventFdFlags, FirstCount};
 pub use fd::{
     Access, CloseOnExec, CloseRangeFlags, Dup3Flags, Fd, FdRange, FdWord, FileCommand, OpenFlag,
     OpenFlags, PipeFlags, PipeSize,
@@ -77,7 +79,7 @@ pub use features::{Entry, Feature, Features, Flag, MissingNeed, Numbered};
 pub use file_system::{FileSystem, FileSystemKind, Statfs};
 pub use frame::{
     AltstackBounds, AltstackRestoreCheck, BadFrame, ChosenStack, FpsimdOffset, FrameBuf,
-    FramePlaces, FrameView, HandlerEntry, RegVal, RestorerPolicy, StackChoice, WayBack,
+    FramePlaces, FrameView, HandlerEntry, LastFault, RegVal, RestorerPolicy, StackChoice, WayBack,
     choose_stack,
 };
 pub use futex::{
@@ -110,7 +112,7 @@ pub use script::Script;
 pub use signal::{Does, MaskChange, Signal, SignalSet};
 pub use socket::{SocketFamily, SocketKind};
 pub use stack::{Aux, AuxKey, BEHIND, CpuCan, Ends, FirstStack};
-pub use status::{BadEnd, ExitCode, Status, WaitStatus};
+pub use status::{BadEnd, ChildDid, ExitCode, Status, WaitStatus};
 pub use usage::{InUse, Rusage, WhoseUsage};
 
 /// What every container is called, until there are UTS namespaces. uname(2) and an image's `/etc/hostname` say the same.

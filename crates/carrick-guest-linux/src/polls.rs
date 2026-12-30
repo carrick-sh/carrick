@@ -9,20 +9,20 @@ use crate::{
     LengthOf, PlaceOrNull, PollList,
     args::{NotYet, tell_what_poll_found},
     arguments,
-    descriptors::{OpenFile, What},
+    descriptors::{Files, OpenFile, What},
+    eventfd,
     linux::{Early, LinuxThread},
-    long_list::LongList,
+    long_list::{LongList, held_for},
     signal::{self, Cut},
 };
-use carrick_arch::Pages;
 use carrick_kernel::{Cx, Moment};
 use carrick_linux_abi::{
     Answer, Errno, Fd, Patience, PollEvent, PollEvents, PollFd, ReadyCount, SignalSet, TimeSpec,
 };
-use carrick_mem::{Held, Pinned, Ref, Sys};
-use carrick_sync::{Current, Either, Ended, Until, Watched, wait_any_of};
+use carrick_mem::{Pinned, Ref, Sys};
+use carrick_sync::{At, Current, Either, Ended, Top, Until, WatchSet, Watched, wait_any_of};
 use carrick_wire::wrong;
-use core::time::Duration;
+use core::{pin::Pin, time::Duration};
 
 arguments! {
     pub(crate) struct PollArgs {
@@ -127,14 +127,14 @@ impl HowLong {
     fn from_now<S: Sys>(cx: &Cx<'_, S>, patience: Patience) -> HowLong {
         match patience {
             Patience::None => HowLong::NotAtAll,
-            Patience::For(time) => HowLong::Until(cx.kernel().moment_after(time)),
+            Patience::For(time) => HowLong::Until(cx.moment_after(time)),
             Patience::Forever => HowLong::Forever,
         }
     }
     /// What is left of it now.
     fn is_left<S: Sys>(self, cx: &Cx<'_, S>) -> Duration {
         match self {
-            HowLong::Until(then) => cx.kernel().left_until(then).unwrap_or_default(),
+            HowLong::Until(then) => cx.left_until(then).unwrap_or_default(),
             HowLong::NotAtAll | HowLong::Forever => Duration::ZERO,
         }
     }
@@ -144,8 +144,6 @@ impl HowLong {
 trait Asks<S: Sys> {
     /// Goes through all of it, and keeps what `each` finds about a descriptor and what counts for that. Says for how many something is there.
     fn each(&mut self, cx: &mut Cx<'_, S>, each: &mut Each<'_, S>) -> Result<ReadyCount, Early>;
-    /// So many frames the kernel has for it.
-    fn pages(&self) -> Pages;
 }
 type Each<'a, S> = dyn FnMut(&mut Cx<'_, S>, Fd, PollEvents) -> Result<PollEvents, Early> + 'a;
 impl<S: Sys> Asks<S> for LongList<PollFd, S> {
@@ -170,9 +168,6 @@ impl<S: Sys> Asks<S> for LongList<PollFd, S> {
         })?;
         Ok(ReadyCount(ready))
     }
-    fn pages(&self) -> Pages {
-        LongList::pages(self)
-    }
 }
 
 /// Whether something is there now, and otherwise sleeps until something comes, for as long as the caller may wait.
@@ -194,7 +189,7 @@ fn answers<S: Sys>(
         return Ok(ready);
     }
     let ends = match how_long {
-        HowLong::NotAtAll => Some(cx.kernel().moment_after(Duration::ZERO)),
+        HowLong::NotAtAll => Some(cx.moment_after(Duration::ZERO)),
         HowLong::Until(then) => Some(then),
         HowLong::Forever => None,
     };
@@ -207,10 +202,21 @@ fn answers<S: Sys>(
     let mut meanwhile = meanwhile.filter(|_| !wrong!(APollForgetsItsMask));
     let has_a_set = meanwhile.is_some();
     let end = loop {
-        let slept = match sleeps(cx, me, asked, lines, until, &mut meanwhile) {
+        let slept = match how_long {
+            HowLong::NotAtAll if !wrong!(AMereLookSleeps) => {
+                rests(cx, me, &NoGate, until, &mut meanwhile)
+            }
+            HowLong::NotAtAll | HowLong::Until(_) | HowLong::Forever => {
+                sleeps(cx, me, asked, lines, until, &mut meanwhile)
+            }
+        };
+        let slept = match slept {
             Ok(slept) => slept,
             Err(why) => break Err(why),
         };
+        if slept == Slept::UntilTheTimeWasOver && wrong!(WhoeverIsLateFindsNothing) {
+            break Ok(ReadyCount(0));
+        }
         match look(cx, me, asked) {
             Ok((ReadyCount(0), _))
                 if slept == Slept::UntilSomethingCame && !wrong!(AWakeIsAnAnswer) => {}
@@ -219,7 +225,12 @@ fn answers<S: Sys>(
         }
     };
     // It's gone once the thread holds it back.
-    if has_a_set && meanwhile.is_none() {
+    let stays = match end {
+        Ok(_) => wrong!(ATimeOutKeepsTheSet),
+        Err(Early::Refused(Errno::ENOMEM)) => wrong!(NoMemoryKeepsTheSet),
+        Err(_) => false,
+    };
+    if has_a_set && meanwhile.is_none() && !stays {
         let thread = cx.thread();
         me.signals().wakes(&mut cx.at, thread)
     }
@@ -252,7 +263,7 @@ enum Slept {
 /// Sleeps at the gate of each file until one has something of what counts for it. The files stay open meanwhile, whoever closes their
 /// descriptors.
 ///
-/// It takes `meanwhile` out once the thread holds that back.
+/// As for [`rests`], `meanwhile` is empty after that.
 ///
 /// Bare: `lines` is how many descriptors there are at most.
 fn sleeps<S: Sys>(
@@ -264,48 +275,107 @@ fn sleeps<S: Sys>(
     meanwhile: &mut Option<SignalSet>,
 ) -> Result<Slept, Early> {
     // All that has a gate for this.
-    let mut files = Pinned::<(Ref<OpenFile<S>>, PollEvents), S>::with_room_for(lines);
+    let mut files = Kepts::<S>::with_room_for(lines, held_for(cx));
     let mut has_changed = false;
-    asked.each(cx, &mut |cx, fd, counts| {
-        let Ok(file) = me.process.files.open.get(&mut cx.at, fd) else {
-            has_changed = true;
-            return Ok(PollEvents::NONE);
-        };
-        if watch(&file, &cx.me, counts)?.is_some() {
-            let added = files.push(&mut cx.at, (file, counts));
-            added.or(Err(Errno::ENOMEM))?
+    let all = asked.each(cx, &mut |cx, fd, counts| {
+        let open = &me.process.files.open;
+        match keeps(&mut cx.at, &cx.me, open, &mut files, (fd, counts))? {
+            Kept::Open => {}
+            Kept::HasGone => has_changed = true,
         }
         Ok(PollEvents::NONE)
-    })?;
-    if has_changed {
-        return Ok(Slept::UntilSomethingCame);
+    });
+    let slept = match all {
+        Err(why) => Err(why),
+        Ok(_) if has_changed => Ok(Slept::UntilSomethingCame),
+        Ok(_) => sleeps_at(cx, me, &files, until, meanwhile),
+    };
+    files.goes(&mut cx.at);
+    slept
+}
+enum Kept {
+    Open,
+    /// Somebody has closed it since the look. Nobody would hear of it in a sleep.
+    HasGone,
+}
+type Kepts<S> = Pinned<(Ref<OpenFile<S>>, PollEvents), S>;
+/// Keeps the file of one line for the sleep, if anything of it can come.
+fn keeps<S: Sys>(
+    at: &mut At<'_, Top>,
+    me: &Current<'_, S>,
+    open: &Files<S>,
+    files: &mut Kepts<S>,
+    (fd, counts): (Fd, PollEvents),
+) -> Result<Kept, Early> {
+    let Ok(file) = open.get(at, fd) else {
+        return Ok(if wrong!(WhatIsClosedIsForgotten) {
+            Kept::Open
+        } else {
+            Kept::HasGone
+        });
+    };
+    if watch(&file, me, counts)?.is_some() {
+        files.push(at, (file, counts))?
     }
-    let mut watches = Pinned::with_room_for(files.len());
+    Ok(Kept::Open)
+}
+/// The same with the files in its hand.
+fn sleeps_at<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    files: &Kepts<S>,
+    until: Until,
+    meanwhile: &mut Option<SignalSet>,
+) -> Result<Slept, Early> {
+    if wrong!(APollMindsItsFlag)
+        && let Some(one) = files.get(0)
+        && one.0.waits(&mut cx.at).is_none()
+    {
+        return Ok(Slept::UntilTheTimeWasOver);
+    }
+    let mut watches = Pinned::with_room_for(files.len(), held_for(cx));
     let mut nth = 0usize;
-    while let Some(one) = files.get(nth) {
+    let all = loop {
+        let Some(one) = files.get(nth) else {
+            break Ok(());
+        };
         let (file, counts) = one.get_ref();
-        if wrong!(APollMindsItsFlag) && file.waits(&mut cx.at).is_none() {
-            return Ok(Slept::UntilTheTimeWasOver);
-        }
-        if let Some(watch) = watch(file, &cx.me, *counts)? {
-            let added = watches.push(&mut cx.at, watch);
-            added.or(Err(Errno::ENOMEM))?
-        }
+        let added = match watch(file, &cx.me, *counts) {
+            Ok(Some(watch)) => watches.push(&mut cx.at, watch).map_err(Early::from),
+            Ok(None) => Ok(()),
+            Err(why) => Err(why),
+        };
         nth = nth.saturating_add(1);
-        if nth.is_multiple_of(A_FEW) {
-            cx.breathe()?
+        let goes_on = match added {
+            Ok(()) if nth.is_multiple_of(A_FEW) => cx.breathe().map_err(Early::from),
+            Ok(()) | Err(_) => added,
+        };
+        if goes_on.is_err() {
+            break goes_on;
         }
+    };
+    let slept = all.and_then(|()| rests(cx, me, &watches, until, meanwhile));
+    watches.goes(&mut cx.at);
+    slept
+}
+/// Nothing that could come. Whoever only looks may hear a signal, and that's all.
+struct NoGate;
+impl<S: Sys> WatchSet<S> for NoGate {
+    fn nth(&self, _: usize) -> Option<Pin<&dyn Watched<S>>> {
+        None
     }
-    // How long the list is, is up to the program. So it pays for it.
-    let mut held = Held::nothing(cx.process().container().tally().clone());
-    if !wrong!(ALongWaitIsFree) {
-        held.more(asked.pages());
-        held.more(files.pages());
-        held.more(watches.pages());
-    }
+}
+/// Sleeps until one of these comes. It takes `meanwhile` out once the thread holds that back.
+fn rests<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    watches: &dyn WatchSet<S>,
+    until: Until,
+    meanwhile: &mut Option<SignalSet>,
+) -> Result<Slept, Early> {
     if let Some(these) = meanwhile.take() {
         let thread = cx.thread();
-        me.signals().suspends(&mut cx.at, these, thread)?
+        me.signals().suspends(&mut cx.at, these, thread)
     }
     let cut = if wrong!(APollIsMadeAgain) {
         Cut::Restarts
@@ -313,7 +383,7 @@ fn sleeps<S: Sys>(
         Cut::Interrupted
     };
     signal::waits(cx, me, cut, |cx| {
-        match wait_any_of(&mut cx.at, &cx.me, &watches, until) {
+        match wait_any_of(&mut cx.at, &cx.me, watches, until) {
             Ok(_) => Ok(Slept::UntilSomethingCame),
             Err(Ended::TimedOut) => Ok(Slept::UntilTheTimeWasOver),
             Err(why) => Err(why.into()),
@@ -321,8 +391,6 @@ fn sleeps<S: Sys>(
     })
 }
 /// So many files, and then others may have the CPU.
-///
-/// Bare: a count.
 const A_FEW: usize = 64;
 /// The gate at which a thread hears that something of what counts for a file has come. `None` if nothing of it ever comes: a file of an image
 /// has all that it will ever have.
@@ -337,10 +405,12 @@ fn watch<'a, S: Sys>(
     Ok(match file.what() {
         What::Reading(end) => end.watch(me, counts).map(Either::This),
         What::Writing(end) => end.watch(me, counts).map(Either::This),
+        What::Counter(counter) => (eventfd::to_see(counts))
+            .map(|sees| Either::That(Either::That(counter.watch(me, sees)))),
         What::Input(from)
             if bytes.only(counts) != PollEvents::NONE || wrong!(AnyPollOfAnInputWaits) =>
         {
-            Some(Either::That(from.watch_for_bytes(me)))
+            Some(Either::That(Either::This(from.watch_for_bytes(me))))
         }
         // Nobody hears of an input's end before its bytes are read, so whoever asks for nothing else could sleep for ever. And nobody has
         // written yet how to wait for an output.
@@ -377,5 +447,70 @@ mod the_time_goes_back {
             let _ = back.put(cx, left);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    extern crate std;
+
+    use super::{Files, Kept, Kepts, keeps};
+    use crate::{
+        descriptors::{Numbers, OpenFile, What},
+        pipe::Pipes,
+    };
+    use carrick_ladder::{
+        alone::alone,
+        fake_cpu::{Fake, Setup},
+        one_each::own_errands,
+    };
+    use carrick_linux_abi::{Access, CloseOnExec, Fd, Limit, PollEvent};
+    use carrick_mem::{Held, Pool, Ref, Tally};
+
+    /// Somebody closes a descriptor after a `poll` has looked at it, and before it sleeps. In between a `poll` with a long list gives way.
+    /// Without that line it would sleep on, maybe for ever. So it hears of it, and looks again.
+    #[test]
+    fn a_descriptor_goes_before_the_sleep() {
+        let setup = Setup {
+            cpus: 1,
+            ram: 8 << 20,
+            drain: own_errands,
+        };
+        alone("polls::tests::a_descriptor_goes_before_the_sleep", || {
+            _ = Fake::run(setup, |_, at, me| {
+                let (pipes, pool) = (Pipes::<Fake>::default(), Pool::new::<Fake>());
+                let (pipes, pool) = (
+                    std::boxed::Box::leak(std::boxed::Box::new(pipes)),
+                    std::boxed::Box::leak(std::boxed::Box::new(pool)),
+                );
+                let tally = Tally::new(at).expect("there is memory");
+                let (reading, writing) = pipes.open(at, &tally).expect("there is memory");
+                let open = Files::new();
+                let numbers = Numbers {
+                    from: Fd::STDIN,
+                    below: Limit(16),
+                };
+                let file = OpenFile::new(What::Reading(reading), Access::Read);
+                let file = Ref::new(at, pool, file).expect("there is memory");
+                let fd = open.open(at, file, numbers, CloseOnExec(false));
+                let fd = fd.expect("there is room");
+                let held = Held::nothing(tally.clone());
+                let mut files = Kepts::<Fake>::with_room_for(2, held);
+                // These two come unasked.
+                let counts = PollEvent::IN.with(PollEvent::ERR).with(PollEvent::HUP);
+                let line = (fd, counts);
+                let mut keeps = |at: &mut _| {
+                    let kept = keeps(at, me, &open, &mut files, line);
+                    matches!(kept, Ok(Kept::HasGone))
+                };
+                assert!(!keeps(at), "it's open");
+                open.close(at, fd).expect("it's open");
+                assert!(keeps(at), "nobody hears that it has gone");
+                files.goes(at);
+                writing.close(&mut at.lend());
+                drop((writing, open, tally));
+                own_errands(&mut at.lend())
+            })
+        })
     }
 }

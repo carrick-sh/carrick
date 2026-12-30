@@ -29,6 +29,8 @@ pub enum Step {
     Keep(u64),
     /// Reads that. It goes where a call's answer would.
     Kept,
+    /// Writes the last answer there, or what the last `Load` has read.
+    Save(u64),
 }
 /// What a step begins with. A call's number is added to the first one.
 const CALL: u64 = 1 << 62;
@@ -38,6 +40,7 @@ const REPEAT: u64 = LOAD + 2;
 const UNTIL: u64 = LOAD + 3;
 const KEEP: u64 = LOAD + 4;
 const KEPT: u64 = LOAD + 5;
+const SAVE: u64 = LOAD + 6;
 impl Step {
     /// How many bytes a step has.
     pub const LEN: u64 = 24;
@@ -54,6 +57,7 @@ impl Step {
             Step::Until { back, n } => [UNTIL, back, n],
             Step::Keep(what) => [KEEP, what, 0],
             Step::Kept => [KEPT, 0, 0],
+            Step::Save(at) => [SAVE, at, 0],
         }
     }
     /// `None` if nobody would write it so.
@@ -66,6 +70,7 @@ impl Step {
             [UNTIL, back, n] => Step::Until { back, n },
             [KEEP, what, 0] => Step::Keep(what),
             [KEPT, 0, 0] => Step::Kept,
+            [SAVE, at, 0] => Step::Save(at),
             _ => return None,
         })
     }
@@ -92,6 +97,21 @@ impl UserRegs for FakeRegs {
     fn pc(&self) -> u64 {
         self.pc
     }
+    fn sp(&self) -> u64 {
+        self.sp
+    }
+    fn call_words(&self) -> (u64, [u64; 6]) {
+        (self.call[0], [self.call[1], self.call[2], 0, 0, 0, 0])
+    }
+}
+
+impl carrick_toy::ToyRegs for FakeRegs {
+    fn call(&self) -> [u64; 3] {
+        self.call
+    }
+    fn answer(&mut self, value: u64) {
+        self.call[0] = value
+    }
 }
 
 /// The one register that a trap leaves as it is, as a real CPU leaves its vector registers and thread pointers.
@@ -109,6 +129,29 @@ pub(super) fn load_extra(from: &FakeExtra) {
     machine().cpu(here()).extra.store(from.0, Relaxed)
 }
 
+/// What an x86-64 would say of it: its programs make that CPU's calls too, and its handlers get that CPU's frames.
+pub(super) fn cause_of(trap: Trap) -> Cause {
+    let page_fault = |access| match access {
+        Access::Read => (14, 4),
+        Access::Write => (14, 6),
+        Access::Execute => (14, 0x14),
+    };
+    let (number, error) = match trap {
+        Trap::Syscall { .. } | Trap::Pending => return Cause::NONE,
+        Trap::PageFault { access, .. } | Trap::Fault(UserFault::OutOfReach { access, .. }) => {
+            page_fault(access)
+        }
+        Trap::Fault(UserFault::Undefined | UserFault::ReadsId(_)) => (6, 0),
+        Trap::Fault(UserFault::Breakpoint) => (3, 0),
+        Trap::Fault(UserFault::Step) => (1, 0),
+        Trap::Fault(UserFault::Divide) => (0, 0),
+        Trap::Fault(UserFault::Float) => (19, 0),
+        Trap::Fault(UserFault::GeneralProtection) => (13, 0),
+        Trap::Fault(UserFault::Stack) => (12, 0),
+        Trap::Fault(UserFault::Unaligned { .. }) => (17, 0),
+    };
+    Cause(number << 32 | error)
+}
 /// Every third time it comes back for nothing, as a real CPU does after an interrupt that was only for the CPU
 /// itself. If it were every second time, and two programs took turns, it would always be the same one's.
 pub(super) fn enter_user(regs: &mut FakeRegs) -> Trap {
@@ -255,6 +298,10 @@ fn step(regs: &mut FakeRegs) -> Result<(), Trap> {
             save_extra(&mut kept);
             regs.call[0] = kept.0
         }
+        Step::Save(at) => {
+            let what = regs.call[0];
+            reach_word(at, Access::Write, |word| word.store(what, Release))?
+        }
     }
     regs.pc = next;
     Ok(())
@@ -264,7 +311,7 @@ fn reach_word<R>(at: u64, access: Access, f: impl FnOnce(&AtomicU64) -> R) -> Re
     let outside = Trap::Fault(UserFault::OutOfReach { va: at, access });
     let va = UserVa::new(at).ok_or(outside)?;
     if !at.is_multiple_of(8) {
-        return Err(Trap::Fault(UserFault::Unaligned { va: at }));
+        return Err(Trap::Fault(UserFault::Unaligned { va: Some(at) }));
     }
     let word = reach(at, 8, access, |there| {
         f(there.view(0).expect("eight aligned bytes"))

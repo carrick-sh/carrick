@@ -11,6 +11,12 @@ carrick_wire::mistakes! {
     /// A CPU doesn't look whether there is memory where the kernel wants to begin. The loader sees to that too, so only
     /// a boot record that somebody has changed shows it.
     NobodyLooksForRoom => ["carrick-ladder a_kernel_without_room" says "too little memory, and"];
+    /// The second personality of a kernel file is kept by the first one's name. So nobody finds it.
+    TheSecondKindHasTheFirstName => ["carrick-ladder each_name_in_the_note_is_a_personality"
+        says "the kernel file names it, and the kernel has no such personality"];
+    /// The kernel starts, and its panic handler doesn't know the boot record. So nobody reads why it has stopped.
+    NobodyKeepsTheRecord => ["carrick-kernel kernel_file::tests::a_record_is_there_once_somebody_has_said_so"
+        says "it isn't there"];
     /// `sysinfo(2)` `procs` counts only processes instead of live user threads.
     OnlyProcessesCount => ["carrick-ladder sysinfo_counts_threads_not_processes"
         says "sysinfo.procs must count live user threads"];

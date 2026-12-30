@@ -21,7 +21,7 @@ use carrick_linux_abi::{
     Errno, FutexAmong, FutexBits, FutexChange, FutexCommand, FutexCount, FutexFound, FutexNumber,
     FutexOperation, Pid, TimeSpec,
 };
-use carrick_mem::{AccessError, NoMemory, ObjectPlace, Space, SpaceNr, Sys, TouchError, Whose};
+use carrick_mem::{AccessError, ObjectPlace, Space, SpaceNr, Sys, TakeError, TouchError, Whose};
 use carrick_sync::{Alerts, At, Current, Ended, MaySleep, Top, Until};
 use carrick_wire::{Ticks, WallDeadline, WallTime, must, wrong};
 use retry::{RetryLook, WaitEnd, finish_plain, finish_rearm};
@@ -138,7 +138,7 @@ impl Key {
 /// All who sleep at a number, in every container of the machine.
 pub(crate) struct Futexes<S: Sys>(Sleepers<Key, Bits, S>);
 impl<S: Sys> Futexes<S> {
-    pub(crate) fn new(kinds: &Kinds<S>, at: &mut At<'_, Top>) -> Result<Self, NoMemory> {
+    pub(crate) fn new(kinds: &Kinds<S>, at: &mut At<'_, Top>) -> Result<Self, TakeError> {
         let secret = kinds.random(at);
         let gates = S::memory().keep_each(at, GATES, SleepGate::empty)?;
         Ok(Futexes(Sleepers::new(secret, gates)))
@@ -539,7 +539,7 @@ fn repair<S: Sys>(cx: &mut Cx<'_, S>, at: UserVa, access: Access) -> Result<(), 
         let why = match why {
             TouchError::Killed(why) => AccessError::Killed(why),
             TouchError::NoMemory => AccessError::NoMemory,
-            TouchError::Fault | TouchError::PastTheEnd => AccessError::Fault { done: 0 },
+            TouchError::Fault(_) | TouchError::PastTheEnd => AccessError::Fault { done: 0 },
         };
         crate::args::not_copied(cx, why)
     })?;

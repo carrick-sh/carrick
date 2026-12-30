@@ -501,6 +501,45 @@ fn a_deadly_signal_ends_a_poll() {
         stop(one.host)
     })
 }
+/// `ppoll` with a set and no time asks about what nobody can wait for yet. It doesn't wait, so it says that nothing is there.
+#[test]
+fn a_look_with_a_set_waits_for_nothing() {
+    const PRI: u64 = 2;
+    let half = |at: u64| u32::try_from(at).expect("half a register");
+    let mut all = Family::new();
+    let begins = all.here();
+    all.0.push(Step::Store(MEANWHILE.into(), set(&[])));
+    for [fd, asked] in [[0, NOTHING], [0, OUT], [1, IN], [1, PRI]] {
+        let one = fd | asked << 32;
+        all.0.push(Step::Store(LIST, one | UNKNOWN << 48));
+        let list = with_a_third(half(LIST), half(AT_ONCE));
+        let call = [with_a_fifth(PPOLL, SET), list, with_a_fourth(1, MEANWHILE)];
+        all.asks(call, bytes(0));
+        all.finds_at(LIST, one)
+    }
+    all.ends();
+    alone("polls::a_look_with_a_set_waits_for_nothing", || {
+        let (mut host, mut slow) = (linux(), Slow::new(PAGE));
+        launch_linux(&mut host, 1, [1, 2, 0], &program(&all.0, begins.0));
+        // The input's end would be something to find.
+        let recvs = slow.keep(&mut host, |_, request| {
+            matches!(request, Request::Recv { .. } | Request::Close { .. })
+        });
+        for asked in recvs {
+            let is_recv = matches!(asked.request, Request::Recv { .. });
+            let answer = if is_recv {
+                refused(HostError::Closed)
+            } else {
+                DONE
+            };
+            host.answer(asked, answer)
+        }
+        slow.serve(&mut host, |_, _| ());
+        let end = slow.news.last();
+        assert_eq!(end, Some(&(1, EXITED)), "a look of ppoll with a set");
+        stop(host)
+    })
+}
 /// Nobody has written yet how to wait for an output, or for an input's end alone. Each of these says ENOSYS and is counted, and `docs/linux.md`
 /// has them. The set of a `ppoll` changes nothing then, and nor does a time.
 #[test]

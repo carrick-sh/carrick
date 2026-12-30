@@ -121,6 +121,7 @@ fn read_text<S: Sys>(
     if len == 0 {
         return Ok(ByteCount::capped(0));
     }
+    let call = cx.current_call();
     let (done, end) = in_turn(cx, me, state, |state, mut turn| {
         let mut refresh = state.pos.0 == Position::START;
         if wrong!(ASeekBackShowsTheOldText) {
@@ -130,7 +131,7 @@ fn read_text<S: Sys>(
             refresh = false;
         }
         if state.shown.bytes().is_none() || refresh {
-            file.fill(&mut turn, me, &mut state.shown)
+            file.fill(&mut turn, me, call, &mut state.shown)
                 .map_err(|why| why.into_early(Errno::EINVAL))?;
         }
         let slice = state.shown.bytes().unwrap_or(&[]);
@@ -310,7 +311,12 @@ pub(crate) fn pread64<S: Sys>(
 ) -> Result<ByteCount, Early> {
     let from = args.from.read().as_a_place().ok_or(Errno::EINVAL)?;
     let open = me.process.files.open.get(&mut cx.at, args.fd.read()?)?;
-    if let What::Input(_) | What::Output(_) | What::Reading(_) | What::Writing(_) = open.what() {
+    if let What::Input(_)
+    | What::Output(_)
+    | What::Reading(_)
+    | What::Writing(_)
+    | What::Counter(_) = open.what()
+    {
         return Err(Errno::ESPIPE.into());
     }
     if !open.access().reads() {
@@ -323,7 +329,12 @@ pub(crate) fn pread64<S: Sys>(
         What::Null(_) => return Ok(ByteCount::capped(0)),
         What::Folder(..) => return Err(Errno::EISDIR.into()),
         // Not one of them gets here.
-        What::Input(_) | What::Output(_) | What::Reading(_) | What::Writing(_) | What::Place(_) => {
+        What::Input(_)
+        | What::Output(_)
+        | What::Reading(_)
+        | What::Writing(_)
+        | What::Counter(_)
+        | What::Place(_) => {
             return Err(Early::Unwritten);
         }
     };
@@ -352,11 +363,12 @@ fn pread_text<S: Sys>(
     if asked == 0 {
         return Ok(ByteCount::capped(0));
     }
+    let call = cx.current_call();
     let (done, end) = in_turn(cx, me, state, |state, mut turn| {
         let needs_text = state.shown.bytes().is_none()
             || (from == Position::START && !wrong!(ASeekBackShowsTheOldText));
         if needs_text {
-            file.fill(&mut turn, me, &mut state.shown)
+            file.fill(&mut turn, me, call, &mut state.shown)
                 .map_err(|why| why.into_early(Errno::EINVAL))?;
         }
         let slice = state.shown.bytes().unwrap_or(&[]);
@@ -412,7 +424,8 @@ pub(crate) fn lseek<S: Sys>(
     }
     let (whence, by) = (args.whence.read()?, args.by.read());
     match open.what() {
-        What::Null(_) => Ok(Position::START),
+        // An eventfd has no places either, as `pread64` says of it. But it's 0 for every place, and no error.
+        What::Null(_) | What::Counter(_) => Ok(Position::START),
         What::Input(_) | What::Output(_) | What::Reading(_) | What::Writing(_) | What::Place(_) => {
             Err(Errno::ESPIPE.into())
         }

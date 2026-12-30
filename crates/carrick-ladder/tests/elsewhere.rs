@@ -1,5 +1,4 @@
-//! Somebody else's kernel file, in a folder of their own, with our crates in it. They have our build script and nothing else that
-//! says where our files are.
+//! Somebody else's kernel files run programs: `kernel_file/mod.rs`. `only_builds.rs` has what their build is like.
 #![cfg(any(
     all(target_os = "linux", target_arch = "x86_64"),
     all(target_os = "linux", target_arch = "aarch64"),
@@ -10,98 +9,26 @@ use carrick_bare::HangLimit;
 use carrick_ladder::{
     native::compare_run,
     programs::named,
-    run::{on_carrick, on_linux, watched},
+    run::{ANSWERS, launch, on_carrick, on_linux, watched},
 };
 use carrick_linux::Features;
-use std::{
-    env, fs,
-    path::{Path, PathBuf},
-    process::{Command, Output},
-    time::Duration,
-};
+use kernel_file::{LEAF, OF_LINUX, OF_TOY, build, build_with, only_the_toy};
+use std::{fs, time::Duration};
+
+mod kernel_file;
 
 /// Far longer than either takes.
 const LIMIT: HangLimit = HangLimit::secs(120);
-const X86: bool = cfg!(target_arch = "x86_64");
-const TARGET: &str = if X86 {
-    "x86_64-unknown-none"
-} else {
-    "aarch64-unknown-none-softfloat"
-};
-const LEAF: &str = if X86 {
-    "carrick-cpu-x86"
-} else {
-    "carrick-cpu-arm64"
-};
-const MANIFEST: &str = r#"edition = "2024"
-[workspace]
-[profile.release]
-overflow-checks = true
-[dependencies]
-"#;
-/// What a kernel file for Linux programs needs beside its CPU's crate.
-const OF_LINUX: [&str; 4] = [
-    "carrick-guest-linux",
-    "carrick-kernel",
-    "carrick-linux-abi",
-    "carrick-wire",
-];
 
-fn ours() -> PathBuf {
-    let ours = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    ours.canonicalize().expect("our folder")
-}
-/// Builds their kernel file, which is only a package with these crates of ours. Its source is that of our own.
-fn build(name: &str, crates: &[&str]) -> (PathBuf, Output) {
-    let ours = ours();
-    let all = Path::new(env!("CARGO_TARGET_TMPDIR")).join("elsewhere");
-    let dir = all.join(name);
-    fs::create_dir_all(dir.join("src")).expect("a folder");
-    let mut manifest = format!("[package]\nname = {name:?}\n{MANIFEST}");
-    for one in crates {
-        manifest += &format!("{one} = {{ path = {:?} }}\n", ours.join("crates").join(one));
-    }
-    fs::write(dir.join("Cargo.toml"), manifest).expect("their manifest");
-    // Cargo doesn't know that another mistake is planted, so the script names it. With another one it's a new script.
-    let planted = env::var("CARRICK_PLANTED").unwrap_or_default();
-    let script = fs::read_to_string(ours.join("build/kernel-file.rs")).expect("our script");
-    let script = format!("{script}// Planted: {planted:?}\n");
-    fs::write(dir.join("build.rs"), script).expect("their copy of it");
-    // With the versions that we have, nothing has to come from the internet.
-    fs::copy(ours.join("Cargo.lock"), dir.join("Cargo.lock")).expect("our versions");
-    for source in ["main.rs", "kernel.rs"] {
-        let from = ours.join("crates/carrick-kernel-linux/src").join(source);
-        fs::copy(from, dir.join("src").join(source)).expect("our source");
-    }
-
-    let mut flags = Vec::new();
-    if !X86 {
-        flags.push("-C target-feature=+lse")
-    }
-    if cfg!(carrick_planted) {
-        flags.push("--cfg carrick_planted")
-    }
-    let built = Command::new(env!("CARGO"))
-        .current_dir(&dir)
-        .args(["build", "--release", "--offline", "--target", TARGET])
-        .arg("--target-dir")
-        .arg(all.join("target"))
-        .env("RUSTFLAGS", flags.join(" "))
-        .output();
-    let file = all.join("target").join(TARGET).join("release").join(name);
-    (file, built.expect("run cargo"))
-}
-
-/// It's linked as the CPU's crate says, wherever it lies itself. And then it runs a program.
+/// Linked as the CPU's crate says, wherever it lies itself, it runs a program.
+///
+/// No mistake: the build has them, in `only_builds.rs`.
 #[test]
-fn a_kernel_file_from_elsewhere() {
+fn a_kernel_file_from_elsewhere_runs() {
     let crates = [&OF_LINUX[..], &[LEAF]].concat();
     let (file, built) = build("their-kernel", &crates);
     let said = String::from_utf8_lossy(&built.stderr);
-    assert!(
-        built.status.success(),
-        "no kernel file from elsewhere: {said}"
-    );
+    assert!(built.status.success(), "no kernel file: {said}");
     let kernel = fs::read(file).expect("a kernel");
     carrick_bare::alone(LIMIT, move || {
         let machine = Machine::builder(System::from_kernel_file(kernel)).memory(64 << 20);
@@ -110,16 +37,31 @@ fn a_kernel_file_from_elsewhere() {
         let did = on_carrick(&machine, Features::default(), hello).expect("it runs");
         let record = on_linux(hello);
         compare_run(&record, &record.kernel, &did).expect("as on Linux");
-        machine.shutdown(Duration::ZERO).expect("every CPU halts")
+        machine
+            .shutdown(Duration::ZERO, ANSWERS.time())
+            .expect("every CPU halts")
     })
 }
 
-/// They have forgotten the CPU's crate. Without a word from us the linker would put the kernel anywhere.
+/// With no other personality than our small one, it runs a program too.
+///
+/// No mistake: the build has them, in `only_builds.rs`.
 #[test]
-fn a_kernel_file_without_its_cpu() {
-    let (_, built) = build("their-kernel-without-a-cpu", &OF_LINUX);
+fn a_kernel_file_without_linux_runs() {
+    let crates = [&OF_TOY[..], &[LEAF]].concat();
+    let (file, built) = build_with("their-kernel-without-linux", &crates, only_the_toy);
     let said = String::from_utf8_lossy(&built.stderr);
-    let says = format!("A kernel file needs {LEAF} among its own dependencies");
-    assert!(said.contains(&says), "nobody says what is missing: {said}");
-    assert!(!built.status.success(), "the build goes on")
+    assert!(built.status.success(), "no kernel file: {said}");
+    let kernel = fs::read(file).expect("a kernel");
+    carrick_bare::alone(LIMIT, move || {
+        let machine = Machine::builder(System::from_kernel_file(kernel)).memory(64 << 20);
+        let machine = watched(machine.start(LIMIT.time() / 2).expect("a machine"));
+        let running = machine.run(launch(named("toy_hello"), &[]));
+        let output = running.expect("a launch").wait_with_output();
+        let output = output.expect("it ends");
+        assert_eq!(output.stdout.bytes, b"hello from toy\n", "what it prints");
+        machine
+            .shutdown(Duration::ZERO, ANSWERS.time())
+            .expect("every CPU halts")
+    })
 }

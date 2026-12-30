@@ -5,11 +5,14 @@
 use super::platform::{Loom, Seat, cpu, join, top};
 use crate::{
     Add, CpuSet, Cx, Ground, Kernel, Owners, Process, Requests, Scheduler, ThisCpu, Thread,
-    ThreadId, drain_here, time::Times, trace::count,
+    ThreadId, drain_here,
+    process::{Got, Want},
+    time::Times,
+    trace::count,
 };
 use carrick_arch::*;
-use carrick_mem::{Memory, Note, Pocket, Ref, Sys};
-use carrick_sync::{Alerts, Apart, At, ChangeL, Current, Keep, MembersL, SpinLock, Word};
+use carrick_mem::{Memory, Note, Pocket, PocketSize, Ref, Sys};
+use carrick_sync::{Alerts, Apart, At, ChangeL, Current, Drain, Keep, MembersL, SpinLock, Word};
 use carrick_wire::{Atomics, Count, Reply, Request, Seed, SlotId, SlotTable, TraceRing, WallClock};
 use loom::{
     sync::atomic::{AtomicBool as LoomBool, AtomicU32, fence},
@@ -134,9 +137,7 @@ struct Home<S: Sys> {
     lock: SpinLock<S, Apart>,
     requests: Requests<S>,
     cpus: [UnsafeCell<MaybeUninit<ThisCpu<S>>>; CPUS],
-    /// Each CPU's take-only pocket of free frames (disabled while `pocket_limit` is 0).
-    pockets: [UnsafeCell<Pocket<S>>; CPUS],
-    pocket_limit: Cell<Pages>,
+    pocket: Cell<PocketSize>,
     kernel: OnceCell<&'static Kernel<S>>,
     /// In the terms of its personality.
     program: OnceCell<Box<dyn Any>>,
@@ -250,9 +251,8 @@ fn new_home<const SHIPS: bool>(frames: usize) -> Box<ManuallyDrop<Home<Loom<SHIP
         for cpu in 0..CPUS {
             let empty = UnsafeCell::new(MaybeUninit::uninit());
             (&raw mut (*home).cpus[cpu]).write(empty);
-            (&raw mut (*home).pockets[cpu]).write(UnsafeCell::new(Pocket::empty()));
         }
-        (&raw mut (*home).pocket_limit).write(Cell::new(Pages(0)));
+        (&raw mut (*home).pocket).write(Cell::new(PocketSize::NONE));
         (&raw mut (*home).kernel).write(OnceCell::new());
         (&raw mut (*home).program).write(OnceCell::new());
         (&raw mut (*home).before).write(Cell::new([0; 3]));
@@ -265,8 +265,7 @@ fn new_home<const SHIPS: bool>(frames: usize) -> Box<ManuallyDrop<Home<Loom<SHIP
             lock: _,
             requests: _,
             cpus: _,
-            pockets: _,
-            pocket_limit: _,
+            pocket: _,
             kernel: _,
             program: _,
             before: _,
@@ -287,6 +286,7 @@ fn sit_down<const SHIPS: bool>(cpu: usize) {
         lock: &home.lock,
         requests: &home.requests,
         rings: RINGS.at().cast(),
+        pocket: PocketSize::NONE, // `Loom::pocket_size` says it, because a scenario begins without one
     };
     let place = NonNull::new(home.cpus[cpu].get().cast()).expect("it's a place");
     // SAFETY: this CPU's own, until the next order. A `Loom` isn't `Real`.
@@ -319,9 +319,15 @@ pub fn on_before_claim(f: Option<fn()>) {
 pub fn on_claim(f: Option<fn()>) {
     ON_CLAIM.with(|slot| slot.set(f))
 }
-/// Enables per-CPU pockets with the given refill limit for the current scenario.
-pub fn enable_pockets<const SHIPS: bool>(limit: Pages) {
-    home::<Loom<SHIPS>>().pocket_limit.set(limit);
+/// From now on each CPU may keep so many pages for itself, and no piece of the heap.
+pub fn enable_pockets<const SHIPS: bool>(pages: Pages) {
+    sets_pockets::<SHIPS>(PocketSize {
+        pages,
+        ..PocketSize::NONE
+    })
+}
+pub fn sets_pockets<const SHIPS: bool>(size: PocketSize) {
+    home::<Loom<SHIPS>>().pocket.set(size)
 }
 /// Registers a hook called between releasing `HeapL` after a pocket refill and storing the tail.
 pub fn on_before_pocket_fill(f: Option<fn()>) {
@@ -335,26 +341,17 @@ pub fn register_wake() {
         let _ = slot.set(current());
     }
 }
-/// Clears and returns this CPU's simulated wake bit (`CpuHead::pending.swap(0, SeqCst)`).
-pub fn take_wake() -> bool {
-    let cpu = HERE.with(Cell::get);
-    let wakes = WAKES.with_borrow(|w| w.clone()).expect("WAKES initialized");
-    wakes
-        .pending
-        .get(cpu)
-        .is_some_and(|flag| flag.swap(false, SeqCst))
+/// The real [`ThisCpu::catch_up`] on this CPU.
+pub fn catches_up<const SHIPS: bool>() {
+    ThisCpu::<Loom<SHIPS>>::mine().catch_up(&mut top().lend());
 }
-/// Parks this CPU until `Cpu::wake` sets its wake bit (`Arch::idle`).
+/// Parks this CPU until somebody wakes it (`Arch::idle`). The note of that stays, for [`catches_up`].
 pub fn idle_until_wake() {
     let cpu = HERE.with(Cell::get);
     let wakes = WAKES.with_borrow(|w| w.clone()).expect("WAKES initialized");
     #[cfg(carrick_planted)]
     wakes.asleep[cpu].store(true, Relaxed);
-    while !wakes
-        .pending
-        .get(cpu)
-        .is_some_and(|flag| flag.swap(false, SeqCst))
-    {
+    while !wakes.pending.get(cpu).is_some_and(|flag| flag.load(SeqCst)) {
         park();
     }
     #[cfg(carrick_planted)]
@@ -498,9 +495,22 @@ pub fn is_empty<const SHIPS: bool>(process: &Process<Loom<SHIPS>>) -> bool {
     let census = &process.container().census;
     census.try_now(&mut top(), &()).is_some()
 }
+/// How it has ended, once its last thread has left.
+pub fn has_closed<const SHIPS: bool>(process: &Process<Loom<SHIPS>>) -> Option<carrick_wire::End> {
+    match process.members.try_now(&mut top(), &Want::Closed)? {
+        Got::Closed(end) => Some(end),
+        Got::Sole(_) | Got::Loaded(_) => panic!("it asked for the end"),
+    }
+}
 /// Nobody has ended this thread.
 pub fn goes_on<const SHIPS: bool>(thread: &Thread<Loom<SHIPS>>) -> bool {
     thread.word().alive().is_ok()
+}
+/// A thread on its way out does nothing before it's told to look. It never looks again, so the alert is gone.
+pub fn waits_until_told<S: Sys>(thread: &Thread<S>) {
+    while thread.word().take_attention() == Alerts::NONE {
+        yield_now()
+    }
 }
 /// Whether this thread has something to look for. It has not from now on.
 pub fn takes_attention<const SHIPS: bool>(thread: &Thread<Loom<SHIPS>>) -> bool {
@@ -623,13 +633,21 @@ impl<const SHIPS: bool> Sys for Loom<SHIPS> {
         wakes.asleep[cpu.0 as usize].load(Relaxed)
     }
     fn with_pocket<R>(f: impl FnOnce(&mut Pocket<Self>) -> R) -> Option<R> {
-        let cpu = HERE.with(Cell::get);
-        let pocket = home::<Self>().pockets.get(cpu)?;
         // SAFETY: only the current CPU ever borrows its own pocket, and `f` never sleeps.
-        Some(f(unsafe { &mut *pocket.get() }))
+        Some(f(unsafe { &mut *ThisCpu::<Self>::mine().pocket.get() }))
     }
-    fn pocket_limit(_all: Pages) -> Pages {
-        home::<Self>().pocket_limit.get()
+    /// Of loom's own, so it tries what may come in between.
+    fn take_pending() -> u32 {
+        let wakes = WAKES.with_borrow(|w| w.clone()).expect("WAKES initialized");
+        wakes.pending[HERE.with(Cell::get)]
+            .swap(false, SeqCst)
+            .into()
+    }
+    fn pocket_size() -> PocketSize {
+        home::<Self>().pocket.get()
+    }
+    fn drains(at: &mut At<'_, Drain>) {
+        drain_here::<Self>(at)
     }
     fn before_pocket_fill() {
         if let Some(f) = ON_BEFORE_POCKET_FILL.with(Cell::get) {
@@ -648,6 +666,12 @@ impl UserRegs for Regs {
     }
     fn pc(&self) -> u64 {
         0
+    }
+    fn sp(&self) -> u64 {
+        0
+    }
+    fn call_words(&self) -> (u64, [u64; 6]) {
+        (0, [0; 6])
     }
 }
 /// The frame's number is behind [`Pte::BITS`], and what kind of entry it is in the lowest of those. No program here runs any code.
@@ -701,8 +725,8 @@ unsafe impl Arch for Cpu {
     type Pte = Pte;
     type Root = ();
     type Flush = Nobody;
-    fn enter_user(_: &mut Regs) -> Trap {
-        Trap::Syscall { imm: 0 }
+    fn enter_user(_: &mut Regs) -> Left {
+        Left::without_a_fault(Trap::Syscall { imm: 0 })
     }
     fn save_extra(_: &mut ()) {}
     fn load_extra(_: &()) {}
@@ -754,6 +778,9 @@ unsafe impl Arch for Cpu {
     }
     fn flush((): &(), _: VaRange) -> Nobody {
         Nobody
+    }
+    fn store_halves(_: &[core::sync::atomic::AtomicU32; 2], _: u64) {
+        unreachable!("no page with the time is mapped here")
     }
     fn publish_code(_: Frame) {
         unreachable!("{NOT_HERE}")

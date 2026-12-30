@@ -1,7 +1,7 @@
 //! What the tests of a whole kernel on the fake CPU share: how it boots, what the toy's programs are there, and a
 //! host that does as it's told.
 use crate::{
-    fake_cpu::{Asked, FakeCpu, FakeExtra, FakeRegs, Host, Setup, Step},
+    fake_cpu::{Asked, FakeCpu, FakeExtra, FakeRegs, HAS_NO_POCKETS, Host, Setup, Step},
     run::{InRoot, packed},
     toy::{EXIT, START_BESIDE, TOY, Toy, ToyRegs, WRITE_LINE},
 };
@@ -9,19 +9,19 @@ use carrick_arch::{Arch, CpuId, Ticks, UserVa};
 use carrick_cpu_x86::Regs;
 use carrick_elf::*;
 use carrick_guest_linux::{
-    Arg, Base, Begins, FrameInputs, Linux, LinuxRegs, RestoreVectors, SigreturnFailed,
+    Arg, Base, Begins, FrameInputs, Linux, LinuxRegs, Mistake, RestoreVectors, SigreturnFailed,
     SigreturnRead, SigreturnReady, SigreturnStage, SigreturnStep,
 };
 use carrick_kernel::{
-    AllIdle, Cx, Exiting, Finding, Kinds, Launch, Personality, Real, Roles, ThreadRole, Trouble,
-    drain_here, run,
+    AllIdle, Cx, Exiting, Finding, Kinds, Launch, Named, Personality, Real, Roles, ThreadRole,
+    Trouble, drain_here, run,
 };
 use carrick_linux::Packer;
 use carrick_linux_abi::{
     Answer, Call, ChildStack, ChosenStack, CpuCan, Errno, Feature, Features, First, FrameBuf,
-    FramePlaces, FrameView, LINUX, Payload, RegVal, SegmentBase, Word, X86_64, frame,
+    FramePlaces, FrameView, LINUX, LastFault, Payload, RegVal, SegmentBase, Word, X86_64, frame,
 };
-use carrick_mem::{Array, Counted, NoMemory, Pool, Pooled, Ref, Sys, as_dyn};
+use carrick_mem::{Array, Bytes, Counted, Pool, Pooled, Ref, Sys, TakeError, as_dyn};
 use carrick_sync::{Alerts, At, Drain, Ended, Gate, ObjectL, State, Top, Until};
 use carrick_wire::{
     BootRecord, Command, Count, End, Gpa, HostError, How, JobId, MOST_BYTES, News, Offer,
@@ -123,6 +123,13 @@ impl LinuxRegs for FakeRegs {
         extra.0 = to.address().ok_or(Errno::EPERM)?.get();
         Ok(())
     }
+    fn mistake(&self, trouble: Trouble, _: &FakeExtra, before: LastFault) -> Mistake {
+        let on_x86 = carrick_cpu_x86::Regs {
+            rip: self.pc,
+            ..Default::default()
+        };
+        on_x86.mistake(trouble, &Default::default(), before)
+    }
     fn frame_below(chosen: ChosenStack) -> Option<FramePlaces> {
         frame::x86_64::frame_below(chosen)
     }
@@ -161,6 +168,7 @@ impl LinuxRegs for FakeRegs {
                 stack: inputs.stack,
                 mask: inputs.mask,
                 info: inputs.info,
+                fault: inputs.fault,
                 vectors: &xsave,
             },
         )
@@ -520,10 +528,20 @@ pub fn boot_with(cpus: u32, ram: u64, main: fn(&'static BootRecord, CpuId) -> !)
     };
     Host::boot(setup, main)
 }
+/// The same, and no CPU keeps free memory for itself. That's for a test in which somebody takes all the memory while a CPU is
+/// [held](Host::hold): that one hears of no wake, so it could never give back what it has.
+pub fn boot_without_pockets(
+    cpus: u32,
+    ram: u64,
+    main: fn(&'static BootRecord, CpuId) -> !,
+) -> Host {
+    HAS_NO_POCKETS.store(true, core::sync::atomic::Ordering::Relaxed);
+    boot_with(cpus, ram, main)
+}
 /// With Linux as its only personality.
 pub fn boot_linux(cpus: u32) -> Host {
     boot_with(cpus, 64 << 20, |record, cpu| {
-        run::<FakeCpu>(record, cpu, Linux::add)
+        run::<FakeCpu>(record, cpu, Kinds::link::<Linux<_>>)
     })
 }
 /// A machine that has run for long may have few free frames side by side. In this one there are never more than `RUN`,
@@ -535,7 +553,7 @@ pub fn in_pieces<const RAM: usize, const RUN: usize>(cpus: u32) -> Host {
     fn all_in_pieces<const RAM: usize, const RUN: usize>(
         kinds: &mut Kinds<S>,
         at: &mut At<'_, Top>,
-    ) -> Result<(), NoMemory> {
+    ) -> Result<(), TakeError> {
         let frames = &S::memory().frames;
         let mut all = Array::<_, S>::new();
         all.reserve(at, index(MOST_BYTES.into()) / size_of::<Counted<S>>())?;
@@ -899,7 +917,7 @@ pub trait Loads<S: Sys>: Send + Sync {
     fn loads(
         &self,
         cx: &mut Cx<'_, S>,
-        what: &Launch<S>,
+        payload: &Bytes<S>,
         toy: &dyn ThreadRole<S>,
     ) -> Result<(), StartError>;
 }
@@ -925,8 +943,8 @@ impl<S: Sys> Pooled for Thread<S> {
     fn last(&mut self, _: &mut At<'_, Drain>) {}
 }
 impl<S: Sys> ThreadRole<S> for Thread<S> {
-    fn load(&self, cx: &mut Cx<'_, S>, what: &Launch<S>) -> Result<(), StartError> {
-        self.all.loads(cx, what, &*self.toy)
+    fn load(&self, cx: &mut Cx<'_, S>, payload: &Bytes<S>) -> Result<(), StartError> {
+        self.all.loads(cx, payload, &*self.toy)
     }
     fn syscall(&self, cx: &mut Cx<'_, S>, imm: u16) {
         self.toy.syscall(cx, imm)
@@ -969,7 +987,7 @@ where
     fn loads(
         &self,
         cx: &mut Cx<'_, S>,
-        what: &Launch<S>,
+        payload: &Bytes<S>,
         toy: &dyn ThreadRole<S>,
     ) -> Result<(), StartError> {
         let until = Until {
@@ -978,16 +996,16 @@ where
         };
         let slept = self.2.wait(&mut cx.at, &cx.me, (), until);
         assert!(matches!(slept, Err(Ended::TimedOut)), "nobody ends it");
-        toy.load(cx, what)
+        toy.load(cx, payload)
     }
+}
+impl<S: Sys> Named for Sleeper<S> {
+    const NAME: PersonalityName = SLEEPER;
 }
 impl<S: Sys> Personality<S> for Sleeper<S>
 where
     <S::A as Arch>::Regs: ToyRegs,
 {
-    fn name(&self) -> PersonalityName {
-        SLEEPER
-    }
     fn admit(
         &'static self,
         at: &mut At<'_, Top>,

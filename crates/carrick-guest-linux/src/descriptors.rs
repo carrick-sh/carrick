@@ -6,6 +6,7 @@
 //! A loom model compiles this file too, by its path (`tests/model/open_files.rs`). So whatever is from its own crate comes
 //! through the first `use`, and the model has something there that goes by the same name.
 use super::{
+    counter::{Counter, Seen},
     fewer_in_the_model,
     node::{Place, Shown},
     pipe::{PipeId, Reading, Writing},
@@ -16,10 +17,10 @@ use carrick_linux_abi::{
     Access, Blocks, CloseOnExec, CloseRangeFlags, Device, Errno, Fd, FdRange, FileInfo, Gid, Inode,
     Limit, Links, Mode, PollEvent, PollEvents, Position, Uid,
 };
-use carrick_mem::{Apart, Array, Map, NoMemory, Pooled, Ref, Row, Sys, Vacant};
+use carrick_mem::{Apart, Array, Map, Pooled, Ref, Row, Sys, TakeError, Vacant};
 use carrick_sync::{
-    At, Current, Drain, Ended, Gate, Law, Level, Locked, Mutex, ObjectL, PositionL, State, Top,
-    Until,
+    At, Current, Drain, Ended, Gate, Killed, Law, Level, Locked, Mutex, ObjectL, PositionL, State,
+    Top, Until,
 };
 use carrick_wire::{InARow, StreamId, check, must, stop};
 use core::{iter, mem, ops::ControlFlow, time::Duration};
@@ -51,6 +52,8 @@ pub(crate) enum What<S: Sys> {
     /// pipe(7). Each of its two ends is one open file.
     Reading(Reading<S>),
     Writing(Writing<S>),
+    /// eventfd(2).
+    Counter(Counter<S>),
     /// A file in a tree (image or made-up), and its read state.
     File(Place<S>, Reads<S>),
     /// The same for a list of its names. Whoever lists has this place until the names are copied, and whoever seeks waits for that, as
@@ -107,7 +110,7 @@ impl<S: Sys> Pooled for OpenFile<S> {
     /// A stream has a last of its own.
     fn last(&mut self, at: &mut At<'_, Drain>) {
         match &self.what {
-            What::Null(_) | What::Input(_) | What::Output(_) => {}
+            What::Null(_) | What::Input(_) | What::Output(_) | What::Counter(_) => {}
             What::File(..) | What::Folder(..) | What::Place(_) => {}
             What::Reading(end) => end.close(at),
             What::Writing(end) => end.close(at),
@@ -178,7 +181,7 @@ impl<S: Sys> OpenFile<S> {
 
 impl<S: Sys> OpenFile<S> {
     /// For fstat(2). What is in an image says itself what it is, so whoever wants to know that asks the node.
-    pub(crate) fn info(&self) -> Result<FileInfo, &Place<S>> {
+    pub(crate) fn info(&self) -> Result<FileInfo, NoInfo<'_, S>> {
         Ok(match &self.what {
             What::Null(None) => the_null_device(),
             What::Null(Some(_)) if wrong!(AnOpenNullIsAnotherFile) => the_null_device(),
@@ -188,7 +191,8 @@ impl<S: Sys> OpenFile<S> {
             What::File(place, _)
             | What::Folder(place, _)
             | What::Place(place)
-            | What::Null(Some(place)) => return Err(place),
+            | What::Null(Some(place)) => return Err(NoInfo::Of(place)),
+            What::Counter(_) => return Err(NoInfo::NobodyKnows),
         })
     }
     /// What poll(2) finds now, whether or not anybody has asked for it.
@@ -204,8 +208,16 @@ impl<S: Sys> OpenFile<S> {
             What::Output(to) => found_at(to.look(at)),
             What::Reading(end) => end.look(at),
             What::Writing(end) => end.look(at),
+            What::Counter(counter) => found_of(counter.look(at)),
         }
     }
+}
+/// Why an open file doesn't say what it is.
+pub(crate) enum NoInfo<'a, S: Sys> {
+    /// It's in a tree, so the node says it.
+    Of(&'a Place<S>),
+    /// Nobody has asked real Linux yet.
+    NobodyKnows,
 }
 /// Like a pipe's writing end. Without a reader, a full pipe of Linux isn't writable, and this one says that it is. Both say
 /// ERR, and no write waits.
@@ -216,6 +228,17 @@ fn found_at(Look { room, broken }: Look) -> PollEvents {
     }
     if broken {
         found = found.with(PollEvent::ERR)
+    }
+    found
+}
+/// It has neither RDNORM nor WRNORM, as on Linux.
+fn found_of(Seen { something, room }: Seen) -> PollEvents {
+    let mut found = PollEvents::NONE;
+    if something {
+        found = found.with(PollEvent::IN)
+    }
+    if room {
+        found = found.with(PollEvent::OUT)
     }
     found
 }
@@ -495,7 +518,7 @@ impl<S: Sys> Files<S> {
         file: Ref<OpenFile<S>>,
         numbers: Numbers,
         closes: CloseOnExec,
-    ) -> Result<Fd, Errno> {
+    ) -> Result<Fd, NoChange> {
         self.add(at, numbers, |_| {
             let file = file.clone();
             Ok(Entry::Open(Descriptor { file, closes }))
@@ -506,7 +529,7 @@ impl<S: Sys> Files<S> {
     /// free again, whatever the reason, so a call can't forget them. `at` finds the token in what `make` needs.
     ///
     /// Bare: a count of files.
-    pub(crate) fn open_new<'a, C, E: From<Errno>, const N: usize>(
+    pub(crate) fn open_new<'a, C, E: From<NoChange>, const N: usize>(
         &self,
         cx: &mut C,
         at: impl Fn(&mut C) -> &mut At<'a, Top>,
@@ -541,7 +564,8 @@ impl<S: Sys> Files<S> {
                         .map(|one| mem::replace(&mut one.closes, no));
                     self.fill(at(cx), numbers.clone().zip(files));
                     for (fd, closes) in numbers.zip(marks) {
-                        self.set_closes_on_exec(at(cx), fd, closes)?
+                        self.set_closes_on_exec(at(cx), fd, closes)
+                            .map_err(NoChange::from)?
                     }
                     return Ok(());
                 }
@@ -562,7 +586,7 @@ impl<S: Sys> Files<S> {
             }
         }
     }
-    fn reserve(&self, at: &mut At<'_, Top>, numbers: Numbers) -> Result<Fd, Errno> {
+    fn reserve(&self, at: &mut At<'_, Top>, numbers: Numbers) -> Result<Fd, NoChange> {
         self.add(at, numbers, |_| Ok(Entry::Reserved(CloseOnExec(false))))
     }
     /// All in one hold, so that no fork comes in between. It needs no memory, so it can't fail any more.
@@ -588,7 +612,7 @@ impl<S: Sys> Files<S> {
         old: Fd,
         numbers: Numbers,
         closes: CloseOnExec,
-    ) -> Result<Fd, Errno> {
+    ) -> Result<Fd, NoChange> {
         let closes = if wrong!(DupKeepsCloseOnExec) {
             self.closes_on_exec(at, old)?
         } else {
@@ -604,7 +628,7 @@ impl<S: Sys> Files<S> {
         at: &mut At<'_, Top>,
         numbers: Numbers,
         entry: impl Fn(&Table<S>) -> Result<Entry<S>, Errno>,
-    ) -> Result<Fd, Errno> {
+    ) -> Result<Fd, NoChange> {
         let early = if wrong!(NumberBeforeItsRoom) {
             self.table.with(at, |table, _| table.lowest_free(numbers))
         } else {
@@ -636,16 +660,16 @@ impl<S: Sys> Files<S> {
         at: &mut At<'_, Top>,
         initial: usize,
         change: impl Fn(&mut Table<S>, &mut Rooms<S>) -> Result<R, Refused>,
-    ) -> Result<R, Errno> {
+    ) -> Result<R, NoChange> {
         let (mut rooms, mut missing) = (Rooms::new(), initial);
         loop {
             let memory = rooms.add(at, missing);
             missing = match self.table.with(at, |table, _| change(table, &mut rooms)) {
                 Ok(done) => return Ok(done),
-                Err(Refused::Mistake(why)) => return Err(why),
+                Err(Refused::Mistake(why)) => return Err(why.into()),
                 Err(Refused::TooFewRooms(TooFewRooms { missing })) => missing,
             };
-            memory.or(Err(Errno::ENOMEM))?
+            memory?
         }
     }
     /// Gives a file this very number too, and closes what had it: dup2(2) and dup3(2). The same number twice changes
@@ -658,7 +682,7 @@ impl<S: Sys> Files<S> {
         new: Fd,
         below: Limit,
         closes: CloseOnExec,
-    ) -> Result<Fd, Errno> {
+    ) -> Result<Fd, NoChange> {
         let early = if wrong!(DupOverInTwoSteps) {
             self.get(at, old).ok()
         } else {
@@ -666,7 +690,7 @@ impl<S: Sys> Files<S> {
         };
         if wrong!(NoRoomClosesTheOld) && old != new && Room::<S>::new(at).is_err() {
             let _closed = self.close(at, new);
-            return Err(Errno::ENOMEM);
+            return Err(Errno::ENOMEM.into());
         }
         let before = self.change_from(at, 0, |table, rooms| {
             let file = early.clone().map_or_else(|| table.file(old), Ok)?;
@@ -843,6 +867,36 @@ impl<S: Sys> Closing<S> {
         self.0.by_ref().take(most).map(drop).count() == most
     }
 }
+/// Why a call has changed no number.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum NoChange {
+    /// The program hears of it.
+    Refused(Errno),
+    /// Its thread was killed while it waited for memory. That's no lack of memory, and nobody hears of ENOMEM.
+    Killed(Killed),
+}
+impl NoChange {
+    /// For a process that has no program yet. It gives no limit and no number of its own, so all that it can be refused is memory.
+    pub(crate) fn at_the_start(self) -> TakeError {
+        match self {
+            NoChange::Refused(_) => TakeError::NoMemory,
+            NoChange::Killed(why) => why.into(),
+        }
+    }
+}
+impl From<Errno> for NoChange {
+    fn from(why: Errno) -> Self {
+        NoChange::Refused(why)
+    }
+}
+impl From<TakeError> for NoChange {
+    fn from(why: TakeError) -> Self {
+        match why {
+            TakeError::NoMemory => Errno::ENOMEM.into(),
+            TakeError::Killed(why) => NoChange::Killed(why),
+        }
+    }
+}
 /// Why nothing has changed.
 enum Refused {
     /// The program's own.
@@ -884,7 +938,7 @@ impl<S: Sys> Rooms<S> {
         }
     }
     /// Bare: a count of rooms.
-    fn add(&mut self, at: &mut At<'_, Top>, mut n: usize) -> Result<(), NoMemory> {
+    fn add(&mut self, at: &mut At<'_, Top>, mut n: usize) -> Result<(), TakeError> {
         if n > 0 && self.one.is_none() {
             self.one = Some(Room::new(at)?);
             n = n.saturating_sub(1)
@@ -938,7 +992,7 @@ impl<'a, S: Sys> Copying<'a, S> {
         at: &mut At<'_, Top>,
         me: &Current<'_, S>,
         fatal: signal::Fatal,
-    ) -> Result<Result<Self, NoMemory>, Ended> {
+    ) -> Result<Result<Self, TakeError>, Ended> {
         Self::begin(from, at, me, fatal.until())
     }
     #[cfg(test)]
@@ -947,7 +1001,7 @@ impl<'a, S: Sys> Copying<'a, S> {
         at: &mut At<'_, Top>,
         me: &Current<'_, S>,
         until: Until,
-    ) -> Result<Result<Self, NoMemory>, Ended> {
+    ) -> Result<Result<Self, TakeError>, Ended> {
         Self::begin(from, at, me, until)
     }
     fn begin(
@@ -955,15 +1009,15 @@ impl<'a, S: Sys> Copying<'a, S> {
         at: &mut At<'_, Top>,
         me: &Current<'_, S>,
         until: Until,
-    ) -> Result<Result<Self, NoMemory>, Ended> {
+    ) -> Result<Result<Self, TakeError>, Ended> {
         from.copy_slots.wait(at, me, WantCopy, until)?;
         let room = match Vacant::new(at) {
             Ok(room) => room,
-            Err(NoMemory) => {
+            Err(why) => {
                 if !wrong!(NoMemoryKeepsCopySlot) {
                     from.release_copy_slot(at);
                 }
-                return Ok(Err(NoMemory));
+                return Ok(Err(why));
             }
         };
         let rooms = Rooms::new();
@@ -980,7 +1034,7 @@ impl<'a, S: Sys> Copying<'a, S> {
     }
     /// One hold, with its memory before. `None` if there is more to copy: then go on, or [break off](Copying::breaks_off).
     /// After an error or a copy there is nothing more to do.
-    pub(crate) fn goes_on(&mut self, at: &mut At<'_, Top>) -> Result<Option<Files<S>>, NoMemory> {
+    pub(crate) fn goes_on(&mut self, at: &mut At<'_, Top>) -> Result<Option<Files<S>>, TakeError> {
         if let Err(none) = self.rooms.add(at, self.missing) {
             self.breaks_off(at);
             return Err(none);

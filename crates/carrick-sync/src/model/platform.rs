@@ -216,6 +216,9 @@ impl AtomU64 for Atom {
     fn cas(&self, old: u64, new: u64, ok: Ordering, err: Ordering) -> Result<u64, u64> {
         self.0.compare_exchange(old, new, ok, err)
     }
+    fn fence(o: Ordering) {
+        fence(o)
+    }
 }
 pub struct Ptr<T>(AtomicPtr<T>);
 impl<T> AtomPtr<T> for Ptr<T> {
@@ -253,6 +256,9 @@ unsafe impl<const SHIPS: bool> Platform for Loom<SHIPS> {
     type Seat = Seat;
     fn fast_path_check() {
         FAST_CHECKS.set(FAST_CHECKS.get().wrapping_add(1));
+    }
+    fn fence(o: Ordering) {
+        loom::sync::atomic::fence(o)
     }
     unsafe fn switch_away<H: MaySleep>(
         seat: &Seat,

@@ -17,10 +17,10 @@ static HEARD: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 impl Pooled for Asks {
     fn last(&mut self, _: &mut At<'_, Drain>) {}
 }
+impl Named for Uses {
+    const NAME: PersonalityName = LINUX;
+}
 impl Personality<Real<FakeCpu>> for Uses {
-    fn name(&self) -> PersonalityName {
-        LINUX
-    }
     fn admit(
         &'static self,
         at: &mut At<'_, Top>,
@@ -39,9 +39,9 @@ impl ThreadRole<Real<FakeCpu>> for Asks {
     fn load(
         &self,
         cx: &mut Cx<'_, Real<FakeCpu>>,
-        what: &Launch<Real<FakeCpu>>,
+        payload: &Bytes<Real<FakeCpu>>,
     ) -> Result<(), StartError> {
-        self.0.load(cx, what)
+        self.0.load(cx, payload)
     }
     fn syscall(&self, cx: &mut Cx<'_, Real<FakeCpu>>, imm: u16) {
         if cx.regs().call[0] != USES {

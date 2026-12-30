@@ -260,7 +260,7 @@ jobs:
           CARRICK_PART: elsewhere
       - run: cargo test --locked -p carrick-linux-abi -- --nocapture
       # The same tree has to give the same bytes as on x86-64. No machine needed.
-      - run: cargo test --locked -p carrick-wire -p carrick-linux -- --nocapture
+      - run: cargo test --locked -p carrick-wire -p carrick-pack -p carrick-linux -- --nocapture
       - run: cargo test --locked -p carrick-ladder --test linux -- --nocapture
       # The soft arm64 CPU runs only on such a machine. Its rows want CPUs that run at the same moment, so one at a time.
       - run: cargo test --locked -p carrick-soft-arm64 -- --nocapture --test-threads=1
@@ -281,9 +281,21 @@ jobs:
       # Ubuntu starts a program of 126 MB for each crash, whatever the limit for core dumps is: #4877.
       - run: sudo sysctl -w kernel.core_pattern=core
       - run: cargo test --locked -p carrick-guest-linux --tests -- --nocapture
-      # About half of this job. So a quick run has only the tests.
-      - if: needs.what.outputs.full == 'true'
-        run: scripts/mistakes.sh aarch64-linux
+
+  # Planted mistakes that only show on arm64 (split from `guest-arm64` to keep both under 60% of 15 min).
+  mistakes-arm64:
+    needs: what
+    if: needs.what.outputs.full == 'true'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install --no-self-update
+      # Ubuntu starts a program of 126 MB for each crash, whatever the limit for core dumps is: #4877.
+      - run: sudo sysctl -w kernel.core_pattern=core
+      - run: scripts/mistakes.sh aarch64-linux
 
   # Asks real Linux about every program, and prints the records that are missing. That takes minutes, so it is in parts, on
   # a machine each. The other jobs leave it to this one: `CARRICK_PART` in carrick-ladder's `src/part.rs`.
@@ -327,6 +339,22 @@ jobs:
       - run: rustup toolchain install --no-self-update
       - run: cargo run --locked -p carrick-ladder --bin soft-arm64 -- ${{ matrix.part }}
 
+  # What our kernel files are like on arm64 Linux. `soft-arm64` has only files with a machine, and `records` may have no step that only one
+  # of its machines runs. With these, `native-arm64` or `guest-arm64` would take more than 60% of its time.
+  only-builds-arm64:
+    needs: what
+    if: needs.what.outputs.full == 'true'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install --no-self-update
+      # Ubuntu starts a program of 126 MB for each crash, whatever the limit for core dumps is: #4877.
+      - run: sudo sysctl -w kernel.core_pattern=core
+      - run: cargo test --locked -p carrick-ladder --test only_builds
+
   # Whoever computes loses its CPU here as soon as somebody else wants it. A test that counts on its CPU is red here often, and elsewhere
   # once in hundreds of runs (#5254).
   slices:
@@ -359,6 +387,10 @@ jobs:
     if: needs.what.outputs.full == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1/2, 2/2]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -375,23 +407,25 @@ jobs:
       - run: rustup toolchain install --no-self-update
       # Ubuntu starts a program of 126 MB for each crash, whatever the limit for core dumps is: #4877.
       - run: sudo sysctl -w kernel.core_pattern=core
-      - run: cargo run --locked -p carrick-ladder --bin ships
+      - run: cargo run --locked -p carrick-ladder --bin ships -- ${{ matrix.part }}
       # The product doesn't check whether a Shootdown was dropped: it flushes then. And it does check that a page
       # table that goes is empty. Both tests are ignored in any other build, so look that they ran.
-      - run: >-
+      - if: matrix.part == '2/2'
+        run: >-
           cargo test --locked --release -p carrick-ladder --test fake_memory --
           product::a_dropped_shootdown_still_flushes product::a_page_table_goes_empty
           | tee /dev/stderr | grep 'test result: ok. 2 passed'
         env:
-          RUSTFLAGS: --cfg carrick_planted
+          RUSTFLAGS: --cfg carrick_planted -C force-unwind-tables=yes
       # A kernel without debug checks is so fast that a long call may be over before a test has done its part. These three make
       # their situation themselves, so they hold in a release build too: #5303.
-      - run: >-
+      - if: matrix.part == '2/2'
+        run: >-
           cargo test --locked --release -p carrick-ladder --test fake_linux -- --exact
           a_long_fork_gives_way a_kill_ends_a_long_fork whoever_closes_many_gives_way
           | tee /dev/stderr | grep 'test result: ok. 3 passed'
         env:
-          RUSTFLAGS: --cfg carrick_planted
+          RUSTFLAGS: --cfg carrick_planted -C force-unwind-tables=yes
       # What machine this was, and what its KVM had to say.
       - if: failure()
         run: |
@@ -404,7 +438,7 @@ jobs:
   # names every other job, and `tests/limits.rs` notices if one is missing.
   limits:
     if: always() && needs.what.outputs.code != 'false'
-    needs: [what, documents, lint, checks, sync, ships, mistakes-build, mistakes, miri, native-arm64, guest-arm64, records, soft-arm64, slices]
+    needs: [what, documents, lint, checks, sync, ships, mistakes-build, mistakes, miri, native-arm64, guest-arm64, mistakes-arm64, records, soft-arm64, only-builds-arm64, slices]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
@@ -418,3 +452,10 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           RESULTS: ${{ toJSON(needs) }}
+      # It only tells how long the tests took, so it never changes what this job says.
+      - if: ${{ !cancelled() }}
+        continue-on-error: true
+        timeout-minutes: 2
+        run: scripts/test-times.sh
+        env:
+          GH_TOKEN: ${{ github.token }}

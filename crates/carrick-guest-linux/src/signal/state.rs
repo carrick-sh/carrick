@@ -4,14 +4,14 @@
 //! model `families` in `carrick-kernel` can run this very file beside Linux's own family, by its path. Whatever this takes from
 //! its own crate comes through the first `use`, and the model has something there that goes by the same name.
 use super::{Remains, fewer_in_the_model, tests_beside, wrong};
-use carrick_kernel::{CpuSet, Kill, Moved, Process, Thread};
+use carrick_kernel::{AllStand, CpuSet, Halt, Kill, Moved, Process, Stood, Thread, WaitingIn, Was};
 use carrick_linux_abi::{
-    AtItsParentsEnd, ChildNews, Does, MaskChange, Pid, SigAction, SigActionFlag, SigCode, SigInfo,
-    Signal, SignalSet, Status, ThreadName, Uid, Word,
+    AtItsParentsEnd, ChildDid, ChildNews, Does, Limit, MaskChange, Pid, SaidInfo, SigAction,
+    SigActionFlag, SigCode, SigInfo, Signal, SignalSet, Status, ThreadName, Uid, Word,
 };
-use carrick_mem::{Array, Map, NoMemory, Ref, Sys, Vacant};
+use carrick_mem::{Array, Lone, Loose, Map, Ref, Rows, Sys, TakeError, Vacant};
 use carrick_sync::{Alert, Alerts, At, Drain, FamilyL, Law, Level, Locked, SignalsL, Top, Until};
-use carrick_wire::{Count, InARow, check, must};
+use carrick_wire::{InARow, check, must};
 use core::mem;
 
 /// How many looks one hold of `SignalsL` or `FamilyL` has: at a thread, at a process, or at the start of a [`Walk`]. No hold may take
@@ -23,20 +23,115 @@ const PORTION: usize = 1 + fewer_in_the_model!(63);
 
 /// How many looks are left in this hold. Whoever takes the lock makes one, and everybody who does something in that hold spends from the
 /// same one, for however many processes.
-pub(crate) struct Budget(usize);
-impl Budget {
-    pub(crate) fn of_one_hold() -> Budget {
-        Budget(PORTION)
+///
+/// Whoever sends a real-time signal, or says something with one, also has room here for all who may get it in this hold. Memory is taken before any
+/// lock.
+pub(crate) struct Budget<S: Sys> {
+    /// Bare: a count of looks.
+    looks: usize,
+    /// For those that wait each with its own: real-time ones, and whatever brings what a program has said. Empty if nobody has brought any.
+    rooms: Loose<Signal, TakenInfo, S>,
+    /// So many real-time signals may wait for whoever gets this one: `RLIMIT_SIGPENDING` in getrlimit(2). Whoever doesn't ask for it means
+    /// that there is room.
+    limit: Limit,
+    /// It should have waited with what it says, and had no place. So nobody has it, for this reason.
+    was_refused: Option<NotSent>,
+}
+impl<S: Sys> Budget<S> {
+    pub(crate) fn of_one_hold() -> Self {
+        Budget::with(Self::looks_of_one_hold())
+    }
+    /// Bare: a count of looks.
+    fn looks_of_one_hold() -> usize {
+        /// A quarter less, for a mistake.
+        const FEWER: usize = PORTION - PORTION / 4;
+        if wrong!(AHoldLooksAtFewer) {
+            FEWER
+        } else {
+            PORTION
+        }
+    }
+    /// Bare: a count of looks.
+    fn with(looks: usize) -> Self {
+        Budget {
+            looks,
+            rooms: Loose::new(),
+            limit: Limit::INFINITY,
+            was_refused: None,
+        }
+    }
+    /// The next hold looks as far as the first one, and has room for `most` who get this.
+    ///
+    /// If there is no memory, that is no error here. Then it's as if too many waited.
+    pub(crate) fn renews(
+        &mut self,
+        at: &mut At<'_, Top>,
+        needs: Needs,
+        most: AtMost,
+        brings: Brings,
+    ) {
+        self.looks = Self::looks_of_one_hold();
+        if needs == Needs::NoRoom {
+            return;
+        }
+        // It's plain to get them all each time. To make this faster, keep those that the last hold hasn't used.
+        self.rooms = Loose::new();
+        let how_many = match most {
+            AtMost::One => 1,
+            AtMost::AsManyAsItLooksAt => PORTION,
+        };
+        for _ in 0..how_many {
+            let Ok(room) = Lone::new(at, brings.into()) else {
+                return;
+            };
+            self.rooms.adds(room)
+        }
+    }
+    /// The next one who gets the signal has this limit.
+    pub(crate) fn is_for(&mut self, limit: Limit) {
+        self.limit = if wrong!(NobodysQueueIsFull) {
+            Limit::INFINITY
+        } else {
+            limit
+        }
+    }
+    /// What the call answers if somebody should have had it and hasn't.
+    pub(crate) fn says_so(&self) -> Result<(), NotSent> {
+        let why = self.was_refused.filter(|_| !wrong!(AFullQueueSaysNothing));
+        why.map_or(Ok(()), Err)
     }
     pub(crate) fn is_empty(&self) -> bool {
-        self.0 == 0
+        self.looks == 0
     }
     /// Whether there was one left. It's gone now.
     pub(crate) fn spends_one(&mut self) -> bool {
-        let left = self.0.checked_sub(1);
-        self.0 = left.unwrap_or(0);
+        let left = self.looks.checked_sub(1);
+        self.looks = left.unwrap_or(0);
         left.is_some()
     }
+}
+/// Memory for one signal that waits with its own.
+type Room<S> = Lone<Signal, TakenInfo, S>;
+/// Whether a signal waits with memory of its own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Needs {
+    NoRoom,
+    Room,
+}
+impl Needs {
+    pub(crate) fn new(signal: Option<Signal>, comes: Comes) -> Needs {
+        match (signal, comes) {
+            (Some(_), Comes::Said(_)) => Needs::Room,
+            (Some(signal), Comes::Its(_)) if signal.is_real_time() => Needs::Room,
+            _ => Needs::NoRoom,
+        }
+    }
+}
+/// How many can get a signal in one hold.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AtMost {
+    One,
+    AsManyAsItLooksAt,
 }
 
 /// Why a process that others can find has its kernel's [`Process`].
@@ -120,11 +215,14 @@ struct Ahead {
     last: Nth,
 }
 impl Ahead {
+    /// Whether this one was there as the walk began.
+    fn has(self, nth: Nth) -> bool {
+        nth <= self.last || wrong!(AWalkFollowsNewThreads)
+    }
     /// Those behind this one. `None` if there can't be any.
     fn behind(self, nth: Nth) -> Option<Ahead> {
         let next = nth.after()?;
-        let is_one = next <= self.last || wrong!(AWalkFollowsNewThreads);
-        is_one.then_some(Ahead { next, ..self })
+        self.has(next).then_some(Ahead { next, ..self })
     }
 }
 /// What a [`Walk`] does now, and with whom.
@@ -134,10 +232,18 @@ enum Phase {
     ///
     /// If an opposite one has come `since`, that has taken `signal` back too, and nothing is left to do. A newer one of its own kind changes
     /// nothing *(record: `stops_and_conts`)*.
+    ///
+    /// SIGCONT may have ended a halt. Then the same walk `tells` each thread to look, and that goes on to the last one, whatever comes
+    /// meanwhile. A later signal may have a handler, or stop nobody, and then nobody else would ever tell those that stand.
     TakesBack {
         ahead: Ahead,
         message: Message,
         since: Times,
+        tells: bool,
+    },
+    /// A halt has begun, and each thread has to look.
+    Halts {
+        ahead: Ahead,
     },
     /// `signal` waits for the process. This looks for a thread that takes it.
     Looks {
@@ -170,7 +276,8 @@ impl Phase {
     fn how_far(&self) -> HowFar {
         match *self {
             Phase::TakesBack { ahead, .. } => HowFar::Clearing(ahead.next),
-            Phase::Looks { ahead, .. }
+            Phase::Halts { ahead }
+            | Phase::Looks { ahead, .. }
             | Phase::Ignores { ahead, .. }
             | Phase::PassesOn { ahead, .. } => HowFar::Looking(ahead.next),
             Phase::Over => HowFar::Over,
@@ -229,7 +336,7 @@ pub(crate) struct ThreadPlace<S: Sys> {
     senders: Senders<S>,
 }
 impl<S: Sys> ThreadPlace<S> {
-    pub(crate) fn new(at: &mut At<'_, Top>) -> Result<Self, NoMemory> {
+    pub(crate) fn new(at: &mut At<'_, Top>) -> Result<Self, TakeError> {
         Ok(ThreadPlace {
             entry: Vacant::new(at)?,
             senders: Senders::new(at)?,
@@ -259,21 +366,13 @@ impl<'a, S: Sys> ForThread<'a, S> {
     pub(crate) fn action(self, at: &mut At<'_, Top>, signal: Signal) -> SigAction {
         self.process.action(at, signal)
     }
-    pub(crate) fn has_handler(self, at: &mut At<'_, Top>, signal: Signal) -> bool {
-        self.process.has_handler(at, self.nth, signal)
-    }
     pub(crate) fn waiting(self, at: &mut At<'_, Top>) -> SignalSet {
         self.process.waiting(at, self.nth)
     }
     pub(crate) fn frame_mask(self, at: &mut At<'_, Top>) -> SignalSet {
         self.process.frame_mask(at, self.nth)
     }
-    pub(crate) fn suspends(
-        self,
-        at: &mut At<'_, Top>,
-        these: SignalSet,
-        thread: &Thread<S>,
-    ) -> Result<(), Unwritten> {
+    pub(crate) fn suspends(self, at: &mut At<'_, Top>, these: SignalSet, thread: &Thread<S>) {
         self.process.suspends(at, self.nth, these, thread)
     }
     pub(crate) fn wakes(self, at: &mut At<'_, Top>, thread: &Thread<S>) {
@@ -335,16 +434,16 @@ impl<'a, S: Sys> ForThread<'a, S> {
         self.process
             .force_sigsegv(at, self.nth, process, failed_signal, code, addr)
     }
-    pub(crate) fn queue_sigsegv(
+    pub(crate) fn queues_a_mistake(
         self,
         at: &mut At<'_, Top>,
         process: &Process<S>,
         thread: &Thread<S>,
-        code: SigCode,
-        addr: Word,
+        signal: Signal,
+        info: TakenInfo,
     ) -> bool {
         self.process
-            .queue_sigsegv(at, self.nth, process, thread, code, addr)
+            .queues_a_mistake(at, self.nth, process, thread, signal, info)
     }
     pub(crate) fn changes_mask(
         self,
@@ -369,16 +468,6 @@ pub(crate) struct ThreadStat {
     /// Bare: count of threads in this process (including an exited leader while siblings live).
     pub(crate) threads: u32,
 }
-/// A handler should run now, and nobody has written that yet: one for a fault. It has a count of its own, or nobody could tell it from
-/// a call that isn't written.
-pub(super) fn misses_a_handler<S: Sys>() {
-    let what = if wrong!(AMissedHandlerIsACall) {
-        Count::UnknownCall
-    } else {
-        Count::HandlerMissed
-    };
-    S::count(what)
-}
 /// Compact `siginfo_t` payload carried by a [`Taken`] signal without putting 128 bytes in `Signals`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum TakenInfo {
@@ -387,12 +476,15 @@ pub(crate) enum TakenInfo {
         pid: Pid,
         user: Uid,
     },
-    /// Which child has ended. That is SIGCHLD, or what its `clone` has asked for.
+    /// What a child did. That is SIGCHLD, or what its `clone` has asked for.
     Child(ChildNews),
     Fault {
         code: SigCode,
         addr: Word,
     },
+    /// What a program has said: rt_sigqueueinfo(2).
+    Said(SaidInfo),
+    Nobody,
 }
 /// Who has sent a signal that waits, as its handler hears it. The numbers are those that the sender has in its container, and the receiver is in there too.
 ///
@@ -404,8 +496,10 @@ pub(crate) enum Sender {
     Process(Pid),
     /// `tkill` or `tgkill`.
     ToOneThread(Pid),
-    /// This child's end, and how it has ended.
-    AnEnd { child: Pid, how: Status },
+    /// What this child did: it has ended, stands still, or goes on.
+    AChild { child: Pid, did: ChildDid },
+    /// Too many wait already, so nobody knows any more.
+    Nobody,
 }
 impl From<Sender> for TakenInfo {
     fn from(sender: Sender) -> TakenInfo {
@@ -419,7 +513,8 @@ impl From<Sender> for TakenInfo {
             Sender::ToOneThread(pid) if wrong!(ATgkillIsAKill) => sent(SigCode::USER, pid),
             Sender::Process(pid) => sent(SigCode::USER, pid),
             Sender::ToOneThread(pid) => sent(SigCode::TKILL, pid),
-            Sender::AnEnd { child, how } => TakenInfo::Child(ChildNews::new(child, Uid(0), how)),
+            Sender::AChild { child, did } => TakenInfo::Child(ChildNews::new(child, Uid(0), did)),
+            Sender::Nobody => TakenInfo::Nobody,
         }
     }
 }
@@ -431,7 +526,7 @@ impl From<Sender> for TakenInfo {
 /// It's half a KiB, so it has memory of its own, as [`Actions`] has.
 struct Senders<S: Sys>(Array<Option<Sender>, S>);
 impl<S: Sys> Senders<S> {
-    fn new(at: &mut At<'_, Top>) -> Result<Self, NoMemory> {
+    fn new(at: &mut At<'_, Top>) -> Result<Self, TakeError> {
         let mut all = Array::new();
         all.reserve(at, Signal::all().count())?;
         for _ in Signal::all() {
@@ -447,10 +542,49 @@ impl<S: Sys> Senders<S> {
     /// It's sent. `waits` says what waited there before.
     fn notes(&mut self, signal: Signal, sender: Sender, waits: SignalSet) {
         let old = self.of(signal);
-        let was_an_end = matches!(old, Some(Sender::AnEnd { .. }));
+        let was_an_end = matches!(old, Some(Sender::AChild { .. }));
         let is_new = !waits.has(signal) || wrong!(TheLastSenderCounts);
         if is_new && !(was_an_end && wrong!(AnIgnoredChildIsStillNews)) {
             *old = Some(sender)
+        }
+    }
+}
+/// What a signal brings along on its way.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Brings {
+    Its(Sender),
+    /// `rt_sigqueueinfo` or `rt_tgsigqueueinfo`, and it says whatever it wants. That waits in a [`Rows`], as [`Senders`] would be 6 times as large.
+    Said(SaidInfo),
+}
+impl From<Sender> for Brings {
+    fn from(sender: Sender) -> Brings {
+        Brings::Its(sender)
+    }
+}
+impl From<Brings> for TakenInfo {
+    fn from(brings: Brings) -> TakenInfo {
+        match brings {
+            Brings::Its(sender) => sender.into(),
+            Brings::Said(said) => TakenInfo::Said(said),
+        }
+    }
+}
+/// The same in a [`Message`], which many holds have on their stack. What a program has said is in the [`Budget`]'s rooms already.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Comes {
+    Its(Sender),
+    Said(SigCode),
+}
+impl From<Sender> for Comes {
+    fn from(sender: Sender) -> Comes {
+        Comes::Its(sender)
+    }
+}
+impl From<Brings> for Comes {
+    fn from(brings: Brings) -> Comes {
+        match brings {
+            Brings::Its(sender) => Comes::Its(sender),
+            Brings::Said(said) => Comes::Said(said.code()),
         }
     }
 }
@@ -459,13 +593,13 @@ impl<S: Sys> Senders<S> {
 pub(crate) struct Message {
     pub(crate) signal: Signal,
     pub(crate) to: To,
-    pub(crate) from: Sender,
+    pub(crate) from: Comes,
 }
 #[cfg(test)]
 impl Message {
     /// Process 1 has sent it with `kill`, for tests that don't ask who it was.
     pub(crate) fn of_process_1(signal: Signal, to: To) -> Message {
-        let from = Sender::Process(Pid::FIRST);
+        let from = Sender::Process(Pid::FIRST).into();
         Message { signal, to, from }
     }
 }
@@ -475,6 +609,8 @@ impl TakenInfo {
             TakenInfo::Sent { code, pid, user } => SigInfo::sent(signal, code, pid, user),
             TakenInfo::Child(news) => SigInfo::of_a_child(signal, news),
             TakenInfo::Fault { code, addr } => SigInfo::fault(signal, code, addr),
+            TakenInfo::Said(said) => SigInfo::of_said(signal, said),
+            TakenInfo::Nobody => SigInfo::of_nobody(signal),
         }
     }
 }
@@ -493,6 +629,8 @@ pub(crate) struct OfOne<S: Sys> {
     for_thread: SignalSet,
     /// Who has sent those.
     senders: Senders<S>,
+    /// And the real-time ones among them, each with its own.
+    rows: Rows<Signal, TakenInfo, S>,
     /// A signal already taken (by a wait or a bad `rt_sigreturn`) waiting to be delivered on the way out.
     taken: Option<Taken>,
     /// What the thread held back before its call began to sleep with another mask: rt_sigsuspend(2), ppoll(2). The next handler's frame
@@ -510,6 +648,13 @@ pub(crate) struct OfOne<S: Sys> {
     /// It has [handed its children over](OfProcess::hands_over), and is here only until those of them have heard of its end that want to. So it's nobody's
     /// heir, and wants nothing more itself.
     has_handed_over: bool,
+    /// For which halt of the process it has counted itself.
+    stood: Stood,
+    /// The halt counts it as a thread that could run. It does until it [takes no signals any more](OfProcess::takes_no_more).
+    counts: bool,
+    /// How many SIGCONT its process had been sent when a stop signal for this thread alone was sent. If there are more by now, that is void, though
+    /// the walk of the SIGCONT may not have come here yet.
+    conts_then: Times,
     /// It has an [alert](SIGNAL) and hasn't looked yet. A test without a kernel has no thread that would know.
     #[cfg(test)]
     is_told: core::cell::Cell<bool>,
@@ -547,6 +692,7 @@ impl<S: Sys> OfOne<S> {
             held_back,
             for_thread: SignalSet::EMPTY,
             senders,
+            rows: Rows::new(),
             taken: None,
             before: None,
             runs,
@@ -554,6 +700,9 @@ impl<S: Sys> OfOne<S> {
             at_its_parents_end: AtItsParentsEnd(None),
             name,
             has_handed_over: false,
+            stood: Stood::default(),
+            counts: true,
+            conts_then: Times(0),
             #[cfg(test)]
             is_told: Default::default(),
         }
@@ -593,6 +742,16 @@ struct Signals<S: Sys> {
     for_process: SignalSet,
     /// Who has sent what is in [`for_process`](Signals::for_process).
     senders: Senders<S>,
+    /// The real-time ones among them, each with its own, in the order in which they came. One has a row unless there was no room for it. That one
+    /// waits like a standard one.
+    rows: Rows<Signal, TakenInfo, S>,
+    /// So many are in the rows here, in those of the threads, and in `gone`. Only [`that_wait`](Self::that_wait) says how many of them count.
+    ///
+    /// Bare: a count of signals.
+    in_rows: u64,
+    /// They wait no more, and this is the only way out of the rows. The next ones that come have their places, or somebody
+    /// [gives them back](OfProcess::gives_back) once the lock is open.
+    gone: Loose<Signal, TakenInfo, S>,
     sent_to_many: SentToMany,
     /// The process has ended, and is leaving its family. Nothing that still comes does anything.
     is_over: bool,
@@ -600,6 +759,11 @@ struct Signals<S: Sys> {
     stops: Times,
     /// How often it was sent SIGCONT.
     conts: Times,
+    /// Whether all of its threads have to stand still, and which do. **Whoever changes that has the family's lock around this one,** because the
+    /// parent hears of it in the same hold: see [`InTheFamily`]. Only a thread that comes off the count of a halt that is off needs nobody.
+    halt: Halt,
+    /// The signal that has begun the last one.
+    stopped_by: Signal,
     /// Whoever was made last. The next one comes after it, also if that one never came or has gone.
     last: Nth,
     /// One entry for each thread that lives.
@@ -637,7 +801,7 @@ impl<S: Sys> Law for Signals<S> {
 /// They are 2 KiB, so they aren't in the process itself, which goes over the kernel's stack once.
 struct Actions<S: Sys>(Array<SigAction, S>);
 impl<S: Sys> Actions<S> {
-    fn new(at: &mut At<'_, Top>) -> Result<Self, NoMemory> {
+    fn new(at: &mut At<'_, Top>) -> Result<Self, TakeError> {
         let mut all = Array::new();
         all.reserve(at, Signal::all().count())?;
         for _ in Signal::all() {
@@ -658,7 +822,7 @@ impl<S: Sys> Actions<S> {
 }
 /// A signal waits that the thread should take. It is told only of one that does something: it ends the process, or a handler
 /// runs. The only other thing that anybody tells a Linux thread is `BEGINS` in `family.rs`, and no wait ends with that.
-const SIGNAL: Alert = Alert::new(1);
+pub(super) const SIGNAL: Alert = Alert::new(1);
 
 /// How every wait of a Linux call goes: until what it waits for is there, or a signal comes.
 pub(crate) fn until_a_signal() -> Until {
@@ -685,8 +849,6 @@ enum Now<S: Sys> {
     Ends(Signal),
     /// It waits, and this thread has to take it: the process may leave a core file, or a handler runs.
     TakeIt(Option<Ref<Thread<S>>>),
-    /// It would stop the process, and nobody has written that.
-    Stops,
 }
 /// What a thread has taken on the way out.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -697,6 +859,12 @@ pub(crate) enum Next {
     Ends(Signal),
     /// Its handler runs now.
     Runs(Taken),
+    /// The next one stops the process, and still waits: see [`OfProcess::begins_to_stop`].
+    Stops,
+    /// The process has to stand still, and this thread hasn't counted itself yet: see [`OfProcess::stands`].
+    HasToStand,
+    /// It has, and sleeps on.
+    Stands,
 }
 /// What a wait hears when `SIGNAL` wakes it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -708,6 +876,10 @@ pub(crate) enum WaitSignal {
     /// A handler is to run, and the thread has taken its signal: it's in `OfOne::taken`, and `SIGNAL` is posted again for the way
     /// out. Its action says what becomes of the call.
     Runs(Then),
+    /// As in [`Next`]. `SIGNAL` is posted again, because not everybody who asks can stand where it is.
+    Stops,
+    HasToStand,
+    Stands,
 }
 /// `SA_RESTART` in sigaction(2): what a handler wants for a call that its signal has cut short.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -726,11 +898,7 @@ enum Source {
 impl<S: Sys> Now<S> {
     /// In the hold in which the signal was sent. Only a process without a thread has no `process` yet, and nobody sends it anything that
     /// ends it.
-    fn happens_to(
-        self,
-        at: &mut At<'_, SignalsL>,
-        process: Option<&Process<S>>,
-    ) -> Result<(), Unwritten> {
+    fn happens_to(self, at: &mut At<'_, SignalsL>, process: Option<&Process<S>>) {
         match self {
             Now::Nothing | Now::TakeIt(None) => {}
             // It counts from now on. Whatever comes later finds that the process has ended: #4698, fact 1.
@@ -743,9 +911,27 @@ impl<S: Sys> Now<S> {
                 }
             }
             Now::TakeIt(Some(thread)) => thread.post(at, SIGNAL),
-            Now::Stops => return Err(Unwritten),
         }
-        Ok(())
+    }
+}
+/// What a halt makes for the parent of its process to hear. The news comes out in a hold of the signals' lock, and the parent has to have it before
+/// the family's lock is open: `Known::tells_of_a_halt`.
+#[must_use = "its parent has to hear of it in the same hold of the family's lock"]
+pub(crate) enum OfAHalt {
+    /// None of its threads runs any more, by this signal.
+    AllStand(AllStand, Signal),
+    /// All stood, and now they go on.
+    GoesOn,
+    /// It goes on, and some of them had stood. That comes as SIGCHLD for a stop, and a wait says that it goes on *(record: `stop_short`)*.
+    CutShort(Signal),
+}
+/// The family's lock is around this hold of the signals' lock. Whoever says so gets the [`OfAHalt`] that a SIGCONT may make.
+pub(crate) struct InTheFamily {
+    news: Option<OfAHalt>,
+}
+impl InTheFamily {
+    fn new(_: &mut At<'_, FamilyL>) -> Self {
+        InTheFamily { news: None }
     }
 }
 /// Which signals `signal` cancels when sent (`SIGCONT` vs stop signals).
@@ -758,26 +944,34 @@ fn takes_back_set(signal: Signal) -> SignalSet {
     }
 }
 impl<S: Sys> Signals<S> {
-    fn empty(at: &mut At<'_, Top>, whose: Whose) -> Result<Self, NoMemory> {
-        Ok(Signals {
-            actions: Actions::new(at)?,
+    /// Whoever makes one allocates, so that nobody moves a whole `Signals` once more to say whether there was memory.
+    fn empty(whose: Whose, actions: Actions<S>, senders: Senders<S>) -> Self {
+        Signals {
+            actions,
             whose,
             for_process: SignalSet::EMPTY,
-            senders: Senders::new(at)?,
+            senders,
+            rows: Rows::new(),
+            in_rows: 0,
+            gone: Loose::new(),
             sent_to_many: SentToMany(0),
             is_over: false,
             stops: Times(0),
             conts: Times(0),
+            halt: Halt::default(),
+            stopped_by: Signal::SIGSTOP,
             last: Nth::FIRST,
             each: Map::new(),
             count: 0,
             the_first_ran_on: None,
             the_first_name: ThreadName::new(&[]),
-        })
+        }
     }
-    fn new(at: &mut At<'_, Top>, whose: Whose) -> Result<Self, NoMemory> {
-        let mut signals = Signals::empty(at, whose)?;
+    fn new(at: &mut At<'_, Top>, whose: Whose) -> Result<Self, TakeError> {
+        let actions = Actions::new(at)?;
+        let senders = Senders::new(at)?;
         let place = ThreadPlace::new(at)?;
+        let mut signals = Signals::empty(whose, actions, senders);
         signals.adds(
             place,
             Nth::FIRST,
@@ -797,6 +991,7 @@ impl<S: Sys> Signals<S> {
         name: ThreadName,
     ) {
         let new = OfOne::empty(place.senders, held_back, runs, name);
+        self.halt.one_more();
         let prev = self.each.insert(place.entry, nth, new);
         check(prev.is_none(), "a new thread has no signal state yet");
         self.count = self.count.saturating_add(1);
@@ -877,14 +1072,20 @@ impl<S: Sys> Signals<S> {
     }
     /// The signal is sent now, in this hold. What this doesn't finish is a [`Walk`]. It always has the same few things to do, so it does
     /// them also if this hold has no look left. A child's end counts on that: whoever finds the child finds that its SIGCHLD waits.
-    fn starts(&mut self, message: Message) -> (Now<S>, Phase) {
+    ///
+    /// SIGCONT ends a halt in this same hold, whatever the process wants done with the signal.
+    fn starts(
+        &mut self,
+        message: Message,
+        (budget, family): (&mut Budget<S>, &mut InTheFamily),
+    ) -> (Now<S>, Phase) {
         let signal = message.signal;
         if self.is_over && !wrong!(TheDeadStillHear) {
             return (Now::Nothing, Phase::Over);
         }
         let gone = takes_back_set(signal);
         if gone.is_empty() {
-            return self.is_sent(message);
+            return self.is_sent(message, budget);
         }
         // Its own kind, seen from the other one.
         let opposite = gone.lowest();
@@ -894,13 +1095,27 @@ impl<S: Sys> Signals<S> {
         if wrong!(ANewerOneDropsTheOlder) {
             since = self.both_kinds()
         }
-        self.for_process = self.for_process.without(gone);
+        self.process_loses(gone);
+        let ends = signal == Signal::SIGCONT && !wrong!(SigcontEndsNoStop);
+        let was = if ends { self.halt.ends() } else { Was::Off };
+        family.news = match was {
+            Was::Off | Was::AllRan => None,
+            Was::SomeStood if wrong!(AStopCutShortIsUnheard) => None,
+            Was::SomeStood => Some(OfAHalt::CutShort(self.stopped_by)),
+            Was::AllStood => Some(OfAHalt::GoesOn),
+        };
         (
             Now::Nothing,
             Phase::TakesBack {
                 ahead: self.everybody(),
                 message,
                 since,
+                tells: match was {
+                    Was::Off => false,
+                    Was::AllRan => !wrong!(IfAllRanNobodyLooks),
+                    Was::SomeStood => !wrong!(OnlyIfAllStoodTheyLook),
+                    Was::AllStood => true,
+                },
             },
         )
     }
@@ -909,13 +1124,15 @@ impl<S: Sys> Signals<S> {
     }
     /// It has taken back whatever it takes back. For one thread, that is all. For the process, it waits from now on, and somebody has to
     /// take it.
-    fn is_sent(&mut self, message: Message) -> (Now<S>, Phase) {
+    fn is_sent(&mut self, message: Message, budget: &mut Budget<S>) -> (Now<S>, Phase) {
         let Message { signal, to, from } = message;
         let thread = match to {
             To::Thread(thread) if !wrong!(ASignalGoesWithTheWrongThread) => thread,
             To::Thread(_) | To::Process | To::Many => {
-                self.senders.notes(signal, from, self.for_process);
-                self.for_process = self.for_process.with(signal.into());
+                let hears = !self.nobody_is_at_the_door(signal);
+                if !hears || !self.waits_from_now_on(None, signal, from, budget) {
+                    return (Now::Nothing, Phase::Over);
+                }
                 let looks = Phase::Looks {
                     ahead: self.everybody(),
                     signal,
@@ -935,15 +1152,167 @@ impl<S: Sys> Signals<S> {
             Now::Nothing
         };
         let takes_it = matches!(now, Now::TakeIt(_));
+        self.forgets_void_stops(key);
+        let conts = self.conts;
         if takes_it && wrong!(ATimerStopsAFork) {
             self.counts_as_sent_to_many()
         }
         if takes_it || !can_take {
-            let one = self.one_mut(key);
-            one.senders.notes(signal, from, one.for_thread);
-            one.for_thread = one.for_thread.with(signal.into())
+            let waits = self.waits_from_now_on(Some(key), signal, from, budget);
+            if !waits {
+                return (Now::Nothing, Phase::Over);
+            }
+            self.one_mut(key).conts_then = conts
         }
         (now, Phase::Over)
+    }
+    /// A stop signal that waits for this thread alone is gone if a SIGCONT has come since, also if its walk hasn't been here yet. All that wait
+    /// here have one number, so whoever adds one throws away those that are void.
+    fn forgets_void_stops(&mut self, nth: Nth) {
+        let conts = self.conts;
+        let one = must(
+            self.each.get_mut(&nth),
+            "every live thread has signal state",
+        );
+        let stops = one.for_thread.and(SignalSet::that_stop());
+        if !stops.is_empty() && one.conts_then != conts && !wrong!(AStopOutlivesTheContinue) {
+            one.for_thread = one.for_thread.without(stops);
+            // A program may have sent it with something to say. Then it has a place of its own, and that one doesn't count any more either.
+            if wrong!(AVoidStopKeepsItsPlace) {
+                return;
+            }
+            one.rows
+                .loses_all_of(|signal| stops.has(*signal), &mut self.gone)
+        }
+    }
+    /// Whether this signal, which ends the process, does so now. As long as the process has to stand, only SIGKILL does. All others wait, and the end
+    /// of the halt tells everybody to look *(record: `stop_short`)*.
+    fn ends_it_now(&self, signal: Signal) -> bool {
+        !self.halt.is_on() || signal == Signal::SIGKILL || wrong!(ASignalEndsAStoppedProcess)
+    }
+    /// It does nothing, and the first thread lets it through. Then it's gone at once, also if too many wait already, and whoever else may wait
+    /// for it *(records: `waits_at_the_door`, `waits_for_signals`)*.
+    fn nobody_is_at_the_door(&self, signal: Signal) -> bool {
+        let does_nothing = !self.is_caught(signal) && self.does(signal) == Does::Nothing;
+        let first = self.each.starting_at(&Nth::FIRST);
+        does_nothing && first.is_some_and(|(_, one)| self.can_take(one, signal))
+    }
+    /// So many wait, each with its own: `RLIMIT_SIGPENDING`. Linux counts for a user, and standard ones too. What has left its row doesn't count,
+    /// whoever has made it go.
+    ///
+    /// Bare: a count of signals.
+    fn that_wait(&self) -> u64 {
+        if wrong!(APlaceNeverComesBack) {
+            return self.in_rows;
+        }
+        let that_wait = self.in_rows.checked_sub(self.gone.how_many());
+        must(that_wait, "no more go than have come")
+    }
+    /// A place in a row for what is in `room`. One that is only there to be given back will do, and then `room` goes back with the sender. So
+    /// all of them together never take more memory than the most that have waited at once.
+    fn place_for(&mut self, room: Room<S>, budget: &mut Budget<S>) -> Room<S> {
+        let old = (!wrong!(WhatIsGonePilesUp)).then(|| self.gone.takes());
+        let Some(mut old) = old.flatten() else {
+            self.in_rows = self.in_rows.saturating_add(1);
+            return room;
+        };
+        *old = *room;
+        budget.rooms.adds(room);
+        old
+    }
+    /// It waits for this thread, or for the process. False if nobody has it, because too many wait: signal(7), getrlimit(2), and *(record:
+    /// `told_with_signals-full`)*.
+    fn waits_from_now_on(
+        &mut self,
+        thread: Option<Nth>,
+        signal: Signal,
+        brings: Comes,
+        budget: &mut Budget<S>,
+    ) -> bool {
+        let is_full = self.that_wait() >= budget.limit.0;
+        let is_real_time = signal.is_real_time() && !wrong!(RealTimeSignalsMerge);
+        let waits_already = match thread {
+            Some(nth) => self.one(nth).for_thread.has(signal),
+            None => self.for_process.has(signal),
+        };
+        if waits_already && !is_real_time && !wrong!(TheLastSenderCounts) {
+            // Both are one, and the first one stays.
+            return true;
+        }
+        // What a program says is no answer to EAGAIN: only these two calls hear that somebody has too many.
+        let comes_as = match brings {
+            Comes::Its(Sender::ToOneThread(_)) if is_full && is_real_time => None,
+            Comes::Its(Sender::ToOneThread(_)) if is_full => Some(Sender::Nobody.into()),
+            Comes::Its(Sender::AChild { .. }) if is_full && is_real_time => return false,
+            Comes::Its(_) if is_full && is_real_time => Some(Sender::Nobody.into()),
+            Comes::Said(code) if is_full && is_real_time => {
+                let is_as_from_kill = code == SigCode::USER;
+                is_as_from_kill.then_some(Sender::Nobody.into())
+            }
+            Comes::Said(code) if is_full && code.get() < 0 => Some(Sender::Nobody.into()),
+            Comes::Its(_) | Comes::Said(_) => Some(brings),
+        };
+        let needs = Needs::new(Some(signal), comes_as.unwrap_or(brings)) == Needs::Room;
+        let has_room = !is_full || !is_real_time;
+        // One that nobody uses stays there, because nothing is given back in a hold.
+        let room = (needs && has_room && !wrong!(RealTimeSignalsMerge))
+            .then(|| budget.rooms.takes())
+            .flatten()
+            .map(|room| self.place_for(room, budget));
+        let from = match (comes_as, &room) {
+            (Some(brings), Some(_)) => brings,
+            // Without memory it's as if too many waited.
+            (Some(Comes::Its(Sender::ToOneThread(_))), None)
+                if is_real_time && !wrong!(NobodyHearsThatATkillIsLost) =>
+            {
+                budget.was_refused = Some(NotSent::NoMemory);
+                return false;
+            }
+            (Some(Comes::Its(from)), None) => from.into(),
+            (Some(Comes::Said(_)), None) if !is_real_time => Sender::Nobody.into(),
+            (Some(Comes::Said(_)) | None, None) | (None, Some(_)) => {
+                budget.was_refused = Some(if is_full {
+                    NotSent::TooManyWait
+                } else {
+                    NotSent::NoMemory
+                });
+                return false;
+            }
+        };
+        let (waits, senders, rows) = match thread {
+            Some(nth) => {
+                let one = must(
+                    self.each.get_mut(&nth),
+                    "every live thread has signal state",
+                );
+                (&mut one.for_thread, &mut one.senders, &mut one.rows)
+            }
+            None => (&mut self.for_process, &mut self.senders, &mut self.rows),
+        };
+        match room {
+            Some(mut room) => {
+                // The other kind was there before the lock.
+                if let Comes::Its(sender) = from {
+                    *room = sender.into()
+                }
+                rows.adds(signal, room)
+            }
+            None => {
+                let from = match from {
+                    Comes::Its(from) => from,
+                    Comes::Said(_) => Sender::Nobody,
+                };
+                senders.notes(signal, from, *waits)
+            }
+        }
+        *waits = waits.with(signal.into());
+        true
+    }
+    /// All of these that wait for the process are gone, however many they are.
+    fn process_loses(&mut self, these: SignalSet) {
+        self.for_process = self.for_process.without(these);
+        self.rows
+            .loses_all_of(|signal| these.has(*signal), &mut self.gone)
     }
     /// Whether this thread would take the signal now: it doesn't hold it back, and doesn't sleep where no handler can run.
     fn can_take(&self, one: &OfOne<S>, signal: Signal) -> bool {
@@ -960,11 +1329,62 @@ impl<S: Sys> Signals<S> {
         }
         match self.does(signal) {
             Does::Nothing => Now::Nothing,
-            Does::Ends => Now::Ends(signal),
-            Does::EndsWithACore => Now::TakeIt(recipient),
+            Does::Ends if self.ends_it_now(signal) => Now::Ends(signal),
             Does::Stops if wrong!(AStopDoesNothing) => Now::Nothing,
-            Does::Stops => Now::Stops,
+            Does::Ends | Does::EndsWithACore | Does::Stops => Now::TakeIt(recipient),
         }
+    }
+    /// See [`OfProcess::begins_to_stop`].
+    fn begins_to_stop(
+        &mut self,
+        at: &mut At<'_, SignalsL>,
+        nth: Nth,
+        budget: &mut Budget<S>,
+    ) -> Phase {
+        let key = self.key_of(nth);
+        let next = self.next_for(key).filter(|_| !self.halt.is_on());
+        let stops = |&(signal, _): &(Signal, Source)| {
+            !self.is_caught(signal) && self.does(signal) == Does::Stops
+        };
+        let Some(next) = next.filter(stops) else {
+            return Phase::Over;
+        };
+        if wrong!(ATakenStopKeepsItsPlace) {
+            self.for_process = self.for_process.without(next.0.into())
+        } else {
+            self.loses(key, next)
+        }
+        self.stopped_by = next.0;
+        check(self.halt.begins(), "it was off a moment ago");
+        let ahead = self.everybody();
+        self.goes(at, Phase::Halts { ahead }, budget).1
+    }
+    /// See [`OfProcess::stands`].
+    fn stands(&mut self, nth: Nth) -> Option<OfAHalt> {
+        if !self.halt.is_on() {
+            return None;
+        }
+        let key = self.key_of(nth);
+        let one = must(
+            self.each.get_mut(&key),
+            "every live thread has signal state",
+        );
+        let all = self.halt.stands(&mut one.stood)?;
+        Some(OfAHalt::AllStand(all, self.stopped_by))
+    }
+    /// This thread leaves, and the halt doesn't count it any more.
+    fn counts_no_more(&mut self, nth: Nth) -> Option<OfAHalt> {
+        let one = self.each.get_mut(&nth)?;
+        if !mem::replace(&mut one.counts, false) {
+            return None;
+        }
+        let all = self.halt.one_less(&one.stood)?;
+        Some(OfAHalt::AllStand(all, self.stopped_by))
+    }
+    /// Whether this thread has to stand, and hasn't counted itself yet. So it needs its alert, or nobody would hear that all stand.
+    fn has_to_stand(&self, nth: Nth) -> bool {
+        let one = self.one(nth);
+        self.halt.is_on() && !self.halt.has_counted(&one.stood) && !wrong!(AnAlertForTheHaltIsLost)
     }
     fn counts_as_sent_to_many(&mut self) {
         let so_many = self.sent_to_many.0.checked_add(1);
@@ -993,8 +1413,7 @@ impl<S: Sys> Signals<S> {
     /// The first of those, if there is one.
     fn first_of(&self, ahead: Ahead) -> Option<(Nth, &OfOne<S>)> {
         let (&nth, one) = self.each.starting_at(&ahead.next)?;
-        let is_one = nth <= ahead.last || wrong!(AWalkFollowsNewThreads);
-        is_one.then_some((nth, one))
+        ahead.has(nth).then_some((nth, one))
     }
     /// Whoever leaves holds everything back. Of those behind `nth`, this is the last one, or it's `nth` itself. Only a planted mistake asks.
     fn last_that_leaves(&self, nth: Nth) -> Nth {
@@ -1009,13 +1428,25 @@ impl<S: Sys> Signals<S> {
     }
     /// Takes these from the first of those, and says who comes behind it. `None` if there is nobody any more.
     fn clears_one(&mut self, ahead: Ahead, gone: SignalSet) -> Option<Ahead> {
-        let (nth, _) = self.first_of(ahead)?;
-        let one = must(self.each.get_mut(&nth), "it was just there");
+        if wrong!(ALookGoesDownTwice) {
+            self.first_of(ahead)?;
+        }
+        let (&nth, one) = self.each.starting_at_mut(&ahead.next)?;
+        if !ahead.has(nth) {
+            return None;
+        }
         one.for_thread = one.for_thread.without(gone);
+        one.rows
+            .loses_all_of(|signal| gone.has(*signal), &mut self.gone);
         ahead.behind(nth)
     }
     /// One step. It looks at one thread, or finds that nobody is left.
-    fn step(&mut self, at: &mut At<'_, SignalsL>, phase: Phase) -> (Now<S>, Phase) {
+    fn step(
+        &mut self,
+        at: &mut At<'_, SignalsL>,
+        phase: Phase,
+        budget: &mut Budget<S>,
+    ) -> (Now<S>, Phase) {
         match phase {
             Phase::TakesBack { .. } | Phase::Looks { .. }
                 if self.is_over && !wrong!(TheDeadStillHear) =>
@@ -1026,6 +1457,7 @@ impl<S: Sys> Signals<S> {
                 ahead,
                 message,
                 since,
+                tells,
             } => {
                 let signal = message.signal;
                 let now = if wrong!(ANewerOneDropsTheOlder) {
@@ -1033,10 +1465,19 @@ impl<S: Sys> Signals<S> {
                 } else {
                     *self.opposites(signal)
                 };
-                if now != since && !wrong!(StopContClearRunsOnAfterNew) {
+                let is_void = now != since && !wrong!(StopContClearRunsOnAfterNew);
+                if is_void && (!tells || wrong!(AnySignalEndsTheWalk)) {
                     return (Now::Nothing, Phase::Over);
                 }
-                let next = self.clears_one(ahead, takes_back_set(signal));
+                if tells && let Some((_, one)) = self.first_of(ahead) {
+                    one.hears(at)
+                }
+                let gone = if is_void {
+                    SignalSet::EMPTY
+                } else {
+                    takes_back_set(signal)
+                };
+                let next = self.clears_one(ahead, gone);
                 let next = next.or_else(|| wrong!(AClearingBeginsAgain).then(|| self.everybody()));
                 match next {
                     Some(ahead) => (
@@ -1045,10 +1486,20 @@ impl<S: Sys> Signals<S> {
                             ahead,
                             message,
                             since,
+                            tells,
                         },
                     ),
-                    None => self.is_sent(message),
+                    None if is_void => (Now::Nothing, Phase::Over),
+                    None => self.is_sent(message, budget),
                 }
+            }
+            Phase::Halts { ahead } => {
+                let next = self.first_of(ahead).and_then(|(nth, one)| {
+                    one.hears(at);
+                    ahead.behind(nth)
+                });
+                let goes_on = |ahead| Phase::Halts { ahead };
+                (Now::Nothing, next.map_or(Phase::Over, goes_on))
             }
             Phase::Looks { ahead, signal, to } => self.looks_at_one(ahead, signal, to),
             Phase::Ignores { ahead, signal } => {
@@ -1074,7 +1525,12 @@ impl<S: Sys> Signals<S> {
         let Some((nth, one)) = self.first_of(ahead) else {
             return (Now::Nothing, Phase::Over);
         };
-        if !self.can_take(one, signal) {
+        let looks_on = wrong!(AStopTakesTheLastThread)
+            && self.does(signal) == Does::Stops
+            && ahead
+                .behind(nth)
+                .is_some_and(|ahead| self.first_of(ahead).is_some());
+        if !self.can_take(one, signal) || looks_on {
             let goes_on = |ahead| Phase::Looks { ahead, signal, to };
             return (Now::Nothing, ahead.behind(nth).map_or(Phase::Over, goes_on));
         }
@@ -1086,7 +1542,7 @@ impl<S: Sys> Signals<S> {
                 self.counts_as_sent_to_many()
             }
         } else {
-            self.for_process = self.for_process.without(signal.into())
+            self.process_loses(signal.into())
         }
         (now, Phase::Over)
     }
@@ -1124,12 +1580,27 @@ impl<S: Sys> Signals<S> {
         let next = ahead.behind(nth).filter(|_| !is_done);
         next.map_or(Phase::Over, goes_on)
     }
+    /// From now on this thread sleeps where no handler runs. Whether that is new, and which signals somebody else should take.
+    ///
+    /// A signal that stops the process isn't one of them. It waits for this thread, however long that sleeps. A parent in `vfork` never comes here,
+    /// because it hears of nothing but a kill, and so a signal that it was told of waits for it too *(record: `stop_short`)*.
+    fn sleeps_deeper(&mut self, nth: Nth) -> (bool, SignalSet) {
+        let stops = Signal::all()
+            .filter(|one| self.does(*one) == Does::Stops && !self.is_caught(*one))
+            .filter(|_| !wrong!(AStopIsPassedOn));
+        let stops: SignalSet = stops.collect();
+        let for_process = self.for_process;
+        let one = self.one_mut(nth);
+        let before = mem::replace(&mut one.can_take, CanTake::OnlyFatal);
+        let others = for_process.without(one.held_back).without(stops);
+        (before == CanTake::Any, others)
+    }
     /// Goes on with the walk for as long as this hold has looks. Nobody else makes a step.
     fn goes(
         &mut self,
         at: &mut At<'_, SignalsL>,
         mut phase: Phase,
-        budget: &mut Budget,
+        budget: &mut Budget<S>,
     ) -> (Now<S>, Phase) {
         let mut now = Now::Nothing;
         while !matches!(phase, Phase::Over) {
@@ -1138,7 +1609,7 @@ impl<S: Sys> Signals<S> {
                 break;
             }
             let before = phase.how_far();
-            (now, phase) = self.step(at, phase);
+            (now, phase) = self.step(at, phase, budget);
             if cfg!(debug_assertions) {
                 check(phase.how_far() > before, "a walk gets on with each step")
             }
@@ -1151,7 +1622,7 @@ impl<S: Sys> Signals<S> {
         at: &mut At<'_, SignalsL>,
         not: Nth,
         signals: SignalSet,
-        budget: &mut Budget,
+        budget: &mut Budget<S>,
     ) -> Phase {
         if signals.is_empty() || wrong!(NobodyPassesItOn) {
             return Phase::Over;
@@ -1181,7 +1652,7 @@ impl<S: Sys> Signals<S> {
         at: &mut At<'_, SignalsL>,
         process: Option<&Process<S>>,
         mut walk: Walk,
-        budget: &mut Budget,
+        (budget, family): (&mut Budget<S>, &mut InTheFamily),
     ) -> Walk {
         while let Stage::Asks(ahead) = walk.stage
             && budget.spends_one()
@@ -1196,11 +1667,15 @@ impl<S: Sys> Signals<S> {
             let message = Message {
                 signal,
                 to: To::Process,
-                from: Sender::Process(must(walk.parent, "somebody's end has begun this")),
+                from: Sender::Process(must(walk.parent, "somebody's end has begun this")).into(),
             };
-            let (now, phase) = self.is_told(at, message, budget);
-            OfProcess::happens_in_the_family(now, at, process);
-            walk.stage = Stage::Goes(phase)
+            let (now, phase) = self.is_told(at, message, (budget, family));
+            now.happens_to(at, process);
+            walk.stage = Stage::Goes(phase);
+            // Whoever has this hold tells its parent first.
+            if family.news.is_some() {
+                break;
+            }
         }
         walk
     }
@@ -1209,21 +1684,23 @@ impl<S: Sys> Signals<S> {
         &mut self,
         at: &mut At<'_, SignalsL>,
         message: Message,
-        budget: &mut Budget,
+        (budget, family): (&mut Budget<S>, &mut InTheFamily),
     ) -> (Now<S>, Phase) {
         budget.spends_one();
-        match self.starts(message) {
+        match self.starts(message, (budget, family)) {
             (now, Phase::Over) => (now, Phase::Over),
             (_, phase) => self.goes(at, phase, budget),
         }
     }
     /// If SIGCHLD is ignored, nobody sends it at all: then it doesn't wait either, not even if it's held back (#4694, fact 14).
     /// Otherwise it goes as any other signal. If one waits already, that one stays, and with it which child it's about.
-    fn child_has_ended(
+    ///
+    /// The same goes for a child that stands still or goes on, but nobody sends that if the action has `SA_NOCLDSTOP`: sigaction(2).
+    fn child_has_news(
         &mut self,
         at: &mut At<'_, SignalsL>,
         about: Sender,
-        budget: &mut Budget,
+        does: (&mut Budget<S>, &mut InTheFamily),
     ) -> (Now<S>, Phase) {
         if wrong!(ChildrenEndUnheard) {
             return (Now::Nothing, Phase::Over);
@@ -1233,12 +1710,23 @@ impl<S: Sys> Signals<S> {
         {
             return (Now::Nothing, Phase::Over);
         }
+        let is_an_end = matches!(
+            about,
+            Sender::AChild {
+                did: ChildDid::Ended(_),
+                ..
+            }
+        );
+        let flags = self.actions.of(Signal::SIGCHLD).flags;
+        if !is_an_end && flags.has(SigActionFlag::NOCLDSTOP) && !wrong!(EveryStopIsHeard) {
+            return (Now::Nothing, Phase::Over);
+        }
         let message = Message {
             signal: Signal::SIGCHLD,
             to: To::Process,
-            from: about,
+            from: about.into(),
         };
-        self.is_told(at, message, budget)
+        self.is_told(at, message, does)
     }
     /// What a child leaves behind that ends now and sends SIGCHLD.
     fn what_remains(&mut self) -> Remains {
@@ -1273,69 +1761,103 @@ impl<S: Sys> Signals<S> {
         };
         (looks, orphan)
     }
+    /// The next signal that this thread would take, and where it waits.
+    fn next_for(&mut self, nth: Nth) -> Option<(Signal, Source)> {
+        self.forgets_void_stops(nth);
+        let one = self.one(nth);
+        let own = one.for_thread.without(one.held_back);
+        let shared = self.for_process.without(one.held_back);
+        let last = wrong!(ProcessBeforeThread) && !shared.is_empty();
+        let (all, source) = if own.is_empty() || last {
+            (shared, Source::Process)
+        } else {
+            (own, Source::Thread)
+        };
+        let mistakes = if wrong!(TheLowestIsAlwaysFirst) {
+            SignalSet::EMPTY
+        } else {
+            all.and(SignalSet::of_mistakes())
+        };
+        let next = mistakes.lowest().or_else(|| all.lowest())?;
+        Some((next, source))
+    }
     /// The next signal that does something for this thread. Whatever would come before it and does nothing is gone.
+    ///
+    /// **A halt comes before all of them.** As long as the process has to stand, no thread takes anything.
     fn takes(&mut self, nth: Nth) -> Next {
         let key = self.key_of(nth);
+        if self.halt.is_on() && !wrong!(ASignalComesBeforeTheHalt) {
+            return if self.halt.has_counted(&self.one(key).stood) {
+                Next::Stands
+            } else {
+                Next::HasToStand
+            };
+        }
         if let Some(taken) = self.one_mut(key).taken.take() {
             return Next::Runs(taken);
         }
         loop {
-            let (held_back, own, shared) = {
-                let one = self.one(key);
-                (
-                    one.held_back,
-                    one.for_thread.without(one.held_back),
-                    self.for_process.without(one.held_back),
-                )
-            };
-            let last = wrong!(ProcessBeforeThread) && !shared.is_empty();
-            let from_process = own.is_empty() || last;
-            let all = if from_process { shared } else { own };
-            let mistakes = if wrong!(TheLowestIsAlwaysFirst) {
-                SignalSet::EMPTY
-            } else {
-                all.and(SignalSet::of_mistakes())
-            };
-            let Some(next) = mistakes.lowest().or_else(|| all.lowest()) else {
+            let Some((next, source)) = self.next_for(key) else {
                 return Next::Nothing;
             };
-            let sender = if from_process {
-                *self.senders.of(next)
-            } else {
-                *self.one_mut(key).senders.of(next)
+            let is_caught = self.is_caught(next);
+            let does = self.does(next);
+            if !is_caught && does == Does::Stops && !wrong!(AStopThatWaitedIsForgotten) {
+                return Next::Stops;
+            }
+            if !is_caught && matches!(does, Does::Nothing | Does::Stops) {
+                self.loses(key, (next, source));
+                continue;
+            }
+            let (waits, senders, rows) = match source {
+                Source::Process => (&mut self.for_process, &mut self.senders, &mut self.rows),
+                Source::Thread => {
+                    let one = must(
+                        self.each.get_mut(&key),
+                        "every live thread has signal state",
+                    );
+                    (&mut one.for_thread, &mut one.senders, &mut one.rows)
+                }
             };
+            let its = rows.takes(&next);
+            let sender = its.as_ref().map(|its| **its);
+            let sender = sender.or_else(|| senders.of(next).map(Into::into));
+            if its.is_none() || !rows.has(&next) {
+                *waits = waits.without(next.into())
+            }
+            if let Some(its) = its {
+                self.gone.adds(its)
+            }
             // The process may never have had this signal. Then nobody else's name is there to take.
             #[cfg(carrick_planted)]
             let sender = if wrong!(AThreadsOwnHasTheProcessesSender) {
-                self.senders.of(next).or(sender)
+                self.senders.of(next).map(Into::into).or(sender)
             } else {
                 sender
             };
-            if from_process {
-                self.for_process = self.for_process.without(next.into());
-            } else {
-                let one = self.one_mut(key);
-                one.for_thread = one.for_thread.without(next.into());
-            }
-            if self.is_caught(next) {
+            if is_caught {
                 let action = self.take_action(next);
                 return Next::Runs(Taken {
                     signal: next,
                     action,
-                    info: must(sender, "a signal waits, and nobody has sent it").into(),
+                    info: must(sender, "a signal waits, and nobody has sent it"),
                 });
             }
-            let does = self.does(next);
-            if does == Does::Stops {
-                if !wrong!(AStopThatWaitedIsForgotten) {
-                    S::count(Count::UnknownCall)
-                }
-                continue;
+            return Next::Ends(next);
+        }
+    }
+    /// All of this number that wait there are gone, in one step: it does nothing, or it stops the process, and then there is only one.
+    fn loses(&mut self, nth: Nth, (signal, source): (Signal, Source)) {
+        match source {
+            Source::Process => self.process_loses(signal.into()),
+            Source::Thread => {
+                let one = must(
+                    self.each.get_mut(&nth),
+                    "every live thread has signal state",
+                );
+                one.for_thread = one.for_thread.without(signal.into());
+                one.rows.loses(&signal, &mut self.gone)
             }
-            if does != Does::Nothing {
-                return Next::Ends(next);
-            }
-            let _ = held_back;
         }
     }
     /// Takes only a pending unblocked signal that ends the process, leaving caught signals pending.
@@ -1350,6 +1872,7 @@ impl<S: Sys> Signals<S> {
             while let Some(sig) = candidates.lowest() {
                 candidates = candidates.without(sig.into());
                 if !this.is_caught(sig)
+                    && (this.ends_it_now(sig) || wrong!(ABreathEndsAStoppedProcess))
                     && matches!(this.does(sig), Does::Ends | Does::EndsWithACore)
                 {
                     match source {
@@ -1378,7 +1901,7 @@ impl<S: Sys> Signals<S> {
         if !self.is_ignored(signal) || wrong!(AnIgnoredOneStillWaits) {
             return (old, Phase::Over);
         }
-        self.for_process = self.for_process.without(signal.into());
+        self.process_loses(signal.into());
         let ahead = self.everybody();
         (old, Phase::Ignores { ahead, signal })
     }
@@ -1401,18 +1924,70 @@ impl<S: Sys> Rest<S> {
             other,
         })
     }
-    /// `signals` are those in which it began. `between` comes before each hold.
+    /// Whether it still has to send a signal, for its parent's end. That may be SIGCONT, so the family's lock has to be around it.
+    pub(crate) fn has_to_send(&self) -> bool {
+        !self.other.then.is_empty()
+    }
+    /// `signals` are those in which it began. `between` comes before each hold. If it has more signals to [send](Self::sends), that comes first.
+    pub(crate) fn finishes<H: Level>(
+        self,
+        at: &mut At<'_, H>,
+        signals: &OfProcess<S>,
+        budget: &mut Budget<S>,
+        between: fn(&mut At<'_, H>),
+    ) {
+        let process = self.process.as_deref();
+        signals.finishes(
+            at,
+            process,
+            self.sigchld,
+            &mut Budget::of_one_hold(),
+            between,
+        );
+        signals.finishes(at, process, self.other, budget, between)
+    }
+    /// One hold of those that it still [has to send](Self::has_to_send), and what is left then.
+    pub(crate) fn sends(
+        &mut self,
+        at: &mut At<'_, FamilyL>,
+        signals: &OfProcess<S>,
+        budget: &mut Budget<S>,
+    ) -> Option<OfAHalt> {
+        let process = self.process.as_deref();
+        let (other, news) = signals.sends_more(at, process, self.other, budget);
+        self.other = other;
+        news
+    }
+    /// If only SIGCHLD was sent, this is all of it, in less room.
+    pub(crate) fn of_sigchld(self) -> RestOfSigchld<S> {
+        check(self.other.is_over(), "another signal is on its way too");
+        RestOfSigchld {
+            process: self.process,
+            walk: self.sigchld,
+        }
+    }
+}
+/// What is left of a SIGCHLD that came alone, as [`Rest`] has it for two signals.
+#[must_use = "until it's finished, somebody may not have heard of a signal"]
+pub(crate) struct RestOfSigchld<S: Sys> {
+    process: Option<Ref<Process<S>>>,
+    walk: Walk,
+}
+impl<S: Sys> RestOfSigchld<S> {
+    /// As [`Rest::finishes`].
     pub(crate) fn finishes<H: Level>(
         self,
         at: &mut At<'_, H>,
         signals: &OfProcess<S>,
         between: fn(&mut At<'_, H>),
-    ) -> Result<(), Unwritten> {
-        let process = self.process.as_deref();
-        let sigchld = signals.finishes(at, process, self.sigchld, between);
-        signals
-            .finishes(at, process, self.other, between)
-            .and(sigchld)
+    ) {
+        signals.finishes(
+            at,
+            self.process.as_deref(),
+            self.walk,
+            &mut Budget::of_one_hold(),
+            between,
+        )
     }
 }
 impl<S: Sys> OfProcess<S> {
@@ -1429,57 +2004,75 @@ impl<S: Sys> OfProcess<S> {
         }
     }
     /// The signal is sent to one thread or to the whole process, in this hold of the caller's, or in one of its own.
-    pub(crate) fn is_told<H: Level>(
+    #[must_use = "its parent has to hear the news in this hold of the family's lock"]
+    pub(crate) fn is_told(
         &self,
-        at: &mut At<'_, H>,
+        at: &mut At<'_, FamilyL>,
         process: Option<&Process<S>>,
         message: Message,
-        budget: &mut Budget,
-    ) -> Result<Walk, Unwritten> {
-        self.all.with(at, |all, at| {
-            let (now, phase) = all.is_told(at, message, budget);
-            now.happens_to(at, process)?;
-            Ok(self.walk(phase))
-        })
+        budget: &mut Budget<S>,
+    ) -> (Walk, Option<OfAHalt>) {
+        let mut family = InTheFamily::new(at);
+        let walk = self.all.with(at, |all, at| {
+            let (now, phase) = all.is_told(at, message, (budget, &mut family));
+            now.happens_to(at, process);
+            self.walk(phase)
+        });
+        (walk, family.news)
     }
     /// The same, and what is left to do of it.
     // In a function of its own, or its caller would have room for this too in a hold that goes through many processes.
     #[inline(never)]
-    pub(crate) fn tells<H: Level>(
+    #[must_use = "its parent has to hear the news in this hold of the family's lock"]
+    pub(crate) fn tells(
         &self,
-        at: &mut At<'_, H>,
+        at: &mut At<'_, FamilyL>,
         process: Option<&Ref<Process<S>>>,
         message: Message,
-        budget: &mut Budget,
-    ) -> Result<Option<Rest<S>>, Unwritten> {
-        let walk = self.is_told(at, process.map(|process| &**process), message, budget)?;
-        Ok(Rest::of(process, walk))
+        budget: &mut Budget<S>,
+    ) -> (Option<Rest<S>>, Option<OfAHalt>) {
+        let (walk, news) = self.is_told(at, process.map(|process| &**process), message, budget);
+        (Rest::of(process, walk), news)
     }
-    /// One more hold of a walk.
+    /// One more hold of a walk, which sends no other signal.
     fn goes_on<H: Level>(
         &self,
         at: &mut At<'_, H>,
         process: Option<&Process<S>>,
         walk: Walk,
-        budget: &mut Budget,
-    ) -> Result<Walk, Unwritten> {
-        check(
-            walk.owner == self.owner(),
-            "a walk goes on in another process",
-        );
+        budget: &mut Budget<S>,
+    ) -> Walk {
+        self.is_its(&walk);
         self.all.with(at, |all, at| {
             let mut walk = walk;
             if let Stage::Goes(phase) = walk.stage {
                 let (now, phase) = all.goes(at, phase, budget);
                 walk.stage = Stage::Goes(phase);
-                if walk.then.is_empty() {
-                    now.happens_to(at, process)?
-                } else {
-                    Self::happens_in_the_family(now, at, process)
-                }
+                now.happens_to(at, process)
             }
-            Ok(all.tells_of_its_parent(at, process, walk, budget))
+            walk
         })
+    }
+    /// The same for one that has more signals to send, once each of the threads has been asked: [`Self::hears_of_its_parent`].
+    fn sends_more(
+        &self,
+        at: &mut At<'_, FamilyL>,
+        process: Option<&Process<S>>,
+        walk: Walk,
+        budget: &mut Budget<S>,
+    ) -> (Walk, Option<OfAHalt>) {
+        let mut family = InTheFamily::new(at);
+        let walk = self.goes_on(at, process, walk, budget);
+        let walk = self.all.with(at, |all, at| {
+            all.tells_of_its_parent(at, process, walk, (budget, &mut family))
+        });
+        (walk, family.news)
+    }
+    fn is_its(&self, walk: &Walk) {
+        check(
+            walk.owner == self.owner(),
+            "a walk goes on in another process",
+        )
     }
     /// All that is left of a walk, with something `between` two holds.
     fn finishes<H: Level>(
@@ -1487,13 +2080,18 @@ impl<S: Sys> OfProcess<S> {
         at: &mut At<'_, H>,
         process: Option<&Process<S>>,
         mut walk: Walk,
+        budget: &mut Budget<S>,
         between: fn(&mut At<'_, H>),
-    ) -> Result<(), Unwritten> {
+    ) {
+        check(
+            walk.then.is_empty(),
+            "a signal is sent without the family's lock",
+        );
         while !walk.is_over() {
             between(at);
-            walk = self.goes_on(at, process, walk, &mut Budget::of_one_hold())?
+            budget.looks = Budget::<S>::looks_of_one_hold();
+            walk = self.goes_on(at, process, walk, budget)
         }
-        Ok(())
     }
     /// The same for a walk that sends nothing, so it ends nobody.
     fn finishes_alone<H: Level>(
@@ -1502,10 +2100,9 @@ impl<S: Sys> OfProcess<S> {
         walk: Walk,
         between: fn(&mut At<'_, H>),
     ) {
-        let done = self.finishes(at, None, walk, between);
-        must(done.ok(), "it sends nothing that could stop somebody")
+        self.finishes(at, None, walk, &mut Budget::of_one_hold(), between)
     }
-    pub(crate) fn new(at: &mut At<'_, Top>, whose: Whose) -> Result<Self, NoMemory> {
+    pub(crate) fn new(at: &mut At<'_, Top>, whose: Whose) -> Result<Self, TakeError> {
         let all = Locked::new(Signals::new(at, whose)?);
         Ok(OfProcess { all })
     }
@@ -1513,6 +2110,11 @@ impl<S: Sys> OfProcess<S> {
     pub(crate) fn runs_on<H: Level>(&self, at: &mut At<'_, H>, thread: Ref<Thread<S>>) {
         self.all
             .with(at, |all, _| all.one_mut(Nth::FIRST).runs = Some(thread))
+    }
+    /// Whether anybody has told this thread to look since the last time that a test asked.
+    #[cfg(test)]
+    pub(crate) fn has_been_told(&self, at: &mut At<'_, Top>, nth: Nth) -> bool {
+        self.all.with(at, |all, _| all.one_mut(nth).is_told.take())
     }
     /// Another thread's entry, for tests.
     #[cfg(test)]
@@ -1614,6 +2216,24 @@ impl<S: Sys> OfProcess<S> {
             })
         })
     }
+    /// Read-only snapshot of a live thread for `/proc/.../syscall`. Never wakes, stops, or waits.
+    ///
+    /// Returns `None` if `nth` has already exited, `Some(None)` if it is running, or
+    /// `Some(Some(waiting_in))` if it is currently parked in a wait.
+    pub(crate) fn proc_thread_syscall<H: Level>(
+        &self,
+        at: &mut At<'_, H>,
+        nth: Nth,
+    ) -> Option<Option<WaitingIn>> {
+        self.all.with(at, |all, _| {
+            let one = all.each.get(&nth)?;
+            Some(one.runs.as_ref().and_then(|thread| thread.waiting_in()))
+        })
+    }
+    /// Whether `nth` is still a live thread in this process.
+    pub(crate) fn thread_is_alive<H: Level>(&self, at: &mut At<'_, H>, nth: Nth) -> bool {
+        self.all.with(at, |all, _| all.each.get(&nth).is_some())
+    }
     /// Snapshot of an exited thread-group leader while sibling threads still live.
     ///
     /// Bare: thread count.
@@ -1683,6 +2303,10 @@ impl<S: Sys> OfProcess<S> {
     ) -> Result<Ref<Thread<S>>, E> {
         self.all.with(at, |all, at| {
             let thread = commit(at)?;
+            // The halt counts it, so it stands before its first step.
+            if all.halt.is_on() && !wrong!(ANewThreadMissesTheStop) {
+                thread.post(at, SIGNAL)
+            }
             let (held_back, wants, name) = {
                 let its = all.one(maker);
                 let name = if wrong!(AThreadHasNoName) {
@@ -1704,24 +2328,97 @@ impl<S: Sys> OfProcess<S> {
     ///
     /// What waits for the process and what it could have taken goes to another one, and that begins in the same hold. If all others hold that
     /// back, it goes on waiting for the process, until one of them lets it through *(record: `thread_own-leaves`)*.
-    pub(crate) fn takes_no_more(&self, at: &mut At<'_, Drain>, nth: Nth) {
-        let walk = self.begins_to_leave(at, nth, &mut Budget::of_one_hold());
-        self.finishes_alone(at, walk, goes_on_at_once)
+    ///
+    /// It also comes off the halt's count, because what it does from now on may take long. If a halt is on, it may be the last that all others have
+    /// waited for, and then its parent hears of that. So that needs the family's lock, and whoever hears [`StillCounts`] goes on with
+    /// [`comes_off_the_count`](Self::comes_off_the_count).
+    #[must_use = "as long as it counts, nobody hears that all others stand"]
+    pub(crate) fn takes_no_more(
+        &self,
+        at: &mut At<'_, Drain>,
+        nth: Nth,
+    ) -> Result<(), StillCounts> {
+        let (walk, counts) = self.begins_to_leave(at, nth, &mut Budget::of_one_hold());
+        self.finishes_alone(at, walk, goes_on_at_once);
+        self.gives_back(at);
+        counts
+    }
+    /// The memory of those that wait no more goes back. Nobody has to do this: they don't count any more, and the next ones have their places.
+    /// But then they stay until the process ends.
+    ///
+    /// They are given back in one go. If they ever hold somebody up, this is the place to pause.
+    fn gives_back<H: Level>(&self, at: &mut At<'_, H>) {
+        let gone = self.all.with(at, |all, _| {
+            if !wrong!(APlaceNeverComesBack) {
+                all.in_rows = all.that_wait()
+            }
+            mem::take(&mut all.gone)
+        });
+        drop(gone)
     }
     /// The first hold of that.
-    fn begins_to_leave<H: Level>(&self, at: &mut At<'_, H>, nth: Nth, budget: &mut Budget) -> Walk {
-        let phase = self.all.with(at, |all, at| {
+    fn begins_to_leave<H: Level>(
+        &self,
+        at: &mut At<'_, H>,
+        nth: Nth,
+        budget: &mut Budget<S>,
+    ) -> (Walk, Result<(), StillCounts>) {
+        let (phase, counts) = self.all.with(at, |all, at| {
             let Some(one) = all.each.get_mut(&nth) else {
-                return Phase::Over;
+                return (Phase::Over, Ok(()));
             };
             let before = one.held_back;
             if !wrong!(TheDeadStillAnswer) {
                 one.held_back = SignalSet::EVERY
             }
+            // What waits for this one alone never comes to anybody.
+            one.for_thread = SignalSet::EMPTY;
+            one.rows.loses_all(&mut all.gone);
             let orphan = all.for_process.without(before);
-            all.passes_on(at, nth, orphan, budget)
+            let counts = if all.halt.is_on() {
+                Err(StillCounts)
+            } else {
+                let all_stand = all.counts_no_more(nth);
+                check(all_stand.is_none(), "nobody has to stand, and all do");
+                Ok(())
+            };
+            (all.passes_on(at, nth, orphan, budget), counts)
         });
+        (self.walk(phase), counts)
+    }
+    /// The rest of that, if a halt was on. It may be over by now, or another one.
+    #[must_use = "its parent has to hear of it in the same hold of the family's lock"]
+    pub(crate) fn comes_off_the_count(
+        &self,
+        at: &mut At<'_, FamilyL>,
+        nth: Nth,
+        _: StillCounts,
+    ) -> Option<OfAHalt> {
+        self.all.with(at, |all, _| all.counts_no_more(nth))
+    }
+    /// The process has a signal that stops it, and this thread takes that. So all threads have to stand from now on, and all are told to look.
+    ///
+    /// Somebody may have taken it back since the thread has [seen](Next::Stops) it, or it's another one's turn. Then nothing happens, and the thread
+    /// looks again.
+    pub(crate) fn begins_to_stop(
+        &self,
+        at: &mut At<'_, FamilyL>,
+        nth: Nth,
+        budget: &mut Budget<S>,
+    ) -> Walk {
+        let phase = self
+            .all
+            .with(at, |all, at| all.begins_to_stop(at, nth, budget));
         self.walk(phase)
+    }
+    /// The rest of that. Whoever has begun it finishes it before it stands itself, also if its process has been killed by then.
+    pub(crate) fn tells_all_to_stand(&self, at: &mut At<'_, Top>, walk: Walk) {
+        self.finishes_alone(at, walk, others_go_first::<S>)
+    }
+    /// This thread stands from now on, if it still has to.
+    #[must_use = "its parent has to hear of it in the same hold of the family's lock"]
+    pub(crate) fn stands(&self, at: &mut At<'_, FamilyL>, nth: Nth) -> Option<OfAHalt> {
+        self.all.with(at, |all, _| all.stands(nth))
     }
     /// A leaving thread is no parent any more. It [took nothing any more](Self::takes_no_more) before that.
     ///
@@ -1752,8 +2449,15 @@ impl<S: Sys> OfProcess<S> {
             } else {
                 nth
             };
-            let gone = all.each.remove(&nth);
-            if let Some(gone) = &gone {
+            let mut gone = all.each.remove(&nth);
+            let counts = gone.as_ref().is_some_and(|gone| gone.counts);
+            check(
+                !counts,
+                "a thread has gone, and its process's halt still counts it",
+            );
+            if let Some(gone) = &mut gone {
+                // They have come since it took nothing any more. Whoever takes one of the process's gives these back too.
+                gone.rows.loses_all(&mut all.gone);
                 all.count = all.count.saturating_sub(1);
                 if numbered == Numbered::AsItsProcess {
                     all.the_first_name = gone.name;
@@ -1772,10 +2476,12 @@ impl<S: Sys> OfProcess<S> {
     /// Both, if nobody else has to hear of it (used by the loom model).
     #[cfg(test)]
     pub(crate) fn thread_goes_alone(&self, at: &mut At<'_, Drain>, nth: Nth, numbered: Numbered) {
-        self.takes_no_more(at, nth);
+        let counts = self.takes_no_more(at, nth);
+        assert!(counts.is_ok(), "nobody has to stand");
         self.thread_goes(at, nth, numbered)
     }
-    /// `not` was told of these, and doesn't take them now. So somebody else has to hear of them who does.
+    /// `not` was told of these, and doesn't take them now. So somebody else has to hear of them who does. Most often there are none, and then
+    /// this takes no lock.
     fn pass_on_signals<H: Level>(
         &self,
         at: &mut At<'_, H>,
@@ -1783,6 +2489,9 @@ impl<S: Sys> OfProcess<S> {
         signals: SignalSet,
         between: fn(&mut At<'_, H>),
     ) {
+        if signals.is_empty() && !wrong!(AnEmptySetTakesTheLock) {
+            return;
+        }
         let walk = self.begins_to_pass_on(at, not, signals, &mut Budget::of_one_hold());
         self.finishes_alone(at, walk, between)
     }
@@ -1792,7 +2501,7 @@ impl<S: Sys> OfProcess<S> {
         at: &mut At<'_, H>,
         not: Nth,
         signals: SignalSet,
-        budget: &mut Budget,
+        budget: &mut Budget<S>,
     ) -> Walk {
         let phase = (self.all).with(at, |all, at| all.passes_on(at, not, signals, budget));
         self.walk(phase)
@@ -1821,6 +2530,9 @@ impl<S: Sys> OfProcess<S> {
             if wrong!(AnExecForgetsWhatWaitsForItsThread) {
                 one.for_thread = SignalSet::EMPTY
             }
+            if wrong!(AnExecForgetsTheStop) {
+                mem::take(&mut all.halt);
+            }
             if wrong!(AnExecForgetsWhatWaits) {
                 all.for_process = SignalSet::EMPTY
             }
@@ -1847,11 +2559,15 @@ impl<S: Sys> OfProcess<S> {
         &self,
         at: &mut At<'_, Top>,
         caller: Nth,
-    ) -> Result<Option<(Self, SignalSet, ThreadName, SentToMany)>, NoMemory> {
-        let mut copy = Signals::empty(at, Whose::Another)?;
+    ) -> Result<Option<(Self, SignalSet, ThreadName, SentToMany)>, TakeError> {
+        let actions = Actions::new(at)?;
+        let senders = Senders::new(at)?;
+        let mut copy = Signals::empty(Whose::Another, actions, senders);
         let since = self.all.with(at, |all, _| {
             let one = all.one(caller);
-            if (one.taken.is_some() || one.has_any(all.for_process))
+            // A group that is told to stop has to find the child too, and the child of a process that stands already would run on.
+            let has_to_stand = all.halt.is_on() && !wrong!(AForkRunsOnInAHalt);
+            if (one.taken.is_some() || one.has_any(all.for_process) || has_to_stand)
                 && !wrong!(AForkForgetsWhatWaits)
             {
                 return None;
@@ -1918,19 +2634,20 @@ impl<S: Sys> OfProcess<S> {
         at: &mut At<'_, FamilyL>,
         process: Option<&Ref<Process<S>>>,
         sent: FromAChild,
-        budget: &mut Budget,
+        budget: &mut Budget<S>,
         enters: impl FnOnce(&mut At<'_, SignalsL>, Remains) -> T,
-    ) -> (T, Option<Rest<S>>) {
-        self.all.with(at, |all, at| {
+    ) -> (T, Option<Rest<S>>, Option<OfAHalt>) {
+        let mut family = InTheFamily::new(at);
+        let (entered, rest) = self.all.with(at, |all, at| {
             let remains = all.what_remains();
             let its = process.map(|process| &**process);
             let mut tells = |at: &mut At<'_, SignalsL>| {
                 let happens = |at: &mut At<'_, SignalsL>, (now, phase): (Now<S>, Phase)| {
-                    Self::happens_in_the_family(now, at, its);
+                    now.happens_to(at, its);
                     self.walk(phase)
                 };
                 let sigchld = match sent.sigchld {
-                    Some(about) => all.child_has_ended(at, about, budget),
+                    Some(about) => all.child_has_news(at, about, (budget, &mut family)),
                     None => (Now::Nothing, Phase::Over),
                 };
                 let sigchld = happens(at, sigchld);
@@ -1938,7 +2655,8 @@ impl<S: Sys> OfProcess<S> {
                 let other = match other {
                     Some((signal, from)) => {
                         let to = To::Process;
-                        all.is_told(at, Message { signal, to, from }, budget)
+                        let from = from.into();
+                        all.is_told(at, Message { signal, to, from }, (budget, &mut family))
                     }
                     None => (Now::Nothing, Phase::Over),
                 };
@@ -1954,13 +2672,8 @@ impl<S: Sys> OfProcess<S> {
             }
             let entered = enters(at, remains);
             (entered, tells(at))
-        })
-    }
-    /// Nobody has sent it with a call, but a relative has ended. So nobody hears that it should have stopped the process.
-    fn happens_in_the_family(now: Now<S>, at: &mut At<'_, SignalsL>, process: Option<&Process<S>>) {
-        if now.happens_to(at, process).is_err() {
-            S::count(Count::UnknownCall)
-        }
+        });
+        (entered, rest, family.news)
     }
     /// This thread wants its process to get this when that loses its parent: PR_SET_PDEATHSIG(2const).
     pub(crate) fn wants_at_its_parents_end<H: Level>(
@@ -1990,16 +2703,18 @@ impl<S: Sys> OfProcess<S> {
         at: &mut At<'_, FamilyL>,
         process: Option<&Ref<Process<S>>>,
         parent: Pid,
-        budget: &mut Budget,
-    ) -> Option<Rest<S>> {
-        self.all.with(at, |all, at| {
+        budget: &mut Budget<S>,
+    ) -> (Option<Rest<S>>, Option<OfAHalt>) {
+        let mut family = InTheFamily::new(at);
+        let rest = self.all.with(at, |all, at| {
             let mut walk = self.walk(Phase::Over);
             walk.parent = Some(parent);
             all.asks_one(&mut walk, all.everybody());
             let its = process.map(|process| &**process);
-            let walk = all.tells_of_its_parent(at, its, walk, budget);
+            let walk = all.tells_of_its_parent(at, its, walk, (budget, &mut family));
             Rest::of(process, walk)
-        })
+        });
+        (rest, family.news)
     }
     /// Its process has ended. A signal can still find it until it has left its family, and no handler would run for that one.
     pub(crate) fn are_over(&self, at: &mut At<'_, FamilyL>) {
@@ -2025,6 +2740,9 @@ impl<S: Sys> OfProcess<S> {
             (old, phase)
         });
         self.finishes_alone(at, self.walk(phase), others_go_first::<S>);
+        if signal.is_real_time() {
+            self.gives_back(at)
+        }
         old
     }
     pub(crate) fn sent_to_many<H: Level>(&self, at: &mut At<'_, H>) -> SentToMany {
@@ -2033,10 +2751,6 @@ impl<S: Sys> OfProcess<S> {
     /// What the process wants done with the signal now.
     pub(crate) fn action(&self, at: &mut At<'_, Top>, signal: Signal) -> SigAction {
         self.all.with(at, |all, _| *all.actions.of(signal))
-    }
-    /// Would the signal start a handler of the program now? One that the thread holds back doesn't.
-    pub(crate) fn has_handler(&self, at: &mut At<'_, Top>, nth: Nth, signal: Signal) -> bool {
-        self.all.with(at, |all, _| all.has_handler(nth, signal))
     }
     /// sigpending(2)
     pub(crate) fn waiting(&self, at: &mut At<'_, Top>, nth: Nth) -> SignalSet {
@@ -2060,7 +2774,7 @@ impl<S: Sys> OfProcess<S> {
         nth: Nth,
         these: SignalSet,
         thread: &Thread<S>,
-    ) -> Result<(), Unwritten> {
+    ) {
         let orphan = self.all.with(at, |all, at| {
             let for_process = all.for_process;
             let one = all.one_mut(nth);
@@ -2080,8 +2794,7 @@ impl<S: Sys> OfProcess<S> {
             }
             for_process.and(next.without(before))
         });
-        self.pass_on_signals(at, nth, orphan, others_go_first::<S>);
-        Ok(())
+        self.pass_on_signals(at, nth, orphan, others_go_first::<S>)
     }
     /// The sleep is over. If no handler has ended it, the thread holds back again what it did before: a signal that only the sleep let
     /// through goes on waiting (and is passed on to another eligible thread), and one that only the sleep held back comes now.
@@ -2121,13 +2834,17 @@ impl<S: Sys> OfProcess<S> {
             }
             return next;
         }
-        self.all.with(at, |all, at| {
+        let (next, some_are_gone) = self.all.with(at, |all, at| {
             let next = all.takes(nth);
             if let Next::Ends(signal) = next {
                 process.end_as(at, end(signal))
             }
-            next
-        })
+            (next, !all.gone.is_empty())
+        });
+        if some_are_gone {
+            self.gives_back(at)
+        }
+        next
     }
     /// Takes the next signal during an interrupted wait. If a handler is to run, keeps it in `taken`
     /// and re-posts `SIGNAL` so `on_the_way_out` delivers it before returning to user mode.
@@ -2139,32 +2856,50 @@ impl<S: Sys> OfProcess<S> {
         thread: &Thread<S>,
     ) -> WaitSignal {
         let end = |signal| Status::Signalled(signal).into();
-        self.all.with(at, |all, at| match all.takes(nth) {
-            Next::Nothing => WaitSignal::Nothing,
-            Next::Ends(signal) => {
-                process.end_as(at, end(signal));
-                WaitSignal::Ends(signal)
+        let has_to_stand = |at: &mut At<'_, SignalsL>, says| {
+            if !wrong!(AnAlertForTheHaltIsLost) {
+                thread.post(at, SIGNAL)
             }
-            Next::Runs(taken) => {
-                let held_back = {
-                    let one = all.one_mut(nth);
-                    one.taken = Some(taken);
-                    one.held_back
-                };
-                thread.post(at, SIGNAL);
-                let rest = all.for_process.without(held_back).lowest();
-                let decides = match rest {
-                    Some(next) if wrong!(TheLastSignalDecides) => *all.actions.of(next),
-                    _ => taken.action,
-                };
-                let restarts = decides.flags.has(SigActionFlag::RESTART);
-                WaitSignal::Runs(if restarts {
-                    Then::Again
-                } else {
-                    Then::Interrupted
-                })
+            says
+        };
+        let mut some_are_gone = false;
+        let came = self.all.with(at, |all, at| {
+            let next = all.takes(nth);
+            some_are_gone = !all.gone.is_empty();
+            match next {
+                Next::Nothing => WaitSignal::Nothing,
+                Next::Stops => has_to_stand(at, WaitSignal::Stops),
+                Next::HasToStand => has_to_stand(at, WaitSignal::HasToStand),
+                Next::Stands => WaitSignal::Stands,
+                Next::Ends(signal) => {
+                    process.end_as(at, end(signal));
+                    WaitSignal::Ends(signal)
+                }
+                Next::Runs(taken) => {
+                    let held_back = {
+                        let one = all.one_mut(nth);
+                        one.taken = Some(taken);
+                        one.held_back
+                    };
+                    thread.post(at, SIGNAL);
+                    let rest = all.for_process.without(held_back).lowest();
+                    let decides = match rest {
+                        Some(next) if wrong!(TheLastSignalDecides) => *all.actions.of(next),
+                        _ => taken.action,
+                    };
+                    let restarts = decides.flags.has(SigActionFlag::RESTART);
+                    WaitSignal::Runs(if restarts {
+                        Then::Again
+                    } else {
+                        Then::Interrupted
+                    })
+                }
             }
-        })
+        });
+        if some_are_gone {
+            self.gives_back(at)
+        }
+        came
     }
     /// Takes only a pending unblocked signal that ends the process, leaving caught signals waiting.
     pub(crate) fn takes_fatal<H: Level>(
@@ -2195,24 +2930,13 @@ impl<S: Sys> OfProcess<S> {
                 process.end_as(at, Status::Signalled(signal).into());
                 return Err(signal);
             }
-            let for_process = all.for_process;
-            let one = all.one_mut(nth);
-            let changed = one.can_take == CanTake::Any;
-            one.can_take = CanTake::OnlyFatal;
+            let (changed, signals) = all.sleeps_deeper(nth);
             let signals = if wrong!(AFirmSleepIsNobodysNews) {
                 SignalSet::EMPTY
             } else {
-                for_process.without(one.held_back)
+                signals
             };
-            let mut phase = Phase::Over;
-            if !signals.is_empty() && !wrong!(NobodyPassesItOn) {
-                phase = Phase::PassesOn {
-                    ahead: all.everybody(),
-                    signals,
-                    not: nth,
-                };
-                (_, phase) = all.goes(at, phase, &mut Budget::of_one_hold())
-            }
+            let phase = all.passes_on(at, nth, signals, &mut Budget::of_one_hold());
             Ok((changed, phase))
         });
         let (changed, phase) = result?;
@@ -2220,7 +2944,7 @@ impl<S: Sys> OfProcess<S> {
         Ok(changed)
     }
     /// Restores `nth` to [`CanTake::Any`] after an uninterruptible wait and re-posts `SIGNAL` if
-    /// any unblocked signal waits, all in one `SignalsL` hold.
+    /// any unblocked signal waits, or if the process has to stand, all in one `SignalsL` hold. The wait has taken the alert that said so.
     pub(crate) fn leave_only_fatal<H: Level>(
         &self,
         at: &mut At<'_, H>,
@@ -2231,7 +2955,8 @@ impl<S: Sys> OfProcess<S> {
             let for_process = all.for_process;
             let one = all.one_mut(nth);
             one.can_take = CanTake::Any;
-            if one.taken.is_some() || one.has_any(for_process) {
+            let looks = one.taken.is_some() || one.has_any(for_process);
+            if looks || all.has_to_stand(nth) {
                 thread.post(at, SIGNAL);
             }
         })
@@ -2336,32 +3061,37 @@ impl<S: Sys> OfProcess<S> {
             None
         })
     }
-    /// Queues a forced `SIGSEGV` into `taken` and posts `SIGNAL` for `on_the_way_out` (used by
-    /// `rt_sigreturn` when reading or validating the frame fails). Returns `true` if a `SIGSEGV`
-    /// handler will run, or `false` if the process was ended.
-    pub(crate) fn queue_sigsegv(
+    /// This thread has made a mistake: the CPU says so, or `rt_sigreturn` can't use its frame. It takes the signal in this very hold, with its
+    /// action, and gets it on its way out before any other. So it never waits, and nobody else can take it. `false` if there is no handler,
+    /// or if the thread holds it back. Then it ends the process.
+    pub(crate) fn queues_a_mistake(
         &self,
         at: &mut At<'_, Top>,
         nth: Nth,
         process: &Process<S>,
         thread: &Thread<S>,
-        code: SigCode,
-        addr: Word,
+        signal: Signal,
+        info: TakenInfo,
     ) -> bool {
         self.all.with(at, |all, at| {
-            if all.has_handler(nth, Signal::SIGSEGV) {
-                let action = all.take_action(Signal::SIGSEGV);
-                all.one_mut(nth).taken = Some(Taken {
-                    signal: Signal::SIGSEGV,
-                    action,
-                    info: TakenInfo::Fault { code, addr },
-                });
-                thread.post(at, SIGNAL);
-                true
-            } else {
-                process.end_as(at, Status::Signalled(Signal::SIGSEGV).into());
-                false
+            let runs = all.has_handler(nth, signal)
+                || wrong!(AFaultRunsAHeldBackHandler) && all.is_caught(signal);
+            if !runs {
+                process.end_as(at, Status::Signalled(signal).into());
+                return false;
             }
+            let action = if wrong!(AFaultForgetsOneShot) {
+                *all.actions.of(signal)
+            } else {
+                all.take_action(signal)
+            };
+            all.one_mut(nth).taken = Some(Taken {
+                signal,
+                action,
+                info,
+            });
+            thread.post(at, SIGNAL);
+            true
         })
     }
     /// Gives back what the thread has held back until now. If one waits that it no longer does, it takes that before it goes on.
@@ -2388,19 +3118,43 @@ impl<S: Sys> OfProcess<S> {
         self.pass_on_signals(at, nth, orphan, others_go_first::<S>);
         old
     }
-    /// Sends a signal to one thread or to the whole process, to its end.
+    /// Sends a signal to one thread or to the whole process, to its end. It's none that takes others back: those need the family's lock.
     pub(crate) fn gets<H: Level>(
         &self,
         at: &mut At<'_, H>,
         process: &Process<S>,
         message: Message,
-    ) -> Result<(), Unwritten> {
+    ) {
+        check(
+            takes_back_set(message.signal).is_empty(),
+            "a signal that ends a halt needs the family's lock",
+        );
         let process = Some(process);
-        let walk = self.is_told(at, process, message, &mut Budget::of_one_hold())?;
-        self.finishes(at, process, walk, goes_on_at_once)
+        let budget = &mut Budget::of_one_hold();
+        let walk = self.all.with(at, |all, at| {
+            if all.is_over {
+                return self.walk(Phase::Over);
+            }
+            let (now, phase) = match all.is_sent(message, budget) {
+                (now, Phase::Over) => (now, Phase::Over),
+                (_, phase) => all.goes(at, phase, budget),
+            };
+            now.happens_to(at, process);
+            self.walk(phase)
+        });
+        self.finishes(at, process, walk, budget, goes_on_at_once)
     }
 }
-/// The signal would stop the process.
-pub(crate) struct Unwritten;
+/// A halt is on, and the leaving thread is still one of those that have to stand: [`OfProcess::takes_no_more`].
+#[must_use = "as long as it counts, nobody hears that all others stand"]
+pub(crate) struct StillCounts;
+/// Why somebody hasn't got a signal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NotSent {
+    /// More than may wait: EAGAIN in rt_sigqueueinfo(2) and tkill(2).
+    TooManyWait,
+    /// There is no memory for one more. Both calls have the same word for it.
+    NoMemory,
+}
 
 tests_beside!();

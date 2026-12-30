@@ -1,5 +1,6 @@
 //! Two or more threads sharing one descriptor table and one address space.
 use super::*;
+use carrick_kernel::Named;
 
 const EXIT: u64 = 60;
 const FUTEX: u64 = 202;
@@ -132,10 +133,10 @@ struct HoldChangeThread(Ref<dyn ThreadRole<Fakes>>);
 impl Pooled for HoldChangeThread {
     fn last(&mut self, _: &mut At<'_, Drain>) {}
 }
+impl Named for HoldChange {
+    const NAME: PersonalityName = LINUX;
+}
 impl Personality<Fakes> for HoldChange {
-    fn name(&self) -> PersonalityName {
-        LINUX
-    }
     fn admit(
         &'static self,
         at: &mut At<'_, Top>,
@@ -153,8 +154,8 @@ impl Personality<Fakes> for HoldChange {
     }
 }
 impl ThreadRole<Fakes> for HoldChangeThread {
-    fn load(&self, cx: &mut Cx<'_, Fakes>, what: &Launch<Fakes>) -> Result<(), StartError> {
-        self.0.load(cx, what)
+    fn load(&self, cx: &mut Cx<'_, Fakes>, payload: &Bytes<Fakes>) -> Result<(), StartError> {
+        self.0.load(cx, payload)
     }
     fn syscall(&self, cx: &mut Cx<'_, Fakes>, imm: u16) {
         if cx.regs().call[0] == HOLD_CHANGE {

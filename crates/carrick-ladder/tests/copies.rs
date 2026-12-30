@@ -7,7 +7,8 @@ use carrick_arch::{Arch, Pages, Rights, UserVa, VaRange};
 use carrick_cpu_x86::Regs;
 use carrick_guest_linux::{Arguments, LinuxRegs, NotCopied, Place, PlaceOrNull, arguments};
 use carrick_kernel::{
-    AllIdle, Cx, Exiting, Finding, Launch, Personality, Real, Roles, ThreadRole, Trouble, run,
+    AllIdle, Cx, Exiting, Finding, Kill, Launch, Named, Personality, Real, Roles, ThreadRole,
+    Trouble, run,
 };
 use carrick_ladder::{
     alone::alone,
@@ -21,7 +22,8 @@ use carrick_ladder::{
 };
 use carrick_linux_abi::{Limit, Rlimit, Word};
 use carrick_mem::{
-    AccessError, Goes, NotTaken, Pool, Pooled, Ref, Sys, Transfer, Unfilled, UserRange, as_dyn,
+    AccessError, Bytes, Goes, NotTaken, Pool, Pooled, Ref, Sys, Transfer, Unfilled, UserRange,
+    as_dyn,
 };
 use carrick_sync::{Alerts, At, Drain, Top};
 use carrick_wire::{Count, End, How, News, PersonalityName, Racy, StartError, bytes_of};
@@ -53,6 +55,8 @@ const TAKE: u64 = 105;
 const TAKE_AFTER_A_FAULT: u64 = 108;
 /// Takes so many bytes of [`FAR`], while somebody else has all the memory but for so many frames.
 const TAKE_WITHOUT: u64 = 106;
+/// The same with nothing free, and one page on its way back. Somebody has ended the program.
+const TAKE_KILLED: u64 = 109;
 /// Takes half of `FIELD` with an [`Unfilled`], and wants to read it.
 const TAKE_HALF: u64 = 107;
 /// These pages are there, then one is missing.
@@ -135,6 +139,15 @@ fn takes_without<S: Sys>(cx: &mut Cx<'_, S>, len: u64, frames: u64) {
     all.leave(&mut cx.at, Free::SideBySide(frames as usize), None, None);
     takes(cx, range(FAR, len))
 }
+/// One page is on its way back, so whoever wants room waits for that. It isn't enough.
+fn takes_killed<S: Sys>(cx: &mut Cx<'_, S>, len: u64) {
+    let page = Bytes::<S>::new(&mut cx.at, &[1; PAGE]).expect("there is memory yet");
+    let mut all = Hoard::<S>::new(&mut cx.at, RAM);
+    all.leave(&mut cx.at, Free::SideBySide(0), None, None);
+    cx.process().end(&mut cx.at, Kill::Asked);
+    drop(page);
+    takes(cx, range(FAR, len))
+}
 
 /// The toy, but its threads have calls with a declaration.
 struct Mover<S: Sys> {
@@ -145,13 +158,13 @@ struct Thread;
 impl Pooled for Thread {
     fn last(&mut self, _: &mut At<'_, Drain>) {}
 }
+impl<S: Sys> Named for Mover<S> {
+    const NAME: PersonalityName = TOY;
+}
 impl<S: Sys> Personality<S> for Mover<S>
 where
     <S::A as Arch>::Regs: ToyRegs,
 {
-    fn name(&self) -> PersonalityName {
-        TOY
-    }
     fn admit(
         &'static self,
         at: &mut At<'_, Top>,
@@ -192,7 +205,7 @@ impl<S: Sys> ThreadRole<S> for Thread
 where
     <S::A as Arch>::Regs: ToyRegs,
 {
-    fn load(&self, cx: &mut Cx<'_, S>, what: &Launch<S>) -> Result<(), StartError> {
+    fn load(&self, cx: &mut Cx<'_, S>, payload: &Bytes<S>) -> Result<(), StartError> {
         let room = VaRange {
             start: UserVa::new(ROOM).ok_or(StartError::BadProgram)?,
             pages: Pages(1),
@@ -203,7 +216,7 @@ where
         };
         let mapped = map_pages(&cx.space, &mut cx.at, &cx.me, room, rights);
         mapped.or(Err(StartError::NoMemory))?;
-        load_code(cx, &what.payload)
+        load_code(cx, payload)
     }
     fn syscall(&self, cx: &mut Cx<'_, S>, _: u16) {
         let [call, a, b] = cx.regs().call();
@@ -238,6 +251,10 @@ where
             }
             TAKE_WITHOUT => {
                 takes_without(cx, a, b);
+                0
+            }
+            TAKE_KILLED => {
+                takes_killed(cx, a);
                 0
             }
             TAKE_AFTER_A_FAULT => {
@@ -464,6 +481,26 @@ fn no_memory_for_a_long_copy() {
         stop(host)
     })
 }
+/// Somebody ends the program, and then it stands in line for a long copy's room: a page is on its way back. It hears that it was killed, and not that there is
+/// no room: with that it could answer its program, as if that went on.
+#[test]
+fn a_kill_is_no_lack_of_room() {
+    alone("a_kill_is_no_lack_of_room", || {
+        let (mut host, mut slow) = has_run_one();
+        let steps = [
+            Step::Call([SOW, 0, 0]),
+            Step::Call([TAKE_KILLED, 2 * PAGE as u64, 0]),
+            LEAVE,
+        ];
+        runs(&mut host, &mut slow, 1, &steps, KILLED);
+        assert_eq!(
+            took(),
+            [Took::Killed],
+            "it was killed, and hears something else"
+        );
+        stop(host)
+    })
+}
 /// 2 MiB have room, and a byte more hasn't. That is said before anybody takes memory for it, or looks at the program's.
 #[test]
 fn a_long_copy_has_an_end() {
@@ -567,7 +604,7 @@ mod on_carrick {
     use carrick_bare::{HangLimit, alone, build_kernel};
     use carrick_ladder::{
         programs::{ASKS, TargetArch, committed_bytes},
-        run::{launch_file, parsed, watched},
+        run::{ANSWERS, launch_file, parsed, watched},
     };
     use carrick_wire::{Count, How};
     use std::time::Duration;
@@ -600,7 +637,7 @@ mod on_carrick {
                     (output.end.how, output.stdout.bytes.len()),
                     (How::Exited, len)
                 );
-                let counts = machine.shutdown_counted(Duration::ZERO);
+                let counts = machine.shutdown_counted(Duration::ZERO, ANSWERS.time());
                 counts.expect("the CPU halts").kernel[Count::Copy as usize]
             };
             let nothing = life(0);

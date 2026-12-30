@@ -11,13 +11,16 @@ use super::{
     platform::top,
 };
 use crate::*;
-use carrick_mem::{Bytes, Goes, NoMemory, Pool, Pooled, Ref, Sys, as_dyn};
+use carrick_mem::{Bytes, Goes, Pool, Pooled, Ref, Sys, TakeError, as_dyn};
 use carrick_sync::{
     Alerts, At, Drain, Ended, FamilyL, Gate, Killed, Law, Level, Locked, ObjectL, SignalsL, State,
     Top, Until,
 };
 use carrick_wire::{End, How, PersonalityName, StartError};
-use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use std::{
+    cell::Cell,
+    sync::atomic::{AtomicU32, Ordering::Relaxed},
+};
 
 const PLAIN: PersonalityName = PersonalityName::of(b"plain");
 
@@ -41,6 +44,15 @@ pub fn knows_of_its_end<S: Sys>(cx: &Cx<'_, S>) {
         !alive,
         "a process was ended, and its thread hasn't heard of it"
     )
+}
+
+std::thread_local! {
+    /// Loom runs all its threads on one, so this is the whole machine's.
+    static LOADS: Cell<u32> = const { Cell::new(0) };
+}
+/// How many loads there have been since somebody asked last.
+pub fn take_loads() -> u32 {
+    LOADS.take()
 }
 
 /// Which process it is, counted from the first one. Nobody gets a number twice.
@@ -94,6 +106,8 @@ pub struct Its<S: Sys> {
     plain: &'static Plain<S>,
     process: Nth,
     program: Program<S>,
+    /// What comes of its load.
+    load: Result<(), StartError>,
 }
 impl<S: Sys> Pooled for Its<S> {
     fn last(&mut self, _: &mut At<'_, Drain>) {}
@@ -104,7 +118,7 @@ pub struct Ready<'a, S: Sys> {
     child: Nth,
 }
 
-pub fn add<S: Sys>(kinds: &mut Kinds<S>, at: &mut At<'_, Top>) -> Result<(), NoMemory> {
+pub fn add<S: Sys>(kinds: &mut Kinds<S>, at: &mut At<'_, Top>) -> Result<(), TakeError> {
     let plain = Plain {
         lives: Locked::new(Everybody(Vec::new())),
         numbers: AtomicU32::new(0),
@@ -119,14 +133,13 @@ pub fn launch<S: Sys>(kernel: &'static Kernel<S>, program: Program<S>) -> Ref<Pr
     let at = &mut top();
     starts_with::<S>(program);
     let what = Launch {
-        personality: PLAIN,
         payload: Bytes::new(at, &[])
             .and_then(|payload| payload.share(at))
             .expect("there is memory"),
         stdio: [None, None, None],
         image: None,
     };
-    kernel.launch(at, what).expect("nobody stops it")
+    kernel.launch(at, PLAIN, what).expect("nobody stops it")
 }
 
 impl<S: Sys> Its<S> {
@@ -159,6 +172,21 @@ impl<S: Sys> Its<S> {
         let ready = ready.expect("there is memory");
         Ready { ready, child }
     }
+    /// The child begins empty, and loads. That goes as `load` says.
+    pub fn launches<'a>(
+        &self,
+        cx: &mut Cx<'a, S>,
+        load: Result<(), StartError>,
+        program: Program<S>,
+    ) -> Ready<'a, S> {
+        let child = self.plain.number();
+        let roles = self.plain.roles(&mut cx.at, child, program, load);
+        let what = Bytes::new(&mut cx.at, &[]).and_then(|what| Description::of(cx, what));
+        let what = what.expect("there is memory");
+        let ready = cx.launch_inside(roles.expect("there is memory"), what);
+        let ready = ready.expect("there is memory");
+        Ready { ready, child }
+    }
     /// This process waits until the child has let go of the memory.
     pub fn lend<'a>(&self, cx: &mut Cx<'a, S>, program: Program<S>) -> Ready<'a, S> {
         self.shares(cx, Maker::Waits, program)
@@ -174,7 +202,7 @@ impl<S: Sys> Its<S> {
     }
     /// Another thread with all that its commit needs.
     pub fn sibling<'a>(&self, cx: &mut Cx<'a, S>, program: Program<S>) -> SiblingReady<'a, S> {
-        let roles = self.plain.roles(&mut cx.at, self.process, program);
+        let roles = self.plain.roles(&mut cx.at, self.process, program, Ok(()));
         let ready = cx.sibling(roles.expect("there is memory").thread, |_, _| ());
         ready.expect("there is memory")
     }
@@ -230,24 +258,29 @@ impl<S: Sys> Lives<S> {
     }
 }
 impl<S: Sys> Plain<S> {
+    fn number(&self) -> Nth {
+        Nth(self.numbers.fetch_add(1, Relaxed) + 1)
+    }
     fn process(
         &'static self,
         at: &mut At<'_, Top>,
         program: Program<S>,
-    ) -> (Nth, Result<Roles<S>, NoMemory>) {
-        let nth = Nth(self.numbers.fetch_add(1, Relaxed) + 1);
-        (nth, self.roles(at, nth, program))
+    ) -> (Nth, Result<Roles<S>, TakeError>) {
+        let nth = self.number();
+        (nth, self.roles(at, nth, program, Ok(())))
     }
     fn roles(
         &'static self,
         at: &mut At<'_, Top>,
         process: Nth,
         program: Program<S>,
-    ) -> Result<Roles<S>, NoMemory> {
+        load: Result<(), StartError>,
+    ) -> Result<Roles<S>, TakeError> {
         let its = Its {
             plain: self,
             process,
             program,
+            load,
         };
         let its = Ref::new(at, &self.roles, its)?;
         Ok(Roles {
@@ -257,10 +290,10 @@ impl<S: Sys> Plain<S> {
     }
 }
 
+impl<S: Sys> Named for Plain<S> {
+    const NAME: PersonalityName = PLAIN;
+}
 impl<S: Sys> Personality<S> for Plain<S> {
-    fn name(&self) -> PersonalityName {
-        PLAIN
-    }
     fn admit(&'static self, at: &mut At<'_, Top>, _: &Launch<S>) -> Result<Roles<S>, StartError> {
         let (nth, roles) = self.process(at, first_program::<S, Program<S>>());
         assert_eq!(nth, Nth::FIRST, "there is one launch in each order");
@@ -272,12 +305,17 @@ impl<S: Sys> Personality<S> for Plain<S> {
 }
 impl<S: Sys> ThreadRole<S> for Its<S> {
     fn begins(&self, cx: &mut Cx<'_, S>) {
+        // Whoever was committed is on the list since then.
+        if self.process != Nth::FIRST {
+            return;
+        }
         let process = cx.process().clone();
         let lives = &self.plain.lives;
         lives.with(&mut cx.at, |lives, _| lives.comes(self.process, process))
     }
-    fn load(&self, _: &mut Cx<'_, S>, _: &Launch<S>) -> Result<(), StartError> {
-        Ok(())
+    fn load(&self, _: &mut Cx<'_, S>, _: &Bytes<S>) -> Result<(), StartError> {
+        LOADS.set(LOADS.get() + 1);
+        self.load
     }
     fn syscall(&self, cx: &mut Cx<'_, S>, _: u16) {
         has_been_told(cx);

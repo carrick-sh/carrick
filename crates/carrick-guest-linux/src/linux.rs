@@ -18,10 +18,10 @@ use crate::{
     rseq, signal,
 };
 use carrick_arch::{Arch, UserFault, UserRegs};
-use carrick_files::{Name, Writable};
+use carrick_files::{MountError, Name, Writable};
 use carrick_kernel::*;
-use carrick_linux_abi::{Errno, Features, ItsMemory, LINUX, Payload, Signal, Status, ThreadName};
-use carrick_mem::{NoMemory, Pool, Pooled, Ref, Sys, as_dyn};
+use carrick_linux_abi::{Errno, Features, ItsMemory, LINUX, Payload, Status, ThreadName};
+use carrick_mem::{Bytes, Pool, Pooled, Ref, Sys, TakeError, as_dyn};
 use carrick_sync::{Alerts, At, Drain, Top};
 use carrick_wire::{Doing, End, PersonalityName, StartError, must, wrong};
 use core::fmt::Write;
@@ -38,9 +38,13 @@ pub struct Linux<S: Sys> {
     futexes: Futexes<S>,
 }
 impl<S: Sys> Linux<S> {
-    pub fn new(kinds: &Kinds<S>, at: &mut At<'_, Top>) -> Result<Self, NoMemory> {
-        Ok(Linux {
-            futexes: Futexes::new(kinds, at)?,
+    pub fn new(kinds: &Kinds<S>, at: &mut At<'_, Top>) -> Result<Self, TakeError> {
+        Ok(Linux::with(Futexes::new(kinds, at)?))
+    }
+    /// All but its futexes is there without memory.
+    fn with(futexes: Futexes<S>) -> Self {
+        Linux {
+            futexes,
             families: Families::new(),
             threads: Pool::new::<S>(),
             processes: Pool::new::<S>(),
@@ -48,15 +52,15 @@ impl<S: Sys> Linux<S> {
             mounts: Pool::new::<S>(),
             procs: Pool::new::<S>(),
             pipes: Pipes::default(),
-        })
+        }
     }
-    /// For a kernel file whose Linux needs nothing of its own.
-    pub fn add(kinds: &mut Kinds<S>, at: &mut At<'_, Top>) -> Result<(), NoMemory>
-    where
-        <S::A as Arch>::Regs: LinuxRegs<Extra = <S::A as Arch>::Extra>,
-    {
-        let linux = Linux::new(kinds, at)?;
-        kinds.add(at, linux)
+}
+impl<S: Sys> Linked<S> for Linux<S>
+where
+    <S::A as Arch>::Regs: LinuxRegs<Extra = <S::A as Arch>::Extra>,
+{
+    fn make(kinds: &Kinds<S>, at: &mut At<'_, Top>) -> Result<Self, TakeError> {
+        Linux::new(kinds, at)
     }
 }
 impl<S: Sys> Linux<S> {
@@ -65,7 +69,7 @@ impl<S: Sys> Linux<S> {
         at: &mut At<'_, Top>,
         process: Ref<LinuxProcess<S>>,
         thread: impl FnOnce(Ref<LinuxProcess<S>>) -> LinuxThread<S>,
-    ) -> Result<Roles<S>, NoMemory>
+    ) -> Result<Roles<S>, TakeError>
     where
         <S::A as Arch>::Regs: LinuxRegs<Extra = <S::A as Arch>::Extra>,
     {
@@ -99,6 +103,10 @@ impl<S: Sys> LinuxThread<S> {
     /// What a child of this process starts with, which `member` will be in its family, and its first thread `family`. Whoever
     /// gives a part something that a fork doesn't just copy says here what becomes of it: its `clone` no longer builds then, or
     /// isn't enough.
+    ///
+    /// A function of its own, so that a fork doesn't keep the room in which these parts are put together. It's over before the fork goes on,
+    /// and that goes deeper than anything else (STACK).
+    #[inline(never)]
     pub(crate) fn copy(
         &self,
         cx: &mut Cx<'_, S>,
@@ -175,7 +183,7 @@ impl<S: Sys> LinuxThread<S> {
         &self,
         at: &mut At<'_, Top>,
         family: process::OfThread<S>,
-    ) -> Result<Ref<dyn ThreadRole<S>>, NoMemory>
+    ) -> Result<Ref<dyn ThreadRole<S>>, TakeError>
     where
         <S::A as Arch>::Regs: LinuxRegs<Extra = <S::A as Arch>::Extra>,
     {
@@ -268,7 +276,12 @@ where
                 Node::from_raw(Proc::root_node(proc_tree)),
                 Writable::Yes,
             )
-            .or(Err(StartError::NoMemory))?;
+            .map_err(|why| match why {
+                MountError::Killed(why) => TakeError::Killed(why),
+                MountError::NoMemory | MountError::TooMany | MountError::HasBirth => {
+                    TakeError::NoMemory
+                }
+            })?;
         Ok(Ref::new(at, &self.mounts, mounts)?)
     }
 
@@ -329,10 +342,10 @@ where
     pub(crate) fn thread_with_mounts(
         &'static self,
         at: &mut At<'_, Top>,
-        what: &Launch<S>,
+        payload: &Bytes<S>,
         mounts: Mounts<S>,
     ) -> Result<Ref<LinuxThread<S>>, StartError> {
-        let payload = Payload::read(&what.payload).ok_or(StartError::BadProgram)?;
+        let payload = Payload::read(payload).ok_or(StartError::BadProgram)?;
         let features = payload.first().features;
         let mounts = Ref::new(at, &self.mounts, mounts)?;
         let member = self.families.first(at)?;
@@ -340,7 +353,7 @@ where
             linux: self,
             features,
             family: process::OfProcess { member },
-            files: files::OfProcess::first(at, &self.files, &what.stdio)?,
+            files: files::OfProcess::first(at, &self.files, &[None, None, None])?,
             pipe: Default::default(),
             paths: paths::OfProcess::new(mounts),
             memory: Default::default(),
@@ -360,13 +373,13 @@ where
         Ok(Ref::new(at, &self.threads, thread)?)
     }
 }
+impl<S: Sys> Named for Linux<S> {
+    const NAME: PersonalityName = LINUX;
+}
 impl<S: Sys> Personality<S> for Linux<S>
 where
     <S::A as Arch>::Regs: LinuxRegs<Extra = <S::A as Arch>::Extra>,
 {
-    fn name(&self) -> PersonalityName {
-        LINUX
-    }
     fn admit(
         &'static self,
         at: &mut At<'_, Top>,
@@ -424,8 +437,8 @@ where
         let member = &self.process.family.member;
         member.runs_on(&mut cx.at, Forked { process, thread })
     }
-    fn load(&self, cx: &mut Cx<'_, S>, what: &Launch<S>) -> Result<(), StartError> {
-        let payload = Payload::read(&what.payload).ok_or(StartError::BadProgram)?;
+    fn load(&self, cx: &mut Cx<'_, S>, payload: &Bytes<S>) -> Result<(), StartError> {
+        let payload = Payload::read(payload).ok_or(StartError::BadProgram)?;
         let start = launch::begin(cx, self, &payload)?;
         *cx.regs() = UserRegs::start(start.pc, start.sp);
         Ok(())
@@ -435,14 +448,14 @@ where
         S::is_about(Doing::Call(cx.regs().number()));
         door::enter(cx, self)
     }
-    /// Each of these signals ends the program. A question to the CPU that Linux answers is none.
+    /// Each is a signal, which the thread takes at once. A question to the CPU that Linux answers is none.
     fn trouble(&self, cx: &mut Cx<'_, S>, t: Trouble) {
-        if let Trouble::Cpu(UserFault::ReadsId(asks)) = t
+        if let Trouble::Cpu(UserFault::ReadsId(asks), _) = t
             && cx.regs().hears(asks) == Heard::Answer
         {
             return;
         }
-        signal::by_mistake(cx, self, signal(t))
+        signal::by_mistake(cx, self, t)
     }
     fn attention(&self, cx: &mut Cx<'_, S>, bits: Alerts) {
         if bits.has(BEGINS) {
@@ -459,10 +472,16 @@ where
         let member = &self.process.family.member;
         let called = &self.family.called;
         // Whoever joins it goes on as soon as its farewell has been said. By then no signal may find it.
+        let takes_no_more = |exiting: &mut Exiting<'_, S>| {
+            let goes = if exiting.its_process_ends() {
+                Goes::ItsProcess
+            } else {
+                Goes::ItAlone
+            };
+            member.takes_no_more(&mut exiting.at(), called.nth(), goes)
+        };
         if !wrong!(WhoeverLeavesStillTakesSignals) {
-            member
-                .signals
-                .takes_no_more(&mut exiting.at(), called.nth())
+            takes_no_more(exiting)
         }
         // Whichever row it has to sort, it stops as soon as that one is done.
         let sorts = |exiting: &mut Exiting<'_, S>, row| {
@@ -491,6 +510,9 @@ where
             leaves_its_children(exiting)
         }
         farewell::says_farewell(self, &mut Leaves::ForGood(exiting));
+        if wrong!(WhoeverLeavesStillTakesSignals) {
+            takes_no_more(exiting)
+        }
         if !wrong!(TheNumberGoesFirst) {
             leaves_its_children(exiting)
         }
@@ -512,22 +534,6 @@ where
         self.signals().leave_only_fatal(at, thread);
     }
 }
-/// What Linux calls a mistake. On both CPUs `asks` makes each of them, in `carrick-ladder/tests/linux.rs`.
-fn signal(t: Trouble) -> Signal {
-    match t {
-        Trouble::Memory { .. } => Signal::SIGSEGV,
-        // mmap(2), "SIGBUS".
-        Trouble::PastTheEnd { .. } => Signal::SIGBUS,
-        Trouble::Cpu(fault) => match fault {
-            UserFault::Undefined | UserFault::ReadsId(_) => Signal::SIGILL,
-            UserFault::Breakpoint | UserFault::Step => Signal::SIGTRAP,
-            UserFault::Divide | UserFault::Float => Signal::SIGFPE,
-            UserFault::GeneralProtection | UserFault::OutOfReach { .. } => Signal::SIGSEGV,
-            UserFault::Stack | UserFault::Unaligned { .. } => Signal::SIGBUS,
-        },
-    }
-}
-
 /// Each family of calls has a part of its own, and `OfProcess` in its file says what that is.
 pub(crate) struct LinuxProcess<S: Sys> {
     pub(crate) linux: &'static Linux<S>,

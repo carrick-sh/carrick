@@ -283,7 +283,7 @@ impl Crew {
         &'static self,
         at: &mut At<'_, Top>,
         payload: &[u8],
-    ) -> Option<Result<Roles<Machine>, NoMemory>> {
+    ) -> Option<Result<Roles<Machine>, TakeError>> {
         let (does, how) = Crews::read(payload)?;
         Some(self.roles(at, does, how))
     }
@@ -292,7 +292,7 @@ impl Crew {
         at: &mut At<'_, Top>,
         does: Crews,
         how: u32,
-    ) -> Result<Ref<dyn ThreadRole<Machine>>, NoMemory> {
+    ) -> Result<Ref<dyn ThreadRole<Machine>>, TakeError> {
         let crew = self;
         let thread = Ref::new(
             at,
@@ -311,7 +311,7 @@ impl Crew {
         at: &mut At<'_, Top>,
         does: Crews,
         how: u32,
-    ) -> Result<Roles<Machine>, NoMemory> {
+    ) -> Result<Roles<Machine>, TakeError> {
         let process = Ref::new(at, &self.processes, CrewProcess)?;
         Ok(Roles {
             process: as_dyn!(process, dyn ProcessRole<Machine>),
@@ -332,7 +332,7 @@ impl CrewThread {
         &self,
         cx: &mut Cx<'a, Machine>,
         does: Crews,
-    ) -> Result<SiblingReady<'a, Machine>, NoMemory> {
+    ) -> Result<SiblingReady<'a, Machine>, TakeError> {
         let role = self.crew.thread(&mut cx.at, does, self.how)?;
         cx.sibling(role, |_, extra| *thread_pointer(extra) = THREAD_POINTERS[1])
     }
@@ -513,7 +513,8 @@ impl CrewThread {
                 drop(ready);
                 None
             }
-            Err(NoMemory) => Some(got() - before),
+            Err(TakeError::NoMemory) => Some(got() - before),
+            Err(TakeError::Killed(_)) => unreachable!("nobody kills it"),
         }
     }
     /// Three children, and 16 threads for each of the four processes.
@@ -564,7 +565,7 @@ impl Pooled for CrewThread {
     }
 }
 impl ThreadRole<Machine> for CrewThread {
-    fn load(&self, cx: &mut Cx<'_, Machine>, _: &Launch<Machine>) -> Result<(), StartError> {
+    fn load(&self, cx: &mut Cx<'_, Machine>, _: &Bytes<Machine>) -> Result<(), StartError> {
         load_code(cx, toy!("toy_keeps"))
     }
     fn syscall(&self, cx: &mut Cx<'_, Machine>, _: u16) {

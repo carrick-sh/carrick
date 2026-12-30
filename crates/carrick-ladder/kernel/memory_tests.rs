@@ -4,7 +4,7 @@ use crate::cx::Cx;
 use carrick_arch::{Arch, Frame, KernelStack, PAGE, UserVa};
 use carrick_ladder::one_each::{Cpu, OneEach};
 use carrick_mem::{
-    Array, Bytes, Counted, Map, Memory, NoMemory, Pool, Pooled, Ref, Space, Sys, Vacant, as_dyn,
+    Array, Bytes, Counted, Map, Memory, Pool, Pooled, Ref, Space, Sys, TakeError, Vacant, as_dyn,
 };
 use carrick_sync::{At, Drain, Keep, Law, Level, Locked, ObjectL};
 use carrick_wire::{Count, image::Soon};
@@ -110,7 +110,7 @@ fn freed_frames_are_never_read(cx: &mut Cx) {
         let slot = cx.below(held.len());
         if let Some((frame, mark)) = held[slot].take() {
             // One count is enough to keep it.
-            let mut other = frame.clone();
+            let mut other = frame.for_one_more().expect("room for two owners");
             drop(frame);
             cx.drain();
             let same = words(&mut other).iter().all(|&w| w == mark);
@@ -300,7 +300,7 @@ fn stacks_are_reused(cx: &mut Cx) {
 const LONGEST: usize = 512;
 /// Neighbouring frames, seen as one long array of words.
 type Long = Array<u64, OneEach>;
-fn long(cx: &mut Cx, pages: usize) -> Result<Long, NoMemory> {
+fn long(cx: &mut Cx, pages: usize) -> Result<Long, TakeError> {
     let mut long = Long::new();
     long.reserve(&mut cx.at, pages * PAGE / 8)?;
     let at = long.as_ptr().addr();
@@ -397,11 +397,12 @@ fn neighbouring_frames_or_no_memory(cx: &mut Cx) {
         let pages = 1 + cx.below(most).max(1);
         let mut run = match long(cx, pages) {
             Ok(run) => run,
-            Err(NoMemory) => {
+            Err(TakeError::NoMemory) => {
                 cx.shared.out[2].fetch_add(1, Relaxed);
                 cx.round_done();
                 continue;
             }
+            Err(TakeError::Killed(_)) => unreachable!("nobody kills it"),
         };
         let mark = u64::from(round) << 8 | u64::from(cx.cpu.0) | 1 << 63;
         while run.push(mark).is_ok() {}

@@ -11,7 +11,7 @@ use carrick_linux_abi::{
     Dumpable, Errno, Gid, ItsMemory, Itself, Limit, Limits, MoreRights, Orphans, Resource, Rlimit,
     Uid,
 };
-use carrick_mem::{NoMemory, Pool, Pooled, Ref, Sys};
+use carrick_mem::{Bytes, Pool, Pooled, Ref, Sys, TakeError};
 use carrick_sync::{At, Drain, Law, Level, Locked, ObjectL, SignalsL, Top};
 use carrick_wire::stop;
 use core::mem;
@@ -123,16 +123,42 @@ pub(crate) enum Memory {
 /// `vfork` changes its parent's too, and one of `fork` has a copy (6.12, x86-64: `vforks`, `new_code`). The processes that are in one
 /// memory have this one together.
 pub(crate) struct OfTheMemory<S: Sys> {
-    said: Locked<Said, ObjectL, S>,
+    said: Locked<Said<S>, ObjectL, S>,
 }
-#[derive(Clone, Copy)]
-struct Said {
+/// Executable path stored on a process's memory for `/proc/<pid>/exe`.
+pub(crate) enum ExePath<S: Sys> {
+    Path(Ref<Bytes<S>>),
+    /// The canonical path exceeded `PATH_MAX` (4,096 bytes); `execve` still succeeded, and
+    /// reading `/proc/<pid>/exe` reports `ENAMETOOLONG`.
+    TooLong,
+}
+impl<S: Sys> Clone for ExePath<S> {
+    fn clone(&self) -> Self {
+        match self {
+            ExePath::Path(bytes) => ExePath::Path(bytes.clone()),
+            ExePath::TooLong => ExePath::TooLong,
+        }
+    }
+}
+
+struct Said<S: Sys> {
     its: ItsMemory,
     /// Where a handler goes back to that brings no way of its own: `signal/way_back.rs`. Its program has a page there from its start,
     /// if its CPU is an arm64.
     way_back: Option<UserVa>,
+    /// Canonical path of the running executable for `/proc/<pid>/exe`.
+    exe: Option<ExePath<S>>,
 }
-impl Law for Said {
+impl<S: Sys> Clone for Said<S> {
+    fn clone(&self) -> Self {
+        Said {
+            its: self.its,
+            way_back: self.way_back,
+            exe: self.exe.clone(),
+        }
+    }
+}
+impl<S: Sys> Law for Said<S> {
     /// Nobody waits for it.
     fn settle<L: Level>(&mut self, _: &mut At<'_, L>) {}
 }
@@ -145,15 +171,16 @@ impl<S: Sys> OfTheMemory<S> {
         at: &mut At<'_, Top>,
         all: &'static Pool<Self>,
         way_back: Option<UserVa>,
-    ) -> Result<Ref<Self>, NoMemory> {
+        exe: Option<ExePath<S>>,
+    ) -> Result<Ref<Self>, TakeError> {
         let its = ItsMemory::FIRST;
-        OfTheMemory::that_says(at, all, Said { its, way_back })
+        OfTheMemory::that_says(at, all, Said { its, way_back, exe })
     }
     fn that_says(
         at: &mut At<'_, Top>,
         all: &'static Pool<Self>,
-        what: Said,
-    ) -> Result<Ref<Self>, NoMemory> {
+        what: Said<S>,
+    ) -> Result<Ref<Self>, TakeError> {
         let said = Locked::new(what);
         Ref::new(at, all, OfTheMemory { said })
     }
@@ -163,19 +190,26 @@ impl<S: Sys> OfTheMemory<S> {
     fn way_back(&self, at: &mut At<'_, SignalsL>) -> Option<UserVa> {
         self.said.with(at, |said, _| said.way_back)
     }
+    fn exe(&self, at: &mut At<'_, SignalsL>) -> Option<ExePath<S>> {
+        self.said.with(at, |said, _| said.exe.clone())
+    }
     /// What a child with a copy of this memory gets: `ItsMemory::copied()` (clearing
-    /// `PR_MDWE_NO_INHERIT`, keeping `dumpable` and `huge_pages`) together with `way_back`.
-    fn for_a_child(&self, at: &mut At<'_, SignalsL>) -> Said {
+    /// `PR_MDWE_NO_INHERIT`, keeping `dumpable` and `huge_pages`) together with `way_back` and `exe`.
+    fn for_a_child(&self, at: &mut At<'_, SignalsL>) -> Said<S> {
         self.said.with(at, |said, _| {
             if wrong!(CopyMemoryIgnoresNoInherit) {
-                return *said;
+                return said.clone();
             }
             let mut its = said.its.copied();
             if wrong!(EveryChildMayLeaveACore) {
                 its.dumpable = Dumpable::Yes;
             }
             let way_back = said.way_back.filter(|_| !wrong!(AChildHasNoWayBack));
-            Said { its, way_back }
+            Said {
+                its,
+                way_back,
+                exe: said.exe.clone(),
+            }
         })
     }
 }
@@ -236,7 +270,7 @@ impl<S: Sys> About<S> {
         at: &mut At<'_, Top>,
         memory: Memory,
         all: &'static Pool<OfTheMemory<S>>,
-    ) -> Result<Self, NoMemory> {
+    ) -> Result<Self, TakeError> {
         let (its, for_child, parent_orphans) = self.all.with(at, |all, at| {
             let its = all.memory.memory().clone();
             let for_child = its.for_a_child(at);
@@ -327,6 +361,23 @@ impl<S: Sys> About<S> {
         self.all.with(at, |all, at| {
             let memory = all.memory.memory();
             memory.said.with(at, |said, _| said.way_back = way_back)
+        })
+    }
+    /// Sets the executable path for the first program of a container.
+    pub(crate) fn set_exe(&self, at: &mut At<'_, Top>, exe: Option<ExePath<S>>) {
+        let old = self.all.with(at, |all, at| {
+            let memory = all.memory.memory();
+            memory
+                .said
+                .with(at, |said, _| mem::replace(&mut said.exe, exe))
+        });
+        drop(old)
+    }
+    /// Canonical path of the running executable, or `None` once the process has ended.
+    pub(crate) fn exe<H: Level>(&self, at: &mut At<'_, H>) -> Option<ExePath<S>> {
+        self.all.with(at, |all, at| match &all.memory {
+            Whose::ItsMemorys(memory) => memory.exe(at),
+            Whose::ItsOwn(_) => None,
         })
     }
     /// These pages are in another place now, from there on. If its handlers go back to one of them, they find it there. So does arm64's Linux

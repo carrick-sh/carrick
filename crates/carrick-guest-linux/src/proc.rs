@@ -10,13 +10,15 @@
 //! - Births belong to the process's number and outlive `execve` (including sibling `execve`),
 //!   so an open `/proc/<pid>/...` fd never silently speaks of a stranger if the PID is reused.
 use crate::{
-    family::{Birth, Family, ProcNamed, ProcStat},
+    family::{Birth, Family, ProcNamed, ProcStat, ProcSyscall},
     linux::LinuxThread,
+    node::TextAsker,
 };
 use carrick_files::{
     Asker, Asks, Attr, FileEnd, FileId, Key, Kind, MadeUp, Mark, More, Name, NameBuf, Named, Node,
     OwnerBytes, Portion, RowNr, TreeId, WallTime,
 };
+use carrick_kernel::WaitingIn;
 use carrick_linux_abi::{Device, FileSystem, FileSystemKind, Gid, Mode, Owner, Pid, Uid};
 use carrick_mem::{Array, Pooled, Ref, Sys, as_dyn};
 use carrick_sync::{At, ChangeL, Drain};
@@ -35,6 +37,9 @@ const ROW_PID_STAT: RowNr = RowNr::new(3);
 const ROW_TASK: RowNr = RowNr::new(4);
 const ROW_TID: RowNr = RowNr::new(5);
 const ROW_TID_STAT: RowNr = RowNr::new(6);
+const ROW_PID_SYSCALL: RowNr = RowNr::new(7);
+const ROW_TID_SYSCALL: RowNr = RowNr::new(8);
+const ROW_PID_EXE: RowNr = RowNr::new(9);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ProcRow {
@@ -42,9 +47,12 @@ enum ProcRow {
     SelfLink,
     Pid,
     PidStat,
+    PidSyscall,
+    PidExe,
     Task,
     Tid,
     TidStat,
+    TidSyscall,
 }
 impl ProcRow {
     fn from_nr(nr: RowNr) -> Option<ProcRow> {
@@ -53,9 +61,12 @@ impl ProcRow {
             ROW_SELF => Some(ProcRow::SelfLink),
             ROW_PID => Some(ProcRow::Pid),
             ROW_PID_STAT => Some(ProcRow::PidStat),
+            ROW_PID_SYSCALL => Some(ProcRow::PidSyscall),
+            ROW_PID_EXE => Some(ProcRow::PidExe),
             ROW_TASK => Some(ProcRow::Task),
             ROW_TID => Some(ProcRow::Tid),
             ROW_TID_STAT => Some(ProcRow::TidStat),
+            ROW_TID_SYSCALL => Some(ProcRow::TidSyscall),
             _ => None,
         }
     }
@@ -133,6 +144,24 @@ fn rows<S: Sys>() -> &'static [Row<S>] {
             above: Some(ROW_TID),
             rights: Mode(0o100_444),
             is: Is::File(write_stat_row),
+        },
+        Row {
+            name: c"syscall",
+            above: Some(ROW_PID),
+            rights: Mode(0o100_400),
+            is: Is::File(write_syscall_row),
+        },
+        Row {
+            name: c"syscall",
+            above: Some(ROW_TID),
+            rights: Mode(0o100_400),
+            is: Is::File(write_syscall_row),
+        },
+        Row {
+            name: c"exe",
+            above: Some(ROW_PID),
+            rights: Mode(0o120_777),
+            is: Is::Link(write_exe_link),
         },
     ]
 }
@@ -222,7 +251,11 @@ impl<S: Sys> Proc<S> {
         match (row, asks) {
             (ProcRow::Root | ProcRow::SelfLink, Asks::Stands | Asks::Named | Asks::Used) => Ok(()),
             (
-                ProcRow::Pid | ProcRow::PidStat | ProcRow::Task,
+                ProcRow::Pid
+                | ProcRow::PidStat
+                | ProcRow::PidSyscall
+                | ProcRow::PidExe
+                | ProcRow::Task,
                 Asks::Stands | Asks::Named | Asks::Used,
             ) => {
                 let target = key.of().ok_or(FileEnd::Gone)?;
@@ -241,7 +274,7 @@ impl<S: Sys> Proc<S> {
                 self.check_entity(at, target)
             }
             (ProcRow::Tid, Asks::Used)
-            | (ProcRow::TidStat, Asks::Stands | Asks::Named | Asks::Used) => {
+            | (ProcRow::TidStat | ProcRow::TidSyscall, Asks::Stands | Asks::Named | Asks::Used) => {
                 self.check_outer_for_mistake(at, key)?;
                 let target = key.inside().ok_or(FileEnd::Gone)?;
                 self.check_entity(at, target)
@@ -272,7 +305,7 @@ fn file_nr(key: Key) -> u64 {
     let mix_named = |named: Named| {
         let use_nr = match key.row {
             ROW_TASK => wrong!(TaskFileNrUsesNumber),
-            ROW_TID | ROW_TID_STAT => wrong!(TaskTidFileNrUsesNumber),
+            ROW_TID | ROW_TID_STAT | ROW_TID_SYSCALL => wrong!(TaskTidFileNrUsesNumber),
             _ => false,
         };
         if use_nr {
@@ -593,6 +626,34 @@ fn write_self_link<S: Sys>(
     push_bytes(at, to, s)
 }
 
+/// Bare: generated `/proc/<pid>/exe` symlink target bytes.
+fn write_exe_link<S: Sys>(
+    proc: &Proc<S>,
+    at: &mut At<'_, ChangeL>,
+    by: &Asker<'_, S>,
+    key: Key,
+    to: &mut Array<u8, S>,
+) -> Result<(), FileEnd> {
+    let target = Proc::<S>::target_of(key)?;
+    let asker_pid = if let Some(thread) = by.who.downcast_ref::<LinuxThread<S>>() {
+        if !thread.process.family.member.same_family(&proc.family) {
+            return Err(FileEnd::Denied);
+        }
+        Some(thread.process.family.member.pid())
+    } else {
+        by.who.downcast_ref::<TextAsker>().map(|asker| asker.pid)
+    };
+    match proc
+        .family
+        .proc_exe(&mut at.lend::<Drain>(), to_proc(target), asker_pid)
+    {
+        Ok(crate::about::ExePath::Path(exe)) => push_bytes(at, to, &exe),
+        Ok(crate::about::ExePath::TooLong) => Err(FileEnd::TooLong),
+        Err(crate::family::ProcReadRefused::Denied) => Err(FileEnd::Denied),
+        Err(crate::family::ProcReadRefused::Gone) => Err(FileEnd::Gone),
+    }
+}
+
 /// Bare: generated `/proc/<pid>/stat` or `/proc/<pid>/task/<tid>/stat` bytes.
 fn write_stat_row<S: Sys>(
     proc: &Proc<S>,
@@ -618,6 +679,87 @@ fn write_stat_row<S: Sys>(
         return Err(FileEnd::Gone);
     };
     write_stat(at, &snap, to)
+}
+
+/// Bare: generated `/proc/<pid>/syscall` or `/proc/<pid>/task/<tid>/syscall` bytes.
+fn write_syscall_row<S: Sys>(
+    proc: &Proc<S>,
+    at: &mut At<'_, ChangeL>,
+    by: &Asker<'_, S>,
+    key: Key,
+    to: &mut Array<u8, S>,
+) -> Result<(), FileEnd> {
+    let target = Proc::<S>::target_of(key)?;
+    if wrong!(TaskRowChecksOuterToo)
+        && key.inside().is_some()
+        && let Some(outer) = key.of()
+        && !proc
+            .family
+            .proc_check_named(&mut at.lend::<Drain>(), to_proc(outer))
+    {
+        return Err(FileEnd::Gone);
+    }
+    let asker = by
+        .who
+        .downcast_ref::<TextAsker>()
+        .map(|asker| (asker.pid, asker.tid, asker.call));
+    let snap = match proc
+        .family
+        .proc_syscall(&mut at.lend::<Drain>(), to_proc(target), asker)
+    {
+        Ok(snap) => snap,
+        Err(carrick_linux_abi::Errno::EPERM) => return Err(FileEnd::Perm),
+        Err(_) => return Err(FileEnd::Gone),
+    };
+    write_syscall(at, snap, to)
+}
+
+/// Formats `proc_pid_syscall(5)` output into `to`, with trailing `\n`.
+///
+/// Bare: generated text bytes.
+fn write_syscall<S: Sys>(
+    at: &mut At<'_, ChangeL>,
+    snap: ProcSyscall,
+    to: &mut Array<u8, S>,
+) -> Result<(), FileEnd> {
+    let mut buf = [0u8; 256];
+    let mut len = 0usize;
+    let mut append = |bytes: &[u8]| {
+        let take = bytes.len().min(buf.len().saturating_sub(len));
+        if let (Some(dst), Some(src)) = (
+            buf.get_mut(len..len.saturating_add(take)),
+            bytes.get(..take),
+        ) {
+            dst.copy_from_slice(src);
+            len = len.saturating_add(take);
+        }
+    };
+    let mut tmp = [0u8; 24];
+    match snap {
+        ProcSyscall::Running => append(b"running\n"),
+        ProcSyscall::Zombie => append(b"-1 0x0 0x0\n"),
+        ProcSyscall::Waiting(WaitingIn::Other { sp, pc }) => {
+            append(b"-1 ");
+            append(format_hex_u64(sp.get(), &mut tmp));
+            append(b" ");
+            append(format_hex_u64(pc.get(), &mut tmp));
+            append(b"\n");
+        }
+        ProcSyscall::Waiting(WaitingIn::Call { nr, args, sp, pc }) => {
+            append(format_u64(nr.get(), &mut tmp));
+            for arg in args {
+                append(b" ");
+                append(format_hex_u64(arg.get(), &mut tmp));
+            }
+            append(b" ");
+            append(format_hex_u64(sp.get(), &mut tmp));
+            append(b" ");
+            append(format_hex_u64(pc.get(), &mut tmp));
+            append(b"\n");
+        }
+    }
+    let slice = buf.get(..len).unwrap_or(&[]);
+    push_bytes(at, to, slice)
 }
 
 /// Formats all 52 fields of proc_pid_stat(5) into `to`, with trailing `\n`.
@@ -725,4 +867,49 @@ fn format_u32(mut n: u32, tmp: &mut [u8; 16]) -> &[u8] {
         }
     }
     tmp.get(pos..).unwrap_or(b"0")
+}
+
+/// Formats `n` in base 10 into `tmp` and returns the formatted slice.
+///
+/// Bare: unsigned 64-bit integer formatted as ASCII digits.
+fn format_u64(mut n: u64, tmp: &mut [u8; 24]) -> &[u8] {
+    let mut pos = tmp.len();
+    loop {
+        pos = pos.saturating_sub(1);
+        if let Some(slot) = tmp.get_mut(pos) {
+            *slot = b'0'.saturating_add((n % 10) as u8);
+        }
+        n /= 10;
+        if n == 0 || pos == 0 {
+            break;
+        }
+    }
+    tmp.get(pos..).unwrap_or(b"0")
+}
+
+/// Formats `n` as lowercase `0x<hex>` into `tmp` and returns the formatted slice.
+///
+/// Bare: unsigned 64-bit register word formatted as `0x` + lowercase hex digits.
+fn format_hex_u64(mut n: u64, tmp: &mut [u8; 24]) -> &[u8] {
+    let mut pos = tmp.len();
+    loop {
+        pos = pos.saturating_sub(1);
+        if let Some(slot) = tmp.get_mut(pos) {
+            let nibble = (n & 0xf) as u8;
+            *slot = if nibble < 10 {
+                b'0'.saturating_add(nibble)
+            } else {
+                b'a'.saturating_add(nibble.saturating_sub(10))
+            };
+        }
+        n >>= 4;
+        if n == 0 || pos <= 2 {
+            break;
+        }
+    }
+    pos = pos.saturating_sub(2);
+    if let Some(prefix) = tmp.get_mut(pos..pos.saturating_add(2)) {
+        prefix.copy_from_slice(b"0x");
+    }
+    tmp.get(pos..).unwrap_or(b"0x0")
 }
