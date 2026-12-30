@@ -751,6 +751,15 @@ pub(crate) enum Sent<S: Sys> {
     IsOver,
 }
 impl<S: Sys> OfOne<S> {
+    /// `SigBlk` in `/proc/.../status`. What it sleeps for in rt_sigtimedwait(2) isn't in there *(record: `proc_status-sigtimedwait`)*.
+    fn shows_as_blocked(&self) -> SignalSet {
+        let now = if wrong!(ProcStatusShowsWhatItWaitsFor) {
+            self.held_back
+        } else {
+            self.held_back.without(self.waits_for)
+        };
+        self.left_blk.unwrap_or(now)
+    }
     fn empty(
         senders: Senders<S>,
         held_back: SignalSet,
@@ -2549,7 +2558,7 @@ impl<S: Sys> OfProcess<S> {
                 .each
                 .get(&main)
                 .map_or((all.the_first_name, all.the_first_blk), |one| {
-                    (one.name, one.left_blk.unwrap_or(one.held_back))
+                    (one.name, one.shows_as_blocked())
                 });
             let (sig_ign, sig_cgt) = all.actions.ignored_and_caught();
             (
@@ -2620,7 +2629,7 @@ impl<S: Sys> OfProcess<S> {
             let waiting = one.runs.as_ref().is_some_and(|thread| thread.is_waiting());
             let leader_gone = all.each.get(&main).is_none();
             let (sig_ign, sig_cgt) = all.actions.ignored_and_caught();
-            let sig_blk = one.left_blk.unwrap_or(one.held_back);
+            let sig_blk = one.shows_as_blocked();
             Some(ThreadStatus {
                 name: one.name,
                 waiting,
