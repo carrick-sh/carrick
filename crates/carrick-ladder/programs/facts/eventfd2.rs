@@ -25,10 +25,18 @@ pub const PROGRAM: Program = Program::manual(
             })
         },
         Facts {
-            due: Due::With(Slice(5)),
+            due: Due::AlreadyIn(Slice(5)),
             ..Facts::of(Case {
                 name: "eventfd2-waits",
                 args: &["waits"],
+                ..Case::plain("eventfd2")
+            })
+        },
+        Facts {
+            due: Due::With(Slice(5)),
+            ..Facts::of(Case {
+                name: "eventfd2-stops",
+                args: &["stops"],
                 ..Case::plain("eventfd2")
             })
         },

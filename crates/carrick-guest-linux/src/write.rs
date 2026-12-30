@@ -4,7 +4,7 @@
 //! user half, then whether anybody reads, and only then the bytes.
 use crate::{
     NotCopied, PieceList, ReadOrWriteBuffer,
-    args::list_of_pieces,
+    args::{Pieces, list_of_pieces},
     arguments,
     descriptors::{OpenFile, What},
     eventfd,
@@ -68,13 +68,23 @@ pub(crate) fn writev<S: Sys>(
     let file = to_write(cx, me, args.fd.read()?)?;
     let at = args.list.read()?;
     let all = list_of_pieces(cx, at)?;
+    send_list(cx, me, &file, &all)
+}
+/// It has a frame of its own, because the list is a large part of its caller's.
+#[inline(never)]
+fn send_list<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    file: &OpenFile<S>,
+    all: &Pieces<S>,
+) -> Result<ByteCount, Early> {
     if let What::Counter(counter) = file.what() {
-        return eventfd::writev(cx, me, (&file, counter), pieces_of(&all)?);
+        return eventfd::writev(cx, me, (file, counter), pieces_of(all)?);
     }
     if wrong!(EachPieceIsAWrite) {
         let mut done = 0usize;
-        for piece in pieces_of(&all)? {
-            match send_all(cx, me, &file, piece.len(), iter::once(piece)) {
+        for piece in pieces_of(all)? {
+            match send_all(cx, me, file, piece.len(), iter::once(piece)) {
                 Ok(n) => done = done.saturating_add(n.get()),
                 Err(Early::Refused(_)) if done > 0 => break,
                 Err(why) => return Err(why),
@@ -82,8 +92,8 @@ pub(crate) fn writev<S: Sys>(
         }
         return Ok(ByteCount::capped(done));
     }
-    let len = pieces_of(&all)?.map(UserRange::len).sum();
-    send_all(cx, me, &file, len, pieces_of(&all)?)
+    let len = pieces_of(all)?.map(UserRange::len).sum();
+    send_all(cx, me, file, len, pieces_of(all)?)
 }
 /// EBADF if it isn't open for writing.
 fn to_write<S: Sys>(

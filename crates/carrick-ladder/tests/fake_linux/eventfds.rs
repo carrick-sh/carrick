@@ -1,5 +1,5 @@
-//! eventfd(2): who sleeps at one, and what lets them go on. `eventfd2-waits` in `programs` asks real Linux, but a stop is still missing there. What
-//! nobody has to wait for is in `eventfd2`.
+//! eventfd(2): who sleeps at one, and what lets them go on. `eventfd2-waits` in `programs` has asked real Linux. What nobody has to wait for is in
+//! `eventfd2`.
 //!
 //! Each time the sleeper is asleep before anybody does anything about it.
 use super::cuts::{SORTS, USR1, number};
@@ -42,9 +42,16 @@ struct Row {
     sleeper: fn(&mut Family),
     comes: fn(&mut Family),
     /// What is there once the sleeper has ended.
-    is_left: u64,
+    is_left: fn(&mut Family),
 }
-const ROWS: [Row; 4] = [
+fn is_left<const N: u64>(all: &mut Family) {
+    all.takes_from_it(N);
+    nothing_is_left(all)
+}
+fn nothing_is_left(all: &mut Family) {
+    all.polls(ONE.into(), IN, NOTHING)
+}
+const ROWS: [Row; 5] = [
     Row {
         name: "a read, until there is something",
         first: |_| (),
@@ -54,21 +61,21 @@ const ROWS: [Row; 4] = [
             all.adds_to_it(0, bytes(8));
             all.adds_to_it(3, bytes(8))
         },
-        is_left: 0,
+        is_left: nothing_is_left,
     },
     Row {
         name: "a write, until there is room for all of it",
         first: adds::<MOST>,
         sleeper: adds::<2>,
         comes: takes::<MOST>,
-        is_left: 2,
+        is_left: is_left::<2>,
     },
     Row {
         name: "a poll, until there is something",
         first: |_| (),
         sleeper: |all| all.sleeps_until(Which::Poll, ONE, IN, SOMETHING),
         comes: adds::<3>,
-        is_left: 3,
+        is_left: is_left::<3>,
     },
     Row {
         name: "a poll, until there is room",
@@ -78,7 +85,20 @@ const ROWS: [Row; 4] = [
             all.takes_from_it(MOST);
             all.adds_to_it(1, bytes(8))
         },
-        is_left: 1,
+        is_left: is_left::<1>,
+    },
+    // There is room, and something to read too.
+    Row {
+        name: "a poll, until a semaphore has room",
+        first: |all| {
+            const EFD_SEMAPHORE: u64 = 1;
+            all.does([CLOSE, ONE.into(), 0]);
+            all.asks([EVENTFD2, 0, EFD_SEMAPHORE], bytes(ONE as usize));
+            all.adds_to_it(MOST, bytes(8))
+        },
+        sleeper: |all| all.sleeps_until(Which::Poll, ONE, OUT, ROOM),
+        comes: takes::<1>,
+        is_left: |all| all.polls(ONE.into(), IN, SOMETHING),
     },
 ];
 #[test]
@@ -97,10 +117,7 @@ fn whoever_sleeps_at_an_eventfd_goes_on() {
             all.comes_to(FIRST);
             (row.comes)(&mut all);
             all.waits_for_a_good_one(2);
-            if row.is_left != 0 {
-                all.takes_from_it(row.is_left)
-            }
-            all.polls(ONE.into(), IN, NOTHING);
+            (row.is_left)(&mut all);
             all.ends();
             let end = one.goes_through(&all, begins, &[FIRST]);
             assert_eq!(end, (EXITED, Gaps::NONE), "{}", row.name)

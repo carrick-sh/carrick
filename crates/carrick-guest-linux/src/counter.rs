@@ -66,7 +66,7 @@ impl State for Number {
             Does::Takes => something,
             Does::Adds(more) => self.now.and(*more).is_some() || wrong!(NobodyWaitsForRoom),
             Does::Looks(ToSee::Something) => something,
-            Does::Looks(ToSee::Room) => room,
+            Does::Looks(ToSee::Room) => room && !(something && wrong!(OnlyAnEmptyOneHasRoom)),
         }
     }
     fn take(&mut self, _: &(), does: &Does) -> EventCount {

@@ -6,11 +6,14 @@
 //!
 //! - `eventfd2` asks about the call, and what nobody has to wait for.
 //! - `eventfd2 waits` waits.
+//! - `eventfd2 stops` is stopped while it waits.
 //! - `eventfd2 old` asks `eventfd`, which only x86-64 has.
 
 mod shared;
+mod shared_files;
 mod shared_signals;
 use shared::*;
+use shared_files::{LSEEK, PREAD64};
 use shared_signals::*;
 
 const EVENTFD2: u64 = number(290, 19);
@@ -97,6 +100,44 @@ fn the_call() {
         exit(0)
     }
     ended(child, 0);
+    title(b"the first two numbers are free");
+    let child = fork();
+    if child == 0 {
+        close(0);
+        close(1);
+        let first = must(call(EVENTFD2, [0, 0]));
+        exit(first * 10 + must(call(EVENTFD2, [0, 0])))
+    }
+    say(
+        b"  the first new one, and the second ",
+        (end_of(child) >> 8).into(),
+    );
+}
+/// It has no places, and two calls don't agree on what that means.
+fn no_places() {
+    const END: u64 = 2;
+    let one = at_once(5, 0);
+    title(b"lseek");
+    for (words, by, whence) in [
+        (&b"  to 5 "[..], 5, 0),
+        (b"  below 0 ", u64::MAX, 0),
+        (b"  on from here ", 3, 1),
+        (b"  to the end ", 0, END),
+        (b"  counted from nothing that there is ", 0, 9),
+    ] {
+        say(words, call(LSEEK, [one, by, whence]));
+    }
+    title(b"pread64");
+    let mut number = UNKNOWN;
+    let to = &raw mut number as u64;
+    for (words, from) in [
+        (&b"  at 0 "[..], 0),
+        (b"  at 8 ", 8),
+        (b"  below 0 ", u64::MAX),
+    ] {
+        say(words, call(PREAD64, [one, to, 8, from]));
+    }
+    say_read(b"  the number is as before ", one);
 }
 fn numbers() {
     title(b"some are added");
@@ -412,6 +453,12 @@ fn signals(one: u64) {
     say_must(b"  writev of 1, and of too much ", answer);
     must(read(one, &mut number));
     say(b"    it has added ", number as i64);
+}
+fn stops() {
+    let one = must(call(EVENTFD2, [0, 0]));
+    // Without these two, somebody would wait here for ever.
+    must(write(one, 1));
+    must(read(one, &mut 0));
     title(b"somebody stops it again and again, and it goes on each time");
     let child = fork();
     if child == 0 {
@@ -446,9 +493,11 @@ fn main(start: Start) {
             numbers();
             lengths_and_places();
             in_pieces();
+            no_places();
             who_has_it();
         }
         b"waits" => waits(),
+        b"stops" => stops(),
         b"old" => {
             only_on_x86();
             old()
