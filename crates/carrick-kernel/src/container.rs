@@ -98,6 +98,17 @@ impl<S: Sys> Container<S> {
             Ok(())
         })
     }
+    /// Its launch has failed, so nobody will ever be in it.
+    pub(crate) fn nobody_comes(&self, at: &mut At<'_, Top>) {
+        if wrong!(AFailedLaunchSaysNothing) {
+            return;
+        }
+        self.census.with(at, |census, _| {
+            let is_new = census.first == First::Comes;
+            check(is_new, "a launch fails, and its first process is there");
+            census.first = First::NeverCame
+        })
+    }
     /// Kills everybody in it, and returns once each has been told. Whoever has ended by itself before keeps its own
     /// end. If somebody else has begun with this already, the container has ended for their reason, and so does
     /// everybody in it.
@@ -143,15 +154,24 @@ impl<S: Sys> Container<S> {
             })
         }
     }
-    /// Waits until the last process has left, and says how the first one ended. It's for others: a thread in here
-    /// would wait for itself.
+    /// Waits until the last process has left, and says how the first one ended. It's for others: a thread in here would wait for itself. Whoever
+    /// asks knows a process of it, so one has come.
     pub fn empty(
         &self,
         at: &mut At<'_, Top>,
         me: &Current<'_, S>,
         until: Until,
     ) -> Result<End, Ended> {
-        self.census.wait(at, me, (), until)
+        let end = self.census.wait(at, me, (), until)?;
+        Ok(must(end, "somebody waits for a process that never came"))
+    }
+    /// The same for whoever knows of none, and wants no reason.
+    pub(crate) fn has_nobody_left(
+        &self,
+        at: &mut At<'_, Top>,
+        me: &Current<'_, S>,
+    ) -> Result<(), Ended> {
+        self.census.wait(at, me, (), Until::default()).map(drop)
     }
     /// This process's last thread goes. If it was the first process, the rest is over too, and nothing starts in
     /// here any more.
@@ -229,6 +249,8 @@ enum First {
     Comes,
     Is(ProcessId),
     Left(End),
+    /// Its launch has failed.
+    NeverCame,
 }
 impl<S: Sys> Census<S> {
     /// The process of `thread` is in here from now on, and the thread will run. Whoever ends the container then
@@ -287,15 +309,17 @@ impl<S: Sys> State for Census<S> {
     type Shared = ();
     /// That nobody is in it any more.
     type Want = ();
-    /// How the first one ended.
-    type Got = End;
+    /// How the first one ended, if one ever came.
+    type Got = Option<End>;
     const NAME: &'static str = "the last process of a container";
     fn ready(&self, _: &(), (): &()) -> bool {
-        matches!(self.first, First::Left(_)) && (self.is_empty() || wrong!(EmptyWithTheFirst))
+        let is_over = matches!(self.first, First::Left(_) | First::NeverCame);
+        is_over && (self.is_empty() || wrong!(EmptyWithTheFirst))
     }
-    fn take(&mut self, _: &(), (): &()) -> End {
+    fn take(&mut self, _: &(), (): &()) -> Option<End> {
         match self.first {
-            First::Left(end) => end,
+            First::Left(end) => Some(end),
+            First::NeverCame => None,
             First::Comes | First::Is(_) => stop("`ready` said so"),
         }
     }
