@@ -83,6 +83,14 @@ pub trait State: Send + 'static {
     fn enter_hold(&self, _shared: &Self::Shared) {}
     /// Called at the end of every gate hold (after `settle` and `audit`), with whether the queue still holds waiters.
     fn leave_hold(&self, _shared: &Self::Shared, _line: Line) {}
+    /// It has an alarm that rings when the first in its queue may go. So it hears when each hold [begins](State::hold_begins) and
+    /// [ends](State::hold_ends). Without this, no gate gets a step more.
+    const HAS_AN_ALARM: bool = false;
+    /// A hold begins. What it reads now, such as the time, it goes by until the hold ends. So nobody becomes ready in the middle.
+    fn hold_begins(&mut self) {}
+    /// The hold ends, and nobody else can go. This one is the first who still waits. It hears so at the end of *each* hold, also if that is the
+    /// same one as before: something else may have changed.
+    fn hold_ends<L: Spin>(&mut self, _at: &mut At<'_, L>, _first: Option<&Self::Want>) {}
     /// For `audit` when `EXTERNAL_RELEASE` is true: checks readiness using what the gate last observed
     /// under its lock, ignoring fast-path reader releases in flight.
     fn ready_for_audit(&self, shared: &Self::Shared, want: &Self::Want) -> bool {
@@ -456,7 +464,8 @@ impl<T: State, L: Spin, P: Platform> Waiting<T, L, P> {
             let mut changed = false;
             let mut next = self.queue.first();
             while let Some(place) = next
-                && !(changed && self.is_over())
+                // Whoever has an alarm has a limit for each hold, and then a look counts also if nobody goes.
+                && !((changed || T::HAS_AN_ALARM) && self.is_over())
                 && !self
                     .state
                     .crowd()
@@ -955,11 +964,18 @@ impl<T: State, L: Spin, P: Platform> Gate<T, L, P> {
             if !late_enter {
                 w.state.enter_hold(&self.shared);
             }
+            if T::HAS_AN_ALARM {
+                w.state.hold_begins()
+            }
             #[cfg(carrick_planted)]
             w.catch_up(&self.shared, at);
             let r = f(w, at);
             if late_enter {
                 w.state.enter_hold(&self.shared);
+            }
+            // It has read the time anew, so somebody may go although nobody has changed anything.
+            if T::HAS_AN_ALARM && !wrong!(ALeaveAsksNobodyByTheClock) {
+                w.settle(&self.shared, at)
             }
             w.audit(&self.shared);
             #[cfg(carrick_planted)]
@@ -972,6 +988,11 @@ impl<T: State, L: Spin, P: Platform> Gate<T, L, P> {
                 Line::Waiting
             };
             w.state.leave_hold(&self.shared, line);
+            if T::HAS_AN_ALARM {
+                // SAFETY: we hold the lock, and it is in our queue.
+                let first = w.queue.first().map(|first| unsafe { first.waiter().1 });
+                w.state.hold_ends(at, first.as_ref())
+            }
             r
         })
     }
@@ -1592,6 +1613,7 @@ impl<T: State, L: Spin, P: Platform> Gate<T, L, P> {
                 !T::EXTERNAL_RELEASE,
                 "a pair hold doesn't support external release",
             );
+            check(!T::HAS_AN_ALARM, "a hold of two gates tells no alarm");
             has_no_line::<T>()
         };
         self.inner.hold_pair(&other.inner, at, |a, mut b, at| {
@@ -2082,7 +2104,7 @@ impl<'g, T: State, L: Spin, P: Platform> Watch<'g, T, L, P> {
             no_clock::<T>();
             has_no_line::<T>();
             check(
-                !T::FIFO && !T::SORTED,
+                !T::FIFO,
                 "whoever waits for several never hears of this one behind another who can't go yet",
             )
         };

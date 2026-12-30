@@ -41,7 +41,7 @@ const FIRST: u64 = 5_000_000;
 /// So long after that it's a step old.
 const OLD: u64 = FIRST + 1_000_000;
 
-struct Number(AtomicU32);
+pub(super) struct Number(AtomicU32);
 impl Shared<u32> for Number {
     fn load(&self, o: Ordering) -> u32 {
         self.0.load(o)
@@ -59,7 +59,7 @@ impl Shared<u32> for Number {
         fence(Ordering::SeqCst)
     }
 }
-struct Long(AtomicU64);
+pub(super) struct Long(AtomicU64);
 impl Shared<u64> for Long {
     fn load(&self, o: Ordering) -> u64 {
         self.0.load(o)
@@ -76,6 +76,13 @@ impl Shared<u64> for Long {
     fn fence() {
         fence(Ordering::SeqCst)
     }
+}
+/// The clock on the wall, with atomics of the model's. It's there until the run is over.
+pub(super) fn a_wall() -> &'static WallClock<Number, Long> {
+    Box::leak(Box::new(WallClock::new(
+        |v| Number(AtomicU32::new(v)),
+        |v| Long(AtomicU64::new(v)),
+    )))
 }
 /// The page. Its times have no order of their own, as the weakest personality may write them, and a program reads them.
 struct Face {
@@ -111,10 +118,7 @@ impl<const SHIPS: bool> Machine<SHIPS> {
             page: ClockPage::new(face, HZ),
             times: Times {
                 hz: HZ,
-                wall: Box::leak(Box::new(WallClock::new(
-                    |v| Number(AtomicU32::new(v)),
-                    |v| Long(AtomicU64::new(v)),
-                ))),
+                wall: a_wall(),
             },
         });
         new.door(FIRST);

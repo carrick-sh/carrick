@@ -46,6 +46,17 @@ pub unsafe trait Keep<O>: Clone + Send + Deref<Target = O> {
     unsafe fn from_raw(raw: NonNull<O>) -> Self;
 }
 
+// SAFETY: it's there for ever, and never moves.
+unsafe impl<O: Sync + 'static> Keep<O> for &'static O {
+    fn into_raw(self) -> NonNull<O> {
+        NonNull::from(self)
+    }
+    unsafe fn from_raw(raw: NonNull<O>) -> Self {
+        // SAFETY: the caller's.
+        unsafe { raw.as_ref() }
+    }
+}
+
 /// A place in a gate's queue. An object that waits has one as a field for each thing it waits for.
 ///
 /// If more than one CPU may change an object's wait, give the object a lock of its own: two CPUs
