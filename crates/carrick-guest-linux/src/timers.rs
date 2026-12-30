@@ -8,9 +8,12 @@ use crate::{
     family::Member,
     linux::{Early, LinuxThread},
     signal::{AtWork, ItsWork},
+    wrong,
 };
 use carrick_kernel::Cx;
-use carrick_linux_abi::{AlarmIn, AlarmLeft, Answer, Errno, Interval, IntervalTimer, ItimerVal};
+use carrick_linux_abi::{
+    AlarmIn, AlarmLeft, Answer, Errno, Interval, IntervalTimer, ItimerVal, Resource, Rlimit, Tid,
+};
 use carrick_mem::Sys;
 use carrick_sync::Counts;
 use core::time::Duration;
@@ -81,8 +84,8 @@ fn sets_by_work<S: Sys>(
         Some(at_work) => at_work,
         None if new == Interval::default() => return Ok(Interval::default()),
         None => {
-            let member = &me.process.family.member;
-            let made = Member::wants_its_work(member, &mut cx.at)?;
+            let (member, kernel) = (&me.process.family.member, cx.kernel());
+            let made = Member::wants_its_work(member, &mut cx.at, kernel)?;
             me.signals().goes_by_its_work(&mut cx.at, made)
         }
     };
@@ -95,6 +98,29 @@ fn asks_by_work<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>, of: Counts) -> 
     at_work.map_or_else(Interval::default, |at_work| {
         at_work.left(&mut cx.at, &its, of)
     })
+}
+/// prlimit(2) with a new limit on the CPU time of whoever has this number: seconds that all threads of a process share. The answer is the old one.
+///
+/// The memory that the process needs for it comes before anything is written.
+pub(crate) fn limits_its_work<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    who: Option<Tid>,
+    new: Rlimit,
+) -> Result<Rlimit, Early> {
+    let found = me.process.family.member.finds_its_limits(&mut cx.at, who);
+    let (about, runs) = found.ok_or(Errno::ESRCH)?;
+    if let Some(runs) = &runs {
+        let kernel = cx.kernel();
+        runs.may_get_a_limit(&mut cx.at, kernel, new)?
+    }
+    let old = about.limits(&mut cx.at, Resource::Cpu, new)?;
+    if let Some(runs) = runs
+        && !wrong!(ALimitOnTimeIsForgotten)
+    {
+        runs.has_a_new_limit(&mut cx.at)
+    }
+    Ok(old)
 }
 fn its_work<'a, S: Sys>(cx: &Cx<'a, S>) -> ItsWork<'a, S> {
     ItsWork {

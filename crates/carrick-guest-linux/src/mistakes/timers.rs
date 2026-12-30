@@ -25,4 +25,12 @@ carrick_wire::mistakes! {
     AWorkTimerRingsOnce => ["carrick-ladder work::it_keeps_its_beat" says "how often it rings"];
     /// A process ends, and its timers stay at its gates.
     AWorkTimerOutlivesItsProcess => ["carrick-ladder work::a_timer_by_work_goes_with_its_process" says "O4: a gate went away while something waited for it"];
+    /// A process ends, and its limit stays at its gate.
+    ALimitOutlivesItsProcess => [
+        "carrick-ladder work::a_limit_goes_with_its_process" says "O4: a gate went away while something waited for it",
+        "carrick-guest-linux timers::many::a_limit_beside_the_end" says "O4: a gate went away while something waited for it"];
+    /// Somebody sets the limit of a process that has just ended. It gets memory for that, and the two keep each other for ever.
+    TheDeadGetALimit => ["carrick-guest-linux timers::many::a_limit_beside_the_end" says "what is out"];
+    /// Two set the limit at once. The one that comes last to the gate has looked before the other one wrote.
+    ALimitIsReadTooEarly => ["carrick-guest-linux timers::many::two_limits_at_once" says "it goes by a limit that is gone"];
 }

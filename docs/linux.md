@@ -217,7 +217,7 @@ These work, within the limits that are named, and on both CPUs unless it says ot
 
 - **`get_robust_list`:** All of it, for every thread in the container. One that has ended has no list any more. EPERM for another process that leaves no core file (`PR_SET_DUMPABLE`), also when it has ended.
 
-- **`prlimit64`:** It reads and sets the limits of every process in the container, also of one that has ended and that nobody has waited for. A new limit for open files holds. The one for the number of processes isn't for root on Linux either, and every program here is root. Most others are taken and change nothing: one for the stack is for the next program, and the rest have nothing to count yet. Those for the data (`RLIMIT_DATA`) and for all addresses (`RLIMIT_AS`) hold in `mmap`, `mprotect`, `mremap`, `brk` and `execve`, and count what Linux counts. ENOSYS for a CPU time below 2^32 seconds, because nothing would hold it. A hard limit never goes up (EPERM), not even for root.
+- **`prlimit64`:** It reads and sets the limits of every process in the container, also of one that has ended and that nobody has waited for. A new limit for open files holds. The one for the number of processes isn't for root on Linux either, and every program here is root. Most others are taken and change nothing: one for the stack is for the next program, and the rest have nothing to count yet. Those for the data (`RLIMIT_DATA`) and for all addresses (`RLIMIT_AS`) hold in `mmap`, `mprotect`, `mremap`, `brk` and `execve`, and count what Linux counts. The one for CPU time (`RLIMIT_CPU`) holds too, for any process of the container: SIGXCPU at the soft limit and once a second after that, and SIGKILL at the hard one. A hard limit never goes up (EPERM), not even for root.
 
 - **`umask`:** It remembers the mask. Nobody can make a file yet that would need it.
 
@@ -661,7 +661,7 @@ at any time, and so may the store's `clean_up`: a machine that has the file keep
   *Why:* The limit is there to guard the kernel's memory, and other signals take none here. A program sees it only if it sets a low limit and sends both kinds, or to many processes.
 
 - **`setitimer` without memory.**
-  If the machine has none left, the first `ITIMER_VIRTUAL` or `ITIMER_PROF` of a process answers ENOMEM, and no timer is set. On Linux it always works.
+  If the machine has none left, the first `ITIMER_VIRTUAL` or `ITIMER_PROF` of a process answers ENOMEM, and no timer is set. On Linux it always works. The same goes for `prlimit64` with a limit on CPU time.
   *Why:* Nearly no program sets one, and each process would need room for both.
 
 - **A real-time signal that nobody has sent with a call.**
@@ -897,9 +897,6 @@ Nobody has chosen these for good. Don't rely on them.
 
 - **How many owners a page may have.**
   A page counts its owners up to a limit, and so does a list of pages that a parent and its children have together. One more is refused, as if there were no memory: a touch ends the program, and a call says that there is none. No record says what Linux does then.
-
-- **How much CPU time a process may use.**
-  A limit below 2^32 seconds is ENOSYS, and counted, because nobody rings when a process has worked for so long. The timers of slice 5 need that too. Linux takes it, and ends the process when the time is up.
 
 - **Every program is root, and stays root.**
   `setuid` and `setgid` to anybody else answer ENOSYS, and are counted. So a server that wants to give its rights away hears that it still has them. On Linux it becomes another user.

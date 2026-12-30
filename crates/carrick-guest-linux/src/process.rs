@@ -597,6 +597,11 @@ fn expects<S: Sys>(
     let nth = me.family.called.nth();
     let child = member.expects(&mut cx.at, nth, as_a.at_its_end, as_a.memory);
     let mut child = child.map_err(|why| no_child(cx, me, why))?;
+    let kernel = cx.kernel();
+    if let Err(why) = child.may_have_a_limit(&mut cx.at, kernel) {
+        member.never_comes(&mut cx.at, child);
+        return Err(why.into());
+    }
     // Before anybody can find the child, on its own copy. A signal that came to it before that would run its parent's handler, maybe in
     // its parent's memory.
     if as_a.loses_its_handlers {

@@ -9,12 +9,12 @@ use super::{STACK, wrong};
 use carrick_arch::{UserVa, VaRange};
 use carrick_linux_abi::{
     Dumpable, Errno, Gid, ItsMemory, Itself, Limit, Limits, MoreRights, Orphans, Resource, Rlimit,
-    Uid,
+    Signal, Uid,
 };
 use carrick_mem::{Bytes, Pool, Pooled, Ref, Sys, TakeError};
 use carrick_sync::{At, Drain, Law, Level, Locked, ObjectL, SignalsL, Top};
 use carrick_wire::stop;
-use core::mem;
+use core::{mem, time::Duration};
 
 pub(crate) struct About<S: Sys> {
     all: Locked<All<S>, SignalsL, S>,
@@ -444,11 +444,39 @@ impl<S: Sys> About<S> {
         self.limits.with(at, |held, _| {
             let old = looked.unwrap_or(held.0.of(what));
             old.may_become(new).map_err(Stays::Refused)?;
-            if new != old && nobody_holds_it(what, new) {
+            if new != old && nobody_holds_it(what) {
                 return Err(Stays::Unwritten);
             }
             held.0.set(what, new);
             Ok(old)
+        })
+    }
+    /// How much CPU time the process may use until it hears of it, if there is a limit at all.
+    pub(crate) fn next_limit_on_work<H: Level>(&self, at: &mut At<'_, H>) -> Option<Duration> {
+        let Rlimit { soft, hard } = self.limit(at, Resource::Cpu);
+        soft.min(hard).as_seconds()
+    }
+    /// The process has worked. If that is as much as it may, here is what it hears: SIGKILL at the hard limit, and SIGXCPU at the soft one, which goes up
+    /// by a second: getrlimit(2) *(record: `cpu_limit`)*. It looks and writes in one hold.
+    pub(crate) fn has_worked(
+        &self,
+        at: &mut At<'_, SignalsL>,
+        for_so_long: impl Fn(Duration) -> bool,
+    ) -> Option<Signal> {
+        self.limits.with(at, |held, _| {
+            let Rlimit { soft, hard } = held.0.of(Resource::Cpu);
+            let is_over = |limit: Limit| limit.as_seconds().is_some_and(&for_so_long);
+            if is_over(hard) && !wrong!(AHardLimitOnlyWarns) {
+                return Some(Signal::SIGKILL);
+            }
+            if !is_over(soft) {
+                return None;
+            }
+            if !wrong!(ASoftLimitStays) {
+                let soft = Limit(soft.0.saturating_add(1));
+                held.0.set(Resource::Cpu, Rlimit { soft, hard })
+            }
+            Some(Signal::SIGXCPU)
         })
     }
     /// Whether another process may inspect this process (e.g. `get_robust_list`): ptrace(2), "Ptrace access mode checking". Who
@@ -544,8 +572,6 @@ pub fn first_limit(of: Resource) -> Rlimit {
         | Resource::RealtimeTime => without,
     }
 }
-/// So many seconds, 136 years, that a process with one thread can't use up. It's [`Resource::Cpu`]'s unit.
-const NEVER_USED: Limit = Limit(1 << 32);
 /// Whose every process is: root. There are no users yet, and no call to become one. Whoever writes that gives each process its own,
 /// and then this goes. So nothing builds that relied on it.
 pub(crate) const EVERYBODY: Uid = Uid(0);
@@ -556,10 +582,10 @@ pub(crate) const EVERYBODYS_GROUP: Gid = Gid(0);
 pub(crate) const EVERYBODYS_GROUPS: [Gid; 1] = [EVERYBODYS_GROUP];
 /// Whether a program could go over such a limit and nobody would notice. Whoever makes something that a limit counts looks
 /// here.
-fn nobody_holds_it(what: Resource, new: Rlimit) -> bool {
+fn nobody_holds_it(what: Resource) -> bool {
     match what {
-        // Nobody counts how much CPU time a process has had, before slice 4.
-        Resource::Cpu => new.soft.0 < NEVER_USED.0 && !wrong!(ALimitOnTimeIsForgotten),
+        // `signal::AtWork` goes by it.
+        Resource::Cpu => false,
         // `memory` goes by them.
         Resource::Data | Resource::AddressSpace => false,
         // It isn't for root: getrlimit(2).

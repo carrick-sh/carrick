@@ -13,11 +13,11 @@ use super::{
 };
 use carrick_arch::UserVa;
 use carrick_kernel::{
-    CpuSet, ForkReady, Forked, Process, SiblingReady, Sole, Spent, Thread, Used, WaitingIn,
+    CpuSet, ForkReady, Forked, Kernel, Process, SiblingReady, Sole, Spent, Thread, Used, WaitingIn,
 };
 use carrick_linux_abi::{
-    AtItsParentsEnd, ChildDid, Errno, Group, Orphans, Pid, Resource, Sees, Session, Signal, Status,
-    ThreadName, Tid, ToGroup, WaitOptions, Whom, Word, Worker,
+    AtItsParentsEnd, ChildDid, Errno, Group, Limit, Orphans, Pid, Resource, Rlimit, Sees, Session,
+    Signal, Status, ThreadName, Tid, ToGroup, WaitOptions, Whom, Word, Worker,
 };
 use carrick_mem::{Map, NoMemory, Pool, Pooled, Ref, Row, Sys, TakeError, Vacant};
 use carrick_sync::{
@@ -367,6 +367,33 @@ pub(crate) enum Works<S: Sys> {
     Thread(Ref<Thread<S>>),
     /// That process has ended, and this is what its clock shows until somebody has waited for it.
     Over(Used),
+}
+/// A process that hadn't ended when somebody looked.
+pub(crate) struct Runs<S: Sys> {
+    pub(crate) member: Ref<Member<S>>,
+    pub(crate) process: Ref<Process<S>>,
+}
+impl<S: Sys> Runs<S> {
+    /// It's about to get such a limit on its CPU time. This is the memory that it needs for that, and nothing has been written yet.
+    pub(crate) fn may_get_a_limit(
+        &self,
+        at: &mut At<'_, Top>,
+        kernel: &'static Kernel<S>,
+        new: Rlimit,
+    ) -> Result<(), TakeError> {
+        let its = &self.member.signals;
+        if new.soft != Limit::INFINITY && its.at_work(at).is_none() {
+            let made = Member::wants_its_work(&self.member, at, kernel)?;
+            drop(its.goes_by_its_work(at, made))
+        }
+        Ok(())
+    }
+    /// Its limit on CPU time has been written. What that is by now doesn't matter here: [`AtWork::has_a_limit`](signal::AtWork::has_a_limit) looks.
+    pub(crate) fn has_a_new_limit(self, at: &mut At<'_, Top>) {
+        if let Some(at_work) = self.member.signals.at_work(at) {
+            signal::AtWork::has_a_limit(&at_work, at, &self.process)
+        }
+    }
 }
 /// What [`Member::finds`] brings back: the process's [`About`], and whether the number named this process or another one, decided in
 /// the same hold of the family's lock.
@@ -1336,8 +1363,9 @@ impl<S: Sys> Member<S> {
     pub(crate) fn wants_its_work(
         this: &Ref<Self>,
         at: &mut At<'_, Top>,
+        kernel: &'static Kernel<S>,
     ) -> Result<Ref<signal::AtWork<S>>, TakeError> {
-        Ref::new(at, &this.all.at_work, signal::AtWork::of(this))
+        Ref::new(at, &this.all.at_work, signal::AtWork::of(this, kernel))
     }
     /// Its process has used so much CPU time. `which` says in the family's lock whether that brings a signal, for its process.
     pub(crate) fn hears_of_its_work(
@@ -1383,10 +1411,24 @@ pub(crate) struct Unborn<S: Sys> {
     sent_to_many: signal::SentToMany,
     /// It hears [`BEGINS`].
     has_to_begin: bool,
+    /// It has a limit on its CPU time.
+    at_work: Option<Ref<signal::AtWork<S>>>,
 }
 impl<S: Sys> Unborn<S> {
     pub(crate) fn member(&self) -> &Ref<Member<S>> {
         &self.member
+    }
+    /// The memory that it needs if it has a limit on its CPU time. It gets that only with its process, in [`commit`](Member::commit). So if the fork fails,
+    /// nothing has to be taken back.
+    pub(crate) fn may_have_a_limit(
+        &mut self,
+        at: &mut At<'_, Top>,
+        kernel: &'static Kernel<S>,
+    ) -> Result<(), TakeError> {
+        if self.member.about.next_limit_on_work(at).is_some() {
+            self.at_work = Some(Member::wants_its_work(&self.member, at, kernel)?)
+        }
+        Ok(())
     }
     /// It has something to do before its program's first instruction, and hears so.
     pub(crate) fn begins_with_an_alert(&mut self) {
@@ -1631,6 +1673,33 @@ impl<S: Sys> Member<S> {
             } else {
                 Some(FoundAbout::Another(about))
             }
+        })
+    }
+    /// Whose limits these are, and its process if that hasn't ended. For whoever changes the limit on CPU time, because the process has to hear of
+    /// that. As in [`finds`](Self::finds), all of it is from one hold.
+    pub(crate) fn finds_its_limits(
+        &self,
+        at: &mut At<'_, Top>,
+        who: Option<Tid>,
+    ) -> Option<(Ref<About<S>>, Option<Runs<S>>)> {
+        (self.family.known).with(at, |known, _| {
+            let pid = match who {
+                Some(who) => known.find(who)?.process,
+                None => self.pid,
+            };
+            let person = &known.people.get(&pid)?.person;
+            let runs = match person {
+                Person::Lives {
+                    member,
+                    process: Some(process),
+                    ..
+                } => Some(Runs {
+                    member: member.clone(),
+                    process: process.clone(),
+                }),
+                _ => None,
+            };
+            Some((person.about()?.clone(), runs))
         })
     }
     /// Where the thread with this number may run: sched_getaffinity(2). Whoever has ended still counts, until its parent has waited for
@@ -2139,6 +2208,7 @@ impl<S: Sys> Member<S> {
                 at_its_end,
                 sent_to_many,
                 has_to_begin: false,
+                at_work: None,
             }),
             Err(why) => {
                 if !wrong!(NoMemoryKeepsTheNumber) {
@@ -2184,6 +2254,7 @@ impl<S: Sys> Member<S> {
             at_its_end,
             sent_to_many,
             has_to_begin,
+            at_work,
         } = child;
         let pid = member.pid;
         let look = |at: &mut At<'_, _>| match self.signals.sent_to_many(at) == sent_to_many {
@@ -2214,6 +2285,12 @@ impl<S: Sys> Member<S> {
                 forked.thread.post(at, BEGINS)
             }
             member.signals.runs_on(at, forked.thread);
+            if let Some(at_work) = at_work
+                && !wrong!(AChildsLimitIsOnlyWritten)
+            {
+                let its = member.signals.goes_by_its_work(at, at_work);
+                signal::AtWork::has_a_limit(&its, at, &forked.process)
+            }
             let Belongs { group, .. } = known.begins(member, Some(self.pid), Some(forked.process));
             self.children
                 .with(at, |all, _| all.gets(place, pid, at_its_end, group, by));

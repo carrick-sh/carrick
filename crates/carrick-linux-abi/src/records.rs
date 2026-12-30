@@ -966,6 +966,10 @@ impl UtsText {
 }
 impl Limit {
     pub const INFINITY: Limit = Limit(u64::MAX);
+    /// If it counts seconds. `None` if there is no limit.
+    pub fn as_seconds(self) -> Option<Duration> {
+        (self != Limit::INFINITY).then(|| Duration::from_secs(self.0))
+    }
 }
 impl Rlimit {
     /// Whether a process that has this one may have `new` instead, if it isn't allowed more than others:

@@ -1057,7 +1057,7 @@ The order is the family's lock, `AtWork`'s, a gate's (as a clock's), and the run
 
 | | Timers | Limit |
 |---|---|---|
-| A child process | has none *(record: `getitimer-exec`)* | has its parent's, and its own time begins at 0 *(record: `cpu_limit-keeps`)*. So it enrols before it first runs. A fork that fails after that takes it off |
+| A child process | has none *(record: `getitimer-exec`)* | has its parent's, and its own time begins at 0 *(record: `cpu_limit-keeps`)*. It enrols in the hold in which the fork can't fail any more. The memory for it comes before that. So nobody has to take it off again |
 | `execve` | go on *(record: the same)* | goes on, and so does the time used |
 | The end | the hold that takes the alarm of layer a off its clock takes these off too. A node keeps its `Member`, so one that is forgotten keeps both for ever | the same |
 
@@ -1074,7 +1074,8 @@ The order is the family's lock, `AtWork`'s, a gate's (as a clock's), and the run
 | 7 | It rings as `setitimer` sets a later time, or as the process ends | The state is looked at again, as in layer a | `AnOldWorkTimeRings`, and `AWorkTimerOutlivesItsProcess` |
 | 8 | Everybody sleeps, and one of them by CPU time, or an `ITIMER_PROF` is set | Nobody works, so it never rings. The idle check hears of it as somebody who waits, and never as a hope: a machine with nothing else to wait for is stuck, and says so | `NobodyShowsWhoWaitsForWork`, with a test where everybody sleeps and only such a timer is set |
 | 9 | **A CPU looks, or gets a thread, while another one rings** | It gets the nudge for the next goal | `ARingSetsItsGoalUnsaid` |
-| 10 | A fork fails after the child's limit has enrolled | It takes the limit off again. The child's process never had a thread, so nobody else would | `AFailedForkKeepsItsLimit`, with step 2 |
+| 10 | Another process sets the limit as this one ends | An ended process gets nothing at its gates, and keeps no memory for it | `ALimitOutlivesItsProcess`, `TheDeadGetALimit` |
+| 11 | Two set the limit at once | Each writes it first, and then looks at what holds, with `AtWork`'s lock | `ALimitIsReadTooEarly` |
 
 **Steps, each right by itself:** (1) the two gates, the goal, the look and `bells`, with `ITIMER_PROF` and `ITIMER_VIRTUAL`. (2) `RLIMIT_CPU`. (3) `clock_nanosleep` by a process's clock, then by a thread's, with the same goal in the thread's `Worked`.
 

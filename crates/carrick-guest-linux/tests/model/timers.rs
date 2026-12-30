@@ -4,13 +4,13 @@
 //! A second is one tick here.
 use super::{
     family::{Its, leaves, runs},
-    linux_family::Member,
+    linux_family::{Member, Runs},
     machine::{beside, has_worked, it_is, join_all, kernel},
     platform::{Loom, World, drain, has_the_second_clock, top, whole},
     signal::{AtWork, ForThread, ItsWork, Next, Nth},
 };
 use carrick_kernel::Cx;
-use carrick_linux_abi::{Interval, SigAction, Signal};
+use carrick_linux_abi::{Interval, Limit, Resource, Rlimit, SigAction, Signal};
 use carrick_mem::Ref;
 use carrick_sync::{Counts, Platform, Ticks};
 use core::time::Duration;
@@ -28,6 +28,8 @@ carrick_kernel::scenarios! {
     a_ring_beside_the_end_of_its_process = || with_clocks(beside_an_end::<SHIPS>), None;
     enough_work_beside_a_later_time = || with_clocks(work_beside_a_later_time::<SHIPS>), None;
     enough_work_beside_the_end = || with_clocks(work_beside_the_end::<SHIPS>), None;
+    a_limit_beside_the_end = || with_clocks(limit_beside_the_end::<SHIPS>), None;
+    two_limits_at_once = || with_clocks(two_limits::<SHIPS>), None;
 }
 
 type Cpu<'a, 'b, const SHIPS: bool> = &'a mut Cx<'b, Loom<SHIPS>>;
@@ -225,7 +227,8 @@ fn sets_by_work<const SHIPS: bool>(
 ) -> (Ref<AtWork<Loom<SHIPS>>>, Interval) {
     let me = || ForThread::new(who, Nth::FIRST);
     let at_work = me().at_work(&mut top()).unwrap_or_else(|| {
-        let made = Member::wants_its_work(who, &mut top()).expect("there is memory");
+        let made =
+            Member::wants_its_work(who, &mut top(), kernel::<SHIPS>()).expect("there is memory");
         me().goes_by_its_work(&mut top(), made)
     });
     let kernel = kernel::<SHIPS>();
@@ -281,6 +284,54 @@ fn work_beside_the_end<const SHIPS: bool>(_: Clocks<SHIPS>) {
         leaves(cx, its);
         join_all::<SHIPS>();
         drop(at_work)
+    })
+}
+/// It may work for so many seconds. That is what `prlimit64` does, for any process.
+fn limits_its_work<const SHIPS: bool>(who: &Process<SHIPS>, process: &OfTheCore<SHIPS>, soft: u64) {
+    let (soft, hard) = (Limit(soft), Limit::INFINITY);
+    let (member, process) = (who.clone(), process.clone());
+    let runs = Runs { member, process };
+    let new = Rlimit { soft, hard };
+    let has_memory = runs.may_get_a_limit(&mut top(), kernel::<SHIPS>(), new);
+    has_memory.expect("there is memory");
+    let old = who.about.limits(&mut top(), Resource::Cpu, new);
+    assert!(old.is_ok(), "it may be lower");
+    runs.has_a_new_limit(&mut top())
+}
+/// Another process sets the limit of one that ends. Whoever is first, nothing stands at its gate, and nothing of it is left.
+fn limit_beside_the_end<const SHIPS: bool>(_: Clocks<SHIPS>) {
+    runs::<SHIPS>(|cx, its| {
+        let (other, process) = (its.member().clone(), cx.process().clone());
+        beside::<SHIPS>(move || {
+            limits_its_work(&other, &process, 5);
+            drop((other, process));
+            drain()
+        });
+        leaves(cx, its);
+        join_all::<SHIPS>()
+    })
+}
+/// One sets it to 5 seconds and another one to 50. The process hears of the one that holds in the end, and of no other.
+fn two_limits<const SHIPS: bool>(_: Clocks<SHIPS>) {
+    runs::<SHIPS>(|cx, its| {
+        let who = its.member();
+        hears_one(who, Signal::SIGXCPU);
+        let (other, process) = (who.clone(), cx.process().clone());
+        beside::<SHIPS>(move || {
+            limits_its_work(&other, &process, 5);
+            drop((other, process))
+        });
+        limits_its_work(who, cx.process(), 50);
+        join_all::<SHIPS>();
+        let holds = who.about.limit(&mut top(), Resource::Cpu).soft;
+        has_worked(cx.process(), Ticks(5));
+        drain();
+        assert_eq!(
+            takes(cx, who) == Some(Signal::SIGXCPU),
+            holds == Limit(5),
+            "it goes by a limit that is gone"
+        );
+        leaves(cx, its)
     })
 }
 

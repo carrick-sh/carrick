@@ -193,6 +193,8 @@ impl RealTimer {
 }
 /// Something has its time, and its signal hasn't come. With nothing left it would look like a timer that is switched off.
 const HARDLY: Duration = Duration::from_micros(1);
+/// Linux looks at a limit on CPU time at each tick of its clock, which is no more often than that.
+const BETWEEN_TWO_LOOKS: Duration = Duration::from_millis(1);
 /// A process's timer that goes by the time that its threads work: `ITIMER_PROF` for all of it, and `ITIMER_VIRTUAL` for the program's share. Only
 /// [`AtWork::changes`] changes it, together with its place at the process's gate.
 ///
@@ -242,6 +244,8 @@ impl<S: Sys> WorkTimer<S> {
 struct WorkTimers<S: Sys> {
     all: WorkTimer<S>,
     program: WorkTimer<S>,
+    /// Its process has ended, and nothing may stand at its gates any more. Another process can still be about to set its limit.
+    is_over: bool,
 }
 impl<S: Sys> WorkTimers<S> {
     fn of(&mut self, of: Counts) -> &mut WorkTimer<S> {
@@ -255,31 +259,37 @@ impl<S: Sys> Law for WorkTimers<S> {
     /// Nothing waits here.
     fn settle<L: Level>(&mut self, _: &mut At<'_, L>) {}
 }
-/// What a process has that wants to hear of its CPU time, from the first time that it asks for a timer that goes by that, and until it ends. Most
-/// never ask, and have no memory for it.
+/// What a process has that wants to hear of its CPU time, from the first time that it asks for a timer that goes by that or has a limit on it, and
+/// until it ends. Most never do, and have no memory for it.
 ///
 /// Its lock is the one around each change of a timer and of its place at the gate: [`Kernel::enrol_for`]. Nobody has it together with that of the
 /// signals.
 pub(crate) struct AtWork<S: Sys> {
     /// Until it ends, the two keep each other.
     member: Ref<Member<S>>,
+    kernel: &'static Kernel<S>,
     timers: Locked<WorkTimers<S>, SignalsL, S>,
     all: Node<Meter, TimerL, S>,
     program: Node<Meter, TimerL, S>,
+    /// `RLIMIT_CPU`. What it is stands with the process's other limits.
+    limit: Node<Meter, TimerL, S>,
 }
 impl<S: Sys> Pooled for AtWork<S> {
     fn last(&mut self, _: &mut At<'_, Drain>) {}
 }
 impl<S: Sys> AtWork<S> {
-    pub(crate) fn of(member: &Ref<Member<S>>) -> Self {
+    pub(crate) fn of(member: &Ref<Member<S>>, kernel: &'static Kernel<S>) -> Self {
         AtWork {
             member: member.clone(),
+            kernel,
             timers: Locked::new(WorkTimers {
                 all: WorkTimer::NONE,
                 program: WorkTimer::NONE,
+                is_over: false,
             }),
             all: Node::new(),
             program: Node::new(),
+            limit: Node::new(),
         }
     }
     /// What is left of the timer.
@@ -366,9 +376,79 @@ impl<S: Sys> AtWork<S> {
     /// Its process ends. Nobody sets a timer any more, and none may stay at the process's gates.
     fn is_over(this: &Ref<Self>, at: &mut At<'_, FamilyL>, process: &Process<S>) {
         this.timers.with(at, |timers, at| {
+            timers.is_over = true;
             for of in [Counts::All, Counts::Program] {
                 Self::changes(this, timers, at, process, (of, WorkTimer::NONE))
             }
+            Self::stands_at(this, timers, at, process, None)
+        })
+    }
+    /// The process's limit on CPU time has changed, or a child begins with one. Whoever changes it writes it first. So however many do that at once,
+    /// the last one that comes here finds what holds.
+    pub(crate) fn has_a_limit<H: Level>(
+        this: &Ref<Self>,
+        at: &mut At<'_, H>,
+        process: &Process<S>,
+    ) {
+        let early = wrong!(ALimitIsReadTooEarly).then(|| this.next_limit(at));
+        this.timers.with(at, |timers, at| {
+            let next = early.unwrap_or_else(|| this.next_limit(at));
+            Self::stands_at(this, timers, at, process, next)
+        })
+    }
+    /// The process hears of its limit when so much is used. `None` if it has none.
+    fn next_limit<H: Level>(&self, at: &mut At<'_, H>) -> Option<Ticks> {
+        let next = self.member.about.next_limit_on_work(at)?;
+        self.kernel.deadline(Moment::since_zero(next))
+    }
+    /// The one place that changes where the limit stands at the gate. Once the process has ended, that is nowhere.
+    fn stands_at(
+        this: &Ref<Self>,
+        timers: &WorkTimers<S>,
+        at: &mut At<'_, SignalsL>,
+        process: &Process<S>,
+        next: Option<Ticks>,
+    ) {
+        process.forgets(at, Counts::All, &this.limit);
+        if let Some(when) = next
+            && (!timers.is_over || wrong!(ALimitOutlivesItsProcess))
+        {
+            let node: fn(&Self) -> &Node<Meter, TimerL, S> = |this| &this.limit;
+            (this.kernel).enrol_for::<Self, _>(at, process, this, node, Counts::All, when)
+        }
+    }
+    /// The process has used so much. If that is as much as it may, it ends, or this is the signal that comes. After SIGXCPU it stands at the next second, in the same
+    /// hold. If that is over too, Linux sends the next one when it looks again *(record: `cpu_limit-over`)*. So the program always gets a bit further.
+    fn is_at_its_limit(
+        this: &Ref<Self>,
+        at: &mut At<'_, FamilyL>,
+        process: &Process<S>,
+        used: Ticks,
+    ) -> Option<Signal> {
+        this.timers.with(at, |timers, at| {
+            // In ticks, as it stands at the gate. In time a rounded one could be a bit too early, and ring again and again.
+            let has_used = |time| {
+                let when = this.kernel.deadline(Moment::since_zero(time));
+                when.is_some_and(|when| used >= when)
+            };
+            let signal = this.member.about.has_worked(at, has_used)?;
+            if signal == Signal::SIGKILL && !wrong!(ProcessOneHasNoHardLimit) {
+                // It ends at once, and that goes for process 1 too, which a `kill` from inside of its container doesn't end. Docker says 137 for one on Linux 6.12. No
+                // record says so, because whoever takes them can't tell that from want of memory.
+                process.end_as(at, Status::Signalled(signal).into());
+                return None;
+            }
+            let looks_again = Moment::since_zero(this.kernel.time_of(used)).and(BETWEEN_TWO_LOOKS);
+            let looks_again = this.kernel.deadline(looks_again);
+            let next = this.next_limit(at);
+            let next = match looks_again {
+                Some(again) if !wrong!(ALimitRingsWithoutABreak) => {
+                    next.map(|next| next.max(again))
+                }
+                _ => next,
+            };
+            Self::stands_at(this, timers, at, process, next);
+            Some(signal)
         })
     }
 }
@@ -377,7 +457,13 @@ impl<S: Sys> Observer<Meter> for AtWork<S> {
     type Ref = Ref<Self>;
     fn granted(this: &Ref<Self>, at: &mut At<'_, Drain>, rang: Rang) {
         this.member
-            .hears_of_its_work(at, |at, process| Self::rings(this, at, process, rang))
+            .hears_of_its_work(at, |at, process| Self::rings(this, at, process, rang));
+        // It stands at the same gate, so whoever rings there may mean both. A hold for each, and so one signal in each.
+        if rang.of == Counts::All {
+            (this.member).hears_of_its_work(at, |at, process| {
+                Self::is_at_its_limit(this, at, process, rang.used)
+            })
+        }
     }
 }
 /// Whose work it is.
@@ -668,7 +754,7 @@ impl<'a, S: Sys> ForThread<'a, S> {
     }
     /// What the process has for its timers that go by its work, if it has ever asked for one.
     pub(crate) fn at_work(self, at: &mut At<'_, Top>) -> Option<Ref<AtWork<S>>> {
-        (self.process().all).with(at, |all, _| all.at_work.clone())
+        self.process().at_work(at)
     }
     /// It has this from now on, or what another thread was faster with.
     pub(crate) fn goes_by_its_work(
@@ -676,7 +762,7 @@ impl<'a, S: Sys> ForThread<'a, S> {
         at: &mut At<'_, Top>,
         new: Ref<AtWork<S>>,
     ) -> Ref<AtWork<S>> {
-        (self.process().all).with(at, |all, _| all.at_work.get_or_insert(new).clone())
+        self.process().goes_by_its_work(at, new)
     }
     pub(crate) fn wants(self, at: &mut At<'_, Top>, signal: Signal, new: SigAction) -> SigAction {
         self.process().wants(at, signal, new)
@@ -3195,13 +3281,7 @@ impl<S: Sys> OfProcess<S> {
         who: &Member<S>,
         process: Option<&Process<S>>,
     ) {
-        let at_work = self.all.with(at, |all, _| all.at_work.take());
-        if let (Some(at_work), Some(process)) = (at_work, process)
-            && !wrong!(AWorkTimerOutlivesItsProcess)
-        {
-            AtWork::is_over(&at_work, at, process)
-        }
-        self.all.with(at, |all, at| {
+        let at_work = self.all.with(at, |all, at| {
             all.is_over = true;
             // Its clock would keep the process's entry until that time comes.
             if !wrong!(ATimerOutlivesItsProcess) {
@@ -3214,6 +3294,30 @@ impl<S: Sys> OfProcess<S> {
                 must(all.each.get_mut(&nth), "it was just there").runs = None;
                 ahead = ahead.and_then(|ahead| ahead.behind(nth))
             }
+            // Nobody puts one here after this.
+            all.at_work.take()
+        });
+        if let (Some(at_work), Some(process)) = (at_work, process)
+            && !wrong!(AWorkTimerOutlivesItsProcess)
+        {
+            AtWork::is_over(&at_work, at, process)
+        }
+    }
+    /// What the process has for whatever goes by its work.
+    pub(crate) fn at_work<H: Level>(&self, at: &mut At<'_, H>) -> Option<Ref<AtWork<S>>> {
+        self.all.with(at, |all, _| all.at_work.clone())
+    }
+    /// It has this from now on, or what somebody else was faster with. A process that has ended keeps nothing: the two would keep each other for ever.
+    pub(crate) fn goes_by_its_work<H: Level>(
+        &self,
+        at: &mut At<'_, H>,
+        new: Ref<AtWork<S>>,
+    ) -> Ref<AtWork<S>> {
+        self.all.with(at, |all, _| {
+            if all.is_over && !wrong!(TheDeadGetALimit) {
+                return new;
+            }
+            all.at_work.get_or_insert(new).clone()
         })
     }
     /// What would remain of a child that ended now and sent SIGCHLD.

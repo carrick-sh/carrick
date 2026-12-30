@@ -2393,19 +2393,19 @@ mod on_carrick {
                 let want = all.len() as u64;
                 assert_eq!(counted, want, "{which}: unknown calls were counted");
             }
-            // CPU time is a limit that nobody would hold. Setting what is there already is no change, and a mistake is a mistake.
+            // Every limit is taken, and a mistake is a mistake.
             let mut limits = Steps::default();
             for (limit, answer) in [
                 ([MINUS, MINUS], 0),
-                ([5, MINUS], ENOSYS),
-                ([5, 5], ENOSYS),
-                ([6, 5], EINVAL),
-                ([MINUS, MINUS], 0),
+                ([500, MINUS], 0),
+                ([500, 500], 0),
+                ([600, 500], EINVAL),
+                ([MINUS, MINUS], EPERM),
             ] {
                 limits.put(*TAKES, &limit);
                 limits.call(host::SYS_PRLIMIT64, [0, 0, *TAKES, *GIVES], answer);
             }
-            limits.finds(*GIVES, &[MINUS, MINUS]);
+            limits.finds(*GIVES, &[500, 500]);
             // Data and address space hold, so they are taken, and nothing is counted.
             for what in [2, 9] {
                 for (limit, answer) in [([MINUS - 1, MINUS], 0), ([6, 5], EINVAL)] {

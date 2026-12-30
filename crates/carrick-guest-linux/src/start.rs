@@ -8,7 +8,7 @@ use crate::{
     arguments,
     family::FoundAbout,
     linux::{Early, LinuxThread},
-    process, signal,
+    process, signal, timers,
     write::split,
 };
 use carrick_arch::{Arch, UserVa};
@@ -146,9 +146,11 @@ pub(crate) fn prlimit64<S: Sys>(
     args: Prlimit64Args,
 ) -> Result<(), Early> {
     let new = args.new.read().map(|from| from.get(cx)).transpose()?;
-    let its = about(cx, me, args.who.read()?)?.about();
+    let who = args.who.read()?;
+    let its = about(cx, me, who)?.about();
     let what = args.what.read()?;
     let old = match new {
+        Some(new) if what == Resource::Cpu => timers::limits_its_work(cx, me, who, new)?,
         Some(new) => its.limits(&mut cx.at, what, new)?,
         None => its.limit(&mut cx.at, what),
     };
