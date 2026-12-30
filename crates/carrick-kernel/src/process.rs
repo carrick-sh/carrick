@@ -804,7 +804,7 @@ pub(crate) struct Members<S: Sys> {
     /// [`Open`](Phase::Open).
     told: ThreadId,
     /// The memory that the process has, or had until it closed. It hears in the same hold as the threads that the process ends.
-    memory: Option<Ref<Owners<S>>>,
+    pub(crate) memory: Option<Ref<Owners<S>>>,
     /// The memory has heard that this process has to go.
     has_to_go: bool,
 }
