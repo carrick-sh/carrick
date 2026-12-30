@@ -119,7 +119,9 @@ fn sigchld_says<const SHIPS: bool>(
     let signals = &its.member().signals;
     match signals.came_from(&mut cx.at, Signal::SIGCHLD)? {
         Sender::AChild { did, .. } => Some(did),
-        _ => panic!("only a child sends it here"),
+        Sender::Process(_) | Sender::ToOneThread(_) | Sender::Nobody => {
+            panic!("only a child sends it here")
+        }
     }
 }
 /// The parent hears of the end alone, whatever its wait asks for besides, and SIGCHLD has come for nothing else.
