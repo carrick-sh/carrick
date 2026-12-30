@@ -18,6 +18,9 @@ carrick_wire::mistakes! {
     /// `poll` takes as many descriptors as the process could allow itself, and not as many as it may have open.
     PollGoesByTheHardLimit => ["carrick-guest-linux each_call_counts_its_records_in_its_own_way"
         says "1001 descriptors at 0x1000"];
+    /// A program says that a record is at an address outside the user half. That stops the kernel, and not only the program's call.
+    ABadAddressStopsTheKernel => ["carrick-ladder the_known_lists_stop_nobody"
+        says "a record is outside the user half"];
     /// `getrandom` with a very long length is a bad address, and not as many bytes as there is room for.
     GetrandomTakesAllOfItsLength => ["carrick-guest-linux a_length_is_read_as_its_call_does"
         says "getrandom, 0x7ffff001 bytes"];

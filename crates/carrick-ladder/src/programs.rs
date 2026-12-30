@@ -207,6 +207,9 @@ pub const ASKS: Spec = Spec {
 
 /// Takes all the memory of its machine. Real Linux has more of that than anybody wants to lose, so there is no record.
 pub const TAKES: Spec = linux("takes");
+/// Makes the calls of a list with any arguments at all: [`any_calls`](crate::any_calls). They may do anything to their machine, so it never runs
+/// on real Linux.
+pub const ANY_CALLS: Spec = linux("any_calls");
 /// On real Linux, it becomes another one, started as carrick would start it.
 pub const START: Spec = linux("start");
 /// Becomes another one too, but on a Linux that doesn't have one of its calls. Or it says which calls that one makes.
@@ -271,6 +274,7 @@ pub fn all() -> impl Iterator<Item = &'static Spec> {
     let others = [
         &ASKS,
         &TAKES,
+        &ANY_CALLS,
         &START,
         &REFUSES,
         &SENDS,
