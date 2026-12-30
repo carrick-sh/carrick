@@ -14,7 +14,7 @@ impl Fd {
     pub const STDOUT: Fd = Fd(1);
     pub const STDERR: Fd = Fd(2);
     /// No limit lets a process have one as high.
-    const LAST: Fd = Fd(i32::MAX as u32);
+    pub const LAST: Fd = Fd(i32::MAX as u32);
 
     /// Converts a raw syscall argument into an [`Fd`].
     ///

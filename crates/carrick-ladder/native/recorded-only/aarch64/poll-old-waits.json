@@ -1,7 +1,7 @@
 {
   "program": "poll",
   "arch": "aarch64",
-  "program_sha256": "930aaf421cb4e3a23bf118130d328e133026ead0497d3ebe4b7ee1913ced4afc",
+  "program_sha256": "d7c906cab260fc893d1ce57b7eab743b9e0cfa2351ef0ae2a79885531c0ff2fa",
   "args": [
     "old-waits"
   ],
@@ -21,7 +21,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "1c8490aadb290b83cc0c8b5384c605c2d8efdbbf3c68cc15ce61d7380ea429ea",
+    "by_sha256": "bdeed2b40b6865bfa3a91e8280aca9cb090648f8f7e9a931c2f08bb3ae7ffe7b",
     "noticed": [
       64
     ],

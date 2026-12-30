@@ -1,11 +1,11 @@
 {
   "program": "select",
   "arch": "x86_64",
-  "program_sha256": "f9fa52148a522cb64f79e7cb143bb56cd568e1a640cc3ed1947c0ae257236c80",
+  "program_sha256": "3a45d0558d067a6220847691cbfc3eff4c2e84869c90f32bbcb705426674d664",
   "args": [
     "signals"
   ],
-  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "kernel": "7.0.0-1020-azure",
   "taken": {
     "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
     "runs": 20
@@ -14,14 +14,14 @@
     "kind": "exited",
     "code": 0
   },
-  "stdout_bytes": 734,
-  "stdout_sha256": "362f9790f8364fee2bb40407ff6a650c61adb522179fb13cff44911d5b05f85d",
-  "stdout": "SIGUSR1 is blocked, and has come. Meanwhile, no signal is blocked\n  for ever -4\n    heard 1\n      10\n    blocked 1\n      10\n    waiting 0\n  no time -4\n    heard 1\n      10\n    blocked 1\n      10\n    waiting 0\nwrong sets, and no time\n  no set 0\n  no set, and length 0 0\n  no set, and length 4 0\n  length 0 -22\n  length 4 -22\n  length 16 -22\n  length 2^32 + 8 -22\n  nowhere -14\n  nowhere, and length 4 -22\n  the structure itself is nowhere -14\n  in the kernel -14\n  nowhere, and the time too -14\n  a set nowhere, and -1 descriptors -14\n    heard 0\n    blocked 1\n      10\n    waiting 1\n      10\nSIGUSR1 has come, and there is something to read\n  for ever 1\n    it's in the set 1\n    heard 0\n    blocked 1\n      10\n    waiting 1\n      10\n",
+  "stdout_bytes": 846,
+  "stdout_sha256": "b085c3edd3bb88bb70cba47665c359c87b66aed5ee6534a13a9e53cc4c0031b9",
+  "stdout": "SIGUSR1 is blocked, and has come. Meanwhile, no signal is blocked\n  for ever -4\n    heard 1\n      10\n    blocked 1\n      10\n    waiting 0\n  no time -4\n    heard 1\n      10\n    blocked 1\n      10\n    waiting 0\nwrong sets, and no time\n  no set 0\n  no set, and length 0 0\n  no set, and length 4 0\n  length 0 -22\n  length 4 -22\n  length 16 -22\n  length 2^32 + 8 -22\n  nowhere -14\n  nowhere, and length 4 -22\n  the structure itself is nowhere -14\n  in the kernel -14\n  nowhere, and the time too -14\n  a set nowhere, and -1 descriptors -14\nand a time that there isn't\n  length 4 -22\n  nowhere -22\n  a good set -22\n  the structure itself is nowhere -14\n    heard 0\n    blocked 1\n      10\n    waiting 1\n      10\nSIGUSR1 has come, and there is something to read\n  for ever 1\n    it's in the set 1\n    heard 0\n    blocked 1\n      10\n    waiting 1\n      10\n",
   "stderr_bytes": 0,
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "7928fffd180196e675bbd3e7e080ce2ba9ec7472d9b2e7a981b616105151eebe",
+    "by_sha256": "3f808a4334538fcf82ad7d6325cd5887e5b0a09e5facbb718fa4ed28f2315eb0",
     "noticed": [
       1,
       13,
