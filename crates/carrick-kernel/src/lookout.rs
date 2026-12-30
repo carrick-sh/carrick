@@ -209,7 +209,15 @@ impl Ticket {
         Ticket(self.0.wrapping_add(1))
     }
 }
-type NestedRoom<K, S> = Vacant<Ticket, Ref<Lookout<K, S>>, S>;
+/// A lookout that goes among those in another one, and the room for it there.
+type Nested<K, S> = (Ref<Lookout<K, S>>, Vacant<Ticket, Ref<Lookout<K, S>>, S>);
+/// An entry that is nowhere yet, with all the room that it needs.
+struct New<K: Kind<S>, S: Sys> {
+    kept: Kept<K, S>,
+    room: Vacant<K::Key, Kept<K, S>, S>,
+    there: Vacant<Ticket, Ref<Entry<K, S>>, S>,
+    among: Option<Nested<K, S>>,
+}
 /// An entry, as its lookout knows it.
 struct Kept<K: Kind<S>, S: Sys> {
     entry: Ref<Entry<K, S>>,
@@ -775,7 +783,7 @@ impl<K: Kind<S>, S: Sys> List<K, S> {
         &mut self,
         room: Vacant<K::Key, Kept<K, S>, S>,
         mut kept: Kept<K, S>,
-        among: Option<(Ref<Lookout<K, S>>, NestedRoom<K, S>)>,
+        among: Option<Nested<K, S>>,
     ) {
         if let Some((inner, room)) = among
             && !wrong!(NobodyKnowsWhatIsInIt)
@@ -814,15 +822,18 @@ impl<K: Kind<S>, S: Sys> List<K, S> {
 }
 
 impl<K: Kind<S>, S: Sys> Turn<'_, K, S> {
-    /// Something is watched from now on, until `by` ends. All memory for it is taken here. Nobody ends `by` meanwhile.
-    pub fn adds(
+    /// All memory for a new entry. Nothing of it is anywhere yet.
+    ///
+    /// It has a frame of its own, because what it moves around is large.
+    #[inline(never)]
+    fn has_room(
         &self,
         at: &mut At<'_, SizeL>,
         key: K::Key,
         (thing, by): (K::Thing, &Ref<Onlookers<K, S>>),
         asked: Asked<K, S>,
-    ) -> Result<Ref<Entry<K, S>>, NotAdded> {
-        let Turn { of, me } = self;
+    ) -> Result<New<K, S>, NotAdded> {
+        let of = self.of;
         if of.list.with(at, |list, _| list.all.get(&key).is_some()) {
             return Err(NotAdded::IsThere);
         }
@@ -837,7 +848,7 @@ impl<K: Kind<S>, S: Sys> Turn<'_, K, S> {
         };
         let one = Tally::one_more(&of.by, most).ok_or(NotAdded::TooMany)?;
         let entry = Entry {
-            of: (*of).clone(),
+            of: of.clone(),
             key,
             nth: by.list.with(at, |list, _| {
                 let nth = list.next;
@@ -859,7 +870,38 @@ impl<K: Kind<S>, S: Sys> Turn<'_, K, S> {
             mem::forget(entry.clone())
         }
         let (room, place, there) = (room?, place?, there?);
-        let among = among.transpose()?;
+        let kept = Kept {
+            entry,
+            asked,
+            is_asked: true,
+            place: Place::Out(place),
+            heard: None,
+            nested: None,
+            _one: one,
+        };
+        Ok(New {
+            kept,
+            room,
+            there,
+            among: among.transpose()?,
+        })
+    }
+    /// Something is watched from now on, until `by` ends. All memory for it is taken here. Nobody ends `by` meanwhile.
+    pub fn adds(
+        &self,
+        at: &mut At<'_, SizeL>,
+        key: K::Key,
+        (thing, by): (K::Thing, &Ref<Onlookers<K, S>>),
+        asked: Asked<K, S>,
+    ) -> Result<Ref<Entry<K, S>>, NotAdded> {
+        let Turn { of, me } = self;
+        let New {
+            kept,
+            room,
+            there,
+            among,
+        } = self.has_room(at, key, (thing, by), asked)?;
+        let entry = kept.entry.clone();
         let inner = among.as_ref().map(|(inner, _)| inner.clone());
         // All that takes memory or a wait is over. This is only holds.
         let puts = |at: &mut At<'_, Drain>| {
@@ -873,15 +915,6 @@ impl<K: Kind<S>, S: Sys> Turn<'_, K, S> {
                     list.own.get_or_insert_with(|| by.clone());
                 });
             }
-            let kept = Kept {
-                entry: entry.clone(),
-                asked,
-                is_asked: true,
-                place: Place::Out(place),
-                heard: None,
-                nested: None,
-                _one: one,
-            };
             let ((), now) = of.list.with(at, |list, at| {
                 list.changes(at, |list, at| {
                     list.adds(room, kept, among);
