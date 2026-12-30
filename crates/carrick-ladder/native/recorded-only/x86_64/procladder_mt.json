@@ -1,0 +1,46 @@
+{
+  "program": "procladder_mt",
+  "arch": "x86_64",
+  "program_sha256": "0bf105278357df957afb76787f32503cfed627cae4b908ea1c802735abcaef21",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 47,
+  "stdout_sha256": "6b30c2c5849e71353faabb5133bbd1a01a8937fffba5cfd3bb67c43316f012db",
+  "stdout": "ladder_forked_all=true\nladder_children_ok=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "d31c346066a91db56d4ddf33f0822dcddbb996217b17cb0f914ce3b27e4de049",
+    "noticed": [
+      1,
+      7,
+      9,
+      10,
+      13,
+      14,
+      56,
+      57,
+      61,
+      62,
+      128,
+      158
+    ],
+    "unnoticed": [
+      11,
+      12,
+      34,
+      35,
+      131,
+      186,
+      218
+    ]
+  }
+}

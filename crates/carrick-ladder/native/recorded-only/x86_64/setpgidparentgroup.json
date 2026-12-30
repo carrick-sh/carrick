@@ -1,0 +1,43 @@
+{
+  "program": "setpgidparentgroup",
+  "arch": "x86_64",
+  "program_sha256": "c455be21073cad204a25ef8208f8c3dffef4c620349ecf09ea7a22abcb642256",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 48,
+  "stdout_sha256": "99e68a2f5ae99ad2f4e80f524cee0562ef0acfd001e7a33bffa5de658e1eaa11",
+  "stdout": "child_leaves=true\nchild_joins_parent_group=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "58af2335bfb263752205f9f61b3f924bdee4e804e6cd0fb9e2613ec937faa5fe",
+    "noticed": [
+      1,
+      7,
+      9,
+      10,
+      13,
+      39,
+      57,
+      61,
+      109,
+      121,
+      158
+    ],
+    "unnoticed": [
+      11,
+      12,
+      14,
+      131,
+      218
+    ]
+  }
+}
