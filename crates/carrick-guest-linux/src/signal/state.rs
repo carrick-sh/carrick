@@ -834,7 +834,7 @@ impl<S: Sys> Actions<S> {
 }
 /// A signal waits that the thread should take. It is told only of one that does something: it ends the process, or a handler
 /// runs. The only other thing that anybody tells a Linux thread is `BEGINS` in `family.rs`, and no wait ends with that.
-const SIGNAL: Alert = Alert::new(1);
+pub(super) const SIGNAL: Alert = Alert::new(1);
 
 /// How every wait of a Linux call goes: until what it waits for is there, or a signal comes.
 pub(crate) fn until_a_signal() -> Until {
@@ -1814,6 +1814,9 @@ impl<S: Sys> Signals<S> {
                 WaitSignal::Nothing => Looked::Sleeps,
             }
         };
+        if looked == Looked::TimeOver && wrong!(ItStopsWaitingInALaterHold) {
+            return (looked, Phase::Over);
+        }
         if looked == Looked::Sleeps {
             if wrong!(ItSleepsBeforeItSaysSo) {
                 self.one_mut(nth).waits_for = SignalSet::EMPTY
@@ -1840,7 +1843,12 @@ impl<S: Sys> Signals<S> {
         let one = self.one(key);
         let ear = self.ear(one);
         let (own, others) = (ear.asks(own, does), ear.asks(shared, does));
-        if !own.hears.with(others.hears).is_empty() && !wrong!(TheAnswerUsesUpTheAlert) {
+        let hears = if wrong!(ItsOwnBesideItsAnswerIsUnheard) {
+            others.hears
+        } else {
+            own.hears.with(others.hears)
+        };
+        if !hears.is_empty() && !wrong!(TheAnswerUsesUpTheAlert) {
             one.hears(at)
         }
         if !own.gone.is_empty() && !wrong!(ItForgetsWhatItLetsThrough) {
@@ -2738,15 +2746,27 @@ impl<S: Sys> OfProcess<S> {
         process: &Process<S>,
         thread: &Thread<S>,
     ) -> Looked {
+        self.looks_to_its_end(at, nth, set, time, |all, at| {
+            all.takes_for_wait(at, nth, process, thread)
+        })
+    }
+    /// All holds of that. What it took gives its memory back.
+    fn looks_to_its_end(
+        &self,
+        at: &mut At<'_, Top>,
+        nth: Nth,
+        set: SignalSet,
+        time: ItsTime,
+        lets_through: impl FnOnce(&mut Signals<S>, &mut At<'_, SignalsL>) -> WaitSignal,
+    ) -> Looked {
         let (looked, phase, some_are_gone) = self.all.with(at, |all, at| {
-            let lets_through = |all: &mut Signals<S>, at: &mut At<'_, SignalsL>| {
-                all.takes_for_wait(at, nth, process, thread)
-            };
             let (looked, phase) = all.looks_for_one_of(at, nth, set, time, lets_through);
             (looked, phase, !all.gone.is_empty())
         });
-        self.finishes_alone(at, self.walk(phase), others_go_first::<S>);
-        if some_are_gone {
+        if !wrong!(TheRestOfALookIsLost) {
+            self.finishes_alone(at, self.walk(phase), others_go_first::<S>)
+        }
+        if some_are_gone && !wrong!(WhatIsTakenKeepsItsMemory) {
             self.gives_back(at)
         }
         looked

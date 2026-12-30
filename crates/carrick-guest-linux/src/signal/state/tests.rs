@@ -783,6 +783,102 @@ fn whoever_waits_is_told() {
         });
     })
 }
+/// One look of a call in rt_sigtimedwait(2), all its holds. Nothing else has come for the thread.
+fn looks_for(at: &mut At<'_, Top>, it: &OfProcess<Fake>, n: u64, set: SignalSet, time: ItsTime) -> Looked {
+    it.looks_to_its_end(at, nth(n), set, time, |_, _| WaitSignal::Nothing)
+}
+/// Whether this thread has been told of something since somebody asked last.
+fn was_told(at: &mut At<'_, Top>, it: &OfProcess<Fake>, n: u64) -> bool {
+    it.all.with(at, |all, _| all.one(nth(n)).is_told.take())
+}
+/// Two threads wait for a signal. The time of the first one is over, and only then the signal comes. The other one hears of it.
+#[test]
+fn whoever_has_no_time_left_waits_no_more() {
+    const IT: Signal = Signal::SIGUSR2;
+    alone("signal::state::tests::whoever_has_no_time_left_waits_no_more", || {
+        Fake::run(SETUP, |_, at, _| {
+            let it = with_threads(at, 3, SignalSet::EVERY);
+            for n in [2, 3] {
+                assert_eq!(looks_for(at, &it, n, IT.into(), ItsTime::IsLeft), Looked::Sleeps)
+            }
+            assert_eq!(looks_for(at, &it, 2, IT.into(), ItsTime::IsOver), Looked::TimeOver);
+            let walk = it.is_sent_one(at, IT, To::Process);
+            it.finishes_alone(at, walk, others_go_first::<Fake>);
+            let told = [2, 3].map(|n| was_told(at, &it, n));
+            drop(it);
+            own_errands(&mut at.lend());
+            assert_eq!(told, [false, true], "who hears of it")
+        });
+    })
+}
+/// A thread gets its answer. Beside it another signal has come for this thread alone, and that one has a handler. So the thread is told once more.
+#[test]
+fn its_own_signal_beside_its_answer_is_heard() {
+    const IT: Signal = Signal::SIGUSR1;
+    const CAUGHT: Signal = Signal::SIGUSR2;
+    alone("signal::state::tests::its_own_signal_beside_its_answer_is_heard", || {
+        Fake::run(SETUP, |_, at, _| {
+            let it = with_threads(at, 2, SignalSet::EVERY);
+            it.wants(at, CAUGHT, catches());
+            it.holds_back_only(at, nth(2), SignalSet::EVERY.without(CAUGHT.into()));
+            assert_eq!(looks_for(at, &it, 2, IT.into(), ItsTime::IsLeft), Looked::Sleeps);
+            for (signal, to) in [(IT, To::Process), (CAUGHT, To::Thread(nth(2)))] {
+                let walk = it.is_sent_one(at, signal, to);
+                it.finishes_alone(at, walk, others_go_first::<Fake>)
+            }
+            was_told(at, &it, 2);
+            let got = looks_for(at, &it, 2, IT.into(), ItsTime::IsLeft);
+            assert!(matches!(got, Looked::Got(IT, _)), "it gets its answer");
+            let told = was_told(at, &it, 2);
+            drop(it);
+            own_errands(&mut at.lend());
+            assert!(told, "a handler of its own beside the answer isn't heard")
+        });
+    })
+}
+/// The second thread is told of a signal and takes another one. Only the 70th waits for that signal too, so one hold isn't enough to find it.
+#[test]
+fn whoever_waits_behind_many_is_told() {
+    const FIRST: Signal = Signal::SIGUSR1;
+    const LATER: Signal = Signal::SIGUSR2;
+    const LAST: u64 = 70;
+    alone("signal::state::tests::whoever_waits_behind_many_is_told", || {
+        Fake::run(SETUP, |_, at, _| {
+            let it = with_threads(at, LAST, SignalSet::EVERY);
+            let both = SignalSet::from(FIRST).with(LATER.into());
+            for (n, set) in [(2, both), (LAST, LATER.into())] {
+                assert_eq!(looks_for(at, &it, n, set, ItsTime::IsLeft), Looked::Sleeps)
+            }
+            for signal in [LATER, FIRST] {
+                let walk = it.is_sent_one(at, signal, To::Process);
+                it.finishes_alone(at, walk, others_go_first::<Fake>)
+            }
+            assert!(!was_told(at, &it, LAST), "both are told of one");
+            let got = looks_for(at, &it, 2, both, ItsTime::IsLeft);
+            assert!(matches!(got, Looked::Got(FIRST, _)), "the lowest comes first");
+            let told = was_told(at, &it, LAST);
+            drop(it);
+            own_errands(&mut at.lend());
+            assert!(told, "whoever waits behind many isn't told")
+        });
+    })
+}
+/// A signal with a value is taken by the call. Its memory goes back with that.
+#[test]
+fn what_a_wait_takes_gives_its_memory_back() {
+    alone("signal::state::tests::what_a_wait_takes_gives_its_memory_back", || {
+        Fake::run(SETUP, |_, at, _| {
+            let it = with_threads(at, 1, SignalSet::EVERY);
+            assert!(queues(at, &it, HIGHEST, To::Process, a_value(), Limit(1)), "there is a place");
+            let got = looks_for(at, &it, 1, HIGHEST.into(), ItsTime::IsLeft);
+            assert!(matches!(got, Looked::Got(HIGHEST, _)), "it's there");
+            let left = it.all.with(at, |all, _| (all.in_rows, all.gone.how_many()));
+            drop(it);
+            own_errands(&mut at.lend());
+            assert_eq!(left, (0, 0), "what still has memory")
+        });
+    })
+}
 /// SIG_IGN is still clearing the threads behind the 64th, and another thread sets a handler and sends one.
 #[test]
 fn a_signal_after_a_later_handler_stays() {

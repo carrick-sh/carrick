@@ -43,10 +43,13 @@ carrick_wire::mistakes! {
         "carrick-guest-linux signals::ships::nothing_and_it_waits" says "it sleeps beside a signal that it waits for"];
     /// A call's time is over, and only a later hold says that its thread waits no more. A signal in between comes to nobody.
     ItStopsWaitingInALaterHold => [
+        "carrick-guest-linux signal::state::tests::whoever_has_no_time_left_waits_no_more" says "who hears of it",
         "carrick-guest-linux signals::many::a_time_ends_beside_one_that_waits" says "it sleeps beside a signal that it waits for",
         "carrick-guest-linux signals::ships::a_time_ends_beside_one_that_waits" says "it sleeps beside a signal that it waits for"];
     /// A call's time is over, and it doesn't look once more. It was told of a signal, and nobody else is.
     ATimeEndsWithoutALook => [
+        "carrick-guest-linux signal::queue::tests::an_alert_is_heard_once" says "when it looks",
+        "carrick-ladder signal_waits::a_signal_beside_the_end_of_its_time_is_the_answer" says "what the call answers",
         "carrick-guest-linux signals::many::a_time_ends_beside_one_that_waits" says "it sleeps beside a signal that it waits for",
         "carrick-guest-linux signals::ships::a_time_ends_beside_one_that_waits" says "it sleeps beside a signal that it waits for"];
     /// A thread is told of a signal, and is killed before it looks. It takes that with it.
@@ -77,4 +80,19 @@ carrick_wire::mistakes! {
     RowFourIsForgotten => ["carrick-guest-linux signal::told::tests::each_row_of_the_table" says "runs no handler: who hears"];
     /// A thread sleeps where no handler can run, and a stop goes by. The next thread stops the process at once, and Linux waits.
     AStopGoesByWhoeverRunsNoHandler => ["carrick-guest-linux signal::told::tests::each_row_of_the_table" says "runs no handler: who hears"];
+    /// A signal comes for this thread alone, beside the answer of its call. Its handler runs only when something else wakes the thread.
+    ItsOwnBesideItsAnswerIsUnheard => [
+        "carrick-guest-linux signal::state::tests::its_own_signal_beside_its_answer_is_heard" says "a handler of its own beside the answer isn't heard"];
+    /// A call has its answer, and passes on what it was told of. That ends with the first hold, so nobody tells the threads behind the 64th.
+    TheRestOfALookIsLost => [
+        "carrick-guest-linux signal::state::tests::whoever_waits_behind_many_is_told" says "whoever waits behind many isn't told"];
+    /// What a call takes keeps its memory until somebody else gives some back.
+    WhatIsTakenKeepsItsMemory => [
+        "carrick-guest-linux signal::state::tests::what_a_wait_takes_gives_its_memory_back" says "what still has memory"];
+    /// A call is woken, and doesn't clear that. If somebody else has the signal, it never sleeps again.
+    TheAlertStays => ["carrick-guest-linux signal::queue::tests::an_alert_is_heard_once" says "it runs in circles"];
+    /// It clears that after its look, and not before. A signal in between wakes nobody.
+    TheAlertGoesAfterTheLook => ["carrick-guest-linux signal::queue::tests::a_signal_after_the_look_is_heard" says "it sleeps beside a signal"];
+    /// A call's time begins anew whenever it's woken. So it can last for ever.
+    ItsTimeBeginsAnew => ["carrick-ladder signal_waits::a_wait_ends_with_its_tick_however_often_its_woken" says "a tick too late"];
 }

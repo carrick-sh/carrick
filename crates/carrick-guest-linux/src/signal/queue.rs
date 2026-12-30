@@ -2,7 +2,7 @@
 use super::{
     Brings, To, leaves_no_core, send, send_to_thread,
     state::{ItsTime, Looked},
-    until_a_signal,
+    tests_beside, until_a_signal,
 };
 use crate::{
     LengthOf, Place, PlaceOrNull, arguments,
@@ -11,7 +11,7 @@ use crate::{
 use carrick_kernel::Cx;
 use carrick_linux_abi::{Errno, SaidInfo, SigInfo, Signal, SignalSet, Tid, TimeSpec, Whom};
 use carrick_mem::Sys;
-use carrick_sync::{Ended, Until, wait_any};
+use carrick_sync::{At, Ended, Killed, Top, Until, Word, wait_any};
 use carrick_wire::{stop, wrong};
 use core::time::Duration;
 
@@ -42,41 +42,75 @@ pub(crate) fn rt_sigtimedwait<S: Sys>(
         None => None,
     };
     let until = time.map(|time| cx.kernel().moment_after(time));
-    let mut its_time = match time {
+    let its_time = match time {
         Some(Duration::ZERO) => ItsTime::None,
         Some(_) | None => ItsTime::IsLeft,
     };
-    loop {
-        let (process, thread) = (cx.process(), cx.thread());
-        let looked = (me.signals()).looks_for_one_of(&mut cx.at, set, its_time, process, thread);
-        match looked {
-            Looked::Got(signal, info) => {
-                if let Some(told) = args.told.read() {
-                    told.put(cx, info.to_siginfo(signal))?
-                }
-                return Ok(signal);
-            }
-            Looked::TimeOver => return Err(Errno::EAGAIN.into()),
-            Looked::Interrupted => return Err(Errno::EINTR.into()),
-            Looked::Ends(signal) => {
-                leaves_no_core(cx, me, signal);
-                return Err(Early::Dying);
-            }
-            Looked::Sleeps => {}
-        }
+    let kernel = cx.kernel();
+    let (process, thread) = (cx.process(), cx.thread());
+    let current = &cx.me;
+    let looks = |at: &mut At<'_, Top>, its_time| {
+        (me.signals()).looks_for_one_of(at, set, its_time, process, thread)
+    };
+    let sleeps = |at: &mut At<'_, Top>| {
+        let until = if wrong!(ItsTimeBeginsAnew) {
+            time.map(|time| kernel.moment_after(time))
+        } else {
+            until
+        };
         let limit = Until {
-            deadline: until.and_then(|until| cx.kernel().deadline(until)),
+            deadline: until.and_then(|until| kernel.deadline(until)),
             ..until_a_signal()
         };
-        match wait_any(&mut cx.at, &cx.me, &[], limit) {
+        match wait_any(at, current, &[], limit) {
             Ok(_) => stop("it waits for nothing, and that has come"),
-            // Before the look. Whoever sends one after it tells the thread once more.
-            Err(Ended::Attention(_)) => {
-                cx.me.word().take_attention();
+            Err(why) => why,
+        }
+    };
+    match has_an_answer(&mut cx.at, current.word(), its_time, looks, sleeps)? {
+        Looked::Got(signal, info) => {
+            if let Some(told) = args.told.read() {
+                told.put(cx, info.to_siginfo(signal))?
             }
+            Ok(signal)
+        }
+        Looked::TimeOver => Err(Errno::EAGAIN.into()),
+        Looked::Interrupted => Err(Errno::EINTR.into()),
+        Looked::Ends(signal) => {
+            leaves_no_core(cx, me, signal);
+            Err(Early::Dying)
+        }
+        Looked::Sleeps => stop("it has an answer, and sleeps"),
+    }
+}
+/// The call looks and sleeps by turns until a look finds something, or until its time is over and one more look finds nothing. What comes back
+/// is never [`Looked::Sleeps`].
+fn has_an_answer<S: Sys>(
+    at: &mut At<'_, Top>,
+    word: &Word<S>,
+    mut its_time: ItsTime,
+    mut looks: impl FnMut(&mut At<'_, Top>, ItsTime) -> Looked,
+    mut sleeps: impl FnMut(&mut At<'_, Top>) -> Ended,
+) -> Result<Looked, Killed> {
+    loop {
+        let looked = looks(at, its_time);
+        if looked != Looked::Sleeps {
+            return Ok(looked);
+        }
+        if wrong!(TheAlertGoesAfterTheLook) {
+            word.take_attention();
+        }
+        match sleeps(at) {
+            // Before the look. Whoever sends one after it tells the thread once more.
+            Ended::Attention(_) => {
+                if !wrong!(TheAlertStays) && !wrong!(TheAlertGoesAfterTheLook) {
+                    word.take_attention();
+                }
+            }
+            Ended::TimedOut if wrong!(ATimeEndsWithoutALook) => return Ok(Looked::TimeOver),
             // One that came just now is still its answer.
-            Err(Ended::TimedOut) => its_time = ItsTime::IsOver,
-            Err(Ended::Killed(why)) => return Err(why.into()),
+            Ended::TimedOut => its_time = ItsTime::IsOver,
+            Ended::Killed(why) => return Err(why),
         }
     }
 }
@@ -144,3 +178,5 @@ fn may_say<S: Sys>(me: &LinuxThread<S>, to: Tid, said: SaidInfo) -> Result<(), E
         Err(Errno::EPERM)
     }
 }
+
+tests_beside!();

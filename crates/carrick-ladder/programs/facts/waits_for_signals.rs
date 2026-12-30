@@ -2,7 +2,7 @@ use crate::facts::*;
 
 /// A child gets its signal as soon as it sleeps in the call. Whoever listens keeps it asleep a moment before that.
 const WAITS: Facts = Facts {
-    due: Due::With(Slice(5)),
+    due: Due::AlreadyIn(Slice(5)),
     unheard: Some(NotYetHeard {
         until: Slice(5),
         why: SIGNALS,
@@ -49,6 +49,8 @@ pub const PROGRAM: Program = Program::manual(
                 args: &["stops"],
                 ..WAITS.case
             },
+            // Nobody has written stops yet.
+            due: Due::With(Slice(5)),
             ..WAITS
         },
     ],
