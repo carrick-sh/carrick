@@ -12,7 +12,9 @@ use carrick_ladder::{
     programs,
     run::{launch, status, watched},
 };
-use std::time::Duration;
+use std::{sync::LazyLock, time::Duration};
+
+static KERNEL: LazyLock<Vec<u8>> = LazyLock::new(|| build_kernel("carrick-ladder", "kernel-test"));
 
 /// Far longer than any test takes.
 const LIMIT: HangLimit = HangLimit::secs(120);
@@ -23,8 +25,9 @@ const MEMORY: u64 = 512 << 20;
 /// in between (#5306). No limit here may be so short.
 #[track_caller]
 fn ends_in_the_middle(call: &'static str, besides: &'static [&'static str]) {
+    LazyLock::force(&KERNEL);
     alone(LIMIT, move || {
-        let kernel = System::from_kernel_file(build_kernel("carrick-ladder", "kernel-test"));
+        let kernel = System::from_kernel_file(KERNEL.clone());
         let machine = Machine::builder(kernel).cpus(1).memory(MEMORY);
         let machine = watched(machine.start(LIMIT.time() / 2).expect("a machine"));
         let program = launch(programs::named("long_calls"), &[call]);

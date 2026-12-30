@@ -44,11 +44,15 @@ const LIMIT: HangLimit = HangLimit::secs(7_200);
 /// How often somebody looks whether a program has asked for what isn't there.
 const LOOKS: Duration = Duration::from_millis(20);
 
+fn alone(limit: HangLimit, test: impl FnOnce() + Send + 'static) {
+    LazyLock::force(&KERNEL);
+    carrick_bare::alone(limit, test)
+}
+
 /// All of them, one after the other.
 fn all_did(form: Form) -> Vec<(&'static str, Did)> {
     let (tell, all) = channel();
-    carrick_bare::alone(LIMIT, move || {
-        LazyLock::force(&KERNEL);
+    alone(LIMIT, move || {
         let (begin, mut ran, mut longest) = (Instant::now(), 0, (Duration::ZERO, ""));
         for &case in slice_2(host()).filter(|case| !too_slow_here(case)) {
             let since = Instant::now();
@@ -155,7 +159,7 @@ fn watches(
 /// over, because it calls for ever.
 #[test]
 fn whoever_gets_on_has_its_time() {
-    carrick_bare::alone(HangLimit::secs(120), || {
+    alone(HangLimit::secs(120), || {
         let machine = Machine::builder(System::from_kernel_file(KERNEL.clone()));
         let machine = machine.start(AT_ALL.time()).expect("a machine");
         // It writes for ever, and nobody keeps it.
