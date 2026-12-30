@@ -4,6 +4,8 @@ carrick_wire::mistakes! {
     AllOnesCanBeAdded => ["carrick-linux-abi what_is_in_an_eventfd" says "all ones"];
     /// `eventfd2` takes a flag that nobody has given a meaning.
     EventfdTakesAnyFlag => ["carrick-linux-abi what_eventfd2_takes" says "0x2"];
+    /// `timerfd_create` takes a flag that nobody has given a meaning.
+    TimerfdTakesAnyFlag => ["carrick-linux-abi what_a_timerfd_takes" says "0x1"];
     /// A container's program begins at the root, whatever the image says.
     TheFolderGetsLost => ["carrick-linux-abi a_payload_says_where_the_program_is" says "where it is, and where it begins"];
     /// A payload may have more in it than it says.
