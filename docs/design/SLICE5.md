@@ -115,7 +115,7 @@ Not in it: N6 (memory after N and 2N rounds), because the runner checks that aro
 | **5.7** | *`epoll.rs`*, `descriptors.rs` | *`carrick-kernel/src/lookout.rs`*, `carrick-kernel/src/pipe.rs`; *`carrick-linux-abi/src/epoll.rs`* |
 | **5.W** | `sleep.rs`, `futex.rs` | `carrick-kernel/src/time.rs`, `carrick-sync/src/gate.rs` |
 | **5.8** | *`timers.rs`*, `sleep.rs` | `carrick-kernel/src/{time,sched}.rs`; *`carrick-linux-abi/src/itimer.rs`* |
-| **5.9** | *`signalfd.rs`, `pidfd.rs`* | – |
+| **5.9** | *`signalfd.rs`, `news.rs`, `pidfd.rs`* | – |
 | **5.10** | *`proc.rs`* | – |
 
 `door.rs`, `linux.rs` and `call.rs` get every call of this slice from 5.F, and nobody edits them afterwards but for 5.2's one arm. As before, the exceptions are a line each in `Cargo.toml`, `layers.rs`, a crate's `mistakes.rs` and the ladder's lists.
@@ -935,14 +935,14 @@ fn passed(set: &mut Set, now: Ticks) -> u64;
 
 ### 5.9 Signals and processes as descriptors
 
-*Files:* `signalfd.rs`, `pidfd.rs` (new). Calls: `signalfd4`, `signalfd`, `pidfd_open`, `pidfd_send_signal`, and `CLONE_PIDFD` and `P_PIDFD` in the calls that are there. **Processes as descriptors come in one piece:** all four ways to get or use one.
+*Files:* `signalfd.rs`, `news.rs`, `pidfd.rs` (new). Calls: `signalfd4`, `signalfd`, `pidfd_open`, `pidfd_send_signal`, and `CLONE_PIDFD` and `P_PIDFD` in the calls that are there. **Processes as descriptors come in one piece:** all four ways to get or use one.
 
-- **A signalfd is a mask, not a mailbox** (signalfd(2)). Who reads gets *its own* signals: a child that has inherited one reads the child's. An epoll set reports those of the thread that added it *(record: `signalfd`)*. So there are marks in two places: one gate for the thread's own signals, and one for those of the process. Each is made when somebody watches it first, and changes in the same hold as its set. Whoever polls a signalfd waits at both, and an epoll item has a node in each. So here an item has two nodes, and not the one of the sketch in 5.7. So a signal for the process changes one gate, once, and nobody goes through the threads. The gate lets go of those whose mask has the signal, 64 in one hold.
+- **A signalfd is a mask, not a mailbox** (signalfd(2)). Who reads gets *its own* signals: a child that has inherited one reads the child's. An epoll set reports those of the thread that added it *(record: `signalfd`)*. Each process has one gate for this, and it only counts. Whatever comes to the process or to one of its threads counts one up there, in the hold in which it begins to wait, and so does a new set, at the gate of whoever sets it. Whoever watches reads the count, then the set, then looks, and sleeps until the count is higher. A wake says only "look again". So nobody has to know which signal goes to whom. The gate is made at the first look, so a process without a signalfd has none.
 - **It takes a signal as `rt_sigtimedwait` does,** so both are one function. Ignored signals come too, if they are held back *(record)*.
 - **A pidfd is an open file with a reference to the family's `Member`,** never a number. It's readable once the process has ended. Then a signal still answers 0. After somebody has waited for it, it's ESRCH *(record: `pidfd`)*, though the number may belong to somebody new. **This is what N9 wants for programs.**
 - **It closes at an `execve`.** Its `read` is EINVAL *(record)*.
 
-**It needs a page** for these two gates, who changes them and in which hold. *Model:* `signals`, with a watcher of each. *Tests:* `signalfd4`, `signalfdread`, `clone3pidfdsig`, `clone3signalflight`, `eventfdsignalmatrix`. *Planted:* `ASignalfdReadsItsMakers`, `APidfdIsANumber`, `TheHandlerRunsAndItIsRead`.
+**It has a page** (#5400). That had two gates, one for the process and one for each thread. One is enough: a watcher looks anew after each wake in any case. It wakes once more for a signal to another thread, and in return a signal counts at one place. All that sleep there wake in one hold, as at an eventfd. *Model:* `signalfds`. *Tests:* `signalfd4`, `signalfdread`, `clone3pidfdsig`, `clone3signalflight`, `eventfdsignalmatrix`. *Planted:* `ASignalComesUnshown`, `ANewSetTellsNobody`, `TheSetIsReadBeforeTheCount`, `ASignalIsReadAndStays`, `APidfdIsANumber`.
 
 ### 5.10 The files under `/proc` that the list opens
 

@@ -684,7 +684,7 @@ fn silences(call: Call, args: [u64; 3]) -> bool {
         // It has no heap to lose. And without flags, which are never passed here, nothing is mapped.
         Call::Brk | Call::Mmap => false,
         // There is nobody else to add something, so a `read` of it could wait for ever, and a `write` too.
-        Call::Eventfd | Call::Eventfd2 => true,
+        Call::Eventfd | Call::Eventfd2 | Call::Signalfd | Call::Signalfd4 => true,
         // They change nothing that the program needs: 0 is the null device, so `read` brings no bytes.
         Call::Read | Call::Readv | Call::Write | Call::Writev | Call::Dup => false,
         // It came without a path, so it can't become anything.
@@ -779,8 +779,6 @@ fn silences(call: Call, args: [u64; 3]) -> bool {
         | Call::EpollWait
         | Call::EpollPwait
         | Call::EpollPwait2
-        | Call::Signalfd
-        | Call::Signalfd4
         | Call::PidfdOpen
         | Call::PidfdSendSignal
         | Call::Alarm

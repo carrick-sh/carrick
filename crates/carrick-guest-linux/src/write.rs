@@ -50,6 +50,9 @@ pub(crate) fn write<S: Sys>(
     if let What::Counter(counter) = file.what() {
         return eventfd::write(cx, me, (&file, counter), all);
     }
+    if let What::Signals(_) = file.what() {
+        return Err(Errno::EINVAL.into());
+    }
     let (all, _) = split(all, ByteCount::MAX);
     send_all(cx, me, &file, all.len(), iter::once(all))
 }
@@ -80,6 +83,9 @@ fn send_list<S: Sys>(
 ) -> Result<ByteCount, Early> {
     if let What::Counter(counter) = file.what() {
         return eventfd::writev(cx, me, (file, counter), pieces_of(all)?);
+    }
+    if let What::Signals(_) = file.what() {
+        return Err(Errno::EINVAL.into());
     }
     if wrong!(EachPieceIsAWrite) {
         let mut done = 0usize;
@@ -154,7 +160,8 @@ fn send_all<S: Sys>(
         | What::File(..)
         | What::Folder(..)
         | What::Place(_)
-        | What::Counter(_) => {
+        | What::Counter(_)
+        | What::Signals(_) => {
             return Err(Early::Unwritten);
         }
     };
