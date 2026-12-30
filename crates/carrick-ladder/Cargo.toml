@@ -49,6 +49,7 @@ carrick-cpu-model.workspace = true
 carrick-cpu-x86.workspace = true
 # For its list of mistakes.
 carrick-d.workspace = true
+carrick-frames.workspace = true
 carrick-hvf.workspace = true
 # For its list of mistakes.
 carrick-inspect.workspace = true

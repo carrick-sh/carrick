@@ -162,6 +162,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "carrick-frames"
+version = "0.0.0"
+dependencies = [
+ "carrick-bare",
+ "carrick-elf",
+ "carrick-wire",
+]
+
+[[package]]
 name = "carrick-guest-linux"
 version = "0.0.0"
 dependencies = [
@@ -254,6 +263,7 @@ dependencies = [
  "carrick-d",
  "carrick-elf",
  "carrick-files",
+ "carrick-frames",
  "carrick-guest-linux",
  "carrick-hvf",
  "carrick-inspect",

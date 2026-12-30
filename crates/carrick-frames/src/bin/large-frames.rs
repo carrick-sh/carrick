@@ -2,14 +2,14 @@
 //! with 1 if there is one. `scripts/lint.sh` runs it.
 //!
 //! ```sh
-//! cargo run --locked -p carrick-ladder --bin large-frames                              # the kernel that ships
-//! cargo run --locked -p carrick-ladder --bin large-frames -- with-mistakes             # the tests' own, with the planted mistakes, for arm64
-//! cargo run --locked -p carrick-ladder --bin large-frames -- carrick-ladder kernel-test   # another one: its package and its name
+//! cargo run --locked -p carrick-frames --bin large-frames                              # the kernel that ships
+//! cargo run --locked -p carrick-frames --bin large-frames -- with-mistakes             # the tests' own, with the planted mistakes, for arm64
+//! cargo run --locked -p carrick-frames --bin large-frames -- carrick-ladder kernel-test   # another one: its package and its name
 //! ```
 //!
 //! If it stops here: look for a large value that is made on the stack and then moved, such as the vector state or a table. Make it where it
 //! stays, or keep it in the kernel's heap. A function of its own, with `#[inline(never)]`, gives its room back before its caller goes on.
-use carrick_ladder::frames::{Build, build, frames};
+use carrick_frames::{Build, build, frames};
 use std::{env, process::ExitCode};
 
 fn main() -> ExitCode {
