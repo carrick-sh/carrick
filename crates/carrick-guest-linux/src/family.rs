@@ -680,18 +680,13 @@ impl<S: Sys> Known<S> {
             }
         }
     }
-    /// It has ended, and its parent hears of that in this same hold. If its `heir` has got its children, that one finds them from now
-    /// on. Drop what comes back once the lock is open.
-    #[must_use]
-    fn loses(
-        &mut self,
+    /// Turns a living `person` into `Person::Left` and returns what the caller needs to notify.
+    #[inline(never)]
+    fn take_living(
+        person: &mut Person<S>,
         at: &mut At<'_, FamilyL>,
-        pid: Pid,
         how: Status,
-        heir: Option<Pid>,
-        (budget, unfinished): (&mut signal::Budget<S>, &mut Unfinished<S>),
-    ) -> Person<S> {
-        let person = &mut must(self.people.get_mut(&pid), "nobody knows who leaves").person;
+    ) -> (Person<S>, Option<Pid>, Orphans, Option<Sender>, Over) {
         let (parent, belongs, about, (the_rest, over, worked), ran_on, (name, masks), _kept_list) =
             match person {
                 Person::Lives {
@@ -744,6 +739,21 @@ impl<S: Sys> Known<S> {
             },
         };
         let gone = mem::replace(person, left);
+        (gone, parent, wish, the_rest, over)
+    }
+    /// It has ended, and its parent hears of that in this same hold. If its `heir` has got its children, that one finds them from now
+    /// on. Drop what comes back once the lock is open.
+    #[must_use]
+    fn loses(
+        &mut self,
+        at: &mut At<'_, FamilyL>,
+        pid: Pid,
+        how: Status,
+        heir: Option<Pid>,
+        (budget, unfinished): (&mut signal::Budget<S>, &mut Unfinished<S>),
+    ) -> Person<S> {
+        let person = &mut must(self.people.get_mut(&pid), "nobody knows who leaves").person;
+        let (gone, parent, wish, the_rest, over) = Self::take_living(person, at, how);
         if !wrong!(WhoHasLeftStillWants) {
             self.hears_a_wish(pid, wish, Orphans::GoOn)
         }

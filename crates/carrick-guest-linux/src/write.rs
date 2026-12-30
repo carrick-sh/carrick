@@ -69,19 +69,7 @@ pub(crate) fn writev<S: Sys>(
     let at = args.list.read()?;
     let all = list_of_pieces(cx, at)?;
     if let What::File(place, crate::descriptors::Reads::Text(_)) = file.what() {
-        let limit = place.write_limit().ok_or(Errno::EINVAL)?;
-        let mut done = 0usize;
-        for piece in pieces_of(&all)? {
-            if piece.is_empty() {
-                continue;
-            }
-            match write_made_up_one(cx, me, place, piece, limit) {
-                Ok(n) => done = done.saturating_add(n.get()),
-                Err(Early::Refused(_)) if done > 0 => break,
-                Err(why) => return Err(why),
-            }
-        }
-        return Ok(ByteCount::capped(done));
+        return writev_made_up(cx, me, place, &all);
     }
     if wrong!(EachPieceIsAWrite) {
         let mut done = 0usize;
@@ -96,6 +84,28 @@ pub(crate) fn writev<S: Sys>(
     }
     let len = pieces_of(&all)?.map(UserRange::len).sum();
     send_all(cx, me, &file, len, pieces_of(&all)?)
+}
+/// Piece-by-piece `writev(2)` to a made-up `/proc` file.
+#[inline(never)]
+fn writev_made_up<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    place: &crate::node::Place<S>,
+    all: &crate::args::Pieces<S>,
+) -> Result<ByteCount, Early> {
+    let limit = place.write_limit().ok_or(Errno::EINVAL)?;
+    let mut done = 0usize;
+    for piece in pieces_of(all)? {
+        if piece.is_empty() {
+            continue;
+        }
+        match write_made_up_one(cx, me, place, piece, limit) {
+            Ok(n) => done = done.saturating_add(n.get()),
+            Err(Early::Refused(_)) if done > 0 => break,
+            Err(why) => return Err(why),
+        }
+    }
+    Ok(ByteCount::capped(done))
 }
 /// EBADF if it isn't open for writing.
 fn to_write<S: Sys>(
