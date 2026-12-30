@@ -1,0 +1,37 @@
+{
+  "program": "epoll_line",
+  "arch": "aarch64",
+  "program_sha256": "aff5e64fd373c6cd52ec01c10f9aba0a98530c115039b295abfb984bc52076c4",
+  "args": [
+    "hole"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 1025,
+  "stdout_sha256": "cef383db9728000cb179ee6c1bcda98050a2f072ea4c26bcd9e74e99ae3d5c7c",
+  "stdout": "66 are ready, and the list for them ends where nothing is mapped\n  so many have room 0\n    it says -14\n    and then 2\n      for 1\n      for 2\n  so many have room 1\n    it says 1\n      one of them is for 1\n      one of them is for 1\n    and then 2\n      for 2\n      for 3\n  so many have room 2\n    it says 2\n      one of them is for 1\n      one of them is for 2\n    and then 2\n      for 3\n      for 4\n  so many have room 64\n    it says 64\n      one of them is for 1\n      one of them is for 64\n    and then 2\n      for 65\n      for 66\nthe same with EPOLLET\n  so many have room 0\n    it says -14\n    and then 2\n      for 1\n      for 2\n  so many have room 1\n    it says 1\n      one of them is for 1\n      one of them is for 1\n    and then 2\n      for 2\n      for 3\n  so many have room 2\n    it says 2\n      one of them is for 1\n      one of them is for 2\n    and then 2\n      for 3\n      for 4\n  so many have room 64\n    it says 64\n      one of them is for 1\n      one of them is for 64\n    and then 2\n      for 65\n      for 66\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "58046dc474d5dd78a1be2685cc086d37504b6d6a419ae387ddd7c5af8df26c38",
+    "noticed": [
+      20,
+      21,
+      22,
+      57,
+      59,
+      64,
+      215,
+      222
+    ],
+    "unnoticed": []
+  }
+}

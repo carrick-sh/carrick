@@ -862,7 +862,8 @@ impl<P, S> Entry<P, S> {
 - **`EPOLLONESHOT`** asks for nothing after its report, until MOD.
 - **`EPOLLEXCLUSIVE`** is accepted, with its rules: only with ADD, not with ONESHOT, not for a set (EINVAL each, *(record)*). *My choice:* it wakes all the same. epoll_ctl(2) promises "one or more", so that is right. `docs/linux.md` lists the difference.
 - **Several threads at one set:** level, one write: all four return. Edge: one *(record: `epoll_line-threads`)*. The line gives exactly that: the first takes its events, and the next one looks.
-- **A bad address is EFAULT,** and the event is still there *(record)*. Nothing has moved before the copy.
+- **A bad address is EFAULT,** and the event is still there *(record)*. Nothing has moved before the copy. **If the list ends in a hole, the call says how many had room,** and only those count as told. The first one without room is the first of the next call *(record: `epoll_line-hole`)*. So EFAULT is only for the first event of all.
+- **An eventfd has two numbers, as a pipe has.** Each `write` that works is news to whoever reads, also one of 0 if something is there. Each `read` that works is news to whoever writes, also if something is left. One that fails is news to nobody *(record: `epoll_edges`)*.
 - **What can't be watched** is EPERM: files of an image, folders, the null device *(record)*.
 
 **In five changes, each right by itself**

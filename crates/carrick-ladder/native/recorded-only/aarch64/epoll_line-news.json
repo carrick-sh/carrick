@@ -1,7 +1,7 @@
 {
   "program": "epoll_line",
   "arch": "aarch64",
-  "program_sha256": "a33dcacb4bc7f90a4c8e35e0d1ee71e25b487ec0c6f255d737997372acb29879",
+  "program_sha256": "aff5e64fd373c6cd52ec01c10f9aba0a98530c115039b295abfb984bc52076c4",
   "args": [
     "news"
   ],
@@ -14,14 +14,14 @@
     "kind": "exited",
     "code": 0
   },
-  "stdout_bytes": 1217,
-  "stdout_sha256": "0915bd1fb424ad88792357571575b7c0284a96f5a85e7dd4af5ad412925be070",
-  "stdout": "a set in a set. EPOLLET in the outer one\n  nothing has happened. The outer one says 0\n    and once more 0\n  somebody writes to the first pipe 1\n      for 9\n    and once more 0\n  to the second one 1\n      for 9\n    and once more 0\n  the inner one says 2\n      for 1\n      for 2\n  somebody has asked the inner one 0\n    and once more 0\n  somebody has read all of the first 0\n    and once more 0\n  and of the second 0\n    and once more 0\n  the inner one says 0\n  somebody writes to the first one 1\n      for 9\n    and once more 0\n  it's read and written again before the outer one is asked 1\n      for 9\n    and once more 0\nEPOLLET in both\n  nothing has happened. The outer one says 0\n    and once more 0\n  somebody writes to the first pipe 1\n      for 9\n    and once more 0\n  to the second one 1\n      for 9\n    and once more 0\n  the inner one says 2\n      for 1\n      for 2\n  somebody has asked the inner one 0\n    and once more 0\n  somebody has read all of the first 0\n    and once more 0\n  and of the second 0\n    and once more 0\n  the inner one says 0\n  somebody writes to the first one 1\n      for 9\n    and once more 0\n  it's read and written again before the outer one is asked 1\n      for 9\n    and once more 0\n",
+  "stdout_bytes": 1625,
+  "stdout_sha256": "a41c52b62c12ef335b1ac142fe08026c199fa2ecc91e26bdd4f2cf308840c922",
+  "stdout": "a set in a set. EPOLLET in the outer one\n  nothing has happened. The outer one says 0\n    and once more 0\n  somebody writes to the first pipe 1\n      for 9\n    and once more 0\n  EPOLL_CTL_MOD for the first pipe in the inner one 0\n    and once more 0\n  somebody writes to the second one 1\n      for 9\n    and once more 0\n  the inner one says 2\n      for 1\n      for 2\n  somebody has asked the inner one 0\n    and once more 0\n  EPOLL_CTL_MOD for the first pipe once more 0\n    and once more 0\n  the inner one says 2\n      for 1\n      for 2\n  somebody has read all of the first 0\n    and once more 0\n  and of the second 0\n    and once more 0\n  the inner one says 0\n  somebody writes to the first one 1\n      for 9\n    and once more 0\n  it's read and written again before the outer one is asked 1\n      for 9\n    and once more 0\nEPOLLET in both\n  nothing has happened. The outer one says 0\n    and once more 0\n  somebody writes to the first pipe 1\n      for 9\n    and once more 0\n  EPOLL_CTL_MOD for the first pipe in the inner one 0\n    and once more 0\n  somebody writes to the second one 1\n      for 9\n    and once more 0\n  the inner one says 2\n      for 1\n      for 2\n  somebody has asked the inner one 0\n    and once more 0\n  EPOLL_CTL_MOD for the first pipe once more 1\n      for 9\n    and once more 0\n  the inner one says 1\n      for 1\n  somebody has read all of the first 0\n    and once more 0\n  and of the second 0\n    and once more 0\n  the inner one says 0\n  somebody writes to the first one 1\n      for 9\n    and once more 0\n  it's read and written again before the outer one is asked 1\n      for 9\n    and once more 0\n",
   "stderr_bytes": 0,
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "38747d94a3a94baa4dd666e775976b0dc7a2e2b7d48c7a82505f617ad2f8f671",
+    "by_sha256": "ed439aa99d79591310c83b4705eb331d374d17a5a53fbb191ab3d566d35860e1",
     "noticed": [
       20,
       21,
