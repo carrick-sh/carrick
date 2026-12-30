@@ -947,7 +947,7 @@ fn way_back_moves_inside_space_change() {
             what: &Launch<Fakes>,
         ) -> Result<Roles<Fakes>, StartError> {
             let process = self.toy.admit(at, what)?.process;
-            let mem = OfTheMemory::new(at, &self.of_memory, UserVa::new(PAGE_A))?;
+            let mem = OfTheMemory::new(at, &self.of_memory, UserVa::new(PAGE_A), None)?;
             let about = Ref::new(at, &self.abouts, About::first(mem))?;
             let thread = Ref::new(at, &self.threads, WayBackThread { host: self, about })?;
             Ok(Roles {

@@ -11,7 +11,7 @@ use crate::{
     load::{Loader, Opened, Steps, first_stack, piece, place, will_have},
     memory::Counted,
     node::{Mounts, Node},
-    paths::{self, Last, Location, Path, There, WalkEnd, walk},
+    paths::{self, Last, Location, Path, There, WalkEnd, walk, walk_way},
     signal,
 };
 use carrick_arch::Arch;
@@ -40,15 +40,24 @@ impl<E: Into<WalkEnd>> From<E> for NotRun {
         NotRun::Way(why.into())
     }
 }
+/// A resolved executable file and its canonical absolute path (without NUL) for `/proc/<pid>/exe`.
+pub(crate) struct Ran<S: Sys> {
+    pub(crate) file: Node<S>,
+    pub(crate) exe: Option<crate::about::ExePath<S>>,
+}
 /// What a path leads to, if it may be run.
 pub(crate) fn look_up<S: Sys>(
     by: &mut impl Loader<S>,
     mounts: &Mounts<S>,
     from: Location<S>,
     path: &Path<S>,
-) -> Result<Node<S>, WalkEnd> {
-    let found = walk(by, mounts, from, path, Last::Follow)?;
-    Ok(may_run(found.there()?)?)
+) -> Result<Ran<S>, WalkEnd> {
+    let mut exe = None;
+    let found = walk_way(by, mounts, from, path, Last::Follow, &mut exe)?;
+    Ok(Ran {
+        file: may_run(found.there()?)?,
+        exe,
+    })
 }
 /// Whatever isn't a file is EACCES: execve(2).
 fn may_run<S: Sys>(There { place, attr }: There<S>) -> Result<Node<S>, Errno> {
@@ -72,7 +81,7 @@ fn interpreter_at<S: Sys>(
     by: &mut impl Loader<S>,
     from: &WalkFrom<'_, S>,
     path: &[u8],
-) -> Result<Node<S>, WalkEnd> {
+) -> Result<Ran<S>, WalkEnd> {
     let path = by.with(|at, _| Path::of(at, &[path]))?;
     let path = path.ok_or(Errno::EACCES)?;
     let mut loc = from.location.clone();
@@ -90,11 +99,14 @@ fn any_interpreter<S: Sys>(
     mounts: &Mounts<S>,
     loc: Location<S>,
     path: &Path<S>,
-) -> Result<Node<S>, WalkEnd> {
-    Ok(walk(by, mounts, loc, path, Last::Follow)?
-        .there()?
-        .place
-        .into_node())
+) -> Result<Ran<S>, WalkEnd> {
+    Ok(Ran {
+        file: walk(by, mounts, loc, path, Last::Follow)?
+            .there()?
+            .place
+            .into_node(),
+        exe: None,
+    })
 }
 
 /// The strings that a new program gets from whoever starts it.
@@ -126,6 +138,13 @@ struct Front<S: Sys> {
     /// Bare: a count of strings.
     count: usize,
 }
+/// What `Front::open_all` loaded: the final ELF's canonical path, the program, and any PT_INTERP.
+struct Loaded<S: Sys> {
+    exe: Option<crate::about::ExePath<S>>,
+    program: Opened<S>,
+    interpreter: Option<Opened<S>>,
+}
+
 impl<S: Sys> Front<S>
 where
     <S::A as Arch>::Regs: LinuxRegs,
@@ -135,32 +154,36 @@ where
         &mut self,
         by: &mut impl Loader<S>,
         from: &WalkFrom<'_, S>,
-        file: Node<S>,
+        ran: Ran<S>,
         path: &CStr,
         given: &mut Given,
-    ) -> Result<(Opened<S>, Option<Opened<S>>), NotRun> {
-        let (node, program) = self.up_to_a_program(by, from, file, path, given)?;
-        let interpreter = loads(by, from, &node, &program)?;
-        Ok((program, interpreter))
+    ) -> Result<Loaded<S>, NotRun> {
+        let (ran, program) = self.up_to_a_program(by, from, ran, path, given)?;
+        let interpreter = loads(by, from, &ran.file, &program)?;
+        Ok(Loaded {
+            exe: ran.exe,
+            program,
+            interpreter,
+        })
     }
     /// The first file on the way that is no script.
     fn up_to_a_program(
         &mut self,
         by: &mut impl Loader<S>,
         from: &WalkFrom<'_, S>,
-        mut file: Node<S>,
+        mut ran: Ran<S>,
         path: &CStr,
         given: &mut Given,
-    ) -> Result<(Node<S>, Opened<S>), NotRun> {
+    ) -> Result<(Ran<S>, Opened<S>), NotRun> {
         let mut scripts = 0usize;
         loop {
             let most = MOST_SCRIPTS.saturating_add(usize::from(wrong!(SixScripts)));
             if scripts > most {
                 return Err(Errno::ELOOP.into());
             }
-            let opened = Opened::read_node(by, &file)?;
+            let opened = Opened::read_node(by, &ran.file)?;
             let Some(script) = Script::read(opened.head())? else {
-                return Ok((file, opened));
+                return Ok((ran, opened));
             };
             if scripts == 0 {
                 // Without any argument there is an empty one, and that counts.
@@ -173,7 +196,7 @@ where
             if wrong!(NobodyLooksBehindTheSixth) && scripts == MOST_SCRIPTS {
                 return Err(Errno::ELOOP.into());
             }
-            file = interpreter_at(by, from, script.interpreter)?;
+            ran = interpreter_at(by, from, script.interpreter)?;
             scripts = scripts.saturating_add(1);
         }
     }
@@ -227,6 +250,8 @@ where
 pub(crate) struct Chain<S: Sys> {
     /// What the thread is called that runs all this. A script has a name of its own, and not that of whoever runs it.
     pub(crate) name: ThreadName,
+    /// Canonical absolute path of the loaded executable (without NUL) for `/proc/<pid>/exe`.
+    pub(crate) exe: Option<crate::about::ExePath<S>>,
     program: Opened<S>,
     interpreter: Option<Opened<S>>,
     front: Front<S>,
@@ -235,14 +260,14 @@ impl<S: Sys> Chain<S>
 where
     <S::A as Arch>::Regs: LinuxRegs,
 {
-    /// `file` is what `path` leads to, and `from` is where the caller is. Every other path begins there too.
+    /// `ran` is what `path` leads to, and `from` is where the caller is. Every other path begins there too.
     ///
     /// `given` changes if the file is a script: its first argument goes, and others come. They count against the same limit, and
     /// Linux looks at that before it looks for the interpreter.
     pub(crate) fn of(
         by: &mut impl Loader<S>,
         from: &WalkFrom<'_, S>,
-        file: Node<S>,
+        ran: Ran<S>,
         path: &CStr,
         given: &mut Given,
     ) -> Result<Chain<S>, NotRun> {
@@ -250,7 +275,11 @@ where
             texts: Array::new(),
             count: 0,
         };
-        let (program, interpreter) = front.open_all(by, from, file, path, given)?;
+        let Loaded {
+            exe,
+            program,
+            interpreter,
+        } = front.open_all(by, from, ran, path, given)?;
         front.replaces(given);
         let mut name = ThreadName::of_program(path);
         if wrong!(AScriptIsCalledAsWhoRunsIt)
@@ -260,6 +289,7 @@ where
         }
         Ok(Chain {
             name,
+            exe,
             program,
             interpreter,
             front,
@@ -335,8 +365,8 @@ where
     };
     let mut path = Array::new();
     piece(by, node, there, &mut path)?;
-    let node = interpreter_at(by, from, path_of_interpreter(&path)?)?;
-    let other = Opened::read_node(by, &node)?;
+    let ran = interpreter_at(by, from, path_of_interpreter(&path)?)?;
+    let other = Opened::read_node(by, &ran.file)?;
     if other.head().len() < size_of::<FileHeader>() {
         return Err(Errno::EIO.into());
     }

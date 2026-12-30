@@ -646,4 +646,12 @@ carrick_wire::mistakes! {
         says "sleeping child must report its exact 65-byte syscall line"];
     /// Reading `/proc/.../syscall` skips the access check that `get_robust_list` uses.
     ProcSyscallIgnoresMayLook => ["carrick-ladder programs_from_the_manuals" says "proc_syscall: not as on Linux"];
+    /// Reading `/proc/<pid>/exe` skips the access check that `get_robust_list` uses.
+    ProcExeIgnoresMayLook => ["carrick-ladder programs_from_the_manuals" says "proc_exe: not as on Linux"];
+    /// Reading `/proc/<pid>/exe` ignores that the process's first thread has exited while siblings live.
+    ProcExeIgnoresExitedLeader => ["carrick-guest-linux family::tests::proc_exe_returns_gone_when_leader_exits_while_sibling_lives" says "exited leader must return Gone"];
+    /// `execve` fails with `ENAMETOOLONG` when `/proc/<pid>/exe`'s canonical path exceeds 4,096 bytes.
+    ExecFailsOnLongExePath => ["carrick-guest-linux paths::tests::walk_way_records_too_long_without_failing" says "walk_way must succeed on >4096 byte path"];
+    /// `execve` keeps the old program's `/proc/<pid>/exe` path instead of replacing it with the new one.
+    ExecKeepsOldExe => ["carrick-ladder execve_updates_proc_self_exe" says "execve must update /proc/self/exe"];
 }

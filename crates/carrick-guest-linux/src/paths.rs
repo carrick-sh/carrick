@@ -242,7 +242,15 @@ pub(crate) fn early<S: Sys>(
         FileEnd::OtherKind => other_kind.into(),
         FileEnd::Gone => Errno::ESRCH.into(),
         FileEnd::Perm => Errno::EPERM.into(),
+        FileEnd::Denied => Errno::EACCES.into(),
+        FileEnd::TooLong => Errno::ENAMETOOLONG.into(),
     }
+}
+
+/// Recorded parent folder and final component name from a walk, used to build `/proc/<pid>/exe`.
+struct LastStep<S: Sys> {
+    parent: Place<S>,
+    name: Bytes<S>,
 }
 
 /// From name to name. It begins at a location, so whoever starts a program can use it before there is a thread.
@@ -254,6 +262,103 @@ pub(crate) fn walk<S: Sys>(
     from: Location<S>,
     path: &Path<S>,
     last: Last,
+) -> Result<Found<S>, WalkEnd> {
+    walk_inner(by, mounts, from, path, last, None)
+}
+
+/// Like [`walk`], also writing the canonical absolute path of the found file (without a NUL byte)
+/// into `exe` for `/proc/<pid>/exe`. A path longer than `PATH_MAX` (4,096 bytes) is recorded as
+/// [`ExePath::TooLong`] so `execve` still succeeds and only `readlink` reports `ENAMETOOLONG`.
+#[inline(never)]
+pub(crate) fn walk_way<S: Sys>(
+    by: &mut impl Loader<S>,
+    mounts: &Mounts<S>,
+    from: Location<S>,
+    path: &Path<S>,
+    last: Last,
+    exe: &mut Option<crate::about::ExePath<S>>,
+) -> Result<Found<S>, WalkEnd> {
+    let root = from.root.clone();
+    let mut step = None;
+    let found = walk_inner(by, mounts, from, path, last, Some(&mut step))?;
+    if found.there.is_some()
+        && let Some(step) = step
+    {
+        *exe = Some(build_way(by, mounts, root, step)?);
+    }
+    Ok(found)
+}
+
+#[inline(never)]
+fn build_way<S: Sys>(
+    by: &mut impl Loader<S>,
+    mounts: &Mounts<S>,
+    root: Place<S>,
+    LastStep { parent, name }: LastStep<S>,
+) -> Result<crate::about::ExePath<S>, WalkEnd> {
+    let mut full = match way_to(
+        by,
+        mounts,
+        Location {
+            root,
+            folder: parent,
+        },
+    ) {
+        Ok(full) => full,
+        Err(WalkEnd::Refused(Errno::ENAMETOOLONG)) if !wrong!(ExecFailsOnLongExePath) => {
+            return Ok(crate::about::ExePath::TooLong);
+        }
+        Err(why) => return Err(why),
+    };
+    // `way_to` ends with a NUL byte; strip it before appending the file name.
+    let _ = full.pop();
+    let needs_slash = full.last() != Some(&b'/');
+    let final_len = full
+        .len()
+        .saturating_add(usize::from(needs_slash))
+        .saturating_add(name.len());
+    // Include the NUL terminator in the PATH_MAX check, matching `way_to` / Linux.
+    if final_len.saturating_add(1) > LONGEST_PATH {
+        if wrong!(ExecFailsOnLongExePath) {
+            return Err(Errno::ENAMETOOLONG.into());
+        }
+        return Ok(crate::about::ExePath::TooLong);
+    }
+    if needs_slash {
+        by.with(|at, _| full.reserve(at, 1))?;
+        must(full.push(b'/').ok(), "room reserved");
+    }
+    by.with(|at, _| full.reserve(at, name.len()))?;
+    for &byte in &*name {
+        must(full.push(byte).ok(), "room reserved");
+    }
+    Ok(crate::about::ExePath::Path(
+        by.with(|at, _| Bytes::from_array(full).share(at))?,
+    ))
+}
+
+#[inline(never)]
+fn record_last_step<S: Sys>(
+    by: &mut impl Loader<S>,
+    slot: &mut Option<LastStep<S>>,
+    parent: &Place<S>,
+    name: Name<'_>,
+) -> Result<(), WalkEnd> {
+    let saved = by.with(|at, _| Bytes::new(at, name.bytes()))?;
+    *slot = Some(LastStep {
+        parent: parent.clone(),
+        name: saved,
+    });
+    Ok(())
+}
+
+fn walk_inner<S: Sys>(
+    by: &mut impl Loader<S>,
+    mounts: &Mounts<S>,
+    from: Location<S>,
+    path: &Path<S>,
+    last: Last,
+    step: Option<&mut Option<LastStep<S>>>,
 ) -> Result<Found<S>, WalkEnd> {
     let Location { root, folder } = from;
     let place = if path.is_absolute() {
@@ -270,6 +375,7 @@ pub(crate) fn walk<S: Sys>(
         last,
         links: 0,
         wants: Wants::Anything,
+        step,
     };
     by.with(|at, _| walk.goes_by(at, Words::Path(path)))?;
     let end = walk.goes_on(by)?;
@@ -306,6 +412,7 @@ struct Walk<'p, 'm, S: Sys> {
     links: u32,
     /// What the text said whose end is the end of the way.
     wants: Wants,
+    step: Option<&'m mut Option<LastStep<S>>>,
 }
 /// What is left of a text.
 struct Left<'p, S: Sys> {
@@ -426,6 +533,9 @@ impl<'p, S: Sys> Walk<'p, '_, S> {
                     self.passes(behind);
                     return Ok(One::End(End::Nothing));
                 }
+                if is_last && let Some(slot) = self.step.as_deref_mut() {
+                    record_last_step(by, slot, &self.here.place, name)?;
+                }
                 place
             }
         };
@@ -477,7 +587,19 @@ impl<'p, S: Sys> Walk<'p, '_, S> {
         if wrong!(ALinksSlashIsForgotten) {
             self.wants = Wants::Anything
         }
-        let way = link.target_by(by)?;
+        let way = link.target_by(by).map_err(|why| match why {
+            FileEnd::Gone => WalkEnd::Refused(Errno::ENOENT),
+            FileEnd::Denied => WalkEnd::Refused(Errno::EACCES),
+            FileEnd::TooLong => WalkEnd::Refused(Errno::ENAMETOOLONG),
+            other @ (FileEnd::Ended(_)
+            | FileEnd::NoMemory
+            | FileEnd::Damaged
+            | FileEnd::OtherKind
+            | FileEnd::Perm) => WalkEnd::File(other),
+        })?;
+        if let Some(slot) = self.step.as_deref_mut() {
+            *slot = None;
+        }
         if way.starts_with(b"/") {
             let mut root = self.root.clone();
             if wrong!(AnAbsoluteLinkLeaves) {
@@ -606,7 +728,9 @@ pub(crate) fn way_to<S: Sys>(
         | FileEnd::NoMemory
         | FileEnd::Damaged
         | FileEnd::OtherKind
-        | FileEnd::Perm) => WalkEnd::File(other),
+        | FileEnd::Perm
+        | FileEnd::Denied
+        | FileEnd::TooLong) => WalkEnd::File(other),
     })?;
     // It climbs from folder to folder, so this grows from the end to the front.
     let (mut here, mut way) = (folder, Array::new());
@@ -618,7 +742,9 @@ pub(crate) fn way_to<S: Sys>(
             | FileEnd::NoMemory
             | FileEnd::Damaged
             | FileEnd::OtherKind
-            | FileEnd::Perm) => WalkEnd::File(other),
+            | FileEnd::Perm
+            | FileEnd::Denied
+            | FileEnd::TooLong) => WalkEnd::File(other),
         })?;
         let Some(Called { above, name }) = above else {
             break;
