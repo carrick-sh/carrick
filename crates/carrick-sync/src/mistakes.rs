@@ -550,6 +550,12 @@ carrick_wire::mistakes! {
     /// Not in this crate: a timer that was set again takes a late call for the new time.
     TrustsALateCall => ["carrick-sync model::objects::many::object_timer_set_again_as_it_fires"
         says "it fired at 5 for 9"];
+    /// Whoever sets a timer knows only of its own clock, and the timer still stands at another one.
+    ATimerIsSetWhereItStands => ["carrick-sync model::objects::many::object_timer_moves_to_another_clock"
+        says "O2: a node was enrolled twice"];
+    /// Whoever stops a timer looks for it at its own CPU's clock.
+    ATimerLeavesThisCpusClock => ["carrick-sync model::objects::many::object_timer_moves_to_another_clock"
+        says "O4: a node waits at another address than this gate's"];
     /// It reads a counter itself. So the call for its old time tells of the new one, which nobody has noted.
     ATimerLooksForItself => ["carrick-sync model::objects::many::object_timer_set_again_as_its_counter_goes_on"
         says "a timer says that its time is over, and nobody has noted it"];

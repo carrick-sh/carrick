@@ -4,9 +4,9 @@
 //! difference: the numbers, the order of `clone`'s arguments, `struct stat`, a few flags of an open file, and how long a
 //! stack for signals has to be.
 use crate::{
-    AltstackBounds, AltstackRestoreCheck, ClockTicks, Errno, EventArm, EventRecord, EventX86, Fd,
-    FileInfo, Gives, Group, HandlerEntry, Pid, Position, RestorerPolicy, Seconds, Session, SigCode,
-    Signal, StatArm, StatX86, Tid, TimerSlack, frame,
+    AlarmLeft, AltstackBounds, AltstackRestoreCheck, ClockTicks, Errno, EventArm, EventRecord,
+    EventX86, Fd, FileInfo, Gives, Group, HandlerEntry, Pid, Position, RestorerPolicy, Seconds,
+    Session, SigCode, Signal, StatArm, StatX86, Tid, TimerSlack, frame,
 };
 use carrick_arch::UserVa;
 use carrick_wire::{low_half, wrong};
@@ -780,6 +780,11 @@ impl From<ByteCount> for Answer {
 impl From<()> for Answer {
     fn from((): ()) -> Self {
         Answer::number(0)
+    }
+}
+impl From<AlarmLeft> for Answer {
+    fn from(left: AlarmLeft) -> Self {
+        Answer::number(left.0)
     }
 }
 /// What rt_sigtimedwait(2) has taken.

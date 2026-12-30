@@ -1075,6 +1075,8 @@ The counts beyond slice 2 are my predictions. The builder who first measures one
 
 **Slices 6 to 8. Files, terminals and packages, network.** Scratch counts for its container. It has a byte limit if somebody sets one, answers ENOSPC there, and tells `statfs` the truth (4.11). Slice 8 needs about 2 GiB of guest RAM. The guest sees a made-up DNS server address, and the host side sends those queries to its real one. *Must pass:* 6: rows 9, 25, 27, trace 5. 7: rows 26 and 28, N10. 8: rows 23 and 29, S8, N11, N12. *Parallel:* the lanes of section 8. *Stop if* a family needs a second owner, a shim or a retry, or a mechanism this design doesn't have.
 
+**The network inside the machine comes earlier than slice 8** (owner, 2026-12-30): right after a container's files can be written. It is loopback, ports, listeners and streams with two directions between programs in the machine, all in the guest kernel (`carrick-net`), and it never asks the host. Web servers with their client beside them need it, so do Go's network tests on Linux and Node's own tests on Windows. Slice 8 keeps what crosses to the host: connections to and from outside, published ports, DNS and downloads. Rows and stress tests that need only the inner part may close with it. The order of the first proof doesn't change otherwise.
+
 ### The soft engines
 
 **They count only when their CPUs run in parallel** (charter decision 5). Each engine has a builder of its own: x86-64 from slice 1 on, arm64 as soon as 1.7a has landed. Section 8 says what they own.
