@@ -50,7 +50,7 @@ pub(crate) fn rt_sigtimedwait<S: Sys>(
     let (process, thread) = (cx.process(), cx.thread());
     let current = &cx.me;
     let looks = |at: &mut At<'_, Top>, its_time| {
-        (me.signals()).looks_for_one_of(at, set, its_time, process, thread)
+        (me.signals()).looks_for_one_of(at, set, its_time, process, thread, kernel)
     };
     let sleeps = |at: &mut At<'_, Top>| {
         let until = if wrong!(ItsTimeBeginsAnew) {

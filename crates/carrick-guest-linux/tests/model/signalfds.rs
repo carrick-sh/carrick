@@ -8,7 +8,7 @@ use super::{
     machine::{beside, join_all},
     news::{News, Watches},
     platform::{Loom, top, whole},
-    signal::{Nth, To},
+    signal::{ItsTimer, Nth, To},
     wrong,
 };
 use carrick_kernel::Cx;
@@ -41,9 +41,14 @@ fn reads<const SHIPS: bool>(
             signals.has_news(&mut cx.at, new)
         }
     };
+    let kernel = cx.kernel();
+    let timer = ItsTimer {
+        kernel,
+        member: its.member(),
+    };
     loop {
         let (got, before) = news.looks(&mut cx.at, watches, |at, set| {
-            signals.takes_one_of(at, Nth::FIRST, set)
+            signals.takes_one_of(at, Nth::FIRST, set, &timer)
         });
         if let Some((signal, _)) = got {
             return signal;
@@ -98,9 +103,14 @@ fn somebody_else_takes_it<const SHIPS: bool>() {
         holds_back(cx, its, ONE);
         let took = Rc::new(Cell::new(false));
         let (member, takes) = (its.member().clone(), took.clone());
+        let kernel = cx.kernel();
         beside::<SHIPS>(move || {
             sends(&member, ONE);
-            let its = (member.signals).takes_one_of(&mut top(), Nth::FIRST, ONE.into());
+            let timer = ItsTimer {
+                kernel,
+                member: &member,
+            };
+            let its = (member.signals).takes_one_of(&mut top(), Nth::FIRST, ONE.into(), &timer);
             if its.is_some() {
                 takes.set(true);
                 sends(&member, ONE)

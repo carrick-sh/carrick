@@ -2,7 +2,7 @@
 //! of a page that one may only read. `half_there` asks real Linux about each of these, and on arm64 only about those that are whole there
 //! too.
 use crate::{
-    ChildTid, ControlNumber, CpuMask, CpuNumber, FdBits, FdWord, Gid, InAnInt, InMemory,
+    ChildTid, ControlNumber, CpuMask, CpuNumber, FdBits, FdWord, Gid, InAnInt, InMemory, ItimerVal,
     NodeNumber, ParentTid, PollEvents, Rlimit, RseqCpus, RseqPlace, Rusage, Seconds, SigAction,
     SigChild, SigInfo, SigStack, SigWhat, SignalSet, StatArm, StatX86, Statfs, Statx, Sysinfo,
     ThreadName, TimeSpec, TimeVal, TimeZone, Tms, Utsname, WaitStatus, Word,
@@ -28,7 +28,7 @@ macro_rules! gives {
     )*)*};
 }
 gives! {
-    u8: [FdWord; 2] CpuMask InMemory Rlimit Rusage SigAction SigInfo SigStack SignalSet StatArm StatX86 Statfs Statx Sysinfo ThreadName TimeSpec
+    u8: [FdWord; 2] CpuMask InMemory ItimerVal Rlimit Rusage SigAction SigInfo SigStack SignalSet StatArm StatX86 Statfs Statx Sysinfo ThreadName TimeSpec
         TimeZone Tms Utsname;
     u16: PollEvents;
     u32: ChildTid [Gid; 1] ControlNumber CpuNumber FdWord InAnInt NodeNumber ParentTid RseqPlace SigChild SigWhat WaitStatus;

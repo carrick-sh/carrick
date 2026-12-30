@@ -11,7 +11,7 @@ use super::{
         nothing_is_left, run_all, run_the_first, start, starts_with, waits_until, waits_until_told,
     },
     platform::{Loom, top},
-    signal::{Next, Nth, To},
+    signal::{ItsTimer, Next, Nth, To},
 };
 use carrick_arch::Pages;
 use carrick_kernel::*;
@@ -416,9 +416,13 @@ impl<S: Sys> ThreadRole<S> for Its<S> {
     fn attention(&self, cx: &mut Cx<'_, S>, _: Alerts) {
         let (nth, member) = (self.called.nth(), &self.member);
         // Whoever is killed goes, and so does one whose signal ends the process.
+        let its = ItsTimer {
+            kernel: cx.kernel(),
+            member,
+        };
         let looks = |at: &mut At<'_, Top>, process: &Process<S>, _: &Thread<S>| match member
             .signals
-            .takes(at, nth, process)
+            .takes(at, nth, process, &its)
         {
             Next::Nothing | Next::Ends(_) | Next::Runs(_) => Look::Got(()),
             Next::Stops => Look::Stops,
