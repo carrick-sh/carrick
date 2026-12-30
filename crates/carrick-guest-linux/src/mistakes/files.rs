@@ -40,6 +40,17 @@ carrick_wire::mistakes! {
         says "a wait takes them in the order"];
     /// A process stops in the middle of a `poll` and goes on, and the time of the call begins anew.
     AStopGivesAPollItsTimeAgain => ["carrick-ladder poll_lists::a_stop_leaves_the_time_of_a_poll_as_it_was" says "a tick too late"];
+    /// A process stops in the middle of a `ppoll`, and the time of the call goes on meanwhile, as that of a `poll` does.
+    ATimeGoesOnInAStop => ["carrick-ladder poll_lists::a_stop_holds_up_the_time_of_a_ppoll" says "too early"];
+    /// The same for `select`. Only `ppoll` and `pselect6` stand still with their process.
+    ASelectsTimeGoesOnInAStop => ["carrick-ladder selects::a_stop_holds_up_the_time_of_a_select" says "too early"];
+    /// A `ppoll` without a time goes on behind a stop with the mask of the call, and isn't made again.
+    OnlyATimeStandsStill => ["carrick-ladder cuts::a_stop_gives_a_signal_to_a_call_that_holds_it_back" says "nobody has come to place 1"];
+    /// A handler ends a `ppoll` whose process stood meanwhile, and what is left of the time is measured only then.
+    AHandlersStopCounts => ["carrick-ladder poll_lists::a_stop_holds_up_the_time_of_a_ppoll" says "how the parent ended"];
+    /// A `ppoll` can't write what is left of its time, and is made again behind a stop all the same.
+    ACallBegunAgainHasItsWholeTime => [
+        "carrick-ladder selects::a_time_that_nobody_may_write_ends_a_call_behind_a_stop" says "ppoll: how the parent ended"];
     /// `ppoll` says that all of its time is left, however long it slept.
     APollSaysItsWholeTime => ["carrick-ladder poll_lists::a_wake_leaves_the_time_as_it_was"
         says "how the parent ended"];

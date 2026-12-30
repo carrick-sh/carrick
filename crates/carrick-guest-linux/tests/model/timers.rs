@@ -12,7 +12,7 @@ use super::{
 use carrick_kernel::Cx;
 use carrick_linux_abi::{Interval, SigAction, Signal, Whom};
 use carrick_mem::Ref;
-use carrick_sync::{Counts, Platform, Ticks};
+use carrick_sync::{Platform, Ticks, WhichWork};
 use core::{any::Any, cell::Cell, time::Duration};
 use std::sync::{Arc, Mutex};
 
@@ -234,7 +234,7 @@ fn sets_by_work<const SHIPS: bool>(
         left: Duration::from_secs(left),
     };
     let its = ItsWork { kernel, process };
-    let before = AtWork::sets(&at_work, &mut top(), &its, Counts::All, new);
+    let before = AtWork::sets(&at_work, &mut top(), &its, WhichWork::All, new);
     (at_work, before)
 }
 /// It waits until 5 seconds are used, and then every second, and they are used. The second CPU sets it to 50 more meanwhile. A ring that comes late

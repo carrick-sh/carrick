@@ -3,13 +3,15 @@
 //! `wait4`, `kill` and exit run, and only what is around it is the model's.
 use super::{
     about::Memory,
-    linux_family::{self, Called, Families, Found, Got, Look, Member, NotNow, Unborn, Wants},
+    linux_family::{
+        self, Called, Families, Found, Got, HasStood, Look, Member, NotNow, Unborn, Wants,
+    },
     machine::{
         beside, first_program, has_been_told, has_come_to, join_all, join_the_last, kernel,
         nothing_is_left, run_all, run_the_first, start, starts_with, waits_until, waits_until_told,
     },
     platform::{Loom, top},
-    signal::{ItsTimer, Next, Nth, SIGNAL, To},
+    signal::{ItsTimer, Next, Nth, To},
 };
 use carrick_arch::Pages;
 use carrick_kernel::*;
@@ -79,6 +81,8 @@ std::thread_local! {
     pub static LEAVES_ONCE_TOLD: Cell<Option<u32>> = const { Cell::new(None) };
     /// One that isn't the first leaves by itself. It says so with the first step, and goes on as somebody has made the second one.
     pub static LEAVES_AFTER: Cell<Option<(u32, u32)>> = const { Cell::new(None) };
+    /// A thread has heard on its way out that it stood.
+    pub static HAS_STOOD: Cell<bool> = const { Cell::new(false) };
 }
 /// Whoever ends in `f` does everything but the last part.
 pub fn put_off(f: impl FnOnce()) -> Vec<Leaves> {
@@ -412,21 +416,22 @@ impl<S: Sys> ThreadRole<S> for Its<S> {
     fn attention(&self, cx: &mut Cx<'_, S>, _: Alerts) {
         let (nth, member) = (self.called.nth(), &self.member);
         // Whoever is killed goes, and so does one whose signal ends the process.
-        let _ = cx.stands_still(SIGNAL, |cx| {
-            let process = cx.process();
-            let its = ItsTimer {
-                kernel: cx.kernel(),
-                member,
-            };
-            member.looks(&mut cx.at, nth, |at| {
-                match member.signals.takes(at, nth, process, &its) {
-                    Next::Nothing | Next::Ends(_) | Next::Runs(_) => Look::Got(()),
-                    Next::Stops => Look::Stops,
-                    Next::HasToStand => Look::HasToStand,
-                    Next::Stands => Look::Stands,
-                }
-            })
-        });
+        let its = ItsTimer {
+            kernel: cx.kernel(),
+            member,
+        };
+        let looks = |at: &mut At<'_, Top>, process: &Process<S>, _: &Thread<S>| match member
+            .signals
+            .takes(at, nth, process, &its)
+        {
+            Next::Nothing | Next::Ends(_) | Next::Runs(_) => Look::Got(()),
+            Next::Stops => Look::Stops,
+            Next::HasToStand => Look::HasToStand,
+            Next::Stands => Look::Stands,
+        };
+        if let Ok(((), HasStood::Yes)) = member.stands_or_goes_on(cx, nth, looks) {
+            HAS_STOOD.set(true)
+        }
     }
     /// As `ending` in `linux.rs`.
     fn ending(&self, exiting: &mut Exiting<'_, S>) {

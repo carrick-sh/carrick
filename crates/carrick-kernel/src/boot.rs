@@ -20,8 +20,8 @@ use crate::{
 use carrick_arch::{Arch, CpuId, Frame, Gpa, KernelStack, PAGE, Ticks};
 use carrick_mem::{Memory, PocketSize, Pool, Pooled, Ref, Sys, TakeError};
 use carrick_sync::{
-    Apart, AskFor, At, ChangeL, Counts, CpuL, Current, Drain, Gate, Law, Level, Locked, MembersL,
-    ObjectL, SpinLock, TimerL, Top,
+    Apart, AskFor, At, ChangeL, CpuL, Current, Drain, Gate, Law, Level, Locked, MembersL, ObjectL,
+    SpinLock, TimerL, Top, WhichWork,
 };
 use carrick_wire::{
     BootRecord, Count, CrashRecord, KERNEL_NEEDS, MAX_CPUS, Out, Seed, SlotTable, ThreadMap,
@@ -82,6 +82,14 @@ pub fn run_with<A: Arch>(
     first: First<Real<A>>,
     quiet: Quiet<Real<A>>,
 ) -> ! {
+    // Each stream has one of these for as long as the host has it open. With a few bytes more it would take 1,024, and so many streams would
+    // no longer fit into a machine's memory.
+    const {
+        check(
+            Pool::<Channel<Real<A>>>::EACH_LISTED <= 512,
+            "a stream takes at most 512 bytes beside its buffer",
+        )
+    };
     let home = Home::<A>::at(record).as_ptr();
     // SAFETY: the leaf calls this once on each CPU. In fresh RAM, `ready` is 0.
     let ready = unsafe { &(*home).ready };
@@ -190,7 +198,7 @@ pub(crate) struct Scheduler<S: Sys> {
     pub(crate) usage_here: fn() -> Usage,
     pub(crate) last_usage: fn(&Account, &mut At<'_, Drain>) -> Usage,
     /// See [`bells::sets`](crate::bells::sets).
-    pub(crate) sets_goal: fn(&Account, Counts, AskFor, &mut At<'_, TimerL>),
+    pub(crate) sets_goal: fn(&Account, WhichWork, AskFor, &mut At<'_, TimerL>),
     #[cfg(carrick_planted)]
     pub(crate) turns_for_nothing: fn(&mut At<'_, Top>, u32),
     pub(crate) hurry: fn(&S::Seat, &mut At<'_, MembersL>),

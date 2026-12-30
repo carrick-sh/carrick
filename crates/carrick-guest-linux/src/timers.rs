@@ -12,7 +12,7 @@ use crate::{
 use carrick_kernel::Cx;
 use carrick_linux_abi::{AlarmIn, AlarmLeft, Answer, Errno, Interval, IntervalTimer, ItimerVal};
 use carrick_mem::Sys;
-use carrick_sync::Counts;
+use carrick_sync::WhichWork;
 use core::time::Duration;
 
 arguments! {
@@ -62,8 +62,8 @@ pub(crate) fn setitimer<S: Sys>(
             let kernel = cx.kernel();
             me.signals().sets_real_timer(&mut cx.at, kernel, new)
         }
-        IntervalTimer::Virtual => sets_by_work(cx, me, Counts::Program, new)?,
-        IntervalTimer::Prof => sets_by_work(cx, me, Counts::All, new)?,
+        IntervalTimer::Virtual => sets_by_work(cx, me, WhichWork::Program, new)?,
+        IntervalTimer::Prof => sets_by_work(cx, me, WhichWork::All, new)?,
     };
     if let Some(old) = old.read() {
         old.put(cx, before.into())?
@@ -74,7 +74,7 @@ pub(crate) fn setitimer<S: Sys>(
 fn sets_by_work<S: Sys>(
     cx: &mut Cx<'_, S>,
     me: &LinuxThread<S>,
-    of: Counts,
+    of: WhichWork,
     new: Interval,
 ) -> Result<Interval, Early> {
     let at_work = match me.signals().at_work(&mut cx.at) {
@@ -89,7 +89,7 @@ fn sets_by_work<S: Sys>(
     let its = its_work(cx);
     Ok(AtWork::sets(&at_work, &mut cx.at, &its, of, new))
 }
-fn asks_by_work<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>, of: Counts) -> Interval {
+fn asks_by_work<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>, of: WhichWork) -> Interval {
     let its = its_work(cx);
     let at_work = me.signals().at_work(&mut cx.at);
     at_work.map_or_else(Interval::default, |at_work| {
@@ -114,8 +114,8 @@ pub(crate) fn getitimer<S: Sys>(
             let kernel = cx.kernel();
             me.signals().real_timer(&mut cx.at, kernel)
         }
-        IntervalTimer::Virtual => asks_by_work(cx, me, Counts::Program),
-        IntervalTimer::Prof => asks_by_work(cx, me, Counts::All),
+        IntervalTimer::Virtual => asks_by_work(cx, me, WhichWork::Program),
+        IntervalTimer::Prof => asks_by_work(cx, me, WhichWork::All),
     };
     Ok(to.read().put(cx, now.into())?)
 }

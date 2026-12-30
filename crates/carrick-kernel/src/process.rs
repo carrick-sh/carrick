@@ -13,8 +13,8 @@ use carrick_mem::{
     gives_soon,
 };
 use carrick_sync::{
-    At, ContainerL, Counts, Current, Drain, Ended, Gate, Killed, Level, Locked, MembersL, Meter,
-    Node, ObjectL, Observer, Spin, State, Ticks, TimerL, Top, Until,
+    At, ContainerL, Current, Drain, Ended, Gate, Killed, Level, Locked, MembersL, Meter, Node,
+    ObjectL, Observer, Spin, State, Ticks, TimerL, Top, Until, WhichWork,
 };
 use carrick_wire::{Count, End, How, Noted, PersonalityName, StartError, check, must, stop, wrong};
 
@@ -141,7 +141,12 @@ impl<S: Sys> Process<S> {
     }
     /// The node of [`Kernel::enrol_for`] waits for nothing afterwards. Whoever ends a process takes all of them off before its last thread has
     /// gone: the gate goes with the process.
-    pub fn forgets<H: Level>(&self, at: &mut At<'_, H>, of: Counts, node: &Node<Meter, TimerL, S>) {
+    pub fn forgets<H: Level>(
+        &self,
+        at: &mut At<'_, H>,
+        of: WhichWork,
+        node: &Node<Meter, TimerL, S>,
+    ) {
         let _it_was_too_late = self.bells.gate(of).withdraw(at, node);
     }
     /// Anyone who has a `Ref` may. The first one wins, and its code is 0.
@@ -659,7 +664,7 @@ impl<S: Sys> Kernel<S> {
         process: &Process<S>,
         owner: &O::Ref,
         node: fn(&O) -> &Node<Meter, TimerL, S>,
-        of: Counts,
+        of: WhichWork,
         when: Ticks,
     ) {
         let ask = process

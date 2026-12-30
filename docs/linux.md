@@ -273,7 +273,7 @@ These work, within the limits that are named, and on both CPUs unless it says ot
 
 - **`getitimer`:** All of it.
 
-- **`setitimer`:** `ITIMER_REAL`, and SIGALRM comes. The timer goes on through `execve`, and a child hasn't got it. One that comes again and again stands still once it has rung. It goes on once somebody takes the process's SIGALRM from where it waits: a handler, `rt_sigtimedwait`, or a thread that lets it through although it's ignored. If it was ignored as it came, or `sigaction` has thrown it away, there is nothing to take, and the timer stands still. It goes on in its old beat, without the times that have gone by, as on Linux *(record: `getitimer_again`)*. `ITIMER_VIRTUAL` and `ITIMER_PROF` go by the time that all threads of a process have worked, bring SIGVTALRM and SIGPROF, and never wait for a handler *(record: `itimer_prof_threads`)*. The first one that a process sets can say ENOMEM: see "Different on purpose".
+- **`setitimer`:** `ITIMER_REAL`, and SIGALRM comes. The timer goes on through `execve`, and a child hasn't got it. One that comes again and again stands still once it has rung. It goes on once somebody takes the process's SIGALRM from where it waits: a handler, `rt_sigtimedwait`, or a thread that lets it through although it's ignored. If it was ignored as it came, or `sigaction` has thrown it away, there is nothing to take, and the timer stands still. It goes on in its old beat, without the times that have gone by, as on Linux *(record: `getitimer_again`)*. One case is different, as far as we know: if another thread lets an ignored SIGALRM go by, because the one that held it back no longer takes it, the timer stands still. `ITIMER_VIRTUAL` and `ITIMER_PROF` go by the time that all threads of a process have worked, bring SIGVTALRM and SIGPROF, and never wait for a handler *(record: `itimer_prof_threads`)*. The first one that a process sets can say ENOMEM: see "Different on purpose".
 
 - **`restart_syscall`:** EINTR, which Linux says to whoever calls it without a reason.
 
@@ -731,6 +731,10 @@ at any time, and so may the store's `clean_up`: a machine that has the file keep
   It says `POLLIN`, and `POLLHUP` only once they are read. Linux says both at once if nobody can write any more. So a `poll` that asks for no bytes would wait for an end that nobody hears of, and it answers ENOSYS.
   *Why:* Nobody asks the host for more before a program wants it. What nobody wants, somebody else may still read.
 
+- **Who hears first of a pipe, if more than 64 lines of `poll` wait for it.**
+  Up to 64 are told in the order in which they came. If there are more, and somebody comes while they are being told, that one may hear before some who were there first.
+  *Why:* The kernel tells 64 at a time, and lets others go on in between. poll(2) promises no order.
+
 - **`FIONREAD` before the first `read` of an input.**
   It says 0, although somebody may have written already. From then on the bytes are on their way, and the next time it counts them. `poll` with time 0 is the same. On Linux both know at once what is in a pipe.
   *Why:* Nobody asks the host for bytes before a program wants some.
@@ -876,18 +880,12 @@ Nobody has chosen these for good. Don't rely on them.
   After a mistake about memory, the two lowest bits of the syndrome in a handler's context say that. For a page of the program's own the number can be another one than on Linux. There it isn't the same each time either: in one run of a program, Linux 7.0 said 0, 1 and 3 for the same kind of mistake.
   *Why:* On carrick it's the level at which carrick's own tables end. It depends on which tables a kernel has filled by then, and each does that in its own time.
 
-- **A signal that stops a process whose group is orphaned.**
-  SIGTSTP, SIGTTIN and SIGTTOU stop it, as SIGSTOP does. On Linux they do nothing there. And if a group becomes orphaned while one of its processes stands, nobody gets SIGHUP and SIGCONT for that *(record: `orphaned_group`)*.
-
 - **What a child has used that has stopped or goes on.**
   `wait4` and `waitid` have the news, and every number in the `rusage` is 0. The man page promises what the child has used so far. Once it has ended, all of it is there.
 
-- **A call in which a thread stands.**
-  Once the process goes on, the call waits on. Whether each call then ends as on Linux, such as `rt_sigsuspend` and `ppoll` with a signal that came meanwhile, hasn't been compared yet.
-
-- **The time of a `ppoll` whose process stands.**
-  It goes on, as that of a `poll` does. On Linux the time of `poll` goes on, and that of `ppoll` and `select` stands still with the process: with 1,000 ms for the call and a stop of 600 ms, `poll` came back after 1,000 ms and `ppoll` after 1,600 *(asked in Docker on 6.12, no record)*.
-  *Why:* Nobody has written it yet.
+- **What a call writes as its process stands.**
+  A sleep and a `ppoll` write how much time is left at each stop, and the numbers are the same as on Linux *(record: `stopmatrix-clocks`, `stopmatrix-edges`)*. But they write once the process goes on, and Linux writes before it stands. Only another process that shares that memory can see it, and only while the stop lasts.
+  *Why:* So a call writes in one place, whether a stop or a handler has ended its wait.
 
 - **The last word of a thread that is killed** can be missing.
   Its word becomes 0 as it ends, as on Linux. But if the CPU doesn't have the page yet, somebody who has been killed doesn't wait for it. That can only show in memory that another process has too, because a kill ends all threads.

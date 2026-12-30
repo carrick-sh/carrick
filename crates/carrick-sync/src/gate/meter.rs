@@ -8,7 +8,7 @@ use core::{cmp::Ordering, fmt};
 
 /// Whose time a [`Meter`] counts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Counts {
+pub enum WhichWork {
     /// All that a process has used.
     All,
     /// Only its programs' own instructions.
@@ -17,7 +17,7 @@ pub enum Counts {
 /// So much has been used, and somebody waited for that.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Rang {
-    pub of: Counts,
+    pub of: WhichWork,
     pub used: Ticks,
 }
 /// How much has been used, as the last look has said.
@@ -48,7 +48,7 @@ pub type Meters<P> = Gate<Meter, TimerL, P>;
 pub struct AskFor(pub Ticks);
 impl<P: Platform> Meters<P> {
     /// Nothing has been used yet.
-    pub fn of(of: Counts) -> Self {
+    pub fn of(of: WhichWork) -> Self {
         Gate::new(Meter(Rang { of, used: Ticks(0) }))
     }
     /// The owner hears once so much has been used. As with a [`Timer`](crate::Timer), it has a lock around each call here, and a call for an old

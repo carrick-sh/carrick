@@ -14,7 +14,7 @@ use crate::{
     worked::{Account, Used},
 };
 use carrick_mem::Sys;
-use carrick_sync::{AskFor, At, Counts, Level, Meters, Platform};
+use carrick_sync::{AskFor, At, Level, Meters, Platform, WhichWork};
 use carrick_wire::{CpuId, Ticks, wrong};
 use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
@@ -32,10 +32,10 @@ impl Goals {
             program: AtomicU64::new(Self::NONE),
         }
     }
-    fn of(&self, of: Counts) -> &AtomicU64 {
+    fn of(&self, of: WhichWork) -> &AtomicU64 {
         match of {
-            Counts::All => &self.all,
-            Counts::Program => &self.program,
+            WhichWork::All => &self.all,
+            WhichWork::Program => &self.program,
         }
     }
     /// Whether there is one, for a CPU that has no lock. If it was set before the hold in which the CPU got its thread, this sees it. If it was set
@@ -45,12 +45,12 @@ impl Goals {
             .iter()
             .any(|goal| goal.load(Relaxed) != Self::NONE)
     }
-    pub(crate) fn at(&self, of: Counts) -> Option<Ticks> {
+    pub(crate) fn at(&self, of: WhichWork) -> Option<Ticks> {
         let goal = self.of(of).load(Relaxed);
         (goal != Self::NONE).then_some(Ticks(goal))
     }
     /// It's this from now on, or stays at what is earlier. True if that has changed it.
-    fn is_by(&self, of: Counts, Ticks(when): Ticks) -> bool {
+    fn is_by(&self, of: WhichWork, Ticks(when): Ticks) -> bool {
         let goal = self.of(of);
         let changes = when < goal.load(Relaxed) || wrong!(TheLastGoalCounts);
         if changes {
@@ -59,7 +59,7 @@ impl Goals {
         changes
     }
     /// If so much is enough for it, there is none from now on. So only one CPU rings.
-    fn takes(&self, of: Counts, used: Ticks) -> Option<Ticks> {
+    fn takes(&self, of: WhichWork, used: Ticks) -> Option<Ticks> {
         self.at(of).filter(|goal| *goal <= used)?;
         if wrong!(EachCpuRings) {
             return Some(used);
@@ -82,7 +82,7 @@ struct Look {
 }
 impl RunQueue {
     /// The goal is this time or an earlier one. These CPUs run the process, and have to look.
-    fn sets_goal(&self, account: &Account, of: Counts, AskFor(when): AskFor) -> CpuSet {
+    fn sets_goal(&self, account: &Account, of: WhichWork, AskFor(when): AskFor) -> CpuSet {
         if account.goals.is_by(of, when) {
             account.on()
         } else {
@@ -93,11 +93,11 @@ impl RunQueue {
         let Used { program, kernel } = self.usage(account, &clock).time;
         let all = Used { program, kernel }.all();
         Look {
-            all: account.goals.takes(Counts::All, all),
-            program: account.goals.takes(Counts::Program, program),
+            all: account.goals.takes(WhichWork::All, all),
+            program: account.goals.takes(WhichWork::Program, program),
             again: self.looks_again(
                 account,
-                [(Counts::All, all), (Counts::Program, program)],
+                [(WhichWork::All, all), (WhichWork::Program, program)],
                 least,
                 clock(),
             ),
@@ -107,7 +107,7 @@ impl RunQueue {
     fn looks_again(
         &self,
         account: &Account,
-        used: [(Counts, Ticks); 2],
+        used: [(WhichWork, Ticks); 2],
         least: Ticks,
         Ticks(now): Ticks,
     ) -> Option<Ticks> {
@@ -140,7 +140,7 @@ pub(crate) fn sets<H: Level>(
     at: &mut At<'_, H>,
     ropes: &impl Ropes,
     account: &Account,
-    of: Counts,
+    of: WhichWork,
     ask: AskFor,
 ) {
     let on = ropes.queue(at, |queue| queue.sets_goal(account, of, ask));
@@ -156,8 +156,8 @@ pub(crate) struct Bells<P: Platform> {
 impl<P: Platform> Bells<P> {
     pub(crate) fn new() -> Self {
         Bells {
-            all: Meters::of(Counts::All),
-            program: Meters::of(Counts::Program),
+            all: Meters::of(WhichWork::All),
+            program: Meters::of(WhichWork::Program),
         }
     }
     /// Everybody who waits here waits rightly, while no thread works. And nobody will ever ring for them by himself, so a machine where nobody
@@ -170,10 +170,10 @@ impl<P: Platform> Bells<P> {
             .iter()
             .try_for_each(|gate| idle.look_at_all(gate))
     }
-    pub(crate) fn gate(&self, of: Counts) -> &Meters<P> {
+    pub(crate) fn gate(&self, of: WhichWork) -> &Meters<P> {
         match of {
-            Counts::All => &self.all,
-            Counts::Program => &self.program,
+            WhichWork::All => &self.all,
+            WhichWork::Program => &self.program,
         }
     }
     /// For a CPU that has a thread of this process: rings if it's time, and says when to look again.
@@ -187,7 +187,10 @@ impl<P: Platform> Bells<P> {
     ) -> Option<Ticks> {
         let least = ropes.least();
         let look = ropes.queue(at, |queue| queue.looks(account, least, || ropes.now()));
-        for (of, used) in [(Counts::All, look.all), (Counts::Program, look.program)] {
+        for (of, used) in [
+            (WhichWork::All, look.all),
+            (WhichWork::Program, look.program),
+        ] {
             let Some(used) = used else { continue };
             let next = self.gate(of).has_used(at, used);
             #[cfg(carrick_planted)]
@@ -242,7 +245,7 @@ mod tests {
         takes(&mut queue, 0);
         assert!(
             queue
-                .sets_goal(account, Counts::All, AskFor(Ticks(100)))
+                .sets_goal(account, WhichWork::All, AskFor(Ticks(100)))
                 .has(CpuId(0))
         );
         let mut next = queue.looks(account, Ticks(1), clock).again;
