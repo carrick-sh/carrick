@@ -25,6 +25,7 @@ mod arm64_cpu;
 mod call;
 mod clock;
 mod clone;
+mod epoll;
 mod errno;
 mod eventfd;
 mod fd;
@@ -68,6 +69,10 @@ pub use clock::{ClockId, CpuClock, CpuTime, Seconds, SleepTime, TimeVal, TimeZon
 pub use clone::{
     Asked, ChildStack, ChosenTid, ChosenTids, CloneFlags, CloneRecord, CloneRecordLen, Makes,
     NotAsked,
+};
+pub use epoll::{
+    EpollAsks, EpollChange, EpollEvent, EpollEvents, EpollFlags, EpollRoom, EpollSize, Event,
+    EventArm, EventRecord, EventX86, TellsAgain,
 };
 pub use errno::{Errno, Refusal, or};
 pub use eventfd::{EventCount, EventFdFlags, FirstCount};

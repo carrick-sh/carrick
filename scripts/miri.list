@@ -47,6 +47,7 @@ carrick-ladder last_count the_last_owner_sees_what_the_others_did
 carrick-ladder last_count the_last_ref_sees_what_the_others_did
 
 [memory-1] -Zmiri-ignore-leaks
+carrick-ladder fake_lookout an_entry_goes_in_each_order
 carrick-ladder fake_memory a_heap_that_doesnt_add_up_is_named
 carrick-ladder fake_memory a_killer_finds_whoever_stays
 carrick-ladder fake_memory a_map_keeps_its_order
