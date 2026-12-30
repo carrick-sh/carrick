@@ -2,6 +2,7 @@
 use crate::{
     LinuxRegs,
     about::{self, About, OfTheMemory},
+    counter::Counters,
     descriptors::{Closing, OpenFile},
     door,
     epoll::{self, Sets},
@@ -38,19 +39,22 @@ pub struct Linux<S: Sys> {
     pub(crate) pipes: Pipes<S>,
     futexes: Futexes<S>,
     pub(crate) sets: Lookouts<Sets, S>,
+    pub(crate) counters: Counters<S>,
 }
 impl<S: Sys> Linux<S> {
     pub fn new(kinds: &Kinds<S>, at: &mut At<'_, Top>) -> Result<Self, TakeError> {
         Ok(Linux::with(
             Futexes::new(kinds, at)?,
             epoll::all_sets(kinds, at)?,
+            Counters::new(kinds.rests()),
         ))
     }
     /// All but its futexes is there without memory.
-    fn with(futexes: Futexes<S>, sets: Lookouts<Sets, S>) -> Self {
+    fn with(futexes: Futexes<S>, sets: Lookouts<Sets, S>, counters: Counters<S>) -> Self {
         Linux {
             futexes,
             sets,
+            counters,
             families: Families::new(),
             threads: Pool::new::<S>(),
             processes: Pool::new::<S>(),

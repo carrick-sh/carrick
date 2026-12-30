@@ -376,7 +376,7 @@ fn keeps<S: Sys>(
             Kept::HasGone
         });
     };
-    if watch(&file, me, counts)?.is_some() {
+    if watch(at, &file, me, counts)?.is_some() {
         files.push(at, (file, counts))?
     }
     Ok(Kept::Open)
@@ -402,7 +402,7 @@ fn sleeps_at<S: Sys>(
             break Ok(());
         };
         let (file, counts) = one.get_ref();
-        let added = match watch(file, &cx.me, *counts) {
+        let added = match watch(&mut cx.at, file, &cx.me, *counts) {
             Ok(Some(watch)) => watches.push(&mut cx.at, watch).map_err(Early::from),
             Ok(None) => Ok(()),
             Err(why) => Err(why),
@@ -479,16 +479,17 @@ const A_FEW: usize = 64;
 ///
 /// Whatever wakes the thread there is something that a look finds, or it would never sleep.
 fn watch<'a, S: Sys>(
+    at: &mut At<'_, Top>,
     file: &'a OpenFile<S>,
     me: &Current<'a, S>,
     counts: PollEvents,
-) -> Result<Option<impl Watched<S> + 'a>, Early> {
+) -> Result<Option<impl Watched<S> + use<'a, S>>, Early> {
     let bytes = PollEvent::IN.with(PollEvent::RDNORM);
     Ok(match file.what() {
         What::Reading(end) => end.watch(me, counts).map(Either::This),
         What::Writing(end) => end.watch(me, counts).map(Either::This),
         What::Counter(counter) => (eventfd::to_see(counts))
-            .map(|sees| Either::That(Either::That(counter.watch(me, sees)))),
+            .map(|of| Either::That(Either::That(counter.watch(at, me, of)))),
         What::Input(from)
             if bytes.only(counts) != PollEvents::NONE || wrong!(AnyPollOfAnInputWaits) =>
         {

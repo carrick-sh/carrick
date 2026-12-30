@@ -3,6 +3,7 @@
 //!
 //! Each time the sleeper is asleep before anybody does anything about it.
 use super::cuts::{SORTS, USR1, number};
+use super::eventfds::{EVENTFD2, MOST};
 use super::sleeping::{HZ, InTime, somebody_comes};
 use super::*;
 
@@ -13,6 +14,7 @@ const ADD: u32 = 1;
 const DELETE: u32 = 2;
 const CHANGE: u32 = 3;
 const EPOLLIN: u32 = 1;
+const EPOLLOUT: u32 = 4;
 const EPOLLHUP: u32 = 0x10;
 const EPOLLET: u32 = 1 << 31;
 const EPOLLONESHOT: u32 = 1 << 30;
@@ -24,6 +26,8 @@ const TO: u32 = 5;
 /// Another pipe.
 const OTHER: u32 = 6;
 const OTHERS: u32 = 7;
+/// An eventfd, if there is no other pipe.
+const NUMBER: u32 = 6;
 const FOR_EVER: u32 = u32::MAX;
 const EVENT: u64 = OWN + 0x440;
 /// Where the events come to. Many of them would reach [`FIRST`] on the program's own page, and somebody would be held as they are written.
@@ -69,6 +73,28 @@ impl Family {
     fn takes(&mut self) {
         self.moves(READ, [FROM, 1], FAR, bytes(1))
     }
+    /// It gives one at a time, and has this many.
+    fn has_a_number(&mut self, first: u64) {
+        const EFD_SEMAPHORE: u64 = 1;
+        self.asks([EVENTFD2, first, EFD_SEMAPHORE], bytes(NUMBER as usize))
+    }
+    fn adds_to_the_number(&mut self, more: u64) {
+        self.0.push(Step::Store(FAR, more));
+        self.moves(WRITE, [NUMBER, 8], FAR, bytes(8))
+    }
+    fn takes_one(&mut self) {
+        self.moves(READ, [NUMBER, 8], FAR, bytes(8));
+        self.finds_at(FAR, 1)
+    }
+    /// What a look finds of the eventfd now, or nothing.
+    fn finds_of_the_number(&mut self, events: u32) {
+        if events == 0 {
+            return self.hears_nothing();
+        }
+        self.0.push(Step::Store(EVENTS, 0));
+        self.asks_for_events(ROOM, 0, bytes(1));
+        self.finds_at(EVENTS, with_a_third(events, NUMBER))
+    }
 }
 
 struct Row {
@@ -85,7 +111,7 @@ fn hears<const EVENTS: u32>(all: &mut Family) {
 }
 const EDGE: u32 = EPOLLIN | EPOLLET;
 const ONCE: u32 = EPOLLIN | EPOLLONESHOT;
-const ROWS: [Row; 7] = [
+const ROWS: [Row; 10] = [
     Row {
         name: "a byte comes",
         first: adds::<EPOLLIN>,
@@ -152,6 +178,35 @@ const ROWS: [Row; 7] = [
             all.adds_to_the_set(FROM, EPOLLIN)
         },
     },
+    Row {
+        name: "somebody writes to an eventfd",
+        first: |all| {
+            all.has_a_number(0);
+            all.adds_to_the_set(NUMBER, EPOLLIN)
+        },
+        sleeper: |all| all.hears_of(NUMBER, EPOLLIN),
+        comes: |all| all.adds_to_the_number(1),
+    },
+    Row {
+        name: "an eventfd is full, and somebody reads",
+        first: |all| {
+            all.has_a_number(0);
+            all.adds_to_the_number(MOST);
+            all.adds_to_the_set(NUMBER, EPOLLOUT)
+        },
+        sleeper: |all| all.hears_of(NUMBER, EPOLLOUT),
+        comes: Family::takes_one,
+    },
+    Row {
+        name: "an eventfd has both, and somebody reads",
+        first: |all| {
+            all.has_a_number(2);
+            all.adds_to_the_set(NUMBER, EPOLLIN | EPOLLOUT | EPOLLET);
+            all.hears_of(NUMBER, EPOLLIN | EPOLLOUT)
+        },
+        sleeper: |all| all.hears_of(NUMBER, EPOLLIN | EPOLLOUT),
+        comes: Family::takes_one,
+    },
 ];
 #[test]
 fn whoever_waits_for_a_set_goes_on() {
@@ -172,6 +227,39 @@ fn whoever_waits_for_a_set_goes_on() {
             all.ends();
             let end = one.goes_through(&all, begins, &[FIRST]);
             assert_eq!(end, (EXITED, Gaps::NONE), "{}", row.name)
+        }
+        stop(one.host)
+    })
+}
+/// What a set hears of an eventfd's news, as real Linux has said it: `epoll_edges`. Each write that works is news to whoever reads, also one of 0.
+/// Each read that works is news to whoever writes, also if something is left.
+#[test]
+fn each_call_of_an_eventfd_is_news() {
+    type Does = fn(&mut Family);
+    let steps: [(Does, [u32; 2]); 6] = [
+        (|_| (), [1, 1]),
+        (|all| all.adds_to_the_number(0), [1, 0]),
+        (Family::takes_one, [0, 1]),
+        (Family::takes_one, [0, 1]),
+        (|all| all.adds_to_the_number(0), [0, 0]),
+        (|all| all.adds_to_the_number(MOST), [1, 0]),
+    ];
+    alone("epolls::each_call_of_an_eventfd_is_news", || {
+        let mut one = OneByOne::new();
+        for (nth, sign) in [EPOLLIN, EPOLLOUT].into_iter().enumerate() {
+            let mut all = Family::new();
+            let begins = all.here();
+            all.has_a_set();
+            all.has_a_number(2);
+            all.adds_to_the_set(NUMBER, sign | EPOLLET);
+            for (does, hears) in &steps {
+                does(&mut all);
+                all.finds_of_the_number(hears[nth] * sign);
+                all.hears_nothing()
+            }
+            all.ends();
+            let end = one.goes_through(&all, begins, &[]);
+            assert_eq!(end, (EXITED, Gaps::NONE), "what counts: {sign}")
         }
         stop(one.host)
     })

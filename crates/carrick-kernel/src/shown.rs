@@ -10,7 +10,7 @@
 //! **Each hold looks at 64 who wait.** If there are more, whoever has changed the thing goes on, with a pause before each hold. At a drain point
 //! nobody may pause. There the rest goes to a thread of the kernel's own, which does nothing else: [`Rests`].
 use crate::{
-    AllHaveLeft,
+    AllHaveLeft, AllIdle, Finding,
     drain::finishes,
     lookout::{Awaits, Sight, There, Times},
 };
@@ -229,6 +229,30 @@ impl<W: Says, S: Sys> Watching<W, S> {
         wants: Wants<W>,
     ) -> Watch<'a, Shown<W>, ObjectL, S> {
         Watch::new(&self.shown, me, wants)
+    }
+    /// For an object that has asked the thing, and `read` is what that said: what it says of what counts. The object [waits](Self::enrol) then if
+    /// that isn't enough.
+    ///
+    /// As for [`sleeps`](Self::sleeps), `read` is shown first. If something older stood here, the object would hear of it at once, ask, and wait
+    /// again, for as long as whoever has changed the thing is on the way. This runs in a hold, so whoever is left is for the kernel's thread.
+    pub fn looks<H: Level>(
+        this: &Ref<Self>,
+        at: &mut At<'_, H>,
+        read: Shown<W>,
+        counts: W,
+    ) -> Sight {
+        if !wrong!(AnObjectLeavesTheOldOne) {
+            Self::shows_without_a_pause(this, at, read)
+        }
+        read.sight(counts)
+    }
+    /// Shows [the idle check](AllIdle::look) the place of an object that waits here.
+    pub fn audit(
+        &self,
+        idle: &mut AllIdle<'_, S>,
+        node: &Node<Shown<W>, ObjectL, S>,
+    ) -> Result<(), Finding> {
+        idle.look(&self.shown, node)
     }
     /// An object waits here, without a thread.
     pub fn enrol<H: Level, O: Observer<Shown<W>>>(

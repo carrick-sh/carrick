@@ -56,7 +56,7 @@ pub(crate) enum What<S: Sys> {
     Reading(Reading<S>),
     Writing(Writing<S>),
     /// eventfd(2).
-    Counter(Counter<S>),
+    Counter(Ref<Counter<S>>),
     /// epoll(7): a set of other files.
     Set(Set<S>),
     /// A file in a tree (image or made-up), and its read state.

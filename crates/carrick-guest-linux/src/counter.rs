@@ -1,17 +1,54 @@
 //! The number behind an eventfd(2), and who waits for it.
 //!
 //! **It has one gate, and whoever takes something out of the number does so in the hold that lets it go.** So two readers never get the same,
-//! nobody has a turn, and there is nothing to pass on. A `poll` sleeps at the same gate and takes nothing. So it's in nobody's way: the hold
-//! that lets it go asks everybody else too.
+//! nobody has a turn, and there is nothing to pass on.
+//!
+//! **Whoever only watches sleeps elsewhere:** at one [`Watching`] for something to read, and at one for room. So a `poll` and a set of
+//! descriptors are in no reader's way, and however many they are, they make no hold of the number longer. Each change says in its own hold what
+//! can be seen now, and shows it after that.
+//!
+//! **Each write that works is news to whoever reads, and each read that works to whoever writes,** also if it looks as before: a write of 0, or
+//! a read that leaves something. `epoll_edges` in `programs` has asked real Linux.
 //!
 //! A loom model compiles this file too, by its path (`tests/model/counters.rs`).
 use super::wrong;
+use carrick_kernel::{
+    lookout::{Awaits, There},
+    shown::{Comes, Rests, Shown, Wants, Watching},
+};
 use carrick_linux_abi::EventCount;
-use carrick_mem::Sys;
-use carrick_sync::{At, Current, Ended, Gate, Level, MayWaitForever, ObjectL, State, Until, Watch};
+use carrick_mem::{Pool, Pooled, Ref, Sys, TakeError};
+use carrick_sync::{
+    At, Current, Drain, Ended, Gate, Level, MayAllocate, MayWaitForever, ObjectL, State, Until,
+    Watch,
+};
 
+/// Where all of Linux's eventfds come from.
+pub(crate) struct Counters<S: Sys> {
+    all: Pool<Counter<S>>,
+    watching: Pool<Watching<There, S>>,
+    rests: &'static Rests<S>,
+}
+impl<S: Sys> Counters<S> {
+    /// `rests` is the kernel's.
+    pub(crate) fn new(rests: &'static Rests<S>) -> Self {
+        Counters {
+            all: Pool::new::<S>(),
+            watching: Pool::new::<S>(),
+            rests,
+        }
+    }
+}
 pub(crate) struct Counter<S: Sys> {
     number: Gate<Number, ObjectL, S>,
+    /// Who watches for something.
+    readers: Ref<Watching<There, S>>,
+    /// Who watches for room.
+    writers: Ref<Watching<There, S>>,
+}
+impl<S: Sys> Pooled for Counter<S> {
+    /// Nobody waits here any more: whoever does has a count.
+    fn last(&mut self, _: &mut At<'_, Drain>) {}
 }
 /// What a read takes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -23,14 +60,22 @@ pub(crate) enum Gives {
 struct Number {
     now: EventCount,
     gives: Gives,
+    something: Shown<There>,
+    room: Shown<There>,
 }
 /// What somebody does there once it can.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Does {
     Takes,
     Adds(EventCount),
-    /// It changes nothing, and wants to hear when this is there.
-    Looks(ToSee),
+}
+/// What somebody has done, and what everybody may see now. That isn't shown before the hold is over.
+#[must_use = "nobody hears of it before it's shown"]
+pub(crate) struct Did {
+    /// Nothing for whoever adds.
+    taken: EventCount,
+    something: Option<Shown<There>>,
+    room: Option<Shown<There>>,
 }
 /// What a look can find.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -48,51 +93,91 @@ pub(crate) struct Seen {
 }
 impl Number {
     fn seen(&self) -> Seen {
+        let something = self.now != EventCount::NONE;
         Seen {
-            something: self.now != EventCount::NONE,
-            room: self.now.and(EventCount::ONE).is_some(),
+            something,
+            room: self.now.and(EventCount::ONE).is_some()
+                && !(something && wrong!(OnlyAnEmptyOneHasRoom)),
+        }
+    }
+    /// It's this many now. `more` is what has come, whether or not it was there before.
+    fn becomes(&mut self, now: EventCount, more: ToSee, taken: EventCount) -> Did {
+        self.now = now;
+        let Seen { something, room } = self.seen();
+        let comes = |of| {
+            let is_news = match of {
+                ToSee::Something => !wrong!(AWriteBehindAnotherIsNoNews),
+                ToSee::Room => !wrong!(ARoomThatWasThereIsNoNews),
+            };
+            if of == more && is_news {
+                Comes::More
+            } else {
+                Comes::Nothing
+            }
+        };
+        Did {
+            taken,
+            something: (self.something).becomes(something.into(), comes(ToSee::Something)),
+            room: self.room.becomes(room.into(), comes(ToSee::Room)),
+        }
+    }
+    fn shown(&self, of: ToSee) -> Shown<There> {
+        match of {
+            ToSee::Something => self.something,
+            ToSee::Room => self.room,
         }
     }
 }
 impl State for Number {
     type Shared = ();
     type Want = Does;
-    /// What somebody has taken out, and nothing for all others.
-    type Got = EventCount;
+    type Got = Did;
     const NAME: &'static str = "the number of an eventfd";
     fn ready(&self, _: &(), does: &Does) -> bool {
-        let Seen { something, room } = self.seen();
         match does {
-            Does::Takes => something,
+            Does::Takes => self.now != EventCount::NONE,
             Does::Adds(more) => self.now.and(*more).is_some() || wrong!(NobodyWaitsForRoom),
-            Does::Looks(ToSee::Something) => something,
-            Does::Looks(ToSee::Room) => room && !(something && wrong!(OnlyAnEmptyOneHasRoom)),
         }
     }
-    fn take(&mut self, _: &(), does: &Does) -> EventCount {
+    fn take(&mut self, _: &(), does: &Does) -> Did {
         match does {
-            Does::Looks(_) if !wrong!(WhoeverPollsTakesIt) => EventCount::NONE,
-            Does::Takes | Does::Looks(_) => {
+            Does::Takes => {
                 let taken = match self.gives {
                     Gives::One if !wrong!(ASemaphoreGivesAll) => EventCount::ONE,
                     Gives::One | Gives::All => self.now,
                 };
-                self.now = self.now.without(taken);
-                taken
+                self.becomes(self.now.without(taken), ToSee::Room, taken)
             }
             Does::Adds(more) => {
-                self.now = self.now.and(*more).unwrap_or(EventCount::MOST);
-                EventCount::NONE
+                let now = self.now.and(*more).unwrap_or(EventCount::MOST);
+                self.becomes(now, ToSee::Something, EventCount::NONE)
             }
         }
     }
 }
 impl<S: Sys> Counter<S> {
-    pub(crate) fn new(first: EventCount, gives: Gives) -> Self {
-        let now = first;
-        Counter {
-            number: Gate::new(Number { now, gives }),
-        }
+    pub(crate) fn new<H: MayAllocate>(
+        at: &mut At<'_, H>,
+        from: &'static Counters<S>,
+        first: EventCount,
+        gives: Gives,
+    ) -> Result<Ref<Self>, TakeError> {
+        let mut number = Number {
+            now: first,
+            gives,
+            something: Shown::new(There::Nothing),
+            room: Shown::new(There::Nothing),
+        };
+        let Seen { something, room } = number.seen();
+        number.something = Shown::new(something.into());
+        number.room = Shown::new(room.into());
+        let watching = |at: &mut At<'_, H>, is| Watching::new(at, &from.watching, from.rests, is);
+        let new = Counter {
+            readers: watching(at, number.something)?,
+            writers: watching(at, number.room)?,
+            number: Gate::new(number),
+        };
+        Ref::new(at, &from.all, new)
     }
     /// What a read gets, all of it or one. It sleeps until something is there. With `None` for `until` it mustn't, and that is `None`.
     pub(crate) fn take<H: MayWaitForever>(
@@ -120,21 +205,57 @@ impl<S: Sys> Counter<S> {
         does: Does,
         until: Option<Until>,
     ) -> Result<Option<EventCount>, Ended> {
-        match until {
-            Some(until) => self.number.wait(at, me, does, until).map(Some),
-            None => Ok(self.number.try_now(at, &does)),
+        let done = match until {
+            Some(until) => Some(self.number.wait(at, me, does, until)?),
+            None => self.number.try_now(at, &does),
+        };
+        Ok(done.map(|done| self.shows(at, done)))
+    }
+    /// Returns what was taken.
+    fn shows<H: MayAllocate>(&self, at: &mut At<'_, H>, done: Did) -> EventCount {
+        let Did {
+            taken,
+            something,
+            room,
+        } = done;
+        for (of, now) in [(ToSee::Something, something), (ToSee::Room, room)] {
+            if let Some(now) = now
+                && !wrong!(NobodyShowsANumber)
+            {
+                self.watching(of).shows(at, now)
+            }
         }
+        taken
     }
     pub(crate) fn look<H: Level>(&self, at: &mut At<'_, H>) -> Seen {
         self.number.with(at, |number, _| number.seen())
     }
+    /// Where whoever watches for this waits.
+    pub(crate) fn watching(&self, of: ToSee) -> &Ref<Watching<There, S>> {
+        match of {
+            ToSee::Something => &self.readers,
+            ToSee::Room => &self.writers,
+        }
+    }
+    /// What there is to see of this now. Whoever wants to wait for more shows this first.
+    pub(crate) fn reads<H: Level>(&self, at: &mut At<'_, H>, of: ToSee) -> Shown<There> {
+        self.number.with(at, |number, _| number.shown(of))
+    }
     /// For one of several things that a thread waits for. It's over once this can be seen, and that may be gone again by the time of a
-    /// [look](Counter::look).
-    pub(crate) fn watch<'a>(
+    /// [look](Counter::look). It's over at once if this can be seen already.
+    pub(crate) fn watch<'a, H: MayAllocate>(
         &'a self,
+        at: &mut At<'_, H>,
         me: &Current<'a, S>,
-        sees: ToSee,
-    ) -> Watch<'a, impl State + 'a, ObjectL, S> {
-        Watch::new(&self.number, me, Does::Looks(sees))
+        of: ToSee,
+    ) -> Watch<'a, Shown<There>, ObjectL, S> {
+        let read = self.reads(at, of);
+        let watching = self.watching(of);
+        if !wrong!(APollLeavesTheOldNumber) {
+            watching.shows(at, read)
+        }
+        let until = Awaits::Something;
+        let counts = There::Something;
+        watching.watch(me, Wants { counts, until })
     }
 }

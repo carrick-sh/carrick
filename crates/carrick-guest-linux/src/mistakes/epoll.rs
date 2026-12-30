@@ -11,6 +11,8 @@ carrick_wire::mistakes! {
     AnEventIsLostByABadAddress => ["carrick-ladder cases_that_run_already" says "epoll_line-hole: not as on Linux"];
     /// Some events are there already, and then comes a place without memory. The program hears EFAULT, and not of those.
     AHoleHidesWhatWasTold => ["carrick-ladder cases_that_run_already" says "epoll_line-hole: not as on Linux"];
+    /// An entry asks only for something to read, and it hears of news about room too.
+    WhatNobodyAskedForIsLookedAt => ["carrick-ladder epolls::each_call_of_an_eventfd_is_news" says "what counts: 1"];
     /// `epoll_pwait` with no time to wait runs a handler that only its set of signals lets through, as `ppoll` does.
     ALookAtASetHearsASignal => ["carrick-ladder cases_that_run_already" says "epoll-signals: not as on Linux"];
 }

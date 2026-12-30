@@ -13,6 +13,9 @@ carrick_wire::mistakes! {
         "carrick-kernel model::shown::ships::somebody_looks_before_it_is_shown" says "Model exceeded maximum number of branches",
         "carrick-kernel model::lookouts::many::the_last_one_goes_as_another_comes" says "Model exceeded maximum number of branches",
         "carrick-kernel model::lookouts::ships::the_last_one_goes_as_another_comes" says "Model exceeded maximum number of branches"];
+    /// The same, and it's an object that has asked. It hears at once of what has gone, asks, and waits again.
+    AnObjectLeavesTheOldOne => ["carrick-kernel model::shown::many::an_object_looks_before_it_is_shown" says "it hears of what has gone",
+        "carrick-kernel model::shown::ships::an_object_looks_before_it_is_shown" says "it hears of what has gone"];
     /// Bytes are there, and whoever waits only for the end is told so.
     WhatDoesntCountEndsAWait => ["carrick-kernel model::shown::many::something_that_doesnt_count" says "what counts isn't there",
         "carrick-kernel model::shown::ships::something_that_doesnt_count" says "what counts isn't there"];

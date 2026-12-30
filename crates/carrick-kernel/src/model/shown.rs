@@ -8,7 +8,7 @@ use super::{
 };
 use crate::{
     AllHaveLeft, drain_here,
-    lookout::{Awaits, Times},
+    lookout::{Awaits, There, Times},
     shown::{Comes, Rests, Says, Shown, Wants, Watching},
 };
 use carrick_mem::{Pool, Pooled, Ref};
@@ -25,6 +25,7 @@ use std::{
 crate::scenarios! {
     two_changes_in_either_order = two_changes_in_either_order::<SHIPS>, Some(3);
     somebody_looks_before_it_is_shown = somebody_looks_before_it_is_shown::<SHIPS>, Some(3);
+    an_object_looks_before_it_is_shown = an_object_looks_before_it_is_shown::<SHIPS>, None;
     something_that_doesnt_count = something_that_doesnt_count::<SHIPS>, Some(3);
     whatever_is_new_is_news = whatever_is_new_is_news::<SHIPS>, None;
     the_end_behind_bytes = the_end_behind_bytes::<SHIPS>, Some(3);
@@ -247,6 +248,25 @@ fn somebody_looks_before_it_is_shown<const SHIPS: bool>() {
     assert!(matches!(read.is(), BYTES | THE_END), "{read:?}");
     join_all::<SHIPS>();
     machine.ends(thing)
+}
+/// The same, and it's an object that looks. It asks the thing, and waits because nothing is there. So it hears of what comes next, and of nothing
+/// before that.
+fn an_object_looks_before_it_is_shown<const SHIPS: bool>() {
+    let machine = Machine::<SHIPS>::new();
+    let thing = machine.thing();
+    thing.changes(BYTES, Comes::More);
+    let taken = thing.becomes(What::NOTHING, Comes::Nothing);
+    let sight = Watching::looks(&thing.watching, &mut top(), thing.is(), ALL);
+    assert_eq!(sight.there, There::Nothing, "what it finds");
+    let waits = machine.hears(&thing, 1, something(ALL), None);
+    drains::<SHIPS>();
+    assert_eq!(machine.heard(), [], "it hears of what has gone");
+    let taken = taken.expect("it's different");
+    thing.watching.shows(&mut top(), taken);
+    thing.changes(BYTES, Comes::More);
+    drains::<SHIPS>();
+    assert_eq!(machine.heard(), [1], "it hears of what comes");
+    machine.ends((waits, thing))
 }
 /// Bytes are there, and somebody wants to hear only of the end.
 fn something_that_doesnt_count<const SHIPS: bool>() {
