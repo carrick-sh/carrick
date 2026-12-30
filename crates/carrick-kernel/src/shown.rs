@@ -69,10 +69,13 @@ impl<W: Says> Shown<W> {
     /// thing can't forget to say so. Only it knows if [more](Comes::More) has come of what was there already.
     #[must_use = "nobody hears of it before it's shown"]
     pub fn becomes(&mut self, is: W, comes: Comes) -> Option<Shown<W>> {
-        let is_new = is.without(self.is) != W::NOTHING
-            && !wrong!(SomethingNewIsNoNews)
-            && !(wrong!(TheEndBehindBytesIsNoNews) && self.is != W::NOTHING);
-        let is_news = is_new || comes == Comes::More;
+        let is_new = is.without(self.is) != W::NOTHING;
+        let is_missed = if wrong!(TheEndBehindBytesIsNoNews) {
+            self.is != W::NOTHING
+        } else {
+            wrong!(SomethingNewIsNoNews)
+        };
+        let is_news = is_new && !is_missed || comes == Comes::More;
         if is == self.is && !is_news {
             return None;
         }

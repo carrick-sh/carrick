@@ -192,7 +192,7 @@ impl<T: OnlyLooks, L: Spin, P: Platform> Gate<T, L, P> {
     /// The same for whoever may not pause, and so can't [go on](Self::goes_on). Whoever is left is somebody else's: [`looks_on`](Self::looks_on).
     ///
     /// One drain may change many gates, because whoever goes may be an object that changes another one. **Only the first of them looks at anybody
-    /// there** ([`DrainList::looks`]). So what happens between two pauses doesn't grow with them.
+    /// there** (`DrainList::looks`). So what happens between two pauses doesn't grow with them.
     pub fn changes_at_a_drain(&self, at: &mut At<'_, Drain>, f: impl FnOnce(&mut T)) -> Left {
         self.hold_raw(at, |w, at| {
             let Some(nr) = self.is_new(w, f) else {

@@ -195,7 +195,7 @@ impl<const SHIPS: bool> Machine<SHIPS> {
     fn heard(&self) -> Vec<u8> {
         self.log.lock().unwrap().clone()
     }
-    fn is_over(self, rest: impl Sized) {
+    fn ends(self, rest: impl Sized) {
         assert!(self.rests.is_empty(&mut top()), "a rest is left behind");
         drop(rest);
         drains::<SHIPS>();
@@ -225,7 +225,7 @@ fn two_changes_in_either_order<const SHIPS: bool>() {
     join_all::<SHIPS>();
     drains::<SHIPS>();
     assert_eq!(machine.heard(), [1], "who waits for anything");
-    machine.is_over((any, thing))
+    machine.ends((any, thing))
 }
 /// Somebody has taken all, and hasn't shown that yet. Whoever looks then finds nothing, and the gate still says that there is something.
 fn somebody_looks_before_it_is_shown<const SHIPS: bool>() {
@@ -243,7 +243,7 @@ fn somebody_looks_before_it_is_shown<const SHIPS: bool>() {
     let read = thing.waits(&machine.me, something(ALL));
     assert!(matches!(read.is(), BYTES | THE_END), "{read:?}");
     join_all::<SHIPS>();
-    machine.is_over(thing)
+    machine.ends(thing)
 }
 /// Bytes are there, and somebody wants to hear only of the end.
 fn something_that_doesnt_count<const SHIPS: bool>() {
@@ -260,7 +260,7 @@ fn something_that_doesnt_count<const SHIPS: bool>() {
     let read = thing.waits(&machine.me, something(THE_END));
     assert_eq!(read.is(), ALL, "what counts isn't there");
     join_all::<SHIPS>();
-    machine.is_over(thing)
+    machine.ends(thing)
 }
 /// What wasn't there before is news, also if the thing doesn't say so. If nothing is different, nobody hears of it.
 fn whatever_is_new_is_news<const SHIPS: bool>() {
@@ -281,7 +281,7 @@ fn whatever_is_new_is_news<const SHIPS: bool>() {
         "it has gone"
     );
     assert_ne!(first, never);
-    machine.is_over(thing)
+    machine.ends(thing)
 }
 /// Bytes are there, and somebody has heard of them. Then the last writer goes, and nobody has read. Whoever waits for news hears of the end.
 fn the_end_behind_bytes<const SHIPS: bool>() {
@@ -298,7 +298,7 @@ fn the_end_behind_bytes<const SHIPS: bool>() {
     let read = thing.waits(&machine.me, newer_than(1));
     assert_eq!(read.is(), ALL, "what there is to hear of");
     join_all::<SHIPS>();
-    machine.is_over(thing)
+    machine.ends(thing)
 }
 /// Something changes at a drain point, and three wait for it. The first hears of it there, and the kernel's thread has the others.
 fn the_thread_has_the_rest<const SHIPS: bool>() {
@@ -313,7 +313,7 @@ fn the_thread_has_the_rest<const SHIPS: bool>() {
     let mut heard = machine.heard();
     heard.sort_unstable();
     assert_eq!(heard, [1, 2, 3], "who has heard");
-    machine.is_over((three, thing))
+    machine.ends((three, thing))
 }
 /// Two CPUs change one thing at their drain points, each with a rest, and the kernel's thread goes round meanwhile.
 fn two_drains_change_one_thing<const SHIPS: bool>() {
@@ -340,7 +340,7 @@ fn two_drains_change_one_thing<const SHIPS: bool>() {
     let mut heard = machine.heard();
     heard.sort_unstable();
     assert_eq!(heard, [1, 2, 3], "who has heard");
-    machine.is_over((three, thing))
+    machine.ends((three, thing))
 }
 /// A thing changes again while it's in the list, with another one behind it. It keeps its place, and nobody is forgotten.
 fn it_changes_while_it_is_in_the_list<const SHIPS: bool>() {
@@ -361,7 +361,7 @@ fn it_changes_while_it_is_in_the_list<const SHIPS: bool>() {
     drains::<SHIPS>();
     let heard = machine.heard();
     assert_eq!(heard, [11, 21, 12, 13, 22, 23], "whose turn it was");
-    machine.is_over((all, things))
+    machine.ends((all, things))
 }
 /// Two things have a rest of two each. Each has one turn, and then the other one.
 fn each_thing_has_one_turn<const SHIPS: bool>() {
@@ -384,7 +384,7 @@ fn each_thing_has_one_turn<const SHIPS: bool>() {
         [11, 21, 12, 22, 13, 23],
         "whose turn it was"
     );
-    machine.is_over((all, things))
+    machine.ends((all, things))
 }
 /// A thing has a rest, and goes at any moment. By then nobody waits there any more.
 fn a_thing_goes_while_it_has_a_rest<const SHIPS: bool>() {
@@ -400,7 +400,7 @@ fn a_thing_goes_while_it_has_a_rest<const SHIPS: bool>() {
     drains::<SHIPS>();
     machine.rests.is_over(&mut top());
     join_all::<SHIPS>();
-    machine.is_over(())
+    machine.ends(())
 }
 /// Whoever hears of the first thing changes another one, all in one drain. Only the first one looks at anybody there.
 fn one_drain_looks_once<const SHIPS: bool>() {
@@ -417,5 +417,5 @@ fn one_drain_looks_once<const SHIPS: bool>() {
     machine.rests.goes_round(&mut top(), &machine.me);
     drains::<SHIPS>();
     assert_eq!(machine.heard(), [1, 2], "who has heard in the end");
-    machine.is_over((all, things))
+    machine.ends((all, things))
 }

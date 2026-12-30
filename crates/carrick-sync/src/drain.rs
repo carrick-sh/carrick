@@ -326,7 +326,8 @@ fn finishes_until<H: MayAllocate, P: Platform>(at: &mut At<'_, H>, next: &dyn Fn
             return;
         }
         P::pauses_in_a_wait(&mut at.lend());
-        if wrong!(ADoorForOnePart) || next() == Next::ItsCall && !wrong!(AllPartsComeFirst) {
+        let goes_on = next() == Next::ItsCall && !wrong!(AllPartsComeFirst);
+        if goes_on || wrong!(ADoorForOnePart) {
             return;
         }
     }
