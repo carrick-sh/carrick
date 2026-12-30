@@ -4087,6 +4087,32 @@ pub(crate) struct ProcStat {
     pub(crate) num_threads: u32,
 }
 
+/// Read-only snapshot of one process or thread for `/proc/.../status`.
+#[derive(Clone, Copy)]
+pub(crate) struct ProcStatus {
+    pub(crate) tgid: Pid,
+    pub(crate) tid: Tid,
+    pub(crate) ppid: Option<Pid>,
+    pub(crate) name: ThreadName,
+    pub(crate) state: ThreadState,
+    /// Bare: count of threads in this process.
+    pub(crate) num_threads: u32,
+    pub(crate) sig_pnd: carrick_linux_abi::SignalSet,
+    pub(crate) shd_pnd: carrick_linux_abi::SignalSet,
+    pub(crate) sig_blk: carrick_linux_abi::SignalSet,
+    pub(crate) sig_ign: carrick_linux_abi::SignalSet,
+    pub(crate) sig_cgt: carrick_linux_abi::SignalSet,
+}
+
+/// Why writing `/proc/<pid>/comm` or `/proc/<pid>/task/<tid>/comm` was refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ProcCommError {
+    /// Target belongs to a different process (`EINVAL`).
+    OtherProcess,
+    /// Target thread or process has exited (`ESRCH`).
+    Gone,
+}
+
 /// Monotonic birth sequence number never given out twice to a process or thread.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Birth(NonZeroU64);
@@ -4357,6 +4383,119 @@ impl<S: Sys> Family<S> {
                     }
                 }
                 Person::Comes | Person::Thread { .. } | Person::OnlyAName(_) => None,
+            }
+        })
+    }
+
+    /// Single-hold snapshot of `target` for `/proc/.../status` under `FamilyL -> SignalsL`
+    /// (or `FamilyL` alone for a zombie). Never wakes, stops, or waits for any thread.
+    pub(crate) fn proc_status(
+        &self,
+        at: &mut At<'_, Drain>,
+        target: ProcNamed,
+    ) -> Option<ProcStatus> {
+        use carrick_linux_abi::SignalSet;
+        self.known.with(at, |known, at| {
+            let checked = known.check_named(target)?;
+            match &checked.owner.person {
+                Person::Left { parent, name, .. } => {
+                    if !checked.is_leader {
+                        return None;
+                    }
+                    Some(ProcStatus {
+                        tgid: checked.owner_pid,
+                        tid: checked.tid,
+                        ppid: *parent,
+                        name: *name,
+                        state: ThreadState::Zombie,
+                        num_threads: 1,
+                        sig_pnd: SignalSet::EMPTY,
+                        shd_pnd: SignalSet::EMPTY,
+                        sig_blk: SignalSet::EMPTY,
+                        sig_ign: SignalSet::EMPTY,
+                        sig_cgt: SignalSet::EMPTY,
+                    })
+                }
+                Person::Lives {
+                    member,
+                    parent,
+                    main,
+                    ..
+                } => {
+                    let nth = checked.nth.unwrap_or(*main);
+                    if let Some(ts) = member.signals.proc_thread_status(at, nth, *main) {
+                        let state = if ts.waiting {
+                            ThreadState::Sleeping
+                        } else {
+                            ThreadState::Running
+                        };
+                        Some(ProcStatus {
+                            tgid: checked.owner_pid,
+                            tid: checked.tid,
+                            ppid: *parent,
+                            name: ts.name,
+                            state,
+                            num_threads: ts.threads,
+                            sig_pnd: ts.sig_pnd,
+                            shd_pnd: ts.shd_pnd,
+                            sig_blk: ts.sig_blk,
+                            sig_ign: ts.sig_ign,
+                            sig_cgt: ts.sig_cgt,
+                        })
+                    } else if checked.is_leader {
+                        let ts = member.signals.exited_leader_status(at);
+                        Some(ProcStatus {
+                            tgid: checked.owner_pid,
+                            tid: checked.tid,
+                            ppid: *parent,
+                            name: ts.name,
+                            state: ThreadState::Zombie,
+                            num_threads: ts.threads,
+                            sig_pnd: ts.sig_pnd,
+                            shd_pnd: ts.shd_pnd,
+                            sig_blk: ts.sig_blk,
+                            sig_ign: ts.sig_ign,
+                            sig_cgt: ts.sig_cgt,
+                        })
+                    } else {
+                        None
+                    }
+                }
+                Person::Comes | Person::Thread { .. } | Person::OnlyAName(_) => None,
+            }
+        })
+    }
+
+    /// Updates a live thread's name via `/proc/<pid>/comm` or `/proc/<pid>/task/<tid>/comm`.
+    /// Only threads of the same process may write (`Err(false)` -> `EINVAL`); an exited
+    /// thread or process returns `Err(true)` (`Gone`).
+    pub(crate) fn proc_set_comm(
+        &self,
+        at: &mut At<'_, Drain>,
+        asker_pid: Pid,
+        target: ProcNamed,
+        name: ThreadName,
+    ) -> Result<(), ProcCommError> {
+        self.known.with(at, |known, at| {
+            let Some(checked) = known.check_named(target) else {
+                return Err(ProcCommError::Gone);
+            };
+            if checked.owner_pid != asker_pid && !wrong!(ProcCommAllowsOtherProcess) {
+                return Err(ProcCommError::OtherProcess);
+            }
+            match &checked.owner.person {
+                Person::Lives { member, main, .. } => {
+                    let nth = checked.nth.unwrap_or(*main);
+                    if member.signals.set_thread_name(at, nth, name) {
+                        Ok(())
+                    } else {
+                        Err(ProcCommError::Gone)
+                    }
+                }
+                Person::Left { .. }
+                | Person::Comes
+                | Person::Thread { .. }
+                | Person::OnlyAName(_) => Err(ProcCommError::Gone),
             }
         })
     }

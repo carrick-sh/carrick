@@ -467,6 +467,19 @@ pub(crate) struct ThreadStat {
     /// Bare: count of threads in this process (including an exited leader while siblings live).
     pub(crate) threads: u32,
 }
+/// Snapshot of a live thread's fields and signal masks for `/proc/.../status`.
+#[derive(Clone, Copy)]
+pub(crate) struct ThreadStatus {
+    pub(crate) name: ThreadName,
+    pub(crate) waiting: bool,
+    /// Bare: count of threads in this process (including an exited leader while siblings live).
+    pub(crate) threads: u32,
+    pub(crate) sig_pnd: SignalSet,
+    pub(crate) shd_pnd: SignalSet,
+    pub(crate) sig_blk: SignalSet,
+    pub(crate) sig_ign: SignalSet,
+    pub(crate) sig_cgt: SignalSet,
+}
 /// A handler should run now, and nobody has written that yet: one for a fault. It has a count of its own, or nobody could tell it from
 /// a call that isn't written.
 pub(super) fn misses_a_handler<S: Sys>() {
@@ -812,6 +825,18 @@ impl<S: Sys> Actions<S> {
         let place = usize::from(signal.get()).checked_sub(1);
         let there = place.and_then(|place| self.0.get_mut(place));
         must(there, "every signal has an action")
+    }
+    fn ignored_and_caught(&self) -> (SignalSet, SignalSet) {
+        let (mut ignored, mut caught) = (SignalSet::EMPTY, SignalSet::EMPTY);
+        for signal in Signal::all() {
+            let handler = self.get(signal).handler;
+            if handler == SigAction::IGNORE {
+                ignored = ignored.with(signal.into());
+            } else if handler != SigAction::DEFAULT {
+                caught = caught.with(signal.into());
+            }
+        }
+        (ignored, caught)
     }
 }
 /// A signal waits that the thread should take. It is told only of one that does something: it ends the process, or a handler
@@ -1955,6 +1980,61 @@ impl<S: Sys> OfProcess<S> {
     pub(crate) fn exited_leader_stat(&self, at: &mut At<'_, FamilyL>) -> (ThreadName, u32) {
         self.all.with(at, |all, _| {
             (all.the_first_name, all.count.saturating_add(1))
+        })
+    }
+    /// Read-only snapshot of a live thread's status and signal masks for `/proc/.../status`.
+    pub(crate) fn proc_thread_status<H: Level>(
+        &self,
+        at: &mut At<'_, H>,
+        nth: Nth,
+        main: Nth,
+    ) -> Option<ThreadStatus> {
+        self.all.with(at, |all, _| {
+            let one = all.each.get(&nth)?;
+            let waiting = one.runs.as_ref().is_some_and(|thread| thread.is_waiting());
+            let leader_gone = all.each.get(&main).is_none();
+            let (sig_ign, sig_cgt) = all.actions.ignored_and_caught();
+            Some(ThreadStatus {
+                name: one.name,
+                waiting,
+                threads: all.count.saturating_add(u32::from(leader_gone)),
+                sig_pnd: one.for_thread,
+                shd_pnd: all.for_process,
+                sig_blk: one.held_back,
+                sig_ign,
+                sig_cgt,
+            })
+        })
+    }
+    /// Snapshot of an exited thread-group leader's status while sibling threads still live.
+    pub(crate) fn exited_leader_status(&self, at: &mut At<'_, FamilyL>) -> ThreadStatus {
+        self.all.with(at, |all, _| {
+            let (sig_ign, sig_cgt) = all.actions.ignored_and_caught();
+            ThreadStatus {
+                name: all.the_first_name,
+                waiting: false,
+                threads: all.count.saturating_add(1),
+                sig_pnd: SignalSet::EMPTY,
+                shd_pnd: all.for_process,
+                sig_blk: SignalSet::EMPTY,
+                sig_ign,
+                sig_cgt,
+            }
+        })
+    }
+    /// Updates a live thread's name (`comm`). Returns `false` if the thread has already exited.
+    pub(crate) fn set_thread_name<H: Level>(
+        &self,
+        at: &mut At<'_, H>,
+        nth: Nth,
+        name: ThreadName,
+    ) -> bool {
+        self.all.with(at, |all, _| {
+            let Some(one) = all.each.get_mut(&nth) else {
+                return false;
+            };
+            one.name = name;
+            true
         })
     }
     /// From now on this thread may run there. The machine has some of these CPUs. If it has gone and is numbered as its process, that number still

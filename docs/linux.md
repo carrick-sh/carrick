@@ -976,11 +976,19 @@ Nobody has chosen these for good. Don't rely on them.
 - **`/proc/<pid>/syscall` and `/proc/<pid>/task/<tid>/syscall`.**
   Reports mode `0o100400` and size `0`. For a thread currently waiting in a system call (or for a thread reading its own `/proc/self/syscall`), formats `<nr> 0x<a0> 0x<a1> 0x<a2> 0x<a3> 0x<a4> 0x<a5> 0x<sp> 0x<pc>\n` from the thread's saved user registers; for a thread waiting outside a system call (such as a page fault or stop), formats `-1 0x<sp> 0x<pc>\n`; for a running thread, formats `running\n`; for a zombie, formats `-1 0x0 0x0\n`. On Linux 7.0 a job-control stopped thread reports 9 fields on x86-64 and `-1 0x<sp> 0x<pc>` on arm64 (job-control stops are piece 5.5). Who may read another process's file goes by the same rule as `get_robust_list`: as root, `open` succeeds and `read` returns `EPERM` when access is denied; a user who isn't root gets `EACCES` on `open` instead (later, with users).
 
+- **`/proc/<pid>/status` and `/proc/<pid>/task/<tid>/status`.**
+  Reports mode `0o100444` and size `0`, emitting only the lines currently read by tests and probes: `Name`, `State` (`R (running)`, `S (sleeping)`, `Z (zombie)`), `Tgid`, `Pid`, `PPid`, `Threads`, `SigPnd`, `ShdPnd`, `SigBlk`, `SigIgn`, and `SigCgt`. Every other line of `proc_pid_status(5)` (`Uid`/`Gid`, `Vm*`, `Cap*`, `Cpus_allowed`, `Seccomp`, etc.) is omitted until its subsystem exists. While a thread sleeps in `rt_sigtimedwait(2)` (piece 5.4), Linux clears the signals being waited for from `SigBlk` (`proc_status-sigtimedwait` records this).
+
+- **`/proc/<pid>/comm` and `/proc/<pid>/task/<tid>/comm`.**
+  Reports mode `0o100644` and size `0`. Reading returns `<name>\n` (matching `PR_GET_NAME`). Writing is allowed only for threads of the caller's own process (another process gets `EINVAL`), copies up to 15 bytes verbatim without stripping a trailing `\n` (matching Linux 7.0's `proc_comm` record), and returns the full requested write length.
+
 ## Missing, and often wanted
 
 - **Files that can be written.** A program can read the files of its image, and can't write any or
-  make a new one. Only `/proc/self`, `/proc/<pid>/stat`, `/proc/<pid>/syscall`,
-  `/proc/<pid>/task`, `/proc/<pid>/task/<tid>/stat`, and `/proc/<pid>/task/<tid>/syscall` exist
+  make a new one (except `/proc/<pid>/comm` and `/proc/<pid>/task/<tid>/comm` for its own process).
+  Only `/proc/self`, `/proc/<pid>/stat`, `/proc/<pid>/status`, `/proc/<pid>/comm`, `/proc/<pid>/syscall`,
+  `/proc/<pid>/task`, `/proc/<pid>/task/<tid>/stat`, `/proc/<pid>/task/<tid>/status`,
+  `/proc/<pid>/task/<tid>/comm`, and `/proc/<pid>/task/<tid>/syscall` exist
   under `/proc`, and nothing can be put into `/tmp`.
 
 - **Shared memory with a name.** A program shares memory only with its children. There is no

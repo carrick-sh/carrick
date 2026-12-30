@@ -128,8 +128,8 @@ fn send_all<S: Sys>(
                 }
             });
         }
-        What::File(_, crate::descriptors::Reads::Text(_)) => {
-            return Err(Errno::EINVAL.into());
+        What::File(place, crate::descriptors::Reads::Text(_)) => {
+            return write_made_up(cx, me, place, len, buffers);
         }
         // None of these is ever open for writing.
         What::Input(_) | What::Reading(_) | What::File(..) | What::Folder(..) | What::Place(_) => {
@@ -247,6 +247,32 @@ impl From<NotCopied> for Early {
         }
     }
 }
+/// Writes to a made-up file (for example `/proc/<pid>/comm`). Read-only rows answer `EINVAL`.
+///
+/// Bare: byte count requested by the caller.
+#[inline(never)]
+fn write_made_up<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    place: &crate::node::Place<S>,
+    len: usize,
+    buffers: impl Iterator<Item = UserRange>,
+) -> Result<ByteCount, Early> {
+    let mut buffer = [0u8; 16];
+    let want = len.min(buffer.len());
+    if want > 0 {
+        let dst = Racy::of(&mut buffer);
+        let dst = must(dst.part(0, want), "at most as long as the buffer");
+        let end = Transfer::of_pieces(&cx.space, buffers, want).get(&mut cx.at, &cx.me, &dst);
+        end.map_err(|why| crate::args::not_copied(cx, why))?;
+    }
+    let slice = must(buffer.get(..want), "want fits in buffer");
+    place
+        .write(cx, me, slice)
+        .map_err(|why| why.into_early(Errno::EINVAL))?;
+    Ok(ByteCount::capped(len))
+}
+
 /// What a call answers whose read or write has ended before its time.
 pub(crate) fn early<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>, why: StreamEnd) -> NotYet {
     match why {
