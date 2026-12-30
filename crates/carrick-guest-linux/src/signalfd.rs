@@ -157,10 +157,11 @@ pub(crate) fn read<S: Sys>(
         return Err(Errno::EINVAL.into());
     }
     let news = news(cx, me)?;
+    let kernel = cx.kernel();
     let mut next = Some(waits(cx, me, Cut::Restarts, |cx| {
         loop {
             let (got, before) = news.looks(&mut cx.at, watches, |at, set| {
-                me.signals().takes_one_of(at, set)
+                me.signals().takes_one_of(at, set, kernel)
             });
             if let Some(got) = got {
                 return Ok(got);
@@ -192,7 +193,7 @@ pub(crate) fn read<S: Sys>(
             }
         }
         let set = watches.set(&mut cx.at);
-        next = me.signals().takes_one_of(&mut cx.at, set)
+        next = me.signals().takes_one_of(&mut cx.at, set, kernel)
     }
     Ok(ByteCount::capped(done.saturating_mul(ONE)))
 }
