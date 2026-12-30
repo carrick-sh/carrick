@@ -19,7 +19,7 @@ use carrick_ladder::{
 };
 use carrick_linux::Packer;
 use carrick_linux_abi::{Errno, Features, LINUX, x86_64::*};
-use carrick_mem::{Array, Counted, Pool, Pooled, Ref, Space, Sys, as_dyn};
+use carrick_mem::{Array, Bytes, Counted, Pool, Pooled, Ref, Space, Sys, as_dyn};
 use carrick_sync::{Alerts, At, Drain, Gate, ObjectL, State, Top, Until};
 use carrick_wire::{BootRecord, End, How, News, PersonalityName, StartError, bytes_of};
 use core::mem;
@@ -127,8 +127,8 @@ impl Pooled for ShortThread {
     fn last(&mut self, _: &mut At<'_, Drain>) {}
 }
 impl ThreadRole<Fakes> for ShortThread {
-    fn load(&self, cx: &mut Cx<'_, Fakes>, what: &Launch<Fakes>) -> Result<(), StartError> {
-        self.0.load(cx, what)
+    fn load(&self, cx: &mut Cx<'_, Fakes>, payload: &Bytes<Fakes>) -> Result<(), StartError> {
+        self.0.load(cx, payload)
     }
     fn syscall(&self, cx: &mut Cx<'_, Fakes>, imm: u16) {
         let [n, ..] = cx.regs().call;

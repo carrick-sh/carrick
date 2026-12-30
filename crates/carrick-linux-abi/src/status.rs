@@ -51,20 +51,45 @@ pub enum Status {
     Signalled(Signal),
 }
 
+/// What a parent hears of its child: wait(2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChildDid {
+    Ended(Status),
+    /// It stands still, by this signal.
+    Stopped(Signal),
+    /// It has stood, and runs again.
+    WentOn,
+}
+impl From<Status> for ChildDid {
+    fn from(how: Status) -> ChildDid {
+        ChildDid::Ended(how)
+    }
+}
+
 record! {
-    /// How a child ended, as `wait4` writes it. The macros in wait(2) take it apart: a code is in the second byte,
-    /// and a signal in the first, which is 0 after a code.
+    /// What a child did, as `wait4` writes it. The macros in wait(2) take it apart: a code is in the second byte,
+    /// and a signal in the first, which is 0 after a code. A stop has its signal where the code would be, and 127 in the first byte.
     ///
     /// Linux adds 128 to the signal if there is a core file. We never write one.
     pub struct WaitStatus(u32);
 }
-impl From<Status> for WaitStatus {
-    fn from(status: Status) -> WaitStatus {
-        WaitStatus(match status {
-            Status::Exited(code) if wrong!(ACodeLooksLikeASignal) => u32::from(code.get()),
-            Status::Exited(code) => u32::from(code.get()) << 8,
-            Status::Signalled(signal) => u32::from(signal.get()),
+impl From<ChildDid> for WaitStatus {
+    fn from(did: ChildDid) -> WaitStatus {
+        WaitStatus(match did {
+            ChildDid::Ended(Status::Exited(code)) if wrong!(ACodeLooksLikeASignal) => {
+                u32::from(code.get())
+            }
+            ChildDid::Ended(Status::Exited(code)) => u32::from(code.get()) << 8,
+            ChildDid::Ended(Status::Signalled(signal)) => u32::from(signal.get()),
+            ChildDid::Stopped(signal) if wrong!(AStopLooksLikeAnEnd) => signal.get().into(),
+            ChildDid::Stopped(signal) => u32::from(signal.get()) << 8 | 0x7f,
+            ChildDid::WentOn => 0xffff,
         })
+    }
+}
+impl From<Status> for WaitStatus {
+    fn from(how: Status) -> WaitStatus {
+        ChildDid::from(how).into()
     }
 }
 

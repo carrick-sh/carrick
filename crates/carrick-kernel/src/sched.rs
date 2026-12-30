@@ -11,7 +11,9 @@ use crate::{
     trace::{count, noted, out, trace},
     worked::{Account, Leaves, Usage, Worked},
 };
-use carrick_arch::{Arch, CpuHead, CpuId, HaltCode, KernelStack, LockOf, SavedSp, Ticks};
+use carrick_arch::{
+    Arch, CpuHead, CpuId, HaltCode, KernelStack, LockOf, OwnerCount, SavedSp, Ticks,
+};
 use carrick_mem::{Memory, Note, Pocket, PocketSize, Ref, STEPS_IN_ONE_HOLD, Space, Sys};
 use carrick_sync::{
     AlarmIs, At, ChangeL, Clock, CpuL, Current, Drain, DrainList, Keep, Keeps, Law, Level, Locked,
@@ -535,6 +537,10 @@ impl<A: Arch> Sys for Real<A> {
     }
     fn told_in_one_hold(count: usize) {
         A::told_in_one_hold(count)
+    }
+    #[inline]
+    fn fewer_owners() -> Option<OwnerCount> {
+        A::fewer_owners()
     }
     #[cfg(carrick_planted)]
     fn wait_until_fatal<H: carrick_sync::MayWaitForever>(

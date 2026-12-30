@@ -1,7 +1,7 @@
 {
   "program": "eventfd2",
   "arch": "aarch64",
-  "program_sha256": "d99c944dd35e105ef844f95819133c9befde8633b32e3098776fc0b5c4d675ff",
+  "program_sha256": "da2d44825663e3926d0f710f8bdd3441518fd476e078fa9b1b7e57d9ccb4e928",
   "args": [
     "waits"
   ],
@@ -14,19 +14,20 @@
     "kind": "exited",
     "code": 0
   },
-  "stdout_bytes": 562,
-  "stdout_sha256": "bd35f697fdd8615c4260090bc341d46a9ea4d5cbb51c71cf5733c829a8d932d8",
-  "stdout": "nothing is in it, and a child writes\n  read 8\n      and gives 3\n  poll 1\n    read 8\n      and gives 4\nit's full, and a child reads\n  write 8\n    read 8\n      and gives 2\n  poll 4\ntwo children wait, and get one each: EFD_SEMAPHORE, and 2\n  one has read 1\n  one has read 1\n  poll 0\ntwo children wait: 5, and later 5 again\n  one has read 5\n  one has read 5\n  poll 0\na handler hears a signal again and again\n  read, without SA_RESTART -4\n  write -4\n  read, with SA_RESTART 8\n    it gives 7\nsomebody stops it again and again, and it goes on each time\n  it has read 6\n",
+  "stdout_bytes": 538,
+  "stdout_sha256": "9a85f108c8eadc89520aefbd06e15fb7535ad6e64e3f289ee0d5f5073dba0308",
+  "stdout": "nothing is in it, and a child writes\n  read 8\n      and gives 3\n  poll 1\n    read 8\n      and gives 4\nit's full, and a child reads\n  write 8\n    read 8\n      and gives 2\n  poll 4\ntwo children wait, and get one each: EFD_SEMAPHORE, and 2\n  one has read 1\n  one has read 1\n  poll 0\ntwo children wait: 5, and later 5 again\n  one has read 5\n  one has read 5\n  poll 0\na handler hears a signal again and again\n  read, without SA_RESTART -4\n  write -4\n  read, with SA_RESTART 8\n    it gives 7\n  writev of 1, and of too much 8\n    it has added 1\n",
   "stderr_bytes": 0,
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "8ae467a4c9203bc731526f109d1d6e2a9077fd02f42a11d50895480af6ca3830",
+    "by_sha256": "7d930bc26a319d971525edf968894f128bf350ce3f027b733db35220036e53d0",
     "noticed": [
       19,
       57,
       63,
       64,
+      66,
       73,
       101,
       124,

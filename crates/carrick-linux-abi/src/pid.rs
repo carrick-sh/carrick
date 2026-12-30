@@ -291,6 +291,14 @@ impl WaitOptions {
     pub const fn for_ends(self) -> bool {
         self.has(WaitOptions::WEXITED)
     }
+    /// For a child that stands still: `WUNTRACED`, `WSTOPPED`.
+    pub const fn for_stops(self) -> bool {
+        self.has(WaitOptions::WSTOPPED)
+    }
+    /// For a child that goes on: `WCONTINUED`.
+    pub const fn for_continues(self) -> bool {
+        self.has(WaitOptions::WCONTINUED)
+    }
     pub const fn sees(self) -> Sees {
         if self.has(WaitOptions::WALL) {
             Sees::All

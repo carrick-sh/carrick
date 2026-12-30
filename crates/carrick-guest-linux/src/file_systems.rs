@@ -2,6 +2,7 @@
 //!
 //! Each image is one of its own, as large as its packed file, and nobody can write there. `docs/linux.md` says what differs from what
 //! Docker shows.
+use crate::descriptors::NoInfo;
 use crate::{
     Place, Text, arguments,
     attributes::device_of,
@@ -53,7 +54,8 @@ pub(crate) fn fstatfs<S: Sys>(
 ) -> Result<(), Early> {
     let file = me.process.files.open.get(&mut cx.at, args.fd.read()?)?;
     let its = match file.info() {
-        Err(node) => of_a_tree(cx, me, node)?,
+        Err(NoInfo::NobodyKnows) => return Err(Early::Unwritten),
+        Err(NoInfo::Of(node)) => of_a_tree(cx, me, node)?,
         Ok(info) => FileSystem {
             kind: if info.mode.is_a(FileKind::Pipe) || wrong!(TheNullDeviceIsAPipe) {
                 FileSystemKind::Pipes
