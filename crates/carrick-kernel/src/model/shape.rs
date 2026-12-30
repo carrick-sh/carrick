@@ -8,7 +8,7 @@ use super::{
 };
 use crate::shape::{LONGEST, Nests, Refused, STEPS, Shape, Way};
 use carrick_sync::{At, Current, Drain, Law, Level, Locked, WatchL};
-use std::{boxed::Box, cell::Cell, sync::Arc, vec::Vec};
+use std::{boxed::Box, cell::Cell, rc::Rc, sync::Arc, vec::Vec};
 
 crate::scenarios! {
     two_close_a_ring = two_close_a_ring::<SHIPS>, Some(2);
@@ -174,8 +174,8 @@ impl<const SHIPS: bool> All<SHIPS> {
         thread: usize,
         outer: &File<SHIPS>,
         inner: &File<SHIPS>,
-    ) -> Arc<Cell<Option<Hears>>> {
-        let hears = Arc::new(Cell::new(None));
+    ) -> Rc<Cell<Option<Hears>>> {
+        let hears = Rc::new(Cell::new(None));
         let (its, outer, inner) = (hears.clone(), outer.clone(), inner.clone());
         beside::<SHIPS>(move || {
             runs(self.me(thread));
