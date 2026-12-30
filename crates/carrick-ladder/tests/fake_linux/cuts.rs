@@ -82,40 +82,59 @@ impl Family {
     }
 }
 
-/// A process sleeps in `rt_sigsuspend`, whose mask holds SIGUSR1 back, and the process doesn't. It stops, SIGUSR1 comes, and it goes on. The call has
-/// ended with the stop, so the handler of SIGUSR1 runs, and then the call is made again and sleeps on. SIGUSR2's handler ends it
-/// *(record: `stopmatrix-edges`)*.
+/// A process sleeps in a call whose mask holds SIGUSR1 back, and the process itself doesn't. It stops, SIGUSR1 comes, and it goes on. The call has ended with
+/// the stop, so the handler of SIGUSR1 runs, and then the call is made again and sleeps on. SIGUSR2's handler ends it *(record:
+/// `stopmatrix-edges`)*. That goes for `rt_sigsuspend`, and for `ppoll` with and without a time.
 #[test]
 fn a_stop_gives_a_signal_to_a_call_that_holds_it_back() {
     const USR1: Signal = Signal::SIGUSR1;
     const USR2: Signal = Signal::SIGUSR2;
-    let mut all = Family::new();
-    let first = all.handler(|_| ());
-    let second = all.handler_marks(HANDLED, 1);
-    let child = all.here();
-    all.suspends(&[USR1]);
-    all.finds_at(HANDLED, 1);
-    all.finds_held_back(&[]);
-    all.ends();
-    let begins = all.here();
-    all.pipes(OWN, 0, [TOLD, TELLS]);
-    all.catches(USR1, first, SA_RESTART, 0);
-    all.catches(USR2, second, SA_RESTART, 0);
-    all.forks(child, 2);
-    all.comes_to(FIRST);
-    all.does([KILL, 2, Signal::SIGSTOP.get().into()]);
-    all.waits_for_a_stop(2, stopped_by(Signal::SIGSTOP));
-    all.does([KILL, 2, USR1.get().into()]);
-    all.does([KILL, 2, Signal::SIGCONT.get().into()]);
-    // Its handler runs while the call goes on.
-    all.moves(READ, [TOLD, 1], FAR, bytes(1));
-    all.comes_to(SECOND);
-    all.does([KILL, 2, USR2.get().into()]);
-    all.waits_for_a_good_one(2);
-    all.ends();
+    let its_mask = TAKES;
+    let its_time = TAKES + 8;
+    let ppoll = |time| {
+        let list = with_a_third(0, time);
+        [with_a_fifth(PPOLL, SET), list, with_a_fourth(0, its_mask)]
+    };
+    let calls = [
+        [RT_SIGSUSPEND, its_mask.into(), SET.into()],
+        ppoll(its_time),
+        ppoll(0),
+    ];
     alone(
         "cuts::a_stop_gives_a_signal_to_a_call_that_holds_it_back",
-        || in_this_order(all, begins, &[FIRST, SECOND]),
+        || {
+            let mut one = OneByOne::new();
+            for call in calls {
+                let mut all = Family::new();
+                let first = all.handler(|_| ());
+                let second = all.handler_marks(HANDLED, 1);
+                let child = all.here();
+                all.puts(&[set(&[USR1]), 5, 0]);
+                all.asks(call, Errno::EINTR.into());
+                all.finds_at(HANDLED, 1);
+                all.finds_held_back(&[]);
+                all.ends();
+                let begins = all.here();
+                all.pipes(OWN, 0, [TOLD, TELLS]);
+                all.catches(USR1, first, SA_RESTART, 0);
+                all.catches(USR2, second, SA_RESTART, 0);
+                all.forks(child, 2);
+                all.comes_to(FIRST);
+                all.does([KILL, 2, Signal::SIGSTOP.get().into()]);
+                all.waits_for_a_stop(2, stopped_by(Signal::SIGSTOP));
+                all.does([KILL, 2, USR1.get().into()]);
+                all.does([KILL, 2, Signal::SIGCONT.get().into()]);
+                // Its handler runs while the call goes on.
+                all.moves(READ, [TOLD, 1], FAR, bytes(1));
+                all.comes_to(SECOND);
+                all.does([KILL, 2, USR2.get().into()]);
+                all.waits_for_a_good_one(2);
+                all.ends();
+                let (last, _) = one.goes_through(&all, begins, &[FIRST, SECOND]);
+                assert_eq!(last, EXITED, "how the parent ended, with {call:x?}")
+            }
+            stop(one.host)
+        },
     )
 }
 

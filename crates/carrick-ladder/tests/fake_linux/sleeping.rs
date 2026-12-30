@@ -282,7 +282,8 @@ fn a_handler_ends_a_sleep_and_says_what_is_left() {
 }
 /// A process stops one second after its sleep of five began, and stands for two or for seven. The sleep ends when it would have ended without that, or
 /// as soon as the process goes on. The program hears that four seconds were left as the stop came. A handler that comes meanwhile changes nothing about
-/// that, and a bad place for it ends the sleep as the process goes on *(records: `stopmatrix-edges`, `stopmatrix-clocks`)*.
+/// that, and a bad place for it ends the sleep as the process goes on *(records: `stopmatrix-edges`, `stopmatrix-clocks`)*. If the process stops once
+/// more, the second number counts. A sleep until a moment has nothing left, and writes nothing.
 #[test]
 fn a_stop_says_what_is_left_of_a_sleep() {
     #[derive(Clone, Copy, Debug)]
@@ -290,7 +291,11 @@ fn a_stop_says_what_is_left_of_a_sleep() {
         ItSleepsOn,
         AHandlerRuns,
         ItSaysSoNowhere,
+        ItStopsOnceMore,
+        ItIsUntilAMoment,
     }
+    const THIRD: u64 = SECOND + 8;
+    const FOURTH: u64 = THIRD + 8;
     use Behind::*;
     alone("sleeping::a_stop_says_what_is_left_of_a_sleep", || {
         let mut machine = InTime::new(1);
@@ -299,6 +304,8 @@ fn a_stop_says_what_is_left_of_a_sleep() {
             (7, ItSleepsOn),
             (2, AHandlerRuns),
             (2, ItSaysSoNowhere),
+            (2, ItStopsOnceMore),
+            (2, ItIsUntilAMoment),
         ] {
             let name = std::format!("it stands for {stands} seconds, {behind:?}");
             machine.next_second();
@@ -306,14 +313,23 @@ fn a_stop_says_what_is_left_of_a_sleep() {
             let handler = all.handler_marks(HANDLED, 1);
             let sleeper = all.here();
             all.empties(2);
-            all.puts(&[5, 0]);
+            let until = matches!(behind, ItIsUntilAMoment);
+            all.puts(if until { &LONGEST } else { &[5, 0] });
             let (place, answer, given) = match behind {
                 ItSleepsOn => (GIVES, bytes(0), [4, 0]),
                 AHandlerRuns => (GIVES, Errno::EINTR.into(), [4, 0]),
                 ItSaysSoNowhere => (NOWHERE, Errno::EFAULT.into(), [NOT_YET; 2]),
+                ItStopsOnceMore => (GIVES, bytes(0), [1, 0]),
+                ItIsUntilAMoment => (GIVES, Errno::EINTR.into(), [NOT_YET; 2]),
             };
             poll_lists::is_about_to_sleep(&mut all);
-            all.asks(nanosleep(TAKES, place), answer);
+            let call = match behind {
+                ItIsUntilAMoment => clock_nanosleep(REAL, UNTIL, TAKES, place),
+                ItSleepsOn | AHandlerRuns | ItSaysSoNowhere | ItStopsOnceMore => {
+                    nanosleep(TAKES, place)
+                }
+            };
+            all.asks(call, answer);
             all.finds(&given);
             all.ends();
             let begins = all.here();
@@ -324,16 +340,27 @@ fn a_stop_says_what_is_left_of_a_sleep() {
             all.does([KILL, 2, Signal::SIGSTOP.get().into()]);
             all.waits_for_a_stop(2, stopped_by(Signal::SIGSTOP));
             all.comes_to(SECOND);
-            if let AHandlerRuns = behind {
+            if let AHandlerRuns | ItIsUntilAMoment = behind {
                 all.does([KILL, 2, Signal::SIGUSR1.get().into()])
             }
             all.does([KILL, 2, Signal::SIGCONT.get().into()]);
+            let mut places = vec![(FIRST, Ticks(HZ)), (SECOND, Ticks(stands * HZ))];
+            if let ItStopsOnceMore = behind {
+                // It sleeps on before the next stop.
+                all.does([SCHED_YIELD, 0, 0]);
+                all.comes_to(THIRD);
+                all.does([KILL, 2, Signal::SIGSTOP.get().into()]);
+                all.waits_for_a_stop(2, stopped_by(Signal::SIGSTOP));
+                all.comes_to(FOURTH);
+                all.does([KILL, 2, Signal::SIGCONT.get().into()]);
+                // One second is left, and its time goes on.
+                places.extend([(THIRD, Ticks(HZ)), (FOURTH, Ticks(HZ))])
+            }
             all.waits_for_a_good_one(2);
             all.ends();
-            let places = [(FIRST, Ticks(HZ)), (SECOND, Ticks(stands * HZ))];
             let (_, gaps) = (machine.one).goes_through_in_time(&all, begins, &places);
             let job = machine.one.ran;
-            machine.now += (1 + stands) * HZ;
+            machine.now += places.iter().map(|(_, passes)| passes.0).sum::<u64>();
             assert_eq!(gaps, Gaps::NONE, "{name}");
             if let (2, ItSleepsOn) = (stands, behind) {
                 machine.passes(2 * HZ - 1);

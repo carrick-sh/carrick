@@ -42,6 +42,8 @@ carrick_wire::mistakes! {
     AStopGivesAPollItsTimeAgain => ["carrick-ladder poll_lists::a_stop_leaves_the_time_of_a_poll_as_it_was" says "a tick too late"];
     /// A process stops in the middle of a `ppoll`, and the time of the call goes on meanwhile, as that of a `poll` does.
     ATimeGoesOnInAStop => ["carrick-ladder poll_lists::a_stop_holds_up_the_time_of_a_ppoll" says "too early"];
+    /// A `ppoll` without a time goes on behind a stop with the mask of the call, and isn't made again.
+    OnlyATimeStandsStill => ["carrick-ladder cuts::a_stop_gives_a_signal_to_a_call_that_holds_it_back" says "nobody has come to place 1"];
     /// A handler ends a `ppoll` whose process stood meanwhile, and what is left of the time is measured only then.
     AHandlersStopCounts => ["carrick-ladder poll_lists::a_stop_holds_up_the_time_of_a_ppoll" says "how the parent ended"];
     /// A `ppoll` can't write what is left of its time, and is made again behind a stop all the same.

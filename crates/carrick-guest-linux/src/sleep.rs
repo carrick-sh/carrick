@@ -125,9 +125,7 @@ fn sleeps<S: Sys>(
     left: Option<Place<TimeSpec>>,
     asked: Duration,
 ) -> Result<(), Early> {
-    // Only whoever hears of it needs it.
-    let hears = left.filter(|_| matches!(target, Target::Moment(_)));
-    let behind = if hears.is_some() && !wrong!(AStopSaysNothingIsLeft) {
+    let behind = if left.is_some() && !wrong!(AStopSaysNothingIsLeft) {
         BehindAStop::IsMadeAgain
     } else {
         BehindAStop::GoesOn
@@ -150,7 +148,9 @@ fn sleeps<S: Sys>(
                         Ok(_) => stop("it waits for nothing, and that has come"),
                         Err(Ended::TimedOut) => return Ok(()),
                         Err(why) => {
-                            is_left.set(cx.left_until(until).unwrap_or_default());
+                            if is_left.get() == Duration::ZERO || !wrong!(ASleepKeepsItsFirstRest) {
+                                is_left.set(cx.left_until(until).unwrap_or_default())
+                            }
                             return Err(why.into());
                         }
                     }
@@ -205,7 +205,7 @@ fn sleeps<S: Sys>(
         {
             is_left.set(cx.left_until(until).unwrap_or_default())
         }
-        if let Some(left) = &hears {
+        if let Some(left) = &left {
             let rest = if wrong!(WhatIsLeftIsWhatWasAsked) {
                 asked
             } else {
