@@ -4375,8 +4375,9 @@ impl<S: Sys> State for Children<S> {
             return false;
         }
         if self.news.is_nothing() || wrong!(ASleeperLooksAtAll) {
-            return self.found(wants).is_some()
-                || wrong!(WhoeverLeavesIsGone) && self.has_nobody(wants);
+            let says = self.first_found(wants);
+            self.news.has_said.set(says);
+            return says.is_some() || wrong!(WhoeverLeavesIsGone) && self.has_nobody(wants);
         }
         let says = self.hears(wants).ok();
         self.news.has_said.set(says);
@@ -4403,15 +4404,18 @@ impl<S: Sys> State for Children<S> {
             wants.whom
         };
         let wants = &Wants { whom, ..*wants };
-        // `ready` has just asked the same.
+        // `ready` has just asked the same, and a look may be dear.
         let said = self.news.has_said.take();
         let said = said.filter(|_| !wrong!(AnyChildWillDo));
         let said = said.filter(|_| !wrong!(WhoeverGetsOneLooksTwice));
-        let got = if self.news.is_nothing() {
-            self.first_found(wants).unwrap_or(Hears::Nobody)
-        } else {
-            said.unwrap_or_else(|| self.hears(wants).unwrap_or(Hears::Nobody))
-        };
+        let got = said.unwrap_or_else(|| {
+            let again = if self.news.is_nothing() {
+                self.first_found(wants)
+            } else {
+                self.hears(wants).ok()
+            };
+            again.unwrap_or(Hears::Nobody)
+        });
         let pid = match got {
             Hears::This(pid) => pid,
             // The news stays, and everybody is woken who sleeps for it. If only one were, it might find another child first, and the rest would sleep on.
@@ -4452,7 +4456,8 @@ impl<S: Sys> State for Children<S> {
 }
 impl<S: Sys> InRounds for Children<S> {
     /// A look here is a whole wait: it asks the row up to 36 times, for each half, each sort, and each place where a thread's children may stand. With
-    /// 1,000 children the dearest one takes about 420 steps, and a hold may take 6,000. With this many there is room for a row that is 20 deep.
+    /// 1,000 children the dearest one takes about 420 steps, and a hold may take 6,000. Whoever finds something is told what the look has found, and nobody
+    /// looks again for that. With this many there is room for a row that is 20 deep.
     const A_PORTION: usize = 8;
 }
 impl<S: Sys> Children<S> {

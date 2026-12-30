@@ -121,7 +121,6 @@ impl<W: Says> State for Shown<W> {
     }
     fn take(&mut self, _: &Rounds, _: &Wants<W>) {}
 }
-impl<W: Says> OnlyLooks for Shown<W> {}
 impl<W: Says> InRounds for Shown<W> {
     const A_PORTION: usize = if cfg!(test) {
         1
@@ -129,6 +128,7 @@ impl<W: Says> InRounds for Shown<W> {
         carrick_sync::A_PORTION
     };
 }
+impl<W: Says> OnlyLooks for Shown<W> {}
 
 /// Where whoever watches a thing waits. A thing has one for each of its sides, and it's an object of its own: the thing may go while there is
 /// still a rest here.
