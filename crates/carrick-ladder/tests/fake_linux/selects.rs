@@ -222,25 +222,38 @@ fn a_select_goes_by_its_first_argument() {
     const THIRD_WORD: u32 = 130;
     const ALL: Three = [&[FROM, SECOND_WORD, THIRD_WORD], &[], &[]];
     const F_DUPFD: u64 = 0;
-    let rows: [(u32, Option<Three>, usize); 8] = [
-        (FROM, Some([&[]; 3]), 0),
-        (FROM + 1, Some([&[FROM], &[], &[]]), 1),
-        (SECOND_WORD, Some([&[FROM], &[], &[]]), 1),
-        (SECOND_WORD + 1, Some([&[FROM, SECOND_WORD], &[], &[]]), 2),
-        (THIRD_WORD, Some([&[FROM, SECOND_WORD], &[], &[]]), 2),
-        (THIRD_WORD + 1, Some(ALL), 3),
+    const OPEN: &[u32] = &[SECOND_WORD, THIRD_WORD];
+    let rows: [(&[u32], u32, Option<Three>, usize); 9] = [
+        (OPEN, FROM, Some([&[]; 3]), 0),
+        (OPEN, FROM + 1, Some([&[FROM], &[], &[]]), 1),
+        (OPEN, SECOND_WORD, Some([&[FROM], &[], &[]]), 1),
+        (
+            OPEN,
+            SECOND_WORD + 1,
+            Some([&[FROM, SECOND_WORD], &[], &[]]),
+            2,
+        ),
+        (OPEN, THIRD_WORD, Some([&[FROM, SECOND_WORD], &[], &[]]), 2),
+        (OPEN, THIRD_WORD + 1, Some(ALL), 3),
         // There is none above it, and nobody asks for more than there are.
-        (MOST, Some(ALL), 3),
-        (0, None, 0),
+        (OPEN, MOST, Some(ALL), 3),
+        (OPEN, 0, None, 0),
+        // Nobody has the two others, and no open one comes behind them. So they are no EBADF, and nobody writes to their words.
+        (&[], MOST, Some(ALL), 1),
     ];
     alone("selects::a_select_goes_by_its_first_argument", || {
         let mut one = OneByOne::new();
-        for (below, found, how_many) in rows {
+        for (open, below, found, how_many) in rows {
+            let what = if open.is_empty() {
+                "only the first is open"
+            } else {
+                "all are open"
+            };
             let mut all = Family::new();
             let begins = all.here();
             has_two_pipes(&mut all);
             all.moves(WRITE, [TO, 1], FAR, bytes(1));
-            for fd in [SECOND_WORD, THIRD_WORD] {
+            for &fd in open {
                 all.asks([FCNTL, with_a_third(FROM, fd), F_DUPFD], bytes(fd as usize))
             }
             let asks = Asks {
@@ -251,9 +264,47 @@ fn a_select_goes_by_its_first_argument() {
             all.selects(asks, ALL, bytes(how_many), found);
             all.ends();
             let end = one.goes_through(&all, begins, &[]);
-            assert_eq!(end, (EXITED, Gaps::NONE), "below {below}")
+            assert_eq!(end, (EXITED, Gaps::NONE), "below {below}, {what}")
         }
         stop(one.host)
+    })
+}
+/// A `select` of hundreds of descriptors gives way in the middle: [`a_long_call`]. All of them are ends to write to, so none is ever in a set to
+/// read.
+#[test]
+fn a_long_select_gives_way() {
+    const WRITES: u32 = 4;
+    const LAST: u32 = 600;
+    const SET: u64 = OWN + 0x680;
+    alone("selects::a_long_select_gives_way", || {
+        let comes = |all: &mut Family| {
+            all.0.push(Step::Call([DUP, WRITES.into(), 0]));
+            let last = Answer::from(Fd::new(LAST.into()).expect("a descriptor"));
+            let n = last.register();
+            all.0.push(Step::Until { back: 1, n });
+            let these: Vec<_> = (WRITES..=LAST).collect();
+            for nth in 0..=LAST / 64 {
+                let its = word(&these, nth);
+                all.0.push(Step::Store(SET + 8 * u64::from(nth), its))
+            }
+            all.0.push(Step::Store(TIME, 0));
+            all.0.push(Step::Store(TIME + 8, 0))
+        };
+        let selects = |all: &mut Family, _| {
+            let call = [
+                with_a_fifth(PSELECT6, half(TIME)),
+                with_a_third(LAST + 1, 0),
+                with_a_fourth(half(SET), 0),
+            ];
+            all.asks(call, bytes(0))
+        };
+        // The fork has left this page to both, and a look that has to copy it first could give way there.
+        let uses = |all: &mut Family| all.0.push(Step::Store(OWN, 0));
+        let program = a_long_call(comes, uses, |_| (), selects);
+        let each = [(String::from("a long select gives way"), program)];
+        let mut host = linux_then(1);
+        long_calls(&mut host, each, &[FIRST], EXITED, |_, _, _| ());
+        stop(host)
     })
 }
 /// Nothing comes. The call ends with the first tick that isn't too early. The sets are empty then, and no time is left. `select` counts microseconds,

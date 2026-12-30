@@ -525,7 +525,7 @@ record! {
 }
 impl FdBits {
     pub const NONE: FdBits = FdBits(0);
-    /// Bare: a count of descriptors.
+    /// How many descriptors one of these is about.
     pub const DESCRIPTORS: u32 = u64::BITS;
 
     /// Only the first `n` of them.

@@ -523,6 +523,11 @@ fn selects<S: Sys>(
 ) -> Result<ReadyCount, Early> {
     let highest = me.process.files.open.highest(&mut cx.at);
     let words = highest.map_or(0, |fd| fd.get() / FdBits::DESCRIPTORS);
+    let words = if wrong!(ASelectLooksPastTheLast) {
+        words.saturating_add(16)
+    } else {
+        words
+    };
     let there_are = words.saturating_add(1).saturating_mul(FdBits::DESCRIPTORS);
     let mut all = Sets::of_nobody(below?.at_most(there_are));
     all.copy(cx, sets)?;
@@ -627,6 +632,8 @@ impl<S: Sys> Sets<S> {
         Ok(())
     }
     /// One word of each set. Says which of its descriptors are now in which set.
+    ///
+    /// Bare: a count, of the descriptors before this word.
     fn word(
         &self,
         cx: &mut Cx<'_, S>,
@@ -685,7 +692,7 @@ impl<S: Sys> Asks<S> for Sets<S> {
             }
             let some = asked.into_iter().fold(FdBits::NONE, FdBits::or);
             done = done.saturating_add(some.each().count()).saturating_add(1);
-            if done >= AT_ONCE {
+            if done >= AT_ONCE && !wrong!(ALongSelectNeverBreathes) {
                 cx.breathe()?;
                 done = 0
             }

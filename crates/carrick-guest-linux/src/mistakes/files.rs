@@ -78,6 +78,10 @@ carrick_wire::mistakes! {
     ACutSelectEmptiesItsSets => ["carrick-ladder selects::a_handler_ends_a_select" says "23, flags 0"];
     /// `select` goes by the bits above its first argument too.
     SelectReadsWholeWords => ["carrick-ladder selects::a_select_goes_by_its_first_argument" says "below 3"];
+    /// `select` hears EBADF of a closed descriptor far above the last one that is open.
+    ASelectLooksPastTheLast => ["carrick-ladder selects::a_select_goes_by_its_first_argument" says "only the first is open"];
+    /// A `select` of hundreds of descriptors never gives way.
+    ALongSelectNeverBreathes => ["carrick-ladder selects::a_long_select_gives_way" says "a long select gives way"];
     /// Somebody closes a descriptor while a `select` sleeps at it, and that says EBADF at the end.
     ALaterCloseIsAnError => ["carrick-ladder selects::a_descriptor_goes_while_somebody_selects_it" says "code: 3"];
     /// `FIONREAD` says that nothing of an input is there, however much is.
