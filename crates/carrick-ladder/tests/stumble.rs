@@ -1862,7 +1862,7 @@ fn a_signal_may_come_before_the_end() {
     ignore = "only a build with planted mistakes has these places"
 )]
 fn a_handlers_frame_may_lack_either_page() {
-    carrick_bare::alone(LIMIT, || {
+    alone(LIMIT, || {
         let all = Program::all(|name| name == "frame_over_pages");
         let [program] = &all[..] else {
             panic!("there is one `frame_over_pages`")
