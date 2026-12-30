@@ -720,6 +720,8 @@ fn two_wait_for_one_stop<const SHIPS: bool>() {
 /// The parent's first thread sleeps in a wait for a stop. A signal ends that sleep, and before the thread has left the queue, its child stops. So
 /// somebody looks for it, finds the stop, and can't tell it. Between the two another child has ended, and the parent's second thread asks for that one
 /// and doesn't sleep. Whenever it does, it hears of its own child, or that it's not yet over.
+///
+/// The forced switch comes while the second thread asks. All before and after that runs in one order, or this would take minutes.
 fn beside_a_lost_sleep<const SHIPS: bool>() {
     const SLEEPS_SOON: u32 = 1;
     const ASKS_NOW: u32 = 2;
@@ -733,6 +735,7 @@ fn beside_a_lost_sleep<const SHIPS: bool>() {
     }
     const WNOHANG: u64 = 1;
     const NEWS: Signal = Signal::SIGUSR1;
+    loom::stop_exploring();
     runs_with_threads::<SHIPS>(|cx, its| {
         HEARD.set(None);
         SLEEPS.set(Some(its.called().tid()));
@@ -764,6 +767,7 @@ fn beside_a_lost_sleep<const SHIPS: bool>() {
             let how = WaitOptions::from_arg(WNOHANG).expect("a good one");
             let whom = Whom::One(MEANS.get().expect("the first child"));
             wait_for::<SHIPS>(SLEEPS_SOON);
+            loom::explore();
             reach::<SHIPS>(ASKS_NOW);
             HEARD.set(Some(waits_by(
                 its.member(),
@@ -772,6 +776,7 @@ fn beside_a_lost_sleep<const SHIPS: bool>() {
                 whom,
                 how,
             )));
+            loom::stop_exploring();
             reach::<SHIPS>(HAS_ASKED);
             cx.end_thread(WELL.into())
         });
