@@ -1,7 +1,7 @@
 {
   "program": "pidfd_wakes",
   "arch": "x86_64",
-  "program_sha256": "2532237efc8cf0d2540976a4350f01da52a1fdd669bbe5e7d82eb0d500333d8e",
+  "program_sha256": "42df4cf8cd21262eb326f977f8facae18d1043ecbe84e91a42fa5b6a09bd0055",
   "kernel": "7.0.0-1020-azure",
   "taken": {
     "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
@@ -18,7 +18,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "f652bb75908f450915bb589322ed4df29434bb5fb0b0f49bbc2c2c0bd1e6177b",
+    "by_sha256": "b7e2c04fbede025c91c3317c262f2bdc61ae3ab56d1e17eb27921aea278f35b1",
     "noticed": [
       0,
       1,

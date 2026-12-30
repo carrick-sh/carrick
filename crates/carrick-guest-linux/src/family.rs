@@ -3084,8 +3084,6 @@ struct Children<S: Sys> {
     waited_for: Spent,
     /// What this process has used itself. Its last thread says so, before it leaves its family.
     its: Spent,
-    #[cfg(carrick_planted)]
-    planted: planted::Unseen,
 }
 /// Who has the children of a process that has just ended, as its parent sees it.
 #[derive(Clone, Copy)]
@@ -3121,6 +3119,10 @@ struct News {
     /// Whether any of those who came in stands, or has gone on: for each of the two, among all, and in the group of the child that has ended.
     /// Nobody takes such news in this hold, so the first sleeper that wants to know looks, and the others needn't.
     news_came: [[OnceCell<bool>; 2]; 2],
+    /// It isn't news, and outlives it: see [`all_is_told`](Children::all_is_told). It's here because there is room for it, so that a planted
+    /// build's [`Member`] fits into the same block as any other's.
+    #[cfg(carrick_planted)]
+    planted: planted::Unseen,
 }
 /// What a sleeper hears.
 #[derive(Clone, Copy)]
@@ -3509,8 +3511,6 @@ impl<S: Sys> Children<S> {
             news: News::nothing(),
             waited_for: Spent::NOTHING,
             its: Spent::NOTHING,
-            #[cfg(carrick_planted)]
-            planted: planted::Unseen::new(),
         }
     }
     /// Another parent is leaving, and this child was its. All of them keep their turns, among themselves. `from` is that parent, and the
@@ -3563,7 +3563,13 @@ impl<S: Sys> Children<S> {
                 drop(self.loses(pid))
             }
         }
-        self.news = News::nothing()
+        #[cfg(carrick_planted)]
+        let planted = mem::replace(&mut self.news.planted, planted::Unseen::new());
+        self.news = News::nothing();
+        #[cfg(carrick_planted)]
+        {
+            self.news.planted = planted
+        }
     }
     /// The first of these orphans that has ended, or of those among them that are in this group.
     fn dead_one_of(&self, orphans: Coming, group: Option<Group>) -> Option<Pid> {
@@ -4033,7 +4039,7 @@ impl<S: Sys> Children<S> {
     fn ends(&mut self, pid: Pid, over: &Over, remains: Remains) -> bool {
         #[cfg(carrick_planted)]
         if wrong!(AnEndIsntSeen) {
-            self.planted.one_more_ends()
+            self.news.planted.one_more_ends()
         }
         const NOT_ITS: &str = "a child ends that isn't its parent's";
         let (place, child) = must(self.loses(pid), NOT_ITS);
@@ -4446,6 +4452,8 @@ impl News {
             no_dead_left: [const { Cell::new(false) }; 2],
             has_said: Cell::new(None),
             news_came: [const { [const { OnceCell::new() }; 2] }; 2],
+            #[cfg(carrick_planted)]
+            planted: planted::Unseen::new(),
         }
     }
     fn is_nothing(&self) -> bool {
@@ -4474,11 +4482,11 @@ impl<S: Sys> State for Children<S> {
     /// A new wait looks at all children, and whoever sleeps already hears only of what has just happened.
     fn ready(&self, _: &AlsoInRounds, wants: &Wants<Means>) -> bool {
         #[cfg(carrick_planted)]
-        if self.planted.looks_away() {
+        if self.news.planted.looks_away() {
             return false;
         }
         #[cfg(carrick_planted)]
-        if self.news.is_nothing() && self.planted.nobody_else_hears() {
+        if self.news.is_nothing() && self.news.planted.nobody_else_hears() {
             return false;
         }
         if self.news.is_nothing() || wrong!(ASleeperLooksAtAll) {
@@ -4493,7 +4501,7 @@ impl<S: Sys> State for Children<S> {
     /// The check isn't fooled by the mistake that hides news from all but one.
     #[cfg(carrick_planted)]
     fn ready_for_audit(&self, shared: &AlsoInRounds, wants: &Wants<Means>) -> bool {
-        let is_hidden = self.news.is_nothing() && self.planted.nobody_else_hears();
+        let is_hidden = self.news.is_nothing() && self.news.planted.nobody_else_hears();
         self.ready(shared, wants) || is_hidden && self.found(wants).is_some()
     }
     /// Nothing has happened that a sleeper could mean.
@@ -4529,7 +4537,7 @@ impl<S: Sys> State for Children<S> {
             Hears::ThereIsNews => {
                 #[cfg(carrick_planted)]
                 if wrong!(OneSleeperLooksForAll) {
-                    self.planted.one_has_heard()
+                    self.news.planted.one_has_heard()
                 }
                 return Handed::LooksItself;
             }
@@ -4593,7 +4601,7 @@ impl<S: Sys> Children<S> {
     fn does(&mut self, pid: Pid, life: Life) {
         self.puts_life(pid, life);
         #[cfg(carrick_planted)]
-        self.planted.news_comes()
+        self.news.planted.news_comes()
     }
     /// A wait gets the news of one that has stopped or gone on. It lives. Unless this wait only looks, nobody else hears of that.
     fn takes_news(&mut self, pid: Pid, wants: &Wants<Means>, _: &GoesOn<'_>) -> Got {
@@ -4690,7 +4698,7 @@ mod planted {
 
     /// Whoever looks next after every eighth end doesn't see it.
     pub(super) struct Unseen {
-        /// Bare: a count of ends, up to 8. It's one byte, so that a planted build's [`Member`] fits into the same block as any other's.
+        /// Bare: a count of ends, up to 8.
         ends: u8,
         now: Cell<bool>,
         /// Somebody has heard of a stop, and nobody else shall.
