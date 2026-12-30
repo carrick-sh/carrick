@@ -58,7 +58,7 @@ fn each_scenario_ends_as_on_linux() {
     carrick_bare::alone(HANGS * 2, || {
         let machine = Stressed::new(2);
         // Those that run a new program come last. Whatever is wrong with a call shows there too, and says less.
-        for scenario in ["S8", "S3", "S6", "S1", "S5", "S9", "S2"] {
+        for scenario in ["S7", "S8", "S3", "S6", "S1", "S5", "S9", "S2", "N8"] {
             // It has 12 kinds, and chance says who sends the signal and with which flags. The others have no more than that.
             let rounds = if scenario == "S3" { "96" } else { "12" };
             machine.plays(&["1", rounds, "4", scenario].map(String::from));
@@ -294,7 +294,7 @@ fn is_as_on_linux(args: &[String], said: &str) -> Result<(), String> {
 }
 /// `  S1: what has come: 7`
 fn a_count(line: &str) -> Option<(&str, u64)> {
-    let its = line.strip_prefix("  ").filter(|its| its.starts_with('S'));
+    let its = line.strip_prefix("  ").filter(|its| its.starts_with(['S', 'N']));
     let (what, count) = its?.rsplit_once(": ")?;
     Some((what, count.parse().ok()?))
 }
