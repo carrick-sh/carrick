@@ -28,6 +28,7 @@ use core::{
     hint::{black_box, spin_loop},
     marker::PhantomData,
     mem::{self, ManuallyDrop, offset_of},
+    num::NonZeroU32,
     ptr::{self, NonNull},
     sync::atomic::{
         AtomicPtr, AtomicU32, AtomicU64,
@@ -526,6 +527,10 @@ impl<A: Arch> Sys for Real<A> {
     }
     fn told_in_one_hold(count: usize) {
         A::told_in_one_hold(count)
+    }
+    #[inline]
+    fn fewer_owners() -> Option<NonZeroU32> {
+        A::fewer_owners()
     }
     #[cfg(carrick_planted)]
     fn wait_until_fatal<H: carrick_sync::MayWaitForever>(

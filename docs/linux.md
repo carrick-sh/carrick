@@ -851,6 +851,9 @@ Nobody has chosen these for good. Don't rely on them.
 - **How many mappings a program may have.**
   Only the machine's memory is a limit. On Linux it's 65,530 unless an administrator says otherwise (`max_map_count`), and `mmap` answers ENOMEM then. So one program that maps without end can use up the memory of the others.
 
+- **How many owners a page may have.**
+  A page counts its owners up to a limit, and so does a list of pages that a parent and its children have together. One more is refused, as if there were no memory: a touch ends the program, and a call says that there is none. No record says what Linux does then.
+
 - **How much CPU time a process may use.**
   A limit below 2^32 seconds is ENOSYS, and counted, because nobody rings when a process has worked for so long. The timers of slice 5 need that too. Linux takes it, and ends the process when the time is up.
 

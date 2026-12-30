@@ -40,6 +40,7 @@ use std::{
     env,
     fs::File,
     mem,
+    num::NonZeroU32,
     ops::Range,
     panic, process,
     ptr::{self, NonNull},
@@ -867,6 +868,8 @@ impl Lent {
 
 /// See [`boot_without_pockets`](crate::hosted::boot_without_pockets).
 pub(crate) static HAS_NO_POCKETS: AtomicBool = AtomicBool::new(false);
+/// See [`FakeCpu::has_few_owners`]. 0 if no test has said anything.
+static FEWER_OWNERS: AtomicU32 = AtomicU32::new(0);
 
 pub struct FakeCpu;
 const NANOS: u64 = 1_000_000_000;
@@ -897,6 +900,10 @@ impl FakeCpu {
                 machine().ring(one, alarm)
             }
         }
+    }
+    /// From now on a page or a list of pages may have so many owners, and one more is refused.
+    pub fn has_few_owners(most: NonZeroU32) {
+        FEWER_OWNERS.store(most.get(), Relaxed)
     }
     /// From now on the host can bring many pages of an image at once, and wants to hear of them. Without this it says that there is
     /// no use in it, as most do. The pages are all there in any case, so it brings none.
@@ -1264,5 +1271,8 @@ unsafe impl Arch for FakeCpu {
     }
     fn told_in_one_hold(count: usize) {
         machine().power().told_in_holds.push(count)
+    }
+    fn fewer_owners() -> Option<NonZeroU32> {
+        NonZeroU32::new(FEWER_OWNERS.load(Relaxed))
     }
 }

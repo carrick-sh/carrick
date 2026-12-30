@@ -438,33 +438,48 @@ fn let_go_list_word<W: FrameWord>(atom: &W) -> ListDrop {
         }
     }
 }
+/// What the word becomes with one more owner, if there aren't `most` already.
+///
+/// Bare: a count of owners.
+fn one_more(now: Word, most: u32) -> Result<Word, NoMemory> {
+    let is_out = now.read() == Now::Out;
+    check(is_out, "PAGE: a frame's count is wrong");
+    let has_room = now.0 & Word::COUNT < most || wrong!(ACountHasNoLimit);
+    has_room.then_some(Word(now.0 + 1)).ok_or(NoMemory)
+}
 /// One more owner on a list frame, only if another space still has it too (count >= 2, preserving [`Word::MARKED`]).
 /// Returns `false` if this space is now alone (count == 1), acquiring what the last dropper released.
-fn share_if_shared_word<W: FrameWord>(atom: &W) -> bool {
+///
+/// Bare: `most` is a count of owners, as in [`share_word`].
+fn share_if_shared_word<W: FrameWord>(atom: &W, most: u32) -> Result<bool, NoMemory> {
     if wrong!(AShareDoesntCheckIfStillShared) {
-        share_word(atom);
-        return true;
+        return share_word(atom, most).map(|()| true);
     }
     let mut cur = atom.load(Acquire);
     loop {
-        let count = cur.0 & Word::COUNT;
-        let fits = cur.read() == Now::Out && count < Word::COUNT;
-        check(fits, "PAGE: a frame's count is wrong");
-        if count == 1 {
-            return false;
+        let next = one_more(cur, most);
+        if cur.0 & Word::COUNT == 1 {
+            return Ok(false);
         }
-        match atom.compare_exchange_weak(cur, Word(cur.0 + 1), Relaxed, Acquire) {
-            Ok(_) => return true,
+        let next = next?;
+        match atom.compare_exchange_weak(cur, next, Relaxed, Acquire) {
+            Ok(_) => return Ok(true),
             Err(now) => cur = now,
         }
     }
 }
-/// One more owner on a frame (preserving [`Word::MARKED`]).
-fn share_word<W: FrameWord>(atom: &W) {
-    let old = atom.fetch_add(Word(1), Relaxed);
-    let count = old.0 & Word::COUNT;
-    let fits = old.read() == Now::Out && count < Word::COUNT;
-    check(fits, "PAGE: a frame's count is wrong")
+/// One more owner on a frame (preserving [`Word::MARKED`]). With `most` of them already it's refused, and the count stays as it was.
+///
+/// Bare: a count of owners.
+fn share_word<W: FrameWord>(atom: &W, most: u32) -> Result<(), NoMemory> {
+    let mut cur = atom.load(Relaxed);
+    loop {
+        let next = one_more(cur, most)?;
+        match atom.compare_exchange_weak(cur, next, Relaxed, Relaxed) {
+            Ok(_) => return Ok(()),
+            Err(now) => cur = now,
+        }
+    }
 }
 /// Whether more than one owner has the frame (masking out [`Word::MARKED`]).
 fn is_shared_word<W: FrameWord>(atom: &W) -> bool {
@@ -1855,28 +1870,40 @@ impl<S: Sys> Frames<S> {
             ListDrop::Other => false,
         }
     }
-    /// One more has it.
-    pub(crate) fn share(&self, frame: Frame) {
-        share_word(self.count_of(frame))
+    /// So many owners a page or a list may have. One more is refused, as if there were no memory.
+    ///
+    /// Bare: a count of owners.
+    fn most_owners() -> u32 {
+        S::fewer_owners().map_or(Word::COUNT, |fewer| fewer.get().min(Word::COUNT))
+    }
+    /// One more has it, unless as many have it as [may](Self::most_owners).
+    pub(crate) fn share(&self, frame: Frame) -> Result<(), NoMemory> {
+        share_word(self.count_of(frame), Self::most_owners())
+    }
+    /// One more piece of this page of the heap is out. A page has far fewer pieces than its count can say.
+    pub(crate) fn has_a_piece_out(&self, frame: Frame) {
+        let done = share_word(self.count_of(frame), Word::COUNT);
+        check(done.is_ok(), "PAGE: a frame's count is wrong")
     }
     /// One more space has this list, handing out the proof of its count.
-    pub(crate) fn share_list(&self, list: &ListCount<S>) -> ListCount<S> {
-        share_word(self.count_of(list.frame));
-        ListCount {
+    pub(crate) fn share_list(&self, list: &ListCount<S>) -> Result<ListCount<S>, NoMemory> {
+        self.share(list.frame)?;
+        Ok(ListCount {
             frame: list.frame,
             from: PhantomData,
-        }
+        })
     }
-    /// One more space has this list, only if another space still has it too (count >= 2).
-    pub(crate) fn share_list_if_shared(&self, list: &ListCount<S>) -> Option<ListCount<S>> {
-        if share_if_shared_word(self.count_of(list.frame)) {
-            Some(ListCount {
-                frame: list.frame,
-                from: PhantomData,
-            })
-        } else {
-            None
-        }
+    /// One more space has this list, only if another space still has it too (count >= 2). `None` if this one is alone.
+    pub(crate) fn share_list_if_shared(
+        &self,
+        list: &ListCount<S>,
+    ) -> Result<Option<ListCount<S>>, NoMemory> {
+        let word = self.count_of(list.frame);
+        let is_shared = share_if_shared_word(word, Self::most_owners())?;
+        Ok(is_shared.then_some(ListCount {
+            frame: list.frame,
+            from: PhantomData,
+        }))
     }
     /// Only for whoever has it. It acquires what [`let_go`](Frames::let_go) releases, so the only one left may write
     /// there.
@@ -2556,15 +2583,6 @@ impl<S: Sys> Counted<S> {
         }
     }
 }
-impl<S: Sys> Clone for Counted<S> {
-    fn clone(&self) -> Self {
-        S::memory().frames.share(self.frame);
-        Counted {
-            frame: self.frame,
-            from: PhantomData,
-        }
-    }
-}
 impl<S: Sys> Drop for Counted<S> {
     /// One less has it. If that was the last one, the frame goes back.
     fn drop(&mut self) {
@@ -2807,7 +2825,7 @@ mod model {
                 }
             })
         };
-        let shared_marked = share_if_shared_word(&race.word);
+        let shared_marked = share_if_shared_word(&race.word, Word::COUNT).expect("there is room");
         if shared_marked {
             // While Child 2 is alive alongside Parent, count >= 2, so `MARKED` must still be set.
             assert_ne!(
@@ -2820,7 +2838,7 @@ mod model {
             // SAFETY: synchronized with Child 1's Release CAS via `share_if_shared_word`'s Acquire load.
             let saw = race.other_done.with(|done| unsafe { *done });
             assert!(saw, "fork saw alone without child1's work");
-            share_word(&race.word);
+            share_word(&race.word, Word::COUNT).expect("there is room");
         }
         // Now Child 2 drops its count.
         match let_go_list_word(&race.word) {

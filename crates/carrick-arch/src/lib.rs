@@ -5,6 +5,7 @@
 #![no_std]
 
 use core::{
+    num::NonZeroU32,
     ptr::{NonNull, null_mut},
     sync::atomic::{AtomicPtr, AtomicU32, Ordering::Relaxed},
 };
@@ -200,6 +201,10 @@ pub unsafe trait Arch: Sized + 'static {
     /// Called by `Members::tells_more` with the number of threads told in one hold of `MembersL`.
     /// Real CPUs do nothing; `FakeCpu` records it so tests can check portion sizes.
     fn told_in_one_hold(_count: usize) {}
+    /// How many owners one frame may have, if that is fewer than its count can say. Real CPUs say `None`; `FakeCpu` says what a test wants.
+    fn fewer_owners() -> Option<NonZeroU32> {
+        None
+    }
     /// Whoever has just taken a gate's lock on this CPU looks at one more place in its queue. Only a checked build calls it.
     /// Real CPUs do nothing; `FakeCpu` counts for `Host::take_most_looks`.
     fn looks_at_one() {}

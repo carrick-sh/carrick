@@ -1439,4 +1439,17 @@ carrick_wire::mistakes! {
     /// A pipe goes with all that's in it, and its container seems to hold that for ever.
     WhatIsHeldStaysCounted => ["carrick-ladder a_container_knows_how_much_it_uses" says "what somebody holds for it",
         "carrick-guest-linux pipe::tests::its_pages_count_for_its_container" says "the pipe has gone"];
+    /// A page or a list has as many owners as it may, and gets one more all the same.
+    ACountHasNoLimit => [
+        "carrick-guest-linux memory::tests::a_page_has_only_so_many_owners" says "who finds the page",
+        "carrick-guest-linux memory::tests::a_list_of_ones_own_needs_room_for_its_owners" says "a write into a list that both have",
+        "carrick-guest-linux memory::tests::a_list_has_only_so_many_owners" says "forks that are refused"];
+    /// A page has no room for one more list. The new list goes, and what it has counted before that page stays counted.
+    ARefusedListKeepsItsPages => [
+        "carrick-guest-linux memory::tests::a_list_of_ones_own_needs_room_for_its_owners" says "how: OutOfMemory",
+        "carrick-guest-linux memory::tests::a_list_has_only_so_many_owners" says "frames: 1"];
+    /// A new mapping takes the place of a page that another program has in the same list. There is no room for a list of its own, and it
+    /// goes on without.
+    ARefusedListIsNoReason => ["carrick-guest-linux memory::tests::a_list_of_ones_own_needs_room_for_its_owners"
+        says "PAGE: a new mapping has old pages"];
 }
