@@ -21,7 +21,10 @@ use carrick_ladder::{
         kill_without_interrupt, launch, launch_as, only_one_is_at, page, refused, short, sorted,
         stop, stop_beside, took, write, writers,
     },
-    toy::{FORK, KILL, PASS, Refusal, START, START_BESIDE, TOY, Toy, ToyRegs},
+    toy::{
+        EXIT, FORK, KILL, MAX_CODE, PASS, Refusal, START, START_BESIDE, START_INSIDE, TOY, Toy,
+        ToyRegs,
+    },
 };
 use carrick_mem::{Bytes, Goes, Pool, Pooled, Ref, Space, Sys};
 use carrick_sync::{
@@ -945,7 +948,7 @@ impl Loads<Machine> for Leaver {
     fn loads(
         &self,
         cx: &mut Cx<'_, Machine>,
-        what: &Launch<Machine>,
+        payload: &Bytes<Machine>,
         toy: &dyn ThreadRole<Machine>,
     ) -> Result<(), StartError> {
         static COME: AtomicU32 = AtomicU32::new(0);
@@ -954,12 +957,11 @@ impl Loads<Machine> for Leaver {
         if n == 0 {
             for _ in 1..CPUS {
                 let another = Launch {
-                    personality: LEAVER,
-                    payload: what.payload.clone(),
+                    payload: Bytes::new(&mut cx.at, payload)?.share(&mut cx.at)?,
                     stdio: [None, None, None],
                     image: None,
                 };
-                cx.kernel().launch(&mut cx.at, another)?;
+                cx.kernel().launch(&mut cx.at, LEAVER, another)?;
             }
         }
         if n < CPUS {
@@ -978,7 +980,7 @@ impl Loads<Machine> for Leaver {
                 assert!(clock.withdraw(&mut cx.at, &one.0).is_none())
             }
         }
-        toy.load(cx, what)
+        toy.load(cx, payload)
     }
 }
 impl Named for Leaver {
@@ -1253,6 +1255,43 @@ fn a_child_that_faults_is_no_success() {
         serve(&mut host, &mut slow);
         let ended = [(1, News::Loaded), (1, EXITED)];
         assert_eq!(slow.news, ended, "it takes a child's fault for a success");
+        stop(host)
+    })
+}
+/// The toy's `START_INSIDE` answers with the exit code of the child, or refuses one that makes a mistake and one that is too long to load.
+#[test]
+fn a_child_in_the_same_container_says_how_it_ended() {
+    alone("a_child_in_the_same_container_says_how_it_ended", || {
+        const CHILD: u64 = CODE + 4 * Step::LEN;
+        const NOWHERE: u64 = 1 << 40;
+        let refuses = Refusal::NoStart as u64;
+        let cases = [
+            (Step::Call([EXIT, 7, 0]), Step::LEN, 7),
+            (Step::Load(NOWHERE), Step::LEN, refuses),
+            (Step::Call([EXIT, 7, 0]), MAX_CODE as u64 + 1, refuses),
+        ];
+        let (mut host, mut slow) = (boot(1), Slow::new(PAGE));
+        for (job, (child, len, n)) in (1..).zip(cases) {
+            let own = [
+                write(CODE, 10),
+                Step::Call([START_INSIDE, CHILD, len]),
+                // As long as it gets another answer, it writes one more line and starts another child.
+                Step::Until { back: 2, n },
+                LEAVE,
+            ];
+            let both = [&own, &[child][..]].concat();
+            launch(&mut host, job, [0, 1, 0], &code(&both));
+            // It is over, or it waits for room.
+            let sends = slow.keep(&mut host, |_, asked| matches!(asked, Request::Send { .. }));
+            kill(&mut host, job);
+            for send in sends {
+                slow.take(&mut host, send)
+            }
+            serve(&mut host, &mut slow);
+            let ended = [(job, News::Loaded), (job, EXITED)];
+            assert_eq!(slow.news, ended, "it gets another answer than {n}");
+            slow.news.clear()
+        }
         stop(host)
     })
 }
@@ -1617,10 +1656,10 @@ where
     fn loads(
         &self,
         cx: &mut Cx<'_, S>,
-        what: &Launch<S>,
+        payload: &Bytes<S>,
         toy: &dyn ThreadRole<S>,
     ) -> Result<(), StartError> {
-        let numbers = Cursor::new(&what.payload).take::<[u64; 4]>();
+        let numbers = Cursor::new(payload).take::<[u64; 4]>();
         let numbers = numbers.expect("four numbers");
         let [apart, side_by_side, size, few] = numbers.map(|n| n as usize);
         let frames = if side_by_side == 0 {
@@ -1628,12 +1667,7 @@ where
         } else {
             Free::SideBySide(side_by_side)
         };
-        let stuck = Launch {
-            personality: TOY,
-            payload: Bytes::new(&mut cx.at, STUCK)?.share(&mut cx.at)?,
-            stdio: [None, None, None],
-            image: None,
-        };
+        let stuck = Bytes::new(&mut cx.at, STUCK)?;
         let mut all = Hoard::<S>::new(&mut cx.at, LITTLE);
         all.leave(&mut cx.at, frames, None, Some((size, few)));
         toy.load(cx, &stuck)
@@ -1820,16 +1854,16 @@ where
     fn loads(
         &self,
         cx: &mut Cx<'_, S>,
-        what: &Launch<S>,
+        payload: &Bytes<S>,
         toy: &dyn ThreadRole<S>,
     ) -> Result<(), StartError> {
-        if what.payload.is_empty() {
+        if payload.is_empty() {
             let _shared = self.2.with(&mut cx.at, |shared, _| shared.0.take());
             let mut all = Hoard::<S>::new(&mut cx.at, LITTLE);
             all.leave(&mut cx.at, Free::Apart(0), None, None);
-            return toy.load(cx, what);
+            return toy.load(cx, payload);
         }
-        toy.load(cx, what)?;
+        toy.load(cx, payload)?;
         let shared = cx.space.duplicate(&mut cx.at, &cx.me, |_| Goes::Too);
         let shared = shared.or(Err(StartError::NoMemory))?;
         let old = self.2.with(&mut cx.at, |known, _| known.0.replace(shared));

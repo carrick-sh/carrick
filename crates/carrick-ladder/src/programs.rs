@@ -15,7 +15,7 @@ use carrick_linux_abi::Call;
 use carrick_wire::wrong;
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs, io,
     path::{Path, PathBuf},
     process::Command,
@@ -475,10 +475,19 @@ pub fn brought(name: &str, arch: TargetArch) -> io::Result<(bool, Vec<u8>)> {
         None => Ok((true, committed_bytes(named(name), arch)?)),
     }
 }
+static BY_NAME: LazyLock<BTreeMap<&'static str, &'static Spec>> = LazyLock::new(|| {
+    let mut map = BTreeMap::new();
+    for spec in all().chain(early::all()) {
+        map.entry(spec.name).or_insert(spec);
+    }
+    map
+});
 /// The committed program with this name.
 pub fn named(name: &str) -> &'static Spec {
-    let found = all().chain(early::all()).find(|spec| spec.name == name);
-    found.unwrap_or_else(|| panic!("no program is called {name}"))
+    BY_NAME
+        .get(name)
+        .copied()
+        .unwrap_or_else(|| panic!("no program is called {name}"))
 }
 
 /// How often a timed program does what it does.

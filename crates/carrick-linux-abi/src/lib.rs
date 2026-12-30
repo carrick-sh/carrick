@@ -26,6 +26,7 @@ mod call;
 mod clock;
 mod clone;
 mod errno;
+mod eventfd;
 mod fd;
 #[deny(
     missing_docs,
@@ -70,6 +71,7 @@ pub use clone::{
     NotAsked,
 };
 pub use errno::{Errno, Refusal, or};
+pub use eventfd::{EventCount, EventFdFlags, FirstCount};
 pub use fd::{
     Access, CloseOnExec, CloseRangeFlags, Dup3Flags, Fd, FdRange, FdWord, FileCommand, OpenFlag,
     OpenFlags, PipeFlags, PipeSize,
@@ -78,7 +80,7 @@ pub use features::{Entry, Feature, Features, Flag, MissingNeed, Numbered};
 pub use file_system::{FileSystem, FileSystemKind, Statfs};
 pub use frame::{
     AltstackBounds, AltstackRestoreCheck, BadFrame, ChosenStack, FpsimdOffset, FrameBuf,
-    FramePlaces, FrameView, HandlerEntry, RegVal, RestorerPolicy, StackChoice, WayBack,
+    FramePlaces, FrameView, HandlerEntry, LastFault, RegVal, RestorerPolicy, StackChoice, WayBack,
     choose_stack,
 };
 pub use futex::{

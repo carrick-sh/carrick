@@ -58,9 +58,11 @@ fn a_call_ends_its_own_program() {
 }
 #[test]
 fn the_first_to_end_a_process_wins() {
-    let end = passes("the_first_to_end_a_process_wins", 2_000);
+    let end = passes("the_first_to_end_a_process_wins", 4_500);
     let [_, killed, _, _, left, ..] = end.out;
-    println!("the kill came first {killed} times, and the program's own exit {left} times");
+    println!(
+        "when they aimed at each other, the kill came first {killed} times, and the program's own exit {left} times"
+    );
     assert!(killed.min(left) > 0, "they never met");
 }
 #[test]

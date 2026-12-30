@@ -1,0 +1,47 @@
+{
+  "program": "pipelargewrite",
+  "arch": "aarch64",
+  "program_sha256": "cd71d71f6c2a19024129966c271d0dd24613b47ac88e3e45a67145422a4042c7",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 1020,
+  "stdout_sha256": "39ecbb87dd3070d510b769ddc7a9089408b24d9007ba6f96e902fa1f5279cc25",
+  "stdout": "pipe_large_write_intact=true\npipe_large_writer_ended_well=true\npipe_writev_bad_tail_return=262144\npipe_writev_bad_tail_bytes=262144\npipe_writev_bad_tail_prefix_intact=true\npipe_writev_page_tail_return=266240\npipe_writev_page_tail_bytes=266240\npipe_writev_page_tail_prefix_intact=true\npipe_writev_capacity_tail_return=327680\npipe_writev_capacity_tail_bytes=327680\npipe_writev_capacity_tail_prefix_intact=true\npipe_writev_unaligned_before_return=262144\npipe_writev_unaligned_before_bytes=262144\npipe_writev_unaligned_before_prefix_intact=true\npipe_writev_unaligned_after_return=266240\npipe_writev_unaligned_after_bytes=266240\npipe_writev_unaligned_after_prefix_intact=true\npipe_writev_page_plus_one_return=266240\npipe_writev_page_plus_one_bytes=266240\npipe_writev_page_plus_one_prefix_intact=true\npipe_writev_current_partial_page_return=262144\npipe_writev_current_partial_page_bytes=262144\npipe_writev_current_partial_page_prefix_intact=true\npipe_closed_writer_inflight_endpoint=true\npipe_concurrent_writers_progress=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "5736742bc853188c2e9e55ec469ce7ae0c075eedc94f0109fa1b2ea1f689ce9e",
+    "noticed": [
+      57,
+      59,
+      63,
+      64,
+      66,
+      73,
+      115,
+      134,
+      220,
+      222,
+      226,
+      260
+    ],
+    "unnoticed": [
+      96,
+      98,
+      132,
+      135,
+      178,
+      214,
+      215,
+      216
+    ]
+  }
+}

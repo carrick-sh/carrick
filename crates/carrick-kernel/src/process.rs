@@ -12,7 +12,7 @@ use carrick_sync::{
     At, ContainerL, Current, Drain, Ended, Gate, Killed, Level, Locked, MembersL, ObjectL, Spin,
     State, Top, Until,
 };
-use carrick_wire::{Count, End, How, Noted, StartError, check, must, stop, wrong};
+use carrick_wire::{Count, End, How, Noted, PersonalityName, StartError, check, must, stop, wrong};
 
 #[cfg(carrick_planted)]
 use carrick_sync::Prompt;
@@ -265,7 +265,9 @@ impl<S: Sys> Process<S> {
             } else {
                 Err(StartError::Killed)
             };
-            members.load = Some(how);
+            if members.phase == Phase::Open || !wrong!(AKilledLoadSaysNothing) {
+                members.load = Some(how)
+            }
             if let Err(why) = how
                 && !wrong!(FailedLoadStaysOpen)
             {
@@ -276,8 +278,21 @@ impl<S: Sys> Process<S> {
     }
     /// Its own program says so, or has made a mistake. The first one wins.
     pub(crate) fn ends_itself(&self, at: &mut At<'_, Top>, end: End) {
-        self.members
-            .with(at, |members, at| _ = members.end(at, end))
+        self.members.with(at, |members, at| {
+            let is_overridden = match members.phase {
+                Phase::Ending(_) if wrong!(AnExitOverridesAKill) => true,
+                Phase::Ending(End {
+                    how: How::OutOfMemory,
+                    ..
+                }) => wrong!(AnExitHidesThatMemoryRanOut),
+                Phase::Ending(_) => false,
+                Phase::Open | Phase::Narrowing(_) | Phase::Closed(_) => false,
+            };
+            if is_overridden {
+                members.phase = Phase::Ending(end)
+            }
+            _ = members.end(at, end)
+        })
     }
     pub(crate) fn id(&self) -> ProcessId {
         self.id
@@ -393,7 +408,13 @@ impl<S: Sys> Process<S> {
             of: self,
             kernel: thread.kernel(),
         };
-        self.role.ending(&mut last, end);
+        let is_skipped = wrong!(AKilledChildSkipsItsRolesEnd)
+            && self.members.with(&mut last.at, |members, _| {
+                members.load == Some(Err(StartError::Killed))
+            });
+        if !is_skipped {
+            self.role.ending(&mut last, end)
+        }
         let LastOut { mut at, .. } = last;
         if !wrong!(ClosedBesideErrands) {
             drain_quietly::<S>(&mut at.lend())
@@ -424,6 +445,25 @@ impl<S: Sys> Process<S> {
             Got::Loaded(how) => Ok(how),
             Got::Sole(_) | Got::Closed(_) => stop(ANOTHER),
         }
+    }
+    /// As [`loaded`](Self::loaded), but after a failure it also waits until the process has [`closed`](Self::closed), so all that it had is
+    /// back. The answer says why nothing runs. How the process ended doesn't: that is [`How::OutOfMemory`] if there was no memory for the
+    /// load, and [`How::Killed`] otherwise, also if its program was a bad one.
+    ///
+    /// A process fails to load only once, and its one thread goes straight to its end from there. So the second wait is short. If the
+    /// time of `until` is over in it, the answer is [`Ended::TimedOut`], although it's known by then that the load has failed. Whoever
+    /// asks again hears that.
+    pub fn loaded_or_gone(
+        &self,
+        at: &mut At<'_, Top>,
+        me: &Current<'_, S>,
+        until: Until,
+    ) -> Result<Result<(), StartError>, Ended> {
+        let how = self.loaded(at, me, until)?;
+        if how.is_err() && !wrong!(AFailedLoadIsntGoneYet) {
+            self.closed(at, me, until)?;
+        }
+        Ok(how)
     }
     /// The one that it's in for life.
     pub fn container(&self) -> &Ref<Container<S>> {
@@ -547,15 +587,13 @@ impl<S: Sys> Kernel<S> {
     pub fn launch(
         &'static self,
         at: &mut At<'_, Top>,
+        personality: PersonalityName,
         what: Launch<S>,
     ) -> Result<Ref<Process<S>>, StartError> {
-        let kind = self.kinds.find(what.personality);
+        let kind = self.kinds.find(personality);
         let kind = kind.ok_or(StartError::NoPersonality)?;
         let Roles { process, thread } = kind.admit(at, &what)?;
-        let container = {
-            let tally = Tally::new(at)?;
-            Ref::new(at, self.containers, Container::new(tally))?
-        };
+        let container = self.one_more_container(at)?;
         let space = Space::new_for(at, container.tally())?;
         // Not before the container is there: `end_all`.
         let id = self.id_for_a_launch(at).ok_or(StartError::Killed)?;
@@ -567,10 +605,19 @@ impl<S: Sys> Kernel<S> {
             None,
             Pages(0),
         );
-        let (thread, places) = self.begins_with(at, process, thread, Begin::Load(what))?;
+        let (thread, places) =
+            self.begins_with(at, process, thread, Begin::Load(what.payload, None))?;
         container.begin(at, places, &thread)?;
         let program = must(thread.program.as_ref(), "a launch's thread has a program");
         Ok(program.process.clone())
+    }
+    /// It has nobody yet.
+    pub(crate) fn one_more_container(
+        &'static self,
+        at: &mut At<'_, Top>,
+    ) -> Result<Ref<Container<S>>, TakeError> {
+        let tally = Tally::new(at)?;
+        Ref::new(at, self.containers, Container::new(tally))
     }
     /// The one way in for every new process: it gets its first thread here, and the places where others will find both. Until
     /// [`Census::add`](crate::container::Census::add) has them, nobody can see it. To give it up, drop both.

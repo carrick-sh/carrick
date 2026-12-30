@@ -7,7 +7,7 @@ on purpose, and what is missing.
 Carrick is an experiment. Most of Linux isn't there yet, and nobody has reviewed
 its security. **Never run untrusted code in it.**
 
-Containers in one machine share one kernel, and trust each other. By default nothing limits
+Containers in one machine share one kernel, and trust each other. Nothing limits yet
 how much of the machine one of them uses. Nothing keeps them apart against side
 channels of the CPU, such as Meltdown and Spectre: a program might guess what is in
 another container's memory, or in that of the process that runs the machine. **Use one
@@ -62,12 +62,6 @@ on x86-64, and the others on both CPUs:
   small ones such as `seq`, `sort`, `head` and `grep` say the same as under Docker. So does a
   shell with pipelines, loops, `$(...)` and `read`. Some ask for something that is missing, and
   most of those go on without it.
-
-- **`read -t` in Alpine's shell** doesn't wait yet. Its small programs and its shell are Busybox,
-  and that asks `poll` with a time limit, which answers ENOSYS here. Busybox takes that for the
-  end of the input: `read -t 5 line` ends with 1 at once if nothing is there yet. `read` without
-  `-t` waits as on Linux. Debian's `sh` has no `-t`. `bash` asks `pselect6`, which isn't there
-  either, and says so.
 
 An x86-64 host must have a CPU of the level x86-64-v3, or no machine starts on it. An
 arm64 host must have floating point, vectors, AES with PMULL, SHA-1, SHA-256, CRC32 and
@@ -161,9 +155,13 @@ These work, within the limits that are named, and on both CPUs unless it says ot
 
 - **`fadvise64`:** It takes any advice that Linux knows, and does nothing. All of an image is in memory.
 
-- **`poll`, only on x86-64:** It looks at any list. It waits for one thing only: a list with one descriptor, an end of a pipe or the program's input, and no time limit. ENOSYS if nothing is ready and it would have to wait for more than that: for several descriptors, for none, up to a time limit, for an input that nobody asks for its bytes, for room in an output that is full, or for a file, a folder, the null device or an output that is asked for what it never says. As on Linux, a list may have as many entries as the limit for open files says, so 524,288 at most. See "Which programs start" for what Busybox makes of an ENOSYS.
+- **`poll`, only on x86-64:** It looks at any list, and waits for any number of descriptors, also none, for as long as the call says. ENOSYS, if nothing is ready and one of them can't be waited for yet: an input that nobody asks for its bytes, or an output that doesn't have now what the call wants. As on Linux, a list may have as many entries as the limit for open files says, so 524,288 at most. If another thread closes a descriptor in the list, nobody wakes for that, and the next look says `POLLNVAL`.
 
-- **`ppoll`:** The same. While it waits, the thread has the signal mask that the call brings. If it doesn't have to wait, that mask changes nothing yet: with a time of 0, Linux answers EINTR if the mask lets a signal through that was waiting.
+- **`ppoll`:** The same. While it waits, the thread has the signal mask that the call brings. With a time of 0 it is EINTR if the mask lets a signal through that was waiting, and nothing is ready.
+
+- **`eventfd`, only on x86-64:** The same as `eventfd2` without a flag.
+
+- **`eventfd2`:** All of the number and its three flags, for `read`, `readv`, `write`, `writev`, `poll`, `ppoll`, `dup`, `fcntl`, `lseek`, `pread64` and `close`. A `write` has to bring exactly 8 bytes, and more than that is EINVAL too, which eventfd(2) doesn't say. In a `writev` each piece is such a write of its own. ENOSYS, and counted, for what nobody has asked real Linux yet: `fstat`, `fstatfs`, `fadvise64` and `FIONREAD`.
 
 - **`socket`:** There are no sockets yet, so every family is EAFNOSUPPORT. As on Linux, an unknown flag comes before that, and is EINVAL. So is a type that there isn't, if the family has a number below 46, which Linux could know.
 
@@ -343,6 +341,7 @@ A handler that runs ends the wait, and its action says what the program hears:
 |---|---|---|
 | `read`, `readv` from a pipe or the program's input | It's made once more | EINTR |
 | `write`, `writev` to a pipe or to an output | It's made once more | EINTR |
+| `read` and `write` of an eventfd | It's made once more | EINTR |
 | `wait4`, `waitid` | It's made once more | EINTR |
 | `poll`, `ppoll` | EINTR | EINTR |
 | `rt_sigsuspend`, `pause` | EINTR | EINTR |
@@ -760,7 +759,7 @@ at any time, and so may the store's `clean_up`: a machine that has the file keep
   *Why:* Each number is closed once, and a file closes with the last of them.
 
 - **New memory comes in groups.**
-  The first touch of a page brings at most 63 more behind it, as many as already lie right before it. They count as used, so `sysinfo` says that less is free than a program has touched, and `mincore` says of them that they are in memory. Before anybody is refused memory, all of them that nobody has used go back. They also go when the program forks. Linux may bring 2 MiB at once, and splits them if memory gets short.
+  The first touch of a page brings at most 63 more behind it, as many as already lie right before it. They count as used, so `sysinfo` says that less is free than a program has touched, and `mincore` says of them that they are in memory. The few free pages that each CPU keeps for itself count as used too, together less than a thirtieth of the memory (#5401). Before anybody is refused memory, all of them that nobody has used go back. They also go when the program forks. Linux may bring 2 MiB at once, and splits them if memory gets short.
   *Why:* A program that goes through new memory has a fault for each group, and not for each page. On a Mac that was most of the time that it took.
 
 - **Two alike mappings side by side.**
@@ -842,7 +841,11 @@ Nobody has chosen these for good. Don't rely on them.
   The process that touches a new page then is ended. If it's the first one, you get `How::OutOfMemory`. If it's a child, its parent sees that SIGKILL ended it, and you hear nothing. If it's a handler that has no memory for what Linux puts onto its stack, SIGSEGV ends the process, as on Linux if nobody may write there. You get `How::Faulted` then, and nothing says that memory was the reason. A `fork` or an `execve` without memory answers ENOMEM. Only if a thread of a process that shares its memory calls `execve`, and there is none for the page where its number becomes 0 (`set_tid_address`), is it too late for an answer. Then SIGKILL ends the process. Its parent gets the signal that `clone` has named, and not yet SIGCHLD. A thread that ends while others of its process go on needs that page too. If there is no memory for it, SIGKILL ends the whole process, because whoever waits for that 0 would wait for ever. Nobody has asked Linux what comes in either case. Linux chooses which process to end, and that may be another one ([#4980](https://github.com/carrick-sh/carrick/issues/4980)). It also ends whoever shares that one's memory: if a child of `vfork` finds no memory, its parent is killed too *(asked by hand, Linux 6.12 on x86-64 with a memory limit)*. Here only the child is ended, and its parent goes on in the memory as the child left it. The same goes for the two that have one memory with `CLONE_VM` alone. When memory is full and a program with several threads is ended for it, another one may be ended too, although memory is on its way back.
 
 - **A signal with a handler.**
-  Sent signals run their handlers on both CPUs (following Linux on each: x86-64 resets vectors and `DF`/`TF` on entry and refuses alternate-stack spills below `ss_sp` with SIGSEGV, while arm64 Linux 7.0 keeps `v0`–`v31`, `fpcr`, `fpsr` and `NZCV` unchanged and writes spills below `ss_sp` unless the page is unwritable, and reports `SEGV_ACCERR` rather than `SI_KERNEL` on bad `rt_sigreturn`). A handler for SIGCHLD runs when a child ends, and hears which one and how; the two times in its `siginfo_t` are 0. Still missing for now: handlers for faults, who has sent a signal (`siginfo_t` always says process 1 and user 0, also if a child ends whose last signal isn't SIGCHLD).
+  Sent signals run their handlers on both CPUs (following Linux on each: x86-64 resets vectors and `DF`/`TF` on entry and refuses alternate-stack spills below `ss_sp` with SIGSEGV, while arm64 Linux 7.0 keeps `v0`–`v31`, `fpcr`, `fpsr` and `NZCV` unchanged and writes spills below `ss_sp` unless the page is unwritable, and reports `SEGV_ACCERR` rather than `SI_KERNEL` on bad `rt_sigreturn`). A handler for SIGCHLD runs when a child ends, and hears which one and how; the two times in its `siginfo_t` are 0. A handler for a program's own mistake runs too, and finds the CPU's own words for it in its context, as on Linux *(record: `faults`, `faults-instructions`, `after_a_fault`)*.
+
+- **How far an arm64 CPU has come in the page tables.**
+  After a mistake about memory, the two lowest bits of the syndrome in a handler's context say that. For a page of the program's own the number can be another one than on Linux. There it isn't the same each time either: in one run of a program, Linux 7.0 said 0, 1 and 3 for the same kind of mistake.
+  *Why:* On carrick it's the level at which carrick's own tables end. It depends on which tables a kernel has filled by then, and each does that in its own time.
 
 - **A signal that stops a process whose group is orphaned.**
   SIGTSTP, SIGTTIN and SIGTTOU stop it, as SIGSTOP does. On Linux they do nothing there. And if a group becomes orphaned while one of its processes stands, nobody gets SIGHUP and SIGCONT for that *(record: `orphaned_group`)*.
@@ -877,6 +880,9 @@ Nobody has chosen these for good. Don't rely on them.
 
 - **How many mappings a program may have.**
   Only the machine's memory is a limit. On Linux it's 65,530 unless an administrator says otherwise (`max_map_count`), and `mmap` answers ENOMEM then. So one program that maps without end can use up the memory of the others.
+
+- **How many owners a page may have.**
+  A page counts its owners up to a limit, and so does a list of pages that a parent and its children have together. One more is refused, as if there were no memory: a touch ends the program, and a call says that there is none. No record says what Linux does then.
 
 - **How much CPU time a process may use.**
   A limit below 2^32 seconds is ENOSYS, and counted, because nobody rings when a process has worked for so long. The timers of slice 5 need that too. Linux takes it, and ends the process when the time is up.
@@ -935,11 +941,11 @@ Nobody has chosen these for good. Don't rely on them.
 - **More that `CPUID` hides.**
   RDRAND, RDTSCP, the CPU's name and the sizes of its caches, on every host ([#4715](https://github.com/carrick-sh/carrick/issues/4715)).
 
+- **`int1` and `int 4` on x86-64.**
+  Both are left from debuggers and old compilers. After `int1` a handler for SIGTRAP hears the code 2, as after a single step. Linux says 1. `int 4` ends in SIGSEGV as on Linux, but the context has trap 13 and an error code instead of trap 4 and 0. Our CPU layer can't tell them from their neighbours, and no program that we know asks. *(Asked by hand on Linux 6.12. There is no record.)*
+
 - **`sgdt`, `sidt`, `sldt`, `str` and `smsw` on x86-64.**
   If `CPUID` shows UMIP, they end the program with SIGSEGV. Linux gives made-up answers.
-
-- **Alignment checks on x86-64.**
-  A program can set the AC flag, and nothing happens. Linux then ends it with SIGBUS when it reads a number from an odd address.
 
 - **What a program can ask about its start.**
   The auxiliary vector has nothing about `rseq`, no vDSO, and on x86-64 no `AT_HWCAP2`.
@@ -989,10 +995,13 @@ Nobody has chosen these for good. Don't rely on them.
 - **`/proc/<pid>/syscall` and `/proc/<pid>/task/<tid>/syscall`.**
   Reports mode `0o100400` and size `0`. For a thread currently waiting in a system call (or for a thread reading its own `/proc/self/syscall`), formats `<nr> 0x<a0> 0x<a1> 0x<a2> 0x<a3> 0x<a4> 0x<a5> 0x<sp> 0x<pc>\n` from the thread's saved user registers; for a thread waiting outside a system call (such as a page fault or stop), formats `-1 0x<sp> 0x<pc>\n`; for a running thread, formats `running\n`; for a zombie, formats `-1 0x0 0x0\n`. On Linux 7.0 a job-control stopped thread reports 9 fields on x86-64 and `-1 0x<sp> 0x<pc>` on arm64 (job-control stops are piece 5.5). Who may read another process's file goes by the same rule as `get_robust_list`: as root, `open` succeeds and `read` returns `EPERM` when access is denied; a user who isn't root gets `EACCES` on `open` instead (later, with users).
 
+- **`/proc/<pid>/exe` and `/proc/self/exe`.**
+  Reports a symlink (`0o120777`, size `0`) to the resolved canonical path of the running ELF executable (inherited across `fork`, shared under `CLONE_VM`, updated on `execve`, and cleared when a process ends so `lstat` succeeds while `readlink`/`stat`/`open` return `ENOENT`). Following the link (`stat`, `open`, `execve`) resolves that stored path name rather than keeping a handle to the original file, so it opens whatever currently has that name; this is accurate while container images are read-only, and will need to keep the file itself once files can be renamed, removed, or mounted over (slice 6). If the canonical path exceeds 4,096 bytes, `execve` still succeeds and reading the link returns `ENAMETOOLONG`. Once a process's first thread has ended while sibling threads still live, reading `/proc/<pid>/exe` returns `ENOENT` (or `EACCES` for an undumpable process from another process). Who may read another process's link goes by the same rule as `get_robust_list` and `/proc/<pid>/syscall`, returning `EACCES` on `readlink`/`stat`/`open` (including for an undumpable zombie). `/proc/<pid>/task/<tid>/exe` is not exposed yet. Nobody has recorded a renamed or removed executable yet because our test containers run with a read-only root until writable filesystems arrive in slice 6.
+
 ## Missing, and often wanted
 
 - **Files that can be written.** A program can read the files of its image, and can't write any or
-  make a new one. Only `/proc/self`, `/proc/<pid>/stat`, `/proc/<pid>/syscall`,
+  make a new one. Only `/proc/self`, `/proc/<pid>/exe`, `/proc/<pid>/stat`, `/proc/<pid>/syscall`,
   `/proc/<pid>/task`, `/proc/<pid>/task/<tid>/stat`, and `/proc/<pid>/task/<tid>/syscall` exist
   under `/proc`, and nothing can be put into `/tmp`.
 
@@ -1010,7 +1019,7 @@ Nobody has chosen these for good. Don't rely on them.
   The handler hears who has sent it, `SI_TKILL` and the program's own number, as on Linux *(record: `who_sent`)*.
 
 - **Signals.** A program can catch the signals that others send, hold them back and ignore them.
-  Its handler hears who has sent it. Handlers for faults and stopping are not there yet. How long a
+  Its handler hears who has sent it. Stopping is not there yet. How long a
   child has run is 0 in the `siginfo_t` of its SIGCHLD.
 
 - **Time.** A program can ask what time it is and how long it has worked, and it can sleep. The

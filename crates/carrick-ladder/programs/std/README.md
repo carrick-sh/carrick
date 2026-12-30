@@ -63,6 +63,22 @@ Slice 5's fault programs (`faultaddr`, `mprotectexec`, `roprotect`, `mremapshrin
 - **`mprotectexec` executes the page once before `mprotect` drops `PROT_EXEC`**, synchronizes the arm64 instruction cache, and drops the unused `jit`/`jit-concurrent`/`status` subcommands.
 - **`mremapshrink` checks the first page past the new end**, and **`faultaddr` faults at `0x4008`** so page-rounding bugs are caught.
 
+Slice 5.9's descriptor programs (`clone3pidfdsig`, `clone3signalflight`, `eventfdsignalmatrix`, `signalfdread`) live in `../std-slice5-fds.x86_64.tar.xz` and `../std-slice5-fds.aarch64.tar.xz`. What we changed:
+
+- **`clone3pidfdsig` and `clone3signalflight` assert `sigsuspend` returns `-1` with `EINTR`**, so a refused `rt_sigsuspend` ends the program instead of spinning.
+- **`clone3signalflight` uses a minimal inline-asm `clone3` helper for its `CLONE_VM | CLONE_VFORK` setup** (so the child calls `_exit(0)` without touching the shared stack) and passes `__WALL` to `waitpid` for non-`SIGCHLD` exit signals.
+- **No sleeps:** all parent/child handshakes use pipes and `sigsuspend` with blocked signals.
+
+Slice 5's signal programs (`bsd_signal_xlate`, `execsig`, `killreap`, `killrt`, `pendingunblock`, `pidnsinitsig`, `saresethand`, `selfraise`, `sigchld`, `siginfo`, `signalexit`, `sigpairrace`, `sigqueueusr1`, `sigreenter`, `sigunblockpending`, `xprocsigign`, from `early-tests/slice5a`) live in `../std-slice5-signals.x86_64.tar.xz` and `../std-slice5-signals.aarch64.tar.xz`, all already passing on carrick (`Due::AlreadyIn(Slice(5))`).
+
+Slice 5's process and memory programs (`brkbeyondbreak`, `childrusage`, `childsubreaper`, `cloneexitsig`, `execvereset`, `forkchildkernelcow`, `forkexecstorm`, `forkprotectexec`, `forksleepfork`, `maskfork`, `nxwritableimage`, `pidnswait`, `procladder`, `procladder_mt`, `procstatstate`, `setpgidparentgroup`, `timeschildren`, `tlbibroadcast`, `vforkpid`, `windowcoherence`, from `early-tests/slice5c`) live in `../std-slice5-procs.x86_64.tar.xz` and `../std-slice5-procs.aarch64.tar.xz`. What we changed:
+
+- **`childrusage` spins until `getrusage(RUSAGE_SELF)` reports positive user time** (capped at 500 ms of process CPU time) instead of 50 ms of `CLOCK_PROCESS_CPUTIME_ID`, which could be consumed by system time under `ptrace`.
+
+Slice 5's wait, `epoll`, and clock programs (`blockingpipewrite`, `epollclosenodel`, `epolletblockedhup`, `epolletchildhup`, `epolletmanyhup`, `epolletpipeeof`, `epollforkeventfd`, `epollinmemwake`, `epollstaledel`, `epollstopcont`, `epollzoneclose`, `epollzoneeintr`, `epollzonepingpong`, `epollzonesigmask`, `epollzonetimeout`, `epollzonetrigger`, `pipelargewrite`, `pollevent`, `ppollunblock`, `ringclockchild`, `timeclock`, from `early-tests/slice5-waits`) live in `../std-slice5-waits.x86_64.tar.xz` and `../std-slice5-waits.aarch64.tar.xz`.
+
+Slice 5's `rt_sigtimedwait` and interval-timer signal programs (`itimerprofidle`, `nanosleeprem`, `preemptsigstorm`, `rtsigtimedwaitsiginfo`, `signalcalls`, `sigwaitalarm`, `sigwaitmatrix`, `sigwaitthread`, from `early-tests/slice5a`) live in `../std-slice5-signals2.x86_64.tar.xz` and `../std-slice5-signals2.aarch64.tar.xz`.
+
 ## Three of our own
 
 `first_mutex`, `mutex_rounds` and `trees` aren't from the old carrick. They are here because they need a C library: the first two ask for musl's threads and its mutex, and the last one for its allocator, which has one lock for all threads. `mutex_rounds` is `first_mutex` with few steps, for whoever wants a million rounds of it. Their files are in slice 4's archives.

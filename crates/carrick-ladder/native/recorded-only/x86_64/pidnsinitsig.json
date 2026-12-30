@@ -1,0 +1,40 @@
+{
+  "program": "pidnsinitsig",
+  "arch": "x86_64",
+  "program_sha256": "755c580c0f90f1867c9adb1cf6c2c7d412632d2c0b578c3e6087fed0024fecf6",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 123,
+  "stdout_sha256": "6dfae8910dbd15deb9fa649c2b49c9074601dcf1b9da1deafe3adab8e027a1d8",
+  "stdout": "we_are_init=true\nkill_init_term_ok=true\nkill_init_term_errno=0\nsurvived_after_signalling_init=true\nself_handler_fired=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "ad565c49d0791b7ecd98d261d62e4f8fc2ac22f58eb5814dd0a6f21737412bce",
+    "noticed": [
+      1,
+      7,
+      9,
+      10,
+      13,
+      39,
+      62,
+      158
+    ],
+    "unnoticed": [
+      11,
+      12,
+      14,
+      131,
+      218
+    ]
+  }
+}

@@ -151,14 +151,13 @@ pub fn launch<S: Sys>(kernel: &'static Kernel<S>, program: Program<S>) -> Ref<Pr
     let at = &mut top();
     starts_with::<S>(program);
     let what = Launch {
-        personality: KIN,
         payload: Bytes::new(at, &[])
             .and_then(|payload| payload.share(at))
             .expect("there is memory"),
         stdio: [None, None, None],
         image: None,
     };
-    kernel.launch(at, what).expect("nobody stops it")
+    kernel.launch(at, KIN, what).expect("nobody stops it")
 }
 
 /// Runs `first` as process 1, to its end and to everybody else's.
@@ -396,7 +395,7 @@ impl<S: Sys> ThreadRole<S> for Its<S> {
         let (process, thread) = (cx.process().clone(), cx.thread().clone());
         (self.member).runs_on(&mut cx.at, Forked { process, thread })
     }
-    fn load(&self, _: &mut Cx<'_, S>, _: &Launch<S>) -> Result<(), StartError> {
+    fn load(&self, _: &mut Cx<'_, S>, _: &Bytes<S>) -> Result<(), StartError> {
         Ok(())
     }
     fn syscall(&self, cx: &mut Cx<'_, S>, _: u16) {

@@ -1,0 +1,47 @@
+{
+  "program": "epollzonetimeout",
+  "arch": "aarch64",
+  "program_sha256": "bd33c838b31c16fd668bcc70c91a42d4405443f2d60a08b85f2bdc06e51d426b",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 466,
+  "stdout_sha256": "c30916f77998efaa6f68010bb2171cc88386eaf1d7507f2dc48a4eae8e281cc6",
+  "stdout": "zero_rc=0\nfinite_rc=0\nfinite_waited=true\nempty_set_rc=0\nempty_set_waited=true\nfinite_woken_rc=1\nfinite_woken_errno=0\nfinite_woken_data=42\nfinite_woken_posted=true\nfinite_woken_drained=true\ninfinite_rc=1\ninfinite_errno=0\ninfinite_data=42\ninfinite_posted=true\nmaxevents_zero_rc=-1\nmaxevents_zero_errno=22\nmaxevents_negative_rc=-1\nmaxevents_negative_errno=22\nnot_epoll_rc=-1\nnot_epoll_errno=22\nbad_buffer_rc=-1\nbad_buffer_errno=14\nclosed_epfd_rc=-1\nclosed_epfd_errno=9\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "f7a4b89c6536ab16ffce0e91c1eae29c5a61fffdd3dd054ee2ebe6fc1e81597e",
+    "noticed": [
+      19,
+      20,
+      21,
+      22,
+      57,
+      63,
+      64,
+      73,
+      115,
+      134,
+      220,
+      222,
+      226
+    ],
+    "unnoticed": [
+      96,
+      98,
+      132,
+      135,
+      178,
+      214,
+      215
+    ]
+  }
+}

@@ -575,6 +575,7 @@ mod tests {
                 unreachable!("somebody asks for a clock")
             }
             fn time_was_set(_: &Timers<Alone>, _: AlarmIs) {}
+            fn pauses_in_a_wait(_: &mut At<'_, Top>) {}
             fn try_again(_: u32) -> bool {
                 false
             }

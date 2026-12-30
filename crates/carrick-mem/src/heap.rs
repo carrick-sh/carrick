@@ -66,7 +66,7 @@ impl Spare {
         }
         if !wrong!(AnEmptyPageGoesLater) {
             // SAFETY: the table says that only the heap has it.
-            unsafe { self.lose(S::A::window(page), size) }
+            unsafe { self.lose::<S>(S::A::window(page), size) }
         }
         Some(page)
     }
@@ -74,9 +74,12 @@ impl Spare {
     ///
     /// # Safety
     /// It was cut into pieces of this size, and all of them are here.
-    unsafe fn lose(&mut self, page: NonNull<u8>, size: Size) {
+    unsafe fn lose<S: Sys>(&mut self, page: NonNull<u8>, size: Size) {
         self.pages -= 1;
         for i in (0..PAGE).step_by(size.bytes()) {
+            if !wrong!(NobodyCountsAPageThatGoes) {
+                S::step()
+            }
             // SAFETY: the caller's.
             unsafe { self.pieces.unlink(page.add(i)) }
         }
@@ -276,7 +279,7 @@ impl<S: Sys> Heap<S> {
             spare.out += 1;
             let page = from.frame_at(piece);
             spare.whole -= usize::from(!from.is_shared(page));
-            from.share(page);
+            from.has_a_piece_out(page);
             Some(piece)
         })
     }
@@ -300,7 +303,7 @@ impl<S: Sys> Heap<S> {
         self.spare(size).with(at, |spare, _| {
             spare.pages += 1;
             spare.out += 1;
-            from.share(frame);
+            from.has_a_piece_out(frame);
             for i in (size.bytes()..end).step_by(size.bytes()) {
                 // SAFETY: as above.
                 unsafe { spare.pieces.push(page.add(i)) }
@@ -324,7 +327,7 @@ impl<S: Sys> Heap<S> {
             if wrong!(AnEmptyPageGoesLater) {
                 // SAFETY: none. That's the mistake: somebody may have taken a piece meanwhile.
                 self.spare(size).with(at, |spare, _| unsafe {
-                    spare.lose(S::A::window(page), size)
+                    spare.lose::<S>(S::A::window(page), size)
                 })
             }
             // SAFETY: `cut` took it alone, and nobody has any of it now.

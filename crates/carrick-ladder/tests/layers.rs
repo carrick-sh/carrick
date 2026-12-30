@@ -52,6 +52,7 @@ const TABLE: &[Row] = &[
     // They look into a kernel from outside. No embedder needs them, so none gets them.
     ("carrick-inspect", &["carrick-elf", "carrick-machine", "carrick-wire"], &["addr2line", "gimli", "rustc-demangle", "sha2"]),
     ("carrick-look", &["carrick-inspect", "carrick-machine", "carrick-wire"], NONE),
+    ("carrick-d", &["carrick-look", "carrick-inspect", "carrick-machine", "carrick-wire"], NONE),
     ("carrick-cpu-model", &["carrick-wire"], NONE),
     ("carrick-kvm", ENGINE, &["kvm-bindings", "kvm-ioctls", "libc"]),
     ("carrick-hvf", ENGINE, &["applevisor-sys", "libc"]),
@@ -61,7 +62,8 @@ const TABLE: &[Row] = &[
     ("carrick-soft-arm64", &["carrick-soft", "carrick-machine", "carrick-wire"], &["libc"]),
     ("carrick", &["carrick-machine", "carrick-kvm", "carrick-hvf", "carrick-soft",
         "carrick-soft-x86", "carrick-soft-arm64", "carrick-wire"], &["libc"]),
-    ("carrick-linux", &["carrick", "carrick-linux-abi", "carrick-wire"], NONE),
+    ("carrick-pack", &["carrick-wire"], NONE),
+    ("carrick-linux", &["carrick", "carrick-linux-abi", "carrick-pack", "carrick-wire"], NONE),
     ("carrick-oci", &["carrick-linux", "carrick-wire"], &["miniz_oxide", "rustls", "rustls-graviola", "rustls-native-certs", "serde",
         "serde_json", "sha2", "ureq"]),
     ("carrick-cli", &["carrick-oci", "carrick-linux"], NONE),
@@ -70,7 +72,8 @@ const TABLE: &[Row] = &[
     ("carrick-kernel-linux", &["carrick-guest-linux", "carrick-kernel", "carrick-cpu-x86", "carrick-cpu-arm64"], NONE),
     ("carrick-bare", &["carrick-arch", "carrick-cpu-x86", "carrick-cpu-arm64", "carrick-machine",
         "carrick-kvm", "carrick-hvf", "carrick-wire"], NONE),
-    // Only tests use these two. `loom` is our copy of somebody else's crate.
+    // Only tests and lints use these. `loom` is our copy of somebody else's crate.
+    ("carrick-frames", &["carrick-bare", "carrick-elf", "carrick-wire"], NONE),
     ("carrick-model", &["loom"], NONE),
     ("loom", &["carrick-wire"], &["cfg-if", "generator", "scoped-tls", "serde", "serde_json", "tracing",
         "tracing-subscriber"]),

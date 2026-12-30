@@ -205,7 +205,7 @@ impl<S: Sys> ThreadRole<S> for Thread
 where
     <S::A as Arch>::Regs: ToyRegs,
 {
-    fn load(&self, cx: &mut Cx<'_, S>, what: &Launch<S>) -> Result<(), StartError> {
+    fn load(&self, cx: &mut Cx<'_, S>, payload: &Bytes<S>) -> Result<(), StartError> {
         let room = VaRange {
             start: UserVa::new(ROOM).ok_or(StartError::BadProgram)?,
             pages: Pages(1),
@@ -216,7 +216,7 @@ where
         };
         let mapped = map_pages(&cx.space, &mut cx.at, &cx.me, room, rights);
         mapped.or(Err(StartError::NoMemory))?;
-        load_code(cx, &what.payload)
+        load_code(cx, payload)
     }
     fn syscall(&self, cx: &mut Cx<'_, S>, _: u16) {
         let [call, a, b] = cx.regs().call();
@@ -604,7 +604,7 @@ mod on_carrick {
     use carrick_bare::{HangLimit, alone, build_kernel};
     use carrick_ladder::{
         programs::{ASKS, TargetArch, committed_bytes},
-        run::{launch_file, parsed, watched},
+        run::{ANSWERS, launch_file, parsed, watched},
     };
     use carrick_wire::{Count, How};
     use std::time::Duration;
@@ -637,7 +637,7 @@ mod on_carrick {
                     (output.end.how, output.stdout.bytes.len()),
                     (How::Exited, len)
                 );
-                let counts = machine.shutdown_counted(Duration::ZERO);
+                let counts = machine.shutdown_counted(Duration::ZERO, ANSWERS.time());
                 counts.expect("the CPU halts").kernel[Count::Copy as usize]
             };
             let nothing = life(0);

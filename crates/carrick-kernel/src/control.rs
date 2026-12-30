@@ -196,12 +196,11 @@ fn try_to_launch<S: Sys>(
     let payload = payload?.share(at)?;
     open(at, kernel, command.stdio, stdio)?;
     let what = Launch {
-        personality: command.personality,
         payload,
         stdio: stdio.clone(),
         image,
     };
-    kernel.launch(at, what)
+    kernel.launch(at, command.personality, what)
 }
 /// The same offer twice is one stream, so what goes to both keeps its order.
 fn open<S: Sys>(

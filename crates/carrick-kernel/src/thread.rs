@@ -1,15 +1,17 @@
 //! Threads, and what kernel code running on one can reach.
 use crate::{
-    ContainerNr, CpuSet, First, Kernel, Kill, Launch, LeftAt, Moved, Process, Seat, ThisCpu,
-    ThreadRole, Trouble, WallWaiters, drain_here,
+    ContainerNr, CpuSet, First, Kernel, Kill, LeftAt, Moved, Process, Seat, ThisCpu, ThreadRole,
+    Trouble, WallWaiters, drain_here,
     process::{Borrowed, Goes, Lent, Sole},
     trace::{count, trace},
     worked::{Share, Usage},
 };
-use carrick_arch::{Access, Arch, CpuId, PAGE, Rights, Ticks, Trap, UserOp, UserRegs, UserVa};
+use carrick_arch::{
+    Access, Arch, CpuId, Left, PAGE, Rights, Ticks, Trap, UserOp, UserRegs, UserVa,
+};
 use carrick_mem::{
-    AccessError, Bytes, NotTaken, Note, Pool, Pooled, Ref, Refusal, Space, SpaceNr, Staying, Sys,
-    TakeError, TouchError, Transfer, Unfilled, UserRange, Whose,
+    AccessError, Bytes, Held, NoAccess, NotTaken, Note, Pool, Pooled, Ref, Refusal, Space, SpaceNr,
+    Staying, Sys, TakeError, TouchError, Transfer, Unfilled, UserRange, Whose,
 };
 use carrick_sync::{
     Alert, Alerts, At, AtomPtr, AtomU64, Current, Drain, Gate, Keep, Killed, Law, Level, Locked,
@@ -108,7 +110,8 @@ pub(crate) enum Begin<S: Sys> {
     /// Something for the kernel itself.
     Kernel(First<S>),
     /// It loads a program into its new process, and then runs it.
-    Load(Launch<S>),
+    /// The bytes say which. If a running program has given them, they count for its container until the load is over.
+    Load(Ref<Bytes<S>>, Option<Held<S>>),
     /// It goes on as a copy of another program.
     Copy(<S::A as Arch>::Regs, Ref<Copied<S>>),
 }
@@ -353,10 +356,10 @@ impl<S: Sys> Thread<S> {
         let begin = this.begin.with(&mut at, |begin, _| begin.0.take());
         match must(begin, "a thread began twice") {
             Begin::Kernel(first) => first(&mut at, &me, this.kernel),
-            Begin::Load(what) => {
+            Begin::Load(payload, held) => {
                 let nowhere = must(UserVa::new(0), "zero is a user address");
                 let mut regs = UserRegs::start(nowhere, nowhere);
-                Self::run_program(this, at, me, &raw mut regs, |cx| cx.load(what));
+                Self::run_program(this, at, me, &raw mut regs, |cx| cx.load(payload, held));
             }
             Begin::Copy(mut regs, copied) => {
                 Self::run_program(this, at, me, &raw mut regs, |cx| cx.go_on(copied));
@@ -631,7 +634,9 @@ impl<'a, S: Sys> Cx<'a, S> {
     /// Says whether the new program may run. The CPU's other registers are reset first, because the personality may set some of
     /// them for its program, such as the thread pointer. Those stay, also if it sleeps after that: the thread has a space by now, and
     /// whoever has one keeps these registers over a sleep.
-    fn load(&mut self, what: Launch<S>) -> bool {
+    ///
+    /// `payload` goes before anybody hears that the program has loaded, and so does `held`, which counts it.
+    fn load(&mut self, payload: Ref<Bytes<S>>, held: Option<Held<S>>) -> bool {
         let is_reset_late = wrong!(TheResetComesAfterTheLoad);
         if !is_reset_late && !wrong!(NewProgramSeesOldVectors) {
             fresh_extra::<S::A>()
@@ -640,17 +645,17 @@ impl<'a, S: Sys> Cx<'a, S> {
         if !is_late {
             self.program.role.begins(self)
         }
-        let loaded = self.program.role.load(self, &what);
+        let loaded = self.program.role.load(self, &payload);
         if is_late {
             self.program.role.begins(self)
         }
-        let Launch { payload, stdio, .. } = what;
-        drop(stdio);
         if wrong!(APayloadIsKept) {
             let _for_ever = ManuallyDrop::new(payload);
         } else {
             drop(payload)
         }
+        // Otherwise it goes here.
+        let _too_long = wrong!(ADescriptionCountsTooLong).then_some(held);
         if is_reset_late {
             fresh_extra::<S::A>()
         }
@@ -664,8 +669,8 @@ impl<'a, S: Sys> Cx<'a, S> {
         }
         drop(copied);
         if wrong!(ChildSkipsTheLook) {
-            let trap = S::A::enter_user(self.regs());
-            self.see_to(trap)
+            let left = S::A::enter_user(self.regs());
+            self.see_to(left)
         }
         true
     }
@@ -738,14 +743,14 @@ impl<'a, S: Sys> Cx<'a, S> {
             if !wrong!(NobodySaysThatItGoesIn) {
                 self.thread.share.goes_in(now)
             }
-            let trap = S::A::enter_user(self.regs());
+            let left = S::A::enter_user(self.regs());
             let now = S::A::now();
             trace::<S>(now, Event::LeaveUser, self.regs().pc(), 0);
             if !wrong!(NobodySaysThatItComesOut) {
                 self.thread.share.comes_out(now)
             }
-            left_at = LeftAt::of(&trap);
-            self.see_to(trap)
+            left_at = LeftAt::of(&left.trap);
+            self.see_to(left)
         }
     }
     /// After the last look at the thread's word, nothing sleeps and nothing clears `pending`. So whoever tells
@@ -801,7 +806,13 @@ impl<'a, S: Sys> Cx<'a, S> {
             }
         }
     }
-    fn see_to(&mut self, trap: Trap) {
+    /// Its role sees to a mistake of the program's. The thread is in no call meanwhile, and `/proc` says so.
+    fn has_trouble(&mut self, trouble: Trouble) {
+        self.thread.not_in_call.store(1, Relaxed);
+        self.program.role.trouble(self, trouble);
+        self.thread.not_in_call.store(0, Relaxed);
+    }
+    fn see_to(&mut self, Left { trap, cause }: Left) {
         let role = &self.program.role;
         match trap {
             Trap::Syscall { imm } => {
@@ -836,23 +847,38 @@ impl<'a, S: Sys> Cx<'a, S> {
                             self.thread.share.has_got_a_page()
                         }
                     }
-                    Err(TouchError::PastTheEnd) if !wrong!(TheEndIsAFault) => {
-                        self.thread.not_in_call.store(1, Relaxed);
-                        role.trouble(self, Trouble::PastTheEnd { va, access });
-                        self.thread.not_in_call.store(0, Relaxed);
+                    Err(TouchError::PastTheEnd) => {
+                        if wrong!(TheEndIsAFault) {
+                            let why = NoAccess::NothingThere;
+                            self.has_trouble(Trouble::Memory {
+                                va,
+                                access,
+                                why,
+                                cause,
+                            });
+                            return;
+                        }
+                        self.has_trouble(Trouble::PastTheEnd { va, access, cause })
                     }
-                    Err(TouchError::Fault | TouchError::PastTheEnd) => {
+                    Err(TouchError::Fault(why)) => {
                         if !wrong!(FaultEndsNobody) {
-                            self.thread.not_in_call.store(1, Relaxed);
-                            role.trouble(self, Trouble::Memory { va, access });
-                            self.thread.not_in_call.store(0, Relaxed);
+                            self.has_trouble(Trouble::Memory {
+                                va,
+                                access,
+                                why,
+                                cause,
+                            })
                         }
                     }
                     Err(TouchError::Killed(_)) => {} // it won't go on
                     Err(TouchError::NoMemory) if wrong!(NoMemoryIsAFault) => {
-                        self.thread.not_in_call.store(1, Relaxed);
-                        role.trouble(self, Trouble::Memory { va, access });
-                        self.thread.not_in_call.store(0, Relaxed);
+                        let why = NoAccess::NothingThere;
+                        self.has_trouble(Trouble::Memory {
+                            va,
+                            access,
+                            why,
+                            cause,
+                        })
                     }
                     Err(TouchError::NoMemory) if wrong!(NoMemoryEndsNobody) => {}
                     // Whoever needed the page dies of it, until slice 5 picks a better victim.
@@ -872,11 +898,7 @@ impl<'a, S: Sys> Cx<'a, S> {
                     }
                 }
             }
-            Trap::Fault(fault) => {
-                self.thread.not_in_call.store(1, Relaxed);
-                role.trouble(self, Trouble::Cpu(fault));
-                self.thread.not_in_call.store(0, Relaxed);
-            }
+            Trap::Fault(fault) => self.has_trouble(Trouble::Cpu(fault, cause)),
             Trap::Pending if wrong!(ProgramHidesTheClock) => {
                 S::A::cpu().pending.swap(0, SeqCst);
             }
@@ -1125,7 +1147,7 @@ fn user_u32_in<S: Sys>(
                 done.map_err(|why| match why {
                     TouchError::Killed(why) => AccessError::Killed(why),
                     TouchError::NoMemory => AccessError::NoMemory,
-                    TouchError::Fault | TouchError::PastTheEnd => AccessError::Fault { done: 0 },
+                    TouchError::Fault(_) | TouchError::PastTheEnd => AccessError::Fault { done: 0 },
                 })?;
                 Ok(None)
             },

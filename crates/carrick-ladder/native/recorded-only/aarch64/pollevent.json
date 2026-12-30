@@ -1,0 +1,52 @@
+{
+  "program": "pollevent",
+  "arch": "aarch64",
+  "program_sha256": "cae3deb69b3669c41f90fe40cfa17ab071ba60e25cc48e75cd551ababb492ff9",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 1039,
+  "stdout_sha256": "2065e3379a7bb132ea21919f1d2a0bb3e0a109fdcd1bc20e18b2d935e830f097",
+  "stdout": "eventfd_read_value=5\neventfd_reset=true\nepoll_ready_count=1\nepoll_revents_in=true\nepoll_wait_timeout=0\npoll_epoll_fd_ready_rc=1\npoll_epoll_fd_revents_in=true\npoll_empty_rc=0\npoll_ready_rc=1\npoll_revents_in=true\nppoll_empty_rc=0\nselect_empty_rc=0\nselect_empty_waited=true\nselect_empty_bit=false\nselect_ready_rc=1\nselect_ready_bit=true\npselect_ready_rc=1\ntimerfd_fired=true\ntimerfd_unfired_nonblock_errno=11\ntimerfd_fault_ready=1\ntimerfd_fault_revents=1\ntimerfd_fault_read_rc=-1\ntimerfd_fault_read_errno=14\ntimerfd_after_fault_read_rc=-1\ntimerfd_after_fault_read_errno=11\ntimerfd_after_fault_expirations=0\npoll_invalid_nval=true\npipe2_nb_flag=true\npipe2_nb_empty_eagain=true\npipe2_nb_read_match=true\npipe2_nb_eof=true\npoll_multi_ready_count=3\npoll_multi_rd_in=true\npoll_multi_wr_out=true\npoll_multi_bad_nval=true\ntimerfd_worker_startup=32\ntimerfd_worker_arm_failures=0\ntimerfd_worker_completion_count=32\ntimerfd_worker_completion_successes=32\ntimerfd_worker_read_successes=32\ntimerfd_worker_expirations_one=32\ntimerfd_worker_read_failures=0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "414e23adf4b2d959b16ed092dc08dc3f261a05468f64d55213b859e057a31407",
+    "noticed": [
+      19,
+      20,
+      21,
+      22,
+      25,
+      57,
+      59,
+      63,
+      64,
+      72,
+      73,
+      85,
+      86,
+      115,
+      134,
+      220,
+      222,
+      226
+    ],
+    "unnoticed": [
+      96,
+      98,
+      132,
+      135,
+      178,
+      214,
+      215
+    ]
+  }
+}

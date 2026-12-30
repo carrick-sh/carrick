@@ -925,7 +925,9 @@ The Linux image crate doesn't depend on the NT crate, so its code isn't there. A
 
 ### 10.4 A child of the other kind
 
-**Yes, through `launch`, and not in the first proof.** A `Launch` carries a kind, a payload and three standard streams. An embedder's request and a cross-kind child use the same function, so there's no second way in.
+**Yes, in two ways, and neither is in the first proof.** An embedder's request goes through `Kernel::launch`: a name, and a `Launch` with a payload, three standard streams and an image. The personality of that name makes the roles, and the program gets a container of its own.
+
+A running program starts one through `Cx::launch_inside`. The child begins empty too, but it is in its maker's container, and **its roles come from the caller**: only the maker's personality knows what the child gets from its maker. No personality is looked up or asked. Beside the roles it takes only a description, the bytes that say what to load, and they count for the container. From there on both are one way: the same first thread, the same `load`, the same end. So a cross-kind child needs roles of the other kind, and whoever starts one gets them from that personality.
 
 **`execve` of an NT program from Linux** should *look* like exec and *be* a launch. The Linux process keeps its pid, parent and group. It drops its memory and other threads, launches the NT program as a new process, and waits for it. It passes on interrupt, finish and kill, and ends with the child's code. Its parent sees an ordinary child. About 250 lines in the Linux part *(estimate)*.
 
