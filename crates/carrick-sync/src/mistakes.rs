@@ -185,7 +185,8 @@ carrick_wire::mistakes! {
     /// Waiting on several, a thread hears only of the first.
     OnlyTheFirstIsJoined => ["carrick-kernel model::pipes::many::one_thread_at_two_pipes"
         says "a thread sleeps for ever",
-        "carrick-ladder poll_lists::a_poll_of_several_sleeps_until_one_comes" says "the last one's bytes come"];
+        "carrick-ladder poll_lists::a_poll_of_several_sleeps_until_one_comes" says "the last one's bytes come",
+        "carrick-ladder poll_lists::a_poll_of_very_many_sleeps_until_one_comes" says "how it ended"];
     /// Waiting on many, a thread keeps its CPU until it has gone through all of them.
     ALongWaitKeepsItsCpu => ["carrick-sync model::threads::many::a_long_wait_gives_way"
         says "how often a long wait gives way"];
@@ -194,7 +195,8 @@ carrick_wire::mistakes! {
         says "a pending signal hid a ready descriptor"];
     /// Waiting on several, a kill is only noted.
     AnyIgnoresAKill => ["carrick-sync model::threads::many::any_killed"
-        says "a thread sleeps for ever"];
+        says "a thread sleeps for ever",
+        "carrick-ladder poll_lists::whoever_polls_several_is_killed" says "a wait takes them in the order"];
     /// A thread waits in several places. The idle check goes by the last one that it looks at.
     TheLastPlaceDecides => ["carrick-sync model::threads::many::idle_check"
         says "nobody saw that a wake was lost"];

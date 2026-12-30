@@ -28,6 +28,7 @@ crate::scenarios! {
     // With two switches, each of these takes more than a minute.
     one_in_line_is_killed = one_in_line_is_killed::<SHIPS>, Some(1);
     a_watcher_beside_a_reader = a_watcher_beside_a_reader::<SHIPS>, Some(1);
+    a_poller_beside_a_reader = a_poller_beside_a_reader::<SHIPS>, Some(1);
     one_thread_at_two_pipes = one_thread_at_two_pipes::<SHIPS>, Some(1);
     a_pause_beside_the_others = a_pause_beside_the_others::<SHIPS>, Some(2);
 }
@@ -285,6 +286,43 @@ fn a_watcher_beside_a_reader<const SHIPS: bool>() {
     first.writes(&writer, 2);
     wait_for::<SHIPS>(1);
     writer.close(&mut top().lend());
+    join_all::<SHIPS>();
+    over::<SHIPS>((first, reader, writer))
+}
+/// One waits for bytes as `poll` does, and one reads. They may sleep in any order, and a byte comes. The reader gets it, also if the other one is
+/// in front. That one may find it gone, and then it hears of the next.
+fn a_poller_beside_a_reader<const SHIPS: bool>() {
+    let (world, all) = begins::<SHIPS>();
+    let Scenario {
+        programs: [first, second, third],
+        reader,
+        writer,
+    } = all;
+    let reader = Arc::new(reader);
+    let [its, another] = [reader.clone(), reader.clone()];
+    beside::<SHIPS>(move || {
+        runs(world.me(1));
+        while its.look(&mut top()).there != There::Something {
+            let any = Awaits::new(Counts::All, lookout::Awaits::Something);
+            let watch = pin!(its.watch(&second.me, any));
+            let set = [watch.as_ref() as Pin<&dyn Watched<_>>];
+            let came = wait_any(&mut top(), &second.me, &set, Until::default());
+            assert_eq!(came.expect("nobody ends it"), 0)
+        }
+        drop((second, its));
+        drains::<SHIPS>()
+    });
+    beside::<SHIPS>(move || {
+        runs(world.me(2));
+        let Moved { bytes, end } = third.reads(&another, 1);
+        assert!(bytes == 1 && matches!(end, End::Done), "{bytes}: {end:?}");
+        reach::<SHIPS>(1);
+        drop((third, another));
+        drains::<SHIPS>()
+    });
+    first.writes(&writer, 1);
+    wait_for::<SHIPS>(1);
+    first.writes(&writer, 1);
     join_all::<SHIPS>();
     over::<SHIPS>((first, reader, writer))
 }

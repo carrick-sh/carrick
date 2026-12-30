@@ -85,8 +85,9 @@ pub trait State: Send + 'static {
     fn ready_for_audit(&self, shared: &Self::Shared, want: &Self::Want) -> bool {
         self.ready(shared, want)
     }
-    /// Somebody waits for this from now on, in the hold in which they line up. True if that may let somebody else go: whoever fetches what
-    /// they wait for sleeps at the same gate.
+    /// Somebody waits for this from now on, in the hold in which they line up. True if that has changed something, so that somebody else may
+    /// go: whoever fetches what they wait for sleeps at the same gate. **Never true for nothing:** the gate then looks at its whole queue, and
+    /// that costs the square of its length if everybody who lines up says so.
     fn comes(&mut self, _want: &Self::Want) -> bool {
         false
     }
@@ -1950,8 +1951,8 @@ pub struct Watch<'g, T: State, L: Spin, P: Platform> {
 }
 impl<'g, T: State, L: Spin, P: Platform> Watch<'g, T, L, P> {
     pub fn new(gate: &'g Gate<T, L, P>, _: &Current<'g, P>, want: T::Want) -> Self {
-        const { no_clock::<T>() }
         const {
+            no_clock::<T>();
             has_no_line::<T>();
             check(
                 !T::FIFO && !T::SORTED,
@@ -2109,7 +2110,7 @@ pub fn wait_any_of<P: Platform>(
     until: Until,
 ) -> Result<usize, Ended> {
     // Forget every old result before any watch is in a queue: one may be listed twice.
-    let _: Went = walk(at, set, usize::MAX, |_, w| {
+    let _: WentThrough = walk(at, set, usize::MAX, |_, w| {
         w.forget();
         false
     });
@@ -2139,7 +2140,7 @@ pub fn wait_any_of<P: Platform>(
     sleep(at, me, until.deadline, Sleeps::for_long::<P>());
     let mut won = None;
     let mut nth = 0usize;
-    let _: Went = walk(at, set, joined.seen, |at, w| {
+    let _: WentThrough = walk(at, set, joined.seen, |at, w| {
         if w.leave(at) {
             check(won.is_none(), "I1: two gates won one wait");
             won = Some(nth);
@@ -2153,7 +2154,7 @@ pub fn wait_any_of<P: Platform>(
 ///
 /// Bare: a count.
 const A_FEW: usize = if cfg!(test) { 1 } else { 64 };
-struct Went {
+struct WentThrough {
     /// Bare: a count of watches.
     seen: usize,
     /// Bare: the place of the one at which it stopped.
@@ -2165,7 +2166,7 @@ fn walk<P: Platform>(
     set: &dyn WatchSet<P>,
     most: usize,
     mut each: impl FnMut(&mut At<'_, Top>, Pin<&dyn Watched<P>>) -> bool,
-) -> Went {
+) -> WentThrough {
     let mut seen = 0usize;
     while seen < most
         && let Some(watch) = set.nth(seen)
@@ -2176,11 +2177,11 @@ fn walk<P: Platform>(
         let nth = seen;
         seen = seen.saturating_add(1);
         if each(at, watch) {
-            return Went {
+            return WentThrough {
                 seen,
                 found: Some(nth),
             };
         }
     }
-    Went { seen, found: None }
+    WentThrough { seen, found: None }
 }

@@ -1273,10 +1273,12 @@ fn what_is_pinned_never_moves() {
     alone("what_is_pinned_never_moves", || {
         once(16 << 20, |cx| {
             let seen = std::rc::Rc::new(Cell::new(0));
+            let tally = carrick_mem::Tally::new(&mut cx.at).expect("there is memory");
             let mut refused = 0;
             for n in 0.. {
                 seen.set(0);
-                let mut all = Pinned::<Here, Fake>::with_room_for(MANY);
+                let held = carrick_mem::Held::nothing(tally.clone());
+                let mut all = Pinned::<Here, Fake>::with_room_for(MANY, held);
                 let (made, no) = Refuse::Only(n).during(|| {
                     (0..MANY).try_for_each(|nth| {
                         let (at, seen) = (Cell::new(0), seen.clone());
@@ -1295,7 +1297,18 @@ fn what_is_pinned_never_moves() {
                 }
                 assert!(all.get(there).is_none(), "one more than there are");
                 let before = seen.get();
-                drop(all);
+                let mut pauses = 0;
+                let pause = || {
+                    pauses += 1;
+                    false
+                };
+                Fake::during_if(Place::Pauses, pause, || all.goes(&mut cx.at));
+                let pages = there.div_ceil(PAGE / size_of::<Here>());
+                assert_eq!(
+                    pauses,
+                    pages.saturating_sub(1),
+                    "how often others may have the CPU"
+                );
                 assert_eq!(seen.get() - before, there, "each of them goes once");
                 assert_eq!(finding(cx), Ok(()));
                 if !no {

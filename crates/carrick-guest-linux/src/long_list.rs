@@ -6,14 +6,20 @@
 use crate::{args::not_copied, linux::Early};
 use carrick_arch::{PAGE, Pages};
 use carrick_kernel::Cx;
-use carrick_mem::{Array, Map, NoMemory, Sys, TakeError, Transfer, UserRange, Vacant};
+use carrick_mem::{Array, Held, Map, NoMemory, Sys, TakeError, Transfer, UserRange, Vacant};
 use carrick_sync::{At, Top};
 use carrick_wire::{Record, check, must, received, wrong};
 use core::num::NonZeroUsize;
 
+/// Nothing yet. Whoever keeps lists for the running program counts their pages here, as they come.
+pub(crate) fn held_for<S: Sys>(cx: &Cx<'_, S>) -> Held<S> {
+    Held::nothing(cx.process().container().tally().clone())
+}
 pub(crate) struct LongList<T, S: Sys> {
     /// Where it came from.
     range: UserRange,
+    /// How long it is, is up to the program. So it pays for it.
+    _held: Held<S>,
     pages: Map<Nth, Array<T, S>, S>,
 }
 /// Which page of a list.
@@ -33,7 +39,8 @@ impl<T: Record, S: Sys> LongList<T, S> {
     /// All that is in `range`, one record behind the other. So whoever checks them checks the copy. If it isn't all there,
     /// nobody has seen any of it. ENOMEM if there's no room for it.
     pub(crate) fn copy(cx: &mut Cx<'_, S>, range: UserRange) -> Result<Self, Early> {
-        let mut all = LongList::empty(&mut cx.at, range)?;
+        let held = held_for(cx);
+        let mut all = LongList::empty(&mut cx.at, range, held)?;
         all.each_page(cx, |cx, page, part| {
             let count = must(part.len().checked_div(size_of::<T>()), "as above");
             let mut from = Transfer::new(&cx.space, part);
@@ -47,7 +54,7 @@ impl<T: Record, S: Sys> LongList<T, S> {
         Ok(all)
     }
     /// Room for all that is in `range`, or for nothing.
-    fn empty(at: &mut At<'_, Top>, range: UserRange) -> Result<Self, TakeError> {
+    fn empty(at: &mut At<'_, Top>, range: UserRange, mut held: Held<S>) -> Result<Self, TakeError> {
         let mut pages = Map::new();
         if wrong!(AListEndsAt2MiB) && range.len() > 2 << 20 {
             return Err(NoMemory.into());
@@ -62,14 +69,15 @@ impl<T: Record, S: Sys> LongList<T, S> {
                 break;
             }
             let before = pages.insert(room?, nth, page);
+            held.more(Pages(1));
             check(before.is_none(), "each page is there once");
             (left, nth) = (left.saturating_sub(some), nth.next())
         }
-        Ok(LongList { range, pages })
-    }
-    /// So many frames hold it.
-    pub(crate) fn pages(&self) -> Pages {
-        Pages(self.range.len().div_ceil(Self::PART.get()))
+        Ok(LongList {
+            range,
+            _held: held,
+            pages,
+        })
     }
     /// One page after the other, and where in the program it came from.
     pub(crate) fn each_page(
@@ -98,7 +106,7 @@ mod tests {
         one_each::own_errands,
     };
     use carrick_linux_abi::PollFd;
-    use carrick_mem::Bytes;
+    use carrick_mem::{Bytes, Tally};
     use carrick_wire::Count;
     use core::iter;
     use std::vec::Vec;
@@ -128,12 +136,14 @@ mod tests {
             drain: own_errands,
         };
         let test = |at: &mut At<'_, Top>| {
+            let tally = Tally::new(at).expect("there is memory");
             for kind in [Refuse::Only, Refuse::From] {
                 for n in 0..=PAGES + 1 {
                     let spare = spare(at);
                     let before = pieces();
+                    let held = Held::nothing(tally.clone());
                     let (made, refused) =
-                        kind(n).during(|| LongList::<PollFd, Fake>::empty(at, list).is_ok());
+                        kind(n).during(|| LongList::<PollFd, Fake>::empty(at, list, held).is_ok());
                     assert_eq!(refused, n <= PAGES, "a frame for each, {:?}", kind(n));
                     assert_eq!(made, !refused, "a list, {:?}", kind(n));
                     own_errands(&mut at.lend());
