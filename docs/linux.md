@@ -850,6 +850,10 @@ Nobody has chosen these for good. Don't rely on them.
 - **A call in which a thread stands.**
   Once the process goes on, the call waits on. Whether each call then ends as on Linux, such as `rt_sigsuspend` and `ppoll` with a signal that came meanwhile, hasn't been compared yet.
 
+- **The time of a `ppoll` whose process stands.**
+  It goes on, as that of a `poll` does. On Linux the time of `poll` goes on, and that of `ppoll` and `select` stands still with the process: with 1,000 ms for the call and a stop of 600 ms, `poll` came back after 1,000 ms and `ppoll` after 1,600 *(asked in Docker on 6.12, no record)*.
+  *Why:* Nobody has written it yet.
+
 - **The last word of a thread that is killed** can be missing.
   Its word becomes 0 as it ends, as on Linux. But if the CPU doesn't have the page yet, somebody who has been killed doesn't wait for it. That can only show in memory that another process has too, because a kill ends all threads.
   *Why:* The page may come from a host that never answers, and a killed program has to end.

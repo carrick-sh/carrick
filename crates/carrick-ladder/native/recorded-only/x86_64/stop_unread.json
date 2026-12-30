@@ -1,0 +1,37 @@
+{
+  "program": "stop_unread",
+  "arch": "x86_64",
+  "program_sha256": "7bcbc53fd3850385ed2a207c76e3db168cbb95cf8b9a9b4e724ab837b086a00f",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 768,
+  "stdout_sha256": "2a05eea358455fbf46567dba88c92b2295395df5e4f04f47b726fe48cafc6dba",
+  "stdout": "so many times each\n  20\nit has stopped\n  a wait for a stop hears old news 20\n  one for going on 0\n  one for both 20\nit has stopped, and is killed\n  a wait for a stop hears old news 0\n  one for going on 0\n  one for both 0\nit has stopped, is killed, and gets SIGCONT\n  a wait for a stop hears old news 0\n  one for going on 0\n  one for both 0\nit has stopped, and SIGTERM waits as long as it stands\n  a wait for a stop hears old news 20\n  one for going on 0\n  one for both 20\nit goes on\n  a wait for a stop hears old news 0\n  one for going on 20\n  one for both 20\nit goes on, and is killed\n  a wait for a stop hears old news 0\n  one for going on 0\n  one for both 0\nit goes on, and SIGTERM ends it\n  a wait for a stop hears old news 0\n  one for going on 0\n  one for both 0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "e80e030468cc04e7779a3e3bd1520a4f5a35c0f93bbe699bddc44b2a8021742d",
+    "noticed": [
+      1,
+      56,
+      61,
+      62,
+      203,
+      204,
+      247,
+      309
+    ],
+    "unnoticed": [
+      35,
+      219
+    ]
+  }
+}
