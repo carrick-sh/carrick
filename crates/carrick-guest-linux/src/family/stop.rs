@@ -193,18 +193,6 @@ impl<S: Sys> Member<S> {
             }
         }
     }
-    /// The next signal stops the process, and this thread takes it. In the end each thread has been told, however many holds that takes.
-    pub(super) fn begins_to_stop(&self, at: &mut At<'_, Top>, nth: Nth) {
-        let begins = |_: &mut Known<S>, at: &mut At<'_, _>| {
-            let budget = &mut signal::Budget::of_one_hold();
-            self.signals.begins_to_stop(at, nth, budget)
-        };
-        let walk = (self.family.known).with(at, begins);
-        if wrong!(OnlyTheFirstOnesHaveToStand) {
-            return;
-        }
-        self.signals.tells_all_to_stand(at, walk)
-    }
     /// A thread counts itself, or comes off the count. If all stand now, its process's parent hears of it in this hold.
     pub(super) fn counts<H: Level>(
         &self,

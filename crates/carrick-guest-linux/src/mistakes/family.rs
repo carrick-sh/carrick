@@ -587,6 +587,47 @@ carrick_wire::mistakes! {
     NobodyHearsOfAStop => [
         "carrick-guest-linux stops::many::one_leaves_as_the_other_stops" says "a thread sleeps for ever",
         "carrick-guest-linux stops::ships::one_leaves_as_the_other_stops" says "a thread sleeps for ever"];
+    /// SIGTSTP comes to somebody in an orphaned group. It stands, and no shell can make it go on.
+    AnOrphanedGroupStops => [
+        "carrick-guest-linux family::tests::ties::only_sigstop_stops_an_orphaned_group" says "Signal(20) in an orphaned group",
+        "carrick-guest-linux stops::many::a_group_is_orphaned_as_a_member_stops" says "a thread sleeps for ever",
+        "carrick-guest-linux stops::ships::a_group_is_orphaned_as_a_member_stops" says "a thread sleeps for ever"];
+    /// A member has ended, and nobody has waited for it. It still ties its group, so the others stop, and nobody lets them go on.
+    TheDeadTieTheirGroup => [
+        "carrick-guest-linux family::tests::ties::the_dead_tie_nobody" says "the tie has ended",
+        "carrick-guest-linux family::tests::ties::the_last_tie_lets_all_go_on" says "what the first one hears, by way 1"];
+    /// A process ends, and was the last tie of its group. It finds itself, and so nobody there hears of it.
+    WhoeverLeavesStillTies => ["carrick-guest-linux family::tests::ties::the_last_tie_lets_all_go_on" says "what the first one hears, by way 0"];
+    /// A process has found a tie, and begins to stand only in the next hold. The tie has gone in between, and its owner found nobody who stands.
+    AnOldTieCounts => [
+        "carrick-guest-linux stops::many::a_group_is_orphaned_as_a_member_stops" says "a thread sleeps for ever",
+        "carrick-guest-linux stops::ships::a_group_is_orphaned_as_a_member_stops" says "a thread sleeps for ever"];
+    /// Somebody looks at a big group in two holds. Its tie goes from one who is still ahead to one who has been looked at, and nobody finds it.
+    ALookMissesAMove => ["carrick-guest-linux family::tests::ties::a_tie_that_moves_is_found" says "the group has always had a tie"];
+    /// A process ends, and has tied the group of a child that stands. The child stands for ever.
+    AnEndUntiesNoChild => [
+        "carrick-guest-linux family::tests::ties::the_last_tie_lets_all_go_on" says "what the first one hears, by way 2",
+        "carrick-guest-linux stops::many::a_group_is_orphaned_as_a_member_stops" says "a thread sleeps for ever",
+        "carrick-guest-linux stops::ships::a_group_is_orphaned_as_a_member_stops" says "a thread sleeps for ever"];
+    /// A process without children ends, and was the last tie of its group. Whoever stands there does so for ever.
+    AnEndUntiesOnlyChildren => ["carrick-guest-linux family::tests::ties::the_last_tie_lets_all_go_on" says "what the first one hears, by way 0"];
+    /// Nobody in a group has to stand as it's orphaned. It gets SIGHUP all the same, and ends.
+    EachOrphanedGroupHears => ["carrick-guest-linux family::tests::ties::a_group_hears_nothing_without_need" says "what the member hears, by way 0"];
+    /// A group is orphaned, and gets only SIGHUP. Whoever stands there goes on standing, and SIGHUP waits.
+    AnOrphanedGroupStandsOn => [
+        "carrick-guest-linux family::tests::ties::the_last_tie_lets_all_go_on" says "what the first one hears, by way 0",
+        "carrick-guest-linux family::tests::ties::a_big_group_is_let_go_in_short_holds" says "each of them",
+        "carrick-guest-linux stops::many::a_group_is_orphaned_as_a_member_stops" says "a thread sleeps for ever",
+        "carrick-guest-linux stops::ships::a_group_is_orphaned_as_a_member_stops" says "a thread sleeps for ever"];
+    /// A process stops while its parent is leaving it to somebody else. It finds the parent as its tie, and that one doesn't find it.
+    AStopOvertakesAnEnd => ["carrick-guest-linux family::tests::ties::whoever_leaves_is_no_tie" says "its tie is leaving"];
+    /// A process stands, and its group doesn't know. So whoever ends doesn't look at the group.
+    NobodyCountsWhoStands => [
+        "carrick-guest-linux family::tests::ties::the_last_tie_lets_all_go_on" says "what the first one hears, by way 0",
+        "carrick-guest-linux stops::many::a_group_is_orphaned_as_a_member_stops" says "a thread sleeps for ever",
+        "carrick-guest-linux stops::ships::a_group_is_orphaned_as_a_member_stops" says "a thread sleeps for ever"];
+    /// Whoever stands is moved to another group. That one doesn't know that somebody stands there.
+    AMoveForgetsWhoStands => ["carrick-guest-linux family::tests::ties::the_last_tie_lets_all_go_on" says "what the first one hears, by way 4"];
     /// A thread is on its way out as its process has to stand. All others stand, and wait for it for ever.
     WhoeverHasGoneStillCounts => [
         "carrick-guest-linux stops::many::one_is_leaving_as_the_other_stops" says "a thread has gone, and its process's halt still counts it",

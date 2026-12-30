@@ -33,8 +33,15 @@ pub const PROGRAM: Program = Program::ours(
             })
         },
         Facts {
-            due: Due::With(Slice(5)),
+            due: Due::AlreadyIn(Slice(5)),
             container: Some(Container::Otherwise("it has to be process 1, and says so")),
+            after: After::ends(
+                &[exits(0), exits(1)],
+                "whoever hears an error says so and ends, and process 1 says how the member has ended",
+            ),
+            may_never_end: Some(
+                "process 1 waits for a word from the member, or from whoever leads the session. If somebody between them is killed, no word comes",
+            ),
             ..Facts::of(Case {
                 name: "stop_short-tie",
                 args: &["tie"],

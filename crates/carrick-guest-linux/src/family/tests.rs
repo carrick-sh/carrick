@@ -31,6 +31,8 @@ use std::{
     vec::Vec,
 };
 
+mod ties;
+
 /// The first process of a new family gets this machine for itself. In the end nobody is left.
 fn first_process(test: impl Fn(&mut At<'_, Top>, &Ref<Member<Fake>>) + Sync) {
     first_process_of_each(1, |_, at, first| test(at, first))
@@ -3284,6 +3286,9 @@ fn a_parent_hears_of_a_stop_once() {
             first.signals.holds_back(at, CHLD);
             let child = has_a_child(at, first);
             has_a_process(at, &child);
+            // In a group of its own, or SIGTSTP would do nothing: nobody ties the first process's.
+            let own = ToGroup { who: None, group: None };
+            assert_eq!(child.moves(at, own), Ok(()));
             let says = |at: &mut At<'_, Top>, flags| {
                 let got = asks(at, first, &wants(Whom::Everybody, flags | HANG));
                 got.expect("it doesn't wait")
