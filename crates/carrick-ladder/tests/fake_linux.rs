@@ -7757,12 +7757,13 @@ fn image_operations_work_counts() {
 
         // [PieceOut, FrameOut, Copy, Request, WantedSoon]
         // Note: Copy counts user<->kernel copies (kernel-internal copies show only if they allocate).
-        // execve compares /exec against /other, so it includes loading the second program and its page faults.
+        // execve compares /exec against /other, so it includes loading the second program, its page faults,
+        // and the 3 PieceOut allocations that record `/proc/<pid>/exe` (last-step name, `way_to`, shared `Bytes`).
         assert_eq!(open_delta, [3, 0, 1, 0, 0], "open(+close) on image");
         assert_eq!(stat_delta, [2, 0, 2, 0, 0], "stat on image");
         assert_eq!(read_delta, [0, 0, 1, 0, 0], "read on image");
         assert_eq!(dir_delta, [0, 0, 15, 0, 0], "getdents64 on image");
-        assert_eq!(exec_delta, [16, 13, 11, 0, 0], "execve on image");
+        assert_eq!(exec_delta, [19, 13, 11, 0, 0], "execve on image");
 
         stop(host)
     })

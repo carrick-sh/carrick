@@ -246,7 +246,7 @@ pub(crate) fn early<S: Sys>(
 /// Recorded parent folder and final component name from a walk, used to build `/proc/<pid>/exe`.
 struct LastStep<S: Sys> {
     parent: Place<S>,
-    name: Array<u8, S>,
+    name: Bytes<S>,
 }
 
 /// From name to name. It begins at a location, so whoever starts a program can use it before there is a thread.
@@ -319,12 +319,7 @@ fn record_last_step<S: Sys>(
     parent: &Place<S>,
     name: Name<'_>,
 ) -> Result<(), WalkEnd> {
-    let mut saved = Array::new();
-    let bytes = name.bytes();
-    by.with(|at, _| saved.reserve(at, bytes.len()))?;
-    for &byte in bytes {
-        must(saved.push(byte).ok(), "room reserved");
-    }
+    let saved = by.with(|at, _| Bytes::new(at, name.bytes()))?;
     *slot = Some(LastStep {
         parent: parent.clone(),
         name: saved,

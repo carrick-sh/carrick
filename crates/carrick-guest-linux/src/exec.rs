@@ -189,13 +189,26 @@ where
     if wrong!(ListsBeforeTheFile) {
         lists.measure(&mut by, path.text(), stack).map(drop)?
     }
+    new_program_with_path(&mut by, me, &path, &lists, stack)
+}
+#[inline(never)]
+fn new_program_with_path<S: Sys>(
+    by: &mut Steps<'_, '_, S>,
+    me: &LinuxThread<S>,
+    path: &Path<S>,
+    lists: &Lists,
+    stack: Limit,
+) -> Result<New<S>, Early>
+where
+    <S::A as Arch>::Regs: LinuxRegs,
+{
     let from = me.process.paths.now(&mut by.cx.at);
-    let file = file_at(&mut by, me, &from, &path)?;
-    let given = lists.measure(&mut by, path.text(), stack)?;
+    let file = file_at(by, me, &from, path)?;
+    let given = lists.measure(by, path.text(), stack)?;
     if wrong!(ClosesTooEarly) {
         close_for_exec(by.cx, me)?
     }
-    new_program(&mut by, me, &from, file, path.text(), given, &lists)
+    new_program(by, me, &from, file, path.text(), given, lists)
 }
 fn file_at<S: Sys>(
     by: &mut Steps<'_, '_, S>,
@@ -208,6 +221,7 @@ fn file_at<S: Sys>(
 }
 /// All of the new program, in a space that nobody runs in yet. If this process may not have so much memory, there is no such space at
 /// all.
+#[inline(never)]
 fn new_program<S: Sys>(
     by: &mut Steps<'_, '_, S>,
     me: &LinuxThread<S>,
