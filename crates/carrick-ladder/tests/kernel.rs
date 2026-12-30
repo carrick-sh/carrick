@@ -29,7 +29,7 @@ fn this_binary_links_a_hypervisor() {
     assert_eq!(known.collect::<Vec<_>>(), [real; 2], "{}", exe.display());
     assert_eq!(sums.vm_binaries, if real { 2 } else { 0 });
 }
-/// The machine's first thread has number 1. It launches this program after the two that show that every CPU
+/// The machine's first thread has number 1, and the one that picks who ends without memory has 2. The first one launches this program after the two that show that every CPU
 /// runs one.
 #[test]
 fn a_panic_is_recorded() {
@@ -38,7 +38,7 @@ fn a_panic_is_recorded() {
         crash.why.contains("a program's thread gives up"),
         "{crash:?}"
     );
-    assert_eq!(crash.thread, 4, "{crash:?}");
+    assert_eq!(crash.thread, 5, "{crash:?}");
 }
 /// The panic handler needs nothing but the boot record.
 #[test]

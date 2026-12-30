@@ -38,9 +38,12 @@ use core::{
 mod news;
 #[path = "family/stop.rs"]
 mod stop;
+#[path = "family/ties.rs"]
+mod ties;
 use news::{GoesOn, HaltNews};
-pub(crate) use stop::Look;
+pub(crate) use stop::{HasStood, Look};
 use stop::{Heard, ToldOfAChild};
+use ties::{Moves, Stood, Unties};
 
 /// Where a kernel keeps its families.
 pub(crate) struct Families<S: Sys> {
@@ -70,6 +73,7 @@ impl<S: Sys> Families<S> {
             last: Pid::FIRST,
             next_birth: 2,
             want_orphans: 0,
+            moves: Moves::NONE,
             leaving: None,
             #[cfg(carrick_planted)]
             leak: None,
@@ -173,6 +177,8 @@ struct Known<S: Sys> {
     ///
     /// Bare: a count of processes.
     want_orphans: u32,
+    /// How often a group may have got a tie to its session.
+    moves: Moves,
     /// Whoever is just leaving children behind.
     leaving: Option<Leaving<S>>,
     /// Planted mistake `AProcessKeepsItsProc`: holds a self-reference to break ring teardown.
@@ -199,6 +205,10 @@ struct Number<S: Sys> {
     ///
     /// Bare: a count of processes.
     in_session: u32,
+    /// So many of the group may have to stand: [`Stood::Perhaps`].
+    ///
+    /// Bare: a count of processes.
+    stood: u32,
 }
 impl<S: Sys> Number<S> {
     /// Bare: process birth number.
@@ -208,6 +218,7 @@ impl<S: Sys> Number<S> {
             birth,
             in_group: 0,
             in_session: 0,
+            stood: 0,
         }
     }
 }
@@ -242,6 +253,8 @@ enum Person<S: Sys> {
         main: Nth,
         /// The first thread's robust list head (set_robust_list(2)).
         robust_list: Word,
+        /// Its [group's number](Number::stood) counts it too.
+        stood: Stood,
     },
     /// It has ended, and nobody has waited for it. Its parent can still move it to another group, and everybody can still ask
     /// [about](About) it.
@@ -464,6 +477,7 @@ impl<S: Sys> Known<S> {
             process,
             main: Nth::FIRST,
             robust_list,
+            stood: Stood::No,
         };
         self.one_more(belongs);
         belongs
@@ -678,9 +692,17 @@ impl<S: Sys> Known<S> {
                 stop("somebody moves who isn't there")
             }
         };
+        let stood = self.stood(who);
+        if !wrong!(AMoveForgetsWhoStands) {
+            self.counts_in(before.group, stood, Stood::No)
+        }
         // In this order, or a group could be gone in between that it stays in.
         self.one_more(to);
-        self.one_less(before)
+        self.one_less(before);
+        if !wrong!(AMoveForgetsWhoStands) {
+            self.counts_in(to.group, Stood::No, stood)
+        }
+        self.moves.one_more()
     }
     /// All whose numbers are from `first` to `last`, by their numbers.
     fn between(&self, first: Pid, last: Pid) -> impl Iterator<Item = (Pid, &Person<S>)> {
@@ -772,6 +794,7 @@ impl<S: Sys> Known<S> {
         heir: Option<Pid>,
         (budget, unfinished): (&mut signal::Budget<S>, &mut Unfinished<S>),
     ) -> Person<S> {
+        self.stands_perhaps(pid, Stood::No);
         let person = &mut must(self.people.get_mut(&pid), "nobody knows who leaves").person;
         let (gone, parent, wish, the_rest, over) = Self::take_living(person, at, how);
         if !wrong!(WhoHasLeftStillWants) {
@@ -1048,11 +1071,12 @@ impl<S: Sys> Known<S> {
             }
             let is_first = self.leaving.is_none();
             let has_children = !who.children.with(at, |all, _| all.is_empty());
-            if !has_children && (is_first || wrong!(AnEndOvertakesAnother)) {
+            let takes_long = has_children || self.unties_its_own(who.pid).is_some();
+            if !takes_long && (is_first || wrong!(AnEndOvertakesAnother)) {
                 self.leaves_alone(at, who.pid, how, &mut hold);
                 return hold;
             }
-            if has_children && (is_first || wrong!(TwoLeaveAtOnce)) {
+            if takes_long && (is_first || wrong!(TwoLeaveAtOnce)) {
                 self.begins_to_leave(at, who.pid, how)
             }
         }
@@ -1065,7 +1089,7 @@ impl<S: Sys> Known<S> {
         self.goes_on(at, who, &mut hold);
         hold
     }
-    /// It has no children, and nobody else is leaving. Separate so `leaves` keeps its own stack small.
+    /// It has no children, nobody stands in its group, and nobody else is leaving. Separate so `leaves` keeps its own stack small.
     #[inline(never)]
     fn leaves_alone(
         &mut self,
@@ -1077,7 +1101,7 @@ impl<S: Sys> Known<S> {
         let does = (&mut signal::Budget::of_one_hold(), &mut hold.unfinished);
         hold.gone.0 = Some(self.loses(at, pid, how, None, does));
     }
-    /// It has children, and nobody else is leaving. A function of its own, so that its caller has no room for this on its stack.
+    /// It has children, or somebody stands in its group, and nobody else is leaving. A function of its own, so that its caller has no room for this on its stack.
     #[inline(never)]
     fn begins_to_leave(&mut self, at: &mut At<'_, FamilyL>, who: Pid, how: Status) {
         let who = must(self.living(who), "it lives").clone();
@@ -1137,6 +1161,10 @@ struct Leaving<S: Sys> {
     heir: Heir,
     /// The last batch that its own children are in.
     batches: Batch,
+    /// A group that may be orphaned now.
+    unties: Option<Unties>,
+    /// Its own group has been asked too. That comes last, because its children may be in there.
+    has_asked_its_own: bool,
     has_left: bool,
     /// It has left, and none of its children is here any more.
     is_over: bool,
@@ -1156,6 +1184,8 @@ impl<S: Sys> Leaving<S> {
             who,
             how,
             batches,
+            unties: None,
+            has_asked_its_own: false,
             has_left: false,
             is_over: false,
         }
@@ -1176,6 +1206,12 @@ impl<S: Sys> Leaving<S> {
             Heir::Is(_) if wrong!(OrphansAreNobodys) => None,
             Heir::Is(heir) => heir,
         };
+        if let Some(unties) = self.unties.take() {
+            let (budget, unfinished) = does;
+            let does = (budget, &mut unfinished.child_or_parent);
+            self.unties = known.unties(at, unties, self.who.pid, does);
+            return None;
+        }
         // It can't have gone once it has got one of these. Then it has children, and waits for its turn.
         let heir = heir.and_then(|heir| known.living(heir).cloned());
         let gone = if self.has_left {
@@ -1218,6 +1254,12 @@ impl<S: Sys> Leaving<S> {
                 }
             });
             let Some((pid, place, child)) = one else {
+                if !mem::replace(&mut self.has_asked_its_own, true) {
+                    self.unties = known.unties_its_own(self.who.pid);
+                    if self.unties.is_some() {
+                        return None;
+                    }
+                }
                 self.has_left = true;
                 let heir = heir.map(|heir| heir.pid);
                 let does = (budget, unfinished);
@@ -1245,9 +1287,10 @@ impl<S: Sys> Leaving<S> {
                     let sent = FromAChild::new(Some(Signal::SIGCHLD), from);
                     let _ = (heir.signals).hears_of_a_child(at, process, sent, budget, |_, _| ());
                 }
-                if !unfinished.child_or_parent.is_nothing() {
-                    return None;
-                }
+            }
+            self.unties = known.has_another_parent(at, &self.who, pid);
+            if self.unties.is_some() || !unfinished.child_or_parent.is_nothing() {
+                return None;
             }
         }
         None
@@ -1703,7 +1746,7 @@ impl<S: Sys> Member<S> {
     /// leader hears EPERM even if it wouldn't move at all. And of two mistakes that a child makes, its session comes first, then
     /// that it is another program, and then the group. The number of a thread that isn't its process's first is EINVAL, whoever has it.
     pub(crate) fn moves(&self, at: &mut At<'_, Top>, to: ToGroup) -> Result<(), Stays> {
-        self.family.known.with(at, |known, at| {
+        self.beside_no_end(at, |known, at| {
             let who = match to.who {
                 None => self.pid,
                 Some(thread) => {
@@ -1775,7 +1818,7 @@ impl<S: Sys> Member<S> {
     /// setsid(2): a session of its own, and a group of its own in it. Not if there is a group with its number, also if it has left
     /// that itself, and if only those are in it that have ended (Linux 6.12, x86-64).
     pub(crate) fn begins_a_session(&self, at: &mut At<'_, Top>) -> Result<Session, Stays> {
-        self.family.known.with(at, |known, at| {
+        self.beside_no_end(at, |known, at| {
             let own = Belongs::to_itself(self.pid);
             if known.session_of(own.group).is_some() && !wrong!(ALeaderBeginsASession) {
                 return Err(Stays::NotAllowed);
@@ -1912,7 +1955,9 @@ impl<S: Sys> Member<S> {
         needs: signal::Needs,
         budget: &mut signal::Budget<S>,
     ) -> (Option<signal::Rest<S>>, Option<OfAHalt>) {
-        if needs == signal::Needs::Room {
+        // If too many wait, nobody hears who has sent one by `tkill`, whichever signal it is *(record: `told_with_signals-full`)*.
+        let is_by_tkill = matches!(message.from, signal::Comes::Its(Sender::ToOneThread(_)));
+        if needs == signal::Needs::Room || is_by_tkill {
             budget.is_for(self.about.limit(at, Resource::PendingSignals).soft)
         }
         self.signals.tells(at, process, message, budget)
@@ -1926,6 +1971,13 @@ impl<S: Sys> Member<S> {
         to: signal::To,
         from: signal::Brings,
     ) -> Result<bool, signal::NotSent> {
+        #[cfg(carrick_planted)]
+        if wrong!(AKillLooksTwice)
+            && let Whom::One(one) = whom
+            && (self.family.known).with(at, |known, _| known.find(Tid::first_of(one)).is_none())
+        {
+            return Ok(false);
+        }
         let highest = must(Pid::new(HIGHEST), IS_A_NUMBER);
         let mut anybody = false;
         let mut means = None;
@@ -2625,6 +2677,24 @@ impl<S: Sys> Member<S> {
                 }
             }
             Some(())
+        })
+    }
+    /// For somebody who goes to another group or session. Whoever is just leaving leaves first, as with [`says`](Self::says).
+    ///
+    /// Its children go to their heir one hold after the other, and the last one of a group says that somebody has to look whether anything still ties
+    /// that. If this one went away in between, nobody would say so, and a member that stands would stand for ever.
+    fn beside_no_end<T>(
+        &self,
+        at: &mut At<'_, Top>,
+        moves: impl FnOnce(&mut Known<S>, &mut At<'_, FamilyL>) -> T,
+    ) -> T {
+        let mut moves = Some(moves);
+        self.helps_until(at, |known, at| {
+            if known.leaving.is_some() && !wrong!(AMoveOvertakesAnEnd) {
+                return None;
+            }
+            let moves = must(moves.take(), "one answer is enough");
+            Some(moves(known, at))
         })
     }
     /// Whoever is just leaving has left after this. It does nothing for those who begin later.
@@ -3937,6 +4007,11 @@ impl<S: Sys> Children<S> {
             Means::All => self.has_one_alive(None, wants),
         }
     }
+    /// Whoever asks for what.
+    fn has_a_living_one_in(&self, group: Group) -> bool {
+        let mut halves = self.alive().iter();
+        halves.any(|&half| self.begins_with(Some(group), half).is_some())
+    }
     /// Nearly always the first look finds one, and which one it is doesn't matter.
     fn has_one_alive(&self, group: Option<Group>, wants: &Wants<Means>) -> bool {
         let mut halves = self.alive().iter();
@@ -4045,7 +4120,15 @@ impl<S: Sys> Children<S> {
             } else {
                 went_on
             };
-            let kept = self.kept_for(group).and_then(|which| kept.get(which));
+            let which = self.kept_for(group);
+            let which = which.map(|which| {
+                if wrong!(EachGroupHearsNewsOfAll) {
+                    0
+                } else {
+                    which
+                }
+            });
+            let kept = which.and_then(|which| kept.get(which));
             let kept = kept.filter(|_| !wrong!(EachSleeperLooksForTheNews));
             return kept.map_or_else(look, |kept| *kept.get_or_init(look));
         }

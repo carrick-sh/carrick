@@ -82,6 +82,64 @@ impl Family {
     }
 }
 
+/// A process sleeps in a call whose mask holds SIGUSR1 back, and the process itself doesn't. It stops, SIGUSR1 comes, and it goes on. The call has ended with
+/// the stop, so the handler of SIGUSR1 runs, and then the call is made again and sleeps on. SIGUSR2's handler ends it *(record:
+/// `stopmatrix-edges`)*. That goes for `rt_sigsuspend`, and for `ppoll` with and without a time.
+#[test]
+fn a_stop_gives_a_signal_to_a_call_that_holds_it_back() {
+    const USR1: Signal = Signal::SIGUSR1;
+    const USR2: Signal = Signal::SIGUSR2;
+    let its_mask = TAKES;
+    let its_time = TAKES + 8;
+    let ppoll = |time| {
+        let list = with_a_third(0, time);
+        [with_a_fifth(PPOLL, SET), list, with_a_fourth(0, its_mask)]
+    };
+    let calls = [
+        [RT_SIGSUSPEND, its_mask.into(), SET.into()],
+        ppoll(its_time),
+        ppoll(0),
+    ];
+    alone(
+        "cuts::a_stop_gives_a_signal_to_a_call_that_holds_it_back",
+        || {
+            let mut one = OneByOne::new();
+            // One of the calls has a time of its own, and that mustn't pass before the parent has done its steps.
+            one.host.stop_the_clock();
+            for call in calls {
+                let mut all = Family::new();
+                let first = all.handler(|_| ());
+                let second = all.handler_marks(HANDLED, 1);
+                let child = all.here();
+                all.puts(&[set(&[USR1]), 5, 0]);
+                all.asks(call, Errno::EINTR.into());
+                all.finds_at(HANDLED, 1);
+                all.finds_held_back(&[]);
+                all.ends();
+                let begins = all.here();
+                all.pipes(OWN, 0, [TOLD, TELLS]);
+                all.catches(USR1, first, SA_RESTART, 0);
+                all.catches(USR2, second, SA_RESTART, 0);
+                all.forks(child, 2);
+                all.comes_to(FIRST);
+                all.does([KILL, 2, Signal::SIGSTOP.get().into()]);
+                all.waits_for_a_stop(2, stopped_by(Signal::SIGSTOP));
+                all.does([KILL, 2, USR1.get().into()]);
+                all.does([KILL, 2, Signal::SIGCONT.get().into()]);
+                // Its handler runs while the call goes on.
+                all.moves(READ, [TOLD, 1], FAR, bytes(1));
+                all.comes_to(SECOND);
+                all.does([KILL, 2, USR2.get().into()]);
+                all.waits_for_a_good_one(2);
+                all.ends();
+                let (last, _) = one.goes_through(&all, begins, &[FIRST, SECOND]);
+                assert_eq!(last, EXITED, "how the parent ended, with {call:x?}")
+            }
+            stop(one.host)
+        },
+    )
+}
+
 /// This is how a shell waits. It holds SIGCHLD back, looks for a child that has ended, and sleeps in `rt_sigsuspend` until its handler has
 /// run. It hears of the child whether that one ends before its sleep or in it, and holds SIGCHLD back again behind it.
 ///

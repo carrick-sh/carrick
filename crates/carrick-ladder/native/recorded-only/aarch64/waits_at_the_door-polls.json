@@ -1,7 +1,7 @@
 {
   "program": "waits_at_the_door",
   "arch": "aarch64",
-  "program_sha256": "4f5912fa36358ce83831d242ef182f54ddbfaef83d60d68b228066d30ff459a4",
+  "program_sha256": "78846d95ad9aba6feed6b424be9429372fe7be2dfc85e9e85a55a33ddf3f7745",
   "args": [
     "polls"
   ],

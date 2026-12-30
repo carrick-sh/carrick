@@ -774,6 +774,7 @@ fn a_robust_list_goes_on_without_memory() {
     all.leaves();
 
     let child = all.here();
+    all.has_the_most();
     all.comes_to(FIRST);
     all.adds(second, 3, NUMBER);
     all.joins(3, NUMBER);
@@ -853,7 +854,7 @@ fn a_list_across_two_pages_takes_no_memory() {
     )
 }
 
-/// A child is refused a page, and ends of it. It has a lock that it shares with its parent, and hasn't touched it since the fork. That page is
+/// A child wants a page, there is none, and its memory ends. It has a lock that it shares with its parent, and hasn't touched it since the fork. That page is
 /// there, so the lock is marked all the same.
 #[test]
 fn a_refused_program_marks_what_is_there() {
@@ -863,6 +864,7 @@ fn a_refused_program_marks_what_is_there() {
     let word = lock + WORD_OFFSET;
     let mut all = Family::new();
     let child = all.here();
+    all.has_the_most();
     all.maps([OTHER, PAGE as u32], 3, 0, true);
     all.does([SET_ROBUST_LIST, head, HEAD_LEN]);
     all.comes_to(FIRST);
@@ -898,6 +900,7 @@ fn a_refused_program_reads_its_list_without_asking_for_memory() {
     const OTHER: u32 = 0x6000_0000;
     let mut all = Family::new();
     let child = all.here();
+    all.has_the_most();
     for at in [LIST, OTHER] {
         all.maps([at, PAGE as u32], 3, 0, true)
     }
@@ -1025,6 +1028,7 @@ fn a_pending_lock_is_marked_when_an_entry_has_no_memory() {
     // Child (`pid = 2`): maps untouched pages for `first` and `OTHER`, puts `lock_pending` in
     // `pending`, triggers OOM on `OTHER`, then walks its list without asking for more memory.
     let child = all.here();
+    all.has_the_most();
     for at in [UNTOUCHED, OTHER] {
         all.maps([at, PAGE as u32], 3, 0, true);
     }
@@ -1486,6 +1490,7 @@ fn a_refused_owner_does_not_wait_for_a_change() {
     all.0.push(Step::Store(OTHER.into(), 1));
     all.leaves();
     let child = all.here();
+    all.has_the_most();
     for at in [LIST, OTHER] {
         all.maps([at, PAGE as u32], 3, 0, true);
     }

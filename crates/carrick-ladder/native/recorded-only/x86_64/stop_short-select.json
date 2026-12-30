@@ -1,0 +1,44 @@
+{
+  "program": "stop_short",
+  "arch": "x86_64",
+  "program_sha256": "e632a8697c8d2e7f47c74d5ad3ad9e8d32a92e96962c053b7956049920659790",
+  "args": [
+    "select"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 238,
+  "stdout_sha256": "c79dc3a04b035e0da776e2c651ddc925de07e46415506f0fc342076fb88e6c0a",
+  "stdout": "select\nit can write what is left of its time\n  after a stop its call waits 1\nit can't\n  after a stop its call says -4\npselect6\nit can write what is left of its time\n  after a stop its call waits 1\nit can't\n  after a stop its call says -4\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "b965e57cf3b9cafd437332a4efd1908d609fed1a74f1a93556904d6232da47bd",
+    "noticed": [
+      0,
+      1,
+      9,
+      10,
+      23,
+      24,
+      56,
+      61,
+      62,
+      228,
+      247,
+      257,
+      270
+    ],
+    "unnoticed": [
+      3
+    ]
+  }
+}
