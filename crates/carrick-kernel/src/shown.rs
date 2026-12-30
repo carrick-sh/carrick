@@ -19,7 +19,7 @@ use carrick_sync::{
     At, Current, Drain, DrainList, Ended, Gate, InRounds, Keep, Left, Level, MayAllocate,
     MayWaitForever, Node, ObjectL, Observer, OnlyLooks, Round, Rounds, State, Until, Watch,
 };
-use carrick_wire::{check, wrong};
+use carrick_wire::{check, must, wrong};
 use core::{cell::Cell, fmt::Debug, marker::PhantomData, ptr::NonNull};
 
 /// What can be there: a small set of flags of the thing's own, such as "bytes" and "the others have gone".
@@ -446,7 +446,12 @@ impl<S: Sys> Rests<S> {
     }
     /// What the kernel's thread does, until the list [is over](Self::is_over).
     pub fn goes_round<H: MayWaitForever>(&self, at: &mut At<'_, H>, me: &Current<'_, S>) {
-        while let Ok(Told::SomethingIsThere) = self.line.wait(at, me, (), Until::default()) {
+        loop {
+            let told = self.line.wait(at, me, (), Until::default());
+            match must(told.ok(), "nobody ends the kernel's own thread") {
+                Told::ItsOver => return,
+                Told::SomethingIsThere => {}
+            }
             self.has_a_turn(&mut at.lend());
             S::pauses_in_a_wait(&mut at.lend());
             // Its turn may have let go of something that ends in parts, and with a list that is never empty it doesn't sleep.
