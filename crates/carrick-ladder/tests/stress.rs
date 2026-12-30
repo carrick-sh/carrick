@@ -51,21 +51,59 @@ fn each_round_ends_as_on_linux() {
         }
     })
 }
-/// Each kind of each scenario, and nobody else beside it. So each of them has a mistake in the kernel that it notices itself.
-#[test]
-fn each_scenario_ends_as_on_linux() {
+/// Each kind of this scenario, and nobody else beside it. So each of them has a mistake in the kernel that it notices itself.
+///
+/// Each is a test of its own. In one test for all, whichever scenario comes first and notices a mistake would hide the one that its list
+/// means, and which one that is would be chance (#5670).
+fn alone(scenario: &'static str, rounds: u32) {
     LazyLock::force(&KERNEL);
-    carrick_bare::alone(HANGS * 2, || {
+    carrick_bare::alone(HANGS * 2, move || {
         let machine = Stressed::new(2);
-        // Those that run a new program come last. Whatever is wrong with a call shows there too, and says less.
-        for scenario in ["S7", "S8", "S3", "S6", "S1", "S5", "S9", "S2", "N8", "N12"] {
-            // It has 12 kinds, and chance says who sends the signal and with which flags. The others have no more than that.
-            let rounds = if scenario == "S3" { "96" } else { "12" };
-            machine.plays(&["1", rounds, "4", scenario].map(String::from));
-            machine.has_all_back()
-        }
+        machine.plays(&["1", &rounds.to_string(), "4", scenario].map(String::from));
+        machine.has_all_back();
         machine.ends()
     })
+}
+#[test]
+fn s1_ends_as_on_linux() {
+    alone("S1", 12)
+}
+#[test]
+fn s2_ends_as_on_linux() {
+    alone("S2", 12)
+}
+/// It has 12 kinds, and chance says who sends the signal and with which flags. The others have no more than that.
+#[test]
+fn s3_ends_as_on_linux() {
+    alone("S3", 96)
+}
+#[test]
+fn s5_ends_as_on_linux() {
+    alone("S5", 12)
+}
+#[test]
+fn s6_ends_as_on_linux() {
+    alone("S6", 12)
+}
+#[test]
+fn s7_ends_as_on_linux() {
+    alone("S7", 12)
+}
+#[test]
+fn s8_ends_as_on_linux() {
+    alone("S8", 12)
+}
+#[test]
+fn s9_ends_as_on_linux() {
+    alone("S9", 12)
+}
+#[test]
+fn n8_ends_as_on_linux() {
+    alone("N8", 12)
+}
+#[test]
+fn n12_ends_as_on_linux() {
+    alone("N12", 12)
 }
 /// One child ends too early and says nothing, and its parent ignores its children. So nobody hears of its end by itself.
 #[test]

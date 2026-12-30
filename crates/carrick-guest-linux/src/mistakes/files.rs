@@ -32,7 +32,7 @@ carrick_wire::mistakes! {
     /// A wake says "look again". Here it's the answer, and somebody else has read the byte meanwhile.
     AWakeIsAnAnswer => ["carrick-ladder poll_lists::a_poll_of_several_sleeps_until_one_comes"
         says "somebody else has the byte before it looks",
-        "carrick-ladder each_scenario_ends_as_on_linux" says "nothing is ready at the new counter, and a poll finds 0"];
+        "carrick-ladder n12_ends_as_on_linux" says "nothing is ready at the new counter, and a poll finds 0"];
     /// Nobody hears that the other side has gone, unless they have asked for it.
     HupHasToBeAsked => ["carrick-ladder polls::a_poll_sleeps_until_something_comes"
         says "somebody waits for bytes or room, and not for the end"];
@@ -79,7 +79,7 @@ carrick_wire::mistakes! {
     APollForgetsItsMask => ["carrick-ladder polls::a_poll_lets_a_signal_through" says "a signal comes before the sleep"];
     /// A handler with `SA_RESTART` ends a `poll`, and that is made again. No kernel of Linux does so.
     APollIsMadeAgain => ["carrick-ladder polls::a_handler_ends_a_poll" says "Poll, with SA_RESTART",
-        "carrick-ladder each_scenario_ends_as_on_linux" says "a signal has come, and it says 1"];
+        "carrick-ladder s3_ends_as_on_linux" says "a signal has come, and it says 1"];
     /// A handler ends a `poll`, and the list still says what the program had there before.
     ACutPollTellsNothing => ["carrick-ladder polls::a_handler_ends_a_poll" says "Poll, with SA_RESTART"];
     /// `pselect6` looks at its time before it knows where its signals are. So a program with two mistakes hears of the other one.
@@ -130,5 +130,5 @@ carrick_wire::mistakes! {
     /// `read` looks up its descriptor number again after waiting, reading from a newly opened pipe.
     ReadLooksUpFdAgain => ["carrick-ladder meetings::a_call_keeps_its_file_after_close_and_reuse"
         says "the read got a byte from the new pipe",
-        "carrick-ladder each_scenario_ends_as_on_linux" says "it reads from the wrong pipe: 2"];
+        "carrick-ladder s8_ends_as_on_linux" says "it reads from the wrong pipe: 2"];
 }
