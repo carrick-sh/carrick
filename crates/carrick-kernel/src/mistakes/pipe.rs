@@ -58,6 +58,14 @@ carrick_wire::mistakes! {
     WhoGoesOnFillsAPage => ["carrick-ladder a_writer_that_goes_on_lines_up" says "a page for each",
         "carrick-kernel model::pipes::many::a_pause_beside_the_others" says "a byte of each",
         "carrick-kernel model::pipes::ships::a_pause_beside_the_others" says "a byte of each"];
+    /// Bytes come to a pipe that has some already. Whoever waits for news hears of none.
+    MoreBytesAreNoNews => ["carrick-ladder a_pipe_says_how_often_there_was_news" says "somebody writes once more"];
+    /// Somebody reads from a pipe that wasn't full, and writers hear that there is room again.
+    AnyTurnIsRoom => ["carrick-ladder a_pipe_says_how_often_there_was_news" says "somebody writes"];
+    /// Somebody sets how much room a pipe has. It had some before, so nobody hears of it.
+    ANewSizeIsNoNews => ["carrick-ladder a_pipe_says_how_often_there_was_news" says "it's larger, and had room"];
+    /// The last writer goes. Whoever has heard of all bytes and waits for news sleeps on.
+    ThePipesEndIsNoNews => ["carrick-ladder a_pipe_says_how_often_there_was_news" says "nobody writes any more"];
     /// Whoever hears that bytes have come takes the news along. So whoever only watches leaves a reader behind it asleep.
     WhoeverHearsTakesTheNews => ["carrick-kernel model::pipes::many::a_poller_beside_a_reader" says "a thread sleeps for ever"];
 }

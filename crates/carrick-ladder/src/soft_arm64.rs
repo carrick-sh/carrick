@@ -350,6 +350,7 @@ pub const NO_MACHINE: &[TestFile] = &[
     ladder("fake_cpu"),
     ladder("fake_kernel"),
     ladder("fake_linux"),
+    ladder("fake_lookout"),
     ladder("fake_memory"),
     ladder("fake_pipe"),
     ladder("fake_programs"),

@@ -6480,8 +6480,8 @@ fn a_refill_takes_used_pages_first() {
     })
 }
 
-/// The two holds that move the most free pages count what they do, as each other hold does: a refill of 32 pages that lie one by one, and the end of
-/// such a pocket. A refill looks at several lists for each page.
+/// The holds that move the most free pages count what they do, as each other hold does, and each step of it. There is a refill of 32 pages that lie one by
+/// one, which looks at several lists for each page. There is the end of that pocket, where no page has a free neighbour, and of one where all have.
 #[test]
 fn a_hold_that_moves_free_pages_is_short() {
     const MANY: usize = 32;
@@ -6500,15 +6500,26 @@ fn a_hold_that_moves_free_pages_is_short() {
             cx.drain();
             OneEach::set_pocket_limit(Pages(MANY));
             let (page, fills) = OneEach::longest_hold(|| take(cx));
-            let (_, ends) = OneEach::longest_hold(|| frames.empty_pocket(&mut cx.at.lend()));
-            for (steps, what) in [(fills, "fills"), (ends, "empties")] {
-                assert!(
-                    (MANY as u64 - 1..=STEPS_IN_ONE_HOLD.into()).contains(&steps),
-                    "steps in a hold that {what} a pocket: {steps}"
-                );
-            }
+            let ends =
+                |cx: &mut Cx| OneEach::longest_hold(|| frames.empty_pocket(&mut cx.at.lend())).1;
+            let alone = ends(cx);
+            // Now all the memory is in one piece, and what a refill brings is side by side.
             OneEach::set_pocket_limit(Pages(0));
             drop((page, pages));
+            cx.drain();
+            OneEach::set_pocket_limit(Pages(MANY));
+            let page = take(cx);
+            let joined = ends(cx);
+            for (steps, want, what) in [
+                (fills, 825, "fills a pocket"),
+                (alone, 31, "empties a pocket"),
+                (joined, 57, "empties a pocket of neighbours"),
+            ] {
+                assert_eq!(steps, want, "steps in a hold that {what}");
+                assert!(steps < STEPS_IN_ONE_HOLD.into(), "{what}: far too many")
+            }
+            OneEach::set_pocket_limit(Pages(0));
+            drop(page);
             nothing_is_out(cx, "pages in a pocket")
         })
     })

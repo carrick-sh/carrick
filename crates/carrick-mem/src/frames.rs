@@ -2081,7 +2081,9 @@ impl<S: Sys> Frames<S> {
             if self.now(other) != Some(Now::Free(n)) {
                 break;
             }
-            counts_a_step::<S>();
+            if !wrong!(AJoinIsNoStep) {
+                counts_a_step::<S>()
+            }
             // SAFETY: the table says that it's on this list.
             unsafe { free.runs(n).unlink(S::A::window(other)) };
             if !wrong!(AHalfStaysFree) {
