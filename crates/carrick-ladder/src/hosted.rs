@@ -21,7 +21,7 @@ use carrick_linux_abi::{
     Answer, Call, ChildStack, ChosenStack, CpuCan, Errno, Feature, Features, First, FrameBuf,
     FramePlaces, FrameView, LINUX, LastFault, Payload, RegVal, SegmentBase, Word, X86_64, frame,
 };
-use carrick_mem::{Array, Counted, Pool, Pooled, Ref, Sys, TakeError, as_dyn};
+use carrick_mem::{Array, Bytes, Counted, Pool, Pooled, Ref, Sys, TakeError, as_dyn};
 use carrick_sync::{Alerts, At, Drain, Ended, Gate, ObjectL, State, Top, Until};
 use carrick_wire::{
     BootRecord, Command, Count, End, Gpa, HostError, How, JobId, MOST_BYTES, News, Offer,
@@ -917,7 +917,7 @@ pub trait Loads<S: Sys>: Send + Sync {
     fn loads(
         &self,
         cx: &mut Cx<'_, S>,
-        what: &Launch<S>,
+        payload: &Bytes<S>,
         toy: &dyn ThreadRole<S>,
     ) -> Result<(), StartError>;
 }
@@ -943,8 +943,8 @@ impl<S: Sys> Pooled for Thread<S> {
     fn last(&mut self, _: &mut At<'_, Drain>) {}
 }
 impl<S: Sys> ThreadRole<S> for Thread<S> {
-    fn load(&self, cx: &mut Cx<'_, S>, what: &Launch<S>) -> Result<(), StartError> {
-        self.all.loads(cx, what, &*self.toy)
+    fn load(&self, cx: &mut Cx<'_, S>, payload: &Bytes<S>) -> Result<(), StartError> {
+        self.all.loads(cx, payload, &*self.toy)
     }
     fn syscall(&self, cx: &mut Cx<'_, S>, imm: u16) {
         self.toy.syscall(cx, imm)
@@ -987,7 +987,7 @@ where
     fn loads(
         &self,
         cx: &mut Cx<'_, S>,
-        what: &Launch<S>,
+        payload: &Bytes<S>,
         toy: &dyn ThreadRole<S>,
     ) -> Result<(), StartError> {
         let until = Until {
@@ -996,7 +996,7 @@ where
         };
         let slept = self.2.wait(&mut cx.at, &cx.me, (), until);
         assert!(matches!(slept, Err(Ended::TimedOut)), "nobody ends it");
-        toy.load(cx, what)
+        toy.load(cx, payload)
     }
 }
 impl<S: Sys> Named for Sleeper<S> {

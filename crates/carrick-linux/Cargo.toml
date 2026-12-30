@@ -15,4 +15,5 @@ workspace = true
 [dependencies]
 carrick.workspace = true
 carrick-linux-abi.workspace = true
+carrick-pack.workspace = true
 carrick-wire.workspace = true

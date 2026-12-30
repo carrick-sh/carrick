@@ -66,7 +66,11 @@ fn pid(number: u32) -> Pid {
 /// Each ends with its own number.
 pub fn has_ended(number: u32) -> Got {
     let code = ExitCode::new(number).expect("a code");
-    Got::Child(pid(number), Status::Exited(code), used_by(pid(number)))
+    Got::Child(
+        pid(number),
+        Status::Exited(code).into(),
+        used_by(pid(number)),
+    )
 }
 /// `WNOHANG`
 pub fn at_once() -> WaitOptions {
@@ -84,7 +88,7 @@ fn hears<const SHIPS: bool>(cx: Cpu<'_, '_, SHIPS>, its: &Its<Loom<SHIPS>>) -> u
         panic!("a child is there, and its parent hears of nobody")
     };
     let code = ExitCode::new(who.get()).expect("a code");
-    assert_eq!(how, Status::Exited(code), "how it has ended");
+    assert_eq!(how, Status::Exited(code).into(), "how it has ended");
     // It may have waited for children of its own, and those are in there too.
     let has = |spent: Spent| spent.usage.faults.0;
     let its_own = has(used_by(who));
@@ -183,7 +187,7 @@ fn two_wait_for_one<const SHIPS: bool>() {
         let code = ExitCode::new(theirs).expect("a code");
         assert_eq!(
             its.waits(cx, Whom::Everybody, usual()),
-            Got::Child(pid(3), Status::Exited(code), used_by(pid(3))),
+            Got::Child(pid(3), Status::Exited(code).into(), used_by(pid(3))),
             "one of the two gets it"
         );
         everybody_was_heard_of(cx, its);
@@ -709,7 +713,7 @@ fn a_group_signal_beside_an_end<const SHIPS: bool>() {
             Some(IT),
             super::signal::To::Many,
         );
-        assert!(matches!(sent, Ok(true)), "somebody is there");
+        assert_eq!(sent, Ok(true), "somebody is there");
         let has_it = three.signals.waiting(&mut cx.at, Nth::FIRST).has(IT);
         assert!(
             has_it,

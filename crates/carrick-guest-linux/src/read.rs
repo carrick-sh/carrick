@@ -311,7 +311,12 @@ pub(crate) fn pread64<S: Sys>(
 ) -> Result<ByteCount, Early> {
     let from = args.from.read().as_a_place().ok_or(Errno::EINVAL)?;
     let open = me.process.files.open.get(&mut cx.at, args.fd.read()?)?;
-    if let What::Input(_) | What::Output(_) | What::Reading(_) | What::Writing(_) = open.what() {
+    if let What::Input(_)
+    | What::Output(_)
+    | What::Reading(_)
+    | What::Writing(_)
+    | What::Counter(_) = open.what()
+    {
         return Err(Errno::ESPIPE.into());
     }
     if !open.access().reads() {
@@ -324,7 +329,12 @@ pub(crate) fn pread64<S: Sys>(
         What::Null(_) => return Ok(ByteCount::capped(0)),
         What::Folder(..) => return Err(Errno::EISDIR.into()),
         // Not one of them gets here.
-        What::Input(_) | What::Output(_) | What::Reading(_) | What::Writing(_) | What::Place(_) => {
+        What::Input(_)
+        | What::Output(_)
+        | What::Reading(_)
+        | What::Writing(_)
+        | What::Counter(_)
+        | What::Place(_) => {
             return Err(Early::Unwritten);
         }
     };
@@ -414,7 +424,8 @@ pub(crate) fn lseek<S: Sys>(
     }
     let (whence, by) = (args.whence.read()?, args.by.read());
     match open.what() {
-        What::Null(_) => Ok(Position::START),
+        // An eventfd has no places either, as `pread64` says of it. But it's 0 for every place, and no error.
+        What::Null(_) | What::Counter(_) => Ok(Position::START),
         What::Input(_) | What::Output(_) | What::Reading(_) | What::Writing(_) | What::Place(_) => {
             Err(Errno::ESPIPE.into())
         }

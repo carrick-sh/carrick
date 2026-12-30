@@ -21,7 +21,7 @@ use carrick_arch::{Arch, UserFault, UserRegs};
 use carrick_files::{MountError, Name, Writable};
 use carrick_kernel::*;
 use carrick_linux_abi::{Errno, Features, ItsMemory, LINUX, Payload, Status, ThreadName};
-use carrick_mem::{Pool, Pooled, Ref, Sys, TakeError, as_dyn};
+use carrick_mem::{Bytes, Pool, Pooled, Ref, Sys, TakeError, as_dyn};
 use carrick_sync::{Alerts, At, Drain, Top};
 use carrick_wire::{Doing, End, PersonalityName, StartError, must, wrong};
 use core::fmt::Write;
@@ -342,10 +342,10 @@ where
     pub(crate) fn thread_with_mounts(
         &'static self,
         at: &mut At<'_, Top>,
-        what: &Launch<S>,
+        payload: &Bytes<S>,
         mounts: Mounts<S>,
     ) -> Result<Ref<LinuxThread<S>>, StartError> {
-        let payload = Payload::read(&what.payload).ok_or(StartError::BadProgram)?;
+        let payload = Payload::read(payload).ok_or(StartError::BadProgram)?;
         let features = payload.first().features;
         let mounts = Ref::new(at, &self.mounts, mounts)?;
         let member = self.families.first(at)?;
@@ -353,7 +353,7 @@ where
             linux: self,
             features,
             family: process::OfProcess { member },
-            files: files::OfProcess::first(at, &self.files, &what.stdio)?,
+            files: files::OfProcess::first(at, &self.files, &[None, None, None])?,
             pipe: Default::default(),
             paths: paths::OfProcess::new(mounts),
             memory: Default::default(),
@@ -437,8 +437,8 @@ where
         let member = &self.process.family.member;
         member.runs_on(&mut cx.at, Forked { process, thread })
     }
-    fn load(&self, cx: &mut Cx<'_, S>, what: &Launch<S>) -> Result<(), StartError> {
-        let payload = Payload::read(&what.payload).ok_or(StartError::BadProgram)?;
+    fn load(&self, cx: &mut Cx<'_, S>, payload: &Bytes<S>) -> Result<(), StartError> {
+        let payload = Payload::read(payload).ok_or(StartError::BadProgram)?;
         let start = launch::begin(cx, self, &payload)?;
         *cx.regs() = UserRegs::start(start.pc, start.sp);
         Ok(())
@@ -472,10 +472,16 @@ where
         let member = &self.process.family.member;
         let called = &self.family.called;
         // Whoever joins it goes on as soon as its farewell has been said. By then no signal may find it.
+        let takes_no_more = |exiting: &mut Exiting<'_, S>| {
+            let goes = if exiting.its_process_ends() {
+                Goes::ItsProcess
+            } else {
+                Goes::ItAlone
+            };
+            member.takes_no_more(&mut exiting.at(), called.nth(), goes)
+        };
         if !wrong!(WhoeverLeavesStillTakesSignals) {
-            member
-                .signals
-                .takes_no_more(&mut exiting.at(), called.nth())
+            takes_no_more(exiting)
         }
         // Whichever row it has to sort, it stops as soon as that one is done.
         let sorts = |exiting: &mut Exiting<'_, S>, row| {
@@ -504,6 +510,9 @@ where
             leaves_its_children(exiting)
         }
         farewell::says_farewell(self, &mut Leaves::ForGood(exiting));
+        if wrong!(WhoeverLeavesStillTakesSignals) {
+            takes_no_more(exiting)
+        }
         if !wrong!(TheNumberGoesFirst) {
             leaves_its_children(exiting)
         }

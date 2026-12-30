@@ -950,6 +950,107 @@ fn a_kill_ends_a_wait_under_the_position() {
     )
 }
 
+/// Another thread does this and leaves, and its maker goes on with the rest.
+fn beside(does: &[Step], rest: &[Step]) -> Vec<Step> {
+    const A_THREAD: u32 = 0x1_0f00;
+    let over = does.len() as u64 + 2;
+    let to_the_rest = Step::Until {
+        back: over.wrapping_neg(),
+        n: 0,
+    };
+    [
+        &[call(SYS_CLONE, [A_THREAD, 0, 0]), to_the_rest],
+        does,
+        &[call(SYS_EXIT, [0])],
+        rest,
+    ]
+    .concat()
+}
+/// SIGTSTP comes to a process whose first thread waits for a folder's turn, where only a kill cuts it short. That one hears of the signal, sleeps
+/// on, and doesn't pass it on. So the other thread makes its calls until the first one is back, and only then all stand.
+#[test]
+fn a_stop_waits_for_whoever_waits_for_a_folder() {
+    const LISTS: u32 = 2;
+    const WAITS: u32 = 3;
+    const SIGTSTP: u32 = 20;
+    const SIGCONT: u32 = 18;
+    const WUNTRACED: u32 = 2;
+    alone(
+        "folders::tests::a_stop_waits_for_whoever_waits_for_a_folder",
+        || {
+            let mut host = boot_on(4);
+            let to = DATA + PAGE as u32;
+            let status = DATA + 1024;
+            let [waits, kills, has_sent, goes_on] = [1032, 1040, 1048, 1056].map(|at| DATA + at);
+            let mut texts = Texts::default();
+            let path = texts.at("/all");
+            let sender = [
+                Step::Load(kills.into()),
+                call(SYS_KILL, [WAITS, SIGTSTP]),
+                Step::Load(has_sent.into()),
+                call(SYS_GETPID, []),
+                Step::Load(goes_on.into()),
+            ];
+            let waiter = [Step::Load(waits.into()), call(SYS_LSEEK, [FOLDER, 0, SET])];
+            let parent = [
+                call(SYS_WAIT4, [WAITS, status, WUNTRACED, 0]),
+                call(SYS_WRITE, [1, status, 4]),
+                call(SYS_KILL, [WAITS, SIGCONT]),
+                call(SYS_WAIT4, [WAITS, status, 0, 0]),
+                call(SYS_WRITE, [1, status, 4]),
+                call(SYS_WAIT4, [LISTS, status, 0, 0]),
+                call(SYS_EXIT_GROUP, [0]),
+            ];
+            let body = forks(
+                &[call(SYS_GETDENTS64, [FOLDER, to, 1000])],
+                &forks(&beside(&sender, &waiter), &parent),
+            );
+            let steps = [&[call(SYS_OPEN, [path, 0])], &body[..]].concat();
+            let program = file_with(&steps, &texts.0, 2 * PAGE);
+            let program = linux_files(Features::default(), &[File::unnamed(&program)]);
+            for place in [waits, kills, has_sent, goes_on, to] {
+                host.hold(place.into())
+            }
+            let mut slow = Slow::new(ROOM);
+            let image = tree((0..10).map(|n| format!("{n}")));
+            launch_linux_in(&mut host, image, 1, [0, 1, 0], &program);
+            slow.serve(&mut host, |_, _| ());
+            let mut goes = |host: &mut Host, from: Option<u32>| {
+                if let Some(from) = from {
+                    host.let_go(from.into());
+                    slow.serve(host, |_, _| ())
+                }
+                let mut held: Vec<_> = host.held().into_iter().map(|(_, at)| at).collect();
+                held.sort();
+                held
+            };
+            let both = |other: u32| [other, to].map(u64::from);
+            assert_eq!(goes(&mut host, None), [waits, kills, to].map(u64::from));
+            assert_eq!(goes(&mut host, Some(waits)), both(kills), "it waits");
+            assert_eq!(
+                goes(&mut host, Some(kills)),
+                both(has_sent),
+                "whether the other thread goes on until the first one is back: it has just sent the signal"
+            );
+            assert_eq!(
+                goes(&mut host, Some(has_sent)),
+                both(goes_on),
+                "whether the other thread goes on until the first one is back"
+            );
+            goes(&mut host, Some(goes_on));
+            assert_eq!(goes(&mut host, Some(to)), [0; 0], "all are through");
+            assert_eq!(slow.news.last(), Some(&(1, ENDED)));
+            let out: Vec<u8> = slow.closed.iter().flatten().copied().collect();
+            assert_eq!(
+                out,
+                bytes_of(&[SIGTSTP << 8 | 0x7f, 0]),
+                "it stopped, and then it ended"
+            );
+            stop(host)
+        },
+    )
+}
+
 /// Threads 1 and 4 wait for a folder's turn (`lseek`), while thread 5 sleeps in `pause`.
 /// All let `SIGUSR1` through: the search passes over the uninterruptible waiters and wakes thread 5 without livelocking.
 /// No mistake: fake-CPU witness for `OnlyFatalTakesCaughtSignal` (which uses the fast loom witness so planted runs do not livelock).
@@ -957,7 +1058,6 @@ fn a_kill_ends_a_wait_under_the_position() {
 fn two_wait_for_a_folder_and_one_sleeps() {
     const SIGUSR1: u32 = 10;
     const LEN: u32 = 1000;
-    const A_THREAD: u32 = 0x1_0f00;
     alone(
         "folders::tests::two_wait_for_a_folder_and_one_sleeps",
         || {
@@ -968,25 +1068,11 @@ fn two_wait_for_a_folder_and_one_sleeps() {
             let _ = mem::take(&mut *ANSWERS.lock().unwrap());
             let mut texts = Texts::default();
             let path = texts.at("/all");
-            let thread = |does: &[Step], rest: &[Step]| {
-                let over = does.len() as u64 + 2;
-                let to_the_rest = Step::Until {
-                    back: over.wrapping_neg(),
-                    n: 0,
-                };
-                [
-                    &[call(SYS_CLONE, [A_THREAD, 0, 0]), to_the_rest],
-                    does,
-                    &[call(SYS_EXIT, [0])],
-                    rest,
-                ]
-                .concat()
-            };
             let seek = call(SYS_LSEEK, [FOLDER, 0, SET]);
             let main = [Step::Load(one.into()), seek];
             let sleeper = [call(SYS_PAUSE, []), call(SYS_WRITE, [1, handled_at, 8])];
             let waiter = [Step::Load(two.into()), seek];
-            let threads = thread(&waiter, &thread(&sleeper, &main));
+            let threads = beside(&waiter, &beside(&sleeper, &main));
             let killer = [Step::Load(kills.into()), call(SYS_KILL, [1, SIGUSR1])];
             let both = forks(
                 &[call(SYS_GETDENTS64, [FOLDER, to, LEN])],
@@ -1047,7 +1133,7 @@ fn dots_at_mount_top_stay_in_the_mount() {
     };
     use carrick_ladder::fake_cpu::FakeCpu;
     use carrick_linux_abi::{LINUX, Position};
-    use carrick_mem::{Pool, Pooled, Ref};
+    use carrick_mem::{Bytes, ImageBytes, Pool, Pooled, Ref};
     use carrick_sync::{Alerts, At, Drain, Top};
     use carrick_wire::{PersonalityName, StartError};
     use core::ops::ControlFlow::Continue;
@@ -1060,6 +1146,7 @@ fn dots_at_mount_top_stay_in_the_mount() {
     }
     struct CheckThread {
         linux: &'static Linux<Real<FakeCpu>>,
+        image: ImageBytes,
         inner: Ref<dyn ThreadRole<Real<FakeCpu>>>,
     }
     impl Pooled for CheckDots {
@@ -1083,6 +1170,7 @@ fn dots_at_mount_top_stay_in_the_mount() {
                 &self.threads,
                 CheckThread {
                     linux: &self.linux,
+                    image: what.image.expect("outer image"),
                     inner: thread,
                 },
             )?;
@@ -1097,15 +1185,15 @@ fn dots_at_mount_top_stay_in_the_mount() {
         fn load(
             &self,
             cx: &mut Cx<'_, Real<FakeCpu>>,
-            what: &Launch<Real<FakeCpu>>,
+            payload: &Bytes<Real<FakeCpu>>,
         ) -> Result<(), StartError> {
-            let outer_img = what.image.expect("outer image");
+            let outer_img = self.image;
             let outer_root = Node::root_of(outer_img).expect("outer root");
             let mut mounts = Mounts::new(outer_root.clone(), Writable::No);
             let top = mounts.root();
             let probe = self.linux.thread_with_mounts(
                 &mut cx.at,
-                what,
+                payload,
                 Mounts::new(outer_root.clone(), Writable::No),
             )?;
             let a_place = mounts
@@ -1139,7 +1227,7 @@ fn dots_at_mount_top_stay_in_the_mount() {
                 sub.id().nr,
                 "/a and mounted /a/sub have distinct inodes"
             );
-            let mounted_thread = self.linux.thread_with_mounts(&mut cx.at, what, mounts)?;
+            let mounted_thread = self.linux.thread_with_mounts(&mut cx.at, payload, mounts)?;
             let mut dotdot = None;
             let _ = super::entries(cx, &mounted_thread, &sub, Position::START, |_, _, entry| {
                 if entry.name == b".." {
@@ -1156,7 +1244,7 @@ fn dots_at_mount_top_stay_in_the_mount() {
                 "getdents64 `..` at mount top must stay in the mount's own tree"
             );
             CHECKED.store(true, Relaxed);
-            self.inner.load(cx, what)
+            self.inner.load(cx, payload)
         }
         fn syscall(&self, cx: &mut Cx<'_, Real<FakeCpu>>, imm: u16) {
             self.inner.syscall(cx, imm)
