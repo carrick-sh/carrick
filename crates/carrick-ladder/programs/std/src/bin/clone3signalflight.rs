@@ -2,7 +2,7 @@
 //! default `SIGCHLD`, custom `SIGUSR2` exit signal, `CLONE_FS`, and
 //! `CLONE_PIDFD | CLONE_PARENT_SETTID | CLONE_CHILD_SETTID` with a `SIGUSR1` payload before exit.
 
-use conformance_probes::{must, pipe2, report, Child};
+use conformance_probes::{Child, must, pipe2, report};
 use std::sync::atomic::{AtomicI32, Ordering};
 
 const CLONE_VM: u64 = 0x0000_0100;

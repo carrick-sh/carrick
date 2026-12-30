@@ -1,7 +1,7 @@
 //! `clone3(CLONE_PIDFD)` + `pidfd_send_signal(2)` with `siginfo_t`:
 //! verifies that the child's `SA_SIGINFO` handler receives `SI_QUEUE` and the caller's `si_value` payload.
 
-use conformance_probes::{must, pipe2, report, Child};
+use conformance_probes::{Child, must, pipe2, report};
 use std::sync::atomic::{AtomicI32, Ordering};
 
 #[repr(C)]
