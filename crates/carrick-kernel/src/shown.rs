@@ -58,6 +58,10 @@ impl<W: Says> Shown<W> {
     pub fn news(&self) -> Times {
         self.news
     }
+    /// How often something has come, if anything is there that counts.
+    pub fn news_of(&self, counts: W) -> Option<Times> {
+        (self.is.and(counts) != W::NOTHING).then_some(self.news)
+    }
     /// The thing has changed, in the hold that this is called in. `Some` is what has to be [shown](Watching::shows) after that hold, and `None` if
     /// it's no change for anybody.
     ///
@@ -188,6 +192,10 @@ impl<W: Says, S: Sys> Watching<W, S> {
         }
         self.shown.wait(at, me, wants, until)
     }
+    /// What everybody may see at this moment. Whoever changes the thing may be on the way.
+    pub fn reads<H: Level>(&self, at: &mut At<'_, H>) -> Shown<W> {
+        self.shown.reads(at)
+    }
     /// One of several that somebody waits for.
     pub fn watch<'a>(
         &'a self,
@@ -267,6 +275,13 @@ unsafe impl<S: Sys> Send for Line<S> {}
 struct Next<S: Sys>(NonNull<Link<S>>);
 // SAFETY: as `Line`.
 unsafe impl<S: Sys> Send for Next<S> {}
+impl<S: Sys> Next<S> {
+    fn has_its_turn(self, at: &mut At<'_, Drain>) {
+        let Next(link) = self;
+        // SAFETY: it has just come from the list, with the list's count.
+        unsafe { (link.as_ref().looks)(link, at) }
+    }
+}
 impl<S: Sys> Line<S> {
     /// # Safety
     /// `link` has a count, and is on no list.
@@ -342,15 +357,20 @@ impl<S: Sys> Rests<S> {
     }
     /// What the kernel's thread does, until the list [is over](Self::is_over).
     pub fn goes_round<H: MayWaitForever>(&self, at: &mut At<'_, H>, me: &Current<'_, S>) {
-        while let Ok(Some(Next(link))) = self.line.wait(at, me, (), Until::default()) {
-            // SAFETY: it has just come from the list, with the list's count.
-            unsafe { (link.as_ref().looks)(link, &mut at.lend()) };
+        while let Ok(Some(next)) = self.line.wait(at, me, (), Until::default()) {
+            next.has_its_turn(&mut at.lend());
             S::pauses_in_a_wait(&mut at.lend())
         }
     }
     /// The machine stops. The thread does what is left, and goes.
     pub fn is_over<H: Level>(&self, at: &mut At<'_, H>) {
         self.line.with(at, |line, _| line.is_over = true)
+    }
+    /// For a model without that thread: one turn, if anything is on the list. False if nothing is.
+    #[cfg(test)]
+    pub fn has_a_turn(&self, at: &mut At<'_, Drain>) -> bool {
+        let next = self.line.with(at, |line, _| line.pop());
+        next.map(|next| next.has_its_turn(at)).is_some()
     }
     /// Nobody is left anywhere. That's so whenever all CPUs are idle.
     pub fn is_empty<H: Level>(&self, at: &mut At<'_, H>) -> bool {

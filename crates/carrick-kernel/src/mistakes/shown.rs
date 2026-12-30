@@ -2,13 +2,17 @@
 carrick_wire::mistakes! {
     /// Two CPUs change a thing, and what stands at its gate is from the one that comes last, and not from the last change.
     AnOlderOneIsShown => ["carrick-kernel model::shown::many::two_changes_in_either_order" says "a thread sleeps for ever",
-        "carrick-kernel model::shown::ships::two_changes_in_either_order" says "a thread sleeps for ever"];
+        "carrick-kernel model::shown::ships::two_changes_in_either_order" says "a thread sleeps for ever",
+        "carrick-kernel model::lookouts::many::the_last_one_goes_as_another_comes" says "a thread sleeps for ever",
+        "carrick-kernel model::lookouts::ships::the_last_one_goes_as_another_comes" says "a thread sleeps for ever"];
     /// The gate counts what comes to it. An older change that comes too late is dropped, and what it brought isn't in the count.
     AnOlderOneLosesItsNews => ["carrick-kernel model::shown::many::two_changes_in_either_order" says "a thread sleeps for ever",
         "carrick-kernel model::shown::ships::two_changes_in_either_order" says "a thread sleeps for ever"];
     /// Somebody has asked the thing, which has nothing, and sleeps where something older still says that there is something. So their wait is over at once, again and again.
     WhoeverLooksLeavesTheOldOne => ["carrick-kernel model::shown::many::somebody_looks_before_it_is_shown" says "Model exceeded maximum number of branches",
-        "carrick-kernel model::shown::ships::somebody_looks_before_it_is_shown" says "Model exceeded maximum number of branches"];
+        "carrick-kernel model::shown::ships::somebody_looks_before_it_is_shown" says "Model exceeded maximum number of branches",
+        "carrick-kernel model::lookouts::many::the_last_one_goes_as_another_comes" says "Model exceeded maximum number of branches",
+        "carrick-kernel model::lookouts::ships::the_last_one_goes_as_another_comes" says "Model exceeded maximum number of branches"];
     /// Bytes are there, and whoever waits only for the end is told so.
     WhatDoesntCountEndsAWait => ["carrick-kernel model::shown::many::something_that_doesnt_count" says "what counts isn't there",
         "carrick-kernel model::shown::ships::something_that_doesnt_count" says "what counts isn't there"];
