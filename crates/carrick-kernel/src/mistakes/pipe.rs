@@ -62,6 +62,8 @@ carrick_wire::mistakes! {
     MoreBytesAreNoNews => ["carrick-ladder a_pipe_says_how_often_there_was_news" says "somebody writes once more"];
     /// Somebody reads from a pipe that wasn't full, and writers hear that there is room again.
     AnyTurnIsRoom => ["carrick-ladder a_pipe_says_how_often_there_was_news" says "somebody writes"];
+    /// Somebody sets how much room a pipe has. It had some before, so nobody hears of it.
+    ANewSizeIsNoNews => ["carrick-ladder a_pipe_says_how_often_there_was_news" says "it's larger, and had room"];
     /// The last writer goes. Whoever has heard of all bytes and waits for news sleeps on.
     ThePipesEndIsNoNews => ["carrick-ladder a_pipe_says_how_often_there_was_news" says "nobody writes any more"];
     /// Whoever hears that bytes have come takes the news along. So whoever only watches leaves a reader behind it asleep.

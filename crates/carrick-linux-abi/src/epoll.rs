@@ -304,6 +304,11 @@ mod tests {
             asks(EpollEvents::NONE, EpollChange::Add),
             Ok((true, TellsAgain::Always))
         );
+        assert_eq!(
+            asks(E::IN.with(E::WAKEUP), EpollChange::Add),
+            Ok((true, TellsAgain::Always)),
+            "epoll_ctl(2) has EPOLLWAKEUP among those that it goes with"
+        );
         for one in [E::PRI, E::RDHUP, E::ONESHOT] {
             assert_eq!(
                 asks(one.into(), EpollChange::Add),

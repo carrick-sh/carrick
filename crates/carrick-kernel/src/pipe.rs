@@ -355,7 +355,7 @@ impl<S: Sys> Pipe<S> {
             if tracks_turn {
                 S::memory().later.enter_pipe_turn(at);
             }
-            let (heard, was_full) = (ring.came, !ring.has_room());
+            let (heard, was_full, sizes) = (ring.came, !ring.has_room(), ring.sizes);
             let end = turn(ring, at);
             #[cfg(carrick_planted)]
             if tracks_turn {
@@ -370,7 +370,10 @@ impl<S: Sys> Pipe<S> {
             } else {
                 ring.came > heard
             };
-            let has_room_again = room == There::Something && (was_full || wrong!(AnyTurnIsRoom));
+            // Real Linux says so for each size that somebody sets, also for a smaller one and for the same: `epoll_edges`.
+            let has_a_size = ring.sizes > sizes && !wrong!(ANewSizeIsNoNews);
+            let has_room_again =
+                room == There::Something && (was_full || has_a_size || wrong!(AnyTurnIsRoom));
             // In one hold: whoever waits for news looks at both.
             self.readers.seen.with(at, |seen, _| {
                 seen.there = bytes;
@@ -415,6 +418,7 @@ impl<S: Sys> Pipe<S> {
         })
     }
     /// It has room for so many pages from now on, if what is in it fits. If it grows, a writer that sleeps goes on.
+    /// Whoever watches for room hears of each size, as long as there is room.
     pub fn set_room(
         &self,
         at: &mut At<'_, Top>,
@@ -477,6 +481,8 @@ struct Ring<S: Sys> {
     held: Held<S>,
     /// How often bytes have come.
     came: Times,
+    /// How often somebody has set how much room there is.
+    sizes: Times,
     /// Planted mistake `ANewSizeTellsNobody`: what it had room for at first.
     #[cfg(carrick_planted)]
     first_room: Pages,
@@ -493,6 +499,7 @@ impl<S: Sys> Ring<S> {
             first: 0,
             held,
             came: Times::default(),
+            sizes: Times::default(),
             #[cfg(carrick_planted)]
             first_room: room,
         })
@@ -522,7 +529,8 @@ impl<S: Sys> Ring<S> {
         {
             other.first_room = self.first_room;
         }
-        other.came = self.came;
+        (other.came, other.sizes) = (self.came, self.sizes);
+        other.sizes.once_more();
         *self = other;
         Ok(())
     }

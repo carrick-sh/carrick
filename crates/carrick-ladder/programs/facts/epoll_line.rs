@@ -31,6 +31,14 @@ pub const PROGRAM: Program = Program::manual(
             })
         },
         Facts {
+            due: Due::With(Slice(5)),
+            ..Facts::of(Case {
+                name: "epoll_line-hole",
+                args: &["hole"],
+                ..Case::plain("epoll_line")
+            })
+        },
+        Facts {
             due: Due::Later {
                 slice: Slice(5),
                 until: Until::AProgramNeedsIt,

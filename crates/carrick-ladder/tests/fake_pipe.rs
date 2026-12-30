@@ -120,6 +120,11 @@ impl<'a> Program<'a, '_> {
         let Ends { reader, writer } = self.ends();
         [reader.look(self.at).news, writer.look(self.at).news]
     }
+    fn has_room_for(&mut self, pages: usize) {
+        let pipe = self.ends().reader;
+        let done = pipe.pipe().set_room(self.at, self.me, Pages(pages));
+        assert!(done.is_ok(), "what is in it fits, and there is memory")
+    }
     /// How many pages are in it.
     fn pages(&mut self) -> usize {
         let pipe = self.ends().reader;
@@ -336,7 +341,7 @@ fn a_reader_that_goes_on_lines_up() {
 }
 
 /// What real Linux tells a program that hears of edges only: `epoll_edges`. Each write is news, also if nobody has read the last one. That there
-/// is room is news only once a full pipe has some again.
+/// is room is news once a full pipe has some again, and whenever somebody sets its size.
 #[test]
 fn a_pipe_says_how_often_there_was_news() {
     on("a_pipe_says_how_often_there_was_news", 1, |program| {
@@ -358,6 +363,20 @@ fn a_pipe_says_how_often_there_was_news() {
         news.since(program, "a page is free again", writers);
         program.reads(Begins::New, FULL);
         news.since(program, "it's empty", None);
+        program.has_room_for(32);
+        news.since(program, "it's larger, and had room", writers);
+        program.has_room_for(32);
+        news.since(program, "it has the same size once more", writers);
+        program.has_room_for(1);
+        news.since(program, "it's smaller, and has room", writers);
+        program.writes(Begins::New, b'a', PAGE);
+        news.since(program, "one page is full", readers);
+        program.has_room_for(1);
+        news.since(program, "it has the same size, and is full", None);
+        program.has_room_for(2);
+        news.since(program, "it was full, and is larger", writers);
+        program.reads(Begins::New, PAGE);
+        news.since(program, "it's empty again", None);
         let Ends { reader, writer } = program.ends();
         writer.close(&mut program.at.lend());
         news.since(program, "nobody writes any more", readers);
