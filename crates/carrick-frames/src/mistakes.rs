@@ -9,5 +9,5 @@ mistakes! {
     /// The object-size check lets every heap block pass, even when a guarded type spills into the next block.
     AnyObjectBlockWillDo => ["carrick-frames objects::tests::guard_catches_one_word_growth_and_missing_type" says "too large"];
     /// The object-size check accepts empty compiler output or a missing wrapper kind without failing.
-    ObjectSizesMayBeMissing => ["carrick-frames objects::tests::empty_output_and_missing_kind_are_rejected" says "missing"];
+    ObjectSizesMayBeMissing => ["carrick-frames objects::tests::empty_output_and_missing_kind_are_rejected" says "empty output must fail"];
 }

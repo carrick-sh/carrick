@@ -276,11 +276,7 @@ pub fn extract_objects(types: &BTreeMap<String, TypeLayout>) -> Result<Vec<Objec
                 && t_layout.bytes > 0
             {
                 let per_page = PAGE / t_layout.bytes;
-                let slot = if per_page > 0 {
-                    PAGE / per_page
-                } else {
-                    t_layout.bytes
-                };
+                let slot = PAGE.checked_div(per_page).unwrap_or(t_layout.bytes);
                 let left = slot.saturating_sub(t_layout.bytes);
                 seen.insert(
                     (Kind::Pinned, first.to_owned()),
@@ -382,7 +378,7 @@ pub fn check_guards(objects: &[ObjectSize], guards: &[Guard], cpu: Cpu) -> Vec<V
 /// and emits fresh `-Z print-type-sizes` output while reusing cached rlib dependencies.
 fn remove_binary_artifacts(into: &Path, cpu: Cpu, profile: &str, program: &str) {
     let dir = into.join(cpu.target).join(profile);
-    let _ = fs::remove_file(dir.join(program));
+    drop(fs::remove_file(dir.join(program)));
     let stem = program.replace('-', "_");
     let deps = dir.join("deps");
     if let Ok(entries) = fs::read_dir(&deps) {
@@ -390,7 +386,7 @@ fn remove_binary_artifacts(into: &Path, cpu: Cpu, profile: &str, program: &str) 
             let file_name = entry.file_name();
             let name = file_name.to_string_lossy();
             if name.starts_with(&format!("{stem}-")) {
-                let _ = fs::remove_file(entry.path());
+                drop(fs::remove_file(entry.path()));
             }
         }
     }
@@ -471,12 +467,11 @@ print-type-size type: `carrick_sync::list::Place<carrick_kernel::host::Commands,
             .iter()
             .filter(|o| o.name.contains("stream::Channel"))
             .collect();
-        assert_eq!(channels.len(), 1);
-        assert_eq!(channels[0].kind, Kind::Listed);
-        assert_eq!(
-            (channels[0].bytes, channels[0].block, channels[0].left),
-            (512, 512, 0)
-        );
+        let [channel] = channels.as_slice() else {
+            panic!("expected 1 deduplicated channel, got {}", channels.len());
+        };
+        assert_eq!(channel.kind, Kind::Listed);
+        assert_eq!((channel.bytes, channel.block, channel.left), (512, 512, 0));
 
         let own = objects
             .iter()
@@ -528,13 +523,14 @@ print-type-size type: `carrick_sync::list::Place<carrick_kernel::host::Commands,
             },
         ];
         let violations = check_guards(&grown, &guards_with_missing, CPUS[0]);
-        assert_eq!(
-            violations.len(),
-            2,
-            "too large and missing must both be reported"
-        );
+        let [first, second] = violations.as_slice() else {
+            panic!(
+                "too large and missing must both be reported, got {}",
+                violations.len()
+            );
+        };
         assert!(matches!(
-            &violations[0],
+            first,
             Violation::TooLarge {
                 bytes: 520,
                 block: 1_024,
@@ -543,7 +539,7 @@ print-type-size type: `carrick_sync::list::Place<carrick_kernel::host::Commands,
             }
         ));
         assert!(matches!(
-            &violations[1],
+            second,
             Violation::Missing {
                 needle: "carrick_kernel::NonExistent<"
             }
