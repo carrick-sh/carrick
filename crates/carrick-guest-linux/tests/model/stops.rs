@@ -5,8 +5,8 @@
 //! library's code. Only the few lines that go from there to a register or to a file are the model's.
 use super::{
     family::{
-        Its, LEAVES_AFTER, LEAVES_ONCE_TOLD, Leaves, Program, holds_back, leaves, leaves_now,
-        leaves_with, put_off, runs_where, runs_with_threads, waits_by,
+        HAS_STOOD, Its, LEAVES_AFTER, LEAVES_ONCE_TOLD, Leaves, Program, holds_back, leaves,
+        leaves_now, leaves_with, put_off, runs_where, runs_with_threads, waits_by,
     },
     linux_family::{Begins, Got, Look, Wants},
     machine::{beside, join_all, on_pause, reach, run_the_last, runs_beside, wait_for},
@@ -15,8 +15,8 @@ use super::{
 };
 use carrick_kernel::Cx;
 use carrick_linux_abi::{
-    ChildDid, ExitCode, FromArg, Pid, SigAction, Signal, Status, ThreadName, Tid, WaitOptions,
-    WaitidOptions, Whom,
+    ChildDid, ExitCode, FromArg, Pid, SigAction, Signal, Status, ThreadName, Tid, ToGroup,
+    WaitOptions, WaitidOptions, Whom,
 };
 use carrick_sync::{Alert, Alerts, At, Ended, Top, Until, wait_any};
 use carrick_wire::InARow;
@@ -27,6 +27,7 @@ carrick_kernel::scenarios! {
     one_is_leaving_as_the_other_stops = one_leaves::<true, SHIPS>, Some(0);
     a_thread_comes_during_a_stop = one_comes::<SHIPS>, Some(0);
     a_child_stops_as_its_parent_leaves = beside_its_parents_end::<SHIPS>, Some(1);
+    a_group_is_orphaned_as_a_member_stops = loses_its_tie::<SHIPS>, Some(1);
     only_the_last_thread_hears_of_the_stop = only_the_last_hears::<SHIPS>, Some(0);
     a_signal_beside_the_end_of_a_stop = beside_the_walk::<SHIPS>, Some(0);
     a_process_ends_as_it_stops = ends_as_it_stops::<SHIPS>, Some(0);
@@ -41,6 +42,7 @@ carrick_kernel::scenarios! {
     an_heir_gets_old_news_behind_a_kill = an_heir_gets_old_news::<SHIPS>, Some(0);
     two_threads_wait_for_one_stop = two_wait_for_one_stop::<SHIPS>, Some(0);
     a_wait_beside_one_that_lost_its_sleep = beside_a_lost_sleep::<SHIPS>, Some(1);
+    a_thread_hears_that_it_stood = hears_that_it_stood::<SHIPS>, Some(1);
     a_stop_beside_a_wait_for_a_turn = beside_a_turn::<SHIPS>, Some(0);
     a_stop_beside_a_fork_that_begins_again = beside_a_fork::<SHIPS>, Some(0);
     a_stop_beside_an_execve = beside_an_execve::<SHIPS>, Some(0);
@@ -120,7 +122,11 @@ fn sigchld_says<const SHIPS: bool>(
     let signals = &its.member().signals;
     match signals.came_from(&mut cx.at, Signal::SIGCHLD)? {
         Sender::AChild { did, .. } => Some(did),
-        Sender::Process(_) | Sender::ToOneThread(_) | Sender::Nobody | Sender::ATimer => {
+        Sender::Process(_)
+        | Sender::ToOneThread(_)
+        | Sender::ATimer
+        | Sender::TheKernel
+        | Sender::Nobody => {
             panic!("only a child sends it here")
         }
     }
@@ -209,6 +215,24 @@ fn one_leaves<const LATE: bool, const SHIPS: bool>() {
                 stops_itself(cx, its)
             }
             _ => works(cx),
+        };
+        stops_once(cx, its, child, |_, _| ())
+    })
+}
+/// The parent hears of the stop in the hold in which the only thread is counted, and may make the process go on before that thread sleeps. It has stood
+/// in any case, and hears so: a call that is made again behind a stop needs that.
+fn hears_that_it_stood<const SHIPS: bool>() {
+    runs_with_threads::<SHIPS>(|cx, its| {
+        HAS_STOOD.set(false);
+        let child: Program<_> = |cx, its| {
+            if its.calls_before() == 0 {
+                return stops_itself(cx, its);
+            }
+            assert!(
+                !GOES_ON.get() || HAS_STOOD.get(),
+                "its parent has seen it stand, and the thread doesn't know"
+            );
+            works(cx)
         };
         stops_once(cx, its, child, |_, _| ())
     })
@@ -333,6 +357,49 @@ fn beside_its_parents_end<const SHIPS: bool>() {
         let mut ends = [(); 2].map(|()| hears(cx, its, 0));
         ends.sort_by_key(|(who, _)| *who);
         assert_eq!(ends, [(parent, ENDS), (child, ENDS)], "who ends");
+        join_all::<SHIPS>();
+        drop(rest);
+        leaves(cx, its)
+    })
+}
+/// Process 2 leads a session, and its child 3 has a group of its own there. Process 2 ends as SIGTSTP comes to its child. That one doesn't stop, because its
+/// group is orphaned by then. Or it stops, and SIGHUP and SIGCONT end it. Nobody sends it anything else, so otherwise it would stand for ever.
+fn loses_its_tie<const SHIPS: bool>() {
+    runs_with_threads::<SHIPS>(|cx, its| {
+        let parent = its.forks(cx, |cx, its| {
+            let member = its.member();
+            let began = member.begins_a_session(&mut cx.at);
+            assert!(began.is_ok(), "it leads no group yet");
+            let child = its.forks(cx, |cx, its| match its.calls_before() {
+                0 => {
+                    let to_itself = Whom::One(its.member().pid());
+                    let sent = Some(Signal::SIGTSTP);
+                    let sent = (its.member()).send_to(&mut cx.at, to_itself, sent, To::Process);
+                    assert_eq!(sent, Ok(true), "it's there itself")
+                }
+                _ => leaves_with(cx, 0),
+            });
+            let who = Some(Tid::first_of(child));
+            let own = member.moves(&mut cx.at, ToGroup { who, group: None });
+            assert_eq!(own, Ok(()), "a parent may do that");
+            leaves_with(cx, 0)
+        });
+        let parts = put_off(run_the_last::<SHIPS>);
+        runs_beside::<SHIPS>();
+        let rest: Vec<_> = parts.into_iter().map(leaves_beside::<SHIPS>).collect();
+        let mut ends = [(); 2].map(|()| hears(cx, its, 0));
+        ends.sort_by_key(|(who, _)| *who);
+        let [(first, its_end), (_, childs)] = ends;
+        assert_eq!(
+            (first, its_end),
+            (parent, ENDS),
+            "the parent ends by itself"
+        );
+        let let_go = ChildDid::Ended(Status::Signalled(Signal::SIGHUP));
+        assert!(
+            [ENDS, let_go].contains(&childs),
+            "how the child ends: {childs:?}"
+        );
         join_all::<SHIPS>();
         drop(rest);
         leaves(cx, its)

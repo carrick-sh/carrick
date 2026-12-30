@@ -1001,9 +1001,12 @@ fn a_stop_waits_for_whoever_waits_for_a_folder() {
                 call(SYS_WAIT4, [LISTS, status, 0, 0]),
                 call(SYS_EXIT_GROUP, [0]),
             ];
+            // Or its group would have no tie to the session, and SIGTSTP would do nothing.
+            let own_group = [call(SYS_SETPGID, [0, 0])];
+            let stops = [&own_group, &beside(&sender, &waiter)[..]].concat();
             let body = forks(
                 &[call(SYS_GETDENTS64, [FOLDER, to, 1000])],
-                &forks(&beside(&sender, &waiter), &parent),
+                &forks(&stops, &parent),
             );
             let steps = [&[call(SYS_OPEN, [path, 0])], &body[..]].concat();
             let program = file_with(&steps, &texts.0, 2 * PAGE);

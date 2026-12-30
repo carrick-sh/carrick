@@ -598,6 +598,8 @@ fn a_stop_waits_until_the_memory_is_back() {
     all.0.push(Step::Store(WORD, 1));
     all.0.push(Step::Call(threads::futex(WORD as u32, 128, 1)));
     let parent = all.here();
+    // Or its group would have no tie to the session, and SIGTSTP would do nothing.
+    all.does([SETPGID, 0, 0]);
     all.adds(second, 3, (WORD + 8) as u32);
     all.lends(VFORK, child, CHILD);
     all.waits_for_a_good_one(CHILD);

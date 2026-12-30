@@ -673,6 +673,8 @@ pub(crate) enum Sender {
     ATimer,
     /// What this child did: it has ended, stands still, or goes on.
     AChild { child: Pid, did: ChildDid },
+    /// The kernel itself, and no process: a group has lost its last tie. It comes with the number 0 *(record: `orphaned_group`)*.
+    TheKernel,
     /// Too many wait already, so nobody knows any more.
     Nobody,
 }
@@ -689,7 +691,7 @@ impl From<Sender> for TakenInfo {
             Sender::Process(pid) => sent(SigCode::USER, pid),
             Sender::ToOneThread(pid) => sent(SigCode::TKILL, pid),
             // Its numbers would lie where a fault has its address, and all are 0.
-            Sender::ATimer => TakenInfo::Fault {
+            Sender::ATimer | Sender::TheKernel => TakenInfo::Fault {
                 code: SigCode::KERNEL,
                 addr: 0.into(),
             },
@@ -1035,7 +1037,7 @@ impl<S: Sys> Actions<S> {
 }
 /// A signal waits that the thread should take. It is told only of one that does something: it ends the process, or a handler
 /// runs. The only other thing that anybody tells a Linux thread is `BEGINS` in `family.rs`, and no wait ends with that.
-pub(super) const SIGNAL: Alert = Alert::new(1);
+pub(crate) const SIGNAL: Alert = Alert::new(1);
 
 /// How every wait of a Linux call goes: until what it waits for is there, or a signal comes.
 pub(crate) fn until_a_signal() -> Until {
@@ -1610,6 +1612,19 @@ impl<S: Sys> Signals<S> {
         }
         Some(Now::TakeIt(one.runs.clone()))
     }
+    /// See [`OfProcess::next_stop`].
+    fn next_stop(&mut self, nth: Nth) -> Option<(Signal, Source)> {
+        let key = self.key_of(nth);
+        let next = self.next_for(key);
+        #[cfg(carrick_planted)]
+        let next =
+            next.or(wrong!(AStopIsntLookedForAgain).then_some((Signal::SIGSTOP, Source::Process)));
+        next.filter(|&(signal, _)| {
+            let is_off = !self.halt.is_on() || wrong!(TheSecondStopBeginsToo);
+            let is_caught = self.is_caught(signal) && !wrong!(AStopIgnoresALaterHandler);
+            is_off && !is_caught && self.does(signal) == Does::Stops
+        })
+    }
     /// See [`OfProcess::begins_to_stop`].
     fn begins_to_stop(
         &mut self,
@@ -1617,23 +1632,13 @@ impl<S: Sys> Signals<S> {
         nth: Nth,
         budget: &mut Budget<S>,
     ) -> Phase {
-        let key = self.key_of(nth);
-        let next = self.next_for(key);
-        #[cfg(carrick_planted)]
-        let next =
-            next.or(wrong!(AStopIsntLookedForAgain).then_some((Signal::SIGTSTP, Source::Process)));
-        let next = next.filter(|_| !self.halt.is_on() || wrong!(TheSecondStopBeginsToo));
-        let stops = |&(signal, _): &(Signal, Source)| {
-            let is_caught = self.is_caught(signal) && !wrong!(AStopIgnoresALaterHandler);
-            !is_caught && self.does(signal) == Does::Stops
-        };
-        let Some(next) = next.filter(stops) else {
+        let Some(next) = self.next_stop(nth) else {
             return Phase::Over;
         };
         if wrong!(ATakenStopKeepsItsPlace) {
             self.for_process = self.for_process.without(next.0.into())
         } else {
-            self.loses(key, next)
+            self.loses(self.key_of(nth), next)
         }
         self.stopped_by = next.0;
         check(self.halt.begins(), "it was off a moment ago");
@@ -3092,6 +3097,24 @@ impl<S: Sys> OfProcess<S> {
             .all
             .with(at, |all, at| all.begins_to_stop(at, nth, budget));
         self.walk(phase)
+    }
+    /// The signal that would stop the process now, if this thread took it. `None` if somebody has taken it back, or if a halt is on.
+    pub(crate) fn next_stop(&self, at: &mut At<'_, FamilyL>, nth: Nth) -> Option<Signal> {
+        self.all
+            .with(at, |all, _| all.next_stop(nth))
+            .map(|(signal, _)| signal)
+    }
+    /// That signal does nothing, because the process's group is orphaned: setpgid(2).
+    pub(crate) fn loses_a_stop(&self, at: &mut At<'_, FamilyL>, nth: Nth) {
+        self.all.with(at, |all, _| {
+            if let Some(stop) = all.next_stop(nth) {
+                all.loses(all.key_of(nth), stop)
+            }
+        })
+    }
+    /// Whether the process has to stand just now.
+    pub(crate) fn has_to_stand_still(&self, at: &mut At<'_, FamilyL>) -> bool {
+        self.all.with(at, |all, _| all.halt.is_on())
     }
     /// The rest of that. Whoever has begun it finishes it before it stands itself, also if its process has been killed by then.
     pub(crate) fn tells_all_to_stand(&self, at: &mut At<'_, Top>, walk: Walk) {
