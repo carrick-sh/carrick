@@ -5,7 +5,19 @@ use carrick_ladder::{
     run::launch_timed,
     times::MEMORY,
 };
+use carrick_wire::Count;
 use std::time::{Duration, Instant};
+
+/// What may cost a round its time.
+const COUNTED: [(&str, Count); 7] = [
+    ("slept", Count::Slept),
+    ("switch", Count::Switch),
+    ("wake", Count::Wake),
+    ("slice-end", Count::SliceEnd),
+    ("gave-way", Count::GaveWay),
+    ("doorbell", Count::Doorbell),
+    ("call", Count::Call),
+];
 
 fn main() {
     let words: Vec<String> = std::env::args().skip(1).collect();
@@ -33,7 +45,11 @@ fn main() {
         };
         let start = Instant::now();
         let output = machine.run(launch).and_then(Running::wait_with_output);
-        println!("{:?} {:?}", start.elapsed(), output.expect("it runs").end);
-        machine.shutdown(Duration::ZERO).expect("every CPU halts");
+        let took = start.elapsed();
+        let end = output.expect("it runs").end;
+        let counts = machine.shutdown_counted(Duration::ZERO);
+        let counts = counts.expect("every CPU halts").kernel;
+        let all: Vec<_> = COUNTED.iter().map(|&(name, what)| format!("{name} {}", counts[what as usize])).collect();
+        println!("{took:?} {end:?} {}", all.join(" "));
     }
 }
