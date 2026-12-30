@@ -35,7 +35,10 @@ pub(crate) struct Place<T: State, L: Spin, P: Platform> {
     home: P::Ptr<Gate<T, L, P>>,
     inner: P::Cell<Inner<T, L, P>>,
     /// Only its thread changes it, under no lock, and only the idle check reads it besides. An object's is always free.
-    wait: P::Cell<InAWait>,
+    ///
+    /// The place that the same wait has joined before this one, and the first one's is itself. That's [`InAWait`] in the room of a pointer: each
+    /// node of an object has this too, and with one word more fewer streams fit into a page.
+    wait: P::Cell<Option<NonNull<dyn Look>>>,
     _pin: PhantomPinned,
 }
 pub(crate) struct Inner<T: State, L: Spin, P: Platform> {
@@ -53,7 +56,6 @@ pub(crate) struct Inner<T: State, L: Spin, P: Platform> {
 }
 
 /// Whether a wait of its thread has this place, from before it looks at the gate until it has left the queue.
-#[derive(Clone, Copy)]
 enum InAWait {
     No,
     /// And the place that the same wait joined before this one.
@@ -86,7 +88,7 @@ impl<T: State, L: Spin, P: Platform> Place<T, L, P> {
         Place {
             home: AtomPtr::new(ptr::null_mut()),
             inner: Slot::new(inner),
-            wait: Slot::new(InAWait::No),
+            wait: Slot::new(None),
             _pin: PhantomPinned,
         }
     }
@@ -118,15 +120,23 @@ impl<T: State, L: Spin, P: Platform> Place<T, L, P> {
     /// Its thread's wait has it from now on.
     pub fn is_joined(&self, before: Option<NonNull<dyn Look>>) {
         self.check_free();
+        let before = before.unwrap_or(NonNull::from(self));
         // SAFETY: only its thread uses this.
-        self.wait.with(|w| unsafe { *w = InAWait::After(before) })
+        self.wait.with(|w| unsafe { *w = Some(before) })
+    }
+    fn is_in_a_wait(&self, wait: Option<NonNull<dyn Look>>) -> InAWait {
+        match wait {
+            None => InAWait::No,
+            Some(first) if ptr::addr_eq(first.as_ptr(), self) => InAWait::After(None),
+            Some(before) => InAWait::After(Some(before)),
+        }
     }
     /// Only for its thread. If its wait has this place already, somebody has listed one watch twice.
     pub fn check_free(&self) {
         // SAFETY: only its thread changes this.
         let wait = self.wait.with(|w| unsafe { *w });
         check(
-            matches!(wait, InAWait::No) || wrong!(NobodyNoticesASecondListing),
+            wait.is_none() || wrong!(NobodyNoticesASecondListing),
             "a wait has one watch twice",
         )
     }
@@ -158,7 +168,7 @@ impl<T: State, L: Spin, P: Platform> Look for Place<T, L, P> {
     }
     unsafe fn also(&self) -> Option<NonNull<dyn Look>> {
         // SAFETY: as above.
-        match self.wait.with(|w| unsafe { *w }) {
+        match self.is_in_a_wait(self.wait.with(|w| unsafe { *w })) {
             InAWait::No => None,
             InAWait::After(before) => before,
         }
@@ -173,7 +183,7 @@ impl<T: State, L: Spin, P: Platform> Look for Place<T, L, P> {
     }
     unsafe fn is_free(&self) -> Option<NonNull<dyn Look>> {
         // SAFETY: the caller's.
-        match self.wait.with(|w| unsafe { w.replace(InAWait::No) }) {
+        match self.is_in_a_wait(self.wait.with(|w| unsafe { (*w).take() })) {
             InAWait::After(before) => before,
             InAWait::No => stop("I6: a wait leaves a place that it doesn't have"),
         }
