@@ -3482,7 +3482,8 @@ fn all_who_sleep_look_as_a_child_stops() {
         })
     })
 }
-/// The dearest look that a sleeper can cost as a child stops, and one hold looks at [`A_PORTION`](InRounds::A_PORTION) of them. The test goes
+/// The most that a sleeper can cost as a child stops, with all that a hold does for it: the look, and what it's told if that finds something. One
+/// hold does this for [`A_PORTION`](InRounds::A_PORTION) of them. The test goes
 /// through every place where a thread and the one child that it means can stand to each other, and every sort of wait. The other children have ended,
 /// stand or have gone on, and are in a group that nobody waits for.
 ///
@@ -3539,7 +3540,15 @@ fn a_portion_of_sleepers_is_asked_in_a_short_hold() {
                     for whom in [Whom::Everybody, Whom::Group(strange), Whom::Group(nobodys), Whom::One(meant)] {
                         for &flags in &flags {
                             let wants = Wants { by, ..wants(whom, flags) };
-                            let (_, steps) = Fake::steps_of(|| all.found(&wants));
+                            let shared = AlsoInRounds::default();
+                            let (_, steps) = Fake::steps_of(|| {
+                                let is_ready = all.ready(&shared, &wants);
+                                // It would have an end already, and not sleep.
+                                let is_an_end = matches!(all.news.has_said.get(), Some(super::Hears::This(_)));
+                                if is_ready && !is_an_end {
+                                    _ = all.take(&shared, &wants)
+                                }
+                            });
                             if steps > most.0 {
                                 most = (steps, Some(std::format!("{wants:?}, {row:?}, {:?} has left", left.map(|_| ()))))
                             }
