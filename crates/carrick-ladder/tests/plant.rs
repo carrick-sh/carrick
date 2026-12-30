@@ -7,10 +7,10 @@ use carrick_ladder::lanes::{LANES, Lane, misplaced};
 use carrick_ladder::named;
 use carrick_ladder::part::Part;
 use carrick_ladder::plant::{
-    How, Ran, Report, Schedule, Slow, TestBinary, Took, WAITS, by_first_test, check,
-    check_scheduled, errors_of, forgotten, left_to_nobody, list_tests, listed, parse_artifacts,
-    parse_package_ids, parse_test_list, parts_missing, run_built, share, slow_no_more,
-    symbol_links_vm, test_uses_vm, uses_vm, watch,
+    How, Ran, Report, Schedule, Slow, TestBinary, Told, Took, WAITS, build_jobs, by_first_test,
+    check, check_scheduled, errors_of, forgotten, left_to_nobody, list_tests, listed,
+    parse_artifacts, parse_package_ids, parse_test_list, parts_missing, run_built, share,
+    slow_no_more, symbol_links_vm, test_uses_vm, uses_vm, watch,
 };
 use carrick_ladder::programs::TargetArch;
 use carrick_ladder::reach::refused_calls;
@@ -44,6 +44,11 @@ mod stand_in {
     #[ignore = "a stand-in, for the tests below"]
     fn wants_the_case_of_heirs() {
         assert_eq!(std::env::var("CARRICK_CASE").as_deref(), Ok("heirs"))
+    }
+    #[test]
+    #[ignore = "a stand-in, for the tests below"]
+    fn wants_three_jobs() {
+        assert_eq!(env::var("CARGO_BUILD_JOBS").as_deref(), Ok("3"))
     }
     /// As `programs_from_the_manuals` does, but it runs none of them.
     #[test]
@@ -839,17 +844,17 @@ fn whoever_only_builds_has_no_machine() {
     assert!(said[0].contains(what), "{said:?}");
 }
 /// A list says that a mistake only builds, and the runner looks at the program of its test. If that could start a machine, it runs alone, and
-/// the run is red. Those that really only build meet each other, and nobody asks why they end sooner than those that wait.
+/// the run is red. One that really only builds meets one that waits, and nobody asks why it ends sooner.
 #[test]
 fn a_build_with_a_machine_is_refused() {
     const TESTS: [&[Witness]; 3] = [
         &[Witness {
-            test: "p builds_a",
+            test: "p builds",
             says: SAYS,
             only_on: None,
         }],
         &[Witness {
-            test: "p builds_b",
+            test: "p waits",
             says: SAYS,
             only_on: None,
         }],
@@ -859,30 +864,31 @@ fn a_build_with_a_machine_is_refused() {
             only_on: None,
         }],
     ];
-    let [a, b, starts] = TESTS;
+    let [builds, waits, starts] = TESTS;
     let all = [
-        building(1, planted("b::A", a)),
-        building(1, planted("b::B", b)),
+        building(1, planted("b::Builds", builds)),
+        waiting(1, planted("w::Waits", waits)),
         building(1, planted("b::Starts", starts)),
     ];
-    let (healthy, builds) = (Meeting::default(), Meeting::default());
+    let (healthy, with_mistakes) = (Meeting::default(), Meeting::default());
     let run = |test: &str, plant: Option<&str>| {
         match (test, plant) {
             ("p starts_a_machine", _) => {}
             (_, None) => healthy.two(),
-            (_, Some(_)) => builds.two(),
+            (_, Some(_)) => with_mistakes.two(),
         }
+        let waits = test == "p waits";
         Ran {
             how: plant.map_or(How::Passed, |_| How::Failed),
             said: plant.map_or(String::new(), |_| SAYS.to_owned()),
-            took: Duration::ZERO,
+            took: if waits { WAITS } else { Duration::ZERO },
         }
     };
     let schedule = Schedule {
         cpu: "x86_64",
         workers: 3,
         on_github: false,
-        is_vm: &|test| test == "p starts_a_machine",
+        is_vm: &|test| test != "p builds",
     };
     let report = check_scheduled(&all, &schedule, &run);
     let why =
@@ -890,7 +896,100 @@ fn a_build_with_a_machine_is_refused() {
     assert_eq!(report.errors, [why], "a machine goes unnoticed");
     assert_eq!(report.phases.vm_serial_runs, 1, "it runs alone");
     assert_eq!(report.phases.vm_waits_runs, 2);
-    assert_eq!(report.hardly_waited, [], "they don't have to wait");
+    assert_eq!(report.hardly_waited, [], "it doesn't have to wait");
+}
+/// Cargo lets one of them at a time into a folder, and the others would wait for that inside their own limit. Here the first stays until
+/// another run has begun, so two of them would meet if the runner let them.
+#[test]
+fn builds_never_meet() {
+    const fn named(test: &'static str) -> Witness {
+        Witness {
+            test,
+            says: SAYS,
+            only_on: None,
+        }
+    }
+    let all = [
+        waiting(1, planted("w::A", &[const { named("p waits_a") }])),
+        waiting(1, planted("w::B", &[const { named("p waits_b") }])),
+        building(1, planted("b::A", &[const { named("p builds_a") }])),
+        building(1, planted("b::B", &[const { named("p builds_b") }])),
+    ];
+    // How many build now, how many ever did at once, and in which order those with a mistake began.
+    let (now, most) = (AtomicUsize::new(0), AtomicUsize::new(0));
+    let (healthy, with_mistakes) = (Meeting::default(), Meeting::default());
+    let order = Mutex::new(Vec::new());
+    let run = |test: &str, plant: Option<&str>| {
+        let builds = test.starts_with("p builds_");
+        if builds {
+            most.fetch_max(now.fetch_add(1, SeqCst) + 1, SeqCst);
+        }
+        // There is room for two. So a build meets the other one if that may start, and one that waits if not.
+        if plant.is_some() {
+            order.lock().expect("nobody panics").push(builds);
+            with_mistakes.two()
+        } else {
+            healthy.two()
+        }
+        if builds {
+            now.fetch_sub(1, SeqCst);
+        }
+        Ran {
+            how: plant.map_or(How::Passed, |_| How::Failed),
+            said: plant.map_or(String::new(), |_| SAYS.to_owned()),
+            took: WAITS,
+        }
+    };
+    let schedule = Schedule {
+        cpu: "x86_64",
+        workers: 3,
+        on_github: false,
+        is_vm: &|test| test.starts_with("p waits_"),
+    };
+    let report = check_scheduled(&all, &schedule, &run);
+    assert_eq!(report.errors, [""; 0]);
+    assert_eq!(report.noticed.len(), all.len());
+    assert_eq!(most.load(SeqCst), 1, "two builds at once");
+    let mut first = order.into_inner().expect("nobody panics");
+    first.truncate(2);
+    first.sort();
+    assert_eq!(first, [false, true], "a build is among the first");
+}
+/// GitHub's machines have fewer cores than such a list says. Those that need none don't wait for the end of a build there.
+///
+/// No mistake: the two would wait a minute for each other before this is red.
+#[test]
+fn whoever_needs_no_core_runs_beside_a_big_build() {
+    let named = |test| -> &'static [Witness] {
+        vec![Witness {
+            test,
+            says: SAYS,
+            only_on: None,
+        }]
+        .leak()
+    };
+    let all = [
+        building(9, planted("b::Big", named("p builds"))),
+        waiting(0, planted("w::Waits", named("p waits"))),
+    ];
+    let (healthy, with_mistakes) = (Meeting::default(), Meeting::default());
+    let run = |_: &str, plant: Option<&str>| {
+        plant.map_or(&healthy, |_| &with_mistakes).two();
+        Ran {
+            how: plant.map_or(How::Passed, |_| How::Failed),
+            said: plant.map_or(String::new(), |_| SAYS.to_owned()),
+            took: WAITS,
+        }
+    };
+    let schedule = Schedule {
+        cpu: "x86_64",
+        workers: 4,
+        on_github: false,
+        is_vm: &|test| test == "p waits",
+    };
+    let report = check_scheduled(&all, &schedule, &run);
+    assert_eq!(report.errors, [""; 0]);
+    assert_eq!(report.noticed.len(), all.len());
 }
 
 /// Under Miri each program of carrick-ladder takes most of a second to say that it doesn't have the test, and there are dozens.
@@ -1063,8 +1162,10 @@ fn run_ours(binaries: &[TestBinary], test: &str, plant: Option<&str>) -> Ran {
     run_built(
         binaries,
         test,
-        plant,
-        None,
+        Told {
+            plant,
+            ..Told::default()
+        },
         cargo,
         &["--include-ignored"],
         limit,
@@ -1104,8 +1205,11 @@ fn a_test_hears_which_case_is_meant() {
         run_built(
             &binaries,
             its,
-            Some("m::Any"),
-            case,
+            Told {
+                plant: Some("m::Any"),
+                case,
+                jobs: None,
+            },
             env!("CARGO"),
             args,
             LONG,
@@ -1116,6 +1220,38 @@ fn a_test_hears_which_case_is_meant() {
     assert_eq!(run(Some("nested")), How::Failed);
     assert_eq!(run(None), How::Failed);
 }
+/// The number in the list is a promise to whoever runs beside it, and Cargo keeps it only if somebody tells it.
+#[test]
+fn a_build_hears_how_many_cores_it_has() {
+    const ITS: &str = "carrick-ladder stand_in::wants_three_jobs";
+    const TESTS: &[Witness] = &[Witness {
+        test: ITS,
+        says: SAYS,
+        only_on: None,
+    }];
+    let all = [
+        building(3, planted("b::A", TESTS)),
+        building(2, planted("b::B", TESTS)),
+        waiting(7, planted("w::C", TESTS)),
+    ];
+    let jobs = build_jobs(&all, ITS);
+    assert_eq!(jobs, Some(3), "the most that a list says");
+    assert_eq!(build_jobs(&all[2..], ITS), None, "it doesn't build");
+    assert_eq!(build_jobs(&all, "p another"), None);
+    // With nothing planted as well as with a mistake.
+    for plant in [None, Some("b::A")] {
+        let told = Told {
+            plant,
+            case: None,
+            jobs,
+        };
+        let args = &["--include-ignored"];
+        let ran = run_built(&[ours()], ITS, told, env!("CARGO"), args, LONG);
+        // In one line, because the runner of the mistakes reads this and counts results.
+        let why = "how many jobs Cargo may start";
+        assert_eq!(ran.how, How::Passed, "{why}: {:?}", ran.said);
+    }
+}
 /// Somebody has tried a mistake by hand, and `CARRICK_CASE` is still set. An ordinary run would go through one case and pass.
 #[test]
 fn a_case_that_somebody_left_behind_is_an_error() {
@@ -1123,7 +1259,12 @@ fn a_case_that_somebody_left_behind_is_an_error() {
     let run = |plant, case| {
         let its = "carrick-ladder stand_in::goes_through_cases";
         let args = &["--include-ignored"];
-        run_built(&binaries, its, plant, case, env!("CARGO"), args, LONG)
+        let told = Told {
+            plant,
+            case,
+            jobs: None,
+        };
+        run_built(&binaries, its, told, env!("CARGO"), args, LONG)
     };
     let all = run(None, None);
     assert_eq!(all.how, How::Passed, "{}", all.said);

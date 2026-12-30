@@ -28,6 +28,7 @@ not crates/carrick-ladder/tests/embedder.rs
 not crates/carrick-ladder/tests/fake_cpu.rs
 not crates/carrick-ladder/tests/frames.rs
 not crates/carrick-ladder/tests/habits.rs
+not crates/carrick-ladder/tests/kernel_file/
 not crates/carrick-ladder/tests/layers.rs
 not crates/carrick-ladder/tests/limits.rs
 not crates/carrick-ladder/tests/native.rs

@@ -112,6 +112,14 @@ carrick_wire::mistakes! {
     AnyoneMayOnlyBuild => ["carrick-ladder whoever_only_builds_has_no_machine" says "nobody hears of it"];
     /// The runner takes the list's word for it. So a test that starts a machine runs beside others, and each disturbs the others' counts.
     ABuildMayHaveAMachine => ["carrick-ladder a_build_with_a_machine_is_refused" says "a machine goes unnoticed"];
+    /// The runner lets two builds run beside each other. The second waits for the first one's folder, inside its own limit.
+    BuildsMeet => ["carrick-ladder builds_never_meet" says "two builds at once"];
+    /// The builds start after all others. They go one at a time, so in the end everybody waits for the last ones.
+    BuildsGoLast => ["carrick-ladder builds_never_meet" says "a build is among the first"];
+    /// Cargo isn't told how many cores it has. So it takes all of them, beside tests that wait for a limit.
+    ABuildTakesEveryCpu => ["carrick-ladder a_build_hears_how_many_cores_it_has" says "how many jobs Cargo may start"];
+    /// The step that runs the tests that only build on arm64 Linux is gone, and they run nowhere there.
+    NobodyBuildsOnArm => ["carrick-ladder whoever_only_builds_does_so_on_arm_too" says "no job on arm64 Linux runs them"];
     /// The runner looks for a machine in a test program and never finds one.
     AMachineHasNoName => ["carrick-ladder symbol_links_vm_distinguishes_hypervisor_binaries" says "whether it has a machine"];
     /// Somebody starts a machine in the file for tests that only build.

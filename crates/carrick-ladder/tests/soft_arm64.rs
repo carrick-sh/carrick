@@ -297,6 +297,24 @@ fn each_part_has_its_machine() {
     assert!(job.contains(runs), "it doesn't say which part to run");
 }
 
+/// `soft-arm64` leaves `only_builds` out, since it has no machine. What our kernel files are like depends on the CPU, so another job there runs
+/// it.
+#[test]
+fn whoever_only_builds_does_so_on_arm_too() {
+    let checks = include_str!("../../../.github/workflows/checks.yml");
+    let (_, job) =
+        (checks.split_once("\n  only-builds-arm64:\n")).expect("the job `only-builds-arm64`");
+    let job = job.split("\n\n").next().expect("its lines");
+    let has = |line: &str| job.lines().any(|its| its.trim_start() == line);
+    let step = [
+        "if: needs.what.outputs.full == 'true'",
+        "runs-on: ubuntu-24.04-arm",
+        "- run: cargo test --locked -p carrick-ladder --test only_builds",
+    ];
+    let runs = step.into_iter().all(has) && !wrong!(NobodyBuildsOnArm);
+    assert!(runs, "no job on arm64 Linux runs them: {step:?}");
+}
+
 /// The conditions that leave something out on our CPU which both others have, or the other way round: in how many ways one can
 /// say so doesn't matter.
 fn only_ours_differs(text: &str) -> Vec<&str> {
