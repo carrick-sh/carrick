@@ -1,5 +1,5 @@
 //! What the wait code needs from the machine under it.
-use crate::{At, Drain, DrainList, MaySleep, Spin, Timers, Top};
+use crate::{At, ChangeL, Drain, DrainList, MaySleep, Spin, Timers};
 use carrick_wire::Stumble;
 use core::{
     cell::UnsafeCell,
@@ -74,11 +74,11 @@ pub unsafe trait Platform: Sized + 'static {
     /// A sleeping lock is taken, and nobody is queued for it. Pauses for a moment, then says whether
     /// to look again: not if it has gone on for long enough, or this CPU has anything else to do.
     fn try_again(tries: u32) -> bool;
-    /// A thread goes through a long list of what it waits for, and may be told meanwhile that its wait is over. Others may have the CPU for
-    /// once.
+    /// A thread goes through a long list of what it waits for, or [finishes](crate::finishes) what it has let go. It may be told meanwhile
+    /// that its wait is over. Others may have the CPU for once. It may have the change of a space, as whoever waits for memory has.
     ///
     /// Nothing in here waits for anything: a thread has one word, and that one says already what this thread waits for. `Word::arm` checks it.
-    fn pauses_in_a_wait(at: &mut At<'_, Top>);
+    fn pauses_in_a_wait(at: &mut At<'_, ChangeL>);
     /// Does this happen here, because a test wants it? Every call is one of the places that the test tries. Only a machine
     /// with planted mistakes ever says yes.
     fn stumbles(_: Stumble) -> bool {

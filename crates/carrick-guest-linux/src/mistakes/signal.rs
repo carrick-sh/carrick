@@ -174,7 +174,8 @@ carrick_wire::mistakes! {
         "carrick-guest-linux names::many::a_name_beside_sigcont" says "SIGCONT has left a stop signal behind",
         "carrick-guest-linux names::ships::a_name_beside_sigcont" says "SIGCONT has left a stop signal behind",
         "carrick-guest-linux names::many::a_name_beside_a_signal_for_all" says "somebody could take the signal, and never hears of it",
-        "carrick-guest-linux names::ships::a_name_beside_a_signal_for_all" says "somebody could take the signal, and never hears of it"];
+        "carrick-guest-linux names::ships::a_name_beside_a_signal_for_all" says "somebody could take the signal, and never hears of it",
+        "carrick-ladder each_scenario_ends_as_on_linux" says "every live thread has signal state"];
     /// A thread has its process's name, and that still leads to the signals of the first one, which has gone.
     ANameStaysWithTheFirst => [
         "carrick-guest-linux names::many::a_name_beside_a_signal_for_it" says "the process's own number, and what waits",
@@ -400,6 +401,11 @@ carrick_wire::mistakes! {
         "carrick-guest-linux family::tests::sigcont_comes_before_all_stand" says "who looks after SIGCONT"];
     /// Some threads stood when SIGCONT came, and the parent hears nothing.
     AStopCutShortIsUnheard => [
+        "carrick-guest-linux family::tests::sigcont_comes_before_all_stand" says "SIGCHLD if so many stood",
+        "carrick-guest-linux stops::many::a_stop_is_cut_short_in_an_execve" says "a thread sleeps for ever",
+        "carrick-guest-linux stops::ships::a_stop_is_cut_short_in_an_execve" says "a thread sleeps for ever"];
+    /// The same, and SIGCHLD says that the child goes on. Real Linux says that it has stopped.
+    AStopCutShortSaysItGoesOn => [
         "carrick-guest-linux family::tests::sigcont_comes_before_all_stand" says "SIGCHLD if so many stood"];
     /// The same, and a wait says that the child stands. It runs.
     AStopCutShortStands => [
@@ -460,6 +466,27 @@ carrick_wire::mistakes! {
     AVoidStopKeepsItsPlace => ["carrick-guest-linux signal::state::tests::a_void_stop_leaves_its_place" says "it has gone, and still counts"];
     /// The same with one that has stopped its process.
     ATakenStopKeepsItsPlace => ["carrick-guest-linux signal::state::tests::a_stop_that_is_taken_leaves_its_place" says "it has gone, and still counts"];
+    /// The same with one that was for a single thread.
+    AThreadsOwnStopKeepsItsPlace => ["carrick-guest-linux signal::state::tests::a_stop_that_is_taken_leaves_its_place" says "it has gone, and still counts"];
+    /// A void stop goes, and whatever else a program has said to this thread goes with it.
+    AVoidStopTakesAllAlong => ["carrick-guest-linux signal::state::tests::a_void_stop_leaves_the_others" says "another signal has gone with the stop"];
+    /// There is no memory for a signal to one thread. It's lost, and its sender hears that all is well.
+    OneThreadsSignalIsLostUnsaid => ["carrick-guest-linux family::tests::a_signal_to_one_thread_without_memory" says "how many times a sender hears that there is no memory"];
+    /// A thread has seen a stop, and another one has set a handler for it since. The process stops all the same.
+    AStopIgnoresALaterHandler => ["carrick-guest-linux signal::state::tests::a_stop_that_has_a_handler_by_now_stops_nobody" says "it has a handler by now, and a thread has to stand"];
+    /// Two threads have each seen a stop, and the second one begins a halt although one is on.
+    TheSecondStopBeginsToo => ["carrick-guest-linux signal::state::tests::two_stops_are_one_halt" says "it was off a moment ago"];
+    /// A thread has seen a stop, and SIGCONT has taken it back since. The thread stops the process all the same, and nobody lets it go on.
+    AStopIsntLookedForAgain => ["carrick-guest-linux signal::state::tests::a_stop_that_is_gone_again_stops_nobody" says "SIGCONT came first, and a thread has to stand"];
+    /// Two threads want a signal at their parent's end. The first one ends a halt, and the second one comes in the same hold. So nobody hears that the
+    /// process goes on.
+    TheNextSignalHidesTheNews => ["carrick-guest-linux family::tests::a_new_parent_hears_of_sigcont_at_the_old_ones_end" says "what a new parent hears, with 2 threads"];
+    /// SIGCONT comes at a parent's end, and only in a later hold, because there are many threads to ask. The new parent doesn't hear of that.
+    ALaterHoldTellsNoParent => ["carrick-guest-linux family::tests::a_new_parent_hears_of_sigcont_at_the_old_ones_end" says "what a new parent hears, with 130 threads"];
+    /// SIGCONT is for one thread of many, and has to take the stops out of all of them first. Nobody finishes that, so it never waits for that thread.
+    OneThreadsWalkIsForgotten => ["carrick-guest-linux family::tests::sigcont_says_something_to_one_of_many_threads" says "SIGCONT waits for one thread, and says what it said"];
+    /// The same, and what it said is lost on the way.
+    OneThreadsWalkForgetsWhatWasSaid => ["carrick-guest-linux family::tests::sigcont_says_something_to_one_of_many_threads" says "SIGCONT waits for one thread, and says what it said"];
     /// SIGCONT comes with a value, and has to ask more threads than one hold can. Once it waits, what it said is lost.
     AWalkForgetsWhatWasSaid => ["carrick-guest-linux family::tests::sigcont_says_something_to_many_threads" says "what SIGCONT said"];
     /// What waits no more keeps its memory, and the next one takes some of its own. So a process that never takes a signal needs more and more.

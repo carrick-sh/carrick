@@ -60,17 +60,27 @@ fn an_exec_beside<W: Ends, const STAYS: bool, const SHIPS: bool>() {
         }
         let new = Space::new(&mut cx.at).expect("there is memory");
         let [old_one, new_one] = [&*cx.space, &*new].map(ptr::from_ref);
-        let ended = Arc::new(AtomicBool::new(false));
-        let (process, says) = (cx.process().clone(), ended.clone());
+        let (begins, ended) = (
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let process = cx.process().clone();
+        let says = [begins.clone(), ended.clone()];
         beside::<SHIPS>(move || {
+            says[0].store(true, Release);
             W::end(&process, &mut top());
-            says.store(true, Release)
+            says[1].store(true, Release)
         });
         let was_ended = ended.load(Acquire);
         let has = if let Ok(sole) = cx.narrow() {
             assert!(
                 !was_ended,
                 "a process becomes another program after its end"
+            );
+            let ends = cx.process().is_ending(&mut cx.at);
+            assert!(
+                !ends || begins.load(Acquire),
+                "a process ends, and nobody has ended it"
             );
             let old = cx.commit_space(&sole, new);
             NEW.set([true, false]);

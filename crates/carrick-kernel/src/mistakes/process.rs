@@ -42,6 +42,9 @@ carrick_wire::mistakes! {
     /// A program is killed in a call, goes on there and exits. Its own word counts, and not that of whoever has killed it.
     AnExitOverridesAKill => ["carrick-ladder the_first_to_end_a_process_wins"
         says "the first one to end it hasn't won"];
+    /// The same, but only if there was no memory for it. So nobody hears of that.
+    AnExitHidesThatMemoryRanOut => ["carrick-ladder the_first_to_end_a_process_wins"
+        says "the first one to end it hasn't won"];
     /// A load fails, and its process doesn't end.
     FailedLoadStaysOpen => [
         "carrick-ladder a_load_that_fails_ends_the_process"
@@ -75,6 +78,9 @@ carrick_wire::mistakes! {
     AnExecCantBeKilled => [
         "carrick-kernel model::execs::ships::a_kill" says "a process was ended, and its thread hasn't heard of it",
         "carrick-ladder a_kill_beside_a_commit" says "the program of a killed exec runs"];
+    /// A process becomes another program, and seems to end. So its parent wouldn't hear what it does meanwhile.
+    AnExecIsAnEnd => [
+        "carrick-kernel model::execs::ships::a_kill" says "a process ends, and nobody has ended it"];
     /// A space outlives its last program because a CPU still has it, and nobody can tell. So an exact count of copies is wrong now and then.
     NobodyCountsASpaceThatStays => ["carrick-ladder a_space_stays_until_its_cpu_goes_on" says "spaces that have stayed",
         "carrick-ladder a_space_stays_where_a_slice_has_ended" says "the brother's space has stayed"];

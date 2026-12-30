@@ -1,7 +1,7 @@
 //! Threads, and what kernel code running on one can reach.
 use crate::{
     ContainerNr, CpuSet, First, Kernel, Kill, LeftAt, Moved, Process, Seat, ThisCpu, ThreadRole,
-    Trouble, WallWaiters, drain_here,
+    Trouble, WallWaiters, drain_here, finishes,
     picker::picks,
     process::{Borrowed, Goes, Lent, Sole},
     trace::{count, trace},
@@ -757,6 +757,10 @@ impl<'a, S: Sys> Cx<'a, S> {
             if !wrong!(CallsErrandsWait) {
                 drain_here::<S>(&mut self.at.lend())
             }
+            // Before the look at the word, because this may take a while. Whoever has been killed comes here too.
+            if ThisCpu::<S>::mine().has_a_rest() && !wrong!(ACallGoesBackWithARest) {
+                finishes::<S>(&mut self.at.lend())
+            }
             if wrong!(CallsTakeTheInterrupt) {
                 let (cpu, mut at) = ThisCpu::<S>::here(&mut self.at);
                 cpu.catch_up(&mut at);
@@ -992,7 +996,7 @@ impl<'a, S: Sys> Exiting<'a, S> {
     /// Whether the whole process is on its way out, and not only this thread. If one of its threads is about to run another program, only the
     /// others go.
     pub fn its_process_ends(&mut self) -> bool {
-        self.process.is_ending(&mut self.at.lend())
+        self.process.is_ending(&mut self.at)
     }
     /// Whether anybody else has this memory: another thread of this process, or a program that this one has lent it to or has it from.
     /// If not, nobody can read there any more what this thread would still write.

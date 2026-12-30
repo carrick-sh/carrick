@@ -971,7 +971,8 @@ carrick_wire::mistakes! {
     /// The same, and a page that is refused once more after its repair counts as one that isn't there. In the old carrick a fork in
     /// between ended the whole run (#4374).
     ASecondRefusalIsAFault => ["carrick-ladder meetings::a_call_gives_its_answer_beside_forks"
-        says "what a call says beside forks"];
+        says "what a call says beside forks",
+        "carrick-ladder each_scenario_ends_as_on_linux" says "a read says -14"];
     /// Whoever sees that it is the last one with a page doesn't look what the others did with it.
     TheLastOwnerDoesntLook => ["carrick-ladder the_last_owner_sees_what_the_others_did"
         says "Data race detected"] only_on "miri";
@@ -1370,7 +1371,10 @@ carrick_wire::mistakes! {
         says "steps in one hold of an answer"];
     /// Holds that move free pages say nothing of how much they do. So no test sees how long a refill has the lock.
     NobodyCountsFreePages => ["carrick-ladder a_hold_that_moves_free_pages_is_short"
-        says "steps in a hold that fills a pocket: 0"];
+        says "steps in a hold that fills a pocket"];
+    /// Two free halves become one run, and that counts for nothing. So the end of a pocket looks shorter than it is.
+    AJoinIsNoStep => ["carrick-ladder a_hold_that_moves_free_pages_is_short"
+        says "steps in a hold that empties a pocket of neighbours"];
     /// A pocket takes every piece that comes back on its CPU. All of them go back in one hold some day, and everybody else waits for that.
     APocketOfPiecesIsNeverFull => ["carrick-ladder a_pocket_keeps_16_pieces_of_a_size"
         says "holds for 41 pieces that come back"];

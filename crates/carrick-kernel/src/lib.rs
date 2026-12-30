@@ -24,6 +24,7 @@ pub mod model;
 /// The model compiles Linux's family, which knows this crate by its name.
 #[cfg(test)]
 extern crate self as carrick_kernel;
+pub mod lookout;
 mod panic;
 mod picker;
 pub mod pipe;

@@ -38,6 +38,8 @@ carrick_wire::mistakes! {
     /// `ppoll` has no time to wait, and never lets a signal through.
     ALookForgetsItsSet => ["carrick-ladder poll_lists::a_look_with_a_set_lets_a_signal_through"
         says "a wait takes them in the order"];
+    /// A process stops in the middle of a `poll` and goes on, and the time of the call begins anew.
+    AStopGivesAPollItsTimeAgain => ["carrick-ladder poll_lists::a_stop_leaves_the_time_of_a_poll_as_it_was" says "a tick too late"];
     /// `ppoll` says that all of its time is left, however long it slept.
     APollSaysItsWholeTime => ["carrick-ladder poll_lists::a_wake_leaves_the_time_as_it_was"
         says "how the parent ended"];
