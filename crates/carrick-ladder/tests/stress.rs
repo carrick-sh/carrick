@@ -13,11 +13,11 @@
     all(target_os = "macos", target_arch = "aarch64")
 ))]
 use carrick::{Machine, System};
-use carrick_bare::{ANSWERS, HangLimit, build_kernel, step};
+use carrick_bare::{HangLimit, build_kernel, step};
 use carrick_ladder::{
     native::RecordStatus,
     programs::Case,
-    run::{launch_case, status, until, watched, within},
+    run::{ANSWERS, launch_case, status, until, watched, within},
 };
 use carrick_wire::Count;
 use std::{
