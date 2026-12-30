@@ -2,7 +2,7 @@
 //! run side by side, and there is no "which kind" to ask.
 use crate::{
     AllIdle, ClockFace, ClockPage, ClockPages, Cx, Exiting, Finding, LastOut, Secret, StallReport,
-    Stream, random::Random,
+    Stream, random::Random, shown::Rests,
 };
 use carrick_arch::{Access, Cause, Trap, UserFault, UserVa};
 use carrick_mem::{Bytes, ImageBytes, NoAccess, Ref, Sys, TakeError};
@@ -177,15 +177,21 @@ struct Kind<S: Sys> {
 pub struct Kinds<S: Sys> {
     kinds: [Option<Kind<S>>; MAX_PERSONALITIES],
     random: &'static Random<S>,
+    rests: &'static Rests<S>,
     /// Bare: so many ticks has a second.
     hz: NonZeroU64,
 }
 impl<S: Sys> Kinds<S> {
     /// Bare: so many ticks has a second.
-    pub(crate) fn new(random: &'static Random<S>, hz: NonZeroU64) -> Self {
+    pub(crate) fn new(
+        random: &'static Random<S>,
+        rests: &'static Rests<S>,
+        hz: NonZeroU64,
+    ) -> Self {
         Kinds {
             kinds: [const { None }; MAX_PERSONALITIES],
             random,
+            rests,
             hz,
         }
     }
@@ -199,6 +205,10 @@ impl<S: Sys> Kinds<S> {
         let mut bytes = [0; 16];
         self.random.fill(at, &mut bytes);
         Secret::new(must(Cursor::new(&bytes).take(), "as long as both numbers"))
+    }
+    /// Where those are left who wait for something that has changed at a drain point: see [`Rests`]. A kernel has one, and a thread for it.
+    pub fn rests(&self) -> &'static Rests<S> {
+        self.rests
     }
     pub(crate) fn find(&self, name: PersonalityName) -> Option<&'static dyn Personality<S>> {
         let mut kinds = self.kinds.iter().flatten();

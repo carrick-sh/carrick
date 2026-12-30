@@ -672,6 +672,9 @@ carrick_wire::mistakes! {
     /// One drain changes many gates, and each of them looks at a few there. Whoever hears of one may change the next, and nobody pauses.
     EachChangeInADrainLooks => ["carrick-kernel model::shown::many::one_drain_looks_once" says "who has heard in one drain",
         "carrick-kernel model::shown::ships::one_drain_looks_once" says "who has heard in one drain"];
+    /// A gate changes at a drain point, nobody waits there, and it says that somebody is left.
+    AnEmptyQueueHasARest => ["carrick-kernel model::shown::many::nobody_waits_at_the_end" says "LEAVE: somebody still waits for a thing, and all have left",
+        "carrick-kernel model::shown::ships::nobody_waits_at_the_end" says "LEAVE: somebody still waits for a thing, and all have left"];
     /// One hold looks at all who are old, however many they are.
     APortionIsAll => ["carrick-ladder a_byte_with_a_long_list_takes_short_holds" says "holds with 1000 lines",
         "carrick-ladder poll_lists::a_wake_looks_at_a_portion_of_a_long_list" says "looks in one hold"];
