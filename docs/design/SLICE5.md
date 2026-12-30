@@ -95,7 +95,7 @@ Not in it: N6 (memory after N and 2N rounds), because the runner checks that aro
 | **5.7** | `epoll` | no | 5.6 |
 | **5.W** | The wall clock's gate, with one alarm, and the body of `wait_or_any` | `wall_waiters`, whose sleepers all wake when the clock is set | 5.F, 5.2, and a review of its page |
 | **5.8** | Timers | the clocks, and how much CPU time is used | 5.F, 5.W |
-| **5.9** | Signals and processes as descriptors | no | 5.4, 5.6 |
+| **5.9** | Signals and processes as descriptors | Processes: `pidfd.rs` | 5.4, 5.6 |
 | **5.10** | The files under `/proc` that the list opens | no | –. `stat` comes before 5.5, and 5.5 adds its letter |
 | **5.11** | Who ends when memory runs out | its plan (#4980) and two models (#5351), in work | – |
 | **5.12** | The stress, the exact counts, and Docker | no | 5.3, 5.5, 5.6, 5.7, 5.8, 5.11 |
@@ -893,9 +893,9 @@ impl<P, S> Entry<P, S> {
 - **`Shown::becomes` makes the next one, in the hold that changes the thing.** If nothing is different, there is nothing to show. **Each flag that wasn't there before is news,** so no thing can forget to say so: also the end behind bytes that nobody has read. Only the thing knows if more has come of what was there already.
 - **It's shown after that hold.** Two CPUs may come in the wrong order then. Each change has a version, and an older one changes nothing.
 - **Whoever looks asks the thing, and shows what it has read before it sleeps.** Otherwise something older could end its wait at once, again and again.
-- **Each hold looks at 64 who wait, and whoever has changed the thing goes on.** At a drain point nobody can pause. So the rest goes on a list, `Rests`, for a thread of the kernel's own: one hold of one thing, and then the next thing. The list has a count on each. In one drain only the first change looks at anybody there, so what happens between two pauses doesn't grow with the number of things.
-- **That thread doesn't exist yet.** It comes with epoll's calls, which are the first to need it. Until then only the models go round.
-- *Planted:* `AnOlderOneIsShown`, `AnOlderOneLosesItsNews`, `WhoeverLooksLeavesTheOldOne`, `WhatDoesntCountEndsAWait`, `SomethingNewIsNoNews`, `TheEndBehindBytesIsNoNews`, `TheListIsForgotten`, `ItIsInTheListTwice`, `OneThingAtATime`, `TheListHoldsNobody`, `EachChangeInADrainLooks`.
+- **Each hold looks at 64 who wait, and whoever has changed the thing goes on.** At a drain point nobody can pause. So the rest goes on a list, `Rests`, for a thread of the kernel's own: one hold of one thing, and then the next thing. **The list counts nothing:** whoever waits for a thing has a count on it, so a thing that ends has nobody left to tell, and takes itself off. The thread counts one only for its turn. If the list had the last count, memory that nobody uses would wait for that thread. In one drain only the first change looks at anybody there, so what happens between two pauses doesn't grow with the number of things.
+- **The control thread begins that one** (`Kernel::has_the_rests`), before the first command. Only the list's gate wakes it. It has no process, and `sysinfo` doesn't count it. When the machine stops, the control thread waits until every process has left, and only then says that the list is over. A launch that comes too late says of its container that nobody ever comes. After that a thing may still change, but nobody waits for it, and the hold of the change sees that: nothing comes on the list any more, or the kernel stops. *Planted:* `NobodyHasTheRests`, `AFailedLaunchSaysNothing`, `AnEmptyQueueHasARest`, `ItsOwnThreadIsAPrograms`.
+- *Planted:* `AnOlderOneIsShown`, `AnOlderOneLosesItsNews`, `WhoeverLooksLeavesTheOldOne`, `WhatDoesntCountEndsAWait`, `SomethingNewIsNoNews`, `TheEndBehindBytesIsNoNews`, `TheListIsForgotten`, `ItIsInTheListTwice`, `OneThingAtATime`, `TheListHasACount`, `TheListKeepsWhatHasGone`, `EachChangeInADrainLooks`.
 
 **What a thread has let go ends in parts** (`finishes`, built with its models). One owner: the thread whose call let it go, wherever it runs.
 
@@ -958,6 +958,9 @@ fn passed(set: &mut Set, now: Ticks) -> u64;
 - **It takes a signal as `rt_sigtimedwait` does,** so both are one function. Ignored signals come too, if they are held back *(record)*.
 - **A pidfd is an open file with a reference to what outlives the process (`About`), its family and its number,** and never the number alone. A `Member` would keep the signals and the children too. A stage is there, in a gate: it lives, it has ended, or it has gone (`Stage`). A wait by a pidfd goes by the child's birth, because its number may come back. It's readable once the process has ended. Then a signal still answers 0. After somebody has waited for it, it's ESRCH *(record: `pidfd`)*, though the number may belong to somebody new. **This is what N9 wants for programs.**
 - **It closes at an `execve`.** Its `read` is EINVAL *(record)*.
+- **An end has two changes: it has ended, and it has gone.** If the parent ignores SIGCHLD, both come in one drain. The first one looks at 64 who wait, and the second one is for the kernel's thread (5.7). They stay two, because whoever waits has to see the end before SIGCHLD is told *(record: `pidfd_wakes`)*.
+- **A thread has a stage of its own only if somebody asks for one,** with `PIDFD_THREAD`. The first thread's is its process's, whoever goes on without it *(record: `pidfd_execs`)*.
+- *Built with its models* (`model/exits.rs`). *Tests:* `a_pidfd_is_no_number`, `a_watched_end_is_a_short_hold`, `pidfds_go_with_their_feature`, and the programs `pidfd_open`, `pidfd_wakes`, `pidfd_execs`, `clone pidfd`, `clone3 pidfd`, `clone3pidfdsig` and `first_thread pidfd`.
 
 **It needs a page** for these two gates, who changes them and in which hold. *Model:* `signals`, with a watcher of each. *Tests:* `signalfd4`, `signalfdread`, `clone3pidfdsig`, `clone3signalflight`, `eventfdsignalmatrix`. *Planted:* `ASignalfdReadsItsMakers`, `APidfdIsANumber`, `TheHandlerRunsAndItIsRead`.
 
@@ -1068,7 +1071,7 @@ fn passed(set: &mut Set, now: Ticks) -> u64;
 | **28** | A timer fires on CPU 1 as CPU 2 sets it anew | The old time does nothing. Each setting has a number, and `granted` compares it | Model: `timers` |
 | **29** | `read` of a timerfd as it fires | Each time that passed is counted in one `read` | Model: `timers` |
 | **30** | A signal is taken by a handler, a signalfd and a `rt_sigtimedwait` at the same moment | One of them | Model: `signals` |
-| **31** | A number is used again between `pidfd_open` and its signal (N9) | The descriptor has the old process, for good | Real |
+| **31** | A number is used again between `pidfd_open` and its signal (N9) | The descriptor has the old process, for good | Fake: `a_pidfd_is_no_number` |
 | **32** | Two need memory, and the victim is one of them | One victim, and both waits end | Fake: `two_need_memory_at_once` |
 
 **The models** compile the shipped file by its path, as `families` does: `signals` (`signal/state.rs`, which `model/family.rs` has already), and new ones for `stops`, `epoll` and `timers`. None has more than three threads. Where the orders are too many, a limit on forced switches stands beside it, and each planted mistake is found within it.

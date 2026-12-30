@@ -22,6 +22,8 @@ pub struct Asked {
     pub sets_the_thread_pointer: bool,
     /// It has no handlers, though its parent has some: `CLONE_CLEAR_SIGHAND`. Only `clone3` can say so.
     pub loses_its_handlers: bool,
+    /// Its maker gets a descriptor that stands for it: `CLONE_PIDFD`.
+    pub gives_a_descriptor: bool,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Makes {
@@ -100,7 +102,8 @@ impl Flags {
         if (is_lonely || has_two_folders) && !wrong!(NoTwoFlagsAreRefused) {
             return Err(NotAsked::Refused);
         }
-        let shares = self.0 & !(Self::SAYS_NOTHING | Self::THE_NUMBERS | Self::SETTLS);
+        let shares =
+            self.0 & !(Self::SAYS_NOTHING | Self::THE_NUMBERS | Self::SETTLS | Self::PIDFD);
         let makes = if shares == Self::OF_A_THREAD {
             Makes::Thread
         } else if shares & !(Self::VM | Self::VFORK) == 0 {
@@ -119,6 +122,7 @@ impl Flags {
             clears_the_number: self.has(Self::CHILD_CLEARTID),
             sets_the_thread_pointer: self.has(Self::SETTLS),
             loses_its_handlers: false,
+            gives_a_descriptor: self.has(Self::PIDFD),
         })
     }
     /// Whether one of these is set.
@@ -161,7 +165,7 @@ record! {
     pub struct CloneRecord {
         flags: Word,
         /// Where a descriptor would go that stands for the child: `CLONE_PIDFD`.
-        pidfd: Word,
+        pub pidfd: Word,
         /// The places of its number, in its own memory and in its parent's.
         pub child_tid: Word,
         pub parent_tid: Word,
@@ -263,8 +267,15 @@ impl CloneRecord {
         let loses_its_handlers = raw & Self::CLEAR_SIGHAND != 0;
         // A thread tells nobody when it ends, and a sibling tells its parent what this one does.
         let tells_nobody = at_its_end.is_some() && flags.has(Flags::THREAD | Flags::PARENT);
+        // One would be written over the other *(record: `clone3-pidfd`)*.
+        let has_one_place = flags.has(Flags::PIDFD)
+            && flags.has(Flags::PARENT_SETTID)
+            && self.pidfd == self.parent_tid;
+        let has_one_place = has_one_place && !wrong!(OnePlaceForBothWillDo);
         let keeps_and_loses = loses_its_handlers && flags.has(Flags::SIGHAND);
-        if (is_unknown || tells_nobody || keeps_and_loses) && !wrong!(CloneThreeTakesAnything) {
+        if (is_unknown || tells_nobody || keeps_and_loses || has_one_place)
+            && !wrong!(CloneThreeTakesAnything)
+        {
             return Err(NotAsked::Refused);
         }
         let stack = self.top().ok_or(NotAsked::Refused)?;

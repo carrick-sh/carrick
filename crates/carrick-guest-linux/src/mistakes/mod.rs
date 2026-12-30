@@ -23,6 +23,7 @@ mod memory;
 mod node;
 mod open;
 mod paths;
+mod pidfd;
 mod pipe;
 mod prctl;
 mod proc;
@@ -64,6 +65,7 @@ carrick_wire::mistakes_of!(
     node,
     open,
     paths,
+    pidfd,
     pipe,
     prctl,
     proc,

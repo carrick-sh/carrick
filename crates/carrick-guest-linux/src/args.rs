@@ -21,9 +21,9 @@ use carrick_arch::{Arch, PAGE, Pages, UserVa};
 use carrick_kernel::{Cx, Kill};
 use carrick_linux_abi::{
     Asked, ByteCount, ChildNews, ChildStack, ChildTid, ChosenTid, ChosenTids, CloneRecord,
-    CloneRecordLen, Cpu, CpuMask, Errno, ExitCode, Fd, FdRange, FromAnyArg, FromArg, FutexNumber,
-    Gives, InMemory, Iovec, Many, ParentTid, PollFd, Refusal, Rlimit, RseqArea, RseqCpus,
-    RseqPlace, SigInfo, ToGroup, WaitKind, WaitidBounds, WaitsFor, Word,
+    CloneRecordLen, Cpu, CpuMask, Errno, ExitCode, Fd, FdRange, FdWord, FromAnyArg, FromArg,
+    FutexNumber, Gives, InMemory, Iovec, Many, ParentTid, PollFd, Refusal, Rlimit, RseqArea,
+    RseqCpus, RseqPlace, SigInfo, ToGroup, WaitKind, WaitidBounds, WaitsFor, Word,
 };
 use carrick_mem::{AccessError, Array, Space, Sys, Transfer, UserRange};
 use carrick_sync::{At, Current, Top};
@@ -411,6 +411,7 @@ pub(crate) struct CloneAsked {
     pub(crate) asked: Asked,
     pub(crate) stack: ChildStack,
     pub(crate) parent_tid: Place<ParentTid>,
+    pub(crate) pidfd: Place<FdWord>,
     pub(crate) child_tid: PlaceInTheChild<ChildTid>,
     pub(crate) tls: Arg,
 }
@@ -438,6 +439,7 @@ impl PlaceOfCloneRecord {
             asked,
             stack,
             parent_tid: left_in_memory(record.parent_tid).place(),
+            pidfd: left_in_memory(record.pidfd).place(),
             child_tid: PlaceInTheChild::read([left_in_memory(record.child_tid)]),
             tls: left_in_memory(record.tls),
         })
@@ -766,6 +768,13 @@ impl<T: Record> Place<T> {
         let range = self.whole()?;
         let done = copy(Transfer::new(&cx.space, range), &mut cx.at, &cx.me);
         done.map_err(|why| not_copied(cx, why))
+    }
+}
+impl Place<ParentTid> {
+    /// `clone` has one place for that number and for a descriptor, and no call asks for both.
+    pub(crate) fn for_a_descriptor(&self) -> Place<FdWord> {
+        let (at, what) = (self.at, PhantomData);
+        Place { at, what }
     }
 }
 impl<T> Place<T> {

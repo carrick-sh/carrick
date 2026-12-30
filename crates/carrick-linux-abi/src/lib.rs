@@ -46,6 +46,7 @@ mod open;
 mod owner;
 mod payload;
 mod pid;
+mod pidfd;
 mod prctl;
 mod program;
 mod records;
@@ -104,6 +105,7 @@ pub use pid::{
     ChildTid, Group, ParentTid, Pid, Sees, Session, Tid, ToGroup, WaitKind, WaitOptions,
     WaitidOptions, WaitsFor, Whom,
 };
+pub use pidfd::{PidfdFlags, PidfdSignalFlags};
 pub use prctl::{
     Ambient, AtItsParentsEnd, BrokenMemory, Capabilities, Capability, HugePages, InAnInt, IsIn,
     ItsMemory, Itself, KeepsRights, MceKill, NewCode, NoWayBack, Orphans, SecureBits, TimerSlack,

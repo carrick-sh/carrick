@@ -274,6 +274,11 @@ impl WaitOptions {
     const fn has(self, flag: u32) -> bool {
         self.0 & flag != 0
     }
+    /// The same, and it doesn't wait.
+    #[must_use]
+    pub const fn but_at_once(self) -> WaitOptions {
+        WaitOptions(self.0 | WaitOptions::WNOHANG)
+    }
     /// If nothing is there to tell yet, it says so and doesn't wait.
     pub const fn at_once(self) -> bool {
         self.has(WaitOptions::WNOHANG)

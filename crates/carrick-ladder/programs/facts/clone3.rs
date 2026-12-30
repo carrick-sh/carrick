@@ -59,11 +59,7 @@ pub const PROGRAM: Program = Program::manual(
             })
         },
         Facts {
-            due: Due::Later {
-                slice: Slice(4),
-                until: Until::Slice(5),
-                why: "it asks for `CLONE_PIDFD`, which comes with `pidfd_open`, `waitid` and `pidfd_send_signal`",
-            },
+            due: Due::AlreadyIn(Slice(5)),
             after: After::ends(
                 &[exits(0), exits(1)],
                 "it says what each call has answered, and goes on",

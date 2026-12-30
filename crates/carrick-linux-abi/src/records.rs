@@ -1469,6 +1469,10 @@ impl SaidInfo {
     pub const fn code(&self) -> SigCode {
         SigCode(self.what.code.cast_signed())
     }
+    /// Whether it says that it is of this signal, or of 0 for none.
+    pub fn names(&self, signal: Option<Signal>) -> bool {
+        self.what.signal == signal.map_or(0, |signal| signal.get() as u32)
+    }
 }
 /// What `waitid` says of a child: two parts of a [`SigInfo`], and **no other byte of it**. No page says so.
 /// `tests/records.rs` asks real Linux, on both CPUs.

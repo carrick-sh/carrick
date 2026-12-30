@@ -9,6 +9,7 @@ use super::{
     counter::{Counter, Seen},
     fewer_in_the_model,
     node::{Place, Shown},
+    pidfd::Somebody,
     pipe::{PipeId, Reading, Writing},
     signal, tests_beside, wrong,
 };
@@ -54,6 +55,8 @@ pub(crate) enum What<S: Sys> {
     Writing(Writing<S>),
     /// eventfd(2).
     Counter(Counter<S>),
+    /// pidfd_open(2). Nobody reads or writes there.
+    Somebody(Somebody<S>),
     /// A file in a tree (image or made-up), and its read state.
     File(Place<S>, Reads<S>),
     /// The same for a list of its names. Whoever lists has this place until the names are copied, and whoever seeks waits for that, as
@@ -110,7 +113,8 @@ impl<S: Sys> Pooled for OpenFile<S> {
     /// A stream has a last of its own.
     fn last(&mut self, at: &mut At<'_, Drain>) {
         match &self.what {
-            What::Null(_) | What::Input(_) | What::Output(_) | What::Counter(_) => {}
+            What::Null(_) | What::Input(_) | What::Output(_) => {}
+            What::Counter(_) | What::Somebody(_) => {}
             What::File(..) | What::Folder(..) | What::Place(_) => {}
             What::Reading(end) => end.close(at),
             What::Writing(end) => end.close(at),
@@ -192,7 +196,7 @@ impl<S: Sys> OpenFile<S> {
             | What::Folder(place, _)
             | What::Place(place)
             | What::Null(Some(place)) => return Err(NoInfo::Of(place)),
-            What::Counter(_) => return Err(NoInfo::NobodyKnows),
+            What::Counter(_) | What::Somebody(_) => return Err(NoInfo::NobodyKnows),
         })
     }
     /// What poll(2) finds now, whether or not anybody has asked for it.
@@ -209,6 +213,7 @@ impl<S: Sys> OpenFile<S> {
             What::Reading(end) => end.look(at),
             What::Writing(end) => end.look(at),
             What::Counter(counter) => found_of(counter.look(at)),
+            What::Somebody(one) => one.look(at),
         }
     }
 }

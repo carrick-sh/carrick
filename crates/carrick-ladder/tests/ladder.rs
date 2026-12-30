@@ -708,6 +708,8 @@ fn silences(call: Call, args: [u64; 3]) -> bool {
         Call::Ioctl => Control::from_arg(second.into()).is_some(),
         // None of its descriptors is a folder.
         Call::Getdents64 | Call::Fadvise64 => false,
+        // None of its descriptors stands for a process, and it has no use for one that would.
+        Call::PidfdOpen | Call::PidfdSendSignal => false,
         // They change nothing either. None of its descriptors has places, but for the null device, and that is always at 0.
         Call::Lseek | Call::Pread64 => false,
         // None of them is a folder.
@@ -781,8 +783,6 @@ fn silences(call: Call, args: [u64; 3]) -> bool {
         | Call::EpollPwait2
         | Call::Signalfd
         | Call::Signalfd4
-        | Call::PidfdOpen
-        | Call::PidfdSendSignal
         | Call::Alarm
         | Call::Setitimer
         | Call::Getitimer

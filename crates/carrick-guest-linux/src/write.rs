@@ -145,7 +145,7 @@ fn send_all<S: Sys>(
                 }
             });
         }
-        What::File(_, crate::descriptors::Reads::Text(_)) => {
+        What::File(_, crate::descriptors::Reads::Text(_)) | What::Somebody(_) => {
             return Err(Errno::EINVAL.into());
         }
         // None of these is ever open for writing, or gets here.

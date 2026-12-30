@@ -192,6 +192,8 @@ fn what_a_record_asks_for() {
     const STACK: u64 = 0x7000_0000;
     // The places of the fields.
     const FLAGS: usize = 0;
+    const DESCRIPTOR: usize = 1;
+    const ITS_NUMBER: usize = 3;
     const ENDS: usize = 4;
     const AT: usize = 5;
     const SIZE: usize = 6;
@@ -242,6 +244,20 @@ fn what_a_record_asks_for() {
         (&[(FLAGS, NEWNS)], Err(UNWRITTEN)),
         (&[(FLAGS, NEWNS | FS)], Err(REFUSED)),
         (&[(FLAGS, SIGHAND)], Err(REFUSED)),
+        // Both go somewhere else, or it's a mistake, also if nobody has said where.
+        (&[(FLAGS, PIDFD | PARENT_SETTID)], Err(REFUSED)),
+        (
+            &[
+                (FLAGS, PIDFD | PARENT_SETTID),
+                (DESCRIPTOR, 8),
+                (ITS_NUMBER, 8),
+            ],
+            Err(REFUSED),
+        ),
+        (
+            &[(FLAGS, PIDFD | PARENT_SETTID), (DESCRIPTOR, 8)],
+            Ok((copy, false, None)),
+        ),
         // A stack has both, and all of it is where a program can have something.
         (&[(AT, STACK)], Err(REFUSED)),
         (&[(SIZE, 1)], Err(REFUSED)),
