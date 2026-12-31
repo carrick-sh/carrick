@@ -5,6 +5,12 @@ carrick_wire::mistakes! {
         says "the program goes to 0xffff800000000000"];
     /// A program adds 2^64 - 1 to an eventfd's number, and doesn't hear that nobody can.
     AllOnesCanBeAdded => ["carrick-linux-abi what_is_in_an_eventfd" says "all ones"];
+    /// `pidfd_open` takes a flag that nobody has given a meaning.
+    PidfdOpenTakesAnyFlag => ["carrick-linux-abi what_pidfd_open_takes" says "0x1"];
+    /// Two flags that each say who gets the signal, or one that nobody knows.
+    PidfdSendSignalTakesAnyFlag => ["carrick-linux-abi what_pidfd_send_signal_takes" says "0x3"];
+    /// The number of a child and its descriptor go to the same place, and the second one is written over the first.
+    OnePlaceForBothWillDo => ["carrick-linux-abi what_a_record_asks_for" says "[(0, 101000)]"];
     /// `signalfd4` takes a flag that nobody has given a meaning.
     SignalfdTakesAnyFlag => ["carrick-linux-abi what_signalfd4_takes" says "0x1"];
     /// A signal comes from `sigqueue`, and whoever reads it from a signalfd doesn't hear its value.

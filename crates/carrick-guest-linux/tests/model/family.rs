@@ -146,7 +146,7 @@ impl<S: Sys> Pooled for Its<S> {
 
 pub fn add<S: Sys>(kinds: &mut Kinds<S>, at: &mut At<'_, Top>) -> Result<(), TakeError> {
     let kin = Kin {
-        families: Families::new(),
+        families: Families::new(kinds.rests()),
         threads: Locked::new(Nothing),
         roles: Pool::new::<S>(),
     };
