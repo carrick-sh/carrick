@@ -47,7 +47,7 @@ impl<S: Sys> Somebody<S> {
         &'a self,
         me: &Current<'a, S>,
         counts: PollEvents,
-    ) -> Option<impl Watched<S> + 'a> {
+    ) -> Option<impl Watched<S> + use<'a, S>> {
         let counts = Stage {
             has_ended: counts.has(PollEvent::IN)
                 || (counts.has(PollEvent::RDNORM) && !wrong!(ARarerWordForAnEndIsForgotten)),

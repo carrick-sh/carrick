@@ -1,0 +1,41 @@
+{
+  "program": "forksigwalk",
+  "arch": "aarch64",
+  "program_sha256": "0409a3116a1694af7ed23977043e353c611e00b9cff92468e9e4e703de4372cf",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 84,
+  "stdout_sha256": "a43919185792dc6046b87c6ef988acb0a957eefb1032f7f56191c48624ae35ae",
+  "stdout": "heap_list_intact=true\nglobal_list_intact=true\nwait_status_ok=true\nsigusr1_seen=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "aaa8e579fd8a08e0059645b1055d6165f6fb4008371c49bb969b942b9a1ad011",
+    "noticed": [
+      64,
+      73,
+      129,
+      134,
+      172,
+      220,
+      222,
+      226,
+      260
+    ],
+    "unnoticed": [
+      96,
+      132,
+      135,
+      214,
+      215
+    ]
+  }
+}

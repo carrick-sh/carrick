@@ -3,6 +3,7 @@ use crate::{
     LinuxRegs,
     about::{self, About, OfTheMemory},
     bell::Bell,
+    counter::Counters,
     descriptors::{Closing, OpenFile},
     door,
     epoll::{self, Sets},
@@ -45,6 +46,7 @@ pub struct Linux<S: Sys> {
     pub(crate) news: Pool<News<S>>,
     futexes: Futexes<S>,
     pub(crate) sets: Lookouts<Sets, S>,
+    pub(crate) counters: Counters<S>,
 }
 impl<S: Sys> Linux<S> {
     /// On a stack frame of its own: its parts are there beside the whole of it, and [`Kinds::link`] has the whole once more.
@@ -56,6 +58,7 @@ impl<S: Sys> Linux<S> {
             Futexes::new(kinds, at)?,
             Pool::listed::<S, _>(at)?,
             epoll::all_sets(kinds, at)?,
+            Counters::new(kinds.rests()),
             Self::keeps_families(kinds, at)?,
         ))
     }
@@ -70,12 +73,14 @@ impl<S: Sys> Linux<S> {
         futexes: Futexes<S>,
         bells: Pool<Bell<S>>,
         sets: Lookouts<Sets, S>,
+        counters: Counters<S>,
         families: &'static Families<S>,
     ) -> Self {
         Linux {
             bells,
             futexes,
             sets,
+            counters,
             families,
             threads: Pool::new::<S>(),
             processes: Pool::new::<S>(),

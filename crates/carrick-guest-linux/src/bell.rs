@@ -234,7 +234,7 @@ impl<S: Sys> Bell<S> {
     pub(crate) fn watch<'a>(
         &'a self,
         me: &Current<'a, S>,
-    ) -> Watch<'a, impl State + 'a, ObjectL, S> {
+    ) -> Watch<'a, impl State + use<'a, S>, ObjectL, S> {
         Watch::new(&self.due, me, Does::Looks)
     }
     /// Its last descriptor has gone, and nobody can read it any more. The clock would keep it until its time comes.
