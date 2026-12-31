@@ -30,6 +30,12 @@ carrick_wire::mistakes! {
     /// A thread that stands hears only a kill, and never that it may go on.
     WhoeverStandsIsDeaf => ["carrick-kernel model::halts::ships::two_halts_and_an_end_between"
         says "a thread sleeps for ever"];
+    /// A thread counts itself, and writes down where it came in only as it goes to sleep. Whoever hears meanwhile that all stand finds it running.
+    WhereItStandsComesWithTheSleep => ["carrick-kernel model::halts::ships::two_halts_and_an_end_between"
+        says "a thread stands, and nobody can say where"];
+    /// A thread goes on after a halt, and leaves its place written down. Its next sleep shows the call in which it once stood.
+    WhereItStoodStays => ["carrick-kernel model::halts::ships::two_halts_and_an_end_between"
+        says "a program runs, and it still says where it stood"];
     /// A thread looks, and takes its alert back only then. If the halt has ended in between, that was the alert that said so.
     LooksBeforeItTakes => ["carrick-kernel model::halts::ships::two_halts_and_an_end_between"
         says "a thread sleeps for ever"];
