@@ -59,6 +59,9 @@ mod x86 {
         fn call_words(&self) -> (u64, [u64; 6]) {
             (0, [0; 6])
         }
+        fn mark(&self) -> Mark {
+            Mark::of(&[])
+        }
     }
     impl PteFormat for Pte {
         fn encode(_: Entry) -> u64 {
