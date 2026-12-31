@@ -65,13 +65,14 @@ pub enum Until {
 ///
 /// Slice 4 also counts how much CPU time a process has used. Then `prlimit64` has to hold a limit on that. Until then such a limit is
 /// refused if somebody could reach it, so `prlimit64-each` sets one that nobody can. Ask real Linux about one that is reached.
-pub static SLICES: LazyLock<[Early; 5]> = LazyLock::new(|| {
+pub static SLICES: LazyLock<[Early; 6]> = LazyLock::new(|| {
     let all = [
         (3, Image::Yardstick),
         (3, Image::Official(Official::Debian)),
         (3, Image::Official(Official::Alpine)),
         (4, Image::Small),
         (5, Image::Small),
+        (6, Image::Small),
     ];
     all.map(|(slice, image)| Early::from_the_facts(slice, image))
 });

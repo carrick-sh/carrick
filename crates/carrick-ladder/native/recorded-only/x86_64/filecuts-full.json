@@ -1,0 +1,41 @@
+{
+  "program": "filecuts",
+  "arch": "x86_64",
+  "program_sha256": "d18a0f65a868f193f0791766ca9a55addd09b4abc1a9094b4c638ad254dcc2a2",
+  "args": [
+    "full"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 741,
+  "stdout_sha256": "2aca1a0e1afa2fe0e55a03d70b757c8fe0c2c3706d9d9fa4e0011329cab9829d",
+  "stdout": "an empty tree:\n  a block has 4096\n  blocks 16384\n  free 16384\na file gets two pages, and nobody writes 0\n  a block has 4096\n  blocks 16384\n  free 16384\nanother one takes all there is:\n  the last write says 61440\n  all together 67108864\n  the next one -28\n  a block has 4096\n  blocks 16384\n  free 0\nnow there is no room:\n  a byte in a page that is there 1\n  a byte in the hole -28\n  a read of the hole 0\n  who reads it in memory gets the signal 7\n  who writes there 7\n  a new file without a byte 1\n  the hole gets longer 0\nthe large file gives one page back 0\n  a byte in the hole 1\n  and in its next page -28\nthe large file has gone:\n  a block has 4096\n  blocks 16384\n  free 16383\n  who writes into the hole gets the signal 0\n  there is 121\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "731df34799b914024fee58dab7eef83e569cf60e65f138cb00b717a1f88f1d17",
+    "noticed": [
+      1,
+      3,
+      9,
+      17,
+      18,
+      56,
+      61,
+      77,
+      137,
+      157,
+      257,
+      263
+    ],
+    "unnoticed": []
+  }
+}

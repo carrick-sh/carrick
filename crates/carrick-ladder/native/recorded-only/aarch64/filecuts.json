@@ -1,0 +1,39 @@
+{
+  "program": "filecuts",
+  "arch": "aarch64",
+  "program_sha256": "65a1430912c1faf6be7a12a4298c8627a902341be56c856cff33fa5212ffdf5b",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 764,
+  "stdout_sha256": "d076104e9d0853828349c3de6ca4fdb1f95370e02fc8b5c05579ade2b9bdf010",
+  "stdout": "a file of three pages, mapped for this program alone. It writes into the first two:\n  it finds aMa\nthe file gets 200 bytes 0\n  it finds a--\n  a child from before finds a--\n  who reads its own copy gets the signal 7\n  who writes there 7\n  who reads where it had none 7\n  in the last page its own byte is 77\n  and behind the end 97\nthe file gets three pages again 0\n  it finds a00\n  and the child a00\n  its own byte is 77\n  and behind the old end 97\n  the file has there 0\nthe same, but shared:\n  it finds aaa\nthe file gets 200 bytes 0\n  it finds a--\n  who reads behind the last page gets the signal 7\n  who writes there 7\n  in the last page, behind the end, is 0\n  a read there says -1000\none byte is written two pages on 1\n  it finds a0x\n  behind the old end is 0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "a5966f44202161a2eb19c4c2358c05f9af0d495a511db127bd7540ec579b5ea4",
+    "noticed": [
+      35,
+      46,
+      56,
+      57,
+      59,
+      63,
+      64,
+      67,
+      68,
+      167,
+      220,
+      222,
+      260
+    ],
+    "unnoticed": []
+  }
+}
