@@ -420,19 +420,23 @@ impl Stumbles {
         ran
     }
     /// A process that isn't the first one has lost its life or a call. Or it has written less than it wanted, and somebody may
-    /// wait for the rest.
+    /// wait for the rest. The first one can do that to a child only with a signal: that comes, and what it was to say is missing.
     fn lost_a_child(&self) -> bool {
         let does_a_part = |doing| match doing {
             Doing::Call(number) => without_memory(call(number)).contains(&Came::Part),
             Doing::Begins | Doing::Command | Doing::Fault | Doing::Leaves => false,
         };
+        let sends = |doing| match doing {
+            Doing::Call(number) => matches!(call(number), Call::PidfdSendSignal),
+            Doing::Begins | Doing::Command | Doing::Fault | Doing::Leaves => false,
+        };
         let is_lost = |note: Note| match note.what {
-            Noted::Ended | Noted::NoFrame | Noted::Refused => true,
-            Noted::Answered => does_a_part(note.doing),
+            Noted::Ended | Noted::NoFrame | Noted::Refused => note.who > 1,
+            Noted::Answered => does_a_part(note.doing) && (note.who > 1 || sends(note.doing)),
             Noted::Stumbled | Noted::NoPage | Noted::EndedBefore | Noted::Queued => false,
         };
         let mut notes = self.test().notes();
-        notes.any(|note| note.who > 1 && is_lost(note))
+        notes.any(is_lost)
     }
     /// Kills it at that place, just before a thread would wait there. The thread goes on only once it has been killed.
     fn kills(&mut self, program: &Program, place: Place) -> Result<(), String> {

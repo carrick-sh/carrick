@@ -966,7 +966,7 @@ Programs built with musl also call `fork`, `pipe` and `tkill` on x86-64, which t
 | `terminals` | Terminals, and pairs of them that a program makes itself |  |  |  | `/dev/ptmx`, `/dev/pts`, `/dev/tty`, `/dev/tty0` |
 | `epoll` | Waiting for many descriptors with epoll |  | `epoll_ctl`, `epoll_pwait`, `epoll_create1`, `epoll_pwait2`, `epoll_create`, `epoll_wait` | `IORING_OP_EPOLL_CTL`, `IORING_OP_EPOLL_WAIT` in `io_uring_enter`: open |  |
 | `event-fds` | Counters, signals and timers that are descriptors |  | `timerfd_create`, `timerfd_settime`, `timerfd_gettime`, `signalfd4`, `eventfd2`, `signalfd`, `eventfd` |  |  |
-| `pidfds` | Processes as descriptors |  | `pidfd_send_signal`, `pidfd_open`, `pidfd_getfd` | `CLONE_PIDFD` in `clone`: open; `CLONE_PIDFD` in `clone3`: open; `P_PIDFD` in `waitid`: open; `P_PIDFD` in `io_uring_enter`: open |  |
+| `pidfds` | Processes as descriptors |  | `pidfd_send_signal`, `pidfd_open`, `pidfd_getfd` | `CLONE_PIDFD` in `clone`: EINVAL; `CLONE_PIDFD` in `clone3`: EINVAL; `P_PIDFD` in `waitid`: EINVAL; `P_PIDFD` in `io_uring_enter`: open |  |
 | `inotify` | News of changed files |  | `inotify_add_watch`, `inotify_rm_watch`, `inotify_init1`, `inotify_init` |  | `/proc/sys/fs/inotify` |
 | `file-locks` | Locks on files, whole or in part |  | `flock` | `F_GETLK`, `F_SETLK`, `F_SETLKW`, `F_OFD_GETLK`, `F_OFD_SETLK`, `F_OFD_SETLKW` in `fcntl`: EINVAL | `/proc/locks` |
 | `file-handles` | Files by a handle instead of a name |  | `name_to_handle_at`, `open_by_handle_at` |  |  |
