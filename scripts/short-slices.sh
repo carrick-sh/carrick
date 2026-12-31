@@ -48,6 +48,10 @@ old_alarm=threads::an_old_alarm_before_a_sleepers_time
 in_a_debt=debts::a_slice_ends_in_the_middle_of_a_debt
 # It counts how often a CPU looks at the time that a process has used, and that is a third of a slice apart at least.
 few_looks=work::a_second_takes_few_looks
+# In these the way out to a program takes 50 us or more. A slice has to be longer than that, or it's always over before the program begins. It's 3 ms
+# on a real CPU, however slow that is.
+way_out="turns::a_turn_isnt_over_before_the_program_has_begun turns::a_slow_way_out_is_no_turn
+turns::whoever_waits_has_the_next_turn turns::a_call_lets_in_whoever_waits turns::a_brake_hides_no_earlier_time"
 
 said=$(mktemp)
 clock_log=$(mktemp)
@@ -57,13 +61,15 @@ red=0
 cargo test --locked --no-fail-fast -p carrick-guest-linux --lib || red=1
 set --
 for file in $files; do set -- "$@" --test "$file"; done
+skip_way_out=
+for test in $way_out; do skip_way_out="$skip_way_out --skip $test"; done
 round=0
 while [ "$round" -lt "$rounds" ]; do
     round=$((round + 1))
     cargo test --locked --no-fail-fast -p carrick-ladder "$@" \
         -- --exact --skip "$one_real" --skip "$other_real" \
         --skip "$never_early" --skip "$so_many" --skip "$whole" \
-        --skip "$old_alarm" --skip "$in_a_debt" --skip "$few_looks" ||
+        --skip "$old_alarm" --skip "$in_a_debt" --skip "$few_looks" $skip_way_out ||
         { echo "round $round of $rounds is red" >&2; red=1; }
 done
 if [ ! -s "$clock_log" ]; then
@@ -89,5 +95,6 @@ fails fake_linux "$whole" "each turn gets a fair share"
 fails fake_linux "$old_alarm" "when an alarm rang"
 fails fake_linux "$in_a_debt" "alarms at the end of a slice"
 fails fake_linux "$few_looks" "too early"
+for test in $way_out; do fails fake_linux "$test" "no program ever begins"; done
 [ "$red" = 0 ] || { echo "red: see above" >&2; exit 1; }
 echo "all of these tests do without a slice, and the named ones measure one"

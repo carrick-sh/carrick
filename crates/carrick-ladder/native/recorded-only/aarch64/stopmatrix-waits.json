@@ -1,7 +1,7 @@
 {
   "program": "stopmatrix",
   "arch": "aarch64",
-  "program_sha256": "77aa1b6e73ab5d050a1c202e1aa9a1a1d2197540a6ad66e5e4c88fe92d5eb583",
+  "program_sha256": "c96d03a3d7705aece3849a4b3d51a9ef81bff601a8c6243872254fb3320d14c7",
   "args": [
     "waits"
   ],
@@ -21,7 +21,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "54e2a7e9eaa440a69442dc9d37fcb8b65854bef8750c546810e9e5ac8123cd56",
+    "by_sha256": "8b7aed0a0a5e6da5f3a475460d0561361c42f777fe6d099d0461fd13f1d6bd3c",
     "noticed": [
       20,
       21,
