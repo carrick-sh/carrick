@@ -71,7 +71,7 @@ impl Caught {
     }
     /// If it has ended before its time, nobody waits for it in vain.
     #[track_caller]
-    fn is_there(&self) {
+    pub fn is_there(&self) {
         // First whether it has gone, or it could say something and go in between.
         if has_gone(self.id) && self.said().is_none() {
             stop(b"  the child has gone, and its call hasn't come back: ", 0)
@@ -93,7 +93,11 @@ impl Caught {
             }
             match its {
                 Ok(Some(call)) if call == self.call || call == RESTART_SYSCALL => Some(true),
-                Ok(_) => None,
+                // It's awake, or it will never say anything again.
+                Ok(_) => {
+                    self.is_there();
+                    None
+                }
                 Err(why) => stop(b"  nobody says where the child is: ", why),
             }
         })
