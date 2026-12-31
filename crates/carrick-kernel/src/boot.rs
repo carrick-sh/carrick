@@ -10,9 +10,9 @@ use crate::{
     job::Job,
     random::Random,
     sched::{
-        CpuSet, Desk, Lengths, Moved, OfEachCpu, Real, RunQueue, SLICE, allowed, cpus, give_way,
-        hurry, inherits, last_usage, leaves, may_run, out_if_alone, prepare, restrict, restrict_me,
-        runs_here, sets_goal, usage, usage_here, usage_of,
+        CpuSet, Desk, Lengths, Moved, OfEachCpu, Real, RunQueue, SLICE, Where, allowed, cpus,
+        give_way, hurry, inherits, last_usage, leaves, may_run, out_if_alone, prepare, restrict,
+        restrict_me, runs_here, sets_goal, usage, usage_here, usage_of,
     },
     shown::Rests,
     time::Times,
@@ -193,7 +193,7 @@ pub(crate) struct Scheduler<S: Sys> {
     pub(crate) may_run: fn(Ref<Thread<S>>),
     /// The stack of a thread that nobody has ever started.
     pub(crate) unused_stack: fn(&S::Seat) -> Option<KernelStack>,
-    pub(crate) give_way: fn(&mut At<'_, ChangeL>),
+    pub(crate) give_way: fn(&mut At<'_, ChangeL>, Where),
     pub(crate) cpus: fn(&mut At<'_, Top>) -> CpuSet,
     /// A new thread, that nobody can see yet, may run where its maker may.
     pub(crate) inherits: fn(&S::Seat, &S::Seat, &mut At<'_, Drain>),
