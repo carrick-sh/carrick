@@ -1453,10 +1453,10 @@ pub fn limit_of(test: &str, usual: Duration) -> Duration {
 /// The ones that take a quarter of a minute or more: what two runs took on average (#4994). A part that gets two of the first few
 /// ends last. The runner says how long they take now. An old number only makes the parts less even.
 pub const SLOW: &[Slow] = &[
-    slow("carrick-ladder memory_may_run_out_anywhere", 133),
     slow("carrick-ladder two_parents_end_at_the_same_moment", 70),
     slow("carrick-ladder somebody_elses_crate", 66),
     slow("carrick-ladder programs_from_the_manuals", 58),
+    slow("carrick-ladder memory_may_run_out_anywhere", 49),
     slow("carrick-sync model::threads::many::wake_one", 48),
     slow(
         "carrick-ladder every_form_of_every_program::as_process_1",
@@ -1470,7 +1470,6 @@ pub const SLOW: &[Slow] = &[
         38,
     ),
     slow("carrick-ladder a_container_ends_as_a_process_forks", 36),
-    slow("carrick-ladder every_wait_may_take_a_while", 36),
     slow("carrick-ladder rows::what_is_gone_costs_nothing", 31),
     slow("carrick-ladder a_changed_kernel_is_built_again", 30),
     slow("carrick-ladder rows::a_fork_gives_back_every_frame", 29),
@@ -1483,6 +1482,7 @@ pub const SLOW: &[Slow] = &[
     slow("carrick-soft-x86 a_panic_in_a_store_into_code", 19),
     slow("carrick-sync model::threads::many::kill", 19),
     slow("carrick link::tests::each_answer_comes_once_and_whole", 17),
+    slow("carrick-ladder every_wait_may_take_a_while", 17),
     slow("carrick reactor::tests::nothing_is_left_lying", 16),
     slow("carrick-ladder a_mask_is_remembered", 15),
 ];
