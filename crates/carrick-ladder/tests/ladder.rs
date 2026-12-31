@@ -711,7 +711,7 @@ fn silences(call: Call, args: [u64; 3]) -> bool {
         // It has no heap to lose. And without flags, which are never passed here, nothing is mapped.
         Call::Brk | Call::Mmap => false,
         // There is nobody else to add something, so a `read` of it could wait for ever, and a `write` too.
-        Call::Eventfd | Call::Eventfd2 => true,
+        Call::Eventfd | Call::Eventfd2 | Call::Signalfd | Call::Signalfd4 => true,
         // Nobody gives them a time here, so one that finds nothing would sleep for ever.
         Call::Select | Call::Pselect6 => true,
         // They change nothing that the program needs: 0 is the null device, so `read` brings no bytes.
@@ -737,6 +737,10 @@ fn silences(call: Call, args: [u64; 3]) -> bool {
         Call::Ioctl => Control::from_arg(second.into()).is_some(),
         // None of its descriptors is a folder.
         Call::Getdents64 | Call::Fadvise64 => false,
+        // It could have one for itself, and `poll` without a time waits there for ever: nobody ends it but itself.
+        Call::PidfdOpen => true,
+        // So none of its descriptors stands for a process.
+        Call::PidfdSendSignal => false,
         // They change nothing either. None of its descriptors has places, but for the null device, and that is always at 0.
         Call::Lseek | Call::Pread64 => false,
         // None of them is a folder.
@@ -814,14 +818,7 @@ fn silences(call: Call, args: [u64; 3]) -> bool {
         | Call::EpollWait
         | Call::EpollPwait => false,
         // Nobody has written these yet, but they have their places (SLICE5.md, 5.F). Whoever writes one says above what it does.
-        Call::EpollPwait2
-        | Call::Signalfd
-        | Call::Signalfd4
-        | Call::PidfdOpen
-        | Call::PidfdSendSignal
-        | Call::TimerfdCreate
-        | Call::TimerfdSettime
-        | Call::TimerfdGettime => {
+        Call::EpollPwait2 | Call::TimerfdCreate | Call::TimerfdSettime | Call::TimerfdGettime => {
             assert!(
                 !facts::calls().any(|works| works.call == call),
                 "{call:?} works now, so say here whether it takes something that the program needs"

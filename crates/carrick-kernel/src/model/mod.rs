@@ -30,6 +30,7 @@
 //! | a process that begins empty inside a container, beside a kill of its maker or of itself, and the container's end (#5219) | `inside.rs` |
 //! | the one place that picks who ends when memory runs out, before its code (#4980) | `picks.rs` |
 //! | a memory that ends with all that have it, beside a child that joins it, an `execve` out of it, and threads that were killed long ago (#4980) | `ends.rs` |
+//! | more are due at a CPU's clock than one hold lets go (#5400) | `rests.rs` |
 //! | a page that comes back into its CPU's pocket, beside somebody who wants memory (#5401) | `pockets.rs` |
 //! | threads that have to stand still: two halts, one that comes or goes meanwhile, a kill (`SLICE5.md` 5.5) | `halts.rs` |
 //! | something that is watched, beside whoever takes it, a second one, and every kind of end (`SLICE5.md` 5.7) | `lookouts.rs` |
@@ -116,6 +117,10 @@ mod marked;
 #[cfg(test)]
 mod memory;
 #[cfg(test)]
+#[path = "../../../carrick-guest-linux/src/news.rs"]
+#[expect(dead_code, reason = "no scenario watches for a signal")]
+mod news;
+#[cfg(test)]
 mod picks;
 #[cfg(test)]
 mod pieces;
@@ -144,6 +149,8 @@ pub mod platform;
 #[cfg(test)]
 mod pockets;
 #[cfg(test)]
+mod rests;
+#[cfg(test)]
 mod shown;
 #[cfg(test)]
 #[path = "../../../carrick-guest-linux/src/signal/state.rs"]
@@ -169,7 +176,7 @@ mod worked;
 #[cfg(test)]
 use {
     instead::{fewer_in_the_model, tests_beside, wrong},
-    linux_family::{Member, Remains},
+    linux_family::{Member, ProcSyscall, Remains},
 };
 /// How long a program's first stack is. No order depends on it.
 #[cfg(test)]

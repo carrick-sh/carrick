@@ -6,7 +6,7 @@
 use crate::Arg;
 use carrick_arch::{Arch, Cause, ReadsId, UserFault, UserRegs, UserVa};
 use carrick_elf::Machine;
-use carrick_kernel::Trouble;
+use carrick_kernel::{Trouble, WaitingIn};
 use carrick_linux_abi::{
     Answer, Call, ChildStack, ChosenStack, Cpu, CpuCan, Errno, Feature, FpsimdOffset, FrameBuf,
     FramePlaces, FrameView, LastFault, RegVal, SegmentBase, SigCode, SigInfo, SigStack, Signal,
@@ -152,6 +152,26 @@ pub struct SigreturnFailed {
     pub addr: Word,
 }
 
+/// What Linux shows of a thread that has stopped in the middle of a call. Its two CPUs differ there *(record: `proc_syscall-stopped`)*.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StoppedInACall {
+    /// The call and its arguments, as if it only waited: x86-64.
+    ShowsTheCall,
+    /// Only its stack and where it is, as if it was in no call: arm64.
+    ShowsNoCall,
+}
+impl StoppedInACall {
+    /// What there is to show of a thread that stands.
+    pub(crate) fn shows(self, its: WaitingIn) -> WaitingIn {
+        match (self, its) {
+            (StoppedInACall::ShowsNoCall, WaitingIn::Call { sp, pc, .. }) => {
+                WaitingIn::Other { sp, pc }
+            }
+            (StoppedInACall::ShowsNoCall, WaitingIn::Other { .. })
+            | (StoppedInACall::ShowsTheCall, _) => its,
+        }
+    }
+}
 pub trait LinuxRegs: UserRegs + Clone {
     /// What else Linux does in a way of its own here.
     type Cpu: Cpu;
@@ -163,6 +183,8 @@ pub trait LinuxRegs: UserRegs + Clone {
     const MACHINE: Machine;
     /// What Linux calls this CPU, in `AT_PLATFORM` and in uname(2).
     const PLATFORM: &'static CStr;
+    /// What `/proc/<pid>/syscall` says of a thread that has stopped in the middle of a call.
+    const STOPPED_IN_A_CALL: StoppedInACall;
     /// What a program is told that this CPU can do. Whoever asks the CPU itself hears the same.
     fn can() -> CpuCan;
     /// The program asks the CPU. If Linux answers for it, the program has its answer now and goes on. On x86-64 `CPUID`
@@ -442,6 +464,7 @@ mod x86_impl {
         type CanLoad = MxcsrBits;
         const MACHINE: Machine = Machine::X86_64;
         const PLATFORM: &'static CStr = c"x86_64";
+        const STOPPED_IN_A_CALL: StoppedInACall = StoppedInACall::ShowsTheCall;
         fn can() -> CpuCan {
             #[cfg(target_arch = "x86_64")]
             return CpuCan {
@@ -710,6 +733,7 @@ mod arm64_impl {
         type CanLoad = ();
         const MACHINE: Machine = Machine::AARCH64;
         const PLATFORM: &'static CStr = c"aarch64";
+        const STOPPED_IN_A_CALL: StoppedInACall = StoppedInACall::ShowsNoCall;
         fn can() -> CpuCan {
             carrick_linux_abi::arm64_can()
         }

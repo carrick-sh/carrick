@@ -1,7 +1,7 @@
 {
   "program": "epollstopcont",
   "arch": "x86_64",
-  "program_sha256": "4feb04b5be00e06cdaa938e29e7fcf9965241d74acc6b009b77989579ad2e572",
+  "program_sha256": "098b3364baeeab4b376b0d0798936a8041820e92eaafd5657401f7f89b1161fa",
   "kernel": "7.0.0-1020-azure",
   "taken": {
     "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
@@ -18,7 +18,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "eb1b9c9c3f5194bad7ca9b83168c68e9299326105a9e84fd3e8359ca4ff17903",
+    "by_sha256": "f03b2748e726fb4dbcc270ccf3476d1ab101435bf2e372bac8adabbb21674fd0",
     "noticed": [
       0,
       1,

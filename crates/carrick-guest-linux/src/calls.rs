@@ -4,7 +4,7 @@ extern crate std;
 
 use crate::{
     Arg, Base, Begins, FrameInputs, Linux, LinuxRegs, Mistake, RestoreVectors, SigreturnFailed,
-    SigreturnRead, SigreturnReady, SigreturnStage, SigreturnStep,
+    SigreturnRead, SigreturnReady, SigreturnStage, SigreturnStep, StoppedInACall,
 };
 use carrick_arch::{Arch, UserVa};
 use carrick_elf::*;
@@ -55,6 +55,7 @@ impl LinuxRegs for FakeRegs {
     type CanLoad = MxcsrBits;
     const MACHINE: Machine = Machine::X86_64;
     const PLATFORM: &'static CStr = c"fake";
+    const STOPPED_IN_A_CALL: StoppedInACall = StoppedInACall::ShowsTheCall;
     fn can() -> CpuCan {
         CpuCan {
             first: None,
@@ -903,6 +904,47 @@ fn locks_go_with_their_feature() {
         let table = Feature::FileLocks.entry().flags;
         assert_eq!(table.len(), LOCKS.len());
         assert!(table.iter().all(|flag| flag.refusal == Some(Errno::EINVAL)));
+        stop(host)
+    })
+}
+
+/// Without them, whatever would give or take such a descriptor doesn't know the flag. That is no gap in carrick.
+#[test]
+fn pidfds_go_with_their_feature() {
+    alone("calls::pidfds_go_with_their_feature", || {
+        let mut host = boot();
+        const CLONE_PIDFD: u32 = 0x1000;
+        const SIGCHLD: u32 = 17;
+        const P_PIDFD: u32 = 3;
+        const WEXITED: u32 = 4;
+        const CLOSED: u32 = 99;
+        // Nobody says where the descriptor goes.
+        let record = [CLONE_PIDFD, 0, 0, 0, SIGCHLD, 0, 0, 0, 0, 0, 0].map(u64::from);
+        let steps = [
+            call(SYS_CLONE, [CLONE_PIDFD | SIGCHLD, 0, 0, 0]),
+            call(SYS_CLONE3, [DATA, 88]),
+            call(SYS_WAITID, [P_PIDFD, CLOSED, 0, WEXITED]),
+        ];
+        let without = Features::without([Feature::PidFds]).unwrap();
+        let nothing = no(Errno::EINVAL);
+        // A child's registers already have its 0 when the place turns out to be nowhere.
+        let with = [0, no(Errno::EFAULT), 0, no(Errno::EFAULT), no(Errno::EBADF)];
+        for (job, features, want) in [
+            (1, Features::default(), &with[..]),
+            (2, without, &[nothing; 3]),
+        ] {
+            let program = program_with(features, &steps, bytes_of(&record));
+            let (_, answers) = runs(&mut host, job, &program);
+            assert_eq!(answers, want, "with pidfds, and without pidfds")
+        }
+        let table = Feature::PidFds.entry().flags;
+        let ours = table.iter().filter(|flag| flag.call != "io_uring_enter");
+        assert!(
+            ours.into_iter()
+                .all(|flag| flag.refusal == Some(Errno::EINVAL))
+        );
+        let counted = host.counts()[Count::UnknownCall as usize];
+        assert_eq!(counted, 0, "gaps in carrick");
         stop(host)
     })
 }

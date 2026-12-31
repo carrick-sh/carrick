@@ -1,0 +1,41 @@
+{
+  "program": "cloneexithandled",
+  "arch": "x86_64",
+  "program_sha256": "13af296bff45e326deb4d3df384e541a9b42a98508776c227b9296935bfa95b1",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 40,
+  "stdout_sha256": "df05d664cd960310bd248e4ae8bed0a324b77d1ceed6a1d69ca5e478336a2e0c",
+  "stdout": "install_ok=true\nhits=24\nreaped_all=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "e3f8b7e428a4869980ba24805385d863f66b867c4c5e19327b4be43bd5d9cdf8",
+    "noticed": [
+      1,
+      7,
+      9,
+      10,
+      13,
+      14,
+      56,
+      61,
+      130,
+      158
+    ],
+    "unnoticed": [
+      11,
+      12,
+      131,
+      218
+    ]
+  }
+}
