@@ -308,9 +308,13 @@ fn watchable<S: Sys>(file: &OpenFile<S>) -> Result<Result<Side<S>, Early>, Errno
     match file.what() {
         What::Reading(end) => Ok(Ok(end.side())),
         What::Writing(end) => Ok(Ok(end.side())),
-        What::Counter(_) | What::Timer(_) | What::Set(_) | What::Input(_) | What::Output(_) => {
-            Ok(Err(Early::Unwritten))
-        }
+        What::Counter(_)
+        | What::Somebody(_)
+        | What::Signals(_)
+        | What::Timer(_)
+        | What::Set(_)
+        | What::Input(_)
+        | What::Output(_) => Ok(Err(Early::Unwritten)),
         What::Null(_) | What::File(..) | What::Folder(..) => Err(Errno::EPERM),
         // As every call that does more than to name a file: `O_PATH` in open(2).
         What::Place(_) => Err(Errno::EBADF),

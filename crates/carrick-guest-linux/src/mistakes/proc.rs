@@ -32,4 +32,10 @@ carrick_wire::mistakes! {
     ProcStatusShowsWhatItWaitsFor => ["carrick-ladder cases_that_run_already" says "proc_status-sigtimedwait: not as on Linux"];
     /// Writing `/proc/<pid>/comm` skips the same-process check and lets another process rename it.
     ProcCommAllowsOtherProcess => ["carrick-ladder programs_from_the_manuals" says "proc_comm: not as on Linux"];
+    /// `writev` reads the `iovec` list before rejecting writes to a non-writable `/proc` file or signalfd.
+    WritevReadsListBeforeProcWriteCheck => [
+        "carrick-ladder programs_from_the_manuals" says "proc_stat-writev: not as on Linux",
+        "carrick-ladder cases_that_run_already" says "signalfd4-read: not as on Linux",
+        "carrick-ladder timerfds::a_writev_is_refused_before_its_list" says "how the parent ended",
+    ];
 }

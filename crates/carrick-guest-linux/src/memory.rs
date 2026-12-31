@@ -649,6 +649,8 @@ impl<S: Sys> Wanted<S> {
             | What::Counter(_)
             | What::Timer(_)
             | What::Set(_)
+            | What::Somebody(_)
+            | What::Signals(_)
             | What::Folder(..)
             | What::Place(_) => None,
         };

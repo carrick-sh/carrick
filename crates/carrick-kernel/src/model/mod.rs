@@ -117,6 +117,10 @@ mod marked;
 #[cfg(test)]
 mod memory;
 #[cfg(test)]
+#[path = "../../../carrick-guest-linux/src/news.rs"]
+#[expect(dead_code, reason = "no scenario watches for a signal")]
+mod news;
+#[cfg(test)]
 mod picks;
 #[cfg(test)]
 mod pieces;

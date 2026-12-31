@@ -1,0 +1,42 @@
+{
+  "program": "pidfd_execs",
+  "arch": "aarch64",
+  "program_sha256": "c42ed4803bd96e94d812f5ca63a7ade8703d07b2be2d03ffe815da1c8d66682d",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 1027,
+  "stdout_sha256": "f4fcf7c3b8efa6d44c3dec142c5c97a2eaa706131fb6e688ce0b556adea429f1",
+  "stdout": "the second thread calls execve\n  before\n    the process 0\n      a signal 0\n    its first thread 0\n      a signal 0\n    the second one 0\n      a signal 0\n  the new program runs\n    the process 0\n      a signal 0\n    its first thread 0\n      a signal 0\n    the second one 17\n      a signal -3\n  it has ended\n    the process 1\n      a signal 0\n    its first thread 1\n      a signal 0\n    the second one 17\n      a signal -3\n  its parent waits for it 3\n    the process 17\n      a signal -3\n    its first thread 17\n      a signal -3\n    the second one 17\n      a signal -3\nthe first thread ends, and the second one goes on\n    the process 0\n      a signal 0\n    its first thread 0\n      a signal 0\n    the second one 0\n      a signal 0\n  the second one ends its process\n    the process 1\n      a signal 0\n    its first thread 1\n      a signal 0\n    the second one 17\n      a signal -3\n  its parent waits for it 4\n    the process 17\n      a signal -3\n    its first thread 17\n      a signal -3\n    the second one 17\n      a signal -3\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "6a73223f09006a4ace2042ca49d4274787ea2eccdec55a521ed457f3d4bbe87a",
+    "noticed": [
+      25,
+      56,
+      57,
+      59,
+      63,
+      64,
+      73,
+      95,
+      98,
+      124,
+      220,
+      221,
+      222,
+      260,
+      424,
+      434
+    ],
+    "unnoticed": []
+  }
+}

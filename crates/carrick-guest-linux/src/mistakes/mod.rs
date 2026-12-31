@@ -25,6 +25,7 @@ mod memory;
 mod node;
 mod open;
 mod paths;
+mod pidfd;
 mod pipe;
 mod prctl;
 mod proc;
@@ -33,6 +34,7 @@ mod read;
 mod regs;
 mod rseq;
 mod signal;
+mod signalfd;
 mod sleep;
 mod sockets;
 mod start;
@@ -69,6 +71,7 @@ carrick_wire::mistakes_of!(
     node,
     open,
     paths,
+    pidfd,
     pipe,
     prctl,
     proc,
@@ -77,6 +80,7 @@ carrick_wire::mistakes_of!(
     regs,
     rseq,
     signal,
+    signalfd,
     sleep,
     sockets,
     start,

@@ -281,3 +281,22 @@ fn what_nobody_asked_is_unwritten() {
         assert_eq!(gaps_then(&all, begins), Gaps::unwritten(6))
     })
 }
+/// Nobody can write to it, so `writev` never looks at its list. `readv` does.
+#[test]
+fn a_writev_is_refused_before_its_list() {
+    const READV: u64 = 19;
+    const WRITEV: u64 = 20;
+    let mut all = Family::new();
+    let begins = all.here();
+    all.has_a_timerfd(NONBLOCK);
+    let nowhere = 8;
+    all.asks(
+        [WRITEV, with_a_third(ONE, 1), nowhere],
+        Errno::EINVAL.into(),
+    );
+    all.asks([READV, with_a_third(ONE, 1), nowhere], Errno::EFAULT.into());
+    all.ends();
+    alone("timerfds::a_writev_is_refused_before_its_list", move || {
+        assert_eq!(gaps_then(&all, begins), Gaps::unwritten(0))
+    })
+}

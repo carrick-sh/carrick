@@ -450,6 +450,8 @@ fn itself<S: Sys>(
         | What::Counter(_)
         | What::Timer(_)
         | What::Set(_)
+        | What::Somebody(_)
+        | What::Signals(_)
         | What::File(..)
         | What::Folder(..) => Err(Errno::ENOENT),
     }

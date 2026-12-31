@@ -4,7 +4,7 @@
 //! in `carrick-kernel` can run this very file, by its path. Whatever this takes from its own crate comes through the first `use`,
 //! and the model has something there that goes by the same name.
 use super::{
-    about::{About, ExePath, Memory, OfTheMemory},
+    about::{About, End, Ends, ExePath, Memory, OfTheMemory, Stage},
     fewer_in_the_model,
     signal::{
         self, FromAChild, ItsPlace, Message, Nth, Numbered, OfAHalt, Sender, Sent, StillCounts,
@@ -14,6 +14,8 @@ use super::{
 use carrick_arch::UserVa;
 use carrick_kernel::{
     CpuSet, ForkReady, Forked, Process, SiblingReady, Sole, Spent, Thread, Used, WaitingIn,
+    lookout::Awaits,
+    shown::{self, Rests, Shown, Watching},
 };
 use carrick_linux_abi::{
     AtItsParentsEnd, ChildDid, Errno, Group, Orphans, Pid, Resource, Sees, Session, Signal, Status,
@@ -22,7 +24,7 @@ use carrick_linux_abi::{
 use carrick_mem::{Map, NoMemory, Pool, Pooled, Ref, Row, Sys, TakeError, Vacant};
 use carrick_sync::{
     Alert, AlsoInRounds, At, AtomU64, Current, Drain, Ended, FamilyL, Gate, InRounds, Killed, Law,
-    Level, Locked, ObjectL, Owed, Round, State, Ticks, Timed, Timer, Top, Until,
+    Level, Locked, ObjectL, Owed, Round, State, Ticks, Timed, Timer, Top, Until, Watch,
 };
 use carrick_wire::{InARow, check, low_half, must, stop};
 use core::{
@@ -53,9 +55,10 @@ pub(crate) struct Families<S: Sys> {
     abouts: Pool<About<S>>,
     memories: Pool<OfTheMemory<S>>,
     at_work: Pool<signal::AtWork<S>>,
+    ends: Ends<S>,
 }
 impl<S: Sys> Families<S> {
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new(rests: &'static Rests<S>) -> Self {
         Families {
             families: Pool::new::<S>(),
             members: Pool::new::<S>(),
@@ -63,6 +66,7 @@ impl<S: Sys> Families<S> {
             abouts: Pool::new::<S>(),
             memories: Pool::new::<S>(),
             at_work: Pool::new::<S>(),
+            ends: Ends::new(rests),
         }
     }
     /// A family of its own, for the first process of a container. Nobody finds that in there before it
@@ -284,6 +288,8 @@ enum Person<S: Sys> {
         of: Pid,
         nth: Nth,
         robust_list: Word,
+        /// Once somebody has a descriptor of it: pidfd_open(2).
+        end: Option<Ref<End<S>>>,
     },
     /// Nobody is called so any more, but a group or a session still is. If it's a group, that is in this session: whoever has made
     /// it couldn't leave for another one while there was somebody in it.
@@ -309,6 +315,8 @@ impl<S: Sys> Person<S> {
 #[derive(Clone, Copy, Debug)]
 enum Means {
     One(Pid),
+    /// The one that was born with this, and nobody who has its number later.
+    ThisOne(Pid, Birth),
     Group(Group),
     All,
 }
@@ -327,14 +335,102 @@ impl Means {
             Whom::Everybody => Means::All,
         }
     }
+    fn of(whom: OfWhom, own: impl FnOnce() -> Group) -> Means {
+        match whom {
+            OfWhom::These(whom) => Means::new(whom, own),
+            OfWhom::ThisOne(pid, birth) => Means::ThisOne(pid, birth),
+        }
+    }
+}
+/// Whom a wait or a signal means: as wait4(2) and kill(2) name them, or as a pidfd does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OfWhom {
+    These(Whom),
+    /// Whoever has the descriptor knows both. A number alone may be another child's by now.
+    ThisOne(Pid, Birth),
+}
+impl From<Whom> for OfWhom {
+    fn from(whom: Whom) -> Self {
+        OfWhom::These(whom)
+    }
 }
 impl Means {
-    fn has(self, pid: Pid, group: Group) -> bool {
+    fn has(self, pid: Pid, group: Group, birth: Birth) -> bool {
         match self {
             Means::One(one) => one == pid,
+            Means::ThisOne(one, its) => one == pid && (its == birth || wrong!(APidfdIsANumber)),
             Means::Group(its) => its == group || wrong!(AnyEndWillDo),
             Means::All => true,
         }
+    }
+}
+/// What a descriptor stands for: pidfd_open(2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum IsOf {
+    Process,
+    /// `PIDFD_THREAD`
+    Thread,
+}
+/// Somebody whom a descriptor stands for, also once nobody is called so any more, or somebody else is.
+pub(crate) struct Opened<S: Sys> {
+    /// For a thread its own number, which no process has. That of a process's first thread is the process's.
+    pub(crate) number: Pid,
+    pub(crate) birth: Birth,
+    pub(crate) is: IsOf,
+    end: ItsEnd<S>,
+    watched: Ref<Watching<Stage, S>>,
+}
+enum ItsEnd<S: Sys> {
+    /// Also of its first thread. That one's end is its process's, whoever goes on without it *(record: `pidfd_execs`)*.
+    Process(Ref<About<S>>),
+    Thread(Ref<End<S>>),
+}
+impl<S: Sys> ItsEnd<S> {
+    fn end(&self) -> &End<S> {
+        match self {
+            ItsEnd::Process(about) => &about.end,
+            ItsEnd::Thread(end) => end,
+        }
+    }
+}
+impl<S: Sys> Opened<S> {
+    pub(crate) fn stage<H: Level>(&self, at: &mut At<'_, H>) -> Stage {
+        self.end.end().stage(at).is()
+    }
+    /// One of several that somebody waits for. Whoever has just looked and has found nothing of `counts` can sleep there: an end only goes on, so
+    /// what stands there is never further than what they have read.
+    pub(crate) fn watch<'a>(
+        &'a self,
+        me: &Current<'a, S>,
+        counts: Stage,
+    ) -> Watch<'a, Shown<Stage>, ObjectL, S> {
+        let until = Awaits::Something;
+        self.watched.watch(me, shown::Wants { counts, until })
+    }
+    /// An object waits here until it has ended.
+    #[cfg(test)]
+    fn has_a_watcher<O: carrick_sync::Observer<Shown<Stage>>>(
+        &self,
+        at: &mut At<'_, Top>,
+        of: &O::Ref,
+        node: fn(&O) -> &carrick_sync::Node<Shown<Stage>, ObjectL, S>,
+    ) {
+        let (counts, until) = (Stage::ENDED, Awaits::Something);
+        let wants = shown::Wants { counts, until };
+        self.watched.enrol(at, of, node, wants)
+    }
+}
+/// Why nobody gets a descriptor of whoever has a number.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum NotOpened {
+    Nobody,
+    /// It's a thread's, and not its process's.
+    IsAThread,
+    NotNow(TakeError),
+}
+impl From<TakeError> for NotOpened {
+    fn from(why: TakeError) -> Self {
+        NotOpened::NotNow(why)
     }
 }
 /// Why somebody stays where it belongs.
@@ -416,6 +512,16 @@ const AND_THEN: u32 = 300;
 const IS_A_NUMBER: &str = "a number is from 1 to the highest";
 
 impl<S: Sys> Known<S> {
+    /// Of a process that is here.
+    pub(crate) fn birth_of(&self, pid: Pid) -> Birth {
+        let birth = self.people.get(&pid).and_then(|number| number.birth);
+        Birth::new(must(birth, "a process was born"))
+    }
+    /// Whether whoever was born with this still has the number.
+    fn is_still(&self, one: Pid, birth: Birth) -> bool {
+        let its = self.people.get(&one).and_then(|number| number.birth);
+        its.map(Birth::new) == Some(birth) || wrong!(APidfdReachesWhoeverHasTheNumber)
+    }
     /// Allocates the next monotonic birth number.
     ///
     /// Bare: process/thread birth number.
@@ -613,7 +719,7 @@ impl<S: Sys> Known<S> {
     }
     /// Somebody has waited for it, or nobody ever will, or it never came. Drop what comes back once the lock is open.
     #[must_use]
-    fn forgets(&mut self, pid: Pid) -> Option<Person<S>> {
+    fn forgets(&mut self, at: &mut At<'_, FamilyL>, pid: Pid) -> Option<Person<S>> {
         let number = must(
             self.people.get_mut(&pid),
             "nobody is called so, and somebody is forgotten",
@@ -621,10 +727,19 @@ impl<S: Sys> Known<S> {
         let Some(belongs) = number.person.belongs() else {
             let is_a_number = matches!(number.person, Person::Comes | Person::Thread { .. });
             check(is_a_number, "somebody is forgotten twice");
-            return self.people.remove(&pid).map(|number| number.person);
+            let gone = self.people.remove(&pid).map(|number| number.person);
+            if let Some(Person::Thread { end: Some(end), .. }) = &gone
+                && !wrong!(NobodySeesThatAThreadHasGone)
+            {
+                end.comes_to(at, Stage::GONE)
+            }
+            return gone;
         };
         number.birth = None;
         let gone = mem::replace(&mut number.person, Person::OnlyAName(belongs.session));
+        if let Some(about) = gone.about().filter(|_| !wrong!(NobodySeesThatItHasGone)) {
+            about.end.comes_to(at, Stage::GONE)
+        }
         self.one_less(belongs);
         self.frees(pid);
         Some(gone)
@@ -633,14 +748,14 @@ impl<S: Sys> Known<S> {
     /// one gets its number, if nobody has got a later one since.
     /// Linux takes the number last of all, so there a fork without memory leaves no gap. A program can tell by the next child.
     #[must_use]
-    fn never_came(&mut self, pid: Pid) -> Option<Person<S>> {
+    fn never_came(&mut self, at: &mut At<'_, FamilyL>, pid: Pid) -> Option<Person<S>> {
         let before = pid.get().checked_sub(1).and_then(Pid::new);
         if let Some(before) = before.filter(|_| self.last == pid)
             && !wrong!(AFailedForkUsesUpItsNumber)
         {
             self.last = before
         }
-        self.forgets(pid)
+        self.forgets(at, pid)
     }
     /// Whether `mover` may move `who` to this group, or to one of its own if there is none, and where that one belongs then. If they are two,
     /// `child` is what the mover's children say of it: see [`Member::moves`].
@@ -769,6 +884,9 @@ impl<S: Sys> Known<S> {
                 | Person::Left { .. }
                 | Person::OnlyAName(_) => stop("a process leaves that isn't there"),
             };
+        if !wrong!(NobodySeesAnEnd) {
+            about.end.comes_to(at, Stage::ENDED)
+        }
         let wish = about.orphans(at);
         let left = Person::Left {
             parent,
@@ -846,7 +964,7 @@ impl<S: Sys> Known<S> {
             self.tells_its_parent(at, (pid, &over), (parent, orphans), does)
         });
         if !stays {
-            drop(self.forgets(pid))
+            drop(self.forgets(at, pid))
         }
         gone
     }
@@ -1327,7 +1445,7 @@ impl<S: Sys> Leaving<S> {
             let Some((pid, _, child)) = one else {
                 return;
             };
-            drop(known.forgets(pid));
+            drop(known.forgets(at, pid));
             if let Some(heir) = heir {
                 if wrong!(EachOfTheRestIsHeard) {
                     let process = known.process(heir.pid);
@@ -1488,6 +1606,8 @@ pub(crate) struct Newcomer<S: Sys> {
     begins: Begins,
     signal_place: signal::ThreadPlace<S>,
     nth: Nth,
+    /// Its maker has a descriptor of it already.
+    end: Option<Ref<End<S>>>,
 }
 /// Who a thread is: its place among its process's threads, which never changes, and the number that its program knows. That one changes
 /// if the thread gets its process's name, in the same hold in which the family hears of it. Nobody else keeps it.
@@ -1575,6 +1695,94 @@ impl From<NoMemory> for NoChild {
 impl<S: Sys> Member<S> {
     pub(crate) fn pid(&self) -> Pid {
         self.pid
+    }
+    /// For a descriptor of whoever has this number now.
+    pub(crate) fn opens(
+        &self,
+        at: &mut At<'_, Top>,
+        who: Tid,
+        is: IsOf,
+    ) -> Result<Opened<S>, NotOpened> {
+        let ends = &self.all.ends;
+        // Most have none yet, and nobody can take memory in the hold.
+        let new = match is {
+            IsOf::Process => None,
+            IsOf::Thread => Some(Ref::new(at, &ends.of_threads, End::of_a_new_one())?),
+        };
+        let found = (self.family.known).with(at, |known, _| {
+            let found = known.find(who).ok_or(NotOpened::Nobody)?;
+            let is_first = found.is_first() || wrong!(AThreadIsItsProcess);
+            let number = match is {
+                IsOf::Process if !is_first => return Err(NotOpened::IsAThread),
+                IsOf::Process => found.process,
+                IsOf::Thread => who.as_any_of_a_process(),
+            };
+            let birth = known.birth_of(number);
+            let person = known.people.get_mut(&number).map(|it| &mut it.person);
+            let end = match person {
+                Some(Person::Thread { end, .. }) => {
+                    let new = new.as_ref().ok_or(NotOpened::IsAThread)?;
+                    if wrong!(TheNextDescriptorTakesAThreadsEnd) {
+                        *end = None
+                    }
+                    ItsEnd::Thread(end.get_or_insert_with(|| new.clone()).clone())
+                }
+                Some(person) => ItsEnd::Process(person.about().ok_or(NotOpened::Nobody)?.clone()),
+                None => return Err(NotOpened::Nobody),
+            };
+            Ok((number, birth, end))
+        });
+        let (number, birth, end) = found?;
+        let watched = end.end().watched(at, ends)?;
+        Ok(Opened {
+            number,
+            birth,
+            is,
+            end,
+            watched,
+        })
+    }
+    /// For a descriptor of a child that nobody can find yet: `CLONE_PIDFD`.
+    pub(crate) fn opens_a_child(
+        &self,
+        at: &mut At<'_, Top>,
+        child: &Member<S>,
+    ) -> Result<Opened<S>, TakeError> {
+        let number = child.pid;
+        let birth = (self.family.known).with(at, |known, _| known.birth_of(number));
+        Ok(Opened {
+            number,
+            birth,
+            is: IsOf::Process,
+            watched: child.watched(at)?,
+            end: ItsEnd::Process(child.about.clone()),
+        })
+    }
+    /// The same for another thread of this process.
+    pub(crate) fn opens_a_thread(
+        &self,
+        at: &mut At<'_, Top>,
+        new: &mut Newcomer<S>,
+    ) -> Result<Opened<S>, TakeError> {
+        let (number, ends) = (new.number, &self.all.ends);
+        let end = Ref::new(at, &ends.of_threads, End::of_a_new_one())?;
+        let watched = end.watched(at, ends)?;
+        let birth = (self.family.known).with(at, |known, _| known.birth_of(number));
+        new.end = Some(end.clone());
+        Ok(Opened {
+            number,
+            birth,
+            is: IsOf::Thread,
+            end: ItsEnd::Thread(end),
+            watched,
+        })
+    }
+    /// For whoever gets a descriptor of it.
+    pub(crate) fn watched(
+        &self,
+        at: &mut At<'_, Top>,
+    ) -> Result<Ref<Watching<Stage, S>>, TakeError> {
+        self.about.end.watched(at, &self.all.ends)
     }
     /// Its parent is done with what it had to do first.
     pub(crate) fn may_begin(&self, at: &mut At<'_, Top>) {
@@ -1970,7 +2178,7 @@ impl<S: Sys> Member<S> {
             let highest = must(Pid::new(HIGHEST), IS_A_NUMBER);
             let (first, last, group) = match Means::new(whom, || self.group_now(known)) {
                 // Any of its threads stands for it.
-                Means::One(one) => {
+                Means::One(one) | Means::ThisOne(one, _) => {
                     let one = known
                         .find(Tid::first_of(one))
                         .map_or(one, |who| who.process);
@@ -2052,17 +2260,18 @@ impl<S: Sys> Member<S> {
         self.signals.tells(at, process, message, budget)
     }
     /// The same, and this is what its receiver hears about who has sent it.
-    pub(crate) fn sends_as(
+    pub(crate) fn sends_as<W: Into<OfWhom>>(
         &self,
         at: &mut At<'_, Top>,
-        whom: Whom,
+        whom: W,
         signal: Option<Signal>,
         to: signal::To,
         from: signal::Brings,
     ) -> Result<bool, signal::NotSent> {
+        let whom = whom.into();
         #[cfg(carrick_planted)]
         if wrong!(AKillLooksTwice)
-            && let Whom::One(one) = whom
+            && let OfWhom::These(Whom::One(one)) = whom
             && (self.family.known).with(at, |known, _| known.find(Tid::first_of(one)).is_none())
         {
             return Ok(false);
@@ -2071,8 +2280,10 @@ impl<S: Sys> Member<S> {
         let mut anybody = false;
         let mut means = None;
         let most = match whom {
-            Whom::One(_) => signal::AtMost::One,
-            Whom::OwnGroup | Whom::Everybody | Whom::Group(_) => signal::AtMost::AsManyAsItLooksAt,
+            OfWhom::These(Whom::One(_)) | OfWhom::ThisOne(..) => signal::AtMost::One,
+            OfWhom::These(Whom::OwnGroup | Whom::Everybody | Whom::Group(_)) => {
+                signal::AtMost::AsManyAsItLooksAt
+            }
         };
         let comes = from.into();
         let needs = signal::Needs::new(signal, comes);
@@ -2082,8 +2293,9 @@ impl<S: Sys> Member<S> {
             let mut heard = Heard::NOTHING;
             let next = self.family.known.with(at, |known, at| {
                 // Whom it means is what that was when the call began.
-                let (first, last, group) = *means.get_or_insert_with(|| {
-                    match Means::new(whom, || self.group_now(known)) {
+                let (first, last, group) =
+                    *means.get_or_insert_with(|| match Means::of(whom, || self.group_now(known)) {
+                        Means::ThisOne(one, _) => (one, one, None),
                         Means::One(one) => {
                             let process = known.find(Tid::first_of(one));
                             let one = process.map_or(one, |who| who.process);
@@ -2091,8 +2303,13 @@ impl<S: Sys> Member<S> {
                         }
                         Means::Group(group) => (Pid::FIRST, highest, Some(group)),
                         Means::All => (Pid::FIRST, highest, None),
-                    }
-                });
+                    });
+                // Each hold asks this once more: it may have gone since the last one.
+                if let OfWhom::ThisOne(one, birth) = whom
+                    && !known.is_still(one, birth)
+                {
+                    return None;
+                }
                 for (pid, person) in known.between(first, last) {
                     if budget.is_empty() {
                         return Some(pid);
@@ -2137,13 +2354,13 @@ impl<S: Sys> Member<S> {
     fn means_one<'a>(
         &self,
         known: &Known<S>,
-        whom: Whom,
+        whom: OfWhom,
         group: Option<Group>,
         (pid, person): (Pid, &'a Person<S>),
     ) -> Option<Found<'a, S>> {
         let is_first = pid == Pid::FIRST && !wrong!(EverybodyIsTheFirstToo);
         let is_me = pid == self.pid && !wrong!(EverybodyIsMeToo);
-        let is_left_out = whom == Whom::Everybody && (is_first || is_me);
+        let is_left_out = whom == OfWhom::These(Whom::Everybody) && (is_first || is_me);
         let its = person.belongs().map(|its| its.group);
         if is_left_out || group.is_some() && its != group {
             return None;
@@ -2192,9 +2409,9 @@ impl<S: Sys> Member<S> {
     /// The process's object goes. If its thread has left, the family has forgotten it by now, and somebody else may have
     /// its number. If it never had one, that is still to do, or the two would keep each other for ever.
     pub(crate) fn never_ran(member: &Ref<Member<S>>, at: &mut At<'_, Drain>) {
-        let gone = member.family.known.with(at, |known, _| {
+        let gone = member.family.known.with(at, |known, at| {
             let still = known.living(member.pid)?;
-            ptr::eq(&raw const **still, &raw const **member).then(|| known.forgets(member.pid))
+            ptr::eq(&raw const **still, &raw const **member).then(|| known.forgets(at, member.pid))
         });
         drop(gone)
     }
@@ -2251,7 +2468,7 @@ impl<S: Sys> Member<S> {
         self.never_came(at, child.member.pid)
     }
     fn never_came(&self, at: &mut At<'_, Top>, pid: Pid) {
-        drop((self.family.known).with(at, |known, _| known.never_came(pid)))
+        drop((self.family.known).with(at, |known, at| known.never_came(at, pid)))
     }
     /// The child is there from now on, and the whole family knows it before it runs. If this process has been killed, there never was
     /// one. The same goes if a signal has come meanwhile that was sent to many: what it does to this process it should do to the child
@@ -2286,7 +2503,8 @@ impl<S: Sys> Member<S> {
                 member.signals.runs_on(at, forked.thread);
                 let Belongs { group, .. } =
                     known.begins(member, Some(self.pid), Some(forked.process));
-                (self.children).with(at, |all, _| all.gets(place, pid, at_its_end, group, by))
+                let its = (pid, known.birth_of(pid));
+                (self.children).with(at, |all, _| all.gets(place, its, at_its_end, group, by))
             });
             return Ok(pid);
         }
@@ -2303,8 +2521,9 @@ impl<S: Sys> Member<S> {
             }
             member.signals.runs_on(at, forked.thread);
             let Belongs { group, .. } = known.begins(member, Some(self.pid), Some(forked.process));
+            let its = (pid, known.birth_of(pid));
             self.children
-                .with(at, |all, _| all.gets(place, pid, at_its_end, group, by));
+                .with(at, |all, _| all.gets(place, its, at_its_end, group, by));
             Ok::<_, NotNow>(())
         });
         #[cfg(carrick_planted)]
@@ -2333,6 +2552,7 @@ impl<S: Sys> Member<S> {
             begins,
             signal_place,
             nth,
+            end: None,
         };
         Ok((new, Called::new(number, nth)))
     }
@@ -2361,6 +2581,7 @@ impl<S: Sys> Member<S> {
             begins,
             signal_place,
             nth,
+            end,
         } = new;
         let done = self.family.known.with(at, |known, at| {
             self.signals
@@ -2380,6 +2601,7 @@ impl<S: Sys> Member<S> {
                 of: self.pid,
                 nth,
                 robust_list: Word::ZERO,
+                end,
             };
             Ok(())
         });
@@ -2534,9 +2756,9 @@ impl<S: Sys> Member<S> {
         let has_forgotten = wrong!(TheNameComesInTwoHolds);
         if has_forgotten {
             let number = its.number();
-            drop((self.family.known).with(at, |known, _| known.forgets(number)))
+            drop((self.family.known).with(at, |known, at| known.forgets(at, number)))
         }
-        let before = (self.family.known).with(at, |known, _at| {
+        let before = (self.family.known).with(at, |known, at| {
             let number = its.number();
             let person = known.people.get(&number).map(|number| &number.person);
             let is_another = matches!(person, Some(Person::Thread { of, nth: known, .. })
@@ -2558,7 +2780,7 @@ impl<S: Sys> Member<S> {
             #[cfg(carrick_planted)]
             if let Some(Ok(place)) = place {
                 *main = Nth::FIRST;
-                self.signals.move_to_the_first(_at, nth, place)
+                self.signals.move_to_the_first(at, nth, place)
             }
             if wrong!(ABirthEndsAtExec) {
                 let next_birth = known.alloc_birth();
@@ -2570,7 +2792,7 @@ impl<S: Sys> Member<S> {
             }
             known.moves_robust_list(number, self.pid);
             let forgets = !has_forgotten && !wrong!(TheOldNumberStays);
-            Ok(forgets.then(|| known.forgets(number)))
+            Ok(forgets.then(|| known.forgets(at, number)))
         });
         before.map(drop)
     }
@@ -2631,7 +2853,7 @@ impl<S: Sys> Member<S> {
         let stays = wrong!(AThreadsNumberStaysTaken);
         let is_its_own = known.leaves_with(number, self.pid, nth);
         let is_free = is_its_own && !stays && !wrong!(ANumberOutlivesItsThread);
-        is_free.then(|| known.forgets(number)).flatten()
+        is_free.then(|| known.forgets(at, number)).flatten()
     }
     /// Sorts some of the children in this row into the oldest thread's, and tells those of them that want a signal then. This is one hold.
     /// Returns whether the row is done, whoever has done it. If not, the caller has to pause before the next one. Nobody can see how far it
@@ -2698,7 +2920,7 @@ impl<S: Sys> Member<S> {
     pub(crate) fn forgets_its_number_late(&self, at: &mut At<'_, Drain>, its: &Called<S>) {
         let number = its.number();
         if wrong!(ANumberOutlivesItsThread) && number != self.pid {
-            drop((self.family.known).with(at, |known, _| known.forgets(number)))
+            drop((self.family.known).with(at, |known, at| known.forgets(at, number)))
         }
     }
     /// Whether this number names somebody, and whether that thread is there, in one hold (used by the loom model).
@@ -2717,6 +2939,9 @@ impl<S: Sys> Member<S> {
     #[must_use = "until this says so, it hasn't left"]
     pub(crate) fn leaves(&self, at: &mut At<'_, Drain>, how: Status) -> bool {
         let known = &self.family.known;
+        if wrong!(AnEndIsSeenTooEarly) {
+            known.with(at, |_, at| self.about.end.comes_to(at, Stage::ENDED))
+        }
         let mut hold = known.with(at, |known, at| known.leaves(at, self, how));
         hold.finish(at, signal::goes_on_at_once);
         hold.is_done
@@ -2829,15 +3054,15 @@ impl<S: Sys> Member<S> {
     ///
     /// Whoever has heard of an end from an orphan's signal has to find it true too, and that comes before the two are told. So if such an end
     /// is just going on, this helps it once, and looks again.
-    pub(crate) fn waits(
+    pub(crate) fn waits<W: Into<OfWhom>>(
         &self,
         at: &mut At<'_, Top>,
         me: &Current<'_, S>,
-        wants: Wants,
+        wants: Wants<W>,
     ) -> Result<Got, Ended> {
         let Wants { whom, how, by } = wants;
         let own = || (self.family.known).with(at, |known, _| self.group_now(known));
-        let whom = Means::new(whom, own);
+        let whom = Means::of(whom.into(), own);
         let wants = Wants { whom, how, by };
         let mut has_helped = wrong!(AWaitSeesHalfAnEnd);
         let got = loop {
@@ -2875,6 +3100,15 @@ impl<S: Sys> Member<S> {
             && !how.only_looks()
             && !wrong!(NumberStaysTaken)
         {
+            #[cfg(carrick_planted)]
+            if wrong!(ItHasGoneTooEarly) {
+                self.family.known.with(at, |known, at| {
+                    let person = known.people.get(&pid).map(|number| &number.person);
+                    if let Some(about) = person.and_then(Person::about) {
+                        about.end.comes_to(at, Stage::GONE)
+                    }
+                })
+            }
             self.forgets(at, pid)
         }
         Ok(got)
@@ -2908,7 +3142,7 @@ impl<S: Sys> Member<S> {
     }
     /// The number is free again.
     fn forgets(&self, at: &mut At<'_, Top>, pid: Pid) {
-        drop((self.family.known).with(at, |known, _| known.forgets(pid)))
+        drop((self.family.known).with(at, |known, at| known.forgets(at, pid)))
     }
 }
 
@@ -2943,8 +3177,6 @@ struct Children<S: Sys> {
     waited_for: Spent,
     /// What this process has used itself. Its last thread says so, before it leaves its family.
     its: Spent,
-    #[cfg(carrick_planted)]
-    planted: planted::Unseen,
 }
 /// Who has the children of a process that has just ended, as its parent sees it.
 #[derive(Clone, Copy)]
@@ -2980,6 +3212,10 @@ struct News {
     /// Whether any of those who came in stands, or has gone on: for each of the two, among all, and in the group of the child that has ended.
     /// Nobody takes such news in this hold, so the first sleeper that wants to know looks, and the others needn't.
     news_came: [[OnceCell<bool>; 2]; 2],
+    /// It isn't news, and outlives it: see [`all_is_told`](Children::all_is_told). It's here because there is room for it, so that a planted
+    /// build's [`Member`] fits into the same block as any other's.
+    #[cfg(carrick_planted)]
+    planted: planted::Unseen,
 }
 /// What a sleeper hears.
 #[derive(Clone, Copy)]
@@ -3155,6 +3391,7 @@ enum Of {
 struct Child {
     of: Of,
     turn: Turn,
+    birth: Birth,
     /// Its parent ran this when it came. An orphan has sent SIGCHLD since it became one, so there nobody asks.
     under: Program,
     life: Life,
@@ -3367,8 +3604,6 @@ impl<S: Sys> Children<S> {
             news: News::nothing(),
             waited_for: Spent::NOTHING,
             its: Spent::NOTHING,
-            #[cfg(carrick_planted)]
-            planted: planted::Unseen::new(),
         }
     }
     /// Another parent is leaving, and this child was its. All of them keep their turns, among themselves. `from` is that parent, and the
@@ -3421,7 +3656,13 @@ impl<S: Sys> Children<S> {
                 drop(self.loses(pid))
             }
         }
-        self.news = News::nothing()
+        #[cfg(carrick_planted)]
+        let planted = mem::replace(&mut self.news.planted, planted::Unseen::new());
+        self.news = News::nothing();
+        #[cfg(carrick_planted)]
+        {
+            self.news.planted = planted
+        }
     }
     /// The first of these orphans that has ended, or of those among them that are in this group.
     fn dead_one_of(&self, orphans: Coming, group: Option<Group>) -> Option<Pid> {
@@ -3503,7 +3744,7 @@ impl<S: Sys> Children<S> {
     fn gets(
         &mut self,
         place: Place<S>,
-        pid: Pid,
+        (pid, birth): (Pid, Birth),
         at_its_end: Option<Signal>,
         group: Group,
         by: Nth,
@@ -3516,6 +3757,7 @@ impl<S: Sys> Children<S> {
         let child = Child {
             of,
             turn: self.next_turn(),
+            birth,
             under: self.program,
             life: Life::Lives,
             at_its_end,
@@ -3890,7 +4132,7 @@ impl<S: Sys> Children<S> {
     fn ends(&mut self, pid: Pid, over: &Over, remains: Remains) -> bool {
         #[cfg(carrick_planted)]
         if wrong!(AnEndIsntSeen) {
-            self.planted.one_more_ends()
+            self.news.planted.one_more_ends()
         }
         const NOT_ITS: &str = "a child ends that isn't its parent's";
         let (place, child) = must(self.loses(pid), NOT_ITS);
@@ -4041,6 +4283,10 @@ impl<S: Sys> Children<S> {
             |child: &&Child| self.may_have(child.of, wants) || wrong!(ANumberFindsAnyThreads);
         self.is_there(pid)
             .filter(is_own)
+            .filter(|child| match wants.whom {
+                Means::ThisOne(..) => wants.whom.has(pid, child.group, child.birth),
+                Means::One(_) | Means::Group(_) | Means::All => true,
+            })
             .filter(|child| child.is_seen(wants))
     }
     /// Whether this wait minds whose thread's child one is, and then whether it's its own thread's.
@@ -4074,7 +4320,7 @@ impl<S: Sys> Children<S> {
             Means::One(pid) if wrong!(ANumberThatIsntThereIsTheNext) => {
                 *self.all.starting_at(&pid)?.0
             }
-            Means::One(pid) => pid,
+            Means::One(pid) | Means::ThisOne(pid, _) => pid,
             Means::Group(group) => self.first(Some(group), halves, wants)?,
             Means::All => self.first(None, halves, wants)?,
         };
@@ -4087,7 +4333,7 @@ impl<S: Sys> Children<S> {
     }
     fn has_a_living_one(&self, wants: &Wants<Means>) -> bool {
         match wants.whom {
-            Means::One(pid) => {
+            Means::One(pid) | Means::ThisOne(pid, _) => {
                 let child = self.one(pid, wants);
                 child.is_some_and(|child| {
                     matches!(child.life, Life::Lives | Life::Stands(_) | Life::WentOn)
@@ -4117,12 +4363,14 @@ impl<S: Sys> Children<S> {
     /// before somebody has looked for both.
     fn hears(&self, wants: &Wants<Means>) -> Result<Hears, CantSay> {
         let ended = self.news.child.as_ref().filter(|ended| {
-            wants.whom.has(ended.pid, ended.child.group)
+            wants
+                .whom
+                .has(ended.pid, ended.child.group, ended.child.birth)
                 && (self.may_have(ended.child.of, wants) || wrong!(ASleeperHearsOfAnyThreads))
         });
         let group = match wants.whom {
             // Whoever sleeps in a wait for one child has it already.
-            Means::One(_) => None,
+            Means::One(_) | Means::ThisOne(..) => None,
             Means::Group(group) => Some(Some(group)),
             Means::All => Some(None),
         };
@@ -4260,7 +4508,7 @@ impl<S: Sys> Children<S> {
         }
         let (group, places) = match wants.whom {
             // That was the one.
-            Means::One(_) => return true,
+            Means::One(_) | Means::ThisOne(..) => return true,
             // One thread, and only one, asks for its own.
             _ if wants.how.only_its_threads() => return self.has_nobody(wants),
             Means::Group(group) => (Some(group), &self.news.living[1]),
@@ -4297,6 +4545,8 @@ impl News {
             no_dead_left: [const { Cell::new(false) }; 2],
             has_said: Cell::new(None),
             news_came: [const { [const { OnceCell::new() }; 2] }; 2],
+            #[cfg(carrick_planted)]
+            planted: planted::Unseen::new(),
         }
     }
     fn is_nothing(&self) -> bool {
@@ -4325,11 +4575,11 @@ impl<S: Sys> State for Children<S> {
     /// A new wait looks at all children, and whoever sleeps already hears only of what has just happened.
     fn ready(&self, _: &AlsoInRounds, wants: &Wants<Means>) -> bool {
         #[cfg(carrick_planted)]
-        if self.planted.looks_away() {
+        if self.news.planted.looks_away() {
             return false;
         }
         #[cfg(carrick_planted)]
-        if self.news.is_nothing() && self.planted.nobody_else_hears() {
+        if self.news.is_nothing() && self.news.planted.nobody_else_hears() {
             return false;
         }
         if self.news.is_nothing() || wrong!(ASleeperLooksAtAll) {
@@ -4344,7 +4594,7 @@ impl<S: Sys> State for Children<S> {
     /// The check isn't fooled by the mistake that hides news from all but one.
     #[cfg(carrick_planted)]
     fn ready_for_audit(&self, shared: &AlsoInRounds, wants: &Wants<Means>) -> bool {
-        let is_hidden = self.news.is_nothing() && self.planted.nobody_else_hears();
+        let is_hidden = self.news.is_nothing() && self.news.planted.nobody_else_hears();
         self.ready(shared, wants) || is_hidden && self.found(wants).is_some()
     }
     /// Nothing has happened that a sleeper could mean.
@@ -4380,7 +4630,7 @@ impl<S: Sys> State for Children<S> {
             Hears::ThereIsNews => {
                 #[cfg(carrick_planted)]
                 if wrong!(OneSleeperLooksForAll) {
-                    self.planted.one_has_heard()
+                    self.news.planted.one_has_heard()
                 }
                 return Handed::LooksItself;
             }
@@ -4444,7 +4694,7 @@ impl<S: Sys> Children<S> {
     fn does(&mut self, pid: Pid, life: Life) {
         self.puts_life(pid, life);
         #[cfg(carrick_planted)]
-        self.planted.news_comes()
+        self.news.planted.news_comes()
     }
     /// A wait gets the news of one that has stopped or gone on. It lives. Unless this wait only looks, nobody else hears of that.
     fn takes_news(&mut self, pid: Pid, wants: &Wants<Means>, _: &GoesOn<'_>) -> Got {
@@ -4541,8 +4791,8 @@ mod planted {
 
     /// Whoever looks next after every eighth end doesn't see it.
     pub(super) struct Unseen {
-        /// Bare: a count of ends.
-        ends: u32,
+        /// Bare: a count of ends, up to 8.
+        ends: u8,
         now: Cell<bool>,
         /// Somebody has heard of a stop, and nobody else shall.
         one_has: bool,

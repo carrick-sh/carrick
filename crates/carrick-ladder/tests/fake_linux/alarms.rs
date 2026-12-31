@@ -136,12 +136,32 @@ fn an_ignored_alarm_doesnt_ring() {
 /// `getitimer_again`)*. An interval is never longer than Linux can count.
 #[test]
 fn a_call_that_takes_an_alarm_sets_the_next() {
-    let mut all = Family::new();
     let takes = |all: &mut Family| {
         all.0.push(Step::Store(FOR.into(), ONLY_AN_ALARM));
         all.asks(waits_for(FOR), Signal::SIGALRM.into())
     };
+    let name = "alarms::a_call_that_takes_an_alarm_sets_the_next";
+    takes_two(name, "a call takes it", |_| (), takes)
+}
+/// The same if a read of a signalfd takes it *(record: `signalfd_alarm`)*.
+#[test]
+fn a_read_that_takes_an_alarm_sets_the_next() {
+    let name = "alarms::a_read_that_takes_an_alarm_sets_the_next";
+    let opens = |all: &mut Family| all.asks_for_signals(u32::MAX, &[Signal::SIGALRM]);
+    takes_two(name, "a read takes it", opens, |all| {
+        all.reads(Signal::SIGALRM)
+    })
+}
+/// `takes` takes an alarm twice: half a second late, and then in time.
+fn takes_two(
+    name: &'static str,
+    what: &'static str,
+    first: impl Fn(&mut Family),
+    takes: impl Fn(&mut Family),
+) {
+    let mut all = Family::new();
     let begins = all.here();
+    first(&mut all);
     all.puts(&[IGNORE, 0, 0, 0]);
     all.does(action(Signal::SIGALRM, TAKES, 0));
     all.holds_back(&[Signal::SIGALRM]);
@@ -155,14 +175,11 @@ fn a_call_that_takes_an_alarm_sets_the_next() {
     takes(&mut all);
     all.finds_an_alarm([1, 0, 1, 0]);
     all.ends();
-    alone(
-        "alarms::a_call_that_takes_an_alarm_sets_the_next",
-        move || {
-            let first = [(HZ, 1), (3 * HZ / 2, 0)];
-            let places: [(u64, &[_]); 2] = [(FIRST, &first), (SECOND, &[(HZ / 2 - 1, 0), (1, 1)])];
-            interrupts(1, &all, begins, &places, "a call takes it")
-        },
-    )
+    alone(name, move || {
+        let first = [(HZ, 1), (3 * HZ / 2, 0)];
+        let places: [(u64, &[_]); 2] = [(FIRST, &first), (SECOND, &[(HZ / 2 - 1, 0), (1, 1)])];
+        interrupts(1, &all, begins, &places, what)
+    })
 }
 /// SIGALRM is ignored, and waits because it's held back. Then it's let through. No handler runs, and still that sets the next one *(record:
 /// `getitimer_again`)*.

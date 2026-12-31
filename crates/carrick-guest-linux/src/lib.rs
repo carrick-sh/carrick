@@ -61,6 +61,7 @@ mod machine;
 mod memory;
 #[cfg(carrick_planted)]
 pub mod mistakes;
+mod news;
 mod node;
 mod open;
 mod paths;

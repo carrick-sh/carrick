@@ -18,8 +18,8 @@ use std::{boxed::Box, cell::Cell};
 #[path = "../../src/descriptors.rs"]
 #[expect(dead_code, reason = "the scenarios only open, close, look up and copy")]
 mod descriptors;
-use super::{bells::bell, counters::counter};
-use around::{epoll, node, pipe, signal};
+use super::{bells::bell, counters::counter, news};
+use around::{epoll, node, pidfd, pipe, signal};
 #[cfg(carrick_planted)]
 use node::Attr;
 
@@ -67,6 +67,19 @@ mod around {
         impl Fatal {
             pub(in super::super) fn until(self) -> Until {
                 self.0
+            }
+        }
+    }
+    pub(super) mod pidfd {
+        use carrick_linux_abi::PollEvents;
+        use carrick_mem::Sys;
+        use carrick_sync::{At, Level};
+        use std::marker::PhantomData;
+        /// Nobody opens one here.
+        pub(in super::super) struct Somebody<S: Sys>(PhantomData<fn() -> S>);
+        impl<S: Sys> Somebody<S> {
+            pub(in super::super) fn look<H: Level>(&self, _: &mut At<'_, H>) -> PollEvents {
+                PollEvents::NONE
             }
         }
     }

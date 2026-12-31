@@ -31,6 +31,6 @@ gives! {
     u8: [FdWord; 2] CpuMask InMemory ItimerSpec ItimerVal Rlimit Rusage SigAction SigInfo SigStack SignalSet StatArm StatX86 Statfs Statx Sysinfo ThreadName TimeSpec
         TimeZone Tms Utsname;
     u16: PollEvents;
-    u32: ChildTid [Gid; 1] ControlNumber CpuNumber InAnInt NodeNumber ParentTid RseqPlace SigChild SigWhat WaitStatus;
+    u32: ChildTid [Gid; 1] ControlNumber CpuNumber FdWord InAnInt NodeNumber ParentTid RseqPlace SigChild SigWhat WaitStatus;
     u64: FdBits RseqCpus Seconds TimeVal Word;
 }

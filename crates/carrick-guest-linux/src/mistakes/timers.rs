@@ -11,6 +11,8 @@ carrick_wire::mistakes! {
     AnIgnoredAlarmIsTheLast => ["carrick-ladder alarms::an_ignored_alarm_that_waited_sets_the_next" says "it's let through"];
     /// rt_sigtimedwait takes the signal, and nobody sets the next one.
     AnAlarmForACallIsTheLast => ["carrick-ladder alarms::a_call_that_takes_an_alarm_sets_the_next" says "a call takes it"];
+    /// A read of a signalfd takes the signal, and nobody sets the next one.
+    AnAlarmForAReadIsTheLast => ["carrick-ladder alarms::a_read_that_takes_an_alarm_sets_the_next" says "a read takes it"];
     /// An ignored SIGALRM came to a call that waits for it, and the call has answered with another signal. The alarm goes by, and nobody sets the next one.
     AnAlarmBesideAnAnswerIsTheLast => ["carrick-guest-linux signal::state::tests::an_alarm_beside_another_answer_sets_the_next" says "whether the timer goes on"];
     /// The timer stands still, and any other signal of the process's sets it going.
@@ -39,7 +41,7 @@ carrick_wire::mistakes! {
     AWorkTimerRingsOnce => ["carrick-ladder work::it_keeps_its_beat" says "how often it rings"];
     /// The next signal of `ITIMER_PROF` comes as soon as its interval is over, however short that is. Each one uses CPU time, so another is due when it
     /// has come, and the program does nothing else any more.
-    AWorkTimerRingsWithoutABreak => ["carrick-ladder work::a_short_interval_leaves_time_to_work" says "it rings at each look"];
+    AWorkTimerRingsWithoutABreak => ["carrick-ladder work::a_short_interval_leaves_time_to_work" says "it rings without a break"];
     /// A process ends, and its timers stay at its gates.
     AWorkTimerOutlivesItsProcess => [
         "carrick-ladder work::a_timer_by_work_goes_with_its_process" says "O4: a gate went away while something waited for it",
