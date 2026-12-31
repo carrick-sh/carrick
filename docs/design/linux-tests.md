@@ -12,10 +12,10 @@ The old carrick has 564 small programs in `conformance-probes/`. Each tries one 
 | **3** | Programs from an image: `execve`, and files that nobody can change | 25 |
 | **4** | Threads, futexes and clocks | 32 |
 | **5** | Signals, job control, timers, `poll` and `epoll` | 122 |
-| **6** | Files that a program can change | 109 |
+| **6** | Files that a program can change | 103 |
 | **7** | Terminals, Unix sockets, and installing packages | 63 |
 | **8** | The network | 30 |
-| **later** | Nothing that a slice brings is enough | 143 |
+| **later** | Nothing that a slice brings is enough | 149 |
 
 Slice 1 only writes and exits, and every one of these programs does more than that before its `main` begins.
 
@@ -54,9 +54,9 @@ cargo run -p carrick-ladder --bin sort_probes -- --compare-with origin/old
 
 `abortdeath`, `alarmretval`, `blockingpipewrite`, `brkbeyondbreak` (arm64 only), `bsd_signal_xlate`, `childrusage`, `childsubreaper`, `clone3exithandled`, `clone3pidfdsig`, `clone3signalflight`, `cloneexithandled`, `cloneexitsig`, `epollclosenodel`, `epolletblockedhup`, `epolletchildhup`, `epolletmanyhup`, `epolletpipeeof`, `epollexclusive`, `epollforkeventfd`, `epollinmemwake`, `epollstaledel`, `epollstopcont`, `epollzoneclose`, `epollzoneeintr`, `epollzonepingpong`, `epollzonesigmask`, `epollzonetimeout`, `epollzonetrigger`, `eventfdsignalmatrix`, `execsig`, `execvereset`, `faultaddr`, `forkchildkernelcow`, `forkcowwaitoutput`, `forkexecstorm`, `forkprotectexec`, `forksigwalk`, `forksleepfork`, `futexcheckpointexit`, `futexforkrequeue`, `futexforkwakegroups`, `futexwaiterstates`, `itimer`, `itimerprofidle`, `killchld`, `killfault`, `killgroup`, `killreap`, `killrt`, `killtarget`, `maskfork`, `mprotectexec`, `mremapshrink`, `mtforkcorrupt`, `mtsigrelease`, `nanosleeprem`, `nativebrk` (arm64 only), `nxwritableimage` (arm64 only), `pauseeintr`, `pauseinterrupt2`, `pendingunblock`, `pidnsinitsig`, `pidnswait`, `pipelargewrite`, `pollevent`, `ppollunblock`, `preemptsigstorm`, `procladder`, `procladder_mt`, `proclife`, `procselfstatleader`, `procsignalmask`, `procsignalmulti`, `procstat`, `procstatstate`, `ringclockchild`, `roprotect`, `rtsigqueueinfo`, `rtsigqueueinfoxthread`, `rtsigtimedwaitsiginfo`, `saresethand`, `schedaffinitysibling`, `schedaffinitythreads`, `selectnfds`, `selecttimeout`, `selfraise`, `setpgidparentgroup`, `shmnestedfork`, `sigactionresetinfo`, `sigbadstack`, `sigchld`, `siginfo`, `signalexit`, `signalfd4`, `signalfdread`, `signalcalls`, `sigpairrace`, `sigpipewrite`, `sigqueueusr1`, `sigreenter`, `sigstopjobcontrol`, `sigsuspendxthread`, `sigtimedwaitintr`, `sigunblockpending`, `sigwaitalarm`, `sigwaitblock`, `sigwaitmatrix`, `sigwaitthread`, `tgsigqueue`, `threadstatstate`, `timeclock`, `timeschildren`, `tlbibroadcast`, `vforkpid`, `waitidcputime`, `waitidspec`, `waitrestart`, `waitsiblingsigchld`, `windowcoherence` (change it first), `xprocsigign`, `xsignal`, `xthreadsig`
 
-## Programs that slice 6 must pass (109)
+## Programs that slice 6 must pass (103)
 
-`aliassize`, `archiveflagmatrix`, `chmodfollowsymlink`, `clonefilesexec`, `clonefileshare`, `cluster10errno`, `copyrangeflags`, `coredumpbit`, `dentrycache` (change it first), `dirops`, `dirrenamecache`, `fallocatebig`, `fchmoddir`, `fdio`, `fdstat`, `fgetflcreate`, `fifoepolleof`, `fifoforkeof`, `fifonode`, `fifoopenmatrix`, `fileaccessmode`, `flocklock`, `forkfault`, `forkfiletable`, `forkreadexitcow`, `forkshared`, `fsescapeguard`, `fsetfl`, `fsmeta`, `fstatatflags`, `futexghost`, `futexpingpong`, `futexshare`, `futexsharedalias`, `futexsharedto`, `futexwakecount`, `hostreadunmap`, `iovecedge`, `lchownsymlink`, `legacyfs`, `linkatflag`, `ltpcheckpoint`, `ltpcheckpointexec`, `lutimesym`, `lxattr`, `mem`, `memfdcreate`, `memfdsealmatrix`, `memfdsharedcoherence`, `memflagmatrix`, `memmap`, `mincoreedge`, `mkdirsetgid`, `mknoddevnode`, `mmapdevzero`, `mmapexecshared`, `mmapfile`, `mmapfileforkwriteback`, `mmapfileshare_mt`, `mmapmunmap`, `mmapprivatefiletrack`, `mmapprivfile`, `mremapfixedshared`, `mremapmove`, `mremapsharedshrink`, `msyncalign`, `namei_escape`, `nativeprefixwrite` (change it first), `oappendroundtrip`, `odirectory`, `opathfd`, `openat2valid`, `openbrokensymlinkcreate`, `openeloop`, `openexcldir`, `otmpfileforkexec`, `overlaysymlink`, `patherrno`, `pathflagmatrix` (change it first), `pathnonutf8`, `pipeextra`, `preadspecial`, `preadv2flags`, `preadvwronly`, `protnonesyscall`, `readpasteof`, `readwronly`, `renameexchange`, `roreadwrite`, `seekholedata`, `seekholemap`, `sendfilebadf`, `shmlinkat`, `siglongjmpaltstack`, `splicepipe`, `splicepipeempty`, `statfdino`, `symlinkfollow`, `symlinkmknod`, `syncfilerange`, `telemetrymap`, `tmpfileatime`, `tmpfilewrite`, `unicodenorm`, `unlinkatbindmount`, `vfs_mount_rw`, `vmsplicepipe`, `writeseek`, `zerolenio`
+`aliassize`, `archiveflagmatrix`, `chmodfollowsymlink`, `clonefilesexec`, `clonefileshare`, `cluster10errno`, `copyrangeflags`, `coredumpbit`, `dentrycache` (change it first), `dirops`, `dirrenamecache`, `fallocatebig`, `fchmoddir`, `fdio`, `fdstat`, `fgetflcreate`, `fifoepolleof`, `fifoforkeof`, `fifonode`, `fifoopenmatrix`, `fileaccessmode`, `flocklock`, `forkfault`, `forkfiletable`, `forkreadexitcow`, `forkshared`, `fsescapeguard`, `fsetfl`, `fsmeta`, `fstatatflags`, `futexghost`, `futexpingpong`, `futexshare`, `futexsharedalias`, `futexsharedto`, `futexwakecount`, `hostreadunmap`, `iovecedge`, `lchownsymlink`, `legacyfs`, `linkatflag`, `ltpcheckpoint`, `ltpcheckpointexec`, `lutimesym`, `lxattr`, `mem`, `memfdcreate`, `memfdsharedcoherence`, `memflagmatrix`, `memmap`, `mincoreedge`, `mkdirsetgid`, `mknoddevnode`, `mmapdevzero`, `mmapexecshared`, `mmapfile`, `mmapfileforkwriteback`, `mmapfileshare_mt`, `mmapmunmap`, `mmapprivatefiletrack`, `mmapprivfile`, `mremapfixedshared`, `mremapmove`, `mremapsharedshrink`, `msyncalign`, `namei_escape`, `nativeprefixwrite` (change it first), `oappendroundtrip`, `odirectory`, `opathfd`, `openbrokensymlinkcreate`, `openeloop`, `openexcldir`, `otmpfileforkexec`, `overlaysymlink`, `patherrno`, `pathflagmatrix` (change it first), `pathnonutf8`, `pipeextra`, `preadspecial`, `preadvwronly`, `protnonesyscall`, `readpasteof`, `readwronly`, `roreadwrite`, `seekholedata`, `seekholemap`, `sendfilebadf`, `shmlinkat`, `siglongjmpaltstack`, `splicepipe`, `statfdino`, `symlinkfollow`, `symlinkmknod`, `syncfilerange`, `telemetrymap`, `tmpfileatime`, `tmpfilewrite`, `unicodenorm`, `unlinkatbindmount`, `vfs_mount_rw`, `writeseek`, `zerolenio`
 
 ## Programs that slice 7 must pass (63)
 
@@ -372,7 +372,7 @@ Every program also makes the calls with which a static program in Rust begins, a
 | `mcastjoingroup` | 8 | `close`, `setsockopt`, `socket` | — | yes, exit [0] | — | network | keep | — |
 | `mem` | 6 | `close`, `ftruncate`, `madvise`, `mlock`, `mremap`, `msync`, `munlock`, `open` | — | yes, exit [0] | — | — | keep | — |
 | `memfdcreate` | 6 | `close`, `memfd_create` | — | yes, exit [0] | — | — | keep | — |
-| `memfdsealmatrix` | 6 | `close`, `dup`, `fcntl`, `ftruncate`, `memfd_create`, `pread64`, `pwrite64`, `setitimer` | — | yes, exit [0] | — | — | keep | Uses fcntl(F_ADD_SEALS/F_GET_SEALS) for memfd sealing, matching memfd_create in slice 6. |
+| `memfdsealmatrix` | later | `close`, `dup`, `fcntl`, `ftruncate`, `memfd_create`, `pread64`, `pwrite64`, `setitimer` | — | yes, exit [0] | — | — | keep | Left slice 6 (owner, 31 December 2026): memfd sealing (F_ADD_SEALS/F_GET_SEALS) is deferred (#5825). |
 | `memfdsecret` | later | `close`, `fcntl`, `fstat`, `ftruncate`, `lseek`, `memfd_secret`, `open`, `read`, `readlink` | `/proc/<pid>/fd/<n>`, `/proc/<pid>/mem` | yes, exit [0] | — | — | keep | — |
 | `memfdsharedcoherence` | 6 | `close`, `dup`, `fork`, `ftruncate`, `memfd_create`, `msync`, `pread64`, `pwrite64`, `setitimer`, `wait4` | — | yes, exit [0] | — | — | keep | — |
 | `memflagmatrix` | 6 | `clock_gettime`, `close`, `fork`, `madvise`, `mincore`, `mremap`, `nanosleep`, `pipe`, `read`, `restart_syscall`, `wait4` | — | yes, exit [0] | — | — | keep | — |
@@ -438,7 +438,7 @@ Every program also makes the calls with which a static program in Rust begins, a
 | `oomscoreadj` | later | `access`, `clock_gettime`, `close`, `fcntl`, `fork`, `fstat`, `kill`, `lseek`, `open`, `pause`, `pipe`, `read`, `wait4` | `/proc/<pid>/oom_score_adj` | yes, exit [0] | — | — | keep | — |
 | `opathfd` | 6 | `close`, `fchmod`, `fchown`, `fgetxattr`, `fstat`, `mkdir`, `open`, `read` | — | yes, exit [0] | — | — | keep | — |
 | `openat2resolve` | 7 | `close`, `mkdir`, `open`, `openat2`, `symlink`, `unlink` | `/proc/<pid>/fd/<n>`, `/proc/<pid>/status` | yes, exit [0] | — | — | keep | — |
-| `openat2valid` | 6 | `close`, `openat2` | — | yes, exit [0] | — | — | keep | — |
+| `openat2valid` | later | `close`, `openat2` | — | yes, exit [0] | — | — | keep | Left slice 6 (owner, 31 December 2026): openat2 is deferred (#5824). |
 | `openbrokensymlinkcreate` | 6 | `close`, `lstat`, `mkdir`, `open`, `stat`, `symlink`, `unlink` | — | yes, exit [0] | — | — | keep | — |
 | `openeloop` | 6 | `open`, `symlink`, `unlink` | — | yes, exit [0] | — | — | keep | — |
 | `openempty` | 3 | `close`, `open`, `openat` | `/dev/null` | yes, exit [0] | — | — | keep | — |
@@ -504,7 +504,7 @@ Every program also makes the calls with which a static program in Rust begins, a
 | `prctlerrors` | later | `capget`, `capset`, `prctl` | — | yes, exit [0] | — | — | keep | Tests prctl(PR_SET_SECCOMP/PR_CAPBSET_DROP/PR_CAP_AMBIENT), which are already later. |
 | `prctlnnp` | later | `prctl` | — | yes, exit [0] | — | — | keep | Tests prctl(PR_SET_NO_NEW_PRIVS), which is already later. |
 | `preadspecial` | 6 | `close`, `open`, `pipe`, `pread64`, `readv` | — | yes, exit [0] | — | — | keep | — |
-| `preadv2flags` | 6 | `close`, `open`, `preadv2`, `unlink` | — | yes, exit [0] | — | — | keep | — |
+| `preadv2flags` | later | `close`, `open`, `preadv2`, `unlink` | — | yes, exit [0] | — | — | keep | Left slice 6 (owner, 31 December 2026): preadv2/pwritev2 flags are deferred (#5823). |
 | `preadvwronly` | 6 | `close`, `mkdir`, `open`, `preadv` | — | yes, exit [0] | — | — | keep | — |
 | `preemptsigstorm` | 5 | `clock_gettime`, `clone`, `close`, `futex`, `getpid`, `gettid`, `nanosleep`, `openat`, `restart_syscall`, `rt_sigreturn`, `sched_yield`, `setitimer`, `tgkill` | `/dev/null` | yes, exit [0] | — | multi-thread | keep | — |
 | `probeinit` | 3 | `access` | — | yes, exit [0] | — | — | leave | A helper of the old carrick's test runner. It starts /tmp/p, and without that it only says that there is none. |
@@ -554,7 +554,7 @@ Every program also makes the calls with which a static program in Rust begins, a
 | `recursionguard` | 3 | `fork`, `mremap`, `prlimit64`, `wait4` | — | yes, exit [0] | — | — | keep | — |
 | `recverrqueue` | 8 | `close`, `recvfrom`, `socket` | — | yes, exit [0] | — | network | keep | — |
 | `recvmsgtrunc` | 7 | `close`, `recvmsg`, `sendto`, `socketpair` | — | yes, exit [0] | — | — | keep | — |
-| `renameexchange` | 6 | `close`, `mkdir`, `open`, `read`, `renameat2` | — | yes, exit [0] | — | — | keep | — |
+| `renameexchange` | later | `close`, `mkdir`, `open`, `read`, `renameat2` | — | yes, exit [0] | — | — | keep | Left slice 6 (owner, 31 December 2026): RENAME_EXCHANGE is deferred (#5826). |
 | `reparenttoinit` | 4 | `clock_gettime`, `close`, `fork`, `getppid`, `nanosleep`, `pipe`, `read`, `wait4` | — | yes, exit [0] | — | — | keep | — |
 | `ringclockchild` | 5 | `clock_gettime`, `fork`, `gettimeofday`, `setitimer`, `times`, `wait4` | — | yes, exit [0] | yes, exit [0] | dynamic libc (vDSO) | keep | Highest calls are setitimer and times (slice 5); gettimeofday pairs with clock_gettime in slice 3. |
 | `rlimitasdata` | 3 | `fork`, `mremap`, `prlimit64`, `wait4` | — | yes, exit [0] | — | — | keep | — |
@@ -632,7 +632,7 @@ Every program also makes the calls with which a static program in Rust begins, a
 | `splicematrix` | 7 | `close`, `fcntl`, `getpid`, `lseek`, `open`, `pipe2`, `read`, `socketpair`, `splice`, `tee`, `unlink`, `vmsplice` | — | yes, exit [0] | — | — | keep | — |
 | `splicenetpoll` | 8 | `accept4`, `bind`, `clock_gettime`, `clock_nanosleep`, `clone`, `close`, `connect`, `epoll_create1`, `epoll_ctl`, `epoll_pwait`, `fcntl`, `futex`, `getsockname`, `gettid`, `listen`, `pipe2`, `read`, `setsockopt`, `socket`, `splice` | — | yes, exit [0] | — | network, multi-thread | keep | — |
 | `splicepipe` | 6 | `close`, `lseek`, `open`, `pipe`, `read`, `splice` | — | yes, exit [0] | — | — | keep | — |
-| `splicepipeempty` | 6 | `close`, `fork`, `nanosleep`, `open`, `pipe`, `pread64`, `splice`, `vmsplice`, `wait4` | — | yes, exit [0] | — | — | keep | — |
+| `splicepipeempty` | later | `close`, `fork`, `nanosleep`, `open`, `pipe`, `pread64`, `splice`, `vmsplice`, `wait4` | — | yes, exit [0] | — | — | keep | Left slice 6 (owner, 31 December 2026): splice empty-pipe edge cases are deferred (#5822). |
 | `spliceunixpoll` | 8 | `accept4`, `bind`, `clock_gettime`, `clock_nanosleep`, `clone`, `close`, `connect`, `epoll_create1`, `epoll_ctl`, `epoll_pwait`, `fcntl`, `futex`, `getpid`, `getsockname`, `gettid`, `listen`, `pipe2`, `read`, `setsockopt`, `socket`, `splice`, `unlink` | — | yes, exit [0] | — | network, multi-thread | keep | — |
 | `stackgrowmain` | 4 | `clone`, `futex`, `gettid`, `prlimit64` | — | yes, exit [0] | — | multi-thread | keep | — |
 | `statfdino` | 6 | `close`, `fstat`, `fsync`, `lstat`, `mkdir`, `open`, `rmdir`, `stat`, `symlink`, `unlink` | — | yes, exit [0] | — | — | keep | — |
@@ -688,7 +688,7 @@ Every program also makes the calls with which a static program in Rust begins, a
 | `vforkpid` | 5 | `clone`, `getpid`, `kill`, `rt_sigreturn`, `wait4` | — | yes, exit [0] | — | — | keep | — |
 | `vforkvmshare` | 4 | `clone`, `wait4` | — | yes, exit [0] | — | — | keep | — |
 | `vfs_mount_rw` | 6 | `close`, `fcntl`, `fstat`, `getdents64`, `link`, `lseek`, `open`, `read`, `rename`, `unlink` | `/dev`, `/dev/shm/<name>` | yes, exit [0] | — | — | keep | — |
-| `vmsplicepipe` | 6 | `close`, `pipe`, `read`, `vmsplice` | — | yes, exit [0] | — | — | keep | — |
+| `vmsplicepipe` | later | `close`, `pipe`, `read`, `vmsplice` | — | yes, exit [0] | — | — | keep | Left slice 6 (owner, 31 December 2026): vmsplice is deferred (#5822). |
 | `waitexitstorm` | 2 | `fork`, `wait4` | — | yes, exit [0] | — | — | keep | — |
 | `waitidcputime` | 5 | `clock_nanosleep`, `fork`, `getrusage`, `restart_syscall`, `wait4`, `waitid` | — | yes, exit [0] | — | — | keep | Asks for the processor time of an ended child. The owner moved that to slice 5 on 2026-12-27. |
 | `waitidsiuid` | 7 | `clock_gettime`, `close`, `fork`, `geteuid`, `getuid`, `pipe2`, `read`, `setresuid`, `waitid` | — | yes, exit [0] | — | — | keep | — |

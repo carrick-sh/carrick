@@ -351,8 +351,8 @@
     "note": "Calls mmap(NULL, 4096, ..., MAP_SHARED|MAP_ANONYMOUS); Mapped::Shared enters in slice 3 (SLICES.md)."
   },
   "memfdsealmatrix": {
-    "slice": "6",
-    "note": "Uses fcntl(F_ADD_SEALS/F_GET_SEALS) for memfd sealing, matching memfd_create in slice 6."
+    "slice": "later",
+    "note": "Left slice 6 (owner, 31 December 2026): memfd sealing (F_ADD_SEALS/F_GET_SEALS) is deferred (#5825)."
   },
   "mmapcluster": {
     "slice": "7",
@@ -439,6 +439,10 @@
     ],
     "note": "Arm64 code read: on x86-64 prints requires aarch64; on arm64 catches SIGSEGV/SIGBUS/SIGILL in a handler and returns, sleeps, and execves itself (slice 5)."
   },
+  "openat2valid": {
+    "slice": "later",
+    "note": "Left slice 6 (owner, 31 December 2026): openat2 is deferred (#5824)."
+  },
   "packetv3state": {
     "slice": "later",
     "note": "Opens AF_PACKET (already later) alongside SIOCGIFINDEX interface query."
@@ -510,6 +514,10 @@
     "slice": "later",
     "note": "Tests prctl(PR_SET_NO_NEW_PRIVS), which is already later."
   },
+  "preadv2flags": {
+    "slice": "later",
+    "note": "Left slice 6 (owner, 31 December 2026): preadv2/pwritev2 flags are deferred (#5823)."
+  },
   "probeinit": {
     "action": "leave",
     "note": "A helper of the old carrick's test runner. It starts /tmp/p, and without that it only says that there is none."
@@ -538,6 +546,10 @@
       "aarch64"
     ],
     "note": "Uses ptrace (later) and fails to link on x86-64 because carrick_ptrace_text_target is only defined under #[cfg(target_arch = \"aarch64\")]."
+  },
+  "renameexchange": {
+    "slice": "later",
+    "note": "Left slice 6 (owner, 31 December 2026): RENAME_EXCHANGE is deferred (#5826)."
   },
   "ringclockchild": {
     "slice": "5",
@@ -637,6 +649,10 @@
     "slice": "later",
     "note": "Tests prctl(PR_SET_NO_NEW_PRIVS), which is already later."
   },
+  "splicepipeempty": {
+    "slice": "later",
+    "note": "Left slice 6 (owner, 31 December 2026): splice empty-pipe edge cases are deferred (#5822)."
+  },
   "syscallregpreserve": {
     "slice": "2",
     "needs": [
@@ -698,6 +714,10 @@
   "vdsosymbols": {
     "slice": "later",
     "note": "No slice in DESIGN.md 7 builds a vDSO; checks whether a vDSO is present and what symbols it exports."
+  },
+  "vmsplicepipe": {
+    "slice": "later",
+    "note": "Left slice 6 (owner, 31 December 2026): vmsplice is deferred (#5822)."
   },
   "waitidcputime": {
     "slice": "5",
