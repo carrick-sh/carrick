@@ -267,14 +267,24 @@ impl<S: Sys> Thread<S> {
         }
         self.waiting_at.read()
     }
-    /// Publishes where the running thread came in just before `park()`. Returns the odd seqlock turn.
+    /// The same for a thread that has counted itself in a [`Halt`](crate::Halt) which is on. The caller has the lock under which it did. It has
+    /// written this down before that, so it's here also while it's still on its way to its sleep. `None` only if a kill has ended its standing.
+    pub fn stands_in(&self) -> Option<crate::WaitingIn> {
+        self.waiting_at.read()
+    }
+    /// Publishes where the running thread came in just before `park()`, or before it stands. Returns the odd seqlock turn, or `None` if it's
+    /// there already.
     pub(crate) fn enter_wait(&self) -> Option<crate::WaitTurn> {
+        if self.waiting_at.is_there() {
+            return None;
+        }
         let ptr = self.regs_ptr.load(Relaxed);
         if ptr.is_null() {
             return None;
         }
         // SAFETY: `regs_ptr` is non-null only while this thread is inside `run_program`, and
-        // `enter_wait` runs on this thread itself inside `switch_away` with no `&mut` borrow of `regs` live.
+        // `enter_wait` runs on this thread itself, inside `switch_away` or at the beginning of `Cx::stands_still`, with no `&mut` borrow of
+        // `regs` live.
         let regs = unsafe { &*ptr };
         let what = if self.has_fault.load(Relaxed) == 0 && self.not_in_call.load(Relaxed) == 0 {
             let (nr, args) = regs.call_words();
@@ -292,7 +302,7 @@ impl<S: Sys> Thread<S> {
         };
         Some(self.waiting_at.enter(what))
     }
-    /// Marks the running thread as no longer waiting right after `switch_away` returns.
+    /// Marks the running thread as no longer waiting right after `switch_away` returns, or once it needn't stand any more.
     pub(crate) fn leave_wait(&self, odd: Option<crate::WaitTurn>) {
         if let Some(odd) = odd {
             self.waiting_at.leave(odd);

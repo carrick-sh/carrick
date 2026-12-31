@@ -4731,6 +4731,8 @@ const PROC_SCAN_LIMIT: usize = 64;
 pub(crate) enum ProcSyscall {
     Running,
     Waiting(WaitingIn),
+    /// Its process has stopped, and it has counted itself among those that stand. It may be on its way to its sleep still.
+    Stands(WaitingIn),
     Zombie,
 }
 
@@ -5063,7 +5065,7 @@ impl<S: Sys> Family<S> {
                 }
                 Person::Lives { member, main, .. } => {
                     let nth = checked.nth.unwrap_or(*main);
-                    let Some(waiting) = member.signals.proc_thread_syscall(at, nth) else {
+                    let Some(its) = member.signals.proc_thread_syscall(at, nth) else {
                         return if checked.is_leader {
                             Ok(ProcSyscall::Zombie)
                         } else {
@@ -5076,10 +5078,7 @@ impl<S: Sys> Family<S> {
                     if wrong!(ProcSyscallAlwaysRunning) {
                         return Ok(ProcSyscall::Running);
                     }
-                    Ok(match waiting {
-                        Some(w) => ProcSyscall::Waiting(w),
-                        None => ProcSyscall::Running,
-                    })
+                    Ok(its)
                 }
                 Person::Comes | Person::Thread { .. } | Person::OnlyAName(_) => Err(Errno::ESRCH),
             }

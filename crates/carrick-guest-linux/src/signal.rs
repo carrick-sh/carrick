@@ -9,7 +9,7 @@
 //! Each declaration has its call's arguments in the order of its man page.
 use crate::{
     CpuOf, Fits, LengthOf, LinuxRegs, Place, PlaceOrNull, RoomFor, arguments,
-    family::{HasStood, Look, Member, Remains},
+    family::{HasStood, Look, Member, ProcSyscall, Remains},
     fewer_in_the_model,
     linux::{Early, LinuxThread},
     tests_beside,
