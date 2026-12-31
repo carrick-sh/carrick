@@ -103,6 +103,10 @@ impl UserRegs for FakeRegs {
     fn call_words(&self) -> (u64, [u64; 6]) {
         (self.call[0], [self.call[1], self.call[2], 0, 0, 0, 0])
     }
+    fn mark(&self) -> Mark {
+        let [n, one, two] = self.call;
+        Mark::of(&[self.pc, self.sp, n, one, two, self.turns])
+    }
 }
 
 impl carrick_toy::ToyRegs for FakeRegs {

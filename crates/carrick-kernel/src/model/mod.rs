@@ -36,6 +36,7 @@
 //! | something that is watched, beside whoever takes it, a second one, and every kind of end (`SLICE5.md` 5.7) | `lookouts.rs` |
 //! | what is shown of a thing, beside a newer change, whoever looks, and the kernel's thread (`SLICE5.md` 5.7) | `shown.rs` |
 //! | a pipe's end, beside a close, a kill, a pause and somebody who only watches (#5219) | `pipes.rs` |
+//! | an operation on a pipe that goes on after its call has returned, before its code: beside news, a cancel, the last handle, the end of its program and an exec (#5219) | `operations.rs` |
 //! | one that wants to be alone, beside two others or beside memory that is lent (`SLICE4.md` 4.9) | `alone.rs` |
 //!
 //! The lists in `src/mistakes` say what each scenario must notice.
@@ -120,6 +121,8 @@ mod memory;
 #[path = "../../../carrick-guest-linux/src/news.rs"]
 #[expect(dead_code, reason = "no scenario watches for a signal")]
 mod news;
+#[cfg(test)]
+mod operations;
 #[cfg(test)]
 mod picks;
 #[cfg(test)]
