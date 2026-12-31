@@ -315,8 +315,7 @@ pub(crate) fn pread64<S: Sys>(
     | What::Output(_)
     | What::Reading(_)
     | What::Writing(_)
-    | What::Counter(_)
-    | What::Timer(_) = open.what()
+    | What::Counter(_) = open.what()
     {
         return Err(Errno::ESPIPE.into());
     }

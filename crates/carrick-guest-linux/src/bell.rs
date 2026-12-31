@@ -37,8 +37,19 @@ pub(crate) enum SetTo {
 }
 struct Due {
     set: SetTo,
+    /// Which setting this is.
+    setting: Setting,
     /// So late it is at least, as whoever was here last has seen it.
     now: Moment,
+}
+/// Each has another one. So a read that has got its count knows whether what comes after that is of the same timer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Setting(u64);
+/// How often it has come, and nothing for whoever only looks.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Came {
+    times: TimerCount,
+    of: Setting,
 }
 /// What the clock was asked for at last: this moment, and what that is in its ticks. `None` if it has rung, or if there is nothing to wait for.
 struct Asked(Option<(Ticks, Moment)>);
@@ -56,6 +67,10 @@ pub(crate) enum Does {
 impl Due {
     fn is(&mut self, now: Moment) {
         self.now = self.now.max(now)
+    }
+    fn sets(&mut self, new: SetTo) {
+        self.set = new;
+        self.setting.0 = self.setting.0.wrapping_add(1)
     }
     fn has_come(&self) -> bool {
         matches!(self.set, SetTo::Comes { then, .. } if then <= self.now)
@@ -82,14 +97,13 @@ impl Due {
 impl State for Due {
     type Shared = ();
     type Want = Does;
-    /// How often it has come, and nothing for whoever only looks.
-    type Got = TimerCount;
+    type Got = Came;
     const NAME: &'static str = "the timer of a timerfd";
     fn ready(&self, _: &(), _: &Does) -> bool {
         self.has_come()
     }
-    fn take(&mut self, _: &(), does: &Does) -> TimerCount {
-        match (does, self.set) {
+    fn take(&mut self, _: &(), does: &Does) -> Came {
+        let times = match (does, self.set) {
             (Does::Takes, SetTo::Comes { every, .. }) if every.is_zero() => {
                 self.set = SetTo::Off { every };
                 TimerCount::ONCE
@@ -100,11 +114,16 @@ impl State for Due {
                     every,
                 };
                 if wrong!(OnlyOneTimeIsCounted) {
-                    return TimerCount::ONCE;
+                    TimerCount::ONCE
+                } else {
+                    TimerCount::once_and(then.beats_until(self.now, every))
                 }
-                TimerCount::once_and(then.beats_until(self.now, every))
             }
             (Does::Takes, SetTo::Off { .. }) | (Does::Looks, _) => TimerCount::NONE,
+        };
+        Came {
+            times,
+            of: self.setting,
         }
     }
 }
@@ -118,6 +137,7 @@ impl<S: Sys> Bell<S> {
             set: SetTo::Off {
                 every: Duration::ZERO,
             },
+            setting: Setting(0),
             now: Moment::since_zero(Duration::ZERO),
         };
         Bell {
@@ -135,14 +155,16 @@ impl<S: Sys> Bell<S> {
     ) -> Interval {
         Self::follows(this, at, kernel, |due| {
             let old = due.interval();
-            due.set = new;
+            due.sets(new);
             old
         })
     }
     pub(crate) fn asks<H: Level>(&self, at: &mut At<'_, H>, kernel: &Kernel<S>) -> Interval {
         let now = kernel.moment_after(Duration::ZERO);
         self.due.with(at, |due, _| {
-            due.is(now);
+            if !wrong!(WhatIsLeftIsOld) {
+                due.is(now)
+            }
             due.interval()
         })
     }
@@ -161,15 +183,20 @@ impl<S: Sys> Bell<S> {
             None => this.due.try_now(at, &Does::Takes),
         };
         let Some(got) = got else { return Ok(None) };
-        // The clock may have let it go long before it has a CPU. What has come since then belongs to this read too.
+        // The clock may have let it go long before it has a CPU. What has come since then belongs to this read too, unless somebody has set it
+        // meanwhile: that throws away what nobody has read, and the new setting's times are for the next read.
         let more = Self::follows(this, at, kernel, |due| {
-            if due.has_come() {
-                due.take(&(), &Does::Takes)
+            let same = due.setting == got.of || wrong!(OneReadAddsTwoSettings);
+            if same && due.has_come() {
+                due.take(&(), &Does::Takes).times
             } else {
                 TimerCount::NONE
             }
         });
-        Ok(Some(got.and(more)))
+        if wrong!(WhatComesAfterTheGrantIsLost) {
+            return Ok(Some(got.times));
+        }
+        Ok(Some(got.times.and(more)))
     }
     /// Does this to it, and the clock rings for its next time from then on, and for nothing else.
     fn follows<H: Level, R>(

@@ -27,6 +27,7 @@ carrick_kernel::scenarios! {
     a_ring_beside_a_poll = a_ring_beside_a_poll::<SHIPS>, None;
     a_ring_beside_a_later_time = a_ring_beside_a_later_time::<SHIPS>, None;
     a_late_ring_beside_a_read = a_late_ring_beside_a_read::<SHIPS>, None;
+    a_read_beside_the_next_setting = a_read_beside_the_next_setting::<SHIPS>, None;
     a_ring_beside_the_last_close = a_ring_beside_the_last_close::<SHIPS>, None;
 }
 
@@ -164,6 +165,24 @@ fn a_late_ring_beside_a_read<const SHIPS: bool>() {
         it_is(Ticks(22));
         assert_eq!(it.reads(1, None), TimerCount::once_and(1), "since then");
         assert_eq!(it.is_left(), seconds(3), "it has lost its beat");
+        it.bell.close(&mut top().lend())
+    })
+}
+/// Somebody reads on another CPU. It comes at 5, and then somebody sets it again, to that same time. Each setting has come once, and what nobody
+/// has read of the first one is gone. So no read says two.
+fn a_read_beside_the_next_setting<const SHIPS: bool>() {
+    Timerfd::<SHIPS>::with(|it| {
+        it.sets(5);
+        let reader = it.clone();
+        beside::<SHIPS>(move || {
+            has_the_second_clock();
+            let got = reader.reads(0, Some(Until::default()));
+            assert_eq!(got, TimerCount::ONCE, "one read has two settings");
+            drop(reader)
+        });
+        rings_at::<SHIPS>(5);
+        it.sets(5);
+        join_all::<SHIPS>();
         it.bell.close(&mut top().lend())
     })
 }

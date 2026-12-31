@@ -116,6 +116,41 @@ fn one_that_nobody_reads_rings_once() {
         stop(host)
     })
 }
+/// It comes every 5 seconds, and the CPU is so late that it's 12 when its clock says a word. A sleeping reader hears of both times. If nobody reads,
+/// what is left goes by the clock too, and not by the time that has rung.
+#[test]
+fn a_late_clock_loses_no_time() {
+    alone("timerfds::a_late_clock_loses_no_time", || {
+        let (mut host, mut slow) = (linux_then(1), Slow::new(PAGE));
+        for (job, reads) in [(1, true), (2, false)] {
+            let mut all = Family::new();
+            let begins = all.here();
+            all.has_a_timerfd(0);
+            all.sets_it([5, 0, 5, 0]);
+            if reads {
+                all.reads_it(2)
+            } else {
+                all.comes_to(FIRST);
+            }
+            all.finds_it([5, 0, 3, 0]);
+            all.ends();
+            if !reads {
+                host.hold(FIRST)
+            }
+            launch_linux(&mut host, job, [0; 3], &program(&all.0, begins.0));
+            slow.serve(&mut host, |_, _| ());
+            host.time_passes(Ticks(12 * HZ));
+            assert_eq!(host.ring_due(), 1, "it rings once, reads: {reads}");
+            if !reads {
+                host.let_go(FIRST)
+            }
+            slow.serve(&mut host, |_, _| ());
+            let last = slow.news.last();
+            assert_eq!(last, Some(&(job, EXITED)), "how it ended, reads: {reads}")
+        }
+        stop(host)
+    })
+}
 /// 1,000 timers go in one program, each long before its time, and then 1,000 more in the next. There is as much in use after both.
 #[test]
 fn a_timer_goes_with_its_file() {
@@ -221,4 +256,28 @@ fn a_read_beside_a_rest_gets_each_time_once() {
             stop(host)
         },
     )
+}
+/// What nobody has asked real Linux about is unwritten and counted, and has no made-up answer.
+#[test]
+fn what_nobody_asked_is_unwritten() {
+    const FIONREAD: u64 = 0x541b;
+    let [fstat, lseek, ioctl, pread64, fstatfs, fadvise64] = [5, 8, 16, 17, 138, 221];
+    let mut all = Family::new();
+    let begins = all.here();
+    all.has_a_timerfd(0);
+    let calls = [
+        [fstat, ONE.into(), GIVES.into()],
+        [lseek, ONE.into(), 0],
+        [ioctl, with_a_third(ONE, GIVES), FIONREAD],
+        [pread64, with_a_third(ONE, 8), GIVES.into()],
+        [fstatfs, ONE.into(), GIVES.into()],
+        [fadvise64, ONE.into(), 0],
+    ];
+    for call in calls {
+        all.asks(call, Errno::ENOSYS.into())
+    }
+    all.ends();
+    alone("timerfds::what_nobody_asked_is_unwritten", move || {
+        assert_eq!(gaps_then(&all, begins), Gaps::unwritten(6))
+    })
 }
