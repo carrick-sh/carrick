@@ -1,7 +1,7 @@
 //! Locks. Each is a closure, so `?` can't skip the release.
 use crate::{
     At, AtomU64, Current, Ended, Gate, LayoutL, Level, MaySleep, MayWaitForever, ObjectL, Platform,
-    Prompt, RawLock, Slot, Spin, State, Until, check,
+    Prompt, RawLock, Slot, Spin, State, Unsorted, Until, check,
     drain::queue_woken,
     gate::{Beside, Goes, Line},
     level::spins,
@@ -280,6 +280,7 @@ const RW_READERS: u64 = RW_PARKED - 1;
 
 impl<P: Platform> Beside for RwWord<P> {
     type Seen = ();
+    type Order = Unsorted;
     fn now(&self) {}
 }
 impl<P: Platform> Default for RwWord<P> {

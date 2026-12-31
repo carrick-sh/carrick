@@ -20,8 +20,8 @@ use carrick_mem::{
 };
 use carrick_sync::{
     AlarmIs, AskFor, At, ChangeL, Clock, CpuL, Current, Drain, DrainList, Keep, Keeps, Law, Level,
-    Locked, MaySleep, MembersL, OnCpu, Owed, Platform, RawLock, Spin, SpinLock, TimerL, Timers,
-    Top, WhichWork, Words, is_apart,
+    Locked, MaySleep, MembersL, NextTime, OnCpu, Owed, Platform, RawLock, Spin, SpinLock, TimerL,
+    Timers, Top, WhichWork, Words, is_apart,
 };
 #[cfg(carrick_planted)]
 use carrick_wire::ForAPage;
@@ -48,6 +48,9 @@ pub(crate) const SLICE: Duration = Duration::from_millis(3);
 /// How long a CPU may put off a wake at most, while a program computes: a tenth of a slice. So a wrong guess costs no more than that, and
 /// a program whose guesses are right pays for one alarm in this time.
 const BRAKES_IN_A_SLICE: u64 = 10;
+/// If many times are due at once, programs have at least so much of a slice between two portions: 100 us. The way out to set the alarm and the one
+/// back in come out of that. [`TIMES_IN_ONE_HOLD`](Platform::TIMES_IN_ONE_HOLD) says what was measured.
+const PAUSES_IN_A_SLICE: u64 = 30;
 /// A thread may lose a twentieth of its time by waiting for a CPU that owes its wake. So 20 times what it has lost has to go by.
 const WHAT_IS_LOST_COUNTS: u64 = 20;
 /// It saves up so many whole brakes at most, and is kept only while it has one. The second is there so that nothing changes if the host
@@ -105,6 +108,10 @@ pub struct ThisCpu<S: Sys> {
     alarm: Cell<Option<Ticks>>,
     /// The earliest timer deadline on this CPU's clock, so a late timer counts even without an interrupt.
     timer_alarm: Cell<Option<Ticks>>,
+    /// More were due at this CPU's clock than one hold lets go, and here it goes on with the rest: [`rests`](ThisCpu::rests).
+    rest_at: Cell<Option<Ticks>>,
+    /// How long programs have at least between two portions of a rest.
+    pauses_for: Ticks,
     /// When this CPU's current 3 ms slice ends (belongs to the CPU, not each thread: point 6).
     /// `RunQueue::sliced` under `CpuL` is the sole truth of whether a slice is needed (point 4).
     slice_end: Cell<Option<Ticks>>,
@@ -172,16 +179,22 @@ impl<S: Sys> ThisCpu<S> {
     pub unsafe fn install(place: NonNull<ThisCpu<S>>, now: Ticks, ground: Ground<S>) {
         // SAFETY: the caller's.
         unsafe {
-            place.write(ThisCpu::new(now, ground, Ticks(0)));
+            let lengths = Lengths {
+                pause: Ticks(1), // so that a model has time in it
+                ..Lengths::of(Ticks(0))
+            };
+            place.write(ThisCpu::new(now, ground, lengths));
             S::A::cpu().set_kernel(place.as_ptr().cast())
         }
     }
-    fn new(now: Ticks, ground: Ground<S>, brakes_after: Ticks) -> ThisCpu<S> {
+    fn new(now: Ticks, ground: Ground<S>, lengths: Lengths) -> ThisCpu<S> {
         ThisCpu {
             host: HostPort::new(ground.requests, S::A::cpu().id),
             timers: Timers::new(Clock::new(now)),
             alarm: Cell::new(None),
             timer_alarm: Cell::new(None),
+            rest_at: Cell::new(None),
+            pauses_for: lengths.pause,
             slice_end: Cell::new(None),
             looks_at: Cell::new(None),
             slice_ended: Cell::new(false),
@@ -198,7 +211,7 @@ impl<S: Sys> ThisCpu<S> {
             has_woken: Cell::new(false),
             owes: Cell::new(false),
             brake: Cell::new(None),
-            brakes_after,
+            brakes_after: lengths.brake,
         }
     }
     /// The thread can't move to another CPU while it has this, because the token that comes with
@@ -254,7 +267,7 @@ impl<S: Sys> ThisCpu<S> {
             if timer_due && !wrong!(LateAlarmsDontCount) {
                 self.came.set(true); // it hasn't rung yet, and now it won't
             }
-            let timer_first = self.timers.tick(at, now);
+            let timer_first = self.looks_at_the_clock(at, now);
             self.timer_alarm.set(timer_first);
             // Whoever has set a goal has called this CPU. What has called it, only the look can say.
             if came != 0 || self.looks_at.get().is_some_and(|at| at <= now) {
@@ -302,6 +315,43 @@ impl<S: Sys> ThisCpu<S> {
             }
             return Looked { now, first };
         }
+    }
+    /// For whoever waits for a time here.
+    pub(crate) fn clock(&self) -> &Timers<S> {
+        &self.timers
+    }
+    /// The next time at which this CPU has to look at its clock.
+    ///
+    /// If more are due than one hold lets go, there is a *rest*, and this CPU owes it, whatever becomes of the thread that runs here. Programs have
+    /// the CPU before the next portion for as long as this one took, with all that it has set going, and for [100 us](PAUSES_IN_A_SLICE) more.
+    /// Whoever is in the rest hears that much later, and is never forgotten: a
+    /// CPU with a rest doesn't sleep ([`rests`](Self::rests)), and one with a program has its alarm set.
+    fn looks_at_the_clock(&self, at: &mut At<'_, Drain>, now: Ticks) -> Option<Ticks> {
+        if let Some(then) = self.rest_at.get().filter(|then| now < *then)
+            && !wrong!(ARestHasNoPause)
+        {
+            return Some(then);
+        }
+        let next = match self.timers.tick(at, now) {
+            NextTime::Nobody => None,
+            NextTime::At(then) => Some(then),
+            NextTime::ARest => {
+                // Here and not in the caller's loop, because the time that this takes counts too.
+                drain_here::<S>(at);
+                let done = S::A::now();
+                let took = done.0.saturating_sub(now.0);
+                let pause = took.saturating_add(self.pauses_for.0);
+                let then = Ticks(done.0.saturating_add(pause));
+                self.rest_at.set(Some(then));
+                return (!wrong!(ARestSetsNoAlarm)).then_some(then);
+            }
+        };
+        self.rest_at.set(None);
+        next
+    }
+    /// Is there a rest at this CPU's clock? For a CPU that has nobody to run: it goes on with that at once, and doesn't sleep.
+    pub(crate) fn rests(&self) -> bool {
+        self.rest_at.take().is_some() && !wrong!(ACpuSleepsWithARest)
     }
     /// Whether this CPU looks at the queue before it goes on with a program: something [came](ThisCpu::came). If this is the end of a call
     /// that has woken somebody, or of the next one, it sees to that first.
@@ -688,7 +738,7 @@ unsafe impl<A: Arch> Platform for Real<A> {
         f(&ThisCpu::<Self>::mine().drain_list)
     }
     fn clock() -> &'static Timers<Self> {
-        &ThisCpu::<Self>::mine().timers
+        ThisCpu::<Self>::mine().clock()
     }
     fn time_was_set(clock: &Timers<Self>, alarm: AlarmIs) {
         check(
@@ -2786,11 +2836,17 @@ extern "C" fn begin<A: Arch>(_: usize) -> ! {
 pub(crate) struct Lengths {
     pub(crate) slice: Ticks,
     brake: Ticks,
+    pause: Ticks,
 }
 impl Lengths {
     pub(crate) fn of(slice: Ticks) -> Lengths {
         let brake = Ticks(slice.0 / BRAKES_IN_A_SLICE);
-        Lengths { slice, brake }
+        let pause = Ticks(slice.0 / PAUSES_IN_A_SLICE);
+        Lengths {
+            slice,
+            brake,
+            pause,
+        }
     }
 }
 /// What the scheduler keeps for one CPU.
@@ -2843,7 +2899,7 @@ impl<A: Arch> Desk<A> {
         unsafe {
             // Written where it's made: it's too large to lie on the stack twice.
             place.write(Desk {
-                cpu: ThisCpu::new(A::now(), ground, lengths.brake),
+                cpu: ThisCpu::new(A::now(), ground, lengths),
                 queue,
                 checker,
                 asks: Cell::new(false),
@@ -3145,6 +3201,9 @@ impl<A: Arch> Desk<A> {
             }
             // No work for this CPU: clear any leftover slice deadline before sleeping (point 5).
             if self.cpu.slice_end.take().is_some() {
+                continue;
+            }
+            if self.cpu.rests() {
                 continue;
             }
             // No program's flush interrupts a CPU that has no space. And its last one may end now.

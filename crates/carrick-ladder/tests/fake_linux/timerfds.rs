@@ -12,6 +12,9 @@ const NONBLOCK: u64 = 0x800;
 const ONE: u32 = 3;
 const HZ: u64 = FakeCpu::HZ;
 const MILLI: u64 = HZ / 1_000;
+const THIRD: u64 = SECOND + 8;
+const FOURTH: u64 = THIRD + 8;
+const FIFTH: u64 = FOURTH + 8;
 /// Which marks a poll finds there. It has none for normal data, as a pipe has.
 const HAS_COME: u64 = 1;
 
@@ -138,4 +141,84 @@ fn a_timer_goes_with_its_file() {
         assert_eq!(has[1], has[0], "what is left");
         stop(host)
     })
+}
+/// 600 timers of one program come at one tick, and then every second. That is three portions, and the program goes on between them. While there is a
+/// rest it reads the last one, and gets its one time at once: no read says that nothing has come if the time is over. The portion that this timer is in
+/// brings no second one. In the end one of each portion has come once.
+#[test]
+fn a_read_beside_a_rest_gets_each_time_once() {
+    const MANY: u32 = 600;
+    const PAUSE: u64 = HZ / 10_000;
+    const DUP: u64 = 32;
+    /// One of each portion, by its number: the first, one in the middle, and one that comes shortly before the last.
+    const SOME: [u32; 3] = [ONE + 1, 300, 599];
+    let reads = |all: &mut Family, one: u32, has_come: bool| {
+        let answer = if has_come {
+            bytes(8)
+        } else {
+            Errno::EAGAIN.into()
+        };
+        all.moves(READ, [one, 8], FAR, answer);
+        if has_come {
+            all.finds_at(FAR, 1)
+        }
+    };
+    let mut all = Family::new();
+    let begins = all.here();
+    all.puts(&[1, 0, 1, 0]);
+    let round = all.here();
+    all.has_a_timerfd(NONBLOCK);
+    let sets = [
+        TIMERFD_SETTIME,
+        with_a_third(ONE, TAKES),
+        with_a_fourth(0, 0),
+    ];
+    all.does(sets);
+    all.0.push(Step::Call([DUP, ONE.into(), 0])); // so that it stays, and the next one gets this number
+    all.does([CLOSE, ONE.into(), 0]);
+    let (back, times) = (all.here().0 - round.0, u64::from(MANY) - 2);
+    all.0.push(Step::Repeat { back, times });
+    all.has_a_timerfd(NONBLOCK);
+    all.does(sets);
+    all.comes_to(FIRST);
+    all.is_told(GETPID, 1);
+    all.comes_to(SECOND);
+    all.polls(SOME[0].into(), IN, HAS_COME);
+    reads(&mut all, ONE, true);
+    reads(&mut all, ONE, false);
+    all.comes_to(THIRD);
+    all.is_told(GETPID, 1);
+    all.comes_to(FOURTH);
+    all.is_told(GETPID, 1);
+    all.comes_to(FIFTH);
+    for one in SOME {
+        all.polls(one.into(), IN, HAS_COME);
+        reads(&mut all, one, true);
+        reads(&mut all, one, false)
+    }
+    all.polls(ONE.into(), IN, NOTHING);
+    reads(&mut all, ONE, false);
+    all.ends();
+    alone(
+        "timerfds::a_read_beside_a_rest_gets_each_time_once",
+        move || {
+            let (mut host, mut slow) = (linux_then(1), Slow::new(PAGE));
+            let places = [FIRST, SECOND, THIRD, FOURTH, FIFTH];
+            places.iter().for_each(|&at| host.hold(at));
+            launch_linux(&mut host, 1, [0; 3], &program(&all.0, begins.0));
+            slow.serve(&mut host, |_, _| ());
+            let after = [HZ, 0, PAUSE, PAUSE, PAUSE];
+            let rings = std::array::from_fn(|n| {
+                only_one_is_at(&host, places[n]);
+                host.time_passes(Ticks(after[n]));
+                let rings = host.ring_due();
+                host.let_go(places[n]);
+                slow.serve(&mut host, |_, _| ());
+                rings
+            });
+            assert_eq!(rings, [1, 0, 1, 1, 0], "how often it rings");
+            assert_eq!(slow.news.last(), Some(&(1, EXITED)), "how it ended");
+            stop(host)
+        },
+    )
 }

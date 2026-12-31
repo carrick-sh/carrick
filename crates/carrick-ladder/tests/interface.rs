@@ -192,7 +192,13 @@ impl<S: Sys> Pooled for WriteEnd<S> {
 /// What a CPU does before it sleeps, or goes back to a program: its alarm is never later than the
 /// first deadline.
 fn set_alarm<S: Sys>(at: &mut At<'_, Drain>) {
-    let next = S::clock().tick(at, S::A::now());
+    let next = loop {
+        match S::clock().tick(at, S::A::now()) {
+            NextTime::ARest => {}
+            NextTime::At(then) => break Some(then),
+            NextTime::Nobody => break None,
+        }
+    };
     S::A::alarm(next);
 }
 

@@ -28,6 +28,7 @@ mod on_cpu;
 mod owed;
 mod platform;
 mod timer;
+mod tree;
 mod word;
 
 pub use drain::*;
@@ -40,6 +41,7 @@ pub use on_cpu::*;
 pub use owed::*;
 pub use platform::*;
 pub use timer::*;
+pub use tree::{Order, Sorted, Unsorted};
 pub use word::*;
 
 pub use carrick_wire::Ticks;
