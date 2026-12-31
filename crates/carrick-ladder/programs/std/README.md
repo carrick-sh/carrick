@@ -82,6 +82,10 @@ Slice 5's wait, `epoll`, and clock programs (`blockingpipewrite`, `epollclosenod
 
 Slice 5's `rt_sigtimedwait` and interval-timer signal programs (`itimerprofidle`, `nanosleeprem`, `preemptsigstorm`, `rtsigtimedwaitsiginfo`, `signalcalls`, `sigwaitalarm`, `sigwaitmatrix`, `sigwaitthread`, from `early-tests/slice5a`) live in `../std-slice5-signals2.x86_64.tar.xz` and `../std-slice5-signals2.aarch64.tar.xz`.
 
+Slice 5's `alarmretval` and `sigtimedwaitintr` programs (from `old`) live in `../std-slice5-timers.x86_64.tar.xz` and `../std-slice5-timers.aarch64.tar.xz`. What we changed:
+
+- **`sigtimedwaitintr` uses pipes and `until_it_sleeps` instead of fixed `usleep` delays**, waits without a timeout when expecting a signal, and checks that the bounded timeouts actually waited their full duration.
+
 ## Three of our own
 
 `first_mutex`, `mutex_rounds` and `trees` aren't from the old carrick. They are here because they need a C library: the first two ask for musl's threads and its mutex, and the last one for its allocator, which has one lock for all threads. `mutex_rounds` is `first_mutex` with few steps, for whoever wants a million rounds of it. Their files are in slice 4's archives.
