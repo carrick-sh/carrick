@@ -92,6 +92,16 @@ pub fn needs_a_container(case: &Case) -> Option<Container> {
         .filter(|_| case.form == Form::First && !wrong!(ProcessOneIsNothingSpecial));
     its.container.or(as_process_1.map(Container::Otherwise))
 }
+/// Whether this case has a root on which it may write.
+pub fn may_write_its_root(case: &Case) -> bool {
+    if wrong!(EverybodyMayWriteTheRoot) {
+        return true;
+    }
+    match needs_a_container(case) {
+        Some(Container::WithARootToWrite(_)) => true,
+        Some(Container::Never(_) | Container::Otherwise(_) | Container::Official) | None => false,
+    }
+}
 /// Every case that has a container on every machine, and why. This is the whole list, wherever each of them stands in the facts.
 pub fn who_needs_a_container() -> impl Iterator<Item = (&'static str, Container)> {
     facts::cases().filter_map(|its| {
@@ -103,7 +113,9 @@ pub fn who_needs_a_container() -> impl Iterator<Item = (&'static str, Container)
 /// be one program, and compared with the record of a child if there is such a one.
 pub fn shows_whether_it_needs_one(case: &Case) -> bool {
     its_facts(case).is_some_and(|its| match its.container {
-        None | Some(Container::Never(_) | Container::Official) => false,
+        None | Some(Container::Never(_) | Container::WithARootToWrite(_) | Container::Official) => {
+            false
+        }
         Some(Container::Otherwise(_)) => match its.otherwise_in_a_child {
             Some(_) => case.form == Form::Child,
             None => case.form == Form::First,
@@ -396,6 +408,20 @@ mod tests {
         assert_eq!(needs("descriptors", Form::Execed), None);
         let as_a_child = needs("descriptors", Form::Child);
         assert!(as_a_child.is_some(), "nobody asks about its start");
+    }
+    /// Only Docker has such a root, so a case that needs one is in a container in each form. And no other case may write.
+    #[test]
+    fn who_writes_its_root_has_a_container_in_each_form() {
+        let writes = |form| {
+            let can = facts::cases().filter(move |its| may_write_its_root(&its.case.as_a(form)));
+            can.map(|its| its.case.name).collect::<Vec<_>>()
+        };
+        let as_first = writes(Form::First);
+        assert!(as_first.contains(&"copyup"), "copyup may write");
+        assert!(!as_first.contains(&"hello"), "hello may not write");
+        for form in [Form::Child, Form::Execed] {
+            assert_eq!(writes(form), as_first, "{form:?}")
+        }
     }
     /// Whoever has a signal for process 1 may never be root beside the machine's own programs, in whatever form.
     #[test]
