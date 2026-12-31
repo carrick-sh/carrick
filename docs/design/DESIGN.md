@@ -734,25 +734,30 @@ Slice 3 tests 1 and 4 by injection: a lookup, an attribute or a page says "not y
 
 ### 4.11 Trees (slice 6)
 
-One interface for every tree of files (charter, point 17). Slice 6 builds the interface and the memory tree. The rest here are rules that slice 6 mustn't rule out. No signature here has been compiled: the first pull request of this piece is the trait with stubs, for both CPUs.
+One interface for every tree of files (charter, point 17). Slice 6 builds the interface and the memory tree. The interface is there, with images and made-up trees behind it (`crates/carrick-files/src/tree.rs`). Its writing half has no tree yet but a small one in the tests. The plan for the rest is on #5439. What else is here are rules that slice 6 mustn't rule out.
 
 **What is there today**
 
-`carrick-files` has a `Node` that is one of two things, written out in an enum: a place in a packed image, or a key into a made-up tree behind the trait `MadeUp` (`node.rs`, `made.rs`). `Mounts` goes from tree to tree and says whether a mount may be written (`mounts.rs`). Nothing can be written yet.
+A `Node` of `carrick-files` is a tree and what that tree calls the file. `Mounts` goes from tree to tree, says whether a mount may be written, and keeps a word for each that only the personality reads (`mounts.rs`). No tree that ships can be written yet.
 
-Several places ask which kind a node is. Outside `carrick-files` they are in `carrick-guest-linux`: `attributes.rs`, `open.rs` and `file_systems.rs`, and `node.rs` passes the question on. Inside the crate, `mounts.rs` asks three times: `has_birth` is such a question too. With a third and a fourth kind, each of them becomes a place to forget one.
+Nobody outside the crate can ask a node which kind of tree it is in. Until slice 6 four files of `carrick-guest-linux` did. Now they ask what the tree `Can`, or read the mount's word, and `nobody_asks_which_kind_a_tree_is` in `tests/layers.rs` holds that.
 
 **The interface**
 
-One trait, `Tree`, in `carrick-files`. A `Node` is a tree and a key, as a made-up node is today. This is a sketch. The code decides the signatures.
+One trait, `Tree`, in `carrick-files`. The code decides the signatures.
 
 | Half | What it has | Who implements it |
 |---|---|---|
-| Reading | `id`, `attr`, `alive`, `above`, `find`, `list`, `read`, `object` (to map it), `target` (of a link) | every tree |
-| Writing | `make`, `remove`, `rename`, `link`, `change` (attributes), `write`, `cut` (to a length), `sync` | a tree that can be written. The others answer "read-only" |
-| About itself | `can`, `custody`, `space` | every tree |
+| Reading | `attr`, `alive`, `parent`, `above`, `find`, `list`, `read`, `object` (to map it), `target` (of a link) | every tree |
+| Texts | `text`, `write_limit`, `write_text` | a tree that makes its files as somebody asks |
+| Writing | `make`, `ask`, `remove`, `remove_now` (at a drain point), `rename`, `link`, `change` (attributes), `write`, `cut` (to a length), `sync` | a tree that can be written. For the others the trait itself answers "read-only", and a `sync` has nothing to do |
+| About itself | `can`, `custody`, `id`, `lasts`, `space` | every tree |
 
 - **Every operation can wait and can end early,** as `Node`'s do now (4.10, rule 1). An image and a memory tree never wait.
+- **A tree says what a node keeps** (`Which`): a key, which is only a number, or a count on the tree's own record of the file. With a record, a file whose last name has gone lives until its last user goes.
+- **A personality looks in the very hold that makes a change,** and may refuse. It sees what has the name now, with its attributes and those of the folder, whether there are names in it, and whether somebody has it mapped. A tree asks it once at most, and only when nothing else is in the way. It takes no memory and waits for nobody.
+- **The look says which entry it is.** An entry is one name of one file. It keeps its number when it gets another name or goes to another folder, and nobody gets the number again while the tree lives. So a personality can mark one name of a file and not all of them. A file that is open knows by which entry that was, and `remove` can take that one away wherever it has gone since.
+- **A file's record has a place for one note of each of two personalities.** It is set in a look and goes with the record, so nobody keeps a map that has to hear of a file's end.
 - **The four kinds:**
 
 | Tree | Where its files are | Written | Slice |
@@ -763,6 +768,7 @@ One trait, `Tree`, in `carrick-files`. A `Node` is a tree and a key, as a made-u
 | Host | wherever the host says | if the host lets it | 9 |
 
 - **A layer over another is a tree of two trees.** A container's root in slice 6 is a memory tree over its image. Neither half knows of the other, and either may be any tree. So a root over a tree on disk later needs no new code here.
+- **A layer's upper half keeps its marks in memory.** The marks say what has changed against the tree below: this name is gone, this folder hides the one below, this file below is now that one above. They are the layer's own, in the machine's memory, and never a file, a name or an attribute in the tree above. That has four reasons. The upper tree stays any tree: it needs no names that are kept free for marks, and `Can` no line about them. A program that looks into the upper tree by another way finds only files. A mark and the change it belongs to are one hold, and with a tree on disk they would be two writes, with a crash in between. And marks that nobody else can read promise nobody a format. The price: **a layer lasts as long as its machine.** An upper half on disk holds its files after that, but not what was removed. Whoever wants a layer to outlive its machine needs marks that last, and that is a decision of its own.
 - **`MadeUp` stays** as the short way to write a made-up tree. One adapter makes any of them a `Tree`.
 
 **The memory tree**
@@ -782,7 +788,7 @@ Container::new(image)
 
 **What a tree can do: `Can`**
 
-One record, in neutral words. A tree answers it once, when it is mounted.
+One record, in neutral words. A tree says the same each time. Today it has only what somebody asks: whether a file's bytes are in place or one text, whether its files last as long as the tree, what can be made in it, and whether `remove_now` works. The rest of this table comes with the first call that needs it.
 
 | About | What it says |
 |---|---|
@@ -806,7 +812,7 @@ One record, in neutral words. A tree answers it once, when it is mounted.
 These follow the six of 4.10.
 
 7. **Writing can wait too.** Every operation of the writing half takes what a wait needs, and can end early, though a memory tree never does.
-8. **Nobody outside `carrick-files` asks which kind a tree is.** They ask what it can do. The places above become questions to `Can`, or to the tree. A test holds this, as `the_core_names_no_linux` holds its rule. It refuses `is_made`, `has_birth` and `Node::tree::<T>()` alike.
+8. **Nobody outside `carrick-files` asks which kind a tree is.** They ask what it can do. A test holds this, as `the_core_names_no_linux` holds its rule: `nobody_asks_which_kind_a_tree_is`.
 9. **An answer of Linux's that depends on the file system comes from `Can`,** and never from a kind.
 10. **A layer takes any two trees.**
 11. **Who may remember what is the custody's to say.** Frozen: for ever. Owned: yes, and written back later. Shared: nothing (charter, point 11). Code that keeps a name, an attribute or a page asks the custody first. Slice 6 has no such code for a memory tree, because that tree is the store.
@@ -829,12 +835,12 @@ These follow the six of 4.10.
 
 **To decide before slice 6 is built**
 
-The first pull request of this piece answers these, and its plan says how.
+The plan on #5439 answers these. What is built already says so here.
 
 1. *What `space` says without a limit.* Linux's tmpfs says 0 bytes free then, and `apt` refuses to download ("You don't have enough free space", asked on Linux 6.12). What the container can still get of the machine's memory would be true, and of use.
 2. *What a write gets if there is no limit and the memory is full.* Ending a program frees none of the files, so the next one would be ended too. #4980 doesn't speak of files.
-3. *Which file system `statfs` names.* It gives a number for the kind, and rules 8 and 9 forbid asking for that. A way out: whoever mounts a tree gives it a word that only the personality reads.
-4. *What the interface lacks for slice 6's own calls:* keeping room, copying between files, named extras, writing at the end in one step (`At::End` in `host.md`), and a place for what belongs to one open file, such as the text of an open `/proc` file.
+3. *Which file system `statfs` names.* It gives a number for the kind, and rules 8 and 9 forbid asking for that. *Answered:* whoever mounts a tree gives it a word that only the personality reads (`MountWord`).
+4. *What the interface lacks for slice 6's own calls:* keeping room, copying between files, named extras, writing at the end in one step (`At::End` in `host.md`), and a place for what belongs to one open file, such as the text of an open `/proc` file. *Answered in part:* `write` takes a place or the end, and a text belongs to the open file. The first two and the extras come with their calls.
 5. *How `cut` finds the programs that have a page mapped,* and who counts a page of a file that nobody has mapped. The `Tally` counts shared memory only where somebody has it mapped. If the tree counts too, a mapped page counts twice.
 6. *The layer:* its `Can`, its custody, how it notes a name that is gone, and whether a file keeps its number when it's copied up.
 7. *`/dev` and `/dev/shm`:* both are memory trees, so somebody says their limits. Docker gives `/dev/shm` 64 MiB.
@@ -845,7 +851,7 @@ The first pull request of this piece answers these, and its plan says how.
 
 - *What `statfs` says a host tree is:* the name of the file system under it, or one of carrick's. A live folder calls itself a network file system (4.10), so that tools poll. Decided with slice 9. The memory tree says what Linux's tmpfs says.
 - *Whether two containers may have the same memory tree.* Nothing forbids it, since containers in one machine trust each other. It's built when a program needs it.
-- *What an image costs behind the trait.* It answers thousands of lookups for each exec, so the extra step is counted first, and slice 3's exact counts stay.
+- *What an image costs behind the trait.* It answers thousands of lookups for each exec, so the extra step is measured with the first real program that shows it. Slice 3's exact counts have stayed.
 - *Rights.* Every program is root until slice 7. A host tree that can be written comes after that.
 
 ## 5. Six traces, end to end
