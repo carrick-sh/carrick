@@ -865,6 +865,7 @@ impl HiddenRole<Machine> for CrewHidden {
                 break;
             }
             let mut byte = [0];
+            #[expect(clippy::disallowed_methods, reason = "there is no program's call here")]
             let begin = UserRange::new(UserVa::LOWEST.get(), 1).expect("the program's code");
             let got = Transfer::new(&cx.space, begin).get(&mut cx.at, &cx.me, &Racy::of(&mut byte));
             // Whoever is killed in there leaves without an answer.

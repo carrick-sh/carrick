@@ -704,7 +704,7 @@ std::thread_local! {
 }
 fn scene<const SHIPS: bool>() -> Rc<Scene<SHIPS>> {
     let scene = SCENE.with_borrow(Clone::clone).expect("it has begun");
-    scene.downcast().ok().expect("one machine has one scene")
+    scene.downcast().expect("one machine has one scene")
 }
 /// The process runs this program. Its last thread exits with 3, and by then nobody has anything of it.
 fn plays<const SHIPS: bool>(
