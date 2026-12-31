@@ -34,6 +34,7 @@ jobs:
           - forks-beside-maps forks-beside-writes writes-beside-forks
           - vforks-beside-maps vforks-beside-writes
           - phases-20 phases-100 phases-500 phases-change
+          - events-signals events-set events-timer events-cpu-time events-beside-work events-beside-looks events-long-beside-looks
     steps:
       # Never write an input into a command itself: a shell would read it.
       - run: |

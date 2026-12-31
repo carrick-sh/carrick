@@ -684,6 +684,8 @@ carrick_wire::mistakes! {
     /// Nobody is in the way of a single thread, and what it writes is right all the same. So a lock that is slow seems fast.
     OneThreadHasTheLock => ["carrick-ladder programs::tests::whoever_stands_in_the_way_is_told_all"
         says "what the threads are told"];
+    /// Nobody computes beside the one that sleeps, and what it writes is right all the same. So a sleep that is late seems fast.
+    ASleepIsTimedAlone => ["carrick-ladder programs::tests::whoever_waits_for_events_is_told_which" says "what they are told to wait for"];
     /// Both are numbers, and the program takes them in any order. Only real Linux is asked here, so a Mac can't run it.
     ThreadsAreTakenForRounds => ["carrick-ladder each_timed_thread_does_its_share" says "not what contended asks for"]
         only_on "x86_64";
