@@ -40,6 +40,7 @@ unsafe fn rt_sigtimedwait(set: u64, timeout: Option<Duration>) -> (i64, i32) {
 
 /// Returns true iff `pid` is currently blocked in `rt_sigtimedwait` according to
 /// `/proc/<pid>/syscall` (so a delay in an earlier syscall never triggers an early signal).
+/// Exits the child immediately if the parent is gone or has already reached `wait4`.
 unsafe fn in_sigtimedwait(pid: i32) -> bool {
     let path = format!("/proc/{pid}/syscall\0");
     let fd = libc::open(path.as_ptr().cast(), libc::O_RDONLY);
@@ -52,8 +53,13 @@ unsafe fn in_sigtimedwait(pid: i32) -> bool {
     if n <= 0 {
         return false;
     }
+    let line = &buf[..n as usize];
+    let wait4 = format!("{} ", libc::SYS_wait4);
+    if line.starts_with(wait4.as_bytes()) {
+        libc::_exit(0);
+    }
     let want = format!("{} ", libc::SYS_rt_sigtimedwait);
-    buf[..n as usize].starts_with(want.as_bytes())
+    line.starts_with(want.as_bytes())
 }
 
 /// Spawns a child that waits until the parent is sleeping in `rt_sigtimedwait`,
