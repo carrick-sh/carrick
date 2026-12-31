@@ -28,6 +28,11 @@ commit messages and the dated documents in `docs/design` still say it that way.
   never hopes for it or for a quiet machine. A new or changed test that needs two
   things to meet passes 10 times beside 16 busy processes before its review
   (owner, 2026-12-25).
+- **A new or changed program runs many times before it counts** (owner, 2026-12-31):
+  `scripts/many-times.sh NAME...`, 50 rounds beside 16 busy processes. Its author does it
+  on KVM. For the soft arm64 CPU, the director starts the workflow `many-times`. Put the
+  last lines of both into the pull request. One red round is a defect, and is never run
+  again until it's green.
 - **A new test's pull request says how long the test takes.** A test or a
   job that needs more than 60% of its limit is named in a warning, before it's red
   (owner, 2026-12-27). A model in `checks` has no limit but its job's.
