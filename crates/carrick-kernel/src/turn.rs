@@ -167,9 +167,7 @@ impl Turn {
             }
             Stretch::Unmoved(took) => {
                 Self::remembers(&self.way, took);
-                let known = |way: &Cell<Ticks>| Some(way.get()).filter(|&way| way != Ticks(0));
-                let calls = known(&self.calls).unwrap_or(took);
-                let shortest = self.shortest.get().min(self.way.get()).min(calls);
+                let shortest = self.shortest.get().min(took);
                 let longest = self.longest.get().max(took);
                 self.shortest.set(shortest);
                 self.longest.set(longest);
@@ -206,19 +204,15 @@ impl Turn {
             return then;
         }
         // The first one: what the program still needs, the way out, and a half of that for all that isn't exact.
-        let long = match (
-            self.has_rung.get(),
-            Ticks(
-                [self.way.get().0, self.calls.get().0]
-                    .into_iter()
-                    .filter(|&way| way != 0)
-                    .min()
-                    .unwrap_or(0),
-            ),
-        ) {
+        let long = match (self.has_rung.get(), self.way.get()) {
             (false, Ticks(way @ 1..)) => {
                 let needs = self.needs.get().0;
-                Ticks(self.next.get().0.min(needs + way + needs / 2))
+                let short = self.next.get().0.min(needs + way + needs / 2);
+                // Nothing has moved yet, so only a stretch that is so long will tell. The way out comes on top of it by itself.
+                Ticks(match self.shortest.get() {
+                    Ticks(u64::MAX) => short,
+                    Ticks(stretch) => short.max(stretch.saturating_mul(MUCH).saturating_sub(way)),
+                })
             }
             _ => self.next.get(),
         };
