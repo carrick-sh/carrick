@@ -211,6 +211,8 @@ jobs:
       - run: sudo sysctl -w kernel.core_pattern=core
       - name: Download prebuilt planted binaries
         if: needs.what.outputs.full == 'true'
+        # It takes seconds, and once it took 28 of the job's 30 minutes (#5646). So it's red by itself, and nobody looks for a slow test.
+        timeout-minutes: 5
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: planted-mistakes-pack
