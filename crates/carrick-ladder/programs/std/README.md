@@ -86,6 +86,10 @@ Slice 5's remaining non-timer old programs (`clone3exithandled`, `cloneexithandl
 
 - **No sleeps or `ENOSYS` excuses:** `clone3exithandled` and `cloneexithandled` block `SIGCHLD` and wait in `sigsuspend` instead of polling with `usleep`, and fail if `clone3` or `clone` returns an error. `shmnestedfork` and `waitidspec` use pipes and `until_it_sleeps` instead of `usleep`. `futexwaiterstates` and `futexforkwakegroups` record thread IDs via `gettid`, exit on `futex` `ENOSYS`, and yield instead of sleeping.
 
+Slice 5's `itimer` program (from `old`) lives in `../std-slice5-itimer.x86_64.tar.xz` and `../std-slice5-itimer.aarch64.tar.xz`. What we changed:
+
+- **No wall-clock timeout in the spin loop:** `itimer` spins until the expected signals arrive instead of giving up after 10 s, so a lost signal hangs rather than failing on a slow machine, and checks every syscall return value with `must`.
+
 ## Three of our own
 
 `first_mutex`, `mutex_rounds` and `trees` aren't from the old carrick. They are here because they need a C library: the first two ask for musl's threads and its mutex, and the last one for its allocator, which has one lock for all threads. `mutex_rounds` is `first_mutex` with few steps, for whoever wants a million rounds of it. Their files are in slice 4's archives.
