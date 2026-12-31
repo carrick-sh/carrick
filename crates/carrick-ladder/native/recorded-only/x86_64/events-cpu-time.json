@@ -1,7 +1,7 @@
 {
   "program": "events",
   "arch": "x86_64",
-  "program_sha256": "7360b29f143acf2cb9d2a4ab7a332fa05b3ed05243ea2d74d5f95c646c152255",
+  "program_sha256": "090b457bcbe4f8da608fa85110363fa0cb8ca2141ba7df8d9aa8a8ed95578792",
   "args": [
     "5 cpu-time"
   ],
@@ -21,7 +21,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "b00e2ce64eec4b4bcd3d0408b06cb3beb76124ecbbd33cf788e5580536106249",
+    "by_sha256": "4a269dcb0f5e263f8ac72821aee168bef3447ee49ada4577bdce98660ab1fad7",
     "noticed": [
       1,
       13,
