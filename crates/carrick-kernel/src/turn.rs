@@ -30,6 +30,7 @@ pub(crate) struct Turn {
     brake: Cell<Option<Ticks>>,
     /// How long the next one is.
     next: Cell<Ticks>,
+    has_looked: Cell<bool>,
     /// The shortest and the longest stretch in which no register has changed.
     shortest: Cell<Ticks>,
     longest: Cell<Ticks>,
@@ -71,6 +72,7 @@ impl Turn {
             }),
             brake: Cell::new(None),
             next: Cell::new(first),
+            has_looked: Cell::new(false),
             shortest: Cell::new(Ticks(u64::MAX)),
             longest: Cell::new(Ticks(0)),
             moved: Cell::new(false),
@@ -83,6 +85,7 @@ impl Turn {
             needs,
             brake,
             next,
+            has_looked: _,
             shortest,
             longest,
             moved: _,
@@ -92,6 +95,7 @@ impl Turn {
         self.needs.set(needs.get());
         self.brake.set(brake.get());
         self.next.set(next.get());
+        self.has_looked.set(false);
         self.shortest.set(shortest.get());
         self.longest.set(longest.get())
     }
@@ -129,6 +133,7 @@ impl Turn {
                 if longest.0 < shortest.0.saturating_mul(MUCH) || wrong!(ACircleIsNoProgram) {
                     return false;
                 }
+                self.longest.set(Ticks(0));
                 longest
             }
         };
@@ -157,7 +162,20 @@ impl Turn {
         {
             return then;
         }
-        let long = self.next.get();
+        let next = self.next.get();
+        let tells = Ticks(self.shortest.get().0.saturating_mul(MUCH));
+        // Nothing has moved so far. A short look says how long the way out is.
+        if tells != Ticks(u64::MAX) && tells > next && !self.has_looked.replace(true) {
+            let then = Ticks(now.0.saturating_add(next.0 / 16));
+            self.how.set(How::NotYetAndOneWaits);
+            self.brake.set(Some(then));
+            return then;
+        }
+        let long = if tells == Ticks(u64::MAX) {
+            next
+        } else {
+            next.max(tells)
+        };
         let then = Ticks(now.0.saturating_add(long.0));
         if !wrong!(ABrakeNeverGrows) {
             self.next.set(Ticks(long.0.saturating_mul(2)))
