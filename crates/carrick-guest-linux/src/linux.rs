@@ -52,8 +52,14 @@ impl<S: Sys> Linux<S> {
         Ok(Linux::with(
             Futexes::new(kinds, at)?,
             epoll::all_sets(kinds, at)?,
-            S::memory().keep(at, Families::new(kinds.rests()))?,
+            Self::keeps_families(kinds, at)?,
         ))
+    }
+    fn keeps_families(
+        kinds: &Kinds<S>,
+        at: &mut At<'_, Top>,
+    ) -> Result<&'static Families<S>, TakeError> {
+        S::memory().keep(at, Families::new(kinds.rests()))
     }
     /// All but these is there without memory.
     fn with(futexes: Futexes<S>, sets: Lookouts<Sets, S>, families: &'static Families<S>) -> Self {

@@ -1477,10 +1477,9 @@ impl<S: Sys> Signals<S> {
         }
     }
     fn new(at: &mut At<'_, Top>, whose: Whose) -> Result<Self, TakeError> {
-        let actions = Actions::new(at)?;
-        let senders = Senders::new(at)?;
         let place = ThreadPlace::new(at)?;
-        let mut signals = Signals::empty(whose, actions, senders);
+        // Its parts have no names here, or they would take room on the stack once more.
+        let mut signals = Signals::empty(whose, Actions::new(at)?, Senders::new(at)?);
         signals.adds(
             place,
             Nth::FIRST,
