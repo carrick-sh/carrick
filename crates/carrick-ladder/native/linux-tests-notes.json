@@ -189,7 +189,7 @@
     "note": "Arm64 code read: places an svc #0 word as literal data behind a branch in .text on both arm64 and x86-64; calls only getpid beyond startup (slice 2)."
   },
   "epollexclusive": {
-    "note": "Covered on main by `epoll` (`epoll.rs`, second `EPOLL_CTL_ADD` `EEXIST` and `EPOLLEXCLUSIVE`), `epoll_changes` (`epoll_changes.rs`), `epoll-signals` (`epoll.rs`), and `cut_short` (`cut_short.rs`)."
+    "note": "Covered by `epoll` (`epoll.rs`, `EPOLL_CLOEXEC`, `EEXIST`, `EPOLLEXCLUSIVE`), `epoll_changes` (`epoll_changes.rs`, `events=0` + `MOD`, `EPOLLONESHOT`, `EPOLLET`), `epoll_line` (`epoll_line.rs`, `EPOLLET` and `EPOLLONESHOT`), `epoll-signals` (`epoll.rs`), and `cut_short` (`cut_short.rs`)."
   },
   "execfatalstatus": {
     "slice": "3",
@@ -229,7 +229,7 @@
     "note": "Arm64 code read: raw clone (SIGCHLD, svc #0), pipe, write, read, wait4 checking V0/V20 across fork (slice 2); build fails on x86-64."
   },
   "forksigwalk": {
-    "note": "Covered on main by `fork_signals`, `fork_signals-queued`, `fork_signals-often` (`fork_signals.rs`), and `cut_short` (`cut_short.rs`, `wait4` continuing after a `SA_RESTART` handler)."
+    "note": "Brought in by #5767 (`forksigwalk`, `std-slice5-more`, `Due::AlreadyIn(Slice(5))`)."
   },
   "futexcheckpointexit": {
     "note": "Brought in by #5631 (`futexcheckpointexit`, `crates/carrick-ladder/programs/futexcheckpointexit.rs`, `Due::AlreadyIn(Slice(5))`)."
@@ -239,7 +239,7 @@
     "note": "Written anew from the manual pages: `futex` in `crates/carrick-ladder/programs`."
   },
   "futexforkrequeue": {
-    "note": "Covered on main by `futex_requeue-processes` (`futex_requeue.rs`)."
+    "note": "Brought in by #5767 (`futexforkrequeue`, `std-slice5-more`, `Due::AlreadyIn(Slice(5))`)."
   },
   "futexforkwakegroups": {
     "note": "Brought in by #5716 (`futexforkwakegroups`, `std-slice5-rest`, `Due::AlreadyIn(Slice(5))`)."
