@@ -1,0 +1,11 @@
+#!/bin/sh
+# Stands in for `df -Pk` in `tests/stumble_script.rs`.
+avail=52428800
+if [ -r "$ROOM/avail_kib" ]; then
+    avail=$(cat "$ROOM/avail_kib")
+fi
+if [ "$avail" = "fail" ]; then
+    exit 1
+fi
+echo "Filesystem 1024-blocks Used Available Capacity Mounted on"
+echo "/dev/fake 104857600 52428800 $avail 50% /"

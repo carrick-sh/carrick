@@ -388,6 +388,7 @@ pub const NO_MACHINE: &[TestFile] = &[
     ladder("soft_arm64"),
     ladder("soft_x86"),
     ladder("streams"),
+    ladder("stumble_script"),
     ladder("to_facts"),
     ladder("tiers"),
     ladder("workflows"),
