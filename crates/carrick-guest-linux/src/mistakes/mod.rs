@@ -32,6 +32,7 @@ mod read;
 mod regs;
 mod rseq;
 mod signal;
+mod signalfd;
 mod sleep;
 mod sockets;
 mod start;
@@ -75,6 +76,7 @@ carrick_wire::mistakes_of!(
     regs,
     rseq,
     signal,
+    signalfd,
     sleep,
     sockets,
     start,

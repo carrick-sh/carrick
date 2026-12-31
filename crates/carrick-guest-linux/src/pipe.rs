@@ -383,7 +383,8 @@ fn pipe_of<S: Sys>(file: &OpenFile<S>) -> Result<&pipe::Pipe<S>, Early> {
         | What::Folder(..)
         | What::Place(_)
         | What::Counter(_)
-        | What::Set(_) => Err(Errno::EBADF.into()),
+        | What::Set(_)
+        | What::Signals(_) => Err(Errno::EBADF.into()),
         // To a program it's a pipe, and nobody has asked for its size yet.
         What::Input(_) | What::Output(_) => Err(Early::Unwritten),
     }

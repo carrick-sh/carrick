@@ -226,7 +226,8 @@ pub(crate) fn place_of<S: Sys>(file: &OpenFile<S>) -> Option<Place<S>> {
         | What::Reading(_)
         | What::Writing(_)
         | What::Counter(_)
-        | What::Set(_) => None,
+        | What::Set(_)
+        | What::Signals(_) => None,
     }
 }
 /// What a mistake with a file is for a program. `other_kind` is what this call says of a node that is of another kind.

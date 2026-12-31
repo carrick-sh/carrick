@@ -50,6 +50,9 @@ pub(crate) fn write<S: Sys>(
     if let What::Counter(counter) = file.what() {
         return eventfd::write(cx, me, (&file, counter), all);
     }
+    if let What::Signals(_) = file.what() {
+        return Err(Errno::EINVAL.into());
+    }
     let (all, _) = split(all, ByteCount::MAX);
     if let What::File(place, crate::descriptors::Reads::Text(_)) = file.what() {
         let limit = place.write_limit().ok_or(Errno::EINVAL)?;
@@ -63,6 +66,23 @@ arguments! {
 /// writev(2). The list can be 16 KiB, so only a few pieces go on the stack and longer lists use the heap.
 ///
 /// Linux's order: the descriptor (EBADF), how many pieces (EINVAL), where the list is (EFAULT), and then what is in it.
+/// Whether this file can never be written to (`EINVAL` before reading the `iovec` list).
+fn cannot_write<S: Sys>(file: &OpenFile<S>) -> bool {
+    match file.what() {
+        What::Signals(_) => true,
+        What::File(place, crate::descriptors::Reads::Text(_)) => place.write_limit().is_none(),
+        What::Null(_)
+        | What::Input(_)
+        | What::Output(_)
+        | What::Reading(_)
+        | What::Writing(_)
+        | What::Counter(_)
+        | What::File(..)
+        | What::Folder(..)
+        | What::Place(_)
+        | What::Set(_) => false,
+    }
+}
 #[inline(never)]
 pub(crate) fn writev<S: Sys>(
     cx: &mut Cx<'_, S>,
@@ -70,6 +90,9 @@ pub(crate) fn writev<S: Sys>(
     args: WritevArgs,
 ) -> Result<ByteCount, Early> {
     let file = to_write(cx, me, args.fd.read()?)?;
+    if !wrong!(WritevReadsListBeforeProcWriteCheck) && cannot_write(&file) {
+        return Err(Errno::EINVAL.into());
+    }
     let at = args.list.read()?;
     let all = list_of_pieces(cx, at)?;
     send_list(cx, me, &file, &all)
@@ -181,7 +204,8 @@ fn send_all<S: Sys>(
         | What::Folder(..)
         | What::Place(_)
         | What::Counter(_)
-        | What::Set(_) => {
+        | What::Set(_)
+        | What::Signals(_) => {
             return Err(Early::Unwritten);
         }
     };

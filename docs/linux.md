@@ -172,11 +172,15 @@ These work, within the limits that are named, and on both CPUs unless it says ot
 
 - **`epoll_create1`:** All of it. What the other calls say of a set: `poll` and `ppoll` find it readable when something in it is ready, and `dup`, `fcntl` and `close` do what they always do. ENOSYS, and counted, for what nobody has asked real Linux yet: `read`, `write`, `pread64`, `lseek`, `fstat`, `fstatfs`, `fadvise64` and `FIONREAD`, and for a `poll` that would have to wait for a set.
 
-- **`epoll_ctl`:** Pipes, with every flag: `EPOLLET`, `EPOLLONESHOT` and `EPOLLEXCLUSIVE` too, and `EPOLLWAKEUP` does nothing. ENOSYS, and counted, for an eventfd, another set, and the program's input and outputs. EPERM for a file, a folder and the null device, as on Linux. ENOSPC if the container has too many entries ("Limits").
+- **`epoll_ctl`:** Pipes, with every flag: `EPOLLET`, `EPOLLONESHOT` and `EPOLLEXCLUSIVE` too, and `EPOLLWAKEUP` does nothing. ENOSYS, and counted, for an eventfd, a signalfd, another set, and the program's input and outputs. EPERM for a file, a folder and the null device, as on Linux. ENOSPC if the container has too many entries ("Limits").
 
 - **`epoll_wait`, only on x86-64:** All of it. If its process stops meanwhile, the call answers EINTR once that goes on, and doesn't wait on as `poll` does *(record: `epollstopcont`)*. If the program has no memory where an event should go, the call says how many there were before, and EFAULT if there was none. That event is the first of the next call.
 
 - **`epoll_pwait`:** The same. While it waits, the thread has the signal mask that the call brings. With a time of 0 it runs no handler, and that is so on Linux too.
+
+- **`signalfd`, only on x86-64:** The same as `signalfd4` without a flag.
+
+- **`signalfd4`:** All of it, for `read`, `readv`, `poll`, `ppoll`, `select`, `dup`, `fcntl` and `close`. Whoever reads or polls there gets the signals of its own thread and process, whoever has made the descriptor. What waits is read lowest number first, as `rt_sigtimedwait` takes it. A signal that is read into a place without memory is gone. A `write` is EINVAL. ENOSYS, and counted, for what nobody has asked real Linux yet: `fstat`, `fstatfs`, `fadvise64` and `FIONREAD`. A child's signal says 0 for its times, as in a handler.
 
 - **`socket`:** There are no sockets yet, so every family is EAFNOSUPPORT. As on Linux, an unknown flag comes before that, and is EINVAL. So is a type that there isn't, if the family has a number below 46, which Linux could know.
 
@@ -284,7 +288,7 @@ These work, within the limits that are named, and on both CPUs unless it says ot
 
 - **`getitimer`:** All of it, as far as there are timers: nobody can set `ITIMER_VIRTUAL` or `ITIMER_PROF`, so it says that they are off.
 
-- **`setitimer`:** `ITIMER_REAL`, and SIGALRM comes. The timer goes on through `execve`, and a child hasn't got it. One that comes again and again stands still once it has rung. It goes on once somebody takes the process's SIGALRM from where it waits: a handler, `rt_sigtimedwait`, or a thread that lets it through although it's ignored. If it was ignored as it came, or `sigaction` has thrown it away, there is nothing to take, and the timer stands still. It goes on in its old beat, without the times that have gone by, as on Linux *(record: `getitimer_again`)*. One case is different, as far as we know: if another thread lets an ignored SIGALRM go by, because the one that held it back no longer takes it, the timer stands still. `ITIMER_VIRTUAL` and `ITIMER_PROF` go by the time that a process has worked. To stop one works, and to set one is ENOSYS, and counted.
+- **`setitimer`:** `ITIMER_REAL`, and SIGALRM comes. The timer goes on through `execve`, and a child hasn't got it. One that comes again and again stands still once it has rung. It goes on once somebody takes the process's SIGALRM from where it waits: a handler, `rt_sigtimedwait`, a `read` of a signalfd *(record: `signalfd_alarm`)*, or a thread that lets it through although it's ignored. If it was ignored as it came, or `sigaction` has thrown it away, there is nothing to take, and the timer stands still. It goes on in its old beat, without the times that have gone by, as on Linux *(record: `getitimer_again`)*. One case is different, as far as we know: if another thread lets an ignored SIGALRM go by, because the one that held it back no longer takes it, the timer stands still. `ITIMER_VIRTUAL` and `ITIMER_PROF` go by the time that a process has worked. To stop one works, and to set one is ENOSYS, and counted.
 
 - **`restart_syscall`:** EINTR, which Linux says to whoever calls it without a reason.
 
@@ -361,6 +365,7 @@ A handler that runs ends the wait, and its action says what the program hears:
 | `read`, `readv` from a pipe or the program's input | It's made once more | EINTR |
 | `write`, `writev` to a pipe or to an output | It's made once more | EINTR |
 | `read` and `write` of an eventfd | It's made once more | EINTR |
+| `read` of a signalfd, for a signal that isn't in its set | It's made once more | EINTR |
 | `wait4`, `waitid` | It's made once more | EINTR |
 | `poll`, `ppoll`, `select`, `pselect6` | EINTR | EINTR |
 | `epoll_wait`, `epoll_pwait` | EINTR | EINTR |
