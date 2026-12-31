@@ -356,7 +356,8 @@ mod tests {
                     let said = again.envs(its.iter().copied()).output().expect("it runs");
                     let (out, err) = (said.stdout, said.stderr);
                     let all = [out, err].concat();
-                    let all = String::from_utf8_lossy(&all);
+                    // Set in, or whoever plants a mistake takes its lines for those of a second test.
+                    let all = String::from_utf8_lossy(&all).replace('\n', "\n    ");
                     assert!(said.status.success(), "{place}: {all}");
                     assert!(all.contains("1 passed"), "nobody asked {place}: {all}");
                 }
