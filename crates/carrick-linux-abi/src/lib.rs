@@ -47,12 +47,14 @@ mod open;
 mod owner;
 mod payload;
 mod pid;
+mod pidfd;
 mod prctl;
 mod program;
 mod records;
 mod rseq;
 mod script;
 mod signal;
+mod signalfd;
 mod socket;
 mod stack;
 mod status;
@@ -106,6 +108,7 @@ pub use pid::{
     ChildTid, Group, ParentTid, Pid, Sees, Session, Tid, ToGroup, WaitKind, WaitOptions,
     WaitidOptions, WaitsFor, Whom,
 };
+pub use pidfd::{PidfdFlags, PidfdSignalFlags};
 pub use prctl::{
     Ambient, AtItsParentsEnd, BrokenMemory, Capabilities, Capability, HugePages, InAnInt, IsIn,
     ItsMemory, Itself, KeepsRights, MceKill, NewCode, NoWayBack, Orphans, SecureBits, TimerSlack,
@@ -117,6 +120,7 @@ pub use records::*;
 pub use rseq::{RseqArea, RseqAsks, RseqCpus, RseqLen, RseqPlace, RseqSequence, RseqSignature};
 pub use script::Script;
 pub use signal::{Does, MaskChange, Signal, SignalSet};
+pub use signalfd::{SignalFdFlags, SignalFdInfo, SignalFdOf, SignalFdPlace};
 pub use socket::{SocketFamily, SocketKind};
 pub use stack::{Aux, AuxKey, BEHIND, CpuCan, Ends, FirstStack};
 pub use status::{BadEnd, ChildDid, ExitCode, Status, WaitStatus};

@@ -64,8 +64,8 @@ pub const PROGRAM: Program = Program::manual(
         Facts {
             due: Due::Later {
                 slice: Slice(4),
-                until: Until::Slice(5),
-                why: "it asks for `CLONE_PARENT`, and no C library starts a program with that",
+                until: Until::AProgramNeedsIt,
+                why: "it asks for `CLONE_PARENT` (#5694), and no C library starts a program with that",
             },
             after: After::ends(
                 &[exits(0), exits(1)],
@@ -78,7 +78,11 @@ pub const PROGRAM: Program = Program::manual(
             })
         },
         Facts {
-            due: Due::With(Slice(5)),
+            due: Due::AlreadyIn(Slice(5)),
+            after: After::ends(
+                &[exits(0), exits(1)],
+                "it says what each call has answered, and goes on",
+            ),
             ..Facts::of(Case {
                 name: "clone-pidfd",
                 args: &["pidfd"],
@@ -88,8 +92,8 @@ pub const PROGRAM: Program = Program::manual(
         Facts {
             due: Due::Later {
                 slice: Slice(4),
-                until: Until::Slice(5),
-                why: "it asks for `CLONE_FILES` and `CLONE_SIGHAND` for a process, and no C library starts a program with those",
+                until: Until::AProgramNeedsIt,
+                why: "it asks for `CLONE_FILES` and `CLONE_SIGHAND` for a process (#5694), and no C library starts a program with those",
             },
             after: After::ends(
                 &[exits(0), exits(1)],
@@ -102,7 +106,11 @@ pub const PROGRAM: Program = Program::manual(
             })
         },
         Facts {
-            due: Due::With(Slice(5)),
+            due: Due::Later {
+                slice: Slice(5),
+                until: Until::AProgramNeedsIt,
+                why: "it asks for `CLONE_PARENT` (#5694), and no C library starts a program with that",
+            },
             after: After::ends(
                 &[exits(0), exits(1)],
                 "it says how each child has ended, and goes on",

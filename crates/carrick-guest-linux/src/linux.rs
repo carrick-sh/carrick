@@ -10,6 +10,7 @@ use crate::{
     files,
     futex::Futexes,
     launch, memory,
+    news::News,
     node::{Mounts, Node},
     paths,
     pipe::{self, Pipes},
@@ -20,7 +21,7 @@ use crate::{
 };
 use carrick_arch::{Arch, UserFault, UserRegs};
 use carrick_files::{MountError, Name, Writable};
-use carrick_kernel::{lookout::Lookouts, *};
+use carrick_kernel::{lookout::Lookouts, shown::Rests, *};
 use carrick_linux_abi::{Errno, Features, ItsMemory, LINUX, Payload, Signal, Status, ThreadName};
 use carrick_mem::{Bytes, Pool, Pooled, Ref, Sys, TakeError, as_dyn};
 use carrick_sync::{Alerts, At, Drain, Top};
@@ -37,6 +38,7 @@ pub struct Linux<S: Sys> {
     stands: Pool<paths::Stand<S>>,
     procs: Pool<Proc<S>>,
     pub(crate) pipes: Pipes<S>,
+    pub(crate) news: Pool<News<S>>,
     futexes: Futexes<S>,
     pub(crate) sets: Lookouts<Sets, S>,
 }
@@ -45,14 +47,15 @@ impl<S: Sys> Linux<S> {
         Ok(Linux::with(
             Futexes::new(kinds, at)?,
             epoll::all_sets(kinds, at)?,
+            kinds.rests(),
         ))
     }
     /// All but its futexes is there without memory.
-    fn with(futexes: Futexes<S>, sets: Lookouts<Sets, S>) -> Self {
+    fn with(futexes: Futexes<S>, sets: Lookouts<Sets, S>, rests: &'static Rests<S>) -> Self {
         Linux {
             futexes,
             sets,
-            families: Families::new(),
+            families: Families::new(rests),
             threads: Pool::new::<S>(),
             processes: Pool::new::<S>(),
             files: Pool::new::<S>(),
@@ -60,6 +63,7 @@ impl<S: Sys> Linux<S> {
             stands: Pool::new::<S>(),
             procs: Pool::new::<S>(),
             pipes: Pipes::default(),
+            news: Pool::new::<S>(),
         }
     }
 }

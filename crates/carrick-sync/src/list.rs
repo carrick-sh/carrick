@@ -4,6 +4,7 @@ use crate::{
     At, AtomPtr, ChangeL, Drain, Gate, Node, Platform, Slot, Spin, State, Waits, Word, check,
     gate::{Beside, leave},
     must, stop,
+    tree::{Branches, HasBranches, Order},
     word::{Look, Source},
     wrong,
 };
@@ -84,6 +85,7 @@ impl<T: State, L: Spin, P: Platform> Clone for Who<T, L, P> {
 }
 impl<T: State, L: Spin, P: Platform> Copy for Who<T, L, P> {}
 
+type OrderOf<T> = <<T as State>::Shared as Beside>::Order;
 pub(crate) struct Place<T: State, L: Spin, P: Platform> {
     /// The gate whose queue it is in, or was in last. It changes only under that gate's lock.
     /// For an object, it is compared and never followed, alongside checking the gate's own queue.
@@ -106,6 +108,7 @@ pub(crate) struct Inner<T: State, L: Spin, P: Platform> {
     pub got: Option<T::Got>,
     /// For which change somebody has looked at it last, if its gate [counts them](crate::Rounds).
     pub(crate) seen: <T::Shared as Beside>::Seen,
+    in_the_tree: <OrderOf<T> as Order>::InAPlace<Place<T, L, P>>,
     #[cfg(test)]
     gone: bool,
 }
@@ -137,6 +140,7 @@ impl<T: State, L: Spin, P: Platform> Place<T, L, P> {
             waiter: None,
             got: None,
             seen: Default::default(),
+            in_the_tree: Default::default(),
             #[cfg(test)]
             gone: false,
         };
@@ -203,6 +207,13 @@ impl<T: State, L: Spin, P: Platform> Place<T, L, P> {
     /// Under the locks of both the old gate and the new one, or of the new one if it is in no queue.
     pub fn move_to(&self, home: *const Gate<T, L, P>) {
         self.home.store(home.cast_mut(), Relaxed)
+    }
+}
+impl<T: State, L: Spin, P: Platform> HasBranches for Place<T, L, P> {
+    unsafe fn branches<R>(&self, f: impl FnOnce(&mut Branches<Self>) -> R) -> R {
+        const HAS_ONE: &str = "a place in a tree is at a gate that has one";
+        // SAFETY: the caller's, who has the gate's lock.
+        unsafe { self.inner(|i| f(must(OrderOf::<T>::branches(&mut i.in_the_tree), HAS_ONE))) }
     }
 }
 impl<T: State, L: Spin, P: Platform> Drop for Place<T, L, P> {
@@ -291,13 +302,15 @@ impl Crowd {
 pub(crate) struct Queue<T: State, L: Spin, P: Platform> {
     first: *const Place<T, L, P>,
     last: *const Place<T, L, P>,
+    order: <OrderOf<T> as Order>::Top<Place<T, L, P>>,
 }
 impl<T: State, L: Spin, P: Platform> Queue<T, L, P> {
     /// Each container, process and stream has a gate, and pays for what is in here. 16 bytes more, and a machine with thousands of streams
     /// had no memory left (`no_stream_left_is_no_memory`).
     const IS_SMALL: () = check(
-        size_of::<Self>() == 2 * size_of::<*const ()>(),
-        "a queue has two ends, and nothing else",
+        size_of::<Self>()
+            == 2 * size_of::<*const ()>() + size_of::<<OrderOf<T> as Order>::Top<Place<T, L, P>>>(),
+        "a queue has two ends, and its order if it has one",
     );
 }
 /// A place in the queue is valid, because whoever put it there promised so. All of these need the
@@ -308,6 +321,7 @@ impl<T: State, L: Spin, P: Platform> Queue<T, L, P> {
         Queue {
             first: ptr::null(),
             last: ptr::null(),
+            order: Default::default(),
         }
     }
     pub fn is_empty(&self) -> bool {
@@ -360,6 +374,47 @@ impl<T: State, L: Spin, P: Platform> Queue<T, L, P> {
         let its = place.stands.queue();
         let first = self.first().map(|first| first.stands.queue());
         its != Stands::NONE && first == Some(its)
+    }
+    /// Behind all but those that are `behind` it, for a queue with a tree. It says whether it's the first one now.
+    ///
+    /// # Safety
+    /// The place neither moves nor goes away until `unlink`. Those that are `behind` it all stand behind those that aren't.
+    pub unsafe fn insert_in_order(
+        &mut self,
+        place: &Place<T, L, P>,
+        mut is_behind: impl FnMut(&Place<T, L, P>) -> bool,
+    ) -> bool {
+        const HAS_ONE: &str = "a queue with an order has a tree";
+        let tree = must(OrderOf::<T>::tree_mut(&mut self.order), HAS_ONE);
+        // SAFETY: the caller's.
+        unsafe {
+            let before = tree.comes(place, |it| {
+                P::looks_at_one();
+                is_behind(it)
+            });
+            self.insert_after(before, place);
+            before.is_none()
+        }
+    }
+    /// For the check at the end of a hold: whether the tree has the same places as the queue, in the same order.
+    pub fn is_as_its_tree(&self) -> bool {
+        let Some(tree) = OrderOf::<T>::tree(&self.order) else {
+            return true;
+        };
+        let (mut one, mut next) = (None, self.first);
+        loop {
+            // SAFETY: each place in the queue is valid, and so is each one in the tree.
+            let (is, wanted) = unsafe { (tree.after(one), next.as_ref()) };
+            match (is, wanted) {
+                (None, None) => return true,
+                (Some(is), Some(wanted)) if ptr::eq(is, wanted) => one = Some(is),
+                (Some(_), _) | (None, Some(_)) => return false,
+            }
+            // SAFETY: as above.
+            next = one.map_or(ptr::null(), |one: &Place<T, L, P>| unsafe {
+                one.inner(|i| i.next)
+            })
+        }
     }
     /// Inserts `place` right after `after`, or at the front when `after` is `None`.
     ///
@@ -458,6 +513,11 @@ impl<T: State, L: Spin, P: Platform> Queue<T, L, P> {
             let ours = (!prev.is_null() || ptr::eq(self.first, place))
                 && (!next.is_null() || ptr::eq(self.last, place));
             check(ours, "I6: a waiter left a queue that it wasn't in");
+            if let Some(tree) = OrderOf::<T>::tree_mut(&mut self.order)
+                && !wrong!(WhoLeavesStaysInTheTree)
+            {
+                tree.leaves(place)
+            }
             if let Some(crowd) = crowd {
                 let its = ptr::from_ref(place).cast();
                 if ptr::eq(crowd.first.get(), its) {

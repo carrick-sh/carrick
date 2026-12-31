@@ -21,6 +21,8 @@ std::thread_local! {
     static LOOKS: Cell<u32> = const { Cell::new(0) };
     static PAUSES: Cell<u32> = const { Cell::new(0) };
     static INSERT_STEPS: Cell<usize> = const { Cell::new(0) };
+    /// How many timers have rung.
+    static RUNG: Cell<usize> = const { Cell::new(0) };
     static LIST: DrainList = const { DrainList::new() };
 }
 /// Somebody compared one place during a sorted queue insertion.
@@ -763,18 +765,22 @@ fn clocks_do_as_a_list_does() {
                 5 | 6 => both.is_told(at, &mut random),
                 7 => {
                     let (most, odd) = (random.below(6) as u32, random.below(2));
-                    let pick =
-                        |when: &Ticks| (when.0 % 2 == odd).then_some(Ticks(when.0 / 2 + far / 2));
+                    // Whoever moves to a clock has a time that is still to come there: only a tick lets those go who stand in its queue.
+                    let there = now[1 - at];
+                    let pick = |when: &Ticks| {
+                        (when.0 % 2 == odd).then_some(Ticks(there + 1 + when.0 % far))
+                    };
                     both.moves((at, 1 - at), most, pick, behind);
                     both.go(1 - at, |one| one.wants.0 <= now[1 - at])
                 }
                 _ => {
                     now[at] += random.below(far / 2 + 2);
-                    let next = both.gate(at).tick(&mut top(), Ticks(now[at]));
+                    let next = ticks(both.gate(at), now[at]);
                     both.go(at, |one| one.wants.0 <= now[at]);
+                    let first = both.lists[at].first();
                     assert_eq!(
                         next,
-                        both.lists[at].first().map(|one| one.wants),
+                        first.map_or(NextTime::Nobody, |one| NextTime::At(one.wants)),
                         "which time is next"
                     )
                 }
@@ -903,6 +909,167 @@ fn whoever_leaves_looks_at_one() {
         one.is_told();
         assert!(!one.as_ref().goes())
     }
+}
+
+/// Many sleep until later at one clock, and each came for a later time than the one before. One comes for a time before theirs, one for a time after,
+/// and some for a time in between. Each looks at 18 at most to find its place, and at one more to see whether that one may go.
+#[test]
+fn whoever_comes_to_a_long_clock_looks_at_few() {
+    const MANY: u64 = 7_000;
+    let clock = Kept::new(Timers::<Alone>::new(Clock::new(Ticks(0))));
+    let all = Kept::new((0..MANY).map(|_| Sleeper::new()).collect::<Vec<_>>());
+    for (one, time) in all.iter().zip(1..) {
+        assert!(one.as_ref().waits(&clock, Ticks(10 * time)))
+    }
+    let most = [1, 10, 10 * MANY / 2, 10 * MANY / 3 + 1, 10 * MANY + 1].map(|time| {
+        let new = Sleeper::new();
+        let looks = looks(|| assert!(new.as_ref().waits(&clock, Ticks(time))));
+        new.is_told();
+        assert!(!new.as_ref().goes());
+        looks
+    });
+    let most = most.into_iter().max();
+    assert!(most <= Some(19), "how many it looks at: {most:?}");
+    for one in all.iter() {
+        one.is_told();
+        assert!(!one.as_ref().goes())
+    }
+}
+
+/// So many looks one hold may take: 6,000 steps, and each look is 6 (`STEPS_IN_ONE_HOLD` in `carrick-mem`).
+const LOOKS_IN_ONE_HOLD: u32 = 1_000;
+struct Bell(Node<Clock, TimerL, Alone>);
+#[derive(Clone)]
+struct CountedBell(Arc<Bell>);
+impl Deref for CountedBell {
+    type Target = Bell;
+    fn deref(&self) -> &Bell {
+        &self.0
+    }
+}
+// SAFETY: as for `Counted`.
+unsafe impl Keep<Bell> for CountedBell {
+    fn into_raw(self) -> NonNull<Bell> {
+        NonNull::from(ManuallyDrop::new(self).0.as_ref())
+    }
+    unsafe fn from_raw(raw: NonNull<Bell>) -> Self {
+        // SAFETY: as for `Counted`.
+        CountedBell(unsafe { Arc::from_raw(raw.as_ptr()) })
+    }
+}
+impl Timed for Bell {
+    type P = Alone;
+    type Ref = CountedBell;
+    fn owed(&self) -> Option<&Owed<Alone>> {
+        None
+    }
+    fn time_is_over(_: &CountedBell, _: &mut At<'_, Drain>, _: Ticks) {
+        RUNG.set(RUNG.get() + 1)
+    }
+}
+/// 1,000 and then 10,000 timers wait at one clock, all for the same time, and one for an earlier one.
+fn many_timers(test: impl Fn(usize, &Timers<Alone>, &[CountedBell])) {
+    for many in [1_000, 10_000] {
+        let clock = Kept::new(Timers::<Alone>::new(Clock::new(Ticks(0))));
+        let new = |_| CountedBell(Arc::new(Bell(Node::new())));
+        let all = Kept::new((0..many + 2).map(new).collect::<Vec<_>>());
+        sets(&clock, &all[0], 10);
+        all[1..=many]
+            .iter()
+            .for_each(|one| sets(&clock, one, 1_000));
+        test(many, &clock, &all);
+        let _ = ticks(&clock, 1_000);
+        RUNG.set(0)
+    }
+}
+fn sets(clock: &Timers<Alone>, bell: &CountedBell, time: u64) {
+    clock.enrol_timer(&mut top(), bell, |it: &Bell| &it.0, Ticks(time));
+    hears()
+}
+/// Those who were granted hear of it.
+fn hears() {
+    LIST.with(|list| list.run(&mut top().lend()));
+}
+/// The clock shows `now`, and its CPU goes on until nobody is left who is due.
+fn ticks(clock: &Timers<Alone>, now: u64) -> NextTime {
+    loop {
+        let next = clock.tick(&mut top(), Ticks(now));
+        hears();
+        if next != NextTime::ARest {
+            return next;
+        }
+    }
+}
+/// All of them are due at one tick, and each hold lets some go. Nobody else does: neither one that comes, whether it's due already or not, nor one
+/// that leaves.
+#[test]
+fn many_that_are_due_go_in_portions() {
+    many_timers(|many, clock, all| {
+        let (new, mut holds) = (&all[many + 1], 0);
+        loop {
+            let before = RUNG.get();
+            let mut next = NextTime::Nobody;
+            let looks = looks(|| next = clock.tick(&mut top(), Ticks(1_000)));
+            hears();
+            assert!(
+                looks <= LOOKS_IN_ONE_HOLD,
+                "{looks} looks in one hold, with {many} that are due"
+            );
+            assert!(RUNG.get() > before, "a portion of nobody");
+            holds += 1;
+            if next == NextTime::Nobody {
+                break;
+            }
+            assert_eq!(next, NextTime::ARest);
+            let rung = RUNG.get();
+            sets(clock, new, 900);
+            assert_eq!(RUNG.get(), rung + 1, "who goes as a due one comes");
+            sets(clock, new, 1_001);
+            assert_eq!(RUNG.get(), rung + 1, "who goes as a later one comes");
+            assert!(clock.withdraw(&mut top(), &(**new).0).is_none());
+            hears();
+            assert_eq!(RUNG.get(), rung + 1, "who goes as one leaves");
+            let thread = Sleeper::new();
+            assert!(!thread.as_ref().waits(clock, Ticks(900)), "it's due");
+            assert!(thread.as_ref().goes());
+            hears();
+            assert_eq!(RUNG.get(), rung + 1, "who goes as a due sleeper comes")
+        }
+        // Each of the others that came while there was a rest has rung once.
+        assert_eq!(RUNG.get(), many + 1 + holds - 1, "how many have rung")
+    })
+}
+/// Up to 256 that are due at once are no rest. One tick lets them all go, and looks at each once and at the one behind them.
+#[test]
+fn a_few_that_are_due_go_at_once() {
+    for (due, next, looked) in [
+        (1, NextTime::At(Ticks(9)), 2),
+        (256, NextTime::At(Ticks(9)), 257),
+        (257, NextTime::ARest, 257),
+    ] {
+        let clock = Kept::new(Timers::<Alone>::new(Clock::new(Ticks(0))));
+        let new = |_| CountedBell(Arc::new(Bell(Node::new())));
+        let all = Kept::new((0..=due).map(new).collect::<Vec<_>>());
+        let (last, all) = all.split_last().expect("one more");
+        all.iter().for_each(|one| sets(&clock, one, 5));
+        sets(&clock, last, 9);
+        let mut said = NextTime::Nobody;
+        let looks = looks(|| said = clock.tick(&mut top(), Ticks(5)));
+        assert_eq!((said, looks), (next, looked), "with {due} that are due");
+        let _ = ticks(&clock, 9);
+        RUNG.set(0)
+    }
+}
+/// A time between those of many others is found within one hold's limit.
+#[test]
+fn a_time_between_many_is_found_in_one_hold() {
+    many_timers(|many, clock, all| {
+        let looks = looks(|| sets(clock, &all[many + 1], 500));
+        assert!(
+            looks <= LOOKS_IN_ONE_HOLD,
+            "{looks} looks in one hold, among {many}"
+        )
+    })
 }
 
 /// A queue in the order of what they want: whoever wants less goes in front of those who are there.
