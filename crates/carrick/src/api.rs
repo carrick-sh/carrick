@@ -511,6 +511,14 @@ impl LaunchSpec {
         }
     }
 }
+/// What an embedder would like of a program: [`Running::ask`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ask {
+    /// To stop what it's doing, as with Ctrl-C. For Linux it's SIGINT.
+    Interrupt,
+    /// To end. For Linux it's SIGTERM.
+    Finish,
+}
 /// Where a program's input comes from. What the program has started reads from the same one, and each byte goes to whoever is
 /// first.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -643,6 +651,18 @@ impl Running {
     /// same one. [`Duration::MAX`] is no limit. If you give up on the kernel, there is [`Machine::shutdown`], or [`Machine::give_up`].
     pub fn kill(&self, within: Duration) -> Result<(), Error> {
         self.board.kill(self.job, within)
+    }
+    /// Asks the program to stop what it's doing, or to end. The program decides what comes of it. If it's over already, nothing
+    /// happens.
+    ///
+    /// Returns once the kernel has told it, and not when it has done anything. A Linux program that hasn't said what it does then goes
+    /// on, because it's process 1 of its container, as in Docker. So whoever wants it to end asks, waits for as long as they like, and
+    /// then [kills](Running::kill) it.
+    ///
+    /// The kernel may take long to hear of it. If it takes longer than `within`, that's [`Error::NoAnswer`], and the program is still asked once
+    /// the kernel comes to it.
+    pub fn ask(&self, what: Ask, within: Duration) -> Result<(), Error> {
+        self.board.ask(self.job, what, within)
     }
     /// Nobody writes any more what the program reads, unless somebody has taken that.
     fn end_input(&self) {

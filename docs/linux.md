@@ -1074,7 +1074,8 @@ Nobody has chosen these for good. Don't rely on them.
   The handler hears who has sent it, `SI_TKILL` and the program's own number, as on Linux *(record: `who_sent`)*.
 
 - **Signals.** A program can catch the signals that others send, hold them back and ignore them.
-  Its handler hears who has sent it. Stopping is not there yet. How long a
+  Its handler hears who has sent it. If that is whoever started the container (`Running::ask`), it's process 0 and user 0,
+  as with `docker kill` on Linux 6.12 (x86-64, by hand). Stopping is not there yet. How long a
   child has run is 0 in the `siginfo_t` of its SIGCHLD.
 
 - **Time.** A program can ask what time it is and how long it has worked, and it can sleep. The

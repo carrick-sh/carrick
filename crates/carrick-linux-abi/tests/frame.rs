@@ -220,7 +220,7 @@ fn x86_frame_round_trip_and_modifications() {
     let regs = sample_x86_regs();
     let xs = sample_xsave();
     let mask = SignalSet::from(Signal::SIGUSR2);
-    let info = SigInfo::sent(Signal::SIGUSR1, SigCode::TKILL, Pid::FIRST, Uid(0));
+    let info = SigInfo::sent(Signal::SIGUSR1, SigCode::TKILL, Some(Pid::FIRST), Uid(0));
     let chosen = choose_stack(regs.rsp.word(), SigStack::NONE, StackChoice::Current).unwrap();
     let places = frame::x86_64::frame_below(chosen).unwrap();
 
@@ -401,7 +401,7 @@ fn arm64_frame_lies_in_two_pieces() {
         regs: &regs,
         stack: SigStack::NONE,
         mask: SignalSet::from(Signal::SIGUSR2),
-        info: &SigInfo::sent(Signal::SIGUSR1, SigCode::TKILL, Pid::FIRST, Uid(0)),
+        info: &SigInfo::sent(Signal::SIGUSR1, SigCode::TKILL, Some(Pid::FIRST), Uid(0)),
         fault: LastFault::NONE,
         vectors: &vecs,
         fpcr: RegVal::new(0x00c0_0000),
@@ -1069,7 +1069,7 @@ fn x86_frame_and_minsigstksz_follow_cpuid_xsave_size() {
 #[test]
 fn a_frame_shows_the_last_mistake() {
     let address = Word::from(0x7654_3210_0fed);
-    let info = SigInfo::sent(Signal::SIGUSR1, SigCode::USER, Pid::FIRST, Uid(0));
+    let info = SigInfo::sent(Signal::SIGUSR1, SigCode::USER, Some(Pid::FIRST), Uid(0));
 
     let regs = sample_x86_regs();
     let chosen = ChosenStack {

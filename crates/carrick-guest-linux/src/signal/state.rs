@@ -653,7 +653,7 @@ pub(crate) struct ThreadStatus {
 pub(crate) enum TakenInfo {
     Sent {
         code: SigCode,
-        pid: Pid,
+        pid: Option<Pid>,
         user: Uid,
     },
     /// What a child did. That is SIGCHLD, or what its `clone` has asked for.
@@ -676,6 +676,8 @@ pub(crate) enum Sender {
     Process(Pid),
     /// `tkill` or `tgkill`.
     ToOneThread(Pid),
+    /// Whoever has started the container. No process in it has that number, so it's 0: `programs/asked.rs`.
+    Outside,
     /// The kernel itself, because a time has come. No number comes with it *(record: `getitimer-alarm`)*.
     ATimer,
     /// What this child did: it has ended, stands still, or goes on.
@@ -693,10 +695,11 @@ impl From<Sender> for TakenInfo {
             user: Uid(0),
         };
         match sender {
-            _ if wrong!(EverybodyIsProcessOne) => sent(SigCode::USER, Pid::FIRST),
-            Sender::ToOneThread(pid) if wrong!(ATgkillIsAKill) => sent(SigCode::USER, pid),
-            Sender::Process(pid) => sent(SigCode::USER, pid),
-            Sender::ToOneThread(pid) => sent(SigCode::TKILL, pid),
+            _ if wrong!(EverybodyIsProcessOne) => sent(SigCode::USER, Some(Pid::FIRST)),
+            Sender::ToOneThread(pid) if wrong!(ATgkillIsAKill) => sent(SigCode::USER, Some(pid)),
+            Sender::Process(pid) => sent(SigCode::USER, Some(pid)),
+            Sender::ToOneThread(pid) => sent(SigCode::TKILL, Some(pid)),
+            Sender::Outside => sent(SigCode::USER, None),
             // Its numbers would lie where a fault has its address, and all are 0.
             Sender::ATimer | Sender::TheKernel => TakenInfo::Fault {
                 code: SigCode::KERNEL,
