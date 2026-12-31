@@ -747,6 +747,7 @@ fn what_comes_as_a_poller_falls_asleep() {
                         | What::Folder(..)
                         | What::Counter(_)
                         | What::Timer(_)
+                        | What::Set(_)
                         | What::Place(_) => panic!("not an end of a pipe"),
                     };
                     let watch = pin!(watch.expect("something of that may come"));

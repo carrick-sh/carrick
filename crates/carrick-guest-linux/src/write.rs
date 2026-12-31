@@ -185,7 +185,8 @@ fn send_all<S: Sys>(
         | What::Folder(..)
         | What::Place(_)
         | What::Counter(_)
-        | What::Timer(_) => {
+        | What::Timer(_)
+        | What::Set(_) => {
             return Err(Early::Unwritten);
         }
     };

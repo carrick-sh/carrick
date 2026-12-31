@@ -229,6 +229,7 @@ fn bell_of<S: Sys>(file: &OpenFile<S>) -> Result<&Ref<Bell<S>>, Errno> {
         | What::Reading(_)
         | What::Writing(_)
         | What::Counter(_)
+        | What::Set(_)
         | What::File(..)
         | What::Folder(..) => Err(Errno::EINVAL),
         // Whoever has only the place of a file can do nothing else with it: open(2), `O_PATH`.

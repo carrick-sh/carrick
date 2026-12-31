@@ -5,6 +5,7 @@ use crate::{
     bell::Bell,
     descriptors::{Closing, OpenFile},
     door,
+    epoll::{self, Sets},
     family::{BEGINS, Families, Family, Goes, Member},
     farewell::{self, Leaves},
     files,
@@ -20,7 +21,7 @@ use crate::{
 };
 use carrick_arch::{Arch, UserFault, UserRegs};
 use carrick_files::{MountError, Name, Writable};
-use carrick_kernel::*;
+use carrick_kernel::{lookout::Lookouts, *};
 use carrick_linux_abi::{Errno, Features, ItsMemory, LINUX, Payload, Status, ThreadName};
 use carrick_mem::{Bytes, Pool, Pooled, Ref, Sys, TakeError, as_dyn};
 use carrick_sync::{Alerts, At, Drain, Top};
@@ -40,19 +41,22 @@ pub struct Linux<S: Sys> {
     /// Each shows its timer to the check of an idle machine: a file may belong to many processes.
     pub(crate) bells: Pool<Bell<S>>,
     futexes: Futexes<S>,
+    pub(crate) sets: Lookouts<Sets, S>,
 }
 impl<S: Sys> Linux<S> {
     pub fn new(kinds: &Kinds<S>, at: &mut At<'_, Top>) -> Result<Self, TakeError> {
         Ok(Linux::with(
             Futexes::new(kinds, at)?,
             Pool::listed::<S, _>(at)?,
+            epoll::all_sets(kinds, at)?,
         ))
     }
     /// All but these is there without memory.
-    fn with(futexes: Futexes<S>, bells: Pool<Bell<S>>) -> Self {
+    fn with(futexes: Futexes<S>, bells: Pool<Bell<S>>, sets: Lookouts<Sets, S>) -> Self {
         Linux {
             bells,
             futexes,
+            sets,
             families: Families::new(),
             threads: Pool::new::<S>(),
             processes: Pool::new::<S>(),
@@ -393,12 +397,16 @@ where
     ) -> Result<Roles<S>, StartError> {
         self.admit_inner(at, what).map(|(roles, _)| roles)
     }
-    /// Only threads wait for a pipe, and the kernel asks each of those by itself. An alarm is shown by its process.
+    /// The kernel asks each thread by itself. An alarm is shown by its process. A timer that is a file waits without a thread, and so does an entry of a
+    /// set.
     fn audit(&self, idle: &mut AllIdle<'_, S>) -> Result<(), Finding> {
-        if wrong!(NobodyShowsABell) {
+        if !wrong!(NobodyShowsABell) {
+            idle.each(&self.bells, |bell, idle| idle.look_at_a_timer(&bell.timer))?
+        }
+        if wrong!(NobodyShowsASetsEntries) {
             return Ok(());
         }
-        idle.each(&self.bells, |bell, idle| idle.look_at_a_timer(&bell.timer))
+        self.sets.audit(idle)
     }
 }
 
@@ -588,7 +596,11 @@ impl<S: Sys> ProcessRole<S> for LinuxProcess<S> {
         // Whoever hears of its end may do something at once that others see. By then its files are closed for them too, the host
         // included. Without a parent nobody hears, and the kernel does this together with the rest.
         if somebody_hears && !wrong!(ClosesAfterTheStatus) {
-            drain_here::<S>(&mut last.at())
+            drain_here::<S>(&mut last.at());
+            // One of them may have had more entries in sets than go at once, or more who wait for it.
+            if !wrong!(TheStatusBeforeTheRest) {
+                last.finishes()
+            }
         }
         if !wrong!(StatusBeforeTheFiles) {
             leaves(last)

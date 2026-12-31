@@ -267,7 +267,10 @@ fn to_wait_for<S: Sys>(
     me: &LinuxThread<S>,
     call: Call,
     passed: &Passed,
-) -> Result<Answer, Early> {
+) -> Result<Answer, Early>
+where
+    <S::A as Arch>::Regs: LinuxRegs,
+{
     match call {
         Call::Select => passed.to(|args| polls::select(cx, me, args)),
         Call::Pselect6 => passed.to(|args| polls::pselect6(cx, me, args)),

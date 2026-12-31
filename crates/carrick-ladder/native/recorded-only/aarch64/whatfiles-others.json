@@ -1,7 +1,7 @@
 {
   "program": "whatfiles",
   "arch": "aarch64",
-  "program_sha256": "eb10001e8e9a65e68ca4ff2dc44bf7474ba117d3882e3ab862cc9df8a4277437",
+  "program_sha256": "07a6ee402fd6158f0598e50b55d6fc550e95e641b49bc5f626f15dc4f8bb46f8",
   "args": [
     "others"
   ],
@@ -21,7 +21,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "fd2107d06fa36182c33282ff1c617ec3007e213329c8182cb1f4bca3d584f750",
+    "by_sha256": "afd9625333b2cffa2d936bf4c36843c1b5f93f0e364434caec83688b351209e6",
     "noticed": [
       29,
       56,
