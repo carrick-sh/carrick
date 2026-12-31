@@ -50,10 +50,20 @@ jobs:
       - run: grep -m1 'model name' /proc/cpuinfo
       - run: |
           grep -m1 'model name' /proc/cpuinfo | grep -qi 'intel' /proc/cpuinfo || { echo "another CPU, so nothing is measured"; exit 0; }
-          (cd old && rustup toolchain install --no-self-update && cargo build --locked --release -p carrick-ladder --bin against-docker)
-          (cd new && cargo build --locked --release -p carrick-ladder --bin against-docker)
+          sudo apt-get update -q >/dev/null && sudo apt-get install -yq bpftrace >/dev/null
+          (cd new && rustup toolchain install --no-self-update && cargo build --locked --release -p carrick-ladder --bin against-docker)
           echo always | sudo tee /sys/kernel/mm/transparent_hugepage/enabled
-          for turn in 1 2 3; do for which in old new; do
-            echo "TURN $turn $which"
-            (cd $which && cargo run --locked --release -p carrick-ladder --bin against-docker -- vforks-beside-maps vforks-beside-writes) || true
-          done; done
+          cat > exits.bt <<'BT'
+          tracepoint:kvm:kvm_exit { @left[tid] = nsecs; @why[tid] = args.exit_reason; @trips[args.exit_reason] = count();
+            if (@in[tid]) { @guest_us = sum((nsecs - @in[tid]) / 1000); } }
+          tracepoint:kvm:kvm_entry { if (@left[tid]) { $d = (nsecs - @left[tid]);
+              @host_us[@why[tid]] = sum($d / 1000); @host_ns[@why[tid]] = hist($d); delete(@left[tid]); } @in[tid] = nsecs; }
+          tracepoint:kvm:kvm_msr /args.write/ { @writes[args.ecx] = count(); }
+          interval:s:20 { exit(); }
+          END { clear(@left); clear(@why); clear(@in); }
+          BT
+          for row in vforks-beside-maps vforks-beside-writes; do
+            echo "UNTRACED $row"; (cd new && cargo run --locked --release -p carrick-ladder --bin against-docker -- $row) || true
+            echo "TRACED $row"; (cd new && cargo run --locked --release -p carrick-ladder --bin against-docker -- $row) > row.log 2>&1 & sleep 2
+            sudo bpftrace exits.bt; wait || true
+          done
