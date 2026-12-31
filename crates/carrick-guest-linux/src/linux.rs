@@ -30,7 +30,8 @@ use core::fmt::Write;
 
 /// For one kernel. `door` has its calls, and those that nobody has written yet answer ENOSYS.
 pub struct Linux<S: Sys> {
-    families: Families<S>,
+    /// They have a place of their own. With them in here, making one of these took too much of the stack.
+    families: &'static Families<S>,
     threads: Pool<LinuxThread<S>>,
     processes: Pool<LinuxProcess<S>>,
     pub(crate) files: Pool<OpenFile<S>>,
@@ -43,18 +44,29 @@ pub struct Linux<S: Sys> {
     pub(crate) sets: Lookouts<Sets, S>,
 }
 impl<S: Sys> Linux<S> {
+    /// On a stack frame of its own: its parts are there beside the whole of it, and [`Kinds::link`] has the whole once more.
+    ///
+    /// [`Kinds::link`]: carrick_kernel::Kinds::link
+    #[inline(never)]
     pub fn new(kinds: &Kinds<S>, at: &mut At<'_, Top>) -> Result<Self, TakeError> {
         Ok(Linux::with(
             Futexes::new(kinds, at)?,
             epoll::all_sets(kinds, at)?,
+            Self::keeps_families(kinds, at)?,
         ))
     }
-    /// All but its futexes is there without memory.
-    fn with(futexes: Futexes<S>, sets: Lookouts<Sets, S>) -> Self {
+    fn keeps_families(
+        kinds: &Kinds<S>,
+        at: &mut At<'_, Top>,
+    ) -> Result<&'static Families<S>, TakeError> {
+        S::memory().keep(at, Families::new(kinds.rests()))
+    }
+    /// All but these is there without memory.
+    fn with(futexes: Futexes<S>, sets: Lookouts<Sets, S>, families: &'static Families<S>) -> Self {
         Linux {
             futexes,
             sets,
-            families: Families::new(),
+            families,
             threads: Pool::new::<S>(),
             processes: Pool::new::<S>(),
             files: Pool::new::<S>(),

@@ -11,7 +11,7 @@ pub const PROGRAM: Program = Program::manual(
             due: Due::Later {
                 slice: Slice(5),
                 until: Until::AProgramNeedsIt,
-                why: "its last part sleeps on a CPU clock (#5692). All before that agrees",
+                why: "one of the clocks that it sleeps on is a CPU clock (#5692). What it says of the other four agrees",
             },
             unheard: Some(NotYetHeard {
                 until: Slice(5),

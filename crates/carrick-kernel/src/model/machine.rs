@@ -4,15 +4,18 @@
 //! The memory is `carrick-mem`'s own. No program has a page, but in the one scenario that says so: [`have_pages`].
 use super::platform::{Loom, Seat, cpu, join, top};
 use crate::{
-    Add, CpuSet, Cx, Ground, Kernel, Owners, Process, Requests, Scheduler, ThisCpu, Thread,
-    ThreadId, drain_here,
+    Add, CpuSet, Cx, Ground, HowOften, Kernel, Owners, Process, Requests, Scheduler, Switches,
+    ThisCpu, Thread, ThreadId, Usage, Used, drain_here,
     process::{Got, Want},
+    sched::Where,
     time::Times,
     trace::count,
 };
 use carrick_arch::*;
 use carrick_mem::{Memory, Pocket, PocketSize, Ref, Sys};
-use carrick_sync::{Alerts, Apart, At, ChangeL, Current, Drain, Keep, MembersL, SpinLock, Word};
+use carrick_sync::{
+    Alerts, Apart, At, ChangeL, Current, Drain, Keep, MembersL, SpinLock, WhichWork, Word,
+};
 use carrick_wire::{Atomics, Count, Reply, Request, Seed, SlotId, SlotTable, TraceRing, WallClock};
 use loom::{
     sync::atomic::{AtomicBool as LoomBool, AtomicU32, fence},
@@ -90,10 +93,33 @@ std::thread_local! {
     static STARTED: RefCell<VecDeque<(usize, NonNull<()>)>> = const { RefCell::new(VecDeque::new()) };
     /// What every CPU's counter says. It goes on only when a scenario says so.
     static NOW: Cell<Ticks> = const { Cell::new(Ticks(0)) };
+    /// So much every process has used, and all of it was its program's own time.
+    static WORKED: Cell<Ticks> = const { Cell::new(Ticks(0)) };
 }
 /// It's so late at least, on every CPU. A second is one tick.
 pub fn it_is(now: Ticks) {
     NOW.set(NOW.get().max(now))
+}
+/// So much every process has used at least, and this CPU has looked how much this one has. Whoever waited for that is granted. No CPU looks by itself
+/// here: `bells.rs` has that.
+pub fn has_worked<const SHIPS: bool>(process: &Process<Loom<SHIPS>>, used: Ticks) {
+    WORKED.set(WORKED.get().max(used));
+    for of in [WhichWork::All, WhichWork::Program] {
+        let _next = process.bells.gate(of).has_used(&mut top(), used);
+    }
+}
+fn all_that_is_used() -> Usage {
+    Usage {
+        time: Used {
+            program: WORKED.get(),
+            kernel: Ticks(0),
+        },
+        faults: HowOften(0),
+        switches: Switches {
+            slept: HowOften(0),
+            gave_way: HowOften(0),
+        },
+    }
 }
 /// Simulated `CpuHead::pending` wake bit and thread handle per CPU for `Cpu::wake`.
 struct WakeLines {
@@ -189,6 +215,7 @@ pub fn start_with<const SHIPS: bool>(frames: usize, kinds: Add<Loom<SHIPS>>) {
     PAGES_OF.set([None; STACKS]);
     STARTED.take();
     NOW.set(Ticks(0));
+    WORKED.set(Ticks(0));
     HAVE_PAGES.store(false, Relaxed);
     // SAFETY: the last order is over, and nobody uses its RAM any more.
     unsafe { RAM.at().write_bytes(0, USED.swap(0, Relaxed) * PAGE) };
@@ -210,16 +237,18 @@ pub fn start_with<const SHIPS: bool>(frames: usize, kinds: Add<Loom<SHIPS>>) {
             prepare,
             may_run: may_run::<SHIPS>,
             unused_stack,
-            give_way: |_| unreachable!("nobody here has a turn to give"),
+            give_way: |_, _| unreachable!("nobody here has a turn to give"),
             cpus: |_| CpuSet::only(CpuId(0)),
             inherits: |_, _, _| (),
             allowed: |_, _| CpuSet::only(CpuId(0)),
             restrict: |_, _, _| unreachable!("nobody is moved here"),
             restrict_me: |_, _| unreachable!("nobody is moved here"),
             leaves: |_, _, _| unreachable!("nobody is moved here"),
-            usage: |_, _| unreachable!("nobody here asks for the time"),
+            usage: |_, _| all_that_is_used(),
             usage_of: |_, _| unreachable!("nobody here asks for the time"),
             last_usage: |_, _| unreachable!("nobody here asks for the time"),
+            // No CPU looks by itself here: `has_worked`.
+            sets_goal: |_, _, _, _| (),
             usage_here: || unreachable!("nobody here asks for the time"),
             #[cfg(carrick_planted)]
             turns_for_nothing: |_, _| unreachable!("nobody here has a turn to give"),
@@ -354,7 +383,7 @@ pub fn the_alarm_rings() -> Option<Ticks> {
 }
 /// The real [`ThisCpu::catch_up`] on this CPU.
 pub fn catches_up<const SHIPS: bool>() {
-    ThisCpu::<Loom<SHIPS>>::mine().catch_up(&mut top().lend());
+    ThisCpu::<Loom<SHIPS>>::mine().catch_up(&mut top().lend(), Where::InTheKernel);
 }
 /// Parks this CPU until somebody wakes it (`Arch::idle`). The note of that stays, for [`catches_up`].
 pub fn idle_until_wake() {
@@ -688,6 +717,9 @@ impl UserRegs for Regs {
     }
     fn call_words(&self) -> (u64, [u64; 6]) {
         (0, [0; 6])
+    }
+    fn mark(&self) -> Mark {
+        Mark::of(&[])
     }
 }
 /// The frame's number is behind [`Pte::BITS`], and what kind of entry it is in the lowest of those. No program here runs any code.

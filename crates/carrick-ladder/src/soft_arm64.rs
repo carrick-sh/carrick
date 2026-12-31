@@ -32,7 +32,7 @@ pub struct Part {
     pub libraries: &'static [&'static str],
 }
 /// Every test in them passes there. All of them take over half an hour, so each part has a machine of its own.
-pub const RUN: [Part; 12] = [
+pub const RUN: [Part; 13] = [
     Part {
         files: &[
             ladder("kernel"),
@@ -60,17 +60,8 @@ pub const RUN: [Part; 12] = [
         libraries: &[],
     },
     Part {
-        files: &[
-            ladder("asked"),
-            ladder("copies"),
-            ladder("killed_calls"),
-            ladder("random_calls"),
-            ladder("shared"),
-            TestFile {
-                package: "carrick-bare",
-                name: "arm64",
-            },
-        ],
+        // It takes ten minutes by itself.
+        files: &[ladder("shared")],
         long: &[],
         libraries: &[],
     },
@@ -155,9 +146,9 @@ pub const RUN: [Part; 12] = [
         ],
         libraries: &[],
     },
-    // It took the part with `line` to its limit. Alone it takes six minutes.
+    // Nearly all of it is one test, `cases_that_run_already`, and each program that begins to count makes that longer. It takes ten minutes.
     Part {
-        files: &[ladder("exec"), ladder("slice3"), ladder("stress")],
+        files: &[ladder("slice3")],
         long: &[],
         libraries: &[],
     },
@@ -197,6 +188,23 @@ pub const RUN: [Part; 12] = [
     Part {
         files: &[ladder("code")],
         long: &[(ladder("forms"), "every_form_of_every_program::as_a_child")],
+        libraries: &[],
+    },
+    // They took the parts with `shared` and with `slice3` to their limit.
+    Part {
+        files: &[
+            ladder("asked"),
+            ladder("copies"),
+            ladder("exec"),
+            ladder("killed_calls"),
+            ladder("random_calls"),
+            ladder("stress"),
+            TestFile {
+                package: "carrick-bare",
+                name: "arm64",
+            },
+        ],
+        long: &[],
         libraries: &[],
     },
 ];
@@ -369,6 +377,7 @@ pub const NO_MACHINE: &[TestFile] = &[
     ladder("last_count"),
     ladder("layers"),
     ladder("limits"),
+    ladder("many_times"),
     ladder("long_calls"),
     ladder("native"),
     // The job `only-builds-arm64` runs it there.

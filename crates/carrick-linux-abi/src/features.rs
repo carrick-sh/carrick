@@ -164,7 +164,7 @@ features! {
         needs: ;
         both: pidfd_send_signal 424 424, pidfd_open 434 434, pidfd_getfd 438 438,;
         x86_64: ;
-        flags: clone CLONE_PIDFD open, clone3 CLONE_PIDFD open, waitid P_PIDFD open, io_uring_enter P_PIDFD open,;
+        flags: clone CLONE_PIDFD EINVAL, clone3 CLONE_PIDFD EINVAL, waitid P_PIDFD EINVAL, io_uring_enter P_PIDFD open,;
         files: ;
     }
     /// News of changed files.

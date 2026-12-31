@@ -17,7 +17,7 @@ use carrick_ladder::{
 };
 use carrick_linux::{About, Contents, Device, Packer, Special, TreePath};
 use carrick_linux_abi::{EntryHead, Errno, Features, Gid, Inode, Mode, StatX86, Uid, x86_64::*};
-use carrick_wire::{Cursor, News, WallTime, bytes_of};
+use carrick_wire::{CpuId, Cursor, News, WallTime, bytes_of};
 use core::{iter, mem};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -377,8 +377,11 @@ fn a_seek_in_the_middle_waits_for_the_copy() {
         || a_child_seeks_back(When::InTheCopy),
     )
 }
-/// The same while the parent copies nothing. There is one CPU, and the child waits for a byte from its parent, which lists right
-/// after that. While the first stretch copies, a slice passes so the parent gives way at the pause, and the child seeks back.
+/// The same while the parent copies nothing. There is one CPU, and the child sleeps. Its time comes while the first stretch copies. So the
+/// parent gives way at the pause, and the child seeks back.
+///
+/// Nothing else can wake the child, for the clock stands. An interrupt of the host may take the parent's CPU at any time before its list, and
+/// one does (#5638).
 #[test]
 fn a_seek_in_the_pause_ends_a_list() {
     alone("folders::tests::a_seek_in_the_pause_ends_a_list", || {
@@ -397,23 +400,24 @@ fn a_child_seeks_back(when: When) {
         When::InThePause => 1,
     });
     if matches!(when, When::InThePause) {
-        // Protect against short-slices.sh / CARRICK_FAKE_CLOCK=run interrupting the pause.
+        // It may run from the start: `CARRICK_FAKE_CLOCK=run`.
         host.stop_the_clock();
     }
     let image = tree((0..600).map(|n| format!("{n}")));
     let mut texts = Texts::default();
     let (path, gate) = (texts.at("/all"), DATA + 1024);
+    // A millisecond: no seconds, and so many nanoseconds.
+    let a_while = DATA + texts.0.len() as u32;
+    texts.0.extend(bytes_of(&[0, 1_000_000_u64]));
     let to = DATA + PAGE as u32;
-    // The pipe's ends are the next descriptors.
-    let (reading, writing, ends, byte) = (FOLDER + 1, FOLDER + 2, gate + 8, gate + 16);
     // The child comes here once it has gone back.
-    let behind = gate + 24;
+    let behind = gate + 8;
     let stop_here = Step::Load(gate.into());
     let (childs, parents) = match when {
         When::InTheCopy => (vec![stop_here], vec![]),
         When::InThePause => (
-            vec![call(SYS_READ, [reading, byte, 1])],
-            vec![call(SYS_WRITE, [writing, byte, 1])],
+            vec![call(SYS_NANOSLEEP, [a_while, 0])],
+            vec![call(SYS_SCHED_YIELD, []), stop_here],
         ),
     };
     let back = [call(SYS_LSEEK, [FOLDER, 0, SET]), Step::Load(behind.into())];
@@ -425,7 +429,7 @@ fn a_child_seeks_back(when: When) {
         call(SYS_GETDENTS64, [FOLDER, to, 24]),
         call(SYS_WRITE, [1, to, 24]),
     ];
-    let opens = [call(SYS_OPEN, [path, 0]), call(SYS_PIPE, [ends])];
+    let opens = [call(SYS_OPEN, [path, 0])];
     let both = forks(&child, &[&parents[..], &lists].concat());
     let steps = [&opens[..], &both].concat();
     let program = file_with(&steps, &texts.0, 17 * PAGE);
@@ -438,6 +442,7 @@ fn a_child_seeks_back(when: When) {
             host.hold(second.into());
         }
         When::InThePause => {
+            host.hold(gate.into());
             host.hold(to.into());
         }
     }
@@ -455,6 +460,11 @@ fn a_child_seeks_back(when: When) {
             host.let_go(second.into())
         }
         When::InThePause => {
+            // The child sleeps, and the parent is about to list.
+            only_one_is_at(&host, gate.into());
+            host.interrupts_for_nothing(CpuId(0));
+            host.let_go(gate.into());
+            slow.serve(&mut host, |_, _| ());
             only_one_is_at(&host, to.into());
             host.time_passes(carrick_wire::Ticks(
                 3 * carrick_ladder::fake_cpu::FakeCpu::HZ / 1000,

@@ -58,6 +58,8 @@ mod holds;
 mod in_line;
 #[path = "fake_linux/meetings.rs"]
 mod meetings;
+#[path = "fake_linux/pidfds.rs"]
+mod pidfds;
 #[path = "fake_linux/poll_lists.rs"]
 mod poll_lists;
 #[path = "fake_linux/polls.rs"]
@@ -80,10 +82,14 @@ mod sleeping;
 mod tgkills;
 #[path = "fake_linux/threads.rs"]
 mod threads;
+#[path = "fake_linux/turns.rs"]
+mod turns;
 #[path = "fake_linux/uses.rs"]
 mod uses;
 #[path = "fake_linux/vfork.rs"]
 mod vfork;
+#[path = "fake_linux/work.rs"]
+mod work;
 
 #[cfg(carrick_planted)]
 use std::collections::BTreeSet;

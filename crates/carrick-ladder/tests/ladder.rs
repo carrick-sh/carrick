@@ -737,6 +737,10 @@ fn silences(call: Call, args: [u64; 3]) -> bool {
         Call::Ioctl => Control::from_arg(second.into()).is_some(),
         // None of its descriptors is a folder.
         Call::Getdents64 | Call::Fadvise64 => false,
+        // It could have one for itself, and `poll` without a time waits there for ever: nobody ends it but itself.
+        Call::PidfdOpen => true,
+        // So none of its descriptors stands for a process.
+        Call::PidfdSendSignal => false,
         // They change nothing either. None of its descriptors has places, but for the null device, and that is always at 0.
         Call::Lseek | Call::Pread64 => false,
         // None of them is a folder.
@@ -814,12 +818,7 @@ fn silences(call: Call, args: [u64; 3]) -> bool {
         | Call::EpollWait
         | Call::EpollPwait => false,
         // Nobody has written these yet, but they have their places (SLICE5.md, 5.F). Whoever writes one says above what it does.
-        Call::EpollPwait2
-        | Call::PidfdOpen
-        | Call::PidfdSendSignal
-        | Call::TimerfdCreate
-        | Call::TimerfdSettime
-        | Call::TimerfdGettime => {
+        Call::EpollPwait2 | Call::TimerfdCreate | Call::TimerfdSettime | Call::TimerfdGettime => {
             assert!(
                 !facts::calls().any(|works| works.call == call),
                 "{call:?} works now, so say here whether it takes something that the program needs"

@@ -55,7 +55,7 @@ Slice 5's programs live in `../std-slice5.x86_64.tar.xz` and `../std-slice5.aarc
 - **No sleep has to be long enough.** `xthreadsig`, `procsignalmask`, `sigsuspendxthread`, `procsignalmulti` and `mtsigrelease` wait until `/proc/<pid>/task/<tid>/stat` says the other thread is sleeping (`until_it_sleeps`), instead of hoping a pause was long enough. `sigsuspendxthread` checks `tgkill(0)` first and `xthreadsig` checks `futex` first so neither hangs if that call is absent. `mtsigrelease` exits its child if `pause` fails with anything other than `EINTR` and checks `waitpid(WNOHANG)` while waiting for children to park, so a missing `pause` or `clone` ends it instead of hanging.
 - **`mtforkcorrupt` waits for its sibling to make another pipe before each fork,** so the sibling is always churning descriptors beside the forks.
 - **`sigstopjobcontrol` checks `waitpid(WNOHANG)` while waiting for its child's counter to advance,** so a child killed before running or resuming ends the program instead of hanging.
-- **`stopmatrix` is ours, written from signal(7) and restart_syscall(2),** asking 21 waits what a stop, a continue and a handler do to each wait (`waits`), its remaining time (`clocks`), and edge cases (`edges`).
+- **`stopmatrix` is ours, written from signal(7) and restart_syscall(2),** asking 21 waits what a stop, a continue and a handler do to each wait (`waits`), its remaining time (`clocks`), and edge cases (`edges`). About the time it says only what the clock proves: a wait that comes back late may just have had no CPU. Then it asks again with twice the time (#5768).
 
 Slice 5's fault programs (`faultaddr`, `mprotectexec`, `roprotect`, `mremapshrink`, and arm64-only `nativebrk`, for piece 5.2) live in `../std-slice5-faults.x86_64.tar.xz` and `../std-slice5-faults.aarch64.tar.xz`. What we changed:
 
@@ -80,11 +80,22 @@ Slice 5's wait, `epoll`, and clock programs (`blockingpipewrite`, `epollclosenod
 
 - **`timeclock` checks whether each clock is above zero (seconds or nanoseconds)** instead of `tv_sec > 0`, because a freshly booted machine's monotonic and boottime clocks are still in their first second.
 
-Slice 5's `rt_sigtimedwait` and interval-timer signal programs (`itimerprofidle`, `nanosleeprem`, `preemptsigstorm`, `rtsigtimedwaitsiginfo`, `signalcalls`, `sigwaitalarm`, `sigwaitmatrix`, `sigwaitthread`, from `early-tests/slice5a`) live in `../std-slice5-signals2.x86_64.tar.xz` and `../std-slice5-signals2.aarch64.tar.xz`.
+Slice 5's `rt_sigtimedwait` and interval-timer signal programs (`itimerprofidle`, `nanosleeprem`, `preemptsigstorm`, `rtsigtimedwaitsiginfo`, `signalcalls`, `sigwaitalarm`, `sigwaitmatrix`, `sigwaitthread`, from `early-tests/slice5a`) live in `../std-slice5-signals2.x86_64.tar.xz` and `../std-slice5-signals2.aarch64.tar.xz`. What we changed:
+
+- **`itimerprofidle` holds each tick against the CPU time that it reads itself.** A guest counts the time that a busy host takes from it, and those 100 ms can be over before its sleep has begun. Real Linux says the same if the program uses them up there.
 
 Slice 5's remaining non-timer old programs (`clone3exithandled`, `cloneexithandled`, `futexforkwakegroups`, `futexwaiterstates`, `shmnestedfork`, `waitidspec`, from `old`) live in `../std-slice5-rest.x86_64.tar.xz` and `../std-slice5-rest.aarch64.tar.xz`. What we changed:
 
 - **No sleeps or `ENOSYS` excuses:** `clone3exithandled` and `cloneexithandled` block `SIGCHLD` and wait in `sigsuspend` instead of polling with `usleep`, and fail if `clone3` or `clone` returns an error. `shmnestedfork` and `waitidspec` use pipes and `until_it_sleeps` instead of `usleep`. `futexwaiterstates` and `futexforkwakegroups` record thread IDs via `gettid`, exit on `futex` `ENOSYS`, and yield instead of sleeping.
+
+Slice 5's `alarmretval` and `sigtimedwaitintr` programs (from `old`) live in `../std-slice5-timers.x86_64.tar.xz` and `../std-slice5-timers.aarch64.tar.xz`. What we changed:
+
+- **`sigtimedwaitintr` waits on `/proc/<pid>/syscall` instead of fixed `usleep` delays**, waits without a timeout when expecting a signal, and checks that the bounded timeouts actually waited their full duration.
+
+Slice 5's `forksigwalk` and `futexforkrequeue` programs (from `old`) live in `../std-slice5-more.x86_64.tar.xz` and `../std-slice5-more.aarch64.tar.xz`. What we changed:
+
+- **`forksigwalk` captures `getpid()` before `fork()`**, exits 1 on `fork()`/`sigaction()` failure, and checks that `wait4` restarts without returning `EINTR` under `SA_RESTART`.
+- **`futexforkrequeue` uses 6 children (wake 1, requeue 2, leave 3)**, waits on `/proc/<pid>/stat` for `'S'` and on a shared futex counter instead of fixed sleeps/timeouts, and leaves out fixed-word lines.
 
 Slice 5's `itimer` program (from `old`) lives in `../std-slice5-itimer.x86_64.tar.xz` and `../std-slice5-itimer.aarch64.tar.xz`. What we changed:
 

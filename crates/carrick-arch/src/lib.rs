@@ -345,6 +345,24 @@ pub trait UserRegs: Clone + Send + 'static {
     ///
     /// Bare: raw register words.
     fn call_words(&self) -> (u64, [u64; 6]);
+    /// A mark of all of them. If two marks differ, the program has done something in between.
+    fn mark(&self) -> Mark;
+}
+/// What [`UserRegs::mark`] makes of a program's registers. Two that are equal say only that it was probably the same: a program that turns in a
+/// circle comes back to where it was.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Mark(pub u64);
+impl Mark {
+    /// Of these words, each of which counts with its place.
+    ///
+    /// Bare: raw register words.
+    pub fn of(words: &[u64]) -> Mark {
+        const ODD: u64 = 0x9e37_79b9_7f4a_7c15;
+        let all = words.iter();
+        Mark(all.fold(0, |mark, word| {
+            (mark ^ word).wrapping_mul(ODD).rotate_left(23)
+        }))
+    }
 }
 
 /// How this CPU writes one page-table entry. Both CPUs have four levels of 512.
