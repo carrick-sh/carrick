@@ -24,17 +24,7 @@ jobs:
         # Each line is one machine, so that all of it is there in about the time that the longest takes.
         # Nothing with four CPUs: these machines have four, but only two cores.
         # A new timed program needs a place here: nothing notices one that is missing.
-        rows:
-          - calls lines forks pingpong
-          - rewrite forks-1-mib forks-64-mib forks-64-mib-written
-          - forks-64-mib-written-beside forks-512-mib forks-64-mib-read
-          - starts=16000 debian-true=6000 debian-pipeline=4500 alpine-pipeline
-          - debian-sort
-          - contended contended-long trees
-          - forks-beside-maps forks-beside-writes writes-beside-forks
-          - vforks-beside-maps vforks-beside-writes
-          - phases-20 phases-100 phases-500 phases-change
-          - events-signals events-set events-timer events-cpu-time events-beside-work events-beside-looks events-long-beside-looks
+        rows: [m1, m2, m3, m4, m5, m6, m7, m8, m9, m10]
     steps:
       # Never write an input into a command itself: a shell would read it.
       - run: |
@@ -43,22 +33,27 @@ jobs:
           COMMIT: ${{ inputs.commit }}
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ inputs.commit }}
+          ref: 1ffceed133dc4a221d514a9acf59ecdf6581357f
+          path: old
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: 2d1d7187fdff95aa0c05b298f1b39fda87748483
+          path: new
           persist-credentials: false
       # Hosted runners have KVM, but only root may open it.
       - run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
-      - run: rustup toolchain install --no-self-update
-      - run: cargo build --locked --release -p carrick-ladder --bin against-docker
-      # A fork of much memory takes many times as long in Docker without them, and carrick would look good beside it.
-      - run: echo always | sudo tee /sys/kernel/mm/transparent_hugepage/enabled
-      # What machine this is. It isn't always the same one.
+      # Only the older Intel model counts here. On others it ends at once.
+      - run: grep -m1 'model name' /proc/cpuinfo
       - run: |
-          grep -m1 'model name' /proc/cpuinfo; nproc; uname -r
-          docker info --format 'Docker {{.ServerVersion}}, {{.NCPU}} CPUs, {{.MemTotal}} bytes of memory'
-          docker ps -q
-      - run: cargo run --locked --release -p carrick-ladder --bin against-docker -- $ROWS
-        env:
-          ROWS: ${{ matrix.rows }}
+          grep -q 8370C /proc/cpuinfo || { echo "another CPU, so nothing is measured"; exit 0; }
+          (cd old && rustup toolchain install --no-self-update && cargo build --locked --release -p carrick-ladder --bin against-docker)
+          (cd new && cargo build --locked --release -p carrick-ladder --bin against-docker)
+          echo always | sudo tee /sys/kernel/mm/transparent_hugepage/enabled
+          for turn in 1 2 3; do for which in old new; do
+            echo "TURN $turn $which"
+            (cd $which && cargo run --locked --release -p carrick-ladder --bin against-docker -- vforks-beside-maps vforks-beside-writes) || true
+          done; done
