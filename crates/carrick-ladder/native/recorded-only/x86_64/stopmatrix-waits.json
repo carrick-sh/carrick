@@ -1,11 +1,11 @@
 {
   "program": "stopmatrix",
   "arch": "x86_64",
-  "program_sha256": "79b86a1893c634cbc889ac16b741227f6f232f1506d3c5b4fc1df05ec3a09eca",
+  "program_sha256": "25b217434c45ea06a133e53ac91d3f37855c89b13214dfba65afb4cddbdd027b",
   "args": [
     "waits"
   ],
-  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "kernel": "7.0.0-1020-azure",
   "taken": {
     "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
     "runs": 20
@@ -21,7 +21,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "499755c4093647ef0a123dadef3192cd7760a804965e893bd455ed2c3aeb7518",
+    "by_sha256": "099d6b40fb91138a661940b14d1c6e1a2415f2397c1e8c1dad473e21a624b304",
     "noticed": [
       0,
       1,
