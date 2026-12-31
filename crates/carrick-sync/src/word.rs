@@ -612,6 +612,12 @@ impl<P: Platform> Word<P> {
     pub fn is_waiting(&self) -> bool {
         self.waiting()
     }
+    /// As [`is_waiting`](Self::is_waiting), with the alerts that end this wait, or `None` if it isn't in one. Both come from the same load, so
+    /// they always belong together.
+    pub fn hears_in_its_wait(&self) -> Option<Alerts> {
+        let now = Bits(self.word.load(Relaxed));
+        now.waiting().then(|| now.accept())
+    }
 }
 
 /// Proof that this thread is the one running. It can't leave the thread.

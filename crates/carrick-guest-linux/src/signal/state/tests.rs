@@ -601,7 +601,7 @@ fn queues(at: &mut At<'_, Top>, it: &OfProcess<Fake>, signal: Signal, to: To, fr
 }
 /// What a program says with a signal.
 fn a_value() -> Brings {
-    let info = SigInfo::sent(Signal::SIGUSR1, SigCode::USER, Pid::FIRST, carrick_linux_abi::Uid(0));
+    let info = SigInfo::sent(Signal::SIGUSR1, SigCode::USER, Some(Pid::FIRST), carrick_linux_abi::Uid(0));
     Brings::Said(info.said_with(None).expect("the rest is 0"))
 }
 /// Two may wait, and the third one hears that they are too many. Once one has been taken, there is a place again.
@@ -620,7 +620,7 @@ fn a_full_queue_says_so() {
             assert!(!sends(at, 4), "a third one waits beside two");
             it.holds_back_only(at, Nth::FIRST, SignalSet::EMPTY);
             let (first, _) = it.all.with(at, |all, _| all.takes(Nth::FIRST));
-            assert!(matches!(first, Next::Runs(Taken { info: TakenInfo::Sent { pid, .. }, .. }) if pid.get() == 2), "the first one comes first");
+            assert!(matches!(first, Next::Runs(Taken { info: TakenInfo::Sent { pid, .. }, .. }) if pid.map(Pid::get) == Some(2)), "the first one comes first");
             it.holds_back_only(at, Nth::FIRST, IT.into());
             let has_place = sends(at, 5);
             drop(it);
@@ -1028,7 +1028,7 @@ fn nobody_waits_for_a_stop_or_a_kill() {
                 // The sender would end the process at once. Here only the call looks.
                 let from = Message::of_process_1(signal, To::Process).from;
                 let budget = &mut Budget::of_one_hold();
-                let waits = (it.all).with(at, |all, _| all.waits_from_now_on(None, signal, from, budget));
+                let waits = (it.all).with(at, |all, at| all.waits_from_now_on(at, None, signal, from, budget));
                 assert!(waits, "there is room for it");
                 let looked = it.looks_to_its_end(at, nth(2), set, ItsTime::IsLeft, |_, _| WaitSignal::Stops, |_, _, _| ());
                 drop(it);
@@ -1385,10 +1385,10 @@ fn default_ignored_sigchld_clears_child_news_in_later_portion() {
                 });
                 assert!(!more.is_over());
                 it.finishes_alone(at, more, others_go_first::<Fake>);
-                let has = |all: &mut Signals<Fake>, _: &mut At<'_, _>| {
+                let has = |all: &mut Signals<Fake>, at: &mut At<'_, _>| {
                     let waits = all.for_process.has(chld);
                     let by_hand = Message::of_process_1(chld, To::Process);
-                    let _ = all.is_sent(by_hand, &mut Budget::of_one_hold());
+                    let _ = all.is_sent(at, by_hand, &mut Budget::of_one_hold());
                     (waits, *all.senders.of(chld) != Some(Sender::Process(Pid::FIRST)))
                 };
                 let (has_chld, has_news) = it.all.with(at, has);

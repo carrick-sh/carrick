@@ -16,7 +16,9 @@ use carrick_ladder::{
     facts,
     native::{NativeRecord, RecordStatus, compare_run, sha256_hex},
     programs::{self, CHILDREN, LINUX, Spec},
-    run::{ANSWERS, if_it_brings, launch, launch_file, on_carrick, on_linux, watched},
+    run::{
+        ANSWERS, beside_the_code, if_it_brings, launch, launch_file, on_carrick, on_linux, watched,
+    },
     times::not_timed_yet,
     toy::TOY,
 };
@@ -58,7 +60,9 @@ fn machine(cpus: u32) -> Machine {
 }
 fn with_memory(cpus: u32, bytes: u64) -> Machine {
     let kernel = System::from_kernel_file(KERNEL.clone());
-    let machine = Machine::builder(kernel).cpus(cpus).memory(bytes);
+    let machine = Machine::builder(kernel)
+        .cpus(cpus)
+        .memory(beside_the_code(bytes));
     watched(machine.start(LIMIT.time() / 2).expect("a machine"))
 }
 /// Nothing is left of its programs, or the kernel doesn't halt with `DONE`, and then this fails.
@@ -707,7 +711,7 @@ fn silences(call: Call, args: [u64; 3]) -> bool {
         // It has no heap to lose. And without flags, which are never passed here, nothing is mapped.
         Call::Brk | Call::Mmap => false,
         // There is nobody else to add something, so a `read` of it could wait for ever, and a `write` too.
-        Call::Eventfd | Call::Eventfd2 => true,
+        Call::Eventfd | Call::Eventfd2 | Call::Signalfd | Call::Signalfd4 => true,
         // Nobody gives them a time here, so one that finds nothing would sleep for ever.
         Call::Select | Call::Pselect6 => true,
         // They change nothing that the program needs: 0 is the null device, so `read` brings no bytes.
@@ -811,8 +815,6 @@ fn silences(call: Call, args: [u64; 3]) -> bool {
         | Call::EpollPwait => false,
         // Nobody has written these yet, but they have their places (SLICE5.md, 5.F). Whoever writes one says above what it does.
         Call::EpollPwait2
-        | Call::Signalfd
-        | Call::Signalfd4
         | Call::PidfdOpen
         | Call::PidfdSendSignal
         | Call::TimerfdCreate

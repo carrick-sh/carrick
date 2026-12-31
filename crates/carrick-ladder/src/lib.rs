@@ -915,7 +915,7 @@ pub mod must_not_compile {
     /// use carrick_ladder::fake_cpu::Fake;
     /// use carrick_sync::*;
     /// fn f(at: &mut At<HeapL>) {
-    ///     Fake::clock().tick(at, Ticks(1));
+    ///     let _ = Fake::clock().tick(at, Ticks(1));
     /// }
     /// let _: fn(&mut At<HeapL>) = f;
     /// ```
@@ -927,7 +927,7 @@ pub mod must_not_compile {
     /// fn f(at: &mut At<SignalsL>, process: &Process<Fake>, loan: Loan<Fake>) {
     ///     process.end(at, Kill::Asked);
     ///     loan.release(at);
-    ///     Fake::clock().tick(at, Ticks(1));
+    ///     let _ = Fake::clock().tick(at, Ticks(1));
     /// }
     /// let _: fn(&mut At<SignalsL>, &_, _) = f;
     /// ```
