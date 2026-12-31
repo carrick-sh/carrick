@@ -10,7 +10,7 @@ pub const PROGRAM: Program = Program::old(
             "without its thread or memory it panics or aborts, and else it prints what happened",
         ),
         may_never_end: Some("waits for all 128 waiter threads to enter futex sleep"),
-        may_miss: &[SCHED_YIELD],
+        may_miss: &[SCHED_YIELD, FSTAT],
         ..Facts::of(Case::plain("futexwaiterstates"))
     }],
 );

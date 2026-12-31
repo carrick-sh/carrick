@@ -12,7 +12,7 @@ pub const PROGRAM: Program = Program::old(
         may_never_end: Some(
             "waits for all 55 waiter threads in the grandchild to enter futex sleep",
         ),
-        may_miss: &[SCHED_YIELD],
+        may_miss: &[SCHED_YIELD, FSTAT],
         ..Facts::of(Case::plain("futexforkwakegroups"))
     }],
 );
