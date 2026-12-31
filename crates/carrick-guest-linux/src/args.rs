@@ -1236,6 +1236,9 @@ impl Arg {
     }
     /// Where a record is. A null pointer is a bad address like any other, but nobody knows that before the copy.
     pub fn place<T: Record>(self) -> Place<T> {
+        if wrong!(ABadAddressStopsTheKernel) {
+            check(self.0 < UserVa::END, "a record is outside the user half")
+        }
         let what = PhantomData;
         let at = if wrong!(ARecordAtTheEndWantsAllItsRoom) {
             let raw = self.0;

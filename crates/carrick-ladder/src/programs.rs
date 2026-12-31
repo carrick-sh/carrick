@@ -210,6 +210,9 @@ pub const ASKS: Spec = Spec {
 
 /// Takes all the memory of its machine. Real Linux has more of that than anybody wants to lose, so there is no record.
 pub const TAKES: Spec = linux("takes");
+/// Makes the calls of a list with any arguments at all: [`any_calls`](crate::any_calls). They may do anything to their machine, so it never runs
+/// on real Linux.
+pub const ANY_CALLS: Spec = linux("any_calls");
 /// On real Linux, it becomes another one, started as carrick would start it.
 pub const START: Spec = linux("start");
 /// Becomes another one too, but on a Linux that doesn't have one of its calls. Or it says which calls that one makes.
@@ -274,6 +277,7 @@ pub fn all() -> impl Iterator<Item = &'static Spec> {
     let others = [
         &ASKS,
         &TAKES,
+        &ANY_CALLS,
         &START,
         &REFUSES,
         &SENDS,
@@ -1491,7 +1495,10 @@ fn std_dir() -> PathBuf {
 }
 
 /// Our programs that real Linux is never asked about, on no machine, and why. They have no facts that could say so.
-const NEVER_ON_LINUX: &[(&str, &str)] = &[(TAKES.name, "it takes all the memory of its machine")];
+const NEVER_ON_LINUX: &[(&str, &str)] = &[
+    (TAKES.name, "it takes all the memory of its machine"),
+    (ANY_CALLS.name, "its calls may do anything to their machine"),
+];
 /// What starts this program on this very machine's Linux, without a container. **Nobody else gives anybody the file of one,** so nobody starts
 /// one without this question: may it run here? Only [GitHub's machines](directly::is_possible) do that (AGENTS.md), and even there not a program
 /// that could touch its machine. Whoever hears no asks Docker, or says that nothing was checked: [`NotHere::says_so`].
