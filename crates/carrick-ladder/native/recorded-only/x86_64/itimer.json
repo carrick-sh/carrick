@@ -1,0 +1,42 @@
+{
+  "program": "itimer",
+  "arch": "x86_64",
+  "program_sha256": "bd22301cfdcae7c405672ec64aab988aa653957475ce46b9c6ebba7d71fd14cc",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 172,
+  "stdout_sha256": "fe85f257ea8a7a8ee791aa2a807516120e7efb4699c7415f3149057d75b85028",
+  "stdout": "itimer_real_arm_rc=0\ngetitimer rc=0 armed_positive=true interval_kept=true disarmed_zero=true\nitimer_virtual_arm_rc=0\nitimer_prof_arm_rc=0\nitimer_fork_child_delivered=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "48259b562306e0d9984fe112e08359578c0b6a4523c32e0f55f7834456a1166f",
+    "noticed": [
+      1,
+      7,
+      9,
+      10,
+      13,
+      36,
+      38,
+      57,
+      61,
+      158
+    ],
+    "unnoticed": [
+      11,
+      12,
+      14,
+      131,
+      218
+    ]
+  }
+}

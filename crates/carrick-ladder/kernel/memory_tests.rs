@@ -110,7 +110,7 @@ fn freed_frames_are_never_read(cx: &mut Cx) {
         let slot = cx.below(held.len());
         if let Some((frame, mark)) = held[slot].take() {
             // One count is enough to keep it.
-            let mut other = frame.clone();
+            let mut other = frame.for_one_more().expect("room for two owners");
             drop(frame);
             cx.drain();
             let same = words(&mut other).iter().all(|&w| w == mark);

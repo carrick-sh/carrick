@@ -60,8 +60,7 @@ carrick_wire::mistakes! {
             says "its parent finds a number, and nobody has it"];
     /// The number can't be written, and then the parent never says that its child may begin.
     ABadPlaceKeepsTheChild => [
-        "carrick-ladder a_bad_place_is_no_error" says "how the parent ended",
-        "carrick-ladder a_parent_without_memory_for_the_number_is_killed" says "a child waits for ever"];
+        "carrick-ladder a_bad_place_is_no_error" says "how the parent ended"];
     /// A parent goes on beside its child in one memory, and on one stack.
     TheLenderGoesOn => [
         "carrick-ladder vfork::a_parent_sleeps_while_its_child_has_its_memory"
@@ -70,31 +69,31 @@ carrick_wire::mistakes! {
     /// `CLONE_VFORK` alone makes a child in its parent's memory.
     AVforkAloneShares => [
         "carrick-ladder vfork::a_parent_waits_for_a_copy" says "how the first one ended",
-        "carrick-ladder cases_that_run_already" says "clone-lends: not as on Linux"];
+        "carrick-ladder cases_that_run_already_a_m" says "clone-lends: not as on Linux"];
     /// `CLONE_VM` alone makes a child that its parent waits for. No program that only waits for the child's end notices.
     VmAloneWaits => ["carrick-ladder vfork::two_run_in_one_memory" says "who runs beside whom"];
     /// A child is to have a thread pointer of its own, and has its parent's.
-    AChildHasItsParentsThreadPointer => ["carrick-ladder cases_that_run_already"
+    AChildHasItsParentsThreadPointer => ["carrick-ladder cases_that_run_already_a_m"
         says "lent-register: not as on Linux"];
     /// A child in its parent's memory ends, and its number stays there. A parent that sleeps at it is never woken.
     ASharedNumberIsNeverCleared => [
         "carrick-ladder vfork::a_waiting_parent_finds_the_zero" says "who is where after",
         "carrick-ladder vfork::a_parent_is_woken_at_the_number" says "who is where after"];
     /// No program can have that thread pointer, and there is a child all the same. On arm64 any number will do.
-    ARefusedPointerIsForgotten => ["carrick-ladder cases_that_run_already"
+    ARefusedPointerIsForgotten => ["carrick-ladder cases_that_run_already_a_m"
         says "lent-register: not as on Linux"] only_on "x86_64";
     /// There is no child because of its thread pointer, and its number is never free again.
-    ARefusedPointerKeepsTheNumber => ["carrick-ladder nothing_is_left_after_two_thousand_children"
+    ARefusedPointerKeepsTheNumber => ["carrick-ladder nothing_is_left_after_two_thousand_clones"
         says "and what one has without any"] only_on "x86_64";
     /// A child is to have no handlers, and has its parent's.
     HandlersComeAlong => [
-        "carrick-ladder cases_that_run_already" says "clone3-signals: not as on Linux",
+        "carrick-ladder cases_that_run_already_a_m" says "clone3-signals: not as on Linux",
         "carrick-ladder clone3::a_child_never_has_its_parents_handlers" says "the signal has ended the child"];
     /// A child's handlers go only once somebody can find it. A signal that comes before that is one for its parent's handler.
     TheHandlersGoAfterwards => ["carrick-ladder clone3::a_child_never_has_its_parents_handlers"
         says "the signal has ended the child"];
     /// A child is to have no handlers, and its parent loses its own.
-    TheParentsHandlersGo => ["carrick-ladder cases_that_run_already" says "clone3-signals: not as on Linux"];
+    TheParentsHandlersGo => ["carrick-ladder cases_that_run_already_a_m" says "clone3-signals: not as on Linux"];
     /// A program with much memory can't make a child even in its own.
     AVforkPromisesTwice => ["carrick-ladder promises_are_kept_as_a_list_says"
         says "one of these has another answer"];

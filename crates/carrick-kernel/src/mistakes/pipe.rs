@@ -16,20 +16,20 @@ carrick_wire::mistakes! {
     AFailedWriteLeavesAPage => ["carrick-ladder a_write_that_fails_leaves_an_empty_pipe" says "how a program with a failed write ended"];
     /// What a reader couldn't take is gone.
     BytesGoBeforeTheCopy => ["carrick-guest-linux pipe::tests::a_copy_that_faults_loses_nothing" says "bytes that nobody got"];
-    /// A writer sleeps on in the middle of its bytes although its end has `O_NONBLOCK` by now.
+    /// A writer sleeps on in the middle of its bytes although it mustn't wait by now.
     AWriterAsksOnce => ["carrick-ladder a_sleeping_writer_hears_of_its_flag" says "a wait takes them in the order"];
-    /// A reader that has waited in vain hears EAGAIN, because its end has `O_NONBLOCK` by now.
+    /// A reader that has waited in vain hears that it would have to wait, because it mustn't by now.
     AReaderAsksAgain => ["carrick-ladder a_sleeping_reader_doesnt_hear_of_its_flag" says "a wait takes them in the order"];
     /// A pipe grows, and a writer that waits for room sleeps on.
     ANewSizeTellsNobody => ["carrick-ladder a_pipe_grows_and_its_writer_goes_on" says "a wait takes them in the order"];
     /// A pipe gets smaller than what is in it, and the last pages are gone.
     ASmallPipeLosesPages => [
         "carrick-ladder a_pipe_has_the_size_that_it_is_given" says "how a program that changes a pipe's size ended",
-        "carrick-ladder fixed_seeds_match_linux" says "fixed seed mismatch" only_on "linux"];
+        "carrick-ladder fixed_seeds_match_linux" says "fixed seed mismatch" only_on "github"];
     /// Once the last writer has gone, readers don't get what it has written.
     EndBeforeTheBytes => ["carrick-guest-linux pipe::tests::the_end_comes_after_the_bytes" says "before the end",
         "carrick-ladder a_storm_on_one_cpu_and_on_many" says "lines of children: 0",
-        "carrick-ladder fixed_seeds_match_linux" says "fixed seed mismatch" only_on "linux",
+        "carrick-ladder fixed_seeds_match_linux" says "fixed seed mismatch" only_on "github",
         "carrick-kernel model::pipes::many::the_last_writer_goes" says "read 1 has 0 bytes: NobodyWrites",
         "carrick-kernel model::pipes::ships::the_last_writer_goes" says "read 1 has 0 bytes: NobodyWrites"];
     /// The last writer goes, and no reader hears of it.
@@ -41,18 +41,16 @@ carrick_wire::mistakes! {
     HangUpTellsNoWriter => ["carrick-guest-linux pipe::tests::the_last_reader_goes_as_the_writers_fall_asleep" says "every CPU is idle",
         "carrick-kernel model::pipes::many::the_last_reader_goes" says "a thread sleeps for ever",
         "carrick-kernel model::pipes::ships::the_last_reader_goes" says "a thread sleeps for ever"];
-    /// Whoever polls has a place in the line. Those behind it wait until it goes, though there is something for them.
-    AWatcherStandsInLine => ["carrick-ladder polls::whoever_polls_holds_nobody_up" says "nobody has come to place 3",
-        "carrick-kernel model::pipes::many::a_watcher_beside_a_reader" says "a thread sleeps for ever",
-        "carrick-kernel model::pipes::ships::a_watcher_beside_a_reader" says "a thread sleeps for ever"];
-    /// `FIONREAD` counts only what the first page of a pipe has. Whoever makes a buffer as large as that reads too little.
+    /// A pipe says of its bytes only how many the first page has. Whoever makes a buffer as large as that reads too little.
     OnlyTheFirstPageIsReady => [
         "carrick-guest-linux files::tests::ioctl_says_what_linux_said" says "how much there is to read",
-        "carrick-ladder fixed_seeds_match_linux" says "fixed seed mismatch" only_on "linux"];
-    /// After a `write` to a pipe fails with EFAULT, `poll` never reports the pipe readable again, even after bytes are written.
-    AWatcherIsBlindAfterAFailedWrite => ["carrick-ladder fixed_seeds_match_linux" says "fixed seed mismatch"] only_on "x86_64";
-    /// A blocking `read` of an empty pipe answers EAGAIN instead of waiting.
-    BlockingReadNeverWaits => ["carrick-ladder fixed_seeds_match_linux" says "fixed seed mismatch"] only_on "x86_64";
+        "carrick-ladder fixed_seeds_match_linux" says "fixed seed mismatch" only_on "github"];
+    /// A write into a pipe fails at the program's memory, and from then on nobody who only watches hears of bytes that come.
+    AWatcherIsBlindAfterAFailedWrite => ["carrick-ladder fixed_seeds_match_linux" says "fixed seed mismatch" only_on "github"]
+        only_on "x86_64";
+    /// A reader that may wait hears that an empty pipe has nothing, and doesn't sleep.
+    BlockingReadNeverWaits => ["carrick-ladder fixed_seeds_match_linux" says "fixed seed mismatch" only_on "github"]
+        only_on "x86_64";
     /// A pipe gets another size, and from then on what is in it counts for nobody.
     ANewSizeCountsForNobody => ["carrick-ladder uses::a_pipe_counts_for_its_container" says "a larger pipe holds the same"];
     /// Whoever goes on after a pause looks before it lines up, like a new one, and takes what somebody in the line waits for.
@@ -62,4 +60,26 @@ carrick_wire::mistakes! {
     WhoGoesOnFillsAPage => ["carrick-ladder a_writer_that_goes_on_lines_up" says "a page for each",
         "carrick-kernel model::pipes::many::a_pause_beside_the_others" says "a byte of each",
         "carrick-kernel model::pipes::ships::a_pause_beside_the_others" says "a byte of each"];
+    /// Bytes come to a pipe that has some already. Whoever waits for news hears of none.
+    MoreBytesAreNoNews => ["carrick-ladder a_pipe_says_how_often_there_was_news" says "somebody writes once more"];
+    /// Somebody reads from a pipe that wasn't full, and writers hear that there is room again.
+    AnyTurnIsRoom => ["carrick-ladder a_pipe_says_how_often_there_was_news" says "somebody writes"];
+    /// Somebody sets how much room a pipe has. It had some before, so nobody hears of it.
+    ANewSizeIsNoNews => ["carrick-ladder a_pipe_says_how_often_there_was_news" says "it's larger, and had room"];
+    /// The last writer goes. Whoever has heard of all bytes and waits for news sleeps on.
+    ThePipesEndIsNoNews => ["carrick-ladder a_pipe_says_how_often_there_was_news" says "nobody writes any more"];
+    /// Whoever hears that bytes have come takes the news along. So whoever only watches leaves a reader behind it asleep.
+    WhoeverHearsTakesTheNews => ["carrick-kernel model::pipes::many::a_poller_beside_a_reader" says "a thread sleeps for ever"];
+    /// A write fills a pipe, and sleeps for a reader. That one stands behind the first who watch, and nobody has looked at it yet.
+    TheRestComesAfterTheCall => ["carrick-ladder poll_lists::a_long_write_reaches_a_reader_behind_many" says "a thread sleeps that should have gone on"];
+    /// The last writer goes, and many watch the pipe. Only the first few hear of it.
+    APipesEndForgetsTheRest => ["carrick-ladder poll_lists::a_closed_pipe_reaches_all_who_watch" says "a thread sleeps that should have gone on",
+        "carrick-ladder poll_lists::a_program_ends_and_reaches_all_who_watch" says "a thread sleeps that should have gone on"];
+    /// The same, and it's the last reader who goes. Whoever watches the writers' side for an error sleeps on.
+    TheLastReaderForgetsTheRest => ["carrick-ladder poll_lists::the_last_reader_goes_and_reaches_all_who_watch" says "a thread sleeps that should have gone on"];
+    /// The end of a pipe tells the first few and then a few more, and that's all.
+    AnEndHasTwoPortions => ["carrick-ladder poll_lists::a_closed_pipe_reaches_all_who_watch" says "a thread sleeps that should have gone on",
+        "carrick-ladder poll_lists::the_last_reader_goes_and_reaches_all_who_watch" says "a thread sleeps that should have gone on"];
+    /// A write has put bytes into a pipe, and then comes to a bad address. Only the first few hear of the bytes.
+    AnErrorForgetsTheRest => ["carrick-ladder poll_lists::a_write_with_a_bad_end_reaches_a_reader_behind_many" says "a thread sleeps that should have gone on"];
 }

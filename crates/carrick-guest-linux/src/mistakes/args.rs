@@ -6,9 +6,6 @@ carrick_wire::mistakes! {
     ARecordIsFetchedTwice => ["carrick-ladder a_record_is_copied_once" says "copies for a record, twice"];
     /// A page of a record has no memory, and the program goes on without it.
     NobodyHearsOfNoMemory => [
-        "carrick-ladder a_place_without_memory_ends_the_program" says "a page without memory",
-        "carrick-ladder no_memory_for_a_childs_record" says "a child without memory is killed",
-        "carrick-ladder no_memory_for_a_childs_exec" says "a child without memory is killed",
         "carrick-ladder a_clone_may_end_its_caller" says "1 pages missing, 0 processes ended"];
     /// `writev` looks where its pieces are, although there are none.
     NoPiecesNeedAPlace => ["carrick-guest-linux each_call_counts_its_records_in_its_own_way"
@@ -21,6 +18,9 @@ carrick_wire::mistakes! {
     /// A program says that a record is at an address outside the user half. That stops the kernel, and not only the program's call.
     ABadAddressStopsTheKernel => ["carrick-ladder the_known_lists_stop_nobody"
         says "a record is outside the user half"];
+    /// `poll` with a list of nothing takes any address for it, as `writev` does.
+    NoListIsAnywhere => ["carrick-guest-linux each_call_counts_its_records_in_its_own_way"
+        says "0 descriptors at 0x1000"];
     /// `getrandom` with a very long length is a bad address, and not as many bytes as there is room for.
     GetrandomTakesAllOfItsLength => ["carrick-guest-linux a_length_is_read_as_its_call_does"
         says "getrandom, 0x7ffff001 bytes"];
@@ -42,15 +42,17 @@ carrick_wire::mistakes! {
     SmallPiecesNeedMemory => ["carrick-guest-linux calls::small_writev_and_readv_need_no_memory"
         says "small writev and readv must take no heap pieces"];
     /// A bad length of `clone3`'s record is EFAULT if the place is bad too.
-    TheSizeComesAfterThePlace => ["carrick-ladder cases_that_run_already" says "clone3: not as on Linux"];
+    TheSizeComesAfterThePlace => ["carrick-ladder cases_that_run_already_a_m" says "clone3: not as on Linux"];
     /// Whoever has a longer record than this kernel knows can't ask for anything, though the rest of it is 0.
-    ALongerRecordIsRefused => ["carrick-ladder cases_that_run_already" says "clone3: not as on Linux"];
+    ALongerRecordIsRefused => ["carrick-ladder cases_that_run_already_a_m" says "clone3: not as on Linux"];
     /// A program asks `clone3` for something that this kernel hasn't heard of, and never learns that it hasn't got it.
-    NonsenseBehindTheEndIsFine => ["carrick-ladder cases_that_run_already" says "clone3: not as on Linux"];
+    NonsenseBehindTheEndIsFine => ["carrick-ladder cases_that_run_already_a_m" says "clone3: not as on Linux"];
     /// Nobody can read the first bytes of a record, and the program doesn't hear that it asks for something that this kernel hasn't heard of.
-    TheRecordComesFirst => ["carrick-ladder cases_that_run_already" says "clone3-order: not as on Linux"];
+    TheRecordComesFirst => ["carrick-ladder cases_that_run_already_a_m" says "clone3-order: not as on Linux"];
     /// The same if nobody can read the page after the one where that is.
-    APieceLiesInTwoPages => ["carrick-ladder cases_that_run_already" says "clone3-order: not as on Linux"];
+    APieceLiesInTwoPages => ["carrick-ladder cases_that_run_already_a_m" says "clone3-order: not as on Linux"];
     /// A bad second number in `clone3`'s `set_tid` is EINVAL, though Linux doesn't get as far as that number.
     EachChosenNumberCounts => ["carrick-ladder clone3::only_the_first_number_is_a_mistake" says "which numbers are a mistake"];
+    /// There is room for more events than an `int` can count the bytes of, and the call takes that.
+    RoomForAnyCountOfEvents => ["carrick-ladder epolls::a_set_refuses_what_linux_refuses" says "what a set refuses"];
 }

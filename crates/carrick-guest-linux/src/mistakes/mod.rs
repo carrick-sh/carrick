@@ -2,10 +2,14 @@
 mod about;
 mod args;
 mod attributes;
+mod bell;
 mod chain;
 mod clock;
+mod counter;
 mod descriptors;
 mod door;
+mod epoll;
+mod eventfd;
 mod exec;
 mod family;
 mod farewell;
@@ -21,6 +25,7 @@ mod memory;
 mod node;
 mod open;
 mod paths;
+mod pidfd;
 mod pipe;
 mod prctl;
 mod proc;
@@ -29,9 +34,11 @@ mod read;
 mod regs;
 mod rseq;
 mod signal;
+mod signalfd;
 mod sleep;
 mod sockets;
 mod start;
+mod timers;
 mod told;
 mod turns;
 mod usage;
@@ -41,10 +48,14 @@ carrick_wire::mistakes_of!(
     about,
     args,
     attributes,
+    bell,
     chain,
     clock,
+    counter,
     descriptors,
     door,
+    epoll,
+    eventfd,
     exec,
     family,
     farewell,
@@ -60,6 +71,7 @@ carrick_wire::mistakes_of!(
     node,
     open,
     paths,
+    pidfd,
     pipe,
     prctl,
     proc,
@@ -68,9 +80,11 @@ carrick_wire::mistakes_of!(
     regs,
     rseq,
     signal,
+    signalfd,
     sleep,
     sockets,
     start,
+    timers,
     told,
     turns,
     usage,

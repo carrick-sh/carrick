@@ -1,0 +1,8 @@
+#!/bin/sh
+# Stand-in for `awk` in `tests/tiers.rs::a_failing_or_garbled_awk_is_an_error`.
+case "${CARRICK_FAKE_AWK-}" in
+fail) exit 2 ;;
+bogus-kind) echo 'bogus false' ;;
+bogus-flag) echo 'quick maybe' ;;
+*) echo "unexpected CARRICK_FAKE_AWK=${CARRICK_FAKE_AWK-}" >&2; exit 9 ;;
+esac

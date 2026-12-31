@@ -46,8 +46,6 @@ const LATER: &[(libc::c_long, &str)] = &[
     (libc::SYS_bind, "bind"),
     (libc::SYS_chroot, "chroot"),
     (libc::SYS_copy_file_range, "copy_file_range"),
-    (libc::SYS_epoll_create1, "epoll_create1"),
-    (libc::SYS_epoll_ctl, "epoll_ctl"),
     (libc::SYS_eventfd2, "eventfd2"),
     (libc::SYS_fchmodat, "fchmodat"),
     (libc::SYS_fchownat, "fchownat"),
@@ -89,7 +87,6 @@ const LATER: &[(libc::c_long, &str)] = &[
     (libc::SYS_sync_file_range, "sync_file_range"),
     (libc::SYS_tee, "tee"),
     (libc::SYS_timer_create, "timer_create"),
-    (libc::SYS_timerfd_create, "timerfd_create"),
     (libc::SYS_umount2, "umount2"),
     (libc::SYS_unlinkat, "unlinkat"),
     (libc::SYS_unshare, "unshare"),
@@ -100,7 +97,6 @@ const LATER: &[(libc::c_long, &str)] = &[
 const LATER_ON_X86: &[(libc::c_long, &str)] = &[
     (libc::SYS_chmod, "chmod"),
     (libc::SYS_chown, "chown"),
-    (libc::SYS_epoll_create, "epoll_create"),
     (libc::SYS_eventfd, "eventfd"),
     (libc::SYS_inotify_init, "inotify_init"),
     (libc::SYS_lchown, "lchown"),
@@ -261,7 +257,7 @@ impl Linux {
                 if !may_end(facts, &ended) {
                     let at = names.get(&at).cloned().unwrap_or(format!("call {at}"));
                     let lost = match does {
-                        Does::Kills { time } => {
+                        Does::Kills { time } | Does::KillsOnce { time, .. } => {
                             format!("a child was killed before call {time} of all children, {at}")
                         }
                         Does::NoMemory { time, .. } => format!("{at} had no memory, time {time}"),
@@ -367,7 +363,10 @@ mod tests {
                     Does::NoMemory { call: 1, time } => of_write.push(time),
                     Does::NoMemory { call: 57, time } => of_fork.push(time),
                     Does::Kills { time } => kills.push(time),
-                    Does::Nothing | Does::Without(_) | Does::NoMemory { .. } => {
+                    Does::Nothing
+                    | Does::Without(_)
+                    | Does::NoMemory { .. }
+                    | Does::KillsOnce { .. } => {
                         panic!("nobody asked for that: {does:?}")
                     }
                 }
@@ -397,8 +396,8 @@ mod tests {
     fn calls_of_later_slices_can_have_no_memory_too() {
         let arch = TargetArch::host().expect("our programs run on this CPU");
         let names = may_have_no_memory(arch);
-        // Nobody has written `calls/epoll_ctl.rs` yet.
-        for name in ["mmap", "clone", "epoll_ctl"] {
+        // Nobody has written `calls/timer_create.rs` yet.
+        for name in ["mmap", "clone", "timer_create"] {
             assert!(names.values().any(|its| its == name), "{name}: {names:?}");
         }
         assert!(!names.values().any(|its| its == "getpid"), "{names:?}");

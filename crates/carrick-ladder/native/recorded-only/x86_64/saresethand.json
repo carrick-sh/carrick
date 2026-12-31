@@ -1,0 +1,39 @@
+{
+  "program": "saresethand",
+  "arch": "x86_64",
+  "program_sha256": "20b3d9971f44e4a172f221e26f84ddf66d6f265d83f14820c01a933d5ac7dd21",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 111,
+  "stdout_sha256": "81877063df7e240c713a8d186735b32c8fb05e7d87ac853e9b72205587f36af7",
+  "stdout": "install_ok=true\nhandler_ran_once=true\nreset_on_entry=true\ndisposition_reset_to_dfl=true\nhandler_not_rerun=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "8d1323c9397c8e367e7a03555bc994819c99bacb053c552917d98cc6d404d520",
+    "noticed": [
+      1,
+      7,
+      9,
+      10,
+      13,
+      158,
+      200,
+      218
+    ],
+    "unnoticed": [
+      11,
+      12,
+      14,
+      131
+    ]
+  }
+}

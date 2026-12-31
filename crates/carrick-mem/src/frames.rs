@@ -4,23 +4,23 @@
     reason = "whoever drops a count releases, and the last one acquires"
 )]
 use crate::{
-    Bytes, MemObject, Pool, Space, Stacks, Sys, Tally,
+    Bytes, MemObject, Owners, Pool, Ref, Space, Stacks, Sys, Tally,
     free_list::{FreeList, check_poison, check_zeroed, poison},
-    heap::{Few, Pieces},
+    heap::{Few, Pieces, Size, Sizes},
     heap::{Heap, Room},
     list::SLOTS,
     live::{Ends, Live},
     soon::Wanted,
     space::{AT_ONCE, Looked},
 };
-use carrick_arch::{Arch, CpuId, Frame, PAGE, Pages};
+use carrick_arch::{Arch, CpuId, Frame, OwnerCount, PAGE, Pages};
 use carrick_sync::{
-    At, AtomU64, Drain, Errand, Gate, HeapL, Hears, Killed, Level, Locked, MayAllocate, MaySleep,
-    State, Stood, Top, UnlessKilled,
+    At, AtomU64, Current, Drain, Errand, Gate, HeapL, Hears, Killed, Level, Locked, MayAllocate,
+    MaySleep, State, Stood, Top, UnlessKilled,
 };
 use carrick_wire::{
     Atomics, Count, Gpa, Racy, StartError, Stumble, check, index, laid_out, low_byte, must, order,
-    wrong,
+    stop, wrong,
 };
 use core::{
     alloc::Layout,
@@ -122,7 +122,7 @@ pub(crate) fn may_run_out<S: Sys>() -> Result<(), NoMemory> {
 
 /// Another one for each space, container, and new piece of shared memory. Nobody ever gets one that somebody had before, however long ago
 /// that was: at a billion in a second it would take 584 years.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Nr(pub(crate) u64);
 impl Nr {
     pub fn new<S: Sys>() -> Nr {
@@ -141,6 +141,8 @@ pub struct Memory<S: Sys> {
     all_spaces: Live<S>,
     pub(crate) bytes: Pool<Bytes<S>>,
     pub(crate) objects: Pool<MemObject<S>>,
+    pub(crate) owners: Pool<Owners<S>>,
+    all_owners: Live<S>,
     pub(crate) tallies: Pool<Tally<S>>,
     /// How many [numbers](Nr) somebody has already.
     numbers: AtomicU64,
@@ -175,6 +177,8 @@ impl<S: Sys> Memory<S> {
             all_spaces: Live(Locked::new(Ends::new())),
             bytes: Pool::new::<S>(),
             objects: Pool::new::<S>(),
+            owners: Pool::of_memory::<S>(|| &S::memory().all_owners),
+            all_owners: Live(Locked::new(Ends::new())),
             tallies: Pool::new::<S>(),
             numbers: AtomicU64::new(0),
             walks: AtomicU64::new(0),
@@ -299,6 +303,8 @@ impl Word {
             _ => Now::Nothing,
         }
     }
+    /// As many owners as it can count.
+    const MOST: OwnerCount = OwnerCount(Word::COUNT);
     const fn of(now: Now) -> Word {
         Word(match now {
             Now::Nothing => 0,
@@ -438,33 +444,42 @@ fn let_go_list_word<W: FrameWord>(atom: &W) -> ListDrop {
         }
     }
 }
+/// What the word becomes with one more owner, if there aren't `most` already.
+fn one_more(now: Word, most: OwnerCount) -> Result<Word, NoMemory> {
+    let is_out = now.read() == Now::Out;
+    check(is_out, "PAGE: a frame's count is wrong");
+    let has_room = now.0 & Word::COUNT < most.0 || wrong!(ACountHasNoLimit);
+    has_room.then_some(Word(now.0 + 1)).ok_or(NoMemory)
+}
 /// One more owner on a list frame, only if another space still has it too (count >= 2, preserving [`Word::MARKED`]).
 /// Returns `false` if this space is now alone (count == 1), acquiring what the last dropper released.
-fn share_if_shared_word<W: FrameWord>(atom: &W) -> bool {
+fn share_if_shared_word<W: FrameWord>(atom: &W, most: OwnerCount) -> Result<bool, NoMemory> {
     if wrong!(AShareDoesntCheckIfStillShared) {
-        share_word(atom);
-        return true;
+        return share_word(atom, most).map(|()| true);
     }
     let mut cur = atom.load(Acquire);
     loop {
-        let count = cur.0 & Word::COUNT;
-        let fits = cur.read() == Now::Out && count < Word::COUNT;
-        check(fits, "PAGE: a frame's count is wrong");
-        if count == 1 {
-            return false;
+        let next = one_more(cur, most);
+        if cur.0 & Word::COUNT == 1 {
+            return Ok(false);
         }
-        match atom.compare_exchange_weak(cur, Word(cur.0 + 1), Relaxed, Acquire) {
-            Ok(_) => return true,
+        let next = next?;
+        match atom.compare_exchange_weak(cur, next, Relaxed, Acquire) {
+            Ok(_) => return Ok(true),
             Err(now) => cur = now,
         }
     }
 }
-/// One more owner on a frame (preserving [`Word::MARKED`]).
-fn share_word<W: FrameWord>(atom: &W) {
-    let old = atom.fetch_add(Word(1), Relaxed);
-    let count = old.0 & Word::COUNT;
-    let fits = old.read() == Now::Out && count < Word::COUNT;
-    check(fits, "PAGE: a frame's count is wrong")
+/// One more owner on a frame (preserving [`Word::MARKED`]). With `most` of them already it's refused, and the count stays as it was.
+fn share_word<W: FrameWord>(atom: &W, most: OwnerCount) -> Result<(), NoMemory> {
+    let mut cur = atom.load(Relaxed);
+    loop {
+        let next = one_more(cur, most)?;
+        match atom.compare_exchange_weak(cur, next, Relaxed, Relaxed) {
+            Ok(_) => return Ok(()),
+            Err(now) => cur = now,
+        }
+    }
 }
 /// Whether more than one owner has the frame (masking out [`Word::MARKED`]).
 fn is_shared_word<W: FrameWord>(atom: &W) -> bool {
@@ -545,7 +560,7 @@ impl Neighbours {
 
 /// Who has the frames of a run that goes out.
 #[derive(Clone, Copy, Debug)]
-enum Owners {
+enum Whom {
     /// One has them all, and they come back together.
     One,
     /// Each frame has an owner of its own, and comes back by itself. Only the first one is needed. So if there is little memory left,
@@ -556,8 +571,8 @@ enum Owners {
 /// Only the table says whether a frame is free. What is written in a frame may be a program's.
 pub struct Frames<S: Sys> {
     free: Gate<FreeFrames<S>, HeapL, S>,
-    /// A bit for each CPU that has memory on its way back: [`Line`]. A CPU sets its own under whatever lock it has, and takes it back
-    /// under the lock of `free`.
+    /// A bit for each CPU that has memory on its way back, and no [`Pocket`]: [`Line`]. A CPU sets its own under whatever lock it has, and
+    /// takes it back under the lock of `free`.
     gives: S::U64,
     /// A bit for each CPU on which a marked shared list just dropped from 2 owners to 1, with no frame freed.
     /// Set outside `free`'s lock; cleared under it in [`gave_all`], which bumps `free.unused` so waiters look again.
@@ -565,7 +580,6 @@ pub struct Frames<S: Sys> {
     /// A bit for each CPU that a waiter has asked to empty its [`Pocket`]. Set and
     /// cleared under `free`'s lock.
     asks_pocket: S::U64,
-    is_gone: Gone<S>,
     /// One word for each frame, from `first` on.
     table: &'static [AtomicU32],
     first: Frame,
@@ -603,6 +617,14 @@ enum MayAllocateNow {
     Yes,
     No,
 }
+/// Whoever hasn't been asked yet is asked now.
+fn is_allowed<S: Sys>(may: Option<MayAllocateNow>) -> bool {
+    match may {
+        Some(MayAllocateNow::Yes) => true,
+        Some(MayAllocateNow::No) => false,
+        None => S::may_allocate(),
+    }
+}
 /// Outcome of trying this CPU's [`Pocket`] before entering `FreeFrames`.
 enum PocketTry<S: Sys> {
     /// No pocket is wired on this machine; `Sys::may_allocate` has not been asked yet.
@@ -631,73 +653,90 @@ struct FreeFrames<S: Sys> {
     /// CPUs whose [`Pocket`] may hold something. Changed only under `free`'s lock.
     pockets: PocketCpus,
     line: Line,
+    /// The heap had a spare piece of these sizes as the first in line became that, or as a CPU has said since that its list or its pocket is
+    /// empty. Whoever hears of a piece that has gone meanwhile finds none, and gets in line again.
+    pieces: Sizes,
     /// How often pages have got a note so far that maybe nobody uses them.
     unused: CameAlong,
     /// A look that began at this count has found that nobody has such a page any more.
     all_used: CameAlong,
-    /// So many have found no memory and look for such pages just now. Whoever is through with that gets in line.
+    /// So many have found no memory and look for such pages just now, or cut a frame into pieces. Whoever has looked gets in line.
     ///
     /// Bare: a count of threads.
     looking: u32,
+    /// What the picker has chosen, from one hold to the next.
+    chosen: Option<Ref<Owners<S>>>,
     from: PhantomData<fn() -> S>,
 }
-/// Everybody who has found no frame stands in line, and this is all that decides when there is no memory (#4964):
+/// Everybody who has found no frame stands in line, and this is all that decides when there is no memory (#4964, #4980):
 ///
 /// 1. **What is on its way.** A frame has an owner, is free, or is on its way on a CPU whose bit in `gives` is set. The bit is there
 ///    before the frame leaves its owner ([`on_its_way`], [`gives_soon`]), and goes once that CPU's list is empty. A CPU neither
 ///    sleeps, nor changes to another thread, nor goes back to a program before that.
+///
+///    A CPU with a bit in `pockets` sets none in `gives`, and so the end of its list needs no lock. Whoever finds no frame waits for that
+///    bit too, and it goes only when the list is empty as well: [`Frames::empty_pocket`]. Two things still need a hold at the end of the
+///    list, whatever bits there are: a list of pages that has only one owner now (`alone`), and a [`Note`].
 /// 2. **Who gets what comes back.** Whoever finds no frame gets in line in the same hold of the lock. What comes back goes to the
 ///    line in the hold that brings it, in order. So a giver that wants a frame again finds none, and gets in line at the back.
-/// 3. **What decides.** Only the first in line can hear that there is no memory. As it becomes the first, it notes whose bits are
-///    set, and it is refused once each of those CPUs has emptied its list. If one of them had had a frame that fits, the first in
-///    line would have it. So when it became the first, each such frame had an owner.
+/// 3. **When the line is dry.** As somebody becomes the first in line, it notes whose bits are set. Once each of those CPUs has emptied its
+///    list, no memory [ends](Owners), and nobody looks for unused pages, nothing can come any more by itself
+///    ([`is_dry`](FreeFrames::is_dry)). If one of those CPUs had had a frame that fits, the first in line would have it.
 ///
-///    Some of those may be pages that only came along with another one. Whoever finds no frame has them given back first, if nobody has
+///    Some frames may hold pages that only came along with another one. Whoever finds no frame has them given back first, if nobody has
 ///    used them, and then gets in line ([`gives_back_unused`](Memory::gives_back_unused)). If more have come along since it looked, it
-///    isn't refused and looks again. Only a thread that is killed is refused without that. Whoever has a space's list can't look. So
+///    looks again. A thread that is killed doesn't look, so the picker looks once more. Whoever has a space's list can't look, and
 ///    nobody asks here with one ([`MayAllocate`]): it hears whether there is a frame at once ([`NotAtOnce`]).
 ///
-///    Nobody is refused while somebody else looks (`looking`). A look has a count on the space that it is in. If that program ends
-///    meanwhile, all that it had goes with the look, on the CPU that lets go of the space. So as a look is over, the first in line waits
-///    for that CPU too.
-/// 4. **Nobody waits for ever.** Everybody waits at most for one emptying of each CPU, times its place in line, and for the ends of
-///    those that are refused before it (5). That goes for the taker's own CPU too: it empties its list as the taker goes to sleep. An
-///    emptying needs nothing that a sleeper can hold. Nor does a look, which waits only for the lists of
-///    spaces. Whoever is through with one stands in line itself. So each thread looks at most once while the others wait for it, unless
-///    it has found something for them.
-/// 5. **Who is refused, and ends of it.** A page fault without memory always ends its program. So the hold that refuses it notes that
-///    (`ends`), and nobody else is refused until all has gone that goes with that program: [`Note`]. What comes back goes to the line
-///    meanwhile. Only a piece of the heap can take a frame's place. If one has come back by now, the program goes on, and the note is
-///    taken back in the same function (`take_or_with`). Whoever has asked for a call, or for a launch, may live on without the memory, so
-///    nothing is noted for him.
+///    A look has a count on the space that it is in. If that program ends meanwhile, all that it had goes with the look, on the CPU that
+///    lets go of the space. So as a look is over, the first in line waits for that CPU too.
+///
+///    Whoever wants a piece of the heap stands here for a frame to cut, and a piece will do as well. So a CPU that says that its list is empty
+///    also says of which sizes the heap has a spare piece ([`notes_pieces`](FreeFrames::notes_pieces)). The first in line goes then and looks
+///    for it. If somebody was faster, it gets in line again, at the back, and notes the sizes anew: it would go round for ever by the old ones.
+///    Whoever takes a frame to cut it counts as somebody who looks until the pieces are there ([`has_cut`](Frames::has_cut)), because the next
+///    one may need no more than one of those.
+///
+///    Nobody else has to note them. A pocket's pieces are in the heap before its CPU answers, and whoever has waited for an answer gets in
+///    line once more after that.
+/// 4. **Who hears that there is no memory.** Whoever [can do without](Need::CanDoWithout), as soon as the line is dry. It undoes what it has
+///    begun, and its program goes on. Nobody ends for that, and nothing is noted.
+/// 5. **Who ends.** Whoever [can't do without](Need::CantDoWithout) only waits. It never hears that its program has to end: that it's the
+///    one who asks says nothing about who has the memory. One thread of the kernel, the picker, waits beside the line until it's dry, and
+///    [chooses](Memory::who_ends) a memory, which ends with every program that has it. Until the last of them has closed, the line isn't
+///    dry. So one memory ends at a time, and the next is chosen only if that wasn't enough.
+///
+///    Choosing takes many holds, and the line goes on meanwhile. So the hold that marks the memory [looks again](Frames::marks): whether the
+///    same one is the first, whether the line is still dry, and whether that memory still has a program that could end. If not, the
+///    picker begins anew. And if the heap has a spare piece by then that is enough for the first in line, that one goes on, and nobody ends.
+///
+///    It goes from the newest memory to the oldest. A fork or an `execve` may give the newest one its program once the picker has passed it,
+///    and the old one may have gone before the picker is there. Then it has met neither, and there may be no
+///    bit yet for what the old one had: that comes a moment after its last count. So the picker looks again too if any memory has lost its
+///    last program since it found the line dry. That comes before the memory goes, and after the new one has its program, so the next look
+///    meets that one. No program can keep the picker looking like this: each such memory brings the line at least its root,
+///    and to make another one takes a frame, for which its maker stands in line too.
+///
+///    If there is no memory to end, the first in line hears that there is none, and only that one. It's the same before the picker has come for
+///    the first time.
+/// 6. **Nobody waits for ever.** Everybody waits at most for one emptying of each CPU and one end of a memory, times its place in line. An
+///    emptying needs nothing that a sleeper can hold, and the taker's own CPU empties its list as the taker goes to sleep. A look waits only
+///    for the lists of spaces. An end always comes: its threads are killed, so those that stand here leave the line (7), and so do
+///    those of them that stay for a last word.
+/// 7. **A kill ends the wait** ([`UnlessKilled`]). The killed thread leaves the line wherever it stands, in the hold that ends its wait, and
+///    hears [`TakeError::Killed`]. That is never "no memory": its process may go on, as with a sibling's `execve`. If it was the first, the
+///    next one becomes the first only then, and notes the bits anew.
+///
+///    Only a thread that is leaving its space for good stays although it has been killed ([`Hears::OnlyAtOnce`]): it still has a last word for
+///    that memory, and whoever sleeps there would sleep for ever without it. If its memory ends as a whole, it
+///    leaves the line too, and says what it can with the pages that are there.
 ///
 /// The note is made and struck out under the lock of `free`, and so are the bits taken back. Only a CPU that sets its bit doesn't have
 /// the lock. Whoever has heard of anything that it did after that sees the bit too, however weak the order is. Whoever
 /// hasn't can't tell that the frame had left its owner.
 ///
-/// **Why such an end always comes.** From the refusal on, the thread takes no memory and waits for nobody. It lets go of its own
-/// space's locks. The roles of its program get a token that can neither sleep nor take a frame: `Exiting` and `LastOut` in the kernel
-/// lend nothing else. A test build stops if the thread asks for memory all the same, or goes back to its program. It goes to the front
-/// of the run queue, and whoever waits here has left a CPU for it. If nobody else has its space, only its process, a CPU, and whoever
-/// looks for unused pages can still have a count on it. A CPU lets go before it sleeps or runs anybody else. Whoever looks has one space
-/// at a time, waits for nothing but that one's list, and lets go before it stands in line. If another program has the space too, nobody
-/// waits for it. So at most one program at a time is noted. If its memory isn't enough for the next one, that one is refused then, and
-/// is the next to be noted.
-///
-/// This goes for a program with one thread. A second one could stand in line itself, behind the note of the first, and that would wait
-/// for its own program's end. Whoever brings threads (slice 4) has to change that: SLICES.md,
-/// "The builders' gap list".
-///
-/// **A kill ends the wait** ([`UnlessKilled`]). The killed thread leaves the line wherever it stands, in the hold that ends its wait, and
-/// hears [`TakeError::Killed`]. That is never "no memory": its process may go on, as with a sibling's `execve`. If it was the first, the
-/// next one becomes the first only then, and notes the bits anew. A kill notes nothing: the killed one may itself stand in line, or wait
-/// for somebody who does.
-///
-/// Only a thread that is leaving its space for good stays in line although it has been killed ([`Hears::OnlyAtOnce`]): it still has a last
-/// word for that memory, and whoever sleeps there would sleep for ever without it.
-///
 /// Whoever wants a long run may be refused while single frames are free. Those behind it wait for that, and then have the frames.
-struct Line {
+pub(crate) struct Line {
     /// Bare: a count of those who stand here.
     long: u32,
     /// A bit for each CPU that the first in line still waits for (`gives`).
@@ -707,11 +746,21 @@ struct Line {
     /// CPUs whose [`Pocket`] the first in line still waits for (`pockets`). Kept separate from
     /// `waits_for` so emptying a drain list never clears a pocket wait and vice versa.
     waits_pockets: PocketCpus,
-    /// A program has been refused, and ends of it. So many [`Note`]s of it are still there, and its memory isn't back before that.
+    /// So many memories end as a whole, and somebody of theirs hasn't closed yet: [`Owners`].
     ///
-    /// Bare: a count of notes, at most two.
-    ends: u32,
+    /// Bare: a count of memories.
+    pub(crate) ending: u32,
+    /// How often somebody else has become the first, or a memory has lost its last program.
+    turn: LineTurn,
+    /// The picker has found nobody who could end. So the first in line hears that there is no memory, once.
+    nobody_is_left: bool,
+    /// The picker has come here once, and always comes again. Before that nobody ends for a page: there is no program while a kernel boots, and
+    /// none at all in a machine without a kernel. So whoever finds the line dry then hears at once that there is no memory.
+    somebody_picks: bool,
 }
+/// The picker has found the line dry at this turn. If another one has come since, what it has chosen is old.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LineTurn(u64);
 impl Line {
     /// One more. If it's the first, it notes whose bits are set.
     ///
@@ -728,10 +777,19 @@ impl Line {
     /// Bare: a bit for each CPU.
     fn next(&mut self, gives: u64, pockets: PocketCpus) {
         self.one_less();
+        self.another_turn();
+        self.nobody_is_left &= wrong!(NobodyIsLeftForAnybody);
         if !wrong!(TheNextOneIsRefusedToo) {
             self.waits_for = gives;
             self.waits_pockets = pockets;
         }
+    }
+    fn another_turn(&mut self) {
+        self.turn.0 = self.turn.0.wrapping_add(1)
+    }
+    /// A memory has lost its last program. The picker may have missed that one, and another that a program has got since.
+    pub(crate) fn a_memory_goes(&mut self) {
+        self.another_turn()
     }
     /// Somebody has gone. The first one is still the first.
     fn one_less(&mut self) {
@@ -747,6 +805,21 @@ impl Line {
             !cpu
         }
     }
+    /// Somebody stands here, and nothing is on its way that the first one still waits for.
+    fn has_nothing_to_wait_for(&self) -> bool {
+        self.long > 0
+            && self.waits_for == 0
+            && self.waits_pockets.is_empty()
+            && (self.ending == 0 || wrong!(NobodyWaitsForAnEnd))
+    }
+    /// All that has left its owner by now may be what the first one needs, though it stood here before that.
+    ///
+    /// Bare: a bit for each CPU.
+    pub(crate) fn waits_for_these_too(&mut self, gives: u64) {
+        if self.long > 0 {
+            self.waits_for |= gives
+        }
+    }
     /// This CPU's pocket is empty.
     fn emptied_pocket(&mut self, cpu: CpuId) {
         self.waits_pockets.remove(cpu)
@@ -758,20 +831,78 @@ pub(crate) enum Got<S: Sys, T> {
     /// There was no memory, and this will do as well.
     Instead(T),
 }
+/// How long a run is, as a power of two.
+#[derive(Clone, Copy, Debug)]
+struct Length(u8);
 /// How long a run may be, from the shortest one that will do to the longest that is wanted, each as a power of two.
 #[derive(Clone, Copy, Debug)]
 struct Lengths([u8; 2]);
+/// Whether whoever asks for memory goes on without it. Each says so itself, and no default hides it.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Need {
+    /// It undoes what it has begun, and its program hears of it: `mmap`, a fork, a pipe's buffer.
+    CanDoWithout,
+    /// A page that a program touches or that a call reads or writes for it, a signal's frame, a last word. A single frame is always
+    /// enough for it, so it never waits for neighbours while there are free frames.
+    CantDoWithout(Hears),
+}
+impl Need {
+    fn hears(self) -> Hears {
+        match self {
+            Need::CanDoWithout => Hears::EachKill,
+            Need::CantDoWithout(hears) => hears,
+        }
+    }
+}
+/// How long the run is that somebody in line wants.
+#[derive(Clone, Copy, Debug)]
+enum Wants {
+    /// One of these, or it goes on without: [`Need::CanDoWithout`].
+    IfThereIs(Lengths),
+    /// It can't go on without a frame. It only would like neighbours, up to this many.
+    AFrame {
+        /// Bare: a power of two, as in [`Lengths`].
+        most: u8,
+    },
+}
+impl Wants {
+    fn new(need: Need, Lengths([least, most]): Lengths) -> Wants {
+        match need {
+            Need::CanDoWithout => Wants::IfThereIs(Lengths([least, most])),
+            Need::CantDoWithout(_) => {
+                check(least == 0, "PAGE: somebody can't do without a long run");
+                Wants::AFrame { most }
+            }
+        }
+    }
+    fn lengths(self) -> Lengths {
+        match self {
+            Wants::IfThereIs(lengths) => lengths,
+            Wants::AFrame { most } => Lengths([0, most]),
+        }
+    }
+}
+/// What somebody waits for here.
+#[derive(Clone, Copy, Debug)]
+enum Wish {
+    /// In line.
+    Frames(Asks),
+    /// The picker, beside the line: that it's [dry](FreeFrames::is_dry).
+    Dry,
+    /// The picker too. It has [chosen](FreeFrames::chosen) at this turn.
+    Marks(LineTurn),
+}
 /// What somebody in line wants.
 #[derive(Clone, Copy, Debug)]
-struct Wish {
-    lengths: Lengths,
-    owners: Owners,
-    /// It's for a program's page, and without it the program ends.
-    or_ends: bool,
+struct Asks {
+    wants: Wants,
+    owners: Whom,
     /// True while waiting for other CPUs' pockets to empty before looking for unused pages.
     before_unused: bool,
     /// What it knows of pages that came along, unless it's killed.
     has_looked: Option<CameAlong>,
+    /// A piece of the heap of this size will do as well.
+    or_a_piece: Option<Size>,
 }
 /// It's out from now on. True if somebody may have had it before.
 type Found<S> = (Run<S>, bool);
@@ -782,7 +913,22 @@ enum Answer<S: Sys> {
     CheckUnused,
     /// There is nothing for it. But pages have come along with others since it looked for such.
     LooksAgain,
+    /// There is no frame, but the heap has or had a piece that will do.
+    LooksForAPiece,
     Refused,
+    /// The picker's.
+    IsDry(LineTurn),
+    Picked(Picked<S>),
+}
+const NOT_FOR_IT: &str = "PAGE: somebody hears an answer that isn't for it";
+/// What the picker hears once it has chosen.
+pub enum Picked<S: Sys> {
+    /// This memory ends as a whole from now on, and its programs have to hear of it.
+    Ends(Ref<Owners<S>>),
+    /// The first in line hears that there is no memory.
+    NobodyIsLeft,
+    /// It chooses anew: somebody else is the first by now, or all of that memory's programs have gone.
+    IsOld(Option<Ref<Owners<S>>>),
 }
 /// How often pages have come to a place with a note that maybe nobody uses them ([`PageSlot::unused`](crate::list::PageSlot::unused)).
 /// They came along with another one, or have moved there.
@@ -821,7 +967,12 @@ impl<S: Sys> State for FreeFrames<S> {
     ///
     /// All frames that nobody has had yet are on the lists by now: whoever wants a run and finds none has put them there.
     fn ready(&self, _: &(), wish: &Wish) -> bool {
-        let Lengths([least, _]) = wish.lengths;
+        let wish = match wish {
+            Wish::Frames(wish) => wish,
+            Wish::Dry => return self.is_dry(),
+            Wish::Marks(at) => return self.is_dry() || *at != self.line.turn,
+        };
+        let Lengths([least, _]) = wish.wants.lengths();
         let mut enough = self.runs.iter().skip(usize::from(least));
         let is_there = enough.any(|runs| !runs.is_empty());
         if wish.before_unused {
@@ -829,46 +980,100 @@ impl<S: Sys> State for FreeFrames<S> {
         }
         let looks_again =
             wish.has_looked.is_some_and(|seen| seen != self.unused) && !wrong!(OneLookIsEnough);
-        let mut waits_for = self.line.waits_for;
-        if wrong!(WaitsUntilNobodyGives) {
-            waits_for = S::memory().frames.gives.load(Relaxed)
-        }
-        let nobody_looks = self.looking == 0 || wrong!(NobodyWaitsForWhoLooks);
+        let has_a_piece = wish.or_a_piece.is_some_and(|size| self.pieces.has(size));
         is_there
             || looks_again
-            || waits_for == 0
-                && self.line.waits_pockets.is_empty()
-                && self.line.ends == 0
-                && nobody_looks
+            || has_a_piece && !wrong!(APieceEndsNoWait)
+            || self.is_refused(wish.wants)
     }
     fn take(&mut self, _: &(), wish: &Wish) -> Answer<S> {
-        let found = self.longest(wish.lengths, wish.owners);
+        let wish = match wish {
+            Wish::Frames(wish) => wish,
+            Wish::Dry => return Answer::IsDry(self.line.turn),
+            Wish::Marks(at) => return Answer::Picked(self.marks(*at)),
+        };
+        let found = self.longest(wish.wants.lengths(), wish.owners);
+        let is_refused = self.is_refused(wish.wants);
         self.line
             .next(S::memory().frames.gives.load(Relaxed), self.pockets);
         let has_missed_some = |seen| seen != self.unused && !wrong!(OneLookIsEnough);
         match found {
-            Some(found) => Answer::Has(found),
+            Some(found) => {
+                if wish.or_a_piece.is_some() {
+                    self.begins_a_cut()
+                }
+                Answer::Has(found)
+            }
             None if wish.before_unused => {
                 // Keep `looking` raised while the caller runs `gives_back_unused`, so nobody refills
                 // a pocket or gets refused in between.
                 self.looking += 1;
                 Answer::CheckUnused
             }
-            None if !wish.has_looked.is_some_and(has_missed_some) => {
-                if wish.or_ends && !wrong!(NobodyWaitsForItsEnd) {
-                    self.line.ends = 1
-                }
-                Answer::Refused
-            }
-            None => {
+            None if wish.has_looked.is_some_and(has_missed_some) => {
                 self.looking += 1;
                 Answer::LooksAgain
             }
+            // Somebody may have been faster. Then this one is no worse off than before, so it never hears that there is no memory.
+            None if wish.or_a_piece.is_some() && !is_refused => {
+                self.looking += 1;
+                Answer::LooksForAPiece
+            }
+            None => Answer::Refused,
         }
     }
 }
 impl<S: Sys> UnlessKilled for FreeFrames<S> {}
 impl<S: Sys> FreeFrames<S> {
+    /// Somebody stands in line, no frame is there for the first one, and none is on its way. No memory ends, and nobody looks for pages that
+    /// nobody has used.
+    ///
+    /// Whoever can do without its frame hears so now. For whoever can't, the picker ends a memory. It's asked only if nobody in line can go,
+    /// so there is no frame then.
+    fn is_dry(&self) -> bool {
+        let nobody_gives =
+            !wrong!(WaitsUntilNobodyGives) || S::memory().frames.gives.load(Relaxed) == 0;
+        let nobody_looks = self.looking == 0 || wrong!(NobodyWaitsForWhoLooks);
+        self.line.has_nothing_to_wait_for() && nobody_gives && nobody_looks
+    }
+    /// The heap gets this frame and cuts it. Until that [is done](Frames::has_cut), the line isn't dry: what is left over may be all that the
+    /// first in line needs.
+    fn begins_a_cut(&mut self) {
+        if !wrong!(ACutTellsNobody) {
+            self.looking += 1
+        }
+    }
+    /// A piece of the heap may have become spare. That took another lock, so whoever stands in line hears of it only here.
+    fn notes_pieces(&mut self) {
+        self.pieces = S::memory().heap.spare_sizes()
+    }
+    /// Whether the first in line hears that there is no memory, if this is what it wants.
+    fn is_refused(&self, wants: Wants) -> bool {
+        match wants {
+            Wants::AFrame { .. } => {
+                let nobody_picks = !self.line.somebody_picks || wrong!(WhoeverAsksEnds);
+                self.line.nobody_is_left || nobody_picks && self.is_dry()
+            }
+            Wants::IfThereIs(_) => self.is_dry(),
+        }
+    }
+    /// The hold in which the picker's choice counts, if it isn't old. The line is dry then, or the turn is another one: `ready` has just said so,
+    /// for [`Wish::Marks`]. It's the picker's own `take`, so the first in line hasn't been killed:
+    /// a gate asks nobody beside its queue as long as the first one is only about to leave.
+    fn marks(&mut self, chosen_at: LineTurn) -> Picked<S> {
+        let chosen = self.chosen.take();
+        if chosen_at != self.line.turn && !wrong!(TheMarkDoesntLookAgain) {
+            return Picked::IsOld(chosen);
+        }
+        match chosen {
+            Some(memory) if memory.ends_from_now_on(&mut self.line) => Picked::Ends(memory),
+            Some(memory) => Picked::IsOld(Some(memory)),
+            None => {
+                self.line.nobody_is_left = !wrong!(NobodySaysThatNobodyIsLeft);
+                Picked::NobodyIsLeft
+            }
+        }
+    }
     /// Somebody is through with its look. A program may have ended meanwhile, and only the look still had its space. Then all that goes
     /// with that is on this CPU's list by now, and whoever stands in line waits for it.
     ///
@@ -880,7 +1085,7 @@ impl<S: Sys> FreeFrames<S> {
         }
     }
     /// The same, but not if somebody stands in line for it.
-    fn there_now(&mut self, lengths: Lengths, owners: Owners) -> Option<Found<S>> {
+    fn there_now(&mut self, lengths: Lengths, owners: Whom) -> Option<Found<S>> {
         (self.line.long == 0 || wrong!(PassesTheLine))
             .then(|| self.longest(lengths, owners))
             .flatten()
@@ -891,45 +1096,86 @@ impl<S: Sys> FreeFrames<S> {
         let look_ok = self.looking == 0 || wrong!(RefillWhileLooking);
         line_ok && look_ok
     }
-    /// One aligned run for a CPU's [`Pocket`], capped by [`for_a_wish`](FreeFrames::for_a_wish).
-    /// Refused while anybody stands in line or looks for unused pages so no pocket can appear under
-    /// a waiter.
-    fn pocket_there_now(&mut self, most: Pages) -> Option<Found<S>> {
+    /// One page for whoever wants it, and as many more as its CPU's empty [`Pocket`] has room for. They are in there then, but the CPU has yet to
+    /// mark it. [`for_a_wish`](FreeFrames::for_a_wish) says how many it may be. None while anybody stands in line or looks for unused pages,
+    /// so that no pocket appears beside a waiter.
+    ///
+    /// Pages that somebody has had come first, side by side or not. New ones only make up for what is missing then: the host has yet to find
+    /// memory for them.
+    fn pocket_there_now(&mut self, most: Pages) -> Option<Refill> {
         if !self.may_fill_a_pocket() {
             return None;
         }
-        let n = low_byte(u64::from(most.0.max(1).ilog2())).min(LARGEST);
-        self.longest(Lengths([0, n]), Owners::Each)
+        let most = most.min(self.for_a_wish(S::memory().frames.all()));
+        let mut all = Refill {
+            first: Frame(0),
+            contents: Contents::Used,
+            many: Pages(0),
+        };
+        while all.many < most {
+            let Length(n) = whole_runs(Pages(most.0 - all.many.0));
+            let used = if wrong!(ARefillWantsNeighbours) {
+                None
+            } else {
+                (0..=n).rev().find_map(|n| self.used(Length(n)))
+            };
+            let run = match used {
+                Some(run) => Some((run, true)),
+                None => self.longest(Lengths([0, n]), Whom::Each),
+            };
+            let (run, contents) = match run {
+                Some((run, true)) => (run, Contents::Used),
+                Some((run, false)) => (run, Contents::Untouched),
+                None => break,
+            };
+            all.adds(run, contents)
+        }
+        (all.many > Pages(0)).then_some(all)
+    }
+    /// So many neighbours that somebody has had before, each with an owner of its own from now on.
+    fn used(&mut self, long: Length) -> Option<Run<S>> {
+        let first = S::memory().frames.find_used(self, long)?;
+        let run = Run {
+            first,
+            n: long.0,
+            from: PhantomData,
+        };
+        self.goes_out(&run, Whom::Each);
+        Some(run)
     }
     /// The longest of these that there is, which is out from now on. If each frame gets an owner of its own, only the shortest is
     /// needed, and [`for_a_wish`](FreeFrames::for_a_wish) says how much longer it may be.
-    fn longest(&mut self, Lengths([least, most]): Lengths, owners: Owners) -> Option<Found<S>> {
+    fn longest(&mut self, Lengths([least, most]): Lengths, owners: Whom) -> Option<Found<S>> {
         let frames = &S::memory().frames;
         let most = match owners {
-            Owners::Each => {
+            Whom::Each => {
                 let spare = low_byte(self.for_a_wish(frames.all()).0.ilog2().into());
                 most.min(spare).max(least)
             }
-            Owners::One => most,
+            Whom::One => most,
         };
         let (run, used) = (least..=most).rev().find_map(|n| {
             let (first, used) = frames.find(self, n)?;
             let from = PhantomData;
             Some((Run { first, n, from }, used))
         })?;
+        self.goes_out(&run, owners);
+        Some((run, used))
+    }
+    fn goes_out(&mut self, run: &Run<S>, owners: Whom) {
+        let frames = &S::memory().frames;
         self.out += 1 << run.n;
         self.runs_out += match owners {
-            Owners::Each if !wrong!(ARunIsCountedOnce) => 1 << run.n,
-            Owners::Each | Owners::One => 1,
+            Whom::Each if !wrong!(ARunIsCountedOnce) => 1 << run.n,
+            Whom::Each | Whom::One => 1,
         };
-        if matches!(owners, Owners::Each) {
+        if matches!(owners, Whom::Each) {
             let others = run.first.0 + 1..run.first.0 + (1 << run.n);
             others.for_each(|frame| frames.set(Frame(frame), Now::Out));
             if run.n > 0 && wrong!(PagesCountBeforeTheyAreThere) {
                 self.unused.0 += 1
             }
         }
-        Some((run, used))
     }
     /// Bare until #4616: how long a run is, as a power of two.
     fn runs(&mut self, n: u8) -> &mut FreeList {
@@ -955,6 +1201,12 @@ impl<S: Sys> FreeFrames<S> {
         let free = (all as u64).saturating_sub(self.out);
         let spare = free.saturating_sub(all as u64 / 16);
         Pages(usize::try_from(spare).unwrap_or(all).max(1))
+    }
+}
+/// A look at a list of free runs, or a change of one. Whoever makes it has the lock of all of them.
+fn counts_a_step<S: Sys>() {
+    if !wrong!(NobodyCountsFreePages) {
+        S::step()
     }
 }
 impl<S: Sys> Frames<S> {
@@ -990,25 +1242,32 @@ impl<S: Sys> Frames<S> {
                     long: 0,
                     waits_for: 0,
                     waits_pockets: PocketCpus::EMPTY,
-                    ends: 0,
+                    ending: 0,
+                    turn: LineTurn(0),
+                    nobody_is_left: false,
+                    somebody_picks: false,
                 },
+                pieces: Sizes::NONE,
                 unused: CameAlong(0),
                 all_used: CameAlong(0),
                 looking: 0,
+                chosen: None,
                 from: PhantomData,
             }),
             gives: S::U64::new(0),
             alone: S::U64::new(0),
             asks_pocket: S::U64::new(0),
-            is_gone: Gone {
-                thread: S::U64::new(0),
-                space: S::U64::new(0),
-            },
             // SAFETY: these frames are nobody else's, and zero is a word.
             table: unsafe { slice::from_raw_parts(table.as_ptr(), count) },
             first: Frame(first),
             start: Frame(start),
         }
+    }
+    /// A bit for each CPU that has memory on its way back.
+    ///
+    /// Bare: one bit for each CPU.
+    pub(crate) fn gives(&self) -> u64 {
+        self.gives.load(Relaxed)
     }
     /// All that the machine has, whoever has them.
     pub fn all(&self) -> Pages {
@@ -1034,8 +1293,11 @@ impl<S: Sys> Frames<S> {
     pub fn check_all_is_back(&self) {
         if cfg!(debug_assertions) {
             let gives = self.gives.load(Relaxed) & 1 << S::A::cpu().id.0;
+            // A CPU with a pocket has no bit there, so its list says it.
+            // SAFETY: looking doesn't sleep.
+            let is_over = unsafe { S::drain_list(|list| list.is_over()) };
             check(
-                gives == 0,
+                gives == 0 && (is_over || wrong!(OnlyTheBitSaysWhatIsOnItsWay)),
                 "PAGE: a CPU goes on, and memory is still on its way there",
             )
         }
@@ -1065,15 +1327,98 @@ impl<S: Sys> Frames<S> {
     pub(crate) fn more_unused<H: MaySleep>(&self, at: &mut At<'_, H>) {
         self.free.with(at, |free, _| free.unused.0 += 1)
     }
+    /// Lends what the line knows, for counts that change together with it.
+    pub(crate) fn in_line<H: Level, R>(
+        &self,
+        at: &mut At<'_, H>,
+        f: impl FnOnce(&mut Line) -> R,
+    ) -> R {
+        self.free.with(at, |free, _| f(&mut free.line))
+    }
+    /// The picker says that it's there, before its first wait. From now on nobody hears "no memory" for a page as long as somebody could end.
+    pub fn somebody_picks<H: Level>(&self, at: &mut At<'_, H>) {
+        self.in_line(at, |line| line.somebody_picks = true)
+    }
+    /// The picker's wait. When it's over, [`marks`](Frames::marks) wants to know whom it has chosen.
+    ///
+    /// Pages that nobody has used come before anybody's end. A thread that is killed and stays for its last word doesn't look for those, so the
+    /// picker does.
+    pub fn waits_until_dry(&self, at: &mut At<'_, Top>, me: &Current<'_, S>) -> LineTurn {
+        loop {
+            let Answer::IsDry(turn) = self.free.wait_beside(at, me, Wish::Dry) else {
+                stop(NOT_FOR_IT)
+            };
+            if !wrong!(ThePickerDoesntLook)
+                && let Looked::GaveBack = S::memory().gives_back_unused(&mut at.lend())
+            {
+                continue;
+            }
+            return turn;
+        }
+    }
+    /// The picker has chosen this memory, or has found nobody. If the line has been dry all the while and still is, that memory ends as a whole
+    /// from now on.
+    ///
+    /// It took many holds to choose, and what the first in line had noted is as old as that. So this notes once more who gives something, and
+    /// waits for that. Only once: somebody always gives something.
+    pub fn marks(
+        &self,
+        at: &mut At<'_, Top>,
+        me: &Current<'_, S>,
+        turn: LineTurn,
+        chosen: Option<Ref<Owners<S>>>,
+    ) -> Picked<S> {
+        self.free.with(at, |free, _| {
+            free.chosen = chosen;
+            if !wrong!(ThePickerGoesByOldNotes) {
+                let mut gives = self.gives.load(Relaxed);
+                if wrong!(TheMarkForgetsItsOwnCpu) {
+                    gives &= !(1 << S::A::cpu().id.0)
+                }
+                free.line.waits_for_these_too(gives)
+            }
+        });
+        let answer = self.free.wait_beside(at, me, Wish::Marks(turn));
+        let Answer::Picked(picked) = answer else {
+            stop(NOT_FOR_IT)
+        };
+        picked
+    }
+    /// For a test build, as this CPU puts the stack of a thread that has gone on its list. The thread has said before that it [will](gives_soon):
+    /// whoever has heard since that its process has closed waits for this CPU.
+    pub fn check_says_that_it_gives(&self) {
+        if cfg!(debug_assertions) {
+            let gives = self.gives.load(Relaxed) & 1 << S::A::cpu().id.0;
+            // A CPU with a pocket has no bit there. Whoever waits for its answer waits for its list too.
+            // SAFETY: looking doesn't sleep.
+            let is_over = unsafe { S::drain_list(|list| list.is_over()) };
+            let has_a_pocket = S::with_pocket(|its| its.is_marked) == Some(true);
+            check(
+                gives != 0 || has_a_pocket && !is_over,
+                "PAGE: a process has closed, and nobody knows that a stack of it is on its way",
+            )
+        }
+    }
+    /// So many memories end just now, with all that have them: [`Owners`]. What such a memory had is on its way back once it isn't one of
+    /// these any more.
+    ///
+    /// Bare: a count of memories.
+    pub fn memories_that_end<H: Level>(&self, at: &mut At<'_, H>) -> u32 {
+        self.in_line(at, |line| line.ending)
+    }
     /// Already zeroed. Handed out densely, so that the host can back them with large pages.
     pub fn take<H: MayAllocate>(&self, at: &mut At<'_, H>) -> Result<Counted<S>, TakeError> {
-        self.take_as(at, Hears::EachKill)
+        self.take_as(at, Need::CanDoWithout)
+    }
+    /// The same for a page that a program touches: it can't go on without. A space takes its own, so this is for the models of the line.
+    pub fn take_needed<H: MayAllocate>(&self, at: &mut At<'_, H>) -> Result<Counted<S>, TakeError> {
+        self.take_as(at, Need::CantDoWithout(Hears::EachKill))
     }
     /// The same for somebody who may be killed already, and stays for this.
     pub(crate) fn take_as<H: MayAllocate>(
         &self,
         at: &mut At<'_, H>,
-        hears: Hears,
+        need: Need,
     ) -> Result<Counted<S>, TakeError> {
         may_run_out::<S>()?;
         let may = match self.take_from_pocket(at) {
@@ -1081,7 +1426,7 @@ impl<S: Sys> Frames<S> {
             PocketTry::NoPocket => None,
             PocketTry::Fallback(may) => Some(may),
         };
-        Ok(self.counts(self.take_longest_with(at, Lengths([0, 0]), Owners::One, may, hears)?))
+        Ok(self.counts(self.take_longest_with(at, Lengths([0, 0]), Whom::One, may, need)?))
     }
     /// The same if one is there right now, for whoever has a space's list.
     pub(crate) fn take_at_once<H: MaySleep>(
@@ -1089,7 +1434,7 @@ impl<S: Sys> Frames<S> {
         at: &mut At<'_, H>,
     ) -> Result<Counted<S>, NotAtOnce> {
         may_run_out::<S>()?;
-        Ok(self.counts(self.one_at_once(at)?))
+        Ok(self.counts(self.one_at_once(at, None)?))
     }
     /// It wasn't there at once, and now its taker has let go of the list.
     pub(crate) fn take_after<H: MayAllocate>(
@@ -1098,10 +1443,10 @@ impl<S: Sys> Frames<S> {
         why: NotAtOnce,
     ) -> Result<Counted<S>, TakeError> {
         why.may_come()?;
-        Ok(self.counts(self.take_run(at, 0, Hears::EachKill)?))
+        Ok(self.counts(self.take_run(at, 0, Need::CanDoWithout)?))
     }
-    /// Takes one frame from this CPU's [`Pocket`], refilling it in one aligned run under `HeapL`
-    /// if it is empty and no waiter stands in line. Checks whether a pocket is wired before asking
+    /// Takes one frame from this CPU's [`Pocket`]. If that is empty and nobody stands in line, one hold of `HeapL` fills it first, with pages
+    /// side by side or not ([`pocket_there_now`](FreeFrames::pocket_there_now)). Checks whether a pocket is wired before asking
     /// `Sys::may_allocate`, so every request asks `may_allocate` at most once.
     fn take_from_pocket<H: MaySleep>(&self, at: &mut At<'_, H>) -> PocketTry<S> {
         let Some(has_one) = S::with_pocket(|pocket| !pocket.is_empty()) else {
@@ -1124,12 +1469,12 @@ impl<S: Sys> Frames<S> {
             }
             let cpu = S::A::cpu().id;
             let Some(refilled) = self.free.with(at, |free, _| {
-                let (run, used) = free.pocket_there_now(limit)?;
-                let total = run.frames();
-                if total > 1 {
+                let refill = free.pocket_there_now(limit)?;
+                let forgets = refill.many == Pages(2) && wrong!(ARefillOfTwoIsntNoted);
+                if refill.many > Pages(1) && !forgets {
                     free.pockets.insert(cpu);
                 }
-                Some((run.into_first(), total, used))
+                Some(refill)
             }) else {
                 return if wrong!(PocketRefillAsksMayAllocateTwice) {
                     PocketTry::NoPocket
@@ -1137,18 +1482,11 @@ impl<S: Sys> Frames<S> {
                     PocketTry::Fallback(may)
                 };
             };
-            let (first, total, used) = refilled;
-            if total > 1 {
+            if refilled.many > Pages(1) {
                 S::before_pocket_fill();
-                let rest = Neighbours::new(Frame(first.0 + 1), Pages(total - 1));
-                let contents = if used {
-                    Contents::Used
-                } else {
-                    Contents::Untouched
-                };
-                let _ = S::with_pocket(|pocket| pocket.fill(rest, contents));
+                let _ = S::with_pocket(|pocket| pocket.is_marked = true);
             }
-            (first, used)
+            (refilled.first, refilled.contents == Contents::Used)
         };
         let run = Run {
             first: frame,
@@ -1185,11 +1523,14 @@ impl<S: Sys> Frames<S> {
             self.gives_the_bit_back(at)
         }
         S::memory().heap.empties_pocket(at);
+        if wrong!(TheBitGoesBeforeTheList) {
+            self.gives_the_bit_back(at)
+        }
         if !wrong!(AnAnswerLeavesItsList) {
             S::drains(at)
         }
         // SAFETY: looking doesn't sleep.
-        let all_ran = unsafe { S::drain_list(|list| list.is_empty()) };
+        let all_ran = unsafe { S::drain_list(|list| list.is_over()) };
         check(
             all_ran,
             "PAGE: a CPU says that its pocket is empty, and something is on its list",
@@ -1208,6 +1549,14 @@ impl<S: Sys> Frames<S> {
             }
         }
     }
+    /// Whether somebody may wait to hear that this CPU's list is empty. Only this CPU ever sets any of these for itself.
+    fn has_to_say(&self) -> bool {
+        let id = S::A::cpu().id.0;
+        let has = |bits: &S::U64| bits.load(Relaxed) & 1 << id != 0;
+        let hides =
+            wrong!(ARefillHidesTheList) && S::with_pocket(|its| its.is_marked).unwrap_or(false);
+        has(&self.gives) && !hides || has(&self.alone) && !wrong!(APocketsCpuHidesAList)
+    }
     fn gives_the_bit_back(&self, at: &mut At<'_, Drain>) {
         let cpu = S::A::cpu().id;
         self.free.with(at, |free, _| {
@@ -1221,7 +1570,7 @@ impl<S: Sys> Frames<S> {
             if !wrong!(AsksPocketStaysSet) && !nobody_hears {
                 (self.asks_pocket).clear_bits(PocketCpus::of(cpu).0, Relaxed);
             }
-            free.line.emptied_pocket(cpu);
+            free.line.emptied_pocket(cpu)
         })
     }
     /// So many of this CPU's [`Pocket`] are free again. Nobody outside has them, so they need no drain point.
@@ -1390,9 +1739,9 @@ impl<S: Sys> Frames<S> {
         &self,
         at: &mut At<'_, H>,
         n: u8,
-        hears: Hears,
+        need: Need,
     ) -> Result<Run<S>, TakeError> {
-        self.take_longest_with(at, Lengths([n, n]), Owners::One, None, hears)
+        self.take_longest_with(at, Lengths([n, n]), Whom::One, None, need)
     }
     /// New frames for one who needs one, and would like so `many` side by side. Each is counted by itself, and already zeroed. There are
     /// fewer if there aren't that many neighbours, or if little memory is left. Then it's a shorter run, down to one frame.
@@ -1400,7 +1749,7 @@ impl<S: Sys> Frames<S> {
         &self,
         at: &mut At<'_, H>,
         many: Pages,
-        hears: Hears,
+        need: Need,
     ) -> Result<Singles<S>, TakeError> {
         may_run_out::<S>()?;
         let may = if many == Pages(1) {
@@ -1414,7 +1763,7 @@ impl<S: Sys> Frames<S> {
         };
         let n = low_byte(u64::from(many.0.max(1).ilog2())).min(LARGEST);
         let least = if wrong!(NewPagesAreNeeded) { n } else { 0 };
-        let run = self.take_longest_with(at, Lengths([least, n]), Owners::Each, may, hears)?;
+        let run = self.take_longest_with(at, Lengths([least, n]), Whom::Each, may, need)?;
         run.count(Count::FrameOut);
         Ok(Singles {
             left: run.frames(),
@@ -1426,41 +1775,68 @@ impl<S: Sys> Frames<S> {
         &self,
         at: &mut At<'_, H>,
         lengths: Lengths,
-        owners: Owners,
+        owners: Whom,
     ) -> Result<Run<S>, TakeError> {
-        self.take_longest_with(at, lengths, owners, None, Hears::EachKill)
+        self.take_longest_with(at, lengths, owners, None, Need::CanDoWithout)
     }
     fn take_longest_with<H: MayAllocate>(
         &self,
         at: &mut At<'_, H>,
         lengths: Lengths,
-        owners: Owners,
+        owners: Whom,
         may: Option<MayAllocateNow>,
-        hears: Hears,
+        need: Need,
     ) -> Result<Run<S>, TakeError> {
-        match self.take_or_with(at, lengths, owners, may, hears, |_| None::<Infallible>)? {
+        let instead = (None, |_: &mut At<'_, H>| None::<Infallible>);
+        match self.take_or_with(at, lengths, owners, may, need, instead)? {
             Got::Run(run) => Ok(run),
             Got::Instead(never) => match never {},
         }
     }
-    /// One frame. If there is none, whatever `instead` finds will do as well.
+    /// One frame. If there is none, whatever `instead` finds will do as well: it looks for a piece of this size.
     pub(crate) fn take_one_or<H: MayAllocate, T>(
         &self,
         at: &mut At<'_, H>,
-        hears: Hears,
-        instead: impl FnOnce(&mut At<'_, H>) -> Option<T>,
+        need: Need,
+        size: Size,
+        instead: impl FnMut(&mut At<'_, H>) -> Option<T>,
     ) -> Result<Got<S, T>, TakeError> {
-        self.take_or_with(at, Lengths([0, 0]), Owners::One, None, hears, instead)
+        let lengths = Lengths([0, 0]);
+        self.take_or_with(at, lengths, Whom::One, None, need, (Some(size), instead))
     }
-    /// One frame, if it's there right now and nobody stands in line for it. It neither waits nor looks.
-    pub(crate) fn one_at_once<H: MaySleep>(&self, at: &mut At<'_, H>) -> Result<Run<S>, NotAtOnce> {
+    /// One frame, if it's there right now and nobody stands in line for it. It neither waits nor looks. With a size, the heap cuts it into
+    /// pieces of that, and says so after that: [`has_cut`](Frames::has_cut).
+    pub(crate) fn one_at_once<H: MaySleep>(
+        &self,
+        at: &mut At<'_, H>,
+        cuts: Option<Size>,
+    ) -> Result<Run<S>, NotAtOnce> {
         if !S::may_allocate() {
             return Err(NoMemory.into());
         }
-        let found = (self.free).with(at, |free, _| free.there_now(Lengths([0, 0]), Owners::One));
+        let found = self.free.with(at, |free, _| {
+            let found = free.there_now(Lengths([0, 0]), Whom::One);
+            if found.is_some() && cuts.is_some() {
+                free.begins_a_cut()
+            }
+            found
+        });
         found
             .map(|found| self.begins(found))
             .ok_or(NotAtOnce::FOR_NOW)
+    }
+    /// Whoever has looked goes on without getting in line.
+    fn ends_a_look<H: MaySleep>(&self, at: &mut At<'_, H>) {
+        self.free.with(at, |free, _| free.has_looked(self.gives()))
+    }
+    /// The heap has cut the frame that it got here, and the pieces that are left are spare.
+    pub(crate) fn has_cut<H: MaySleep>(&self, at: &mut At<'_, H>) {
+        self.free.with(at, |free, _| {
+            if !wrong!(ACutTellsNobody) {
+                free.has_looked(self.gives())
+            }
+            free.notes_pieces()
+        })
     }
     /// A run of the greatest of these lengths that there is.
     ///
@@ -1472,10 +1848,10 @@ impl<S: Sys> Frames<S> {
         &self,
         at: &mut At<'_, H>,
         lengths: Lengths,
-        owners: Owners,
+        owners: Whom,
         may: Option<MayAllocateNow>,
-        hears: Hears,
-        instead: impl FnOnce(&mut At<'_, H>) -> Option<T>,
+        need: Need,
+        (or_a_piece, mut looks): (Option<Size>, impl FnMut(&mut At<'_, H>) -> Option<T>),
     ) -> Result<Got<S, T>, TakeError> {
         if lengths.0[1] > LARGEST {
             return Err(NoMemory.into());
@@ -1483,16 +1859,12 @@ impl<S: Sys> Frames<S> {
         let hears = if wrong!(NobodyLeavesTheLine) {
             Hears::OnlyAtOnce
         } else {
-            hears
+            need.hears()
         };
-        let gives = || self.gives.load(Relaxed);
+        let gives = || self.gives();
         let before = Cell::new(0);
         // Not in the hold: a test may keep this CPU there until another one has done something, and that may want frames.
-        let may_allocate = match may {
-            Some(MayAllocateNow::Yes) => true,
-            Some(MayAllocateNow::No) => false,
-            None => S::may_allocate(),
-        };
+        let may_allocate = is_allowed::<S>(may);
         self.empties_as_without_memory(at);
         let may_wait = may_allocate && !wrong!(NobodyWaitsForMemory);
         let is_looking = Cell::new(false);
@@ -1512,59 +1884,59 @@ impl<S: Sys> Frames<S> {
                     _ => (),
                 }
                 is_looking.set(found.is_none() && may_wait);
+                if found.is_some() && or_a_piece.is_some() {
+                    free.begins_a_cut()
+                }
                 has_pockets.set(!free.pockets.is_empty());
                 found
             })
         };
-        let (mut instead, mut other) = (Some(instead), None);
-        let mut looks = |at: &mut At<'_, H>| instead.take().and_then(|instead| instead(at));
+        let mut other = None;
         let wait_for = |at: &mut At<'_, H>,
                         before_unused: bool,
                         has_looked: Option<CameAlong>,
                         other: &mut Option<T>,
                         looks: &mut dyn FnMut(&mut At<'_, H>) -> Option<T>| {
-            S::with_me(|me, note| {
-                let wish = Wish {
-                    lengths,
+            S::with_me(|me| {
+                let wish = Asks {
+                    wants: Wants::new(need, lengths),
                     owners: if wrong!(AWishInLineIsOneRun) {
-                        Owners::One
+                        Whom::One
                     } else {
                         owners
                     },
-                    or_ends: note.is_some(),
                     before_unused,
                     has_looked,
+                    or_a_piece,
                 };
-                let answer = self.free.wait_unless_killed(at, me, wish, hears, |free| {
-                    let mut gives = gives();
-                    if wrong!(NotesBeforeItsInLine) {
-                        gives &= before.get()
-                    }
-                    if before_unused || wrong!(LooksUnusedBeforePockets) {
-                        self.ask_pockets(free);
-                    } else {
-                        // Pockets were emptied before looking, and `looking` stayed up since.
-                        check(
-                            free.pockets.is_empty(),
-                            "PAGE: a pocket appeared while looking for unused pages",
-                        );
-                    }
-                    free.has_looked(gives);
-                    free.line.join(gives, free.pockets)
-                });
+                let answer =
+                    self.free
+                        .wait_unless_killed(at, me, Wish::Frames(wish), hears, |free| {
+                            let mut gives = gives();
+                            if wrong!(NotesBeforeItsInLine) {
+                                gives &= before.get()
+                            }
+                            if before_unused || wrong!(LooksUnusedBeforePockets) {
+                                self.ask_pockets(free);
+                            } else {
+                                // Pockets were emptied before looking, and `looking` stayed up since.
+                                check(
+                                    free.pockets.is_empty(),
+                                    "PAGE: a pocket appeared while looking for unused pages",
+                                );
+                            }
+                            free.has_looked(gives);
+                            free.line.join(gives, free.pockets);
+                            if !wrong!(WhoeverGetsInLineGoesByOldNotes) {
+                                free.notes_pieces()
+                            }
+                        });
                 if answer.is_err() && wrong!(AKillIsNoMemory) {
                     return Ok(Answer::Refused);
                 }
-                if !before_unused && matches!(answer, Ok(Answer::Refused)) {
-                    *other = looks(at);
-                    if let Some(note) = note {
-                        // The hold that refused it has noted that a program ends. So it does, or that is taken back.
-                        if other.is_none() || wrong!(WhoGoesOnStaysNoted) {
-                            note.is_here.store(1, Relaxed)
-                        } else {
-                            self.free.with(at, |free, _| free.line.ends = 0)
-                        }
-                    }
+                if !before_unused && matches!(answer, Ok(Answer::Refused | Answer::LooksForAPiece))
+                {
+                    *other = looks(at)
                 }
                 answer
             })
@@ -1594,10 +1966,11 @@ impl<S: Sys> Frames<S> {
                         pockets_checked = true;
                         continue;
                     }
-                    Some(Answer::LooksAgain) => continue,
+                    Some(Answer::LooksAgain | Answer::LooksForAPiece) => continue,
                     Some(Answer::Refused) => break,
+                    Some(Answer::IsDry(_) | Answer::Picked(_)) => stop(NOT_FOR_IT),
                     None => {
-                        self.free.with(at, |free, _| free.has_looked(gives()));
+                        self.ends_a_look(at);
                         break;
                     }
                 }
@@ -1617,10 +1990,12 @@ impl<S: Sys> Frames<S> {
             match wait_for(at, false, has_looked, &mut other, &mut looks).transpose()? {
                 Some(Answer::Has(has)) => found = Some(has),
                 Some(Answer::CheckUnused | Answer::LooksAgain) => (),
+                Some(Answer::LooksForAPiece) if other.is_none() => (),
                 Some(Answer::Refused) => break,
-                // There is no thread, so nobody could wait.
-                None => {
-                    self.free.with(at, |free, _| free.has_looked(gives()));
+                Some(Answer::IsDry(_) | Answer::Picked(_)) => stop(NOT_FOR_IT),
+                // It has found a piece. Or there is no thread, so nobody could wait.
+                Some(Answer::LooksForAPiece) | None => {
+                    self.ends_a_look(at);
                     break;
                 }
             }
@@ -1659,16 +2034,7 @@ impl<S: Sys> Frames<S> {
     fn find(&self, free: &mut FreeFrames<S>, n: u8) -> Option<(Frame, bool)> {
         let size = 1 << n;
         loop {
-            let longer = |m| free.runs(m).pop().map(|run| (run, m));
-            if let Some((run, mut m)) = (n..=LARGEST).find_map(longer) {
-                let first = self.frame_at(run);
-                while m > n {
-                    m -= 1;
-                    if !wrong!(SplitLosesAHalf) {
-                        self.link(free, Frame(first.0 + (1 << m)), m)
-                    }
-                }
-                self.set(first, Now::Out);
+            if let Some(first) = self.find_used(free, Length(n)) {
                 return Some((first, true));
             }
             let aligned = if wrong!(RunNotAligned) { 1 } else { size };
@@ -1694,6 +2060,23 @@ impl<S: Sys> Frames<S> {
             }
         }
     }
+    /// The same, and only if somebody has had it before.
+    fn find_used(&self, free: &mut FreeFrames<S>, Length(n): Length) -> Option<Frame> {
+        let longer = |m| {
+            counts_a_step::<S>();
+            free.runs(m).pop().map(|run| (run, m))
+        };
+        let (run, mut m) = (n..=LARGEST).find_map(longer)?;
+        let first = self.frame_at(run);
+        while m > n {
+            m -= 1;
+            if !wrong!(SplitLosesAHalf) {
+                self.link(free, Frame(first.0 + (1 << m)), m)
+            }
+        }
+        self.set(first, Now::Out);
+        Some(first)
+    }
     /// Joins the run to its other half, as long as that is free too. Then it is free.
     ///
     /// Bare until #4616: how long a run is, as a power of two.
@@ -1702,6 +2085,9 @@ impl<S: Sys> Frames<S> {
             let other = Frame(first.0 ^ 1 << n);
             if self.now(other) != Some(Now::Free(n)) {
                 break;
+            }
+            if !wrong!(AJoinIsNoStep) {
+                counts_a_step::<S>()
             }
             // SAFETY: the table says that it's on this list.
             unsafe { free.runs(n).unlink(S::A::window(other)) };
@@ -1728,6 +2114,7 @@ impl<S: Sys> Frames<S> {
     }
     /// Bare until #4616: how long a run is, as a power of two.
     fn link(&self, free: &mut FreeFrames<S>, first: Frame, n: u8) {
+        counts_a_step::<S>();
         self.set(first, Now::Free(n));
         if wrong!(AFreeFrameIsOnNoList) {
             return;
@@ -1855,28 +2242,38 @@ impl<S: Sys> Frames<S> {
             ListDrop::Other => false,
         }
     }
-    /// One more has it.
-    pub(crate) fn share(&self, frame: Frame) {
-        share_word(self.count_of(frame))
+    /// So many owners a page or a list may have. One more is refused, as if there were no memory.
+    fn most_owners() -> OwnerCount {
+        S::fewer_owners().map_or(Word::MOST, |fewer| fewer.min(Word::MOST))
+    }
+    /// One more has it, unless as many have it as [may](Self::most_owners).
+    pub(crate) fn share(&self, frame: Frame) -> Result<(), NoMemory> {
+        share_word(self.count_of(frame), Self::most_owners())
+    }
+    /// One more piece of this page of the heap is out. A page has far fewer pieces than its count can say.
+    pub(crate) fn has_a_piece_out(&self, frame: Frame) {
+        let done = share_word(self.count_of(frame), Word::MOST);
+        check(done.is_ok(), "PAGE: a frame's count is wrong")
     }
     /// One more space has this list, handing out the proof of its count.
-    pub(crate) fn share_list(&self, list: &ListCount<S>) -> ListCount<S> {
-        share_word(self.count_of(list.frame));
-        ListCount {
+    pub(crate) fn share_list(&self, list: &ListCount<S>) -> Result<ListCount<S>, NoMemory> {
+        self.share(list.frame)?;
+        Ok(ListCount {
             frame: list.frame,
             from: PhantomData,
-        }
+        })
     }
-    /// One more space has this list, only if another space still has it too (count >= 2).
-    pub(crate) fn share_list_if_shared(&self, list: &ListCount<S>) -> Option<ListCount<S>> {
-        if share_if_shared_word(self.count_of(list.frame)) {
-            Some(ListCount {
-                frame: list.frame,
-                from: PhantomData,
-            })
-        } else {
-            None
-        }
+    /// One more space has this list, only if another space still has it too (count >= 2). `None` if this one is alone.
+    pub(crate) fn share_list_if_shared(
+        &self,
+        list: &ListCount<S>,
+    ) -> Result<Option<ListCount<S>>, NoMemory> {
+        let word = self.count_of(list.frame);
+        let is_shared = share_if_shared_word(word, Self::most_owners())?;
+        Ok(is_shared.then_some(ListCount {
+            frame: list.frame,
+            from: PhantomData,
+        }))
     }
     /// Only for whoever has it. It acquires what [`let_go`](Frames::let_go) releases, so the only one left may write
     /// there.
@@ -2006,20 +2403,24 @@ impl PocketSize {
     };
     /// For a machine with so many pages in `all`.
     ///
-    /// Each CPU's share is a sixteenth of the memory, at most 32 pages, and fewer than 8 aren't worth a pocket. It may keep half as many
-    /// pieces of each size. A piece keeps its whole page, so on the smallest machine that has pockets those are at most 22% of the memory.
-    ///
-    /// No page of its own goes into a pocket yet (#5401).
+    /// Each CPU's share is a sixteenth of the memory, and fewer than 8 pages aren't worth a pocket. It may keep half as many free pages, and as
+    /// many pieces of each size, but at most 32 and 16. A piece keeps its whole page. So all pockets together have at most a quarter of the
+    /// memory, and on a large machine far less.
     ///
     /// Bare: a count of CPUs.
     pub fn of(all: Pages, cpus: u32) -> PocketSize {
-        let share = Pages(all.0 / 16 / cpus.max(1) as usize).min(POCKET_CAP);
+        let share = Pages(all.0 / 16 / cpus.max(1) as usize);
         if share < Pages(8) && !wrong!(ASmallMachineHasPockets) {
             return PocketSize::NONE;
         }
+        let half = share.0 / 2;
         PocketSize {
-            pages: Pages(0),
-            pieces: Pieces(share.0 / 2),
+            pages: if wrong!(NoPageStaysWithItsCpu) {
+                Pages(0)
+            } else {
+                Pages(half).min(POCKET_CAP)
+            },
+            pieces: Pieces(half.min(POCKET_CAP.0 / 2)),
         }
     }
 }
@@ -2111,22 +2512,39 @@ impl<S: Sys> Pocket<S> {
         };
         Some((frame, contents))
     }
-    /// What is left of a refill. Its first frame is the first to go, so that the host sees new memory in order.
-    fn fill(&mut self, rest: Neighbours, contents: Contents) {
-        check(
-            self.is_empty(),
-            "PAGE: a pocket was refilled while not empty",
-        );
+}
+/// What one hold brought to a CPU that had no page: one for whoever wants it, and the others are in its [`Pocket`].
+struct Refill {
+    first: Frame,
+    /// Of the first one.
+    contents: Contents,
+    /// With the first one.
+    many: Pages,
+}
+impl Refill {
+    /// The first frame of a run is the first to go, so that the host sees new memory in order.
+    fn adds<S: Sys>(&mut self, run: Run<S>, contents: Contents) {
+        let many = run.frames();
+        let first = run.into_first();
+        let is_first = self.many == Pages(0);
+        if is_first {
+            (self.first, self.contents) = (first, contents)
+        }
         let contents = if wrong!(PocketForgetsUsed) {
             Contents::Untouched
         } else {
             contents
         };
-        for nth in (0..rest.many().0 as u64).rev() {
-            self.put(Frame(rest.first().0 + nth), contents)
+        for nth in (usize::from(is_first)..many).rev() {
+            let frame = Frame(first.0 + nth as u64);
+            let _ = S::with_pocket(|its| its.put(frame, contents));
         }
-        self.is_marked = true
+        self.many = Pages(self.many.0 + many)
     }
+}
+/// The longest run that isn't more than that.
+fn whole_runs(pages: Pages) -> Length {
+    Length(low_byte(u64::from(pages.0.max(1).ilog2())).min(LARGEST))
 }
 impl<S: Sys> Default for Pocket<S> {
     fn default() -> Self {
@@ -2145,7 +2563,7 @@ impl<S: Sys> Buffer<S> {
     pub fn new<H: MayAllocate>(at: &mut At<'_, H>, n: u8) -> Result<Buffer<S>, TakeError> {
         let least = if wrong!(ABufferIsAllOrNothing) { n } else { 0 };
         may_run_out::<S>()?;
-        let run = (S::memory().frames).take_longest(at, Lengths([least, n]), Owners::One)?;
+        let run = (S::memory().frames).take_longest(at, Lengths([least, n]), Whom::One)?;
         run.count(Count::FrameOut);
         Ok(Buffer(run))
     }
@@ -2161,7 +2579,7 @@ impl<S: Sys> Buffer<S> {
         );
         let n = low_byte(u64::from(pages.0.ilog2()));
         may_run_out::<S>()?;
-        let run = (S::memory().frames).take_longest(at, Lengths([n, n]), Owners::One)?;
+        let run = (S::memory().frames).take_longest(at, Lengths([n, n]), Whom::One)?;
         run.count(Count::FrameOut);
         Ok(Buffer(run))
     }
@@ -2249,17 +2667,23 @@ pub(crate) unsafe fn on_its_way<S: Sys>(errand: NonNull<Errand>) {
     unsafe { S::drain_list(|list| list.push(errand)) }
 }
 /// This CPU is about to take frames from their owner, and they come on its list later: after a flush, for one. Whoever finds no memory
-/// before the list is empty waits for that: [`Line`]. The caller neither sleeps nor drains until they are on the list.
-pub(crate) fn gives_soon<S: Sys>() {
+/// before the list is empty waits for that: `Line`. The caller neither sleeps nor drains until they are on the list.
+pub fn gives_soon<S: Sys>() {
     // SAFETY: nothing here sleeps.
     let first = unsafe { S::drain_list(|list| list.at_the_end(all_is_back::<S>)) };
-    if first {
+    let has_a_pocket = S::with_pocket(|its| its.is_marked) == Some(true);
+    if first && (!has_a_pocket || wrong!(APocketsCpuGivesToo)) {
         (S::memory().frames.gives).set_bits(1 << S::A::cpu().id.0, Relaxed);
     }
 }
-/// This CPU's list is empty.
+/// This CPU's list is empty. Whoever waits for a CPU with a pocket waits for its answer, and so there is mostly nothing to say here.
 fn all_is_back<S: Sys>(at: &mut At<'_, Drain>) {
-    S::memory().frames.free.with(at, |free, _| gave_all(free))
+    let frames = &S::memory().frames;
+    // A CPU without a pocket has set its bit in [`gives_soon`], so it has no need to look.
+    let has_a_pocket = S::with_pocket(|its| its.is_marked) == Some(true);
+    if !has_a_pocket || frames.has_to_say() {
+        frames.free.with(at, |free, _| gave_all(free))
+    }
 }
 fn gave_all<S: Sys>(free: &mut FreeFrames<S>) {
     let frames = &S::memory().frames;
@@ -2272,164 +2696,13 @@ fn gave_all<S: Sys>(free: &mut FreeFrames<S>) {
         frames.alone.clear_bits(cpu, Relaxed);
         free.unused.0 += 1;
     }
-    for whose in [Whose::AThreads, Whose::ASpaces] {
-        let is_gone = frames.is_gone.of(whose);
-        if is_gone.load(Relaxed) == u64::from(id) + 1 {
-            is_gone.store(0, Relaxed);
-            let less = free.line.ends.checked_sub(1);
-            check(
-                less.is_some() || wrong!(NobodyWaitsForItsEnd),
-                "PAGE: a note is struck out, and there was none",
-            );
-            free.line.ends = less.unwrap_or(0)
-        }
-    }
     if !wrong!(NobodySaysThatAllIsBack) {
-        free.line.gave_all(cpu)
+        free.line.gave_all(cpu);
+        if !wrong!(AnEmptyListTellsOfNoPiece) {
+            free.notes_pieces()
+        }
     }
     frames.begins_a_pocket(free)
-}
-/// A program ends because it was refused a page, and nobody else is refused before all has gone that goes with it. This says
-/// what that is. There is one such program at a time, and it has up to two of these:
-///
-/// 1. The program's thread has one from the refusal on. It goes once the thread's stack is back.
-/// 2. If nobody else has the program's space, that gets one too, in the hold in which the thread lets go of it:
-///    [`Space::lets_go`](crate::Space::lets_go). It goes with the last of the space, perhaps on another CPU.
-///
-/// If the owner of one goes, and the list of the CPU that it goes on is empty, that one is struck out. The next in line is refused once
-/// both are.
-pub struct Note<S: Sys> {
-    /// 1 if this one has it.
-    is_here: S::U64,
-    whose: Whose,
-}
-#[derive(Clone, Copy, Debug)]
-enum Whose {
-    AThreads,
-    ASpaces,
-}
-/// For each of the two [`Note`]s the number of the CPU that has just put the last of its owner on its list, plus 1. Only that CPU does
-/// anything with it.
-struct Gone<S: Sys> {
-    thread: S::U64,
-    space: S::U64,
-}
-impl<S: Sys> Gone<S> {
-    fn of(&self, whose: Whose) -> &S::U64 {
-        match whose {
-            _ if wrong!(OneNoteHidesTheOther) => &self.thread,
-            Whose::AThreads => &self.thread,
-            Whose::ASpaces => &self.space,
-        }
-    }
-}
-/// A thread's.
-impl<S: Sys> Default for Note<S> {
-    fn default() -> Self {
-        Note::of(Whose::AThreads)
-    }
-}
-impl<S: Sys> Note<S> {
-    fn of(whose: Whose) -> Self {
-        let is_here = S::U64::new(0);
-        Note { is_here, whose }
-    }
-    /// Then its owner's program asks for no more memory, and never goes on.
-    pub fn is_here(&self) -> bool {
-        self.is_here.load(Relaxed) != 0
-    }
-    /// Its owner goes, and all that it had is on this CPU's list. If that was a thread, its stack is too.
-    pub fn goes(&self) {
-        if self.is_here() && !wrong!(NobodySaysThatItsGone) {
-            self.is_here.store(0, Relaxed);
-            gives_soon::<S>();
-            let cpu = u64::from(S::A::cpu().id.0) + 1;
-            let is_gone = S::memory().frames.is_gone.of(self.whose);
-            is_gone.store(cpu, Relaxed)
-        }
-    }
-}
-/// The last field of a [`Space`](crate::Space). When it goes, all else that the space had is on this CPU's list.
-pub(crate) struct Last<S: Sys> {
-    /// How many programs have the space. It changes only under the lock of the free frames.
-    programs: S::U64,
-    note: Note<S>,
-}
-/// Which programs have a space after one has let go of it. A CPU may have it all the same.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum StillHas {
-    AProgram,
-    Nobody,
-}
-impl StillHas {
-    /// Bare: how many programs have it.
-    fn of(programs: u64) -> StillHas {
-        match programs {
-            0 => StillHas::Nobody,
-            _ => StillHas::AProgram,
-        }
-    }
-}
-impl<S: Sys> Last<S> {
-    pub(crate) fn new() -> Last<S> {
-        let programs = S::U64::new(0);
-        let note = Note::of(Whose::ASpaces);
-        Last { programs, note }
-    }
-    pub(crate) fn one_more<H: Level>(&self, at: &mut At<'_, H>) {
-        S::memory().frames.free.with(at, |_, _| {
-            let all = self.programs.load(Relaxed) + 1;
-            self.programs.store(all, Relaxed)
-        })
-    }
-    /// Bare: a count of programs.
-    pub(crate) fn programs<H: Level>(&self, at: &mut At<'_, H>) -> u64 {
-        (S::memory().frames.free).with(at, |_, _| self.programs.load(Relaxed))
-    }
-    pub(crate) fn has_several<H: Level>(&self, at: &mut At<'_, H>) -> bool {
-        self.programs(at) > 1
-    }
-    /// It counts, finds out whether that was the last one, and gets a note of its own then, all in one hold. So if two let go at the same
-    /// moment, exactly one of them was the last, and is told so.
-    pub(crate) fn one_less<H: Level>(
-        &self,
-        at: &mut At<'_, H>,
-        note: Option<&Note<S>>,
-    ) -> StillHas {
-        #[cfg(carrick_planted)]
-        if wrong!(TwoHoldsForOneCount) {
-            let free = &S::memory().frames.free;
-            let all = free.with(at, |_, _| self.programs.load(Relaxed));
-            free.with(at, |_, _| self.programs.store(all - 1, Relaxed));
-            return StillHas::of(all - 1);
-        }
-        S::memory().frames.free.with(at, |free, _| {
-            let rest = self.programs.load(Relaxed).checked_sub(1);
-            let rest = must(rest, "a program lets go of a space twice");
-            self.programs.store(rest, Relaxed);
-            let is_the_last = rest == 0 && !wrong!(TheLastKeepsTheNote);
-            if let Some(note) = note.filter(|note| note.is_here())
-                && (is_the_last || wrong!(TheNoteWaitsForASharedSpace))
-            {
-                if wrong!(TheThreadPassesItsNoteOn) {
-                    note.is_here.store(0, Relaxed)
-                } else {
-                    free.line.ends += 1
-                }
-                self.note.is_here.store(1, Relaxed)
-            }
-            StillHas::of(rest)
-        })
-    }
-}
-impl<S: Sys> Drop for Last<S> {
-    fn drop(&mut self) {
-        check(
-            self.programs.load(Relaxed) == 0,
-            "LEAVE: a space goes, and a program still has it",
-        );
-        self.note.goes()
-    }
 }
 /// One less has each of the `pages`, which are those of a list that nobody has any more. The frames that nobody else has go back at
 /// this CPU's next drain point, and the list's own after them.
@@ -2536,6 +2809,14 @@ impl<S: Sys> Counted<S> {
     pub fn is_shared(&self) -> bool {
         S::memory().frames.is_shared(self.frame)
     }
+    /// One more owner, unless as many have it as may.
+    pub fn for_one_more(&self) -> Result<Counted<S>, NoMemory> {
+        S::memory().frames.share(self.frame)?;
+        Ok(Counted {
+            frame: self.frame,
+            from: PhantomData,
+        })
+    }
     /// Its owner keeps the count from now on.
     pub(crate) fn into_frame(self) -> Frame {
         ManuallyDrop::new(self).frame
@@ -2552,15 +2833,6 @@ impl<S: Sys> Counted<S> {
     pub(crate) unsafe fn from_frame(frame: Frame) -> Counted<S> {
         Counted {
             frame,
-            from: PhantomData,
-        }
-    }
-}
-impl<S: Sys> Clone for Counted<S> {
-    fn clone(&self) -> Self {
-        S::memory().frames.share(self.frame);
-        Counted {
-            frame: self.frame,
             from: PhantomData,
         }
     }
@@ -2807,7 +3079,7 @@ mod model {
                 }
             })
         };
-        let shared_marked = share_if_shared_word(&race.word);
+        let shared_marked = share_if_shared_word(&race.word, Word::MOST).expect("there is room");
         if shared_marked {
             // While Child 2 is alive alongside Parent, count >= 2, so `MARKED` must still be set.
             assert_ne!(
@@ -2820,7 +3092,7 @@ mod model {
             // SAFETY: synchronized with Child 1's Release CAS via `share_if_shared_word`'s Acquire load.
             let saw = race.other_done.with(|done| unsafe { *done });
             assert!(saw, "fork saw alone without child1's work");
-            share_word(&race.word);
+            share_word(&race.word, Word::MOST).expect("there is room");
         }
         // Now Child 2 drops its count.
         match let_go_list_word(&race.word) {

@@ -1,0 +1,40 @@
+{
+  "program": "stop_heir",
+  "arch": "aarch64",
+  "program_sha256": "bc3c27dea348a4e9d9dd1dd757c34ce8dffa75eafefe4434874395a53606b351",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 232,
+  "stdout_sha256": "421981aa061bd68172522e9ca290154a8831cfeeb7a652fad76f3eb5922b2d4f",
+  "stdout": "it has stopped\n  a SIGCHLD has come with it 0\n  a wait gives number 1\n      its status 4991\n  the next one 0\nit has stopped, and goes on\n  a SIGCHLD has come with it 0\n  a wait gives number 1\n      its status 65535\n  the next one 0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "6d91d11dce288935edc7522611c2a2de84928a0806bd2f12066ff6e8f8794c96",
+    "noticed": [
+      64,
+      95,
+      113,
+      124,
+      129,
+      134,
+      135,
+      136,
+      220,
+      222,
+      260
+    ],
+    "unnoticed": [
+      101,
+      128
+    ]
+  }
+}

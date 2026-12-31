@@ -32,7 +32,7 @@ pub struct Part {
     pub libraries: &'static [&'static str],
 }
 /// Every test in them passes there. All of them take over half an hour, so each part has a machine of its own.
-pub const RUN: [Part; 12] = [
+pub const RUN: [Part; 13] = [
     Part {
         files: &[
             ladder("kernel"),
@@ -60,17 +60,8 @@ pub const RUN: [Part; 12] = [
         libraries: &[],
     },
     Part {
-        files: &[
-            ladder("any_calls"),
-            ladder("copies"),
-            ladder("killed_calls"),
-            ladder("random_calls"),
-            ladder("shared"),
-            TestFile {
-                package: "carrick-bare",
-                name: "arm64",
-            },
-        ],
+        // It takes ten minutes by itself.
+        files: &[ladder("shared")],
         long: &[],
         libraries: &[],
     },
@@ -100,6 +91,7 @@ pub const RUN: [Part; 12] = [
             ladder("kernel_family"),
             ladder("kernel_idle_check"),
             ladder("kernel_members"),
+            ladder("kernel_operations"),
             ladder("kernel_threads"),
             ladder("linux"),
             ladder("looks"),
@@ -155,9 +147,9 @@ pub const RUN: [Part; 12] = [
         ],
         libraries: &[],
     },
-    // It took the part with `line` to its limit. Alone it takes six minutes.
+    // Nearly all of it is one test, `cases_that_run_already`, and each program that begins to count makes that longer. It takes ten minutes.
     Part {
-        files: &[ladder("exec"), ladder("slice3")],
+        files: &[ladder("slice3")],
         long: &[],
         libraries: &[],
     },
@@ -168,6 +160,10 @@ pub const RUN: [Part; 12] = [
             (
                 ladder("children"),
                 "nothing_is_left_after_two_thousand_children",
+            ),
+            (
+                ladder("children"),
+                "nothing_is_left_after_two_thousand_clones",
             ),
             (
                 ladder("forms"),
@@ -195,6 +191,24 @@ pub const RUN: [Part; 12] = [
         long: &[(ladder("forms"), "every_form_of_every_program::as_a_child")],
         libraries: &[],
     },
+    // They took the parts with `shared` and with `slice3` to their limit.
+    Part {
+        files: &[
+            ladder("asked"),
+            ladder("any_calls"),
+            ladder("copies"),
+            ladder("exec"),
+            ladder("killed_calls"),
+            ladder("random_calls"),
+            ladder("stress"),
+            TestFile {
+                package: "carrick-bare",
+                name: "arm64",
+            },
+        ],
+        long: &[],
+        libraries: &[],
+    },
 ];
 /// They start a machine and don't run there, and this says why not. On arm64 only a Mac runs them.
 pub const NOT_YET: [(TestFile, &str); 1] = [(
@@ -216,6 +230,10 @@ pub const WANTS_ANSWERS: &[(TestFile, &str)] = &[
     (
         ladder("whole_stacks"),
         "at_the_cpus::whoever_waits_for_the_lock_has_a_name",
+    ),
+    (
+        ladder("whole_stacks"),
+        "at_the_cpus::scripts_say_who_waits_on_a_running_machine",
     ),
 ];
 
@@ -339,10 +357,13 @@ pub const NO_MACHINE: &[TestFile] = &[
     ladder("ask_linux"),
     ladder("bare"),
     ladder("container"),
+    ladder("d_scripts"),
     ladder("fake_cpu"),
     ladder("fake_kernel"),
     ladder("fake_linux"),
+    ladder("fake_lookout"),
     ladder("fake_memory"),
+    ladder("fake_operations"),
     ladder("fake_pipe"),
     ladder("fake_programs"),
     ladder("fake_threads"),
@@ -353,13 +374,17 @@ pub const NO_MACHINE: &[TestFile] = &[
     ladder("frames"),
     ladder("habits"),
     ladder("inputs"),
+    ladder("inside"),
     ladder("interface"),
     ladder("jobs"),
     ladder("last_count"),
     ladder("layers"),
     ladder("limits"),
+    ladder("many_times"),
     ladder("long_calls"),
     ladder("native"),
+    // The job `only-builds-arm64` runs it there.
+    ladder("only_builds"),
     ladder("plant"),
     ladder("soft_arm64"),
     ladder("soft_x86"),

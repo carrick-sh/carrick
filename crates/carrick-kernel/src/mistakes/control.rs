@@ -8,6 +8,8 @@ carrick_wire::mistakes! {
     /// takes no more of the program's output, and the program ends because of that.
     AsksBeforeTheKill => ["carrick-ladder a_kill_is_done_once_the_kernel_asks_again"
         says "the kernel wants the next command, and hasn't killed it yet"];
+    /// The embedder asks a program to end, and that one hears that it should only stop what it's doing.
+    ToFinishIsAnInterrupt => ["carrick-ladder a_program_is_asked" says "what the program says next"];
     /// The host has written less than its command says, and the rest is from an earlier one.
     AnotherLengthPasses => ["carrick-ladder a_command_of_another_length_stops_the_kernel"
         says "passes, and should stop"];

@@ -195,7 +195,7 @@ fn two_in_line(
 /// What the heap has no piece for either. Otherwise a thread that wants room for a handler's frame finds one, and never stands in line.
 ///
 /// Bare: a count of bytes.
-const A_FRAME: usize = <X86_64 as carrick_linux_abi::Cpu>::FRAME_ROOM;
+pub(super) const A_FRAME: usize = <X86_64 as carrick_linux_abi::Cpu>::FRAME_ROOM;
 const NOTHING_ELSE: usize = 0;
 fn nothing(_: &mut Family) {}
 fn a_page(all: &mut Family) {
@@ -293,12 +293,35 @@ fn a_killed_program_leaves_the_line() {
 /// ever.
 #[test]
 fn a_last_word_waits_for_memory() {
+    has_a_last_word(
+        "in_line::a_last_word_waits_for_memory",
+        Memory::ItsMakersToo,
+    )
+}
+/// The same thread, but its memory is a copy, and no other thread and no other program has that. So nobody can read its last word any more, and
+/// nobody sleeps on it. It is left out: the thread wants no page for it, and is gone while there is no memory at all.
+#[test]
+fn a_last_word_that_nobody_hears_waits_for_nothing() {
+    has_a_last_word(
+        "in_line::a_last_word_that_nobody_hears_waits_for_nothing",
+        Memory::OnlyIts,
+    )
+}
+/// Who has the memory of the thread that is killed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Memory {
+    ItsMakersToo,
+    OnlyIts,
+}
+fn has_a_last_word(name: &'static str, whose: Memory) {
     const FILLER: u32 = 3;
     const LENDER: u32 = 4;
     const KEEPS_PAGES: u32 = 5;
     const BORROWER: u32 = 6;
     const KILLS: u64 = THIRD;
     const KEEPS_THEM: u64 = FIFTH;
+    /// Here its maker has heard that it's gone.
+    const HEARS: u64 = SIXTH;
     /// The borrower's number, in a page that somebody else has too.
     const ITS_WORD: u64 = FAR + 0x100;
     let mut all = Family::new();
@@ -321,11 +344,23 @@ fn a_last_word_waits_for_memory() {
     all.forks(keeps_pages, KEEPS_PAGES);
     // From here on that page is its own, and only the other one is still somebody else's too.
     all.0.push(Step::Store(MINE, 0));
-    all.lends([CLONE, CLONE_VM | SIGCHLD, 0], borrows, BORROWER);
+    let word = match whose {
+        Memory::ItsMakersToo => {
+            all.lends([CLONE, CLONE_VM | SIGCHLD, 0], borrows, BORROWER);
+            0
+        }
+        Memory::OnlyIts => {
+            all.forks(borrows, BORROWER);
+            // It hears of the child's end on this page, and needs no memory for that: the page is its own again.
+            all.0.push(Step::Store(MINE, 0));
+            BORROWER
+        }
+    };
     all.comes_to(KILLS);
     all.does([KILL, BORROWER.into(), SIGKILL]);
     all.waits_for_one_that(BORROWER, SIGKILL);
-    all.finds_at(ITS_WORD, 0);
+    all.comes_to(HEARS);
+    all.finds_at(ITS_WORD, word.into());
     all.waits_for_a_good_one(KEEPS_PAGES);
     all.ends();
     let begins = all.here();
@@ -342,11 +377,16 @@ fn a_last_word_waits_for_memory() {
     all.waits_for_nobody();
     all.ends();
     let program = program(&all.0, begins.0);
-    alone("in_line::a_last_word_waits_for_memory", || {
+    // The killed one's maker hears of its end once somebody else's memory comes, or before there is any.
+    let hears_after = match whose {
+        Memory::ItsMakersToo => IN_THE_MIDDLE,
+        Memory::OnlyIts => KILLS,
+    };
+    alone(name, || {
         let (mut host, mut slow) = (with_a_thief(CPUS), Slow::new(PAGE));
         host.stop_the_clock();
         let mut held = vec![HERE, ALL_ARE_THERE, FILLS, KEEPS_THEM, KILLS];
-        [BEGINS, IN_THE_MIDDLE]
+        [BEGINS, IN_THE_MIDDLE, HEARS]
             .iter()
             .chain(&held)
             .for_each(|at| host.hold(*at));
@@ -358,12 +398,24 @@ fn a_last_word_waits_for_memory() {
         host.let_go(BEGINS);
         slow.serve(&mut host, |_, _| ());
         are_held(&host, &held);
-        for at in [HERE, ALL_ARE_THERE, FILLS, KILLS, IN_THE_MIDDLE, KEEPS_THEM] {
+        let all = [
+            HERE,
+            ALL_ARE_THERE,
+            FILLS,
+            KILLS,
+            IN_THE_MIDDLE,
+            HEARS,
+            KEEPS_THEM,
+        ];
+        for at in all {
             host.let_go(at);
             slow.serve(&mut host, |_, _| ());
             held.retain(|one| *one != at);
             if at == ALL_ARE_THERE {
                 held.push(IN_THE_MIDDLE)
+            }
+            if at == hears_after {
+                held.push(HEARS)
             }
             are_held(&host, &held)
         }

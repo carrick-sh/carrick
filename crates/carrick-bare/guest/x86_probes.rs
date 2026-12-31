@@ -149,7 +149,7 @@ mod imp {
         let mut regs = start();
         programs::set_pc(&mut regs, CANONICAL_USER_END);
         assert_eq!(
-            A::enter_user(&mut regs),
+            A::enter_user(&mut regs).trap,
             Trap::Fault(UserFault::OutOfReach {
                 va: CANONICAL_USER_END,
                 access: Access::Execute,
@@ -437,7 +437,7 @@ mod imp {
                     options(nostack)
                 )
             }
-            let trap = A::enter_user(&mut regs);
+            let trap = A::enter_user(&mut regs).trap;
             panic!("it came back with {trap:?}")
         })
     }

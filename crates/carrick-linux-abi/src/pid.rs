@@ -274,6 +274,11 @@ impl WaitOptions {
     const fn has(self, flag: u32) -> bool {
         self.0 & flag != 0
     }
+    /// The same, and it doesn't wait.
+    #[must_use]
+    pub const fn but_at_once(self) -> WaitOptions {
+        WaitOptions(self.0 | WaitOptions::WNOHANG)
+    }
     /// If nothing is there to tell yet, it says so and doesn't wait.
     pub const fn at_once(self) -> bool {
         self.has(WaitOptions::WNOHANG)
@@ -290,6 +295,14 @@ impl WaitOptions {
     /// the end too.
     pub const fn for_ends(self) -> bool {
         self.has(WaitOptions::WEXITED)
+    }
+    /// For a child that stands still: `WUNTRACED`, `WSTOPPED`.
+    pub const fn for_stops(self) -> bool {
+        self.has(WaitOptions::WSTOPPED)
+    }
+    /// For a child that goes on: `WCONTINUED`.
+    pub const fn for_continues(self) -> bool {
+        self.has(WaitOptions::WCONTINUED)
     }
     pub const fn sees(self) -> Sees {
         if self.has(WaitOptions::WALL) {

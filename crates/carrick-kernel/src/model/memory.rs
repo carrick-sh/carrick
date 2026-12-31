@@ -4,21 +4,27 @@
 //! And a fork beside another thread's touch (#4821): a page that maybe nobody has used never has two owners. `space/unused.rs` has that rule.
 use super::{
     machine::{
-        beside, catches_up, enable_pockets, faults, have_pages, idle_until_wake, join_all,
-        nothing_is_left, on_before_claim, on_before_pocket_fill, on_claim, on_count, on_pause,
-        reach, register_wake, runs, start_with, wait_for, wake_cpu,
+        beside, catches_up, enable_pockets, have_pages, idle_until_wake, join_all, nothing_is_left,
+        on_before_claim, on_before_pocket_fill, on_claim, on_count, on_pause, reach, register_wake,
+        runs, start_with, wait_for, wake_cpu,
     },
     platform::{Loom, World, top, whole},
 };
 use crate::drain_here;
 use carrick_arch::{Access, CpuId, PAGE, Pages, Rights, UserVa, VaRange};
 use carrick_mem::{
-    Allowed, Buffer, Bytes, Counted, Goes, Leaves, MapError, Mapped, Mark, NewMapping, Note,
-    PocketCpus, Ref, Space, Sys, Transfer, UserRange,
+    Allowed, Array, Buffer, Bytes, Counted, Goes, Leaves, MapError, Mapped, Mark, NewMapping,
+    Owner, Picked, PocketCpus, Ref, Space, Sys, TakeError, Transfer, UserRange,
 };
 use carrick_wire::{Count, Racy};
-use loom::sync::atomic::{AtomicBool, AtomicU32, Ordering::AcqRel};
-use std::{iter, sync::Arc};
+use loom::sync::atomic::{
+    AtomicBool, AtomicU32,
+    Ordering::{AcqRel, Acquire, Release},
+};
+use std::{
+    iter, ptr,
+    sync::{Arc, Mutex},
+};
 
 /// So many frames are enough for a kernel, and few are left. Whoever wants none to be free takes them all.
 const FEW: usize = 64;
@@ -41,6 +47,16 @@ scenarios! {
     two_programs_let_go_of_a_space = two_let_go::<SHIPS>, Some(3), Some(3);
     a_cpu_still_has_the_space = is_the_last::<SHIPS>, Some(2), Some(2);
     // `AForkSettlesTooEarly` is found with one lock. With many and three switches, that took most of the runner's limit (#5323).
+    a_frame_comes_as_somebody_is_picked = comes_late::<SHIPS>, Some(1), Some(1);
+    nobody_could_end = nobody_is_left::<SHIPS>, Some(3), Some(3);
+    nobody_could_end_for_two = nobody_is_left_for_two::<SHIPS>, Some(1), Some(1);
+    the_picker_has_the_last_count = picker_has_the_last::<SHIPS>, Some(1), Some(1);
+    // Only a check that all is well: with one forced switch it stays green with `TheMarkForgetsWhoWent`. The next one shows that.
+    a_parent_ends_beside_the_choice = || moves_on::<SHIPS>(By::AFork, Picks::Once), Some(1), Some(1);
+    // `TheMarkForgetsWhoWent` takes two forced switches, and those take about two minutes. So only this one has them, with the kernel's one lock.
+    an_execve_ends_beside_the_choice = || moves_on::<SHIPS>(By::AnExecve, Picks::Once), Some(1), Some(2);
+    // How often the picker begins anew. With one forced switch that is once at most. Only two bring it to the bound of two, and take too long.
+    the_picker_comes_to_an_end = || moves_on::<SHIPS>(By::AFork, Picks::UntilTheNewOneEnds), Some(1), Some(1);
     a_touch_beside_a_fork = touches_beside_a_fork::<SHIPS>, Some(3), Some(2);
     a_list_becomes_alone_beside_a_waiter = list_alone::<SHIPS, true>, Some(1), Some(1);
     a_list_becomes_alone_concurrently = list_alone::<SHIPS, false>, Some(1), Some(1);
@@ -65,7 +81,9 @@ scenarios! {
     a_refill_beside_a_look = pocket_refill_beside_look::<SHIPS>, Some(2), Some(2);
     own_pocket_is_emptied_before_wait = own_pocket_emptied_before_wait::<SHIPS>, None, None;
     a_long_run_asks_pockets = pocket_long_run::<SHIPS>, Some(2), Some(2);
-    a_program_ends_with_pockets = pocket_program_ends::<SHIPS>, Some(2), Some(2);
+    a_refusal_beside_pockets = pocket_program_ends::<SHIPS>, Some(2), Some(2);
+    a_piece_is_enough_for_whoever_waits = piece_is_enough::<SHIPS>, Some(1), Some(1);
+    a_page_is_cut_for_two = cut_for_two::<SHIPS>, Some(1), Some(1);
 }
 pub(super) type Frame<const SHIPS: bool> = Counted<Loom<SHIPS>>;
 pub(super) fn take<const SHIPS: bool>() -> Option<Frame<SHIPS>> {
@@ -158,6 +176,106 @@ fn beside_a_piece<const SHIPS: bool>() {
     drop(frame);
     over(all)
 }
+/// Two of these are a page.
+pub(super) const HALF_A_PAGE: usize = 2048;
+/// Somebody needs a piece of that size as a program that touches a page does: it can't go on without, and only a memory's end would help it.
+pub(super) fn needs_half_a_page<const SHIPS: bool>() -> Array<u8, Loom<SHIPS>> {
+    let mut piece = Array::new();
+    let done = piece.reserve_needed(&mut top(), HALF_A_PAGE);
+    assert!(done.is_ok(), "no memory, and a piece was there");
+    let end = (Loom::<SHIPS>::memory().frames).memories_that_end(&mut top());
+    assert_eq!(end, 0, "a memory ends, and a piece was there");
+    piece
+}
+/// A memory with one program, which would end if somebody had to.
+pub(super) fn could_end<const SHIPS: bool>() -> Ref<Space<Loom<SHIPS>>> {
+    let space = Space::<Loom<SHIPS>>::new(&mut top()).expect("one for its root, and two to cut");
+    space.is_for_one_more(&mut top());
+    space
+}
+/// The next CPU is the picker's. While a program lives, nobody has to end here.
+pub(super) fn picks_nobody<const SHIPS: bool>(world: &'static World<SHIPS>, cpu: usize) {
+    let frames = &Loom::<SHIPS>::memory().frames;
+    frames.somebody_picks(&mut top());
+    beside::<SHIPS>(move || {
+        let me = world.me(cpu);
+        runs(world.me(cpu));
+        loop {
+            let turn = frames.waits_until_dry(&mut top(), &me);
+            let chosen = Loom::<SHIPS>::memory().who_ends(&mut top().lend());
+            drain_here::<Loom<SHIPS>>(&mut top().lend());
+            match frames.marks(&mut top(), &me, turn, chosen) {
+                Picked::Ends(_) => panic!("a memory ends, and a piece was there"),
+                Picked::NobodyIsLeft => break,
+                Picked::IsOld(chosen) => drop(chosen),
+            }
+        }
+    })
+}
+/// The program ends by itself. Then nobody is left who could end, so the picker is through.
+pub(super) fn picker_is_through<const SHIPS: bool>(space: Ref<Space<Loom<SHIPS>>>) {
+    let owners = space.owners().clone();
+    owners.has_to_go(&mut top());
+    let _nobody_has_it = space.lets_go(&mut top());
+    drop(space);
+    owners.closes(&mut top());
+    drop(owners);
+    let frames = &Loom::<SHIPS>::memory().frames;
+    let its: Vec<_> = iter::from_fn(|| frames.take_needed(&mut top()).ok()).collect();
+    drop(its)
+}
+fn half<const SHIPS: bool>() -> Option<Bytes<Loom<SHIPS>>> {
+    Bytes::new(&mut top(), &[0; HALF_A_PAGE]).ok()
+}
+/// Takes every free frame, and then every half of a page that is spare. There may be some from the start: how big the kernel's own objects are
+/// depends on the CPU and on the build, and one of them may have the other half (#5677).
+fn has_every_half<const SHIPS: bool>(all: &mut Vec<Frame<SHIPS>>) -> Vec<Bytes<Loom<SHIPS>>> {
+    all.extend(iter::from_fn(take::<SHIPS>));
+    iter::from_fn(half::<SHIPS>).collect()
+}
+/// Somebody can't do without a piece of the heap. No piece is spare and no frame is free, but another CPU has a piece on its list, and nothing
+/// else. It brings no frame, because somebody has the other half of its page. The piece is enough, so nobody ends.
+fn piece_is_enough<const SHIPS: bool>() {
+    let (world, mut all) = with_free::<SHIPS>(4);
+    let space = could_end::<SHIPS>();
+    let mut pieces = has_every_half(&mut all);
+    // One page is cut now, and both halves are out.
+    drop(all.pop());
+    drain_here::<Loom<SHIPS>>(&mut top().lend());
+    let last = half::<SHIPS>().expect("a frame to cut");
+    pieces.push(half::<SHIPS>().expect("somebody has the other half"));
+    picks_nobody::<SHIPS>(world, 1);
+    beside::<SHIPS>(move || {
+        drop(last);
+        reach::<SHIPS>(1)
+    });
+    wait_for::<SHIPS>(1);
+    let piece = needs_half_a_page::<SHIPS>();
+    picker_is_through(space);
+    drop((piece, pieces));
+    over(all)
+}
+/// Two CPUs can't do without half a page, and a single frame is free. Whoever gets that cuts it, and the other half is enough for the other one.
+fn cut_for_two<const SHIPS: bool>() {
+    let (world, mut all) = with_free::<SHIPS>(4);
+    let space = could_end::<SHIPS>();
+    let pieces = has_every_half(&mut all);
+    drop(all.pop());
+    drain_here::<Loom<SHIPS>>(&mut top().lend());
+    picks_nobody::<SHIPS>(world, 1);
+    let theirs = Arc::new(Mutex::new(None));
+    let its = theirs.clone();
+    beside::<SHIPS>(move || {
+        runs(world.me(2));
+        *its.lock().unwrap() = Some(needs_half_a_page::<SHIPS>());
+        reach::<SHIPS>(1)
+    });
+    let piece = needs_half_a_page::<SHIPS>();
+    wait_for::<SHIPS>(1);
+    picker_is_through(space);
+    drop((piece, theirs.lock().unwrap().take(), pieces));
+    over(all)
+}
 
 /// A count on a space. Loom doesn't see the number in a [`Ref`], and so it doesn't know that whoever drops the last one sees all that
 /// the others did before. This says that to it.
@@ -167,77 +285,299 @@ struct Has<const SHIPS: bool> {
     seen: &'static AtomicU32,
 }
 impl<const SHIPS: bool> Has<SHIPS> {
-    /// A program lets go of the space.
-    fn lets_go(&self, note: Option<&Note<Loom<SHIPS>>>) {
-        let _nobody_has_it = self.space.lets_go(&mut top(), note);
+    /// A program lets go of the space, and closes.
+    fn lets_go(&self) {
+        let _nobody_has_it = self.space.lets_go(&mut top());
+        self.space.owners().closes(&mut top())
     }
     fn goes(self) {
         self.seen.fetch_add(1, AcqRel);
         drop(self.space)
     }
 }
-/// Two programs are in one space, and nobody has a free frame. This CPU's program is refused a page.
-fn refused<const SHIPS: bool>() -> (Vec<Frame<SHIPS>>, Has<SHIPS>, &'static Note<Loom<SHIPS>>) {
-    let (_, mut all) = with_free::<SHIPS>(2);
+/// Two programs have one memory, which ends as a whole, and nobody has a free frame.
+fn ends_as_a_whole<const SHIPS: bool>() -> (Vec<Frame<SHIPS>>, Has<SHIPS>) {
+    let (_, mut all) = with_free::<SHIPS>(3);
     let space = Space::<Loom<SHIPS>>::new(&mut top());
-    let space = space.expect("one for its root, and one to cut");
-    (0..2).for_each(|_| space.is_for_one_more(&mut top()));
+    let space = space.expect("one for its root, and two to cut");
+    for _ in 0..2 {
+        space.is_for_one_more(&mut top());
+        space.owners().has_to_go(&mut top())
+    }
     all.extend(iter::from_fn(take::<SHIPS>));
-    let note = Box::leak(Box::default());
-    faults(note);
-    assert!(take::<SHIPS>().is_none(), "somebody has all frames");
     assert!(
-        note.is_here(),
-        "it was refused a page, and doesn't end of it"
+        space.owners().ends_as_a_whole(&mut top()),
+        "two programs have it"
     );
     let seen = Box::leak(Box::new(AtomicU32::new(0)));
-    (all, Has { space, seen }, note)
+    (all, Has { space, seen })
 }
-/// The thread of the refused program has gone, and its CPU gives back what is left of it. This CPU's next one has a fault too.
-fn has_gone<const SHIPS: bool>(note: &Note<Loom<SHIPS>>) {
-    note.goes();
-    drain_here::<Loom<SHIPS>>(&mut top().lend());
-    faults::<SHIPS>(Box::leak(Box::default()))
-}
-/// Both let go at the same moment, and one of them had been refused a page. Exactly one of the two is the last: the space itself looks
-/// when it goes. And whoever wants frames afterwards gets what the space had, and then hears that there is none.
+/// Both let go at the same moment. Exactly one of the two is the last: the space itself looks when it goes. Whoever wants frames meanwhile
+/// waits until the memory has ended, gets what the space had, and then hears that there is none.
 fn two_let_go<const SHIPS: bool>() {
-    let (all, space, note) = refused::<SHIPS>();
+    let (all, space) = ends_as_a_whole::<SHIPS>();
     let theirs = space.clone();
     beside::<SHIPS>(move || {
-        theirs.lets_go(None);
+        theirs.lets_go();
         theirs.goes()
     });
-    space.lets_go(Some(note));
+    space.lets_go();
     space.goes();
-    has_gone(note);
-    join_all::<SHIPS>();
-    // If the note were still there, the last of these would wait for ever.
+    // If the memory never ended, the last of these would wait for ever.
     let its: Vec<_> = iter::from_fn(take::<SHIPS>).collect();
     assert!(!its.is_empty(), "no memory, and a space has gone");
     drop(its);
     over(all)
 }
-/// The other program has let go before, and the refused one is the last. But a CPU still has a count on the space, and drops it only
-/// now. Whoever is next in line waits for that, and gets a frame.
+/// Both programs have closed. But a CPU still has a count on the space, and drops it only now. Whoever stands in line waits for that, and gets a
+/// frame.
 fn is_the_last<const SHIPS: bool>() {
-    let (all, space, note) = refused::<SHIPS>();
+    let (all, space) = ends_as_a_whole::<SHIPS>();
     let of_a_cpu = space.clone();
-    space.lets_go(None);
+    space.lets_go();
+    space.lets_go();
     beside::<SHIPS>(move || of_a_cpu.goes());
-    space.lets_go(Some(note));
     space.goes();
-    has_gone(note);
     let frame = take::<SHIPS>();
     assert!(frame.is_some(), "no memory, and a space was on its way");
     drop(frame);
+    over(all)
+}
+/// The kernel's own picker has found the line dry. Before it has chosen, somebody drops a frame, which is still on that CPU's list. That's
+/// enough for whoever is in line. So the mark, which comes after that, is for nobody.
+fn comes_late<const SHIPS: bool>() {
+    let (world, mut all) = with_free::<SHIPS>(3);
+    let space = Space::<Loom<SHIPS>>::new(&mut top());
+    let space = space.expect("one for its root, and two to cut");
+    space.is_for_one_more(&mut top());
+    all.extend(iter::from_fn(take::<SHIPS>));
+    let last = all.pop();
+    let frames = &Loom::<SHIPS>::memory().frames;
+    frames.somebody_picks(&mut top());
+    beside::<SHIPS>(move || {
+        let me = world.me(1);
+        runs(world.me(1));
+        let turn = frames.waits_until_dry(&mut top(), &me);
+        reach::<SHIPS>(1);
+        wait_for::<SHIPS>(2);
+        let chosen = Loom::<SHIPS>::memory().who_ends(&mut top().lend());
+        let picked = frames.marks(&mut top(), &me, turn, chosen);
+        assert!(
+            matches!(picked, Picked::IsOld(_)),
+            "a memory ends, and a frame was on its way"
+        )
+    });
+    beside::<SHIPS>(move || {
+        wait_for::<SHIPS>(1);
+        drop(last);
+        reach::<SHIPS>(2)
+    });
+    drop(frames.take_needed(&mut top()).expect("a frame was enough"));
+    join_all::<SHIPS>();
+    space.owners().has_to_go(&mut top());
+    let owners = space.owners().clone();
+    space.lets_go(&mut top());
+    drop(space);
+    drain_here::<Loom<SHIPS>>(&mut top().lend());
+    owners.closes(&mut top());
+    drop(owners);
+    over(all)
+}
+/// A fork is given up while the picker looks at what it has made. No program ever had that, so its end is no new turn of the line. If the picker lets
+/// go of it last, all of it is on the picker's own CPU, and that's enough for whoever is in line. So the program that is there lives on.
+fn picker_has_the_last<const SHIPS: bool>() {
+    let (world, mut all) = with_free::<SHIPS>(4);
+    let space = || Space::<Loom<SHIPS>>::new(&mut top()).expect("two roots, and two to cut");
+    let lives = space();
+    lives.is_for_one_more(&mut top());
+    let given_up = space();
+    all.extend(iter::from_fn(take::<SHIPS>));
+    let frames = &Loom::<SHIPS>::memory().frames;
+    frames.somebody_picks(&mut top());
+    let has_gone: &AtomicBool = Box::leak(Box::new(AtomicBool::new(false)));
+    beside::<SHIPS>(move || {
+        wait_for::<SHIPS>(1);
+        drop(given_up);
+        has_gone.store(true, Release);
+        drain_here::<Loom<SHIPS>>(&mut top().lend())
+    });
+    beside::<SHIPS>(move || {
+        let me = world.me(1);
+        runs(world.me(1));
+        let turn = frames.waits_until_dry(&mut top(), &me);
+        reach::<SHIPS>(1);
+        let chosen = Loom::<SHIPS>::memory().who_ends(&mut top().lend());
+        let was_enough = has_gone.load(Acquire);
+        let picked = frames.marks(&mut top(), &me, turn, chosen);
+        let ends = matches!(picked, Picked::Ends(_));
+        assert!(
+            !(ends && was_enough),
+            "a program ends, and memory was on its way"
+        );
+        drop(picked);
+        let owners = lives.owners().clone();
+        owners.has_to_go(&mut top());
+        let _nobody_has_it = lives.lets_go(&mut top());
+        drop(lives);
+        owners.closes(&mut top())
+    });
+    all.push(frames.take_needed(&mut top()).expect("something ends"));
+    join_all::<SHIPS>();
+    over(all)
+}
+/// Somebody can't do without a page, and there is no memory that could end. The picker says so, and nobody waits for ever.
+fn nobody_is_left<const SHIPS: bool>() {
+    let (world, all) = with_free::<SHIPS>(0);
+    let frames = &Loom::<SHIPS>::memory().frames;
+    frames.somebody_picks(&mut top());
+    beside::<SHIPS>(move || {
+        let me = world.me(1);
+        runs(world.me(1));
+        let turn = frames.waits_until_dry(&mut top(), &me);
+        let chosen = Loom::<SHIPS>::memory().who_ends(&mut top().lend());
+        assert!(chosen.is_none(), "no memory is there");
+        let picked = frames.marks(&mut top(), &me, turn, chosen);
+        assert!(matches!(picked, Picked::NobodyIsLeft), "it says so")
+    });
+    let heard = frames.take_needed(&mut top()).err();
+    assert_eq!(heard, Some(TakeError::NoMemory), "what it hears");
+    over(all)
+}
+/// The same with two in line. "Nobody is left" is for the first of them alone: by the time that the other one is the first, something may have
+/// come, so the picker looks again. Here nothing comes, and it says so twice.
+fn nobody_is_left_for_two<const SHIPS: bool>() {
+    let (world, all) = with_free::<SHIPS>(0);
+    let frames = &Loom::<SHIPS>::memory().frames;
+    frames.somebody_picks(&mut top());
+    beside::<SHIPS>(move || {
+        let me = world.me(1);
+        runs(world.me(1));
+        for _ in 0..2 {
+            let turn = frames.waits_until_dry(&mut top(), &me);
+            let chosen = Loom::<SHIPS>::memory().who_ends(&mut top().lend());
+            let picked = frames.marks(&mut top(), &me, turn, chosen);
+            assert!(matches!(picked, Picked::NobodyIsLeft), "it says so")
+        }
+    });
+    let asks = move || {
+        let heard = frames.take_needed(&mut top()).err();
+        assert_eq!(heard, Some(TakeError::NoMemory), "what it hears")
+    };
+    beside::<SHIPS>(move || {
+        runs(world.me(2));
+        asks()
+    });
+    asks();
+    over(all)
+}
+/// How a program goes on in another memory than before.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum By {
+    /// Its child does, and it ends itself.
+    AFork,
+    AnExecve,
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Picks {
+    Once,
+    UntilTheNewOneEnds,
+}
+/// The picker goes over all memories, from the newest to the oldest. It has passed the newest one, which no program has yet: a fork or an
+/// `execve` has begun and still makes it. Now that gets its program, and before the picker comes to the old one, that has gone. So it has
+/// met neither. But there was a program all the while, so nobody may hear that there is no memory, and what the old one had is enough.
+///
+/// If it goes on until the new one ends, somebody wants more frames after that, and the new memory is the only one that could end. The picker
+/// begins anew only as often as a memory has lost its last program or somebody has left the line, and it finds the new one in the end.
+fn moves_on<const SHIPS: bool>(by: By, picks: Picks) {
+    let (world, mut all) = with_free::<SHIPS>(4);
+    let space = || Space::<Loom<SHIPS>>::new(&mut top()).expect("two roots, and two to cut");
+    let old = space();
+    old.is_for_one_more(&mut top());
+    let new = space();
+    all.extend(iter::from_fn(take::<SHIPS>));
+    let frames = &Loom::<SHIPS>::memory().frames;
+    frames.somebody_picks(&mut top());
+    let is_over: &AtomicBool = Box::leak(Box::new(AtomicBool::new(false)));
+    let left = Arc::new(Mutex::new(None));
+    let stays = left.clone();
+    let its = new.clone();
+    // Whoever drops the last count on a space sees all that the others did before that. Loom doesn't see that number: see `Has`.
+    let seen: &AtomicU32 = Box::leak(Box::new(AtomicU32::new(0)));
+    let sees = move || seen.fetch_add(1, AcqRel);
+    let ends = move |space: Ref<Space<Loom<SHIPS>>>| {
+        let owners = space.owners().clone();
+        owners.has_to_go(&mut top());
+        let _nobody_has_it = space.lets_go(&mut top());
+        sees();
+        drop(space);
+        owners.closes(&mut top())
+    };
+    beside::<SHIPS>(move || {
+        wait_for::<SHIPS>(1);
+        its.is_for_one_more(&mut top());
+        sees();
+        drop(its);
+        match by {
+            By::AFork => ends(old),
+            By::AnExecve => {
+                let _nobody_has_it = (old.owners()).becomes_another(&mut top(), Owner::GoesOn);
+                sees();
+                drop(old)
+            }
+        }
+    });
+    beside::<SHIPS>(move || {
+        let me = world.me(1);
+        runs(world.me(1));
+        // Bare: a count of rounds.
+        let mut again = 0;
+        let new_one_ends = loop {
+            let turn = frames.waits_until_dry(&mut top(), &me);
+            if again == 0 {
+                reach::<SHIPS>(1)
+            }
+            let chosen = Loom::<SHIPS>::memory().who_ends(&mut top().lend());
+            sees();
+            match frames.marks(&mut top(), &me, turn, chosen) {
+                Picked::Ends(memory) if ptr::eq(&*memory, &**new.owners()) => break true,
+                // It hadn't gone yet, and does so by itself.
+                Picked::Ends(_) => (),
+                Picked::NobodyIsLeft => panic!("nobody is left, and a program lives"),
+                Picked::IsOld(chosen) => {
+                    drop(chosen);
+                    again += 1;
+                    assert!(again <= 2, "one memory has gone, and one frame has come")
+                }
+            }
+            if picks == Picks::Once {
+                break false;
+            }
+        };
+        is_over.store(true, Release);
+        if new_one_ends {
+            ends(new)
+        } else {
+            *stays.lock().expect("nobody panicked") = Some(new)
+        }
+    });
+    loop {
+        let frame = frames.take_needed(&mut top());
+        all.push(frame.expect("a program lived, or a memory was on its way"));
+        if picks == Picks::Once || is_over.load(Acquire) {
+            break;
+        }
+    }
+    join_all::<SHIPS>();
+    if let Some(new) = left.lock().expect("nobody panicked").take() {
+        ends(new)
+    }
     over(all)
 }
 
 fn va(page: u64) -> UserVa {
     UserVa::new((1 << 21) + page * PAGE as u64).expect("user address")
 }
-fn range(first: u64, n: usize) -> VaRange {
+pub(super) fn range(first: u64, n: usize) -> VaRange {
     VaRange {
         start: va(first),
         pages: Pages(n),
@@ -253,6 +593,89 @@ fn range(first: u64, n: usize) -> VaRange {
 /// With `ORDERED = false`, all three CPUs run concurrently after setup, proving CPU 0 gets a frame or is refused cleanly
 /// and never sleeps for ever.
 fn list_alone<const SHIPS: bool, const ORDERED: bool>() {
+    let TwoWithAList {
+        world,
+        parent,
+        child,
+        keep_heap,
+        piece,
+        mut all,
+        ..
+    } = two_with_a_list::<SHIPS>(&[]);
+    drop(all.pop());
+    drain_here::<Loom<SHIPS>>(&mut top().lend());
+
+    let child_for_cpu1 = child.clone();
+    beside::<SHIPS>(move || {
+        runs(world.me(1));
+        let me1 = world.me(1);
+        on_count(Some(|what| {
+            if what == Count::FrameOut {
+                on_count(None);
+                reach::<SHIPS>(1);
+                wait_for::<SHIPS>(2);
+            }
+        }));
+        std::thread_local! {
+            static PAUSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        }
+        PAUSED.set(false);
+        on_pause(Some(|| {
+            on_pause(None);
+            PAUSED.set(true);
+            wait_for::<SHIPS>(3);
+        }));
+        child_for_cpu1
+            .change(&mut top(), &me1, |m, at| {
+                m.relocate(at, &me1, range(1, 1000), range(1600, 1000), Leaves::Nothing)
+            })
+            .expect("relocate succeeds");
+        assert!(PAUSED.get(), "CPU 1 must pause in make_step_ready");
+        drain_here::<Loom<SHIPS>>(&mut top().lend());
+    });
+
+    beside::<SHIPS>(move || {
+        runs(world.me(2));
+        wait_for::<SHIPS>(1);
+        // Sets `gives |= cpu2` without freeing any frame.
+        drop(piece);
+        reach::<SHIPS>(2);
+        if ORDERED {
+            wait_for::<SHIPS>(3);
+        }
+        drain_here::<Loom<SHIPS>>(&mut top().lend());
+    });
+
+    wait_for::<SHIPS>(2);
+    let frame = take::<SHIPS>();
+    if ORDERED {
+        assert!(frame.is_some(), "no memory, and a list had become alone");
+    }
+    drop(frame);
+    drop(all);
+    drain_here::<Loom<SHIPS>>(&mut top().lend());
+    reach::<SHIPS>(3);
+    join_all::<SHIPS>();
+    drop((child, parent, keep_heap));
+    nothing_is_left::<SHIPS>()
+}
+
+/// A parent and its child share a list of pages. Page 0 is in it, and neither of them has it any more, so it comes back once one of the two
+/// has the list alone. Nothing else is free.
+pub(super) struct TwoWithAList<const SHIPS: bool> {
+    pub(super) world: &'static World<SHIPS>,
+    pub(super) parent: Ref<Space<Loom<SHIPS>>>,
+    pub(super) child: Ref<Space<Loom<SHIPS>>>,
+    /// One page of the heap has both of these.
+    pub(super) keep_heap: Bytes<Loom<SHIPS>>,
+    pub(super) piece: Bytes<Loom<SHIPS>>,
+    /// Somebody has all the rest.
+    pub(super) all: Vec<Frame<SHIPS>>,
+    /// Runs of the lengths that were wanted.
+    pub(super) runs: Vec<Buffer<Loom<SHIPS>>>,
+}
+/// Bare: how many pages each run has.
+pub(super) fn two_with_a_list<const SHIPS: bool>(lengths: &[usize]) -> TwoWithAList<SHIPS> {
     start_with::<SHIPS>(64, |_, _| Ok(()));
     have_pages();
     // SAFETY: nobody ever drops it: this count stays.
@@ -313,6 +736,12 @@ fn list_alone<const SHIPS: bool, const ORDERED: bool>() {
     let piece = Bytes::<Loom<SHIPS>>::new(&mut top(), &[0; 64]).expect("piece");
     drain_here::<Loom<SHIPS>>(&mut top().lend());
 
+    let runs = lengths.iter().map(|&n| {
+        let run = Buffer::<Loom<SHIPS>>::new_exact(&mut top(), Pages(n));
+        run.expect("room for a run")
+    });
+    let runs = runs.collect();
+
     // Exhaust every free frame, then unmap `va(0)` in BOTH parent and child so `va(0)` stays left behind in their
     // shared list with frame count 1 and list count 2.
     let mut all: Vec<_> = iter::from_fn(take::<SHIPS>).collect();
@@ -321,65 +750,18 @@ fn list_alone<const SHIPS: bool, const ORDERED: bool>() {
             .change(&mut top(), &me0, |m, at| m.unmap(at, &me0, range(0, 1)))
             .expect("unmap under OOM succeeds");
     }
-    // Re-collect any heap page freed by `unmap` so that exactly 1 free frame remains (for CPU 1's `new_list`).
+    // Whatever the heap has given back meanwhile is taken too.
     drain_here::<Loom<SHIPS>>(&mut top().lend());
     all.extend(iter::from_fn(take::<SHIPS>));
-    drop(all.pop());
-    drain_here::<Loom<SHIPS>>(&mut top().lend());
-
-    let child_for_cpu1 = child.clone();
-    beside::<SHIPS>(move || {
-        runs(world.me(1));
-        let me1 = world.me(1);
-        on_count(Some(|what| {
-            if what == Count::FrameOut {
-                on_count(None);
-                reach::<SHIPS>(1);
-                wait_for::<SHIPS>(2);
-            }
-        }));
-        std::thread_local! {
-            static PAUSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-        }
-        PAUSED.set(false);
-        on_pause(Some(|| {
-            on_pause(None);
-            PAUSED.set(true);
-            wait_for::<SHIPS>(3);
-        }));
-        child_for_cpu1
-            .change(&mut top(), &me1, |m, at| {
-                m.relocate(at, &me1, range(1, 1000), range(1600, 1000), Leaves::Nothing)
-            })
-            .expect("relocate succeeds");
-        assert!(PAUSED.get(), "CPU 1 must pause in make_step_ready");
-        drain_here::<Loom<SHIPS>>(&mut top().lend());
-    });
-
-    beside::<SHIPS>(move || {
-        runs(world.me(2));
-        wait_for::<SHIPS>(1);
-        // Sets `gives |= cpu2` without freeing any frame.
-        drop(piece);
-        reach::<SHIPS>(2);
-        if ORDERED {
-            wait_for::<SHIPS>(3);
-        }
-        drain_here::<Loom<SHIPS>>(&mut top().lend());
-    });
-
-    wait_for::<SHIPS>(2);
-    let frame = take::<SHIPS>();
-    if ORDERED {
-        assert!(frame.is_some(), "no memory, and a list had become alone");
+    TwoWithAList {
+        world,
+        parent,
+        child,
+        keep_heap,
+        piece,
+        all,
+        runs,
     }
-    drop(frame);
-    drop(all);
-    drain_here::<Loom<SHIPS>>(&mut top().lend());
-    reach::<SHIPS>(3);
-    join_all::<SHIPS>();
-    drop((child, parent, keep_heap));
-    nothing_is_left::<SHIPS>()
 }
 
 /// A parent and its first child share a list with a left-behind page. While the parent forks a second child
@@ -465,7 +847,7 @@ fn first_of<'s, const SHIPS: bool>(
 }
 /// This CPU's thread touches a page, and writes this number there.
 fn writes<const SHIPS: bool>(space: &Space<Loom<SHIPS>>, n: u64, number: u8) {
-    let done = Loom::<SHIPS>::with_me(|me, _| {
+    let done = Loom::<SHIPS>::with_me(|me| {
         first_of(space, n).put(&mut top(), me, &Racy::of(&mut [number]))
     });
     let done = done.expect("a thread");
@@ -473,9 +855,8 @@ fn writes<const SHIPS: bool>(space: &Space<Loom<SHIPS>>, n: u64, number: u8) {
 }
 fn reads<const SHIPS: bool>(space: &Space<Loom<SHIPS>>, n: u64) -> u8 {
     let mut byte = [0];
-    let done = Loom::<SHIPS>::with_me(|me, _| {
-        first_of(space, n).get(&mut top(), me, &Racy::of(&mut byte))
-    });
+    let done =
+        Loom::<SHIPS>::with_me(|me| first_of(space, n).get(&mut top(), me, &Racy::of(&mut byte)));
     let done = done.expect("a thread");
     assert!(done.is_ok(), "there is memory");
     byte[0]
@@ -490,7 +871,7 @@ fn touches_beside_a_fork<const SHIPS: bool>() {
     let world = unsafe { &*std::sync::Arc::into_raw(World::<SHIPS>::new()) };
     runs(world.me(0));
     let space = Space::<Loom<SHIPS>>::new(&mut top()).expect("there is memory");
-    let done = Loom::<SHIPS>::with_me(|me, _| {
+    let done = Loom::<SHIPS>::with_me(|me| {
         let new = NewMapping {
             rights: Some(Rights {
                 write: true,
@@ -520,7 +901,7 @@ fn touches_beside_a_fork<const SHIPS: bool>() {
         writes(&theirs.space, NEXT, 2);
         theirs.goes()
     });
-    let child = Loom::<SHIPS>::with_me(|me, _| {
+    let child = Loom::<SHIPS>::with_me(|me| {
         let child = space.duplicate(&mut top(), me, |_| Goes::Too);
         child.map_err(|_| "it was refused")
     });
@@ -1137,9 +1518,8 @@ fn pocket_long_run<const SHIPS: bool>() {
     pocket_over(all);
 }
 
-/// A faulting program with a `Note` is NOT ended while free frames sit in CPU 1's pocket. Once
-/// those frames are also taken, a faulting program IS refused and sets its `Note`, and dropping
-/// the frames unblocks the next waiter cleanly.
+/// Nobody is refused while free frames sit in CPU 1's pocket. Once those frames are also taken, the
+/// next one is, and dropping the frames unblocks whoever comes after it.
 fn pocket_program_ends<const SHIPS: bool>() {
     let (world, all) = with_pocket_12::<SHIPS>(4);
     let done = Arc::new(AtomicBool::new(false));
@@ -1164,36 +1544,23 @@ fn pocket_program_ends<const SHIPS: bool>() {
     let filler = take_filler_after_refill::<SHIPS>();
     reach::<SHIPS>(2);
 
-    let note_saved: &'static Note<Loom<SHIPS>> = Box::leak(Box::default());
-    faults(note_saved);
     let first_saved = take::<SHIPS>();
     assert!(
         first_saved.is_some(),
         "program missed frames in CPU 1's pocket"
     );
-    assert!(
-        !note_saved.is_here(),
-        "program ended while free frames were in a pocket"
-    );
     // Drain the remaining 2 frames from CPU 1's emptied pocket onto `saved`.
     let second_saved = take::<SHIPS>().expect("second frame from pocket");
     let third_saved = take::<SHIPS>().expect("third frame from pocket");
-    assert!(!note_saved.is_here(), "program ended with frames left");
 
-    // Now no free frames remain anywhere: a fault must set `note_end` cleanly.
-    let note_end: &'static Note<Loom<SHIPS>> = Box::leak(Box::default());
-    faults(note_end);
+    // Now no free frames remain anywhere.
     assert!(take::<SHIPS>().is_none(), "no frame remained");
-    assert!(note_end.is_here(), "refused program did not set its note");
 
-    // End the refused program cleanly and verify the next waiter succeeds.
-    note_end.goes();
+    // The next one succeeds once some are back.
     drop((first_saved, second_saved, third_saved));
     drain_here::<Loom<SHIPS>>(&mut top().lend());
-    let next_note: &'static Note<Loom<SHIPS>> = Box::leak(Box::default());
-    faults(next_note);
     let after = take::<SHIPS>();
-    assert!(after.is_some(), "next waiter stuck after program ended");
+    assert!(after.is_some(), "no memory, and three frames were back");
     drop((after, filler));
     done.store(true, loom::sync::atomic::Ordering::SeqCst);
     wake_cpu(1);

@@ -25,6 +25,10 @@ carrick_wire::mistakes! {
         "carrick-ladder clocks::a_cut_in_a_fork_with_three_pages" says "with 1 cuts at",
         "carrick-ladder clocks::a_cut_in_a_start" says "with 1 cuts at",
         "carrick-ladder clocks::a_cut_in_a_pipe" says "with 1 cuts at"];
+    /// A program was over before anybody asked. The one round after its end passes for one of the program's.
+    ARoundAfterItsEndIsLikeAnyOther => ["carrick-ladder look_cost::tests::a_round_after_the_end_is_no_round_of_the_program" says "AsksAfterItsEnd"];
+    /// Whoever reads a program's output stops once there is enough of it. Then the program writes into a pipe that nobody has.
+    WhoeverReadsHasEnough => ["carrick-ladder look_cost::tests::all_is_read_and_the_end_is_kept" says "all of it is read"];
     /// A layer that takes a name away has none of the marks for it.
     AMarkIsForgotten => ["carrick-ladder yardstick::tests::the_layers_make_the_same_image"
         says "nobody has taken these away"];
@@ -50,6 +54,10 @@ carrick_wire::mistakes! {
     ABadRoundIsTimed => ["carrick-ladder a_timed_line_that_fails_ends_the_shell" says "a line that fails"];
     /// The runner doesn't say which case has to notice a mistake. So whichever comes first does, and the words are another one's.
     AnyCaseMayNotice => ["carrick-ladder named::tests::a_list_names_the_case" says "any case may notice it"];
+    /// A list names the case in which the kernel crashes, and the runner doesn't see that it's one. So the test goes through all others first.
+    ACrashIsNobodysCase => ["carrick-ladder named::tests::a_list_names_the_case" says "all others run before the one that crashes"];
+    /// A test says of a crash first where it was, in a line of its own. That changes with the code, so no list can name the case and the words.
+    ItsPlaceComesFirst => ["carrick-ladder run::tests::a_crash_has_its_case_and_its_words_in_one_line" says "no list can name both"];
     /// The longer time that `starts` needs on our own arm64 CPU goes to every case. So one that hangs is noticed later.
     AnyCaseHasLonger => ["carrick-ladder early::tests::only_starts_has_longer_and_only_on_our_arm_cpu"
         says "who has longer there"];
@@ -104,6 +112,28 @@ carrick_wire::mistakes! {
         says "it still ran for 30s without a call or a fault"] only_waits 1;
     /// A list says `only_waits` of a test without a machine, and nobody hears of it before a whole run ends red.
     AnyoneMayOnlyWait => ["carrick-ladder whoever_only_waits_has_a_machine" says "nobody hears of it"];
+    /// A list says `only_builds` of a test that may start a machine, and nobody hears of it before a whole run ends red.
+    AnyoneMayOnlyBuild => ["carrick-ladder whoever_only_builds_has_no_machine" says "nobody hears of it"];
+    /// The runner takes the list's word for it. So a test that starts a machine runs beside others, and each disturbs the others' counts.
+    ABuildMayHaveAMachine => ["carrick-ladder a_build_with_a_machine_is_refused" says "a machine goes unnoticed"];
+    /// The runner starts one machine more than it may. On Linux two tests share the CPUs that each wants to itself.
+    OneMachineTooMany => ["carrick-ladder only_so_many_machines_run_at_once" says "a machine too many"];
+    /// A test needs CPUs that run at the same moment, or has a short limit of its own, and two others with a machine run beside it.
+    AnybodyHasNeighbours => ["carrick-ladder some_have_the_host_to_themselves" says "somebody runs beside it"];
+    /// Every host runs three tests with a machine at once, and nobody has measured that but on a Mac.
+    ThreeMachinesAnywhere => ["carrick-ladder only_a_mac_runs_several_machines" says "how many run at once on linux"];
+    /// The runner lets two builds run beside each other. The second waits for the first one's folder, inside its own limit.
+    BuildsMeet => ["carrick-ladder builds_never_meet" says "two builds at once"];
+    /// The builds start after all others. They go one at a time, so in the end everybody waits for the last ones.
+    BuildsGoLast => ["carrick-ladder builds_never_meet" says "a build is among the first"];
+    /// Cargo isn't told how many cores it has. So it takes all of them, beside tests that wait for a limit.
+    ABuildTakesEveryCpu => ["carrick-ladder a_build_hears_how_many_cores_it_has" says "how many jobs Cargo may start"];
+    /// The step that runs the tests that only build on arm64 Linux is gone, and they run nowhere there.
+    NobodyBuildsOnArm => ["carrick-ladder whoever_only_builds_does_so_on_arm_too" says "no job on arm64 Linux runs them"];
+    /// The runner looks for a machine in a test program and never finds one.
+    AMachineHasNoName => ["carrick-ladder symbol_links_vm_distinguishes_hypervisor_binaries" says "whether it has a machine"];
+    /// Somebody starts a machine in the file for tests that only build.
+    ABuildStartsAMachine => ["carrick-ladder no_machine_means_none" says "it starts a machine, so it isn't one for `NO_MACHINE`"];
     /// A drain list that belongs to the host thread. Whoever has the CPU next finds nothing on it.
     TheListIsTheThreads => ["carrick-ladder the_drain_list_follows_the_cpu"
         says "the list stayed with the thread"];
@@ -304,6 +334,8 @@ carrick_wire::mistakes! {
     /// a part of the product, and what those tests notice is left out.
     AnyModuleShips => ["carrick-ladder reach::tests::a_change_reaches_what_it_touches"
         says "after a change of ", "carrick-ladder reach::tests::a_helper_reaches_whoever_tests_with_it" says "is left out"];
+    /// A test has moved to another package, and nobody says that a mistake still looks for it at the old place.
+    AnyNameIsATest => ["carrick-ladder reach::tests::a_mistake_names_a_test_that_is_there" says "one that a macro makes is there"];
     /// The models of one crate have a file in them that belongs to another one's tests. It changes, and only those tests count.
     NobodyBorrowsATest => ["carrick-ladder reach::tests::a_change_reaches_what_it_touches"
         says "after a change of crates/carrick-lends/tests/lent.rs",
@@ -344,6 +376,14 @@ carrick_wire::mistakes! {
     TheNightForgetsAPart => ["carrick-ladder part::tests::the_night_tries_each_part_of_the_long_cases" says "a part is never tried"];
     /// A case has more places than the kernel can list. Each part tries a few by chance, and passes.
     APartNeedsNoList => ["carrick-ladder a_part_without_a_list_is_wrong" says "a part passes without its places"];
+    /// A case has more places than the kernel can list. A run of this case alone goes to none of them by itself, and passes.
+    NoKindIsAMust => ["carrick-ladder a_program_alone_stumbles_at_each_kind_of_place" says "it has tried the first place of each kind"];
+    /// How many places a case has differs from run to run, and only if they are few enough this time, a run alone has to go to all of them.
+    LuckSaysWhatIsAMust => ["carrick-ladder luck_does_not_say_what_is_a_must" says "with a few places less it would have to go to all of them"];
+    /// The same, and a run that got to none of them passes too.
+    NobodyCountsTheKinds => ["carrick-ladder a_run_alone_gets_to_some_kinds" says "a run passes that got to no kind of place"];
+    /// A run alone has more to do than it has time for, and goes on until something else ends it.
+    ARunAloneIgnoresItsTime => ["carrick-ladder a_run_alone_says_that_its_time_is_over" says "it goes on past its time"];
     /// Nearly all runs of a part never get to their places, and the part passes.
     APartMayMissNearlyAll => ["carrick-ladder a_part_gets_to_some_of_its_places" says "a part passes that has missed nearly all"];
     /// A run is told its part of the places, and leaves some of it out. All parts together lack them.
@@ -374,8 +414,12 @@ carrick_wire::mistakes! {
     TheRestIsForgotten => ["carrick-ladder ready::tests::a_head_without_its_base_isnt_ready" says "what nobody has committed"];
     /// A case without a record is ready for its review.
     ARecordMayBeMissing => ["carrick-ladder ready::tests::a_case_without_its_record_is_named" says "a record that has gone"];
+    /// A pull request with a missing record starts all the big jobs anyway.
+    AMissingRecordStartsEverything => ["carrick-ladder a_missing_record_stops_the_run" says "a missing record must fail"];
     /// A new program of a later slice runs already, and nobody tries it beside busy processes. The text doesn't say so either.
     WhatRunsAlreadyMayFail => ["carrick-ladder named::tests::a_later_case_waits" says "nobody runs it beside busy processes"];
+    /// A case that still misses a call stumbles too, and no record says what is right for it there.
+    WhoeverWaitsStumblesToo => ["carrick-ladder named::tests::whoever_waits_doesnt_stumble" says "a case that still misses a call stumbles"];
     /// The text says nothing of the cases that nobody can check yet.
     NobodySaysWhoWaits => ["carrick-ladder named::tests::a_later_case_waits" says "nobody hears of the later ones"];
     /// Nobody hears that a new test may notice nothing at all.
@@ -388,6 +432,20 @@ carrick_wire::mistakes! {
     TheyStayBusy => ["carrick-ladder ready::tests::nobody_stays_busy" says "they stay busy"];
     /// Half an hour goes by before somebody hears that the tree isn't clean.
     ASlowPointIsTriedAnyway => ["carrick-ladder ready::tests::what_takes_minutes_waits_for_the_rest" says "nobody needs it"];
+    /// `ready` ignores a failing GitHub check run and calls the commit green.
+    RedCheckIsIgnored => ["carrick-ladder ready::tests::github_checks_reports_red_checks" says "red check"];
+    /// `ready` treats a still-running GitHub check as green.
+    RunningCheckIsGreen => ["carrick-ladder ready::tests::github_checks_still_running_is_not_ready" says "still running"];
+    /// `ready` counts a skipped GitHub job as a green one.
+    SkippedCheckIsGreen => ["carrick-ladder ready::tests::github_checks_skipped_is_no_green" says "must never count as green"];
+    /// `ready` treats a missing `gh`, failed `gh`, or commit with no check runs as green.
+    NoAnswerFromGitHubIsGreen => ["carrick-ladder ready::tests::github_checks_no_pr_or_no_answer_is_not_ready" says "no answer"];
+    /// `ready` counts non-quick-set jobs (such as `miri` or `ships`) toward the quick-set green count.
+    FullSetCountsForReady => ["carrick-ladder ready::tests::github_checks_only_lints_and_quick_set_count" says "only lints and quick set"];
+    /// `ready` reports green even when GitHub's lint jobs have not both passed.
+    MissingLintIsGreen => ["carrick-ladder ready::tests::github_checks_requires_lints" says "lints required"];
+    /// `ready` reports green even when GitHub's `limits` job has not passed (so other checks may still be pending or failed).
+    MissingLimitsIsGreen => ["carrick-ladder ready::tests::github_checks_requires_limits" says "limits required"];
     /// All mistakes of a test are left out, and with them the test, which runs nowhere else.
     NobodyRunsItAnyMore => ["carrick-ladder reach::tests::a_test_that_only_a_planted_build_runs_isnt_left_alone"
         says "left: []"];
@@ -452,6 +510,8 @@ carrick_wire::mistakes! {
     APartLosesOne => ["carrick-ladder every_mistake_is_in_one_part" says "times instead of once"];
     /// The slowest tests come in one part, and everybody waits for that one.
     TheSlowOnesMeet => ["carrick-ladder every_mistake_is_in_one_part" says "the slow ones meet"];
+    /// The longest test has as long as all others, and a slow machine ends it.
+    NobodyMayTakeLonger => ["carrick-ladder a_long_test_has_a_longer_limit" says "may take"];
     /// A test fails with nothing planted, and everybody waits until all others have run too.
     ABrokenTestStopsNobody => ["carrick-ladder a_test_that_is_broken_anyway_ends_the_run" says "nobody runs after it"];
     /// CI starts fewer parts than there are, and nobody tries what the others have.
@@ -626,6 +686,8 @@ carrick_wire::mistakes! {
     /// Nobody is in the way of a single thread, and what it writes is right all the same. So a lock that is slow seems fast.
     OneThreadHasTheLock => ["carrick-ladder programs::tests::whoever_stands_in_the_way_is_told_all"
         says "what the threads are told"];
+    /// Nobody computes beside the one that sleeps, and what it writes is right all the same. So a sleep that is late seems fast.
+    ASleepIsTimedAlone => ["carrick-ladder programs::tests::whoever_waits_for_events_is_told_which" says "what they are told to wait for"];
     /// Both are numbers, and the program takes them in any order. Only real Linux is asked here, so a Mac can't run it.
     ThreadsAreTakenForRounds => ["carrick-ladder each_timed_thread_does_its_share" says "not what contended asks for"]
         only_on "x86_64";
@@ -642,46 +704,42 @@ carrick_wire::mistakes! {
         says "hello lacks nothing"];
     /// Whoever builds carrick into a program of their own gets a kernel with their flags. `build.rs` of `carrick-linux` makes
     /// it, and has this mistake and the next seven.
-    TheirFlagsGetIn => ["carrick-ladder somebody_elses_crate" says "another kernel than ours"];
+    TheirFlagsGetIn => ["carrick-ladder somebody_elses_crate" says "another kernel than ours"] only_builds 4;
     /// And one with the profile from their Cargo config file, where a number may wrap without a word.
-    TheirProfileGetsIn => ["carrick-ladder somebody_elses_crate" says "another kernel than ours"];
+    TheirProfileGetsIn => ["carrick-ladder somebody_elses_crate" says "another kernel than ours"] only_builds 4;
     /// Their config file has a folder for all builds, and the kernel's goes there too. A `cargo build --release` of theirs would
     /// then wait for ever for the Cargo that it has started itself.
-    TheKernelIsBuiltInTheirFolder => ["carrick-ladder somebody_elses_crate" says "the kernel was built in their folder"];
+    TheKernelIsBuiltInTheirFolder => ["carrick-ladder somebody_elses_crate" says "the kernel was built in their folder"] only_builds 4;
     /// The kernel's sources change, and whoever has built it once keeps the old one.
-    NobodyWatchesTheKernelsFiles => ["carrick-ladder a_changed_kernel_is_built_again" says "an old kernel"];
+    NobodyWatchesTheKernelsFiles => ["carrick-ladder a_changed_kernel_is_built_again" says "an old kernel"] only_builds 4;
     /// Cargo looks for every crate that our tests use before it builds the kernel, which needs none of them.
-    TheKernelNeedsTheInternet => ["carrick-ladder the_kernel_needs_no_internet" says "it needs more than what is here"];
+    TheKernelNeedsTheInternet => ["carrick-ladder the_kernel_needs_no_internet" says "it needs more than what is here"] only_builds 4;
     /// A `.DS_Store` beside our crates is taken for one of them, and then nothing can be built.
-    EveryNameIsACrate => ["carrick-ladder what_isnt_a_crate_is_left_alone" says "a stray file stops the build"];
+    EveryNameIsACrate => ["carrick-ladder what_isnt_a_crate_is_left_alone" says "a stray file stops the build"] only_builds 4;
     /// The tests' slow host answers a report at once. So a test that only passes with such a host fails on a busy machine, and nowhere
     /// else.
     AReportIsAnsweredAtOnce => ["carrick-ladder a_report_is_answered_last" says "the report, and the question for a command"];
     /// Somebody's folder has an accent that follows its letter, and Rust's way to write that isn't TOML's.
-    RustWritesTheFolder => ["carrick-ladder somebody_elses_crate" says "TOML parse error"];
+    RustWritesTheFolder => ["carrick-ladder somebody_elses_crate" says "TOML parse error"] only_builds 4;
     /// Somebody's Rust can't build our kernel, and all they get is what Cargo says about that.
     NobodySaysWhatIsMissing => ["carrick-ladder a_rust_that_lacks_the_target_says_so"
-        says "nobody says what to do"];
+        says "nobody says what to do"] only_builds 4;
     /// The linker's script is looked for beside the package that asks. Only our own `crates` have it there. `build/kernel-file.rs` has
     /// this mistake and the next two.
     AKernelFileLiesBesideItsLeaf => ["carrick-ladder a_kernel_file_from_elsewhere"
-        says "no kernel file from elsewhere"];
+        says "no kernel file from elsewhere"] only_builds 4;
     /// Somebody's kernel file lacks its CPU's crate, and all they get is what the compiler or the linker says about that.
     NobodySaysThatACpuIsMissing => ["carrick-ladder a_kernel_file_without_its_cpu"
-        says "nobody says what is missing"];
+        says "nobody says what is missing"] only_builds 4;
     /// Our small personality needs a crate of Linux's. Then nobody can leave Linux out, and nobody hears of it.
     TheToyBringsLinux => ["carrick-ladder a_kernel_file_without_linux"
-        says "crates of Linux's in a kernel without it"];
+        says "crates of Linux's in a kernel without it"] only_builds 4;
     /// Cargo hears that the kernel depends on which mistake is planted. So it builds one for each of them, and all of them together take
     /// hours.
-    EachMistakeBuildsItsKernel => ["carrick-ladder all_mistakes_share_a_kernel" says "it builds the kernel again"];
+    EachMistakeBuildsItsKernel => ["carrick-ladder all_mistakes_share_a_kernel" says "it builds the kernel again"] only_builds 4;
     /// A test waits for something that a machine tells nobody. The machine has stopped, and the test sees that only once its time is over.
     NobodyLooksWhetherItRuns => ["carrick-ladder whoever_waits_hears_that_the_machine_has_stopped"
         says "it heard that the machine has stopped only after"];
-    /// The lint for large frames lets every one pass. The tree looks clean, until some thread is deep in the kernel.
-    AnyFrameWillDo => ["carrick-ladder a_large_frame_is_named" says "a large frame passes on x86-64"];
-    /// The compiler no longer writes how large the frames are. So the lint has none to look at, and that looks clean too.
-    ASizeMayBeMissing => ["carrick-ladder a_kernel_without_sizes_isnt_clean" says "a kernel without sizes passes"];
     /// Linux says something else than the record that is here, and the new one takes its place without a word.
     AChangedAnswerIsTaken => ["carrick-ladder take::tests::an_answer_that_changed_is_no_new_record"
         says "nobody saw that the answer changed"];
@@ -726,6 +784,8 @@ carrick_wire::mistakes! {
     MemoryNeverRunsOut => ["carrick-ladder who_listens_can_take_something_away" says "it had no memory"] only_on "x86_64";
     /// Whoever listens says that a child was killed, and it goes on.
     NobodyIsKilled => ["carrick-ladder who_listens_can_take_something_away" says "it was killed"] only_on "x86_64";
+    /// A child is killed, its container ends because of that, and whoever killed it can't say so any more. Then nobody was killed.
+    ACutKillTookNothing => ["carrick-ladder a_container_may_end_before_whoever_kills_says_so" says "it was killed"] only_on "x86_64";
     /// Whoever listens lets the call through that he has to refuse.
     NobodyIsRefused => ["carrick-ladder who_listens_can_refuse_a_call" says "it was refused"] only_on "x86_64";
     /// Whoever listens keeps a program's input to himself. It finds the null device, and says something else than its record.
@@ -782,6 +842,9 @@ carrick_wire::mistakes! {
     /// A case that says something else as process 1 is asked as a child, and compared with what process 1 has said.
     ProcessOneIsNothingSpecial => ["carrick-ladder directly::tests::a_case_has_a_container_if_its_answer_depends_on_one"
         says "it asks about process 1"];
+    /// Somebody starts one of our programs on their own machine's Linux, maybe as root, and nobody asks whether it may run there.
+    AnybodyStartsAProgram => ["carrick-ladder directly::tests::away_from_github_nobody_gets_a_program_to_start"
+        says "somebody may start"];
     /// A case that asks what it finds at its start is never asked without an `execve` before it.
     NobodyAsksWithoutAnExecve => ["carrick-ladder directly::tests::who_asks_about_its_start_is_asked_without_an_execve_too"
         says "nobody asks about its start"];

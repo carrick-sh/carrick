@@ -1,0 +1,37 @@
+{
+  "program": "waitsiblingsigchld",
+  "arch": "x86_64",
+  "program_sha256": "1fb2f8162035eb38805a8f7127c4e65c6e3634feb2e45381451cb42898a5ce61",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 109,
+  "stdout_sha256": "9b8ca7bfeb1e4d8c47029f6e4fdfa7e9bbbd00bb77227b4957bfd920b2c51d1f",
+  "stdout": "wait4(A) while sibling B exits\n  wait_a_eq_a 1\n  status_a 11\n  wait_b_eq_b 1\n  status_b 22\n  still_waiting 1\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "a2a5a8d53b1ec0b69dac6f1f0d411a619b49fb9d705e0477b5df7f325f863687",
+    "noticed": [
+      0,
+      1,
+      3,
+      9,
+      24,
+      39,
+      56,
+      61,
+      186,
+      257,
+      293
+    ],
+    "unnoticed": []
+  }
+}

@@ -4,19 +4,25 @@
 //! Where two CPUs meet, the second one acts at a certain place in the first one's call. So each meeting happens in every run.
 use carrick_arch::{PAGE, Pages};
 use carrick_kernel::{
-    StreamEnd,
-    pipe::{Begins, End, Moved, Pipes, Reader, Writer},
+    StreamEnd, finishes,
+    lookout::{self, Times},
+    pipe::{Awaits, Begins, Counts, End, Moved, Pipes, Reader, Seen, Writer},
 };
 use carrick_ladder::{
     alone::alone,
     barrier::Barrier,
     fake_cpu::{Fake, Setup},
-    one_each::{Place, own_errands},
+    one_each::{NOTHING_TO_FINISH, Place, own_errands},
 };
-use carrick_mem::{Space, Tally, Transfer, UserRange};
-use carrick_sync::{Alerts, At, Current, SizeL, Top, Until};
+use carrick_mem::{STEPS_OF_A_LOOK, Space, Tally, Transfer, UserRange};
+use carrick_sync::{
+    A_PORTION, Alerts, At, Current, ObjectL, SizeL, Top, Until, Watch, WatchSet, Watched,
+    wait_any_of,
+};
 use carrick_wire::{Count, Racy};
 use std::{
+    iter,
+    pin::Pin,
     sync::{
         Arc, LazyLock, Mutex,
         atomic::{AtomicU32, Ordering::SeqCst},
@@ -115,6 +121,15 @@ impl<'a> Program<'a, '_> {
         assert!(slept, "it never fell asleep");
         done
     }
+    fn news(&mut self) -> [Times; 2] {
+        let Ends { reader, writer } = self.ends();
+        [reader.look(self.at).news, writer.look(self.at).news]
+    }
+    fn has_room_for(&mut self, pages: usize) {
+        let pipe = self.ends().reader;
+        let done = pipe.pipe().set_room(self.at, self.me, Pages(pages));
+        assert!(done.is_ok(), "what is in it fits, and there is memory")
+    }
     /// How many pages are in it.
     fn pages(&mut self) -> usize {
         let pipe = self.ends().reader;
@@ -123,6 +138,25 @@ impl<'a> Program<'a, '_> {
         assert_eq!(says, has, "it has as many as it says");
         has
     }
+}
+/// What both sides know of.
+struct News([Times; 2]);
+impl News {
+    /// There was some since the last time for `whom`, and for nobody else.
+    #[track_caller]
+    fn since(&mut self, program: &mut Program, about: &str, whom: Option<Side>) {
+        let now = program.news();
+        for (nth, side) in [Side::Readers, Side::Writers].into_iter().enumerate() {
+            let some = now[nth] > self.0[nth];
+            assert_eq!(some, whom == Some(side), "{about}: news for the {side:?}")
+        }
+        self.0 = now
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Side {
+    Readers,
+    Writers,
 }
 /// Two come to it, each from another CPU.
 fn meet(at: &Barrier) {
@@ -213,6 +247,22 @@ fn whoever_comes_to_the_front_looks() {
         }
     })
 }
+/// Whoever has nothing to finish pays for that with one look before it sleeps. `a_futex_wait_looks_once` of the Linux part is the other one.
+#[test]
+fn a_reader_with_nothing_to_finish_looks_once() {
+    let sleeps = Barrier::new();
+    on("a_reader_with_nothing_to_finish_looks_once", 2, |program| {
+        if program.cpu == 0 {
+            let reads = |program: &mut Program| program.reads(Begins::New, FULL);
+            let bytes = program.falls_asleep(|| meet(&sleeps), reads);
+            assert_eq!(bytes, b"a");
+            assert_eq!(Fake::before_it_left(), NOTHING_TO_FINISH)
+        } else {
+            meet(&sleeps);
+            program.writes(Begins::New, b'a', 1)
+        }
+    })
+}
 /// Two pages should go in, and the program has only the first. The reader that sleeps gets that one.
 #[test]
 fn a_fault_in_the_middle_wakes_the_reader() {
@@ -293,4 +343,120 @@ fn a_reader_that_goes_on_lines_up() {
         },
         |_| (),
     )
+}
+
+/// What real Linux tells a program that hears of edges only: `epoll_edges`. Each write is news, also if nobody has read the last one. That there
+/// is room is news once a full pipe has some again, and whenever somebody sets its size.
+#[test]
+fn a_pipe_says_how_often_there_was_news() {
+    on("a_pipe_says_how_often_there_was_news", 1, |program| {
+        let [readers, writers] = [Side::Readers, Side::Writers].map(Some);
+        let mut news = News(program.news());
+        program.writes(Begins::New, b'a', 8);
+        news.since(program, "somebody writes", readers);
+        program.writes(Begins::New, b'a', 8);
+        news.since(program, "somebody writes once more", readers);
+        program.reads(Begins::New, 4);
+        news.since(program, "a part is read, and there was room before", None);
+        program.reads(Begins::New, 100);
+        news.since(program, "all is read, and there was room before", None);
+        program.writes(Begins::New, b'a', FULL);
+        news.since(program, "it's full", readers);
+        program.reads(Begins::New, 1);
+        news.since(program, "a byte is read, and no page is free", None);
+        program.reads(Begins::New, PAGE);
+        news.since(program, "a page is free again", writers);
+        program.reads(Begins::New, FULL);
+        news.since(program, "it's empty", None);
+        program.has_room_for(32);
+        news.since(program, "it's larger, and had room", writers);
+        program.has_room_for(32);
+        news.since(program, "it has the same size once more", writers);
+        program.has_room_for(1);
+        news.since(program, "it's smaller, and has room", writers);
+        program.writes(Begins::New, b'a', PAGE);
+        news.since(program, "one page is full", readers);
+        program.has_room_for(1);
+        news.since(program, "it has the same size, and is full", None);
+        program.has_room_for(2);
+        news.since(program, "it was full, and is larger", writers);
+        program.reads(Begins::New, PAGE);
+        news.since(program, "it's empty again", None);
+        let Ends { reader, writer } = program.ends();
+        writer.close(&mut program.at.lend());
+        news.since(program, "nobody writes any more", readers);
+        reader.close(&mut program.at.lend());
+        news.since(program, "nobody reads any more", writers)
+    })
+}
+/// So many lines of one `poll`, all for the same pipe.
+struct Lines<'a>(Pin<Box<[Watch<'a, Seen, ObjectL, Fake>]>>);
+impl WatchSet<Fake> for Lines<'_> {
+    fn nth(&self, n: usize) -> Option<Pin<&dyn Watched<Fake>>> {
+        let one = self.0.as_ref().get_ref().get(n)?;
+        // SAFETY: the box is pinned, and so is each one in it.
+        Some(unsafe { Pin::new_unchecked(one) })
+    }
+}
+/// Somebody waits for a pipe with 1,000 lines, and a byte comes. Whoever writes it looks at all of them, and has the lock for a portion at a
+/// time: 1,000 lines are 15 holds more. If one portion is enough, a byte costs what it costs while nobody waits.
+#[test]
+fn a_byte_with_a_long_list_takes_short_holds() {
+    /// A turn, a page, and what each side sees.
+    const A_BYTE: u64 = 6;
+    let asleep = Barrier::new();
+    on("a_byte_with_a_long_list_takes_short_holds", 2, |program| {
+        for (counts, lines, more) in [
+            (Counts::All, 1, 0),
+            (Counts::All, A_PORTION, 0),
+            (Counts::All, 1_000, 15),
+            // A byte is nothing for these, and all of them stay.
+            (Counts::TheEnd, 1_000, 15),
+        ] {
+            if program.cpu == 0 {
+                meet(&asleep);
+                let Ends { reader, .. } = program.ends();
+                let awaits = Awaits::new(counts, lookout::Awaits::Something);
+                let one = || reader.watch(program.me, awaits);
+                let all = Lines(Box::into_pin(iter::repeat_with(one).take(lines).collect()));
+                let until = FOREVER;
+                // It stands in all the queues, and stays there until the byte is written. Otherwise the first portion would wake it, and it
+                // could take its other lines away before anybody looks at them.
+                let stays = || {
+                    meet(&asleep);
+                    meet(&asleep)
+                };
+                let won = program.falls_asleep(stays, |program| {
+                    wait_any_of(program.at, program.me, &all, until)
+                });
+                assert!(won.is_ok(), "one of them has it");
+                drop(all);
+                meet(&asleep)
+            } else {
+                let mut writes = || {
+                    // Its own errands would count too, at the first pause.
+                    own_errands(&mut program.at.lend());
+                    let writes = || program.writes(Begins::New, b'a', 1);
+                    let (((), longest), holds) = Fake::holds_of(|| Fake::longest_hold(writes));
+                    program.reads(Begins::New, FULL);
+                    (holds, longest)
+                };
+                writes();
+                assert_eq!(writes().0, A_BYTE, "holds of a byte that nobody waits for");
+                meet(&asleep);
+                meet(&asleep);
+                let (holds, longest) = writes();
+                meet(&asleep);
+                assert_eq!(holds, A_BYTE + more, "holds with {lines} lines");
+                let looks = u64::from(STEPS_OF_A_LOOK) * lines.min(A_PORTION) as u64;
+                assert_eq!(longest, looks, "steps in one hold with {lines} lines");
+                if counts == Counts::TheEnd {
+                    let writer = program.ends().writer;
+                    writer.close(&mut program.at.lend());
+                    finishes::<Fake>(&mut program.at.lend())
+                }
+                meet(&asleep)
+            }
+        }
+    })
 }

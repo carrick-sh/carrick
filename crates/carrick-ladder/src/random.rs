@@ -10,7 +10,7 @@ use crate::programs::TargetArch;
 #[cfg(target_os = "linux")]
 use crate::{
     programs::{self, ProgramKind, Spec},
-    run::{image_of, runs, watched},
+    run::{ANSWERS, image_of, runs, watched},
 };
 #[cfg(target_os = "linux")]
 use carrick::{End, How, Machine, Stdin, Stdio, System};
@@ -23,8 +23,7 @@ use std::{
     fs,
     io::{Read, Write},
     os::unix::process::{CommandExt, ExitStatusExt},
-    path::PathBuf,
-    process::{Command, Stdio as OsStdio},
+    process::Stdio as OsStdio,
     sync::{Arc, mpsc},
     thread,
     time::{Duration, Instant},
@@ -1670,11 +1669,16 @@ pub fn classify_diff(
     }
 }
 
+/// The program that makes the calls of a sequence.
+#[cfg(target_os = "linux")]
+pub const PLAY: Spec = Spec {
+    name: "play",
+    kind: ProgramKind::Linux,
+};
 #[cfg(target_os = "linux")]
 pub struct PlayRunner {
     arch: TargetArch,
     image: carrick_linux::Image,
-    native_path: PathBuf,
     machine: Option<Machine>,
     kernel: Vec<u8>,
 }
@@ -1803,19 +1807,15 @@ impl PlayRunner {
 
     fn without_machine(kernel: Vec<u8>) -> Result<PlayRunner, String> {
         let arch = TargetArch::host().ok_or_else(|| "unsupported host arch".to_owned())?;
-        let spec = Spec {
-            name: "play",
-            kind: ProgramKind::Linux,
-        };
-        let native_path = programs::committed_path(&spec, arch);
-        let elf_bytes = programs::committed_bytes(&spec, arch)
+        // Without real Linux there is nothing to compare with.
+        programs::starts_here(&PLAY, arch).map_err(|why| why.to_string())?;
+        let elf_bytes = programs::committed_bytes(&PLAY, arch)
             .map_err(|e| format!("read committed play binary: {e}"))?;
 
         let image = image_of(vec![runs("play", elf_bytes)]);
         Ok(PlayRunner {
             arch,
             image,
-            native_path,
             machine: None,
             kernel,
         })
@@ -1840,7 +1840,8 @@ impl PlayRunner {
 
     fn run_native_once(&self, input: &[u8]) -> Result<RunOutcome, String> {
         const RLIMIT_NOFILE: i32 = 7;
-        let mut cmd = Command::new(&self.native_path);
+        let cmd = programs::starts_here(&PLAY, self.arch);
+        let mut cmd = cmd.map_err(|why| why.to_string())?;
         cmd.stdin(OsStdio::piped())
             .stdout(OsStdio::piped())
             .stderr(OsStdio::null());
@@ -2034,7 +2035,13 @@ impl PlayRunner {
                         return Err("carrick waiter thread disconnected".to_owned());
                     }
                     Err(mpsc::TryRecvError::Empty) => {
-                        let _ = running.kill();
+                        let killed = running.kill(ANSWERS.time());
+                        // Or whoever waits for the program would never hear anything.
+                        if killed.is_err()
+                            && let Some(m) = &self.machine
+                        {
+                            let _ = m.give_up(ANSWERS.time());
+                        }
                         let res = end_rx
                             .recv()
                             .map_err(|_| "carrick waiter disconnected after kill".to_owned())?;
@@ -2060,7 +2067,7 @@ impl PlayRunner {
 
             if Instant::now() >= safety_deadline {
                 if let Some(m) = self.machine.take() {
-                    let _ = m.give_up();
+                    let _ = m.give_up(ANSWERS.time());
                 }
                 let _ = waiter.join();
                 let _ = reader.join();
@@ -2075,7 +2082,7 @@ impl PlayRunner {
 impl Drop for PlayRunner {
     fn drop(&mut self) {
         if let Some(m) = self.machine.take() {
-            let _ = m.shutdown(Duration::from_secs(2));
+            let _ = m.shutdown(Duration::from_secs(2), ANSWERS.time());
         }
     }
 }

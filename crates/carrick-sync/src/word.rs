@@ -1,7 +1,8 @@
 //! The thread's word: the only record of whether it sleeps, and of how its wait ends.
 use crate::{
-    At, AtomU64, Drain, Errand, Level, MaySleep, Owed, Platform, Slot, Spin, State, Ticks, check,
-    drain::{nothing_woken, queue_woken},
+    At, AtomU64, ChangeL, Drain, Errand, Level, MaySleep, Owed, Platform, Slot, Spin, State, Ticks,
+    check,
+    drain::{Next, Sleeps, nothing_is_left, nothing_woken, queue_woken},
     list::Place,
     order, wrong,
 };
@@ -9,7 +10,7 @@ use core::{
     cell::Cell,
     fmt,
     marker::PhantomData,
-    ptr::NonNull,
+    ptr::{self, NonNull},
     sync::atomic::Ordering::{self, AcqRel, Acquire, Relaxed, Release},
 };
 
@@ -181,9 +182,21 @@ pub(crate) trait Look {
     /// # Safety
     /// Every CPU is idle, and somebody waits here.
     unsafe fn look(&self, at: &mut At<'_, Drain>, out: &mut dyn fmt::Write) -> Waits;
+    /// The place that the same wait joined before this one.
+    ///
     /// # Safety
     /// As above.
     unsafe fn also(&self) -> Option<NonNull<dyn Look>>;
+    /// Leaves its queue, and keeps what it has got. True if there is something.
+    ///
+    /// # Safety
+    /// It's pinned, and the caller is its thread.
+    unsafe fn leave(&self, at: &mut At<'_, ChangeL>) -> bool;
+    /// From now on no wait has this place, and any may join it. Says which one the wait had joined before.
+    ///
+    /// # Safety
+    /// The caller is its thread, and it's in no queue.
+    unsafe fn is_free(&self) -> Option<NonNull<dyn Look>>;
 }
 
 /// What `carrick-sync` keeps for each thread.
@@ -193,7 +206,8 @@ pub struct Word<P: Platform> {
     /// that a pointer to it is a pointer to the word.
     errand: Errand,
     word: P::U64,
-    /// Where the thread waits now. Only the thread changes it, and only the idle check reads it.
+    /// Where the thread waits now: the last place that it has joined, and each leads to the one before. Only the thread changes it, and only
+    /// the idle check reads it besides.
     places: P::Cell<Option<NonNull<dyn Look>>>,
     seat: P::Seat,
 }
@@ -300,7 +314,7 @@ impl<P: Platform> Word<P> {
                 if here == Waits::Overlooked || wrong!(TheLastPlaceDecides) {
                     all = here
                 }
-                next = place.as_ref().also();
+                next = place.as_ref().also().filter(|_| !wrong!(OnePlaceIsNamed));
             }
             if next.is_some() {
                 say(out, ", or ");
@@ -323,8 +337,16 @@ impl<P: Platform> Word<P> {
         }
     }
 
-    /// Running -> Arming. Refused if an accepted alert is already posted.
+    /// Running -> Arming, as a wait begins. Refused if an accepted alert is already posted.
     pub(crate) fn arm(&self, accept: Alerts) -> Result<(), Alerts> {
+        check(
+            self.last().is_none(),
+            "I6: a thread begins a wait, and still has a place of an earlier one",
+        );
+        self.arm_again(accept)
+    }
+    /// The same for a wait that goes on in the places that it has.
+    pub(crate) fn arm_again(&self, accept: Alerts) -> Result<(), Alerts> {
         #[cfg(carrick_planted)]
         if wrong!(ArmChecksFirst) {
             let due = Bits(self.word.load(Relaxed)).alerts().both(accept);
@@ -505,17 +527,50 @@ impl<P: Platform> Word<P> {
         unsafe { P::queue(&raw const (*errand.cast::<Self>().as_ptr()).seat, at) }
     }
 
-    /// This thread is about to wait in this place too.
-    pub(crate) fn remember<T: State, L: Spin>(&self, place: &Place<T, L, P>) {
+    /// This thread is about to wait in this place too. If its wait has the place already, the kernel stops, whether it still stands in the
+    /// queue or has been granted meanwhile. So this comes before anything else is done with the place.
+    ///
+    /// # Safety
+    /// The place stays where it is until [`left`](Word::left).
+    pub(crate) unsafe fn joins<T: State, L: Spin>(&self, place: &Place<T, L, P>) {
         let look: NonNull<dyn Look> = NonNull::from(place);
-        // SAFETY: only this thread changes its places, and this one is in no queue yet.
-        unsafe {
-            let also = self.places.with(|p| (*p).replace(look));
-            place.inner(|i| i.also = also)
+        // SAFETY: only this thread changes its places.
+        let before = self.places.with(|p| unsafe { (*p).replace(look) });
+        place.is_joined(before)
+    }
+    /// The place that this wait has joined last, of those that it hasn't left.
+    pub(crate) fn last(&self) -> Option<NonNull<dyn Look>> {
+        // SAFETY: only this thread changes it.
+        self.places.with(|p| unsafe { *p })
+    }
+    /// This thread has left the queue of the place that it has joined last, or never stood in it. So the place may go away.
+    ///
+    /// # Safety
+    /// That's true, and the place is there.
+    pub(crate) unsafe fn left(&self, place: NonNull<dyn Look>) {
+        // SAFETY: the caller's.
+        let before = unsafe { place.as_ref().is_free() };
+        if before.is_none() && wrong!(OldPlacesStay) {
+            return;
         }
+        check(
+            self.last()
+                .is_some_and(|last| ptr::addr_eq(last.as_ptr(), place.as_ptr())),
+            "I6: a wait leaves its places in another order than it joined them",
+        );
+        // SAFETY: as in `last`.
+        self.places.with(|p| unsafe { *p = before })
     }
 
-    pub(crate) fn sleep<H: MaySleep>(&self, at: &mut At<'_, H>) {
+    pub(crate) fn sleep<H: MaySleep>(&self, at: &mut At<'_, H>, sleeps: Sleeps<H>) {
+        #[cfg(carrick_planted)]
+        let still_waited = self.waiting();
+        nothing_is_left::<H, P>(at, sleeps, &|| self.after_a_part());
+        #[cfg(carrick_planted)]
+        if still_waited && wrong!(ADoorForgetsTheWake) {
+            // It doesn't matter what the old one was.
+            let (Ok(_) | Err(_)) = Self::update(&self.word, Relaxed, |b| Some(b.to(Phase::Arming)));
+        }
         nothing_woken::<P>();
         let this: *const Self = self;
         // SAFETY: a `Current` led here, so the word is the running thread's. Whoever claims it after
@@ -523,12 +578,18 @@ impl<P: Platform> Word<P> {
         unsafe { P::switch_away(&self.seat, at, move || Self::park(this)) };
     }
 
+    /// This thread finishes something before it sleeps. Is its wait over meanwhile?
+    fn after_a_part(&self) -> Next {
+        let now = Bits(self.word.load(Relaxed));
+        let is_killed = now.alerts().both(Alerts::KILLS).any() && !wrong!(AKilledOneStops);
+        if now.waiting() || is_killed {
+            Next::APart
+        } else {
+            Next::ItsCall
+        }
+    }
     /// Woken -> Running. Says who won, and the alerts that were due.
     pub(crate) fn disarm(&self) -> (Source, Alerts) {
-        if !wrong!(OldPlacesStay) {
-            // SAFETY: only this thread changes it.
-            self.places.with(|p| unsafe { *p = None });
-        }
         // Acquire: what the poster of the alerts did before.
         let (Ok(old) | Err(old)) = Self::update(&self.word, order!(Acquire, DisarmRelaxed), |b| {
             check(
@@ -550,6 +611,12 @@ impl<P: Platform> Word<P> {
     /// in `Phase::Woken` and reports `false` (runnable).
     pub fn is_waiting(&self) -> bool {
         self.waiting()
+    }
+    /// As [`is_waiting`](Self::is_waiting), with the alerts that end this wait, or `None` if it isn't in one. Both come from the same load, so
+    /// they always belong together.
+    pub fn hears_in_its_wait(&self) -> Option<Alerts> {
+        let now = Bits(self.word.load(Relaxed));
+        now.waiting().then(|| now.accept())
     }
 }
 

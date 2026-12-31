@@ -18,15 +18,35 @@ use std::{boxed::Box, cell::Cell};
 #[path = "../../src/descriptors.rs"]
 #[expect(dead_code, reason = "the scenarios only open, close, look up and copy")]
 mod descriptors;
-use around::{linux, node, pipe, signal};
+use super::{bells::bell, counters::counter, news};
+use around::{epoll, node, pidfd, pipe, signal};
 #[cfg(carrick_planted)]
 use node::Attr;
 
 /// What `descriptors.rs` takes from its own crate, as far as it's named there.
 mod around {
-    pub(super) mod linux {
-        pub(in super::super) enum Early {
-            Unwritten,
+    pub(super) mod epoll {
+        use carrick_linux_abi::PollEvents;
+        use carrick_mem::Sys;
+        use carrick_sync::{At, Drain, Level};
+        use std::marker::PhantomData;
+        /// Nobody makes one here.
+        pub(in super::super) struct Set<S: Sys>(PhantomData<fn() -> S>);
+        impl<S: Sys> Set<S> {
+            pub(in super::super) fn look<H: Level>(&self, _: &mut At<'_, H>) -> PollEvents {
+                PollEvents::NONE
+            }
+            pub(in super::super) fn close(&self, _: &mut At<'_, Drain>) {}
+        }
+        /// Nobody watches a file here.
+        pub(in super::super) struct Watchers<S: Sys>(PhantomData<fn() -> S>);
+        impl<S: Sys> Default for Watchers<S> {
+            fn default() -> Self {
+                Watchers(PhantomData)
+            }
+        }
+        impl<S: Sys> Watchers<S> {
+            pub(in super::super) fn close(&self, _: &mut At<'_, Drain>) {}
         }
     }
     pub(super) mod node {
@@ -41,22 +61,7 @@ mod around {
     }
     pub(super) mod signal {
         pub(in super::super) use super::super::super::signal::until_a_signal;
-        use super::linux::Early;
-        use carrick_sync::{Ended, Until};
-        pub(in super::super) enum NotYet {
-            Ended(#[expect(dead_code, reason = "nobody polls")] Ended),
-            Early(Early),
-        }
-        impl From<Ended> for NotYet {
-            fn from(why: Ended) -> Self {
-                NotYet::Ended(why)
-            }
-        }
-        impl From<Early> for NotYet {
-            fn from(why: Early) -> Self {
-                NotYet::Early(why)
-            }
-        }
+        use carrick_sync::Until;
         /// Nobody makes one here.
         pub(in super::super) struct Fatal(Until);
         impl Fatal {
@@ -65,11 +70,24 @@ mod around {
             }
         }
     }
+    pub(super) mod pidfd {
+        use carrick_linux_abi::PollEvents;
+        use carrick_mem::Sys;
+        use carrick_sync::{At, Level};
+        use std::marker::PhantomData;
+        /// Nobody opens one here.
+        pub(in super::super) struct Somebody<S: Sys>(PhantomData<fn() -> S>);
+        impl<S: Sys> Somebody<S> {
+            pub(in super::super) fn look<H: Level>(&self, _: &mut At<'_, H>) -> PollEvents {
+                PollEvents::NONE
+            }
+        }
+    }
     pub(super) mod pipe {
         use super::super::IS_CLOSED;
         use carrick_linux_abi::{PollEvent, PollEvents};
         use carrick_mem::Sys;
-        use carrick_sync::{At, Current, Drain, Ended, Level, Top, Until};
+        use carrick_sync::{At, Drain, Level};
         use std::marker::PhantomData;
 
         pub(in super::super) struct PipeId(pub(in super::super) u64);
@@ -86,15 +104,6 @@ mod around {
             }
             pub(in super::super) fn look<H: Level>(&self, _: &mut At<'_, H>) -> PollEvents {
                 PollEvent::IN.into()
-            }
-            pub(in super::super) fn polls(
-                &self,
-                at: &mut At<'_, Top>,
-                _: &Current<'_, S>,
-                _: PollEvents,
-                _: Until,
-            ) -> Result<PollEvents, Ended> {
-                Ok(self.look(at))
             }
             pub(in super::super) fn close(&self, _: &mut At<'_, Drain>) {
                 let mut closed = IS_CLOSED.get();

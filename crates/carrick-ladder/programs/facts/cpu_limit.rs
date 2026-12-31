@@ -4,11 +4,19 @@ pub const PROGRAM: Program = Program::manual(
     "cpu_limit",
     &[
         Facts {
-            due: Due::With(Slice(5)),
+            due: Due::Later {
+                slice: Slice(5),
+                until: Until::AProgramNeedsIt,
+                why: "it asks for `RLIMIT_CPU` (#5692)",
+            },
             ..Facts::of(Case::plain("cpu_limit"))
         },
         Facts {
-            due: Due::With(Slice(5)),
+            due: Due::Later {
+                slice: Slice(5),
+                until: Until::AProgramNeedsIt,
+                why: "it asks for `RLIMIT_CPU` (#5692)",
+            },
             ..Facts::of(Case {
                 name: "cpu_limit-keeps",
                 args: &["keeps"],
@@ -16,7 +24,11 @@ pub const PROGRAM: Program = Program::manual(
             })
         },
         Facts {
-            due: Due::With(Slice(5)),
+            due: Due::Later {
+                slice: Slice(5),
+                until: Until::AProgramNeedsIt,
+                why: "it asks for `RLIMIT_CPU` (#5692)",
+            },
             ..Facts::of(Case {
                 name: "cpu_limit-threads",
                 args: &["threads"],

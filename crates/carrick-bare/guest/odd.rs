@@ -68,7 +68,7 @@ fn run(regs: &mut Regs) -> Trap {
     loop {
         A::cpu().pending.swap(0, SeqCst);
         A::alarm(Some(Ticks(A::now().0 + WAITS)));
-        let trap = A::enter_user(regs);
+        let trap = A::enter_user(regs).trap;
         if trap != Trap::Pending {
             A::alarm(None);
             return trap;

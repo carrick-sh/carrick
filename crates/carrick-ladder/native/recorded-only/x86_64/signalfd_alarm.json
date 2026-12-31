@@ -1,0 +1,40 @@
+{
+  "program": "signalfd_alarm",
+  "arch": "x86_64",
+  "program_sha256": "3c59ab7dbb5fad1a81815d07b63baa32567ee83ed4099d2c2cde442868d6b9ab",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 694,
+  "stdout_sha256": "d38dceff29adaffa99160629195deb49775e5d140b4ede5c5a41ebfe998b7bea",
+  "stdout": "SIGALRM has a handler\n  it reads 14\n    the timer goes on 1\n  three in a row, a millisecond apart\n    it reads 14\n    it reads 14\n    it reads 14\nSIGALRM is ignored\n  it reads 14\n    the timer goes on 1\n  three in a row, a millisecond apart\n    it reads 14\n    it reads 14\n    it reads 14\npoll sees that it's there\n  so many are ready 1\n    the timer goes on 0\n  now somebody reads it\n    it reads 14\n    the timer goes on 1\nSIGALRM is ignored as it comes, and nobody holds it back\n    the timer goes on 0\n  one comes for this thread alone, and somebody reads it\n    it reads 14\n    the timer goes on 0\n  one comes for the process, and somebody reads it\n    it reads 14\n    the timer goes on 1\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "278068f48085c9380574930bdb0c26f28a34b22f7e3bfe4baa7b39cb3f244eb4",
+    "noticed": [
+      0,
+      1,
+      13,
+      14,
+      24,
+      36,
+      38,
+      39,
+      62,
+      186,
+      200,
+      228,
+      271,
+      289
+    ],
+    "unnoticed": []
+  }
+}

@@ -807,10 +807,60 @@ fn with_threads() {
     ended(zchild, 0);
 }
 
+fn writev_ro() {
+    const WRITEV: u64 = number(20, 66);
+    const O_WRONLY: u64 = 1;
+    const O_RDWR: u64 = 2;
+
+    let buf = *b"x";
+    let valid_iov: [[u64; 2]; 1] = [[buf.as_ptr() as u64, 1]];
+    let bad_piece_iov: [[u64; 2]; 1] = [[NOWHERE, 1]];
+
+    let probe = |label: &[u8], flags: u64| {
+        title(label);
+        let fd = open(c"/proc/self/stat", flags);
+        if fd < 0 {
+            say(b"  open ", fd);
+            return;
+        }
+        let fd = fd as u64;
+        say(b"  open_ok ", 1);
+        say(b"  write valid ", call(WRITE, [fd, buf.as_ptr() as u64, 1]));
+        say(b"  write bad_buf ", call(WRITE, [fd, NOWHERE, 1]));
+        say(
+            b"  writev valid ",
+            call(WRITEV, [fd, valid_iov.as_ptr() as u64, 1]),
+        );
+        say(b"  writev bad_iov ", call(WRITEV, [fd, NOWHERE, 1]));
+        say(
+            b"  writev bad_piece ",
+            call(WRITEV, [fd, bad_piece_iov.as_ptr() as u64, 1]),
+        );
+        say(
+            b"  writev zero_cnt ",
+            call(WRITEV, [fd, valid_iov.as_ptr() as u64, 0]),
+        );
+        say(
+            b"  writev neg_cnt ",
+            call(WRITEV, [fd, valid_iov.as_ptr() as u64, (-1i64) as u64]),
+        );
+        say(
+            b"  writev huge_cnt ",
+            call(WRITEV, [fd, valid_iov.as_ptr() as u64, 1025]),
+        );
+        must(call(CLOSE, [fd]));
+    };
+
+    probe(b"O_RDONLY /proc/self/stat", 0);
+    probe(b"O_WRONLY /proc/self/stat", O_WRONLY);
+    probe(b"O_RDWR /proc/self/stat", O_RDWR);
+}
+
 fn main(start: Start) {
     match start.part {
         b"" => single_process(),
         b"threads" => with_threads(),
+        b"writev" => writev_ro(),
         _ => no_such_part(),
     }
 }

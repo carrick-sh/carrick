@@ -13,4 +13,13 @@ pub(super) const ROWS: &[TestSpec] = &[
     in_all("one_who_goes_late_keeps_one_waiting_who_wants_to_be_alone"),
     in_all("an_abandoned_thread_leaves_nothing"),
     in_all("a_thread_without_memory_leaves_nothing"),
+    in_all("a_hidden_thread_goes_after_the_last_one"),
+    in_all("a_hidden_thread_and_a_kill_after_the_last_farewell"),
+    in_all("a_kill_ends_a_hidden_thread_that_works"),
+    in_all("nobody_counts_a_hidden_thread"),
+    in_all("an_exec_ends_a_hidden_thread"),
+    in_all("a_child_has_no_hidden_thread"),
+    in_all("two_threads_want_the_first_hidden_one"),
+    in_all("a_hidden_thread_without_memory_never_was"),
+    in_all("a_hidden_thread_comes_and_goes_2000_times"),
 ];

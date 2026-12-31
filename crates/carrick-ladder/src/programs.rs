@@ -5,9 +5,12 @@
 //! `programs/std`.
 
 use crate::{
+    directly,
     early::{self, Image},
-    facts, forms,
+    facts::{self, Container},
+    forms,
     images::Official,
+    native::say_now,
     times::HUGE_FROM,
     toy::MAX_CODE,
 };
@@ -15,8 +18,8 @@ use carrick_linux_abi::Call;
 use carrick_wire::wrong;
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeSet,
-    fs, io,
+    collections::{BTreeMap, BTreeSet},
+    fmt, fs, io,
     path::{Path, PathBuf},
     process::Command,
     sync::LazyLock,
@@ -479,10 +482,19 @@ pub fn brought(name: &str, arch: TargetArch) -> io::Result<(bool, Vec<u8>)> {
         None => Ok((true, committed_bytes(named(name), arch)?)),
     }
 }
+static BY_NAME: LazyLock<BTreeMap<&'static str, &'static Spec>> = LazyLock::new(|| {
+    let mut map = BTreeMap::new();
+    for spec in all().chain(early::all()) {
+        map.entry(spec.name).or_insert(spec);
+    }
+    map
+});
 /// The committed program with this name.
 pub fn named(name: &str) -> &'static Spec {
-    let found = all().chain(early::all()).find(|spec| spec.name == name);
-    found.unwrap_or_else(|| panic!("no program is called {name}"))
+    BY_NAME
+        .get(name)
+        .copied()
+        .unwrap_or_else(|| panic!("no program is called {name}"))
 }
 
 /// How often a timed program does what it does.
@@ -522,6 +534,8 @@ pub struct Timed {
     pub beside: Option<Beside>,
     /// What its threads want of each other, and only `contended` and `trees` hear of that.
     pub threads: Option<InTheWay>,
+    /// What it waits for in each round, and only `events` hears of that.
+    pub events: Option<Events>,
     pub starts: Starts,
     pub finds: Finds,
     pub limit: Limit,
@@ -726,6 +740,45 @@ impl InTheWay {
         }
     }
 }
+/// What a program waits for, again and again: `programs/events.rs`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Events {
+    /// A signal with a handler, to and fro between two processes.
+    Signals,
+    /// An eventfd in a set, to and fro between two threads.
+    ASet,
+    /// A timer with a descriptor.
+    ATimer,
+    /// Nothing: it computes, and a signal comes for each millisecond of that.
+    CpuTime,
+    /// Its own sleep, and another thread computes on the same CPU. The program ties both to that one, by sched_setaffinity(2). So they share it in
+    /// Docker as on carrick, and nobody compares who puts a thread on which CPU.
+    BesideWork,
+    /// The same, but the other thread only looks at a word again and again, so none of its registers ever changes.
+    BesideLooks,
+    /// The same with a sleep of 200 us. For so long the other thread has turned in its circle when somebody wakes (#5745).
+    LongBesideLooks,
+}
+impl Events {
+    /// All in one argument, with the rounds.
+    fn word(self, rounds: &str) -> String {
+        let what = match self {
+            Events::Signals => "signals",
+            Events::ASet => "set",
+            Events::ATimer => "timer",
+            Events::CpuTime => "cpu-time",
+            Events::BesideWork if wrong!(ASleepIsTimedAlone) => "set",
+            Events::BesideWork => "beside-work",
+            Events::BesideLooks => "beside-looks",
+            Events::LongBesideLooks => "long-beside-looks",
+        };
+        format!("{rounds} {what}")
+    }
+    /// What it writes if all has gone well.
+    pub fn says(Rounds(rounds): Rounds) -> String {
+        format!("rounds: {rounds}\neach event came as often as it should: 1\n")
+    }
+}
 /// What it runs, in Docker and on carrick.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Runs {
@@ -786,6 +839,7 @@ impl Timed {
             alone: None,
             beside: None,
             threads: None,
+            events: None,
             starts: Starts(1),
             finds: Finds::OnlyItsOwn,
             limit: Limit::TWO,
@@ -808,6 +862,7 @@ impl Timed {
             alone: None,
             beside: None,
             threads: None,
+            events: None,
             starts: Starts(1),
             finds: Finds::OnlyItsOwn,
             limit: Limit::TWO,
@@ -898,6 +953,14 @@ impl Timed {
             ..Timed::plain("phases", Some(rounds))
         }
     }
+    /// Something happens again and again, and somebody waits for it.
+    const fn events(name: &'static str, what: Events, rounds: Rounds) -> Timed {
+        Timed {
+            name,
+            events: Some(what),
+            ..Timed::plain("events", Some(rounds))
+        }
+    }
     /// How many MiB it has in use, whoever has said so.
     pub fn in_use(&self) -> u32 {
         let takes = if wrong!(NobodyKnowsWhatItTakes) {
@@ -946,14 +1009,17 @@ impl Timed {
     pub fn args(&self) -> Vec<String> {
         let rounds = self.rounds.map(|Rounds(rounds)| rounds.to_string());
         let rest = (self.pairs, self.alone, self.beside, self.threads);
-        let rounds = rounds.map(|rounds| match (self.touches, rest) {
+        let events = self.events.zip(rounds.as_deref());
+        let events = events.map(|(events, rounds)| events.word(rounds));
+        let others = |rounds: String| match (self.touches, rest) {
             (Some(touches), _) => touches.word(&rounds),
             (None, (Some(pairs), _, _, _)) => format!("{rounds} {pairs}"),
             (None, (None, Some(alone), _, _)) => format!("{rounds} {alone}"),
             (None, (None, None, Some(beside), _)) => beside.word(&rounds),
             (None, (None, None, None, Some(threads))) => threads.word(&rounds),
             (None, (None, None, None, None)) => rounds,
-        });
+        };
+        let rounds = events.or_else(|| rounds.map(others));
         let brings = match self.runs {
             Runs::Ours { brings, .. } => brings,
             Runs::Line(..) => &[],
@@ -1001,7 +1067,23 @@ pub fn forks_says(rounds: u32, memory: Memory) -> String {
         read.unwrap_or_default()
     )
 }
-/// Two of slice 1, those of slice 2, four of slice 3, and those of slice 4 at the end. In Docker each of them has to take a second at least, on every machine that we time.
+/// What slice 5 brings, each with the name of its case in `facts/events.rs`. Those that run on carrick already stand in [`TIMED`] too, and a test
+/// asks for the others as soon as theirs do.
+const EVENTS: [Timed; 7] = [
+    Timed::events("events-signals", Events::Signals, Rounds(100_000)),
+    Timed::events("events-set", Events::ASet, Rounds(150_000)),
+    Timed::events("events-timer", Events::ATimer, Rounds(80_000)),
+    Timed::events("events-cpu-time", Events::CpuTime, Rounds(2_500)),
+    // A short sleep on a CPU where another thread computes (#5745). Both are tied to it, on each side.
+    Timed::events("events-beside-work", Events::BesideWork, Rounds(25_000)),
+    Timed::events("events-beside-looks", Events::BesideLooks, Rounds(25_000)),
+    Timed::events(
+        "events-long-beside-looks",
+        Events::LongBesideLooks,
+        Rounds(8_000),
+    ),
+];
+/// Two of slice 1, those of slice 2, four of slice 3, and those of slices 4 and 5 at the end. In Docker each of them has to take a second at least, on every machine that we time.
 ///
 /// #4800 is about a fork of a program that has much memory in use, so `forks` is here with that too. Its rounds are for a fast
 /// machine whose Linux uses huge pages. Without them each fork takes 20 times as long there, and is no measure anyway:
@@ -1111,6 +1193,14 @@ pub const TIMED: &[Timed] = &[
         BeforeEach::TwoShort,
         Rounds(5_000),
     ),
+    // What slice 5 brings: programs that wait for events.
+    EVENTS[0],
+    EVENTS[1],
+    EVENTS[2],
+    EVENTS[3],
+    EVENTS[4],
+    EVENTS[5],
+    EVENTS[6],
     // And an ordinary program with four threads. On carrick each start is on a machine of its own, so each reads the file for the first time.
     // In Docker only the very first one does.
     // There are two in a turn, because one takes less than a second on some of GitHub's machines. More rounds in one start would not do:
@@ -1404,8 +1494,64 @@ fn std_dir() -> PathBuf {
     programs_dir().join("std")
 }
 
+/// Our programs that real Linux is never asked about, on no machine, and why. They have no facts that could say so.
+const NEVER_ON_LINUX: &[(&str, &str)] = &[(TAKES.name, "it takes all the memory of its machine")];
+/// What starts this program on this very machine's Linux, without a container. **Nobody else gives anybody the file of one,** so nobody starts
+/// one without this question: may it run here? Only [GitHub's machines](directly::is_possible) do that (AGENTS.md), and even there not a program
+/// that could touch its machine. Whoever hears no asks Docker, or says that nothing was checked: [`NotHere::says_so`].
+pub fn starts_here(spec: &Spec, arch: TargetArch) -> Result<Command, NotHere> {
+    if !directly::is_possible() && !wrong!(AnybodyStartsAProgram) {
+        return Err(NotHere(
+            "only GitHub's machines run a program without a container".to_owned(),
+        ));
+    }
+    if let Some((_, why)) = NEVER_ON_LINUX.iter().find(|(its, _)| *its == spec.name) {
+        return Err(NotHere(format!(
+            "{} never runs on real Linux: {why}",
+            spec.name
+        )));
+    }
+    let never = facts::cases()
+        .filter(|its| its.case.is_ours && its.case.program == spec.name)
+        .find_map(|its| {
+            its.container
+                .filter(|why| matches!(why, Container::Never(_)))
+        });
+    if let Some(why) = never {
+        return Err(NotHere(format!(
+            "{} never runs without a container: {}",
+            spec.name,
+            why.why()
+        )));
+    }
+    if spec.kind != ProgramKind::Linux {
+        return Err(NotHere(format!(
+            "Linux can't start the file of {}",
+            spec.name
+        )));
+    }
+    Ok(Command::new(committed_path(spec, arch)))
+}
+/// Why a program doesn't run on this machine's Linux.
+#[derive(Debug)]
+pub struct NotHere(String);
+impl NotHere {
+    /// For a check that needs exactly that, and is left out now. Everybody hears it at once, also of a test that is green.
+    pub fn says_so(&self, what: &str) {
+        say_now(&format!("NOT CHECKED: {what}, because {self}"))
+    }
+}
+impl fmt::Display for NotHere {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+/// The file of the starter that `on-linux` puts into an image. It asks by itself whether it may run.
+pub(crate) fn starters_file(arch: TargetArch) -> PathBuf {
+    committed_path(&RUNS_IT, arch)
+}
 /// The committed file that has it.
-pub fn committed_path(spec: &Spec, arch: TargetArch) -> PathBuf {
+fn committed_path(spec: &Spec, arch: TargetArch) -> PathBuf {
     let file = match spec.kind {
         ProgramKind::Linux => format!("{}.{}", spec.name, arch.name()),
         ProgramKind::Std(Archive(archive)) => format!("{archive}.{}.tar.xz", arch.name()),
@@ -1646,6 +1792,7 @@ fn compile(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::facts::Due;
     use std::ffi::OsStr;
 
     /// Those that no case has on a CPU where they should lack something, and those that are there twice.
@@ -1689,6 +1836,37 @@ mod tests {
             "5000 300 after-two-short",
         ];
         assert_eq!(all, want.map(|one| [one]), "what the threads are told");
+    }
+    /// Each kind writes the same in the end. So only its argument says what was timed.
+    #[test]
+    fn whoever_waits_for_events_is_told_which() {
+        let told: Vec<_> = EVENTS.iter().flat_map(Timed::args).collect();
+        let want = [
+            "100000 signals",
+            "150000 set",
+            "80000 timer",
+            "2500 cpu-time",
+            "25000 beside-work",
+            "25000 beside-looks",
+            "8000 long-beside-looks",
+        ];
+        assert_eq!(told, want, "what they are told to wait for");
+    }
+    /// Whoever brings a piece switches its case on here. Then its row has to come too, or nobody would ever compare it with Docker.
+    #[test]
+    fn whoever_waits_for_events_and_runs_is_timed() {
+        let runs = |timed: &&Timed| {
+            let mut all = crate::facts::cases();
+            let its = all.find(|facts| facts.case.name == timed.name);
+            matches!(its.expect(timed.name).due, Due::Now | Due::AlreadyIn(_))
+        };
+        let runs: Vec<_> = EVENTS.iter().filter(runs).map(|one| one.name).collect();
+        let timed = TIMED.iter().filter(|one| one.events.is_some());
+        let timed: Vec<_> = timed.map(|one| one.name).collect();
+        assert_eq!(
+            timed, runs,
+            "`TIMED` lacks an event that runs on carrick, or has one that doesn't"
+        )
     }
     /// Whoever is told of processes where threads are meant writes the same in the end, on both sides.
     #[test]

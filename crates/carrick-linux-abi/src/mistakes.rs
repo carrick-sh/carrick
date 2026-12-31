@@ -1,5 +1,24 @@
 //! What can go wrong in this crate, and who notices.
 carrick_wire::mistakes! {
+    /// A handler puts the program counter into the kernel's half. The program hears that its frame is bad, and not where it has gone.
+    NobodyGoesToTheKernelsHalf => ["carrick-linux-abi forged_x86_and_arm64_frames_are_rejected"
+        says "the program goes to 0xffff800000000000"];
+    /// A program adds 2^64 - 1 to an eventfd's number, and doesn't hear that nobody can.
+    AllOnesCanBeAdded => ["carrick-linux-abi what_is_in_an_eventfd" says "all ones"];
+    /// `pidfd_open` takes a flag that nobody has given a meaning.
+    PidfdOpenTakesAnyFlag => ["carrick-linux-abi what_pidfd_open_takes" says "0x1"];
+    /// Two flags that each say who gets the signal, or one that nobody knows.
+    PidfdSendSignalTakesAnyFlag => ["carrick-linux-abi what_pidfd_send_signal_takes" says "0x3"];
+    /// The number of a child and its descriptor go to the same place, and the second one is written over the first.
+    OnePlaceForBothWillDo => ["carrick-linux-abi what_a_record_asks_for" says "[(0, 101000)]"];
+    /// `signalfd4` takes a flag that nobody has given a meaning.
+    SignalfdTakesAnyFlag => ["carrick-linux-abi what_signalfd4_takes" says "0x1"];
+    /// A signal comes from `sigqueue`, and whoever reads it from a signalfd doesn't hear its value.
+    ASignalfdForgetsTheValue => ["carrick-linux-abi what_a_signalfd_says" says "SIGUSR1, -60"];
+    /// `eventfd2` takes a flag that nobody has given a meaning.
+    EventfdTakesAnyFlag => ["carrick-linux-abi what_eventfd2_takes" says "0x2"];
+    /// `timerfd_create` takes a flag that nobody has given a meaning.
+    TimerfdTakesAnyFlag => ["carrick-linux-abi what_a_timerfd_takes" says "0x1"];
     /// A container's program begins at the root, whatever the image says.
     TheFolderGetsLost => ["carrick-linux-abi a_payload_says_where_the_program_is" says "where it is, and where it begins"];
     /// A payload may have more in it than it says.
@@ -45,6 +64,13 @@ carrick_wire::mistakes! {
     /// A program may ask for a time with a second or more in its nanoseconds, and gets a longer one.
     ASecondOfNanoseconds => ["carrick-linux-abi a_time_has_less_than_a_second_of_nanoseconds"
         says "0 s, 1000000000 ns"];
+    /// The same for a timer, which has microseconds.
+    ASecondOfMicroseconds => ["carrick-linux-abi a_timer_has_less_than_a_second_of_microseconds"
+        says "[0, 0, 5, 1000000]"];
+    /// A timer's number has something in the upper half of the register, where Linux doesn't look. The program hears EINVAL.
+    ATimersNumberIsAWholeRegister => ["carrick-linux-abi only_the_low_half_names_a_timer" says "0x100000000"];
+    /// Less than half a second is left of an alarm, and `alarm` says that there was none.
+    NothingIsLeftOfHalfASecond => ["carrick-linux-abi alarm_answers_in_whole_seconds" says "1 ms"];
     /// Each negative number is the clock of some process. So a program hears that nobody has written it, and there is no such clock.
     AnyNegativeNumberIsAClock => ["carrick-linux-abi a_number_is_a_clock_or_isnt" says "clock 0xfffffffb"];
     /// A program sleeps until the clock shows a time. It sleeps for that long instead.
@@ -53,6 +79,8 @@ carrick_wire::mistakes! {
         "carrick-ladder sleeping::a_sleep_ends_with_its_tick_and_not_before" says "until: a tick too late"];
     /// `gettimeofday` gives a time with nanoseconds where a program expects microseconds.
     MicrosecondsAreNanoseconds => ["carrick-linux-abi an_older_call_says_less_of_the_same_time" says "999 ns"];
+    /// `select` refuses a second and more in its microseconds, as `ppoll` does with nanoseconds.
+    TooManyMicrosecondsAreNone => ["carrick-ladder selects::the_time_of_a_select_ends_with_its_tick" says "[1, 2000000]"];
     /// Something above the low half of a count says that there are too many records.
     UpperHalfOfACount => ["carrick-guest-linux each_call_counts_its_records_in_its_own_way"
         says "4294967296 pieces at 0xffffffffffffffff"];
@@ -151,7 +179,7 @@ carrick_wire::mistakes! {
     /// A program that nobody has said anything about finds a Linux without `rseq`.
     RseqIsOffAtFirst => [
         "carrick-linux-abi everything_is_on_unless_somebody_says_so" says "Rseq at first",
-        "carrick-ladder cases_that_run_already" says "rseq: not as on Linux"];
+        "carrick-ladder cases_that_run_already_n_z" says "rseq: not as on Linux"];
     /// A thread has a sequence and isn't in it, and is sent out of it all the same.
     SentBackOutsideIt => ["carrick-linux-abi a_thread_is_in_the_middle_or_not" says "at 0xfff, with 0x20 bytes from 0x1000 on"];
     /// `getrandom` gives random bytes of a kind that it doesn't know.
@@ -166,6 +194,8 @@ carrick_wire::mistakes! {
     NobodysOwnGroup => ["carrick-linux-abi whom_setpgid_means" says "-1 to 0"];
     /// A parent that asks how its child ended hears that signal 7 killed it, and not that its code was 7.
     ACodeLooksLikeASignal => ["carrick-linux-abi a_parent_hears_how_its_child_ended" says "after code"];
+    /// A parent hears that its child has stopped, and `WIFSIGNALED` says that the signal has ended it.
+    AStopLooksLikeAnEnd => ["carrick-linux-abi a_parent_hears_how_its_child_ended" says "after a stop"];
     /// An address keeps only its low half. Every test program that is small enough goes on working.
     HalfOfAnAddress => ["carrick-guest-linux an_address_is_in_the_user_half" says "0x7fff00001000"];
     /// A program maps memory to run code in, and can't run it.
@@ -278,7 +308,7 @@ carrick_wire::mistakes! {
     /// `rt_sigreturn` accepts forbidden processor flags (`RFLAGS` bits on x86-64, privilege/DAIF bits in `pstate` on arm64).
     AFrameMaySetAnyFlag => [
         "carrick-linux-abi rt_sigreturn_filters_or_rejects_forbidden_flags" says "allowed forbidden",
-        "carrick-ladder cases_that_run_already" says "bad_frames: not as on Linux"];
+        "carrick-ladder cases_that_run_already_a_m" says "bad_frames: not as on Linux"];
     /// A frame may end just where the other stack does. x86-64 Linux says that it has no room there.
     AFrameMayFillItsStack => [
         "carrick-linux-abi x86_and_arm64_altstack_bounds_follow_each_cpu" says "it ends just where the stack does"];
@@ -291,44 +321,44 @@ carrick_wire::mistakes! {
     /// A frame says that its `ss` doesn't count, and `rt_sigreturn` refuses it for that one all the same.
     EverySsCounts => [
         "carrick-linux-abi an_x86_frame_may_be_loose" says "flags 0x3, cs 0x33 and ss 0x0",
-        "carrick-ladder cases_that_run_already" says "loose_frames: not as on Linux"] only_on "x86_64";
+        "carrick-ladder cases_that_run_already_a_m" says "loose_frames: not as on Linux"] only_on "x86_64";
     /// A frame says that its `ss` counts, and `rt_sigreturn` takes any.
     NoSsCounts => [
         "carrick-linux-abi an_x86_frame_may_be_loose" says "flags 0x7, cs 0x33 and ss 0x0",
-        "carrick-ladder cases_that_run_already" says "loose_frames: not as on Linux"] only_on "x86_64";
+        "carrick-ladder cases_that_run_already_a_m" says "loose_frames: not as on Linux"] only_on "x86_64";
     /// The privilege level in a frame's segments counts too, though Linux sets that itself.
     ASegmentsLevelCounts => [
         "carrick-linux-abi an_x86_frame_may_be_loose" says "flags 0x7, cs 0x33 and ss 0x28",
-        "carrick-ladder cases_that_run_already" says "loose_frames: not as on Linux"] only_on "x86_64";
+        "carrick-ladder cases_that_run_already_a_m" says "loose_frames: not as on Linux"] only_on "x86_64";
     /// The 512 bytes of `fxsave` have to lie at a multiple of 64, as whole registers do.
     ShortRegistersLieAsWholeOnes => [
         "carrick-linux-abi an_x86_frame_may_be_loose" says "short ones, 16 bytes behind",
-        "carrick-ladder cases_that_run_already" says "loose_frames: not as on Linux"] only_on "x86_64";
+        "carrick-ladder cases_that_run_already_a_m" says "loose_frames: not as on Linux"] only_on "x86_64";
     /// Whole registers may lie at a multiple of 16. The CPU wouldn't take them from there.
     WholeRegistersLieAnywhere => [
         "carrick-linux-abi an_x86_frame_may_be_loose" says "whole registers, 16 bytes behind",
-        "carrick-ladder cases_that_run_already" says "loose_frames: not as on Linux"] only_on "x86_64";
+        "carrick-ladder cases_that_run_already_a_m" says "loose_frames: not as on Linux"] only_on "x86_64";
     /// A handler has taken a kind of registers out of its frame, in the word that is the kernel's own. It comes back all the same.
     NobodyAsksWhichKinds => [
         "carrick-linux-abi an_x86_frame_says_which_kinds_come_back" says "xfeatures 0x0 and XSTATE_BV 0x0",
-        "carrick-ladder cases_that_run_already" says "kinds_in_frames: not as on Linux"] only_on "x86_64";
+        "carrick-ladder cases_that_run_already_a_m" says "kinds_in_frames: not as on Linux"] only_on "x86_64";
     /// A frame has no SSE, and its `MXCSR` comes back all the same.
     TheFramesMxcsrAlwaysCounts => [
         "carrick-linux-abi an_x86_frame_says_which_kinds_come_back" says "xfeatures 0x0 and XSTATE_BV 0x0",
-        "carrick-ladder cases_that_run_already" says "kinds_in_frames: not as on Linux"] only_on "x86_64";
+        "carrick-ladder cases_that_run_already_a_m" says "kinds_in_frames: not as on Linux"] only_on "x86_64";
     /// `rt_sigreturn` refuses a frame for a value of `MXCSR` that nobody would load.
     AnUnusedMxcsrIsRefused => [
         "carrick-linux-abi an_x86_frame_says_which_kinds_come_back" says "xfeatures 0x0 and an MXCSR that no CPU takes",
-        "carrick-ladder cases_that_run_already" says "kinds_in_frames: not as on Linux"] only_on "x86_64";
+        "carrick-ladder cases_that_run_already_a_m" says "kinds_in_frames: not as on Linux"] only_on "x86_64";
     /// A frame has no kind that needs `MXCSR`, and then its last mark is missing. So all of `fxsave` counts, and nobody has looked at that
     /// value. The program goes on without the bits that its CPU doesn't know, and on Linux it gets SIGSEGV.
     AnImpossibleMxcsrIsTaken => [
         "carrick-linux-abi an_x86_frame_says_which_kinds_come_back" says "without the last mark, and no CPU takes its MXCSR",
-        "carrick-ladder cases_that_run_already" says "kinds_in_frames: not as on Linux"] only_on "x86_64";
+        "carrick-ladder cases_that_run_already_a_m" says "kinds_in_frames: not as on Linux"] only_on "x86_64";
     /// A frame's registers have lost their end, so only the first 512 bytes count, and `rt_sigreturn` wants them where whole ones lie.
     RegistersWithoutAnEndAreWhole => [
         "carrick-linux-abi an_x86_frame_may_be_loose" says "some without an end, 16 bytes behind",
-        "carrick-ladder cases_that_run_already" says "loose_frames: not as on Linux"] only_on "x86_64";
+        "carrick-ladder cases_that_run_already_a_m" says "loose_frames: not as on Linux"] only_on "x86_64";
     /// A program may ask for groups with a negative room.
     LessThanNoRoomIsRoom => [
         "carrick-linux-abi how_much_room_there_is_for_groups" says "room for -1 groups",
@@ -360,4 +390,16 @@ carrick_wire::mistakes! {
     TheSwitchesAreMixedUp => ["carrick-linux-abi a_usage_has_each_number_in_its_place" says "left == right"];
     /// Whoever asks for its children with the low half of -1, as a C library may, asks for nobody.
     ChildrenAreAWholeRegister => ["carrick-linux-abi whose_usage_is_an_int" says "left == right"];
+    /// `epoll_create1` takes flags that Linux doesn't know.
+    ASetTakesAnyFlag => ["carrick-linux-abi epoll::tests::a_set_takes_what_linux_takes" says "bit 0"];
+    /// A program has room for no event, and hears that nothing has come.
+    ASetHasRoomForNone => ["carrick-linux-abi epoll::tests::a_set_takes_what_linux_takes" says "a size of 0"];
+    /// What `epoll_ctl` does is a C `int`, and somebody looks at the whole register.
+    AChangeIsAWholeRegister => ["carrick-linux-abi epoll::tests::a_change_is_an_int" says "1 and 2^32 more"];
+    /// `EPOLLEXCLUSIVE` is taken beside `EPOLLPRI`, and for a file that is watched already.
+    ExclusiveGoesWithAll => ["carrick-linux-abi epoll::tests::exclusive_goes_with_few" says "EpollEvent(2)"];
+    /// `EPOLLONESHOT` counts for nothing.
+    OneShotIsLikeTheOthers => ["carrick-linux-abi epoll::tests::a_file_is_asked_for_what_poll_has" says "OnceAsked"];
+    /// The two halves of a program's number stand the wrong way round. On x86-64 an event has no gap, so they are two numbers here.
+    TheHalvesAreMixedUp => ["carrick-linux-abi epoll::tests::an_event_is_as_long_as_the_cpus" says "left == right"];
 }

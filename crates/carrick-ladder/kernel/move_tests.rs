@@ -61,7 +61,7 @@ pub fn moved(cx: &mut Cx, space: &Space, first: usize, n: usize, to: usize) -> u
     faults.sum()
 }
 fn is_gone(cx: &mut Cx, space: &Space, page: usize) -> bool {
-    matches!(read(cx, space, place(page)), Err(TouchError::Fault))
+    matches!(read(cx, space, place(page)), Err(TouchError::Fault(_)))
 }
 const COUNTED: [Count; 5] = [
     Count::FrameOut,
@@ -357,7 +357,7 @@ fn a_touch_beside_a_move(cx: &mut Cx) {
                 })
             });
             assert!(waited, "a touch comes in the middle of a step");
-            let is_there = !matches!(done, Err(TouchError::Fault));
+            let is_there = !matches!(done, Err(TouchError::Fault(_)));
             assert_eq!(is_there, touches != Touches::Old, "it met a move: {done:?}");
             if touches == Touches::Beside {
                 assert_eq!(steps, Some(1), "steps that a touch has to wait for")

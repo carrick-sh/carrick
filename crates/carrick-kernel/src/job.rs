@@ -11,8 +11,8 @@
 //! but every stream has to be opened, closed and freed before the host hears `NotStarted`.
 #![deny(clippy::todo)]
 use crate::{
-    AllIdle, Census, Channel, Finding, Flow, FlowGot, InFlight, Kernel, Kill, OutGot, OwnedSlot,
-    Process, Requests, Stream, ThisCpu,
+    AllIdle, Ask, Census, Channel, Finding, Flow, FlowGot, InFlight, Kernel, Kill, OutGot,
+    OwnedSlot, Process, Requests, Stream, ThisCpu,
     drain::drain_quietly,
     host::Reports,
     process::{Got, Members, Want},
@@ -118,21 +118,38 @@ impl<S: Sys> Job<S> {
     /// Ends the program of this job, and everybody that came from a fork in it. If there is no such job, it is over,
     /// and the host didn't know that yet.
     pub(crate) fn kill(at: &mut At<'_, Top>, kernel: &'static Kernel<S>, id: JobId) {
+        if let Some(process) =
+            Job::program_of(at, kernel, |job| job == id || wrong!(AKillTakesTheFirst))
+        {
+            process.container().end(at, Kill::Asked)
+        }
+    }
+    /// Asks the program of this job, which decides what comes of it. If there is no such job, it's as for a kill.
+    pub(crate) fn ask(at: &mut At<'_, Top>, kernel: &'static Kernel<S>, id: JobId, what: Ask) {
+        if let Some(process) =
+            Job::program_of(at, kernel, |job| job == id || wrong!(TheFirstIsAsked))
+        {
+            process.role().ask(at, what)
+        }
+    }
+    /// Of the job that is meant. `None` if it never started, or is over.
+    fn program_of(
+        at: &mut At<'_, Top>,
+        kernel: &'static Kernel<S>,
+        is_meant: impl Fn(JobId) -> bool,
+    ) -> Option<Ref<Process<S>>> {
         let mut last = None;
         while let Some(job) = kernel.jobs.after(&mut at.lend(), last.as_ref()) {
-            if job.id == id || wrong!(AKillTakesTheFirst) {
-                let process = job.now.with(at, |now, _| now.process.clone());
-                if let Some(process) = process {
-                    process.container().end(at, Kill::Asked)
-                }
-                return;
+            if is_meant(job.id) {
+                return job.now.with(at, |now, _| now.process.clone());
             }
             last = Some(job)
         }
         check(
             !wrong!(FinishedJobIsAMistake),
             "a kill for a job that isn't there",
-        )
+        );
+        None
     }
     /// For the idle check: each gate where it may wait.
     pub(crate) fn audit(&self, idle: &mut AllIdle<'_, S>) -> Result<(), Finding> {
@@ -245,7 +262,8 @@ impl<S: Sys> Observer<Members<S>> for Job<S> {
 }
 impl<S: Sys> Observer<Census<S>> for Job<S> {
     type Ref = Ref<Self>;
-    fn granted(this: &Ref<Self>, at: &mut At<'_, Drain>, end: End) {
+    fn granted(this: &Ref<Self>, at: &mut At<'_, Drain>, end: Option<End>) {
+        let end = must(end, "a job waits for a process that never came");
         let failed = this.now.with(at, |now, _| now.news);
         Job::over(this, at, failed.unwrap_or(News::Ended(end)))
     }

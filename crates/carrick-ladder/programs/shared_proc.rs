@@ -4,9 +4,9 @@
 
 use crate::shared::*;
 
-/// The call in which this thread sleeps, if it does: proc_pid_syscall(5), of a thread. Whoever asks has to be its parent or in its
-/// process. If the thread is just ending, there is an error.
-pub fn sleeps_in(process: u64, thread: u64) -> Result<Option<u64>, i64> {
+/// The call that proc_pid_syscall(5) names, of a thread. It may be about to begin it: [`sleeps_in`] is for all others. Whoever asks has to
+/// be its parent or in its process. If the thread is just ending, there is an error.
+fn named_in(process: u64, thread: u64) -> Result<Option<u64>, i64> {
     /// The path is written from its end, as the digits of a number come. This says where it begins now.
     fn before(path: &mut [u8; 64], from: usize, words: &[u8]) -> usize {
         let from = from - words.len();
@@ -49,7 +49,7 @@ pub fn sleeps_in(process: u64, thread: u64) -> Result<Option<u64>, i64> {
 
 /// What a thread does just now, as a letter: proc_pid_stat(5). `T` is one that has stopped. Whoever has gone is an error.
 ///
-/// [`sleeps_in`] makes its path itself, so that no line of the programs that have it already moves.
+/// [`named_in`] makes its path itself, so that no line of the programs that have it already moves.
 pub fn state_of(process: u64, thread: u64) -> Result<u8, i64> {
     let mut path = [0u8; 64];
     let mut from = path.len() - 1;
@@ -81,4 +81,21 @@ pub fn state_of(process: u64, thread: u64) -> Result<u8, i64> {
     // The name before it may have anything in it, but it ends with the last bracket.
     let name = line.iter().rposition(|byte| *byte == b')');
     Ok(name.and_then(|at| line.get(at + 2)).copied().unwrap_or(0))
+}
+
+/// The call in which this thread is asleep just now, if it is. Who may ask, and the errors, are as in [`named_in`].
+///
+/// Two files have to say it. proc_pid_syscall(5) names the call of any thread that has no CPU, also of one that lost it at the call's
+/// beginning and has done nothing there yet. So a program on real Linux once closed a file before a `read` had taken it (#5649).
+/// proc_pid_stat(5) says whether the thread sleeps, and is asked second: whoever has the call's name and sleeps after that sleeps in the
+/// call. `D` is a parent that waits for its `vfork`.
+///
+/// `nobody_asks_by_hand_where_a_thread_sleeps` in `tests/facts.rs` finds a program that reads the first file by itself.
+pub fn sleeps_in(process: u64, thread: u64) -> Result<Option<u64>, i64> {
+    let named = named_in(process, thread)?;
+    if named.is_none() {
+        return Ok(None);
+    }
+    let sleeps = matches!(state_of(process, thread)?, b'S' | b'D');
+    Ok(named.filter(|_| sleeps))
 }

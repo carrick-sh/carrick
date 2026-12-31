@@ -11,7 +11,10 @@ use carrick_ladder::{
     gets_on::{GetsOn, Limits, Work},
     native::{RecordStatus, RunDigest, compare_run, record_of},
     programs::{self, Case, TargetArch, committed_bytes},
-    run::{image_of, launch_case, launch_file, loaded_by, runs, status, watched, without_code},
+    run::{
+        ANSWERS, beside_the_code, image_of, launch_case, launch_file, loaded_by, runs, status,
+        watched, without_code,
+    },
 };
 use carrick_linux::{Container, Image};
 use carrick_wire::{Count, How};
@@ -45,7 +48,9 @@ fn machine(cpus: u32) -> Machine {
 }
 fn with_memory(cpus: u32, bytes: u64) -> Machine {
     let kernel = System::from_kernel_file(KERNEL.clone());
-    let machine = Machine::builder(kernel).cpus(cpus).memory(bytes);
+    let machine = Machine::builder(kernel)
+        .cpus(cpus)
+        .memory(beside_the_code(bytes));
     watched(machine.start(LIMIT.time() / 2).expect("a machine"))
 }
 /// How many frames, pieces of the heap and kernel stacks are still out in the end.
@@ -60,7 +65,7 @@ fn left(counts: &Counts) -> [u64; 3] {
 }
 /// Nothing is left of its programs, or the kernel doesn't halt with `DONE`, and then this fails.
 fn stop(machine: Machine) -> Counts {
-    let stopped = machine.shutdown_counted(Duration::ZERO);
+    let stopped = machine.shutdown_counted(Duration::ZERO, ANSWERS.time());
     stopped.expect("every CPU halts")
 }
 fn host() -> TargetArch {
@@ -115,7 +120,7 @@ fn as_on_linux_in_its_own_time(machine: &Machine, case: &Case) {
             Ok(output) => break output.expect("it runs"),
             Err(RecvTimeoutError::Timeout) => {
                 if let Some(stuck) = gets_on.looks(Instant::now(), work()) {
-                    let does = machine.give_up();
+                    let does = machine.give_up(ANSWERS.time());
                     panic!("{} still ran {stuck}\n{does}", case.name)
                 }
             }
@@ -269,7 +274,7 @@ fn a_kill_ends_an_exec_anywhere() {
             while Instant::now() < until {
                 spin_loop()
             }
-            running.kill().expect("a kill");
+            running.kill(ANSWERS.time()).expect("a kill");
             let output = running.wait_with_output().expect("it ends");
             assert_eq!(output.end.how, How::Killed, "{way:?}, after {n} µs");
         }

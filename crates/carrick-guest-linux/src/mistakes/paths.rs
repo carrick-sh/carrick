@@ -1,5 +1,14 @@
 //! What can go wrong in `paths.rs`, and who notices.
 carrick_wire::mistakes! {
+    /// A child gets the umask of a new program, and not that of its parent.
+    AChildHasTheUsualMask => ["carrick-ladder a_child_has_a_copy_of_what_its_parent_said"
+        says "how the parent ended"];
+    /// `CLONE_FS` does nothing: the child has its own folder and umask.
+    CloneFsIsForgotten => ["carrick-ladder cases_that_run_already_a_m" says "clone-folder: not as on Linux"];
+    /// `CLONE_FS` does nothing for a child in its parent's memory.
+    ItsMemoryIsAllThatItLends => ["carrick-ladder cases_that_run_already_a_m" says "clone-folder: not as on Linux"];
+    /// Each child has its parent's folder and umask, and moves it.
+    EveryChildStandsWithItsParent => ["carrick-ladder cases_that_run_already_a_m" says "clone-folder: not as on Linux"];
     /// `/..` leads out of a program's root, if that isn't the image's.
     DotsLeaveTheRoot => ["carrick-guest-linux paths::tests::every_path_leads_where_it_should" says "from /"];
     /// A link that begins with a slash leads to the image's root, and not to the program's.

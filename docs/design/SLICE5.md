@@ -43,8 +43,9 @@ So the program is this: **`stress SEED ROUNDS THREADS`**, one static Rust file l
 | **S9** | Two threads `vfork` at once while others map and unmap. The child runs a program, fails to, or is killed. Also: another thread calls `exit_group(5)` meanwhile |
 | **S10**, with **N2** | A group with three threads is stopped, continued or killed, while two threads of its parent wait for its news |
 | **N8** | `clone` in one thread as another calls `execve` or `exit_group` |
-| **N9** | A process number is used again between a look and a `kill` |
+| **N9** | A process number is used again between a look and a `kill`. No program can make that happen soon enough: there are 4,194,303 numbers. So the kernel's own test does it, `a_kill_never_reaches_whoever_has_the_number_next`. A pidfd is row 31 |
 | **N12** | `close` beside `poll` and `epoll_wait` on the same descriptor, here with pipes |
+| **N13** | Four equal threads share one CPU and only give up their turns, and a fifth sleeps there for 5 to 50 us again and again. Wrong if one of them gets nowhere while the others go on. It isn't in `lessons.md`: the slice itself has found it |
 
 Not in it: N6 (memory after N and 2N rounds), because the runner checks that around the whole program; N10, which needs a terminal (slice 7); N11, and sockets in S6, S8 and N12 (slice 8).
 
@@ -69,12 +70,12 @@ Not in it: N6 (memory after N and 2N rounds), because the runner checks that aro
 - **Threads and signals are together already** (#5190). Each thread has its own mask, waiting signals and taken signal. A signal to the process goes to the first thread in the order of the process that lets it through. If that one blocks it, sleeps under another mask or ends, a *walk* tells the others, 64 looks for each hold. The first draft's counters `open`, its `answers_for` and its `settle` have no place in this, and are gone. Its law stays, and 5.3 has to show it.
 - **The lock is split** (#5401). An object's lock (`ObjectL`, and a node's) is now one of its own, and all other spinlocks are the kernel's one lock. The types already refuse the wrong order: *whoever holds an object's lock can't take the kernel's any more, nor a second object's.* That decided two ranks of 5.F, below.
 - **A gate can have a rule for who goes out of turn, and a wake can say "over"** (`State::is_over`). So a wake of one looks at few.
-- **A clock's queue is still one list in order.** A new time walks past the others. Slice 4 left the tree out until a program asks for it, and here every `timerfd` has a place too (section 4, item 3).
+- **A clock's queue is a list in order, and a tree says where a new one stands.** Slice 4 left the tree out until something asks for it. The wall clock's gate does (5.W): thousands may sleep there until the same day, and each hold has its limit. Every `timerfd` has a place in such a queue too (section 4, item 3).
 - **A wall clock that is set wakes its sleepers.** A time on it isn't turned into ticks once and for all, as the first draft had it. A sleeper stands at `wall_waiters`, hears of a new setting, and reckons again. A timer has to do the same (5.8).
 - **Time slices are there,** so a program that computes loses its CPU, and `alone_means_no_alarm` holds. A timer must not make an alarm for every CPU.
 - **Every wait on a sleeping lock is by turns** (`Mutex` and its `Wants`), and long holds are cut by a budget of steps. A look through a list whose length a program chooses is cut the same way: `poll` over 10,000 descriptors, and an epoll set's end.
 - **A long process end is cut into portions** (#5306). The end of an epoll set and of a stopped process must fit into that.
-- **5.1 and most of 5.3 are built. 5.2 isn't:** a program with a handler for SIGSEGV is ended at its fault, and `HandlerMissed` counts it (`signal.rs`, `by_mistake`).
+- **5.1, 5.2 and most of 5.3 are built.**
 
 **Kept as it was:** the stress and its scenarios; one alert that says "look"; the table of how each wait is cut (3.4); an epoll item is an object and never a thread; a timer fires once and is set again when somebody has taken it; stop and continue under the signals' lock, with the news under the family's.
 
@@ -91,13 +92,13 @@ Not in it: N6 (memory after N and 2N rounds), because the runner checks that aro
 | **5.3** | Signals and threads | **all but the programs** of the list that wait for 5.10 and 5.4. The law has a test of 2,000 orders, and no loom model | 5.F, 5.2 |
 | **5.4** | Values, queues, and waiting for a signal | no | 5.3 |
 | **5.5** | Stop and continue | no. A signal that stops counts as unwritten | 5.3, 5.10's `stat` |
-| **5.6** | Waiting for many: `poll`, `select`, `eventfd` | `poll` for one descriptor without a time | 5.F, the lock's split |
+| **5.6** | Waiting for many: `poll`, `select`, `eventfd` | `poll` and `ppoll` | 5.F, the lock's split |
 | **5.7** | `epoll` | no | 5.6 |
 | **5.W** | The wall clock's gate, with one alarm, and the body of `wait_or_any` | `wall_waiters`, whose sleepers all wake when the clock is set | 5.F, 5.2, and a review of its page |
-| **5.8** | Timers | the clocks, and how much CPU time is used | 5.F, 5.W |
-| **5.9** | Signals and processes as descriptors | no | 5.4, 5.6 |
-| **5.10** | The files under `/proc` that the list opens | no | –. `stat` comes before 5.5, and 5.5 adds its letter |
-| **5.11** | Who ends when memory runs out | its plan (#4980) and two models (#5351), in work | – |
+| **5.8** | Timers | the clocks, and how much CPU time is used | 5.F. Only its later layers need 5.W, 5.6 and 5.4 |
+| **5.9** | Signals and processes as descriptors | Processes: `pidfd.rs` | 5.4, 5.6 |
+| **5.10** | The files under `/proc` that the list opens | `stat`, `syscall`, `task/`, `status`, `comm` | –. `stat` comes before 5.5, and 5.5 adds its letter `T` |
+| **5.11** | Who ends when memory runs out | built, in review (#4980) | – |
 | **5.12** | The stress, the exact counts, and Docker | no | 5.3, 5.5, 5.6, 5.7, 5.8, 5.11 |
 
 **Beside these, with their own issues:** the lock's split, a pipe's kept page and the CPUs' small stocks (#5401), and the page with the clock (#5402).
@@ -111,11 +112,11 @@ Not in it: N6 (memory after N and 2N rounds), because the runner checks that aro
 | **5.2** | `signal.rs`, `signal/deliver.rs`, `linux.rs` | `carrick-mem/src/space.rs`, `carrick-kernel/src/role.rs`, both `carrick-cpu-*` |
 | **5.3, 5.4** | `signal.rs`, `signal/state.rs`, *`signal/queue.rs`* | `carrick-kernel/src/model/family.rs` |
 | **5.5** | *`stop.rs`*, `family.rs`, `process.rs` | – |
-| **5.6** | *`marks.rs`, `eventfd.rs`*, `files.rs`, `pipe.rs`, `write.rs`, `args.rs` | `carrick-sync/src/gate.rs` |
-| **5.7** | *`epoll.rs`*, `descriptors.rs` | a neutral crate for the waiting set; *`carrick-linux-abi/src/epoll.rs`* |
+| **5.6** | *`polls.rs`, `eventfd.rs`*, `files.rs`, `pipe.rs`, `args.rs` | `carrick-sync/src/gate.rs`, `carrick-mem/src/collections.rs` |
+| **5.7** | *`epoll.rs`*, `descriptors.rs` | *`carrick-kernel/src/lookout.rs`*, `carrick-kernel/src/pipe.rs`; *`carrick-linux-abi/src/epoll.rs`* |
 | **5.W** | `sleep.rs`, `futex.rs` | `carrick-kernel/src/time.rs`, `carrick-sync/src/gate.rs` |
 | **5.8** | *`timers.rs`*, `sleep.rs` | `carrick-kernel/src/{time,sched}.rs`; *`carrick-linux-abi/src/itimer.rs`* |
-| **5.9** | *`signalfd.rs`, `pidfd.rs`* | – |
+| **5.9** | *`signalfd.rs`, `news.rs`, `pidfd.rs`* | – |
 | **5.10** | *`proc.rs`* | – |
 
 `door.rs`, `linux.rs` and `call.rs` get every call of this slice from 5.F, and nobody edits them afterwards but for 5.2's one arm. As before, the exceptions are a line each in `Cargo.toml`, `layers.rs`, a crate's `mistakes.rs` and the ladder's lists.
@@ -143,17 +144,17 @@ As in slice 2: an unwritten *case* of a call answers ENOSYS and counts as `Unkno
 
 **This slice's list is what `linux-tests.md` gives to it,** and ours. Its programs use calls that `DESIGN.md`'s table doesn't have, and each is small beside what is here anyway: `rt_sigsuspend`, `pause`, `rt_sigtimedwait`, `rt_sigqueueinfo`, `rt_tgsigqueueinfo`, `getitimer`, `timerfd_gettime`, `select`, `times`. `rt_sigsuspend`, `pause` and `rt_sigpending` are there.
 
-**What slice 4 left to this one:** `CLONE_PIDFD`, and the flags `CLONE_PARENT`, `CLONE_FS`, `CLONE_FILES` and `CLONE_SIGHAND` for a new *process* (#5247). The last four stay unwritten until a program on the list uses one. Sleeping until a process has used so much CPU time goes with 5.8.
+**What slice 4 left to this one:** `CLONE_PIDFD`, and the flags `CLONE_PARENT`, `CLONE_FS`, `CLONE_FILES` and `CLONE_SIGHAND` for a new *process* (#5247). `CLONE_FS` is there: `clone3signalflight` uses it, and `clone folder` asks for it. The other three come after this slice (#5694). Sleeping until a process has used so much CPU time also leaves this slice (#5692).
 
 ### 3.4 How each wait is cut short
 
-**This table is the contract between the pieces.** Whoever writes a wait gives it one of four kinds (`Cut`, `signal.rs`), and does nothing else about signals. The first two columns have records for every call that is named *(record: `cut_short`, `several_signals`, and the programs of each call)*. The third has its record in `stopmatrix`. `Anew` and `EvenByAStop` come with 5.5. The other two are there.
+**This table is the contract between the pieces.** Whoever writes a wait gives it one of four kinds (`Cut`, `signal.rs`), and does nothing else about signals. The first two columns have records for every call that is named *(record: `cut_short`, `several_signals`, and the programs of each call)*. The third has its record in `stopmatrix`. What is made again says so beside its `Cut` (`BehindAStop`). `EvenByAStop` comes with `rt_sigtimedwait`.
 
 | Kind | Calls | After a handler with `SA_RESTART` | After one without | After a stop and a continue without a handler |
 |---|---|---|---|---|
 | **`Restarts`** | `read` and `write` of a pipe, `wait4`, `waitid`, `futex` without a time, `read` and `write` of an eventfd, `read` of a timerfd and of a signalfd | It's made again | EINTR | It goes on |
 | **`Interrupted`** | `nanosleep`, `clock_nanosleep`, `futex` with a time, `poll`, `pause` | EINTR | EINTR | It goes on, with its old deadline |
-| **`Anew`** | `ppoll`, `select`, `pselect6`, `rt_sigsuspend` | EINTR | EINTR | It's made again, with the time that was left |
+| **`Interrupted`, with `BehindAStop::IsMadeAgain`** | `ppoll`, `select`, `pselect6`, `rt_sigsuspend` | EINTR | EINTR | It's made again, with the time that was left |
 | **`EvenByAStop`** | `epoll_wait`, `epoll_pwait`, `epoll_pwait2`, `rt_sigtimedwait` | EINTR | EINTR | EINTR |
 | no kind: it hears a kill and nothing else | a parent in `vfork`; a page fault; the wait for a sleeping lock of the kernel | the handler runs when it's over | the same | it stops when it's over, and not at all if a SIGCONT comes before that *(record for `vfork`: `stop_threads-vfork`)* |
 
@@ -188,7 +189,7 @@ The other programs of the list were left out on purpose, and #4692 says why. The
 | `whose`, `stops`, `ticks`, `polls`, `epolls` | 5.3, 5.5 to 5.8 | Mostly in the ladder as records without a slice that needs them yet: `several_signals threads`, `stop_threads`, `stops_and_conts`, `orphaned_group`, `epoll_numbers`, the timers. **Whoever builds a piece looks there first,** and adds only what is missing |
 | `faults` | 5.2 | In the ladder: `faults`, `faults-instructions`, `faults-order`, `faults-at-once` |
 | `queues` | 5.4 | In the ladder, with `RLIMIT_SIGPENDING` 0 |
-| `stress` | 5.12 | Not there |
+| `stress` | 5.12 | There, with S1, S2, S3 (also with an alarm, a timer's descriptor, `epoll` and `rt_sigtimedwait`), S5, S6, S7, S8, S9, N8, N12 with `poll`, and N13. The others wait for their pieces |
 | `to_and_fro` | 5.12 | Not there: two processes send each other a signal, each with a handler. The timed row |
 
 - **`queues` sets the limit inside a user namespace of its own.** Without one, the limit counts what the same user has waiting elsewhere.
@@ -218,7 +219,7 @@ The other programs of the list were left out on purpose, and #4692 says why. The
 ```rust
 // carrick-mem: a fault says why
 pub enum AccessError { Killed(Killed), NoMemory, Fault { done: usize, why: NoAccess }, /* and what is there */ }
-pub enum NoAccess { NothingThere, NotAllowed }
+pub enum NoAccess { NothingThere, NotAllowed, PageNotAllowed, OnlyData }  // the last two: somebody has touched the page; a program runs what it may only read
 // carrick-kernel
 pub enum Trouble { Memory { va: UserVa, access: Access, why: NoAccess, cause: Cause }, PastTheEnd { va: UserVa, access: Access, cause: Cause }, Cpu(UserFault, Cause) }
 /// What the CPU itself says, for a personality that shows it to its programs. Bare: x86-64's trap number and error code, arm64's ESR.
@@ -244,7 +245,8 @@ pub struct Cause { .. }
 - **If an access goes over a page's end,** the address is the first one of the page that isn't there. On arm64 it comes without its top byte.
 - **The handler runs even if the signal is ignored or held back? No:** then the process ends, also if only the thread with the fault holds it back *(record: `faults-order`)*. A signal that somebody *sends* with the same number is an ordinary one.
 - **The program goes on at the same instruction** after the handler. So a handler can repair a page (`roprotect`, S7) or move the counter in the frame *(record: `faults-order`)*. If it changes nothing, the fault comes again.
-- **On x86-64 the frame shows the trap number, the error code and CR2** *(record: `faults`, `faults-instructions`)*. The error code of a `PROT_NONE` page never says that a page is there, and that of the kernel's half always does. CR2 is that of the thread's last page fault that became a signal, also if this fault is another one. Before the first one it is 0: a page that the kernel brings in without a word doesn't show.
+- **On x86-64 the frame shows the trap number, the error code and CR2** *(record: `faults`, `faults-instructions`)*. The error code of a `PROT_NONE` page never says that a page is there, and that of the kernel's half always does. Nor does it depend on what our tables have: a child gets its entries late, and Linux's has them at once. So the list of pages says whether one is there. CR2 is that of the thread's last page fault that became a signal, also if this fault is another one. Before the first one it is 0: a page that the kernel brings in without a word doesn't show.
+- **A signal that somebody has sent shows the thread's last mistake too,** however long ago that was. A new thread, a child and the next program begin with it *(record: `after_a_fault`)*.
 - **On arm64 it shows the address, and an `ESR` record for memory and alignment only.** `udf`, `brk`, `hlt` and `mrs` have none, and the address is 0. For the stack pointer and the program counter there is a record, but the address in the context is 0 too, while `si_addr` has it. In the record, a page that is there but was never touched looks like none, as on x86-64 *(record: the same two)*.
 - **While a program writes to a page that another thread has just made read-only,** the answer must come from the list of mappings, not from what the CPU still remembers: `SEGV_ACCERR`, never `SEGV_MAPERR` (S7).
 - **`by_mistake` goes.** A fault becomes a signal that this thread takes at once, in the hold that asks for the action, as `queue_sigsegv` does for a frame without room. Nobody else can take it, and it isn't one of the waiting signals.
@@ -271,6 +273,8 @@ So 5.F gets the signature of `wait_or_any`: a gate with its look under the lock,
 
 **5.W, the wall clock's gate, is a layer of its own,** after 5.2 and before 5.8.
 
+**From 5.7, for 5.W's one body of every wait:** a thread finishes what its own calls have let go in `Word::sleep`, just before it leaves its CPU. So no wait can go past it, and 5.W has nothing to add. A wait only says whether it may be long: `Sleeps::for_long`, or `Sleeps::promptly` for what the types call `Prompt`.
+
 - **First its page, and a review of that page. Only then the code.** The page is about both: the gate with its alarm, and what every wait goes through from then on.
 - **Its model comes before the code too.** It has to find what the trial's model didn't: a sleeper with an earlier time comes and doesn't move the alarm. That is planted, and red in the model and in a test on the fake CPU with exact ticks.
 - **The gate is asked once, not twice, from the start,** because `pthread_cond_timedwait` goes this way.
@@ -280,7 +284,7 @@ So 5.F gets the signature of `wait_or_any`: a gate with its look under the lock,
 
 | Signature of the first draft | Now |
 |---|---|
-| `Marks`, `News`, `Sees`, `Found` | **Right,** and still needed. `Marks` takes `Seen`'s place at each end of a pipe |
+| `Marks`, `News`, `Sees`, `Found` | **Wrong, and gone** (29 December 2026, #5400). A second state beside a thing's own would have to be kept in step with it. Each thing keeps its one gate, and its `State` says what a look finds |
 | `Shown` | **Not in 5.F.** What a descriptor stands for belongs to the one file layer (#5439), so it comes with that |
 | `WatchL = Rank<55>` | **Right.** It stays the kernel's lock |
 | `MarksL = Rank<65>` | **Wrong, and gone.** After the split only an `ObjectL` has a lock of its own. Marks at another rank would put every pipe back under the kernel's lock. `Marks` are `ObjectL`, as `Seen` is. Nobody needs marks under another object's lock |
@@ -318,7 +322,7 @@ struct Signals<P> { /* as it is, and: */ halt: Halt, by: Option<Signal> }       
 struct OfOne<P>   { /* as it is, and: */ waits_for: SignalSet, for_thread: Waiting }   // `rt_sigtimedwait`, and queues: 5.4
 ```
 
-**One mechanism of the design needs a word.** `Observer::granted` runs at a drain point with no lock held, so what it was granted may be old news. DESIGN 4.4 says so for `withdraw`, but not for what the object does then. 5.7's rule goes into the trait's text: *what a grant says may be over; whoever goes by it looks again under its own lock.* That is for a gate whose `take` only looks. What it hands over, such as a slot, needs no second look.
+**One mechanism of the design needs a word.** `Observer::granted` runs at a drain point with no lock held, so what it was granted may be old news. DESIGN 4.4 says so for `withdraw`, but not for what the object does then. 5.7's rule went into the trait's text: *what a grant says may be over; whoever goes by it looks again under its own lock.* That is for a gate whose `take` only looks. What it hands over, such as a slot, needs no second look.
 
 ### 5.3 Signals and threads
 
@@ -333,7 +337,7 @@ struct OfOne<P>   { /* as it is, and: */ waits_for: SignalSet, for_thread: Waiti
 | | Layer | Red first |
 |---|---|---|
 | **a** | **Built.** The law is looked at after each hold of `walks_that_take_turns_miss_nobody`, in 2,000 random orders that come out the same each time: a thread that blocks the signal or has begun to leave as the walk stands before it, a second signal during the walk, and `execve` in the middle. `each_order_of_leaving_misses_nobody` tries on purpose who goes first of three that leave | Planted, because the code was right already: `NobodyAnswersAfterABlock`, `TheDeadStillAnswer`, `TheLastToLeaveGoes`. The third of the plan, a thread that lets the signal through behind the walk and isn't told, was there as `UnblockDoesntLook` |
-| **b** | **As far as it can be.** `schedaffinitysibling`, `schedaffinitythreads`, `no_zombies`, `mtforkcorrupt` and every other case that needs nothing of a later piece are right and stay so. `mtforkcorrupt` has so many places that hardly any was tried without memory (#5515). `xthreadsig`, `procsignalmask`, `procsignalmulti` and `sigsuspendxthread` lack only `/proc/<pid>/task/<tid>/stat` (5.10), and `mtsigrelease` lacks `rt_sigtimedwait` too (5.4). Whoever builds these takes the programs along | each |
+| **b** | **As far as it can be.** `schedaffinitysibling`, `schedaffinitythreads`, `no_zombies`, `mtforkcorrupt`, `xthreadsig`, `procsignalmask`, `procsignalmulti`, `sigsuspendxthread` and every other case that needs nothing of a later piece are right and stay so. `mtforkcorrupt` has so many places that hardly any was tried without memory (#5515). `mtsigrelease` lacks `rt_sigtimedwait` (5.4). Whoever builds these takes the programs along | each |
 
 - **`tkill` to the first thread after it has ended** answers 0 and does nothing *(asked once)*.
 - **A signal that ends or stops the process** counts for all threads, whoever takes it. But if every thread holds it back, it waits, as any other.
@@ -355,6 +359,7 @@ struct OfOne<P>   { /* as it is, and: */ waits_for: SignalSet, for_thread: Waiti
 - **Each process counts for itself,** and not for its container. So there is no new lock.
 - Before a hold that may tell 64 processes, the call takes 64 rooms. It doesn't count first and begin again. If memory runs out, it's as if too many waited.
 - A child's end takes no room along: a real-time signal from there waits as a standard one does, so two of one number are one.
+- `rt_sigtimedwait` and its table are as written here. The five places ask `told.rs`, which the model runs too, and the rest of the model is still a sketch. A thread that goes to sleep where no handler can run passes on only what goes by it.
 - To make it faster, begin with the rooms that a hold hasn't used: today they go back, and the next hold takes new ones.
 
 **There is no new wait and no new waker.** A thread in `rt_sigtimedwait` sleeps on nothing, as one in `rt_sigsuspend` does, and is woken by the same alert. What is new is one set in its own state: which signals it waits for.
@@ -485,7 +490,7 @@ A call that ends without a signal has nothing to pass on: by its time, by EINTR 
 
 sigtimedwait(2) tells a program to block what it waits for, so the right column is about programs with a mistake. For the third row whoever sends asks the set too, so this piece needs nothing of 5.5.
 
-**A stop ends the call, and doesn't pause it.** It answers EINTR as it's told to stand, and stands on its way out. So a signal that comes while the process stands is *not* its answer, though it's what it wanted. It waits, and the next call gets it. The same goes for a SIGCONT that it waits for *(record: `waits_for_signals-stops`)*. So 5.5's `EvenByAStop` is decided before the thread stands. Until 5.5 is there, no process stops.
+**A stop ends the call, and doesn't pause it.** It answers EINTR as it's told to stand, and stands on its way out. So a signal that comes while the process stands is *not* its answer, though it's what it wanted. It waits, and the next call gets it. The same goes for a SIGCONT that it waits for *(record: `waits_for_signals-stops`)*. So a look of a call that would sleep takes nothing of its set once a halt has begun, and that look is the call's last. A call with a time of 0 isn't cut short, and looks as ever.
 
 **What it brings along**
 
@@ -607,7 +612,7 @@ So b2 lets a look go down once, with a `Map::starting_at_mut` in the core, and 6
 
 *Files:* `carrick-kernel/src/halt.rs` (new, neutral), and in Linux's crate `stop.rs` (new), `signal/state.rs`, `signal.rs`, `family.rs`, `sleep.rs`.
 
-**This is the piece's page.** It replaces the first draft's text. What Linux does is on record unless it says otherwise: `stop_threads`, `stops_and_conts`, `orphaned_group`, `wait4 signals`, `kill stopped`, `stopmatrix`, `stop_news`, `stop_short`.
+**This is the piece's page.** It replaces the first draft's text. What Linux does is on record unless it says otherwise: `stop_threads`, `stops_and_conts`, `orphaned_group`, `wait4 signals`, `kill stopped`, `stopmatrix`, `stop_news`, `stop_short`, `stop_heir`.
 
 **The core has one new thing, and it's no wait.** A `Halt` says whether some threads have to stand still, and counts those that don't yet. Linux has one for each process. Windows would have one for each thread, because `SuspendThread` means one thread. Whoever has a `Halt` keeps it under a lock of its own, so the core needn't know which one.
 
@@ -664,7 +669,7 @@ impl<S: Sys> Cx<'_, S> {
 
 **One way out: SIGCONT ends the halt in the hold in which it's sent,** whatever the process wants done with that signal. A kill ends the wait of each thread as it ends any other.
 
-**SIGCONT has two walks, and they end for different reasons.** One takes the stop signals back that wait, as today, and gives up if a newer stop signal has come. The other tells everybody to look, **and only a newer halt ends it.** A newer signal doesn't: SIGTSTP may have a handler, be ignored, or find the group orphaned. Then no halt begins, nobody would walk again, and those that the first walk hadn't reached would stand for ever in a process that isn't stopped. If a newer halt has begun, its own walk goes to everybody.
+**SIGCONT has one walk, with two purposes, and they end for different reasons.** It takes the stop signals back that wait, as today, and that ends if a newer stop signal has come. And if it has ended a halt, it tells everybody to look, **and only a newer halt ends that.** A newer signal doesn't: SIGTSTP may have a handler, be ignored, or find the group orphaned. Then no halt begins, nobody would walk again, and those that the walk hadn't reached would stand for ever in a process that isn't stopped. If a newer halt has begun, its own walk goes to everybody.
 
 **Who wakes whom**
 
@@ -672,7 +677,8 @@ impl<S: Sys> Cx<'_, S> {
 |---|---|---|
 | A thread in a wait, or in its program, that has to stand | whoever took the signal | an alert to each, in a `Walk` of 64 for each hold. It finishes this before it stands itself, also if it is killed meanwhile |
 | A new thread of a process that has to stand | its maker | it's counted in the hold that enters it, and gets its alert there. So it stands before its first instruction |
-| A standing thread | whoever sends SIGCONT | a walk of its own, which only a newer halt ends. A thread that it reaches late only sleeps longer |
+| A standing thread | whoever sends SIGCONT | the walk that also takes the stop signals back. Only a newer halt ends this part of it. A thread that it reaches late only sleeps longer |
+| An heir that sleeps in `wait4` or `waitid` | the hold in which the last orphan comes | it looks at each orphan that has news |
 | A standing thread | a kill, an `exit_group` or an `execve` of another thread | as every wait. A thread that has counted itself and leaves changes no count |
 | A parent in `wait4` or `waitid` | the last thread that stands or leaves, or whoever sends SIGCONT | a turn at the parent's gate, and SIGCHLD unless `SA_NOCLDSTOP` |
 
@@ -684,9 +690,12 @@ impl<S: Sys> Cx<'_, S> {
 
 **Two rests, not one.** With more than 64 threads in the parent, one hold may not find the thread that takes SIGCHLD. So the last thread that stands has two walks to finish before it sleeps: its own process's, if it began the halt, and its parent's. Otherwise the parent's 65th thread would hear of the stop only when the process goes on. SIGCONT to a group has two rests for each member. `Unfinished` has places for them, and `send_to` gets a second one.
 
-**If the parent is just leaving,** its children go to their heir in several holds, and the heir sees them only after the last. News in between would come to an heir who asks and finds nothing, and never hears again. So whoever has news, a stop or a continue, first helps the parent to leave (`helps_until`), as somebody who ends does. The count and the news are *inside* of the question that it asks, so they come in the very hold in which nobody is leaving. In a hold of their own, a second process could begin to leave before that. A SIGCONT to a group ends its hold before a member whose parent is just leaving, and goes on with that one after the help.
+**Whoever sleeps in a wait is woken after that hold,** 8 in each of the next ones, because each look is a whole wait (`a_portion_of_sleepers_is_asked_in_a_short_hold`) *(changed on 2026-12-30, with 5.7's portions)*. It looks for itself then, as a new wait does, so it's right however late it comes. The news stands in the child's entry by then, and whoever sent it goes on with the rest, as with SIGCHLD (`TheOtherSleepersArentWoken`). Each portion looks at everything that is there, and not only at this child. So if another child stops meanwhile, the newer round has the older one's news too. An end in between asks everybody about itself, and that doesn't count as the round's look (`AnyLookIsTheRounds`). *Models:* `carrick-sync`'s `rounds.rs`, with something to take between two portions, and with two rounds at once.
 
-The last thread that *leaves* can have news too, and helps as well. It can't call `helps_until` as it is: that asks for an `At<Top>`, and a thread on its way out has an `At<Drain>` and another way to pause (`exiting.pauses()`). So layer b first lets `helps_until` take the pause from its caller, and work from `Drain` on.
+**If the parent is just leaving,** its children go to their heir in several holds, and the heir sees them only after the last. Whoever has news doesn't help first. It does what an end does: the news stays with the child, wherever that stands by then, and goes along with it. *(Changed on 2026-12-29. The first plan let whoever has news help the parent to leave. The model holds without that, and so there is one path less, also for the last thread that leaves.)* Two things follow:
+
+- **If the child is the heir's already,** the heir gets SIGCHLD before it can see the child. If it asks then, its wait helps the other one to leave, as after an orphan's end (`knows_of_half_an_end`).
+- **If a thread of the heir sleeps in a wait already,** it looks once all orphans have come: for one that has ended, that stands, or that has gone on. So it can't sleep on beside its own SIGCHLD. This also wakes it for news that is older than its parent's end. Linux doesn't do that *(asked: `stop_heir`)*, and `docs/linux.md` says why it stays so.
 
 **A thread that leaves counts until it takes no more signals** (`takes_no_more`), and not until its place goes. What it still does after that may take long, beside a child in `vfork`, and a shell would wait for it. `takes_no_more` has only the signals' lock, and nearly always no halt is on. Then the thread comes off the count in that same hold, by a function that says "it's on" otherwise, and never has an `AllStand`. If it's on, the thread lets go, and comes back with the family's lock around it, because it may be the last. A halt that begins in between counts it still, and one that begins after it doesn't.
 
@@ -695,46 +704,50 @@ The last thread that *leaves* can have news too, and helps as well. It can't cal
 | Kind | After a mere stop |
 |---|---|
 | `Restarts` and `Interrupted` | The thread tries again inside the call, with the old deadline. A `futex` that was moved meanwhile is back at its first number *(record: `futex_requeue stopped`)* |
-| `Anew`, which is new: `rt_sigsuspend`, `ppoll`, `pselect6`, `select` | It's made again from the start, behind whatever its old mask lets through |
+| `BehindAStop::IsMadeAgain`: `rt_sigsuspend`, `ppoll`, and `pselect6` and `select` once they are there | It's made again from the start, behind whatever its old mask lets through |
 | `EvenByAStop` | EINTR, and that is decided before it stands. A signal that comes while it stands isn't this call's any more: it waits for the next one *(asked, for 5.4)* |
 
-- **`Anew` explains three things that looked odd.** The handler of a signal that only the call's own mask blocks runs after the stop, and the call still waits. The time that it stood doesn't count, because the call writes back what is left and begins with that. And a signal that the call's mask lets through still ends it with EINTR, because the first look after the stop goes by that mask.
-- **If `ppoll` or a `select` can't write what is left, it answers EINTR** instead *(asked: `stop_short ppoll`)*. Otherwise it would begin with its whole time again, and a program that is stopped often enough would never come to its end.
-- **A sleep writes what is left before it stands,** so the time that it stands isn't in there. If it can't write, it ends with EFAULT, and the thread stands on its way out. If a handler ends it after the stop, it doesn't write again.
+- **That explains three things that looked odd.** The handler of a signal that only the call's own mask blocks runs after the stop, and the call still waits. The time that it stood doesn't count, because the call writes back what is left and begins with that. And a signal that the call's mask lets through still ends it with EINTR, because the first look after the stop goes by that mask.
+- **If `ppoll` or a `select` can't write what is left, it answers EINTR** instead *(records: `stop_short-ppoll`, `stop_short-select`)*. Otherwise it would begin with its whole time again, and a program that is stopped often enough would never come to its end.
+- **A sleep writes what was left before it stood,** so the time that it stands isn't in there. If it can't write, it ends with EFAULT. Linux writes before the process stands, and we do once it goes on (`docs/linux.md`). If a handler ends it after the stop, it doesn't write again.
 - **A `write` that has put some bytes into a pipe** answers how many, as for any signal.
 
 **Signals while a process has to stand.** All but SIGKILL wait, also one that would end it. A second stop signal waits too, and SIGCONT takes it back.
 
-**Orphaned groups.** SIGTSTP, SIGTTIN and SIGTTOU do nothing in one, and SIGSTOP does. A group is orphaned if no member has a parent in another group of the same session. Nobody keeps that. Whoever needs to know looks at the members, 64 for each hold, and has the answer with the first one that has such a parent. Two need to know:
+**Orphaned groups.** SIGTSTP, SIGTTIN and SIGTTOU do nothing in one, and SIGSTOP does. A group is orphaned if no member has a parent in another group of the same session. A member that has ended counts no more, also before somebody has waited for it, and a new parent counts at once *(record: `orphaned_ties`)*. Nobody keeps that. Whoever needs to know looks at the members, 64 for each hold, and has the answer with the first one that has such a parent. Two need to know (`family/ties.rs`):
 
-- **The thread that takes one of the three signals.** A tie that it finds counts only in that hold. So the halt begins in the very hold in which the tie is found. In between, the last tie could go, its owner would find nobody standing, and then the process would stop.
-- **A process that ends.** It looks at its own group, **also if it has no child:** it may have been that group's last tie *(asked: `stop_short tie`)*. And it looks at the groups of its children, whose tie it was.
+- **The thread that takes one of the three signals.** A tie that it finds counts only in that hold. So the halt begins in the very hold in which the tie is found. In between, the last tie could go, its owner would find nobody standing, and then the process would stop. If somebody is just leaving, it helps that one to its end first: whoever leaves is no tie any more, and may have given some of its children to an heir who is one.
+- **A process that ends.** It looks at the group of each child whose tie it was, once the last one there has its new parent. Then it looks at its own group, **also if it has no child:** it may have been that group's last tie *(asked: `stop_short tie`)*.
+- **Whoever goes to another group or session helps too, if somebody is just leaving** (`AMoveOvertakesAnEnd`). The leaver gives its children away hold by hold, and only the last one of a group makes it look there. If that one went away before its turn, nobody would look, and a member would stand for ever *(found in the review of #5647)*.
 
-A count for each group says how many of its processes have to stand. Nearly always it's 0, and an end looks no further. It has to go along when a process that stands changes its group (`setpgid` by its parent, or `setsid`), and when it ends. If a group is orphaned now and somebody in it has to stand, all of it gets SIGHUP and then SIGCONT, with code 128 and process 0.
+**"Nobody ties it" is known only after the last member,** and that may take several holds. If somebody gets a tie meanwhile, by a move or a new parent, the look begins again. That can only happen if somebody else has got on. *Where to begin if it has to be faster:* count such moves for each group, and not for the whole family.
+
+A count for each group says how many of its processes may have to stand. Nearly always it's 0, and an end looks no further. It goes up in the hold in which a halt begins, goes along when the process changes its group, and goes down when it ends. Nobody hears here that a process goes on, so whoever looks at the group later finds that out, and then it goes down too. Whoever was killed while it stood doesn't count: it goes out *(record: `orphaned_ties`)*. If a group is orphaned now and somebody in it has to stand, all of it gets SIGHUP and then SIGCONT, with code 128 and process 0. All that comes before whoever ends has left its family. A tie that goes in another way, by `setpgid` or `setsid`, tells nobody.
 
 **What can go wrong**
 
 | | The meeting | What must hold, and why | Planted |
 |---|---|---|---|
-| 1 | SIGCONT and a second stop before a standing thread has run | It counts itself again, because the number is new | `ASecondStopHasTheOldNumber` |
+| 1 | SIGCONT and a second stop before a standing thread has run | It counts itself again, because the number is new | `ASecondHaltHasTheOldNumber`, in the core |
 | 2 | Two or three walks at once: "stand", "go on", and the next "stand" | An alert only says "look", so one that comes late does no harm. Whoever changes the state last always goes to everybody, from the beginning. An older one ends at a newer halt, but only to save time | `ANewWalkBeginsWhereTheOldOneWas` |
 | 2a | A stop signal that stops nobody, such as one with a handler, between two holds of SIGCONT's walk | All are told to go on. Only a newer halt ends that walk | `AnySignalEndsTheWalk` |
-| 3 | The last thread that ran leaves as the others stand | "All stand" comes out once, by whichever is later | `AnExitForgetsTheStop` |
+| 3 | The last thread that ran leaves as the others stand | "All stand" comes out once, by whichever is later | `AnExitForgetsTheHalt`, in the core |
 | 4 | A thread is made during a stop | It's counted, told, and stands | `ANewThreadMissesTheStop` |
 | 5 | A signal with a handler during the stop | It runs as soon as the process goes on | `ASignalDuringTheStopIsForgotten` |
 | 6 | A stop for one thread waits there, SIGCONT is sent, and its walk hasn't come to that thread yet | The thread doesn't stop. A stop remembers how many SIGCONT there had been, and is void if there are more by now. Several can wait in one thread, and they share one number. So whoever notes a new one first throws away those that are void. That may also end a difference that `docs/linux.md` lists, for more than 64 threads | `AStopOutlivesTheContinue` |
-| 7 | A thread waits for a turn that a standing thread has | Can't be: nobody stands with a turn. The type of `Cx` keeps spinlocks out, and the model `stops` has a turn | `AThreadStandsWithATurn` |
-| 8 | Two wait for one piece of news | One gets it, in one hold of the gate | `BothWaitersHearIt` |
-| 8a | A child has news as its parent leaves | It helps the parent to leave. In the hold in which nobody leaves any more, its heir has the child, and gets the news and SIGCHLD | `TheHeirCantSeeItYet` |
+| 7 | A thread waits for a turn that a standing thread has | Can't be: nobody stands with a turn. The type of `Cx` keeps spinlocks out, and the model `stops` has a thread that waits for a turn | – : one function stands for a call's wait, and one on the way out. No other place can |
+| 8 | Two wait for one piece of news | Both are woken, and one of them gets it, in one hold of the family's lock. If only one were woken, it might find another child first, and the other one would sleep on | `BothWaitersHearIt`, `OneSleeperLooksForAll` |
+| 8a | A child has news as its parent leaves | The news goes along with the child. SIGCHLD goes to whoever has the child in that hold. An heir that asks helps the parent to leave first, and one that sleeps looks once all orphans have come | `TheHeirCantSeeItYet`, `ASleepingHeirHearsOnlyOfEnds`, `AnOrphansStopIsForgotten` |
 | 8b | The parent has more than 64 threads, and only the last one takes SIGCHLD | Whoever has the news finishes that walk before it stands | `TheParentsRestIsForgotten` |
 | 8c | SIGTERM as some threads stand, and one is in a long copy | It waits, whoever finds it. After the end of the halt it ends the process | `ABreathEndsAStoppedProcess` |
 | 8d | A halt begins as a thread waits for a turn (`wait_until_fatal`), or comes back to its `fork` (`comes_first`) | The thread has its alert again on its way out, and stands | `AnAlertForTheHaltIsLost` |
 | 8e | A thread leaves as a halt begins | It's off the count, or it counts until it comes back with the family's lock. Never counted, and gone | `WhoeverHasGoneStillCounts` |
-| 9 | A group becomes orphaned as a member stops | Either the signal does nothing, or the group gets SIGHUP and SIGCONT. Both look under the family's lock, a process counts from the hold in which its halt begins, and that is the hold in which its tie was found | `AnOrphanedGroupStops` |
-| 9a | A process without a child ends, and was its group's last tie | It looks at its own group too | `OnlyParentsAreTies` |
-| 9b | A process that stands goes to another group, or ends | The count of both groups is right. One that is too low would never be looked at | `TheCountStaysWithTheGroup`, `TheDeadStillStand` |
-| 10 | Somebody joins the group while its members are looked at in several holds | One that is there from the beginning is never missed. One that comes behind the look may be, and then SIGTSTP does nothing, as if it had come first. `docs/linux.md` says so in layer d | – |
-| 11 | The process ends while it has to stand, or a stop signal is taken as it ends | The parent hears of the end alone. Each thread leaves, and none stands any more. If the last one that ran leaves before those that stood, all stand for a moment. Then the kernel's process says that it is ending, and nobody tells the parent | `ADeadProcessHasStopped` |
+| 8f | A parent is in `vfork`, or another call that only a fatal signal ends, and its process gets a stop | The stop waits for that thread, and no other one takes it, or the process would stop before the child has let go *(asked: `stop_short`; for the other calls: inferred)*. In `vfork` the thread hears of nothing but a kill. In the other calls it hears of the stop, and doesn't pass it on | `AStopTakesTheLastThread`, `AStopIsPassedOn` |
+| 9 | A group becomes orphaned as a member stops | Either the signal does nothing, or the group gets SIGHUP and SIGCONT. Both look under the family's lock, a process counts from the hold in which its halt begins, and that is the hold in which its tie was found | `AnOldTieCounts`, `AStopOvertakesAnEnd` |
+| 9a | A process without a child ends, and was its group's last tie | It looks at its own group too | `AnEndUntiesOnlyChildren` |
+| 9b | A process that stands goes to another group, or ends | The count of both groups is right. One that is too low would never be looked at | `AMoveForgetsWhoStands`, `TheKilledStandOn` |
+| 10 | Somebody joins the group while its members are looked at in several holds | Whoever gets a tie meanwhile, by a move or a new parent, makes the look begin again, so none is missed. A child that is made meanwhile has its parent in the group, and is no tie. *Once `CLONE_PARENT` is there, it can be one, and then a fork has to count as a move too* | `ALookMissesAMove`, `OnlyWhoComesAfterTheMakerIsAsked` |
+| 11 | The process ends while it has to stand, or a stop signal is taken as it ends, or it's killed while its parent hasn't asked for its last news yet | The parent hears of the end alone, as on Linux *(record: `stop_unread`)*. The child's entry may still say that it stands or has gone on. So **whoever tells a parent of that asks first** whether the kernel's process still goes on, in the hold of the family's lock in which it tells: a wait as it takes the news, and SIGCHLD as it's sent. Neither can do it without the answer, which has a type and lives no longer than the hold. If the process is ending, a wait throws the news away and looks again. A sleeper is only woken, and then looks as a new wait does. An entry that has an end takes nothing else. If each thread leaves by its own `exit`, the process says that it ends only later than its last thread comes off the count, but then nobody is left who could stand | `OldNewsOutlivesAKill`, `ADeadProcessHasStopped`, `LateNewsHidesAnEnd`, `AnEmptyHouseStands` |
 | 11a | `execve` takes the other threads away | They leave as at an end, and the process goes on. The one that stays has the same entry in `OfOne`, whatever number it has afterwards, so its `Stood` stays too. If it has to stand, it does so before the new program's first instruction | `AnExecForgetsTheStop` |
 | 12 | No memory | Nothing here takes any. A sleep's write may need a page, and that comes before the thread counts itself | the stumble tests |
 
@@ -745,6 +758,7 @@ A count for each group says how many of its processes have to stand. Nearly alwa
 1. A stop and a continue send SIGCHLD, also if the child's `clone` named another signal for its end, or none.
 2. The news goes along with an orphan: a new parent hears of a stop or a continue that the old one hadn't asked for.
 3. If one child has stopped and another one has ended, a wait for any child gives the older one. So `wait4` looks at the first of each half of the row, and takes the lowest turn.
+4. The new parent finds an orphan's news with its next wait, once, and gets no SIGCHLD for it. One that sleeps in `wait4` with `WUNTRACED` or `WCONTINUED` already sleeps on (`stop_heir`).
 
 On Linux the child sends its SIGCHLD for a continue itself, once it runs, and a wait can hear of it a moment before. Here both come in the hold of whoever sends SIGCONT.
 
@@ -757,12 +771,12 @@ On Linux the child sends its SIGCHLD for a continue itself, once it runs, and a 
 | | Layer | Green with it |
 |---|---|---|
 | a | `Halt`, `stands_still` and the model `halts` | the model |
-| b | A process stops and goes on, and its parent hears of it: `wait4`, `waitid`, SIGCHLD | `stop_threads`, `stop_threads waits`, `stop_threads vfork`, `kill stopped`, `wait4 signals`, `stops_and_conts`, `stop_news`, `stop_short` |
-| c | What becomes of each call | `nanosleep stopped`, `stop_short ppoll`, and `stopmatrix` for the calls that are there |
-| d | Orphaned groups | `orphaned_group`, `stop_short tie`, `sigstopjobcontrol` |
+| b | A process stops and goes on, and its parent hears of it: `wait4`, `waitid`, SIGCHLD | `kill stopped`, `wait4 signals`, `stops_and_conts`, `stop_news`, `stop_heir`, `nanosleep stopped`. With the letter T of layer e also `stop_threads`, `stop_threads waits`, `stop_threads vfork` and `stop_short` |
+| c | What becomes of each call | `stop_short ppoll`. The three parts of `stopmatrix` also ask `pselect6`, `select`, `epoll` and the letter T. Each call has a test on the fake CPU too |
+| d | Orphaned groups | `stop_short tie`, `sigstopjobcontrol`, `orphaned_ties`. `orphaned_group` also calls `rt_sigtimedwait`, so it comes with that (5.4) |
 | e | The letter T in `/proc`, on top of 5.10's `stat` | `proclife`, `killpgz` |
 
-`epollstopcont` and the rows of `stopmatrix` for `poll`, `select`, `epoll` and `rt_sigtimedwait` come with those calls.
+`epollstopcont` and the rows of `stopmatrix` for `poll`, `select`, `epoll` and `rt_sigtimedwait` came with those calls, and all three parts run.
 
 **Considered, and left out.** *One gate for each process, where all its threads stand:* opening it would wake 1,000 threads in one hold. *The sender starts the stop:* then there would be a second way for a signal that was held back, and the parent in `vfork` would need a rule of its own. *A count of ties for each group:* whoever changes his own group would have to go through all of his children.
 
@@ -770,125 +784,446 @@ On Linux the child sends its SIGCHLD for a continue itself, once it runs, and a 
 
 ### 5.6 Waiting for many: `poll`, `select`, `eventfd`
 
-*Files:* `marks.rs`, `eventfd.rs` (new), `files.rs`, `descriptors.rs`, `pipe.rs`, `write.rs`, `carrick-sync/src/gate.rs`.
+*Files:* `polls.rs`, `eventfd.rs` (new), `files.rs`, `descriptors.rs`, `pipe.rs`, `carrick-sync/src/gate.rs`, `carrick-mem/src/collections.rs`.
 
-- **Everything that can be waited for has a `Gate<Marks, ObjectL>`,** and shows there what is true now. A pipe has one for each end. It updates them at the end of each turn, as it does `seen` today *(code: `pipe.rs`)*, so nobody sees a pipe half changed. `seen` goes: the readers' line sleeps at the marks too.
-- **`poll` is `wait_any` over one `Watch` for each descriptor.** The watches lie in the heap, pinned, in one array with the list. `wait_any` takes a slice of references today; for 10,000 descriptors that would be one more array, so the set gives its n-th watch instead.
-- **Joining 10,000 queues is no single hold.** With the split each join is a hold of that object's own lock. Until then each opens the kernel's lock in between, and a `breathe` comes after every 64.
-- **The first look asks nobody to wait.** If something is ready, no watch joins, and there's no wake and no request.
+- **Everything that can be waited for keeps its own gate,** the one that its readers and writers sleep at, and there is no second state beside it. A pipe has one for each end, an input its stream's *(page: #5400)*.
+- **A wake says only "look again".** A round looks at every descriptor by its number. If something is ready, or there's no time, that is the answer. Otherwise the thread joins all gates, sleeps, leaves all of them, and looks again with the same end of its time. Somebody else may have read the byte meanwhile, and then it sleeps once more.
+- **Nothing else is waited for between the first join and the last leave.** A thread has one word, and it says what it waits for. Only joins, leaves and giving way come in between. The files' counts and the program's memory come before or after. `Word::arm` stops the kernel if somebody waits there all the same.
+- **No gate with an order can be polled.** There the first who can't go holds up all behind it, so a poller there would never hear. `Watch::new` doesn't build for such a state.
+- **Whoever lines up may have to be heard:** a poll of an input makes the kernel ask the host for bytes. `State::comes` says so to the state, in the hold of the join. It changes only the state itself.
+- **`poll` is `wait_any` over one `Watch` for each descriptor.** The watches lie in the heap, pinned, in one array with the list. `wait_any` takes a slice of references today; for 10,000 descriptors that would be one more array, so the set gives its n-th watch instead *(built: `Pinned`)*. The lists count for the container, each page from when it's there.
+- **Joining 10,000 queues is no single hold.** Each join is a hold of that object's own lock, and after every 64 the thread gives way, as it joins and as it leaves. The lists go in portions too.
+- **The first look asks nobody to wait.** If something is ready, no watch joins, and there's no wake and no request. A `ppoll` with a set and no time asks no gate at all: it only hears a signal.
 - **Each descriptor counts once for each line of the list,** also if it's there twice. −1 is skipped, a closed one is `POLLNVAL`, and `POLLHUP` and `POLLERR` come unasked (poll(2)).
 - **The files stay open while it waits.** `poll` holds a reference to each. If another thread closes one, `poll` goes on with it. select(2) calls the result unspecified. On Linux the close itself wakes nobody, and then the number is looked up again: with a byte for the old file, or when the time is over, the answer was `POLLNVAL` *(record: `epoll_numbers threads`)*. We do the same.
-- **`select` and `pselect6`** are the same with other lists: "readable" is IN, HUP or ERR, "writable" OUT or ERR, "exceptional" PRI (select(2)). Bits above the first argument aren't read. A closed descriptor is EBADF.
+- **`select` and `pselect6`** are the same with other lists: "readable" is IN, HUP or ERR, "writable" OUT or ERR, "exceptional" PRI (select(2)). Bits above the first argument aren't read. A closed descriptor is EBADF, but only when the call begins. If somebody closes one later, the next look puts it into each set that has asked for it. One opened with `O_PATH` is in all of them from the start *(asked: Linux 6.12)*.
 - **A temporary mask** is 5.1's. If something is ready, the answer is that, and a waiting signal's handler doesn't run in the call *(record)*.
-- **`eventfd`** is a counter with marks and the pipe's two lines: writers wait when it would pass 2⁶⁴−2. A `read` gives all and leaves 0, or 1 with `EFD_SEMAPHORE`. All ones is EINVAL, and so is a buffer below 8 bytes *(record)*.
+- **`eventfd`** is a counter with one gate for its readers and writers, and nobody has a turn. Whoever goes on changes the number in the same hold, so two readers never get the same. Whoever only watches sleeps elsewhere, at one of two gates of their own: one for something, and one for room (`Shown`, 5.7). So they are in nobody's way. Writers wait when it would pass 2⁶⁴−2. A `read` gives all and leaves 0, or 1 with `EFD_SEMAPHORE`. All ones is EINVAL, and so is a buffer below 8 bytes *(record)*.
 
 **What a wait costs:** joining and leaving each queue, so it grows with the list, as on Linux. There, 10,000 took 814 µs for one round, and an epoll set with as many 5.2 µs *(asked once)*.
 
-*Tests:* `polls`, `ppollunblock`, `selectnfds`, `selecttimeout`, `eventfdsignalmatrix` once 5.9 is there, `pipelargewrite`, `forkexecstorm`. **It needs a page** for `Marks` in the pipe, because that changes who wakes a poller, and for a gate that wakes in portions: 64 in one hold, and the rest in the next. 5.7 and 5.9 use that too, and it changes how a gate wakes. So it gets a model in `carrick-sync`: somebody joins or leaves between two portions, and nobody is missed. *Models:* the pipe's own and `wait_any`'s in `carrick-sync` must hold as they are, and `marks` is new: a pipe's end that changes beside a `poll` over both ends. *Miri:* the pinned watches, with a kill in the middle of joining. *Planted:* `PollJoinsWhatIsReady`, `AWatchStaysBehind`, `HupHasToBeAsked`, `MarksComeAfterTheTurn`, `TheSecondLineIsForgotten`.
+*Tests:* `polls`, `ppollunblock`, `selectnfds`, `selecttimeout`, `eventfdsignalmatrix` once 5.9 is there, `pipelargewrite`, `forkexecstorm`. **It has a page** (#5400). A gate that wakes in portions is 5.7's fifth change *(built)*. *Models:* the pipe's own and `wait_any`'s in `carrick-sync` must hold as they are, and one is new: a thread waits for bytes of one pipe and room in another *(built: `one_thread_at_two_pipes`)*. An eventfd's are in `counters.rs` of `carrick-guest-linux`: a poller beside a reader, two readers with one each, a full number with a writer and a poller, a kill beside a write, and what is news though a look finds the same as before. *Miri:* the pinned watches, with a kill in the middle of joining. *Planted:* `AnyStays`, `HupHasToBeAsked`, `AWakeIsAnAnswer`, `OnlyTheFirstIsJoined`, `ALongWaitKeepsItsCpu`, `ALongListGoesAtOnce`, `WhatIsPinnedIsFree`, `WhoeverHearsTakesTheNews`, `NobodyHearsOfRoom`. *If it has to be faster:* begin with the first look over many descriptors of which none is ever ready, and not with the gates.
 
 ### 5.7 `epoll`
 
-**The waiting set is neutral, and the key belongs to the personality** (director, 2026-12-28).
+**The waiting set is neutral, and the key belongs to the personality** (director, 2026-12-28). The plan and its reading are on #5400 (29 December), and what was decided there stands here.
 
-- **The neutral half** knows a set of things that are watched, and that an item is reported by exactly one of those who compete for it. It doesn't know what the items are called, and it lies in a neutral crate, where the lint refuses Linux's names already (charter, rule 7).
-- **Linux's half** has the key `{ file, fd }`, the numbers of `epoll_ctl`, and all rules about descriptors, such as the old number that is still reported. The key is a type parameter or an associated type. No `Fd` in the neutral half, in no field, no signature and no generic default.
-- **Not now:** a time limit of the set's own, an answer that comes later to somebody who isn't asleep in a call, and a test with another key. They wait until a running program needs them. Linux's `epoll_wait` keeps its own deadline.
+*Files:* `carrick-kernel/src/lookout.rs` and `shown.rs`, with `model/lookouts.rs` and `model/shown.rs`, `carrick-kernel/src/pipe.rs`, `carrick-guest-linux/src/epoll.rs` (new), `descriptors.rs`.
 
-*Files:* `epoll.rs` (new, in both crates), `descriptors.rs`.
+**In the core: a `Lookout`, a list of entries that somebody can take now, and each is taken by exactly one.** An entry comes there in one of two ways. It *watches* something: then it's an object that waits at that thing's gate (D4.4), never a thread, and puts itself in line. Or somebody *puts it there*, once, because something is done.
+
+| | Linux: `epoll` | A second personality: a port |
+|---|---|---|
+| An entry that watches | each `EPOLL_CTL_ADD` | "tell this port when that object is signalled" |
+| An entry that is put there | none | a packet that a program posts, and later the end of an operation that went on after its call. It has no key, and today's line is a list of keys, so the line gets a second kind of place then. Whoever posts it brings its memory along |
+| After it was taken (`After`) | stays (level), waits for something newer (edge), or for a new request (`EPOLLONESHOT`) | waits for a new request. A packet is gone |
+| If its thing has nothing any more | it leaves the line | it stays in line until somebody takes it |
+| What a grant does to the thing | it only looks | it takes, if the object resets itself |
+| Its key, and what a program gets back | `{ file, fd }`, and 64 bits | its own |
+| Which thread is woken | all who sleep for the set, and the first to come takes the turn | its own rule |
+
+So the core has the entries, their line, what happens after a take, and a gate that says "something is in line". **The personality has the keys, the numbers, the errors and the order of its threads.** No `Fd` in the neutral half, in no field, no signature and no generic default. Only Linux's side of the rows about leaving the line and about grants is in the code. The first program that needs the other side brings a type for it. The port's column comes from public documentation, and its real system is asked before anybody builds it. **Not now:** a time limit of the lookout's own, and the operation that goes on after its call. That one is an owner of a packet, and needs only "put it there".
 
 ```rust
-pub(crate) struct Epoll<S: Sys> {
-    /// First in line, as at a pipe: only one sleeps for this set, and passes the turn on.
-    line: Mutex<(), PositionL, S>,
-    /// Whoever takes events out, or changes what is watched.
-    turn: Mutex<(), SizeL, S>,
-    list: Locked<List<S>, WatchL, S>,
-    /// IN while `list.ready` isn't empty. An epoll set can be watched itself.
-    marks: Gate<Marks, ObjectL, S>,
+// carrick-kernel/src/lookout.rs. `P` is what a personality brings: its key, its things, and which of their signs count.
+pub struct Lookout<P, S> { list: Locked<List<P, S>, WatchL, S>, watching: Ref<Watching<There, S>>, by: Ref<Tally<S>> }
+struct List<P, S> {
+    all: Map<P::Key, Ref<Entry<P, S>>, S>,
+    line: Map<Ticket, InLine<P, S>, S>, next: Ticket,
+    /// It's news only when an entry comes into the line.
+    shown: Shown<There>,
+    held: Held<S>,
 }
-struct List<S: Sys> { all: Map<Key, Entry<S>, S>, ready: Map<Place, Key, S>, next: Place }
-/// What was asked for lies here, under the list's lock, and not in the item: two locks of one rank can't be held together.
-struct Entry<S: Sys> { item: Ref<Item<S>>, asked: Asked, at: Option<Place> }
-/// An open file and the number under which it was added. The same file can be there under two numbers.
-/// **Linux's half only.** The neutral half gets it as a parameter, see above.
-struct Key { file: FileId, fd: Fd }
-struct Item<S: Sys> { epoll: Ref<Epoll<S>>, thing: Shown<S>, node: Node<Marks>, key: Key }
-impl<S: Sys> Item<S> {
-    /// The only function that moves an item. Right in every situation, whoever calls it and however often.
+/// At a thing's gate. The number of the first one is how much news there had been when somebody last heard of it.
+pub enum Awaits { SomethingNewerThan(Times), Something, NothingAnyMore }
+pub enum After { Stays, WaitsForNewer, WaitsToBeAsked, IsGone }
+/// What a gate says of what counts for somebody. One function says it, for whoever waits there and for whoever only looks.
+pub struct Sight { there: There, news: Times }
+impl<P, S> Entry<P, S> {
+    /// The only function that moves an entry. Right in every situation, whoever calls it and however often.
     fn looks(this: &Ref<Self>, at: &mut At<'_, Drain>);
 }
-impl<S: Sys> Observer<Marks> for Item<S> { type Ref = Ref<Item<S>>; fn granted(this: &Ref<Self>, at: &mut At<'_, Drain>, _: Found) { Self::looks(this, at) } }
 ```
 
-- **An item is an object that waits** (D4.4), and never a thread. It's either off the ready list and waits for "ready", or on it and waits for "not any more". So the set itself is readable exactly as long as something in it is. That matters for a set inside a set: read the inner one's data, and the outer one isn't ready any more *(record)*.
-- **A wake costs the same for 10 and for 10,000 watched ones:** one grant, one place in the ready list. Nobody goes through the others.
-- **`looks` takes the list, then the marks,** compares, moves the item, and enrols it again. Two may run at once for one item. Each does the whole look under the list's lock, so the second finds that nothing is left to do.
-- **`looks` compares the entry's item with itself.** An item finds its entry by the key. After DEL and an ADD with the same key, a late grant of the old item finds the new one's entry, and must leave that alone (row 22).
-- **Level and edge.** Level: the item goes to the end of the ready list when it's reported, and stays as long as it's true. So with room for two events, five ready ones come as 3 1, 5 2, 4 3, 1 5 *(asked once)*. Edge: it leaves the list when it's reported, and waits for `Newer`. Each write is news, also if there were bytes before; taking a part out is none; `EPOLL_CTL_MOD` makes all that is true news again; "writable" is news only when a full pipe has a free page again *(record)*.
+**Who owns what, and who wakes whom**
+
+- **The thing's gate is the one truth.** An entry has one node for each gate of its thing, and keeps nothing of what it saw but the number of its last report.
+- **Out of the line, an entry waits at all its gates for something. In line, it waits at one, one that still says something, for "nothing any more".** Then it looks at the others, and goes on to the next that has something, or leaves the line. So a set is readable exactly as long as something in it is. A set in a set needs that *(record)*: read the inner one's data, and the outer one isn't ready any more. To wait at two would never end: a stream's end with bytes to read and no room says "nothing" at the second gate already.
+- **`looks` has the list's lock from its first step to its last.** The entry with this key leaves its gates, looks at its thing, moves, and enrols again. It leaves them first, so it doesn't matter whether another CPU has enrolled it meanwhile. After DEL and an ADD with the same key, a late grant looks at the new entry, which is right at any time (row 22). Only an end and a settling have to know that it's still the same one. Two may run at once, and the second finds that nothing is left to do.
+- **News is a number in the gate that is there already.** Whoever changes a thing counts in the same hold: a pipe's readers' side for each write that put bytes in, its writers' side each time a full pipe has a free page again or somebody sets its size, and both when the other side has gone. It only grows. **"Newer" always means "newer than this number, and something is there".** Otherwise an edge that somebody has emptied before `looks` runs would be granted again at once, for ever. A stream and a timer get their number with the first set that watches them.
+- **What the lookout shows changes after the list's lock has opened,** so nobody is woken inside the kernel's lock. How that goes is the same for everything that can be watched: `Shown`, below.
+- **Whoever finds the line empty shows that itself, with what it has just read, before it sleeps.** Otherwise it would go round until the CPU that emptied the line has come to it. With no time to wait, a call looks at the list and never at `shown`.
+- **A thread in `epoll_wait`** sleeps at `shown`, and stands in no line. So something new wakes all who sleep there. With one thread to a set, as most programs have it, that costs nothing. With many, each of them looks once, and all but one sleep again. Waking one alone comes only with a measurement that asks for it. With no time to wait, a call never sleeps there. With the set's turn (`SizeL`) it looks at up to 64 entries, copies them out, and then settles each: to the end of the line, or out of it. For an edge it keeps the number of the look that was *reported*. **It takes only entries that were in line when the call began:** one ticket, read once, also if it comes back for the next 64.
+- **ADD, MOD and DEL need the turn too,** so nothing changes between a look and its copy, but for the end of a file.
+- **A gate has one function that says what is there** (`Sight`), and one says if that ends a wait (`Awaits::is_met`). Whoever waits at a gate and whoever only looks go by the same two. If they could differ, an entry would be granted, find nothing, and be granted again, without an end.
+- **A container may watch only so many things** (`Lookouts`), all its sets together, as `max_user_watches` in epoll(7). Whoever adds one more hears that before any memory is taken. The personality says how many: Linux reckons it from the machine's memory. *(Built.)* *Planted:* `AContainerWatchesWithoutEnd`, `WhoeverIsRefusedTakesMemory`, `OneOfThemStaysCounted`, `TwoGetTheLastOne`.
+- **Memory counts for the container of whoever made the set:** the set, its entries, its line, and an entry's place in a file's list. DEL, a file's end and a set's end each give theirs back. Only ADD can hear that there is none, before anything is joined. `Map::take` gives a place's memory to the next that goes in, so an entry moves without any.
+
+**Ends**
+
+- **An entry holds the thing and not the open file.** Otherwise a file in a set would never close. **Who watches an open file is a counted object of its own,** held by the file and by each of its entries. The file's end marks it as over and takes the entries out: out of that list, then out of the set's, one after the other, because both are `WatchL`. A set's end finds the list through its entries. Whoever removes an entry drops it only after the list's lock has opened. *(Built: `Onlookers`.)* *Tests:* `an_entry_goes_in_each_order`, `an_open_file_forgets_who_has_watched_it`. *Planted:* `AnOldEntryStaysWithItsFile`, `AnOldEndTakesTheNewOne`.
+- **If another number still stands for the file, it stays,** and is reported under the old number *(record)*. DEL by that old number is then EBADF.
+- **A set ends with its *open file*,** as a pipe's end does, and not at its last reference: its entries hold the set. A call that sleeps in it holds the file, so another thread's `close` ends no wait *(record: `epoll_numbers threads`)*.
+- **A set in a set:** a ring is ELOOP, and more than five in a row too *(record)*. Whoever adds one holds a sleeping lock of the machine's Linux part, `ShapeL` (11, new), **taken before the set's turn.** The walk goes without recursion and visits each set once for each depth: a set notes under its list's lock which walk has been there, and how deep.
+
+**What a hold costs at most** *(reckoned from the code, not measured)*. A `Map` is balanced, so with 2²⁰ entries it has at most 29 levels. To settle one entry is: find it (29), take it out of the line (58, down and up), and put it in at the end (58). That is about 150 steps, and a few at the thing's gate. 64 of them would be more than the 6,000 that a hold may have, so **each entry is settled in a hold of its own.** 64 is only how many are copied out together. One thing goes over all who wait at one gate, and has no limit yet: a change of that gate (#5179). The last change below is for that.
+
+**Linux's rules**
+
+- **Level and edge.** Level: with room for two events, five ready ones come as 3 1, 5 2, 4 3, 1 5 *(record: `epoll_line`)*. Edge: each write is news, also if there were bytes before; taking a part out is none; `EPOLL_CTL_MOD` makes all that is true news again; "writable" is news when a full pipe has a free page again, and with each size that somebody sets, if there is room then *(record: `epoll_edges`)*.
 - **`EPOLLONESHOT`** asks for nothing after its report, until MOD.
 - **`EPOLLEXCLUSIVE`** is accepted, with its rules: only with ADD, not with ONESHOT, not for a set (EINVAL each, *(record)*). *My choice:* it wakes all the same. epoll_ctl(2) promises "one or more", so that is right. `docs/linux.md` lists the difference.
-- **Several threads at one set:** level, one write: all four return. Edge: one *(both asked once)*. The line gives exactly that: the first takes its events, and the next one looks.
-- **Events are copied out with the turn held,** and the items change only after the copy. A bad address is EFAULT, and the event is still there *(record)*.
-- **A closed file leaves by itself.** Each open file has a list of who watches it, made when the first one does. Its end (`Pooled::last`) takes the items out: first out of the file's list, then out of the set's, one after the other, because both locks have the same rank. If another number still stands for the file, it stays, and is reported under the old number *(record)*. DEL by that old number is then EBADF.
-- **A set's own end** hangs at the end of its *open file*, as a pipe's end does, and not at the set's last reference: its items hold the set, so that one would never go. It takes all items away, and that breaks the ring.
-- **In portions,** as a long process end (#5306): a set's end with many items, and a file's change or end with many watchers. A gate grants 64 of them in one hold, and goes on in the next, as a wake of many futex sleepers does.
-- **A set in a set:** a ring is ELOOP, and more than five in a row too *(record)*. Whoever adds a set to a set holds one sleeping lock of the machine's Linux part, and walks with a stack of its own, not with recursion.
+- **Several threads at one set:** level, one write: all four return. Edge: one *(record: `epoll_line-threads`)*. Taking turns gives exactly that: all wake, the first takes its events, and each of the others looks. For an edge they find nothing, and sleep again.
+- **A bad address is EFAULT,** and the event is still there *(record)*. Nothing has moved before the copy. **If the list ends in a hole, the call says how many had room,** and only those count as told. The first one without room is the first of the next call *(record: `epoll_line-hole`)*. So EFAULT is only for the first event of all.
+- **An eventfd has two numbers, as a pipe has.** Each `write` that works is news to whoever reads, also one of 0 if something is there. Each `read` that works is news to whoever writes, also if something is left. One that fails is news to nobody *(record: `epoll_edges`)*. If one entry asks for both, either news brings it, and it says all that is there *(record: `epoll_counters`)*. *(Built.)* *Tests:* `each_call_of_an_eventfd_is_news`, and two scenarios in `counters.rs`. *Planted:* `AWriteBehindAnotherIsNoNews`, `ARoomThatWasThereIsNoNews`, `NobodyShowsANumber`, `APollLeavesTheOldNumber`, `WhatNobodyAskedForIsLookedAt`.
 - **What can't be watched** is EPERM: files of an image, folders, the null device *(record)*.
 
-*Tests:* `epolls`, `pollevent`, and the `epoll…` programs of the list. **Its page** is this section with rows 21 to 27 of section 5. *Model `epoll`, before the code:* one item, one file; a write, a read, a close, a DEL, a DEL with an ADD after it and a wait, two at a time. *Miri:* the life of an item in each order of file's end, set's end and DEL. *Planted:* `AnEdgeIsTakenTwice`, `AnEventIsLostByABadAddress`, `ReadyItemsAreNeverLookedAt`, `AClosedFileStays`, `MovedToTheFront`, `OneShotFiresAgain`, `ALevelItemLeaves`, `TheInnerSetIsForgotten`, `AnOldItemMovesTheNewOne`.
+**In five changes, each right by itself**
+
+1. The records that are missing (section 7). A pipe's number of news, and its new wants.
+2. `lookout.rs`, with its model first. Only tests use it.
+3. `epoll_create1`, `epoll_ctl` and `epoll_wait`, with their old names and times. *(Built for pipes and eventfds. Sets in sets, `epoll_pwait2` and signal descriptors in a set leave this slice: #5693.)* *Tests:* `epolls.rs`, and the `epoll…` programs. *Planted:* `EachRoundHasItsOwnEnd`, `AHoleHidesWhatWasTold`, `AnEventIsLostByABadAddress`, `AClosedFileIsStillWatched`, `WhatIsExclusiveChanges`, `ALookAtASetHearsASignal`, `NobodyShowsASetsEntries`.
+4. *(Built.)* A place knows which queue it's in, so whoever leaves needs no walk to check that (#5557). *Test:* `whoever_leaves_looks_at_one`.
+5. *(Built, for the two sides of a pipe.)* **A gate that wakes in portions** (#5179, `gate/rounds.rs`): if all who wait only look, a hold looks at 64, and whoever changed the thing goes on with the next after it has opened the lock. If somebody else changes the thing meanwhile, that one takes over, and the first may go. *The page is in #5179.* A parent's sleepers hear of a stop in the same way (5.5), though they may also take something at that gate: an end. An end asks all of them in its own hold.
+   - **No mark says where it goes on.** The gate counts its changes, and each place knows which one somebody has looked at it for. Those with an old number stand in front. Whoever was looked at and stays goes to the back.
+   - **The rest belongs to the thread that made the change.** A call goes on in `Pipe::turn`, before anything else that may wait: the one that it would sleep for may be in that rest. The end of a pipe's side goes on as every end in parts does (below), and keeps the pipe until then.
+   - *Models:* `rounds.rs` in `carrick-sync`. *Tests:* `a_byte_with_a_long_list_takes_short_holds` has the exact holds and steps, and the tests of `poll_lists` a real program. *Planted:* `TheRestIsForgotten`, `ANewChangeIsTheOldRound`, `WhoeverComesIsOld`, `WhoeverIsLookedAtStaysInFront`, `TheSameIsNews`, `AnOldRoundGoesOn`, `APortionIsAll`, `TheRestComesAfterTheCall`, `APipesEndForgetsTheRest`.
+   - **Looking at one who waits counts as 6 steps** towards the 6,000 of a hold, at every gate. *Planted:* `ALookIsNoStep`.
+   - **One stays out for now,** and still looks at all who wait in one hold:
+
+   | What | Why | What it needs |
+   |---|---|---|
+   | An input's gate | Its readers take the turn there, and an answer of the host changes it. No thread is there who would own the rest | A gate of its own for those who only watch, and an owner for the rest of an answer |
+
+**`Shown`: one gate for everything that can be watched** (`shown.rs`, built with its model and used by the lookout; the page is in #5179). A thing keeps its state, with its own lock. What everybody may see of it is a copy, in a gate of its own.
+
+- **`Shown` says what is there, and `Wants` says what counts** for whoever waits, and until when. One function says if a want is met, for the gate and for whoever asks the thing.
+- **`Shown::becomes` makes the next one, in the hold that changes the thing.** If nothing is different, there is nothing to show. **Each flag that wasn't there before is news,** so no thing can forget to say so: also the end behind bytes that nobody has read. Only the thing knows if more has come of what was there already.
+- **It's shown after that hold.** Two CPUs may come in the wrong order then. Each change has a version, and an older one changes nothing.
+- **Whoever looks asks the thing, and shows what it has read before it sleeps.** Otherwise something older could end its wait at once, again and again.
+- **An object that asks shows it too** (`Watching::looks`): the entry of a set looks in a hold, so whoever is left then is for the kernel's thread. *Planted:* `AnObjectLeavesTheOldOne`.
+- **Each hold looks at 64 who wait, and whoever has changed the thing goes on.** At a drain point nobody can pause. So the rest goes on a list, `Rests`, for a thread of the kernel's own: one hold of one thing, and then the next thing. **The list counts nothing:** whoever waits for a thing has a count on it, so a thing that ends has nobody left to tell, and takes itself off. The thread counts one only for its turn. If the list had the last count, memory that nobody uses would wait for that thread. In one drain only the first change looks at anybody there, so what happens between two pauses doesn't grow with the number of things.
+- **The control thread begins that one** (`Kernel::has_the_rests`), before the first command. Only the list's gate wakes it. It has no process, and `sysinfo` doesn't count it. When the machine stops, the control thread waits until every process has left, and only then says that the list is over. A launch that comes too late says of its container that nobody ever comes. After that a thing may still change, but nobody waits for it, and the hold of the change sees that: nothing comes on the list any more, or the kernel stops. *Planted:* `NobodyHasTheRests`, `AFailedLaunchSaysNothing`, `AnEmptyQueueHasARest`, `ItsOwnThreadIsAPrograms`.
+- *Planted:* `AnOlderOneIsShown`, `AnOlderOneLosesItsNews`, `WhoeverLooksLeavesTheOldOne`, `WhatDoesntCountEndsAWait`, `SomethingNewIsNoNews`, `TheEndBehindBytesIsNoNews`, `TheListIsForgotten`, `ItIsInTheListTwice`, `OneThingAtATime`, `TheListHasACount`, `TheListKeepsWhatHasGone`, `EachChangeInADrainLooks`.
+
+**What a thread has let go ends in parts** (`finishes`, built with its models). One owner: the thread whose call let it go, wherever it runs.
+
+- The scheduler takes a thread's rest along (`takes_its_rest`, `has_its_rest_again`). *Test:* `each_finishes_what_it_has_let_go`, on the real scheduler: two threads on one CPU, and each does only its own parts. *Planted:* `ARestStaysOnItsCpu`.
+- It is finished in three places: before a call goes back, before a thread leaves for good, and in `Word::sleep` before a sleep that may be long. Each kind of long sleep has its own scenario and its own planted mistake: at one gate, with another deadline, at several gates, and beside a line. *Planted:* `ACallGoesBackWithARest`, `AnEndLeavesItsRest`, `ALongSleepIsMarkedShort`, `ARearmingSleepIsMarkedShort`, `ASleepAtManyIsMarkedShort`, `ASleepBesideIsMarkedShort`. A short sleep takes the rest along, and the next long one finishes it (`ARestComesBackUnseen`).
+- **At the third one the thread stands in its queues already.** So it may be woken, killed or granted its turn between two parts, and its time may be over. If its wait is over after a part, it goes on with its call, and finishes the others at the call's end or before its next long sleep. It does at least one part each time, so it comes to an end. One that is killed does them all there, because it has nothing else to do (`AllPartsComeFirst`, `AKilledOneStops`). It's asked once whether the wait is over, because a kill right behind that turns the answer round (`TheDoorIsAskedTwice`). *Models:* `carrick-sync`'s `rest.rs`, and `the_first_in_line_has_a_rest` in `line.rs`. *Planted:* `ADoorForgetsTheWake`.
+- **One part takes at most as long as a hold,** and the test counts it: 32 entries of a set, with all that they let go, take about 4,000 of the 6,000 steps. **How many parts there are has no limit.**
+- **With nothing to finish, a sleep pays one look at one word.** *Tests:* `a_futex_wait_looks_once` and `a_reader_with_nothing_to_finish_looks_once` have the exact count.
+- A thread drains on its own stack before it sleeps, so the deepest wait and the deepest errand count together: at most 10 KiB. If it's more, the errand gets a smaller frame.
+
+**A program's end closes its files, and that may leave a rest.** Linux's part finishes it before the program's status is there (`LastOut::finishes`). *Test:* `whoever_hears_of_an_end_finds_no_entry_of_its_files`. *Planted:* `TheStatusBeforeTheRest`.
+
+**A difference on purpose, until a program needs it** (director, 2026-12-29): with `EPOLLET` for a set in a set, a write to something that is in the inner one's line already is no news to the outer one. On Linux it is *(record: `epoll_line-untaken`)*. How it would be built:
+
+- A fourth thing to wait for: "nothing any more, or something newer". `List::moves` asks for it instead of "nothing any more", but only while somebody watches this set for news, so the set has to know that.
+- *Scenario:* the first one who watches for news comes as a write does, to something that is in line already. *Planted:* that one hears of nothing.
+- What it costs: a grant for each such write, and only in a set that is watched like that.
+
+*If it has to be faster:* begin with "nothing any more", which costs two steps at the gate for each round of a level set.
+
+*Tests:* `epolls`, `pollevent`, and the `epoll…` programs of the list; a set of 10,000 entries that are all ready, with the steps of each hold; what counts for a container before and after DEL, a file's end and a set's end; 65 ready entries with room for more.
+
+*Model `lookouts` (built), over the shipped file:* things that are only a gate with a number, one with two gates of which one has something. A write, a read, the file's end, the set's end, a DEL, a DEL with an ADD after it, and a take, two at a time, also with a grant on another CPU's list. An edge that is emptied before `looks` runs. One edge and two takers. An entry in two sets, and a set in a set. What real Linux says in the records `epoll_line` and `epoll_line-news`, line by line: who comes first with little room, what a MOD does, and what a set in a set hears. **One CPU puts an entry in line as another one takes the last one out, with a thread asleep in the call:** it is woken if anything is in line at the end, and `shown` agrees with the list once nobody is on the way. Who frees an entry isn't the model's: loom doesn't see the counts of a `Ref`. *Miri:* the life of an entry in each order of file's end, set's end and DEL.
+
+*Planted:* `AnEdgeIsTakenTwice`, `AnEventIsLostByABadAddress`, `ReadyItemsAreNeverLookedAt`, `AClosedFileStays`, `MovedToTheFront`, `OneShotFiresAgain`, `ALevelItemLeaves`, `TheInnerSetIsForgotten`, `AnOldEndTakesTheNewOne`, `AWayHasNoEnd`, `AnEdgeWithNothingThere`, `InLineAtTwoGates`, `TheNewsIsTakenAtTheEnd` (the number of a later look), `EachRoundHasItsOwnEnd`, `AnEntryKeepsItsFileOpen`, `AnEntryCountsForNobody`, `AnEmptyLookoutCountsForNobody`, `ComingIntoLineIsNoNews`, `WhoeverAsksAnewHasHeard`, `WhoeverIsTakenStaysInFront`, `OnlyTheFirstGateIsTold`, `ANewSizeIsNoNews`, `AWalkGoesEachWay`.
+
+### 5.W The wall clock's gate, and one body for every wait
+
+*Files:* `carrick-sync/src/gate.rs`, `list.rs`, `level.rs`, `carrick-kernel/src/time.rs`, `futex.rs`, `sleep.rs`. **Two reviews have read this page, and their changes are in it.** Both halves change how a thread waits, so a model comes before the code of each. Layer 1 is built. Its text is here, and layer 2 brings its own.
+
+**What is wrong today.** Whoever sleeps until a time on the wall clock (`clock_nanosleep`, a futex wait with `FUTEX_CLOCK_REALTIME`) sleeps until a tick that it has reckoned itself. If the host sets the clock ahead, all of them wake and reckon again. For that there is a gate of setting numbers, a walk in portions, an alert, a node in each thread, and `wait_with_rearm`, which lets a futex sleeper go on without leaving its queue. A timer on the wall clock (`timerfd`, 5.8 c) would need all of that once more, and it has no thread to wake.
+
+**In two layers,** each right by itself, and layer 1 lands first. The second one replaces both users of the old way at once, so there are never two ways.
+
+| | Layer | What goes away | After |
+|---|---|---|---|
+| 1 | One body for every wait: `wait`, `wait_with` and `wait_any` are `wait_or_any` with an empty set, or with no gate of its own | the second copy of join, sleep and leave in `wait_any` | #5546 and `poll` (5.6), which change the same functions |
+| 2 | The wall clock is a gate with one alarm | `WallVersion`, `WallWaiters`, `WALL_CLOCK_ALERT`, `Thread::wall_node`, `wait_with_rearm`, the core's question whether a gate is a CPU's clock, and the race of a wake against a sleeper that sets its time anew | layer 1, and 5.8 a for its `Timer` |
+
+**All of several objects isn't part of this.** Nothing may be taken there before all are ready at the same moment, and here the first one that is ready decides. It gets a page of its own once a program needs it.
+
+#### Layer 1: one body for every wait
+
+`wait_with_rearm` still has a body of its own, for the futex sleepers by the wall clock. It goes with layer 2.
+
+**Who owns what.** Nothing new. A thread's word owns whether its wait is decided, and each gate owns its queue. A wait leaves every queue that it has joined before it returns.
+
+1. Its own gate comes first: the look (`want`) and the queue are one hold. If it refuses or has something already, nobody has joined anything.
+2. Then each watch of the set joins, in order, until one has decided the wait.
+3. The thread sleeps, with its deadline at this CPU's clock.
+4. It leaves each queue. At most one has a result, because the word is claimed once.
+
+**It leaves along the word's own list.** The trait `WatchSet` can't be `unsafe`, because a personality forbids unsafe code and implements it for `poll`. So the body can't rely on `nth` giving the same watch twice. It asks for each one once: it joins until one has decided the wait, and each one behind that only forgets what it still has. The word has a list of the places where its thread waits already, for the idle check *(code: `Word::places`, `also`)*. The set is borrowed for the whole wait and a watch is pinned, so no place goes away meanwhile. Four rules make that list enough:
+
+- **A join always puts its place into the list, and each leave takes the last one off,** the clock's too. So the list is empty when a wait ends, and no pointer to a place outlives it. A join does so also if the watch is ready as it joins and never queues. Otherwise the body leaves without finding that result.
+- **One watch is listed once, and its place says so.** Mark and list are one field in the place: "no wait has me", or "a wait has me, and joined that one before me". Only its thread touches it, under no lock, because the place may still stand in a queue when it's asked. The join sets it, and the leave clears it. A join looks at that mark before it does anything else, and if it's there, the kernel stops with a clear message, whether the watch still queues or was granted between the two joins. Without the mark nobody could tell: in the second case the place isn't queued any more, and the first one of a list points at nobody. Then it would point at itself, and leaving would never end. The two models for that stay: `one_watch_twice` and `one_watch_granted_and_listed_again`.
+- **Which one has won is a number that the caller knows.** The list has the last one first. So the body counts back from how many have joined.
+- **A result that nobody has fetched** is forgotten at the join, behind that look at the mark. Whoever isn't joined, because the wait is decided already, forgets it too: otherwise a program's poll could later take an answer from a wait before. The model `old_result_of_a_watch_that_never_joined` found that. Today it is a walk of its own through the set. If it came before the look at the mark, a watch that is listed twice and was granted in between would lose the very result that has won the wait.
+
+**A signal that waits already as the wait begins.** Every gate and every watch is asked first, and only then does an alert count. `wait_any` does so today, because Linux says "ready" before "interrupted". For a futex wait whose time is over already, real Linux was asked (6.12, x86-64, 200 calls of each; a tracer posted the signal as the call began, so it was surely there):
+
+| The call, with a signal that waits | Linux says |
+|---|---|
+| A futex wait until a moment that is over, on the wall clock or the monotonic one | ETIMEDOUT, each time |
+| A futex wait where another number stands | EAGAIN, each time |
+| A sleep until a moment that is over | 0, each time |
+| A futex wait or a sleep *for* no time | EINTR, nearly always |
+| `ppoll` for no time, with nothing ready | EINTR, each time |
+
+The handler runs on the way out each time, also where the call says that the time is over. A second person has asked the same in the same way, with the program stopped at the call's start, and got the same answers. A program by itself can't make sure that a signal comes just there. So this is no record, and stands only here.
+
+One case it can make sure of: `ppoll` for no time, whose mask lets a signal through that waits already. With nothing ready it says EINTR, and the handler runs. With something ready it says 1, and **no** handler runs, and the signal waits on. Real Linux has said both on both CPUs *(record: `poll-signals`)*. There the second one is asked with no end to its time, and not with no time.
+
+So a moment that is over is looked at before a signal, as every gate is here, and after the number. The wall clock's alarm in the set does that by itself. **On the monotonic clock carrick says EINTR today** *(code: `futex.rs`, `FutexTime::Moment`)*: layer 2 looks at that time too, in the hold in which it looks at the number. For how long somebody waits is another matter: that time is never over as the call begins, and `EINTR` is right.
+
+**It may run with a file's position or size held.** `join` and `leave` want `At<ChangeL>`, and not the token for "no lock held". Whoever holds a position or a size can lend that. It can't be `At<Drain>`: the walk over a set gives its CPU away after 64 watches *(code: 5.6)*, and nobody may do that with a spinlock held. Giving the CPU away with a position held is right. Others who want that position sleep until it's free, as they do while its holder waits for a full pipe, and a kill ends their wait. It costs those in that line one turn of the CPU for each 64 watches. `MayWaitForever` still says who may wait for ever at all.
+
+**What it may cost:** nothing for a wait without a set. `each_wait_holds_a_lock_so_often` counts how often a lock is held in each kind of wait: a read, a futex wait with a time, a sleep, and a `poll` of two. The numbers are the same as before.
+
+**Model, before the code:** its own gate and a set of two. One of them is ready as it joins; one is listed twice, still in the queue or granted already; and a set gives something else each time. Beside each: a wake, a kill, and a wake at the own gate behind its hold and before the set joins. *Planted:* `AReadyWatchIsntRemembered`, `NobodyNoticesASecondListing`, `ASecondListingForgetsTheFirst`, `TheSetIsAskedAgain`, `TheWinnerIsCountedFromTheFront`, and `AnyStays`, which is there.
+
+#### Layer 2: the wall clock is a gate with one alarm
+
+Its page comes with it. One of its changes is in the core:
+
+**A watch at a sorted gate.** Today `Watch::new` refuses every gate where a wait may have to stand in line. For `FIFO` that is right: whoever is in a set doesn't hold up a line. In a queue sorted by time nobody is overlooked, because whoever stands behind one that isn't due isn't due either. So in layer 2 the refusal stays for `FIFO` alone. A `SORTED` state promises that `ready` never says no to one and yes to another behind it. The check at the end of each hold looks at everybody in a test build, and holds it to that.
 
 ### 5.8 Timers
 
-*Files:* `timers.rs` (new), `carrick-kernel/src/{time,sched}.rs`, `carrick-linux-abi/src/itimer.rs` (new), and one arm in `sleep.rs`. Calls: `alarm`, `setitimer`, `getitimer`, `timerfd_create`, `timerfd_settime`, `timerfd_gettime`, `times`, and `clock_nanosleep` on the clock of CPU time, which slice 4 leaves to this piece.
+*Files:* `timers.rs`, `signal/state.rs`, `carrick-kernel/src/time.rs`, `carrick-linux-abi/src/itimer.rs` (new), and one arm in `sleep.rs`.
 
-**One mechanism:** a time is a place at a CPU's clock, which is a gate (D4.4). A thread's deadline is there already. A timer is an object that enrols there, and remembers at which CPU's.
+**In layers, and what the programs ask for first comes first.** Of this slice's list, 21 programs use `setitimer`, nearly all of them only as an alarm. One asks `getitimer`, one opens a `timerfd`, and none calls `timer_create`.
+
+| | Layer | Needs | Green with it |
+|---|---|---|---|
+| a | `alarm`, and `setitimer` and `getitimer` for `ITIMER_REAL` | 5.5's layer b, for a process that stands | `getitimer late`, `getitimer_again`, `alarmretval`, `waitrestart`, `preemptsigstorm`, and the programs that set an alarm so as not to hang. `getitimer alarm` also calls `rt_sigtimedwait`, so it waits for 5.4 |
+| b | `ITIMER_PROF`, `ITIMER_VIRTUAL` (`clock_nanosleep` by CPU time and `RLIMIT_CPU` leave this slice: #5692) | a page and a model of their own, `bells` | `getitimer`, `getitimer ends`, `getitimer exec`, `itimer`, `itimerprofidle`, `forks_under_a_timer` (`cpu_limit` and `clock_nanosleep threads` wait for #5692) |
+| c | `timerfd` on the monotonic clock (wall-clock timers leave this slice: #5692) | 5.6 for its marks, the file layer (#5439) | `timerfd_create`, `timerfd_create expires`, `pollevent`, `cut_short` (`timerfd_create wall` waits for #5692) |
+| d | `timer_create` and its family | 5.4, and 5.W for a time on the wall clock | nobody on this slice's list. `posixtimers`, `timersettimeabs` and `sigprofvdso` come later |
+
+**5.W isn't needed before layer c.** `ITIMER_REAL` goes by the counter, and no interval timer knows the wall clock. So 5.W keeps its own page, and what asks for it first is a futex wait with a wall time, not a timer.
+
+**What of `timer_create` could come before 5.4: only `SIGEV_NONE`,** a timer that tells nobody. Any other one's handler hears `SI_TIMER`, the timer's number, how many times were missed, and a value: timer_create(2), sigevent(3type). That is so without a `sigevent` too, where the value is the timer's number. So each needs a signal that carries a value, and that is 5.4's queue. `SIGEV_NONE` alone helps no program we know, so all of it waits.
+
+**One mechanism:** a time is a place at a CPU's clock, which is a gate (D4.4). A thread's deadline is there already. So can be something without a thread: an `Observer<Clock>` enrols with a node, and hears at the CPU's next drain point *(code: `gate.rs`. The model `timer_set_again` in `carrick-sync` has a timer as a personality writes it)*.
+
+#### Layer a: `ITIMER_REAL`
+
+**Who owns what**
+
+| State | Owner | Lock |
+|---|---|---|
+| What the timer is set to | the process, in its `Signals` beside the signals that wait | the signals' lock |
+| Its place at a clock | a node in the process's `Member`. So a timer needs no memory of its own, and `setitimer` never fails for want of it | that clock's |
+| At which CPU's clock it stands | the node itself | that clock's |
 
 ```rust
-/// A time that comes for something without a thread: once, or again and again.
-pub(crate) struct Timer<S: Sys> { node: Node<Clock>, set: Locked<Set, WatchL, S>, /* and its place at `wall_waiters`, for a time on the wall clock */ }
-struct Set { at_cpu: CpuId, next: Ticks, every: Option<Ticks>, turn: u64 }
-/// How many times have passed. Adds them up from the clock. Never by firing that often.
-fn passed(set: &mut Set, now: Ticks) -> u64;
+/// ITIMER_REAL: setitimer(2). `alarm` sets the same one.
+enum RealTimer {
+    Off,
+    /// It stands at a clock. `at` is what that clock compares, and `then` is the exact time, so that no interval grows.
+    Rings { at: Ticks, then: Moment, every: Option<Duration> },
+    /// It has rung, and stands still. Whoever takes the process's SIGALRM sets it again, whoever sent that one.
+    HasRung { then: Moment, every: Duration },
+}
 ```
 
-- **A timer fires once, and is set again only when somebody has taken it.** `timerfd`: at the `read`, which computes how many have passed. So a program that never reads costs one interrupt, and not a thousand a second. *(asked once)*: with an edge-triggered epoll set and no `read` there was one event in 52 ms, for a timer of 2 ms. With a `read` each time there were 24 in 50 ms.
-- **`ITIMER_REAL` is set again when its signal goes,** whichever way that is: a thread takes it for its handler, `rt_sigtimedwait` or a signalfd takes it, or it finds a SIGALRM from `kill` waiting and merges with that one. The signal's own bit says whether a timer stands behind it, and whoever clears the bit sets the timer again, in the same hold. If one way is forgotten, the timer is silent for ever. Whether `rt_sigaction(SIG_IGN)` throwing away an already-waiting blocked SIGALRM sets the timer again or leaves it standing is open *(never asked)*; a signal that is ignored as it comes does not set it again (the next point). While it's held back, nothing ticks: 50 ms held back with a 1 ms timer gave one handler *(record: `getitimer-late`)*. `alarm` is the same timer (setitimer(2)). A fork's child has none, and `execve` keeps it *(record)*.
-- **A timer whose SIGALRM is ignored as it comes stands still until `setitimer`,** also if there is a handler meanwhile *(record: `getitimer-late`)*. `getitimer` still tells its interval, and that nothing is left. So with an interval of 1 µs and SIGALRM ignored, it rings once and never again, and `rt_sigaction` has nothing to reckon.
-  - *Its test:* `an_ignored_alarm_doesnt_ring` on the fake CPU. The interval is 1 µs, SIGALRM is ignored, the program sleeps for 10 ms, and the interrupts are counted: one at most for the timer. Then a handler comes, and hears nothing until the timer is set again. *Planted:* `AnIgnoredTimerRingsOn`.
-- **An absolute time in the past** fires at once, and with an interval the first `read` has all that have passed: 1,011 for one second ago and 1 ms *(asked once, after 3 ms. A `read` at once gave EAGAIN)*.
-- **Setting one again throws away** what has passed and not been read *(record)*.
-- **`ITIMER_PROF`, `ITIMER_VIRTUAL` and that sleep count CPU time,** and need something that rings when a process has used so much. `Process::used` says how much it has used. *What I'd build:* when a thread of such a process gets a CPU, that CPU gets a time for what is left, divided by how many of its threads run now. When it comes, `used` is asked, and it's set again if it was too early. **A thread that is alone on its CPU gets no new turn,** so `setitimer` must also reach each CPU where the process runs already: it sends them the same nudge as a new affinity does, and each reckons its own time *(record: `getitimer-ends` has a thread that works while the one that asked sleeps)*. This is a new way to wake, so it gets a page and a model of its own, `bells`, before the code. An idle process has no timer at all. 200 ms of work with 1 ms gave 196 signals *(asked once)*.
-- **A clock that is set.** A program can't set ours, but the host's wall clock can change, by a little each second or by hours after a sleep. All who wait for a time on it, timers and threads, stand in one gate in the order of their times, and one alarm rings for the first (the trial of 5.F). When it rings, it looks at the wall clock again, because the clock may have been set back meanwhile, and nobody tells us that. *The first draft turned the time into ticks once. That is wrong since #5206.*
-- **A timer is counted for as long as it is set.** The host says that the clock has moved ahead only if somebody is counted as waiting (`has_waiters`), and today only a sleeping thread is.
-- **`TFD_TIMER_CANCEL_ON_SET`** could then be true to Linux: a `read` answers ECANCELED after a jump (timerfd_create(2)). What Linux counts as a jump, nobody has asked. Until then the flag is accepted, never fires, and `docs/linux.md` says so.
-- **Very short intervals:** a program may ask for 1 ns. It fires at most once for each time that the program takes it. So nothing runs away, and an ignored one rings only once. How much of a CPU is left for others beside such timers is measured (section 4).
+*The first draft had an object with a lock of its own (`WatchL`). That isn't needed here:* whoever takes the signal has the signals' lock already, and one lock can't fall out of step with itself. The order is the signals' lock, then a clock's (40, then 85), as when somebody is sent a signal.
 
-*Tests:* `ticks`, `itimer`, `itimerprofidle`, `alarmretval`, `waitrestart`, `sigwaitalarm`, `ringclockchild`, `timeclock`, `timeschildren`, `preemptsigstorm`, and `forks_under_a_timer`: slice 2's fork storm with a 1 ms `ITIMER_PROF`. **Its page** is this section, but for `bells` and the wall clock's gate, which get their own. *Model `timers`:* a timer that fires on one CPU as another sets it anew or takes it away; a wall clock that is set ahead and back beside it; and each way in which SIGALRM goes. *Planted:* `EachTickIsAnInterrupt`, `ASetTimerIsntCounted`, `AWorkerIsNeverTold`, `AnOldTurnFires`, `AChildInheritsTheTimer`, `TheOverrunsStartAtZero`, `AStoppedProcessLosesItsTime`, `AnIgnoredTimerRingsOn`.
+**One function sets the timer,** to any of the three, and nobody else writes the state. The core's `Timer` (`carrick-sync`) holds the half of it that has no Linux in it: whoever sets one takes it off its clock first. It begins with taking the node off its clock, *every* time. `granted`, whoever takes the signal, `setitimer` and the last exit all go through it. The reason is a call that comes late: the clock has granted the old time, and `granted` hasn't got the lock yet, as `setitimer` on another CPU sets a new time that is due at once. Then the late call finds a time that has come, and rings. That's right, but the node stands at the other clock by then. If it stayed there, whoever takes the signal would enrol it a second time, and that stops the kernel. (349 found this on the page.)
+
+**Taking it off needs no loop.** Only `enrol` changes the clock at which it stands, and only whoever has the signals' lock enrols it. If it was never at a clock, there is nothing to do. If a ring was granted and hasn't been handed over, it comes back and is dropped. For `setitimer` that is a right order: the old timer was stopped just before it rang.
+
+**Who wakes whom**
+
+| What happens | Who does it | How |
+|---|---|---|
+| The time comes | the CPU at whose clock the timer stands | its alarm rings, the clock grants the node, and `granted` runs at the drain point. The node's count keeps the `Member`, and `granted` takes the family's lock and then the signals', and looks at the state again: does it still ring, and has its time come? Then it sends SIGALRM to the process, with code 128 and no sender *(record: `getitimer-alarm`)*. With more than 64 threads it finishes the walk before it returns. *Why the family's lock:* the family keeps the kernel's `Process`, which SIGALRM ends if there is no handler, and every signal is sent under that lock. It finds the entry by the number, and only if that still holds this very `Member` |
+| The signal is taken | the thread that takes it: for a handler, for `rt_sigtimedwait`, or because it's ignored and let through | whoever takes a signal out says what goes with it *(code: `Gone`)*, and the same hold sets the timer again, at that thread's own CPU. The next time is the first multiple of the interval that hasn't passed. So however many were missed, one signal comes. Two other ways don't set it: SIGALRM that ends the process, and `rt_sigaction` that throws it away |
+| `setitimer`, `alarm` | the caller | one hold: the timer leaves its clock, wherever that is, and enrols at the caller's CPU. The answer about the old one comes from that hold too |
+
+- **The other two timers are never on in this layer.** Programs stop all three as they begin. So `getitimer` says for `ITIMER_VIRTUAL` and `ITIMER_PROF` that there is none, and to stop one works. Only to set one is unwritten, and counted.
+- **What `getitimer` tells.** In `Rings`, what is left until `then`, and at least a microsecond: with nothing left and no interval, a program would take it for switched off, although its signal hasn't come. In `HasRung`, the interval, and nothing left *(record: `getitimer-late`, 1000 and 0)*. A timer without an interval that has rung is `Off`.
+- **It rings once, and again only when somebody has taken its signal.** While SIGALRM is held back, nothing rings: 50 ms with a timer of 1 ms gave one handler *(record: `getitimer-late`)*. So an interval of 1 µs costs one interrupt for each handler that runs, and none for a program that doesn't look.
+- **If SIGALRM is ignored as it comes, the timer stands still,** also if there is a handler meanwhile *(record: `getitimer-late`)*. `getitimer` still tells its interval, and that nothing is left. The same goes if the signal waits and `rt_sigaction` throws it away. **The next SIGALRM of the process's that somebody takes sets the timer going again, also one from `kill`** *(record: `getitimer_again`)*. Whatever becomes of it: a handler hears it, `rt_sigtimedwait` answers with it, or it was held back, and is ignored as a thread lets it through. One for a single thread changes nothing, and nor does any other signal. So there is one state for all of this, and nobody has to remember whose signal it was.
+- **If SIGALRM waits already,** from `kill`, the two are one, and the first sender stays. Whoever takes it sets the timer again.
+- **It counts as somebody who waits.** A machine in which everybody sleeps, and one has an alarm, isn't stuck. The look at each clock's queue covers a node already *(code: `has_a_waiter`)*.
+
+**`fork`, `execve`, exit**
+
+| | What becomes of the timer |
+|---|---|
+| `fork`, `vfork`, `clone` for a process | The child has none *(record: `getitimer-exec`)*. Its `Signals` are new, so there is nothing to forget. A new *thread* shares its process's |
+| `execve` | It goes on *(record: the same)*. The process stays the same `Member`, so nothing is done. The new program has no handler, and SIGALRM ends it |
+| The process ends | The hold in which the last thread leaves takes the timer off its clock. Otherwise the node would keep the `Member` for up to 1,000 seconds. It writes `Off` in that hold. If the timer is ringing just then, `granted` finds `Off`, and does nothing. Its errand keeps the `Member` until that CPU's next drain point |
+| One thread ends | Nothing. If it was told of the SIGALRM and didn't take it, it passes that on, as for any signal |
+| The process stands still | The timer runs on. Its signal waits, as all do, and so it rings once at most |
+
+**What can go wrong**
+
+| | The meeting | What must hold, and why | Planted |
+|---|---|---|---|
+| 1 | It rings on CPU 1 as CPU 2 sets it anew | The late call finds a time that hasn't come, and does nothing. `withdraw` allows for one such call *(code: `gate.rs`)* | `AnOldTimeRings` |
+| 2 | It rings as the process ends, and the number belongs to somebody else by then | It holds its `Member`, never a number | none: it asks the family whether it still has this very `Member`, and has no number to ask by |
+| 3 | One way to take the signal forgets the timer, which is silent then for ever | `is_gone` gives back a value that has to be used, and only setting the timer again uses it. So the compiler finds the next way, such as `rt_sigtimedwait` | `ATakenAlarmIsTheLast` |
+| 4 | A second CPU takes it off another CPU's clock | The core gets one function for that. It follows the node to its clock, as a thread that leaves its wait does. Clocks are never freed | `ATimerLeavesThisCpusClock` |
+| 5 | `setitimer` as its last SIGALRM still waits | That one still comes. Taking it changes nothing, because the state says `Rings` | none: only `HasRung` can be set going, and the compiler sees to that |
+| 6 | An ignored SIGALRM with 1 µs | It rings once | `AnIgnoredTimerRingsOn` |
+| 7 | A long `fork` beside a timer of 1 ms | The signal is for one process, so the fork commits, and the handler runs behind it *(code: `SentToMany`)* | `ATimerStopsAFork`, which is there |
+| 8 | A child has its parent's timer | It has none | none: a child's `Signals` are new |
+| 9 | It rings for the old time as another CPU sets a new one that is due at once, and then somebody takes the signal | Whoever rings takes the node off too, so nobody enrols it twice | `ATimerIsSetWhereItStands` |
+
+**Asked first,** because no record said it: `getitimer_again`. Linux 7.0 on both CPUs and Linux 6.12 on x86-64 say the same:
+
+1. SIGALRM waits, and `rt_sigaction` throws it away. The timer stands still from then on.
+2. SIGALRM was ignored, and the timer stands still. A SIGALRM for one thread alone (`tkill`) has a handler run, and changes nothing. After one from `kill` that a handler takes, it comes again and again.
+3. While the process stands, no handler runs, and the timer goes on after that.
+4. SIGALRM is held back, and `rt_sigtimedwait` takes it, ignored or not. Each time the timer goes on.
+5. SIGALRM is ignored and held back. As it's let through, no handler runs, and the timer goes on.
+6. An interval that is longer than 63 bits of nanoseconds comes back as 9,223,372,036.854775 seconds.
+
+**What proves it.** *Model:* `timers`, with `signal/state.rs` by its path, as `families` has it: it rings beside `setitimer` on another CPU, also with a time that is due at once and a signal that is taken after that, beside a thread that takes the signal, and beside the last exit. No thread sleeps for ever, no signal comes for an old time, and nothing is left. **A timer waits without a thread, so its process shows it** to the check of an idle machine, which counts everything that waits (`a_machine_with_only_an_alarm_isnt_stuck`). *On the fake CPU, with exact ticks:* `an_ignored_alarm_doesnt_ring`, which counts the interrupts, a timer that keeps its beat although each handler is late, one that is set on one CPU and taken away on another, and a SIGALRM for one thread alone (`tkill`), which sets nothing again. *Nothing is left:* 2,000 processes that each end with an alarm of 1,000 seconds, counted once every CPU has had a drain point. *Measured, beside Docker:* what is left of a CPU for others beside a timer of 1 µs whose handler always runs (section 4, item 4), and a storm at 1 ms, the interrupts counted. The numbers go into the pull request, and only more than four times Docker's time holds it up (owner, 2026-12-29).
+
+**Where to begin once it has to be faster:** a clock's queue is a list in order. A tree in its place changes no caller, and nothing on this page. `tick` also grants all that is due in one hold, so 1,000 processes with the same second are 1,000 grants there. That is so for sleepers today, and the same change can give it portions.
+
+#### Layer b: CPU time
+
+`ITIMER_PROF`, `ITIMER_VIRTUAL`, `RLIMIT_CPU`, and `clock_nanosleep` by the clock of a process or a thread. All four ask for one thing that isn't there yet: somebody rings when so much CPU time *is used*. The model is `bells`.
+
+**The idea: time used is a clock, though not a CPU's.** A process gets two gates, one for all its time and one for its program's share. Timers, the limit and sleepers enrol there with a node and a time, and are granted in order. So Linux's half is nearly the one of layer a. What is new is who looks at such a clock, and when. A thread gets one such gate too, for `clock_nanosleep` by its clock. That's a step of its own, after the rest.
+
+**Who owns what**
+
+| State | Owner | Lock |
+|---|---|---|
+| Who waits for which time | the process's two gates, in the core's `Process` beside its `Account` | that gate's |
+| **The goal:** the earliest of those times, one for each gate | the process's `Account`, beside what it has used | the run queue's |
+| When this CPU looks next | the CPU, beside its timer's time, its slice and its brake | none, it's the CPU's own |
+| What a timer is set to, and its interval | the process, in an object of its own: `AtWork`. It gets one with the first such timer that it sets, and keeps it until it ends. So `Member` stays within 1 KiB, and a process that never asks has nothing for it | that object's, at the signals' level. Nobody has both |
+| The limit in seconds | the process, where its other limits are | as today |
+
+The order is the family's lock, `AtWork`'s, a gate's (as a clock's), and the run queue's innermost. No level is new.
+
+**A type of its own: `Meter`, and not `Clock`.** Time used and time passed can't be mixed up then, and nothing builds that enrols for one at the other.
+
+- *Its news go another way.* A clock tells its CPU of an earlier time (`time_was_set`), and the kernel stops if that isn't the caller's own. That check stays as it is, and a `Meter` never comes there. There is one function to enrol at a process's gate, and that one sets the goal itself.
+- *Whoever is granted hears which it was.* What it gets is `Rang`: whose time, all or the program's, and how much is used. A bare `Ticks` couldn't say that. A limit and an `ITIMER_PROF` stand at the same gate, so a ring for all time looks at both.
+
+**How long a gate lives: as long as its process, and nobody follows a node there.** A CPU's clock never goes away, so a `Timer` may remember where it stands. A process does go, and its `Member` may stay until the parent has asked. So these nodes have no `Timer` around them. Whoever sets one or takes it off names the process, and has a reference to it. The last thread takes them all off while it still is in the process, in the hold that marks the end, and nobody sets one after that. The idle check asks only processes that are there. If one is forgotten, the kernel stops as the gate goes, and not later at a wrong address. A sleeper by another process's clock (step 3) keeps a reference to that process for as long as it stands there.
+
+**Who wakes whom**
+
+| What happens | Who does it | How |
+|---|---|---|
+| Somebody asks for a time | the caller | It enrols, and then **sets the goal**: in one hold of the run queue's lock the goal becomes the *lesser* of itself and the new time, and if that changes it, the CPUs that run this process are read. Each of those gets a nudge, the caller's own too |
+| A CPU gets a thread, or keeps it after a look at the queue | that CPU, before the thread goes on, and after the hold in which it got it | If there is a goal, it reckons when to look: below. Without a goal that's one more word to read, and no process has one unless it asked |
+| The CPU's time to look has come | that CPU, in `catch_up` | In one hold it asks what is used. Not enough yet: it reckons again. Enough: it **takes the goal away**, and so only one CPU rings |
+| It rings | the same CPU, without that lock | It moves the gate on to what is used, which grants all whose time has come. Then it sets the goal to the gate's next time, exactly as above: **with a nudge for each CPU that runs the process** |
+| A timer is granted | the drain point, as in layer a | It takes the family's lock and `AtWork`'s, and looks at the state again. It enrols again **in the same hold**, and then sends the signal, code 128, still under the family's lock |
+
+**Why no ring is lost.** The goal is taken *before* the gate is looked at, and set *after* the enrolling. Whoever enrols before the look is seen by it. Whoever enrols after it sets the goal behind the taking, so it stays. The goal can be too early, and that costs one look. It's never too late, because outside of the taking it only goes down. It's the rule of a CPU's alarm, once more.
+
+**Why no CPU is overlooked.** The goal and the set of CPUs are in the same lock. A CPU that gets a thread later finds the goal there: it looks after that hold. One that has a thread already is in the set and gets the nudge. If its thread leaves before that comes, the nudge finds nothing to do.
+
+**While a CPU rings there is no goal.** Another CPU may look just then, or get a thread. It finds none, and sets itself no time. That's right only because whoever sets the next goal nudges it. Without that nudge, the thread of the CPU that rang goes to sleep, the other one computes for ever, and nobody looks. So setting a goal is one function with the nudge in it, for whoever asks and for whoever rings.
+
+**When to look: what is left, divided by the CPUs of the machine, and at least 1 ms, or all that is left if that is less.** The first draft divided by how many of its threads run *now*. That is wrong: A works alone, with 100 ms to go, and looks in 100 ms. B joins, reckons 50, and leaves after 49. Then 98 are used, but A still looks at 100, when 149 are. However many threads come and go, a process can't use more than all CPUs give. So no look is too late by more than the 1 ms, and nobody has to be told when a thread comes or goes. With less than 1 ms left, a CPU looks once all of that may be used up. The first code looked after 1 ms then too. A program that works 40 µs at a time and then sleeps heard of its time at the end of a sleep, and hardly ever in the middle of its work (`forks_under_a_timer`).
+
+- *It costs* a few looks more: with 8 CPUs and one thread about 45 on the way to a second, and never more than 1,000 a second on a CPU. *Where to begin once it has to be faster:* divide by the threads that the process has, if they are fewer.
+- *It's late* by at most 1 ms on each CPU that runs the process, and never early. An interval of 1 ms gives fewer signals than that says. So does Linux: 196 for 200 ms *(asked once)*.
+- *A timer rings at least 1 ms after it rang before,* however short its interval is. That is a rule of its own, because a CPU also looks when it is called, and whoever rings calls it. A ring uses CPU time too. With an interval of 3 µs and 200 threads that hold the signal back, the next one was due before the program had done anything, and it never ended.
+- A CPU that computes for nobody with a goal has no alarm, and neither has an idle process.
+- *If the last thread goes to sleep in that last millisecond,* the ring comes when one runs again. A program can't tell that from having used a little less.
+
+**The signals**
+
+- **PROF and VIRTUAL go on by themselves,** unlike `ITIMER_REAL`: ignored or held back, they are there again as soon as there is a handler, or it's let through *(record: `itimer_prof_threads`)*. So there is no `HasRung`, and whoever takes the signal does nothing. The next time is the first multiple of the interval that isn't used up. So one look sends one signal, however many were missed.
+- **One that is off keeps its interval,** if a program sets no time until the first signal and names one between two *(record: `getitimer`)*. `ITIMER_REAL` forgets it.
+- **They go to the process,** and a thread that doesn't hold them back gets them, whether it's the one that works or one that sleeps *(record: the same)*. That is how every signal to a process goes already.
+- **`RLIMIT_CPU`** stands at the clock for all time, with the lesser of both limits. At the soft one it sends SIGXCPU, and the soft one goes up by a second *(record: `cpu_limit`)*. At the hard one it sends SIGKILL, and no SIGXCPU if both are the same. SIGXCPU held back or ignored changes nothing about that *(records: `cpu_limit`, `cpu_limit_signals`)*. A soft limit of 0 rings at the first look.
+
+**`fork`, `execve`, exit**
+
+| | Timers | Limit |
+|---|---|---|
+| A child process | has none *(record: `getitimer-exec`)* | has its parent's, and its own time begins at 0 *(record: `cpu_limit-keeps`)*. So it enrols before it first runs. A fork that fails after that takes it off |
+| `execve` | go on *(record: the same)* | goes on, and so does the time used |
+| The end | the hold that takes the alarm of layer a off its clock takes these off too. A node keeps its `Member`, so one that is forgotten keeps both for ever | the same |
+
+**What can go wrong**
+
+| | The meeting | What must hold | Planted |
+|---|---|---|---|
+| 1 | A thread works on another CPU as somebody asks, and never enters the kernel | It gets the nudge | `AGoalIsOnlyNoted` |
+| 2 | A thread gets a CPU just as the goal is set | It finds the goal, or is in the set | `ACpuTakesAThreadWithoutItsGoal` |
+| 3 | Somebody asks for an earlier time as a CPU rings | The goal is taken before the look | `TheGoalIsTakenAfterTheLook` |
+| 4 | Two ask at once, the later time last | The lesser stays | `TheLastGoalCounts` |
+| 5 | Two CPUs find that it's enough | One takes the goal and rings | `EachCpuRings` |
+| 6 | A thread joins and leaves again | The look isn't late | `ALookGoesByWhoRunsNow` |
+| 7 | It rings as `setitimer` sets a later time, or as the process ends | The state is looked at again, as in layer a | `AnOldWorkTimeRings`, and `AWorkTimerOutlivesItsProcess` |
+| 8 | Everybody sleeps, and one of them by CPU time, or an `ITIMER_PROF` is set | Nobody works, so it never rings. The idle check hears of it as somebody who waits, and never as a hope: a machine with nothing else to wait for is stuck, and says so | `NobodyShowsWhoWaitsForWork`, with a test where everybody sleeps and only such a timer is set |
+| 9 | **A CPU looks, or gets a thread, while another one rings** | It gets the nudge for the next goal | `ARingSetsItsGoalUnsaid` |
+| 10 | A fork fails after the child's limit has enrolled | It takes the limit off again. The child's process never had a thread, so nobody else would | `AFailedForkKeepsItsLimit`, with step 2 |
+
+**Steps, each right by itself:** (1) the two gates, the goal, the look and `bells`, with `ITIMER_PROF` and `ITIMER_VIRTUAL`. (2) `RLIMIT_CPU`. (3) `clock_nanosleep` by a process's clock, then by a thread's, with the same goal in the thread's `Worked`.
+
+**What proves it.** *Model:* `bells`, with the real `Account`, run queue and gate: one asks while another works, joins, leaves and ends, and two times stand at one gate while two threads work. Each time rings once, never early, and never later than said. *On the fake CPU, with exact ticks:* the number of looks on the way to a second, none at all for a process without a goal, and a thread that joins and leaves. *Programs:* `getitimer`, `getitimer ends`, `getitimer exec`, the three of `cpu_limit`, `cpu_limit_signals`, `itimer_prof_threads`, `itimer`, `itimerprofidle`, `clock_nanosleep threads` and `forks_under_a_timer`. *Nothing is left:* 2,000 processes that each end with a timer and a limit.
+
+**Still to be asked of Linux:** what a sleeper hears if it goes by the clock of a child, and the child ends. Step 3 waits for that, and nothing else does.
+
+#### Later layers
+
+- **c: `timerfd`** is an object of its own, because a descriptor may outlive the process that made it. It is set again at the `read`, which computes how many times have passed and never fires that often. So a program that never reads costs one interrupt, and not a thousand a second. *(asked once)*: with an edge-triggered epoll set and no `read` there was one event in 52 ms, for a timer of 2 ms. With a `read` each time there were 24 in 50 ms.
+  - **Built, without the wall clock:** `bell.rs`. The timer is a gate as an eventfd's number is, and a clock opens it. What it waits for at a clock has its own small lock, on `WatchL`, because a gate of an object can't reach a clock. Whoever sets, reads or closes it goes through that lock and then the gate, and so does the clock when it rings. So the clock always waits for what the gate says, and a ring that is late for an old time opens nothing. *Model:* `bells` in `carrick-guest-linux`. The wall clock comes with 5.W (#5692), and a timer in an epoll set with whichever of the two is there last.
+  - **An absolute time in the past** fires at once, and with an interval the first `read` has all that have passed: 1,011 for one second ago and 1 ms *(asked once, after 3 ms. A `read` at once gave EAGAIN)*.
+  - **Setting one again throws away** what has passed and not been read *(record)*.
+  - **A clock that is set.** A program can't set ours, but the host's wall clock can change, by a little each second or by hours after a sleep. All who wait for a time on it, timers and threads, stand in one gate in the order of their times, and one alarm rings for the first (5.W). When it rings, it looks at the wall clock again, because the clock may have been set back meanwhile, and nobody tells us that.
+  - **Such a timer is counted for as long as it is set.** The host says that the wall clock has moved ahead only if somebody is counted as waiting (`has_waiters`), and today only a sleeping thread is.
+  - **`TFD_TIMER_CANCEL_ON_SET`** could then be true to Linux: a `read` answers ECANCELED after a jump (timerfd_create(2)). What Linux counts as a jump, nobody has asked. Until then the flag is accepted, never fires, and `docs/linux.md` says so.
+- **d: `timer_create`** is the same object as `timerfd`'s, with a signal in place of a descriptor. A child has none, and `execve` and the end of the process take them all: timer_create(2). It has a limit, because each keeps memory, and the page that builds it says which.
+
+*Tests, over all layers:* `ticks`, `itimer`, `itimerprofidle`, `alarmretval`, `waitrestart`, `sigwaitalarm` with 5.4, `ringclockchild`, `timeclock`, `timeschildren`, `preemptsigstorm`, and `forks_under_a_timer`: slice 2's fork storm with a 1 ms `ITIMER_PROF`.
 
 ### 5.9 Signals and processes as descriptors
 
-*Files:* `signalfd.rs`, `pidfd.rs` (new). Calls: `signalfd4`, `signalfd`, `pidfd_open`, `pidfd_send_signal`, and `CLONE_PIDFD` and `P_PIDFD` in the calls that are there. **Processes as descriptors come in one piece:** all four ways to get or use one.
+*Files:* `signalfd.rs`, `news.rs`, `pidfd.rs` (new). Calls: `signalfd4`, `signalfd`, `pidfd_open`, `pidfd_send_signal`, and `CLONE_PIDFD` and `P_PIDFD` in the calls that are there. **Processes as descriptors come in one piece:** all four ways to get or use one.
 
-- **A signalfd is a mask, not a mailbox** (signalfd(2)). Who reads gets *its own* signals: a child that has inherited one reads the child's. An epoll set reports those of the thread that added it *(record: `signalfd`)*. So there are marks in two places: one gate for the thread's own signals, and one for those of the process. Each is made when somebody watches it first, and changes in the same hold as its set. Whoever polls a signalfd waits at both, and an epoll item has a node in each. So here an item has two nodes, and not the one of the sketch in 5.7. So a signal for the process changes one gate, once, and nobody goes through the threads. The gate lets go of those whose mask has the signal, 64 in one hold.
+- **A signalfd is a mask, not a mailbox** (signalfd(2)). Who reads gets *its own* signals: a child that has inherited one reads the child's. An epoll set reports those of the thread that added it *(record: `signalfd`; signal descriptors in a set leave this slice: #5693)*. Each process has one gate for this, and it only counts. Whatever comes to the process or to one of its threads counts one up there, in the hold in which it begins to wait, and so does a new set, at the gate of whoever sets it. Whoever watches reads the count, then the set, then looks, and sleeps until the count is higher. A wake says only "look again". So nobody has to know which signal goes to whom. The gate is made at the first look, so a process without a signalfd has none.
 - **It takes a signal as `rt_sigtimedwait` does,** so both are one function. Ignored signals come too, if they are held back *(record)*.
-- **A pidfd is an open file with a reference to the family's `Member`,** never a number. It's readable once the process has ended. Then a signal still answers 0. After somebody has waited for it, it's ESRCH *(record: `pidfd`)*, though the number may belong to somebody new. **This is what N9 wants for programs.**
+- **A pidfd is an open file with a reference to what outlives the process (`About`), its family and its number,** and never the number alone. A `Member` would keep the signals and the children too. A stage is there, in a gate: it lives, it has ended, or it has gone (`Stage`). A wait by a pidfd goes by the child's birth, because its number may come back. It's readable once the process has ended. Then a signal still answers 0. After somebody has waited for it, it's ESRCH *(record: `pidfd`)*, though the number may belong to somebody new. **This is what N9 wants for programs.**
 - **It closes at an `execve`.** Its `read` is EINVAL *(record)*.
+- **An end has two changes: it has ended, and it has gone.** If the parent ignores SIGCHLD, both come in one drain. The first one looks at 64 who wait, and the second one is for the kernel's thread (5.7). They stay two, because whoever waits has to see the end before SIGCHLD is told *(record: `pidfd_wakes`)*.
+- **A thread has a stage of its own only if somebody asks for one,** with `PIDFD_THREAD`. The first thread's is its process's, whoever goes on without it *(record: `pidfd_execs`)*.
+- *Built with its models* (`model/exits.rs`). *Tests:* `a_pidfd_is_no_number`, `a_watched_end_is_a_short_hold`, `pidfds_go_with_their_feature`, and the programs `pidfd_open`, `pidfd_wakes`, `pidfd_execs`, `clone pidfd`, `clone3 pidfd`, `clone3pidfdsig` and `first_thread pidfd`.
 
-**It needs a page** for these two gates, who changes them and in which hold. *Model:* `signals`, with a watcher of each. *Tests:* `signalfd4`, `signalfdread`, `clone3pidfdsig`, `clone3signalflight`, `eventfdsignalmatrix`. *Planted:* `ASignalfdReadsItsMakers`, `APidfdIsANumber`, `TheHandlerRunsAndItIsRead`.
+**It has a page** (#5400). That had two gates, one for the process and one for each thread. One is enough: a watcher looks anew after each wake in any case. It wakes once more for a signal to another thread, and in return a signal counts at one place. All that sleep there wake in one hold, as at an eventfd. *Model:* `signalfds`. *Tests:* `signalfd4`, `signalfdread`, `clone3pidfdsig`, `clone3signalflight`, `eventfdsignalmatrix`. *Planted:* `ASignalComesUnshown`, `ANewSetTellsNobody`, `TheSetIsReadBeforeTheCount`, `ASignalIsReadAndStays`, `APidfdIsANumber`.
 
 ### 5.10 The files under `/proc` that the list opens
 
 *Files:* `proc.rs` (new). `/proc` is a mounted made-up tree where each file is a row in a table and its text is generated at the first `read` and on seeking back to 0.
 
-`/proc/<pid>/stat`, `/proc/<pid>/syscall`, `/proc/<pid>/task/<tid>/stat`, `/proc/<pid>/task/<tid>/syscall` (which `shared_proc.rs`, `several_signals`, `handler_helps`, and others read), and `/proc/<pid>/task` *(from the traces)*. `stat` has 52 fields (proc_pid_stat(5)). What we don't know is 0, and `docs/linux.md` lists it. The letter for the state comes from the thread's word: R, S and Z. **This lands before 5.5,** whose matrix reads it, and 5.5 adds T. **A look must not wake or stop anybody:** it reads under the family's and the signals' lock, and copies out before it writes. `syscall` reads a lock-free atomic snapshot written only when a thread sleeps (zero writes on non-blocking calls).
+`/proc/<pid>/stat`, `/proc/<pid>/status`, `/proc/<pid>/comm`, `/proc/<pid>/syscall`, `/proc/<pid>/task/<tid>/stat`, `/proc/<pid>/task/<tid>/status`, `/proc/<pid>/task/<tid>/comm`, `/proc/<pid>/task/<tid>/syscall` (which `shared_proc.rs`, `several_signals`, `handler_helps`, and others read), and `/proc/<pid>/task` *(from the traces)*. `stat` has 52 fields (proc_pid_stat(5)). What we don't know is 0, and `docs/linux.md` lists it. The letter for the state comes from the thread's word: R, S and Z. **This lands before 5.5,** whose matrix reads it, and 5.5 adds T. **A look must not wake or stop anybody:** it reads under the family's and the signals' lock, and copies out before it writes. `syscall` reads a lock-free atomic snapshot written only when a thread sleeps (zero writes on non-blocking calls). `status` emits only the lines the probes read (`Name`, `State`, `Tgid`, `Pid`, `PPid`, `Threads`, and the five signal masks); `comm` reads and writes the thread's 15-byte name for threads of the caller's own process.
+
+Other `/proc` files opened by probes outside 5.10's current scope (no code here):
+
+| File | Needed by |
+|---|---|
+| `/proc/<pid>/fd` and `/proc/<pid>/fd/<n>` | Slice 6+ (descriptor-path opens, `openat2`, `statfs` lifetime, `procexeidentity`) |
+| `/proc/<pid>/cmdline` | Slice 6+ (`execfailsurvive`, argv inspection) |
+| `/proc/<pid>/statm` (and `VmSize`/`VmRSS` in `status`) | Slice 6+ (`accounting`, memory accounting) |
+| `/proc/cpuinfo` and `/proc/stat` | Slice 6+ (`cpucount`, system CPU topology) |
 
 *Planted:* `AStoppedOneSleeps`, `TheNameEndsTheField` (a program's name may have a bracket and a space).
 
 ### 5.11 Who ends when memory runs out
 
-**In work, with a plan and a review of its own** (#4980). The first draft's text is out of date, and isn't repeated here. What the other pieces need to know:
+**Built as its plan says** (#4980). How the line and the picker work is in `SLICE2.md`, 2.8, and what a program and an embedder see is in `docs/linux.md`, "No memory left". What the other pieces need to know:
 
-- The one who ends comes from the container that uses the most memory (owner, 2026-12-27). One place picks. Whoever needs a page only waits, and stands in a line that a kill can leave from the middle.
+- The one who ends comes from the container that uses the most memory (owner, 2026-12-27). One place picks, a thread of the kernel's own. Whoever needs a page only waits, and stands in a line that a kill can leave from the middle.
 - `mmap` and `fork` still answer ENOMEM, and never end anybody.
 - **An exit must never need memory,** or this can't end. A handler's frame is built only for a thread that goes on. 5.5 has the same duty: a thread that stands and is killed asks for no page before its last word.
 - A stop must end the wait in the line for memory, and the thread then stands without a place in it (`SLICE2.md`, 2.8). That is 5.5's test, on 5.11's line.
@@ -902,9 +1237,9 @@ fn passed(set: &mut Set, now: Ticks) -> u64;
 3. **All together,** in pull requests for a short while with a printed seed, at night for 30 minutes with a new one, on each kind of CPU.
 4. **Before and after:** N and 2N rounds leave the same memory behind (N6), the idle check finds nothing, and the `UnknownCall` count is 0.
 
-**Exact counts,** beside slice 2's: a signal with a handler to a waiting thread: 1 wake, and the calls, faults and copies of `to_and_fro`; `poll` on something ready: no request, no wake; an event in a set with 10 and with 1,000 watched ones: the same numbers; a timerfd that nobody reads: one interrupt. Whoever measures first writes the number into `DESIGN.md`.
+**Exact counts,** beside slice 2's: a signal with a handler to a waiting thread: 1 wake, and the calls, faults and copies of `to_and_fro`; `poll` on something ready: no request, no wake; an event in a set with 10 and with 1,000 watched ones: the same numbers (`an_event_costs_exactly_this`); a timerfd that nobody reads: one interrupt. Whoever measures first writes the number into `DESIGN.md`.
 
-**Timed:** how many rounds of the stress in a minute, and `to_and_fro`, each at most twice Docker's time, and nothing over four times. **`bytes-8-alone`, `shells-8` and `reads-8`** with 8 CPUs are each under four times: that is #5401's, and is measured again when the slice ends. Go's allocation benchmark is here too, because Go's runtime ends itself without `epoll_create1`. It is static, and interrupts its own threads with signals, so it's a good first program from outside for 5.3 and 5.7. On arm64 it needs the page for the way back, which is there.
+**Timed:** how many rounds of the stress in a minute, and `to_and_fro`, each at most twice Docker's time. Whatever takes over four times gets an issue with its number, and doesn't keep the slice open. **`bytes-8-alone`, `shells-8` and `reads-8`** with 8 CPUs are each under four times: that is #5401's, and is measured again when the slice ends. Go's allocation benchmark is here too, because Go's runtime ends itself without `epoll_create1`. It is static, and interrupts its own threads with signals, so it's a good first program from outside for 5.3 and 5.7. On arm64 it needs the page for the way back, which is there.
 
 ## 4. What must be decided or measured first
 
@@ -912,7 +1247,12 @@ fn passed(set: &mut Set, now: Ticks) -> u64;
 
 **2. How long is the walk that finds a thread for a signal?** Count the looks and the holds with 1,000 threads of which only the last takes it, and time one `kill`. *If it's too long,* each signal remembers who took it last, and that one is asked right after the first thread. **Measured** on KVM with two CPUs, 2,000 times each, on 2026-12-29: 16 holds, and one `kill` takes 64 to 68 µs. With 2 or 100 threads it takes 17 to 23 µs. In Docker it is 3 to 5 µs, however many threads there are. So a walk past 1,000 threads costs about 48 µs. Nobody has timed a hold: 48 µs for 16 of them would be 3 µs each. **It stays so until a program needs it.** To remember who took a signal last would change who gets one that several could take, and that must not change for speed.
 
-**3. Many times at once.** A clock's queue is a list, and a new time looks for its place from the back. 10,000 timers that are set again and again walk in one hold of the lock. *My choice:* build 5.8 on the list, with a test that counts the looks for 1,000 and for 10,000 `timerfd`. If a hold is over its 6,000 steps, the tree of #5168 comes back, with this test as its reason. Its places may not all lie on stacks: a `Node` has one too.
+**3. Many times at once: decided.** A clock's queue stays a list, and all that walks along it stays as it was. Beside it there is a tree through the same places *(code: `carrick-sync/src/tree.rs`)*. It answers one question: behind whom does this time stand? Among equal times that is the last one, so whoever came first goes first.
+
+- **Both of its sides are nearly as high as each other** (an AVL tree). Among 7,000 a new time looks at 18, whatever the times are, and at one more to see whether it's the first. Without it 7,000 looks were in one hold, and 6,000 steps are allowed.
+- **It lies in the places themselves,** so nobody needs memory to join. Only a state whose queue has an order has it: `Shared` says so (`InOrder`). A place at any other gate stays as small as it was. That matters, because thousands of streams each have one.
+- **Only `insert` and `unlink` change it,** under the gate's lock. So it has no order of its own to go wrong. In a test build the check at the end of a hold walks through both and compares them (I17).
+- **Whether an object stands in this queue** isn't asked of the tree: the queue's number says so ([#5557](https://github.com/carrick-sh/carrick/issues/5557)).
 
 **4. Very short timers.** Processes set the shortest timers and always take them: what is left of a CPU for others? If it's less than their share, an interval gets a floor, and `docs/linux.md` says which.
 
@@ -973,17 +1313,17 @@ fn passed(set: &mut Set, now: Ticks) -> u64;
 | | The meeting | What must hold, and why | Test |
 |---|---|---|---|
 | **20** | A pipe gets bytes as `poll` joins one queue after the other | A gate that is already ready claims the thread's word as it joins. `wait_any` has this today | `carrick-sync`'s models |
-| **21** | An item is granted as another CPU reads the pipe empty | It looks again under the list's lock, and doesn't go on the ready list, or leaves it | Model: `epoll` |
-| **22** | A grant is on another CPU's drain list as DEL takes the item out, and then ADD puts a new one in with the same key | The old item is still in memory, because the grant counts. It finds that it belongs to nobody, or that the entry is another item's, and changes nothing | Model: `epoll`. Miri |
-| **23** | The file's end beside DEL, and beside the set's own end | Each takes the item out of a list where it may not be any more. The last one frees it | Model: `epoll`. Miri |
+| **21** | An item is granted as another CPU reads the pipe empty | It looks again under the list's lock, and doesn't go on the ready list, or leaves it | Model: `lookouts` |
+| **22** | A grant is on another CPU's drain list as DEL takes the item out, and then ADD puts a new one in with the same key | The old item is still in memory, because the grant counts. It looks at whatever has its key by now, which is right at any time | Model: `lookouts`. Miri |
+| **23** | The file's end beside DEL, and beside the set's own end | Each takes the item out of a list where it may not be any more. The last one frees it | Model: `lookouts`. Miri |
 | **24** | ADD beside the last `close` of the same file | ADD holds a reference, so the end comes after it and finds the item | Fake |
-| **25** | Two threads in `epoll_wait`, one edge | One gets it | Model: `epoll`. Real: N12 |
+| **25** | Two threads in `epoll_wait`, one edge | One gets it | Model: `lookouts`. Real: N12 |
 | **26** | A copy of the events fails as the item changes | The event is still there. Nothing changes before the copy is done, and the turn keeps other readers out | Fake |
 | **27** | Two threads add two sets to each other | One gets ELOOP. One lock for the shape of all sets | Fake |
 | **28** | A timer fires on CPU 1 as CPU 2 sets it anew | The old time does nothing. Each setting has a number, and `granted` compares it | Model: `timers` |
-| **29** | `read` of a timerfd as it fires | Each time that passed is counted in one `read` | Model: `timers` |
+| **29** | `read` of a timerfd as it fires | Each time that passed is counted in one `read` | Model: `bells` |
 | **30** | A signal is taken by a handler, a signalfd and a `rt_sigtimedwait` at the same moment | One of them | Model: `signals` |
-| **31** | A number is used again between `pidfd_open` and its signal (N9) | The descriptor has the old process, for good | Real |
+| **31** | A number is used again between `pidfd_open` and its signal (N9) | The descriptor has the old process, for good | Fake: `a_pidfd_is_no_number` |
 | **32** | Two need memory, and the victim is one of them | One victim, and both waits end | Fake: `two_need_memory_at_once` |
 
 **The models** compile the shipped file by its path, as `families` does: `signals` (`signal/state.rs`, which `model/family.rs` has already), and new ones for `stops`, `epoll` and `timers`. None has more than three threads. Where the orders are too many, a limit on forced switches stands beside it, and each planted mistake is found within it.
@@ -995,7 +1335,6 @@ fn passed(set: &mut Set, now: Ticks) -> u64;
 | `FamilyL` 30 | `SignalsL` 40, `ObjectL` 60 | a child's end, a stop's news: the state, then the parent's gate |
 | `SignalsL` 40 | `ObjectL` 60 | a signal that a signalfd shows |
 | `SignalsL` 40 | `WatchL` 55, then `TimerL` 85 | whoever clears SIGALRM's bit, and sets the timer again in the same hold |
-| `PositionL` 8 | `SizeL` 12 | first in line at a set, then its turn |
 | `SizeL` 12 | `LayoutL` and what a copy needs | the events go out to the program |
 | `SizeL` 12 | `WatchL` 55, `ObjectL` 60 | whoever takes events, ADD, MOD, DEL; a pipe's turn that changes its marks |
 | `WatchL` 55 | `ObjectL` 60 | `looks`; a timer that shows its marks |
@@ -1037,6 +1376,7 @@ fn passed(set: &mut Set, now: Ticks) -> u64;
 | Neither the thread in `rt_sigtimedwait` nor the one that has the signal open is the first of its process: the earlier one gets it. The same if two wait (Linux 6.12) | 5.4 | its layer a |
 | All that 5.4 marks with *(asked)*: the limit, who may say what, 48 bytes, SIGTERM that a thread waits for and lets through, a stop (Linux 6.12) | 5.4 | its layer a |
 | The order of five ready ones with room for two; one write and four threads at one set | 5.7 | nobody yet |
+| What is news in a set that is in another one with `EPOLLET` | 5.7, change 3 | nobody yet |
 | One event of an edge-triggered timerfd that nobody reads; all times that passed for one in the past; 196 signals in 200 ms | 5.8 | nobody yet |
 | What 10,000 descriptors cost in `poll` and in an epoll set | 5.6, 5.7 | only a comparison, no record |
 
@@ -1058,7 +1398,7 @@ The list of #5400, which is fixed. The slice closes when
 - the stress runs 30 minutes on KVM and on a Mac, with twice as many threads as CPUs, and no failure is unexplained,
 - the slice's programs agree with their records, with an `UnknownCall` count of 0,
 - the matrix of stops, `killpgz`, and the fork storm under a 1 ms timer pass,
-- `bytes-8-alone`, `shells-8` and `reads-8` each take less than four times Docker's time with 8 CPUs, and nothing else takes more,
+- `bytes-8-alone`, `shells-8` and `reads-8` each take less than four times Docker's time with 8 CPUs, and whatever else takes more has an issue with its number (owner, 2026-12-31),
 - the exact counts hold, and an event costs the same with 10 and with 1,000 watched descriptors,
 - the models hold in every order that they try, and each planted mistake is found by the test that it names,
 - no `todo!` names a piece of this slice,

@@ -170,14 +170,30 @@ const KERNELS: u64 = 0xffff_ffff_ffff_f000;
 #[cfg(target_os = "linux")]
 mod natively {
     use super::*;
+    use carrick_ladder::programs::starts_here;
     use std::{
+        collections::BTreeSet,
         os::unix::process::{CommandExt, ExitStatusExt},
         process::{Command, Stdio},
+        sync::{Mutex, PoisonError},
     };
 
-    pub fn command(case: &Case) -> Command {
+    /// `None` if nobody may start a program on this Linux: [`starts_here`]. What the test asks carrick is checked all the same.
+    pub fn command(case: &Case) -> Option<Command> {
         let host = TargetArch::host().expect("one of our two CPUs");
-        let mut command = Command::new(carrick_ladder::programs::committed_path(&ASKS, host));
+        let mut command = match starts_here(&ASKS, host) {
+            Ok(command) => command,
+            Err(why) => {
+                // Once for each test, however many cases it has.
+                static SAID: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+                let test = thread::current().name().unwrap_or("a test").to_owned();
+                let mut said = SAID.lock().unwrap_or_else(PoisonError::into_inner);
+                if said.insert(test.clone()) {
+                    why.says_so(&format!("what real Linux answers in {test}"))
+                }
+                return None;
+            }
+        };
         let env = case
             .env
             .iter()
@@ -204,10 +220,16 @@ mod natively {
                 Ok(())
             })
         };
-        command
+        Some(command)
+    }
+    /// Whether real Linux answers here at all. If not, the log says so.
+    pub fn answers() -> bool {
+        command(&Case::asks([""; 0])).is_some()
     }
     pub fn check(case: &Case) {
-        let mut command = command(case);
+        let Some(mut command) = command(case) else {
+            return;
+        };
         if let Out::Nowhere = case.out {
             command.stdout(Stdio::null());
         }
@@ -256,7 +278,7 @@ mod carrick {
     use super::*;
     use ::carrick::{Counts, Error, LaunchSpec, Machine, Output, Stdio, System};
     use carrick_bare::{HangLimit, build_kernel, build_kernel_as};
-    use carrick_ladder::run::{self, InRoot, image_of, watched};
+    use carrick_ladder::run::{self, ANSWERS, InRoot, image_of, watched};
     use carrick_linux::{Features, Image};
     use carrick_linux_abi::First;
     use carrick_wire::End;
@@ -330,7 +352,7 @@ mod carrick {
         carrick_bare::alone(LIMIT, test)
     }
     pub fn stop(machine: Machine) -> Counts {
-        let stopped = machine.shutdown_counted(Duration::ZERO);
+        let stopped = machine.shutdown_counted(Duration::ZERO, ANSWERS.time());
         stopped.expect("both CPUs halt")
     }
     pub fn spec(file: &[u8], case: &Case) -> LaunchSpec {
@@ -1500,8 +1522,8 @@ fn the_first_stack_is_linuxs() {
         ..Case::asks(words)
     };
     #[cfg(target_os = "linux")]
-    {
-        let got = natively::command(&case).output().expect("Linux runs it");
+    if let Some(mut asks) = natively::command(&case) {
+        let got = asks.output().expect("Linux runs it");
         has_its_first_stack("Linux", &case, [&got.stdout, &got.stderr]);
     }
     carrick::alone(move || {
@@ -1662,7 +1684,9 @@ fn random_bytes_stop_at_a_hole() {
 #[cfg(target_os = "linux")]
 fn linux_may_lose_a_few_random_bytes() {
     let all = random_holes(ODD);
-    let mut asks = natively::command(&Case::into_nothing(&all));
+    let Some(mut asks) = natively::command(&Case::into_nothing(&all)) else {
+        return;
+    };
     let got = asks.output().expect("Linux runs it").stderr;
     let got = String::from_utf8(got).expect("numbers");
     let got: Vec<i64> = got.lines().map(|n| n.parse().expect("a number")).collect();
@@ -1766,8 +1790,8 @@ fn no_thread_pointer_is_behind_the_user_half() {
         Case::into_nothing(&calls.collect::<Vec<_>>())
     };
     #[cfg(target_os = "linux")]
-    {
-        let got = natively::command(&all(0)).output().expect("Linux runs it");
+    if let Some(mut asks) = natively::command(&all(0)) {
+        let got = asks.output().expect("Linux runs it");
         let got = String::from_utf8(got.stderr).expect("numbers");
         let either = [EPERM, 0].map(|answer| all(answer).err);
         assert!(either.contains(&got), "Linux's answers: {got:?}");
@@ -1804,8 +1828,9 @@ fn are_random(who: &str, out: &[u8]) {
 #[test]
 #[cfg(target_os = "linux")]
 fn linux_fills_a_buffer_with_random_bytes() {
-    let got = natively::command(&random_and_others()).output();
-    are_random("Linux", &got.expect("Linux runs it").stdout);
+    if let Some(mut asks) = natively::command(&random_and_others()) {
+        are_random("Linux", &asks.output().expect("Linux runs it").stdout);
+    }
 }
 
 /// It asks what time it is, on the wall and since the counter was 0, and writes out both.
@@ -1891,8 +1916,12 @@ fn has_the_hosts_time(who: &str, run: impl Fn(&Case) -> Vec<u8>) {
 #[test]
 #[cfg(target_os = "linux")]
 fn a_program_of_linux_has_the_hosts_time() {
+    if !natively::answers() {
+        return;
+    }
     has_the_hosts_time("Linux", |case| {
-        let got = natively::command(case).output().expect("Linux runs it");
+        let mut asks = natively::command(case).expect("it has answered before");
+        let got = asks.output().expect("Linux runs it");
         assert_eq!(String::from_utf8_lossy(&got.stderr), case.err);
         got.stdout
     })
@@ -2039,7 +2068,7 @@ fn a_wall_sleeper_wakes_when_the_host_moves_the_clock() {
             ended = done_rx.try_recv().ok();
         }
         let Some(end) = ended else {
-            let _ = machine.give_up();
+            let _ = machine.give_up(carrick_ladder::run::ANSWERS.time());
             let _ = waiter.join();
             panic!("a wall sleeper did not wake after the host moved the clock");
         };
@@ -2116,8 +2145,12 @@ fn is_up_as_long_as_its_clock_says(who: &str, run: impl Fn(&Case) -> Vec<u8>) {
 #[test]
 #[cfg(target_os = "linux")]
 fn linuxs_uptime_is_a_clock_too() {
+    if !natively::answers() {
+        return;
+    }
     is_up_as_long_as_its_clock_says("Linux", |case| {
-        let got = natively::command(case).output().expect("Linux runs it");
+        let mut asks = natively::command(case).expect("it has answered before");
+        let got = asks.output().expect("Linux runs it");
         assert_eq!(String::from_utf8_lossy(&got.stderr), case.err);
         got.stdout
     })
@@ -2204,7 +2237,9 @@ fn linux_looks_for_a_reader_before_the_bytes() {
         process::Stdio,
     };
     let case = Case::calls(no_reader());
-    let mut command = natively::command(&case);
+    let Some(mut command) = natively::command(&case) else {
+        return;
+    };
     command.stderr(Stdio::piped());
     // The program makes its pipe itself. If we made it, a test beside this one could start a program just then, and
     // that would have the reader too until it calls `exec` (#4613).
@@ -2332,7 +2367,9 @@ mod on_carrick {
         });
         let wanted: Vec<u8> = wanted.collect();
         #[cfg(target_os = "linux")]
-        assert!(into_one(natively::command(&case)) == wanted, "real Linux");
+        if let Some(asks) = natively::command(&case) {
+            assert!(into_one(asks) == wanted, "real Linux");
+        }
 
         let mut again = Command::new(env::current_exe().expect("this file"));
         let name = "on_carrick::stdout_and_stderr_keep_their_order";
@@ -2443,32 +2480,6 @@ mod on_carrick {
                 let counted = stop(machine).kernel[Count::UnknownCall as usize];
                 assert_eq!(counted, 6, "codes of arch_prctl were counted");
             }
-        })
-    }
-    /// Slice 5 runs handlers. Until then the program ends as if it had none, and somebody has to hear of that.
-    #[test]
-    fn a_handler_that_doesnt_run_is_counted() {
-        alone(|| {
-            let counted = |cases: &[Case]| {
-                let machine = machine();
-                cases.iter().for_each(|case| runs(&machine, case));
-                let counts = stop(machine).kernel;
-                [Count::UnknownCall, Count::HandlerMissed].map(|what| counts[what as usize])
-            };
-            let with = [(Signal::SIGSEGV, "read:0"), (Signal::SIGILL, "undefined")]
-                .map(|(signal, word)| fault_with(signal, HANDLER, 0, word, signal));
-            // Its child has the same handler, and the parent goes on.
-            let mut child = Steps::default();
-            child.words.push("read:0".to_owned());
-            let mut parent = Steps::default();
-            parent.said_before(Signal::SIGSEGV, HANDLER, 0);
-            parent.child(child, Signal::SIGSEGV.get().into());
-            let got = [
-                counted(&with),
-                counted(&faults_without_a_handler()),
-                counted(&[parent.case()]),
-            ];
-            assert_eq!(got, [[0, 2], [0, 0], [0, 1]], "handlers were counted");
         })
     }
     /// What a program has before it has asked for anything, as the records in `native` say of real Linux: see
