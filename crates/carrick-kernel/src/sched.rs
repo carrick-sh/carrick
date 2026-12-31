@@ -2977,6 +2977,30 @@ impl<A: Arch> Desk<A> {
     fn goes_on_by(&self, steps: u32) {
         self.steps.set(self.steps.get().saturating_add(steps))
     }
+    /// A function of its own, so that neither this one nor `install` has both the desk and its largest part on the stack.
+    #[inline(always)]
+    fn new(
+        ground: Ground<Real<A>>,
+        queue: &'static Locked<RunQueue, CpuL, Real<A>>,
+        checker: &'static Checker,
+        crash: &'static CrashRecord,
+        lengths: Lengths,
+    ) -> Desk<A> {
+        Desk {
+            cpu: ThisCpu::new(A::now(), ground, lengths),
+            queue,
+            checker,
+            asks: Cell::new(false),
+            told: Cell::new(0),
+            crash,
+            seat: Cell::new(None),
+            own: Cell::new(SavedSp(0)),
+            left: Cell::new(None),
+            steps: Cell::new(0),
+            objects: Cell::new(0),
+            slice_ticks: lengths.slice,
+        }
+    }
     /// # Safety
     /// As for [`ThisCpu::install`]. `place` is this CPU's in a row of desks, which has one for each CPU, the first CPU's first.
     pub(crate) unsafe fn install(
@@ -2990,20 +3014,7 @@ impl<A: Arch> Desk<A> {
         // SAFETY: the caller's.
         unsafe {
             // Written where it's made: it's too large to lie on the stack twice.
-            place.write(Desk {
-                cpu: ThisCpu::new(A::now(), ground, lengths),
-                queue,
-                checker,
-                asks: Cell::new(false),
-                told: Cell::new(0),
-                crash,
-                seat: Cell::new(None),
-                own: Cell::new(SavedSp(0)),
-                left: Cell::new(None),
-                steps: Cell::new(0),
-                objects: Cell::new(0),
-                slice_ticks: lengths.slice,
-            });
+            place.write(Desk::new(ground, queue, checker, crash, lengths));
             A::cpu().set_kernel(place.cast());
         }
         Self::here()
