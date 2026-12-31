@@ -259,6 +259,10 @@ impl<S: Sys> Thread<S> {
     pub fn is_waiting(&self) -> bool {
         self.word.is_waiting()
     }
+    /// The same, with the alerts that end this wait, or `None` if it isn't in one. Only the personality knows what they mean.
+    pub fn hears_in_its_wait(&self) -> Option<Alerts> {
+        self.word.hears_in_its_wait()
+    }
     /// Where this thread came in if it is currently waiting, or `None` if running, woken, or
     /// changed during the read.
     pub fn waiting_in(&self) -> Option<crate::WaitingIn> {
