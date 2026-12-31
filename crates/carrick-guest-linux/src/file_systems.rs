@@ -8,7 +8,7 @@ use crate::{
     attributes::device_of,
     linux::{Early, LinuxThread},
     node::Place as NodePlace,
-    paths::{Last, find, path_of},
+    paths::{Last, find_there, path_of},
 };
 use carrick_kernel::Cx;
 use carrick_linux_abi::{
@@ -43,7 +43,7 @@ fn statfs_at_path<S: Sys>(
     path: &crate::paths::Path<S>,
     last: Last,
 ) -> Result<FileSystem, Early> {
-    let there = find(cx, me, RelativeTo::WorkingFolder, path, last)?.there()?;
+    let there = find_there(cx, me, RelativeTo::WorkingFolder, path, last)?;
     of_a_tree(cx, me, &there.place)
 }
 /// fstatfs(2). It also takes a descriptor that is only a place in the tree.
@@ -74,13 +74,10 @@ fn of_a_tree<S: Sys>(
     me: &LinuxThread<S>,
     node: &NodePlace<S>,
 ) -> Result<FileSystem, Early> {
-    if node.tree::<crate::proc::Proc<S>>().is_some() {
-        return Ok(crate::proc::Proc::<S>::file_system());
-    }
     let tree = node.whole_tree(cx, me);
     let tree = tree.map_err(|why| why.into_early(Errno::EIO))?;
     Ok(FileSystem {
-        kind: FileSystemKind::Image,
+        kind: me.process.paths.mounts().kind_of(node),
         device: if wrong!(AnImageIsOnAnotherDevice) {
             Device::NONE
         } else {

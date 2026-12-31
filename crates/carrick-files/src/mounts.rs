@@ -3,7 +3,7 @@
 //! A [`Place`] pairs a [`MountNr`] with a [`Node`]. Only [`Mounts`] constructs a [`Place`],
 //! ensuring every place carries the mount it was reached through. Mounts are matched by parent
 //! folder and entry name (never by `FileId`), so mounting on one hard link never covers another.
-use crate::{Asker, Called, FileEnd, FileId, Name, Node};
+use crate::{Asker, Called, FileEnd, FileId, Lasts, Name, Node};
 use carrick_mem::{Array, Bytes, Pooled, Sys, TakeError};
 use carrick_sync::{At, Drain, Killed, MayAllocate, MayWaitForever, Until};
 use carrick_wire::{must, wrong};
@@ -28,6 +28,27 @@ impl MountNr {
 pub enum Writable {
     No,
     Yes,
+}
+
+/// What a personality calls a mounted tree, such as the kind of file system that its programs see. Only that personality reads it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MountWord(
+    /// Bare: whoever mounts says it, and gets it back.
+    pub u32,
+);
+/// How a tree is mounted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MountAs {
+    pub writable: Writable,
+    pub word: MountWord,
+}
+impl From<Writable> for MountAs {
+    fn from(writable: Writable) -> MountAs {
+        MountAs {
+            writable,
+            word: MountWord::default(),
+        }
+    }
 }
 
 /// A node together with the mount it was reached through.
@@ -83,7 +104,7 @@ struct Mount<S: Sys> {
     nr: MountNr,
     on: Option<MountPoint<S>>,
     root: Node<S>,
-    writable: Writable,
+    how: MountAs,
 }
 
 /// Why [`Mounts::mount`] could not attach another tree.
@@ -92,7 +113,7 @@ pub enum MountError {
     NoMemory,
     /// The mount table already holds [`Mounts::MAX_MOUNTS`] entries.
     TooMany,
-    /// The parent folder is a made-up node whose key carries a birth (transient entity).
+    /// The parent folder, or what would be covered, [may go by itself](Lasts::MayGo).
     HasBirth,
     /// Somebody ended the thread while it waited for memory.
     Killed(Killed),
@@ -127,13 +148,13 @@ impl<S: Sys> Mounts<S> {
     pub const MAX_MOUNTS: usize = 64;
 
     /// Creates a mount table with only `/` mounted. Performs no heap allocation.
-    pub fn new(root: Node<S>, writable: Writable) -> Self {
+    pub fn new(root: Node<S>, how: impl Into<MountAs>) -> Self {
         Mounts {
             root: Mount {
                 nr: MountNr::ROOT,
                 on: None,
                 root,
-                writable,
+                how: how.into(),
             },
             others: Array::new(),
             next: 2,
@@ -155,13 +176,12 @@ impl<S: Sys> Mounts<S> {
         1usize.saturating_add(self.others.len())
     }
 
-    /// Mounts `root` on entry `name` inside folder `parent`, covering `covered` when `parent` is a
-    /// made-up folder.
+    /// Mounts `root` on entry `name` inside folder `parent`, covering `covered`. Whoever mounts in a tree where
+    /// [something may go](crate::Can::nodes) has to say what that is.
     ///
     /// If another mount already covers `(parent, name)`, the newer mount stacks on top of it
     /// and is returned by [`lookup`](Self::lookup). Refuses with [`MountError::HasBirth`] when
-    /// `parent` or `covered` carries a birth (or when `parent` is a made-up folder and `covered`
-    /// is not supplied), and with [`MountError::TooMany`] once [`MAX_MOUNTS`](Self::MAX_MOUNTS)
+    /// `parent` or `covered` may go by itself (or when nobody has said what is covered), and with [`MountError::TooMany`] once [`MAX_MOUNTS`](Self::MAX_MOUNTS)
     /// are present.
     pub fn mount<H: MayAllocate>(
         &mut self,
@@ -170,14 +190,16 @@ impl<S: Sys> Mounts<S> {
         name: Name<'_>,
         covered: Option<&Node<S>>,
         root: Node<S>,
-        writable: Writable,
+        how: impl Into<MountAs>,
     ) -> Result<MountNr, MountError> {
-        if parent.node.has_birth() {
+        if parent.node.lasts() == Lasts::MayGo {
             return Err(MountError::HasBirth);
         }
         if !wrong!(MountIgnoresCoveredBirth)
-            && (covered.is_some_and(Node::has_birth)
-                || (parent.node.is_made() && covered.is_none()))
+            && match covered {
+                Some(covered) => covered.lasts() == Lasts::MayGo,
+                None => parent.node.can().nodes == Lasts::MayGo,
+            }
         {
             return Err(MountError::HasBirth);
         }
@@ -194,7 +216,7 @@ impl<S: Sys> Mounts<S> {
                     nr,
                     on: Some(MountPoint { parent, name }),
                     root,
-                    writable,
+                    how: how.into(),
                 })
                 .ok(),
             "reserved room for mount",
@@ -205,7 +227,12 @@ impl<S: Sys> Mounts<S> {
     /// Whether the mount of `place` permits writes.
     pub fn writable(&self, place: &Place<S>) -> Writable {
         self.find_mount(place.mount)
-            .map_or(Writable::No, |m| m.writable)
+            .map_or(Writable::No, |m| m.how.writable)
+    }
+    /// What its mount [is called](MountWord).
+    pub fn word(&self, place: &Place<S>) -> MountWord {
+        self.find_mount(place.mount)
+            .map_or(MountWord::default(), |m| m.how.word)
     }
 
     /// Looks up `name` inside `folder`, crossing downward into any mount attached to

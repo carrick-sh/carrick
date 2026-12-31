@@ -182,6 +182,17 @@ pub(crate) fn find<S: Sys>(
     let found = walk(&mut Steps::new(cx, me), mounts, location, path, last);
     found.map_err(|why| walk_end(cx, me, why))
 }
+/// The same for whoever wants [what is there](Found::there).
+#[inline(never)]
+pub(crate) fn find_there<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    to: RelativeTo,
+    path: &Path<S>,
+    last: Last,
+) -> Result<There<S>, Early> {
+    Ok(find(cx, me, to, path, last)?.there()?)
+}
 pub(crate) fn walk_end<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>, why: WalkEnd) -> Early {
     match why {
         WalkEnd::Refused(Errno::ENOMEM) | WalkEnd::File(FileEnd::NoMemory)
@@ -364,38 +375,7 @@ fn walk_inner<S: Sys>(
     last: Last,
     step: Option<&mut Option<LastStep<S>>>,
 ) -> Result<Found<S>, WalkEnd> {
-    let Location { root, folder } = from;
-    let place = if path.is_absolute() {
-        root.clone()
-    } else {
-        folder
-    };
-    let attr = place.attr_by(by)?;
-    let mut walk = Walk {
-        mounts,
-        root,
-        here: There { place, attr },
-        texts: Array::new(),
-        last,
-        links: 0,
-        wants: Wants::Anything,
-        step,
-    };
-    by.with(|at, _| walk.goes_by(at, Words::Path(path)))?;
-    let end = walk.goes_on(by)?;
-    let writable = mounts.writable(&walk.here.place);
-    let there = match end {
-        End::Here => {
-            walk.here.place.alive_by(by, carrick_files::Asks::Stands)?;
-            Some(walk.here)
-        }
-        End::Nothing => None,
-    };
-    Ok(Found {
-        there,
-        writable,
-        wants: walk.wants,
-    })
+    Walk::begins(by, (mounts, from), path, last, step)?.ends(by)
 }
 /// As much as so many names: it takes memory for the text, and copies up to 4 KiB.
 const A_LINK_COSTS: usize = 8;
@@ -417,6 +397,59 @@ struct Walk<'p, 'm, S: Sys> {
     /// What the text said whose end is the end of the way.
     wants: Wants,
     step: Option<&'m mut Option<LastStep<S>>>,
+}
+impl<'p, 'm, S: Sys> Walk<'p, 'm, S> {
+    #[inline(never)]
+    fn begins(
+        by: &mut impl Loader<S>,
+        (mounts, Location { root, folder }): (&'m Mounts<S>, Location<S>),
+        path: &'p Path<S>,
+        last: Last,
+        step: Option<&'m mut Option<LastStep<S>>>,
+    ) -> Result<Self, WalkEnd> {
+        let place = if path.is_absolute() {
+            root.clone()
+        } else {
+            folder
+        };
+        let attr = place.attr_by(by)?;
+        let mut walk = Walk {
+            mounts,
+            root,
+            here: There { place, attr },
+            texts: Array::new(),
+            last,
+            links: 0,
+            wants: Wants::Anything,
+            step,
+        };
+        by.with(|at, _| walk.goes_by(at, Words::Path(path)))?;
+        Ok(walk)
+    }
+    /// Goes all of it.
+    #[inline(never)]
+    fn ends(mut self, by: &mut impl Loader<S>) -> Result<Found<S>, WalkEnd> {
+        let there = match self.goes_on(by)? {
+            End::Here => {
+                (self.here.place).alive_by(by, carrick_files::Asks::Stands)?;
+                true
+            }
+            End::Nothing => false,
+        };
+        Ok(Found {
+            writable: self.mounts.writable(&self.here.place),
+            wants: self.wants,
+            there: there.then_some(self.here),
+        })
+    }
+    /// Only for a mistake: the root of all, out of the process's own.
+    #[inline(never)]
+    fn outside(&self, by: &mut impl Loader<S>, mut root: Place<S>) -> Result<Place<S>, FileEnd> {
+        while let Some(its) = self.mounts.called_by(by, &root)? {
+            root = its.above
+        }
+        Ok(root)
+    }
 }
 /// What is left of a text.
 struct Left<'p, S: Sys> {
@@ -607,9 +640,7 @@ impl<'p, S: Sys> Walk<'p, '_, S> {
         if way.starts_with(b"/") {
             let mut root = self.root.clone();
             if wrong!(AnAbsoluteLinkLeaves) {
-                while let Some(its) = self.mounts.called_by(by, &root)? {
-                    root = its.above
-                }
+                root = self.outside(by, root)?
             }
             self.here.attr = root.attr_by(by)?;
             self.here.place = root

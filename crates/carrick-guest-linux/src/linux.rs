@@ -22,9 +22,11 @@ use crate::{
     rseq, signal,
 };
 use carrick_arch::{Arch, UserFault, UserRegs};
-use carrick_files::{MountError, Name, Writable};
+use carrick_files::{AsTree, MountError, Name, Writable};
 use carrick_kernel::{lookout::Lookouts, *};
-use carrick_linux_abi::{Errno, Features, ItsMemory, LINUX, Payload, Signal, Status, ThreadName};
+use carrick_linux_abi::{
+    Errno, Features, FileSystemKind, ItsMemory, LINUX, Payload, Signal, Status, ThreadName,
+};
 use carrick_mem::{Bytes, Pool, Pooled, Ref, Sys, TakeError, as_dyn};
 use carrick_sync::{Alerts, At, Drain, Top};
 use carrick_wire::{Doing, End, PersonalityName, StartError, must, wrong};
@@ -39,7 +41,7 @@ pub struct Linux<S: Sys> {
     pub(crate) files: Pool<OpenFile<S>>,
     mounts: Pool<Mounts<S>>,
     stands: Pool<paths::Stand<S>>,
-    procs: Pool<Proc<S>>,
+    procs: Pool<AsTree<Proc<S>>>,
     pub(crate) pipes: Pipes<S>,
     /// Each shows its timer to the check of an idle machine: a file may belong to many processes.
     pub(crate) bells: Pool<Bell<S>>,
@@ -301,7 +303,7 @@ where
         let proc_tree = Ref::new(
             at,
             &self.procs,
-            Proc::new(family, <S::A as Arch>::Regs::STOPPED_IN_A_CALL),
+            AsTree(Proc::new(family, <S::A as Arch>::Regs::STOPPED_IN_A_CALL)),
         )?;
         let mut mounts = Mounts::new(root, Writable::No);
         let root_place = mounts.root();
@@ -313,7 +315,7 @@ where
                 proc_name,
                 None,
                 Node::from_raw(Proc::root_node(proc_tree)),
-                Writable::Yes,
+                (Writable::Yes, FileSystemKind::Proc),
             )
             .map_err(|why| match why {
                 MountError::Killed(why) => TakeError::Killed(why),

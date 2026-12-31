@@ -7,14 +7,14 @@ use crate::{
     CpuOf, LinuxRegs, Place, Text, arguments,
     linux::{Early, LinuxThread},
     node::Place as NodePlace,
-    paths::{Last, Who, find, may_with, path_of},
+    paths::{Last, Who, find, find_there, may_with, path_of},
 };
 use carrick_arch::Arch;
 use carrick_files::{Attr, FileId, Kind, OwnerBytes, Writable};
 use carrick_kernel::Cx;
 use carrick_linux_abi::{
-    AccessFlags, Blocks, Cpu, Device, Errno, Fd, FileInfo, FileKind, Inode, Links, Mode, Owner,
-    PathFlags, RelativeTo, StatFlags, Statx, StatxFlags, StatxMask, TimeSpec, Wanted,
+    AccessFlags, Blocks, Cpu, Device, Errno, Fd, FileInfo, FileKind, FileSystemKind, Inode, Links,
+    Mode, Owner, PathFlags, RelativeTo, StatFlags, Statx, StatxFlags, StatxMask, Wanted,
 };
 use carrick_mem::Sys;
 use carrick_wire::wrong;
@@ -24,32 +24,16 @@ const BEFORE_THE_TREES: u64 = 0x100;
 /// How much a program had best read at once. It's also what every folder has as its size.
 const PAGE: u32 = 4096;
 
-/// Whether a folder reports a page-sized directory or its own `Attr::size`.
-enum Origin {
-    Image,
-    MadeUp,
-}
-impl Origin {
-    fn of<S: Sys>(place: &NodePlace<S>) -> Self {
-        if place.is_image() {
-            Origin::Image
-        } else {
-            Origin::MadeUp
-        }
-    }
-}
-
 /// What the stat family says of something in an image or made-up tree.
 ///
-/// There is only one time, and all three are that one. The host's packer keeps no other, because an image has no other.
-fn info_of(file: &Attr, origin: Origin) -> Result<FileInfo, Errno> {
+/// An image has only one time, because the host's packer keeps no other. There all three are that one.
+fn info_of(file: &Attr, on: FileSystemKind) -> Result<FileInfo, Errno> {
     let owner = file.owner.read::<Owner>();
-    // Image folders report PAGE (4096) bytes; made-up trees report their own size (0 for /proc).
+    // An image doesn't say how large a folder is, and `/proc` says 0.
     let size = match file.kind {
-        Kind::Folder if matches!(origin, Origin::Image) => PAGE.into(),
+        Kind::Folder if on == FileSystemKind::Image => PAGE.into(),
         Kind::Folder | Kind::File | Kind::Link | Kind::Special => file.size,
     };
-    let time = TimeSpec::from(file.modified);
     Ok(FileInfo {
         device: device_of(file.id),
         inode: Inode(file.id.nr),
@@ -61,10 +45,13 @@ fn info_of(file: &Attr, origin: Origin) -> Result<FileInfo, Errno> {
         size,
         at_once: PAGE,
         blocks: in_blocks(size),
-        accessed: time,
-        modified: time,
-        changed: time,
+        accessed: file.times.read.into(),
+        modified: file.times.written.into(),
+        changed: file.times.changed.into(),
     })
+}
+fn kind_at<S: Sys>(me: &LinuxThread<S>, place: &NodePlace<S>) -> FileSystemKind {
+    me.process.paths.mounts().kind_of(place)
 }
 /// Each tree is a device of its own, and all that is in it is on that one.
 pub(crate) fn device_of(FileId { tree, .. }: FileId) -> Device {
@@ -122,8 +109,8 @@ fn at<S: Sys>(
     };
     match path {
         Some(path) => {
-            let there = find(cx, me, to, &path, last)?.there()?;
-            info_of(&there.attr, Origin::of(&there.place)).map_err(Early::from)
+            let there = find_there(cx, me, to, &path, last)?;
+            info_of(&there.attr, kind_at(me, &there.place)).map_err(Early::from)
         }
         None if flags.may_be_empty => itself(cx, me, to),
         None => Err(Errno::ENOENT.into()),
@@ -151,7 +138,7 @@ fn open<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>, fd: Fd) -> Result<FileI
         Err(NoInfo::NobodyKnows) => Err(Early::Unwritten),
         Err(NoInfo::Of(node)) => {
             let attr = crate::read::attr_of(cx, me, &file, node, Errno::EIO)?;
-            info_of(&attr, Origin::of(node)).map_err(Early::from)
+            info_of(&attr, kind_at(me, node)).map_err(Early::from)
         }
     }
 }
@@ -163,7 +150,7 @@ fn now<S: Sys>(
     let attr = file.attr(cx, me);
     // Everything has attributes, of whatever kind it is.
     let attr = attr.map_err(|why| why.into_early(Errno::EIO))?;
-    info_of(&attr, Origin::of(file)).map_err(Early::from)
+    info_of(&attr, kind_at(me, file)).map_err(Early::from)
 }
 
 arguments! {

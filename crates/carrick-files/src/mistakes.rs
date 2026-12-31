@@ -52,4 +52,6 @@ carrick_wire::mistakes! {
     AnEmptyPortionIsTheEnd => ["carrick-ladder made_up_tests::made_up_list_continues_past_empty_portion" says "entries after empty portion"];
     /// `Mounts::mount` checks only the parent folder's birth and ignores the covered node's birth.
     MountIgnoresCoveredBirth => ["carrick-ladder made_up_tests::toy_made_up_tree_on_a_mount" says "mount on child with birth must be refused"];
+    /// A name from one tree goes into a folder of another, which has never heard of that file.
+    AFileGoesToAnotherTree => ["carrick-ladder shelf::a_file_stays_in_its_tree" says "it's in another tree"];
 }

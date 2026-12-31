@@ -38,24 +38,33 @@ impl<S: Sys> OfProcess<S> {
         pool: &'static Pool<OpenFile<S>>,
         [input, out, err]: &[Option<Ref<Stream<S>>>; 3],
     ) -> Result<Self, TakeError> {
-        let open = Files::new();
+        let first = OfProcess { open: Files::new() };
         let output = |to: &Option<_>| to.clone().map_or(What::Null(None), What::Output);
         let input = input.clone().filter(|_| !wrong!(NobodyHandsTheInputOver));
-        let three = [
-            (input.map_or(What::Null(None), What::Input), Access::Read),
-            (output(out), Access::Write),
-            (output(err), Access::Write),
-        ];
+        let input = input.map_or(What::Null(None), What::Input);
+        first.opens(at, pool, input, Access::Read)?;
+        first.opens(at, pool, output(out), Access::Write)?;
+        first.opens(at, pool, output(err), Access::Write)?;
+        Ok(first)
+    }
+    /// One of the three, by the lowest number that is free. In a function of its own, or `first` would keep room for all three.
+    #[inline(never)]
+    fn opens(
+        &self,
+        at: &mut At<'_, Top>,
+        pool: &'static Pool<OpenFile<S>>,
+        what: What<S>,
+        access: Access,
+    ) -> Result<(), TakeError> {
         let any = Numbers {
             from: Fd::STDIN,
             below: Limit::INFINITY,
         };
-        for (what, access) in three {
-            let file = Ref::new(at, pool, OpenFile::new(what, access))?;
-            open.open(at, file, any, STAYS)
-                .map_err(NoChange::at_the_start)?;
-        }
-        Ok(OfProcess { open })
+        let file = Ref::new(at, pool, OpenFile::new(what, access))?;
+        self.open
+            .open(at, file, any, STAYS)
+            .map_err(NoChange::at_the_start)?;
+        Ok(())
     }
     /// For a child, before its fork is committed: fork(2).
     pub(crate) fn copy(&self, cx: &mut Cx<'_, S>, me: &LinuxThread<S>) -> Result<Self, Early> {

@@ -851,6 +851,8 @@ carrick_wire::mistakes! {
         "carrick-ladder the_core_names_no_linux" says "names no crate of Linux's any more"];
     /// The runner and the image store stand on Linux, and the core gets their files too.
     WhateverIsntLinuxsIsTheCores => ["carrick-ladder apart::tests::a_new_crate_is_the_cores" says "whose is what"];
+    /// Somebody asks for a tree by its type, and only questions by name are looked for.
+    ATypeIsNoQuestion => ["carrick-ladder trees::tests::each_question_is_seen" says "what this asks"];
     /// A file of the core names Linux no more, and its line stays. Then it may do so again, and nobody hears of it.
     AStaleLineStays => ["carrick-ladder apart::tests::the_list_only_shrinks" says "take it off the list"];
     /// The kernel gets a second feature, which only tests switch on.

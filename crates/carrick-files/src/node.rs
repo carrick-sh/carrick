@@ -1,39 +1,39 @@
 //! One file, folder, link or device.
 use crate::{
-    Asker, Asks, BadImage, Key, MAX_TEXT_LEN, MadeUp, More, Name, NameBuf, OwnerBytes, Portion,
-    WallTime,
-    image::{Damaged, Reader},
+    Asker, Asks, BadImage, Can, Change, ChangeEnd, Custody, IfThere, Lasts, Link, Look, LookAtCut,
+    LookAtMove, Made, Move, Name, New, NewTimes, OwnerBytes, Stamps, SyncLevel, Takes, Tree,
+    WallTime, What, Which, WriteAt, WriteEnd,
+    image::{self, Damaged, Image},
 };
 use carrick_mem::{
     AccessError, Array, Bytes, ImageBytes, MemObject, NoMemory, Ref, Sys, TakeError, Transfer,
     UserRange,
 };
-use carrick_sync::{At, ChangeL, Current, Drain, Ended, MayWaitForever, Top, Until};
-use carrick_wire::{
-    image::{Folder, LONGEST_TARGET, NodeNr, What},
-    wrong,
-};
-use core::{any::Any, ops::ControlFlow};
+use carrick_sync::{At, Current, Drain, Ended, MayWaitForever, PositionL, Top, Until};
+use carrick_wire::{image::NodeNr, must, stop, wrong};
+use core::ops::ControlFlow;
 
-const _: [(); 32] = [(); size_of::<Key>()];
-
+/// A tree, and which one of it. An image is a small value and stays for as long as the machine, so nobody counts who uses it. All other trees are
+/// counted.
+///
+/// **This is the only place that knows kinds of trees.** Everything else asks the [`Tree`].
 enum In<S: Sys> {
-    Image(ImageBytes, NodeNr),
-    Made(Ref<dyn MadeUp<S>>, Key),
+    Image(Image, NodeNr),
+    Tree(Ref<dyn Tree<S>>, Which),
 }
 
-/// One file, folder, link or device. A small value, cheap to clone, and usable for as long as somebody has it.
+/// One file, folder, link or device: a tree, and which one of it. A small value, cheap to clone, and usable for as long as somebody has it.
 ///
 /// It knows nothing that could change: whoever wants a size or a name asks again. In slice 9, each of these can wait for the
-/// host. So all but [`id`](Node::id) take what a wait needs, and nobody calls one with a spinlock held. An image answers at
-/// once.
+/// host. So all but what a tree says [of itself](Tree::can) take what a wait needs, and nobody calls one with a spinlock held. An image answers
+/// at once.
 pub struct Node<S: Sys>(In<S>);
 impl<S: Sys> Clone for Node<S> {
     fn clone(&self) -> Self {
-        match &self.0 {
-            In::Image(image, nr) => Node(In::Image(*image, *nr)),
-            In::Made(tree, key) => Node(In::Made(tree.clone(), *key)),
-        }
+        Node(match &self.0 {
+            In::Image(image, nr) => In::Image(*image, *nr),
+            In::Tree(tree, which) => In::Tree(tree.clone(), which.clone()),
+        })
     }
 }
 
@@ -72,13 +72,22 @@ pub enum Kind {
     /// The owner's bytes say what it is.
     Special,
 }
-impl Kind {
-    fn of(what: What) -> Kind {
-        match what {
-            What::File(_) => Kind::File,
-            What::Folder(_) => Kind::Folder,
-            What::Link(_) => Kind::Link,
-            What::Special => Kind::Special,
+/// When something was made, and last read, written and changed. To write changes it too, and so does a new name or another right.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Times {
+    pub made: WallTime,
+    pub read: WallTime,
+    pub written: WallTime,
+    pub changed: WallTime,
+}
+impl Times {
+    /// For a tree that keeps only one.
+    pub const fn all(time: WallTime) -> Times {
+        Times {
+            made: time,
+            read: time,
+            written: time,
+            changed: time,
         }
     }
 }
@@ -92,10 +101,10 @@ pub struct Attr {
     pub size: u64,
     /// Bare: how many names it has. A folder has 2, and 1 for each folder in it.
     pub links: u32,
-    pub modified: WallTime,
+    pub times: Times,
     /// May anybody run it? For a kind of program that has no other rights.
     pub runnable: bool,
-    /// What only the kind that wrote it understands.
+    /// What only the kind that wrote it understands. In a tree that can be written, it's what the personality that [asks](Asker::whose) has put there.
     pub owner: OwnerBytes,
 }
 /// How much is in a whole tree.
@@ -196,183 +205,88 @@ impl From<FileEnd> for ReadEnd {
 impl<S: Sys> Node<S> {
     /// The root of an image. It looks at the head, and whether the root is a folder. A bad one is a refused launch.
     pub fn root_of(image: ImageBytes) -> Result<Node<S>, BadImage> {
-        let root = Reader::new(image)?.node(NodeNr::ROOT);
-        match root {
-            Ok((_, What::Folder(_))) => Ok(Node::image(image, NodeNr::ROOT)),
-            Ok((_, What::File(_) | What::Link(_) | What::Special)) | Err(Damaged) => {
-                Err(BadImage("the root"))
-            }
+        Ok(Node(In::Image(Image::with_root(image)?, NodeNr::ROOT)))
+    }
+    /// A node of any other tree. A made-up one is a tree [`AsTree`](crate::AsTree).
+    pub fn of(tree: Ref<dyn Tree<S>>, which: impl Into<Which>) -> Node<S> {
+        Node(In::Tree(tree, which.into()))
+    }
+    fn ask_its_tree<R>(&self, ask: impl FnOnce(&dyn Tree<S>, &Which) -> R) -> R {
+        match &self.0 {
+            In::Image(image, nr) => ask(image, &image::key(*nr)),
+            In::Tree(tree, which) => ask(&**tree, which),
         }
     }
-    /// A node inside a [`MadeUp`] tree.
-    pub fn made(tree: Ref<dyn MadeUp<S>>, key: Key) -> Node<S> {
-        Node(In::Made(tree, key))
+    fn beside(&self, which: Which) -> Node<S> {
+        Node(match &self.0 {
+            In::Image(image, _) => In::Image(*image, image::nr(&which)),
+            In::Tree(tree, _) => In::Tree(tree.clone(), which),
+        })
     }
-    /// If this node belongs to a [`MadeUp`] tree of concrete type `T`, returns a reference to
-    /// that tree and this node's [`Key`].
-    pub fn tree<T: MadeUp<S>>(&self) -> Option<(&T, Key)> {
-        let In::Made(tree, key) = &self.0 else {
-            return None;
-        };
-        let any: &dyn Any = &**tree;
-        Some((any.downcast_ref::<T>()?, *key))
+    fn is_beside(&self, other: &Node<S>) -> bool {
+        match (&self.0, &other.0) {
+            (In::Image(one, _), In::Image(other, _)) => one.same::<S>(other),
+            (In::Tree(one, _), In::Tree(other, _)) => {
+                core::ptr::addr_eq(&raw const **one, &raw const **other)
+            }
+            (In::Image(..), In::Tree(..)) | (In::Tree(..), In::Image(..)) => false,
+        }
     }
-    /// Whether this node belongs to a [`MadeUp`] tree.
-    pub fn is_made(&self) -> bool {
-        matches!(self.0, In::Made(..))
+    /// What its tree can do.
+    pub fn can(&self) -> Can {
+        self.ask_its_tree(|tree, _| tree.can())
     }
-    /// Whether this node is a made-up node whose key carries a birth.
-    pub fn has_birth(&self) -> bool {
-        matches!(&self.0, In::Made(_, key) if key.has_birth())
+    /// Who may change its tree.
+    pub fn custody(&self) -> Custody {
+        self.ask_its_tree(|tree, _| tree.custody())
     }
-    /// Whether this node belongs to a packed image.
-    pub fn is_image(&self) -> bool {
-        matches!(self.0, In::Image(..))
+    /// Whether it stays as long as its tree does, unless somebody removes it.
+    pub fn lasts(&self) -> Lasts {
+        self.ask_its_tree(|tree, which| tree.lasts(which))
     }
-    /// Checks whether a made-up node still exists for `asks` (`Ok(())` for image nodes).
+    /// Checks whether it still exists for `asks`. What [lasts](Node::lasts) always does.
     pub fn alive<H: MayWaitForever>(
         &self,
         at: &mut At<'_, H>,
         by: &Asker<'_, S>,
         asks: Asks,
     ) -> Result<(), FileEnd> {
-        match &self.0 {
-            In::Image(..) => Ok(()),
-            In::Made(tree, key) => tree.alive(&mut at.lend::<Drain>(), by, *key, asks),
-        }
+        self.ask_its_tree(|tree, which| tree.alive(&mut at.lend(), by, which, asks))
     }
-    /// Maximum number of bytes a single [`write`](Self::write) reads from the caller's buffer,
-    /// or `None` if this node is read-only.
+    /// Maximum number of bytes that a single [`write_text`](Self::write_text) takes, or `None` if nobody can write a text here.
     ///
     /// Bare: byte count.
     pub fn write_limit(&self) -> Option<usize> {
-        match &self.0 {
-            In::Image(..) => None,
-            In::Made(tree, key) => tree.write_limit(*key),
-        }
+        self.ask_its_tree(|tree, which| tree.write_limit(which))
     }
-    /// Writes `bytes` to a writable made-up node (returns [`FileEnd::OtherKind`] for read-only or image nodes).
+    /// Writes a text ([`Data::AsAText`](crate::Data::AsAText)). [`FileEnd::OtherKind`] if nobody can.
     ///
     /// Bare: raw bytes written by the caller.
-    pub fn write<H: MayWaitForever>(
+    pub fn write_text<H: MayWaitForever>(
         &self,
         at: &mut At<'_, H>,
         by: &Asker<'_, S>,
         bytes: &[u8],
     ) -> Result<(), FileEnd> {
-        match &self.0 {
-            In::Image(..) => Err(FileEnd::OtherKind),
-            In::Made(tree, key) => tree.write(&mut at.lend::<Drain>(), by, *key, bytes),
-        }
+        self.ask_its_tree(|tree, which| tree.write_text(&mut at.lend(), by, which, bytes))
     }
-    /// Whether two nodes identify the exact same node (same tree instance and key, including
-    /// `Key::birth` for made-up nodes).
+    /// Whether two nodes are the very same: of one tree, and there the same (with the birth, if it has one).
     pub fn same(&self, other: &Node<S>) -> bool {
-        match (&self.0, &other.0) {
-            (In::Image(a, na), In::Image(b, nb)) => na == nb && a.number::<S>() == b.number::<S>(),
-            (In::Made(ta, ka), In::Made(tb, kb)) => {
-                ka == kb
-                    && core::ptr::eq(
-                        (&**ta as *const dyn MadeUp<S>).cast::<()>(),
-                        (&**tb as *const dyn MadeUp<S>).cast::<()>(),
-                    )
-            }
-            (In::Image(..), In::Made(..)) | (In::Made(..), In::Image(..)) => false,
-        }
-    }
-    fn image(image: ImageBytes, nr: NodeNr) -> Node<S> {
-        Node(In::Image(image, nr))
+        let same = self.ask_its_tree(|_, one| other.ask_its_tree(|_, other| one.same(other)));
+        same && self.is_beside(other)
     }
     pub fn id(&self) -> FileId {
-        match &self.0 {
-            In::Image(image, nr) => FileId {
-                tree: TreeId(image.number::<S>()),
-                nr: nr.get().into(),
-            },
-            In::Made(tree, key) => tree.id(*key),
-        }
-    }
-    fn image_parts(&self) -> Result<(ImageBytes, NodeNr), FileEnd> {
-        match &self.0 {
-            In::Image(image, nr) => Ok((*image, *nr)),
-            In::Made(..) => Err(FileEnd::OtherKind),
-        }
-    }
-    fn reader(image: ImageBytes) -> Result<Reader, Damaged> {
-        // It was right when the root was made.
-        Reader::new(image).map_err(|_| Damaged)
-    }
-    fn folder(image: ImageBytes, nr: NodeNr) -> Result<(Reader, Folder), FileEnd> {
-        let reader = Self::reader(image)?;
-        match reader.node(nr)?.1 {
-            What::Folder(folder) => Ok((reader, folder)),
-            What::File(_) | What::Link(_) | What::Special => Err(FileEnd::OtherKind),
-        }
-    }
-    /// All of a file's bytes, where they are in the image.
-    ///
-    /// Bare: what they mean, only programs know.
-    fn content(&self) -> Result<&'static [u8], FileEnd> {
-        let (image, nr) = self.image_parts()?;
-        let reader = Self::reader(image)?;
-        match reader.node(nr)?.1 {
-            What::File(all) => Ok(reader.bytes(Some(all.piece()))?),
-            What::Folder(_) if wrong!(AFolderReadsAsAnEmptyFile) => Ok(&[]),
-            What::Folder(_) | What::Link(_) | What::Special => Err(FileEnd::OtherKind),
-        }
+        self.ask_its_tree(|tree, which| tree.id(which))
     }
 
-    /// Before somebody reads so many of its bytes.
-    ///
-    /// Bare: a place in the file, and a count of bytes.
-    fn wanted_soon(&self, at: &mut At<'_, Top>, from: u64, len: usize) -> Result<(), FileEnd> {
-        let (image, nr) = self.image_parts()?;
-        if let What::File(all) = Self::reader(image)?.node(nr)?.1 {
-            image.wanted_soon::<S>(at, all, from, len)
-        }
-        Ok(())
-    }
-
-    /// Generates all portions of a made-up node's text into `to`, enforcing `limit`.
-    #[inline(never)]
+    /// All of a file's text, as it is now.
     pub(crate) fn read_all_text<H: MayWaitForever>(
         &self,
         at: &mut At<'_, H>,
         by: &Asker<'_, S>,
         to: &mut Array<u8, S>,
     ) -> Result<(), FileEnd> {
-        match &self.0 {
-            In::Image(..) => Err(FileEnd::OtherKind),
-            In::Made(tree, key) => Self::read_portions(&**tree, *key, at, by, MAX_TEXT_LEN, to),
-        }
-    }
-    #[inline(never)]
-    fn read_portions<H: MayWaitForever>(
-        tree: &dyn MadeUp<S>,
-        key: Key,
-        at: &mut At<'_, H>,
-        by: &Asker<'_, S>,
-        limit: usize,
-        to: &mut Array<u8, S>,
-    ) -> Result<(), FileEnd> {
-        const MAX_PORTIONS: usize = 64;
-        let mut mark = Mark(0);
-        for _ in 0..MAX_PORTIONS {
-            let more = tree.text(&mut at.lend::<ChangeL>(), by, key, mark, to)?;
-            if to.len() > limit {
-                return Err(FileEnd::Damaged);
-            }
-            match more {
-                More::No => return Ok(()),
-                More::Yes(next) => {
-                    if next == mark {
-                        return Err(FileEnd::Damaged);
-                    }
-                    mark = next;
-                }
-            }
-        }
-        Err(FileEnd::Damaged)
+        self.ask_its_tree(|tree, which| tree.text(&mut at.lend(), by, which, to))
     }
 
     pub fn attr<H: MayWaitForever>(
@@ -383,50 +297,19 @@ impl<S: Sys> Node<S> {
     ) -> Result<Attr, FileEnd> {
         #[cfg(carrick_planted)]
         crate::later::wait(at, by.me, crate::later::Op::Attr, until)?;
-        #[cfg(not(carrick_planted))]
-        let _ = until;
-        match &self.0 {
-            In::Image(image, nr) => {
-                let (node, what) = Self::reader(*image)?.node(*nr)?;
-                let facts = node.facts();
-                Ok(Attr {
-                    id: self.id(),
-                    kind: Kind::of(what),
-                    size: match what {
-                        What::File(bytes) => bytes.piece().len(),
-                        What::Link(_) if wrong!(ALinkHasNoSize) => 0,
-                        What::Link(way) => way.len(),
-                        What::Folder(_) | What::Special => 0,
-                    },
-                    links: if wrong!(EachFileHasOneName) {
-                        1
-                    } else {
-                        facts.links
-                    },
-                    modified: facts.modified,
-                    runnable: facts.runnable || wrong!(AnythingRuns),
-                    owner: facts.owner,
-                })
-            }
-            In::Made(tree, key) => tree.attr(&mut at.lend::<Drain>(), by, *key),
-        }
+        self.ask_its_tree(|tree, which| tree.attr(&mut at.lend(), by, which, until))
     }
 
     /// About the tree that it's in, and the same for all that is in there.
     pub fn whole_tree<H: MayWaitForever>(
         &self,
         at: &mut At<'_, H>,
-        me: &Current<'_, S>,
+        by: &Asker<'_, S>,
         until: Until,
     ) -> Result<TreeSize, FileEnd> {
         #[cfg(carrick_planted)]
-        crate::later::wait(at, me, crate::later::Op::WholeTree, until)?;
-        #[cfg(not(carrick_planted))]
-        let _ = (at, me, until);
-        match &self.0 {
-            In::Image(image, _) => Ok(Self::reader(*image)?.size()),
-            In::Made(..) => Ok(TreeSize { files: 0, bytes: 0 }),
-        }
+        crate::later::wait(at, by.me, crate::later::Op::WholeTree, until)?;
+        self.ask_its_tree(|tree, _| tree.space(&mut at.lend(), by, until))
     }
 
     /// What has this name in a folder. `None` if nothing has. It never follows a link.
@@ -439,38 +322,9 @@ impl<S: Sys> Node<S> {
     ) -> Result<Option<Node<S>>, FileEnd> {
         #[cfg(carrick_planted)]
         crate::later::wait(at, by.me, crate::later::Op::Lookup, until)?;
-        #[cfg(not(carrick_planted))]
-        let _ = until;
-        match &self.0 {
-            In::Image(image, nr) => Self::lookup_image(*image, *nr, name),
-            In::Made(tree, key) => Self::lookup_made(tree, *key, at, by, name),
-        }
-    }
-    #[inline(never)]
-    fn lookup_image(
-        image: ImageBytes,
-        nr: NodeNr,
-        name: Name<'_>,
-    ) -> Result<Option<Node<S>>, FileEnd> {
-        let (reader, folder) = Self::folder(image, nr)?;
-        let Some((name, to)) = reader.find(folder, name)? else {
-            return Ok(None);
-        };
-        reader.follow(nr, name, to)?;
-        Ok(Some(Node::image(image, to)))
-    }
-    #[inline(never)]
-    fn lookup_made<H: MayWaitForever>(
-        tree: &Ref<dyn MadeUp<S>>,
-        key: Key,
-        at: &mut At<'_, H>,
-        by: &Asker<'_, S>,
-        name: Name<'_>,
-    ) -> Result<Option<Node<S>>, FileEnd> {
-        let Some(found) = tree.find(&mut at.lend::<Drain>(), by, key, name)? else {
-            return Ok(None);
-        };
-        Ok(Some(Node(In::Made(tree.clone(), found))))
+        let found =
+            self.ask_its_tree(|tree, which| tree.find(&mut at.lend(), by, which, name, until))?;
+        Ok(found.map(|which| self.beside(which)))
     }
     /// The folder that a folder is in, and what it's called there. `None` for the root.
     pub fn called<H: MayWaitForever>(
@@ -481,44 +335,10 @@ impl<S: Sys> Node<S> {
     ) -> Result<Option<Called<S>>, FileEnd> {
         #[cfg(carrick_planted)]
         crate::later::wait(at, by.me, crate::later::Op::Called, until)?;
-        #[cfg(not(carrick_planted))]
-        let _ = until;
-        match &self.0 {
-            In::Image(image, nr) => Self::called_image(*image, *nr, at),
-            In::Made(tree, key) => Self::called_made(tree, *key, at, by),
-        }
-    }
-    #[inline(never)]
-    fn called_image<H: MayWaitForever>(
-        image: ImageBytes,
-        nr: NodeNr,
-        at: &mut At<'_, H>,
-    ) -> Result<Option<Called<S>>, FileEnd> {
-        let (reader, folder) = Self::folder(image, nr)?;
-        let Some((above, name)) = reader.above(folder)? else {
-            return Ok(None);
-        };
-        let name = Bytes::new(at, name.bytes())?;
-        let above = Node::image(image, above);
-        Ok(Some(Called { above, name }))
-    }
-    #[inline(never)]
-    fn called_made<H: MayWaitForever>(
-        tree: &Ref<dyn MadeUp<S>>,
-        key: Key,
-        at: &mut At<'_, H>,
-        by: &Asker<'_, S>,
-    ) -> Result<Option<Called<S>>, FileEnd> {
-        let mut name_buf = NameBuf::new();
-        let Some(above_key) = tree.above(&mut at.lend::<Drain>(), by, key, &mut name_buf)? else {
-            return Ok(None);
-        };
-        if name_buf.is_empty() || Name::new(name_buf.as_bytes()).is_err() {
-            return Err(FileEnd::Damaged);
-        }
-        let name = Bytes::new(at, name_buf.as_bytes())?;
-        Ok(Some(Called {
-            above: Node(In::Made(tree.clone(), above_key)),
+        let above =
+            self.ask_its_tree(|tree, which| tree.above(&mut at.lend(), by, which, until))?;
+        Ok(above.map(|(which, name)| Called {
+            above: self.beside(which),
             name,
         }))
     }
@@ -531,33 +351,11 @@ impl<S: Sys> Node<S> {
     ) -> Result<Node<S>, FileEnd> {
         #[cfg(carrick_planted)]
         crate::later::wait(at, by.me, crate::later::Op::Parent, until)?;
-        #[cfg(not(carrick_planted))]
-        let _ = until;
-        match &self.0 {
-            In::Image(image, nr) => {
-                let (_, folder) = Self::folder(*image, *nr)?;
-                if *nr == NodeNr::ROOT && wrong!(TheRootHasNoParent) {
-                    return Err(FileEnd::Damaged);
-                }
-                Ok(Node::image(*image, folder.parent()))
-            }
-            In::Made(tree, key) => Self::parent_made(tree, *key, at, by),
-        }
+        let above =
+            self.ask_its_tree(|tree, which| tree.parent(&mut at.lend(), by, which, until))?;
+        Ok(self.beside(above))
     }
-    #[inline(never)]
-    fn parent_made<H: MayWaitForever>(
-        tree: &Ref<dyn MadeUp<S>>,
-        key: Key,
-        at: &mut At<'_, H>,
-        by: &Asker<'_, S>,
-    ) -> Result<Node<S>, FileEnd> {
-        let mut name_buf = NameBuf::new();
-        let Some(above_key) = tree.above(&mut at.lend::<Drain>(), by, key, &mut name_buf)? else {
-            return Ok(Node(In::Made(tree.clone(), key)));
-        };
-        Ok(Node(In::Made(tree.clone(), above_key)))
-    }
-    /// The names in a folder behind `after`, until `each` breaks off. In the order of their bytes, without `.` and `..`.
+    /// The names in a folder behind `after`, until `each` breaks off, without `.` and `..`. An image has them in the order of their bytes.
     ///
     /// It may meet damage after `each` has taken some names. Those are good, so a caller gives them out first, and hears of
     /// the damage when it goes on from the last mark. It can't breathe: for a folder that may be large, `each` breaks off
@@ -568,94 +366,28 @@ impl<S: Sys> Node<S> {
         by: &Asker<'_, S>,
         after: Mark,
         until: Until,
-        each: impl FnMut(&mut At<'_, H>, Listed<'_>) -> ControlFlow<B>,
+        mut each: impl FnMut(&mut At<'_, PositionL>, Listed<'_>) -> ControlFlow<B>,
     ) -> Result<ListedEnd<B>, FileEnd> {
         #[cfg(carrick_planted)]
         crate::later::wait(at, by.me, crate::later::Op::List, until)?;
-        #[cfg(not(carrick_planted))]
-        let _ = until;
-        match &self.0 {
-            In::Image(image, nr) => Self::list_image(*image, *nr, at, after, each),
-            In::Made(tree, key) => Self::list_made(&**tree, *key, at, by, after, each),
-        }
-    }
-    #[inline(never)]
-    fn list_made<H: MayWaitForever, B>(
-        tree: &dyn MadeUp<S>,
-        key: Key,
-        at: &mut At<'_, H>,
-        by: &Asker<'_, S>,
-        after: Mark,
-        mut each: impl FnMut(&mut At<'_, H>, Listed<'_>) -> ControlFlow<B>,
-    ) -> Result<ListedEnd<B>, FileEnd> {
-        const MAX_PORTIONS: usize = 8;
-        let mut mark = after;
-        let mut portion = Portion::new();
-        for _ in 0..MAX_PORTIONS {
-            portion.clear();
-            let more = tree.list(&mut at.lend::<Drain>(), by, key, mark, &mut portion)?;
-            if portion.is_empty() {
-                if wrong!(AnEmptyPortionIsTheEnd) {
-                    return Ok(ListedEnd::Done);
-                }
-                return Ok(match more {
-                    More::No => ListedEnd::Done,
-                    More::Yes(next) => ListedEnd::More(next),
-                });
+        let mut why = None;
+        let mut each = |at: &mut At<'_, PositionL>, one: Listed<'_>| match each(at, one) {
+            ControlFlow::Continue(()) => ControlFlow::Continue(()),
+            ControlFlow::Break(end) => {
+                why = Some(end);
+                ControlFlow::Break(())
             }
-            for one in portion.iter() {
-                if let ControlFlow::Break(why) = each(at, one) {
-                    return Ok(ListedEnd::Break(why));
-                }
-            }
-            match more {
-                More::No => return Ok(ListedEnd::Done),
-                More::Yes(next) => mark = next,
-            }
-        }
-        Ok(ListedEnd::More(mark))
-    }
-    fn list_image<H: MayWaitForever, B>(
-        image: ImageBytes,
-        nr: NodeNr,
-        at: &mut At<'_, H>,
-        after: Mark,
-        mut each: impl FnMut(&mut At<'_, H>, Listed<'_>) -> ControlFlow<B>,
-    ) -> Result<ListedEnd<B>, FileEnd> {
-        let (reader, folder) = Self::folder(image, nr)?;
-        // An image's mark is how many names came before it. No folder has as many as the largest number.
-        let mut place = u32::try_from(after.0).unwrap_or(u32::MAX);
-        // So the order is looked at across two calls too.
-        let mut before = match place.checked_sub(1).and_then(|last| folder.name(last)) {
-            Some(last) if !wrong!(ACallForgetsTheOrder) => Some(reader.name(last)?.0),
-            Some(_) | None => None,
         };
-        while let Some(entry_nr) = folder.name(place) {
-            let (name, to) = reader.name(entry_nr)?;
-            if before.is_some_and(|before| before >= name) && !wrong!(AnyOrderWillDo) {
-                return Err(FileEnd::Damaged);
+        let at = &mut at.lend();
+        let end =
+            self.ask_its_tree(|tree, which| tree.list(at, by, which, after, until, &mut each))?;
+        Ok(match end {
+            ListedEnd::Done => ListedEnd::Done,
+            ListedEnd::More(mark) => ListedEnd::More(mark),
+            ListedEnd::Break(()) => {
+                ListedEnd::Break(must(why, "a list breaks off only if it is told to"))
             }
-            let (node, what) = reader.follow(nr, entry_nr, to)?;
-            let its_own = place;
-            place = place.saturating_add(1);
-            let mark = if wrong!(AMarkIsTheNameItself) {
-                its_own
-            } else {
-                place
-            };
-            let one = Listed {
-                name,
-                nr: to.get().into(),
-                kind: Kind::of(what),
-                owner: node.facts().owner,
-                mark: Mark(mark.into()),
-            };
-            if let ControlFlow::Break(why) = each(at, one) {
-                return Ok(ListedEnd::Break(why));
-            }
-            before = Some(name);
-        }
-        Ok(ListedEnd::Done)
+        })
     }
 
     /// Bytes of a file, from `from` on, to a program: as many as `to` has left.
@@ -674,17 +406,7 @@ impl<S: Sys> Node<S> {
     ) -> Result<usize, ReadEnd> {
         #[cfg(carrick_planted)]
         crate::later::wait(at, me, crate::later::Op::Read, until)?;
-        #[cfg(not(carrick_planted))]
-        let _ = until;
-        let rest = behind(self.content()?, from);
-        let wanted = to.left();
-        let some = rest.get(..wanted).unwrap_or(rest);
-        self.wanted_soon(at, from, some.len())?;
-        to.put_bytes(at, me, some).map_err(ReadEnd::Memory)?;
-        if wrong!(ReadGoesPastTheEnd) {
-            return Ok(wanted);
-        }
-        Ok(some.len())
+        self.ask_its_tree(|tree, which| tree.read(at, me, which, from, to, until))
     }
     /// The same for the kernel's own eyes: the head of a program, and the first line of a script.
     ///
@@ -699,26 +421,19 @@ impl<S: Sys> Node<S> {
     ) -> Result<usize, FileEnd> {
         #[cfg(carrick_planted)]
         crate::later::wait(at, me, crate::later::Op::LookAt, until)?;
-        #[cfg(not(carrick_planted))]
-        let _ = (me, until);
-        let rest = behind(self.content()?, from);
-        let some = rest.get(..to.len()).unwrap_or(rest);
-        self.wanted_soon(at, from, some.len())?;
-        if let Some(to) = to.get_mut(..some.len()) {
-            to.copy_from_slice(some)
-        }
-        Ok(some.len())
+        let mut to = Ours { to, done: 0 };
+        let read = self.ask_its_tree(|tree, which| tree.read(at, me, which, from, &mut to, until));
+        read.map_err(|why| match why {
+            ReadEnd::File(why) => why,
+            ReadEnd::Memory(_) => stop("the kernel can write to its own memory"),
+        })
     }
     /// For a mapping of a file. Whoever maps it twice gets pages that agree.
     pub fn object<H: MayWaitForever>(
         &self,
         at: &mut At<'_, H>,
     ) -> Result<Ref<MemObject<S>>, FileEnd> {
-        let (image, nr) = self.image_parts()?;
-        match Self::reader(image)?.node(nr)?.1 {
-            What::File(bytes) => Ok(MemObject::of_file(at, image, bytes)?),
-            What::Folder(_) | What::Link(_) | What::Special => Err(FileEnd::OtherKind),
-        }
+        self.ask_its_tree(|tree, which| tree.object(&mut at.lend(), which))
     }
     /// Where a link leads. All of it: at least one byte and at most [`LONGEST_TARGET`](carrick_wire::image::LONGEST_TARGET),
     /// without a zero.
@@ -730,56 +445,214 @@ impl<S: Sys> Node<S> {
     ) -> Result<Bytes<S>, FileEnd> {
         #[cfg(carrick_planted)]
         crate::later::wait(at, by.me, crate::later::Op::Target, until)?;
-        #[cfg(not(carrick_planted))]
-        let _ = until;
-        match &self.0 {
-            In::Image(image, nr) => Self::target_image(*image, *nr, at),
-            In::Made(tree, key) => Self::target_made(&**tree, *key, at, by),
-        }
-    }
-    #[inline(never)]
-    fn target_image<H: MayWaitForever>(
-        image: ImageBytes,
-        nr: NodeNr,
-        at: &mut At<'_, H>,
-    ) -> Result<Bytes<S>, FileEnd> {
-        let reader = Self::reader(image)?;
-        let way = match reader.node(nr)?.1 {
-            What::Link(way) => reader.bytes(Some(way))?,
-            What::File(_) | What::Folder(_) | What::Special => {
-                return Err(FileEnd::OtherKind);
-            }
-        };
-        if way.contains(&0) && !wrong!(AZeroIsALetter) {
-            return Err(FileEnd::Damaged);
-        }
-        Ok(Bytes::new(at, way)?)
-    }
-    #[inline(never)]
-    fn target_made<H: MayWaitForever>(
-        tree: &dyn MadeUp<S>,
-        key: Key,
-        at: &mut At<'_, H>,
-        by: &Asker<'_, S>,
-    ) -> Result<Bytes<S>, FileEnd> {
-        if tree.attr(&mut at.lend::<Drain>(), by, key)?.kind != Kind::Link {
-            return Err(FileEnd::OtherKind);
-        }
-        let mut buf = Array::new();
-        Self::read_portions(tree, key, at, by, LONGEST_TARGET, &mut buf)?;
-        if buf.is_empty() {
-            return Err(FileEnd::Damaged);
-        }
-        if buf.contains(&0) && !wrong!(AZeroIsALetter) {
-            return Err(FileEnd::Damaged);
-        }
-        Ok(Bytes::from_array(buf))
+        self.ask_its_tree(|tree, which| tree.target(&mut at.lend(), by, which, until))
     }
 }
-/// Nothing if that is behind the end.
-///
-/// Bare: a file's bytes, and a place in it.
-fn behind(file: &'static [u8], from: u64) -> &'static [u8] {
-    let rest = usize::try_from(from).ok().and_then(|from| file.get(from..));
-    rest.unwrap_or_default()
+
+/// The writing half. What each does is said at [`Tree`].
+impl<S: Sys> Node<S> {
+    /// Only if both are in one tree.
+    fn with_a_place<R>(
+        &self,
+        to: Target<'_, S>,
+        ask: impl FnOnce(&dyn Tree<S>, &Which, &Which, &Target<'_, S>) -> Result<R, ChangeEnd>,
+    ) -> Result<R, ChangeEnd> {
+        if !self.is_beside(to.folder) && !wrong!(AFileGoesToAnotherTree) {
+            return Err(ChangeEnd::OtherTree);
+        }
+        self.ask_its_tree(|tree, which| {
+            (to.folder).ask_its_tree(|_, folder| ask(tree, which, folder, &to))
+        })
+    }
+    /// [`Tree::make`] in this folder.
+    pub fn make<H: MayWaitForever>(
+        &self,
+        at: &mut At<'_, H>,
+        by: &Asker<'_, S>,
+        new: New<'_>,
+        until: Until,
+        look: &mut Look<'_>,
+    ) -> Result<Made<Node<S>>, ChangeEnd> {
+        #[cfg(carrick_planted)]
+        crate::later::wait(at, by.me, crate::later::Op::Make, until)?;
+        let at = &mut at.lend();
+        let made = self.ask_its_tree(|tree, which| tree.make(at, by, which, new, until, look))?;
+        Ok(made.map(|which| self.beside(which)))
+    }
+    /// [`Tree::ask`] about this name in this folder, or about itself.
+    pub fn ask<H: MayWaitForever>(
+        &self,
+        at: &mut At<'_, H>,
+        by: &Asker<'_, S>,
+        name: Option<Name<'_>>,
+        until: Until,
+        look: &mut Look<'_>,
+    ) -> Result<(), ChangeEnd> {
+        #[cfg(carrick_planted)]
+        crate::later::wait(at, by.me, crate::later::Op::Ask, until)?;
+        let at = &mut at.lend();
+        self.ask_its_tree(|tree, which| tree.ask(at, by, what(which, name), until, look))
+    }
+    /// [`Tree::remove`] of this name in this folder, or of the entry by which this was opened.
+    pub fn remove<H: MayWaitForever>(
+        &self,
+        at: &mut At<'_, H>,
+        by: &Asker<'_, S>,
+        (name, stamps): (Option<Name<'_>>, Stamps),
+        until: Until,
+        look: &mut Look<'_>,
+    ) -> Result<(), ChangeEnd> {
+        #[cfg(carrick_planted)]
+        crate::later::wait(at, by.me, crate::later::Op::Remove, until)?;
+        let at = &mut at.lend();
+        self.ask_its_tree(|tree, which| tree.remove(at, by, what(which, name), stamps, until, look))
+    }
+    /// [`Tree::remove_now`], for a drain point.
+    pub fn remove_now(
+        &self,
+        at: &mut At<'_, Drain>,
+        name: Option<Name<'_>>,
+        stamps: Stamps,
+        look: &mut Look<'_>,
+    ) -> Result<(), ChangeEnd> {
+        self.ask_its_tree(|tree, which| tree.remove_now(at, what(which, name), stamps, look))
+    }
+    /// [`Tree::rename`] of this name in this folder, or of the entry by which this was opened.
+    pub fn rename<H: MayWaitForever>(
+        &self,
+        at: &mut At<'_, H>,
+        by: &Asker<'_, S>,
+        name: Option<Name<'_>>,
+        to: Target<'_, S>,
+        until: Until,
+        look: &mut LookAtMove<'_>,
+    ) -> Result<(), ChangeEnd> {
+        #[cfg(carrick_planted)]
+        crate::later::wait(at, by.me, crate::later::Op::Rename, until)?;
+        self.with_a_place(to, |tree, which, folder, to| {
+            let what = Move {
+                from: what(which, name),
+                folder,
+                name: to.name,
+                there: to.there,
+                stamps: to.stamps,
+            };
+            tree.rename(&mut at.lend(), by, what, until, look)
+        })
+    }
+    /// [`Tree::link`]: one more name for this file. `Target::there` says nothing here, because nothing is ever replaced.
+    pub fn link<H: MayWaitForever>(
+        &self,
+        at: &mut At<'_, H>,
+        by: &Asker<'_, S>,
+        to: Target<'_, S>,
+        until: Until,
+        look: &mut LookAtMove<'_>,
+    ) -> Result<(), ChangeEnd> {
+        #[cfg(carrick_planted)]
+        crate::later::wait(at, by.me, crate::later::Op::Link, until)?;
+        self.with_a_place(to, |tree, file, folder, to| {
+            let what = Link {
+                file,
+                folder,
+                name: to.name,
+                stamps: to.stamps,
+            };
+            tree.link(&mut at.lend(), by, what, until, look)
+        })
+    }
+    /// [`Tree::change`].
+    pub fn change<H: MayWaitForever>(
+        &self,
+        at: &mut At<'_, H>,
+        by: &Asker<'_, S>,
+        change: Change,
+        until: Until,
+        look: &mut Look<'_>,
+    ) -> Result<(), ChangeEnd> {
+        #[cfg(carrick_planted)]
+        crate::later::wait(at, by.me, crate::later::Op::Change, until)?;
+        let at = &mut at.lend();
+        self.ask_its_tree(|tree, which| tree.change(at, by, which, change, until, look))
+    }
+    /// [`Tree::write`].
+    ///
+    /// Bare: a count of bytes.
+    pub fn write<L: Iterator<Item = UserRange>>(
+        &self,
+        at: &mut At<'_, Top>,
+        by: &Asker<'_, S>,
+        to: (WriteAt, NewTimes),
+        from: &mut Transfer<'_, S, L>,
+        until: Until,
+    ) -> Result<usize, WriteEnd> {
+        #[cfg(carrick_planted)]
+        crate::later::wait(at, by.me, crate::later::Op::Write, until).map_err(ChangeEnd::File)?;
+        self.ask_its_tree(|tree, which| tree.write(at, by, which, to, from, until))
+    }
+    /// [`Tree::cut`].
+    ///
+    /// Bare: a file's length in bytes.
+    pub fn cut(
+        &self,
+        at: &mut At<'_, Top>,
+        by: &Asker<'_, S>,
+        to: (u64, NewTimes),
+        until: Until,
+        look: &mut LookAtCut<'_>,
+    ) -> Result<(), ChangeEnd> {
+        #[cfg(carrick_planted)]
+        crate::later::wait(at, by.me, crate::later::Op::Cut, until)?;
+        self.ask_its_tree(|tree, which| tree.cut(at, by, which, to, until, look))
+    }
+    /// [`Tree::sync`].
+    pub fn sync(
+        &self,
+        at: &mut At<'_, Top>,
+        by: &Asker<'_, S>,
+        level: SyncLevel,
+        until: Until,
+    ) -> Result<(), ChangeEnd> {
+        #[cfg(carrick_planted)]
+        crate::later::wait(at, by.me, crate::later::Op::Sync, until)?;
+        self.ask_its_tree(|tree, which| tree.sync(at, by, which, level, until))
+    }
+}
+fn what<'a>(which: &'a Which, name: Option<Name<'a>>) -> What<'a> {
+    match name {
+        Some(name) => What::Name(which, name),
+        None => What::Opened(which),
+    }
+}
+/// Where [`Node::rename`] and [`Node::link`] put a name.
+pub struct Target<'a, S: Sys> {
+    pub folder: &'a Node<S>,
+    pub name: Name<'a>,
+    pub there: IfThere,
+    pub stamps: Stamps,
+}
+
+/// The kernel's own memory, for [`Node::look_at`].
+struct Ours<'a> {
+    /// Bare: a file's bytes.
+    to: &'a mut [u8],
+    /// Bare: a count of bytes.
+    done: usize,
+}
+impl<S: Sys> Takes<S> for Ours<'_> {
+    fn left(&self) -> usize {
+        self.to.len().saturating_sub(self.done)
+    }
+    fn takes(
+        &mut self,
+        _: &mut At<'_, Top>,
+        _: &Current<'_, S>,
+        bytes: &[u8],
+    ) -> Result<(), AccessError> {
+        let end = self.done.saturating_add(bytes.len());
+        let to = self.to.get_mut(self.done..end);
+        must(to, "a tree gives no more than was asked for").copy_from_slice(bytes);
+        self.done = end;
+        Ok(())
+    }
 }

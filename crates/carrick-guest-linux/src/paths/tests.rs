@@ -13,7 +13,7 @@ use carrick_ladder::{
     one_each::own_errands,
 };
 use carrick_linux::{About, Contents, Image, Packer, TreePath};
-use carrick_linux_abi::{Features, Gid, Mode, Uid, x86_64::*};
+use carrick_linux_abi::{Features, FileSystemKind, Gid, Mode, Uid, x86_64::*};
 use carrick_sync::{Current, Until};
 use carrick_wire::{News, WallTime};
 use std::{
@@ -1039,7 +1039,7 @@ fn how_long_a_ten_name_walk_takes() {
                     name,
                     None,
                     other_root.clone(),
-                    Writable::No,
+                    (Writable::No, FileSystemKind::Image),
                 )
                 .expect("mount");
         }
@@ -1107,7 +1107,14 @@ fn a_walk_crosses_mounts() {
             };
             let name = Name::new(b"sub").unwrap();
             mounts
-                .mount(by.at, root.clone(), name, None, on, Writable::Yes)
+                .mount(
+                    by.at,
+                    root.clone(),
+                    name,
+                    None,
+                    on,
+                    (Writable::Yes, FileSystemKind::Image),
+                )
                 .unwrap();
             let start = Location {
                 root: root.clone(),
@@ -1189,8 +1196,9 @@ fn a_gone_made_up_folder_refuses_every_walk() {
         "paths::tests::a_gone_made_up_folder_refuses_every_walk",
         || {
             use carrick_files::{
-                Asker, Attr, FileEnd, FileId, Key, Kind, MadeUp, Mark, More, NameBuf,
-                Node as RawNode, OwnerBytes, Portion, RowNr, TreeId, WallTime,
+                AsTree, Asker, Attr, FileEnd, FileId, Key, Kind, MadeUp, Mark, More, NameBuf,
+                Node as RawNode, OwnerBytes, Portion, RowNr, Times, Tree as AnyTree, TreeId,
+                WallTime,
             };
             use carrick_linux_abi::{Device, Gid, Mode, Owner, Uid};
             use carrick_mem::{Array, Pool, Pooled, Ref, as_dyn};
@@ -1230,7 +1238,7 @@ fn a_gone_made_up_folder_refuses_every_walk() {
                         kind,
                         size: 0,
                         links: if kind == Kind::Folder { 2 } else { 1 },
-                        modified: WallTime(1),
+                        times: Times::all(WallTime(1)),
                         runnable: kind == Kind::Folder,
                         owner: OwnerBytes::of(&owner),
                     })
@@ -1310,7 +1318,7 @@ fn a_gone_made_up_folder_refuses_every_walk() {
             outer.insert("m".into(), Is::Folder);
             outer.insert("other".into(), Is::File);
             let img = Image::of(image_of(&outer, |_| 0o755)).expect("image");
-            static POOL: Pool<Vanishing> = Pool::new::<Fake>();
+            static POOL: Pool<AsTree<Vanishing>> = Pool::new::<Fake>();
             let setup = Setup {
                 cpus: 1,
                 ram: 16 << 20,
@@ -1325,19 +1333,26 @@ fn a_gone_made_up_folder_refuses_every_walk() {
                 let tree = Ref::new(
                     by.at,
                     &POOL,
-                    Vanishing {
+                    AsTree(Vanishing {
                         alive: AtomicBool::new(true),
                         last_asks: AtomicU8::new(0),
-                    },
+                    }),
                 )
                 .expect("tree");
-                let mounted = crate::node::Node::from_raw(RawNode::made(
-                    as_dyn!(tree.clone(), dyn MadeUp<Fake>),
+                let mounted = crate::node::Node::from_raw(RawNode::of(
+                    as_dyn!(tree.clone(), dyn AnyTree<Fake>),
                     Key::row(ROOT),
                 ));
                 let m = Name::new(b"m").expect("m");
                 mounts
-                    .mount(by.at, root.clone(), m, None, mounted, Writable::Yes)
+                    .mount(
+                        by.at,
+                        root.clone(),
+                        m,
+                        None,
+                        mounted,
+                        (Writable::Yes, FileSystemKind::Proc),
+                    )
                     .expect("mount");
 
                 // Walk into /m/sub while alive.

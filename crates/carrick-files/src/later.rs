@@ -23,6 +23,15 @@ pub enum Op {
     LookAt = 7,
     Target = 8,
     WholeTree = 9,
+    Make = 10,
+    Ask = 11,
+    Remove = 12,
+    Rename = 13,
+    Link = 14,
+    Change = 15,
+    Write = 16,
+    Cut = 17,
+    Sync = 18,
 }
 impl Op {
     fn kind(self) -> WaitKind {

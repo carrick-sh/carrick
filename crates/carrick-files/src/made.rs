@@ -4,11 +4,18 @@
 //! image bytes. Each node is identified by a small [`Key`] whose meaning belongs to the tree.
 //! [`Shown`] holds a generated file's text for one open file descriptor, building a refreshed
 //! copy beside the previous one so a mid-way failure never leaves a half-built text behind.
-use crate::{Attr, FileEnd, FileId, Kind, Listed, Mark, Name, OwnerBytes};
-use carrick_mem::{Array, Sys};
-use carrick_sync::{At, ChangeL, Current, Drain};
-use carrick_wire::{must, wrong};
-use core::{any::Any, num::NonZeroU64};
+use crate::{
+    Attr, Can, Custody, Data, Each, FileEnd, FileId, Kind, Lasts, Listed, ListedEnd, Makes, Mark,
+    Name, OwnerBytes, ReadEnd, Removes, Takes, Tree, TreeSize, Which, Whose,
+};
+use carrick_mem::{Array, Bytes, MemObject, Pooled, Ref, Sys};
+use carrick_sync::{At, ChangeL, Current, Drain, PositionL, Top, Until};
+use carrick_wire::{image::LONGEST_TARGET, must, wrong};
+use core::{
+    any::Any,
+    num::NonZeroU64,
+    ops::{ControlFlow, Deref},
+};
 
 /// Identifies a row or template within a [`MadeUp`] tree.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -65,7 +72,7 @@ impl Named {
 ///
 /// Layout: `of_birth` (8 bytes, `Option<NonZeroU64>`), `inside_birth` (8 bytes,
 /// `Option<NonZeroU64>`), `row` (4 bytes, `RowNr(u32)`), `of_nr` (4 bytes, `u32`), `inside_nr`
-/// (4 bytes, `u32`), plus 4 bytes of tail padding = 32 bytes total. No number or birth is
+/// (4 bytes, `u32`), `spare` (1 byte), plus 3 bytes of tail padding = 32 bytes total. No number or birth is
 /// truncated; storing the births and numbers in separate fields only removes the internal
 /// padding that two `Option<Named>` fields would otherwise carry. `Key::new` always sets
 /// `of_nr = 0` when `of` is `None` and `inside_nr = 0` when `inside` is `None`, so derived
@@ -79,6 +86,8 @@ pub struct Key {
     of_nr: u32,
     /// Bare: full 32-bit entity number for `inside` (0 when `inside_birth` is `None`).
     inside_nr: u32,
+    /// Always false. A `bool` has room for other numbers, so [`Which`](crate::Which) needs none of its own to say that it has a key.
+    spare: bool,
 }
 // Every field keeps the full width of its type (`RowNr` = 32 bits, `nr` = 32 bits,
 // `birth` = 64 bits) with zero truncation, fitting in 32 bytes (4 words).
@@ -102,6 +111,7 @@ impl Key {
             inside_birth,
             of_nr,
             inside_nr,
+            spare: false,
         }
     }
     /// A key for a fixed row with no named entities.
@@ -133,7 +143,7 @@ impl Key {
         }
     }
     /// Whether this key names any transient entity with a birth.
-    pub const fn has_birth(self) -> bool {
+    pub(crate) const fn has_birth(self) -> bool {
         self.of_birth.is_some() || self.inside_birth.is_some()
     }
 }
@@ -160,15 +170,20 @@ pub enum Asks {
 pub struct Asker<'a, S: Sys> {
     pub me: &'a Current<'a, S>,
     pub who: &'a dyn Any,
+    /// Whose bytes and [notes](crate::Notes) they mean.
+    pub whose: Whose,
 }
 impl<'a, S: Sys> Asker<'a, S> {
     pub fn new(me: &'a Current<'a, S>, who: &'a dyn Any) -> Self {
-        Asker { me, who }
+        Asker::of(Whose::First, me, who)
+    }
+    pub fn of(whose: Whose, me: &'a Current<'a, S>, who: &'a dyn Any) -> Self {
+        Asker { me, who, whose }
     }
     /// An asker without a personality thread (for image-only callers and unit tests).
     pub fn nobody(me: &'a Current<'a, S>) -> Self {
         static NOBODY: () = ();
-        Asker { me, who: &NOBODY }
+        Asker::new(me, &NOBODY)
     }
 }
 
@@ -429,6 +444,245 @@ pub trait MadeUp<S: Sys>: Any + Send + Sync {
         _bytes: &[u8],
     ) -> Result<(), FileEnd> {
         Err(FileEnd::OtherKind)
+    }
+}
+
+/// Any [`MadeUp`] tree as a [`Tree`]. Whoever has one puts it into its pool like this.
+pub struct AsTree<T>(pub T);
+impl<T> Deref for AsTree<T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        &self.0
+    }
+}
+impl<T: Pooled> Pooled for AsTree<T> {
+    fn last(&mut self, at: &mut At<'_, Drain>) {
+        self.0.last(at)
+    }
+}
+impl<T> AsTree<T> {
+    /// All portions of a text, one behind the other.
+    ///
+    /// Bare: a count of bytes, and a text's.
+    #[inline(never)]
+    fn portions<S: Sys>(
+        &self,
+        at: &mut At<'_, PositionL>,
+        by: &Asker<'_, S>,
+        key: Key,
+        limit: usize,
+        to: &mut Array<u8, S>,
+    ) -> Result<(), FileEnd>
+    where
+        T: MadeUp<S>,
+    {
+        const MAX_PORTIONS: usize = 64;
+        let mut mark = Mark(0);
+        for _ in 0..MAX_PORTIONS {
+            let more = self.0.text(&mut at.lend::<ChangeL>(), by, key, mark, to)?;
+            if to.len() > limit {
+                return Err(FileEnd::Damaged);
+            }
+            match more {
+                More::No => return Ok(()),
+                More::Yes(next) => {
+                    if next == mark {
+                        return Err(FileEnd::Damaged);
+                    }
+                    mark = next;
+                }
+            }
+        }
+        Err(FileEnd::Damaged)
+    }
+}
+impl<S: Sys, T: MadeUp<S>> Tree<S> for AsTree<T> {
+    fn can(&self) -> Can {
+        Can {
+            data: Data::AsAText,
+            nodes: Lasts::MayGo,
+            makes: Makes::NOTHING,
+            removes_now: Removes::No,
+        }
+    }
+    /// It says something else whenever a program does something.
+    fn custody(&self) -> Custody {
+        Custody::Shared
+    }
+    fn id(&self, of: &Which) -> FileId {
+        self.0.id(of.key())
+    }
+    fn lasts(&self, of: &Which) -> Lasts {
+        if of.key().has_birth() {
+            Lasts::MayGo
+        } else {
+            Lasts::AsLongAsItsTree
+        }
+    }
+    /// It's nowhere, so it takes no room.
+    fn space(
+        &self,
+        _: &mut At<'_, PositionL>,
+        _: &Asker<'_, S>,
+        _: Until,
+    ) -> Result<TreeSize, FileEnd> {
+        Ok(TreeSize { files: 0, bytes: 0 })
+    }
+    fn attr(
+        &self,
+        at: &mut At<'_, PositionL>,
+        by: &Asker<'_, S>,
+        of: &Which,
+        _: Until,
+    ) -> Result<Attr, FileEnd> {
+        self.0.attr(&mut at.lend(), by, of.key())
+    }
+    fn alive(
+        &self,
+        at: &mut At<'_, PositionL>,
+        by: &Asker<'_, S>,
+        of: &Which,
+        asks: Asks,
+    ) -> Result<(), FileEnd> {
+        self.0.alive(&mut at.lend(), by, of.key(), asks)
+    }
+    fn find(
+        &self,
+        at: &mut At<'_, PositionL>,
+        by: &Asker<'_, S>,
+        folder: &Which,
+        name: Name<'_>,
+        _: Until,
+    ) -> Result<Option<Which>, FileEnd> {
+        let found = self.0.find(&mut at.lend(), by, folder.key(), name)?;
+        Ok(found.map(Which::Key))
+    }
+    #[inline(never)]
+    fn parent(
+        &self,
+        at: &mut At<'_, PositionL>,
+        by: &Asker<'_, S>,
+        of: &Which,
+        _: Until,
+    ) -> Result<Which, FileEnd> {
+        let mut name = NameBuf::new();
+        let above = self.0.above(&mut at.lend(), by, of.key(), &mut name)?;
+        Ok(Which::Key(above.unwrap_or(of.key())))
+    }
+    #[inline(never)]
+    fn above(
+        &self,
+        at: &mut At<'_, PositionL>,
+        by: &Asker<'_, S>,
+        of: &Which,
+        _: Until,
+    ) -> Result<Option<(Which, Bytes<S>)>, FileEnd> {
+        let mut name = NameBuf::new();
+        let Some(above) = self.0.above(&mut at.lend(), by, of.key(), &mut name)? else {
+            return Ok(None);
+        };
+        if name.is_empty() || Name::new(name.as_bytes()).is_err() {
+            return Err(FileEnd::Damaged);
+        }
+        let name = Bytes::new(at, name.as_bytes())?;
+        Ok(Some((Which::Key(above), name)))
+    }
+    #[inline(never)]
+    fn list(
+        &self,
+        at: &mut At<'_, PositionL>,
+        by: &Asker<'_, S>,
+        folder: &Which,
+        after: Mark,
+        _: Until,
+        each: &mut Each<'_>,
+    ) -> Result<ListedEnd<()>, FileEnd> {
+        const MAX_PORTIONS: usize = 8;
+        let mut mark = after;
+        let mut portion = Portion::new();
+        for _ in 0..MAX_PORTIONS {
+            portion.clear();
+            let more = self.0.list(
+                &mut at.lend::<Drain>(),
+                by,
+                folder.key(),
+                mark,
+                &mut portion,
+            )?;
+            if portion.is_empty() {
+                if wrong!(AnEmptyPortionIsTheEnd) {
+                    return Ok(ListedEnd::Done);
+                }
+                return Ok(match more {
+                    More::No => ListedEnd::Done,
+                    More::Yes(next) => ListedEnd::More(next),
+                });
+            }
+            for one in portion.iter() {
+                if let ControlFlow::Break(()) = each(at, one) {
+                    return Ok(ListedEnd::Break(()));
+                }
+            }
+            match more {
+                More::No => return Ok(ListedEnd::Done),
+                More::Yes(next) => mark = next,
+            }
+        }
+        Ok(ListedEnd::More(mark))
+    }
+    #[inline(never)]
+    fn target(
+        &self,
+        at: &mut At<'_, PositionL>,
+        by: &Asker<'_, S>,
+        of: &Which,
+        _: Until,
+    ) -> Result<Bytes<S>, FileEnd> {
+        if self.0.attr(&mut at.lend(), by, of.key())?.kind != Kind::Link {
+            return Err(FileEnd::OtherKind);
+        }
+        let mut to = Array::new();
+        self.portions(at, by, of.key(), LONGEST_TARGET, &mut to)?;
+        if to.is_empty() || to.contains(&0) && !wrong!(AZeroIsALetter) {
+            return Err(FileEnd::Damaged);
+        }
+        Ok(Bytes::from_array(to))
+    }
+    /// Its texts belong to whoever has them open.
+    fn read(
+        &self,
+        _: &mut At<'_, Top>,
+        _: &Current<'_, S>,
+        _: &Which,
+        _: u64,
+        _: &mut dyn Takes<S>,
+        _: Until,
+    ) -> Result<usize, ReadEnd> {
+        Err(FileEnd::OtherKind.into())
+    }
+    fn object(&self, _: &mut At<'_, PositionL>, _: &Which) -> Result<Ref<MemObject<S>>, FileEnd> {
+        Err(FileEnd::OtherKind)
+    }
+    fn text(
+        &self,
+        at: &mut At<'_, PositionL>,
+        by: &Asker<'_, S>,
+        of: &Which,
+        to: &mut Array<u8, S>,
+    ) -> Result<(), FileEnd> {
+        self.portions(at, by, of.key(), MAX_TEXT_LEN, to)
+    }
+    fn write_limit(&self, of: &Which) -> Option<usize> {
+        self.0.write_limit(of.key())
+    }
+    fn write_text(
+        &self,
+        at: &mut At<'_, PositionL>,
+        by: &Asker<'_, S>,
+        of: &Which,
+        text: &[u8],
+    ) -> Result<(), FileEnd> {
+        self.0.write(&mut at.lend(), by, of.key(), text)
     }
 }
 

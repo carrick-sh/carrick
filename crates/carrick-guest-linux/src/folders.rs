@@ -352,7 +352,7 @@ fn entries<S: Sys, W: AtWait<S>>(
     me: &LinuxThread<S>,
     folder: &Place<S>,
     from: Position,
-    mut each: impl FnMut(&mut At<'_, W::Level>, &Current<'_, S>, Entry<'_>) -> ControlFlow<End>,
+    mut each: impl FnMut(&mut At<'_, PositionL>, &Current<'_, S>, Entry<'_>) -> ControlFlow<End>,
 ) -> Result<ListedEnd<End>, NodeEnd> {
     const OWN: u64 = 2;
     if from.get() < OWN {
@@ -365,13 +365,16 @@ fn entries<S: Sys, W: AtWait<S>>(
         if from == Position::START {
             let own = Entry::new(folder.id().nr, FileKind::Folder, b".", Position::new(1));
             let own = own.ok_or(NodeEnd::File(FileEnd::Damaged))?;
-            if let Break(end) = at.with_wait(|tok, current, _, _| each(tok, current, own)) {
+            if let Break(end) =
+                at.with_wait(|tok, current, _, _| each(&mut tok.lend(), current, own))
+            {
                 return Ok(ListedEnd::Break(end));
             }
         }
         let above = Entry::new(above.id().nr, FileKind::Folder, b"..", Position::new(OWN));
         let above = above.ok_or(NodeEnd::File(FileEnd::Damaged))?;
-        if let Break(end) = at.with_wait(|tok, current, _, _| each(tok, current, above)) {
+        if let Break(end) = at.with_wait(|tok, current, _, _| each(&mut tok.lend(), current, above))
+        {
             return Ok(ListedEnd::Break(end));
         }
     }
