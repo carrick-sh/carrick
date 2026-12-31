@@ -208,14 +208,14 @@ macro_rules! mistakes {
 /// ```compile_fail,E0080
 /// const BOTH: &[carrick_wire::Planted] = carrick_wire::not_joined(&[&[], &[]]);
 /// ```
-#[expect(
-    clippy::panic,
-    reason = "it stops the build, and nothing calls it later"
-)]
 pub const fn not_joined(list: &'static [&'static [Planted]]) -> &'static [Planted] {
+    crate::builds_if(
+        list.len() == 1,
+        "this list joins others itself: join those here instead",
+    );
     match list {
-        [all] => all,
-        _ => panic!("this list joins others itself: join those here instead"),
+        [all, ..] => all,
+        [] => &[],
     }
 }
 

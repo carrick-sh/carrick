@@ -328,7 +328,12 @@ impl<'s, S: Sys, Later: Iterator<Item = UserRange>> Transfer<'s, S, Later> {
                 if wrong!(RepairLetsGoBeforeTheBytes) {
                     return 0;
                 }
-                let theirs = must(page.part(first, piece), "a piece is in one page");
+                let theirs = if wrong!(ACopyTakesLessOfThePage) {
+                    piece - 1
+                } else {
+                    piece
+                };
+                let theirs = must(page.part(first, theirs), "a piece is in one page");
                 part(copied, piece).by_hand(&theirs);
                 piece
             };

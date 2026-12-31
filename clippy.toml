@@ -51,7 +51,7 @@ disallowed-methods = [
     { path = "std::os::unix::fs::OpenOptionsExt::mode", reason = "a test that writes a program and runs it fails now and then with `text file busy`: keep the program in the tree" },
 ]
 
-# A `const` uses `check` too, and then the build stops. `debug_assert` has an `assert` in it.
+# A `const` uses `builds_if`, and then the build stops. `debug_assert` has an `assert` in it.
 disallowed-macros = [
     { path = "core::assert", reason = "guest code stops only with `carrick_wire::stop`: use `check`" },
     { path = "core::assert_eq", reason = "guest code stops only with `carrick_wire::stop`: use `check`" },
