@@ -44,6 +44,10 @@ pub struct Linux<S: Sys> {
     pub(crate) sets: Lookouts<Sets, S>,
 }
 impl<S: Sys> Linux<S> {
+    /// On a stack frame of its own: its parts are there beside the whole of it, and [`Kinds::link`] has the whole once more.
+    ///
+    /// [`Kinds::link`]: carrick_kernel::Kinds::link
+    #[inline(never)]
     pub fn new(kinds: &Kinds<S>, at: &mut At<'_, Top>) -> Result<Self, TakeError> {
         Ok(Linux::with(
             Futexes::new(kinds, at)?,
