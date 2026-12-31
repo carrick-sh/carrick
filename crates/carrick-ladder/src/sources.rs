@@ -3,7 +3,7 @@
 //!
 //! This reads text as `rustfmt` leaves it. It doesn't see a test that a macro makes.
 use crate::soft_arm64::NO_MACHINE;
-use carrick_wire::{Planted, wrong};
+use carrick_wire::{Beside, Planted, wrong};
 use std::{
     collections::BTreeSet,
     env, fs, io, mem,
@@ -359,7 +359,11 @@ pub(crate) fn entries(folder: &Path) -> io::Result<Vec<PathBuf>> {
     if !folder.is_dir() {
         return Ok(Vec::new());
     }
-    let all = fs::read_dir(folder)?.map(|entry| Ok(entry?.path()));
+    let at_folder =
+        |why: io::Error| io::Error::new(why.kind(), format!("{}: {why}", folder.display()));
+    let all = fs::read_dir(folder)
+        .map_err(at_folder)?
+        .map(|entry| Ok(entry.map_err(at_folder)?.path()));
     let mut all = all.collect::<io::Result<Vec<_>>>()?;
     all.sort();
     Ok(all)
@@ -714,11 +718,12 @@ fn has_no_machine(package: &str, of: &Program) -> bool {
         _ => true,
     }
 }
-/// The mistakes that say `only_waits` with a test that has no machine to wait beside. The runner calls that an error, but only at the
-/// end of a whole run.
-pub fn waits_without_a_machine(tests: &[Test], all: &[Planted]) -> Vec<String> {
+/// The mistakes that say `only_waits` with a test that has no machine to wait beside, and those that say `only_builds` with one that may
+/// have a machine. The runner calls both an error, but only at the end of a whole run.
+pub fn in_the_wrong_company(tests: &[Test], all: &[Planted]) -> Vec<String> {
     let mut errors = Vec::new();
-    for mistake in all.iter().filter(|mistake| mistake.only_waits.is_some()) {
+    for mistake in all {
+        let Some(why) = mistake.beside else { continue };
         for witness in mistake.tests {
             let its = || tests.iter().filter(|test| test.name == witness.test);
             let package = witness.test.split(' ').next().unwrap_or_default();
@@ -726,11 +731,16 @@ pub fn waits_without_a_machine(tests: &[Test], all: &[Planted]) -> Vec<String> {
             let Some(Test { at, .. }) = its().next() else {
                 continue;
             };
-            if its().all(|test| has_no_machine(package, &test.of)) && !wrong!(AnyoneMayOnlyWait) {
-                let (name, test) = (mistake.name, witness.test);
-                errors.push(format!(
+            let has_none = its().all(|test| has_no_machine(package, &test.of));
+            let (name, test) = (mistake.name, witness.test);
+            match why {
+                Beside::Waits { .. } if has_none && !wrong!(AnyoneMayOnlyWait) => errors.push(format!(
                     "{at}: `{test}` has no machine to wait beside, and {name} says `only_waits`. Give that test a mistake of its own"
-                ))
+                )),
+                Beside::Builds { .. } if !has_none && !wrong!(AnyoneMayOnlyBuild) => errors.push(format!(
+                    "{at}: `{test}` may start a machine, and {name} says `only_builds`. `tests/only_builds.rs` is for tests that never do"
+                )),
+                Beside::Waits { .. } | Beside::Builds { .. } => {}
             }
         }
     }

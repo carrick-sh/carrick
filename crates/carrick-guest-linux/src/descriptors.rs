@@ -6,14 +6,17 @@
 //! A loom model compiles this file too, by its path (`tests/model/open_files.rs`). So whatever is from its own crate comes
 //! through the first `use`, and the model has something there that goes by the same name.
 use super::{
+    bell::Bell,
+    counter::{Counter, Seen},
+    epoll::{Set, Watchers},
     fewer_in_the_model,
-    linux::Early,
+    news::Watches,
     node::{Place, Shown},
+    pidfd::Somebody,
     pipe::{PipeId, Reading, Writing},
-    signal::{self, NotYet},
-    tests_beside, wrong,
+    signal, tests_beside, wrong,
 };
-use carrick_kernel::{Cx, Found, Look, Stream};
+use carrick_kernel::{Found, Look, Stream};
 use carrick_linux_abi::{
     Access, Blocks, CloseOnExec, CloseRangeFlags, Device, Errno, Fd, FdRange, FileInfo, Gid, Inode,
     Limit, Links, Mode, PollEvent, PollEvents, Position, Uid,
@@ -38,6 +41,8 @@ pub(crate) struct OpenFile<S: Sys> {
     flags: Locked<FileFlags, ObjectL, S>,
     /// What else it was opened with. That never changes either.
     kept: Kept,
+    /// The sets that watch it.
+    watchers: Watchers<S>,
     /// Only in a planted build (`AStatusIsKept`): what `open` saw before any later wait.
     #[cfg(carrick_planted)]
     kept_attr: Option<Attr>,
@@ -53,6 +58,16 @@ pub(crate) enum What<S: Sys> {
     /// pipe(7). Each of its two ends is one open file.
     Reading(Reading<S>),
     Writing(Writing<S>),
+    /// eventfd(2).
+    Counter(Ref<Counter<S>>),
+    /// timerfd_create(2). A clock has the timer too, and may still call as the file goes.
+    Timer(Ref<Bell<S>>),
+    /// epoll(7): a set of other files.
+    Set(Set<S>),
+    /// pidfd_open(2). Nobody reads or writes there.
+    Somebody(Somebody<S>),
+    /// signalfd(2). It has only a set: the signals are those of whoever reads.
+    Signals(Watches<S>),
     /// A file in a tree (image or made-up), and its read state.
     File(Place<S>, Reads<S>),
     /// The same for a list of its names. Whoever lists has this place until the names are copied, and whoever seeks waits for that, as
@@ -108,11 +123,16 @@ impl Law for FileFlags {
 impl<S: Sys> Pooled for OpenFile<S> {
     /// A stream has a last of its own.
     fn last(&mut self, at: &mut At<'_, Drain>) {
+        // First, so that no set hears of this file's own end.
+        self.watchers.close(at);
         match &self.what {
             What::Null(_) | What::Input(_) | What::Output(_) => {}
+            What::Counter(_) | What::Somebody(_) | What::Signals(_) => {}
+            What::Timer(bell) => bell.close(at),
             What::File(..) | What::Folder(..) | What::Place(_) => {}
             What::Reading(end) => end.close(at),
             What::Writing(end) => end.close(at),
+            What::Set(set) => set.close(at),
         }
     }
 }
@@ -133,6 +153,7 @@ impl<S: Sys> OpenFile<S> {
             access,
             flags,
             kept,
+            watchers: Watchers::default(),
             #[cfg(carrick_planted)]
             kept_attr: None,
         }
@@ -148,6 +169,9 @@ impl<S: Sys> OpenFile<S> {
     }
     pub(crate) fn what(&self) -> &What<S> {
         &self.what
+    }
+    pub(crate) fn watchers(&self) -> &Watchers<S> {
+        &self.watchers
     }
     pub(crate) fn access(&self) -> Access {
         self.access
@@ -180,7 +204,7 @@ impl<S: Sys> OpenFile<S> {
 
 impl<S: Sys> OpenFile<S> {
     /// For fstat(2). What is in an image says itself what it is, so whoever wants to know that asks the node.
-    pub(crate) fn info(&self) -> Result<FileInfo, &Place<S>> {
+    pub(crate) fn info(&self) -> Result<FileInfo, NoInfo<'_, S>> {
         Ok(match &self.what {
             What::Null(None) => the_null_device(),
             What::Null(Some(_)) if wrong!(AnOpenNullIsAnotherFile) => the_null_device(),
@@ -190,10 +214,17 @@ impl<S: Sys> OpenFile<S> {
             What::File(place, _)
             | What::Folder(place, _)
             | What::Place(place)
-            | What::Null(Some(place)) => return Err(place),
+            | What::Null(Some(place)) => return Err(NoInfo::Of(place)),
+            What::Counter(_)
+            | What::Timer(_)
+            | What::Set(_)
+            | What::Somebody(_)
+            | What::Signals(_) => {
+                return Err(NoInfo::NobodyKnows);
+            }
         })
     }
-    /// What poll(2) finds now, whether or not anybody has asked for it.
+    /// What poll(2) finds now, whether or not anybody has asked for it. What a signalfd shows goes by who asks, so its own file says that.
     pub(crate) fn found<H: Level>(&self, at: &mut At<'_, H>) -> PollEvents {
         match &self.what {
             // Whoever reads or writes there never waits.
@@ -206,36 +237,21 @@ impl<S: Sys> OpenFile<S> {
             What::Output(to) => found_at(to.look(at)),
             What::Reading(end) => end.look(at),
             What::Writing(end) => end.look(at),
+            What::Counter(counter) => found_of(counter.look(at)),
+            What::Timer(bell) if bell.has_come(at) => PollEvent::IN.into(),
+            What::Timer(_) => PollEvents::NONE,
+            What::Set(set) => set.look(at),
+            What::Somebody(one) => one.look(at),
+            What::Signals(_) => PollEvents::NONE,
         }
     }
-    /// Sleeps until poll(2) finds something of `wanted`, and says all that it finds then. `O_NONBLOCK` is about reads and writes, and
-    /// changes nothing here.
-    ///
-    /// Only a pipe can wait so far, and an input if somebody asks for its bytes. Nobody hears of an input's end before its bytes are read,
-    /// so whoever asks for nothing else could sleep for ever.
-    pub(crate) fn polls(
-        &self,
-        cx: &mut Cx<'_, S>,
-        wanted: PollEvents,
-        until: Until,
-    ) -> Result<PollEvents, NotYet> {
-        let bytes = PollEvent::IN.with(PollEvent::RDNORM);
-        Ok(match &self.what {
-            What::Reading(end) => end.polls(&mut cx.at, &cx.me, wanted, until)?,
-            What::Writing(end) => end.polls(&mut cx.at, &cx.me, wanted, until)?,
-            What::Input(from)
-                if bytes.only(wanted) != PollEvents::NONE || wrong!(AnyPollOfAnInputWaits) =>
-            {
-                found_in(from.wait_for_bytes(&mut cx.at, &cx.me, until)?)
-            }
-            What::Input(_)
-            | What::Output(_)
-            | What::Null(_)
-            | What::File(..)
-            | What::Folder(..)
-            | What::Place(_) => return Err(Early::Unwritten.into()),
-        })
-    }
+}
+/// Why an open file doesn't say what it is.
+pub(crate) enum NoInfo<'a, S: Sys> {
+    /// It's in a tree, so the node says it.
+    Of(&'a Place<S>),
+    /// Nobody has asked real Linux yet.
+    NobodyKnows,
 }
 /// Like a pipe's writing end. Without a reader, a full pipe of Linux isn't writable, and this one says that it is. Both say
 /// ERR, and no write waits.
@@ -246,6 +262,17 @@ fn found_at(Look { room, broken }: Look) -> PollEvents {
     }
     if broken {
         found = found.with(PollEvent::ERR)
+    }
+    found
+}
+/// It has neither RDNORM nor WRNORM, as on Linux.
+fn found_of(Seen { something, room }: Seen) -> PollEvents {
+    let mut found = PollEvents::NONE;
+    if something {
+        found = found.with(PollEvent::IN)
+    }
+    if room {
+        found = found.with(PollEvent::OUT)
     }
     found
 }
@@ -513,6 +540,11 @@ impl<S: Sys> Files<S> {
         fd: Fd,
     ) -> Result<Ref<OpenFile<S>>, Errno> {
         self.table.with(at, |table, _| table.file(fd))
+    }
+    /// The highest number that means a file, or that had meant one and is kept. `None` if there is none.
+    pub(crate) fn highest<H: Level>(&self, at: &mut At<'_, H>) -> Option<Fd> {
+        self.table
+            .with(at, |table, _| table.all.up_to(&Fd::LAST).map(|(&fd, _)| fd))
     }
     /// The lowest free number for a new file. EMFILE if there is none.
     ///

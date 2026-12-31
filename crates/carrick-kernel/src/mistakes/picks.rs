@@ -59,4 +59,13 @@ carrick_wire::mistakes! {
     ADrainBeforeTheStack => [
         "carrick-kernel model::picks::many::a_stack_after_the_close" says "no memory, and a stack was on its way back",
         "carrick-kernel model::picks::ships::a_stack_after_the_close" says "no memory, and a stack was on its way back"];
+    /// The last kill of all programs of a memory marks that. Whoever ends it that way tells nobody, so a thread that was killed before stays
+    /// behind another in line for its last word, and the picker waits for its memory.
+    TheLastKillMarksToo => [
+        "carrick-kernel model::picks::many::a_memory_whose_programs_were_all_killed" says "a thread sleeps for ever",
+        "carrick-kernel model::picks::ships::a_memory_whose_programs_were_all_killed" says "a thread sleeps for ever"];
+    /// All programs of a memory were killed, and the picker takes the largest one all the same.
+    ThePickerPassesOverWhoGoesAnyway => [
+        "carrick-kernel model::picks::many::a_memory_whose_programs_were_all_killed" says "B ends, and another memory goes anyway",
+        "carrick-kernel model::picks::ships::a_memory_whose_programs_were_all_killed" says "B ends, and another memory goes anyway"];
 }

@@ -24,7 +24,7 @@ fn is_ready() -> Result<bool, String> {
     use carrick_bare::HangLimit;
     use carrick_ladder::{
         named,
-        plant::{build_tests, every_mistake, run_built},
+        plant::{Told, build_tests, every_mistake, run_built},
         programs::TargetArch,
         reach::{Change, Rule, Tree, Why, git},
         ready::{
@@ -130,6 +130,7 @@ fn is_ready() -> Result<bool, String> {
     report.asks("cargo fmt --all --check", || {
         runs("cargo", &["fmt", "--all", "--check"])
     });
+    report.asks_github(&root);
 
     let all = every_mistake();
     let here = tests_in(&root).map_err(|why| why.to_string())?;
@@ -169,7 +170,6 @@ fn is_ready() -> Result<bool, String> {
         let facts = ["-p", "carrick-ladder", "--test", "facts"];
         runs("cargo", &[&["test", "--locked"], &facts[..]].concat())
     });
-    report.asks_slowly("scripts/lint.sh", || runs("scripts/lint.sh", &[]));
     // In this build, so that nothing is built once more, and those run too that only a build with mistakes has.
     report.asks_slowly("all tests of the workspace, with nothing planted", || {
         let cargo = |args: &[&str]| {
@@ -242,7 +242,11 @@ fn is_ready() -> Result<bool, String> {
                     Err(why) => return vec![format!("no busy processes: {why}")],
                 };
                 wrong = again_and_again(&tests, OFTEN, |(test, case)| {
-                    run_built(&binaries, test, None, case, &cargo, &[], LIMIT.time())
+                    let told = Told {
+                        case,
+                        ..Told::default()
+                    };
+                    run_built(&binaries, test, told, &cargo, &[], LIMIT.time())
                 })
             }
             if programs.is_empty() {
@@ -275,6 +279,9 @@ fn is_ready() -> Result<bool, String> {
     report.asks("nothing has changed while this ran", || {
         or_why(since_then(&root, &head))
     });
+    if report.github_not_checked() {
+        report.asks_github_again(&root);
+    }
     report.not_checked.append(&mut not_checked);
     println!("\n{report}");
     Ok(report.is_right())

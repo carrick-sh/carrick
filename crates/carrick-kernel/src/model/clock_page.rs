@@ -168,7 +168,7 @@ fn sleep_ends_elsewhere<const SHIPS: bool>() {
     let world = World::new();
     let end = FIRST + 100;
     let first = go!([world] {
-        let _ = world.clock(0).tick(&mut top(), Ticks(end + 5));
+        let _ = world.ticks(0, end + 5);
     });
     sleeps(&world, &machine, end, 1);
     machine.door(end - 30);
@@ -180,7 +180,7 @@ fn sleep_is_over<const SHIPS: bool>() {
     let machine = Machine::<SHIPS>::new();
     let world = World::new();
     let end = FIRST + 100;
-    let _ = world.clock(0).tick(&mut top(), Ticks(end + 5));
+    let _ = world.ticks(0, end + 5);
     sleeps(&world, &machine, end, 0);
     // It's at the same CPU, so no counter is behind. But the page isn't a step old.
     machine.door(end + 7);
@@ -194,7 +194,7 @@ fn sleep_ends_beside_a_door<const SHIPS: bool>() {
     let end = OLD + 100;
     let other = go!([machine] machine.door(end - 50));
     let first = go!([world] {
-        let _ = world.clock(0).tick(&mut top(), Ticks(end + 5));
+        let _ = world.ticks(0, end + 5);
     });
     sleeps(&world, &machine, end, 1);
     machine.door(end - 30);
@@ -208,7 +208,7 @@ fn its_cpu_writes_first<const SHIPS: bool>() {
     let world = World::new();
     let end = FIRST + 100;
     let first = go!([world, machine] {
-        let _ = world.clock(0).tick(&mut top(), Ticks(end + 5));
+        let _ = world.ticks(0, end + 5);
         machine.door(end + 6)
     });
     sleeps(&world, &machine, end, 1);
@@ -223,7 +223,7 @@ fn who_has_slept_tells<const SHIPS: bool>() {
     let world = World::new();
     let told = Arc::new(AtomicU64::new(0));
     let end = FIRST + 100;
-    let _ = world.clock(0).tick(&mut top(), Ticks(end + 5));
+    let _ = world.ticks(0, end + 5);
     let other = go!([machine, told] {
         let told = told.load(Ordering::Acquire);
         machine.door(end - 30);
@@ -247,7 +247,7 @@ fn beside_a_sleep<const SHIPS: bool>(does: fn(&Owed<Loom<SHIPS>>, u64)) {
     let machine = Machine::<SHIPS>::new();
     let world = World::new();
     let end = FIRST + 100;
-    let _ = world.clock(0).tick(&mut top(), Ticks(end + 5));
+    let _ = world.ticks(0, end + 5);
     let other = go!([machine] does(machine.owed, end));
     sleeps(&world, &machine, end, 1);
     machine.door(end - 30);
@@ -264,7 +264,7 @@ fn wake_beside_the_end<const SHIPS: bool>() {
     ));
     let end = FIRST + 100;
     let clock = go!([world] {
-        let _ = world.clock(0).tick(&mut top(), Ticks(end + 5));
+        let _ = world.ticks(0, end + 5);
     });
     let other = go!([gate] WallWaiters::wake_older(&gate, &mut top(), || WallVersion(2), |_| ()));
     let until = Until {
@@ -288,7 +288,7 @@ fn prolonged<const SHIPS: bool>() {
     let world = World::new();
     let never = Gate::<WallWaiters, ObjectL, Loom<SHIPS>>::new(WallWaiters::new());
     let [first, end] = [FIRST + 50, FIRST + 100].map(Ticks);
-    let _ = world.clock(0).tick(&mut top(), Ticks(end.0 + 5));
+    let _ = world.ticks(0, end.0 + 5);
     let until = Until {
         deadline: Some(first),
         ..Until::default()

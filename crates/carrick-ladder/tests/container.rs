@@ -11,14 +11,15 @@ use carrick_ladder::{
     toy::load_code,
 };
 use carrick_mem::{
-    Allowed, Bytes, Goes, Held, Mapped, Mark, NewMapping, Pool, Pooled, Ref, Space, Sys, TakeError,
-    Tally, Walk, as_dyn,
+    Allowed, Bytes, Goes, Held, Mapped, Mark, NewMapping, PageNr, Pool, Pooled, Ref, Source, Space,
+    Sys, TakeError, Tally, Walk, as_dyn,
 };
 use carrick_sync::{
     Alerts, At, Drain, FamilyL, Gate, Killed, Law, Level, Locked, ObjectL, State, Top, Until,
 };
 use carrick_wire::{End, How, News, PersonalityName, Request, StartError};
 use std::{
+    hint::spin_loop,
     mem::take,
     sync::{Mutex, MutexGuard},
 };
@@ -63,6 +64,36 @@ fn uses_now<S: Sys>(cx: &mut Cx<'_, S>) -> Pages {
     let tally = cx.process().container().tally().clone();
     Walk::over_all(&mut cx.at.lend()).found(&tally)
 }
+/// The pages of a thread's stack in the kernel.
+const STACK: usize = 4;
+/// What the kernel's heap may take or give back beside a program's memory.
+const SMALL: isize = 4;
+/// How many frames the container of whoever asks uses, and how many are out in the whole machine.
+fn looks<S: Sys>(cx: &mut Cx<'_, S>) -> [isize; 2] {
+    drain_here::<S>(&mut cx.at.lend());
+    let frames = &S::memory().frames;
+    // A page in a CPU's pocket is nobody's.
+    let free = loop {
+        if let Some(free) = frames.free_without_pockets(&mut cx.at.lend()) {
+            break free;
+        }
+        spin_loop()
+    };
+    let out = frames.all().0 - free.0;
+    let Pages(uses) = uses_now(cx);
+    [uses, out].map(usize::cast_signed)
+}
+/// The container uses as many frames more than when this `begins` as are out, and so many more that count `twice`. Returns how many are out.
+fn agrees<S: Sys>(cx: &mut Cx<'_, S>, begins: [isize; 2], twice: usize, what: &str) -> isize {
+    let now = looks::<S>(cx);
+    let [uses, out] = [0, 1].map(|n| now[n] - begins[n]);
+    let differ = uses - out - twice.cast_signed();
+    assert!(
+        differ.abs() <= SMALL,
+        "{what}: it uses {uses} more, {twice} of them count twice, and {out} are out"
+    );
+    out
+}
 impl State for Never {
     type Shared = ();
     type Want = ();
@@ -86,6 +117,8 @@ enum Does {
     Counts,
     /// The first one too. It compares that with the frames that are really out.
     Compares,
+    /// The same for shared memory.
+    Shares,
     Ends(Kill),
 }
 /// The two that end it, by the only byte that they are launched with, and where each stops before that. Both stop at [`WAIT`] first.
@@ -161,12 +194,11 @@ impl<S: Sys> Crowded<S> {
         self.crowd.with(&mut cx.at, |crowd, _| crowd.0 = Some(us));
         for n in 0..ENDERS.len() {
             let ender = Launch {
-                personality: CROWDED,
                 payload: Bytes::new(&mut cx.at, &[n as u8])?.share(&mut cx.at)?,
                 stdio: [None, None, None],
                 image: None,
             };
-            drop(cx.kernel().launch(&mut cx.at, ender)?)
+            drop(cx.kernel().launch(&mut cx.at, CROWDED, ender)?)
         }
         self.sleeps(cx);
         drop(self.crowd.with(&mut cx.at, |crowd, _| crowd.0.take()));
@@ -174,7 +206,6 @@ impl<S: Sys> Crowded<S> {
     }
     /// Nobody else runs before it has ended: it has the only CPU, and never sleeps.
     fn counts(&'static self, cx: &mut Cx<'_, S>) {
-        const STACK: usize = 4;
         let uses = uses_now::<S>;
         let mut want = STACK + 1;
         assert_eq!(uses(cx), Pages(want), "a stack and the first table");
@@ -273,26 +304,8 @@ impl<S: Sys> Crowded<S> {
     /// before it has ended.
     fn compares(&'static self, cx: &mut Cx<'_, S>) {
         const MANY: usize = 1000;
-        /// What the kernel's heap may take or give back beside them.
-        const SMALL: isize = 4;
-        let looks = |cx: &mut Cx<'_, S>| {
-            drain_here::<S>(&mut cx.at.lend());
-            let frames = &S::memory().frames;
-            let Pages(out) = Pages(frames.all().0 - frames.free(&mut cx.at.lend()).0);
-            let Pages(uses) = uses_now(cx);
-            [uses, out].map(usize::cast_signed)
-        };
-        let begins = looks(cx);
-        let agree = |cx: &mut Cx<'_, S>, twice: usize, what: &str| {
-            let now = looks(cx);
-            let [uses, out] = [0, 1].map(|n| now[n] - begins[n]);
-            let differ = uses - out - twice.cast_signed();
-            assert!(
-                differ.abs() <= SMALL,
-                "{what}: it uses {uses} more, {twice} of them count twice, and {out} are out"
-            );
-            out
-        };
+        let begins = looks::<S>(cx);
+        let agree = |cx: &mut Cx<'_, S>, twice, what| agrees::<S>(cx, begins, twice, what);
         let start = UserVa::new(2 * TWO_MIB).expect("a user address");
         let pages = VaRange {
             start,
@@ -355,6 +368,100 @@ impl<S: Sys> Crowded<S> {
         let left = agree(cx, twice - 2, "only the children have them");
         assert!(left >= had, "none of them has come back: {left}")
     }
+    /// Shared memory has its pages for as long as anybody has a part of it mapped, and each counts once, whoever has touched it. Nobody else
+    /// runs before this has ended.
+    fn shares(&'static self, cx: &mut Cx<'_, S>) {
+        const MANY: usize = 1000;
+        const CHILDREN: usize = 10;
+        /// One page in each 2 MiB, which has a list in the object and one in the space.
+        const PARTS: usize = 20;
+        let begins = looks::<S>(cx);
+        let start = UserVa::new(2 * TWO_MIB).expect("a user address");
+        let pages = VaRange {
+            start,
+            pages: Pages(MANY),
+        };
+        let but_one = VaRange {
+            start,
+            pages: Pages(MANY - 1),
+        };
+        let may = Rights {
+            write: true,
+            execute: false,
+        };
+        // And it touches one page of so many each.
+        let map = |cx: &mut Cx<'_, S>, pages: VaRange, each: usize| {
+            let mapped = (cx.space).change(&mut cx.at, &cx.me, |all, at| {
+                let source = Source {
+                    object: all.zeros(at, pages.pages)?,
+                    first: PageNr(0),
+                    most: may,
+                };
+                let new = NewMapping {
+                    rights: Some(may),
+                    mark: Mark(0),
+                    what: Mapped::Shared(source),
+                };
+                all.map(at, &cx.me, pages, new)
+            });
+            mapped.expect("there is room");
+            for page in (0..pages.pages.0).step_by(each) {
+                let page = UserVa::new(start.get() + (page * PAGE) as u64).expect("a user address");
+                let done = (cx.space).resolve(&mut cx.at, &cx.me, page, Access::Write);
+                done.expect("it may be written");
+            }
+        };
+        let unmap = |cx: &mut Cx<'_, S>, part: VaRange| {
+            let gone = (cx.space).change(&mut cx.at, &cx.me, |all, at| all.unmap(at, &cx.me, part));
+            gone.expect("it's mapped")
+        };
+        let agree = |cx: &mut Cx<'_, S>, twice, what| agrees::<S>(cx, begins, twice, what);
+
+        let Pages(size) = cx.space.holds();
+        map(cx, pages, 1);
+        let had = agree(cx, 0, "shared memory that it has touched");
+        assert!(had >= MANY.cast_signed(), "it has touched {MANY}: {had}");
+        assert!(
+            cx.space.holds().0 >= size + MANY,
+            "a memory's own size has all that it names"
+        );
+        unmap(cx, but_one);
+        let left = agree(cx, 0, "all but one page of it is unmapped");
+        assert!(left >= MANY.cast_signed(), "it has gone: {left}");
+        unmap(cx, pages);
+        let left = agree(cx, 0, "the last mapping has gone");
+        assert!(left <= SMALL, "some of it stays: {left}");
+
+        let far = VaRange {
+            start,
+            pages: Pages(PARTS * 512),
+        };
+        map(cx, far, 512);
+        agree(cx, 0, "a page in each part of it");
+        unmap(cx, far);
+        agree(cx, 0, "those have gone too");
+
+        map(cx, pages, 1);
+        let alone = uses_now(cx).0;
+        for n in 1..=CHILDREN {
+            self.has_a_child(cx, Does::Sleeps, None)
+                .expect("there is memory");
+            // Each has a stack, its first table and a count on two lists.
+            let want = Pages(alone + n * (STACK + 1 + 2));
+            assert_eq!(uses_now(cx), want, "{n} children share it");
+        }
+        unmap(cx, pages);
+        let Pages(left) = uses_now(cx);
+        assert!(
+            left >= MANY,
+            "only children have it, and none has touched it: {left}"
+        );
+        assert_eq!(
+            cx.space.holds(),
+            Pages(size),
+            "a memory is as large as before"
+        )
+    }
     fn sleeps(&self, cx: &mut Cx<'_, S>) {
         let end = self.never.wait(&mut cx.at, &cx.me, (), Until::default());
         assert!(end.is_err(), "it never comes")
@@ -373,7 +480,8 @@ impl<S: Sys> Personality<S> for Crowded<S> {
         let ender = ender.map(|n| match ENDERS.get(usize::from(*n)) {
             Some((why, _)) => Does::Ends(*why),
             None if usize::from(*n) == ENDERS.len() => Does::Counts,
-            None => Does::Compares,
+            None if usize::from(*n) == ENDERS.len() + 1 => Does::Compares,
+            None => Does::Shares,
         });
         let [_, output, _] = &what.stdio;
         let first = match output {
@@ -396,11 +504,17 @@ impl<S: Sys> Pooled for Member<S> {
 }
 impl<S: Sys> ThreadRole<S> for Member<S> {
     /// Only the enders have code that makes a call. Whoever has an output stops once, and is in trouble after that.
-    fn load(&self, cx: &mut Cx<'_, S>, what: &Launch<S>) -> Result<(), StartError> {
-        let Some(n) = what.payload.first() else {
-            return match what.stdio {
-                [_, Some(_), _] => load_code(cx, &code(&[Step::Load(HERE)])),
-                _ => Ok(()),
+    fn load(&self, cx: &mut Cx<'_, S>, payload: &Bytes<S>) -> Result<(), StartError> {
+        let Some(n) = payload.first() else {
+            return match self.does {
+                Does::HandsOver => load_code(cx, &code(&[Step::Load(HERE)])),
+                Does::Gathers
+                | Does::Leaves
+                | Does::Sleeps
+                | Does::Counts
+                | Does::Compares
+                | Does::Shares
+                | Does::Ends(_) => Ok(()),
             };
         };
         let Some((_, at)) = ENDERS.get(usize::from(*n)) else {
@@ -441,6 +555,13 @@ impl<S: Sys> ThreadRole<S> for Member<S> {
             }
             Does::Compares => {
                 self.all.compares(cx);
+                cx.end_process(End {
+                    how: How::Exited,
+                    code: 0,
+                })
+            }
+            Does::Shares => {
+                self.all.shares(cx);
                 cx.end_process(End {
                     how: How::Exited,
                     code: 0,
@@ -538,6 +659,13 @@ fn a_container_knows_how_much_it_uses() {
 fn a_page_counts_until_its_frame_comes_back() {
     alone("a_page_counts_until_its_frame_comes_back", || {
         the_first_one_looks(ENDERS.len() + 1)
+    })
+}
+/// Shared memory counts once, however many have touched it, and until its last mapping has gone, whoever has that.
+#[test]
+fn shared_memory_counts_once() {
+    alone("shared_memory_counts_once", || {
+        the_first_one_looks(ENDERS.len() + 2)
     })
 }
 /// The first process has the only CPU, and looks at what its container uses.

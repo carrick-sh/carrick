@@ -8,7 +8,7 @@ use carrick_ladder::{
     fake_cpu::{Fake, FakeCpu, Setup},
     one_each::own_errands,
 };
-use carrick_mem::{Pool, Pooled, Ref, Sys};
+use carrick_mem::{Counted, Pool, Pooled, Ref, Sys};
 use carrick_sync::{At, Drain, Top};
 use std::{
     cell::UnsafeCell,
@@ -26,8 +26,8 @@ const SETUP: Setup = Setup {
     drain: own_errands,
 };
 
-/// CPU 0 makes something, and each CPU gets a count on it.
-fn each_gets_one<T: Clone>(cpu: CpuId, shelf: &Mutex<Option<T>>, new: impl FnOnce() -> T) -> T {
+/// CPU 0 makes something with two counts, and each CPU gets one of them.
+fn each_gets_one<T>(cpu: CpuId, shelf: &Mutex<Option<T>>, new: impl FnOnce() -> [T; 2]) -> T {
     if cpu != CpuId(0) {
         loop {
             if let Some(its) = shelf.lock().unwrap().take() {
@@ -36,18 +36,18 @@ fn each_gets_one<T: Clone>(cpu: CpuId, shelf: &Mutex<Option<T>>, new: impl FnOnc
             thread::yield_now()
         }
     }
-    let new = new();
+    let [new, theirs] = new();
     while shelf.lock().unwrap().is_some() {
         thread::yield_now()
     }
-    *shelf.lock().unwrap() = Some(new.clone());
+    *shelf.lock().unwrap() = Some(theirs);
     new
 }
 
 /// In each round CPU 0 makes something, and both CPUs have a count on it. Each does `with` it what it likes,
 /// and lets go under no lock, at the same moment as the other.
-fn both_let_go<T: Clone + Send>(
-    new: impl Fn(&mut At<'_, Top>) -> T + Sync,
+fn both_let_go<T: Send>(
+    new: impl Fn(&mut At<'_, Top>) -> [T; 2] + Sync,
     with: impl Fn(CpuId, &T) + Sync,
     after: impl Fn(u32) + Sync,
 ) {
@@ -87,7 +87,8 @@ fn the_last_ref_sees_what_the_others_did() {
     alone("the_last_ref_sees_what_the_others_did", || {
         let new = |at: &mut At<'_, Top>| {
             let new = Ref::new(at, &POOL, Notes(UnsafeCell::new([0; 2])));
-            new.expect("room for one")
+            let new = new.expect("room for one");
+            [new.clone(), new]
         };
         let write = |cpu: CpuId, notes: &Ref<Notes>| {
             // SAFETY: only this CPU's half, and nobody reads it before all have let go.
@@ -100,6 +101,10 @@ fn the_last_ref_sees_what_the_others_did() {
         });
     })
 }
+fn a_frame_for_two(at: &mut At<'_, Top>) -> [Counted<Fake>; 2] {
+    let new = Fake::memory().frames.take(at).expect("room for a few");
+    [new.for_one_more().expect("room for two owners"), new]
+}
 /// Whoever is the last one that has a page writes there, and doesn't copy it. So it looks how many have it, and then it
 /// has to see what the others did there.
 #[test]
@@ -108,7 +113,7 @@ fn the_last_owner_sees_what_the_others_did() {
         let shelf = Mutex::new(None);
         Fake::run(SETUP, |cpu, at, _| {
             for _ in 0..ROUNDS {
-                let new = || Fake::memory().frames.take(at).expect("room for a few");
+                let new = || a_frame_for_two(at);
                 let mine = each_gets_one(cpu, &shelf, new);
                 // Both write to the same word: the second CPU as long as it has the frame, and then the first.
                 while cpu == CpuId(0) && mine.is_shared() {
@@ -127,9 +132,8 @@ fn the_last_owner_sees_what_the_others_did() {
 #[test]
 fn the_last_count_on_a_frame_sees_what_the_others_did() {
     alone("the_last_count_on_a_frame_sees_what_the_others_did", || {
-        let new = |at: &mut At<'_, Top>| Fake::memory().frames.take(at).expect("room for a few");
         both_let_go(
-            new,
+            a_frame_for_two,
             |cpu, frame| {
                 let words = FakeCpu::window(frame.frame()).cast::<u64>();
                 // SAFETY: a word of this CPU's own, in a frame that it has a count on.

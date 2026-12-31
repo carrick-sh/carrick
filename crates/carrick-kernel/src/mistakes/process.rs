@@ -39,6 +39,12 @@ carrick_wire::mistakes! {
             says "the first one to end it hasn't won",
         "carrick-ladder the_first_deadly_signal_counts"
             says "nobody has come to place"];
+    /// A program is killed in a call, goes on there and exits. Its own word counts, and not that of whoever has killed it.
+    AnExitOverridesAKill => ["carrick-ladder the_first_to_end_a_process_wins"
+        says "the first one to end it hasn't won"];
+    /// The same, but only if there was no memory for it. So nobody hears of that.
+    AnExitHidesThatMemoryRanOut => ["carrick-ladder the_first_to_end_a_process_wins"
+        says "the first one to end it hasn't won"];
     /// A load fails, and its process doesn't end.
     FailedLoadStaysOpen => [
         "carrick-ladder a_load_that_fails_ends_the_process"
@@ -47,6 +53,14 @@ carrick_wire::mistakes! {
             says "LEAVE: the last thread left a process that hadn't ended"];
     /// A program is killed while it loads, and the host hears what the personality has made of that.
     LoadHidesTheKill => ["carrick-ladder a_stuck_load_can_be_killed" says "NotStarted(BadProgram)"];
+    /// A program is killed before it has loaded, and whoever waits for that never hears.
+    AKilledLoadSaysNothing => ["carrick-kernel model::inside::ships::the_child_is_killed" says "a thread sleeps for ever"];
+    /// A child that was killed before it had loaded has no last word with its role.
+    AKilledChildSkipsItsRolesEnd => [
+        "carrick-ladder an_inside_launch_ends_once" says "a kill in the load",
+        "carrick-ladder an_inside_launch_outlives_its_maker" says "and goes with the first process"];
+    /// Whoever waits for a load that fails goes on while the process still has all that it had.
+    AFailedLoadIsntGoneYet => ["carrick-kernel model::inside::ships::the_load_fails" says "its load has failed, and it hasn't closed yet"];
     /// `Stop` ends the first program, and forgets the others.
     StopEndsOneProgram => ["carrick-ladder stop_ends_everything_and_halts"
         says "LEAVE: the machine is over, and a program isn't"];
@@ -64,6 +78,9 @@ carrick_wire::mistakes! {
     AnExecCantBeKilled => [
         "carrick-kernel model::execs::ships::a_kill" says "a process was ended, and its thread hasn't heard of it",
         "carrick-ladder a_kill_beside_a_commit" says "the program of a killed exec runs"];
+    /// A process becomes another program, and seems to end. So its parent wouldn't hear what it does meanwhile.
+    AnExecIsAnEnd => [
+        "carrick-kernel model::execs::ships::a_kill" says "a process ends, and nobody has ended it"];
     /// A space outlives its last program because a CPU still has it, and nobody can tell. So an exact count of copies is wrong now and then.
     NobodyCountsASpaceThatStays => ["carrick-ladder a_space_stays_until_its_cpu_goes_on" says "spaces that have stayed",
         "carrick-ladder a_space_stays_where_a_slice_has_ended" says "the brother's space has stayed"];
@@ -121,18 +138,6 @@ carrick_wire::mistakes! {
     /// A program becomes another one, and still counts as one that has its old space.
     AnOldSpaceStaysCounted => ["carrick-ladder vfork::an_execve_gives_the_memory_back"
         says "LEAVE: a space goes, and a program still has it"];
-    /// A program was refused a page, and lets go of a space that another one still has. Whoever is next in line is refused at once, and a
-    /// pipe's pages come back a moment later.
-    TheNoteGoesWithTheSpace => [
-        "carrick-ladder vfork::a_refused_borrowers_pipe_is_for_the_next" says "left: Some((1, Ended(End { how: Exited, code: 3 })))",
-        "carrick-ladder vfork::a_refused_borrowers_stack_is_for_the_next" says "left: Some((1, Ended(End { how: Exited, code: 3 })))"];
-    /// The same, but with all that the program had, and only its stack comes back later.
-    TheNoteGoesBeforeTheStack => ["carrick-ladder vfork::a_refused_borrowers_stack_is_for_the_next"
-        says "left: Some((1, Ended(End { how: Exited, code: 3 })))"];
-    /// A program was refused a page, and ends as the last one in its space, but a CPU still has that. Whoever wants a page next is refused,
-    /// and all the program's pages come back a moment later.
-    TheSpaceGetsNoNote => ["carrick-ladder an_end_waits_for_a_cpu_that_has_the_space"
-        says "nobody waits for a CPU that has the space"];
     /// Whoever has an old space drops it without a word, and a parent may wait for that.
     NobodyMissesARelease => ["carrick-ladder an_old_space_has_to_be_released"
         says "LEAVE: a space goes, and a program still has it"];
@@ -259,7 +264,57 @@ carrick_wire::mistakes! {
             says "what a process has after 1000 threads, and after 2000, on 1 CPUs (rseq)",
         "carrick-ladder another_container_ends_and_leaves_nothing"
             says "what is in use after a container beside another one, and before it, on 1 CPUs (waits, killed: false)",
-        "carrick-ladder some_of_the_first_quarter" says "LEAVE: the machine is over, and a program isn't"];
+        "carrick-ladder some_of_the_first_quarter" says "LEAVE: the machine is over, and a program isn't",
+        "carrick-ladder a_hidden_thread_without_memory_never_was" says "pieces of the heap never came back",
+        "carrick-ladder a_hidden_thread_comes_and_goes_2000_times" says "frames, pieces and stacks that are out"];
+    /// A memory ends as a whole, and a program there goes on making children that have it too. Whoever ends it may never come to the last one.
+    AChildJoinsAMemoryThatEnds => ["carrick-kernel model::ends::ships::a_child_comes_after_the_mark"
+        says "a child joins a memory that ends"];
+    /// Whoever ends a memory ends each program that it comes by.
+    WhoeverIsThereEndsWithIt => ["carrick-kernel model::ends::ships::an_exec_out_of_a_memory_that_ends"
+        says "it has another memory, and ends with its old one"];
+    /// A thread was killed long ago, and stands in line for its last word. Its memory ends as a whole, and whoever ends that skips it.
+    OnlyTheLivingHearAtOnce => ["carrick-kernel model::ends::ships::two_stay_for_their_last_words"
+        says "a thread sleeps for ever"];
+    /// The first few threads of a process hear that its memory ends, and nobody comes back for the others.
+    OnlyTheFirstFewHearAtOnce => ["carrick-kernel model::ends::ships::two_stay_for_their_last_words"
+        says "a thread sleeps for ever"];
     /// A thread has gone, and its stack in the kernel still counts.
-    AStackCountsForEver => ["carrick-ladder uses::whoever_ends_uses_nothing_any_more" says "the thread has gone"];
+    AStackCountsForEver => [
+        "carrick-ladder uses::whoever_ends_uses_nothing_any_more" says "the thread has gone",
+        "carrick-ladder an_inside_load_without_memory_says_so" says "what is left of it"];
+    /// A program is launched, and its memory ends because there is none left. The host hears that somebody has killed it.
+    ALaunchHidesWhyItEnded => ["carrick-ladder no_memory_for_a_launch_is_reported" says "NotStarted(Killed)"];
+    /// The kernel's own thread that picks who ends never begins. So whoever finds no memory ends, however little it has.
+    NobodyPicks => ["carrick-ladder ends::a_small_one_asks_and_a_large_one_ends"
+        says "a child without memory is killed, and the first one hears so"];
+    /// The kernel's own two threads begin at the same time. On one CPU one of them has to wait, so an alarm is set for the other, and rings
+    /// long after both sleep.
+    TheFirstBeginsBesideThePicker => ["carrick-ladder a_slice_ends_each_three_ms_and_never_alone"
+        says "alone on its CPU arms no slice alarm"];
+    /// Two threads have the first operation at once. Neither looks again in the hold that puts its hidden thread there.
+    BothMakeAThread => [
+        "carrick-kernel model::operations::many::two_first_ones_at_once" says "so many hidden threads has one program",
+        "carrick-kernel model::operations::ships::two_first_ones_at_once" says "so many hidden threads has one program",
+        "carrick-ladder two_threads_want_the_first_hidden_one" says "a process has two hidden threads"];
+    /// The hidden thread counts like any other. So the last thread of the program is never the last one that stays.
+    TheThreadIsAmongThoseThatStay => [
+        "carrick-kernel model::operations::many::the_program_ends_beside_the_copy" says "a thread sleeps for ever",
+        "carrick-kernel model::operations::ships::the_program_ends_beside_the_copy" says "a thread sleeps for ever",
+        "carrick-kernel model::operations::many::the_program_ends_as_a_page_is_awaited" says "a thread sleeps for ever",
+        "carrick-kernel model::operations::ships::the_program_ends_as_a_page_is_awaited" says "a thread sleeps for ever",
+        "carrick-ladder a_hidden_thread_goes_after_the_last_one" says "every thread sleeps, and the row isn't over"];
+    /// The last thread of the program goes, and its hidden one sleeps on.
+    NobodyTellsTheHiddenOne => [
+        "carrick-kernel model::operations::many::the_last_thread_goes_as_it_sleeps" says "a thread sleeps for ever",
+        "carrick-kernel model::operations::ships::the_last_thread_goes_as_it_sleeps" says "a thread sleeps for ever",
+        "carrick-ladder a_hidden_thread_goes_after_the_last_one" says "a program's last thread has gone, and the hidden one hasn't heard of it"];
+    /// The hidden thread leaves, and its place in the record of the process still names it. The next program finds it there.
+    TheOldPlaceStays => [
+        "carrick-kernel model::operations::many::an_exec_and_a_new_first_one" says "LEAVE: a process names a hidden thread that has gone",
+        "carrick-kernel model::operations::ships::an_exec_and_a_new_first_one" says "LEAVE: a process names a hidden thread that has gone",
+        "carrick-ladder an_exec_ends_a_hidden_thread" says "LEAVE: a process names a hidden thread that has gone"];
+    /// A program's last thread goes over the list of threads to find a hidden one, also where there is none.
+    TheLastOneLooksForAHiddenOne => ["carrick-kernel model::hidden::ships::a_program_without_one_pays_nothing"
+        says "steps as the last thread goes"];
 }

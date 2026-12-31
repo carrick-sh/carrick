@@ -1,7 +1,7 @@
 {
   "program": "epoll_edges",
   "arch": "x86_64",
-  "program_sha256": "3a6ea1638be5e37faac42fdef3de53c4aedc78591c0bd9679bcd0244946c6500",
+  "program_sha256": "3c09f875542ae9131c15bc64def3a35eb044a774aeb3edeaadb6d68e88d22afe",
   "kernel": "7.0.0-1020-azure",
   "taken": {
     "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
@@ -11,14 +11,14 @@
     "kind": "exited",
     "code": 0
   },
-  "stdout_bytes": 1267,
-  "stdout_sha256": "a33909b545098fbac080b97cee7fd720693b6f6493f2e34efe47cf8d3aa5527d",
-  "stdout": "a pipe's writing end, EPOLLOUT\n  it's empty 4\n  it's full 0\n  somebody has read a page 4\n  it's full again 0\n  somebody has read everything 1\n    now 4\n  it was full, and somebody has read everything 4\na stream's end, EPOLLOUT\n  it's empty 4\n  it's full 0\n  somebody has read everything 1\n    now 4\nan eventfd, EPOLLOUT\n  it's 0 4\n  it has the greatest number 0\n  somebody has read 4\na pipe's reading end, EPOLLIN, and nobody reads\n  it's empty 0\n  somebody writes 1\n  once more 1\n  a third time 1\n  twice before the set is asked 1\n  somebody has read everything 0\n  nobody can write any more 16\nan eventfd, EPOLLIN, and nobody reads\n  it's 0 0\n  somebody writes 1\n  once more 1\n  a third time 1\n  somebody has read 0\n  somebody writes 1\na timer that nobody reads\n  it isn't set 0\n  its time comes 1\n  it's set again, and its time comes 1\nsignals that nobody reads\n  none has come 0\n  SIGUSR1 comes 1\n  SIGUSR2 comes 1\ntwo sets watch the same pipe\n  somebody writes. The first set says 1\n  once more. The first set says 1\n    the second one 1\n  one set has the reading end twice, by two numbers\n  as soon as it has the second 1\n      for 2\n        events 1\n    once more 0\n  somebody writes 2\n      for 1\n        events 1\n      for 2\n        events 1\n    once more 0\n",
+  "stdout_bytes": 2221,
+  "stdout_sha256": "da01cf5df3e483091f2e1fa56e40ddef0a017aa6fbd87e86a47494d9dc26cff3",
+  "stdout": "a pipe's writing end, EPOLLOUT\n  it's empty 4\n  it's full 0\n  somebody has read a page 4\n  it's full again 0\n  somebody has read everything 1\n    now 4\n  it was full, and somebody has read everything 4\na pipe with room, EPOLLOUT, and somebody sets its size\n  it's empty 4\n  room for 32 pages 4\n  room for 32 pages once more 4\n  room for 2 pages 4\n  one of them is full 0\n  room for 1 page, which is full 0\n  room for 1 page once more 0\n  room for 2 pages 4\nthe same, EPOLLIN\n  somebody has written 1\n  room for 32 pages 0\na stream's end, EPOLLOUT\n  it's empty 4\n  it's full 0\n  somebody has read everything 1\n    now 4\nan eventfd, EPOLLOUT\n  it's 0 4\n  it has the greatest number 0\n  somebody has read 4\na pipe's reading end, EPOLLIN, and nobody reads\n  it's empty 0\n  somebody writes 1\n  once more 1\n  a third time 1\n  twice before the set is asked 1\n  somebody has read everything 0\n  nobody can write any more 16\nan eventfd, EPOLLIN, and nobody reads\n  it's 0 0\n  somebody writes 1\n  once more 1\n  a third time 1\n  somebody has read 0\n  somebody writes 1\nan eventfd that gives one at a time, EPOLLIN\n  it's 2 1\n  somebody writes 0 1\n  somebody reads, and 1 is left 0\n  somebody reads, and nothing is left 0\n  somebody reads once more -11\n    and then 0\n  somebody writes 0, and there is nothing 0\n  it has the greatest number 1\n  somebody writes, and it has no room -11\n    and then 0\nthe same, EPOLLOUT\n  it's 2 4\n  somebody writes 0 0\n  somebody reads, and 1 is left 4\n  somebody reads, and nothing is left 4\n  somebody reads once more -11\n    and then 0\n  somebody writes 0, and there is nothing 0\n  it has the greatest number 0\n  somebody writes, and it has no room -11\n    and then 0\na timer that nobody reads\n  it isn't set 0\n  its time comes 1\n  it's set again, and its time comes 1\nsignals that nobody reads\n  none has come 0\n  SIGUSR1 comes 1\n  SIGUSR2 comes 1\ntwo sets watch the same pipe\n  somebody writes. The first set says 1\n  once more. The first set says 1\n    the second one 1\n  one set has the reading end twice, by two numbers\n  as soon as it has the second 1\n      for 2\n        events 1\n    once more 0\n  somebody writes 2\n      for 1\n        events 1\n      for 2\n        events 1\n    once more 0\n",
   "stderr_bytes": 0,
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "cea853154ccf5dd0184e7907612c7b2e0cecf9c77b52550da84a357f601df2fd",
+    "by_sha256": "a31a128acc62d0c5cdd303ba28d88b552e5a4b2a11cc1053948ec99810c3b550",
     "noticed": [
       0,
       1,
@@ -28,6 +28,7 @@
       39,
       53,
       62,
+      72,
       233,
       281,
       283,

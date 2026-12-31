@@ -1,0 +1,40 @@
+{
+  "program": "clone",
+  "arch": "aarch64",
+  "program_sha256": "ab9e77a1c585727a161b0d13bedc401fcd9ca94c17570ee8583268bd019ebfa4",
+  "args": [
+    "folder"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 1137,
+  "stdout_sha256": "23a2b8ace843977d0f210e68463b5ec98a60b4392c24fce54afa546d10931bb0",
+  "stdout": "the folder: 1 is /, 2 is /dev, and 3 is /proc. The umask 18 is 022, 23 is 027, and 63 is 077\nCLONE_FS. The child goes to /dev\n  its parent, after it has ended\n    the folder 2\n    the umask 63\nCLONE_FS and CLONE_VFORK\n  its parent, after it has ended\n    the folder 2\n    the umask 63\nnothing\n  its parent, after it has ended\n    the folder 1\n    the umask 18\nCLONE_FS and CLONE_VM\n  its parent, after it has ended\n    the folder 2\n    the umask 63\nCLONE_VM\n  its parent, after it has ended\n    the folder 1\n    the umask 18\nCLONE_FS. The parent goes to /proc while the child is there\n  the child\n    the folder 3\n    the umask 23\nCLONE_FS twice, and the one in the middle has ended\n  the first one, after the last one has gone to /dev\n    the folder 2\n    the umask 63\nCLONE_FS, and the child has a child of its own without it\n  the child, after its own has gone to /dev\n    the folder 1\n    the umask 18\n  its parent\n    the folder 1\n    the umask 18\nCLONE_FS, and the child runs another program\n  the new program\n    the folder 3\n    the umask 23\n  its parent, after the new program has gone to /dev\n    the folder 2\n    the umask 63\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "070e8e8d0aa1344937aaef3ad6211fb33f0be36577080e9391c0f38803a68372",
+    "noticed": [
+      17,
+      49,
+      57,
+      59,
+      63,
+      64,
+      166,
+      220,
+      221,
+      222,
+      260
+    ],
+    "unnoticed": []
+  }
+}

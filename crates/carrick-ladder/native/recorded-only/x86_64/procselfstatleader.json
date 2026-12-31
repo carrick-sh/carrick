@@ -1,0 +1,37 @@
+{
+  "program": "procselfstatleader",
+  "arch": "x86_64",
+  "program_sha256": "e82f466fefd3df8b8ed1da265b44014f0cdc079a1f6ffaf0b32b01ed0aa2d6da",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 178,
+  "stdout_sha256": "693c6afe9c0fc0dac043470a3dc3335d71ac337c8c56619c5b47a370efe0d236",
+  "stdout": "exited leader /proc/self/stat\n  /proc/self/stat name=lead_stat state=Z threads=2\n  task/pid/stat name=lead_stat state=Z threads=2\n  task/tid/stat name=sib_stat state=R threads=2\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "895b7c5b380ab74e3f4d1492b6e9aac3fde78bc010431770864f7dd1fbb006b4",
+    "noticed": [
+      0,
+      1,
+      3,
+      9,
+      24,
+      39,
+      56,
+      61,
+      157,
+      186,
+      257
+    ],
+    "unnoticed": []
+  }
+}

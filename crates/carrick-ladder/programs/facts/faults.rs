@@ -9,13 +9,13 @@ pub const PROGRAM: Program = Program::manual(
     "faults",
     &[
         Facts {
-            due: Due::With(Slice(5)),
+            due: Due::AlreadyIn(Slice(5)),
             otherwise_on_arm64: Some("the context has the CPU's own words for a fault"),
             after: EACH_CHILD,
             ..Facts::of(Case::plain("faults"))
         },
         Facts {
-            due: Due::With(Slice(5)),
+            due: Due::AlreadyIn(Slice(5)),
             otherwise_on_arm64: Some("each CPU has its own instructions"),
             after: EACH_CHILD,
             ..Facts::of(Case {
@@ -25,7 +25,7 @@ pub const PROGRAM: Program = Program::manual(
             })
         },
         Facts {
-            due: Due::With(Slice(5)),
+            due: Due::AlreadyIn(Slice(5)),
             after: EACH_CHILD,
             ..Facts::of(Case {
                 name: "faults-order",
@@ -34,7 +34,7 @@ pub const PROGRAM: Program = Program::manual(
             })
         },
         Facts {
-            due: Due::With(Slice(5)),
+            due: Due::AlreadyIn(Slice(5)),
             after: EACH_CHILD,
             ..Facts::of(Case {
                 name: "faults-at-once",

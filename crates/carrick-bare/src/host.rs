@@ -8,7 +8,8 @@ use carrick_machine::{
 use carrick_wire::{Atomics, BootRecord, Gpa, TraceRing, bytes_of, image::BLOCK, wrong};
 use std::{
     any::Any,
-    ffi::OsStr,
+    cell::Cell,
+    ffi::{OsStr, OsString},
     fmt,
     fs::File,
     io::{self, Write},
@@ -28,7 +29,7 @@ use std::{
 
 /// What a test machine has, beside a trace ring for each CPU. The kernel file comes first, then what the loader keeps for both sides, and
 /// the rest is [free](FREE).
-const RAM: u64 = 66 << 20;
+const RAM: u64 = 68 << 20;
 /// At least so much is free, however many CPUs there are, and in a build with planted mistakes too: there the loader keeps a list of places
 /// as well, so such a machine still has 49 pages less than a plain one. A row that needs much memory has enough in both
 /// (`a_big_space_is_written_again` had a few pages too little in one).
@@ -166,7 +167,16 @@ pub fn non_empty_env(name: &str) -> Option<std::ffi::OsString> {
 }
 
 /// The profile of the kernel that ships is `release`.
+///
+/// Cargo takes the flags for it from the environment, and not from the program that asks. So a test with planted mistakes that is started
+/// without them would get a kernel that never stumbles, and would wait for it until its time is over.
 pub fn build_kernel_as(profile: &str, package: &str, program: &str) -> Vec<u8> {
+    let flags = ["CARGO_ENCODED_RUSTFLAGS", "RUSTFLAGS"].map(std::env::var_os);
+    if cfg!(carrick_planted) && !say_planted(&flags) {
+        panic!(
+            "this test was built with planted mistakes, and its kernel wouldn't be: start it with RUSTFLAGS=\"--cfg carrick_planted\""
+        )
+    }
     builds(profile, package, program, None)
 }
 /// The same kernel with everything in its file that a tool on the host wants to know of it: how to follow each function's stack, and names and
@@ -183,6 +193,10 @@ const NAMES: [&str; 3] = [
 ];
 /// `apart` is a folder of its own, for a kernel with [`NAMES`]. Beside the ordinary one, each would throw away what the other has built.
 fn builds(profile: &str, package: &str, program: &str, apart: Option<&str>) -> Vec<u8> {
+    assert!(
+        !IN_ALONE.get() || wrong!(BuildKernelInsideAlone),
+        "build_kernel called inside alone(): build or force the kernel before starting the test's time limit"
+    );
     let target = if cfg!(target_arch = "x86_64") {
         "x86_64-unknown-none"
     } else {
@@ -237,6 +251,12 @@ fn builds(profile: &str, package: &str, program: &str, apart: Option<&str>) -> V
     std::fs::read(&file).unwrap_or_else(|why| panic!("no kernel at {}: {why}", file.display()))
 }
 
+/// Whether Cargo builds a kernel with planted mistakes. It goes by the first of its variables that is there.
+fn say_planted(flags: &[Option<OsString>]) -> bool {
+    let first = flags.iter().flatten().next();
+    first.is_some_and(|flags| flags.to_string_lossy().contains("carrick_planted"))
+}
+
 /// A file of so many bytes, all of them zero, opened twice, and nobody can write to it. It has no name any more, so nothing
 /// of it is left after the test.
 pub fn zeros(len: u64) -> [File; 2] {
@@ -264,6 +284,10 @@ pub fn if_it_hangs(asks: impl FnOnce(&mut dyn FnMut(String)) + Send + 'static) {
 /// The test that runs [`alone`] has come one step further. If it never ends, that tells a slow one from one that hangs.
 pub fn step() {
     TURNS.step()
+}
+thread_local! {
+    /// Whether this thread is running inside [`alone`]'s timed turn. Building a kernel here counts cargo's build time against the test's limit (#5592).
+    static IN_ALONE: Cell<bool> = const { Cell::new(false) };
 }
 /// This process's. A test of the turns themselves has its own: what others do in this process mustn't count there.
 static TURNS: Turns = Turns::new();
@@ -311,6 +335,7 @@ impl Turns {
         let begin = Instant::now();
         let (tell, news) = channel();
         let test = thread::spawn(move || {
+            IN_ALONE.set(true);
             test();
             let _ = tell.send(());
         });
@@ -1103,6 +1128,25 @@ mod tests {
         assert!(other.is_err(), "nobody knows this word");
     }
 
+    /// Started by hand, such a test had a kernel without planted mistakes. It hung for 10 s, and nobody could see why.
+    #[test]
+    fn a_test_knows_whether_its_kernel_is_planted() {
+        let planted = || Some(OsString::from("--cfg carrick_planted -C debuginfo=0"));
+        let encoded = || Some(OsString::from("--cfg\u{1f}carrick_planted"));
+        let other = || Some(OsString::from("-C debuginfo=0"));
+        for (flags, is) in [
+            ([None, None], false),
+            ([None, other()], false),
+            ([None, planted()], true),
+            ([encoded(), None], true),
+            ([encoded(), other()], true),
+            // Cargo doesn't look at the second one then.
+            ([other(), planted()], false),
+        ] {
+            assert_eq!(say_planted(&flags), is, "{flags:?}")
+        }
+    }
+
     const MACHINE: Machine = if cfg!(target_arch = "x86_64") {
         Machine::X86_64
     } else {
@@ -1632,5 +1676,25 @@ mod tests {
             Some(OsString::from("target/planted/manifest.json"))
         );
         assert_eq!(non_empty_env("CARRICK_UNSET_TEST_VAR_5438"), None);
+    }
+
+    #[test]
+    fn build_kernel_inside_alone_is_refused() {
+        let turns = Turns::new();
+        let err = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            turns.alone(HangLimit::secs(30), || {
+                let _ = build_kernel("carrick-bare", "peer");
+            });
+        }));
+        let why = err.expect_err("build_kernel called inside alone() was not refused");
+        let msg = why
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| why.downcast_ref::<&str>().copied())
+            .unwrap_or("");
+        assert!(
+            msg.contains("build_kernel called inside alone()"),
+            "unexpected panic: {msg}"
+        );
     }
 }

@@ -24,19 +24,25 @@ crates/carrick-ladder/tests/
 # But not the tests of the checks themselves: what they miss, no other line on GitHub shows.
 not crates/carrick-ladder/tests/ask_linux.rs
 not crates/carrick-ladder/tests/bare.rs
+not crates/carrick-ladder/tests/d_scripts.rs
 not crates/carrick-ladder/tests/embedder.rs
 not crates/carrick-ladder/tests/fake_cpu.rs
 not crates/carrick-ladder/tests/frames.rs
 not crates/carrick-ladder/tests/habits.rs
+not crates/carrick-ladder/tests/kernel_file/
 not crates/carrick-ladder/tests/layers.rs
 not crates/carrick-ladder/tests/limits.rs
+not crates/carrick-ladder/tests/many_times.rs
 not crates/carrick-ladder/tests/native.rs
+not crates/carrick-ladder/tests/only_builds.rs
 not crates/carrick-ladder/tests/plant.rs
 not crates/carrick-ladder/tests/reasons.rs
 not crates/carrick-ladder/tests/soft_arm64.rs
 not crates/carrick-ladder/tests/stumble.rs
+not crates/carrick-ladder/tests/theirs/
 not crates/carrick-ladder/tests/tiers.rs
 not crates/carrick-ladder/tests/to_facts.rs
+not crates/carrick-ladder/tests/whole_stacks.rs
 not crates/carrick-ladder/tests/workflows.rs
 crates/carrick-ladder/src/early.rs
 crates/carrick-ladder/src/facts.rs

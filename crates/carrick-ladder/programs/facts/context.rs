@@ -4,7 +4,11 @@ pub const PROGRAM: Program = Program::manual(
     "context",
     &[
         Facts {
-            due: Due::With(Slice(5)),
+            due: Due::AlreadyIn(Slice(5)),
+            after: After::ends(
+                &[exits(0), exits(1)],
+                "it says how each child has ended, and goes on",
+            ),
             otherwise_on_arm64: Some(
                 "a handler on the stack for handlers puts another one into its context: on arm64 that holds, and on x86-64 the old one stays",
             ),
@@ -20,7 +24,11 @@ pub const PROGRAM: Program = Program::manual(
             })
         },
         Facts {
-            due: Due::With(Slice(5)),
+            due: Due::AlreadyIn(Slice(5)),
+            after: After::ends(
+                &[exits(0), exits(1)],
+                "it says how each child has ended, and goes on",
+            ),
             otherwise_on_arm64: Some("it asks about the registers of its own CPU that hold rights"),
             ..Facts::of(Case {
                 name: "context-rights",

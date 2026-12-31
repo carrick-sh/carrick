@@ -4,8 +4,9 @@
 //! difference: the numbers, the order of `clone`'s arguments, `struct stat`, a few flags of an open file, and how long a
 //! stack for signals has to be.
 use crate::{
-    AltstackBounds, AltstackRestoreCheck, Errno, Fd, FileInfo, Gives, Group, HandlerEntry, Pid,
-    Position, RestorerPolicy, Seconds, Session, SigCode, StatArm, StatX86, Tid, TimerSlack, frame,
+    AlarmLeft, AltstackBounds, AltstackRestoreCheck, ClockTicks, Errno, EventArm, EventRecord,
+    EventX86, Fd, FileInfo, Gives, Group, HandlerEntry, Pid, Position, RestorerPolicy, Seconds,
+    Session, SigCode, Signal, StatArm, StatX86, Tid, TimerSlack, frame,
 };
 use carrick_arch::UserVa;
 use carrick_wire::{low_half, wrong};
@@ -530,6 +531,8 @@ pub mod aarch64 {
 pub trait Cpu: Copy + Debug + Eq + 'static {
     /// What fstat(2) writes.
     type Stat: Gives + From<FileInfo>;
+    /// What epoll_ctl(2) reads and epoll_wait(2) writes: `struct epoll_event`.
+    type Event: EventRecord;
     /// Flags of an open file: open(2).
     const O_DIRECT: u32;
     const O_LARGEFILE: u32;
@@ -591,6 +594,7 @@ const fn lowest(at: u64) -> UserVa {
 pub enum X86_64 {}
 impl Cpu for X86_64 {
     type Stat = StatX86;
+    type Event = EventX86;
     const O_DIRECT: u32 = 0o40000;
     const O_LARGEFILE: u32 = 0o100000;
     const O_DIRECTORY: u32 = 0o200000;
@@ -614,6 +618,7 @@ impl Cpu for X86_64 {
 pub enum Aarch64 {}
 impl Cpu for Aarch64 {
     type Stat = StatArm;
+    type Event = EventArm;
     const O_DIRECT: u32 = 0o200000;
     const O_LARGEFILE: u32 = 0o400000;
     const O_DIRECTORY: u32 = 0o40000;
@@ -777,6 +782,17 @@ impl From<()> for Answer {
         Answer::number(0)
     }
 }
+impl From<AlarmLeft> for Answer {
+    fn from(left: AlarmLeft) -> Self {
+        Answer::number(left.0)
+    }
+}
+/// What rt_sigtimedwait(2) has taken.
+impl From<Signal> for Answer {
+    fn from(taken: Signal) -> Self {
+        Answer::number(taken.get().into())
+    }
+}
 impl From<Pid> for Answer {
     fn from(who: Pid) -> Self {
         Answer::number(who.get())
@@ -827,5 +843,10 @@ impl From<Seconds> for Answer {
 impl From<TimerSlack> for Answer {
     fn from(TimerSlack(late): TimerSlack) -> Self {
         Answer(late)
+    }
+}
+impl From<ClockTicks> for Answer {
+    fn from(ticks: ClockTicks) -> Self {
+        Answer(ticks.get())
     }
 }

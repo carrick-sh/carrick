@@ -1,0 +1,22 @@
+[package]
+name = "carrick-d"
+description = "Small D scripts for carrick's host-side tracer (#5429)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[package.metadata.carrick]
+linted = ["host", "library"]
+
+[lints]
+workspace = true
+
+[dependencies]
+carrick-inspect.workspace = true
+carrick-look.workspace = true
+carrick-machine.workspace = true
+carrick-wire.workspace = true
+
+[dev-dependencies]
+serde_json = "1"

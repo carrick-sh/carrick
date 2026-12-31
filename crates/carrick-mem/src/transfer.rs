@@ -1,5 +1,5 @@
 //! Copies to and from a program.
-use crate::{AccessError, Space, Sys, TouchError};
+use crate::{AccessError, NoAccess, Space, Sys, TouchError};
 use carrick_arch::{Access, Arch, PAGE, UserVa};
 use carrick_sync::{At, Current, MayWaitForever};
 use carrick_wire::{Count, Racy, check, index, must, wrong};
@@ -309,12 +309,12 @@ impl<'s, S: Sys, Later: Iterator<Item = UserRange>> Transfer<'s, S, Later> {
                 }
             }
             if wrong!(ACopyTriesOnce) {
-                break Err(TouchError::Fault);
+                break Err(TouchError::Fault(NoAccess::NothingThere));
             }
             #[cfg(carrick_planted)]
             if wrong!(ASecondRefusalIsAFault) {
                 if was_repaired {
-                    break Err(TouchError::Fault);
+                    break Err(TouchError::Fault(NoAccess::NothingThere));
                 }
                 was_repaired = true;
                 match self.space.with_page(at, me, place(copied), access, |_| {}) {
@@ -365,7 +365,7 @@ impl<'s, S: Sys, Later: Iterator<Item = UserRange>> Transfer<'s, S, Later> {
 /// Bare: a count of bytes, those that came before.
 fn not_copied(why: TouchError, done: usize) -> AccessError {
     match why {
-        TouchError::Fault | TouchError::PastTheEnd => AccessError::Fault { done },
+        TouchError::Fault(_) | TouchError::PastTheEnd => AccessError::Fault { done },
         TouchError::Killed(why) => AccessError::Killed(why),
         TouchError::NoMemory => AccessError::NoMemory,
     }

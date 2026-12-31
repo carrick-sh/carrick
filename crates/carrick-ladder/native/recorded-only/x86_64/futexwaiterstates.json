@@ -1,0 +1,48 @@
+{
+  "program": "futexwaiterstates",
+  "arch": "x86_64",
+  "program_sha256": "1566d42c13b507f3a7a2a9cd4a314d1dfdde71552a4e0dac4a2cd2f9e4d302cc",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 37,
+  "stdout_sha256": "b6231f9f0ab4f5301ea4a96715549b13c0655738bc544d706ffb1ffe4f881aa5",
+  "stdout": "known_tids=128\nwoken=128\njoined=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "a21f4351189a0e383d8b0d3f58f86d28e80db6562934d7747253c24f44094075",
+    "noticed": [
+      0,
+      1,
+      2,
+      7,
+      9,
+      10,
+      13,
+      39,
+      56,
+      158,
+      186,
+      202
+    ],
+    "unnoticed": [
+      3,
+      5,
+      11,
+      12,
+      14,
+      24,
+      72,
+      131,
+      218
+    ]
+  }
+}

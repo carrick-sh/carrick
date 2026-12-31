@@ -1,7 +1,7 @@
 {
   "program": "epoll",
   "arch": "aarch64",
-  "program_sha256": "0f5ff02a83b762e2f1d8f9ec6c4d0933efa274f6ab311e4306c8372ac8b90658",
+  "program_sha256": "6347990586e856ab67da6b3a17308a231e38b14fbe8a3b6d30344db5aaa9838b",
   "args": [
     "signals"
   ],

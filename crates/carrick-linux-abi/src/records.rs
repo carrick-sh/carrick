@@ -3,14 +3,14 @@
 //! A program may have written anything into a record that it passes. So its fields are types that any bits are a
 //! value of, and a call makes something else of them.
 use crate::{
-    Answer, Cpu, Errno, FdWord, FileKind, FromAnyArg, FromArg, Pid, Position, Signal, SignalSet,
-    Status, call::only_here::OnlyHere,
+    Answer, ChildDid, Cpu, Errno, FdWord, FileKind, FromAnyArg, FromArg, Pid, Position, Signal,
+    SignalSet, Status, call::only_here::OnlyHere,
 };
 use carrick_arch::{CpuId, UserVa};
 use carrick_wire::{
     MAX_CPUS, Record, WallTime, Writer, check, laid_out, low_half, must, record, wrong,
 };
-use core::{array::from_fn, ffi::CStr, mem::offset_of, time::Duration};
+use core::{array::from_fn, ffi::CStr, mem::offset_of, ops::BitOr, time::Duration};
 
 /// Records in which each bit says something, and a type of its own for one bit. Whoever asks for a flag asks for one, so
 /// there are no two ways to read the answer. And [`NONE`](PollEvents::NONE) is no flag: whether it's set has no answer.
@@ -51,6 +51,10 @@ macro_rules! flags {
             }
             /// Those that are in both.
             #[must_use]
+            /// All that is in one of the two.
+            pub const fn or(self, others: $set) -> $set {
+                $set(self.0 | others.0)
+            }
             pub fn only(self, these: $set) -> $set {
                 if wrong!(OnlyAddsThemAll) {
                     return $set(self.0 | these.0);
@@ -60,6 +64,7 @@ macro_rules! flags {
         }
     )+};
 }
+pub(crate) use flags;
 
 record! {
     /// An address or a length as the program wrote it, so any number at all. The door makes an argument of it, as if it
@@ -481,6 +486,13 @@ flags! {
         RDHUP = 0x2000,
     }
 }
+/// All that is in either of them.
+impl BitOr for PollEvents {
+    type Output = PollEvents;
+    fn bitor(self, other: PollEvents) -> PollEvents {
+        PollEvents(self.0 | other.0)
+    }
+}
 /// How long poll(2) and ppoll(2) wait if nothing is ready.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Patience {
@@ -505,6 +517,64 @@ impl FromAnyArg for Patience {
             Ok(time) => Duration::from_millis(time).into(),
             Err(_) => Patience::Forever,
         }
+    }
+}
+record! {
+    /// A part of a set of descriptors: a bit for each of 64 of them, the lowest one first. select(2) has `fd_set`, which is so many of these.
+    pub struct FdBits(u64);
+}
+record! {
+    /// Where `pselect6` finds its set of signals, and how long the program says that is. It has no register left for two more arguments:
+    /// select(2), "C library/kernel differences".
+    pub struct SetForPselect {
+        pub at: Word,
+        pub len: Word,
+    }
+}
+impl FdBits {
+    pub const NONE: FdBits = FdBits(0);
+    /// How many descriptors one of these is about.
+    pub const DESCRIPTORS: u32 = u64::BITS;
+
+    /// Only the first `n` of them.
+    ///
+    /// Bare: a count of descriptors.
+    pub fn first(self, n: u32) -> FdBits {
+        let behind = u64::MAX.checked_shl(n).unwrap_or(0);
+        FdBits(self.0 & !behind)
+    }
+    pub const fn or(self, others: FdBits) -> FdBits {
+        FdBits(self.0 | others.0)
+    }
+    /// Bare: the place of a descriptor among the 64.
+    pub fn has(self, nth: u32) -> bool {
+        1u64.checked_shl(nth).is_some_and(|bit| self.0 & bit != 0)
+    }
+    /// Bare: as [`has`](FdBits::has).
+    pub fn with(self, nth: u32) -> FdBits {
+        FdBits(self.0 | 1u64.checked_shl(nth).unwrap_or(0))
+    }
+    /// Bare: the places of all that are in it.
+    pub fn each(self) -> impl Iterator<Item = u32> {
+        (0..FdBits::DESCRIPTORS).filter(move |nth| self.has(*nth))
+    }
+}
+/// The first argument of select(2): one more than the largest descriptor that it means. It's an `int`, and a negative one is none.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SelectBelow(u32);
+impl SelectBelow {
+    /// So many descriptors, or `most` if that's less.
+    ///
+    /// Bare: two counts of descriptors.
+    pub fn at_most(self, most: u32) -> u32 {
+        self.0.min(most)
+    }
+}
+impl OnlyHere for SelectBelow {}
+impl FromArg for SelectBelow {
+    fn from_arg(raw: u64) -> Option<SelectBelow> {
+        let below = low_half(raw);
+        (below.cast_signed() >= 0).then_some(SelectBelow(below))
     }
 }
 /// How many of the descriptors have an answer: poll(2). 0 if the time was up first.
@@ -1268,6 +1338,24 @@ impl SigCode {
     pub const KERNEL: SigCode = SigCode(128);
     /// Access error (`SEGV_ACCERR`, reported by arm64 Linux on bad `rt_sigreturn`).
     pub const SEGV_ACCERR: SigCode = SigCode(2);
+    /// Nothing is mapped there (`SEGV_MAPERR`). This one and those that follow have their names from sigaction(2), and which mistake gets which
+    /// of them is in the records of `faults`.
+    pub const SEGV_MAPERR: SigCode = SigCode(1);
+    /// The mapping has no such page, because its file ends before it.
+    pub const BUS_ADRERR: SigCode = SigCode(2);
+    pub const BUS_ADRALN: SigCode = SigCode(1);
+    /// Any instruction that arm64 doesn't know or doesn't let a program use.
+    pub const ILL_ILLOPC: SigCode = SigCode(1);
+    /// The same on x86-64.
+    pub const ILL_ILLOPN: SigCode = SigCode(2);
+    pub const TRAP_BRKPT: SigCode = SigCode(1);
+    pub const TRAP_TRACE: SigCode = SigCode(2);
+    pub const FPE_INTDIV: SigCode = SigCode(1);
+    pub const FPE_FLTDIV: SigCode = SigCode(3);
+    pub const FPE_FLTOVF: SigCode = SigCode(4);
+    pub const FPE_FLTUND: SigCode = SigCode(5);
+    pub const FPE_FLTRES: SigCode = SigCode(6);
+    pub const FPE_FLTINV: SigCode = SigCode(7);
     /// Bare: the signed C `si_code` integer.
     pub const fn get(self) -> i32 {
         self.0
@@ -1295,32 +1383,32 @@ record! {
     ///
     /// Bare: `gap` and `rest` are 0, and nobody reads them as anything.
     pub struct SigInfo {
-        what: SigWhat,
+        pub(crate) what: SigWhat,
         gap: u32,
-        child: SigChild,
-        value: SigValue,
+        pub(crate) child: SigChild,
+        pub(crate) value: SigValue,
         rest: [u64; 10],
     }
     /// Which signal it's about, and why it came.
     ///
     /// Bare: `signal`, `errno` and `code` are as C has them. Only one place fills them in, each by its name.
     pub struct SigWhat {
-        signal: u32,
-        errno: u32,
-        code: u32,
+        pub(crate) signal: u32,
+        pub(crate) errno: u32,
+        pub(crate) code: u32,
     }
     /// Which child, whose it was, and its code or the signal that ended it.
     ///
     /// Bare: `pid` and `status` are as C has them. Only one place fills them in, each by its name.
     pub struct SigChild {
-        pid: u32,
-        user: Uid,
-        status: u32,
+        pub(crate) pid: u32,
+        pub(crate) user: Uid,
+        pub(crate) status: u32,
     }
 }
 record! {
     /// What `sigqueue` brings along, and all else that Linux takes from a program. What it means goes by the code, and only the receiver knows.
-    pub struct SigValue([u32; 5]);
+    pub struct SigValue(pub(crate) [u32; 5]);
 }
 const _: () = {
     laid_out(size_of::<SigInfo>() == 128);
@@ -1388,8 +1476,13 @@ impl SigInfo {
             value: self.value,
         })
     }
-    /// `siginfo_t` for a signal sent by a process (`kill`, `tkill`, `tgkill`, `SIGPIPE`).
-    pub const fn sent(signal: Signal, code: SigCode, pid: Pid, user: Uid) -> SigInfo {
+    /// `siginfo_t` for a signal sent by a process (`kill`, `tkill`, `tgkill`, `SIGPIPE`). Without a number the sender is outside of
+    /// the container, and that is process 0.
+    pub const fn sent(signal: Signal, code: SigCode, pid: Option<Pid>, user: Uid) -> SigInfo {
+        let pid = match pid {
+            Some(pid) => pid.get(),
+            None => 0,
+        };
         SigInfo {
             what: SigWhat {
                 signal: signal.get() as u32,
@@ -1397,7 +1490,7 @@ impl SigInfo {
                 code: code.0.cast_unsigned(),
             },
             child: SigChild {
-                pid: pid.get(),
+                pid,
                 user,
                 status: 0,
             },
@@ -1450,6 +1543,10 @@ impl SaidInfo {
     pub const fn code(&self) -> SigCode {
         SigCode(self.what.code.cast_signed())
     }
+    /// Whether it says that it is of this signal, or of 0 for none.
+    pub fn names(&self, signal: Option<Signal>) -> bool {
+        self.what.signal == signal.map_or(0, |signal| signal.get() as u32)
+    }
 }
 /// What `waitid` says of a child: two parts of a [`SigInfo`], and **no other byte of it**. No page says so.
 /// `tests/records.rs` asks real Linux, on both CPUs.
@@ -1468,9 +1565,11 @@ pub struct ChildNews {
     child: SigChild,
 }
 impl ChildNews {
-    /// `CLD_EXITED` and `CLD_KILLED`.
+    /// `CLD_EXITED`, `CLD_KILLED`, `CLD_STOPPED` and `CLD_CONTINUED`.
     const EXITED: u32 = 1;
     const KILLED: u32 = 2;
+    const STOPPED: u32 = 5;
+    const CONTINUED: u32 = 6;
     /// What `waitid` says with `WNOHANG` if no child has ended yet.
     pub const NOBODY: ChildNews = ChildNews {
         what: SigWhat {
@@ -1485,10 +1584,13 @@ impl ChildNews {
         },
     };
 
-    pub fn new(pid: Pid, user: Uid, how: Status) -> ChildNews {
-        let (code, status) = match how {
-            Status::Exited(code) => (Self::EXITED, code.get()),
-            Status::Signalled(signal) => (Self::KILLED, signal.get()),
+    /// The status is a code or a signal. For one that goes on it's SIGCONT: sigaction(2).
+    pub fn new(pid: Pid, user: Uid, did: impl Into<ChildDid>) -> ChildNews {
+        let (code, status) = match did.into() {
+            ChildDid::Ended(Status::Exited(code)) => (Self::EXITED, code.get()),
+            ChildDid::Ended(Status::Signalled(signal)) => (Self::KILLED, signal.get()),
+            ChildDid::Stopped(signal) => (Self::STOPPED, signal.get()),
+            ChildDid::WentOn => (Self::CONTINUED, Signal::SIGCONT.get()),
         };
         ChildNews {
             what: SigWhat {

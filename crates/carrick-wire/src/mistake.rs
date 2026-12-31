@@ -18,9 +18,16 @@ pub struct Planted {
     ///
     /// [`std::env::consts::ARCH`]: https://doc.rust-lang.org/std/env/consts/constant.ARCH.html
     pub only_on: Option<&'static str>,
-    /// The test only waits for a limit with this mistake, and keeps so many cores busy until then. The runner lets
-    /// such runs wait beside each other. It takes nobody's word for it, and names those that don't wait.
-    pub only_waits: Option<usize>,
+    /// It takes long, and nobody has to stand still for it.
+    pub beside: Option<Beside>,
+}
+/// Why the runner lets long runs go beside each other, though only so many machines may run at once. Each keeps so many cores busy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Beside {
+    /// `only_waits`: with this mistake the test waits for a limit. The runner takes nobody's word for it, and names those that don't wait.
+    Waits { cores: usize },
+    /// `only_builds`: the test asks Cargo for a kernel, and has no machine. The runner refuses one whose program could start one.
+    Builds { cores: usize },
 }
 impl Planted {
     /// What stands for it in a boot record.
@@ -153,7 +160,7 @@ fn a_build_without_mistakes_takes_none() {
 #[macro_export]
 macro_rules! mistakes {
     ($($(#[$about:meta])* $name:ident =>
-        [$($test:literal says $words:literal $(only_on $wcpu:tt)?),+ $(,)?] $(only_on $cpu:tt)? $(only_waits $cores:literal)?;)+) => {
+        [$($test:literal says $words:literal $(only_on $wcpu:tt)?),+ $(,)?] $(only_on $cpu:tt)? $(only_waits $cores:literal)? $(only_builds $many:literal)?;)+) => {
         $($($crate::mistakes!(@known $cpu);)? $($($crate::mistakes!(@known_witness $wcpu);)?)+)+
         // What `wrong!` may name.
         $(
@@ -173,14 +180,15 @@ macro_rules! mistakes {
                 only_on: $crate::mistakes!(@cpu $($wcpu)?),
             }),+],
             only_on: $crate::mistakes!(@cpu $($cpu)?),
-            only_waits: $crate::mistakes!(@waits $($cores)?),
+            beside: $crate::mistakes!(@beside $(waits $cores)? $(builds $many)?),
         }),+]];
     };
     (@name $name:ident) => { concat!(env!("CARGO_CRATE_NAME"), "::", stringify!($name)) };
     (@cpu) => { None };
     (@cpu $cpu:tt) => { Some($cpu) };
-    (@waits) => { None };
-    (@waits $cores:literal) => { Some($cores) };
+    (@beside) => { None };
+    (@beside waits $cores:literal) => { Some($crate::Beside::Waits { cores: $cores }) };
+    (@beside builds $cores:literal) => { Some($crate::Beside::Builds { cores: $cores }) };
     (@known "aarch64") => {};
     (@known "aarch64-linux") => {};
     (@known "x86_64") => {};

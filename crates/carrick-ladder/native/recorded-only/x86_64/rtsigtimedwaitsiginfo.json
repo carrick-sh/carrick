@@ -1,0 +1,42 @@
+{
+  "program": "rtsigtimedwaitsiginfo",
+  "arch": "x86_64",
+  "program_sha256": "2f3539d49710d694b39076ec28bec8fe49dc58720291d3cc6de3bb682f3dcb3e",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 149,
+  "stdout_sha256": "843c6beb426f8d14f623f7404e13066e2ca3b2f7fb20bc4d34af8a39ed35c4b9",
+  "stdout": "sigqueue_ok=true\nsigtimedwait_returns_sigusr1=true\nsi_signo_is_sigusr1=true\nsi_code_is_si_queue=true\nsi_pid_is_self=true\nsi_value_is_the_queued=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "49d65e968180262a42418eb6ec996441e154211c16da75cdaf30fc513ce4f289",
+    "noticed": [
+      1,
+      7,
+      9,
+      10,
+      13,
+      14,
+      39,
+      128,
+      129,
+      158
+    ],
+    "unnoticed": [
+      11,
+      12,
+      102,
+      131,
+      218
+    ]
+  }
+}

@@ -22,14 +22,16 @@ use carrick_linux_abi::{
     Access, Answer, ByteCount, CloseOnExec, Errno, Fd, Features, FromAnyArg, LINUX, MoreRights,
     NewCode, OpenFlag, OpenFlags, Pid, Resource, Seconds, Signal, Umask, X86_64,
 };
-use carrick_mem::{Bytes, Pool, Pooled, Ref, Sys, Walk, as_dyn};
+use carrick_mem::{Bytes, PocketSize, Pool, Pooled, Ref, Sys, Walk, as_dyn};
 use carrick_sync::{Alerts, At, Drain, Top};
 use carrick_wire::{
-    Count, Cursor, End, HostError, How, News, PersonalityName, Request, StartError, WallTime,
-    bytes_of,
+    BootRecord, Count, Cursor, End, HostError, How, News, PersonalityName, Request, StartError,
+    WallTime, bytes_of,
 };
 #[cfg(carrick_planted)]
 use carrick_wire::{Doing, Spots, Stumble, Turns};
+#[path = "fake_linux/alarms.rs"]
+mod alarms;
 #[path = "fake_linux/clocks.rs"]
 mod clocks;
 #[path = "fake_linux/clone3.rs"]
@@ -38,6 +40,12 @@ mod clone3;
 mod cuts;
 #[path = "fake_linux/debts.rs"]
 mod debts;
+#[path = "fake_linux/ends.rs"]
+mod ends;
+#[path = "fake_linux/epolls.rs"]
+mod epolls;
+#[path = "fake_linux/eventfds.rs"]
+mod eventfds;
 #[path = "fake_linux/execs.rs"]
 mod execs;
 #[path = "fake_linux/futexes.rs"]
@@ -50,24 +58,40 @@ mod holds;
 mod in_line;
 #[path = "fake_linux/meetings.rs"]
 mod meetings;
+#[path = "fake_linux/pidfds.rs"]
+mod pidfds;
+#[path = "fake_linux/poll_lists.rs"]
+mod poll_lists;
 #[path = "fake_linux/polls.rs"]
 mod polls;
 #[path = "fake_linux/rights.rs"]
 mod rights;
 #[path = "fake_linux/robust.rs"]
 mod robust;
+#[path = "fake_linux/selects.rs"]
+mod selects;
 #[path = "fake_linux/shared.rs"]
 mod shared;
+#[path = "fake_linux/signal_waits.rs"]
+mod signal_waits;
+#[path = "fake_linux/signalfds.rs"]
+mod signalfds;
 #[path = "fake_linux/sleeping.rs"]
 mod sleeping;
 #[path = "fake_linux/tgkills.rs"]
 mod tgkills;
 #[path = "fake_linux/threads.rs"]
 mod threads;
+#[path = "fake_linux/timerfds.rs"]
+mod timerfds;
+#[path = "fake_linux/turns.rs"]
+mod turns;
 #[path = "fake_linux/uses.rs"]
 mod uses;
 #[path = "fake_linux/vfork.rs"]
 mod vfork;
+#[path = "fake_linux/work.rs"]
+mod work;
 
 #[cfg(carrick_planted)]
 use std::collections::BTreeSet;
@@ -139,8 +163,8 @@ impl<S: Sys> ThreadRole<S> for Thread<S>
 where
     <S::A as Arch>::Regs: ToyRegs,
 {
-    fn load(&self, cx: &mut Cx<'_, S>, what: &Launch<S>) -> Result<(), StartError> {
-        load_code(cx, &what.payload)
+    fn load(&self, cx: &mut Cx<'_, S>, payload: &Bytes<S>) -> Result<(), StartError> {
+        load_code(cx, payload)
     }
     fn syscall(&self, cx: &mut Cx<'_, S>, _: u16) {
         let end = |cx: &mut Cx<'_, S>| {
@@ -375,34 +399,27 @@ fn are_held(host: &Host, places: &[u64]) {
 }
 /// It makes this call, which needs something that is on the far page.
 fn a_child_without_memory(call: [u64; 3]) {
-    let steps = [
-        // The child. The page with both places is a new one, and takes memory. It has to have that before the thief comes, or
-        // it would be killed there, and never make its call. If it lives on, it ends with 3.
-        Step::Load(OWN),
-        Step::Load(FIRST),
-        Step::Load(SECOND),
-        Step::Call(call),
-        Step::Call([EXIT_GROUP, 3, 0]),
-        // The parent. Its first child has number 2. It ends with 3 too, unless that has been killed.
-        Step::Call([CLONE, SIGCHLD, 0]),
-        Step::Until { back: 6, n: 2 },
-        Step::Store(OWN, 0),
-        Step::Call([WAIT4, u32::MAX.into(), OWN]),
-        Step::Load(OWN),
-        Step::Until {
-            back: 6,
-            n: SIGKILL,
-        },
-        Step::Call([EXIT_GROUP, 0, 0]),
-    ];
+    let mut all = Family::new();
+    // The page with both places is a new one, and takes memory. The child has to have that before the thief comes, or it would be killed
+    // there, and never make its call. If it lives on, it ends with 3.
+    let child = all.here();
+    all.0.push(Step::Load(OWN));
+    all.has_the_most();
+    all.comes_to(FIRST);
+    all.comes_to(SECOND);
+    all.0.push(Step::Call(call));
+    all.0.push(Step::Call([EXIT_GROUP, 3, 0]));
+    let begins = all.here();
+    all.forks(child, 2);
+    all.waits_for_one_that(2, SIGKILL);
+    all.ends();
     // The child has its page at the first place.
-    without_memory_from(SECOND, &program(&steps, 5))
+    without_memory_from(SECOND, &program(&all.0, begins.0))
 }
-/// One of the processes of this program comes to [`FIRST`]. Once it or another one is at the `last` place, all the memory is gone, and
+/// One of the processes of this program [has the most](Family::has_the_most), and comes to [`FIRST`]. Once it or another one is at the `last` place, all the memory is gone, and
 /// only then does it go on. The first process has to end well.
 fn without_memory_from(last: u64, program: &LinuxLaunch) {
     let (mut host, mut slow) = (with_a_thief(2), Slow::new(PAGE));
-    // No slice ends either, or the first process may be the one that finds no memory.
     host.stop_the_clock();
     [FIRST, last, HERE, THERE]
         .into_iter()
@@ -444,6 +461,12 @@ const ERR: u64 = 0x8;
 const HUP: u64 = 0x10;
 /// `wait4` for any child, as its first argument.
 const ANY: u32 = u32::MAX;
+/// Where whoever has the most memory has it, and how much. All else of a program here is less than half of that.
+const LARGEST: u32 = 0x7000_0000;
+const ITS_PAGES: u32 = 40;
+fn touches_the_most() -> impl Iterator<Item = Step> {
+    (0..ITS_PAGES).map(|n| Step::Store(u64::from(LARGEST + n * PAGE as u32), 1))
+}
 impl Family {
     fn new() -> Family {
         Family(vec![Step::Call([EXIT_GROUP, 3, 0])])
@@ -481,8 +504,17 @@ impl Family {
     }
     /// It waits for this child, and hears this status: wait(2). A signal is in its lowest bits.
     fn waits_for_one_that(&mut self, number: u32, status: u64) {
+        self.waits_so(number, 0, status)
+    }
+    /// It waits for this child to stop, or to end, and hears this status.
+    fn waits_for_a_stop(&mut self, number: u32, status: u64) {
+        const WUNTRACED: u32 = 2;
+        self.waits_so(number, WUNTRACED, status)
+    }
+    fn waits_so(&mut self, number: u32, how: u32, status: u64) {
         self.0.push(Step::Store(OWN, u64::MAX << 32));
-        self.0.push(Step::Call([WAIT4, number.into(), OWN]));
+        let call = [WAIT4, with_a_third(number, how), OWN];
+        self.0.push(Step::Call(call));
         self.back(WRONG, number);
         self.0.push(Step::Load(OWN));
         let back = self.here().0 - WRONG.0;
@@ -563,6 +595,11 @@ impl Family {
         let there = UserVa::new(at.into()).expect("a user address").into();
         let answer = if works { there } else { Errno::ENOMEM.into() };
         self.asks([MMAP, with_a_third(at, may), len], answer)
+    }
+    /// It has more memory than anybody else from here on. So if there is none left, this one ends.
+    fn has_the_most(&mut self) {
+        self.maps([LARGEST, ITS_PAGES * PAGE as u32], 3, 0, true);
+        self.0.extend(touches_the_most())
     }
     /// It has other rights there from now on.
     fn allows(&mut self, [at, len]: [u32; 2], may: u32, works: bool) {
@@ -939,29 +976,15 @@ fn gaps_of(all: &Family, begins: Begin) -> Gaps {
     stop(one.host);
     gaps
 }
-/// What nobody has written, and a program would have needed it. Each kind has a count of its own.
+/// What nobody has written, and a program would have needed it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Gaps {
-    /// Calls, and all else but handlers.
     unwritten: u64,
-    handlers: u64,
 }
 impl Gaps {
-    const NONE: Gaps = Gaps {
-        unwritten: 0,
-        handlers: 0,
-    };
+    const NONE: Gaps = Gaps { unwritten: 0 };
     fn unwritten(unwritten: u64) -> Self {
-        Gaps {
-            unwritten,
-            ..Gaps::NONE
-        }
-    }
-    fn handlers(handlers: u64) -> Self {
-        Gaps {
-            handlers,
-            ..Gaps::NONE
-        }
+        Gaps { unwritten }
     }
 }
 /// A machine that runs such containers one after the other.
@@ -1006,10 +1029,7 @@ impl OneByOne {
         places: &[(u64, Ticks)],
         looks: impl Fn(&Host, u64, &[u64]),
     ) -> (News, Gaps) {
-        let counted = |host: &Host| {
-            let counts = host.counts();
-            [Count::UnknownCall, Count::HandlerMissed].map(|what| counts[what as usize])
-        };
+        let counted = |host: &Host| host.counts()[Count::UnknownCall as usize];
         let before = counted(&self.host);
         places.iter().for_each(|&(at, _)| self.host.hold(at));
         self.ran += 1;
@@ -1034,8 +1054,7 @@ impl OneByOne {
         assert_eq!(whose, self.ran, "news of another one");
         let after = counted(&self.host);
         let gaps = Gaps {
-            unwritten: after[0] - before[0],
-            handlers: after[1] - before[1],
+            unwritten: after - before,
         };
         (news, gaps)
     }
@@ -1071,6 +1090,27 @@ fn a_program_hears_of_each_cpu() {
 /// each other, and these are from the kernel's own lists.
 #[test]
 fn a_program_hears_what_its_machine_has() {
+    // What a CPU keeps for itself counts as used, and that changes with each call. So the exact numbers need a machine without that.
+    alone("a_program_hears_what_its_machine_has", || {
+        hears_what_there_is(boot_without_pockets, Pages(0))
+    })
+}
+/// The same with what each CPU keeps for itself: `free` may be wrong by that much, and that is less than a thirtieth of the memory
+/// (`docs/linux.md`).
+#[test]
+fn a_program_hears_what_there_is_beside_pockets() {
+    alone("a_program_hears_what_there_is_beside_pockets", || {
+        let all = Pages(RAM as usize / PAGE);
+        let Pages(each) = PocketSize::of(all, 2).pages;
+        let kept = Pages(2 * each);
+        assert!(each > 0 && kept.0 * 30 < all.0, "{kept:?} of {all:?}");
+        hears_what_there_is(boot_with, kept)
+    })
+}
+/// What a CPU does from its start.
+type Main = fn(&'static BootRecord, CpuId) -> !;
+/// `kept`: so many pages may count as used at one time and not at another.
+fn hears_what_there_is(boots: fn(u32, u64, Main) -> Host, kept: Pages) {
     /// [`THEN`] is 41 ns later than a second, and the one that has begun counts.
     const UP: u64 = 100_001;
     const WORDS: usize = 14;
@@ -1107,64 +1147,63 @@ fn a_program_hears_what_its_machine_has() {
     asks(&mut all);
     all.waits_for_a_good_one(2);
     all.ends();
-    alone("a_program_hears_what_its_machine_has", || {
-        // Only a CPU of the machine can look at its memory.
-        static HAS: AtomicU64 = AtomicU64::new(0);
-        let host = boot_with(2, RAM, |record, cpu| {
-            run::<FakeCpu>(record, cpu, |kinds, at| {
-                HAS.store(Real::<FakeCpu>::memory().frames.all().bytes(), Relaxed);
-                kinds.link::<Linux<_>>(at)
-            })
-        });
-        let (mut host, mut slow) = (at_that_time(host), Slow::new(PAGE));
-        // Whoever has ended is gone once every CPU has let go of it. So the other one is idle before the program goes on.
-        [FIRST, SECOND].into_iter().for_each(|at| host.hold(at));
-        launch_linux(&mut host, 1, [0, 1, 0], &program(&all.0, begins.0));
-        slow.serve(&mut host, |_, _| ());
-        for (at, held) in [(FIRST, 2), (SECOND, 1)] {
-            assert_eq!(host.held().len(), held, "whoever has come so far");
-            host.let_go(at);
-            slow.serve(&mut host, |_, _| ())
-        }
-        assert_eq!(slow.news.last(), Some(&(1, EXITED)), "how it ended");
-        assert_eq!(host.counts()[Count::UnknownCall as usize], 0);
-        let has = HAS.load(Relaxed);
-        let said = slow.closed.concat();
-        let mut said = Cursor::new(&said);
-        let heard: [[u64; WORDS]; 4] = std::array::from_fn(|_| said.take().expect("four times"));
-        for [up, loads @ .., _, _, _, _, _, _, _, _, _, _] in heard {
-            assert_eq!(up, UP, "how long it's up");
-            assert_eq!(loads, [0; 3], "nobody counts it");
-        }
-        let rest = heard.map(|[_, _, _, _, all, free, rest @ ..]| {
-            assert_eq!(all, has, "how much memory it has");
-            assert!(free < all, "what is free: {free} of {all}");
-            (free, rest)
-        });
-        // Beside the pages there are tables for them.
-        let used = rest[0].0 - rest[1].0;
-        let may = Pages(TOUCHED as usize).bytes()..=Pages(TOUCHED as usize + 3).bytes();
-        assert!(
-            may.contains(&used),
-            "what is free: {used} less, and not {may:?}"
-        );
-        for ((_, rest), processes) in rest.into_iter().zip([1, 1, 2, 1]) {
-            let [
-                shared,
-                buffers,
-                swap,
-                free_swap,
-                count,
-                high,
-                free_high,
-                unit,
-            ] = rest;
-            assert_eq!(count, processes, "how many processes");
-            assert_eq!([shared, buffers, swap, free_swap, high, free_high], [0; 6]);
-            assert_eq!(unit, 1, "it counts bytes");
-        }
-        stop(host)
-    })
+    // Only a CPU of the machine can look at its memory.
+    static HAS: AtomicU64 = AtomicU64::new(0);
+    let host = boots(2, RAM, |record, cpu| {
+        run::<FakeCpu>(record, cpu, |kinds, at| {
+            HAS.store(Real::<FakeCpu>::memory().frames.all().bytes(), Relaxed);
+            kinds.link::<Linux<_>>(at)
+        })
+    });
+    let (mut host, mut slow) = (at_that_time(host), Slow::new(PAGE));
+    // Whoever has ended is gone once every CPU has let go of it. So the other one is idle before the program goes on.
+    [FIRST, SECOND].into_iter().for_each(|at| host.hold(at));
+    launch_linux(&mut host, 1, [0, 1, 0], &program(&all.0, begins.0));
+    slow.serve(&mut host, |_, _| ());
+    for (at, held) in [(FIRST, 2), (SECOND, 1)] {
+        assert_eq!(host.held().len(), held, "whoever has come so far");
+        host.let_go(at);
+        slow.serve(&mut host, |_, _| ())
+    }
+    assert_eq!(slow.news.last(), Some(&(1, EXITED)), "how it ended");
+    assert_eq!(host.counts()[Count::UnknownCall as usize], 0);
+    let has = HAS.load(Relaxed);
+    let said = slow.closed.concat();
+    let mut said = Cursor::new(&said);
+    let heard: [[u64; WORDS]; 4] = std::array::from_fn(|_| said.take().expect("four times"));
+    for [up, loads @ .., _, _, _, _, _, _, _, _, _, _] in heard {
+        assert_eq!(up, UP, "how long it's up");
+        assert_eq!(loads, [0; 3], "nobody counts it");
+    }
+    let rest = heard.map(|[_, _, _, _, all, free, rest @ ..]| {
+        assert_eq!(all, has, "how much memory it has");
+        assert!(free < all, "what is free: {free} of {all}");
+        (free, rest)
+    });
+    // Beside the pages there are tables for them.
+    let used = rest[0].0 - rest[1].0;
+    let may =
+        Pages(TOUCHED as usize - kept.0).bytes()..=Pages(TOUCHED as usize + 3 + kept.0).bytes();
+    assert!(
+        may.contains(&used),
+        "what is free: {used} less, and not {may:?}"
+    );
+    for ((_, rest), processes) in rest.into_iter().zip([1, 1, 2, 1]) {
+        let [
+            shared,
+            buffers,
+            swap,
+            free_swap,
+            count,
+            high,
+            free_high,
+            unit,
+        ] = rest;
+        assert_eq!(count, processes, "how many processes");
+        assert_eq!([shared, buffers, swap, free_swap, high, free_high], [0; 6]);
+        assert_eq!(unit, 1, "it counts bytes");
+    }
+    stop(host)
 }
 /// sysinfo(2) `procs` counts live user threads across the machine (not only processes, row N19).
 #[test]
@@ -1336,15 +1375,27 @@ fn nobody_becomes_somebody_else() {
         )
     })
 }
-/// A child has its parent's handler, and makes a mistake. The handler doesn't run before slice 5, so that is counted, and the
-/// parent hears which signal it was. A child that holds the signal back, or has taken the handler back, ends in the same way on
-/// Linux too, so nobody counts those.
+/// A child has its parent's handler, and makes a mistake. The handler runs, and ends the child with a number of its own. A child that holds the
+/// signal back, or has no handler any more, ends by the signal. With `SA_RESETHAND` the handler is gone when it begins *(record:
+/// `faults-order`)*.
 #[test]
-fn a_childs_handler_that_doesnt_run_is_counted() {
+fn a_childs_mistake_runs_its_handler() {
+    const RESETHAND: u64 = 0x8000_0000;
     const NOWHERE: u64 = 8;
+    const ITS_END: u64 = 5;
     let segv = Signal::SIGSEGV;
     let mut all = Family::new();
+    let handler = all.here();
+    all.0.push(Step::Call([EXIT_GROUP, ITS_END, 0]));
+    // It asks who hears the signal from now on. If that is still this one, it ends with another number.
+    let handler_for_once = all.here();
+    all.does(action(segv, 0, GIVES));
+    all.finds_at(GIVES.into(), 0);
+    all.0.push(Step::Call([EXIT_GROUP, ITS_END, 0]));
     let with_a_handler = all.here();
+    all.0.push(Step::Load(NOWHERE));
+    let once = all.here();
+    all.catches(segv, handler_for_once, RESETHAND, 0);
     all.0.push(Step::Load(NOWHERE));
     let holds_it_back = all.here();
     all.puts(&[1 << (segv.get() - 1)]);
@@ -1355,19 +1406,19 @@ fn a_childs_handler_that_doesnt_run_is_counted() {
     all.does(action(segv, TAKES, 0));
     all.0.push(Step::Load(NOWHERE));
     let begins = all.here();
-    all.puts(&[0x1111, 0, 0, 0]);
-    all.does(action(segv, TAKES, 0));
-    for (child, number) in [(with_a_handler, 2), (holds_it_back, 3), (without, 4)] {
+    all.catches(segv, handler, 0, 0);
+    for (child, number, status) in [
+        (with_a_handler, 2, ITS_END << 8),
+        (holds_it_back, 3, segv.get().into()),
+        (without, 4, segv.get().into()),
+        (once, 5, ITS_END << 8),
+    ] {
         all.forks(child, number);
-        all.waits_for_one_that(number, segv.get().into())
+        all.waits_for_one_that(number, status)
     }
     all.ends();
-    alone("a_childs_handler_that_doesnt_run_is_counted", || {
-        assert_eq!(
-            gaps_of(&all, begins),
-            Gaps::handlers(1),
-            "handlers were counted"
-        )
+    alone("a_childs_mistake_runs_its_handler", || {
+        assert_eq!(gaps_of(&all, begins), Gaps::NONE)
     })
 }
 /// A program with a handler for SIGCHLD hears of its child's end, and not before it lets the signal through. If it ignores the signal, or has
@@ -1431,7 +1482,7 @@ fn a_handler_hears_of_a_childs_end() {
     })
 }
 /// A program has a handler for a signal that somebody sends. It runs on the way out when the signal isn't held back,
-/// returns via `rt_sigreturn`, and leaves `HandlerMissed` at 0.
+/// returns via `rt_sigreturn`.
 #[test]
 fn a_handler_for_a_sent_signal_runs() {
     const CHILD: u32 = 2;
@@ -1480,40 +1531,70 @@ fn a_handler_for_a_sent_signal_runs() {
         stop(one.host)
     })
 }
-/// Nothing stops a process here. So `kill` answers ENOSYS for a signal that would, and that is counted, and the process goes on. One
-/// that is held back or ignored doesn't stop anybody, and nothing from its own container stops process 1. If a process lets one
-/// through that waits, nobody is there to hear ENOSYS, but it's counted all the same.
+/// What a wait says of a child that this signal has stopped: wait(2).
+fn stopped_by(signal: Signal) -> u64 {
+    u64::from(signal.get()) << 8 | 0x7f
+}
+/// A process stops itself, first with a signal and then as it lets one through that it has held back. Its parent hears of both, and SIGCONT
+/// makes it go on. A signal with a handler that comes while it stands is handled as soon as it goes on. One that is ignored stops nobody, and nothing from its own container stops process 1.
 #[test]
-fn a_signal_that_stops_is_unwritten() {
+fn a_process_stops_and_goes_on() {
     const IGNORE: u64 = 1;
     let (stop_it, tstp) = (Signal::SIGSTOP, Signal::SIGTSTP);
     let sends = |whom, signal: Signal| [KILL, whom, signal.get().into()];
-    let unwritten: Answer = Errno::ENOSYS.into();
+    const MARKED: u64 = 1;
     let mut all = Family::new();
+    let handler = all.handler_marks(HANDLED, MARKED);
     let child = all.here();
-    all.asks(sends(2, stop_it), unwritten);
-    all.asks(sends(2, tstp), unwritten);
+    // SIGTSTP stops only somebody whose group has a tie to the session: its parent is in another one.
+    all.does([SETPGID, 0, 0]);
+    all.catches(Signal::SIGUSR1, handler, 0, 0);
+    all.does(sends(1, stop_it));
+    all.does(sends(2, stop_it));
+    all.finds_at(HANDLED, MARKED);
+    all.0.push(Step::Store(HANDLED, 0));
     all.puts(&[1 << (tstp.get() - 1)]);
     all.does(hold_back(TAKES, 0));
     all.does(sends(2, tstp));
-    // Now it's counted, and the child goes on.
     all.does(let_through(TAKES));
+    all.finds_at(HANDLED, MARKED);
     all.puts(&[IGNORE, 0, 0, 0]);
     all.does(action(tstp, TAKES, 0));
     all.does(sends(2, tstp));
     all.ends();
     let begins = all.here();
-    all.forks(child, 2);
-    all.waits_for_a_good_one(2);
     all.does(sends(1, stop_it));
     all.does(sends(1, tstp));
+    all.forks(child, 2);
+    for by in [stop_it, tstp] {
+        all.waits_for_a_stop(2, stopped_by(by));
+        all.does(sends(2, Signal::SIGUSR1));
+        all.does(sends(2, Signal::SIGCONT))
+    }
+    all.waits_for_a_good_one(2);
     all.ends();
-    alone("a_signal_that_stops_is_unwritten", || {
-        assert_eq!(
-            gaps_of(&all, begins),
-            Gaps::unwritten(3),
-            "stops were counted"
-        )
+    alone("a_process_stops_and_goes_on", || {
+        assert_eq!(gaps_of(&all, begins), Gaps::NONE, "all of it is written")
+    })
+}
+/// SIGTERM comes to a process that stands, and waits there. Then SIGKILL ends it, and so its parent hears of that one: signal(7) has no other
+/// that a process hears of while it stands, but for SIGCONT. `stop_short` asks real Linux.
+#[test]
+fn only_a_kill_ends_a_process_that_stands() {
+    let sends = |signal: Signal| [KILL, 2, signal.get().into()];
+    let mut all = Family::new();
+    let child = all.here();
+    all.does(sends(Signal::SIGSTOP));
+    all.ends();
+    let begins = all.here();
+    all.forks(child, 2);
+    all.waits_for_a_stop(2, stopped_by(Signal::SIGSTOP));
+    all.does(sends(Signal::SIGTERM));
+    all.does(sends(Signal::SIGKILL));
+    all.waits_for_one_that(2, SIGKILL);
+    all.ends();
+    alone("only_a_kill_ends_a_process_that_stands", || {
+        assert_eq!(gaps_of(&all, begins), Gaps::NONE, "all of it is written")
     })
 }
 /// Linux writes as much of the set as `rt_sigpending` is asked for: it's an unwritten case, and nothing is written. A set that is too
@@ -1561,19 +1642,20 @@ impl Family {
     }
 }
 /// A child sends another signal than SIGCHLD when it ends, and its parent sleeps in a wait for it. The signal does what it would if
-/// `kill` had sent it. One that would stop the parent is counted, because nothing stops here.
+/// `kill` had sent it. One that stops the parent is news for process 1, which makes it go on.
 ///
 /// The parent only looks, so its child stays there. If the signal ends the parent, process 1 gets the child.
 #[test]
 fn a_childs_last_signal_does_what_a_kill_does() {
-    let ends = [SIGQUIT, SIGKILL, SIGTERM, 64].map(|signal| (signal, signal, 0));
+    let ends = [SIGQUIT, SIGKILL, SIGTERM, 64].map(|signal| (signal, signal));
     let does_nothing = [Signal::SIGCONT, Signal::SIGURG, Signal::SIGWINCH];
-    let does_nothing = does_nothing.map(|signal| (signal.get().into(), 0, 0));
-    let stops = [(Signal::SIGSTOP.get().into(), 0, 1)];
+    let does_nothing = does_nothing.map(|signal| (signal.get().into(), 0));
+    let stop_it = u64::from(Signal::SIGSTOP.get());
+    let stops = [(stop_it, 0)];
     let rows = [&ends[..], &does_nothing, &stops].concat();
     alone("a_childs_last_signal_does_what_a_kill_does", || {
         let mut one = OneByOne::new();
-        for (signal, status, gaps) in rows {
+        for (signal, status) in rows {
             let mut all = Family::new();
             let child = all.here();
             all.ends();
@@ -1585,6 +1667,10 @@ fn a_childs_last_signal_does_what_a_kill_does() {
             all.ends();
             let begins = all.here();
             all.forks(parent, 2);
+            if signal == stop_it {
+                all.waits_for_a_stop(2, stopped_by(Signal::SIGSTOP));
+                all.does([KILL, 2, Signal::SIGCONT.get().into()])
+            }
             all.waits_for_one_that(2, status);
             if status != 0 {
                 all.waits_for_a_good_one(3)
@@ -1594,8 +1680,8 @@ fn a_childs_last_signal_does_what_a_kill_does() {
             all.clones(child, signal, 4);
             all.waits_for_any_sort(4);
             all.ends();
-            let gaps = Gaps::unwritten(gaps);
-            assert_eq!(one.gaps_of(&all, begins), gaps, "with signal {signal}")
+            let gaps = one.gaps_of(&all, begins);
+            assert_eq!(gaps, Gaps::NONE, "with signal {signal}")
         }
         stop(one.host)
     })
@@ -1802,19 +1888,33 @@ fn a_child_is_killed_before_it_knows_its_number() {
         stop(one.host)
     })
 }
-/// There is no memory for the page where a child is to find its number. It's killed before its program begins, and its parent hears so.
+/// There is no memory for the page where a child is to find its number. The largest process ends for that, and the child finds its number
+/// there as it begins.
 #[test]
-fn a_child_without_memory_for_its_number_is_killed() {
+fn a_largest_process_ends_for_a_childs_number() {
     let mut all = Family::new();
     let child = all.here();
+    all.is_told(GETPID, 3);
+    all.finds_at(GIVES.into(), 3);
     all.ends();
+    let largest = all.here();
+    all.has_the_most();
+    all.moves(WRITE, [4, 1], OWN, bytes(1));
+    // Nobody ever writes there.
+    all.0.push(Step::Call([READ, with_a_third(5, 1), OWN]));
+    all.0.push(Step::Call([EXIT_GROUP, 3, 0]));
     let begins = all.here();
+    all.pipes(OWN + 0x100, 0, [3, 4]);
+    all.pipes(OWN + 0x100, 0, [5, 6]);
+    all.forks(largest, 2);
+    all.moves(READ, [3, 1], OWN, bytes(1));
     all.comes_to(FIRST);
-    all.forks_like_glibc(child, 2, [0, GIVES]);
+    all.forks_like_glibc(child, 3, [0, GIVES]);
+    all.waits_for_a_good_one(3);
     all.waits_for_one_that(2, SIGKILL);
     all.waits_for_nobody();
     all.ends();
-    alone("a_child_without_memory_for_its_number_is_killed", || {
+    alone("a_largest_process_ends_for_a_childs_number", || {
         without_memory_from(GIVES.into(), &program(&all.0, begins.0))
     })
 }
@@ -4043,8 +4143,6 @@ fn a_handler_cuts_a_read_of_the_input_short() {
                 "how the parent ended with flags {flags:#x}"
             )
         }
-        let handlers = host.counts()[Count::HandlerMissed as usize];
-        assert_eq!(handlers, 0, "no missed handlers");
         stop(host)
     })
 }
@@ -4102,8 +4200,6 @@ fn a_handler_cuts_a_write_short() {
                 "how the parent ended"
             );
         }
-        let handlers = host.counts()[Count::HandlerMissed as usize];
-        assert_eq!(handlers, 0, "no missed handlers");
         stop(host)
     })
 }
@@ -5190,6 +5286,7 @@ fn read_with_memory_for_one_page(name: &str, use_readv: bool) {
     // Process 1 alone: ends as out of memory.
     let mut one = Family::new();
     let begins_one = one.here();
+    one.has_the_most();
     one.moves(READ, [0, 1], FAR, bytes(1));
     one.moves(WRITE, [1, 1], FAR, bytes(1));
     prep_list(&mut one);
@@ -5202,6 +5299,7 @@ fn read_with_memory_for_one_page(name: &str, use_readv: bool) {
     // Parent and child share stdin: the child dies on page 2, its copied page does not come twice, and the rest stay for the parent.
     let mut pair = Family::new();
     let child = pair.here();
+    pair.has_the_most();
     pair.moves(READ, [0, 1], FAR, bytes(1));
     pair.moves(WRITE, [1, 1], FAR, bytes(1));
     prep_list(&mut pair);
@@ -5884,23 +5982,27 @@ struct Short<const LAUNCHES: bool> {
 }
 /// The first thread of such a program. Whatever its children do is just Linux.
 struct ShortThread(Ref<dyn ThreadRole<Real<FakeCpu>>>);
-/// So often does a fork of this program need memory: nine times for its family, what it wants done with its signals, who has sent
-/// what waits for it and for its first thread, what others may ask about it and what is said of its memory among them, five times for
-/// its three descriptors, twice for what Linux knows of a process and its thread, and the rest for the kernel's half. That part grows
-/// by one for each mapping, and by one for each 2 MiB in which the program has touched a page. The list of those pages needs nothing,
-/// because the child gets its parent's. It has touched its code, which is a page of the image, and its stack. With a page at [`FAR`]
-/// there would be one more.
-const PLACES: u32 = 33;
-/// The first seventeen are the same for a `vfork`, but for the one that is about the memory: that is its parent's. The kernel's half
+/// So often does a fork of this program need memory: ten times for its family, what it wants done with its signals, who has sent
+/// what waits for it and for its first thread, what others may ask about it, what is said of its memory and the signals' own piece
+/// among them, five times for
+/// its three descriptors, once for its folder and its umask, which `CLONE_FS` would have together with its parent's, twice for what Linux
+/// knows of a process and its thread, and the rest for the kernel's half. That part grows
+/// by one for each mapping, and by one for each 2 MiB in which the program has touched a page. One of its places is the count of who
+/// has the child's memory, and a `vfork` makes none, because it joins its parent's. The list of those pages needs nothing, because the
+/// child gets its parent's. It has touched its code, which is a page of the image, and its stack. With a page at [`FAR`] there would be
+/// one more.
+const PLACES: u32 = 36;
+/// The first nineteen are the same for a `vfork`, but for the one that is about the memory: that is its parent's. The kernel's half
 /// is six there: the vector state, the process, its place in the container, the thread, its place in the process, and its stack. Nobody
 /// copies a mapping or a page table.
-const PLACES_OF_A_VFORK: u32 = 22;
+const PLACES_OF_A_VFORK: u32 = 24;
 /// A bit for each of those where it goes on all the same. It wants 64 bytes there, and has given as many back earlier in the same
 /// call, so they are on its own CPU's drain list, and it waits for them (#4964). `stumble` refuses it the memory at these too. What
-/// Linux knows of a thread is larger, since the child's number may have a place to go to. So there it is refused.
-const HAS_ITS_OWN: u64 = 1 << 18 | 0b11 << 27;
+/// Linux knows of a thread is larger, since the child's number may have a place to go to. So there it is refused. So is the count of
+/// who has the child's memory: it's in the list that the picker goes through.
+const HAS_ITS_OWN: u64 = 1 << 20 | 0b11 << 30;
 /// The vector state, and the place in the container.
-const HAS_ITS_OWN_IN_A_VFORK: u64 = 1 << 17 | 1 << 19;
+const HAS_ITS_OWN_IN_A_VFORK: u64 = 1 << 19 | 1 << 21;
 
 impl Pooled for ShortThread {
     fn last(&mut self, _: &mut At<'_, Drain>) {}
@@ -5927,10 +6029,11 @@ impl<const LAUNCHES: bool> Personality<Real<FakeCpu>> for Short<LAUNCHES> {
     }
 }
 /// So often does Linux need memory for the first process of a launch: once for its table of mounts, once for `/proc` and twice for its
-/// mount entry, three times for its family, six times for its three descriptors, four times for its signals (actions, first thread, and who
-/// has sent what waits for each of the two), once for what others may ask about it, once for what is said of its memory, and twice for what
+/// mount entry, three times for its family, six times for its three descriptors, five times for its signals (actions, first thread, who
+/// has sent what waits for each of the two, and all the rest), once for what others may ask about it, once for what is said of its memory,
+/// once for its folder and its umask, and twice for what
 /// Linux knows of a process and its thread.
-const ADMITS: u32 = 21;
+const ADMITS: u32 = 23;
 impl<const LAUNCHES: bool> Short<LAUNCHES> {
     /// The kernel's own half of the launch hasn't begun by then.
     fn admits_without_memory(&'static self, at: &mut At<'_, Top>, what: &Launch<Real<FakeCpu>>) {
@@ -5985,9 +6088,9 @@ impl ThreadRole<Real<FakeCpu>> for ShortThread {
     fn load(
         &self,
         cx: &mut Cx<'_, Real<FakeCpu>>,
-        what: &Launch<Real<FakeCpu>>,
+        payload: &Bytes<Real<FakeCpu>>,
     ) -> Result<(), StartError> {
-        self.0.load(cx, what)
+        self.0.load(cx, payload)
     }
     /// First comes the program's own fork, with memory enough, and only that one's answer is for the program. Of an `mmap`
     /// only the last one is the program's own. If it says `vfork`, its child has as many frames as the first argument says, until
@@ -6068,11 +6171,32 @@ impl ShortThread {
             "shared memory finds none at these places: {places:b}"
         )
     }
+    /// It goes on with [`TRIES`] until it ends itself. The child of such a call runs before the call is over, so it's as short of memory as
+    /// its parent. If it needs a page, then its parent ends, because that has more.
+    fn tries_on(&self, cx: &mut Cx<'_, Real<FakeCpu>>, imm: u16) {
+        let mut all = Hoard::<Real<FakeCpu>>::new(&mut cx.at, RAM);
+        all.stocks_up(&mut cx.at);
+        while cx.me.word().alive().is_ok() {
+            let now = TRIES.lock().unwrap().now;
+            let (frames, stacks, short) = match now {
+                Try::WithFrames(frames) => (frames, 0, None),
+                Try::WithoutPieces { frames, size, few } => (frames, 1, Some((size, few))),
+                Try::Over => break,
+            };
+            all.leave(&mut cx.at, Free::Apart(frames), Some(stacks), short);
+            let place = self.fails_at(cx, imm, &mut all);
+            TRIES.lock().unwrap().goes_on(place)
+        }
+        all.give_back(&mut cx.at)
+    }
     fn forks_without_memory(&self, cx: &mut Cx<'_, Real<FakeCpu>>, imm: u16) {
+        if cx.regs().call == vfork::VFORK_ALONE {
+            return self.tries_on(cx, imm);
+        }
         let mut all = Hoard::<Real<FakeCpu>>::new(&mut cx.at, RAM);
         let places = each_place(|frames, stacks, short| {
             all.leave(&mut cx.at, Free::Apart(frames), Some(stacks), short);
-            self.fails_at(cx, imm)
+            self.fails_at(cx, imm, &mut all)
         });
         all.give_back(&mut cx.at);
         let shares_memory = cx.regs().call[1] & CLONE_VM != 0;
@@ -6085,13 +6209,18 @@ impl ShortThread {
         };
         assert_eq!(
             places,
-            (1 << want) - 1 - own,
+            (1u64 << want) - 1 - own,
             "a fork finds no memory at these places: {places:b}"
         )
     }
     /// How much the fork had got when there was no more, and by now all of that has come back. `None` if there was enough. Then
-    /// its child runs before the next try, and is killed if it has no memory to run in.
-    fn fails_at(&self, cx: &mut Cx<'_, Real<FakeCpu>>, imm: u16) -> Option<u64> {
+    /// its child runs before the next try, with memory again: whoever is short of that would end its parent, which has more.
+    fn fails_at(
+        &self,
+        cx: &mut Cx<'_, Real<FakeCpu>>,
+        imm: u16,
+        all: &mut Hoard<Real<FakeCpu>>,
+    ) -> Option<u64> {
         let got = || total(Count::PieceOut) + total(Count::FrameOut);
         let has = || total(Count::PieceOut) - total(Count::PieceBack);
         let (before, had, asked) = (got(), has(), cx.regs().clone());
@@ -6106,11 +6235,16 @@ impl ShortThread {
                 "pieces of the heap that are out after a fork has failed at place {place}"
             );
             Some(place)
+        } else if cx.me.word().alive().is_err() {
+            // Its child had no memory, and it ends for that.
+            assert_eq!(asked.call, vfork::VFORK_ALONE, "it has to go");
+            None
         } else {
             let (call, says) = match threads::number_of(&asked.call) {
                 Some(number) => (threads::sleeps_until_its_gone(number, answer), 0),
                 None => ([WAIT4, answer, 0], answer),
             };
+            all.leave(&mut cx.at, Free::Apart(ENOUGH), None, None);
             cx.regs().call = call;
             self.0.syscall(cx, imm);
             assert_eq!(cx.regs().call[0], says, "the child, once it has ended");
@@ -6118,6 +6252,60 @@ impl ShortThread {
         };
         *cx.regs() = asked;
         place
+    }
+}
+/// Which try is the next one, if a program may end in one. They are those of [`each_place`].
+#[derive(Clone, Copy, Debug)]
+enum Try {
+    WithFrames(usize),
+    WithoutPieces {
+        frames: usize,
+        size: usize,
+        few: usize,
+    },
+    Over,
+}
+struct Tries {
+    now: Try,
+    /// With so many frames there was enough.
+    enough: usize,
+    places: u64,
+}
+static TRIES: Mutex<Tries> = Mutex::new(Tries {
+    now: Try::WithFrames(0),
+    enough: 0,
+    places: 0,
+});
+impl Tries {
+    /// The last one found no memory at this place, or enough.
+    fn goes_on(&mut self, place: Option<u64>) {
+        self.now = match (self.now, place) {
+            (Try::WithFrames(frames), Some(_)) => Try::WithFrames(frames + 1),
+            (Try::WithFrames(frames), None) => {
+                self.enough = frames;
+                Try::WithoutPieces {
+                    frames: 0,
+                    size: 0,
+                    few: 0,
+                }
+            }
+            (Try::WithoutPieces { frames, size, few }, place) => {
+                self.places |= place.map_or(0, |place| 1 << place);
+                if place.is_some() && few + 1 < ENOUGH {
+                    let few = few + 1;
+                    Try::WithoutPieces { frames, size, few }
+                } else if size + 1 < SIZES {
+                    let (size, few) = (size + 1, 0);
+                    Try::WithoutPieces { frames, size, few }
+                } else if frames < self.enough {
+                    let (frames, size, few) = (frames + 1, 0, 0);
+                    Try::WithoutPieces { frames, size, few }
+                } else {
+                    Try::Over
+                }
+            }
+            (Try::Over, _) => unreachable!("there was no try"),
+        }
     }
 }
 /// Boots with one CPU, so nobody else takes or gives anything while something is missing.
@@ -6143,14 +6331,14 @@ fn a_launch_without_memory_is_refused() {
         stop(host)
     })
 }
-/// There is no memory for the page where a parent wants its child's number. The child is there already, so its parent is killed.
-/// The child doesn't wait for it any more.
+/// There is no memory for the page where a parent wants its child's number. The child is there already, and the parent's memory is the largest.
+/// So the parent ends, and the first process, which had lent it that memory, ends too. The child doesn't wait for its number any more.
 ///
 /// The parent has borrowed the first process's memory, and as many frames as its fork needs, and hardly more. Nobody has to know that
 /// count: with fewer it hears ENOMEM, and with many more nobody is killed. The number goes to a place far from all others. A page there
 /// also needs its list and its page tables, and a fork never leaves that much over.
 #[test]
-fn a_parent_without_memory_for_the_number_is_killed() {
+fn a_parent_without_memory_for_the_number_ends_with_its_lender() {
     /// More than a fork and that page take here.
     const MOST: u32 = 16;
     /// Nothing else is in the same GiB.
@@ -6164,11 +6352,11 @@ fn a_parent_without_memory_for_the_number_is_killed() {
         let parent = all.here();
         all.is_told(GETPID, 2);
         all.forks_like_glibc(child, 3, [PLACE, 0]);
-        all.0.push(Step::Call([EXIT_GROUP, 3, 0]));
+        all.ends();
         let begins = all.here();
         all.lends([VFORK[0], frames.into(), 0], parent, 2);
-        all.waits_for_one_that(2, SIGKILL);
-        // There may be no memory for this one either, once it begins.
+        // It doesn't get so far if memory runs out.
+        all.waits_for_a_good_one(2);
         all.waits(3, 3);
         all.waits_for_nobody();
         all.ends();
@@ -6191,34 +6379,37 @@ fn a_parent_without_memory_for_the_number_is_killed() {
         ];
         linux_program(Features::default(), &parts, AT + begins.0 * Step::LEN)
     };
-    alone("a_parent_without_memory_for_the_number_is_killed", || {
-        let (mut host, mut slow) = (short::<false>(), Slow::new(PAGE));
-        // A fork here takes five frames, and one more for each page that the heap has to buy for it. Which pages the heap has kept depends on
-        // whether the program before went on beside its child. So no slice may end, or the counts below aren't one run.
-        host.stop_the_clock();
-        let mut job = 0;
-        let mut ends_the_parent = |frames: &u32| {
-            job += 1;
-            launch_linux(&mut host, job, [0; 3], &lends(*frames));
-            slow.serve(&mut host, |_, _| ());
-            match slow.news.last() {
-                Some(&(of, News::Ended(how))) if of == job => News::Ended(how) == EXITED,
-                _ => panic!("with {frames} frames a child waits for ever"),
+    alone(
+        "a_parent_without_memory_for_the_number_ends_with_its_lender",
+        || {
+            let (mut host, mut slow) = (short::<false>(), Slow::new(PAGE));
+            // A fork here takes five frames, and one more for each page that the heap has to buy for it. Which pages the heap has kept depends on
+            // whether the program before went on beside its child. So no slice may end, or the counts below aren't one run.
+            host.stop_the_clock();
+            let mut job = 0;
+            let mut ends_the_parent = |frames: &u32| {
+                job += 1;
+                launch_linux(&mut host, job, [0; 3], &lends(*frames));
+                slow.serve(&mut host, |_, _| ());
+                match slow.news.last() {
+                    Some(&(of, News::Ended(end))) if of == job => end.how == How::OutOfMemory,
+                    _ => panic!("with {frames} frames a child waits for ever"),
+                }
+            };
+            // Twice, because the heap keeps a page that it had to buy for the first.
+            for round in 0..2 {
+                let found: Vec<_> = (0..MOST).filter(&mut ends_the_parent).collect();
+                let is_one_run = found.windows(2).all(|two| two[0] + 1 == two[1]);
+                let is_inside =
+                    !found.is_empty() && !found.contains(&0) && !found.contains(&(MOST - 1));
+                assert!(
+                    is_one_run && is_inside,
+                    "round {round}, with so many frames: {found:?}"
+                )
             }
-        };
-        // Twice, because the heap keeps a page that it had to buy for the first.
-        for round in 0..2 {
-            let found: Vec<_> = (0..MOST).filter(&mut ends_the_parent).collect();
-            let is_one_run = found.windows(2).all(|two| two[0] + 1 == two[1]);
-            let is_inside =
-                !found.is_empty() && !found.contains(&0) && !found.contains(&(MOST - 1));
-            assert!(
-                is_one_run && is_inside,
-                "round {round}, with so many frames: {found:?}"
-            )
-        }
-        stop(host)
-    })
+            stop(host)
+        },
+    )
 }
 /// There is no memory for a child, at each place where a fork needs some. `fork` says ENOMEM each time, and the program goes on.
 /// Nothing is left of the child that never was, its number included.
@@ -7189,6 +7380,7 @@ fn ppoll_with_nonzero_time_writes_it_back() {
         for (round, (what, call, writes)) in cases.into_iter().enumerate() {
             let mut all = Family::new();
             let child = all.here();
+            all.has_the_most();
             all.0.push(Step::Load(FAR));
             all.0.push(Step::Store(OWN, ready_fd));
             all.0.push(Step::Store(OWN + 16, 0));
@@ -7757,12 +7949,131 @@ fn image_operations_work_counts() {
 
         // [PieceOut, FrameOut, Copy, Request, WantedSoon]
         // Note: Copy counts user<->kernel copies (kernel-internal copies show only if they allocate).
-        // execve compares /exec against /other, so it includes loading the second program and its page faults.
+        // execve compares /exec against /other, so it includes loading the second program, its page faults,
+        // and the 3 PieceOut allocations that record `/proc/<pid>/exe` (last-step name, `way_to`, shared `Bytes`).
+        // One more of the pieces is the count of who has the new memory.
         assert_eq!(open_delta, [3, 0, 1, 0, 0], "open(+close) on image");
         assert_eq!(stat_delta, [2, 0, 2, 0, 0], "stat on image");
         assert_eq!(read_delta, [0, 0, 1, 0, 0], "read on image");
         assert_eq!(dir_delta, [0, 0, 15, 0, 0], "getdents64 on image");
-        assert_eq!(exec_delta, [16, 13, 11, 0, 0], "execve on image");
+        assert_eq!(exec_delta, [20, 13, 11, 0, 0], "execve on image");
+
+        stop(host)
+    })
+}
+
+/// `execve` through a symlink to a `#!` script must update `/proc/self/exe` to the interpreter's
+/// canonical path (not keep the previous executable's path).
+#[test]
+fn execve_updates_proc_self_exe() {
+    use carrick_ladder::hosted::{launch_in, linux_file as elf_bytes, with_a_fourth};
+    use carrick_linux::{About, Contents, Gid, Image, Mode, Packer, TreePath, Uid, WallTime};
+
+    const AT_FDCWD: u32 = (-100i32) as u32;
+    const EXECVE: u64 = 59;
+    const READLINKAT: u64 = 267;
+    const WRITE: u64 = 1;
+
+    const PATH_LINK: u32 = FAR as u32; // "/by_link\0"
+    const PATH_EXE: u32 = PATH_LINK + 16; // "/proc/self/exe\0"
+    const BUF: u32 = PATH_LINK + 64;
+
+    let mut data_page = vec![0u8; PAGE];
+    data_page[0..9].copy_from_slice(b"/by_link\0");
+    data_page[16..31].copy_from_slice(b"/proc/self/exe\0");
+
+    let build_elf = |steps: &[Step], begins: u64| {
+        let code = code(steps);
+        let parts = [
+            Part {
+                at: AT,
+                may: SegmentFlags::EXECUTE,
+                bytes: &code[..],
+                len: code.len().next_multiple_of(PAGE),
+            },
+            Part {
+                at: FAR,
+                may: SegmentFlags::WRITE,
+                bytes: &data_page[..],
+                len: PAGE,
+            },
+        ];
+        elf_bytes(&parts, AT + begins * Step::LEN)
+    };
+
+    // `/first`: execve("/by_link", NULL, NULL)
+    let mut first_prog = Family::new();
+    let first_begins = first_prog.here();
+    first_prog.asks([EXECVE, u64::from(PATH_LINK), 0], ().into());
+    first_prog.ends();
+    let first_elf = build_elf(&first_prog.0, first_begins.0);
+
+    // `/interp`: readlinkat(AT_FDCWD, "/proc/self/exe", BUF, 64), then write(1, BUF, 16)
+    let mut interp_prog = Family::new();
+    let interp_begins = interp_prog.here();
+    interp_prog.0.push(Step::Call([
+        READLINKAT,
+        with_a_third(AT_FDCWD, BUF),
+        with_a_fourth(PATH_EXE, 64),
+    ]));
+    interp_prog
+        .0
+        .push(Step::Call([WRITE, with_a_third(1, 16), u64::from(BUF)]));
+    interp_prog.ends();
+    let interp_elf = build_elf(&interp_prog.0, interp_begins.0);
+
+    alone("execve_updates_proc_self_exe", || {
+        let mut host = boot_linux(1);
+        let mut slow = Slow::new(1);
+
+        let mut packer = Packer::new();
+        let exec_about = About {
+            user: Uid(0),
+            group: Gid(0),
+            mode: Mode(0o755),
+            modified: WallTime(0),
+        };
+        let link_about = About {
+            mode: Mode(0o777),
+            ..exec_about
+        };
+        packer
+            .file(
+                &TreePath::new("/first").unwrap(),
+                exec_about,
+                Contents::Here(first_elf),
+            )
+            .unwrap();
+        packer
+            .file(
+                &TreePath::new("/interp").unwrap(),
+                exec_about,
+                Contents::Here(interp_elf),
+            )
+            .unwrap();
+        packer
+            .file(
+                &TreePath::new("/script").unwrap(),
+                exec_about,
+                Contents::Here(b"#!/interp\n".to_vec()),
+            )
+            .unwrap();
+        packer
+            .link(&TreePath::new("/by_link").unwrap(), link_about, b"/script")
+            .unwrap();
+
+        let img = Image::of(packer).expect("pack image");
+        let there = host.map_image(img.file());
+
+        let c = carrick_linux::Container::new(Image::of(Packer::new()).expect("empty"))
+            .command(["/first"]);
+        let spec = c.launch().expect("launch spec");
+        launch_in(&mut host, LINUX, Some(&there), 1, [0, 1, 0], &spec.payload);
+        slow.serve(&mut host, |_, _| ());
+        assert_eq!(slow.news.last(), Some(&(1, EXITED)), "job 1 exited 0");
+        let out = slow.closed.first().map(Vec::as_slice).unwrap_or(&[]);
+        let nul = out.iter().position(|&b| b == 0).unwrap_or(out.len());
+        assert_eq!(&out[..nul], b"/interp", "execve must update /proc/self/exe");
 
         stop(host)
     })

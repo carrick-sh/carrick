@@ -4,7 +4,8 @@
     reason = "a slot's partner is another thread touching the same space under LayoutLock::read"
 )]
 use crate::{
-    Counted, PageRef, Sys,
+    Counted, NoMemory, PageRef, Sys,
+    counts::Names,
     frames::{ListCount, Marked, bury_list},
     space::Settled,
 };
@@ -63,10 +64,10 @@ impl<S: Sys> List<S> {
     pub(crate) fn is_empty(&self) -> bool {
         self.slots().iter().all(|page| page.frame().is_none())
     }
-    /// How many pages of RAM it names. It looks at each place.
-    pub(crate) fn names_now(&self) -> Pages {
+    /// It looks at each place.
+    pub(crate) fn names_now(&self) -> Names {
         let all = self.slots().iter().inspect(|_| S::step());
-        Pages(all.filter(|page| page.holds_ram()).count())
+        all.fold(Names::NOTHING, |names, page| names.and(page.names()))
     }
     /// `None` while another space has it too.
     pub(crate) fn slots_mut(&mut self) -> Option<&mut [PageSlot<S>; SLOTS]> {
@@ -78,20 +79,23 @@ impl<S: Sys> List<S> {
     }
     /// The same list for one more space, which is why nobody may still have to look at any of its pages. From now on nobody may write to any of its pages but those that are everybody's, so
     /// every CPU has to forget that it could before the other space is used (PAGE).
-    pub(crate) fn share(list: &Settled<'_, S>) -> List<S> {
-        List::from_count(S::memory().frames.share_list(&list.list().count))
+    pub(crate) fn share(list: &Settled<'_, S>) -> Result<List<S>, NoMemory> {
+        let count = S::memory().frames.share_list(&list.list().count);
+        count.map(List::from_count)
     }
     /// The same list for one more space, only if another space still has it too (preserving any mark).
     /// Returns `None` if this space is now the sole owner, so the caller can settle left-behind pages first.
-    pub(crate) fn share_if_shared(list: &Settled<'_, S>) -> Option<List<S>> {
-        let count = S::memory().frames.share_list_if_shared(&list.list().count);
+    pub(crate) fn share_if_shared(list: &Settled<'_, S>) -> Result<Option<List<S>>, NoMemory> {
+        let count = S::memory()
+            .frames
+            .share_list_if_shared(&list.list().count)?;
         #[cfg(carrick_planted)]
         if count.is_none() && wrong!(AShareDropsOnMiss) {
             drop(List::<S>::from_count(ListCount::uncounted(
                 list.list().count.frame(),
             )));
         }
-        count.map(List::from_count)
+        Ok(count.map(List::from_count))
     }
     /// Notes on this list's frame word that a space left unmapped pages behind in it (#5045).
     /// Returns [`Marked::Alone`] if no other space has it any more, or [`Marked::Shared`] once marked while shared.
@@ -109,19 +113,23 @@ impl<S: Sys> List<S> {
     /// Names the pages that `old` has in these places, and counts each once more. Nothing was there in this one, and no other
     /// space has it.
     ///
-    /// Says how many of them are pages of RAM.
+    /// Says what it names there now. If one of them has as many owners as it may, those before it stay counted until this list goes.
     ///
     /// Bare: places in a list, as a range for a slice.
-    pub(crate) fn names(&mut self, old: &Settled<'_, S>, places: Range<usize>) -> Pages {
+    pub(crate) fn names(
+        &mut self,
+        old: &Settled<'_, S>,
+        places: Range<usize>,
+    ) -> Result<Names, NoMemory> {
         let theirs = old.list().slots().get(places.clone());
         let ours = self.slots_mut().and_then(|ours| ours.get_mut(places));
         let both = must(ours.zip(theirs), "PAGE: a new list is its space's own");
-        let mut all = Pages(0);
+        let mut all = Names::NOTHING;
         for (ours, theirs) in both.0.iter_mut().zip(both.1) {
-            *ours = theirs.share();
-            all.0 += usize::from(ours.holds_ram())
+            *ours = theirs.share()?;
+            all = all.and(ours.names())
         }
-        all
+        Ok(all)
     }
 }
 impl<S: Sys> Drop for List<S> {
@@ -308,10 +316,21 @@ impl<S: Sys> PageSlot<S> {
         word.frame()
             .filter(|_| word.kind() != SlotKind::Image || wrong!(AnImagePageIsCounted))
     }
-    /// Whether a frame comes back once nobody has it any more. An image's never does.
-    pub(crate) fn holds_ram(&self) -> bool {
+    /// The frame that comes back once nobody has it any more. An image's never does.
+    pub(crate) fn names(&self) -> Names {
         let word = self.word();
-        !word.is_empty() && (word.kind() != SlotKind::Image || wrong!(AnImagesPageIsHeld))
+        let one = Pages(1);
+        match word.kind() {
+            _ if word.is_empty() => Names::NOTHING,
+            SlotKind::Image if !wrong!(AnImagesPageIsHeld) => Names::NOTHING,
+            SlotKind::Everybodys if !wrong!(SharedMemoryCountsForEach) => Names {
+                shared: one,
+                ..Names::NOTHING
+            },
+            SlotKind::Image | SlotKind::Everybodys | SlotKind::Ram | SlotKind::Unused => {
+                Names::own(one)
+            }
+        }
     }
     /// It's shared memory: whoever has it may write there, and nobody ever copies it. So it doesn't matter who else has it, and
     /// a fork takes no right to it away.
@@ -328,37 +347,40 @@ impl<S: Sys> PageSlot<S> {
             && !wrong!(NobodyCounts)
     }
     /// A page that is everybody's, for one more. `None` if there is none yet.
-    pub(crate) fn for_one_more(&self) -> Option<Counted<S>> {
+    pub(crate) fn for_one_more(&self) -> Option<Result<Counted<S>, NoMemory>> {
         let frame = self.frame()?;
-        if !wrong!(ASecondHolderIsntCounted) {
-            S::memory().frames.share(frame)
+        if !wrong!(ASecondHolderIsntCounted)
+            && let Err(why) = S::memory().frames.share(frame)
+        {
+            return Some(Err(why));
         }
         // SAFETY: it was counted for this one just now.
-        Some(unsafe { Counted::from_frame(frame) })
+        Some(Ok(unsafe { Counted::from_frame(frame) }))
     }
-    /// This place of an object has the page from now on, and so has whoever gets the answer.
-    pub(crate) fn begins_with(&mut self, page: Counted<S>) -> PageRef<S> {
+    /// This place of an object has the page from now on, and so has whoever gets the answer. It stays there also if nobody else may
+    /// have it.
+    pub(crate) fn begins_with(&mut self, page: Counted<S>) -> Result<PageRef<S>, NoMemory> {
         let is_new = self.word().is_empty() || wrong!(TheSecondBringsItsOwn);
         check(is_new, "PAGE: an object has two pages for one place");
         if wrong!(AnObjectKeepsItsPages) {
-            S::memory().frames.share(page.frame())
+            S::memory().frames.share(page.frame())?
         }
         *self = PageSlot::new(PageRef::Everybodys(page));
-        PageRef::Everybodys(must(self.for_one_more(), "it's there now"))
+        must(self.for_one_more(), "it's there now").map(PageRef::Everybodys)
     }
     /// The same page for one more list. If it isn't everybody's, nobody may write there from now on. So every CPU has already
     /// forgotten that it could (PAGE): it did when this list was shared.
-    fn share(&self) -> PageSlot<S> {
+    fn share(&self) -> Result<PageSlot<S>, NoMemory> {
         let word = self.word();
         if let Some(frame) = self.counted()
             && !wrong!(ACopiedListCountsNothing)
         {
-            S::memory().frames.share(frame)
+            S::memory().frames.share(frame)?
         }
-        PageSlot {
+        Ok(PageSlot {
             word: AtomicU64::new(word.0),
             from: PhantomData,
-        }
+        })
     }
 }
 impl<S: Sys> Drop for PageSlot<S> {

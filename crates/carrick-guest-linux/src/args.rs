@@ -21,9 +21,10 @@ use carrick_arch::{Arch, PAGE, Pages, UserVa};
 use carrick_kernel::{Cx, Kill};
 use carrick_linux_abi::{
     Asked, ByteCount, ChildNews, ChildStack, ChildTid, ChosenTid, ChosenTids, CloneRecord,
-    CloneRecordLen, Cpu, CpuMask, Errno, ExitCode, Fd, FdRange, FromAnyArg, FromArg, FutexNumber,
-    Gives, InMemory, Iovec, Many, ParentTid, PollFd, Refusal, Rlimit, RseqArea, RseqCpus,
-    RseqPlace, SigInfo, ToGroup, WaitKind, WaitidBounds, WaitsFor, Word,
+    CloneRecordLen, Cpu, CpuMask, EpollRoom, Errno, Event, ExitCode, Fd, FdBits, FdRange, FdWord,
+    FromAnyArg, FromArg, FutexNumber, Gives, InMemory, Iovec, Many, ParentTid, PollFd, Refusal,
+    Rlimit, RseqArea, RseqCpus, RseqPlace, SetForPselect, SigInfo, SignalSet, ToGroup, WaitKind,
+    WaitidBounds, WaitsFor, Word,
 };
 use carrick_mem::{AccessError, Array, Space, Sys, Transfer, UserRange};
 use carrick_sync::{At, Current, Top};
@@ -324,6 +325,38 @@ impl Argument<2> for PollList {
         PollList { at, count }
     }
 }
+/// Where `epoll_wait` puts its events, and for how many a program has room.
+pub(crate) struct RoomForEvents<C> {
+    left: UserRange,
+    what: PhantomData<fn() -> C>,
+}
+impl<C: Cpu> RoomForEvents<C> {
+    /// The place of the next event. `None` if there is no more room.
+    pub(crate) fn next_place(&mut self) -> Option<UserRange> {
+        let (next, left) = self.left.split_at(size_of::<Event<C>>())?;
+        self.left = left;
+        Some(next)
+    }
+    /// The same room for a call that begins anew.
+    pub(crate) fn again(&self) -> Self {
+        let RoomForEvents { left, what } = *self;
+        RoomForEvents { left, what }
+    }
+}
+impl<C: Cpu> Argument<2> for RoomForEvents<C> {
+    /// Linux looks at how much room there is before it looks where. All of it together has to be an `int` too (record: `epoll-wait`, with 2^31 - 1
+    /// events).
+    type Read = Result<RoomForEvents<C>, Errno>;
+    fn read([at, room]: [Arg; 2]) -> Self::Read {
+        let events = u64::from(room.read::<EpollRoom>(Errno::EINVAL)?.count());
+        let len = events.saturating_mul(size_of::<Event<C>>() as u64);
+        if len > i32::MAX as u64 && !wrong!(RoomForAnyCountOfEvents) {
+            return Err(Errno::EINVAL);
+        }
+        let (left, what) = (at.range(len)?, PhantomData);
+        Ok(RoomForEvents { left, what })
+    }
+}
 /// `dup3`'s two descriptors. The same one twice is EINVAL, even if there can't be such a descriptor: `dup3(-1, -1, 0)`
 /// is EINVAL, and `dup3(-1, -2, 0)` is EBADF. `dup2` has no such rule.
 pub struct Dup3Fds {
@@ -411,6 +444,7 @@ pub(crate) struct CloneAsked {
     pub(crate) asked: Asked,
     pub(crate) stack: ChildStack,
     pub(crate) parent_tid: Place<ParentTid>,
+    pub(crate) pidfd: Place<FdWord>,
     pub(crate) child_tid: PlaceInTheChild<ChildTid>,
     pub(crate) tls: Arg,
 }
@@ -438,6 +472,7 @@ impl PlaceOfCloneRecord {
             asked,
             stack,
             parent_tid: left_in_memory(record.parent_tid).place(),
+            pidfd: left_in_memory(record.pidfd).place(),
             child_tid: PlaceInTheChild::read([left_in_memory(record.child_tid)]),
             tls: left_in_memory(record.tls),
         })
@@ -758,6 +793,17 @@ impl<T: Record> Place<T> {
     {
         give(cx, self.at, record)
     }
+    /// The same, for a sleep, which writes there at each stop of its process.
+    pub(crate) fn put_each_time<S: Sys>(
+        &self,
+        cx: &mut Cx<'_, S>,
+        record: T,
+    ) -> Result<(), NotCopied>
+    where
+        T: Gives,
+    {
+        give(cx, self.at, record)
+    }
     fn copy<S: Sys, R>(
         &self,
         cx: &mut Cx<'_, S>,
@@ -766,6 +812,13 @@ impl<T: Record> Place<T> {
         let range = self.whole()?;
         let done = copy(Transfer::new(&cx.space, range), &mut cx.at, &cx.me);
         done.map_err(|why| not_copied(cx, why))
+    }
+}
+impl Place<ParentTid> {
+    /// `clone` has one place for that number and for a descriptor, and no call asks for both.
+    pub(crate) fn for_a_descriptor(&self) -> Place<FdWord> {
+        let (at, what) = (self.at, PhantomData);
+        Place { at, what }
     }
 }
 impl<T> Place<T> {
@@ -1023,6 +1076,45 @@ pub(crate) fn tell_what_poll_found<S: Sys>(
     }
     Ok(())
 }
+/// All of a list, back to where it came from.
+pub(crate) fn tell_all<S: Sys, T: Gives>(
+    cx: &mut Cx<'_, S>,
+    range: UserRange,
+    all: &[T],
+) -> Result<(), Early> {
+    let mut rest = range;
+    for one in all {
+        let (this, later) = must(
+            rest.split_at(size_of::<T>()),
+            "the list is as long as it was",
+        );
+        give_in_range(cx, this, *one)?;
+        rest = later
+    }
+    Ok(())
+}
+impl Place<FdBits> {
+    /// So many of these, one behind the other: a set of descriptors for select(2).
+    ///
+    /// Bare: a count of records.
+    pub(crate) fn so_many(self, count: usize) -> Result<UserRange, Errno> {
+        let len = count.checked_mul(size_of::<FdBits>());
+        (self.at.zip(len))
+            .and_then(|(at, len)| range(at.get(), len))
+            .ok_or(Errno::EFAULT)
+    }
+}
+/// The signals that `pselect6` holds back. Nobody looks at their length if there are none.
+pub(crate) fn held_back_by<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    SetForPselect { at, len }: SetForPselect,
+) -> Result<Option<SignalSet>, Early> {
+    if at == Word::ZERO {
+        return Ok(None);
+    }
+    left_in_memory(len).length_of::<SignalSet>()?;
+    Ok(Some(left_in_memory(at).place::<SignalSet>().get(cx)?))
+}
 /// Where a record has come from, and where it goes once the call has changed it. It can't be read, because it has been.
 pub struct PlaceToPut<T>(Place<T>);
 impl<T: Gives> PlaceToPut<T> {
@@ -1192,6 +1284,9 @@ impl Arg {
         };
         let count = count.read::<Many>(Errno::EINVAL)?;
         let count = count.up_to(may_be_open).ok_or(Errno::EINVAL)?;
+        if count.is_none() && wrong!(NoListIsAnywhere) {
+            return Arg(0).range(0);
+        }
         self.range(count.bytes_of::<PollFd>() as u64)
     }
     /// Some calls want to hear how long a record is, and answer EINVAL to any other length than ours.

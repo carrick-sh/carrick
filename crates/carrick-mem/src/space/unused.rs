@@ -115,7 +115,7 @@ impl<S: Sys> Memory<S> {
         if !some_are_left || wrong!(NobodyLooksForUnusedPages) {
             return Looked::AllAreUsed(seen);
         }
-        S::with_me(|me, _| self.goes_over_all(at, me, seen)).unwrap_or(Looked::IsKilled)
+        S::with_me(|me| self.goes_over_all(at, me, seen)).unwrap_or(Looked::IsKilled)
     }
     fn goes_over_all(
         &self,
@@ -251,19 +251,19 @@ impl<S: Sys> Space<S> {
             if zeros.contains(&true) {
                 self.nobody_reaches(at, layout, pages, &zeros);
                 // From here on only we can reach them.
-                let mut held = Pages(0);
+                let mut held = Names::NOTHING;
                 let places = layout.front.slots_mut(pages).iter_mut().zip(&zeros);
                 for (slot, _) in places.filter(|(_, zeros)| **zeros) {
                     let is_still = slot.frame().is_some_and(is_zeros::<S>);
                     if is_still || wrong!(OnlyTheFirstLookCounts) {
+                        held = held.and(slot.names());
                         *slot = PageSlot::empty();
-                        held.0 += 1;
                         dropped = true;
                     } else {
                         slot.is_used()
                     }
                 }
-                gone.0 += held.0;
+                gone.0 += held.own.0;
                 layout.front.lost(nr, held)
             }
         }
@@ -322,7 +322,7 @@ impl<S: Sys> Space<S> {
             }
         }
         let frames = &S::memory().frames;
-        let (mut gone, mut held) = (Pages(0), Pages(0));
+        let (mut gone, mut held) = (Pages(0), Names::NOTHING);
         let mut dropped = false;
         for (slot, &is_mapped) in layout.front.slots_mut(pages).iter_mut().zip(&mapped) {
             if is_mapped && !wrong!(ALeftBehindScanIgnoresMappings) {
@@ -341,8 +341,8 @@ impl<S: Sys> Space<S> {
             } else {
                 work += 1;
             }
+            held = held.and(slot.names());
             *slot = PageSlot::empty();
-            held.0 += 1;
             dropped = true;
         }
         layout.front.lost(nr, held);
@@ -409,10 +409,10 @@ fn is_zeros<S: Sys>(frame: Frame) -> bool {
 
 impl<S: Sys> Block<S> {
     pub(super) fn new(list: List<S>) -> Block<S> {
-        Block::with(list, Pages(0))
+        Block::with(list, Names::NOTHING)
     }
-    /// The list names so many pages.
-    pub(super) fn with(list: List<S>, names: Pages) -> Block<S> {
+    /// The list names these.
+    pub(super) fn with(list: List<S>, names: Names) -> Block<S> {
         Block {
             list,
             is_open: false,
@@ -421,23 +421,24 @@ impl<S: Sys> Block<S> {
             names: InAList::has(names),
         }
     }
-    /// How many pages of RAM its list names, if nobody has to look.
-    pub(super) fn known(&self) -> Option<Pages> {
+    /// What its list names, if nobody has to look.
+    pub(super) fn known(&self) -> Option<Names> {
         self.names.known().filter(|_| !self.is_open)
     }
-    pub(super) fn names_now(&self) -> Pages {
+    pub(super) fn names_now(&self) -> Names {
         self.known().unwrap_or_else(|| self.list.names_now())
     }
     /// With the list's own frame.
-    pub(super) fn holds(&self) -> Pages {
-        Pages(self.names_now().0 + usize::from(!wrong!(AListsFrameIsntHeld)))
+    pub(super) fn holds(&self) -> Names {
+        let its = Pages(usize::from(!wrong!(AListsFrameIsntHeld)));
+        self.names_now().and(Names::own(its))
     }
     /// Shares a block that has `left_behind` bits only if another space still has its list too (preserving `MARKED`
     /// and copying `left_behind`). Returns `None` if this space is now alone so the fork settles `left_behind` first.
-    pub(super) fn share_if_shared(&self) -> Option<Block<S>> {
+    pub(super) fn share_if_shared(&self) -> Result<Option<Block<S>>, NoMemory> {
         let settled = must(self.settled(), TWO_OWNERS);
         let list = List::share_if_shared(&settled)?;
-        Some(Block {
+        Ok(list.map(|list| Block {
             list,
             names: InAList::has(self.names_now()),
             is_open: false,
@@ -447,7 +448,7 @@ impl<S: Sys> Block<S> {
             } else {
                 self.left_behind
             },
-        })
+        }))
     }
     /// Bare: which of the turns of a block.
     pub(super) fn has_unused(&mut self, turn: usize) {
@@ -539,8 +540,8 @@ impl<S: Sys> Front<S> {
     fn has_left_behind_at(&self, nr: BlockNr, turn: usize) -> bool {
         must(self.blocks.get(&nr), NO_SLOT).left_behind & 1 << turn != 0
     }
-    /// So many pages of RAM have left the list of this block.
-    fn lost(&mut self, nr: BlockNr, held: Pages) {
+    /// These have left the list of this block.
+    fn lost(&mut self, nr: BlockNr, held: Names) {
         must(self.blocks.get(&nr), NO_SLOT).names.forgets();
         self.named.fewer(held)
     }

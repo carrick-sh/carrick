@@ -1,7 +1,7 @@
 {
   "program": "memory_of_a_call",
   "arch": "aarch64",
-  "program_sha256": "5c320a215fc95561efedc0da61e437564c8566ba5f4764a108f3c8f618e88ba7",
+  "program_sha256": "bea0c22202da54de3ed75d644e70fbf8960817cbbd640876fd28ed605fef00dc",
   "kernel": "7.0.0-1020-azure",
   "taken": {
     "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
@@ -18,7 +18,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "e78230b8afe0e1e85ae5a717622d0f14278a046bbda948dbfb55f197bd38df54",
+    "by_sha256": "5c5c68f5075138172be544bb7e719dbc865de4379dc54451db696ee23b7ac3e2",
     "noticed": [
       29,
       57,

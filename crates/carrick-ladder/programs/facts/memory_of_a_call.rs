@@ -13,7 +13,7 @@ pub const PROGRAM: Program = Program::manual(
             ..Facts::of(Case::plain("memory_of_a_call"))
         },
         Facts {
-            due: Due::With(Slice(5)),
+            due: Due::AlreadyIn(Slice(5)),
             after: After::ends(
                 &[exits(0), exits(1)],
                 "it says what `wait4` has answered, and goes on",

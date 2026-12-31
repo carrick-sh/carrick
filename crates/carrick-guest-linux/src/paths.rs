@@ -6,7 +6,7 @@
 //! **No program leaves its root.** `..` stays there, and a link that begins with a slash begins there. Whoever adds another
 //! way to get at a folder, such as `/proc/self/root` or a mount, has to think of it.
 use crate::{
-    Text, attributes,
+    Text, arguments, attributes,
     descriptors::{OpenFile, What},
     exec,
     linux::{Early, LinuxThread},
@@ -17,11 +17,11 @@ use crate::{
 use carrick_files::{Attr, BadName, FileEnd, Kind, Name, Writable};
 use carrick_kernel::Cx;
 pub(crate) use carrick_linux_abi::Wanted;
-use carrick_linux_abi::{Errno, FileKind, LONGEST_PATH, Mode, RelativeTo};
-use carrick_mem::{Array, Bytes, NoMemory, Ref, Sys, TakeError};
-use carrick_sync::{At, Killed, Law, Level, Locked, ObjectL, Top};
+use carrick_linux_abi::{Errno, FileKind, LONGEST_PATH, Mode, RelativeTo, Umask};
+use carrick_mem::{Array, Bytes, NoMemory, Pool, Pooled, Ref, Sys, TakeError};
+use carrick_sync::{At, Drain, Killed, Law, Level, Locked, ObjectL, Top};
 use carrick_wire::{must, stop, wrong};
-use core::ffi::CStr;
+use core::{ffi::CStr, mem::replace};
 
 /// The path that a program gave: 1 to 4095 bytes, and then its zero.
 pub(crate) struct Path<S: Sys>(Array<u8, S>);
@@ -220,9 +220,16 @@ pub(crate) fn place_of<S: Sys>(file: &OpenFile<S>) -> Option<Place<S>> {
     match file.what() {
         What::Folder(..) if wrong!(OnlyAPlaceIsAFolder) => None,
         What::File(place, _) | What::Folder(place, _) | What::Place(place) => Some(place.clone()),
-        What::Null(_) | What::Input(_) | What::Output(_) | What::Reading(_) | What::Writing(_) => {
-            None
-        }
+        What::Null(_)
+        | What::Input(_)
+        | What::Output(_)
+        | What::Reading(_)
+        | What::Writing(_)
+        | What::Counter(_)
+        | What::Timer(_)
+        | What::Set(_)
+        | What::Somebody(_)
+        | What::Signals(_) => None,
     }
 }
 /// What a mistake with a file is for a program. `other_kind` is what this call says of a node that is of another kind.
@@ -239,7 +246,15 @@ pub(crate) fn early<S: Sys>(
         FileEnd::OtherKind => other_kind.into(),
         FileEnd::Gone => Errno::ESRCH.into(),
         FileEnd::Perm => Errno::EPERM.into(),
+        FileEnd::Denied => Errno::EACCES.into(),
+        FileEnd::TooLong => Errno::ENAMETOOLONG.into(),
     }
+}
+
+/// Recorded parent folder and final component name from a walk, used to build `/proc/<pid>/exe`.
+struct LastStep<S: Sys> {
+    parent: Place<S>,
+    name: Bytes<S>,
 }
 
 /// From name to name. It begins at a location, so whoever starts a program can use it before there is a thread.
@@ -251,6 +266,103 @@ pub(crate) fn walk<S: Sys>(
     from: Location<S>,
     path: &Path<S>,
     last: Last,
+) -> Result<Found<S>, WalkEnd> {
+    walk_inner(by, mounts, from, path, last, None)
+}
+
+/// Like [`walk`], also writing the canonical absolute path of the found file (without a NUL byte)
+/// into `exe` for `/proc/<pid>/exe`. A path longer than `PATH_MAX` (4,096 bytes) is recorded as
+/// [`ExePath::TooLong`] so `execve` still succeeds and only `readlink` reports `ENAMETOOLONG`.
+#[inline(never)]
+pub(crate) fn walk_way<S: Sys>(
+    by: &mut impl Loader<S>,
+    mounts: &Mounts<S>,
+    from: Location<S>,
+    path: &Path<S>,
+    last: Last,
+    exe: &mut Option<crate::about::ExePath<S>>,
+) -> Result<Found<S>, WalkEnd> {
+    let root = from.root.clone();
+    let mut step = None;
+    let found = walk_inner(by, mounts, from, path, last, Some(&mut step))?;
+    if found.there.is_some()
+        && let Some(step) = step
+    {
+        *exe = Some(build_way(by, mounts, root, step)?);
+    }
+    Ok(found)
+}
+
+#[inline(never)]
+fn build_way<S: Sys>(
+    by: &mut impl Loader<S>,
+    mounts: &Mounts<S>,
+    root: Place<S>,
+    LastStep { parent, name }: LastStep<S>,
+) -> Result<crate::about::ExePath<S>, WalkEnd> {
+    let mut full = match way_to(
+        by,
+        mounts,
+        Location {
+            root,
+            folder: parent,
+        },
+    ) {
+        Ok(full) => full,
+        Err(WalkEnd::Refused(Errno::ENAMETOOLONG)) if !wrong!(ExecFailsOnLongExePath) => {
+            return Ok(crate::about::ExePath::TooLong);
+        }
+        Err(why) => return Err(why),
+    };
+    // `way_to` ends with a NUL byte; strip it before appending the file name.
+    let _ = full.pop();
+    let needs_slash = full.last() != Some(&b'/');
+    let final_len = full
+        .len()
+        .saturating_add(usize::from(needs_slash))
+        .saturating_add(name.len());
+    // Include the NUL terminator in the PATH_MAX check, matching `way_to` / Linux.
+    if final_len.saturating_add(1) > LONGEST_PATH {
+        if wrong!(ExecFailsOnLongExePath) {
+            return Err(Errno::ENAMETOOLONG.into());
+        }
+        return Ok(crate::about::ExePath::TooLong);
+    }
+    if needs_slash {
+        by.with(|at, _| full.reserve(at, 1))?;
+        must(full.push(b'/').ok(), "room reserved");
+    }
+    by.with(|at, _| full.reserve(at, name.len()))?;
+    for &byte in &*name {
+        must(full.push(byte).ok(), "room reserved");
+    }
+    Ok(crate::about::ExePath::Path(
+        by.with(|at, _| Bytes::from_array(full).share(at))?,
+    ))
+}
+
+#[inline(never)]
+fn record_last_step<S: Sys>(
+    by: &mut impl Loader<S>,
+    slot: &mut Option<LastStep<S>>,
+    parent: &Place<S>,
+    name: Name<'_>,
+) -> Result<(), WalkEnd> {
+    let saved = by.with(|at, _| Bytes::new(at, name.bytes()))?;
+    *slot = Some(LastStep {
+        parent: parent.clone(),
+        name: saved,
+    });
+    Ok(())
+}
+
+fn walk_inner<S: Sys>(
+    by: &mut impl Loader<S>,
+    mounts: &Mounts<S>,
+    from: Location<S>,
+    path: &Path<S>,
+    last: Last,
+    step: Option<&mut Option<LastStep<S>>>,
 ) -> Result<Found<S>, WalkEnd> {
     let Location { root, folder } = from;
     let place = if path.is_absolute() {
@@ -267,6 +379,7 @@ pub(crate) fn walk<S: Sys>(
         last,
         links: 0,
         wants: Wants::Anything,
+        step,
     };
     by.with(|at, _| walk.goes_by(at, Words::Path(path)))?;
     let end = walk.goes_on(by)?;
@@ -303,6 +416,7 @@ struct Walk<'p, 'm, S: Sys> {
     links: u32,
     /// What the text said whose end is the end of the way.
     wants: Wants,
+    step: Option<&'m mut Option<LastStep<S>>>,
 }
 /// What is left of a text.
 struct Left<'p, S: Sys> {
@@ -423,6 +537,9 @@ impl<'p, S: Sys> Walk<'p, '_, S> {
                     self.passes(behind);
                     return Ok(One::End(End::Nothing));
                 }
+                if is_last && let Some(slot) = self.step.as_deref_mut() {
+                    record_last_step(by, slot, &self.here.place, name)?;
+                }
                 place
             }
         };
@@ -474,7 +591,19 @@ impl<'p, S: Sys> Walk<'p, '_, S> {
         if wrong!(ALinksSlashIsForgotten) {
             self.wants = Wants::Anything
         }
-        let way = link.target_by(by)?;
+        let way = link.target_by(by).map_err(|why| match why {
+            FileEnd::Gone => WalkEnd::Refused(Errno::ENOENT),
+            FileEnd::Denied => WalkEnd::Refused(Errno::EACCES),
+            FileEnd::TooLong => WalkEnd::Refused(Errno::ENAMETOOLONG),
+            other @ (FileEnd::Ended(_)
+            | FileEnd::NoMemory
+            | FileEnd::Damaged
+            | FileEnd::OtherKind
+            | FileEnd::Perm) => WalkEnd::File(other),
+        })?;
+        if let Some(slot) = self.step.as_deref_mut() {
+            *slot = None;
+        }
         if way.starts_with(b"/") {
             let mut root = self.root.clone();
             if wrong!(AnAbsoluteLinkLeaves) {
@@ -541,42 +670,97 @@ impl<S: Sys> Clone for Location<S> {
         Location { root, folder }
     }
 }
-impl<S: Sys> Law for Location<S> {
-    /// The folder is in the root. Whoever sets one has just come from there.
+/// Where a process is, and what it takes off the rights of a new file: chdir(2) and umask(2). Real Linux keeps the two together, and two processes
+/// may have one of these: `CLONE_FS`. It's theirs then for as long as either of them lives, also after an `execve` *(record: `clone-folder`)*.
+pub(crate) struct Stand<S: Sys>(Locked<Now<S>, ObjectL, S>);
+struct Now<S: Sys> {
+    location: Location<S>,
+    mask: Umask,
+}
+impl<S: Sys> Law for Now<S> {
+    /// The folder is in the root. Whoever sets one has just come from there. And any mask will do.
     fn settle<L: Level>(&mut self, _: &mut At<'_, L>) {}
 }
-/// Where a process is: chdir(2), and the container's mount table.
+impl<S: Sys> Pooled for Stand<S> {
+    fn last(&mut self, _: &mut At<'_, Drain>) {}
+}
+/// Whose folder and umask a child has.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Stands {
+    /// Its own, which begin as its parent's are now.
+    ByItself,
+    /// Its parent's, from now on: `CLONE_FS`.
+    WithItsParent,
+}
+/// Where a process stands, and the container's mount table.
 pub(crate) struct OfProcess<S: Sys> {
     mounts: Ref<Mounts<S>>,
-    location: Locked<Location<S>, ObjectL, S>,
+    stand: Ref<Stand<S>>,
 }
 impl<S: Sys> OfProcess<S> {
-    /// In the root of the mount table.
-    pub(crate) fn new(mounts: Ref<Mounts<S>>) -> OfProcess<S> {
+    /// In the root of the mount table, with the usual umask.
+    pub(crate) fn new(
+        at: &mut At<'_, Top>,
+        pool: &'static Pool<Stand<S>>,
+        mounts: Ref<Mounts<S>>,
+    ) -> Result<OfProcess<S>, TakeError> {
         let root = mounts.root();
         let folder = root.clone();
-        OfProcess {
-            mounts,
-            location: Locked::new(Location { root, folder }),
-        }
+        let now = Now {
+            location: Location { root, folder },
+            mask: Umask::USUAL,
+        };
+        let stand = Ref::new(at, pool, Stand(Locked::new(now)))?;
+        Ok(OfProcess { mounts, stand })
     }
-    /// For a child: fork(2). Shares the mount table and goes its own ways from then on.
-    pub(crate) fn copy<H: Level>(&self, at: &mut At<'_, H>) -> OfProcess<S> {
-        OfProcess {
-            mounts: self.mounts.clone(),
-            location: Locked::new(self.now(at)),
-        }
+    /// For a child: fork(2) and clone(2). It has the mount table with its parent.
+    pub(crate) fn copy(
+        &self,
+        at: &mut At<'_, Top>,
+        pool: &'static Pool<Stand<S>>,
+        stands: Stands,
+    ) -> Result<OfProcess<S>, TakeError> {
+        let mounts = self.mounts.clone();
+        let stand = match stands {
+            Stands::WithItsParent if !wrong!(CloneFsIsForgotten) => self.stand.clone(),
+            Stands::ByItself if wrong!(EveryChildStandsWithItsParent) => self.stand.clone(),
+            Stands::WithItsParent | Stands::ByItself => {
+                let mut now = self.stand.0.with(at, |now, _| Now {
+                    location: now.location.clone(),
+                    mask: now.mask,
+                });
+                if wrong!(AChildHasTheUsualMask) {
+                    now.mask = Umask::USUAL
+                }
+                Ref::new(at, pool, Stand(Locked::new(now)))?
+            }
+        };
+        Ok(OfProcess { mounts, stand })
     }
     pub(crate) fn mounts(&self) -> &Mounts<S> {
         &self.mounts
     }
     /// Both in one hold, so nobody gets the root of one moment and the folder of another.
     pub(crate) fn now<H: Level>(&self, at: &mut At<'_, H>) -> Location<S> {
-        self.location.with(at, |now, _| now.clone())
+        self.stand.0.with(at, |now, _| now.location.clone())
     }
     pub(crate) fn goes_to<H: Level>(&self, at: &mut At<'_, H>, folder: Place<S>) {
-        self.location.with(at, |now, _| now.folder = folder)
+        // The old one goes once the lock is open.
+        let _old = (self.stand.0).with(at, |now, _| replace(&mut now.location.folder, folder));
     }
+}
+arguments! {
+    pub(crate) struct UmaskArgs { mask: Umask }
+}
+/// umask(2). It answers the mask from before.
+pub(crate) fn umask<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    args: UmaskArgs,
+) -> Result<Umask, Early> {
+    let new = args.mask.read();
+    let stand = &me.process.paths.stand;
+    Ok((stand.0).with(&mut cx.at, |now, _| replace(&mut now.mask, new)))
 }
 
 /// The names from the root down to where a process is, with a `/` in front of each and a zero at the end: getcwd(2).
@@ -603,7 +787,9 @@ pub(crate) fn way_to<S: Sys>(
         | FileEnd::NoMemory
         | FileEnd::Damaged
         | FileEnd::OtherKind
-        | FileEnd::Perm) => WalkEnd::File(other),
+        | FileEnd::Perm
+        | FileEnd::Denied
+        | FileEnd::TooLong) => WalkEnd::File(other),
     })?;
     // It climbs from folder to folder, so this grows from the end to the front.
     let (mut here, mut way) = (folder, Array::new());
@@ -615,7 +801,9 @@ pub(crate) fn way_to<S: Sys>(
             | FileEnd::NoMemory
             | FileEnd::Damaged
             | FileEnd::OtherKind
-            | FileEnd::Perm) => WalkEnd::File(other),
+            | FileEnd::Perm
+            | FileEnd::Denied
+            | FileEnd::TooLong) => WalkEnd::File(other),
         })?;
         let Some(Called { above, name }) = above else {
             break;

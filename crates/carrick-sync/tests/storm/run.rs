@@ -132,6 +132,7 @@ unsafe impl<const SHIPS: bool> Platform for Os<SHIPS> {
     }
     /// Somebody ticks every clock all the time.
     fn time_was_set(_: &Timers<Self>, _: AlarmIs) {}
+    fn pauses_in_a_wait(_: &mut At<'_, ChangeL>) {}
     fn try_again(tries: u32) -> bool {
         std::hint::spin_loop();
         tries < 50
@@ -473,7 +474,7 @@ impl<const SHIPS: bool> World<SHIPS> {
         let now = self.time.fetch_add(1, SeqCst) + 1;
         let next = self.clocks[cpu].tick(at, Ticks(now));
         assert!(
-            next.is_none_or(|n| n > Ticks(now)),
+            !matches!(next, NextTime::At(n) if n <= Ticks(now)),
             "a deadline was passed over"
         )
     }

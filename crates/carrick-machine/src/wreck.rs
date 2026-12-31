@@ -51,12 +51,25 @@ pub struct Wreck {
     pub registers: Vec<(CpuId, RegisterFile)>,
     /// If somebody gave up on it: what everybody waited for at that moment.
     pub stood: Option<Stand>,
+    /// The machine ended without these: whoever ended it had no more time for them. Each one's thread is in the host's kernel, and nobody
+    /// can call it back from there. It may wait for a disk that doesn't answer.
+    ///
+    /// None of them runs anything of the guest any more. But until the host lets go, the threads of all CPUs stay, and so do the machine's
+    /// memory and its place at the hypervisor.
+    pub left_behind: Vec<CpuId>,
 }
 impl fmt::Display for Wreck {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.why)?;
         for crash in &self.crashes {
             write!(f, "\n{crash}")?;
+        }
+        for cpu in &self.left_behind {
+            write!(
+                f,
+                "\ncpu {} hasn't left: its thread is still in the host, and until it comes back the machine keeps its memory",
+                cpu.0
+            )?;
         }
         if let Some(stood) = &self.stood {
             write!(f, "\n{stood}")?;

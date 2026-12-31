@@ -1,6 +1,6 @@
 //! The programs of slices that aren't done, on carrick, each in the image that its record was taken in: `src/early.rs`.
 //!
-//! What runs as on Linux is in [`RUN_ALREADY`], whatever its slice, and has to stay so, without a call that carrick doesn't know. Of slices 3 and 4,
+//! What runs as on Linux is in [`RUN_ALREADY`], whatever its slice, and has to stay so, without a call that carrick doesn't know. Of slices 3 to 5,
 //! everything else runs here too, and has to differ, and only because carrick was asked for
 //! something that nobody has written yet. So whoever writes that moves the case, and a case that differs for another reason is a
 //! mistake of ours.
@@ -18,14 +18,14 @@ use carrick_ladder::{
     native::{Conversation, Linux, NativeRecord, RunDigest, compare_run, early_record_of},
     packed::ForCarrick,
     programs::{Case, Input, TargetArch},
-    run::status,
+    run::{ANSWERS, gives_up, status},
 };
 use carrick_wire::Count;
 use std::{
     io::Read,
     sync::{LazyLock, mpsc::channel},
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 /// It checks its own laws.
@@ -35,14 +35,27 @@ const LIMIT: HangLimit = HangLimit::secs(300);
 /// Far longer than a machine takes to start, or one round of `restarts`. A case of its own has [`hangs_after`].
 const HANGS: Duration = Duration::from_secs(60);
 
+/// The wall clock that the machine follows.
+#[derive(Clone, Copy)]
+enum HostClock {
+    AsItIs,
+    /// It gains 5 ms a second, as if somebody corrected it all the time. So the machine leads a correction in every other second, and a program's
+    /// steady clock hears nothing of it.
+    Gains,
+}
 /// A whole machine for this case: what it has said, and what the kernel has counted. Or what went wrong.
 fn alone_in_a_machine(
     cpus: u32,
     image: &ForCarrick,
     case: &Case,
+    clock: HostClock,
 ) -> Result<(Output, Counts), String> {
     let kernel = System::from_kernel_file(KERNEL.clone());
-    let machine = Machine::builder(kernel).cpus(cpus).memory(256 << 20);
+    let mut machine = Machine::builder(kernel).cpus(cpus).memory(256 << 20);
+    if let HostClock::Gains = clock {
+        let (begins, since) = (SystemTime::now(), Instant::now());
+        machine = machine.wall_clock(move || begins + since.elapsed().mul_f64(1.005))
+    }
     let machine = machine.start(HANGS).expect("a machine");
     let mut launch = image.launch(case);
     if case.input == Input::Letters {
@@ -62,14 +75,17 @@ fn alone_in_a_machine(
     let (tell, ended) = channel();
     let waits = thread::spawn(move || tell.send(running.wait_with_output()));
     let Ok(output) = ended.recv_timeout(hangs_after(case, RunsOn::HERE)) else {
-        return Err(format!("it hasn't ended\n{}", machine.give_up()));
+        return Err(format!(
+            "it hasn't ended\n{}",
+            machine.give_up(ANSWERS.time())
+        ));
     };
     waits.join().expect("it has told us").expect("we listen");
-    let mut output = output.expect("it runs");
+    let mut output = output.map_err(|why| gives_up(&why))?;
     if let Some(talk) = talk {
         output.stdout.bytes = talk.join().expect("it listens").expect("a pipe");
     }
-    let counts = machine.shutdown_counted(Duration::ZERO);
+    let counts = machine.shutdown_counted(Duration::ZERO, ANSWERS.time());
     Ok((output, counts.expect("every CPU halts")))
 }
 /// How many frames, pieces of the heap and kernel stacks are still out in the end.
@@ -88,8 +104,9 @@ fn looks_at(
     image: &ForCarrick,
     case: &Case,
     linux: &NativeRecord,
+    clock: HostClock,
 ) -> Result<(), String> {
-    let (output, counts) = alone_in_a_machine(cpus, image, case)?;
+    let (output, counts) = alone_in_a_machine(cpus, image, case, clock)?;
     let (out, err) = (&output.stdout.bytes, &output.stderr.bytes);
     let here = RunDigest::of(status(output.end), out, err);
     let same = compare_run(linux, &linux.kernel, &here);
@@ -106,7 +123,7 @@ fn looks_at(
     )
 }
 /// Each of these in its image.
-fn all_of(which: impl FnOnce(TargetArch) -> Vec<&'static Case> + Send + 'static) {
+fn all_of(clock: HostClock, which: impl FnOnce(TargetArch) -> Vec<&'static Case> + Send + 'static) {
     // A build that waits for another one isn't what the test is timed for.
     LazyLock::force(&KERNEL);
     carrick_bare::alone(LIMIT, move || {
@@ -132,7 +149,7 @@ fn all_of(which: impl FnOnce(TargetArch) -> Vec<&'static Case> + Send + 'static)
                     &[2]
                 };
                 for cpus in cpus {
-                    if let Err(why) = looks_at(*cpus, &image, case, &linux) {
+                    if let Err(why) = looks_at(*cpus, &image, case, &linux, clock) {
                         wrong.push(format!("{}: {why}", case.name))
                     }
                 }
@@ -144,7 +161,19 @@ fn all_of(which: impl FnOnce(TargetArch) -> Vec<&'static Case> + Send + 'static)
 
 #[test]
 fn cases_that_run_already() {
-    all_of(|arch| named::asked(named::run_already(arch)))
+    all_of(HostClock::AsItIs, |arch| {
+        named::asked(named::run_already(arch))
+    })
+}
+/// A sleep until a time of the wall clock ends when that clock shows it. While the host's clock is corrected that is sooner or later than by a
+/// steady one, and whoever measures it by that one takes it for a sleep that was too short (#5744).
+#[test]
+fn a_sleep_by_the_wall_clock_goes_by_that_one() {
+    all_of(HostClock::Gains, |arch| {
+        let all = named::run_already(arch).into_iter();
+        all.filter(|case| case.name == "stopmatrix-clocks")
+            .collect()
+    })
 }
 /// `restarts` so many times, one after the other in one machine, on each number of CPUs. Its threads add to the numbers of their CPUs
 /// without a lock, and one addition that is missing or too much in any round is a sequence that wasn't left as it should.
@@ -176,7 +205,7 @@ fn restarts_is_right(rounds: u32) {
                 let Ok(output) = ended.recv_timeout(HANGS) else {
                     panic!(
                         "round {round} on {cpus} CPUs hasn't ended\n{}",
-                        machine.give_up()
+                        machine.give_up(ANSWERS.time())
                     )
                 };
                 waits.join().expect("it has told us").expect("we listen");
@@ -194,7 +223,7 @@ fn restarts_is_right(rounds: u32) {
                 "{rounds} of {rounds} rounds on {cpus} CPUs are as on Linux, in {:.1?}",
                 begin.elapsed()
             );
-            let counts = machine.shutdown_counted(Duration::ZERO);
+            let counts = machine.shutdown_counted(Duration::ZERO, ANSWERS.time());
             assert_eq!(
                 left(&counts.expect("every CPU halts")),
                 [0; 3],
@@ -221,5 +250,7 @@ fn restarts_is_right_a_thousand_times() {
 #[test]
 #[ignore = "it may ask a registry on the internet"]
 fn programs_of_an_official_image() {
-    all_of(|arch| named::run_in(arch, |image| matches!(image, Image::Official(_))))
+    all_of(HostClock::AsItIs, |arch| {
+        named::run_in(arch, |image| matches!(image, Image::Official(_)))
+    })
 }

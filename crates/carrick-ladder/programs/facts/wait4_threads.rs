@@ -82,7 +82,11 @@ pub const PROGRAM: Program = Program::manual(
             })
         },
         Facts {
-            due: Due::With(Slice(5)),
+            due: Due::Later {
+                slice: Slice(5),
+                until: Until::AProgramNeedsIt,
+                why: "it asks for `CLONE_PARENT` (#5694), and no C library starts a program with that",
+            },
             after: After::ends(
                 &[exits(0), exits(1)],
                 "it only looks who hears of a child, and not how that has ended",

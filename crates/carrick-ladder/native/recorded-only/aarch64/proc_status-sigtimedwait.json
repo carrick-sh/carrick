@@ -1,0 +1,42 @@
+{
+  "program": "proc_status",
+  "arch": "aarch64",
+  "program_sha256": "335eda62f17f4ad0f64f0a345e16c30dafef5e9bc89b22ad7f76f8da1a9a21f0",
+  "args": [
+    "sigtimedwait"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 119,
+  "stdout_sha256": "894e0a79543946992c6b91d0571ab265285c8b27c47e38e7c1c8f8856edf24ca",
+  "stdout": "rt_sigtimedwait SigBlk\n  Name:\tsigwait_thr\n  State:\tS (sleeping)\n  SigBlk:\t0x0000000000000800\n  rt_sigtimedwait ret 10\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "30aedde94714ea04cfeea19254b935bcf73f5f45c1dd06fcecacc2605eb09175",
+    "noticed": [
+      56,
+      57,
+      63,
+      64,
+      124,
+      131,
+      135,
+      137,
+      167,
+      172,
+      178,
+      220,
+      222
+    ],
+    "unnoticed": []
+  }
+}

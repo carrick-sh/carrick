@@ -3,8 +3,8 @@
 extern crate std;
 
 use crate::{
-    Arg, Base, Begins, FrameInputs, Linux, LinuxRegs, RestoreVectors, SigreturnFailed,
-    SigreturnRead, SigreturnReady, SigreturnStage, SigreturnStep,
+    Arg, Base, Begins, FrameInputs, Linux, LinuxRegs, Mistake, RestoreVectors, SigreturnFailed,
+    SigreturnRead, SigreturnReady, SigreturnStage, SigreturnStep, StoppedInACall,
 };
 use carrick_arch::{Arch, UserVa};
 use carrick_elf::*;
@@ -20,7 +20,8 @@ use carrick_ladder::{
 use carrick_linux::Packer;
 use carrick_linux_abi::{
     Answer, Call, ChildStack, ChosenStack, CpuCan, Errno, Feature, Features, FrameBuf, FramePlaces,
-    FrameView, Iovec, LINUX, RegVal, SegmentBase, ThreadName, Word, X86_64, frame, x86_64::*,
+    FrameView, Iovec, LINUX, LastFault, RegVal, SegmentBase, ThreadName, Word, X86_64, frame,
+    x86_64::*,
 };
 use carrick_mem::{Ref, Sys};
 use carrick_sync::{At, Top};
@@ -54,6 +55,7 @@ impl LinuxRegs for FakeRegs {
     type CanLoad = MxcsrBits;
     const MACHINE: Machine = Machine::X86_64;
     const PLATFORM: &'static CStr = c"fake";
+    const STOPPED_IN_A_CALL: StoppedInACall = StoppedInACall::ShowsTheCall;
     fn can() -> CpuCan {
         CpuCan {
             first: None,
@@ -114,6 +116,13 @@ impl LinuxRegs for FakeRegs {
     fn goes_on_at(&mut self, at: UserVa) {
         self.pc = at.get()
     }
+    fn mistake(&self, trouble: Trouble, _: &FakeExtra, before: LastFault) -> Mistake {
+        let on_x86 = carrick_cpu_x86::Regs {
+            rip: self.pc,
+            ..Default::default()
+        };
+        on_x86.mistake(trouble, &Default::default(), before)
+    }
     fn frame_below(chosen: ChosenStack) -> Option<FramePlaces> {
         frame::x86_64::frame_below(chosen)
     }
@@ -152,6 +161,7 @@ impl LinuxRegs for FakeRegs {
                 stack: inputs.stack,
                 mask: inputs.mask,
                 info: inputs.info,
+                fault: inputs.fault,
                 vectors: &xsave,
             },
         )
@@ -755,7 +765,7 @@ fn an_output_closes_and_nothing_follows(beside_a_busy_program: bool) {
 fn an_unwritten_case_is_counted() {
     alone("calls::an_unwritten_case_is_counted", || {
         let mut host = boot();
-        // It wants to read from descriptor 1, and that is never ready. Then 5 seconds.
+        // It asks an output for bytes, and nobody has written how to wait there. Then 5 seconds.
         let data = [1u64 | 1 << 32, 5, 0];
         let (list, time) = (DATA, DATA + 8);
         const O_DIRECT: u32 = 0o40000;
@@ -768,7 +778,6 @@ fn an_unwritten_case_is_counted() {
             call(SYS_POLL, [list, 1, u32::MAX]),
             call(SYS_PPOLL, [list, 1, time]),
             call(SYS_PPOLL, [list, 1, 0]),
-            call(SYS_POLL, [list, 0, 5]),
             call(SYS_FCNTL, [0, F_GETLK, DATA]),
             set(0, O_NOATIME),
             set(1, O_DIRECT),
@@ -895,6 +904,47 @@ fn locks_go_with_their_feature() {
         let table = Feature::FileLocks.entry().flags;
         assert_eq!(table.len(), LOCKS.len());
         assert!(table.iter().all(|flag| flag.refusal == Some(Errno::EINVAL)));
+        stop(host)
+    })
+}
+
+/// Without them, whatever would give or take such a descriptor doesn't know the flag. That is no gap in carrick.
+#[test]
+fn pidfds_go_with_their_feature() {
+    alone("calls::pidfds_go_with_their_feature", || {
+        let mut host = boot();
+        const CLONE_PIDFD: u32 = 0x1000;
+        const SIGCHLD: u32 = 17;
+        const P_PIDFD: u32 = 3;
+        const WEXITED: u32 = 4;
+        const CLOSED: u32 = 99;
+        // Nobody says where the descriptor goes.
+        let record = [CLONE_PIDFD, 0, 0, 0, SIGCHLD, 0, 0, 0, 0, 0, 0].map(u64::from);
+        let steps = [
+            call(SYS_CLONE, [CLONE_PIDFD | SIGCHLD, 0, 0, 0]),
+            call(SYS_CLONE3, [DATA, 88]),
+            call(SYS_WAITID, [P_PIDFD, CLOSED, 0, WEXITED]),
+        ];
+        let without = Features::without([Feature::PidFds]).unwrap();
+        let nothing = no(Errno::EINVAL);
+        // A child's registers already have its 0 when the place turns out to be nowhere.
+        let with = [0, no(Errno::EFAULT), 0, no(Errno::EFAULT), no(Errno::EBADF)];
+        for (job, features, want) in [
+            (1, Features::default(), &with[..]),
+            (2, without, &[nothing; 3]),
+        ] {
+            let program = program_with(features, &steps, bytes_of(&record));
+            let (_, answers) = runs(&mut host, job, &program);
+            assert_eq!(answers, want, "with pidfds, and without pidfds")
+        }
+        let table = Feature::PidFds.entry().flags;
+        let ours = table.iter().filter(|flag| flag.call != "io_uring_enter");
+        assert!(
+            ours.into_iter()
+                .all(|flag| flag.refusal == Some(Errno::EINVAL))
+        );
+        let counted = host.counts()[Count::UnknownCall as usize];
+        assert_eq!(counted, 0, "gaps in carrick");
         stop(host)
     })
 }
@@ -1194,6 +1244,88 @@ fn small_writev_and_readv_need_no_memory() {
             slow.closed,
             [b"0101234567012345678".to_vec()],
             "writev output bytes"
+        );
+        stop(host)
+    })
+}
+
+/// `times(2)` accepts NULL, rejects an unmapped pointer with EFAULT, and reports both own and reaped-child CPU ticks.
+#[test]
+fn times_reports_own_and_child_ticks() {
+    alone("calls::times_reports_own_and_child_ticks", || {
+        let mut host = boot_on(1);
+        let before_at = DATA;
+        let after_at = DATA + 32;
+        let hold = DATA + 64;
+        let parent_hold = DATA + 72;
+        // First the parent stops at `parent_hold` where we advance the clock by 50 ms (its own CPU
+        // time). After fork, the child's wait4(-1) returns ECHILD at once, so it reaches `hold`
+        // first where we advance the clock by 50 ms; after the child exits, the parent wakes from
+        // wait4(-1), passes `hold`, calls times(after_at), and writes its 64 bytes behind the child's.
+        let steps = [
+            call(SYS_TIMES, [0]),
+            call(SYS_TIMES, [1]),
+            call(SYS_TIMES, [before_at]),
+            Step::Load(parent_hold.into()),
+            call(SYS_FORK, []),
+            call(SYS_WAIT4, [u32::MAX, 0, 0, 0]),
+            Step::Load(hold.into()),
+            call(SYS_TIMES, [after_at]),
+            call(SYS_WRITE, [1, before_at, 64]),
+            call(SYS_EXIT_GROUP, [0]),
+        ];
+        let program = program(&steps, &[0u8; 96]);
+        host.stop_the_clock();
+        host.hold(parent_hold.into());
+        host.hold(hold.into());
+        let mut slow = Slow::new(ROOM);
+        launch_linux(&mut host, 1, [0, 1, 0], &program);
+        slow.serve(&mut host, |_, _| ());
+        assert_eq!(host.held().len(), 1, "parent stopped at parent_hold");
+        host.time_passes(carrick_wire::Ticks(FakeCpu::HZ / 20)); // 50 ms = 5 ticks
+        host.let_go(parent_hold.into());
+        slow.serve(&mut host, |_, _| ());
+        assert_eq!(host.held().len(), 1, "child stopped at hold point");
+        host.time_passes(carrick_wire::Ticks(FakeCpu::HZ / 10)); // 100 ms = 10 ticks
+        host.let_go(hold.into());
+        slow.serve(&mut host, |_, _| ());
+        assert_eq!(slow.news.last(), Some(&(1, ENDED)));
+
+        let answers = core::mem::take(&mut *ANSWERS.lock().expect("nobody panicked"));
+        assert!(answers[0] >= 0, "times(NULL) succeeds: {answers:?}");
+        assert_eq!(
+            answers[1],
+            Answer::from(Errno::EFAULT).register().cast_signed(),
+            "times(bad) returns EFAULT: {answers:?}"
+        );
+        assert!(answers[2] >= 0, "times(before) succeeds: {answers:?}");
+
+        use core::time::Duration;
+        let bytes = &slow.closed[0];
+        let mut cursor = carrick_wire::Cursor::starting(bytes, 0).expect("valid cursor");
+        let [_, _, before, after] = cursor
+            .take::<[carrick_linux_abi::Tms; 4]>()
+            .expect("child 2 Tms records + parent 2 Tms records");
+        assert!(cursor.is_empty(), "exact 4 Tms records");
+        assert_eq!(
+            before,
+            carrick_linux_abi::Tms::from(carrick_linux_abi::TmsValues {
+                program: Duration::ZERO,
+                kernel: Duration::ZERO,
+                child_program: Duration::ZERO,
+                child_kernel: Duration::ZERO,
+            }),
+            "before burning time or reaping: all four counts are zero"
+        );
+        assert_eq!(
+            after,
+            carrick_linux_abi::Tms::from(carrick_linux_abi::TmsValues {
+                program: Duration::from_millis(50),
+                kernel: Duration::ZERO,
+                child_program: Duration::from_millis(100),
+                child_kernel: Duration::ZERO,
+            }),
+            "after reaping: own time 50 ms, reaped child time 100 ms"
         );
         stop(host)
     })

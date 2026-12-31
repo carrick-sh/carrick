@@ -1,0 +1,35 @@
+{
+  "program": "epoll",
+  "arch": "aarch64",
+  "program_sha256": "6347990586e856ab67da6b3a17308a231e38b14fbe8a3b6d30344db5aaa9838b",
+  "args": [
+    "within"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 487,
+  "stdout_sha256": "4721f2fa2bcad7bdc79c0d27da7e8162dc47cbd2fad6bb80ec69cb0e89c209a8",
+  "stdout": "  another epoll -22\n    without it 0\none epoll in another\n  B in A 0\n  A in B -40\n  nothing is there, says A 0\n    poll says of A 0\n  somebody has written, says A 1\n      for 2\n        events 1\n    B 1\n      for 1\n        events 1\n    poll says of A 1\na row of them. Each is put into the next one\n  into number 1\n    0\n  into number 2\n    0\n  into number 3\n    0\n  into number 4\n    0\n  into number 5\n    -40\n  into number 6\n    0\n  into number 7\n    0\n  the last one into the first -40\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "129aa448d06b87c34de7ed4e2d6026f0c75a1426614dd6a257a660ad68d85e6b",
+    "noticed": [
+      20,
+      21,
+      22,
+      59,
+      64,
+      73
+    ],
+    "unnoticed": []
+  }
+}

@@ -54,6 +54,7 @@ unsafe impl<U: AtomU64 + 'static> Platform for Os<U> {
     fn time_was_set(_: &Timers<Self>, _: AlarmIs) {
         unreachable!("nobody has a deadline")
     }
+    fn pauses_in_a_wait(_: &mut At<'_, ChangeL>) {}
     fn try_again(_: u32) -> bool {
         unreachable!("nobody wants a sleeping lock")
     }
