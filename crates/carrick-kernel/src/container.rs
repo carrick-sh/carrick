@@ -1,5 +1,8 @@
 //! Everything that one launch has started: its first process, and all that came from a fork in it.
-use crate::{AllIdle, Finding, Kill, Process, Thread, ThreadId, process::ProcessId};
+use crate::{
+    AllIdle, Finding, Kill, Process, Thread, ThreadId,
+    process::{PlaceOfOne, ProcessId},
+};
 use carrick_mem::{Map, Nr, Owners, Pooled, Ref, Sys, TakeError, Tally, Vacant};
 use carrick_sync::{At, ContainerL, Current, Drain, Ended, Gate, Owed, State, Top, Until};
 use carrick_wire::{End, StartError, check, must, stop, wrong};
@@ -28,7 +31,7 @@ const AT_ONCE: usize = 16;
 /// All that a new process needs so that others find it: a place in the container, and one in the process for its first thread.
 pub(crate) struct Places<S: Sys> {
     process: Vacant<ProcessId, Ref<Process<S>>, S>,
-    thread: Vacant<ThreadId, Ref<Thread<S>>, S>,
+    thread: PlaceOfOne<S>,
 }
 impl<S: Sys> Places<S> {
     pub(crate) fn new(at: &mut At<'_, Top>) -> Result<Self, TakeError> {

@@ -158,7 +158,7 @@ impl<S: Sys> Process<S> {
     pub(crate) fn gets(
         &self,
         at: &mut At<'_, ContainerL>,
-        place: Vacant<ThreadId, Ref<Thread<S>>, S>,
+        place: PlaceOfOne<S>,
         thread: &Ref<Thread<S>>,
     ) {
         // Nobody takes the space away in between: only a thread of the process does that, and it has none yet.
@@ -188,7 +188,7 @@ impl<S: Sys> Process<S> {
     pub(crate) fn joins<H: Spin>(
         &self,
         at: &mut At<'_, H>,
-        place: Vacant<ThreadId, Ref<Thread<S>>, S>,
+        place: PlaceOfOne<S>,
         maker: &Thread<S>,
         thread: &Ref<Thread<S>>,
     ) -> Result<(), Killed> {
@@ -212,7 +212,7 @@ impl<S: Sys> Process<S> {
     pub(crate) fn gets_a_hidden_one(
         &self,
         at: &mut At<'_, Top>,
-        place: Vacant<ThreadId, Ref<Thread<S>>, S>,
+        place: PlaceOfOne<S>,
         maker: &Thread<S>,
         thread: &Ref<Thread<S>>,
     ) -> Result<Ref<Thread<S>>, Killed> {
@@ -881,6 +881,8 @@ pub(crate) struct Members<S: Sys> {
     /// The memory has heard that this process has to go.
     has_to_go: bool,
 }
+/// Room for one more thread in the list of its process.
+pub(crate) type PlaceOfOne<S> = Vacant<ThreadId, Ref<Thread<S>>, S>;
 /// Which kind of thread retires.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Retires {
@@ -910,15 +912,11 @@ impl<S: Sys> Members<S> {
         let first = self.all.starting_at(&ThreadId::NONE);
         first.is_some_and(|(first, _)| *first == me) && self.all.starting_at(&me.next()).is_none()
     }
-    fn add(&mut self, place: Vacant<ThreadId, Ref<Thread<S>>, S>, thread: &Ref<Thread<S>>) {
+    fn add(&mut self, place: PlaceOfOne<S>, thread: &Ref<Thread<S>>) {
         self.stay += 1;
         self.has_one_more(place, thread)
     }
-    fn adds_the_hidden_one(
-        &mut self,
-        place: Vacant<ThreadId, Ref<Thread<S>>, S>,
-        thread: &Ref<Thread<S>>,
-    ) {
+    fn adds_the_hidden_one(&mut self, place: PlaceOfOne<S>, thread: &Ref<Thread<S>>) {
         if wrong!(TheThreadIsAmongThoseThatStay) {
             self.stay += 1
         }
@@ -932,11 +930,7 @@ impl<S: Sys> Members<S> {
             "LEAVE: a process names a hidden thread that has gone",
         ))
     }
-    fn has_one_more(
-        &mut self,
-        place: Vacant<ThreadId, Ref<Thread<S>>, S>,
-        thread: &Ref<Thread<S>>,
-    ) {
+    fn has_one_more(&mut self, place: PlaceOfOne<S>, thread: &Ref<Thread<S>>) {
         self.stacks.more(Pages(KernelStack::PAGES));
         let twice = self.all.insert(place, thread.id(), thread.clone());
         check(twice.is_none(), "two threads have the same number")

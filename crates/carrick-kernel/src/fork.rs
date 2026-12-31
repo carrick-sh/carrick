@@ -10,7 +10,8 @@
 //! | its family knows it | the personality, in the same hold | it finds both |
 use crate::{
     Begin, Copied, Cx, Description, Process, Program, Role, Roles, Thread, ThreadId, ThreadRole,
-    container::Places, process::ProcessId,
+    container::Places,
+    process::{PlaceOfOne, ProcessId},
 };
 use carrick_arch::{Arch, Pages};
 use carrick_mem::{Goes, NoFork, Part, Ref, Space, Sys, TakeError, Vacant};
@@ -274,7 +275,7 @@ impl<'a, S: Sys> Cx<'a, S> {
         &mut self,
         role: Role<S>,
         begin: Begin<S>,
-    ) -> Result<(Ref<Thread<S>>, Vacant<ThreadId, Ref<Thread<S>>, S>), TakeError> {
+    ) -> Result<(Ref<Thread<S>>, PlaceOfOne<S>), TakeError> {
         let kernel = self.kernel();
         let place = Vacant::new(&mut self.at)?;
         let program = Program {
@@ -309,7 +310,7 @@ pub struct SiblingReady<'a, S: Sys> {
     maker: &'a Ref<Thread<S>>,
     thread: Ref<Thread<S>>,
     /// Its own in the process.
-    place: Vacant<ThreadId, Ref<Thread<S>>, S>,
+    place: PlaceOfOne<S>,
 }
 impl<S: Sys> SiblingReady<'_, S> {
     /// The thread is there from now on, and runs once this CPU has opened its last spinlock. So what the caller still does in this hold
