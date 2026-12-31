@@ -59,13 +59,14 @@ jobs:
       - run: cargo test --locked -p carrick-ladder --test stumble -- --exact memory_may_run_out_anywhere every_wait_may_take_a_while --test-threads=1
 
   # A pull request leaves out the mistakes that its change can't reach. This tries them all on what is on `main` (#5011).
+  # Each part builds for itself. Two parts were both stopped at the limit, two nights in a row (#5746).
   mistakes:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
-        part: [1/2, 2/2]
+        part: [1/10, 2/10, 3/10, 4/10, 5/10, 6/10, 7/10, 8/10, 9/10, 10/10]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

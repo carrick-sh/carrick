@@ -361,7 +361,7 @@ const GUARD: u64 = 256;
 /// Runs a program up to its next trap.
 fn next(regs: &mut Regs) -> Trap {
     loop {
-        let trap = Cpu::enter_user(regs);
+        let trap = Cpu::enter_user(regs).trap;
         if trap != Trap::Pending {
             return trap;
         }

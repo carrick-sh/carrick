@@ -17,63 +17,35 @@ fn main() -> ExitCode {
     };
     use carrick_ladder::part::Part;
     use carrick_ladder::plant::{
-        PrebuiltMode, Ran, Report, SLOW, Schedule, Signer, Took, WAITS, build_tests, by_first_test,
-        check, check_healthy, check_planted_rustflags, check_scheduled, every_mistake, forgotten,
-        git_head, left_to_nobody, listed, load_manifest, parts_missing, required_prebuilt_extras,
-        resolve_prebuilt_mode, run_built, save_manifest, share, slow_no_more, test_uses_vm, watch,
-        who_is_close,
+        LONGER, Machines, OwnFiles, PrebuiltMode, Ran, Report, SLOW, Schedule, Signer, Told, Took,
+        UNDISTURBED, WAITS, build_jobs, build_tests, by_first_test, check, check_healthy,
+        check_planted_rustflags, check_scheduled, every_mistake, forgotten, git_head,
+        left_to_nobody, limit_of, listed, load_manifest, long_no_more, parts_missing,
+        read_own_files, required_prebuilt_extras, resolve_prebuilt_mode, run_built, save_manifest,
+        share, slow_no_more, test_uses_vm, undisturbed_no_more, watch, who_is_close,
     };
     use carrick_ladder::programs::TargetArch;
-    use carrick_ladder::reach::{Asked, Change, Rule, Tree, Why, left_alone, who_left_it_out};
-    use carrick_ladder::sources::{missing_somewhere, only_with, run_by_nobody, tests_in};
+    use carrick_ladder::reach::{
+        Asked, Change, Rule, Why, left_alone, named_in_vain, who_left_it_out,
+    };
+    use carrick_ladder::sources::{missing_somewhere, only_with, run_by_nobody};
     use carrick_wire::Planted;
     use std::{
         collections::{BTreeMap, BTreeSet},
-        env, fs,
+        env,
         path::Path,
         process::Command,
         thread,
         time::{Duration, Instant},
     };
 
-    /// Far longer than any test takes. Each has a limit of its own, and says what it waited for.
+    /// Far longer than nearly any test takes, and [`limit_of`] knows the others. Each has a limit of its own, and says what it waited for.
     const LIMIT: HangLimit = HangLimit::secs(300);
     /// The compiler that has Miri. `scripts/miri.sh install` installs it.
     const NIGHTLY: &str = "+nightly-2026-12-22";
     /// The soft arm64 CPU's. A Linux on Arm has KVM only now and then, so the others stay with the Macs.
     const ARM_LINUX: &str = "aarch64-linux";
     const LIST_LIMIT: Duration = Duration::from_secs(60);
-
-    let all = every_mistake();
-
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let has_a_list =
-        |src: &Path| src.join("mistakes.rs").exists() || src.join("mistakes/mod.rs").exists();
-    let have_a_list: BTreeSet<String> = ["crates", "third_party"]
-        .iter()
-        .flat_map(|dir| fs::read_dir(root.join(dir)).expect("our crates"))
-        .map(|krate| krate.expect("a crate"))
-        .filter(|krate| has_a_list(&krate.path().join("src")))
-        .map(|krate| krate.file_name().into_string().expect("a crate's name"))
-        .collect();
-    let mut wrong = forgotten(&have_a_list, &all);
-    wrong.append(&mut misplaced(LANES, &all));
-    let steps = fs::read_to_string(root.join(".github/workflows/checks.yml"));
-    let steps = steps.expect("what CI does");
-    wrong.append(&mut left_to_nobody(&all, &steps));
-    let night = fs::read_to_string(root.join(".github/workflows/night.yml"));
-    wrong.append(&mut parts_missing(
-        &steps,
-        &night.expect("what the night does"),
-    ));
-    wrong.append(&mut slow_no_more(&all, SLOW));
-    wrong.append(&mut never_run(&all));
-    let tests = tests_in(&root).expect("our own tests");
-    wrong.append(&mut run_by_nobody(&tests, &all, &steps));
-    wrong.append(&mut missing_somewhere(&tests, &all));
-    wrong.append(&mut carrick_ladder::sources::waits_without_a_machine(
-        &tests, &all,
-    ));
 
     let Asked {
         what: asked,
@@ -87,6 +59,41 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+
+    let all = every_mistake();
+
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let need_tree = since.is_some() || asked.as_deref() == Some("list");
+    let OwnFiles {
+        have_a_list,
+        steps,
+        night,
+        tests,
+        tree,
+    } = match read_own_files(&root, need_tree) {
+        Ok(files) => files,
+        Err(why) => {
+            eprintln!("mistakes.sh: {why}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let mut wrong = forgotten(&have_a_list, &all);
+    wrong.append(&mut misplaced(LANES, &all));
+    wrong.append(&mut left_to_nobody(&all, &steps));
+    wrong.append(&mut parts_missing(&steps, &night));
+    wrong.append(&mut slow_no_more(&all, SLOW));
+    wrong.append(&mut undisturbed_no_more(&all, UNDISTURBED));
+    wrong.append(&mut long_no_more(&all, LONGER));
+    wrong.append(&mut never_run(&all));
+    wrong.append(&mut run_by_nobody(&tests, &all, &steps));
+    wrong.append(&mut missing_somewhere(&tests, &all));
+    wrong.append(&mut carrick_ladder::sources::in_the_wrong_company(
+        &tests, &all,
+    ));
+    // A whole run tries each mistake, and so it says that anyway.
+    if let Some(tree) = &tree {
+        wrong.append(&mut named_in_vain(&all, &tests, tree))
+    }
     let has_filter_args = asked.is_some() || since.is_some() || near || try_all;
     let prebuilt_mode = match resolve_prebuilt_mode(
         env::var_os("CARRICK_MISTAKES_PREBUILT_READ").as_deref(),
@@ -101,10 +108,10 @@ fn main() -> ExitCode {
         }
     };
     // Why each of them is tried, if somebody wants to know what a change can reach.
-    let reached = since.as_deref().map(|commit| -> Result<_, String> {
-        let tree = Tree::read(&root).map_err(|why| why.to_string())?;
+    let reached = since.as_deref().zip(tree.as_ref());
+    let reached = reached.map(|(commit, tree)| -> Result<_, String> {
         let change = Change::since(commit, &root, &all)?;
-        let reached = Rule::new(&tests, &tree).reach(&all, &change);
+        let reached = Rule::new(&tests, tree).reach(&all, &change);
         Ok((reached, change))
     });
     let (reached, change): (Option<Vec<Option<Why>>>, _) = match reached.transpose() {
@@ -405,12 +412,25 @@ fn main() -> ExitCode {
     };
 
     let workers = thread::available_parallelism().map_or(1, usize::from);
+    let machines = Machines::on(env::consts::OS);
     let is_vm = |test: &'static str| test_uses_vm(&binaries, test);
     let run = |test: &str, plant: Option<&str>| -> Ran {
         let its = plant.and_then(|name| all.iter().find(|mistake| mistake.name == name));
         let its = its.and_then(|mistake| mistake.tests.iter().find(|by| by.test == test));
         let case = its.and_then(case_of);
-        run_built(&binaries, test, plant, case, &cargo, &[], LIMIT.time())
+        let told = Told {
+            plant,
+            case,
+            jobs: build_jobs(&all, test),
+        };
+        run_built(
+            &binaries,
+            test,
+            told,
+            &cargo,
+            &[],
+            limit_of(test, LIMIT.time()),
+        )
     };
     // All places of one case may take longer than some of all: `everywhere` in tests/stumble.rs.
     let its_limit = LIMIT.time() * 4;
@@ -419,8 +439,10 @@ fn main() -> ExitCode {
         run_built(
             &binaries,
             new.test,
-            None,
-            Some(new.case),
+            Told {
+                case: Some(new.case),
+                ..Told::default()
+            },
             &cargo,
             &[],
             its_limit,
@@ -437,6 +459,7 @@ fn main() -> ExitCode {
         let schedule = Schedule {
             cpu,
             workers,
+            machines,
             on_github: carrick_ladder::directly::is_possible(),
             is_vm: &is_vm,
         };
@@ -530,7 +553,7 @@ fn main() -> ExitCode {
         );
     }
     println!(
-        "\nPhases ({workers} workers): prep {:.2}s  nothing planted {:.2}s ({} runs)  planted: non-VM parallel {:.2}s ({} runs)  VM serial {:.2}s ({} runs)  VM waits {:.2}s ({} runs)",
+        "\nPhases ({workers} workers): prep {:.2}s  nothing planted {:.2}s ({} runs)  planted: non-VM parallel {:.2}s ({} runs)  VM {:.2}s ({} runs, up to {} at a time)  VM waits {:.2}s ({} runs)",
         prep_took.as_secs_f64(),
         report.phases.healthy.as_secs_f64(),
         report.phases.healthy_runs,
@@ -538,6 +561,7 @@ fn main() -> ExitCode {
         report.phases.non_vm_runs,
         report.phases.vm_serial.as_secs_f64(),
         report.phases.vm_serial_runs,
+        machines.0,
         report.phases.vm_waits.as_secs_f64(),
         report.phases.vm_waits_runs,
     );
@@ -556,7 +580,7 @@ fn main() -> ExitCode {
 
     for (name, took) in &report.slow_alone {
         println!(
-            "\nSLOW      {name} took {took:.1?} alone. If it only waits, its list should say `only_waits`."
+            "\nSLOW      {name} took {took:.1?}. If it only waits, its list should say `only_waits`. If it only builds, it belongs into `tests/only_builds.rs`."
         );
     }
     for (name, took) in &report.hardly_waited {

@@ -12,13 +12,13 @@ use carrick_arch::PAGE;
 use carrick_mem::{AccessError, Buffer, Pooled, Ref, Sys, TakeError, Transfer, UserRange};
 use carrick_sync::{
     At, Current, Drain, Ended, Gate, Level, MayWaitForever, Node, ObjectL, Observer, State, Top,
-    Until,
+    Until, Watch, Watched,
 };
 use carrick_wire::{
     Gpa, HostError, News, Offer, Racy, Reply, Request, Span, StreamId, check, index, low_half,
     must, stop, wrong,
 };
-use core::{convert::Infallible, hint::spin_loop};
+use core::hint::spin_loop;
 pub use inbox::*;
 
 /// A program's end. When the last one goes, the channel sends what is queued, and closes.
@@ -199,7 +199,6 @@ impl<S: Sys> Stream<S> {
             // Whoever asks for the rest hears of it. Only a fault of the program's own buffer answers a count; running out
             // of memory or a kill ends the thread instead.
             Err(AccessError::Fault { .. }) if n > 0 && !wrong!(PartialCopyLost) => Ok(n),
-            Err(AccessError::NoMemory) if n > 0 && wrong!(NoMemoryAnswersAPart) => Ok(n),
             Err(AccessError::Killed(_)) if n > 0 && wrong!(AKilledCopyAnswersAPart) => Ok(n),
             Err(why) => Err(why.into()),
             Ok(()) => Ok(n),
@@ -339,9 +338,6 @@ impl<S: Sys> Stream<S> {
             // A pipe's page comes out whole or not at all.
             n -= n % PAGE
         }
-        if matches!(copied, Err(AccessError::NoMemory)) && wrong!(NoMemoryCountsTheRest) {
-            n = before.min(there.iter().map(|span| index(span.len.into())).sum())
-        }
         if wrong!(AKilledCopyKeepsTheTurn) {
             me.word().alive().map_err(Ended::Killed)?
         }
@@ -361,7 +357,6 @@ impl<S: Sys> Stream<S> {
             // Whoever asks for the rest hears of it. Only a fault of the program's own buffer answers a count; running out
             // of memory or a kill ends the thread instead.
             Err(AccessError::Fault { .. }) if n > 0 => Ok(Some(n)),
-            Err(AccessError::NoMemory) if n > 0 && wrong!(NoMemoryAnswersAPart) => Ok(Some(n)),
             Err(AccessError::Killed(_)) if n > 0 && wrong!(AKilledCopyAnswersAPart) => Ok(Some(n)),
             Err(why) => Err(why.into()),
             Ok(()) => Ok(Some(n)),
@@ -399,7 +394,7 @@ impl<S: Sys> Stream<S> {
             let found = inbox.found();
             let wants = found == Found::Nothing || wrong!(ALookAsksForMore);
             if wants && !wrong!(ALookAsksForNothing) {
-                inbox.want()
+                inbox.want();
             }
             found
         })
@@ -413,7 +408,7 @@ impl<S: Sys> Stream<S> {
             let found = inbox.found();
             let wants = found == Found::Nothing || !wrong!(OneByteIsEnoughToCount);
             if wants && !wrong!(ALookAsksForNothing) {
-                inbox.want_more()
+                inbox.want_more();
             }
             found
         })
@@ -421,27 +416,22 @@ impl<S: Sys> Stream<S> {
     /// Sleeps until a read would find something: bytes, or that no more will come. It needs no turn and takes nothing, so it goes on beside
     /// whoever reads those bytes.
     ///
-    /// The host hears that somebody wants bytes in the lock hold in which this queues. A moment before, somebody may have read all that the
-    /// host was asked for, and then nobody else would ask.
+    /// The host hears that somebody wants bytes in the lock hold in which this queues: [`comes`](State::comes). A moment before, somebody may
+    /// have read all that the host was asked for, and then nobody else would ask.
     pub fn wait_for_bytes<H: MayWaitForever>(
         &self,
         at: &mut At<'_, H>,
         me: &Current<'_, S>,
         until: Until,
     ) -> Result<Found, Ended> {
-        let wants = |flow: &mut Flow<S>, _: &mut At<'_, _>| {
-            let inbox = &mut flow.incoming_mut().inbox;
-            if inbox.found() == Found::Nothing && !wrong!(WhoeverWaitsHasAsked) {
-                inbox.want()
-            }
-            Ok::<_, Infallible>(())
-        };
-        let gate = &self.channel.gate;
-        let Ok(got) = gate.wait_unless(at, me, FlowWant::Look, until, wants);
-        match got? {
+        match self.channel.gate.wait(at, me, FlowWant::Look, until)? {
             FlowGot::Seen(found) => Ok(found),
             FlowGot::ToAsk(_) | FlowGot::Out(_) | FlowGot::In(_) | FlowGot::LetGo => stop(ANOTHER),
         }
+    }
+    /// The same as one of several things that a thread waits for. [`look_for_bytes`](Stream::look_for_bytes) says what is there then.
+    pub fn watch_for_bytes<'a>(&'a self, me: &Current<'a, S>) -> impl Watched<S> + use<'a, S> {
+        Watch::new(&self.channel.gate, me, FlowWant::Look)
     }
 }
 /// How much room a write of so many bytes wants before it begins.
@@ -735,7 +725,7 @@ impl<S: Sys> Incoming<S> {
             }
             Found::Nothing => {
                 if !wrong!(AReaderWantsNothing) {
-                    self.inbox.want()
+                    self.inbox.want();
                 }
                 InGot::Nothing
             }
@@ -1031,6 +1021,11 @@ impl<S: Sys> State for Flow<S> {
             FlowWant::Look => FlowGot::Seen(self.incoming().inbox.found()),
             FlowWant::LetGo | FlowWant::Freed => FlowGot::LetGo,
         }
+    }
+    /// Whoever wants to know when bytes come lines up because there are none. The channel sleeps here too, and asks the host for some.
+    fn comes(&mut self, want: &FlowWant) -> bool {
+        let looks = matches!(want, FlowWant::Look) && !wrong!(WhoeverWaitsHasAsked);
+        looks && self.incoming_mut().inbox.want()
     }
 }
 impl<S: Sys> Flow<S> {

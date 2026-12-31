@@ -7,6 +7,8 @@ mod line;
 mod locks;
 mod objects;
 mod platform;
+mod rest;
+mod rounds;
 mod threads;
 use crate as sync;
 use std::sync::atomic::Ordering;

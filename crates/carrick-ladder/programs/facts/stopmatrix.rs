@@ -19,7 +19,10 @@ pub const PROGRAM: Program = Program::ours_with_a_library(
     "stopmatrix",
     &[
         Facts {
-            due: Due::With(Slice(5)),
+            due: Due::AlreadyIn(Slice(5)),
+            stumbles: Stumbles::AtNight(
+                "it looks at `/proc` until its children sleep. So it had 106,857 to 179,676 places, and the kernel can't list so many",
+            ),
             after: After::ends(
                 &[exits(0), exits(101), ABORTS],
                 "without its children or memory it panics or aborts, and else it prints the matrix",
@@ -32,7 +35,10 @@ pub const PROGRAM: Program = Program::ours_with_a_library(
             })
         },
         Facts {
-            due: Due::With(Slice(5)),
+            due: Due::AlreadyIn(Slice(5)),
+            stumbles: Stumbles::AtNight(
+                "one run takes about five seconds, because it looks at clocks",
+            ),
             after: After::ends(
                 &[exits(0), exits(101), ABORTS],
                 "without its children or memory it panics or aborts, and else it prints the clock matrix",
@@ -48,7 +54,10 @@ pub const PROGRAM: Program = Program::ours_with_a_library(
             })
         },
         Facts {
-            due: Due::With(Slice(5)),
+            due: Due::AlreadyIn(Slice(5)),
+            stumbles: Stumbles::AtNight(
+                "it looks at `/proc` until its child sleeps. So it had 11,588 to 28,073 places, in 0.4 seconds each. The kernel can't list so many, and no part would know its own",
+            ),
             after: After::ends(
                 &[exits(0), exits(101), ABORTS],
                 "without its children or memory it panics or aborts, and else it prints the edge cases",

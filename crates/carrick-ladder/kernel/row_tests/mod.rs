@@ -61,6 +61,7 @@ mod exec;
 mod family;
 mod idle_check;
 mod members;
+mod operations;
 mod programs;
 mod threads;
 mod times;
@@ -86,7 +87,7 @@ fn add(kinds: &mut Kinds<Machine>, at: &mut At<'_, Top>) -> Result<(), TakeError
     BELLS.store(ptr::from_ref(bells).cast_mut(), Relaxed);
     kinds.add(at, Rows::new())?;
     kinds.add(at, family::Kin::new())?;
-    let exec = exec::Exec::new(at)?;
+    let exec = exec::Exec::new(kinds, at)?;
     kinds.add(at, exec)?;
     kinds.add(at, Toy::new(passed))
 }
@@ -168,6 +169,7 @@ fn first(at: &mut At<'_, Top>, me: &Current<'_, Machine>, kernel: &'static Kerne
         times::row,
         exec::row,
         members::row,
+        operations::row,
     ];
     let known = rows.iter().any(|one| one(&mut row, test));
     assert!(known, "{test} isn't in this kernel file");
@@ -242,12 +244,11 @@ impl Row<'_, '_, '_> {
         payload: &[u8],
     ) -> Result<Ref<Process<Machine>>, StartError> {
         let what = Launch {
-            personality,
             payload: Bytes::new(self.at, payload)?.share(self.at)?,
             stdio: [None, None, None],
             image: None,
         };
-        self.kernel.launch(self.at, what)
+        self.kernel.launch(self.at, personality, what)
     }
     /// Launches toy programs, and says how each has ended.
     fn toys<const N: usize>(&mut self, all: [&[u8]; N]) -> [End; N] {
@@ -350,6 +351,18 @@ impl Row<'_, '_, '_> {
 const RING: Alert = Alert::new(1);
 /// Its role takes note, and waits for something that never comes.
 const SLEEP: Alert = Alert::new(2);
+/// How long a program of [`Does::Calls`] waits, once it has its turn, before it ends itself.
+static EXITS_LATER: AtomicI32 = AtomicI32::new(0);
+/// Which program of [`Does::Calls`] stays in its call until this says [`NOBODY_STAYS`]. Its thread hasn't left yet by then, so whoever ends the
+/// process meanwhile could still change how.
+static WHO_STAYS: AtomicU32 = AtomicU32::new(NOBODY_STAYS);
+const NOBODY_STAYS: u32 = 0;
+const WHO_EXITS: u32 = 1;
+const WHO_DOESNT: u32 = 2;
+/// It has its turn, and exits only after its stay.
+const WHO_IS_ABOUT_TO: u32 = 3;
+/// One stays.
+static HAS_STAYED: AtomicBool = AtomicBool::new(false);
 /// The program of [`Does::Listen`] may still make calls.
 static GOES_ON: AtomicBool = AtomicBool::new(true);
 const WELL: End = End {
@@ -362,6 +375,10 @@ const FAULTED: End = End {
 };
 const KILLED: End = End {
     how: How::Killed,
+    code: 0,
+};
+const OUT_OF_MEMORY: End = End {
+    how: How::OutOfMemory,
     code: 0,
 };
 /// How a program of [`Does::Calls`] ends itself.
@@ -965,8 +982,8 @@ impl Pooled for Role {
 }
 impl ThreadRole<Machine> for Role {
     /// A program that has done all it does here says that it never loaded.
-    fn load(&self, cx: &mut Cx<'_, Machine>, what: &Launch<Machine>) -> Result<(), StartError> {
-        match Does::read(&what.payload) {
+    fn load(&self, cx: &mut Cx<'_, Machine>, payload: &Bytes<Machine>) -> Result<(), StartError> {
+        match Does::read(payload) {
             Does::Meet => {
                 MET_ON[Cpu::cpu().id.0 as usize].store(cx.thread().id().0, Relaxed);
                 meet()
@@ -1091,8 +1108,20 @@ impl ThreadRole<Machine> for Role {
         if RUNS_ON.swap(here, Release) == NOWHERE {
             Cpu::alarm(Some(Cpu::now()))
         }
-        if turn().try_now(&mut cx.at, &0).is_some() {
-            cx.end_process(SEVEN)
+        let exits = turn().try_now(&mut cx.at, &0).is_some();
+        let stays = |who| {
+            if WHO_STAYS.load(Acquire) == who {
+                HAS_STAYED.store(true, Release);
+                spin_until(|| WHO_STAYS.load(Acquire) == NOBODY_STAYS)
+            }
+        };
+        if exits {
+            stays(WHO_IS_ABOUT_TO);
+            loiter(EXITS_LATER.load(Relaxed));
+            cx.end_process(SEVEN);
+            stays(WHO_EXITS)
+        } else {
+            stays(WHO_DOESNT)
         }
     }
     fn trouble(&self, _: &mut Cx<'_, Machine>, _: Trouble) {

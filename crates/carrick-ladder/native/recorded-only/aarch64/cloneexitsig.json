@@ -1,0 +1,40 @@
+{
+  "program": "cloneexitsig",
+  "arch": "aarch64",
+  "program_sha256": "01271ed35d9e027ee0136d6002b5563d96bd0eff0c48f5bad1556eb318cf85f3",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 133,
+  "stdout_sha256": "22a58749fc22b2447ce642bbc32bcd043f8a239dc4b7e475288fedc39fa7bc9e",
+  "stdout": "block_ok=true\nclone_rc_positive=true\nexit_signal_is_usr1=true\nexit_signal_is_not_chld=true\nplain_wait_errno=10\nreaped_with_wall=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "a8c3e1e333bdb64f2abb2ae86350b173fad5612ae3ed3fb3a82aaf99fa51081d",
+    "noticed": [
+      64,
+      73,
+      134,
+      135,
+      137,
+      220,
+      222,
+      226,
+      260
+    ],
+    "unnoticed": [
+      96,
+      132,
+      214,
+      215
+    ]
+  }
+}

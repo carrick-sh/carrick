@@ -173,15 +173,18 @@ impl Execs {
 pub(super) struct Exec {
     /// For the rows of `members.rs`. A kernel file has room for four personalities, so those have none of their own.
     crew: members::Crew,
+    /// For the rows of `operations.rs`.
+    pipes: operations::Plumber,
     threads: Pool<ExecThread>,
     processes: Pool<ExecProcess>,
 }
 impl Exec {
-    pub(super) fn new(at: &mut At<'_, Top>) -> Result<Exec, TakeError> {
+    pub(super) fn new(kinds: &Kinds<Machine>, at: &mut At<'_, Top>) -> Result<Exec, TakeError> {
         let lent = Machine::memory().keep(at, Gate::new(Lent(None)))?;
         LENT.store(ptr::from_ref(lent).cast_mut(), Relaxed);
         Ok(Exec {
             crew: members::Crew::new(),
+            pipes: operations::Plumber::new(kinds, at)?,
             threads: Pool::new::<Machine>(),
             processes: Pool::new::<Machine>(),
         })
@@ -199,6 +202,9 @@ impl Personality<Machine> for Exec {
         if let Some(roles) = self.crew.admit(at, &what.payload) {
             return Ok(roles?);
         }
+        if let Some(roles) = self.pipes.admit(at, &what.payload) {
+            return Ok(roles?);
+        }
         let (does, how) = Execs::read(&what.payload);
         let process = Ref::new(at, &self.processes, ExecProcess)?;
         let thread = ExecThread {
@@ -213,8 +219,8 @@ impl Personality<Machine> for Exec {
             thread: as_dyn!(thread, dyn ThreadRole<Machine>),
         })
     }
-    fn audit(&self, _: &mut AllIdle<'_, Machine>) -> Result<(), Finding> {
-        Ok(())
+    fn audit(&self, idle: &mut AllIdle<'_, Machine>) -> Result<(), Finding> {
+        self.pipes.audit(idle)
     }
 }
 
@@ -356,7 +362,7 @@ impl Pooled for ExecThread {
     fn last(&mut self, _: &mut At<'_, Drain>) {}
 }
 impl ThreadRole<Machine> for ExecThread {
-    fn load(&self, cx: &mut Cx<'_, Machine>, _: &Launch<Machine>) -> Result<(), StartError> {
+    fn load(&self, cx: &mut Cx<'_, Machine>, _: &Bytes<Machine>) -> Result<(), StartError> {
         if self.does == Execs::KeepsItsCpu {
             keeps_no_memory(cx);
             STEP.store(1, Release);

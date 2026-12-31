@@ -1,51 +1,51 @@
 //! Signals: who gets one, and what a program wants done with it.
 //!
-//! A program can say what it wants, and hear what it has said. A signal ends its process, does nothing, or runs a handler. No signal can
-//! stop a process yet.
+//! A program can say what it wants, and hear what it has said. A signal ends its process, stops it or lets it go on, does nothing, or runs a
+//! handler.
+//!
+//! **A thread stands still in two places,** if its process has to: in a call's wait ([`waits`]), and on the way out to its program. In both it
+//! has given back whatever it holds in the kernel. [`breathe`], [`wait_until_fatal`] and [`comes_first`] only leave its alert for the way out.
 //!
 //! Each declaration has its call's arguments in the order of its man page.
 use crate::{
     CpuOf, Fits, LengthOf, LinuxRegs, Place, PlaceOrNull, RoomFor, arguments,
-    family::{Found, Member, Remains},
+    family::{HasStood, Look, Member, ProcSyscall, Remains},
     fewer_in_the_model,
     linux::{Early, LinuxThread},
-    tests_beside,
+    news, tests_beside,
 };
-use carrick_arch::Arch;
-use carrick_kernel::{Cx, Process, Thread};
+use carrick_arch::{Arch, UserVa};
+use carrick_kernel::{Cx, Process, Thread, Trouble};
 use carrick_linux_abi::{
-    Cpu, Does, Errno, MaskChange, Pid, Resource, SigAction, SigStack, Signal, SignalSet, Status,
-    Tid, Whom, Word,
+    Cpu, Does, Errno, LastFault, MaskChange, Pid, SigAction, SigStack, Signal, SignalSet, Tid,
+    Whom, Word,
 };
 use carrick_mem::Sys;
 use carrick_sync::{
-    Alerts, At, Current, Ended, Law, Level, Locked, MayWaitForever, SignalsL, Top, Until, wait_any,
+    Alerts, At, Current, Ended, Killed, Law, Level, Locked, MayWaitForever, SignalsL, Top, Until,
+    wait_any,
 };
 use carrick_wire::{Count, must, stop, wrong};
 use deliver::FrameRoom;
-use state::{Then, WaitSignal, misses_a_handler};
+use state::{Next, Taken, TakenInfo, Then, WaitSignal};
 
 mod deliver;
 pub(crate) mod queue;
 mod state;
+mod told;
 mod way_back;
 pub(crate) use deliver::{on_the_way_out, rt_sigreturn};
 pub(crate) use state::{
-    AtMost, Brings, Budget, ForThread, FromAChild, ItsPlace, Message, Needs, NotSent, Nth,
-    Numbered, OfProcess, Rest, Sender, Sent, SentToMany, ThreadPlace, To, Unwritten, Whose,
+    AtMost, AtWork, Brings, Budget, Comes, ForThread, FromAChild, ItsPlace, ItsWork, LiveState,
+    Message, Needs, NotSent, Nth, Numbered, OfAHalt, OfProcess, Rest, RestOfSigchld, SIGNAL,
+    Sender, Sent, SentToMany, SignalMasks, StillCounts, ThreadPlace, To, Walk, Whose,
     goes_on_at_once, others_go_first, until_a_signal,
 };
 pub(crate) use way_back::{counts, maps};
 
-impl From<Unwritten> for Early {
-    fn from(_: Unwritten) -> Self {
-        Early::Unwritten
-    }
-}
 impl From<NotSent> for Early {
     fn from(why: NotSent) -> Self {
         match why {
-            NotSent::Unwritten => Early::Unwritten,
             NotSent::TooManyWait => Errno::EAGAIN.into(),
             NotSent::NoMemory => Early::NoMemory(Errno::EAGAIN),
         }
@@ -106,13 +106,20 @@ impl<H: MayWaitForever, S: Sys> AtWait<S>
 pub(crate) fn comes_first<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>) -> Early {
     cx.me.word().take_attention();
     let (process, thread) = (cx.process(), cx.thread());
-    match me.signals().takes_for_wait(&mut cx.at, process, thread) {
+    let kernel = cx.kernel();
+    match me
+        .signals()
+        .takes_for_wait(&mut cx.at, process, thread, kernel)
+    {
         WaitSignal::Ends(signal) => {
             leaves_no_core(cx, me, signal);
             Early::Dying
         }
         WaitSignal::Runs(Then::Interrupted) if wrong!(AForkIsNeverMadeAgain) => Errno::EINTR.into(),
-        WaitSignal::Runs(_) => Early::Again,
+        // It stands on its way out, and has its alert for that again.
+        WaitSignal::Runs(_) | WaitSignal::Stops | WaitSignal::HasToStand | WaitSignal::Stands => {
+            Early::Again
+        }
         WaitSignal::Nothing => match cx.me.word().alive() {
             Ok(()) => Early::Again,
             Err(why) => why.into(),
@@ -175,12 +182,46 @@ impl NotYet {
 /// stands by then, and with one no wait sleeps.
 ///
 /// The thread takes the signal here, before the call has its answer, because the first one that it takes says what that is.
+///
+/// If the process has to stand, it does so here, and then tries again: signal(7), "Interruption of system calls and library functions by stop
+/// signals".
 pub(crate) fn waits<S: Sys, T>(
     cx: &mut Cx<'_, S>,
     me: &LinuxThread<S>,
     cut: Cut,
-    mut once: impl FnMut(&mut Cx<'_, S>) -> Result<T, NotYet>,
+    once: impl FnMut(&mut Cx<'_, S>) -> Result<T, NotYet>,
 ) -> Result<T, Early> {
+    waits_unless_it_stands(cx, me, (cut, BehindAStop::GoesOn), once).map_err(|end| match end {
+        OrStood::Early(why) => why,
+        OrStood::Stood => stop("only a call that is made again ends with a stop"),
+    })
+}
+/// What a call does once its process stood in the middle of it, and goes on.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BehindAStop {
+    /// It waits on.
+    GoesOn,
+    /// It ends there with [`OrStood::Stood`], because its caller has something to do before it's made again, or before it's over.
+    IsMadeAgain,
+}
+/// Why a wait has ended without what it waited for.
+pub(crate) enum OrStood {
+    Early(Early),
+    /// Its process stood and goes on, and no signal ends the call.
+    Stood,
+}
+impl<Why: Into<Early>> From<Why> for OrStood {
+    fn from(why: Why) -> Self {
+        OrStood::Early(why.into())
+    }
+}
+/// [`waits`], for a call that says what it does behind a stop.
+pub(crate) fn waits_unless_it_stands<S: Sys, T>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    (cut, behind): (Cut, BehindAStop),
+    mut once: impl FnMut(&mut Cx<'_, S>) -> Result<T, NotYet>,
+) -> Result<T, OrStood> {
     loop {
         let mut end = once(cx);
         if let Err(NotYet::Ended(Ended::Attention(_))) = end
@@ -190,25 +231,87 @@ pub(crate) fn waits<S: Sys, T>(
         }
         match end {
             Ok(got) => return Ok(got),
-            Err(NotYet::Early(why)) => return Err(why),
+            Err(NotYet::Early(why)) => return Err(why.into()),
             Err(NotYet::Ended(Ended::Killed(why))) => return Err(why.into()),
             Err(NotYet::Ended(Ended::TimedOut)) => stop("no call has a time limit yet"),
             Err(NotYet::Ended(Ended::Attention(_))) => {}
         }
-        // Before the look. Whoever sends one after it tells the thread once more.
-        cx.me.word().take_attention();
-        let (process, thread) = (cx.process(), cx.thread());
-        match me.signals().takes_for_wait(&mut cx.at, process, thread) {
-            WaitSignal::Ends(signal) => {
+        match next_for_a_wait(cx, me)? {
+            Awake::Ends(signal) => {
                 leaves_no_core(cx, me, signal);
-                return Err(Early::Dying);
+                return Err(Early::Dying.into());
             }
             // It runs on the way out, over the call as it stands then.
-            WaitSignal::Runs(then) => return Err(cut.answers(then)),
-            // Slice 4: another thread of the process was faster, and nothing has happened to this one.
-            WaitSignal::Nothing => {}
+            Awake::Runs(then) => return Err(cut.answers(then).into()),
+            Awake::Stood if behind == BehindAStop::IsMadeAgain => return Err(OrStood::Stood),
+            // Another thread of the process was faster, and nothing has happened to this one. Or all of them stood, and go on.
+            Awake::Stood | Awake::Nothing => {}
         }
     }
+}
+/// What a thread goes on with after its look, once it needn't stand any more.
+enum Awake {
+    Nothing,
+    /// The same, and the thread stood before that.
+    Stood,
+    Ends(Signal),
+    Runs(Then),
+}
+/// What a wait hears of a signal. The thread takes its alert before each look, so whoever tells it something behind that ends its next sleep.
+fn next_for_a_wait<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>) -> Result<Awake, Killed> {
+    let member = &me.process.family.member;
+    let kernel = cx.kernel();
+    let looks = |at: &mut At<'_, Top>, process: &Process<S>, thread: &Thread<S>| match me
+        .signals()
+        .takes_for_wait(at, process, thread, kernel)
+    {
+        WaitSignal::Nothing => Look::Got(None),
+        WaitSignal::Ends(signal) => Look::Got(Some(Awake::Ends(signal))),
+        WaitSignal::Runs(then) => Look::Got(Some(Awake::Runs(then))),
+        WaitSignal::Stops => Look::Stops,
+        WaitSignal::HasToStand => Look::HasToStand,
+        WaitSignal::Stands => Look::Stands,
+    };
+    let (came, stood) = member.stands_or_goes_on(cx, me.family.called.nth(), looks)?;
+    Ok(came.unwrap_or(match stood {
+        HasStood::Yes => Awake::Stood,
+        HasStood::No => Awake::Nothing,
+    }))
+}
+/// The same on the way out, where the thread takes a signal to run its handler.
+enum Leaving {
+    Nothing,
+    Ends(Signal),
+    Runs(Taken),
+}
+fn next_on_the_way_out<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>) -> Result<Leaving, Killed> {
+    let member = &me.process.family.member;
+    #[cfg(carrick_planted)]
+    let mut has_stood = false;
+    let kernel = cx.kernel();
+    let looks = |at: &mut At<'_, Top>, process: &Process<S>, _: &Thread<S>| match me
+        .signals()
+        .takes(at, process, kernel)
+    {
+        #[cfg(carrick_planted)]
+        Next::Runs(_) if has_stood && wrong!(ASignalDuringTheStopIsForgotten) => {
+            Look::Got(Leaving::Nothing)
+        }
+        Next::Nothing => Look::Got(Leaving::Nothing),
+        Next::Ends(signal) => Look::Got(Leaving::Ends(signal)),
+        Next::Runs(taken) => Look::Got(Leaving::Runs(taken)),
+        Next::Stops => Look::Stops,
+        Next::HasToStand => {
+            #[cfg(carrick_planted)]
+            {
+                has_stood = true
+            }
+            Look::HasToStand
+        }
+        Next::Stands => Look::Stands,
+    };
+    let (next, _) = member.stands_or_goes_on(cx, me.family.called.nth(), looks)?;
+    Ok(next)
 }
 
 /// Consumes any pending unblocked fatal signal, ends `process`, and accounts for any unwritten core.
@@ -283,8 +386,15 @@ pub(crate) fn breathe<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>) -> Result
     if wrong!(ABreathTakesAHandlersSignal) {
         if cx.me.word().take_attention() != Alerts::NONE {
             let (process, thread) = (cx.process(), cx.thread());
-            match me.signals().takes_for_wait(&mut cx.at, process, thread) {
-                WaitSignal::Nothing => {}
+            let kernel = cx.kernel();
+            match me
+                .signals()
+                .takes_for_wait(&mut cx.at, process, thread, kernel)
+            {
+                WaitSignal::Nothing
+                | WaitSignal::Stops
+                | WaitSignal::HasToStand
+                | WaitSignal::Stands => {}
                 WaitSignal::Ends(signal) => {
                     leaves_no_core(cx, me, signal);
                     return Err(Early::Dying);
@@ -301,15 +411,35 @@ pub(crate) fn breathe<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>) -> Result
     }
     Ok(())
 }
-/// The program has made a mistake, and the CPU says so. The signal ends it: signal(7). It doesn't help to ignore one that comes
-/// from a fault, to hold it back, or to be process 1 (#4698, fact 19). If the program has a handler, Linux runs that. Here nobody has
-/// written it yet for a program's own mistakes (#4825, step d). So the program ends all the same, and it's counted.
-pub(crate) fn by_mistake<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>, signal: Signal) {
-    if me.signals().has_handler(&mut cx.at, signal) && !wrong!(AHandlerIsForgotten) {
-        misses_a_handler::<S>()
+/// The program has made a mistake, and the CPU says so. This thread gets the signal at once, before any other, and nobody else can take it:
+/// signal(7). If the program has no handler for it, or ignores it or holds it back, the signal ends it, also if it's process 1 (#4698, fact
+/// 19). Otherwise the handler finds the program where it has made the mistake, and that's where it goes on after it *(record:
+/// `faults-order`)*.
+pub(crate) fn by_mistake<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>, trouble: Trouble)
+where
+    <S::A as Arch>::Regs: LinuxRegs<Extra = <S::A as Arch>::Extra>,
+{
+    let before = me.signal.last_fault(&mut cx.at);
+    let regs = cx.regs().clone();
+    let mut mistake = None;
+    cx.extra(|extra| mistake = Some(regs.mistake(trouble, extra, before)));
+    let mistake = must(mistake, "every mistake is one of Linux's");
+    me.signal.shows(&mut cx.at, mistake.shows);
+    if wrong!(TheHandlerSkipsTheInstruction)
+        && let Some(behind) = UserVa::new(carrick_arch::UserRegs::pc(&regs).wrapping_add(4))
+    {
+        cx.regs().goes_on_at(behind)
     }
-    leaves_no_core(cx, me, signal);
-    cx.end_process(Status::Signalled(signal).into())
+    let (process, thread) = (cx.process(), cx.thread());
+    let info = TakenInfo::Fault {
+        code: mistake.code,
+        addr: mistake.address,
+    };
+    let has_handler =
+        (me.signals()).queues_a_mistake(&mut cx.at, process, thread, mistake.signal, info);
+    if !has_handler {
+        leaves_no_core(cx, me, mistake.signal)
+    }
 }
 /// Whoever writes, for the moment when nobody reads any more.
 pub(crate) struct Writer<'a, S: Sys> {
@@ -338,8 +468,7 @@ impl<'a, S: Sys> Writer<'a, S> {
                 to: To::Thread(self.nth),
                 from: Sender::Process(self.pid).into(),
             };
-            let sent = (self.signals).gets(at, self.process, message);
-            must(sent.ok(), "SIGPIPE stops nobody")
+            (self.signals).gets(at, self.process, message)
         }
     }
 }
@@ -348,9 +477,17 @@ impl<'a, S: Sys> Writer<'a, S> {
 pub(crate) struct OfThread<S: Sys> {
     said: Locked<Said<S>, SignalsL, S>,
 }
+/// What a frame says of its thread, beside the registers.
+#[derive(Clone, Copy)]
+struct InAFrame {
+    stack: SigStack,
+    fault: LastFault,
+}
 struct Said<S: Sys> {
     /// Another stack for its handlers.
     stack: SigStack,
+    /// What the CPU has said about its last mistake. It stays for ever: a new thread and a child begin with it, and so does the next program.
+    last_fault: LastFault,
     /// Per-thread scratch buffer for one signal frame, lazily allocated on first handler or
     /// `rt_sigreturn` and freed on exit or `execve` (never copied on `fork`).
     frame_room: Option<FrameRoom<S>>,
@@ -363,6 +500,7 @@ impl<S: Sys> Default for OfThread<S> {
     fn default() -> Self {
         let said = Locked::new(Said {
             stack: SigStack::NONE,
+            last_fault: LastFault::NONE,
             frame_room: None,
         });
         OfThread { said }
@@ -389,9 +527,13 @@ impl<S: Sys> OfThread<S> {
         if wrong!(AChildHasNoOtherStack) {
             return OfThread::default();
         }
-        let stack = self.said.with(at, |said, _| said.stack);
+        let InAFrame {
+            stack,
+            fault: last_fault,
+        } = self.for_a_frame(at);
         let said = Locked::new(Said {
             stack,
+            last_fault,
             frame_room: None,
         });
         OfThread { said }
@@ -401,10 +543,28 @@ impl<S: Sys> OfThread<S> {
         if wrong!(ANewThreadHasItsMakersStack) {
             return self.copy(at);
         }
-        OfThread::default()
+        let said = Locked::new(Said {
+            stack: SigStack::NONE,
+            last_fault: self.last_fault(at),
+            frame_room: None,
+        });
+        OfThread { said }
     }
-    pub(super) fn stack(&self, at: &mut At<'_, Top>) -> SigStack {
-        self.said.with(at, |said, _| said.stack)
+    fn last_fault(&self, at: &mut At<'_, Top>) -> LastFault {
+        if wrong!(NobodyKnowsTheLastFault) {
+            return LastFault::NONE;
+        }
+        self.said.with(at, |said, _| said.last_fault)
+    }
+    fn shows(&self, at: &mut At<'_, Top>, fault: LastFault) {
+        self.said.with(at, |said, _| said.last_fault = fault)
+    }
+    /// Both in one hold.
+    fn for_a_frame(&self, at: &mut At<'_, Top>) -> InAFrame {
+        self.said.with(at, |said, _| InAFrame {
+            stack: said.stack,
+            fault: said.last_fault,
+        })
     }
     pub(super) fn disarm_stack(&self, at: &mut At<'_, Top>) {
         self.said.with(at, |said, _| said.stack = SigStack::NONE)
@@ -466,19 +626,8 @@ fn send<S: Sys>(
         signal?;
     }
     let to_send = signal.ok().flatten();
-    let result = me
-        .process
-        .family
-        .member
-        .sends_as(&mut cx.at, whom, to_send, to, from);
-    let anybody = match result {
-        Ok(anybody) => anybody,
-        Err(why) => {
-            signal?;
-            return Err(why.into());
-        }
-    };
-    if !anybody {
+    let member = &me.process.family.member;
+    if !member.sends_as(&mut cx.at, whom, to_send, to, from)? {
         return Err(Errno::ESRCH.into());
     }
     signal?;
@@ -536,33 +685,11 @@ fn send_to_thread<S: Sys>(
     if wrong!(ABadSignalComesFirst) {
         signal?;
     }
-    let mut sent = Ok(());
-    let mut rest = None;
-    let mut budget = Budget::of_one_hold();
-    let needs = Needs::new(signal.ok().flatten(), from.into());
-    budget.renews(at, needs, AtMost::One, from);
-    let found = member.reaches(at, process, thread, |at, who, found| {
-        let to = who.nth.map(To::Thread);
-        if let (Ok(Some(signal)), Some(to), Found::Lives { member, process }) = (signal, to, found)
-        {
-            let from = from.into();
-            let message = Message { signal, to, from };
-            budget.is_for(member.about.limit(at, Resource::PendingSignals).soft);
-            match (member.signals).tells(at, process, message, &mut budget) {
-                Ok(more) => rest = more.map(|more| (member.clone(), more)),
-                Err(why) => sent = Err(why),
-            }
-        }
-    });
-    if let Some((member, rest)) = rest {
-        sent = rest.finishes(at, &member.signals, &mut budget, others_go_first::<S>)
-    }
-    if !found {
+    if !member.sends_to_one(at, (process, thread), signal.ok().flatten(), from)? {
         return Err(Errno::ESRCH.into());
     }
     signal?;
-    sent?;
-    Ok(budget.says_so()?)
+    Ok(())
 }
 arguments! {
     pub(crate) struct RtSigactionArgs {
@@ -646,6 +773,9 @@ arguments! {
 ///
 /// The thread holds back `mask` for as long as it sleeps, and while its handler runs that and what the handler adds. Behind the handler it
 /// holds back what it did before. A shell waits for its children like this. So no signal may come between its look and its sleep.
+///
+/// If its process has to stand, the call is made again once that goes on. In between the thread holds back what it did before the call. So a handler runs
+/// that only `mask` held up, and the call sleeps on behind it *(record: `stopmatrix-edges`)*.
 pub(crate) fn rt_sigsuspend<S: Sys>(
     cx: &mut Cx<'_, S>,
     me: &LinuxThread<S>,
@@ -654,17 +784,31 @@ pub(crate) fn rt_sigsuspend<S: Sys>(
     args.mask_len.read()?;
     let these = args.mask.read().get(cx)?;
     let thread = cx.thread();
-    me.signals().suspends(&mut cx.at, these, thread)?;
-    pause(cx, me)
+    me.signals().suspends(&mut cx.at, these, thread);
+    let behind = if wrong!(AStopKeepsTheMaskOfACall) {
+        BehindAStop::GoesOn
+    } else {
+        BehindAStop::IsMadeAgain
+    };
+    match waits_unless_it_stands(cx, me, (Cut::Interrupted, behind), sleeps_for_nothing) {
+        Ok(()) => Ok(()),
+        Err(OrStood::Early(why)) => Err(why),
+        Err(OrStood::Stood) => {
+            let thread = cx.thread();
+            me.signals().wakes(&mut cx.at, thread);
+            Err(Early::Again)
+        }
+    }
 }
 /// pause(2). Only x86-64 has it, and elsewhere the C library asks `rt_sigsuspend` or `ppoll`.
 ///
 /// It sleeps until a handler has run, and there is no other answer than EINTR. A signal that does nothing doesn't end it.
 pub(crate) fn pause<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>) -> Result<(), Early> {
-    waits(cx, me, Cut::Interrupted, |cx| {
-        let slept = wait_any(&mut cx.at, &cx.me, &[], until_a_signal());
-        Ok(slept.map(|_| stop("it waits for nothing, and that has come"))?)
-    })
+    waits(cx, me, Cut::Interrupted, sleeps_for_nothing)
+}
+fn sleeps_for_nothing<S: Sys>(cx: &mut Cx<'_, S>) -> Result<(), NotYet> {
+    let slept = wait_any(&mut cx.at, &cx.me, &[], until_a_signal());
+    Ok(slept.map(|_| stop("it waits for nothing, and that has come"))?)
 }
 arguments! {
     pub(crate) struct RtSigpendingArgs {

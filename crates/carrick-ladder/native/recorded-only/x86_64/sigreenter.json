@@ -1,0 +1,39 @@
+{
+  "program": "sigreenter",
+  "arch": "x86_64",
+  "program_sha256": "6d7e70c4c5243674199a755db1a0f6a2b6b926800caae56a0121effc91215aa5",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 150,
+  "stdout_sha256": "6b4c3982fa5805a770b08d8c91ce5af430f3c23c39b1010a65666c66a84ab159",
+  "stdout": "altstack_ok=true\ninstall_ok=true\nreentered=true\nmax_depth_is_2=true\nnested_frame_below_outer=true\nboth_on_the_alternate_stack=true\nunwound_clean=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "e4039ff48d52ccb79dec66dd2cd55e27dd7352c626ccc7fb732b68d931c93051",
+    "noticed": [
+      1,
+      7,
+      9,
+      10,
+      13,
+      131,
+      158,
+      200,
+      218
+    ],
+    "unnoticed": [
+      11,
+      12,
+      14
+    ]
+  }
+}

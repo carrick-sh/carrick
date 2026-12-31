@@ -1,0 +1,41 @@
+{
+  "program": "ppollunblock",
+  "arch": "x86_64",
+  "program_sha256": "7e681b158e4d05a44bb4437011fadbe627c7c63abf1959b724aa13fc5c668b84",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 65,
+  "stdout_sha256": "99ef5c66c399b1fba85d78e66d198cd90c58f7328206ed51e19db684e6575e6e",
+  "stdout": "ppoll_returned=true\nppoll_eintr=true\nppoll_did_not_time_out=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "936b3614ec72e3f488652a7683c7ac003fba8e514961d20997d1c5bd853b1a72",
+    "noticed": [
+      1,
+      7,
+      9,
+      10,
+      13,
+      14,
+      22,
+      158,
+      200,
+      218,
+      271
+    ],
+    "unnoticed": [
+      11,
+      12,
+      131
+    ]
+  }
+}

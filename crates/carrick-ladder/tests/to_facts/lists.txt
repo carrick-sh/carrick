@@ -166,4 +166,5 @@ fn both_cpus_say_the_same() {
     assert_eq!(differ, ["kill"]);
 }
 ==== tests/children.rs
-fn cases_that_run_already() {}
+fn cases_that_run_already_a_m() {}
+fn cases_that_run_already_n_z() {}

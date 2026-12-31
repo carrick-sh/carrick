@@ -1,8 +1,8 @@
 {
   "program": "signalfd4",
   "arch": "x86_64",
-  "program_sha256": "8b6e3f953059ce614174fb4044a428552c2f65d3ba09e004b6199ff2c66140e4",
-  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "program_sha256": "502a4b98563ad1b0d5d49b9786801314fbe5a6bae1602bb6d030bb8088266541",
+  "kernel": "7.0.0-1020-azure",
   "taken": {
     "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
     "runs": 20
@@ -18,7 +18,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "bd0431b5fe669c6d4b5647c73dc1e03aa4f80f6298596c5667e21c1cde13043d",
+    "by_sha256": "70ffebc8bdaa4aa57d6163b3ee98a8da6fba118ad98f70bed1c0a1aa701012b3",
     "noticed": [
       0,
       1,

@@ -1,0 +1,41 @@
+{
+  "program": "signalfdread",
+  "arch": "aarch64",
+  "program_sha256": "8913d8ec90637a9f82bac28306792d7d8bb1416abadb0896e3a10379ebe4c36a",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 98,
+  "stdout_sha256": "be7e3b2efb18dabe3371d33ebcd95413fbe41285e2994ee9e706beb787500e5f",
+  "stdout": "signalfd_ok=true\nread_returns_full_record=true\nssi_signo_is_sigusr1=true\nshort_buffer_einval=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "6616943301f15cbe88ea32c2b6797f1cc072b32eace82b533ecfc4f506d26ca0",
+    "noticed": [
+      57,
+      63,
+      64,
+      73,
+      74,
+      96,
+      130,
+      134,
+      135,
+      222,
+      226
+    ],
+    "unnoticed": [
+      132,
+      214,
+      215
+    ]
+  }
+}

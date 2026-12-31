@@ -13,7 +13,7 @@ use carrick_wire::wrong;
 use std::{collections::BTreeSet, fs, io, path::Path};
 
 /// They stand on the core and on Linux.
-const BESIDE: [&str; 2] = [RUNNER, "carrick-oci"];
+const BESIDE: [&str; 3] = [RUNNER, "carrick-frames", "carrick-oci"];
 const RUNNER: &str = "carrick-ladder";
 
 /// A file of the core that names a crate of Linux's, and why it still does.
@@ -48,7 +48,6 @@ pub const LEFT: &[Left] = &[
     ),
     left("crates/carrick-kernel/src/model/sleeps.rs", LINUXS),
     left("crates/carrick-mem/src/mistakes.rs", A_LIST),
-    left("crates/carrick-wire/src/mistakes.rs", A_LIST),
 ];
 
 fn is_linuxs(krate: &str) -> bool {

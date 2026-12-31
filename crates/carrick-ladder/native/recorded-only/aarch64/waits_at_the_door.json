@@ -1,7 +1,7 @@
 {
   "program": "waits_at_the_door",
   "arch": "aarch64",
-  "program_sha256": "4f5912fa36358ce83831d242ef182f54ddbfaef83d60d68b228066d30ff459a4",
+  "program_sha256": "a822103321975d498ba6a3824a8d238e18398790b1f2eef333242da10ee6a123",
   "kernel": "7.0.0-1020-azure",
   "taken": {
     "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",

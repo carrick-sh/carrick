@@ -21,7 +21,10 @@ use carrick_ladder::{
         kill_without_interrupt, launch, launch_as, only_one_is_at, page, refused, short, sorted,
         stop, stop_beside, took, write, writers,
     },
-    toy::{FORK, KILL, PASS, Refusal, START, START_BESIDE, TOY, Toy, ToyRegs},
+    toy::{
+        EXIT, FORK, KILL, MAX_CODE, PASS, Refusal, START, START_BESIDE, START_INSIDE, TOY, Toy,
+        ToyRegs,
+    },
 };
 use carrick_mem::{Bytes, Goes, Pool, Pooled, Ref, Space, Sys};
 use carrick_sync::{
@@ -295,10 +298,13 @@ fn a_program_that_gives_way_keeps_its_registers() {
 }
 /// One CPU, and one of its programs computes for ever. Ten others end beside it, and the host hears at once that their
 /// outputs are closed, and that they are over. Nothing else would ring for that.
+///
+/// The clock runs, because a program that never calls gets on with time alone (#5745). While it stands, nobody else would have a turn.
 #[test]
 fn an_end_is_heard_beside_a_program_that_computes() {
     alone("an_end_is_heard_beside_a_program_that_computes", || {
         let (mut host, mut slow) = (boot(1), Slow::new(PAGE));
+        host.let_the_clock_run();
         launch(&mut host, 1, [0; 3], &code(&COMPUTE));
         slow.serve_until(&mut host, 1, News::Loaded);
         for job in 2..12 {
@@ -316,6 +322,31 @@ fn an_end_is_heard_beside_a_program_that_computes() {
         kill(&mut host, 1);
         slow.serve(&mut host, |_, _| ());
         assert_eq!(slow.news.last(), Some(&(1, KILLED)));
+        stop(host)
+    })
+}
+/// One CPU, and a program that jumps to itself. None of its registers ever changes, so it may seem never to get on (#5745). Ten others begin
+/// and end beside it all the same. Then it's stopped in the middle, and goes at once.
+#[test]
+fn a_program_that_jumps_to_itself_lets_others_in() {
+    const JUMPS: [Step; 1] = [Step::Until {
+        back: 0,
+        n: 0xdead << 32,
+    }];
+    alone("a_program_that_jumps_to_itself_lets_others_in", || {
+        let (mut host, mut slow) = (boot(1), Slow::new(PAGE));
+        host.let_the_clock_run();
+        launch(&mut host, 1, [0; 3], &code(&JUMPS));
+        slow.serve_until(&mut host, 1, News::Loaded);
+        for job in 2..12 {
+            launch(&mut host, job, [0; 3], &code(&[LEAVE]));
+            slow.serve_until(&mut host, job, EXITED)
+        }
+        // From here on nothing but the stop can end its turn.
+        host.stop_the_clock();
+        assert!(!slow.news.contains(&(1, KILLED)), "it goes on");
+        kill(&mut host, 1);
+        slow.serve_until(&mut host, 1, KILLED);
         stop(host)
     })
 }
@@ -493,6 +524,8 @@ fn a_program_kills_another_one() {
         let (mut host, mut slow) = (boot(1), Slow::new(PAGE));
         // Kept stopped under short-slices.sh / CARRICK_FAKE_CLOCK=run.
         host.stop_the_clock();
+        // The CPU sleeps before the launch, and is woken for it. From then on nobody may count on it as one that still comes.
+        serve(&mut host, &mut slow);
         let first = [
             STUCK_CHILD,
             Step::Load(NEXT),
@@ -945,7 +978,7 @@ impl Loads<Machine> for Leaver {
     fn loads(
         &self,
         cx: &mut Cx<'_, Machine>,
-        what: &Launch<Machine>,
+        payload: &Bytes<Machine>,
         toy: &dyn ThreadRole<Machine>,
     ) -> Result<(), StartError> {
         static COME: AtomicU32 = AtomicU32::new(0);
@@ -954,12 +987,11 @@ impl Loads<Machine> for Leaver {
         if n == 0 {
             for _ in 1..CPUS {
                 let another = Launch {
-                    personality: LEAVER,
-                    payload: what.payload.clone(),
+                    payload: Bytes::new(&mut cx.at, payload)?.share(&mut cx.at)?,
                     stdio: [None, None, None],
                     image: None,
                 };
-                cx.kernel().launch(&mut cx.at, another)?;
+                cx.kernel().launch(&mut cx.at, LEAVER, another)?;
             }
         }
         if n < CPUS {
@@ -978,7 +1010,7 @@ impl Loads<Machine> for Leaver {
                 assert!(clock.withdraw(&mut cx.at, &one.0).is_none())
             }
         }
-        toy.load(cx, what)
+        toy.load(cx, payload)
     }
 }
 impl Named for Leaver {
@@ -1253,6 +1285,43 @@ fn a_child_that_faults_is_no_success() {
         serve(&mut host, &mut slow);
         let ended = [(1, News::Loaded), (1, EXITED)];
         assert_eq!(slow.news, ended, "it takes a child's fault for a success");
+        stop(host)
+    })
+}
+/// The toy's `START_INSIDE` answers with the exit code of the child, or refuses one that makes a mistake and one that is too long to load.
+#[test]
+fn a_child_in_the_same_container_says_how_it_ended() {
+    alone("a_child_in_the_same_container_says_how_it_ended", || {
+        const CHILD: u64 = CODE + 4 * Step::LEN;
+        const NOWHERE: u64 = 1 << 40;
+        let refuses = Refusal::NoStart as u64;
+        let cases = [
+            (Step::Call([EXIT, 7, 0]), Step::LEN, 7),
+            (Step::Load(NOWHERE), Step::LEN, refuses),
+            (Step::Call([EXIT, 7, 0]), MAX_CODE as u64 + 1, refuses),
+        ];
+        let (mut host, mut slow) = (boot(1), Slow::new(PAGE));
+        for (job, (child, len, n)) in (1..).zip(cases) {
+            let own = [
+                write(CODE, 10),
+                Step::Call([START_INSIDE, CHILD, len]),
+                // As long as it gets another answer, it writes one more line and starts another child.
+                Step::Until { back: 2, n },
+                LEAVE,
+            ];
+            let both = [&own, &[child][..]].concat();
+            launch(&mut host, job, [0, 1, 0], &code(&both));
+            // It is over, or it waits for room.
+            let sends = slow.keep(&mut host, |_, asked| matches!(asked, Request::Send { .. }));
+            kill(&mut host, job);
+            for send in sends {
+                slow.take(&mut host, send)
+            }
+            serve(&mut host, &mut slow);
+            let ended = [(job, News::Loaded), (job, EXITED)];
+            assert_eq!(slow.news, ended, "it gets another answer than {n}");
+            slow.news.clear()
+        }
         stop(host)
     })
 }
@@ -1617,10 +1686,10 @@ where
     fn loads(
         &self,
         cx: &mut Cx<'_, S>,
-        what: &Launch<S>,
+        payload: &Bytes<S>,
         toy: &dyn ThreadRole<S>,
     ) -> Result<(), StartError> {
-        let numbers = Cursor::new(&what.payload).take::<[u64; 4]>();
+        let numbers = Cursor::new(payload).take::<[u64; 4]>();
         let numbers = numbers.expect("four numbers");
         let [apart, side_by_side, size, few] = numbers.map(|n| n as usize);
         let frames = if side_by_side == 0 {
@@ -1628,12 +1697,7 @@ where
         } else {
             Free::SideBySide(side_by_side)
         };
-        let stuck = Launch {
-            personality: TOY,
-            payload: Bytes::new(&mut cx.at, STUCK)?.share(&mut cx.at)?,
-            stdio: [None, None, None],
-            image: None,
-        };
+        let stuck = Bytes::new(&mut cx.at, STUCK)?;
         let mut all = Hoard::<S>::new(&mut cx.at, LITTLE);
         all.leave(&mut cx.at, frames, None, Some((size, few)));
         toy.load(cx, &stuck)
@@ -1658,6 +1722,14 @@ where
         self.0.audit(idle)
     }
 }
+/// How a launch went beside a program that has all the memory but for a little.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Went {
+    Ran,
+    /// It wanted a page of its program's, which nobody goes on without. So the largest program ended, and it ran.
+    EndedTheOther,
+    HadNoMemory,
+}
 /// A machine on which each launch finds just so much memory.
 ///
 /// One CPU, or the control thread would give memory back while the program loads, and nobody could say where that
@@ -1680,9 +1752,9 @@ impl Tight {
         serve(&mut host, &mut slow);
         Tight { host, slow, job: 0 }
     }
-    /// A program with two outputs. How much its launch got, whether it got a stack, and whether all that was enough.
+    /// A program with two outputs. How much its launch got, whether it got a stack, and how it went.
     /// Then a kill frees all the memory again.
-    fn launch_with(&mut self, frames: Free, size: usize, few: usize) -> (u64, bool, bool) {
+    fn launch_with(&mut self, frames: Free, size: usize, few: usize) -> (u64, bool, Went) {
         let Tight { host, slow, job } = self;
         let left = (frames, size, few);
         let [apart, side_by_side] = match frames {
@@ -1701,15 +1773,22 @@ impl Tight {
         let got = |what: Count| has[what as usize] - had[what as usize];
         kill(host, *job);
         serve(host, slow);
-        assert_eq!(slow.news.pop(), Some((*job, NEVER_RAN)));
-        let news: Vec<_> = slow.news.drain(..).map(|(_, news)| news).collect();
-        let ran = news == [News::Loaded, EXITED];
-        let failed = news == [News::NotStarted(StartError::NoMemory)];
-        assert!(ran || failed, "with {left:?}: {news:?}");
+        let news: Vec<_> = slow.news.drain(..).collect();
+        let the_other = (*job, NEVER_RAN);
+        let own = |news| (*job + 1, news);
+        let went = if news == [own(News::Loaded), own(EXITED), the_other] {
+            Went::Ran
+        } else if news == [the_other, own(News::Loaded), own(EXITED)] {
+            Went::EndedTheOther
+        } else if news == [own(News::NotStarted(StartError::NoMemory)), the_other] {
+            Went::HadNoMemory
+        } else {
+            panic!("with {left:?}: {news:?}")
+        };
         let what = "frames, pieces of the heap and kernel stacks";
         assert_eq!(host.out(), before, "{what}, with {left:?}");
         let memory = got(Count::PieceOut) + got(Count::FrameOut);
-        (memory, got(Count::StackOut) != 0, ran)
+        (memory, got(Count::StackOut) != 0, went)
     }
 }
 /// Everything that a launch allocates, one after the other, isn't there. The host hears that, and nothing is lost.
@@ -1720,8 +1799,8 @@ fn no_memory_for_a_launch_is_reported() {
         let mut tight = Tight::boot();
         let mut launch_with = |frames, size, few| tight.launch_with(Free::Apart(frames), size, few);
         let mut places = BTreeSet::new();
-        let mut note = |(got, _, ran): (u64, bool, bool)| {
-            if !ran {
+        let mut note = |(got, _, went): (u64, bool, Went)| {
+            if went == Went::HadNoMemory {
                 places.insert(got);
             }
         };
@@ -1743,7 +1822,7 @@ fn no_memory_for_a_launch_is_reported() {
         let all = loop {
             let enough = launch_with(frames, 0, ENOUGH);
             note(enough);
-            let (got, has_stack, ran) = enough;
+            let (got, has_stack, went) = enough;
             if has_stack && takes_a_stack.is_none() {
                 takes_a_stack = Some(frames)
             }
@@ -1757,7 +1836,7 @@ fn no_memory_for_a_launch_is_reported() {
                     }
                 }
             }
-            if ran {
+            if went == Went::Ran {
                 break got;
             }
             frames += 1
@@ -1783,7 +1862,7 @@ fn no_memory_for_a_launch_is_reported() {
 fn the_streams_of_a_launch_take_theirs_first() {
     alone("the_streams_of_a_launch_take_theirs_first", || {
         let mut tight = Tight::boot();
-        let mut enough = |frames| tight.launch_with(frames, 0, ENOUGH).2;
+        let mut enough = |frames| tight.launch_with(frames, 0, ENOUGH).2 == Went::Ran;
         // Its stack stays for all others.
         assert!(enough(Free::SideBySide(100)));
         let apart = (0..100).find(|n| enough(Free::Apart(*n)));
@@ -1820,16 +1899,16 @@ where
     fn loads(
         &self,
         cx: &mut Cx<'_, S>,
-        what: &Launch<S>,
+        payload: &Bytes<S>,
         toy: &dyn ThreadRole<S>,
     ) -> Result<(), StartError> {
-        if what.payload.is_empty() {
+        if payload.is_empty() {
             let _shared = self.2.with(&mut cx.at, |shared, _| shared.0.take());
             let mut all = Hoard::<S>::new(&mut cx.at, LITTLE);
             all.leave(&mut cx.at, Free::Apart(0), None, None);
-            return toy.load(cx, what);
+            return toy.load(cx, payload);
         }
-        toy.load(cx, what)?;
+        toy.load(cx, payload)?;
         let shared = cx.space.duplicate(&mut cx.at, &cx.me, |_| Goes::Too);
         let shared = shared.or(Err(StartError::NoMemory))?;
         let old = self.2.with(&mut cx.at, |known, _| known.0.replace(shared));

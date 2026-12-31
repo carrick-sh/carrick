@@ -5,7 +5,7 @@
     reason = "the host writes the buffer, and has stopped before anybody reads it"
 )]
 use crate::{
-    FlowWant, Kernel, Launch, OutWant, Process, Stream, Way,
+    Ask, FlowWant, Kernel, Launch, OutWant, Process, Stream, Way,
     drain::drain_quietly,
     job::{Job, Stdio, report},
 };
@@ -38,6 +38,7 @@ pub(crate) fn control<S: Sys>(
     let words = S::memory().keep_zeroed(at, room / size_of::<AtomicU64>());
     let words = must(words.ok(), "no memory for the first command");
     let (buffer, into) = shared::<S>(words);
+    kernel.has_the_rests(at);
     requests.ask_for_command(at, into);
     let mut forgotten = None;
     loop {
@@ -48,7 +49,10 @@ pub(crate) fn control<S: Sys>(
         }
         let (verb, command, payload) = read(at, &buffer, len);
         if verb == Verb::Stop {
-            return kernel.end_all(at);
+            kernel.end_all(at);
+            // Whoever still leaves may leave something for that thread.
+            let have_left = kernel.waits_for_the_last(at, me);
+            return kernel.rests.is_over(at, have_left);
         }
         if verb == Verb::Kill {
             // Before the next question: that tells the host that it's done.
@@ -57,6 +61,17 @@ pub(crate) fn control<S: Sys>(
             } else {
                 Job::kill(at, kernel, command.job)
             }
+        }
+        if verb == Verb::Interrupt {
+            Job::ask(at, kernel, command.job, Ask::Interrupt)
+        }
+        if verb == Verb::Finish {
+            let what = if wrong!(ToFinishIsAnInterrupt) {
+                Ask::Interrupt
+            } else {
+                Ask::Finish
+            };
+            Job::ask(at, kernel, command.job, what)
         }
         if verb == Verb::WallClock {
             kernel.wall_changed(at)
@@ -124,7 +139,7 @@ fn read<S: Sys>(
     // Each says only what it needs.
     let job = match verb {
         Verb::Launch => return (verb, command, Bytes::copy(at, &payload)),
-        Verb::Kill => command.job.0,
+        Verb::Kill | Verb::Interrupt | Verb::Finish => command.job.0,
         Verb::Stop | Verb::WallClock => 0,
     };
     let needed = Command {
@@ -196,12 +211,11 @@ fn try_to_launch<S: Sys>(
     let payload = payload?.share(at)?;
     open(at, kernel, command.stdio, stdio)?;
     let what = Launch {
-        personality: command.personality,
         payload,
         stdio: stdio.clone(),
         image,
     };
-    kernel.launch(at, what)
+    kernel.launch(at, command.personality, what)
 }
 /// The same offer twice is one stream, so what goes to both keeps its order.
 fn open<S: Sys>(

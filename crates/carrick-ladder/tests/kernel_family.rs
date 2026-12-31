@@ -45,6 +45,10 @@ fn a_child_killed_before_its_first_step() {
     passes("a_child_killed_before_its_first_step", 200);
 }
 #[test]
+fn an_inside_launch_runs() {
+    passes("an_inside_launch_runs", 200);
+}
+#[test]
 fn an_abandoned_child_leaves_nothing() {
     passes("an_abandoned_child_leaves_nothing", 200);
 }
@@ -56,7 +60,7 @@ fn a_fork_without_memory_leaves_nothing() {
     // A change that gives a fork more to allocate, or less, changes this number too. The program hasn't touched its stack by
     // then, so nothing is allocated for that. Nobody has read an Arm CPU's number yet.
     if cfg!(target_arch = "x86_64") {
-        assert_eq!(places, 12, "at so many places a fork can fail")
+        assert_eq!(places, 13, "at so many places a fork can fail")
     }
 }
 #[test]

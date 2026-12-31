@@ -623,11 +623,11 @@ fn a_part_doesnt_name_a_file_that_is_gone() {
 #[test]
 fn a_split_word_that_no_test_has_is_red() {
     for (env_var, want) in [
-        ("NO_ONE", "no test has the first word"),
-        ("NO_TURNS", "no other test has the second word"),
-        ("NO_OTHER", "every test has one of them"),
+        ("NO_ONE", "no test has only the word \"model::memory::\""),
+        ("NO_TURNS", "no test has only the word \"model::pieces::\""),
+        ("NO_OTHER", "no test has none of them"),
     ] {
-        for part in ["kernel", "pages", "turns", "models"] {
+        for part in ["kernel", "waits", "pages", "turns", "models", "long-models"] {
             let mut sh = checks(&root(), part);
             sh.env(env_var, "yes");
             let out = sh.output().expect("sh");
@@ -638,6 +638,19 @@ fn a_split_word_that_no_test_has_is_red() {
                 "{part} ({env_var}) did not explain why it failed: {said}"
             );
         }
+    }
+}
+/// The same for the word that splits the tests of the guests' crates.
+///
+/// No mistake: the check is in the script, and nothing can be planted there.
+#[test]
+fn guests_without_models_are_red() {
+    for part in ["guests", "guest-models"] {
+        let mut sh = checks(&root(), part);
+        let out = sh.env("NO_ONE", "yes").output().expect("sh");
+        let said = String::from_utf8(out.stderr).expect("text");
+        assert!(!out.status.success(), "{part} passed without a model");
+        assert!(said.contains("no test has that word"), "{part}: {said}")
     }
 }
 /// A red test hides no other one, and the part is red all the same. And a `compile_fail` test sees which error it gets.
@@ -671,4 +684,470 @@ fn ci_starts_every_part_of_the_checks() {
     assert_eq!(checks_not_started(&ours), [""; 0], "checks.yml lacks these");
     let sync = "- run: cargo test --locked -p carrick-sync --all-targets";
     assert!(ours.contains(sync), "the parts leave carrick-sync out");
+}
+
+/// Runs `scripts/test-times.sh` without CI environment variables.
+fn test_times(args: &[&str]) -> Command {
+    let mut sh = Command::new("sh");
+    sh.arg(root().join("scripts/test-times.sh")).args(args);
+    sh.env_remove("GITHUB_RUN_ID")
+        .env_remove("GITHUB_REPOSITORY");
+    sh
+}
+
+/// Checks that in a workflow's `limits` job, `scripts/test-times.sh` runs AFTER `scripts/limits.sh`
+/// with `!cancelled()`, `continue-on-error: true`, and `timeout-minutes:` so it can neither run before
+/// nor alter `limits`'s verdict (even if `gh` hangs).
+fn check_test_times_step(workflow: &str) -> Result<(), String> {
+    let mut in_limits = false;
+    let mut saw_limits_sh = false;
+    let mut saw_test_times = false;
+    let mut step_if_not_cancelled = false;
+    let mut step_continue_on_error = false;
+    let mut step_timeout = false;
+    for line in workflow.lines() {
+        if line == "  limits:" {
+            in_limits = true;
+            continue;
+        }
+        if in_limits && line.starts_with("  ") && !line.starts_with("   ") && line.ends_with(':') {
+            break;
+        }
+        if !in_limits {
+            continue;
+        }
+        let trimmed = line.trim();
+        if trimmed.starts_with("- ") {
+            step_if_not_cancelled = false;
+            step_continue_on_error = false;
+            step_timeout = false;
+        }
+        let rest = trimmed.strip_prefix("- ").unwrap_or(trimmed);
+        if rest.starts_with("if:") && rest.contains("!cancelled()") {
+            step_if_not_cancelled = true;
+        } else if rest == "continue-on-error: true" {
+            step_continue_on_error = true;
+        } else if rest.starts_with("timeout-minutes:") {
+            step_timeout = true;
+        } else if rest.starts_with("run:") {
+            if rest.contains("scripts/limits.sh") {
+                saw_limits_sh = true;
+            }
+            if rest.contains("scripts/test-times.sh") {
+                if !saw_limits_sh {
+                    return Err("scripts/test-times.sh must run after scripts/limits.sh".into());
+                }
+                if !step_if_not_cancelled {
+                    return Err("scripts/test-times.sh must have `!cancelled()`".into());
+                }
+                if !step_continue_on_error {
+                    return Err("scripts/test-times.sh must have `continue-on-error: true`".into());
+                }
+                if !step_timeout {
+                    return Err("scripts/test-times.sh must have `timeout-minutes:`".into());
+                }
+                saw_test_times = true;
+            }
+        }
+    }
+    if !saw_test_times {
+        return Err("limits job does not run scripts/test-times.sh".into());
+    }
+    Ok(())
+}
+
+/// Per-test timing report: top 20 with job share, slower-than-main (>= 2x and +5s), same machine kind only,
+/// `not compared` for missing jobs/tests/machines, near-limit gathering, and always exits 0.
+///
+/// No mistake: the report is a script (`scripts/test-times.sh`), and nothing can be planted there.
+#[test]
+fn test_times_reports_top_20_slower_than_main_and_near_limits() {
+    let base_dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("test-times-base");
+    let cur_dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("test-times-cur");
+    let _ = fs::remove_dir_all(&base_dir);
+    let _ = fs::remove_dir_all(&cur_dir);
+    fs::create_dir_all(&base_dir).expect("base dir");
+    fs::create_dir_all(&cur_dir).expect("cur dir");
+
+    // Baseline has `checks (ladder)` on x86-64 and `moved-job` on x86-64.
+    let base_jobs = r#"{
+      "jobs": [
+        {"id": 10, "name": "checks (ladder)", "conclusion": "success",
+         "started_at": "2026-12-29T10:00:00Z", "completed_at": "2026-12-29T10:02:00Z",
+         "labels": ["ubuntu-24.04"]},
+        {"id": 11, "name": "moved-job", "conclusion": "success",
+         "started_at": "2026-12-29T10:00:00Z", "completed_at": "2026-12-29T10:02:00Z",
+         "labels": ["ubuntu-24.04"]}
+      ]
+    }"#;
+    fs::write(base_dir.join("jobs.json"), base_jobs).expect("base jobs");
+    let mut base_log_10 =
+        String::from("     Running tests/foo.rs (target/debug/deps/foo-0123456789abcdef)\n");
+    base_log_10.push_str("test slow_regression ... ok <4.000s>\n");
+    base_log_10.push_str("test small_noise ... ok <0.100s>\n");
+    base_log_10.push_str("test mild_slower ... ok <20.000s>\n");
+    for i in 1..=22 {
+        base_log_10.push_str(&format!("test bulk_{i:02} ... ok <1.000s>\n"));
+    }
+    fs::write(base_dir.join("10.log"), base_log_10).expect("base 10.log");
+    fs::write(
+        base_dir.join("11.log"),
+        "     Running tests/bar.rs (target/debug/deps/bar-0123456789abcdef)\n\
+         test cross_arch ... ok <2.000s>\n",
+    )
+    .expect("base 11.log");
+
+    // Current run:
+    // - `checks (ladder)` (ubuntu-24.04, 100s): regression (4s -> 15s), small noise (0.1s -> 0.5s),
+    //   mild slower (20s -> 35s = 1.75x), new_test (not in baseline), 22 bulk tests, and a Close-to-limit warning.
+    // - `moved-job` (ubuntu-24.04-arm, different machine!): 2s -> 20s must NOT be compared!
+    // - `brand-new-job` (ubuntu-24.04, not in baseline): must say `not compared`.
+    // - `lint (normal)`: skipped by SKIP_JOB_BASES.
+    let cur_jobs = r#"{
+      "jobs": [
+        {"id": 20, "name": "checks (ladder)", "conclusion": "success",
+         "started_at": "2026-12-29T11:00:00Z", "completed_at": "2026-12-29T11:01:40Z",
+         "labels": ["ubuntu-24.04"]},
+        {"id": 21, "name": "moved-job", "conclusion": "success",
+         "started_at": "2026-12-29T11:00:00Z", "completed_at": "2026-12-29T11:01:40Z",
+         "labels": ["ubuntu-24.04-arm"]},
+        {"id": 22, "name": "brand-new-job", "conclusion": "success",
+         "started_at": "2026-12-29T11:00:00Z", "completed_at": "2026-12-29T11:00:50Z",
+         "labels": ["ubuntu-24.04"]},
+        {"id": 23, "name": "lint (normal)", "conclusion": "success",
+         "started_at": "2026-12-29T11:00:00Z", "completed_at": "2026-12-29T11:05:00Z",
+         "labels": ["ubuntu-24.04"]}
+      ]
+    }"#;
+    fs::write(cur_dir.join("jobs.json"), cur_jobs).expect("cur jobs");
+    let mut cur_log_20 = String::from(
+        "2026-12-29T11:00:01.1234567Z \x1b[1;32m     Running\x1b[0m tests/foo.rs (target/debug/deps/foo-fedcba9876543210)\n\
+         2026-12-29T11:00:16.0000000Z test slow_regression ... \x1b[32mok\x1b[0m <15.000s>\n\
+         2026-12-29T11:00:17.0000000Z test small_noise ... ok <0.500s>\n\
+         2026-12-29T11:00:52.0000000Z test mild_slower ... ok <35.000s>\n\
+         2026-12-29T11:00:55.0000000Z test brand_new_test ... FAILED <3.000s>\n\
+         2026-12-29T11:00:56.0000000Z ##[warning]mild_slower took 35.0 s, and its limit is 50 s\n\
+         2026-12-29T11:00:57.0000000Z ##[warning]Split these jobs: checks (ladder)\n",
+    );
+    for i in 1..=22 {
+        cur_log_20.push_str(&format!(
+            "test bulk_{i:02} ... ok <{:.3}s>\n",
+            1.0 + (i as f64) * 0.01
+        ));
+    }
+    fs::write(cur_dir.join("20.log"), cur_log_20).expect("cur 20.log");
+    fs::write(
+        cur_dir.join("21.log"),
+        "     Running tests/bar.rs (target/debug/deps/bar-fedcba9876543210)\n\
+         test cross_arch ... ok <20.000s>\n",
+    )
+    .expect("cur 21.log");
+    fs::write(
+        cur_dir.join("22.log"),
+        "     Running tests/baz.rs (target/debug/deps/baz-fedcba9876543210)\n\
+         test only_in_new_job ... ok <12.000s>\n",
+    )
+    .expect("cur 22.log");
+
+    let out = test_times(&[
+        "--from-dir",
+        cur_dir.to_str().expect("utf8"),
+        "--baseline-dir",
+        base_dir.to_str().expect("utf8"),
+    ])
+    .output()
+    .expect("sh");
+    let said = String::from_utf8(out.stdout).expect("text");
+    assert!(
+        out.status.success(),
+        "test-times.sh must never be red: {said}"
+    );
+
+    // Top 20 includes mild_slower with 35.0% of checks (ladder) 100s, and stops at 20.
+    assert!(
+        said.contains("35.00s (35.0% of checks (ladder) 100s) [foo] mild_slower"),
+        "{said}"
+    );
+    assert!(said.contains(" 20. "), "{said}");
+    assert!(!said.contains(" 21. "), "must cap at top 20: {said}");
+
+    // Only slow_regression is flagged as slower than on main; small_noise, mild_slower, and cross_arch are not.
+    assert!(
+        said.contains("::warning title=Slower than on main::+11.0s (3.8x, 4.0s -> 15.0s, job share 3.3% -> 15.0%) in checks (ladder) [foo] slow_regression"),
+        "{said}"
+    );
+    assert!(
+        !said.contains("Slower than on main::") || !said.contains("small_noise"),
+        "sub-5s noise must not warn: {said}"
+    );
+    assert!(
+        !said
+            .lines()
+            .any(|l| l.starts_with("::warning title=Slower than on main::")
+                && l.contains("mild_slower")),
+        "1.75x must not warn: {said}"
+    );
+    assert!(
+        !said
+            .lines()
+            .any(|l| l.starts_with("::warning title=Slower than on main::")
+                && l.contains("cross_arch")),
+        "different machine kind must never be compared: {said}"
+    );
+    assert!(
+        said.contains("not compared (different machine kind): moved-job"),
+        "{said}"
+    );
+    assert!(
+        said.contains("not compared (jobs not in baseline): brand-new-job"),
+        "{said}"
+    );
+    assert!(
+        said.contains("not compared (test not in baseline)"),
+        "{said}"
+    );
+
+    // Near-limit warning gathered from real GitHub `##[warning]` log format (unrelated warnings ignored).
+    assert!(
+        said.contains("::warning title=Test close to its limit::[checks (ladder)] mild_slower took 35.0 s, and its limit is 50 s"),
+        "{said}"
+    );
+    assert!(
+        !said.contains("Split these jobs"),
+        "non-limit ##[warning] must not be reported as a test near its limit: {said}"
+    );
+}
+
+/// A uniformly slower runner under the same label does not trigger false per-test regression warnings.
+///
+/// No mistake: the normalization is in `scripts/test-times.sh`, and nothing can be planted there.
+#[test]
+fn test_times_normalizes_uniform_runner_slowdown() {
+    let base_dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("test-times-norm-base");
+    let cur_dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("test-times-norm-cur");
+    let _ = fs::remove_dir_all(&base_dir);
+    let _ = fs::remove_dir_all(&cur_dir);
+    fs::create_dir_all(&base_dir).expect("base dir");
+    fs::create_dir_all(&cur_dir).expect("cur dir");
+
+    let jobs = r#"{"jobs": [{"id": 1, "name": "checks (kernel)", "conclusion": "success",
+        "started_at": "2026-12-29T10:00:00Z", "completed_at": "2026-12-29T10:05:00Z",
+        "labels": ["ubuntu-24.04"]}]}"#;
+    fs::write(base_dir.join("jobs.json"), jobs).expect("base jobs");
+    fs::write(cur_dir.join("jobs.json"), jobs).expect("cur jobs");
+
+    // Every test in the job is 2.0x slower (e.g. a slower runner under ubuntu-24.04).
+    let mut base_log = String::new();
+    let mut cur_log = String::new();
+    for i in 1..=5 {
+        base_log.push_str(&format!("test t_{i} ... ok <10.000s>\n"));
+        cur_log.push_str(&format!("test t_{i} ... ok <20.000s>\n"));
+    }
+    fs::write(base_dir.join("1.log"), base_log).expect("base log");
+    fs::write(cur_dir.join("1.log"), cur_log).expect("cur log");
+
+    let out = test_times(&[
+        "--from-dir",
+        cur_dir.to_str().expect("utf8"),
+        "--baseline-dir",
+        base_dir.to_str().expect("utf8"),
+    ])
+    .output()
+    .expect("sh");
+    let said = String::from_utf8(out.stdout).expect("text");
+    assert!(out.status.success(), "{said}");
+    assert!(
+        !said.contains("::warning title=Slower than on main::"),
+        "uniform 2x runner slowdown must not warn: {said}"
+    );
+}
+
+/// At most 10 `::warning::` lines are emitted per run; the rest are reported as a count.
+///
+/// No mistake: the cap is in `scripts/test-times.sh`, and nothing can be planted there.
+#[test]
+fn test_times_caps_warnings_at_ten() {
+    let base_dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("test-times-cap-base");
+    let cur_dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("test-times-cap-cur");
+    let _ = fs::remove_dir_all(&base_dir);
+    let _ = fs::remove_dir_all(&cur_dir);
+    fs::create_dir_all(&base_dir).expect("base dir");
+    fs::create_dir_all(&cur_dir).expect("cur dir");
+
+    let jobs = r#"{"jobs": [{"id": 1, "name": "checks (ladder)", "conclusion": "success",
+        "started_at": "2026-12-29T10:00:00Z", "completed_at": "2026-12-29T10:05:00Z",
+        "labels": ["ubuntu-24.04"]}]}"#;
+    fs::write(base_dir.join("jobs.json"), jobs).expect("base jobs");
+    fs::write(cur_dir.join("jobs.json"), jobs).expect("cur jobs");
+
+    let mut base_log = String::new();
+    let mut cur_log = String::new();
+    for i in 1..=5 {
+        base_log.push_str(&format!("test steady_{i:02} ... ok <50.000s>\n"));
+        cur_log.push_str(&format!("test steady_{i:02} ... ok <50.000s>\n"));
+    }
+    for i in 1..=12 {
+        base_log.push_str(&format!("test reg_{i:02} ... ok <2.000s>\n"));
+        cur_log.push_str(&format!("test reg_{i:02} ... ok <10.000s>\n"));
+    }
+    for i in 1..=3 {
+        cur_log.push_str(&format!(
+            "2026-12-29T10:04:00.0000000Z ##[warning]lim_{i} took 80.0 s, and its limit is 120 s\n"
+        ));
+    }
+    fs::write(base_dir.join("1.log"), base_log).expect("base log");
+    fs::write(cur_dir.join("1.log"), cur_log).expect("cur log");
+
+    let out = test_times(&[
+        "--from-dir",
+        cur_dir.to_str().expect("utf8"),
+        "--baseline-dir",
+        base_dir.to_str().expect("utf8"),
+    ])
+    .output()
+    .expect("sh");
+    let said = String::from_utf8(out.stdout).expect("text");
+    assert!(out.status.success(), "{said}");
+    let warn_count = said
+        .lines()
+        .filter(|line| line.starts_with("::warning "))
+        .count();
+    assert_eq!(warn_count, 10, "must emit at most 10 warnings:\n{said}");
+    assert!(
+        said.contains("6 more warning(s) omitted; see full report above"),
+        "{said}"
+    );
+}
+
+/// GitHub being unavailable or `GITHUB_RUN_ID` missing warns and exits 0 (never red).
+///
+/// No mistake: the script handles it, and nothing can be planted there.
+#[test]
+fn test_times_never_fails_when_github_is_down() {
+    let stand_in = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/limits");
+    let path = format!("{}:{}", stand_in.display(), env::var("PATH").expect("PATH"));
+    let out = test_times(&["17"]).env("PATH", &path).output().expect("sh");
+    let said = String::from_utf8(out.stdout).expect("text");
+    assert!(out.status.success(), "must exit 0 when gh fails: {said}");
+    assert!(said.contains("::warning title=Test times::"), "{said}");
+
+    let out_no_id = test_times(&[]).env("PATH", &path).output().expect("sh");
+    let said_no_id = String::from_utf8(out_no_id.stdout).expect("text");
+    assert!(
+        out_no_id.status.success(),
+        "must exit 0 with no run id: {said_no_id}"
+    );
+    assert!(said_no_id.contains("No run id given"), "{said_no_id}");
+}
+
+/// The timing report runs in `limits` after `scripts/limits.sh` and cannot change `limits`'s verdict.
+///
+/// No mistake: the step placement is in the workflow and `scripts/test-times.sh` is a script.
+#[test]
+fn test_times_runs_after_limits_verdict_and_cannot_change_it() {
+    let valid = "\
+jobs:
+  limits:
+    steps:
+      - run: scripts/limits.sh
+      - if: ${{ !cancelled() }}
+        continue-on-error: true
+        timeout-minutes: 2
+        run: scripts/test-times.sh
+";
+    assert_eq!(check_test_times_step(valid), Ok(()));
+
+    let before = "\
+jobs:
+  limits:
+    steps:
+      - if: ${{ !cancelled() }}
+        continue-on-error: true
+        timeout-minutes: 2
+        run: scripts/test-times.sh
+      - run: scripts/limits.sh
+";
+    assert!(
+        check_test_times_step(before).is_err(),
+        "before limits.sh must fail"
+    );
+
+    let no_continue = "\
+jobs:
+  limits:
+    steps:
+      - run: scripts/limits.sh
+      - if: ${{ !cancelled() }}
+        timeout-minutes: 2
+        run: scripts/test-times.sh
+";
+    assert!(
+        check_test_times_step(no_continue).is_err(),
+        "missing continue-on-error must fail"
+    );
+
+    let no_timeout = "\
+jobs:
+  limits:
+    steps:
+      - run: scripts/limits.sh
+      - if: ${{ !cancelled() }}
+        continue-on-error: true
+        run: scripts/test-times.sh
+";
+    assert!(
+        check_test_times_step(no_timeout).is_err(),
+        "missing timeout-minutes must fail"
+    );
+
+    let ours = fs::read_to_string(root().join(".github/workflows/checks.yml")).expect("workflow");
+    if ours.contains("scripts/test-times.sh") {
+        assert_eq!(check_test_times_step(&ours), Ok(()));
+    }
+
+    // Running `test-times.sh` after a failing `limits.sh` still exits 0 without altering `limits.sh`'s verdict.
+    let (_, limits_ok) = says_of("limits-verdict.yml", WORKFLOW, "60 documents (one)\n");
+    assert!(!limits_ok, "limits.sh must be red on unknown job");
+    let stand_in = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/limits");
+    let path = format!("{}:{}", stand_in.display(), env::var("PATH").expect("PATH"));
+    let report = test_times(&["17"]).env("PATH", path).output().expect("sh");
+    assert!(
+        report.status.success(),
+        "test-times.sh must exit 0 after red limits.sh"
+    );
+}
+
+/// `scripts/run-test.sh` asks libtest for per-test durations when `CARRICK_REPORT_TIME=1`.
+///
+/// No mistake: `scripts/run-test.sh` is a shell script, and nothing can be planted there.
+#[test]
+fn run_test_reports_time_when_asked() {
+    let runner = root().join("scripts/run-test.sh");
+    let us = env::current_exe().expect("this test binary");
+    let out = Command::new(&runner)
+        .arg(&us)
+        .args(["--exact", "a_job_close_to_its_limit_is_named"])
+        .env("CARRICK_REPORT_TIME", "1")
+        .output()
+        .expect("run-test.sh");
+    let said = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{said}");
+    assert!(
+        said.contains("test a_job_close_to_its_limit_is_named ... ok <") && said.contains("s>"),
+        "expected <...s> timing in output: {said}"
+    );
+
+    let off = Command::new(&runner)
+        .arg(&us)
+        .args(["--exact", "a_job_close_to_its_limit_is_named"])
+        .env("CARRICK_REPORT_TIME", "0")
+        .env("GITHUB_ACTIONS", "true")
+        .output()
+        .expect("run-test.sh");
+    let said_off = String::from_utf8_lossy(&off.stdout);
+    assert!(off.status.success(), "{said_off}");
+    assert!(
+        !said_off.contains("ok <"),
+        "CARRICK_REPORT_TIME=0 must suppress --report-time: {said_off}"
+    );
 }

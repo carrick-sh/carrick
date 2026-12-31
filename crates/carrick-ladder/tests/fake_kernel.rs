@@ -3,7 +3,10 @@ use carrick_arch::{Arch, CpuId, Frame, HaltCode, PAGE, Ticks, UserVa};
 use carrick_kernel::{
     AllIdle, Ask, Cx, Exiting, Finding, Kernel, Kill, Kinds, LastOut, Launch, LeftAt, Named,
     Personality, Process, ProcessRole, Real, Roles, StallReport, Stream, ThreadRole, Trouble,
-    drain_here, run, run_with,
+    drain_here,
+    lookout::{Awaits, There},
+    run, run_with,
+    shown::{Comes, Rests, Shown, Wants, Watching},
 };
 use carrick_ladder::{
     alone::{alone, stops},
@@ -14,25 +17,27 @@ use carrick_ladder::{
 };
 use carrick_machine::Noted;
 use carrick_mem::{
-    Bytes, Counted, Pool, Pooled, Ref, STEPS_IN_ONE_HOLD, Space, Sys, TakeError, Transfer,
-    UserRange, as_dyn,
+    Bytes, Counted, Pool, Pooled, Ref, STEPS_IN_ONE_HOLD, STEPS_OF_A_LOOK, Space, Sys, TakeError,
+    Transfer, UserRange, as_dyn,
 };
 use carrick_sync::{
-    Alerts, At, ContainerL, Current, Drain, Ended, Gate, Law, Level, Locked, ObjectL, State, Top,
-    Until,
+    Alerts, At, ContainerL, Current, Drain, Ended, Errand, Gate, Law, Level, Locked, Node, ObjectL,
+    Observer, Platform, State, Top, Until,
 };
 use carrick_wire::{
     Atomics, BootRecord, Count, CrashRecord, End, EndOfSleep, Entry, Event, HostError, How, JobId,
-    News, Offer, PersonalityName, Request, StartError, TraceRing,
+    News, Offer, PersonalityName, Reply, Request, StartError, TraceRing,
 };
 use std::{
+    cell::Cell,
     hint::spin_loop,
     iter,
     mem::take,
+    ptr::NonNull,
     sync::{
         LazyLock, Mutex, OnceLock,
         atomic::{
-            AtomicBool, AtomicU32, AtomicU64,
+            AtomicBool, AtomicU32, AtomicU64, AtomicUsize,
             Ordering::{AcqRel, Acquire, Relaxed, Release},
             fence,
         },
@@ -57,6 +62,8 @@ struct Test {
     comes_back: fn(&mut Cx<'_, Machine>, LeftAt) -> bool,
     /// What becomes of a fault that the core can't resolve.
     trouble: fn(&mut Cx<'_, Machine>, Trouble),
+    /// On a program's last thread, once its memory has gone.
+    ending: fn(&mut LastOut<'_, Machine>),
     audit: fn(),
     cpus: u32,
     runs_clock: bool,
@@ -69,6 +76,7 @@ const PLAIN: Test = Test {
     call: |_| unreachable!("no program ever loads"),
     comes_back: |_, _| false,
     trouble: |_, _| unreachable!("no program makes a mistake"),
+    ending: |_| {},
     audit: || {},
     cpus: 2,
     runs_clock: false,
@@ -88,14 +96,13 @@ struct Row<'a, 'b, 'c> {
 impl Row<'_, '_, '_> {
     fn launch(&mut self, number: u8) -> Ref<Process<Machine>> {
         let what = Launch {
-            personality: NAME,
             payload: Bytes::new(self.at, &[number])
                 .and_then(|payload| payload.share(self.at))
                 .expect("room"),
             stdio: [None, None, None],
             image: None,
         };
-        self.kernel.launch(self.at, what).expect("a program")
+        self.kernel.launch(self.at, NAME, what).expect("a program")
     }
     fn end_of(&mut self, process: &Process<Machine>) -> End {
         let end = process.closed(self.at, self.me, Until::default());
@@ -211,8 +218,8 @@ impl ThreadRole<Machine> for Role {
     fn begins(&self, cx: &mut Cx<'_, Machine>) {
         (test().begins)(cx)
     }
-    fn load(&self, cx: &mut Cx<'_, Machine>, what: &Launch<Machine>) -> Result<(), StartError> {
-        (test().program)(cx, what.payload[0])
+    fn load(&self, cx: &mut Cx<'_, Machine>, payload: &Bytes<Machine>) -> Result<(), StartError> {
+        (test().program)(cx, payload[0])
     }
     fn syscall(&self, cx: &mut Cx<'_, Machine>, _: u16) {
         (test().call)(cx)
@@ -229,7 +236,9 @@ impl ThreadRole<Machine> for Role {
     fn ending(&self, _: &mut Exiting<'_, Machine>) {}
 }
 impl ProcessRole<Machine> for Role {
-    fn ending(&self, _: &mut LastOut<'_, Machine>, _: End) {}
+    fn ending(&self, last: &mut LastOut<'_, Machine>, _: End) {
+        (test().ending)(last)
+    }
     fn ask(&self, _: &mut At<'_, Top>, _: Ask) {}
     fn oom_weight(&self) -> u8 {
         1
@@ -577,6 +586,122 @@ fn a_call_wakes_the_kernels_own_thread() {
     runs("a_call_wakes_the_kernels_own_thread", it)
 }
 
+/// One CPU, and two programs. Each lets go of something that ends in parts, and in its first call it keeps that until the other one has let go
+/// too. So both have a rest at once, whoever gets the CPU how often. Each finishes its own: before its call goes back, also if the program has ended in that call, and before
+/// its last thread leaves for good.
+#[test]
+fn each_finishes_what_it_has_let_go() {
+    const PARTS: u32 = 3;
+    const EXITED: End = End {
+        how: How::Exited,
+        code: 0,
+    };
+    /// What each program has still to finish. The program's number is its place.
+    static PARTS_LEFT: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
+    static CALLS: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
+    static LOADED: AtomicU32 = AtomicU32::new(0);
+    /// So many programs have let go of something in their first call.
+    static LET_GO: AtomicU32 = AtomicU32::new(0);
+    /// So often a program found the other one with a rest.
+    static MET: AtomicU32 = AtomicU32::new(0);
+    #[repr(C)]
+    struct Parts {
+        errand: Errand,
+        /// Bare: the address of its thread's word, only to compare it.
+        of: usize,
+        left: &'static AtomicU32,
+    }
+    fn me() -> usize {
+        Machine::with_me(|me| (&raw const *me.word()).addr()).expect("a thread runs here")
+    }
+    fn does_one(errand: NonNull<Errand>, _: &mut At<'_, Drain>) {
+        // SAFETY: `lets_go` made it, and only its thread has it.
+        let parts = unsafe { errand.cast::<Parts>().as_ref() };
+        assert_eq!(parts.of, me(), "somebody else finishes it");
+        if parts.left.fetch_sub(1, Relaxed) > 1 {
+            // SAFETY: it's on no list now, and it's there for good.
+            unsafe { Machine::drain_list(|list| list.push_rest(errand)) }
+        }
+    }
+    fn lets_go(who: usize) {
+        let left = &PARTS_LEFT[who];
+        left.store(PARTS, Relaxed);
+        let parts: &'static Parts = Box::leak(Box::new(Parts {
+            errand: Errand {
+                next: Cell::new(None),
+                run: does_one,
+            },
+            of: me(),
+            left,
+        }));
+        // SAFETY: it's new, and it's there for good.
+        unsafe { Machine::drain_list(|list| list.push_rest(NonNull::from(parts).cast())) }
+    }
+    /// Which program runs. Bare: a place in the lists above.
+    fn who() -> usize {
+        static FIRST: AtomicUsize = AtomicUsize::new(0);
+        let me = me();
+        let first = FIRST.compare_exchange(0, me, Relaxed, Relaxed);
+        usize::from(first.is_err_and(|first| first != me))
+    }
+    let it = Test {
+        first: |row| {
+            let both = [row.launch(0), row.launch(1)];
+            for process in both {
+                assert_eq!(row.end_of(&process), EXITED)
+            }
+            let left = PARTS_LEFT.each_ref().map(|left| left.load(Relaxed));
+            assert_eq!(left, [0; 2], "nobody has finished it");
+            assert!(MET.load(Relaxed) > 0, "never two at once")
+        },
+        program: |cx, _| {
+            load_code(cx, &code(&[Step::Call([0; 3]); 2]))?;
+            // Both are there before the first of them makes a call.
+            LOADED.fetch_add(1, Relaxed);
+            while LOADED.load(Relaxed) < 2 {
+                cx.give_way()
+            }
+            Ok(())
+        },
+        call: |cx| {
+            let who = who();
+            let left = PARTS_LEFT[who].load(Relaxed);
+            assert_eq!(
+                left, 0,
+                "a call has gone back, and its thread has something to finish"
+            );
+            lets_go(who);
+            if CALLS[who].load(Relaxed) == 0 {
+                // The second one goes on at once, and the first one still has all of it.
+                LET_GO.fetch_add(1, Relaxed);
+                while LET_GO.load(Relaxed) < 2 {
+                    cx.give_way()
+                }
+            } else {
+                cx.give_way()
+            }
+            if PARTS_LEFT[1 - who].load(Relaxed) > 0 {
+                MET.fetch_add(1, Relaxed);
+            }
+            if CALLS[who].fetch_add(1, Relaxed) == 1 {
+                cx.end_process(EXITED)
+            }
+        },
+        ending: |_| {
+            let who = who();
+            let left = PARTS_LEFT[who].load(Relaxed);
+            assert_eq!(
+                left, 0,
+                "it has left its program, and has something to finish"
+            );
+            lets_go(who)
+        },
+        cpus: 1,
+        ..PLAIN
+    };
+    runs("each_finishes_what_it_has_let_go", it)
+}
+
 /// Both CPUs sleep until the same moment, and whichever went to sleep last looks at everything just then.
 ///
 /// That moment never comes by itself. The one that looks makes it come, so they meet in each round, however busy the host is.
@@ -739,6 +864,24 @@ fn an_objects_hold_counts_its_steps() {
     };
     stops("an_objects_hold_counts_its_steps", TOO_LONG, || boots(it))
 }
+/// Whoever looks at those who wait at a gate has its lock all the while. So that counts too.
+#[test]
+fn a_look_counts_as_steps() {
+    let it = Test {
+        first: |row| {
+            let looks = STEPS_IN_ONE_HOLD / STEPS_OF_A_LOOK;
+            let looks = || (0..looks).for_each(|_| <Machine as Platform>::looks_at_one());
+            OBJECT.with(row.at, |_, _| looks());
+            OBJECT.with(row.at, |_, _| {
+                looks();
+                Machine::step()
+            });
+            panic!("nobody has counted them")
+        },
+        ..PLAIN
+    };
+    stops("a_look_counts_as_steps", TOO_LONG, || boots(it))
+}
 /// Whoever waits for the kernel's lock waits for all that its holder does meanwhile, also with an object.
 #[test]
 fn a_hold_counts_what_is_done_with_an_object() {
@@ -782,27 +925,28 @@ fn no_page_ends_while_an_object_is_locked() {
         || boots(it),
     )
 }
+/// How often this CPU has noted who has the kernel's lock.
+fn has_noted_who(cpu: CpuId) -> usize {
+    let nth = usize::try_from(cpu.0).expect("a small number");
+    let its_ring = each_cpus::<TraceRing>(|record| record.trace).nth(nth);
+    let entries = its_ring.expect("it's there").entries.iter();
+    let is_one = |entry: &&Entry| entry.event.load(Acquire) == Event::WaitsForLock as u32;
+    entries.filter(is_one).count()
+}
 /// One CPU has the kernel's lock and is through with an object, and another one waits for the kernel's lock. That one notes who has it.
 /// Nobody waits for the object.
 #[test]
 fn an_objects_lock_isnt_the_kernels() {
     static WANTS_IT: AtomicBool = AtomicBool::new(false);
     static IS_HELD: AtomicBool = AtomicBool::new(false);
-    fn waits(on: &TraceRing) -> usize {
-        let entries = on.entries.iter();
-        let is_one = |entry: &&Entry| entry.event.load(Acquire) == Event::WaitsForLock as u32;
-        entries.filter(is_one).count()
-    }
     let it = Test {
         first: |row| {
             let other = row.launch(0);
             while !WANTS_IT.load(Acquire) {
                 thread::yield_now()
             }
-            let its_ring = usize::try_from(1 - FakeCpu::cpu().id.0).expect("0 or 1");
-            let its_ring = each_cpus::<TraceRing>(|record| record.trace).nth(its_ring);
-            let its_ring = its_ring.expect("there are two");
-            let before = waits(its_ring);
+            let waiter = CpuId(1 - FakeCpu::cpu().id.0);
+            let before = has_noted_who(waiter);
             KERNELS.with(row.at, |_, at| {
                 OBJECT.with(at, |_, _| ());
                 IS_HELD.store(true, Release);
@@ -810,7 +954,7 @@ fn an_objects_lock_isnt_the_kernels() {
                     spin_loop()
                 }
                 // It has looked many times before it stands in line, and it notes that only once.
-                let noted = waits(its_ring) - before;
+                let noted = has_noted_who(waiter) - before;
                 assert_eq!(noted, 1, "how often it has noted who has the lock");
                 OBJECT.with(at, |_, at| {
                     let wanted = OBJECT.others_want_it(at);
@@ -831,6 +975,50 @@ fn an_objects_lock_isnt_the_kernels() {
         ..PLAIN
     };
     runs("an_objects_lock_isnt_the_kernels", it)
+}
+/// A thread has let go of the kernel's lock. Then a CPU without a thread has it, and the first one waits. What a CPU does between two
+/// threads belongs to nobody, so there is nobody to note. Whoever had it before isn't at it any more.
+///
+/// The other CPU sleeps for good, as in [`whoever_takes_an_objects_lock_asks_for_a_check`], and a host thread takes the lock for it.
+#[test]
+fn whoever_has_let_go_of_the_lock_hasnt_got_it() {
+    static IS_HELD: AtomicBool = AtomicBool::new(false);
+    fn has_it(other: CpuId) {
+        FakeCpu::as_if_on(other, || {
+            // SAFETY: that CPU sleeps, so nothing is held there.
+            #[expect(clippy::disallowed_methods, reason = "as if on that one's stack")]
+            let at = &mut unsafe { At::enter() };
+            KERNELS.with(at, |_, at| {
+                IS_HELD.store(true, Release);
+                // Whoever stands in line has looked many times before.
+                while !KERNELS.others_want_it(at) {
+                    spin_loop()
+                }
+            })
+        })
+    }
+    let it = Test {
+        first: |row| {
+            let me = FakeCpu::cpu().id;
+            let other = CpuId(1 - me.0);
+            while !FakeCpu::sleeps_on(other) {
+                thread::yield_now()
+            }
+            KERNELS.with(row.at, |_, _| ());
+            let before = has_noted_who(me);
+            thread::scope(|s| {
+                s.spawn(|| has_it(other));
+                while !IS_HELD.load(Acquire) {
+                    thread::yield_now()
+                }
+                KERNELS.with(row.at, |_, _| ())
+            });
+            let noted = has_noted_who(me) - before;
+            assert_eq!(noted, 0, "it has noted somebody who has let go");
+        },
+        ..PLAIN
+    };
+    runs("whoever_has_let_go_of_the_lock_hasnt_got_it", it)
 }
 
 /// First, one CPU sleeps on an alarm an hour ahead while the other sleeps with none, so the last CPU to sleep has to
@@ -1139,46 +1327,94 @@ fn an_old_space_goes_beside_a_busy_cpu() {
     runs("an_old_space_goes_beside_a_busy_cpu", it)
 }
 
-/// One CPU, and another program is ready the whole time. Whoever waits for memory loses its CPU, and may have a turn that others wait
-/// for. So it goes on before that program, which may compute for ever. But that's for this one wait: when it gives way, it's the other
-/// one's turn.
+/// Another program is ready the whole time. Whoever waits for memory loses its CPU, and may have a turn that others wait for. So it goes on
+/// before that program, which may compute for ever. But that's for this one wait: when it gives way, it's the other one's turn.
+///
+/// What a thread has let go itself comes back before it leaves its CPU. So `GIVES` keeps a second CPU, and has the only frame that is on its
+/// way. All others are on the other CPU, in the order of their numbers, and each step waits for the one before.
+///
+/// `GIVES` may come back from the meeting on the other CPU, and a CPU's pocket may have pages. If `WANTS` found those missing, it would sleep
+/// too early, and nobody answers for a CPU whose thread waits for a step. So `GIVES` fills its pocket and empties it again once it keeps its
+/// CPU, and the others begin after that.
 #[test]
 fn whoever_waited_for_memory_goes_on_first() {
-    const WANTS: u8 = 0;
-    const WAKER: u8 = 1;
-    const COMPUTES: u8 = 2;
+    const GIVES: u8 = 0;
+    const WANTS: u8 = 1;
+    const HOLDS_THE_CPU: u8 = 2;
+    const WAKER: u8 = 3;
+    const COMPUTES: u8 = 4;
+    const KEEPS_NOTHING: u32 = 1;
+    const HAS_A_GIFT: u32 = 2;
+    const IS_ON_ITS_WAY: u32 = 3;
+    const SLEEPS: u32 = 4;
+    const IS_BACK: u32 = 5;
+    const OVER: u32 = 6;
+    static STEP: AtomicU32 = AtomicU32::new(0);
+    static GIFT: Mutex<Option<Counted<Machine>>> = Mutex::new(None);
     static RAN: AtomicBool = AtomicBool::new(false);
+    fn waits_for(step: u32) {
+        while STEP.load(Acquire) < step {
+            thread::yield_now()
+        }
+    }
     let it = Test {
         first: |row| {
-            let all = [WANTS, WAKER, COMPUTES].map(|who| row.launch(who));
-            all.iter().for_each(|one| _ = row.end_of(one))
+            let gives = row.launch(GIVES);
+            meet(row.at, row.me);
+            waits_for(KEEPS_NOTHING);
+            let all = [WANTS, HOLDS_THE_CPU, WAKER, COMPUTES].map(|who| row.launch(who));
+            all.iter()
+                .chain([&gives])
+                .for_each(|one| _ = row.end_of(one))
         },
         program: |cx, who| {
-            if who == WAKER {
-                admit_go().with(&mut cx.at, |go, _| go.0 = true);
-                return Err(StartError::BadProgram);
-            }
-            if who == COMPUTES {
-                RAN.store(true, Relaxed);
-                return Err(StartError::BadProgram);
-            }
             let frames = &Machine::memory().frames;
-            let mut all: Vec<_> = iter::from_fn(|| frames.take(&mut cx.at).ok()).collect();
-            assert!(!RAN.load(Relaxed), "the other program came first");
-            drop(all.pop());
-            let frame = frames.take(&mut cx.at);
-            assert!(frame.is_ok(), "no memory, and some was on its own list");
-            let ran = RAN.load(Relaxed);
-            assert!(!ran, "a program ran before whoever had its memory");
-            drop((frame, all));
-            // Sleep until WAKER wakes us while COMPUTES is already queued: without `wants_memory`,
-            // we join behind COMPUTES and COMPUTES runs first.
-            let _ = admit_go().wait(&mut cx.at, &cx.me, (), Until::default());
-            let ran = RAN.load(Relaxed);
-            assert!(ran, "it gives way, and no other program runs");
+            match who {
+                GIVES => {
+                    meet(&mut cx.at, &cx.me);
+                    drop(frames.take(&mut cx.at));
+                    let had_some = frames.empty_pocket(&mut cx.at.lend());
+                    assert!(had_some, "its CPU has a pocket by now");
+                    STEP.store(KEEPS_NOTHING, Release);
+                    waits_for(HAS_A_GIFT);
+                    drop(GIFT.lock().unwrap().take());
+                    STEP.store(IS_ON_ITS_WAY, Release);
+                    waits_for(SLEEPS);
+                    Machine::drains(&mut cx.at.lend());
+                    frames.empty_pocket(&mut cx.at.lend());
+                    STEP.store(IS_BACK, Release);
+                    waits_for(OVER)
+                }
+                HOLDS_THE_CPU => {
+                    STEP.store(SLEEPS, Release);
+                    waits_for(IS_BACK)
+                }
+                WAKER => admit_go().with(&mut cx.at, |go, _| go.0 = true),
+                COMPUTES => RAN.store(true, Relaxed),
+                _ => {
+                    let mut all: Vec<_> = iter::from_fn(|| frames.take(&mut cx.at).ok()).collect();
+                    assert!(!RAN.load(Relaxed), "the other program came first");
+                    drop(all.pop());
+                    let frame = frames.take(&mut cx.at);
+                    assert!(frame.is_ok(), "no memory, and some was on its own list");
+                    *GIFT.lock().unwrap() = frame.ok();
+                    STEP.store(HAS_A_GIFT, Release);
+                    waits_for(IS_ON_ITS_WAY);
+                    let frame = frames.take(&mut cx.at);
+                    assert!(frame.is_ok(), "no memory, and some was on its way");
+                    assert_eq!(STEP.load(Acquire), IS_BACK, "it has never slept");
+                    let ran = RAN.load(Relaxed);
+                    assert!(!ran, "a program ran before whoever had its memory");
+                    drop((frame, all));
+                    // WAKER is next, and wakes us while COMPUTES is ready.
+                    let _ = admit_go().wait(&mut cx.at, &cx.me, (), Until::default());
+                    let ran = RAN.load(Relaxed);
+                    STEP.store(OVER, Release);
+                    assert!(ran, "it gives way, and no other program runs")
+                }
+            }
             Err(StartError::BadProgram)
         },
-        cpus: 1,
         ..PLAIN
     };
     runs("whoever_waited_for_memory_goes_on_first", it)
@@ -1216,6 +1452,8 @@ const ADMIT_AFTER_OPEN: u8 = 6;
 const WAKE_ADMIT: u8 = 7;
 const ADMIT_OOM: u8 = 8;
 const RETRY_36: u8 = 9;
+const ANSWERS_WITH_A_WRITE: u8 = 10;
+const WATCHED_BY_MANY: u8 = 11;
 
 /// Lets `ADMIT_AFTER_OPEN` wait until the host has answered `Open` and released `WAKE_ADMIT`, with zero timers.
 struct AdmitGo(bool);
@@ -1252,12 +1490,14 @@ impl Law for ProbeStreams {
 }
 struct ProbeRole {
     stdio: Locked<ProbeStreams, ObjectL, Machine>,
+    rests: &'static Rests<Machine>,
 }
 impl Pooled for ProbeRole {
     fn last(&mut self, _: &mut At<'_, Drain>) {}
 }
 struct Probe {
     roles: Pool<ProbeRole>,
+    rests: &'static Rests<Machine>,
 }
 impl Named for Probe {
     const NAME: PersonalityName = PROBE;
@@ -1285,7 +1525,7 @@ impl Personality<Machine> for Probe {
         if kind == ADMIT_AFTER_OPEN {
             // Ring the already-queued `Open` requests and sleep until the host has answered them and released `WAKE_ADMIT`.
             drain_here::<Machine>(&mut at.lend());
-            let waited = Machine::with_me(|me, _| admit_go().wait(at, me, (), Until::default()));
+            let waited = Machine::with_me(|me| admit_go().wait(at, me, (), Until::default()));
             assert!(
                 matches!(waited, Some(Ok(()))),
                 "control thread waited for Open before admit fails"
@@ -1297,6 +1537,7 @@ impl Personality<Machine> for Probe {
             &self.roles,
             ProbeRole {
                 stdio: Locked::new(ProbeStreams(what.stdio.clone())),
+                rests: self.rests,
             },
         )?;
         Ok(Roles {
@@ -1323,8 +1564,8 @@ impl ProcessRole<Machine> for ProbeRole {
     fn describe(&self, _: &mut StallReport) {}
 }
 impl ThreadRole<Machine> for ProbeRole {
-    fn load(&self, cx: &mut Cx<'_, Machine>, what: &Launch<Machine>) -> Result<(), StartError> {
-        let kind = what.payload.first().copied().expect("kind byte");
+    fn load(&self, cx: &mut Cx<'_, Machine>, payload: &Bytes<Machine>) -> Result<(), StartError> {
+        let kind = payload.first().copied().expect("kind byte");
         match kind {
             LOAD_FAILS => Err(StartError::BadProgram),
             LOAD_BLOCKS => {
@@ -1385,7 +1626,8 @@ impl ThreadRole<Machine> for ProbeRole {
                 load_code(cx, &code)
             }
             WAKE_ADMIT => {
-                let stdin = what.stdio[0].as_ref().expect("waker stdin");
+                let stdin = self.stdio.with(&mut cx.at, |all, _| all.0[0].clone());
+                let stdin = stdin.expect("waker stdin");
                 let mut to = Transfer::new(&cx.space, one_byte_range());
                 let n = stdin
                     .read(&mut cx.at, &cx.me, &mut to, Until::default())
@@ -1394,6 +1636,31 @@ impl ThreadRole<Machine> for ProbeRole {
                 admit_go().with(&mut cx.at, |go, _| go.0 = true);
                 let code = code(&[LEAVE]);
                 load_code(cx, &code)
+            }
+            ANSWERS_WITH_A_WRITE => {
+                let both = self.stdio.with(&mut cx.at, |all, _| all.0.clone());
+                let stream = |n: usize| both[n].as_ref().expect("it has both");
+                let mut to = Transfer::new(&cx.space, one_byte_range());
+                let read = stream(0).read(&mut cx.at, &cx.me, &mut to, Until::default());
+                assert_eq!(read.expect("nobody ends it"), 0, "it only waits here");
+                load_code(cx, &code(&[LEAVE]))?;
+                let frames = &Machine::memory().frames;
+                drop(frames.take(&mut cx.at)?);
+                drain_here::<Machine>(&mut cx.at.lend());
+                let has_one = !frames.pocket_mask(&mut cx.at).is_empty();
+                assert!(has_one, "no pocket, so there's nothing to answer");
+                let before = total(Count::Doorbell);
+                let mut from = Transfer::new(&cx.space, one_byte_range());
+                let wrote = stream(1).write_at_once(&mut cx.at, &cx.me, &mut from);
+                assert_eq!(wrote.expect("the host takes it"), Some(1), "there is room");
+                assert_eq!(total(Count::Doorbell), before, "the list hasn't run yet");
+                assert!(frames.empty_pocket(&mut cx.at.lend()), "it has a pocket");
+                assert_eq!(total(Count::Doorbell), before + 1, "bells of an answer");
+                Ok(())
+            }
+            WATCHED_BY_MANY => {
+                shows_it_to_many(cx, self.rests);
+                Err(StartError::BadProgram)
             }
             other => panic!("unexpected probe kind {other}"),
         }
@@ -1412,14 +1679,41 @@ impl ThreadRole<Machine> for ProbeRole {
 }
 fn boot_probe(cpus: u32, ram: u64) -> carrick_ladder::fake_cpu::Host {
     boot_with(cpus, ram, |record, cpu| {
+        RECORD.get_or_init(|| record);
         run::<FakeCpu>(record, cpu, |kinds, at| {
-            kinds.add(
-                at,
-                Probe {
-                    roles: Pool::new::<Machine>(),
-                },
-            )
+            let probe = Probe {
+                roles: Pool::new::<Machine>(),
+                rests: kinds.rests(),
+            };
+            kinds.add(at, probe)
         })
+    })
+}
+
+/// A CPU gives its pocket back, and with that its list runs to the end. Something there has a request for the host. The CPU may sleep right after
+/// that, so the host has to hear of it now.
+#[test]
+fn an_answer_rings_for_what_it_starts() {
+    alone("an_answer_rings_for_what_it_starts", || {
+        let mut host = boot_probe(1, 16 << 20);
+        launch_as(&mut host, PROBE, 1, [1, 2, 0], &[ANSWERS_WITH_A_WRITE]);
+        let mut sent = 0;
+        while let Some(asked) = host.next_request() {
+            let answer = match asked.request {
+                Request::Send { .. } => {
+                    sent += 1;
+                    Reply { count: 1, ..DONE }
+                }
+                Request::Open { .. }
+                | Request::Close { .. }
+                | Request::Recv { .. }
+                | Request::NextCommand { .. }
+                | Request::Report { .. } => DONE,
+            };
+            host.answer(asked, answer)
+        }
+        assert_eq!(sent, 1, "writes that the host has heard of");
+        stop(host)
     })
 }
 
@@ -1886,4 +2180,87 @@ fn a_failed_launch_frees_its_memory_before_reporting_on_two_cpus() {
         "a_failed_launch_frees_its_memory_before_reporting_on_two_cpus",
         2,
     )
+}
+
+/// So many watch one thing: 60 holds of 64.
+const MANY: usize = 60 * 64;
+/// The one after so many wakes the program.
+const WAKES: usize = 1_000;
+static HEARD: AtomicUsize = AtomicUsize::new(0);
+/// So many have heard of it.
+struct SoMany(usize);
+impl State for SoMany {
+    type Shared = ();
+    type Want = usize;
+    type Got = ();
+    const NAME: &'static str = "so many have heard";
+    fn ready(&self, _: &(), many: &usize) -> bool {
+        self.0 >= *many
+    }
+    fn take(&mut self, _: &(), _: &usize) {}
+}
+static SO_MANY: LazyLock<Gate<SoMany, ObjectL, Machine>> = LazyLock::new(|| Gate::new(SoMany(0)));
+struct Hears(Node<Shown<There>, ObjectL, Machine>);
+impl Pooled for Hears {
+    fn last(&mut self, _: &mut At<'_, Drain>) {}
+}
+impl Observer<Shown<There>> for Hears {
+    type Ref = Ref<Self>;
+    fn granted(_: &Ref<Self>, at: &mut At<'_, Drain>, (): ()) {
+        /// More than a slice.
+        const LONG: u64 = FakeCpu::HZ;
+        let heard = HEARD.fetch_add(1, Relaxed) + 1;
+        match heard {
+            WAKES | MANY => SO_MANY.with(at, |many, _| many.0 = heard),
+            // An old alarm rings before the wake, so that it doesn't help. And two holds after it, its slice is surely over.
+            _ if heard + 128 == WAKES || heard == WAKES + 128 => {
+                FakeCpu::skip_to(Ticks(FakeCpu::now().0 + LONG))
+            }
+            _ => {}
+        }
+    }
+}
+/// A program changes something at a drain point, and thousands watch that. So the kernel's own thread tells nearly all of them, and one of the
+/// first wakes the program.
+fn shows_it_to_many(cx: &mut Cx<'_, Machine>, rests: &'static Rests<Machine>) {
+    static THINGS: LazyLock<Pool<Watching<There, Machine>>> = LazyLock::new(Pool::new::<Machine>);
+    static ALL: LazyLock<Pool<Hears>> = LazyLock::new(Pool::new::<Machine>);
+    FakeCpu::let_the_clock_run();
+    let mut shown = Shown::new(There::Nothing);
+    let thing = Watching::new(&mut cx.at, &THINGS, rests, shown).expect("room");
+    let wants = Wants {
+        counts: There::Something,
+        until: Awaits::Something,
+    };
+    for _ in 0..MANY {
+        let one = Ref::new(&mut cx.at, &ALL, Hears(Node::new())).expect("room");
+        thing.enrol(&mut cx.at, &one, |one: &Hears| &one.0, wants)
+    }
+    let now = shown.becomes(There::Something, Comes::More).expect("news");
+    Watching::shows_without_a_pause(&thing, &mut cx.at.lend::<Drain>(), now);
+    let mut waits_for = |many| {
+        let got = SO_MANY.wait(&mut cx.at, &cx.me, many, Until::default());
+        got.expect("nobody kills it");
+        HEARD.load(Relaxed)
+    };
+    let heard = waits_for(WAKES);
+    println!("{heard} of {MANY}");
+    assert!(
+        heard < MANY,
+        "{heard} had heard before the program got the CPU"
+    );
+    assert_eq!(waits_for(MANY), MANY, "all of them hear in the end")
+}
+/// One CPU. The kernel's own thread has much to do, and wakes a program in the middle of that. The program has its turn after a slice, as beside another
+/// program, and not only once all is done.
+#[test]
+fn whoever_the_rests_wake_gets_the_cpu() {
+    alone("whoever_the_rests_wake_gets_the_cpu", || {
+        let mut host = boot_probe(1, 16 << 20);
+        launch_as(&mut host, PROBE, 1, [0, 0, 0], &[WATCHED_BY_MANY]);
+        while let Some(asked) = host.next_request() {
+            host.answer(asked, DONE)
+        }
+        stop(host)
+    })
 }

@@ -229,6 +229,7 @@ fn lists(which: Which) {
     title(b"no list");
     say(b"  nowhere ", which.raw(NOWHERE, 0, Time::Not));
     say(b"  no address ", which.raw(0, 0, Time::Not));
+    say(b"  in the kernel ", which.raw(KERNELS, 0, Time::Not));
     title(b"how many");
     let at = list.as_mut_ptr() as u64;
     say(b"  2^32 + 2 ", which.raw(at, HIGH | 2, Time::Not));

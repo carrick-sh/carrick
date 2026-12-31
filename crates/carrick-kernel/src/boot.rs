@@ -10,22 +10,23 @@ use crate::{
     job::Job,
     random::Random,
     sched::{
-        CpuSet, Desk, Lengths, Moved, OfEachCpu, Real, RunQueue, SLICE, allowed, cpus, give_way,
-        hurry, inherits, last_usage, leaves, may_run, out_if_alone, prepare, restrict, restrict_me,
-        runs_here, usage, usage_here, usage_of,
+        CpuSet, Desk, Lengths, Moved, OfEachCpu, Real, RunQueue, SLICE, Where, allowed, cpus,
+        give_way, hurry, inherits, last_usage, leaves, may_run, out_if_alone, prepare, restrict,
+        restrict_me, runs_here, sets_goal, usage, usage_here, usage_of,
     },
+    shown::Rests,
     time::Times,
     worked::{Account, Usage},
 };
 use carrick_arch::{Arch, CpuId, Frame, Gpa, KernelStack, PAGE, Ticks};
 use carrick_mem::{Memory, PocketSize, Pool, Pooled, Ref, Sys, TakeError};
 use carrick_sync::{
-    Apart, At, ChangeL, CpuL, Current, Drain, Gate, Law, Level, Locked, MembersL, ObjectL,
-    SpinLock, Top,
+    Apart, AskFor, At, AtomU64, ChangeL, CpuL, Current, Drain, Gate, Law, Level, Locked, MembersL,
+    ObjectL, SpinLock, TimerL, Top, WhichWork,
 };
 use carrick_wire::{
-    BootRecord, CrashRecord, KERNEL_NEEDS, MAX_CPUS, Out, Seed, SlotTable, ThreadMap, WallClock,
-    check, index, must, wrong,
+    BootRecord, Count, CrashRecord, KERNEL_NEEDS, MAX_CPUS, Out, Seed, SlotTable, ThreadMap,
+    WallClock, check, index, must, wrong,
 };
 use core::{
     mem::offset_of,
@@ -33,7 +34,7 @@ use core::{
     ptr::NonNull,
     sync::atomic::{
         AtomicU32,
-        Ordering::{Acquire, Release, SeqCst},
+        Ordering::{Acquire, Relaxed, Release, SeqCst},
     },
 };
 
@@ -41,6 +42,8 @@ use core::{
 pub type Add<S> = fn(&mut Kinds<S>, &mut At<'_, Top>) -> Result<(), TakeError>;
 /// The machine's first thread, which belongs to no program. When it returns, the thread ends.
 pub type First<S> = fn(&mut At<'_, Top>, &Current<'_, S>, &'static Kernel<S>);
+/// So many threads from the start: the first one, and the one that [picks](crate::picker) who ends when memory runs out. That one never ends.
+const OWN_THREADS: usize = 2;
 /// Called once, when every thread sleeps or has ended, and nothing is coming that could wake one: no time
 /// that somebody waits for, and no reply. When it returns, every CPU halts with
 /// [`HaltCode::DONE`](carrick_arch::HaltCode::DONE).
@@ -66,6 +69,10 @@ fn all_is_over<S: Sys>(idle: &mut AllIdle<'_, S>) {
         "the machine is over, and nobody has heard of a job's end",
     );
     check(
+        kernel.rests.is_empty(&mut idle.at()),
+        "the machine is over, and somebody who waits hasn't been looked at",
+    );
+    check(
         kernel.requests.all_are_back(&mut idle.at()),
         "SLOT: the machine is over, and not every slot is back",
     );
@@ -80,6 +87,14 @@ pub fn run_with<A: Arch>(
     first: First<Real<A>>,
     quiet: Quiet<Real<A>>,
 ) -> ! {
+    // Each stream has one of these for as long as the host has it open. With a few bytes more it would take 1,024, and so many streams would
+    // no longer fit into a machine's memory.
+    const {
+        check(
+            Pool::<Channel<Real<A>>>::EACH_LISTED <= 512,
+            "a stream takes at most 512 bytes beside its buffer",
+        )
+    };
     let home = Home::<A>::at(record).as_ptr();
     // SAFETY: the leaf calls this once on each CPU. In fresh RAM, `ready` is 0.
     let ready = unsafe { &(*home).ready };
@@ -125,12 +140,23 @@ pub fn run_with<A: Arch>(
         );
         // SAFETY: nobody reads it before `ready`.
         unsafe { (&raw mut (*home).kernel).write(kernel) };
-        let id = kernel.next_id(&mut at);
-        let thread = kernel.new_thread(&mut at, id, None, Begin::Kernel(first));
-        Thread::start(
-            &must(thread.ok(), "no memory for the first thread"),
-            &mut at,
-        );
+        let own = |at: &mut At<'_, Top>, begin| {
+            let id = kernel.next_id(at);
+            let thread = kernel.new_thread(at, id, None, begin);
+            must(thread.ok(), "no memory for the kernel's own threads")
+        };
+        let mut starts = own(&mut at, Begin::Kernel(first));
+        if wrong!(TheFirstBeginsBesideThePicker) {
+            Thread::start(&starts, &mut at)
+        }
+        if !wrong!(NobodyPicks) {
+            starts = own(&mut at, Begin::Picks { then: starts });
+            // It never ends. What is kept for ever isn't in `Out`.
+            [Count::PieceBack, Count::StackBack]
+                .into_iter()
+                .for_each(Real::<A>::count);
+        }
+        Thread::start(&starts, &mut at);
         ready.store(1, Release);
         (1..record.cpus).for_each(|other| A::wake(CpuId(other)));
     }
@@ -148,6 +174,9 @@ pub struct Kernel<S: Sys> {
     pub(crate) channels: &'static Pool<Channel<S>>,
     pub(crate) copies: &'static Pool<Copied<S>>,
     pub(crate) requests: &'static Requests<S>,
+    pub(crate) rests: &'static Rests<S>,
+    /// The threads that no program has made: [`OWN_THREADS`], the one that has the [`Rests`] once it's there, and each program's [hidden one](Unseen).
+    own_threads: S::U64,
     last: Locked<LastId, ObjectL, S>,
     random: &'static Random<S>,
     pub(crate) times: Times,
@@ -164,7 +193,7 @@ pub(crate) struct Scheduler<S: Sys> {
     pub(crate) may_run: fn(Ref<Thread<S>>),
     /// The stack of a thread that nobody has ever started.
     pub(crate) unused_stack: fn(&S::Seat) -> Option<KernelStack>,
-    pub(crate) give_way: fn(&mut At<'_, ChangeL>),
+    pub(crate) give_way: fn(&mut At<'_, ChangeL>, Where),
     pub(crate) cpus: fn(&mut At<'_, Top>) -> CpuSet,
     /// A new thread, that nobody can see yet, may run where its maker may.
     pub(crate) inherits: fn(&S::Seat, &S::Seat, &mut At<'_, Drain>),
@@ -176,6 +205,8 @@ pub(crate) struct Scheduler<S: Sys> {
     pub(crate) usage_of: fn(&S::Seat, &mut At<'_, Drain>) -> Usage,
     pub(crate) usage_here: fn() -> Usage,
     pub(crate) last_usage: fn(&Account, &mut At<'_, Drain>) -> Usage,
+    /// See [`bells::sets`](crate::bells::sets).
+    pub(crate) sets_goal: fn(&Account, WhichWork, AskFor, &mut At<'_, TimerL>),
     #[cfg(carrick_planted)]
     pub(crate) turns_for_nothing: fn(&mut At<'_, Top>, u32),
     pub(crate) hurry: fn(&S::Seat, &mut At<'_, MembersL>),
@@ -223,6 +254,7 @@ impl<A: Arch> Real<A> {
         usage_of: usage_of::<A>,
         usage_here: usage_here::<A>,
         last_usage: last_usage::<A>,
+        sets_goal: sets_goal::<A>,
         #[cfg(carrick_planted)]
         turns_for_nothing: crate::sched::turns_for_nothing::<A>,
         hurry: hurry::<A>,
@@ -262,7 +294,8 @@ impl<S: Sys> Kernel<S> {
         random: &'static Random<S>,
         times: Times,
     ) -> Result<Self, TakeError> {
-        let mut all = Kinds::new(random, times.hz);
+        let rests = S::memory().keep(at, Rests::default())?;
+        let mut all = Kinds::new(random, rests, times.hz);
         kinds(&mut all, at)?;
         Ok(Kernel {
             kinds: all,
@@ -273,6 +306,8 @@ impl<S: Sys> Kernel<S> {
             channels: pool::<S, _>(at)?,
             copies: S::memory().keep(at, Pool::new::<S>())?,
             requests: ThisCpu::here(at).0.ground.requests,
+            rests,
+            own_threads: S::U64::new(OWN_THREADS as u64),
             last: Locked::new(LastId {
                 id: ThreadId(0),
                 closed: false,
@@ -285,7 +320,7 @@ impl<S: Sys> Kernel<S> {
     }
 }
 /// One that knows who is live. It isn't in the [`Kernel`] itself, which has to fit on a stack while it's made.
-fn pool<S: Sys, T: Pooled>(at: &mut At<'_, Top>) -> Result<&'static Pool<T>, TakeError> {
+pub(crate) fn pool<S: Sys, T: Pooled>(at: &mut At<'_, Top>) -> Result<&'static Pool<T>, TakeError> {
     let pool = Pool::listed::<S, _>(at)?;
     S::memory().keep(at, pool)
 }
@@ -297,14 +332,43 @@ impl<S: Sys> Kernel<S> {
         self.random.fill(at, into)
     }
     /// How many user threads run, in all containers and of every kind (excluding the kernel's
-    /// control thread). Matches Linux `sysinfo(2)` `procs`. Exact once all CPUs are idle.
+    /// own threads and the hidden ones). Matches Linux `sysinfo(2)` `procs`. Exact once all CPUs are idle.
     ///
     /// Bare: a count of threads.
     pub fn threads_now(&self) -> usize {
         if wrong!(OnlyProcessesCount) {
             return self.processes.live();
         }
-        self.threads.live().saturating_sub(1)
+        self.threads.live().saturating_sub(self.own_threads())
+    }
+    /// Bare: a count of threads.
+    fn own_threads(&self) -> usize {
+        if wrong!(ItsOwnThreadIsAPrograms) {
+            return OWN_THREADS;
+        }
+        index(self.own_threads.load(Relaxed))
+    }
+    /// The first thread begins one more, which has the [`Rests`] and sleeps nearly always. It ends once
+    /// [that is over](Rests::is_over).
+    pub(crate) fn has_the_rests(&'static self, at: &mut At<'_, Top>) {
+        if wrong!(NobodyHasTheRests) {
+            return;
+        }
+        let id = self.next_id(at);
+        let thread = self.new_thread(at, id, None, Begin::Rests);
+        let thread = must(
+            thread.ok(),
+            "no memory for the thread that has what is left",
+        );
+        self.own_threads.store(OWN_THREADS as u64 + 1, Relaxed);
+        Thread::start(&thread, at)
+    }
+    /// For a new hidden thread, before its record is there.
+    pub(crate) fn one_more_unseen(&'static self) -> Unseen<S> {
+        if !wrong!(TheHiddenOneIsCounted) {
+            self.own_threads.add(1, Relaxed);
+        }
+        Unseen(self)
     }
     /// All that the machine has, whoever runs there. Every thread may run on each of them.
     pub fn cpus(&self, at: &mut At<'_, Top>) -> CpuSet {
@@ -350,11 +414,11 @@ impl<S: Sys> Kernel<S> {
         (self.sched.prepare)(thread.seat(), stack);
         Ok(thread)
     }
-    /// Has everything gone that any program ever had? Then the control thread is alone, and waits for its next command.
+    /// Has everything gone that any program ever had? Then only the kernel's own threads are there, and the control thread waits for its next command.
     /// For when every CPU is idle.
     pub(crate) fn is_empty(&self, at: &mut At<'_, Drain>) -> bool {
         self.processes.live() + self.containers.live() + self.jobs.live() == 0
-            && self.threads.live() == 1
+            && self.threads.live() == self.own_threads()
             && self.requests.only_a_command_is_out(at)
     }
     /// For a new thread. Also after [`start_no_more`](Kernel::start_no_more), because a fork needs one then too: its
@@ -373,6 +437,15 @@ impl<S: Sys> Kernel<S> {
             self.last.with(at, |last, _| last.closed = true)
         }
         NoMoreStarts(())
+    }
+}
+/// There is a [hidden thread](crate::HiddenRole), so [`Kernel::threads_now`] leaves one out. The thread has this until it ends, or never was.
+pub(crate) struct Unseen<S: Sys>(&'static Kernel<S>);
+impl<S: Sys> Drop for Unseen<S> {
+    fn drop(&mut self) {
+        if !wrong!(TheHiddenOneIsCounted) {
+            self.0.own_threads.sub(1, Relaxed);
+        }
     }
 }
 /// Says that [`Kernel::start_no_more`] has been called. That can't be taken back, so it's true for ever.

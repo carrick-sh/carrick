@@ -1,0 +1,51 @@
+{
+  "program": "futexforkwakegroups",
+  "arch": "x86_64",
+  "program_sha256": "c031bf485b559f866ebb8ded66a007f9335660ccc23e9c441b5f7a07433738a9",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 143,
+  "stdout_sha256": "fb61d434ba5dde8f9852b6c55fb020d58b5217116a2f6baa221bbdb7ec0fccf9",
+  "stdout": "child_known_tids=55\ntask_dir_has_tgid=true\nwake_returns=[1, 2, 3, 4, 5, 6, 7, 8, 9, 10]\nwake_counts_ok=true\nchild_exited=55\nchild_exit_ok=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "2a08b878f5a66eff00cfc41ed36d951bce17807589c93b97554f0ae19ad987cb",
+    "noticed": [
+      0,
+      1,
+      2,
+      3,
+      7,
+      9,
+      10,
+      13,
+      39,
+      56,
+      57,
+      61,
+      158,
+      186,
+      202,
+      217
+    ],
+    "unnoticed": [
+      5,
+      11,
+      12,
+      14,
+      24,
+      72,
+      131,
+      218
+    ]
+  }
+}

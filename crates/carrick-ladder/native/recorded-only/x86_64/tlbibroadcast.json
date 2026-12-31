@@ -1,0 +1,42 @@
+{
+  "program": "tlbibroadcast",
+  "arch": "x86_64",
+  "program_sha256": "ccb8420c78f2033b276d3cd2deb1473c6663b91f025c59c97913dd211e5e1491",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 128,
+  "stdout_sha256": "c9c64d3cbce208b1740b7b47388b3f2bdc1cccfa1e95b3253dfa5bc52c1a0a89",
+  "stdout": "after_mprotect signal=11 code=2\nafter_munmap signal=11 code=1\nwithout_rights signal=11 code=2\nwith_rights_again signal=0 code=0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "a807e77dcd0dfb4a18381f35a7c726da15920ff64ac960aab917701a440c196a",
+    "noticed": [
+      1,
+      7,
+      9,
+      10,
+      11,
+      13,
+      56,
+      158
+    ],
+    "unnoticed": [
+      12,
+      14,
+      24,
+      131,
+      186,
+      202,
+      218
+    ]
+  }
+}

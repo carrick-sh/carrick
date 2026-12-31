@@ -8,7 +8,7 @@ carrick_wire::mistakes! {
     AChildGetsEverything => ["carrick-ladder a_child_has_its_parents_features"
         says "a child's gaps"];
     /// A child runs beside its parent in one memory, and both have the same other stack for their handlers.
-    AStackWithTwoOwners => ["carrick-ladder cases_that_run_already" says "clone-stack: not as on Linux"];
+    AStackWithTwoOwners => ["carrick-ladder cases_that_run_already_a_m" says "clone-stack: not as on Linux"];
     /// A process has ended, and its parent hears of that while the outputs are still open.
     AnEndLeavesFilesOpen => ["carrick-guest-linux calls::an_output_closes_with_its_last_descriptor"
         says "what the host hears"];
@@ -33,7 +33,14 @@ carrick_wire::mistakes! {
     /// It closes some of them, and its parent hears of the end while the others are still open.
     AnEndStopsAtItsFirstPause => ["carrick-ladder the_last_of_many_closes_beside_the_parent"
         says "is still open for the host"];
+    /// The embedder asks a program to end. All seems well, and the program hears nothing.
+    NobodyHearsWhoAsks => ["carrick-ladder a_program_is_asked" says "what the program says next"];
     /// A thread gives its number back, and only then clears the word where that is. Somebody else may have the number by then.
     TheNumberGoesFirst => ["carrick-ladder threads::a_threads_number_goes_last"
         says "who has the thread's number"];
+    /// The kernel looks if anybody waits who could go on, and nobody tells it which entries are in the sets.
+    NobodyShowsASetsEntries => ["carrick-ladder epolls::a_wait_for_a_set_ends_with_its_time" says "objects wait that nobody shows"];
+    /// A process has ended, and its parent hears of that while some of its files' entries are in sets still.
+    TheStatusBeforeTheRest => ["carrick-ladder epolls::whoever_hears_of_an_end_finds_no_entry_of_its_files"
+        says "an end has left no entry behind"];
 }

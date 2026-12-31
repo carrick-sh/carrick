@@ -1,7 +1,7 @@
 //! How much memory a container uses: its programs' memories, and what it holds beside them. Those are frames that no program has mapped, such
 //! as a pipe's pages and its threads' stacks in the kernel.
 use crate::{Nr, Pooled, Ref, Space, Sys, TakeError};
-use carrick_arch::Pages;
+use carrick_arch::{PAGE, Pages};
 use carrick_sync::{At, AtomU64, Drain, MayAllocate};
 use carrick_wire::{check, index, must, wrong};
 use core::sync::atomic::Ordering::Relaxed;
@@ -15,12 +15,51 @@ pub struct Tally<S: Sys> {
     walk: S::U64,
     /// What that walk has found of this container so far. Only the walk itself writes to these two.
     sum: S::U64,
+    /// So many small things it has of which a container may have only so many.
+    ones: S::U64,
+}
+/// One of them. It counts until it goes.
+pub struct OneOf<S: Sys>(Ref<Tally<S>>);
+impl<S: Sys> Drop for OneOf<S> {
+    fn drop(&mut self) {
+        if !wrong!(OneOfThemStaysCounted) {
+            self.0.ones.sub(1, Relaxed);
+        }
+    }
+}
+/// False if there are `most` already. Two CPUs never get the last one both.
+///
+/// Bare: a count of whatever they are.
+fn takes_one<S: Sys>(ones: &S::U64, most: usize) -> bool {
+    let mut now = ones.load(Relaxed);
+    while index(now) < most {
+        if wrong!(TwoGetTheLastOne) {
+            ones.add(1, Relaxed);
+            return true;
+        }
+        match ones.cas(now, now.wrapping_add(1), Relaxed, Relaxed) {
+            Ok(_) => return true,
+            Err(newer) => now = newer,
+        }
+    }
+    false
 }
 impl<S: Sys> Tally<S> {
+    /// `None` if the container has `most` of them already. Two CPUs never get the last one both.
+    ///
+    /// Bare: a count of whatever they are.
+    pub fn one_more(this: &Ref<Self>, most: usize) -> Option<OneOf<S>> {
+        takes_one::<S>(&this.ones, most).then(|| OneOf(this.clone()))
+    }
     pub fn new<H: MayAllocate>(at: &mut At<'_, H>) -> Result<Ref<Tally<S>>, TakeError> {
         let none_yet = Nr::new::<S>();
-        let [held, walk, sum] = [0, none_yet.0, 0].map(S::U64::new);
-        let tally = Tally { held, walk, sum };
+        let [held, walk, sum, ones] = [0, none_yet.0, 0, 0].map(S::U64::new);
+        let tally = Tally {
+            held,
+            walk,
+            sum,
+            ones,
+        };
         Ref::new(at, &S::memory().tallies, tally)
     }
     /// How many frames are held beside the memories. It may be old as soon as this has answered.
@@ -29,23 +68,25 @@ impl<S: Sys> Tally<S> {
     }
 }
 
-/// How many frames are held for each container: its programs' memories with their page tables, its threads' stacks, and what its pipes
-/// hold. **One walk over all memories finds that for all containers.**
+/// How many frames are held for each container: its programs' memories with their page tables, its shared memory, its threads' stacks, and
+/// what its pipes hold. **One walk over all memories finds that for all containers.**
 ///
-/// A page counts in each memory whose [lists name it](crate::Space::holds). So one that a fork has left with two programs counts twice until one of
-/// them lets go of it, and shared memory counts for each that has touched it, but not at all once nobody has it mapped. So the sum may be
-/// larger than what would come back if all of a container's programs ended, and it isn't a size to charge anybody for.
+/// A page counts in each memory whose lists name it. So one that a fork has left with two programs counts twice until one of them lets go of
+/// it. Shared memory [counts once](crate::MemObject::zeros), as long as it's there, whoever has touched it. So the sum may be larger than what
+/// would come back if all of a container's programs ended, and it isn't a size to charge anybody for.
 ///
-/// **It may also be smaller, in two ways.** A page that is held and that no list names is in no sum. That has to be counted before anybody
-/// chooses by the sum. And the walk isn't one moment, as below. The small records in the kernel's heap don't count either.
+/// **This tells which container uses the most.** How large one memory is beside the others of its container is
+/// [another number](crate::Space::holds), which has shared memory in it. Those of all its memories aren't this sum.
 ///
-/// **Each memory is met exactly once, whoever has it.** It counts for the container that it was [made for](crate::Space::new_for), and all programs
+/// It may also be smaller, because the walk isn't one moment, as below. The small records in the kernel's heap don't count.
+///
+/// **Each memory is met at most once, whoever has it.** It counts for the container that it was [made for](crate::Space::new_for), and all programs
 /// that ever share it are in that one: a fork hands that on, and an `execve` makes a new memory for the same container. The walk goes from
 /// the newest one to the oldest, so it meets none that was made after it began, and comes to an end.
 ///
 /// **Nobody stands still meanwhile.** Each memory says what it held as it was asked. What a program touches after that isn't in the sum, and
-/// neither is a memory that was made after the walk began. If a program forks and ends while the walk is under way, the sum may have neither
-/// its memory nor its child's.
+/// neither is a memory that was made after the walk began. Whoever chooses by the sums walks again if a memory has lost its last program
+/// meanwhile ([`who_ends`](crate::Memory::who_ends)).
 ///
 /// There is one walk at a time, because each container has one place for its sum.
 pub struct Walk<S: Sys> {
@@ -80,6 +121,9 @@ impl<S: Sys> Walk<S> {
         }
     }
     /// Asks one more memory. False if there is none, and then the walk is over.
+    ///
+    /// The one that it asked before may have ended, and then this let go of it last. So its frames may be on this CPU's list, and whoever
+    /// walks gives them back before it waits for anybody.
     pub fn goes_on(&mut self, at: &mut At<'_, Drain>) -> bool {
         let spaces = &S::memory().spaces;
         let last = match &self.next {
@@ -97,7 +141,7 @@ impl<S: Sys> Walk<S> {
             return false;
         };
         if let Some(tally) = space.is_for() {
-            self.meets(tally, space.holds())
+            self.meets(tally, space.holds_unshared())
         }
         self.next = if wrong!(OnlyTheNewestIsAsked) {
             Next::Nobody
@@ -141,6 +185,10 @@ impl<S: Sys> Pooled for Tally<S> {
         check(
             self.held() == Pages(0),
             "a container's frames are held by nobody",
+        );
+        check(
+            self.ones.load(Relaxed) == 0,
+            "a container has gone, and something still counts for it",
         )
     }
 }
@@ -175,5 +223,101 @@ impl<S: Sys> Drop for Held<S> {
         if !wrong!(WhatIsHeldStaysCounted) {
             self.by.held.sub(self.here.0 as u64, Relaxed);
         }
+    }
+}
+
+/// Small things that one owner has many of, such as a program's operations. Each is less than a frame, so together they count as the frames that
+/// they would fill. A [`Held`] for each would count a whole one every time.
+pub struct Purse<S: Sys> {
+    by: Ref<Tally<S>>,
+    /// So many of those that have a limit.
+    many: S::U64,
+    /// So many bytes have all together.
+    bytes: S::U64,
+}
+/// One of them. It counts until it goes.
+pub struct Share<S: Sys> {
+    of: Ref<Purse<S>>,
+    /// Bare: a count of bytes.
+    bytes: usize,
+    has_a_limit: bool,
+}
+impl<S: Sys> Pooled for Purse<S> {
+    fn last(&mut self, _: &mut At<'_, Drain>) {
+        check(
+            self.bytes.load(Relaxed) == 0,
+            "a purse has gone, and something still counts there",
+        )
+    }
+}
+impl<S: Sys> Purse<S> {
+    /// It counts for `by`.
+    pub fn new(by: Ref<Tally<S>>) -> Purse<S> {
+        let [many, bytes] = [0, 0].map(S::U64::new);
+        Purse { by, many, bytes }
+    }
+    /// One more of those that have a limit. `None` if there are `most` already. Two CPUs never get the last one both.
+    ///
+    /// Bare: a count of bytes, and one of things.
+    pub fn one_more(this: &Ref<Self>, bytes: usize, most: usize) -> Option<Share<S>> {
+        let most = if wrong!(APurseHasNoLimit) {
+            usize::MAX
+        } else {
+            most
+        };
+        if !takes_one::<S>(&this.many, most) {
+            return None;
+        }
+        this.more(bytes);
+        Some(Share {
+            of: this.clone(),
+            bytes,
+            has_a_limit: true,
+        })
+    }
+    /// The same for something that something else limits.
+    ///
+    /// Bare: a count of bytes.
+    pub fn also(this: &Ref<Self>, bytes: usize) -> Share<S> {
+        this.more(bytes);
+        Share {
+            of: this.clone(),
+            bytes,
+            has_a_limit: false,
+        }
+    }
+    /// Each change counts just the frames that begin between the sum before it and the one after. So whatever CPUs do at once, all of them
+    /// together count what is there. In between the container's sum may be a frame off for each CPU that is just here.
+    ///
+    /// Bare: a count of bytes.
+    fn more(&self, bytes: usize) {
+        let before = self.bytes.add(bytes as u64, Relaxed);
+        let after = before.wrapping_add(bytes as u64);
+        self.by
+            .held
+            .add(frames(after).wrapping_sub(frames(before)), Relaxed);
+    }
+    /// Bare: a count of bytes.
+    fn fewer(&self, bytes: usize) {
+        let before = self.bytes.sub(bytes as u64, Relaxed);
+        let after = before.wrapping_sub(bytes as u64);
+        self.by
+            .held
+            .sub(frames(before).wrapping_sub(frames(after)), Relaxed);
+    }
+}
+/// Bare: a count of bytes, and one of frames as a [`Tally`] keeps it.
+fn frames(bytes: u64) -> u64 {
+    bytes.div_ceil(PAGE as u64)
+}
+impl<S: Sys> Drop for Share<S> {
+    fn drop(&mut self) {
+        if wrong!(AShareStaysCounted) {
+            return;
+        }
+        if self.has_a_limit {
+            self.of.many.sub(1, Relaxed);
+        }
+        self.of.fewer(self.bytes)
     }
 }

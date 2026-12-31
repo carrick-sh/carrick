@@ -1,7 +1,7 @@
 {
   "program": "several_signals",
   "arch": "x86_64",
-  "program_sha256": "780bf18a9ac64792bd0b55756e25cd4652969dd6827ec264d8a40589da7527c7",
+  "program_sha256": "ffc28aa67c2417c9014a6784a494bc2b6ca239205e617f0d057c2cc21bf44f69",
   "args": [
     "threads"
   ],
@@ -21,7 +21,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "d270f9ce9d8ad7c4fe5003fd43360f09bd4d090257e901ad13be1b286a211e9d",
+    "by_sha256": "eddb91de6acefc2afa0350d718c7c3a632073b209786c21ee849d0526eeeb7c8",
     "noticed": [
       0,
       1,

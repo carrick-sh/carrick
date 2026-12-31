@@ -25,7 +25,9 @@ mod arm64_cpu;
 mod call;
 mod clock;
 mod clone;
+mod epoll;
 mod errno;
+mod eventfd;
 mod fd;
 #[deny(
     missing_docs,
@@ -36,6 +38,7 @@ mod file_system;
 pub mod frame;
 mod futex;
 mod gives;
+mod itimer;
 mod machine;
 mod mapping;
 #[cfg(carrick_planted)]
@@ -44,15 +47,18 @@ mod open;
 mod owner;
 mod payload;
 mod pid;
+mod pidfd;
 mod prctl;
 mod program;
 mod records;
 mod rseq;
 mod script;
 mod signal;
+mod signalfd;
 mod socket;
 mod stack;
 mod status;
+mod timerfd;
 mod usage;
 
 pub use about::{
@@ -68,7 +74,12 @@ pub use clone::{
     Asked, ChildStack, ChosenTid, ChosenTids, CloneFlags, CloneRecord, CloneRecordLen, Makes,
     NotAsked,
 };
+pub use epoll::{
+    EpollAsks, EpollChange, EpollEvent, EpollEvents, EpollFlags, EpollRoom, EpollSize, Event,
+    EventArm, EventRecord, EventX86, TellsAgain,
+};
 pub use errno::{Errno, Refusal, or};
+pub use eventfd::{EventCount, EventFdFlags, FirstCount};
 pub use fd::{
     Access, CloseOnExec, CloseRangeFlags, Dup3Flags, Fd, FdRange, FdWord, FileCommand, OpenFlag,
     OpenFlags, PipeFlags, PipeSize,
@@ -77,7 +88,7 @@ pub use features::{Entry, Feature, Features, Flag, MissingNeed, Numbered};
 pub use file_system::{FileSystem, FileSystemKind, Statfs};
 pub use frame::{
     AltstackBounds, AltstackRestoreCheck, BadFrame, ChosenStack, FpsimdOffset, FrameBuf,
-    FramePlaces, FrameView, HandlerEntry, RegVal, RestorerPolicy, StackChoice, WayBack,
+    FramePlaces, FrameView, HandlerEntry, LastFault, RegVal, RestorerPolicy, StackChoice, WayBack,
     choose_stack,
 };
 pub use futex::{
@@ -85,6 +96,7 @@ pub use futex::{
     FutexOperation,
 };
 pub use gives::Gives;
+pub use itimer::{AlarmIn, AlarmLeft, Interval, IntervalTimer, ItimerVal};
 pub use machine::{Sysinfo, WholeMachine};
 pub use mapping::{
     Advice, InMemory, Length, MapFlags, MapKind, MapOffset, MapPlace, MapRights, MarkedVa,
@@ -97,6 +109,7 @@ pub use pid::{
     ChildTid, Group, ParentTid, Pid, Sees, Session, Tid, ToGroup, WaitKind, WaitOptions,
     WaitidOptions, WaitsFor, Whom,
 };
+pub use pidfd::{PidfdFlags, PidfdSignalFlags};
 pub use prctl::{
     Ambient, AtItsParentsEnd, BrokenMemory, Capabilities, Capability, HugePages, InAnInt, IsIn,
     ItsMemory, Itself, KeepsRights, MceKill, NewCode, NoWayBack, Orphans, SecureBits, TimerSlack,
@@ -108,10 +121,12 @@ pub use records::*;
 pub use rseq::{RseqArea, RseqAsks, RseqCpus, RseqLen, RseqPlace, RseqSequence, RseqSignature};
 pub use script::Script;
 pub use signal::{Does, MaskChange, Signal, SignalSet};
+pub use signalfd::{SignalFdFlags, SignalFdInfo, SignalFdOf, SignalFdPlace};
 pub use socket::{SocketFamily, SocketKind};
 pub use stack::{Aux, AuxKey, BEHIND, CpuCan, Ends, FirstStack};
-pub use status::{BadEnd, ExitCode, Status, WaitStatus};
-pub use usage::{InUse, Rusage, WhoseUsage};
+pub use status::{BadEnd, ChildDid, ExitCode, Status, WaitStatus};
+pub use timerfd::{ItimerSpec, TimerCount, TimerFdFlags, TimerFdTime};
+pub use usage::{ClockTicks, InUse, Rusage, Tms, TmsValues, WhoseUsage};
 
 /// What every container is called, until there are UTS namespaces. uname(2) and an image's `/etc/hostname` say the same.
 pub const HOST_NAME: &core::ffi::CStr = c"carrick";

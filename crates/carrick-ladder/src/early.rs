@@ -15,7 +15,7 @@ use crate::facts::{self, Due, Facts, Program};
 use crate::images::Official;
 use crate::programs::{Case, MANUALS, Spec, TargetArch, slice_2};
 use carrick_wire::wrong;
-use std::{sync::LazyLock, time::Duration};
+use std::{collections::BTreeSet, sync::LazyLock, time::Duration};
 
 /// What programs find beside themselves.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -78,7 +78,7 @@ pub static SLICES: LazyLock<[Early; 5]> = LazyLock::new(|| {
 
 /// The slices whose cases all run on carrick, whatever comes of it: `tests/slice3.rs`. It says itself when one does what Linux does. For
 /// the others, `a_slice_whose_calls_are_here_isnt_early` can only go by the calls that they make.
-pub const TRIED: &[u8] = &[3, 4];
+pub const TRIED: &[u8] = &[3, 4, 5];
 /// The cases that carrick runs as Linux does, though the rest of their slice isn't there yet. `tests/slice3.rs` runs each
 /// of them in its image, whatever its slice, and holds it to that. Of the others in [`TRIED`] it wants that they still miss a call.
 pub static RUN_ALREADY: LazyLock<Vec<&str>> =
@@ -136,7 +136,7 @@ pub fn hangs_after(case: &Case, on: RunsOn) -> Duration {
 /// Does `tests/slice3.rs` run this case? If it runs already, it has to stay so in any slice.
 pub fn is_run(facts: &Facts) -> bool {
     match facts.due {
-        Due::AlreadyIn(slice) => TRIED.contains(&slice.0) || !wrong!(OnlyATriedSliceIsRun),
+        Due::AlreadyIn(slice) => slice == facts::Slice(3) || !wrong!(OnlyATriedSliceIsRun),
         Due::With(slice) => TRIED.contains(&slice.0),
         // Those that must pass have tests of their own.
         Due::Now | Due::Later { .. } => false,
@@ -148,15 +148,22 @@ pub static CPUS_DIFFER: LazyLock<Vec<&str>> =
     LazyLock::new(|| SLICES.iter().flat_map(Early::differ).collect());
 
 /// Every program that is only recorded, once. One that also has a case that must pass is in `programs::MANUALS`.
+static ALL: LazyLock<Vec<&'static Spec>> = LazyLock::new(|| {
+    let mut seen: BTreeSet<&'static str> = MANUALS.iter().map(|spec| spec.name).collect();
+    let mut out = Vec::new();
+    for early in SLICES.iter() {
+        for spec in early.programs {
+            if !seen.contains(spec.name) {
+                out.push(spec);
+            }
+        }
+        seen.extend(early.programs.iter().map(|spec| spec.name));
+    }
+    out
+});
+
 pub fn all() -> impl Iterator<Item = &'static Spec> {
-    SLICES.iter().enumerate().flat_map(|(at, early)| {
-        let before = SLICES[..at].iter().flat_map(|early| early.programs);
-        let others: Vec<_> = before.chain(MANUALS.iter()).map(|spec| spec.name).collect();
-        early
-            .programs
-            .iter()
-            .filter(move |spec| !others.contains(&spec.name))
-    })
+    ALL.iter().copied()
 }
 impl Early {
     /// Is this case one of its own?

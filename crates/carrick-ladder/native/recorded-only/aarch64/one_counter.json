@@ -1,7 +1,7 @@
 {
   "program": "one_counter",
   "arch": "aarch64",
-  "program_sha256": "e1ced493455eee9f30f00ab5bcb51abd2c52fc80205f1261ef82fe085114c05d",
+  "program_sha256": "764dc0ad2c56c60de340f585d1dd4bd2537b7e6c333cab18949db315fe125b4b",
   "kernel": "7.0.0-1020-azure",
   "taken": {
     "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
@@ -18,7 +18,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "54eb3c0ac1f942fce641fdb8f54e805cb148fb5de07c71ee093691c3100da72e",
+    "by_sha256": "1d6275c21911cb7d92ba538ca3cc1c4cdeeea6c03a2035012573bdd1b10fad77",
     "noticed": [
       19,
       56,

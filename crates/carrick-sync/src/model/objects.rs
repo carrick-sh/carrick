@@ -29,9 +29,11 @@ scenarios! {
     object_timer = timer(), None;
     object_timer_set_again_as_it_fires = timer_set_again(false), None;
     object_timer_set_again_as_its_counter_goes_on = timer_set_again(true), None;
+    object_timer_moves_to_another_clock = timer_moves(), None;
     clock_says_what_is_next = clock_says_what_is_next(), None;
     clock_says_that_there_is_an_earlier_time = clock_says_that_there_is_an_earlier_time(), None;
     clock_never_goes_back = clock_never_goes_back(), None;
+    a_rest_beside_one_that_leaves = a_rest_beside_one_that_leaves(), None;
     objects_in_a_row = in_a_row(), None;
     object_before_idle = before_idle(), None;
     object_on_three_cpus = on_three_cpus(), None;
@@ -376,7 +378,7 @@ fn timer<const SHIPS: bool>() {
         early <= 1 && !(cancelled && early == 1),
         "O1: it fired, and was cancelled"
     );
-    w.clock(0).tick(&mut top(), Ticks(9));
+    let _ = w.ticks(0, 9);
     drain();
     assert_eq!(log.calls(), early + 1, "O1: the second timer");
 }
@@ -448,7 +450,7 @@ fn timer_set_again<const SHIPS: bool>(counter_goes_on: bool) {
     };
     let time = |timer: &Timer<SHIPS>, w: &World<SHIPS>, now| {
         timer.now.store(now, SeqCst);
-        w.clock(0).tick(&mut top(), Ticks(now as u64));
+        let _ = w.ticks(0, now as u64);
         drain()
     };
     set(5);
@@ -475,6 +477,78 @@ fn timer_set_again<const SHIPS: bool>(counter_goes_on: bool) {
     assert_eq!(last, Some(9));
 }
 
+/// One that rings, and is set again only when somebody has heard it, as an interval timer of Linux's.
+struct Bell<const SHIPS: bool> {
+    timer: crate::Timer<Loom<SHIPS>>,
+    set: Locked<Setting, MembersL, Loom<SHIPS>>,
+}
+impl<const SHIPS: bool> Timed for Bell<SHIPS> {
+    type P = Loom<SHIPS>;
+    type Ref = Ref<Self>;
+    fn owed(&self) -> Option<&Owed<Self::P>> {
+        None
+    }
+    fn time_is_over(this: &Ref<Self>, at: &mut At<'_, Drain>, Ticks(now): Ticks) {
+        this.set.with(at, |s, _| {
+            if s.when.is_some_and(|w| now >= w.into()) {
+                s.fired.extend(s.when.take())
+            }
+        })
+    }
+}
+impl<const SHIPS: bool> Bell<SHIPS> {
+    fn rings_at(this: &Ref<Self>, when: Option<u32>) {
+        this.set.with(&mut top(), |s, at| {
+            s.when = when;
+            match when {
+                Some(when) => crate::Timer::set(at, this, |b: &Self| &b.timer, Ticks(when.into())),
+                None => this.timer.stop(at),
+            }
+        })
+    }
+    /// All that it has rung for, in that order.
+    fn rang(&self) -> Vec<u32> {
+        self.set.with(&mut top(), |s, _| s.fired.clone())
+    }
+}
+/// It rings for 5 at the first CPU, whose call may be late. Meanwhile it is set to 6 on the second one, and that comes too. The late call
+/// finds a new time then, and that one isn't its own. Whoever hears it sets it again, at the first CPU. Then it is stopped from the second.
+fn timer_moves<const SHIPS: bool>() {
+    let w = World::<SHIPS>::new();
+    let bell = Ref::new(Bell::<SHIPS> {
+        timer: crate::Timer::new(),
+        set: Locked::new(Setting::default()),
+    });
+    // It has never been at a clock.
+    Bell::rings_at(&bell, None);
+    Bell::rings_at(&bell, Some(5));
+    let second = go!([w, bell] {
+        has_the_second_clock();
+        Bell::rings_at(&bell, Some(6));
+        let _ = w.ticks(1, 6);
+        drain()
+    });
+    let _ = w.ticks(0, 5);
+    drain();
+    if !bell.rang().is_empty() {
+        Bell::rings_at(&bell, Some(9))
+    }
+    join(second);
+    let rang = bell.rang();
+    assert!(
+        [&[][..], &[5], &[6], &[5, 6]].contains(&&rang[..]),
+        "it rang for a time that was gone: {rang:?}"
+    );
+    let last = go!([bell] {
+        has_the_second_clock();
+        Bell::rings_at(&bell, None)
+    });
+    join(last);
+    let _ = w.ticks(0, 9);
+    drain();
+    assert_eq!(bell.rang(), rang, "it was stopped, and rang")
+}
+
 /// The alarm is set for the earliest deadline that is left, not for the oldest wait.
 fn clock_says_what_is_next<const SHIPS: bool>() {
     let w = World::<SHIPS>::new();
@@ -487,14 +561,21 @@ fn clock_says_what_is_next<const SHIPS: bool>() {
             .enrol_timer(&mut top(), &alarm, |a: &Alarm<SHIPS>| &a.node, Ticks(t));
         alarm
     });
-    let next = [1, 5, 9].map(|now| w.clock(0).tick(&mut top(), Ticks(now)));
-    assert_eq!(next, [Some(Ticks(5)), Some(Ticks(9)), None]);
+    let next = [1, 5, 9].map(|now| w.ticks(0, now));
+    assert_eq!(
+        next,
+        [
+            NextTime::At(Ticks(5)),
+            NextTime::At(Ticks(9)),
+            NextTime::Nobody
+        ]
+    );
 }
 /// Whoever sets the alarm hears of each time that is still to come, and comes before all others there. He
 /// hears of nothing else.
 fn clock_says_that_there_is_an_earlier_time<const SHIPS: bool>() {
     let w = World::<SHIPS>::new();
-    w.clock(0).tick(&mut top(), Ticks(2));
+    let _ = w.ticks(0, 2);
     let mut said = Vec::new();
     let _alarms = [7, 9, 5, 5, 6, 3, 2, 1].map(|t| {
         let alarm = alarm::<SHIPS>().0;
@@ -507,7 +588,7 @@ fn clock_says_that_there_is_an_earlier_time<const SHIPS: bool>() {
         alarm
     });
     // All of them go, before the clock does.
-    w.clock(0).tick(&mut top(), Ticks(9));
+    let _ = w.ticks(0, 9);
     drain();
     assert_eq!(said, [7, 5, 3], "which times are earlier than all others");
 }
@@ -524,12 +605,44 @@ fn clock_never_goes_back<const SHIPS: bool>() {
         node: Node::new(),
         log: log.clone(),
     });
-    w.clock(0).tick(&mut top(), Ticks(5));
-    w.clock(0).tick(&mut top(), Ticks(3));
+    let _ = w.ticks(0, 5);
+    let _ = w.ticks(0, 3);
     w.clock(0)
         .enrol_timer(&mut top(), &alarm, |a: &Alarm<SHIPS>| &a.node, Ticks(4));
     drain();
     assert_eq!(log.calls(), 1, "the clock went backwards");
+}
+
+/// Two are due and go one by one. Another CPU takes the second one back meanwhile, and a third one comes between the two, due already. So the third
+/// may go before the second, and nobody is forgotten.
+fn a_rest_beside_one_that_leaves<const SHIPS: bool>() {
+    let w = World::<SHIPS>::new();
+    fn node<const SHIPS: bool>(a: &Alarm<SHIPS>) -> &Node<Clock, TimerL, Loom<SHIPS>> {
+        &a.node
+    }
+    let [(first, one), (second, two), (third, three)] = [(); 3].map(|()| alarm::<SHIPS>());
+    for (alarm, when) in [(&first, 4), (&second, 5)] {
+        w.clock(0).enrol_timer(&mut top(), alarm, node, Ticks(when))
+    }
+    let leaves = go!([w, second] w.clock(0).withdraw(&mut top(), &second.node).is_some());
+    let next = w.clock(0).tick(&mut top(), Ticks(5));
+    drain();
+    assert_eq!(one.calls(), 1, "what is due first goes first");
+    (w.clock(0)).enrol_timer(&mut top(), &third, node, Ticks(5));
+    drain();
+    assert_eq!(three.calls(), 1, "whoever is due goes as it comes");
+    if next == NextTime::ARest {
+        let last = w.ticks(0, 5);
+        assert_eq!(last, NextTime::Nobody, "nobody is left")
+    }
+    drain();
+    let took_it_back = join(leaves);
+    drain();
+    assert!(
+        !took_it_back || two.calls() == 0,
+        "O1: a result was handed over twice"
+    );
+    // Whoever is forgotten stands in the queue still, and the clock doesn't go away then (O4).
 }
 
 /// Passes on what it gets.
@@ -1030,12 +1143,12 @@ fn timers_moved_by_hand<const SHIPS: bool>() {
         )
     };
     from.moves_some(to, &mut top(), 1, |d| Some(*d));
-    let next = to.tick(&mut top(), Ticks(5));
+    let next = w.ticks(1, 5);
     let late = carrick_model::story()
         .iter()
         .all(|(_, d)| *d != "the clock claims a thread");
     if late {
-        to.tick(&mut top(), Ticks(100));
+        let _ = w.ticks(1, 100);
     }
     join(t);
     let _ = to.withdraw(&mut top(), &a.node);
@@ -1064,14 +1177,15 @@ fn timers_in_any_order<const SHIPS: bool>() {
             (t, a)
         });
         for now in 1..10 {
-            let next = w.clock(0).tick(&mut top(), Ticks(now));
+            let next = w.ticks(0, now);
             drain();
             for (t, (_, log)) in &all {
                 assert_eq!(log.calls(), (*t <= now) as u32, "{order:?} at {now}")
             }
             assert_eq!(
                 next,
-                order.iter().filter(|t| **t > now).min().map(|t| Ticks(*t)),
+                (order.iter().filter(|t| **t > now).min())
+                    .map_or(NextTime::Nobody, |t| NextTime::At(Ticks(*t))),
                 "{order:?} at {now}"
             );
         }
@@ -1123,7 +1237,7 @@ fn equal_timers_in_the_order_they_came<const SHIPS: bool>() {
             );
         }
         // All of them are due, so the queue's order is the order in which they fire.
-        w.clock(0).tick(&mut top(), Ticks(9));
+        let _ = w.ticks(0, 9);
         drain();
         let mut want: Vec<usize> = (0..deadlines.len()).collect();
         want.sort_by_key(|number| deadlines[*number]); // keeps the order of equal ones
@@ -1152,7 +1266,7 @@ fn timers_set_and_cancelled<const SHIPS: bool>() {
             let mut at = at;
             at[gone] = back;
             for now in 1..22 {
-                w.clock(0).tick(&mut top(), Ticks(now));
+                let _ = w.ticks(0, now);
                 drain();
                 for (t, (_, log)) in at.iter().zip(&all) {
                     assert_eq!(log.calls(), (*t <= now) as u32)
@@ -1171,7 +1285,7 @@ fn earlier_timer_while_ticking<const SHIPS: bool>() {
     w.tick();
     assert!(join(t));
     assert_eq!(log.calls(), 0);
-    w.clock(0).tick(&mut top(), Ticks(9));
+    let _ = w.ticks(0, 9);
     drain();
     assert_eq!(log.calls(), 1);
 }

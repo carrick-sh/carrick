@@ -1,0 +1,33 @@
+{
+  "program": "forks_under_a_timer",
+  "arch": "x86_64",
+  "program_sha256": "139aa20073cd5037d16212da008faacfb819023865482f54c52e60492b04c787",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 57,
+  "stdout_sha256": "6936c6e60eb78438e4acc8214ed0f5344b3487dc7abde8e8ae58f1c3f752eac3",
+  "stdout": "forks_under_a_timer\n  all_forks_ok 1\n  hit_during_fork 1\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "38538aa1d3f0a2e4f9920a5a194dd92b8fe9166b988e4ea84392f1d41cb6a3d9",
+    "noticed": [
+      1,
+      9,
+      13,
+      28,
+      38,
+      56,
+      61
+    ],
+    "unnoticed": []
+  }
+}

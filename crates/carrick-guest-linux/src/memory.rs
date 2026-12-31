@@ -646,6 +646,11 @@ impl<S: Sys> Wanted<S> {
             | What::Output(_)
             | What::Reading(_)
             | What::Writing(_)
+            | What::Counter(_)
+            | What::Timer(_)
+            | What::Set(_)
+            | What::Somebody(_)
+            | What::Signals(_)
             | What::Folder(..)
             | What::Place(_) => None,
         };
@@ -761,7 +766,7 @@ fn shared<S: Sys>(
     promise: Promise,
 ) -> Result<Source<S>, Early> {
     let enough = promise.opens::<S>(range.pages).is_some() || wrong!(SharedMemoryPromisesNothing);
-    match enough.then(|| MemObject::zeros(at, range.pages)) {
+    match enough.then(|| all.zeros(at, range.pages)) {
         Some(Ok(object)) => {
             return Ok(Source {
                 object,
