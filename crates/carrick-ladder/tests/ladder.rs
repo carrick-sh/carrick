@@ -803,13 +803,14 @@ fn silences(call: Call, args: [u64; 3]) -> bool {
         Call::RtSigtimedwait => false,
         // They only read. And no signal that it could send itself does anything to process 1.
         Call::RtSigqueueinfo | Call::RtTgsigqueueinfo => false,
-        // Nobody has written these yet, but they have their places (SLICE5.md, 5.F). Whoever writes one says above what it does.
+        // The fourth argument is the place of a new entry, and it passes three. So its sets are empty, a wait writes nothing, and it has no time to wait.
         Call::EpollCreate
         | Call::EpollCreate1
         | Call::EpollCtl
         | Call::EpollWait
-        | Call::EpollPwait
-        | Call::EpollPwait2
+        | Call::EpollPwait => false,
+        // Nobody has written these yet, but they have their places (SLICE5.md, 5.F). Whoever writes one says above what it does.
+        Call::EpollPwait2
         | Call::Signalfd
         | Call::Signalfd4
         | Call::PidfdOpen

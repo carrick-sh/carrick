@@ -122,7 +122,7 @@ pub(crate) fn may_run_out<S: Sys>() -> Result<(), NoMemory> {
 
 /// Another one for each space, container, and new piece of shared memory. Nobody ever gets one that somebody had before, however long ago
 /// that was: at a billion in a second it would take 584 years.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Nr(pub(crate) u64);
 impl Nr {
     pub fn new<S: Sys>() -> Nr {
@@ -1371,7 +1371,11 @@ impl<S: Sys> Frames<S> {
         self.free.with(at, |free, _| {
             free.chosen = chosen;
             if !wrong!(ThePickerGoesByOldNotes) {
-                free.line.waits_for_these_too(self.gives.load(Relaxed))
+                let mut gives = self.gives.load(Relaxed);
+                if wrong!(TheMarkForgetsItsOwnCpu) {
+                    gives &= !(1 << S::A::cpu().id.0)
+                }
+                free.line.waits_for_these_too(gives)
             }
         });
         let answer = self.free.wait_beside(at, me, Wish::Marks(turn));

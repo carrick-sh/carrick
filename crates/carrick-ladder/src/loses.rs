@@ -46,8 +46,6 @@ const LATER: &[(libc::c_long, &str)] = &[
     (libc::SYS_bind, "bind"),
     (libc::SYS_chroot, "chroot"),
     (libc::SYS_copy_file_range, "copy_file_range"),
-    (libc::SYS_epoll_create1, "epoll_create1"),
-    (libc::SYS_epoll_ctl, "epoll_ctl"),
     (libc::SYS_eventfd2, "eventfd2"),
     (libc::SYS_fchmodat, "fchmodat"),
     (libc::SYS_fchownat, "fchownat"),
@@ -100,7 +98,6 @@ const LATER: &[(libc::c_long, &str)] = &[
 const LATER_ON_X86: &[(libc::c_long, &str)] = &[
     (libc::SYS_chmod, "chmod"),
     (libc::SYS_chown, "chown"),
-    (libc::SYS_epoll_create, "epoll_create"),
     (libc::SYS_eventfd, "eventfd"),
     (libc::SYS_inotify_init, "inotify_init"),
     (libc::SYS_lchown, "lchown"),
@@ -400,8 +397,8 @@ mod tests {
     fn calls_of_later_slices_can_have_no_memory_too() {
         let arch = TargetArch::host().expect("our programs run on this CPU");
         let names = may_have_no_memory(arch);
-        // Nobody has written `calls/epoll_ctl.rs` yet.
-        for name in ["mmap", "clone", "epoll_ctl"] {
+        // Nobody has written `calls/timerfd_create.rs` yet.
+        for name in ["mmap", "clone", "timerfd_create"] {
             assert!(names.values().any(|its| its == name), "{name}: {names:?}");
         }
         assert!(!names.values().any(|its| its == "getpid"), "{names:?}");

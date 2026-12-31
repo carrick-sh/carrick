@@ -1,0 +1,37 @@
+{
+  "program": "proc_status",
+  "arch": "aarch64",
+  "program_sha256": "335eda62f17f4ad0f64f0a345e16c30dafef5e9bc89b22ad7f76f8da1a9a21f0",
+  "args": [
+    "stopped"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 166,
+  "stdout_sha256": "6fe772a507b55ca27fe71fb35cd53e4240b91cdefedf822dd2d95ffb1f6c76ea",
+  "stdout": "stopped child\n  waited_same 1\n  stopped_sig 19\n  pid Name:\tstopped_kid\n  pid State:\tT (stopped)\n  task Name:\tstopped_kid\n  task State:\tT (stopped)\n  continued_same 1\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "8128209bbaf9d94d60008d2d687c79e0e19212ba912784f22f17d460d8270253",
+    "noticed": [
+      56,
+      57,
+      59,
+      63,
+      64,
+      129,
+      167,
+      220,
+      260
+    ],
+    "unnoticed": [],
+    "sometimes": [
+      124
+    ]
+  }
+}

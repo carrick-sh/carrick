@@ -59,6 +59,8 @@ pub struct Thread<S: Sys> {
     /// Only a thread that has one can make a [`Cx`].
     pub(crate) program: Option<Program<S>>,
     begin: Locked<NotYet<S>, ObjectL, S>,
+    /// Its time on a CPU is cut into slices if somebody else waits for that CPU: see [`Begin::may_take_long`]. Never changes once it runs.
+    pub(crate) has_slices: bool,
     /// What the CPU's user addresses mean while this thread runs, for the scheduler. Null if it uses none.
     /// It is the thread's own count, from [`Ref::into_raw`](Keep::into_raw), and only the thread changes it.
     pub(crate) space: S::Ptr<Space<S>>,
@@ -111,11 +113,25 @@ pub(crate) enum Begin<S: Sys> {
     /// It [picks](picks) who ends when memory runs out, as long as the machine goes on. The machine's first thread begins once it can do that,
     /// and not beside it. So the two never want one CPU at once, and no alarm is set for them.
     Picks { then: Ref<Thread<S>> },
+    /// It [goes round](crate::shown::Rests::goes_round) the things where somebody is left who waits.
+    Rests,
     /// It loads a program into its new process, and then runs it.
     /// The bytes say which. If a running program has given them, they count for its container until the load is over.
     Load(Ref<Bytes<S>>, Option<Held<S>>),
     /// It goes on as a copy of another program.
     Copy(<S::A as Arch>::Regs, Ref<Copied<S>>),
+}
+impl<S: Sys> Begin<S> {
+    /// May the thread go on for long without a sleep? A program may, and so may the thread with the [`Rests`](crate::shown::Rests): others
+    /// can keep its list full, and it wakes many. Whoever it wakes gets the CPU after a slice. The kernel's other threads do one thing and then sleep,
+    /// so an alarm for them would only cost.
+    fn may_take_long(&self) -> bool {
+        match self {
+            Begin::Load(..) | Begin::Copy(..) => true,
+            Begin::Rests => !wrong!(TheRestsHaveNoSlice),
+            Begin::Kernel(_) | Begin::Picks { .. } => false,
+        }
+    }
 }
 /// The vector state and the thread pointer that a copy begins with. They are large, and only a fork has them. In the
 /// [`Thread`] itself every thread would pay for them all its life.
@@ -197,6 +213,7 @@ impl<S: Sys> Thread<S> {
             kernel,
             program,
             begin: Locked::new(NotYet(None)),
+            has_slices: false,
             space: S::Ptr::new(null_mut()),
             lent: Gate::new(Lent(false)),
             wall_node: Node::new(),
@@ -213,6 +230,7 @@ impl<S: Sys> Thread<S> {
     }
     /// What it does first. It's large, so it goes straight to where the new thread stays (STACK).
     pub(crate) fn begins_with(&mut self, begin: Begin<S>) {
+        self.has_slices = begin.may_take_long();
         self.begin = Locked::new(NotYet(Some(begin)))
     }
     /// Any CPU may run it from now on, once this one has opened its last spinlock. Can't fail, and is called once.
@@ -372,6 +390,7 @@ impl<S: Sys> Thread<S> {
         let begin = this.begin.with(&mut at, |begin, _| begin.0.take());
         match must(begin, "a thread began twice") {
             Begin::Kernel(first) => first(&mut at, &me, this.kernel),
+            Begin::Rests => this.kernel.rests.goes_round(&mut at, &me),
             Begin::Picks { then } => picks(&mut at, &me, this.kernel, then),
             Begin::Load(payload, held) => {
                 let nowhere = must(UserVa::new(0), "zero is a user address");
