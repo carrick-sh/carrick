@@ -6,6 +6,9 @@
 //! live by it.
 //!
 //! The thread is asleep before anything is changed: `/proc` says so.
+//!
+//! - `epoll_changes` asks about pipes in one set.
+//! - `epoll_changes within` asks about a set or timer inside a set.
 
 use core::ptr::addr_of_mut;
 
@@ -214,8 +217,8 @@ fn main(start: Start) {
             changed();
             armed_again();
             two_threads();
-            from_within();
         }
+        b"within" => from_within(),
         _ => no_such_part(),
     }
 }
