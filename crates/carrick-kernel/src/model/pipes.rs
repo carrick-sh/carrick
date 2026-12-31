@@ -50,27 +50,34 @@ pub(super) const HERE: u64 = 1 << 21;
 pub(super) fn letter(n: usize) -> u8 {
     b'a' + n as u8
 }
+/// Room at [`HERE`] for two pages, which nobody has touched yet.
+pub(super) fn has_two_pages<const SHIPS: bool>(
+    space: &Space<S<SHIPS>>,
+    me: &Current<'_, S<SHIPS>>,
+) {
+    let new = NewMapping {
+        rights: Some(Rights {
+            write: true,
+            execute: false,
+        }),
+        mark: Mark::default(),
+        what: Mapped::Private(None),
+    };
+    let range = VaRange {
+        start: UserVa::new(HERE).expect("a program's address"),
+        pages: Pages(2),
+    };
+    let mapped = space.change(&mut top(), me, |all, at| {
+        all.map(at, me, range, new)?;
+        Ok::<_, MapError>(())
+    });
+    mapped.expect("there is room");
+}
 impl<const SHIPS: bool> Program<SHIPS> {
     pub fn new(world: &'static World<SHIPS>, n: usize) -> Self {
         let me = world.me(n);
         let space = Space::<S<SHIPS>>::new(&mut top()).expect("there is memory");
-        let new = NewMapping {
-            rights: Some(Rights {
-                write: true,
-                execute: false,
-            }),
-            mark: Mark::default(),
-            what: Mapped::Private(None),
-        };
-        let range = VaRange {
-            start: UserVa::new(HERE).expect("a program's address"),
-            pages: Pages(2),
-        };
-        let mapped = space.change(&mut top(), &me, |all, at| {
-            all.map(at, &me, range, new)?;
-            Ok::<_, MapError>(())
-        });
-        mapped.expect("there is room");
+        has_two_pages(&space, &me);
         let program = Program { me, space };
         for page in 0..2 {
             let mut byte = [letter(n)];
