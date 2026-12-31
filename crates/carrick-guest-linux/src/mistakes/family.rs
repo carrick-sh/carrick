@@ -46,7 +46,8 @@ carrick_wire::mistakes! {
     APidfdReachesWhoeverHasTheNumber => ["carrick-guest-linux family::tests::a_pidfd_is_no_number"
         says "a signal goes to the one it's for"];
     /// A thread that isn't the first has gone, and whoever has a descriptor of it never hears that.
-    NobodySeesThatAThreadHasGone => ["carrick-ladder cases_that_run_already" says "pidfd_wakes: "];
+    NobodySeesThatAThreadHasGone => ["carrick-guest-linux family::tests::all_descriptors_of_a_thread_see_its_end"
+        says "each descriptor says that it has gone"];
     /// Somebody gets another descriptor of a thread that isn't the first. Whoever has the one before never hears that the thread has gone.
     TheNextDescriptorTakesAThreadsEnd => ["carrick-guest-linux family::tests::all_descriptors_of_a_thread_see_its_end"
         says "each descriptor says that it has gone"];

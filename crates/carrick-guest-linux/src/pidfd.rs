@@ -53,6 +53,11 @@ impl<S: Sys> Somebody<S> {
                 || (counts.has(PollEvent::RDNORM) && !wrong!(ARarerWordForAnEndIsForgotten)),
             has_gone: counts.has(PollEvent::HUP) && !wrong!(OnlyAnEndEndsAPoll),
         };
+        #[cfg(carrick_planted)]
+        let counts = Stage {
+            has_gone: counts.has_gone && !wrong!(NobodyHearsAHangUp),
+            ..counts
+        };
         (counts != Stage::LIVES).then(|| self.its.watch(me, counts))
     }
     /// For `F_GETFL`: `PIDFD_THREAD` is the same bit as `O_EXCL`.
