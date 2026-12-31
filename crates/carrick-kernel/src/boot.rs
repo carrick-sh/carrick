@@ -175,7 +175,7 @@ pub struct Kernel<S: Sys> {
     pub(crate) copies: &'static Pool<Copied<S>>,
     pub(crate) requests: &'static Requests<S>,
     pub(crate) rests: &'static Rests<S>,
-    /// Its own threads, which belong to no program: [`OWN_THREADS`], and the one that has the [`Rests`] once it's there.
+    /// The threads that no program has made: [`OWN_THREADS`], the one that has the [`Rests`] once it's there, and each program's [hidden one](Unseen).
     own_threads: S::U64,
     last: Locked<LastId, ObjectL, S>,
     random: &'static Random<S>,
@@ -332,7 +332,7 @@ impl<S: Sys> Kernel<S> {
         self.random.fill(at, into)
     }
     /// How many user threads run, in all containers and of every kind (excluding the kernel's
-    /// own threads). Matches Linux `sysinfo(2)` `procs`. Exact once all CPUs are idle.
+    /// own threads and the hidden ones). Matches Linux `sysinfo(2)` `procs`. Exact once all CPUs are idle.
     ///
     /// Bare: a count of threads.
     pub fn threads_now(&self) -> usize {
@@ -362,6 +362,13 @@ impl<S: Sys> Kernel<S> {
         );
         self.own_threads.store(OWN_THREADS as u64 + 1, Relaxed);
         Thread::start(&thread, at)
+    }
+    /// For a new hidden thread, before its record is there.
+    pub(crate) fn one_more_unseen(&'static self) -> Unseen<S> {
+        if !wrong!(TheHiddenOneIsCounted) {
+            self.own_threads.add(1, Relaxed);
+        }
+        Unseen(self)
     }
     /// All that the machine has, whoever runs there. Every thread may run on each of them.
     pub fn cpus(&self, at: &mut At<'_, Top>) -> CpuSet {
@@ -430,6 +437,15 @@ impl<S: Sys> Kernel<S> {
             self.last.with(at, |last, _| last.closed = true)
         }
         NoMoreStarts(())
+    }
+}
+/// There is a [hidden thread](crate::HiddenRole), so [`Kernel::threads_now`] leaves one out. The thread has this until it ends, or never was.
+pub(crate) struct Unseen<S: Sys>(&'static Kernel<S>);
+impl<S: Sys> Drop for Unseen<S> {
+    fn drop(&mut self) {
+        if !wrong!(TheHiddenOneIsCounted) {
+            self.0.own_threads.sub(1, Relaxed);
+        }
     }
 }
 /// Says that [`Kernel::start_no_more`] has been called. That can't be taken back, so it's true for ever.

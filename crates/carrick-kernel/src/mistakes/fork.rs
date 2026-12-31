@@ -75,7 +75,8 @@ carrick_wire::mistakes! {
     AThreadsPlaceStays => [
         "carrick-ladder threads::a_clone_without_memory_is_refused" says "are out after a fork has failed",
         "carrick-ladder memory_may_run_out_anywhere" says "first_thread at Clone: 3 pieces of the heap are out",
-        "carrick-ladder each_place_of_threads_may_lack_memory" says "at Clone: 3 pieces of the heap are out"];
+        "carrick-ladder each_place_of_threads_may_lack_memory" says "at Clone: 3 pieces of the heap are out",
+        "carrick-ladder a_hidden_thread_without_memory_never_was" says "pieces of the heap never came back"];
     /// Whoever counts what comes of missing memory takes a program's second thread for a child of it.
     ASiblingIsAChilds => ["carrick-ladder memory_may_run_out_anywhere"
         says "two_threads at Fault: Ended, and then the program ends with End { how: OutOfMemory"];
@@ -101,4 +102,7 @@ carrick_wire::mistakes! {
     AReadyDescriptionIsntCounted => ["carrick-ladder a_description_counts_for_the_container" says "with 1 bytes that it had"];
     /// Whoever waits hears that the program has loaded, and what it was loaded from still counts for a moment.
     ADescriptionCountsTooLong => ["carrick-kernel model::inside::ships::nobody_is_killed" says "the description still counts"];
+    /// A child's process names the hidden thread of its parent, and has none.
+    AChildNamesItsParentsHiddenOne => ["carrick-ladder a_child_has_no_hidden_thread"
+        says "LEAVE: a process names a hidden thread that has gone"];
 }

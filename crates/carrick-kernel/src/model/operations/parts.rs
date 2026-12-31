@@ -1,29 +1,24 @@
-//! What the kernel doesn't have yet: the row, the states, the hidden thread's loop, and its life beside the members of its process.
+//! What the kernel doesn't have yet: the row, the states, and the hidden thread's loop.
 //!
-//! **All of this is the model's own, in the shape that the kernel's code will have.** The lookout, the pipe, the gate, the words, the locks and
-//! the memory are the kernel's. These are the differences:
+//! **All of this is the model's own, in the shape that the kernel's code will have.** The lookout, the pipe, the gate, the words, the locks,
+//! the memory and the [life of the thread](crate::HiddenRole) in its process are the kernel's. These are the differences:
 //!
 //! - The rows are `Vec`s here. The kernel's need room that the call has taken before.
 //! - An operation has one piece of memory.
-//! - [`Folk`] stands for `Members`, because the page changes that: a field for the hidden thread, a second way in, the hold of the last
-//!   [`goes`](Folk::goes), and the hold in which the hidden one [retires](Folk::retires). All else there does what `process.rs` does, and has its
-//!   names. It has no load, no container and no loan.
 use super::super::platform::{Loom, top};
 use crate::{
-    AllIdle, Finding, Phase, ThreadId, drain_here, finishes,
+    AllIdle, Finding, Hidden, HiddenRole, drain_here, finishes,
     lookout::{
         self, After, Asked, Entry, Kind, Lookout, Lookouts, NotAdded, Nth, Onlookers, Saw, Sight,
         Thing, Times, Turn,
     },
     pipe::{Awaits, Begins, Counts, End, Moved, Reader, Seen, Sees, Writer},
-    process::Goes,
 };
 use carrick_mem::{Nr, Pool, Pooled, Ref, Space, Sys, TakeError, Tally, Transfer, UserRange};
 use carrick_sync::{
-    At, Current, Drain, Gate, Killed, Law, Level, Locked, MembersL, Node, ObjectL, State, Top,
-    Until, WatchL, Word,
+    At, Current, Drain, Gate, Law, Level, Locked, Node, ObjectL, State, Top, Until, WatchL,
 };
-use carrick_wire::{End as ProcessEnd, How, wrong};
+use carrick_wire::wrong;
 use core::{mem::take, ops::BitOr};
 use std::{sync::Arc, vec::Vec};
 
@@ -1088,243 +1083,18 @@ fn takes_one<S: Sys>(
     Some(entry?.thing.clone())
 }
 
-// ---- its life beside the members ----------------------------------------------------------------
+// ---- the thread's life in its process ------------------------------------------------------------
 
-/// Who is in a process, as `Members` will have it. See the head of this file.
-pub struct Folk<const SHIPS: bool> {
-    phase: Phase,
-    all: Vec<(ThreadId, Its<SHIPS>)>,
-    /// What the hidden thread serves. In the kernel its own record has it, and a call finds that by the number.
-    operations: Records<SHIPS>,
-    /// So many haven't said yet that they go. The hidden thread isn't among them.
-    ///
-    /// Bare: a count of threads.
-    stay: u32,
-    own: Option<ProcessEnd>,
-    told: ThreadId,
-    memory: Option<Ref<Space<Loom<SHIPS>>>>,
-    /// The number of the hidden thread, and nothing beside it.
-    hidden: Option<ThreadId>,
-}
-type Records<const SHIPS: bool> = Vec<(ThreadId, Ref<Operations<Loom<SHIPS>>>)>;
-pub type Its<const SHIPS: bool> = &'static Word<Loom<SHIPS>>;
-pub struct Hidden<const SHIPS: bool> {
-    pub thread: ThreadId,
+/// What the [hidden thread](crate::HiddenRole) of a program is there for. The rest of its life is the kernel's own.
+pub struct Serves<const SHIPS: bool> {
     pub operations: Ref<Operations<Loom<SHIPS>>>,
 }
-impl<const SHIPS: bool> Clone for Hidden<SHIPS> {
-    fn clone(&self) -> Self {
-        Hidden {
-            thread: self.thread,
-            operations: self.operations.clone(),
-        }
-    }
+impl<const SHIPS: bool> Pooled for Serves<SHIPS> {
+    fn last(&mut self, _: &mut At<'_, Drain>) {}
 }
-#[derive(Clone, Copy, Debug)]
-pub enum Want {
-    Sole(ThreadId),
-    Closed,
-}
-impl<const SHIPS: bool> State for Folk<SHIPS> {
-    type Shared = ();
-    type Want = Want;
-    type Got = Phase;
-    const NAME: &'static str = "the members of a process, with a hidden one";
-    fn ready(&self, _: &(), want: &Want) -> bool {
-        match want {
-            Want::Sole(me) => self.phase == Phase::Narrowing(*me) && self.has_only(*me),
-            Want::Closed => matches!(self.phase, Phase::Closed(_)),
-        }
+impl<const SHIPS: bool> HiddenRole<Loom<SHIPS>> for Serves<SHIPS> {
+    fn lives(&self, cx: &mut Hidden<'_, Loom<SHIPS>>) {
+        self.operations.goes_round(&mut cx.at, &cx.me, &cx.space);
+        Operations::lets_go(self.operations.clone(), &mut cx.at)
     }
-    fn take(&mut self, _: &(), _: &Want) -> Phase {
-        self.phase
-    }
-}
-pub type Members<const SHIPS: bool> = Gate<Folk<SHIPS>, MembersL, Loom<SHIPS>>;
-impl<const SHIPS: bool> Folk<SHIPS> {
-    pub fn new(threads: &[(ThreadId, Its<SHIPS>)], memory: Ref<Space<Loom<SHIPS>>>) -> Self {
-        Folk {
-            phase: Phase::Open,
-            all: threads.to_vec(),
-            operations: Vec::new(),
-            stay: threads.len() as u32,
-            own: None,
-            told: ThreadId::NONE,
-            memory: Some(memory),
-            hidden: None,
-        }
-    }
-    fn has_only(&self, me: ThreadId) -> bool {
-        matches!(&self.all[..], [(only, _)] if *only == me)
-    }
-    fn goes_on(&self) -> bool {
-        matches!(self.phase, Phase::Open | Phase::Narrowing(_))
-    }
-    /// Whoever finds the hidden thread there uses it.
-    pub fn hidden(&self) -> Option<Hidden<SHIPS>> {
-        let thread = self.hidden?;
-        let its = self.operations.iter().find(|(id, _)| *id == thread);
-        let (_, operations) = its.expect("the place names a thread that has gone");
-        let operations = operations.clone();
-        Some(Hidden { thread, operations })
-    }
-    pub fn memory(&self) -> Option<Ref<Space<Loom<SHIPS>>>> {
-        self.memory.clone()
-    }
-    /// The second way in. `maker` has to stay, as for any thread. Says who is the hidden thread now, and that needn't be the new one: two may
-    /// have made one, and this is the hold that decides.
-    pub fn gets_a_hidden_one(
-        &mut self,
-        at: &mut At<'_, MembersL>,
-        maker: Its<SHIPS>,
-        new: &Hidden<SHIPS>,
-        word: Its<SHIPS>,
-    ) -> Result<Hidden<SHIPS>, Killed> {
-        if self.phase != Phase::Open {
-            maker.kill(at)
-        }
-        maker.alive()?;
-        if let Some(its) = self.hidden()
-            && !wrong!(BothMakeAThread)
-        {
-            return Ok(its);
-        }
-        // Its stack counts here, in the kernel.
-        if wrong!(TheThreadIsAmongThoseThatStay) {
-            self.stay += 1
-        }
-        self.all.push((new.thread, word));
-        self.all.sort_by_key(|(id, _)| *id);
-        self.operations.push((new.thread, new.operations.clone()));
-        self.hidden = Some(new.thread);
-        Ok(new.clone())
-    }
-    /// The first one wins, and `own` before that. Tells one, and whoever leaves tells the next.
-    pub fn end(&mut self, at: &mut At<'_, MembersL>, end: ProcessEnd) {
-        let first = self.goes_on();
-        let alone = match self.phase {
-            Phase::Narrowing(one) => self.word_of(one),
-            Phase::Open | Phase::Ending(_) | Phase::Closed(_) => None,
-        };
-        if first {
-            self.phase = Phase::Ending(self.own.unwrap_or(end))
-        }
-        if let Some(alone) = alone {
-            alone.kill(at)
-        }
-        if first {
-            self.tells_more(at)
-        }
-    }
-    fn word_of(&self, one: ThreadId) -> Option<Its<SHIPS>> {
-        let its = self.all.iter().find(|(id, _)| *id == one)?;
-        Some(its.1)
-    }
-    fn tells_more(&mut self, at: &mut At<'_, MembersL>) {
-        let alone = match self.phase {
-            Phase::Narrowing(one) => Some(one),
-            Phase::Ending(_) => None,
-            Phase::Open | Phase::Closed(_) => return,
-        };
-        let told = self.told;
-        let mut next = (self.all.iter()).filter(|(id, _)| *id > told && alone != Some(*id));
-        if let Some((id, word)) = next.next() {
-            word.kill(at);
-            self.told = *id
-        }
-    }
-    /// A thread of the program says that it goes. The last one also tells the hidden one, **and nothing else**: the phase stays, and `own`.
-    pub fn goes(&mut self, at: &mut At<'_, MembersL>, own: ProcessEnd) {
-        let left = self.stay.checked_sub(1);
-        self.stay = left.expect("LEAVE: more threads go than have come");
-        if self.stay > 0 {
-            return;
-        }
-        self.own = Some(own);
-        if let Some(thread) = self.hidden
-            && !wrong!(NobodyTellsTheHiddenOne)
-        {
-            self.word_of(thread).expect("it's there").kill(at)
-        }
-    }
-    pub fn narrow(&mut self, at: &mut At<'_, MembersL>, me: ThreadId) {
-        if self.phase == Phase::Open {
-            self.phase = Phase::Narrowing(me);
-            self.tells_more(at)
-        } else if let Some(me) = self.word_of(me) {
-            me.kill(at)
-        }
-    }
-    pub fn reopen(&mut self, me: ThreadId, memory: Ref<Space<Loom<SHIPS>>>) {
-        if self.phase == Phase::Narrowing(me) {
-            self.phase = Phase::Open;
-            self.told = ThreadId::NONE
-        }
-        self.memory = Some(memory)
-    }
-    /// The hidden one empties its place in this hold.
-    fn retires(&mut self, at: &mut At<'_, MembersL>, me: ThreadId) -> (Goes, Records<SHIPS>) {
-        let was_alone = self.has_only(me);
-        self.all.retain(|(id, _)| *id != me);
-        if self.hidden == Some(me) && !wrong!(TheOldPlaceStays) {
-            self.hidden = None
-        }
-        let record = self
-            .operations
-            .extract_if(.., |(id, _)| *id == me)
-            .collect();
-        self.tells_more(at);
-        if !was_alone {
-            return (Goes::Others, record);
-        }
-        if let Some(own) = self.own
-            && self.phase == Phase::Open
-        {
-            self.phase = Phase::Ending(own)
-        }
-        let Phase::Ending(end) = self.phase else {
-            panic!("LEAVE: the last thread left a process that hadn't ended")
-        };
-        (Goes::Last(end), record)
-    }
-}
-/// The last thing that a thread does in its process, whichever it is. The last one out lets go of the memory, and closes.
-pub fn retires<const SHIPS: bool>(of: &Members<SHIPS>, at: &mut At<'_, Top>, me: ThreadId) {
-    let (goes, record) = of.with(at, |folk, at| folk.retires(at, me));
-    drop(record);
-    let Goes::Last(end) = goes else {
-        return;
-    };
-    let memory = of.with(at, |folk, _| folk.memory.take());
-    let was_last = Ref::was_last(memory.expect("the last one out has it"));
-    assert!(was_last, "the memory goes, and a thread still has it");
-    drain_here::<Loom<SHIPS>>(&mut at.lend());
-    // Here the personality hears that the process has ended, also if this is the hidden thread.
-    of.with(at, |folk, _| folk.phase = Phase::Closed(end))
-}
-/// The whole life of the hidden thread. It says nothing of how the process ended.
-pub fn hidden_life<const SHIPS: bool>(
-    of: &Members<SHIPS>,
-    at: &mut At<'_, Top>,
-    me: &Current<'_, Loom<SHIPS>>,
-    its: Hidden<SHIPS>,
-) {
-    let Hidden { thread, operations } = its;
-    // The process keeps its memory until the last one has left.
-    let memory = of.with(at, |folk, _| folk.memory()).expect("it's a member");
-    operations.goes_round(at, me, &memory);
-    Operations::lets_go(operations, at);
-    drop(memory);
-    drains::<SHIPS>();
-    let killed = ProcessEnd {
-        how: How::Killed,
-        code: 0,
-    };
-    if wrong!(TheHiddenOneCallsEnd) {
-        of.with(at, |folk, at| folk.end(at, killed))
-    }
-    if wrong!(TheHiddenOneGoesLikeAnyThread) {
-        of.with(at, |folk, at| folk.goes(at, killed))
-    }
-    retires(of, at, thread)
 }

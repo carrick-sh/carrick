@@ -49,6 +49,11 @@ pub fn knows_of_its_end<S: Sys>(cx: &Cx<'_, S>) {
 std::thread_local! {
     /// Loom runs all its threads on one, so this is the whole machine's.
     static LOADS: Cell<u32> = const { Cell::new(0) };
+    static FAREWELL: Cell<Option<Box<dyn FnOnce()>>> = const { Cell::new(None) };
+}
+/// A thread's farewell comes once it has said that it goes, and before it retires. The next one does this there.
+pub fn at_the_farewell(does: impl FnOnce() + 'static) {
+    FAREWELL.set(Some(Box::new(does)))
 }
 /// How many loads there have been since somebody asked last.
 pub fn take_loads() -> u32 {
@@ -336,7 +341,10 @@ impl<S: Sys> ThreadRole<S> for Its<S> {
         House::stands_if_it_has_to(self.house(), cx)
     }
     fn ending(&self, exit: &mut Exiting<'_, S>) {
-        (self.house()).with(&mut exit.at(), |house, _| house.somebody_leaves())
+        (self.house()).with(&mut exit.at(), |house, _| house.somebody_leaves());
+        if let Some(does) = FAREWELL.take() {
+            does()
+        }
     }
 }
 impl<S: Sys> ProcessRole<S> for Its<S> {
