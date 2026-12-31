@@ -567,15 +567,20 @@ fn fixed_seeds_match_linux() {
     #[cfg(target_os = "linux")]
     {
         use carrick_bare::{HangLimit, alone, build_kernel};
+        use carrick_ladder::programs::{TargetArch, starts_here};
         use carrick_ladder::{
             random::{
-                FIXED_SEEDS, HANG_SHARE_DENOM, NativeResult, PlayRunner, compare_outcomes,
+                FIXED_SEEDS, HANG_SHARE_DENOM, NativeResult, PLAY, PlayRunner, compare_outcomes,
                 exceeds_stopped_early_limit, format_diff, shrink,
             },
             run::watched,
         };
         use std::{sync::LazyLock, time::Duration};
 
+        let arch = TargetArch::host().expect("one of our two CPUs");
+        if let Err(why) = starts_here(&PLAY, arch) {
+            return why.says_so("that carrick does what real Linux does with the fixed seeds");
+        }
         static KERNEL: LazyLock<Vec<u8>> =
             LazyLock::new(|| build_kernel("carrick-ladder", "kernel-test"));
 

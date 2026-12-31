@@ -12,7 +12,7 @@ carrick_wire::mistakes! {
     /// A new descriptor gets a number above all others, and not the lowest free one.
     NumberFromTheTop => [
         "carrick-guest-linux descriptors::tests::the_lowest_free_number" says "from 2 on",
-        "carrick-ladder fixed_seeds_match_linux" says "fixed seed mismatch" only_on "linux"];
+        "carrick-ladder fixed_seeds_match_linux" says "fixed seed mismatch" only_on "github"];
     /// A new descriptor's number is looked up before its memory is there, so another CPU can take it meanwhile.
     NumberBeforeItsRoom => ["carrick-guest-linux descriptors::tests::two_never_get_one_number"
         says "a free number has no file"];
@@ -58,7 +58,7 @@ carrick_wire::mistakes! {
     DupKeepsCloseOnExec => [
         "carrick-guest-linux descriptors::tests::close_on_exec_belongs_to_the_number"
             says "close on exec",
-        "carrick-ladder fixed_seeds_match_linux" says "fixed seed mismatch" only_on "linux"];
+        "carrick-ladder fixed_seeds_match_linux" says "fixed seed mismatch" only_on "github"];
     /// A child gets as many descriptors as there were at the last look, although more have come since.
     CopyForgetsTheNewest => ["carrick-guest-linux descriptors::tests::a_copy_is_of_one_moment"
         says "the child's"];
@@ -129,11 +129,11 @@ carrick_wire::mistakes! {
     /// `close_range` goes on behind its last number.
     RangeHasNoEnd => [
         "carrick-guest-linux descriptors::tests::a_range_is_closed_or_marked" says "on exec",
-        "carrick-ladder fixed_seeds_match_linux" says "fixed seed mismatch" only_on "linux"];
+        "carrick-ladder fixed_seeds_match_linux" says "fixed seed mismatch" only_on "github"];
     /// `close_range` closes at once what should only close on exec.
     CloseRangeAlwaysCloses => [
         "carrick-guest-linux descriptors::tests::a_range_is_closed_or_marked" says "on exec",
-        "carrick-ladder fixed_seeds_match_linux" says "fixed seed mismatch" only_on "linux"];
+        "carrick-ladder fixed_seeds_match_linux" says "fixed seed mismatch" only_on "github"];
     /// Nobody asks whether a write may wait.
     NonblockingWaits => ["carrick-guest-linux calls::a_nonblocking_write_doesnt_wait"
         says "with a full stream"];

@@ -253,7 +253,7 @@ impl Unpacked {
             folder: env::temp_dir().join(name),
             holds: None,
         };
-        let runs_it = programs::committed_path(programs::named("runs_it"), arch);
+        let runs_it = programs::starters_file(arch);
         let args = [
             "unpack".as_ref(),
             archive.as_ref(),
@@ -316,6 +316,51 @@ mod tests {
     fn needs(name: &str, form: Form) -> Option<Container> {
         let its = facts::cases().find(|its| its.case.name == name);
         needs_a_container(&its.expect("one of ours").case.as_a(form))
+    }
+    /// A machine of one's own isn't there for one job, and whoever starts our programs there may be root. So nobody gets one to start.
+    #[test]
+    fn away_from_github_nobody_gets_a_program_to_start() {
+        const NAME: &str = "directly::tests::away_from_github_nobody_gets_a_program_to_start";
+        const WHERE: &str = "CARRICK_WHERE";
+        let linux = || programs::all().filter(|spec| spec.kind == programs::ProgramKind::Linux);
+        let starts = |spec| programs::starts_here(spec, TargetArch::X86_64);
+        match env::var(WHERE).as_deref() {
+            // GitHub sets both, and one alone says nothing.
+            Ok("elsewhere" | "on a runner of our own") => {
+                for spec in linux() {
+                    let name = spec.name;
+                    assert!(starts(spec).is_err(), "somebody may start {name} here");
+                }
+            }
+            // Nobody starts what this gives out.
+            Ok(_) => {
+                let may = |name| starts(programs::named(name));
+                assert_eq!(may("hello").is_ok(), cfg!(target_os = "linux"));
+                assert!(may("kills").is_err(), "it signals number 1");
+                assert!(may("takes").is_err(), "it takes all the memory there is");
+            }
+            Err(_) => {
+                for (place, its) in [
+                    ("elsewhere", &GITHUBS[..0]),
+                    ("on a runner of our own", &GITHUBS[..1]),
+                    ("on GitHub", &GITHUBS[..]),
+                ] {
+                    let mut again = Command::new(env::current_exe().expect("this program"));
+                    again
+                        .args([NAME, "--exact", "--nocapture"])
+                        .env(WHERE, place);
+                    for (name, _) in GITHUBS {
+                        again.env_remove(name);
+                    }
+                    let said = again.envs(its.iter().copied()).output().expect("it runs");
+                    let (out, err) = (said.stdout, said.stderr);
+                    let all = [out, err].concat();
+                    let all = String::from_utf8_lossy(&all);
+                    assert!(said.status.success(), "{place}: {all}");
+                    assert!(all.contains("1 passed"), "nobody asked {place}: {all}");
+                }
+            }
+        }
     }
     /// One of each sort. Which ones say something else is for real Linux: `Linux::is_where_it_belongs` asks.
     #[test]
