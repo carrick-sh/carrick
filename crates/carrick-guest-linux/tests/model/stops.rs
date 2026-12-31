@@ -103,7 +103,9 @@ fn shows_where<const SHIPS: bool>(cx: Cpu<'_, '_, SHIPS>, its: &Its<Loom<SHIPS>>
     let (me, family) = (its.called(), its.member().family());
     let asker = (its.member().pid(), me.tid(), cx.current_call());
     let at = &mut cx.at.lend();
-    let named = family.proc_find_root(at, child).expect("it's there");
+    let named = family
+        .proc_find_root(at, child)
+        .expect("the child is there");
     let said = family.proc_syscall(at, named, Some(asker));
     assert!(
         matches!(said, Ok(ProcSyscall::Stands(_))),

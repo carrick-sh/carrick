@@ -181,7 +181,9 @@ impl<S: Sys> Cx<'_, S> {
             thread.enter_wait()
         };
         let said = self.looks_and_sleeps(hears, look);
-        thread.leave_wait(written);
+        if !wrong!(WhereItStoodStays) {
+            thread.leave_wait(written)
+        }
         said
     }
     fn looks_and_sleeps<R>(

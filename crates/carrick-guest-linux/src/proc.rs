@@ -998,6 +998,8 @@ fn write_syscall<S: Sys>(
     }
 }
 /// The call with its arguments, or none, and then its stack and where it is.
+///
+/// Bare: raw text bytes.
 fn write_where<S: Sys>(
     at: &mut At<'_, ChangeL>,
     its: WaitingIn,
