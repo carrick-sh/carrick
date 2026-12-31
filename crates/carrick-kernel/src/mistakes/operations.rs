@@ -1,4 +1,4 @@
-//! What can go wrong in `model/operations.rs`, an operation that goes on after its call has returned, and who notices.
+//! What can go wrong in `operations.rs`, with an operation that goes on after its call has returned, and who notices.
 carrick_wire::mistakes! {
     /// A byte comes between the look of the call and the entry. The entry waits for the next one.
     TheEntryDoesntLook => [
@@ -88,4 +88,14 @@ carrick_wire::mistakes! {
     TheRowIsThereBeforeItsEntry => [
         "carrick-kernel model::operations::many::two_first_reads_at_one_side" says "a thread sleeps for ever",
         "carrick-kernel model::operations::ships::two_first_reads_at_one_side" says "a thread sleeps for ever"];
+    /// A write goes on in the middle of its second piece, and gives the first one again.
+    ATryBeginsWithTheFirstPiece => ["carrick-ladder a_write_goes_on_inside_of_a_piece" says "the bytes come in their order"];
+    /// An operation may have any number of pieces.
+    PiecesWithoutEnd => ["carrick-ladder an_operation_has_so_many_pieces" says "one too many"];
+    /// Operations take the kernel's memory, and the container never pays for it.
+    AnOperationCountsForNobody => ["carrick-ladder a_program_has_so_many_operations" says "one counts"];
+    /// The last handle goes, and everybody else waits until all that waited there is over.
+    TheLastHandleEndsAllAtOnce => ["carrick-ladder a_hold_is_short_with_as_many_as_there_may_be" says "the last handle goes"];
+    /// The same as the program ends.
+    AllOperationsGoAtOnce => ["carrick-ladder a_hold_is_short_with_as_many_as_there_may_be" says "the program ends"];
 }

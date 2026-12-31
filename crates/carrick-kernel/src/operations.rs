@@ -267,8 +267,9 @@ impl<S: Sys> Pieces<S> {
         Ok(pieces)
     }
     pub fn adds(&mut self, piece: UserRange) -> Result<(), TooManyPieces> {
+        self.all.push(piece).map_err(|_| TooManyPieces)?;
         self.len = self.len.saturating_add(piece.len());
-        self.all.push(piece).map_err(|_| TooManyPieces)
+        Ok(())
     }
     /// What is left behind so many bytes.
     ///
@@ -880,7 +881,12 @@ impl<S: Sys> InParts<S> for Side<S> {
     const REST: usize = offset_of!(Self, rest);
     /// The last handle has gone, so no row comes any more. One operation after the other leaves, and then its row does.
     fn loses_a_few(&self, at: &mut At<'_, Drain>) -> bool {
-        for _ in 0..A_FEW {
+        let few = if wrong!(TheLastHandleEndsAllAtOnce) {
+            usize::MAX
+        } else {
+            A_FEW
+        };
+        for _ in 0..few {
             let first = |tries: &Tries<S>| tries.rows.first().map(|(_, row)| row.clone());
             let row = self.tries.with(at, |tries, _| first(tries));
             let Some(row) = row.filter(|_| !wrong!(AnOperationKeepsTheEndOpen)) else {
@@ -1010,8 +1016,10 @@ impl<S: Sys> Operations<S> {
     ///
     /// Bare: a count of operations.
     pub const MOST: usize = 65_536;
-    /// All that it needs, before anything has begun. It counts for `by`.
-    pub(crate) fn new(
+    /// All that it needs, before anything has begun. It counts for `by`. Programs come here by [`Cx::operations`], and only a test without a
+    /// process by itself.
+    #[doc(hidden)]
+    pub fn new(
         at: &mut At<'_, Top>,
         me: &Current<'_, S>,
         from: &'static AllOperations<S>,
@@ -1075,6 +1083,11 @@ impl<S: Sys> Operations<S> {
         let bytes = Room::<S>::LEN
             .saturating_add(size_of::<Pieces<S>>())
             .saturating_add(list);
+        let bytes = if wrong!(AnOperationCountsForNobody) {
+            0
+        } else {
+            bytes
+        };
         let one = Purse::one_more(&self.purse, bytes, Self::MOST).ok_or(NotBegun::TooMany)?;
         let memory = Ref::new(at, &self.from.pieces, memory)?;
         let room = Vacant::new(at)?;
@@ -1290,35 +1303,40 @@ impl<S: Sys> Operations<S> {
 
     /// What the hidden thread does, until it has to go. One entry in each round, and one end.
     pub(crate) fn goes_round(&self, here: &mut Here<'_, '_, S>) {
-        while here.me.word().alive().is_ok() {
-            let Ok(taken) = Lookout::in_turn(&self.lookout, here.at, here.me, takes_one) else {
-                return;
-            };
-            match taken {
-                None => {
-                    let slept = self.lookout.sleeps(here.at, here.me, Until::default());
-                    if slept.is_err() {
-                        return;
-                    }
-                }
-                Some(Watches::Ended(_)) => {}
-                Some(Watches::Side(row)) => {
-                    if a_stopped_program_goes_on()
-                        && let Some(what) = row.takes_the_first(here.at)
-                    {
-                        self.tries(here, &row, what, By::TheThread)
-                    }
+        while here.me.word().alive().is_ok() && self.a_round(here) {}
+    }
+    /// One of them. False if this thread has to go. It sleeps if there is nothing to do.
+    #[doc(hidden)]
+    pub fn a_round(&self, here: &mut Here<'_, '_, S>) -> bool {
+        let Ok(taken) = Lookout::in_turn(&self.lookout, here.at, here.me, takes_one) else {
+            return false;
+        };
+        match taken {
+            None => {
+                let slept = self.lookout.sleeps(here.at, here.me, Until::default());
+                if slept.is_err() {
+                    return false;
                 }
             }
-            if let Some(over) = self.ended.next(here.at) {
-                tells(here, over, false)
+            Some(Watches::Ended(_)) => {}
+            Some(Watches::Side(row)) => {
+                if a_stopped_program_goes_on()
+                    && let Some(what) = row.takes_the_first(here.at)
+                {
+                    self.tries(here, &row, what, By::TheThread)
+                }
             }
-            S::pauses(&mut here.at.lend())
         }
+        if let Some(over) = self.ended.next(here.at) {
+            tells(here, over, false)
+        }
+        S::pauses(&mut here.at.lend());
+        true
     }
     /// On the hidden thread's way out, before it retires, or if nobody has ever seen this. It tells nobody. What is being tried just now stays: its
     /// call takes that away.
-    pub(crate) fn lets_go(&self, at: &mut At<'_, Top>) {
+    #[doc(hidden)]
+    pub fn lets_go(&self, at: &mut At<'_, Top>) {
         let mut rows = self.ended.rows.with(at, |rows, _| {
             rows.is_over = true;
             #[cfg(carrick_planted)]

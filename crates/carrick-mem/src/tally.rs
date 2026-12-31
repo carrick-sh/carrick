@@ -27,23 +27,29 @@ impl<S: Sys> Drop for OneOf<S> {
         }
     }
 }
+/// False if there are `most` already. Two CPUs never get the last one both.
+///
+/// Bare: a count of whatever they are.
+fn takes_one<S: Sys>(ones: &S::U64, most: usize) -> bool {
+    let mut now = ones.load(Relaxed);
+    while index(now) < most {
+        if wrong!(TwoGetTheLastOne) {
+            ones.add(1, Relaxed);
+            return true;
+        }
+        match ones.cas(now, now.wrapping_add(1), Relaxed, Relaxed) {
+            Ok(_) => return true,
+            Err(newer) => now = newer,
+        }
+    }
+    false
+}
 impl<S: Sys> Tally<S> {
     /// `None` if the container has `most` of them already. Two CPUs never get the last one both.
     ///
     /// Bare: a count of whatever they are.
     pub fn one_more(this: &Ref<Self>, most: usize) -> Option<OneOf<S>> {
-        let mut now = this.ones.load(Relaxed);
-        while index(now) < most {
-            if wrong!(TwoGetTheLastOne) {
-                this.ones.add(1, Relaxed);
-                return Some(OneOf(this.clone()));
-            }
-            match this.ones.cas(now, now.wrapping_add(1), Relaxed, Relaxed) {
-                Ok(_) => return Some(OneOf(this.clone())),
-                Err(newer) => now = newer,
-            }
-        }
-        None
+        takes_one::<S>(&this.ones, most).then(|| OneOf(this.clone()))
     }
     pub fn new<H: MayAllocate>(at: &mut At<'_, H>) -> Result<Ref<Tally<S>>, TakeError> {
         let none_yet = Nr::new::<S>();
@@ -254,15 +260,13 @@ impl<S: Sys> Purse<S> {
     ///
     /// Bare: a count of bytes, and one of things.
     pub fn one_more(this: &Ref<Self>, bytes: usize, most: usize) -> Option<Share<S>> {
-        let mut now = this.many.load(Relaxed);
-        loop {
-            if index(now) >= most && !wrong!(APurseHasNoLimit) {
-                return None;
-            }
-            match this.many.cas(now, now.wrapping_add(1), Relaxed, Relaxed) {
-                Ok(_) => break,
-                Err(newer) => now = newer,
-            }
+        let most = if wrong!(APurseHasNoLimit) {
+            usize::MAX
+        } else {
+            most
+        };
+        if !takes_one::<S>(&this.many, most) {
+            return None;
         }
         this.more(bytes);
         Some(Share {
