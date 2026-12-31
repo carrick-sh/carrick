@@ -26,6 +26,7 @@ pub mod model;
 #[cfg(test)]
 extern crate self as carrick_kernel;
 pub mod lookout;
+pub mod operations;
 mod panic;
 mod picker;
 pub mod pipe;

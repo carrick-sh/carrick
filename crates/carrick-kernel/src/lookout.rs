@@ -569,14 +569,14 @@ impl<K: Kind<S>, S: Sys> InParts<S> for Lookout<K, S> {
     }
 }
 /// Something whose end may be long. It goes on until nothing is left, and between two parts its thread may do something else.
-trait InParts<S: Sys>: Pooled {
+pub(crate) trait InParts<S: Sys>: Pooled {
     /// Where its [`NextPart`] is. Bare: a count of bytes.
     const REST: usize;
     /// Some of it goes. True if there may be more.
     fn loses_a_few(&self, at: &mut At<'_, Drain>) -> bool;
 }
 /// There is one end of each, and nobody else calls this.
-fn ends_in_parts<T: InParts<S>, S: Sys>(this: Ref<T>, at: &mut At<'_, Drain>) {
+pub(crate) fn ends_in_parts<T: InParts<S>, S: Sys>(this: Ref<T>, at: &mut At<'_, Drain>) {
     let mut has_more = this.loses_a_few(at);
     while wrong!(AnEndIsOnePart) && has_more {
         has_more = this.loses_a_few(at)
@@ -592,7 +592,7 @@ fn ends_in_parts<T: InParts<S>, S: Sys>(this: Ref<T>, at: &mut At<'_, Drain>) {
     unsafe { S::drain_list(|list| list.push_rest(errand)) }
 }
 /// The next part.
-fn goes_on<T: InParts<S>, S: Sys>(errand: NonNull<Errand>, at: &mut At<'_, Drain>) {
+pub(crate) fn goes_on<T: InParts<S>, S: Sys>(errand: NonNull<Errand>, at: &mut At<'_, Drain>) {
     // SAFETY: only `ends_in_parts` pushes it, with a pointer from `into_raw` that has moved to this field, and this is called once for each
     // push.
     let this: Ref<T> = unsafe { Keep::from_raw(errand.byte_sub(T::REST).cast()) };
@@ -674,7 +674,7 @@ impl<K: Kind<S>, S: Sys> Entry<K, S> {
 }
 /// So many holds, and then whoever ends something may do something else. With what each one lets go they take about 4,000 steps, and
 /// `a_part_of_an_end_is_short_however_many_were_watched` counts them.
-const A_FEW: usize = if cfg!(test) { 1 } else { 32 };
+pub(crate) const A_FEW: usize = if cfg!(test) { 1 } else { 32 };
 impl<K: Kind<S>, S: Sys> List<K, S> {
     /// `f` says if an entry has come into the line. Then this says what is to be shown, if anybody can see a difference.
     fn changes<R>(

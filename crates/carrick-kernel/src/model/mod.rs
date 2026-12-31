@@ -116,7 +116,7 @@ mod marked;
 #[cfg(test)]
 mod memory;
 #[cfg(test)]
-mod operations;
+pub(crate) mod operations;
 #[cfg(test)]
 mod picks;
 #[cfg(test)]

@@ -1,7 +1,7 @@
 //! How much memory a container uses: its programs' memories, and what it holds beside them. Those are frames that no program has mapped, such
 //! as a pipe's pages and its threads' stacks in the kernel.
 use crate::{Nr, Pooled, Ref, Space, Sys, TakeError};
-use carrick_arch::Pages;
+use carrick_arch::{PAGE, Pages};
 use carrick_sync::{At, AtomU64, Drain, MayAllocate};
 use carrick_wire::{check, index, must, wrong};
 use core::sync::atomic::Ordering::Relaxed;
@@ -217,5 +217,100 @@ impl<S: Sys> Drop for Held<S> {
         if !wrong!(WhatIsHeldStaysCounted) {
             self.by.held.sub(self.here.0 as u64, Relaxed);
         }
+    }
+}
+
+/// Small things that one owner has many of, such as a program's operations. Each is less than a frame, so together they count as the frames that
+/// they would fill. A [`Held`] for each would count a whole one every time.
+pub struct Purse<S: Sys> {
+    by: Ref<Tally<S>>,
+    /// So many of those that have a limit.
+    many: S::U64,
+    /// Bare: a count of bytes, of all together.
+    bytes: S::U64,
+}
+/// One of them. It counts until it goes.
+pub struct Share<S: Sys> {
+    of: Ref<Purse<S>>,
+    /// Bare: a count of bytes.
+    bytes: usize,
+    has_a_limit: bool,
+}
+impl<S: Sys> Pooled for Purse<S> {
+    fn last(&mut self, _: &mut At<'_, Drain>) {
+        check(
+            self.bytes.load(Relaxed) == 0,
+            "a purse has gone, and something still counts there",
+        )
+    }
+}
+impl<S: Sys> Purse<S> {
+    /// It counts for `by`.
+    pub fn new(by: Ref<Tally<S>>) -> Purse<S> {
+        let [many, bytes] = [0, 0].map(S::U64::new);
+        Purse { by, many, bytes }
+    }
+    /// One more of those that have a limit. `None` if there are `most` already. Two CPUs never get the last one both.
+    ///
+    /// Bare: a count of bytes, and one of things.
+    pub fn one_more(this: &Ref<Self>, bytes: usize, most: usize) -> Option<Share<S>> {
+        let mut now = this.many.load(Relaxed);
+        loop {
+            if index(now) >= most && !wrong!(APurseHasNoLimit) {
+                return None;
+            }
+            match this.many.cas(now, now.wrapping_add(1), Relaxed, Relaxed) {
+                Ok(_) => break,
+                Err(newer) => now = newer,
+            }
+        }
+        this.more(bytes);
+        Some(Share {
+            of: this.clone(),
+            bytes,
+            has_a_limit: true,
+        })
+    }
+    /// The same for something that something else limits.
+    ///
+    /// Bare: a count of bytes.
+    pub fn also(this: &Ref<Self>, bytes: usize) -> Share<S> {
+        this.more(bytes);
+        Share {
+            of: this.clone(),
+            bytes,
+            has_a_limit: false,
+        }
+    }
+    /// Each change counts just the frames that begin between the sum before it and the one after. So whatever CPUs do at once, all of them
+    /// together count what is there. In between the container's sum may be a frame off for each CPU that is just here.
+    fn more(&self, bytes: usize) {
+        let before = self.bytes.add(bytes as u64, Relaxed);
+        let after = before.wrapping_add(bytes as u64);
+        self.by
+            .held
+            .add(frames(after).wrapping_sub(frames(before)), Relaxed);
+    }
+    fn fewer(&self, bytes: usize) {
+        let before = self.bytes.sub(bytes as u64, Relaxed);
+        let after = before.wrapping_sub(bytes as u64);
+        self.by
+            .held
+            .sub(frames(before).wrapping_sub(frames(after)), Relaxed);
+    }
+}
+/// Bare: a count of bytes, and one of frames as a [`Tally`] keeps it.
+fn frames(bytes: u64) -> u64 {
+    bytes.div_ceil(PAGE as u64)
+}
+impl<S: Sys> Drop for Share<S> {
+    fn drop(&mut self) {
+        if wrong!(AShareStaysCounted) {
+            return;
+        }
+        if self.has_a_limit {
+            self.of.many.sub(1, Relaxed);
+        }
+        self.of.fewer(self.bytes)
     }
 }
