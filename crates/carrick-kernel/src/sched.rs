@@ -315,7 +315,7 @@ impl<S: Sys> ThisCpu<S> {
     ///
     /// If more are due than one hold lets go, there is a *rest*, and this CPU owes it, whatever becomes of the thread that runs here. Programs have
     /// the CPU before the next portion for as long as this one took, with all that it has set going, and for [100 us](PAUSES_IN_A_SLICE) more.
-    /// So a long row of times leaves them half of the CPU, however slow it is. Whoever is in the rest hears that much later, and is never forgotten: a
+    /// Whoever is in the rest hears that much later, and is never forgotten: a
     /// CPU with a rest doesn't sleep ([`rests`](Self::rests)), and one with a program has its alarm set.
     fn looks_at_the_clock(&self, at: &mut At<'_, Drain>, now: Ticks) -> Option<Ticks> {
         if let Some(then) = self.rest_at.get().filter(|then| now < *then)

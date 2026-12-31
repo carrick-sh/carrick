@@ -1963,7 +1963,7 @@ impl<P: Platform> Timers<P> {
                 w.state.now.max(now)
             };
             let next = w.lets_some_go(&self.shared, at);
-            w.state.has_a_rest = next == NextTime::ARest;
+            w.state.has_a_rest = next == NextTime::ARest && !wrong!(ARestIsntNoted);
             next
         })
     }

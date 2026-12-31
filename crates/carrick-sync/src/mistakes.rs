@@ -259,6 +259,8 @@ carrick_wire::mistakes! {
     OverIsNeverAsked => [
         "carrick-sync gate::looks::a_wake_of_one_looks_at_few" says "looks to wake 1",
         "carrick-sync gate::looks::nobody_looks_at_the_crowd" says "a hold that has no turn to give looks at the line"];
+    /// A tick says that more are due, and the clock doesn't know it. The check of a queue lets somebody wait who is due only while there is a rest.
+    ARestIsntNoted => ["carrick-sync gate::looks::a_few_that_are_due_go_at_once" says "I2: somebody waits for what is there"];
     /// A tick lets all go who are due, however many they are, in one hold.
     ATickHasNoLimit => ["carrick-sync gate::looks::many_that_are_due_go_in_portions"
         says "looks in one hold, with"];
