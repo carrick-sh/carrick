@@ -5,6 +5,7 @@
 //! wins, and what is left after a call that couldn't tell of an event.
 //!
 //! - `epoll` asks how to make one, and what its list takes.
+//! - `epoll within` asks about one set inside another.
 //! - `epoll wait` asks what somebody hears, and when.
 //! - `epoll signals` asks about `epoll_pwait` and signals.
 //! - `epoll nanoseconds` asks what `epoll_pwait2` does otherwise. It takes its time from memory, and that is a `struct timespec`.
@@ -192,6 +193,9 @@ fn exclusive() {
         b"  EPOLL_CTL_MOD with it ",
         epoll.control(MOD, one, EPOLLEXCLUSIVE | EPOLLIN, 1),
     );
+}
+fn exclusive_another() {
+    let epoll = Epoll::new();
     let another = Epoll::new();
     say(
         b"  another epoll ",
@@ -734,6 +738,9 @@ fn main(start: Start) {
             a_new_one();
             the_list(start.path);
             exclusive();
+        }
+        b"within" => {
+            exclusive_another();
             one_in_another();
         }
         b"wait" => {
