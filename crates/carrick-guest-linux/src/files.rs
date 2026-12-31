@@ -10,7 +10,7 @@ use crate::{
     linux::{Early, LinuxThread},
     pieces_of, pipe, read,
     signal::{self, Cut, waits},
-    signalfd,
+    signalfd, timers,
     write::{self, split},
 };
 use carrick_arch::{Arch, PAGE};
@@ -213,6 +213,7 @@ fn take<S: Sys>(
             got.map(ByteCount::capped)
         }
         What::Counter(counter) => eventfd::read(cx, me, (file, counter), len, buffers),
+        What::Timer(bell) => timers::read(cx, me, (file, bell), len, buffers),
         What::Somebody(_) => Err(Errno::EINVAL.into()),
         What::Signals(watches) => signalfd::read(cx, me, (file, watches), len, buffers),
         What::File(node, next) => read::on(cx, me, (file, node, next), asked, len, buffers),
@@ -511,6 +512,7 @@ where
         | What::Reading(_)
         | What::Writing(_)
         | What::Counter(_)
+        | What::Timer(_)
         | What::Set(_)
         | What::Signals(_) => (file.access(), None),
         What::Somebody(one) => (file.access(), one.flag()),
@@ -550,6 +552,7 @@ fn set_flags<S: Sys, C: Cpu>(
         | What::Reading(_)
         | What::Writing(_)
         | What::Counter(_)
+        | What::Timer(_)
         | What::Set(_)
         | What::Somebody(_)
         | What::Signals(_) => {
@@ -645,6 +648,7 @@ pub(crate) fn ioctl<S: Sys>(
                 // How much of its output nobody has taken yet.
                 What::Output(_)
                 | What::Counter(_)
+                | What::Timer(_)
                 | What::Set(_)
                 | What::Somebody(_)
                 | What::Signals(_) => {
@@ -688,7 +692,7 @@ pub(crate) fn fadvise64<S: Sys>(
         What::Input(_) | What::Output(_) | What::Reading(_) | What::Writing(_) => {
             return Err(Errno::ESPIPE.into());
         }
-        What::Counter(_) | What::Set(_) | What::Somebody(_) | What::Signals(_) => {
+        What::Counter(_) | What::Timer(_) | What::Set(_) | What::Somebody(_) | What::Signals(_) => {
             return Err(Early::Unwritten);
         }
     }

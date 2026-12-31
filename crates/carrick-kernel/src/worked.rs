@@ -2,8 +2,10 @@
 //!
 //! A thread gets a CPU and leaves it in a hold of the run queue's lock. When it leaves, the clock is read in that hold. If it were read
 //! before, the CPU could wait for the lock with an old reading, somebody else could ask meanwhile, and the sum would go back after that.
-//! When it gets one, the look that the CPU has just taken for its alarm will do. That is a little early if it had to wait for the lock, and
-//! no sum goes back for that. So a switch looks at the clock no more often than it would without all this.
+//! When it gets one, the look that the CPU has just taken for its alarm will do. So a switch looks at the clock no more often than it would
+//! without all this. That look is a little early if the CPU had to wait for the lock, and as early as the host likes if it took the CPU away
+//! in between. If somebody has woken the thread meanwhile, the end of its sleep counts as work (#5776). No sum goes back for that, and no
+//! moment counts twice, because a thread never gets a CPU before it has left its last one.
 //!
 //! A process has one sum. It grows when one of its threads leaves a CPU, and whoever asks adds those that run just now. So a thread
 //! that ends is never missed, and never counted twice.

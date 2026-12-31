@@ -1,7 +1,7 @@
 {
   "program": "clone",
   "arch": "x86_64",
-  "program_sha256": "0cff1ebe345e87da1d89012f1681654508d1db51e36f0c436cb9f77cd1d815c2",
+  "program_sha256": "5ecfaf4c0e45192bff073429b630d62ba2238b663e21aa78d6bd6e8566d184fa",
   "args": [
     "folder"
   ],
@@ -14,18 +14,19 @@
     "kind": "exited",
     "code": 0
   },
-  "stdout_bytes": 972,
-  "stdout_sha256": "42eda700f18a6a2792fe5cfc573d36669c1711ab72b999c1bb37f7430a683609",
-  "stdout": "the folder: 1 is /, 2 is /dev, and 3 is /proc. The umask 18 is 022, 23 is 027, and 63 is 077\nCLONE_FS. The child goes to /dev\n  its parent, after it has ended\n    the folder 2\n    the umask 63\nCLONE_FS and CLONE_VFORK\n  its parent, after it has ended\n    the folder 2\n    the umask 63\nnothing\n  its parent, after it has ended\n    the folder 1\n    the umask 18\nCLONE_FS. The parent goes to /proc while the child is there\n  the child\n    the folder 3\n    the umask 23\nCLONE_FS twice, and the one in the middle has ended\n  the first one, after the last one has gone to /dev\n    the folder 2\n    the umask 63\nCLONE_FS, and the child has a child of its own without it\n  the child, after its own has gone to /dev\n    the folder 1\n    the umask 18\n  its parent\n    the folder 1\n    the umask 18\nCLONE_FS, and the child runs another program\n  the new program\n    the folder 3\n    the umask 23\n  its parent, after the new program has gone to /dev\n    the folder 2\n    the umask 63\n",
+  "stdout_bytes": 1137,
+  "stdout_sha256": "23a2b8ace843977d0f210e68463b5ec98a60b4392c24fce54afa546d10931bb0",
+  "stdout": "the folder: 1 is /, 2 is /dev, and 3 is /proc. The umask 18 is 022, 23 is 027, and 63 is 077\nCLONE_FS. The child goes to /dev\n  its parent, after it has ended\n    the folder 2\n    the umask 63\nCLONE_FS and CLONE_VFORK\n  its parent, after it has ended\n    the folder 2\n    the umask 63\nnothing\n  its parent, after it has ended\n    the folder 1\n    the umask 18\nCLONE_FS and CLONE_VM\n  its parent, after it has ended\n    the folder 2\n    the umask 63\nCLONE_VM\n  its parent, after it has ended\n    the folder 1\n    the umask 18\nCLONE_FS. The parent goes to /proc while the child is there\n  the child\n    the folder 3\n    the umask 23\nCLONE_FS twice, and the one in the middle has ended\n  the first one, after the last one has gone to /dev\n    the folder 2\n    the umask 63\nCLONE_FS, and the child has a child of its own without it\n  the child, after its own has gone to /dev\n    the folder 1\n    the umask 18\n  its parent\n    the folder 1\n    the umask 18\nCLONE_FS, and the child runs another program\n  the new program\n    the folder 3\n    the umask 23\n  its parent, after the new program has gone to /dev\n    the folder 2\n    the umask 63\n",
   "stderr_bytes": 0,
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "b3eb76fae5664ad115e20129bf60a56dfa75c439d6dcfdf04b8d697694ef846d",
+    "by_sha256": "f37aaccb1da742de91d0027700b6e164f2d9db656c58403d9f8ab73eaa843090",
     "noticed": [
       0,
       1,
       3,
+      9,
       56,
       59,
       61,

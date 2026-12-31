@@ -73,6 +73,12 @@ carrick_wire::mistakes! {
             says "when the CPU goes on with the rest",
         "carrick-kernel model::rests::ships::a_program_runs_between_two_portions"
             says "when the CPU goes on with the rest"];
+    /// The last of a rest has gone, and nobody sets the alarm for those whose time is still to come.
+    ARestForgetsTheNextTime => [
+        "carrick-kernel model::rests::many::one_with_a_later_time_waits_behind_a_rest"
+            says "who waits behind a rest is forgotten",
+        "carrick-kernel model::rests::ships::one_with_a_later_time_waits_behind_a_rest"
+            says "who waits behind a rest is forgotten"];
     /// One portion comes after the other, and no program has the CPU in between.
     ARestHasNoPause => [
         "carrick-kernel model::rests::many::a_program_runs_between_two_portions"

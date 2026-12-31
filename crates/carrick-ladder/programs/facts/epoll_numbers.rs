@@ -12,7 +12,11 @@ pub const PROGRAM: Program = Program::manual(
             ..Facts::of(Case::plain("epoll_numbers"))
         },
         Facts {
-            due: Due::With(Slice(5)),
+            due: Due::Later {
+                slice: Slice(5),
+                until: Until::Slice(8),
+                why: "it needs a stream of two sockets",
+            },
             ..Facts::of(Case {
                 name: "epoll_numbers-threads",
                 args: &["threads"],

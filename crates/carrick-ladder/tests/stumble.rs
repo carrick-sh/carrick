@@ -258,7 +258,7 @@ fn record(case: &Case) -> NativeRecord {
 fn cases(may: impl Fn(&str) -> bool) -> Vec<Case> {
     let first = LINUX.iter().map(|spec| Case::plain(spec.name));
     // Whatever is in another image stumbles in a test of its own.
-    let later = named::run_in(host(), |image| image == Image::Small);
+    let later = named::already_in(host(), |image| image == Image::Small);
     let later = later.into_iter().copied();
     let all = first.chain(slice_2(host()).copied()).chain(later);
     let here = all.filter(|case| !NOT_HERE.iter().any(|(name, _)| *name == case.name));

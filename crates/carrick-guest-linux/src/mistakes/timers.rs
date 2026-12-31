@@ -41,7 +41,7 @@ carrick_wire::mistakes! {
     AWorkTimerRingsOnce => ["carrick-ladder work::it_keeps_its_beat" says "how often it rings"];
     /// The next signal of `ITIMER_PROF` comes as soon as its interval is over, however short that is. Each one uses CPU time, so another is due when it
     /// has come, and the program does nothing else any more.
-    AWorkTimerRingsWithoutABreak => ["carrick-ladder work::a_short_interval_leaves_time_to_work" says "it rings at each look"];
+    AWorkTimerRingsWithoutABreak => ["carrick-ladder work::a_short_interval_leaves_time_to_work" says "it rings without a break"];
     /// A process ends, and its timers stay at its gates.
     AWorkTimerOutlivesItsProcess => [
         "carrick-ladder work::a_timer_by_work_goes_with_its_process" says "O4: a gate went away while something waited for it",

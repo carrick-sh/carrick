@@ -805,6 +805,11 @@ fn silences(call: Call, args: [u64; 3]) -> bool {
         // They write what is left of a timer, one to its second argument and the other to its third.
         Call::Getitimer => IMAGE.contains(&args[1]) || STACK.contains(&args[1]),
         Call::Setitimer => IMAGE.contains(&args[2]) || STACK.contains(&args[2]),
+        // The same for a timer that is a descriptor. The place for the old one is a fourth argument, and it passes three. There is nobody else to set the
+        // timer, so a `read` of it could wait for ever.
+        Call::TimerfdGettime => IMAGE.contains(&args[1]) || STACK.contains(&args[1]),
+        Call::TimerfdSettime => false,
+        Call::TimerfdCreate => true,
         // The signal does nothing to process 1. It may end a child, like any other signal, and the parent goes on.
         Call::Alarm => false,
         // The length of the set is a fourth argument. It passes three, so it's refused before it waits or writes.
@@ -818,7 +823,7 @@ fn silences(call: Call, args: [u64; 3]) -> bool {
         | Call::EpollWait
         | Call::EpollPwait => false,
         // Nobody has written these yet, but they have their places (SLICE5.md, 5.F). Whoever writes one says above what it does.
-        Call::EpollPwait2 | Call::TimerfdCreate | Call::TimerfdSettime | Call::TimerfdGettime => {
+        Call::EpollPwait2 => {
             assert!(
                 !facts::calls().any(|works| works.call == call),
                 "{call:?} works now, so say here whether it takes something that the program needs"
