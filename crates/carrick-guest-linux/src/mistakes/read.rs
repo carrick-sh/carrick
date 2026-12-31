@@ -22,6 +22,9 @@ carrick_wire::mistakes! {
     /// `pread` changes where the next `read` begins.
     PreadMovesThePosition => ["carrick-guest-linux read::tests::a_seek_says_where_it_goes"
         says "pread leaves it"];
+    /// `lseek` of a timerfd is ESPIPE, as `pread64` is, and not 0.
+    NoPlacesIsAnError => ["carrick-ladder timerfds::each_without_places_has_its_own_answer"
+        says "how the parent ended"];
     /// `read` of a folder is EISDIR even where a file would say that it can't be so long.
     AFolderHasNoFarPlaces => ["carrick-guest-linux read::tests::a_read_never_goes_behind_the_last_place"
         says "behind the last place, 0"];

@@ -316,13 +316,15 @@ pub(crate) fn pread64<S: Sys>(
     | What::Reading(_)
     | What::Writing(_)
     | What::Counter(_)
+    | What::Timer(_)
+    | What::Set(_)
     | What::Signals(_) = open.what()
     {
         return Err(Errno::ESPIPE.into());
     }
-    // EINVAL on Linux 6.12, and there is no record of it yet.
+    // Another mistake than for the ones above, as Linux has it *(record: `no_places`)*.
     if let What::Somebody(_) = open.what() {
-        return Err(Early::Unwritten);
+        return Err(Errno::EINVAL.into());
     }
     if !open.access().reads() {
         return Err(Errno::EBADF.into());
@@ -433,16 +435,17 @@ pub(crate) fn lseek<S: Sys>(
     }
     let (whence, by) = (args.whence.read()?, args.by.read());
     match open.what() {
-        // An eventfd has no places either, as `pread64` says of it. But it's 0 for every place, and no error.
-        What::Null(_) | What::Counter(_) | What::Signals(_) => Ok(Position::START),
-        // Nobody has asked Linux yet.
-        What::Timer(_) => Err(Early::Unwritten),
-        What::Input(_) | What::Output(_) | What::Reading(_) | What::Writing(_) | What::Place(_) => {
-            Err(Errno::ESPIPE.into())
+        // An eventfd has no places either, as `pread64` says of it. But it's 0 for every place, and no error *(record: `no_places`)*.
+        What::Timer(_) if wrong!(NoPlacesIsAnError) => Err(Errno::ESPIPE.into()),
+        What::Null(_) | What::Counter(_) | What::Timer(_) | What::Set(_) | What::Signals(_) => {
+            Ok(Position::START)
         }
-        What::Set(_) => Err(Early::Unwritten),
-        // ESPIPE on Linux 6.12, and there is no record of it yet.
-        What::Somebody(_) => Err(Early::Unwritten),
+        What::Input(_)
+        | What::Output(_)
+        | What::Reading(_)
+        | What::Writing(_)
+        | What::Somebody(_)
+        | What::Place(_) => Err(Errno::ESPIPE.into()),
         What::File(file, reads) => match reads {
             Reads::InPlace(next) => {
                 let end = Position::new(attr(cx, me, &open, file)?.size);

@@ -641,19 +641,21 @@ pub(crate) fn ioctl<S: Sys>(
             let ready = match file.what() {
                 What::File(node, next) => read::left(cx, me, &file, node, next)?,
                 What::Reading(_) | What::Writing(_) => pipe::ready(cx, &file)?,
-                What::Null(_) | What::Folder(..) | What::Place(_) => {
-                    return Err(Errno::ENOTTY.into());
-                }
-                What::Input(from) => count_of(from.count_bytes(&mut cx.at)),
-                // How much of its output nobody has taken yet.
-                What::Output(_)
+                What::Null(_)
+                | What::Folder(..)
+                | What::Place(_)
                 | What::Counter(_)
                 | What::Timer(_)
-                | What::Set(_)
                 | What::Somebody(_)
-                | What::Signals(_) => {
-                    return Err(Early::Unwritten);
+                | What::Signals(_) => return Err(Errno::ENOTTY.into()),
+                // Only a set has another word for it *(record: `no_places`)*.
+                What::Set(_) if !wrong!(ASetHasNoWordOfItsOwn) => {
+                    return Err(Errno::EINVAL.into());
                 }
+                What::Set(_) => return Err(Errno::ENOTTY.into()),
+                What::Input(from) => count_of(from.count_bytes(&mut cx.at)),
+                // How much of its output nobody has taken yet.
+                What::Output(_) => return Err(Early::Unwritten),
             };
             args.with.read().place::<ControlNumber>().put(cx, ready)?
         }
@@ -687,13 +689,18 @@ pub(crate) fn fadvise64<S: Sys>(
 ) -> Result<(), Early> {
     let file = me.process.files.open.get(&mut cx.at, args.fd.read()?)?;
     match file.what() {
-        What::Null(_) | What::File(..) | What::Folder(..) => {}
+        // Those without places take any advice too *(record: `no_places`)*.
+        What::Null(_)
+        | What::File(..)
+        | What::Folder(..)
+        | What::Counter(_)
+        | What::Timer(_)
+        | What::Set(_)
+        | What::Somebody(_)
+        | What::Signals(_) => {}
         What::Place(_) => return Err(Errno::EBADF.into()),
         What::Input(_) | What::Output(_) | What::Reading(_) | What::Writing(_) => {
             return Err(Errno::ESPIPE.into());
-        }
-        What::Counter(_) | What::Timer(_) | What::Set(_) | What::Somebody(_) | What::Signals(_) => {
-            return Err(Early::Unwritten);
         }
     }
     if !wrong!(AnyLengthWillDo) {

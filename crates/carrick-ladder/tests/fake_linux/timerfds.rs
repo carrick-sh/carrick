@@ -260,25 +260,20 @@ fn a_read_beside_a_rest_gets_each_time_once() {
 /// What nobody has asked real Linux about is unwritten and counted, and has no made-up answer.
 #[test]
 fn what_nobody_asked_is_unwritten() {
-    const FIONREAD: u64 = 0x541b;
-    let [fstat, lseek, ioctl, pread64, fstatfs, fadvise64] = [5, 8, 16, 17, 138, 221];
+    let [fstat, fstatfs] = [5, 138];
     let mut all = Family::new();
     let begins = all.here();
     all.has_a_timerfd(0);
     let calls = [
         [fstat, ONE.into(), GIVES.into()],
-        [lseek, ONE.into(), 0],
-        [ioctl, with_a_third(ONE, GIVES), FIONREAD],
-        [pread64, with_a_third(ONE, 8), GIVES.into()],
         [fstatfs, ONE.into(), GIVES.into()],
-        [fadvise64, ONE.into(), 0],
     ];
     for call in calls {
         all.asks(call, Errno::ENOSYS.into())
     }
     all.ends();
     alone("timerfds::what_nobody_asked_is_unwritten", move || {
-        assert_eq!(gaps_then(&all, begins), Gaps::unwritten(6))
+        assert_eq!(gaps_then(&all, begins), Gaps::unwritten(2))
     })
 }
 /// Nobody can write to it, so `writev` never looks at its list. `readv` does.
@@ -299,4 +294,36 @@ fn a_writev_is_refused_before_its_list() {
     alone("timerfds::a_writev_is_refused_before_its_list", move || {
         assert_eq!(gaps_then(&all, begins), Gaps::unwritten(0))
     })
+}
+/// A timer, a process and a set have no places, and a call for files says something else for each. `no_places` in `programs` asks real Linux.
+#[test]
+fn each_without_places_has_its_own_answer() {
+    const FIONREAD: u64 = 0x541b;
+    let [lseek, ioctl, pread64] = [8, 16, 17];
+    let [begin, no_places, no_read, unknown] = [
+        bytes(0),
+        Errno::ESPIPE.into(),
+        Errno::EINVAL.into(),
+        Errno::ENOTTY.into(),
+    ];
+    let mut all = Family::new();
+    let begins = all.here();
+    all.has_a_timerfd(NONBLOCK);
+    let [process, set] = [ONE + 1, ONE + 2];
+    all.asks([434, 1, 0], bytes(process as usize));
+    all.asks([291, 0, 0], bytes(set as usize));
+    for (which, seeks, reads, ready) in [
+        (ONE, begin, no_places, unknown),
+        (process, no_places, no_read, unknown),
+        (set, begin, no_places, no_read),
+    ] {
+        all.asks([lseek, which.into(), 5], seeks);
+        all.asks([pread64, with_a_third(which, 8), GIVES.into()], reads);
+        all.asks([ioctl, with_a_third(which, GIVES), FIONREAD], ready);
+    }
+    all.ends();
+    alone(
+        "timerfds::each_without_places_has_its_own_answer",
+        move || assert_eq!(gaps_then(&all, begins), Gaps::unwritten(0)),
+    )
 }

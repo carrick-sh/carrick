@@ -2,6 +2,9 @@
 carrick_wire::mistakes! {
     /// `readv` without any bytes looks at what it would read from.
     NoBytesOfAFolder => ["carrick-guest-linux read::tests::a_seek_says_where_it_goes" says "no pieces of a folder"];
+    /// `FIONREAD` of an epoll set is ENOTTY, as for all else that has no bytes to count.
+    ASetHasNoWordOfItsOwn => ["carrick-ladder timerfds::each_without_places_has_its_own_answer"
+        says "how the parent ended"];
     /// `readv` stops once it has read a page.
     AReadEndsWithAPage => ["carrick-ladder one_read_fills_many_buffers" says "how one process with both ends of a pipe ended"];
     /// A program without file locks still gets to them through `fcntl`.
