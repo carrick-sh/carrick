@@ -445,7 +445,16 @@ impl<S: Sys> ThisCpu<S> {
     }
     /// An interrupt has ended a stretch of the program.
     pub(crate) fn program_stopped(&self, after: Stretch) {
-        if self.turn.stopped(after) && !wrong!(WhoWaitsIsForgotten) {
+        let before = self.turn.has_to_know();
+        let waits = self.turn.stopped(after);
+        if before && !self.turn.has_to_know() {
+            S::count(if self.turn.moved.get() {
+                Count::M1
+            } else {
+                Count::M0
+            })
+        }
+        if waits && !wrong!(WhoWaitsIsForgotten) {
             self.came.set(true)
         }
     }

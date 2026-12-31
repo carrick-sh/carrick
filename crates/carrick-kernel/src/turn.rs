@@ -33,6 +33,7 @@ pub(crate) struct Turn {
     /// The shortest and the longest stretch in which no register has changed.
     shortest: Cell<Ticks>,
     longest: Cell<Ticks>,
+    pub(crate) moved: Cell<bool>,
 }
 /// So many times as long as another one is no way out any more.
 const MUCH: u64 = 4;
@@ -72,6 +73,7 @@ impl Turn {
             next: Cell::new(first),
             shortest: Cell::new(Ticks(u64::MAX)),
             longest: Cell::new(Ticks(0)),
+            moved: Cell::new(false),
         }
     }
     /// The CPU has taken another thread.
@@ -83,7 +85,9 @@ impl Turn {
             next,
             shortest,
             longest,
+            moved: _,
         } = Turn::new(first);
+        self.moved.set(false);
         self.how.set(how.get());
         self.needs.set(needs.get());
         self.brake.set(brake.get());
@@ -112,6 +116,9 @@ impl Turn {
     }
     /// An interrupt has stopped the program. The same as [`gets_on`](Turn::gets_on), if it has run for long enough.
     pub(crate) fn stopped(&self, after: Stretch) -> bool {
+        if matches!(after, Stretch::Ran(_)) {
+            self.moved.set(true)
+        }
         let ran = match after {
             Stretch::Ran(took) => took,
             Stretch::Unmoved(took) => {
