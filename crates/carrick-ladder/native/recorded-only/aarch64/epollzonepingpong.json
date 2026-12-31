@@ -1,7 +1,7 @@
 {
   "program": "epollzonepingpong",
   "arch": "aarch64",
-  "program_sha256": "da3ead474bf1a4faf8cb746947d377ef1e096d6b1b456e22c2ec0b9684fab7a7",
+  "program_sha256": "08f33c9458f661154687a1a59d80a908aeb48cc6eeadf452b4f654730f4a0ac6",
   "kernel": "7.0.0-1020-azure",
   "taken": {
     "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
@@ -18,7 +18,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "17d3154a01d36aae1c56f60e1c1ccb62ad6d326016c4baa157916b92e2854f22",
+    "by_sha256": "df754429ec849f35ec152ee956566d4cb4cf1ce9e824dfa969e76a260adff9a2",
     "noticed": [
       19,
       20,

@@ -27,7 +27,11 @@ pub const PROGRAM: Program = Program::manual(
             })
         },
         Facts {
-            due: Due::With(Slice(5)),
+            due: Due::Later {
+                slice: Slice(5),
+                until: Until::AProgramNeedsIt,
+                why: "it lets one set watch another. No program that the step has to run does that (#5693)",
+            },
             ..Facts::of(Case {
                 name: "epoll_line-news",
                 args: &["news"],

@@ -13,7 +13,9 @@
 //!   * `<kind>_<peer>_drained`: after the loop the set reports nothing
 //!     (timeout 0 returns 0), so no stale readiness was left behind.
 //!
-//! If a wake is lost, the wait lasts for ever.
+//! If a wake is lost, the wait lasts for ever. If a call of one side is refused, the other side would wait for ever
+//! too. So a thread that gives up ends the program, and a parent ends its child. A parent that has lost its child
+//! still waits for ever.
 //! Deterministic output only.
 
 use conformance_probes::{Child, report};
@@ -25,6 +27,8 @@ mod slice5;
 const ROUNDS: usize = 200;
 const WAIT_MS: i32 = -1;
 const EPOLLIN: u32 = 0x001;
+/// How the program ends when a side gives up.
+const GAVE_UP: i32 = 3;
 
 #[derive(Clone, Copy)]
 struct Channel {
@@ -125,11 +129,17 @@ unsafe fn side_a(to_b: Channel, to_a: Channel, pipe: bool) -> bool {
     true
 }
 
+/// One side has given up, and nobody will wake the other one any more.
+fn gives_up() -> ! {
+    eprintln!("one side gave up");
+    std::process::exit(GAVE_UP)
+}
+
 unsafe fn threads(pipe: bool) -> (bool, bool, bool) {
     let to_b = channel(pipe, 0xb0b);
     let to_a = channel(pipe, 0xa1a);
-    let partner = std::thread::spawn(move || unsafe { side_b(to_b, to_a, pipe) });
-    let rounds = side_a(to_b, to_a, pipe);
+    let partner = std::thread::spawn(move || unsafe { side_b(to_b, to_a, pipe) || gives_up() });
+    let rounds = side_a(to_b, to_a, pipe) || gives_up();
     let peer = partner.join().unwrap_or(false);
     let drained = quiet(to_a) && quiet(to_b);
     close_channel(to_a);
@@ -144,9 +154,13 @@ unsafe fn processes(pipe: bool) -> (bool, bool, bool) {
     if child == 0 {
         // The child waits on the inherited epoll description of `to_b`.
         let ok = side_b(to_b, to_a, pipe);
-        libc::_exit(if ok { 0 } else { 3 });
+        libc::_exit(if ok { 0 } else { GAVE_UP });
     }
     let rounds = side_a(to_b, to_a, pipe);
+    if !rounds {
+        libc::kill(child, libc::SIGKILL);
+        gives_up();
+    }
     let peer = Child::of(child).ended() == 0;
     let drained = quiet(to_a) && quiet(to_b);
     close_channel(to_a);

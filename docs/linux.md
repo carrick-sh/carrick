@@ -168,11 +168,17 @@ These work, within the limits that are named, and on both CPUs unless it says ot
 
 - **`eventfd2`:** All of the number and its three flags, for `read`, `readv`, `write`, `writev`, `poll`, `ppoll`, `select`, `pselect6`, `dup`, `fcntl`, `lseek`, `pread64` and `close`. A `write` has to bring exactly 8 bytes, and more than that is EINVAL too, which eventfd(2) doesn't say. In a `writev` each piece is such a write of its own. ENOSYS, and counted, for what nobody has asked real Linux yet: `fstat`, `fstatfs`, `fadvise64` and `FIONREAD`.
 
+- **`timerfd_create`:** `CLOCK_MONOTONIC` and `CLOCK_BOOTTIME`, which are one clock here, with both flags. The timer works with `read`, `readv`, `poll`, `ppoll`, `select`, `pselect6`, `dup`, `fcntl` and `close`, and a child has the same one. A `write` is EINVAL, and so is a `writev`, before anybody looks at its list. A `read` says how often its time has come since the last one, also if the interval is a nanosecond, and the clock wakes nobody for a timer that nobody reads. ENOSYS, and counted, for what isn't there yet: `CLOCK_REALTIME`, because no timer would hear that somebody has set that clock (#5692), and for what nobody has asked real Linux: `fstat`, `fstatfs`, `fadvise64`, `FIONREAD`, `lseek` and `pread64`. The two clocks whose name ends in `_ALARM` are EPERM, as timerfd_create(2) has it for a program without `CAP_WAKE_ALARM`.
+
+- **`timerfd_settime`:** All of it, for these timers. `TFD_TIMER_CANCEL_ON_SET` is taken and does nothing, as for any clock that nobody can set. As on Linux, a bad address for the old setting is EFAULT, and the new one counts all the same *(record: `timerfd_create`)*.
+
+- **`timerfd_gettime`:** All of it, for these timers.
+
 - **`epoll_create`, only on x86-64:** The same as `epoll_create1` without a flag. Its size has to be above 0, and says nothing else.
 
 - **`epoll_create1`:** All of it. What the other calls say of a set: `poll` and `ppoll` find it readable when something in it is ready, and `dup`, `fcntl` and `close` do what they always do. ENOSYS, and counted, for what nobody has asked real Linux yet: `read`, `write`, `pread64`, `lseek`, `fstat`, `fstatfs`, `fadvise64` and `FIONREAD`, and for a `poll` that would have to wait for a set.
 
-- **`epoll_ctl`:** Pipes, with every flag: `EPOLLET`, `EPOLLONESHOT` and `EPOLLEXCLUSIVE` too, and `EPOLLWAKEUP` does nothing. ENOSYS, and counted, for an eventfd, a signalfd, a pidfd, another set, and the program's input and outputs. EPERM for a file, a folder and the null device, as on Linux. ENOSPC if the container has too many entries ("Limits").
+- **`epoll_ctl`:** Pipes and eventfds, with every flag: `EPOLLET`, `EPOLLONESHOT` and `EPOLLEXCLUSIVE` too, and `EPOLLWAKEUP` does nothing. ENOSYS, and counted, for a timerfd, a signalfd, a pidfd, another set, and the program's input and outputs. EPERM for a file, a folder and the null device, as on Linux. ENOSPC if the container has too many entries ("Limits"). An entry that wants both sides of an eventfd asks for one after the other. So if other threads read and write in between, one answer may name both sides although they were never there together, or neither. We haven't seen on Linux whether that can happen there.
 
 - **`epoll_wait`, only on x86-64:** All of it. If its process stops meanwhile, the call answers EINTR once that goes on, and doesn't wait on as `poll` does *(record: `epollstopcont`)*. If the program has no memory where an event should go, the call says how many there were before, and EFAULT if there was none. That event is the first of the next call.
 
@@ -369,6 +375,7 @@ A handler that runs ends the wait, and its action says what the program hears:
 | `read`, `readv` from a pipe or the program's input | It's made once more | EINTR |
 | `write`, `writev` to a pipe or to an output | It's made once more | EINTR |
 | `read` and `write` of an eventfd | It's made once more | EINTR |
+| `read` of a timerfd | It's made once more | EINTR |
 | `read` of a signalfd, for a signal that isn't in its set | It's made once more | EINTR |
 | `wait4`, `waitid` | It's made once more | EINTR |
 | `futex` that waits, without a time | It's made once more | EINTR |
@@ -1085,7 +1092,8 @@ Nobody has chosen these for good. Don't rely on them.
 - **Mutexes that lend their owner a priority** (`PTHREAD_PRIO_INHERIT`). They need `FUTEX_LOCK_PI`, which isn't
   there. glibc's `pthread_mutex_init` says "not supported" then.
 
-- **Go programs.** They don't run yet. Go's runtime ends itself if it can't put an eventfd into an `epoll` set, and that isn't there yet.
+- **Go programs.** Don't rely on them. Go's runtime ends itself if it can't put an eventfd into an `epoll` set. That is there now, and nobody
+  has tried a Go program here since.
 
 - **`pthread_cancel`.** Don't rely on it: nobody has tried it here. What it needs is there only in part. A C library
   sends the thread a signal of its own, 32 or 33 (signal(7)). Such a signal reaches that one thread, can have a
@@ -1098,7 +1106,7 @@ Nobody has chosen these for good. Don't rely on them.
   file, and how long a child has run, which is 0 in the `siginfo_t` of its SIGCHLD.
 
 - **Time.** A program can ask what time it is and how long it has worked, and it can sleep. The
-  timer of `alarm` sends it SIGALRM. There are no others: not by the time that it has worked, no `timer_create`,
-  and no `timerfd`.
+  timers of `alarm` and `setitimer` send it signals, and a `timerfd` is read. None of them goes by the wall clock yet,
+  and there is no `timer_create`.
 
 - **The network, and terminals.**

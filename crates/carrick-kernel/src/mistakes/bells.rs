@@ -26,4 +26,6 @@ carrick_wire::mistakes! {
         "carrick-kernel model::bells::ships::two_ask_at_once" says "the goal is later than the first time"];
     /// A CPU reckons with the threads that work now. One that works alone looks late if another one has joined and left meanwhile.
     ALookGoesByWhoRunsNow => ["carrick-kernel bells::tests::one_that_joins_and_leaves_makes_no_look_late" says "is over by"];
+    /// Less than 1 ms is left, and a CPU looks after 1 ms. If a program works in shorter turns, it hears at the end of a sleep, and never in its work.
+    AShortRestIsRoundedUp => ["carrick-kernel bells::tests::a_short_rest_is_over_in_the_middle_of_a_turn" says "when it looks again"];
 }

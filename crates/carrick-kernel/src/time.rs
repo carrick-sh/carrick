@@ -250,6 +250,14 @@ impl Moment {
         let rest = every.saturating_sub(Duration::from_nanos(into));
         Moment::since_zero(now.saturating_add(rest))
     }
+    /// Something comes at this moment, and after that again and again, so long after the one before. How often it has come again until `now`.
+    ///
+    /// Bare: a count of times.
+    pub fn beats_until(self, Moment(now): Moment, every: Duration) -> u64 {
+        let nanos = |time: Duration| u64::try_from(time.as_nanos()).unwrap_or(u64::MAX);
+        let since = now.saturating_sub(self.0);
+        nanos(since).checked_div(nanos(every)).unwrap_or(0)
+    }
 }
 /// How the counter becomes a time, as the host has said it.
 ///

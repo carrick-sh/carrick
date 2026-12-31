@@ -6,6 +6,7 @@
 //!
 //! - `timerfd_create` asks about the calls, with timers that never expire.
 //! - `timerfd_create expires` asks about timers that do.
+//! - `timerfd_create wall` asks about those that go by the wall clock.
 //!
 //! How late a timer is depends on the machine. So a timer is only asked whether it came too early, and whether its count fits the
 //! time that has passed. Whether somebody may have a clock that wakes the machine (CLOCK_REALTIME_ALARM) depends on more than Linux,
@@ -89,8 +90,7 @@ fn count(one: u64) -> i64 {
 fn creates() {
     title(b"clocks");
     for (words, clock) in [
-        (&b"  CLOCK_REALTIME "[..], REALTIME),
-        (b"  CLOCK_MONOTONIC ", MONOTONIC),
+        (&b"  CLOCK_MONOTONIC "[..], MONOTONIC),
         (b"  CLOCK_PROCESS_CPUTIME_ID ", 2),
         (b"  CLOCK_THREAD_CPUTIME_ID ", 3),
         (b"  CLOCK_MONOTONIC_RAW ", 4),
@@ -118,6 +118,7 @@ fn creates() {
         say(words, answer.min(0));
         let one = must(answer);
         let has = must(call(FCNTL, [one, F_GETFL]));
+        say(b"    it reads and writes ", (has & 3 == 2).into());
         say(b"    it waits ", (has & O_NONBLOCK == 0).into());
         let on_exec = must(call(FCNTL, [one, F_GETFD]));
         say(b"    a new program has it ", (on_exec == 0).into());
@@ -170,10 +171,6 @@ fn sets() {
     let at = time_by(MONOTONIC) + 1000 * SECOND;
     say(b"  set ", settime(one, ABSTIME, &once(at)));
     say_timer(now(one));
-    let real = new(REALTIME, O_NONBLOCK);
-    let at = time_by(REALTIME) + 1000 * SECOND;
-    say(b"  CLOCK_REALTIME ", settime(real, ABSTIME, &once(at)));
-    say_timer(now(real));
     title(b"the longest time that there is");
     let longest = [i64::MAX, SECOND - 1, i64::MAX, SECOND - 1];
     say(b"  set ", settime(one, 0, &longest));
@@ -204,13 +201,6 @@ fn mistakes() {
         say(b"  bit ", bit);
         say(b"    ", settime(one, 1 << bit, &LONG));
     }
-    let real = new(REALTIME, O_NONBLOCK);
-    let later = once(time_by(REALTIME) + 1000 * SECOND);
-    say(
-        b"  bits 0 and 1, by CLOCK_REALTIME ",
-        settime(real, ABSTIME | CANCEL_ON_SET, &later),
-    );
-    say(b"    read ", count(real));
     title(b"descriptors");
     let (reader, _writer) = Pipe::ends();
     let gone = must(call(DUP, [one]));
@@ -312,9 +302,6 @@ fn expires() {
     say(b"    too early ", (time_by(MONOTONIC) < at).into());
     must(settime(one, ABSTIME, &once(1)));
     say(b"  a time that has long passed: read ", count(one));
-    let real = new(REALTIME, 0);
-    must(settime(real, ABSTIME, &once(SECOND)));
-    say(b"  one of CLOCK_REALTIME ", count(real));
     let boot = new(BOOTTIME, 0);
     set(boot, &once(MILLISECOND));
     say(b"  CLOCK_BOOTTIME, a millisecond ", count(boot));
@@ -322,6 +309,25 @@ fn expires() {
     set_again();
     who_has_it();
     waits(one);
+}
+/// Those that wait for a time of day.
+fn by_the_wall_clock() {
+    title(b"at a time of day");
+    let real = new(REALTIME, O_NONBLOCK);
+    let at = time_by(REALTIME) + 1000 * SECOND;
+    say(b"  set ", settime(real, ABSTIME, &once(at)));
+    say_timer(now(real));
+    let later = once(time_by(REALTIME) + 1000 * SECOND);
+    say(
+        b"  and somebody wants to hear if the clock is set ",
+        settime(real, ABSTIME | CANCEL_ON_SET, &later),
+    );
+    say(b"    read ", count(real));
+    let real = new(REALTIME, 0);
+    must(settime(real, ABSTIME, &once(SECOND)));
+    say(b"  one that has long passed: read ", count(real));
+    set(real, &once(MILLISECOND));
+    say(b"  a millisecond from now: read ", count(real));
 }
 /// Whether so many periods of this length fit between two moments that lie a bit further apart than the timer's begin and the count,
 /// and between two that lie a bit closer.
@@ -356,20 +362,16 @@ fn periods(one: u64) {
         (seconds == 0 && left <= MILLISECOND).into(),
     );
     set(one, &NEVER);
-    title(b"every 100 milliseconds since a second ago");
-    let since = time_by(MONOTONIC) - SECOND;
-    let [seconds, rest] = [since / SECOND, since % SECOND];
-    must(settime(
-        one,
-        ABSTIME,
-        &[0, 100 * MILLISECOND, seconds, rest],
-    ));
+    // A machine that has only just started has no time of its clock that is long ago but this one.
+    title(b"every millisecond since its clock began");
+    let least = time_by(MONOTONIC) - 1;
+    must(settime(one, ABSTIME, &[0, MILLISECOND, 0, 1]));
     let some = count(one);
-    let most = time_by(MONOTONIC) - since;
+    let most = time_by(MONOTONIC) - 1;
     // The first time is at the beginning.
     say(
         b"  the count fits the time ",
-        fits(some - 1, 100 * MILLISECOND, most, SECOND),
+        fits(some - 1, MILLISECOND, most, least),
     );
     set(one, &NEVER);
 }
@@ -450,6 +452,15 @@ fn waits(one: u64) {
     say(b"  poll ", call(PPOLL, [&raw mut entry as u64, 1, 0]));
     say(b"    found ", (entry >> 48) as i64);
     say(b"    read ", count(one));
+    set(one, &once(1));
+    until(|| poll(one) != 0);
+    let mut entry = one | 0xffff << 32;
+    say(
+        b"  and whoever asks for everything ",
+        call(PPOLL, [&raw mut entry as u64, 1, 0]),
+    );
+    say(b"    found ", (entry >> 48) as i64);
+    say(b"    read ", count(one));
     title(b"a handler hears a signal again and again");
     let counts = Counts::new();
     block_only(NONE_AT_ALL);
@@ -482,6 +493,7 @@ fn main(start: Start) {
             mistakes()
         }
         b"expires" => expires(),
+        b"wall" => by_the_wall_clock(),
         _ => no_such_part(),
     }
 }

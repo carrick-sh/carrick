@@ -1,0 +1,33 @@
+{
+  "program": "epoll_counters",
+  "arch": "x86_64",
+  "program_sha256": "6c764d9cb6085419ca7f49fa59df0b8dbf590c941f25f68debdad96127739fcd",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 1629,
+  "stdout_sha256": "208182372ab17da12e599890a31ae7d7dd48dd2a84354eee16a602c0e6a01f1e",
+  "stdout": "both\n  it's 0 4\n    once more 4\n  somebody writes 2 5\n    once more 5\n  somebody writes 0 5\n  somebody reads, and 1 is left 5\n  somebody reads, and nothing is left 4\n  it has the greatest number 1\n  somebody reads, and much is left 5\n  somebody writes, and then somebody reads 5\n  EPOLL_CTL_MOD 0\n    and then 5\n    once more 5\n  EPOLL_CTL_MOD, for nothing 0\n    and then 0\n  it's closed 0\nboth, and only news\n  it's 0 4\n    once more 0\n  somebody writes 2 5\n    once more 0\n  somebody writes 0 5\n  somebody reads, and 1 is left 5\n  somebody reads, and nothing is left 4\n  it has the greatest number 1\n  somebody reads, and much is left 5\n  somebody writes, and then somebody reads 5\n  EPOLL_CTL_MOD 0\n    and then 5\n    once more 0\n  EPOLL_CTL_MOD, for nothing 0\n    and then 0\n  it's closed 0\nboth, and once\n  it's 0 4\n    once more 0\n  somebody writes 2 0\n    once more 0\n  somebody writes 0 0\n  somebody reads, and 1 is left 0\n  somebody reads, and nothing is left 0\n  it has the greatest number 0\n  somebody reads, and much is left 0\n  somebody writes, and then somebody reads 0\n  EPOLL_CTL_MOD 0\n    and then 5\n    once more 0\n  EPOLL_CTL_MOD, for nothing 0\n    and then 0\n  it's closed 0\nboth, and EPOLLEXCLUSIVE\n  it's 0 4\n    once more 4\n  somebody writes 2 5\n    once more 5\n  somebody writes 0 5\n  somebody reads, and 1 is left 5\n  somebody reads, and nothing is left 4\n  it has the greatest number 1\n  somebody reads, and much is left 5\n  somebody writes, and then somebody reads 5\n  it's closed 0\nEPOLLRDNORM and EPOLLWRNORM\n  it's 1 0\nEPOLLPRI, EPOLLRDHUP, EPOLLRDBAND and EPOLLWRBAND\n  it's 1 0\nnothing\n  it's 1 0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "c11781619eea329c77dcc786591c03da28dd945651e6ce016e3397f5d0f7da9d",
+    "noticed": [
+      0,
+      1,
+      3,
+      233,
+      281,
+      290,
+      291
+    ],
+    "unnoticed": []
+  }
+}

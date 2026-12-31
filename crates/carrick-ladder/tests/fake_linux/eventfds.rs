@@ -6,11 +6,11 @@ use super::cuts::{SORTS, USR1, number};
 use super::polls::{NOTHING, Which};
 use super::*;
 
-const EVENTFD2: u64 = 290;
+pub(super) const EVENTFD2: u64 = 290;
 /// The first free descriptor.
 const ONE: u32 = 3;
 /// The largest number that anybody can have there.
-const MOST: u64 = u64::MAX - 1;
+pub(super) const MOST: u64 = u64::MAX - 1;
 
 /// It has these two alone, and none for normal data, as a pipe has.
 const SOMETHING: u64 = 1;
@@ -77,17 +77,7 @@ const ROWS: [Row; 5] = [
         comes: adds::<3>,
         is_left: is_left::<3>,
     },
-    Row {
-        name: "a poll, until there is room",
-        first: adds::<MOST>,
-        sleeper: |all| all.sleeps_until(Which::Poll, ONE, OUT, ROOM),
-        comes: |all| {
-            all.takes_from_it(MOST);
-            all.adds_to_it(1, bytes(8))
-        },
-        is_left: is_left::<1>,
-    },
-    // There is room, and something to read too.
+    // There is room, and something to read too. It's before the next one, where the sleeper may look before or after the last write.
     Row {
         name: "a poll, until a semaphore has room",
         first: |all| {
@@ -99,6 +89,16 @@ const ROWS: [Row; 5] = [
         sleeper: |all| all.sleeps_until(Which::Poll, ONE, OUT, ROOM),
         comes: takes::<1>,
         is_left: |all| all.polls(ONE.into(), IN, SOMETHING),
+    },
+    Row {
+        name: "a poll, until there is room",
+        first: adds::<MOST>,
+        sleeper: |all| all.sleeps_until(Which::Poll, ONE, OUT, ROOM),
+        comes: |all| {
+            all.takes_from_it(MOST);
+            all.adds_to_it(1, bytes(8))
+        },
+        is_left: is_left::<1>,
     },
 ];
 #[test]

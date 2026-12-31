@@ -2,6 +2,8 @@
 use crate::{
     LinuxRegs,
     about::{self, About, OfTheMemory},
+    bell::Bell,
+    counter::Counters,
     descriptors::{Closing, OpenFile},
     door,
     epoll::{self, Sets},
@@ -39,9 +41,12 @@ pub struct Linux<S: Sys> {
     stands: Pool<paths::Stand<S>>,
     procs: Pool<Proc<S>>,
     pub(crate) pipes: Pipes<S>,
+    /// Each shows its timer to the check of an idle machine: a file may belong to many processes.
+    pub(crate) bells: Pool<Bell<S>>,
     pub(crate) news: Pool<News<S>>,
     futexes: Futexes<S>,
     pub(crate) sets: Lookouts<Sets, S>,
+    pub(crate) counters: Counters<S>,
 }
 impl<S: Sys> Linux<S> {
     /// On a stack frame of its own: its parts are there beside the whole of it, and [`Kinds::link`] has the whole once more.
@@ -51,7 +56,9 @@ impl<S: Sys> Linux<S> {
     pub fn new(kinds: &Kinds<S>, at: &mut At<'_, Top>) -> Result<Self, TakeError> {
         Ok(Linux::with(
             Futexes::new(kinds, at)?,
+            Pool::listed::<S, _>(at)?,
             epoll::all_sets(kinds, at)?,
+            Counters::new(kinds.rests()),
             Self::keeps_families(kinds, at)?,
         ))
     }
@@ -62,10 +69,18 @@ impl<S: Sys> Linux<S> {
         S::memory().keep(at, Families::new(kinds.rests()))
     }
     /// All but these is there without memory.
-    fn with(futexes: Futexes<S>, sets: Lookouts<Sets, S>, families: &'static Families<S>) -> Self {
+    fn with(
+        futexes: Futexes<S>,
+        bells: Pool<Bell<S>>,
+        sets: Lookouts<Sets, S>,
+        counters: Counters<S>,
+        families: &'static Families<S>,
+    ) -> Self {
         Linux {
+            bells,
             futexes,
             sets,
+            counters,
             families,
             threads: Pool::new::<S>(),
             processes: Pool::new::<S>(),
@@ -411,9 +426,12 @@ where
     ) -> Result<Roles<S>, StartError> {
         self.admit_inner(at, what).map(|(roles, _)| roles)
     }
-    /// The kernel asks each thread by itself. An alarm is shown by its process. An entry of a set waits too, and has
-    /// no thread.
+    /// The kernel asks each thread by itself. An alarm is shown by its process. A timer that is a file waits without a thread, and so does an entry of a
+    /// set.
     fn audit(&self, idle: &mut AllIdle<'_, S>) -> Result<(), Finding> {
+        if !wrong!(NobodyShowsABell) {
+            idle.each(&self.bells, |bell, idle| idle.look_at_a_timer(&bell.timer))?
+        }
         if wrong!(NobodyShowsASetsEntries) {
             return Ok(());
         }

@@ -2,6 +2,7 @@
 mod about;
 mod args;
 mod attributes;
+mod bell;
 mod chain;
 mod clock;
 mod counter;
@@ -47,6 +48,7 @@ carrick_wire::mistakes_of!(
     about,
     args,
     attributes,
+    bell,
     chain,
     clock,
     counter,

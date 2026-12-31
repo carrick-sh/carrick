@@ -6,6 +6,7 @@
 //! A loom model compiles this file too, by its path (`tests/model/open_files.rs`). So whatever is from its own crate comes
 //! through the first `use`, and the model has something there that goes by the same name.
 use super::{
+    bell::Bell,
     counter::{Counter, Seen},
     epoll::{Set, Watchers},
     fewer_in_the_model,
@@ -58,7 +59,9 @@ pub(crate) enum What<S: Sys> {
     Reading(Reading<S>),
     Writing(Writing<S>),
     /// eventfd(2).
-    Counter(Counter<S>),
+    Counter(Ref<Counter<S>>),
+    /// timerfd_create(2). A clock has the timer too, and may still call as the file goes.
+    Timer(Ref<Bell<S>>),
     /// epoll(7): a set of other files.
     Set(Set<S>),
     /// pidfd_open(2). Nobody reads or writes there.
@@ -125,6 +128,7 @@ impl<S: Sys> Pooled for OpenFile<S> {
         match &self.what {
             What::Null(_) | What::Input(_) | What::Output(_) => {}
             What::Counter(_) | What::Somebody(_) | What::Signals(_) => {}
+            What::Timer(bell) => bell.close(at),
             What::File(..) | What::Folder(..) | What::Place(_) => {}
             What::Reading(end) => end.close(at),
             What::Writing(end) => end.close(at),
@@ -211,7 +215,11 @@ impl<S: Sys> OpenFile<S> {
             | What::Folder(place, _)
             | What::Place(place)
             | What::Null(Some(place)) => return Err(NoInfo::Of(place)),
-            What::Counter(_) | What::Set(_) | What::Somebody(_) | What::Signals(_) => {
+            What::Counter(_)
+            | What::Timer(_)
+            | What::Set(_)
+            | What::Somebody(_)
+            | What::Signals(_) => {
                 return Err(NoInfo::NobodyKnows);
             }
         })
@@ -230,6 +238,8 @@ impl<S: Sys> OpenFile<S> {
             What::Reading(end) => end.look(at),
             What::Writing(end) => end.look(at),
             What::Counter(counter) => found_of(counter.look(at)),
+            What::Timer(bell) if bell.has_come(at) => PollEvent::IN.into(),
+            What::Timer(_) => PollEvents::NONE,
             What::Set(set) => set.look(at),
             What::Somebody(one) => one.look(at),
             What::Signals(_) => PollEvents::NONE,

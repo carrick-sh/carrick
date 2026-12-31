@@ -82,6 +82,8 @@ mod sleeping;
 mod tgkills;
 #[path = "fake_linux/threads.rs"]
 mod threads;
+#[path = "fake_linux/timerfds.rs"]
+mod timerfds;
 #[path = "fake_linux/turns.rs"]
 mod turns;
 #[path = "fake_linux/uses.rs"]

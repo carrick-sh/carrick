@@ -430,7 +430,7 @@ impl<S: Sys> Stream<S> {
         }
     }
     /// The same as one of several things that a thread waits for. [`look_for_bytes`](Stream::look_for_bytes) says what is there then.
-    pub fn watch_for_bytes<'a>(&'a self, me: &Current<'a, S>) -> impl Watched<S> + 'a {
+    pub fn watch_for_bytes<'a>(&'a self, me: &Current<'a, S>) -> impl Watched<S> + use<'a, S> {
         Watch::new(&self.channel.gate, me, FlowWant::Look)
     }
 }

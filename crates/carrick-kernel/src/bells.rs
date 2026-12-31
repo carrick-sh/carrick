@@ -120,8 +120,14 @@ impl RunQueue {
             let Ticks(goal) = account.goals.at(*of)?;
             Some(goal.saturating_sub(*used))
         });
-        let first = left.min()?.checked_div(cpus).unwrap_or(0);
-        Some(Ticks(now.saturating_add(first.max(least.0))))
+        let left = left.min()?;
+        let share = left.checked_div(cpus).unwrap_or(left);
+        let least = if wrong!(AShortRestIsRoundedUp) {
+            least.0
+        } else {
+            least.0.min(left) // one that works alone has used it up by then
+        };
+        Some(Ticks(now.saturating_add(share.max(least))))
     }
 }
 
@@ -130,7 +136,7 @@ pub(crate) trait Ropes {
     fn queue<H: Level, R>(&self, at: &mut At<'_, H>, f: impl FnOnce(&RunQueue) -> R) -> R;
     fn here(&self) -> CpuId;
     fn now(&self) -> Ticks;
-    /// Nobody looks more often than that.
+    /// Nobody looks more often than that, but for a last time, once all that is left may be used up.
     fn least(&self) -> Ticks;
     /// This CPU looks before it goes back to its program. It may be the caller's own.
     fn calls(&self, cpu: CpuId);
@@ -267,5 +273,40 @@ mod tests {
             used - 100
         );
         assert_eq!(looks, 2, "that's how often it looks: at 50, and at 51")
+    }
+    /// A program works in short turns, and sleeps in between. 80 of 100 are used, and nobody looks more often than every 50. It has its time in the
+    /// middle of its next turn all the same: a program that asks where it works would else hear of the end of each sleep, and of nothing else.
+    #[test]
+    fn a_short_rest_is_over_in_the_middle_of_a_turn() {
+        let account = for_ever(Account::new());
+        let mut queue = RunQueue::new(2);
+        let now = Cell::new(Ticks(0));
+        let clock = || now.get();
+        let (seat, share) = (for_ever(Seat::saved(1)), for_ever(Share::new()));
+        // SAFETY: both stay for ever.
+        unsafe { seat.worked().is_for(account, share) };
+        let mut next = None;
+        for begins in [0, 1_000] {
+            now.set(Ticks(begins));
+            // SAFETY: there are no CPUs here, and it stays for ever.
+            unsafe { queue.put_at(seat.into(), Joins::AtTheEnd, clock) };
+            queue.take(CpuId(0), clock());
+            if begins == 0 {
+                queue.sets_goal(account, WhichWork::All, AskFor(Ticks(100)));
+                now.set(Ticks(80));
+                queue.lets_go(seat, Leaves::ToSleep, clock);
+                continue;
+            }
+            next = queue.looks(account, Ticks(50), clock).again
+        }
+        assert_eq!(next, Some(Ticks(1_020)), "when it looks again");
+        now.set(Ticks(1_020));
+        let look = queue.looks(account, Ticks(50), clock);
+        assert_eq!(
+            look.all,
+            Some(Ticks(100)),
+            "it rings, and then there is no goal"
+        );
+        assert_eq!(look.again, None)
     }
 }

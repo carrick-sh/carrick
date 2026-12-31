@@ -746,6 +746,7 @@ fn what_comes_as_a_poller_falls_asleep() {
                         | What::File(..)
                         | What::Folder(..)
                         | What::Counter(_)
+                        | What::Timer(_)
                         | What::Set(_)
                         | What::Somebody(_)
                         | What::Signals(_)
