@@ -11,11 +11,13 @@ carrick_wire::mistakes! {
     /// A CPU rings and leaves the goal where it is. So every other CPU rings for it too, again and again.
     EachCpuRings => [
         "carrick-kernel model::bells::many::two_work_and_two_times_come" says "the goal stays at a time that is over",
-        "carrick-kernel model::bells::ships::two_work_and_two_times_come" says "the goal stays at a time that is over"];
+        "carrick-kernel model::bells::ships::two_work_and_two_times_come" says "the goal stays at a time that is over",
+        "carrick-kernel model::bells::many::one_asks_again_beside_a_turn" says "the goal stays at a time that is over"];
     /// The goal goes away after the gate was looked at, and with it the one of somebody who has just enrolled.
     TheGoalIsTakenAfterTheLook => [
         "carrick-kernel model::bells::many::somebody_asks_beside_a_ring" says "somebody waits, and there is no goal",
-        "carrick-kernel model::bells::ships::somebody_asks_beside_a_ring" says "somebody waits, and there is no goal"];
+        "carrick-kernel model::bells::ships::somebody_asks_beside_a_ring" says "somebody waits, and there is no goal",
+        "carrick-kernel model::bells::many::one_that_rings_asks_again" says "somebody waits, and there is no goal"];
     /// A CPU gets a thread, and doesn't look whether somebody waits for its process. It computes for ever, and nobody rings.
     ACpuTakesAThreadWithoutItsGoal => ["carrick-ladder work::one_that_begins_a_turn_finds_the_goal" says "it never rings"];
     /// Somebody waits until a process has used so much, and the check of an idle machine doesn't hear of it.
