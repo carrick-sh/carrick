@@ -1,11 +1,11 @@
 {
   "program": "epoll",
   "arch": "x86_64",
-  "program_sha256": "cd0ec6c737246967c77b4941678698bfec16da1d2c3339a47a70f99039e835e8",
+  "program_sha256": "95f84e0d4401604a4fd9f2accc64fc9c965ce871838a666458848b6013525dcc",
   "args": [
     "old"
   ],
-  "kernel": "6.12.115+deb13.1-cloud-amd64",
+  "kernel": "7.0.0-1020-azure",
   "taken": {
     "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
     "runs": 20
@@ -21,7 +21,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "14fec56b3e8441b2e4ed77f66f57e72a929f762f7ed1dc4ed2cd9bab7deef5cb",
+    "by_sha256": "98d5557427a8fbc5954448cc6250b4cdcce9e838e6cff5237bb56ba933332c57",
     "noticed": [
       0,
       1,

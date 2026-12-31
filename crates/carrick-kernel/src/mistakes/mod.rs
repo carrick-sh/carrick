@@ -8,6 +8,7 @@ mod control;
 mod drain;
 mod fork;
 mod halt;
+mod hidden;
 mod host;
 mod job;
 mod lookout;
@@ -26,7 +27,7 @@ mod trace;
 mod turn;
 mod worked;
 carrick_wire::mistakes_of!(
-    audit, bells, boot, clock_page, container, control, drain, fork, halt, host, job, lookout,
-    operations, picks, pipe, process, random, sched, shown, sleepers, stream, thread, time, trace,
-    turn, worked
+    audit, bells, boot, clock_page, container, control, drain, fork, halt, hidden, host, job,
+    lookout, operations, picks, pipe, process, random, sched, shown, sleepers, stream, thread,
+    time, trace, turn, worked
 );

@@ -97,6 +97,8 @@ mod halts;
 #[cfg(test)]
 mod heap;
 #[cfg(test)]
+mod hidden;
+#[cfg(test)]
 mod inside;
 #[cfg(test)]
 #[path = "../../../carrick-guest-linux/tests/model/instead.rs"]
@@ -122,7 +124,7 @@ mod memory;
 #[expect(dead_code, reason = "no scenario watches for a signal")]
 mod news;
 #[cfg(test)]
-mod operations;
+pub(crate) mod operations;
 #[cfg(test)]
 mod picks;
 #[cfg(test)]

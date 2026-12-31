@@ -14,11 +14,13 @@
 //! `broken` lets one child of `S1` end too early, without a word, and in `S3` the child whose end is the signal, as if there had been no memory
 //! for it. So a test sees that somebody hears of it. `late` lets that child come to its line a little later than everybody else, and all is well.
 //!
+//! `heard` is for a run whose calls somebody listens to. Then a signal may end a call that never waits. Without the word, that is wrong.
+//!
 //! | | What meets in one round |
 //! |---|---|
 //! | `S1` | A process exits while its child forks. Or a parent that ignores SIGCHLD forks while its children exit |
 //! | `S2` | `execve` meets another thread that is in its exit, has just ended, ends the process or calls `execve` too. Or a SIGKILL comes |
-//! | `S3` | A signal comes as somebody sleeps in a call, or is about to: from a thread, a process or a child's end |
+//! | `S3` | A signal comes as somebody sleeps in a call, or is about to: from a thread, a process, a child's end or an alarm |
 //! | `S5` | One process moves a sleeper of another one to another futex, as its time runs out |
 //! | `S6` | A long `read` or `write` of a pipe is half done as another thread forks |
 //! | `S7` | A thread counts in a page all the time. Others fork, protect the page or unmap it, and another process takes new ones |
@@ -26,6 +28,7 @@
 //! | `S9` | Two threads `vfork` at once while a third one maps and unmaps. Or a thread ends the process meanwhile |
 //! | `N8` | A thread makes threads or processes as another one calls `execve` or ends the process |
 //! | `N12` | A pipe's or a counter's number is closed as a `poll` sleeps there or begins, and another counter gets it |
+//! | `N13` | Threads that share one CPU give up their turns, and a short sleep ends there again and again. Nobody falls far behind |
 //!
 //! **Each scenario knows all that Linux may answer.** If it sees anything else, it says the seed, the scenario, the round and what it saw, and
 //! the program ends with 1. The lists are those of `docs/design/lessons.md`, section 7.
@@ -50,11 +53,13 @@ use core::{
 };
 
 mod shared;
+mod shared_cpus;
 mod shared_files;
 mod shared_futex;
 mod shared_proc;
 mod shared_signals;
 use shared::*;
+use shared_cpus::takes_cpu;
 use shared_futex::{PRIVATE, sleep_at, wake};
 use shared_proc::*;
 use shared_signals::*;
@@ -82,7 +87,7 @@ struct Table {
     /// The two futexes of `S5`.
     words: [AtomicU32; 2],
     /// How often each result has come, in all rounds.
-    results: [AtomicU64; 17],
+    results: [AtomicU64; 26],
 }
 impl Table {
     /// Whoever comes to a line goes on once so many are there.
@@ -100,14 +105,14 @@ impl Table {
                 }
                 core::hint::spin_loop()
             }
-            must(call(SCHED_YIELD, []));
+            must(at_once(|| call(SCHED_YIELD, [])));
             if HEARS_OF_ITS_CHILDREN.load(SeqCst) == 1 {
                 let nobody_is_left = one_ends(WNOHANG, None) == ECHILD;
                 // Whoever has ended since has done its part before that.
                 if nobody_is_left && !is_so() {
                     wrong(b"it waits, and all its children have ended: ", ECHILD)
                 }
-            } else if call(KILL, [LEADER.load(SeqCst), 0]) != 0 {
+            } else if at_once(|| call(KILL, [LEADER.load(SeqCst), 0])) != 0 {
                 // Something is wrong, and all go. An orphan has nobody else who would tell it.
                 exit(1)
             }
@@ -373,7 +378,7 @@ impl Scenario {
         number_in(&self.name[1..])
     }
 }
-static ALL: [Scenario; 10] = [
+static ALL: [Scenario; 11] = [
     Scenario {
         name: b"S1",
         threads: 4,
@@ -411,17 +416,26 @@ static ALL: [Scenario; 10] = [
             b"a wait4 sleeps, and a signal comes",
             b"a ppoll sleeps, and a signal comes",
             b"a rt_sigsuspend sleeps, and a signal comes",
+            b"a rt_sigtimedwait sleeps, and another signal comes",
+            b"an epoll_pwait sleeps, and a signal comes",
+            b"a read of a timer sleeps, and a signal comes",
             b"a signal comes about when a read begins, and cuts it short",
             b"a signal comes about when a futex's sleep begins, and cuts it short",
             b"a signal comes about when a nanosleep begins, and cuts it short",
             b"a signal comes about when a wait4 begins, and cuts it short",
             b"a signal comes about when a ppoll begins, and cuts it short",
             b"a signal comes about when a rt_sigsuspend begins, and cuts it short",
+            b"another signal comes about when a rt_sigtimedwait begins, and cuts it short",
+            b"a signal comes about when an epoll_pwait begins, and cuts it short",
+            b"a signal comes about when a read of a timer begins, and cuts it short",
             b"a thread sends it to one that sleeps",
             b"a process sends it to one that sleeps",
             b"a child's end sends it to one that sleeps",
+            b"an alarm sends it to one that sleeps",
             b"a sleeper goes on behind the handler",
             b"a wait4 has its child, though that one's end is a signal",
+            b"a rt_sigtimedwait sleeps, and takes the signal",
+            b"a rt_sigtimedwait begins about when its signal comes, and takes it",
         ],
     },
     Scenario {
@@ -525,12 +539,32 @@ static ALL: [Scenario; 10] = [
             b"a poll that begins beside a close finds no file",
         ],
     },
+    Scenario {
+        name: b"N13",
+        threads: 5,
+        kinds: &n13::KINDS,
+        results: &[
+            b"nobody has got twice as far as another one",
+            b"somebody has got further, but not too far",
+            b"a short sleep has ended meanwhile",
+        ],
+    },
 ];
 
 /// 1 if a child is to end too early: `broken`.
 static IS_BROKEN: AtomicU32 = AtomicU32::new(0);
 /// 1 if the child whose end is the signal comes late to its line: `late`.
 static IS_LATE: AtomicU32 = AtomicU32::new(0);
+/// 1 if somebody may listen to its calls: `heard`.
+static IS_HEARD: AtomicU32 = AtomicU32::new(0);
+/// A call that never waits, so no signal ends it. Only while somebody listens, Linux waits for them at the call's door, and there a signal does.
+fn at_once(mut ask: impl FnMut() -> i64) -> i64 {
+    if IS_HEARD.load(SeqCst) == 1 {
+        retried(ask)
+    } else {
+        ask()
+    }
+}
 
 mod s1 {
     use super::*;
@@ -865,6 +899,11 @@ mod s3 {
     use super::*;
 
     const SA_RESTART: u64 = 0x1000_0000;
+    const SIGALRM: u64 = 14;
+    const SETITIMER: u64 = number(38, 103);
+    const ITIMER_REAL: u64 = 0;
+    const TIMERFD_CREATE: u64 = number(283, 85);
+    const TIMERFD_SETTIME: u64 = number(286, 86);
     /// What a process sleeps in.
     #[derive(Clone, Copy, PartialEq, Eq)]
     #[repr(usize)]
@@ -875,15 +914,31 @@ mod s3 {
         Child,
         Polls,
         Suspends,
+        /// `rt_sigtimedwait`, for another signal than the one with the handler.
+        Takes,
+        /// `epoll_pwait`, at a set with the pipe in it.
+        ASet,
+        /// A `read` of a timer's descriptor.
+        ATimer,
     }
     use Wait::*;
     impl Wait {
         fn number(self) -> u64 {
-            [READ, FUTEX, NANOSLEEP, WAIT4, PPOLL, RT_SIGSUSPEND][self as usize]
+            [
+                READ,
+                FUTEX,
+                NANOSLEEP,
+                WAIT4,
+                PPOLL,
+                RT_SIGSUSPEND,
+                RT_SIGTIMEDWAIT,
+                EPOLL_PWAIT,
+                READ,
+            ][self as usize]
         }
         /// With `SA_RESTART` it goes on behind the handler. All others say EINTR whatever the flags are: signal(7).
         fn may_go_on(self) -> bool {
-            matches!(self, Reads | Futex | Child)
+            matches!(self, Reads | Futex | Child | ATimer)
         }
     }
     /// Who sends the signal.
@@ -893,8 +948,25 @@ mod s3 {
         AThread,
         AProcess,
         AChildsEnd,
+        /// `setitimer`. A thread of the sleeper sets it, and doesn't take the signal itself.
+        AnAlarm,
     }
     use Sender::*;
+    impl Sender {
+        fn any(chance: &mut Chance) -> Sender {
+            [AThread, AProcess, AChildsEnd, AnAlarm][chance.below(4) as usize]
+        }
+        fn signal(self) -> u64 {
+            match self {
+                AThread | AProcess => SIGUSR1,
+                AChildsEnd => SIGCHLD,
+                AnAlarm => SIGALRM,
+            }
+        }
+        fn is_a_thread(self) -> bool {
+            matches!(self, AThread | AnAlarm)
+        }
+    }
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum When {
         /// It sleeps for sure.
@@ -909,10 +981,12 @@ mod s3 {
     const HEARD: usize = 0;
     /// The results begin there: a sleeper of each kind, then those that weren't surely asleep, then the senders.
     const WAS_ASLEEP: usize = 0;
-    const IS_CUT: usize = 6;
-    const SENDERS: usize = 12;
-    const GOES_ON: usize = 15;
-    const HAS_ITS_CHILD: usize = 16;
+    const IS_CUT: usize = 9;
+    const SENDERS: usize = 18;
+    const GOES_ON: usize = 22;
+    const HAS_ITS_CHILD: usize = 23;
+    const TAKES_IT: usize = 24;
+    const TAKES_IT_AS_IT_BEGINS: usize = 25;
 
     extern "C" fn hears(_: i32) {
         table().seen[HEARD].fetch_add(1, SeqCst);
@@ -937,7 +1011,9 @@ mod s3 {
     /// Whether a signal waits, because the sleeper takes it only in its call.
     fn is_pending() -> bool {
         let mut set = 0u64;
-        must(call(RT_SIGPENDING, [&raw mut set as u64, SET_LEN]));
+        must(at_once(|| {
+            call(RT_SIGPENDING, [&raw mut set as u64, SET_LEN])
+        }));
         set != 0
     }
     struct Round {
@@ -952,6 +1028,10 @@ mod s3 {
         sends: Pause,
         /// For a sleep that isn't surely one: so many nanoseconds.
         time: u64,
+        /// So many microseconds after it was set, an alarm rings, and a timer.
+        rings: u64,
+        /// The descriptor of what somebody waits for: a pipe, a set or a timer.
+        at: u64,
     }
     impl Round {
         /// The sender's part, once it may.
@@ -968,6 +1048,14 @@ mod s3 {
     extern "C" fn sends(round: u64) {
         // SAFETY: `sleeps` joins this thread before it goes.
         let round = unsafe { &*(round as *const Round) };
+        if round.from == AnAlarm {
+            // Neither is for this thread. If it took one, the sleeper would sleep on.
+            block_only(only(SIGALRM) | only(SIGUSR2));
+            round.comes();
+            let time = [0, 0, 0, round.rings];
+            must(call(SETITIMER, [ITIMER_REAL, time.as_ptr() as u64, 0]));
+            return;
+        }
         round.comes();
         let me = pid();
         must(call(TGKILL, [me, me, SIGUSR1]));
@@ -982,13 +1070,18 @@ mod s3 {
             restorer: back as *const () as u64,
             mask: 0,
         };
-        let signal = if from == AChildsEnd { SIGCHLD } else { SIGUSR1 };
+        let signal = from.signal();
         if wait == Suspends {
             // Whatever comes before the call waits for it. That's what the call is for.
             block_only(only(signal))
         }
+        if wait == Takes {
+            block_only(only(SIGUSR2))
+        }
         action.set(signal);
-        let thread = (from == AThread).then(|| Thread::new(sends, &raw const *round as u64));
+        let thread = from
+            .is_a_thread()
+            .then(|| Thread::new(sends, &raw const *round as u64));
         let ends = (from == AChildsEnd).then(|| {
             child(|| {
                 if IS_BROKEN.load(SeqCst) == 1 {
@@ -1013,7 +1106,7 @@ mod s3 {
             meets_the_sender(0);
             round.begins.wait()
         }
-        let (answer, left, took) = sleeps_in_it(round, gives, waits_for);
+        let (answer, left, took) = sleeps_in_it(round, waits_for);
         // Only the handler or what comes after it ends the call, but for a sleep's own time.
         let is_due = heard() > 0 || round.when == AllAtOnce || wait == Sleeps;
         is_right(is_due, b"nothing has come, and its call says ", answer);
@@ -1029,11 +1122,13 @@ mod s3 {
         }
         let is_well = match wait {
             _ if is_cut => true,
-            Reads | Polls => answer == 1,
+            Reads | Polls | ASet => answer == 1,
+            ATimer => answer == 8,
             // The word had changed before it slept, or before it went back to sleep.
             Futex => answer == 0 || answer == EAGAIN,
             Sleeps => answer == 0 && took >= round.time,
             Child => waits_for == Some(answer as u64),
+            Takes => answer == SIGUSR2 as i64,
             Suspends => false,
         };
         is_right(is_well, b"its call says ", answer);
@@ -1041,8 +1136,16 @@ mod s3 {
             // None of what it has waited for is lost.
             match wait {
                 Reads => {
-                    let answer = retried(|| reads(gives));
+                    let answer = retried(|| reads(round.at, 1));
                     is_right(answer == 1, b"the next read says ", answer)
+                }
+                ATimer => {
+                    let answer = retried(|| reads(round.at, 8));
+                    is_right(answer == 8, b"the timer's next read says ", answer)
+                }
+                ASet => {
+                    let answer = retried(|| waits_at(round.at));
+                    is_right(answer == 1, b"the set says next ", answer)
                 }
                 Child => {
                     let child = waits_for.unwrap_or(0);
@@ -1054,6 +1157,10 @@ mod s3 {
                     b"so many nanoseconds are left, and it's too few: ",
                     left as i64,
                 ),
+                Takes => {
+                    let answer = retried(|| takes(only(SIGUSR2), None));
+                    is_right(answer == SIGUSR2 as i64, b"the next one says ", answer)
+                }
                 Futex | Polls | Suspends => {}
             }
         }
@@ -1100,29 +1207,38 @@ mod s3 {
             }
         }
     }
-    fn reads(from: &Reader) -> i64 {
-        let mut byte = 0u8;
-        call(READ, [from.descriptor(), &raw mut byte as u64, 1])
+    /// A byte of a pipe, or the 8 of a timer.
+    fn reads(from: u64, bytes: u64) -> i64 {
+        let mut place = 0u64;
+        call(READ, [from, &raw mut place as u64, bytes])
+    }
+    fn waits_at(set: u64) -> i64 {
+        const FOR_EVER: u64 = u64::MAX;
+        let mut event = [0u32; 4];
+        call(EPOLL_PWAIT, [set, event.as_mut_ptr() as u64, 1, FOR_EVER])
     }
     /// The one call. It says its answer, and for a sleep also what is left of it and how long it took, in nanoseconds.
-    fn sleeps_in_it(round: &Round, gives: &Reader, waits_for: Option<u64>) -> (i64, u64, u64) {
+    fn sleeps_in_it(round: &Round, waits_for: Option<u64>) -> (i64, u64, u64) {
         const SECOND: u64 = 1_000_000_000;
         const POLLIN: u64 = 1;
         let mut answer = match round.wait {
-            Reads => reads(gives),
+            Reads => reads(round.at, 1),
+            ATimer => reads(round.at, 8),
+            ASet => waits_at(round.at),
             Futex => {
                 const WAIT: u64 = 0;
                 call(FUTEX, [table().words[0].as_ptr() as u64, WAIT, 0, 0])
             }
             Child => wait4(waits_for.unwrap_or(0), 0).0,
             Polls => {
-                let mut one = gives.descriptor() | POLLIN << 32;
+                let mut one = round.at | POLLIN << 32;
                 call(PPOLL, [&raw mut one as u64, 1])
             }
             Suspends => {
                 let nothing = NONE_AT_ALL;
                 call(RT_SIGSUSPEND, [&raw const nothing as u64, SET_LEN])
             }
+            Takes => takes(only(SIGUSR2), None),
             Sleeps => 0,
         };
         let (mut rest, mut took) = ([0u64; 2], 0);
@@ -1134,12 +1250,120 @@ mod s3 {
         }
         (answer, rest[0] * SECOND + rest[1], took)
     }
+    /// `rt_sigtimedwait` without a time. `into` hears who has sent it.
+    fn takes(these: u64, into: Option<&mut Info>) -> i64 {
+        let into = into.map_or(0, |into| &raw mut *into as u64);
+        call(RT_SIGTIMEDWAIT, [&raw const these as u64, into, 0, SET_LEN])
+    }
     fn gives_a_byte(to: &Writer) {
         let answer = call(WRITE, [to.descriptor(), c"g".as_ptr() as u64, 1]);
         is_right(answer == 1, b"a write says ", answer)
     }
+    /// The sleeper and its sender have come to their line.
+    fn both_are_there() {
+        let line = &table().lines[0];
+        table().waits_until(|| line.load(SeqCst) >= 2)
+    }
+    /// This process's part, for whoever sleeps in `number`, or soon will.
+    fn lets_it_come(round: &Round, sleeper: u64, number: u64) {
+        if round.when == Asleep {
+            until_it_sleeps_in(sleeper, sleeper, number);
+        }
+        if round.from == AProcess {
+            if round.when != Asleep {
+                table().line(0, 2);
+                round.sends.wait()
+            }
+            must(call(KILL, [sleeper, SIGUSR1]));
+        } else if round.when == Asleep {
+            meets_the_sender(1)
+        }
+    }
+    /// The signal is what the call waits for, and no handler runs. If it's lost between a look and the sleep, everybody sleeps here.
+    fn takes_it(chance: &mut Chance, when: When) {
+        let round = Round {
+            wait: Takes,
+            from: Sender::any(chance),
+            when,
+            restarts: false,
+            its_own: false,
+            begins: chance.pause(),
+            sends: chance.pause(),
+            time: 0,
+            rings: 1 + chance.below(100),
+            at: 0,
+        };
+        let me = pid();
+        let sleeper = child(|| {
+            let from = round.from;
+            let signal = from.signal();
+            block_only(only(signal));
+            let thread = from
+                .is_a_thread()
+                .then(|| Thread::new(sends, &raw const round as u64));
+            let ends = (from == AChildsEnd).then(|| child(|| round.comes()));
+            if when != Asleep {
+                meets_the_sender(0);
+                round.begins.wait()
+            }
+            let mut says = Info::EMPTY;
+            let answer = takes(only(signal), Some(&mut says));
+            is_right(
+                answer == signal as i64,
+                b"it takes a signal, and says ",
+                answer,
+            );
+            let who = says.pid as u64;
+            let should = match from {
+                AThread => pid(),
+                AProcess => me,
+                AChildsEnd => ends.unwrap_or(0),
+                // Nobody has sent it.
+                AnAlarm => 0,
+            };
+            is_right(
+                who == should,
+                b"it has the signal of another process: ",
+                who as i64,
+            );
+            let waiting = waiting();
+            is_right(
+                waiting == 0,
+                b"it has taken the signal, and these still wait: ",
+                waiting as i64,
+            );
+            if let Some(thread) = thread {
+                thread.join()
+            }
+            if let Some(ends) = ends {
+                let (who, how) = wait4(ends, 0);
+                is_right(
+                    who == ends as i64 && how == 0,
+                    b"a wait for its child says ",
+                    who,
+                )
+            }
+        });
+        lets_it_come(&round, sleeper, RT_SIGTIMEDWAIT);
+        ends_with(sleeper, code(0), b"whoever takes a signal: ");
+        result(if when == Asleep {
+            TAKES_IT
+        } else {
+            TAKES_IT_AS_IT_BEGINS
+        })
+    }
     fn meets(chance: &mut Chance, wait: Wait, is_asleep: bool) {
-        let from = [AThread, AProcess, AChildsEnd][chance.below(3) as usize];
+        let from = Sender::any(chance);
+        let (gives, has) = Pipe::ends();
+        let made = match wait {
+            ASet => {
+                let set = Epoll::new();
+                set.add(gives.descriptor(), EPOLLIN, 0);
+                Some(set.0)
+            }
+            ATimer => Some(must(call(TIMERFD_CREATE, [MONOTONIC]))),
+            Reads | Futex | Sleeps | Child | Polls | Suspends | Takes => None,
+        };
         let round = Round {
             wait,
             from,
@@ -1158,32 +1382,25 @@ mod s3 {
             } else {
                 1_000 + chance.below(200_000)
             },
+            rings: 1 + chance.below(100),
+            at: made.unwrap_or(gives.descriptor()),
         };
-        let (gives, has) = Pipe::ends();
         let sleeper = child(|| sleeps(&round, &gives));
-        if round.when == Asleep {
-            until_it_sleeps_in(sleeper, sleeper, wait.number());
-        }
-        if from == AProcess {
-            if round.when != Asleep {
-                table().line(0, 2);
-                round.sends.wait()
-            }
-            must(call(KILL, [sleeper, SIGUSR1]));
-        } else if round.when == Asleep {
-            meets_the_sender(1)
-        }
+        lets_it_come(&round, sleeper, wait.number());
         if round.when != AllAtOnce {
             // Nothing else ends the call now. If the signal is lost, everybody sleeps here, and whoever looks sees it.
             table().waits_until(|| heard() > 0)
         }
         match wait {
-            Reads | Polls => gives_a_byte(&has),
+            Reads | Polls | ASet => gives_a_byte(&has),
+            ATimer => {
+                let soon = [0, 0, 0, round.rings * 1_000];
+                must(call(TIMERFD_SETTIME, [round.at, 0, soon.as_ptr() as u64]));
+            }
             Child if !round.its_own => {
                 if from == AChildsEnd && round.when == AllAtOnce {
                     // The byte ends another child, and that is a SIGCHLD too. Before the sender is at its line, it would look as if that had gone.
-                    let line = &table().lines[0];
-                    table().waits_until(|| line.load(SeqCst) >= 2)
+                    both_are_there()
                 }
                 gives_a_byte(&has)
             }
@@ -1193,13 +1410,23 @@ mod s3 {
                 let woken = wake(word.as_ptr() as u64, 0, 1);
                 is_right((0..=1).contains(&woken), b"a wake says ", woken)
             }
+            Takes => {
+                if round.when == AllAtOnce {
+                    // The sleeper blocks it on its way to the line.
+                    both_are_there()
+                }
+                must(call(KILL, [sleeper, SIGUSR2]));
+            }
             Child | Sleeps | Suspends => {}
         }
         ends_with(sleeper, code(0), b"whoever sleeps as a signal comes: ");
+        if let Some(made) = made {
+            must(call(CLOSE, [made]));
+        }
         gives.close();
         has.close()
     }
-    pub const KINDS: [fn(&mut Chance); 12] = [
+    pub const KINDS: [fn(&mut Chance); 20] = [
         |chance| meets(chance, Reads, true),
         |chance| meets(chance, Reads, false),
         |chance| meets(chance, Futex, true),
@@ -1212,6 +1439,16 @@ mod s3 {
         |chance| meets(chance, Polls, false),
         |chance| meets(chance, Suspends, true),
         |chance| meets(chance, Suspends, false),
+        |chance| meets(chance, ASet, true),
+        |chance| meets(chance, ASet, false),
+        |chance| meets(chance, ATimer, true),
+        |chance| meets(chance, ATimer, false),
+        // These last, from round 16 on. The case whose calls somebody listens to ends before them, because then `rt_sigtimedwait` says EINTR
+        // now and then though no signal has come (#5765).
+        |chance| meets(chance, Takes, true),
+        |chance| meets(chance, Takes, false),
+        |chance| takes_it(chance, Asleep),
+        |chance| takes_it(chance, AsItBegins),
     ];
 }
 
@@ -1726,7 +1963,7 @@ mod s7 {
             let its = counter().load(SeqCst);
             table().seen[COPY].store(its, SeqCst);
             pause.wait();
-            must(call(SCHED_YIELD, []));
+            must(at_once(|| call(SCHED_YIELD, [])));
             let later = counter().load(SeqCst);
             is_right(
                 later == its,
@@ -2156,7 +2393,7 @@ mod s9 {
             if before && is_one_there() {
                 table().seen[A_PAGE_CAME].store(1, SeqCst)
             }
-            must(call(SCHED_YIELD, []));
+            must(at_once(|| call(SCHED_YIELD, [])));
         }
     }
     fn both(does: Does, chance: &mut Chance) {
@@ -2263,7 +2500,7 @@ mod n8 {
         table().seen[BEGAN].fetch_add(1, SeqCst);
         loop {
             table().seen[RUNS].fetch_add(1, SeqCst);
-            must(call(SCHED_YIELD, []));
+            must(at_once(|| call(SCHED_YIELD, [])));
         }
     }
     /// New threads beside an `execve` (1) or an `exit_group` (2), or else new processes (0).
@@ -2323,7 +2560,7 @@ mod n8 {
         let [began, said, ran] = [BEGAN, SAID, RUNS].map(|which| table().seen[which].load(SeqCst));
         // They were there a moment ago, and each says so all the time.
         for _ in 0..20 {
-            must(call(SCHED_YIELD, []));
+            must(at_once(|| call(SCHED_YIELD, [])));
         }
         let more = table().seen[RUNS].load(SeqCst) - ran;
         is_right(
@@ -2384,6 +2621,9 @@ mod n12 {
     const POLLIN: u64 = 1;
     const POLLOUT: u64 = 4;
     const BOTH: u64 = POLLIN | POLLOUT;
+    const POLLHUP: u64 = 16;
+    /// The pipe has a byte, and nobody writes to it any more.
+    const THE_REST: u64 = POLLIN | POLLHUP;
     const POLLNVAL: u64 = 32;
     /// What the number stands for until it's closed. A counter takes its place, of eventfd(2).
     #[derive(Clone, Copy, PartialEq, Eq)]
@@ -2499,7 +2739,10 @@ mod n12 {
             (TheNewOneIsReady, POLLIN) => 1,
             (TheNewOneIsReadyLater, POLLIN) => 2,
             (TheFirstOneEnds, POLLIN) => 3,
-            (ItBegins, POLLIN) => 5,
+            // The poll has found the first file before the close, and asks it only now. By then a byte may have come, and the writer may have
+            // gone. Linux 6.12 said so too, and twice in 12 million times only that nobody writes.
+            (ItBegins | ItBeginsWithNothingReady, POLLIN | THE_REST) => 5,
+            (ItBeginsWithNothingReady, POLLHUP) => 5,
             (ItBegins, BOTH) => 6,
             (ItBegins | ItBeginsWithNothingReady, POLLNVAL) => 7,
             _ => wrong(b"a poll whose number is closed finds ", found as i64),
@@ -2595,6 +2838,78 @@ mod n12 {
         |chance| plays(chance, ACounter, TheNewOneIsReady),
         |chance| plays(chance, APipe, TheNewOneIsReadyLater),
     ];
+}
+
+mod n13 {
+    use super::*;
+    use core::array;
+
+    /// So many threads are equal, and do nothing but give up their turn.
+    const EQUAL: usize = 4;
+    /// The place of the fifth one in `HAVE`. It sleeps, again and again.
+    const SLEEPER: usize = EQUAL;
+    /// Each of them has to get so far. A sleep counts as ten turns.
+    const SHARE: u64 = 300;
+    /// Nobody gets so far before all have their share. Linux doesn't promise that they take turns one by one, but that each has its part of
+    /// the CPU.
+    const FAR: u64 = 100 * SHARE;
+    static HAVE: [AtomicU64; EQUAL + 1] = [const { AtomicU64::new(0) }; EQUAL + 1];
+    /// So many nanoseconds long is each sleep.
+    static SLEEP: AtomicU64 = AtomicU64::new(0);
+
+    fn all_have_their_share() -> bool {
+        HAVE.iter().all(|its| its.load(SeqCst) >= SHARE)
+    }
+    extern "C" fn yields(which: u64) {
+        let its = &HAVE[which as usize];
+        while !all_have_their_share() {
+            must(at_once(|| call(SCHED_YIELD, [])));
+            let has = its.fetch_add(1, SeqCst) + 1;
+            if has >= FAR && !all_have_their_share() {
+                let line = here()
+                    .words(b"beside sleeps of ")
+                    .number(SLEEP.load(SeqCst) as i64)
+                    .words(b" ns somebody is far ahead. All have come to");
+                let has_come =
+                    |line: Line, its: &AtomicU64| line.words(b" ").number(its.load(SeqCst) as i64);
+                HAVE.iter().fold(line, has_come).write();
+                exit(1)
+            }
+        }
+    }
+    extern "C" fn sleeps(nanoseconds: u64) {
+        while !all_have_their_share() {
+            must(call(NANOSLEEP, [[0, nanoseconds].as_ptr() as u64]));
+            HAVE[SLEEPER].fetch_add(10, SeqCst);
+            result(2)
+        }
+    }
+    /// Each sleep of a round has the same length. So if its end takes somebody's turn before that one has got anywhere, it may be the same
+    /// one's each time.
+    fn share_a_cpu(chance: &mut Chance) {
+        let (cpu, nanoseconds) = (chance.below(1024), 5_000 + chance.below(45_001));
+        let together = child(|| {
+            const SET_TIMERSLACK: u64 = 29;
+            // Otherwise Linux may let each sleep last 50 us longer.
+            must(call(PRCTL, [SET_TIMERSLACK, 1]));
+            takes_cpu(cpu as usize);
+            SLEEP.store(nanoseconds, SeqCst);
+            let sleeper = Thread::new(sleeps, nanoseconds);
+            let equal: [Thread; EQUAL] = array::from_fn(|which| Thread::new(yields, which as u64));
+            equal.into_iter().for_each(Thread::join);
+            sleeper.join();
+            let have = HAVE[..EQUAL].iter().map(|its| its.load(SeqCst));
+            let is_even = have.fold(0, u64::max) < 2 * SHARE;
+            result(if is_even { 0 } else { 1 })
+        });
+        ends_with(together, code(0), b"those who share a CPU: ")
+    }
+    /// A round takes far longer than anybody else's, and asks the same each time. So it plays only one of ten, and the others have more rounds.
+    pub const KINDS: [fn(&mut Chance); 10] = {
+        let mut all: [fn(&mut Chance); 10] = [|_| {}; 10];
+        all[0] = share_a_cpu;
+        all
+    };
 }
 
 /// A group, as the referee knows it.
@@ -2780,6 +3095,10 @@ fn main(start: Start) {
         }
         if word == c"late" {
             IS_LATE.store(1, SeqCst);
+            continue;
+        }
+        if word == c"heard" {
+            IS_HEARD.store(1, SeqCst);
             continue;
         }
         let mut parts = word.to_bytes().split(|byte| *byte == b'/');

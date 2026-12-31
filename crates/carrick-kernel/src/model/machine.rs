@@ -585,21 +585,34 @@ pub fn nothing_is_left<const SHIPS: bool>() {
     let check = unsafe { home.memory.check(&mut top().lend()) };
     assert_eq!(check, Ok(()), "what memory says");
 }
+std::thread_local! {
+    /// Loom runs all its threads on one, so this is the whole machine's.
+    static STEPS: Cell<u64> = const { Cell::new(0) };
+}
+/// How many steps through lists all CPUs have made in all orders until now.
+pub fn steps() -> u64 {
+    STEPS.get()
+}
+/// How many pieces of the heap, frames and stacks somebody has taken in this order. Some may be back.
+pub fn taken() -> [u64; 3] {
+    [Count::PieceOut, Count::FrameOut, Count::StackOut].map(all)
+}
 /// How many pieces of the heap, frames and stacks somebody has.
 fn out() -> [u64; 3] {
-    let all = |what: Count| -> u64 {
-        let one = |cpu| {
-            // SAFETY: inside `RINGS`, and all its uses are atomic.
-            let ring = unsafe { RINGS.at().cast::<TraceRing>().add(cpu).as_ref() };
-            ring.counts[what as usize].load(Relaxed)
-        };
-        (0..CPUS).map(one).sum()
-    };
     [
         all(Count::PieceOut).wrapping_sub(all(Count::PieceBack)),
         all(Count::FrameOut).wrapping_sub(all(Count::FrameBack)),
         all(Count::StackOut).wrapping_sub(all(Count::StackBack)),
     ]
+}
+/// How often that has happened in this order, on all CPUs together.
+fn all(what: Count) -> u64 {
+    let one = |cpu| {
+        // SAFETY: inside `RINGS`, and all its uses are atomic.
+        let ring = unsafe { RINGS.at().cast::<TraceRing>().add(cpu).as_ref() };
+        ring.counts[what as usize].load(Relaxed)
+    };
+    (0..CPUS).map(one).sum()
 }
 
 fn prepare(seat: &Seat, stack: KernelStack) {
@@ -632,6 +645,9 @@ impl<const SHIPS: bool> Sys for Loom<SHIPS> {
     const LOOKS_AT_ONCE: u32 = 1;
     fn memory() -> &'static Memory<Self> {
         &home().memory
+    }
+    fn step() {
+        STEPS.set(STEPS.get() + 1)
     }
     fn count(what: Count) {
         count::<Self>(what);
@@ -840,11 +856,12 @@ unsafe impl Arch for Cpu {
         // SAFETY: inside `RAM`.
         unsafe { RAM.at().add(number * PAGE) }
     }
-    unsafe fn read_user(_: *mut u8, _: UserVa, _: usize) -> usize {
-        unreachable!("{NOT_HERE}")
+    /// This CPU has no entry for any page, so it refuses the first byte. The kernel then copies through the page's own frame.
+    unsafe fn read_user(_: *mut u8, _: UserVa, len: usize) -> usize {
+        len
     }
-    unsafe fn write_user(_: UserVa, _: *const u8, _: usize) -> usize {
-        unreachable!("{NOT_HERE}")
+    unsafe fn write_user(_: UserVa, _: *const u8, len: usize) -> usize {
+        len
     }
     unsafe fn write_user_bytes(_: UserVa, _: &[u8]) -> usize {
         unreachable!("{NOT_HERE}")

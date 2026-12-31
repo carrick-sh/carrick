@@ -4,12 +4,24 @@ pub const PROGRAM: Program = Program::manual(
     "epoll",
     &[
         Facts {
+            due: Due::AlreadyIn(Slice(5)),
+            after: After::ends(
+                &[exits(0), exits(1)],
+                "it says what a call has answered, and goes on",
+            ),
+            ..Facts::of(Case::plain("epoll"))
+        },
+        Facts {
             due: Due::Later {
                 slice: Slice(5),
                 until: Until::AProgramNeedsIt,
-                why: "its last part lets one set watch another. No program that the step has to run does that (#5693)",
+                why: "it lets one epoll set watch another (#5693)",
             },
-            ..Facts::of(Case::plain("epoll"))
+            ..Facts::of(Case {
+                name: "epoll-within",
+                args: &["within"],
+                ..Case::plain("epoll")
+            })
         },
         Facts {
             due: Due::Later {

@@ -905,7 +905,7 @@ Each becomes a test in the slice shown. `→` is a call, `⇒` crosses the VM bo
 
 ## 7. The build plan
 
-**A slice closes** when its programs pass on KVM x86-64 and HVF arm64 with at least two CPUs, the idle check has found nothing, its counts are exact, and none of its timed programs takes more than four times Docker's time. Those that take more than twice as long are on a list (CHARTER.md, point 12). Reading files comes before signals, because a shell pipeline needs files but only a signal's default action.
+**A slice closes** when its programs pass on KVM x86-64 and HVF arm64 with at least two CPUs, the idle check has found nothing, its counts are exact, and its timed programs were compared with Docker. One that takes more than four times Docker's time has an issue with its number, and keeps no slice open (owner, 2026-12-31). Those that take more than twice as long are on a list (CHARTER.md, point 12). Reading files comes before signals, because a shell pipeline needs files but only a signal's default action.
 
 | | Demonstration | The soft engines, beside it | Rough size, lines |
 |---|---|---|---:|
@@ -1009,7 +1009,7 @@ Row, S and N numbers are from `lessons.md` sections 6 and 7.
 
 **Counts, on every change.** A test does an operation many times and compares the counters of 4.1 with exact numbers. That needs no quiet machine and finds the cause, not only the symptom. A number changes only in the pull request that means to change it, which says why.
 
-**Times, when a slice closes.** Each program runs on carrick and in Docker on the same host, with the same number of CPUs. They take turns, ten times each, and never run at the same moment. A program must take at least a second in Docker, so that starting it doesn't count. The goal is a median ratio of 2.0 at most, for each program by itself. One between 2.0 and 4.0 goes on a list, and more than 4.0 keeps the slice open. If the turns differ so much that they don't settle that, the run is no measure. On the Mac, Docker's Linux runs in a VM as ours does. A shared host folder is compared with the same folder shared into Docker.
+**Times, when a slice closes.** Each program runs on carrick and in Docker on the same host, with the same number of CPUs. They take turns, ten times each, and never run at the same moment. A program must take at least a second in Docker, so that starting it doesn't count. The goal is a median ratio of 2.0 at most, for each program by itself. One between 2.0 and 4.0 goes on a list. One over 4.0 gets an issue with its number, and keeps no slice open (owner, 2026-12-31). If the turns differ so much that they don't settle that, the run is no measure. On the Mac, Docker's Linux runs in a VM as ours does. A shared host folder is compared with the same folder shared into Docker.
 
 | Slice | Exact counts | Timed |
 |---|---|---|
@@ -1213,7 +1213,7 @@ The owner approved this design on 2026-12-22. The charter records each decision.
 | 7 | **The m4 belongs to this branch first.** The old carrier's lane shares it | as proposed. We have no M1, so its paths are tested only by pretending |
 | 8 | **An embedder limits memory** and doesn't supply it | as proposed |
 | 9 | **Line counts are neither targets nor limits.** What matters is keeping to our principles | the design had used them as stop conditions |
-| 10 | **At most twice Docker's time,** on KVM and the Mac. Counts block every change, and times block the close of a slice | I had only a few limits, for single programs |
+| 10 | **At most twice Docker's time,** on KVM and the Mac. Counts block every change. Times are measured at the close of a slice and block nothing | I had only a few limits, for single programs |
 | 11 | **Soft CPUs finish the proof inside a limit,** set from measurements | I proposed under 10 times native for calls |
 | 12 | **NUMBER, BYTES, STACK and CLEAN** join the rules, and tools catch the habits of 3.1 | new |
 | 13 | **Pull requests start from `main`,** but for one that needs another open one: that goes on top of it, as a stack (owner, 2026-12-27; `AGENTS.md`). At most four builders at a time | I had planned seven at once |

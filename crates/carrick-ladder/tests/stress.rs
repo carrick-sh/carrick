@@ -51,7 +51,7 @@ fn each_round_ends_as_on_linux() {
         }
     })
 }
-/// Each kind of this scenario, and nobody else beside it. So each of them has a mistake in the kernel that it notices itself.
+/// Each kind of this scenario, and nobody else beside it. So each of them has a mistake in the kernel that it notices itself, but for N13.
 ///
 /// Each is a test of its own. In one test for all, whichever scenario comes first and notices a mistake would hide the one that its list
 /// means, and which one that is would be chance (#5670).
@@ -72,10 +72,10 @@ fn s1_ends_as_on_linux() {
 fn s2_ends_as_on_linux() {
     alone("S2", 12)
 }
-/// It has 12 kinds, and chance says who sends the signal and with which flags. The others have no more than that.
+/// It has 20 kinds, and chance says who sends the signal and with which flags. The others have no more than that.
 #[test]
 fn s3_ends_as_on_linux() {
-    alone("S3", 96)
+    alone("S3", 160)
 }
 #[test]
 fn s5_ends_as_on_linux() {
@@ -105,6 +105,13 @@ fn n8_ends_as_on_linux() {
 fn n12_ends_as_on_linux() {
     alone("N12", 12)
 }
+/// It asks the kernel, and is no witness for a planted mistake. Which sleeps hit the same thread each time depends on how fast the CPU is: with
+/// `AnArrivalEndsAnyTurn`, 3 of 50 lengths did so on one machine, and none on another. The tests in `turns` make that arrival happen. Only one
+/// round of ten plays.
+#[test]
+fn n13_ends_as_on_linux() {
+    alone("N13", 500)
+}
 /// One child ends too early and says nothing, and its parent ignores its children. So nobody hears of its end by itself.
 #[test]
 fn a_child_that_nobody_waits_for_is_missed() {
@@ -121,14 +128,14 @@ fn a_child_that_nobody_waits_for_is_missed() {
     })
 }
 /// The child whose end is the signal goes before it has come to its line, as if there had been no memory for it. In round 0 its parent sleeps
-/// in a `read` that goes on behind the handler, in round 1 it's on its way there, and in round 11 it has blocked the signal. In all three
+/// in a `read` that goes on behind the handler, in round 21 it's on its way there, and in round 51 it has blocked the signal. In all three
 /// everybody waited for ever, also on Linux (#5682).
 #[test]
 fn a_sender_that_never_came_is_missed() {
     LazyLock::force(&KERNEL);
     carrick_bare::alone(HANGS * 2, || {
         let machine = Stressed::new(2);
-        for (round, line) in [(0, 1), (1, 0), (11, 0)] {
+        for (round, line) in [(0, 1), (21, 0), (51, 0)] {
             let args = ["1", "1", "1", &format!("S3/0/{round}"), "broken"].map(String::from);
             let (end, said) = machine.runs(&args);
             assert_eq!(end, RecordStatus::Exited(1), "{said}");
@@ -139,14 +146,14 @@ fn a_sender_that_never_came_is_missed() {
         machine.ends()
     })
 }
-/// In round 55 the sleeper has another child, whose end is a SIGCHLD as well. The sender comes late to its line, and nobody takes the other one's end
+/// In round 27 the sleeper has another child, whose end is a SIGCHLD as well. The sender comes late to its line, and nobody takes the other one's end
 /// for its signal.
 #[test]
 fn a_late_sender_isnt_a_lost_one() {
     LazyLock::force(&KERNEL);
     carrick_bare::alone(HANGS * 2, || {
         let machine = Stressed::new(2);
-        machine.plays(&["1", "1", "1", "S3/0/55", "late"].map(String::from));
+        machine.plays(&["1", "1", "1", "S3/0/27", "late"].map(String::from));
         machine.has_all_back();
         machine.ends()
     })

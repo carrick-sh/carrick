@@ -1,6 +1,7 @@
 //! What can go wrong with a turn (`turn.rs`), and who notices.
 carrick_wire::mistakes! {
-    /// Whoever arrives ends the turn of a thread that hasn't got on yet.
+    /// Whoever arrives ends the turn of a thread that hasn't got on yet. The stress's N13 isn't here: it notices this only if the length of a
+    /// sleep fits the speed of the CPU, and on some machine none of its lengths does.
     AnArrivalEndsAnyTurn => [
         "carrick-ladder turns::a_turn_isnt_over_before_the_program_has_begun" says "a turn was over before the program had begun",
         "carrick-ladder turns::a_slow_way_out_is_no_turn" says "a turn was over before the program had begun"];

@@ -414,6 +414,8 @@ carrick_wire::mistakes! {
     TheRestIsForgotten => ["carrick-ladder ready::tests::a_head_without_its_base_isnt_ready" says "what nobody has committed"];
     /// A case without a record is ready for its review.
     ARecordMayBeMissing => ["carrick-ladder ready::tests::a_case_without_its_record_is_named" says "a record that has gone"];
+    /// A pull request with a missing record starts all the big jobs anyway.
+    AMissingRecordStartsEverything => ["carrick-ladder a_missing_record_stops_the_run" says "a missing record must fail"];
     /// A new program of a later slice runs already, and nobody tries it beside busy processes. The text doesn't say so either.
     WhatRunsAlreadyMayFail => ["carrick-ladder named::tests::a_later_case_waits" says "nobody runs it beside busy processes"];
     /// A case that still misses a call stumbles too, and no record says what is right for it there.
@@ -684,6 +686,8 @@ carrick_wire::mistakes! {
     /// Nobody is in the way of a single thread, and what it writes is right all the same. So a lock that is slow seems fast.
     OneThreadHasTheLock => ["carrick-ladder programs::tests::whoever_stands_in_the_way_is_told_all"
         says "what the threads are told"];
+    /// Nobody computes beside the one that sleeps, and what it writes is right all the same. So a sleep that is late seems fast.
+    ASleepIsTimedAlone => ["carrick-ladder programs::tests::whoever_waits_for_events_is_told_which" says "what they are told to wait for"];
     /// Both are numbers, and the program takes them in any order. Only real Linux is asked here, so a Mac can't run it.
     ThreadsAreTakenForRounds => ["carrick-ladder each_timed_thread_does_its_share" says "not what contended asks for"]
         only_on "x86_64";

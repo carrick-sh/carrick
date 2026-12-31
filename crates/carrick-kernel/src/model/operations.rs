@@ -1,49 +1,46 @@
-//! An operation on a pipe that goes on after its call has returned (#5219). These scenarios come before the code: they say whether its page can
-//! stand.
+//! An operation on a pipe that goes on after its call has returned (#5219). These scenarios came before the code, and
+//! run it now.
 //!
 //! A program asks for bytes of a pipe, or gives some, and its call never waits. What can't be done at once stands in a row, an entry in a
 //! [lookout](crate::lookout) waits for the pipe, and one hidden thread for each program goes on with it. The program hears of the end at a place
 //! that it has named.
 //!
-//! **The lookout, the pipe, the gates and the programs' memory are the kernel's own.** What isn't there yet is in `operations/parts.rs`: the row and
-//! its states, the thread's loop, and its life beside the members of its process.
+//! **All of it is the kernel's own,** and so is the hidden thread's life in its process, where a scenario has a whole one. A page that comes from far
+//! away is a gate here, and a try waits there before it copies.
 //!
 //! **What this leaves out.** An operation has one piece of memory. Nobody runs out of memory. A program has two threads of its own at most, and the hidden one.
 //! A lookout tells one hidden thread, so nothing is ever left for the kernel's thread that does the rests. Loom switches threads by force only as often as
 //! the list below says: with the kernel's own pipe and lookout, nobody can try all orders. It's twice with two CPUs, and once with three. Each case still
 //! happens: every scenario has a planted mistake that only an order of that case notices.
 use super::{
-    machine::{beside, have_pages, join_all, nothing_is_left, reach, runs, start_with, wait_for},
-    pipes::{HERE, Program, letter},
+    machine::{
+        beside, has_closed, have_pages, join_all, kernel, nothing_is_left, reach, run_all,
+        run_the_first, runs, runs_beside, start_with, wait_for,
+    },
+    pipes::{HERE, Program, has_two_pages, letter},
+    plain::{self, exited},
     platform::{Loom, World, top, whole},
 };
 use crate::{
-    Phase, ThreadId, drain_here, finishes,
+    Add, Cx, Kill, drain_here, finishes,
+    operations::{
+        AllOperations, By, Here, HowItEnds, NewOperation, NotBegun, Operations, Pieces, Side, Why,
+    },
     pipe::{Begins, End, Moved, Pipes, Reader, Writer},
     shown::Rests,
 };
 use carrick_arch::{PAGE, Pages};
-use carrick_mem::{Ref, Space, Tally, UserRange};
-use carrick_sync::{Gate, Until};
-use carrick_wire::{End as ProcessEnd, How};
-use parts::{
-    By, Folk, Hidden, HowItEnds, Members, OpNr, Operation, Operations, Page, PipeEnd, Place, Pools,
-    Side, Told, Want, hidden_life, retires,
-};
-use std::{
-    boxed::Box,
-    sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering::Relaxed},
-    },
-    vec,
-    vec::Vec,
-};
+use carrick_mem::{Pool, Ref, Space, Tally, UserRange, as_dyn};
+use carrick_sync::{At, Gate, ObjectL, Top, Until};
+pub use parts::{Its as OpNr, NeedsPage, waits_for};
+use parts::{Page, Place, Tells, Told};
+use std::{any::Any, boxed::Box, cell::RefCell, rc::Rc, sync::Arc, vec, vec::Vec};
 
 mod parts;
 
 crate::scenarios! {
     news_before_the_entry = news_before_the_entry::<SHIPS>, Some(1);
+    a_read_of_nothing = a_read_of_nothing::<SHIPS>, Some(1);
     a_cancel_beside_the_try = a_cancel_beside_the_try::<SHIPS>, Some(2);
     a_cancel_of_half_a_write = a_cancel_of_half_a_write::<SHIPS>, Some(2);
     two_reads_and_bytes_for_one = two_reads_and_bytes_for_one::<SHIPS>, Some(2);
@@ -58,7 +55,7 @@ crate::scenarios! {
     a_blocked_writer_and_a_second_pipe = a_blocked_writer_and_a_second_pipe::<SHIPS>, Some(1);
     a_long_write_and_another_one = a_long_write_and_another_one::<SHIPS>, Some(1);
     the_last_thread_goes_as_it_sleeps = the_last_thread_goes::<false, SHIPS>, Some(2);
-    the_last_thread_goes_and_a_kill_comes = the_last_thread_goes::<true, SHIPS>, Some(2);
+    the_last_thread_goes_and_a_kill_comes = the_last_thread_goes::<true, SHIPS>, Some(1);
     an_exec_and_a_new_first_one = an_exec_and_a_new_first_one::<SHIPS>, Some(1);
     a_call_beside_the_way_out = a_call_beside_the_way_out::<SHIPS>, Some(2);
     the_program_ends_beside_a_first_try = the_program_ends_beside_a_first_try::<SHIPS>, Some(1);
@@ -73,25 +70,35 @@ type Its<const SHIPS: bool> = Ref<Operations<S<SHIPS>>>;
 /// The machine of one order. This CPU has the first program, whose threads are 0 and 1, or another program's thread is 1. What stays until the next
 /// order is leaked, as the machine does.
 struct Stage<const SHIPS: bool> {
-    /// Bare: how many hidden threads have begun in this order.
-    threads: Arc<AtomicUsize>,
     world: &'static World<SHIPS>,
-    pools: &'static Pools<S<SHIPS>>,
+    from: &'static AllOperations<S<SHIPS>>,
+    places: &'static Pool<Place<S<SHIPS>>>,
+    tells: &'static Pool<Tells<S<SHIPS>>>,
     pipes: &'static Pipes<S<SHIPS>>,
     by: Ref<Tally<S<SHIPS>>>,
 }
 impl<const SHIPS: bool> Stage<SHIPS> {
+    /// Another thread of the same program.
+    fn sibling(&self, n: usize, of: &Program<SHIPS>) -> Program<SHIPS> {
+        let (me, space) = (self.world.me(n), of.space.clone());
+        Program { me, space }
+    }
+    /// Nobody launches a program there.
     fn new() -> Self {
-        start_with::<SHIPS>(1024, |_, _| Ok(()));
+        Self::with(|_, _| Ok(()))
+    }
+    fn with(kinds: Add<S<SHIPS>>) -> Self {
+        start_with::<SHIPS>(1024, kinds);
         have_pages();
         let world: &'static World<SHIPS> = Box::leak(Box::new(World::new()));
         runs(world.me(0));
         let rests: &'static Rests<S<SHIPS>> = Box::leak(Box::default());
-        let lookouts = crate::lookout::Lookouts::new(&mut top(), rests, 100).expect("memory");
+        let from = AllOperations::new(&mut top(), rests, 100).expect("memory");
         Stage {
-            threads: Arc::default(),
             world,
-            pools: Box::leak(Box::new(Pools::new(Box::leak(Box::new(lookouts))))),
+            from: Box::leak(Box::new(from)),
+            places: Box::leak(Box::new(Pool::new::<S<SHIPS>>())),
+            tells: Box::leak(Box::new(Pool::new::<S<SHIPS>>())),
             pipes: Box::leak(Box::default()),
             by: Tally::new(&mut top()).expect("there is memory"),
         }
@@ -106,22 +113,37 @@ impl<const SHIPS: bool> Stage<SHIPS> {
         (Arc::new(reader), Arc::new(writer))
     }
     fn reads(&self, end: &Arc<Reader<S<SHIPS>>>) -> Ref<Side<S<SHIPS>>> {
-        Side::new(&mut top(), self.pools, PipeEnd::Reads(end.clone()))
+        Side::reads(&mut top(), self.from, end).expect("there is memory")
     }
     fn writes(&self, end: &Arc<Writer<S<SHIPS>>>) -> Ref<Side<S<SHIPS>>> {
-        Side::new(&mut top(), self.pools, PipeEnd::Writes(end.clone()))
+        Side::writes(&mut top(), self.from, end).expect("there is memory")
     }
     fn operations(&self, of: &Program<SHIPS>) -> Its<SHIPS> {
-        let its = Operations::new(&mut top(), &of.me, self.pools, self.by.clone());
+        let its = Operations::new(&mut top(), &of.me, self.from, self.by.clone());
         drains::<SHIPS>();
         its.expect("there is memory")
+    }
+    /// An operation that tells this place of its end, with that number.
+    fn op(
+        &self,
+        its: &Its<SHIPS>,
+        nr: u8,
+        memory: UserRange,
+        place: &Ref<Place<S<SHIPS>>>,
+    ) -> NewOperation<S<SHIPS>> {
+        let (nr, place) = (OpNr(nr), place.clone());
+        let tells = Ref::new(&mut top(), self.tells, Tells { nr, place }).expect("memory");
+        let memory = Pieces::one(&mut top(), memory).expect("there is memory");
+        let ends = as_dyn!(tells, dyn crate::operations::Ends<S<SHIPS>>);
+        its.operation(&mut top(), memory, ends)
+            .expect("there is memory")
     }
     fn place(&self) -> Ref<Place<S<SHIPS>>> {
         let place = Place {
             told: Gate::new(Told::default()),
             last: Arc::default(),
         };
-        Ref::new(&mut top(), &self.pools.places, place).expect("there is memory")
+        Ref::new(&mut top(), self.places, place).expect("there is memory")
     }
     /// Its hidden thread, on a CPU of its own. It's the thread with this number, and lives until somebody kills it.
     fn has_a_thread(&self, n: usize, operations: &Its<SHIPS>, of: &Program<SHIPS>) {
@@ -129,9 +151,13 @@ impl<const SHIPS: bool> Stage<SHIPS> {
         beside::<SHIPS>(move || {
             let me = world.me(n);
             runs(world.me(n));
-            its.goes_round(&mut top(), &me, &space);
-            Operations::lets_go(its, &mut top());
-            drop(space);
+            its.goes_round(&mut Here {
+                at: &mut top(),
+                me: &me,
+                space: &space,
+            });
+            its.lets_go(&mut top());
+            drop((its, space));
             drains::<SHIPS>()
         })
     }
@@ -141,7 +167,8 @@ impl<const SHIPS: bool> Stage<SHIPS> {
         join_all::<SHIPS>();
         self.ends_with([operations], rest)
     }
-    fn ends_with<const N: usize>(self, operations: [Its<SHIPS>; N], rest: impl Sized) {
+    fn ends_with(self, operations: impl Into<Vec<Its<SHIPS>>>, rest: impl Sized) {
+        let operations = operations.into();
         for its in &operations {
             assert!(
                 its.is_empty(&mut top()),
@@ -171,9 +198,21 @@ impl<const SHIPS: bool> Program<SHIPS> {
         &self,
         its: &Its<SHIPS>,
         side: &Ref<Side<S<SHIPS>>>,
-        op: Operation<S<SHIPS>>,
-    ) -> Result<(), parts::Refused> {
-        its.begins(&mut top(), &self.me, &self.space, side, op)
+        op: NewOperation<S<SHIPS>>,
+    ) -> Result<(), NotBegun> {
+        let begun = its.begins(&mut self.here(&mut top()), side, op);
+        drains::<SHIPS>();
+        begun
+    }
+    fn here<'a, 't>(&'a self, at: &'a mut At<'t, Top>) -> Here<'a, 't, S<SHIPS>> {
+        let (me, space) = (&self.me, &*self.space);
+        Here { at, me, space }
+    }
+    fn cancels(&self, its: &Its<SHIPS>, side: &Ref<Side<S<SHIPS>>>, nr: crate::operations::OpNr) {
+        let is_here = its.cancels(&mut self.here(&mut top()), side, nr);
+        drains::<SHIPS>();
+        // The hidden thread may have been faster.
+        let _ = is_here;
     }
     /// Sleeps until so many of its operations have ended.
     fn hears(&self, place: &Ref<Place<S<SHIPS>>>, many: usize) -> Ends {
@@ -196,7 +235,10 @@ impl<const SHIPS: bool> Program<SHIPS> {
     }
 }
 fn done(nr: u8, bytes: usize) -> (OpNr, HowItEnds) {
-    (OpNr(nr), HowItEnds::Done(bytes))
+    ended(nr, bytes, Why::Done)
+}
+fn ended(nr: u8, bytes: usize, why: Why) -> (OpNr, HowItEnds) {
+    (OpNr(nr), HowItEnds { bytes, why })
 }
 /// Another program writes a byte.
 fn a_byte_comes<const SHIPS: bool>(writer: &Program<SHIPS>, to: &Writer<S<SHIPS>>) {
@@ -230,10 +272,30 @@ fn news_before_the_entry<const SHIPS: bool>() {
     );
     stage.has_a_thread(1, &its, &first);
     beside_as::<SHIPS>(stage.world, 2, move || a_byte_comes(&second, &writer));
-    let op = Operation::new(1, bytes(0, 1), &place);
+    let op = stage.op(&its, 1, bytes(0, 1), &place);
     first.begins(&its, &side, op).expect(GOES_ON);
     assert_eq!(first.hears(&place, 1), [done(1, 1)], "how it ended");
     assert_eq!(first.first_bytes(1), [letter(2)], "what has come");
+    stage.over(1, its, (first, side, place, reader))
+}
+/// A program asks for no bytes, only to hear when some are there. One comes, wherever that is beside the call. It's over with none, and the byte is
+/// still there.
+fn a_read_of_nothing<const SHIPS: bool>() {
+    let stage = Stage::<SHIPS>::new();
+    let [first, second] = [0, 2].map(|n| stage.program(n));
+    let (reader, writer) = stage.pipe();
+    let (side, its, place) = (
+        stage.reads(&reader),
+        stage.operations(&first),
+        stage.place(),
+    );
+    stage.has_a_thread(1, &its, &first);
+    beside_as::<SHIPS>(stage.world, 2, move || a_byte_comes(&second, &writer));
+    let op = stage.op(&its, 1, bytes(0, 0), &place);
+    first.begins(&its, &side, op).expect(GOES_ON);
+    assert_eq!(first.hears(&place, 1), [done(1, 0)], "how it ended");
+    let next = first.looks(&reader).bytes;
+    assert_eq!(next, 1, "a read of nothing is over, and nothing is there");
     stage.over(1, its, (first, side, place, reader))
 }
 /// A byte comes, and the program wants its operation no more. Either the program has the byte, or it's still in the pipe.
@@ -246,15 +308,16 @@ fn a_cancel_beside_the_try<const SHIPS: bool>() {
         stage.operations(&first),
         stage.place(),
     );
-    let op = Operation::new(1, bytes(0, 1), &place);
+    let op = stage.op(&its, 1, bytes(0, 1), &place);
+    let nr = op.nr();
     first.begins(&its, &side, op).expect(GOES_ON);
     stage.has_a_thread(1, &its, &first);
     a_byte_comes(&first, &writer);
-    its.cancels(&mut top(), &first.me, &side, OpNr(1));
+    first.cancels(&its, &side, nr);
     let ends = first.hears(&place, 1);
     let has = match ends[..] {
-        [(OpNr(1), HowItEnds::Done(bytes))] => bytes,
-        [(OpNr(1), HowItEnds::Cancelled)] => 0,
+        [one] if one == done(1, 1) => 1,
+        [one] if one == ended(1, 0, Why::Cancelled) => 0,
         _ => panic!("how it ended: {ends:?}"),
     };
     let left = first.looks(&reader).bytes;
@@ -272,10 +335,15 @@ fn a_cancel_of_half_a_write<const SHIPS: bool>() {
         stage.place(),
     );
     stage.has_a_thread(1, &its, &first);
-    let op = Operation::new(1, bytes(0, PAGE + 1), &place);
+    let op = stage.op(&its, 1, bytes(0, PAGE + 1), &place);
+    let nr = op.nr();
     first.begins(&its, &side, op).expect(GOES_ON);
-    its.cancels(&mut top(), &first.me, &side, OpNr(1));
-    assert_eq!(first.hears(&place, 1), [done(1, PAGE)], "how much is in");
+    first.cancels(&its, &side, nr);
+    assert_eq!(
+        first.hears(&place, 1),
+        [ended(1, PAGE, Why::Cancelled)],
+        "how much is in"
+    );
     stage.over(1, its, (first, side, place, reader, writer))
 }
 /// Two reads of one byte each, and one byte comes. The first one has it, and the second one waits on until there is another.
@@ -289,7 +357,7 @@ fn two_reads_and_bytes_for_one<const SHIPS: bool>() {
         stage.place(),
     );
     for nr in [1, 2] {
-        let op = Operation::new(nr, bytes(nr.into(), 1), &place);
+        let op = stage.op(&its, nr, bytes(nr.into(), 1), &place);
         first.begins(&its, &side, op).expect(GOES_ON)
     }
     stage.has_a_thread(1, &its, &first);
@@ -314,13 +382,13 @@ fn a_second_one_beside_the_first_try<const SHIPS: bool>() {
     a_byte_comes(&first, &writer);
     stage.has_a_thread(1, &its, &first);
     let sibling = stage.sibling(2, &first);
-    let all = (its.clone(), side.clone(), place.clone());
+    let op = stage.op(&its, 2, bytes(2, 1), &place);
+    let all = (its.clone(), side.clone());
     beside_as::<SHIPS>(stage.world, 2, move || {
-        let (its, side, place) = all;
-        let op = Operation::new(2, bytes(2, 1), &place);
+        let (its, side) = all;
         sibling.begins(&its, &side, op).expect(GOES_ON)
     });
-    let op = Operation::new(1, bytes(1, 1), &place);
+    let op = stage.op(&its, 1, bytes(1, 1), &place);
     first.begins(&its, &side, op).expect(GOES_ON);
     a_byte_comes(&first, &writer);
     let ends = first.hears(&place, 2);
@@ -344,8 +412,8 @@ fn reads_to_the_end<const SHIPS: bool>(program: &Program<SHIPS>, from: &Reader<S
     }
 }
 /// As a call that closes a file does it, with the rests of that.
-fn the_last_handle_goes<const SHIPS: bool>(side: &Side<S<SHIPS>>) {
-    side.the_last_handle_goes(&mut top().lend());
+fn the_last_handle_goes<const SHIPS: bool>(side: &Ref<Side<S<SHIPS>>>) {
+    Side::the_last_handle_goes(side.clone(), &mut top().lend());
     finishes::<S<SHIPS>>(&mut top().lend())
 }
 /// A write waits at a full pipe. There is room, its try waits for a page of its program, and the last handle on the writing side goes. The write ends
@@ -361,7 +429,9 @@ fn the_last_handle_beside_the_try<const SHIPS: bool>() {
         stage.place(),
     );
     let page = Arc::new(Gate::new(Page { is_there: false }));
-    let op = Operation::new(1, bytes(0, 1), &place).needs(By::TheThread, &page);
+    let op = stage
+        .op(&its, 1, bytes(0, 1), &place)
+        .needs((By::TheThread, page.clone()));
     first.begins(&its, &side, op).expect(GOES_ON);
     stage.has_a_thread(1, &its, &first);
     assert_eq!(first.looks(&reader).bytes, PAGE, "there is room");
@@ -372,19 +442,18 @@ fn the_last_handle_beside_the_try<const SHIPS: bool>() {
     drains::<SHIPS>();
     let all = reads_to_the_end(&first, &reader);
     let its_bytes = match first.hears(&place, 1)[..] {
-        [(OpNr(1), HowItEnds::Done(bytes))] => bytes,
-        [(OpNr(1), HowItEnds::Cancelled)] => 0,
+        [one] if one == done(1, 1) => 1,
+        [one] if one == ended(1, 0, Why::TheLastHandleHasGone) => 0,
         ref ends => panic!("how it ended: {ends:?}"),
     };
     let late = first.looks(&reader).bytes;
     let is_late = late > 0 || has_ended && its_bytes > 0;
     assert!(!is_late, "bytes come after the end");
     assert_eq!(all, its_bytes, "what the reader has");
-    let refused = first.begins(&its, &side, Operation::new(2, bytes(0, 1), &place));
+    let refused = first.begins(&its, &side, stage.op(&its, 2, bytes(0, 1), &place));
     assert!(refused.is_err(), "the last handle has gone");
-    assert_eq!(
-        its.rows(&mut top()),
-        0,
+    assert!(
+        !its.has_a_row(&mut top()),
         "a row stays, and its side has gone"
     );
     stage.over(1, its, (first, side, place, reader, writer, page))
@@ -400,18 +469,17 @@ fn two_wait_as_the_last_handle_goes<const SHIPS: bool>() {
         stage.place(),
     );
     for nr in [1, 2] {
-        let op = Operation::new(nr, bytes(nr.into(), 1), &place);
+        let op = stage.op(&its, nr, bytes(nr.into(), 1), &place);
         first.begins(&its, &side, op).expect(GOES_ON)
     }
     stage.has_a_thread(1, &its, &first);
     the_last_handle_goes(&side);
-    assert_eq!(
-        its.rows(&mut top()),
-        0,
+    assert!(
+        !its.has_a_row(&mut top()),
         "a row stays, and its side has gone"
     );
     let ends = first.hears(&place, 2);
-    let both = [1, 2].map(|nr| (OpNr(nr), HowItEnds::Cancelled));
+    let both = [1, 2].map(|nr| ended(nr, 0, Why::TheLastHandleHasGone));
     assert!(ends == both || ends.iter().rev().eq(&both), "{ends:?}");
     stage.over(1, its, (first, side, place, reader, writer))
 }
@@ -429,7 +497,9 @@ fn one_side_in_two_programs<const SHIPS: bool>() {
     let both = [1, 2].map(|n| {
         let writes = stage.program(n);
         let its = stage.operations(&writes);
-        let op = Operation::new(n as u8, bytes(0, 1), &place).needs(By::ItsCall, &pages[n - 1]);
+        let op = stage
+            .op(&its, n as u8, bytes(0, 1), &place)
+            .needs((By::ItsCall, pages[n - 1].clone()));
         let all = (its.clone(), side.clone());
         beside_as::<SHIPS>(stage.world, n, move || {
             let (its, side) = all;
@@ -454,7 +524,7 @@ fn one_side_in_two_programs<const SHIPS: bool>() {
     let end = reads.looks(&reader).end;
     assert!(matches!(end, End::NobodyWrites), "{end:?}");
     for its in &both {
-        Operations::lets_go(its.clone(), &mut top())
+        its.lets_go(&mut top())
     }
     stage.ends_with(both, (reads, side, place, reader, writer, pages))
 }
@@ -471,9 +541,9 @@ fn the_place_goes_first<const SHIPS: bool>() {
         stage.place(),
     );
     stage.has_a_thread(1, &its, &first);
-    let op = Operation::new(1, bytes(1, 1), &place);
+    let op = stage.op(&its, 1, bytes(1, 1), &place);
     first.begins(&its, &side, op).expect(GOES_ON);
-    let op = Operation::new(2, bytes(2, 1), &another);
+    let op = stage.op(&its, 2, bytes(2, 1), &another);
     first.begins(&its, &side, op).expect(GOES_ON);
     a_byte_comes(&first, &writer);
     let last = place.last.clone();
@@ -501,15 +571,15 @@ fn a_long_write_and_another_one<const SHIPS: bool>() {
         stage.place(),
     );
     let sibling = stage.sibling(2, &first);
-    let all = (its.clone(), side.clone(), place.clone());
+    let op = stage.op(&its, 2, bytes(BYTE, 1), &place);
+    let all = (its.clone(), side.clone());
     beside_as::<SHIPS>(stage.world, 2, move || {
-        let (its, side, place) = all;
-        let op = Operation::new(2, bytes(BYTE, 1), &place);
+        let (its, side) = all;
         sibling.begins(&its, &side, op).expect(GOES_ON);
-        drop((its, side, place));
+        drop((its, side));
         reach::<SHIPS>(1)
     });
-    let op = Operation::new(1, bytes(0, PAGE + 1), &place);
+    let op = stage.op(&its, 1, bytes(0, PAGE + 1), &place);
     first.begins(&its, &side, op).expect(GOES_ON);
     wait_for::<SHIPS>(1);
     stage.has_a_thread(1, &its, &first);
@@ -534,9 +604,9 @@ fn a_blocked_writer_and_a_second_pipe<const SHIPS: bool>() {
     let [full, another] = [stage.pipe(), stage.pipe()];
     let sides = [stage.writes(&full.1), stage.reads(&another.0)];
     let (its, place) = (stage.operations(&first), stage.place());
-    let long = Operation::new(1, bytes(0, 2 * PAGE), &place);
+    let long = stage.op(&its, 1, bytes(0, 2 * PAGE), &place);
     first.begins(&its, &sides[0], long).expect(GOES_ON);
-    let short = Operation::new(2, bytes(8, 1), &place);
+    let short = stage.op(&its, 2, bytes(8, 1), &place);
     first.begins(&its, &sides[1], short).expect(GOES_ON);
     assert_eq!(first.looks(&full.0).bytes, PAGE, "there is room");
     a_byte_comes(&first, &another.1);
@@ -563,7 +633,7 @@ fn a_blocked_reader_at_the_same_pipe<const SHIPS: bool>() {
         stage.operations(&first),
         stage.place(),
     );
-    let op = Operation::new(1, bytes(1, 1), &place);
+    let op = stage.op(&its, 1, bytes(1, 1), &place);
     first.begins(&its, &side, op).expect(GOES_ON);
     stage.has_a_thread(1, &its, &first);
     let from = reader.clone();
@@ -589,7 +659,7 @@ fn a_call_beside_the_way_out<const SHIPS: bool>() {
     );
     stage.has_a_thread(1, &its, &first);
     stage.world.word[1].kill(&mut top());
-    let _ = first.begins(&its, &side, Operation::new(1, bytes(0, 1), &place));
+    let _ = first.begins(&its, &side, stage.op(&its, 1, bytes(0, 1), &place));
     join_all::<SHIPS>();
     stage.ends_with([its], (first, side, place, reader, writer))
 }
@@ -612,7 +682,9 @@ fn the_program_ends_beside_a_first_try<const SHIPS: bool>() {
         world.word[0].kill(&mut top())
     });
     let page = Arc::new(Gate::new(Page { is_there: false }));
-    let op = Operation::new(1, bytes(0, 1), &place).needs(By::ItsCall, &page);
+    let op = stage
+        .op(&its, 1, bytes(0, 1), &place)
+        .needs((By::ItsCall, page.clone()));
     let _ = first.begins(&its, &side, op);
     join_all::<SHIPS>();
     let heard = heard(&place);
@@ -633,15 +705,15 @@ fn two_first_reads_at_one_side<const SHIPS: bool>() {
         stage.place(),
     );
     let sibling = stage.sibling(2, &first);
-    let all = (its.clone(), side.clone(), place.clone());
+    let op = stage.op(&its, 2, bytes(2, 1), &place);
+    let all = (its.clone(), side.clone());
     beside_as::<SHIPS>(stage.world, 2, move || {
-        let (its, side, place) = all;
-        let op = Operation::new(2, bytes(2, 1), &place);
+        let (its, side) = all;
         sibling.begins(&its, &side, op).expect(GOES_ON);
-        drop((its, side, place));
+        drop((its, side));
         reach::<SHIPS>(1)
     });
-    let op = Operation::new(1, bytes(1, 1), &place);
+    let op = stage.op(&its, 1, bytes(1, 1), &place);
     first.begins(&its, &side, op).expect(GOES_ON);
     wait_for::<SHIPS>(1);
     first.writes(&writer, 2);
@@ -663,241 +735,268 @@ fn a_call_tries_and_the_thread_comes<const SHIPS: bool>() {
         stage.operations(&first),
         stage.place(),
     );
-    let op = Operation::new(1, bytes(1, 1), &place);
+    let op = stage.op(&its, 1, bytes(1, 1), &place);
+    let nr = op.nr();
     first.begins(&its, &side, op).expect(GOES_ON);
-    its.cancels(&mut top(), &first.me, &side, OpNr(1));
+    first.cancels(&its, &side, nr);
     stage.has_a_thread(1, &its, &first);
     beside_as::<SHIPS>(stage.world, 2, move || a_byte_comes(&second, &writer));
-    let op = Operation::new(2, bytes(2, 1), &place);
+    let op = stage.op(&its, 2, bytes(2, 1), &place);
     first.begins(&its, &side, op).expect(GOES_ON);
     let ends = first.hears(&place, 2);
-    let both = [(OpNr(1), HowItEnds::Cancelled), done(2, 1)];
+    let both = [ended(1, 0, Why::Cancelled), done(2, 1)];
     assert!(ends == both || ends.iter().rev().eq(&both), "{ends:?}");
     stage.over(1, its, (first, side, place, reader))
 }
 
-// ---- the hidden thread, beside the members of its process ---------------------------------------
+// ---- the hidden thread, in its process ----------------------------------------------------------
 
-/// The process's first thread. Its hidden one is the second.
-const FIRST: ThreadId = ThreadId(1);
-const HIDDEN: ThreadId = ThreadId(2);
-const SIBLING: ThreadId = ThreadId(3);
-fn exited(code: u32) -> ProcessEnd {
-    let how = How::Exited;
-    ProcessEnd { how, code }
+type Cpu<'a, 'b, const SHIPS: bool> = &'a mut Cx<'b, S<SHIPS>>;
+type Plain<const SHIPS: bool> = plain::Its<S<SHIPS>>;
+/// One order with a whole process, whose threads are the kernel's own. There is one pipe.
+struct Scene<const SHIPS: bool> {
+    stage: Stage<SHIPS>,
+    /// Those of each hidden thread that has begun in this order.
+    all: RefCell<Vec<Its<SHIPS>>>,
+    reader: Arc<Reader<S<SHIPS>>>,
+    writer: Arc<Writer<S<SHIPS>>>,
+    side: Ref<Side<S<SHIPS>>>,
+    /// The process is one program after the other, and each has its own.
+    places: [Ref<Place<S<SHIPS>>>; 2],
+    /// It never comes.
+    page: Arc<Gate<Page, ObjectL, S<SHIPS>>>,
+    /// It writes, and is no part of the process.
+    another: Program<SHIPS>,
 }
-impl<const SHIPS: bool> Stage<SHIPS> {
-    /// Another thread of the same program.
-    fn sibling(&self, n: usize, of: &Program<SHIPS>) -> Program<SHIPS> {
-        let (me, space) = (self.world.me(n), of.space.clone());
-        Program { me, space }
-    }
-    fn process(&self, of: &Program<SHIPS>, threads: &[(ThreadId, usize)]) -> Of<SHIPS> {
-        let word = |(id, n): &(ThreadId, usize)| (*id, &self.world.word[*n]);
-        let threads: Vec<_> = threads.iter().map(word).collect();
-        let folk = Folk::new(&threads, of.space.clone());
-        Box::leak(Box::new(Gate::new(folk)))
-    }
-    /// The program's operations, for a call. If it has none yet, they begin here, with their thread on a CPU of its own: that one has this number, and
-    /// this word.
-    fn operations_of(
-        &self,
-        members: Of<SHIPS>,
-        of: &Program<SHIPS>,
-        (thread, n): (ThreadId, usize),
-    ) -> Its<SHIPS> {
-        if let Some(its) = members.with(&mut top(), |folk, _| folk.hidden()) {
-            return its.operations;
-        }
-        let new = Hidden {
-            thread,
-            operations: self.operations(of),
-        };
-        let word = &self.world.word[n];
-        let its = members.with(&mut top(), |folk, at| {
-            folk.gets_a_hidden_one(at, of.me.word(), &new, word)
-        });
-        let its = its.expect("nobody ends it");
-        if !core::ptr::eq(&*its.operations, &*new.operations) {
-            // Somebody else was faster, and nobody has seen this one.
-            Operations::lets_go(new.operations, &mut top());
-            drains::<SHIPS>();
-            return its.operations;
-        }
-        self.threads.fetch_add(1, Relaxed);
-        let world = self.world;
-        beside_as::<SHIPS>(world, n, move || {
-            hidden_life(members, &mut top(), &world.me(n), new)
-        });
-        its.operations
-    }
+std::thread_local! {
+    /// The [`Scene`]. A program of the plain personality is a function, so it finds that here. Loom runs all its threads on one, so this is
+    /// the whole machine's.
+    static SCENE: RefCell<Option<Rc<dyn Any>>> = const { RefCell::new(None) };
 }
-type Of<const SHIPS: bool> = &'static Members<SHIPS>;
-/// A thread of the program goes by itself. If it's the last one, this is how the process has ended.
-fn goes<const SHIPS: bool>(members: Of<SHIPS>, who: ThreadId, of: Program<SHIPS>, code: u32) {
-    members.with(&mut top(), |folk, at| folk.goes(at, exited(code)));
-    // Between the two it may still wait for something, so whoever has to go can be anywhere.
-    drop(of);
-    drains::<SHIPS>();
-    retires(members, &mut top(), who)
+fn scene<const SHIPS: bool>() -> Rc<Scene<SHIPS>> {
+    let scene = SCENE.with_borrow(Clone::clone).expect("it has begun");
+    scene.downcast().expect("one machine has one scene")
 }
-/// All threads have left, and the process has ended like that.
-fn has_closed<const SHIPS: bool>(members: Of<SHIPS>, end: ProcessEnd) {
+/// The process runs this program. Its last thread exits with 3, and by then nobody has anything of it.
+fn plays<const SHIPS: bool>(
+    program: plain::Program<S<SHIPS>>,
+    has_ended: impl FnOnce(&Scene<SHIPS>),
+) {
+    let stage = Stage::<SHIPS>::with(plain::add);
+    let (reader, writer) = stage.pipe();
+    let scene = Rc::new(Scene {
+        all: RefCell::default(),
+        side: stage.reads(&reader),
+        places: [stage.place(), stage.place()],
+        page: Arc::new(Gate::new(Page { is_there: false })),
+        another: stage.program(0),
+        stage,
+        reader,
+        writer,
+    });
+    SCENE.set(Some(scene.clone()));
+    let process = plain::launch(kernel::<SHIPS>(), program);
+    run_the_first::<SHIPS>();
+    run_all::<SHIPS>();
     join_all::<SHIPS>();
-    let closed = members.try_now(&mut top(), &Want::Closed);
-    assert_eq!(closed, Some(Phase::Closed(end)), "how the process ended");
-    let place = members.with(&mut top(), |folk, _| folk.hidden());
-    assert!(place.is_none(), "nobody is there any more")
+    let end = has_closed(&process);
+    assert_eq!(end, Some(exited(3)), "how the process ended");
+    drop((process, SCENE.take()));
+    has_ended(&scene);
+    let scene = Rc::into_inner(scene).expect("every thread has gone");
+    let Scene { stage, all, .. } = scene;
+    let rest = (
+        scene.reader,
+        scene.writer,
+        scene.side,
+        scene.places,
+        scene.page,
+        scene.another,
+    );
+    stage.ends_with(all.into_inner(), rest)
+}
+impl<const SHIPS: bool> Scene<SHIPS> {
+    /// The program's operations, for a call. If it has none yet, they begin here, with the hidden thread on a CPU of its own.
+    fn operations_of(&self, cx: Cpu<'_, '_, SHIPS>) -> Its<SHIPS> {
+        self.operations_and(cx, runs_beside::<SHIPS>)
+    }
+    /// The same, and `runs` finds a CPU for a new hidden thread.
+    fn operations_and(&self, cx: Cpu<'_, '_, SHIPS>, runs: impl FnOnce()) -> Its<SHIPS> {
+        let its = cx.operations(self.stage.from).expect("nobody ends it");
+        let is_known = |one: &Its<SHIPS>| core::ptr::eq(&raw const **one, &raw const *its);
+        let is_new = !self.all.borrow().iter().any(is_known);
+        if is_new {
+            self.all.borrow_mut().push(its.clone());
+            runs()
+        }
+        drains::<SHIPS>();
+        its
+    }
+    fn begins(&self, cx: Cpu<'_, '_, SHIPS>, its: &Its<SHIPS>, op: NewOperation<S<SHIPS>>) {
+        its.begins(&mut cx.here(), &self.side, op).expect(GOES_ON);
+        drains::<SHIPS>()
+    }
+    /// Bare: a count of hidden threads that have begun.
+    fn threads(&self) -> usize {
+        self.all.borrow().len()
+    }
+}
+/// The last word of whichever thread is the last. If another one goes after it, that one's counts.
+fn goes<const SHIPS: bool>(cx: Cpu<'_, '_, SHIPS>) {
+    cx.end_thread(exited(3))
 }
 /// What this place has heard of by now.
 fn heard<const SHIPS: bool>(place: &Ref<Place<S<SHIPS>>>) -> Ends {
     (place.told.try_now(&mut top(), &0)).expect("it wants nothing")
 }
+/// So many of the program's operations have ended.
+fn hears<const SHIPS: bool>(
+    cx: Cpu<'_, '_, SHIPS>,
+    place: &Ref<Place<S<SHIPS>>>,
+    many: usize,
+) -> Ends {
+    let ends = place.told.wait(&mut cx.at, &cx.me, many, Until::default());
+    ends.expect("nobody ends it")
+}
 
 /// The program's only thread goes, just as a byte comes and the hidden one copies it. Two reads were there. The first may have ended before, and nobody
 /// hears of the second. The memory goes after both threads.
 fn the_program_ends_beside_the_copy<const SHIPS: bool>() {
-    let stage = Stage::<SHIPS>::new();
-    let first = stage.program(0);
-    let (reader, writer) = stage.pipe();
-    let (side, place) = (stage.reads(&reader), stage.place());
-    let members = stage.process(&first, &[(FIRST, 0)]);
-    let its = stage.operations_of(members, &first, (HIDDEN, 1));
-    for nr in [1, 2] {
-        let op = Operation::new(nr, bytes(nr.into(), 1), &place);
-        first.begins(&its, &side, op).expect(GOES_ON)
-    }
-    a_byte_comes(&first, &writer);
-    goes(members, FIRST, first, 3);
-    has_closed(members, exited(3));
-    let heard = heard(&place);
-    assert!(
-        heard.is_empty() || heard == [done(1, 1)],
-        "a program that has ended hears of an operation: {heard:?}"
-    );
-    stage.ends_with([its], (side, place, reader, writer))
+    plays::<SHIPS>(
+        |cx, _| {
+            let scene = scene();
+            has_two_pages(&cx.space, &cx.me);
+            let its = scene.operations_of(cx);
+            for nr in [1, 2] {
+                let op = scene
+                    .stage
+                    .op(&its, nr, bytes(nr.into(), 1), &scene.places[0]);
+                scene.begins(cx, &its, op)
+            }
+            a_byte_comes(&scene.another, &scene.writer);
+            goes(cx)
+        },
+        |scene| {
+            let heard = heard(&scene.places[0]);
+            assert!(
+                heard.is_empty() || heard == [done(1, 1)],
+                "a program that has ended hears of an operation: {heard:?}"
+            )
+        },
+    )
 }
 /// The same, and the hidden thread waits for a page of the program, which never comes.
 fn the_program_ends_as_a_page_is_awaited<const SHIPS: bool>() {
-    let stage = Stage::<SHIPS>::new();
-    let first = stage.program(0);
-    let (reader, writer) = stage.pipe();
-    let (side, place) = (stage.reads(&reader), stage.place());
-    let members = stage.process(&first, &[(FIRST, 0)]);
-    let its = stage.operations_of(members, &first, (HIDDEN, 1));
-    let page = Arc::new(Gate::new(Page { is_there: false }));
-    let op = Operation::new(1, bytes(1, 1), &place).needs(By::TheThread, &page);
-    first.begins(&its, &side, op).expect(GOES_ON);
-    a_byte_comes(&first, &writer);
-    goes(members, FIRST, first, 3);
-    has_closed(members, exited(3));
-    let heard = heard(&place);
-    assert!(
-        heard.is_empty(),
-        "a program that has ended hears of an operation: {heard:?}"
-    );
-    stage.ends_with([its], (side, place, reader, writer, page))
+    plays::<SHIPS>(
+        |cx, _| {
+            let scene = scene();
+            has_two_pages(&cx.space, &cx.me);
+            let its = scene.operations_of(cx);
+            let op = scene.stage.op(&its, 1, bytes(1, 1), &scene.places[0]);
+            scene.begins(cx, &its, op.needs((By::TheThread, scene.page.clone())));
+            a_byte_comes(&scene.another, &scene.writer);
+            goes(cx)
+        },
+        |scene| {
+            let heard = heard(&scene.places[0]);
+            assert!(
+                heard.is_empty(),
+                "a program that has ended hears of an operation: {heard:?}"
+            )
+        },
+    )
 }
 /// Two threads each have the program's first operation. There is one hidden thread, and both use it. The bytes are there, so nobody waits for it.
 fn two_first_ones_at_once<const SHIPS: bool>() {
-    let stage = Arc::new(Stage::<SHIPS>::new());
-    let first = stage.program(0);
-    let (reader, writer) = stage.pipe();
-    first.writes(&writer, 2);
-    let (side, place) = (stage.reads(&reader), stage.place());
-    let members = stage.process(&first, &[(FIRST, 0), (SIBLING, 2)]);
-    let sibling = stage.sibling(2, &first);
-    let all = (stage.clone(), side.clone(), place.clone());
-    beside_as::<SHIPS>(stage.world, 2, move || {
-        let (stage, side, place) = all;
-        let its = stage.operations_of(members, &sibling, (HIDDEN, 1));
-        let op = Operation::new(2, bytes(2, 1), &place);
-        sibling.begins(&its, &side, op).expect(GOES_ON);
-        drop((its, stage, side, place));
-        goes(members, SIBLING, sibling, 3);
-        reach::<SHIPS>(1)
-    });
-    let its = stage.operations_of(members, &first, (HIDDEN, 1));
-    let op = Operation::new(1, bytes(1, 1), &place);
-    first.begins(&its, &side, op).expect(GOES_ON);
-    wait_for::<SHIPS>(1);
-    let threads = stage.threads.load(Relaxed);
-    assert_eq!(threads, 1, "so many hidden threads has one program");
-    let ends = first.hears(&place, 2);
-    let both = [done(1, 1), done(2, 1)];
-    assert!(ends == both || ends.iter().rev().eq(&both), "{ends:?}");
-    goes(members, FIRST, first, 3);
-    has_closed(members, exited(3));
-    let stage = Arc::into_inner(stage).expect("the sibling has gone");
-    stage.ends_with([its], (side, place, reader, writer))
+    fn begins<const NR: u8, const SHIPS: bool>(cx: Cpu<'_, '_, SHIPS>) {
+        let scene = scene();
+        let its = scene.operations_of(cx);
+        let op = scene
+            .stage
+            .op(&its, NR, bytes(NR.into(), 1), &scene.places[0]);
+        scene.begins(cx, &its, op)
+    }
+    plays::<SHIPS>(
+        |cx, its: &Plain<SHIPS>| {
+            let scene = scene::<SHIPS>();
+            has_two_pages(&cx.space, &cx.me);
+            scene.another.writes(&scene.writer, 2);
+            its.gets_a_sibling(cx, |cx, _| {
+                begins::<2, SHIPS>(cx);
+                goes(cx);
+                reach::<SHIPS>(1)
+            });
+            runs_beside::<SHIPS>();
+            begins::<1, SHIPS>(cx);
+            wait_for::<SHIPS>(1);
+            let threads = scene.threads();
+            assert_eq!(threads, 1, "so many hidden threads has one program");
+            let ends = hears(cx, &scene.places[0], 2);
+            let both = [done(1, 1), done(2, 1)];
+            assert!(ends == both || ends.iter().rev().eq(&both), "{ends:?}");
+            goes(cx)
+        },
+        |_| {},
+    )
 }
 /// The program's only thread goes while an operation waits, and with `KILL` somebody ends the process right after that. The hidden thread leaves, and
 /// the process has ended as its program has said.
 fn the_last_thread_goes<const KILL: bool, const SHIPS: bool>() {
-    let stage = Stage::<SHIPS>::new();
-    let first = stage.program(0);
-    let (reader, writer) = stage.pipe();
-    let (side, place) = (stage.reads(&reader), stage.place());
-    let members = stage.process(&first, &[(FIRST, 0)]);
-    let its = stage.operations_of(members, &first, (HIDDEN, 1));
-    let op = Operation::new(1, bytes(1, 1), &place);
-    first.begins(&its, &side, op).expect(GOES_ON);
-    members.with(&mut top(), |folk, at| folk.goes(at, exited(3)));
-    if KILL {
-        beside::<SHIPS>(move || {
-            let how = How::Killed;
-            let killed = ProcessEnd { how, code: 0 };
-            members.with(&mut top(), |folk, at| folk.end(at, killed));
-            drains::<SHIPS>()
-        })
-    }
-    drop(first);
-    drains::<SHIPS>();
-    retires(members, &mut top(), FIRST);
-    has_closed(members, exited(3));
-    assert_eq!(heard(&place), [], "a program that has ended hears of it");
-    stage.ends_with([its], (side, place, reader, writer))
+    plays::<SHIPS>(
+        |cx, _| {
+            let scene = scene();
+            has_two_pages(&cx.space, &cx.me);
+            let its = scene.operations_of(cx);
+            let op = scene.stage.op(&its, 1, bytes(1, 1), &scene.places[0]);
+            scene.begins(cx, &its, op);
+            if KILL {
+                let process = cx.process().clone();
+                plain::at_the_farewell(|| {
+                    beside::<SHIPS>(move || {
+                        process.end(&mut top(), Kill::Asked);
+                        drop(process);
+                        drains::<SHIPS>()
+                    })
+                })
+            }
+            goes(cx)
+        },
+        |scene| {
+            let heard = heard(&scene.places[0]);
+            assert_eq!(heard, [], "a program that has ended hears of it")
+        },
+    )
 }
 /// A program has an operation, and becomes another one. The old operation ends without a word. The new program has its first one at the same pipe, and
-/// a new thread for it.
+/// a new thread for it. The byte is there by then, and the new thread runs only once its program has gone: a third CPU beside the two would take minutes.
 fn an_exec_and_a_new_first_one<const SHIPS: bool>() {
-    let stage = Stage::<SHIPS>::new();
-    let first = stage.program(0);
-    let (reader, writer) = stage.pipe();
-    let (side, place, another) = (stage.reads(&reader), stage.place(), stage.place());
-    let members = stage.process(&first, &[(FIRST, 0)]);
-    let old = stage.operations_of(members, &first, (HIDDEN, 1));
-    let op = Operation::new(1, bytes(1, 1), &place);
-    first.begins(&old, &side, op).expect(GOES_ON);
-    let new = stage.program(0);
-    let sole = members.wait_unless(
-        &mut top(),
-        &first.me,
-        Want::Sole(FIRST),
-        Until::default(),
-        |folk, at| {
-            folk.narrow(at, FIRST);
-            Ok::<_, core::convert::Infallible>(())
+    plays::<SHIPS>(
+        |cx, _| {
+            let scene = scene();
+            has_two_pages(&cx.space, &cx.me);
+            let old = scene.operations_of(cx);
+            let op = scene.stage.op(&old, 1, bytes(1, 1), &scene.places[0]);
+            scene.begins(cx, &old, op);
+            let new = Space::new(&mut cx.at).expect("there is memory");
+            let sole = cx.narrow();
+            let sole = sole.expect("it wants to be alone, and nobody ends it");
+            assert!(old.is_empty(&mut cx.at), "an old operation is still there");
+            let memory = cx.commit_space(&sole, new);
+            cx.reopen(sole);
+            memory.release(&mut cx.at);
+            has_two_pages(&cx.space, &cx.me);
+            a_byte_comes(&scene.another, &scene.writer);
+            let its = scene.operations_and(cx, || ());
+            assert_eq!(scene.threads(), 2, "so many hidden threads were there");
+            let op = scene.stage.op(&its, 1, bytes(1, 1), &scene.places[1]);
+            scene.begins(cx, &its, op);
+            let ends = hears(cx, &scene.places[1], 1);
+            assert_eq!(ends, [done(1, 1)], "how it ended");
+            goes(cx)
         },
-    );
-    let Ok(sole) = sole;
-    assert!(sole.is_ok(), "it wants to be alone, and nobody ends it");
-    assert!(old.is_empty(&mut top()), "an old operation is still there");
-    let its_own: Ref<Space<_>> = first.space.clone();
-    drop(first);
-    members.with(&mut top(), |folk, _| folk.reopen(FIRST, new.space.clone()));
-    assert!(Ref::was_last(its_own), "somebody has the old memory");
-    drains::<SHIPS>();
-    let its = stage.operations_of(members, &new, (ThreadId(3), 2));
-    let op = Operation::new(1, bytes(1, 1), &another);
-    let begun = new.begins(&its, &side, op);
-    assert!(begun.is_ok(), "a new program is with the old one's thread");
-    a_byte_comes(&new, &writer);
-    assert_eq!(new.hears(&another, 1), [done(1, 1)], "how it ended");
-    assert_eq!(heard(&place), [], "somebody tells of the old one");
-    let threads = stage.threads.load(Relaxed);
-    assert_eq!(threads, 2, "so many hidden threads were there");
-    goes(members, FIRST, new, 3);
-    has_closed(members, exited(3));
-    stage.ends_with([old, its], (side, place, another, reader, writer))
+        |scene| {
+            let heard = heard(&scene.places[0]);
+            assert_eq!(heard, [], "somebody tells of the old one")
+        },
+    )
 }

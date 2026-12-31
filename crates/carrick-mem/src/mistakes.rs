@@ -1,9 +1,9 @@
 //! What can go wrong in this crate, and who notices.
 carrick_wire::mistakes! {
     /// A program may read a page that it has written to, and writes to it again. It hears that nobody has touched the page.
-    ARefusedPageIsNew => ["carrick-ladder cases_that_run_already" says "faults: not as on Linux"];
+    ARefusedPageIsNew => ["carrick-ladder cases_that_run_already_a_m" says "faults: not as on Linux"];
     /// A page is there, and it may not be used like that. The program hears that nothing is there.
-    EveryFaultIsNothingThere => ["carrick-ladder cases_that_run_already" says "faults: not as on Linux"];
+    EveryFaultIsNothingThere => ["carrick-ladder cases_that_run_already_a_m" says "faults: not as on Linux"];
     /// The list of threads counts a change only as it begins. So two of them look like none, and each second time a list that stands still seems to change.
     AChangeIsCountedOnce => ["carrick-mem live::model::the_first_leaves_and_its_place_is_taken" says "it never was like that"];
     /// The count says that a change is over before the first link has changed.
@@ -1506,6 +1506,10 @@ carrick_wire::mistakes! {
         "carrick-ladder uses::an_exec_brings_a_memory_that_counts" says "the other program has a memory"];
     /// Something of which a container may have only so many has gone, and still counts. Then there is never room for another one.
     OneOfThemStaysCounted => ["carrick-ladder a_container_watches_so_many_things" says "there is room again"];
+    /// A program may have only so many small things in its purse, and gets one more.
+    APurseHasNoLimit => ["carrick-ladder a_program_has_so_many_operations" says "one too many"];
+    /// One of them has gone, and still counts there. Then there is never room for another one.
+    AShareStaysCounted => ["carrick-ladder a_program_has_so_many_operations" says "there is room again"];
     /// A container may have one more, and two CPUs both see that. Each takes it.
     TwoGetTheLastOne => ["carrick-kernel model::lookouts::many::the_last_one_that_it_may_watch" says "so many have got the last one",
         "carrick-kernel model::lookouts::ships::the_last_one_that_it_may_watch" says "so many have got the last one"];
