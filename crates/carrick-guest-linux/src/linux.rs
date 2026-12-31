@@ -9,6 +9,7 @@ use crate::{
     files,
     futex::Futexes,
     launch, memory,
+    news::News,
     node::{Mounts, Node},
     paths,
     pipe::{self, Pipes},
@@ -35,6 +36,7 @@ pub struct Linux<S: Sys> {
     mounts: Pool<Mounts<S>>,
     procs: Pool<Proc<S>>,
     pub(crate) pipes: Pipes<S>,
+    pub(crate) news: Pool<News<S>>,
     futexes: Futexes<S>,
 }
 impl<S: Sys> Linux<S> {
@@ -52,6 +54,7 @@ impl<S: Sys> Linux<S> {
             mounts: Pool::new::<S>(),
             procs: Pool::new::<S>(),
             pipes: Pipes::default(),
+            news: Pool::new::<S>(),
         }
     }
 }
@@ -95,10 +98,7 @@ impl<S: Sys> LinuxThread<S> {
     }
     /// Its process's signals, bound to this thread.
     pub(crate) fn signals(&self) -> signal::ForThread<'_, S> {
-        signal::ForThread::new(
-            &self.process.family.member.signals,
-            self.family.called.nth(),
-        )
+        signal::ForThread::new(&self.process.family.member, self.family.called.nth())
     }
     /// What a child of this process starts with, which `member` will be in its family, and its first thread `family`. Whoever
     /// gives a part something that a fork doesn't just copy says here what becomes of it: its `clone` no longer builds then, or
@@ -387,7 +387,7 @@ where
     ) -> Result<Roles<S>, StartError> {
         self.admit_inner(at, what).map(|(roles, _)| roles)
     }
-    /// Only threads wait for a pipe, and the kernel asks each of those by itself. No object of Linux's waits yet.
+    /// Only threads wait for a pipe, and the kernel asks each of those by itself. An alarm is shown by its process.
     fn audit(&self, _: &mut AllIdle<'_, S>) -> Result<(), Finding> {
         Ok(())
     }
@@ -592,8 +592,12 @@ impl<S: Sys> ProcessRole<S> for LinuxProcess<S> {
     fn oom_weight(&self) -> u8 {
         1
     }
-    fn audit(&self, _: &mut AllIdle<'_, S>) -> Result<(), Finding> {
-        Ok(())
+    /// Its alarm waits by itself, without a thread.
+    fn audit(&self, idle: &mut AllIdle<'_, S>) -> Result<(), Finding> {
+        if wrong!(NobodyShowsAnAlarm) {
+            return Ok(());
+        }
+        idle.look_at_a_timer(&self.family.member.timer)
     }
     fn describe(&self, out: &mut StallReport) {
         // A report that is full has no room to say so.

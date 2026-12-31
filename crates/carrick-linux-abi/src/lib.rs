@@ -38,6 +38,7 @@ mod file_system;
 pub mod frame;
 mod futex;
 mod gives;
+mod itimer;
 mod machine;
 mod mapping;
 #[cfg(carrick_planted)]
@@ -52,6 +53,7 @@ mod records;
 mod rseq;
 mod script;
 mod signal;
+mod signalfd;
 mod socket;
 mod stack;
 mod status;
@@ -92,6 +94,7 @@ pub use futex::{
     FutexOperation,
 };
 pub use gives::Gives;
+pub use itimer::{AlarmIn, AlarmLeft, Interval, IntervalTimer, ItimerVal};
 pub use machine::{Sysinfo, WholeMachine};
 pub use mapping::{
     Advice, InMemory, Length, MapFlags, MapKind, MapOffset, MapPlace, MapRights, MarkedVa,
@@ -115,6 +118,7 @@ pub use records::*;
 pub use rseq::{RseqArea, RseqAsks, RseqCpus, RseqLen, RseqPlace, RseqSequence, RseqSignature};
 pub use script::Script;
 pub use signal::{Does, MaskChange, Signal, SignalSet};
+pub use signalfd::{SignalFdFlags, SignalFdInfo, SignalFdOf, SignalFdPlace};
 pub use socket::{SocketFamily, SocketKind};
 pub use stack::{Aux, AuxKey, BEHIND, CpuCan, Ends, FirstStack};
 pub use status::{BadEnd, ChildDid, ExitCode, Status, WaitStatus};

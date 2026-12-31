@@ -88,6 +88,12 @@ std::thread_local! {
     static STACK_OF: RefCell<Vec<(*const Seat, KernelStack)>> = const { RefCell::new(Vec::new()) };
     /// Threads that have started, the oldest first, and the CPU that has started each. Each is a count on a [`Thread`].
     static STARTED: RefCell<VecDeque<(usize, NonNull<()>)>> = const { RefCell::new(VecDeque::new()) };
+    /// What every CPU's counter says. It goes on only when a scenario says so.
+    static NOW: Cell<Ticks> = const { Cell::new(Ticks(0)) };
+}
+/// It's so late at least, on every CPU. A second is one tick.
+pub fn it_is(now: Ticks) {
+    NOW.set(NOW.get().max(now))
 }
 /// Simulated `CpuHead::pending` wake bit and thread handle per CPU for `Cpu::wake`.
 struct WakeLines {
@@ -178,6 +184,7 @@ pub fn start_with<const SHIPS: bool>(frames: usize, kinds: Add<Loom<SHIPS>>) {
     STACK_OF.take();
     PAGES_OF.set([None; STACKS]);
     STARTED.take();
+    NOW.set(Ticks(0));
     HAVE_PAGES.store(false, Relaxed);
     // SAFETY: the last order is over, and nobody uses its RAM any more.
     unsafe { RAM.at().write_bytes(0, USED.swap(0, Relaxed) * PAGE) };
@@ -218,7 +225,6 @@ pub fn start_with<const SHIPS: bool>(frames: usize, kinds: Add<Loom<SHIPS>>) {
             checks: None,
         }
     };
-    // Nobody here asks what time it is.
     let times = Times {
         hz: NonZeroU64::MIN,
         wall: WALL.all(),
@@ -803,7 +809,7 @@ unsafe impl Arch for Cpu {
         &HEADS[HERE.with(Cell::get)]
     }
     fn now() -> Ticks {
-        Ticks(0)
+        NOW.get()
     }
     fn alarm(_: Option<Ticks>) {
         unreachable!("nobody waits for a time here")

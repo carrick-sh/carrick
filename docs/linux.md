@@ -167,6 +167,10 @@ These work, within the limits that are named, and on both CPUs unless it says ot
 
 - **`eventfd2`:** All of the number and its three flags, for `read`, `readv`, `write`, `writev`, `poll`, `ppoll`, `select`, `pselect6`, `dup`, `fcntl`, `lseek`, `pread64` and `close`. A `write` has to bring exactly 8 bytes, and more than that is EINVAL too, which eventfd(2) doesn't say. In a `writev` each piece is such a write of its own. ENOSYS, and counted, for what nobody has asked real Linux yet: `fstat`, `fstatfs`, `fadvise64` and `FIONREAD`.
 
+- **`signalfd`, only on x86-64:** The same as `signalfd4` without a flag.
+
+- **`signalfd4`:** All of it, for `read`, `readv`, `poll`, `ppoll`, `select`, `dup`, `fcntl` and `close`. Whoever reads or polls there gets the signals of its own thread and process, whoever has made the descriptor. What waits is read lowest number first, as `rt_sigtimedwait` takes it. A signal that is read into a place without memory is gone. A `write` is EINVAL. ENOSYS, and counted, for what nobody has asked real Linux yet: `fstat`, `fstatfs`, `fadvise64` and `FIONREAD`. A child's signal says 0 for its times, as in a handler.
+
 - **`socket`:** There are no sockets yet, so every family is EAFNOSUPPORT. As on Linux, an unknown flag comes before that, and is EINVAL. So is a type that there isn't, if the family has a number below 46, which Linux could know.
 
 - **`getpeername`:** All that there is to say without sockets: EBADF if the number isn't open, or if it was opened with `O_PATH`, and ENOTSOCK for anything else.
@@ -269,6 +273,12 @@ These work, within the limits that are named, and on both CPUs unless it says ot
 
 - **`clock_nanosleep`:** By the wall clock, the monotonic one, the one since the machine began, and by atomic time. By the raw clock, a coarse one or the one for a thread's work it's EOPNOTSUPP, as on Linux. By the clock of a process's work, or of another thread's, it's ENOSYS. The two alarm clocks are EPERM. Linux says so to whoever hasn't got `CAP_WAKE_ALARM`, as in Docker, if the machine has a clock that can wake it.
 
+- **`alarm`, only on x86-64:** All of it. It sets the same timer as `setitimer` with `ITIMER_REAL`, as on Linux.
+
+- **`getitimer`:** All of it, as far as there are timers: nobody can set `ITIMER_VIRTUAL` or `ITIMER_PROF`, so it says that they are off.
+
+- **`setitimer`:** `ITIMER_REAL`, and SIGALRM comes. The timer goes on through `execve`, and a child hasn't got it. One that comes again and again stands still once it has rung. It goes on once somebody takes the process's SIGALRM from where it waits: a handler, `rt_sigtimedwait`, a `read` of a signalfd *(record: `signalfd_alarm`)*, or a thread that lets it through although it's ignored. If it was ignored as it came, or `sigaction` has thrown it away, there is nothing to take, and the timer stands still. It goes on in its old beat, without the times that have gone by, as on Linux *(record: `getitimer_again`)*. One case is different, as far as we know: if another thread lets an ignored SIGALRM go by, because the one that held it back no longer takes it, the timer stands still. `ITIMER_VIRTUAL` and `ITIMER_PROF` go by the time that a process has worked. To stop one works, and to set one is ENOSYS, and counted.
+
 - **`restart_syscall`:** EINTR, which Linux says to whoever calls it without a reason.
 
 - **`execve`:** Any thread may call it. All others are gone then, and the new program has the process's number. It goes the same way to a file as `open`. A folder, or a file that nobody may run, is EACCES, and so is a script or a program whose interpreter is one. ENOEXEC for a file that couldn't be started either. An interpreter that is too short for a program is EIO, and one that is no program for this CPU ELIBBAD. Up to five scripts can run each other. As many arguments fit as on Linux: a quarter of the stack limit, so 2 MiB if nobody has changed that.
@@ -344,6 +354,7 @@ A handler that runs ends the wait, and its action says what the program hears:
 | `read`, `readv` from a pipe or the program's input | It's made once more | EINTR |
 | `write`, `writev` to a pipe or to an output | It's made once more | EINTR |
 | `read` and `write` of an eventfd | It's made once more | EINTR |
+| `read` of a signalfd, for a signal that isn't in its set | It's made once more | EINTR |
 | `wait4`, `waitid` | It's made once more | EINTR |
 | `poll`, `ppoll`, `select`, `pselect6` | EINTR | EINTR |
 | `rt_sigsuspend`, `pause` | EINTR | EINTR |
@@ -1052,7 +1063,8 @@ Nobody has chosen these for good. Don't rely on them.
   Its handler hears who has sent it. Stopping is not there yet. How long a
   child has run is 0 in the `siginfo_t` of its SIGCHLD.
 
-- **Time.** A program can ask what time it is and how long it has worked, and it can sleep. There are no
-  timers that send a signal.
+- **Time.** A program can ask what time it is and how long it has worked, and it can sleep. The
+  timer of `alarm` sends it SIGALRM. There are no others: not by the time that it has worked, no `timer_create`,
+  and no `timerfd`.
 
 - **The network, and terminals.**

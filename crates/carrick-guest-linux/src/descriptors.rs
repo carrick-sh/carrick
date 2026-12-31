@@ -8,6 +8,7 @@
 use super::{
     counter::{Counter, Seen},
     fewer_in_the_model,
+    news::Watches,
     node::{Place, Shown},
     pipe::{PipeId, Reading, Writing},
     signal, tests_beside, wrong,
@@ -54,6 +55,8 @@ pub(crate) enum What<S: Sys> {
     Writing(Writing<S>),
     /// eventfd(2).
     Counter(Counter<S>),
+    /// signalfd(2). It has only a set: the signals are those of whoever reads.
+    Signals(Watches<S>),
     /// A file in a tree (image or made-up), and its read state.
     File(Place<S>, Reads<S>),
     /// The same for a list of its names. Whoever lists has this place until the names are copied, and whoever seeks waits for that, as
@@ -110,7 +113,8 @@ impl<S: Sys> Pooled for OpenFile<S> {
     /// A stream has a last of its own.
     fn last(&mut self, at: &mut At<'_, Drain>) {
         match &self.what {
-            What::Null(_) | What::Input(_) | What::Output(_) | What::Counter(_) => {}
+            What::Null(_) | What::Input(_) | What::Output(_) => {}
+            What::Counter(_) | What::Signals(_) => {}
             What::File(..) | What::Folder(..) | What::Place(_) => {}
             What::Reading(end) => end.close(at),
             What::Writing(end) => end.close(at),
@@ -192,10 +196,10 @@ impl<S: Sys> OpenFile<S> {
             | What::Folder(place, _)
             | What::Place(place)
             | What::Null(Some(place)) => return Err(NoInfo::Of(place)),
-            What::Counter(_) => return Err(NoInfo::NobodyKnows),
+            What::Counter(_) | What::Signals(_) => return Err(NoInfo::NobodyKnows),
         })
     }
-    /// What poll(2) finds now, whether or not anybody has asked for it.
+    /// What poll(2) finds now, whether or not anybody has asked for it. What a signalfd shows goes by who asks, so its own file says that.
     pub(crate) fn found<H: Level>(&self, at: &mut At<'_, H>) -> PollEvents {
         match &self.what {
             // Whoever reads or writes there never waits.
@@ -209,6 +213,7 @@ impl<S: Sys> OpenFile<S> {
             What::Reading(end) => end.look(at),
             What::Writing(end) => end.look(at),
             What::Counter(counter) => found_of(counter.look(at)),
+            What::Signals(_) => PollEvents::NONE,
         }
     }
 }

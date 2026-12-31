@@ -8,7 +8,7 @@ pub const PROGRAM: Program = Program::manual(
             ..Facts::of(Case::plain("getitimer"))
         },
         Facts {
-            due: Due::With(Slice(5)),
+            due: Due::AlreadyIn(Slice(5)),
             otherwise_on_arm64: Some("it asks for calls that only x86-64 has"),
             ..Facts::of(Case {
                 name: "getitimer-alarm",
@@ -37,7 +37,7 @@ pub const PROGRAM: Program = Program::manual(
         // signal; for the ignored case a slow machine can only miss a late wrong signal, never
         // invent one.
         Facts {
-            due: Due::With(Slice(5)),
+            due: Due::AlreadyIn(Slice(5)),
             ..Facts::of(Case {
                 name: "getitimer-late",
                 args: &["late"],

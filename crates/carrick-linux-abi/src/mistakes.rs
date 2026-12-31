@@ -2,6 +2,10 @@
 carrick_wire::mistakes! {
     /// A program adds 2^64 - 1 to an eventfd's number, and doesn't hear that nobody can.
     AllOnesCanBeAdded => ["carrick-linux-abi what_is_in_an_eventfd" says "all ones"];
+    /// `signalfd4` takes a flag that nobody has given a meaning.
+    SignalfdTakesAnyFlag => ["carrick-linux-abi what_signalfd4_takes" says "0x1"];
+    /// A signal comes from `sigqueue`, and whoever reads it from a signalfd doesn't hear its value.
+    ASignalfdForgetsTheValue => ["carrick-linux-abi what_a_signalfd_says" says "SIGUSR1, -60"];
     /// `eventfd2` takes a flag that nobody has given a meaning.
     EventfdTakesAnyFlag => ["carrick-linux-abi what_eventfd2_takes" says "0x2"];
     /// A container's program begins at the root, whatever the image says.
@@ -49,6 +53,13 @@ carrick_wire::mistakes! {
     /// A program may ask for a time with a second or more in its nanoseconds, and gets a longer one.
     ASecondOfNanoseconds => ["carrick-linux-abi a_time_has_less_than_a_second_of_nanoseconds"
         says "0 s, 1000000000 ns"];
+    /// The same for a timer, which has microseconds.
+    ASecondOfMicroseconds => ["carrick-linux-abi a_timer_has_less_than_a_second_of_microseconds"
+        says "[0, 0, 5, 1000000]"];
+    /// A timer's number has something in the upper half of the register, where Linux doesn't look. The program hears EINVAL.
+    ATimersNumberIsAWholeRegister => ["carrick-linux-abi only_the_low_half_names_a_timer" says "0x100000000"];
+    /// Less than half a second is left of an alarm, and `alarm` says that there was none.
+    NothingIsLeftOfHalfASecond => ["carrick-linux-abi alarm_answers_in_whole_seconds" says "1 ms"];
     /// Each negative number is the clock of some process. So a program hears that nobody has written it, and there is no such clock.
     AnyNegativeNumberIsAClock => ["carrick-linux-abi a_number_is_a_clock_or_isnt" says "clock 0xfffffffb"];
     /// A program sleeps until the clock shows a time. It sleeps for that long instead.

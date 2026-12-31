@@ -707,7 +707,7 @@ fn silences(call: Call, args: [u64; 3]) -> bool {
         // It has no heap to lose. And without flags, which are never passed here, nothing is mapped.
         Call::Brk | Call::Mmap => false,
         // There is nobody else to add something, so a `read` of it could wait for ever, and a `write` too.
-        Call::Eventfd | Call::Eventfd2 => true,
+        Call::Eventfd | Call::Eventfd2 | Call::Signalfd | Call::Signalfd4 => true,
         // Nobody gives them a time here, so one that finds nothing would sleep for ever.
         Call::Select | Call::Pselect6 => true,
         // They change nothing that the program needs: 0 is the null device, so `read` brings no bytes.
@@ -794,6 +794,11 @@ fn silences(call: Call, args: [u64; 3]) -> bool {
         Call::Rseq => IMAGE.contains(&args[0]) || STACK.contains(&args[0]),
         // It writes four numbers there.
         Call::Times => IMAGE.contains(&args[0]) || STACK.contains(&args[0]),
+        // They write what is left of a timer, one to its second argument and the other to its third.
+        Call::Getitimer => IMAGE.contains(&args[1]) || STACK.contains(&args[1]),
+        Call::Setitimer => IMAGE.contains(&args[2]) || STACK.contains(&args[2]),
+        // The signal does nothing to process 1. It may end a child, like any other signal, and the parent goes on.
+        Call::Alarm => false,
         // The length of the set is a fourth argument. It passes three, so it's refused before it waits or writes.
         Call::RtSigtimedwait => false,
         // They only read. And no signal that it could send itself does anything to process 1.
@@ -805,13 +810,8 @@ fn silences(call: Call, args: [u64; 3]) -> bool {
         | Call::EpollWait
         | Call::EpollPwait
         | Call::EpollPwait2
-        | Call::Signalfd
-        | Call::Signalfd4
         | Call::PidfdOpen
         | Call::PidfdSendSignal
-        | Call::Alarm
-        | Call::Setitimer
-        | Call::Getitimer
         | Call::TimerfdCreate
         | Call::TimerfdSettime
         | Call::TimerfdGettime => {
@@ -855,6 +855,8 @@ fn no_random_call_silences_its_program() {
     assert!(silences(Call::Sigaltstack, [0, (1 << 47) - 0x100, 0]));
     // A run has met this one too: four of its arguments were there.
     assert!(silences(Call::Times, [0x7fff_ffff_de2b, 0, 0]));
+    assert!(silences(Call::Getitimer, [0, 0x7fff_ffff_de2b, 0]));
+    assert!(silences(Call::Setitimer, [0, 0, 0x7fff_ffff_de2b]));
     assert!(
         !silences(Call::Times, [0x80_0000, 0, 0]),
         "it needs none of that"

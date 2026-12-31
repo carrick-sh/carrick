@@ -106,6 +106,8 @@ fn a_call_that_is_off_is_no_gap() {
 fn a_call_that_works_is_no_gap() {
     alone("a_call_that_works_is_no_gap", || {
         let mut host = boot_linux(2);
+        // `alarm` gets 2^32 seconds, and its process ends. The CPU still has that time set, and nobody may wait for it.
+        host.stop_the_clock();
         let end = Step::Call([x86_64::SYS_EXIT_GROUP.into(), 0, 0]);
         // `exit_group` is in every program anyway. And `pause` would sleep for ever, because no handler comes: that it works says
         // `cuts::only_a_handler_ends_a_sleep` in `fake_linux.rs`.

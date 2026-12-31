@@ -113,6 +113,10 @@ mod marked;
 #[cfg(test)]
 mod memory;
 #[cfg(test)]
+#[path = "../../../carrick-guest-linux/src/news.rs"]
+#[expect(dead_code, reason = "no scenario watches for a signal")]
+mod news;
+#[cfg(test)]
 mod picks;
 #[cfg(test)]
 mod pieces;
@@ -166,7 +170,7 @@ mod worked;
 #[cfg(test)]
 use {
     instead::{fewer_in_the_model, tests_beside, wrong},
-    linux_family::Remains,
+    linux_family::{Member, Remains},
 };
 /// How long a program's first stack is. No order depends on it.
 #[cfg(test)]
