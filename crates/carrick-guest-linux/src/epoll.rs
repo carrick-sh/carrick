@@ -10,8 +10,9 @@ use crate::{
     CpuOf, LengthOf, LinuxRegs, Place, PlaceOrNull,
     args::{NotCopied, NotYet, RoomForEvents, not_copied},
     arguments,
+    counter::{Counter, ToSee},
     descriptors::{OpenFile, What},
-    files,
+    eventfd, files,
     linux::{Early, LinuxThread},
     pipe::Side,
     polls::{HowLong, InAStop, One, Rounds, Slept, Waits, in_rounds, rests},
@@ -25,6 +26,7 @@ use carrick_kernel::{
         Onlookers, Saw, There, Way,
     },
     pipe::{Counts, Seen},
+    shown::{Shown, Wants},
 };
 use carrick_linux_abi::{
     Access, Answer, CloseOnExec, Cpu, EpollAsks, EpollChange, EpollEvents, EpollFlags, EpollSize,
@@ -52,9 +54,46 @@ pub(crate) struct Its {
 }
 /// What is watched.
 pub(crate) struct Watched<S: Sys> {
-    side: Side<S>,
+    behind: Behind<S>,
     /// `EPOLLEXCLUSIVE`. Nobody can change what is asked for it.
     exclusive: bool,
+}
+/// What an entry holds of a file. It keeps none open.
+enum Behind<S: Sys> {
+    /// One end of a pipe. It has one gate for all that its side sees.
+    Pipe(Side<S>),
+    /// An eventfd. It has a gate for whoever reads, and one for whoever writes.
+    Counter(Ref<Counter<S>>),
+}
+/// Which of an eventfd's gates that is.
+fn side_of(gate: Nth) -> ToSee {
+    match gate {
+        Nth::First => ToSee::Something,
+        Nth::Second => ToSee::Room,
+    }
+}
+/// The places of an entry. It uses those of its own sort.
+pub(crate) struct Places<S: Sys> {
+    pipe: Node<Seen, ObjectL, S>,
+    first: Node<Shown<There>, ObjectL, S>,
+    second: Node<Shown<There>, ObjectL, S>,
+}
+impl<S: Sys> Default for Places<S> {
+    fn default() -> Self {
+        Places {
+            pipe: Node::default(),
+            first: Node::default(),
+            second: Node::default(),
+        }
+    }
+}
+impl<S: Sys> Places<S> {
+    fn nth(&self, gate: Nth) -> &Node<Shown<There>, ObjectL, S> {
+        match gate {
+            Nth::First => &self.first,
+            Nth::Second => &self.second,
+        }
+    }
 }
 impl<S: Sys> Kind<S> for Sets {
     type Key = Key;
@@ -63,38 +102,80 @@ impl<S: Sys> Kind<S> for Sets {
     type Thing = Watched<S>;
 }
 impl<S: Sys> lookout::Thing<Sets, S> for Watched<S> {
-    type Places = Node<Seen, ObjectL, S>;
+    type Places = Places<S>;
+    /// At an eventfd's gate there is only one thing that can count.
     type Counts = Counts;
     fn counts(&self, gate: Nth, signs: PollEvents) -> Option<Counts> {
-        match gate {
-            Nth::First => self.side.counts(signs),
-            Nth::Second => None,
+        match (&self.behind, gate) {
+            (Behind::Pipe(side), Nth::First) => side.counts(signs),
+            (Behind::Pipe(_), Nth::Second) => None,
+            (Behind::Counter(_), gate) => {
+                let sign = eventfd::sign(side_of(gate));
+                let counts = signs.has(sign) || wrong!(WhatNobodyAskedForIsLookedAt);
+                counts.then_some(Counts::All)
+            }
         }
     }
-    fn looks(&self, _: Nth, at: &mut At<'_, WatchL>, counts: Counts) -> Saw<PollEvents> {
-        self.side.looks(at, counts)
+    fn looks(&self, gate: Nth, at: &mut At<'_, WatchL>, counts: Counts) -> Saw<PollEvents> {
+        match &self.behind {
+            Behind::Pipe(side) => side.looks(at, counts),
+            Behind::Counter(counter) => {
+                let of = side_of(gate);
+                let sight = counter.looks(at, of);
+                let signs = match sight.there {
+                    There::Something => PollEvents::NONE.with(eventfd::sign(of)),
+                    There::Nothing => PollEvents::NONE,
+                };
+                Saw { sight, signs }
+            }
+        }
     }
     fn enrols(
         entry: &Ref<Entry<Sets, S>>,
-        _: Nth,
+        gate: Nth,
         at: &mut At<'_, WatchL>,
         counts: Counts,
-        awaits: Awaits,
+        until: Awaits,
     ) {
-        fn node<S: Sys>(entry: &Entry<Sets, S>) -> &Node<Seen, ObjectL, S> {
-            &entry.places
+        type E<S> = Entry<Sets, S>;
+        fn pipe<S: Sys>(entry: &E<S>) -> &Node<Seen, ObjectL, S> {
+            &entry.places.pipe
         }
-        (entry.thing.side).enrol::<Entry<Sets, S>>(at, entry, node, (counts, awaits))
+        fn first<S: Sys>(entry: &E<S>) -> &Node<Shown<There>, ObjectL, S> {
+            entry.places.nth(Nth::First)
+        }
+        fn second<S: Sys>(entry: &E<S>) -> &Node<Shown<There>, ObjectL, S> {
+            entry.places.nth(Nth::Second)
+        }
+        match &entry.thing.behind {
+            Behind::Pipe(side) => side.enrol::<E<S>>(at, entry, pipe, (counts, until)),
+            Behind::Counter(counter) => {
+                let counts = There::Something;
+                let wants = Wants { counts, until };
+                let at_a_gate = match gate {
+                    Nth::First => first,
+                    Nth::Second => second,
+                };
+                (counter.watching(side_of(gate))).enrol::<_, E<S>>(at, entry, at_a_gate, wants)
+            }
+        }
     }
     fn withdraws(entry: &Entry<Sets, S>, gate: Nth, at: &mut At<'_, WatchL>) {
-        if gate == Nth::First {
-            entry.thing.side.withdraw(at, &entry.places)
+        match (&entry.thing.behind, gate) {
+            (Behind::Pipe(side), Nth::First) => side.withdraw(at, &entry.places.pipe),
+            (Behind::Pipe(_), Nth::Second) => {}
+            (Behind::Counter(counter), gate) => {
+                (counter.watching(side_of(gate))).withdraw(at, entry.places.nth(gate))
+            }
         }
     }
     fn audits(entry: &Entry<Sets, S>, gate: Nth, idle: &mut AllIdle<'_, S>) -> Result<(), Finding> {
-        match gate {
-            Nth::First => entry.thing.side.audit(idle, &entry.places),
-            Nth::Second => Ok(()),
+        match (&entry.thing.behind, gate) {
+            (Behind::Pipe(side), Nth::First) => side.audit(idle, &entry.places.pipe),
+            (Behind::Pipe(_), Nth::Second) => Ok(()),
+            (Behind::Counter(counter), gate) => {
+                (counter.watching(side_of(gate))).audit(idle, entry.places.nth(gate))
+            }
         }
     }
 }
@@ -237,7 +318,7 @@ where
     let set = open.get(&mut cx.at, args.set.read()?)?;
     let fd = args.file.read()?;
     let file = open.get(&mut cx.at, fd)?;
-    let side = watchable(&file)?;
+    let behind = watchable(&file)?;
     let What::Set(Set(of)) = set.what() else {
         return Err(Errno::EINVAL.into());
     };
@@ -249,7 +330,7 @@ where
         Some(event) => Some((event.events().asks(change)?, event.data())),
         None => None,
     };
-    let side = side?;
+    let behind = behind?;
     let by = if change == EpollChange::Add {
         Some(file.watchers().or_new(&mut cx.at, &me.process.linux.sets)?)
     } else {
@@ -262,7 +343,7 @@ where
         None => Ok(turn.removes(at, key)?),
         Some((asks, data)) if change == EpollChange::Add => {
             let exclusive = asks.exclusive;
-            let watched = Watched { side, exclusive };
+            let watched = Watched { behind, exclusive };
             let added = turn.adds(at, key, (watched, &by), asked_for(asks, data));
             Ok(added.map(drop)?)
         }
@@ -304,12 +385,12 @@ impl From<NotAdded> for Early {
 }
 /// What an entry holds of a file. The first error comes at once: nobody can watch that. The second one comes when all else is right, because nobody
 /// has written yet how to watch it.
-fn watchable<S: Sys>(file: &OpenFile<S>) -> Result<Result<Side<S>, Early>, Errno> {
+fn watchable<S: Sys>(file: &OpenFile<S>) -> Result<Result<Behind<S>, Early>, Errno> {
     match file.what() {
-        What::Reading(end) => Ok(Ok(end.side())),
-        What::Writing(end) => Ok(Ok(end.side())),
-        What::Counter(_)
-        | What::Somebody(_)
+        What::Reading(end) => Ok(Ok(Behind::Pipe(end.side()))),
+        What::Writing(end) => Ok(Ok(Behind::Pipe(end.side()))),
+        What::Counter(counter) => Ok(Ok(Behind::Counter(counter.clone()))),
+        What::Somebody(_)
         | What::Signals(_)
         | What::Timer(_)
         | What::Set(_)

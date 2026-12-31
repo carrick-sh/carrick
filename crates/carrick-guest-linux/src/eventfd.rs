@@ -56,8 +56,9 @@ fn new<S: Sys>(
     } else {
         Gives::All
     };
-    let counter = What::Counter(Counter::new(first.into(), gives));
     let linux = me.process.linux;
+    let counter = Counter::new(&mut cx.at, &linux.counters, first.into(), gives)?;
+    let counter = What::Counter(counter);
     let file = Ref::new(
         &mut cx.at,
         &linux.files,
@@ -152,6 +153,13 @@ pub(crate) fn writev<S: Sys>(
     Ok(done)
 }
 
+/// How poll(2) calls it if this can be seen.
+pub(crate) fn sign(of: ToSee) -> PollEvent {
+    match of {
+        ToSee::Something => PollEvent::IN,
+        ToSee::Room => PollEvent::OUT,
+    }
+}
 /// What has to come for whoever counts these. `None` if nothing of it ever does.
 pub(crate) fn to_see(counts: PollEvents) -> Option<ToSee> {
     match (counts.has(PollEvent::IN), counts.has(PollEvent::OUT)) {

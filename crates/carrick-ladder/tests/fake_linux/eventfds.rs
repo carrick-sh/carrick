@@ -6,11 +6,11 @@ use super::cuts::{SORTS, USR1, number};
 use super::polls::{NOTHING, Which};
 use super::*;
 
-const EVENTFD2: u64 = 290;
+pub(super) const EVENTFD2: u64 = 290;
 /// The first free descriptor.
 const ONE: u32 = 3;
 /// The largest number that anybody can have there.
-const MOST: u64 = u64::MAX - 1;
+pub(super) const MOST: u64 = u64::MAX - 1;
 
 /// It has these two alone, and none for normal data, as a pipe has.
 const SOMETHING: u64 = 1;

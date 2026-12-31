@@ -59,7 +59,7 @@ pub(crate) enum What<S: Sys> {
     Reading(Reading<S>),
     Writing(Writing<S>),
     /// eventfd(2).
-    Counter(Counter<S>),
+    Counter(Ref<Counter<S>>),
     /// timerfd_create(2). A clock has the timer too, and may still call as the file goes.
     Timer(Ref<Bell<S>>),
     /// epoll(7): a set of other files.
