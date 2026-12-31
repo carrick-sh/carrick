@@ -10,7 +10,7 @@
 //! of its cases alone too: [`new_cases`]. Else chance would say whether that one is red, or somebody else's a week later.
 use crate::{
     early::{Image, RUN_ALREADY, SLICES},
-    facts::{self, Stumbles},
+    facts::{self, Slice, Stumbles},
     part::Part,
     plant::{How, Ran},
     programs::{Case, Form, MANUALS, TargetArch, slice_2, unfinished},
@@ -57,7 +57,7 @@ enum Names {
     /// Always a [`Spot`], because chance says where this test stumbles first, and so what it says.
     APlace,
 }
-const BY_CASE: [ByCase; 5] = [
+const BY_CASE: [ByCase; 9] = [
     ByCase {
         test: "carrick-ladder programs_from_the_manuals",
         cases: from_the_manuals,
@@ -72,14 +72,38 @@ const BY_CASE: [ByCase; 5] = [
     },
     ByCase {
         test: "carrick-ladder memory_may_run_out_anywhere",
-        cases: stumble,
+        cases: |arch| Share::First.of(stumble(arch)),
+        names: Names::APlace,
+        tries: Tries::Some,
+    },
+    ByCase {
+        test: "carrick-ladder memory_may_run_out_anywhere_in_slice_4",
+        cases: |arch| Share::Slice4.of(stumble(arch)),
+        names: Names::APlace,
+        tries: Tries::Some,
+    },
+    ByCase {
+        test: "carrick-ladder memory_may_run_out_anywhere_since_slice_5",
+        cases: |arch| Share::Since5.of(stumble(arch)),
         names: Names::APlace,
         tries: Tries::Some,
     },
     ByCase {
         test: "carrick-ladder every_wait_may_take_a_while",
-        cases: stumble,
+        cases: |arch| Share::First.of(stumble(arch)),
         // In its first run every wait takes a while, and there each of its mistakes shows.
+        names: Names::ACase,
+        tries: Tries::Some,
+    },
+    ByCase {
+        test: "carrick-ladder every_wait_may_take_a_while_in_slice_4",
+        cases: |arch| Share::Slice4.of(stumble(arch)),
+        names: Names::ACase,
+        tries: Tries::Some,
+    },
+    ByCase {
+        test: "carrick-ladder every_wait_may_take_a_while_since_slice_5",
+        cases: |arch| Share::Since5.of(stumble(arch)),
         names: Names::ACase,
         tries: Tries::Some,
     },
@@ -153,6 +177,41 @@ pub fn stumble(arch: TargetArch) -> Vec<&'static Case> {
     let later = already_in(arch, |image| image == Image::Small);
     slice_2(arch).chain(later).filter(its).collect()
 }
+/// Which of the programs a test has that goes through a sample of the places of all of them. One such test for all programs ran into its
+/// limit on a Mac, where they run one after another (#5805). So three tests share them, by the slice that a program came with.
+///
+/// If the last one grows too long, its slices are parted again. A program moves only if its facts change, and then
+/// [`never_run`] names each mistake whose list has the old test.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Share {
+    /// Whatever came before slice 4, and the first programs. Also each case that the night tries in parts, whatever its slice: the night
+    /// asks the tests of this share for it.
+    First,
+    Slice4,
+    /// Whatever came with slice 5 or comes later.
+    Since5,
+}
+impl Share {
+    /// The share of the case of that name.
+    pub fn with(name: &str) -> Share {
+        let its = facts::cases().find(|its| its.case.name == name);
+        // The first programs have no facts.
+        let Some(its) = its else {
+            return Share::First;
+        };
+        let is_long = matches!(its.stumbles, Stumbles::InParts(_));
+        match its.due.slice() {
+            Some(slice) if slice >= Slice(5) && !is_long => Share::Since5,
+            Some(Slice(4)) if !is_long => Share::Slice4,
+            _ => Share::First,
+        }
+    }
+    fn of(self, mut cases: Vec<&'static Case>) -> Vec<&'static Case> {
+        let is_lost = |case: &Case| case.name == "poll" && wrong!(AProgramIsInNoShare);
+        cases.retain(|case| Share::with(case.name) == self && !is_lost(case));
+        cases
+    }
+}
 
 /// The cases of these programs that stumble nowhere in a pull request. Most of them wait for a later slice.
 pub fn waits(programs: &[&str], arch: TargetArch) -> Vec<&'static str> {
@@ -206,7 +265,10 @@ fn alone_too(test: &str, new: &[&str], arch: TargetArch) -> Vec<&'static Case> {
         }
         !is_long
     });
-    if cases.len() > TOO_MANY {
+    // Several tests share all cases, and this is about what they have together.
+    let mut together = by.map_or(Vec::new(), |_| stumble(arch));
+    together.retain(|case| new.contains(&case.program) && !long.contains(&case.name));
+    if together.len() > TOO_MANY && !cases.is_empty() {
         println!(
             "{LEFT_OUT}most places of {} new cases, because each of them alone would take too long. Chance says where they stumble",
             cases.len()
@@ -219,6 +281,12 @@ fn alone_too(test: &str, new: &[&str], arch: TargetArch) -> Vec<&'static Case> {
 pub fn who_tries_some() -> impl Iterator<Item = &'static str> {
     let some = BY_CASE.iter().filter(|by| by.tries == Tries::Some);
     some.map(|by| by.test)
+}
+/// Those of them that have one of these cases.
+pub fn who_tries_some_of(cases: &[&str], arch: TargetArch) -> Vec<&'static str> {
+    let has = |by: &&ByCase| (by.cases)(arch).iter().any(|its| cases.contains(&its.name));
+    let some = BY_CASE.iter().filter(|by| by.tries == Tries::Some);
+    some.filter(has).map(|by| by.test).collect()
 }
 /// A case of a new program, and a test that tries it alone at each of its places.
 #[derive(Clone, Copy)]
@@ -561,6 +629,7 @@ mod tests {
             cases.iter().map(|case| case.name).collect()
         };
         const STUMBLES: &str = "carrick-ladder memory_may_run_out_anywhere";
+        const IN_SLICE_4: &str = "carrick-ladder memory_may_run_out_anywhere_in_slice_4";
         // Carrick can't run `cpu_limit` yet, so it stumbles nowhere.
         let new = ["forks_like_glibc", "cpu_limit", "no_program"];
         let both = ["forks_like_glibc", "forks_like_glibc-shared"];
@@ -570,7 +639,7 @@ mod tests {
             "chance decides about a new one"
         );
         assert_eq!(
-            names(STUMBLES, &["descriptors_beside"]),
+            names(IN_SLICE_4, &["descriptors_beside"]),
             ["descriptors_beside-exec"],
             "a long one would run into the limit"
         );
@@ -578,7 +647,9 @@ mod tests {
         assert_eq!(names(MANUAL, &new), [""; 0]);
         assert_eq!(names("carrick-ladder thousand", &new), [""; 0]);
         let every: Vec<_> = facts::programs().map(|program| program.spec.name).collect();
-        assert_eq!(names(STUMBLES, &every), [""; 0], "that would take an hour");
+        for test in who_tries_some() {
+            assert_eq!(names(test, &every), [""; 0], "that would take an hour")
+        }
     }
 
     #[test]
@@ -601,7 +672,6 @@ mod tests {
             let its: Vec<_> = its.map(|(_, case)| *case).collect();
             let alone = alone_too(test, &new, TargetArch::X86_64);
             let alone: Vec<_> = alone.iter().map(|case| case.name).collect();
-            assert!(!alone.is_empty(), "{test} has some");
             assert_eq!(its, alone, "all of {test}'s")
         }
         whole.sort();
@@ -662,6 +732,29 @@ mod tests {
         let all = without_those_that_wait(two.collect(), &["heirs"]);
         let names: Vec<_> = all.iter().map(|case| case.name).collect();
         assert_eq!(names, ["heirs"], "a case that still misses a call stumbles")
+    }
+
+    #[test]
+    fn each_program_is_in_one_share() {
+        for arch in [TargetArch::X86_64, TargetArch::Aarch64] {
+            let names = |cases: Vec<&'static Case>| {
+                let mut names: Vec<_> = cases.iter().map(|case| case.name).collect();
+                names.sort_unstable();
+                names
+            };
+            let all = names(stumble(arch));
+            for test in ["memory_may_run_out_anywhere", "every_wait_may_take_a_while"] {
+                let its = BY_CASE.iter().filter(|by| by.test.contains(test));
+                let each: Vec<_> = its.map(|by| (by.cases)(arch)).collect();
+                assert_eq!(each.len(), 3, "{test} has three parts");
+                assert!(each.iter().all(|its| !its.is_empty()), "a part has nothing");
+                assert_eq!(
+                    names(each.concat()),
+                    all,
+                    "a program is in no share, or in two"
+                )
+            }
+        }
     }
 
     #[test]
@@ -829,7 +922,10 @@ mod tests {
         const HERE: &[Witness] = &[
             by(STUMBLES, "again at Clone: nobody has said"),
             by(STUMBLES, "again from Fault on: nobody has said"),
-            by(STUMBLES, "last_word at Leaves: it still ran for"),
+            by(
+                "carrick-ladder memory_may_run_out_anywhere_in_slice_4",
+                "last_word at Leaves: it still ran for",
+            ),
             by(STUMBLES, OF_ALL),
             by(
                 "carrick-ladder thousand",

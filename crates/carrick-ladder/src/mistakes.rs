@@ -420,6 +420,8 @@ carrick_wire::mistakes! {
     WhatRunsAlreadyMayFail => ["carrick-ladder named::tests::a_later_case_waits" says "nobody runs it beside busy processes"];
     /// A case that still misses a call stumbles too, and no record says what is right for it there.
     WhoeverWaitsStumblesToo => ["carrick-ladder named::tests::whoever_waits_doesnt_stumble" says "a case that still misses a call stumbles"];
+    /// Three tests share the programs that stumble. None of them has this one.
+    AProgramIsInNoShare => ["carrick-ladder named::tests::each_program_is_in_one_share" says "a program is in no share, or in two"];
     /// The text says nothing of the cases that nobody can check yet.
     NobodySaysWhoWaits => ["carrick-ladder named::tests::a_later_case_waits" says "nobody hears of the later ones"];
     /// Nobody hears that a new test may notice nothing at all.

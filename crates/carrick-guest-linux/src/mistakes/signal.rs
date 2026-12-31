@@ -325,7 +325,7 @@ carrick_wire::mistakes! {
         "carrick-ladder handlers::a_handler_runs_at_every_way_out" says "handler ran",
         "carrick-ladder cuts::a_child_ends_and_its_parent_wakes" says "how the parent ended"];
     /// There is no memory for a handler's frame. The signal is lost, and the program goes on as if nobody had sent one.
-    NobodyHearsOfALostFrame => ["carrick-ladder memory_may_run_out_anywhere"
+    NobodyHearsOfALostFrame => ["carrick-ladder memory_may_run_out_anywhere_since_slice_5"
         says "abort at Tgkill: nobody has said that this may come of it"];
     /// A thread is killed while it waits for a frame's memory, and that ends its process as if there were none. A sibling's `execve` may have
     /// killed it, and then the new program ends.
