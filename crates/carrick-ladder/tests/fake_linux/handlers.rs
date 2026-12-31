@@ -2,6 +2,7 @@
 //! frame-setup OOM, termination during frame write, arbitrary stack pointers, single-copy
 //! `rt_sigreturn` against concurrent shared-memory mutation, unmasked `SIGKILL` protection,
 //! restarted syscall register preservation, and long non-waiting calls keeping their work.
+use super::in_line::A_FRAME;
 use super::threads::{FOURTH, NUMBER, THIRD};
 use super::*;
 
@@ -199,7 +200,8 @@ fn a_frame_runs_out_of_memory_anywhere() {
 
         let thief = [
             Step::Load(HERE),
-            Step::Call([TAKE, 0, 0]),
+            // Also what is spare in the heap for a frame. Whether there is any depends on how big the kernel's own objects are.
+            Step::Call([TAKE, 0, A_FRAME as u64]),
             Step::Load(THERE),
             Step::Call([GIVE, 0, 0]),
         ];

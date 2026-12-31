@@ -1,9 +1,10 @@
 //! The core's lookout on the fake CPU, without any personality: what a hold costs, memory that runs out, and who frees an entry. Where two CPUs
 //! meet there, `model/lookouts.rs` of the kernel tries all orders (`SLICE5.md`, 5.7).
+use carrick_arch::PAGE;
 use carrick_kernel::{
-    finishes,
+    AllIdle, Finding, finishes,
     lookout::{
-        After, Asked, Awaits, Entry, Grants, Kind, Leaves, Lookout, Lookouts, NotAdded, Nth, Saw,
+        After, Asked, Awaits, Entry, Kind, Lookout, Lookouts, NotAdded, Nth, Onlookers, Saw, Sight,
         There, Thing, Times, Turn,
     },
     shown::Rests,
@@ -13,10 +14,10 @@ use carrick_ladder::{
     fake_cpu::{Fake, Refuse, Setup},
     one_each::{OneEach, Place as Comes, own_errands},
 };
-use carrick_mem::{Ref, STEPS_IN_ONE_HOLD, Tally};
+use carrick_mem::{Ref, STEPS_IN_ONE_HOLD, TakeError, Tally};
 use carrick_sync::{At, Current, Gate, Node, ObjectL, SizeL, State, Top, WatchL};
 use carrick_wire::Count;
-use std::sync::LazyLock;
+use std::sync::{LazyLock, OnceLock};
 
 /// The smallest thing that there can be: a gate that says something or nothing.
 struct Toy {
@@ -29,9 +30,15 @@ impl State for Toy {
     type Got = ();
     const NAME: &'static str = "a thing of the test";
     fn ready(&self, _: &(), awaits: &Awaits) -> bool {
-        awaits.is_met(self.there, self.news)
+        awaits.is_met(self.sight())
     }
     fn take(&mut self, _: &(), _: &Awaits) {}
+}
+impl Toy {
+    fn sight(&self) -> Sight {
+        let Toy { there, news } = *self;
+        Sight { there, news }
+    }
 }
 type Its = &'static Gate<Toy, ObjectL, Fake>;
 fn nothing_there() -> Its {
@@ -52,31 +59,38 @@ struct One(Its);
 struct Place(Node<Toy, ObjectL, Fake>);
 impl Thing<Toys, Fake> for One {
     type Places = Place;
-    fn looks(&self, gate: Nth, at: &mut At<'_, WatchL>, _: u8) -> Option<Saw<u8>> {
-        let there = gate == Nth::First;
-        there.then_some(())?;
-        self.0.with(at, |toy, _| {
-            let saw = Saw {
-                signs: 1,
-                news: toy.news,
-            };
-            (toy.there == There::Something).then_some(saw)
-        })
+    type Counts = ();
+    fn counts(&self, gate: Nth, _: u8) -> Option<()> {
+        (gate == Nth::First).then_some(())
     }
-    fn enrols(entry: &Ref<Of>, gate: Nth, at: &mut At<'_, WatchL>, _: u8, awaits: Awaits) {
-        if gate == Nth::First {
-            (entry.thing.0).enrol(at, entry, |one: &Of| &one.places.0, awaits)
-        }
+    fn looks(&self, _: Nth, at: &mut At<'_, WatchL>, (): ()) -> Saw<u8> {
+        let sight = self.0.with(at, |toy, _| toy.sight());
+        Saw { sight, signs: 1 }
+    }
+    fn enrols(entry: &Ref<Of>, _: Nth, at: &mut At<'_, WatchL>, (): (), awaits: Awaits) {
+        (entry.thing.0).enrol(at, entry, |one: &Of| &one.places.0, awaits)
     }
     fn withdraws(entry: &Of, gate: Nth, at: &mut At<'_, WatchL>) {
         if gate == Nth::First {
             entry.thing.0.withdraw(at, &entry.places.0);
         }
     }
+    /// Nobody asks the idle check here.
+    fn audits(_: &Of, _: Nth, _: &mut AllIdle<'_, Fake>) -> Result<(), Finding> {
+        Ok(())
+    }
 }
+/// So many things may a container watch here. The tests with many need a few more than ten thousand.
+const MOST: usize = 10_001;
 type Of = Entry<Toys, Fake>;
 type All = Lookout<Toys, Fake>;
 
+/// Where all of them come from. Each test has a process and a machine of its own.
+fn from(at: &mut At<'_, Top>) -> &'static Lookouts<Toys, Fake> {
+    static FROM: OnceLock<Lookouts<Toys, Fake>> = OnceLock::new();
+    static RESTS: LazyLock<Rests<Fake>> = LazyLock::new(Rests::default);
+    FROM.get_or_init(|| Lookouts::new(at, &RESTS, MOST).expect("there is memory"))
+}
 /// The only CPU.
 struct Cx<'a, 'b> {
     at: &'a mut At<'b, Top>,
@@ -93,10 +107,13 @@ impl Cx<'_, '_> {
         })
     }
     fn lookout(&mut self) -> Ref<All> {
-        static FROM: LazyLock<Lookouts<Toys, Fake>> = LazyLock::new(|| Lookouts::new(&RESTS));
-        static RESTS: LazyLock<Rests<Fake>> = LazyLock::new(Rests::default);
         let by = Tally::new(self.at).expect("there is memory");
-        Lookout::new(self.at, &FROM, by).expect("there is memory")
+        self.lookout_of(by)
+    }
+    /// For the container with this tally.
+    fn lookout_of(&mut self, by: Ref<Tally<Fake>>) -> Ref<All> {
+        let from = from(self.at);
+        Lookout::new(self.at, from, by).expect("there is memory")
     }
     fn in_turn<R>(
         &mut self,
@@ -106,14 +123,27 @@ impl Cx<'_, '_> {
         Lookout::in_turn(of, self.at, self.me, f).expect("nobody is killed")
     }
     fn adds(&mut self, of: &Ref<All>, key: u32, its: Its) -> Result<Ref<Of>, NotAdded> {
+        let by = self.file()?;
+        self.adds_in(of, key, its, &by)
+    }
+    /// One that somebody may watch.
+    fn file(&mut self) -> Result<Ref<Onlookers<Toys, Fake>>, TakeError> {
+        let from = from(self.at);
+        Onlookers::new(self.at, from)
+    }
+    fn adds_in(
+        &mut self,
+        of: &Ref<All>,
+        key: u32,
+        its: Its,
+        by: &Ref<Onlookers<Toys, Fake>>,
+    ) -> Result<Ref<Of>, NotAdded> {
         let asked = Asked {
             counts: 1,
             data: key,
             after: After::Stays,
-            leaves: Leaves::WithItsThing,
-            grants: Grants::Looks,
         };
-        self.in_turn(of, |turn, at| turn.adds(at, key, One(its), asked))
+        self.in_turn(of, |turn, at| turn.adds(at, key, (One(its), by), asked))
     }
     /// How many a call with much room hears of.
     fn takes(&mut self, of: &Ref<All>) -> usize {
@@ -220,35 +250,82 @@ fn a_part_of_an_end_is_short_however_many_were_watched() {
         cx.drains()
     })
 }
+/// All the lookouts of a container watch so many things together, and one more is refused, before it takes any memory. Another container has
+/// its own, and there is room at once for another one if one goes.
+#[test]
+fn a_container_watches_so_many_things() {
+    once("a_container_watches_so_many_things", 64 << 20, |cx| {
+        let by = Tally::new(cx.at).expect("there is memory");
+        let [one, two] = [(); 2].map(|()| cx.lookout_of(by.clone()));
+        for key in 0..MOST as u32 {
+            let of = if key.is_multiple_of(2) { &one } else { &two };
+            drop(cx.adds(of, key, nothing_there()).expect("it may have them"))
+        }
+        cx.drains();
+        let asked_for = || Fake::counts()[Count::PieceOut as usize];
+        let file = cx.file().expect("there is memory");
+        let before = asked_for();
+        for of in [&one, &two] {
+            let more = cx.adds_in(of, u32::MAX, nothing_there(), &file);
+            assert!(matches!(more, Err(NotAdded::TooMany)), "one too many");
+        }
+        assert_eq!(asked_for(), before, "it took memory first");
+        let other = cx.lookout();
+        drop(
+            cx.adds(&other, 0, nothing_there())
+                .expect("another container"),
+        );
+        // Nothing drains between the two.
+        cx.in_turn(&one, |turn, at| turn.removes(at, 0))
+            .expect("it's there");
+        drop(
+            cx.adds(&two, 0, nothing_there())
+                .expect("there is room again"),
+        );
+        drop((by, file));
+        for of in [one, two, other] {
+            cx.ends(of)
+        }
+        cx.drains()
+    })
+}
 /// Whoever adds something hears that there is no memory, at each place where some is taken. Nothing has changed then.
+///
+/// Only a request for a frame can be refused, and the heap makes none while it has a spare piece. So this adds so many that the spare ones of
+/// each size run out, and each place has to ask.
 #[test]
 fn whoever_adds_may_find_no_memory() {
+    /// More than a page has of the smallest pieces.
+    const MANY: u32 = 2 * (PAGE / 64) as u32;
     once("whoever_adds_may_find_no_memory", 8 << 20, |cx| {
         let lookout = cx.lookout();
         let its = nothing_there();
         cx.comes(its);
-        let mut n = 0;
-        loop {
-            let before = out()[1];
-            let (added, refused) = Refuse::From(n).during(|| cx.adds(&lookout, 7, its));
-            match added {
-                Ok(entry) => {
-                    assert!(!refused, "it has all that it wants");
-                    drop(entry);
-                    break;
-                }
-                Err(why) => {
-                    assert!(matches!(why, NotAdded::NoMemory), "{why:?}");
-                    cx.drains();
-                    assert_eq!(out()[1], before, "place {n}: pieces stayed behind");
-                    assert_eq!(cx.takes(&lookout), 0, "place {n}: nothing is watched")
+        let mut refusals = 0;
+        for key in 0..MANY {
+            for n in 0.. {
+                let before = out()[1];
+                let (added, refused) = Refuse::From(n).during(|| cx.adds(&lookout, key, its));
+                match added {
+                    Ok(entry) => {
+                        assert!(!refused, "it has all that it wants");
+                        drop(entry);
+                        break;
+                    }
+                    Err(why) => {
+                        assert!(matches!(why, NotAdded::NoMemory), "{why:?}");
+                        cx.drains();
+                        assert_eq!(out()[1], before, "{key}, place {n}: pieces stayed behind");
+                        let watched = cx.takes(&lookout);
+                        assert_eq!(watched, key as usize, "{key}, place {n}: what is watched");
+                        refusals += 1
+                    }
                 }
             }
-            n += 1
         }
-        assert!(n > 0, "nobody was refused");
+        assert!(refusals > 0, "nobody was refused");
         cx.drains();
-        assert_eq!(cx.takes(&lookout), 1, "and now something is");
+        assert_eq!(cx.takes(&lookout), MANY as usize, "and now all are");
         cx.ends(lookout)
     })
 }
@@ -280,7 +357,8 @@ fn an_entry_goes_in_each_order() {
                         }
                         1 => {
                             let entry = entry.take().expect("its thing ends once");
-                            lookout.loses(&mut cx.at.lend(), &entry)
+                            Onlookers::ends(entry.watched_by().clone(), &mut cx.at.lend());
+                            finishes::<Fake>(&mut cx.at.lend())
                         }
                         _ => cx.ends(lookout.clone()),
                     }
@@ -294,5 +372,27 @@ fn an_entry_goes_in_each_order() {
                 )
             }
         }
+    })
+}
+/// A file stays open for long, and is watched again and again. Each entry goes from its list too, whoever has let it go: a DEL, or the end of the
+/// lookout.
+#[test]
+fn an_open_file_forgets_who_has_watched_it() {
+    once("an_open_file_forgets_who_has_watched_it", 8 << 20, |cx| {
+        let (file, its) = (cx.file().expect("there is memory"), nothing_there());
+        let before = out()[1];
+        for ends in [false, true] {
+            let lookout = cx.lookout();
+            drop((cx.adds_in(&lookout, 7, its, &file)).expect("there is memory"));
+            if !ends {
+                cx.in_turn(&lookout, |turn, at| turn.removes(at, 7))
+                    .expect("it's there")
+            }
+            cx.ends(lookout);
+            cx.drains();
+            assert_eq!(out()[1], before, "the open file still knows an old entry")
+        }
+        Onlookers::ends(file, &mut cx.at.lend());
+        cx.drains()
     })
 }

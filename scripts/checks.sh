@@ -4,12 +4,11 @@
 #   checks.sh parts     the names of all parts, as CI wants them
 #   checks.sh PART      the tests of that part
 # Three of them have the ladder's files of tests with these names, and `ladder` has whatever else the ladder has. `kernel` and `guests`
-# have crates, and `others` has whatever crate is in no other part, and the examples in the documentation of all crates. `pages` has
-# the kernel's memory, pieces and pockets models, `turns` has the sleeps and scheduler-turn models, and `models` has the models with
-# the locks as the kernel has them, by their names. `waits` has the other models of ends and of waits by a key, which are the longest.
-# `kernel` leaves out all eight of these words. `guest-models` has those tests of `guests` that have the word of `models`. How long the models take differs a lot
-# from one of GitHub's machines to the next: `turns` and `kernel` as one part took 11 minutes, and on another machine over 15 with the
-# same code.
+# have crates, and `others` has whatever crate is in no other part, and the examples in the documentation of all crates.
+# `split` has words that take some of the kernel's tests out of `kernel`, each with the part that gets them. A test goes with the first word
+# that is in its name. `guest-models` has those tests of `guests` that have the word of `models`.
+# How long the models take differs a lot from one of GitHub's machines to the next: the part `models` took 9 minutes, and on another
+# machine 13 with the same code.
 # So whatever cargo knows is in one of them, also a new crate or a new file of tests, and a new part needs no change of the workflow. If
 # cargo doesn't know a file of tests, `no_file_of_tests_is_lost` says so. The job `sync` has the crate that is left out here. If `limits`
 # says that a part comes close to its limit, move something from it, or add one.
@@ -17,19 +16,15 @@
 # record. A name in these lists that no file has is an error, or a part might ask for no file, and cargo would run them all.
 set -eu
 cd "$(dirname "$0")/.."
-parts="memory native programs ladder kernel waits pages turns models guests guest-models others"
+parts="memory native programs ladder kernel waits pages turns models long-models guests guest-models others"
 memory="fake_linux fake_memory habits beside slice3"
 native="linux native stumble frames stacks space only_builds"
 programs="children embedder forms jobs ladder line streams"
 kernel="carrick-kernel"
-pages1="model::memory::"
-pages2="model::pieces::"
-pages3="model::pockets::"
-sleeps="model::sleeps::"
-turns="::turns::"
 models="::ships::"
-waits1="model::exits::"
-waits2="model::by_key::"
+split="pages=model::memory:: pages=model::pieces:: pages=model::pockets:: turns=model::sleeps:: turns=::turns::
+    long-models=model::exits::ships:: long-models=model::by_key::ships:: models=$models
+    waits=model::exits:: waits=model::by_key::"
 guests="carrick-bare carrick-guest-linux carrick-kvm"
 part=${1-}
 
@@ -52,26 +47,31 @@ part_of() {
     case " $programs " in *" $1 "*) echo programs; return ;; esac
     echo ladder
 }
-# Checks that each part of the kernel's tests has at least one: each of the eight split words in order, and the rest.
+# Checks that the kernel has such a test. The first argument says which, and the others are for cargo.
 has_tests() {
     what=$1
     shift
     listed=$(cargo test --locked -p "$kernel" --all-targets -- --list "$@") || { red=1; return; }
     echo "$listed" | grep -q ': test$' || {
-        echo "checks.sh splits $kernel by \"$pages1\", \"$pages2\", \"$pages3\", \"$sleeps\", \"$turns\", \"$models\", \"$waits1\", \"$waits2\", and $what" >&2
+        echo "checks.sh splits $kernel by the words in \`split\`, and no test has $what" >&2
         exit 1
     }
 }
-check_kernel() {
-    has_tests "no test has the first word" "$pages1"
-    has_tests "no other test has the second word" --skip "$pages1" "$pages2"
-    has_tests "no other test has the third word" --skip "$pages1" --skip "$pages2" "$pages3"
-    has_tests "no other test has the fourth word" --skip "$pages1" --skip "$pages2" --skip "$pages3" "$sleeps"
-    has_tests "no other test has the fifth word" --skip "$pages1" --skip "$pages2" --skip "$pages3" --skip "$sleeps" "$turns"
-    has_tests "no other test has the sixth word" --skip "$pages1" --skip "$pages2" --skip "$pages3" --skip "$sleeps" --skip "$turns" "$models"
-    has_tests "no other test has the seventh word" --skip "$pages1" --skip "$pages2" --skip "$pages3" --skip "$sleeps" --skip "$turns" --skip "$models" "$waits1"
-    has_tests "no other test has the eighth word" --skip "$pages1" --skip "$pages2" --skip "$pages3" --skip "$sleeps" --skip "$turns" --skip "$models" --skip "$waits1" "$waits2"
-    has_tests "every test has one of them" --skip "$pages1" --skip "$pages2" --skip "$pages3" --skip "$sleeps" --skip "$turns" --skip "$models" --skip "$waits1" --skip "$waits2"
+# The tests of the kernel that are in this part: for each of its words those that have none of the words before it. A word that has no test
+# by then is an error, whichever part it's in.
+of_the_kernel() {
+    set --
+    for one in $split; do
+        has_tests "only the word \"${one#*=}\" of them so far" "$@" "${one#*=}"
+        set -- "$@" --skip "${one#*=}"
+    done
+    has_tests "none of them" "$@"
+    if [ "$part" = kernel ]; then tests -p "$kernel" --all-targets -- "$@"; return; fi
+    set --
+    for one in $split; do
+        if [ "${one%%=*}" = "$part" ]; then tests -p "$kernel" --all-targets -- "$@" "${one#*=}"; fi
+        set -- "$@" --skip "${one#*=}"
+    done
 }
 case $part in
 parts)
@@ -90,29 +90,8 @@ memory | native | programs | ladder)
     done
     tests "$@"
     ;;
-kernel)
-    check_kernel
-    tests -p "$kernel" --all-targets -- --skip "$pages1" --skip "$pages2" --skip "$pages3" --skip "$sleeps" --skip "$turns" --skip "$models" --skip "$waits1" --skip "$waits2"
-    ;;
-waits)
-    check_kernel
-    tests -p "$kernel" --all-targets -- --skip "$pages1" --skip "$pages2" --skip "$pages3" --skip "$sleeps" --skip "$turns" --skip "$models" "$waits1"
-    tests -p "$kernel" --all-targets -- --skip "$pages1" --skip "$pages2" --skip "$pages3" --skip "$sleeps" --skip "$turns" --skip "$models" --skip "$waits1" "$waits2"
-    ;;
-pages)
-    check_kernel
-    tests -p "$kernel" --all-targets -- "$pages1"
-    tests -p "$kernel" --all-targets -- --skip "$pages1" "$pages2"
-    tests -p "$kernel" --all-targets -- --skip "$pages1" --skip "$pages2" "$pages3"
-    ;;
-turns)
-    check_kernel
-    tests -p "$kernel" --all-targets -- --skip "$pages1" --skip "$pages2" --skip "$pages3" "$sleeps"
-    tests -p "$kernel" --all-targets -- --skip "$pages1" --skip "$pages2" --skip "$pages3" --skip "$sleeps" "$turns"
-    ;;
-models)
-    check_kernel
-    tests -p "$kernel" --all-targets -- --skip "$pages1" --skip "$pages2" --skip "$pages3" --skip "$sleeps" --skip "$turns" "$models"
+kernel | waits | pages | turns | models | long-models)
+    of_the_kernel
     ;;
 guests | guest-models)
     set --

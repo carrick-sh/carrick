@@ -102,19 +102,23 @@ fn what_a_fork_asks_of_clone() {
         (PARENT_SETTID, None),
         (SETTLS, None),
     ] {
-        for (memory, shares_memory, waits) in [
-            (0, false, false),
-            (VM, true, false),
-            (VFORK, false, true),
+        for (shares, shares_memory, shares_its_folder, waits) in [
+            (0, false, false, false),
+            (VM, true, false, false),
+            (FS, false, true, false),
+            (VM | FS, true, true, false),
+            (VFORK, false, false, true),
+            (FS | VFORK, false, true, true),
             // vfork(2) says that it's this.
-            (VM | VFORK, true, true),
+            (VM | VFORK, true, false, true),
         ] {
             let process = Makes::Process {
                 shares_memory,
+                shares_its_folder,
                 waits,
                 at_its_end: sends.and_then(Signal::new),
             };
-            let raw = raw | memory;
+            let raw = raw | shares;
             assert_eq!(makes(raw), Ok(process), "{raw:#x}");
             for nothing in NOTHING {
                 let raw = raw | nothing;
@@ -141,7 +145,7 @@ fn what_a_thread_asks_of_clone() {
         ALL | VFORK,
         ALL | PARENT,
         ALL | PIDFD,
-        VM | FS,
+        FS | FILES,
         VM | FILES,
         FILES,
         VM | SIGHAND,
@@ -208,6 +212,7 @@ fn what_a_record_asks_for() {
     };
     let child = |shares_memory, waits, at_its_end| Makes::Process {
         shares_memory,
+        shares_its_folder: false,
         waits,
         at_its_end: Signal::new(at_its_end),
     };

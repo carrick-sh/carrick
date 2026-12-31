@@ -195,7 +195,7 @@ fn two_in_line(
 /// What the heap has no piece for either. Otherwise a thread that wants room for a handler's frame finds one, and never stands in line.
 ///
 /// Bare: a count of bytes.
-const A_FRAME: usize = <X86_64 as carrick_linux_abi::Cpu>::FRAME_ROOM;
+pub(super) const A_FRAME: usize = <X86_64 as carrick_linux_abi::Cpu>::FRAME_ROOM;
 const NOTHING_ELSE: usize = 0;
 fn nothing(_: &mut Family) {}
 fn a_page(all: &mut Family) {
