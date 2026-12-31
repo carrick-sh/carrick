@@ -20,7 +20,12 @@ pub(super) enum By {
 const BY_EACH: [By; 2] = [By::TheFirst, By::Another];
 
 /// A container with this first program, which finds `other` under the name that is at [`FAR`].
-fn with_another(all: &Family, begins: Begin, other: &Family, other_begins: Begin) -> LinuxLaunch {
+pub(super) fn with_another(
+    all: &Family,
+    begins: Begin,
+    other: &Family,
+    other_begins: Begin,
+) -> LinuxLaunch {
     beside_another(all, begins, &file(&[], &other.0, other_begins.0))
 }
 /// The same with this file as the other one.
@@ -50,7 +55,7 @@ fn goes_by(host: &mut Host, job: u32, what: &LinuxLaunch, places: &[u64]) -> Opt
 }
 impl Family {
     /// It becomes the other program.
-    fn becomes_another(&mut self) {
+    pub(super) fn becomes_another(&mut self) {
         self.asks([EXECVE, FAR, 0], ().into())
     }
     /// Nobody in this process has this number.

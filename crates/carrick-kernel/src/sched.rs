@@ -5,6 +5,7 @@
 )]
 use crate::{
     AllIdle, ClockPage, Finding, Ground, HostPort, Kernel, Quiet, Thread, ThreadId, audit,
+    bells::{self, Ropes},
     drain::catch_up,
     drain_here, last_words,
     time::Times,
@@ -19,9 +20,9 @@ use carrick_mem::{
     Memory, Pocket, PocketSize, Ref, STEPS_IN_ONE_HOLD, STEPS_OF_A_LOOK, Space, Sys,
 };
 use carrick_sync::{
-    AlarmIs, At, ChangeL, Clock, CpuL, Current, Drain, DrainList, Keep, Keeps, Law, Level, Locked,
-    MaySleep, MembersL, NextTime, OnCpu, Owed, Platform, RawLock, Spin, SpinLock, Timers, Top,
-    Words, is_apart,
+    AlarmIs, AskFor, At, ChangeL, Clock, CpuL, Current, Drain, DrainList, Keep, Keeps, Law, Level,
+    Locked, MaySleep, MembersL, NextTime, OnCpu, Owed, Platform, RawLock, Spin, SpinLock, TimerL,
+    Timers, Top, WhichWork, Words, is_apart,
 };
 #[cfg(carrick_planted)]
 use carrick_wire::ForAPage;
@@ -115,6 +116,8 @@ pub struct ThisCpu<S: Sys> {
     /// When this CPU's current 3 ms slice ends (belongs to the CPU, not each thread: point 6).
     /// `RunQueue::sliced` under `CpuL` is the sole truth of whether a slice is needed (point 4).
     slice_end: Cell<Option<Ticks>>,
+    /// When it looks how much the process that has it has used, if somebody waits for that: `bells.rs`.
+    looks_at: Cell<Option<Ticks>>,
     /// True once `slice_end` expired in `catch_up`, so `give_way` shares work only at slice end.
     pub(crate) slice_ended: Cell<bool>,
     /// True when the current `give_way` came from a voluntary `Cx::give_way` (`sched_yield`).
@@ -196,6 +199,7 @@ impl<S: Sys> ThisCpu<S> {
             rest_at: Cell::new(None),
             pauses_for: lengths.pause,
             slice_end: Cell::new(None),
+            looks_at: Cell::new(None),
             slice_ended: Cell::new(false),
             voluntary_yield: Cell::new(false),
             drain_list: DrainList::new(),
@@ -269,6 +273,10 @@ impl<S: Sys> ThisCpu<S> {
             }
             let timer_first = self.looks_at_the_clock(at, now);
             self.timer_alarm.set(timer_first);
+            // Whoever has set a goal has called this CPU. What has called it, only the look can say.
+            if came != 0 || self.looks_at.get().is_some_and(|at| at <= now) {
+                self.looks_at.set(S::looks_at_the_work(at))
+            }
             if !self.drain_list.is_empty() && !wrong!(IdleSleepsOnErrands) {
                 continue; // it was an object's time
             }
@@ -308,6 +316,7 @@ impl<S: Sys> ThisCpu<S> {
             };
             let first = earlier_alarm(earlier_alarm(timer_first, slice), brake);
             let first = earlier_alarm(first, turn);
+            let first = earlier_alarm(first, self.looks_at.get());
             let first = if wrong!(AnIdleMachineWritesItsPage) && came & CpuHead::ALARM != 0 {
                 S::count(Count::ClockPageWritten);
                 earlier_alarm(first, Some(Ticks(now.0 + STEP_OF_A_MISTAKE)))
@@ -547,6 +556,17 @@ impl<A: Arch> Sys for Real<A> {
     }
     fn count(what: Count) {
         count::<Self>(what)
+    }
+    fn looks_at_the_work(at: &mut At<'_, Drain>) -> Option<Ticks> {
+        let desk = Desk::<A>::here();
+        let seat = desk.seat.get()?;
+        // SAFETY: it's the running thread's, and this CPU hasn't let go of it.
+        let thread = unsafe { seat.as_ref().thread::<A>().as_ref() };
+        let process = &thread.program.as_ref()?.process;
+        if !process.account.goals.any() {
+            return None;
+        }
+        process.bells.looks(at, desk, &process.account)
     }
     /// A drain point, a look at the clock, and then others have a turn.
     ///
@@ -1284,6 +1304,10 @@ impl CpuSet {
     pub fn has(self, cpu: CpuId) -> bool {
         self.0 & bit(cpu) != 0
     }
+    /// Bare: a count of CPUs.
+    pub(crate) fn count(self) -> u32 {
+        self.0.count_ones()
+    }
     /// The lowest number comes first.
     pub fn each(self) -> impl Iterator<Item = CpuId> + Clone {
         each(self.0)
@@ -1431,6 +1455,12 @@ impl RunQueue {
     pub(crate) fn new(cpus: u32) -> RunQueue {
         let each = std::boxed::Box::leak(std::boxed::Box::new(OfEachCpu::new()));
         RunQueue::new_in(cpus, each)
+    }
+    /// How many the machine has.
+    ///
+    /// Bare: a count of CPUs.
+    pub(crate) fn cpus(&self) -> u32 {
+        self.all.count_ones()
     }
     fn pinned(&self, cpu: CpuId) -> &Queue {
         must(
@@ -2586,6 +2616,39 @@ pub(crate) fn allowed<A: Arch>(seat: &Seat, at: &mut At<'_, MembersL>) -> CpuSet
 pub(crate) fn usage<A: Arch>(account: &Account, at: &mut At<'_, Drain>) -> Usage {
     (Desk::<A>::here().queue).with(at, |queue, _| queue.usage(account, A::now))
 }
+/// See [`bells::sets`].
+pub(crate) fn sets_goal<A: Arch>(
+    account: &Account,
+    of: WhichWork,
+    ask: AskFor,
+    at: &mut At<'_, TimerL>,
+) {
+    bells::sets(at, Desk::<A>::here(), account, of, ask)
+}
+impl<A: Arch> Ropes for Desk<A> {
+    fn queue<H: Level, R>(&self, at: &mut At<'_, H>, f: impl FnOnce(&RunQueue) -> R) -> R {
+        self.queue.with(at, |queue, _| f(queue))
+    }
+    fn here(&self) -> CpuId {
+        self.cpu.id()
+    }
+    fn now(&self) -> Ticks {
+        A::now()
+    }
+    /// A third of a slice, so 1 ms.
+    fn least(&self) -> Ticks {
+        Ticks(self.slice_ticks.0 / 3)
+    }
+    fn calls(&self, cpu: CpuId) {
+        if cpu == self.cpu.id() {
+            // As with an earlier time: its program's turn ends before it begins.
+            A::cpu().pending.fetch_or(CpuHead::EARLIER, SeqCst);
+            return;
+        }
+        count::<Real<A>>(Count::Wake);
+        A::wake(cpu)
+    }
+}
 /// See [`LastOut::spent`](crate::LastOut::spent).
 pub(crate) fn last_usage<A: Arch>(account: &Account, at: &mut At<'_, Drain>) -> Usage {
     (Desk::<A>::here().queue).with(at, |queue, _| queue.closes(account, A::now))
@@ -2914,6 +2977,30 @@ impl<A: Arch> Desk<A> {
     fn goes_on_by(&self, steps: u32) {
         self.steps.set(self.steps.get().saturating_add(steps))
     }
+    /// A function of its own, so that neither this one nor `install` has both the desk and its largest part on the stack.
+    #[inline(always)]
+    fn new(
+        ground: Ground<Real<A>>,
+        queue: &'static Locked<RunQueue, CpuL, Real<A>>,
+        checker: &'static Checker,
+        crash: &'static CrashRecord,
+        lengths: Lengths,
+    ) -> Desk<A> {
+        Desk {
+            cpu: ThisCpu::new(A::now(), ground, lengths),
+            queue,
+            checker,
+            asks: Cell::new(false),
+            told: Cell::new(0),
+            crash,
+            seat: Cell::new(None),
+            own: Cell::new(SavedSp(0)),
+            left: Cell::new(None),
+            steps: Cell::new(0),
+            objects: Cell::new(0),
+            slice_ticks: lengths.slice,
+        }
+    }
     /// # Safety
     /// As for [`ThisCpu::install`]. `place` is this CPU's in a row of desks, which has one for each CPU, the first CPU's first.
     pub(crate) unsafe fn install(
@@ -2927,20 +3014,7 @@ impl<A: Arch> Desk<A> {
         // SAFETY: the caller's.
         unsafe {
             // Written where it's made: it's too large to lie on the stack twice.
-            place.write(Desk {
-                cpu: ThisCpu::new(A::now(), ground, lengths),
-                queue,
-                checker,
-                asks: Cell::new(false),
-                told: Cell::new(0),
-                crash,
-                seat: Cell::new(None),
-                own: Cell::new(SavedSp(0)),
-                left: Cell::new(None),
-                steps: Cell::new(0),
-                objects: Cell::new(0),
-                slice_ticks: lengths.slice,
-            });
+            place.write(Desk::new(ground, queue, checker, crash, lengths));
             A::cpu().set_kernel(place.cast());
         }
         Self::here()
@@ -3060,7 +3134,7 @@ impl<A: Arch> Desk<A> {
                 }
             };
             // SAFETY: it came out of the run queue, or has just been here and doesn't sleep.
-            unsafe { self.run(seat) };
+            unsafe { self.run(seat, &mut at.lend()) };
             again = match must(self.left.take(), "a thread left without a word") {
                 Left::Sleeps { park, what } => {
                     // SAFETY: we're off its stack now, so whoever claims it may run it.
@@ -3366,7 +3440,7 @@ impl<A: Arch> Desk<A> {
     ///
     /// # Safety
     /// No CPU runs it, and nobody else is about to.
-    unsafe fn run(&self, seat: NonNull<Seat>) {
+    unsafe fn run(&self, seat: NonNull<Seat>, at: &mut At<'_, Drain>) {
         // SAFETY: the caller's, and until it has left it can't end.
         let (this, thread) = unsafe {
             let this = seat.as_ref();
@@ -3382,6 +3456,14 @@ impl<A: Arch> Desk<A> {
             this.cpu.moved_to(self.cpu.id())
         }
         self.seat.set(Some(seat));
+        // Whoever has set a goal before this CPU took the thread left it there. Whoever sets one later calls this CPU.
+        if !wrong!(ACpuTakesAThreadWithoutItsGoal) {
+            let looks_at = Real::<A>::looks_at_the_work(at);
+            self.cpu.looks_at.set(looks_at);
+            if let Some(looks_at) = looks_at {
+                self.cpu.alarm_by(looks_at)
+            }
+        }
         self.name(thread.id().0);
         if let Some(space) = NonNull::new(thread.space.load(Relaxed))
             && !wrong!(SpaceNotSwitched)
