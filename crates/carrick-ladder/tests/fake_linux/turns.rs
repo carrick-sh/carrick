@@ -65,7 +65,7 @@ fn a_turn_isnt_over_before_the_program_has_begun() {
     everybody_begins(
         "turns::a_turn_isnt_over_before_the_program_has_begun",
         50,
-        71,
+        61,
     )
 }
 /// The first alarms that look whether the thread has got on ring at the door too, and it hasn't.
@@ -217,12 +217,15 @@ fn a_brake_hides_no_earlier_time() {
         host.let_go(FIFTH);
         slow.serve(&mut host, |_, _| ());
         only_one_is_at(&host, FIRST);
-        // The second one's time is 50 µs from here. If it sleeps for much longer, the next alarm is the brake, 150 µs from here.
-        host.time_passes(Ticks(49 * MICROSECOND));
+        // The second one's time is 10 µs from here. If it sleeps for much longer, the next alarm is the brake, 150 µs from here.
+        host.time_passes(Ticks(9 * MICROSECOND));
         assert_eq!(host.ring_due(), 0, "it's too early");
         host.time_passes(Ticks(MICROSECOND));
         let rang = host.ring_due();
         assert_eq!(rang, 1, "no alarm for the one whose time is first");
+        // One for the first slice, and one for each time. A later look would mend one that is set to the brake, for one trip more.
+        let set = host.counts()[Count::Alarm as usize];
+        assert_eq!(set, 3, "the brake has taken the earlier one's alarm");
         host.let_go(FIRST);
         slow.serve(&mut host, |_, _| ());
         assert_eq!(slow.news.last(), Some(&(1, EXITED)));

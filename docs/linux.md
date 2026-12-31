@@ -176,7 +176,7 @@ These work, within the limits that are named, and on both CPUs unless it says ot
 
 - **`epoll_create`, only on x86-64:** The same as `epoll_create1` without a flag. Its size has to be above 0, and says nothing else.
 
-- **`epoll_create1`:** All of it. What the other calls say of a set: `poll` and `ppoll` find it readable when something in it is ready, and `dup`, `fcntl` and `close` do what they always do. ENOSYS, and counted, for what nobody has asked real Linux yet: `read`, `write`, `pread64`, `lseek`, `fstat`, `fstatfs`, `fadvise64` and `FIONREAD`, and for a `poll` that would have to wait for a set.
+- **`epoll_create1`:** All of it. What the other calls say of a set: `poll` and `ppoll` find it readable when something in it is ready, `read`, `readv`, `write` and `writev` answer EINVAL, and `dup`, `fcntl` and `close` do what they always do. ENOSYS, and counted, for what nobody has asked real Linux yet: `pread64`, `lseek`, `fstat`, `fstatfs`, `fadvise64` and `FIONREAD`, and for a `poll` that would have to wait for a set.
 
 - **`epoll_ctl`:** Pipes and eventfds, with every flag: `EPOLLET`, `EPOLLONESHOT` and `EPOLLEXCLUSIVE` too, and `EPOLLWAKEUP` does nothing. ENOSYS, and counted, for a timerfd, a signalfd, a pidfd, another set, and the program's input and outputs. EPERM for a file, a folder and the null device, as on Linux. ENOSPC if the container has too many entries ("Limits"). An entry that wants both sides of an eventfd asks for one after the other. So if other threads read and write in between, one answer may name both sides although they were never there together, or neither. We haven't seen on Linux whether that can happen there.
 
@@ -888,7 +888,7 @@ at any time, and so may the store's `clean_up`: a machine that has the file keep
 - **`max_user_watches` counts for a container, and not for a user.**
   *Why:* The kernel counts what a container has, and no user has anything of its own.
 
-- **With `EPOLLET` for a set in a set, only something new in line is news.** *(A set in a set comes with slice 5.)*
+- **With `EPOLLET` for a set in a set, only something new in line is news.** *(A set in a set isn't there yet: [#5693](https://github.com/carrick-sh/carrick/issues/5693).)*
   An outer set watches an inner one with `EPOLLET`, and the inner one has told of a pipe. If somebody writes to that pipe again before its bytes are taken, Linux tells of it at the outer set once more. Here it doesn't. **So a program that leaves something in the inner set, and then waits at the outer one for more, can wait there for ever although something new has come.** A program that takes from the inner set, and from what it names, until there is nothing hears of everything, as on Linux. An `EPOLL_CTL_MOD` in the inner set does the same as on Linux too: it's news at the outer one only if the inner one has the thing in its line again because of it *(record: `epoll_line-untaken`, and `epoll_line-news` for all the rest)*.
   *Why:* epoll(7) asks for that with `EPOLLET`: take until the answer is EAGAIN. And each write to something that nobody has taken yet would cost more. If a program needs it, it's built then: `SLICE5.md`, 5.7.
 
@@ -961,7 +961,7 @@ Nobody has chosen these for good. Don't rely on them.
   A page counts its owners up to a limit, and so does a list of pages that a parent and its children have together. One more is refused, as if there were no memory: a touch ends the program, and a call says that there is none. No record says what Linux does then.
 
 - **How much CPU time a process may use.**
-  A limit below 2^32 seconds is ENOSYS, and counted, because nobody rings when a process has worked for so long. The timers of slice 5 need that too. Linux takes it, and ends the process when the time is up.
+  A limit below 2^32 seconds is ENOSYS, and counted. `RLIMIT_CPU` left slice 5 because no program that it has to run asks for it ([#5692](https://github.com/carrick-sh/carrick/issues/5692)), though what rings when a process has worked for so long is there. Linux takes it, and ends the process when the time is up.
 
 - **Every program is root, and stays root.**
   `setuid` and `setgid` to anybody else answer ENOSYS, and are counted. So a server that wants to give its rights away hears that it still has them. On Linux it becomes another user.

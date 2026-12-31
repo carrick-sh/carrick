@@ -552,6 +552,15 @@ impl Lenders {
         }
         Ok(its.insert(Lender::start(which, alarm)?).desk.clone())
     }
+    /// One whose thread is over when this one is.
+    #[cfg(test)]
+    pub fn with_a_slow_one(thread: JoinHandle<()>) -> Lenders {
+        let desk = Arc::default();
+        Lenders {
+            stdout: Some(Lender { desk, thread }),
+            ..Lenders::default()
+        }
+    }
     pub fn desks(&self) -> Vec<Arc<Desk>> {
         let there = [&self.stdout, &self.stderr].into_iter().flatten();
         there.map(|lender| lender.desk.clone()).collect()

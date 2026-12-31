@@ -30,4 +30,6 @@ carrick_wire::mistakes! {
     /// while it sleeps.
     AnOutputWriterAsksOnce => ["carrick-ladder a_sleeping_output_writer_hears_of_its_flag"
         says "one CPU should be at"];
+    /// `write` checks the buffer address before rejecting writes to a non-writable file (`/proc`, signalfd, epoll set, pidfd).
+    WriteChecksAddressBeforeNonWritable => ["carrick-ladder programs_from_the_manuals" says "proc_stat-writev: not as on Linux"];
 }

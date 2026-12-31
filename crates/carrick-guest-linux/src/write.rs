@@ -1,7 +1,7 @@
 //! write(2) and writev(2), into a pipe or into nothing.
 //!
-//! They find a program's mistakes in Linux's order: first the descriptor, then whether the whole buffer is in the
-//! user half, then whether anybody reads, and only then the bytes.
+//! They find a program's mistakes in Linux's order: first the descriptor, then whether the file can be written to,
+//! then whether the whole buffer is in the user half, then whether anybody reads, and only then the bytes.
 use crate::{
     NotCopied, PieceList, ReadOrWriteBuffer,
     args::{Pieces, list_of_pieces},
@@ -45,14 +45,17 @@ pub(crate) fn write<S: Sys>(
         let all = args.data.read()?;
         (to_write(cx, me, args.fd.read()?)?, all)
     } else {
-        (to_write(cx, me, args.fd.read()?)?, args.data.read()?)
+        let file = to_write(cx, me, args.fd.read()?)?;
+        if !wrong!(WriteChecksAddressBeforeNonWritable) && cannot_write(&file) {
+            return Err(Errno::EINVAL.into());
+        }
+        (file, args.data.read()?)
     };
+    if cannot_write(&file) {
+        return Err(Errno::EINVAL.into());
+    }
     if let What::Counter(counter) = file.what() {
         return eventfd::write(cx, me, (&file, counter), all);
-    }
-    if let What::Signals(_) | What::Timer(_) = file.what() {
-        // A timerfd is open for that too, and has nothing that anybody could write *(record: `timerfd_create`)*.
-        return Err(Errno::EINVAL.into());
     }
     let (all, _) = split(all, ByteCount::MAX);
     if let What::File(place, crate::descriptors::Reads::Text(_)) = file.what() {
@@ -64,13 +67,11 @@ pub(crate) fn write<S: Sys>(
 arguments! {
     pub(crate) struct WritevArgs { fd: Fd | EBADF, list(at, count): PieceList }
 }
-/// writev(2). The list can be 16 KiB, so only a few pieces go on the stack and longer lists use the heap.
-///
-/// Linux's order: the descriptor (EBADF), how many pieces (EINVAL), where the list is (EFAULT), and then what is in it.
-/// Whether this file can never be written to (`EINVAL` before reading the `iovec` list).
+/// Whether this file can never be written to (`EINVAL` before checking the buffer or `iovec` list).
 fn cannot_write<S: Sys>(file: &OpenFile<S>) -> bool {
     match file.what() {
-        What::Signals(_) | What::Timer(_) | What::Somebody(_) => true,
+        // A timerfd is open for writing too, and has nothing that anybody could write *(record: `timerfd_create`)*.
+        What::Signals(_) | What::Timer(_) | What::Somebody(_) | What::Set(_) => true,
         What::File(place, crate::descriptors::Reads::Text(_)) => place.write_limit().is_none(),
         What::Null(_)
         | What::Input(_)
@@ -80,10 +81,13 @@ fn cannot_write<S: Sys>(file: &OpenFile<S>) -> bool {
         | What::Counter(_)
         | What::File(..)
         | What::Folder(..)
-        | What::Place(_)
-        | What::Set(_) => false,
+        | What::Place(_) => false,
     }
 }
+/// writev(2). The list can be 16 KiB, so only a few pieces go on the stack and longer lists use the heap.
+///
+/// Linux's order: the descriptor (EBADF), whether the file can be written to (EINVAL), how many pieces (EINVAL),
+/// where the list is (EFAULT), and then what is in it.
 #[inline(never)]
 pub(crate) fn writev<S: Sys>(
     cx: &mut Cx<'_, S>,
@@ -198,17 +202,16 @@ fn send_all<S: Sys>(
                 }
             });
         }
-        What::Somebody(_) => return Err(Errno::EINVAL.into()),
+        What::Somebody(_) | What::Set(_) | What::Signals(_) | What::Timer(_) => {
+            return Err(Errno::EINVAL.into());
+        }
         // Made-up text files are handled directly in `write` and `send_list`; none of the rest is open for writing.
         What::Input(_)
         | What::Reading(_)
         | What::File(..)
         | What::Folder(..)
         | What::Place(_)
-        | What::Counter(_)
-        | What::Timer(_)
-        | What::Set(_)
-        | What::Signals(_) => {
+        | What::Counter(_) => {
             return Err(Early::Unwritten);
         }
     };
