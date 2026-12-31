@@ -16,7 +16,10 @@ const BEGUN: [u64; 3] = [
 ];
 
 /// Four threads have one CPU, and the way out to a program is long. Each of them gets on in its turn all the same (#5745).
-fn everybody_begins(test: &'static str, the_way_out_takes: u64) {
+///
+/// The CPU sets so many `alarms` meanwhile. Each is a trip out of the guest, so there is one for each arrival that has to wait, and no other for the
+/// end of the slice.
+fn everybody_begins(test: &'static str, the_way_out_takes: u64, alarms: u64) {
     let mut all = Family::new();
     let others = BEGUN.map(|word| {
         let begins = all.here();
@@ -52,17 +55,23 @@ fn everybody_begins(test: &'static str, the_way_out_takes: u64) {
         let (news, gaps) = one.goes_through(&all, begins, &[]);
         assert_eq!(news, EXITED, "a turn was over before the program had begun");
         assert_eq!(gaps, Gaps::NONE, "nothing here is unwritten");
+        let set = one.host.counts()[Count::Alarm as usize];
+        assert_eq!(set, alarms, "an alarm too many");
         stop(one.host)
     })
 }
 #[test]
 fn a_turn_isnt_over_before_the_program_has_begun() {
-    everybody_begins("turns::a_turn_isnt_over_before_the_program_has_begun", 50)
+    everybody_begins(
+        "turns::a_turn_isnt_over_before_the_program_has_begun",
+        50,
+        71,
+    )
 }
 /// The first alarms that look whether the thread has got on ring at the door too, and it hasn't.
 #[test]
 fn a_slow_way_out_is_no_turn() {
-    everybody_begins("turns::a_slow_way_out_is_no_turn", 400)
+    everybody_begins("turns::a_slow_way_out_is_no_turn", 400, 140)
 }
 /// The first thread's time comes before the second one has got on, so it waits. It's next once the other one has made a `call`, or has run for as long
 /// as the first look at the clock says. Nobody waits for the end of a slice.
@@ -130,6 +139,51 @@ fn whoever_waits_has_the_next_turn() {
 #[test]
 fn a_call_lets_in_whoever_waits() {
     waits_no_longer("turns::a_call_lets_in_whoever_waits", true)
+}
+/// The first thread sleeps for 140 µs, the second one for 160 µs, and the third one computes. The first one's time comes while the third one is on its
+/// way to its program, so it waits for the brake. The second one's time is before that, and the alarm rings for it.
+#[test]
+fn a_brake_hides_no_earlier_time() {
+    const NEXT: u64 = NUMBER as u64 + 0x40;
+    let mut all = Family::new();
+    let computes = all.here();
+    all.comes_to(FIRST);
+    all.leaves();
+    let sleeps = all.here();
+    all.does([super::sleeping::NANOSLEEP, NEXT, 0]);
+    all.leaves();
+    let begins = all.here();
+    all.0.push(Step::Load(FIRST - 8));
+    all.puts(&[0, 140_000]);
+    all.0.push(Step::Store(NEXT, 0));
+    all.0.push(Step::Store(NEXT + 8, 160_000));
+    all.comes_to(FIFTH);
+    all.adds(sleeps, 2, NUMBER);
+    all.adds(computes, 3, NUMBER);
+    all.does([super::sleeping::NANOSLEEP, TAKES.into(), 0]);
+    all.ends();
+    alone("turns::a_brake_hides_no_earlier_time", move || {
+        let (mut host, mut slow) = (linux_then(1), Slow::new(PAGE));
+        host.the_way_out_takes(Ticks(50 * MICROSECOND));
+        host.hold(FIRST);
+        host.hold(FIFTH);
+        launch_linux(&mut host, 1, [0; 3], &program(&all.0, begins.0));
+        slow.serve(&mut host, |_, _| ());
+        only_one_is_at(&host, FIFTH);
+        host.let_go(FIFTH);
+        slow.serve(&mut host, |_, _| ());
+        only_one_is_at(&host, FIRST);
+        // The second one's time is 50 µs from here. If it sleeps for much longer, the next alarm is the brake, 150 µs from here.
+        host.time_passes(Ticks(49 * MICROSECOND));
+        assert_eq!(host.ring_due(), 0, "it's too early");
+        host.time_passes(Ticks(MICROSECOND));
+        let rang = host.ring_due();
+        assert_eq!(rang, 1, "no alarm for the one whose time is first");
+        host.let_go(FIRST);
+        slow.serve(&mut host, |_, _| ());
+        assert_eq!(slow.news.last(), Some(&(1, EXITED)));
+        stop(host)
+    })
 }
 /// A program has a new turn and hasn't got on in it. Another one waits, and the host ends that. It goes at once, and so does the first one after that,
 /// though no time has passed.

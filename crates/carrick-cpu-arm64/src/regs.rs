@@ -68,6 +68,23 @@ mod tests {
     use super::*;
     use carrick_arch::IdRegister;
 
+    /// Whichever of its registers a program changes, the kernel sees that it has run.
+    #[test]
+    fn each_register_counts_in_the_mark() {
+        let before = Regs::start(UserVa::new(0x1000).unwrap(), UserVa::new(0x2000).unwrap());
+        let changes = |change: &dyn Fn(&mut Regs)| {
+            let mut regs = before.clone();
+            change(&mut regs);
+            regs.mark() != before.mark()
+        };
+        for n in 0..31 {
+            assert!(changes(&|regs| regs.general[n] ^= 1), "register {n}")
+        }
+        assert!(changes(&|regs| regs.sp += 16));
+        assert!(changes(&|regs| regs.pc += 4));
+        assert!(changes(&|regs| regs.flags ^= 1 << 28));
+        assert!(!changes(&|_| ()))
+    }
     #[test]
     fn a_read_changes_one_register_and_goes_on() {
         let at = |pc| UserVa::new(pc).unwrap();

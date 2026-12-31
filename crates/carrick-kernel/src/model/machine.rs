@@ -7,6 +7,7 @@ use crate::{
     Add, CpuSet, Cx, Ground, Kernel, Owners, Process, Requests, Scheduler, ThisCpu, Thread,
     ThreadId, drain_here,
     process::{Got, Want},
+    sched::Where,
     time::Times,
     trace::count,
 };
@@ -354,7 +355,7 @@ pub fn the_alarm_rings() -> Option<Ticks> {
 }
 /// The real [`ThisCpu::catch_up`] on this CPU.
 pub fn catches_up<const SHIPS: bool>() {
-    ThisCpu::<Loom<SHIPS>>::mine().catch_up(&mut top().lend());
+    ThisCpu::<Loom<SHIPS>>::mine().catch_up(&mut top().lend(), Where::InTheKernel);
 }
 /// Parks this CPU until somebody wakes it (`Arch::idle`). The note of that stays, for [`catches_up`].
 pub fn idle_until_wake() {

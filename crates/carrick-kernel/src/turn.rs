@@ -14,6 +14,7 @@
 //! registers can: if one has changed, the program ran. If none has, it hasn't run, or it turns in a circle, such as one that waits for a word in
 //! its memory. Then the times of this turn tell. The way out takes about the same each time. So if one stretch took [much longer](MUCH) than
 //! another, that wasn't the way out.
+use crate::sched::{Arrival, Where};
 use carrick_arch::Ticks;
 use carrick_wire::wrong;
 use core::cell::Cell;
@@ -41,6 +42,12 @@ pub(crate) enum Stretch {
     /// They are.
     Unmoved(Ticks),
 }
+/// The slice of the thread that runs.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Slice {
+    GoesOn,
+    IsOver,
+}
 /// Has the thread got on in this turn?
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum How {
@@ -51,10 +58,14 @@ enum How {
 }
 impl Turn {
     /// The first brake is so long. A program that has run for half of that has got on, because the way out is in it too.
-    pub(crate) const fn new(first: Ticks) -> Turn {
+    pub(crate) fn new(first: Ticks) -> Turn {
         Turn {
             how: Cell::new(How::NotYet),
-            needs: Cell::new(Ticks(first.0 / 2)),
+            needs: Cell::new(if wrong!(AnyStepIsEnough) {
+                Ticks(1)
+            } else {
+                Ticks(first.0 / 2)
+            }),
             brake: Cell::new(None),
             next: Cell::new(first),
             shortest: Cell::new(Ticks(u64::MAX)),
@@ -88,7 +99,9 @@ impl Turn {
     #[cold]
     #[inline(never)]
     fn gets_on_at_last(&self) -> bool {
-        self.brake.set(None);
+        if !wrong!(ABrakeOutlivesItsUse) {
+            self.brake.set(None)
+        }
         self.how.replace(How::HasGotOn) == How::NotYetAndOneWaits
     }
     /// Does anybody have to know whether the program runs?
@@ -114,9 +127,18 @@ impl Turn {
         self.needs.set(needs);
         needs == Ticks(0) && self.gets_on()
     }
-    /// May an arrival end this turn?
+    /// Has the thread got on? Then an arrival may end its turn.
     pub(crate) fn has_got_on(&self) -> bool {
         self.how.get() == How::HasGotOn || wrong!(AnArrivalEndsAnyTurn)
+    }
+    /// Does somebody who has come end this turn? The slice is the limit: once that is over, nobody waits any longer.
+    pub(crate) fn meets(&self, place: Where, slice: Slice) -> Arrival {
+        let is_over = slice == Slice::IsOver && !wrong!(ASliceEndsNoNewTurn);
+        if place == Where::InTheKernel || is_over || self.has_got_on() {
+            Arrival::MayEndIt
+        } else {
+            Arrival::HasToWait
+        }
     }
     /// Somebody has come and has to wait. Says when the CPU looks again. If it does so for an earlier one already, that stays as it is.
     pub(crate) fn puts_off(&self, now: Ticks) -> Ticks {
@@ -148,7 +170,7 @@ impl Turn {
 }
 #[cfg(test)]
 mod tests {
-    use super::{Stretch, Ticks, Turn};
+    use super::{Arrival, Slice, Stretch, Ticks, Turn, Where};
 
     const FIRST: u64 = 100;
     /// What it is until the thread has got on, if each brake rings and the way out takes so long. Its program does this with the rest of the time.
@@ -213,6 +235,39 @@ mod tests {
             Ticks(3 * FIRST),
             "it grows with each one that rings"
         )
+    }
+    /// A few steps of the program aren't enough. They add up, and with half of the first brake it has got on.
+    #[test]
+    fn it_gets_on_with_what_it_has_run_in_all() {
+        let turn = Turn::new(Ticks(FIRST));
+        let ran: Vec<_> = (0..5)
+            .map(|_| turn.stopped(Stretch::Ran(Ticks(FIRST / 10))) || turn.has_got_on())
+            .collect();
+        assert_eq!(ran, [false, false, false, false, true], "how it gets on")
+    }
+    /// The program makes a call before the brake rings. Then nobody waits for that any more.
+    #[test]
+    fn a_brake_ends_as_the_thread_gets_on() {
+        let turn = Turn::new(Ticks(FIRST));
+        let rings = turn.puts_off(Ticks(0));
+        assert!(turn.gets_on(), "somebody waits for that");
+        assert_eq!(turn.brake_at(Ticks(0)), (None, false), "it's still to ring");
+        assert_eq!(turn.brake_at(rings), (None, false), "it rings for nobody");
+        assert!(!turn.gets_on(), "it says so once")
+    }
+    /// However little the program has done, whoever waits does so until the end of the slice at most.
+    #[test]
+    fn a_slice_ends_a_turn_that_has_just_begun() {
+        let turn = Turn::new(Ticks(FIRST));
+        let meets = |place, slice| turn.meets(place, slice) == Arrival::MayEndIt;
+        assert!(!meets(Where::AtTheDoor, Slice::GoesOn));
+        assert!(
+            meets(Where::AtTheDoor, Slice::IsOver),
+            "it goes on after its slice"
+        );
+        assert!(meets(Where::InTheKernel, Slice::GoesOn));
+        turn.gets_on();
+        assert!(meets(Where::AtTheDoor, Slice::GoesOn))
     }
     /// If the way out takes the same each time, nobody mistakes that for a program.
     #[test]

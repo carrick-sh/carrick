@@ -820,7 +820,7 @@ impl<'a, S: Sys> Cx<'a, S> {
             }
             if wrong!(CallsTakeTheInterrupt) {
                 let (cpu, mut at) = ThisCpu::<S>::here(&mut self.at);
-                cpu.catch_up(&mut at);
+                cpu.catch_up(&mut at, Where::AtTheDoor);
                 cpu.came.set(false)
             }
             let word = self.me.word();
@@ -956,7 +956,7 @@ impl<'a, S: Sys> Cx<'a, S> {
             }
             Trap::Pending => {
                 let (cpu, mut at) = ThisCpu::<S>::here(&mut self.at);
-                cpu.catch_up(&mut at);
+                cpu.catch_up(&mut at, Where::AtTheDoor);
                 if wrong!(GivesWayForNothing) {
                     cpu.came.set(true)
                 }
