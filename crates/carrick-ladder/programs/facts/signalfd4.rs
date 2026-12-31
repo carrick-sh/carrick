@@ -12,7 +12,11 @@ pub const PROGRAM: Program = Program::manual(
             ..Facts::of(Case::plain("signalfd4"))
         },
         Facts {
-            due: Due::With(Slice(5)),
+            due: Due::Later {
+                slice: Slice(5),
+                until: Until::AProgramNeedsIt,
+                why: "one of its parts watches a signal descriptor in an epoll set (#5693)",
+            },
             ..Facts::of(Case {
                 name: "signalfd4-others",
                 args: &["others"],
