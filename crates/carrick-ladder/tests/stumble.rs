@@ -15,8 +15,9 @@
 //! and a run that misses its place is a mistake. What this can't see is a place that comes up only with two CPUs, or only in some orders:
 //! it's on no list. There the tests with two CPUs find what chance finds.
 //!
-//! **A program that runs alone stumbles at every place of its list too.** So does each case of a new one in the pull request that brings it, or that
-//! changes its facts: [`carrick_ladder::named`]. The variable `CARRICK_CASE` says which one that is. By hand you set
+//! **A program that runs alone stumbles at every place of its list too.** A long one has too many for a list. It goes to the first place of
+//! each kind, whatever its budget says. If its time is over before that, or it got to too few of them, it's red. Each case of a new program runs
+//! alone in the pull request that brings it, or that changes its facts: [`carrick_ladder::named`]. The variable `CARRICK_CASE` says which one that is. By hand you set
 //! `CARRICK_ALONE=1` too. If all of them would take longer than a test may, `CARRICK_ALONE=1/4` takes the first of four parts, and says
 //! so in its last line. The night does that with all parts of each [`InParts`](facts::Stumbles::InParts). Together they aren't every place:
 //! each part makes a list of its own, and a place that comes up only in some runs may be missed, or be on no part's list.
@@ -112,6 +113,8 @@ const IN_VAIN: Duration = Duration::from_secs(1);
 
 /// Each of these takes so long that one is enough.
 const HANGS_ON: &str = "it still ran";
+/// What a program needs that takes longer alone than a test may.
+const MORE_TIME: &str = "Its facts have to say `InParts`, or `EachKind` if the number of its places differs from run to run, or `AtNight`";
 /// What stands after it says how often a thread has [lost its CPU](LostItsCpu).
 const NEVER_GOT_THERE: &str = "the run never got there";
 /// So many bytes of its stack may a thread use here. The kernel stops at 12 KiB, and how deep a chain of calls goes changes with
@@ -139,7 +142,8 @@ static NOT_HERE: LazyLock<Vec<(&str, &str)>> = LazyLock::new(|| {
         | facts::Stumbles::Everywhere(_)
         | facts::Stumbles::EachPlaceToo(_)
         | facts::Stumbles::AtNight(_)
-        | facts::Stumbles::InParts(_) => None,
+        | facts::Stumbles::InParts(_)
+        | facts::Stumbles::EachKind(_) => None,
     })
 });
 /// It goes on when a call says ENOMEM and when it loses a child, so it does what it always does. After a `fork` and a `write` that
@@ -148,6 +152,9 @@ const AGAIN: &str = "again";
 /// They stumble at each of their places, however long the others take.
 static EVERYWHERE: LazyLock<Vec<&str>> =
     LazyLock::new(|| facts::names(|its| matches!(its.stumbles, facts::Stumbles::Everywhere(_))));
+/// How many places these have differs too much from run to run. So nobody makes a list of them.
+static HAVE_NO_LIST: LazyLock<Vec<&str>> =
+    LazyLock::new(|| facts::names(|its| matches!(its.stumbles, facts::Stumbles::EachKind(_))));
 /// The programs that came with the places of threads.
 static OF_THREADS: LazyLock<Vec<&str>> =
     LazyLock::new(|| facts::names(|its| matches!(its.stumbles, facts::Stumbles::EachPlaceToo(_))));
@@ -572,13 +579,18 @@ impl Stumbles {
         let test = self.test();
         let mut kinds: Vec<_> = test.kinds().expect("the list has room for all").collect();
         kinds.sort_unstable_by_key(|turns| turns.first);
-        let has_few = test.places() <= self.most;
+        let has_few = self.lists(program.name, test.places());
         Ok(Places {
             all: test.places(),
             list: (test.list()).filter(|_| has_few).map(Iterator::collect),
             kinds,
             work: self.work() - before,
         })
+    }
+    /// Whether a run of this program that takes all of its places gets a list of them, if there are so many. Bare: a count of places.
+    fn lists(&self, name: &str, places: u64) -> bool {
+        let may = !HAVE_NO_LIST.contains(&name) || wrong!(LuckSaysWhatIsAMust);
+        may && places <= self.most
     }
     fn leaves_nothing(&self) -> Result<(), String> {
         let each = HAS.iter().zip(self.has()).zip(self.had);
@@ -1262,6 +1274,15 @@ impl<'a> Trial<'a> {
                     if !must && !self.budget.has_room() {
                         return ControlFlow::Continue(());
                     }
+                    if must && alone && !self.together.has_time() {
+                        let why = format!(
+                            "the test's time is over after {} of {} places. {MORE_TIME}",
+                            done.len() - 1,
+                            its.all
+                        );
+                        self.goes_wrong(&self.who(), &why);
+                        return ControlFlow::Break(());
+                    }
                     self.stumbles(its, way(place))?
                 }
             }
@@ -1286,7 +1307,7 @@ impl<'a> Trial<'a> {
         for (n, place) in kinds.iter().copied().enumerate() {
             if !self.together.has_time() {
                 let why = format!(
-                    "the test's time is over after {n} of {} kinds of places. Its facts should say `Stumbles::InParts`",
+                    "the test's time is over after {n} of {} kinds of places. {MORE_TIME}",
                     kinds.len()
                 );
                 self.goes_wrong(&self.who(), &why);
@@ -1476,10 +1497,13 @@ fn stumbles(
             // If something else is wrong, it has stopped there.
             if trial.wrong.is_empty()
                 && !together.is_wrong.load(Relaxed)
-                && let Err(why) = together.is_enough(left).and_then(|()| match its.list {
-                    Some(_) => Ok(()),
-                    None => together.knows_enough_kinds(kinds),
-                })
+                && let Err(why) = together
+                    .is_enough(left)
+                    .and_then(|()| match (&its.list, spot) {
+                        (None, None) => together.knows_enough_kinds(kinds),
+                        // All of its places are a must, or it went to a single one that a list names.
+                        (Some(_), _) | (None, Some(_)) => Ok(()),
+                    })
             {
                 trial.goes_wrong(&trial.who(), &why)
             }
@@ -2210,7 +2234,7 @@ fn a_program_alone_stumbles_at_each_kind_of_place() {
         }
     })
 }
-/// If a run alone has no time for each kind, it says so, and isn't green.
+/// If a run alone has no time for what is a must, it says so, and isn't green: each kind, or each place if there is a list.
 #[test]
 #[cfg_attr(
     not(carrick_planted),
@@ -2219,21 +2243,40 @@ fn a_program_alone_stumbles_at_each_kind_of_place() {
 fn a_run_alone_says_that_its_time_is_over() {
     alone(LIMIT, || {
         let hello = Program::new(&Case::plain("hello"));
-        let together = Together {
-            only: Some("hello".to_owned()),
-            until: Some(Instant::now()),
-            ..Together::default()
-        };
-        let (budget, chance) = (Budget(0), Chance(0));
-        let mut trial = Trial::new(&hello, Stumble::WaitOnce, 1, budget, chance, &together);
-        let ControlFlow::Continue(its) = trial.looks() else {
-            panic!("nothing happens to it: {:?}", trial.wrong)
-        };
-        let its = Places { list: None, ..its };
-        let its_end = trial.goes_through(&its);
-        assert!(its_end.is_break(), "it goes on past its time");
-        let says = trial.wrong.concat();
-        assert!(says.contains("time is over after 0 of"), "{says}")
+        for has_list in [false, true] {
+            let together = Together {
+                only: Some("hello".to_owned()),
+                until: Some(Instant::now()),
+                ..Together::default()
+            };
+            let (budget, chance) = (Budget(0), Chance(0));
+            let mut trial = Trial::new(&hello, Stumble::WaitOnce, 1, budget, chance, &together);
+            let ControlFlow::Continue(mut its) = trial.looks() else {
+                panic!("nothing happens to it: {:?}", trial.wrong)
+            };
+            its.list = its.list.filter(|_| has_list);
+            let its_end = trial.goes_through(&its);
+            assert!(its_end.is_break(), "it goes on past its time");
+            let says = trial.wrong.concat();
+            assert!(says.contains("time is over after 0 of"), "{says}")
+        }
+    })
+}
+/// `carries` has 4,000 places in one run and 300,000 in the next. If it had a list whenever there are few enough, luck would say whether a run
+/// alone goes to the first place of each of 184 kinds, or to 4,000 places in half an hour.
+#[test]
+fn luck_does_not_say_what_is_a_must() {
+    alone(LIMIT, || {
+        let test = Stumbles::new(1);
+        for (name, few) in [("hello", true), ("carries", false)] {
+            let has_list =
+                [Stumbles::SOME, Stumbles::SOME + 1].map(|places| test.lists(name, places));
+            assert_eq!(
+                has_list,
+                [few, false],
+                "{name}: with a few places less it would have to go to all of them"
+            )
+        }
     })
 }
 /// A run alone that got to none of its kinds of places says nothing about the program, so it isn't green.
