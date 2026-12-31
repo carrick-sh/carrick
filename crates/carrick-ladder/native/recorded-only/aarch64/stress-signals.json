@@ -1,7 +1,7 @@
 {
   "program": "stress",
   "arch": "aarch64",
-  "program_sha256": "d13a110ed50d2a4197a75b3158e5773fa4c9352bd6256a3ee01035a70438d30c",
+  "program_sha256": "66046bc40f4702af99e6415da440cd45f9fa523ab0b247a24759f2589622b1c3",
   "args": [
     "1",
     "40",
@@ -9,7 +9,7 @@
     "S3"
   ],
   "brings": {
-    "stress": "d13a110ed50d2a4197a75b3158e5773fa4c9352bd6256a3ee01035a70438d30c"
+    "stress": "66046bc40f4702af99e6415da440cd45f9fa523ab0b247a24759f2589622b1c3"
   },
   "kernel": "7.0.0-1020-azure",
   "taken": {
