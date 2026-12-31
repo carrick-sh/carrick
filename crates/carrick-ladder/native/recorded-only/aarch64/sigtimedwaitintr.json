@@ -1,0 +1,46 @@
+{
+  "program": "sigtimedwaitintr",
+  "arch": "aarch64",
+  "program_sha256": "c398dd3de002a741f8a1a7843367c846e5d7b52edbad1123b00acc8c7bf8bab8",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 356,
+  "stdout_sha256": "d351abeadf167cccb4d3f7bb25e6f70b529d275fb7e7559441d15bcefceeabdf",
+  "stdout": "eintr_on_caught_nonset=true\nhandler_ran=true\nwaitset_signum_ok=true\nwaitset_si_code_is_user=true\nwaitset_si_pid_is_child=true\neagain_on_timeout=true\ntimeout_waited=true\nsigchld_ignored_no_eintr=true\nsigchld_ignored_waited=true\nrt_signum_ok=true\nrt_si_signo_ok=true\nrt_si_code_is_user=true\nrt_si_pid_is_child=true\nbad_info_efault=true\nhandler_total_ok=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "15f7bdbe196c7bc4e7d5836ce6c6a9e3b14b3e16995a6e15c118841fa10dd947",
+    "noticed": [
+      56,
+      57,
+      63,
+      64,
+      73,
+      129,
+      134,
+      135,
+      137,
+      167,
+      172,
+      220,
+      222,
+      226,
+      260
+    ],
+    "unnoticed": [
+      96,
+      132,
+      214,
+      215
+    ]
+  }
+}
