@@ -6,6 +6,9 @@
 //! `poll`, `ppoll`, `fstat`, `fstatfs`, `lseek`, `getpeername`) are prevented from targeting it:
 //! `play.rs` remaps raw `TRACE_FD` to `TRACE_FD + 1`, and the generator never spans `TRACE_FD`
 //! in `close_range` or targets `TRACE_FD` in `dup2`/`dup3`.
+#[cfg(target_os = "linux")]
+pub mod night;
+
 use crate::programs::TargetArch;
 #[cfg(target_os = "linux")]
 use crate::{

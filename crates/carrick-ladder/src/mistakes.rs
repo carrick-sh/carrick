@@ -833,6 +833,13 @@ carrick_wire::mistakes! {
     /// Random calls that were never made count as calls that the kernel has stood.
     ARunThatTriesNothingIsGreen => ["carrick-ladder lists_that_try_nothing_are_red"
         says "a run without answers is green"];
+    /// A night's first number stands in the public log as it is.
+    EverybodyReadsTheFirstNumber => ["carrick-ladder night::the_first_number_is_for_whoever_has_the_key"
+        says "the log has the number"] only_on "x86_64";
+    /// The first number can't be encrypted, and the night goes on without the line.
+    NobodyMissesTheLine => ["carrick-ladder night::no_number_without_its_line" says "it goes on without the line"] only_on "x86_64";
+    /// A public log has a difference with its number, and later the kernel stops at one that follows.
+    ADifferenceIsSaidBeforeAStop => ["carrick-ladder night::a_stop_leaves_no_number_behind" says "the log has the number"] only_on "x86_64";
     /// An older Linux record is used even when running on Linux 7.0.
     OlderRecordOnAnyLinux => ["carrick-ladder older_linux_records_are_used_only_where_named"
         says "7.0 must use the main record"];
