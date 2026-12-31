@@ -3,6 +3,7 @@
 extern crate std;
 
 use super::*;
+use crate::regs::StoppedInACall;
 use carrick_arch::{PAGE, Pages, Ticks};
 use carrick_kernel::{
     model::lone,
@@ -5765,7 +5766,7 @@ fn proc_thread_birth_rejects_reused_tid() {
             let p = has_a_child(at, first);
             let tid = has_a_thread(at, &p);
             let one = enter_named_thread(at, &p, tid, b"old-one");
-            let proc = Proc::new(first.family());
+            let proc = Proc::new(first.family(), StoppedInACall::ShowsTheCall);
             let find = |at: &mut At<'_, Top>, k: Key, n: &str| {
                 MadeUp::find(&proc, &mut at.lend(), &by, k, Name::new(n.as_bytes()).unwrap())
             };
@@ -5894,7 +5895,7 @@ fn proc_root_lists_only_processes() {
             let t2 = has_a_thread(at, &p);
             let c1 = enter_named_thread(at, &p, t1, b"sib1");
             let c2 = enter_named_thread(at, &p, t2, b"sib2");
-            let proc = Proc::new(first.family());
+            let proc = Proc::new(first.family(), StoppedInACall::ShowsTheCall);
             let root = Key::row(RowNr::new(0));
             let mut names: Vec<String> = Vec::new();
             let mut mark = Mark(0);
@@ -5949,7 +5950,7 @@ fn proc_task_list_checks_birth() {
             let high = has_a_child(at, first);
             let old = has_a_child(at, first);
             let reused_pid = old.pid;
-            let proc = Proc::new(first.family());
+            let proc = Proc::new(first.family(), StoppedInACall::ShowsTheCall);
             let root = Key::row(RowNr::new(0));
             let old_dir = MadeUp::find(
                 &proc,
@@ -6022,7 +6023,7 @@ fn proc_task_list_across_portions_keeps_all() {
                 }
                 expected.sort_unstable();
 
-                let proc = Proc::new(first.family());
+                let proc = Proc::new(first.family(), StoppedInACall::ShowsTheCall);
                 let root = Key::row(RowNr::new(0));
                 let dir = MadeUp::find(
                     &proc,
@@ -6092,7 +6093,7 @@ fn proc_root_list_portions() {
                 kids.push(c);
             }
             expected.sort();
-            let proc = Proc::new(first.family());
+            let proc = Proc::new(first.family(), StoppedInACall::ShowsTheCall);
             let root = Key::row(RowNr::new(0));
             let mut seen_self = false;
             let mut listed = Vec::new();
@@ -6148,7 +6149,7 @@ fn proc_task_tid_stays_alive_after_exit_and_reuse() {
                 let p_pid = p.pid;
                 let t = has_a_thread(at, &p);
                 let ct = enter_named_thread(at, &p, t, b"sib");
-                let proc = Proc::new(first.family());
+                let proc = Proc::new(first.family(), StoppedInACall::ShowsTheCall);
                 let root = Key::row(RowNr::new(0));
                 let p_dir = MadeUp::find(
                     &proc,
@@ -6271,7 +6272,7 @@ fn proc_rejects_leading_zero_and_other_process_tid() {
                 let p2 = has_a_child(at, first);
                 let t2 = has_a_thread(at, &p2);
                 let ct2 = enter_named_thread(at, &p2, t2, b"other");
-                let proc = Proc::new(first.family());
+                let proc = Proc::new(first.family(), StoppedInACall::ShowsTheCall);
                 let root = Key::row(RowNr::new(0));
                 assert!(
                     matches!(
@@ -6340,7 +6341,7 @@ fn proc_all_rows_reject_reused_process_and_thread() {
         || {
             with_proc_machine(|at, me, first| {
                 let by = Asker::nobody(me);
-                let proc = Proc::new(first.family());
+                let proc = Proc::new(first.family(), StoppedInACall::ShowsTheCall);
                 let root = Key::row(RowNr::new(0));
                 let find = |at: &mut At<'_, Top>, k: Key, n: &str| {
                     MadeUp::find(&proc, &mut at.lend(), &by, k, Name::new(n.as_bytes()).unwrap())
@@ -6658,7 +6659,7 @@ fn proc_all_rows_and_questions_matrix() {
     alone("family::tests::proc_all_rows_and_questions_matrix", || {
         with_proc_machine(|at, me, first| {
             let by = Asker::nobody(me);
-            let proc = Proc::new(first.family());
+            let proc = Proc::new(first.family(), StoppedInACall::ShowsTheCall);
             let root = Key::row(RowNr::new(0));
             let self_link = Key::row(RowNr::new(1));
             let find = |at: &mut At<'_, Top>, k: Key, n: &str| {
@@ -6768,7 +6769,7 @@ fn proc_all_rows_and_questions_matrix() {
 /// What waits of every signal that can wait, for the process and for its first thread, each with a value.
 fn fills_its_queues(at: &mut At<'_, Top>, by: &Member<Fake>, whose: &Member<Fake>) {
     let never = SignalSet::unstoppable().with(Signal::SIGCONT.into());
-    let info = SigInfo::sent(Signal::SIGUSR1, SigCode::USER, Pid::FIRST, Uid(0));
+    let info = SigInfo::sent(Signal::SIGUSR1, SigCode::USER, Some(Pid::FIRST), Uid(0));
     let value = signal::Brings::Said(info.said_with(None).expect("the rest is 0"));
     whose.signals.holds_back_only(at, Nth::FIRST, SignalSet::EVERY);
     for signal in Signal::all().filter(|signal| !never.has(*signal)) {
@@ -6844,7 +6845,7 @@ fn proc_exe_returns_gone_when_leader_exits_while_sibling_lives() {
         || {
             with_proc_machine(|at, me, first| {
                 let by_first = Asker::nobody(me);
-                let proc = Proc::new(first.family());
+                let proc = Proc::new(first.family(), StoppedInACall::ShowsTheCall);
                 let root = Key::row(RowNr::new(0));
                 let find = |at: &mut At<'_, Top>, k: Key, n: &str| {
                     MadeUp::find(&proc, &mut at.lend(), &by_first, k, Name::new(n.as_bytes()).unwrap())

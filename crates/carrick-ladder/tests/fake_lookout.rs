@@ -106,6 +106,10 @@ impl Cx<'_, '_> {
             toy.news.once_more()
         })
     }
+    /// Somebody else has taken what was there. That's no news.
+    fn goes(&mut self, its: Its) {
+        its.with(self.at, |toy, _| toy.there = There::Nothing)
+    }
     fn lookout(&mut self) -> Ref<All> {
         let by = Tally::new(self.at).expect("there is memory");
         self.lookout_of(by)
@@ -288,6 +292,56 @@ fn a_container_watches_so_many_things() {
         }
         cx.drains()
     })
+}
+/// Something comes for one of those that are watched, somebody hears of that, and it goes again. The others have nothing, and nobody asks them.
+///
+/// So 1,000 of them cost more than 10 only where the kernel goes down a tree: that has 10 levels then, and not 4. That a whole machine does exactly
+/// the same work for both is `an_event_costs_exactly_this`.
+#[test]
+fn an_event_costs_a_way_down_a_tree_however_many_are_watched() {
+    once(
+        "an_event_costs_a_way_down_a_tree_however_many_are_watched",
+        32 << 20,
+        |cx| {
+            let [few, many] = [10, 1_000].map(|watched| {
+                let lookout = cx.lookout();
+                let all: Vec<_> = (0..watched).map(|_| nothing_there()).collect();
+                for (key, its) in (0..).zip(&all) {
+                    drop(cx.adds(&lookout, key, its).expect("there is memory"));
+                }
+                // Each has had something once, and then nothing any more.
+                all.iter().for_each(|its| cx.comes(its));
+                cx.drains();
+                assert_eq!(cx.takes(&lookout), watched, "all of them");
+                all.iter().for_each(|its| cx.goes(its));
+                assert_eq!(cx.takes(&lookout), 0, "and none");
+                cx.drains();
+                // The first, one in the middle, and the last.
+                let steps = [0, all.len() / 2, all.len() - 1].map(|which| {
+                    let its = all[which];
+                    let ((), steps) = OneEach::steps_of(|| {
+                        cx.comes(its);
+                        cx.drains();
+                        assert_eq!(cx.takes(&lookout), 1, "who has something");
+                        cx.goes(its);
+                        cx.drains();
+                        assert_eq!(cx.takes(&lookout), 0, "and now nobody has")
+                    });
+                    steps
+                });
+                cx.ends(lookout);
+                cx.drains();
+                steps
+            });
+            println!("steps with 10: {few:?}, and with 1,000: {many:?}");
+            for (few, many) in few.into_iter().zip(many) {
+                assert!(
+                    many <= 3 * few,
+                    "{few} steps with 10, and {many} with 1,000"
+                )
+            }
+        },
+    )
 }
 /// Whoever adds something hears that there is no memory, at each place where some is taken. Nothing has changed then.
 ///

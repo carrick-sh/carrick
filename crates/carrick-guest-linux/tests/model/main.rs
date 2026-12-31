@@ -44,7 +44,7 @@ mod timers;
 mod told;
 use carrick_kernel::model::{machine, platform};
 use instead::{fewer_in_the_model, tests_beside, wrong};
-use linux_family::{Member, Remains};
+use linux_family::{Member, ProcSyscall, Remains};
 
 /// How long a program's first stack is. No order depends on it.
 const STACK: usize = 8 << 20;

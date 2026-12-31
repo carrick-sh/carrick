@@ -172,7 +172,7 @@ mod worked;
 #[cfg(test)]
 use {
     instead::{fewer_in_the_model, tests_beside, wrong},
-    linux_family::{Member, Remains},
+    linux_family::{Member, ProcSyscall, Remains},
 };
 /// How long a program's first stack is. No order depends on it.
 #[cfg(test)]

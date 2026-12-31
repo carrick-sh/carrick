@@ -37,6 +37,11 @@ numbered! {
         Stop = 3,
         /// The host has moved the wall clock ahead; wake sleepers waiting on a wall-clock time.
         WallClock = 4,
+        /// The embedder would like the job's program to stop what it is doing, as with Ctrl-C. The program decides. Like a kill, it's
+        /// done once the kernel asks for its next command.
+        Interrupt = 5,
+        /// The same, and it should end.
+        Finish = 6,
     }
 }
 

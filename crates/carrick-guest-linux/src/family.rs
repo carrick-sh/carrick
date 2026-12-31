@@ -2021,6 +2021,18 @@ impl<S: Sys> Member<S> {
     ) -> Result<bool, signal::NotSent> {
         self.sends_as(at, whom, signal, to, Sender::Process(self.pid).into())
     }
+    /// Somebody outside of the container sends this process a signal.
+    pub(crate) fn is_asked(&self, at: &mut At<'_, Top>, signal: Signal) {
+        let from = if wrong!(ItHasAskedItself) {
+            Sender::Process(self.pid)
+        } else {
+            Sender::Outside
+        };
+        let (whom, to) = (Whom::One(self.pid), signal::To::Process);
+        let sent = self.sends_as(at, whom, Some(signal), to, from.into());
+        // It may have ended, and wait for its parent. That is as good.
+        must(sent.ok(), "neither SIGINT nor SIGTERM stops anybody");
+    }
     /// This one gets it, in the caller's hold of the family's lock.
     // In a function of its own, or its caller would have room for this too in a hold that goes through many processes.
     #[inline(never)]
@@ -4585,6 +4597,8 @@ mod planted {
 pub(crate) enum ThreadState {
     Running,
     Sleeping,
+    /// No signal ends its sleep *(record: `proc_asleep`)*.
+    SleepingDeep,
     Stopped,
     Zombie,
 }
@@ -4594,14 +4608,16 @@ impl ThreadState {
         match live {
             signal::LiveState::Stopped => ThreadState::Stopped,
             signal::LiveState::Sleeping => ThreadState::Sleeping,
+            signal::LiveState::SleepingDeep => ThreadState::SleepingDeep,
             signal::LiveState::Running => ThreadState::Running,
         }
     }
-    /// Bare: ASCII state letter (`R`, `S`, `T`, `Z`).
+    /// Bare: ASCII state letter (`R`, `S`, `D`, `T`, `Z`).
     pub(crate) const fn letter(self) -> u8 {
         match self {
             ThreadState::Running => b'R',
             ThreadState::Sleeping => b'S',
+            ThreadState::SleepingDeep => b'D',
             ThreadState::Stopped => b'T',
             ThreadState::Zombie => b'Z',
         }
@@ -4776,6 +4792,8 @@ const PROC_SCAN_LIMIT: usize = 64;
 pub(crate) enum ProcSyscall {
     Running,
     Waiting(WaitingIn),
+    /// Its process has stopped, and it has counted itself among those that stand. It may be on its way to its sleep still.
+    Stands(WaitingIn),
     Zombie,
 }
 
@@ -5108,7 +5126,7 @@ impl<S: Sys> Family<S> {
                 }
                 Person::Lives { member, main, .. } => {
                     let nth = checked.nth.unwrap_or(*main);
-                    let Some(waiting) = member.signals.proc_thread_syscall(at, nth) else {
+                    let Some(its) = member.signals.proc_thread_syscall(at, nth) else {
                         return if checked.is_leader {
                             Ok(ProcSyscall::Zombie)
                         } else {
@@ -5121,10 +5139,7 @@ impl<S: Sys> Family<S> {
                     if wrong!(ProcSyscallAlwaysRunning) {
                         return Ok(ProcSyscall::Running);
                     }
-                    Ok(match waiting {
-                        Some(w) => ProcSyscall::Waiting(w),
-                        None => ProcSyscall::Running,
-                    })
+                    Ok(its)
                 }
                 Person::Comes | Person::Thread { .. } | Person::OnlyAName(_) => Err(Errno::ESRCH),
             }
