@@ -40,6 +40,7 @@ mod parts;
 
 crate::scenarios! {
     news_before_the_entry = news_before_the_entry::<SHIPS>, Some(1);
+    a_read_of_nothing = a_read_of_nothing::<SHIPS>, Some(1);
     a_cancel_beside_the_try = a_cancel_beside_the_try::<SHIPS>, Some(2);
     a_cancel_of_half_a_write = a_cancel_of_half_a_write::<SHIPS>, Some(2);
     two_reads_and_bytes_for_one = two_reads_and_bytes_for_one::<SHIPS>, Some(2);
@@ -272,6 +273,26 @@ fn news_before_the_entry<const SHIPS: bool>() {
     first.begins(&its, &side, op).expect(GOES_ON);
     assert_eq!(first.hears(&place, 1), [done(1, 1)], "how it ended");
     assert_eq!(first.first_bytes(1), [letter(2)], "what has come");
+    stage.over(1, its, (first, side, place, reader))
+}
+/// A program asks for no bytes, only to hear when some are there. One comes, wherever that is beside the call. It's over with none, and the byte is
+/// still there.
+fn a_read_of_nothing<const SHIPS: bool>() {
+    let stage = Stage::<SHIPS>::new();
+    let [first, second] = [0, 2].map(|n| stage.program(n));
+    let (reader, writer) = stage.pipe();
+    let (side, its, place) = (
+        stage.reads(&reader),
+        stage.operations(&first),
+        stage.place(),
+    );
+    stage.has_a_thread(1, &its, &first);
+    beside_as::<SHIPS>(stage.world, 2, move || a_byte_comes(&second, &writer));
+    let op = stage.op(&its, 1, bytes(0, 0), &place);
+    first.begins(&its, &side, op).expect(GOES_ON);
+    assert_eq!(first.hears(&place, 1), [done(1, 0)], "how it ended");
+    let next = first.looks(&reader).bytes;
+    assert_eq!(next, 1, "a read of nothing is over, and nothing is there");
     stage.over(1, its, (first, side, place, reader))
 }
 /// A byte comes, and the program wants its operation no more. Either the program has the byte, or it's still in the pipe.

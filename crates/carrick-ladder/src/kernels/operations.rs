@@ -4,6 +4,7 @@ use carrick_bare::TestSpec;
 
 pub(super) const ROWS: &[TestSpec] = &[
     in_all("an_operation_goes_on_after_its_call"),
+    in_all("a_read_of_nothing_waits_for_a_byte"),
     in_all("a_cancel_beside_the_try"),
     in_all("the_last_handle_beside_the_try"),
     in_all("the_last_handle_beside_a_first_try"),

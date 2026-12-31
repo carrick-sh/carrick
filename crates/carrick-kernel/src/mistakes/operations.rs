@@ -115,4 +115,9 @@ carrick_wire::mistakes! {
     AllOperationsGoAtOnce => ["carrick-ladder a_hold_is_short_with_as_many_as_there_may_be" says "the program ends"];
     /// A program's operations are made, and there is no memory for the hidden thread. Nobody sees them, and they stay.
     TheOneThatNobodySeesStays => ["carrick-ladder a_first_operation_without_memory_never_was" says "never came back"];
+    /// A read of 0 bytes is over before a byte is there. A program that waits so asks again and again.
+    AReadOfNothingIsOverAtOnce => [
+        "carrick-kernel model::operations::many::a_read_of_nothing" says "a read of nothing is over, and nothing is there",
+        "carrick-kernel model::operations::ships::a_read_of_nothing" says "a read of nothing is over, and nothing is there",
+        "carrick-ladder a_read_of_nothing_waits_for_a_byte" says "the program has heard"];
 }

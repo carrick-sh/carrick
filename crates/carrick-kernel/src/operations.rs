@@ -21,7 +21,7 @@ use crate::{
     AllIdle, Cx, Finding, Hidden, HiddenRole, StreamEnd, finishes,
     lookout::{
         self, A_FEW, After, Asked, Entry, InParts, Kind, Lookout, Lookouts, NotAdded, NotThere,
-        Nth, Onlookers, Saw, Sight, Thing, Times, Turn, ends_in_parts, goes_on,
+        Nth, Onlookers, Saw, Sight, There, Thing, Times, Turn, ends_in_parts, goes_on,
     },
     pipe::{Awaits, Begins, Counts, End, Moved, Reader, Seen, Sees, Writer},
     shown::Rests,
@@ -203,7 +203,9 @@ pub trait Ends<S: Sys>: Send + Sync + 'static {
 /// How an operation has ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HowItEnds {
-    /// So much has moved. A reader has what was there, and a writer all, unless something else ended it in the middle.
+    /// So much has moved. A reader has what was there. **A read of 0 bytes waits until some are there,** and takes none. A writer has given all,
+    /// unless something else ended it in the middle: a write that was cancelled after a part of it was in ends so too, with fewer bytes than it
+    /// asked for. By that a personality can tell the two apart.
     Done(
         /// Bare: a count of bytes.
         usize,
@@ -873,6 +875,12 @@ impl<S: Sys> Side<S> {
         }
         #[cfg(not(any(test, carrick_planted)))]
         let _ = by;
+        if let PipeEnd::Reads(end) = &self.end
+            && what.memory.len == 0
+            && !wrong!(AReadOfNothingIsOverAtOnce)
+        {
+            return looks_for_bytes(end, here.at);
+        }
         let left = must(what.memory.len.checked_sub(what.done), "no more than it is");
         let pieces = what.memory.behind(what.done);
         let memory = &mut Transfer::of_pieces(here.space, pieces, left);
@@ -881,6 +889,20 @@ impl<S: Sys> Side<S> {
             PipeEnd::Writes(end) => end.write(here.at, here.me, memory, begins, |_| None),
         }
     }
+}
+/// The try of a read of 0 bytes. It takes none, and is over once some are there. Somebody else may have them by the time that the program hears
+/// of it.
+fn looks_for_bytes<S: Sys>(from: &Reader<S>, at: &mut At<'_, Top>) -> Moved {
+    let Seen {
+        there, others_gone, ..
+    } = from.look(at);
+    let end = match there {
+        // Before the end: the last bytes may still be there when nobody writes any more.
+        There::Something => End::Done,
+        There::Nothing if others_gone => End::NobodyWrites,
+        There::Nothing => End::WouldWait,
+    };
+    Moved { bytes: 0, end }
 }
 impl<S: Sys> InParts<S> for Side<S> {
     const REST: usize = offset_of!(Self, rest);

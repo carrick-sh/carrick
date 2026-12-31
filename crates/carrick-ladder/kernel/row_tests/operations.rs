@@ -23,6 +23,7 @@ use carrick_wire::Racy;
 pub(super) fn row(row: &mut Row<'_, '_, '_>, test: &str) -> bool {
     let (does, end) = match test {
         "an_operation_goes_on_after_its_call" => (Does::Reads, WELL),
+        "a_read_of_nothing_waits_for_a_byte" => (Does::ReadsNothing, WELL),
         "a_cancel_beside_the_try" => (Does::Cancels, WELL),
         "the_last_handle_beside_the_try" => (Does::ClosesBesideTheThread, WELL),
         "the_last_handle_beside_a_first_try" => (Does::ClosesBesideACall, WELL),
@@ -76,6 +77,7 @@ static AFTER_THE_END: AtomicU32 = AtomicU32::new(0);
 enum Does {
     /// The numbers below are for the rows of `exec.rs` and `members.rs`.
     Reads = 200,
+    ReadsNothing,
     Cancels,
     ClosesBesideTheThread,
     ClosesBesideACall,
@@ -100,8 +102,9 @@ enum Does {
     IsTheOtherOne,
     IsTheChild,
 }
-const FIRST_ONES: [Does; 16] = [
+const FIRST_ONES: [Does; 17] = [
     Does::Reads,
+    Does::ReadsNothing,
     Does::Cancels,
     Does::ClosesBesideTheThread,
     Does::ClosesBesideACall,
@@ -436,6 +439,31 @@ impl Works {
             &[(1, HowItEnds::Done(1)), (2, HowItEnds::Done(1))],
         );
         assert_eq!(byte_at(cx, UNTOUCHED + 1), b'b');
+        cx.end_thread(WELL)
+    }
+    /// It only wants to hear of a byte, and takes none. Once nobody writes any more, it ends as any other read.
+    fn reads_nothing(&self, cx: &mut Cx<'_, Machine>) {
+        let (scene, all) = (self.scene(&mut cx.at), self.its(cx));
+        let asks = |cx: &mut Cx<'_, Machine>, nr| {
+            let what = (nr, &scene, Slow::No);
+            let begun = self.begins(cx, &all, &scene.reads, what, bytes_at(UNTOUCHED, 0));
+            begun.expect("one operation");
+        };
+        asks(cx, 1);
+        hears(cx, &scene, &[]);
+        writes(cx, &scene, b'a');
+        hears(cx, &scene, &[(1, HowItEnds::Done(0))]);
+        // The byte is there, so this one is over at once. And then somebody takes it.
+        asks(cx, 2);
+        let two = [1, 2].map(|nr| (nr, HowItEnds::Done(0)));
+        hears(cx, &scene, &two);
+        assert_eq!(takes(cx, &scene, 2), 1, "a read of nothing has taken it");
+        asks(cx, 3);
+        hears(cx, &scene, &two);
+        scene.closes_writes(&mut cx.at.lend());
+        finishes::<Machine>(&mut cx.at.lend());
+        let [one, two] = two;
+        hears(cx, &scene, &[one, two, (3, HowItEnds::NobodyIsThere)]);
         cx.end_thread(WELL)
     }
     /// The write of a byte, and whoever tries that is in the middle.
@@ -834,6 +862,7 @@ impl ThreadRole<Machine> for Works {
         let with = || self.scene.as_ref().expect("its maker gave it one");
         match self.does {
             Does::Reads => self.reads_two(cx),
+            Does::ReadsNothing => self.reads_nothing(cx),
             Does::Cancels => self.cancels(cx),
             Does::ClosesBesideTheThread => self.closes_beside(cx, Who::TheThread),
             Does::ClosesBesideACall => self.closes_beside(cx, Who::ItsCall),

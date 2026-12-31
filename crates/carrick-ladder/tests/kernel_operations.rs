@@ -18,6 +18,10 @@ fn an_operation_goes_on_after_its_call() {
     machine::passes(&KERNEL, "an_operation_goes_on_after_its_call", 100);
 }
 #[test]
+fn a_read_of_nothing_waits_for_a_byte() {
+    machine::passes(&KERNEL, "a_read_of_nothing_waits_for_a_byte", 100);
+}
+#[test]
 fn a_cancel_beside_the_try() {
     machine::passes(&KERNEL, "a_cancel_beside_the_try", 100);
 }
