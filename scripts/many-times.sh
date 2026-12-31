@@ -23,7 +23,11 @@ read -ra names <<< "$*"
 for name in "${names[@]}"; do
     [[ $name =~ ^[A-Za-z0-9_-]+$ ]] || { echo "this is no name of a program: $name" >&2; exit 2; }
 done
-one() { CARRICK_ALONE=yes CARRICK_CASE=$1 cargo test --quiet --locked -p carrick-ladder --test slice3 -- --exact cases_that_run_already; }
+one() {
+    local half=cases_that_run_already_a_m
+    [[ $1 < n ]] || half=cases_that_run_already_n_z
+    CARRICK_ALONE=yes CARRICK_CASE=$1 cargo test --quiet --locked -p carrick-ladder --test slice3 -- --exact "$half"
+}
 cargo test --locked -p carrick-ladder --test slice3 --no-run || exit 1
 SECONDS=0
 

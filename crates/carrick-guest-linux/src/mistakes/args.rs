@@ -39,15 +39,15 @@ carrick_wire::mistakes! {
     SmallPiecesNeedMemory => ["carrick-guest-linux calls::small_writev_and_readv_need_no_memory"
         says "small writev and readv must take no heap pieces"];
     /// A bad length of `clone3`'s record is EFAULT if the place is bad too.
-    TheSizeComesAfterThePlace => ["carrick-ladder cases_that_run_already" says "clone3: not as on Linux"];
+    TheSizeComesAfterThePlace => ["carrick-ladder cases_that_run_already_a_m" says "clone3: not as on Linux"];
     /// Whoever has a longer record than this kernel knows can't ask for anything, though the rest of it is 0.
-    ALongerRecordIsRefused => ["carrick-ladder cases_that_run_already" says "clone3: not as on Linux"];
+    ALongerRecordIsRefused => ["carrick-ladder cases_that_run_already_a_m" says "clone3: not as on Linux"];
     /// A program asks `clone3` for something that this kernel hasn't heard of, and never learns that it hasn't got it.
-    NonsenseBehindTheEndIsFine => ["carrick-ladder cases_that_run_already" says "clone3: not as on Linux"];
+    NonsenseBehindTheEndIsFine => ["carrick-ladder cases_that_run_already_a_m" says "clone3: not as on Linux"];
     /// Nobody can read the first bytes of a record, and the program doesn't hear that it asks for something that this kernel hasn't heard of.
-    TheRecordComesFirst => ["carrick-ladder cases_that_run_already" says "clone3-order: not as on Linux"];
+    TheRecordComesFirst => ["carrick-ladder cases_that_run_already_a_m" says "clone3-order: not as on Linux"];
     /// The same if nobody can read the page after the one where that is.
-    APieceLiesInTwoPages => ["carrick-ladder cases_that_run_already" says "clone3-order: not as on Linux"];
+    APieceLiesInTwoPages => ["carrick-ladder cases_that_run_already_a_m" says "clone3-order: not as on Linux"];
     /// A bad second number in `clone3`'s `set_tid` is EINVAL, though Linux doesn't get as far as that number.
     EachChosenNumberCounts => ["carrick-ladder clone3::only_the_first_number_is_a_mistake" says "which numbers are a mistake"];
     /// There is room for more events than an `int` can count the bytes of, and the call takes that.
