@@ -24,7 +24,7 @@ jobs:
         # Each line is one machine, so that all of it is there in about the time that the longest takes.
         # Nothing with four CPUs: these machines have four, but only two cores.
         # A new timed program needs a place here: nothing notices one that is missing.
-        rows: [m1, m2, m3, m4, m5, m6, m7, m8, m9, m10]
+        rows: [m1, m2, m3, m4, m5, m6, m7, m8, m9, m10, m11, m12, m13, m14, m15, m16]
     steps:
       # Never write an input into a command itself: a shell would read it.
       - run: |
@@ -46,10 +46,10 @@ jobs:
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
-      # Only the older Intel model counts here. On others it ends at once.
+      # Only Intel counts here. On others it ends at once.
       - run: grep -m1 'model name' /proc/cpuinfo
       - run: |
-          grep -q 8370C /proc/cpuinfo || { echo "another CPU, so nothing is measured"; exit 0; }
+          grep -m1 'model name' /proc/cpuinfo | grep -qi 'intel' /proc/cpuinfo || { echo "another CPU, so nothing is measured"; exit 0; }
           (cd old && rustup toolchain install --no-self-update && cargo build --locked --release -p carrick-ladder --bin against-docker)
           (cd new && cargo build --locked --release -p carrick-ladder --bin against-docker)
           echo always | sudo tee /sys/kernel/mm/transparent_hugepage/enabled
