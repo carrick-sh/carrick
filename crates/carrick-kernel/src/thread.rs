@@ -799,6 +799,7 @@ impl<'a, S: Sys> Cx<'a, S> {
                         })
                     }
                 }
+                Trap::PageFault { .. } | Trap::Fault(_) if wrong!(AFaultIsNoStep) => (),
                 Trap::Syscall { .. } | Trap::PageFault { .. } | Trap::Fault(_) => cpu.gets_on(),
             }
             self.see_to(left)

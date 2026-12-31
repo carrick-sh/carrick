@@ -408,7 +408,9 @@ impl<S: Sys> ThisCpu<S> {
         }
         // The earlier one first, so the slice's end needs no trip of its own.
         self.alarm_by(self.turn.puts_off(now));
-        self.arm_slice_if_unset(now, slice_ticks)
+        if !wrong!(AWaitHasNoSlice) {
+            self.arm_slice_if_unset(now, slice_ticks)
+        }
     }
     /// This CPU owes a wake from now on. The limit begins here and not at the end of the call, which may still take its time.
     fn has_a_debt(&self, until: Ticks) {
@@ -1969,7 +1971,11 @@ impl RunQueue {
         }
         if waits {
             // This CPU counts as `sliced` already, since somebody waits. So whoever comes now needs no other one.
-            return Goes::StaysForNow(self.pay(cpu));
+            return Goes::StaysForNow(if wrong!(WhoeverWaitsPutsTheDebtOff) {
+                PutAction::Nothing
+            } else {
+                self.pay(cpu)
+            });
         }
         if !wrong!(SlicedClearedOutsideLock) {
             self.sliced.0 &= !bit(cpu);
@@ -4060,6 +4066,37 @@ mod tests {
         // SAFETY: it lives for the test.
         unsafe { queue.restrict_from(NonNull::from(&runs), CpuSet::only(CpuId(1)), None) };
         assert_eq!(goes(&mut queue), Goes::Leaves, "it may no longer be here")
+    }
+    /// A CPU owes a wake, and another thread comes that has to wait for the one here. The CPU pays all the same, because the owed one doesn't need this
+    /// CPU.
+    #[test]
+    fn a_debt_is_paid_though_somebody_waits() {
+        const ME: CpuId = CpuId(0);
+        let mut queue = RunQueue::new(2);
+        let rest = queue.sleep(
+            LAST_ON_1,
+            Wakes::IfAnotherWants,
+            0,
+            NOBODY_WAITS,
+            Question::No,
+        );
+        assert_eq!(rest, Rest::Sleep);
+        let [runs, comes] = [ME; 2].map(seat);
+        let owed = seat(LAST_ON_1);
+        // SAFETY: it lives for the test.
+        let may = unsafe { queue.restrict_from(NonNull::from(&comes), CpuSet::only(ME), None) };
+        assert!(may.is_some());
+        // SAFETY: as in `put`.
+        let wakes = unsafe { queue.put_by_call(NonNull::from(&owed), ME) };
+        assert_eq!(wakes, PutAction::Owes { until: Ticks(0) });
+        put_from(&mut queue, &comes, ME);
+        assert_eq!(
+            queue.goes(ME, &runs, Arrival::HasToWait),
+            Goes::StaysForNow(PutAction::Wake(LAST_ON_1)),
+            "the owed one waits too"
+        );
+        assert_eq!(queue.take(LAST_ON_1, Ticks(0)), Some(NonNull::from(&owed)));
+        assert_eq!(queue.take(ME, Ticks(0)), Some(NonNull::from(&comes)))
     }
     /// `goes` clears `sliced` inside the lock when no other thread waits for this CPU (point 4).
     #[test]

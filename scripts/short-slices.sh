@@ -49,7 +49,8 @@ in_a_debt=debts::a_slice_ends_in_the_middle_of_a_debt
 # In these the way out to a program takes 50 us or more. A slice has to be longer than that, or it's always over before the program begins. It's 3 ms
 # on a real CPU, however slow that is.
 way_out="turns::a_turn_isnt_over_before_the_program_has_begun turns::a_slow_way_out_is_no_turn
-turns::whoever_waits_has_the_next_turn turns::a_call_lets_in_whoever_waits turns::a_brake_hides_no_earlier_time"
+turns::whoever_waits_has_the_next_turn turns::a_call_lets_in_whoever_waits turns::a_page_fault_lets_in_whoever_waits
+turns::a_brake_hides_no_earlier_time turns::a_slice_ends_a_turn_in_which_nothing_happens"
 
 said=$(mktemp)
 clock_log=$(mktemp)
