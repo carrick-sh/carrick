@@ -128,4 +128,8 @@ carrick_wire::mistakes! {
     ReadLooksUpFdAgain => ["carrick-ladder meetings::a_call_keeps_its_file_after_close_and_reuse"
         says "the read got a byte from the new pipe",
         "carrick-ladder s8_ends_as_on_linux" says "it reads from the wrong pipe: 2"];
+    /// `read` checks the buffer address before rejecting reads from a non-readable file (epoll set, pidfd).
+    ReadChecksAddressBeforeNonReadable => ["carrick-ladder programs_from_the_manuals" says "proc_stat-writev: not as on Linux"];
+    /// `readv` reads the `iovec` list before rejecting reads from a non-readable file (epoll set, pidfd).
+    ReadvReadsListBeforeNonReadableCheck => ["carrick-ladder programs_from_the_manuals" says "proc_stat-writev: not as on Linux"];
 }

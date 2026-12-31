@@ -808,33 +808,36 @@ fn with_threads() {
 }
 
 fn writev_ro() {
+    const READV: u64 = number(19, 65);
     const WRITEV: u64 = number(20, 66);
+    const PIDFD_OPEN: u64 = 434;
     const O_WRONLY: u64 = 1;
     const O_RDWR: u64 = 2;
 
     let buf = *b"x";
+    let mut rbuf = *b"x";
     let valid_iov: [[u64; 2]; 1] = [[buf.as_ptr() as u64, 1]];
     let bad_piece_iov: [[u64; 2]; 1] = [[NOWHERE, 1]];
+    let kern_piece_iov: [[u64; 2]; 1] = [[KERNELS, 1]];
 
-    let probe = |label: &[u8], flags: u64| {
-        title(label);
-        let fd = open(c"/proc/self/stat", flags);
-        if fd < 0 {
-            say(b"  open ", fd);
-            return;
-        }
-        let fd = fd as u64;
-        say(b"  open_ok ", 1);
+    let probe_write = |fd: u64| {
         say(b"  write valid ", call(WRITE, [fd, buf.as_ptr() as u64, 1]));
+        say(b"  write zero ", call(WRITE, [fd, buf.as_ptr() as u64, 0]));
         say(b"  write bad_buf ", call(WRITE, [fd, NOWHERE, 1]));
+        say(b"  write kern_buf ", call(WRITE, [fd, KERNELS, 1]));
         say(
             b"  writev valid ",
             call(WRITEV, [fd, valid_iov.as_ptr() as u64, 1]),
         );
         say(b"  writev bad_iov ", call(WRITEV, [fd, NOWHERE, 1]));
+        say(b"  writev bad_iov_2 ", call(WRITEV, [fd, 8, 2]));
         say(
             b"  writev bad_piece ",
             call(WRITEV, [fd, bad_piece_iov.as_ptr() as u64, 1]),
+        );
+        say(
+            b"  writev kern_piece ",
+            call(WRITEV, [fd, kern_piece_iov.as_ptr() as u64, 1]),
         );
         say(
             b"  writev zero_cnt ",
@@ -848,12 +851,77 @@ fn writev_ro() {
             b"  writev huge_cnt ",
             call(WRITEV, [fd, valid_iov.as_ptr() as u64, 1025]),
         );
+    };
+
+    let probe_read = |fd: u64, buf: &mut [u8; 1]| {
+        let valid_riov: [[u64; 2]; 1] = [[buf.as_mut_ptr() as u64, 1]];
+        say(
+            b"  read valid ",
+            call(READ, [fd, buf.as_mut_ptr() as u64, 1]),
+        );
+        say(
+            b"  read zero ",
+            call(READ, [fd, buf.as_mut_ptr() as u64, 0]),
+        );
+        say(b"  read bad_buf ", call(READ, [fd, NOWHERE, 1]));
+        say(b"  read kern_buf ", call(READ, [fd, KERNELS, 1]));
+        say(
+            b"  readv valid ",
+            call(READV, [fd, valid_riov.as_ptr() as u64, 1]),
+        );
+        say(b"  readv bad_iov ", call(READV, [fd, NOWHERE, 1]));
+        say(b"  readv bad_iov_2 ", call(READV, [fd, 8, 2]));
+        say(
+            b"  readv bad_piece ",
+            call(READV, [fd, bad_piece_iov.as_ptr() as u64, 1]),
+        );
+        say(
+            b"  readv kern_piece ",
+            call(READV, [fd, kern_piece_iov.as_ptr() as u64, 1]),
+        );
+        say(
+            b"  readv zero_cnt ",
+            call(READV, [fd, valid_riov.as_ptr() as u64, 0]),
+        );
+        say(
+            b"  readv neg_cnt ",
+            call(READV, [fd, valid_riov.as_ptr() as u64, (-1i64) as u64]),
+        );
+        say(
+            b"  readv huge_cnt ",
+            call(READV, [fd, valid_riov.as_ptr() as u64, 1025]),
+        );
+    };
+
+    let probe_proc = |label: &[u8], flags: u64| {
+        title(label);
+        let fd = open(c"/proc/self/stat", flags);
+        if fd < 0 {
+            say(b"  open ", fd);
+            return;
+        }
+        let fd = fd as u64;
+        say(b"  open_ok ", 1);
+        probe_write(fd);
         must(call(CLOSE, [fd]));
     };
 
-    probe(b"O_RDONLY /proc/self/stat", 0);
-    probe(b"O_WRONLY /proc/self/stat", O_WRONLY);
-    probe(b"O_RDWR /proc/self/stat", O_RDWR);
+    probe_proc(b"O_RDONLY /proc/self/stat", 0);
+    probe_proc(b"O_WRONLY /proc/self/stat", O_WRONLY);
+    probe_proc(b"O_RDWR /proc/self/stat", O_RDWR);
+
+    title(b"epoll set");
+    let epfd = must(call(EPOLL_CREATE1, [0]));
+    probe_write(epfd);
+    probe_read(epfd, &mut rbuf);
+    must(call(CLOSE, [epfd]));
+
+    title(b"pidfd");
+    let pid = must(call(GETPID, []));
+    let pidfd = must(call(PIDFD_OPEN, [pid, 0]));
+    probe_write(pidfd);
+    probe_read(pidfd, &mut rbuf);
+    must(call(CLOSE, [pidfd]));
 }
 
 fn main(start: Start) {
