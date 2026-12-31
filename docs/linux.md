@@ -1025,9 +1025,6 @@ Nobody has chosen these for good. Don't rely on them.
 - **`/proc/<pid>/comm` and `/proc/<pid>/task/<tid>/comm`.**
   Reports mode `0o100644` and size `0`. Reading returns `<name>\n` (matching `PR_GET_NAME`). Writing is allowed only for threads of the caller's own process (another process gets `EINVAL`), copies up to 15 bytes verbatim without stripping a trailing `\n` (matching Linux 7.0's `proc_comm` record), and returns the full requested write length.
 
-- **`writev` on `/proc` files.**
-  With a bad `iovec` list pointer on a read-only `/proc` file (such as `/proc/self/stat`), carrick reads the `iovec` list first and returns `EFAULT`, whereas Linux checks the file first and returns `EINVAL` (or `EBADF` when opened `O_RDONLY`).
-
 ## Missing, and often wanted
 
 - **Files that can be written.** A program can read the files of its image, and can't write any or

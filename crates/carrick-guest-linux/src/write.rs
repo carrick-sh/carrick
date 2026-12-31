@@ -70,6 +70,12 @@ pub(crate) fn writev<S: Sys>(
     args: WritevArgs,
 ) -> Result<ByteCount, Early> {
     let file = to_write(cx, me, args.fd.read()?)?;
+    if !wrong!(WritevReadsListBeforeProcWriteCheck)
+        && let What::File(place, crate::descriptors::Reads::Text(_)) = file.what()
+        && place.write_limit().is_none()
+    {
+        return Err(Errno::EINVAL.into());
+    }
     let at = args.list.read()?;
     let all = list_of_pieces(cx, at)?;
     send_list(cx, me, &file, &all)
