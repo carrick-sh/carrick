@@ -1508,7 +1508,14 @@ pub fn starts_here(spec: &Spec, arch: TargetArch) -> Result<Command, NotHere> {
         )));
     }
     let never = facts::cases()
-        .filter(|its| its.case.is_ours && its.case.program == spec.name)
+        .filter(|its| {
+            let name = if wrong!(ACaseHidesItsProgram) {
+                its.case.name
+            } else {
+                its.case.program
+            };
+            its.case.is_ours && name == spec.name
+        })
         .find_map(|its| {
             its.container
                 .filter(|why| matches!(why, Container::Never(_)))
@@ -1534,7 +1541,9 @@ pub struct NotHere(String);
 impl NotHere {
     /// For a check that needs exactly that, and is left out now. Everybody hears it at once, also of a test that is green.
     pub fn says_so(&self, what: &str) {
-        say_now(&format!("NOT CHECKED: {what}, because {self}"))
+        if !wrong!(NobodyHearsWhatIsLeftOut) {
+            say_now(&format!("NOT CHECKED: {what}, because {self}"))
+        }
     }
 }
 impl fmt::Display for NotHere {

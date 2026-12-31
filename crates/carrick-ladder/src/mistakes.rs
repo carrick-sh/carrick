@@ -839,6 +839,12 @@ carrick_wire::mistakes! {
     /// Somebody starts one of our programs on their own machine's Linux, maybe as root, and nobody asks whether it may run there.
     AnybodyStartsAProgram => ["carrick-ladder directly::tests::away_from_github_nobody_gets_a_program_to_start"
         says "somebody may start"];
+    /// A check that needs a program on this machine's Linux is left out, and its test is green without a word.
+    NobodyHearsWhatIsLeftOut => ["carrick-ladder directly::tests::away_from_github_nobody_gets_a_program_to_start"
+        says "nobody hears what is left out"];
+    /// A program is asked for by the name of a case. So one that may never start does, if its case has a name of its own.
+    ACaseHidesItsProgram => ["carrick-ladder directly::tests::away_from_github_nobody_gets_a_program_to_start"
+        says "a case's name hides its program"];
     /// A case that asks what it finds at its start is never asked without an `execve` before it.
     NobodyAsksWithoutAnExecve => ["carrick-ladder directly::tests::who_asks_about_its_start_is_asked_without_an_execve_too"
         says "nobody asks about its start"];
