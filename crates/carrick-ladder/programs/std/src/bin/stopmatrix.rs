@@ -33,6 +33,8 @@ struct Shared {
     began: AtomicI64,
     rest: [AtomicI64; 2],
     more: [AtomicI64; 2],
+    /// By the wall clock: when a wait until such a time has to end, and when the child came back.
+    wall: [AtomicI64; 2],
 }
 
 /// Where the handlers find it.
@@ -230,10 +232,12 @@ impl Ask {
     unsafe fn call(&self, other: i32) -> i64 {
         let mut byte = 0u8;
         let word = &shared().word;
+        let wall = now(libc::CLOCK_REALTIME) + self.time;
+        shared().wall[0].store(wall, SeqCst);
         let (how_long, monotonic, wall) = (
             time(self.time),
             time(now(libc::CLOCK_MONOTONIC) + self.time),
-            time(now(libc::CLOCK_REALTIME) + self.time),
+            time(wall),
         );
         let ms = (self.time / 1_000_000) as i32;
         let mut look = libc::pollfd {
@@ -411,6 +415,7 @@ impl Ask {
             let answer = self.call(other);
             shared().back.store(1, SeqCst);
             shared().more[0].store(now(libc::CLOCK_MONOTONIC), SeqCst);
+            shared().wall[1].store(now(libc::CLOCK_REALTIME), SeqCst);
             shared().more[1].store(blocked() as i64, SeqCst);
             shared().answer.store(answer, SeqCst);
             shared().over.store(1, SeqCst);
@@ -633,7 +638,13 @@ unsafe fn shorter_than_the_wait(wait: Wait) -> String {
     child.goes_on();
     let answer = in_words(child.answer());
     let ended = shared().more[0].load(SeqCst);
-    let too_early = ended - began < TIME;
+    // Each wait goes by its own clock. The wall clock may be corrected meanwhile, and then the two don't agree on how long it was: #5744.
+    let too_early = if [FutexUntilWall, ClockNanosleepUntilWall].contains(&wait) {
+        let [asked, came] = &shared().wall;
+        came.load(SeqCst) < asked.load(SeqCst)
+    } else {
+        ended - began < TIME
+    };
     // Two seconds from here on would be too late.
     let anew = ended - goes_on >= TIME;
     format!("{answer}, too early: {too_early}, two seconds anew: {anew}")

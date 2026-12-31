@@ -1,7 +1,7 @@
 {
   "program": "stopmatrix",
   "arch": "aarch64",
-  "program_sha256": "77aa1b6e73ab5d050a1c202e1aa9a1a1d2197540a6ad66e5e4c88fe92d5eb583",
+  "program_sha256": "88f3bd738a82d577f10fe7f61befac048028541145ce99a22d79841266ce24fb",
   "args": [
     "clocks"
   ],
@@ -21,7 +21,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "930290859793adf09abfacb0ce900eb89b767fda299ff55437741f9a65c138bd",
+    "by_sha256": "99b5fe7494d0be68da86dedefb36af773bdd2545799c70d255ab68e3fd7d9bb1",
     "noticed": [
       56,
       57,
