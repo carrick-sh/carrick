@@ -313,7 +313,8 @@ carrick_wire::mistakes! {
     TheOldPlaceStays => [
         "carrick-kernel model::operations::many::an_exec_and_a_new_first_one" says "LEAVE: a process names a hidden thread that has gone",
         "carrick-kernel model::operations::ships::an_exec_and_a_new_first_one" says "LEAVE: a process names a hidden thread that has gone",
-        "carrick-ladder an_exec_ends_a_hidden_thread" says "LEAVE: a process names a hidden thread that has gone"];
+        "carrick-ladder an_exec_ends_a_hidden_thread" says "LEAVE: a process names a hidden thread that has gone",
+        "carrick-ladder an_exec_ends_all_operations" says "LEAVE: a process names a hidden thread that has gone"];
     /// A program's last thread goes over the list of threads to find a hidden one, also where there is none.
     TheLastOneLooksForAHiddenOne => ["carrick-kernel model::hidden::ships::a_program_without_one_pays_nothing"
         says "steps as the last thread goes"];

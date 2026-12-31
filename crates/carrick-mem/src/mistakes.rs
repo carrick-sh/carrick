@@ -1506,6 +1506,10 @@ carrick_wire::mistakes! {
         "carrick-ladder uses::an_exec_brings_a_memory_that_counts" says "the other program has a memory"];
     /// Something of which a container may have only so many has gone, and still counts. Then there is never room for another one.
     OneOfThemStaysCounted => ["carrick-ladder a_container_watches_so_many_things" says "there is room again"];
+    /// A program may have only so many small things in its purse, and gets one more.
+    APurseHasNoLimit => ["carrick-ladder a_program_has_so_many_operations" says "one too many"];
+    /// One of them has gone, and still counts there. Then there is never room for another one.
+    AShareStaysCounted => ["carrick-ladder a_program_has_so_many_operations" says "there is room again"];
     /// A container may have one more, and two CPUs both see that. Each takes it.
     TwoGetTheLastOne => ["carrick-kernel model::lookouts::many::the_last_one_that_it_may_watch" says "so many have got the last one",
         "carrick-kernel model::lookouts::ships::the_last_one_that_it_may_watch" says "so many have got the last one"];

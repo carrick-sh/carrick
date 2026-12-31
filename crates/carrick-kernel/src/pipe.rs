@@ -798,6 +798,10 @@ impl<S: Sys> Sees<S> {
 /// The reading end.
 pub struct Reader<S: Sys>(Ref<Pipe<S>>);
 impl<S: Sys> Reader<S> {
+    /// For the [side](crate::operations::Side) of its operations. That closes the end from now on, and its open file never does.
+    pub(crate) fn for_its_side(&self) -> Self {
+        Reader(self.0.clone())
+    }
     pub fn sees(&self) -> Sees<S> {
         let (pipe, of) = (self.0.clone(), Of::Readers);
         Sees { pipe, of }
@@ -867,6 +871,10 @@ impl<S: Sys> Reader<S> {
 /// The writing end.
 pub struct Writer<S: Sys>(Ref<Pipe<S>>);
 impl<S: Sys> Writer<S> {
+    /// For the [side](crate::operations::Side) of its operations. That closes the end from now on, and its open file never does.
+    pub(crate) fn for_its_side(&self) -> Self {
+        Writer(self.0.clone())
+    }
     pub fn sees(&self) -> Sees<S> {
         let (pipe, of) = (self.0.clone(), Of::Writers);
         Sees { pipe, of }
