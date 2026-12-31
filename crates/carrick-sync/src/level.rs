@@ -92,6 +92,9 @@ pub type SignalsL = Rank<40>;
 pub type ContainerL = Rank<45>;
 /// Who is in a process.
 pub type MembersL = Rank<50>;
+/// All names of a tree of files. It comes before `WatchL` and `ObjectL`, because whoever changes a name lets a personality look, and that may take
+/// short locks of its own.
+pub type TreeL = Rank<53>;
 /// Who watches something, and what a timer is set to: the list of a set that is waited for, and the watchers of an open file. It comes
 /// before `ObjectL`, because whoever has such a list looks at what is watched.
 pub type WatchL = Rank<55>;
@@ -140,7 +143,7 @@ macro_rules! spin {
         );
     )*};
 }
-spin!(TheKernels, false: FamilyL SignalsL ContainerL MembersL WatchL PagesL TimerL CpuL HeapL);
+spin!(TheKernels, false: FamilyL SignalsL ContainerL MembersL TreeL WatchL PagesL TimerL CpuL HeapL);
 spin!(ItsOwn<T>, true: ObjectL NodeL);
 
 /// "The latest lock I hold is `L`." It stays on its thread, and whoever borrows it to take a lock
