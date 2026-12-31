@@ -6,7 +6,8 @@
 //!
 //! - `signalfd4` asks about the call itself.
 //! - `signalfd4 read` asks what somebody reads there.
-//! - `signalfd4 others` asks about threads, children, a new program, and epoll.
+//! - `signalfd4 others` asks about threads, children and a new program.
+//! - `signalfd4 epoll` asks what epoll sees there.
 
 use core::ffi::CStr;
 
@@ -414,7 +415,6 @@ fn others(path: &CStr) {
     must(call(TKILL, [first, 40]));
     Thread::new(second, one).join();
     say(b"  the first one has its own still ", next(one));
-    with_epoll(one);
     title(b"a new program");
     // It has to know the number.
     if must(call(FCNTL, [one, F_DUPFD, LATER])) != LATER {
@@ -425,7 +425,7 @@ fn others(path: &CStr) {
 }
 const LATER: u64 = 100;
 /// "epoll_wait(2) returns events only for signals sent to that process", which has added the descriptor.
-fn with_epoll(one: u64) {
+fn with_epoll() {
     const EPOLL_CREATE1: u64 = if cfg!(target_arch = "x86_64") {
         291
     } else {
@@ -443,6 +443,8 @@ fn with_epoll(one: u64) {
     };
     const EPOLLIN: u32 = 1;
     const ADD: u64 = 1;
+    block_only(EVERY_ONE);
+    let one = at_once(!only(SIGCHLD));
     let epoll = must(call(EPOLL_CREATE1, []));
     // The events are first on both CPUs, and nobody asks for the rest.
     let event = [EPOLLIN, 0, 0, 0];
@@ -495,6 +497,7 @@ fn main(start: Start) {
         b"" => the_call(),
         b"read" => reads(),
         b"others" => others(start.path),
+        b"epoll" => with_epoll(),
         b"after" => {
             say(b"  a signal that has waited since before ", next(LATER));
             say(b"  once more ", next(LATER));
