@@ -1188,6 +1188,8 @@ pub const TIMED: &[Timed] = &[
     ),
     // What slice 5 brings: programs that wait for events.
     EVENTS[0],
+    EVENTS[1],
+    EVENTS[2],
     EVENTS[3],
     EVENTS[4],
     EVENTS[5],

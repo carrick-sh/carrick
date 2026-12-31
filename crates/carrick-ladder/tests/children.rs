@@ -447,6 +447,8 @@ fn each_timed_program_runs() {
         }
         let want = [
             "events-signals",
+            "events-set",
+            "events-timer",
             "events-cpu-time",
             "events-beside-work",
             "events-beside-looks",
