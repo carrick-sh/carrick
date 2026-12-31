@@ -86,6 +86,9 @@ impl<S: Sys> End<S> {
         if !wrong!(WhoeverComesLateSeesTheOldStage) {
             watched.shows(at, now)
         }
+        if wrong!(TheSlowerOneWaitsAlone) {
+            return Ok(new);
+        }
         Ok(watched)
     }
 }

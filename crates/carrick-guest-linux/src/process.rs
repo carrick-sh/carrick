@@ -571,14 +571,7 @@ where
         Err(why) => return has_no_child(cx, me, child, why),
     };
     #[cfg(carrick_planted)]
-    let mut to_its_parent = to_its_parent;
-    #[cfg(carrick_planted)]
-    if wrong!(ANumberOfNobody)
-        && let Some(place) = to_its_parent.take()
-    {
-        let _forgotten = place.put(cx, Tid::first_of(child.member().pid()).into());
-        child.member().may_begin(&mut cx.at)
-    }
+    let to_its_parent = a_number_of_nobody(cx, &child, to_its_parent);
     let its_member = child.member().clone();
     let child = match descriptor {
         None => commit(cx, me, ready, child)?,
@@ -600,6 +593,21 @@ where
         }
     }
     Ok(child)
+}
+/// The parent gets its child's number before there is a child, and then nobody tells it again. In a function of its own, so that a fork has no room for this.
+#[cfg(carrick_planted)]
+#[inline(never)]
+fn a_number_of_nobody<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    child: &Unborn<S>,
+    place: Option<Place<ParentTid>>,
+) -> Option<Place<ParentTid>> {
+    if !wrong!(ANumberOfNobody) {
+        return place;
+    }
+    let _forgotten = place?.put(cx, Tid::first_of(child.member().pid()).into());
+    child.member().may_begin(&mut cx.at);
+    None
 }
 /// The child never comes, and `why` says what the call answers. It has a number already, and that goes back.
 // In a function of its own, so that a fork that works has no room for this.

@@ -17,7 +17,10 @@ use super::{
     platform::{Loom, top, whole},
     signal::Nth,
 };
-use crate::{Cx, Spent, shown::Says};
+use crate::{
+    Cx, Spent,
+    shown::{Says, Watching},
+};
 use carrick_linux_abi::{
     AtItsParentsEnd, ExitCode, FromArg, MaskChange, Orphans, Pid, SigAction, Signal, SignalSet,
     Status, Tid, ToGroup, WaitOptions, WaitidOptions, Whom,
@@ -61,6 +64,7 @@ scenarios! {
     the_parent_and_the_heir_are_two_and_the_heir_waits = the_parent_and_the_heir_are_two::<false, SHIPS>, Some(2), Some(2);
     whoever_sees_an_end_can_wait = whoever_sees_an_end_can_wait::<SHIPS>, Some(2), Some(2);
     whoever_opens_it_as_it_ends = whoever_opens_it_as_it_ends::<SHIPS>, Some(2), Some(2);
+    two_open_it_at_once = two_open_it_at_once::<SHIPS>, Some(2), Some(2);
     whoever_sees_that_it_has_gone = whoever_sees_that_it_has_gone::<SHIPS>, Some(2), Some(2);
 }
 
@@ -956,6 +960,32 @@ fn whoever_opens_it_as_it_ends<const SHIPS: bool>() {
         assert_eq!(hears(cx, its), 2, "whom it hears of");
         everybody_was_heard_of(cx, its);
         drop((rest, child, watched));
+        leaves_with(cx, 0)
+    })
+}
+/// Two threads get a descriptor of child 2 at once, and nobody had one before. Then 2 ends, and each of them goes by a place that says so.
+fn two_open_it_at_once<const SHIPS: bool>() {
+    runs::<SHIPS>(|cx, its| {
+        its.forks(cx, |cx, _| leaves_with(cx, 2));
+        let ends = all_but_leave::<SHIPS>();
+        let child = who_is(its.member(), pid(2));
+        let another = child.clone();
+        beside::<SHIPS>(move || {
+            let watched = another.watched(&mut top()).expect("there is memory");
+            CHILD.set(Some(Box::new(watched)))
+        });
+        let watched = child.watched(&mut cx.at).expect("there is memory");
+        join_all::<SHIPS>();
+        let other = CHILD.take().and_then(|other| other.downcast().ok());
+        let other: Box<Ref<Watching<Stage, Loom<SHIPS>>>> = other.expect("it has one");
+        let rest: Vec<_> = ends.into_iter().map(leaves).collect();
+        for watched in [&watched, &*other] {
+            let shown = watched.reads(&mut cx.at);
+            assert_eq!(shown.is(), Stage::ENDED, "each of the two hears of the end")
+        }
+        assert_eq!(hears(cx, its), 2, "whom it hears of");
+        everybody_was_heard_of(cx, its);
+        drop((rest, child, watched, other));
         leaves_with(cx, 0)
     })
 }

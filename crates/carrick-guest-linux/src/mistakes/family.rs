@@ -36,6 +36,10 @@ carrick_wire::mistakes! {
     WhoeverComesLateSeesTheOldStage => [
         "carrick-kernel model::exits::many::whoever_opens_it_as_it_ends" says "what whoever waits goes by",
         "carrick-kernel model::exits::ships::whoever_opens_it_as_it_ends" says "what whoever waits goes by"];
+    /// Two threads get the first descriptor of a process at once. One of them has a place of its own, and nobody ever says there that it has ended.
+    TheSlowerOneWaitsAlone => [
+        "carrick-kernel model::exits::many::two_open_it_at_once" says "each of the two hears of the end",
+        "carrick-kernel model::exits::ships::two_open_it_at_once" says "each of the two hears of the end"];
     /// A wait for a descriptor goes by the number. That is another child's by now, and the wait gets that one.
     APidfdIsANumber => ["carrick-guest-linux family::tests::a_pidfd_is_no_number" says "the old one has gone"];
     /// A signal by a descriptor goes by the number too.
