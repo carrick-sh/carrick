@@ -408,6 +408,8 @@ carrick_wire::mistakes! {
     ARecordMayBeMissing => ["carrick-ladder ready::tests::a_case_without_its_record_is_named" says "a record that has gone"];
     /// A new program of a later slice runs already, and nobody tries it beside busy processes. The text doesn't say so either.
     WhatRunsAlreadyMayFail => ["carrick-ladder named::tests::a_later_case_waits" says "nobody runs it beside busy processes"];
+    /// A case that still misses a call stumbles too, and no record says what is right for it there.
+    WhoeverWaitsStumblesToo => ["carrick-ladder named::tests::whoever_waits_doesnt_stumble" says "a case that still misses a call stumbles"];
     /// The text says nothing of the cases that nobody can check yet.
     NobodySaysWhoWaits => ["carrick-ladder named::tests::a_later_case_waits" says "nobody hears of the later ones"];
     /// Nobody hears that a new test may notice nothing at all.
