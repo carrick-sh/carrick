@@ -1,14 +1,14 @@
 {
   "program": "stress",
   "arch": "x86_64",
-  "program_sha256": "9ff54aacf2bbe200ed5cf325efacad1b134d0b432df2cb5504138f33d62d193c",
+  "program_sha256": "1a4f1a67e309a3d04790fcaa0f7fc9be8f80090329ec645a71ece35e77d581bc",
   "args": [
     "1",
     "20",
     "8"
   ],
   "brings": {
-    "stress": "9ff54aacf2bbe200ed5cf325efacad1b134d0b432df2cb5504138f33d62d193c"
+    "stress": "1a4f1a67e309a3d04790fcaa0f7fc9be8f80090329ec645a71ece35e77d581bc"
   },
   "kernel": "7.0.0-1020-azure",
   "taken": {
@@ -20,13 +20,13 @@
     "code": 0
   },
   "stdout_bytes": 378,
-  "stdout_sha256": "0b260d27218d2e17094660d7e6ace96b96915b254f66ae876d34c389533abb7f",
-  "stdout": "groups: 10\nseed 1, round 0\nseed 1, round 1\nseed 1, round 2\nseed 1, round 3\nseed 1, round 4\nseed 1, round 5\nseed 1, round 6\nseed 1, round 7\nseed 1, round 8\nseed 1, round 9\nseed 1, round 10\nseed 1, round 11\nseed 1, round 12\nseed 1, round 13\nseed 1, round 14\nseed 1, round 15\nseed 1, round 16\nseed 1, round 17\nseed 1, round 18\nseed 1, round 19\nrounds, and each was as on Linux: 20\n",
+  "stdout_sha256": "203dc2cd3251afa8674412b9b388be2a54c0dce68feb846f7e0412cc56030057",
+  "stdout": "groups: 11\nseed 1, round 0\nseed 1, round 1\nseed 1, round 2\nseed 1, round 3\nseed 1, round 4\nseed 1, round 5\nseed 1, round 6\nseed 1, round 7\nseed 1, round 8\nseed 1, round 9\nseed 1, round 10\nseed 1, round 11\nseed 1, round 12\nseed 1, round 13\nseed 1, round 14\nseed 1, round 15\nseed 1, round 16\nseed 1, round 17\nseed 1, round 18\nseed 1, round 19\nrounds, and each was as on Linux: 20\n",
   "stderr_bytes": 0,
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "9587ceee2554cc2cef42d5eaa38594cb54a8a5c64ba08814afc1f235d06ddadc",
+    "by_sha256": "2312d31cae5d951fc2ee0f65b69791217eb7aa190c6e7b3b97ff51fe3129dd13",
     "noticed": [
       0,
       1,
@@ -50,13 +50,16 @@
       157,
       186,
       202,
+      203,
+      204,
       218,
       228,
       234,
       257,
       271,
       290,
-      293
+      293,
+      309
     ],
     "unnoticed": []
   }
