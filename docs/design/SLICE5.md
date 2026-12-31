@@ -771,11 +771,11 @@ On Linux the child sends its SIGCHLD for a continue itself, once it runs, and a 
 |---|---|---|
 | a | `Halt`, `stands_still` and the model `halts` | the model |
 | b | A process stops and goes on, and its parent hears of it: `wait4`, `waitid`, SIGCHLD | `kill stopped`, `wait4 signals`, `stops_and_conts`, `stop_news`, `stop_heir`, `nanosleep stopped`. With the letter T of layer e also `stop_threads`, `stop_threads waits`, `stop_threads vfork` and `stop_short` |
-| c | What becomes of each call | `stop_short ppoll`. The three parts of `stopmatrix` also ask `pselect6`, `select`, `epoll` or the letter T, and come with the last of those. Until then each call has a test on the fake CPU |
+| c | What becomes of each call | `stop_short ppoll`. The three parts of `stopmatrix` also ask `pselect6`, `select`, `epoll` and the letter T. Each call has a test on the fake CPU too |
 | d | Orphaned groups | `stop_short tie`, `sigstopjobcontrol`, `orphaned_ties`. `orphaned_group` also calls `rt_sigtimedwait`, so it comes with that (5.4) |
 | e | The letter T in `/proc`, on top of 5.10's `stat` | `proclife`, `killpgz` |
 
-`epollstopcont` and the rows of `stopmatrix` for `poll`, `select`, `epoll` and `rt_sigtimedwait` come with those calls.
+`epollstopcont` and the rows of `stopmatrix` for `poll`, `select`, `epoll` and `rt_sigtimedwait` came with those calls, and all three parts run.
 
 **Considered, and left out.** *One gate for each process, where all its threads stand:* opening it would wake 1,000 threads in one hold. *The sender starts the stop:* then there would be a second way for a signal that was held back, and the parent in `vfork` would need a rule of its own. *A count of ties for each group:* whoever changes his own group would have to go through all of his children.
 
