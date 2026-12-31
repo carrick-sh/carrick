@@ -9,6 +9,7 @@
 //! - `timer`: a timerfd_create(2) timer of 20 us is set, and read once it has come.
 //! - `cpu-time`: a millisecond of work, while setitimer(2) sends SIGPROF for each millisecond of CPU time.
 //! - `beside-work`: a thread sleeps for 20 us with nanosleep(2), and another one computes on the same CPU.
+//! - `beside-looks`: the same, but the other one only looks at a word again and again.
 //!
 //! It says how many rounds there were, and whether each event came as often as it should. It never says how long anything took.
 
@@ -184,16 +185,27 @@ fn cpu_time(rounds: u64) -> bool {
 
 static IS_OVER: AtomicU32 = AtomicU32::new(0);
 static COMPUTES: AtomicU32 = AtomicU32::new(0);
-extern "C" fn works(_: u64) {
+/// It computes, or only looks at the word again and again, and then none of its registers ever changes.
+extern "C" fn works(looks_only: u64) {
     takes_cpu(0);
     COMPUTES.store(1, SeqCst);
     while IS_OVER.load(SeqCst) == 0 {
-        spin_loop()
+        if looks_only != 0 {
+            spin_loop()
+        } else {
+            computes(1)
+        }
     }
 }
 fn beside_work(rounds: u64) -> bool {
+    beside(rounds, false)
+}
+fn beside_looks(rounds: u64) -> bool {
+    beside(rounds, true)
+}
+fn beside(rounds: u64, looks_only: bool) -> bool {
     takes_cpu(0);
-    let thread = Thread::new(works, 0);
+    let thread = Thread::new(works, looks_only.into());
     let short = [0, SHORT];
     let sleeps = || must(call(NANOSLEEP, [short.as_ptr() as u64, 0]));
     while COMPUTES.load(SeqCst) == 0 {
@@ -220,6 +232,7 @@ fn main(start: Start) {
         Some(b"timer") => timer,
         Some(b"cpu-time") => cpu_time,
         Some(b"beside-work") => beside_work,
+        Some(b"beside-looks") => beside_looks,
         _ => no_such_part(),
     };
     let Some(rounds @ 1..) = rounds else {

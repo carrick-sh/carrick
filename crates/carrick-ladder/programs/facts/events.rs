@@ -30,7 +30,7 @@ pub const PROGRAM: Program = Program::manual(
             })
         },
         Facts {
-            due: Due::With(Slice(5)),
+            due: Due::AlreadyIn(Slice(5)),
             ..Facts::of(Case {
                 name: "events-cpu-time",
                 args: &["5 cpu-time"],
@@ -42,6 +42,14 @@ pub const PROGRAM: Program = Program::manual(
             ..Facts::of(Case {
                 name: "events-beside-work",
                 args: &["20 beside-work"],
+                ..Case::plain("events")
+            })
+        },
+        Facts {
+            due: Due::AlreadyIn(Slice(5)),
+            ..Facts::of(Case {
+                name: "events-beside-looks",
+                args: &["20 beside-looks"],
                 ..Case::plain("events")
             })
         },
