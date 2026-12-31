@@ -225,8 +225,18 @@ impl Moment {
     pub fn since_zero(time: Duration) -> Moment {
         Moment(time.min(Moment::LAST))
     }
-    /// See [`Kernel::next_beat`]. It's so late now.
-    fn next_beat(self, now: Duration, every: Duration) -> Moment {
+    /// How long it is from `now` until then. `None` if it has come.
+    pub fn left_from(self, now: Moment) -> Option<Duration> {
+        let left = self.0.checked_sub(now.0)?;
+        (!left.is_zero()).then_some(left)
+    }
+    /// So much later.
+    pub fn and(self, time: Duration) -> Moment {
+        Moment::since_zero(self.0.saturating_add(time))
+    }
+    /// The next time that is still to come `now`, if something comes at this moment, and after that again and again, so long after the one before.
+    /// However many have been missed, the ones to come keep the beat.
+    pub fn next_beat(self, Moment(now): Moment, every: Duration) -> Moment {
         let Some(late) = now.checked_sub(self.0) else {
             return self;
         };
@@ -384,12 +394,11 @@ impl<S: Sys> Kernel<S> {
     /// Something comes at `then`, and after that again and again, so long after the one before. The next time that is still to come. However many
     /// have been missed, the ones to come keep the beat.
     pub fn next_beat(&self, then: Moment, every: Duration) -> Moment {
-        then.next_beat(self.now().since_zero, every)
+        then.next_beat(self.moment_after(Duration::ZERO), every)
     }
     /// How long it is until then. `None` if it has come.
     pub fn left_until(&self, then: Moment) -> Option<Duration> {
-        let left = then.0.checked_sub(self.now().since_zero)?;
-        (!left.is_zero()).then_some(left)
+        then.left_from(self.moment_after(Duration::ZERO))
     }
     /// When the wall clock reaches `wall`, together with the [`WallVersion`] that deadline was
     /// worked out with, using a single reading of the counter so a slowing or stepping clock
@@ -518,11 +527,12 @@ mod tests {
             (seconds(3_600), 3_601),
         ] {
             let then = Moment::since_zero(seconds(then));
+            let now = Moment::since_zero(now);
             assert_eq!(next(now), then, "the next one after {now:?}");
         }
         let last = Moment::since_zero(Duration::MAX);
         assert_eq!(
-            last.next_beat(Moment::LAST, Duration::MAX),
+            last.next_beat(last, Duration::MAX),
             last,
             "no moment is later"
         );

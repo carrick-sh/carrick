@@ -286,9 +286,9 @@ These work, within the limits that are named, and on both CPUs unless it says ot
 
 - **`alarm`, only on x86-64:** All of it. It sets the same timer as `setitimer` with `ITIMER_REAL`, as on Linux.
 
-- **`getitimer`:** All of it, as far as there are timers: nobody can set `ITIMER_VIRTUAL` or `ITIMER_PROF`, so it says that they are off.
+- **`getitimer`:** All of it.
 
-- **`setitimer`:** `ITIMER_REAL`, and SIGALRM comes. The timer goes on through `execve`, and a child hasn't got it. One that comes again and again stands still once it has rung. It goes on once somebody takes the process's SIGALRM from where it waits: a handler, `rt_sigtimedwait`, a `read` of a signalfd *(record: `signalfd_alarm`)*, or a thread that lets it through although it's ignored. If it was ignored as it came, or `sigaction` has thrown it away, there is nothing to take, and the timer stands still. It goes on in its old beat, without the times that have gone by, as on Linux *(record: `getitimer_again`)*. One case is different, as far as we know: if another thread lets an ignored SIGALRM go by, because the one that held it back no longer takes it, the timer stands still. `ITIMER_VIRTUAL` and `ITIMER_PROF` go by the time that a process has worked. To stop one works, and to set one is ENOSYS, and counted.
+- **`setitimer`:** `ITIMER_REAL`, and SIGALRM comes. The timer goes on through `execve`, and a child hasn't got it. One that comes again and again stands still once it has rung. It goes on once somebody takes the process's SIGALRM from where it waits: a handler, `rt_sigtimedwait`, a `read` of a signalfd *(record: `signalfd_alarm`)*, or a thread that lets it through although it's ignored. If it was ignored as it came, or `sigaction` has thrown it away, there is nothing to take, and the timer stands still. It goes on in its old beat, without the times that have gone by, as on Linux *(record: `getitimer_again`)*. One case is different, as far as we know: if another thread lets an ignored SIGALRM go by, because the one that held it back no longer takes it, the timer stands still. `ITIMER_VIRTUAL` and `ITIMER_PROF` go by the time that all threads of a process have worked, bring SIGVTALRM and SIGPROF, and never wait for a handler *(record: `itimer_prof_threads`)*. Such a signal is never early. It can be late by a millisecond on each CPU that runs the process, and the next one comes a millisecond after it at the earliest. All those that a shorter interval would have brought meanwhile are one. The timer still keeps its beat. The first one that a process sets can say ENOMEM: see "Different on purpose".
 
 - **`restart_syscall`:** EINTR, which Linux says to whoever calls it without a reason.
 
@@ -701,6 +701,10 @@ at any time, and so may the store's `clean_up`: a machine that has the file keep
 - **How many signals may wait** (`RLIMIT_SIGPENDING`).
   Each process counts what waits for it and its threads. Linux counts for all processes of a user together. Here only a real-time signal and one with a value count, and on Linux a SIGUSR1 from `kill` does too.
   *Why:* The limit is there to guard the kernel's memory, and other signals take none here. A program sees it only if it sets a low limit and sends both kinds, or to many processes.
+
+- **`setitimer` without memory.**
+  If the machine has none left, the first `ITIMER_VIRTUAL` or `ITIMER_PROF` of a process answers ENOMEM, and no timer is set. On Linux it always works.
+  *Why:* Nearly no program sets one, and each process would need room for both.
 
 - **A real-time signal that nobody has sent with a call.**
   A child's end may be one (`clone`), and a parent's end too (`PR_SET_PDEATHSIG`). Two of one number that come so, and that nobody has taken in between, are one. On Linux both wait.

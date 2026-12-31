@@ -1,7 +1,8 @@
 //! The moment when no CPU has anything to do.
 use crate::{Finding, Kernel, StallReport};
 use carrick_mem::{Pool, Pooled, Sys};
-use carrick_sync::{At, Drain, Gate, Node, Spin, State, Timer, Waits};
+use carrick_sync::{At, Drain, Gate, Meters, Node, Spin, State, Timer, Waits};
+use carrick_wire::wrong;
 
 /// Every CPU is idle, and none can leave until this is dropped. No operation is half done.
 pub struct AllIdle<'k, S: Sys> {
@@ -60,15 +61,33 @@ impl<'k, S: Sys> AllIdle<'k, S> {
     pub fn look_at_a_timer(&mut self, timer: &Timer<S>) -> Result<(), Finding> {
         self.asks(|at, report| timer.check(at, report))
     }
+    /// Each object that waits for CPU time to be used up, at a gate of a process.
+    pub(crate) fn look_at_all(&mut self, gate: &Meters<S>) -> Result<(), Finding> {
+        if wrong!(NobodyShowsWhoWaitsForWork) {
+            return Ok(());
+        }
+        let mut all = Ok(());
+        self.report.about(format_args!("objects wait for "));
+        gate.shows(&mut self.at, &mut self.report, |waits| {
+            let one = Self::is(waits, &mut self.shown);
+            all = all.and(one)
+        });
+        all
+    }
     fn asks(
         &mut self,
         object: impl FnOnce(&mut At<'_, Drain>, &mut StallReport) -> Waits,
     ) -> Result<(), Finding> {
         self.report.about(format_args!("an object waits for "));
-        match object(&mut self.at, &mut self.report) {
+        let waits = object(&mut self.at, &mut self.report);
+        Self::is(waits, &mut self.shown)
+    }
+    /// Bare: a count of objects, as [`shown`](Self::shown).
+    fn is(waits: Waits, shown: &mut isize) -> Result<(), Finding> {
+        match waits {
             Waits::No => Ok(()),
             Waits::Rightly => {
-                self.shown += 1;
+                *shown += 1;
                 Ok(())
             }
             Waits::Overlooked => Err(Finding("an object sleeps that should have gone on")),
