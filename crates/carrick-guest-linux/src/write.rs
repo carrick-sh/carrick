@@ -66,6 +66,14 @@ arguments! {
 /// writev(2). The list can be 16 KiB, so only a few pieces go on the stack and longer lists use the heap.
 ///
 /// Linux's order: the descriptor (EBADF), how many pieces (EINVAL), where the list is (EFAULT), and then what is in it.
+/// Whether this file can never be written to (`EINVAL` before reading the `iovec` list).
+fn cannot_write<S: Sys>(file: &OpenFile<S>) -> bool {
+    match file.what() {
+        What::Signals(_) => true,
+        What::File(place, crate::descriptors::Reads::Text(_)) => place.write_limit().is_none(),
+        _ => false,
+    }
+}
 #[inline(never)]
 pub(crate) fn writev<S: Sys>(
     cx: &mut Cx<'_, S>,
@@ -73,10 +81,7 @@ pub(crate) fn writev<S: Sys>(
     args: WritevArgs,
 ) -> Result<ByteCount, Early> {
     let file = to_write(cx, me, args.fd.read()?)?;
-    if !wrong!(WritevReadsListBeforeProcWriteCheck)
-        && let What::File(place, crate::descriptors::Reads::Text(_)) = file.what()
-        && place.write_limit().is_none()
-    {
+    if !wrong!(WritevReadsListBeforeProcWriteCheck) && cannot_write(&file) {
         return Err(Errno::EINVAL.into());
     }
     let at = args.list.read()?;
@@ -93,9 +98,6 @@ fn send_list<S: Sys>(
 ) -> Result<ByteCount, Early> {
     if let What::Counter(counter) = file.what() {
         return eventfd::writev(cx, me, (file, counter), pieces_of(all)?);
-    }
-    if let What::Signals(_) = file.what() {
-        return Err(Errno::EINVAL.into());
     }
     if let What::File(place, crate::descriptors::Reads::Text(_)) = file.what() {
         return writev_made_up(cx, me, place, all);
