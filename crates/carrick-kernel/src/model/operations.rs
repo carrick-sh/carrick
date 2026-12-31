@@ -424,9 +424,8 @@ fn the_last_handle_beside_the_try<const SHIPS: bool>() {
     assert_eq!(all, its_bytes, "what the reader has");
     let refused = first.begins(&its, &side, stage.op(&its, 2, bytes(0, 1), &place));
     assert!(refused.is_err(), "the last handle has gone");
-    assert_eq!(
-        its.has_a_row(&mut top()),
-        false,
+    assert!(
+        !its.has_a_row(&mut top()),
         "a row stays, and its side has gone"
     );
     stage.over(1, its, (first, side, place, reader, writer, page))
@@ -447,9 +446,8 @@ fn two_wait_as_the_last_handle_goes<const SHIPS: bool>() {
     }
     stage.has_a_thread(1, &its, &first);
     the_last_handle_goes(&side);
-    assert_eq!(
-        its.has_a_row(&mut top()),
-        false,
+    assert!(
+        !its.has_a_row(&mut top()),
         "a row stays, and its side has gone"
     );
     let ends = first.hears(&place, 2);

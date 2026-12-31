@@ -20,8 +20,8 @@
 use crate::{
     AllIdle, Cx, Finding, Hidden, HiddenRole, StreamEnd, finishes,
     lookout::{
-        self, A_FEW, After, Asked, Entry, InParts, Kind, Lookout, Lookouts, NotAdded, Nth,
-        Onlookers, Saw, Sight, Thing, Times, Turn, ends_in_parts, goes_on,
+        self, A_FEW, After, Asked, Entry, InParts, Kind, Lookout, Lookouts, NotAdded, NotThere,
+        Nth, Onlookers, Saw, Sight, Thing, Times, Turn, ends_in_parts, goes_on,
     },
     pipe::{Awaits, Begins, Counts, End, Moved, Reader, Seen, Sees, Writer},
     shown::Rests,
@@ -626,20 +626,25 @@ impl<S: Sys> Row<S> {
         self.line.with(at, |line, _| {
             let first = line.first.as_mut().filter(|first| first.op.nr == nr);
             let op = &mut must(first, STAYS).op;
-            let is_unwanted = op.stands == Stands::IsBeingDoneAndUnwanted || moved.is_none();
+            let stands = if moved.is_none() {
+                Stands::IsBeingDoneAndUnwanted
+            } else {
+                op.stands
+            };
             let moved = moved.unwrap_or(Moved {
                 bytes: 0,
                 end: End::WouldWait,
             });
             op.done = op.done.saturating_add(moved.bytes);
             let was_nothing = matches!((&moved.end, moved.bytes), (End::WouldWait, 0));
-            let how = how_it_ends(moved.end, op.done, is_unwanted);
+            let how = how_it_ends(moved.end, op.done, stands);
             let over = how.map(|how| {
-                let how = if is_unwanted && wrong!(ACancelForgetsTheBytes) {
-                    HowItEnds::Cancelled
-                } else {
-                    how
-                };
+                let how =
+                    if stands == Stands::IsBeingDoneAndUnwanted && wrong!(ACancelForgetsTheBytes) {
+                        HowItEnds::Cancelled
+                    } else {
+                        how
+                    };
                 let Placed { op: of, .. } = must(line.loses_the_first(), STAYS);
                 Over { of, how }
             });
@@ -719,11 +724,11 @@ impl<S: Sys> Row<S> {
 /// After a try, if that was the last. `None` if the operation waits on.
 ///
 /// Bare: a count of bytes, of all its tries.
-fn how_it_ends(end: End, done: usize, is_unwanted: bool) -> Option<HowItEnds> {
+fn how_it_ends(end: End, done: usize, stands: Stands) -> Option<HowItEnds> {
     let failed = |why| Some(HowItEnds::Failed(why));
     match end {
         // `Pause` is only for whoever may wait, and here nobody may.
-        End::WouldWait | End::Pause if !is_unwanted => None,
+        End::WouldWait | End::Pause if stands != Stands::IsBeingDoneAndUnwanted => None,
         End::Done => Some(HowItEnds::Done(done)),
         _ if done > 0 => Some(HowItEnds::Done(done)),
         // Whoever is killed tells nobody.
@@ -804,7 +809,7 @@ impl<S: Sys> Side<S> {
             onlookers: Onlookers::new(at, &from.lookouts)?,
             rest: NextPart::new(goes_on::<Self, S>),
         };
-        Ref::new(at, &from.sides, side)
+        Ref::new(at, &from.pools.sides, side)
     }
     fn nr(&self) -> Nr {
         self.onlookers.nr
@@ -815,10 +820,12 @@ impl<S: Sys> Side<S> {
             PipeEnd::Writes(end) => end.sees(),
         }
     }
-    /// For a test: is anybody trying just now?
+    /// For a test: how many try just now?
+    ///
+    /// Bare: a count of tries.
     #[doc(hidden)]
-    pub fn is_being_tried<H: Level>(&self, at: &mut At<'_, H>) -> bool {
-        self.tries.with(at, |tries, _| tries.now > 0)
+    pub fn tries_now<H: Level>(&self, at: &mut At<'_, H>) -> usize {
+        self.tries.with(at, |tries, _| tries.now)
     }
     /// False if the last handle has gone. Then nobody tries any more.
     fn begins_a_try(&self, at: &mut At<'_, Top>) -> bool {
@@ -845,7 +852,7 @@ impl<S: Sys> Side<S> {
         }
     }
     /// The personality says so, because only that knows what a handle is, and nobody says it twice. It waits for nobody. All that waits at this
-    /// side is over: a few operations now, and the others as the running thread [finishes](finishes) that.
+    /// side is over: a few operations now, and the others as the running thread [`finishes`] that.
     pub fn the_last_handle_goes(this: Ref<Self>, at: &mut At<'_, Drain>) {
         this.tries.with(at, |tries, _| {
             tries.the_last_handle_has_gone = true;
@@ -925,6 +932,9 @@ impl<S: Sys> Side<S> {
 /// Where all of them come from. A personality whose programs can have operations has one, and shows it to the [idle check](Self::audit).
 pub struct AllOperations<S: Sys> {
     lookouts: Lookouts<Ops, S>,
+    pools: Pools<S>,
+}
+struct Pools<S: Sys> {
     all: Pool<Operations<S>>,
     ended: Pool<Ended<S>>,
     rows: Pool<Row<S>>,
@@ -932,6 +942,19 @@ pub struct AllOperations<S: Sys> {
     pieces: Pool<Pieces<S>>,
     purses: Pool<Purse<S>>,
     serves: Pool<Serves<S>>,
+}
+impl<S: Sys> Pools<S> {
+    const fn new() -> Self {
+        Pools {
+            all: Pool::new::<S>(),
+            ended: Pool::new::<S>(),
+            rows: Pool::new::<S>(),
+            sides: Pool::new::<S>(),
+            pieces: Pool::new::<S>(),
+            purses: Pool::new::<S>(),
+            serves: Pool::new::<S>(),
+        }
+    }
 }
 impl<S: Sys> AllOperations<S> {
     /// `rests` is the kernel's.
@@ -942,15 +965,10 @@ impl<S: Sys> AllOperations<S> {
         rests: &'static Rests<S>,
         most_sides: usize,
     ) -> Result<Self, TakeError> {
-        Ok(AllOperations {
-            lookouts: Lookouts::new(at, rests, most_sides)?,
-            all: Pool::new::<S>(),
-            ended: Pool::new::<S>(),
-            rows: Pool::new::<S>(),
-            sides: Pool::new::<S>(),
-            pieces: Pool::new::<S>(),
-            purses: Pool::new::<S>(),
-            serves: Pool::new::<S>(),
+        let lookouts = Lookouts::new(at, rests, most_sides);
+        lookouts.map(|lookouts| AllOperations {
+            lookouts,
+            pools: const { Pools::new() },
         })
     }
     /// While every CPU is idle: is there anything that a hidden thread should have heard of?
@@ -988,7 +1006,7 @@ impl<S: Sys> Cx<'_, S> {
         let hidden = self.hidden_one(|at, me| {
             let new = Operations::new(at, me, from, by)?;
             mine = Some(new.clone());
-            let role = Ref::new(at, &from.serves, Serves(new))?;
+            let role = Ref::new(at, &from.pools.serves, Serves(new))?;
             Ok(as_dyn!(role, dyn HiddenRole<S>))
         });
         let its = hidden.map(|hidden| {
@@ -1004,6 +1022,7 @@ impl<S: Sys> Cx<'_, S> {
         // Another thread was faster, or there is none. Nobody has seen this one.
         if let Some(mine) = mine
             && !(its.as_ref()).is_ok_and(|its| ptr::eq(&raw const **its, &raw const *mine))
+            && !wrong!(TheOneThatNobodySeesStays)
         {
             Operations::lets_go(&mine, &mut self.at)
         }
@@ -1034,8 +1053,8 @@ impl<S: Sys> Operations<S> {
             all: Map::new(),
             is_over: false,
         });
-        let ended = Ref::new(at, &from.ended, Ended { list, rows })?;
-        let purse = Ref::new(at, &from.purses, Purse::new(by.clone()))?;
+        let ended = Ref::new(at, &from.pools.ended, Ended { list, rows })?;
+        let purse = Ref::new(at, &from.pools.purses, Purse::new(by.clone()))?;
         let onlookers = Onlookers::new(at, &from.lookouts)?;
         let operations = Operations {
             from,
@@ -1044,7 +1063,7 @@ impl<S: Sys> Operations<S> {
             _counts: Purse::also(&purse, size_of::<Self>() + size_of::<Ended<S>>()),
             purse,
         };
-        let this = Ref::new(at, &from.all, operations)?;
+        let this = Ref::new(at, &from.pools.all, operations)?;
         let watches = Watches::Ended(this.ended.clone());
         let asked = Asked {
             counts: Signs::Something,
@@ -1089,7 +1108,7 @@ impl<S: Sys> Operations<S> {
             bytes
         };
         let one = Purse::one_more(&self.purse, bytes, Self::MOST).ok_or(NotBegun::TooMany)?;
-        let memory = Ref::new(at, &self.from.pieces, memory)?;
+        let memory = Ref::new(at, &self.from.pools.pieces, memory)?;
         let room = Vacant::new(at)?;
         let op = Operation {
             nr: OpNr(Nr::new::<S>()),
@@ -1129,7 +1148,7 @@ impl<S: Sys> Operations<S> {
             ended: self.ended.clone(),
             _counts: Purse::also(&self.purse, Self::A_ROW),
         };
-        let new = Ref::new(at, &self.from.rows, new)?;
+        let new = Ref::new(at, &self.from.pools.rows, new)?;
         let (mut its, there) = (Some(Vacant::new(at)?), Vacant::new(at)?);
         if wrong!(TheRowIsThereBeforeItsEntry)
             && let Some(room) = its.take()
@@ -1160,7 +1179,9 @@ impl<S: Sys> Operations<S> {
             // The program's end takes away all that is there, and so does the last handle. Each looks once, so whoever comes behind that takes
             // its own away.
             if let Err(why) = self.shows(at, &new, its, there) {
-                let _ = turn.removes(at, key);
+                match turn.removes(at, key) {
+                    Ok(()) | Err(NotThere) => {}
+                }
                 new.leaves_its_side(at);
                 self.ended.forgets(at, &new);
                 // Somebody of this program may have found it meanwhile.
@@ -1266,9 +1287,10 @@ impl<S: Sys> Operations<S> {
             self.asks(here, row)
         }
         if let Some(over) = over {
-            let anyway = wrong!(TheCallTellsAfterTheEnd) && by == By::ItsCall;
-            if is_told || anyway {
-                tells(here, over, anyway)
+            if wrong!(TheCallTellsAfterTheEnd) && by == By::ItsCall {
+                over.tells(here)
+            } else if is_told {
+                tells(here, over)
             }
         }
     }
@@ -1281,9 +1303,11 @@ impl<S: Sys> Operations<S> {
         }
         let key = Key::Side(row.side.nr());
         // If this thread has to go, so has the whole program, and nobody has to ask any more. And without the entry, the last handle has gone.
-        let _ = Lookout::in_turn(&self.lookout, here.at, here.me, |turn, at| {
+        match Lookout::in_turn(&self.lookout, here.at, here.me, |turn, at| {
             turn.asks_anew(at, key, asked(key))
-        });
+        }) {
+            Ok(Ok(()) | Err(NotThere)) | Err(_) => {}
+        }
     }
     /// The program wants this one no more. It's told of the end all the same, and maybe that it was done: it doesn't wait for that here. False if
     /// it's over by now, or was never at this side.
@@ -1328,7 +1352,7 @@ impl<S: Sys> Operations<S> {
             }
         }
         if let Some(over) = self.ended.next(here.at) {
-            tells(here, over, false)
+            tells(here, over)
         }
         S::pauses(&mut here.at.lend());
         true
@@ -1405,9 +1429,8 @@ fn a_stopped_program_goes_on() -> bool {
     true
 }
 /// Whoever is on its way out tells nobody.
-fn tells<S: Sys>(here: &mut Here<'_, '_, S>, over: Over<S>, anyway: bool) {
-    let goes_on = here.me.word().alive().is_ok() || anyway;
-    if goes_on || wrong!(ItTellsAfterTheEnd) {
+fn tells<S: Sys>(here: &mut Here<'_, '_, S>, over: Over<S>) {
+    if here.me.word().alive().is_ok() || wrong!(ItTellsAfterTheEnd) {
         over.tells(here)
     }
 }
