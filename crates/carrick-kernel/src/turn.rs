@@ -205,7 +205,7 @@ impl Turn {
         }
         // The first one: what the program still needs, the way out, and a half of that for all that isn't exact.
         let long = match (self.has_rung.get(), self.way.get()) {
-            (false, Ticks(way @ 1..)) if false => {
+            (false, Ticks(way @ 1..)) => {
                 let needs = self.needs.get().0;
                 Ticks(self.next.get().0.min(needs + way + needs / 2))
             }
