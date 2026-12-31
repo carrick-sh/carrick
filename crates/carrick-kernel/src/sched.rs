@@ -110,8 +110,6 @@ pub struct ThisCpu<S: Sys> {
     /// More were due at this CPU's clock than one hold lets go, and here it goes on with the rest: [`rests`](ThisCpu::rests).
     rest_at: Cell<Option<Ticks>>,
     /// How long programs have at least between two portions of a rest.
-    ///
-    /// Bare: a length in ticks.
     pauses_for: Ticks,
     /// When this CPU's current 3 ms slice ends (belongs to the CPU, not each thread: point 6).
     /// `RunQueue::sliced` under `CpuL` is the sole truth of whether a slice is needed (point 4).

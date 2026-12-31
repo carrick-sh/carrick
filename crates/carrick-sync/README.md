@@ -12,7 +12,7 @@ checks isn't a proof.
 | | Invariant |
 |---|---|
 | **I1** | A wait is ended by exactly one claim. Nothing changes a word that is already `Woken` except its alert bits. |
-| **I2** | When a gate's lock opens, nobody in its queue could go. (In a FIFO gate: the first one couldn't.) |
+| **I2** | When a gate's lock opens, nobody in its queue could go. (In a FIFO gate: the first one couldn't.) A clock that has said `ARest` is the exception: I18. |
 | **I3** | The result names the winner: a value if and only if a gate won; `TimedOut` only at or after this wait's own deadline; `Killed` or `Attention` only with that alert posted and accepted. |
 | **I4** | Nothing is lost or made up: every `take` is returned by exactly one wait. |
 | **I5** | A sleeping thread is queued to run exactly once, and only after its registers are saved. |
@@ -28,6 +28,7 @@ checks isn't a proof.
 | **I15** | One thread at most waits beside a queue. It goes only when nobody in the queue can, and never while the first one has been killed and hasn't left yet. |
 | **I16** | Where everybody only looks, those at whom nobody has looked since the last change stand in front, and whoever made that change goes on until there is none. |
 | **I17** | A queue with an order has a tree beside it, with the same places in the same order. |
+| **I18** | A tick lets so many go as fit in a hold, those that were due first before the others. If more are due, it says `ARest`, and only another tick of the same CPU lets them go. Whoever comes and is due already goes alone. |
 
 **A line that a kill ends.** `wait_prompt` is deaf to a kill, because it is short. `wait_unless_killed` is for a line that may take
 longer, where somebody may stand who has what others need promptly. A kill ends it, and its result says so: `Killed` is another answer than
@@ -97,7 +98,7 @@ call `granted` while the first call is still finishing. So it enrols last.
   check touches no atomic, so it gives the model no more orders to try.
 - **Many at one gate** (`src/gate/looks.rs`): a thousand wait, and the tests count whom somebody looks at. A
   wake of one looks at one. The same file lets threads come, go and be told in random orders, and compares
-  each queue with a simple list.
+  each queue with a simple list. Up to 10,000 are due at one clock, and no hold looks at more than 1,000.
 - **Planted mistakes** (`src/mistakes.rs`) show that the scenarios can fail. Each names the scenarios that
   must notice it, and what they say then. `scripts/mistakes.sh` plants them all, one at a time.
 - **The storm** (`tests/storm/main.rs`) runs the crate as it ships on real threads, under load. Miri runs
