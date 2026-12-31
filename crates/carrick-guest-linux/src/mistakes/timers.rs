@@ -5,6 +5,8 @@ carrick_wire::mistakes! {
         "carrick-ladder alarms::a_late_handler_keeps_the_beat" says "after a late handler",
         "carrick-guest-linux timers::many::a_late_handler_keeps_the_beat" says "it has lost its beat",
         "carrick-guest-linux timers::many::a_late_ring_beside_a_new_time" says "its signal is still to come, and it looks as if it were off"];
+    /// An alarm that comes again and again ends a sleep, and nobody sets the next one.
+    AnAlarmThatWakesIsTheLast => ["carrick-ladder alarms::an_alarm_wakes_a_sleeper_again_and_again" says "each second it wakes"];
     /// The signal of a timer that comes again was ignored, and only waited because it was held back. Once it's let through, nobody sets the next one.
     AnIgnoredAlarmIsTheLast => ["carrick-ladder alarms::an_ignored_alarm_that_waited_sets_the_next" says "it's let through"];
     /// rt_sigtimedwait takes the signal, and nobody sets the next one.
@@ -25,8 +27,23 @@ carrick_wire::mistakes! {
         "carrick-guest-linux timers::many::an_end_long_before_its_alarm" says "what is out"];
     /// An alarm's time has just come, and its signal hasn't. `getitimer` says that nothing is left, as if there were none.
     AnAlarmThatComesIsOff => ["carrick-guest-linux timers::many::a_ring_beside_a_later_time" says "it looks as if it were off"];
+    /// A process becomes another program, and its alarm is gone.
+    AnExecEndsTheAlarm => ["carrick-ladder alarms::an_alarm_goes_on_through_an_exec" says "how the new program ended"];
     /// An alarm waits by itself, and no thread does. The check of an idle machine doesn't hear whose it is.
     NobodyShowsAnAlarm => ["carrick-ladder alarms::a_machine_with_only_an_alarm_isnt_stuck" says "objects wait that nobody shows"];
     /// A timer goes on although nobody has taken its signal. With an interval of a microsecond a CPU does nothing else.
     AnIgnoredTimerRingsOn => ["carrick-ladder alarms::an_ignored_alarm_doesnt_ring" says "it rings on"];
+    /// A process has used so much, and that was enough for a time that a program has changed meanwhile.
+    AnOldWorkTimeRings => ["carrick-guest-linux timers::many::enough_work_beside_a_later_time" says "it rang for a time that was gone"];
+    /// With no time until the first signal it's off, and forgets the time between two.
+    AWorkTimerThatIsOffForgetsAll => ["carrick-ladder work::one_that_is_off_keeps_the_time_between" says "how it ended"];
+    /// `ITIMER_PROF` waits for a handler before it goes on, as `ITIMER_REAL` does, and nobody hears it any more.
+    AWorkTimerRingsOnce => ["carrick-ladder work::it_keeps_its_beat" says "how often it rings"];
+    /// The next signal of `ITIMER_PROF` comes as soon as its interval is over, however short that is. Each one uses CPU time, so another is due when it
+    /// has come, and the program does nothing else any more.
+    AWorkTimerRingsWithoutABreak => ["carrick-ladder work::a_short_interval_leaves_time_to_work" says "it rings at each look"];
+    /// A process ends, and its timers stay at its gates.
+    AWorkTimerOutlivesItsProcess => [
+        "carrick-ladder work::a_timer_by_work_goes_with_its_process" says "O4: a gate went away while something waited for it",
+        "carrick-guest-linux timers::many::enough_work_beside_the_end" says "O4: a gate went away while something waited for it"];
 }

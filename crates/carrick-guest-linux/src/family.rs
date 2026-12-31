@@ -54,6 +54,7 @@ pub(crate) struct Families<S: Sys> {
     signals: Pool<signal::OfProcess<S>>,
     abouts: Pool<About<S>>,
     memories: Pool<OfTheMemory<S>>,
+    at_work: Pool<signal::AtWork<S>>,
     ends: Ends<S>,
 }
 impl<S: Sys> Families<S> {
@@ -64,6 +65,7 @@ impl<S: Sys> Families<S> {
             signals: Pool::new::<S>(),
             abouts: Pool::new::<S>(),
             memories: Pool::new::<S>(),
+            at_work: Pool::new::<S>(),
             ends: Ends::new(rests),
         }
     }
@@ -1183,7 +1185,11 @@ impl<S: Sys> Known<S> {
     /// over before the next one begins. All of that needs the family's lock anyway, so it costs no time that anybody else could have used.
     fn leaves(&mut self, at: &mut At<'_, FamilyL>, who: &Member<S>, how: Status) -> AHold<S> {
         let mut hold = AHold::BEGINS;
-        who.signals.are_over(at, &who.timer);
+        let process = match self.knows(who).then(|| self.found_one(who.pid)).flatten() {
+            Some(Found::Lives { process, .. }) => process,
+            Some(Found::Over) | None => None,
+        };
+        (who.signals).are_over(at, who, process.map(|process| &**process));
         let is_its = |leaving: &Leaving<S>| ptr::eq(&raw const *leaving.who, who);
         if !self.leaving.as_ref().is_some_and(is_its) {
             if !self.knows(who) {
@@ -1501,6 +1507,45 @@ impl<S: Sys> Timed for Member<S> {
             };
             let mut budget = signal::Budget::of_one_hold();
             let sent = member.signals.rings(at, now, process, member, &mut budget);
+            known.has_heard(at, member, sent, (&mut budget, &mut heard))
+        });
+        heard.finishes(
+            at,
+            &mut signal::Budget::of_one_hold(),
+            signal::goes_on_at_once,
+        )
+    }
+}
+impl<S: Sys> Member<S> {
+    /// What it needs to hear of its process's CPU time.
+    pub(crate) fn wants_its_work(
+        this: &Ref<Self>,
+        at: &mut At<'_, Top>,
+    ) -> Result<Ref<signal::AtWork<S>>, TakeError> {
+        Ref::new(at, &this.all.at_work, signal::AtWork::of(this))
+    }
+    /// Its process has used so much CPU time. `which` says in the family's lock whether that brings a signal, for its process.
+    pub(crate) fn hears_of_its_work(
+        &self,
+        at: &mut At<'_, Drain>,
+        which: impl FnOnce(&mut At<'_, FamilyL>, &Process<S>) -> Option<Signal>,
+    ) {
+        let mut heard = Heard::NOTHING;
+        self.family.known.with(at, |known, at| {
+            let found = known.knows(self).then(|| known.found_one(self.pid));
+            let Some(Some(Found::Lives { member, process })) = found else {
+                return;
+            };
+            let Some(signal) = process.and_then(|process| which(at, process)) else {
+                return;
+            };
+            let message = Message {
+                signal,
+                to: signal::To::Process,
+                from: Sender::ATimer.into(),
+            };
+            let mut budget = signal::Budget::of_one_hold();
+            let sent = member.signals.tells(at, process, message, &mut budget);
             known.has_heard(at, member, sent, (&mut budget, &mut heard))
         });
         heard.finishes(

@@ -13,7 +13,7 @@
     reason = "a share's partner is a reader with the run queue's lock. The only writer is the thread itself, on its CPU. What was shown of a \
               thread has two partners: that thread, and whoever has the lock"
 )]
-use crate::CpuSet;
+use crate::{CpuSet, bells::Goals};
 use carrick_arch::Pages;
 use carrick_sync::AtomU64;
 use carrick_wire::{CpuId, Ticks, check, must, wrong};
@@ -270,6 +270,8 @@ pub(crate) struct Account {
     closed: Cell<Option<Usage>>,
     /// Where its threads run just now.
     on: Cell<CpuSet>,
+    /// When somebody wants to hear how much it has used.
+    pub(crate) goals: Goals,
 }
 // SAFETY: the run queue's lock hands it on. Nobody touches it without that.
 unsafe impl Sync for Account {}
@@ -283,6 +285,7 @@ impl Account {
             shown: Cell::new(Usage::NOTHING),
             closed: Cell::new(None),
             on: Cell::new(CpuSet::EMPTY),
+            goals: Goals::none(),
         }
     }
     pub(crate) fn on(&self) -> CpuSet {
