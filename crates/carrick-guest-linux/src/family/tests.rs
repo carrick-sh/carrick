@@ -3,6 +3,7 @@
 extern crate std;
 
 use super::*;
+use crate::regs::StoppedInACall;
 use carrick_arch::{PAGE, Pages, Ticks};
 use carrick_kernel::{
     model::lone,
@@ -5448,6 +5449,126 @@ fn a_thread_goes_after_its_childrens_signals() {
     })
 }
 
+/// `/proc/<pid>/stat` and `/proc/<pid>/task/<tid>/stat` report `T` per thread only once that
+/// thread has counted itself in the halt, never while merely alerted, and clear `T` on `SIGCONT`.
+#[test]
+fn proc_stat_shows_stopped_only_after_thread_stands() {
+    alone(
+        "family::tests::proc_stat_shows_stopped_only_after_thread_stands",
+        || {
+            first_process(|at, first| {
+                let child = has_a_child(at, first);
+                let sib_tid = has_a_thread(at, &child);
+                let sib_nth = child
+                    .find(at, sib_tid)
+                    .expect("sibling exists")
+                    .nth
+                    .expect("sibling living");
+                child.signals.enters(at, sib_nth, SignalSet::EMPTY, None);
+                let leader_nth = Nth::FIRST;
+
+                let proc_target = first
+                    .family
+                    .proc_find_root(&mut at.lend(), child.pid)
+                    .expect("process target");
+                let leader_target = first
+                    .family
+                    .proc_find_task(&mut at.lend(), proc_target, Some(child.pid))
+                    .expect("leader lookup")
+                    .expect("leader task target");
+                let sib_target = first
+                    .family
+                    .proc_find_task(&mut at.lend(), proc_target, Some(pid(sib_tid.get())))
+                    .expect("sibling lookup")
+                    .expect("sibling task target");
+
+                let state = |at: &mut At<'_, Top>, target| {
+                    let stat_state = first
+                        .family
+                        .proc_stat(&mut at.lend(), target)
+                        .expect("stat snapshot")
+                        .state;
+                    let status_state = first
+                        .family
+                        .proc_status(&mut at.lend(), target)
+                        .expect("status snapshot")
+                        .state;
+                    assert_eq!(stat_state, status_state, "stat and status state agree");
+                    stat_state
+                };
+
+                assert_eq!(state(at, proc_target), ThreadState::Running);
+                assert_eq!(state(at, leader_target), ThreadState::Running);
+                assert_eq!(state(at, sib_target), ThreadState::Running);
+
+                // Begin a job-control stop: halt is on, both threads alerted, neither stood yet.
+                let whom = Whom::One(child.pid);
+                assert_eq!(
+                    first.send_to(at, whom, Some(Signal::SIGSTOP), signal::To::Process),
+                    Ok(true)
+                );
+                child.begins_to_stop(at, leader_nth);
+                assert_eq!(
+                    state(at, proc_target),
+                    ThreadState::Running,
+                    "alerted thread not yet stopped (process stat)"
+                );
+                assert_eq!(
+                    state(at, leader_target),
+                    ThreadState::Running,
+                    "alerted thread not yet stopped (leader task stat)"
+                );
+                assert_eq!(
+                    state(at, sib_target),
+                    ThreadState::Running,
+                    "alerted thread not yet stopped (sibling task stat)"
+                );
+
+                // Only the leader stands: process stat and leader task stat show T; sibling still R.
+                one_stands(at, &child, leader_nth);
+                assert_eq!(
+                    state(at, proc_target),
+                    ThreadState::Stopped,
+                    "stopped thread shows T (process stat)"
+                );
+                assert_eq!(
+                    state(at, leader_target),
+                    ThreadState::Stopped,
+                    "stopped thread shows T (leader task stat)"
+                );
+                assert_eq!(state(at, leader_target).letter(), b'T');
+                assert_eq!(
+                    state(at, sib_target),
+                    ThreadState::Running,
+                    "alerted thread not yet stopped (sibling still running)"
+                );
+
+                // Sibling stands too: now both show T.
+                one_stands(at, &child, sib_nth);
+                assert_eq!(
+                    state(at, sib_target),
+                    ThreadState::Stopped,
+                    "stopped thread shows T (sibling task stat)"
+                );
+
+                // SIGCONT ends the halt: T clears immediately for all.
+                assert_eq!(
+                    first.send_to(at, whom, Some(Signal::SIGCONT), signal::To::Process),
+                    Ok(true)
+                );
+                assert_eq!(state(at, proc_target), ThreadState::Running);
+                assert_eq!(state(at, leader_target), ThreadState::Running);
+                assert_eq!(state(at, sib_target), ThreadState::Running);
+
+                // Clean up.
+                a_thread_goes(at, &child, sib_tid);
+                goes(&child, &mut at.lend(), end_of(child.pid));
+                gets_all(at, first, &[child.pid]);
+            })
+        },
+    )
+}
+
 /// Step budget (<= 6,000) for zombie `ppid` lookup beside 1,000 living processes.
 #[test]
 fn proc_stat_zombie_ppid_is_bounded() {
@@ -5815,7 +5936,7 @@ fn proc_thread_birth_rejects_reused_tid() {
             let p = has_a_child(at, first);
             let tid = has_a_thread(at, &p);
             let one = enter_named_thread(at, &p, tid, b"old-one");
-            let proc = Proc::new(first.family());
+            let proc = Proc::new(first.family(), StoppedInACall::ShowsTheCall);
             let find = |at: &mut At<'_, Top>, k: Key, n: &str| {
                 MadeUp::find(&proc, &mut at.lend(), &by, k, Name::new(n.as_bytes()).unwrap())
             };
@@ -5944,7 +6065,7 @@ fn proc_root_lists_only_processes() {
             let t2 = has_a_thread(at, &p);
             let c1 = enter_named_thread(at, &p, t1, b"sib1");
             let c2 = enter_named_thread(at, &p, t2, b"sib2");
-            let proc = Proc::new(first.family());
+            let proc = Proc::new(first.family(), StoppedInACall::ShowsTheCall);
             let root = Key::row(RowNr::new(0));
             let mut names: Vec<String> = Vec::new();
             let mut mark = Mark(0);
@@ -5999,7 +6120,7 @@ fn proc_task_list_checks_birth() {
             let high = has_a_child(at, first);
             let old = has_a_child(at, first);
             let reused_pid = old.pid;
-            let proc = Proc::new(first.family());
+            let proc = Proc::new(first.family(), StoppedInACall::ShowsTheCall);
             let root = Key::row(RowNr::new(0));
             let old_dir = MadeUp::find(
                 &proc,
@@ -6072,7 +6193,7 @@ fn proc_task_list_across_portions_keeps_all() {
                 }
                 expected.sort_unstable();
 
-                let proc = Proc::new(first.family());
+                let proc = Proc::new(first.family(), StoppedInACall::ShowsTheCall);
                 let root = Key::row(RowNr::new(0));
                 let dir = MadeUp::find(
                     &proc,
@@ -6142,7 +6263,7 @@ fn proc_root_list_portions() {
                 kids.push(c);
             }
             expected.sort();
-            let proc = Proc::new(first.family());
+            let proc = Proc::new(first.family(), StoppedInACall::ShowsTheCall);
             let root = Key::row(RowNr::new(0));
             let mut seen_self = false;
             let mut listed = Vec::new();
@@ -6198,7 +6319,7 @@ fn proc_task_tid_stays_alive_after_exit_and_reuse() {
                 let p_pid = p.pid;
                 let t = has_a_thread(at, &p);
                 let ct = enter_named_thread(at, &p, t, b"sib");
-                let proc = Proc::new(first.family());
+                let proc = Proc::new(first.family(), StoppedInACall::ShowsTheCall);
                 let root = Key::row(RowNr::new(0));
                 let p_dir = MadeUp::find(
                     &proc,
@@ -6321,7 +6442,7 @@ fn proc_rejects_leading_zero_and_other_process_tid() {
                 let p2 = has_a_child(at, first);
                 let t2 = has_a_thread(at, &p2);
                 let ct2 = enter_named_thread(at, &p2, t2, b"other");
-                let proc = Proc::new(first.family());
+                let proc = Proc::new(first.family(), StoppedInACall::ShowsTheCall);
                 let root = Key::row(RowNr::new(0));
                 assert!(
                     matches!(
@@ -6390,7 +6511,7 @@ fn proc_all_rows_reject_reused_process_and_thread() {
         || {
             with_proc_machine(|at, me, first| {
                 let by = Asker::nobody(me);
-                let proc = Proc::new(first.family());
+                let proc = Proc::new(first.family(), StoppedInACall::ShowsTheCall);
                 let root = Key::row(RowNr::new(0));
                 let find = |at: &mut At<'_, Top>, k: Key, n: &str| {
                     MadeUp::find(&proc, &mut at.lend(), &by, k, Name::new(n.as_bytes()).unwrap())
@@ -6708,7 +6829,7 @@ fn proc_all_rows_and_questions_matrix() {
     alone("family::tests::proc_all_rows_and_questions_matrix", || {
         with_proc_machine(|at, me, first| {
             let by = Asker::nobody(me);
-            let proc = Proc::new(first.family());
+            let proc = Proc::new(first.family(), StoppedInACall::ShowsTheCall);
             let root = Key::row(RowNr::new(0));
             let self_link = Key::row(RowNr::new(1));
             let find = |at: &mut At<'_, Top>, k: Key, n: &str| {
@@ -6894,7 +7015,7 @@ fn proc_exe_returns_gone_when_leader_exits_while_sibling_lives() {
         || {
             with_proc_machine(|at, me, first| {
                 let by_first = Asker::nobody(me);
-                let proc = Proc::new(first.family());
+                let proc = Proc::new(first.family(), StoppedInACall::ShowsTheCall);
                 let root = Key::row(RowNr::new(0));
                 let find = |at: &mut At<'_, Top>, k: Key, n: &str| {
                     MadeUp::find(&proc, &mut at.lend(), &by_first, k, Name::new(n.as_bytes()).unwrap())

@@ -14,7 +14,9 @@ use crate::{
     },
     files,
     linux::{Early, LinuxThread},
-    memory, pidfd, rseq,
+    memory,
+    paths::Stands,
+    pidfd, rseq,
     signal::{self, Cut, waits},
     usage::as_rusage,
 };
@@ -225,16 +227,22 @@ where
     if wrong!(ASharedNumberIsNeverCleared) && !matches!(makes, Makes::Thread) {
         told.as_it_ends = None
     }
-    let (memory, maker, at_its_end) = match makes {
+    let (memory, stands, maker, at_its_end) = match makes {
         Makes::Thread => {
             regs.moves_to(stack);
             return new_thread(cx, me, regs, pointer, told);
         }
         Makes::Process {
             shares_memory,
+            shares_its_folder,
             waits,
             at_its_end,
         } => {
+            let stands = if shares_its_folder {
+                Stands::WithItsParent
+            } else {
+                Stands::ByItself
+            };
             let memory = if shares_memory || waits && wrong!(AVforkAloneShares) {
                 Memory::Shared
             } else {
@@ -245,7 +253,7 @@ where
             } else {
                 Maker::GoesOn
             };
-            (memory, maker, at_its_end)
+            (memory, stands, maker, at_its_end)
         }
     };
     regs.moves_to(stack);
@@ -256,6 +264,7 @@ where
     };
     let as_a = AsAChild {
         memory,
+        stands,
         maker,
         at_its_end,
         loses_its_handlers,
@@ -458,6 +467,8 @@ where
 pub(crate) struct AsAChild {
     /// `CLONE_VM`
     memory: Memory,
+    /// `CLONE_FS`
+    pub(crate) stands: Stands,
     /// `CLONE_VFORK`: the parent sleeps until the child has become another program, or has ended. Only what kills the parent ends that
     /// sleep. A signal that it would take itself waits until then.
     maker: Maker,
@@ -469,6 +480,7 @@ pub(crate) struct AsAChild {
 impl AsAChild {
     const OF_FORK: Self = AsAChild {
         memory: Memory::Copied,
+        stands: Stands::ByItself,
         maker: Maker::GoesOn,
         at_its_end: Some(Signal::SIGCHLD),
         loses_its_handlers: false,

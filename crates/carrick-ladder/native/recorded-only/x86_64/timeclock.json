@@ -1,7 +1,7 @@
 {
   "program": "timeclock",
   "arch": "x86_64",
-  "program_sha256": "b382c819b681fbd0b08ea58fe52ea02978602fb383e9ea1d5b6227edd99b2f2a",
+  "program_sha256": "5debdd42fa55211a6cd289df62d4d7e6313973efdca78753b7e4c9344a521b41",
   "kernel": "7.0.0-1020-azure",
   "taken": {
     "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
@@ -11,14 +11,14 @@
     "kind": "exited",
     "code": 0
   },
-  "stdout_bytes": 697,
-  "stdout_sha256": "6b4d31c547fddc212ad8599910ff8106e0a12e553a545d865e572d6a09d9a3f8",
-  "stdout": "clock_gettime_realtime rc=0 sec_positive=true\nclock_gettime_monotonic rc=0 sec_positive=true\nclock_gettime_boottime rc=0 sec_positive=true\nclock_gettime_process_cputime rc=0 sec_positive=false\nclock_monotonic_nondecreasing=true\nclock_boottime_ge_monotonic=true\nclock_getres_realtime positive=true le_one_sec=true\nclock_getres_monotonic positive=true le_one_sec=true\nnanosleep rc=0 no_eintr=true\nnanosleep_waited=true\nclock_nanosleep rc=0\nclock_nanosleep_waited=true\ngettimeofday rc=0 sec_positive=true\ntimes rc_nonneg=true\ngetrusage rc=0 maxrss_nonneg=true\ntime_after_2023=true\ngetcpuclockid_process rc=0 dynamic=true gettime_ok=true\npthread_getcpuclockid_thread rc=0 dynamic=true gettime_ok=true\n",
+  "stdout_bytes": 680,
+  "stdout_sha256": "50ba68dc8ace9e3e64202c191f65826b09a3549edd4c527db70d91b153679f84",
+  "stdout": "clock_gettime_realtime rc=0 positive=true\nclock_gettime_monotonic rc=0 positive=true\nclock_gettime_boottime rc=0 positive=true\nclock_gettime_process_cputime rc=0 positive=true\nclock_monotonic_nondecreasing=true\nclock_boottime_ge_monotonic=true\nclock_getres_realtime positive=true le_one_sec=true\nclock_getres_monotonic positive=true le_one_sec=true\nnanosleep rc=0 no_eintr=true\nnanosleep_waited=true\nclock_nanosleep rc=0\nclock_nanosleep_waited=true\ngettimeofday rc=0 sec_positive=true\ntimes rc_nonneg=true\ngetrusage rc=0 maxrss_nonneg=true\ntime_after_2023=true\ngetcpuclockid_process rc=0 dynamic=true gettime_ok=true\npthread_getcpuclockid_thread rc=0 dynamic=true gettime_ok=true\n",
   "stderr_bytes": 0,
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "83e7a2f19c134912df7fd4440176a13b504724defece922cc9a0bf6a739ca4d9",
+    "by_sha256": "7d8335370b197cdb4a9007554dc5b112ee0b18009c88f5f68af7160ca0e14ee4",
     "noticed": [
       1,
       7,

@@ -32,6 +32,8 @@ pub enum Makes {
     Process {
         /// It's in its parent's memory: `CLONE_VM`.
         shares_memory: bool,
+        /// It has its parent's folder, root and umask, and each sees what the other makes of them: `CLONE_FS`.
+        shares_its_folder: bool,
         /// Its parent waits until it lets go of that: `CLONE_VFORK`.
         waits: bool,
         /// What it sends its parent when it ends. `None` for 0, and for a number that no signal has: Linux makes that child too, up to
@@ -93,7 +95,7 @@ impl Flags {
     /// `clone3-order`'s.
     ///
     /// A thread has its process's memory, folder, files and handlers. Linux also makes one that has only the first and the last of
-    /// these, and nobody has written that. Nor a process that shares anything but its memory, or that somebody else is the parent of, or
+    /// these, and nobody has written that. Nor a process that shares its files or its handlers, or that somebody else is the parent of, or
     /// that has a namespace of its own.
     fn asked(self, at_its_end: Option<Signal>) -> Result<Asked, NotAsked> {
         let is_lonely = self.has(Self::SIGHAND) && !self.has(Self::VM)
@@ -106,9 +108,10 @@ impl Flags {
             self.0 & !(Self::SAYS_NOTHING | Self::THE_NUMBERS | Self::SETTLS | Self::PIDFD);
         let makes = if shares == Self::OF_A_THREAD {
             Makes::Thread
-        } else if shares & !(Self::VM | Self::VFORK) == 0 {
+        } else if shares & !(Self::VM | Self::FS | Self::VFORK) == 0 {
             Makes::Process {
                 shares_memory: self.has(Self::VM),
+                shares_its_folder: self.has(Self::FS),
                 waits: self.has(Self::VFORK),
                 at_its_end,
             }

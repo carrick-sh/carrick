@@ -4,7 +4,7 @@ extern crate std;
 
 use crate::{
     Arg, Base, Begins, FrameInputs, Linux, LinuxRegs, Mistake, RestoreVectors, SigreturnFailed,
-    SigreturnRead, SigreturnReady, SigreturnStage, SigreturnStep,
+    SigreturnRead, SigreturnReady, SigreturnStage, SigreturnStep, StoppedInACall,
 };
 use carrick_arch::{Arch, UserVa};
 use carrick_elf::*;
@@ -55,6 +55,7 @@ impl LinuxRegs for FakeRegs {
     type CanLoad = MxcsrBits;
     const MACHINE: Machine = Machine::X86_64;
     const PLATFORM: &'static CStr = c"fake";
+    const STOPPED_IN_A_CALL: StoppedInACall = StoppedInACall::ShowsTheCall;
     fn can() -> CpuCan {
         CpuCan {
             first: None,

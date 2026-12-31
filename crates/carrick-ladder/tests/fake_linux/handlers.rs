@@ -2,6 +2,7 @@
 //! frame-setup OOM, termination during frame write, arbitrary stack pointers, single-copy
 //! `rt_sigreturn` against concurrent shared-memory mutation, unmasked `SIGKILL` protection,
 //! restarted syscall register preservation, and long non-waiting calls keeping their work.
+use super::in_line::A_FRAME;
 use super::threads::{FOURTH, NUMBER, THIRD};
 use super::*;
 
@@ -188,8 +189,6 @@ fn a_handler_runs_at_every_way_out() {
 /// no kernel memory: tested both for lazy frame-buffer allocation and for faulting a new stack page.
 #[test]
 fn a_frame_runs_out_of_memory_anywhere() {
-    /// The heap's piece that holds a frame on this CPU.
-    const A_FRAMES_ROOM: u64 = 2_048;
     fn run_oom_case(host: &mut Host, slow: &mut Slow, job_base: u32, prog: &LinuxLaunch) {
         let thief_job = job_base + 1;
         for at in [FIRST, SECOND, HERE, THERE] {
@@ -199,10 +198,10 @@ fn a_frame_runs_out_of_memory_anywhere() {
         slow.serve(host, |_, _| ());
         only_one_is_at(host, FIRST);
 
-        // If the heap had a spare piece for the room of a frame, nobody would have to ask for memory. So none stays.
         let thief = [
             Step::Load(HERE),
-            Step::Call([TAKE, 0, A_FRAMES_ROOM]),
+            // Also what is spare in the heap for a frame. Whether there is any depends on how big the kernel's own objects are.
+            Step::Call([TAKE, 0, A_FRAME as u64]),
             Step::Load(THERE),
             Step::Call([GIVE, 0, 0]),
         ];

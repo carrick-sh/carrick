@@ -81,16 +81,41 @@ fn device(parts: [u32; 2]) -> u64 {
     let [major, minor] = parts.map(u64::from);
     major << 8 | minor & 0xff | (minor & !0xff) << 12
 }
-/// Both say the same about all that both have.
-fn agree(stat: &Stat, all: &Statx) -> bool {
+/// Writes all bytes to stdout.
+fn write_all(bytes: &[u8]) {
+    let mut at = 0;
+    while at < bytes.len() {
+        let n = must(call(
+            WRITE,
+            [1, bytes[at..].as_ptr() as u64, (bytes.len() - at) as u64],
+        )) as usize;
+        at += n;
+    }
+}
+/// Both say the same about all that both have, or the name of the first field that differs.
+fn disagree(stat: &Stat, all: &Statx) -> Option<&'static [u8]> {
     let time = |of: &Time| [of.seconds, of.nanoseconds.into()];
-    (stat.device, stat.which) == (device(all.device), device(all.which))
-        && (stat.inode, u64::from(stat.links), stat.mode)
-            == (all.inode, all.links.into(), all.mode.into())
-        && (stat.user, stat.group, stat.size as u64) == (all.user, all.group, all.size)
-        && (stat.blocks as u64, u64::from(stat.block as u32)) == (all.blocks, all.block.into())
-        && (stat.read, stat.written, stat.changed)
-            == (time(&all.read), time(&all.written), time(&all.changed))
+    let fields: [(&[u8], bool); 13] = [
+        (b"device", stat.device == device(all.device)),
+        (b"which", stat.which == device(all.which)),
+        (b"inode", stat.inode == all.inode),
+        (b"links", u64::from(stat.links) == all.links.into()),
+        (b"mode", stat.mode == all.mode.into()),
+        (b"user", stat.user == all.user),
+        (b"group", stat.group == all.group),
+        (b"size", stat.size as u64 == all.size),
+        (b"blocks", stat.blocks as u64 == all.blocks),
+        (b"block", u64::from(stat.block as u32) == all.block.into()),
+        (b"read", stat.read == time(&all.read)),
+        (b"written", stat.written == time(&all.written)),
+        (b"changed", stat.changed == time(&all.changed)),
+    ];
+    for (name, same) in fields {
+        if !same {
+            return Some(name);
+        }
+    }
+    None
 }
 /// Asks `statx`, and whether it says the same as another call has said.
 fn statx_says(words: &[u8], [folder, path, flags]: [u64; 3], other: Result<Stat, i64>) {
@@ -98,12 +123,22 @@ fn statx_says(words: &[u8], [folder, path, flags]: [u64; 3], other: Result<Stat,
     let mut all = unsafe { core::mem::zeroed::<Statx>() };
     let answer = statx(folder, path, flags, BASIC, &raw mut all as u64);
     say(words, answer);
-    let same = answer == 0 && other.is_ok_and(|other| agree(&other, &all));
-    say(b"    the same as `stat` says ", same.into());
+    match (answer, other) {
+        (0, Ok(other)) => match disagree(&other, &all) {
+            None => say(b"    the same as `stat` says ", 1),
+            Some(field) => {
+                say(b"    the same as `stat` says ", 0);
+                write_all(b"    differs in ");
+                write_all(field);
+                write_all(b"\n");
+            }
+        },
+        _ => say(b"    the same as `stat` says ", 0),
+    }
 }
 /// Five ways to ask about one thing: `stat`, `lstat`, `fstat`, `newfstatat` and `statx`. arm64 has only the last three, and there
-/// `newfstatat` stands for the first two.
-fn five_ways(path: &CStr) -> Result<bool, i64> {
+/// `newfstatat` stands for the first two. Returns `Ok(None)` if all agree, or `Ok(Some(field))` naming the first differing field.
+fn five_ways(path: &CStr) -> Result<Option<&'static [u8]>, i64> {
     let flags = [0, AT_SYMLINK_NOFOLLOW];
     let old = flags.map(|flag| {
         if cfg!(target_arch = "x86_64") {
@@ -119,14 +154,19 @@ fn five_ways(path: &CStr) -> Result<bool, i64> {
         must(open(path, O_PATH)),
         must(open(path, O_PATH | O_NOFOLLOW)),
     ];
-    let mut all = true;
+    let mut diff = None;
     for ((flag, old), file) in flags.into_iter().zip(old).zip(opened) {
         let new = statx_of(path, flag)?;
-        all &= agree(&old?, &new) && agree(&Stat::of(AT_FDCWD, path, flag)?, &new);
-        all &= agree(&Stat::opened(file)?, &new);
+        let old = old?;
+        let by_at = Stat::of(AT_FDCWD, path, flag)?;
+        let by_fd = Stat::opened(file)?;
+        diff = diff
+            .or_else(|| disagree(&old, &new))
+            .or_else(|| disagree(&by_at, &new))
+            .or_else(|| disagree(&by_fd, &new));
         must(call(CLOSE, [file]));
     }
-    Ok(all)
+    Ok(diff)
 }
 
 /// What is there, without following a link. It is there, or the program ends.
@@ -182,11 +222,16 @@ fn things() {
             say(b"    written ", stat.written[0]);
             say(b"    nanoseconds ", stat.written[1]);
         }
-        let agree = five_ways(path).map(i64::from);
-        say(
-            b"  five ways to ask say the same ",
-            agree.unwrap_or_else(|error| error),
-        );
+        match five_ways(path) {
+            Ok(None) => say(b"  five ways to ask say the same ", 1),
+            Ok(Some(field)) => {
+                say(b"  five ways to ask say the same ", 0);
+                write_all(b"  differs in ");
+                write_all(field);
+                write_all(b"\n");
+            }
+            Err(error) => say(b"  five ways to ask say the same ", error),
+        }
     }
     let inode = |path| known(path).inode;
     title(b"which file it is");

@@ -25,7 +25,12 @@ pub const PROGRAM: Program = Program::manual(
             })
         },
         Facts {
-            due: Due::With(Slice(5)),
+            due: Due::AlreadyIn(Slice(5)),
+            after: After::ends(
+                &[exits(0), exits(1)],
+                "it says how each child has ended, and goes on. Without a pipe or a child it gives up",
+            ),
+            may_never_end: Some("it looks until a thread of its child has begun to count"),
             ..Facts::of(Case {
                 name: "first_thread-signals",
                 args: &["signals"],

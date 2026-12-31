@@ -16,11 +16,15 @@ carrick_wire::mistakes! {
     ///
     /// The token test needs no luck for this: whoever takes the token lets the other one go in its own wait, and there nobody hands over the
     /// result. Only a later change of the state does.
+    ///
+    /// Two rules see it. A state that knows its line still counts the one who has gone, so I14 speaks at the end of that hold. At any other
+    /// gate the sleeper itself says I3. A storm goes through gates of both kinds, and only luck says which comes first (#5686). So each test
+    /// here goes to one kind: the first program of `every_wait_may_take_a_while` says I3 on one CPU, before anything happens to it.
     GrantOutsideLock => [
         "carrick-sync model::threads::many::wake_one"
             says "I3: the result doesn't match the winner",
-        "carrick-ladder a_storm_on_more_cpus_than_the_host_has"
-            says "I3: the result doesn't match the winner",
+        "carrick-sync model::line::many::the_first_one_leaves"
+            says "I14: a state is wrong about who waits for it",
         "carrick-ladder every_wait_may_take_a_while"
             says "I3: the result doesn't match the winner",
         "carrick-ladder a_token_between_two_cpus"

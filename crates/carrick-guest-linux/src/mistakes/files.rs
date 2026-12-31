@@ -12,9 +12,6 @@ carrick_wire::mistakes! {
     /// `F_DUPFD` from the limit on answers EMFILE, as if a number there might be free later.
     NoSuchNumberIsNoneFree => ["carrick-guest-linux calls::the_first_mistake_counts"
         says "Linux's order"];
-    /// A child gets the umask of a new program, and not that of its parent.
-    AChildHasTheUsualMask => ["carrick-ladder a_child_has_a_copy_of_what_its_parent_said"
-        says "how the parent ended"];
     /// A list of more than 2 MiB has no place, because all of it has to lie in one piece.
     AListEndsAt2MiB => ["carrick-ladder every_listed_program_ran" says "manyfiles: OutputMismatch"];
     /// Memory ends in the middle of a long list, and nobody hears that the rest of it has no place.
@@ -31,7 +28,8 @@ carrick_wire::mistakes! {
         "carrick-ladder poll_lists::a_descriptor_goes_while_somebody_polls_it" says "nobody has come to place"];
     /// A wake says "look again". Here it's the answer, and somebody else has read the byte meanwhile.
     AWakeIsAnAnswer => ["carrick-ladder poll_lists::a_poll_of_several_sleeps_until_one_comes"
-        says "somebody else has the byte before it looks"];
+        says "somebody else has the byte before it looks",
+        "carrick-ladder n12_ends_as_on_linux" says "nothing is ready at the new counter, and a poll finds 0"];
     /// Nobody hears that the other side has gone, unless they have asked for it.
     HupHasToBeAsked => ["carrick-ladder polls::a_poll_sleeps_until_something_comes"
         says "somebody waits for bytes or room, and not for the end"];

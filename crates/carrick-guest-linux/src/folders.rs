@@ -47,6 +47,7 @@ pub(crate) fn getdents64<S: Sys>(
         | What::Reading(_)
         | What::Writing(_)
         | What::Counter(_)
+        | What::Set(_)
         | What::Somebody(_)
         | What::Signals(_) => {
             return Err(Errno::ENOTDIR.into());

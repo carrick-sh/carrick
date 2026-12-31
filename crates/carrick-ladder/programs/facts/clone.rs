@@ -42,6 +42,14 @@ pub const PROGRAM: Program = Program::manual(
             })
         },
         Facts {
+            due: Due::AlreadyIn(Slice(5)),
+            ..Facts::of(Case {
+                name: "clone-folder",
+                args: &["folder"],
+                ..Case::plain("clone")
+            })
+        },
+        Facts {
             due: Due::AlreadyIn(Slice(4)),
             after: After::ends(
                 &[exits(0), exits(1)],
@@ -85,7 +93,7 @@ pub const PROGRAM: Program = Program::manual(
             due: Due::Later {
                 slice: Slice(4),
                 until: Until::Slice(5),
-                why: "it asks for `CLONE_FILES`, `CLONE_FS` and `CLONE_SIGHAND` for a process, and no C library starts a program with those",
+                why: "it asks for `CLONE_FILES` and `CLONE_SIGHAND` for a process, and no C library starts a program with those",
             },
             after: After::ends(
                 &[exits(0), exits(1)],

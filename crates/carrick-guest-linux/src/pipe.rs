@@ -23,8 +23,9 @@ use crate::{
 };
 use carrick_arch::{Arch, Pages};
 use carrick_kernel::{
-    Cx, StreamEnd, lookout,
-    pipe::{self, Awaits, Begins, Counts, End, Moved, NoRoom, Reader, Seen, There, Writer},
+    AllIdle, Cx, Finding, StreamEnd,
+    lookout::{self, Saw},
+    pipe::{self, Awaits, Begins, Counts, End, Moved, NoRoom, Reader, Seen, Sees, There, Writer},
 };
 use carrick_linux_abi::{
     Access, CloseOnExec, ControlNumber, Cpu, Errno, Fd, FdWord, OpenFlag, PipeFlags, PipeSize,
@@ -32,8 +33,8 @@ use carrick_linux_abi::{
 };
 use carrick_mem::{Ref, Sys, TakeError, Tally, Transfer, UserRange};
 use carrick_sync::{
-    At, Current, Drain, Ended, Law, Level, Locked, MayWaitForever, ObjectL, SizeL, Top, Until,
-    Watch,
+    At, Current, Drain, Ended, Law, Level, Locked, MayWaitForever, Node, ObjectL, Observer, SizeL,
+    Top, Until, Watch, WatchL,
 };
 use carrick_wire::{check, must, wrong};
 
@@ -82,8 +83,8 @@ struct Polled {
     gone: PollEvent,
 }
 impl Polled {
-    fn of(self, seen: Seen) -> PollEvents {
-        let Polled { there, gone } = self;
+    fn of(&self, seen: Seen) -> PollEvents {
+        let Polled { there, gone } = *self;
         let found = match seen.there {
             There::Something => there,
             There::Nothing => PollEvents::NONE,
@@ -110,6 +111,45 @@ fn what_counts(says: &Polled, counts: PollEvents) -> Option<Counts> {
         return Some(Counts::All);
     }
     counts.has(says.gone).then_some(Counts::TheEnd)
+}
+
+/// What one end sees, for a set of descriptors that watches it. It keeps no end open.
+pub(crate) struct Side<S: Sys> {
+    sees: Sees<S>,
+    says: &'static Polled,
+}
+impl<S: Sys> Side<S> {
+    /// `None` if nothing of these ever comes here.
+    pub(crate) fn counts(&self, signs: PollEvents) -> Option<Counts> {
+        what_counts(self.says, signs)
+    }
+    /// By the same look what is there, and whether it counts.
+    pub(crate) fn looks(&self, at: &mut At<'_, WatchL>, counts: Counts) -> Saw<PollEvents> {
+        let seen = self.sees.look(at);
+        Saw {
+            sight: seen.sight(counts),
+            signs: self.says.of(seen),
+        }
+    }
+    pub(crate) fn enrol<O: Observer<Seen>>(
+        &self,
+        at: &mut At<'_, WatchL>,
+        of: &O::Ref,
+        node: fn(&O) -> &Node<Seen, ObjectL, S>,
+        (counts, awaits): (Counts, lookout::Awaits),
+    ) {
+        self.sees.enrol(at, of, node, Awaits::new(counts, awaits))
+    }
+    pub(crate) fn withdraw(&self, at: &mut At<'_, WatchL>, node: &Node<Seen, ObjectL, S>) {
+        self.sees.withdraw(at, node)
+    }
+    pub(crate) fn audit(
+        &self,
+        idle: &mut AllIdle<'_, S>,
+        node: &Node<Seen, ObjectL, S>,
+    ) -> Result<(), Finding> {
+        self.sees.audit(idle, node)
+    }
 }
 
 /// Why a pipe took or gave nothing.
@@ -184,6 +224,10 @@ impl<S: Sys> Reading<S> {
         there: PollEvent::IN.with(PollEvent::RDNORM),
         gone: PollEvent::HUP,
     };
+    pub(crate) fn side(&self) -> Side<S> {
+        let (sees, says) = (self.end.sees(), &Self::POLLED);
+        Side { sees, says }
+    }
     /// What poll(2) finds.
     pub(crate) fn look<H: Level>(&self, at: &mut At<'_, H>) -> PollEvents {
         Self::POLLED.of(self.end.look(at))
@@ -259,6 +303,10 @@ impl<S: Sys> Writing<S> {
         there: PollEvent::OUT.with(PollEvent::WRNORM),
         gone: PollEvent::ERR,
     };
+    pub(crate) fn side(&self) -> Side<S> {
+        let (sees, says) = (self.end.sees(), &Self::POLLED);
+        Side { sees, says }
+    }
     /// What poll(2) finds.
     pub(crate) fn look<H: Level>(&self, at: &mut At<'_, H>) -> PollEvents {
         Self::POLLED.of(self.end.look(at))
@@ -335,6 +383,7 @@ fn pipe_of<S: Sys>(file: &OpenFile<S>) -> Result<&pipe::Pipe<S>, Early> {
         | What::Folder(..)
         | What::Place(_)
         | What::Counter(_)
+        | What::Set(_)
         | What::Somebody(_)
         | What::Signals(_) => Err(Errno::EBADF.into()),
         // To a program it's a pipe, and nobody has asked for its size yet.

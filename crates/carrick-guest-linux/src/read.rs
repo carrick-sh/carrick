@@ -339,6 +339,7 @@ pub(crate) fn pread64<S: Sys>(
         | What::Reading(_)
         | What::Writing(_)
         | What::Counter(_)
+        | What::Set(_)
         | What::Somebody(_)
         | What::Signals(_)
         | What::Place(_) => {
@@ -436,6 +437,7 @@ pub(crate) fn lseek<S: Sys>(
         What::Input(_) | What::Output(_) | What::Reading(_) | What::Writing(_) | What::Place(_) => {
             Err(Errno::ESPIPE.into())
         }
+        What::Set(_) => Err(Early::Unwritten),
         // ESPIPE on Linux 6.12, and there is no record of it yet.
         What::Somebody(_) => Err(Early::Unwritten),
         What::File(file, reads) => match reads {
