@@ -8,6 +8,18 @@ pub const PROGRAM: Program = Program::manual(
             ..Facts::of(Case::plain("epoll"))
         },
         Facts {
+            due: Due::Later {
+                slice: Slice(5),
+                until: Until::AProgramNeedsIt,
+                why: "it lets one epoll set watch another (#5693)",
+            },
+            ..Facts::of(Case {
+                name: "epoll-within",
+                args: &["within"],
+                ..Case::plain("epoll")
+            })
+        },
+        Facts {
             due: Due::With(Slice(5)),
             ..Facts::of(Case {
                 name: "epoll-nanoseconds",
