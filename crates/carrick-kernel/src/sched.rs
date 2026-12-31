@@ -346,7 +346,9 @@ impl<S: Sys> ThisCpu<S> {
                 return (!wrong!(ARestSetsNoAlarm)).then_some(then);
             }
         };
-        self.rest_at.set(None);
+        if self.rest_at.take().is_some() && wrong!(ARestForgetsTheNextTime) {
+            return None;
+        }
         next
     }
     /// Is there a rest at this CPU's clock? For a CPU that has nobody to run: it goes on with that at once, and doesn't sleep.
