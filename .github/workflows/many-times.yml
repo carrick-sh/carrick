@@ -6,7 +6,7 @@
 # what a branch put into one here, a job of `main` could take out again.
 name: many-times
 # Whoever started it finds the run by the commit, as the last word.
-run-name: "${{ inputs.rounds }} rounds of ${{ inputs.programs }} at ${{ inputs.commit }}"
+run-name: "5 times ${{ inputs.rounds }} rounds of ${{ inputs.programs }} at ${{ inputs.commit }}"
 on:
   workflow_dispatch:
     inputs:
@@ -19,14 +19,20 @@ on:
         required: true
         type: string
       rounds:
-        description: How often each of them runs
-        default: "50"
+        description: How often each of them runs on each of the five machines
+        default: "10"
         type: string
 permissions:
   contents: read
 cache-mode: none
 jobs:
   many-times:
+    # A round of a program that waits a lot takes up to a minute beside the busy processes, so fifty of them don't fit on one machine
+    # (#5768). Each machine counts for itself, and goes on if another one is red.
+    strategy:
+      fail-fast: false
+      matrix:
+        machine: [1, 2, 3, 4, 5]
     runs-on: ubuntu-24.04-arm
     # The build takes about five minutes, and after twenty more no new round begins.
     timeout-minutes: 40
@@ -38,6 +44,11 @@ jobs:
           [[ "$COMMIT" =~ ^[0-9a-f]{40}$ ]] || { echo "this is no commit with all its 40 digits: $COMMIT" >&2; exit 1; }
         env:
           COMMIT: ${{ inputs.commit }}
+      # "Re-run failed jobs" would try only the red machine's rounds again, and then all of it would look green.
+      - run: |
+          [ "$ATTEMPT" = 1 ] || { echo "a red round is never run again: start the workflow anew, and say what was red" >&2; exit 1; }
+        env:
+          ATTEMPT: ${{ github.run_attempt }}
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.commit }}
