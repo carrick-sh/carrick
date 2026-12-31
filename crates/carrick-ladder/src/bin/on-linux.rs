@@ -151,7 +151,22 @@ mod linux {
             clippy::disallowed_methods,
             reason = "it stands for an image, and nobody runs it from here"
         )]
-        fs::set_permissions(starter, fs::Permissions::from_mode(0o755))
+        fs::set_permissions(starter, fs::Permissions::from_mode(0o755))?;
+        // Flush unpacked regular files so delayed-allocation block counts settle before any test runs.
+        sync_files(root)
+    }
+    fn sync_files(dir: &Path) -> io::Result<()> {
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            let kind = entry.file_type()?;
+            let path = entry.path();
+            if kind.is_dir() {
+                sync_files(&path)?;
+            } else if kind.is_file() {
+                File::open(&path)?.sync_all()?;
+            }
+        }
+        Ok(())
     }
     fn inside(root: &Path, path: &str) -> PathBuf {
         root.join(path.trim_start_matches('/'))

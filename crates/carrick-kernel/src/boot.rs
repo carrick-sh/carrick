@@ -348,6 +348,9 @@ impl<S: Sys> Kernel<S> {
     /// The first thread begins one more, which has the [`Rests`] and sleeps nearly always. It ends once
     /// [that is over](Rests::is_over).
     pub(crate) fn has_the_rests(&'static self, at: &mut At<'_, Top>) {
+        if wrong!(NobodyHasTheRests) {
+            return;
+        }
         let id = self.next_id(at);
         let thread = self.new_thread(at, id, None, Begin::Rests);
         let thread = must(

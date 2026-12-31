@@ -230,6 +230,8 @@ fn take<S: Sys>(
         }),
         // They are never open for reading.
         What::Output(_) | What::Writing(_) | What::Place(_) => Err(Early::Unwritten),
+        // Nobody has asked Linux what it says to this. No program does it for an answer.
+        What::Set(_) => Err(Early::Unwritten),
     }
 }
 arguments! {
@@ -505,7 +507,8 @@ where
         | What::Output(_)
         | What::Reading(_)
         | What::Writing(_)
-        | What::Counter(_) => (file.access(), None),
+        | What::Counter(_)
+        | What::Set(_) => (file.access(), None),
         What::Place(_) => (Access::Read, Some(OpenFlag::PATH)),
     };
     let all = [
@@ -541,7 +544,8 @@ fn set_flags<S: Sys, C: Cpu>(
         | What::Output(_)
         | What::Reading(_)
         | What::Writing(_)
-        | What::Counter(_) => {
+        | What::Counter(_)
+        | What::Set(_) => {
             let ours = [OpenFlag::NOATIME, OpenFlag::DIRECT, OpenFlag::ASYNC];
             ours.iter().any(|flag| to.has(*flag))
         }
@@ -632,7 +636,7 @@ pub(crate) fn ioctl<S: Sys>(
                 }
                 What::Input(from) => count_of(from.count_bytes(&mut cx.at)),
                 // How much of its output nobody has taken yet.
-                What::Output(_) | What::Counter(_) => return Err(Early::Unwritten),
+                What::Output(_) | What::Counter(_) | What::Set(_) => return Err(Early::Unwritten),
             };
             args.with.read().place::<ControlNumber>().put(cx, ready)?
         }
@@ -671,7 +675,7 @@ pub(crate) fn fadvise64<S: Sys>(
         What::Input(_) | What::Output(_) | What::Reading(_) | What::Writing(_) => {
             return Err(Errno::ESPIPE.into());
         }
-        What::Counter(_) => return Err(Early::Unwritten),
+        What::Counter(_) | What::Set(_) => return Err(Early::Unwritten),
     }
     if !wrong!(AnyLengthWillDo) {
         args.len.read().as_a_place().ok_or(Errno::EINVAL)?;

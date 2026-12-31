@@ -38,4 +38,9 @@ carrick_wire::mistakes! {
     /// A thread gives its number back, and only then clears the word where that is. Somebody else may have the number by then.
     TheNumberGoesFirst => ["carrick-ladder threads::a_threads_number_goes_last"
         says "who has the thread's number"];
+    /// The kernel looks if anybody waits who could go on, and nobody tells it which entries are in the sets.
+    NobodyShowsASetsEntries => ["carrick-ladder epolls::a_wait_for_a_set_ends_with_its_time" says "objects wait that nobody shows"];
+    /// A process has ended, and its parent hears of that while some of its files' entries are in sets still.
+    TheStatusBeforeTheRest => ["carrick-ladder epolls::whoever_hears_of_an_end_finds_no_entry_of_its_files"
+        says "an end has left no entry behind"];
 }

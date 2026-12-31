@@ -816,12 +816,12 @@ On Linux the child sends its SIGCHLD for a continue itself, once it runs, and a 
 | An entry that watches | each `EPOLL_CTL_ADD` | "tell this port when that object is signalled" |
 | An entry that is put there | none | a packet that a program posts, and later the end of an operation that went on after its call. It has no key, and today's line is a list of keys, so the line gets a second kind of place then. Whoever posts it brings its memory along |
 | After it was taken (`After`) | stays (level), waits for something newer (edge), or for a new request (`EPOLLONESHOT`) | waits for a new request. A packet is gone |
-| If its thing has nothing any more (`Leaves`) | it leaves the line | it stays in line until somebody takes it |
-| What a grant does to the thing (`Grants`) | it only looks | it takes, if the object resets itself |
+| If its thing has nothing any more | it leaves the line | it stays in line until somebody takes it |
+| What a grant does to the thing | it only looks | it takes, if the object resets itself |
 | Its key, and what a program gets back | `{ file, fd }`, and 64 bits | its own |
 | Which thread is woken | all who sleep for the set, and the first to come takes the turn | its own rule |
 
-So the core has the entries, their line, what happens after a take, and a gate that says "something is in line". **The personality has the keys, the numbers, the errors and the order of its threads.** No `Fd` in the neutral half, in no field, no signature and no generic default. All values of the three types are there from the start. Only Linux's are built, and nobody can make one of the others yet (`NotBuilt`). The port's column comes from public documentation, and its real system is asked before anybody builds it. **Not now:** a time limit of the lookout's own, and the operation that goes on after its call. That one is an owner of a packet, and needs only "put it there".
+So the core has the entries, their line, what happens after a take, and a gate that says "something is in line". **The personality has the keys, the numbers, the errors and the order of its threads.** No `Fd` in the neutral half, in no field, no signature and no generic default. Only Linux's side of the rows about leaving the line and about grants is in the code. The first program that needs the other side brings a type for it. The port's column comes from public documentation, and its real system is asked before anybody builds it. **Not now:** a time limit of the lookout's own, and the operation that goes on after its call. That one is an owner of a packet, and needs only "put it there".
 
 ```rust
 // carrick-kernel/src/lookout.rs. `P` is what a personality brings: its key, its things, and which of their signs count.
@@ -836,8 +836,8 @@ struct List<P, S> {
 /// At a thing's gate. The number of the first one is how much news there had been when somebody last heard of it.
 pub enum Awaits { SomethingNewerThan(Times), Something, NothingAnyMore }
 pub enum After { Stays, WaitsForNewer, WaitsToBeAsked, IsGone }
-pub enum Leaves { WithItsThing, OnlyWhenTaken }
-pub enum Grants { Looks, Takes }
+/// What a gate says of what counts for somebody. One function says it, for whoever waits there and for whoever only looks.
+pub struct Sight { there: There, news: Times }
 impl<P, S> Entry<P, S> {
     /// The only function that moves an entry. Right in every situation, whoever calls it and however often.
     fn looks(this: &Ref<Self>, at: &mut At<'_, Drain>);
@@ -854,11 +854,13 @@ impl<P, S> Entry<P, S> {
 - **Whoever finds the line empty shows that itself, with what it has just read, before it sleeps.** Otherwise it would go round until the CPU that emptied the line has come to it. With no time to wait, a call looks at the list and never at `shown`.
 - **A thread in `epoll_wait`** sleeps at `shown`, and stands in no line. So something new wakes all who sleep there. With one thread to a set, as most programs have it, that costs nothing. With many, each of them looks once, and all but one sleep again. Waking one alone comes only with a measurement that asks for it. With no time to wait, a call never sleeps there. With the set's turn (`SizeL`) it looks at up to 64 entries, copies them out, and then settles each: to the end of the line, or out of it. For an edge it keeps the number of the look that was *reported*. **It takes only entries that were in line when the call began:** one ticket, read once, also if it comes back for the next 64.
 - **ADD, MOD and DEL need the turn too,** so nothing changes between a look and its copy, but for the end of a file.
+- **A gate has one function that says what is there** (`Sight`), and one says if that ends a wait (`Awaits::is_met`). Whoever waits at a gate and whoever only looks go by the same two. If they could differ, an entry would be granted, find nothing, and be granted again, without an end.
+- **A container may watch only so many things** (`Lookouts`), all its sets together, as `max_user_watches` in epoll(7). Whoever adds one more hears that before any memory is taken. The personality says how many: Linux reckons it from the machine's memory. *(Built.)* *Planted:* `AContainerWatchesWithoutEnd`, `WhoeverIsRefusedTakesMemory`, `OneOfThemStaysCounted`, `TwoGetTheLastOne`.
 - **Memory counts for the container of whoever made the set:** the set, its entries, its line, and an entry's place in a file's list. DEL, a file's end and a set's end each give theirs back. Only ADD can hear that there is none, before anything is joined. `Map::take` gives a place's memory to the next that goes in, so an entry moves without any.
 
 **Ends**
 
-- **An entry holds the thing and not the open file.** Otherwise a file in a set would never close. **Who watches an open file is a counted object of its own,** held by the file and by each of its entries. The file's end marks it as over and takes the entries out: out of that list, then out of the set's, one after the other, because both are `WatchL`. A set's end finds the list through its entries. Whoever removes an entry drops it only after the list's lock has opened.
+- **An entry holds the thing and not the open file.** Otherwise a file in a set would never close. **Who watches an open file is a counted object of its own,** held by the file and by each of its entries. The file's end marks it as over and takes the entries out: out of that list, then out of the set's, one after the other, because both are `WatchL`. A set's end finds the list through its entries. Whoever removes an entry drops it only after the list's lock has opened. *(Built: `Onlookers`.)* *Tests:* `an_entry_goes_in_each_order`, `an_open_file_forgets_who_has_watched_it`. *Planted:* `AnOldEntryStaysWithItsFile`, `AnOldEndTakesTheNewOne`.
 - **If another number still stands for the file, it stays,** and is reported under the old number *(record)*. DEL by that old number is then EBADF.
 - **A set ends with its *open file*,** as a pipe's end does, and not at its last reference: its entries hold the set. A call that sleeps in it holds the file, so another thread's `close` ends no wait *(record: `epoll_numbers threads`)*.
 - **A set in a set:** a ring is ELOOP, and more than five in a row too *(record)*. Whoever adds one holds a sleeping lock of the machine's Linux part, `ShapeL` (11, new), **taken before the set's turn.** The walk goes without recursion and visits each set once for each depth: a set notes under its list's lock which walk has been there, and how deep.
@@ -879,7 +881,7 @@ impl<P, S> Entry<P, S> {
 
 1. The records that are missing (section 7). A pipe's number of news, and its new wants.
 2. `lookout.rs`, with its model first. Only tests use it.
-3. `epoll_create1`, `epoll_ctl` and `epoll_wait`, with their old names and times, for pipes, eventfds and sets. Then the other things as they come.
+3. `epoll_create1`, `epoll_ctl` and `epoll_wait`, with their old names and times. *(Built for pipes. Eventfds, sets in sets, `epoll_pwait2` and the other things come next, each by itself.)* *Tests:* `epolls.rs`, and the `epoll…` programs. *Planted:* `EachRoundHasItsOwnEnd`, `AHoleHidesWhatWasTold`, `AnEventIsLostByABadAddress`, `AClosedFileIsStillWatched`, `WhatIsExclusiveChanges`, `ALookAtASetHearsASignal`, `NobodyShowsASetsEntries`.
 4. *(Built.)* A place knows which queue it's in, so whoever leaves needs no walk to check that (#5557). *Test:* `whoever_leaves_looks_at_one`.
 5. *(Built, for the two sides of a pipe.)* **A gate that wakes in portions** (#5179, `gate/rounds.rs`): if all who wait only look, a hold looks at 64, and whoever changed the thing goes on with the next after it has opened the lock. If somebody else changes the thing meanwhile, that one takes over, and the first may go. *The page is in #5179.* A parent's sleepers hear of a stop in the same way (5.5), though they may also take something at that gate: an end. An end asks all of them in its own hold.
    - **No mark says where it goes on.** The gate counts its changes, and each place knows which one somebody has looked at it for. Those with an old number stand in front. Whoever was looked at and stays goes to the back.
@@ -900,7 +902,7 @@ impl<P, S> Entry<P, S> {
 - **It's shown after that hold.** Two CPUs may come in the wrong order then. Each change has a version, and an older one changes nothing.
 - **Whoever looks asks the thing, and shows what it has read before it sleeps.** Otherwise something older could end its wait at once, again and again.
 - **Each hold looks at 64 who wait, and whoever has changed the thing goes on.** At a drain point nobody can pause. So the rest goes on a list, `Rests`, for a thread of the kernel's own: one hold of one thing, and then the next thing. **The list counts nothing:** whoever waits for a thing has a count on it, so a thing that ends has nobody left to tell, and takes itself off. The thread counts one only for its turn. If the list had the last count, memory that nobody uses would wait for that thread. In one drain only the first change looks at anybody there, so what happens between two pauses doesn't grow with the number of things.
-- **The control thread begins that one** (`Kernel::has_the_rests`), before the first command. Only the list's gate wakes it. It has no process, and `sysinfo` doesn't count it. When the machine stops, the control thread waits until every process has left, and only then says that the list is over. A launch that comes too late says of its container that nobody ever comes. After that a thing may still change, but nobody waits for it, and the hold of the change sees that: nothing comes on the list any more, or the kernel stops. *Planted:* `AFailedLaunchSaysNothing`, `AnEmptyQueueHasARest`, `ItsOwnThreadIsAPrograms`.
+- **The control thread begins that one** (`Kernel::has_the_rests`), before the first command. Only the list's gate wakes it. It has no process, and `sysinfo` doesn't count it. When the machine stops, the control thread waits until every process has left, and only then says that the list is over. A launch that comes too late says of its container that nobody ever comes. After that a thing may still change, but nobody waits for it, and the hold of the change sees that: nothing comes on the list any more, or the kernel stops. *Planted:* `NobodyHasTheRests`, `AFailedLaunchSaysNothing`, `AnEmptyQueueHasARest`, `ItsOwnThreadIsAPrograms`.
 - *Planted:* `AnOlderOneIsShown`, `AnOlderOneLosesItsNews`, `WhoeverLooksLeavesTheOldOne`, `WhatDoesntCountEndsAWait`, `SomethingNewIsNoNews`, `TheEndBehindBytesIsNoNews`, `TheListIsForgotten`, `ItIsInTheListTwice`, `OneThingAtATime`, `TheListHasACount`, `TheListKeepsWhatHasGone`, `EachChangeInADrainLooks`.
 
 **What a thread has let go ends in parts** (`finishes`, built with its models). One owner: the thread whose call let it go, wherever it runs.
@@ -912,7 +914,7 @@ impl<P, S> Entry<P, S> {
 - **With nothing to finish, a sleep pays one look at one word.** *Tests:* `a_futex_wait_looks_once` and `a_reader_with_nothing_to_finish_looks_once` have the exact count.
 - A thread drains on its own stack before it sleeps, so the deepest wait and the deepest errand count together: at most 10 KiB. If it's more, the errand gets a smaller frame.
 
-**Open, and it comes with epoll's calls (change 3):** a program's end closes its files, and that may leave a rest. Linux's part finishes it before the program's status is there.
+**A program's end closes its files, and that may leave a rest.** Linux's part finishes it before the program's status is there (`LastOut::finishes`). *Test:* `whoever_hears_of_an_end_finds_no_entry_of_its_files`. *Planted:* `TheStatusBeforeTheRest`.
 
 **A difference on purpose, until a program needs it** (director, 2026-12-29): with `EPOLLET` for a set in a set, a write to something that is in the inner one's line already is no news to the outer one. On Linux it is *(record: `epoll_line-untaken`)*. How it would be built:
 
