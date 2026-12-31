@@ -69,7 +69,7 @@ arguments! {
 /// Whether this file can never be written to (`EINVAL` before reading the `iovec` list).
 fn cannot_write<S: Sys>(file: &OpenFile<S>) -> bool {
     match file.what() {
-        What::Signals(_) => true,
+        What::Signals(_) | What::Somebody(_) => true,
         What::File(place, crate::descriptors::Reads::Text(_)) => place.write_limit().is_none(),
         What::Null(_)
         | What::Input(_)
@@ -197,6 +197,7 @@ fn send_all<S: Sys>(
                 }
             });
         }
+        What::Somebody(_) => return Err(Errno::EINVAL.into()),
         // Made-up text files are handled directly in `write` and `send_list`; none of the rest is open for writing.
         What::Input(_)
         | What::Reading(_)

@@ -58,6 +58,8 @@ mod holds;
 mod in_line;
 #[path = "fake_linux/meetings.rs"]
 mod meetings;
+#[path = "fake_linux/pidfds.rs"]
+mod pidfds;
 #[path = "fake_linux/poll_lists.rs"]
 mod poll_lists;
 #[path = "fake_linux/polls.rs"]

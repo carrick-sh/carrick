@@ -1,0 +1,38 @@
+{
+  "program": "alarmretval",
+  "arch": "aarch64",
+  "program_sha256": "60cd3c4e80e19e2d01b70a6b830e5f43130c859b7e5d3f2181973bbf8d979ea4",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 209,
+  "stdout_sha256": "7340332dcb98d253f2910f24dea449ae6b0cb596020ff91f2220d4dc68580000",
+  "stdout": "fresh_alarm_returns_zero=true\ncancel_returns_remaining=true\nbig_alarm_returns_zero=true\nbig_cancel_exact=true\nsetitimer_arm_ok=true\nsetitimer_disarm_ok=true\nold_value_sec_intmax=true\nold_value_usec_range=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "924399bead8d0fc3763a9e499a11f71c2c510bb6ad5cae405f39882d738b70af",
+    "noticed": [
+      64,
+      73,
+      103,
+      134,
+      222,
+      226
+    ],
+    "unnoticed": [
+      96,
+      132,
+      135,
+      214,
+      215
+    ]
+  }
+}
