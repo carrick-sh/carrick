@@ -160,9 +160,15 @@ fn all_of(clock: HostClock, which: impl FnOnce(TargetArch) -> Vec<&'static Case>
 }
 
 #[test]
-fn cases_that_run_already() {
+fn cases_that_run_already_a_m() {
     all_of(HostClock::AsItIs, |arch| {
-        named::asked(named::run_already(arch))
+        named::asked(named::run_already_a_m(arch))
+    })
+}
+#[test]
+fn cases_that_run_already_n_z() {
+    all_of(HostClock::AsItIs, |arch| {
+        named::asked(named::run_already_n_z(arch))
     })
 }
 /// A sleep until a time of the wall clock ends when that clock shows it. While the host's clock is corrected that is sooner or later than by a
