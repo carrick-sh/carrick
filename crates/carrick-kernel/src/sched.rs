@@ -442,41 +442,38 @@ impl<S: Sys> ThisCpu<S> {
     /// An interrupt has ended a stretch of the program.
     pub(crate) fn program_stopped(&self, after: Stretch) {
         self.measures(after);
-        if self.turn.stopped(after) && !wrong!(WhoWaitsIsForgotten) {
+        let before = self.turn.has_to_know();
+        let waits = self.turn.stopped(after);
+        if before && !self.turn.has_to_know() {
+            // A turn that is had, by one of the program's moves or by the times alone.
+            S::count(if self.turn.has_moved() {
+                Count::M1
+            } else {
+                Count::M0
+            })
+        }
+        if waits && !wrong!(WhoWaitsIsForgotten) {
             self.came.set(true)
         }
     }
     fn measures(&self, after: Stretch) {
-        let Ticks(way) = self.turn.way();
-        let first = self.pauses_for.0;
-        let took = match after {
-            Stretch::Ran(_) => return S::count(Count::M0),
-            Stretch::Unmoved(Ticks(took)) => took,
+        let Stretch::Unmoved(Ticks(took)) = after else {
+            return;
         };
         use Count::*;
-        if way == 0 {
-            return S::count(M1);
-        }
-        // Against the way out: 1.25, 2, 3, 4, 8, 16 times.
-        let at = [5, 8, 12, 16, 32, 64]
-            .iter()
-            .filter(|&&by| took * 4 >= way * by)
-            .count();
-        if let Some(what) = [M2, M3, M4, M5, M6, M7, M8].get(at) {
-            S::count(*what)
-        }
-        // It would count, and all of what the thread needs would be there.
-        if took >= way * 4 && took * 2 >= first {
-            S::count(M9)
-        }
-        // Against 94 us: 3, 6, 12, 23, 47.
-        let at = [4, 8, 16, 32, 64]
-            .iter()
-            .filter(|&&by| took * 128 >= first * by)
-            .count();
-        if let Some(what) = [M10, M11, M12, M13, M14, M15].get(at) {
-            S::count(*what)
-        }
+        let (interrupts, calls) = self.turn.ways();
+        // Times 1.25, 2, 3, 4, 8, 16.
+        let count = |Ticks(way): Ticks, all: [Count; 7]| {
+            let bys = [5, 8, 12, 16, 32, 64];
+            let at = bys.iter().filter(|&&by| took * 4 >= way * by).count();
+            if way != 0
+                && let Some(what) = all.get(at)
+            {
+                S::count(*what)
+            }
+        };
+        count(interrupts, [M2, M3, M4, M5, M6, M7, M8]);
+        count(calls, [M9, M10, M11, M12, M13, M14, M15]);
     }
     /// The thread that ran here has gone, and with it what it did.
     fn has_nobody(&self) {

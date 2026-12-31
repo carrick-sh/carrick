@@ -30,11 +30,15 @@ pub(crate) struct Turn {
     brake: Cell<Option<Ticks>>,
     /// How long the next one is.
     next: Cell<Ticks>,
+    has_rung: Cell<bool>,
     /// The shortest and the longest stretch in which no register has changed.
     shortest: Cell<Ticks>,
     longest: Cell<Ticks>,
     /// The way out: the shortest stretch of the last turns, whoever had them. 0 if there was none yet.
     way: Cell<Ticks>,
+    /// Measuring only: the shortest one of a call, and whether each stretch of this turn was unmoved.
+    calls: Cell<Ticks>,
+    moved: Cell<bool>,
 }
 /// So many times as long as another one is no way out any more.
 const MUCH: u64 = 4;
@@ -71,10 +75,13 @@ impl Turn {
                 Ticks(first.0 / 2)
             }),
             brake: Cell::new(None),
-            next: Cell::new(Ticks(first.0 / 4)),
+            next: Cell::new(first),
+            has_rung: Cell::new(false),
             shortest: Cell::new(Ticks(u64::MAX)),
             longest: Cell::new(Ticks(0)),
             way: Cell::new(Ticks(0)),
+            calls: Cell::new(Ticks(0)),
+            moved: Cell::new(false),
         }
     }
     /// The CPU has taken another thread.
@@ -84,9 +91,12 @@ impl Turn {
             needs,
             brake,
             next,
+            has_rung: _,
             shortest,
             longest,
             way: _,
+            calls: _,
+            moved: _,
         } = Turn::new(first);
         self.how.set(how.get());
         self.needs.set(needs.get());
@@ -94,29 +104,39 @@ impl Turn {
         self.next.set(next.get());
         self.shortest.set(shortest.get());
         self.longest.set(longest.get());
-        // It grows a little with each turn, so an old one that no longer fits is gone soon.
-        let way = self.way.get().0;
-        if way != 0 {
-            self.way.set(Ticks(way.saturating_add(way / 8 + 1)))
+        self.has_rung.set(false);
+        self.moved.set(false);
+        // It grows a little with each turn, so an old one that no longer fits is gone soon. Once the first brake would be no shorter, it's forgotten.
+        for way in [&self.way, &self.calls] {
+            let Ticks(old) = way.get();
+            let grown = old + old / 8 + 1;
+            way.set(Ticks(if old == 0 || grown > first.0 / 4 {
+                0
+            } else {
+                grown
+            }))
         }
     }
-    /// No stretch is shorter than the way out, whatever has ended it.
-    fn remembers(&self, took: Ticks) {
-        let way = self.way.get();
-        if way == Ticks(0) || took < way {
-            self.way.set(Ticks(took.0.max(1)))
+    fn remembers(way: &Cell<Ticks>, took: Ticks) {
+        if way.get() == Ticks(0) || took < way.get() {
+            way.set(Ticks(took.0.max(1)))
         }
     }
     /// The program has gone out and come back with a call or a fault.
     #[inline(always)]
     pub(crate) fn came_back(&self, took: impl FnOnce() -> Ticks) -> bool {
         self.has_to_know() && {
-            self.remembers(took());
+            Self::remembers(&self.calls, took());
+            self.moved.set(true);
             self.gets_on()
         }
     }
-    pub(crate) fn way(&self) -> Ticks {
-        self.way.get()
+    /// The shortest interrupt, and the shortest call.
+    pub(crate) fn ways(&self) -> (Ticks, Ticks) {
+        (self.way.get(), self.calls.get())
+    }
+    pub(crate) fn has_moved(&self) -> bool {
+        self.moved.get()
     }
     /// The thread has got on. Says whether somebody waits for that.
     ///
@@ -141,12 +161,13 @@ impl Turn {
     pub(crate) fn stopped(&self, after: Stretch) -> bool {
         let ran = match after {
             Stretch::Ran(took) => {
-                self.remembers(took);
+                Self::remembers(&self.way, took);
+                self.moved.set(true);
                 took
             }
             Stretch::Unmoved(took) => {
-                self.remembers(took);
-                let shortest = self.shortest.get().min(self.way.get());
+                Self::remembers(&self.way, took);
+                let shortest = self.shortest.get().min(took);
                 let longest = self.longest.get().max(took);
                 self.shortest.set(shortest);
                 self.longest.set(longest);
@@ -182,11 +203,15 @@ impl Turn {
         {
             return then;
         }
-        let quarter = self.next.get().0;
-        let long = Ticks(match self.way.get() {
-            Ticks(0) => quarter.saturating_mul(4),
-            Ticks(way) => quarter.max(self.needs.get().0 + way + quarter),
-        });
+        // The first one: what the program still needs, the way out, and a half of that for all that isn't exact.
+        let long = match (self.has_rung.get(), self.way.get()) {
+            (false, Ticks(way @ 1..)) if false => {
+                let needs = self.needs.get().0;
+                Ticks(self.next.get().0.min(needs + way + needs / 2))
+            }
+            _ => self.next.get(),
+        };
+        self.has_rung.set(true);
         let then = Ticks(now.0.saturating_add(long.0));
         if !wrong!(ABrakeNeverGrows) {
             self.next.set(Ticks(long.0.saturating_mul(2)))
