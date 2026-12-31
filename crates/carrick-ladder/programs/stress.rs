@@ -542,7 +542,7 @@ static ALL: [Scenario; 11] = [
     Scenario {
         name: b"N13",
         threads: 5,
-        kinds: &[n13::share_a_cpu],
+        kinds: &n13::KINDS,
         results: &[
             b"nobody has got twice as far as another one",
             b"somebody has got further, but not too far",
@@ -2621,6 +2621,9 @@ mod n12 {
     const POLLIN: u64 = 1;
     const POLLOUT: u64 = 4;
     const BOTH: u64 = POLLIN | POLLOUT;
+    const POLLHUP: u64 = 16;
+    /// The pipe has a byte, and nobody writes to it any more.
+    const THE_REST: u64 = POLLIN | POLLHUP;
     const POLLNVAL: u64 = 32;
     /// What the number stands for until it's closed. A counter takes its place, of eventfd(2).
     #[derive(Clone, Copy, PartialEq, Eq)]
@@ -2736,7 +2739,10 @@ mod n12 {
             (TheNewOneIsReady, POLLIN) => 1,
             (TheNewOneIsReadyLater, POLLIN) => 2,
             (TheFirstOneEnds, POLLIN) => 3,
-            (ItBegins, POLLIN) => 5,
+            // The poll has found the first file before the close, and asks it only now. By then a byte may have come, and the writer may have
+            // gone. Linux 6.12 said so too, and twice in 12 million times only that nobody writes.
+            (ItBegins | ItBeginsWithNothingReady, POLLIN | THE_REST) => 5,
+            (ItBeginsWithNothingReady, POLLHUP) => 5,
             (ItBegins, BOTH) => 6,
             (ItBegins | ItBeginsWithNothingReady, POLLNVAL) => 7,
             _ => wrong(b"a poll whose number is closed finds ", found as i64),
@@ -2880,7 +2886,7 @@ mod n13 {
     }
     /// Each sleep of a round has the same length. So if its end takes somebody's turn before that one has got anywhere, it may be the same
     /// one's each time.
-    pub fn share_a_cpu(chance: &mut Chance) {
+    fn share_a_cpu(chance: &mut Chance) {
         let (cpu, nanoseconds) = (chance.below(1024), 5_000 + chance.below(45_001));
         let together = child(|| {
             const SET_TIMERSLACK: u64 = 29;
@@ -2898,6 +2904,12 @@ mod n13 {
         });
         ends_with(together, code(0), b"those who share a CPU: ")
     }
+    /// A round takes far longer than anybody else's, and asks the same each time. So it plays only one of ten, and the others have more rounds.
+    pub const KINDS: [fn(&mut Chance); 10] = {
+        let mut all: [fn(&mut Chance); 10] = [|_| {}; 10];
+        all[0] = share_a_cpu;
+        all
+    };
 }
 
 /// A group, as the referee knows it.
