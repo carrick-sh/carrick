@@ -42,6 +42,8 @@ mod cuts;
 mod debts;
 #[path = "fake_linux/ends.rs"]
 mod ends;
+#[path = "fake_linux/epolls.rs"]
+mod epolls;
 #[path = "fake_linux/eventfds.rs"]
 mod eventfds;
 #[path = "fake_linux/execs.rs"]
