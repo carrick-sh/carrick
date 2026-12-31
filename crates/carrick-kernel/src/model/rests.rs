@@ -18,6 +18,7 @@ scenarios! {
     one_leaves_a_rest_from_another_cpu = || nobody_to_run::<SHIPS>(true), None, None;
     a_program_runs_between_two_portions = a_program_runs::<SHIPS>, None, None;
     a_program_sets_a_due_time_again_and_again = again_and_again::<SHIPS>, None, None;
+    one_with_a_later_time_waits_behind_a_rest = a_later_one::<SHIPS>, None, None;
 }
 
 /// It counts how often its time has come.
@@ -147,4 +148,23 @@ fn again_and_again<const SHIPS: bool>() {
     Bell::rings_at(&its[0], 5);
     looks::<SHIPS>();
     assert_eq!(rung(&all), [1; 2], "the next portion is somebody else's")
+}
+/// Two are due, and a third one's time is still to come. Once the rest has gone, the alarm is set to that.
+fn a_later_one<const SHIPS: bool>() {
+    start::<SHIPS>(|_, _| Ok(()));
+    let all = Bell::<SHIPS>::due::<2>();
+    let later = [Bell::<SHIPS>::new()];
+    Bell::rings_at(&later[0], 50);
+    looks::<SHIPS>();
+    assert_eq!(the_alarm_rings(), Some(Ticks(6)), "when the rest goes on");
+    looks::<SHIPS>();
+    assert_eq!((rung(&all), rung(&later)), ([1; 2], [0]));
+    let rang = the_alarm_rings();
+    assert_eq!(
+        rang,
+        Some(Ticks(50)),
+        "who waits behind a rest is forgotten"
+    );
+    looks::<SHIPS>();
+    assert_eq!(rung(&later), [1])
 }

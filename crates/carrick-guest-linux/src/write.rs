@@ -50,7 +50,8 @@ pub(crate) fn write<S: Sys>(
     if let What::Counter(counter) = file.what() {
         return eventfd::write(cx, me, (&file, counter), all);
     }
-    if let What::Signals(_) = file.what() {
+    if let What::Signals(_) | What::Timer(_) = file.what() {
+        // A timerfd is open for that too, and has nothing that anybody could write *(record: `timerfd_create`)*.
         return Err(Errno::EINVAL.into());
     }
     let (all, _) = split(all, ByteCount::MAX);
@@ -69,7 +70,7 @@ arguments! {
 /// Whether this file can never be written to (`EINVAL` before reading the `iovec` list).
 fn cannot_write<S: Sys>(file: &OpenFile<S>) -> bool {
     match file.what() {
-        What::Signals(_) | What::Somebody(_) => true,
+        What::Signals(_) | What::Timer(_) | What::Somebody(_) => true,
         What::File(place, crate::descriptors::Reads::Text(_)) => place.write_limit().is_none(),
         What::Null(_)
         | What::Input(_)
@@ -205,6 +206,7 @@ fn send_all<S: Sys>(
         | What::Folder(..)
         | What::Place(_)
         | What::Counter(_)
+        | What::Timer(_)
         | What::Set(_)
         | What::Signals(_) => {
             return Err(Early::Unwritten);

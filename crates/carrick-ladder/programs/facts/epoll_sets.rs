@@ -4,7 +4,11 @@ pub const PROGRAM: Program = Program::manual(
     "epoll_sets",
     &[
         Facts {
-            due: Due::With(Slice(5)),
+            due: Due::Later {
+                slice: Slice(5),
+                until: Until::AProgramNeedsIt,
+                why: "it lets one set watch another. No program that the step has to run does that (#5693)",
+            },
             ..Facts::of(Case::plain("epoll_sets"))
         },
         Facts {

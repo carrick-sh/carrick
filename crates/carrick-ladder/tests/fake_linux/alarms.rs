@@ -240,6 +240,82 @@ fn a_machine_with_only_an_alarm_isnt_stuck() {
     )
 }
 
+/// This is how a program does something every second: it sleeps in `pause`, and a handler ends that. The one that takes the signal is the sleep here, and
+/// not the way out of a call. That sets the next one all the same.
+#[test]
+fn an_alarm_wakes_a_sleeper_again_and_again() {
+    let mut all = Family::new();
+    let handler = all.handler_marks(HANDLED, 1);
+    let begins = all.here();
+    all.0.push(Step::Store(HANDLED, 0));
+    all.catches(Signal::SIGALRM, handler, 0, 0);
+    all.sets_an_alarm([1, 0, 1, 0]);
+    for _ in 0..3 {
+        all.asks([cuts::PAUSE, 0, 0], Errno::EINTR.into());
+        all.has_heard(1);
+        all.finds_an_alarm([1, 0, 1, 0])
+    }
+    all.ends();
+    alone(
+        "alarms::an_alarm_wakes_a_sleeper_again_and_again",
+        move || {
+            let (mut host, mut slow) = (linux_then(1), Slow::new(PAGE));
+            launch_linux(&mut host, 1, [0; 3], &program(&all.0, begins.0));
+            slow.serve(&mut host, |_, _| ());
+            let rings = [HZ - 1, 1, HZ - 1, 1, HZ - 1, 1].map(|ticks| {
+                host.time_passes(Ticks(ticks));
+                let rings = host.ring_due();
+                slow.serve(&mut host, |_, _| ());
+                rings
+            });
+            assert_eq!(rings, [0, 1, 0, 1, 0, 1], "each second it wakes");
+            assert_eq!(slow.news.last(), Some(&(1, EXITED)), "how it ended");
+            stop(host)
+        },
+    )
+}
+
+/// A process sets a timer of a second and becomes another program after a quarter of it. That one finds the timer as it is, and hears it in time
+/// *(record: `getitimer-exec`)*.
+#[test]
+fn an_alarm_goes_on_through_an_exec() {
+    let mut all = Family::new();
+    let begins = all.here();
+    all.sets_an_alarm([1, 0, 1, 0]);
+    all.comes_to(FIRST);
+    all.becomes_another();
+    let mut other = Family::new();
+    let handler = other.handler_marks(HANDLED, 1);
+    let other_begins = other.here();
+    other.0.push(Step::Store(HANDLED, 0));
+    other.catches(Signal::SIGALRM, handler, 0, 0);
+    other.finds_an_alarm([1, 0, 0, 750_000]);
+    other.comes_to(SECOND);
+    other.has_heard(1);
+    other.finds_an_alarm([1, 0, 1, 0]);
+    other.ends();
+    alone("alarms::an_alarm_goes_on_through_an_exec", move || {
+        let (mut host, mut slow) = (linux_then(1), Slow::new(PAGE));
+        host.hold(FIRST);
+        host.hold(SECOND);
+        let both = execs::with_another(&all, begins, &other, other_begins);
+        launch_linux(&mut host, 1, [0; 3], &both);
+        slow.serve(&mut host, |_, _| ());
+        for (at, ticks) in [(FIRST, HZ / 4), (SECOND, 3 * HZ / 4)] {
+            if !host.held().is_empty() {
+                only_one_is_at(&host, at);
+                host.time_passes(Ticks(ticks));
+                let _the_last_one_only = host.ring_due();
+                host.let_go(at);
+                slow.serve(&mut host, |_, _| ())
+            }
+        }
+        let last = slow.news.last();
+        assert_eq!(last, Some(&(1, EXITED)), "how the new program ended");
+        stop(host)
+    })
+}
+
 /// A program sets its alarm on one CPU, and takes it back on another. Its handler never runs.
 #[test]
 fn an_alarm_is_taken_back_on_another_cpu() {
