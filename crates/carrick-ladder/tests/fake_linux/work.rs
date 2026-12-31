@@ -175,6 +175,47 @@ fn one_that_begins_a_turn_finds_the_goal() {
         stop(host)
     })
 }
+/// It sleeps for a second. The host takes its CPU for 400 ms on the way there, when the sleep's end is fixed already. For the kernel it had the CPU
+/// for so long, and the sleep is no longer for that. So work and sleep may be more together than the time that has passed: no program may hold one
+/// against the other (`itimerprofidle`).
+///
+/// No mistake: this shows what follows from two rules, and each of them has its own.
+#[test]
+fn time_on_the_way_into_a_sleep_counts_for_both() {
+    let mut all = Family::new();
+    let begins = all.here();
+    all.sets(PROF, 100, 0);
+    all.puts(&[1, 0]);
+    all.comes_to(FIRST);
+    all.does([NANOSLEEP, TAKES.into(), 0]);
+    all.does([GETITIMER, PROF, GIVES.into()]);
+    all.finds(&[0, 0, 99, 600_000]);
+    all.ends();
+    alone(
+        "work::time_on_the_way_into_a_sleep_counts_for_both",
+        move || {
+            let (mut host, mut slow) = (linux_then(1), Slow::new(PAGE));
+            host.hold(FIRST);
+            launch_linux(&mut host, 1, [0; 3], &program(&all.0, begins.0));
+            slow.serve(&mut host, |_, _| ());
+            only_one_is_at(&host, FIRST);
+            host.hold(Host::LEAVES);
+            host.let_go(FIRST);
+            slow.serve(&mut host, |_, _| ());
+            only_one_is_at(&host, Host::LEAVES);
+            host.time_passes(Ticks(400 * MILLI));
+            host.let_go(Host::LEAVES);
+            slow.serve(&mut host, |_, _| ());
+            host.time_passes(Ticks(600 * MILLI - 1));
+            assert_eq!(host.ring_due(), 0, "it still sleeps");
+            host.time_passes(Ticks(1));
+            assert_eq!(host.ring_due(), 1, "its sleep is over");
+            slow.serve(&mut host, |_, _| ());
+            assert_eq!(slow.news.last(), Some(&(1, EXITED)), "how it ended");
+            stop(host)
+        },
+    )
+}
 /// With no time until the first signal it's off, and the time between two is still told. `ITIMER_REAL` forgets it.
 #[test]
 fn one_that_is_off_keeps_the_time_between() {

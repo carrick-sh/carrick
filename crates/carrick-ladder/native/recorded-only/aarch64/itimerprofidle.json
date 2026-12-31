@@ -1,7 +1,7 @@
 {
   "program": "itimerprofidle",
   "arch": "aarch64",
-  "program_sha256": "3c764268303b1204443760bd812f2fe2a48dcd08ef7cf2956b0c56728d342ecb",
+  "program_sha256": "e0a853fec5a95eb93e6856dcb4e1909fdf48debf9d99cd0f3938a61feb8fdd5e",
   "kernel": "7.0.0-1020-azure",
   "taken": {
     "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
@@ -11,19 +11,21 @@
     "kind": "exited",
     "code": 0
   },
-  "stdout_bytes": 93,
-  "stdout_sha256": "cbea5d424cdde96f32ee6d4a5018ade13da1a34eb21583ed5be178fbe4afdff3",
-  "stdout": "prof_busy_ticks=true\nprof_idle_arm_rc_zero=true\nprof_idle_slept=true\nprof_idle_no_ticks=true\n",
+  "stdout_bytes": 132,
+  "stdout_sha256": "821c76581276a087663d24a8a836e2004802c3c527ec105c4e213f7035d68e67",
+  "stdout": "prof_busy_ticks=true\nprof_idle_arm_rc_zero=true\nprof_idle_slept=true\nprof_idle_is_no_work=true\nprof_idle_no_ticks_without_work=true\n",
   "stderr_bytes": 0,
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "03e61b8bb5e63777ea2afb2fd848494e27a5bdb6e5e08379ccfd04dd828bd94f",
+    "by_sha256": "fcce6123a0ed3f4d791ff92b3cfc016a08dc78f277d06436f369dc2bd545167b",
     "noticed": [
       64,
       73,
       101,
+      102,
       103,
+      113,
       134,
       222,
       226

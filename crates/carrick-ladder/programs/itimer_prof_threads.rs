@@ -55,6 +55,8 @@ fn tid() -> u64 {
 static ACTIVE_WHICH: AtomicU64 = AtomicU64::new(PROF);
 static STOP_AT: AtomicU32 = AtomicU32::new(0);
 static GOT_COUNT: AtomicU32 = AtomicU32::new(0);
+/// A signal that was there already when the handler had disarmed its timer. It still comes.
+static LATE_COUNT: AtomicU32 = AtomicU32::new(0);
 static GOT_SIG: AtomicI32 = AtomicI32::new(0);
 static GOT_CODE: AtomicI32 = AtomicI32::new(0);
 static GOT_TID: AtomicU64 = AtomicU64::new(0);
@@ -67,6 +69,10 @@ extern "C" fn on_timer(_: i32, info: &Info, _: u64) {
     let stop_at = STOP_AT.load(Ordering::SeqCst);
     if stop_at != 0 && prev + 1 >= stop_at {
         Timer::NONE.set(ACTIVE_WHICH.load(Ordering::SeqCst));
+        // The timer may have come once more since this handler began: that takes 2 ms of CPU time, and a busy host may use them up in between. No
+        // other one can come from now on.
+        let is_there = waiting() & only(info.signal as u64) != 0;
+        LATE_COUNT.fetch_add(is_there.into(), Ordering::SeqCst);
     }
 }
 
@@ -74,6 +80,7 @@ fn reset_handler_state(which: u64, stop_at: u32) {
     ACTIVE_WHICH.store(which, Ordering::SeqCst);
     STOP_AT.store(stop_at, Ordering::SeqCst);
     GOT_COUNT.store(0, Ordering::SeqCst);
+    LATE_COUNT.store(0, Ordering::SeqCst);
     GOT_SIG.store(0, Ordering::SeqCst);
     GOT_CODE.store(0, Ordering::SeqCst);
     GOT_TID.store(0, Ordering::SeqCst);
@@ -192,7 +199,8 @@ fn test_periodic_blocked_ignored(name: &[u8], which: u64, sig: u64) {
     while GOT_COUNT.load(Ordering::SeqCst) < 3 {
         burn_step();
     }
-    say(b"    fires ", GOT_COUNT.load(Ordering::SeqCst).into());
+    let fires = GOT_COUNT.load(Ordering::SeqCst) - LATE_COUNT.load(Ordering::SeqCst);
+    say(b"    fires ", fires.into());
     say(b"    left_zero ", (now(which) == Timer::NONE).into());
 
     // Blocked: periodic 2 ms timer while signal is blocked; disarm then unblock.
@@ -263,8 +271,9 @@ fn test_kernel_vs_user() {
             must(call(WRITE, [wfd, buf.as_ptr() as u64, PAGE as u64]));
             must(call(READ, [rfd, buf.as_mut_ptr() as u64, PAGE as u64]));
         }
-        let [ps, pus] = now(PROF).left;
+        // This one first. The time between the two then counts for the other, whoever used it.
         let [vs, vus] = now(VIRTUAL).left;
+        let [ps, pus] = now(PROF).left;
         prof_gone = 100_000_000 - (ps * 1_000_000 + pus);
         virt_gone = 100_000_000 - (vs * 1_000_000 + vus);
         if prof_gone >= 50_000 {
