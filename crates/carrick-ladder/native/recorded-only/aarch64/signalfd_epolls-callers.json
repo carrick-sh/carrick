@@ -1,0 +1,48 @@
+{
+  "program": "signalfd_epolls",
+  "arch": "aarch64",
+  "program_sha256": "15fbfede0beeac0f32c5766c4d6bff10856d0401bc3a5b110960ea3ecea27b62",
+  "args": [
+    "callers"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 367,
+  "stdout_sha256": "a9062b1ff01940a727e97574da362e36588ccf5bf98e7a5e86a80033e00cf675",
+  "stdout": "another thread has added it, and lives on\n  one for this thread. It asks 1\n    read 10\n    it asks 0\n  one for the other one. This thread asks 0\n    the other one asks 0\n    read 10\n  a third sleeps there, and gets one 1\nwhoever has added it has ended\n  one for this thread 1\n    read 10\na child has the same set\n  its parent has one. It asks 0\n    its parent asks 0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "26b87d6281a91f51154e5ac4d186e491171c5b5509d0f78dbbd4b39939269317",
+    "noticed": [
+      20,
+      21,
+      22,
+      56,
+      57,
+      59,
+      63,
+      64,
+      74,
+      98,
+      124,
+      129,
+      130,
+      135,
+      172,
+      178,
+      220,
+      222,
+      260
+    ],
+    "unnoticed": []
+  }
+}

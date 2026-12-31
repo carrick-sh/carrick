@@ -1,7 +1,7 @@
 {
   "program": "signalfd4",
   "arch": "aarch64",
-  "program_sha256": "9797b63fb91e490e9f678888c7f369bf422431eb683c78e08a1f7cfcee4f7ed5",
+  "program_sha256": "97a8d6175535456239022347a2cb82bd990828d3f5258f5ae4ec7e57f52751c9",
   "kernel": "7.0.0-1020-azure",
   "taken": {
     "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
@@ -18,7 +18,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "24e644318c4c6cee09f43789f309f70c5c406237997af75fc9cce35b4d89edb7",
+    "by_sha256": "5d83ac9ec45cc5abfbb1988199e46e41a7c44aaf4abaf1181e34854e4f039f3d",
     "noticed": [
       23,
       25,

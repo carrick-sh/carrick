@@ -12,7 +12,7 @@ use super::{
 use carrick_kernel::Cx;
 use carrick_linux_abi::{Interval, SigAction, Signal};
 use carrick_mem::Ref;
-use carrick_sync::{Platform, Ticks};
+use carrick_sync::{NextTime, Platform, Ticks};
 use core::time::Duration;
 
 carrick_kernel::scenarios! {
@@ -54,7 +54,7 @@ fn asks<const SHIPS: bool>(who: &Process<SHIPS>) -> Interval {
 /// It's so late, and this CPU's clock hears of it.
 fn rings_at<const SHIPS: bool>(now: u64) {
     it_is(Ticks(now));
-    Loom::<SHIPS>::clock().tick(&mut top(), Ticks(now));
+    while Loom::<SHIPS>::clock().tick(&mut top(), Ticks(now)) == NextTime::ARest {}
     drain()
 }
 fn has_a_handler<const SHIPS: bool>(who: &Process<SHIPS>) {

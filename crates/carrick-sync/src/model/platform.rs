@@ -255,6 +255,8 @@ unsafe impl<const SHIPS: bool> Platform for Loom<SHIPS> {
     type Cell<T> = Mem<T>;
     type Lock<L: Spin> = Lock<SHIPS, L>;
     type Seat = Seat;
+    /// So something may come between any two.
+    const TIMES_IN_ONE_HOLD: usize = 1;
     fn fast_path_check() {
         FAST_CHECKS.set(FAST_CHECKS.get().wrapping_add(1));
     }
@@ -484,7 +486,16 @@ impl<const SHIPS: bool> World<SHIPS> {
     }
     /// The first CPU's clock reaches 5. Only `clock_of_another_cpu` uses the second.
     pub fn tick(&self) {
-        self.clocks[0].tick(&mut top(), Ticks(5));
+        let _ = self.ticks(0, 5);
+    }
+    /// This clock shows `now`, and its CPU goes on until nobody is left who is due.
+    pub fn ticks(&self, cpu: usize, now: u64) -> NextTime {
+        loop {
+            let next = self.clocks[cpu].tick(&mut top(), Ticks(now));
+            if next != NextTime::ARest {
+                return next;
+            }
+        }
     }
     pub fn clock(&self, cpu: usize) -> &Timers<Loom<SHIPS>> {
         &self.clocks[cpu]

@@ -124,6 +124,10 @@ impl WakeLines {
 }
 loom::thread_local! {
     static HERE: Cell<usize> = Cell::new(0);
+    /// What this CPU's alarm is set to. It never rings by itself: [`the_alarm_rings`].
+    static ALARM: Cell<Option<Ticks>> = Cell::new(None);
+    /// It has rung, and this CPU hasn't seen to it.
+    static HAS_RUNG: Cell<bool> = Cell::new(false);
     /// The thread that this CPU runs.
     static RUNS: Cell<Option<ThreadId>> = Cell::new(None);
     /// This CPU's thread, for whoever waits for memory. Null if the scenario doesn't say.
@@ -340,6 +344,13 @@ pub fn register_wake() {
     if let Some(slot) = wakes.threads.get(cpu) {
         let _ = slot.set(current());
     }
+}
+/// It's as late as this CPU's alarm is set to, and the alarm rings. It says when that is, or `None` if it isn't set.
+pub fn the_alarm_rings() -> Option<Ticks> {
+    let when = ALARM.with(Cell::take)?;
+    it_is(when);
+    HAS_RUNG.with(|rings| rings.set(true));
+    Some(when)
 }
 /// The real [`ThisCpu::catch_up`] on this CPU.
 pub fn catches_up<const SHIPS: bool>() {
@@ -640,9 +651,13 @@ impl<const SHIPS: bool> Sys for Loom<SHIPS> {
     /// Of loom's own, so it tries what may come in between.
     fn take_pending() -> u32 {
         let wakes = WAKES.with_borrow(|w| w.clone()).expect("WAKES initialized");
-        wakes.pending[HERE.with(Cell::get)]
+        let woken: u32 = wakes.pending[HERE.with(Cell::get)]
             .swap(false, SeqCst)
-            .into()
+            .into();
+        match HAS_RUNG.with(|rings| rings.replace(false)) {
+            true => woken | CpuHead::ALARM,
+            false => woken,
+        }
     }
     fn pocket_size() -> PocketSize {
         home::<Self>().pocket.get()
@@ -811,8 +826,8 @@ unsafe impl Arch for Cpu {
     fn now() -> Ticks {
         NOW.get()
     }
-    fn alarm(_: Option<Ticks>) {
-        unreachable!("nobody waits for a time here")
+    fn alarm(when: Option<Ticks>) {
+        ALARM.with(|alarm| alarm.set(when))
     }
     fn idle() {
         unreachable!("a CPU stops when it has nothing to do")
