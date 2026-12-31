@@ -286,7 +286,10 @@ fn alone_too(test: &str, new: &[&str], arch: TargetArch) -> Vec<&'static Case> {
         !is_long
     });
     // Several tests share all cases, and this is about what they have together.
-    let mut together = by.map_or(Vec::new(), |_| stumble(arch));
+    let mut together = match by {
+        Some(_) if !wrong!(EachPartCountsForItself) => stumble(arch),
+        _ => cases.clone(),
+    };
     together.retain(|case| new.contains(&case.program) && !long.contains(&case.name));
     if together.len() > TOO_MANY && !cases.is_empty() {
         println!(
@@ -658,9 +661,11 @@ mod tests {
             both,
             "chance decides about a new one"
         );
+        // The long one is in the first share, though it is of slice 4.
+        let long = ["descriptors_beside"];
         assert_eq!(
-            names(IN_SLICE_4, &["descriptors_beside"]),
-            ["descriptors_beside-exec"],
+            [names(STUMBLES, &long), names(IN_SLICE_4, &long)],
+            [vec![], vec!["descriptors_beside-exec"]],
             "a long one would run into the limit"
         );
         // This one does all of it at once, and another test has no cases.
@@ -669,6 +674,23 @@ mod tests {
         let every: Vec<_> = facts::programs().map(|program| program.spec.name).collect();
         for test in who_tries_some() {
             assert_eq!(names(test, &every), [""; 0], "that would take an hour")
+        }
+        // No share has too many of these, and all of them together have.
+        let shares = [Share::First, Share::Slice4, Share::Since5];
+        let of = |share: Share| {
+            let mut its = share.of(stumble(TargetArch::X86_64));
+            its.truncate(TOO_MANY / 2);
+            its
+        };
+        let some: Vec<_> = shares.map(of).concat();
+        let some: Vec<_> = some.iter().map(|case| case.program).collect();
+        for share in shares {
+            let mut its = share.of(stumble(TargetArch::X86_64));
+            its.retain(|case| some.contains(&case.program));
+            assert!(its.len() <= TOO_MANY, "{share:?} alone has {}", its.len())
+        }
+        for test in who_tries_some() {
+            assert_eq!(names(test, &some), [""; 0], "each part counts for itself")
         }
     }
 
