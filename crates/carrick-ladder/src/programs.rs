@@ -5,9 +5,12 @@
 //! `programs/std`.
 
 use crate::{
+    directly,
     early::{self, Image},
-    facts, forms,
+    facts::{self, Container},
+    forms,
     images::Official,
+    native::say_now,
     times::HUGE_FROM,
     toy::MAX_CODE,
 };
@@ -16,7 +19,7 @@ use carrick_wire::wrong;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs, io,
+    fmt, fs, io,
     path::{Path, PathBuf},
     process::Command,
     sync::LazyLock,
@@ -1487,8 +1490,64 @@ fn std_dir() -> PathBuf {
     programs_dir().join("std")
 }
 
+/// Our programs that real Linux is never asked about, on no machine, and why. They have no facts that could say so.
+const NEVER_ON_LINUX: &[(&str, &str)] = &[(TAKES.name, "it takes all the memory of its machine")];
+/// What starts this program on this very machine's Linux, without a container. **Nobody else gives anybody the file of one,** so nobody starts
+/// one without this question: may it run here? Only [GitHub's machines](directly::is_possible) do that (AGENTS.md), and even there not a program
+/// that could touch its machine. Whoever hears no asks Docker, or says that nothing was checked: [`NotHere::says_so`].
+pub fn starts_here(spec: &Spec, arch: TargetArch) -> Result<Command, NotHere> {
+    if !directly::is_possible() && !wrong!(AnybodyStartsAProgram) {
+        return Err(NotHere(
+            "only GitHub's machines run a program without a container".to_owned(),
+        ));
+    }
+    if let Some((_, why)) = NEVER_ON_LINUX.iter().find(|(its, _)| *its == spec.name) {
+        return Err(NotHere(format!(
+            "{} never runs on real Linux: {why}",
+            spec.name
+        )));
+    }
+    let never = facts::cases()
+        .filter(|its| its.case.is_ours && its.case.program == spec.name)
+        .find_map(|its| {
+            its.container
+                .filter(|why| matches!(why, Container::Never(_)))
+        });
+    if let Some(why) = never {
+        return Err(NotHere(format!(
+            "{} never runs without a container: {}",
+            spec.name,
+            why.why()
+        )));
+    }
+    if spec.kind != ProgramKind::Linux {
+        return Err(NotHere(format!(
+            "Linux can't start the file of {}",
+            spec.name
+        )));
+    }
+    Ok(Command::new(committed_path(spec, arch)))
+}
+/// Why a program doesn't run on this machine's Linux.
+#[derive(Debug)]
+pub struct NotHere(String);
+impl NotHere {
+    /// For a check that needs exactly that, and is left out now. Everybody hears it at once, also of a test that is green.
+    pub fn says_so(&self, what: &str) {
+        say_now(&format!("NOT CHECKED: {what}, because {self}"))
+    }
+}
+impl fmt::Display for NotHere {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+/// The file of the starter that `on-linux` puts into an image. It asks by itself whether it may run.
+pub(crate) fn starters_file(arch: TargetArch) -> PathBuf {
+    committed_path(&RUNS_IT, arch)
+}
 /// The committed file that has it.
-pub fn committed_path(spec: &Spec, arch: TargetArch) -> PathBuf {
+fn committed_path(spec: &Spec, arch: TargetArch) -> PathBuf {
     let file = match spec.kind {
         ProgramKind::Linux => format!("{}.{}", spec.name, arch.name()),
         ProgramKind::Std(Archive(archive)) => format!("{archive}.{}.tar.xz", arch.name()),

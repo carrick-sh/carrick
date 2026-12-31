@@ -25,11 +25,11 @@ carrick_wire::mistakes! {
     /// A pipe gets smaller than what is in it, and the last pages are gone.
     ASmallPipeLosesPages => [
         "carrick-ladder a_pipe_has_the_size_that_it_is_given" says "how a program that changes a pipe's size ended",
-        "carrick-ladder fixed_seeds_match_linux" says "fixed seed mismatch" only_on "linux"];
+        "carrick-ladder fixed_seeds_match_linux" says "fixed seed mismatch" only_on "github"];
     /// Once the last writer has gone, readers don't get what it has written.
     EndBeforeTheBytes => ["carrick-guest-linux pipe::tests::the_end_comes_after_the_bytes" says "before the end",
         "carrick-ladder a_storm_on_one_cpu_and_on_many" says "lines of children: 0",
-        "carrick-ladder fixed_seeds_match_linux" says "fixed seed mismatch" only_on "linux",
+        "carrick-ladder fixed_seeds_match_linux" says "fixed seed mismatch" only_on "github",
         "carrick-kernel model::pipes::many::the_last_writer_goes" says "read 1 has 0 bytes: NobodyWrites",
         "carrick-kernel model::pipes::ships::the_last_writer_goes" says "read 1 has 0 bytes: NobodyWrites"];
     /// The last writer goes, and no reader hears of it.
@@ -44,11 +44,13 @@ carrick_wire::mistakes! {
     /// A pipe says of its bytes only how many the first page has. Whoever makes a buffer as large as that reads too little.
     OnlyTheFirstPageIsReady => [
         "carrick-guest-linux files::tests::ioctl_says_what_linux_said" says "how much there is to read",
-        "carrick-ladder fixed_seeds_match_linux" says "fixed seed mismatch" only_on "linux"];
+        "carrick-ladder fixed_seeds_match_linux" says "fixed seed mismatch" only_on "github"];
     /// A write into a pipe fails at the program's memory, and from then on nobody who only watches hears of bytes that come.
-    AWatcherIsBlindAfterAFailedWrite => ["carrick-ladder fixed_seeds_match_linux" says "fixed seed mismatch"] only_on "x86_64";
+    AWatcherIsBlindAfterAFailedWrite => ["carrick-ladder fixed_seeds_match_linux" says "fixed seed mismatch" only_on "github"]
+        only_on "x86_64";
     /// A reader that may wait hears that an empty pipe has nothing, and doesn't sleep.
-    BlockingReadNeverWaits => ["carrick-ladder fixed_seeds_match_linux" says "fixed seed mismatch"] only_on "x86_64";
+    BlockingReadNeverWaits => ["carrick-ladder fixed_seeds_match_linux" says "fixed seed mismatch" only_on "github"]
+        only_on "x86_64";
     /// A pipe gets another size, and from then on what is in it counts for nobody.
     ANewSizeCountsForNobody => ["carrick-ladder uses::a_pipe_counts_for_its_container" says "a larger pipe holds the same"];
     /// Whoever goes on after a pause looks before it lines up, like a new one, and takes what somebody in the line waits for.

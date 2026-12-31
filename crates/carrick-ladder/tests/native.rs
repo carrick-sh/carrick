@@ -872,8 +872,8 @@ fn without_a_container_a_program_finds_the_same() {
             programs::{Case, TargetArch},
         };
         if !directly::is_possible() {
-            return eprintln!(
-                "NOT CHECKED: only GitHub's machines run a program without a container"
+            return carrick_ladder::native::say_now(
+                "NOT CHECKED: only GitHub's machines run a program without a container",
             );
         }
         const MOST: std::time::Duration = std::time::Duration::from_secs(60);
@@ -962,8 +962,8 @@ fn without_a_container_a_run_stays_by_itself() {
         };
         use std::{io::ErrorKind, time::Duration};
         if !directly::is_possible() {
-            return eprintln!(
-                "NOT CHECKED: only GitHub's machines run a program without a container"
+            return carrick_ladder::native::say_now(
+                "NOT CHECKED: only GitHub's machines run a program without a container",
             );
         }
         let arch = TargetArch::host().expect("supported Linux architecture");
@@ -1046,8 +1046,8 @@ fn without_a_container_a_run_that_was_ended_never_begins() {
             time::Duration,
         };
         if !directly::is_possible() {
-            return eprintln!(
-                "NOT CHECKED: only GitHub's machines run a program without a container"
+            return carrick_ladder::native::say_now(
+                "NOT CHECKED: only GitHub's machines run a program without a container",
             );
         }
         let arch = TargetArch::host().expect("supported Linux architecture");
@@ -1109,8 +1109,8 @@ fn without_a_container_kill_one_refuses_outside_or_gone() {
             process::{Command, Stdio},
         };
         if !directly::is_possible() {
-            return eprintln!(
-                "NOT CHECKED: only GitHub's machines run a program without a container"
+            return carrick_ladder::native::say_now(
+                "NOT CHECKED: only GitHub's machines run a program without a container",
             );
         }
         let arch = TargetArch::host().expect("supported Linux architecture");
@@ -1184,6 +1184,43 @@ fn busy(child: std::process::Child) -> std::time::Duration {
         .iter()
         .sum()
 }
+/// What one of our programs says on real Linux with these arguments: on this very machine if it may run here, and in Docker otherwise.
+#[cfg(target_os = "linux")]
+fn on_real_linux(
+    spec: &'static carrick_ladder::programs::Spec,
+    args: Vec<String>,
+) -> (RecordStatus, String) {
+    use carrick_ladder::{
+        native::{Linux, RunDigest},
+        programs::{Case, TargetArch, starts_here},
+    };
+    use std::sync::LazyLock;
+    static IN_DOCKER: LazyLock<Linux> = LazyLock::new(|| {
+        let arch = TargetArch::host().expect("supported Linux architecture");
+        // It has the programs of later slices too, and most of the timed ones are of those.
+        Linux::that_kills(arch).expect("our programs in Docker")
+    });
+    let arch = TargetArch::host().expect("supported Linux architecture");
+    let run = match starts_here(spec, arch) {
+        Ok(mut command) => {
+            let output = command.args(args).output().expect("Linux runs it");
+            let status = match output.status.code() {
+                Some(code) => RecordStatus::Exited(code as u8),
+                None => panic!("{}: {}", spec.name, output.status),
+            };
+            RunDigest::of(status, &output.stdout, &output.stderr)
+        }
+        Err(_) => {
+            let args = args.into_iter().map(|arg| &*arg.leak());
+            let case = Case {
+                args: args.collect::<Vec<_>>().leak(),
+                ..Case::plain(spec.name)
+            };
+            IN_DOCKER.run_in_a_container(&case).expect("Docker runs it")
+        }
+    };
+    (run.status, run.stdout.expect("text"))
+}
 /// `against-docker` believes it. So here it says how a program ended, how much it wrote, how long all of that took,
 /// and how long CPUs were busy for it.
 #[test]
@@ -1193,25 +1230,29 @@ fn times_says_what_a_program_did() {
     {
         use carrick_ladder::{
             cpus::{CpuNumber, Known, SideCpus},
-            programs::{self, TIMES, TargetArch, committed_path},
+            programs::{self, TIMES, TargetArch, starts_here},
             times::InDocker,
         };
         use std::{
             io::{Read as _, Write as _},
             path::Path,
-            process::{Command, Output, Stdio},
+            process::{Output, Stdio},
             thread,
             time::{Duration, Instant},
         };
 
         let arch = TargetArch::host().expect("supported Linux architecture");
+        // It asks how long its own children were busy, and Docker's are somebody else's.
+        if let Err(why) = starts_here(&TIMES, arch) {
+            return why.says_so("what `times` says of a program");
+        }
         // Nobody is tied here. It only has to find two that Linux counts for.
         let two = SideCpus {
             numbers: [0, 1].map(CpuNumber).into(),
             known: Known::ShareNothing,
         };
         let time = |starts: u64, program: &Path| {
-            let mut times = Command::new(committed_path(&TIMES, arch));
+            let mut times = starts_here(&TIMES, arch).expect("it may run here");
             times.arg(starts.to_string()).arg(program);
             times
         };
@@ -1233,8 +1274,9 @@ fn times_says_what_a_program_did() {
             (1, "forks", &[], RecordStatus::Exited(2), 0),
             (1, "forks", &["3", "1", "often"], RecordStatus::Exited(2), 0),
         ] {
-            let program = committed_path(programs::named(program), arch);
-            let ran = time(starts, &program).args(args).output();
+            let its = starts_here(programs::named(program), arch).expect("it may run here");
+            let program = Path::new(its.get_program());
+            let ran = time(starts, program).args(args).output();
             let run = read(ran.expect("Linux runs it"));
             assert_eq!((run.status, run.bytes), (status, bytes), "{program:?}");
         }
@@ -1291,12 +1333,8 @@ fn times_says_what_a_program_did() {
 fn each_timed_fork_has_its_memory() {
     #[cfg(target_os = "linux")]
     {
-        use carrick_ladder::programs::{
-            self, Rounds, TIMED, TargetArch, committed_path, forks_says,
-        };
-        use std::process::Command;
+        use carrick_ladder::programs::{self, Rounds, TIMED, forks_says};
 
-        let arch = TargetArch::host().expect("supported Linux architecture");
         let mut ran = 0;
         for timed in TIMED {
             let Some(memory) = timed.memory else {
@@ -1311,11 +1349,8 @@ fn each_timed_fork_has_its_memory() {
             let touch = timed.first_touch().map(|touch| (first.as_str(), touch, 0));
             for (what, timed, rounds) in [(name, few, 5)].into_iter().chain(touch) {
                 let ours = timed.ours().expect("only ours have memory");
-                let program = committed_path(ours, arch);
-                let output = Command::new(program).args(timed.args()).output();
-                let output = output.expect("Linux runs it");
-                let said = String::from_utf8_lossy(&output.stdout);
-                assert!(output.status.success(), "{what}: {}", output.status);
+                let (status, said) = on_real_linux(ours, timed.args());
+                assert_eq!(status, RecordStatus::Exited(0), "{what}");
                 assert_eq!(said, forks_says(rounds, memory), "not what {what} asks for");
             }
             ran += 1
@@ -1330,10 +1365,8 @@ fn each_timed_fork_has_its_memory() {
 fn each_measured_program_does_its_share() {
     #[cfg(target_os = "linux")]
     {
-        use carrick_ladder::programs::{self, MEASURED, Rounds, TargetArch, committed_path};
-        use std::process::Command;
+        use carrick_ladder::programs::{self, MEASURED, Rounds};
 
-        let arch = TargetArch::host().expect("supported Linux architecture");
         for timed in MEASURED {
             let name = timed.name;
             let spec = timed.ours().expect("only ours are measured");
@@ -1342,11 +1375,8 @@ fn each_measured_program_does_its_share() {
                 rounds: Some(once),
                 ..*timed
             };
-            let program = committed_path(spec, arch);
-            let output = Command::new(program).args(few.args()).output();
-            let output = output.expect("Linux runs it");
-            let said = String::from_utf8_lossy(&output.stdout);
-            assert!(output.status.success(), "{name}: {} {said}", output.status);
+            let (status, said) = on_real_linux(spec, few.args());
+            assert_eq!(status, RecordStatus::Exited(0), "{name}: {said}");
             let want = match (timed.touches, timed.pairs) {
                 (Some(touches), None) => touches.says(once),
                 (None, Some(pairs)) => programs::pairs_says(once, pairs),
@@ -1363,10 +1393,8 @@ fn each_measured_program_does_its_share() {
 fn each_eight_cpu_program_does_its_share() {
     #[cfg(target_os = "linux")]
     {
-        use carrick_ladder::programs::{self, Rounds, TIMED_EIGHT, TargetArch, committed_path};
-        use std::process::Command;
+        use carrick_ladder::programs::{self, Rounds, TIMED_EIGHT};
 
-        let arch = TargetArch::host().expect("supported Linux architecture");
         let mut ran = 0;
         for timed in TIMED_EIGHT {
             let Some(spec) = timed.ours() else {
@@ -1377,16 +1405,8 @@ fn each_eight_cpu_program_does_its_share() {
                 rounds: Some(once),
                 ..*timed
             };
-            let program = committed_path(spec, arch);
-            let output = Command::new(program).args(few.args()).output();
-            let output = output.expect("Linux runs it");
-            let said = String::from_utf8_lossy(&output.stdout);
-            assert!(
-                output.status.success(),
-                "{}: {} {said}",
-                timed.name,
-                output.status
-            );
+            let (status, said) = on_real_linux(spec, few.args());
+            assert_eq!(status, RecordStatus::Exited(0), "{}: {said}", timed.name);
             let alone = timed.alone.expect("bytes_alone");
             assert_eq!(
                 said,
@@ -1407,12 +1427,8 @@ fn each_eight_cpu_program_does_its_share() {
 fn each_timed_thread_does_its_share() {
     #[cfg(target_os = "linux")]
     {
-        use carrick_ladder::programs::{
-            InTheWay, Rounds, TIMED, TargetArch, Timed, committed_path,
-        };
-        use std::process::Command;
+        use carrick_ladder::programs::{InTheWay, Rounds, TIMED, Timed};
 
-        let arch = TargetArch::host().expect("supported Linux architecture");
         let once = Rounds(1);
         let mut ran = Vec::new();
         for timed in TIMED {
@@ -1423,11 +1439,9 @@ fn each_timed_thread_does_its_share() {
                 rounds: Some(once),
                 ..*timed
             };
-            let program = committed_path(timed.ours().expect("it's one of ours"), arch);
-            let output = Command::new(program).args(few.args()).output();
-            let output = output.expect("Linux runs it");
-            let said = String::from_utf8_lossy(&output.stdout);
-            assert!(output.status.success(), "{}: {said}", timed.name);
+            let ours = timed.ours().expect("it's one of ours");
+            let (status, said) = on_real_linux(ours, few.args());
+            assert_eq!(status, RecordStatus::Exited(0), "{}: {said}", timed.name);
             assert_eq!(said, threads.says(once), "not what {} asks for", timed.name);
             ran.push(timed.name)
         }

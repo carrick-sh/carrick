@@ -7,7 +7,7 @@
 use carrick_bare::build_kernel_as;
 use carrick_ladder::{
     plant::uses_vm,
-    programs::{TargetArch, committed_path, named},
+    programs::{TargetArch, committed_bytes, named},
 };
 use std::{
     env,
@@ -50,7 +50,8 @@ fn somebody_elses_program_runs() {
     let image = theirs.dir.join("image");
     fs::create_dir_all(&image).expect("a folder");
     let hello = image.join("hello");
-    fs::copy(committed_path(named("hello"), arch), &hello).expect("a program");
+    let program = committed_bytes(named("hello"), arch).expect("a program");
+    fs::write(&hello, program).expect("a program in their image");
     #[expect(
         clippy::disallowed_methods,
         reason = "nobody runs this file here: it goes into an image"
