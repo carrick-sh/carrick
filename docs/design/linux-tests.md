@@ -145,7 +145,7 @@ Every program also makes the calls with which a static program in Rust begins, a
 | `accounting` | later | `close`, `fcntl`, `fstat`, `getrusage`, `open`, `read`, `times` | `/proc/<pid>/statm`, `/proc/<pid>/status` | yes, exit [0] | — | — | keep | — |
 | `adjtimexmodel` | later | `adjtimex`, `clock_adjtime` | — | yes, exit [0] | — | — | keep | — |
 | `adjtimexstate` | later | `adjtimex`, `clock_adjtime` | — | yes, exit [0] | — | — | keep | — |
-| `alarmretval` | 5 | `setitimer` | — | yes, exit [0] | — | — | keep | Uncovered; needs `alarm`/`setitimer` (#5584, piece 5.8). |
+| `alarmretval` | 5 | `setitimer` | — | yes, exit [0] | — | — | keep | Brought in by #5738 (`alarmretval`, `std-slice5-timers`, `Due::AlreadyIn(Slice(5))`). |
 | `aliassize` | 6 | `close`, `ftruncate`, `msync`, `open`, `pread64` | — | yes, exit [0] | — | — | keep | — |
 | `altstacktid` | 4 | `clone`, `futex` | — | yes, exit [0] | — | multi-thread | keep | — |
 | `archiveflagmatrix` | 6 | `close`, `fchmodat2`, `fcntl`, `fgetxattr`, `flistxattr`, `fremovexattr`, `fsetxattr`, `fstat`, `fstatfs`, `getdents64`, `getpid`, `linkat`, `lseek`, `lsetxattr`, `lstat`, `mkdir`, `mknod`, `mknodat`, `open`, `openat`, `statfs`, `symlink`, `unlinkat`, `utimensat` | — | yes, exit [0] | — | — | keep | — |
@@ -617,7 +617,7 @@ Every program also makes the calls with which a static program in Rust begins, a
 | `sigreenter` | 5 | `rt_sigreturn`, `tkill` | — | yes, exit [0] | — | — | keep | — |
 | `sigstopjobcontrol` | 5 | `clock_gettime`, `clock_nanosleep`, `fork`, `kill`, `restart_syscall`, `wait4` | — | yes, exit [0] | — | — | keep | — |
 | `sigsuspendxthread` | 5 | `clock_gettime`, `clock_nanosleep`, `clone`, `futex`, `getpid`, `gettid`, `rt_sigreturn`, `rt_sigsuspend`, `tgkill` | — | yes, exit [0] | — | multi-thread | keep | — |
-| `sigtimedwaitintr` | 5 | `fork`, `getpid`, `kill`, `nanosleep`, `rt_sigreturn`, `rt_sigtimedwait`, `wait4` | — | yes, exit [0] | — | — | keep | Covered on main by `rt_sigtimedwait` and `rt_sigtimedwait-sleeps` (`rt_sigtimedwait.rs`, `EAGAIN`, bad address, and interrupted sleep). |
+| `sigtimedwaitintr` | 5 | `fork`, `getpid`, `kill`, `nanosleep`, `rt_sigreturn`, `rt_sigtimedwait`, `wait4` | — | yes, exit [0] | — | — | keep | Brought in by #5738 (`sigtimedwaitintr`, `std-slice5-timers`, `Due::AlreadyIn(Slice(5))`). |
 | `sigunblockpending` | 5 | `fcntl`, `pipe`, `read`, `rt_sigreturn`, `tkill` | — | yes, exit [0] | — | — | keep | — |
 | `sigwaitalarm` | 5 | `clock_gettime`, `fork`, `nanosleep`, `restart_syscall`, `rt_sigtimedwait`, `setitimer`, `wait4` | — | yes, exit [0] | — | — | keep | — |
 | `sigwaitblock` | 5 | `clone`, `close`, `fork`, `futex`, `getpid`, `kill`, `nanosleep`, `pipe`, `read`, `rt_sigtimedwait`, `tkill`, `wait4` | — | yes, exit [0] | — | multi-thread | keep | Covered on main by `rt_sigtimedwait`, `rt_sigtimedwait-sleeps`, and `rt_sigtimedwait-open` (`rt_sigtimedwait.rs`). |

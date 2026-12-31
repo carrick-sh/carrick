@@ -7,7 +7,7 @@
     "note": "Calls accept(2) on an O_PATH fd with no socket call; accept enters in slice 7."
   },
   "alarmretval": {
-    "note": "Uncovered; needs `alarm`/`setitimer` (#5584, piece 5.8)."
+    "note": "Brought in by #5738 (`alarmretval`, `std-slice5-timers`, `Due::AlreadyIn(Slice(5))`)."
   },
   "bridge_compose_client": {
     "slice": "later",
@@ -623,7 +623,7 @@
     "note": "Covered on main by `sigpipe` and `sigpipe-threads` (`sigpipe.rs`)."
   },
   "sigtimedwaitintr": {
-    "note": "Covered on main by `rt_sigtimedwait` and `rt_sigtimedwait-sleeps` (`rt_sigtimedwait.rs`, `EAGAIN`, bad address, and interrupted sleep)."
+    "note": "Brought in by #5738 (`sigtimedwaitintr`, `std-slice5-timers`, `Due::AlreadyIn(Slice(5))`)."
   },
   "sigwaitblock": {
     "note": "Covered on main by `rt_sigtimedwait`, `rt_sigtimedwait-sleeps`, and `rt_sigtimedwait-open` (`rt_sigtimedwait.rs`)."
