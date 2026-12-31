@@ -1,0 +1,59 @@
+{
+  "program": "stopmatrix",
+  "arch": "x86_64",
+  "program_sha256": "25b217434c45ea06a133e53ac91d3f37855c89b13214dfba65afb4cddbdd027b",
+  "args": [
+    "edges"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 882,
+  "stdout_sha256": "7d71e93ea1d206675e109ef7b0e895b2cfdc158d1393be1bf8e3d2a710957a55",
+  "stdout": "nanosleep: what is left: after the first stop no more than before: true, and the stop itself doesn't count: true; after the second the time of the first is gone: true\nclock_nanosleep: what is left: after the first stop no more than before: true, and the stop itself doesn't count: true; after the second the time of the first is gone: true\nppoll: a stop, and meanwhile a signal that its mask blocks: waits on: true, handled by then: 1, gives 1, handled at the end: 1, the last was 10, the mask is 0\npselect6: a stop, and meanwhile a signal that its mask blocks: waits on: true, handled by then: 1, gives 1, handled at the end: 1, the last was 10, the mask is 0\nsigsuspend: a stop, and meanwhile a signal that its mask blocks: waits on: true, handled by then: 1, gives EINTR, handled at the end: 1, the last was 12, the mask is 0\nnanosleep, what is left goes nowhere: a stop: EFAULT\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "8a0c1fd73636802e64b0ce17955a542c50b78f2fda12d254fc4acbc98422e9f8",
+    "noticed": [
+      0,
+      1,
+      2,
+      3,
+      7,
+      9,
+      10,
+      13,
+      14,
+      22,
+      35,
+      57,
+      61,
+      62,
+      109,
+      130,
+      158,
+      219,
+      230,
+      270,
+      271
+    ],
+    "unnoticed": [
+      5,
+      11,
+      12,
+      24,
+      72,
+      131,
+      218,
+      293
+    ]
+  }
+}
