@@ -34,6 +34,14 @@ carrick_wire::mistakes! {
     TheEndComesBeforeTheLastBytes => [
         "carrick-kernel model::operations::many::the_last_handle_beside_the_try" says "bytes come after the end",
         "carrick-kernel model::operations::ships::the_last_handle_beside_the_try" says "bytes come after the end"];
+    /// The last handle goes, and the program keeps its row there. With it stays the pipe, for each one that the program has ever had.
+    ARowOutlivesItsSide => [
+        "carrick-kernel model::operations::many::two_wait_as_the_last_handle_goes" says "a row stays, and its side has gone",
+        "carrick-kernel model::operations::ships::two_wait_as_the_last_handle_goes" says "a row stays, and its side has gone"];
+    /// Two operations are over at once. The hidden thread tells the first, and nobody asks for the second.
+    TheSecondEndIsForgotten => [
+        "carrick-kernel model::operations::many::two_wait_as_the_last_handle_goes" says "a thread sleeps for ever",
+        "carrick-kernel model::operations::ships::two_wait_as_the_last_handle_goes" says "a thread sleeps for ever"];
     /// Two programs try at one side as the last handle goes. Whoever is through first closes it, and looks only at its own row.
     EachProgramClosesForItself => [
         "carrick-kernel model::operations::many::one_side_in_two_programs" says "bytes come after the end",

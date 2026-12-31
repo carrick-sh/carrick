@@ -270,9 +270,12 @@ impl State for Told {
     }
 }
 
-/// Those that didn't end in a call of their own. The thread tells them.
+/// What all rows of a program share: the list of them, and the operations that didn't end in a call of their own. The thread tells those.
 pub struct Ended<S: Sys> {
     list: Gate<List<S>, ObjectL, S>,
+    /// A row is here for as long as its side has a handle. **Its last one takes it out,** and not only the program's end: whoever starts many
+    /// programs opens and closes pipes for each.
+    rows: Locked<Rows<S>, ObjectL, S>,
 }
 pub struct List<S: Sys> {
     all: Vec<Over<S>>,
@@ -313,6 +316,14 @@ impl<S: Sys> Ended<S> {
             list.came.once_more();
             None
         });
+    }
+    /// This row's side has gone. Whoever is still trying has a count of its own on it.
+    fn forgets<H: Level>(&self, at: &mut At<'_, H>, row: &Row<S>) {
+        let gone = self.rows.with(at, |rows, _| {
+            let is_this = |one: &mut Ref<Row<S>>| core::ptr::eq(&raw const **one, row);
+            rows.all.extract_if(.., is_this).collect::<Vec<_>>()
+        });
+        drop(gone)
     }
     fn next(&self, at: &mut At<'_, Top>) -> Option<Over<S>> {
         (self.list).with(at, |list, _| {
@@ -641,6 +652,9 @@ impl<S: Sys> Side<S> {
             while let Some(over) = row.closes(at, Closes::TheLastHandleGoes) {
                 row.ended.gets(at, over)
             }
+            if !wrong!(ARowOutlivesItsSide) {
+                row.ended.forgets(at, &row)
+            }
         }
         if closes {
             self.closes(at)
@@ -706,7 +720,6 @@ impl<S: Sys> Pools<S> {
 pub struct Operations<S: Sys> {
     pools: &'static Pools<S>,
     lookout: Ref<Lookout<Ops, S>>,
-    rows: Locked<Rows<S>, ObjectL, S>,
     ended: Ref<Ended<S>>,
 }
 struct Rows<S: Sys> {
@@ -717,7 +730,14 @@ impl<S: Sys> Law for Rows<S> {
     fn settle<L: Level>(&mut self, _: &mut At<'_, L>) {}
 }
 impl<S: Sys> Pooled for Operations<S> {
-    fn last(&mut self, _: &mut At<'_, Drain>) {}
+    #[cfg_attr(not(carrick_planted), expect(unused, reason = "for a mistake"))]
+    fn last(&mut self, at: &mut At<'_, Drain>) {
+        // The list is empty by now. Under this mistake it isn't, and each row has a count on what has the list.
+        #[cfg(carrick_planted)]
+        if wrong!(ALateOneIsntRefused) {
+            drop(self.ended.rows.with(at, |rows, _| take(&mut rows.all)))
+        }
+    }
 }
 /// Nothing has begun: the last handle has gone, or the program goes.
 #[derive(Debug)]
@@ -740,14 +760,23 @@ impl<const SHIPS: bool> Operations<Loom<SHIPS>> {
             came: Times::default(),
             is_over: false,
         });
-        let ended = Ref::new(at, &pools.ended, Ended { list })?;
+        let rows = Locked::new(Rows {
+            all: Vec::new(),
+            is_over: false,
+        });
+        let ended = Ref::new(at, &pools.ended, Ended { list, rows })?;
         let lookout = Lookout::new(at, pools.lookouts, by)?;
         let onlookers = Onlookers::new(at, pools.lookouts)?;
         let watches = Watches::Ended(ended.clone());
         let asked = Asked {
             counts: Signs::Something,
             data: Key::Ended,
-            after: After::Stays,
+            // Two may be over at once, and the thread takes one after the other.
+            after: if wrong!(TheSecondEndIsForgotten) {
+                After::WaitsToBeAsked
+            } else {
+                After::Stays
+            },
         };
         let added = Lookout::in_turn(&lookout, at, me, |turn, at| {
             turn.adds(at, Key::Ended, (watches, &onlookers), asked)
@@ -756,10 +785,6 @@ impl<const SHIPS: bool> Operations<Loom<SHIPS>> {
         let operations = Operations {
             pools,
             lookout,
-            rows: Locked::new(Rows {
-                all: Vec::new(),
-                is_over: false,
-            }),
             ended,
         };
         Ref::new(at, &pools.operations, operations)
@@ -775,7 +800,7 @@ impl<const SHIPS: bool> Operations<Loom<SHIPS>> {
     ) -> Result<Ref<Row<Loom<SHIPS>>>, Refused> {
         let is_its = |row: &&Ref<Row<Loom<SHIPS>>>| row.side.onlookers.nr == side.onlookers.nr;
         let find = |rows: &Rows<Loom<SHIPS>>| rows.all.iter().find(is_its).cloned();
-        if let Some(row) = self.rows.with(at, |rows, _| find(rows)) {
+        if let Some(row) = self.ended.rows.with(at, |rows, _| find(rows)) {
             return Ok(row);
         }
         let new = Row {
@@ -791,12 +816,12 @@ impl<const SHIPS: bool> Operations<Loom<SHIPS>> {
         };
         let new = Ref::new(at, &self.pools.rows, new).expect(MEMORY);
         if wrong!(TheRowIsThereBeforeItsEntry) {
-            self.rows.with(at, |rows, _| rows.all.push(new.clone()))
+            self.ended.rows.with(at, |rows, _| rows.all.push(new.clone()))
         }
         let key = Key::Side(side.onlookers.nr);
         let made = Lookout::in_turn(&self.lookout, at, me, |turn, at| {
             let is_first = !wrong!(TheRowIsThereBeforeItsEntry);
-            if is_first && let Some(row) = self.rows.with(at, |rows, _| find(rows)) {
+            if is_first && let Some(row) = self.ended.rows.with(at, |rows, _| find(rows)) {
                 // Somebody else of this program was faster.
                 return Ok(row);
             }
@@ -814,12 +839,7 @@ impl<const SHIPS: bool> Operations<Loom<SHIPS>> {
             if let Some(why) = self.shows(at, &new, is_first) {
                 let _ = turn.removes(at, key);
                 new.leaves_its_side(at);
-                self.rows.with(at, |rows, _| {
-                    let is_new = |one: &Ref<Row<Loom<SHIPS>>>| {
-                        core::ptr::eq(&raw const **one, &raw const *new)
-                    };
-                    rows.all.retain(|one| !is_new(one))
-                });
+                self.ended.forgets(at, &new);
                 // Somebody of this program may have found it meanwhile.
                 while let Some(over) = new.closes(at, why) {
                     self.ended.gets(at, over)
@@ -839,13 +859,13 @@ impl<const SHIPS: bool> Operations<Loom<SHIPS>> {
         is_first: bool,
     ) -> Option<Closes> {
         if is_first {
-            self.rows.with(at, |rows, _| rows.all.push(row.clone()))
+            self.ended.rows.with(at, |rows, _| rows.all.push(row.clone()))
         }
         let has_gone = row.side.tries.with(at, |tries, _| {
             tries.rows.push(row.clone());
             tries.the_last_handle_has_gone
         });
-        if self.rows.with(at, |rows, _| rows.is_over) && !wrong!(ALateOneIsntRefused) {
+        if self.ended.rows.with(at, |rows, _| rows.is_over) && !wrong!(ALateOneIsntRefused) {
             return Some(Closes::TheProgramGoes);
         }
         has_gone.then_some(Closes::TheLastHandleGoes)
@@ -1009,7 +1029,7 @@ impl<const SHIPS: bool> Operations<Loom<SHIPS>> {
     /// On its way out, before it retires. It tells nobody.
     pub fn lets_go(this: Ref<Self>, at: &mut At<'_, Top>) {
         let is_wrong = wrong!(ALateOneIsntRefused);
-        let rows = this.rows.with(at, |rows, _| {
+        let rows = this.ended.rows.with(at, |rows, _| {
             rows.is_over = true;
             if is_wrong {
                 rows.all.clone()
@@ -1036,8 +1056,12 @@ impl<const SHIPS: bool> Operations<Loom<SHIPS>> {
     }
     /// All have gone. For the end of a scenario.
     pub fn is_empty(&self, at: &mut At<'_, Top>) -> bool {
-        let rows = self.rows.with(at, |rows, _| rows.all.clone());
+        let rows = self.ended.rows.with(at, |rows, _| rows.all.clone());
         rows.iter().all(|row| row.is_empty(at))
+    }
+    /// So many sides does this program know. Bare: a count.
+    pub fn rows(&self, at: &mut At<'_, Top>) -> usize {
+        self.ended.rows.with(at, |rows, _| rows.all.len())
     }
 }
 #[expect(non_snake_case, reason = "it's one value for each key")]

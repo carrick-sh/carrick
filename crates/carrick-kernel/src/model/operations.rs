@@ -49,6 +49,7 @@ crate::scenarios! {
     two_reads_and_bytes_for_one = two_reads_and_bytes_for_one::<SHIPS>, Some(2);
     a_second_one_beside_the_first_try = a_second_one_beside_the_first_try::<SHIPS>, Some(1);
     the_last_handle_beside_the_try = the_last_handle_beside_the_try::<SHIPS>, Some(2);
+    two_wait_as_the_last_handle_goes = two_wait_as_the_last_handle_goes::<SHIPS>, Some(1);
     one_side_in_two_programs = one_side_in_two_programs::<SHIPS>, Some(1);
     the_program_ends_beside_the_copy = the_program_ends_beside_the_copy::<SHIPS>, Some(2);
     the_program_ends_as_a_page_is_awaited = the_program_ends_as_a_page_is_awaited::<SHIPS>, Some(2);
@@ -381,7 +382,30 @@ fn the_last_handle_beside_the_try<const SHIPS: bool>() {
     assert_eq!(all, its_bytes, "what the reader has");
     let refused = first.begins(&its, &side, Operation::new(2, bytes(0, 1), &place));
     assert!(refused.is_err(), "the last handle has gone");
+    assert_eq!(its.rows(&mut top()), 0, "a row stays, and its side has gone");
     stage.over(1, its, (first, side, place, reader, writer, page))
+}
+/// Two reads wait, and the last handle goes. Both are over at once, in whatever order they are told. The program has nothing left of that side.
+fn two_wait_as_the_last_handle_goes<const SHIPS: bool>() {
+    let stage = Stage::<SHIPS>::new();
+    let first = stage.program(0);
+    let (reader, writer) = stage.pipe();
+    let (side, its, place) = (
+        stage.reads(&reader),
+        stage.operations(&first),
+        stage.place(),
+    );
+    for nr in [1, 2] {
+        let op = Operation::new(nr, bytes(nr.into(), 1), &place);
+        first.begins(&its, &side, op).expect(GOES_ON)
+    }
+    stage.has_a_thread(1, &its, &first);
+    the_last_handle_goes(&side);
+    assert_eq!(its.rows(&mut top()), 0, "a row stays, and its side has gone");
+    let ends = first.hears(&place, 2);
+    let both = [1, 2].map(|nr| (OpNr(nr), HowItEnds::Cancelled));
+    assert!(ends == both || ends.iter().rev().eq(&both), "{ends:?}");
+    stage.over(1, its, (first, side, place, reader, writer))
 }
 /// Two programs have handles on one writing side, as after a fork. Each has a try there that waits for a page of its own, and the last handle goes. One of
 /// the two gets its page. The side closes after both.
