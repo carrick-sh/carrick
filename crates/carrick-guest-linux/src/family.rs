@@ -1677,6 +1677,9 @@ impl<S: Sys> Member<S> {
             let end = match person {
                 Some(Person::Thread { end, .. }) => {
                     let new = new.as_ref().ok_or(NotOpened::IsAThread)?;
+                    if wrong!(TheNextDescriptorTakesAThreadsEnd) {
+                        *end = None
+                    }
                     ItsEnd::Thread(end.get_or_insert_with(|| new.clone()).clone())
                 }
                 Some(person) => ItsEnd::Process(person.about().ok_or(NotOpened::Nobody)?.clone()),

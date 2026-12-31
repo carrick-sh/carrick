@@ -47,6 +47,9 @@ carrick_wire::mistakes! {
         says "a signal goes to the one it's for"];
     /// A thread that isn't the first has gone, and whoever has a descriptor of it never hears that.
     NobodySeesThatAThreadHasGone => ["carrick-ladder cases_that_run_already" says "pidfd_wakes: "];
+    /// Somebody gets another descriptor of a thread that isn't the first. Whoever has the one before never hears that the thread has gone.
+    TheNextDescriptorTakesAThreadsEnd => ["carrick-guest-linux family::tests::all_descriptors_of_a_thread_see_its_end"
+        says "each descriptor says that it has gone"];
     /// Any thread's number will do for a descriptor of a process.
     AThreadIsItsProcess => ["carrick-ladder cases_that_run_already" says "pidfd_wakes: not as on Linux"];
     /// Somebody has waited for a process, and whoever has a descriptor of it never hears that.

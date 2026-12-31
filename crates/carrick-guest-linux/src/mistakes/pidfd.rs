@@ -6,6 +6,8 @@ carrick_wire::mistakes! {
     NobodyHearsAHangUp => ["carrick-ladder cases_that_run_already" says "pidfd_wakes: "];
     /// A `poll` that asks for nothing sleeps for ever, though a hang-up needs no asking.
     OnlyAnEndEndsAPoll => ["carrick-ladder cases_that_run_already" says "pidfd_wakes: "];
+    /// A `poll` asks only for `POLLRDNORM`, and sleeps on though the process has ended.
+    ARarerWordForAnEndIsForgotten => ["carrick-ladder pidfds::a_poll_hears_of_an_end_by_either_word" says "asked for 0x40"];
     /// `PIDFD_NONBLOCK` was asked for, and `F_GETFL` doesn't have it.
     APidfdForgetsItsFlag => ["carrick-ladder cases_that_run_already" says "pidfd_open: "];
     /// A new program has a descriptor that nobody has told it of.

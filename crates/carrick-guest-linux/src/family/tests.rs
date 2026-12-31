@@ -3359,6 +3359,19 @@ impl Observer<Shown<Stage>> for Watcher {
         this.has_heard.store(true, Ordering::Relaxed)
     }
 }
+/// There are two descriptors of a thread that isn't the first, and each was asked for by itself. It goes, and both say so.
+#[test]
+fn all_descriptors_of_a_thread_see_its_end() {
+    alone("family::tests::all_descriptors_of_a_thread_see_its_end", || {
+        first_process(|at, first| {
+            let tid = has_a_thread(at, first);
+            let opened = [(); 2].map(|()| first.opens(at, tid, IsOf::Thread).expect("it's there"));
+            a_thread_goes(at, first, tid);
+            let seen = opened.map(|opened| opened.stage(at));
+            assert_eq!(seen, [Stage::GONE; 2], "each descriptor says that it has gone")
+        })
+    })
+}
 /// A child ends. Its parent has 600 sleepers, and 64 have a descriptor of the child and wait for that. So many are looked at in one hold, and that is
 /// the hold of the family's lock in which the child ends.
 ///

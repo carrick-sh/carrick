@@ -49,7 +49,8 @@ impl<S: Sys> Somebody<S> {
         counts: PollEvents,
     ) -> Option<impl Watched<S> + 'a> {
         let counts = Stage {
-            has_ended: counts.has(PollEvent::IN) || counts.has(PollEvent::RDNORM),
+            has_ended: counts.has(PollEvent::IN)
+                || (counts.has(PollEvent::RDNORM) && !wrong!(ARarerWordForAnEndIsForgotten)),
             has_gone: counts.has(PollEvent::HUP) && !wrong!(OnlyAnEndEndsAPoll),
         };
         (counts != Stage::LIVES).then(|| self.its.watch(me, counts))
