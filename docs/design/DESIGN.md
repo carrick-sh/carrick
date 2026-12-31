@@ -679,7 +679,7 @@ Its handlers run on its own threads. Those that we start hear no signals, nor do
 - Whoever else waits for something in that machine hears the same error, and it never changes. A CPU that comes back later runs nothing of the guest, and nobody takes a request from it.
 - The embedder's own `wall_clock` may hang too. The machine has stopped then, and `ShutdownError::Stuck` names `WallClock`.
 - `run`, `loaded` and `wait` have no limit of their own, because a program may take as long as it likes. Any of the calls above ends them.
-- The drop of the last clone has nobody to tell, so it waits for every CPU. After a `shutdown` or a `give_up` nothing is left for it to wait for.
+- The drop of the last clone has nobody to tell, so it waits for every CPU, and for the embedder's `wall_clock` if that is being asked. `start` waits for that clock too if the kernel breaks down before it is up. After a `shutdown` or a `give_up` nothing is left for it to wait for.
 
 `run` returns a handle at once, so a slow load can be killed. If the kernel hasn't done that `within` its time, the caller hears `NoAnswer`. The kill stays asked, and the machine goes on. Exit and "all output delivered" are two events, and `wait` needs both. For a pipe, delivered means that the bytes are in it, not that somebody has read them. So whoever waits before they read may wait for ever if the program says more than the pipe holds, as with any child process. After a `kill`, and once the machine is to stop, nobody waits for a reader any more: what doesn't fit is lost, and `Kept::cut` says so. The library installs no signal handler and keeps no global state.
 

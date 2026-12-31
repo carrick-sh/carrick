@@ -294,6 +294,11 @@ carrick_wire::mistakes! {
     GivingUpWaitsForTheKernel => ["carrick giving_up_ends_every_wait" says "it is still waiting for the kernel"] only_waits 0;
     /// Two give up at once, and the second goes on while threads of the machine are still there.
     SecondDoesntWait => ["carrick api::tests::the_second_to_give_up_waits_too" says "a thread is left"];
+    /// The second goes on while the first still waits for the thread of a lent stream.
+    SecondLeavesALentStream => ["carrick api::tests::the_second_waits_for_a_lent_stream_too"
+        says "the thread of a lent stream is left"];
+    /// The machine is over without one of its CPUs. That one comes back with a request for a command, and gets a program to start.
+    ALateCpuTakesALaunch => ["carrick jobs::tests::nothing_starts_after_the_end" says "a program starts after the end"];
     /// A kernel that never asks for a program keeps the embedder for ever.
     StartHasNoEnd => ["carrick api::tests::a_machine_has_until_then_to_start" says "it is still waiting for the kernel"] only_waits 0;
     /// Each launch maps its image once more. With enough programs, the machine has no room for images any more.
@@ -336,7 +341,7 @@ carrick_wire::mistakes! {
     AStopWaitsForTheClock => ["carrick api::tests::a_stop_ends_without_a_clock_that_hangs"
         says "it is still waiting for the kernel"] only_waits 0;
     /// Two end the machine. The second one waits for as long as the first may.
-    TheFirstOnesTimeIsForAll => ["carrick api::tests::each_has_its_own_time" says "it is still waiting for the kernel"] only_waits 0;
+    TheFirstOnesTimeIsForAll => ["carrick api::tests::each_has_its_own_time" says "the second one waits as long as the first"];
     /// It gives up on that thread, and whoever else waits for it still does.
     TheNextOneWaitsForTheClock => ["carrick jobs::tests::a_clock_that_hangs_holds_up_nobody" says "nobody told it"];
     /// It goes on without that CPU, and doesn't say which one it was.

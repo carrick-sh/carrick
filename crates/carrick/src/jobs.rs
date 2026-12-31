@@ -574,6 +574,10 @@ impl Board {
             if now.stopping {
                 return Some(Err(Error::Stopped));
             }
+            // A CPU that was left behind may come back and ask.
+            if let Some(over) = now.over.as_ref().filter(|_| !wrong!(ALateCpuTakesALaunch)) {
+                return Some(Err(over.error()));
+            }
             let most = now.asking.as_ref()?.room();
             if spec.payload.len() > most {
                 return Some(Err(Error::TooBig { most }));
@@ -736,6 +740,11 @@ impl Board {
     fn cut_lent(&self) {
         let desks = self.now().lenders.desks();
         desks.iter().for_each(|desk| desk.cut());
+    }
+    /// As if somebody had been lent these.
+    #[cfg(test)]
+    pub fn lends(&self, lenders: Lenders) {
+        self.now().lenders = lenders
     }
     /// Every CPU has left. The threads that write to what we were lent end, but for those that hang in it. Says
     /// which.
@@ -2495,6 +2504,21 @@ mod tests {
         board.end(None, Vec::new());
         let last = wreck(board.ended(JOB));
         assert!(Arc::ptr_eq(&first, &last), "the end has changed");
+    }
+    /// The machine is over without a CPU. That one comes back and asks for a command, and somebody wants to start a program just then.
+    #[test]
+    fn nothing_starts_after_the_end() {
+        let (board, kernel) = (board(), Kernel::new());
+        board.note_late("too late".into(), None);
+        board.leave_behind(Vec::new());
+        asks(&board, &kernel);
+        let why = launch(&board)
+            .err()
+            .expect("a program starts after the end");
+        assert!(
+            matches!(&why, Error::Kernel(wreck) if wreck.why == "too late"),
+            "{why}"
+        );
     }
     /// The clock's thread is in the embedder's code and stays there. Whoever has time waits for it, and after that nobody does.
     #[test]
