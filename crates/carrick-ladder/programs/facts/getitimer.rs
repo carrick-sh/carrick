@@ -4,7 +4,11 @@ pub const PROGRAM: Program = Program::manual(
     "getitimer",
     &[
         Facts {
-            due: Due::With(Slice(5)),
+            due: Due::AlreadyIn(Slice(5)),
+            after: After::ends(
+                &[exits(0), exits(1)],
+                "it prints what `setitimer` says, also that there is no memory, and goes on",
+            ),
             ..Facts::of(Case::plain("getitimer"))
         },
         Facts {
@@ -17,7 +21,11 @@ pub const PROGRAM: Program = Program::manual(
             })
         },
         Facts {
-            due: Due::With(Slice(5)),
+            due: Due::AlreadyIn(Slice(5)),
+            after: After::ends(
+                &[exits(0), exits(1)],
+                "its last child is there to be ended by an alarm, and it only says how that one has ended",
+            ),
             ..Facts::of(Case {
                 name: "getitimer-ends",
                 args: &["ends"],
@@ -25,7 +33,7 @@ pub const PROGRAM: Program = Program::manual(
             })
         },
         Facts {
-            due: Due::With(Slice(5)),
+            due: Due::AlreadyIn(Slice(5)),
             ..Facts::of(Case {
                 name: "getitimer-exec",
                 args: &["exec"],

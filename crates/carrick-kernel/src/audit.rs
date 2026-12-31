@@ -123,6 +123,7 @@ pub(crate) fn audit<S: Sys>(
             idle.report.about(format_args!("thread {}", thread.0));
             return Err(why);
         }
+        process.bells.audit(idle)?;
         idle.report.clear();
         process.role().audit(idle).inspect_err(|_| {
             let gap = if idle.report.is_empty() { "" } else { " " };

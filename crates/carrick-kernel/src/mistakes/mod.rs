@@ -1,5 +1,6 @@
 //! What can go wrong in this crate, and who notices. There is a list for each file that has a hook, with its name.
 mod audit;
+mod bells;
 mod boot;
 mod clock_page;
 mod container;
@@ -25,7 +26,7 @@ mod trace;
 mod turn;
 mod worked;
 carrick_wire::mistakes_of!(
-    audit, boot, clock_page, container, control, drain, fork, halt, host, job, lookout, operations,
-    picks, pipe, process, random, sched, shown, sleepers, stream, thread, time, trace, turn,
-    worked
+    audit, bells, boot, clock_page, container, control, drain, fork, halt, host, job, lookout,
+    operations, picks, pipe, process, random, sched, shown, sleepers, stream, thread, time, trace,
+    turn, worked
 );
