@@ -188,7 +188,7 @@ The other programs of the list were left out on purpose, and #4692 says why. The
 | `whose`, `stops`, `ticks`, `polls`, `epolls` | 5.3, 5.5 to 5.8 | Mostly in the ladder as records without a slice that needs them yet: `several_signals threads`, `stop_threads`, `stops_and_conts`, `orphaned_group`, `epoll_numbers`, the timers. **Whoever builds a piece looks there first,** and adds only what is missing |
 | `faults` | 5.2 | In the ladder: `faults`, `faults-instructions`, `faults-order`, `faults-at-once` |
 | `queues` | 5.4 | In the ladder, with `RLIMIT_SIGPENDING` 0 |
-| `stress` | 5.12 | There, with S1, S2, S3 without timers, `epoll` and `rt_sigtimedwait`, S5, S6, S7, S8, S9 and N8. The others wait for their pieces |
+| `stress` | 5.12 | There, with S1, S2, S3 without timers, `epoll` and `rt_sigtimedwait`, S5, S6, S7, S8, S9, N8, and N12 with `poll`. The others wait for their pieces |
 | `to_and_fro` | 5.12 | Not there: two processes send each other a signal, each with a handler. The timed row |
 
 - **`queues` sets the limit inside a user namespace of its own.** Without one, the limit counts what the same user has waiting elsewhere.
