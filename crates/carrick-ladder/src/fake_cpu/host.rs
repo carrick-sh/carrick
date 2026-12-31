@@ -350,6 +350,11 @@ impl Host {
         let Ticks(before) = stands.expect("nobody has stopped the clock");
         *stands = Some(Ticks(before + by.0))
     }
+    /// The clock has been stopped. From now on it moves on by so much each time a CPU goes to its program, and an alarm of that CPU that is due by
+    /// then rings before the program has done anything. On a slow CPU that way is long, and a thread may sleep for less.
+    pub fn the_way_out_takes(&mut self, Ticks(takes): Ticks) {
+        self.machine.the_way_out_takes.store(takes, Relaxed)
+    }
     /// From now on this CPU's counter is so far behind the others', as those of real CPUs may be by a little (#5028). If a thread has just
     /// heard of a time there, that is as if it had moved to such a CPU.
     pub fn falls_behind(&mut self, cpu: CpuId, by: Ticks) {

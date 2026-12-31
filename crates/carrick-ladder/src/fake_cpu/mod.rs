@@ -90,6 +90,8 @@ pub struct Machine {
     started: Instant,
     /// So many ticks have been left out: [`FakeCpu::skip_to`].
     skipped: AtomicU64,
+    /// So many ticks it takes to get to a program while the clock stands: [`Host::the_way_out_takes`].
+    the_way_out_takes: AtomicU64,
     /// What time it is, while the clock stands still: `Some(Ticks(1))` from the start unless `CARRICK_FAKE_CLOCK=run`, or `None` while the clock runs.
     /// Whoever looks at the clock has this lock from the first step to the last, and so has the host while it stops it.
     /// Without that a CPU could look in between, and time would go back for it.
@@ -249,6 +251,7 @@ impl Machine {
             hears_wishes: AtomicBool::new(false),
             started: Instant::now(),
             skipped: AtomicU64::new(0),
+            the_way_out_takes: AtomicU64::new(0),
             stands: RwLock::new(
                 if env::var_os("CARRICK_FAKE_CLOCK").is_some_and(|v| v == "run") {
                     None
@@ -610,6 +613,25 @@ impl Machine {
         self.interrupt(one);
         let _power = self.power();
         self.over.notify_one();
+    }
+    /// A CPU is about to be in its program. If that [takes time](Host::the_way_out_takes), it's later now, and its alarm may ring before the
+    /// program has done anything.
+    fn goes_out(&self, one: &One) {
+        let takes = self.the_way_out_takes.load(Relaxed);
+        if takes == 0 {
+            return;
+        }
+        let mut stands = self.stands.write().expect("a panic ends the process");
+        let Some(Ticks(before)) = *stands else {
+            return;
+        };
+        let now = Ticks(before + takes);
+        *stands = Some(now);
+        drop(stands);
+        let alarm = one.alarm();
+        if alarm.is_some_and(|at| at <= one.says(now)) {
+            self.ring(one, alarm)
+        }
     }
     /// A CPU's clock, on a thread of its own: an alarm also interrupts a CPU that is busy.
     fn tick(&self, one: &One) {
@@ -1039,6 +1061,7 @@ unsafe impl Arch for FakeCpu {
 
     fn enter_user(regs: &mut FakeRegs) -> Left {
         memory::barrier();
+        machine().goes_out(machine().cpu(here()));
         let trap = programs::enter_user(regs);
         machine().cpu(here()).left.fetch_add(1, Relaxed);
         Left {
