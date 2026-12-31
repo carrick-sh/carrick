@@ -44,6 +44,11 @@ jobs:
           [[ "$COMMIT" =~ ^[0-9a-f]{40}$ ]] || { echo "this is no commit with all its 40 digits: $COMMIT" >&2; exit 1; }
         env:
           COMMIT: ${{ inputs.commit }}
+      # "Re-run failed jobs" would try only the red machine's rounds again, and then all of it would look green.
+      - run: |
+          [ "$ATTEMPT" = 1 ] || { echo "a red round is never run again: start the workflow anew, and say what was red" >&2; exit 1; }
+        env:
+          ATTEMPT: ${{ github.run_attempt }}
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.commit }}
