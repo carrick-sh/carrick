@@ -26,6 +26,7 @@
 //! | `S9` | Two threads `vfork` at once while a third one maps and unmaps. Or a thread ends the process meanwhile |
 //! | `N8` | A thread makes threads or processes as another one calls `execve` or ends the process |
 //! | `N12` | A pipe's or a counter's number is closed as a `poll` sleeps there or begins, and another counter gets it |
+//! | `N13` | Threads that share one CPU give up their turns, and a short sleep ends there again and again. Nobody falls far behind |
 //!
 //! **Each scenario knows all that Linux may answer.** If it sees anything else, it says the seed, the scenario, the round and what it saw, and
 //! the program ends with 1. The lists are those of `docs/design/lessons.md`, section 7.
@@ -50,11 +51,13 @@ use core::{
 };
 
 mod shared;
+mod shared_cpus;
 mod shared_files;
 mod shared_futex;
 mod shared_proc;
 mod shared_signals;
 use shared::*;
+use shared_cpus::takes_cpu;
 use shared_futex::{PRIVATE, sleep_at, wake};
 use shared_proc::*;
 use shared_signals::*;
@@ -373,7 +376,7 @@ impl Scenario {
         number_in(&self.name[1..])
     }
 }
-static ALL: [Scenario; 10] = [
+static ALL: [Scenario; 11] = [
     Scenario {
         name: b"S1",
         threads: 4,
@@ -523,6 +526,16 @@ static ALL: [Scenario; 10] = [
             b"a poll that begins beside a close finds the first pipe",
             b"a poll that begins beside a close finds the new file",
             b"a poll that begins beside a close finds no file",
+        ],
+    },
+    Scenario {
+        name: b"N13",
+        threads: 5,
+        kinds: &[n13::share_a_cpu],
+        results: &[
+            b"nobody has got twice as far as another one",
+            b"somebody has got further, but not too far",
+            b"a short sleep has ended meanwhile",
         ],
     },
 ];
@@ -2595,6 +2608,72 @@ mod n12 {
         |chance| plays(chance, ACounter, TheNewOneIsReady),
         |chance| plays(chance, APipe, TheNewOneIsReadyLater),
     ];
+}
+
+mod n13 {
+    use super::*;
+    use core::array;
+
+    /// So many threads are equal, and do nothing but give up their turn.
+    const EQUAL: usize = 4;
+    /// The place of the fifth one in `HAVE`. It sleeps, again and again.
+    const SLEEPER: usize = EQUAL;
+    /// Each of them has to get so far. A sleep counts as ten turns.
+    const SHARE: u64 = 300;
+    /// Nobody gets so far before all have their share. Linux doesn't promise that they take turns one by one, but that each has its part of
+    /// the CPU.
+    const FAR: u64 = 100 * SHARE;
+    static HAVE: [AtomicU64; EQUAL + 1] = [const { AtomicU64::new(0) }; EQUAL + 1];
+    /// So many nanoseconds long is each sleep.
+    static SLEEP: AtomicU64 = AtomicU64::new(0);
+
+    fn all_have_their_share() -> bool {
+        HAVE.iter().all(|its| its.load(SeqCst) >= SHARE)
+    }
+    extern "C" fn yields(which: u64) {
+        let its = &HAVE[which as usize];
+        while !all_have_their_share() {
+            must(call(SCHED_YIELD, []));
+            let has = its.fetch_add(1, SeqCst) + 1;
+            if has >= FAR && !all_have_their_share() {
+                let line = here()
+                    .words(b"beside sleeps of ")
+                    .number(SLEEP.load(SeqCst) as i64)
+                    .words(b" ns somebody is far ahead. All have come to");
+                let has_come =
+                    |line: Line, its: &AtomicU64| line.words(b" ").number(its.load(SeqCst) as i64);
+                HAVE.iter().fold(line, has_come).write();
+                exit(1)
+            }
+        }
+    }
+    extern "C" fn sleeps(nanoseconds: u64) {
+        while !all_have_their_share() {
+            must(call(NANOSLEEP, [[0, nanoseconds].as_ptr() as u64]));
+            HAVE[SLEEPER].fetch_add(10, SeqCst);
+            result(2)
+        }
+    }
+    /// Each sleep of a round has the same length. So if its end takes somebody's turn before that one has got anywhere, it may be the same
+    /// one's each time.
+    pub fn share_a_cpu(chance: &mut Chance) {
+        let (cpu, nanoseconds) = (chance.below(1024), 5_000 + chance.below(45_001));
+        let together = child(|| {
+            const SET_TIMERSLACK: u64 = 29;
+            // Otherwise Linux may let each sleep last 50 us longer.
+            must(call(PRCTL, [SET_TIMERSLACK, 1]));
+            takes_cpu(cpu as usize);
+            SLEEP.store(nanoseconds, SeqCst);
+            let sleeper = Thread::new(sleeps, nanoseconds);
+            let equal: [Thread; EQUAL] = array::from_fn(|which| Thread::new(yields, which as u64));
+            equal.into_iter().for_each(Thread::join);
+            sleeper.join();
+            let have = HAVE[..EQUAL].iter().map(|its| its.load(SeqCst));
+            let is_even = have.fold(0, u64::max) < 2 * SHARE;
+            result(if is_even { 0 } else { 1 })
+        });
+        ends_with(together, code(0), b"those who share a CPU: ")
+    }
 }
 
 /// A group, as the referee knows it.
