@@ -18,6 +18,8 @@ carrick_wire::mistakes! {
     ProcStoppedShowsAsSleeping => ["carrick-guest-linux family::tests::proc_stat_shows_stopped_only_after_thread_stands" says "stopped thread shows T"];
     /// `/proc/.../stat` and `/proc/.../status` report `S` for each thread that sleeps, also for one that hears no signal.
     ProcEachSleepIsLight => ["carrick-ladder cases_that_run_already" says "proc_asleep: not as on Linux"];
+    /// `/proc/.../stat` and `/proc/.../status` say how a thread sleeps, also if it's stopped.
+    ProcAsleepBeforeStopped => ["carrick-ladder cases_that_run_already" says "proc_asleep: not as on Linux"];
     /// `/proc/.../stat` and `/proc/.../status` report `T` as soon as a halt begins, before the thread has stood.
     ProcToldToStopShowsTAlready => ["carrick-guest-linux family::tests::proc_stat_shows_stopped_only_after_thread_stands" says "alerted thread not yet stopped"];
     /// `/proc/.../status` writes zero for all signal masks (`SigPnd`, `ShdPnd`, `SigBlk`, `SigIgn`, `SigCgt`).
