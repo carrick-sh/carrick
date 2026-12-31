@@ -16,7 +16,9 @@ use carrick_ladder::{
     facts,
     native::{NativeRecord, RecordStatus, compare_run, sha256_hex},
     programs::{self, CHILDREN, LINUX, Spec},
-    run::{ANSWERS, if_it_brings, launch, launch_file, on_carrick, on_linux, watched},
+    run::{
+        ANSWERS, beside_the_code, if_it_brings, launch, launch_file, on_carrick, on_linux, watched,
+    },
     times::not_timed_yet,
     toy::TOY,
 };
@@ -58,7 +60,9 @@ fn machine(cpus: u32) -> Machine {
 }
 fn with_memory(cpus: u32, bytes: u64) -> Machine {
     let kernel = System::from_kernel_file(KERNEL.clone());
-    let machine = Machine::builder(kernel).cpus(cpus).memory(bytes);
+    let machine = Machine::builder(kernel)
+        .cpus(cpus)
+        .memory(beside_the_code(bytes));
     watched(machine.start(LIMIT.time() / 2).expect("a machine"))
 }
 /// Nothing is left of its programs, or the kernel doesn't halt with `DONE`, and then this fails.

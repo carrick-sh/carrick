@@ -17,7 +17,7 @@ use carrick_ladder::{
     packed::ForCarrick,
     programs::{self, Case, TargetArch},
     rounds::{self, Cuts, Did, cut_of},
-    run::{ANSWERS, launch, launch_case, launch_timed, status, watched},
+    run::{ANSWERS, beside_the_code, launch, launch_case, launch_timed, status, watched},
     times::MEMORY,
     toy::{InUse, WAS_APART},
 };
@@ -53,7 +53,9 @@ fn alone_for(limit: HangLimit, test: impl FnOnce() + Send + 'static) {
 }
 fn machine(cpus: u32, memory: u64) -> Machine {
     let kernel = System::from_kernel_file(KERNEL.clone());
-    let machine = Machine::builder(kernel).cpus(cpus).memory(memory);
+    let machine = Machine::builder(kernel)
+        .cpus(cpus)
+        .memory(beside_the_code(memory));
     watched(machine.start(LIMIT.time() / 2).expect("a machine"))
 }
 /// Nothing is left of its programs, or the kernel doesn't halt with `DONE`, and then this fails.
