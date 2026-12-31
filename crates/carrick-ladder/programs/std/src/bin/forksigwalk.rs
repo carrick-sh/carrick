@@ -70,6 +70,9 @@ fn main() {
         let heap_head = build_list();
         GLOBAL_HEAD = build_list();
         let ppid = libc::getpid();
+        if ppid < 1 {
+            libc::_exit(1);
+        }
 
         let mut heap_ok = true;
         let mut global_ok = true;

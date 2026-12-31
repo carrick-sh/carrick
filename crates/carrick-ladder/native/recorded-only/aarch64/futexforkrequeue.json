@@ -1,0 +1,46 @@
+{
+  "program": "futexforkrequeue",
+  "arch": "aarch64",
+  "program_sha256": "8af119c278c5c08e26960b7d2c63665d28068ec7ef86fd47ef3edf1a885f9bf8",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 236,
+  "stdout_sha256": "5f589708894398172a8e86c77feb451aedecfbd4e81e7db26d2c8dda6408895d",
+  "stdout": "cmp_requeue_returned_requested=true\nonly_direct_wake_returned_before_dest=true\nwake_destination_count_expected=true\nwake_original_count_expected=true\nnormal_wake_count_expected=true\nother_return_count_zero=true\nchildren_exited_all=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "e95ca5b4feadf5c2dc82e78d248e1988baadb55e5dec1bacf2ff23916ea51584",
+    "noticed": [
+      56,
+      59,
+      63,
+      64,
+      73,
+      98,
+      134,
+      220,
+      222,
+      226,
+      260
+    ],
+    "unnoticed": [
+      25,
+      57,
+      80,
+      96,
+      132,
+      135,
+      214,
+      215
+    ]
+  }
+}
