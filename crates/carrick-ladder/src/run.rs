@@ -32,6 +32,18 @@ use std::{
 /// More than any program of the list writes, but for the timed ones.
 const ALL: Stdio = Stdio::Captured { most: 1 << 20 };
 
+/// The memory of a test machine in which programs shall find so much. A kernel with planted mistakes has one more block of 2 MiB for its code, and a
+/// machine has that on top. So its programs find as much as beside a plain kernel, and say the same.
+///
+/// Bare: bytes, as `Builder::memory` takes them.
+pub const fn beside_the_code(memory: u64) -> u64 {
+    if cfg!(carrick_planted) {
+        memory + (2 << 20)
+    } else {
+        memory
+    }
+}
+
 /// How long the kernel has to answer, whenever a test or a tool kills a program or ends a machine. It's no measure of anything: it only
 /// ends what would hang otherwise.
 ///

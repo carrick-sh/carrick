@@ -29,7 +29,7 @@ use std::{
 
 /// What a test machine has, beside a trace ring for each CPU. The kernel file comes first, then what the loader keeps for both sides, and
 /// the rest is [free](FREE).
-const RAM: u64 = 66 << 20;
+const RAM: u64 = 68 << 20;
 /// At least so much is free, however many CPUs there are, and in a build with planted mistakes too: there the loader keeps a list of places
 /// as well, so such a machine still has 49 pages less than a plain one. A row that needs much memory has enough in both
 /// (`a_big_space_is_written_again` had a few pages too little in one).
