@@ -232,7 +232,7 @@
     "note": "Covered on main by `fork_signals`, `fork_signals-queued`, `fork_signals-often` (`fork_signals.rs`), and `cut_short` (`cut_short.rs`, `wait4` continuing after a `SA_RESTART` handler)."
   },
   "futexcheckpointexit": {
-    "note": "Uncovered — parent sleeping in `FUTEX_WAIT` must keep sleeping when a child exits (nearest: `cut_short` sends `SIGURG` to a `FUTEX_WAIT` sleeper without a child exiting; `futex_ends` ends the sleeper; `futex-signals` sends `SIGUSR1`)."
+    "note": "Brought in by #5631 (`futexcheckpointexit`, `crates/carrick-ladder/programs/futexcheckpointexit.rs`, `Due::AlreadyIn(Slice(5))`)."
   },
   "futexextra": {
     "action": "leave",
@@ -312,10 +312,10 @@
     "note": "Signals its own process group (child calls kill(0, SIGTERM) and kill(0, SIGTSTP)), so it must run with setsid; runs cleanly as PID 1, PGID 1, SID 1 (64 lines, rc=[0]); highest call is setuid (slice 7) alongside prctl(PR_SET_NAME) (slice 3)."
   },
   "killchld": {
-    "note": "Uncovered for child-to-parent `kill(getppid(), ...)` with `si_pid` (parent-to-child kill and `SIGCHLD` are in `kill.rs`, `kills.rs`, `rt_sigaction-children`); calls are on main."
+    "note": "Brought in by #5630 (`killchld`, `crates/carrick-ladder/programs/killchld.rs`, `Due::AlreadyIn(Slice(5))`)."
   },
   "killfault": {
-    "note": "Uncovered — sends `SIGILL`, `SIGTRAP`, `SIGABRT`, `SIGBUS`, `SIGFPE`, and `SIGSEGV` via `kill(2)` to a child that ignores them (`faults-order` makes real faults which still kill; `kills` sends only `SIGTERM` and `SIGKILL`)."
+    "note": "Brought in by #5631 (`killfault`, `crates/carrick-ladder/programs/killfault.rs`, `Due::AlreadyIn(Slice(5))`)."
   },
   "killgroup": {
     "slice": "5",
@@ -523,7 +523,7 @@
     "note": "Reads and writes /proc/self/timerslack_ns, which no slice brings. prctl(PR_SET_NAME/PR_GET_TIMERSLACK) enters in slice 3, and /proc/self/comm in slice 7."
   },
   "procselfstatleader": {
-    "note": "Uncovered — a helper reads `/proc/self/stat` while the thread-group leader sleeps in a futex and finds `S` (an exited leader is already in `proc_walk.rs`)."
+    "note": "Brought in by #5630 (`procselfstatleader`, `crates/carrick-ladder/programs/procselfstatleader.rs`, `Due::AlreadyIn(Slice(5))`)."
   },
   "procstat": {
     "note": "Covered on main by `proc_stat` (`proc_stat.rs`)."
@@ -714,7 +714,7 @@
     "note": "Covered on main by `cut_short` (`cut_short.rs`) and `handler_helps` (`handler_helps.rs`)."
   },
   "waitsiblingsigchld": {
-    "note": "Uncovered for waiting on child A by PID while child B exits with no `SIGCHLD` handler (nearest: `wait4_threads` waits for any child or a single child; `cut_short` covers the handler/`EINTR` half)."
+    "note": "Brought in by #5631 (`waitsiblingsigchld`, `crates/carrick-ladder/programs/waitsiblingsigchld.rs`, `Due::AlreadyIn(Slice(5))`)."
   },
   "windowcoherence": {
     "slice": "5",
