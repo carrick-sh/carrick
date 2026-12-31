@@ -4,10 +4,11 @@
 # BRANCH is the pull request's, and DRAFT is `true` or `false`, as GitHub says it. FILES has what the change touches, a line for each file.
 # A renamed one has both names, with a tab between them.
 #
-# It prints three lines for the workflow:
-#   code=false    text alone. Only the job `documents` runs.
-#   full=true     everything runs. If not, then only what takes about ten minutes: the quick set.
-#   later=true    this run is quick, and the change needs the full set before it joins a batch.
+# It prints four lines for the workflow:
+#   code=false     text alone. Only the job `documents` runs.
+#   full=true      everything runs. If not, then only what takes about ten minutes: the quick set.
+#   later=true     this run is quick, and the change needs the full set before it joins a batch.
+#   records=true   the change touches `crates/carrick-ladder/` (or its file list is empty) and is no batch: check records first.
 #
 # A batch always gets the full set, because `main` moves only from there. So does a change of anything that `scripts/quick.list` doesn't
 # name, and that is no text, as soon as its pull request is no draft any more. A draft gets the quick set at each push (owner, 2026-12-27).
@@ -45,7 +46,8 @@ twice=$(sed -n '/^#/d; s/^not //; s/\.rs$/\//; /./p' "$list" | sort | uniq -d)
 [ -z "$twice" ] || wrong "$list says more than once what these are: $twice"
 
 # `text`, `quick` or `sensitive`: the worst of all files. No file at all is something that nobody knows.
-kind=$(awk -F '\t' '
+# Second word: whether any changed file (old or new name) is under `crates/carrick-ladder/`, or the list is empty.
+both=$(awk -F '\t' '
     FNR == NR {
         if ($0 == "" || /^#/) next
         is = sub(/^not /, "") ? "not" : "quick"
@@ -60,6 +62,7 @@ kind=$(awk -F '\t' '
     {
         for (i = 1; i <= NF; i++) {
             any = 1
+            if (index($i, "crates/carrick-ladder/") == 1) ladder = 1
             if ($i ~ /^(docs\/.*|[A-Z]+)\.md$/) continue
             code = 1
             known = $i in file && file[$i] == "quick"
@@ -71,13 +74,29 @@ kind=$(awk -F '\t' '
             if (!known || refused) sensitive = 1
         }
     }
-    END { print !any ? "sensitive" : !code ? "text" : sensitive ? "sensitive" : "quick" }' "$list" -)
+    END { print (!any ? "sensitive" : !code ? "text" : sensitive ? "sensitive" : "quick"), (!any || ladder ? "true" : "false") }' "$list" -)
+kind=${both% *}
+has_ladder=${both#* }
+case $kind in
+text | quick | sensitive) ;;
+*) wrong "awk answered unknown kind \"$kind\"" ;;
+esac
+case $has_ladder in
+true | false) ;;
+*) wrong "awk answered unknown ladder flag \"$has_ladder\"" ;;
+esac
 
-code=true full=false later=false
+code=true full=false later=false records=false
 case $kind:$branch:$draft in
 text:*) code=false ;;
 *:batch/*) full=true ;;
 sensitive:*:false) full=true ;;
 sensitive:*:true) later=true ;;
 esac
-printf '%s\n' "code=$code" "full=$full" "later=$later"
+if [ "$code" = true ] && [ "$has_ladder" = true ]; then
+    case $branch in
+    batch/*) ;;
+    *) records=true ;;
+    esac
+fi
+printf '%s\n' "code=$code" "full=$full" "later=$later" "records=$records"

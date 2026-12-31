@@ -19,5 +19,6 @@ carrick_wire::mistakes! {
         "carrick-guest-linux bells::many::a_late_ring_beside_a_read" says "O4: a gate went away while something waited for it",
         "carrick-ladder timerfds::a_timer_goes_with_its_file" says "what is left"];
     /// Somebody sleeps until one comes. The check of an idle machine hears that something waits, and nobody says what.
-    NobodyShowsABell => ["carrick-ladder timerfds::whoever_waits_for_a_timer_goes_on" says "objects wait that nobody shows"];
+    NobodyShowsABell => ["carrick-ladder timerfds::whoever_waits_for_a_timer_goes_on" says "objects wait that nobody shows",
+        "carrick-ladder s3_ends_as_on_linux" says "objects wait that nobody shows"];
 }

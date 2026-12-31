@@ -136,7 +136,10 @@ fn wakes(things: &Things, one: &Caught) {
     const REQUEUE: u64 = 3;
     const WAKE: u64 = 1;
     let word = things.word;
-    until(|| one.said().is_some() || must(call(FUTEX, [word, REQUEUE, 0, 1, word])) == 1);
+    until(|| {
+        one.is_there();
+        one.said().is_some() || must(call(FUTEX, [word, REQUEUE, 0, 1, word])) == 1
+    });
     must(call(FUTEX, [word, WAKE, 1]));
 }
 const CALLS: [Waits; 14] = [

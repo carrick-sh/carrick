@@ -27,4 +27,6 @@ carrick_wire::mistakes! {
     /// `sysinfo` counts the kernel's own second thread as one of a program.
     ItsOwnThreadIsAPrograms => ["carrick-ladder sysinfo_counts_threads_not_processes"
         says "sysinfo.procs must count live user threads"];
+    /// A program that asks how many threads there are hears of a hidden one too.
+    TheHiddenOneIsCounted => ["carrick-ladder nobody_counts_a_hidden_thread" says "so many threads have programs"];
 }
