@@ -81,4 +81,16 @@ carrick_wire::mistakes! {
         "carrick-kernel model::cuts::ships::the_last_mapping_goes_beside_a_cut" says "a thread sleeps for ever",
         "carrick-kernel model::cuts::many::a_write_from_a_mapping_beside_a_change" says "a thread sleeps for ever",
         "carrick-kernel model::cuts::ships::a_write_from_a_mapping_beside_a_change" says "a thread sleeps for ever"];
+    /// A mapping goes elsewhere, and its old place still has its entry.
+    AMoveLeavesTheOldEntry => [
+        "carrick-kernel model::cuts::many::a_move_beside_a_cut" says "somebody uses a page that has gone",
+        "carrick-kernel model::cuts::ships::a_move_beside_a_cut" says "somebody uses a page that has gone"];
+    /// A write to a private mapping makes a copy, and the other threads' CPUs keep the file's page.
+    AWriteLeavesTheFilesPage => [
+        "carrick-kernel model::cuts::many::a_private_write_beside_another_thread" says "another thread still finds the file's page",
+        "carrick-kernel model::cuts::ships::a_private_write_beside_another_thread" says "another thread still finds the file's page"];
+    /// A cut into the middle of a page leaves there what was behind the end. Whoever makes the file longer clears it, but until then it shows.
+    ACutLeavesTheRest => [
+        "carrick-kernel model::cuts::many::a_cut_into_a_page_beside_a_reader" says "what was cut is still behind the end",
+        "carrick-kernel model::cuts::ships::a_cut_into_a_page_beside_a_reader" says "what was cut is still behind the end"];
 }

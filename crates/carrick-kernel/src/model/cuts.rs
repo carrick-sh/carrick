@@ -23,8 +23,9 @@
 //! both, so every scenario does.
 //!
 //! **What this leaves out.** A file has two pages, and a page two halves. A memory has two places. Memory never runs out, and nobody is killed
-//! while he waits. Nobody writes to a copy after a fork, so nothing copies it again. A move of a mapping is one hold here: the kernel's own has
-//! several, and `carrick-mem` has its tests. There are two CPUs, and what one remembers goes with a flush, however long it takes to get there. Loom
+//! while he waits. Nobody writes to a copy after a fork, so nothing copies it again. A move of a mapping, a fork and an end of a mapping
+//! are one hold here. The kernel's own have several, and `carrick-mem` has its tests. A cut may be the last who keeps a memory, if the program ends
+//! during the walk. Then the memory's files go inside of the cut here. The kernel has to put that off until the turn is over. There are two CPUs, and what one remembers goes with a flush, however long it takes to get there. Loom
 //! switches threads by force as often as each line says.
 use super::platform::{Loom, Seat, World, cpu, go, join, top, whole};
 use carrick_sync::{
@@ -41,6 +42,7 @@ use std::{
 scenarios! {
     a_touch_beside_a_cut = a_touch::<SHIPS>, Some(3), Some(3);
     a_private_write_beside_a_cut = a_private_write::<SHIPS>, Some(3), Some(3);
+    a_private_write_beside_another_thread = a_private_write_for_two::<SHIPS>, Some(3), Some(3);
     somebody_makes_it_longer_after_a_cut = longer_beside_a_cut::<SHIPS>, Some(3), Some(3);
     a_fork_with_a_copy_beside_a_cut = a_fork_with_a_copy::<SHIPS>, Some(3), Some(3);
     a_fork_that_shares_beside_a_cut = a_fork_that_shares::<SHIPS>, Some(3), Some(3);
@@ -50,6 +52,7 @@ scenarios! {
     the_last_mapping_goes_beside_a_touch = the_last_mapping_goes::<SHIPS>, Some(3), Some(3);
     the_last_mapping_goes_beside_a_cut = the_last_mapping_beside_a_cut::<SHIPS>, Some(3), Some(3);
     a_program_ends_beside_a_touch = a_program_ends::<SHIPS>, Some(3), Some(3);
+    a_cut_into_a_page_beside_a_reader = the_middle_of_a_page::<SHIPS>, Some(3), Some(3);
     a_program_writes_behind_the_end = behind_the_end::<SHIPS>, Some(3), Some(3);
     a_write_from_a_mapping_beside_a_change = a_write_from_a_mapping::<SHIPS>, Some(3), Some(3);
     a_read_beside_a_cut = a_read::<SHIPS>, Some(3), Some(3);
@@ -417,7 +420,9 @@ impl<const SHIPS: bool> Machine<SHIPS> {
         let me = self.me(cpu);
         memory.change.with_prompt(&mut top(), &me, |(), at| {
             memory.layout.write(at, &me, |layout, _| {
-                self.clears(memory, from);
+                if !wrong!(AMoveLeavesTheOldEntry) {
+                    self.clears(memory, from)
+                }
                 layout.mappings.swap(from, to);
                 layout.copies.swap(from, to)
             })
@@ -488,8 +493,10 @@ impl<const SHIPS: bool> Machine<SHIPS> {
         loop {
             {
                 let mut knows = self.know[cpu as usize].lock().unwrap();
-                let entry = knows[place].or_else(|| memory.entries()[place]);
-                let entry = entry.filter(|entry| entry.may_write || does == Does::Reads);
+                let does_for = |entry: &Entry| entry.may_write || does == Does::Reads;
+                // It looks at the page table once more before it refuses.
+                let its = knows[place].filter(does_for);
+                let entry = its.or_else(|| memory.entries()[place].filter(does_for));
                 if let Some(entry) = entry {
                     knows[place] = Some(entry);
                     if does == Does::Stores {
@@ -535,7 +542,9 @@ impl<const SHIPS: bool> Machine<SHIPS> {
                     let copy = self.ram.new_page(self.ram.halves(its));
                     let page = copy.nr;
                     layout.copies[place] = Some(copy);
-                    self.clears(memory, place);
+                    if !wrong!(AWriteLeavesTheFilesPage) {
+                        self.clears(memory, place)
+                    }
                     let may_write = true;
                     Entry { page, may_write }
                 }
@@ -577,7 +586,9 @@ impl<const SHIPS: bool> Machine<SHIPS> {
                     return Err(Refused);
                 }
                 data.len = len;
-                data.clears_the_rest(&self.ram);
+                if !wrong!(ACutLeavesTheRest) {
+                    data.clears_the_rest(&self.ram)
+                }
                 Ok(is_mapped)
             })?;
             let gone = file.data.with(&mut top(), |data, _| {
@@ -741,6 +752,24 @@ fn a_private_write<const SHIPS: bool>() {
     it.makes_longer(Cpu::B, &file, WHOLE);
     it.finds_zeros(Cpu::A, &memory, HERE)
 }
+/// Two threads have read the page in a private mapping, and one of them writes. The other one finds that afterwards.
+fn a_private_write_for_two<const SHIPS: bool>() {
+    let it = Machine::<SHIPS>::new();
+    let file = it.file(WHOLE);
+    let memory = it.memory(&[Cpu::A, Cpu::B]);
+    it.maps(Cpu::A, &memory, HERE, &file, (SECOND, Kind::Private));
+    assert_eq!(it.uses(Cpu::B, &memory, HERE, Does::Reads), Ok(OLD));
+    let a = go!([it, memory] it.uses(Cpu::A, &memory, HERE, Does::Stores));
+    let has = it.uses(Cpu::B, &memory, HERE, Does::Reads);
+    assert!(
+        matches!(has, Ok([Has::Old, Has::Old | Has::Stored])),
+        "it found {has:?}"
+    );
+    let new = Ok([Has::Old, Has::Stored]);
+    assert_eq!(join(a), new);
+    let has = it.uses(Cpu::B, &memory, HERE, Does::Reads);
+    assert_eq!(has, new, "another thread still finds the file's page")
+}
 /// Somebody makes the file longer as soon as he has the turn, and a program has used the page before. If that was after the cut, it finds
 /// zeros.
 fn longer_beside_a_cut<const SHIPS: bool>() {
@@ -830,7 +859,13 @@ fn a_move<const SHIPS: bool>() {
     assert_eq!(it.cuts(Cpu::B, &file, ONE_PAGE, Look::LetsAll), Ok(()));
     join(a);
     it.makes_longer(Cpu::B, &file, WHOLE);
-    it.finds_zeros(Cpu::A, &memory, HERE)
+    it.finds_zeros(Cpu::A, &memory, HERE);
+    let has = it.uses(Cpu::A, &memory, THERE, Does::Reads);
+    assert_eq!(
+        has,
+        Err(Fault::NothingIsMapped),
+        "it's still at the old place"
+    )
 }
 /// Nobody but a mapping keeps the file. It goes while another thread of the program uses the page.
 fn the_last_mapping_goes<const SHIPS: bool>() {
@@ -920,6 +955,26 @@ fn a_write_from_a_mapping<const SHIPS: bool>() {
     it.unmaps(Cpu::B, &memory, THERE);
     join(a);
     assert_eq!(it.reads(&file, ONE_PAGE), Some(Has::First))
+}
+/// The file ends in the middle of a page after the cut. A program that only reads finds zeros behind the end from then on, and nobody has to make the
+/// file longer for that.
+fn the_middle_of_a_page<const SHIPS: bool>() {
+    let it = Machine::<SHIPS>::new();
+    let file = it.file(WHOLE);
+    let memory = it.memory(&[Cpu::A]);
+    it.maps(Cpu::A, &memory, HERE, &file, (SECOND, Kind::Shared));
+    let a = go!([it, memory] {
+        let has = it.uses(Cpu::A, &memory, HERE, Does::Reads);
+        assert!(matches!(has, Ok([Has::Old, Has::Old | Has::Zeros])), "it found {has:?}")
+    });
+    assert_eq!(it.cuts(Cpu::B, &file, WHOLE - 1, Look::LetsAll), Ok(()));
+    join(a);
+    let has = it.uses(Cpu::A, &memory, HERE, Does::Reads);
+    assert_eq!(
+        has,
+        Ok([Has::Old, Has::Zeros]),
+        "what was cut is still behind the end"
+    )
 }
 /// Somebody reads with a call just then. He has all of it, or hears that there's nothing.
 fn a_read<const SHIPS: bool>() {
