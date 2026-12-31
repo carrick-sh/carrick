@@ -78,7 +78,7 @@ pub static SLICES: LazyLock<[Early; 5]> = LazyLock::new(|| {
 
 /// The slices whose cases all run on carrick, whatever comes of it: `tests/slice3.rs`. It says itself when one does what Linux does. For
 /// the others, `a_slice_whose_calls_are_here_isnt_early` can only go by the calls that they make.
-pub const TRIED: &[u8] = &[3, 4];
+pub const TRIED: &[u8] = &[3, 4, 5];
 /// The cases that carrick runs as Linux does, though the rest of their slice isn't there yet. `tests/slice3.rs` runs each
 /// of them in its image, whatever its slice, and holds it to that. Of the others in [`TRIED`] it wants that they still miss a call.
 pub static RUN_ALREADY: LazyLock<Vec<&str>> =
@@ -136,7 +136,7 @@ pub fn hangs_after(case: &Case, on: RunsOn) -> Duration {
 /// Does `tests/slice3.rs` run this case? If it runs already, it has to stay so in any slice.
 pub fn is_run(facts: &Facts) -> bool {
     match facts.due {
-        Due::AlreadyIn(slice) => TRIED.contains(&slice.0) || !wrong!(OnlyATriedSliceIsRun),
+        Due::AlreadyIn(slice) => slice == facts::Slice(3) || !wrong!(OnlyATriedSliceIsRun),
         Due::With(slice) => TRIED.contains(&slice.0),
         // Those that must pass have tests of their own.
         Due::Now | Due::Later { .. } => false,
