@@ -1,7 +1,7 @@
 {
   "program": "alarmretval",
   "arch": "aarch64",
-  "program_sha256": "60cd3c4e80e19e2d01b70a6b830e5f43130c859b7e5d3f2181973bbf8d979ea4",
+  "program_sha256": "42bd14aada82e5e2f11016edc450a55351063f4b857343b0aaa0d14d92cabd54",
   "kernel": "7.0.0-1020-azure",
   "taken": {
     "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
@@ -18,7 +18,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "924399bead8d0fc3763a9e499a11f71c2c510bb6ad5cae405f39882d738b70af",
+    "by_sha256": "4044a7d8b2d36c2575a363ae241d46c3fe331b3ada37886c7f20f3c1fbd16e14",
     "noticed": [
       64,
       73,
