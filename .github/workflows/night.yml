@@ -29,7 +29,7 @@ jobs:
           CARGO_TARGET_DIR: target/planted
           CARRICK_STUMBLES: 20
 
-  # Two cases have so many places that one run alone would take longer than a test may. So each run lists the places that it finds and
+  # Three cases have so many places that one run alone would take longer than a test may. So each run lists the places that it finds and
   # tries a part of them, once. Threads come in another order each time, so all parts together aren't every place. If one is red: the
   # same command with these variables, and with the CARRICK_SEED of the log.
   long-cases:
@@ -39,7 +39,7 @@ jobs:
       fail-fast: false
       max-parallel: 8
       matrix:
-        case: [descriptors_beside, forkfpreclaim]
+        case: [descriptors_beside, forkfpreclaim, stopmatrix-edges]
         part: [1/12, 2/12, 3/12, 4/12, 5/12, 6/12, 7/12, 8/12, 9/12, 10/12, 11/12, 12/12]
     env:
       RUSTFLAGS: --cfg carrick_planted -C force-unwind-tables=yes
