@@ -9,7 +9,7 @@
 use crate::{
     programs::{self, TargetArch},
     random::Rng,
-    run::{launch, launch_file},
+    run::{ANSWERS, launch, launch_file},
 };
 use carrick::{LaunchSpec, Machine, Output, Stdin, Stdio};
 use carrick_bare::HangLimit;
@@ -189,7 +189,8 @@ impl Takes {
                 "Option<UserVa>" => &[Pages],
                 _ => return None,
             },
-            "Fd" => &[Descriptor],
+            // `select` wants one more than the last descriptor, and `signalfd` one that is there, or none.
+            "Fd" | "SelectBelow" | "SignalFdOf" => &[Descriptor],
             "RelativeTo" => &[Folder],
             "Tid" | "Whom" => &[Whom],
             "Signal" => &[Signal],
@@ -198,10 +199,11 @@ impl Takes {
             "MarkedVa" => &[Pages],
             "ChildStack" | "Word" => &[Record],
             "Length" | "LengthOf" | "RoomFor" | "RoomForGroups" | "RoomForCpus" | "RseqLen"
-            | "Offset" | "MapOffset" => &[Length],
+            | "Offset" | "MapOffset" | "EpollSize" | "FirstCount" | "AlarmIn" => &[Length],
             "Arg" | "Undecided" => &[Anything],
             "ReadOrWriteBuffer" | "GetrandomBuffer" | "RoomForAPath" | "RoomForALink"
-            | "RoomForNames" | "PieceList" | "PollList" | "PlaceOfCloneRecord" => &[Record, Length],
+            | "RoomForNames" | "RoomForEvents" | "PieceList" | "PollList"
+            | "PlaceOfCloneRecord" => &[Record, Length],
             "MaskBytes" => &[Length, Record],
             "Dup3Fds" | "FdRange" => &[Descriptor, Descriptor],
             "WaitsFor" => &[Choice, Whom],
@@ -212,7 +214,9 @@ impl Takes {
             | "Advice" | "MapRights" | "MapFlags" | "NewRights" | "MoveFlags" | "StatFlags"
             | "OpenFlags" | "PipeFlags" | "Patience" | "Prctl" | "Resource" | "RseqAsks"
             | "RseqSignature" | "MaskChange" | "Gid" | "Uid" | "SocketFamily" | "SocketKind"
-            | "StatxFlags" | "StatxMask" | "Umask" | "WaitOptions" | "WaitidOptions" => &[Choice],
+            | "StatxFlags" | "StatxMask" | "Umask" | "WaitOptions" | "WaitidOptions"
+            | "EpollFlags" | "EpollChange" | "EventFdFlags" | "PidfdFlags" | "PidfdSignalFlags"
+            | "SignalFdFlags" | "IntervalTimer" | "TimerFdFlags" | "TimerFdTime" => &[Choice],
             _ => return None,
         })
     }
@@ -826,7 +830,10 @@ impl Plays {
     /// The machine ends, and that is a check too: a kernel for tests looks then whether everything has come back.
     pub fn end(self, last: &List) -> Result<(), Stop> {
         // Its own copy of the machine, for what there is to read if it doesn't end well.
-        let ends = self.machine.clone().shutdown_counted(Duration::ZERO);
+        let ends = self
+            .machine
+            .clone()
+            .shutdown_counted(Duration::ZERO, ANSWERS.time());
         let why = ends.map_err(|why| format!("the machine doesn't end as it should: {why:?}"));
         why.map(drop).map_err(|why| self.stop(last, why))
     }
@@ -837,7 +844,7 @@ impl Plays {
         let (tell, ended) = channel();
         let waits = thread::spawn(move || tell.send(program.wait_with_output()));
         let end = ended.recv_timeout(self.limit.time());
-        let end = end.unwrap_or_else(|_| Err(self.machine.give_up()));
+        let end = end.unwrap_or_else(|_| Err(self.machine.give_up(ANSWERS.time())));
         // It has told us, or the machine is over and it hears of that.
         drop(waits.join());
         end.map_err(|why| why.to_string())
