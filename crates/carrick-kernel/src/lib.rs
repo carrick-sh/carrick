@@ -38,6 +38,7 @@ mod stream;
 mod thread;
 mod time;
 mod trace;
+mod turn;
 mod waiting;
 mod worked;
 
