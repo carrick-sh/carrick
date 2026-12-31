@@ -82,6 +82,10 @@ Slice 5's wait, `epoll`, and clock programs (`blockingpipewrite`, `epollclosenod
 
 Slice 5's `rt_sigtimedwait` and interval-timer signal programs (`itimerprofidle`, `nanosleeprem`, `preemptsigstorm`, `rtsigtimedwaitsiginfo`, `signalcalls`, `sigwaitalarm`, `sigwaitmatrix`, `sigwaitthread`, from `early-tests/slice5a`) live in `../std-slice5-signals2.x86_64.tar.xz` and `../std-slice5-signals2.aarch64.tar.xz`.
 
+Slice 5's remaining non-timer old programs (`clone3exithandled`, `cloneexithandled`, `futexforkwakegroups`, `futexwaiterstates`, `shmnestedfork`, `waitidspec`, from `old`) live in `../std-slice5-rest.x86_64.tar.xz` and `../std-slice5-rest.aarch64.tar.xz`. What we changed:
+
+- **No sleeps or `ENOSYS` excuses:** `clone3exithandled` and `cloneexithandled` block `SIGCHLD` and wait in `sigsuspend` instead of polling with `usleep`, and fail if `clone3` or `clone` returns an error. `shmnestedfork` and `waitidspec` use pipes and `until_it_sleeps` instead of `usleep`. `futexwaiterstates` and `futexforkwakegroups` record thread IDs via `gettid`, exit on `futex` `ENOSYS`, and yield instead of sleeping.
+
 Slice 5's `alarmretval` and `sigtimedwaitintr` programs (from `old`) live in `../std-slice5-timers.x86_64.tar.xz` and `../std-slice5-timers.aarch64.tar.xz`. What we changed:
 
 - **`sigtimedwaitintr` waits on `/proc/<pid>/syscall` instead of fixed `usleep` delays**, waits without a timeout when expecting a signal, and checks that the bounded timeouts actually waited their full duration.

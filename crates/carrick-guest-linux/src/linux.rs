@@ -21,7 +21,7 @@ use crate::{
 use carrick_arch::{Arch, UserFault, UserRegs};
 use carrick_files::{MountError, Name, Writable};
 use carrick_kernel::{lookout::Lookouts, *};
-use carrick_linux_abi::{Errno, Features, ItsMemory, LINUX, Payload, Status, ThreadName};
+use carrick_linux_abi::{Errno, Features, ItsMemory, LINUX, Payload, Signal, Status, ThreadName};
 use carrick_mem::{Bytes, Pool, Pooled, Ref, Sys, TakeError, as_dyn};
 use carrick_sync::{Alerts, At, Drain, Top};
 use carrick_wire::{Doing, End, PersonalityName, StartError, must, wrong};
@@ -268,7 +268,11 @@ where
         root: Node<S>,
         family: Ref<crate::family::Family<S>>,
     ) -> Result<Ref<Mounts<S>>, StartError> {
-        let proc_tree = Ref::new(at, &self.procs, Proc::new(family))?;
+        let proc_tree = Ref::new(
+            at,
+            &self.procs,
+            Proc::new(family, <S::A as Arch>::Regs::STOPPED_IN_A_CALL),
+        )?;
         let mut mounts = Mounts::new(root, Writable::No);
         let root_place = mounts.root();
         let proc_name = must(Name::new(b"proc").ok(), "proc is a valid name");
@@ -598,9 +602,19 @@ impl<S: Sys> ProcessRole<S> for LinuxProcess<S> {
             leaves(last)
         }
     }
-    #[expect(clippy::todo, reason = "slice 5: signals")]
-    fn ask(&self, _: &mut At<'_, Top>, _: Ask) {
-        todo!("slice 5: SIGINT and SIGTERM")
+    /// As if somebody outside of its container had called `kill`. The program is process 1 there, so without a handler nothing happens:
+    /// pid_namespaces(7).
+    fn ask(&self, at: &mut At<'_, Top>, what: Ask) {
+        if wrong!(NobodyHearsWhoAsks) {
+            return;
+        }
+        self.family.member.is_asked(
+            at,
+            match what {
+                Ask::Interrupt => Signal::SIGINT,
+                Ask::Finish => Signal::SIGTERM,
+            },
+        )
     }
     fn oom_weight(&self) -> u8 {
         1

@@ -4,13 +4,13 @@
 //! model `families` in `carrick-kernel` can run this very file beside Linux's own family, by its path. Whatever this takes from
 //! its own crate comes through the first `use`, and the model has something there that goes by the same name.
 use super::{
-    Member, Remains, fewer_in_the_model, tests_beside,
+    Member, ProcSyscall, Remains, fewer_in_the_model, tests_beside,
     told::{self, Ear},
     wrong,
 };
 use carrick_arch::Ticks;
 use carrick_kernel::{
-    AllStand, CpuSet, Halt, Kernel, Kill, Moment, Moved, Process, Stood, Thread, WaitingIn, Was,
+    AllStand, CpuSet, Halt, Kernel, Kill, Moment, Moved, Process, Stood, Thread, Was,
 };
 use carrick_linux_abi::{
     AtItsParentsEnd, ChildDid, ChildNews, Does, Interval, Limit, MaskChange, Pid, SaidInfo,
@@ -610,7 +610,10 @@ impl<'a, S: Sys> ForThread<'a, S> {
 #[derive(Clone, Copy)]
 pub(crate) enum LiveState {
     Running,
+    /// A signal can end its sleep.
     Sleeping,
+    /// Only a kill can, or nothing but what it waits for.
+    SleepingDeep,
     Stopped,
 }
 /// Snapshot of a live thread's name, wait state, and process thread count for `/proc/.../stat`.
@@ -653,7 +656,7 @@ pub(crate) struct ThreadStatus {
 pub(crate) enum TakenInfo {
     Sent {
         code: SigCode,
-        pid: Pid,
+        pid: Option<Pid>,
         user: Uid,
     },
     /// What a child did. That is SIGCHLD, or what its `clone` has asked for.
@@ -676,6 +679,8 @@ pub(crate) enum Sender {
     Process(Pid),
     /// `tkill` or `tgkill`.
     ToOneThread(Pid),
+    /// Whoever has started the container. No process in it has that number, so it's 0: `programs/asked.rs`.
+    Outside,
     /// The kernel itself, because a time has come. No number comes with it *(record: `getitimer-alarm`)*.
     ATimer,
     /// What this child did: it has ended, stands still, or goes on.
@@ -693,10 +698,11 @@ impl From<Sender> for TakenInfo {
             user: Uid(0),
         };
         match sender {
-            _ if wrong!(EverybodyIsProcessOne) => sent(SigCode::USER, Pid::FIRST),
-            Sender::ToOneThread(pid) if wrong!(ATgkillIsAKill) => sent(SigCode::USER, pid),
-            Sender::Process(pid) => sent(SigCode::USER, pid),
-            Sender::ToOneThread(pid) => sent(SigCode::TKILL, pid),
+            _ if wrong!(EverybodyIsProcessOne) => sent(SigCode::USER, Some(Pid::FIRST)),
+            Sender::ToOneThread(pid) if wrong!(ATgkillIsAKill) => sent(SigCode::USER, Some(pid)),
+            Sender::Process(pid) => sent(SigCode::USER, Some(pid)),
+            Sender::ToOneThread(pid) => sent(SigCode::TKILL, Some(pid)),
+            Sender::Outside => sent(SigCode::USER, None),
             // Its numbers would lie where a fault has its address, and all are 0.
             Sender::ATimer | Sender::TheKernel => TakenInfo::Fault {
                 code: SigCode::KERNEL,
@@ -2812,11 +2818,16 @@ impl<S: Sys> OfProcess<S> {
         let stood = all.halt.has_counted(&one.stood) || wrong!(ProcToldToStopShowsTAlready);
         let stopped = all.halt.is_on() && stood && !wrong!(ProcStoppedShowsAsSleeping);
         if stopped {
-            LiveState::Stopped
-        } else if one.runs.as_ref().is_some_and(|thread| thread.is_waiting()) {
-            LiveState::Sleeping
-        } else {
-            LiveState::Running
+            return LiveState::Stopped;
+        }
+        // Whoever began the wait has said what ends it.
+        let hears = one.runs.as_ref().and_then(|it| it.hears_in_its_wait());
+        match hears {
+            None => LiveState::Running,
+            Some(alerts) if alerts.has(SIGNAL) || wrong!(ProcEachSleepIsLight) => {
+                LiveState::Sleeping
+            }
+            Some(_) => LiveState::SleepingDeep,
         }
     }
     /// Read-only snapshot of a live thread for `/proc/.../stat`. Never wakes, stops, or waits.
@@ -2839,16 +2850,24 @@ impl<S: Sys> OfProcess<S> {
     }
     /// Read-only snapshot of a live thread for `/proc/.../syscall`. Never wakes, stops, or waits.
     ///
-    /// Returns `None` if `nth` has already exited, `Some(None)` if it is running, or
-    /// `Some(Some(waiting_in))` if it is currently parked in a wait.
+    /// Returns `None` if `nth` has already exited. A thread stands from the hold in which it was counted, and that is before its parent hears
+    /// of the stop. It never runs behind that, as on Linux *(record: `proc_syscall-stopped`)*. Only one that has been killed does.
     pub(crate) fn proc_thread_syscall<H: Level>(
         &self,
         at: &mut At<'_, H>,
         nth: Nth,
-    ) -> Option<Option<WaitingIn>> {
+    ) -> Option<ProcSyscall> {
         self.all.with(at, |all, _| {
             let one = all.each.get(&nth)?;
-            Some(one.runs.as_ref().and_then(|thread| thread.waiting_in()))
+            let stands = all.halt.has_counted(&one.stood) && !wrong!(OnlyWhoeverSleepsShowsWhere);
+            let its = one.runs.as_ref().and_then(|thread| {
+                if stands {
+                    thread.stands_in().map(ProcSyscall::Stands)
+                } else {
+                    thread.waiting_in().map(ProcSyscall::Waiting)
+                }
+            });
+            Some(its.unwrap_or(ProcSyscall::Running))
         })
     }
     /// Whether `nth` is still a live thread in this process.

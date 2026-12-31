@@ -169,6 +169,8 @@ pub(crate) enum InAStop {
     GoesOn,
     /// The call is made again, with what was left as its process began to stand. In between the thread holds back what it did before the call.
     StandsStill,
+    /// The call is over, and answers EINTR once the process goes on, whatever has come by then *(record: `epollstopcont`)*.
+    Ends,
 }
 impl Waits {
     pub(crate) fn from_now<S: Sys>(
@@ -533,7 +535,8 @@ pub(crate) fn rests<S: Sys>(
         {
             (BehindAStop::IsMadeAgain, None)
         }
-        (InAStop::StandsStill | InAStop::GoesOn, _) => (BehindAStop::GoesOn, None),
+        (InAStop::Ends, _) if !wrong!(AStopEndsNoWaitForASet) => (BehindAStop::IsMadeAgain, None),
+        (InAStop::StandsStill | InAStop::GoesOn | InAStop::Ends, _) => (BehindAStop::GoesOn, None),
     };
     // The thread stands only after this.
     let mut left = None;
@@ -561,6 +564,7 @@ pub(crate) fn rests<S: Sys>(
     let why = match slept {
         Ok(slept) => return Ok(slept),
         Err(OrStood::Early(why)) => why,
+        Err(OrStood::Stood) if how_long.in_a_stop == InAStop::Ends => Errno::EINTR.into(),
         Err(OrStood::Stood) => Early::Again,
     };
     how_long.was_left =

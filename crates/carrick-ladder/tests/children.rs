@@ -17,7 +17,7 @@ use carrick_ladder::{
     packed::ForCarrick,
     programs::{self, Case, TargetArch},
     rounds::{self, Cuts, Did, cut_of},
-    run::{ANSWERS, launch, launch_case, launch_timed, status, watched},
+    run::{ANSWERS, beside_the_code, launch, launch_case, launch_timed, status, watched},
     times::MEMORY,
     toy::{InUse, WAS_APART},
 };
@@ -53,7 +53,9 @@ fn alone_for(limit: HangLimit, test: impl FnOnce() + Send + 'static) {
 }
 fn machine(cpus: u32, memory: u64) -> Machine {
     let kernel = System::from_kernel_file(KERNEL.clone());
-    let machine = Machine::builder(kernel).cpus(cpus).memory(memory);
+    let machine = Machine::builder(kernel)
+        .cpus(cpus)
+        .memory(beside_the_code(memory));
     watched(machine.start(LIMIT.time() / 2).expect("a machine"))
 }
 /// Nothing is left of its programs, or the kernel doesn't halt with `DONE`, and then this fails.
@@ -2408,6 +2410,39 @@ fn a_pipe_costs_exactly_this() {
                     "{name}: Alarm={alarms} should stay well below Switch={switches}"
                 );
             }
+        }
+    })
+}
+/// The same if the other process waits for its byte at an epoll set. One of what is in there has something, and nobody asks the others: with 10 and
+/// with 1,000 it costs exactly the same.
+#[test]
+fn an_event_costs_exactly_this() {
+    let cost = [
+        // As for a pipe alone, and the other process also waits at the set: one more call, which copies one event out.
+        (Count::Call, 5),
+        (Count::Copy, 5),
+        (Count::FrameOut, 2),
+        (Count::FrameBack, 2),
+        (Count::Fault, 0),
+        (Count::Flush, 0),
+        (Count::RightBack, 0),
+        (Count::PageCopied, 0),
+        (Count::ListCopied, 0),
+        (Count::StackOut, 0),
+        (Count::StackBack, 0),
+    ];
+    const TURNS: Turns = Turns {
+        alone: 2,
+        // Whoever is woken at the set may find that the writer isn't quite done with the pipe, as at the pipe itself.
+        most: 2 * SLEEPS_FOR_A_BYTE,
+        once: 3,
+    };
+    alone(move || {
+        for (cpus, watched) in [(1, 10), (1, 1_000), (2, 10), (2, 1_000)] {
+            let rounds = Rounds::of(cpus, "epoll", &[watched], rounds::OF_A_PIPE, |_| ONE_FORK);
+            let name = format!("epoll with {watched} on {cpus} CPUs");
+            rounds.each_cost(&name, &cost);
+            rounds.on(cpus, &name, TURNS)
         }
     })
 }

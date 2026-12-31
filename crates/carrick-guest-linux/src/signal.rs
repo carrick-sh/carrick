@@ -9,7 +9,7 @@
 //! Each declaration has its call's arguments in the order of its man page.
 use crate::{
     CpuOf, Fits, LengthOf, LinuxRegs, Place, PlaceOrNull, RoomFor, arguments,
-    family::{HasStood, Look, Member, Remains},
+    family::{HasStood, Look, Member, ProcSyscall, Remains},
     fewer_in_the_model,
     linux::{Early, LinuxThread},
     tests_beside,
@@ -201,7 +201,7 @@ pub(crate) fn waits<S: Sys, T>(
 pub(crate) enum BehindAStop {
     /// It waits on.
     GoesOn,
-    /// It ends there with [`OrStood::Stood`], because its caller has something to do before it's made again.
+    /// It ends there with [`OrStood::Stood`], because its caller has something to do before it's made again, or before it's over.
     IsMadeAgain,
 }
 /// Why a wait has ended without what it waited for.
