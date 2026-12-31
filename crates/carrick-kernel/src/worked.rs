@@ -265,9 +265,9 @@ pub(crate) struct Account {
     /// What was last said. The program's share is read beside the thread that changes it, so it may be off by a moment. And the CPU
     /// that asked last may be ahead of the one that asks now. This keeps either half from going back.
     shown: Cell<Usage>,
-    /// Its last thread has said what the process has used, and nothing counts after that. So its clock stands still from there on, and never
-    /// shows more than its parent hears.
-    closed: Cell<Option<Usage>>,
+    /// Its last thread has said what the process has used, and nothing counts after that. That is what was last said. So its clock stands still
+    /// from there on, and never shows more than its parent hears.
+    is_closed: Cell<bool>,
     /// Where its threads run just now.
     on: Cell<CpuSet>,
     /// When somebody wants to hear how much it has used.
@@ -283,7 +283,7 @@ impl Account {
             faults: Cell::new(HowOften::NEVER),
             switches: Cell::new(Switches::NONE),
             shown: Cell::new(Usage::NOTHING),
-            closed: Cell::new(None),
+            is_closed: Cell::new(false),
             on: Cell::new(CpuSet::EMPTY),
             goals: Goals::none(),
         }
@@ -297,8 +297,8 @@ impl Account {
         runs: impl Iterator<Item = &'s Worked>,
         clock: impl Fn() -> Ticks,
     ) -> Usage {
-        if let Some(last) = self.closed.get() {
-            return last;
+        if self.is_closed.get() {
+            return self.shown.get();
         }
         let (mut all, mut program) = (self.all.get(), self.program.get());
         let mut faults = self.faults.get();
@@ -326,7 +326,8 @@ impl Account {
     /// It has used so much, and no more from now on.
     pub(crate) fn closes(&self, last: Usage) {
         if !wrong!(AClockGoesOnAfterTheLastCount) {
-            self.closed.set(Some(last))
+            self.shown.set(last);
+            self.is_closed.set(true)
         }
     }
     /// One of its threads has left a CPU, and this is what it did there.
