@@ -73,16 +73,26 @@ fn a_turn_isnt_over_before_the_program_has_begun() {
 fn a_slow_way_out_is_no_turn() {
     everybody_begins("turns::a_slow_way_out_is_no_turn", 400, 140)
 }
-/// The first thread's time comes before the second one has got on, so it waits. It's next once the other one has made a `call`, or has run for as long
-/// as the first look at the clock says. Nobody waits for the end of a slice.
-fn waits_no_longer(test: &'static str, call: bool) {
+/// How a thread gets on.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum By {
+    Time,
+    ACall,
+    APageFault,
+}
+/// The first thread's time comes before the second one has got on, so it waits. It's next once the other one has made a call or a page fault, or has run
+/// for as long as the first look at the clock says. Nobody waits for the end of a slice.
+fn waits_no_longer(test: &'static str, by: By) {
     const THEIRS: [u64; 2] = [FIRST, SECOND];
     const OURS: u64 = THIRD;
     let mut all = Family::new();
     let second = all.here();
     all.comes_to(THEIRS[0]);
-    if call {
-        all.is_told(GETPID, 1)
+    match by {
+        By::Time => (),
+        By::ACall => all.is_told(GETPID, 1),
+        // Nobody has been there yet.
+        By::APageFault => all.0.push(Step::Store(FAR + PAGE as u64, 1)),
     }
     all.comes_to(THEIRS[1]);
     all.leaves();
@@ -107,7 +117,7 @@ fn waits_no_longer(test: &'static str, call: bool) {
         host.let_go(FIFTH);
         slow.serve(&mut host, |_, _| ());
         only_one_is_at(&host, THEIRS[0]);
-        if !call {
+        if by == By::Time {
             host.time_passes(Ticks(400 * MICROSECOND));
             assert_eq!(
                 host.ring_due(),
@@ -134,11 +144,45 @@ fn waits_no_longer(test: &'static str, call: bool) {
 }
 #[test]
 fn whoever_waits_has_the_next_turn() {
-    waits_no_longer("turns::whoever_waits_has_the_next_turn", false)
+    waits_no_longer("turns::whoever_waits_has_the_next_turn", By::Time)
 }
 #[test]
 fn a_call_lets_in_whoever_waits() {
-    waits_no_longer("turns::a_call_lets_in_whoever_waits", true)
+    waits_no_longer("turns::a_call_lets_in_whoever_waits", By::ACall)
+}
+#[test]
+fn a_page_fault_lets_in_whoever_waits() {
+    waits_no_longer("turns::a_page_fault_lets_in_whoever_waits", By::APageFault)
+}
+/// The way out takes so long that the first four looks at the clock come on that way: they are 100, 200, 400 and 800 us apart, and it takes 900. The
+/// next look would be after the way out, and the program would begin. But the slice is over before that, 3 ms after somebody has come.
+#[test]
+fn a_slice_ends_a_turn_in_which_nothing_happens() {
+    let mut all = Family::new();
+    let second = all.here();
+    all.is_told(GETPID, 1);
+    all.leaves();
+    let begins = all.here();
+    all.puts(&[0, SLEEPS]);
+    all.adds(second, 2, NUMBER);
+    all.does([super::sleeping::NANOSLEEP, TAKES.into(), 0]);
+    all.ends();
+    alone(
+        "turns::a_slice_ends_a_turn_in_which_nothing_happens",
+        move || {
+            let (mut host, mut slow) = (linux_then(1), Slow::new(PAGE));
+            host.the_way_out_takes(Ticks(900 * MICROSECOND));
+            launch_linux(&mut host, 1, [0; 3], &program(&all.0, begins.0));
+            slow.serve(&mut host, |_, _| ());
+            assert_eq!(slow.news.last(), Some(&(1, EXITED)));
+            assert_eq!(
+                host.counts()[Count::SliceEnd as usize],
+                1,
+                "nobody ends the turn"
+            );
+            stop(host)
+        },
+    )
 }
 /// The first thread sleeps for 140 µs, the second one for 160 µs, and the third one computes. The first one's time comes while the third one is on its
 /// way to its program, so it waits for the brake. The second one's time is before that, and the alarm rings for it.

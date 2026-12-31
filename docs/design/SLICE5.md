@@ -45,6 +45,7 @@ So the program is this: **`stress SEED ROUNDS THREADS`**, one static Rust file l
 | **N8** | `clone` in one thread as another calls `execve` or `exit_group` |
 | **N9** | A process number is used again between a look and a `kill`. No program can make that happen soon enough: there are 4,194,303 numbers. So the kernel's own test does it, `a_kill_never_reaches_whoever_has_the_number_next`. A pidfd is row 31 |
 | **N12** | `close` beside `poll` and `epoll_wait` on the same descriptor, here with pipes |
+| **N13** | Four equal threads share one CPU and only give up their turns, and a fifth sleeps there for 5 to 50 us again and again. Wrong if one of them gets nowhere while the others go on. It isn't in `lessons.md`: the slice itself has found it |
 
 Not in it: N6 (memory after N and 2N rounds), because the runner checks that around the whole program; N10, which needs a terminal (slice 7); N11, and sockets in S6, S8 and N12 (slice 8).
 
@@ -188,7 +189,7 @@ The other programs of the list were left out on purpose, and #4692 says why. The
 | `whose`, `stops`, `ticks`, `polls`, `epolls` | 5.3, 5.5 to 5.8 | Mostly in the ladder as records without a slice that needs them yet: `several_signals threads`, `stop_threads`, `stops_and_conts`, `orphaned_group`, `epoll_numbers`, the timers. **Whoever builds a piece looks there first,** and adds only what is missing |
 | `faults` | 5.2 | In the ladder: `faults`, `faults-instructions`, `faults-order`, `faults-at-once` |
 | `queues` | 5.4 | In the ladder, with `RLIMIT_SIGPENDING` 0 |
-| `stress` | 5.12 | There, with S1, S2, S3 without timers, `epoll` and `rt_sigtimedwait`, S5, S6, S7, S8, S9, N8, and N12 with `poll`. The others wait for their pieces |
+| `stress` | 5.12 | There, with S1, S2, S3 without timers, `epoll` and `rt_sigtimedwait`, S5, S6, S7, S8, S9, N8, N12 with `poll`, and N13. The others wait for their pieces |
 | `to_and_fro` | 5.12 | Not there: two processes send each other a signal, each with a handler. The timed row |
 
 - **`queues` sets the limit inside a user namespace of its own.** Without one, the limit counts what the same user has waiting elsewhere.
@@ -1238,7 +1239,7 @@ Other `/proc` files opened by probes outside 5.10's current scope (no code here)
 
 **Exact counts,** beside slice 2's: a signal with a handler to a waiting thread: 1 wake, and the calls, faults and copies of `to_and_fro`; `poll` on something ready: no request, no wake; an event in a set with 10 and with 1,000 watched ones: the same numbers (`an_event_costs_exactly_this`); a timerfd that nobody reads: one interrupt. Whoever measures first writes the number into `DESIGN.md`.
 
-**Timed:** how many rounds of the stress in a minute, and `to_and_fro`, each at most twice Docker's time, and nothing over four times. **`bytes-8-alone`, `shells-8` and `reads-8`** with 8 CPUs are each under four times: that is #5401's, and is measured again when the slice ends. Go's allocation benchmark is here too, because Go's runtime ends itself without `epoll_create1`. It is static, and interrupts its own threads with signals, so it's a good first program from outside for 5.3 and 5.7. On arm64 it needs the page for the way back, which is there.
+**Timed:** how many rounds of the stress in a minute, and `to_and_fro`, each at most twice Docker's time. Whatever takes over four times gets an issue with its number, and doesn't keep the slice open. **`bytes-8-alone`, `shells-8` and `reads-8`** with 8 CPUs are each under four times: that is #5401's, and is measured again when the slice ends. Go's allocation benchmark is here too, because Go's runtime ends itself without `epoll_create1`. It is static, and interrupts its own threads with signals, so it's a good first program from outside for 5.3 and 5.7. On arm64 it needs the page for the way back, which is there.
 
 ## 4. What must be decided or measured first
 
@@ -1397,7 +1398,7 @@ The list of #5400, which is fixed. The slice closes when
 - the stress runs 30 minutes on KVM and on a Mac, with twice as many threads as CPUs, and no failure is unexplained,
 - the slice's programs agree with their records, with an `UnknownCall` count of 0,
 - the matrix of stops, `killpgz`, and the fork storm under a 1 ms timer pass,
-- `bytes-8-alone`, `shells-8` and `reads-8` each take less than four times Docker's time with 8 CPUs, and nothing else takes more,
+- `bytes-8-alone`, `shells-8` and `reads-8` each take less than four times Docker's time with 8 CPUs, and whatever else takes more has an issue with its number (owner, 2026-12-31),
 - the exact counts hold, and an event costs the same with 10 and with 1,000 watched descriptors,
 - the models hold in every order that they try, and each planted mistake is found by the test that it names,
 - no `todo!` names a piece of this slice,

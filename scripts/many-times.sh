@@ -5,7 +5,7 @@
 # only most of the time is red a few hours later, in somebody else's change (#5744, #5745). So whoever brings one, or changes one, runs it
 # often before that. `many-times.yml` does it on the soft arm64 CPU, and this script on the machine that you have.
 #
-# A round is what `cases_that_run_already` does with this one case, on each number of CPUs that its facts name. It goes on after a red
+# A round is what its own test does with this one case, on each number of CPUs that the test takes for it. It goes on after a red
 # round, says how many were red, and shows the first of each program. It never runs a round again to get it green.
 #
 #   CARRICK_ROUNDS   how many rounds for each program: 50
@@ -23,12 +23,31 @@ read -ra names <<< "$*"
 for name in "${names[@]}"; do
     [[ $name =~ ^[A-Za-z0-9_-]+$ ]] || { echo "this is no name of a program: $name" >&2; exit 2; }
 done
+# The tests that take one case. Each program belongs to one of them.
+tests=("slice3 cases_that_run_already_a_m" "slice3 cases_that_run_already_n_z" "children programs_from_the_manuals" "children programs_that_only_need_children")
+round_of() { CARRICK_ALONE=yes CARRICK_CASE=$1 cargo test --quiet --locked -p carrick-ladder --test "$2" -- --exact "$3"; }
+# A round of this case. The first one finds its test, and a file keeps it, because the bash of a Mac has no named arrays. Any other test
+# says that it has no such case, before it starts a machine.
 one() {
-    local half=cases_that_run_already_a_m
-    [[ $1 < n ]] || half=cases_that_run_already_n_z
-    CARRICK_ALONE=yes CARRICK_CASE=$1 cargo test --quiet --locked -p carrick-ladder --test slice3 -- --exact "$half"
+    local name=$1 each test
+    if [ -e "$said/test.$name" ]; then
+        read -ra test < "$said/test.$name"
+        round_of "$name" "${test[@]}"
+        return
+    fi
+    for each in "${tests[@]}"; do
+        read -ra test <<< "$each"
+        round_of "$name" "${test[@]}" > "$said/first" 2>&1
+        local ended=$?
+        grep -q "this test has no such case" "$said/first" && continue
+        echo "$each" > "$said/test.$name"
+        cat "$said/first"
+        return "$ended"
+    done
+    echo "none of these tests has this case: ${tests[*]}"
+    return 1
 }
-cargo test --locked -p carrick-ladder --test slice3 --no-run || exit 1
+cargo test --locked -p carrick-ladder --test slice3 --test children --no-run || exit 1
 SECONDS=0
 
 said=$(mktemp -d)
@@ -55,7 +74,7 @@ for ((round = 1; round <= rounds; round++)); do
     done
 done
 for name in "${names[@]}"; do
-    red=$(cat "$said/red.$name" 2> /dev/null | wc -l) green=$(grep -cx -e "$name" "$said/green" 2> /dev/null)
+    red=$(cat "$said/red.$name" 2> /dev/null | grep -c "") green=$(grep -cx -e "$name" "$said/green" 2> /dev/null)
     line="$name: $red of $((red + green)) rounds were red, beside $busy busy processes"
     ((red + green == rounds)) || { bad=1; line+=". NOT ALL: $rounds were asked for, and $seconds seconds were over"; }
     ((red == 0 && red + green > 0)) || bad=1
