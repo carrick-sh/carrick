@@ -20,6 +20,8 @@ carrick_wire::mistakes! {
     ACpuTakesAThreadWithoutItsGoal => ["carrick-ladder work::one_that_begins_a_turn_finds_the_goal" says "it never rings"];
     /// Somebody waits until a process has used so much, and the check of an idle machine doesn't hear of it.
     NobodyShowsWhoWaitsForWork => ["carrick-ladder work::a_timer_by_work_is_no_hope" says "objects wait that nobody shows"];
+    /// A process waits at both of its gates, and its CPU looks only when the later time comes.
+    TheLaterOfTwoGoalsCounts => ["carrick-kernel bells::tests::the_first_of_two_goals_counts" says "goals 100 and 300"];
     /// Two ask at one moment, and the later time is the last word.
     TheLastGoalCounts => [
         "carrick-kernel model::bells::many::two_ask_at_once" says "the goal is later than the first time",

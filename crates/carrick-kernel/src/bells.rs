@@ -120,7 +120,11 @@ impl RunQueue {
             let Ticks(goal) = account.goals.at(*of)?;
             Some(goal.saturating_sub(*used))
         });
-        let left = left.min()?;
+        let left = if wrong!(TheLaterOfTwoGoalsCounts) {
+            left.max()?
+        } else {
+            left.min()?
+        };
         let share = left.checked_div(cpus).unwrap_or(left);
         let least = if wrong!(AShortRestIsRoundedUp) {
             least.0
@@ -273,6 +277,26 @@ mod tests {
             used - 100
         );
         assert_eq!(looks, 2, "that's how often it looks: at 50, and at 51")
+    }
+    /// A process has a goal at each gate, and works alone. Its CPU looks when the first of the two comes, whichever that is.
+    #[test]
+    fn the_first_of_two_goals_counts() {
+        for (all, program) in [(100, 300), (300, 100)] {
+            let account = for_ever(Account::new());
+            let mut queue = RunQueue::new(1);
+            let clock = || Ticks(0);
+            let (seat, share) = (for_ever(Seat::saved(1)), for_ever(Share::new()));
+            // SAFETY: both stay for ever.
+            unsafe { seat.worked().is_for(account, share) };
+            // SAFETY: there are no CPUs here, and it stays for ever.
+            unsafe { queue.put_at(seat.into(), Joins::AtTheEnd, clock) };
+            queue.take(CpuId(0), clock());
+            for (of, goal) in [(WhichWork::All, all), (WhichWork::Program, program)] {
+                queue.sets_goal(account, of, AskFor(Ticks(goal)));
+            }
+            let look = queue.looks(account, Ticks(1), clock);
+            assert_eq!(look.again, Some(Ticks(100)), "goals {all} and {program}")
+        }
     }
     /// A program works in short turns, and sleeps in between. 80 of 100 are used, and nobody looks more often than every 50. It has its time in the
     /// middle of its next turn all the same: a program that asks where it works would else hear of the end of each sleep, and of nothing else.
