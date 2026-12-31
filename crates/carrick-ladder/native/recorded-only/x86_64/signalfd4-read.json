@@ -1,7 +1,7 @@
 {
   "program": "signalfd4",
   "arch": "x86_64",
-  "program_sha256": "2694dc39ee75494078a1a250dfe6a14a4df3ea3339423b2a5330e5eed1ac12a4",
+  "program_sha256": "502a4b98563ad1b0d5d49b9786801314fbe5a6bae1602bb6d030bb8088266541",
   "args": [
     "read"
   ],
@@ -21,7 +21,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "9b18fb4b78a55f8c4be12c4ab76ec6f990b70645c717b9669c11ac417e2ae987",
+    "by_sha256": "1c1c02b110a24bcdf9c1bdb8e7e14258ccad281ee2cf09600f3a46f958f0b4a3",
     "noticed": [
       0,
       1,

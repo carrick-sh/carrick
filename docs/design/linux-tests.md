@@ -145,7 +145,7 @@ Every program also makes the calls with which a static program in Rust begins, a
 | `accounting` | later | `close`, `fcntl`, `fstat`, `getrusage`, `open`, `read`, `times` | `/proc/<pid>/statm`, `/proc/<pid>/status` | yes, exit [0] | — | — | keep | — |
 | `adjtimexmodel` | later | `adjtimex`, `clock_adjtime` | — | yes, exit [0] | — | — | keep | — |
 | `adjtimexstate` | later | `adjtimex`, `clock_adjtime` | — | yes, exit [0] | — | — | keep | — |
-| `alarmretval` | 5 | `setitimer` | — | yes, exit [0] | — | — | keep | Uncovered; needs `alarm`/`setitimer` (piece 5.8). |
+| `alarmretval` | 5 | `setitimer` | — | yes, exit [0] | — | — | keep | Brought in by #5738 (`alarmretval`, `std-slice5-timers`, `Due::AlreadyIn(Slice(5))`). |
 | `aliassize` | 6 | `close`, `ftruncate`, `msync`, `open`, `pread64` | — | yes, exit [0] | — | — | keep | — |
 | `altstacktid` | 4 | `clone`, `futex` | — | yes, exit [0] | — | multi-thread | keep | — |
 | `archiveflagmatrix` | 6 | `close`, `fchmodat2`, `fcntl`, `fgetxattr`, `flistxattr`, `fremovexattr`, `fsetxattr`, `fstat`, `fstatfs`, `getdents64`, `getpid`, `linkat`, `lseek`, `lsetxattr`, `lstat`, `mkdir`, `mknod`, `mknodat`, `open`, `openat`, `statfs`, `symlink`, `unlinkat`, `utimensat` | — | yes, exit [0] | — | — | keep | — |
@@ -182,11 +182,11 @@ Every program also makes the calls with which a static program in Rust begins, a
 | `clocknanosleepcpu` | 4 | `clock_nanosleep` | — | yes, exit [0] | — | — | leave | Written anew from the manual pages: `clock_nanosleep` in `crates/carrick-ladder/programs`. |
 | `clocksettimevdso` | later | `clock_gettime`, `clock_settime`, `fork`, `wait4` | — | yes, exit [0] | yes, exit [0] | dynamic libc (vDSO) | keep | — |
 | `clone3args` | 4 | `clone3`, `wait4` | — | yes, exit [0] | — | multi-thread | leave | Written anew from the manual pages: `clone3` in `crates/carrick-ladder/programs`. |
-| `clone3exithandled` | 5 | `clone3`, `nanosleep`, `rt_sigreturn`, `wait4` | — | yes, exit [0] | — | — | keep | Uncovered for `SIGCHLD` handler running before `wait4` after `clone3` (and repeating many times in a row); `rt_sigaction-children` covers `fork`. |
+| `clone3exithandled` | 5 | `clone3`, `nanosleep`, `rt_sigreturn`, `wait4` | — | yes, exit [0] | — | — | keep | Brought in by #5716 (`clone3exithandled`, `std-slice5-rest`, `Due::AlreadyIn(Slice(5))`). |
 | `clone3pidfdsig` | 5 | `clone3`, `close`, `pidfd_send_signal`, `pipe`, `read`, `rt_sigreturn`, `wait4` | — | yes, exit [0] | — | — | keep | — |
 | `clone3signalflight` | 5 | `clone3`, `close`, `nanosleep`, `pidfd_send_signal`, `pipe`, `read`, `rt_sigreturn`, `wait4` | — | yes, exit [0] | — | — | keep | — |
 | `clonebasic` | 4 | `clone`, `wait4` | — | yes, exit [0] | — | multi-thread | leave | Written anew from the manual pages: `clone` in `crates/carrick-ladder/programs`. |
-| `cloneexithandled` | 5 | `clone`, `nanosleep`, `rt_sigreturn`, `wait4` | — | yes, exit [0] | — | — | keep | Covered for `SIGCHLD` handler running before `wait4` after `fork` by `rt_sigaction-children` (`rt_sigaction.rs`); uncovered for repeating many times in a row. |
+| `cloneexithandled` | 5 | `clone`, `nanosleep`, `rt_sigreturn`, `wait4` | — | yes, exit [0] | — | — | keep | Brought in by #5716 (`cloneexithandled`, `std-slice5-rest`, `Due::AlreadyIn(Slice(5))`). |
 | `cloneexitsig` | 5 | `clone`, `rt_sigtimedwait`, `wait4` | — | yes, exit [0] | — | — | keep | — |
 | `clonefilesexec` | 6 | `clock_gettime`, `clone`, `close`, `fcntl`, `mkdir`, `open`, `pipe`, `read`, `unlink`, `wait4` | — | yes, exit [0] | — | — | keep | — |
 | `clonefileshare` | 6 | `clock_gettime`, `clone`, `close`, `fcntl`, `mkdir`, `open`, `pipe`, `read`, `unlink`, `wait4` | — | yes, exit [0] | — | — | keep | — |
@@ -300,11 +300,11 @@ Every program also makes the calls with which a static program in Rust begins, a
 | `fsmeta` | 6 | `access`, `chdir`, `chmod`, `close`, `fcntl`, `getcwd`, `lstat`, `mkdir`, `open`, `readlink`, `rename`, `stat`, `symlink`, `unlink` | — | yes, exit [0] | — | — | keep | — |
 | `fstatatflags` | 6 | `close`, `mkdir`, `newfstatat`, `open`, `stat` | — | yes, exit [0] | — | — | keep | — |
 | `fsx` | 7 | `chdir`, `close`, `faccessat2`, `fadvise64`, `fallocate`, `fdatasync`, `fstat`, `fstatfs`, `fsync`, `getcwd`, `getxattr`, `listxattr`, `mknod`, `mknodat`, `open`, `readlinkat`, `removexattr`, `setxattr`, `stat`, `statfs`, `sync`, `syncfs`, `utimensat` | `/proc/<pid>/exe` | yes, exit [0] | — | — | keep | — |
-| `futexcheckpointexit` | 5 | `close`, `fork`, `futex`, `kill`, `nanosleep`, `pipe`, `read`, `restart_syscall`, `rt_sigreturn`, `rt_sigsuspend`, `wait4` | — | yes, exit [0] | — | — | keep | Uncovered — parent sleeping in `FUTEX_WAIT` must keep sleeping when a child exits (nearest: `cut_short` sends `SIGURG` to a `FUTEX_WAIT` sleeper without a child exiting; `futex_ends` ends the sleeper; `futex-signals` sends `SIGUSR1`). |
+| `futexcheckpointexit` | 5 | `close`, `fork`, `futex`, `kill`, `nanosleep`, `pipe`, `read`, `restart_syscall`, `rt_sigreturn`, `rt_sigsuspend`, `wait4` | — | yes, exit [0] | — | — | keep | Brought in by #5631 (`futexcheckpointexit`, `crates/carrick-ladder/programs/futexcheckpointexit.rs`, `Due::AlreadyIn(Slice(5))`). |
 | `futexdeadline` | 4 | `clock_gettime`, `futex` | — | yes, exit [0] | — | — | keep | — |
 | `futexextra` | 4 | `clock_gettime`, `clock_nanosleep`, `clone`, `futex`, `gettid` | — | yes, exit [0] | — | multi-thread | leave | Written anew from the manual pages: `futex` in `crates/carrick-ladder/programs`. |
 | `futexforkrequeue` | 5 | `clock_gettime`, `clock_nanosleep`, `close`, `fork`, `futex`, `pipe`, `read`, `wait4` | — | yes, exit [0] | — | — | keep | Covered on main by `futex_requeue-processes` (`futex_requeue.rs`). |
-| `futexforkwakegroups` | 5 | `clock_gettime`, `clock_nanosleep`, `clone`, `close`, `fcntl`, `fork`, `fstat`, `futex`, `getdents64`, `getpid`, `open`, `read`, `wait4` | `/proc/<pid>/stat`, `/proc/<pid>/task`, `/proc/<pid>/task/<tid>/stat` | yes, exit [0] | — | multi-thread | keep | Partially covered on main by `futex-threads` (`futex.rs`, how many a wake reaches) and `futex-processes` (`futex.rs`, one sleeper at a time); uncovered for 55 sleepers with wakes for 1 to 10. |
+| `futexforkwakegroups` | 5 | `clock_gettime`, `clock_nanosleep`, `clone`, `close`, `fcntl`, `fork`, `fstat`, `futex`, `getdents64`, `getpid`, `open`, `read`, `wait4` | `/proc/<pid>/stat`, `/proc/<pid>/task`, `/proc/<pid>/task/<tid>/stat` | yes, exit [0] | — | multi-thread | keep | Brought in by #5716 (`futexforkwakegroups`, `std-slice5-rest`, `Due::AlreadyIn(Slice(5))`). |
 | `futexghost` | 6 | `close`, `fork`, `ftruncate`, `futex`, `mkdir`, `open`, `unlink`, `wait4` | — | yes, exit [0] | — | — | keep | — |
 | `futexpilock` | later | `futex`, `gettid` | — | yes, exit [0] | — | — | keep | Locks with FUTEX_LOCK_PI, FUTEX_TRYLOCK_PI and FUTEX_UNLOCK_PI. core.md refuses priority-inheritance futexes until after the first proof, so no slice brings them. The tool can't tell, because it doesn't look at which operation a futex call asks for. |
 | `futexpingpong` | 6 | `fork`, `ftruncate`, `futex`, `mkdir`, `open`, `wait4` | — | yes, exit [0] | — | — | keep | — |
@@ -314,7 +314,7 @@ Every program also makes the calls with which a static program in Rust begins, a
 | `futexshare` | 6 | `clock_gettime`, `clock_nanosleep`, `close`, `fork`, `ftruncate`, `futex`, `mkdir`, `open`, `pipe`, `read`, `unlink`, `wait4` | — | yes, exit [0] | — | — | keep | — |
 | `futexsharedalias` | 6 | `clock_gettime`, `clock_nanosleep`, `close`, `fork`, `ftruncate`, `futex`, `getpid`, `mkdir`, `open`, `pipe`, `read`, `restart_syscall`, `unlink`, `wait4` | — | yes, exit [0] | — | — | keep | — |
 | `futexsharedto` | 6 | `clock_gettime`, `ftruncate`, `futex`, `mkdir`, `open` | — | yes, exit [0] | — | — | keep | — |
-| `futexwaiterstates` | 5 | `clock_gettime`, `clock_nanosleep`, `clone`, `close`, `fcntl`, `fstat`, `futex`, `getpid`, `gettid`, `open`, `read` | `/proc/<pid>/task/<tid>/stat` | yes, exit [0] | — | multi-thread | keep | Covered for one sleeper on main by `proc_stat-threads` (`proc_stat.rs`) and `proc_syscall` (`proc_syscall.rs`); uncovered for many sleepers. |
+| `futexwaiterstates` | 5 | `clock_gettime`, `clock_nanosleep`, `clone`, `close`, `fcntl`, `fstat`, `futex`, `getpid`, `gettid`, `open`, `read` | `/proc/<pid>/task/<tid>/stat` | yes, exit [0] | — | multi-thread | keep | Brought in by #5716 (`futexwaiterstates`, `std-slice5-rest`, `Due::AlreadyIn(Slice(5))`). |
 | `futexwakecount` | 6 | `clock_gettime`, `clock_nanosleep`, `close`, `fork`, `ftruncate`, `futex`, `getpid`, `mkdir`, `open`, `restart_syscall`, `unlink`, `wait4` | — | yes, exit [0] | — | — | keep | — |
 | `futexwakeexact` | 4 | `fork`, `futex`, `nanosleep`, `wait4` | — | yes, exit [0] | — | — | leave | Written anew from the manual pages: `futex` in `crates/carrick-ladder/programs`. |
 | `getrandomflags` | 2 | `getrandom` | — | yes, exit [0] | — | — | leave | Written anew from the manual pages: `getrandom` in `crates/carrick-ladder/programs`. |
@@ -341,12 +341,12 @@ Every program also makes the calls with which a static program in Rust begins, a
 | `iovecedge` | 6 | `close`, `mkdir`, `open`, `unlink`, `writev` | — | yes, exit [0] | — | — | keep | — |
 | `ipv6recvhoplimit` | 8 | `bind`, `close`, `getsockname`, `recvmsg`, `sendto`, `setsockopt`, `socket` | — | yes, exit [0] | — | network | keep | — |
 | `ipv6sendhoplimit` | 8 | `bind`, `close`, `getsockname`, `recvmsg`, `sendmsg`, `setsockopt`, `socket` | — | yes, exit [0] | — | network | keep | — |
-| `itimer` | 5 | `clock_gettime`, `fork`, `getitimer`, `rt_sigreturn`, `setitimer`, `wait4` | — | yes, exit [0] | — | — | keep | Uncovered; needs `setitimer`/`getitimer` (piece 5.8). |
+| `itimer` | 5 | `clock_gettime`, `fork`, `getitimer`, `rt_sigreturn`, `setitimer`, `wait4` | — | yes, exit [0] | — | — | keep | Uncovered; needs `setitimer`/`getitimer` (#5584 and #5653, piece 5.8). |
 | `itimerprofidle` | 5 | `nanosleep`, `setitimer` | — | yes, exit [0] | — | — | keep | — |
 | `kernelidentity` | 7 | `clock_gettime`, `clone`, `close`, `fcntl`, `fork`, `fstat`, `getpgid`, `getpid`, `getppid`, `getsid`, `gettid`, `kill`, `open`, `pipe`, `prctl`, `read`, `rt_sigreturn`, `sched_yield`, `setpgid`, `setsid`, `setuid`, `tgkill`, `wait4` | `/proc/<pid>/stat` | yes, exit [0] | — | multi-thread | keep | Signals its own process group (child calls kill(0, SIGTERM) and kill(0, SIGTSTP)), so it must run with setsid; runs cleanly as PID 1, PGID 1, SID 1 (64 lines, rc=[0]); highest call is setuid (slice 7) alongside prctl(PR_SET_NAME) (slice 3). |
 | `keydeny` | later | `add_key`, `keyctl`, `request_key` | — | no, exit [0]: add_key_ret, keyctl_get_keyring_id_errno, keyctl_join_ret | — | — | change | output varies across 20 isolated runs: ["add_key_ret", "keyctl_get_keyring_id_errno", "keyctl_join_ret"] |
-| `killchld` | 5 | `fork`, `getppid`, `kill`, `nanosleep`, `pipe`, `read`, `rt_sigreturn`, `wait4` | — | yes, exit [0] | — | — | keep | Uncovered for child-to-parent `kill(getppid(), ...)` with `si_pid` (parent-to-child kill and `SIGCHLD` are in `kill.rs`, `kills.rs`, `rt_sigaction-children`); calls are on main. |
-| `killfault` | 5 | `fork`, `kill`, `nanosleep`, `pipe`, `read`, `restart_syscall`, `wait4` | — | yes, exit [0] | — | — | keep | Uncovered — sends `SIGILL`, `SIGTRAP`, `SIGABRT`, `SIGBUS`, `SIGFPE`, and `SIGSEGV` via `kill(2)` to a child that ignores them (`faults-order` makes real faults which still kill; `kills` sends only `SIGTERM` and `SIGKILL`). |
+| `killchld` | 5 | `fork`, `getppid`, `kill`, `nanosleep`, `pipe`, `read`, `rt_sigreturn`, `wait4` | — | yes, exit [0] | — | — | keep | Brought in by #5630 (`killchld`, `crates/carrick-ladder/programs/killchld.rs`, `Due::AlreadyIn(Slice(5))`). |
+| `killfault` | 5 | `fork`, `kill`, `nanosleep`, `pipe`, `read`, `restart_syscall`, `wait4` | — | yes, exit [0] | — | — | keep | Brought in by #5631 (`killfault`, `crates/carrick-ladder/programs/killfault.rs`, `Due::AlreadyIn(Slice(5))`). |
 | `killgroup` | 5 | `fork`, `kill`, `nanosleep`, `pause`, `pipe`, `read`, `rt_sigreturn`, `setitimer`, `setpgid`, `wait4` | — | yes, exit [0] | — | — | keep | Signals its own process group (kill(0, SIGUSR1) to reach a forked child in pause()), so it must run in its own session (setsid). Covered on main by `kill-groups` (`kill.rs`). |
 | `killreap` | 5 | `fork`, `kill`, `nanosleep`, `pause`, `wait4` | — | yes, exit [0] | — | — | keep | — |
 | `killrt` | 5 | `fork`, `getpid`, `getuid`, `nanosleep`, `pipe`, `read`, `rt_sigqueueinfo`, `rt_sigreturn`, `wait4` | — | yes, exit [0] | — | — | keep | — |
@@ -523,7 +523,7 @@ Every program also makes the calls with which a static program in Rust begins, a
 | `procselfdir` | 7 | `access`, `close`, `open` | `/proc/<pid>`, `/proc/<pid>/status` | yes, exit [0] | — | — | keep | — |
 | `procselffdfail` | 7 | `clock_gettime`, `clock_nanosleep`, `close`, `fcntl`, `fork`, `getdents64`, `getpid`, `open`, `wait4` | `/proc/<pid>/fd` | yes, exit [0] | — | — | keep | — |
 | `procselfpid` | 7 | `close`, `fcntl`, `fstat`, `getpid`, `gettid`, `open`, `read` | `/proc/<pid>/status` | yes, exit [0] | — | — | keep | — |
-| `procselfstatleader` | 5 | `clock_gettime`, `clone`, `close`, `fcntl`, `fstat`, `futex`, `gettid`, `open`, `read` | `/proc/<pid>/stat` | yes, exit [0] | — | multi-thread | keep | Uncovered — a helper reads `/proc/self/stat` while the thread-group leader sleeps in a futex and finds `S` (an exited leader is already in `proc_walk.rs`). |
+| `procselfstatleader` | 5 | `clock_gettime`, `clone`, `close`, `fcntl`, `fstat`, `futex`, `gettid`, `open`, `read` | `/proc/<pid>/stat` | yes, exit [0] | — | multi-thread | keep | Brought in by #5630 (`procselfstatleader`, `crates/carrick-ladder/programs/procselfstatleader.rs`, `Due::AlreadyIn(Slice(5))`). |
 | `procsignalmask` | 5 | `clock_gettime`, `clock_nanosleep`, `clone`, `futex`, `getpid`, `gettid`, `kill`, `pipe`, `read`, `rt_sigreturn` | — | yes, exit [0] | — | multi-thread | keep | — |
 | `procsignalmulti` | 5 | `clock_gettime`, `clock_nanosleep`, `clone`, `futex`, `getpid`, `gettid`, `kill`, `rt_sigreturn` | — | yes, exit [0] | — | multi-thread | keep | — |
 | `procstat` | 5 | `clock_gettime`, `close`, `fcntl`, `fork`, `fstat`, `kill`, `open`, `pause`, `read`, `wait4` | `/proc/<pid>/stat` | yes, exit [0] | — | — | keep | Covered on main by `proc_stat` (`proc_stat.rs`). |
@@ -596,7 +596,7 @@ Every program also makes the calls with which a static program in Rust begins, a
 | `shared_buffer_mmap` | later | `clock_nanosleep`, `close`, `fork`, `ftruncate`, `futex`, `getpid`, `mkdir`, `open`, `stat`, `unlink`, `wait4` | `/dev/carrick/shm` | yes, exit [0] | — | — | keep | — |
 | `sharedanonfutexfork` | 4 | `clock_gettime`, `clock_nanosleep`, `fork`, `futex`, `wait4` | — | yes, exit [0] | — | — | keep | — |
 | `shmlinkat` | 6 | `close`, `fcntl`, `linkat`, `open`, `stat`, `unlink` | `/dev/shm/<name>` | yes, exit [0] | — | — | keep | — |
-| `shmnestedfork` | 5 | `fork`, `getpid`, `kill`, `nanosleep`, `rt_sigreturn`, `rt_sigtimedwait`, `wait4` | — | yes, exit [0] | — | — | keep | Uncovered; needs `rt_sigtimedwait` (piece 5.4). |
+| `shmnestedfork` | 5 | `fork`, `getpid`, `kill`, `nanosleep`, `rt_sigreturn`, `rt_sigtimedwait`, `wait4` | — | yes, exit [0] | — | — | keep | Brought in by #5716 (`shmnestedfork`, `std-slice5-rest`, `Due::AlreadyIn(Slice(5))`). |
 | `shmrdonly` | later | `close`, `fork`, `pipe`, `read`, `shmat`, `shmctl`, `shmget`, `wait4` | — | yes, exit [0] | — | — | keep | — |
 | `sidecar_loopback_client` | later | `clock_nanosleep`, `close`, `connect`, `gettid`, `socket`, `tkill` | — | yes, exit [-11] | — | network, peer container (sidecar_loopback_server), shared network namespace | change | Aborts (-11 as PID 1) standalone because it expects to share a loopback network namespace with a running sidecar_loopback_server container. |
 | `sidecar_loopback_isolated_client` | later | `clock_gettime`, `close`, `connect`, `getsockopt`, `ioctl`, `socket` | — | yes, exit [0] | — | network, peer container (sidecar_loopback_server) | change | Exits 0 standalone only because no peer sidecar_loopback_server exists; it is the negative half of the shared-loopback pair. |
@@ -617,10 +617,10 @@ Every program also makes the calls with which a static program in Rust begins, a
 | `sigreenter` | 5 | `rt_sigreturn`, `tkill` | — | yes, exit [0] | — | — | keep | — |
 | `sigstopjobcontrol` | 5 | `clock_gettime`, `clock_nanosleep`, `fork`, `kill`, `restart_syscall`, `wait4` | — | yes, exit [0] | — | — | keep | — |
 | `sigsuspendxthread` | 5 | `clock_gettime`, `clock_nanosleep`, `clone`, `futex`, `getpid`, `gettid`, `rt_sigreturn`, `rt_sigsuspend`, `tgkill` | — | yes, exit [0] | — | multi-thread | keep | — |
-| `sigtimedwaitintr` | 5 | `fork`, `getpid`, `kill`, `nanosleep`, `rt_sigreturn`, `rt_sigtimedwait`, `wait4` | — | yes, exit [0] | — | — | keep | Linux has answered in `rt_sigtimedwait` and `rt_sigtimedwait-sleeps` (`rt_sigtimedwait.rs`, `EAGAIN`, bad address, and interrupted sleep); carrick is asked with piece 5.4. |
+| `sigtimedwaitintr` | 5 | `fork`, `getpid`, `kill`, `nanosleep`, `rt_sigreturn`, `rt_sigtimedwait`, `wait4` | — | yes, exit [0] | — | — | keep | Brought in by #5738 (`sigtimedwaitintr`, `std-slice5-timers`, `Due::AlreadyIn(Slice(5))`). |
 | `sigunblockpending` | 5 | `fcntl`, `pipe`, `read`, `rt_sigreturn`, `tkill` | — | yes, exit [0] | — | — | keep | — |
 | `sigwaitalarm` | 5 | `clock_gettime`, `fork`, `nanosleep`, `restart_syscall`, `rt_sigtimedwait`, `setitimer`, `wait4` | — | yes, exit [0] | — | — | keep | — |
-| `sigwaitblock` | 5 | `clone`, `close`, `fork`, `futex`, `getpid`, `kill`, `nanosleep`, `pipe`, `read`, `rt_sigtimedwait`, `tkill`, `wait4` | — | yes, exit [0] | — | multi-thread | keep | Linux has answered in `rt_sigtimedwait`, `rt_sigtimedwait-sleeps`, and `rt_sigtimedwait-open` (`rt_sigtimedwait.rs`); carrick is asked with piece 5.4. |
+| `sigwaitblock` | 5 | `clone`, `close`, `fork`, `futex`, `getpid`, `kill`, `nanosleep`, `pipe`, `read`, `rt_sigtimedwait`, `tkill`, `wait4` | — | yes, exit [0] | — | multi-thread | keep | Covered on main by `rt_sigtimedwait`, `rt_sigtimedwait-sleeps`, and `rt_sigtimedwait-open` (`rt_sigtimedwait.rs`). |
 | `sigwaitmatrix` | 5 | `getpid`, `gettid`, `rt_sigpending`, `rt_sigqueueinfo`, `rt_sigreturn`, `rt_sigsuspend`, `rt_sigtimedwait`, `rt_tgsigqueueinfo`, `tkill` | — | yes, exit [0] | — | — | keep | — |
 | `sigwaitthread` | 5 | `clock_nanosleep`, `clone`, `futex`, `getpid`, `gettid`, `kill`, `rt_sigtimedwait` | — | yes, exit [0] | — | multi-thread | keep | — |
 | `sockbufreuseport` | 8 | `close`, `getsockopt`, `setsockopt`, `socket` | — | yes, exit [0] | — | network | keep | — |
@@ -692,10 +692,10 @@ Every program also makes the calls with which a static program in Rust begins, a
 | `waitexitstorm` | 2 | `fork`, `wait4` | — | yes, exit [0] | — | — | keep | — |
 | `waitidcputime` | 5 | `clock_nanosleep`, `fork`, `getrusage`, `restart_syscall`, `wait4`, `waitid` | — | yes, exit [0] | — | — | keep | Asks for the processor time of an ended child. The owner moved that to slice 5 on 2026-12-27. |
 | `waitidsiuid` | 7 | `clock_gettime`, `close`, `fork`, `geteuid`, `getuid`, `pipe2`, `read`, `setresuid`, `waitid` | — | yes, exit [0] | — | — | keep | — |
-| `waitidspec` | 5 | `fork`, `kill`, `nanosleep`, `pause`, `waitid` | — | yes, exit [0] | — | — | keep | Uncovered; needs `waitid(2)` (piece 5.9). |
+| `waitidspec` | 5 | `fork`, `kill`, `nanosleep`, `pause`, `waitid` | — | yes, exit [0] | — | — | keep | Brought in by #5716 (`waitidspec`, `std-slice5-rest`, `Due::AlreadyIn(Slice(5))`). |
 | `waitpgid` | 2 | `wait4` | — | yes, exit [0] | — | — | leave | Written anew from the manual pages: `wait4` in `crates/carrick-ladder/programs`. |
 | `waitrestart` | 5 | `close`, `fork`, `pipe`, `read`, `rt_sigreturn`, `setitimer`, `wait4` | — | yes, exit [0] | — | — | keep | Covered on main by `cut_short` (`cut_short.rs`) and `handler_helps` (`handler_helps.rs`). |
-| `waitsiblingsigchld` | 5 | `fork`, `nanosleep`, `rt_sigreturn`, `wait4` | — | yes, exit [0] | — | — | keep | Uncovered for waiting on child A by PID while child B exits with no `SIGCHLD` handler (nearest: `wait4_threads` waits for any child or a single child; `cut_short` covers the handler/`EINTR` half). |
+| `waitsiblingsigchld` | 5 | `fork`, `nanosleep`, `rt_sigreturn`, `wait4` | — | yes, exit [0] | — | — | keep | Brought in by #5631 (`waitsiblingsigchld`, `crates/carrick-ladder/programs/waitsiblingsigchld.rs`, `Due::AlreadyIn(Slice(5))`). |
 | `windowcoherence` | 5 | — | — | doesn't build | — | — | change | Installs SIGSEGV/SIGBUS sigaction handlers alongside pthread_create and madvise (slice 5); fails to compile on x86-64 due to mcontext_t.pc. |
 | `writeseek` | 6 | `close`, `fstat`, `getpid`, `lseek`, `open`, `prlimit64`, `read`, `unlink` | — | yes, exit [0] | — | — | keep | — |
 | `writevpartial` | 7 | `close`, `fcntl`, `socketpair`, `writev` | — | yes, exit [0] | — | — | keep | — |
