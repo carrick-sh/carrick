@@ -739,12 +739,18 @@ impl CrewThread {
     fn hidden_or_fail(&self, cx: &mut Cx<'_, Machine>) -> Option<u64> {
         let got = || total(Count::PieceOut) + total(Count::FrameOut);
         let before = got();
+        // Those that the hoard has are out too.
+        let stacks = || left(Count::StackOut, Count::StackBack);
+        let stacks_before = stacks();
         match self.hidden_one(cx) {
             Ok(hidden) => {
                 drop(hidden);
                 self.loses_its_hidden_one(cx);
                 // It gives all of it back a moment later, and the hoard wants it.
-                spin_until(|| left(Count::StackOut, Count::StackBack) <= OURS + 1);
+                // If that was on this CPU, it does so at a drain point.
+                while stacks() > stacks_before {
+                    cx.breathe().expect("nobody ends it")
+                }
                 None
             }
             Err(NoFork::NoMemory) => {
