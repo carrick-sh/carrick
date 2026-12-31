@@ -648,3 +648,43 @@ fn workflow_records_lines_are_checked() {
     );
     check_records_wiring(&no_install).expect_err("missing toolchain install gate must be refused");
 }
+
+#[test]
+fn a_failing_or_garbled_awk_is_an_error() {
+    use std::os::unix::fs::PermissionsExt;
+    for (name, script) in [
+        ("tiers-awk-fails", "#!/bin/sh\nexit 2\n"),
+        ("tiers-awk-bogus-kind", "#!/bin/sh\necho 'bogus false'\n"),
+        ("tiers-awk-bogus-flag", "#!/bin/sh\necho 'quick maybe'\n"),
+    ] {
+        let ours = folder(name, LIST);
+        let bin = ours.join("bin");
+        fs::create_dir_all(&bin).expect("bin dir");
+        let fake_awk = bin.join("awk");
+        fs::write(&fake_awk, script).expect("fake awk");
+        fs::set_permissions(&fake_awk, fs::Permissions::from_mode(0o755)).expect("chmod");
+
+        let path = format!(
+            "{}:{}",
+            bin.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let mut sh = Command::new("sh");
+        sh.arg(ours.join("scripts/tier.sh"))
+            .args(DRAFT)
+            .env("PATH", path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let mut sh = sh.spawn().expect("sh");
+        let mut input = sh.stdin.take().expect("a pipe");
+        let _ = input.write_all(b"crates/a/src/lock.rs\n");
+        drop(input);
+        let out = sh.wait_with_output().expect("it ends");
+        assert!(
+            !out.status.success(),
+            "{name}: tier.sh must fail when awk fails or prints nonsense, got stdout: {}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+    }
+}

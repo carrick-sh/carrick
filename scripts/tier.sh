@@ -47,8 +47,7 @@ twice=$(sed -n '/^#/d; s/^not //; s/\.rs$/\//; /./p' "$list" | sort | uniq -d)
 
 # `text`, `quick` or `sensitive`: the worst of all files. No file at all is something that nobody knows.
 # Second word: whether any changed file (old or new name) is under `crates/carrick-ladder/`, or the list is empty.
-read -r kind has_ladder <<EOF
-$(awk -F '\t' '
+both=$(awk -F '\t' '
     FNR == NR {
         if ($0 == "" || /^#/) next
         is = sub(/^not /, "") ? "not" : "quick"
@@ -76,7 +75,16 @@ $(awk -F '\t' '
         }
     }
     END { print (!any ? "sensitive" : !code ? "text" : sensitive ? "sensitive" : "quick"), (!any || ladder ? "true" : "false") }' "$list" -)
-EOF
+kind=${both% *}
+has_ladder=${both#* }
+case $kind in
+text | quick | sensitive) ;;
+*) wrong "awk answered unknown kind \"$kind\"" ;;
+esac
+case $has_ladder in
+true | false) ;;
+*) wrong "awk answered unknown ladder flag \"$has_ladder\"" ;;
+esac
 
 code=true full=false later=false records=false
 case $kind:$branch:$draft in
