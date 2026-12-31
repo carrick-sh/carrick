@@ -8,6 +8,7 @@
 //! - `clone lends` asks what two processes in one memory have together, and what each has of its own: CLONE_VM.
 //! - `clone clears` asks who writes a 0 where the child wants it: CLONE_CHILD_CLEARTID.
 //! - `clone shares` asks for more that two processes have together: CLONE_FILES, CLONE_FS and CLONE_SIGHAND.
+//! - `clone folder` asks for one folder and one umask that two processes have together, and for nothing else: CLONE_FS.
 //! - `clone parent` asks for a sibling: CLONE_PARENT.
 //! - `clone vfork` asks who has to wait: CLONE_VFORK.
 //! - `clone old` asks the same of a call that only x86-64 has: vfork(2).
@@ -41,6 +42,7 @@ const CLONE_DETACHED: u64 = 0x40_0000;
 const CLONE_UNTRACED: u64 = 0x80_0000;
 const CLONE_CHILD_SETTID: u64 = 0x100_0000;
 const CLONE_IO: u64 = 0x8000_0000;
+const GETCWD: u64 = number(79, 17);
 const F_GETFD: u64 = 1;
 const F_SETFD: u64 = 2;
 const F_GETFL: u64 = 3;
@@ -387,6 +389,85 @@ fn closes() {
         there(FOR_LATER + 1),
     );
     must(call(CLOSE, [FOR_LATER]));
+}
+/// It goes to this folder, and has this umask from now on.
+fn moves(path: &CStr, mask: u64) {
+    must(call(CHDIR, [path.as_ptr() as u64]));
+    must(call(UMASK, [mask]));
+}
+/// Where it is, and its umask, which nobody can ask for without setting it.
+fn is_here(words: &[u8]) {
+    let mut path = [OLD; 64];
+    let len = must(call(GETCWD, [path.as_mut_ptr() as u64, 64])) as usize;
+    let known = [&b"/\0"[..], b"/dev\0", b"/proc\0"];
+    let place = known.iter().position(|one| *one == &path[..len]);
+    title(words);
+    say(
+        b"    the folder ",
+        place.map_or(-1, |place| place as i64 + 1),
+    );
+    let mask = must(call(UMASK, [0]));
+    must(call(UMASK, [mask]));
+    say(b"    the umask ", mask as i64);
+}
+/// Whoever changes something says so before anybody looks. So nothing here depends on who is faster.
+fn folder(path: &CStr) {
+    title(b"the folder: 1 is /, 2 is /dev, and 3 is /proc. The umask 18 is 022, 23 is 027, and 63 is 077");
+    for (words, flags) in [
+        (&b"CLONE_FS. The child goes to /dev"[..], CLONE_FS),
+        (b"CLONE_FS and CLONE_VFORK", CLONE_FS | CLONE_VFORK),
+        (b"nothing", 0),
+    ] {
+        title(words);
+        moves(c"/", 0o22);
+        let child = must(forks(flags | SIGCHLD, || moves(c"/dev", 0o77)));
+        ended(child, 0);
+        is_here(b"  its parent, after it has ended");
+    }
+    title(b"CLONE_FS. The parent goes to /proc while the child is there");
+    moves(c"/", 0o22);
+    let go = Pipe::new();
+    let child = must(forks(CLONE_FS | SIGCHLD, || {
+        go.reader().take();
+        is_here(b"  the child");
+    }));
+    moves(c"/proc", 0o27);
+    go.writer().give(0);
+    ended(child, 0);
+
+    title(b"CLONE_FS twice, and the one in the middle has ended");
+    moves(c"/", 0o22);
+    let (go, done) = (Pipe::new(), Pipe::new());
+    let middle = must(forks(CLONE_FS | SIGCHLD, || {
+        must(forks(CLONE_FS | SIGCHLD, || {
+            go.reader().take();
+            moves(c"/dev", 0o77);
+            done.writer().give(0)
+        }));
+    }));
+    ended(middle, 0);
+    go.writer().give(0);
+    done.reader().take();
+    is_here(b"  the first one, after the last one has gone to /dev");
+
+    title(b"CLONE_FS, and the child has a child of its own without it");
+    moves(c"/", 0o22);
+    let child = must(forks(CLONE_FS | SIGCHLD, || {
+        ended(must(forks(SIGCHLD, || moves(c"/dev", 0o77))), 0);
+        is_here(b"  the child, after its own has gone to /dev");
+    }));
+    ended(child, 0);
+    is_here(b"  its parent");
+
+    title(b"CLONE_FS, and the child runs another program");
+    moves(c"/proc", 0o27);
+    let child = must(forks(CLONE_FS | SIGCHLD, || again(path, c"moves")));
+    ended(child, 0);
+    is_here(b"  its parent, after the new program has gone to /dev");
+}
+fn new_program_moves() {
+    is_here(b"  the new program");
+    moves(c"/dev", 0o77)
 }
 /// Without CLONE_FILES, CLONE_FS and CLONE_SIGHAND.
 fn lends() {
@@ -1293,6 +1374,8 @@ fn main(start: Start) {
             until_a_new_program(start.path);
         }
         b"closes" => closes(),
+        b"folder" => folder(start.path),
+        b"moves" => new_program_moves(),
         b"parent" => parent(),
         b"vfork" => vfork(start.path),
         b"old" => old(start.path),

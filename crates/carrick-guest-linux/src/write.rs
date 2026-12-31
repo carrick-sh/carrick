@@ -203,6 +203,7 @@ fn send_all<S: Sys>(
         | What::Folder(..)
         | What::Place(_)
         | What::Counter(_)
+        | What::Set(_)
         | What::Signals(_) => {
             return Err(Early::Unwritten);
         }

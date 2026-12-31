@@ -738,13 +738,21 @@ fn forged_x86_and_arm64_frames_are_rejected() {
             Err(BadFrame::BadSegment)
         );
     }
-    // Non-canonical and kernel RIP.
-    for bad_rip in [1u64 << 62, 0xffff_ffff_8000_0000] {
+    // No CPU goes to an address in neither half. It goes to one in the kernel's, and hears there that it may not.
+    let as_it_was = frame::x86_64::validate_ucontext(FrameView::new(base_uc));
+    for (rip, want) in [
+        (1u64 << 62, Err(BadFrame::BadPc)),
+        (1 << 47, Err(BadFrame::BadPc)),
+        (0xffff_8000_0000_0000, as_it_was),
+        ((1 << 47) - 1, as_it_was),
+        (0xffff_ffff_fff0_0000, as_it_was),
+    ] {
         let mut uc = base_uc.to_vec();
-        write_u64_at(&mut uc, 168, bad_rip);
+        write_u64_at(&mut uc, 168, rip);
         assert_eq!(
             frame::x86_64::validate_ucontext(FrameView::new(&uc)),
-            Err(BadFrame::BadPc)
+            want,
+            "the program goes to {rip:#x}"
         );
     }
     // Bad fpstate pointer: unaligned, kernel, non-canonical.
@@ -823,13 +831,14 @@ fn forged_x86_and_arm64_frames_are_rejected() {
         },
     ));
     let abase = &abuf[128..128 + frame::aarch64::UCONTEXT_LEN];
-    // Kernel PC.
+    // It goes to the kernel's half, and hears there that it may not.
     {
         let mut uc = abase.to_vec();
         write_u64_at(&mut uc, 440, 0xffff_ffff_fff0_0000);
         assert_eq!(
             frame::aarch64::validate_ucontext(FrameView::new(&uc)),
-            Err((BadFrame::BadPc, aregs.sp.word()))
+            frame::aarch64::validate_ucontext(FrameView::new(abase)),
+            "a program on arm64 goes to the kernel's half"
         );
     }
     // Missing FPSIMD.

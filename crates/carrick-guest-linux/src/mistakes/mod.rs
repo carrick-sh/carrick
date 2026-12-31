@@ -7,6 +7,7 @@ mod clock;
 mod counter;
 mod descriptors;
 mod door;
+mod epoll;
 mod eventfd;
 mod exec;
 mod family;
@@ -50,6 +51,7 @@ carrick_wire::mistakes_of!(
     counter,
     descriptors,
     door,
+    epoll,
     eventfd,
     exec,
     family,

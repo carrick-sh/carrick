@@ -82,7 +82,7 @@ pub enum AltstackRestoreCheck {
 pub enum BadFrame {
     /// Frame buffer is too short or unreadable from user memory.
     Unreadable,
-    /// Saved instruction pointer is outside the user address space.
+    /// Saved instruction pointer is in neither half of the addresses, where no program can go (x86-64).
     BadPc,
     /// Saved segment selector is not a valid 64-bit user selector (x86-64).
     BadSegment,
@@ -805,6 +805,17 @@ pub mod x86_64 {
         Some(RestoredUContext { regs, stack, mask })
     }
 
+    /// Whether the CPU takes this as an address: bits 47 to 63 are all the same. A program may go to one in the kernel's half too. Its next
+    /// instruction is a mistake then, and the signal has that address *(record: `context`)*.
+    fn can_be_an_address(rip: RegVal) -> bool {
+        const TOP_BITS: u32 = 16;
+        let at = rip.get();
+        if wrong!(NobodyGoesToTheKernelsHalf) {
+            return UserVa::new(at).is_some();
+        }
+        at.cast_signed() << TOP_BITS >> TOP_BITS == at.cast_signed()
+    }
+
     /// Validates a single-copied 304-byte x86-64 `ucontext_t` and returns what to read for `fpstate`.
     pub fn validate_ucontext(view: FrameView<'_>) -> Result<FpstatePlan, BadFrame> {
         if view.len() < UCONTEXT_LEN {
@@ -829,7 +840,9 @@ pub mod x86_64 {
             .ok_or(BadFrame::Unreadable)?
             .take()
             .ok_or(BadFrame::Unreadable)?;
-        UserVa::new(rip.get()).ok_or(BadFrame::BadPc)?;
+        if !can_be_an_address(rip) {
+            return Err(BadFrame::BadPc);
+        }
         let fpstate: Word = view
             .starting(offset_of!(UContext, fpstate))
             .ok_or(BadFrame::Unreadable)?
@@ -1303,7 +1316,8 @@ pub mod aarch64 {
         let pc: RegVal = tail.take().ok_or((BadFrame::Unreadable, Word::ZERO))?;
         let pstate: RegVal = tail.take().ok_or((BadFrame::Unreadable, Word::ZERO))?;
         let fault_addr = sp.word();
-        if UserVa::new(pc.get()).is_none() {
+        // Any `pc` will do. The program goes there, and its next instruction is the mistake *(record: `context`)*.
+        if UserVa::new(pc.get()).is_none() && wrong!(NobodyGoesToTheKernelsHalf) {
             return Err((BadFrame::BadPc, fault_addr));
         }
         if pstate.get() & PSTATE_FORBIDDEN != 0 && !wrong!(AFrameMaySetAnyFlag) {

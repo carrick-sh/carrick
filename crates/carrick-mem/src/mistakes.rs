@@ -1504,6 +1504,11 @@ carrick_wire::mistakes! {
     /// A program gets a new memory, and that counts for no container.
     ANewMemoryIsNobodys => ["carrick-ladder a_container_knows_how_much_it_uses" says "a stack and the first table",
         "carrick-ladder uses::an_exec_brings_a_memory_that_counts" says "the other program has a memory"];
+    /// Something of which a container may have only so many has gone, and still counts. Then there is never room for another one.
+    OneOfThemStaysCounted => ["carrick-ladder a_container_watches_so_many_things" says "there is room again"];
+    /// A container may have one more, and two CPUs both see that. Each takes it.
+    TwoGetTheLastOne => ["carrick-kernel model::lookouts::many::the_last_one_that_it_may_watch" says "so many have got the last one",
+        "carrick-kernel model::lookouts::ships::the_last_one_that_it_may_watch" says "so many have got the last one"];
     /// A pipe goes with all that's in it, and its container seems to hold that for ever.
     WhatIsHeldStaysCounted => ["carrick-ladder a_container_knows_how_much_it_uses" says "what somebody holds for it",
         "carrick-guest-linux pipe::tests::its_pages_count_for_its_container" says "the pipe has gone"];
@@ -1551,6 +1556,9 @@ carrick_wire::mistakes! {
     /// The picker has found nobody who could end, and says so to the first in line. Whoever is the next one hears it too, without another look.
     NobodyIsLeftForAnybody => ["carrick-kernel model::memory::many::nobody_could_end_for_two" says "a thread sleeps for ever",
         "carrick-kernel model::memory::ships::nobody_could_end_for_two" says "a thread sleeps for ever"];
+    /// The picker notes once more who gives something, and leaves out its own CPU. A memory that it has let go of last is there, and nobody waits for it.
+    TheMarkForgetsItsOwnCpu => ["carrick-kernel model::memory::many::the_picker_has_the_last_count" says "a program ends, and memory was on its way",
+        "carrick-kernel model::memory::ships::the_picker_has_the_last_count" says "a program ends, and memory was on its way"];
     /// The picker marks what it has chosen without another look. Meanwhile memory has come, so a program ends for nothing.
     TheMarkDoesntLookAgain => ["carrick-kernel model::memory::many::a_frame_comes_as_somebody_is_picked" says "a memory ends, and a frame was on its way",
         "carrick-kernel model::memory::ships::a_frame_comes_as_somebody_is_picked" says "a memory ends, and a frame was on its way"];

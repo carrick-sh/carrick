@@ -79,6 +79,7 @@ fn watches<S: Sys>(
                 | What::Reading(_)
                 | What::Writing(_)
                 | What::Counter(_)
+                | What::Set(_)
                 | What::File(..)
                 | What::Folder(..)
                 | What::Place(_) => return Err(Errno::EINVAL.into()),
