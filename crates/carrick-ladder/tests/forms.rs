@@ -18,7 +18,7 @@ use carrick_ladder::{
     programs::{
         Case, Did, Form, ON_ONE, TargetArch, does_without, findings, named, slice_2, unfinished,
     },
-    run::{ANSWERS, digest, launch, launch_case_once, until, within},
+    run::{ANSWERS, beside_the_code, digest, launch, launch_case_once, until, within},
     soft_arm64::too_slow_here,
 };
 use carrick_wire::Count;
@@ -89,7 +89,9 @@ fn does(case: &Case) -> Result<Did, String> {
     // In `init` and `kills` a child computes for ever, and there are no time slices yet. So on one CPU process 1 would never get a
     // turn again. `thousand` needs 84 MiB.
     let cpus = if ON_ONE.contains(&case.name) { 1 } else { 2 };
-    let machine = Machine::builder(kernel).cpus(cpus).memory(memory_for(case));
+    let machine = Machine::builder(kernel)
+        .cpus(cpus)
+        .memory(beside_the_code(memory_for(case)));
     let machine = machine.start(AT_ALL.time()).map_err(says)?;
     let running = machine.run(launch_case_once(case)).map_err(says)?;
     let without = does_without(case, host());
