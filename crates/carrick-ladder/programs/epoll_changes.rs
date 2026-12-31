@@ -132,10 +132,9 @@ fn changed() {
     );
     pair.writer.give(1);
     thread.say_still(b"  somebody writes. The thread waits still ");
-    say(
-        b"  EPOLL_CTL_ADD ",
-        pair.set.control(ADD, pair.reader.0, EPOLLIN, 3),
-    );
+    let answer = pair.set.control(ADD, pair.reader.0, EPOLLIN, 3);
+    say(b"  EPOLL_CTL_ADD ", answer);
+    must(answer);
     thread.say_event();
     pair.end();
 }
