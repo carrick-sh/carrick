@@ -245,8 +245,14 @@ impl<S: Sys> Kinds<S> {
     /// (STACK).
     #[inline(never)]
     pub fn link<P: Linked<S>>(&mut self, at: &mut At<'_, Top>) -> Result<(), TakeError> {
-        let made = P::make(self, at);
+        let made = self.makes::<P>(at);
         self.keep(at, made)
+    }
+    /// A function of its own for the same reason as [`keep`](Self::keep). Otherwise it depends on the optimizer how often [`link`](Self::link)
+    /// has room for a whole personality.
+    #[inline(never)]
+    fn makes<P: Linked<S>>(&self, at: &mut At<'_, Top>) -> Result<P, TakeError> {
+        P::make(self, at)
     }
     /// Keeps it for ever. Whoever launches a program finds it by its [`NAME`](Named::NAME).
     pub fn add<P: Personality<S> + Named + 'static>(
