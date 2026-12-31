@@ -226,9 +226,16 @@ impl<S: Sys> Bell<S> {
             does
         })
     }
-    /// Whether a read would get something.
-    pub(crate) fn has_come<H: Level>(&self, at: &mut At<'_, H>) -> bool {
-        self.due.with(at, |due, _| due.has_come())
+    /// Whether a read would get something. **It goes by how late it is, as a read does,** and doesn't wait for the clock to ring: a `poll` whose own
+    /// time ends just after this one's may have a CPU before that.
+    pub(crate) fn has_come<H: Level>(&self, at: &mut At<'_, H>, kernel: &Kernel<S>) -> bool {
+        let now = kernel.moment_after(Duration::ZERO);
+        self.due.with(at, |due, _| {
+            if !wrong!(ALookWaitsForTheRing) {
+                due.is(now)
+            }
+            due.has_come()
+        })
     }
     /// For one of several things that a thread waits for, as [`Counter::watch`](super::counter::Counter::watch).
     pub(crate) fn watch<'a>(

@@ -224,7 +224,8 @@ impl<S: Sys> OpenFile<S> {
             }
         })
     }
-    /// What poll(2) finds now, whether or not anybody has asked for it. What a signalfd shows goes by who asks, so its own file says that.
+    /// What poll(2) finds now, whether or not anybody has asked for it. What a signalfd shows goes by who asks, and what a timer shows
+    /// by how late it is, so their own files say that.
     pub(crate) fn found<H: Level>(&self, at: &mut At<'_, H>) -> PollEvents {
         match &self.what {
             // Whoever reads or writes there never waits.
@@ -238,11 +239,9 @@ impl<S: Sys> OpenFile<S> {
             What::Reading(end) => end.look(at),
             What::Writing(end) => end.look(at),
             What::Counter(counter) => found_of(counter.look(at)),
-            What::Timer(bell) if bell.has_come(at) => PollEvent::IN.into(),
-            What::Timer(_) => PollEvents::NONE,
             What::Set(set) => set.look(at),
             What::Somebody(one) => one.look(at),
-            What::Signals(_) => PollEvents::NONE,
+            What::Signals(_) | What::Timer(_) => PollEvents::NONE,
         }
     }
 }

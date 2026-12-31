@@ -386,6 +386,12 @@ fn look<S: Sys>(
                 let found = if let What::Signals(watches) = file.what() {
                     let set = watches.set(&mut cx.at);
                     signalfd::found(&mut cx.at, me, set)
+                } else if let What::Timer(bell) = file.what() {
+                    let kernel = cx.kernel();
+                    match bell.has_come(&mut cx.at, kernel) {
+                        true => PollEvent::IN.into(),
+                        false => PollEvents::NONE,
+                    }
                 } else {
                     file.found(&mut cx.at)
                 };
