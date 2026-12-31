@@ -7,8 +7,8 @@ use crate::{
     args::Passed,
     attributes, clock, epoll, eventfd, exec, file_systems, files, folders, futex,
     linux::{Early, LinuxThread},
-    machine, memory, open, pidfd, pipe, polls, prctl, process, read, rseq, signal, signalfd, sleep,
-    sockets, start, timers, turns, usage, users, write,
+    machine, memory, open, paths, pidfd, pipe, polls, prctl, process, read, rseq, signal, signalfd,
+    sleep, sockets, start, timers, turns, usage, users, write,
 };
 use carrick_arch::Arch;
 use carrick_kernel::{Cx, Kill};
@@ -111,7 +111,7 @@ where
         Call::Fcntl => passed.to(|args| files::fcntl(cx, me, args)),
         Call::Poll => passed.to(|args| polls::poll(cx, me, args)),
         Call::Ppoll => passed.to(|args| polls::ppoll(cx, me, args)),
-        Call::Umask => passed.to(|args| files::umask(cx, me, args)),
+        Call::Umask => passed.to(|args| paths::umask(cx, me, args)),
 
         Call::Pipe => passed.to(|args| pipe::pipe(cx, me, args)),
         Call::Pipe2 => passed.to(|args| pipe::pipe2(cx, me, args)),
