@@ -1,7 +1,7 @@
 {
   "program": "events",
   "arch": "aarch64",
-  "program_sha256": "c36465ffc3318f98b231ce71ab2566fee6c338cbb9ddbfc31087ccaefbc44450",
+  "program_sha256": "e121fb00132a99b053fd59a3465b5f8a9b68c3b647f68460efdf607a73c7fa40",
   "args": [
     "20 set"
   ],
@@ -21,7 +21,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "8a346e0c6c509f1162edeb091cdcf8f0a57d518e23f54a9802ed6027f0af40a7",
+    "by_sha256": "686bcf75b5e5ec00ab13e889acf44a6affc670dbdf00aff3cd0a207117c2b417",
     "noticed": [
       19,
       20,

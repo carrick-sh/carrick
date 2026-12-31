@@ -1,0 +1,37 @@
+{
+  "program": "events",
+  "arch": "x86_64",
+  "program_sha256": "7360b29f143acf2cb9d2a4ab7a332fa05b3ed05243ea2d74d5f95c646c152255",
+  "args": [
+    "20 beside-looks"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 52,
+  "stdout_sha256": "8a3b03864ef06bbae9a8acce017e4836604b983ece109d8a9dab4da69cbed116",
+  "stdout": "rounds: 20\neach event came as often as it should: 1\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "79823b24e0fbd7dd8638a72ad58abcd5c507502b60c659ef61670c8f64a61a53",
+    "noticed": [
+      1,
+      9,
+      35,
+      56,
+      202,
+      203,
+      204,
+      309
+    ],
+    "unnoticed": []
+  }
+}
