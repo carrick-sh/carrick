@@ -120,6 +120,10 @@ fn what_a_fork_asks_of_clone() {
             };
             let raw = raw | shares;
             assert_eq!(makes(raw), Ok(process), "{raw:#x}");
+            // The number and the descriptor would have one place.
+            if raw & PARENT_SETTID == 0 {
+                assert_eq!(makes(raw | PIDFD), Ok(process), "{raw:#x}")
+            }
             for nothing in NOTHING {
                 let raw = raw | nothing;
                 assert_eq!(makes(raw), Ok(process), "{raw:#x}")
@@ -138,18 +142,22 @@ fn what_a_thread_asks_of_clone() {
     for raw in [ALL, ALL | SIGCHLD, ALL | CHILD_SETTID, GLIBC, MUSL] {
         assert_eq!(makes(raw), Ok(Makes::Thread), "{raw:#x}")
     }
+    // Its maker gets a descriptor of it, and it's the same thread.
+    for raw in [ALL, ALL | PIDFD] {
+        let asked = CloneFlags::from_any_arg(raw).asked().expect("a thread");
+        let gives = (asked.makes, asked.gives_a_descriptor);
+        assert_eq!(gives, (Makes::Thread, raw & PIDFD != 0), "{raw:#x}")
+    }
     // Linux makes something of these.
     for raw in [
         ALL & !FS,
         ALL & !FILES,
         ALL | VFORK,
         ALL | PARENT,
-        ALL | PIDFD,
         FS | FILES,
         VM | FILES,
         FILES,
         VM | SIGHAND,
-        PIDFD,
         PARENT | SIGCHLD,
         NEWNS,
     ] {
@@ -196,6 +204,8 @@ fn what_a_record_asks_for() {
     const STACK: u64 = 0x7000_0000;
     // The places of the fields.
     const FLAGS: usize = 0;
+    const DESCRIPTOR: usize = 1;
+    const ITS_NUMBER: usize = 3;
     const ENDS: usize = 4;
     const AT: usize = 5;
     const SIZE: usize = 6;
@@ -247,6 +257,20 @@ fn what_a_record_asks_for() {
         (&[(FLAGS, NEWNS)], Err(UNWRITTEN)),
         (&[(FLAGS, NEWNS | FS)], Err(REFUSED)),
         (&[(FLAGS, SIGHAND)], Err(REFUSED)),
+        // Both go somewhere else, or it's a mistake, also if nobody has said where.
+        (&[(FLAGS, PIDFD | PARENT_SETTID)], Err(REFUSED)),
+        (
+            &[
+                (FLAGS, PIDFD | PARENT_SETTID),
+                (DESCRIPTOR, 8),
+                (ITS_NUMBER, 8),
+            ],
+            Err(REFUSED),
+        ),
+        (
+            &[(FLAGS, PIDFD | PARENT_SETTID), (DESCRIPTOR, 8)],
+            Ok((copy, false, None)),
+        ),
         // A stack has both, and all of it is where a program can have something.
         (&[(AT, STACK)], Err(REFUSED)),
         (&[(SIZE, 1)], Err(REFUSED)),

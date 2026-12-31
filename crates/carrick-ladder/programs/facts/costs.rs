@@ -18,6 +18,17 @@ pub const PROGRAM: Program = Program::ours(
                 ..Case::plain("costs")
             })
         },
+        Facts {
+            due: Due::AlreadyIn(Slice(5)),
+            may_never_end: Some(
+                "it waits for a byte from its child, and has the pipe's other end itself",
+            ),
+            ..Facts::of(Case {
+                name: "costs-epoll",
+                args: &["epoll", "100", "10"],
+                ..Case::plain("costs")
+            })
+        },
         Facts::of(Case {
             name: "costs-yield",
             args: &["yield", "100"],

@@ -84,7 +84,8 @@ fn main() {
             events: libc::POLLIN,
             revents: 0,
         };
-        while libc::poll(&mut seen, 1, 50) == 0 {
+        // If it's refused, nobody would ever tell the child to go on.
+        while must(libc::poll(&mut seen, 1, 50)) == 0 {
             stop_and_go_on(pid);
         }
         say(last_stop_over);

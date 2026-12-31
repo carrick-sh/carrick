@@ -169,8 +169,23 @@ fn said<S: Sys>(
     let all: SigInfo = from.read().get(cx)?;
     Ok(all.said_with(signal.ok().flatten()).ok_or(Errno::E2BIG)?)
 }
+/// The same for pidfd_send_signal(2). There it has to name the signal that is sent: EINVAL *(record: `pidfd_open-signals`)*.
+pub(crate) fn said_by_a_pidfd<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    from: Place<SigInfo>,
+    signal: Result<Option<Signal>, Errno>,
+) -> Result<SaidInfo, Early> {
+    let all: SigInfo = from.get(cx)?;
+    let said = all.said_with(signal.ok().flatten()).ok_or(Errno::E2BIG)?;
+    match signal {
+        Ok(signal) if !said.names(signal) && !wrong!(ItMayNameAnotherSignal) => {
+            Err(Errno::EINVAL.into())
+        }
+        Ok(_) | Err(_) => Ok(said),
+    }
+}
 /// Only to its own number may a thread say that the kernel has sent it, or `tkill`. Its process has that number only if it's the first thread.
-fn may_say<S: Sys>(me: &LinuxThread<S>, to: Tid, said: SaidInfo) -> Result<(), Errno> {
+pub(crate) fn may_say<S: Sys>(me: &LinuxThread<S>, to: Tid, said: SaidInfo) -> Result<(), Errno> {
     let is_itself = to == me.family.called.tid();
     let may = is_itself || !said.code().is_the_kernels();
     if may || wrong!(AnybodyMaySayItWasTheKernel) {

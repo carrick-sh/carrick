@@ -10,7 +10,7 @@ use carrick_cpu_x86::Regs;
 use carrick_elf::*;
 use carrick_guest_linux::{
     Arg, Base, Begins, FrameInputs, Linux, LinuxRegs, Mistake, RestoreVectors, SigreturnFailed,
-    SigreturnRead, SigreturnReady, SigreturnStage, SigreturnStep,
+    SigreturnRead, SigreturnReady, SigreturnStage, SigreturnStep, StoppedInACall,
 };
 use carrick_kernel::{
     AllIdle, Cx, Exiting, Finding, Kinds, Launch, Named, Personality, Real, Roles, ThreadRole,
@@ -77,6 +77,7 @@ impl LinuxRegs for FakeRegs {
     type CanLoad = MxcsrBits;
     const MACHINE: Machine = Regs::MACHINE;
     const PLATFORM: &'static CStr = Regs::PLATFORM;
+    const STOPPED_IN_A_CALL: StoppedInACall = Regs::STOPPED_IN_A_CALL;
     /// Nothing that Linux has a name for.
     fn can() -> CpuCan {
         CpuCan {

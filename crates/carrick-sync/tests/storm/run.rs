@@ -474,7 +474,7 @@ impl<const SHIPS: bool> World<SHIPS> {
         let now = self.time.fetch_add(1, SeqCst) + 1;
         let next = self.clocks[cpu].tick(at, Ticks(now));
         assert!(
-            next.is_none_or(|n| n > Ticks(now)),
+            !matches!(next, NextTime::At(n) if n <= Ticks(now)),
             "a deadline was passed over"
         )
     }
