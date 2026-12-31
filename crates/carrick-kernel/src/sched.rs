@@ -674,12 +674,18 @@ impl<A: Arch> Sys for Real<A> {
             carrick_sync::Until,
         ) -> Result<(), carrick_sync::Ended>,
     ) -> Result<(), carrick_sync::Killed> {
+        use crate::Role;
         let running = Desk::<A>::here().seat.get().and_then(|seat| {
             // SAFETY: the thread runs here and asks for itself, so its record stays live across waits.
             let thread = unsafe { seat.as_ref().thread::<A>().as_ref() };
-            thread.program.as_ref().map(|program| (thread, program))
+            let program = thread.program.as_ref()?;
+            match &program.role {
+                Role::Runs(role) => Some((thread, program, role)),
+                // It hears of nothing but a kill.
+                Role::Hidden(_) => None,
+            }
         });
-        let Some((thread, program)) = running else {
+        let Some((thread, program, role)) = running else {
             return match once(at, me, carrick_sync::Until::default()) {
                 Ok(()) => Ok(()),
                 Err(carrick_sync::Ended::Killed(why)) => Err(why),
@@ -688,7 +694,7 @@ impl<A: Arch> Sys for Real<A> {
                 }
             };
         };
-        let until = program.role.page_wait_until();
+        let until = role.page_wait_until();
         let mut saw_attention = false;
         let done = loop {
             match once(at, me, until) {
@@ -697,10 +703,7 @@ impl<A: Arch> Sys for Real<A> {
                 Err(carrick_sync::Ended::TimedOut) => stop("a wait for a page has no time limit"),
                 Err(carrick_sync::Ended::Attention(_)) => {
                     me.word().take_attention();
-                    if program
-                        .role
-                        .take_fatal_signal(&mut at.lend(), &program.process)
-                    {
+                    if role.take_fatal_signal(&mut at.lend(), &program.process) {
                         break Err(must(
                             me.word().alive().err(),
                             "a fatal signal ended this thread",
@@ -711,7 +714,7 @@ impl<A: Arch> Sys for Real<A> {
             }
         };
         if saw_attention && done.is_ok() {
-            program.role.repost_signals(&mut at.lend(), thread);
+            role.repost_signals(&mut at.lend(), thread);
         }
         done
     }

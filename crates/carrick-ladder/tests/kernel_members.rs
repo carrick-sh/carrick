@@ -73,3 +73,50 @@ fn a_thread_without_memory_leaves_nothing() {
     // Its role, its vector state, its place in the process, and its record. Its stack comes last of all, and has none of its own here.
     assert_eq!(places, 4, "at so many places a new thread can fail")
 }
+/// Its program's last thread has gone, and it sleeps. Without a word it would sleep for ever, and the idle check says so.
+#[test]
+fn a_hidden_thread_goes_after_the_last_one() {
+    machine::passes(&KERNEL, "a_hidden_thread_goes_after_the_last_one", 200);
+}
+#[test]
+fn a_hidden_thread_goes_after_the_last_one_on_four_cpus() {
+    let row = "a_hidden_thread_goes_after_the_last_one";
+    machine::passes_with(&KERNEL, row, 4, 200);
+}
+#[test]
+fn a_hidden_thread_and_a_kill_after_the_last_farewell() {
+    let row = "a_hidden_thread_and_a_kill_after_the_last_farewell";
+    machine::passes(&KERNEL, row, 200);
+}
+#[test]
+fn a_kill_ends_a_hidden_thread_that_works() {
+    machine::passes(&KERNEL, "a_kill_ends_a_hidden_thread_that_works", 200);
+}
+#[test]
+fn nobody_counts_a_hidden_thread() {
+    machine::passes(&KERNEL, "nobody_counts_a_hidden_thread", 60);
+}
+#[test]
+fn an_exec_ends_a_hidden_thread() {
+    machine::passes(&KERNEL, "an_exec_ends_a_hidden_thread", 200);
+}
+#[test]
+fn a_child_has_no_hidden_thread() {
+    machine::passes(&KERNEL, "a_child_has_no_hidden_thread", 200);
+}
+#[test]
+fn two_threads_want_the_first_hidden_one() {
+    machine::passes(&KERNEL, "two_threads_want_the_first_hidden_one", 200);
+}
+#[test]
+fn a_hidden_thread_without_memory_never_was() {
+    let end = machine::passes(&KERNEL, "a_hidden_thread_without_memory_never_was", 1);
+    let places = end.out[1];
+    println!("a hidden thread can fail at {places} places");
+    // Its role, its place in the process, and its record.
+    assert_eq!(places, 3, "at so many places a hidden thread can fail")
+}
+#[test]
+fn a_hidden_thread_comes_and_goes_2000_times() {
+    machine::passes(&KERNEL, "a_hidden_thread_comes_and_goes_2000_times", 2_000);
+}
