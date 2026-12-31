@@ -799,7 +799,9 @@ impl<'a, S: Sys> Cx<'a, S> {
                         })
                     }
                 }
-                Trap::Syscall { .. } | Trap::PageFault { .. } | Trap::Fault(_) => cpu.gets_on(),
+                Trap::Syscall { .. } | Trap::PageFault { .. } | Trap::Fault(_) => {
+                    cpu.gets_on(|| Ticks(now.0.saturating_sub(went_in.0)))
+                }
             }
             self.see_to(left)
         }

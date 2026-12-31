@@ -425,15 +425,48 @@ impl<S: Sys> ThisCpu<S> {
     }
     /// The program has made a call or a fault. Whoever has waited for that has its turn at the next look.
     #[inline(always)]
-    pub(crate) fn gets_on(&self) {
-        if self.turn.gets_on() && !wrong!(WhoWaitsIsForgotten) {
+    pub(crate) fn gets_on(&self, took: impl FnOnce() -> Ticks) {
+        if self.turn.came_back(took) && !wrong!(WhoWaitsIsForgotten) {
             self.came.set(true)
         }
     }
     /// An interrupt has ended a stretch of the program.
     pub(crate) fn program_stopped(&self, after: Stretch) {
+        self.measures(after);
         if self.turn.stopped(after) && !wrong!(WhoWaitsIsForgotten) {
             self.came.set(true)
+        }
+    }
+    fn measures(&self, after: Stretch) {
+        let Ticks(way) = self.turn.way();
+        let first = self.pauses_for.0;
+        let took = match after {
+            Stretch::Ran(_) => return S::count(Count::M0),
+            Stretch::Unmoved(Ticks(took)) => took,
+        };
+        use Count::*;
+        if way == 0 {
+            return S::count(M1);
+        }
+        // Against the way out: 1.25, 2, 3, 4, 8, 16 times.
+        let at = [5, 8, 12, 16, 32, 64]
+            .iter()
+            .filter(|&&by| took * 4 >= way * by)
+            .count();
+        if let Some(what) = [M2, M3, M4, M5, M6, M7, M8].get(at) {
+            S::count(*what)
+        }
+        // It would count, and all of what the thread needs would be there.
+        if took >= way * 4 && took * 2 >= first {
+            S::count(M9)
+        }
+        // Against 94 us: 3, 6, 12, 23, 47.
+        let at = [4, 8, 16, 32, 64]
+            .iter()
+            .filter(|&&by| took * 128 >= first * by)
+            .count();
+        if let Some(what) = [M10, M11, M12, M13, M14, M15].get(at) {
+            S::count(*what)
         }
     }
     /// The thread that ran here has gone, and with it what it did.

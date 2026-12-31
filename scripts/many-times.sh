@@ -23,7 +23,7 @@ read -ra names <<< "$*"
 for name in "${names[@]}"; do
     [[ $name =~ ^[A-Za-z0-9_-]+$ ]] || { echo "this is no name of a program: $name" >&2; exit 2; }
 done
-one() { CARRICK_ALONE=yes CARRICK_CASE=$1 cargo test --quiet --locked -p carrick-ladder --test slice3 -- --exact cases_that_run_already; }
+one() { CARRICK_ALONE=yes CARRICK_CASE=$1 cargo test --quiet --locked -p carrick-ladder --test slice3 -- --exact cases_that_run_already --nocapture; }
 cargo test --locked -p carrick-ladder --test slice3 --no-run || exit 1
 SECONDS=0
 
@@ -57,5 +57,6 @@ for name in "${names[@]}"; do
     ((red == 0 && red + green > 0)) || bad=1
     lines+=("$line")
 done
+grep -h "METER" "$said"/* || true
 printf '%s\n' "" "${lines[@]}"
 exit $bad

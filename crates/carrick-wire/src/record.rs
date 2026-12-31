@@ -146,9 +146,25 @@ pub enum Count {
     SpaceStays,
     /// A CPU wrote a page that shows programs the time, just before it went on with a program that has it.
     ClockPageWritten,
+    M0,
+    M1,
+    M2,
+    M3,
+    M4,
+    M5,
+    M6,
+    M7,
+    M8,
+    M9,
+    M10,
+    M11,
+    M12,
+    M13,
+    M14,
+    M15,
 }
 impl Count {
-    pub const ALL: usize = Count::ClockPageWritten as usize + 1;
+    pub const ALL: usize = Count::M15 as usize + 1;
 }
 
 crate::record! {
@@ -262,7 +278,7 @@ const _: () = {
     laid_out(offset_of!(Entry, time) == 0 && offset_of!(Entry, event) == 8);
     laid_out(offset_of!(Entry, thread) == 12);
     laid_out(offset_of!(Entry, a) == 16 && offset_of!(Entry, b) == 24);
-    laid_out(Count::ALL == 31);
+    laid_out(Count::ALL == 47);
     laid_out(size_of::<TraceRing>() == 384 + 2048 * 32);
     laid_out(offset_of!(TraceRing, next) == 0 && offset_of!(TraceRing, counts) == 8);
     laid_out(offset_of!(TraceRing, entries) == 384);

@@ -107,6 +107,15 @@ fn looks_at(
     clock: HostClock,
 ) -> Result<(), String> {
     let (output, counts) = alone_in_a_machine(cpus, image, case, clock)?;
+    let m: Vec<String> = (Count::M0 as usize..Count::ALL)
+        .map(|n| counts.kernel[n].to_string())
+        .collect();
+    eprintln!(
+        "METER {} {cpus} switch {} m {}",
+        case.name,
+        counts.kernel[Count::Switch as usize],
+        m.join(" ")
+    );
     let (out, err) = (&output.stdout.bytes, &output.stderr.bytes);
     let here = RunDigest::of(status(output.end), out, err);
     let same = compare_run(linux, &linux.kernel, &here);

@@ -33,6 +33,8 @@ pub(crate) struct Turn {
     /// The shortest and the longest stretch in which no register has changed.
     shortest: Cell<Ticks>,
     longest: Cell<Ticks>,
+    /// The way out: the shortest stretch of the last turns, whoever had them. 0 if there was none yet.
+    way: Cell<Ticks>,
 }
 /// So many times as long as another one is no way out any more.
 const MUCH: u64 = 4;
@@ -69,9 +71,10 @@ impl Turn {
                 Ticks(first.0 / 2)
             }),
             brake: Cell::new(None),
-            next: Cell::new(first),
+            next: Cell::new(Ticks(first.0 / 4)),
             shortest: Cell::new(Ticks(u64::MAX)),
             longest: Cell::new(Ticks(0)),
+            way: Cell::new(Ticks(0)),
         }
     }
     /// The CPU has taken another thread.
@@ -83,13 +86,37 @@ impl Turn {
             next,
             shortest,
             longest,
+            way: _,
         } = Turn::new(first);
         self.how.set(how.get());
         self.needs.set(needs.get());
         self.brake.set(brake.get());
         self.next.set(next.get());
         self.shortest.set(shortest.get());
-        self.longest.set(longest.get())
+        self.longest.set(longest.get());
+        // It grows a little with each turn, so an old one that no longer fits is gone soon.
+        let way = self.way.get().0;
+        if way != 0 {
+            self.way.set(Ticks(way.saturating_add(way / 8 + 1)))
+        }
+    }
+    /// No stretch is shorter than the way out, whatever has ended it.
+    fn remembers(&self, took: Ticks) {
+        let way = self.way.get();
+        if way == Ticks(0) || took < way {
+            self.way.set(Ticks(took.0.max(1)))
+        }
+    }
+    /// The program has gone out and come back with a call or a fault.
+    #[inline(always)]
+    pub(crate) fn came_back(&self, took: impl FnOnce() -> Ticks) -> bool {
+        self.has_to_know() && {
+            self.remembers(took());
+            self.gets_on()
+        }
+    }
+    pub(crate) fn way(&self) -> Ticks {
+        self.way.get()
     }
     /// The thread has got on. Says whether somebody waits for that.
     ///
@@ -113,15 +140,20 @@ impl Turn {
     /// An interrupt has stopped the program. The same as [`gets_on`](Turn::gets_on), if it has run for long enough.
     pub(crate) fn stopped(&self, after: Stretch) -> bool {
         let ran = match after {
-            Stretch::Ran(took) => took,
+            Stretch::Ran(took) => {
+                self.remembers(took);
+                took
+            }
             Stretch::Unmoved(took) => {
-                let shortest = self.shortest.get().min(took);
+                self.remembers(took);
+                let shortest = self.shortest.get().min(self.way.get());
                 let longest = self.longest.get().max(took);
                 self.shortest.set(shortest);
                 self.longest.set(longest);
                 if longest.0 < shortest.0.saturating_mul(MUCH) || wrong!(ACircleIsNoProgram) {
                     return false;
                 }
+                self.longest.set(Ticks(0));
                 longest
             }
         };
@@ -150,7 +182,11 @@ impl Turn {
         {
             return then;
         }
-        let long = self.next.get();
+        let quarter = self.next.get().0;
+        let long = Ticks(match self.way.get() {
+            Ticks(0) => quarter.saturating_mul(4),
+            Ticks(way) => quarter.max(self.needs.get().0 + way + quarter),
+        });
         let then = Ticks(now.0.saturating_add(long.0));
         if !wrong!(ABrakeNeverGrows) {
             self.next.set(Ticks(long.0.saturating_mul(2)))
