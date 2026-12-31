@@ -22,7 +22,7 @@ use carrick_linux_abi::{
 use carrick_mem::{Map, NoMemory, Pool, Pooled, Ref, Row, Sys, TakeError, Vacant};
 use carrick_sync::{
     Alert, AlsoInRounds, At, AtomU64, Current, Drain, Ended, FamilyL, Gate, InRounds, Killed, Law,
-    Level, Locked, ObjectL, Round, State, Top, Until,
+    Level, Locked, ObjectL, Owed, Round, State, Ticks, Timed, Timer, Top, Until,
 };
 use carrick_wire::{InARow, check, low_half, must, stop};
 use core::{
@@ -49,6 +49,7 @@ use ties::{Moves, Stood, Unties};
 pub(crate) struct Families<S: Sys> {
     families: Pool<Family<S>>,
     members: Pool<Member<S>>,
+    signals: Pool<signal::OfProcess<S>>,
     abouts: Pool<About<S>>,
     memories: Pool<OfTheMemory<S>>,
 }
@@ -57,6 +58,7 @@ impl<S: Sys> Families<S> {
         Families {
             families: Pool::new::<S>(),
             members: Pool::new::<S>(),
+            signals: Pool::new::<S>(),
             abouts: Pool::new::<S>(),
             memories: Pool::new::<S>(),
         }
@@ -80,6 +82,7 @@ impl<S: Sys> Families<S> {
         });
         let family = Ref::new(at, &self.families, Family { known })?;
         let signals = signal::OfProcess::new(at, signal::Whose::First)?;
+        let signals = Ref::new(at, &self.signals, signals)?;
         let about = self.about_the_first(at)?;
         self.member(at, family, Pid::FIRST, signals, about)
     }
@@ -89,19 +92,18 @@ impl<S: Sys> Families<S> {
         let memory = OfTheMemory::new(at, &self.memories, None, None)?;
         Ref::new(at, &self.abouts, About::first(memory))
     }
-    // In a function of its own, or `first` would have room for the process's signals twice on its stack: once by themselves, and once in here.
+    // In a function of its own, or `first` would have room for this beside the process's signals.
     #[inline(never)]
     fn member(
         &'static self,
         at: &mut At<'_, Top>,
         family: Ref<Family<S>>,
         pid: Pid,
-        signals: signal::OfProcess<S>,
+        signals: Ref<signal::OfProcess<S>>,
         about: Ref<About<S>>,
     ) -> Result<Ref<Member<S>>, TakeError> {
-        // With what counts its references, or the heap gives each process 2 KiB. Where the kernel's tests run, its locks and lists are larger,
-        // and in a kernel with planted mistakes each gate has a field more.
-        #[cfg(all(target_os = "none", not(carrick_planted)))]
+        // With what counts its references, or the heap gives each process 2 KiB. Where the kernel's tests run, its locks and lists are larger.
+        #[cfg(target_os = "none")]
         const {
             check(
                 size_of::<Member<S>>() <= 1_024 - 32,
@@ -115,6 +117,7 @@ impl<S: Sys> Families<S> {
             begins: Gate::new(MayBegin(true)),
             children: Gate::new(Children::new()),
             signals,
+            timer: Timer::new(),
             about,
         };
         Ref::new(at, &self.members, member)
@@ -1062,7 +1065,7 @@ impl<S: Sys> Known<S> {
     /// over before the next one begins. All of that needs the family's lock anyway, so it costs no time that anybody else could have used.
     fn leaves(&mut self, at: &mut At<'_, FamilyL>, who: &Member<S>, how: Status) -> AHold<S> {
         let mut hold = AHold::BEGINS;
-        who.signals.are_over(at);
+        who.signals.are_over(at, &who.timer);
         let is_its = |leaving: &Leaving<S>| ptr::eq(&raw const *leaving.who, who);
         if !self.leaving.as_ref().is_some_and(is_its) {
             if !self.knows(who) {
@@ -1355,10 +1358,39 @@ pub(crate) struct Member<S: Sys> {
     /// Where it waits before its first instruction, if its parent has something to do first: [`Unborn::begins_behind_its_parent`].
     begins: Gate<MayBegin, ObjectL, S>,
     children: Gate<Children<S>, ObjectL, S>,
-    /// Whoever sends it a signal finds it in the family, so they are here.
-    pub(crate) signals: signal::OfProcess<S>,
+    /// Whoever sends it a signal finds it in the family, so they are here. They have a piece of memory of their own, or a member would need more
+    /// than 1 KiB. It's there before anybody can find the member, and goes only with it. So nobody asks whether it's there.
+    pub(crate) signals: Ref<signal::OfProcess<S>>,
+    /// Where its alarm waits for its time. What it's set to is with the signals, and whoever changes it has their lock.
+    pub(crate) timer: Timer<S>,
     /// The same goes for whoever asks about it.
     pub(crate) about: Ref<About<S>>,
+}
+/// The time of its alarm has come, or that of an earlier one: setitimer(2).
+impl<S: Sys> Timed for Member<S> {
+    type P = S;
+    type Ref = Ref<Self>;
+    /// No program of Linux reads the time in a page of its container yet (#5402). Whoever gives them one names that container here.
+    fn owed(&self) -> Option<&Owed<S>> {
+        None
+    }
+    fn time_is_over(this: &Ref<Self>, at: &mut At<'_, Drain>, now: Ticks) {
+        let mut heard = Heard::NOTHING;
+        this.family.known.with(at, |known, at| {
+            let found = known.knows(this).then(|| known.found_one(this.pid));
+            let Some(Some(Found::Lives { member, process })) = found else {
+                return;
+            };
+            let mut budget = signal::Budget::of_one_hold();
+            let sent = member.signals.rings(at, now, process, member, &mut budget);
+            known.has_heard(at, member, sent, (&mut budget, &mut heard))
+        });
+        heard.finishes(
+            at,
+            &mut signal::Budget::of_one_hold(),
+            signal::goes_on_at_once,
+        )
+    }
 }
 impl<S: Sys> Pooled for Member<S> {
     fn last(&mut self, _: &mut At<'_, Drain>) {}
@@ -2119,6 +2151,7 @@ impl<S: Sys> Member<S> {
     ) -> Result<Unborn<S>, NoChild> {
         let (signals, held_back, name, sent_to_many) =
             self.signals.copy(at, caller)?.ok_or(NoChild::Signal)?;
+        let signals = Ref::new(at, &self.all.signals, signals)?;
         let first_place = signal::ThreadPlace::new(at)?;
         let about = self.about_a_child(at, memory)?;
         let place = Place::new(at)?;
@@ -4507,14 +4540,24 @@ mod planted {
 pub(crate) enum ThreadState {
     Running,
     Sleeping,
+    Stopped,
     Zombie,
 }
 impl ThreadState {
-    /// Bare: ASCII state letter (`R`, `S`, `Z`).
+    /// One rule for a live thread's state in both `/proc/.../stat` and `/proc/.../status`.
+    pub(crate) const fn of_live(live: signal::LiveState) -> ThreadState {
+        match live {
+            signal::LiveState::Stopped => ThreadState::Stopped,
+            signal::LiveState::Sleeping => ThreadState::Sleeping,
+            signal::LiveState::Running => ThreadState::Running,
+        }
+    }
+    /// Bare: ASCII state letter (`R`, `S`, `T`, `Z`).
     pub(crate) const fn letter(self) -> u8 {
         match self {
             ThreadState::Running => b'R',
             ThreadState::Sleeping => b'S',
+            ThreadState::Stopped => b'T',
             ThreadState::Zombie => b'Z',
         }
     }
@@ -4810,11 +4853,7 @@ impl<S: Sys> Family<S> {
                 } => {
                     let nth = checked.nth.unwrap_or(*main);
                     if let Some(ts) = member.signals.proc_thread_stat(at, nth, *main) {
-                        let state = if ts.waiting {
-                            ThreadState::Sleeping
-                        } else {
-                            ThreadState::Running
-                        };
+                        let state = ThreadState::of_live(ts.state);
                         Some(ProcStat {
                             tid: checked.tid,
                             name: ts.name,
@@ -4891,11 +4930,7 @@ impl<S: Sys> Family<S> {
                 } => {
                     let nth = checked.nth.unwrap_or(*main);
                     if let Some(ts) = member.signals.proc_thread_status(at, nth, *main) {
-                        let state = if ts.waiting {
-                            ThreadState::Sleeping
-                        } else {
-                            ThreadState::Running
-                        };
+                        let state = ThreadState::of_live(ts.state);
                         Some(ProcStatus {
                             tgid: checked.owner_pid,
                             tid: checked.tid,
@@ -5139,11 +5174,7 @@ impl<S: Sys> Family<S> {
             }
         };
         let ts = member.signals.proc_thread_stat(at, nth, main)?;
-        let state = if ts.waiting {
-            ThreadState::Sleeping
-        } else {
-            ThreadState::Running
-        };
+        let state = ThreadState::of_live(ts.state);
         Some(ProcStat {
             tid,
             name: ts.name,

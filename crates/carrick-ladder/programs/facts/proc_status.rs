@@ -35,5 +35,18 @@ pub const PROGRAM: Program = Program::manual(
                 ..Case::plain("proc_status")
             })
         },
+        Facts {
+            after: After::ends(
+                &[exits(0), exits(1)],
+                "it prints State for a stopped child, and goes on",
+            ),
+            may_never_end: Some("it polls /proc/<pid>/syscall until the child sleeps in read"),
+            may_miss: &[SCHED_YIELD],
+            ..Facts::of(Case {
+                name: "proc_status-stopped",
+                args: &["stopped"],
+                ..Case::plain("proc_status")
+            })
+        },
     ],
 );

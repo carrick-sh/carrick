@@ -16,11 +16,15 @@ carrick_wire::mistakes! {
     ///
     /// The token test needs no luck for this: whoever takes the token lets the other one go in its own wait, and there nobody hands over the
     /// result. Only a later change of the state does.
+    ///
+    /// Two rules see it. A state that knows its line still counts the one who has gone, so I14 speaks at the end of that hold. At any other
+    /// gate the sleeper itself says I3. A storm goes through gates of both kinds, and only luck says which comes first (#5686). So each test
+    /// here goes to one kind: the first program of `every_wait_may_take_a_while` says I3 on one CPU, before anything happens to it.
     GrantOutsideLock => [
         "carrick-sync model::threads::many::wake_one"
             says "I3: the result doesn't match the winner",
-        "carrick-ladder a_storm_on_more_cpus_than_the_host_has"
-            says "I3: the result doesn't match the winner",
+        "carrick-sync model::line::many::the_first_one_leaves"
+            says "I14: a state is wrong about who waits for it",
         "carrick-ladder every_wait_may_take_a_while"
             says "I3: the result doesn't match the winner",
         "carrick-ladder a_token_between_two_cpus"
@@ -550,6 +554,12 @@ carrick_wire::mistakes! {
     /// Not in this crate: a timer that was set again takes a late call for the new time.
     TrustsALateCall => ["carrick-sync model::objects::many::object_timer_set_again_as_it_fires"
         says "it fired at 5 for 9"];
+    /// Whoever sets a timer knows only of its own clock, and the timer still stands at another one.
+    ATimerIsSetWhereItStands => ["carrick-sync model::objects::many::object_timer_moves_to_another_clock"
+        says "O2: a node was enrolled twice"];
+    /// Whoever stops a timer looks for it at its own CPU's clock.
+    ATimerLeavesThisCpusClock => ["carrick-sync model::objects::many::object_timer_moves_to_another_clock"
+        says "O4: a node waits at another address than this gate's"];
     /// It reads a counter itself. So the call for its old time tells of the new one, which nobody has noted.
     ATimerLooksForItself => ["carrick-sync model::objects::many::object_timer_set_again_as_its_counter_goes_on"
         says "a timer says that its time is over, and nobody has noted it"];

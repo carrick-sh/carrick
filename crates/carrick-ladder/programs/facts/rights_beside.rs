@@ -5,7 +5,7 @@ use crate::facts::*;
 pub const PROGRAM: Program = Program::manual(
     "rights_beside",
     &[Facts {
-        due: Due::With(Slice(5)),
+        due: Due::AlreadyIn(Slice(5)),
         ..Facts::of(Case::plain("rights_beside"))
     }],
 );

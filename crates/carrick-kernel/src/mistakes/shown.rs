@@ -37,4 +37,6 @@ carrick_wire::mistakes! {
     /// A thing ends, and is still on the list.
     TheListKeepsWhatHasGone => ["carrick-kernel model::shown::many::it_leaves_the_list_as_it_ends" says "a rest is left behind",
         "carrick-kernel model::shown::ships::it_leaves_the_list_as_it_ends" says "a rest is left behind"];
+    /// The kernel's thread wakes a program, and no alarm is set for its CPU. The program gets it only once nothing is left on the list.
+    TheRestsHaveNoSlice => ["carrick-ladder whoever_the_rests_wake_gets_the_cpu" says "had heard before the program got the CPU"];
 }

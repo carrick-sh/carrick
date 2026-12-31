@@ -34,6 +34,7 @@ pub struct Linux<S: Sys> {
     processes: Pool<LinuxProcess<S>>,
     pub(crate) files: Pool<OpenFile<S>>,
     mounts: Pool<Mounts<S>>,
+    stands: Pool<paths::Stand<S>>,
     procs: Pool<Proc<S>>,
     pub(crate) pipes: Pipes<S>,
     futexes: Futexes<S>,
@@ -56,6 +57,7 @@ impl<S: Sys> Linux<S> {
             processes: Pool::new::<S>(),
             files: Pool::new::<S>(),
             mounts: Pool::new::<S>(),
+            stands: Pool::new::<S>(),
             procs: Pool::new::<S>(),
             pipes: Pipes::default(),
         }
@@ -101,10 +103,7 @@ impl<S: Sys> LinuxThread<S> {
     }
     /// Its process's signals, bound to this thread.
     pub(crate) fn signals(&self) -> signal::ForThread<'_, S> {
-        signal::ForThread::new(
-            &self.process.family.member.signals,
-            self.family.called.nth(),
-        )
+        signal::ForThread::new(&self.process.family.member, self.family.called.nth())
     }
     /// What a child of this process starts with, which `member` will be in its family, and its first thread `family`. Whoever
     /// gives a part something that a fork doesn't just copy says here what becomes of it: its `clone` no longer builds then, or
@@ -154,7 +153,7 @@ impl<S: Sys> LinuxThread<S> {
             },
             files,
             pipe: pipe.clone(),
-            paths: paths.copy(at),
+            paths: paths.copy(at, &linux.stands, as_a.stands)?,
             memory: memory.clone(),
         };
         // Two that run beside each other can't have one other stack: sigaltstack(2).
@@ -316,7 +315,7 @@ where
             },
             files: files::OfProcess::first(at, &self.files, &what.stdio)?,
             pipe: Default::default(),
-            paths: paths::OfProcess::new(mounts),
+            paths: paths::OfProcess::new(at, &self.stands, mounts)?,
             memory: Default::default(),
         };
         let family = process::OfThread::of_the_first(&process.family.member);
@@ -361,7 +360,7 @@ where
             family: process::OfProcess { member },
             files: files::OfProcess::first(at, &self.files, &[None, None, None])?,
             pipe: Default::default(),
-            paths: paths::OfProcess::new(mounts),
+            paths: paths::OfProcess::new(at, &self.stands, mounts)?,
             memory: Default::default(),
         };
         let family = process::OfThread::of_the_first(&process.family.member);
@@ -393,7 +392,8 @@ where
     ) -> Result<Roles<S>, StartError> {
         self.admit_inner(at, what).map(|(roles, _)| roles)
     }
-    /// The kernel asks each thread by itself. An entry of a set waits too, and has none.
+    /// The kernel asks each thread by itself. An alarm is shown by its process. An entry of a set waits too, and has
+    /// no thread.
     fn audit(&self, idle: &mut AllIdle<'_, S>) -> Result<(), Finding> {
         if wrong!(NobodyShowsASetsEntries) {
             return Ok(());
@@ -605,8 +605,12 @@ impl<S: Sys> ProcessRole<S> for LinuxProcess<S> {
     fn oom_weight(&self) -> u8 {
         1
     }
-    fn audit(&self, _: &mut AllIdle<'_, S>) -> Result<(), Finding> {
-        Ok(())
+    /// Its alarm waits by itself, without a thread.
+    fn audit(&self, idle: &mut AllIdle<'_, S>) -> Result<(), Finding> {
+        if wrong!(NobodyShowsAnAlarm) {
+            return Ok(());
+        }
+        idle.look_at_a_timer(&self.family.member.timer)
     }
     fn describe(&self, out: &mut StallReport) {
         // A report that is full has no room to say so.
