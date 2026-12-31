@@ -600,6 +600,10 @@ at any time, and so may the store's `clean_up`: a machine that has the file keep
   One such as `ldadd` or `cas` whose address isn't a multiple of its size, but that stays within 16 aligned bytes, works on a host's CPU that has FEAT_LSE2. It ends the program with SIGBUS on any other, and always on a soft CPU. So does Linux, from CPU to CPU. Linux tells a program whether it works (`HWCAP_USCAT`), and here a program isn't told of it.
   *Why:* It's as with the entry above.
 
+- **Threads that compute may get unequal shares of a CPU beside a very short sleep.**
+  Some threads compute on one CPU, and another one there sleeps for a very short time, again and again. Each of those that compute gets on in every turn that it has, but one of them may get much less of the CPU than the others. Linux gives them about the same ([#5778](https://github.com/carrick-sh/carrick/issues/5778)).
+  *Why:* Which share each one should get isn't decided yet. No call gives a wrong answer by it.
+
 - **Addresses are the same in each run.**
   A program always finds its stack at the same address. One that can go anywhere is always 2^46 above the addresses in its file. On Linux it's somewhere else each time, and that makes a mistake in a program harder to misuse. **That protection is missing here** ([#4714](https://github.com/carrick-sh/carrick/issues/4714)).
   *Why:* A run that fails can be repeated exactly, and that is worth more while carrick is an experiment.
