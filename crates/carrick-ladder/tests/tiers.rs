@@ -54,11 +54,14 @@ fn says(folder: &Path, branch_and_draft: [&str; 2], files: &str) -> Option<Strin
     out.status.success().then_some(said)
 }
 
-const TEXT: &str = "code=false\nfull=false\nlater=false\n";
-const QUICK: &str = "code=true\nfull=false\nlater=false\n";
+const TEXT: &str = "code=false\nfull=false\nlater=false\nrecords=false\n";
+const QUICK: &str = "code=true\nfull=false\nlater=false\nrecords=false\n";
+const QUICK_RECORDS: &str = "code=true\nfull=false\nlater=false\nrecords=true\n";
 /// Quick for now. The full set has to follow.
-const LATER: &str = "code=true\nfull=false\nlater=true\n";
-const FULL: &str = "code=true\nfull=true\nlater=false\n";
+const LATER: &str = "code=true\nfull=false\nlater=true\nrecords=false\n";
+const LATER_RECORDS: &str = "code=true\nfull=false\nlater=true\nrecords=true\n";
+const FULL: &str = "code=true\nfull=true\nlater=false\nrecords=false\n";
+const FULL_RECORDS: &str = "code=true\nfull=true\nlater=false\nrecords=true\n";
 const DRAFT: [&str; 2] = ["work/one", "true"];
 const READY: [&str; 2] = ["work/one", "false"];
 const BATCH: [&str; 2] = ["batch/one", "true"];
@@ -107,8 +110,8 @@ fn each_change_has_its_tier() {
         ("crates/a/tests/new.rs\n", QUICK, QUICK, FULL),
         ("crates/a/tests/check.rs\n", LATER, FULL, FULL),
         ("crates/a/tests/check/more.rs\n", LATER, FULL, FULL),
-        // A commit that changes nothing.
-        ("", LATER, FULL, FULL),
+        // A commit that changes nothing: cannot tell what changed, so check records too (except in a batch).
+        ("", LATER_RECORDS, FULL_RECORDS, FULL),
     ] {
         for (of, want) in [(DRAFT, draft), (READY, ready), (BATCH, batch)] {
             assert_eq!(
@@ -225,7 +228,12 @@ fn our_own_list_leaves_out_what_is_sensitive() {
         "Cargo.lock",
         "rust-toolchain.toml",
     ] {
-        assert_eq!(to(file).as_deref(), Some(FULL), "{file}")
+        let want = if file.starts_with("crates/carrick-ladder/") {
+            FULL_RECORDS
+        } else {
+            FULL
+        };
+        assert_eq!(to(file).as_deref(), Some(want), "{file}")
     }
     // And something is quick, or there would be no tiers.
     let quick = "crates/carrick-guest-linux/src/attributes.rs";
@@ -482,6 +490,7 @@ fn the_workflow_does_what_the_script_says() {
         .filter(|line| line.starts_with("      - if: needs."));
     assert_eq!(steps.count(), 0, "another step that a quick run leaves out");
     carrick_ladder::plant::check_pack_wiring(&workflow).expect("checks.yml pack wiring");
+    carrick_ladder::ready::check_records_wiring(&workflow).expect("checks.yml records wiring");
 }
 
 #[test]
@@ -513,4 +522,164 @@ fn workflow_pack_lines_are_checked() {
         "CARRICK_MISTAKES_PREBUILT_WRITE:",
     );
     check_pack_wiring(&swapped).expect_err("workflow without pack wiring must be refused");
+}
+
+#[test]
+fn a_pull_request_without_a_ladder_file_does_not_check_records() {
+    let list = format!("{LIST}crates/carrick-ladder/programs/\n");
+    let ours = folder("tiers-records-filter", &list);
+    fs::create_dir_all(ours.join("crates/carrick-ladder/programs")).expect("our own directory");
+
+    let non_ladder = "crates/a/src/quick.rs\n";
+    let ladder = "crates/carrick-ladder/programs/hello.rs\n";
+    let renamed_from_ladder = "crates/carrick-ladder/programs/old.rs\tcrates/a/src/quick.rs\n";
+    let renamed_to_ladder = "crates/a/src/quick.rs\tcrates/carrick-ladder/programs/new.rs\n";
+
+    // Without a ladder file, records=false so `what` does not install rustup or build anything.
+    assert_eq!(says(&ours, DRAFT, non_ladder).as_deref(), Some(QUICK));
+    assert_eq!(says(&ours, READY, non_ladder).as_deref(), Some(QUICK));
+    assert_eq!(says(&ours, BATCH, non_ladder).as_deref(), Some(FULL));
+
+    // With a ladder file (or rename touching crates/carrick-ladder/), records=true except on a batch.
+    for files in [ladder, renamed_from_ladder, renamed_to_ladder] {
+        assert_eq!(
+            says(&ours, DRAFT, files).as_deref(),
+            Some(QUICK_RECORDS),
+            "draft: {files:?}"
+        );
+        assert_eq!(
+            says(&ours, READY, files).as_deref(),
+            Some(QUICK_RECORDS),
+            "ready: {files:?}"
+        );
+        assert_eq!(
+            says(&ours, BATCH, files).as_deref(),
+            Some(FULL),
+            "batch: {files:?}"
+        );
+    }
+
+    // An empty (unreadable) file list checks records on non-batch PRs, never guesses.
+    assert_eq!(says(&ours, DRAFT, "").as_deref(), Some(LATER_RECORDS));
+    assert_eq!(says(&ours, READY, "").as_deref(), Some(FULL_RECORDS));
+    assert_eq!(says(&ours, BATCH, "").as_deref(), Some(FULL));
+}
+
+#[test]
+fn a_missing_record_stops_the_run() {
+    use carrick_ladder::{
+        native::RecordError,
+        programs::{Case, TargetArch, recorded},
+        ready::{gate_records, missing_records_in, records_missing},
+    };
+    let ask = "ask-linux.sh".to_owned();
+    let missing_err = || Some(RecordError::NoRecordYet { ask: ask.clone() });
+
+    // 1. No record at all (missing on both CPUs).
+    let both_missing = missing_records_in(vec![
+        (Case::plain("forks"), TargetArch::X86_64, missing_err()),
+        (Case::plain("forks"), TargetArch::Aarch64, missing_err()),
+    ]);
+    assert_eq!(both_missing.lines.len(), 2);
+    assert_eq!(both_missing.cases, ["forks"]);
+    let err = gate_records("work/one", &both_missing).expect_err("a missing record must fail");
+    assert!(err.contains("forks on x86_64:"), "{err}");
+    assert!(err.contains("forks on aarch64:"), "{err}");
+    assert_eq!(err.lines().last(), Some("scripts/ask-linux.sh forks"));
+
+    // 2. A record for one CPU only (present on x86_64, missing on aarch64, and vice versa).
+    for (present, absent) in [
+        (TargetArch::X86_64, TargetArch::Aarch64),
+        (TargetArch::Aarch64, TargetArch::X86_64),
+    ] {
+        let one_missing = missing_records_in(vec![
+            (Case::plain("heirs"), present, None),
+            (Case::plain("heirs"), absent, missing_err()),
+        ]);
+        assert_eq!(one_missing.lines.len(), 1);
+        let err = gate_records("work/one", &one_missing).expect_err("a missing record must fail");
+        assert!(
+            err.contains(&format!("heirs on {}:", absent.name())),
+            "{err}"
+        );
+        assert_eq!(err.lines().last(), Some("scripts/ask-linux.sh heirs"));
+    }
+
+    // 3. Both CPUs present.
+    let all_present = missing_records_in(vec![
+        (Case::plain("hello"), TargetArch::X86_64, None),
+        (Case::plain("hello"), TargetArch::Aarch64, None),
+    ]);
+    assert!(all_present.lines.is_empty());
+    assert!(gate_records("work/one", &all_present).is_ok());
+
+    // 4. A case allowed to have no record on a CPU (`limits` on x86_64) is excluded by `recorded`,
+    //    and the live repo has zero missing records.
+    assert!(
+        !recorded(TargetArch::X86_64).any(|c| c.name == "limits"),
+        "limits on x86_64 is allowed to have no record"
+    );
+    let live = records_missing().expect("repo records must be readable");
+    assert!(
+        live.lines.is_empty(),
+        "clean repo should have all records: {:?}",
+        live.lines
+    );
+
+    // 5. A batch/ branch always gets everything, whatever is missing.
+    assert!(gate_records("batch/1231-0000", &both_missing).is_ok());
+}
+
+#[test]
+fn workflow_records_lines_are_checked() {
+    use carrick_ladder::ready::check_records_wiring;
+    let good = "\njobs:\n  what:\n    timeout-minutes: 8\n    steps:\n      - id: tier\n        run: scripts/tier.sh\n      - if: steps.tier.outputs.records == 'true'\n        run: rustup toolchain install --no-self-update\n      - if: steps.tier.outputs.records == 'true'\n        run: cargo run --locked -p carrick-ladder --bin take_records -- --records \"$BRANCH\"\n  lint:\n    needs: what\n";
+    assert!(check_records_wiring(good).is_ok());
+
+    let no_gate = good.replace(
+        "- if: steps.tier.outputs.records == 'true'\n        run: cargo run",
+        "- run: cargo run",
+    );
+    check_records_wiring(&no_gate).expect_err("ungated records check must be refused");
+
+    let no_install = good.replace(
+        "run: rustup toolchain install --no-self-update",
+        "run: true",
+    );
+    check_records_wiring(&no_install).expect_err("missing toolchain install gate must be refused");
+}
+
+#[test]
+fn a_failing_or_garbled_awk_is_an_error() {
+    let bin = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/tiers");
+    let path = format!(
+        "{}:{}",
+        bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    for (name, mode) in [
+        ("tiers-awk-fails", "fail"),
+        ("tiers-awk-bogus-kind", "bogus-kind"),
+        ("tiers-awk-bogus-flag", "bogus-flag"),
+    ] {
+        let ours = folder(name, LIST);
+        let mut sh = Command::new("sh");
+        sh.arg(ours.join("scripts/tier.sh"))
+            .args(DRAFT)
+            .env("PATH", &path)
+            .env("CARRICK_FAKE_AWK", mode)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let mut sh = sh.spawn().expect("sh");
+        let mut input = sh.stdin.take().expect("a pipe");
+        let _ = input.write_all(b"crates/a/src/lock.rs\n");
+        drop(input);
+        let out = sh.wait_with_output().expect("it ends");
+        assert!(
+            !out.status.success(),
+            "{name}: tier.sh must fail when awk fails or prints nonsense, got stdout: {}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+    }
 }

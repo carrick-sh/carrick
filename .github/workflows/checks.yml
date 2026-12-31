@@ -21,7 +21,7 @@ jobs:
   # Documents alone can't break the code. So then only the job `documents` runs, and all others are skipped.
   what:
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 8
     permissions:
       contents: read
       pull-requests: read
@@ -49,6 +49,13 @@ jobs:
           read -r count draft <<< "$pull"
           test "$(wc -l < "$RUNNER_TEMP/files")" -eq "$count"
           scripts/tier.sh "$BRANCH" "$draft" < "$RUNNER_TEMP/files" | tee -a "$GITHUB_OUTPUT"
+      # Records first: if a ladder file changed on a non-batch PR, fail before starting the big jobs when any record is missing.
+      - if: steps.tier.outputs.records == 'true'
+        run: rustup toolchain install --no-self-update
+      - if: steps.tier.outputs.records == 'true'
+        env:
+          BRANCH: ${{ github.head_ref }}
+        run: cargo run --locked -p carrick-ladder --bin take_records -- --records "$BRANCH"
       # The parts that the job `miri` runs side by side.
       - id: miri
         run: |
