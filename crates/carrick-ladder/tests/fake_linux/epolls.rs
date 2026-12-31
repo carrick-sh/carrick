@@ -215,6 +215,7 @@ fn a_stop_ends_a_wait_for_a_set() {
     const TIME: u32 = 1_000;
     alone("epolls::a_stop_ends_a_wait_for_a_set", || {
         let mut one = OneByOne::new();
+        one.host.stop_the_clock();
         for (time, comes) in [
             (FOR_EVER, false),
             (FOR_EVER, true),
