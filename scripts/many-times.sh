@@ -80,6 +80,6 @@ for name in "${names[@]}"; do
     ((red == 0 && red + green > 0)) || bad=1
     lines+=("$line")
 done
-grep -h "METER" "$said"/* || true
+for each in "$said"/*; do [ "${each##*/}" = first ] || grep -h "METER" "$each"; done || true
 printf '%s\n' "" "${lines[@]}"
 exit $bad
