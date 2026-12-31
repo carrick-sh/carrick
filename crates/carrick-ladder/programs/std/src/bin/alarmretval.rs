@@ -20,10 +20,7 @@ fn main() {
         let dt2 = (t1.elapsed() + Duration::from_millis(500)).as_secs() as u32;
 
         println!("fresh_alarm_returns_zero={}", r0 == 0);
-        println!(
-            "cancel_returns_remaining={}",
-            r1 <= 300 && 300 - r1 <= dt1
-        );
+        println!("cancel_returns_remaining={}", r1 <= 300 && 300 - r1 <= dt1);
         println!("big_alarm_returns_zero={}", r2 == 0);
         println!("big_cancel_exact={}", r3 <= big && big - r3 <= dt2);
     }
