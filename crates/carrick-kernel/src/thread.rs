@@ -4,7 +4,9 @@ use crate::{
     Trouble, WallWaiters, drain_here, finishes,
     picker::picks,
     process::{Borrowed, Goes, Lent, Sole},
+    sched::Where,
     trace::{count, trace},
+    turn::Stretch,
     worked::{Share, Usage},
 };
 use carrick_arch::{
@@ -571,7 +573,7 @@ impl<'a, S: Sys> Cx<'a, S> {
         let cpu = ThisCpu::<S>::mine();
         cpu.slice_ended.set(false);
         cpu.voluntary_yield.set(true);
-        (self.kernel().sched.give_way)(&mut self.at.lend())
+        (self.kernel().sched.give_way)(&mut self.at.lend(), Where::InTheKernel)
     }
     /// This thread may run on these CPUs from now on, and is on one of them when this returns. It says no, and changes nothing, if the
     /// machine has none of them.
@@ -770,6 +772,11 @@ impl<'a, S: Sys> Cx<'a, S> {
             if !wrong!(NobodySaysThatItGoesIn) {
                 self.thread.share.goes_in(now)
             }
+            let went_in = now;
+            let before = ThisCpu::<S>::mine()
+                .turn
+                .has_to_know()
+                .then(|| self.regs().mark());
             let left = S::A::enter_user(self.regs());
             let now = S::A::now();
             trace::<S>(now, Event::LeaveUser, self.regs().pc(), 0);
@@ -777,6 +784,23 @@ impl<'a, S: Sys> Cx<'a, S> {
                 self.thread.share.comes_out(now)
             }
             left_at = LeftAt::of(&left.trap);
+            let cpu = ThisCpu::<S>::mine();
+            match left.trap {
+                // As it was, nothing has run, whatever the clock says: the interrupt was there first. Or it turns in a circle.
+                Trap::Pending => {
+                    if let Some(before) = before {
+                        let has_moved =
+                            self.regs().mark() != before || wrong!(TheRegistersSayNothing);
+                        let took = Ticks(now.0.saturating_sub(went_in.0));
+                        cpu.program_stopped(if has_moved {
+                            Stretch::Ran(took)
+                        } else {
+                            Stretch::Unmoved(took)
+                        })
+                    }
+                }
+                Trap::Syscall { .. } | Trap::PageFault { .. } | Trap::Fault(_) => cpu.gets_on(),
+            }
             self.see_to(left)
         }
     }
@@ -816,7 +840,7 @@ impl<'a, S: Sys> Cx<'a, S> {
             // Each CPU may have a program that never calls. So whoever is ready gets this one now, and the control
             // thread gets one for every command. After that the word may say something new.
             if ThisCpu::<S>::mine().has_to_look() {
-                (self.kernel().sched.give_way)(&mut self.at.lend());
+                (self.kernel().sched.give_way)(&mut self.at.lend(), Where::AtTheDoor);
                 continue;
             }
             // Last, so that it's this CPU if the role finds nothing to do. What it does may sleep, and the thread is on another one after

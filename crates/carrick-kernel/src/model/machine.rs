@@ -236,7 +236,7 @@ pub fn start_with<const SHIPS: bool>(frames: usize, kinds: Add<Loom<SHIPS>>) {
             prepare,
             may_run: may_run::<SHIPS>,
             unused_stack,
-            give_way: |_| unreachable!("nobody here has a turn to give"),
+            give_way: |_, _| unreachable!("nobody here has a turn to give"),
             cpus: |_| CpuSet::only(CpuId(0)),
             inherits: |_, _, _| (),
             allowed: |_, _| CpuSet::only(CpuId(0)),
@@ -716,6 +716,9 @@ impl UserRegs for Regs {
     }
     fn call_words(&self) -> (u64, [u64; 6]) {
         (0, [0; 6])
+    }
+    fn mark(&self) -> Mark {
+        Mark::of(&[])
     }
 }
 /// The frame's number is behind [`Pte::BITS`], and what kind of entry it is in the lowest of those. No program here runs any code.
