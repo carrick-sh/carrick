@@ -243,8 +243,6 @@ impl<S: Sys> Pooled for Pieces<S> {
 impl<S: Sys> Pieces<S> {
     /// An operation has so many at most. A guess: as many as the longest list that a call of today's systems takes. The list of so many takes
     /// four pages.
-    ///
-    /// Bare: a count of pieces.
     pub const MOST: usize = 1_024;
     /// Room for so many. If that is more than [`MOST`](Self::MOST), it takes no memory.
     ///
@@ -1030,10 +1028,8 @@ impl<S: Sys> Cx<'_, S> {
     }
 }
 impl<S: Sys> Operations<S> {
-    /// So many operations may a program have that nobody has told the end of. A guess, which the first user may change. It's there because an
-    /// operation is the kernel's memory: without a limit, one program could have all of it.
-    ///
-    /// Bare: a count of operations.
+    /// So many operations may a program have that nobody has told the end of. A guess, which the first user may change. Each of them
+    /// is the kernel's memory, so there is an end to it.
     pub const MOST: usize = 65_536;
     /// All that it needs, before anything has begun. It counts for `by`. Programs come here by [`Cx::operations`], and only a test without a
     /// process by itself.
@@ -1194,7 +1190,7 @@ impl<S: Sys> Operations<S> {
         });
         made.map_err(|_| NotBegun::TheProgramGoes)?
     }
-    /// Bare: so many bytes for each row, wherever they lie.
+    /// So many bytes for each row, wherever they lie.
     const A_ROW: usize = size_of::<Row<S>>() + 2 * Vacant::<Nr, Ref<Row<S>>, S>::LEN;
     /// The entry is there, so others may find the row. Says why, if that is too late.
     fn shows<H: Level>(

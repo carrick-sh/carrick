@@ -232,7 +232,7 @@ pub struct Purse<S: Sys> {
     by: Ref<Tally<S>>,
     /// So many of those that have a limit.
     many: S::U64,
-    /// Bare: a count of bytes, of all together.
+    /// So many bytes have all together.
     bytes: S::U64,
 }
 /// One of them. It counts until it goes.
@@ -288,6 +288,8 @@ impl<S: Sys> Purse<S> {
     }
     /// Each change counts just the frames that begin between the sum before it and the one after. So whatever CPUs do at once, all of them
     /// together count what is there. In between the container's sum may be a frame off for each CPU that is just here.
+    ///
+    /// Bare: a count of bytes.
     fn more(&self, bytes: usize) {
         let before = self.bytes.add(bytes as u64, Relaxed);
         let after = before.wrapping_add(bytes as u64);
@@ -295,6 +297,7 @@ impl<S: Sys> Purse<S> {
             .held
             .add(frames(after).wrapping_sub(frames(before)), Relaxed);
     }
+    /// Bare: a count of bytes.
     fn fewer(&self, bytes: usize) {
         let before = self.bytes.sub(bytes as u64, Relaxed);
         let after = before.wrapping_sub(bytes as u64);
