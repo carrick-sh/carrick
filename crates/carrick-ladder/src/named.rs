@@ -128,6 +128,15 @@ pub fn run_in(arch: TargetArch, which: impl Fn(Image) -> bool) -> Vec<&'static C
     let slices = SLICES.iter().filter(|early| which(early.image));
     slices.flat_map(|early| early.run(arch)).collect()
 }
+/// Those in these images that do what Linux does already. A case that still misses a call runs too, but nobody knows what is right for it at a
+/// place where it stumbles.
+pub fn already_in(arch: TargetArch, which: impl Fn(Image) -> bool) -> Vec<&'static Case> {
+    without_those_that_wait(run_in(arch, which), &RUN_ALREADY)
+}
+fn without_those_that_wait(mut cases: Vec<&'static Case>, already: &[&str]) -> Vec<&'static Case> {
+    cases.retain(|case| already.contains(&case.name) || wrong!(WhoeverWaitsStumblesToo));
+    cases
+}
 /// They stumble in a pull request: `tests/stumble.rs`.
 pub fn stumble(arch: TargetArch) -> Vec<&'static Case> {
     let not_here = facts::names(|its| match its.stumbles {
@@ -140,7 +149,7 @@ pub fn stumble(arch: TargetArch) -> Vec<&'static Case> {
     let not_here: Vec<_> = unfinished(arch, Form::First).chain(not_here).collect();
     let its = |case: &&Case| !not_here.contains(&case.name);
     // Those of the small image come along, though their slice isn't done.
-    let later = run_in(arch, |image| image == Image::Small);
+    let later = already_in(arch, |image| image == Image::Small);
     slice_2(arch).chain(later).filter(its).collect()
 }
 
@@ -160,10 +169,7 @@ pub fn have_to_pass(
 ) -> Vec<(&'static str, Option<&'static str>)> {
     let not_yet: Vec<_> = unfinished(arch, Form::First).collect();
     // The others of their slice run too, but nobody holds them to Linux yet.
-    let already = run_in(arch, |_| !wrong!(WhatRunsAlreadyMayFail));
-    let already = already
-        .into_iter()
-        .filter(|case| RUN_ALREADY.contains(&case.name));
+    let already = already_in(arch, |_| !wrong!(WhatRunsAlreadyMayFail));
     let cases = slice_2(arch).chain(already);
     let cases = cases.filter(|case| programs.contains(&case.program));
     let cases = cases.filter(|case| !not_yet.contains(&case.name));
@@ -646,6 +652,15 @@ mod tests {
             [("other_stack", Some(alone))],
             "nobody runs it beside busy processes"
         )
+    }
+
+    #[test]
+    fn whoever_waits_doesnt_stumble() {
+        let two =
+            slice_2(TargetArch::X86_64).filter(|case| ["forks", "heirs"].contains(&case.name));
+        let all = without_those_that_wait(two.collect(), &["heirs"]);
+        let names: Vec<_> = all.iter().map(|case| case.name).collect();
+        assert_eq!(names, ["heirs"], "a case that still misses a call stumbles")
     }
 
     #[test]

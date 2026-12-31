@@ -7,7 +7,7 @@ pub const PROGRAM: Program = Program::manual(
             due: Due::Later {
                 slice: Slice(5),
                 until: Until::AProgramNeedsIt,
-                why: "it watches a signal descriptor in an epoll set (#5693)",
+                why: "it puts a signalfd into a set. No program that the step has to run does that (#5693)",
             },
             ..Facts::of(Case::plain("signalfd_epolls"))
         },
@@ -15,7 +15,7 @@ pub const PROGRAM: Program = Program::manual(
             due: Due::Later {
                 slice: Slice(5),
                 until: Until::AProgramNeedsIt,
-                why: "it watches a signal descriptor in an epoll set (#5693)",
+                why: "it puts a signalfd into a set. No program that the step has to run does that (#5693)",
             },
             ..Facts::of(Case {
                 name: "signalfd_epolls-callers",
