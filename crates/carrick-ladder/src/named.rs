@@ -144,7 +144,8 @@ pub fn stumble(arch: TargetArch) -> Vec<&'static Case> {
         Stumbles::AsTimeAllows
         | Stumbles::Everywhere(_)
         | Stumbles::EachPlaceToo(_)
-        | Stumbles::InParts(_) => false,
+        | Stumbles::InParts(_)
+        | Stumbles::EachKind(_) => false,
     });
     let not_here: Vec<_> = unfinished(arch, Form::First).chain(not_here).collect();
     let its = |case: &&Case| !not_here.contains(&case.name);
@@ -184,7 +185,7 @@ pub fn have_to_pass(
 }
 
 /// A change of so many cases is more than somebody's new programs, and their runs alone would take too long. Then chance decides, as it
-/// does for a batch. Each of these runs takes 5 to 30 seconds.
+/// does for a batch. Most of these runs take 5 to 30 seconds, and the longest 5 minutes.
 ///
 /// Bare: a count of cases.
 const TOO_MANY: usize = 30;

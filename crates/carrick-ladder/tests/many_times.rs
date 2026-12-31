@@ -54,6 +54,22 @@ fn one_red_round_is_red_and_the_others_still_run() {
         assert!(said.contains(line), "{line:?} isn't in {said}")
     }
 }
+/// A program from the manuals belongs to another test than one that runs already (#5768). A red first round counts there too, and the search
+/// for its test is no round.
+#[test]
+fn each_case_runs_in_its_own_test() {
+    let (is_well, said, did) = ran("3", "1200", &["child", "manual", "fine"]);
+    assert!(!is_well, "{said}");
+    assert_eq!(did, "child\nmanual\nfine\n".repeat(3));
+    for line in [
+        "\nchild: 0 of 3 rounds were red, beside 1 busy processes\n",
+        "manual, round 1:\nmanual: not as on Linux\n",
+        "\nmanual: 1 of 3 rounds were red, beside 1 busy processes\n",
+        "\nfine: 0 of 3 rounds were red, beside 1 busy processes\n",
+    ] {
+        assert!(said.contains(line), "{line:?} isn't in {said}")
+    }
+}
 #[test]
 fn a_run_that_tries_nothing_is_red() {
     for (rounds, seconds, cases, why) in [
@@ -64,6 +80,12 @@ fn a_run_that_tries_nothing_is_red() {
             "RED: no test ran for nothing",
         ),
         ("2", "1200", &["nobody"], "nobody: 2 of 2 rounds were red"),
+        (
+            "1",
+            "1200",
+            &["nobody"],
+            "none of these tests has this case",
+        ),
         (
             "3",
             "0",
