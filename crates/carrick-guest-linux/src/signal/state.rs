@@ -3092,11 +3092,11 @@ impl<S: Sys> OfProcess<S> {
     fn thread_live_state(all: &Signals<S>, one: &OfOne<S>) -> LiveState {
         let stood = all.halt.has_counted(&one.stood) || wrong!(ProcToldToStopShowsTAlready);
         let stopped = all.halt.is_on() && stood && !wrong!(ProcStoppedShowsAsSleeping);
-        if stopped {
-            return LiveState::Stopped;
-        }
         // Whoever began the wait has said what ends it.
         let hears = one.runs.as_ref().and_then(|it| it.hears_in_its_wait());
+        if stopped && !(hears.is_some() && wrong!(ProcAsleepBeforeStopped)) {
+            return LiveState::Stopped;
+        }
         match hears {
             None => LiveState::Running,
             Some(alerts) if alerts.has(SIGNAL) || wrong!(ProcEachSleepIsLight) => {
