@@ -579,18 +579,13 @@ impl Stumbles {
         let test = self.test();
         let mut kinds: Vec<_> = test.kinds().expect("the list has room for all").collect();
         kinds.sort_unstable_by_key(|turns| turns.first);
-        let has_few = self.lists(program.name, test.places());
+        let has_few = lists(program.name, test.places(), self.most);
         Ok(Places {
             all: test.places(),
             list: (test.list()).filter(|_| has_few).map(Iterator::collect),
             kinds,
             work: self.work() - before,
         })
-    }
-    /// Whether a run of this program that takes all of its places gets a list of them, if there are so many. Bare: a count of places.
-    fn lists(&self, name: &str, places: u64) -> bool {
-        let may = !HAVE_NO_LIST.contains(&name) || wrong!(LuckSaysWhatIsAMust);
-        may && places <= self.most
     }
     fn leaves_nothing(&self) -> Result<(), String> {
         let each = HAS.iter().zip(self.has()).zip(self.had);
@@ -660,6 +655,13 @@ impl Stumbles {
     }
 }
 
+/// Whether a run of this program that takes all of its places gets a list of them, if there are so many and a list has at most so many.
+///
+/// Bare: counts of places.
+fn lists(name: &str, places: u64, most: u64) -> bool {
+    let may = !HAVE_NO_LIST.contains(&name) || wrong!(LuckSaysWhatIsAMust);
+    may && places <= most
+}
 /// What this call may do if there is no memory for one thing that it wants: [`facts::Works`].
 fn without_memory(call: Call) -> &'static [Came] {
     let its = facts::calls().find(|works| works.call == call);
@@ -2266,18 +2268,15 @@ fn a_run_alone_says_that_its_time_is_over() {
 /// alone goes to the first place of each of 184 kinds, or to 4,000 places in half an hour.
 #[test]
 fn luck_does_not_say_what_is_a_must() {
-    alone(LIMIT, || {
-        let test = Stumbles::new(1);
-        for (name, few) in [("hello", true), ("carries", false)] {
-            let has_list =
-                [Stumbles::SOME, Stumbles::SOME + 1].map(|places| test.lists(name, places));
-            assert_eq!(
-                has_list,
-                [few, false],
-                "{name}: with a few places less it would have to go to all of them"
-            )
-        }
-    })
+    const MOST: u64 = Stumbles::SOME;
+    for (name, few) in [("hello", true), ("carries", false)] {
+        let has_list = [MOST, MOST + 1].map(|places| lists(name, places, MOST));
+        assert_eq!(
+            has_list,
+            [few, false],
+            "{name}: with a few places less it would have to go to all of them"
+        )
+    }
 }
 /// A run alone that got to none of its kinds of places says nothing about the program, so it isn't green.
 #[test]
