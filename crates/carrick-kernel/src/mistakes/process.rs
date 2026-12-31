@@ -264,7 +264,9 @@ carrick_wire::mistakes! {
             says "what a process has after 1000 threads, and after 2000, on 1 CPUs (rseq)",
         "carrick-ladder another_container_ends_and_leaves_nothing"
             says "what is in use after a container beside another one, and before it, on 1 CPUs (waits, killed: false)",
-        "carrick-ladder some_of_the_first_quarter" says "LEAVE: the machine is over, and a program isn't"];
+        "carrick-ladder some_of_the_first_quarter" says "LEAVE: the machine is over, and a program isn't",
+        "carrick-ladder a_hidden_thread_without_memory_never_was" says "pieces of the heap never came back",
+        "carrick-ladder a_hidden_thread_comes_and_goes_2000_times" says "frames, pieces and stacks that are out"];
     /// A memory ends as a whole, and a program there goes on making children that have it too. Whoever ends it may never come to the last one.
     AChildJoinsAMemoryThatEnds => ["carrick-kernel model::ends::ships::a_child_comes_after_the_mark"
         says "a child joins a memory that ends"];

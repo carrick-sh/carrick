@@ -233,7 +233,8 @@ impl<'a, S: Sys> Cx<'a, S> {
         );
         #[cfg(carrick_planted)]
         if wrong!(AChildNamesItsParentsHiddenOne) {
-            process.names_the_hidden_one_of(&mut self.at, self.process())
+            let parent = self.process();
+            process.names_the_hidden_one_of(&mut self.at, parent)
         }
         if wrong!(FirstChildLeavesAPiece) && id.0 == self.thread().id().0 + 1 {
             let _for_ever = ManuallyDrop::new(Copied::new(&mut self.at, kernel)?);
