@@ -32,6 +32,7 @@ not crates/carrick-ladder/tests/habits.rs
 not crates/carrick-ladder/tests/kernel_file/
 not crates/carrick-ladder/tests/layers.rs
 not crates/carrick-ladder/tests/limits.rs
+not crates/carrick-ladder/tests/many_times.rs
 not crates/carrick-ladder/tests/native.rs
 not crates/carrick-ladder/tests/only_builds.rs
 not crates/carrick-ladder/tests/plant.rs
