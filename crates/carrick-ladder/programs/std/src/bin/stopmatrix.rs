@@ -610,21 +610,32 @@ unsafe fn longer_than_the_wait(wait: Wait) -> String {
     const TIME: i64 = 2 * SECOND;
     let ask = Ask::new(wait, TIME);
     let child = ask.child(|| {});
+    let ms: i64 = option_env!("LATE_MS").unwrap_or("0").parse().unwrap();
+    let began = shared().began.load(SeqCst);
+    if ms != 0 {
+        sleep_until(began + ms * 1_000_000);
+    }
     child.stops(libc::SIGSTOP);
+    let stopped = now(libc::CLOCK_MONOTONIC);
     sleep_until(shared().began.load(SeqCst) + TIME + SECOND / 4);
+    let on = now(libc::CLOCK_MONOTONIC);
     child.goes_on();
+    let heard = now(libc::CLOCK_MONOTONIC);
+    let times = |ended: i64| format!(" [ms: stopped at {}, went on at {}, heard at {}, came back at {}, seen at {}]", (stopped - began) / 1000000, (on - began) / 1000000, (heard - began) / 1000000, (ended - began) / 1000000, (now(libc::CLOCK_MONOTONIC) - began) / 1000000);
     // Who counts from the stop has still two seconds to wait, and who has gone on counting has none.
     let middle = now(libc::CLOCK_MONOTONIC) + TIME / 2;
     while now(libc::CLOCK_MONOTONIC) < middle && shared().over.load(SeqCst) == 0 {
         sleep_until(now(libc::CLOCK_MONOTONIC) + SECOND / 100);
     }
     if shared().over.load(SeqCst) == 1 {
-        return format!("the time is up at once: {}", in_words(child.answer()));
+        let t = times(shared().more[0].load(SeqCst));
+        return format!("the time is up at once: {}{t}", in_words(child.answer()));
     }
     if !ask.is_a_sleep() {
         ask.wake(&child);
     }
-    format!("some time is left: {}", in_words(child.answer()))
+    let t = times(now(libc::CLOCK_MONOTONIC));
+    format!("some time is left: {}{t}", in_words(child.answer()))
 }
 /// The stop ends before the wait does. It begins in the middle, or what is left would be as long as the whole time.
 unsafe fn shorter_than_the_wait(wait: Wait) -> String {
@@ -633,6 +644,7 @@ unsafe fn shorter_than_the_wait(wait: Wait) -> String {
     let began = shared().began.load(SeqCst);
     sleep_until(began + TIME / 4);
     child.stops(libc::SIGSTOP);
+    let stopped = now(libc::CLOCK_MONOTONIC);
     sleep_until(began + TIME * 3 / 4);
     let goes_on = now(libc::CLOCK_MONOTONIC);
     child.goes_on();
@@ -647,7 +659,7 @@ unsafe fn shorter_than_the_wait(wait: Wait) -> String {
     };
     // Two seconds from here on would be too late.
     let anew = ended - goes_on >= TIME;
-    format!("{answer}, too early: {too_early}, two seconds anew: {anew}")
+    format!("{answer}, too early: {too_early}, two seconds anew: {anew} [ms: stopped at {}, went on at {}, came back at {}]", (stopped-began)/1000000, (goes_on-began)/1000000, (ended-began)/1000000)
 }
 fn rest() -> i64 {
     let [seconds, ns] = &shared().rest;

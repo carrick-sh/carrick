@@ -45,7 +45,7 @@ for ((round = 1; round <= rounds; round++)); do
             grep -q "1 passed; 0 failed" "$log" || { cat "$log"; echo "RED: no test ran for $name"; exit 1; }
             echo "$name" >> "$said/green"
         else
-            [ -e "$said/red.$name" ] || { echo "$name, round $round:"; cat "$log"; }
+            echo "$name, round $round:"; if [ -e "$said/red.$name" ]; then grep -ao "[a-z0-9_]*[^:]\{0,40\}: two seconds, and a [a-z]* stop: [^]]*\]" "$log" | sort -u; else cat "$log"; fi
             echo "$round" >> "$said/red.$name"
         fi
     done

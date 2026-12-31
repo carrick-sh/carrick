@@ -1,7 +1,7 @@
 {
   "program": "stopmatrix",
   "arch": "aarch64",
-  "program_sha256": "88f3bd738a82d577f10fe7f61befac048028541145ce99a22d79841266ce24fb",
+  "program_sha256": "da3f3d9883080567181a0d9643074660ffa33d731dfb5674cbd70e2254d66d91",
   "args": [
     "waits"
   ],
