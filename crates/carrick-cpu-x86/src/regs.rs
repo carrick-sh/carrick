@@ -1,5 +1,5 @@
 //! What a program can see of its CPU.
-use carrick_arch::{UserRegs, UserVa};
+use carrick_arch::{Mark, UserRegs, UserVa};
 use carrick_wire::{
     laid_out, wrong,
     x86::{MxcsrBits, XSave},
@@ -53,6 +53,28 @@ impl UserRegs for Regs {
             self.rax,
             [self.rdi, self.rsi, self.rdx, self.r10, self.r8, self.r9],
         )
+    }
+    fn mark(&self) -> Mark {
+        Mark::of(&[
+            self.rax,
+            self.rcx,
+            self.rdx,
+            self.rbx,
+            self.rbp,
+            self.rsi,
+            self.rdi,
+            self.r8,
+            self.r9,
+            self.r10,
+            self.r11,
+            self.r12,
+            self.r13,
+            self.r14,
+            self.r15,
+            self.rsp,
+            self.rip,
+            self.rflags,
+        ])
     }
 }
 

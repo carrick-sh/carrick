@@ -1,5 +1,5 @@
 //! What a program can see of its CPU.
-use carrick_arch::{ReadsId, UserRegs, UserVa};
+use carrick_arch::{Mark, ReadsId, UserRegs, UserVa};
 use carrick_wire::wrong;
 
 /// The general registers. Any value is safe in any field: of `flags`, only the bits that a program
@@ -30,6 +30,10 @@ impl UserRegs for Regs {
     fn call_words(&self) -> (u64, [u64; 6]) {
         let [x0, x1, x2, x3, x4, x5, _, _, x8, ..] = self.general;
         (x8, [x0, x1, x2, x3, x4, x5])
+    }
+    fn mark(&self) -> Mark {
+        let Mark(general) = Mark::of(&self.general);
+        Mark::of(&[general, self.sp, self.pc, self.flags])
     }
 }
 

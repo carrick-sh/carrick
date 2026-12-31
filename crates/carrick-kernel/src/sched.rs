@@ -10,6 +10,7 @@ use crate::{
     drain_here, last_words,
     time::Times,
     trace::{count, noted, out, trace},
+    turn::{Stretch, Turn},
     worked::{Account, Leaves, Usage, Worked},
 };
 use carrick_arch::{
@@ -150,6 +151,8 @@ pub struct ThisCpu<S: Sys> {
     brake: Cell<Option<Ticks>>,
     /// How long after the wake that is.
     brakes_after: Ticks,
+    /// How far the thread that runs here has got since it has this CPU.
+    pub(crate) turn: Turn,
 }
 /// What a CPU has seen at its last look at the clock. It may have waited for a lock since then. So the note of a switch, which has this time,
 /// can say a little less than the note before it, and the numbers of the notes give the order.
@@ -212,6 +215,7 @@ impl<S: Sys> ThisCpu<S> {
             owes: Cell::new(false),
             brake: Cell::new(None),
             brakes_after: lengths.brake,
+            turn: Turn::new(lengths.pause),
         }
     }
     /// The thread can't move to another CPU while it has this, because the token that comes with
@@ -294,7 +298,14 @@ impl<S: Sys> ThisCpu<S> {
                 }
                 !is_over
             });
-            let first = earlier_alarm(earlier_alarm(timer_first, slice), brake);
+            let (turn, is_over) = self.turn.brake_at(now);
+            if is_over && !wrong!(WhoWaitsIsForgotten) {
+                self.came.set(true)
+            }
+            let first = earlier_alarm(
+                earlier_alarm(earlier_alarm(timer_first, slice), brake),
+                turn,
+            );
             let first = earlier_alarm(first, self.looks_at.get());
             let first = if wrong!(AnIdleMachineWritesItsPage) && came & CpuHead::ALARM != 0 {
                 S::count(Count::ClockPageWritten);
@@ -389,6 +400,12 @@ impl<S: Sys> ThisCpu<S> {
             self.came.set(true)
         }
     }
+    /// Somebody waits until the thread here has got on. The CPU looks again at the end of a brake, and the slice ends in any case.
+    fn has_one_that_waits(&self, now: Ticks, slice_ticks: Ticks) {
+        let then = self.turn.puts_off(now);
+        self.arm_slice_if_unset(now, slice_ticks);
+        self.alarm_by(then)
+    }
     /// This CPU owes a wake from now on. The limit begins here and not at the end of the call, which may still take its time.
     fn has_a_debt(&self, until: Ticks) {
         self.owes.set(true);
@@ -401,6 +418,19 @@ impl<S: Sys> ThisCpu<S> {
     fn has_paid(&self) {
         self.owes.set(false);
         self.brake.set(None)
+    }
+    /// The program has made a call or a fault. Whoever has waited for that has its turn at the next look.
+    #[inline(always)]
+    pub(crate) fn gets_on(&self) {
+        if self.turn.gets_on() && !wrong!(WhoWaitsIsForgotten) {
+            self.came.set(true)
+        }
+    }
+    /// An interrupt has ended a stretch of the program.
+    pub(crate) fn program_stopped(&self, after: Stretch) {
+        if self.turn.stopped(after) && !wrong!(WhoWaitsIsForgotten) {
+            self.came.set(true)
+        }
     }
     /// The thread that ran here has gone, and with it what it did.
     fn has_nobody(&self) {
@@ -536,7 +566,7 @@ impl<A: Arch> Sys for Real<A> {
         catch_up::<Self>(at);
         // A long call gives way when its slice is over (or an interrupt arrived), still dropping locks at each breath.
         if ThisCpu::<Self>::mine().has_to_look_now() && !wrong!(LongLoopKeepsItsCpu) {
-            give_way::<A>(at)
+            give_way::<A>(at, Where::InTheKernel)
         }
     }
     fn with_me<R>(f: impl FnOnce(&Current<'_, Self>) -> R) -> Option<R> {
@@ -1332,11 +1362,19 @@ struct OwnWake {
 }
 /// What [`RunQueue::goes`] says of the thread that a CPU has.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Goes {
+pub(crate) enum Goes {
     /// Others wait for this CPU, or the thread may no longer be here.
     Leaves,
     /// Nobody does. If the CPU owed a wake, this is how it pays.
     Stays(PutAction),
+    /// Others wait for this CPU, and the thread hasn't [got on](Turn) yet. So it stays for now, and the CPU pays as above.
+    StaysForNow(PutAction),
+}
+/// Whether somebody who has come ends the turn of the thread that runs: [`Turn`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Arrival {
+    MayEndIt,
+    HasToWait,
 }
 /// What a CPU has found in the queue.
 struct Taken {
@@ -1456,6 +1494,16 @@ impl RunQueue {
     pub(crate) fn others_wait_for(&self, cpu: CpuId) -> bool {
         let owed = usize::from(self.owes.has(cpu));
         !self.common.is_empty() || self.pinned(cpu).len > owed
+    }
+    /// Is the next one to run here a [prompt](Thread::is_prompt) one? Those have the numbers up to 0: [`Order`].
+    pub(crate) fn a_prompt_one_is_first(&self, cpu: CpuId) -> bool {
+        let firsts = [self.common.first, self.pinned(cpu).first];
+        // SAFETY: both are in our queues.
+        let order = |seat: NonNull<Seat>| unsafe { seat.as_ref() }.order.get();
+        firsts
+            .into_iter()
+            .flatten()
+            .any(|seat| order(seat) <= Order(0))
     }
     /// The wake that this CPU has put off, if there is one. A CPU that sleeps gets the thread into its own line, where it finds it
     /// whoever else has come. If none sleeps any more, the thread stays where it is, as if it had come just now.
@@ -1920,15 +1968,23 @@ impl RunQueue {
     /// for this CPU or because it may no longer be here? Clears `sliced` in this same hold if it stays (point 4).
     ///
     /// The one that the CPU owes a wake doesn't wait for this CPU. So the thread stays, and the CPU pays.
-    fn goes(&mut self, cpu: CpuId, seat: &Seat) -> Goes {
+    ///
+    /// An arrival ends no turn before the thread has [got on](Turn): then it `HasToWait`. A thread that is killed, or one of the kernel's
+    /// own, doesn't wait for that.
+    pub(crate) fn goes(&mut self, cpu: CpuId, seat: &Seat, arrival: Arrival) -> Goes {
         let must_leave = !self.may_run_on(seat, cpu) && !wrong!(TakesWhomItMayNot);
         let waits = if wrong!(APaidDebtTakesTheCpu) {
             self.has_work_for(cpu)
         } else {
             self.others_wait_for(cpu)
         };
-        if must_leave || waits {
+        let is_prompt = self.a_prompt_one_is_first(cpu) && !wrong!(APromptOneWaitsToo);
+        if must_leave || waits && (arrival == Arrival::MayEndIt || is_prompt) {
             return Goes::Leaves;
+        }
+        if waits {
+            // This CPU counts as `sliced` already, since somebody waits. So whoever comes now needs no other one.
+            return Goes::StaysForNow(self.pay(cpu));
         }
         if !wrong!(SlicedClearedOutsideLock) {
             self.sliced.0 &= !bit(cpu);
@@ -1938,9 +1994,9 @@ impl RunQueue {
     /// Model entry point for [`goes`](Self::goes): how it pays, or `None` if it leaves.
     #[cfg(test)]
     pub(crate) fn leaves(&mut self, cpu: CpuId, seat: &Seat) -> Option<PutAction> {
-        match self.goes(cpu, seat) {
+        match self.goes(cpu, seat, Arrival::MayEndIt) {
             Goes::Leaves => None,
-            Goes::Stays(pays) => Some(pays),
+            Goes::Stays(pays) | Goes::StaysForNow(pays) => Some(pays),
         }
     }
     /// Model entry point for [`put_from`](Self::put_from), for a wake by a program's call on this CPU.
@@ -2441,13 +2497,21 @@ pub(crate) fn turns_for_nothing<A: Arch>(at: &mut At<'_, Top>, turns: u32) {
         (0..turns).for_each(|_| <Real<A> as Platform>::others_run(at))
     }
 }
+/// Where a thread is that may have to give way.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Where {
+    /// About to go to its program. If that hasn't got on in this turn, an arrival has to wait: [`Turn`].
+    AtTheDoor,
+    /// In a call, which gets on with each piece, or gives up its turn by itself.
+    InTheKernel,
+}
 /// If others wait for a CPU, the running thread goes behind them. It's on its way back to its program, or has nothing
 /// that others wait for (see [`Cx::give_way`](crate::Cx::give_way)). So whoever waits for something in the kernel
 /// never waits for a program too.
 ///
 /// There is one queue for all CPUs. So whoever this CPU has just made ready is in it, and if a CPU sleeps, that
 /// one has been woken for it. Then both look there, and each finds a thread.
-pub(crate) fn give_way<A: Arch>(at: &mut At<'_, ChangeL>) {
+pub(crate) fn give_way<A: Arch>(at: &mut At<'_, ChangeL>, place: Where) {
     let desk = Desk::<A>::here();
     let seat = must(desk.seat.get(), "nobody runs here");
     let me = desk.cpu.id();
@@ -2461,10 +2525,21 @@ pub(crate) fn give_way<A: Arch>(at: &mut At<'_, ChangeL>) {
             queue.sliced.0 &= !bit(me);
             return (None, None, queue.pay(me));
         }
-        let (goes, pays) = match queue.goes(me, this) {
-            Goes::Leaves => (true, PutAction::Nothing),
-            Goes::Stays(pays) => (false, pays),
+        let may_end =
+            place == Where::InTheKernel || desk.cpu.slice_ended.get() || desk.cpu.turn.has_got_on();
+        let arrival = if may_end {
+            Arrival::MayEndIt
+        } else {
+            Arrival::HasToWait
         };
+        let (goes, waits, pays) = match queue.goes(me, this, arrival) {
+            Goes::Leaves => (true, false, PutAction::Nothing),
+            Goes::Stays(pays) => (false, false, pays),
+            Goes::StaysForNow(pays) => (false, true, pays),
+        };
+        if waits {
+            desk.cpu.has_one_that_waits(A::now(), desk.slice_ticks)
+        }
         let voluntary = desk.cpu.voluntary_yield.take();
         let from_slice = desk.cpu.slice_ended.take();
         let wake = if goes && from_slice {
@@ -2610,14 +2685,14 @@ pub(crate) fn leaves<A: Arch>(seat: &Seat, moved: Moved, at: &mut At<'_, Top>) {
     let desk = Desk::<A>::here();
     let me = must(desk.seat.get(), "nobody runs here");
     if me == NonNull::from(seat) {
-        return give_way::<A>(&mut at.lend());
+        return give_way::<A>(&mut at.lend(), Where::InTheKernel);
     }
     let of = NonNull::from(seat);
     // SAFETY: it's the running thread's, which has its own token and no spinlock. The caller has a count on the other one.
     unsafe { step_aside::<A>(me.as_ptr(), Left::Visits { of, on }) }
     // Not `desk`: this may be another CPU. If it's the one that we have visited, we may have to go back, and others wait for it.
     if Desk::<A>::here().cpu.id() == on {
-        give_way::<A>(&mut at.lend())
+        give_way::<A>(&mut at.lend(), Where::InTheKernel)
     }
 }
 /// See [`Cx::out_if_alone`](crate::Cx::out_if_alone).
@@ -3188,6 +3263,7 @@ impl<A: Arch> Desk<A> {
                 self.do_put_action(pays) // whatever else it may say is in `needs_alarm`
             }
             if let Some(seat) = seat {
+                self.cpu.turn.begins(self.cpu.pauses_for);
                 count::<Real<A>>(Count::Switch);
                 if needs_alarm {
                     // A whole slice for each turn. The alarm stays if it rings before that.
@@ -4046,7 +4122,10 @@ mod tests {
                     .is_some()
             );
         }
-        assert_eq!(queue.goes(CpuId(0), &a), Goes::Stays(PutAction::Nothing));
+        assert_eq!(
+            queue.goes(CpuId(0), &a, Arrival::MayEndIt),
+            Goes::Stays(PutAction::Nothing)
+        );
         assert!(
             !queue.needs_alarm(CpuId(0)),
             "goes must clear sliced when alone"
