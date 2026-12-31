@@ -32,7 +32,11 @@ pub const PROGRAM: Program = Program::ours_with_a_library(
             })
         },
         Facts {
+            // It says what Linux says. But it takes a wait for a page or for memory for its child's sleep: both are an `S` here, and Linux says `D`.
             due: Due::With(Slice(5)),
+            stumbles: Stumbles::AtNight(
+                "one run takes about five seconds, because it looks at clocks",
+            ),
             after: After::ends(
                 &[exits(0), exits(101), ABORTS],
                 "without its children or memory it panics or aborts, and else it prints the clock matrix",
@@ -48,6 +52,7 @@ pub const PROGRAM: Program = Program::ours_with_a_library(
             })
         },
         Facts {
+            // It says what Linux says. But it takes a wait for a page or for memory for its child's sleep: both are an `S` here, and Linux says `D`.
             due: Due::With(Slice(5)),
             after: After::ends(
                 &[exits(0), exits(101), ABORTS],

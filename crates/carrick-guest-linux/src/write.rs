@@ -180,7 +180,8 @@ fn send_all<S: Sys>(
         | What::File(..)
         | What::Folder(..)
         | What::Place(_)
-        | What::Counter(_) => {
+        | What::Counter(_)
+        | What::Set(_) => {
             return Err(Early::Unwritten);
         }
     };
