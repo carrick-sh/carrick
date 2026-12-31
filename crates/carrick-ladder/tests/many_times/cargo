@@ -20,7 +20,9 @@ fine | child) echo "test result: ok. 1 passed; 0 failed; 0 ignored" ;;
 slow) sleep 3; echo "test result: ok. 1 passed; 0 failed; 0 ignored" ;;
 nothing) echo "test result: ok. 0 passed; 0 failed; 0 ignored" ;;
 second | manual)
-    if [ "$(grep -cx "$CARRICK_CASE" "$ROOM/rounds")" = 2 ]; then
+    red=2
+    [ "$CARRICK_CASE" = second ] || red=1
+    if [ "$(grep -cx "$CARRICK_CASE" "$ROOM/rounds")" = "$red" ]; then
         echo "$CARRICK_CASE: not as on Linux"
         exit 101
     fi

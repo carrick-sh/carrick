@@ -63,7 +63,7 @@ fn each_case_runs_in_its_own_test() {
     assert_eq!(did, "child\nmanual\nfine\n".repeat(3));
     for line in [
         "\nchild: 0 of 3 rounds were red, beside 1 busy processes\n",
-        "manual, round 2:\nmanual: not as on Linux\n",
+        "manual, round 1:\nmanual: not as on Linux\n",
         "\nmanual: 1 of 3 rounds were red, beside 1 busy processes\n",
         "\nfine: 0 of 3 rounds were red, beside 1 busy processes\n",
     ] {
