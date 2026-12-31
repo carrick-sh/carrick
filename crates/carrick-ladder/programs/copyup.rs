@@ -7,6 +7,10 @@
 //! **What no page says:** the first open for writing leaves a file's number as it was. Whoever had it open before reads the new bytes, but
 //! finds the old ones in memory, also in a mapping that is made only then.
 //!
+//! **Not everywhere the same:** whether a folder of the image can get another name. Linux 7.0 on GitHub's machines gives it one, and Linux
+//! 6.12 on one of ours says EXDEV. The machine's kernel decides whether overlays may rename folders: `docs/linux.md`, "Container images". So both are right here, and no
+//! record can ask for one of them.
+//!
 //! It leaves its changes where they are. If another run ever found them, it would say something else.
 
 mod shared;
@@ -124,17 +128,40 @@ fn writes_to_it() {
     say(b"  it has so many bytes ", at(FROM_THE_IMAGE).size);
 }
 
+/// It gets one and has its old one back, or it hears EXDEV.
+#[track_caller]
+fn gets_another_name(folder: &CStr) {
+    const EXDEV: i64 = -18;
+    const ENOENT: i64 = -2;
+    let before = at(folder);
+    match rename(folder, c"/elsewhere") {
+        0 => {
+            if same(&before, &at(c"/elsewhere")) != 1 {
+                stop(b"  it's another folder now ", 0)
+            }
+            if open(folder, 0) != ENOENT {
+                stop(b"  its old name is still there ", 1)
+            }
+            must(rename(c"/elsewhere", folder));
+        }
+        EXDEV => (),
+        other => stop(b"  no machine has said this yet: ", other),
+    }
+    title(b"    it gets one, or EXDEV")
+}
 fn names() {
     title(b"a folder of the image:");
     let before = at(c"/etc");
     say(b"  gets a new folder ", make_folder(c"/etc/new"));
     say(b"  it's the same one ", same(&before, &at(c"/etc")));
-    say(b"  another name for it ", rename(c"/var", c"/elsewhere"));
+    title(b"  another name, for one with something in it and for an empty one:");
+    for folder in [c"/var", c"/tmp"] {
+        gets_another_name(folder)
+    }
     say(
-        b"  another name for an empty one ",
-        rename(c"/tmp", c"/elsewhere"),
+        b"  another name for a new one ",
+        rename(c"/etc/new", c"/elsewhere"),
     );
-    say(b"  for a new one ", rename(c"/etc/new", c"/elsewhere"));
     let before = at(c"/bin/true");
     say(
         b"  for a file of the image ",

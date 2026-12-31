@@ -423,6 +423,11 @@ the older ones. The machine's kernel decides that: it's the second if overlays m
 folders, as on Ubuntu on GitHub's machines, and `docker info` says "Native Overlay Diff: false"
 then. "–" means that nobody has asked this way.
 
+The same decides what a program hears that gives a folder of its image another name, in a container
+whose root can be written: on those machines it gets one, and elsewhere `rename` says EXDEV, as Linux
+6.12 on Debian does. Whoever moves files has to expect both, and `copyup` in the ladder accepts both. On
+carrick nothing in an image can be written yet.
+
 A *mark* is the empty file `.wh.NAME`, with which a layer removes `NAME`. `.wh..wh..opq` is a
 mark for all that the older layers have in a folder.
 
