@@ -16,7 +16,7 @@ const HAS_ONE: u64 = 1;
 
 impl Family {
     /// `of` is a descriptor that is there, or -1.
-    fn asks_for_signals(&mut self, of: u32, these: &[Signal]) {
+    pub(super) fn asks_for_signals(&mut self, of: u32, these: &[Signal]) {
         const NO_FLAGS: u32 = 0;
         self.puts(&[set(these)]);
         self.asks(
@@ -29,7 +29,7 @@ impl Family {
         )
     }
     /// The number is in the first four bytes, and there is no error behind it.
-    fn reads(&mut self, signal: Signal) {
+    pub(super) fn reads(&mut self, signal: Signal) {
         self.moves(READ, [ONE, LEN], FAR, bytes(LEN as usize));
         self.finds_at(FAR, signal.get().into())
     }
