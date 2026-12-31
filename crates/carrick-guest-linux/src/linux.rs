@@ -43,6 +43,8 @@ pub struct Linux<S: Sys> {
     pub(crate) sets: Lookouts<Sets, S>,
 }
 impl<S: Sys> Linux<S> {
+    /// Keeps `Linux<S>` construction out of `Kinds::link`'s stack frame so `link` doesn't hold two copies.
+    #[inline(never)]
     pub fn new(kinds: &Kinds<S>, at: &mut At<'_, Top>) -> Result<Self, TakeError> {
         Ok(Linux::with(
             Futexes::new(kinds, at)?,
