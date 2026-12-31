@@ -396,8 +396,8 @@ mod tests {
     fn calls_of_later_slices_can_have_no_memory_too() {
         let arch = TargetArch::host().expect("our programs run on this CPU");
         let names = may_have_no_memory(arch);
-        // Nobody has written `calls/timerfd_create.rs` yet.
-        for name in ["mmap", "clone", "timerfd_create"] {
+        // Nobody has written `calls/timer_create.rs` yet.
+        for name in ["mmap", "clone", "timer_create"] {
             assert!(names.values().any(|its| its == name), "{name}: {names:?}");
         }
         assert!(!names.values().any(|its| its == "getpid"), "{names:?}");
