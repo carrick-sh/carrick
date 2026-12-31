@@ -1078,8 +1078,9 @@ Nobody has chosen these for good. Don't rely on them.
   The handler hears who has sent it, `SI_TKILL` and the program's own number, as on Linux *(record: `who_sent`)*.
 
 - **Signals.** A program can catch the signals that others send, hold them back and ignore them.
-  Its handler hears who has sent it. They stop a process and let it go on. What is missing: a core file, and how long a
-  child has run, which is 0 in the `siginfo_t` of its SIGCHLD.
+  Its handler hears who has sent it. If that is whoever started the container (`Running::ask`), it's process 0 and user 0,
+  as with `docker kill` on Linux 6.12 (x86-64, by hand). They stop a process and let it go on. What is missing: a core
+  file, and how long a child has run, which is 0 in the `siginfo_t` of its SIGCHLD.
 
 - **Time.** A program can ask what time it is and how long it has worked, and it can sleep. The
   timer of `alarm` sends it SIGALRM. There are no others: not by the time that it has worked, no `timer_create`,

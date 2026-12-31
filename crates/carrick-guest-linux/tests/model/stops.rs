@@ -140,6 +140,7 @@ fn sigchld_says<const SHIPS: bool>(
         Sender::AChild { did, .. } => Some(did),
         Sender::Process(_)
         | Sender::ToOneThread(_)
+        | Sender::Outside
         | Sender::ATimer
         | Sender::TheKernel
         | Sender::Nobody => {
