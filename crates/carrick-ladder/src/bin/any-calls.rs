@@ -40,11 +40,12 @@ fn main() -> ExitCode {
         Some(_) => u64::MAX,
         None => asked.seed.saturating_add(asked.count.saturating_sub(1)),
     };
-    if let Err(why) = Place::of_this_process().may_play(Seed(asked.seed)..=Seed(last)) {
+    let place = Place::of_this_process();
+    if let Err(why) = place.may_play(Seed(asked.seed)..=Seed(last)) {
         eprintln!("any-calls: {why}");
         return ExitCode::FAILURE;
     }
-    match plays(&asked, last) {
+    match plays(&asked, last, place) {
         Ok(0) => ExitCode::SUCCESS,
         Ok(_) => ExitCode::FAILURE,
         Err(why) => {
@@ -87,7 +88,7 @@ fn asked() -> Result<Asked, String> {
     Ok(asked)
 }
 /// How many finds there were.
-fn plays(asked: &Asked, last: u64) -> Result<usize, String> {
+fn plays(asked: &Asked, last: u64, place: Place) -> Result<usize, String> {
     let kernel = build_kernel_as(asked.profile, "carrick-ladder", "kernel-test");
     let began = Instant::now();
     let is_over = || {
@@ -117,12 +118,17 @@ fn plays(asked: &Asked, last: u64) -> Result<usize, String> {
             stopped = plays.end(&list).err();
         }
         if let Some(stop) = stopped {
+            if place == Place::Public {
+                // Nothing after this line either: how many lists there were would say which one it was.
+                println!("{}", stop.says(place));
+                return Ok(1);
+            }
             finds += 1;
             println!(
                 "=== FIND {finds}, {:.0?} after the beginning ===",
                 began.elapsed()
             );
-            println!("{stop}");
+            println!("{}", stop.says(place));
             println!("this machine's first list had the seed {first}");
             again(&kernel, asked, &stop)?
         }

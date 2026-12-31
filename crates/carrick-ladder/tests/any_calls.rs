@@ -2,7 +2,8 @@
 //! The program `any-calls` plays others, on our own machines.
 use carrick_ladder::{
     any_calls::{
-        GROUP, KNOWN, List, Place, Played, STEPS, Seed, Table, Takes, Tally, Told, ToldPage, Went,
+        GROUP, KNOWN, List, Place, Played, STEPS, Seed, Stop, Table, Takes, Tally, Told, ToldPage,
+        Went,
     },
     programs::TargetArch,
 };
@@ -81,6 +82,25 @@ fn a_public_machine_plays_only_what_is_known() {
         assert_eq!(Place::Ours.may_play(seeds), Ok(()));
     }
 }
+/// A list has stopped the kernel. A log that everybody can read says that, and nothing from which somebody could do it again.
+#[test]
+fn nobody_reads_which_list_stopped_the_kernel() {
+    let words = ["7654321", "Uname(0x1)", "a law is broken"];
+    let [_, call, why] = words;
+    for calls in [None, Some(vec![]), Some(vec![call.to_owned()])] {
+        let stop = Stop::at(Seed(7_654_321), why.to_owned(), calls.clone());
+        let public = stop.says(Place::Public);
+        for word in words {
+            assert!(!public.contains(word), "a public log has {word}: {public}");
+        }
+        assert_eq!(public, "the kernel stopped, look on our own machine");
+        let ours = stop.says(Place::Ours);
+        let knows_the_call = calls.is_some_and(|calls| !calls.is_empty());
+        for (word, is_there) in words.into_iter().zip([true, knows_the_call, true]) {
+            assert_eq!(ours.contains(word), is_there, "our own log: {ours}");
+        }
+    }
+}
 /// After a stop, what each step told is somewhere in the machine's memory, its pages in any order, and beside those of other lists.
 #[test]
 fn the_calls_on_their_way_are_found() {
@@ -128,7 +148,7 @@ fn the_calls_on_their_way_are_found() {
 
 /// The player may end each group before its calls are made, or never get to them. Then nothing stops the kernel, and that says nothing.
 #[test]
-fn a_run_that_tries_nothing_is_red() {
+fn lists_that_try_nothing_are_red() {
     let table = Table::read(TargetArch::X86_64).expect("the kernel's source");
     let list = List::new(Seed(1), &table);
     // The first `many` calls of a list have this answer, and the others were never made.
@@ -194,6 +214,7 @@ mod machine {
         LazyLock::force(&KERNEL);
         alone(HangLimit::secs(120), || {
             const LIMIT: HangLimit = HangLimit::secs(50);
+            let place = Place::of_this_process();
             let machine = carrick::Machine::builder(System::from_kernel_file(KERNEL.clone()))
                 .cpus(2)
                 .memory(Plays::MEMORY)
@@ -204,25 +225,30 @@ mod machine {
                 .iter()
                 .map(|seed| List::new(*seed, plays.table()))
                 .collect();
+            // It's said at the end. If a list stops the kernel, nobody can tell from this which one it was.
+            let mut did = Vec::new();
             for list in &lists {
                 carrick_bare::step();
                 match plays.play(list) {
                     Ok(played @ Played::Whole(_)) => {
                         let mut tally = Tally::default();
                         tally.add(list, &played, plays.table());
-                        eprintln!("the list {}: {}", list.seed, tally.in_short());
                         tally
                             .has_tried_enough()
-                            .unwrap_or_else(|why| panic!("the list {}: {why}", list.seed))
+                            .unwrap_or_else(|why| panic!("the list {}: {why}", list.seed));
+                        did.push(format!("the list {}: {}", list.seed, tally.in_short()))
                     }
                     Ok(Played::CutShort) => {
                         panic!("the list {} is cut short, and shows little", list.seed)
                     }
-                    Err(stop) => panic!("{stop}"),
+                    Err(stop) => panic!("{}", stop.says(place)),
                 }
             }
             let last = lists.last().expect("there are some");
-            plays.end(last).unwrap_or_else(|stop| panic!("{stop}"))
+            plays
+                .end(last)
+                .unwrap_or_else(|stop| panic!("{}", stop.says(place)));
+            eprintln!("{}", did.join("\n"))
         })
     }
 }

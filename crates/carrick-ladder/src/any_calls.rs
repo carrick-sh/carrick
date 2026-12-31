@@ -747,8 +747,9 @@ impl fmt::Display for Tally {
     }
 }
 
-/// Something that must never happen: the kernel has stopped, or doesn't go on. All of this is for us alone.
-#[derive(Clone, Debug)]
+/// Something that must never happen: the kernel has stopped, or doesn't go on. All of this is for us alone, so it can't be printed as it is:
+/// [`Stop::says`].
+#[derive(Clone)]
 pub struct Stop {
     pub seed: Seed,
     /// What the machine says of itself.
@@ -756,19 +757,28 @@ pub struct Stop {
     /// The calls that were on their way, for people. `None` if there's nothing left that would say it.
     on_their_way: Option<Vec<String>>,
 }
-impl fmt::Display for Stop {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "the kernel stopped at the list with the seed {}",
-            self.seed
-        )?;
-        match self.on_their_way.as_deref() {
-            None => write!(f, ". Nobody knows at which call")?,
-            Some([]) => write!(f, ". No call was on its way")?,
-            Some(all) => write!(f, ". On their way were:\n  {}", all.join("\n  "))?,
+impl Stop {
+    /// `calls` are those that were on their way.
+    pub fn at(seed: Seed, why: String, calls: Option<Vec<String>>) -> Stop {
+        Stop {
+            seed,
+            why,
+            on_their_way: calls,
         }
-        write!(f, "\n{}", self.why)
+    }
+    /// What a log says of it. The list, its calls and the kernel's last words are a recipe. If everybody can read the log, it has none of them.
+    /// There is no other way to write one out.
+    pub fn says(&self, place: Place) -> String {
+        if place == Place::Public && !wrong!(EverybodyReadsOfAList) {
+            return "the kernel stopped, look on our own machine".to_owned();
+        }
+        let calls = match self.on_their_way.as_deref() {
+            None => ". Nobody knows at which call".to_owned(),
+            Some([]) => ". No call was on its way".to_owned(),
+            Some(all) => format!(". On their way were:\n  {}", all.join("\n  ")),
+        };
+        let Stop { seed, why, .. } = self;
+        format!("the kernel stopped at the list with the seed {seed}{calls}\n{why}")
     }
 }
 /// How a list has ended, if the kernel is still there.
