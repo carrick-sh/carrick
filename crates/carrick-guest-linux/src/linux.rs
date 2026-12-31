@@ -10,6 +10,7 @@ use crate::{
     files,
     futex::Futexes,
     launch, memory,
+    news::News,
     node::{Mounts, Node},
     paths,
     pipe::{self, Pipes},
@@ -20,8 +21,8 @@ use crate::{
 };
 use carrick_arch::{Arch, UserFault, UserRegs};
 use carrick_files::{MountError, Name, Writable};
-use carrick_kernel::{lookout::Lookouts, *};
-use carrick_linux_abi::{Errno, Features, ItsMemory, LINUX, Payload, Status, ThreadName};
+use carrick_kernel::{lookout::Lookouts, shown::Rests, *};
+use carrick_linux_abi::{Errno, Features, ItsMemory, LINUX, Payload, Signal, Status, ThreadName};
 use carrick_mem::{Bytes, Pool, Pooled, Ref, Sys, TakeError, as_dyn};
 use carrick_sync::{Alerts, At, Drain, Top};
 use carrick_wire::{Doing, End, PersonalityName, StartError, must, wrong};
@@ -37,6 +38,7 @@ pub struct Linux<S: Sys> {
     stands: Pool<paths::Stand<S>>,
     procs: Pool<Proc<S>>,
     pub(crate) pipes: Pipes<S>,
+    pub(crate) news: Pool<News<S>>,
     futexes: Futexes<S>,
     pub(crate) sets: Lookouts<Sets, S>,
 }
@@ -45,14 +47,15 @@ impl<S: Sys> Linux<S> {
         Ok(Linux::with(
             Futexes::new(kinds, at)?,
             epoll::all_sets(kinds, at)?,
+            kinds.rests(),
         ))
     }
     /// All but its futexes is there without memory.
-    fn with(futexes: Futexes<S>, sets: Lookouts<Sets, S>) -> Self {
+    fn with(futexes: Futexes<S>, sets: Lookouts<Sets, S>, rests: &'static Rests<S>) -> Self {
         Linux {
             futexes,
             sets,
-            families: Families::new(),
+            families: Families::new(rests),
             threads: Pool::new::<S>(),
             processes: Pool::new::<S>(),
             files: Pool::new::<S>(),
@@ -60,6 +63,7 @@ impl<S: Sys> Linux<S> {
             stands: Pool::new::<S>(),
             procs: Pool::new::<S>(),
             pipes: Pipes::default(),
+            news: Pool::new::<S>(),
         }
     }
 }
@@ -268,7 +272,11 @@ where
         root: Node<S>,
         family: Ref<crate::family::Family<S>>,
     ) -> Result<Ref<Mounts<S>>, StartError> {
-        let proc_tree = Ref::new(at, &self.procs, Proc::new(family))?;
+        let proc_tree = Ref::new(
+            at,
+            &self.procs,
+            Proc::new(family, <S::A as Arch>::Regs::STOPPED_IN_A_CALL),
+        )?;
         let mut mounts = Mounts::new(root, Writable::No);
         let root_place = mounts.root();
         let proc_name = must(Name::new(b"proc").ok(), "proc is a valid name");
@@ -598,9 +606,19 @@ impl<S: Sys> ProcessRole<S> for LinuxProcess<S> {
             leaves(last)
         }
     }
-    #[expect(clippy::todo, reason = "slice 5: signals")]
-    fn ask(&self, _: &mut At<'_, Top>, _: Ask) {
-        todo!("slice 5: SIGINT and SIGTERM")
+    /// As if somebody outside of its container had called `kill`. The program is process 1 there, so without a handler nothing happens:
+    /// pid_namespaces(7).
+    fn ask(&self, at: &mut At<'_, Top>, what: Ask) {
+        if wrong!(NobodyHearsWhoAsks) {
+            return;
+        }
+        self.family.member.is_asked(
+            at,
+            match what {
+                Ask::Interrupt => Signal::SIGINT,
+                Ask::Finish => Signal::SIGTERM,
+            },
+        )
     }
     fn oom_weight(&self) -> u8 {
         1

@@ -108,6 +108,10 @@ impl<S: Sys> House<S> {
         assert!(
             do_stand,
             "a thread still runs, and it's said that all stand"
+        );
+        assert!(
+            (self.threads.iter()).all(|(thread, _)| thread.stands_in().is_some()),
+            "a thread stands, and nobody can say where"
         )
     }
     /// Whether this thread may go on. If not, it's counted.
@@ -188,6 +192,11 @@ fn is_the_last<const SHIPS: bool>(house: Lock<SHIPS>, at: &mut At<'_, Top>, halt
 
 /// A thread's program: it sleeps in its call until it has news, and goes once all is over.
 fn works<const SHIPS: bool>(cx: Cpu<'_, '_, SHIPS>, its: &Its<Loom<SHIPS>>) {
+    // Its next sleep would keep that place, and show the call in which it once stood.
+    assert!(
+        cx.thread().stands_in().is_none(),
+        "a program runs, and it still says where it stood"
+    );
     let is_over = its.house().with(&mut cx.at, |house, _| {
         let place = house.who_asks().expect("it's in the house");
         let does_stand = house.halt.has_counted(&house.threads[place].1);
