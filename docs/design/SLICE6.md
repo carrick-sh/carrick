@@ -54,10 +54,10 @@ What has landed stands on #5819, not here.
 | **6.6** | A container's root: memory over an image | 6.4; its renames need 6.5 |
 | **6.7** | Files that are more than bytes: pipes with a name, device nodes, `flock`, extended attributes | 6.4 |
 | **6.8** | Data from file to file: `sendfile`, `splice`, `copy_file_range`, and the small rest | 6.4 |
-| **6.9** | The shell session | 6.5, 6.6 |
-| **6.10** | The stress with files, the exact counts, and Docker | 6.5, 6.6 |
+| **6.9** | The shell session | 6.6, 6.7, 6.8 |
+| **6.10** | The stress with files, the exact counts, and Docker | 6.6 |
 
-**The longest chain** is 6.1, 6.3, 6.4, 6.5, 6.6, 6.9. So 6.2 and 6.3 are built side by side, and so are 6.7 and 6.8 beside 6.5 and 6.6. The scenarios of 6.10 are written while the kernel can't run them yet, because real Linux can.
+**The longest chain** is 6.1, 6.3, 6.4, 6.5, 6.6, 6.9. So 6.2 and 6.3 are built side by side, and so are 6.7 and 6.8 beside 6.5 and 6.6. The session needs all of them: `cat`, `cp` and `install` call `copy_file_range`, and `ls -l` and `cp` list extended attributes *(traced, Debian)*. The scenarios of 6.10 are written while the kernel can't run them yet, because real Linux can.
 
 **Files.** No two pieces that are in progress together edit the same file:
 
@@ -67,7 +67,8 @@ What has landed stands on #5819, not here.
 | **6.2** | `carrick-files`, a module of its own for names |
 | **6.3** | `carrick-mem`, and one module in `carrick-files` that joins a file to its object |
 | **6.4** | `carrick-linux` (the builder and the launch), `carrick-guest-linux` |
-| **6.5, 6.7, 6.8** | `carrick-guest-linux`, each with files of its own |
+| **6.5, 6.8** | `carrick-guest-linux`, each with files of its own |
+| **6.7** | `carrick-guest-linux`; the image's format in `carrick-files` and in what packs an image; the core, if the wait of a pipe with a name needs something there. Its plan says so before it begins, because 6.6 is in `carrick-files` too |
 | **6.6** | `carrick-files`, a module of its own for layers |
 
 6.4 gives every call of this slice its arm in `door.rs`, so that the pieces after it needn't edit that file.
@@ -83,7 +84,7 @@ Sorted by the calls and files that they ask for *(traced)*. A program can still 
 | **6.7** | `fifoepolleof`, `fifoforkeof`, `fifonode`, `fifoopenmatrix`, `flocklock`, `legacyfs`, `lxattr`, `mknoddevnode`, `symlinkfollow`, `symlinkmknod` |
 | **6.8** | `archiveflagmatrix`, `copyrangeflags`, `mem`, `opathfd`, `pathflagmatrix`, `sendfilebadf`, `splicepipe`, `syncfilerange` |
 
-**All of them run twice:** on a tmpfs, and on a container's root once 6.6 is there. The answers may differ only where Linux's do.
+**All of them run twice:** on a tmpfs, and on a container's root. 6.6 does that for the programs of 6.4 and 6.5. Those of 6.7 and 6.8 run on both trees with their own piece, or with 6.6 if that lands later. The answers may differ only where Linux's do.
 
 Six programs have left the slice (owner, 31 December 2026), each with an issue: `vmsplicepipe` and `splicepipeempty` (#5822), `preadv2flags` (#5823), `openat2valid` (#5824), `memfdsealmatrix` (#5825), `renameexchange` (#5826).
 
@@ -127,14 +128,25 @@ The length and the pages of a file have one owner, its `MemObject`. Reads, write
 
 **Before the code:** two loom models, one of a cut beside a touch, a fork, a new mapping and the end of the last one; the other of a private copy, a cut and a fork, after which the file grows again. And a trial that pages can stand only in the page table, which is the first commit. If the trial fails, the plan is changed first, and somebody else reads it.
 
-**Done when** two threads that write lines at the end lose none; a cut takes away what others have mapped, and a file that grows again shows zeros; a full tree says how much was written, then "no room", and has room again after a file has gone; a kill ends a long write between two pages; and data is copied once. *Planted:* the length grows before the bytes are in; a cut that forgets the mappings; the turn goes back before the flush; a fork that doesn't ask at its end; a copy that comes back; the rest of the old last page isn't cleared; a page that isn't counted.
+**Done when** two threads that write lines at the end lose none; a cut takes away what others have mapped, and a file that grows again shows zeros; a full tree says how much was written, then "no room", and has room again after a file has gone; a kill ends a long write between two pages; and data is copied once.
+
+**Two more things belong to it:**
+
+- **All files in memory together take at most 7/8 of the machine's memory** (owner, 31 December 2026). Done when two trees without a limit fill it together, the write hears "no space left", and a program can still start. *Planted:* each tree has the 7/8 for itself.
+- **A page of such a file may be run as a program,** also right after it was written. Its new bytes are published to the instructions of every CPU before the page may run, as `carrick-mem` does it for a copied page. *Planted:* they aren't. On arm64 a program shows it.
+
+**No hole is made in the middle of a file.** No program of the list asks for one: they only keep room *(their source)*. So `Can` says that a tree in memory can't, and `docs/linux.md` says it too, because a tmpfs can.
+
+*Planted for the rest:* the length grows before the bytes are in; a cut that forgets the mappings; the turn goes back before the flush; a fork that doesn't ask at its end; a copy that comes back; the rest of the old last page isn't cleared; a page that isn't counted.
 
 ### 6.4 Mounts at the launch, and Linux's calls on a tmpfs
 
 - **The builder gets `mount`.** An embedder says the path and the limit, or that there is none. Nothing leaves it open.
 - **Linux's part mounts `/dev` and `/dev/shm` itself,** each with a limit. `/dev/zero`, `/dev/full` and `/dev/urandom` come beside `/dev/null`.
-- **The calls:** `open` with `O_CREAT`, `O_EXCL`, `O_TRUNC`, `O_APPEND` and `O_TMPFILE`; `unlink`, `mkdir`, `rmdir`, `truncate`, `pwrite64` and `pwritev`, `preadv`, `fallocate`, `msync`, `fsync`, `memfd_create`, and what changes rights, owner and times, each with its relatives.
+- **The calls:** `open` with `O_CREAT`, `O_EXCL`, `O_TRUNC`, `O_APPEND` and `O_TMPFILE`; `unlink`, `mkdir`, `rmdir`, `truncate`, `pwrite64` and `pwritev`, `preadv`, `fallocate`, `msync`, `fsync`, `fadvise64`, `memfd_create`, and what changes rights, owner and times, each with its relatives.
+- **A file of `memfd_create` is in no mount.** It has no limit of its own, counts for the container, and falls under the 7/8.
 - **`statfs` tells the truth,** also without a limit: then it says what the container can still get. Linux says 0 there, and `apt` refuses to download. A difference on purpose, for `docs/linux.md` (owner, 31 December 2026).
+- **`execve` of a file in a tree in memory,** which a program may have written a moment ago. *Planted:* it runs the bytes of before.
 - A program file that is running can't be opened for writing, and one that is open for writing can't be run.
 - `poll` finds a plain file always ready (left over from slice 5).
 
@@ -156,7 +168,7 @@ A tree of its own kind: memory above, any tree below. It holds only what differs
 - **What earlier slices left for it:** each container has its own name and its own `/etc/hostname`, `/etc/hosts` and `/etc/resolv.conf`; and a working folder that isn't there is made, as Docker does.
 - **It counts for the container,** and has no limit unless somebody sets one.
 
-**Done when** the whole list of 3.2 agrees with its records from Docker's root, `copyup` too; an image is the same, byte for byte, after a run; and two containers of one image don't see each other's changes. *Planted:* a folder that was removed and made again shows the image's names; two threads that write first, and one copy is lost; a write that goes into the image; a copy that isn't counted.
+**Done when** the programs of 6.4 and 6.5 agree with their records from Docker's root, `copyup` too; an image is the same, byte for byte, after a run; and two containers of one image don't see each other's changes. *Planted:* a folder that was removed and made again shows the image's names; two threads that write first, and one copy is lost; a write that goes into the image; a copy that isn't counted.
 
 ### 6.7 Files that are more than bytes
 
@@ -164,13 +176,13 @@ Pipes with a name use the pipe that is there. An `open` that waits for the other
 
 **A new wait has a plan that somebody else reads, and a model, before its code.** That goes for the `open` of a pipe with a name, and for `flock`.
 
-**Done when** its programs agree with their records. *Planted:* an `open` that misses the end which has come and gone; a lock that stays after its last descriptor.
+**Done when** its programs agree with their records, on both trees. *Planted:* an `open` that misses the end which has come and gone; a lock that stays after its last descriptor.
 
 ### 6.8 Data from file to file
 
 `sendfile`, `splice` and `copy_file_range`, `sync_file_range`, `mlock` and `munlock`, as far as the programs of the list ask. The bytes are copied once at most, and one call has a limit of steps for each hold.
 
-**Done when** its programs agree with their records. *Planted:* a short copy that says it was whole; a call that moves the file's position though it was given a place.
+**Done when** its programs agree with their records, on both trees. *Planted:* a short copy that says it was whole; a call that moves the file's position though it was given a place.
 
 ### 6.9 The shell session
 
@@ -208,6 +220,7 @@ A script and its output from Docker are in the tree, as the sessions of the earl
 | `NameL`, sleeps | "a folder moves": one at a time in a tree |
 | `SizeL`, sleeps | who may change this file's length now, first come, first served |
 | `ChangeL`, sleeps | a memory's list, for the walk of a cut |
+| `LayoutL` | where things are mapped in a memory. A touch has it when it asks the file (rule 2) |
 | `TreeL`, short | all names of one tree |
 | `ObjectL`, short | a file's times, rights and count of names |
 | `PagesL`, short | a file's length and pages |
@@ -218,8 +231,9 @@ A script and its output from Docker are in the tree, as the sessions of the earl
 2. A touch asks the file in the same hold in which the entry goes in. A cut sets the length first and walks after it. So one of the two sees the other.
 3. A fork puts the child on the list of all memories before it asks each file for its length, and asks before it lets go of its parent.
 4. Frames go back only when no CPU can still reach them by an old entry.
-5. Whoever holds a turn at `SizeL` waits only for memory, and never for a program or, in this slice, for the host.
-6. No memory is asked for in a short hold. It comes before, and what a hold takes out is freed after it.
+5. Whoever has a turn at `SizeL` waits for only two things: memory, and a change of a memory's list that is under way (`ChangeL`), such as a long fork. Never for a program, nor, in this slice, for the host. **Whoever has `ChangeL` never asks for `SizeL`,** so there is no circle.
+6. Whoever waits for a file to be copied up does so before it asks for its turn at `SizeL`.
+7. No memory is asked for in a short hold. It comes before, and what a hold takes out is freed after it.
 
 **Whoever waits, and who wakes:** the next one at `NameL` and `SizeL` is woken by the one who goes. A writer that waits for a file to be copied up is woken when the copy is whole, or has failed. An `open` of a pipe with a name is woken by the other end, or by a signal. Nothing here polls.
 
@@ -242,10 +256,12 @@ A script and its output from Docker are in the tree, as the sessions of the earl
 | A cut takes private copies away, also in an older child, and zeros come if the file grows again | 6.3 | #5809 |
 | A full tmpfs gives a short write, then ENOSPC; a touch of a hole is SIGBUS, for a read too; `read` of the hole gives zeros | 6.3, 6.4 | #5809 |
 | tmpfs without a limit says 0 in `statfs` | 6.4 | 6.0 |
+| A byte that a mapping writes behind the end of a file, which then grows: it stays on a tmpfs, and is gone on Docker's root *(the second half has a record, #5813)*. We always clear it, a difference on purpose | 6.3 | 6.0 |
 
 **Never asked, on any Linux:**
 
 - What a list of a folder shows of names that a rename moves meanwhile, on a tmpfs and on Docker's root.
+- What a cut does to a private copy of the very page in which the file now ends.
 - What `flock` says after a fork in which the child lets go first, as a thread waits for the lock.
 - What a program hears whose working folder has been removed, for each call that takes a path.
 - What Docker's root says when it is full in the middle of a copy up.
