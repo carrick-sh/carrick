@@ -25,7 +25,7 @@ for name in "${names[@]}"; do
 done
 # The tests that take one case. Each program belongs to one of them.
 tests=("slice3 cases_that_run_already" "children programs_from_the_manuals" "children programs_that_only_need_children")
-round_of() { CARRICK_ALONE=yes CARRICK_CASE=$1 cargo test --quiet --locked -p carrick-ladder --test "$2" -- --exact "$3"; }
+round_of() { CARRICK_ALONE=yes CARRICK_CASE=$1 cargo test --quiet --locked -p carrick-ladder --test "$2" -- --exact "$3" --nocapture; }
 # A round of this case. The first one finds its test, and a file keeps it, because the bash of a Mac has no named arrays. Any other test
 # says that it has no such case, before it starts a machine.
 one() {
@@ -80,5 +80,6 @@ for name in "${names[@]}"; do
     ((red == 0 && red + green > 0)) || bad=1
     lines+=("$line")
 done
+for each in "$said"/*; do [ "${each##*/}" = first ] || grep -h METER "$each"; done || true
 printf '%s\n' "" "${lines[@]}"
 exit $bad
