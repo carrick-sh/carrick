@@ -101,8 +101,18 @@ fn main(_: Start) {
             sleep();
             exit(1)
         }
-        // On its way there it may wait for a page, and that is a D.
-        until(|| sleeps_in(child, child) == Ok(Some(number)) && letter_of(child) == b'S');
+        until(|| {
+            // Without the call it has ended.
+            if letter_of(child) == b'Z' {
+                stop(b"  the child doesn't sleep", 0)
+            }
+            let call = sleeps_in(child, child);
+            if let Err(why) = call {
+                stop(b"  nobody can say where it sleeps", why)
+            }
+            // On its way there it may wait for a page, and that is a D.
+            call == Ok(Some(number)) && letter_of(child) == b'S'
+        });
         say(b"    stat says S ", (letter_of(child) == b'S').into());
         let status = status_says(child, b"\nState:\tS (sleeping)\n");
         say(b"    status says S (sleeping) ", status);
