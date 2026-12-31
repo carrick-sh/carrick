@@ -1,7 +1,7 @@
 {
   "program": "preemptsigstorm",
   "arch": "x86_64",
-  "program_sha256": "7cd1b0a26fa004c9a7e4dfc16b9ecd26a522bddb3e08bd7888188a53a953e28f",
+  "program_sha256": "7aafa70f302977a7c779bcc592b86757bf1e1ef98d3c60f18f56c0f0f8d8d3c5",
   "kernel": "7.0.0-1020-azure",
   "taken": {
     "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
@@ -18,7 +18,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "a3185a132267323d4b6a5dd25a680c114b8219d3b5e2ea154bca811c41ce2b58",
+    "by_sha256": "513d9860d7d110f8d6057bde5114f7445c7c89d02873e86bfe4f465eb820e869",
     "noticed": [
       1,
       2,
@@ -42,7 +42,9 @@
       14,
       131,
       202,
-      218,
+      218
+    ],
+    "sometimes": [
       219
     ]
   }
