@@ -6,6 +6,9 @@
 //! on at the wrong place, and died of SIGSEGV.
 //!
 //! It goes on until each thread has made 1000 rounds and there were enough signals of each kind.
+//!
+//! The alarm ends once there were enough. Until then it comes every millisecond, whatever the program has done meanwhile. On a slow CPU
+//! the signals may need all of its time, and then no thread would ever get on, on Linux either (#5745).
 
 use conformance_probes::report;
 use slice5::{alarm_every_ms, first, install_handler};
@@ -29,12 +32,12 @@ static URGENT: AtomicU64 = AtomicU64::new(0);
 static ALARMS: AtomicU64 = AtomicU64::new(0);
 
 extern "C" fn count(signal: i32) {
-    let counter = if signal == libc::SIGURG {
-        &URGENT
-    } else {
-        &ALARMS
-    };
-    counter.fetch_add(1, SeqCst);
+    if signal == libc::SIGURG {
+        URGENT.fetch_add(1, SeqCst);
+    } else if ALARMS.fetch_add(1, SeqCst) + 1 == SIGNALS {
+        // Here, because the first thread may get no further than this handler.
+        unsafe { alarm_every_ms(0) }
+    }
 }
 
 fn main() {
