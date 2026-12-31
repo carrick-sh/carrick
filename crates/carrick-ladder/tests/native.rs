@@ -1197,7 +1197,8 @@ fn on_real_linux(
     use std::sync::LazyLock;
     static IN_DOCKER: LazyLock<Linux> = LazyLock::new(|| {
         let arch = TargetArch::host().expect("supported Linux architecture");
-        Linux::new(arch).expect("our programs in Docker")
+        // It has the programs of later slices too, and most of the timed ones are of those.
+        Linux::that_kills(arch).expect("our programs in Docker")
     });
     let arch = TargetArch::host().expect("supported Linux architecture");
     let run = match starts_here(spec, arch) {

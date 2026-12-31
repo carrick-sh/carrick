@@ -1490,6 +1490,8 @@ fn std_dir() -> PathBuf {
     programs_dir().join("std")
 }
 
+/// Our programs that real Linux is never asked about, on no machine, and why. They have no facts that could say so.
+const NEVER_ON_LINUX: &[(&str, &str)] = &[(TAKES.name, "it takes all the memory of its machine")];
 /// What starts this program on this very machine's Linux, without a container. **Nobody else gives anybody the file of one,** so nobody starts
 /// one without this question: may it run here? Only [GitHub's machines](directly::is_possible) do that (AGENTS.md), and even there not a program
 /// that could touch its machine. Whoever hears no asks Docker, or says that nothing was checked: [`NotHere::says_so`].
@@ -1498,6 +1500,12 @@ pub fn starts_here(spec: &Spec, arch: TargetArch) -> Result<Command, NotHere> {
         return Err(NotHere(
             "only GitHub's machines run a program without a container".to_owned(),
         ));
+    }
+    if let Some((_, why)) = NEVER_ON_LINUX.iter().find(|(its, _)| *its == spec.name) {
+        return Err(NotHere(format!(
+            "{} never runs on real Linux: {why}",
+            spec.name
+        )));
     }
     let never = facts::cases()
         .filter(|its| its.case.is_ours && its.case.program == spec.name)

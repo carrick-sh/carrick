@@ -337,6 +337,7 @@ mod tests {
                 let may = |name| starts(programs::named(name));
                 assert_eq!(may("hello").is_ok(), cfg!(target_os = "linux"));
                 assert!(may("kills").is_err(), "it signals number 1");
+                assert!(may("takes").is_err(), "it takes all the memory there is");
             }
             Err(_) => {
                 for (place, its) in [
