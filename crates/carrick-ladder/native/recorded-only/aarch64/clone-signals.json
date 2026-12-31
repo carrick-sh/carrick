@@ -1,7 +1,7 @@
 {
   "program": "clone",
   "arch": "aarch64",
-  "program_sha256": "586e3cd6074ddcebe32e1c79771c2d7e00039ce5b6e20893f900b9617799a93f",
+  "program_sha256": "ab9e77a1c585727a161b0d13bedc401fcd9ca94c17570ee8583268bd019ebfa4",
   "args": [
     "signals"
   ],
@@ -21,7 +21,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "789fd0616cdfc1df730b4d505b909740d1c71eec891803108181127ce518bcf1",
+    "by_sha256": "0211411df6bb20642763de6757cefdb20c385cb75f51fecbd1ce96b50396512d",
     "noticed": [
       57,
       59,
