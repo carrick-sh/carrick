@@ -816,7 +816,9 @@ impl<const SHIPS: bool> Operations<Loom<SHIPS>> {
         };
         let new = Ref::new(at, &self.pools.rows, new).expect(MEMORY);
         if wrong!(TheRowIsThereBeforeItsEntry) {
-            self.ended.rows.with(at, |rows, _| rows.all.push(new.clone()))
+            self.ended
+                .rows
+                .with(at, |rows, _| rows.all.push(new.clone()))
         }
         let key = Key::Side(side.onlookers.nr);
         let made = Lookout::in_turn(&self.lookout, at, me, |turn, at| {
@@ -859,7 +861,9 @@ impl<const SHIPS: bool> Operations<Loom<SHIPS>> {
         is_first: bool,
     ) -> Option<Closes> {
         if is_first {
-            self.ended.rows.with(at, |rows, _| rows.all.push(row.clone()))
+            self.ended
+                .rows
+                .with(at, |rows, _| rows.all.push(row.clone()))
         }
         let has_gone = row.side.tries.with(at, |tries, _| {
             tries.rows.push(row.clone());
