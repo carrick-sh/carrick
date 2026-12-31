@@ -744,7 +744,8 @@ pub enum Events {
     ATimer,
     /// Nothing: it computes, and a signal comes for each millisecond of that.
     CpuTime,
-    /// Its own sleep, and another thread computes on the same CPU.
+    /// Its own sleep, and another thread computes on the same CPU. The program ties both to that one, by sched_setaffinity(2). So they share it in
+    /// Docker as on carrick, and nobody compares who puts a thread on which CPU.
     BesideWork,
 }
 impl Events {
@@ -1060,7 +1061,7 @@ const EVENTS: [Timed; 5] = [
     Timed::events("events-set", Events::ASet, Rounds(150_000)),
     Timed::events("events-timer", Events::ATimer, Rounds(80_000)),
     Timed::events("events-cpu-time", Events::CpuTime, Rounds(2_500)),
-    // A short sleep on a CPU where another thread computes, which is the worst that one can meet there (#5745).
+    // A short sleep on a CPU where another thread computes (#5745). Both are tied to it, on each side.
     Timed::events("events-beside-work", Events::BesideWork, Rounds(25_000)),
 ];
 /// Two of slice 1, those of slice 2, four of slice 3, and those of slices 4 and 5 at the end. In Docker each of them has to take a second at least, on every machine that we time.
