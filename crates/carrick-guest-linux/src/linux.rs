@@ -35,6 +35,7 @@ pub struct Linux<S: Sys> {
     processes: Pool<LinuxProcess<S>>,
     pub(crate) files: Pool<OpenFile<S>>,
     mounts: Pool<Mounts<S>>,
+    stands: Pool<paths::Stand<S>>,
     procs: Pool<Proc<S>>,
     pub(crate) pipes: Pipes<S>,
     futexes: Futexes<S>,
@@ -60,6 +61,7 @@ impl<S: Sys> Linux<S> {
             processes: Pool::new::<S>(),
             files: Pool::new::<S>(),
             mounts: Pool::new::<S>(),
+            stands: Pool::new::<S>(),
             procs: Pool::new::<S>(),
             pipes: Pipes::default(),
         }
@@ -155,7 +157,7 @@ impl<S: Sys> LinuxThread<S> {
             },
             files,
             pipe: pipe.clone(),
-            paths: paths.copy(at),
+            paths: paths.copy(at, &linux.stands, as_a.stands)?,
             memory: memory.clone(),
         };
         // Two that run beside each other can't have one other stack: sigaltstack(2).
@@ -317,7 +319,7 @@ where
             },
             files: files::OfProcess::first(at, &self.files, &what.stdio)?,
             pipe: Default::default(),
-            paths: paths::OfProcess::new(mounts),
+            paths: paths::OfProcess::new(at, &self.stands, mounts)?,
             memory: Default::default(),
         };
         let family = process::OfThread::of_the_first(&process.family.member);
@@ -362,7 +364,7 @@ where
             family: process::OfProcess { member },
             files: files::OfProcess::first(at, &self.files, &[None, None, None])?,
             pipe: Default::default(),
-            paths: paths::OfProcess::new(mounts),
+            paths: paths::OfProcess::new(at, &self.stands, mounts)?,
             memory: Default::default(),
         };
         let family = process::OfThread::of_the_first(&process.family.member);

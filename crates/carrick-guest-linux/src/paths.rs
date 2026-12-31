@@ -6,7 +6,7 @@
 //! **No program leaves its root.** `..` stays there, and a link that begins with a slash begins there. Whoever adds another
 //! way to get at a folder, such as `/proc/self/root` or a mount, has to think of it.
 use crate::{
-    Text, attributes,
+    Text, arguments, attributes,
     descriptors::{OpenFile, What},
     exec,
     linux::{Early, LinuxThread},
@@ -17,11 +17,11 @@ use crate::{
 use carrick_files::{Attr, BadName, FileEnd, Kind, Name, Writable};
 use carrick_kernel::Cx;
 pub(crate) use carrick_linux_abi::Wanted;
-use carrick_linux_abi::{Errno, FileKind, LONGEST_PATH, Mode, RelativeTo};
-use carrick_mem::{Array, Bytes, NoMemory, Ref, Sys, TakeError};
-use carrick_sync::{At, Killed, Law, Level, Locked, ObjectL, Top};
+use carrick_linux_abi::{Errno, FileKind, LONGEST_PATH, Mode, RelativeTo, Umask};
+use carrick_mem::{Array, Bytes, NoMemory, Pool, Pooled, Ref, Sys, TakeError};
+use carrick_sync::{At, Drain, Killed, Law, Level, Locked, ObjectL, Top};
 use carrick_wire::{must, stop, wrong};
-use core::ffi::CStr;
+use core::{ffi::CStr, mem::replace};
 
 /// The path that a program gave: 1 to 4095 bytes, and then its zero.
 pub(crate) struct Path<S: Sys>(Array<u8, S>);
@@ -667,42 +667,97 @@ impl<S: Sys> Clone for Location<S> {
         Location { root, folder }
     }
 }
-impl<S: Sys> Law for Location<S> {
-    /// The folder is in the root. Whoever sets one has just come from there.
+/// Where a process is, and what it takes off the rights of a new file: chdir(2) and umask(2). Real Linux keeps the two together, and two processes
+/// may have one of these: `CLONE_FS`. It's theirs then for as long as either of them lives, also after an `execve` *(record: `clone-folder`)*.
+pub(crate) struct Stand<S: Sys>(Locked<Now<S>, ObjectL, S>);
+struct Now<S: Sys> {
+    location: Location<S>,
+    mask: Umask,
+}
+impl<S: Sys> Law for Now<S> {
+    /// The folder is in the root. Whoever sets one has just come from there. And any mask will do.
     fn settle<L: Level>(&mut self, _: &mut At<'_, L>) {}
 }
-/// Where a process is: chdir(2), and the container's mount table.
+impl<S: Sys> Pooled for Stand<S> {
+    fn last(&mut self, _: &mut At<'_, Drain>) {}
+}
+/// Whose folder and umask a child has.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Stands {
+    /// Its own, which begin as its parent's are now.
+    ByItself,
+    /// Its parent's, from now on: `CLONE_FS`.
+    WithItsParent,
+}
+/// Where a process stands, and the container's mount table.
 pub(crate) struct OfProcess<S: Sys> {
     mounts: Ref<Mounts<S>>,
-    location: Locked<Location<S>, ObjectL, S>,
+    stand: Ref<Stand<S>>,
 }
 impl<S: Sys> OfProcess<S> {
-    /// In the root of the mount table.
-    pub(crate) fn new(mounts: Ref<Mounts<S>>) -> OfProcess<S> {
+    /// In the root of the mount table, with the usual umask.
+    pub(crate) fn new(
+        at: &mut At<'_, Top>,
+        pool: &'static Pool<Stand<S>>,
+        mounts: Ref<Mounts<S>>,
+    ) -> Result<OfProcess<S>, TakeError> {
         let root = mounts.root();
         let folder = root.clone();
-        OfProcess {
-            mounts,
-            location: Locked::new(Location { root, folder }),
-        }
+        let now = Now {
+            location: Location { root, folder },
+            mask: Umask::USUAL,
+        };
+        let stand = Ref::new(at, pool, Stand(Locked::new(now)))?;
+        Ok(OfProcess { mounts, stand })
     }
-    /// For a child: fork(2). Shares the mount table and goes its own ways from then on.
-    pub(crate) fn copy<H: Level>(&self, at: &mut At<'_, H>) -> OfProcess<S> {
-        OfProcess {
-            mounts: self.mounts.clone(),
-            location: Locked::new(self.now(at)),
-        }
+    /// For a child: fork(2) and clone(2). It has the mount table with its parent.
+    pub(crate) fn copy(
+        &self,
+        at: &mut At<'_, Top>,
+        pool: &'static Pool<Stand<S>>,
+        stands: Stands,
+    ) -> Result<OfProcess<S>, TakeError> {
+        let mounts = self.mounts.clone();
+        let stand = match stands {
+            Stands::WithItsParent if !wrong!(CloneFsIsForgotten) => self.stand.clone(),
+            Stands::ByItself if wrong!(EveryChildStandsWithItsParent) => self.stand.clone(),
+            Stands::WithItsParent | Stands::ByItself => {
+                let mut now = self.stand.0.with(at, |now, _| Now {
+                    location: now.location.clone(),
+                    mask: now.mask,
+                });
+                if wrong!(AChildHasTheUsualMask) {
+                    now.mask = Umask::USUAL
+                }
+                Ref::new(at, pool, Stand(Locked::new(now)))?
+            }
+        };
+        Ok(OfProcess { mounts, stand })
     }
     pub(crate) fn mounts(&self) -> &Mounts<S> {
         &self.mounts
     }
     /// Both in one hold, so nobody gets the root of one moment and the folder of another.
     pub(crate) fn now<H: Level>(&self, at: &mut At<'_, H>) -> Location<S> {
-        self.location.with(at, |now, _| now.clone())
+        self.stand.0.with(at, |now, _| now.location.clone())
     }
     pub(crate) fn goes_to<H: Level>(&self, at: &mut At<'_, H>, folder: Place<S>) {
-        self.location.with(at, |now, _| now.folder = folder)
+        // The old one goes once the lock is open.
+        let _old = (self.stand.0).with(at, |now, _| replace(&mut now.location.folder, folder));
     }
+}
+arguments! {
+    pub(crate) struct UmaskArgs { mask: Umask }
+}
+/// umask(2). It answers the mask from before.
+pub(crate) fn umask<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    args: UmaskArgs,
+) -> Result<Umask, Early> {
+    let new = args.mask.read();
+    let stand = &me.process.paths.stand;
+    Ok((stand.0).with(&mut cx.at, |now, _| replace(&mut now.mask, new)))
 }
 
 /// The names from the root down to where a process is, with a `/` in front of each and a zero at the end: getcwd(2).

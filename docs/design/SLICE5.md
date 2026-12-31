@@ -143,7 +143,7 @@ As in slice 2: an unwritten *case* of a call answers ENOSYS and counts as `Unkno
 
 **This slice's list is what `linux-tests.md` gives to it,** and ours. Its programs use calls that `DESIGN.md`'s table doesn't have, and each is small beside what is here anyway: `rt_sigsuspend`, `pause`, `rt_sigtimedwait`, `rt_sigqueueinfo`, `rt_tgsigqueueinfo`, `getitimer`, `timerfd_gettime`, `select`, `times`. `rt_sigsuspend`, `pause` and `rt_sigpending` are there.
 
-**What slice 4 left to this one:** `CLONE_PIDFD`, and the flags `CLONE_PARENT`, `CLONE_FS`, `CLONE_FILES` and `CLONE_SIGHAND` for a new *process* (#5247). The last four stay unwritten until a program on the list uses one. Sleeping until a process has used so much CPU time goes with 5.8.
+**What slice 4 left to this one:** `CLONE_PIDFD`, and the flags `CLONE_PARENT`, `CLONE_FS`, `CLONE_FILES` and `CLONE_SIGHAND` for a new *process* (#5247). `CLONE_FS` is there: `clone3signalflight` uses it, and `clone folder` asks for it. The other three come after this slice (#5694). Sleeping until a process has used so much CPU time goes with 5.8.
 
 ### 3.4 How each wait is cut short
 
