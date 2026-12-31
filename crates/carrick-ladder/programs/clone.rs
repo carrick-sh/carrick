@@ -410,6 +410,9 @@ fn is_here(words: &[u8]) {
     must(call(UMASK, [mask]));
     say(b"    the umask ", mask as i64);
 }
+extern "C" fn goes_to_dev(_: u64) {
+    moves(c"/dev", 0o77)
+}
 /// Whoever changes something says so before anybody looks. So nothing here depends on who is faster.
 fn folder(path: &CStr) {
     title(b"the folder: 1 is /, 2 is /dev, and 3 is /proc. The umask 18 is 022, 23 is 027, and 63 is 077");
@@ -421,6 +424,17 @@ fn folder(path: &CStr) {
         title(words);
         moves(c"/", 0o22);
         let child = must(forks(flags | SIGCHLD, || moves(c"/dev", 0o77)));
+        ended(child, 0);
+        is_here(b"  its parent, after it has ended");
+    }
+    // In its parent's memory, so on a stack of its own.
+    for (words, flags) in [
+        (&b"CLONE_FS and CLONE_VM"[..], CLONE_FS | CLONE_VM),
+        (b"CLONE_VM", CLONE_VM),
+    ] {
+        title(words);
+        moves(c"/", 0o22);
+        let child = must(clone_does(flags | SIGCHLD, [0; 3], goes_to_dev, 0));
         ended(child, 0);
         is_here(b"  its parent, after it has ended");
     }
