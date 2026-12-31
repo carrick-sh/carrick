@@ -53,5 +53,13 @@ pub const PROGRAM: Program = Program::manual(
                 ..Case::plain("events")
             })
         },
+        Facts {
+            due: Due::AlreadyIn(Slice(5)),
+            ..Facts::of(Case {
+                name: "events-long-beside-looks",
+                args: &["20 long-beside-looks"],
+                ..Case::plain("events")
+            })
+        },
     ],
 );

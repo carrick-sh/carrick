@@ -749,6 +749,8 @@ pub enum Events {
     BesideWork,
     /// The same, but the other thread only looks at a word again and again, so none of its registers ever changes.
     BesideLooks,
+    /// The same with a sleep of 200 us. For so long the other thread has turned in its circle when somebody wakes (#5745).
+    LongBesideLooks,
 }
 impl Events {
     /// All in one argument, with the rounds.
@@ -761,6 +763,7 @@ impl Events {
             Events::BesideWork if wrong!(ASleepIsTimedAlone) => "set",
             Events::BesideWork => "beside-work",
             Events::BesideLooks => "beside-looks",
+            Events::LongBesideLooks => "long-beside-looks",
         };
         format!("{rounds} {what}")
     }
@@ -1059,7 +1062,7 @@ pub fn forks_says(rounds: u32, memory: Memory) -> String {
 }
 /// What slice 5 brings, each with the name of its case in `facts/events.rs`. Those that run on carrick already stand in [`TIMED`] too, and a test
 /// asks for the others as soon as theirs do.
-const EVENTS: [Timed; 6] = [
+const EVENTS: [Timed; 7] = [
     Timed::events("events-signals", Events::Signals, Rounds(100_000)),
     Timed::events("events-set", Events::ASet, Rounds(150_000)),
     Timed::events("events-timer", Events::ATimer, Rounds(80_000)),
@@ -1067,6 +1070,11 @@ const EVENTS: [Timed; 6] = [
     // A short sleep on a CPU where another thread computes (#5745). Both are tied to it, on each side.
     Timed::events("events-beside-work", Events::BesideWork, Rounds(25_000)),
     Timed::events("events-beside-looks", Events::BesideLooks, Rounds(25_000)),
+    Timed::events(
+        "events-long-beside-looks",
+        Events::LongBesideLooks,
+        Rounds(8_000),
+    ),
 ];
 /// Two of slice 1, those of slice 2, four of slice 3, and those of slices 4 and 5 at the end. In Docker each of them has to take a second at least, on every machine that we time.
 ///
@@ -1183,6 +1191,7 @@ pub const TIMED: &[Timed] = &[
     EVENTS[3],
     EVENTS[4],
     EVENTS[5],
+    EVENTS[6],
     // And an ordinary program with four threads. On carrick each start is on a machine of its own, so each reads the file for the first time.
     // In Docker only the very first one does.
     // There are two in a turn, because one takes less than a second on some of GitHub's machines. More rounds in one start would not do:
@@ -1774,6 +1783,7 @@ mod tests {
             "2500 cpu-time",
             "25000 beside-work",
             "25000 beside-looks",
+            "8000 long-beside-looks",
         ];
         assert_eq!(told, want, "what they are told to wait for");
     }

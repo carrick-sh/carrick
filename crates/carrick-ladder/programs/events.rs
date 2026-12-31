@@ -10,6 +10,7 @@
 //! - `cpu-time`: a millisecond of work, while setitimer(2) sends SIGPROF for each millisecond of CPU time.
 //! - `beside-work`: a thread sleeps for 20 us with nanosleep(2), and another one computes on the same CPU.
 //! - `beside-looks`: the same, but the other one only looks at a word again and again.
+//! - `long-beside-looks`: the same with a sleep of 200 us.
 //!
 //! It says how many rounds there were, and whether each event came as often as it should. It never says how long anything took.
 
@@ -198,16 +199,19 @@ extern "C" fn works(looks_only: u64) {
     }
 }
 fn beside_work(rounds: u64) -> bool {
-    beside(rounds, false)
+    beside(rounds, SHORT, false)
 }
 fn beside_looks(rounds: u64) -> bool {
-    beside(rounds, true)
+    beside(rounds, SHORT, true)
 }
-fn beside(rounds: u64, looks_only: bool) -> bool {
+fn long_beside_looks(rounds: u64) -> bool {
+    beside(rounds, 10 * SHORT, true)
+}
+fn beside(rounds: u64, sleeps_for: i64, looks_only: bool) -> bool {
     takes_cpu(0);
     let thread = Thread::new(works, looks_only.into());
-    let short = [0, SHORT];
-    let sleeps = || must(call(NANOSLEEP, [short.as_ptr() as u64, 0]));
+    let time = [0, sleeps_for];
+    let sleeps = || must(call(NANOSLEEP, [time.as_ptr() as u64, 0]));
     while COMPUTES.load(SeqCst) == 0 {
         sleeps();
     }
@@ -233,6 +237,7 @@ fn main(start: Start) {
         Some(b"cpu-time") => cpu_time,
         Some(b"beside-work") => beside_work,
         Some(b"beside-looks") => beside_looks,
+        Some(b"long-beside-looks") => long_beside_looks,
         _ => no_such_part(),
     };
     let Some(rounds @ 1..) = rounds else {
