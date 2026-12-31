@@ -1,7 +1,7 @@
 {
   "program": "proc_stat",
   "arch": "aarch64",
-  "program_sha256": "5e491f680a1fb7586a988d9218a6449b97d28af1921ac59ad84510f87a0c3c49",
+  "program_sha256": "8358c37f6b85b3becbff06f5c9f1a14ff1955e11e017cb92c761f691805c7fd4",
   "args": [
     "writev"
   ],
@@ -10,19 +10,24 @@
     "kind": "exited",
     "code": 0
   },
-  "stdout_bytes": 599,
-  "stdout_sha256": "c924a0003b14863d861b1659f3b61b2c3537dbfee80338cfaef734775cb50272",
-  "stdout": "O_RDONLY /proc/self/stat\n  open_ok 1\n  write valid -9\n  write bad_buf -9\n  writev valid -9\n  writev bad_iov -9\n  writev bad_piece -9\n  writev zero_cnt -9\n  writev neg_cnt -9\n  writev huge_cnt -9\nO_WRONLY /proc/self/stat\n  open_ok 1\n  write valid -22\n  write bad_buf -22\n  writev valid -22\n  writev bad_iov -22\n  writev bad_piece -22\n  writev zero_cnt -22\n  writev neg_cnt -22\n  writev huge_cnt -22\nO_RDWR /proc/self/stat\n  open_ok 1\n  write valid -22\n  write bad_buf -22\n  writev valid -22\n  writev bad_iov -22\n  writev bad_piece -22\n  writev zero_cnt -22\n  writev neg_cnt -22\n  writev huge_cnt -22\n",
+  "stdout_bytes": 1846,
+  "stdout_sha256": "d0c0d5979635f0e03f1602d81ab19184d1ff8ef4dc19bcd983172f75bd634af2",
+  "stdout": "O_RDONLY /proc/self/stat\n  open_ok 1\n  write valid -9\n  write zero -9\n  write bad_buf -9\n  write kern_buf -9\n  writev valid -9\n  writev bad_iov -9\n  writev bad_iov_2 -9\n  writev bad_piece -9\n  writev kern_piece -9\n  writev zero_cnt -9\n  writev neg_cnt -9\n  writev huge_cnt -9\nO_WRONLY /proc/self/stat\n  open_ok 1\n  write valid -22\n  write zero -22\n  write bad_buf -22\n  write kern_buf -22\n  writev valid -22\n  writev bad_iov -22\n  writev bad_iov_2 -22\n  writev bad_piece -22\n  writev kern_piece -22\n  writev zero_cnt -22\n  writev neg_cnt -22\n  writev huge_cnt -22\nO_RDWR /proc/self/stat\n  open_ok 1\n  write valid -22\n  write zero -22\n  write bad_buf -22\n  write kern_buf -22\n  writev valid -22\n  writev bad_iov -22\n  writev bad_iov_2 -22\n  writev bad_piece -22\n  writev kern_piece -22\n  writev zero_cnt -22\n  writev neg_cnt -22\n  writev huge_cnt -22\nepoll set\n  write valid -22\n  write zero -22\n  write bad_buf -22\n  write kern_buf -22\n  writev valid -22\n  writev bad_iov -22\n  writev bad_iov_2 -22\n  writev bad_piece -22\n  writev kern_piece -22\n  writev zero_cnt -22\n  writev neg_cnt -22\n  writev huge_cnt -22\n  read valid -22\n  read zero -22\n  read bad_buf -22\n  read kern_buf -22\n  readv valid -22\n  readv bad_iov -22\n  readv bad_iov_2 -22\n  readv bad_piece -22\n  readv kern_piece -22\n  readv zero_cnt -22\n  readv neg_cnt -22\n  readv huge_cnt -22\npidfd\n  write valid -22\n  write zero -22\n  write bad_buf -22\n  write kern_buf -22\n  writev valid -22\n  writev bad_iov -22\n  writev bad_iov_2 -22\n  writev bad_piece -22\n  writev kern_piece -22\n  writev zero_cnt -22\n  writev neg_cnt -22\n  writev huge_cnt -22\n  read valid -22\n  read zero -22\n  read bad_buf -22\n  read kern_buf -22\n  readv valid -22\n  readv bad_iov -22\n  readv bad_iov_2 -22\n  readv bad_piece -22\n  readv kern_piece -22\n  readv zero_cnt -22\n  readv neg_cnt -22\n  readv huge_cnt -22\n",
   "stderr_bytes": 0,
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "70b360c3e35f0005c97eb88685adac13a11b97eaf35a5890b046e55321aee791",
+    "by_sha256": "ef014f7c90294553b268ceee84bfc2be5d768b481d7b2d76d080284ef406a6b0",
     "noticed": [
+      20,
       56,
       57,
+      63,
       64,
-      66
+      65,
+      66,
+      172,
+      434
     ],
     "unnoticed": []
   }

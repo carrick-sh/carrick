@@ -33,7 +33,7 @@ pub const PROGRAM: Program = Program::manual(
             )),
             after: After::ends(
                 &[exits(0), exits(1)],
-                "it says what each write and writev to /proc/self/stat answered, and goes on",
+                "it says what each write, writev, read and readv answered, and goes on",
             ),
             ..Facts::of(Case {
                 name: "proc_stat-writev",

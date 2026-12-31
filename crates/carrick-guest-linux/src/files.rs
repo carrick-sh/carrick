@@ -104,7 +104,24 @@ arguments! {
         to(at, len): ReadOrWriteBuffer,
     }
 }
-/// read(2). The descriptor (EBADF) comes before the buffer (EFAULT).
+/// Whether this file can never be read from (`EINVAL` before checking the buffer or `iovec` list).
+fn cannot_read<S: Sys>(file: &OpenFile<S>) -> bool {
+    match file.what() {
+        What::Set(_) | What::Somebody(_) => true,
+        What::Null(_)
+        | What::Input(_)
+        | What::Output(_)
+        | What::Reading(_)
+        | What::Writing(_)
+        | What::Counter(_)
+        | What::Timer(_)
+        | What::Signals(_)
+        | What::File(..)
+        | What::Folder(..)
+        | What::Place(_) => false,
+    }
+}
+/// read(2). The descriptor (EBADF) and whether the file can be read from (EINVAL) come before the buffer (EFAULT).
 pub(crate) fn read<S: Sys>(
     cx: &mut Cx<'_, S>,
     me: &LinuxThread<S>,
@@ -112,6 +129,9 @@ pub(crate) fn read<S: Sys>(
 ) -> Result<ByteCount, Early> {
     let fd = args.fd.read()?;
     let file = to_read(cx, me, fd)?;
+    if !wrong!(ReadChecksAddressBeforeNonReadable) && cannot_read(&file) {
+        return Err(Errno::EINVAL.into());
+    }
     let whole = args.to.read()?;
     let (all, _) = split(whole, ByteCount::MAX);
     take(
@@ -138,6 +158,9 @@ pub(crate) fn readv<S: Sys>(
 ) -> Result<ByteCount, Early> {
     let fd = args.fd.read()?;
     let file = to_read(cx, me, fd)?;
+    if !wrong!(ReadvReadsListBeforeNonReadableCheck) && cannot_read(&file) {
+        return Err(Errno::EINVAL.into());
+    }
     let at = args.list.read()?;
     let all = list_of_pieces(cx, at)?;
     let len = pieces_of(&all)?.map(UserRange::len).sum();
@@ -214,7 +237,7 @@ fn take<S: Sys>(
         }
         What::Counter(counter) => eventfd::read(cx, me, (file, counter), len, buffers),
         What::Timer(bell) => timers::read(cx, me, (file, bell), len, buffers),
-        What::Somebody(_) => Err(Errno::EINVAL.into()),
+        What::Set(_) | What::Somebody(_) => Err(Errno::EINVAL.into()),
         What::Signals(watches) => signalfd::read(cx, me, (file, watches), len, buffers),
         What::File(node, next) => read::on(cx, me, (file, node, next), asked, len, buffers),
         What::Folder(_, next) => Err(read::of_a_folder(cx, me, next, asked)),
@@ -234,8 +257,6 @@ fn take<S: Sys>(
         }),
         // They are never open for reading.
         What::Output(_) | What::Writing(_) | What::Place(_) => Err(Early::Unwritten),
-        // Nobody has asked Linux what it says to this. No program does it for an answer.
-        What::Set(_) => Err(Early::Unwritten),
     }
 }
 arguments! {
