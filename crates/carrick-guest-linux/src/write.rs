@@ -79,7 +79,8 @@ fn cannot_write<S: Sys>(file: &OpenFile<S>) -> bool {
         | What::Counter(_)
         | What::File(..)
         | What::Folder(..)
-        | What::Place(_) => false,
+        | What::Place(_)
+        | What::Set(_) => false,
     }
 }
 #[inline(never)]
