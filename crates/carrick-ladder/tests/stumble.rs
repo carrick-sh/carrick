@@ -1024,6 +1024,10 @@ struct Together {
     part: Part,
     /// Some program has gone wrong.
     is_wrong: Arc<AtomicBool>,
+    /// Once this is over, nobody begins another run that is a must: [`Trial::goes_to_each_kind`].
+    until: Option<Instant>,
+    /// How many programs came to no single place, of how many.
+    only_often: Mutex<(u32, u32)>,
     /// One for each number of CPUs. On one CPU hardly any run misses its place, and that would hide it if on two all of them did.
     went: Mutex<BTreeMap<u32, Went>>,
     /// How deep any thread went on its stack, and in the machine of which program.
@@ -1122,6 +1126,27 @@ impl Together {
             "it got to {got_to} of the {of} places of this part, and it should be one in {} at least",
             Self::PART_GETS_TO_ONE_IN
         ))
+    }
+    /// Whether a run alone has got to enough kinds of places. A run may miss its place, so it's one in so many here too.
+    fn knows_enough_kinds(&self, Left { out, of }: Left) -> Result<(), String> {
+        let got_to = of.saturating_sub(out);
+        if got_to.saturating_mul(Self::PART_GETS_TO_ONE_IN) >= of || wrong!(NobodyCountsTheKinds) {
+            return Ok(());
+        }
+        Err(format!(
+            "it got to {got_to} of the {of} kinds of places, and it should be one in {} at least",
+            Self::PART_GETS_TO_ONE_IN
+        ))
+    }
+    /// Whether a program has tried to come to any single place, or has only stumbled often.
+    fn came_to_a_place(&self, did: bool) {
+        let mut all = self.only_often.lock().expect("nobody panics with it");
+        all.0 += u32::from(!did);
+        all.1 += 1
+    }
+    /// Is there time for one more run that is a must?
+    fn has_time(&self) -> bool {
+        self.until.is_none_or(|until| Instant::now() < until) || wrong!(ARunAloneIgnoresItsTime)
     }
 }
 /// So many places nobody has tried, of so many.
@@ -1224,6 +1249,9 @@ impl<'a> Trial<'a> {
         let alone = has_time_for_all(self.together.only.as_deref());
         let must = has_all && (alone || EVERYWHERE.contains(&self.program.name));
         let mut done = BTreeSet::new();
+        if alone && !has_all && !wrong!(NoKindIsAMust) {
+            done = self.goes_to_each_kind(its)?
+        }
         let mut next = its.in_turn(&mut self.chance);
         loop {
             for place in next {
@@ -1245,6 +1273,30 @@ impl<'a> Trial<'a> {
             self.budget.spend(others.work);
             next = others.kinds.iter().map(|turns| turns.any).collect()
         }
+    }
+    /// There are too many places for a list, and nothing else runs. So it goes to the first place of each kind, whatever the budget says: at one place
+    /// after the other memory is missing once, or a wait takes a while. Says where it was. Each part takes its share of them.
+    ///
+    /// Only the time of the test ends that, and then the case is wrong, and says how many kinds are left.
+    fn goes_to_each_kind(&mut self, its: &Places) -> ControlFlow<(), BTreeSet<Place>> {
+        let mut kinds: Vec<_> = its.kinds.iter().map(|turns| turns.first).collect();
+        kinds.retain(|place| self.together.has(*place));
+        self.chance.shuffle(&mut kinds);
+        let mut done = BTreeSet::new();
+        for (n, place) in kinds.iter().copied().enumerate() {
+            if !self.together.has_time() {
+                let why = format!(
+                    "the test's time is over after {n} of {} kinds of places. Its facts should say `Stumbles::InParts`",
+                    kinds.len()
+                );
+                self.goes_wrong(&self.who(), &why);
+                return ControlFlow::Break(());
+            }
+            if done.insert(place) {
+                self.stumbles(its, Spots::At(place))?
+            }
+        }
+        ControlFlow::Continue(done)
     }
     /// To each of its places, whatever the budget says. No time slice ends, so it runs the same way each time, and each run has to get there.
     fn goes_to_each(&mut self, its: &Places) -> ControlFlow<()> {
@@ -1282,6 +1334,15 @@ impl<'a> Trial<'a> {
             None => its.all,
         };
         Left { out, of }
+    }
+    /// The same for the first place of each kind.
+    fn leaves_out_kinds(&self, its: &Places) -> Left {
+        let firsts = its.kinds.iter().map(|turns| turns.first);
+        let ours: BTreeSet<_> = firsts.filter(|place| self.together.has(*place)).collect();
+        Left {
+            out: ours.difference(&self.got_to).count() as u64,
+            of: ours.len() as u64,
+        }
     }
     /// Where can it stumble? Until then, nothing happens to it.
     fn looks(&mut self) -> ControlFlow<(), Places> {
@@ -1396,6 +1457,7 @@ fn stumbles(
             trial.all,
             begin.elapsed()
         );
+        together.came_to_a_place(!trial.got_to.is_empty() || !trial.missed.is_empty());
         if goes == Goes::AsTimeAllows && has_time_for_all(together.only.as_deref()) {
             let left = trial.leaves_out(&its);
             let Left { out, of } = left;
@@ -1404,15 +1466,20 @@ fn stumbles(
                 Stumble::WaitOnce => "with a wait that takes a while",
             };
             // Past what keeps the words of a test that passes: whoever asked for this case wants to know.
+            let kinds = trial.leaves_out_kinds(&its);
+            let of_kinds = format!("{} of {} kinds", kinds.out, kinds.of);
             writeln!(
                 io::stderr(),
-                "\n{LEFT_OUT}{out} of {of} places of {name}, {way} on {cpus} CPUs"
+                "\n{LEFT_OUT}{out} of {of} places of {name}, and {of_kinds}, {way} on {cpus} CPUs"
             )
             .expect("our own stderr");
             // If something else is wrong, it has stopped there.
             if trial.wrong.is_empty()
                 && !together.is_wrong.load(Relaxed)
-                && let Err(why) = together.is_enough(left)
+                && let Err(why) = together.is_enough(left).and_then(|()| match its.list {
+                    Some(_) => Ok(()),
+                    None => together.knows_enough_kinds(kinds),
+                })
             {
                 trial.goes_wrong(&trial.who(), &why)
             }
@@ -1493,10 +1560,13 @@ fn each_stumbles(what: Stumble, goes: Goes, all: impl FnOnce() -> Vec<Who> + Sen
             })
             .collect();
         let (only, spot) = asked_spot();
+        // What is left is for the last run, and for what the test says in the end.
+        let limit = (LIMIT * times() * as_long_as).time();
         let together = Together {
             only,
             goes,
             part: asked_part(),
+            until: Some(Instant::now() + limit * 3 / 4),
             ..Together::default()
         };
         if let Some(only) = &together.only {
@@ -1530,6 +1600,15 @@ fn each_stumbles(what: Stumble, goes: Goes, all: impl FnOnce() -> Vec<Who> + Sen
         for (cpus, Went { tried, missed }) in &*together.went.lock().expect("nobody panics with it")
         {
             println!("on {cpus} CPUs {missed} of {tried} runs never got to their place")
+        }
+        let (often, of) = *together.only_often.lock().expect("nobody panics with it");
+        if goes == Goes::AsTimeAllows && together.only.is_none() {
+            // Nobody has to mend that. But whoever reads it knows what a green run says, and what it doesn't.
+            writeln!(
+                io::stderr(),
+                "\n{often} of {of} programs, each on one CPU or two, came to no single place. They only stumbled often"
+            )
+            .expect("our own stderr")
         }
         let (deepest, who) = &*together.deepest.lock().expect("nobody panics with it");
         println!("the deepest stack: {deepest} bytes, in {who}");
@@ -2102,6 +2181,74 @@ fn a_program_alone_stumbles_at_every_place() {
         assert!(all, "it has left some out");
         assert!(!some, "without time, it should have");
     })
+}
+/// A program may have more places than the kernel can list. Then chance chose all of them, and a run alone could end without a single one. Now it
+/// goes to the first place of each kind, whether there is time or not.
+#[test]
+#[cfg_attr(
+    not(carrick_planted),
+    ignore = "only a build with planted mistakes has these places"
+)]
+fn a_program_alone_stumbles_at_each_kind_of_place() {
+    alone(LIMIT, || {
+        let hello = Program::new(&Case::plain("hello"));
+        for (only, want) in [(Some("hello".to_owned()), true), (None, false)] {
+            let together = Together {
+                only,
+                ..Together::default()
+            };
+            let (budget, chance) = (Budget(0), Chance(0));
+            let mut trial = Trial::new(&hello, Stumble::WaitOnce, 1, budget, chance, &together);
+            let ControlFlow::Continue(its) = trial.looks() else {
+                panic!("nothing happens to it: {:?}", trial.wrong)
+            };
+            let its = Places { list: None, ..its };
+            let its_end = trial.goes_through(&its);
+            assert!(its_end.is_continue(), "{:?}", trial.wrong);
+            let has_all = (its.kinds.iter()).all(|turns| trial.got_to.contains(&turns.first));
+            assert_eq!(has_all, want, "it has tried the first place of each kind")
+        }
+    })
+}
+/// If a run alone has no time for each kind, it says so, and isn't green.
+#[test]
+#[cfg_attr(
+    not(carrick_planted),
+    ignore = "only a build with planted mistakes has these places"
+)]
+fn a_run_alone_says_that_its_time_is_over() {
+    alone(LIMIT, || {
+        let hello = Program::new(&Case::plain("hello"));
+        let together = Together {
+            only: Some("hello".to_owned()),
+            until: Some(Instant::now()),
+            ..Together::default()
+        };
+        let (budget, chance) = (Budget(0), Chance(0));
+        let mut trial = Trial::new(&hello, Stumble::WaitOnce, 1, budget, chance, &together);
+        let ControlFlow::Continue(its) = trial.looks() else {
+            panic!("nothing happens to it: {:?}", trial.wrong)
+        };
+        let its = Places { list: None, ..its };
+        let its_end = trial.goes_through(&its);
+        assert!(its_end.is_break(), "it goes on past its time");
+        let says = trial.wrong.concat();
+        assert!(says.contains("time is over after 0 of"), "{says}")
+    })
+}
+/// A run alone that got to none of its kinds of places says nothing about the program, so it isn't green.
+#[test]
+fn a_run_alone_gets_to_some_kinds() {
+    let together = Together::default();
+    let is_enough = |out| {
+        let left = Left { out, of: 40 };
+        together.knows_enough_kinds(left).is_ok()
+    };
+    assert!(is_enough(0) && is_enough(30));
+    assert!(
+        !is_enough(31) && !is_enough(40),
+        "a run passes that got to no kind of place"
+    )
 }
 /// Most runs of a part may miss their place if the threads come in another order each time. But nearly all of them say nothing any more.
 #[test]
