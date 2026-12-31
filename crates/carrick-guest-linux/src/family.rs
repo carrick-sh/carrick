@@ -4540,6 +4540,8 @@ mod planted {
 pub(crate) enum ThreadState {
     Running,
     Sleeping,
+    /// No signal ends its sleep *(record: `proc_asleep`)*.
+    SleepingDeep,
     Stopped,
     Zombie,
 }
@@ -4549,14 +4551,16 @@ impl ThreadState {
         match live {
             signal::LiveState::Stopped => ThreadState::Stopped,
             signal::LiveState::Sleeping => ThreadState::Sleeping,
+            signal::LiveState::SleepingDeep => ThreadState::SleepingDeep,
             signal::LiveState::Running => ThreadState::Running,
         }
     }
-    /// Bare: ASCII state letter (`R`, `S`, `T`, `Z`).
+    /// Bare: ASCII state letter (`R`, `S`, `D`, `T`, `Z`).
     pub(crate) const fn letter(self) -> u8 {
         match self {
             ThreadState::Running => b'R',
             ThreadState::Sleeping => b'S',
+            ThreadState::SleepingDeep => b'D',
             ThreadState::Stopped => b'T',
             ThreadState::Zombie => b'Z',
         }

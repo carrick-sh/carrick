@@ -610,7 +610,10 @@ impl<'a, S: Sys> ForThread<'a, S> {
 #[derive(Clone, Copy)]
 pub(crate) enum LiveState {
     Running,
+    /// A signal can end its sleep.
     Sleeping,
+    /// Only a kill can, or nothing but what it waits for.
+    SleepingDeep,
     Stopped,
 }
 /// Snapshot of a live thread's name, wait state, and process thread count for `/proc/.../stat`.
@@ -2812,11 +2815,16 @@ impl<S: Sys> OfProcess<S> {
         let stood = all.halt.has_counted(&one.stood) || wrong!(ProcToldToStopShowsTAlready);
         let stopped = all.halt.is_on() && stood && !wrong!(ProcStoppedShowsAsSleeping);
         if stopped {
-            LiveState::Stopped
-        } else if one.runs.as_ref().is_some_and(|thread| thread.is_waiting()) {
-            LiveState::Sleeping
-        } else {
-            LiveState::Running
+            return LiveState::Stopped;
+        }
+        // Whoever began the wait has said what ends it.
+        let hears = one.runs.as_ref().and_then(|it| it.hears_in_its_wait());
+        match hears {
+            None => LiveState::Running,
+            Some(alerts) if alerts.has(SIGNAL) || wrong!(ProcEachSleepIsLight) => {
+                LiveState::Sleeping
+            }
+            Some(_) => LiveState::SleepingDeep,
         }
     }
     /// Read-only snapshot of a live thread for `/proc/.../stat`. Never wakes, stops, or waits.

@@ -869,6 +869,7 @@ fn write_status_head<S: Sys>(
     let state_text: &[u8] = match snap.state {
         crate::family::ThreadState::Running => b"R (running)",
         crate::family::ThreadState::Sleeping => b"S (sleeping)",
+        crate::family::ThreadState::SleepingDeep => b"D (disk sleep)",
         crate::family::ThreadState::Stopped => b"T (stopped)",
         crate::family::ThreadState::Zombie => b"Z (zombie)",
     };
