@@ -21,7 +21,7 @@ use crate::{
 };
 use carrick_arch::{Arch, UserFault, UserRegs};
 use carrick_files::{MountError, Name, Writable};
-use carrick_kernel::{lookout::Lookouts, shown::Rests, *};
+use carrick_kernel::{lookout::Lookouts, *};
 use carrick_linux_abi::{Errno, Features, ItsMemory, LINUX, Payload, Signal, Status, ThreadName};
 use carrick_mem::{Bytes, Pool, Pooled, Ref, Sys, TakeError, as_dyn};
 use carrick_sync::{Alerts, At, Drain, Top};
@@ -30,7 +30,8 @@ use core::fmt::Write;
 
 /// For one kernel. `door` has its calls, and those that nobody has written yet answer ENOSYS.
 pub struct Linux<S: Sys> {
-    families: Families<S>,
+    /// They have a place of their own. With them in here, making one of these took too much of the stack.
+    families: &'static Families<S>,
     threads: Pool<LinuxThread<S>>,
     processes: Pool<LinuxProcess<S>>,
     pub(crate) files: Pool<OpenFile<S>>,
@@ -43,19 +44,23 @@ pub struct Linux<S: Sys> {
     pub(crate) sets: Lookouts<Sets, S>,
 }
 impl<S: Sys> Linux<S> {
+    /// On a stack frame of its own: its parts are there beside the whole of it, and [`Kinds::link`] has the whole once more.
+    ///
+    /// [`Kinds::link`]: carrick_kernel::Kinds::link
+    #[inline(never)]
     pub fn new(kinds: &Kinds<S>, at: &mut At<'_, Top>) -> Result<Self, TakeError> {
         Ok(Linux::with(
             Futexes::new(kinds, at)?,
             epoll::all_sets(kinds, at)?,
-            kinds.rests(),
+            S::memory().keep(at, Families::new(kinds.rests()))?,
         ))
     }
-    /// All but its futexes is there without memory.
-    fn with(futexes: Futexes<S>, sets: Lookouts<Sets, S>, rests: &'static Rests<S>) -> Self {
+    /// All but these is there without memory.
+    fn with(futexes: Futexes<S>, sets: Lookouts<Sets, S>, families: &'static Families<S>) -> Self {
         Linux {
             futexes,
             sets,
-            families: Families::new(rests),
+            families,
             threads: Pool::new::<S>(),
             processes: Pool::new::<S>(),
             files: Pool::new::<S>(),
