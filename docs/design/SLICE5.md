@@ -1151,7 +1151,7 @@ Other `/proc` files opened by probes outside 5.10's current scope (no code here)
 3. **All together,** in pull requests for a short while with a printed seed, at night for 30 minutes with a new one, on each kind of CPU.
 4. **Before and after:** N and 2N rounds leave the same memory behind (N6), the idle check finds nothing, and the `UnknownCall` count is 0.
 
-**Exact counts,** beside slice 2's: a signal with a handler to a waiting thread: 1 wake, and the calls, faults and copies of `to_and_fro`; `poll` on something ready: no request, no wake; an event in a set with 10 and with 1,000 watched ones: the same numbers; a timerfd that nobody reads: one interrupt. Whoever measures first writes the number into `DESIGN.md`.
+**Exact counts,** beside slice 2's: a signal with a handler to a waiting thread: 1 wake, and the calls, faults and copies of `to_and_fro`; `poll` on something ready: no request, no wake; an event in a set with 10 and with 1,000 watched ones: the same numbers (`an_event_costs_exactly_this`); a timerfd that nobody reads: one interrupt. Whoever measures first writes the number into `DESIGN.md`.
 
 **Timed:** how many rounds of the stress in a minute, and `to_and_fro`, each at most twice Docker's time, and nothing over four times. **`bytes-8-alone`, `shells-8` and `reads-8`** with 8 CPUs are each under four times: that is #5401's, and is measured again when the slice ends. Go's allocation benchmark is here too, because Go's runtime ends itself without `epoll_create1`. It is static, and interrupts its own threads with signals, so it's a good first program from outside for 5.3 and 5.7. On arm64 it needs the page for the way back, which is there.
 
