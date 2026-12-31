@@ -105,6 +105,11 @@ fn n8_ends_as_on_linux() {
 fn n12_ends_as_on_linux() {
     alone("N12", 12)
 }
+/// Chance says how long the sleeps are, and which lengths hit the same thread each time depends on how fast the CPU is. So it takes more rounds.
+#[test]
+fn n13_ends_as_on_linux() {
+    alone("N13", 50)
+}
 /// One child ends too early and says nothing, and its parent ignores its children. So nobody hears of its end by itself.
 #[test]
 fn a_child_that_nobody_waits_for_is_missed() {

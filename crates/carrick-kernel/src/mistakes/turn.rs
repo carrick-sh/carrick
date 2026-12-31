@@ -3,7 +3,8 @@ carrick_wire::mistakes! {
     /// Whoever arrives ends the turn of a thread that hasn't got on yet.
     AnArrivalEndsAnyTurn => [
         "carrick-ladder turns::a_turn_isnt_over_before_the_program_has_begun" says "a turn was over before the program had begun",
-        "carrick-ladder turns::a_slow_way_out_is_no_turn" says "a turn was over before the program had begun"];
+        "carrick-ladder turns::a_slow_way_out_is_no_turn" says "a turn was over before the program had begun",
+        "carrick-ladder n13_ends_as_on_linux" says "somebody is far ahead"];
     /// The CPU looks again after the same short time, and on a slow CPU the way out always takes longer.
     ABrakeNeverGrows => ["carrick-ladder turns::a_slow_way_out_is_no_turn" says "a turn was over before the program had begun"];
     /// Each one that comes puts the next look off, so the first one waits for longer.
