@@ -144,8 +144,27 @@ fn from_line(line: &str) -> Result<Option<(PathBuf, NativeRecord)>, String> {
     let arch = arch_of(arch).ok_or_else(|| format!("no CPU is called {arch:?}"))?;
     let json = format!("{{{}", json.trim_end());
     let (path, case, record) = if early {
-        let cases = SLICES.iter().flat_map(|early| early.cases(arch)).copied();
-        let case = named(name, cases)?;
+        let cases = || SLICES.iter().flat_map(|early| early.cases(arch)).copied();
+        let (case, older) = if let Some((case_name, version_text)) = name.split_once("-linux-") {
+            let version = crate::facts::OlderLinuxVersion::parse(version_text).ok_or_else(|| {
+                format!(
+                    "invalid older Linux version {version_text:?} (must be MAJOR.MINOR before 7.0)"
+                )
+            })?;
+            let case = named(case_name, cases())?;
+            if !crate::facts::otherwise_on_linux(case.name)
+                .iter()
+                .any(|o| o.version == version && o.archs.contains(&arch))
+            {
+                return Err(format!(
+                    "{case_name} does not list Linux {version} for {} in `otherwise_on_linux`",
+                    arch.name()
+                ));
+            }
+            (case, Some(version))
+        } else {
+            (named(name, cases())?, None)
+        };
         // Each slice says in which image its cases run.
         let has = |early: &&Early| early.cases(arch).any(|one| one.name == case.name);
         let early = SLICES.iter().find(has).ok_or("no slice has it")?;
@@ -156,7 +175,19 @@ fn from_line(line: &str) -> Result<Option<(PathBuf, NativeRecord)>, String> {
         };
         let now = Linux::taken(arch, image).map_err(|why| why.to_string())?;
         let record = early_record_in(&json, &case, arch, &now);
-        (early_record_path(case.name, arch), case, record)
+        if let (Some(version), Ok(record)) = (older, &record)
+            && !version.matches(&record.kernel)
+        {
+            return Err(format!(
+                "the record of {name}: kernel {:?} is not Linux {version}",
+                record.kernel
+            ));
+        }
+        let path = match older {
+            Some(version) => crate::native::early_older_record_path(case.name, version, arch),
+            None => early_record_path(case.name, arch),
+        };
+        (path, case, record)
     } else if let Some(case) = recorded(arch).find(|case| case.name == name) {
         let record = record_in(&json, &case, arch);
         (record_path(case.name, arch), case, record)

@@ -142,6 +142,34 @@ fn every_early_case_has_its_record() {
             if let Err(why) = early_record_of(case, arch, &now) {
                 wrong.push(format!("{} on {}: {why:?}", case.name, arch.name()))
             }
+            for older in carrick_ladder::facts::otherwise_on_linux(case.name) {
+                if !older.archs.contains(&arch) {
+                    continue;
+                }
+                ours.insert(carrick_ladder::native::early_older_record_path(
+                    case.name,
+                    older.version,
+                    arch,
+                ));
+                match carrick_ladder::native::early_older_record_of(case, older.version, arch, &now)
+                {
+                    Ok(record) if !older.version.matches(&record.kernel) => wrong.push(format!(
+                        "{}-linux-{} on {}: kernel {:?} is not Linux {}",
+                        case.name,
+                        older.version,
+                        arch.name(),
+                        record.kernel,
+                        older.version
+                    )),
+                    Ok(_) => {}
+                    Err(why) => wrong.push(format!(
+                        "{}-linux-{} on {}: {why:?}",
+                        case.name,
+                        older.version,
+                        arch.name()
+                    )),
+                }
+            }
         }
         let any = early_record_path("any", arch);
         let folder = any.parent().expect("a folder");
@@ -617,7 +645,12 @@ fn ask_linux(which: impl Fn(Image) -> bool) {
         };
         let time = NewRecords::begin();
         let ask = |linux: &Linux, now: &Taken, case: &Case| -> Result<Answer, RecordError> {
-            let (old, why) = match early_record_of(case, arch, now) {
+            let older = native::older_linux_for(case, arch, &kernel);
+            let existing = match older {
+                Some(version) => native::early_older_record_of(case, version, arch, now),
+                None => early_record_of(case, arch, now),
+            };
+            let (old, why) = match existing {
                 Ok(record) if again || !is_asked(case, &record)? => {
                     (Some(record), RecordError::NothingRefused)
                 }
@@ -647,8 +680,12 @@ fn ask_linux(which: impl Fn(Image) -> bool) {
                     Some(linux.refuse_each(case, arch, &record)?)
                 };
                 let record = NativeRecord { refused, ..record };
+                let record_name = match older {
+                    Some(version) => format!("{}-linux-{version}", case.name),
+                    None => case.name.to_owned(),
+                };
                 // One line, because other tests write to the same log.
-                native::say_now(&take::early_line(case.name, &record))
+                native::say_now(&take::early_line(&record_name, &record))
             }
             Ok(Answer::New { is_here, why })
         };
