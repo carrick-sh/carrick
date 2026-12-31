@@ -404,6 +404,7 @@ fn programs_that_only_need_children() {
 fn each_timed_program_runs() {
     alone(|| {
         let (mut others, mut with_threads) = (Vec::new(), Vec::new());
+        let mut with_events = Vec::new();
         for timed in programs::TIMED {
             if timed.ours().is_none() || timed.rounds.is_none() {
                 continue;
@@ -423,6 +424,10 @@ fn each_timed_program_runs() {
             let end = status(output.end);
             assert_eq!(end, RecordStatus::Exited(0), "{}", few.name);
             let says = String::from_utf8_lossy(&output.stdout.bytes);
+            if timed.events.is_some() {
+                assert_eq!(says, programs::Events::says(rounds), "{}", few.name);
+                with_events.push(few.name)
+            }
             match (timed.memory, timed.beside, timed.threads) {
                 (Some(memory), _, _) => {
                     assert_eq!(says, programs::forks_says(5, memory), "{}", few.name)
@@ -435,10 +440,12 @@ fn each_timed_program_runs() {
                     assert_eq!(says, want, "{}", few.name);
                     with_threads.push(few.name)
                 }
+                (None, None, None) if timed.events.is_some() => (),
                 (None, None, None) => others.push(few.name),
             }
             stop(machine);
         }
+        assert_eq!(with_events, ["events-signals", "events-beside-work"]);
         assert_eq!(others, ["forks", "pingpong", "rewrite", "starts"]);
         let want = [
             "contended",
