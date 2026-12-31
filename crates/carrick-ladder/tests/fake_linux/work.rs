@@ -92,7 +92,7 @@ fn a_short_interval_leaves_time_to_work() {
         assert_eq!(computes(&mut host, &mut slow, HZ), 1, "the first one");
         only_one_is_at(&host, SECOND);
         host.time_passes(Ticks(100 * MICRO));
-        assert_eq!(host.ring_due(), 0, "too early");
+        assert_eq!(host.ring_due(), 0, "it rings without a break");
         host.let_go(SECOND);
         slow.serve(&mut host, |_, _| ());
         assert!(!host.held().is_empty(), "it rings at each look");
