@@ -103,7 +103,7 @@ fn main(_: Start) {
         }
         // On its way there it may wait for a page, and that is a D.
         until(|| sleeps_in(child, child) == Ok(Some(number)) && letter_of(child) == b'S');
-        say(b"    stat says S ", 1);
+        say(b"    stat says S ", (letter_of(child) == b'S').into());
         let status = status_says(child, b"\nState:\tS (sleeping)\n");
         say(b"    status says S (sleeping) ", status);
         must(call(KILL, [child, SIGKILL]));
