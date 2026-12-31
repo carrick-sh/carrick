@@ -1551,6 +1551,9 @@ carrick_wire::mistakes! {
     /// The picker has found nobody who could end, and says so to the first in line. Whoever is the next one hears it too, without another look.
     NobodyIsLeftForAnybody => ["carrick-kernel model::memory::many::nobody_could_end_for_two" says "a thread sleeps for ever",
         "carrick-kernel model::memory::ships::nobody_could_end_for_two" says "a thread sleeps for ever"];
+    /// The picker notes once more who gives something, and leaves out its own CPU. A memory that it has let go of last is there, and nobody waits for it.
+    TheMarkForgetsItsOwnCpu => ["carrick-kernel model::memory::many::the_picker_has_the_last_count" says "a program ends, and memory was on its way",
+        "carrick-kernel model::memory::ships::the_picker_has_the_last_count" says "a program ends, and memory was on its way"];
     /// The picker marks what it has chosen without another look. Meanwhile memory has come, so a program ends for nothing.
     TheMarkDoesntLookAgain => ["carrick-kernel model::memory::many::a_frame_comes_as_somebody_is_picked" says "a memory ends, and a frame was on its way",
         "carrick-kernel model::memory::ships::a_frame_comes_as_somebody_is_picked" says "a memory ends, and a frame was on its way"];
