@@ -990,12 +990,19 @@ fn write_syscall<S: Sys>(
     stopped: StoppedInACall,
     to: &mut Array<u8, S>,
 ) -> Result<(), FileEnd> {
-    let its = match snap {
-        ProcSyscall::Running => return push_bytes(at, to, b"running\n"),
-        ProcSyscall::Zombie => return push_bytes(at, to, b"-1 0x0 0x0\n"),
-        ProcSyscall::Waiting(its) => its,
-        ProcSyscall::Stands(its) => stopped.shows(its),
-    };
+    match snap {
+        ProcSyscall::Running => push_bytes(at, to, b"running\n"),
+        ProcSyscall::Zombie => push_bytes(at, to, b"-1 0x0 0x0\n"),
+        ProcSyscall::Waiting(its) => write_where(at, its, to),
+        ProcSyscall::Stands(its) => write_where(at, stopped.shows(its), to),
+    }
+}
+/// The call with its arguments, or none, and then its stack and where it is.
+fn write_where<S: Sys>(
+    at: &mut At<'_, ChangeL>,
+    its: WaitingIn,
+    to: &mut Array<u8, S>,
+) -> Result<(), FileEnd> {
     let mut buf = [0u8; 256];
     let mut len = 0usize;
     let mut append = |bytes: &[u8]| {
