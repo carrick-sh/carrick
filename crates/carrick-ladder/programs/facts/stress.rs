@@ -13,7 +13,7 @@ pub const PROGRAM: Program = Program::manual(
             due: Due::AlreadyIn(Slice(5)),
             after: AFTER,
             ..Facts::of(Case {
-                args: &["1", "16", "8"],
+                args: &["1", "16", "8", "heard"],
                 brings: &["stress"],
                 ..Case::plain("stress")
             })

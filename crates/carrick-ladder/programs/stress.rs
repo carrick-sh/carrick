@@ -14,6 +14,8 @@
 //! `broken` lets one child of `S1` end too early, without a word, and in `S3` the child whose end is the signal, as if there had been no memory
 //! for it. So a test sees that somebody hears of it. `late` lets that child come to its line a little later than everybody else, and all is well.
 //!
+//! `heard` is for a run whose calls somebody listens to. Then a signal may end a call that never waits. Without the word, that is wrong.
+//!
 //! | | What meets in one round |
 //! |---|---|
 //! | `S1` | A process exits while its child forks. Or a parent that ignores SIGCHLD forks while its children exit |
@@ -103,14 +105,14 @@ impl Table {
                 }
                 core::hint::spin_loop()
             }
-            must(retried(|| call(SCHED_YIELD, [])));
+            must(at_once(|| call(SCHED_YIELD, [])));
             if HEARS_OF_ITS_CHILDREN.load(SeqCst) == 1 {
                 let nobody_is_left = one_ends(WNOHANG, None) == ECHILD;
                 // Whoever has ended since has done its part before that.
                 if nobody_is_left && !is_so() {
                     wrong(b"it waits, and all its children have ended: ", ECHILD)
                 }
-            } else if retried(|| call(KILL, [LEADER.load(SeqCst), 0])) != 0 {
+            } else if at_once(|| call(KILL, [LEADER.load(SeqCst), 0])) != 0 {
                 // Something is wrong, and all go. An orphan has nobody else who would tell it.
                 exit(1)
             }
@@ -553,6 +555,16 @@ static ALL: [Scenario; 11] = [
 static IS_BROKEN: AtomicU32 = AtomicU32::new(0);
 /// 1 if the child whose end is the signal comes late to its line: `late`.
 static IS_LATE: AtomicU32 = AtomicU32::new(0);
+/// 1 if somebody may listen to its calls: `heard`.
+static IS_HEARD: AtomicU32 = AtomicU32::new(0);
+/// A call that never waits, so no signal ends it. Only while somebody listens, Linux waits for them at the call's door, and there a signal does.
+fn at_once(mut ask: impl FnMut() -> i64) -> i64 {
+    if IS_HEARD.load(SeqCst) == 1 {
+        retried(ask)
+    } else {
+        ask()
+    }
+}
 
 mod s1 {
     use super::*;
@@ -999,7 +1011,7 @@ mod s3 {
     /// Whether a signal waits, because the sleeper takes it only in its call.
     fn is_pending() -> bool {
         let mut set = 0u64;
-        must(retried(|| {
+        must(at_once(|| {
             call(RT_SIGPENDING, [&raw mut set as u64, SET_LEN])
         }));
         set != 0
@@ -1951,7 +1963,7 @@ mod s7 {
             let its = counter().load(SeqCst);
             table().seen[COPY].store(its, SeqCst);
             pause.wait();
-            must(retried(|| call(SCHED_YIELD, [])));
+            must(at_once(|| call(SCHED_YIELD, [])));
             let later = counter().load(SeqCst);
             is_right(
                 later == its,
@@ -2381,7 +2393,7 @@ mod s9 {
             if before && is_one_there() {
                 table().seen[A_PAGE_CAME].store(1, SeqCst)
             }
-            must(retried(|| call(SCHED_YIELD, [])));
+            must(at_once(|| call(SCHED_YIELD, [])));
         }
     }
     fn both(does: Does, chance: &mut Chance) {
@@ -2488,7 +2500,7 @@ mod n8 {
         table().seen[BEGAN].fetch_add(1, SeqCst);
         loop {
             table().seen[RUNS].fetch_add(1, SeqCst);
-            must(retried(|| call(SCHED_YIELD, [])));
+            must(at_once(|| call(SCHED_YIELD, [])));
         }
     }
     /// New threads beside an `execve` (1) or an `exit_group` (2), or else new processes (0).
@@ -2548,7 +2560,7 @@ mod n8 {
         let [began, said, ran] = [BEGAN, SAID, RUNS].map(|which| table().seen[which].load(SeqCst));
         // They were there a moment ago, and each says so all the time.
         for _ in 0..20 {
-            must(retried(|| call(SCHED_YIELD, [])));
+            must(at_once(|| call(SCHED_YIELD, [])));
         }
         let more = table().seen[RUNS].load(SeqCst) - ran;
         is_right(
@@ -2845,7 +2857,7 @@ mod n13 {
     extern "C" fn yields(which: u64) {
         let its = &HAVE[which as usize];
         while !all_have_their_share() {
-            must(retried(|| call(SCHED_YIELD, [])));
+            must(at_once(|| call(SCHED_YIELD, [])));
             let has = its.fetch_add(1, SeqCst) + 1;
             if has >= FAR && !all_have_their_share() {
                 let line = here()
@@ -3071,6 +3083,10 @@ fn main(start: Start) {
         }
         if word == c"late" {
             IS_LATE.store(1, SeqCst);
+            continue;
+        }
+        if word == c"heard" {
+            IS_HEARD.store(1, SeqCst);
             continue;
         }
         let mut parts = word.to_bytes().split(|byte| *byte == b'/');
