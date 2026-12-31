@@ -1,6 +1,6 @@
 //! A CPU's loose ends.
 #![deny(clippy::todo)]
-use crate::ThisCpu;
+use crate::{ThisCpu, sched::Where};
 use carrick_mem::Sys;
 use carrick_sync::{At, ChangeL, Drain, Level};
 use carrick_wire::wrong;
@@ -61,6 +61,6 @@ pub(crate) fn catch_up<S: Sys>(at: &mut At<'_, impl Level>) {
         drain_here::<S>(&mut at.lend())
     } else if !wrong!(LongLoopKeepsErrands) {
         let (cpu, mut at) = ThisCpu::<S>::here(at);
-        cpu.catch_up(&mut at);
+        cpu.catch_up(&mut at, Where::InTheKernel);
     }
 }
