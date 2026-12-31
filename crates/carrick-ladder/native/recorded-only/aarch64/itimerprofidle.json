@@ -1,0 +1,41 @@
+{
+  "program": "itimerprofidle",
+  "arch": "aarch64",
+  "program_sha256": "1ee29c023b0ae8b3d95fa859d680250c3c1f216c36724f8a18cf74ec57799c4c",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 132,
+  "stdout_sha256": "821c76581276a087663d24a8a836e2004802c3c527ec105c4e213f7035d68e67",
+  "stdout": "prof_busy_ticks=true\nprof_idle_arm_rc_zero=true\nprof_idle_slept=true\nprof_idle_is_no_work=true\nprof_idle_no_ticks_without_work=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "9a52d894125b33b5016249211de552c20ea0888ccafcd07159b65e9665562c18",
+    "noticed": [
+      64,
+      73,
+      101,
+      102,
+      103,
+      113,
+      134,
+      222,
+      226
+    ],
+    "unnoticed": [
+      96,
+      132,
+      135,
+      214,
+      215
+    ]
+  }
+}
