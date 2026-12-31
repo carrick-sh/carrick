@@ -1,0 +1,42 @@
+{
+  "program": "signalfd4",
+  "arch": "aarch64",
+  "program_sha256": "7a992629fb0d6d0119c760a2972f140a6355805c6a137a9dd58dde449df4da04",
+  "args": [
+    "epoll"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 130,
+  "stdout_sha256": "5acbbc25dbc5ee7ce0b2fbd89476c1d49841aad970c351d1ed1e7fcf1087f7a4",
+  "stdout": "epoll\n  nothing has come 0\n  one has come 1\n    read 10\n    nothing is left 0\n  a child sends itself one 0\n    poll 1\n    read 10\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "ec42f9a3232d97d4f6dc380ace2be2e968a0394d87183e192598a846646ed525",
+    "noticed": [
+      20,
+      21,
+      22,
+      57,
+      63,
+      64,
+      73,
+      74,
+      129,
+      135,
+      172,
+      220,
+      260
+    ],
+    "unnoticed": []
+  }
+}

@@ -320,6 +320,10 @@ pub(crate) fn pread64<S: Sys>(
     {
         return Err(Errno::ESPIPE.into());
     }
+    // EINVAL on Linux 6.12, and there is no record of it yet.
+    if let What::Somebody(_) = open.what() {
+        return Err(Early::Unwritten);
+    }
     if !open.access().reads() {
         return Err(Errno::EBADF.into());
     }
@@ -336,6 +340,7 @@ pub(crate) fn pread64<S: Sys>(
         | What::Writing(_)
         | What::Counter(_)
         | What::Set(_)
+        | What::Somebody(_)
         | What::Signals(_)
         | What::Place(_) => {
             return Err(Early::Unwritten);
@@ -433,6 +438,8 @@ pub(crate) fn lseek<S: Sys>(
             Err(Errno::ESPIPE.into())
         }
         What::Set(_) => Err(Early::Unwritten),
+        // ESPIPE on Linux 6.12, and there is no record of it yet.
+        What::Somebody(_) => Err(Early::Unwritten),
         What::File(file, reads) => match reads {
             Reads::InPlace(next) => {
                 let end = Position::new(attr(cx, me, &open, file)?.size);

@@ -23,6 +23,45 @@ carrick_wire::mistakes! {
     /// A process without children waits for one, for ever.
     NobodyIsForgotten => ["carrick-ladder a_wait_without_children" says "it is still waiting for the kernel"]
         only_waits 0;
+    /// A process ends, and whoever has a descriptor of it sleeps on.
+    NobodySeesAnEnd => [
+        "carrick-guest-linux family::tests::each_way_in_which_a_process_is_gone" says "somebody has a descriptor of it",
+        "carrick-kernel model::exits::many::whoever_sees_an_end_can_wait" says "a thread sleeps for ever",
+        "carrick-kernel model::exits::ships::whoever_sees_an_end_can_wait" says "a thread sleeps for ever"];
+    /// Whoever has a descriptor of a process sees its end in a hold of its own, before its parent can wait for it.
+    AnEndIsSeenTooEarly => [
+        "carrick-kernel model::exits::many::whoever_sees_an_end_can_wait" says "it has seen the end",
+        "carrick-kernel model::exits::ships::whoever_sees_an_end_can_wait" says "it has seen the end"];
+    /// A process ends as somebody gets the first descriptor of it. The place where they'd wait says that it lives, and nobody comes to change that.
+    WhoeverComesLateSeesTheOldStage => [
+        "carrick-kernel model::exits::many::whoever_opens_it_as_it_ends" says "what whoever waits goes by",
+        "carrick-kernel model::exits::ships::whoever_opens_it_as_it_ends" says "what whoever waits goes by"];
+    /// Two threads get the first descriptor of a process at once. One of them has a place of its own, and nobody ever says there that it has ended.
+    TheSlowerOneWaitsAlone => [
+        "carrick-kernel model::exits::many::two_open_it_at_once" says "each of the two hears of the end",
+        "carrick-kernel model::exits::ships::two_open_it_at_once" says "each of the two hears of the end"];
+    /// A wait for a descriptor goes by the number. That is another child's by now, and the wait gets that one.
+    APidfdIsANumber => ["carrick-guest-linux family::tests::a_pidfd_is_no_number" says "the old one has gone"];
+    /// A signal by a descriptor goes by the number too.
+    APidfdReachesWhoeverHasTheNumber => ["carrick-guest-linux family::tests::a_pidfd_is_no_number"
+        says "a signal goes to the one it's for"];
+    /// A thread that isn't the first has gone, and whoever has a descriptor of it never hears that.
+    NobodySeesThatAThreadHasGone => ["carrick-guest-linux family::tests::all_descriptors_of_a_thread_see_its_end"
+        says "each descriptor says that it has gone"];
+    /// Somebody gets another descriptor of a thread that isn't the first. Whoever has the one before never hears that the thread has gone.
+    TheNextDescriptorTakesAThreadsEnd => ["carrick-guest-linux family::tests::all_descriptors_of_a_thread_see_its_end"
+        says "each descriptor says that it has gone"];
+    /// Any thread's number will do for a descriptor of a process.
+    AThreadIsItsProcess => ["carrick-ladder cases_that_run_already" says "pidfd_wakes: not as on Linux"];
+    /// Somebody has waited for a process, and whoever has a descriptor of it never hears that.
+    NobodySeesThatItHasGone => [
+        "carrick-kernel model::exits::many::whoever_sees_that_it_has_gone" says "a thread sleeps for ever",
+        "carrick-kernel model::exits::ships::whoever_sees_that_it_has_gone" says "a thread sleeps for ever",
+        "carrick-guest-linux family::tests::each_way_in_which_a_process_is_gone" says "somebody has a descriptor of it"];
+    /// A process is gone for whoever has a descriptor of it, and its number still names it.
+    ItHasGoneTooEarly => [
+        "carrick-kernel model::exits::many::whoever_sees_that_it_has_gone" says "its number still names it",
+        "carrick-kernel model::exits::ships::whoever_sees_that_it_has_gone" says "its number still names it"];
     /// A parent waits for a child that still runs, and hears that it has none.
     LivingIsNobody => [
         "carrick-guest-linux family::tests::what_each_wait_hears" says "what a wait hears",

@@ -648,6 +648,7 @@ impl<S: Sys> Wanted<S> {
             | What::Writing(_)
             | What::Counter(_)
             | What::Set(_)
+            | What::Somebody(_)
             | What::Signals(_)
             | What::Folder(..)
             | What::Place(_) => None,

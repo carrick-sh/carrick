@@ -22,6 +22,7 @@ use carrick_mem::{Bytes, STEPS_IN_ONE_HOLD, as_dyn};
 use carrick_wire::End;
 use carrick_sync::{Node, Observer};
 use std::{
+    boxed::Box,
     collections::{BTreeMap, BTreeSet},
     iter,
     sync::{
@@ -32,6 +33,10 @@ use std::{
     vec::Vec,
 };
 
+/// Nobody goes round here for those who are left when something is shown.
+fn new_families() -> Families<Fake> {
+    Families::new(Box::leak(Box::new(Rests::default())))
+}
 mod ties;
 
 /// The first process of a new family gets this machine for itself. In the end nobody is left.
@@ -43,7 +48,7 @@ fn first_process_of_each(
     families: usize,
     test: impl Fn(usize, &mut At<'_, Top>, &Ref<Member<Fake>>) + Sync,
 ) {
-    static ALL: LazyLock<Families<Fake>> = LazyLock::new(Families::new);
+    static ALL: LazyLock<Families<Fake>> = LazyLock::new(new_families);
     let setup = Setup {
         cpus: 1,
         ram: 32 << 20,
@@ -130,6 +135,8 @@ fn gets(pid: Pid) -> Got {
 fn goes(who: &Member<Fake>, at: &mut At<'_, Drain>, how: Status) {
     while !who.leaves(at, how) {}
 }
+/// Nobody asks for it here.
+const A_BIRTH: Birth = Birth::new(NonZeroU64::MIN);
 /// What `fork` asks for.
 const CHLD: Option<Signal> = Some(Signal::SIGCHLD);
 /// As `wait4` asks, for somebody in the first process's group.
@@ -312,14 +319,15 @@ fn has_a_child_with(
     } = child;
     parent.family.known.with(at, |known, at| {
         let Belongs { group, .. } = known.begins(member.clone(), Some(parent.pid), None);
-        (parent.children).with(at, |all, _| all.gets(place, member.pid, at_its_end, group, by))
+        let its = (member.pid, known.birth_of(member.pid));
+        (parent.children).with(at, |all, _| all.gets(place, its, at_its_end, group, by))
     });
     member.has_used(&mut at.lend(), used_by(member.pid));
     member
 }
 /// `test` has families of its own, and each has to go with the last one who has it.
 fn families(test: impl Fn(&mut At<'_, Top>, &'static Families<Fake>) + Sync) {
-    static ALL: LazyLock<Families<Fake>> = LazyLock::new(Families::new);
+    static ALL: LazyLock<Families<Fake>> = LazyLock::new(new_families);
     let setup = Setup {
         cpus: 1,
         ram: 32 << 20,
@@ -482,7 +490,7 @@ fn many_numbers_hold_nobody_up() {
     const MANY: (u32, u64) = (32 << 10, 64);
     let all = if cfg!(miri) { &[FEW][..] } else { &[MANY, FEW] };
     alone("family::tests::many_numbers_hold_nobody_up", || {
-        static ALL: LazyLock<Families<Fake>> = LazyLock::new(Families::new);
+        static ALL: LazyLock<Families<Fake>> = LazyLock::new(new_families);
         let setup = Setup {
             cpus: 1,
             ram: 256 << 20,
@@ -811,6 +819,95 @@ fn wants_with_sigchld(at: &mut At<'_, Top>, who: &Member<Fake>, what: ChildSigna
         ChildSignal::NoZombies => new.flags = SigActionFlag::NOCLDWAIT.into(),
     }
     who.signals.wants(at, Signal::SIGCHLD, new);
+}
+/// Whoever has a descriptor of a process sees that it has ended, and that nothing is left of it: somebody has waited for it, its parent doesn't
+/// want to hear of its children, its parent ends and nobody waits for orphans, or it never ran.
+#[test]
+fn each_way_in_which_a_process_is_gone() {
+    alone(
+        "family::tests::each_way_in_which_a_process_is_gone",
+        || {
+            first_process(|at, first| {
+                let ends = |at: &mut At<'_, Top>, who: &Member<Fake>| {
+                    goes(who, &mut at.lend(), end_of(who.pid))
+                };
+                let stage = |at: &mut At<'_, Top>, of: &Member<Fake>, is: Stage, what: &str| {
+                    let now = of.about.end.stage(at).is();
+                    assert_eq!(now, is, "somebody has a descriptor of it: {what}")
+                };
+                let [waited, ignored, parent] = [(); 3].map(|()| has_a_child(at, first));
+                let [orphan, lives] = [(); 2].map(|()| has_a_child(at, &parent));
+                stage(at, &waited, Stage::LIVES, "it lives");
+                ends(at, &waited);
+                stage(at, &waited, Stage::ENDED, "it has ended");
+                first.forgets(at, waited.pid);
+                stage(at, &waited, Stage::GONE, "somebody has waited for it");
+                ends(at, &orphan);
+                stage(at, &orphan, Stage::ENDED, "its parent lives");
+                wants_with_sigchld(at, first, ChildSignal::Ignored);
+                ends(at, &ignored);
+                stage(at, &ignored, Stage::GONE, "its parent ignores that");
+                ends(at, &parent);
+                stage(at, &parent, Stage::GONE, "its parent ignores that");
+                stage(at, &orphan, Stage::GONE, "whoever got it ignores that");
+                stage(at, &lives, Stage::LIVES, "it has another parent");
+                ends(at, &lives);
+                stage(at, &lives, Stage::GONE, "nobody will wait for it");
+                let never = has_a_child(at, first);
+                Member::never_ran(&never, &mut at.lend());
+                stage(at, &never, Stage::GONE, "it never ran");
+                first.children.with(at, |all, _| drop(all.loses(never.pid)));
+            })
+        },
+    )
+}
+/// Somebody has a descriptor of a child, and another thread waits for that. Then the same parent has another child with the same number. A wait
+/// for the descriptor finds nobody, and one for the number finds the new one.
+#[test]
+fn a_pidfd_is_no_number() {
+    alone("family::tests::a_pidfd_is_no_number", || {
+        first_process(|at, first| {
+            let this = |at: &mut At<'_, Top>, child: &Member<Fake>| {
+                let birth = (first.family.known).with(at, |known, _| known.birth_of(child.pid));
+                let Wants { how, by, .. } = anybody();
+                let whom = Means::ThisOne(child.pid, birth);
+                Wants { whom, how, by }
+            };
+            let old = has_a_child(at, first);
+            let the_old_one = this(at, &old);
+            assert!(asks(at, first, &the_old_one).is_none(), "it lives");
+            goes(&old, &mut at.lend(), end_of(old.pid));
+            assert_eq!(asks(at, first, &the_old_one), Some(gets(old.pid)));
+            first.forgets(at, old.pid);
+            let before = pid(old.pid.get() - 1);
+            (first.family.known).with(at, |known, _| known.last = before);
+            let new = has_a_child(at, first);
+            assert_eq!(new.pid, old.pid, "the number has come back");
+            let the_new_one = this(at, &new);
+            let finds_nobody = |at: &mut At<'_, Top>| {
+                let got = asks(at, first, &the_old_one);
+                assert_eq!(got, Some(Got::Nobody), "the old one has gone")
+            };
+            finds_nobody(at);
+            assert!(asks(at, first, &the_new_one).is_none(), "the new one lives");
+            goes(&new, &mut at.lend(), end_of(new.pid));
+            finds_nobody(at);
+            for (whom, is_there) in [(&the_old_one, false), (&the_new_one, true)] {
+                let Means::ThisOne(one, birth) = whom.whom else {
+                    unreachable!("made here")
+                };
+                let from = signal::OfProcess::a_value;
+                let whom = OfWhom::ThisOne(one, birth);
+                let sent = first.sends_as(at, whom, None, signal::To::Process, from());
+                assert_eq!(sent, Ok(is_there), "a signal goes to the one it's for");
+                let thread = (Tid::first_of(one), birth);
+                let sent = first.sends_to_this_one(at, thread, None, from());
+                assert_eq!(sent, Ok(is_there), "to its first thread too")
+            }
+            assert_eq!(asks(at, first, &the_new_one), Some(gets(new.pid)));
+            first.forgets(at, new.pid)
+        })
+    })
 }
 /// A process 1, and a parent in its middle. What each sees when SIGCHLD is ignored, as #4694 has it from real Linux (facts 5 to 8).
 #[test]
@@ -2308,7 +2405,7 @@ fn kill_past_others_stays_within_hold_budget() {
     alone(
         "family::tests::kill_past_others_stays_within_hold_budget",
         || {
-            static ALL: LazyLock<Families<Fake>> = LazyLock::new(Families::new);
+            static ALL: LazyLock<Families<Fake>> = LazyLock::new(new_families);
             let setup = Setup {
                 cpus: 1,
                 ram: 256 << 20,
@@ -2506,6 +2603,7 @@ fn has_a_thread(at: &mut At<'_, Top>, of: &Member<Fake>) -> Tid {
             of: of.pid,
             nth: new.nth,
             robust_list: Word::ZERO,
+            end: None,
         };
     });
     tid
@@ -2538,7 +2636,7 @@ fn come(meeting: &Barrier) {
 #[test]
 fn a_threads_about_is_found_in_one_hold() {
     alone("family::tests::a_threads_about_is_found_in_one_hold", || {
-        static ALL: LazyLock<Families<Fake>> = LazyLock::new(Families::new);
+        static ALL: LazyLock<Families<Fake>> = LazyLock::new(new_families);
         let setup = Setup {
             cpus: 2,
             ram: 32 << 20,
@@ -2661,7 +2759,7 @@ fn a_threads_about_is_found_in_one_hold() {
 #[test]
 fn a_signal_to_a_thread_finds_it_in_one_hold() {
     alone("family::tests::a_signal_to_a_thread_finds_it_in_one_hold", || {
-        static ALL: LazyLock<Families<Fake>> = LazyLock::new(Families::new);
+        static ALL: LazyLock<Families<Fake>> = LazyLock::new(new_families);
         let setup = Setup {
             cpus: 2,
             ram: 32 << 20,
@@ -2754,7 +2852,7 @@ fn a_signal_to_a_thread_finds_it_in_one_hold() {
 fn a_kill_never_reaches_whoever_has_the_number_next() {
     alone("family::tests::a_kill_never_reaches_whoever_has_the_number_next", || {
         const CASES: [(Signal, u32); 2] = [(Signal::SIGUSR1, 0), (Signal::SIGCONT, 199)];
-        static ALL: LazyLock<Families<Fake>> = LazyLock::new(Families::new);
+        static ALL: LazyLock<Families<Fake>> = LazyLock::new(new_families);
         let setup = Setup {
             cpus: 2,
             ram: 32 << 20,
@@ -3243,6 +3341,78 @@ fn a_halt_ends_beside_full_queues_in_a_short_hold() {
             goes(&child, &mut at.lend(), end_of(child.pid));
             gets_all(at, first, &[child.pid]);
             assert!(hears, "its parent hears that it goes on");
+            std::println!("{steps} steps in the longest hold");
+            assert!(steps < LIMIT, "steps in one hold: {steps}, and {LIMIT} is the limit")
+        })
+    })
+}
+/// It waits for the end of whoever a descriptor stands for, and has no thread.
+struct Watcher {
+    node: Node<Shown<Stage>, ObjectL, Fake>,
+    has_heard: AtomicBool,
+}
+impl Pooled for Watcher {
+    fn last(&mut self, _: &mut At<'_, Drain>) {}
+}
+impl Observer<Shown<Stage>> for Watcher {
+    type Ref = Ref<Self>;
+    fn granted(this: &Ref<Self>, _: &mut At<'_, Drain>, (): ()) {
+        this.has_heard.store(true, Ordering::Relaxed)
+    }
+}
+/// There are two descriptors of a thread that isn't the first, and each was asked for by itself. It goes, and both say so.
+#[test]
+fn all_descriptors_of_a_thread_see_its_end() {
+    alone("family::tests::all_descriptors_of_a_thread_see_its_end", || {
+        first_process(|at, first| {
+            let tid = has_a_thread(at, first);
+            let opened = [(); 2].map(|()| first.opens(at, tid, IsOf::Thread).expect("it's there"));
+            a_thread_goes(at, first, tid);
+            let seen = opened.map(|opened| opened.stage(at));
+            assert_eq!(seen, [Stage::GONE; 2], "each descriptor says that it has gone")
+        })
+    })
+}
+/// A child ends. Its parent has 600 sleepers, and 64 have a descriptor of the child and wait for that. So many are looked at in one hold, and that is
+/// the hold of the family's lock in which the child ends.
+///
+/// No mistake: this one says that both fit in together. `EachChangeInADrainLooks` has a test of its own.
+#[test]
+fn a_watched_end_is_a_short_hold() {
+    const LIMIT: u64 = 6_000;
+    const SLEEPERS: usize = 600;
+    const CONTS: u64 = 8;
+    alone("family::tests::a_watched_end_is_a_short_hold", || {
+        static ALL: LazyLock<Pool<Watcher>> = LazyLock::new(Pool::new::<Fake>);
+        first_process(|at, first| {
+            let child = has_a_child(at, first);
+            let opened = first.opens(at, Tid::first_of(child.pid), IsOf::Process);
+            let opened = opened.expect("it lives");
+            let watchers: Vec<_> = (0..carrick_sync::A_PORTION)
+                .map(|_| {
+                    let watcher = Watcher {
+                        node: Node::new(),
+                        has_heard: AtomicBool::new(false),
+                    };
+                    let watcher = Ref::new(at, &ALL, watcher).expect("memory");
+                    opened.has_a_watcher(at, &watcher, |watcher: &Watcher| &watcher.node);
+                    watcher
+                })
+                .collect();
+            let sleepers: Vec<_> = (0..SLEEPERS)
+                .map(|_| falls_asleep(at, first, wants(Whom::One(pid(999)), CONTS)))
+                .collect();
+            // Whoever looks at a drain point is marked for the next one.
+            own_errands(&mut at.lend());
+            let ends = || goes(&child, &mut at.lend(), end_of(child.pid));
+            let ((), steps) = Fake::longest_hold(ends);
+            for sleeper in &sleepers {
+                first.children.withdraw(at, &sleeper.node);
+            }
+            gets_all(at, first, &[child.pid]);
+            own_errands(&mut at.lend());
+            let heard = watchers.iter().filter(|one| one.has_heard.load(Ordering::Relaxed)).count();
+            assert_eq!(heard, watchers.len(), "who has heard of the end");
             std::println!("{steps} steps in the longest hold");
             assert!(steps < LIMIT, "steps in one hold: {steps}, and {LIMIT} is the limit")
         })
@@ -3908,7 +4078,7 @@ impl PlainThreads {
                 Sees::All => true,
             };
             let OneOfAThread { pid, group, .. } = **one;
-            sees && whom.has(pid, group)
+            sees && whom.has(pid, group, A_BIRTH)
         };
         let meant: Vec<_> = lists.flat_map(|(_, list)| list).filter(meant).collect();
         match meant.iter().find(|one| one.over) {
@@ -3975,7 +4145,7 @@ fn each_thread_has_its_own_children() {
                         let place = super::Place::new(at).expect("memory");
                         let sends = CHLD.filter(|_| ordinary);
                         (first.children).with(at, |all, _| {
-                            all.gets(place, pid(number), sends, group, by)
+                            all.gets(place, (pid(number), A_BIRTH), sends, group, by)
                         });
                         plain.0[which].1.push(OneOfAThread {
                             pid: pid(number),
@@ -4004,7 +4174,7 @@ fn each_thread_has_its_own_children() {
                             assert!(stays, "its status stays");
                             let its = sleeps.as_ref().map(|(_, wants)| *wants);
                             let its = its.filter(|its| {
-                                its.whom.has(one.pid, one.group)
+                                its.whom.has(one.pid, one.group, A_BIRTH)
                                     && (its.by == by || !its.how.only_its_threads())
                             });
                             hears = its.and_then(|its| plain.waits(its.by, &its))
@@ -4097,7 +4267,7 @@ fn many_sleepers_hear_in_a_short_hold() {
                 let place = super::Place::new(at).expect("memory");
                 let sends = CHLD.filter(|_| which % 2 > 0);
                 (first.children).with(at, |all, _| {
-                    all.gets(place, pid(2 + which), sends, group, Nth::FIRST)
+                    all.gets(place, (pid(2 + which), A_BIRTH), sends, group, Nth::FIRST)
                 })
             }
             let mut each = Vec::new();
@@ -4166,7 +4336,7 @@ fn strangers_hear_in_a_short_hold() {
             for number in [2, 3] {
                 let place = super::Place::new(at).expect("memory");
                 (first.children).with(at, |all, _| {
-                    all.gets(place, pid(number), CHLD, group, Nth::FIRST)
+                    all.gets(place, (pid(number), A_BIRTH), CHLD, group, Nth::FIRST)
                 })
             }
             // `__WNOTHREAD`.
@@ -4243,7 +4413,7 @@ fn a_threads_end_is_short() {
 fn has_one(at: &mut At<'_, Top>, who: &Member<Fake>, number: u32, by: Nth) {
     let place = super::Place::new(at).expect("memory");
     let group = Group::made_by(Pid::FIRST);
-    (who.children).with(at, |all, _| all.gets(place, pid(number), CHLD, group, by))
+    (who.children).with(at, |all, _| all.gets(place, (pid(number), A_BIRTH), CHLD, group, by))
 }
 fn one_ends(at: &mut At<'_, Top>, who: &Member<Fake>, number: u32) {
     let ends = |all: &mut Children<Fake>| {
@@ -4561,7 +4731,7 @@ fn threads_leave_side_by_side() {
                 let gets = |at: &mut At<'_, Top>, who: &Member<Fake>, one: OneOfAThread, by| {
                     let place = super::Place::new(at).expect("memory");
                     let sends = CHLD.filter(|_| one.ordinary);
-                    (who.children).with(at, |all, _| all.gets(place, one.pid, sends, one.group, by))
+                    (who.children).with(at, |all, _| all.gets(place, (one.pid, A_BIRTH), sends, one.group, by))
                 };
                 let mut hears: Vec<_> = sleeps.iter().map(|_| None).collect();
                 match mixed.below(14) {
@@ -4692,7 +4862,7 @@ fn threads_leave_side_by_side() {
                         plain.0[0].1.extend(&orphans);
                         let is_meant = |wants: &Wants<Means>, oldest| {
                             let is_its = |owner| wants.by == owner || !wants.how.only_its_threads();
-                            let has = |one: &OneOfAThread| wants.whom.has(one.pid, one.group);
+                            let has = |one: &OneOfAThread| wants.whom.has(one.pid, one.group, A_BIRTH);
                             one.is_some_and(|one| has(&one) && is_its(by))
                                 || is_its(oldest) && orphans.iter().any(|one| one.over && has(one))
                         };
@@ -4844,7 +5014,7 @@ fn many_sleepers_hear_of_orphans_in_a_short_hold() {
             }
             for one in orphans.iter().chain([&parent]) {
                 drop((first.children).with(at, |all, _| all.loses(one.pid)));
-                drop(known.with(at, |known, _| known.forgets(one.pid)))
+                drop(known.with(at, |known, at| known.forgets(at, one.pid)))
             }
             goes(&stays, &mut at.lend(), end_of(stays.pid));
             (first.children).with(at, |all, _| drop(all.loses(stays.pid)));
@@ -4969,7 +5139,7 @@ fn a_child_changes_while_its_parents_thread_leaves() {
             goes(&parent, &mut at.lend(), end_of(parent.pid));
             first.children.with(at, |all, _| while all.loses_first(Half::Over).is_some() {});
             for one in all().chain([&new, &parent]) {
-                first.family.known.with(at, |known, _| drop(known.forgets(one.pid)))
+                first.family.known.with(at, |known, at| drop(known.forgets(at, one.pid)))
             }
         })
     })
@@ -5273,7 +5443,7 @@ fn a_thread_goes_after_its_childrens_signals() {
             goes(&parent, &mut at.lend(), end_of(parent.pid));
             first.children.with(at, |all, _| while all.loses_first(Half::Over).is_some() {});
             for one in children.iter().chain([&parent]) {
-                first.family.known.with(at, |known, _| drop(known.forgets(one.pid)))
+                first.family.known.with(at, |known, at| drop(known.forgets(at, one.pid)))
             }
         })
     })
@@ -5463,7 +5633,7 @@ fn proc_stat_zombie_ppid_is_bounded() {
 #[test]
 fn proc_stat_never_sees_unreaped_child_as_gone() {
     alone("family::tests::proc_stat_never_sees_unreaped_child_as_gone", || {
-        static ALL: LazyLock<Families<Fake>> = LazyLock::new(Families::new);
+        static ALL: LazyLock<Families<Fake>> = LazyLock::new(new_families);
         let setup = Setup {
             cpus: 2,
             ram: 32 << 20,
@@ -5722,7 +5892,7 @@ fn proc_task_list_with_full_table_of_other_processes() {
 fn with_proc_machine(
     test: impl Fn(&mut At<'_, Top>, &carrick_sync::Current<'_, Fake>, &Ref<Member<Fake>>) + Sync,
 ) {
-    static ALL: LazyLock<Families<Fake>> = LazyLock::new(Families::new);
+    static ALL: LazyLock<Families<Fake>> = LazyLock::new(new_families);
     let setup = Setup {
         cpus: 1,
         ram: 64 << 20,

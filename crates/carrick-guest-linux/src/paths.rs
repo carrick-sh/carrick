@@ -227,6 +227,7 @@ pub(crate) fn place_of<S: Sys>(file: &OpenFile<S>) -> Option<Place<S>> {
         | What::Writing(_)
         | What::Counter(_)
         | What::Set(_)
+        | What::Somebody(_)
         | What::Signals(_) => None,
     }
 }
