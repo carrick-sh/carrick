@@ -17,8 +17,19 @@ std::thread_local! {
 }
 /// One CPU, and so one order. The program's only thread says that it goes, and that takes no step through any list. The whole life of the
 /// process takes as many steps, pieces, frames and stacks as before there were hidden threads (at 535902059a).
+///
+/// Another process has lived and gone before that, and the heap has kept its pages. If the life that counts were the first one, it would take pages
+/// for the heap too. How many of them depends on the size of each record, so on the host and on the build (#5804).
 fn a_program_without_one_pays_nothing<const SHIPS: bool>() {
     start::<SHIPS>(add);
+    let first = a_life::<SHIPS>();
+    let second = a_life::<SHIPS>();
+    println!("{first:?}, and then {second:?}");
+    assert_eq!(second.0, 6, "steps in its whole life");
+    assert_eq!(second.1, [10, 1, 1], "pieces, frames and stacks")
+}
+/// Its steps, and how many pieces, frames and stacks it took.
+fn a_life<const SHIPS: bool>() -> (u64, [u64; 3]) {
     let (steps_before, before) = (steps(), taken());
     let process = launch(kernel::<SHIPS>(), |cx, _| {
         cx.end_thread(exited(3));
@@ -32,8 +43,8 @@ fn a_program_without_one_pays_nothing<const SHIPS: bool>() {
     drop(process);
     nothing_is_left::<SHIPS>();
     let taken = taken();
-    let taken = [0, 1, 2].map(|n| taken[n] - before[n]);
-    println!("{} steps, and {taken:?}", steps() - steps_before);
-    assert_eq!(steps() - steps_before, 96, "steps in its whole life");
-    assert_eq!(taken, [10, 1, 1], "pieces, frames and stacks")
+    (
+        steps() - steps_before,
+        [0, 1, 2].map(|n| taken[n] - before[n]),
+    )
 }

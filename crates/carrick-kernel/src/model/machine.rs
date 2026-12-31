@@ -174,7 +174,7 @@ struct Home<S: Sys> {
     pocket: Cell<PocketSize>,
     kernel: OnceCell<&'static Kernel<S>>,
     /// In the terms of its personality.
-    program: OnceCell<Box<dyn Any>>,
+    program: RefCell<Option<Box<dyn Any>>>,
     /// What was out before there was any program.
     before: Cell<[u64; 3]>,
     /// The other CPUs, until somebody waits for them.
@@ -196,12 +196,17 @@ pub fn kernel<const SHIPS: bool>() -> &'static Kernel<Loom<SHIPS>> {
 
 /// The launch starts this. A program is a function here, and a [`Launch`](crate::Launch) has only bytes.
 pub fn starts_with<S: Sys>(program: impl Any) {
-    let twice = home::<S>().program.set(Box::new(program));
-    assert!(twice.is_ok(), "there is one launch in each order")
+    let home = home::<S>();
+    let before = home.program.replace(Some(Box::new(program)));
+    if before.is_some() {
+        let kernel = home.kernel.get().expect("`start` made it");
+        assert_eq!(kernel.processes.live(), 0, "one launch after another")
+    }
 }
 /// For the personality that the launch has asked.
 pub fn first_program<S: Sys, P: Any + Copy>() -> P {
-    let program = home::<S>().program.get().and_then(|it| it.downcast_ref());
+    let program = home::<S>().program.borrow();
+    let program = program.as_ref().and_then(|it| it.downcast_ref());
     *program.expect("`starts_with` had one for this personality")
 }
 
@@ -291,7 +296,7 @@ fn new_home<const SHIPS: bool>(frames: usize) -> Box<ManuallyDrop<Home<Loom<SHIP
         }
         (&raw mut (*home).pocket).write(Cell::new(PocketSize::NONE));
         (&raw mut (*home).kernel).write(OnceCell::new());
-        (&raw mut (*home).program).write(OnceCell::new());
+        (&raw mut (*home).program).write(RefCell::new(None));
         (&raw mut (*home).before).write(Cell::new([0; 3]));
         (&raw mut (*home).others).write(RefCell::new(Vec::new()));
         (&raw mut (*home).step).write(AtomicU32::new(0));
