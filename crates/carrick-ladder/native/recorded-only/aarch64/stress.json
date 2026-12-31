@@ -1,14 +1,14 @@
 {
   "program": "stress",
   "arch": "aarch64",
-  "program_sha256": "3d8f053641d7ae7f31909c687d75a115f8a9804c397f5fd8695b8faf774401c5",
+  "program_sha256": "9457e1d41877680728c11c33c4f8699cb6ed74509eb69d2a4640944bfa75d85b",
   "args": [
     "1",
-    "20",
+    "16",
     "8"
   ],
   "brings": {
-    "stress": "3d8f053641d7ae7f31909c687d75a115f8a9804c397f5fd8695b8faf774401c5"
+    "stress": "9457e1d41877680728c11c33c4f8699cb6ed74509eb69d2a4640944bfa75d85b"
   },
   "kernel": "7.0.0-1020-azure",
   "taken": {
@@ -19,25 +19,31 @@
     "kind": "exited",
     "code": 0
   },
-  "stdout_bytes": 378,
-  "stdout_sha256": "203dc2cd3251afa8674412b9b388be2a54c0dce68feb846f7e0412cc56030057",
-  "stdout": "groups: 11\nseed 1, round 0\nseed 1, round 1\nseed 1, round 2\nseed 1, round 3\nseed 1, round 4\nseed 1, round 5\nseed 1, round 6\nseed 1, round 7\nseed 1, round 8\nseed 1, round 9\nseed 1, round 10\nseed 1, round 11\nseed 1, round 12\nseed 1, round 13\nseed 1, round 14\nseed 1, round 15\nseed 1, round 16\nseed 1, round 17\nseed 1, round 18\nseed 1, round 19\nrounds, and each was as on Linux: 20\n",
+  "stdout_bytes": 310,
+  "stdout_sha256": "24eb65d204333c0d527ac6ba2491fb212ccb2409a9ebd1adc57dbb4e91645a11",
+  "stdout": "groups: 11\nseed 1, round 0\nseed 1, round 1\nseed 1, round 2\nseed 1, round 3\nseed 1, round 4\nseed 1, round 5\nseed 1, round 6\nseed 1, round 7\nseed 1, round 8\nseed 1, round 9\nseed 1, round 10\nseed 1, round 11\nseed 1, round 12\nseed 1, round 13\nseed 1, round 14\nseed 1, round 15\nrounds, and each was as on Linux: 16\n",
   "stderr_bytes": 0,
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "01250b56f711525c12e6e877690c69fa215ebf0adc745a52f76a90d83519c717",
+    "by_sha256": "40e30e76f166a80c48deacb7ad438d46de3f64c58d6b9915beafb824cbe878f9",
     "noticed": [
       19,
+      20,
+      21,
+      22,
       56,
       57,
       59,
       63,
       64,
       73,
+      85,
+      86,
       96,
       98,
       101,
+      103,
       113,
       122,
       123,
