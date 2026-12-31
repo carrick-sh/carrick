@@ -1,0 +1,42 @@
+{
+  "program": "no_places",
+  "arch": "x86_64",
+  "program_sha256": "a1c3d9d589a73d43bb704bbde3dad6c3aa12b8f90ae86506656329e2719bcce8",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 5122,
+  "stdout_sha256": "6a65be50d36829edd6506e116ad403ee00abfceadde2bc2c6954eaf2a387f4d7",
+  "stdout": "a timer that isn't set\n  lseek\n    to its begin 0\n    to 5 0\n    to -1 0\n    from where it is, by 5 0\n    from its end 0\n    to its next bytes 0\n    in a way that there isn't -22\n  pread64\n    8 bytes at 0 -29\n    at 5 -29\n    at -1 -22\n    no bytes -29\n    7 bytes -29\n    to nowhere -29\n    to the kernel -29\n  fadvise64\n    the usual 0\n    a length below 0 -22\n    an advice that there isn't -22\n  FIONREAD\n    -25\n    it gives -7\n    to nowhere -25\n  readv\n    no pieces 0\n    one without bytes 0\n    one with a length below 0 -22\n    one that is nowhere -11\n    a list that is nowhere -14\n    a list of too many -22\n  writev\n    no pieces -22\n    one without bytes -22\n    one with a length below 0 -22\n    one that is nowhere -22\n    a list that is nowhere -22\n    a list of too many -22\na timer that has expired\n  lseek\n    to its begin 0\n    to 5 0\n    to -1 0\n    from where it is, by 5 0\n    from its end 0\n    to its next bytes 0\n    in a way that there isn't -22\n  pread64\n    8 bytes at 0 -29\n    at 5 -29\n    at -1 -22\n    no bytes -29\n    7 bytes -29\n    to nowhere -29\n    to the kernel -29\n  fadvise64\n    the usual 0\n    a length below 0 -22\n    an advice that there isn't -22\n  FIONREAD\n    -25\n    it gives -7\n    to nowhere -25\n  readv\n    no pieces 0\n    one without bytes 0\n    one with a length below 0 -22\n    one that is nowhere -14\n    a list that is nowhere -14\n    a list of too many -22\n  writev\n    no pieces -22\n    one without bytes -22\n    one with a length below 0 -22\n    one that is nowhere -22\n    a list that is nowhere -22\n    a list of too many -22\na process, by pidfd_open\n  lseek\n    to its begin -29\n    to 5 -29\n    to -1 -29\n    from where it is, by 5 -29\n    from its end -29\n    to its next bytes -29\n    in a way that there isn't -22\n  pread64\n    8 bytes at 0 -22\n    at 5 -22\n    at -1 -22\n    no bytes -22\n    7 bytes -22\n    to nowhere -22\n    to the kernel -22\n  fadvise64\n    the usual 0\n    a length below 0 -22\n    an advice that there isn't -22\n  FIONREAD\n    -25\n    it gives -7\n    to nowhere -25\n  readv\n    no pieces -22\n    one without bytes -22\n    one with a length below 0 -22\n    one that is nowhere -22\n    a list that is nowhere -22\n    a list of too many -22\n  writev\n    no pieces -22\n    one without bytes -22\n    one with a length below 0 -22\n    one that is nowhere -22\n    a list that is nowhere -22\n    a list of too many -22\nan epoll set\n  lseek\n    to its begin 0\n    to 5 0\n    to -1 0\n    from where it is, by 5 0\n    from its end 0\n    to its next bytes 0\n    in a way that there isn't -22\n  pread64\n    8 bytes at 0 -29\n    at 5 -29\n    at -1 -22\n    no bytes -29\n    7 bytes -29\n    to nowhere -29\n    to the kernel -29\n  fadvise64\n    the usual 0\n    a length below 0 -22\n    an advice that there isn't -22\n  FIONREAD\n    -22\n    it gives -7\n    to nowhere -22\n  readv\n    no pieces -22\n    one without bytes -22\n    one with a length below 0 -22\n    one that is nowhere -22\n    a list that is nowhere -22\n    a list of too many -22\n  writev\n    no pieces -22\n    one without bytes -22\n    one with a length below 0 -22\n    one that is nowhere -22\n    a list that is nowhere -22\n    a list of too many -22\nan eventfd\n  lseek\n    to its begin 0\n    to 5 0\n    to -1 0\n    from where it is, by 5 0\n    from its end 0\n    to its next bytes 0\n    in a way that there isn't -22\n  pread64\n    8 bytes at 0 -29\n    at 5 -29\n    at -1 -22\n    no bytes -29\n    7 bytes -29\n    to nowhere -29\n    to the kernel -29\n  fadvise64\n    the usual 0\n    a length below 0 -22\n    an advice that there isn't -22\n  FIONREAD\n    -25\n    it gives -7\n    to nowhere -25\n  readv\n    no pieces 0\n    one without bytes 0\n    one with a length below 0 -22\n    one that is nowhere -11\n    a list that is nowhere -14\n    a list of too many -22\n  writev\n    no pieces 0\n    one without bytes 0\n    one with a length below 0 -22\n    one that is nowhere -14\n    a list that is nowhere -14\n    a list of too many -22\na signalfd\n  lseek\n    to its begin 0\n    to 5 0\n    to -1 0\n    from where it is, by 5 0\n    from its end 0\n    to its next bytes 0\n    in a way that there isn't -22\n  pread64\n    8 bytes at 0 -29\n    at 5 -29\n    at -1 -22\n    no bytes -29\n    7 bytes -29\n    to nowhere -29\n    to the kernel -29\n  fadvise64\n    the usual 0\n    a length below 0 -22\n    an advice that there isn't -22\n  FIONREAD\n    -25\n    it gives -7\n    to nowhere -25\n  readv\n    no pieces 0\n    one without bytes 0\n    one with a length below 0 -22\n    one that is nowhere -22\n    a list that is nowhere -14\n    a list of too many -22\n  writev\n    no pieces -22\n    one without bytes -22\n    one with a length below 0 -22\n    one that is nowhere -22\n    a list that is nowhere -22\n    a list of too many -22\na timer's count, with readv\n  3 bytes and 5 8\n    it gives 1\n    and behind that 0\n    poll says that there is more 0\n  8 and 8 8\n    it gives 1\n    and behind that 0\n    poll says that there is more 0\n  0 and 8 8\n    it gives 1\n    and behind that 0\n    poll says that there is more 0\n  3 and 4 -22\n    it gives 0\n    and behind that 0\n    poll says that there is more 1\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "06aa5cf764402c106fd6d31ad0f289b961b09ea89762f79266455ae1f2495adf",
+    "noticed": [
+      1,
+      8,
+      16,
+      17,
+      19,
+      20,
+      24,
+      39,
+      221,
+      271,
+      283,
+      286,
+      289,
+      290,
+      291,
+      434
+    ],
+    "unnoticed": []
+  }
+}
