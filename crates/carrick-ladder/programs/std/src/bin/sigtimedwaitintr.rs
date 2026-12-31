@@ -50,7 +50,10 @@ unsafe fn in_sigtimedwait(pid: i32) -> bool {
     let mut buf = [0u8; 64];
     let n = libc::read(fd, buf.as_mut_ptr().cast(), buf.len());
     must(libc::close(fd));
-    if n <= 0 {
+    if n < 0 {
+        libc::_exit(1);
+    }
+    if n == 0 {
         return false;
     }
     let line = &buf[..n as usize];
@@ -84,6 +87,12 @@ unsafe fn fork_when_sleeping(sig: i32) -> (i32, Child) {
 
 fn main() {
     unsafe {
+        // Under Yama (Ubuntu / GitHub runners), a child may not read its
+        // parent's /proc/<ppid>/syscall unless the parent allows it.
+        const PR_SET_PTRACER: libc::c_int = 0x5961_6d61;
+        let prc = libc::prctl(PR_SET_PTRACER, !0usize, 0usize, 0usize, 0usize);
+        assert!(prc == 0 || errno() == libc::EINVAL);
+
         // Touch /proc/self/syscall, kill(self, 0), and a zero-timeout
         // rt_sigtimedwait in the parent first so that `refuses` rejecting
         // open/read/kill/rt_sigtimedwait fails immediately instead of
