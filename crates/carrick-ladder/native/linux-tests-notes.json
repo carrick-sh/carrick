@@ -305,7 +305,7 @@
     "note": "Tests ioprio_set/ioprio_get (no I/O scheduler in slices 1-8), so deferred to later."
   },
   "itimer": {
-    "note": "Uncovered; needs `setitimer`/`getitimer` (#5584 and #5653, piece 5.8)."
+    "note": "Brought in by #5743 (`itimer`, `std-slice5-itimer`, `Due::AlreadyIn(Slice(5))`)."
   },
   "kernelidentity": {
     "slice": "7",
