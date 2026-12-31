@@ -9,7 +9,7 @@
 #[path = "../slice5/mod.rs"]
 mod slice5;
 
-use conformance_probes::{Child, errno, must, pipe2};
+use conformance_probes::{Child, errno, must};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
@@ -38,40 +38,57 @@ unsafe fn rt_sigtimedwait(set: u64, timeout: Option<Duration>) -> (i64, i32) {
     (rc, if rc < 0 { errno() } else { 0 })
 }
 
+/// Returns true iff `pid` is currently blocked in `rt_sigtimedwait` according to
+/// `/proc/<pid>/syscall` (so a delay in an earlier syscall never triggers an early signal).
+unsafe fn in_sigtimedwait(pid: i32) -> bool {
+    let path = format!("/proc/{pid}/syscall\0");
+    let fd = libc::open(path.as_ptr().cast(), libc::O_RDONLY);
+    if fd < 0 {
+        libc::_exit(1);
+    }
+    let mut buf = [0u8; 64];
+    let n = libc::read(fd, buf.as_mut_ptr().cast(), buf.len());
+    must(libc::close(fd));
+    if n <= 0 {
+        return false;
+    }
+    let want = format!("{} ", libc::SYS_rt_sigtimedwait);
+    buf[..n as usize].starts_with(want.as_bytes())
+}
+
 /// Spawns a child that waits until the parent is sleeping in `rt_sigtimedwait`,
 /// then sends `sig` (if nonzero) and exits.
 unsafe fn fork_when_sleeping(sig: i32) -> (i32, Child) {
     let ppid = must(libc::getpid());
-    let (rfd, wfd) = pipe2();
     let pid = must(libc::fork());
     if pid == 0 {
-        must(libc::close(rfd));
-        let one = [1u8; 1];
-        assert_eq!(must(libc::write(wfd, one.as_ptr().cast(), 1)), 1);
-        must(libc::close(wfd));
-        slice5::until_it_sleeps(ppid, ppid);
+        loop {
+            if in_sigtimedwait(ppid) && in_sigtimedwait(ppid) {
+                break;
+            }
+            std::thread::yield_now();
+        }
         if sig != 0 {
             must(libc::kill(ppid, sig));
         }
         libc::_exit(0);
     }
-    must(libc::close(wfd));
-    let mut b = [0u8; 1];
-    assert_eq!(must(libc::read(rfd, b.as_mut_ptr().cast(), 1)), 1);
-    must(libc::close(rfd));
     (pid, Child::of(pid))
 }
 
 fn main() {
     unsafe {
-        // Touch /proc/self/stat and kill(self, 0) in the parent first so that
-        // `refuses` rejecting open/read/kill fails immediately instead of
-        // leaving the parent waiting in rt_sigtimedwait for a dead child.
-        let fd = must(libc::open(c"/proc/self/stat".as_ptr(), libc::O_RDONLY));
+        // Touch /proc/self/syscall, kill(self, 0), and a zero-timeout
+        // rt_sigtimedwait in the parent first so that `refuses` rejecting
+        // open/read/kill/rt_sigtimedwait fails immediately instead of
+        // leaving parent and child deadlocked.
+        let fd = must(libc::open(c"/proc/self/syscall".as_ptr(), libc::O_RDONLY));
         let mut probe = [0u8; 16];
         must(libc::read(fd, probe.as_mut_ptr().cast(), probe.len()));
         must(libc::close(fd));
         must(libc::kill(must(libc::getpid()), 0));
+        let (_, probe_err) = rt_sigtimedwait(0, Some(Duration::ZERO));
+        assert_eq!(probe_err, libc::EAGAIN);
 
         // Case 1: empty-set wait, unblocked caught SIGUSR1 -> handler runs and EINTR.
         slice5::install_handler(libc::SIGUSR1, on_usr1, 0);
