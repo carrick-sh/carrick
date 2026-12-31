@@ -1,0 +1,47 @@
+{
+  "program": "shmnestedfork",
+  "arch": "x86_64",
+  "program_sha256": "7cb99030a86864893deaba578dce172f8e8efaea64b4d761d17d05e9423b945a",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 112,
+  "stdout_sha256": "6f6da9bd98a263126689ac7813195a571213d16d47a2fc0a31aa7d5641da698c",
+  "stdout": "test_proc_eintr=true\nown_after_fork=true\nparent_sees_prefork=true\nparent_sees_postfork=true\nchild_inc_seen=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "069a547e9a6f04c5ceed9bcf050a0da570e1a110e92314ed40e715f346b5fdb6",
+    "noticed": [
+      0,
+      1,
+      2,
+      3,
+      7,
+      9,
+      10,
+      11,
+      13,
+      22,
+      39,
+      57,
+      61,
+      62,
+      128,
+      158
+    ],
+    "unnoticed": [
+      12,
+      14,
+      131,
+      218
+    ]
+  }
+}
