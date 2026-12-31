@@ -7,6 +7,8 @@
 //!   pages the parent writes to while the child lives, how many the child writes to, how many it only reads, and how many the
 //!   parent writes to once the child has gone. Up to 8 each, and no page is among two of them.
 //! - `costs pipe ROUNDS`: a byte goes to a child through one pipe and comes back through another.
+//! - `costs epoll ROUNDS WATCHED`: the same, and the child waits for its byte at an epoll set. So many descriptors are in that, and only one of
+//!   them ever has something.
 //! - `costs yield ROUNDS`: a child and its parent live at once, and each gives way to the other.
 //! - `costs exec ROUNDS`: what a shell does for `$(program)`. Its child becomes a program that writes a byte into a pipe and ends. The
 //!   parent reads up to the end of the pipe, and collects the child. The program is this one: `costs says`.
@@ -94,6 +96,10 @@ const EXECVE: u64 = number(59, 221);
 const EXIT_GROUP: u64 = number(231, 94);
 const DUP3: u64 = number(292, 24);
 const PIPE2: u64 = number(293, 59);
+const DUP: u64 = number(32, 23);
+const EPOLL_CREATE1: u64 = number(291, 20);
+const EPOLL_CTL: u64 = number(233, 21);
+const EPOLL_PWAIT: u64 = number(281, 22);
 
 /// What isn't given is 0.
 fn call<const N: usize>(n: u64, args: [u64; N]) -> i64 {
@@ -270,13 +276,51 @@ fn lends(rounds: u64, clone3: bool) {
     }
 }
 fn passes(rounds: u64) {
+    there_and_back(rounds, |there, back| {
+        while take(there) == 1 {
+            give(back);
+        }
+    })
+}
+/// epoll(7): x86-64 has the program's own number right behind the events.
+#[repr(C)]
+#[cfg_attr(target_arch = "x86_64", repr(packed))]
+struct Event {
+    events: u32,
+    data: u64,
+}
+/// The child waits at a set in which so many are.
+fn hears(rounds: u64, watched: usize) {
+    const ADD: u64 = 1;
+    const EPOLLIN: u32 = 1;
+    const FOR_EVER: u64 = u64::MAX;
+    let quiet = pipe();
+    there_and_back(rounds, |there, back| {
+        let set = must(call(EPOLL_CREATE1, [0]));
+        let mut event = Event {
+            events: EPOLLIN,
+            data: there,
+        };
+        let at = &raw mut event as u64;
+        must(call(EPOLL_CTL, [set, ADD, there, at]));
+        // Nobody ever writes there. Each number is an entry of its own.
+        for _ in 1..watched {
+            let other = must(call(DUP, [quiet[0]]));
+            must(call(EPOLL_CTL, [set, ADD, other, at]));
+        }
+        while call(EPOLL_PWAIT, [set, at, 1, FOR_EVER, 0, 0]) == 1 && take(there) == 1 {
+            give(back);
+        }
+    })
+}
+/// A byte goes to a child and comes back. The child does `answers` with the end where it comes from and the one where it goes, until nothing comes any
+/// more.
+fn there_and_back(rounds: u64, answers: impl FnOnce(u64, u64)) {
     let (there, back) = (pipe(), pipe());
     let it = fork();
     if it == 0 {
         close(there[1]);
-        while take(there[0]) == 1 {
-            give(back[1]);
-        }
+        answers(there[0], back[1]);
         exit(7)
     }
     // So that it hears if its child goes too early.
@@ -366,6 +410,7 @@ extern "C" fn main(stack: *const u64) -> ! {
     match (what.to_bytes(), count) {
         (b"fork", ARGS) if pages.iter().all(|n| *n <= MOST) => forks(rounds, pages),
         (b"pipe", 3..) => passes(rounds),
+        (b"epoll", 4..) => hears(rounds, pages[0]),
         (b"vfork", 3..) => lends(rounds, false),
         (b"clone3", 3..) => lends(rounds, true),
         (b"yield", 3..) => yields(rounds),

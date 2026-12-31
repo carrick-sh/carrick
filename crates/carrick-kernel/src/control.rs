@@ -5,7 +5,7 @@
     reason = "the host writes the buffer, and has stopped before anybody reads it"
 )]
 use crate::{
-    FlowWant, Kernel, Launch, OutWant, Process, Stream, Way,
+    Ask, FlowWant, Kernel, Launch, OutWant, Process, Stream, Way,
     drain::drain_quietly,
     job::{Job, Stdio, report},
 };
@@ -61,6 +61,17 @@ pub(crate) fn control<S: Sys>(
             } else {
                 Job::kill(at, kernel, command.job)
             }
+        }
+        if verb == Verb::Interrupt {
+            Job::ask(at, kernel, command.job, Ask::Interrupt)
+        }
+        if verb == Verb::Finish {
+            let what = if wrong!(ToFinishIsAnInterrupt) {
+                Ask::Interrupt
+            } else {
+                Ask::Finish
+            };
+            Job::ask(at, kernel, command.job, what)
         }
         if verb == Verb::WallClock {
             kernel.wall_changed(at)
@@ -128,7 +139,7 @@ fn read<S: Sys>(
     // Each says only what it needs.
     let job = match verb {
         Verb::Launch => return (verb, command, Bytes::copy(at, &payload)),
-        Verb::Kill => command.job.0,
+        Verb::Kill | Verb::Interrupt | Verb::Finish => command.job.0,
         Verb::Stop | Verb::WallClock => 0,
     };
     let needed = Command {

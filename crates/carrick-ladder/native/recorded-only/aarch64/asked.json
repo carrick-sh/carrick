@@ -1,0 +1,34 @@
+{
+  "program": "asked",
+  "arch": "aarch64",
+  "program_sha256": "87d0faa2032b33fe170c7f5e47710f6c7bebf0874b2256f20102422f37a25eb8",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 217,
+  "stdout_sha256": "fb033fd4079a66ecb513518ffb989ec229d0df954a63b1bda1f403e72fc01083",
+  "stdout": "from a child\n  rt_sigsuspend -4\n  handlers have heard 1\n    signal 2\n      code 0\n      from 1\n      user 0\nfrom a child\n  rt_sigsuspend -4\n  handlers have heard 1\n    signal 15\n      code 0\n      from 1\n      user 0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "c20d408bd37ba9c0661446b115207c791e3c62015359e112a518a600527571f4",
+    "noticed": [
+      64,
+      129,
+      133,
+      134,
+      135,
+      172,
+      220,
+      260
+    ],
+    "unnoticed": []
+  }
+}

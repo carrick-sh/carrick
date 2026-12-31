@@ -682,6 +682,8 @@ Its handlers run on its own threads. Those that we start hear no signals, nor do
 
 `run` returns a handle at once, so a slow load can be killed. If the kernel hasn't done that `within` its time, the caller hears `NoAnswer`. The kill stays asked, and the machine goes on. Exit and "all output delivered" are two events, and `wait` needs both. For a pipe, delivered means that the bytes are in it, not that somebody has read them. So whoever waits before they read may wait for ever if the program says more than the pipe holds, as with any child process. After a `kill`, and once the machine is to stop, nobody waits for a reader any more: what doesn't fit is lost, and `Kept::cut` says so. The library installs no signal handler and keeps no global state.
 
+`ask` tells a program to stop what it is doing or to end, and the program decides (#4825). For Linux that is SIGINT and SIGTERM to process 1 of its container. Without a handler for it that one goes on, as in Docker, so whoever wants an end asks, waits for a time of their own, and then kills. `ask` returns once the kernel has told the program.
+
 ### 4.10 Live folders (slice 9)
 
 Every `read`, `stat` and `open` asks the host (charter decision 11). **One rule covers all of it: a host's answer may be used only by an operation that began before the question was sent.** Each folder has a counter. An operation notes its value when it begins. A question takes the value as it leaves, and adds one. So a question that left earlier always has a smaller number.
@@ -1014,7 +1016,7 @@ Row, S and N numbers are from `lessons.md` sections 6 and 7.
 | **2** | A fork whose child waits for a byte and ends: 10 frames, 1 copied page, 1 copied list of pages, 3 faults, 2 flushes, 1 stack, no request. Each further page costs what SLICE2.md, 2.10 says. A byte through a pipe and back: 4 calls, 2 frames, no fault, flush or request. On one CPU 2 switches and no wake | Fork, exit and wait, also with 1, 64 and 512 MiB in use, and with a child that reads 64 MiB. A byte to and fro between two processes. #4394's 64 MiB program |
 | **3** | Opening and reading an image's file: no request. An exec: a fixed number of flushes, and no frame for a page that is only read. On KVM, one trip to the host for each 256 KiB of an image that the machine uses for the first time, and none after that | A short pipeline, again and again. Starting a dynamically linked program |
 | **4** | A lock nobody wants: no call. A futex wake: 1 wake. Unmapping what was never touched: no flush | `sort --parallel=4`. A contended lock. Go's allocator |
-| **5** | A signal to a waiting thread: 1 wake. `poll` on something ready: no request | The stress: work done in a minute. A signal to and fro |
+| **5** | A signal to a waiting thread: 1 wake. `poll` on something ready: no request. A byte to a process that waits at an `epoll` set, and back: 5 calls, 5 copies, 2 frames, no fault, flush or request, with 10 watched and with 1,000 | The stress: work done in a minute. A signal to and fro |
 | **6** | `stat`, `open`, create and rename on scratch: no request | `find`, `tar`, a build tree |
 | **7** | A round trip on a Unix socket: no request. A key press: 1 request each way | `apt` with local packages |
 | **8** | A round trip on loopback: no request. A download: 1 request for each 64 KiB at most | A compile. A download. Loopback HTTP |

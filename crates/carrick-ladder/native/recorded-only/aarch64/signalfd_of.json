@@ -1,0 +1,29 @@
+{
+  "program": "signalfd_of",
+  "arch": "aarch64",
+  "program_sha256": "bd367d6f90224b45911c392ae2767c04e50912161100dbd5b82e54112b5da1d9",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 187,
+  "stdout_sha256": "6e237164ab9f996e9bc6f9410018686ecf7c8bfb8cdd03746e1cf4409f6c12b0",
+  "stdout": "another set for what is no signalfd\n  not open -9\n  a folder -22\n  its place -9\n  a device -22\n  its place -9\na place, and another mistake\n  a wrong flag -22\n  length 4 -22\n  nowhere -14\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "07d1dba841e71dbdc74d982a58d89fe3058825c538b85d2660e1c3ed122babea",
+    "noticed": [
+      56,
+      64,
+      74
+    ],
+    "unnoticed": []
+  }
+}
