@@ -12,7 +12,8 @@ use carrick_ladder::{
     native::{RecordStatus, RunDigest, compare_run, record_of},
     programs::{self, Case, TargetArch, committed_bytes},
     run::{
-        ANSWERS, image_of, launch_case, launch_file, loaded_by, runs, status, watched, without_code,
+        ANSWERS, beside_the_code, image_of, launch_case, launch_file, loaded_by, runs, status,
+        watched, without_code,
     },
 };
 use carrick_linux::{Container, Image};
@@ -47,7 +48,9 @@ fn machine(cpus: u32) -> Machine {
 }
 fn with_memory(cpus: u32, bytes: u64) -> Machine {
     let kernel = System::from_kernel_file(KERNEL.clone());
-    let machine = Machine::builder(kernel).cpus(cpus).memory(bytes);
+    let machine = Machine::builder(kernel)
+        .cpus(cpus)
+        .memory(beside_the_code(bytes));
     watched(machine.start(LIMIT.time() / 2).expect("a machine"))
 }
 /// How many frames, pieces of the heap and kernel stacks are still out in the end.
