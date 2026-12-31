@@ -22,7 +22,7 @@ use crate::{
 };
 use carrick_arch::{Arch, UserFault, UserRegs};
 use carrick_files::{MountError, Name, Writable};
-use carrick_kernel::{lookout::Lookouts, shown::Rests, *};
+use carrick_kernel::{lookout::Lookouts, *};
 use carrick_linux_abi::{Errno, Features, ItsMemory, LINUX, Payload, Signal, Status, ThreadName};
 use carrick_mem::{Bytes, Pool, Pooled, Ref, Sys, TakeError, as_dyn};
 use carrick_sync::{Alerts, At, Drain, Top};
@@ -31,7 +31,8 @@ use core::fmt::Write;
 
 /// For one kernel. `door` has its calls, and those that nobody has written yet answer ENOSYS.
 pub struct Linux<S: Sys> {
-    families: Families<S>,
+    /// They have a place of their own. With them in here, making one of these took too much of the stack.
+    families: &'static Families<S>,
     threads: Pool<LinuxThread<S>>,
     processes: Pool<LinuxProcess<S>>,
     pub(crate) files: Pool<OpenFile<S>>,
@@ -55,21 +56,27 @@ impl<S: Sys> Linux<S> {
             Futexes::new(kinds, at)?,
             Pool::listed::<S, _>(at)?,
             epoll::all_sets(kinds, at)?,
-            kinds.rests(),
+            Self::keeps_families(kinds, at)?,
         ))
     }
-    /// All but its futexes, its bells and its sets is there without memory.
+    fn keeps_families(
+        kinds: &Kinds<S>,
+        at: &mut At<'_, Top>,
+    ) -> Result<&'static Families<S>, TakeError> {
+        S::memory().keep(at, Families::new(kinds.rests()))
+    }
+    /// All but these is there without memory.
     fn with(
         futexes: Futexes<S>,
         bells: Pool<Bell<S>>,
         sets: Lookouts<Sets, S>,
-        rests: &'static Rests<S>,
+        families: &'static Families<S>,
     ) -> Self {
         Linux {
             bells,
             futexes,
             sets,
-            families: Families::new(rests),
+            families,
             threads: Pool::new::<S>(),
             processes: Pool::new::<S>(),
             files: Pool::new::<S>(),
