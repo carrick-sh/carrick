@@ -7,7 +7,7 @@ use carrick_kernel::{
     finishes,
     operations::{
         AllOperations, Ends, Here, HowItEnds, NewOperation, NotBegun, OpNr, Operations, Pieces,
-        Side,
+        Side, Why,
     },
     pipe::{Begins, Moved, Pipes, Reader, Writer},
     shown::Rests,
@@ -39,6 +39,10 @@ fn from(at: &mut At<'_, Top>) -> &'static AllOperations<Fake> {
 }
 /// All ends that anybody has heard of, in their order.
 static HEARD: Mutex<Vec<(u32, HowItEnds)>> = Mutex::new(Vec::new());
+/// The one that has the number 0.
+fn ends(bytes: usize, why: Why) -> (u32, HowItEnds) {
+    (0, HowItEnds { bytes, why })
+}
 fn heard() -> Vec<(u32, HowItEnds)> {
     std::mem::take(&mut *HEARD.lock().expect("a panic ends the test"))
 }
@@ -235,7 +239,7 @@ fn a_program_has_so_many_operations() {
             "nobody has heard of an end yet"
         );
         assert!(all.a_round(&mut program.here()));
-        assert_eq!(heard(), [(0, HowItEnds::Cancelled)]);
+        assert_eq!(heard(), [ends(0, Why::Cancelled)]);
         program
             .begins(&all, &side, &name)
             .expect("there is room again");
@@ -271,7 +275,7 @@ fn an_operation_has_so_many_pieces() {
         let new = all.operation(program.at, memory, name).expect("one");
         let began = all.begins(&mut program.here(), &side, new);
         began.expect("one operation");
-        assert_eq!(heard(), [(0, HowItEnds::Done(MANY))]);
+        assert_eq!(heard(), [ends(MANY, Why::Done)]);
         own.reverse();
         assert_eq!(reads(program, &other, MANY), own);
         program.goes(side);
@@ -293,36 +297,75 @@ fn reads(program: &mut Program, reader: &Reader<Fake>, most: usize) -> Vec<u8> {
 /// A pipe has room for one page. A write of three pieces, a page and a half long, stops inside of the second one, and goes on from there.
 #[test]
 fn a_write_goes_on_inside_of_a_piece() {
-    /// None ends where the page does.
-    const LONG: [usize; 3] = [1_000, PAGE - 500, PAGE / 2 - 500];
     once("a_write_goes_on_inside_of_a_piece", 8 << 20, |program| {
         let all = program.operations();
         let Writes { side, other } = program.writes();
-        let len = LONG.iter().sum();
-        let mut own: Vec<u8> = (0..len).map(|n| (n % 251) as u8).collect();
+        let mut own: Vec<u8> = (0..A_WRITE).map(|n| (n % 251) as u8).collect();
         program.puts(&mut own);
-        let mut memory = Pieces::with_room_for(program.at, 3).expect("there is memory");
-        let mut start = 0;
-        for len in LONG {
-            memory
-                .adds(program.range(start, len))
-                .expect("there is room");
-            start += len
-        }
-        let name = program.hears(0);
-        let new = all.operation(program.at, memory, name).expect("one");
-        all.begins(&mut program.here(), &side, new).expect("one");
-        assert_eq!(heard(), [], "half of it waits");
+        half_of_it_is_in(program, &all, &side);
         let mut got = reads(program, &other, PAGE);
         assert_eq!(got.len(), PAGE, "the pipe was full");
         program.drains();
         assert!(all.a_round(&mut program.here()));
-        assert_eq!(heard(), [(0, HowItEnds::Done(len))]);
+        assert_eq!(heard(), [ends(A_WRITE, Why::Done)]);
         got.extend(reads(program, &other, PAGE));
         assert!(got == own, "the bytes come in their order");
         program.goes(side);
         other.close(&mut program.at.lend());
         program.ends(all)
+    })
+}
+/// Three pieces, and none ends where a page does.
+const LONG: [usize; 3] = [1_000, PAGE - 500, PAGE / 2 - 500];
+const A_WRITE: usize = LONG[0] + LONG[1] + LONG[2];
+/// A write of all three, at an empty pipe.
+fn half_of_it_is_in(program: &mut Program, all: &Operations<Fake>, side: &Ref<Side<Fake>>) -> OpNr {
+    let mut memory = Pieces::with_room_for(program.at, 3).expect("there is memory");
+    let mut start = 0;
+    for len in LONG {
+        let piece = program.range(start, len);
+        memory.adds(piece).expect("there is room");
+        start += len
+    }
+    let name = program.hears(0);
+    let new = all.operation(program.at, memory, name).expect("one");
+    let nr = new.nr();
+    all.begins(&mut program.here(), side, new).expect("one");
+    assert_eq!(heard(), [], "half of it waits");
+    nr
+}
+/// Half of a write is in, and then it's over. Whatever ended it, the program hears that, and how much is in.
+#[test]
+fn half_a_write_says_what_ended_it() {
+    once("half_a_write_says_what_ended_it", 8 << 20, |program| {
+        for why in [
+            Why::Cancelled,
+            Why::TheLastHandleHasGone,
+            Why::NobodyIsThere,
+        ] {
+            let all = program.operations();
+            let Writes { side, other } = program.writes();
+            let nr = half_of_it_is_in(program, &all, &side);
+            match why {
+                Why::Cancelled => {
+                    assert!(all.cancels(&mut program.here(), &side, nr), "it waits")
+                }
+                Why::TheLastHandleHasGone => program.goes(side.clone()),
+                Why::NobodyIsThere | Why::Done | Why::Failed(_) => {
+                    other.close(&mut program.at.lend())
+                }
+            }
+            program.drains();
+            assert!(all.a_round(&mut program.here()));
+            assert_eq!(heard(), [ends(PAGE, why)], "what ended half a write");
+            if why != Why::TheLastHandleHasGone {
+                program.goes(side)
+            }
+            if why != Why::NobodyIsThere {
+                other.close(&mut program.at.lend())
+            }
+            program.ends(all)
+        }
     })
 }
 
@@ -365,7 +408,7 @@ fn a_hold_is_short_with_as_many_as_there_may_be() {
         for _ in 0..100 {
             assert!(all.a_round(&mut program.here()));
         }
-        assert_eq!(heard(), [(0, HowItEnds::Cancelled); 100]);
+        assert_eq!(heard(), [ends(0, Why::TheLastHandleHasGone); 100]);
         its_end_is_short(program, all, MOST - 100);
         assert_eq!(heard(), [], "who goes hears of nothing");
         other.close(&mut program.at.lend());
@@ -429,7 +472,7 @@ fn a_hold_is_short_with_many_sides() {
         is_short("the last handle of one of them goes", part);
         last.other.close(&mut program.at.lend());
         assert!(all.a_round(&mut program.here()));
-        assert_eq!(heard(), [(0, HowItEnds::Cancelled)]);
+        assert_eq!(heard(), [ends(0, Why::TheLastHandleHasGone)]);
         its_end_is_short(program, all, MANY - 1);
         for Reads { side, other } in pipes {
             program.goes(side);

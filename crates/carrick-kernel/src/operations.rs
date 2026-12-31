@@ -34,7 +34,7 @@ use carrick_sync::{
     At, Current, Drain, Gate, Killed, Law, Level, Locked, MayAllocate, NextPart, Node, ObjectL,
     SizeL, State, Top, Until, WatchL,
 };
-use carrick_wire::{must, wrong};
+use carrick_wire::{must, stop, wrong};
 use core::{
     any::Any,
     mem::{offset_of, replace, take},
@@ -200,21 +200,27 @@ pub trait Ends<S: Sys>: Send + Sync + 'static {
     /// be the one that tells, before it returns. As long as this takes, the program's other operations wait.
     fn ends(&self, here: &mut Here<'_, '_, S>, how: HowItEnds);
 }
-/// How an operation has ended.
+/// How an operation has ended: what has moved, and why there is no more.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum HowItEnds {
-    /// So much has moved. A reader has what was there. **A read of 0 bytes waits until some are there,** and takes none. A writer has given all,
-    /// unless something else ended it in the middle: a write that was cancelled after a part of it was in ends so too, with fewer bytes than it
-    /// asked for. By that a personality can tell the two apart.
-    Done(
-        /// Bare: a count of bytes.
-        usize,
-    ),
-    /// The program wants it no more, or the last handle on its side has gone. Nothing has moved.
+pub struct HowItEnds {
+    /// So much has moved in all its tries, whatever ended it.
+    ///
+    /// Bare: a count of bytes.
+    pub bytes: usize,
+    pub why: Why,
+}
+/// Why an operation is over. A read that has bytes is always done, whatever came beside it. A write is done only if all of it is in. Otherwise it
+/// says what ended it, and a part of it may be in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Why {
+    /// It's done. **A read of 0 bytes waits until some are there,** and takes none.
+    Done,
+    /// The program wants it no more.
     Cancelled,
-    /// The other side has gone. Nothing has moved.
+    /// The last handle on its own side has gone.
+    TheLastHandleHasGone,
+    /// The other side has gone.
     NobodyIsThere,
-    /// Nothing has moved, and nothing will.
     Failed(Failed),
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -294,7 +300,25 @@ impl<S: Sys> Pieces<S> {
 enum Stands {
     Waits,
     IsBeingDone,
-    IsBeingDoneAndUnwanted,
+    IsBeingDoneAndUnwanted(Unwanted),
+    /// It has left its row without another try.
+    IsOver(Unwanted),
+}
+/// Why nobody goes on with an operation. If there are two reasons, it's the first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Unwanted {
+    IsCancelled,
+    TheLastHandleHasGone,
+}
+impl From<Unwanted> for Why {
+    fn from(why: Unwanted) -> Why {
+        match why {
+            Unwanted::TheLastHandleHasGone if !wrong!(TheLastHandleSaysCancelled) => {
+                Why::TheLastHandleHasGone
+            }
+            Unwanted::IsCancelled | Unwanted::TheLastHandleHasGone => Why::Cancelled,
+        }
+    }
 }
 /// One operation, before it [begins](Operations::begins) and until it's over.
 pub struct Operation<S: Sys> {
@@ -370,14 +394,32 @@ struct Over<S: Sys> {
     how: HowItEnds,
 }
 impl<S: Sys> Operation<S> {
-    /// It ends without another try. Bytes that have moved before are no less moved.
+    /// It ends without another try. Bytes that have moved before are no less moved. Only a write that waits can have some.
     fn ends_here(self) -> Over<S> {
-        let how = match self.done {
-            _ if wrong!(ACancelForgetsTheBytes) => HowItEnds::Cancelled,
-            0 => HowItEnds::Cancelled,
-            bytes => HowItEnds::Done(bytes),
+        let Stands::IsOver(why) = self.stands else {
+            stop("whoever left its row says why")
         };
+        let why = match self.done {
+            1.. if wrong!(AHalfWriteSaysDone) => Why::Done,
+            _ => why.into(),
+        };
+        let bytes = if wrong!(ACancelForgetsTheBytes) {
+            0
+        } else {
+            self.done
+        };
+        let how = HowItEnds { bytes, why };
         Over { how, of: self }
+    }
+    /// It leaves its row, and nobody tries it again.
+    fn is_over(&mut self, why: Unwanted) {
+        self.stands = Stands::IsOver(why)
+    }
+    /// Whoever tries it just now takes it out of its row.
+    fn is_unwanted(&mut self, why: Unwanted) {
+        if self.stands == Stands::IsBeingDone {
+            self.stands = Stands::IsBeingDoneAndUnwanted(why)
+        }
     }
     fn a_try(&self) -> Try<S> {
         Try {
@@ -626,10 +668,11 @@ impl<S: Sys> Row<S> {
         self.line.with(at, |line, _| {
             let first = line.first.as_mut().filter(|first| first.op.nr == nr);
             let op = &mut must(first, STAYS).op;
-            let stands = if moved.is_none() {
-                Stands::IsBeingDoneAndUnwanted
-            } else {
-                op.stands
+            let unwanted = match op.stands {
+                Stands::IsBeingDoneAndUnwanted(why) => Some(why),
+                Stands::Waits | Stands::IsBeingDone | Stands::IsOver(_) => {
+                    moved.is_none().then_some(Unwanted::TheLastHandleHasGone)
+                }
             };
             let moved = moved.unwrap_or(Moved {
                 bytes: 0,
@@ -637,14 +680,15 @@ impl<S: Sys> Row<S> {
             });
             op.done = op.done.saturating_add(moved.bytes);
             let was_nothing = matches!((&moved.end, moved.bytes), (End::WouldWait, 0));
-            let how = how_it_ends(moved.end, op.done, stands);
-            let over = how.map(|how| {
-                let how =
-                    if stands == Stands::IsBeingDoneAndUnwanted && wrong!(ACancelForgetsTheBytes) {
-                        HowItEnds::Cancelled
-                    } else {
-                        how
-                    };
+            let bytes = op.done;
+            let why = why_it_ends(moved.end, bytes, &self.side.end, unwanted);
+            let over = why.map(|why| {
+                let how = if unwanted.is_some() && wrong!(ACancelForgetsTheBytes) {
+                    let (bytes, why) = (0, Why::Cancelled);
+                    HowItEnds { bytes, why }
+                } else {
+                    HowItEnds { bytes, why }
+                };
                 let Placed { op: of, .. } = must(line.loses_the_first(), STAYS);
                 Over { of, how }
             });
@@ -679,13 +723,17 @@ impl<S: Sys> Row<S> {
         let (is_here, over) = self.line.with(at, |line, _| {
             if let Some(first) = line.first.as_mut().filter(|first| first.op.nr == nr) {
                 if first.op.stands == Stands::Waits {
+                    first.op.is_over(Unwanted::IsCancelled);
                     return (true, line.loses_the_first());
                 }
-                first.op.stands = Stands::IsBeingDoneAndUnwanted;
+                first.op.is_unwanted(Unwanted::IsCancelled);
                 return (true, None);
             }
-            let over = line.others.take(&nr);
-            (over.is_some(), over.map(|(room, op)| Placed { room, op }))
+            let over = line.others.take(&nr).map(|(room, mut op)| {
+                op.is_over(Unwanted::IsCancelled);
+                Placed { room, op }
+            });
+            (over.is_some(), over)
         });
         if let Some(over) = over {
             self.ended.gets(at, over)
@@ -697,18 +745,22 @@ impl<S: Sys> Row<S> {
         self.line.with(at, |line, _| {
             line.is_over |= why == Closes::TheProgramGoes;
             line.is_closed = true;
-            if let Some(first) = &mut line.first
-                && first.op.stands == Stands::IsBeingDone
-            {
-                first.op.stands = Stands::IsBeingDoneAndUnwanted
+            // Nobody hears why, if the program goes.
+            let unwanted = Unwanted::TheLastHandleHasGone;
+            if let Some(first) = &mut line.first {
+                first.op.is_unwanted(unwanted)
             }
-            if let Some(nr) = line.others.first().map(|(nr, _)| *nr) {
+            let mut over = if let Some(nr) = line.others.first().map(|(nr, _)| *nr) {
                 let (room, op) = line.others.take(&nr)?;
-                return Some(Placed { room, op });
-            }
-            let takes_all = why == Closes::TheProgramGoes && wrong!(TheThreadTakesWhatACallTries);
-            let waits = line.first_if_it_waits().is_some() || takes_all;
-            line.first.take_if(|_| waits)
+                Placed { room, op }
+            } else {
+                let takes_all =
+                    why == Closes::TheProgramGoes && wrong!(TheThreadTakesWhatACallTries);
+                let waits = line.first_if_it_waits().is_some() || takes_all;
+                line.first.take_if(|_| waits)?
+            };
+            over.op.is_over(unwanted);
+            Some(over)
         })
     }
     fn leaves_its_side<H: Level>(&self, at: &mut At<'_, H>) {
@@ -724,18 +776,28 @@ impl<S: Sys> Row<S> {
 /// After a try, if that was the last. `None` if the operation waits on.
 ///
 /// Bare: a count of bytes, of all its tries.
-fn how_it_ends(end: End, done: usize, stands: Stands) -> Option<HowItEnds> {
-    let failed = |why| Some(HowItEnds::Failed(why));
+fn why_it_ends<S: Sys>(
+    end: End,
+    done: usize,
+    of: &PipeEnd<S>,
+    unwanted: Option<Unwanted>,
+) -> Option<Why> {
+    let has_bytes = match of {
+        PipeEnd::Reads(_) => done > 0,
+        PipeEnd::Writes(_) => done > 0 && wrong!(AHalfWriteSaysDone),
+    };
     match end {
         // `Pause` is only for whoever may wait, and here nobody may.
-        End::WouldWait | End::Pause if stands != Stands::IsBeingDoneAndUnwanted => None,
-        End::Done => Some(HowItEnds::Done(done)),
-        _ if done > 0 => Some(HowItEnds::Done(done)),
+        End::WouldWait | End::Pause if unwanted.is_none() => None,
+        End::Done => Some(Why::Done),
+        _ if has_bytes => Some(Why::Done),
         // Whoever is killed tells nobody.
-        End::WouldWait | End::Pause | End::Ended(StreamEnd::Ended(_)) => Some(HowItEnds::Cancelled),
-        End::NobodyReads | End::NobodyWrites => Some(HowItEnds::NobodyIsThere),
-        End::NoPage | End::Ended(StreamEnd::NoMemory) => failed(Failed::NoMemory),
-        End::Ended(StreamEnd::Fault | StreamEnd::Host(_)) => failed(Failed::Fault),
+        End::WouldWait | End::Pause | End::Ended(StreamEnd::Ended(_)) => {
+            Some(unwanted.unwrap_or(Unwanted::IsCancelled).into())
+        }
+        End::NobodyReads | End::NobodyWrites => Some(Why::NobodyIsThere),
+        End::NoPage | End::Ended(StreamEnd::NoMemory) => Some(Why::Failed(Failed::NoMemory)),
+        End::Ended(StreamEnd::Fault | StreamEnd::Host(_)) => Some(Why::Failed(Failed::Fault)),
     }
 }
 
@@ -1276,7 +1338,8 @@ impl<S: Sys> Operations<S> {
         let Moved { bytes, end } = row.side.moves(here, &new.op.a_try(), By::ItsCall);
         new.op.done += bytes;
         if !matches!(end, End::WouldWait) {
-            let how = HowItEnds::Done(new.op.done);
+            let (bytes, why) = (new.op.done, Why::Done);
+            let how = HowItEnds { bytes, why };
             return Over { of: new.op, how }.tells(here);
         }
         new.op.stands = Stands::Waits;

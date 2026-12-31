@@ -120,4 +120,13 @@ carrick_wire::mistakes! {
         "carrick-kernel model::operations::many::a_read_of_nothing" says "a read of nothing is over, and nothing is there",
         "carrick-kernel model::operations::ships::a_read_of_nothing" says "a read of nothing is over, and nothing is there",
         "carrick-ladder a_read_of_nothing_waits_for_a_byte" says "the program has heard"];
+    /// The last handle goes, and whoever waited there hears that somebody has cancelled it.
+    TheLastHandleSaysCancelled => [
+        "carrick-ladder half_a_write_says_what_ended_it" says "what ended half a write",
+        "carrick-ladder two_wait_as_the_last_handle_goes" says "the program has heard"];
+    /// Half of a write is in as it's over, and its program hears that all is done.
+    AHalfWriteSaysDone => [
+        "carrick-ladder half_a_write_says_what_ended_it" says "what ended half a write",
+        "carrick-kernel model::operations::many::a_cancel_of_half_a_write" says "how much is in",
+        "carrick-kernel model::operations::ships::a_cancel_of_half_a_write" says "how much is in"];
 }

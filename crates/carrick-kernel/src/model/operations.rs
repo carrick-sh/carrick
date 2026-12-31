@@ -24,7 +24,7 @@ use super::{
 use crate::{
     Add, Cx, Kill, drain_here, finishes,
     operations::{
-        AllOperations, By, Here, HowItEnds, NewOperation, NotBegun, Operations, Pieces, Side,
+        AllOperations, By, Here, HowItEnds, NewOperation, NotBegun, Operations, Pieces, Side, Why,
     },
     pipe::{Begins, End, Moved, Pipes, Reader, Writer},
     shown::Rests,
@@ -235,7 +235,10 @@ impl<const SHIPS: bool> Program<SHIPS> {
     }
 }
 fn done(nr: u8, bytes: usize) -> (OpNr, HowItEnds) {
-    (OpNr(nr), HowItEnds::Done(bytes))
+    ended(nr, bytes, Why::Done)
+}
+fn ended(nr: u8, bytes: usize, why: Why) -> (OpNr, HowItEnds) {
+    (OpNr(nr), HowItEnds { bytes, why })
 }
 /// Another program writes a byte.
 fn a_byte_comes<const SHIPS: bool>(writer: &Program<SHIPS>, to: &Writer<S<SHIPS>>) {
@@ -313,8 +316,8 @@ fn a_cancel_beside_the_try<const SHIPS: bool>() {
     first.cancels(&its, &side, nr);
     let ends = first.hears(&place, 1);
     let has = match ends[..] {
-        [(OpNr(1), HowItEnds::Done(bytes))] => bytes,
-        [(OpNr(1), HowItEnds::Cancelled)] => 0,
+        [one] if one == done(1, 1) => 1,
+        [one] if one == ended(1, 0, Why::Cancelled) => 0,
         _ => panic!("how it ended: {ends:?}"),
     };
     let left = first.looks(&reader).bytes;
@@ -336,7 +339,11 @@ fn a_cancel_of_half_a_write<const SHIPS: bool>() {
     let nr = op.nr();
     first.begins(&its, &side, op).expect(GOES_ON);
     first.cancels(&its, &side, nr);
-    assert_eq!(first.hears(&place, 1), [done(1, PAGE)], "how much is in");
+    assert_eq!(
+        first.hears(&place, 1),
+        [ended(1, PAGE, Why::Cancelled)],
+        "how much is in"
+    );
     stage.over(1, its, (first, side, place, reader, writer))
 }
 /// Two reads of one byte each, and one byte comes. The first one has it, and the second one waits on until there is another.
@@ -435,8 +442,8 @@ fn the_last_handle_beside_the_try<const SHIPS: bool>() {
     drains::<SHIPS>();
     let all = reads_to_the_end(&first, &reader);
     let its_bytes = match first.hears(&place, 1)[..] {
-        [(OpNr(1), HowItEnds::Done(bytes))] => bytes,
-        [(OpNr(1), HowItEnds::Cancelled)] => 0,
+        [one] if one == done(1, 1) => 1,
+        [one] if one == ended(1, 0, Why::TheLastHandleHasGone) => 0,
         ref ends => panic!("how it ended: {ends:?}"),
     };
     let late = first.looks(&reader).bytes;
@@ -472,7 +479,7 @@ fn two_wait_as_the_last_handle_goes<const SHIPS: bool>() {
         "a row stays, and its side has gone"
     );
     let ends = first.hears(&place, 2);
-    let both = [1, 2].map(|nr| (OpNr(nr), HowItEnds::Cancelled));
+    let both = [1, 2].map(|nr| ended(nr, 0, Why::TheLastHandleHasGone));
     assert!(ends == both || ends.iter().rev().eq(&both), "{ends:?}");
     stage.over(1, its, (first, side, place, reader, writer))
 }
@@ -737,7 +744,7 @@ fn a_call_tries_and_the_thread_comes<const SHIPS: bool>() {
     let op = stage.op(&its, 2, bytes(2, 1), &place);
     first.begins(&its, &side, op).expect(GOES_ON);
     let ends = first.hears(&place, 2);
-    let both = [(OpNr(1), HowItEnds::Cancelled), done(2, 1)];
+    let both = [ended(1, 0, Why::Cancelled), done(2, 1)];
     assert!(ends == both || ends.iter().rev().eq(&both), "{ends:?}");
     stage.over(1, its, (first, side, place, reader))
 }

@@ -8,7 +8,9 @@ use super::*;
 use carrick_arch::{Pages, Rights, UserVa, VaRange};
 use carrick_kernel::{
     finishes,
-    operations::{AllOperations, Ends, Here, HowItEnds, NotBegun, OpNr, Operations, Pieces, Side},
+    operations::{
+        AllOperations, Ends, Here, HowItEnds, NotBegun, OpNr, Operations, Pieces, Side, Why,
+    },
     pipe::{self, Begins, Moved, Pipes, Reader, Writer},
 };
 use carrick_ladder::{
@@ -430,14 +432,10 @@ impl Works {
         self.reads(cx, &all, &scene, 2, UNTOUCHED + 1);
         hears(cx, &scene, &[]);
         writes(cx, &scene, b'a');
-        hears(cx, &scene, &[(1, HowItEnds::Done(1))]);
+        hears(cx, &scene, &[done(1, 1)]);
         assert_eq!(byte_at(cx, UNTOUCHED), b'a');
         writes(cx, &scene, b'b');
-        hears(
-            cx,
-            &scene,
-            &[(1, HowItEnds::Done(1)), (2, HowItEnds::Done(1))],
-        );
+        hears(cx, &scene, &[done(1, 1), done(2, 1)]);
         assert_eq!(byte_at(cx, UNTOUCHED + 1), b'b');
         cx.end_thread(WELL)
     }
@@ -452,10 +450,10 @@ impl Works {
         asks(cx, 1);
         hears(cx, &scene, &[]);
         writes(cx, &scene, b'a');
-        hears(cx, &scene, &[(1, HowItEnds::Done(0))]);
+        hears(cx, &scene, &[done(1, 0)]);
         // The byte is there, so this one is over at once. And then somebody takes it.
         asks(cx, 2);
-        let two = [1, 2].map(|nr| (nr, HowItEnds::Done(0)));
+        let two = [1, 2].map(|nr| done(nr, 0));
         hears(cx, &scene, &two);
         assert_eq!(takes(cx, &scene, 2), 1, "a read of nothing has taken it");
         asks(cx, 3);
@@ -463,7 +461,7 @@ impl Works {
         scene.closes_writes(&mut cx.at.lend());
         finishes::<Machine>(&mut cx.at.lend());
         let [one, two] = two;
-        hears(cx, &scene, &[one, two, (3, HowItEnds::NobodyIsThere)]);
+        hears(cx, &scene, &[one, two, ends(3, Why::NobodyIsThere)]);
         cx.end_thread(WELL)
     }
     /// The write of a byte, and whoever tries that is in the middle.
@@ -494,7 +492,7 @@ impl Works {
         assert_eq!(takes(cx, scene, PAGE), PAGE, "it was full");
         self.has_a_keeper(cx, scene, keeper);
         gives_turn(cx, TELLER);
-        hears(cx, &other, &[(0, HowItEnds::Cancelled)]);
+        hears(cx, &other, &[ends(0, Why::Cancelled)]);
         until(cx, |at| scene.writes.tries_now(at) == 1);
         begun.expect("one operation")
     }
@@ -511,7 +509,7 @@ impl Works {
         assert!(all.cancels(&mut cx.here(), &scene.writes, nr), "it's there");
         gives_turn(cx, KEEPER);
         // Its byte is in the pipe.
-        hears(cx, &scene, &[(1, HowItEnds::Done(1))]);
+        hears(cx, &scene, &[done(1, 1)]);
         assert_eq!(takes(cx, &scene, 2), 1, "a byte is lost, or there twice");
         assert!(!all.cancels(&mut cx.here(), &scene.writes, nr), "it's over");
         cx.end_thread(WELL)
@@ -525,7 +523,7 @@ impl Works {
         let is_closed = scene.reader.look(&mut cx.at).others_gone;
         assert!(!is_closed, "the end comes before the last bytes");
         gives_turn(cx, KEEPER);
-        hears(cx, &scene, &[(1, HowItEnds::Done(1))]);
+        hears(cx, &scene, &[done(1, 1)]);
         let is_closed = scene.reader.look(&mut cx.at).others_gone;
         assert!(is_closed, "the last handle has gone, and the side is open");
         assert_eq!(takes(cx, &scene, 2), 1, "the byte came before the end");
@@ -560,11 +558,7 @@ impl Works {
         while got < LONG + 1 {
             got += takes_to(cx, &scene, bytes_at(3 * PAGE + got, PAGE));
         }
-        hears(
-            cx,
-            &scene,
-            &[(1, HowItEnds::Done(LONG)), (2, HowItEnds::Done(1))],
-        );
+        hears(cx, &scene, &[done(1, LONG), done(2, 1)]);
         let ends = [0, LONG - 1, LONG].map(|n| byte_at(cx, 3 * PAGE + n));
         assert_eq!(ends, *b"abc", "one write is in the middle of another");
         cx.end_thread(WELL)
@@ -578,7 +572,7 @@ impl Works {
         until(cx, |at| scene.writes.tries_now(at) == 0);
         hears(cx, &scene, &[]);
         assert_eq!(takes(cx, &scene, PAGE), PAGE, "somebody else was faster");
-        hears(cx, &scene, &[(1, HowItEnds::Done(1))]);
+        hears(cx, &scene, &[done(1, 1)]);
         cx.end_thread(WELL)
     }
     /// It tells an end at that scene when this returns, and goes on with that until it's the [`TELLER`]'s turn.
@@ -610,7 +604,11 @@ impl Works {
         assert!(!all.has_a_row(&mut cx.at), "one that came too late stays");
         hears(cx, &scene, &[]);
         gives_turn(cx, TELLER);
-        let all = [0, 1, 2].map(|nr| (nr, HowItEnds::Cancelled));
+        let all = [
+            ends(0, Why::Cancelled),
+            ends(1, Why::TheLastHandleHasGone),
+            ends(2, Why::TheLastHandleHasGone),
+        ];
         hears(cx, &scene, &all);
         cx.end_thread(WELL)
     }
@@ -638,7 +636,7 @@ impl Works {
         let is_closed = scene.reader.look(&mut cx.at).others_gone;
         assert!(!is_closed, "the end comes before the last bytes");
         gives_turn(cx, KEEPER);
-        hears(cx, &scene, &[(1, HowItEnds::Done(1))]);
+        hears(cx, &scene, &[done(1, 1)]);
         assert!(scene.reader.look(&mut cx.at).others_gone, "both have gone");
         assert_eq!(takes(cx, &scene, 2), 1, "the byte came before the end");
         cx.end_thread(WELL)
@@ -680,7 +678,7 @@ impl Works {
         let all = self.its(cx);
         self.reads(cx, &all, &scene, 2, UNTOUCHED);
         writes(cx, &scene, b'a');
-        hears(cx, &scene, &[(2, HowItEnds::Done(1))]);
+        hears(cx, &scene, &[done(2, 1)]);
         cx.end_thread(WELL)
     }
     /// It ends by itself, and operations wait at two pipes.
@@ -768,7 +766,7 @@ impl Works {
             self.reads(cx, &all, &scene, 1, UNTOUCHED);
             scene.closes_reads(&mut cx.at.lend());
             finishes::<Machine>(&mut cx.at.lend());
-            hears(cx, &scene, &[(1, HowItEnds::Cancelled)]);
+            hears(cx, &scene, &[ends(1, Why::TheLastHandleHasGone)]);
             drop(scene);
             round_done();
             if n.is_multiple_of(100) {
@@ -804,6 +802,14 @@ fn gives_turn(cx: &mut Cx<'_, Machine>, to: u32) {
 fn waits_for(cx: &mut Cx<'_, Machine>, scene: &Scene, many: usize) {
     let done = (scene.port).wait(&mut cx.at, &cx.me, many, Until::default());
     assert!(done.is_ok(), "nobody ends it")
+}
+fn done(nr: u32, bytes: usize) -> (u32, HowItEnds) {
+    let why = Why::Done;
+    (nr, HowItEnds { bytes, why })
+}
+/// Nothing of it has moved.
+fn ends(nr: u32, why: Why) -> (u32, HowItEnds) {
+    (nr, HowItEnds { bytes: 0, why })
 }
 /// It waits until there are so many ends, and they are these.
 #[track_caller]
