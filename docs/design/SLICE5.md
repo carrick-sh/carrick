@@ -1001,7 +1001,7 @@ Its page comes with it. One of its changes is in the core:
 |---|---|---|---|
 | a | `alarm`, and `setitimer` and `getitimer` for `ITIMER_REAL` | 5.5's layer b, for a process that stands | `getitimer late`, `getitimer_again`, `alarmretval`, `waitrestart`, `preemptsigstorm`, and the programs that set an alarm so as not to hang. `getitimer alarm` also calls `rt_sigtimedwait`, so it waits for 5.4 |
 | b | `ITIMER_PROF`, `ITIMER_VIRTUAL` (`clock_nanosleep` by CPU time and `RLIMIT_CPU` leave this slice: #5692) | a page and a model of their own, `bells` | `getitimer`, `getitimer ends`, `getitimer exec`, `itimer`, `itimerprofidle`, `forks_under_a_timer` (`cpu_limit` and `clock_nanosleep threads` wait for #5692) |
-| c | `timerfd` on the monotonic clock (wall-clock timers leave this slice: #5692) | 5.6 for its marks, the file layer (#5439) | `pollevent`, `cut_short` (`timerfd_create` on the wall clock waits for #5692) |
+| c | `timerfd` on the monotonic clock (wall-clock timers leave this slice: #5692) | 5.6 for its marks, the file layer (#5439) | `timerfd_create`, `timerfd_create expires`, `pollevent`, `cut_short` (`timerfd_create wall` waits for #5692) |
 | d | `timer_create` and its family | 5.4, and 5.W for a time on the wall clock | nobody on this slice's list. `posixtimers`, `timersettimeabs` and `sigprofvdso` come later |
 
 **5.W isn't needed before layer c.** `ITIMER_REAL` goes by the counter, and no interval timer knows the wall clock. So 5.W keeps its own page, and what asks for it first is a futex wait with a wall time, not a timer.
