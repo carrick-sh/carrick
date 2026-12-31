@@ -124,7 +124,7 @@ mod memory;
 #[expect(dead_code, reason = "no scenario watches for a signal")]
 mod news;
 #[cfg(test)]
-mod operations;
+pub(crate) mod operations;
 #[cfg(test)]
 mod picks;
 #[cfg(test)]

@@ -8,7 +8,7 @@ carrick_wire::mistakes! {
     AChildGetsEverything => ["carrick-ladder a_child_has_its_parents_features"
         says "a child's gaps"];
     /// A child runs beside its parent in one memory, and both have the same other stack for their handlers.
-    AStackWithTwoOwners => ["carrick-ladder cases_that_run_already" says "clone-stack: not as on Linux"];
+    AStackWithTwoOwners => ["carrick-ladder cases_that_run_already_a_m" says "clone-stack: not as on Linux"];
     /// A process has ended, and its parent hears of that while the outputs are still open.
     AnEndLeavesFilesOpen => ["carrick-guest-linux calls::an_output_closes_with_its_last_descriptor"
         says "what the host hears"];

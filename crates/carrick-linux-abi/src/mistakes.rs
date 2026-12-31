@@ -179,7 +179,7 @@ carrick_wire::mistakes! {
     /// A program that nobody has said anything about finds a Linux without `rseq`.
     RseqIsOffAtFirst => [
         "carrick-linux-abi everything_is_on_unless_somebody_says_so" says "Rseq at first",
-        "carrick-ladder cases_that_run_already" says "rseq: not as on Linux"];
+        "carrick-ladder cases_that_run_already_n_z" says "rseq: not as on Linux"];
     /// A thread has a sequence and isn't in it, and is sent out of it all the same.
     SentBackOutsideIt => ["carrick-linux-abi a_thread_is_in_the_middle_or_not" says "at 0xfff, with 0x20 bytes from 0x1000 on"];
     /// `getrandom` gives random bytes of a kind that it doesn't know.
@@ -308,7 +308,7 @@ carrick_wire::mistakes! {
     /// `rt_sigreturn` accepts forbidden processor flags (`RFLAGS` bits on x86-64, privilege/DAIF bits in `pstate` on arm64).
     AFrameMaySetAnyFlag => [
         "carrick-linux-abi rt_sigreturn_filters_or_rejects_forbidden_flags" says "allowed forbidden",
-        "carrick-ladder cases_that_run_already" says "bad_frames: not as on Linux"];
+        "carrick-ladder cases_that_run_already_a_m" says "bad_frames: not as on Linux"];
     /// A frame may end just where the other stack does. x86-64 Linux says that it has no room there.
     AFrameMayFillItsStack => [
         "carrick-linux-abi x86_and_arm64_altstack_bounds_follow_each_cpu" says "it ends just where the stack does"];
@@ -321,44 +321,44 @@ carrick_wire::mistakes! {
     /// A frame says that its `ss` doesn't count, and `rt_sigreturn` refuses it for that one all the same.
     EverySsCounts => [
         "carrick-linux-abi an_x86_frame_may_be_loose" says "flags 0x3, cs 0x33 and ss 0x0",
-        "carrick-ladder cases_that_run_already" says "loose_frames: not as on Linux"] only_on "x86_64";
+        "carrick-ladder cases_that_run_already_a_m" says "loose_frames: not as on Linux"] only_on "x86_64";
     /// A frame says that its `ss` counts, and `rt_sigreturn` takes any.
     NoSsCounts => [
         "carrick-linux-abi an_x86_frame_may_be_loose" says "flags 0x7, cs 0x33 and ss 0x0",
-        "carrick-ladder cases_that_run_already" says "loose_frames: not as on Linux"] only_on "x86_64";
+        "carrick-ladder cases_that_run_already_a_m" says "loose_frames: not as on Linux"] only_on "x86_64";
     /// The privilege level in a frame's segments counts too, though Linux sets that itself.
     ASegmentsLevelCounts => [
         "carrick-linux-abi an_x86_frame_may_be_loose" says "flags 0x7, cs 0x33 and ss 0x28",
-        "carrick-ladder cases_that_run_already" says "loose_frames: not as on Linux"] only_on "x86_64";
+        "carrick-ladder cases_that_run_already_a_m" says "loose_frames: not as on Linux"] only_on "x86_64";
     /// The 512 bytes of `fxsave` have to lie at a multiple of 64, as whole registers do.
     ShortRegistersLieAsWholeOnes => [
         "carrick-linux-abi an_x86_frame_may_be_loose" says "short ones, 16 bytes behind",
-        "carrick-ladder cases_that_run_already" says "loose_frames: not as on Linux"] only_on "x86_64";
+        "carrick-ladder cases_that_run_already_a_m" says "loose_frames: not as on Linux"] only_on "x86_64";
     /// Whole registers may lie at a multiple of 16. The CPU wouldn't take them from there.
     WholeRegistersLieAnywhere => [
         "carrick-linux-abi an_x86_frame_may_be_loose" says "whole registers, 16 bytes behind",
-        "carrick-ladder cases_that_run_already" says "loose_frames: not as on Linux"] only_on "x86_64";
+        "carrick-ladder cases_that_run_already_a_m" says "loose_frames: not as on Linux"] only_on "x86_64";
     /// A handler has taken a kind of registers out of its frame, in the word that is the kernel's own. It comes back all the same.
     NobodyAsksWhichKinds => [
         "carrick-linux-abi an_x86_frame_says_which_kinds_come_back" says "xfeatures 0x0 and XSTATE_BV 0x0",
-        "carrick-ladder cases_that_run_already" says "kinds_in_frames: not as on Linux"] only_on "x86_64";
+        "carrick-ladder cases_that_run_already_a_m" says "kinds_in_frames: not as on Linux"] only_on "x86_64";
     /// A frame has no SSE, and its `MXCSR` comes back all the same.
     TheFramesMxcsrAlwaysCounts => [
         "carrick-linux-abi an_x86_frame_says_which_kinds_come_back" says "xfeatures 0x0 and XSTATE_BV 0x0",
-        "carrick-ladder cases_that_run_already" says "kinds_in_frames: not as on Linux"] only_on "x86_64";
+        "carrick-ladder cases_that_run_already_a_m" says "kinds_in_frames: not as on Linux"] only_on "x86_64";
     /// `rt_sigreturn` refuses a frame for a value of `MXCSR` that nobody would load.
     AnUnusedMxcsrIsRefused => [
         "carrick-linux-abi an_x86_frame_says_which_kinds_come_back" says "xfeatures 0x0 and an MXCSR that no CPU takes",
-        "carrick-ladder cases_that_run_already" says "kinds_in_frames: not as on Linux"] only_on "x86_64";
+        "carrick-ladder cases_that_run_already_a_m" says "kinds_in_frames: not as on Linux"] only_on "x86_64";
     /// A frame has no kind that needs `MXCSR`, and then its last mark is missing. So all of `fxsave` counts, and nobody has looked at that
     /// value. The program goes on without the bits that its CPU doesn't know, and on Linux it gets SIGSEGV.
     AnImpossibleMxcsrIsTaken => [
         "carrick-linux-abi an_x86_frame_says_which_kinds_come_back" says "without the last mark, and no CPU takes its MXCSR",
-        "carrick-ladder cases_that_run_already" says "kinds_in_frames: not as on Linux"] only_on "x86_64";
+        "carrick-ladder cases_that_run_already_a_m" says "kinds_in_frames: not as on Linux"] only_on "x86_64";
     /// A frame's registers have lost their end, so only the first 512 bytes count, and `rt_sigreturn` wants them where whole ones lie.
     RegistersWithoutAnEndAreWhole => [
         "carrick-linux-abi an_x86_frame_may_be_loose" says "some without an end, 16 bytes behind",
-        "carrick-ladder cases_that_run_already" says "loose_frames: not as on Linux"] only_on "x86_64";
+        "carrick-ladder cases_that_run_already_a_m" says "loose_frames: not as on Linux"] only_on "x86_64";
     /// A program may ask for groups with a negative room.
     LessThanNoRoomIsRoom => [
         "carrick-linux-abi how_much_room_there_is_for_groups" says "room for -1 groups",

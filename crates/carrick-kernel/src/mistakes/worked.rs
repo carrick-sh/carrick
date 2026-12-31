@@ -40,7 +40,7 @@ carrick_wire::mistakes! {
     /// Two processes have had their memory one after the other. Together they have had as much as both.
     PeaksAreAddedUp => [
         "carrick-guest-linux family::tests::whom_a_parent_has_waited_for_counts" says "a child and its own",
-        "carrick-ladder cases_that_run_already" says "getrusage-children: not as on Linux"];
+        "carrick-ladder cases_that_run_already_a_m" says "getrusage-children: not as on Linux"];
     /// A thread asks how long another one of its process has worked, and then that one asks itself. It hears of less.
     AThreadsSumGoesBack => ["carrick-kernel worked::tests::a_threads_sum_stays_too" says "a thread's sum went back"];
     /// A process has said what it has used, and its last thread still runs. Its clock goes on, and goes back once that thread has left.

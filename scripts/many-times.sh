@@ -24,7 +24,7 @@ for name in "${names[@]}"; do
     [[ $name =~ ^[A-Za-z0-9_-]+$ ]] || { echo "this is no name of a program: $name" >&2; exit 2; }
 done
 # The tests that take one case. Each program belongs to one of them.
-tests=("slice3 cases_that_run_already" "children programs_from_the_manuals" "children programs_that_only_need_children")
+tests=("slice3 cases_that_run_already_a_m" "slice3 cases_that_run_already_n_z" "children programs_from_the_manuals" "children programs_that_only_need_children")
 round_of() { CARRICK_ALONE=yes CARRICK_CASE=$1 cargo test --quiet --locked -p carrick-ladder --test "$2" -- --exact "$3"; }
 # A round of this case. The first one finds its test, and a file keeps it, because the bash of a Mac has no named arrays. Any other test
 # says that it has no such case, before it starts a machine.
