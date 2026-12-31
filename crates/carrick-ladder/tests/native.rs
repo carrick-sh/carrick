@@ -818,6 +818,9 @@ fn who_needs_a_container_and_why() {
         ("says something else without one", |why| {
             matches!(why, Container::Otherwise(_))
         }),
+        ("writes into its root folder", |why| {
+            matches!(why, Container::WithARootToWrite(_))
+        }),
         ("somebody else's program, in an image of theirs", |why| {
             matches!(why, Container::Official)
         }),
@@ -835,7 +838,7 @@ fn who_needs_a_container_and_why() {
     assert_eq!(names.len(), list.len(), "one of them is there twice");
     assert_eq!(
         words.lines().count(),
-        list.len() + 3,
+        list.len() + 4,
         "one of them is in no part:\n{words}"
     );
 }
@@ -922,6 +925,13 @@ fn without_a_container_a_program_finds_the_same() {
         let never = linux
             .run_without_a_container(&named("kills"), MOST)
             .expect_err("it signals process 1");
+        assert!(
+            never.to_string().contains("never runs without a container"),
+            "{never}"
+        );
+        let never = linux
+            .run_without_a_container(&named("copyup"), MOST)
+            .expect_err("its root would be a folder of the machine");
         assert!(
             never.to_string().contains("never runs without a container"),
             "{never}"

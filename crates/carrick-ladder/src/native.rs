@@ -1361,7 +1361,9 @@ impl Linux {
                     directly::REFUSED
                 ))
             }
-            Some(Container::Never(_) | Container::Official) => Ok(()),
+            Some(Container::Never(_) | Container::WithARootToWrite(_) | Container::Official) => {
+                Ok(())
+            }
             // If it's here only because it is otherwise as process 1, its two records say that already.
             Some(Container::Otherwise(_)) if !directly::shows_whether_it_needs_one(case) => Ok(()),
             Some(Container::Otherwise(why)) => {
@@ -1571,13 +1573,18 @@ impl Linux {
         match (way, needs) {
             (Way::InAContainer, _) => Ok(false),
             (Way::AsItNeeds, needs) => Ok(may && needs.is_none()),
-            (Way::WithoutAContainer, Some(needs @ (Container::Never(_) | Container::Official))) => {
-                Err(io::Error::other(format!(
-                    "{} never runs without a container: {}",
-                    case.name,
-                    needs.why()
-                )))
-            }
+            (
+                Way::WithoutAContainer,
+                Some(
+                    needs @ (Container::Never(_)
+                    | Container::WithARootToWrite(_)
+                    | Container::Official),
+                ),
+            ) => Err(io::Error::other(format!(
+                "{} never runs without a container: {}",
+                case.name,
+                needs.why()
+            ))),
             (Way::WithoutAContainer, None | Some(Container::Otherwise(_))) if may => Ok(true),
             (Way::WithoutAContainer, None | Some(Container::Otherwise(_))) => Err(
                 io::Error::other("only a machine of GitHub's runs programs without a container"),
@@ -1629,6 +1636,10 @@ impl Linux {
             .args(["create", "--name", start.name])
             .args(interactive)
             .args(&self.create);
+        if directly::may_write_its_root(case) {
+            // The last word counts, and the one before it is `--read-only`.
+            create.arg("--read-only=false");
+        }
         if let Some(ear) = start.ear {
             let to = directly::LISTENER;
             let ear = format!("type=bind,source={},target={to}", ear.display());
