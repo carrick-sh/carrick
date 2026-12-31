@@ -224,7 +224,14 @@ fn a_number_is_one_case_or_none() {
     }
     assert_eq!(
         cases(Verb::numbered),
-        ["1 Launch", "2 Kill", "3 Stop", "4 WallClock"]
+        [
+            "1 Launch",
+            "2 Kill",
+            "3 Stop",
+            "4 WallClock",
+            "5 Interrupt",
+            "6 Finish"
+        ]
     );
     assert_eq!(
         cases(How::numbered),

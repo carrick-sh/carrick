@@ -6939,7 +6939,7 @@ fn proc_all_rows_and_questions_matrix() {
 /// What waits of every signal that can wait, for the process and for its first thread, each with a value.
 fn fills_its_queues(at: &mut At<'_, Top>, by: &Member<Fake>, whose: &Member<Fake>) {
     let never = SignalSet::unstoppable().with(Signal::SIGCONT.into());
-    let info = SigInfo::sent(Signal::SIGUSR1, SigCode::USER, Pid::FIRST, Uid(0));
+    let info = SigInfo::sent(Signal::SIGUSR1, SigCode::USER, Some(Pid::FIRST), Uid(0));
     let value = signal::Brings::Said(info.said_with(None).expect("the rest is 0"));
     whose.signals.holds_back_only(at, Nth::FIRST, SignalSet::EVERY);
     for signal in Signal::all().filter(|signal| !never.has(*signal)) {

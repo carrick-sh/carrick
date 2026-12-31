@@ -601,7 +601,7 @@ fn queues(at: &mut At<'_, Top>, it: &OfProcess<Fake>, signal: Signal, to: To, fr
 }
 /// What a program says with a signal.
 fn a_value() -> Brings {
-    let info = SigInfo::sent(Signal::SIGUSR1, SigCode::USER, Pid::FIRST, carrick_linux_abi::Uid(0));
+    let info = SigInfo::sent(Signal::SIGUSR1, SigCode::USER, Some(Pid::FIRST), carrick_linux_abi::Uid(0));
     Brings::Said(info.said_with(None).expect("the rest is 0"))
 }
 /// Two may wait, and the third one hears that they are too many. Once one has been taken, there is a place again.
@@ -620,7 +620,7 @@ fn a_full_queue_says_so() {
             assert!(!sends(at, 4), "a third one waits beside two");
             it.holds_back_only(at, Nth::FIRST, SignalSet::EMPTY);
             let (first, _) = it.all.with(at, |all, _| all.takes(Nth::FIRST));
-            assert!(matches!(first, Next::Runs(Taken { info: TakenInfo::Sent { pid, .. }, .. }) if pid.get() == 2), "the first one comes first");
+            assert!(matches!(first, Next::Runs(Taken { info: TakenInfo::Sent { pid, .. }, .. }) if pid.map(Pid::get) == Some(2)), "the first one comes first");
             it.holds_back_only(at, Nth::FIRST, IT.into());
             let has_place = sends(at, 5);
             drop(it);

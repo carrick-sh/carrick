@@ -47,7 +47,9 @@ carrick_wire::mistakes! {
     /// SIGTSTP comes while SIGCONT waits, and then both wait.
     AStopKeepsTheContinue => ["carrick-guest-linux signal::state::tests::random_steps_do_what_linux_says" says "what waits after"];
     /// A signal from inside its container ends process 1.
-    ProcessOneDies => ["carrick-guest-linux signal::state::tests::random_steps_do_what_linux_says" says "what waits after"];
+    ProcessOneDies => [
+        "carrick-guest-linux signal::state::tests::random_steps_do_what_linux_says" says "what waits after",
+        "carrick-ladder a_program_without_a_handler_goes_on" says "what the program says next"];
     /// What waits for a parent also waits for the child that it makes.
     ChildInheritsWhatWaits => [
         "carrick-guest-linux signal::state::tests::random_steps_do_what_linux_says" says "what waits after",
@@ -107,6 +109,8 @@ carrick_wire::mistakes! {
     ChildrenEndUnheard => ["carrick-ladder a_handler_hears_of_a_childs_end" says "a handler for SIGCHLD"];
     /// A handler hears that process 1 has sent its signal with `kill`, whoever it was.
     EverybodyIsProcessOne => ["carrick-ladder cases_that_run_already" says "who_sent: not as on Linux"];
+    /// The embedder asks a program to end, and its handler hears that it was the program itself.
+    ItHasAskedItself => ["carrick-ladder a_program_is_asked" says "what the program says next"];
     /// `tgkill` and `tkill` say `SI_USER`, as `kill` does. So a C library takes its own signal for a stranger's.
     ATgkillIsAKill => ["carrick-ladder cases_that_run_already" says "who_sent: not as on Linux"];
     /// Two send the same signal while it's held back, or two children end. It comes once, and names the second one.

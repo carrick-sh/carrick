@@ -2184,6 +2184,18 @@ impl<S: Sys> Member<S> {
     ) -> Result<bool, signal::NotSent> {
         self.sends_as(at, whom, signal, to, Sender::Process(self.pid).into())
     }
+    /// Somebody outside of the container sends this process a signal.
+    pub(crate) fn is_asked(&self, at: &mut At<'_, Top>, signal: Signal) {
+        let from = if wrong!(ItHasAskedItself) {
+            Sender::Process(self.pid)
+        } else {
+            Sender::Outside
+        };
+        let (whom, to) = (Whom::One(self.pid), signal::To::Process);
+        let sent = self.sends_as(at, whom, Some(signal), to, from.into());
+        // It may have ended, and wait for its parent. That is as good.
+        must(sent.ok(), "neither SIGINT nor SIGTERM stops anybody");
+    }
     /// This one gets it, in the caller's hold of the family's lock.
     // In a function of its own, or its caller would have room for this too in a hold that goes through many processes.
     #[inline(never)]
@@ -4790,6 +4802,8 @@ mod planted {
 pub(crate) enum ThreadState {
     Running,
     Sleeping,
+    /// No signal ends its sleep *(record: `proc_asleep`)*.
+    SleepingDeep,
     Stopped,
     Zombie,
 }
@@ -4799,14 +4813,16 @@ impl ThreadState {
         match live {
             signal::LiveState::Stopped => ThreadState::Stopped,
             signal::LiveState::Sleeping => ThreadState::Sleeping,
+            signal::LiveState::SleepingDeep => ThreadState::SleepingDeep,
             signal::LiveState::Running => ThreadState::Running,
         }
     }
-    /// Bare: ASCII state letter (`R`, `S`, `T`, `Z`).
+    /// Bare: ASCII state letter (`R`, `S`, `D`, `T`, `Z`).
     pub(crate) const fn letter(self) -> u8 {
         match self {
             ThreadState::Running => b'R',
             ThreadState::Sleeping => b'S',
+            ThreadState::SleepingDeep => b'D',
             ThreadState::Stopped => b'T',
             ThreadState::Zombie => b'Z',
         }
