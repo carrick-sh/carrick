@@ -143,7 +143,7 @@ As in slice 2: an unwritten *case* of a call answers ENOSYS and counts as `Unkno
 
 **This slice's list is what `linux-tests.md` gives to it,** and ours. Its programs use calls that `DESIGN.md`'s table doesn't have, and each is small beside what is here anyway: `rt_sigsuspend`, `pause`, `rt_sigtimedwait`, `rt_sigqueueinfo`, `rt_tgsigqueueinfo`, `getitimer`, `timerfd_gettime`, `select`, `times`. `rt_sigsuspend`, `pause` and `rt_sigpending` are there.
 
-**What slice 4 left to this one:** `CLONE_PIDFD`, and the flags `CLONE_PARENT`, `CLONE_FS`, `CLONE_FILES` and `CLONE_SIGHAND` for a new *process* (#5247). `CLONE_FS` is there: `clone3signalflight` uses it, and `clone folder` asks for it. The other three come after this slice (#5694). Sleeping until a process has used so much CPU time goes with 5.8.
+**What slice 4 left to this one:** `CLONE_PIDFD`, and the flags `CLONE_PARENT`, `CLONE_FS`, `CLONE_FILES` and `CLONE_SIGHAND` for a new *process* (#5247). `CLONE_FS` is there: `clone3signalflight` uses it, and `clone folder` asks for it. The other three come after this slice (#5694). Sleeping until a process has used so much CPU time also leaves this slice (#5692).
 
 ### 3.4 How each wait is cut short
 
@@ -881,7 +881,7 @@ impl<P, S> Entry<P, S> {
 
 1. The records that are missing (section 7). A pipe's number of news, and its new wants.
 2. `lookout.rs`, with its model first. Only tests use it.
-3. `epoll_create1`, `epoll_ctl` and `epoll_wait`, with their old names and times. *(Built for pipes. Eventfds, sets in sets, `epoll_pwait2` and the other things come next, each by itself.)* *Tests:* `epolls.rs`, and the `epoll…` programs. *Planted:* `EachRoundHasItsOwnEnd`, `AHoleHidesWhatWasTold`, `AnEventIsLostByABadAddress`, `AClosedFileIsStillWatched`, `WhatIsExclusiveChanges`, `ALookAtASetHearsASignal`, `NobodyShowsASetsEntries`.
+3. `epoll_create1`, `epoll_ctl` and `epoll_wait`, with their old names and times. *(Built for pipes, with eventfds next. Sets in sets, `epoll_pwait2` and signal descriptors in a set leave this slice: #5693.)* *Tests:* `epolls.rs`, and the `epoll…` programs. *Planted:* `EachRoundHasItsOwnEnd`, `AHoleHidesWhatWasTold`, `AnEventIsLostByABadAddress`, `AClosedFileIsStillWatched`, `WhatIsExclusiveChanges`, `ALookAtASetHearsASignal`, `NobodyShowsASetsEntries`.
 4. *(Built.)* A place knows which queue it's in, so whoever leaves needs no walk to check that (#5557). *Test:* `whoever_leaves_looks_at_one`.
 5. *(Built, for the two sides of a pipe.)* **A gate that wakes in portions** (#5179, `gate/rounds.rs`): if all who wait only look, a hold looks at 64, and whoever changed the thing goes on with the next after it has opened the lock. If somebody else changes the thing meanwhile, that one takes over, and the first may go. *The page is in #5179.* A parent's sleepers hear of a stop in the same way (5.5), though they may also take something at that gate: an end. An end asks all of them in its own hold.
    - **No mark says where it goes on.** The gate counts its changes, and each place knows which one somebody has looked at it for. Those with an old number stand in front. Whoever was looked at and stays goes to the back.
@@ -1000,8 +1000,8 @@ Its page comes with it. One of its changes is in the core:
 | | Layer | Needs | Green with it |
 |---|---|---|---|
 | a | `alarm`, and `setitimer` and `getitimer` for `ITIMER_REAL` | 5.5's layer b, for a process that stands | `getitimer late`, `getitimer_again`, `alarmretval`, `waitrestart`, `preemptsigstorm`, and the programs that set an alarm so as not to hang. `getitimer alarm` also calls `rt_sigtimedwait`, so it waits for 5.4 |
-| b | `ITIMER_PROF`, `ITIMER_VIRTUAL`, `clock_nanosleep` by CPU time, `RLIMIT_CPU` | a page and a model of their own, `bells` | `getitimer`, `getitimer ends`, `getitimer exec`, `itimer`, `itimerprofidle`, `cpu_limit`, `clock_nanosleep threads`, `forks_under_a_timer` |
-| c | `timerfd` | 5.6 for its marks, the file layer (#5439), and 5.W for a time on the wall clock | `timerfd_create`, `pollevent` |
+| b | `ITIMER_PROF`, `ITIMER_VIRTUAL` (`clock_nanosleep` by CPU time and `RLIMIT_CPU` leave this slice: #5692) | a page and a model of their own, `bells` | `getitimer`, `getitimer ends`, `getitimer exec`, `itimer`, `itimerprofidle`, `forks_under_a_timer` (`cpu_limit` and `clock_nanosleep threads` wait for #5692) |
+| c | `timerfd` on the monotonic clock (wall-clock timers leave this slice: #5692) | 5.6 for its marks, the file layer (#5439) | `pollevent`, `cut_short` (`timerfd_create` on the wall clock waits for #5692) |
 | d | `timer_create` and its family | 5.4, and 5.W for a time on the wall clock | nobody on this slice's list. `posixtimers`, `timersettimeabs` and `sigprofvdso` come later |
 
 **5.W isn't needed before layer c.** `ITIMER_REAL` goes by the counter, and no interval timer knows the wall clock. So 5.W keeps its own page, and what asks for it first is a futex wait with a wall time, not a timer.
@@ -1106,7 +1106,7 @@ enum RealTimer {
 
 *Files:* `signalfd.rs`, `pidfd.rs` (new). Calls: `signalfd4`, `signalfd`, `pidfd_open`, `pidfd_send_signal`, and `CLONE_PIDFD` and `P_PIDFD` in the calls that are there. **Processes as descriptors come in one piece:** all four ways to get or use one.
 
-- **A signalfd is a mask, not a mailbox** (signalfd(2)). Who reads gets *its own* signals: a child that has inherited one reads the child's. An epoll set reports those of the thread that added it *(record: `signalfd`)*. So there are marks in two places: one gate for the thread's own signals, and one for those of the process. Each is made when somebody watches it first, and changes in the same hold as its set. Whoever polls a signalfd waits at both, and an epoll item has a node in each. So here an item has two nodes, and not the one of the sketch in 5.7. So a signal for the process changes one gate, once, and nobody goes through the threads. The gate lets go of those whose mask has the signal, 64 in one hold.
+- **A signalfd is a mask, not a mailbox** (signalfd(2)). Who reads gets *its own* signals: a child that has inherited one reads the child's. An epoll set reports those of the thread that added it *(record: `signalfd`; signal descriptors in a set leave this slice: #5693)*. So there are marks in two places: one gate for the thread's own signals, and one for those of the process. Each is made when somebody watches it first, and changes in the same hold as its set. Whoever polls a signalfd waits at both, and an epoll item has a node in each. So here an item has two nodes, and not the one of the sketch in 5.7. So a signal for the process changes one gate, once, and nobody goes through the threads. The gate lets go of those whose mask has the signal, 64 in one hold.
 - **It takes a signal as `rt_sigtimedwait` does,** so both are one function. Ignored signals come too, if they are held back *(record)*.
 - **A pidfd is an open file with a reference to the family's `Member`,** never a number. It's readable once the process has ended. Then a signal still answers 0. After somebody has waited for it, it's ESRCH *(record: `pidfd`)*, though the number may belong to somebody new. **This is what N9 wants for programs.**
 - **It closes at an `execve`.** Its `read` is EINVAL *(record)*.
