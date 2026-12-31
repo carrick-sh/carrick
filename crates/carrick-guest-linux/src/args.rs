@@ -21,10 +21,10 @@ use carrick_arch::{Arch, PAGE, Pages, UserVa};
 use carrick_kernel::{Cx, Kill};
 use carrick_linux_abi::{
     Asked, ByteCount, ChildNews, ChildStack, ChildTid, ChosenTid, ChosenTids, CloneRecord,
-    CloneRecordLen, Cpu, CpuMask, Errno, ExitCode, Fd, FdBits, FdRange, FromAnyArg, FromArg,
-    FutexNumber, Gives, InMemory, Iovec, Many, ParentTid, PollFd, Refusal, Rlimit, RseqArea,
-    RseqCpus, RseqPlace, SetForPselect, SigInfo, SignalSet, ToGroup, WaitKind, WaitidBounds,
-    WaitsFor, Word,
+    CloneRecordLen, Cpu, CpuMask, EpollRoom, Errno, Event, ExitCode, Fd, FdBits, FdRange,
+    FromAnyArg, FromArg, FutexNumber, Gives, InMemory, Iovec, Many, ParentTid, PollFd, Refusal,
+    Rlimit, RseqArea, RseqCpus, RseqPlace, SetForPselect, SigInfo, SignalSet, ToGroup, WaitKind,
+    WaitidBounds, WaitsFor, Word,
 };
 use carrick_mem::{AccessError, Array, Space, Sys, Transfer, UserRange};
 use carrick_sync::{At, Current, Top};
@@ -323,6 +323,38 @@ impl Argument<2> for PollList {
     type Read = PollList;
     fn read([at, count]: [Arg; 2]) -> PollList {
         PollList { at, count }
+    }
+}
+/// Where `epoll_wait` puts its events, and for how many a program has room.
+pub(crate) struct RoomForEvents<C> {
+    left: UserRange,
+    what: PhantomData<fn() -> C>,
+}
+impl<C: Cpu> RoomForEvents<C> {
+    /// The place of the next event. `None` if there is no more room.
+    pub(crate) fn next_place(&mut self) -> Option<UserRange> {
+        let (next, left) = self.left.split_at(size_of::<Event<C>>())?;
+        self.left = left;
+        Some(next)
+    }
+    /// The same room for a call that begins anew.
+    pub(crate) fn again(&self) -> Self {
+        let RoomForEvents { left, what } = *self;
+        RoomForEvents { left, what }
+    }
+}
+impl<C: Cpu> Argument<2> for RoomForEvents<C> {
+    /// Linux looks at how much room there is before it looks where. All of it together has to be an `int` too (record: `epoll-wait`, with 2^31 - 1
+    /// events).
+    type Read = Result<RoomForEvents<C>, Errno>;
+    fn read([at, room]: [Arg; 2]) -> Self::Read {
+        let events = u64::from(room.read::<EpollRoom>(Errno::EINVAL)?.count());
+        let len = events.saturating_mul(size_of::<Event<C>>() as u64);
+        if len > i32::MAX as u64 && !wrong!(RoomForAnyCountOfEvents) {
+            return Err(Errno::EINVAL);
+        }
+        let (left, what) = (at.range(len)?, PhantomData);
+        Ok(RoomForEvents { left, what })
     }
 }
 /// `dup3`'s two descriptors. The same one twice is EINVAL, even if there can't be such a descriptor: `dup3(-1, -1, 0)`

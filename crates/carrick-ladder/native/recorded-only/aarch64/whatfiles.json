@@ -1,7 +1,7 @@
 {
   "program": "whatfiles",
   "arch": "aarch64",
-  "program_sha256": "eb10001e8e9a65e68ca4ff2dc44bf7474ba117d3882e3ab862cc9df8a4277437",
+  "program_sha256": "07a6ee402fd6158f0598e50b55d6fc550e95e641b49bc5f626f15dc4f8bb46f8",
   "kernel": "7.0.0-1020-azure",
   "taken": {
     "runner_sha256": "6a3f817d8ba7c87438bde47a8915f997744db95e5e208c8daee6315a615c7ca9",
@@ -18,7 +18,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "ae96d986da18d47b807e7acf3ef33bab8411832738fbfb22a81129d7a8a3b2ef",
+    "by_sha256": "4f750964e0baf7601a5660d13d746b3e9d50f114969afdfbb64f450033c4ad14",
     "noticed": [
       56,
       57,

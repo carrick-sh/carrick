@@ -122,7 +122,7 @@ pub(crate) fn may_run_out<S: Sys>() -> Result<(), NoMemory> {
 
 /// Another one for each space, container, and new piece of shared memory. Nobody ever gets one that somebody had before, however long ago
 /// that was: at a billion in a second it would take 584 years.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Nr(pub(crate) u64);
 impl Nr {
     pub fn new<S: Sys>() -> Nr {
