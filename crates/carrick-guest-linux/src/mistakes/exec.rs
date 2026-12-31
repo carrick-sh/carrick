@@ -38,9 +38,6 @@ carrick_wire::mistakes! {
     /// The new program is all there, but for the few bytes that say whether it may leave a core file. The old one ends for them.
     NoMemoryForItsWordEndsTheOld => ["carrick-ladder memory_may_run_out_anywhere"
         says "becomes at Execve: nobody has said that this may come of it"];
-    /// A page of the old program has no memory while its strings are copied, and it hears ENOMEM, as if the new one had none.
-    TheOldOnesNeedIsRefused => ["carrick-guest-linux exec::tests::an_argument_goes_while_it_is_copied"
-        says "its page is there again, and has no memory"];
     /// The new program finds what the old one had in its vectors, in their control registers and in its thread pointer.
     OldVectorsStay => ["carrick-ladder what_a_new_program_finds" says "everything else is as at a start: no"];
     /// However many strings there are, all of them are counted before anybody else gets a turn or a kill is heard.

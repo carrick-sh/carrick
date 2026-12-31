@@ -1,0 +1,43 @@
+{
+  "program": "killreap",
+  "arch": "x86_64",
+  "program_sha256": "ba3b9b7a215dbd881ee0f5366ea3df229f0b6e4a584acca4930f09d33b7c08cc",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 90,
+  "stdout_sha256": "971282fae6fc7f0ad82dffa821634e13437212061e9ae8f1aa09f06eb6651bb9",
+  "stdout": "sigterm_reaped=true\nsigterm_wifsignaled=true\nsigkill_reaped=true\nsigkill_wifsignaled=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "ac1b2e75303e949db524cb625034aec12b909cce8f5e5ee8049c649b8331e16e",
+    "noticed": [
+      1,
+      7,
+      9,
+      10,
+      13,
+      57,
+      61,
+      62,
+      158
+    ],
+    "unnoticed": [
+      11,
+      12,
+      14,
+      34,
+      35,
+      131,
+      218
+    ]
+  }
+}

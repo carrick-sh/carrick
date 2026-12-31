@@ -1,0 +1,33 @@
+{
+  "program": "epoll_line",
+  "arch": "aarch64",
+  "program_sha256": "4b21f7d6d277f926af00de5eeb404e9bf7c03ca2e323c915d5ccaadcd6a90442",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 1264,
+  "stdout_sha256": "e3980adedb29dbe54b06c93e24b4d2f2923be98abf1957b6300b2875f4bed0ab",
+  "stdout": "five are ready, with room for two\n  it says 2\n      for 3\n      for 1\n  it says 2\n      for 5\n      for 2\n  it says 2\n      for 4\n      for 3\n  it says 2\n      for 1\n      for 5\n  somebody writes to the first one again\n  it says 5\n      for 2\n      for 4\n      for 3\n      for 1\n      for 5\n  once more 5\n      for 2\n      for 4\n      for 3\n      for 1\n      for 5\nthe same with EPOLLET\n  it says 2\n      for 3\n      for 1\n  it says 2\n      for 5\n      for 2\n  it says 1\n      for 4\n  it says 0\n  somebody writes to the first one again\n  it says 1\n      for 1\n  once more 0\nthe same with EPOLLONESHOT\n  it says 2\n      for 3\n      for 1\n  it says 2\n      for 5\n      for 2\n  it says 1\n      for 4\n  it says 0\n  somebody writes to the first one again\n  it says 0\n  once more 0\nfive are ready, with room for two, and somebody reads one that wasn't told yet\n  it says 2\n      for 3\n      for 1\n  5 has nothing any more 2\n      for 2\n      for 4\n  5 has something again 5\n      for 3\n      for 1\n      for 2\n      for 4\n      for 5\nEPOLL_CTL_MOD for one that is in line\n  for 2 0\n  it says 5\n      for 3\n      for 1\n      for 2\n      for 4\n      for 5\none is ready before it is added\n  it says 6\n      for 3\n      for 1\n      for 2\n      for 4\n      for 5\n      for 6\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "97b35fe0f9a7bb24c70b5a9f4b9d78d19bc3e22859512396d6ae28c9a2edf4f6",
+    "noticed": [
+      20,
+      21,
+      22,
+      57,
+      59,
+      63,
+      64
+    ],
+    "unnoticed": []
+  }
+}

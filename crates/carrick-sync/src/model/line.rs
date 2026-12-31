@@ -1,5 +1,5 @@
 //! A state that knows who waits for it, and the one place beside its queue. The memory that runs out needs both (#4980).
-use super::{platform::*, scenarios, stops};
+use super::{platform::*, rest::has_to_finish, scenarios, stops};
 use crate::*;
 use core::convert::Infallible;
 use std::sync::Arc;
@@ -20,6 +20,7 @@ scenarios! {
     even_a_last_word_ends = even_a_last_word_ends(), None;
     a_last_word_outlives_a_kill = a_last_word_outlives_a_kill(), None;
     killed_with_a_change = killed_with_a_change(), Some(3);
+    the_first_in_line_has_a_rest = the_first_in_line_has_a_rest(), Some(2);
     a_time_is_up_in_line_beside_a_frame = a_time_is_up_in_line_beside_a_frame(), Some(2);
 }
 stops! {
@@ -305,6 +306,35 @@ fn killed_with_a_change<const SHIPS: bool>() {
     assert!(join(forks).is_err(), "nothing came");
     join(other);
     assert_eq!(long(&row), 0, "somebody is still in line")
+}
+/// The first in line has the change of its memory, and something to finish. A frame comes at any moment, maybe between two parts. It gets that
+/// frame, goes on, and does the other part later. The second one gets the frame from the first.
+fn the_first_in_line_has_a_rest<const SHIPS: bool>() {
+    let (w, row) = (World::<SHIPS>::new(), gate(Row::default()));
+    let change = Arc::new(Mutex::<(), ChangeL, Loom<SHIPS>>::new(()));
+    let word = one_more::<SHIPS>();
+    let first = go!([w, row, change] {
+        let got = change.with_prompt(&mut top(), &w.me(0), |_, at| {
+            let done = has_to_finish::<SHIPS>(2);
+            let got = stands(&row, at, &w.me(0), Hears::EachKill);
+            let how_many = || done.load(std::sync::atomic::Ordering::Relaxed);
+            assert!(how_many() >= 1, "it slept before it had done a part");
+            finishes::<_, Loom<SHIPS>>(at);
+            assert_eq!(how_many(), 2, "how many parts are done");
+            got
+        });
+        frees(&row, 1);
+        got
+    });
+    beside(&row, &word, Want::Long(1));
+    let second = go!([w, row] stands(&row, &mut top(), &w.me(1), Hears::EachKill));
+    beside(&row, &word, Want::Long(2));
+    frees(&row, 1);
+    assert!(join(first).is_ok(), "nobody has killed it");
+    assert!(join(second).is_ok(), "nobody has killed it");
+    row.with(&mut top(), |row, _| {
+        assert_eq!((row.long, row.free), (0, 0), "in line, and free")
+    })
 }
 /// The first wants one frame, and the second two. The first is killed as one frame comes. Whoever says that it goes, the second is the first
 /// from then on, and has to go by what is on its way now.

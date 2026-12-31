@@ -1,0 +1,40 @@
+{
+  "program": "sigchld",
+  "arch": "x86_64",
+  "program_sha256": "7e68a10d3f2fe5c5ff37882602579b609bda0eb85fff1fe243ef1c9702a8ddbe",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 129,
+  "stdout_sha256": "b2c77587e565946ce94cd18b6e94e6fbc5ab28969722edce4b2fa22eec372cbc",
+  "stdout": "sigchld_handler_ran=true\nsigchld_reap_ok=true\nsigchld_ign_wait_rc=-1\nsigchld_ign_wait_errno=10\nsigchld_sequential_delivered=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "139fef023a1dd2dbb5c616ca2e46c94c1cc3d0faf49144563c79f0acefe61787",
+    "noticed": [
+      1,
+      7,
+      9,
+      10,
+      13,
+      57,
+      61,
+      158
+    ],
+    "unnoticed": [
+      11,
+      12,
+      14,
+      131,
+      218
+    ]
+  }
+}

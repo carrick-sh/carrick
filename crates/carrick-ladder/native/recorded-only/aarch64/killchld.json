@@ -1,0 +1,40 @@
+{
+  "program": "killchld",
+  "arch": "aarch64",
+  "program_sha256": "1cb2ce2296182f3b91956b8015a93aafeb287ebc3a2c7e4fa2514753486971dd",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 194,
+  "stdout_sha256": "639b646fc1651ad042e9a16eb85041c99cd413416c56deb6f942e2fafe9f9858",
+  "stdout": "child to parent SIGUSR1\n  sigsuspend ret -4\n  signal 10\n  code 0\n  pid_eq_child 1\nparent to child SIGUSR2 and SIGCHLD\n  sigsuspend chld ret -4\n  signal 17\n  code 1\n  pid_eq_child 1\n  not_self 1\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "e504f2c3f56918ac1ede5150de4b0ea9fa6f969c4a68ea0e1fb879f6ee643e7e",
+    "noticed": [
+      56,
+      57,
+      59,
+      63,
+      64,
+      124,
+      129,
+      133,
+      134,
+      135,
+      172,
+      173,
+      220,
+      260
+    ],
+    "unnoticed": []
+  }
+}

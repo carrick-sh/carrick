@@ -18,6 +18,7 @@ use carrick_ladder::{
     hosted::{File, linux_files, stop},
 };
 use carrick_linux_abi::{Aarch64, Features, FromAnyArg, Limit, Rlimit, X86_64, x86_64::*};
+use carrick_mem::Bytes;
 use carrick_wire::bytes_of;
 use std::{string::ToString, vec::Vec};
 
@@ -626,9 +627,9 @@ fn a_failed_open_leaves_no_number_behind() {
         fn load(
             &self,
             cx: &mut Cx<'_, Real<FakeCpu>>,
-            what: &Launch<Real<FakeCpu>>,
+            payload: &Bytes<Real<FakeCpu>>,
         ) -> Result<(), StartError> {
-            self.0.load(cx, what)
+            self.0.load(cx, payload)
         }
         fn syscall(&self, cx: &mut Cx<'_, Real<FakeCpu>>, imm: u16) {
             let is_open = cx.regs().number() == SYS_OPEN;

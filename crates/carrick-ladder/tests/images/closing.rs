@@ -44,6 +44,7 @@ const FOR_EVER: HangLimit = HangLimit::secs(120);
 const ALL: Stdio = Stdio::Captured { most: 4 << 20 };
 
 fn alone(test: impl FnOnce() + Send + 'static) {
+    LazyLock::force(&KERNEL);
     carrick_bare::alone(LIMIT, test)
 }
 fn machine(cpus: u32) -> Machine {
@@ -65,7 +66,6 @@ fn stop(machine: Machine) -> Counts {
         0,
         "calls that nobody has written"
     );
-    assert_eq!(count(Count::HandlerMissed), 0, "handlers that never ran");
     assert_eq!(Out::of(count), Some(Out::NOTHING), "what is left");
     counts
 }
@@ -288,10 +288,13 @@ fn a_loop_reads_all_of_a_pipeline() {
     alone(|| {
         for image in Official::ALL {
             let packed = packed(image);
-            // Thousands of lines. Alpine has only 500 files, so there it goes past all of them again and again.
+            // Thousands of lines, without `/proc` whose entries change with the processes in the pipeline.
+            // Alpine has only ~500 static files, so there it walks them seven times.
             let find = match image {
                 Official::Debian => "find /usr",
-                Official::Alpine => "find / / / / / /",
+                Official::Alpine => {
+                    "find /bin /etc /lib /sbin /usr /var /bin /etc /lib /sbin /usr /var /bin /etc /lib /sbin /usr /var /bin /etc /lib /sbin /usr /var /bin /etc /lib /sbin /usr /var /bin /etc /lib /sbin /usr /var /bin /etc /lib /sbin /usr /var"
+                }
             };
             for cpus in [1, 2] {
                 let machine = machine(cpus);
@@ -1154,8 +1157,9 @@ const SORTS_IN: u64 = 1 << 30;
 const SORTS: &str = "sort --parallel=4 -S 600M";
 /// The shell, `sort`, `sha256sum`, and three more threads of `sort`. If it got none, it would sort alone and say nothing.
 const A_SORT: u64 = 6;
-/// The control thread's.
-const KERNELS: u64 = 1;
+/// The kernel's own threads: the control thread (`Begin::Kernel`), the out-of-memory picker
+/// (`Begin::Picks`), and the cleanup thread for what is left over (`Begin::Rests`).
+const KERNELS: u64 = 3;
 /// Where `sort` gets its lines from.
 #[derive(Clone, Copy, Debug)]
 enum From {

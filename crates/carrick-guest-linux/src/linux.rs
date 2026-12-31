@@ -2,13 +2,17 @@
 use crate::{
     LinuxRegs,
     about::{self, About, OfTheMemory},
+    bell::Bell,
+    counter::Counters,
     descriptors::{Closing, OpenFile},
     door,
+    epoll::{self, Sets},
     family::{BEGINS, Families, Family, Goes, Member},
     farewell::{self, Leaves},
     files,
     futex::Futexes,
     launch, memory,
+    news::News,
     node::{Mounts, Node},
     paths,
     pipe::{self, Pipes},
@@ -19,39 +23,73 @@ use crate::{
 };
 use carrick_arch::{Arch, UserFault, UserRegs};
 use carrick_files::{MountError, Name, Writable};
-use carrick_kernel::*;
+use carrick_kernel::{lookout::Lookouts, *};
 use carrick_linux_abi::{Errno, Features, ItsMemory, LINUX, Payload, Signal, Status, ThreadName};
-use carrick_mem::{Pool, Pooled, Ref, Sys, TakeError, as_dyn};
+use carrick_mem::{Bytes, Pool, Pooled, Ref, Sys, TakeError, as_dyn};
 use carrick_sync::{Alerts, At, Drain, Top};
 use carrick_wire::{Doing, End, PersonalityName, StartError, must, wrong};
 use core::fmt::Write;
 
 /// For one kernel. `door` has its calls, and those that nobody has written yet answer ENOSYS.
 pub struct Linux<S: Sys> {
-    families: Families<S>,
+    /// They have a place of their own. With them in here, making one of these took too much of the stack.
+    families: &'static Families<S>,
     threads: Pool<LinuxThread<S>>,
     processes: Pool<LinuxProcess<S>>,
     pub(crate) files: Pool<OpenFile<S>>,
     mounts: Pool<Mounts<S>>,
+    stands: Pool<paths::Stand<S>>,
     procs: Pool<Proc<S>>,
     pub(crate) pipes: Pipes<S>,
+    /// Each shows its timer to the check of an idle machine: a file may belong to many processes.
+    pub(crate) bells: Pool<Bell<S>>,
+    pub(crate) news: Pool<News<S>>,
     futexes: Futexes<S>,
+    pub(crate) sets: Lookouts<Sets, S>,
+    pub(crate) counters: Counters<S>,
 }
 impl<S: Sys> Linux<S> {
+    /// On a stack frame of its own: its parts are there beside the whole of it, and [`Kinds::link`] has the whole once more.
+    ///
+    /// [`Kinds::link`]: carrick_kernel::Kinds::link
+    #[inline(never)]
     pub fn new(kinds: &Kinds<S>, at: &mut At<'_, Top>) -> Result<Self, TakeError> {
-        Ok(Linux::with(Futexes::new(kinds, at)?))
+        Ok(Linux::with(
+            Futexes::new(kinds, at)?,
+            Pool::listed::<S, _>(at)?,
+            epoll::all_sets(kinds, at)?,
+            Counters::new(kinds.rests()),
+            Self::keeps_families(kinds, at)?,
+        ))
     }
-    /// All but its futexes is there without memory.
-    fn with(futexes: Futexes<S>) -> Self {
+    fn keeps_families(
+        kinds: &Kinds<S>,
+        at: &mut At<'_, Top>,
+    ) -> Result<&'static Families<S>, TakeError> {
+        S::memory().keep(at, Families::new(kinds.rests()))
+    }
+    /// All but these is there without memory.
+    fn with(
+        futexes: Futexes<S>,
+        bells: Pool<Bell<S>>,
+        sets: Lookouts<Sets, S>,
+        counters: Counters<S>,
+        families: &'static Families<S>,
+    ) -> Self {
         Linux {
+            bells,
             futexes,
-            families: Families::new(),
+            sets,
+            counters,
+            families,
             threads: Pool::new::<S>(),
             processes: Pool::new::<S>(),
             files: Pool::new::<S>(),
             mounts: Pool::new::<S>(),
+            stands: Pool::new::<S>(),
             procs: Pool::new::<S>(),
             pipes: Pipes::default(),
+            news: Pool::new::<S>(),
         }
     }
 }
@@ -95,10 +133,7 @@ impl<S: Sys> LinuxThread<S> {
     }
     /// Its process's signals, bound to this thread.
     pub(crate) fn signals(&self) -> signal::ForThread<'_, S> {
-        signal::ForThread::new(
-            &self.process.family.member.signals,
-            self.family.called.nth(),
-        )
+        signal::ForThread::new(&self.process.family.member, self.family.called.nth())
     }
     /// What a child of this process starts with, which `member` will be in its family, and its first thread `family`. Whoever
     /// gives a part something that a fork doesn't just copy says here what becomes of it: its `clone` no longer builds then, or
@@ -148,7 +183,7 @@ impl<S: Sys> LinuxThread<S> {
             },
             files,
             pipe: pipe.clone(),
-            paths: paths.copy(at),
+            paths: paths.copy(at, &linux.stands, as_a.stands)?,
             memory: memory.clone(),
         };
         // Two that run beside each other can't have one other stack: sigaltstack(2).
@@ -263,7 +298,11 @@ where
         root: Node<S>,
         family: Ref<crate::family::Family<S>>,
     ) -> Result<Ref<Mounts<S>>, StartError> {
-        let proc_tree = Ref::new(at, &self.procs, Proc::new(family))?;
+        let proc_tree = Ref::new(
+            at,
+            &self.procs,
+            Proc::new(family, <S::A as Arch>::Regs::STOPPED_IN_A_CALL),
+        )?;
         let mut mounts = Mounts::new(root, Writable::No);
         let root_place = mounts.root();
         let proc_name = must(Name::new(b"proc").ok(), "proc is a valid name");
@@ -310,7 +349,7 @@ where
             },
             files: files::OfProcess::first(at, &self.files, &what.stdio)?,
             pipe: Default::default(),
-            paths: paths::OfProcess::new(mounts),
+            paths: paths::OfProcess::new(at, &self.stands, mounts)?,
             memory: Default::default(),
         };
         let family = process::OfThread::of_the_first(&process.family.member);
@@ -342,10 +381,10 @@ where
     pub(crate) fn thread_with_mounts(
         &'static self,
         at: &mut At<'_, Top>,
-        what: &Launch<S>,
+        payload: &Bytes<S>,
         mounts: Mounts<S>,
     ) -> Result<Ref<LinuxThread<S>>, StartError> {
-        let payload = Payload::read(&what.payload).ok_or(StartError::BadProgram)?;
+        let payload = Payload::read(payload).ok_or(StartError::BadProgram)?;
         let features = payload.first().features;
         let mounts = Ref::new(at, &self.mounts, mounts)?;
         let member = self.families.first(at)?;
@@ -353,9 +392,9 @@ where
             linux: self,
             features,
             family: process::OfProcess { member },
-            files: files::OfProcess::first(at, &self.files, &what.stdio)?,
+            files: files::OfProcess::first(at, &self.files, &[None, None, None])?,
             pipe: Default::default(),
-            paths: paths::OfProcess::new(mounts),
+            paths: paths::OfProcess::new(at, &self.stands, mounts)?,
             memory: Default::default(),
         };
         let family = process::OfThread::of_the_first(&process.family.member);
@@ -387,9 +426,16 @@ where
     ) -> Result<Roles<S>, StartError> {
         self.admit_inner(at, what).map(|(roles, _)| roles)
     }
-    /// Only threads wait for a pipe, and the kernel asks each of those by itself. No object of Linux's waits yet.
-    fn audit(&self, _: &mut AllIdle<'_, S>) -> Result<(), Finding> {
-        Ok(())
+    /// The kernel asks each thread by itself. An alarm is shown by its process. A timer that is a file waits without a thread, and so does an entry of a
+    /// set.
+    fn audit(&self, idle: &mut AllIdle<'_, S>) -> Result<(), Finding> {
+        if !wrong!(NobodyShowsABell) {
+            idle.each(&self.bells, |bell, idle| idle.look_at_a_timer(&bell.timer))?
+        }
+        if wrong!(NobodyShowsASetsEntries) {
+            return Ok(());
+        }
+        self.sets.audit(idle)
     }
 }
 
@@ -437,8 +483,8 @@ where
         let member = &self.process.family.member;
         member.runs_on(&mut cx.at, Forked { process, thread })
     }
-    fn load(&self, cx: &mut Cx<'_, S>, what: &Launch<S>) -> Result<(), StartError> {
-        let payload = Payload::read(&what.payload).ok_or(StartError::BadProgram)?;
+    fn load(&self, cx: &mut Cx<'_, S>, payload: &Bytes<S>) -> Result<(), StartError> {
+        let payload = Payload::read(payload).ok_or(StartError::BadProgram)?;
         let start = launch::begin(cx, self, &payload)?;
         *cx.regs() = UserRegs::start(start.pc, start.sp);
         Ok(())
@@ -448,14 +494,14 @@ where
         S::is_about(Doing::Call(cx.regs().number()));
         door::enter(cx, self)
     }
-    /// Each of these signals ends the program. A question to the CPU that Linux answers is none.
+    /// Each is a signal, which the thread takes at once. A question to the CPU that Linux answers is none.
     fn trouble(&self, cx: &mut Cx<'_, S>, t: Trouble) {
-        if let Trouble::Cpu(UserFault::ReadsId(asks)) = t
+        if let Trouble::Cpu(UserFault::ReadsId(asks), _) = t
             && cx.regs().hears(asks) == Heard::Answer
         {
             return;
         }
-        signal::by_mistake(cx, self, signal(t))
+        signal::by_mistake(cx, self, t)
     }
     fn attention(&self, cx: &mut Cx<'_, S>, bits: Alerts) {
         if bits.has(BEGINS) {
@@ -472,10 +518,10 @@ where
         let member = &self.process.family.member;
         let called = &self.family.called;
         // Whoever joins it goes on as soon as its farewell has been said. By then no signal may find it.
+        let takes_no_more =
+            |exiting: &mut Exiting<'_, S>| member.takes_no_more(&mut exiting.at(), called.nth());
         if !wrong!(WhoeverLeavesStillTakesSignals) {
-            member
-                .signals
-                .takes_no_more(&mut exiting.at(), called.nth())
+            takes_no_more(exiting)
         }
         // Whichever row it has to sort, it stops as soon as that one is done.
         let sorts = |exiting: &mut Exiting<'_, S>, row| {
@@ -504,6 +550,9 @@ where
             leaves_its_children(exiting)
         }
         farewell::says_farewell(self, &mut Leaves::ForGood(exiting));
+        if wrong!(WhoeverLeavesStillTakesSignals) {
+            takes_no_more(exiting)
+        }
         if !wrong!(TheNumberGoesFirst) {
             leaves_its_children(exiting)
         }
@@ -525,22 +574,6 @@ where
         self.signals().leave_only_fatal(at, thread);
     }
 }
-/// What Linux calls a mistake. On both CPUs `asks` makes each of them, in `carrick-ladder/tests/linux.rs`.
-fn signal(t: Trouble) -> Signal {
-    match t {
-        Trouble::Memory { .. } => Signal::SIGSEGV,
-        // mmap(2), "SIGBUS".
-        Trouble::PastTheEnd { .. } => Signal::SIGBUS,
-        Trouble::Cpu(fault) => match fault {
-            UserFault::Undefined | UserFault::ReadsId(_) => Signal::SIGILL,
-            UserFault::Breakpoint | UserFault::Step => Signal::SIGTRAP,
-            UserFault::Divide | UserFault::Float => Signal::SIGFPE,
-            UserFault::GeneralProtection | UserFault::OutOfReach { .. } => Signal::SIGSEGV,
-            UserFault::Stack | UserFault::Unaligned { .. } => Signal::SIGBUS,
-        },
-    }
-}
-
 /// Each family of calls has a part of its own, and `OfProcess` in its file says what that is.
 pub(crate) struct LinuxProcess<S: Sys> {
     pub(crate) linux: &'static Linux<S>,
@@ -592,21 +625,39 @@ impl<S: Sys> ProcessRole<S> for LinuxProcess<S> {
         // Whoever hears of its end may do something at once that others see. By then its files are closed for them too, the host
         // included. Without a parent nobody hears, and the kernel does this together with the rest.
         if somebody_hears && !wrong!(ClosesAfterTheStatus) {
-            drain_here::<S>(&mut last.at())
+            drain_here::<S>(&mut last.at());
+            // One of them may have had more entries in sets than go at once, or more who wait for it.
+            if !wrong!(TheStatusBeforeTheRest) {
+                last.finishes()
+            }
         }
         if !wrong!(StatusBeforeTheFiles) {
             leaves(last)
         }
     }
-    #[expect(clippy::todo, reason = "slice 5: signals")]
-    fn ask(&self, _: &mut At<'_, Top>, _: Ask) {
-        todo!("slice 5: SIGINT and SIGTERM")
+    /// As if somebody outside of its container had called `kill`. The program is process 1 there, so without a handler nothing happens:
+    /// pid_namespaces(7).
+    fn ask(&self, at: &mut At<'_, Top>, what: Ask) {
+        if wrong!(NobodyHearsWhoAsks) {
+            return;
+        }
+        self.family.member.is_asked(
+            at,
+            match what {
+                Ask::Interrupt => Signal::SIGINT,
+                Ask::Finish => Signal::SIGTERM,
+            },
+        )
     }
     fn oom_weight(&self) -> u8 {
         1
     }
-    fn audit(&self, _: &mut AllIdle<'_, S>) -> Result<(), Finding> {
-        Ok(())
+    /// Its alarm waits by itself, without a thread.
+    fn audit(&self, idle: &mut AllIdle<'_, S>) -> Result<(), Finding> {
+        if wrong!(NobodyShowsAnAlarm) {
+            return Ok(());
+        }
+        idle.look_at_a_timer(&self.family.member.timer)
     }
     fn describe(&self, out: &mut StallReport) {
         // A report that is full has no room to say so.

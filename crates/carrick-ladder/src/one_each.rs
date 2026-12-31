@@ -8,7 +8,7 @@ use carrick_arch::{Arch, CpuId, Gpa, Pages};
 pub use carrick_cpu_arm64::Arm64 as Cpu;
 #[cfg(all(target_os = "none", target_arch = "x86_64"))]
 pub use carrick_cpu_x86::X86 as Cpu;
-use carrick_mem::{Memory, Note, Sys};
+use carrick_mem::{Memory, STEPS_OF_A_LOOK, Sys};
 #[cfg(not(target_os = "none"))]
 use carrick_mem::{Pieces, PocketSize};
 use carrick_sync::{
@@ -59,6 +59,21 @@ pub enum Place {
 /// What a CPU does at a drain point. [`own_errands`] will do without a kernel.
 pub type Errands = fn(&mut At<'_, Drain>);
 
+/// See [`OneEach::before_it_left`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BeforeItLeft {
+    /// So often it looked at its CPU's drain list.
+    ///
+    /// Bare: a count.
+    pub looks: u64,
+    /// So many entries of anything it went through.
+    ///
+    /// Bare: a count of steps.
+    pub steps: u64,
+}
+/// What everybody does who has nothing to finish. One look as the last lock opens: is there anybody to queue? One for what it has let go. And
+/// one, by a check, that nobody was woken and forgotten.
+pub const NOTHING_TO_FINISH: BeforeItLeft = BeforeItLeft { looks: 3, steps: 0 };
 struct Then {
     place: Place,
     /// A closure, and how to call it.
@@ -79,6 +94,8 @@ struct OneCpu {
     depth: AtomicUsize,
     /// Entries of maps that this CPU has looked at.
     steps: AtomicU64,
+    /// The same for its looks at those who wait at a gate. They take their time in a hold, and are no steps to entries.
+    steps_of_looks: AtomicU64,
     /// The most of them in one hold of a spinlock.
     longest_hold: AtomicU64,
     /// How many spinlocks this CPU has taken.
@@ -88,6 +105,14 @@ struct OneCpu {
     /// What `steps` was when it last opened one, and the most of them from one such moment to the next.
     opened: AtomicU64,
     longest_way: AtomicU64,
+    /// What `steps` was at the end of its last pause, and the most of them from one pause to the next.
+    paused: AtomicU64,
+    longest_part: AtomicU64,
+    /// How often it has looked at its drain list, and that when it last opened a spinlock.
+    looks: AtomicU64,
+    looks_then: AtomicU64,
+    /// The last time that a thread left this CPU.
+    left: [AtomicU64; 2],
     #[cfg(not(target_os = "none"))]
     pocket: UnsafeCell<carrick_mem::Pocket<OneEach>>,
 }
@@ -116,11 +141,17 @@ static ALL: All = All {
             depth: AtomicUsize::new(0),
             counts: [const { AtomicU64::new(0) }; Count::ALL],
             steps: AtomicU64::new(0),
+            steps_of_looks: AtomicU64::new(0),
             longest_hold: AtomicU64::new(0),
             taken: AtomicU64::new(0),
             exclusive_touches: AtomicU64::new(0),
             opened: AtomicU64::new(0),
             longest_way: AtomicU64::new(0),
+            paused: AtomicU64::new(0),
+            longest_part: AtomicU64::new(0),
+            looks: AtomicU64::new(0),
+            looks_then: AtomicU64::new(0),
+            left: [const { AtomicU64::new(0) }; 2],
             #[cfg(not(target_os = "none"))]
             pocket: UnsafeCell::new(carrick_mem::Pocket::empty()),
         }
@@ -130,11 +161,29 @@ fn here() -> &'static OneCpu {
     &ALL.cpus[Cpu::cpu().id.0 as usize]
 }
 impl OneCpu {
+    fn all_steps(&self) -> u64 {
+        self.steps.load(Relaxed) + self.steps_of_looks.load(Relaxed)
+    }
     /// It opens a spinlock, or somebody has a look at it in between.
     fn opens(&self) {
-        let steps = self.steps.load(Relaxed);
+        let steps = self.all_steps();
         let before = self.opened.swap(steps, Relaxed);
         self.longest_way.fetch_max(steps - before, Relaxed);
+        self.looks_then.store(self.looks.load(Relaxed), Relaxed)
+    }
+    /// It pauses, or somebody has a look at it in between.
+    fn pauses(&self) {
+        let steps = self.all_steps();
+        let before = self.paused.swap(steps, Relaxed);
+        self.longest_part.fetch_max(steps - before, Relaxed);
+    }
+    /// Its thread leaves it, and has done everything that comes before that.
+    fn is_left(&self) {
+        let [looks, steps] = &self.left;
+        let since = |now: u64, then: &AtomicU64| now - then.load(Relaxed);
+        let now = self.looks.load(Relaxed);
+        looks.store(since(now, &self.looks_then), Relaxed);
+        steps.store(since(self.all_steps(), &self.opened), Relaxed)
     }
 }
 impl OneEach {
@@ -273,11 +322,27 @@ impl OneEach {
     /// Bare: a count of steps.
     pub fn longest_way<R>(body: impl FnOnce() -> R) -> (R, u64) {
         let here = here();
-        here.opened.store(here.steps.load(Relaxed), Relaxed);
+        here.opened.store(here.all_steps(), Relaxed);
         here.longest_way.store(0, Relaxed);
         let done = body();
         here.opens();
         (done, here.longest_way.load(Relaxed))
+    }
+    /// The same from one pause to the next, with what comes before the first and after the last.
+    ///
+    /// Bare: a count of steps.
+    pub fn longest_part<R>(body: impl FnOnce() -> R) -> (R, u64) {
+        let here = here();
+        here.paused.store(here.all_steps(), Relaxed);
+        here.longest_part.store(0, Relaxed);
+        let done = body();
+        here.pauses();
+        (done, here.longest_part.load(Relaxed))
+    }
+    /// What a thread did between its last spinlock and the moment when it left this CPU, the last time that one did.
+    pub fn before_it_left() -> BeforeItLeft {
+        let [looks, steps] = here().left.each_ref().map(|one| one.load(Relaxed));
+        BeforeItLeft { looks, steps }
     }
     /// How many spinlocks this CPU takes while it does `body`, those inside another one too. At each of them another CPU may have to
     /// wait for this one.
@@ -360,13 +425,14 @@ impl Sys for OneEach {
     /// Each CPU has one thread, so nobody waits for it.
     fn pauses(at: &mut At<'_, ChangeL>) {
         errands(&mut at.lend());
+        here().pauses();
         OneEach::here_is(Place::Pauses)
     }
-    fn with_me<R>(f: impl FnOnce(&Current<'_, OneEach>, Option<&Note<OneEach>>) -> R) -> Option<R> {
+    fn with_me<R>(f: impl FnOnce(&Current<'_, OneEach>) -> R) -> Option<R> {
         // SAFETY: `runs` got it from this CPU's thread, for ever.
         let word: &'static _ = unsafe { here().word.load(Relaxed).as_ref()? };
         // SAFETY: the same thread is running.
-        Some(f(&unsafe { Current::new(word) }, None))
+        Some(f(&unsafe { Current::new(word) }))
     }
     #[cfg(not(target_os = "none"))]
     fn may_allocate() -> bool {
@@ -417,6 +483,7 @@ unsafe impl Platform for OneEach {
         at: &mut At<'_, H>,
         park: impl FnOnce() -> bool,
     ) {
+        here().is_left();
         OneEach::here_is(Place::HasToWait);
         OneEach::here_is(Place::FallsAsleep);
         errands(&mut at.lend());
@@ -455,7 +522,9 @@ unsafe impl Platform for OneEach {
         if carrick_wire::wrong!(TheListIsTheThreads) {
             return crate::fake_cpu::OF_THIS_THREAD.with(f);
         }
-        f(&here().list)
+        let here = here();
+        here.looks.store(here.looks.load(Relaxed) + 1, Relaxed);
+        f(&here.list)
     }
     fn clock() -> &'static Timers<OneEach> {
         // SAFETY: `enter` made it.
@@ -464,10 +533,17 @@ unsafe impl Platform for OneEach {
     fn time_was_set(_: &Timers<OneEach>, _: AlarmIs) {
         unreachable!("nobody waits for a time here, and nobody would set the alarm")
     }
+    fn pauses_in_a_wait(at: &mut At<'_, ChangeL>) {
+        <OneEach as Sys>::pauses(&mut at.lend())
+    }
     fn try_again(tries: u32) -> bool {
         OneEach::here_is(Place::HasToWait);
         spin_loop();
         tries < 100
+    }
+    fn looks_at_one() {
+        let steps = &here().steps_of_looks;
+        steps.store(steps.load(Relaxed) + u64::from(STEPS_OF_A_LOOK), Relaxed)
     }
 }
 /// Lets the thread run, and only then looks for its CPU. By that time the seat holds something else.
@@ -492,7 +568,7 @@ impl RawLock for OwnLock {
         OwnLock(SpinLock::new())
     }
     unsafe fn hold<R>(&self, f: impl FnOnce() -> R) -> R {
-        let steps = || here().steps.load(Relaxed);
+        let steps = || here().all_steps();
         // SAFETY: the caller's.
         let done = unsafe {
             self.0.hold_with(

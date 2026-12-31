@@ -18,7 +18,7 @@ use carrick_ladder::{
     programs::{
         Case, Did, Form, ON_ONE, TargetArch, does_without, findings, named, slice_2, unfinished,
     },
-    run::{ANSWERS, digest, launch, launch_case_once, until, within},
+    run::{ANSWERS, beside_the_code, digest, launch, launch_case_once, until, within},
     soft_arm64::too_slow_here,
 };
 use carrick_wire::Count;
@@ -44,11 +44,15 @@ const LIMIT: HangLimit = HangLimit::secs(7_200);
 /// How often somebody looks whether a program has asked for what isn't there.
 const LOOKS: Duration = Duration::from_millis(20);
 
+fn alone(limit: HangLimit, test: impl FnOnce() + Send + 'static) {
+    LazyLock::force(&KERNEL);
+    carrick_bare::alone(limit, test)
+}
+
 /// All of them, one after the other.
 fn all_did(form: Form) -> Vec<(&'static str, Did)> {
     let (tell, all) = channel();
-    carrick_bare::alone(LIMIT, move || {
-        LazyLock::force(&KERNEL);
+    alone(LIMIT, move || {
         let (begin, mut ran, mut longest) = (Instant::now(), 0, (Duration::ZERO, ""));
         for &case in slice_2(host()).filter(|case| !too_slow_here(case)) {
             let since = Instant::now();
@@ -85,7 +89,9 @@ fn does(case: &Case) -> Result<Did, String> {
     // In `init` and `kills` a child computes for ever, and there are no time slices yet. So on one CPU process 1 would never get a
     // turn again. `thousand` needs 84 MiB.
     let cpus = if ON_ONE.contains(&case.name) { 1 } else { 2 };
-    let machine = Machine::builder(kernel).cpus(cpus).memory(memory_for(case));
+    let machine = Machine::builder(kernel)
+        .cpus(cpus)
+        .memory(beside_the_code(memory_for(case)));
     let machine = machine.start(AT_ALL.time()).map_err(says)?;
     let running = machine.run(launch_case_once(case)).map_err(says)?;
     let without = does_without(case, host());
@@ -118,9 +124,9 @@ fn does(case: &Case) -> Result<Did, String> {
     compare_run(&linux, &linux.kernel, &did).map_err(says)?;
     Ok(Did::TheSame)
 }
-/// Calls that aren't written, and handlers that should have run.
+/// Calls that aren't written.
 fn gaps(count: impl Fn(Count) -> u64) -> u64 {
-    count(Count::UnknownCall) + count(Count::HandlerMissed)
+    count(Count::UnknownCall)
 }
 fn says(why: impl Debug) -> String {
     format!("{why:?}")
@@ -160,7 +166,7 @@ fn watches(
 /// over, because it calls for ever.
 #[test]
 fn whoever_gets_on_has_its_time() {
-    carrick_bare::alone(HangLimit::secs(120), || {
+    alone(HangLimit::secs(120), || {
         let machine = Machine::builder(System::from_kernel_file(KERNEL.clone()));
         let machine = machine.start(AT_ALL.time()).expect("a machine");
         // It writes for ever, and nobody keeps it.

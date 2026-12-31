@@ -1,8 +1,8 @@
 //! A CPU's loose ends.
 #![deny(clippy::todo)]
-use crate::ThisCpu;
+use crate::{ThisCpu, sched::Where};
 use carrick_mem::Sys;
-use carrick_sync::{At, Drain, Level};
+use carrick_sync::{At, ChangeL, Drain, Level};
 use carrick_wire::wrong;
 
 /// Replies, granted objects and dead objects, until there are none, and then one doorbell for all that
@@ -43,12 +43,24 @@ pub(crate) fn drain_quietly<S: Sys>(at: &mut At<'_, Drain>) {
         }
     }
 }
+/// [`carrick_sync::finishes`], for a thread that doesn't sleep now: its call goes back, or it leaves for good.
+///
+/// There is always a thread that can do it. What ends in parts is held by threads alone: an open file has its counts in the tables of
+/// processes and in calls, and none in an errand or an interrupt.
+pub fn finishes<S: Sys>(at: &mut At<'_, ChangeL>) {
+    if wrong!(AKilledThreadLeavesItsRest)
+        && S::with_me(|me| me.word().alive().is_err()) == Some(true)
+    {
+        return;
+    }
+    carrick_sync::finishes::<_, S>(at)
+}
 /// In the middle of something long: does what others want of this CPU, and looks at its clock.
 pub(crate) fn catch_up<S: Sys>(at: &mut At<'_, impl Level>) {
     if wrong!(LongLoopMissesTheAlarm) {
         drain_here::<S>(&mut at.lend())
     } else if !wrong!(LongLoopKeepsErrands) {
         let (cpu, mut at) = ThisCpu::<S>::here(at);
-        cpu.catch_up(&mut at);
+        cpu.catch_up(&mut at, Where::InTheKernel);
     }
 }

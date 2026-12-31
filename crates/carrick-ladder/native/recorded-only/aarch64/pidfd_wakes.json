@@ -1,0 +1,42 @@
+{
+  "program": "pidfd_wakes",
+  "arch": "aarch64",
+  "program_sha256": "4b9c8e135ca904602dc2595a1605b8fa014f0a348998890d235730debe1537e9",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 415,
+  "stdout_sha256": "9b8812f5f49f4d7b0f9cd430e5d198c7fc238bf7f31000666c2afbbe3079568a",
+  "stdout": "two sleep in poll. One asks for POLLIN, and one for nothing\n  it has ended. The first one says 1\n    the other one sleeps on 1\n    poll 1\n  its parent waits for it 3\n    the other one says 16\n    poll 17\nits parent ignores SIGCHLD\n  whoever asks for nothing hears 16\n    poll 17\n    a signal -3\na thread that isn't the first\n  without PIDFD_THREAD -2\n  with it, poll 0\n  it has ended 16\n    poll 17\n    a signal -3\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "e80cf8de6e6d1f26114e69edb3c2889cdcaa9d0b1962f8f6b1a7393717f6a30e",
+    "noticed": [
+      56,
+      57,
+      59,
+      63,
+      64,
+      73,
+      95,
+      98,
+      124,
+      134,
+      172,
+      220,
+      222,
+      260,
+      424,
+      434
+    ],
+    "unnoticed": []
+  }
+}

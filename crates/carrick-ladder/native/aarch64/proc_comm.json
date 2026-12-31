@@ -1,0 +1,39 @@
+{
+  "program": "proc_comm",
+  "arch": "aarch64",
+  "program_sha256": "1b82f2bd6208168a90f53cf3b1de177ed17cd83c390512225c12660348a4791b",
+  "kernel": "7.0.0-1020-azure",
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 1558,
+  "stdout_sha256": "87c55302fafaf0f5ecec7d72a4d84dc1d1f101e9f8c6b3cbcfe79c867c2cf642",
+  "stdout": "self /proc/self/comm\n  mode 33188\n  size 0\n  first len 10\n  first text comm_init\n  second read 0\n  lseek 0 0\n  after lseek len 10\n  prctl truncated len 16\n  prctl truncated text 0123456789abcde (nl)\nwrite /proc/self/comm\n  write nl 13\n  after nl len 14\n  after nl text written_self\n (nl)\n  prctl after nl written_self\n\n  write no-nl 10\n  after no-nl len 11\n  after no-nl text no_newline (nl)\n  write long 22\n  after long len 16\n  after long text 0123456789abcde (nl)\n  write empty 0\n  after empty len 1\n  after empty text  (nl)\nwritev /proc/self/comm\n  writev one+two 6\n  after one+two len 4\n  after one+two text two (nl)\n  writev zero-len 0\n  after zero-len len 4\n  after zero-len text two (nl)\n  writev empty 0\n  after empty list len 4\n  after empty list text two (nl)\nwrite /proc/self/comm at page edge\n  write 100 at -15 100\n  write 100 at -14 -14\n  after edge15 len 16\n  after edge15 text fifteen_bytes15 (nl)\nsibling thread comm\n  leader len 12\n  leader text leader_comm (nl)\n  task/tid len 8\n  task/tid text sib_one (nl)\n  /proc/tid len 8\n  /proc/tid text sib_one (nl)\n  write task/tid 8\n  task/tid after len 9\n  task/tid after text sib_two\n (nl)\n  leader after len 12\n  leader after text leader_comm (nl)\n  after exit open -2\nchild process comm\n  living len 11\n  living text child_comm (nl)\n  write child -22\n  after write len 11\n  after write text child_comm (nl)\n  zombie len 11\n  zombie text child_comm (nl)\n  after reap open -2\nexited leader comm write\n  write dead leader 12\n  dead leader after len 13\n  dead leader after text still_named\n (nl)\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "819e3b113586b9c366b69ab83a073b229965073cf2a0e5b75c1ad879e24b2d90",
+    "noticed": [
+      56,
+      57,
+      59,
+      62,
+      63,
+      64,
+      66,
+      80,
+      124,
+      167,
+      172,
+      178,
+      215,
+      220,
+      222,
+      226,
+      260
+    ],
+    "unnoticed": []
+  }
+}

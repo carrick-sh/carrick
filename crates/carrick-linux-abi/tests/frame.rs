@@ -1,11 +1,11 @@
 //! Unit and adversarial tests for x86-64 and arm64 signal frame construction and `rt_sigreturn` validation.
 //!
 //! Pure bytes and numbers, so every test runs for BOTH CPUs on any host and under Miri.
-use carrick_arch::{PAGE, UserVa};
+use carrick_arch::{Cause, PAGE, UserVa};
 use carrick_linux_abi::{
-    Aarch64, AltstackBounds, BadFrame, ChosenStack, Cpu, FrameBuf, FrameView, HandlerEntry, Pid,
-    RegVal, SigCode, SigInfo, SigStack, SigStackFlag, SigStackFlags, Signal, SignalSet,
-    StackChoice, Uid, Word, X86_64, choose_stack, frame,
+    Aarch64, AltstackBounds, BadFrame, ChosenStack, Cpu, FrameBuf, FrameView, HandlerEntry,
+    LastFault, Pid, RegVal, SigCode, SigInfo, SigStack, SigStackFlag, SigStackFlags, Signal,
+    SignalSet, StackChoice, Uid, Word, X86_64, choose_stack, frame,
 };
 use carrick_wire::{
     Cursor, Writer,
@@ -220,7 +220,7 @@ fn x86_frame_round_trip_and_modifications() {
     let regs = sample_x86_regs();
     let xs = sample_xsave();
     let mask = SignalSet::from(Signal::SIGUSR2);
-    let info = SigInfo::sent(Signal::SIGUSR1, SigCode::TKILL, Pid::FIRST, Uid(0));
+    let info = SigInfo::sent(Signal::SIGUSR1, SigCode::TKILL, Some(Pid::FIRST), Uid(0));
     let chosen = choose_stack(regs.rsp.word(), SigStack::NONE, StackChoice::Current).unwrap();
     let places = frame::x86_64::frame_below(chosen).unwrap();
 
@@ -235,6 +235,7 @@ fn x86_frame_round_trip_and_modifications() {
             stack: SigStack::NONE,
             mask,
             info: &info,
+            fault: LastFault::NONE,
             vectors: &xs,
         },
     ));
@@ -347,6 +348,7 @@ fn arm64_frame_round_trip_and_esr() {
             stack: SigStack::NONE,
             mask,
             info: &info,
+            fault: LastFault::NONE,
             vectors: &vecs,
             fpcr,
             fpsr,
@@ -399,7 +401,8 @@ fn arm64_frame_lies_in_two_pieces() {
         regs: &regs,
         stack: SigStack::NONE,
         mask: SignalSet::from(Signal::SIGUSR2),
-        info: &SigInfo::sent(Signal::SIGUSR1, SigCode::TKILL, Pid::FIRST, Uid(0)),
+        info: &SigInfo::sent(Signal::SIGUSR1, SigCode::TKILL, Some(Pid::FIRST), Uid(0)),
+        fault: LastFault::NONE,
         vectors: &vecs,
         fpcr: RegVal::new(0x00c0_0000),
         fpsr: RegVal::new(0x0000_001f),
@@ -491,6 +494,7 @@ fn rt_sigreturn_filters_or_rejects_forbidden_flags() {
             stack: SigStack::NONE,
             mask: SignalSet::EMPTY,
             info: &SigInfo::EMPTY,
+            fault: LastFault::NONE,
             vectors: &vecs,
             fpcr: RegVal::ZERO,
             fpsr: RegVal::ZERO,
@@ -543,6 +547,7 @@ fn an_x86_frame_may_be_loose() {
             stack: SigStack::NONE,
             mask: SignalSet::EMPTY,
             info: &SigInfo::EMPTY,
+            fault: LastFault::NONE,
             vectors: &xs,
         },
     ));
@@ -638,6 +643,7 @@ fn an_x86_frame_says_which_kinds_come_back() {
             stack: SigStack::NONE,
             mask: SignalSet::EMPTY,
             info: &SigInfo::EMPTY,
+            fault: LastFault::NONE,
             vectors: &xs,
         },
     ));
@@ -716,6 +722,7 @@ fn forged_x86_and_arm64_frames_are_rejected() {
             stack: SigStack::NONE,
             mask: SignalSet::EMPTY,
             info: &SigInfo::EMPTY,
+            fault: LastFault::NONE,
             vectors: &xs,
         },
     ));
@@ -731,13 +738,21 @@ fn forged_x86_and_arm64_frames_are_rejected() {
             Err(BadFrame::BadSegment)
         );
     }
-    // Non-canonical and kernel RIP.
-    for bad_rip in [1u64 << 62, 0xffff_ffff_8000_0000] {
+    // No CPU goes to an address in neither half. It goes to one in the kernel's, and hears there that it may not.
+    let as_it_was = frame::x86_64::validate_ucontext(FrameView::new(base_uc));
+    for (rip, want) in [
+        (1u64 << 62, Err(BadFrame::BadPc)),
+        (1 << 47, Err(BadFrame::BadPc)),
+        (0xffff_8000_0000_0000, as_it_was),
+        ((1 << 47) - 1, as_it_was),
+        (0xffff_ffff_fff0_0000, as_it_was),
+    ] {
         let mut uc = base_uc.to_vec();
-        write_u64_at(&mut uc, 168, bad_rip);
+        write_u64_at(&mut uc, 168, rip);
         assert_eq!(
             frame::x86_64::validate_ucontext(FrameView::new(&uc)),
-            Err(BadFrame::BadPc)
+            want,
+            "the program goes to {rip:#x}"
         );
     }
     // Bad fpstate pointer: unaligned, kernel, non-canonical.
@@ -809,19 +824,21 @@ fn forged_x86_and_arm64_frames_are_rejected() {
             stack: SigStack::NONE,
             mask: SignalSet::EMPTY,
             info: &SigInfo::EMPTY,
+            fault: LastFault::NONE,
             vectors: &avecs,
             fpcr: RegVal::ZERO,
             fpsr: RegVal::ZERO,
         },
     ));
     let abase = &abuf[128..128 + frame::aarch64::UCONTEXT_LEN];
-    // Kernel PC.
+    // It goes to the kernel's half, and hears there that it may not.
     {
         let mut uc = abase.to_vec();
         write_u64_at(&mut uc, 440, 0xffff_ffff_fff0_0000);
         assert_eq!(
             frame::aarch64::validate_ucontext(FrameView::new(&uc)),
-            Err((BadFrame::BadPc, aregs.sp.word()))
+            frame::aarch64::validate_ucontext(FrameView::new(abase)),
+            "a program on arm64 goes to the kernel's half"
         );
     }
     // Missing FPSIMD.
@@ -1045,5 +1062,85 @@ fn x86_frame_and_minsigstksz_follow_cpuid_xsave_size() {
     assert_eq!(
         Aarch64::LONGEST_FRAME,
         frame::aarch64::min_sigstack(frame::aarch64::FRAME_LEN)
+    );
+}
+
+/// A frame has the CPU's own words for the thread's last mistake. On arm64 a frame without one has no record for it at all.
+#[test]
+fn a_frame_shows_the_last_mistake() {
+    let address = Word::from(0x7654_3210_0fed);
+    let info = SigInfo::sent(Signal::SIGUSR1, SigCode::USER, Some(Pid::FIRST), Uid(0));
+
+    let regs = sample_x86_regs();
+    let chosen = ChosenStack {
+        top: regs.rsp.word(),
+        switched_to_alt: false,
+        alt_base: None,
+    };
+    let xs = sample_xsave();
+    let on_x86 = |fault| {
+        let mut buf = vec![0xaa; frame::x86_64::FRAME_LEN];
+        assert!(frame::x86_64::write_frame(
+            FrameBuf::new(&mut buf),
+            &frame::x86_64::FrameData {
+                places: frame::x86_64::frame_below(chosen).unwrap(),
+                restorer: Word::ZERO,
+                regs: &regs,
+                stack: SigStack::NONE,
+                mask: SignalSet::EMPTY,
+                info: &info,
+                fault,
+                vectors: &xs,
+            },
+        ));
+        // `err`, `trapno`, `oldmask` and `cr2`.
+        let words: [Word; 4] = Cursor::starting(&buf, 200).unwrap().take().unwrap();
+        [words[0], words[1], words[3]]
+    };
+    // A page fault with error code 7.
+    let cause = Cause(14 << 32 | 7);
+    assert_eq!(
+        on_x86(LastFault { cause, address }),
+        [Word::from(7_u64), Word::from(14_u64), address]
+    );
+    assert_eq!(on_x86(LastFault::NONE), [Word::ZERO; 3], "it has made none");
+
+    let regs = sample_arm64_regs();
+    let vecs = sample_arm64_vectors();
+    let on_arm64 = |fault| {
+        let mut buf = vec![0xaa; frame::aarch64::FRAME_LEN];
+        assert!(frame::aarch64::write_frame(
+            FrameBuf::new(&mut buf),
+            &frame::aarch64::FrameData {
+                regs: &regs,
+                stack: SigStack::NONE,
+                mask: SignalSet::EMPTY,
+                info: &info,
+                fault,
+                vectors: &vecs,
+                fpcr: RegVal::ZERO,
+                fpsr: RegVal::ZERO,
+            },
+        ));
+        let uc = FrameView::new(&buf[128..128 + frame::aarch64::UCONTEXT_LEN]);
+        assert!(
+            frame::aarch64::validate_ucontext(uc).is_ok(),
+            "a handler returns with it"
+        );
+        let address: Word = Cursor::starting(&buf, 304).unwrap().take().unwrap();
+        // Behind the vectors: a name, a length, and the syndrome.
+        let record: [u32; 2] = Cursor::starting(&buf, 1120).unwrap().take().unwrap();
+        let syndrome: Word = Cursor::starting(&buf, 1128).unwrap().take().unwrap();
+        (address, record, syndrome)
+    };
+    let cause = Cause(0x9200_004f);
+    assert_eq!(
+        on_arm64(LastFault { cause, address }),
+        (address, [0x4553_5201, 16], Word::from(0x9200_004f_u64))
+    );
+    assert_eq!(
+        on_arm64(LastFault::NONE),
+        (Word::ZERO, [0, 0], Word::ZERO),
+        "it has made none"
     );
 }

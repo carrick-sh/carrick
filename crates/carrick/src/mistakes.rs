@@ -61,7 +61,7 @@ carrick_wire::mistakes! {
     ACloseWaitsForAnAnswerOnItsWay => ["carrick jobs::tests::an_input_closes_at_once_or_waits_or_is_nonsense"
         says "0 are missing"];
     /// The host is just bringing bytes for a program, and the kernel hears first that the stream is closed.
-    TheCloseIsAnsweredFirst => ["carrick jobs::tests::a_close_beside_a_recv_that_copies" says "nobody told it"];
+    TheCloseIsAnsweredFirst => ["carrick jobs::tests::a_close_beside_a_recv_that_copies" says "nobody told it"] only_waits 0;
     /// The free part of a ring goes on where the ring begins, and nothing comes there.
     OnlyToTheEndOfTheRing => ["carrick jobs::tests::bytes_that_are_here_already" says "left: (1, 10, None)"];
     /// A program is over, and so is its machine. To kill it, the host waits for the kernel all the same.
@@ -71,11 +71,16 @@ carrick_wire::mistakes! {
     /// The kernel has got the kill, and may not have carried it out yet.
     KillReturnsTooEarly => ["carrick jobs::tests::a_kill_returns_once_it_is_done"
         says "the kernel hasn't carried it out yet"];
+    /// The kernel has got it, and may not have told the program yet.
+    AnAskReturnsTooEarly => ["carrick jobs::tests::an_ask_returns_once_it_is_done"
+        says "the kernel hasn't carried it out yet"];
+    /// A program has been asked once, and is never asked again.
+    ASecondAskIsForgotten => ["carrick jobs::tests::an_ask_that_is_late_is_heard_and_so_is_the_next" says "an ask is lost"];
     /// The machine is to stop, and its programs may go on for a while. Nobody can end them sooner.
     NoKillInTheGrace => ["carrick-ladder a_kill_ends_the_grace" says "it can still be killed"];
     /// The thread for the pipes looks for work first, and empties what wakes it after that. So what came in between
     /// waits for the next one.
-    LooksBeforeItEmpties => ["carrick reactor::tests::nothing_is_left_lying" says "nobody answers"];
+    LooksBeforeItEmpties => ["carrick reactor::tests::nothing_is_left_lying" says "nobody answers"] only_waits 1;
     /// The host answers for what was there when the kernel asked. The kernel has to ask again for what came meanwhile.
     LooksOnlyOnce => ["carrick reactor::tests::what_comes_meanwhile_needs_no_request" says "it doesn't look again"];
     /// A program writes for ever, and the host answers only once nothing more is there. Another one that waits for room
@@ -235,7 +240,7 @@ carrick_wire::mistakes! {
     /// A program is over, and what it was lent stays open until the kernel's `Close`.
     TheEndLeavesItLent => ["carrick jobs::tests::the_end_of_a_program_closes_what_it_was_lent" says "it still waits"];
     /// The host cuts a `Recv` at a program's end, and another CPU's `Close` is answered before that one.
-    TheEndForgetsTheClose => ["carrick jobs::tests::a_close_beside_the_end_of_the_program" says "nobody told it"];
+    TheEndForgetsTheClose => ["carrick jobs::tests::a_close_beside_the_end_of_the_program" says "nobody told it"] only_waits 0;
     /// What waited at the end is answered, and a `Recv` that comes later is served.
     ALateRecvIsServed => ["carrick jobs::tests::the_end_of_a_program_closes_what_it_was_lent"
         says "it is closed by now"];

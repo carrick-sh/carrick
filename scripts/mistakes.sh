@@ -1,8 +1,8 @@
 #!/bin/sh
 # Plants every mistake that our crates list, one in each run, and wants their tests to fail. CI runs this file
 # too. It builds all test programs once and starts them itself. Tests without a machine run side by side, and those
-# with one run alone. Only the mistakes that do nothing but wait for a limit share the CPUs with each other, and before
-# that their tests do so with nothing planted (docs/design/SLICES.md, 1.0e).
+# with one run alone, or up to three at a time on a Mac. The mistakes that do nothing but wait for a limit share the CPUs with each other,
+# and before that their tests do so with nothing planted (docs/design/SLICES.md, 1.0e).
 # To try one by hand, set these two variables and CARRICK_PLANTED=crate_name::Name for `cargo test`.
 # If its list wants words like `heirs: not as on Linux`, set CARRICK_CASE=heirs too, or an earlier case may notice it first.
 # With `again at Clone: ...` that is CARRICK_CASE='again at Clone', or chance says where memory runs out first.
@@ -53,7 +53,7 @@ build)
         RUSTFLAGS="$planted" cargo build --locked --profile checked --target x86_64-unknown-none -p carrick-ladder --bin kernel-test --bin rows --bin memory
         ;;
     esac
-    RUSTFLAGS="$planted" cargo build --locked -p carrick-ladder --bin mistakes --bin large-frames --bin on-linux
+    RUSTFLAGS="$planted" cargo build --locked -p carrick-ladder --bin mistakes --bin on-linux -p carrick-frames --bin large-frames
     exec env CARRICK_MISTAKES_PREBUILT_WRITE="${CARRICK_MISTAKES_PREBUILT_WRITE:-$CARGO_TARGET_DIR/manifest.json}" \
         CARRICK_MISTAKES_PREBUILT_FILES="${CARRICK_MISTAKES_PREBUILT_FILES:-$CARGO_TARGET_DIR/manifest.files}" \
         RUSTUP_TOOLCHAIN="$RUSTUP_TOOLCHAIN" \
@@ -72,6 +72,7 @@ aarch64-linux) RUSTFLAGS="$arm" cargo build --locked --profile checked --target 
     fi
     RUSTFLAGS="$planted" cargo build --locked --profile checked --target x86_64-unknown-none -p carrick-bare
     RUSTFLAGS="$arm" cargo build --locked --profile checked --target aarch64-unknown-none-softfloat -p carrick-bare
+    RUSTFLAGS="$planted" cargo build --locked -p carrick-frames --bin large-frames
     ;;
 esac
 # The tests build the kernel of the machine that they run on.

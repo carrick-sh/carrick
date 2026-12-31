@@ -1,0 +1,41 @@
+{
+  "program": "itimer_prof_threads",
+  "arch": "aarch64",
+  "program_sha256": "dcaa99c75fd65814320cdf61d1598eb0199291c2cba1d74d084430123ce1cd6f",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 1071,
+  "stdout_sha256": "861202da34ce6f9a29ce5b94ddd413efdf9634a25245aa52555eea7661012c83",
+  "stdout": "ITIMER_PROF thread delivery\n  worker unblocked, main blocked\n    sig 27\n    code 128\n    tid_is_worker 1\n    tid_is_main 0\n  main unblocked in sigsuspend, worker blocked\n    suspend_ret -4\n    sig 27\n    code 128\n    tid_is_main 1\n    tid_is_worker 0\nITIMER_VIRTUAL thread delivery\n  worker unblocked, main blocked\n    sig 26\n    code 128\n    tid_is_worker 1\n    tid_is_main 0\n  main unblocked in sigsuspend, worker blocked\n    suspend_ret -4\n    sig 26\n    code 128\n    tid_is_main 1\n    tid_is_worker 0\nITIMER_PROF periodic/blocked/ignored\n  periodic 2ms, disarm on 3rd\n    fires 3\n    left_zero 1\n  blocked periodic 2ms\n    pending 1\n    every_us 2000\n    fires_after_unblock 1\n  ignored periodic 2ms\n    every_us 2000\n    fires_after_handler 1\nITIMER_VIRTUAL periodic/blocked/ignored\n  periodic 2ms, disarm on 3rd\n    fires 3\n    left_zero 1\n  blocked periodic 2ms\n    pending 1\n    every_us 2000\n    fires_after_unblock 1\n  ignored periodic 2ms\n    every_us 2000\n    fires_after_handler 1\nkernel vs user time (pipe write/read)\n  prof_reached_50ms 1\n  prof_gt_virt 1\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "cb780c81648568af6cf70103b190901ea243558fdc961cebb564ac1ebb81041d",
+    "noticed": [
+      57,
+      59,
+      63,
+      64,
+      98,
+      102,
+      103,
+      124,
+      133,
+      134,
+      135,
+      136,
+      178,
+      220,
+      222
+    ],
+    "unnoticed": []
+  }
+}

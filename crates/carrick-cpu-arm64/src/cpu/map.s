@@ -6,7 +6,8 @@
 .endm
 
 // What `cpu.rs` names, and the linker script.
-.global kernel_root, stacks_2, no_user
+.global kernel_root, stacks_2, no_user, code_blocks
+.set code_blocks, {CODE_BLOCKS}
 
 .section .tables, "aw"
 .balign 4096

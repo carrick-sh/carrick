@@ -1,0 +1,41 @@
+{
+  "program": "rtsigqueueinfoxthread",
+  "arch": "x86_64",
+  "program_sha256": "58efc31d6f239497d8bf9c84cdb26ba7dc174c7b3dc1ca84a5ece6c09c30dfe4",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 220,
+  "stdout_sha256": "bcc17fb8eeb4ab451dc45c0395f60a10fa837709ed15012b1fb27780699bc945",
+  "stdout": "rt_sigqueueinfo across threads\n  send ret 0\n  signal 35\n  code -1\n  value 4660\n  pid_eq_self 1\n  tid_eq_sib 1\nrt_tgsigqueueinfo to sibling\n  send ret 0\n  signal 10\n  code -42\n  value 22136\n  pid_eq_self 1\n  tid_eq_sib 1\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "42d6c4629ac88e5e9e72862e1f19e8628a86fec904872acff759b3cee2268f0f",
+    "noticed": [
+      0,
+      1,
+      3,
+      9,
+      13,
+      14,
+      24,
+      39,
+      56,
+      129,
+      130,
+      186,
+      257,
+      293,
+      297
+    ],
+    "unnoticed": []
+  }
+}

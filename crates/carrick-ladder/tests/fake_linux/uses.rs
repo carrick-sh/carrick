@@ -39,9 +39,9 @@ impl ThreadRole<Real<FakeCpu>> for Asks {
     fn load(
         &self,
         cx: &mut Cx<'_, Real<FakeCpu>>,
-        what: &Launch<Real<FakeCpu>>,
+        payload: &Bytes<Real<FakeCpu>>,
     ) -> Result<(), StartError> {
-        self.0.load(cx, what)
+        self.0.load(cx, payload)
     }
     fn syscall(&self, cx: &mut Cx<'_, Real<FakeCpu>>, imm: u16) {
         if cx.regs().call[0] != USES {
@@ -131,6 +131,57 @@ fn a_pipe_counts_for_its_container() {
         assert_eq!(larger, two, "a larger pipe holds the same");
         assert_eq!(one, empty + 1, "somebody has read one of them");
         assert_eq!(closed, empty, "the pipe has gone")
+    })
+}
+/// Two children sleep in `poll`, one after the other. One of them has a thousand descriptors in its list. What the kernel keeps for it is in
+/// the sum until it goes on. The rest of both is alike: each has asked for the whole list once before, without a time to wait.
+#[test]
+fn a_sleeper_with_a_long_list_uses_more() {
+    const MANY: u64 = 1_000;
+    const IN: u64 = 1 << 32;
+    const POLL: u64 = 7;
+    const SAYS: u32 = 4;
+    const FROM: u32 = 5;
+    const TO: u32 = 6;
+    alone("uses::a_sleeper_with_a_long_list_uses_more", || {
+        let far = u32::try_from(FAR).expect("half a register");
+        let mut all = Family::new();
+        let sleepers = [1, MANY].map(|lines| {
+            let begins = all.here();
+            all.asks([POLL, with_a_third(far, 0), MANY], bytes(0));
+            all.hands_over(WRITE, SAYS, 1, AT);
+            all.asks(
+                [POLL, with_a_third(far, u32::MAX), lines],
+                bytes(lines as usize),
+            );
+            all.ends();
+            begins
+        });
+        let begins = all.here();
+        all.pipes(OWN, 0, [3, SAYS]);
+        all.pipes(OWN, 0, [FROM, TO]);
+        for (child, sleeper) in (2..).zip(sleepers) {
+            all.forks(sleeper, child);
+            // The child says it just before it sleeps, and has the only CPU until then.
+            all.hands_over(READ, 3, 1, OWN);
+            all.asks_what_is_used();
+            all.hands_over(WRITE, TO, 1, AT);
+            all.waits_for_a_good_one(child);
+            all.hands_over(READ, FROM, 1, OWN);
+            all.asks_what_is_used()
+        }
+        all.ends();
+        let list = [u64::from(FROM) | IN; MANY as usize];
+        let heard = hears(&program_with(bytes_of(&list), &all.0, begins.0));
+        let [one, after_one, many, after_many] = heard[..] else {
+            panic!("it asks four times: {heard:?}")
+        };
+        println!("a list of 1,000 takes {} pages more", many - one);
+        assert!(
+            many >= one + 10,
+            "a long list counts for the container: {heard:?}"
+        );
+        assert_eq!(after_many, after_one, "nothing of it is left")
     })
 }
 /// A thread has a stack in the kernel until it has gone, and a child all that a fork has given it.

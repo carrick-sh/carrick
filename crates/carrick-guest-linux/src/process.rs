@@ -7,23 +7,29 @@ use crate::{
     about::{EVERYBODY, Memory},
     args::{CloneAsked, PlaceOfCloneRecord},
     arguments,
-    descriptors::NoChange,
-    family::{Begins, Belongs, Called, Got, Member, NoChild, NotNow, Stays, Unborn, Wants},
+    descriptors::{NoChange, What},
+    family::{
+        Begins, Belongs, Called, Got, Member, Newcomer, NoChild, NotNow, OfWhom, Stays, Unborn,
+        Wants,
+    },
+    files,
     linux::{Early, LinuxThread},
-    memory, rseq,
+    memory,
+    paths::Stands,
+    pidfd, rseq,
     signal::{self, Cut, waits},
     usage::as_rusage,
 };
 use carrick_arch::{Arch, UserVa};
-use carrick_kernel::{Cx, ForkReady, Maker, Spent};
+use carrick_kernel::{Cx, ForkReady, Maker, SiblingReady, Spent};
 use carrick_linux_abi::{
-    Asked, ChildNews, ChildStack, ChildTid, CloneFlags, Errno, ExitCode, Group, Makes, NotAsked,
-    ParentTid, Pid, Rusage, Session, SigInfo, Signal, Status, Tid, ToGroup, WaitOptions,
-    WaitStatus, WaitidOptions, WaitsFor, Whom,
+    Asked, ChildNews, ChildStack, ChildTid, CloneFlags, Errno, ExitCode, Fd, FdWord, Feature,
+    Group, Makes, NotAsked, ParentTid, Pid, Rusage, Session, SigInfo, Signal, Status, Tid, ToGroup,
+    WaitOptions, WaitStatus, WaitidOptions, WaitsFor, Whom,
 };
 use carrick_mem::{NoFork, NoMemory, Ref, Sys, TakeError};
 use carrick_sync::{At, Killed, Law, Level, Locked, ObjectL, Top};
-use carrick_wire::wrong;
+use carrick_wire::{must, wrong};
 
 pub(crate) struct OfProcess<S: Sys> {
     pub(crate) member: Ref<Member<S>>,
@@ -136,8 +142,7 @@ arguments! {
 /// Bad places for the numbers are no error at all: the new one is there, and nobody hears of it. So nobody looks at what `put` says.
 /// The new one writes `child_tid` itself, in its own memory: [`begins`].
 ///
-/// With `CLONE_PIDFD` a descriptor goes where `parent_tid` would. There a bad place is EFAULT, and there is no child. This
-/// declaration has no room for that descriptor yet.
+/// With `CLONE_PIDFD` a descriptor goes where `parent_tid` would. There a bad place is EFAULT, and there is no child.
 pub(crate) fn clone<S: Sys>(
     cx: &mut Cx<'_, S>,
     me: &LinuxThread<S>,
@@ -146,10 +151,12 @@ pub(crate) fn clone<S: Sys>(
 where
     <S::A as Arch>::Regs: LinuxRegs<Extra = <S::A as Arch>::Extra>,
 {
+    let parent_tid = args.parent_tid.read();
     let asked = CloneAsked {
         asked: args.flags.read().asked()?,
         stack: args.stack.read(),
-        parent_tid: args.parent_tid.read(),
+        pidfd: parent_tid.for_a_descriptor(),
+        parent_tid,
         child_tid: args.child_tid.read(),
         tls: args.tls.read(),
     };
@@ -172,6 +179,10 @@ where
     let asked = args.record.read().get(cx)?;
     makes_one(cx, me, asked)
 }
+/// Without the feature a call says to such a descriptor what Linux says to whatever it doesn't know: EINVAL.
+fn has_no_pidfds<S: Sys>(me: &LinuxThread<S>) -> bool {
+    !me.process.features.has(Feature::PidFds) && !wrong!(PidfdsStayReachable)
+}
 /// A process or a thread, as `clone` or `clone3` has asked.
 fn makes_one<S: Sys>(
     cx: &mut Cx<'_, S>,
@@ -185,6 +196,7 @@ where
         asked,
         stack,
         parent_tid,
+        pidfd,
         child_tid,
         tls,
     } = asked;
@@ -195,13 +207,18 @@ where
         clears_the_number,
         sets_the_thread_pointer,
         loses_its_handlers,
+        gives_a_descriptor,
     } = asked;
+    if gives_a_descriptor && has_no_pidfds(me) {
+        return Err(Errno::EINVAL.into());
+    }
     let mut regs = cx.regs().clone();
     let ends = child_tid.to_clear().filter(|_| clears_the_number);
     let mut told = Told {
         to_its_parent: tells_the_parent.then_some(parent_tid),
         to_itself: tells_the_child.then_some(child_tid),
         as_it_ends: ends,
+        descriptor: gives_a_descriptor.then_some(pidfd),
     };
     if wrong!(TheParentHearsNoNumber) {
         told.to_its_parent = None
@@ -210,16 +227,23 @@ where
     if wrong!(ASharedNumberIsNeverCleared) && !matches!(makes, Makes::Thread) {
         told.as_it_ends = None
     }
-    let (memory, maker, at_its_end) = match makes {
+    let (memory, stands, maker, at_its_end) = match makes {
         Makes::Thread => {
             regs.moves_to(stack);
             return new_thread(cx, me, regs, pointer, told);
         }
         Makes::Process {
             shares_memory,
+            shares_its_folder,
             waits,
             at_its_end,
         } => {
+            let forgotten = shares_memory && wrong!(ItsMemoryIsAllThatItLends);
+            let stands = if shares_its_folder && !forgotten {
+                Stands::WithItsParent
+            } else {
+                Stands::ByItself
+            };
             let memory = if shares_memory || waits && wrong!(AVforkAloneShares) {
                 Memory::Shared
             } else {
@@ -230,7 +254,7 @@ where
             } else {
                 Maker::GoesOn
             };
-            (memory, maker, at_its_end)
+            (memory, stands, maker, at_its_end)
         }
     };
     regs.moves_to(stack);
@@ -241,6 +265,7 @@ where
     };
     let as_a = AsAChild {
         memory,
+        stands,
         maker,
         at_its_end,
         loses_its_handlers,
@@ -280,6 +305,7 @@ where
         to_its_parent,
         to_itself,
         as_it_ends,
+        descriptor,
     } = told;
     #[cfg(carrick_planted)]
     if wrong!(AThreadTakesTwoMore) {
@@ -326,7 +352,41 @@ where
         member.never_comes_a_thread(&mut cx.at, new);
         return Err(why);
     }
-    Ok(member.has_a_thread(&mut cx.at, me.family.called.nth(), ready, new)?)
+    match descriptor {
+        None => Ok(member.has_a_thread(&mut cx.at, me.family.called.nth(), ready, new)?),
+        Some(place) => a_thread_with_a_descriptor(cx, me, (ready, new), place),
+    }
+}
+/// The new thread is there, and so is a descriptor of it, or neither is.
+#[inline(never)]
+fn a_thread_with_a_descriptor<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    (ready, new): (SiblingReady<'_, S>, Newcomer<S>),
+    place: Place<FdWord>,
+) -> Result<Tid, Early> {
+    let (member, open) = (&me.process.family.member, &me.process.files.open);
+    let numbers = files::from(cx, me, Fd::STDIN);
+    let (mut waits, mut tid) = (Some((ready, new)), None);
+    let made = open.open_new(
+        cx,
+        |cx| &mut cx.at,
+        numbers,
+        |cx, [fd]| {
+            let (_, new) = must(waits.as_mut(), "nobody has taken it yet");
+            let its = member.opens_a_thread(&mut cx.at, new)?;
+            let descriptor = pidfd::of_a_new_one(cx, me, its, (place, fd))?;
+            let (ready, new) = must(waits.take(), "nobody has taken it yet");
+            tid = Some(member.has_a_thread(&mut cx.at, me.family.called.nth(), ready, new)?);
+            Ok::<_, Early>([descriptor])
+        },
+    );
+    if let Some((ready, new)) = waits {
+        drop(ready);
+        member.never_comes_a_thread(&mut cx.at, new)
+    }
+    made?;
+    Ok(must(tid, "it's there"))
 }
 /// Writes the number of a new thread or child into its maker's memory (`CLONE_PARENT_SETTID`). A bad place is no error on Linux, so only
 /// [`crate::args::NotCopied::Dying`] ends the call.
@@ -356,12 +416,16 @@ struct Told {
     to_itself: Option<PlaceInTheChild<ChildTid>>,
     /// A 0, when it ends: `CLONE_CHILD_CLEARTID`.
     as_it_ends: Option<UserVa>,
+    /// The number of a descriptor that stands for it, into its maker's memory: `CLONE_PIDFD`. Unlike the others, a bad place for this one refuses the
+    /// call.
+    descriptor: Option<Place<FdWord>>,
 }
 impl Told {
     const NOWHERE: Told = Told {
         to_its_parent: None,
         to_itself: None,
         as_it_ends: None,
+        descriptor: None,
     };
 }
 /// The first thing that a child or a new thread does, before its program's first instruction, if somebody wants its number. A child waits
@@ -404,6 +468,8 @@ where
 pub(crate) struct AsAChild {
     /// `CLONE_VM`
     memory: Memory,
+    /// `CLONE_FS`
+    pub(crate) stands: Stands,
     /// `CLONE_VFORK`: the parent sleeps until the child has become another program, or has ended. Only what kills the parent ends that
     /// sleep. A signal that it would take itself waits until then.
     maker: Maker,
@@ -415,6 +481,7 @@ pub(crate) struct AsAChild {
 impl AsAChild {
     const OF_FORK: Self = AsAChild {
         memory: Memory::Copied,
+        stands: Stands::ByItself,
         maker: Maker::GoesOn,
         at_its_end: Some(Signal::SIGCHLD),
         loses_its_handlers: false,
@@ -499,12 +566,12 @@ where
     <S::A as Arch>::Regs: LinuxRegs<Extra = <S::A as Arch>::Extra>,
 {
     regs.answer(().into());
-    let member = &me.process.family.member;
     let child = expects(cx, me, as_a, &told)?;
     let Told {
         to_its_parent,
         to_itself,
         as_it_ends,
+        descriptor,
     } = told;
     let its = OfThread::new(
         Called::as_the_first(child.member().pid()),
@@ -514,37 +581,15 @@ where
     let ready = gets_ready(cx, me, &child, its, regs, pointer, as_a);
     let ready = match ready {
         Ok(ready) => ready,
-        Err(why) => {
-            let is_refused = matches!(why, Early::Refused(_));
-            let keeps_it = is_refused && wrong!(ARefusedPointerKeepsTheNumber);
-            if !keeps_it && !wrong!(FailedForkKeepsTheNumber) {
-                member.never_comes(&mut cx.at, child)
-            }
-            if wrong!(RefusedForkEndsItsCaller) {
-                cx.process().end(&mut cx.at, carrick_kernel::Kill::Asked)
-            }
-            if wrong!(RefusedForkHasAChild) {
-                // There is memory again.
-                return fork(cx, me).and(Err(Errno::ENOMEM.into()));
-            }
-            return Err(why);
-        }
+        Err(why) => return has_no_child(cx, me, child, why),
     };
     #[cfg(carrick_planted)]
-    let mut to_its_parent = to_its_parent;
-    #[cfg(carrick_planted)]
-    if wrong!(ANumberOfNobody)
-        && let Some(place) = to_its_parent.take()
-    {
-        let _forgotten = place.put(cx, Tid::first_of(child.member().pid()).into());
-        child.member().may_begin(&mut cx.at)
-    }
+    let to_its_parent = a_number_of_nobody(cx, &child, to_its_parent);
     let its_member = child.member().clone();
-    let done = member.commit(&mut cx.at, ready, child, me.family.called.nth());
-    let child = done.map_err(|why| match why {
-        NotNow::Killed(why) => why.into(),
-        NotNow::Signal => signal::comes_first(cx, me),
-    })?;
+    let child = match descriptor {
+        None => commit(cx, me, ready, child)?,
+        Some(place) => a_child_with_a_descriptor(cx, me, (ready, child), place)?,
+    };
     // Only now, because before the commit there may be no child after all, and whoever shares this memory would find a number of
     // nobody. The child waits for it, so one in the same memory finds it at its first look. So it is on Linux. clone(2) only promises
     // the number before the call is back.
@@ -561,6 +606,94 @@ where
         }
     }
     Ok(child)
+}
+/// The parent gets its child's number before there is a child, and then nobody tells it again. In a function of its own, so that a fork has no room for this.
+#[cfg(carrick_planted)]
+#[inline(never)]
+fn a_number_of_nobody<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    child: &Unborn<S>,
+    place: Option<Place<ParentTid>>,
+) -> Option<Place<ParentTid>> {
+    if !wrong!(ANumberOfNobody) {
+        return place;
+    }
+    let _forgotten = place?.put(cx, Tid::first_of(child.member().pid()).into());
+    child.member().may_begin(&mut cx.at);
+    None
+}
+/// The child never comes, and `why` says what the call answers. It has a number already, and that goes back.
+// In a function of its own, so that a fork that works has no room for this.
+#[inline(never)]
+fn has_no_child<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    child: Unborn<S>,
+    why: Early,
+) -> Result<Pid, Early>
+where
+    <S::A as Arch>::Regs: LinuxRegs<Extra = <S::A as Arch>::Extra>,
+{
+    let is_refused = matches!(why, Early::Refused(_));
+    let keeps_it = is_refused && wrong!(ARefusedPointerKeepsTheNumber);
+    if !keeps_it && !wrong!(FailedForkKeepsTheNumber) {
+        me.process.family.member.never_comes(&mut cx.at, child)
+    }
+    if wrong!(RefusedForkEndsItsCaller) {
+        cx.process().end(&mut cx.at, carrick_kernel::Kill::Asked)
+    }
+    if wrong!(RefusedForkHasAChild) {
+        // There is memory again.
+        return fork(cx, me).and(Err(Errno::ENOMEM.into()));
+    }
+    Err(why)
+}
+fn commit<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    ready: ForkReady<'_, S>,
+    child: Unborn<S>,
+) -> Result<Pid, Early> {
+    let member = &me.process.family.member;
+    let done = member.commit(&mut cx.at, ready, child, me.family.called.nth());
+    done.map_err(|why| match why {
+        NotNow::Killed(why) => why.into(),
+        NotNow::Signal => signal::comes_first(cx, me),
+    })
+}
+/// The child is there, and so is its parent's descriptor of it, or neither is. The child has a copy of its parent's memory and of its files by now, so it sees
+/// nothing of that.
+#[inline(never)]
+fn a_child_with_a_descriptor<S: Sys>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    parts: (ForkReady<'_, S>, Unborn<S>),
+    place: Place<FdWord>,
+) -> Result<Pid, Early> {
+    let (member, open) = (&me.process.family.member, &me.process.files.open);
+    let numbers = files::from(cx, me, Fd::STDIN);
+    let (mut waits, mut pid) = (Some(parts), None);
+    let made = open.open_new(
+        cx,
+        |cx| &mut cx.at,
+        numbers,
+        |cx, [fd]| {
+            let (_, child) = must(waits.as_ref(), "nobody has taken it yet");
+            let its = member.opens_a_child(&mut cx.at, child.member())?;
+            let descriptor = pidfd::of_a_new_one(cx, me, its, (place, fd))?;
+            let (ready, child) = must(waits.take(), "nobody has taken it yet");
+            pid = Some(commit(cx, me, ready, child)?);
+            Ok::<_, Early>([descriptor])
+        },
+    );
+    if let Some((ready, child)) = waits {
+        drop(ready);
+        if !wrong!(NoRoomForAPidfdKeepsTheNumber) {
+            member.never_comes(&mut cx.at, child)
+        }
+    }
+    made?;
+    Ok(must(pid, "it's there"))
 }
 #[cfg(carrick_planted)]
 #[inline(never)]
@@ -684,7 +817,11 @@ pub(crate) fn wait4<S: Sys>(
         Got::Nobody => Err(Errno::ECHILD.into()),
     }
 }
-fn wait<S: Sys>(cx: &mut Cx<'_, S>, me: &LinuxThread<S>, wants: Wants) -> Result<Got, Early> {
+fn wait<S: Sys, W: Into<OfWhom> + Copy>(
+    cx: &mut Cx<'_, S>,
+    me: &LinuxThread<S>,
+    wants: Wants<W>,
+) -> Result<Got, Early> {
     if wrong!(WaitTakesMemory) {
         carrick_mem::Vacant::<Pid, Pid, S>::new(&mut cx.at)?;
     }
@@ -751,10 +888,23 @@ fn end_of_one<S: Sys>(
     options: Result<WaitidOptions, Errno>,
 ) -> Result<Option<(ChildNews, Spent)>, Early> {
     let WaitidOptions(how) = options?;
-    let whom = match whom? {
-        WaitsFor::Children(whom) => whom,
-        // Nobody can have one of a process: `pidfd_open` and CLONE_PIDFD aren't written.
-        WaitsFor::Pidfd(_) => return Err(Errno::EBADF.into()),
+    let (whom, may_wait) = match whom? {
+        WaitsFor::Children(whom) => (whom.into(), true),
+        WaitsFor::Pidfd(_) if has_no_pidfds(me) => return Err(Errno::EINVAL.into()),
+        WaitsFor::Pidfd(fd) => {
+            let file = me.process.files.open.get(&mut cx.at, fd)?;
+            let What::Somebody(one) = file.what() else {
+                return Err(Errno::EBADF.into());
+            };
+            let may_wait = !file.flags(&mut cx.at).nonblocking || wrong!(AWaitMindsNoPidfdsFlag);
+            (one.as_a_child(), may_wait)
+        }
+    };
+    // With `PIDFD_NONBLOCK` it's an error that the child lives. With WNOHANG it's none, whatever the descriptor says.
+    let (how, is_refused) = if may_wait || how.at_once() {
+        (how, false)
+    } else {
+        (how.but_at_once(), true)
     };
     match wait(
         cx,
@@ -766,6 +916,7 @@ fn end_of_one<S: Sys>(
         },
     )? {
         Got::Child(child, how, spent) => Ok(Some((ChildNews::new(child, EVERYBODY, how), spent))),
+        Got::NotYet if is_refused => Err(Errno::EAGAIN.into()),
         Got::NotYet => Ok(None),
         Got::Nobody => Err(Errno::ECHILD.into()),
     }

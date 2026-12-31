@@ -1,0 +1,36 @@
+{
+  "program": "killpgz",
+  "arch": "x86_64",
+  "program_sha256": "1eb95038174ec1adeeb796ca2f6ef9df0e1df02c66d6d32352e70274ec256bec",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 164,
+  "stdout_sha256": "d359fde439eb58223ba0f59855dfc3e8bd819fc4353a2ff38c53de8f3fc7ea21",
+  "stdout": "stopped process group\n  stopped_T 1\n  kill_pg_stopped 0\nzombie process group\n  kill_pid_zombie 0\n  kill_pg_0_zombie 0\n  kill_pg_usr1_zombie 0\n  kill_pg_0_reaped -3\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "faaa3d18497b6b498a114b8f8ccde6c67c44b95e2cf9b75534b8df72d77c1287",
+    "noticed": [
+      0,
+      1,
+      3,
+      24,
+      56,
+      61,
+      62,
+      109,
+      257,
+      293
+    ],
+    "unnoticed": []
+  }
+}

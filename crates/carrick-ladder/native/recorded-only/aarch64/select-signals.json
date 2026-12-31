@@ -1,7 +1,7 @@
 {
   "program": "select",
   "arch": "aarch64",
-  "program_sha256": "63fc32167708f02ef56708f968c901d58f1b4826be1359c0c593dce154158118",
+  "program_sha256": "feebedcee014282fab75f794aae3f0b0119a21acafb0629584993fd1130655ff",
   "args": [
     "signals"
   ],
@@ -14,14 +14,14 @@
     "kind": "exited",
     "code": 0
   },
-  "stdout_bytes": 734,
-  "stdout_sha256": "362f9790f8364fee2bb40407ff6a650c61adb522179fb13cff44911d5b05f85d",
-  "stdout": "SIGUSR1 is blocked, and has come. Meanwhile, no signal is blocked\n  for ever -4\n    heard 1\n      10\n    blocked 1\n      10\n    waiting 0\n  no time -4\n    heard 1\n      10\n    blocked 1\n      10\n    waiting 0\nwrong sets, and no time\n  no set 0\n  no set, and length 0 0\n  no set, and length 4 0\n  length 0 -22\n  length 4 -22\n  length 16 -22\n  length 2^32 + 8 -22\n  nowhere -14\n  nowhere, and length 4 -22\n  the structure itself is nowhere -14\n  in the kernel -14\n  nowhere, and the time too -14\n  a set nowhere, and -1 descriptors -14\n    heard 0\n    blocked 1\n      10\n    waiting 1\n      10\nSIGUSR1 has come, and there is something to read\n  for ever 1\n    it's in the set 1\n    heard 0\n    blocked 1\n      10\n    waiting 1\n      10\n",
+  "stdout_bytes": 846,
+  "stdout_sha256": "b085c3edd3bb88bb70cba47665c359c87b66aed5ee6534a13a9e53cc4c0031b9",
+  "stdout": "SIGUSR1 is blocked, and has come. Meanwhile, no signal is blocked\n  for ever -4\n    heard 1\n      10\n    blocked 1\n      10\n    waiting 0\n  no time -4\n    heard 1\n      10\n    blocked 1\n      10\n    waiting 0\nwrong sets, and no time\n  no set 0\n  no set, and length 0 0\n  no set, and length 4 0\n  length 0 -22\n  length 4 -22\n  length 16 -22\n  length 2^32 + 8 -22\n  nowhere -14\n  nowhere, and length 4 -22\n  the structure itself is nowhere -14\n  in the kernel -14\n  nowhere, and the time too -14\n  a set nowhere, and -1 descriptors -14\nand a time that there isn't\n  length 4 -22\n  nowhere -22\n  a good set -22\n  the structure itself is nowhere -14\n    heard 0\n    blocked 1\n      10\n    waiting 1\n      10\nSIGUSR1 has come, and there is something to read\n  for ever 1\n    it's in the set 1\n    heard 0\n    blocked 1\n      10\n    waiting 1\n      10\n",
   "stderr_bytes": 0,
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "0cba52a5f8a01f73e516768e237960bc9c25c14f5fd59c1904756310fa07fa6c",
+    "by_sha256": "8dee4874c5765a667df52d3daaffaf2d55a8a163bc95bf51b96c4662a5a574f0",
     "noticed": [
       59,
       64,

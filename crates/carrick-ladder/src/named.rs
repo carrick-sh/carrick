@@ -30,6 +30,8 @@ pub const LEFT_OUT: &str = "left out: ";
 const BY_HAND: &str = "Whoever changes a case with parts runs all of them by hand once, and puts the output into the pull request";
 /// What stands behind the name of a case that differs.
 const DIFFERS: &str = ": not as on Linux";
+/// And behind that of one in which the kernel itself gives up: [`gives_up`](crate::run::gives_up).
+const GIVES_UP: &str = ": the kernel gives up: ";
 /// A test that tries some places of each case says this of all of them together. No single place shows it.
 pub const OF_ALL: &str = "runs of all programs never got to their place";
 
@@ -50,7 +52,7 @@ enum Tries {
 /// What a list names that wants words of this test.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Names {
-    /// The case that differs, unless the kernel says these words itself.
+    /// The case that differs, or in which the kernel gives up. Without a name the kernel may say these words in any case.
     ACase,
     /// Always a [`Spot`], because chance says where this test stumbles first, and so what it says.
     APlace,
@@ -126,6 +128,15 @@ pub fn run_in(arch: TargetArch, which: impl Fn(Image) -> bool) -> Vec<&'static C
     let slices = SLICES.iter().filter(|early| which(early.image));
     slices.flat_map(|early| early.run(arch)).collect()
 }
+/// Those in these images that do what Linux does already. A case that still misses a call runs too, but nobody knows what is right for it at a
+/// place where it stumbles.
+pub fn already_in(arch: TargetArch, which: impl Fn(Image) -> bool) -> Vec<&'static Case> {
+    without_those_that_wait(run_in(arch, which), &RUN_ALREADY)
+}
+fn without_those_that_wait(mut cases: Vec<&'static Case>, already: &[&str]) -> Vec<&'static Case> {
+    cases.retain(|case| already.contains(&case.name) || wrong!(WhoeverWaitsStumblesToo));
+    cases
+}
 /// They stumble in a pull request: `tests/stumble.rs`.
 pub fn stumble(arch: TargetArch) -> Vec<&'static Case> {
     let not_here = facts::names(|its| match its.stumbles {
@@ -133,12 +144,13 @@ pub fn stumble(arch: TargetArch) -> Vec<&'static Case> {
         Stumbles::AsTimeAllows
         | Stumbles::Everywhere(_)
         | Stumbles::EachPlaceToo(_)
-        | Stumbles::InParts(_) => false,
+        | Stumbles::InParts(_)
+        | Stumbles::EachKind(_) => false,
     });
     let not_here: Vec<_> = unfinished(arch, Form::First).chain(not_here).collect();
     let its = |case: &&Case| !not_here.contains(&case.name);
     // Those of the small image come along, though their slice isn't done.
-    let later = run_in(arch, |image| image == Image::Small);
+    let later = already_in(arch, |image| image == Image::Small);
     slice_2(arch).chain(later).filter(its).collect()
 }
 
@@ -158,10 +170,7 @@ pub fn have_to_pass(
 ) -> Vec<(&'static str, Option<&'static str>)> {
     let not_yet: Vec<_> = unfinished(arch, Form::First).collect();
     // The others of their slice run too, but nobody holds them to Linux yet.
-    let already = run_in(arch, |_| !wrong!(WhatRunsAlreadyMayFail));
-    let already = already
-        .into_iter()
-        .filter(|case| RUN_ALREADY.contains(&case.name));
+    let already = already_in(arch, |_| !wrong!(WhatRunsAlreadyMayFail));
     let cases = slice_2(arch).chain(already);
     let cases = cases.filter(|case| programs.contains(&case.program));
     let cases = cases.filter(|case| !not_yet.contains(&case.name));
@@ -176,7 +185,7 @@ pub fn have_to_pass(
 }
 
 /// A change of so many cases is more than somebody's new programs, and their runs alone would take too long. Then chance decides, as it
-/// does for a batch. Each of these runs takes 5 to 30 seconds.
+/// does for a batch. Most of these runs take 5 to 30 seconds, and the longest 5 minutes.
 ///
 /// Bare: a count of cases.
 const TOO_MANY: usize = 30;
@@ -326,14 +335,23 @@ fn is_done(arch: TargetArch, doing: &str) -> bool {
         TargetArch::Aarch64 => aarch64::call,
     };
     let is_it = |number| format!("{:?}", call(number, [(); 6]).0) == doing;
-    ["Begins", "Fault"].contains(&doing) || (0..NUMBERS).any(is_it) || wrong!(EveryCallIsThere)
+    ["Begins", "Fault", "Leaves"].contains(&doing)
+        || (0..NUMBERS).any(is_it)
+        || wrong!(EveryCallIsThere)
 }
 
-/// The case that has to notice this, or its [`Spot`]. `None` if the whole test does, or if the kernel itself says these words.
+/// The case that has to notice this, or its [`Spot`]. `None` if the whole test does, or if the list names none because the kernel says these
+/// words in any of them.
 pub fn case_of(witness: &Witness) -> Option<&'static str> {
     let by = BY_CASE.iter().find(|by| by.test == witness.test)?;
     let case = match by.names {
-        Names::ACase => witness.says.split_once(DIFFERS)?.0,
+        Names::ACase => {
+            let crashes = || {
+                let its = witness.says.split_once(GIVES_UP);
+                its.filter(|_| !wrong!(ACrashIsNobodysCase))
+            };
+            witness.says.split_once(DIFFERS).or_else(crashes)?.0
+        }
         Names::APlace => {
             let (words, _) = witness.says.split_once(": ")?;
             Spot::of(words).map(|_| words)?
@@ -520,6 +538,12 @@ mod tests {
         let already = "carrick-ladder cases_that_run_already";
         let stack = "other_stack: not as on Linux";
         assert_eq!(named(already, stack), Some("other_stack"));
+        let crash = "way_back: the kernel gives up: each program has one";
+        assert_eq!(
+            named(already, crash),
+            Some("way_back"),
+            "all others run before the one that crashes"
+        );
         // This one doesn't go through cases by itself.
         assert_eq!(named("carrick-ladder thousand", heirs), None);
         // Here the case alone isn't enough.
@@ -537,8 +561,8 @@ mod tests {
             cases.iter().map(|case| case.name).collect()
         };
         const STUMBLES: &str = "carrick-ladder memory_may_run_out_anywhere";
-        // Carrick can't run `stop_threads` yet, so it stumbles nowhere.
-        let new = ["forks_like_glibc", "stop_threads", "no_program"];
+        // Carrick can't run `cpu_limit` yet, so it stumbles nowhere.
+        let new = ["forks_like_glibc", "cpu_limit", "no_program"];
         let both = ["forks_like_glibc", "forks_like_glibc-shared"];
         assert_eq!(
             names(STUMBLES, &new),
@@ -616,8 +640,8 @@ mod tests {
     #[test]
     fn a_later_case_waits() {
         let arch = TargetArch::X86_64;
-        let new = ["forks_like_glibc", "stop_threads", "nobody"];
-        let later = ["stop_threads", "stop_threads-waits", "stop_threads-vfork"];
+        let new = ["forks_like_glibc", "cpu_limit", "nobody"];
+        let later = ["cpu_limit", "cpu_limit-keeps", "cpu_limit-threads"];
         assert_eq!(waits(&new, arch), later, "nobody hears of the later ones");
         let pass = ["forks_like_glibc", "forks_like_glibc-shared"];
         let pass = pass.map(|case| (case, Some(MANUAL)));
@@ -629,6 +653,15 @@ mod tests {
             [("other_stack", Some(alone))],
             "nobody runs it beside busy processes"
         )
+    }
+
+    #[test]
+    fn whoever_waits_doesnt_stumble() {
+        let two =
+            slice_2(TargetArch::X86_64).filter(|case| ["forks", "heirs"].contains(&case.name));
+        let all = without_those_that_wait(two.collect(), &["heirs"]);
+        let names: Vec<_> = all.iter().map(|case| case.name).collect();
+        assert_eq!(names, ["heirs"], "a case that still misses a call stumbles")
     }
 
     #[test]
@@ -739,7 +772,7 @@ mod tests {
                 name: "a::Mistake",
                 tests,
                 only_on,
-                only_waits: None,
+                beside: None,
                 list: "",
             }
         }
@@ -788,7 +821,7 @@ mod tests {
                 name: "a::Mistake",
                 tests,
                 only_on,
-                only_waits: None,
+                beside: None,
                 list: "",
             }
         }
@@ -796,6 +829,7 @@ mod tests {
         const HERE: &[Witness] = &[
             by(STUMBLES, "again at Clone: nobody has said"),
             by(STUMBLES, "again from Fault on: nobody has said"),
+            by(STUMBLES, "last_word at Leaves: it still ran for"),
             by(STUMBLES, OF_ALL),
             by(
                 "carrick-ladder thousand",

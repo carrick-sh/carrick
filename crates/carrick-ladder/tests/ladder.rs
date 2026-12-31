@@ -13,9 +13,12 @@ use carrick::{Counts, LaunchSpec, Machine, Output, Running, System};
 use carrick_bare::{HangLimit, build_kernel};
 use carrick_elf::{Elf, Segment, SegmentKind};
 use carrick_ladder::{
+    facts,
     native::{NativeRecord, RecordStatus, compare_run, sha256_hex},
     programs::{self, CHILDREN, LINUX, Spec},
-    run::{ANSWERS, if_it_brings, launch, launch_file, on_carrick, on_linux, watched},
+    run::{
+        ANSWERS, beside_the_code, if_it_brings, launch, launch_file, on_carrick, on_linux, watched,
+    },
     times::not_timed_yet,
     toy::TOY,
 };
@@ -48,6 +51,8 @@ const OURS: carrick_elf::Machine = if cfg!(target_arch = "x86_64") {
 /// Far longer than any test takes.
 const LIMIT: HangLimit = HangLimit::secs(120);
 fn alone(test: impl FnOnce() + Send + 'static) {
+    // Its build takes none of the test's time.
+    LazyLock::force(&KERNEL);
     carrick_bare::alone(LIMIT, test)
 }
 fn machine(cpus: u32) -> Machine {
@@ -55,7 +60,9 @@ fn machine(cpus: u32) -> Machine {
 }
 fn with_memory(cpus: u32, bytes: u64) -> Machine {
     let kernel = System::from_kernel_file(KERNEL.clone());
-    let machine = Machine::builder(kernel).cpus(cpus).memory(bytes);
+    let machine = Machine::builder(kernel)
+        .cpus(cpus)
+        .memory(beside_the_code(bytes));
     watched(machine.start(LIMIT.time() / 2).expect("a machine"))
 }
 /// Nothing is left of its programs, or the kernel doesn't halt with `DONE`, and then this fails.
@@ -206,9 +213,9 @@ fn leaves_only_for_that(counts: &Counts, cpus: u64) {
 fn count(counts: &Counts, what: Count) -> u64 {
     counts.kernel[what as usize]
 }
-/// Calls that aren't written, and handlers that should have run.
+/// Calls that aren't written.
 fn gaps(counts: &Counts) -> u64 {
-    count(counts, Count::UnknownCall) + count(counts, Count::HandlerMissed)
+    count(counts, Count::UnknownCall)
 }
 /// What is still out in the end.
 fn left(counts: &Counts) -> Out {
@@ -335,6 +342,27 @@ fn nothing_is_left_after_two_thousand_programs() {
         };
         assert_eq!(after(2_000), Out::NOTHING);
         assert_eq!(after(1_000), Out::NOTHING);
+    })
+}
+/// A child wants four times as much as there is, and its parent only a few pages now and then. The child ends for that each time, and the
+/// parent never does, whoever of the two asks first. Nothing of either is left (#4980).
+///
+/// Each start comes after all that the one before had is back. On four CPUs, so the two ask at the same moment too.
+#[test]
+fn whoever_wants_too_much_ends_and_not_its_parent() {
+    const STARTS: u32 = 1_000;
+    const KILL: u8 = 9;
+    alone(|| {
+        let machine = with_memory(4, SMALL);
+        let want = format!(
+            "a child writes to 18 MiB, and its parent waits\n  how the child has ended {KILL}\n  new pages of its parent 32\n"
+        );
+        for n in 0..STARTS {
+            let output = ends_well(start(&machine, "too_much", &[]));
+            let said = String::from_utf8_lossy(&output.stdout.bytes);
+            assert_eq!((&*said, output.end.code), (&*want, 0), "start {n}")
+        }
+        assert_eq!(left(&stop(machine)), Out::NOTHING);
     })
 }
 /// A short `write` while nothing is on its way costs one request and one trip, and not once more.
@@ -641,6 +669,9 @@ fn silences(call: Call, args: [u64; 3]) -> bool {
         // They write to memory. So there is never a pipe that it could wait for: nothing else of it can take the two numbers.
         // `prctl` writes a name, and `mincore` a byte for each page up to the first hole, which is fewer than `poll`'s.
         // A sleep writes nothing without a handler, but it could find a time there that is years away.
+        // `poll` with an empty list only sleeps, and nothing would wake it. The time is a count of milliseconds, and `ppoll` has none without an address.
+        Call::Poll if second == 0 && args[2] as u32 != 0 => true,
+        Call::Ppoll if second == 0 && args[2] == 0 => true,
         Call::Fstat
         | Call::Poll
         | Call::Ppoll
@@ -679,6 +710,10 @@ fn silences(call: Call, args: [u64; 3]) -> bool {
         }
         // It has no heap to lose. And without flags, which are never passed here, nothing is mapped.
         Call::Brk | Call::Mmap => false,
+        // There is nobody else to add something, so a `read` of it could wait for ever, and a `write` too.
+        Call::Eventfd | Call::Eventfd2 | Call::Signalfd | Call::Signalfd4 => true,
+        // Nobody gives them a time here, so one that finds nothing would sleep for ever.
+        Call::Select | Call::Pselect6 => true,
         // They change nothing that the program needs: 0 is the null device, so `read` brings no bytes.
         Call::Read | Call::Readv | Call::Write | Call::Writev | Call::Dup => false,
         // It came without a path, so it can't become anything.
@@ -702,6 +737,10 @@ fn silences(call: Call, args: [u64; 3]) -> bool {
         Call::Ioctl => Control::from_arg(second.into()).is_some(),
         // None of its descriptors is a folder.
         Call::Getdents64 | Call::Fadvise64 => false,
+        // It could have one for itself, and `poll` without a time waits there for ever: nobody ends it but itself.
+        Call::PidfdOpen => true,
+        // So none of its descriptors stands for a process.
+        Call::PidfdSendSignal => false,
         // They change nothing either. None of its descriptors has places, but for the null device, and that is always at 0.
         Call::Lseek | Call::Pread64 => false,
         // None of them is a folder.
@@ -761,33 +800,47 @@ fn silences(call: Call, args: [u64; 3]) -> bool {
         }
         // A record in its image would be written over each time that the program gets a CPU.
         Call::Rseq => IMAGE.contains(&args[0]) || STACK.contains(&args[0]),
-        // Nobody has written these yet, but they have their places (SLICE5.md, 5.F). Whoever writes one says here what it does.
-        Call::RtSigtimedwait
-        | Call::RtSigqueueinfo
-        | Call::RtTgsigqueueinfo
-        | Call::Select
-        | Call::Pselect6
-        | Call::Eventfd
-        | Call::Eventfd2
-        | Call::EpollCreate
+        // It writes four numbers there.
+        Call::Times => IMAGE.contains(&args[0]) || STACK.contains(&args[0]),
+        // They write what is left of a timer, one to its second argument and the other to its third.
+        Call::Getitimer => IMAGE.contains(&args[1]) || STACK.contains(&args[1]),
+        Call::Setitimer => IMAGE.contains(&args[2]) || STACK.contains(&args[2]),
+        // The same for a timer that is a descriptor. The place for the old one is a fourth argument, and it passes three. There is nobody else to set the
+        // timer, so a `read` of it could wait for ever.
+        Call::TimerfdGettime => IMAGE.contains(&args[1]) || STACK.contains(&args[1]),
+        Call::TimerfdSettime => false,
+        Call::TimerfdCreate => true,
+        // The signal does nothing to process 1. It may end a child, like any other signal, and the parent goes on.
+        Call::Alarm => false,
+        // The length of the set is a fourth argument. It passes three, so it's refused before it waits or writes.
+        Call::RtSigtimedwait => false,
+        // They only read. And no signal that it could send itself does anything to process 1.
+        Call::RtSigqueueinfo | Call::RtTgsigqueueinfo => false,
+        // The fourth argument is the place of a new entry, and it passes three. So its sets are empty, a wait writes nothing, and it has no time to wait.
+        Call::EpollCreate
         | Call::EpollCreate1
         | Call::EpollCtl
         | Call::EpollWait
-        | Call::EpollPwait
-        | Call::EpollPwait2
-        | Call::Signalfd
-        | Call::Signalfd4
-        | Call::PidfdOpen
-        | Call::PidfdSendSignal
-        | Call::Alarm
-        | Call::Setitimer
-        | Call::Getitimer
-        | Call::TimerfdCreate
-        | Call::TimerfdSettime
-        | Call::TimerfdGettime
-        | Call::Times => false,
+        | Call::EpollPwait => false,
+        // Nobody has written these yet, but they have their places (SLICE5.md, 5.F). Whoever writes one says above what it does.
+        Call::EpollPwait2 => {
+            assert!(
+                !facts::calls().any(|works| works.call == call),
+                "{call:?} works now, so say here whether it takes something that the program needs"
+            );
+            false
+        }
         // Nobody has written these.
         Call::Unknown(_) => false,
+    }
+}
+/// A call that works is in no list of those that nobody has written. `silences` notices that by itself, and here it hears of every number.
+#[test]
+fn each_call_that_works_says_what_it_takes() {
+    for cpu in [OnX86, OnArm] {
+        for call in 0..1_000 {
+            silences(cpu.name(call), [0; 3]);
+        }
     }
 }
 /// The seeds of 500 runs, and one that has met `close(2)`, with the numbers of both CPUs. Such calls are common before
@@ -809,6 +862,21 @@ fn no_random_call_silences_its_program() {
     assert!(silences(Call::Mremap, [0x40_0000, 0x40_1d79, 0x2a41]));
     // The second argument is where the old stack is written to.
     assert!(silences(Call::Sigaltstack, [0, (1 << 47) - 0x100, 0]));
+    // A run has met this one too: four of its arguments were there.
+    assert!(silences(Call::Times, [0x7fff_ffff_de2b, 0, 0]));
+    assert!(silences(Call::Getitimer, [0, 0x7fff_ffff_de2b, 0]));
+    assert!(silences(Call::Setitimer, [0, 0, 0x7fff_ffff_de2b]));
+    assert!(
+        !silences(Call::Times, [0x80_0000, 0, 0]),
+        "it needs none of that"
+    );
+    // The length of the list has 32 bits, so this one is empty, and the time never ends.
+    assert!(silences(Call::Poll, [1, 1 << 63, 0xffff_dd36]));
+    assert!(silences(Call::Ppoll, [1, 1 << 63, 0]));
+    assert!(
+        !silences(Call::Poll, [1, 1 << 63, 1 << 32]),
+        "it doesn't wait"
+    );
     for cpu in [OnX86, OnArm] {
         let (mut left_out, mut others) = (0, [0; 8]);
         for seed in (0..500).chain([MET]) {

@@ -1,0 +1,9 @@
+#!/bin/sh
+# Stand-in for `gh` in `ready::tests`: verifies the commit argument, prints `gh.body`, and exits with `gh.code`.
+head=$(cat gh.head)
+case "$1 $2" in
+  "api repos/"*"/commits/$head/check-runs") ;;
+  *) echo "unexpected args: $*" >&2; exit 2 ;;
+esac
+cat gh.body
+exit "$(cat gh.code)"

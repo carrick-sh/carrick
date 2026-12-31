@@ -36,10 +36,12 @@ use {
 mod about;
 mod args;
 mod attributes;
+mod bell;
 #[cfg(test)]
 mod calls;
 mod chain;
 mod clock;
+mod counter;
 mod descriptors;
 mod door;
 mod epoll;
@@ -56,15 +58,16 @@ mod linux;
 mod load;
 mod long_list;
 mod machine;
-mod marks;
 mod memory;
 #[cfg(carrick_planted)]
 pub mod mistakes;
+mod news;
 mod node;
 mod open;
 mod paths;
 mod pidfd;
 mod pipe;
+mod polls;
 mod prctl;
 mod proc;
 mod process;
@@ -97,6 +100,6 @@ pub use load::{Brought, Loader, Opened, STACK, Start, Strings, place};
 pub use memory::{Most, begin_heap, move_heap};
 use regs::CpuOf;
 pub use regs::{
-    Base, Begins, FrameInputs, Heard, LinuxRegs, RestoreVectors, SigreturnFailed, SigreturnRead,
-    SigreturnReady, SigreturnStage, SigreturnStep,
+    Base, Begins, FrameInputs, Heard, LinuxRegs, Mistake, RestoreVectors, SigreturnFailed,
+    SigreturnRead, SigreturnReady, SigreturnStage, SigreturnStep, StoppedInACall,
 };

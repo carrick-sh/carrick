@@ -9,14 +9,14 @@ use crate::{
     files,
     linux::{Early, LinuxThread},
     load::Steps,
-    node::Place,
+    node::{NodeEnd, Place},
     paths::{
         Found, Last, Path, There, Wanted, Wants, Who, find, may, path_of, place_of, walk_end,
         way_to, what_is,
     },
 };
 use carrick_arch::Arch;
-use carrick_files::{Kind, Writable};
+use carrick_files::{FileEnd, Kind, Writable};
 use carrick_kernel::Cx;
 use carrick_linux_abi::{
     Access, ByteCount, CloseOnExec, Cpu, Device, Errno, Fd, FileKind, How, Make, OpenFlag,
@@ -401,7 +401,19 @@ fn way_of<S: Sys>(
         None => itself(cx, me, folder)?,
     };
     let way = link.target(cx, me);
-    let way = way.map_err(|why| why.into_early(Errno::ENOENT))?;
+    let way = way.map_err(|why| match why {
+        NodeEnd::File(FileEnd::Gone) => Errno::ENOENT.into(),
+        other @ (NodeEnd::Early(_)
+        | NodeEnd::File(
+            FileEnd::Ended(_)
+            | FileEnd::NoMemory
+            | FileEnd::Damaged
+            | FileEnd::OtherKind
+            | FileEnd::Perm
+            | FileEnd::Denied
+            | FileEnd::TooLong,
+        )) => other.into_early(Errno::ENOENT),
+    })?;
     put(cx, to.first(way.len())?, &way)
 }
 fn link_at<S: Sys>(
@@ -435,6 +447,11 @@ fn itself<S: Sys>(
         | What::Output(_)
         | What::Reading(_)
         | What::Writing(_)
+        | What::Counter(_)
+        | What::Timer(_)
+        | What::Set(_)
+        | What::Somebody(_)
+        | What::Signals(_)
         | What::File(..)
         | What::Folder(..) => Err(Errno::ENOENT),
     }

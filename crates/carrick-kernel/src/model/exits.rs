@@ -7,22 +7,31 @@
 //! Even so there are too many. Most scenarios try all orders with up to one or two forced switches. With three, and a lock for each
 //! gate, all but [`two_parents`] were tried once, by hand. Only an exec beside its parent's end has few enough for all orders.
 use super::{
+    about::Stage,
     family::{
         Its, Leaves, Program, all_but_leave, holds_back, leaves_now as leaves, leaves_with, runs,
         used_by, usual, waits_as, waits_by, who_is,
     },
-    linux_family::{Called, Got, Member, Stays},
+    linux_family::{Called, Got, Member, Opened, Stays},
     machine::{beside, join_all, join_the_last, reach, run_all, run_the_last, wait_for},
     platform::{Loom, top, whole},
     signal::Nth,
 };
-use crate::{Cx, Spent};
+use crate::{
+    Cx, Spent,
+    shown::{Says, Watching},
+};
 use carrick_linux_abi::{
     AtItsParentsEnd, ExitCode, FromArg, MaskChange, Orphans, Pid, SigAction, Signal, SignalSet,
     Status, Tid, ToGroup, WaitOptions, WaitidOptions, Whom,
 };
 use carrick_mem::Ref;
-use std::{any::Any, cell::RefCell};
+use carrick_sync::{Until, Watched, wait_any};
+use std::{
+    any::Any,
+    cell::RefCell,
+    pin::{Pin, pin},
+};
 
 scenarios! {
     a_wait_beside_a_parent_and_its_child = a_parent_and_its_child::<Anybody, SHIPS>, Some(2), Some(2);
@@ -53,6 +62,10 @@ scenarios! {
     a_wish_beside_a_thread_that_leaves = a_wish_beside_a_thread_that_leaves::<SHIPS>, Some(2), Some(2);
     the_oldest_waits_beside_two_that_leave = the_oldest_waits_beside_two_that_leave::<SHIPS>, Some(1), Some(1);
     the_parent_and_the_heir_are_two_and_the_heir_waits = the_parent_and_the_heir_are_two::<false, SHIPS>, Some(2), Some(2);
+    whoever_sees_an_end_can_wait = whoever_sees_an_end_can_wait::<SHIPS>, Some(2), Some(2);
+    whoever_opens_it_as_it_ends = whoever_opens_it_as_it_ends::<SHIPS>, Some(2), Some(2);
+    two_open_it_at_once = two_open_it_at_once::<SHIPS>, Some(2), Some(2);
+    whoever_sees_that_it_has_gone = whoever_sees_that_it_has_gone::<SHIPS>, Some(2), Some(2);
 }
 
 type Cpu<'a, 'b, const SHIPS: bool> = &'a mut Cx<'b, Loom<SHIPS>>;
@@ -62,7 +75,11 @@ fn pid(number: u32) -> Pid {
 /// Each ends with its own number.
 pub fn has_ended(number: u32) -> Got {
     let code = ExitCode::new(number).expect("a code");
-    Got::Child(pid(number), Status::Exited(code), used_by(pid(number)))
+    Got::Child(
+        pid(number),
+        Status::Exited(code).into(),
+        used_by(pid(number)),
+    )
 }
 /// `WNOHANG`
 pub fn at_once() -> WaitOptions {
@@ -80,7 +97,7 @@ fn hears<const SHIPS: bool>(cx: Cpu<'_, '_, SHIPS>, its: &Its<Loom<SHIPS>>) -> u
         panic!("a child is there, and its parent hears of nobody")
     };
     let code = ExitCode::new(who.get()).expect("a code");
-    assert_eq!(how, Status::Exited(code), "how it has ended");
+    assert_eq!(how, Status::Exited(code).into(), "how it has ended");
     // It may have waited for children of its own, and those are in there too.
     let has = |spent: Spent| spent.usage.faults.0;
     let its_own = has(used_by(who));
@@ -179,7 +196,7 @@ fn two_wait_for_one<const SHIPS: bool>() {
         let code = ExitCode::new(theirs).expect("a code");
         assert_eq!(
             its.waits(cx, Whom::Everybody, usual()),
-            Got::Child(pid(3), Status::Exited(code), used_by(pid(3))),
+            Got::Child(pid(3), Status::Exited(code).into(), used_by(pid(3))),
             "one of the two gets it"
         );
         everybody_was_heard_of(cx, its);
@@ -705,7 +722,7 @@ fn a_group_signal_beside_an_end<const SHIPS: bool>() {
             Some(IT),
             super::signal::To::Many,
         );
-        assert!(matches!(sent, Ok(true)), "somebody is there");
+        assert_eq!(sent, Ok(true), "somebody is there");
         let has_it = three.signals.waiting(&mut cx.at, Nth::FIRST).has(IT);
         assert!(
             has_it,
@@ -874,4 +891,132 @@ fn the_oldest_waits_beside_two_that_leave<const SHIPS: bool>() {
         drop(rest);
         leaves_with(cx, 0)
     })
+}
+
+/// A descriptor of its child 2, as `CLONE_PIDFD` gives one.
+fn opens<const SHIPS: bool>(cx: Cpu<'_, '_, SHIPS>, its: &Its<Loom<SHIPS>>) -> OfAChild<SHIPS> {
+    let child = who_is(its.member(), pid(2));
+    let opened = its.member().opens_a_child(&mut cx.at, &child);
+    opened.expect("there is memory")
+}
+type OfAChild<const SHIPS: bool> = Opened<Loom<SHIPS>>;
+/// What somebody asks for who doesn't mind the end itself.
+const ONLY_GONE: Stage = Stage {
+    has_ended: false,
+    has_gone: true,
+};
+/// Sleeps until its process has come so far, as `poll` does: it looks, and sleeps if it has found nothing.
+fn sees<const SHIPS: bool>(
+    cx: Cpu<'_, '_, SHIPS>,
+    whose: &OfAChild<SHIPS>,
+    counts: Stage,
+) -> Stage {
+    loop {
+        let now = whose.stage(&mut cx.at);
+        if now.and(counts) != Stage::LIVES {
+            return now;
+        }
+        let watch = pin!(whose.watch(&cx.me, counts));
+        let set = [watch.as_ref() as Pin<&dyn Watched<_>>];
+        let slept = wait_any(&mut cx.at, &cx.me, &set, Until::default());
+        assert!(slept.is_ok(), "nobody ends whoever waits here")
+    }
+}
+/// Process 1 has a descriptor of its child 2, and 2 ends. As soon as that says so, a wait that doesn't sleep finds 2. And as soon as that is
+/// over, the descriptor says that nothing is left of it.
+fn whoever_sees_an_end_can_wait<const SHIPS: bool>() {
+    runs::<SHIPS>(|cx, its| {
+        its.forks(cx, |cx, _| leaves_with(cx, 2));
+        let child = opens(cx, its);
+        let rest: Vec<_> = (all_but_leave::<SHIPS>().into_iter())
+            .map(leaves_beside::<SHIPS>)
+            .collect();
+        let seen = sees(cx, &child, Stage::ENDED);
+        assert_eq!(seen, Stage::ENDED, "nobody has waited for it");
+        let got = its.waits(cx, Whom::One(pid(2)), at_once());
+        assert_eq!(got, has_ended(2), "it has seen the end");
+        assert_eq!(sees(cx, &child, Stage::ENDED), Stage::GONE, "after a wait");
+        join_all::<SHIPS>();
+        everybody_was_heard_of(cx, its);
+        drop((rest, child));
+        leaves_with(cx, 0)
+    })
+}
+/// Process 1 gets the first descriptor of its child 2 as that ends. Whatever comes first, the place where whoever has it waits says how far the end
+/// is.
+fn whoever_opens_it_as_it_ends<const SHIPS: bool>() {
+    runs::<SHIPS>(|cx, its| {
+        its.forks(cx, |cx, _| leaves_with(cx, 2));
+        let child = who_is(its.member(), pid(2));
+        let rest: Vec<_> = (all_but_leave::<SHIPS>().into_iter())
+            .map(leaves_beside::<SHIPS>)
+            .collect();
+        let watched = child.watched(&mut cx.at).expect("there is memory");
+        join_all::<SHIPS>();
+        let now = child.about.end.stage(&mut cx.at);
+        assert_eq!(now.is(), Stage::ENDED, "it has ended");
+        let shown = watched.reads(&mut cx.at);
+        assert_eq!(shown, now, "what whoever waits goes by");
+        assert_eq!(hears(cx, its), 2, "whom it hears of");
+        everybody_was_heard_of(cx, its);
+        drop((rest, child, watched));
+        leaves_with(cx, 0)
+    })
+}
+/// Two threads get a descriptor of child 2 at once, and nobody had one before. Then 2 ends, and each of them goes by a place that says so.
+fn two_open_it_at_once<const SHIPS: bool>() {
+    runs::<SHIPS>(|cx, its| {
+        its.forks(cx, |cx, _| leaves_with(cx, 2));
+        let ends = all_but_leave::<SHIPS>();
+        let child = who_is(its.member(), pid(2));
+        let another = child.clone();
+        beside::<SHIPS>(move || {
+            let watched = another.watched(&mut top()).expect("there is memory");
+            CHILD.set(Some(Box::new(watched)))
+        });
+        let watched = child.watched(&mut cx.at).expect("there is memory");
+        join_all::<SHIPS>();
+        let other = CHILD.take().and_then(|other| other.downcast().ok());
+        let other: Box<Ref<Watching<Stage, Loom<SHIPS>>>> = other.expect("it has one");
+        let rest: Vec<_> = ends.into_iter().map(leaves).collect();
+        for watched in [&watched, &*other] {
+            let shown = watched.reads(&mut cx.at);
+            assert_eq!(shown.is(), Stage::ENDED, "each of the two hears of the end")
+        }
+        assert_eq!(hears(cx, its), 2, "whom it hears of");
+        everybody_was_heard_of(cx, its);
+        drop((rest, child, watched, other));
+        leaves_with(cx, 0)
+    })
+}
+/// Its child 2 has ended, and process 1 waits for it. Another thread has the descriptor too, and sleeps until nothing is left. By then 2 is
+/// nobody's number.
+fn whoever_sees_that_it_has_gone<const SHIPS: bool>() {
+    runs::<SHIPS>(|cx, its| {
+        its.forks(cx, |cx, _| leaves_with(cx, 2));
+        let ends = all_but_leave::<SHIPS>();
+        // Its program has no other way to know which one it is about. The process keeps it as long as it lives, and that is until here.
+        its.gets_a_sibling(cx, |cx, its| {
+            CHILD.with_borrow(|child| {
+                let child = child.as_ref().and_then(|child| child.downcast_ref());
+                let child: &OfAChild<SHIPS> = child.expect("the first thread has put it there");
+                assert_eq!(sees(cx, child, ONLY_GONE), Stage::GONE);
+            });
+            let names = its.member().finds(&mut cx.at, Some(Tid::first_of(pid(2))));
+            assert!(names.is_none(), "its number still names it");
+            cx.end_thread(Status::Exited(ExitCode::new(0).expect("a code")).into())
+        });
+        CHILD.set(Some(Box::new(opens(cx, its))));
+        let rest: Vec<_> = ends.into_iter().map(leaves).collect();
+        beside::<SHIPS>(run_the_last::<SHIPS>);
+        assert_eq!(hears(cx, its), 2, "whom it hears of");
+        join_all::<SHIPS>();
+        everybody_was_heard_of(cx, its);
+        drop((rest, CHILD.take()));
+        leaves_with(cx, 0)
+    })
+}
+std::thread_local! {
+    /// The child whose descriptor two threads have. A CPU's own is no use here: loom runs them all on one.
+    static CHILD: RefCell<Option<Box<dyn Any>>> = const { RefCell::new(None) };
 }

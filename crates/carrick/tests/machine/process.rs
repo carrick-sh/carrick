@@ -126,7 +126,7 @@ fn inherited_output_goes_where_ours_goes() {
             print!("|");
             eprint!("|");
             io::stdout().flush().unwrap();
-            machine.shutdown(Duration::ZERO, LIMIT.time()).unwrap();
+            machine.shutdown(Duration::ZERO, ANSWERS.time()).unwrap();
         })
     };
     let output = child.output().unwrap();
@@ -223,7 +223,7 @@ fn a_slow_lent_descriptor_stops_nothing_else() {
             assert_eq!(output.unwrap().stdout.bytes.len(), 5);
             assert!(!guest_memory().is_empty(), "nobody sees the machine's");
             let (grace, start) = (Duration::from_millis(100), Instant::now());
-            let why = machine.shutdown(grace, LIMIT.time());
+            let why = machine.shutdown(grace, ANSWERS.time());
             let why = why.expect_err("nobody hears that a thread hangs");
             // The program has had it, and then whoever reads.
             assert!(start.elapsed() >= 2 * grace, "{:?}", start.elapsed());
@@ -264,7 +264,9 @@ fn a_line_that_has_gone_waits_for_no_other() {
             let (program, [mut reader, _]) = with_pipes_for_ours(|| machine.run(all));
             assert_eq!(program.unwrap().wait().unwrap(), DONE);
             reader.read_exact(&mut [0; LINE as usize + 1]).unwrap();
-            machine.shutdown(Duration::ZERO, LIMIT.time()).unwrap_err();
+            machine
+                .shutdown(Duration::ZERO, ANSWERS.time())
+                .unwrap_err();
         })
     };
     went_well(child.stdout(To::null()).spawn().unwrap());
@@ -279,11 +281,13 @@ fn two_writes_that_hang_hold_up_nobody() {
             type Ends = fn(Machine);
             let ends: [(&str, Ends); 3] = [
                 ("shutdown", |machine| {
-                    let why = machine.shutdown(Duration::ZERO, LIMIT.time()).unwrap_err();
+                    let why = machine
+                        .shutdown(Duration::ZERO, ANSWERS.time())
+                        .unwrap_err();
                     let words = "nobody has read our [Stdout, Stderr] in time";
                     assert!(why.to_string().contains(words), "{why}");
                 }),
-                ("give_up", |machine| drop(machine.give_up(LIMIT.time()))),
+                ("give_up", |machine| drop(machine.give_up(ANSWERS.time()))),
                 ("the last drop", drop),
             ];
             let before = threads();
@@ -456,7 +460,7 @@ fn whoever_waits_for_a_reader_sleeps() {
                 others < mine / 4,
                 "somebody never sleeps: {others:?} of CPU time beside our {mine:?}"
             );
-            let end = machine.shutdown(Duration::ZERO, LIMIT.time());
+            let end = machine.shutdown(Duration::ZERO, ANSWERS.time());
             end.expect_err("nobody reads");
             drop((program, other, writes));
         })
@@ -493,7 +497,7 @@ fn a_late_reader_gets_all_of_it() {
         let program = machine.run(inherits(all)).unwrap();
         assert_eq!(program.wait().unwrap(), DONE);
         // What the kernel says if it was cut depends on how far it had come.
-        let end = machine.shutdown(LIMIT.time() * 100, LIMIT.time());
+        let end = machine.shutdown(LIMIT.time() * 100, ANSWERS.time());
         end.expect("nobody had time to read the rest");
     })
 }
@@ -510,11 +514,11 @@ fn a_kill_loses_nothing_that_goes_to_our_own_output() {
         wait_for_the_other();
         let machine = one_cpu();
         let program = machine.run(inherits(all)).unwrap();
-        program.kill(LIMIT.time()).unwrap();
+        program.kill(ANSWERS.time()).unwrap();
         // What the kernel says if it was cut depends on how far it had come.
         let end = program.wait();
         assert_eq!(end.expect("the kill has cut its last bytes"), DONE);
-        machine.shutdown(Duration::ZERO, LIMIT.time()).unwrap();
+        machine.shutdown(Duration::ZERO, ANSWERS.time()).unwrap();
     })
 }
 /// Whoever reads `stops` reads the rest too. So when the kernel looks, the answers to both can be there, and here they
@@ -555,9 +559,9 @@ fn a_forked_child_holds_up_nobody() {
             type Ends = fn(Machine);
             let ends: [(&str, Ends); 3] = [
                 ("shutdown", |machine| {
-                    machine.shutdown(Duration::ZERO, LIMIT.time()).unwrap()
+                    machine.shutdown(Duration::ZERO, ANSWERS.time()).unwrap()
                 }),
-                ("give_up", |machine| drop(machine.give_up(LIMIT.time()))),
+                ("give_up", |machine| drop(machine.give_up(ANSWERS.time()))),
                 ("the last drop", drop),
             ];
             // If one of these hangs, this says which.
@@ -672,7 +676,7 @@ fn a_pipe_that_nobody_reads_ends_no_process() {
             drop(first.take_stdout());
             assert_eq!(machine.run(second()).unwrap().wait().unwrap(), DONE);
             assert_eq!(first.wait().unwrap(), DONE);
-            machine.shutdown(Duration::ZERO, LIMIT.time()).unwrap();
+            machine.shutdown(Duration::ZERO, ANSWERS.time()).unwrap();
         })
     };
     went_well(child.stdout(To::null()).spawn().unwrap());
@@ -694,7 +698,7 @@ fn a_lent_pipe_that_nobody_reads() {
                 ..all.end()
             });
             assert_eq!(program.unwrap().wait().unwrap(), DONE);
-            machine.shutdown(Duration::ZERO, LIMIT.time()).unwrap();
+            machine.shutdown(Duration::ZERO, ANSWERS.time()).unwrap();
             // It's another thread that takes it.
             while MAC && HANDLED.load(Relaxed) == 0 {
                 thread::yield_now();
@@ -763,7 +767,7 @@ fn a_handler_installed_later_never_runs_for_a_kick() {
                 handle(SIGNAL, count());
                 let program = machine.run(script().loaded(1).wait(1).end()).unwrap();
                 program.loaded().unwrap();
-                machine.give_up(LIMIT.time());
+                machine.give_up(ANSWERS.time());
             }
             assert_eq!(HANDLED.load(Relaxed), 0);
             let why = builder().start(LIMIT.time() / 2).err();
@@ -937,7 +941,7 @@ fn an_embedder_starts_children_while_an_image_is_mapped() {
                 assert_eq!(program.unwrap().wait().unwrap(), DONE);
             }
             others.join().unwrap();
-            machine.shutdown(Duration::ZERO, LIMIT.time()).unwrap();
+            machine.shutdown(Duration::ZERO, ANSWERS.time()).unwrap();
         })
     };
     went_well(child.stdout(To::null()).spawn().unwrap());
@@ -1018,7 +1022,7 @@ fn the_library_changes_nothing() {
             }
             others.join().unwrap();
 
-            machine.shutdown(Duration::ZERO, LIMIT.time()).unwrap();
+            machine.shutdown(Duration::ZERO, ANSWERS.time()).unwrap();
             assert_eq!(Shared::now(), shared);
             assert_eq!(descriptors(), open);
             // A thread that has been joined may still be there for a moment.

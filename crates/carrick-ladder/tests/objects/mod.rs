@@ -991,7 +991,7 @@ fn behind_the_end_is_sigbus() {
             protect(cx, &space, pages(0, 6), Some(READ)).expect("it's mapped");
             let end = write(cx, &space, va(place(5)), 1);
             assert!(
-                matches!(end, Err(TouchError::Fault)),
+                matches!(end, Err(TouchError::Fault(_))),
                 "it may not write: {end:?}"
             );
         }
@@ -1089,7 +1089,7 @@ fn a_right_that_comes_and_goes() {
             step(cx, Forks::OnceItMayWrite, READ);
             let end = write(cx, &parent, at, 1);
             assert!(
-                matches!(end, Err(TouchError::Fault)),
+                matches!(end, Err(TouchError::Fault(_))),
                 "it may not any more: {end:?}"
             );
             step(cx, Forks::OnceItMayNot, WRITE);
@@ -1111,7 +1111,7 @@ fn a_right_that_comes_and_goes() {
                     protect(cx, space, pages(0, 1), Some(READ)).expect("it's mapped");
                     let end = write(cx, space, at, 1);
                     assert!(
-                        matches!(end, Err(TouchError::Fault)),
+                        matches!(end, Err(TouchError::Fault(_))),
                         "not any more: {end:?}"
                     );
                 })
@@ -1299,11 +1299,13 @@ fn an_images_page_takes_no_extra_holds() {
                     .resolve(&mut cx.at, &cx.me, va(1 << 21), Access::Write)
                     .expect("copy write")
             });
-            // In a planted build, image reads also run the object-page wait hook.
+            // In a planted build, image reads also run the object-page wait hook. Two of the first read's are for a
+            // piece of 64 bytes: it's the first one to want such a piece, and has to cut a frame. One more says that the frame is cut, because
+            // whoever stands in line for memory waits for the other pieces.
             let want = if cfg!(carrick_planted) {
-                (9, 1, 1)
+                (10, 1, 1)
             } else {
-                (8, 0, 1)
+                (9, 0, 1)
             };
             assert_eq!(
                 (cold_read, warm_read, copy_write),

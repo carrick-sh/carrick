@@ -1,16 +1,16 @@
-//! A tree becomes one packed file, and comes back from it as it was.
+//! A folder of the host becomes a packed image, with what Linux says of its files, and comes back as it was. `carrick-pack` has the
+//! tests of the packed file itself.
+/// Reads a packed file.
+#[path = "../../carrick-pack/tests/reader/mod.rs"]
+#[expect(dead_code, reason = "the tests of the packed file use the rest of it")]
 mod reader;
 
 use carrick_linux::{
     About, Contents, Device, Gid, Image, Mode, PackError, Packer, Special, TreePath, Uid, WallTime,
 };
-use carrick_wire::{
-    Cursor, bytes_of,
-    image::{
-        BLOCK, LONGEST_TARGET, Name, NodeNr, PAGE, PackedHead, PackedNode, Piece, VERSION, What,
-    },
-};
-use reader::{Found, Inside, Packed};
+use carrick_linux_abi::Owner;
+use carrick_wire::image::{LONGEST_TARGET, NodeNr, PAGE, PackedHead, VERSION, What};
+use reader::{Inside, Packed};
 use std::{
     cell::RefCell,
     collections::{BTreeMap, BTreeSet},
@@ -25,6 +25,8 @@ use std::{
     sync::atomic::{AtomicU32, Ordering::Relaxed},
     time::{Duration, SystemTime},
 };
+
+type Found = reader::Found<Owner>;
 
 /// A folder of the host that goes when the test ends.
 struct Scratch(PathBuf);
@@ -121,9 +123,7 @@ fn as_the_host_says(top: &Path) -> BTreeMap<Vec<u8>, (Found, (u64, u64))> {
             links,
             runnable: kind.is_file() && is.mode() & 0o111 != 0,
             modified: is.mtime() * 1_000_000_000 + is.mtime_nsec(),
-            mode,
-            owner: (0, 0),
-            is: 0,
+            owner: Owner::new(Device::NONE, Uid(0), Gid(0), Mode(mode)),
             what,
         };
         let inside = path.strip_prefix(top).unwrap().as_os_str().as_bytes();
@@ -237,63 +237,6 @@ fn packing_twice_gives_the_same_bytes() {
         first.all == pack(&other).all,
         "the same names give other bytes"
     );
-}
-
-#[test]
-fn names_are_sorted_by_bytes() {
-    let names = [
-        &b"ab"[..],
-        b"a",
-        b"B",
-        b"a.b",
-        b"a-b",
-        b"a b",
-        b"\xff",
-        "é".as_bytes(),
-        b"0",
-        b"10",
-        b"9",
-    ];
-    let mut packer = Packer::new();
-    packer.folder(&at("/names"), ABOUT).unwrap();
-    for name in names {
-        let path = TreePath::new([b"/names/", name].concat()).unwrap();
-        packer
-            .file(&path, ABOUT, Contents::Here(name.into()))
-            .unwrap();
-    }
-    let packed = Packed::of(Image::of(packer).unwrap().file());
-    // `tree` looks at the order.
-    let tree = packed.tree().unwrap();
-    for name in names {
-        let found = &tree[&[b"/names/", name].concat()];
-        assert_eq!(found.what, Inside::File(name.into()));
-    }
-}
-
-/// Any byte but `/` and zero, in the name of a folder, a file and a link, and in where a link leads. No folder of the host is
-/// asked, because a Mac's can't have such names.
-#[test]
-fn a_name_needs_no_text() {
-    let mut packer = Packer::new();
-    let mut all = BTreeMap::new();
-    for byte in (1..=u8::MAX).filter(|byte| *byte != b'/') {
-        let folder = [&b"/folder"[..], &[byte]].concat();
-        let file = [&folder[..], b"/", &[byte], b"\n \xc3"].concat();
-        let link = [&folder[..], b"/link", &[byte]].concat();
-        let at = |path: &Vec<u8>| TreePath::new(path.clone()).expect("a name of any bytes");
-        packer.folder(&at(&folder), ABOUT).unwrap();
-        let bytes = Contents::Here(vec![byte]);
-        packer.file(&at(&file), ABOUT, bytes).unwrap();
-        packer.link(&at(&link), ABOUT, &[byte]).unwrap();
-        all.insert(folder, Inside::Folder);
-        all.insert(file, Inside::File(vec![byte]));
-        all.insert(link, Inside::Link(vec![byte]));
-    }
-    let tree = without_ours(tree(&Image::of(packer).unwrap())).into_iter();
-    let tree = tree.map(|(path, found)| (path, found.what));
-    let tree: BTreeMap<_, _> = tree.filter(|(path, _)| path != b"/").collect();
-    assert!(tree == all, "a name of any bytes comes back as it was");
 }
 
 #[test]
@@ -420,9 +363,9 @@ fn a_packer_keeps_its_promises() {
             format!(
                 "{} {:o} {} {:x}",
                 path.escape_ascii(),
-                it.mode,
+                it.owner.mode.0,
                 it.links,
-                it.is
+                it.owner.is.0
             )
         })
         .collect();
@@ -439,49 +382,9 @@ fn a_packer_keeps_its_promises() {
         ]
     );
     assert_eq!(tree[&b"/a/pipe"[..]].what, Inside::Special);
-    let owner = |path: &str| (tree[path.as_bytes()].owner, tree[path.as_bytes()].modified);
-    assert_eq!(owner("/a/file"), ((7, 8), -3));
-}
-
-/// A program that maps a file sees what is behind its end.
-#[test]
-fn nothing_lies_between_two_files() {
-    let folder = Scratch::new();
-    let path = folder.join("packed");
-    // Somebody had more in there before.
-    fs::write(&path, vec![0xee; BLOCK as usize + 5]).unwrap();
-    let mut packer = Packer::new();
-    let sizes = [1, 4095, 4096, 4097, 0, 9000];
-    for size in sizes {
-        let bytes = Contents::Here(vec![0xaa; size]);
-        packer.file(&at(&format!("/{size}")), ABOUT, bytes).unwrap();
-    }
-    let mut file = File::options().read(true).write(true).open(&path).unwrap();
-    packer.write(&mut file).unwrap();
-
-    let mut packed = Packed::of(&file);
-    let mut last = 0;
-    let nodes = (1..).map_while(|nr| packed.node(node_nr(nr)).ok());
-    let bytes = nodes.filter_map(|(_, what)| match what {
-        What::File(bytes) => Some(bytes.piece()),
-        What::Folder(_) | What::Link(_) | What::Special => None,
-    });
-    let bytes: Vec<_> = bytes.collect();
-    assert_eq!(bytes.len(), sizes.len() + 3);
-    for piece in bytes {
-        assert!(piece.at().is_multiple_of(PAGE));
-        let from = piece.at() as usize;
-        packed.all[from..][..piece.len() as usize].fill(0);
-        last = last.max(from);
-    }
-    let first: PackedHead = Cursor::new(&packed.all).take().unwrap();
-    let data = &packed.all[first.data_at() as usize..];
-    let stray = data.iter().position(|byte| *byte != 0);
-    assert_eq!(stray, None, "something lies behind the end of a file");
-    assert_eq!(packed.all.len() as u64, BLOCK);
-}
-fn node_nr(nr: u32) -> NodeNr {
-    Cursor::new(bytes_of(&nr)).take().unwrap()
+    let file = &tree[&b"/a/file"[..]];
+    assert_eq!((file.owner.user, file.owner.group), (Uid(7), Gid(8)));
+    assert_eq!(file.modified, -3);
 }
 
 #[test]
@@ -537,8 +440,8 @@ fn carrick_has_files_of_its_own() {
     assert!(hosts.starts_with("127.0.0.1\tlocalhost\n"), "{hosts}");
     assert_eq!(text(&empty, "/etc/resolv.conf"), "");
     let null = &empty[&b"/dev/null"[..]];
-    assert_eq!((null.mode, null.is), (0o020_666, 0x103));
-    assert_eq!(empty[&b"/tmp"[..]].mode, 0o041_777);
+    assert_eq!((null.owner.mode.0, null.owner.is.0), (0o020_666, 0x103));
+    assert_eq!(empty[&b"/tmp"[..]].owner.mode.0, 0o041_777);
 
     // Whatever an image has there, Docker mounts over it.
     let mut packer = Packer::new();
@@ -563,7 +466,7 @@ fn carrick_has_files_of_its_own() {
     }
     assert_eq!(full[&b"/dev/null"[..]].what, Inside::Special);
     assert_eq!(text(&full, "/etc/passwd"), "root");
-    assert_eq!(full[&b"/tmp"[..]].mode, 0o040_640);
+    assert_eq!(full[&b"/tmp"[..]].owner.mode.0, 0o040_640);
     assert_eq!(full.len(), empty.len() + 1);
 
     // Nobody guesses where such a link leads.
@@ -640,63 +543,6 @@ fn one_of_each() -> Packer<'static> {
     packer
 }
 
-/// Folders, links and devices can come in any order, and the file is the same. If the files do, their bytes lie elsewhere,
-/// and a program sees no difference, not even in a file's number.
-#[test]
-fn who_was_added_first_shows_nowhere() {
-    let add = |others: [usize; 5], files: [usize; 3]| {
-        let mut packer = Packer::new();
-        packer.folder(&at("/"), ABOUT).unwrap();
-        for which in others {
-            match which {
-                0 => packer.folder(&at("/b"), ABOUT),
-                1 => packer.folder(&at("/a"), ABOUT),
-                2 => packer.link(&at("/c"), ABOUT, b"a/one"),
-                3 => packer.device(&at("/d"), ABOUT, Special::Pipe),
-                _ => packer.link(&at("/0"), ABOUT, b"b"),
-            }
-            .unwrap();
-        }
-        for which in files {
-            let path = ["/a/one", "/b/two", "/three"][which];
-            packer.file(&at(path), ABOUT, here(path)).unwrap();
-        }
-        Packed::of(Image::of(packer).unwrap().file())
-    };
-    let first = add([0, 1, 2, 3, 4], [0, 1, 2]);
-    for others in [[4, 3, 2, 1, 0], [2, 1, 4, 0, 3]] {
-        let same = add(others, [0, 1, 2]).all == first.all;
-        assert!(same, "somebody sees which folder came first");
-    }
-    let other = add([0, 1, 2, 3, 4], [2, 0, 1]);
-    assert_eq!(other.tree(), first.tree());
-}
-
-/// The names and the ways of the links need many pages, and the files' bytes begin right behind them.
-#[test]
-fn long_texts_have_room() {
-    let mut packer = Packer::new();
-    packer.folder(&at("/"), ABOUT).unwrap();
-    let mut all = BTreeMap::new();
-    for i in 0..400 {
-        let path = format!("/{i:03}{}", "n".repeat(240));
-        let text = format!("{i:03}{}", "w".repeat(700));
-        if i % 2 == 0 {
-            packer.link(&at(&path), ABOUT, text.as_bytes()).unwrap();
-            all.insert(path.into_bytes(), Inside::Link(text.into_bytes()));
-        } else {
-            packer.file(&at(&path), ABOUT, here(&text)).unwrap();
-            all.insert(path.into_bytes(), Inside::File(text.into_bytes()));
-        }
-    }
-    let there = Packed::of(Image::of(packer).unwrap().file()).tree();
-    let there = there.map(|tree| {
-        let named = without_ours(tree).into_iter();
-        let named = named.filter(|(path, _)| path != b"/");
-        named.map(|(path, found)| (path, found.what)).collect()
-    });
-    assert!(there == Ok(all), "a long text has lost its room");
-}
 /// Its owner, its group or everybody else.
 #[test]
 fn whoever_may_run_it_counts() {
@@ -752,158 +598,4 @@ fn other_bytes_have_another_version() {
         DIGESTS.iter().map(|(version, _)| *version).eq(1..=VERSION),
         "a version has no digest"
     );
-}
-
-/// One number after another is wrong in everything but the files' own bytes. Whoever reads the file then hears that it's
-/// damaged, or gets something of this image. Nobody reads outside the file or goes round in a circle.
-#[test]
-fn whatever_is_damaged_has_an_answer() {
-    let mut packed = Packed::of(Image::of(one_of_each()).unwrap().file());
-    let right = packed.tree().unwrap();
-    let head: PackedHead = packed.record(Piece::HEAD);
-    let many = (1..)
-        .map_while(|nr| packed.tables.node(node_nr(nr)))
-        .count() as u32;
-    let (text, data, len) = (head.text_at(), head.data_at(), head.file_len());
-    let used = packed.all[..data as usize]
-        .iter()
-        .rposition(|byte| *byte != 0)
-        .unwrap()
-        + 1;
-    let wanted = [&b"a"[..], b"file", b"zz"].map(|name| Name::new(name).unwrap());
-    let kinds = (1..=many).map(|nr| match packed.node(node_nr(nr)).unwrap().1 {
-        What::File(_) => "file",
-        What::Folder(_) => "folder",
-        What::Link(_) => "link",
-        What::Special => "special",
-    });
-    let kinds: Vec<_> = kinds.collect();
-    let nodes = packed.tables.node(NodeNr::ROOT).unwrap().at() as usize;
-
-    let (mut heads, mut trees) = (0, 0);
-    // The words that nobody looks at: whose, and which.
-    let mut unseen = BTreeSet::new();
-    for at in (0..used.next_multiple_of(8)).step_by(8) {
-        let word = packed.all[at..][..8].to_vec();
-        let was: u64 = Cursor::new(&word).take().unwrap();
-        let all = [
-            0,
-            1,
-            2,
-            3,
-            5,
-            9,
-            u64::from(many),
-            text,
-            data,
-            data + PAGE,
-            len,
-            1 << 31,
-        ];
-        let ends = [1 << 63, u64::MAX, u64::MAX - PAGE + 1, u64::MAX - was];
-        let near = [was ^ 1, was.wrapping_add(1), was.wrapping_sub(1)];
-        let dots = u64::MAX / 255 * u64::from(b'.');
-        let slashes = u64::MAX / 255 * u64::from(b'/');
-        let whole = all
-            .into_iter()
-            .chain(ends)
-            .chain(near)
-            .chain([dots, slashes]);
-        // All of it, and either half.
-        let (low, high) = (0xffff_ffff, 0xffff_ffff << 32);
-        let news = whole.flat_map(|is| [is, was & high | is & low, was & low | is << 32]);
-        let mut seen = false;
-        for is in news.filter(|is| *is != was) {
-            packed.all[at..][..8].copy_from_slice(bytes_of(&is));
-            let Ok(tables) = Packed::look_at(&packed.all) else {
-                heads += 1;
-                seen = true;
-                continue;
-            };
-            packed.tables = tables;
-            // Also what no name leads to any more.
-            for nr in (0..=many + 1).map(node_nr) {
-                let Ok(folder) = packed.folder(nr) else {
-                    // It's an answer, and that is enough.
-                    _ = packed.found(nr);
-                    continue;
-                };
-                _ = packed.climb(nr);
-                for (_, name, _) in packed.list(folder).unwrap_or_default() {
-                    let bad = name.bytes().contains(&b'/');
-                    assert!(!bad, "a slash in a name: {name:?}");
-                }
-                for name in wanted {
-                    _ = packed.look_up(folder, name);
-                }
-            }
-            let tree = packed.tree();
-            trees += u32::from(tree.is_err());
-            seen |= tree.as_ref() != Ok(&right);
-        }
-        packed.all[at..][..8].copy_from_slice(&word);
-        if !seen {
-            let of = at.checked_sub(nodes).map(|at| at / size_of::<PackedNode>());
-            let whose = of.and_then(|nr| kinds.get(nr)).unwrap_or(&"no node");
-            unseen.insert((*whose, at.wrapping_sub(nodes) % size_of::<PackedNode>()));
-        }
-    }
-    assert!(heads > 11 * 20, "only {heads} heads were refused");
-    assert!(trees > 1000, "only {trees} trees were damaged");
-    // A device has no bytes. Any other word is noticed or shows somewhere.
-    let (size, begins) = (16, 24);
-    let nobodys = [("special", size), ("special", begins)];
-    assert_eq!(unseen, BTreeSet::from(nobodys));
-}
-
-/// What a tree can't be, and somebody makes a file of it all the same.
-#[test]
-fn a_tree_that_isnt_one_is_refused() {
-    let mut packed = Packed::of(Image::of(one_of_each()).unwrap().file());
-    let tree = packed.tree().unwrap();
-    let nr = |path: &str| node_nr(tree[path.as_bytes()].nr);
-    let whole = packed.all.clone();
-    let (a, b, c, z) = (nr("/a"), nr("/a/b"), nr("/a/b/c"), nr("/z"));
-    // The place of a folder's name number `place`, in the file.
-    let name = |packed: &Packed, folder: NodeNr, place: u32| {
-        let nr = packed.folder(folder).unwrap().name(place).unwrap();
-        packed.tables.name(nr).unwrap().at() as usize
-    };
-    let of_node = |packed: &Packed, nr: NodeNr| packed.tables.node(nr).unwrap().at() as usize;
-    let (first, second) = (name(&packed, a, 0), name(&packed, a, 1));
-    let to_c = name(&packed, b, 0);
-    let (of_a, of_b) = (of_node(&packed, a), of_node(&packed, b));
-    let mut says = |change: &dyn Fn(&mut Vec<u8>)| {
-        packed.all.clone_from(&whole);
-        change(&mut packed.all);
-        packed.tree().unwrap_err()
-    };
-    let node_of_a_name = 12;
-    let parent_of_a_folder = 12;
-    let put = |at: usize, nr: NodeNr| {
-        move |all: &mut Vec<u8>| all[at..][..4].copy_from_slice(bytes_of(&nr))
-    };
-
-    // `/a/b/c` is `/a` again, or `/a/b` itself, or the root.
-    for above in [a, b, NodeNr::ROOT] {
-        let said = says(&put(to_c + node_of_a_name, above));
-        assert_eq!(said, "this isn't the way to the folder");
-    }
-    // `/a/b/c` is `/z`, so that would be in two folders.
-    let said = says(&put(to_c + node_of_a_name, z));
-    assert_eq!(said, "this isn't the way to the folder");
-    // `/a` says that it's in `/a/b/c`, or in itself.
-    for below in [c, a] {
-        let said = says(&put(of_a + parent_of_a_folder, below));
-        assert_eq!(said, "a node makes no sense");
-    }
-    // `/a/b` says that it's in `/z`, which comes before it.
-    let said = says(&put(of_b + parent_of_a_folder, z));
-    assert_eq!(said, "this isn't the way to the folder");
-    // The first two names of `/a` change places.
-    let said = says(&|all| {
-        let (one, two) = all.split_at_mut(second);
-        one[first..][..16].swap_with_slice(&mut two[..16]);
-    });
-    assert_eq!(said, "the names in a folder aren't sorted");
 }

@@ -1,0 +1,35 @@
+{
+  "program": "timerfd_create",
+  "arch": "aarch64",
+  "program_sha256": "98c086cef3e5c37fc30f45d167bc7ffde6c9be9f4f78eee8aad3af0373b62319",
+  "args": [
+    "wall"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 272,
+  "stdout_sha256": "d39d455fd35171bc29f3b241585b3689ecaac79952a3f20eb1d8ea4cd6e2cac8",
+  "stdout": "at a time of day\n  set 0\n    every so many seconds 0\n      and nanoseconds 0\n    nearly all of 1000 seconds is left 1\n    nothing is left 0\n  and somebody wants to hear if the clock is set 0\n    read -11\n  one that has long passed: read 1\n  a millisecond from now: read 1\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "cef8201013c4a8211e81628c89567f4ac49bd33e8ee41e817ee1e603ec23c2ec",
+    "noticed": [
+      63,
+      64,
+      85,
+      86,
+      87,
+      113
+    ],
+    "unnoticed": []
+  }
+}

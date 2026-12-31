@@ -32,6 +32,18 @@ use std::{
 /// More than any program of the list writes, but for the timed ones.
 const ALL: Stdio = Stdio::Captured { most: 1 << 20 };
 
+/// The memory of a test machine in which programs shall find so much. A kernel with planted mistakes has one more block of 2 MiB for its code, and a
+/// machine has that on top. So its programs find as much as beside a plain kernel, and say the same.
+///
+/// Bare: bytes, as `Builder::memory` takes them.
+pub const fn beside_the_code(memory: u64) -> u64 {
+    if cfg!(carrick_planted) {
+        memory + (2 << 20)
+    } else {
+        memory
+    }
+}
+
 /// How long the kernel has to answer, whenever a test or a tool kills a program or ends a machine. It's no measure of anything: it only
 /// ends what would hang otherwise.
 ///
@@ -91,6 +103,21 @@ pub fn last_words(why: Error) -> String {
         "the kernel gives up: {}",
         why.collect::<Vec<_>>().join("; ")
     )
+}
+/// The same for a test that goes through cases and puts the name of this one before it. What the kernel says comes first, and where it was after
+/// that, because its place moves with every change of the code. So a list can name both the case and the words.
+pub fn gives_up(why: &Error) -> String {
+    let Error::Kernel(wreck) = why else {
+        return format!("the machine is no good any more: {why:?}");
+    };
+    let Some(crash) = wreck.crashes.first() else {
+        return format!("no CPU has stopped: {why:?}");
+    };
+    // A panic says where it was in a line of its own.
+    let words = crash.why.split_once('\n');
+    let words = words.filter(|_| !wrong!(ItsPlaceComesFirst));
+    let words = words.map_or(&crash.why[..], |(_, words)| words);
+    format!("the kernel gives up: {words}\n{why:?}")
 }
 fn host() -> TargetArch {
     TargetArch::host().expect("one of our two CPUs")
@@ -401,7 +428,43 @@ pub fn on_linux(spec: &Spec) -> NativeRecord {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::programs::slice_2;
+    use crate::{named::case_of, programs::slice_2};
+    use carrick_machine::{Crash, Wreck};
+    use carrick_wire::{CpuId, Witness};
+
+    /// The runner looks for a line with both, and for the case in it.
+    #[test]
+    fn a_crash_has_its_case_and_its_words_in_one_line() {
+        let crash = Crash {
+            cpu: CpuId(0),
+            thread: 3,
+            why: "panicked at crates/a/src/b.rs:237:17:\neach program has one from its start"
+                .into(),
+            site: [0; 5],
+        };
+        let wreck = Wreck {
+            why: "CPU 0 gave up".into(),
+            crashes: vec![crash],
+            registers: Vec::new(),
+            stood: None,
+            left_behind: Vec::new(),
+        };
+        let said = format!("way_back: {}", gives_up(&Error::Kernel(wreck.into())));
+        let line = said.lines().next().unwrap_or_default().to_owned().leak();
+        assert_eq!(
+            line, "way_back: the kernel gives up: each program has one from its start",
+            "no list can name both"
+        );
+        let its = case_of(&Witness {
+            test: "carrick-ladder cases_that_run_already",
+            says: line,
+            only_on: None,
+        });
+        assert_eq!(its, Some("way_back"));
+        assert!(said.contains("b.rs:237:17"), "nobody knows where it was");
+        let other = gives_up(&Error::Stopped);
+        assert_eq!(other, "the machine is no good any more: Stopped");
+    }
 
     /// In a child and after an `execve` a case says the same. So only this notices if there is no `execve`.
     #[test]

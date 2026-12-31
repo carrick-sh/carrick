@@ -136,6 +136,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "carrick-d"
+version = "0.0.0"
+dependencies = [
+ "carrick-inspect",
+ "carrick-look",
+ "carrick-machine",
+ "carrick-wire",
+ "serde_json",
+]
+
+[[package]]
 name = "carrick-elf"
 version = "0.0.0"
 dependencies = [
@@ -149,6 +160,15 @@ version = "0.0.0"
 dependencies = [
  "carrick-mem",
  "carrick-sync",
+ "carrick-wire",
+]
+
+[[package]]
+name = "carrick-frames"
+version = "0.0.0"
+dependencies = [
+ "carrick-bare",
+ "carrick-elf",
  "carrick-wire",
 ]
 
@@ -242,8 +262,10 @@ dependencies = [
  "carrick-cpu-arm64",
  "carrick-cpu-model",
  "carrick-cpu-x86",
+ "carrick-d",
  "carrick-elf",
  "carrick-files",
+ "carrick-frames",
  "carrick-guest-linux",
  "carrick-hvf",
  "carrick-inspect",
@@ -255,6 +277,7 @@ dependencies = [
  "carrick-machine",
  "carrick-mem",
  "carrick-oci",
+ "carrick-pack",
  "carrick-soft",
  "carrick-soft-arm64",
  "carrick-soft-x86",
@@ -275,6 +298,7 @@ version = "0.0.0"
 dependencies = [
  "carrick",
  "carrick-linux-abi",
+ "carrick-pack",
  "carrick-wire",
 ]
 
@@ -341,6 +365,13 @@ dependencies = [
  "serde_json",
  "sha2",
  "ureq",
+]
+
+[[package]]
+name = "carrick-pack"
+version = "0.0.0"
+dependencies = [
+ "carrick-wire",
 ]
 
 [[package]]

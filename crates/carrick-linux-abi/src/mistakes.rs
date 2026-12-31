@@ -1,5 +1,24 @@
 //! What can go wrong in this crate, and who notices.
 carrick_wire::mistakes! {
+    /// A handler puts the program counter into the kernel's half. The program hears that its frame is bad, and not where it has gone.
+    NobodyGoesToTheKernelsHalf => ["carrick-linux-abi forged_x86_and_arm64_frames_are_rejected"
+        says "the program goes to 0xffff800000000000"];
+    /// A program adds 2^64 - 1 to an eventfd's number, and doesn't hear that nobody can.
+    AllOnesCanBeAdded => ["carrick-linux-abi what_is_in_an_eventfd" says "all ones"];
+    /// `pidfd_open` takes a flag that nobody has given a meaning.
+    PidfdOpenTakesAnyFlag => ["carrick-linux-abi what_pidfd_open_takes" says "0x1"];
+    /// Two flags that each say who gets the signal, or one that nobody knows.
+    PidfdSendSignalTakesAnyFlag => ["carrick-linux-abi what_pidfd_send_signal_takes" says "0x3"];
+    /// The number of a child and its descriptor go to the same place, and the second one is written over the first.
+    OnePlaceForBothWillDo => ["carrick-linux-abi what_a_record_asks_for" says "[(0, 101000)]"];
+    /// `signalfd4` takes a flag that nobody has given a meaning.
+    SignalfdTakesAnyFlag => ["carrick-linux-abi what_signalfd4_takes" says "0x1"];
+    /// A signal comes from `sigqueue`, and whoever reads it from a signalfd doesn't hear its value.
+    ASignalfdForgetsTheValue => ["carrick-linux-abi what_a_signalfd_says" says "SIGUSR1, -60"];
+    /// `eventfd2` takes a flag that nobody has given a meaning.
+    EventfdTakesAnyFlag => ["carrick-linux-abi what_eventfd2_takes" says "0x2"];
+    /// `timerfd_create` takes a flag that nobody has given a meaning.
+    TimerfdTakesAnyFlag => ["carrick-linux-abi what_a_timerfd_takes" says "0x1"];
     /// A container's program begins at the root, whatever the image says.
     TheFolderGetsLost => ["carrick-linux-abi a_payload_says_where_the_program_is" says "where it is, and where it begins"];
     /// A payload may have more in it than it says.
@@ -45,6 +64,13 @@ carrick_wire::mistakes! {
     /// A program may ask for a time with a second or more in its nanoseconds, and gets a longer one.
     ASecondOfNanoseconds => ["carrick-linux-abi a_time_has_less_than_a_second_of_nanoseconds"
         says "0 s, 1000000000 ns"];
+    /// The same for a timer, which has microseconds.
+    ASecondOfMicroseconds => ["carrick-linux-abi a_timer_has_less_than_a_second_of_microseconds"
+        says "[0, 0, 5, 1000000]"];
+    /// A timer's number has something in the upper half of the register, where Linux doesn't look. The program hears EINVAL.
+    ATimersNumberIsAWholeRegister => ["carrick-linux-abi only_the_low_half_names_a_timer" says "0x100000000"];
+    /// Less than half a second is left of an alarm, and `alarm` says that there was none.
+    NothingIsLeftOfHalfASecond => ["carrick-linux-abi alarm_answers_in_whole_seconds" says "1 ms"];
     /// Each negative number is the clock of some process. So a program hears that nobody has written it, and there is no such clock.
     AnyNegativeNumberIsAClock => ["carrick-linux-abi a_number_is_a_clock_or_isnt" says "clock 0xfffffffb"];
     /// A program sleeps until the clock shows a time. It sleeps for that long instead.
@@ -53,6 +79,8 @@ carrick_wire::mistakes! {
         "carrick-ladder sleeping::a_sleep_ends_with_its_tick_and_not_before" says "until: a tick too late"];
     /// `gettimeofday` gives a time with nanoseconds where a program expects microseconds.
     MicrosecondsAreNanoseconds => ["carrick-linux-abi an_older_call_says_less_of_the_same_time" says "999 ns"];
+    /// `select` refuses a second and more in its microseconds, as `ppoll` does with nanoseconds.
+    TooManyMicrosecondsAreNone => ["carrick-ladder selects::the_time_of_a_select_ends_with_its_tick" says "[1, 2000000]"];
     /// Something above the low half of a count says that there are too many records.
     UpperHalfOfACount => ["carrick-guest-linux each_call_counts_its_records_in_its_own_way"
         says "4294967296 pieces at 0xffffffffffffffff"];
@@ -166,6 +194,8 @@ carrick_wire::mistakes! {
     NobodysOwnGroup => ["carrick-linux-abi whom_setpgid_means" says "-1 to 0"];
     /// A parent that asks how its child ended hears that signal 7 killed it, and not that its code was 7.
     ACodeLooksLikeASignal => ["carrick-linux-abi a_parent_hears_how_its_child_ended" says "after code"];
+    /// A parent hears that its child has stopped, and `WIFSIGNALED` says that the signal has ended it.
+    AStopLooksLikeAnEnd => ["carrick-linux-abi a_parent_hears_how_its_child_ended" says "after a stop"];
     /// An address keeps only its low half. Every test program that is small enough goes on working.
     HalfOfAnAddress => ["carrick-guest-linux an_address_is_in_the_user_half" says "0x7fff00001000"];
     /// A program maps memory to run code in, and can't run it.
@@ -360,4 +390,16 @@ carrick_wire::mistakes! {
     TheSwitchesAreMixedUp => ["carrick-linux-abi a_usage_has_each_number_in_its_place" says "left == right"];
     /// Whoever asks for its children with the low half of -1, as a C library may, asks for nobody.
     ChildrenAreAWholeRegister => ["carrick-linux-abi whose_usage_is_an_int" says "left == right"];
+    /// `epoll_create1` takes flags that Linux doesn't know.
+    ASetTakesAnyFlag => ["carrick-linux-abi epoll::tests::a_set_takes_what_linux_takes" says "bit 0"];
+    /// A program has room for no event, and hears that nothing has come.
+    ASetHasRoomForNone => ["carrick-linux-abi epoll::tests::a_set_takes_what_linux_takes" says "a size of 0"];
+    /// What `epoll_ctl` does is a C `int`, and somebody looks at the whole register.
+    AChangeIsAWholeRegister => ["carrick-linux-abi epoll::tests::a_change_is_an_int" says "1 and 2^32 more"];
+    /// `EPOLLEXCLUSIVE` is taken beside `EPOLLPRI`, and for a file that is watched already.
+    ExclusiveGoesWithAll => ["carrick-linux-abi epoll::tests::exclusive_goes_with_few" says "EpollEvent(2)"];
+    /// `EPOLLONESHOT` counts for nothing.
+    OneShotIsLikeTheOthers => ["carrick-linux-abi epoll::tests::a_file_is_asked_for_what_poll_has" says "OnceAsked"];
+    /// The two halves of a program's number stand the wrong way round. On x86-64 an event has no gap, so they are two numbers here.
+    TheHalvesAreMixedUp => ["carrick-linux-abi epoll::tests::an_event_is_as_long_as_the_cpus" says "left == right"];
 }

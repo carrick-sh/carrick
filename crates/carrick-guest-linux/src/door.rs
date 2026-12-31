@@ -7,8 +7,8 @@ use crate::{
     args::Passed,
     attributes, clock, epoll, eventfd, exec, file_systems, files, folders, futex,
     linux::{Early, LinuxThread},
-    machine, memory, open, pidfd, pipe, prctl, process, read, rseq, signal, signalfd, sleep,
-    sockets, start, timers, turns, usage, users, write,
+    machine, memory, open, paths, pidfd, pipe, polls, prctl, process, read, rseq, signal, signalfd,
+    sleep, sockets, start, timers, turns, usage, users, write,
 };
 use carrick_arch::Arch;
 use carrick_kernel::{Cx, Kill};
@@ -109,9 +109,9 @@ where
         Call::Dup2 => passed.to(|args| files::dup2(cx, me, args)),
         Call::Dup3 => passed.to(|args| files::dup3(cx, me, args)),
         Call::Fcntl => passed.to(|args| files::fcntl(cx, me, args)),
-        Call::Poll => passed.to(|args| files::poll(cx, me, args)),
-        Call::Ppoll => passed.to(|args| files::ppoll(cx, me, args)),
-        Call::Umask => passed.to(|args| files::umask(cx, me, args)),
+        Call::Poll => passed.to(|args| polls::poll(cx, me, args)),
+        Call::Ppoll => passed.to(|args| polls::ppoll(cx, me, args)),
+        Call::Umask => passed.to(|args| paths::umask(cx, me, args)),
 
         Call::Pipe => passed.to(|args| pipe::pipe(cx, me, args)),
         Call::Pipe2 => passed.to(|args| pipe::pipe2(cx, me, args)),
@@ -267,10 +267,13 @@ fn to_wait_for<S: Sys>(
     me: &LinuxThread<S>,
     call: Call,
     passed: &Passed,
-) -> Result<Answer, Early> {
+) -> Result<Answer, Early>
+where
+    <S::A as Arch>::Regs: LinuxRegs,
+{
     match call {
-        Call::Select => passed.to(|args| files::select(cx, me, args)),
-        Call::Pselect6 => passed.to(|args| files::pselect6(cx, me, args)),
+        Call::Select => passed.to(|args| polls::select(cx, me, args)),
+        Call::Pselect6 => passed.to(|args| polls::pselect6(cx, me, args)),
         Call::Eventfd => passed.to(|args| eventfd::eventfd(cx, me, args)),
         Call::Eventfd2 => passed.to(|args| eventfd::eventfd2(cx, me, args)),
         Call::EpollCreate => passed.to(|args| epoll::epoll_create(cx, me, args)),

@@ -1,0 +1,45 @@
+{
+  "program": "epollzoneclose",
+  "arch": "x86_64",
+  "program_sha256": "6384dbb9cf844d799f3bd8610c637d187dd108abd50eef695fac68362e4a9dcf",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 520,
+  "stdout_sha256": "ba5d119f3eb393865c81f0297072aab6d1227a0f72fab4ca3c42d76ee9ca10af",
+  "stdout": "dup_add_rc=0\nsurvives_close_n=1\nsurvives_close_tag=111\ndel_closed_rc=-1\ndel_closed_errno=9\ngone_after_last_close_n=0\nreadd_rc=0\nreadd_errno=0\nreadd_n=1\nreadd_tag=222\ntwo_items_add_rc1=0\ntwo_items_add_rc2=0\ntwo_items_n=2\ntwo_items_tag_sum=3000\nafter_dup_close_n=2\nafter_dup_close_tag_sum=3000\nadd_twice_rc=-1\nadd_twice_errno=17\nmod_unregistered_rc=-1\nmod_unregistered_errno=2\ndel_unregistered_rc=-1\ndel_unregistered_errno=2\nadd_self_rc=-1\nadd_self_errno=22\npipe_add_rc=0\npipe_ready_before_close=1\npipe_gone_after_close=0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "04defff423c18520fb713d8ee774bbfb5d19250efb728cfcea2866136adc9ba0",
+    "noticed": [
+      1,
+      3,
+      7,
+      9,
+      10,
+      13,
+      22,
+      32,
+      158,
+      233,
+      290
+    ],
+    "unnoticed": [
+      11,
+      12,
+      14,
+      131,
+      218,
+      281,
+      291
+    ]
+  }
+}

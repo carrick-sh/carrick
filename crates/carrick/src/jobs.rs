@@ -3,12 +3,12 @@
 //! One lock for all of it, and one condition for whoever waits. Nobody does anything slow under it, so what a
 //! program writes has a lock of its own.
 use crate::{
-    Error, Kept, LaunchSpec, Lent, Stdin, Stdio,
+    Ask, Error, Kept, LaunchSpec, Lent, Stdin, Stdio,
     images::Place,
     input::Source,
     link::{Bad, Batch, GuestBuf, OnlyOne, ReplyTo, Room},
     lock,
-    question::{Answer, Ended, Killing, Question},
+    question::{Answer, Asking, Ended, Killing, Question},
     reactor::{Feed, Known, Near, Reactor, Wake, Woken, refused},
     stdio::{Desk, InputPlace, Lenders, OutputPlace, OwnOutput, own_input},
     threads::{Alarm, words},
@@ -46,7 +46,7 @@ struct Now {
     /// How often it has asked.
     asked: u64,
     /// The kernel has heard of this kill, and hasn't asked since.
-    told: Option<Killing>,
+    told: Option<Told>,
     /// By their number. A program stays until it is over and its [`Running`](crate::Running) has gone.
     jobs: BTreeMap<u32, Job>,
     last_job: u32,
@@ -139,10 +139,44 @@ impl Over {
 struct Job {
     state: State,
     kill: Kill,
+    asks: EachAsk,
     /// Somebody can still ask what became of it.
     wanted: bool,
     /// Whoever reads its pipes sleeps there, and not at `changed`. They hear when it's over, or the machine is.
     reader: Option<Wake>,
+}
+/// What the kernel has heard and hasn't said yet that it's done.
+enum Told {
+    Kill(Killing),
+    Ask(Asking),
+}
+/// How often a program was to be asked for one thing. Whoever wants that remembers which time was theirs. Several that come before the kernel has
+/// asked are one, as the program's signals are.
+#[derive(Clone, Copy, Debug, Default)]
+struct Asks {
+    wanted: u64,
+    told: u64,
+    done: u64,
+}
+#[derive(Clone, Copy, Debug, Default)]
+struct EachAsk {
+    interrupt: Asks,
+    finish: Asks,
+}
+impl EachAsk {
+    fn of(&mut self, what: Ask) -> &mut Asks {
+        match what {
+            Ask::Interrupt => &mut self.interrupt,
+            Ask::Finish => &mut self.finish,
+        }
+    }
+    fn next(&self) -> Option<Ask> {
+        let all = [(Ask::Interrupt, self.interrupt), (Ask::Finish, self.finish)];
+        let next = all.into_iter().find(|(_, asks)| {
+            asks.wanted > asks.told && !(asks.told > 0 && wrong!(ASecondAskIsForgotten))
+        });
+        next.map(|(what, _)| what)
+    }
 }
 /// How far a kill has come. The board remembers it, and not whoever called: that one may have gone when it is done.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -606,6 +640,19 @@ impl Board {
         }
         Ok(())
     }
+    /// Has the kernel ask this program, unless it's over. It hears of that as of a kill, and the program may go on all the same.
+    ///
+    /// If that takes longer than `within`, the program is still asked once the kernel comes to it.
+    pub fn ask(&self, job: JobId, what: Ask, within: Duration) -> Result<(), Error> {
+        let (nth, answer) = {
+            let mut now = self.now();
+            (now.wants_asked(job, what), now.answers())
+        };
+        self.goes(answer);
+        self.wait(Until::after(within), |now| {
+            now.has_asked(job, what, nth).then_some(())
+        })
+    }
     /// For whoever reads the program's pipes, and so can't wait here. It is woken when the program is over, or the
     /// machine. All that the program wrote is in its pipes by then.
     pub fn when_over(&self, job: JobId) -> io::Result<Woken> {
@@ -849,6 +896,7 @@ impl Now {
         let new = Job {
             state: State::Launched,
             kill: Kill::NotAsked,
+            asks: EachAsk::default(),
             wanted: true,
             reader: None,
         };
@@ -909,8 +957,31 @@ impl Now {
         });
         wanted.map(|(&job, _)| JobId(job)).next()
     }
+    /// Which time this is for that program.
+    fn wants_asked(&mut self, job: JobId, what: Ask) -> u64 {
+        let Some(it) = self.jobs.get_mut(&job.0) else {
+            return 0;
+        };
+        let asks = it.asks.of(what);
+        asks.wanted = asks.wanted.saturating_add(1);
+        asks.wanted
+    }
+    /// The kernel has told the program, or that one is over.
+    fn has_asked(&mut self, job: JobId, what: Ask, nth: u64) -> bool {
+        let is_over = self.is_over(job);
+        let asks = self.jobs.get_mut(&job.0).map(|it| *it.asks.of(what));
+        let has_heard =
+            |asks: Asks| asks.done >= nth || asks.told >= nth && wrong!(AnAskReturnsTooEarly);
+        is_over || asks.is_none_or(has_heard)
+    }
+    /// The next one to be asked, unless it has ended meanwhile, and what for.
+    fn next_ask(&self) -> Option<(JobId, Ask)> {
+        let all = self.jobs.iter().filter(|(_, it)| !it.state.is_over());
+        let mut all = all.filter_map(|(&job, it)| Some((JobId(job), it.asks.next()?)));
+        all.next()
+    }
     /// The answer to the kernel's question, if it has asked and somebody wants something of it. So a question stays only for as long as
-    /// nobody does. Kills go before the `Stop`: after that one the kernel asks no more, and nobody would hear that they are done.
+    /// nobody does. Kills and what a program is asked go before the `Stop`: after that one the kernel asks no more, and nobody would hear that they are done.
     fn answers(&mut self) -> Option<Answer> {
         if self.late.is_some() || self.over.is_some() {
             return None;
@@ -926,7 +997,16 @@ impl Now {
                 it.kill = Kill::Told;
             }
             let (killing, answer) = question.kill(job);
-            self.told = Some(killing);
+            self.told = Some(Told::Kill(killing));
+            return Some(answer);
+        }
+        if let Some((job, what)) = self.next_ask() {
+            if let Some(it) = self.jobs.get_mut(&job.0) {
+                let asks = it.asks.of(what);
+                asks.told = asks.wanted;
+            }
+            let (asking, answer) = question.ask(job, what);
+            self.told = Some(Told::Ask(asking));
             return Some(answer);
         }
         if take(&mut self.stop_wanted) {
@@ -935,11 +1015,22 @@ impl Now {
         self.asking = Some(question);
         None
     }
-    /// The kernel has asked again. So it has ended the program that it was told to kill, and nobody waits for whoever reads that one's
-    /// pipes, also if whoever killed it has gone.
-    fn kill_is_done(&mut self) {
-        let Some(killing) = &self.told else {
-            return;
+    /// The kernel has asked again. So it has done what it was told. If that was a kill, the program has ended, and nobody waits for whoever reads
+    /// its pipes, also if whoever killed it has gone.
+    fn what_it_was_told_is_done(&mut self) {
+        let killing = match &self.told {
+            None => return,
+            Some(Told::Kill(killing)) => killing,
+            Some(Told::Ask(asking)) => {
+                if asking.done(self.asked) {
+                    if let Some(it) = self.jobs.get_mut(&asking.job.0) {
+                        let asks = it.asks.of(asking.what);
+                        asks.done = asks.told;
+                    }
+                    self.told = None
+                }
+                return;
+            }
         };
         let (job, Some(ended)) = (killing.job(), killing.done(self.asked)) else {
             return;
@@ -1046,7 +1137,7 @@ impl Board {
         if now.late.is_some() && !wrong!(ALateCpuIsHeard) {
             return Ok(());
         }
-        now.kill_is_done();
+        now.what_it_was_told_is_done();
         let answer = now.answers();
         self.changed.notify_all();
         drop(now);
@@ -1546,6 +1637,7 @@ mod tests {
         let new = Job {
             state: State::Launched,
             kill: Kill::NotAsked,
+            asks: EachAsk::default(),
             wanted: true,
             reader: None,
         };
@@ -1654,6 +1746,14 @@ mod tests {
     /// The kernel has carried out a kill once it asks for the next command.
     #[test]
     fn a_kill_returns_once_it_is_done() {
+        returns_once_it_is_done(|board| board.kill(JOB, Duration::MAX))
+    }
+    /// The same for what the embedder asks a program. So whatever it does next, the program has heard of that before.
+    #[test]
+    fn an_ask_returns_once_it_is_done() {
+        returns_once_it_is_done(|board| board.ask(JOB, Ask::Finish, Duration::MAX))
+    }
+    fn returns_once_it_is_done(tells: fn(&Board) -> Result<(), Error>) {
         for round in 0..ROUNDS {
             let (board, kernel) = (board(), Kernel::new());
             let asks = || {
@@ -1664,7 +1764,7 @@ mod tests {
             let done = Arc::new(AtomicBool::new(false));
             let its = done.clone();
             let kills = Waits::new(&board, move |board| {
-                board.kill(JOB, Duration::MAX).unwrap();
+                tells(board).unwrap();
                 its.load(Relaxed)
             });
             kernel.hears();
@@ -1809,6 +1909,29 @@ mod tests {
             let early = kernel.hears_within(Duration::from_millis(200));
             assert_eq!(early, None, "the other one goes on");
         }
+    }
+    /// Whoever asks a program has no more time, and the program hears of it all the same. Another one asks while the kernel is about to tell it. That
+    /// may be too late for this time, so it's told again.
+    #[test]
+    fn an_ask_that_is_late_is_heard_and_so_is_the_next() {
+        let (board, kernel) = (board(), Kernel::new());
+        let late = board.ask(JOB, Ask::Finish, Duration::ZERO);
+        assert!(matches!(late, Err(Error::NoAnswer)));
+        let hears = || {
+            let heard = kernel.hears_within(Duration::from_secs(20));
+            assert_eq!(heard.map(|(slot, ..)| slot), Some(0), "an ask is lost");
+            let command = kernel.command();
+            assert_eq!((command.verb, command.job), (Verb::Finish as u32, JOB));
+        };
+        asks(&board, &kernel);
+        hears();
+        let second = Waits::new(&board, |board| board.ask(JOB, Ask::Finish, Duration::MAX));
+        assert!(second.hears_early().is_none(), "that was the one before");
+        asks(&board, &kernel);
+        hears();
+        assert!(second.hears_early().is_none(), "the kernel hasn't done it");
+        asks(&board, &kernel);
+        second.hears().unwrap();
     }
     /// The program has ended, and there is no time at all.
     #[test]

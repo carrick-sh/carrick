@@ -1,0 +1,45 @@
+{
+  "program": "windowcoherence",
+  "arch": "aarch64",
+  "program_sha256": "bf9da3c907dfc8a080ef3435039024afd96528f39a6a655b9337f855f90cbf31",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 1384,
+  "stdout_sha256": "175a1cfbd61ca6a1bc2f74306e841710315512a53c9286324691f7f63af44a47",
+  "stdout": "sibling_handoff_spawns=100\nsibling_handoff_touch_mismatches=0\ncompound_retirement_local_keep0_after_unmap_xor=0x0\ncompound_retirement_local_keep0_after_fresh_xor=0x0\ncompound_retirement_local_keep1_after_unmap_xor=0x0\ncompound_retirement_local_keep1_after_fresh_xor=0x0\ncompound_retirement_local_keep2_after_unmap_xor=0x0\ncompound_retirement_local_keep2_after_fresh_xor=0x0\ncompound_retirement_local_keep3_after_unmap_xor=0x0\ncompound_retirement_local_keep3_after_fresh_xor=0x0\ncompound_retirement_sibling_keep0_after_unmap_xor=0x0\ncompound_retirement_sibling_keep0_after_fresh_xor=0x0\ncompound_retirement_sibling_keep1_after_unmap_xor=0x0\ncompound_retirement_sibling_keep1_after_fresh_xor=0x0\ncompound_retirement_sibling_keep2_after_unmap_xor=0x0\ncompound_retirement_sibling_keep2_after_fresh_xor=0x0\ncompound_retirement_sibling_keep3_after_unmap_xor=0x0\ncompound_retirement_sibling_keep3_after_fresh_xor=0x0\nfragment_stress_local_stale_fresh=0\nfragment_stress_local_lost_pattern=0\nfragment_stress_local_nonzero_reuse=0\nfragment_stress_cross_thread_stale_fresh=0\nfragment_stress_cross_thread_lost_pattern=0\nfragment_stress_cross_thread_nonzero_reuse=0\npartial_unmap_reuse_sibling_stale=0x0\npartial_unmap_reuse_same_thread_stale=0x0\nretired_frame_fresh_mapping_sees_sibling_write=0\nworker_rounds=160\npattern_mismatches=0\nnonzero_after_dontneed=0\nnonzero_pristine=0\nchild_mismatches=0\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "3fee3cc6a5fc7853032cd7cbc1d5cb3bde1a57ffd91658b9006f869827398ea0",
+    "noticed": [
+      57,
+      59,
+      63,
+      64,
+      73,
+      134,
+      215,
+      220,
+      222,
+      226,
+      233,
+      260
+    ],
+    "unnoticed": [
+      96,
+      98,
+      132,
+      135,
+      178,
+      214
+    ]
+  }
+}
