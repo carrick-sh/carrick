@@ -1,0 +1,45 @@
+{
+  "program": "epoll_changes",
+  "arch": "x86_64",
+  "program_sha256": "f5f94607c68d1dfdcdbd8f41bc94c4a61aa4681e29eae71ed41fb9fb0d2c64ed",
+  "args": [
+    "within"
+  ],
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 206,
+  "stdout_sha256": "6a590dd355b22f99451fed0d101d04288bd3bab9cf5be2ef47d33f57e5e539f8",
+  "stdout": "a set in the set gets something that is there\n  the thread hears of 1\n    events 1\na timer in the set is set\n  its time comes in 1,000 seconds. The thread waits still 1\n  the thread hears of 3\n    events 1\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "194472f3a93a257c40d5ff486cfba704ecb1525aeb33bc52459e8c137df2dad9",
+    "noticed": [
+      0,
+      1,
+      9,
+      24,
+      39,
+      56,
+      202,
+      233,
+      257,
+      281,
+      283,
+      286,
+      290,
+      291
+    ],
+    "unnoticed": [
+      3
+    ]
+  }
+}
