@@ -338,6 +338,7 @@ mod tests {
                 assert_eq!(may("hello").is_ok(), cfg!(target_os = "linux"));
                 assert!(may("kills").is_err(), "it signals number 1");
                 assert!(may("takes").is_err(), "it takes all the memory there is");
+                assert!(may("any_calls").is_err(), "it makes calls of any kind");
             }
             Err(_) => {
                 for (place, its) in [
