@@ -14,7 +14,7 @@ fn a_millisecond_since(began: std::time::Instant) -> bool {
 }
 
 fn main() {
-    // clock_gettime for several clocks: rc==0 and tv_sec>0 (boolean each).
+    // clock_gettime for several clocks: rc==0 and time > 0 (seconds or nanoseconds).
     for (name, id) in [
         ("realtime", libc::CLOCK_REALTIME),
         ("monotonic", libc::CLOCK_MONOTONIC),
@@ -27,12 +27,8 @@ fn main() {
             println!("clock_gettime_{}=ERR:{}", name, errno());
         } else {
             let ts = unsafe { ts.assume_init() };
-            println!(
-                "clock_gettime_{} rc={} sec_positive={}",
-                name,
-                rc,
-                ts.tv_sec > 0
-            );
+            let positive = ts.tv_sec > 0 || (ts.tv_sec == 0 && ts.tv_nsec > 0);
+            println!("clock_gettime_{} rc={} positive={}", name, rc, positive);
         }
     }
 

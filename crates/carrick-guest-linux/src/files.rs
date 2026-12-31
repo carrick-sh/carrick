@@ -18,23 +18,17 @@ use carrick_kernel::{Cx, Found, Stream, StreamEnd};
 use carrick_linux_abi::{
     Access, Answer, ByteCount, CloseOnExec, CloseRangeFlags, Control, ControlNumber, Cpu,
     Dup3Flags, Errno, Fd, FdRange, Feature, FileAdvice, FileCommand, Limit, Offset, OpenFlag,
-    OpenFlags, Umask,
+    OpenFlags,
 };
 use carrick_mem::{Pool, Ref, Sys, TakeError, Transfer, UserRange};
-use carrick_sync::{At, Law, Level, Locked, ObjectL, Top};
+use carrick_sync::{At, Top};
 use carrick_wire::wrong;
-use core::{iter, mem::replace};
+use core::iter;
 
 const STAYS: CloseOnExec = CloseOnExec(false);
 
 pub(crate) struct OfProcess<S: Sys> {
     pub(crate) open: Files<S>,
-    mask: Locked<Mask, ObjectL, S>,
-}
-struct Mask(Umask);
-impl Law for Mask {
-    /// Any will do.
-    fn settle<L: Level>(&mut self, _: &mut At<'_, L>) {}
 }
 impl<S: Sys> OfProcess<S> {
     /// For a program that the host starts. 0 can only be read, and 1 and 2 can only be written. Each is the null device if nobody
@@ -61,10 +55,9 @@ impl<S: Sys> OfProcess<S> {
             open.open(at, file, any, STAYS)
                 .map_err(NoChange::at_the_start)?;
         }
-        let mask = Locked::new(Mask(Umask::USUAL));
-        Ok(OfProcess { open, mask })
+        Ok(OfProcess { open })
     }
-    /// For a child, before its fork is committed: fork(2), umask(2).
+    /// For a child, before its fork is committed: fork(2).
     pub(crate) fn copy(&self, cx: &mut Cx<'_, S>, me: &LinuxThread<S>) -> Result<Self, Early> {
         let mut copying = signal::wait_until_fatal(cx, me, |cx, fatal| {
             Copying::new(&self.open, &mut cx.at, &cx.me, fatal)
@@ -80,12 +73,7 @@ impl<S: Sys> OfProcess<S> {
                 return Err(why);
             }
         };
-        let mut mask = self.mask.with(&mut cx.at, |now, _| now.0);
-        if wrong!(AChildHasTheUsualMask) {
-            mask = Umask::USUAL
-        }
-        let mask = Locked::new(Mask(mask));
-        Ok(OfProcess { open, mask })
+        Ok(OfProcess { open })
     }
     /// Only for a mistake.
     pub(crate) fn opens_its_own_input(
@@ -697,19 +685,5 @@ pub(crate) fn fadvise64<S: Sys>(
     let _: FileAdvice = args.advice.read()?;
     Ok(())
 }
-arguments! {
-    pub(crate) struct UmaskArgs { mask: Umask }
-}
-/// umask(2). It answers the mask from before.
-pub(crate) fn umask<S: Sys>(
-    cx: &mut Cx<'_, S>,
-    me: &LinuxThread<S>,
-    args: UmaskArgs,
-) -> Result<Umask, Early> {
-    let new = args.mask.read();
-    let mask = &me.process.files.mask;
-    Ok(mask.with(&mut cx.at, |now, _| replace(&mut now.0, new)))
-}
-
 #[cfg(test)]
 mod tests;

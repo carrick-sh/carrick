@@ -329,9 +329,58 @@ fn main(start: Start) {
     match start.part {
         b"" => check_basic(),
         b"sigtimedwait" => check_sigtimedwait(),
+        b"stopped" => check_stopped(),
         _ => no_such_part(),
     }
     exit(0);
+}
+
+fn check_stopped() {
+    const SIGSTOP: u64 = 19;
+    const SIGCONT: u64 = 18;
+    const WUNTRACED: u64 = 2;
+    const WCONTINUED: u64 = 8;
+
+    let mut buf = [0u8; 4096];
+    let p = make_pipe();
+    let child = fork();
+    if child == 0 {
+        must(call(CLOSE, [p[1]]));
+        must(call(
+            PRCTL,
+            [PR_SET_NAME, c"stopped_kid".as_ptr() as u64, 0, 0, 0],
+        ));
+        let mut b = [0u8; 1];
+        let _ = call(READ, [p[0], b.as_mut_ptr() as u64, 1]);
+        exit(0);
+    }
+    must(call(CLOSE, [p[0]]));
+    wait_sleeps_in(child, child, READ);
+    must(call(KILL, [child, SIGSTOP]));
+    let mut wstatus: u32 = 0;
+    let w = must(call(WAIT4, [child, &raw mut wstatus as u64, WUNTRACED, 0]));
+    title(b"stopped child");
+    say(b"  waited_same ", (w == child).into());
+    say(b"  stopped_sig ", ((wstatus >> 8) & 0xff) as i64);
+
+    let pid_path = path_pid_status(child);
+    let n = must(read_file(pid_path.as_cstr(), &mut buf)) as usize;
+    say_field_text(b"  pid ", &buf[..n], b"Name:\t");
+    say_field_text(b"  pid ", &buf[..n], b"State:\t");
+
+    let task_path = path_task_status(child, child);
+    let n = must(read_file(task_path.as_cstr(), &mut buf)) as usize;
+    say_field_text(b"  task ", &buf[..n], b"Name:\t");
+    say_field_text(b"  task ", &buf[..n], b"State:\t");
+
+    must(call(KILL, [child, SIGCONT]));
+    let mut cstatus: u32 = 0;
+    let cw = must(call(WAIT4, [child, &raw mut cstatus as u64, WCONTINUED, 0]));
+    say(b"  continued_same ", (cw == child).into());
+    let one = [1u8];
+    must(call(WRITE, [p[1], one.as_ptr() as u64, 1]));
+    must(call(CLOSE, [p[1]]));
+    ended(child, 0);
 }
 
 fn check_sigtimedwait() {
