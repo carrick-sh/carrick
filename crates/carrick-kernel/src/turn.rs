@@ -7,7 +7,9 @@
 //! thread *has got on*: it has made a call or a fault, or its program has run for [a while](Turn::new). Only time in the program counts for
 //! that, and not the time that interrupts and the way out take, because on a slow CPU those take longer than any number that we could choose.
 //! Until then the arrival *waits*, and the CPU's alarm says when to look again: the *brake*. Whoever comes later moves it no further. Each one in a turn is twice as long as the last. So
-//! however long the way out takes, one of them is longer. The end of the slice ends all that. A thread that sleeps gives its CPU up, also in a
+//! however long the way out takes, one of them is longer. The end of the slice ends all that, and goes before the brake. So all this needs a way out
+//! that is shorter than a slice of 3 ms. If it took longer each time, nobody would ever get on. A soft CPU needs less than 0.1 ms. If its host stops it
+//! for longer, that costs the thread this one turn. A thread that sleeps gives its CPU up, also in a
 //! fault, and has a new turn after that.
 //!
 //! **How the CPU knows whether the program ran,** if an interrupt stops it: the clock can't say it, because the way out is in that time too. The
