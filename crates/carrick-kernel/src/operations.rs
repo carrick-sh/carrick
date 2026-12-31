@@ -1475,6 +1475,16 @@ impl<S: Sys> Operations<S> {
         Lookout::ends(self.lookout.clone(), &mut at.lend());
         finishes::<S>(&mut at.lend())
     }
+    /// Under a mistake: of the first row.
+    #[cfg(carrick_planted)]
+    fn tells_what_is_left(&self, here: &mut Here<'_, '_, S>) {
+        let first = |rows: &Rows<S>| rows.all.first().map(|(_, row)| row.clone());
+        if let Some(row) = self.ended.rows.with(here.at, |rows, _| first(rows)) {
+            while let Some(over) = row.closes(here.at, Closes::TheProgramGoes) {
+                over.op.ends_here().tells(here)
+            }
+        }
+    }
     /// Under a mistake.
     #[cfg(carrick_planted)]
     fn closes_all_and_forgets_none(&self, at: &mut At<'_, Top>) {
@@ -1551,11 +1561,16 @@ impl<S: Sys> Pooled for Serves<S> {
 impl<S: Sys> HiddenRole<S> for Serves<S> {
     fn lives(&self, cx: &mut Hidden<'_, S>) {
         let Serves(operations) = self;
-        operations.goes_round(&mut Here {
+        let here = &mut Here {
             at: &mut cx.at,
             me: &cx.me,
             space: &cx.space,
-        });
+        };
+        operations.goes_round(here);
+        #[cfg(carrick_planted)]
+        if wrong!(ItTellsAfterTheEnd) {
+            operations.tells_what_is_left(here)
+        }
         operations.lets_go(&mut cx.at)
     }
 }
