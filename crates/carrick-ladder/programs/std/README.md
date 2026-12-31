@@ -101,6 +101,11 @@ Slice 5's `itimer` program (from `old`) lives in `../std-slice5-itimer.x86_64.ta
 
 - **No wall-clock timeout in the spin loop:** `itimer` spins until the expected signals arrive instead of giving up after 10 s, so a lost signal hangs rather than failing on a slow machine, and checks every syscall return value with `must`.
 
+Slice 6's first old programs (`pathflagmatrix`, `nativeprefixwrite`, from `old`) live in `../std-slice6-prep.x86_64.tar.xz` and `../std-slice6-prep.aarch64.tar.xz`. What we changed:
+
+- **`pathflagmatrix` sizes `Statx` to 256 bytes (`_rest: [u8; 256 - 128]`)** instead of 240 bytes, with a compile-time size assertion, so `statx` no longer overwrites the stack; uses `/dev/shm/pathflagmatrix_<pid>` so it runs on a read-only rootfs; and cuts the deferred `openat2` section (#5824) and `renameat2_cross_dir_exchange_ok` (`RENAME_EXCHANGE`, #5826) while keeping all 51 checks across `fstatat`, `statx`, `renameat2`, `unlinkat`, `faccessat2`, `fchownat`, and `utimensat`.
+- **`nativeprefixwrite` creates and cleans up its own directory in `/dev/shm/nativeprefixwrite_<pid>`** instead of expecting a harness-provided `/out` directory.
+
 ## Three of our own
 
 `first_mutex`, `mutex_rounds` and `trees` aren't from the old carrick. They are here because they need a C library: the first two ask for musl's threads and its mutex, and the last one for its allocator, which has one lock for all threads. `mutex_rounds` is `first_mutex` with few steps, for whoever wants a million rounds of it. Their files are in slice 4's archives.
