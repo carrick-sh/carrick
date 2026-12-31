@@ -223,7 +223,8 @@ where
             waits,
             at_its_end,
         } => {
-            let stands = if shares_its_folder {
+            let forgotten = shares_memory && wrong!(ItsMemoryIsAllThatItLends);
+            let stands = if shares_its_folder && !forgotten {
                 Stands::WithItsParent
             } else {
                 Stands::ByItself
