@@ -1371,7 +1371,11 @@ impl<S: Sys> Frames<S> {
         self.free.with(at, |free, _| {
             free.chosen = chosen;
             if !wrong!(ThePickerGoesByOldNotes) {
-                free.line.waits_for_these_too(self.gives.load(Relaxed))
+                let mut gives = self.gives.load(Relaxed);
+                if wrong!(TheMarkForgetsItsOwnCpu) {
+                    gives &= !(1 << S::A::cpu().id.0)
+                }
+                free.line.waits_for_these_too(gives)
             }
         });
         let answer = self.free.wait_beside(at, me, Wish::Marks(turn));

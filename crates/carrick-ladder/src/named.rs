@@ -554,8 +554,8 @@ mod tests {
             cases.iter().map(|case| case.name).collect()
         };
         const STUMBLES: &str = "carrick-ladder memory_may_run_out_anywhere";
-        // Carrick can't run `stop_threads` yet, so it stumbles nowhere.
-        let new = ["forks_like_glibc", "stop_threads", "no_program"];
+        // Carrick can't run `cpu_limit` yet, so it stumbles nowhere.
+        let new = ["forks_like_glibc", "cpu_limit", "no_program"];
         let both = ["forks_like_glibc", "forks_like_glibc-shared"];
         assert_eq!(
             names(STUMBLES, &new),
@@ -633,8 +633,8 @@ mod tests {
     #[test]
     fn a_later_case_waits() {
         let arch = TargetArch::X86_64;
-        let new = ["forks_like_glibc", "stop_threads", "nobody"];
-        let later = ["stop_threads", "stop_threads-waits", "stop_threads-vfork"];
+        let new = ["forks_like_glibc", "cpu_limit", "nobody"];
+        let later = ["cpu_limit", "cpu_limit-keeps", "cpu_limit-threads"];
         assert_eq!(waits(&new, arch), later, "nobody hears of the later ones");
         let pass = ["forks_like_glibc", "forks_like_glibc-shared"];
         let pass = pass.map(|case| (case, Some(MANUAL)));
