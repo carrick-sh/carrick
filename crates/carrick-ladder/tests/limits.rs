@@ -623,11 +623,11 @@ fn a_part_doesnt_name_a_file_that_is_gone() {
 #[test]
 fn a_split_word_that_no_test_has_is_red() {
     for (env_var, want) in [
-        ("NO_ONE", "no test has the first word"),
-        ("NO_TURNS", "no other test has the second word"),
-        ("NO_OTHER", "every test has one of them"),
+        ("NO_ONE", "no test has only the word \"model::memory::\""),
+        ("NO_TURNS", "no test has only the word \"model::pieces::\""),
+        ("NO_OTHER", "no test has none of them"),
     ] {
-        for part in ["kernel", "pages", "turns", "models"] {
+        for part in ["kernel", "waits", "pages", "turns", "models", "long-models"] {
             let mut sh = checks(&root(), part);
             sh.env(env_var, "yes");
             let out = sh.output().expect("sh");
@@ -638,6 +638,19 @@ fn a_split_word_that_no_test_has_is_red() {
                 "{part} ({env_var}) did not explain why it failed: {said}"
             );
         }
+    }
+}
+/// The same for the word that splits the tests of the guests' crates.
+///
+/// No mistake: the check is in the script, and nothing can be planted there.
+#[test]
+fn guests_without_models_are_red() {
+    for part in ["guests", "guest-models"] {
+        let mut sh = checks(&root(), part);
+        let out = sh.env("NO_ONE", "yes").output().expect("sh");
+        let said = String::from_utf8(out.stderr).expect("text");
+        assert!(!out.status.success(), "{part} passed without a model");
+        assert!(said.contains("no test has that word"), "{part}: {said}")
     }
 }
 /// A red test hides no other one, and the part is red all the same. And a `compile_fail` test sees which error it gets.
