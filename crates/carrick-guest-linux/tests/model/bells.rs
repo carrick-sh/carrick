@@ -11,7 +11,7 @@ use bell::{Bell, SetTo};
 use carrick_kernel::Moment;
 use carrick_linux_abi::TimerCount;
 use carrick_mem::{Pool, Ref};
-use carrick_sync::{Platform, Ticks, Until, Watched, wait_any};
+use carrick_sync::{NextTime, Platform, Ticks, Until, Watched, wait_any};
 use core::time::Duration;
 use std::{
     boxed::Box,
@@ -80,7 +80,7 @@ impl<const SHIPS: bool> Timerfd<SHIPS> {
 /// It's so late, and this CPU's clock hears of it.
 fn rings_at<const SHIPS: bool>(now: u64) {
     it_is(Ticks(now));
-    Loom::<SHIPS>::clock().tick(&mut top(), Ticks(now));
+    while Loom::<SHIPS>::clock().tick(&mut top(), Ticks(now)) == NextTime::ARest {}
     drain()
 }
 
