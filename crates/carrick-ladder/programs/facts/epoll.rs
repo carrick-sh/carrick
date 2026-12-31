@@ -4,11 +4,19 @@ pub const PROGRAM: Program = Program::manual(
     "epoll",
     &[
         Facts {
-            due: Due::With(Slice(5)),
+            due: Due::Later {
+                slice: Slice(5),
+                until: Until::AProgramNeedsIt,
+                why: "its last part lets one set watch another. No program that the step has to run does that (#5693)",
+            },
             ..Facts::of(Case::plain("epoll"))
         },
         Facts {
-            due: Due::With(Slice(5)),
+            due: Due::Later {
+                slice: Slice(5),
+                until: Until::ItsCalls,
+                why: "it asks for `epoll_pwait2`. No program that the step has to run does that (#5693)",
+            },
             ..Facts::of(Case {
                 name: "epoll-nanoseconds",
                 args: &["nanoseconds"],
@@ -47,7 +55,11 @@ pub const PROGRAM: Program = Program::manual(
             })
         },
         Facts {
-            due: Due::With(Slice(5)),
+            due: Due::Later {
+                slice: Slice(5),
+                until: Until::Slice(8),
+                why: "it needs a stream of two sockets",
+            },
             ..Facts::of(Case {
                 name: "epoll-wait",
                 args: &["wait"],

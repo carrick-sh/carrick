@@ -5,6 +5,8 @@ carrick_wire::mistakes! {
         says "how the parent ended"];
     /// `CLONE_FS` does nothing: the child has its own folder and umask.
     CloneFsIsForgotten => ["carrick-ladder cases_that_run_already" says "clone-folder: not as on Linux"];
+    /// `CLONE_FS` does nothing for a child in its parent's memory.
+    ItsMemoryIsAllThatItLends => ["carrick-ladder cases_that_run_already" says "clone-folder: not as on Linux"];
     /// Each child has its parent's folder and umask, and moves it.
     EveryChildStandsWithItsParent => ["carrick-ladder cases_that_run_already" says "clone-folder: not as on Linux"];
     /// `/..` leads out of a program's root, if that isn't the image's.

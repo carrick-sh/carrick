@@ -376,6 +376,14 @@ carrick_wire::mistakes! {
     TheNightForgetsAPart => ["carrick-ladder part::tests::the_night_tries_each_part_of_the_long_cases" says "a part is never tried"];
     /// A case has more places than the kernel can list. Each part tries a few by chance, and passes.
     APartNeedsNoList => ["carrick-ladder a_part_without_a_list_is_wrong" says "a part passes without its places"];
+    /// A case has more places than the kernel can list. A run of this case alone goes to none of them by itself, and passes.
+    NoKindIsAMust => ["carrick-ladder a_program_alone_stumbles_at_each_kind_of_place" says "it has tried the first place of each kind"];
+    /// How many places a case has differs from run to run, and only if they are few enough this time, a run alone has to go to all of them.
+    LuckSaysWhatIsAMust => ["carrick-ladder luck_does_not_say_what_is_a_must" says "with a few places less it would have to go to all of them"];
+    /// The same, and a run that got to none of them passes too.
+    NobodyCountsTheKinds => ["carrick-ladder a_run_alone_gets_to_some_kinds" says "a run passes that got to no kind of place"];
+    /// A run alone has more to do than it has time for, and goes on until something else ends it.
+    ARunAloneIgnoresItsTime => ["carrick-ladder a_run_alone_says_that_its_time_is_over" says "it goes on past its time"];
     /// Nearly all runs of a part never get to their places, and the part passes.
     APartMayMissNearlyAll => ["carrick-ladder a_part_gets_to_some_of_its_places" says "a part passes that has missed nearly all"];
     /// A run is told its part of the places, and leaves some of it out. All parts together lack them.
@@ -408,6 +416,8 @@ carrick_wire::mistakes! {
     ARecordMayBeMissing => ["carrick-ladder ready::tests::a_case_without_its_record_is_named" says "a record that has gone"];
     /// A new program of a later slice runs already, and nobody tries it beside busy processes. The text doesn't say so either.
     WhatRunsAlreadyMayFail => ["carrick-ladder named::tests::a_later_case_waits" says "nobody runs it beside busy processes"];
+    /// A case that still misses a call stumbles too, and no record says what is right for it there.
+    WhoeverWaitsStumblesToo => ["carrick-ladder named::tests::whoever_waits_doesnt_stumble" says "a case that still misses a call stumbles"];
     /// The text says nothing of the cases that nobody can check yet.
     NobodySaysWhoWaits => ["carrick-ladder named::tests::a_later_case_waits" says "nobody hears of the later ones"];
     /// Nobody hears that a new test may notice nothing at all.

@@ -3,8 +3,9 @@
 //!
 //! `stopmatrix waits` asks every kind of wait the same nine questions, and needs no clock for it: a thread that sleeps
 //! says so in `/proc/<pid>/task/<tid>/stat`. After a stop it is woken in any case. Then it either comes back, or it sleeps
-//! again. `stopmatrix clocks` asks what became of the time, with two seconds for each question. `stopmatrix edges` has the
-//! lines that show how Linux does it: a stop makes a call leave the kernel and come back. No manual page says any of them.
+//! again. `stopmatrix clocks` asks what became of the time, with two seconds for each question, or more if the machine is
+//! slow. `stopmatrix edges` has the lines that show how Linux does it: a stop makes a call leave the kernel and come back. No
+//! manual page says any of them.
 //!
 //! Process 1 of a container can't be stopped from inside it. So for each line one process stops another. They run side by
 //! side, and the first process prints what they found in the order of the questions.
@@ -33,6 +34,8 @@ struct Shared {
     began: AtomicI64,
     rest: [AtomicI64; 2],
     more: [AtomicI64; 2],
+    /// By the wall clock: when a wait until such a time has to end, and when the child came back.
+    wall: [AtomicI64; 2],
 }
 
 /// Where the handlers find it.
@@ -230,10 +233,12 @@ impl Ask {
     unsafe fn call(&self, other: i32) -> i64 {
         let mut byte = 0u8;
         let word = &shared().word;
+        let wall = now(libc::CLOCK_REALTIME) + self.time;
+        shared().wall[0].store(wall, SeqCst);
         let (how_long, monotonic, wall) = (
             time(self.time),
             time(now(libc::CLOCK_MONOTONIC) + self.time),
-            time(now(libc::CLOCK_REALTIME) + self.time),
+            time(wall),
         );
         let ms = (self.time / 1_000_000) as i32;
         let mut look = libc::pollfd {
@@ -378,6 +383,11 @@ impl Ask {
     }
     /// A child that waits, once `prepare` has run in it.
     unsafe fn child(&self, prepare: impl FnOnce()) -> Child {
+        self.child_if_it_waits(prepare)
+            .expect("it came back at once")
+    }
+    /// The same, if its wait can be over before anybody has seen it sleep. Then there is none.
+    unsafe fn child_if_it_waits(&self, prepare: impl FnOnce()) -> Option<Child> {
         let pid = must(libc::fork());
         if pid == 0 {
             // SIGTSTP stops nobody whose group has no parent outside of it in the same session. In a group of its own the
@@ -411,6 +421,7 @@ impl Ask {
             let answer = self.call(other);
             shared().back.store(1, SeqCst);
             shared().more[0].store(now(libc::CLOCK_MONOTONIC), SeqCst);
+            shared().wall[1].store(now(libc::CLOCK_REALTIME), SeqCst);
             shared().more[1].store(blocked() as i64, SeqCst);
             shared().answer.store(answer, SeqCst);
             shared().over.store(1, SeqCst);
@@ -420,8 +431,7 @@ impl Ask {
         while shared().ready.load(SeqCst) == 0 {
             child.lives(pid);
         }
-        assert!(child.sleeps(), "it came back at once");
-        child
+        child.sleeps().then_some(child)
     }
     /// What the wait is for comes.
     unsafe fn wake(&self, child: &Child) {
@@ -600,43 +610,85 @@ unsafe fn one_wait(wait: Wait, happens: usize) -> String {
     said
 }
 
-/// The stop lasts until the time of the wait is over.
-unsafe fn longer_than_the_wait(wait: Wait) -> String {
-    const TIME: i64 = 2 * SECOND;
-    let ask = Ask::new(wait, TIME);
-    let child = ask.child(|| {});
-    child.stops(libc::SIGSTOP);
-    sleep_until(shared().began.load(SeqCst) + TIME + SECOND / 4);
-    child.goes_on();
-    // Who counts from the stop has still two seconds to wait, and who has gone on counting has none.
-    let middle = now(libc::CLOCK_MONOTONIC) + TIME / 2;
-    while now(libc::CLOCK_MONOTONIC) < middle && shared().over.load(SeqCst) == 0 {
-        sleep_until(now(libc::CLOCK_MONOTONIC) + SECOND / 100);
+/// How long the waits last whose time is asked about: two seconds. If the machine was too slow to tell, twice as long, and then once more.
+///
+/// A process that has no CPU comes back late, whatever the kernel did with its time. So a late one says only "at least so long". What is said
+/// here is what the clock proves, however slow the machine is, and otherwise nothing (#5768).
+unsafe fn asks(question: impl Fn(i64) -> Option<String>) -> String {
+    let times = [2, 4, 8];
+    times
+        .iter()
+        .find_map(|seconds| {
+            // The child before this one still has its own.
+            new_shared();
+            question(seconds * SECOND)
+        })
+        .unwrap_or_else(|| "no answer, however long it lasts".into())
+}
+/// Does the time of this one stand still in a stop? arm64 has no `poll`, and the C library asks with `ppoll` then.
+fn stands_still(wait: Wait) -> bool {
+    [Ppoll, Select, Pselect].contains(&wait) || wait == Poll && cfg!(target_arch = "aarch64")
+}
+/// The stop lasts until the time of the wait is over. If that stands still, the stop comes late, as on a slow machine: less than half is left.
+unsafe fn longer_than_the_wait(wait: Wait, time: i64) -> Option<String> {
+    let ask = Ask::new(wait, time);
+    let child = ask.child_if_it_waits(|| {})?;
+    let began = shared().began.load(SeqCst);
+    if stands_still(wait) {
+        sleep_until(began + time * 3 / 5);
     }
-    if shared().over.load(SeqCst) == 1 {
-        return format!("the time is up at once: {}", in_words(child.answer()));
+    child.stops(libc::SIGSTOP);
+    let stopped = now(libc::CLOCK_MONOTONIC);
+    sleep_until(began + time + SECOND / 4);
+    // If its time has stood still, at least this much is left. It can't be over before that by itself.
+    let over = now(libc::CLOCK_MONOTONIC) + time - (stopped - began);
+    child.goes_on();
+    // One whose time is up may sleep for a moment on its way out, and not for so long.
+    let sleeps_on = child.sleeps() && {
+        sleep_until(now(libc::CLOCK_MONOTONIC) + HOLD);
+        child.sleeps()
+    };
+    if !sleeps_on {
+        let answer = in_words(child.answer());
+        let ended = shared().more[0].load(SeqCst);
+        // If it was over before the stop, that says nothing.
+        let proves = (stopped..over).contains(&ended);
+        return proves.then(|| format!("the time is up at once: {answer}"));
     }
     if !ask.is_a_sleep() {
         ask.wake(&child);
+        if now(libc::CLOCK_MONOTONIC) >= over {
+            return None;
+        }
     }
-    format!("some time is left: {}", in_words(child.answer()))
+    Some(format!("some time is left: {}", in_words(child.answer())))
 }
 /// The stop ends before the wait does. It begins in the middle, or what is left would be as long as the whole time.
-unsafe fn shorter_than_the_wait(wait: Wait) -> String {
-    const TIME: i64 = 2 * SECOND;
-    let child = Ask::new(wait, TIME).child(|| {});
+unsafe fn shorter_than_the_wait(wait: Wait, time: i64) -> Option<String> {
+    let child = Ask::new(wait, time).child_if_it_waits(|| {})?;
     let began = shared().began.load(SeqCst);
-    sleep_until(began + TIME / 4);
+    sleep_until(began + time / 2);
     child.stops(libc::SIGSTOP);
-    sleep_until(began + TIME * 3 / 4);
+    let stopped = now(libc::CLOCK_MONOTONIC);
+    sleep_until(began + time * 3 / 4);
     let goes_on = now(libc::CLOCK_MONOTONIC);
     child.goes_on();
     let answer = in_words(child.answer());
     let ended = shared().more[0].load(SeqCst);
-    let too_early = ended - began < TIME;
-    // Two seconds from here on would be too late.
-    let anew = ended - goes_on >= TIME;
-    format!("{answer}, too early: {too_early}, two seconds anew: {anew}")
+    if ended < stopped || ended >= goes_on + time {
+        // It was over before the stop, or it came back so late that it may have waited for the whole time anew.
+        return None;
+    }
+    // Each wait goes by its own clock. The wall clock may be corrected meanwhile, and then the two don't agree on how long it was: #5744.
+    let too_early = if [FutexUntilWall, ClockNanosleepUntilWall].contains(&wait) {
+        let [asked, came] = &shared().wall;
+        came.load(SeqCst) < asked.load(SeqCst)
+    } else if stands_still(wait) {
+        ended < goes_on + time - (stopped - began)
+    } else {
+        ended < began + time
+    };
+    Some(format!("{answer}, too early: {too_early}, not anew"))
 }
 fn rest() -> i64 {
     let [seconds, ns] = &shared().rest;
@@ -937,9 +989,13 @@ fn clocks() -> Vec<Line> {
             continue;
         }
         let what = format!("{name}: two seconds, and a longer stop");
-        lines.push(line(what, move || unsafe { longer_than_the_wait(wait) }));
+        lines.push(line(what, move || unsafe {
+            asks(|time| longer_than_the_wait(wait, time))
+        }));
         let what = format!("{name}: two seconds, and a shorter stop");
-        lines.push(line(what, move || unsafe { shorter_than_the_wait(wait) }));
+        lines.push(line(what, move || unsafe {
+            asks(|time| shorter_than_the_wait(wait, time))
+        }));
         if name.contains("sleep") {
             if ![Nanosleep, ClockNanosleep].contains(&wait) {
                 let what = format!("{name}: what is left");

@@ -10,9 +10,9 @@ use crate::{
     job::Job,
     random::Random,
     sched::{
-        CpuSet, Desk, Lengths, Moved, OfEachCpu, Real, RunQueue, SLICE, allowed, cpus, give_way,
-        hurry, inherits, last_usage, leaves, may_run, out_if_alone, prepare, restrict, restrict_me,
-        runs_here, usage, usage_here, usage_of,
+        CpuSet, Desk, Lengths, Moved, OfEachCpu, Real, RunQueue, SLICE, Where, allowed, cpus,
+        give_way, hurry, inherits, last_usage, leaves, may_run, out_if_alone, prepare, restrict,
+        restrict_me, runs_here, sets_goal, usage, usage_here, usage_of,
     },
     shown::Rests,
     time::Times,
@@ -21,8 +21,8 @@ use crate::{
 use carrick_arch::{Arch, CpuId, Frame, Gpa, KernelStack, PAGE, Ticks};
 use carrick_mem::{Memory, PocketSize, Pool, Pooled, Ref, Sys, TakeError};
 use carrick_sync::{
-    Apart, At, AtomU64, ChangeL, CpuL, Current, Drain, Gate, Law, Level, Locked, MembersL, ObjectL,
-    SpinLock, Top,
+    Apart, AskFor, At, AtomU64, ChangeL, CpuL, Current, Drain, Gate, Law, Level, Locked, MembersL,
+    ObjectL, SpinLock, TimerL, Top, WhichWork,
 };
 use carrick_wire::{
     BootRecord, Count, CrashRecord, KERNEL_NEEDS, MAX_CPUS, Out, Seed, SlotTable, ThreadMap,
@@ -193,7 +193,7 @@ pub(crate) struct Scheduler<S: Sys> {
     pub(crate) may_run: fn(Ref<Thread<S>>),
     /// The stack of a thread that nobody has ever started.
     pub(crate) unused_stack: fn(&S::Seat) -> Option<KernelStack>,
-    pub(crate) give_way: fn(&mut At<'_, ChangeL>),
+    pub(crate) give_way: fn(&mut At<'_, ChangeL>, Where),
     pub(crate) cpus: fn(&mut At<'_, Top>) -> CpuSet,
     /// A new thread, that nobody can see yet, may run where its maker may.
     pub(crate) inherits: fn(&S::Seat, &S::Seat, &mut At<'_, Drain>),
@@ -205,6 +205,8 @@ pub(crate) struct Scheduler<S: Sys> {
     pub(crate) usage_of: fn(&S::Seat, &mut At<'_, Drain>) -> Usage,
     pub(crate) usage_here: fn() -> Usage,
     pub(crate) last_usage: fn(&Account, &mut At<'_, Drain>) -> Usage,
+    /// See [`bells::sets`](crate::bells::sets).
+    pub(crate) sets_goal: fn(&Account, WhichWork, AskFor, &mut At<'_, TimerL>),
     #[cfg(carrick_planted)]
     pub(crate) turns_for_nothing: fn(&mut At<'_, Top>, u32),
     pub(crate) hurry: fn(&S::Seat, &mut At<'_, MembersL>),
@@ -252,6 +254,7 @@ impl<A: Arch> Real<A> {
         usage_of: usage_of::<A>,
         usage_here: usage_here::<A>,
         last_usage: last_usage::<A>,
+        sets_goal: sets_goal::<A>,
         #[cfg(carrick_planted)]
         turns_for_nothing: crate::sched::turns_for_nothing::<A>,
         hurry: hurry::<A>,

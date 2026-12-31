@@ -26,6 +26,7 @@
 //! | a sleep by a key, beside a store and a wake, a time and a kill, or a move to another key (`SLICE4.md` 4.5), and a wake or a move of several holds (#5337) | `by_key.rs` |
 //! | several threads in one process: one that comes, one that goes, an end, and one that wants to be alone (`SLICE4.md` 5, 1 to 9) | `threads.rs` |
 //! | a sleep that ends at another CPU, beside a page that shows the time (#5402) | `clock_page.rs` |
+//! | somebody waits until a process has used so much CPU time, beside CPUs that look, ring, begin and end a turn (`SLICE5.md` 5.8 b) | `bells.rs` |
 //! | a process that begins empty inside a container, beside a kill of its maker or of itself, and the container's end (#5219) | `inside.rs` |
 //! | the one place that picks who ends when memory runs out, before its code (#4980) | `picks.rs` |
 //! | a memory that ends with all that have it, beside a child that joins it, an `execve` out of it, and threads that were killed long ago (#4980) | `ends.rs` |
@@ -35,6 +36,7 @@
 //! | something that is watched, beside whoever takes it, a second one, and every kind of end (`SLICE5.md` 5.7) | `lookouts.rs` |
 //! | what is shown of a thing, beside a newer change, whoever looks, and the kernel's thread (`SLICE5.md` 5.7) | `shown.rs` |
 //! | a pipe's end, beside a close, a kill, a pause and somebody who only watches (#5219) | `pipes.rs` |
+//! | an operation on a pipe that goes on after its call has returned, before its code: beside news, a cancel, the last handle, the end of its program and an exec (#5219) | `operations.rs` |
 //! | one that wants to be alone, beside two others or beside memory that is lent (`SLICE4.md` 4.9) | `alone.rs` |
 //!
 //! The lists in `src/mistakes` say what each scenario must notice.
@@ -72,6 +74,8 @@ macro_rules! scenarios {
 mod about;
 #[cfg(test)]
 mod alone;
+#[cfg(test)]
+mod bells;
 #[cfg(test)]
 mod by_key;
 #[cfg(test)]
@@ -117,6 +121,8 @@ mod memory;
 #[path = "../../../carrick-guest-linux/src/news.rs"]
 #[expect(dead_code, reason = "no scenario watches for a signal")]
 mod news;
+#[cfg(test)]
+mod operations;
 #[cfg(test)]
 mod picks;
 #[cfg(test)]

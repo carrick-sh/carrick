@@ -448,6 +448,7 @@ fn itself<S: Sys>(
         | What::Reading(_)
         | What::Writing(_)
         | What::Counter(_)
+        | What::Timer(_)
         | What::Set(_)
         | What::Somebody(_)
         | What::Signals(_)

@@ -383,6 +383,7 @@ fn pipe_of<S: Sys>(file: &OpenFile<S>) -> Result<&pipe::Pipe<S>, Early> {
         | What::Folder(..)
         | What::Place(_)
         | What::Counter(_)
+        | What::Timer(_)
         | What::Set(_)
         | What::Somebody(_)
         | What::Signals(_) => Err(Errno::EBADF.into()),

@@ -70,7 +70,8 @@ arguments! {
 /// Whether this file can never be written to (`EINVAL` before checking the buffer or `iovec` list).
 fn cannot_write<S: Sys>(file: &OpenFile<S>) -> bool {
     match file.what() {
-        What::Signals(_) | What::Somebody(_) | What::Set(_) => true,
+        // A timerfd is open for writing too, and has nothing that anybody could write *(record: `timerfd_create`)*.
+        What::Signals(_) | What::Timer(_) | What::Somebody(_) | What::Set(_) => true,
         What::File(place, crate::descriptors::Reads::Text(_)) => place.write_limit().is_none(),
         What::Null(_)
         | What::Input(_)
@@ -201,7 +202,9 @@ fn send_all<S: Sys>(
                 }
             });
         }
-        What::Somebody(_) | What::Set(_) | What::Signals(_) => return Err(Errno::EINVAL.into()),
+        What::Somebody(_) | What::Set(_) | What::Signals(_) | What::Timer(_) => {
+            return Err(Errno::EINVAL.into());
+        }
         // Made-up text files are handled directly in `write` and `send_list`; none of the rest is open for writing.
         What::Input(_)
         | What::Reading(_)
