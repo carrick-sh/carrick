@@ -15,6 +15,8 @@
 //!   place, so it passes for the sum,
 //! - one that is handed on by its name, as in `.map(Option::unwrap)`: Rust keeps a place in the library,
 //! - an index in a macro's own text, if only a crate without the promise uses that macro: Rust keeps the place where it's used,
+//! - the same with a sum that begins with the macro, as in `at!(table, i) + 1`. It passes for the sum,
+//! - an index in code that this kernel doesn't have,
 //! - what `unsafe` code promises the compiler. If that isn't true, nothing stops. Only `unreachable_unchecked` is refused.
 #![expect(
     clippy::wildcard_enum_match_arm,
@@ -513,6 +515,27 @@ impl Reader<'_> {
         }
     }
 }
+/// May the kernel stop there, because the result has no room or something is divided by 0?
+fn runs_over(sign: &syn::BinOp) -> bool {
+    use syn::BinOp::*;
+    matches!(
+        sign,
+        Add(_)
+            | Sub(_)
+            | Mul(_)
+            | Div(_)
+            | Rem(_)
+            | Shl(_)
+            | Shr(_)
+            | AddAssign(_)
+            | SubAssign(_)
+            | MulAssign(_)
+            | DivAssign(_)
+            | RemAssign(_)
+            | ShlAssign(_)
+            | ShrAssign(_)
+    )
+}
 fn name(call: &syn::ExprCall) -> Option<String> {
     let Expr::Path(function) = &*call.func else {
         return None;
@@ -624,12 +647,14 @@ impl<'ast> Visit<'ast> for Reader<'_> {
         if self.is_done && !self.in_const && stops {
             self.refuse(call.func.span(), "this stops, and gives no reason")
         }
+        // Any other crate may have a function of its own with this name.
+        let is_ours = self.is_done || wrong!(AnyBecauseIsAReason);
         match name.as_str() {
-            "because" => self.refuse(
+            "because" if is_ours => self.refuse(
                 call.span(),
                 "the lines above hold it only at the place itself, so this belongs into the call",
             ),
-            "law" => self.refuse(call.span(), "a law is a `const` with a name"),
+            "law" if is_ours => self.refuse(call.span(), "a law is a `const` with a name"),
             "builds_if" | "laid_out" if self.is_done && !self.in_const && !self.in_const_fn => {
                 self.refuse(call.span(), "only a `const` may ask the compiler")
             }
@@ -644,25 +669,7 @@ impl<'ast> Visit<'ast> for Reader<'_> {
         visit::visit_expr_method_call(self, call)
     }
     fn visit_expr_binary(&mut self, sum: &'ast syn::ExprBinary) {
-        use syn::BinOp::*;
-        let runs_over = matches!(
-            sum.op,
-            Add(_)
-                | Sub(_)
-                | Mul(_)
-                | Div(_)
-                | Rem(_)
-                | Shl(_)
-                | Shr(_)
-                | AddAssign(_)
-                | SubAssign(_)
-                | MulAssign(_)
-                | DivAssign(_)
-                | RemAssign(_)
-                | ShlAssign(_)
-                | ShrAssign(_)
-        );
-        if runs_over {
+        if runs_over(&sum.op) {
             self.found.sums.insert(self.at(sum.span()));
         }
         visit::visit_expr_binary(self, sum)
@@ -670,6 +677,25 @@ impl<'ast> Visit<'ast> for Reader<'_> {
     fn visit_expr_index(&mut self, index: &'ast syn::ExprIndex) {
         self.found.indexes.insert(self.at(index.span()));
         visit::visit_expr_index(self, index)
+    }
+    /// Rust gives what is in it the place of the outermost parenthesis.
+    fn visit_expr_paren(&mut self, it: &'ast syn::ExprParen) {
+        let mut inner = &*it.expr;
+        while let Expr::Paren(next) = inner {
+            inner = &next.expr
+        }
+        let at = self.at(it.span());
+        let is_sum = match inner {
+            Expr::Binary(sum) => runs_over(&sum.op),
+            Expr::Unary(it) => matches!(it.op, syn::UnOp::Neg(_)),
+            _ => false,
+        };
+        if is_sum && !wrong!(AParenthesisHidesASum) {
+            self.found.sums.insert(at);
+        } else if matches!(inner, Expr::Index(_)) {
+            self.found.indexes.insert(at);
+        }
+        visit::visit_expr_paren(self, it)
     }
     fn visit_expr_unary(&mut self, it: &'ast syn::ExprUnary) {
         if matches!(it.op, syn::UnOp::Neg(_)) {

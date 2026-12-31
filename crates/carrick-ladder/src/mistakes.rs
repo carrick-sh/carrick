@@ -921,6 +921,10 @@ carrick_wire::mistakes! {
     OtherWaysToStopPass => ["carrick-ladder every_stop_gives_a_reason" says "this stops, and gives no reason"];
     /// An index that may stop the kernel has the same place as the sum that begins with it, and is taken for one.
     AnIndexPassesForASum => ["carrick-ladder an_index_doesnt_pass_for_a_sum" says "an index passes for a sum"];
+    /// A sum in parentheses has the place of the parenthesis, and the reader looks only for the place of its first number.
+    AParenthesisHidesASum => ["carrick-ladder a_parenthesis_belongs_to_what_is_in_it" says "a sum in parentheses is refused"];
+    /// A crate without the promise has a function of its own called `because`, and is refused for that.
+    AnyBecauseIsAReason => ["carrick-ladder a_crate_without_the_promise_may_use_the_names" says "nobody has promised anything here"];
     /// A function has `track_caller`, so the kernel has the place of its caller and not of its stop.
     TheCallersPlaceWillDo => ["carrick-ladder every_stop_gives_a_reason" says "`track_caller` hides where this stops"];
     /// A crate writes its promise a little differently, and is left out without a word.

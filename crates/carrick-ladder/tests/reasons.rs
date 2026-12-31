@@ -3,8 +3,8 @@
 //! ```sh
 //! cargo test --locked -p carrick-ladder --test reasons -- --nocapture   # prints all of them
 //! ```
+use carrick_frames::{Build, build};
 use carrick_ladder::{
-    frames::{Build, build},
     reasons::{At, Found, Mistake, mistakes, promises, stops_in},
     sources::tests_in,
 };
@@ -146,6 +146,47 @@ fn an_index_doesnt_pass_for_a_sum() {
     assert!(is_named(at(2, 1)), "an index passes for a sum");
     assert!(is_named(at(3, 7)), "an index passes");
     assert_eq!(unknown.len(), 2, "a sum is only listed: {unknown:?}");
+}
+
+/// It has functions of its own with these names. `carrick-guest-linux` had one when this came to it.
+#[test]
+fn a_crate_without_the_promise_may_use_the_names() {
+    let mut found = Found::default();
+    let text = "fn faults(why: u8) -> u8 { because(why) + law(why, 2) }";
+    found.read("crates/example/src/lib.rs", text).unwrap();
+    let wrong = found.wrong(&[], &[]);
+    assert!(
+        wrong.is_empty(),
+        "nobody has promised anything here: {wrong:?}"
+    );
+}
+
+/// Around a sum or an index, Rust gives the place of the parenthesis.
+#[test]
+fn a_parenthesis_belongs_to_what_is_in_it() {
+    let mut found = Found::default();
+    found.gives_reasons("crates/example");
+    let text = "fn sums(table: &[u8], one: u8) -> u64 {\n\
+                (one + one) as u64;\n\
+                ((-one)) as u64;\n\
+                (table[0]) + 1;\n\
+                (table[0] + 1) as u64\n\
+                }";
+    found.read("crates/example/src/lib.rs", text).unwrap();
+    let at = |line, column| At {
+        file: "crates/example/src/lib.rs".into(),
+        line,
+        column,
+    };
+    let sums = [at(2, 1), at(3, 1), at(5, 1)];
+    let unknown = found.unknown(&sums.into());
+    assert!(
+        unknown.is_empty(),
+        "a sum in parentheses is refused: {unknown:?}"
+    );
+    // The first one has the place of its sum, and the second one its own.
+    let unknown = found.unknown(&[at(4, 1), at(5, 2)].into());
+    assert_eq!(unknown.len(), 2, "an index in parentheses passes for a sum");
 }
 
 /// Whoever promises its reasons is looked at, or it's an error.
