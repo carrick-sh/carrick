@@ -131,7 +131,7 @@ fn a_second_takes_few_looks() {
         slow.serve(&mut host, |_, _| ());
         let (mut left, mut looks) = (HZ, 0);
         while left > 0 {
-            let next = (left / 2).max(MILLI);
+            let next = (left / 2).max(MILLI.min(left));
             assert_eq!(computes(&mut host, &mut slow, next - 1), 0, "too early");
             assert_eq!(computes(&mut host, &mut slow, 1), 1, "{left} are left");
             left = left.saturating_sub(next);
