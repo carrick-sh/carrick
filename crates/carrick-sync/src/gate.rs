@@ -71,6 +71,13 @@ pub trait State: Send + 'static {
     const FIFO: bool = false;
     /// It says that a time is over. An object waits for that with [`Timers::enrol_timer`], and no other way builds.
     const TELLS_THE_TIME: bool = false;
+    /// Whether only [`Timers::tick`] lets those in the queue go, a portion in each hold. Then somebody may stand there for whom there is something
+    /// already: there is a [rest](Self::has_a_rest). In every other hold only whoever comes may go, and only that one.
+    const ONLY_A_TICK_LETS_GO: bool = false;
+    /// Somebody in the queue could go, and the next portion is on its way to them.
+    fn has_a_rest(&self) -> bool {
+        false
+    }
     /// Waiters are kept ordered by [`Self::cmp_want`], so `settle` stops at the first non-ready
     /// waiter without blocking later-arriving ready waiters in `may_go`.
     const SORTED: bool = false;
@@ -407,7 +414,10 @@ impl<T: State, L: Spin, P: Platform> Waiting<T, L, P> {
         let is_late = self.catches_up;
         #[cfg(not(carrick_planted))]
         let is_late = false;
-        if T::Shared::COUNTS_CHANGES && !is_late {
+        if (T::Shared::COUNTS_CHANGES
+            || T::ONLY_A_TICK_LETS_GO && !wrong!(ASleeperTakesTheRestAlong))
+            && !is_late
+        {
             return;
         }
         #[cfg(carrick_planted)]
@@ -475,11 +485,7 @@ impl<T: State, L: Spin, P: Platform> Waiting<T, L, P> {
                         unsafe { place.inner(|i| i.seen = shared.now()) }
                     }
                     let fifo = T::FIFO && !wrong!(FifoSkipsFirst);
-                    let sorted = if T::SORTED {
-                        !wrong!(SortedScansAll)
-                    } else {
-                        as_ticks::<T>(&want).is_some() && !wrong!(TickLooksAtOne)
-                    };
+                    let sorted = T::SORTED && !wrong!(SortedScansAll);
                     if fifo || sorted {
                         break;
                     }
@@ -617,8 +623,10 @@ impl<T: State, L: Spin, P: Platform> Waiting<T, L, P> {
             );
             all_have_looked = !is_old;
             // Whoever made the change is on the way to all that are old.
-            let overlooked =
-                !is_old && self.state.ready_for_audit(shared, &want) && (!T::FIFO || first);
+            let overlooked = !is_old
+                && self.state.ready_for_audit(shared, &want)
+                && (!T::FIFO || first)
+                && !self.state.has_a_rest();
             check(!overlooked, "I2: somebody waits for what is there");
             let due = as_ticks::<T>(&want);
             check(before <= due, "I2: a clock's queue is out of order");
@@ -1796,10 +1804,26 @@ impl<T: State, L: Spin, P: Platform> Waiting<T, L, P> {
 /// Each CPU's clock is a gate too: a timer claims its thread under the clock's lock.
 pub struct Clock {
     now: Ticks,
+    /// The last tick has left some who are due.
+    has_a_rest: bool,
+}
+/// What a clock says after a [tick](Timers::tick).
+#[must_use = "whoever is due and left behind goes only in another tick"]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NextTime {
+    /// Nobody waits for a time here.
+    Nobody,
+    /// The earliest time that somebody waits for. It's still to come.
+    At(Ticks),
+    /// More of them are due than one hold lets go. Its CPU ticks again, and mustn't sleep before that.
+    ARest,
 }
 impl Clock {
     pub const fn new(now: Ticks) -> Clock {
-        Clock { now }
+        Clock {
+            now,
+            has_a_rest: false,
+        }
     }
 }
 impl State for Clock {
@@ -1809,6 +1833,10 @@ impl State for Clock {
     type Got = Ticks;
     const NAME: &'static str = "the clock";
     const TELLS_THE_TIME: bool = true;
+    const ONLY_A_TICK_LETS_GO: bool = true;
+    fn has_a_rest(&self) -> bool {
+        self.has_a_rest
+    }
     fn ready(&self, _: &InOrder, deadline: &Ticks) -> bool {
         self.now >= *deadline
     }
@@ -1818,11 +1846,29 @@ impl State for Clock {
 }
 pub type Timers<P> = Gate<Clock, TimerL, P>;
 impl<P: Platform> Waiting<Clock, TimerL, P> {
-    /// The queue is sorted by deadline, so the head holds the earliest.
-    fn earliest(&self) -> Option<Ticks> {
-        let first = self.queue.first()?;
-        // SAFETY: we hold the lock, and it is in our queue.
-        Some(unsafe { first.waiter().1 })
+    /// The queue is sorted by deadline, so whoever is due stands in front, the earliest first.
+    fn lets_some_go(&mut self, shared: &InOrder, at: &mut At<'_, TimerL>) -> NextTime {
+        let some = if wrong!(ATickHasNoLimit) {
+            usize::MAX
+        } else {
+            P::TIMES_IN_ONE_HOLD
+        };
+        for n in 0..=some {
+            let Some(first) = self.queue.first() else {
+                return NextTime::Nobody;
+            };
+            P::looks_at_one();
+            // SAFETY: we hold the lock, and it is in our queue.
+            let (_, when) = unsafe { first.waiter() };
+            if !self.state.ready(shared, &when) {
+                return NextTime::At(when);
+            }
+            if n < some {
+                // SAFETY: it is in our queue. If it's an object's, nobody uses `first` after this.
+                unsafe { self.goes(shared, at, first.into()) };
+            }
+        }
+        NextTime::ARest
     }
 }
 /// An object that waits for a time, such as a timer whose end lets others go or runs a handler.
@@ -1884,10 +1930,12 @@ impl<P: Platform> Timers<P> {
         // SAFETY: the caller's.
         unsafe { self.inner.look_beside(at, |w| !w.queue.is_empty()) }
     }
-    /// Everything that is due by `now` is granted. Returns the earliest deadline that is left, for
-    /// this CPU's alarm. A thread that goes to sleep may add an earlier one, so ask again whenever
-    /// one has.
-    pub fn tick<H: Level>(&self, at: &mut At<'_, H>, now: Ticks) -> Option<Ticks> {
+    /// The first of those that are due by `now` are granted, [so many](Platform::TIMES_IN_ONE_HOLD) at most. It says what comes next, for this
+    /// CPU's alarm. A thread that goes to sleep may add an earlier time, so ask again whenever one has.
+    ///
+    /// **What is due first goes first,** and equal times go as they came. Whoever joins the queue has a later time than all that are due, because
+    /// whoever is due goes as it comes, and never stands in the queue. So those in front of each one that is due only get fewer, whatever others do.
+    pub fn tick<H: Level>(&self, at: &mut At<'_, H>, now: Ticks) -> NextTime {
         #[cfg(carrick_planted)]
         if wrong!(TimerClaimsLate) {
             // Take the timer off the queue, and claim its thread once the lock is open.
@@ -1906,7 +1954,7 @@ impl<P: Platform> Timers<P> {
                 unsafe { (*word).claim(source) };
                 crate::drain::queue_woken::<H, P>(at);
             }
-            return None;
+            return NextTime::Nobody;
         }
         self.hold_raw(at, |w, at| {
             w.state.now = if wrong!(ClockGoesBack) {
@@ -1914,8 +1962,9 @@ impl<P: Platform> Timers<P> {
             } else {
                 w.state.now.max(now)
             };
-            w.settle(&self.shared, at);
-            w.earliest()
+            let next = w.lets_some_go(&self.shared, at);
+            w.state.has_a_rest = next == NextTime::ARest;
+            next
         })
     }
 }

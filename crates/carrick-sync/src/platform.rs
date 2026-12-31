@@ -63,6 +63,11 @@ pub unsafe trait Platform: Sized + 'static {
     /// # Safety
     /// `f` doesn't sleep, or the thread could go on with another CPU's list.
     unsafe fn drain_list<R>(f: impl FnOnce(&DrainList) -> R) -> R;
+    /// So many that are due go in one [tick](Timers::tick) at most. Each is a look, which counts as 6 steps, and what it is granted. A hold may
+    /// take 6,000. A model has 1, so that something can come between any two.
+    ///
+    /// Bare: a count.
+    const TIMES_IN_ONE_HOLD: usize = 64;
     /// This CPU's clock. A thread that moves to another CPU while it waits leaves the one it joined.
     /// An object's timer must remember which CPU's clock it joined, because `withdraw` or `check`
     /// on another CPU's clock names the wrong gate and stops the kernel.

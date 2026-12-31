@@ -146,11 +146,14 @@ impl<T: State, L: Spin, P: Platform> Waiting<T, L, P> {
         at: &mut At<'_, L>,
         place: ptr::NonNull<Place<T, L, P>>,
     ) {
-        if !T::Shared::COUNTS_CHANGES {
+        if !T::Shared::COUNTS_CHANGES && !T::ONLY_A_TICK_LETS_GO {
             return self.settle(shared, at);
         }
         // SAFETY: the caller's.
         unsafe { self.goes(shared, at, place) };
+        if T::ONLY_A_TICK_LETS_GO && wrong!(ATimerTakesTheRestAlong) {
+            self.settle_queue(shared, at)
+        }
     }
     /// Is `place` one of those at whom nobody has looked since the last change? Whoever made that is on the way.
     pub(super) fn is_old(&self, shared: &T::Shared, place: &Place<T, L, P>) -> bool {

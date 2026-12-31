@@ -255,6 +255,15 @@ carrick_wire::mistakes! {
     OverIsNeverAsked => [
         "carrick-sync gate::looks::a_wake_of_one_looks_at_few" says "looks to wake 1",
         "carrick-sync gate::looks::nobody_looks_at_the_crowd" says "a hold that has no turn to give looks at the line"];
+    /// A tick lets all go who are due, however many they are, in one hold.
+    ATickHasNoLimit => ["carrick-sync gate::looks::many_that_are_due_go_in_portions"
+        says "looks in one hold, with"];
+    /// A timer whose time has come as it's set lets all others go too who are due.
+    ATimerTakesTheRestAlong => ["carrick-sync gate::looks::many_that_are_due_go_in_portions"
+        says "who goes as a due one comes"];
+    /// The same for a thread that would sleep.
+    ASleeperTakesTheRestAlong => ["carrick-sync gate::looks::many_that_are_due_go_in_portions"
+        says "who goes as a due sleeper comes"];
     /// A sorted queue keeps scanning past the first non-ready waiter instead of stopping.
     SortedScansAll => [
         "carrick-sync gate::looks::a_sorted_queue_stops_at_the_first_not_ready"
