@@ -43,7 +43,7 @@ pub enum WaitingIn {
 /// Lock-free atomic snapshot of where a waiting thread came in.
 ///
 /// Ownership: only the owning thread calls [`enter`](Self::enter) and [`leave`](Self::leave),
-/// strictly around its sleep (`switch_away`). Any other thread may call [`read`](Self::read)
+/// around its sleep (`switch_away`), or around all of its standing ([`Cx::stands_still`](crate::Cx::stands_still)). Any other thread may call [`read`](Self::read)
 /// without holding a lock on the target thread; if the thread runs again after waking or starts
 /// a new sleep during the read, `turn` changes and `read` returns `None` ("running").
 /// Callers that also want a freshly woken thread to report "running" before it gets a CPU check
@@ -101,6 +101,11 @@ impl<P: Platform> WaitingAt<P> {
         let odd = was.wrapping_add(1);
         self.turn.store(odd, Release);
         WaitTurn(odd)
+    }
+
+    /// Whether it's written down already. Only for the thread itself: whoever has written it takes it back, and a sleep inside leaves it alone.
+    pub fn is_there(&self) -> bool {
+        self.turn.load(Relaxed) & 1 == 1
     }
 
     /// Marks the thread as no longer waiting after `switch_away` returns.

@@ -227,3 +227,23 @@ fn each_mistake_has_its_signal_on_arm64() {
     let want = wants(5, 1, AT, before.cause.0, TOUCHED_BEFORE);
     assert_eq!(mistake(breakpoint), want, "a breakpoint");
 }
+/// The two CPUs differ only for one that has stopped in a call.
+///
+/// No mistake: nothing decides here. The records of `proc_syscall-stopped` say which CPU shows what.
+#[test]
+fn who_has_stopped_in_a_call_shows_it_on_x86_only() {
+    let word = |nr: u64| carrick_kernel::RegWord::new(nr);
+    let (sp, pc) = (word(1), word(2));
+    let call = WaitingIn::Call {
+        nr: word(3),
+        args: [word(4); 6],
+        sp,
+        pc,
+    };
+    let other = WaitingIn::Other { sp, pc };
+    assert_eq!(StoppedInACall::ShowsTheCall.shows(call), call);
+    assert_eq!(StoppedInACall::ShowsNoCall.shows(call), other);
+    for each in [StoppedInACall::ShowsTheCall, StoppedInACall::ShowsNoCall] {
+        assert_eq!(each.shows(other), other)
+    }
+}

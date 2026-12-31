@@ -4,13 +4,15 @@
 //! model `families` in `carrick-kernel` can run this very file beside Linux's own family, by its path. Whatever this takes from
 //! its own crate comes through the first `use`, and the model has something there that goes by the same name.
 use super::{
-    Member, Remains, fewer_in_the_model, tests_beside,
+    Member, ProcSyscall, Remains, fewer_in_the_model,
+    news::News,
+    tests_beside,
     told::{self, Ear},
     wrong,
 };
 use carrick_arch::Ticks;
 use carrick_kernel::{
-    AllStand, CpuSet, Halt, Kernel, Kill, Moment, Moved, Process, Stood, Thread, WaitingIn, Was,
+    AllStand, CpuSet, Halt, Kernel, Kill, Moment, Moved, Process, Stood, Thread, Was,
 };
 use carrick_linux_abi::{
     AtItsParentsEnd, ChildDid, ChildNews, Does, Interval, Limit, MaskChange, Pid, SaidInfo,
@@ -18,7 +20,8 @@ use carrick_linux_abi::{
 };
 use carrick_mem::{Array, Lone, Loose, Map, Pooled, Ref, Rows, Sys, TakeError, Vacant};
 use carrick_sync::{
-    Alert, Alerts, At, Drain, FamilyL, Law, Level, Locked, SignalsL, Timer, Top, Until,
+    Alert, Alerts, At, Drain, FamilyL, Law, Level, Locked, Meter, Node, Observer, Rang, SignalsL,
+    Timer, TimerL, Top, Until, WhichWork,
 };
 use carrick_wire::{InARow, check, must};
 use core::{mem, time::Duration};
@@ -181,8 +184,6 @@ impl RealTimer {
     }
     /// What a program hears of it.
     fn now<S: Sys>(self, kernel: &Kernel<S>) -> Interval {
-        /// Its time has come, and its signal hasn't yet. With nothing left it would look like one that is switched off.
-        const HARDLY: Duration = Duration::from_micros(1);
         match self {
             RealTimer::Off => Interval::default(),
             RealTimer::Rings { then, every, .. } => {
@@ -200,6 +201,226 @@ impl RealTimer {
                 left: Duration::ZERO,
             },
         }
+    }
+}
+/// Something has its time, and its signal hasn't come. With nothing left it would look like a timer that is switched off.
+const HARDLY: Duration = Duration::from_micros(1);
+/// A timer that goes by CPU time rings no more often than that, however short its interval is. Each ring uses CPU time itself, and the next one would
+/// come before the program has done anything.
+const BETWEEN_TWO_LOOKS: Duration = Duration::from_millis(1);
+/// A process's timer that goes by the time that its threads work: `ITIMER_PROF` for all of it, and `ITIMER_VIRTUAL` for the program's share. Only
+/// [`AtWork::changes`] changes it, together with its place at the process's gate.
+///
+/// It goes on by itself, whether anybody takes its signal or not *(record: `itimer_prof_threads`)*. So it's never like [`RealTimer::HasRung`].
+///
+/// Its moments are by the clock of what is used, which begins with the process. `then` is what the program hears of, and `at` is when it rings, in
+/// ticks: then, or [`BETWEEN_TWO_LOOKS`] after the last time. When it rings, nobody is there who knows the kernel, so whoever has set it leaves that
+/// here.
+enum WorkTimer<S: Sys> {
+    /// It doesn't ring. A program may still have named a time between two signals, and is told of it. No [`RealTimer`] keeps one *(record:
+    /// `getitimer`)*.
+    Off { every: Duration },
+    Rings {
+        by: &'static Kernel<S>,
+        at: Option<Ticks>,
+        then: Moment,
+        every: Duration,
+    },
+}
+impl<S: Sys> WorkTimer<S> {
+    const NONE: Self = WorkTimer::Off {
+        every: Duration::ZERO,
+    };
+    /// It rings then, but not before `earliest`.
+    fn rings(by: &'static Kernel<S>, then: Moment, every: Duration, earliest: Moment) -> Self {
+        let at = by.deadline(then.max(earliest));
+        WorkTimer::Rings {
+            by,
+            at,
+            then,
+            every,
+        }
+    }
+    /// What a program hears of it, which has used so much.
+    fn when(&self, used: Moment) -> Interval {
+        match *self {
+            WorkTimer::Off { every } => Interval {
+                every,
+                left: Duration::ZERO,
+            },
+            WorkTimer::Rings { then, every, .. } => Interval {
+                every,
+                left: then.left_from(used).unwrap_or(HARDLY).max(HARDLY),
+            },
+        }
+    }
+}
+/// Both timers of a process that go by its work.
+struct WorkTimers<S: Sys> {
+    all: WorkTimer<S>,
+    program: WorkTimer<S>,
+}
+impl<S: Sys> WorkTimers<S> {
+    fn of(&mut self, of: WhichWork) -> &mut WorkTimer<S> {
+        match of {
+            WhichWork::All => &mut self.all,
+            WhichWork::Program => &mut self.program,
+        }
+    }
+}
+impl<S: Sys> Law for WorkTimers<S> {
+    /// Nothing waits here.
+    fn settle<L: Level>(&mut self, _: &mut At<'_, L>) {}
+}
+/// What a process has that wants to hear of its CPU time, from the first time that it asks for a timer that goes by that, and until it ends. Most
+/// never ask, and have no memory for it.
+///
+/// Its lock is the one around each change of a timer and of its place at the gate: [`Kernel::enrol_for`]. Nobody has it together with that of the
+/// signals.
+pub(crate) struct AtWork<S: Sys> {
+    /// Until it ends, the two keep each other.
+    member: Ref<Member<S>>,
+    timers: Locked<WorkTimers<S>, SignalsL, S>,
+    all: Node<Meter, TimerL, S>,
+    program: Node<Meter, TimerL, S>,
+}
+impl<S: Sys> Pooled for AtWork<S> {
+    fn last(&mut self, _: &mut At<'_, Drain>) {}
+}
+impl<S: Sys> AtWork<S> {
+    pub(crate) fn of(member: &Ref<Member<S>>) -> Self {
+        AtWork {
+            member: member.clone(),
+            timers: Locked::new(WorkTimers {
+                all: WorkTimer::NONE,
+                program: WorkTimer::NONE,
+            }),
+            all: Node::new(),
+            program: Node::new(),
+        }
+    }
+    /// What is left of the timer.
+    pub(crate) fn left(
+        &self,
+        at: &mut At<'_, Top>,
+        its: &ItsWork<'_, S>,
+        of: WhichWork,
+    ) -> Interval {
+        let used = its.used(&mut at.lend(), of);
+        self.timers.with(at, |timers, _| timers.of(of).when(used))
+    }
+    /// It's set to this from now on. Says what was left of the old one. What is used meanwhile counts for the new one, so by what the program can
+    /// know it's never early.
+    pub(crate) fn sets(
+        this: &Ref<Self>,
+        at: &mut At<'_, Top>,
+        its: &ItsWork<'_, S>,
+        of: WhichWork,
+        new: Interval,
+    ) -> Interval {
+        let used = its.used(&mut at.lend(), of);
+        let Interval { every, left } = new;
+        this.timers.with(at, |timers, at| {
+            let old = timers.of(of).when(used);
+            let new = if left.is_zero() && wrong!(AWorkTimerThatIsOffForgetsAll) {
+                WorkTimer::NONE
+            } else if left.is_zero() {
+                WorkTimer::Off { every }
+            } else {
+                WorkTimer::rings(its.kernel, used.and(left), every, used)
+            };
+            Self::changes(this, timers, at, its.process, (of, new));
+            old
+        })
+    }
+    /// The one place that changes a timer. Its place at the gate goes with it, in the same hold.
+    fn changes(
+        this: &Ref<Self>,
+        timers: &mut WorkTimers<S>,
+        at: &mut At<'_, SignalsL>,
+        process: &Process<S>,
+        (of, new): (WhichWork, WorkTimer<S>),
+    ) {
+        let node: fn(&Self) -> &Node<Meter, TimerL, S> = match of {
+            WhichWork::All => |this| &this.all,
+            WhichWork::Program => |this| &this.program,
+        };
+        process.forgets(at, of, node(this));
+        if let WorkTimer::Rings {
+            by, at: Some(when), ..
+        } = new
+        {
+            by.enrol_for::<Self, _>(at, process, this, node, of, when)
+        }
+        *timers.of(of) = new
+    }
+    /// The process has used so much. If that is enough for the timer, this is the signal that comes. The timer goes on at once, in the same hold. So one
+    /// ring brings one signal, however many times have been missed.
+    fn rings(
+        this: &Ref<Self>,
+        at: &mut At<'_, FamilyL>,
+        process: &Process<S>,
+        Rang { of, used }: Rang,
+    ) -> Option<Signal> {
+        this.timers.with(at, |timers, at| {
+            let (kernel, then, every) = match *timers.of(of) {
+                WorkTimer::Rings {
+                    by,
+                    at: Some(when),
+                    then,
+                    every,
+                } if used >= when || wrong!(AnOldWorkTimeRings) => (by, then, every),
+                WorkTimer::Rings { .. } | WorkTimer::Off { .. } => return None,
+            };
+            let used = Moment::since_zero(kernel.time_of(used));
+            let next = if every.is_zero() || wrong!(AWorkTimerRingsOnce) {
+                WorkTimer::NONE
+            } else {
+                let earliest = if wrong!(AWorkTimerRingsWithoutABreak) {
+                    used
+                } else {
+                    used.and(BETWEEN_TWO_LOOKS)
+                };
+                WorkTimer::rings(kernel, then.next_beat(used, every), every, earliest)
+            };
+            Self::changes(this, timers, at, process, (of, next));
+            Some(match of {
+                WhichWork::All => Signal::SIGPROF,
+                WhichWork::Program => Signal::SIGVTALRM,
+            })
+        })
+    }
+    /// Its process ends. Nobody sets a timer any more, and none may stay at the process's gates.
+    fn is_over(this: &Ref<Self>, at: &mut At<'_, FamilyL>, process: &Process<S>) {
+        this.timers.with(at, |timers, at| {
+            for of in [WhichWork::All, WhichWork::Program] {
+                Self::changes(this, timers, at, process, (of, WorkTimer::NONE))
+            }
+        })
+    }
+}
+/// The process has used so much, which is enough for one of its timers, or was enough for an earlier one: setitimer(2).
+impl<S: Sys> Observer<Meter> for AtWork<S> {
+    type Ref = Ref<Self>;
+    fn granted(this: &Ref<Self>, at: &mut At<'_, Drain>, rang: Rang) {
+        this.member
+            .hears_of_its_work(at, |at, process| Self::rings(this, at, process, rang))
+    }
+}
+/// Whose work it is.
+pub(crate) struct ItsWork<'a, S: Sys> {
+    pub(crate) kernel: &'static Kernel<S>,
+    pub(crate) process: &'a Process<S>,
+}
+impl<S: Sys> ItsWork<'_, S> {
+    /// How much is used.
+    fn used(&self, at: &mut At<'_, Drain>, of: WhichWork) -> Moment {
+        let used = self.kernel.used(self.process, at).time;
+        let ticks = match of {
+            WhichWork::All => used.all(),
+            WhichWork::Program => used.program,
+        };
+        Moment::since_zero(self.kernel.time_of(ticks))
     }
 }
 /// Whose timer it is, and what it goes by.
@@ -484,6 +705,18 @@ impl<'a, S: Sys> ForThread<'a, S> {
             old
         })
     }
+    /// What the process has for its timers that go by its work, if it has ever asked for one.
+    pub(crate) fn at_work(self, at: &mut At<'_, Top>) -> Option<Ref<AtWork<S>>> {
+        (self.process().all).with(at, |all, _| all.at_work.clone())
+    }
+    /// It has this from now on, or what another thread was faster with.
+    pub(crate) fn goes_by_its_work(
+        self,
+        at: &mut At<'_, Top>,
+        new: Ref<AtWork<S>>,
+    ) -> Ref<AtWork<S>> {
+        (self.process().all).with(at, |all, _| all.at_work.get_or_insert(new).clone())
+    }
     pub(crate) fn wants(self, at: &mut At<'_, Top>, signal: Signal, new: SigAction) -> SigAction {
         self.process().wants(at, signal, new)
     }
@@ -492,6 +725,27 @@ impl<'a, S: Sys> ForThread<'a, S> {
     }
     pub(crate) fn waiting(self, at: &mut At<'_, Top>) -> SignalSet {
         self.process().waiting(at, self.nth)
+    }
+    pub(crate) fn news(self, at: &mut At<'_, Top>) -> Option<Ref<News<S>>> {
+        self.process().news(at)
+    }
+    pub(crate) fn has_news(self, at: &mut At<'_, Top>, new: Ref<News<S>>) -> Ref<News<S>> {
+        self.process().has_news(at, new)
+    }
+    pub(crate) fn counts_a_new_set(self, at: &mut At<'_, Top>) {
+        self.process().counts_a_new_set(at)
+    }
+    pub(crate) fn has_one_of(self, at: &mut At<'_, Top>, set: SignalSet) -> bool {
+        self.process().has_one_of(at, self.nth, set)
+    }
+    pub(crate) fn takes_one_of(
+        self,
+        at: &mut At<'_, Top>,
+        set: SignalSet,
+        kernel: &'static Kernel<S>,
+    ) -> Option<(Signal, TakenInfo)> {
+        self.process()
+            .takes_one_of(at, self.nth, set, &self.timer(kernel))
     }
     pub(crate) fn frame_mask(self, at: &mut At<'_, Top>) -> SignalSet {
         self.process().frame_mask(at, self.nth)
@@ -610,7 +864,10 @@ impl<'a, S: Sys> ForThread<'a, S> {
 #[derive(Clone, Copy)]
 pub(crate) enum LiveState {
     Running,
+    /// A signal can end its sleep.
     Sleeping,
+    /// Only a kill can, or nothing but what it waits for.
+    SleepingDeep,
     Stopped,
 }
 /// Snapshot of a live thread's name, wait state, and process thread count for `/proc/.../stat`.
@@ -653,7 +910,7 @@ pub(crate) struct ThreadStatus {
 pub(crate) enum TakenInfo {
     Sent {
         code: SigCode,
-        pid: Pid,
+        pid: Option<Pid>,
         user: Uid,
     },
     /// What a child did. That is SIGCHLD, or what its `clone` has asked for.
@@ -676,6 +933,8 @@ pub(crate) enum Sender {
     Process(Pid),
     /// `tkill` or `tgkill`.
     ToOneThread(Pid),
+    /// Whoever has started the container. No process in it has that number, so it's 0: `programs/asked.rs`.
+    Outside,
     /// The kernel itself, because a time has come. No number comes with it *(record: `getitimer-alarm`)*.
     ATimer,
     /// What this child did: it has ended, stands still, or goes on.
@@ -693,10 +952,11 @@ impl From<Sender> for TakenInfo {
             user: Uid(0),
         };
         match sender {
-            _ if wrong!(EverybodyIsProcessOne) => sent(SigCode::USER, Pid::FIRST),
-            Sender::ToOneThread(pid) if wrong!(ATgkillIsAKill) => sent(SigCode::USER, pid),
-            Sender::Process(pid) => sent(SigCode::USER, pid),
-            Sender::ToOneThread(pid) => sent(SigCode::TKILL, pid),
+            _ if wrong!(EverybodyIsProcessOne) => sent(SigCode::USER, Some(Pid::FIRST)),
+            Sender::ToOneThread(pid) if wrong!(ATgkillIsAKill) => sent(SigCode::USER, Some(pid)),
+            Sender::Process(pid) => sent(SigCode::USER, Some(pid)),
+            Sender::ToOneThread(pid) => sent(SigCode::TKILL, Some(pid)),
+            Sender::Outside => sent(SigCode::USER, None),
             // Its numbers would lie where a fault has its address, and all are 0.
             Sender::ATimer | Sender::TheKernel => TakenInfo::Fault {
                 code: SigCode::KERNEL,
@@ -960,6 +1220,7 @@ struct Signals<S: Sys> {
     gone: Loose<Signal, TakenInfo, S>,
     sent_to_many: SentToMany,
     timer: RealTimer,
+    at_work: Option<Ref<AtWork<S>>>,
     /// The process has ended, and is leaving its family. Nothing that still comes does anything.
     is_over: bool,
     /// How often it was sent a signal that stops.
@@ -984,6 +1245,8 @@ struct Signals<S: Sys> {
     the_first_ran_on: Option<CpuSet>,
     /// What the thread with the process's number was called, kept once that one has gone.
     the_first_name: ThreadName,
+    /// Whoever watches at a signalfd sleeps there. There is one from the first such look on.
+    news: Option<Ref<News<S>>>,
     /// Blocked signal mask of the thread with the process's number, kept once that one has gone
     /// so `/proc/<pid>/status` still reports it while siblings live or the process is a zombie.
     the_first_blk: SignalSet,
@@ -1198,6 +1461,7 @@ impl<S: Sys> Signals<S> {
             gone: Loose::new(),
             sent_to_many: SentToMany(0),
             timer: RealTimer::Off,
+            at_work: None,
             is_over: false,
             stops: Times(0),
             conts: Times(0),
@@ -1208,14 +1472,14 @@ impl<S: Sys> Signals<S> {
             count: 0,
             the_first_ran_on: None,
             the_first_name: ThreadName::new(&[]),
+            news: None,
             the_first_blk: SignalSet::EMPTY,
         }
     }
     fn new(at: &mut At<'_, Top>, whose: Whose) -> Result<Self, TakeError> {
-        let actions = Actions::new(at)?;
-        let senders = Senders::new(at)?;
         let place = ThreadPlace::new(at)?;
-        let mut signals = Signals::empty(whose, actions, senders);
+        // Its parts have no names here, or they would take room on the stack once more.
+        let mut signals = Signals::empty(whose, Actions::new(at)?, Senders::new(at)?);
         signals.adds(
             place,
             Nth::FIRST,
@@ -1320,6 +1584,7 @@ impl<S: Sys> Signals<S> {
     /// SIGCONT ends a halt in this same hold, whatever the process wants done with the signal.
     fn starts(
         &mut self,
+        at: &mut At<'_, SignalsL>,
         message: Message,
         (budget, family): (&mut Budget<S>, &mut InTheFamily),
     ) -> (Now<S>, Phase) {
@@ -1329,7 +1594,7 @@ impl<S: Sys> Signals<S> {
         }
         let gone = takes_back_set(signal);
         if gone.is_empty() {
-            return self.is_sent(message, budget);
+            return self.is_sent(at, message, budget);
         }
         // Its own kind, seen from the other one.
         let opposite = gone.lowest();
@@ -1368,13 +1633,18 @@ impl<S: Sys> Signals<S> {
     }
     /// It has taken back whatever it takes back. For one thread, that is all. For the process, it waits from now on, and somebody has to
     /// take it.
-    fn is_sent(&mut self, message: Message, budget: &mut Budget<S>) -> (Now<S>, Phase) {
+    fn is_sent(
+        &mut self,
+        at: &mut At<'_, SignalsL>,
+        message: Message,
+        budget: &mut Budget<S>,
+    ) -> (Now<S>, Phase) {
         let Message { signal, to, from } = message;
         let thread = match to {
             To::Thread(thread) if !wrong!(ASignalGoesWithTheWrongThread) => thread,
             To::Thread(_) | To::Process | To::Many => {
                 let hears = !self.nobody_is_at_the_door(signal);
-                if !hears || !self.waits_from_now_on(None, signal, from, budget) {
+                if !hears || !self.waits_from_now_on(at, None, signal, from, budget) {
                     return (Now::Nothing, Phase::Over);
                 }
                 let looks = Phase::Looks {
@@ -1403,7 +1673,7 @@ impl<S: Sys> Signals<S> {
             self.counts_as_sent_to_many()
         }
         if takes_it || now.is_none() {
-            let waits = self.waits_from_now_on(Some(key), signal, from, budget);
+            let waits = self.waits_from_now_on(at, Some(key), signal, from, budget);
             if !waits {
                 return (Now::Nothing, Phase::Over);
             }
@@ -1469,6 +1739,7 @@ impl<S: Sys> Signals<S> {
     /// `told_with_signals-full`)*.
     fn waits_from_now_on(
         &mut self,
+        at: &mut At<'_, SignalsL>,
         thread: Option<Nth>,
         signal: Signal,
         brings: Comes,
@@ -1551,6 +1822,11 @@ impl<S: Sys> Signals<S> {
             }
         }
         *waits = waits.with(signal.into());
+        if let Some(news) = &self.news
+            && !wrong!(ASignalComesUnshown)
+        {
+            news.counts(at)
+        }
         true
     }
     /// All of these that wait for the process are gone, however many they are.
@@ -1783,7 +2059,7 @@ impl<S: Sys> Signals<S> {
                         },
                     ),
                     None if is_void => (Now::Nothing, Phase::Over),
-                    None => self.is_sent(message, budget),
+                    None => self.is_sent(at, message, budget),
                 }
             }
             Phase::Halts { ahead } => {
@@ -1978,7 +2254,7 @@ impl<S: Sys> Signals<S> {
         (budget, family): (&mut Budget<S>, &mut InTheFamily),
     ) -> (Now<S>, Phase) {
         budget.spends_one();
-        match self.starts(message, (budget, family)) {
+        match self.starts(at, message, (budget, family)) {
             (now, Phase::Over) => (now, Phase::Over),
             (_, phase) => self.goes(at, phase, budget),
         }
@@ -2255,7 +2531,12 @@ impl<S: Sys> Signals<S> {
             }
             says
         };
-        match self.takes_and_sets(at, nth, its) {
+        let next = if wrong!(AnAlarmThatWakesIsTheLast) {
+            self.takes(nth).0
+        } else {
+            self.takes_and_sets(at, nth, its)
+        };
+        match next {
             Next::Nothing => WaitSignal::Nothing,
             Next::Stops => has_to_stand(at, WaitSignal::Stops),
             Next::HasToStand => has_to_stand(at, WaitSignal::HasToStand),
@@ -2812,11 +3093,16 @@ impl<S: Sys> OfProcess<S> {
         let stood = all.halt.has_counted(&one.stood) || wrong!(ProcToldToStopShowsTAlready);
         let stopped = all.halt.is_on() && stood && !wrong!(ProcStoppedShowsAsSleeping);
         if stopped {
-            LiveState::Stopped
-        } else if one.runs.as_ref().is_some_and(|thread| thread.is_waiting()) {
-            LiveState::Sleeping
-        } else {
-            LiveState::Running
+            return LiveState::Stopped;
+        }
+        // Whoever began the wait has said what ends it.
+        let hears = one.runs.as_ref().and_then(|it| it.hears_in_its_wait());
+        match hears {
+            None => LiveState::Running,
+            Some(alerts) if alerts.has(SIGNAL) || wrong!(ProcEachSleepIsLight) => {
+                LiveState::Sleeping
+            }
+            Some(_) => LiveState::SleepingDeep,
         }
     }
     /// Read-only snapshot of a live thread for `/proc/.../stat`. Never wakes, stops, or waits.
@@ -2839,16 +3125,24 @@ impl<S: Sys> OfProcess<S> {
     }
     /// Read-only snapshot of a live thread for `/proc/.../syscall`. Never wakes, stops, or waits.
     ///
-    /// Returns `None` if `nth` has already exited, `Some(None)` if it is running, or
-    /// `Some(Some(waiting_in))` if it is currently parked in a wait.
+    /// Returns `None` if `nth` has already exited. A thread stands from the hold in which it was counted, and that is before its parent hears
+    /// of the stop. It never runs behind that, as on Linux *(record: `proc_syscall-stopped`)*. Only one that has been killed does.
     pub(crate) fn proc_thread_syscall<H: Level>(
         &self,
         at: &mut At<'_, H>,
         nth: Nth,
-    ) -> Option<Option<WaitingIn>> {
+    ) -> Option<ProcSyscall> {
         self.all.with(at, |all, _| {
             let one = all.each.get(&nth)?;
-            Some(one.runs.as_ref().and_then(|thread| thread.waiting_in()))
+            let stands = all.halt.has_counted(&one.stood) && !wrong!(OnlyWhoeverSleepsShowsWhere);
+            let its = one.runs.as_ref().and_then(|thread| {
+                if stands {
+                    thread.stands_in().map(ProcSyscall::Stands)
+                } else {
+                    thread.waiting_in().map(ProcSyscall::Waiting)
+                }
+            });
+            Some(its.unwrap_or(ProcSyscall::Running))
         })
     }
     /// Whether `nth` is still a live thread in this process.
@@ -3258,6 +3552,9 @@ impl<S: Sys> OfProcess<S> {
             if wrong!(AnExecForgetsTheStop) {
                 mem::take(&mut all.halt);
             }
+            if wrong!(AnExecEndsTheAlarm) {
+                all.timer = RealTimer::Off
+            }
             if wrong!(AnExecForgetsWhatWaits) {
                 all.for_process = SignalSet::EMPTY
             }
@@ -3442,13 +3739,26 @@ impl<S: Sys> OfProcess<S> {
         (rest, family.news)
     }
     /// Its process has ended. A signal can still find it until it has left its family, and no handler would run for that one.
-    pub(crate) fn are_over(&self, at: &mut At<'_, FamilyL>, timer: &Timer<S>) {
+    ///
+    /// `process` is there in the first of its holds, and it goes only after that.
+    pub(crate) fn are_over(
+        &self,
+        at: &mut At<'_, FamilyL>,
+        who: &Member<S>,
+        process: Option<&Process<S>>,
+    ) {
+        let at_work = self.all.with(at, |all, _| all.at_work.take());
+        if let (Some(at_work), Some(process)) = (at_work, process)
+            && !wrong!(AWorkTimerOutlivesItsProcess)
+        {
+            AtWork::is_over(&at_work, at, process)
+        }
         self.all.with(at, |all, at| {
             all.is_over = true;
             // Its clock would keep the process's entry until that time comes.
             if !wrong!(ATimerOutlivesItsProcess) {
                 all.timer = RealTimer::Off;
-                timer.stop(at)
+                who.timer.stop(at)
             }
             // In real Linux `thread_goes` has already emptied `each`; clear any remaining thread handles (e.g. in the loom model).
             let mut ahead = Some(all.everybody());
@@ -3486,6 +3796,66 @@ impl<S: Sys> OfProcess<S> {
     pub(crate) fn waiting(&self, at: &mut At<'_, Top>, nth: Nth) -> SignalSet {
         self.all
             .with(at, |all, _| all.one(nth).waiting(all.for_process))
+    }
+    /// Where whoever watches at a signalfd sleeps. The first one has to make it.
+    pub(crate) fn news(&self, at: &mut At<'_, Top>) -> Option<Ref<News<S>>> {
+        self.all.with(at, |all, _| all.news.clone())
+    }
+    /// This one, unless another thread was faster.
+    pub(crate) fn has_news(&self, at: &mut At<'_, Top>, new: Ref<News<S>>) -> Ref<News<S>> {
+        let mut new = Some(new);
+        self.all.with(at, |all, _| {
+            if all.news.is_none() {
+                all.news = new.take()
+            }
+            must(all.news.clone(), "it's there now")
+        })
+    }
+    /// A signalfd has another set, and whoever watches there looks again. If nobody has watched yet, the first look finds the new one.
+    pub(crate) fn counts_a_new_set(&self, at: &mut At<'_, Top>) {
+        self.all.with(at, |all, at| {
+            if let Some(news) = &all.news {
+                news.counts(at)
+            }
+        })
+    }
+    /// Whether one of these waits for this thread or for its process. Nobody loses it.
+    pub(crate) fn has_one_of(&self, at: &mut At<'_, Top>, nth: Nth, set: SignalSet) -> bool {
+        self.all.with(at, |all, _| {
+            let key = all.key_of(nth);
+            all.forgets_void_stops(key);
+            let all_that_wait = all.one(key).for_thread.with(all.for_process);
+            !all_that_wait.and(set).is_empty()
+        })
+    }
+    /// Takes the next one of these, for a `read` of a signalfd. No handler hears of it. If it's the process's SIGALRM, the timer goes on *(record:
+    /// `signalfd_alarm`)*.
+    pub(crate) fn takes_one_of(
+        &self,
+        at: &mut At<'_, Top>,
+        nth: Nth,
+        set: SignalSet,
+        its_timer: &ItsTimer<'_, S>,
+    ) -> Option<(Signal, TakenInfo)> {
+        let (its, some_are_gone) = self.all.with(at, |all, at| {
+            let its = all.takes_one_of(nth, set).map(|(signal, info, gone)| {
+                if !wrong!(AnAlarmForAReadIsTheLast) {
+                    all.is_heard(at, gone, its_timer)
+                }
+                (signal, info)
+            });
+            #[cfg(carrick_planted)]
+            if let Some((signal, _)) = its
+                && wrong!(ASignalIsReadAndStays)
+            {
+                all.for_process = all.for_process.with(signal.into())
+            }
+            (its, !all.gone.is_empty())
+        });
+        if some_are_gone {
+            self.gives_back(at)
+        }
+        its
     }
     /// What the next handler's frame says that the thread holds back, and what it holds back again after that handler. That's what it
     /// did before its call, also if the call has [changed](Self::suspends) that for as long as it sleeps.
@@ -3878,7 +4248,7 @@ impl<S: Sys> OfProcess<S> {
             if all.is_over {
                 return self.walk(Phase::Over);
             }
-            let (now, phase) = match all.is_sent(message, budget) {
+            let (now, phase) = match all.is_sent(at, message, budget) {
                 (now, Phase::Over) => (now, Phase::Over),
                 (_, phase) => all.goes(at, phase, budget),
             };

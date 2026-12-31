@@ -682,6 +682,8 @@ Its handlers run on its own threads. Those that we start hear no signals, nor do
 
 `run` returns a handle at once, so a slow load can be killed. If the kernel hasn't done that `within` its time, the caller hears `NoAnswer`. The kill stays asked, and the machine goes on. Exit and "all output delivered" are two events, and `wait` needs both. For a pipe, delivered means that the bytes are in it, not that somebody has read them. So whoever waits before they read may wait for ever if the program says more than the pipe holds, as with any child process. After a `kill`, and once the machine is to stop, nobody waits for a reader any more: what doesn't fit is lost, and `Kept::cut` says so. The library installs no signal handler and keeps no global state.
 
+`ask` tells a program to stop what it is doing or to end, and the program decides (#4825). For Linux that is SIGINT and SIGTERM to process 1 of its container. Without a handler for it that one goes on, as in Docker, so whoever wants an end asks, waits for a time of their own, and then kills. `ask` returns once the kernel has told the program.
+
 ### 4.10 Live folders (slice 9)
 
 Every `read`, `stat` and `open` asks the host (charter decision 11). **One rule covers all of it: a host's answer may be used only by an operation that began before the question was sent.** Each folder has a counter. An operation notes its value when it begins. A question takes the value as it leaves, and adds one. So a question that left earlier always has a smaller number.
@@ -964,7 +966,7 @@ Programs built with musl also call `fork`, `pipe` and `tkill` on x86-64, which t
 | `terminals` | Terminals, and pairs of them that a program makes itself |  |  |  | `/dev/ptmx`, `/dev/pts`, `/dev/tty`, `/dev/tty0` |
 | `epoll` | Waiting for many descriptors with epoll |  | `epoll_ctl`, `epoll_pwait`, `epoll_create1`, `epoll_pwait2`, `epoll_create`, `epoll_wait` | `IORING_OP_EPOLL_CTL`, `IORING_OP_EPOLL_WAIT` in `io_uring_enter`: open |  |
 | `event-fds` | Counters, signals and timers that are descriptors |  | `timerfd_create`, `timerfd_settime`, `timerfd_gettime`, `signalfd4`, `eventfd2`, `signalfd`, `eventfd` |  |  |
-| `pidfds` | Processes as descriptors |  | `pidfd_send_signal`, `pidfd_open`, `pidfd_getfd` | `CLONE_PIDFD` in `clone`: open; `CLONE_PIDFD` in `clone3`: open; `P_PIDFD` in `waitid`: open; `P_PIDFD` in `io_uring_enter`: open |  |
+| `pidfds` | Processes as descriptors |  | `pidfd_send_signal`, `pidfd_open`, `pidfd_getfd` | `CLONE_PIDFD` in `clone`: EINVAL; `CLONE_PIDFD` in `clone3`: EINVAL; `P_PIDFD` in `waitid`: EINVAL; `P_PIDFD` in `io_uring_enter`: open |  |
 | `inotify` | News of changed files |  | `inotify_add_watch`, `inotify_rm_watch`, `inotify_init1`, `inotify_init` |  | `/proc/sys/fs/inotify` |
 | `file-locks` | Locks on files, whole or in part |  | `flock` | `F_GETLK`, `F_SETLK`, `F_SETLKW`, `F_OFD_GETLK`, `F_OFD_SETLK`, `F_OFD_SETLKW` in `fcntl`: EINVAL | `/proc/locks` |
 | `file-handles` | Files by a handle instead of a name |  | `name_to_handle_at`, `open_by_handle_at` |  |  |

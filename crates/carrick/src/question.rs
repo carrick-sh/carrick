@@ -3,12 +3,16 @@
 //!
 //! ```text
 //! Question --kill--> Answer, and Killing --the next question--> Ended: this program
+//!     |-----ask---> Answer, and Asking --the next question---> the program knows, and decides
 //!     \-----stop--> Answer --it has gone out------------------> Ended: all that still run
 //!              every CPU has left, or never comes back -------> Ended: all
 //! ```
 //! **Nobody lets go of a program's pipes without an [`Ended`].** Otherwise the program might hear that nobody
 //! reads any more before the kernel ends it, and go by itself.
-use crate::link::{GuestBuf, ReplyTo};
+use crate::{
+    Ask,
+    link::{GuestBuf, ReplyTo},
+};
 use carrick_wire::{Command, JobId, Offer, PersonalityName, Reply, Verb, bytes_of};
 
 pub(crate) struct Question {
@@ -42,6 +46,22 @@ impl Question {
     pub fn kill(self, job: JobId) -> (Killing, Answer) {
         let question = self.number;
         (Killing { job, question }, self.about(Verb::Kill, job))
+    }
+    /// The program may do what it likes with that, so nothing is over yet.
+    pub fn ask(self, job: JobId, what: Ask) -> (Asking, Answer) {
+        let verb = match what {
+            Ask::Interrupt => Verb::Interrupt,
+            Ask::Finish => Verb::Finish,
+        };
+        let question = self.number;
+        (
+            Asking {
+                job,
+                what,
+                question,
+            },
+            self.about(verb, job),
+        )
     }
     /// The last that the kernel hears. It says nothing any more when it has ended a program, so whoever wants to
     /// know has killed that one before.
@@ -100,6 +120,18 @@ impl Killing {
     /// `asked`: how many questions there have been by now.
     pub fn done(&self, asked: u64) -> Option<Ended> {
         (asked != self.question).then_some(Ended(Some(self.job)))
+    }
+}
+/// The same for a program that is only asked. By then it knows.
+pub(crate) struct Asking {
+    pub job: JobId,
+    pub what: Ask,
+    question: u64,
+}
+impl Asking {
+    /// `asked`: how many questions there have been by now.
+    pub fn done(&self, asked: u64) -> bool {
+        asked != self.question
     }
 }
 /// The kernel has ended this program, or it is about to end whatever still runs. None is all of them.

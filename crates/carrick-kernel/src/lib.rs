@@ -4,6 +4,7 @@
 #![cfg_attr(not(any(test, feature = "model")), no_std)]
 
 mod audit;
+mod bells;
 mod boot;
 mod clock_page;
 mod container;

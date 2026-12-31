@@ -26,9 +26,11 @@
 //! | a sleep by a key, beside a store and a wake, a time and a kill, or a move to another key (`SLICE4.md` 4.5), and a wake or a move of several holds (#5337) | `by_key.rs` |
 //! | several threads in one process: one that comes, one that goes, an end, and one that wants to be alone (`SLICE4.md` 5, 1 to 9) | `threads.rs` |
 //! | a sleep that ends at another CPU, beside a page that shows the time (#5402) | `clock_page.rs` |
+//! | somebody waits until a process has used so much CPU time, beside CPUs that look, ring, begin and end a turn (`SLICE5.md` 5.8 b) | `bells.rs` |
 //! | a process that begins empty inside a container, beside a kill of its maker or of itself, and the container's end (#5219) | `inside.rs` |
 //! | the one place that picks who ends when memory runs out, before its code (#4980) | `picks.rs` |
 //! | a memory that ends with all that have it, beside a child that joins it, an `execve` out of it, and threads that were killed long ago (#4980) | `ends.rs` |
+//! | more are due at a CPU's clock than one hold lets go (#5400) | `rests.rs` |
 //! | a page that comes back into its CPU's pocket, beside somebody who wants memory (#5401) | `pockets.rs` |
 //! | threads that have to stand still: two halts, one that comes or goes meanwhile, a kill (`SLICE5.md` 5.5) | `halts.rs` |
 //! | something that is watched, beside whoever takes it, a second one, and every kind of end (`SLICE5.md` 5.7) | `lookouts.rs` |
@@ -72,6 +74,8 @@ mod about;
 #[cfg(test)]
 mod alone;
 #[cfg(test)]
+mod bells;
+#[cfg(test)]
 mod by_key;
 #[cfg(test)]
 mod clock_page;
@@ -113,6 +117,10 @@ mod marked;
 #[cfg(test)]
 mod memory;
 #[cfg(test)]
+#[path = "../../../carrick-guest-linux/src/news.rs"]
+#[expect(dead_code, reason = "no scenario watches for a signal")]
+mod news;
+#[cfg(test)]
 mod picks;
 #[cfg(test)]
 mod pieces;
@@ -141,6 +149,8 @@ pub mod platform;
 #[cfg(test)]
 mod pockets;
 #[cfg(test)]
+mod rests;
+#[cfg(test)]
 mod shown;
 #[cfg(test)]
 #[path = "../../../carrick-guest-linux/src/signal/state.rs"]
@@ -166,7 +176,7 @@ mod worked;
 #[cfg(test)]
 use {
     instead::{fewer_in_the_model, tests_beside, wrong},
-    linux_family::{Member, Remains},
+    linux_family::{Member, ProcSyscall, Remains},
 };
 /// How long a program's first stack is. No order depends on it.
 #[cfg(test)]

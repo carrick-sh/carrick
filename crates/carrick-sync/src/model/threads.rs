@@ -1491,7 +1491,7 @@ fn thread_timer_moves_cpu<const SHIPS: bool>() {
     });
     let c = go!([w] {
         w.tick();
-        w.clock(1).tick(&mut top(), Ticks(5));
+        let _ = w.ticks(1, 5);
     });
     add(&g);
     let got = join(t);

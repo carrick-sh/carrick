@@ -11,6 +11,7 @@ use crate::{
     files,
     futex::Futexes,
     launch, memory,
+    news::News,
     node::{Mounts, Node},
     paths,
     pipe::{self, Pipes},
@@ -22,7 +23,7 @@ use crate::{
 use carrick_arch::{Arch, UserFault, UserRegs};
 use carrick_files::{MountError, Name, Writable};
 use carrick_kernel::{lookout::Lookouts, *};
-use carrick_linux_abi::{Errno, Features, ItsMemory, LINUX, Payload, Status, ThreadName};
+use carrick_linux_abi::{Errno, Features, ItsMemory, LINUX, Payload, Signal, Status, ThreadName};
 use carrick_mem::{Bytes, Pool, Pooled, Ref, Sys, TakeError, as_dyn};
 use carrick_sync::{Alerts, At, Drain, Top};
 use carrick_wire::{Doing, End, PersonalityName, StartError, must, wrong};
@@ -30,7 +31,8 @@ use core::fmt::Write;
 
 /// For one kernel. `door` has its calls, and those that nobody has written yet answer ENOSYS.
 pub struct Linux<S: Sys> {
-    families: Families<S>,
+    /// They have a place of their own. With them in here, making one of these took too much of the stack.
+    families: &'static Families<S>,
     threads: Pool<LinuxThread<S>>,
     processes: Pool<LinuxProcess<S>>,
     pub(crate) files: Pool<OpenFile<S>>,
@@ -38,27 +40,42 @@ pub struct Linux<S: Sys> {
     stands: Pool<paths::Stand<S>>,
     procs: Pool<Proc<S>>,
     pub(crate) pipes: Pipes<S>,
+    pub(crate) news: Pool<News<S>>,
     futexes: Futexes<S>,
     pub(crate) sets: Lookouts<Sets, S>,
     pub(crate) counters: Counters<S>,
 }
 impl<S: Sys> Linux<S> {
-    /// On a frame of its own: all of it is large, and whoever links it has room for it once more (STACK).
+    /// On a stack frame of its own: its parts are there beside the whole of it, and [`Kinds::link`] has the whole once more.
+    ///
+    /// [`Kinds::link`]: carrick_kernel::Kinds::link
     #[inline(never)]
     pub fn new(kinds: &Kinds<S>, at: &mut At<'_, Top>) -> Result<Self, TakeError> {
         Ok(Linux::with(
             Futexes::new(kinds, at)?,
             epoll::all_sets(kinds, at)?,
             Counters::new(kinds.rests()),
+            Self::keeps_families(kinds, at)?,
         ))
     }
-    /// All but its futexes is there without memory.
-    fn with(futexes: Futexes<S>, sets: Lookouts<Sets, S>, counters: Counters<S>) -> Self {
+    fn keeps_families(
+        kinds: &Kinds<S>,
+        at: &mut At<'_, Top>,
+    ) -> Result<&'static Families<S>, TakeError> {
+        S::memory().keep(at, Families::new(kinds.rests()))
+    }
+    /// All but these is there without memory.
+    fn with(
+        futexes: Futexes<S>,
+        sets: Lookouts<Sets, S>,
+        counters: Counters<S>,
+        families: &'static Families<S>,
+    ) -> Self {
         Linux {
             futexes,
             sets,
             counters,
-            families: Families::new(),
+            families,
             threads: Pool::new::<S>(),
             processes: Pool::new::<S>(),
             files: Pool::new::<S>(),
@@ -66,6 +83,7 @@ impl<S: Sys> Linux<S> {
             stands: Pool::new::<S>(),
             procs: Pool::new::<S>(),
             pipes: Pipes::default(),
+            news: Pool::new::<S>(),
         }
     }
 }
@@ -274,7 +292,11 @@ where
         root: Node<S>,
         family: Ref<crate::family::Family<S>>,
     ) -> Result<Ref<Mounts<S>>, StartError> {
-        let proc_tree = Ref::new(at, &self.procs, Proc::new(family))?;
+        let proc_tree = Ref::new(
+            at,
+            &self.procs,
+            Proc::new(family, <S::A as Arch>::Regs::STOPPED_IN_A_CALL),
+        )?;
         let mut mounts = Mounts::new(root, Writable::No);
         let root_place = mounts.root();
         let proc_name = must(Name::new(b"proc").ok(), "proc is a valid name");
@@ -604,9 +626,19 @@ impl<S: Sys> ProcessRole<S> for LinuxProcess<S> {
             leaves(last)
         }
     }
-    #[expect(clippy::todo, reason = "slice 5: signals")]
-    fn ask(&self, _: &mut At<'_, Top>, _: Ask) {
-        todo!("slice 5: SIGINT and SIGTERM")
+    /// As if somebody outside of its container had called `kill`. The program is process 1 there, so without a handler nothing happens:
+    /// pid_namespaces(7).
+    fn ask(&self, at: &mut At<'_, Top>, what: Ask) {
+        if wrong!(NobodyHearsWhoAsks) {
+            return;
+        }
+        self.family.member.is_asked(
+            at,
+            match what {
+                Ask::Interrupt => Signal::SIGINT,
+                Ask::Finish => Signal::SIGTERM,
+            },
+        )
     }
     fn oom_weight(&self) -> u8 {
         1

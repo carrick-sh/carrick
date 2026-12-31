@@ -7,12 +7,13 @@
 //! family's, by its path: whatever it takes from its own crate comes through the first `use`.
 use super::{STACK, wrong};
 use carrick_arch::{UserVa, VaRange};
+use carrick_kernel::shown::{Comes, Rests, Says, Shown, Watching};
 use carrick_linux_abi::{
     Dumpable, Errno, Gid, ItsMemory, Itself, Limit, Limits, MoreRights, Orphans, Resource, Rlimit,
     Uid,
 };
 use carrick_mem::{Bytes, Pool, Pooled, Ref, Sys, TakeError};
-use carrick_sync::{At, Drain, Law, Level, Locked, ObjectL, SignalsL, Top};
+use carrick_sync::{At, Drain, FamilyL, Law, Level, Locked, MayAllocate, ObjectL, SignalsL, Top};
 use carrick_wire::stop;
 use core::mem;
 
@@ -22,6 +23,130 @@ pub(crate) struct About<S: Sys> {
     /// So whoever changes one, for this process or for another, needs just this lock. Nothing in `all` depends on them, and whoever wants
     /// both takes this one inside the other.
     limits: Locked<Held, ObjectL, S>,
+    /// For whoever has a descriptor of the process: pidfd_open(2).
+    pub(crate) end: End<S>,
+}
+/// How far the end of a process or of a thread is, and where those wait who have a descriptor of it.
+pub(crate) struct End<S: Sys> {
+    its: Locked<ItsEnd<S>, ObjectL, S>,
+}
+struct ItsEnd<S: Sys> {
+    now: Shown<Stage>,
+    /// Where those wait who have a descriptor. It comes with the first one, so nobody else pays for it.
+    watched: Option<Ref<Watching<Stage, S>>>,
+}
+impl<S: Sys> Law for ItsEnd<S> {
+    /// Whoever waits does that at `watched`.
+    fn settle<L: Level>(&mut self, _: &mut At<'_, L>) {}
+}
+impl<S: Sys> Pooled for End<S> {
+    fn last(&mut self, _: &mut At<'_, Drain>) {}
+}
+impl<S: Sys> End<S> {
+    pub(crate) fn of_a_new_one() -> Self {
+        End {
+            its: Locked::new(ItsEnd {
+                now: Shown::new(Stage::LIVES),
+                watched: None,
+            }),
+        }
+    }
+    /// The family says so, in the hold in which it's true.
+    ///
+    /// A hold may do this for many processes, and each may have many who watch. Only the first of them looks at a few there.
+    pub(crate) fn comes_to(&self, at: &mut At<'_, FamilyL>, stage: Stage) {
+        let (now, watched) = self.its.with(at, |end, _| {
+            let now = end.now.becomes(stage, Comes::Nothing);
+            (now, end.watched.clone())
+        });
+        if let Some((now, watched)) = now.zip(watched) {
+            Watching::shows_without_a_pause(&watched, at, now)
+        }
+    }
+    pub(crate) fn stage<H: Level>(&self, at: &mut At<'_, H>) -> Shown<Stage> {
+        self.its.with(at, |end, _| end.now)
+    }
+    /// For whoever gets a descriptor. All of them wait at the same place.
+    pub(crate) fn watched<H: MayAllocate>(
+        &self,
+        at: &mut At<'_, H>,
+        ends: &'static Ends<S>,
+    ) -> Result<Ref<Watching<Stage, S>>, TakeError> {
+        if let Some(watched) = self.its.with(at, |end, _| end.watched.clone()) {
+            return Ok(watched);
+        }
+        let before = self.stage(at);
+        let new = Watching::new(at, &ends.all, ends.rests, before)?;
+        // If somebody else was faster, theirs is the one, and this goes after the hold.
+        let (watched, now) = self.its.with(at, |end, _| {
+            let watched = end.watched.get_or_insert_with(|| new.clone()).clone();
+            (watched, end.now)
+        });
+        // It may have ended before anybody could find the place.
+        if !wrong!(WhoeverComesLateSeesTheOldStage) {
+            watched.shows(at, now)
+        }
+        if wrong!(TheSlowerOneWaitsAlone) {
+            return Ok(new);
+        }
+        Ok(watched)
+    }
+}
+/// Where the ends come from that somebody watches.
+pub(crate) struct Ends<S: Sys> {
+    pub(crate) all: Pool<Watching<Stage, S>>,
+    /// Those of threads. A process has its own in its [`About`].
+    pub(crate) of_threads: Pool<End<S>>,
+    pub(crate) rests: &'static Rests<S>,
+}
+impl<S: Sys> Ends<S> {
+    pub(crate) fn new(rests: &'static Rests<S>) -> Self {
+        Ends {
+            all: Pool::new::<S>(),
+            of_threads: Pool::new::<S>(),
+            rests,
+        }
+    }
+}
+/// How far a process's end is. It only goes on.
+///
+/// Its family changes it, each time in the hold in which that is so for everybody else too. So whoever has the family's lock and finds that the
+/// process isn't gone knows that its number is still its own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Stage {
+    /// Its parent can wait for it, or could. For a poll that is POLLIN.
+    pub(crate) has_ended: bool,
+    /// Somebody has waited for it, or nobody ever will. Its number may be somebody else's. For a poll that is POLLHUP.
+    pub(crate) has_gone: bool,
+}
+impl Stage {
+    pub(crate) const LIVES: Stage = Stage {
+        has_ended: false,
+        has_gone: false,
+    };
+    pub(crate) const ENDED: Stage = Stage {
+        has_ended: true,
+        has_gone: false,
+    };
+    pub(crate) const GONE: Stage = Stage {
+        has_ended: true,
+        has_gone: true,
+    };
+}
+impl Says for Stage {
+    const NOTHING: Self = Stage::LIVES;
+    fn and(self, other: Self) -> Self {
+        Stage {
+            has_ended: self.has_ended && other.has_ended,
+            has_gone: self.has_gone && other.has_gone,
+        }
+    }
+    fn without(self, other: Self) -> Self {
+        Stage {
+            has_ended: self.has_ended && !other.has_ended,
+            has_gone: self.has_gone && !other.has_gone,
+        }
+    }
 }
 /// The limits that hold for a process.
 struct Held(Limits);
@@ -256,6 +381,7 @@ impl<S: Sys> About<S> {
         About {
             all: Locked::new(all),
             limits: Locked::new(Held(limits)),
+            end: End::of_a_new_one(),
         }
     }
     /// For the first process of a container.

@@ -60,6 +60,7 @@ mod machine;
 mod memory;
 #[cfg(carrick_planted)]
 pub mod mistakes;
+mod news;
 mod node;
 mod open;
 mod paths;
@@ -99,5 +100,5 @@ pub use memory::{Most, begin_heap, move_heap};
 use regs::CpuOf;
 pub use regs::{
     Base, Begins, FrameInputs, Heard, LinuxRegs, Mistake, RestoreVectors, SigreturnFailed,
-    SigreturnRead, SigreturnReady, SigreturnStage, SigreturnStep,
+    SigreturnRead, SigreturnReady, SigreturnStage, SigreturnStep, StoppedInACall,
 };
