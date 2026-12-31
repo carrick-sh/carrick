@@ -443,36 +443,147 @@ pub fn since_then(root: &Path, head: &Commit) -> Result<Vec<String>, String> {
     Ok(wrong)
 }
 
+/// What is missing from the committed records, and the unique case names to ask real Linux about.
+#[derive(Debug, PartialEq, Eq)]
+pub struct MissingRecords {
+    /// One line per missing or stale `(case, arch)`.
+    pub lines: Vec<String>,
+    /// Sorted unique case names that need `scripts/ask-linux.sh`.
+    pub cases: Vec<String>,
+}
+
 /// The cases without a record of what Linux says to them now, on either CPU.
 pub fn records() -> Vec<String> {
+    match records_missing() {
+        Ok(missing) => missing.lines,
+        Err(why) => vec![why],
+    }
+}
+
+/// Like [`records`], but keeps check errors distinct from missing records and returns unique case names.
+///
+/// # Errors
+/// If the committed image metadata cannot be read.
+pub fn records_missing() -> Result<MissingRecords, String> {
     let mut all = Vec::new();
     for arch in TargetArch::ALL {
         all.extend(recorded(arch).map(|case| (case, arch, record_of(&case, arch).err())));
         for early in SLICES.iter() {
             // Each image has its own files, and a record rests on them.
-            let now = match Linux::taken(arch, early.image) {
-                Ok(now) => now,
-                Err(why) => {
-                    return vec![format!("the files of the image {:?}: {why}", early.image)];
-                }
-            };
+            let now = Linux::taken(arch, early.image)
+                .map_err(|why| format!("the files of the image {:?}: {why}", early.image))?;
             let later = early.cases(arch);
             all.extend(later.map(|case| (*case, arch, early_record_of(case, arch, &now).err())))
         }
     }
-    without_record(all)
+    Ok(missing_records_in(all))
 }
-fn without_record(all: Vec<(Case, TargetArch, Option<RecordError>)>) -> Vec<String> {
-    let why = |(case, arch, why): (Case, TargetArch, Option<RecordError>)| {
-        let why = why.filter(|_| !wrong!(ARecordMayBeMissing))?;
-        Some(format!(
+
+/// Pure core of [`records_missing`], used by tests without touching the repo's records.
+pub fn missing_records_in(all: Vec<(Case, TargetArch, Option<RecordError>)>) -> MissingRecords {
+    let mut lines = Vec::new();
+    let mut names = BTreeSet::new();
+    for (case, arch, why) in all {
+        let Some(why) = why.filter(|_| !wrong!(ARecordMayBeMissing)) else {
+            continue;
+        };
+        lines.push(format!(
             "{} on {}: {}",
             case.name,
             arch.name(),
             why.in_words()
-        ))
-    };
-    all.into_iter().filter_map(why).collect()
+        ));
+        names.insert(case.name.to_owned());
+    }
+    MissingRecords {
+        lines,
+        cases: names.into_iter().collect(),
+    }
+}
+
+/// Decides whether the `what` job in `checks.yml` may start the big jobs for `branch`.
+///
+/// A `batch/` branch always gets everything. Any other branch fails if any case lacks a record on
+/// either CPU, ending with the `scripts/ask-linux.sh NAME...` command.
+///
+/// # Errors
+/// Returns the error message (ending with `scripts/ask-linux.sh ...`) when a record is missing.
+pub fn gate_records(branch: &str, missing: &MissingRecords) -> Result<(), String> {
+    if branch.starts_with("batch/")
+        || missing.lines.is_empty()
+        || wrong!(AMissingRecordStartsEverything)
+    {
+        return Ok(());
+    }
+    let mut out = missing.lines.join("\n");
+    if !missing.cases.is_empty() {
+        out.push_str("\nscripts/ask-linux.sh ");
+        out.push_str(&missing.cases.join(" "));
+    }
+    Err(out)
+}
+
+/// Verifies that `checks.yml` gates the `what` job on `steps.tier.outputs.records == 'true'`
+/// and invokes `take_records -- --records`.
+///
+/// # Errors
+/// Returns a message describing what is missing or miswired in the workflow text.
+pub fn check_records_wiring(workflow: &str) -> Result<(), String> {
+    let mut in_what = false;
+    let mut has_install = false;
+    let mut has_check = false;
+    let mut prev_records_if = false;
+    for line in workflow.lines() {
+        if line == "  what:" {
+            in_what = true;
+            continue;
+        }
+        if in_what && line.starts_with("  ") && !line.starts_with("   ") && line.ends_with(':') {
+            break;
+        }
+        if !in_what {
+            continue;
+        }
+        let trimmed = line.trim();
+        if trimmed == "- if: steps.tier.outputs.records == 'true'" {
+            prev_records_if = true;
+            continue;
+        }
+        if prev_records_if && trimmed.starts_with("run: rustup toolchain install") {
+            has_install = true;
+            prev_records_if = false;
+            continue;
+        }
+        if prev_records_if
+            && trimmed
+                .contains("cargo run --locked -p carrick-ladder --bin take_records -- --records")
+        {
+            has_check = true;
+            prev_records_if = false;
+            continue;
+        }
+        if trimmed.starts_with("- ") {
+            prev_records_if = false;
+        }
+    }
+    if !has_install {
+        return Err(
+            "what job must gate `rustup toolchain install` on `steps.tier.outputs.records == 'true'`"
+                .into(),
+        );
+    }
+    if !has_check {
+        return Err(
+            "what job must gate `take_records -- --records` on `steps.tier.outputs.records == 'true'`"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+fn without_record(all: Vec<(Case, TargetArch, Option<RecordError>)>) -> Vec<String> {
+    missing_records_in(all).lines
 }
 
 /// All our tests at another commit.
