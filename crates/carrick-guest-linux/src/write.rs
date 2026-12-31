@@ -71,7 +71,15 @@ fn cannot_write<S: Sys>(file: &OpenFile<S>) -> bool {
     match file.what() {
         What::Signals(_) => true,
         What::File(place, crate::descriptors::Reads::Text(_)) => place.write_limit().is_none(),
-        _ => false,
+        What::Null(_)
+        | What::Input(_)
+        | What::Output(_)
+        | What::Reading(_)
+        | What::Writing(_)
+        | What::Counter(_)
+        | What::File(..)
+        | What::Folder(..)
+        | What::Place(_) => false,
     }
 }
 #[inline(never)]
