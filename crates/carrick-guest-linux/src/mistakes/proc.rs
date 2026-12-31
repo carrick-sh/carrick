@@ -17,9 +17,9 @@ carrick_wire::mistakes! {
     /// `/proc/.../stat` and `/proc/.../status` report a stopped thread as running/sleeping instead of `T`.
     ProcStoppedShowsAsSleeping => ["carrick-guest-linux family::tests::proc_stat_shows_stopped_only_after_thread_stands" says "stopped thread shows T"];
     /// `/proc/.../stat` and `/proc/.../status` report `S` for each thread that sleeps, also for one that hears no signal.
-    ProcEachSleepIsLight => ["carrick-ladder cases_that_run_already" says "proc_asleep: not as on Linux"];
+    ProcEachSleepIsLight => ["carrick-ladder cases_that_run_already_n_z" says "proc_asleep: not as on Linux"];
     /// `/proc/.../stat` and `/proc/.../status` say how a thread sleeps, also if it's stopped.
-    ProcAsleepBeforeStopped => ["carrick-ladder cases_that_run_already" says "proc_asleep: not as on Linux"];
+    ProcAsleepBeforeStopped => ["carrick-ladder cases_that_run_already_n_z" says "proc_asleep: not as on Linux"];
     /// `/proc/.../stat` and `/proc/.../status` report `T` as soon as a halt begins, before the thread has stood.
     ProcToldToStopShowsTAlready => ["carrick-guest-linux family::tests::proc_stat_shows_stopped_only_after_thread_stands" says "alerted thread not yet stopped"];
     /// `/proc/.../status` writes zero for all signal masks (`SigPnd`, `ShdPnd`, `SigBlk`, `SigIgn`, `SigCgt`).
@@ -31,13 +31,13 @@ carrick_wire::mistakes! {
     /// `/proc/.../status` swaps `SigPnd` and `ShdPnd`.
     ProcStatusSwapsThreadAndSharedPending => ["carrick-ladder programs_from_the_manuals" says "proc_status: not as on Linux"];
     /// A thread sleeps in `rt_sigtimedwait`, and `SigBlk` still has what it waits for.
-    ProcStatusShowsWhatItWaitsFor => ["carrick-ladder cases_that_run_already" says "proc_status-sigtimedwait: not as on Linux"];
+    ProcStatusShowsWhatItWaitsFor => ["carrick-ladder cases_that_run_already_n_z" says "proc_status-sigtimedwait: not as on Linux"];
     /// Writing `/proc/<pid>/comm` skips the same-process check and lets another process rename it.
     ProcCommAllowsOtherProcess => ["carrick-ladder programs_from_the_manuals" says "proc_comm: not as on Linux"];
     /// `writev` reads the `iovec` list before rejecting writes to a non-writable `/proc` file or signalfd.
     WritevReadsListBeforeProcWriteCheck => [
         "carrick-ladder programs_from_the_manuals" says "proc_stat-writev: not as on Linux",
-        "carrick-ladder cases_that_run_already" says "signalfd4-read: not as on Linux",
+        "carrick-ladder cases_that_run_already_n_z" says "signalfd4-read: not as on Linux",
         "carrick-ladder timerfds::a_writev_is_refused_before_its_list" says "how the parent ended",
     ];
 }

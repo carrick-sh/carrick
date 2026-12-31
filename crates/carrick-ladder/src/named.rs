@@ -57,7 +57,7 @@ enum Names {
     /// Always a [`Spot`], because chance says where this test stumbles first, and so what it says.
     APlace,
 }
-const BY_CASE: [ByCase; 5] = [
+const BY_CASE: [ByCase; 6] = [
     ByCase {
         test: "carrick-ladder programs_from_the_manuals",
         cases: from_the_manuals,
@@ -84,8 +84,14 @@ const BY_CASE: [ByCase; 5] = [
         tries: Tries::Some,
     },
     ByCase {
-        test: "carrick-ladder cases_that_run_already",
-        cases: run_already,
+        test: "carrick-ladder cases_that_run_already_a_m",
+        cases: run_already_a_m,
+        names: Names::ACase,
+        tries: Tries::All,
+    },
+    ByCase {
+        test: "carrick-ladder cases_that_run_already_n_z",
+        cases: run_already_n_z,
         names: Names::ACase,
         tries: Tries::All,
     },
@@ -122,6 +128,20 @@ pub fn only_need_children(arch: TargetArch) -> Vec<&'static Case> {
 /// They are of a slice that isn't done, and carrick runs them all the same. All are in images of our own.
 pub fn run_already(arch: TargetArch) -> Vec<&'static Case> {
     run_in(arch, |image| !matches!(image, Image::Official(_)))
+}
+/// The first half of [`run_already`], by case name (`name < "n"`).
+pub fn run_already_a_m(arch: TargetArch) -> Vec<&'static Case> {
+    run_already(arch)
+        .into_iter()
+        .filter(|case| case.name < "n")
+        .collect()
+}
+/// The second half of [`run_already`], by case name (`name >= "n"`).
+pub fn run_already_n_z(arch: TargetArch) -> Vec<&'static Case> {
+    run_already(arch)
+        .into_iter()
+        .filter(|case| case.name >= "n")
+        .collect()
 }
 /// Those in these images: [`Early::run`](crate::early::Early::run).
 pub fn run_in(arch: TargetArch, which: impl Fn(Image) -> bool) -> Vec<&'static Case> {
@@ -535,12 +555,12 @@ mod tests {
         );
         // The kernel says so, in whichever case.
         assert_eq!(named(MANUAL, "two children have one turn"), None);
-        let already = "carrick-ladder cases_that_run_already";
+        let already_n_z = "carrick-ladder cases_that_run_already_n_z";
         let stack = "other_stack: not as on Linux";
-        assert_eq!(named(already, stack), Some("other_stack"));
+        assert_eq!(named(already_n_z, stack), Some("other_stack"));
         let crash = "way_back: the kernel gives up: each program has one";
         assert_eq!(
-            named(already, crash),
+            named(already_n_z, crash),
             Some("way_back"),
             "all others run before the one that crashes"
         );
@@ -647,12 +667,34 @@ mod tests {
         let pass = pass.map(|case| (case, Some(MANUAL)));
         assert_eq!(have_to_pass(&new, arch), pass);
         // Its slice isn't done, and it has to pass all the same.
-        let alone = "carrick-ladder cases_that_run_already";
+        let alone = "carrick-ladder cases_that_run_already_n_z";
         assert_eq!(
             have_to_pass(&["other_stack"], arch),
             [("other_stack", Some(alone))],
             "nobody runs it beside busy processes"
         )
+    }
+
+    #[test]
+    fn run_already_halves_cover_everything_and_stay_balanced() {
+        use std::collections::BTreeSet;
+        for arch in [TargetArch::X86_64, TargetArch::Aarch64] {
+            let all: BTreeSet<&str> = run_already(arch).into_iter().map(|c| c.name).collect();
+            let a_m: BTreeSet<&str> = run_already_a_m(arch).into_iter().map(|c| c.name).collect();
+            let n_z: BTreeSet<&str> = run_already_n_z(arch).into_iter().map(|c| c.name).collect();
+            let both: Vec<&str> = a_m.intersection(&n_z).copied().collect();
+            assert!(both.is_empty(), "{arch:?}: cases in both halves: {both:?}");
+            let union: BTreeSet<&str> = a_m.union(&n_z).copied().collect();
+            assert_eq!(
+                union, all,
+                "{arch:?}: halves must cover every run_already case"
+            );
+            let (a, b) = (a_m.len(), n_z.len());
+            assert!(
+                a <= 2 * b && b <= 2 * a,
+                "{arch:?}: run_already halves drifted too far apart: a_m has {a} cases, n_z has {b} cases"
+            );
+        }
     }
 
     #[test]

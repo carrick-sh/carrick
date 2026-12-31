@@ -61,6 +61,7 @@ mod exec;
 mod family;
 mod idle_check;
 mod members;
+mod operations;
 mod programs;
 mod threads;
 mod times;
@@ -86,7 +87,7 @@ fn add(kinds: &mut Kinds<Machine>, at: &mut At<'_, Top>) -> Result<(), TakeError
     BELLS.store(ptr::from_ref(bells).cast_mut(), Relaxed);
     kinds.add(at, Rows::new())?;
     kinds.add(at, family::Kin::new())?;
-    let exec = exec::Exec::new(at)?;
+    let exec = exec::Exec::new(kinds, at)?;
     kinds.add(at, exec)?;
     kinds.add(at, Toy::new(passed))
 }
@@ -168,6 +169,7 @@ fn first(at: &mut At<'_, Top>, me: &Current<'_, Machine>, kernel: &'static Kerne
         times::row,
         exec::row,
         members::row,
+        operations::row,
     ];
     let known = rows.iter().any(|one| one(&mut row, test));
     assert!(known, "{test} isn't in this kernel file");
