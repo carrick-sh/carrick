@@ -1072,6 +1072,7 @@ mod tests {
                 alone: None,
                 beside: None,
                 threads: None,
+                events: None,
                 starts: Starts(1),
                 finds: Finds::OnlyItsOwn,
                 limit: Limit::TWO,
