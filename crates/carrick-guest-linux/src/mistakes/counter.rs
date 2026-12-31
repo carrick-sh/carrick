@@ -17,5 +17,7 @@ carrick_wire::mistakes! {
         "carrick-ladder eventfds::whoever_sleeps_at_an_eventfd_goes_on" says "a poll, until there is something"];
     /// Somebody has read the number, and hasn't shown that yet. A `poll` finds nothing, sleeps where it still says that there is something, and
     /// is woken again and again.
-    APollLeavesTheOldNumber => ["carrick-guest-linux counters::ships::a_poller_beside_a_reader" says "Model leaves outcomes out"];
+    APollLeavesTheOldNumber => ["carrick-guest-linux counters::ships::a_poller_beside_a_reader" says "is woken again and again"];
+    /// A thread has written, and hasn't shown it yet. Another one finds something there with a `poll`, and then nothing in its set.
+    ASetLooksAtWhatIsShown => ["carrick-guest-linux counters::ships::a_set_finds_what_a_poll_has_found" says "what a set finds"];
 }

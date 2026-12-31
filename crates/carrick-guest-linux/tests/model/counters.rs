@@ -33,6 +33,7 @@ carrick_kernel::scenarios! {
     a_reader_is_killed_beside_a_write = a_reader_is_killed_beside_a_write::<SHIPS>, Some(3);
     a_write_behind_another_is_news = a_write_behind_another_is_news::<SHIPS>, Some(3);
     a_read_that_leaves_something_is_news = a_read_that_leaves_something_is_news::<SHIPS>, Some(3);
+    a_set_finds_what_a_poll_has_found = a_set_finds_what_a_poll_has_found::<SHIPS>, Some(3);
 }
 
 /// An eventfd, and a thread for each CPU.
@@ -48,6 +49,8 @@ impl<const SHIPS: bool> Clone for Eventfd<SHIPS> {
 }
 /// This thread puts things in and takes them out, and hardly ever sleeps.
 const MAIN: usize = 0;
+/// Nothing here changes a number so often that a poll could have to look again after this many looks.
+const LOOKS: usize = 8;
 impl<const SHIPS: bool> Eventfd<SHIPS> {
     fn new(first: EventCount, gives: Gives) -> Self {
         start_with::<SHIPS>(1024, |_, _| Ok(()));
@@ -91,7 +94,7 @@ impl<const SHIPS: bool> Eventfd<SHIPS> {
     /// It ends once this is there, and says what it has found then.
     fn polls(&self, who: usize, sees: ToSee) -> Seen {
         let me = self.world.me(who);
-        loop {
+        for _ in 0..LOOKS {
             let seen = self.is_there();
             let Seen { something, room } = seen;
             let is_over = match sees {
@@ -106,6 +109,7 @@ impl<const SHIPS: bool> Eventfd<SHIPS> {
             let came = wait_any(&mut top(), &me, &only, Until::default());
             assert!(matches!(came, Ok(0)), "nobody ends its wait: {came:?}")
         }
+        panic!("whoever polls is woken again and again, and finds nothing")
     }
     fn news(&self, of: ToSee) -> Times {
         self.counter.reads(&mut top(), of).news()
@@ -221,5 +225,17 @@ fn a_read_that_leaves_something_is_news<const SHIPS: bool>() {
     it.gets(MAIN, EventCount::ONE);
     join_all::<SHIPS>();
     assert_eq!(it.news(ToSee::Something), something, "nobody has written");
+    it.ends()
+}
+/// Somebody writes, and somebody else looks at the number, as a `poll` does. What they have found an entry of a set finds too.
+fn a_set_finds_what_a_poll_has_found<const SHIPS: bool>() {
+    let it = Eventfd::<SHIPS>::new(EventCount::NONE, Gives::All);
+    it.beside(1, |it| it.writes(1, EventCount::ONE));
+    if it.is_there().something {
+        let sight = it.counter.looks(&mut top(), ToSee::Something);
+        assert_eq!(sight.there, There::Something, "what a set finds");
+    }
+    join_all::<SHIPS>();
+    it.gets(MAIN, EventCount::ONE);
     it.ends()
 }

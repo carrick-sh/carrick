@@ -26,7 +26,7 @@ use carrick_kernel::{
         Onlookers, Saw, There, Way,
     },
     pipe::{Counts, Seen},
-    shown::{Shown, Wants, Watching},
+    shown::{Shown, Wants},
 };
 use carrick_linux_abi::{
     Access, Answer, CloseOnExec, Cpu, EpollAsks, EpollChange, EpollEvents, EpollFlags, EpollSize,
@@ -121,8 +121,7 @@ impl<S: Sys> lookout::Thing<Sets, S> for Watched<S> {
             Behind::Pipe(side) => side.looks(at, counts),
             Behind::Counter(counter) => {
                 let of = side_of(gate);
-                let read = counter.reads(at, of);
-                let sight = Watching::looks(counter.watching(of), at, read, There::Something);
+                let sight = counter.looks(at, of);
                 let signs = match sight.there {
                     There::Something => PollEvents::NONE.with(eventfd::sign(of)),
                     There::Nothing => PollEvents::NONE,

@@ -13,7 +13,7 @@
 //! A loom model compiles this file too, by its path (`tests/model/counters.rs`).
 use super::wrong;
 use carrick_kernel::{
-    lookout::{Awaits, There},
+    lookout::{Awaits, Sight, There},
     shown::{Comes, Rests, Shown, Wants, Watching},
 };
 use carrick_linux_abi::EventCount;
@@ -240,6 +240,17 @@ impl<S: Sys> Counter<S> {
     /// What there is to see of this now. Whoever wants to wait for more shows this first.
     pub(crate) fn reads<H: Level>(&self, at: &mut At<'_, H>, of: ToSee) -> Shown<There> {
         self.number.with(at, |number, _| number.shown(of))
+    }
+    /// What an entry of a set finds, in the hold of its turn. It [asks the number](Counter::reads). A write may have changed that and not shown it
+    /// yet, and a program that has seen it with a `poll` finds it in its set too.
+    pub(crate) fn looks<H: Level>(&self, at: &mut At<'_, H>, of: ToSee) -> Sight {
+        let watching = self.watching(of);
+        let read = if wrong!(ASetLooksAtWhatIsShown) {
+            watching.reads(at)
+        } else {
+            self.reads(at, of)
+        };
+        Watching::looks(watching, at, read, There::Something)
     }
     /// For one of several things that a thread waits for. It's over once this can be seen, and that may be gone again by the time of a
     /// [look](Counter::look). It's over at once if this can be seen already.
