@@ -2867,13 +2867,13 @@ impl<A: Arch> Desk<A> {
                 }
             }
             PutAction::ArmOwnSlice => {
-                // Kernel threads never run user code and sleep as soon as their command finishes;
-                // a prompt wake already sets `came` so this CPU yields at the next breath/trap exit.
-                let on_program = self.seat.get().is_some_and(|seat| {
+                // Most of the kernel's own threads sleep as soon as their command finishes: `Begin::may_take_long`.
+                // A prompt wake already sets `came` so this CPU yields at the next breath/trap exit.
+                let has_slices = self.seat.get().is_some_and(|seat| {
                     // SAFETY: `self.seat` is the currently running thread on this CPU.
-                    unsafe { seat.as_ref().thread::<A>().as_ref().program.is_some() }
+                    unsafe { seat.as_ref().thread::<A>().as_ref().has_slices }
                 });
-                if on_program && !self.cpu.came.get() {
+                if has_slices && !self.cpu.came.get() {
                     self.cpu.arm_slice_if_unset(A::now(), self.slice_ticks);
                 }
             }

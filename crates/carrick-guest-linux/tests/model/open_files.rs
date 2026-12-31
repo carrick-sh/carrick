@@ -19,12 +19,36 @@ use std::{boxed::Box, cell::Cell};
 #[expect(dead_code, reason = "the scenarios only open, close, look up and copy")]
 mod descriptors;
 use super::{counters::counter, news};
-use around::{node, pipe, signal};
+use around::{epoll, node, pipe, signal};
 #[cfg(carrick_planted)]
 use node::Attr;
 
 /// What `descriptors.rs` takes from its own crate, as far as it's named there.
 mod around {
+    pub(super) mod epoll {
+        use carrick_linux_abi::PollEvents;
+        use carrick_mem::Sys;
+        use carrick_sync::{At, Drain, Level};
+        use std::marker::PhantomData;
+        /// Nobody makes one here.
+        pub(in super::super) struct Set<S: Sys>(PhantomData<fn() -> S>);
+        impl<S: Sys> Set<S> {
+            pub(in super::super) fn look<H: Level>(&self, _: &mut At<'_, H>) -> PollEvents {
+                PollEvents::NONE
+            }
+            pub(in super::super) fn close(&self, _: &mut At<'_, Drain>) {}
+        }
+        /// Nobody watches a file here.
+        pub(in super::super) struct Watchers<S: Sys>(PhantomData<fn() -> S>);
+        impl<S: Sys> Default for Watchers<S> {
+            fn default() -> Self {
+                Watchers(PhantomData)
+            }
+        }
+        impl<S: Sys> Watchers<S> {
+            pub(in super::super) fn close(&self, _: &mut At<'_, Drain>) {}
+        }
+    }
     pub(super) mod node {
         use carrick_mem::Sys;
         use std::marker::PhantomData;

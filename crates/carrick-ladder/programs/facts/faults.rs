@@ -34,7 +34,7 @@ pub const PROGRAM: Program = Program::manual(
             })
         },
         Facts {
-            due: Due::With(Slice(5)),
+            due: Due::AlreadyIn(Slice(5)),
             after: EACH_CHILD,
             ..Facts::of(Case {
                 name: "faults-at-once",

@@ -4,6 +4,7 @@ use crate::{
     about::{self, About, OfTheMemory},
     descriptors::{Closing, OpenFile},
     door,
+    epoll::{self, Sets},
     family::{BEGINS, Families, Family, Goes, Member},
     farewell::{self, Leaves},
     files,
@@ -20,7 +21,7 @@ use crate::{
 };
 use carrick_arch::{Arch, UserFault, UserRegs};
 use carrick_files::{MountError, Name, Writable};
-use carrick_kernel::*;
+use carrick_kernel::{lookout::Lookouts, *};
 use carrick_linux_abi::{Errno, Features, ItsMemory, LINUX, Payload, Status, ThreadName};
 use carrick_mem::{Bytes, Pool, Pooled, Ref, Sys, TakeError, as_dyn};
 use carrick_sync::{Alerts, At, Drain, Top};
@@ -34,24 +35,31 @@ pub struct Linux<S: Sys> {
     processes: Pool<LinuxProcess<S>>,
     pub(crate) files: Pool<OpenFile<S>>,
     mounts: Pool<Mounts<S>>,
+    stands: Pool<paths::Stand<S>>,
     procs: Pool<Proc<S>>,
     pub(crate) pipes: Pipes<S>,
     pub(crate) news: Pool<News<S>>,
     futexes: Futexes<S>,
+    pub(crate) sets: Lookouts<Sets, S>,
 }
 impl<S: Sys> Linux<S> {
     pub fn new(kinds: &Kinds<S>, at: &mut At<'_, Top>) -> Result<Self, TakeError> {
-        Ok(Linux::with(Futexes::new(kinds, at)?))
+        Ok(Linux::with(
+            Futexes::new(kinds, at)?,
+            epoll::all_sets(kinds, at)?,
+        ))
     }
     /// All but its futexes is there without memory.
-    fn with(futexes: Futexes<S>) -> Self {
+    fn with(futexes: Futexes<S>, sets: Lookouts<Sets, S>) -> Self {
         Linux {
             futexes,
+            sets,
             families: Families::new(),
             threads: Pool::new::<S>(),
             processes: Pool::new::<S>(),
             files: Pool::new::<S>(),
             mounts: Pool::new::<S>(),
+            stands: Pool::new::<S>(),
             procs: Pool::new::<S>(),
             pipes: Pipes::default(),
             news: Pool::new::<S>(),
@@ -148,7 +156,7 @@ impl<S: Sys> LinuxThread<S> {
             },
             files,
             pipe: pipe.clone(),
-            paths: paths.copy(at),
+            paths: paths.copy(at, &linux.stands, as_a.stands)?,
             memory: memory.clone(),
         };
         // Two that run beside each other can't have one other stack: sigaltstack(2).
@@ -263,7 +271,11 @@ where
         root: Node<S>,
         family: Ref<crate::family::Family<S>>,
     ) -> Result<Ref<Mounts<S>>, StartError> {
-        let proc_tree = Ref::new(at, &self.procs, Proc::new(family))?;
+        let proc_tree = Ref::new(
+            at,
+            &self.procs,
+            Proc::new(family, <S::A as Arch>::Regs::STOPPED_IN_A_CALL),
+        )?;
         let mut mounts = Mounts::new(root, Writable::No);
         let root_place = mounts.root();
         let proc_name = must(Name::new(b"proc").ok(), "proc is a valid name");
@@ -310,7 +322,7 @@ where
             },
             files: files::OfProcess::first(at, &self.files, &what.stdio)?,
             pipe: Default::default(),
-            paths: paths::OfProcess::new(mounts),
+            paths: paths::OfProcess::new(at, &self.stands, mounts)?,
             memory: Default::default(),
         };
         let family = process::OfThread::of_the_first(&process.family.member);
@@ -355,7 +367,7 @@ where
             family: process::OfProcess { member },
             files: files::OfProcess::first(at, &self.files, &[None, None, None])?,
             pipe: Default::default(),
-            paths: paths::OfProcess::new(mounts),
+            paths: paths::OfProcess::new(at, &self.stands, mounts)?,
             memory: Default::default(),
         };
         let family = process::OfThread::of_the_first(&process.family.member);
@@ -387,9 +399,13 @@ where
     ) -> Result<Roles<S>, StartError> {
         self.admit_inner(at, what).map(|(roles, _)| roles)
     }
-    /// Only threads wait for a pipe, and the kernel asks each of those by itself. An alarm is shown by its process.
-    fn audit(&self, _: &mut AllIdle<'_, S>) -> Result<(), Finding> {
-        Ok(())
+    /// The kernel asks each thread by itself. An alarm is shown by its process. An entry of a set waits too, and has
+    /// no thread.
+    fn audit(&self, idle: &mut AllIdle<'_, S>) -> Result<(), Finding> {
+        if wrong!(NobodyShowsASetsEntries) {
+            return Ok(());
+        }
+        self.sets.audit(idle)
     }
 }
 
@@ -579,7 +595,11 @@ impl<S: Sys> ProcessRole<S> for LinuxProcess<S> {
         // Whoever hears of its end may do something at once that others see. By then its files are closed for them too, the host
         // included. Without a parent nobody hears, and the kernel does this together with the rest.
         if somebody_hears && !wrong!(ClosesAfterTheStatus) {
-            drain_here::<S>(&mut last.at())
+            drain_here::<S>(&mut last.at());
+            // One of them may have had more entries in sets than go at once, or more who wait for it.
+            if !wrong!(TheStatusBeforeTheRest) {
+                last.finishes()
+            }
         }
         if !wrong!(StatusBeforeTheFiles) {
             leaves(last)

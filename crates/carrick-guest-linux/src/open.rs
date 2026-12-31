@@ -448,6 +448,7 @@ fn itself<S: Sys>(
         | What::Reading(_)
         | What::Writing(_)
         | What::Counter(_)
+        | What::Set(_)
         | What::Signals(_)
         | What::File(..)
         | What::Folder(..) => Err(Errno::ENOENT),

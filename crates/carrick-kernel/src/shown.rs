@@ -12,14 +12,14 @@
 use crate::{
     AllHaveLeft,
     drain::finishes,
-    lookout::{Awaits, There, Times},
+    lookout::{Awaits, Sight, There, Times},
 };
 use carrick_mem::{Pool, Pooled, Ref, Sys, TakeError};
 use carrick_sync::{
     At, Current, Drain, DrainList, Ended, Gate, InRounds, Keep, Left, Level, MayAllocate,
     MayWaitForever, Node, ObjectL, Observer, OnlyLooks, Round, Rounds, State, Until, Watch,
 };
-use carrick_wire::{check, wrong};
+use carrick_wire::{check, must, wrong};
 use core::{cell::Cell, fmt::Debug, marker::PhantomData, ptr::NonNull};
 
 /// What can be there: a small set of flags of the thing's own, such as "bytes" and "the others have gone".
@@ -62,9 +62,17 @@ impl<W: Says> Shown<W> {
     pub fn news(&self) -> Times {
         self.news
     }
-    /// How often something has come, if anything is there that counts.
-    pub fn news_of(&self, counts: W) -> Option<Times> {
-        (self.is.and(counts) != W::NOTHING).then_some(self.news)
+    /// What it says of what counts.
+    pub fn sight(&self, counts: W) -> Sight {
+        let counts = if wrong!(WhatDoesntCountEndsAWait) {
+            self.is
+        } else {
+            self.is.and(counts)
+        };
+        Sight {
+            there: There::from(counts != W::NOTHING),
+            news: self.news,
+        }
     }
     /// The thing has changed, in the hold that this is called in. `Some` is what has to be [shown](Watching::shows) after that hold, and `None` if
     /// it's no change for anybody.
@@ -101,13 +109,7 @@ pub struct Wants<W> {
 impl<W: Says> Wants<W> {
     /// The only one who says so: for the gate, and for whoever has just asked the thing.
     pub fn is_met(self, by: &Shown<W>) -> bool {
-        let counts = if wrong!(WhatDoesntCountEndsAWait) {
-            by.is
-        } else {
-            by.is.and(self.counts)
-        };
-        let there = There::from(counts != W::NOTHING);
-        self.until.is_met(there, by.news)
+        self.until.is_met(by.sight(self.counts))
     }
 }
 impl<W: Says> State for Shown<W> {
@@ -446,7 +448,12 @@ impl<S: Sys> Rests<S> {
     }
     /// What the kernel's thread does, until the list [is over](Self::is_over).
     pub fn goes_round<H: MayWaitForever>(&self, at: &mut At<'_, H>, me: &Current<'_, S>) {
-        while let Ok(Told::SomethingIsThere) = self.line.wait(at, me, (), Until::default()) {
+        loop {
+            let told = self.line.wait(at, me, (), Until::default());
+            match must(told.ok(), "nobody ends the kernel's own thread") {
+                Told::ItsOver => return,
+                Told::SomethingIsThere => {}
+            }
             self.has_a_turn(&mut at.lend());
             S::pauses_in_a_wait(&mut at.lend());
             // Its turn may have let go of something that ends in parts, and with a list that is never empty it doesn't sleep.

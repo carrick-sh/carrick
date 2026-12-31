@@ -166,7 +166,27 @@ impl<S: Sys> Cx<'_, S> {
     /// `look` counts the thread in the same hold in which it finds that it has to stand ([`Halt::stands`]). It may have any other news too that
     /// comes with this alert. The thread has no lock and no turn of the kernel's here. What its program owns, such as a lock in its own memory,
     /// is that program's affair: others may wait for that as long as the halt lasts.
+    ///
+    /// **Where it came in is written down before the first look,** and stays there until this is over. Whoever hears in the hold in which the
+    /// thread counts itself that all stand may ask at once: [`Thread::stands_in`](crate::Thread::stands_in).
     pub fn stands_still<R>(
+        &mut self,
+        hears: Alert,
+        look: impl FnMut(&mut Self) -> Option<R>,
+    ) -> Result<R, Killed> {
+        let thread = self.thread();
+        let written = if wrong!(WhereItStandsComesWithTheSleep) {
+            None
+        } else {
+            thread.enter_wait()
+        };
+        let said = self.looks_and_sleeps(hears, look);
+        if !wrong!(WhereItStoodStays) {
+            thread.leave_wait(written)
+        }
+        said
+    }
+    fn looks_and_sleeps<R>(
         &mut self,
         hears: Alert,
         mut look: impl FnMut(&mut Self) -> Option<R>,

@@ -8,7 +8,7 @@ pub const PROGRAM: Program = Program::manual(
             ..Facts::of(Case::plain("cut_short"))
         },
         Facts {
-            due: Due::With(Slice(5)),
+            due: Due::AlreadyIn(Slice(5)),
             ..Facts::of(Case {
                 name: "cut_short-part",
                 args: &["part"],

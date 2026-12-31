@@ -756,6 +756,8 @@ carrick_wire::mistakes! {
     /// `/proc/.../syscall` reports "running" even when another thread is sleeping in a call.
     ProcSyscallAlwaysRunning => ["carrick-ladder cuts::a_woken_thread_says_running_in_proc_syscall"
         says "sleeping child must report its exact 65-byte syscall line"];
+    /// Its process has stopped, and its parent has heard so. `/proc/.../syscall` says "running" of a thread that is still on its way to its sleep.
+    OnlyWhoeverSleepsShowsWhere => ["carrick-guest-linux stops::ships::a_thread_comes_during_a_stop" says "a child has stopped, and it says"];
     /// Reading `/proc/.../syscall` skips the access check that `get_robust_list` uses.
     ProcSyscallIgnoresMayLook => ["carrick-ladder programs_from_the_manuals" says "proc_syscall: not as on Linux"];
     /// Reading `/proc/<pid>/exe` skips the access check that `get_robust_list` uses.

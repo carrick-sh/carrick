@@ -335,6 +335,7 @@ pub(crate) fn pread64<S: Sys>(
         | What::Reading(_)
         | What::Writing(_)
         | What::Counter(_)
+        | What::Set(_)
         | What::Signals(_)
         | What::Place(_) => {
             return Err(Early::Unwritten);
@@ -431,6 +432,7 @@ pub(crate) fn lseek<S: Sys>(
         What::Input(_) | What::Output(_) | What::Reading(_) | What::Writing(_) | What::Place(_) => {
             Err(Errno::ESPIPE.into())
         }
+        What::Set(_) => Err(Early::Unwritten),
         What::File(file, reads) => match reads {
             Reads::InPlace(next) => {
                 let end = Position::new(attr(cx, me, &open, file)?.size);

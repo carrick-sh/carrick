@@ -746,6 +746,7 @@ fn what_comes_as_a_poller_falls_asleep() {
                         | What::File(..)
                         | What::Folder(..)
                         | What::Counter(_)
+                        | What::Set(_)
                         | What::Signals(_)
                         | What::Place(_) => panic!("not an end of a pipe"),
                     };
