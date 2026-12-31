@@ -1,5 +1,5 @@
 //! What a program can see of its CPU.
-use carrick_arch::{UserRegs, UserVa};
+use carrick_arch::{Mark, UserRegs, UserVa};
 use carrick_wire::{
     laid_out, wrong,
     x86::{MxcsrBits, XSave},
@@ -53,6 +53,28 @@ impl UserRegs for Regs {
             self.rax,
             [self.rdi, self.rsi, self.rdx, self.r10, self.r8, self.r9],
         )
+    }
+    fn mark(&self) -> Mark {
+        Mark::of(&[
+            self.rax,
+            self.rcx,
+            self.rdx,
+            self.rbx,
+            self.rbp,
+            self.rsi,
+            self.rdi,
+            self.r8,
+            self.r9,
+            self.r10,
+            self.r11,
+            self.r12,
+            self.r13,
+            self.r14,
+            self.r15,
+            self.rsp,
+            self.rip,
+            self.rflags,
+        ])
     }
 }
 
@@ -119,6 +141,37 @@ impl Extra {
 mod tests {
     use super::*;
 
+    /// Whichever of its registers a program changes, the kernel sees that it has run.
+    #[test]
+    fn each_register_counts_in_the_mark() {
+        let before = Regs::start(UserVa::new(0x1000).unwrap(), UserVa::new(0x2000).unwrap());
+        let each: [fn(&mut Regs) -> &mut u64; 18] = [
+            |regs| &mut regs.rax,
+            |regs| &mut regs.rcx,
+            |regs| &mut regs.rdx,
+            |regs| &mut regs.rbx,
+            |regs| &mut regs.rbp,
+            |regs| &mut regs.rsi,
+            |regs| &mut regs.rdi,
+            |regs| &mut regs.r8,
+            |regs| &mut regs.r9,
+            |regs| &mut regs.r10,
+            |regs| &mut regs.r11,
+            |regs| &mut regs.r12,
+            |regs| &mut regs.r13,
+            |regs| &mut regs.r14,
+            |regs| &mut regs.r15,
+            |regs| &mut regs.rsp,
+            |regs| &mut regs.rip,
+            |regs| &mut regs.rflags,
+        ];
+        for (n, register) in each.into_iter().enumerate() {
+            let mut regs = before.clone();
+            *register(&mut regs) ^= 1;
+            assert_ne!(regs.mark(), before.mark(), "register {n}")
+        }
+        assert_eq!(before.clone().mark(), before.mark())
+    }
     #[test]
     fn set_vectors_masks_mxcsr_and_header() {
         let mut extra = Extra::default();
