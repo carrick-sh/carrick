@@ -1,7 +1,7 @@
 {
   "program": "itimer_prof_threads",
   "arch": "aarch64",
-  "program_sha256": "2906d55065d6f8bac14a37c5b2d55b9b44d4013be5b520be1b0b18e46bd0b7c3",
+  "program_sha256": "dcaa99c75fd65814320cdf61d1598eb0199291c2cba1d74d084430123ce1cd6f",
   "kernel": "7.0.0-1020-azure",
   "taken": {
     "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
@@ -18,7 +18,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "8e52c829e66629fc30688f5ebfb0e7384dce75a4ec2d622f1a50ddb7fb0f06b6",
+    "by_sha256": "cb780c81648568af6cf70103b190901ea243558fdc961cebb564ac1ebb81041d",
     "noticed": [
       57,
       59,

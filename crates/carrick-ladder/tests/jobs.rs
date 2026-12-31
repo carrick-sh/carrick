@@ -298,10 +298,13 @@ fn a_program_that_gives_way_keeps_its_registers() {
 }
 /// One CPU, and one of its programs computes for ever. Ten others end beside it, and the host hears at once that their
 /// outputs are closed, and that they are over. Nothing else would ring for that.
+///
+/// The clock runs, because a program that never calls gets on with time alone (#5745). While it stands, nobody else would have a turn.
 #[test]
 fn an_end_is_heard_beside_a_program_that_computes() {
     alone("an_end_is_heard_beside_a_program_that_computes", || {
         let (mut host, mut slow) = (boot(1), Slow::new(PAGE));
+        host.let_the_clock_run();
         launch(&mut host, 1, [0; 3], &code(&COMPUTE));
         slow.serve_until(&mut host, 1, News::Loaded);
         for job in 2..12 {
@@ -319,6 +322,31 @@ fn an_end_is_heard_beside_a_program_that_computes() {
         kill(&mut host, 1);
         slow.serve(&mut host, |_, _| ());
         assert_eq!(slow.news.last(), Some(&(1, KILLED)));
+        stop(host)
+    })
+}
+/// One CPU, and a program that jumps to itself. None of its registers ever changes, so it may seem never to get on (#5745). Ten others begin
+/// and end beside it all the same. Then it's stopped in the middle, and goes at once.
+#[test]
+fn a_program_that_jumps_to_itself_lets_others_in() {
+    const JUMPS: [Step; 1] = [Step::Until {
+        back: 0,
+        n: 0xdead << 32,
+    }];
+    alone("a_program_that_jumps_to_itself_lets_others_in", || {
+        let (mut host, mut slow) = (boot(1), Slow::new(PAGE));
+        host.let_the_clock_run();
+        launch(&mut host, 1, [0; 3], &code(&JUMPS));
+        slow.serve_until(&mut host, 1, News::Loaded);
+        for job in 2..12 {
+            launch(&mut host, job, [0; 3], &code(&[LEAVE]));
+            slow.serve_until(&mut host, job, EXITED)
+        }
+        // From here on nothing but the stop can end its turn.
+        host.stop_the_clock();
+        assert!(!slow.news.contains(&(1, KILLED)), "it goes on");
+        kill(&mut host, 1);
+        slow.serve_until(&mut host, 1, KILLED);
         stop(host)
     })
 }

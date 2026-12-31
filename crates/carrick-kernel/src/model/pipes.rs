@@ -41,17 +41,17 @@ fn forever(_: &mut At<'_, SizeL>) -> Option<Until> {
     Some(Until::default())
 }
 /// A thread with two pages of its own, which it has touched. So no copy waits for memory.
-struct Program<const SHIPS: bool> {
-    me: Current<'static, S<SHIPS>>,
-    space: Ref<Space<S<SHIPS>>>,
+pub(super) struct Program<const SHIPS: bool> {
+    pub me: Current<'static, S<SHIPS>>,
+    pub space: Ref<Space<S<SHIPS>>>,
 }
-const HERE: u64 = 1 << 21;
+pub(super) const HERE: u64 = 1 << 21;
 /// What this program's pages begin with.
-fn letter(n: usize) -> u8 {
+pub(super) fn letter(n: usize) -> u8 {
     b'a' + n as u8
 }
 impl<const SHIPS: bool> Program<SHIPS> {
-    fn new(world: &'static World<SHIPS>, n: usize) -> Self {
+    pub fn new(world: &'static World<SHIPS>, n: usize) -> Self {
         let me = world.me(n);
         let space = Space::<S<SHIPS>>::new(&mut top()).expect("there is memory");
         let new = NewMapping {
@@ -85,11 +85,11 @@ impl<const SHIPS: bool> Program<SHIPS> {
         clippy::disallowed_methods,
         reason = "a test says itself where its bytes are"
     )]
-    fn memory(&self, from: usize, len: usize) -> Transfer<'_, S<SHIPS>> {
+    pub fn memory(&self, from: usize, len: usize) -> Transfer<'_, S<SHIPS>> {
         let range = UserRange::new(HERE + from as u64, len);
         Transfer::new(&self.space, range.expect("a program's address"))
     }
-    fn reads(&self, from: &Reader<S<SHIPS>>, most: usize) -> Moved {
+    pub fn reads(&self, from: &Reader<S<SHIPS>>, most: usize) -> Moved {
         let to = &mut self.memory(0, most);
         from.read(&mut top(), &self.me, to, Begins::New, forever)
     }
@@ -102,7 +102,7 @@ impl<const SHIPS: bool> Program<SHIPS> {
         own
     }
     /// All of it, with as many pauses as it takes. Or why not.
-    fn writes(&self, to: &Writer<S<SHIPS>>, len: usize) -> End {
+    pub fn writes(&self, to: &Writer<S<SHIPS>>, len: usize) -> End {
         let (mut done, mut begins) = (0, Begins::New);
         loop {
             let mut from = self.memory(done, len - done);
