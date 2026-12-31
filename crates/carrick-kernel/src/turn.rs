@@ -162,19 +162,19 @@ impl Turn {
         {
             return then;
         }
-        let next = self.next.get();
-        let tells = Ticks(self.shortest.get().0.saturating_mul(MUCH));
-        // Nothing has moved so far. A short look says how long the way out is.
-        if tells != Ticks(u64::MAX) && tells > next && !self.has_looked.replace(true) {
-            let then = Ticks(now.0.saturating_add(next.0 / 16));
-            self.how.set(How::NotYetAndOneWaits);
-            self.brake.set(Some(then));
-            return then;
-        }
-        let long = if tells == Ticks(u64::MAX) {
-            next
-        } else {
-            next.max(tells)
+        let first = self.next.get();
+        let long = match self.shortest.get() {
+            Ticks(last) if last != u64::MAX && !self.has_looked.replace(true) => {
+                if last >= 2 * first.0 {
+                    // Four times that would be long. A short look says how long the way out is.
+                    let then = Ticks(now.0.saturating_add(first.0 / 16));
+                    self.how.set(How::NotYetAndOneWaits);
+                    self.brake.set(Some(then));
+                    return then;
+                }
+                Ticks(first.0.max(last * MUCH))
+            }
+            _ => first,
         };
         let then = Ticks(now.0.saturating_add(long.0));
         if !wrong!(ABrakeNeverGrows) {
