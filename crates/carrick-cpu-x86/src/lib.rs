@@ -34,4 +34,4 @@ pub use regs::{Extra, Regs};
 /// Where RAM starts, and the kernel file with it.
 const RAM: u64 = 4 << 30;
 /// How much of the file is code and constants, in blocks of 2 MiB. `kernel.ld` checks it.
-const CODE_BLOCKS: u64 = 2;
+const CODE_BLOCKS: u64 = 3;
