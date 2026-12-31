@@ -124,14 +124,10 @@ fn child_main() -> i32 {
     }
 
     println!("child_known_tids={known}");
-    println!("spawned_threads={WAITERS}");
     println!("task_dir_has_tgid={task_dir_has_tgid}");
-    println!("child_direct_sleeping={WAITERS}");
-    println!("child_task_sleeping={WAITERS}");
     println!("wake_returns={wake_returns:?}");
     println!("wake_counts_ok={wake_ok}");
     println!("child_exited={}", EXITED.load(Ordering::SeqCst));
-    println!("child_joined=true");
     if known == WAITERS
         && task_dir_has_tgid
         && wake_ok
@@ -151,12 +147,10 @@ fn main() {
             std::process::exit(child_main());
         }
         let status = unsafe { Child::of(grandchild).ended() };
-        println!("grandchild_fork_ok=true");
         let exit_ok = libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0;
         std::process::exit(if exit_ok { 0 } else { 1 });
     }
     let status = unsafe { Child::of(pid).ended() };
     let exit_ok = libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0;
-    println!("fork_ok=true");
     println!("child_exit_ok={exit_ok}");
 }

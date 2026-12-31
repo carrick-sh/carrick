@@ -82,10 +82,7 @@ fn main() {
     let woken = unsafe { must(futex_wake_private(WORD.as_ptr(), waiters as u32)) };
     let joined = handles.into_iter().all(|handle| handle.join().is_ok());
 
-    println!("waiters={waiters}");
     println!("known_tids={known}");
-    println!("sleeping={waiters}");
-    println!("first_not_sleeping=none");
     println!("woken={woken}");
     println!("joined={joined}");
 }

@@ -47,9 +47,7 @@ fn main() {
         let mut empty: libc::sigset_t = core::mem::zeroed();
         libc::sigemptyset(&mut empty);
 
-        let mut cloned_all = install_ok;
-        let mut reaped_all = install_ok;
-        let mut all_seen = install_ok;
+        let mut reaped_all = true;
 
         for expected in 1..=ITERS {
             let mut args = CloneArgs {
@@ -73,17 +71,14 @@ fn main() {
             let status = Child::of(child as i32).ended();
             if !(libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0) {
                 reaped_all = false;
-                all_seen = false;
-                cloned_all = false;
                 break;
             }
         }
 
         report!(
             install_ok = install_ok,
-            cloned_all = cloned_all,
+            hits = HITS.load(Ordering::SeqCst),
             reaped_all = reaped_all,
-            all_exit_handlers_observed = all_seen,
         );
     }
 }
