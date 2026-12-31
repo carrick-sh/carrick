@@ -76,8 +76,14 @@ loom::lazy_static! {
     static ref KERNEL: Mutex<()> = Mutex::new(());
 }
 
+/// A lock's own bytes in a model, on every host. The host's `Mutex` is in loom's: 16 bytes together on Linux, and 24 on a Mac. If a lock had
+/// its host's size, so would each object with one in it. Then a page of the heap would be full sooner on a Mac, and the same life would
+/// take ten steps more there.
+const LOCK: usize = 24;
 pub struct Lock<const SHIPS: bool, L: Spin> {
     own: Mutex<()>,
+    /// It doesn't build on a host whose `Mutex` has no room in [`LOCK`].
+    _rest: [u8; LOCK - size_of::<Mutex<()>>()],
     gone: Cell<bool>,
     level: PhantomData<fn() -> L>,
 }
@@ -93,6 +99,7 @@ impl<const SHIPS: bool, L: Spin> RawLock for Lock<SHIPS, L> {
     fn new() -> Self {
         Lock {
             own: Mutex::new(()),
+            _rest: [0; _],
             gone: Cell::new(false),
             level: PhantomData,
         }

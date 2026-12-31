@@ -34,6 +34,6 @@ fn a_program_without_one_pays_nothing<const SHIPS: bool>() {
     let taken = taken();
     let taken = [0, 1, 2].map(|n| taken[n] - before[n]);
     println!("{} steps, and {taken:?}", steps() - steps_before);
-    assert_eq!(steps() - steps_before, 86, "steps in its whole life");
+    assert_eq!(steps() - steps_before, 96, "steps in its whole life");
     assert_eq!(taken, [10, 1, 1], "pieces, frames and stacks")
 }
