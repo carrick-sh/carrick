@@ -445,7 +445,14 @@ fn each_timed_program_runs() {
             }
             stop(machine);
         }
-        assert_eq!(with_events, ["events-signals", "events-beside-work"]);
+        let want = [
+            "events-signals",
+            "events-cpu-time",
+            "events-beside-work",
+            "events-beside-looks",
+            "events-long-beside-looks",
+        ];
+        assert_eq!(with_events, want);
         assert_eq!(others, ["forks", "pingpong", "rewrite", "starts"]);
         let want = [
             "contended",
