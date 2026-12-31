@@ -1,7 +1,7 @@
 {
   "program": "epoll_changes",
   "arch": "aarch64",
-  "program_sha256": "8c78199cc966d724280864f74cf7da28d667de4b5ec842f369b8dbe69565e262",
+  "program_sha256": "197985d7928079635dd3c58869623150db2f453dda5dc855a3db0101a3569212",
   "args": [
     "within"
   ],
@@ -21,7 +21,7 @@
   "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
   "stderr": "",
   "refused": {
-    "by_sha256": "c8afdc9a52162c8d97da76e1bc28eea7c4b1b9f31221369540422a7501626186",
+    "by_sha256": "5bc48a49473b642a6e7a308aa62beecb0833b74597089228041466333ad3b716",
     "noticed": [
       19,
       20,
