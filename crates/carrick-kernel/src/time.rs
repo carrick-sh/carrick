@@ -219,10 +219,44 @@ impl Now {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Moment(pub(crate) Duration);
 impl Moment {
-    const LAST: Duration = Duration::from_nanos(i64::MAX.unsigned_abs());
+    /// No time that a program gives is longer, and none is later.
+    pub const LAST: Duration = Duration::from_nanos(i64::MAX.unsigned_abs());
     /// When the counter has run for so long.
     pub fn since_zero(time: Duration) -> Moment {
         Moment(time.min(Moment::LAST))
+    }
+    /// How long it is from `now` until then. `None` if it has come.
+    pub fn left_from(self, now: Moment) -> Option<Duration> {
+        let left = self.0.checked_sub(now.0)?;
+        (!left.is_zero()).then_some(left)
+    }
+    /// So much later.
+    pub fn and(self, time: Duration) -> Moment {
+        Moment::since_zero(self.0.saturating_add(time))
+    }
+    /// The next time that is still to come `now`, if something comes at this moment, and after that again and again, so long after the one before.
+    /// However many have been missed, the ones to come keep the beat.
+    pub fn next_beat(self, Moment(now): Moment, every: Duration) -> Moment {
+        let Some(late) = now.checked_sub(self.0) else {
+            return self;
+        };
+        if wrong!(ALateBeatIsANewOne) {
+            return Moment::since_zero(now.saturating_add(every));
+        }
+        let every = every.min(Moment::LAST);
+        // Both fit: no moment is later than the last one.
+        let nanos = |time: Duration| u64::try_from(time.as_nanos()).unwrap_or(u64::MAX);
+        let into = nanos(late).checked_rem(nanos(every)).unwrap_or(0);
+        let rest = every.saturating_sub(Duration::from_nanos(into));
+        Moment::since_zero(now.saturating_add(rest))
+    }
+    /// Something comes at this moment, and after that again and again, so long after the one before. How often it has come again until `now`.
+    ///
+    /// Bare: a count of times.
+    pub fn beats_until(self, Moment(now): Moment, every: Duration) -> u64 {
+        let nanos = |time: Duration| u64::try_from(time.as_nanos()).unwrap_or(u64::MAX);
+        let since = now.saturating_sub(self.0);
+        nanos(since).checked_div(nanos(every)).unwrap_or(0)
     }
 }
 /// How the counter becomes a time, as the host has said it.
@@ -365,6 +399,15 @@ impl<S: Sys> Kernel<S> {
         let now = self.now();
         Moment::since_zero(now.since_zero.saturating_add(wall.since(now.wall)))
     }
+    /// Something comes at `then`, and after that again and again, so long after the one before. The next time that is still to come. However many
+    /// have been missed, the ones to come keep the beat.
+    pub fn next_beat(&self, then: Moment, every: Duration) -> Moment {
+        then.next_beat(self.moment_after(Duration::ZERO), every)
+    }
+    /// How long it is until then. `None` if it has come.
+    pub fn left_until(&self, then: Moment) -> Option<Duration> {
+        then.left_from(self.moment_after(Duration::ZERO))
+    }
     /// When the wall clock reaches `wall`, together with the [`WallVersion`] that deadline was
     /// worked out with, using a single reading of the counter so a slowing or stepping clock
     /// cannot make a sleep end early. If `thread`'s program has read a time in its page, then that one has come.
@@ -464,7 +507,8 @@ impl<S: Sys> Kernel<S> {
 mod tests {
     use super::*;
     use carrick_sync::{
-        AlarmIs, Drain, DrainList, Keep, MaySleep, Node, Observer, Platform, RawLock, Spin, Timers,
+        AlarmIs, ChangeL, Drain, DrainList, Keep, MaySleep, Node, Observer, Platform, RawLock,
+        Spin, Timers,
     };
     use core::{
         cell::{Cell, UnsafeCell},
@@ -472,6 +516,35 @@ mod tests {
         sync::atomic::{AtomicPtr, AtomicU64, AtomicUsize, Ordering::Relaxed},
     };
     use std::{sync::Arc, vec::Vec};
+
+    /// It comes at 10 seconds, and then every three.
+    #[test]
+    fn a_late_beat_keeps_its_time() {
+        let seconds = Duration::from_secs;
+        let next = |now| Moment::since_zero(seconds(10)).next_beat(now, seconds(3));
+        let nano = Duration::from_nanos(1);
+        for (now, then) in [
+            (seconds(0), 10),
+            (seconds(10) - nano, 10),
+            // It comes just now, so the next one is meant.
+            (seconds(10), 13),
+            (seconds(12), 13),
+            (seconds(13) - nano, 13),
+            (seconds(13), 16),
+            // Some have been missed.
+            (seconds(3_600), 3_601),
+        ] {
+            let then = Moment::since_zero(seconds(then));
+            let now = Moment::since_zero(now);
+            assert_eq!(next(now), then, "the next one after {now:?}");
+        }
+        let last = Moment::since_zero(Duration::MAX);
+        assert_eq!(
+            last.next_beat(last, Duration::MAX),
+            last,
+            "no moment is later"
+        );
+    }
 
     /// With 1,000 sleepers enrolled, an idle hold that changes nothing looks at 0 sleepers (`is_over() == true`),
     /// and `wake_older` wakes all 1,000 in bounded portions of 32 without walking the queue on its final settle.
@@ -522,6 +595,7 @@ mod tests {
                 unreachable!("somebody asks for a clock")
             }
             fn time_was_set(_: &Timers<Alone>, _: AlarmIs) {}
+            fn pauses_in_a_wait(_: &mut At<'_, ChangeL>) {}
             fn try_again(_: u32) -> bool {
                 false
             }

@@ -212,10 +212,10 @@ impl Row<'_, '_, '_> {
                 }
             }
         }
-        // Its payload, and what all who have that share; both roles, the container and its count of the pages in pipes, the space's frame and
-        // the space, the process, its place in the container, the thread, and its place in the process.
+        // Its payload, and what all who have that share; both roles, the container and its count of the pages in pipes, the count of who has
+        // the memory, the space's frame and the space, the process, its place in the container, the thread, and its place in the process.
         assert_eq!(
-            places, 0b1111_1111_1111,
+            places, 0b1_1111_1111_1111,
             "a launch has failed at these places"
         );
         all.give_back(self.at);
@@ -232,12 +232,11 @@ impl Row<'_, '_, '_> {
             return Some(got() - before);
         };
         let what = Launch {
-            personality: ROW,
             payload,
             stdio: [None, None, None],
             image: None,
         };
-        match self.kernel.launch(self.at, what) {
+        match self.kernel.launch(self.at, ROW, what) {
             Ok(process) => {
                 self.end_of(&process);
                 self.wait_for_stacks(stacks);

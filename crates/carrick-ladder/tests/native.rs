@@ -1465,6 +1465,7 @@ fn three_rounds(line: &'static str) -> (Option<i32>, String) {
         alone: None,
         beside: None,
         threads: None,
+        events: None,
         starts: Starts(1),
         finds: Finds::OnlyItsOwn,
         limit: Limit::TWO,
@@ -2101,6 +2102,37 @@ fn who_listens_can_take_something_away() {
             heard.hit.is_some(),
             "child in container was killed: {heard:?}"
         );
+    }
+}
+
+/// A child of `subshell` is killed, and `subshell` ends when it hears of it. So its container ends too, and with it `/kills_one`, if that
+/// is still there. On a busy machine it was, and then nobody seemed to be killed (#5205). Here it always is too late.
+#[test]
+#[cfg_attr(not(target_os = "linux"), ignore = "needs Linux")]
+fn a_container_may_end_before_whoever_kills_says_so() {
+    #[cfg(target_os = "linux")]
+    {
+        use carrick_ladder::{
+            directly,
+            listen::Does,
+            native::{Linux, RecordStatus::Exited},
+            programs::{Case, TargetArch},
+        };
+        let arch = TargetArch::host().expect("supported Linux architecture");
+        let linux = Linux::that_kills(arch).expect("a container with our programs");
+        let linux = linux.says_it_late();
+        let case = Case::plain("subshell");
+        assert!(directly::needs_a_container(&case).is_some());
+        let most = std::time::Duration::from_secs(60);
+        // It has no other call to make after this one but `exit_group`, and nobody listens to that.
+        let heard = match arch {
+            TargetArch::X86_64 => 61,
+            TargetArch::Aarch64 => 260,
+        };
+        let ran = linux.run_but(&case, Does::KillsOnce { time: 1, heard }, most);
+        let (run, heard) = ran.expect("it ends");
+        assert_eq!(run.status, Exited(1), "it ends without its child");
+        assert!(heard.hit.is_some(), "it was killed: {heard:?}");
     }
 }
 

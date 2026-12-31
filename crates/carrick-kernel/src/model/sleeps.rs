@@ -6,7 +6,9 @@ use super::{
     linux_family::{Got, Wants},
     machine::{beside, join_all, reach, run_the_last, wait_for},
     platform::{Loom, whole},
-    signal::{Message, Next, Nth, Numbered, TakenInfo, Then, To, WaitSignal, until_a_signal},
+    signal::{
+        ItsTimer, Message, Next, Nth, Numbered, TakenInfo, Then, To, WaitSignal, until_a_signal,
+    },
 };
 use crate::Cx;
 use carrick_linux_abi::{
@@ -35,6 +37,14 @@ fn has_a_handler<const SHIPS: bool>(cx: Cpu<'_, '_, SHIPS>, its: &Its<Loom<SHIPS
     };
     (its.member().signals).wants(&mut cx.at, Signal::SIGCHLD, new);
 }
+/// It has none here, but whoever takes a signal says whose it would be.
+fn its_timer<'a, const SHIPS: bool>(
+    cx: &Cx<'_, Loom<SHIPS>>,
+    its: &'a Its<Loom<SHIPS>>,
+) -> ItsTimer<'a, Loom<SHIPS>> {
+    let (kernel, member) = (cx.kernel(), its.member());
+    ItsTimer { kernel, member }
+}
 /// What a call does that a signal has woken: `waits` in `signal.rs`.
 fn takes_its_signal<const SHIPS: bool>(
     cx: Cpu<'_, '_, SHIPS>,
@@ -42,7 +52,8 @@ fn takes_its_signal<const SHIPS: bool>(
 ) -> WaitSignal {
     cx.me.word().take_attention();
     let (process, thread) = (cx.process().clone(), cx.thread().clone());
-    (its.member().signals).takes_for_wait(&mut cx.at, Nth::FIRST, &process, &thread)
+    let timer = its_timer(cx, its);
+    (its.member().signals).takes_for_wait(&mut cx.at, Nth::FIRST, &process, &thread, &timer)
 }
 /// What the thread takes on its way out has to be the handler for this child's end. It begins, and then holds its own signal back.
 fn the_handler_begins<const SHIPS: bool>(
@@ -51,7 +62,8 @@ fn the_handler_begins<const SHIPS: bool>(
 ) -> SignalSet {
     let (process, signals) = (cx.process().clone(), &its.member().signals);
     let nth = Nth::FIRST;
-    let Next::Runs(taken) = signals.takes(&mut cx.at, nth, &process) else {
+    let timer = its_timer(cx, its);
+    let Next::Runs(taken) = signals.takes(&mut cx.at, nth, &process, &timer) else {
         panic!("a handler was to run, and its signal is gone")
     };
     let Got::Child(_, how, _) = has_ended(CHILD.get()) else {
@@ -93,9 +105,7 @@ fn a_sleep_until_a_handler<const SHIPS: bool>() {
         let [child] = all_but_leave::<SHIPS>().try_into().ok().expect("one child");
         let rest = leaves_beside::<SHIPS>(child);
         let thread = cx.thread().clone();
-        let sleeps =
-            (its.member().signals).suspends(&mut cx.at, Nth::FIRST, SignalSet::EMPTY, &thread);
-        assert!(sleeps.is_ok(), "nobody else sleeps like that");
+        (its.member().signals).suspends(&mut cx.at, Nth::FIRST, SignalSet::EMPTY, &thread);
         let slept = wait_any(&mut cx.at, &cx.me, &[], until_a_signal());
         assert!(
             matches!(slept, Err(Ended::Attention(_))),
@@ -165,10 +175,11 @@ fn two_wait_only_fatal_and_one_pauses<const SHIPS: bool>() {
             );
             cx.me.word().take_attention();
             let (process, thread) = (cx.process().clone(), cx.thread().clone());
-            let taken = its
-                .member()
-                .signals
-                .takes_for_wait(&mut cx.at, third(), &process, &thread);
+            let timer = its_timer(cx, its);
+            let taken =
+                its.member()
+                    .signals
+                    .takes_for_wait(&mut cx.at, third(), &process, &thread, &timer);
             assert_eq!(
                 taken,
                 WaitSignal::Runs(Then::Interrupted),
@@ -181,7 +192,7 @@ fn two_wait_only_fatal_and_one_pauses<const SHIPS: bool>() {
         let sender = its.gets_a_sibling(cx, |cx, its| {
             wait_for::<SHIPS>(1);
             let process = cx.process().clone();
-            let _ = its.member().signals.gets(
+            its.member().signals.gets(
                 &mut cx.at,
                 &process,
                 Message::of_process_1(Signal::SIGUSR1, To::Process),
@@ -219,7 +230,7 @@ fn all_wait_only_fatal_first_out_takes_it<const SHIPS: bool>() {
         }
         let sender = its.gets_a_sibling(cx, |cx, its| {
             let process = cx.process().clone();
-            let _ = its.member().signals.gets(
+            its.member().signals.gets(
                 &mut cx.at,
                 &process,
                 Message::of_process_1(Signal::SIGUSR1, To::Process),
@@ -237,7 +248,8 @@ fn all_wait_only_fatal_first_out_takes_it<const SHIPS: bool>() {
             "first thread out of OnlyFatal must be alerted"
         );
         cx.me.word().take_attention();
-        let Next::Runs(taken) = signals.takes(&mut cx.at, nth1, &process) else {
+        let timer = its_timer(cx, its);
+        let Next::Runs(taken) = signals.takes(&mut cx.at, nth1, &process, &timer) else {
             panic!("first thread out of OnlyFatal must take SIGUSR1");
         };
         assert_eq!(taken.signal, usr1);

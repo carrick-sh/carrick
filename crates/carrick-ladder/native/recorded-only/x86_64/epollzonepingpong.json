@@ -1,0 +1,50 @@
+{
+  "program": "epollzonepingpong",
+  "arch": "x86_64",
+  "program_sha256": "ea808b163f88fd3fdc34d719956f9a876b588d7c297df2b8c9587b7dc890359d",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 350,
+  "stdout_sha256": "0a1fe449a4ef13b935acc0771145afec313b6c7155e19bbde706679c0c17299b",
+  "stdout": "eventfd_threads_rounds_ok=true\neventfd_threads_peer_ok=true\neventfd_threads_drained=true\npipe_threads_rounds_ok=true\npipe_threads_peer_ok=true\npipe_threads_drained=true\neventfd_processes_rounds_ok=true\neventfd_processes_peer_ok=true\neventfd_processes_drained=true\npipe_processes_rounds_ok=true\npipe_processes_peer_ok=true\npipe_processes_drained=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "890d28c80a5fc6a37284986ffa799fbaab07f2f826efeea812c0e8356846263d",
+    "noticed": [
+      0,
+      1,
+      3,
+      7,
+      9,
+      10,
+      13,
+      22,
+      56,
+      57,
+      61,
+      158,
+      233
+    ],
+    "unnoticed": [
+      11,
+      12,
+      14,
+      131,
+      186,
+      202,
+      218,
+      281,
+      290,
+      291
+    ]
+  }
+}

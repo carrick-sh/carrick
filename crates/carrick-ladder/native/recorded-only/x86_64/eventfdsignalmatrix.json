@@ -1,0 +1,45 @@
+{
+  "program": "eventfdsignalmatrix",
+  "arch": "x86_64",
+  "program_sha256": "abc26643703cad76744bc85fddaa07eebf0a0d8ea15cb0e439c313d3207d6dad",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 527,
+  "stdout_sha256": "4d5c2dbcf2ac6bb435b5068964b71d7b50a57d3256c0be585a1aa35bceb37f1e",
+  "stdout": "eventfd_flags_cloexec=true\neventfd_flags_nonblock=true\neventfd_sem_decrement_to_eagain=true\neventfd_ord_aggregate_and_reset=true\neventfd_short_read_einval=true\neventfd_short_write_einval=true\neventfd_write_u64_max_einval=true\neventfd_write_overflow_eagain=true\nsignalfd_sigprocmask_ok=true\nsignalfd_flags_cloexec=true\nsignalfd_flags_nonblock=true\nsignalfd_update_same_fd=true\nsignalfd_batch_drain_records=true\nsignalfd_empty_eagain=true\nsignalfd_short_read_einval=true\nsignalfd_signals_drained=true\nsignalfd_mask_restored=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "a3af7d3f381c4e58bef89cb3b1cda0e901fe223ec4e59efea44a879cc9d8c72d",
+    "noticed": [
+      0,
+      1,
+      3,
+      7,
+      9,
+      10,
+      13,
+      14,
+      72,
+      127,
+      158,
+      200,
+      218,
+      290
+    ],
+    "unnoticed": [
+      11,
+      12,
+      131,
+      289
+    ]
+  }
+}

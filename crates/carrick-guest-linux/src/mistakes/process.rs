@@ -60,8 +60,7 @@ carrick_wire::mistakes! {
             says "its parent finds a number, and nobody has it"];
     /// The number can't be written, and then the parent never says that its child may begin.
     ABadPlaceKeepsTheChild => [
-        "carrick-ladder a_bad_place_is_no_error" says "how the parent ended",
-        "carrick-ladder a_parent_without_memory_for_the_number_is_killed" says "a child waits for ever"];
+        "carrick-ladder a_bad_place_is_no_error" says "how the parent ended"];
     /// A parent goes on beside its child in one memory, and on one stack.
     TheLenderGoesOn => [
         "carrick-ladder vfork::a_parent_sleeps_while_its_child_has_its_memory"
@@ -84,7 +83,7 @@ carrick_wire::mistakes! {
     ARefusedPointerIsForgotten => ["carrick-ladder cases_that_run_already"
         says "lent-register: not as on Linux"] only_on "x86_64";
     /// There is no child because of its thread pointer, and its number is never free again.
-    ARefusedPointerKeepsTheNumber => ["carrick-ladder nothing_is_left_after_two_thousand_children"
+    ARefusedPointerKeepsTheNumber => ["carrick-ladder nothing_is_left_after_two_thousand_clones"
         says "and what one has without any"] only_on "x86_64";
     /// A child is to have no handlers, and has its parent's.
     HandlersComeAlong => [

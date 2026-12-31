@@ -9,7 +9,7 @@ use crate::{
     under_miri,
 };
 use carrick_bare::{CLOSE, close_to_its_limit};
-use carrick_wire::{Planted, Witness, wrong};
+use carrick_wire::{Beside, Planted, Witness, wrong};
 use serde_json::Value;
 use std::{
     cmp::Reverse,
@@ -218,6 +218,9 @@ pub fn symbol_links_vm(nm_output: &str) -> Option<bool> {
         .filter_map(|line| line.split_whitespace().next_back())
         .peekable();
     symbols.peek()?;
+    if wrong!(AMachineHasNoName) {
+        return Some(false);
+    }
     Some(symbols.any(|sym| {
         matches!(sym, "hv_vm_create" | "_hv_vm_create")
             || sym.contains("11carrick_kvm")
@@ -474,17 +477,36 @@ pub fn test_uses_vm(binaries: &[TestBinary], test: &str) -> bool {
         .any(|bin| bin.package == package && bin.tests.contains(path) && bin.uses_vm)
 }
 
-/// Runs a single witness directly against its built test binary (or binaries, if more than one matches). With a `case` it runs only that
-/// one of its cases. If it comes close to its limit, it says so at once.
+/// What a test hears from the runner, in variables.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Told<'a> {
+    /// The mistake to plant.
+    pub plant: Option<&'a str>,
+    /// Only this one of its cases runs.
+    pub case: Option<&'a str>,
+    /// How many jobs Cargo may start, if the test asks it for a build.
+    pub jobs: Option<usize>,
+}
+/// On how many cores this test builds, as the lists say with `only_builds`. Without that word nobody holds it to any number.
+pub fn build_jobs(all: &[Planted], test: &str) -> Option<usize> {
+    let its = |mistake: &&Planted| mistake.tests.iter().any(|by| by.test == test);
+    let builds = |mistake: &Planted| match mistake.beside {
+        Some(Beside::Builds { cores }) => Some(cores),
+        Some(Beside::Waits { .. }) | None => None,
+    };
+    all.iter().filter(its).filter_map(builds).max()
+}
+
+/// Runs a single witness directly against its built test binary (or binaries, if more than one matches). If it comes close to its limit, it says so at once.
 pub fn run_built(
     binaries: &[TestBinary],
     test: &str,
-    plant: Option<&str>,
-    case: Option<&str>,
+    told: Told<'_>,
     cargo: &str,
     extra_args: &[&str],
     limit: Duration,
 ) -> Ran {
+    let Told { plant, case, jobs } = told;
     let Some((package, path)) = test.split_once(' ') else {
         panic!("expected `package test::path`, got {test:?}");
     };
@@ -515,6 +537,9 @@ pub fn run_built(
             Some(name) => cmd.env(CASE, name),
             None => cmd.env_remove(CASE),
         };
+        if let Some(jobs) = jobs.filter(|_| !wrong!(ABuildTakesEveryCpu)) {
+            cmd.env("CARGO_BUILD_JOBS", jobs.to_string());
+        }
         match case.filter(|_| plant.is_none() && !wrong!(NobodyMeansACaseAlone)) {
             Some(_) => cmd.env(ALONE, "yes"),
             None => cmd.env_remove(ALONE),
@@ -637,7 +662,7 @@ pub struct Report {
     /// Mistakes that kept everybody else waiting for longer than [`WAITS`], and how long. That's no error, but
     /// it mustn't go unnoticed.
     pub slow_alone: Vec<(&'static str, Duration)>,
-    /// Those with [`Planted::only_waits`] that ended sooner than that.
+    /// Those with [`Beside::Waits`] that ended sooner than that.
     pub hardly_waited: Vec<(&'static str, Duration)>,
     /// Per-mistake timing for every mistake that ran on this CPU.
     pub took: Vec<Took>,
@@ -685,11 +710,136 @@ impl fmt::Display for Report {
     }
 }
 
-/// How [`check_scheduled`] partitions runs across non-VM parallel workers, the serial VM lane,
-/// and the concurrent batches of known waiting VM mistakes.
+/// How many tests with a machine run at once, each in a process of its own. Those that only wait have `workers` instead.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Machines(pub usize);
+impl Machines {
+    pub const ONE: Machines = Machines(1);
+    /// Three on a Mac, where each process may have a machine. On an M4 with 10 cores, a whole run's phases took 1,335, 1,218 and 1,217 s
+    /// with three, and 2,044 s with one. The mistakes in tests with a machine took 357 s of that instead of 731 s. Only one mistake was ever
+    /// missed, once, and its test has no machine.
+    ///
+    /// One anywhere else, because nobody has measured KVM.
+    ///
+    /// All of these runs were before [`UNDISTURBED`] was there. Those tests have nobody beside them, on a Mac too.
+    ///
+    /// Nothing here looks at how many cores or how much memory the Mac has. Some of these machines have 1 GiB, and some have 8 CPUs, so a
+    /// Mac with fewer cores or little memory needs a measurement of its own.
+    pub fn on(os: &str) -> Machines {
+        if os == "macos" || wrong!(ThreeMachinesAnywhere) {
+            Machines(3)
+        } else {
+            Machines::ONE
+        }
+    }
+}
+
+/// Why a test with a machine wants the whole host to itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Because {
+    /// It needs CPUs that run at the same moment. If the host gives it one after the other, too few of them meet, and it says so or its
+    /// mistake doesn't show.
+    CpusHaveToMeet,
+    /// It has a short time limit of its own, and says the same words if the host is slow as if somebody has made its mistake.
+    SlowLooksWrong,
+}
+/// A test that never runs beside another one with a machine, also where [`Machines`] says that several may run at once.
+#[derive(Clone, Copy, Debug)]
+pub struct Undisturbed {
+    pub test: &'static str,
+    pub because: Because,
+}
+const fn undisturbed(test: &'static str, because: Because) -> Undisturbed {
+    Undisturbed { test, because }
+}
+/// All of them. A test that waits for as long as it takes, or sees to it that two meet, isn't here, and nor is one whose limit is only there
+/// for a machine that hangs.
+///
+/// This is about the mistakes that need a machine and do more than wait. One that says `only_waits` waits beside others all the same.
+pub const UNDISTURBED: &[Undisturbed] = &[
+    // A copy has to be in the middle of a page as it goes, and only the CPU knows when that is.
+    undisturbed(
+        "carrick-bare flush_waits_for_readers",
+        Because::CpusHaveToMeet,
+    ),
+    // "they met too seldom". If the host stops the one that stands in line, somebody else gets the lock.
+    undisturbed(
+        "carrick-ladder a_token_between_two_cpus",
+        Because::CpusHaveToMeet,
+    ),
+    // Each round that comes too late gives the next one more time, and after a few of them it's the mistake's words.
+    undisturbed(
+        "carrick-ladder an_earlier_time_moves_the_alarm",
+        Because::SlowLooksWrong,
+    ),
+    // Both CPUs have to be asleep at one moment in more than half of its rounds.
+    undisturbed(
+        "carrick-ladder nobody_leaves_idle_during_the_check",
+        Because::CpusHaveToMeet,
+    ),
+    // "they never met": a kill, and a program's own exit.
+    undisturbed(
+        "carrick-ladder the_first_to_end_a_process_wins",
+        Because::CpusHaveToMeet,
+    ),
+    // `TwoLeaveAtOnce` shows only if one parent comes in between while the other one leaves.
+    undisturbed(
+        "carrick-ladder two_parents_end_at_the_same_moment",
+        Because::CpusHaveToMeet,
+    ),
+    // "they never met in between": one goes to sleep, and the other one hands it the token.
+    undisturbed(
+        "carrick-ladder two_threads_pass_a_token",
+        Because::CpusHaveToMeet,
+    ),
+    // An unmap has to cut a copy short, and only the CPU knows how far that one is.
+    undisturbed(
+        "carrick-ladder unmap_beside_a_copy",
+        Because::CpusHaveToMeet,
+    ),
+    // Of its nine machines the last one has the longest, and that is 256 ms until one CPU computes and the other one sleeps.
+    undisturbed(
+        "carrick-ladder whoever_gives_up_hears_how_it_stood",
+        Because::SlowLooksWrong,
+    ),
+    // It has to hear within a second that the machine has stopped.
+    undisturbed(
+        "carrick-ladder whoever_waits_hears_that_the_machine_has_stopped",
+        Because::SlowLooksWrong,
+    ),
+    // "have slept". Threads that come one after the other find the mutex free, and nobody sleeps.
+    undisturbed(
+        "carrick-ladder threads_sleep_until_a_mutex_is_free",
+        Because::CpusHaveToMeet,
+    ),
+    // It gives the sleeper about 3 s, and then it says the mistake's words.
+    undisturbed(
+        "carrick-ladder a_wall_sleeper_wakes_when_the_host_moves_the_clock",
+        Because::SlowLooksWrong,
+    ),
+];
+fn is_undisturbed(test: &str) -> bool {
+    UNDISTURBED.iter().any(|one| one.test == test) && !wrong!(AnybodyHasNeighbours)
+}
+/// Those of `list` that no mistake names any more. A renamed one would run beside others, and nobody would notice.
+pub fn undisturbed_no_more(all: &[Planted], list: &[Undisturbed]) -> Vec<String> {
+    let named: BTreeSet<_> = all.iter().flat_map(|it| it.tests).map(|w| w.test).collect();
+    list.iter()
+        .filter(|one| !named.contains(one.test))
+        .map(|one| {
+            format!(
+                "`UNDISTURBED` has {:?}, and no mistake names that test",
+                one.test
+            )
+        })
+        .collect()
+}
+
+/// How [`check_scheduled`] shares the host between the tests without a machine, those with one, and those that only wait or build.
 pub struct Schedule<'a> {
     pub cpu: &'a str,
     pub workers: usize,
+    pub machines: Machines,
     /// Whether this is a machine of GitHub's: `directly::is_possible`.
     pub on_github: bool,
     pub is_vm: &'a (dyn Fn(&'static str) -> bool + Sync),
@@ -827,6 +977,7 @@ pub fn check(
         &Schedule {
             cpu,
             workers: 1,
+            machines: Machines::ONE,
             on_github: crate::directly::is_possible(),
             is_vm: &|_| true,
         },
@@ -839,7 +990,15 @@ pub fn check(
 struct Try {
     mistake: usize,
     witness: usize,
+    needs: Needs,
+}
+/// What one run takes from those beside it.
+#[derive(Clone, Copy, Default)]
+struct Needs {
     cores: usize,
+    /// Most builds share a folder, and Cargo lets only one of them in. Whoever waits for that does so inside its own limit. So there is
+    /// never more than one at a time.
+    builds: bool,
 }
 /// The tests of a phase, in the order of the list, each with the mistakes that it must notice there.
 type Lane = Vec<(&'static str, Vec<Try>)>;
@@ -866,8 +1025,11 @@ impl Board<'_> {
     /// Runs each test of a lane with nothing planted, unless one has failed before. Returns who may go on, and how many ran.
     fn all_healthy(&self, lane: Lane, cores: usize) -> (Vec<Try>, usize) {
         let needs = |(_, users): &(&str, Vec<Try>)| {
-            let cores = users.iter().map(|one| one.cores).max();
-            cores.unwrap_or(0)
+            let cores = users.iter().map(|one| one.needs.cores).max();
+            Needs {
+                cores: cores.unwrap_or(0),
+                builds: users.iter().any(|one| one.needs.builds),
+            }
         };
         let ran = side_by_side(lane, cores, needs, |(test, users)| {
             let goes = !self.stopped.load(Relaxed) || wrong!(ABrokenTestStopsNobody);
@@ -876,12 +1038,12 @@ impl Board<'_> {
         let ran: Vec<_> = ran.into_iter().flatten().collect();
         let runs = ran.len();
         let mut go_on: Vec<_> = ran.into_iter().flatten().collect();
-        go_on.sort_by_key(|one| (one.cores, one.mistake, one.witness));
+        go_on.sort_by_key(|one| (one.needs.cores, one.mistake, one.witness));
         (go_on, runs)
     }
     /// Plants each of these. Returns whose they are, and how long each took.
     fn all_planted(&self, all: Vec<Try>, cores: usize) -> Vec<(&'static str, Duration)> {
-        side_by_side(all, cores, |one| one.cores, |one| self.planted(one))
+        side_by_side(all, cores, |one| one.needs, |one| self.planted(one))
     }
     /// Runs `test` with nothing planted. Returns those of its `users` that may go on.
     fn healthy(&self, test: &str, users: &[Try]) -> Vec<Try> {
@@ -923,6 +1085,7 @@ struct Jobs<J> {
     waiting: VecDeque<J>,
     running: usize,
     cores: usize,
+    building: bool,
     /// One has panicked, so nobody starts another.
     broken: bool,
 }
@@ -930,33 +1093,40 @@ struct Jobs<J> {
 struct Place<'a, J> {
     jobs: &'a Mutex<Jobs<J>>,
     news: &'a Condvar,
-    cores: usize,
+    needs: Needs,
 }
 impl<J> Drop for Place<'_, J> {
     fn drop(&mut self) {
         let mut jobs = lock(self.jobs);
         jobs.running -= 1;
-        jobs.cores -= self.cores;
+        jobs.cores -= self.needs.cores;
+        jobs.building &= !self.needs.builds;
         jobs.broken |= thread::panicking();
         self.news.notify_all();
     }
 }
 
 /// Runs `all` side by side: always the next one for which there are cores enough. One that needs more than all of `cores` runs once
-/// nobody else needs any. Returns what each gave, in the order in which they ended.
+/// nobody else needs any, and one that needs none runs at once. Only one of those that build runs at a time. The first of them starts before
+/// everybody else, or the last ones would be left over at the end. Returns what each gave, in the order in which they ended.
 ///
 /// # Panics
 /// If one of them does. Those that run beside it come to their end first, and nobody starts another.
 fn side_by_side<J: Send, R: Send>(
     all: impl IntoIterator<Item = J>,
     cores: usize,
-    needs: impl Fn(&J) -> usize,
+    needs: impl Fn(&J) -> Needs,
     run: impl Fn(J) -> R + Sync,
 ) -> Vec<R> {
+    let mut waiting: Vec<_> = all.into_iter().collect();
+    if !wrong!(BuildsGoLast) {
+        waiting.sort_by_key(|job| !needs(job).builds)
+    }
     let jobs = Mutex::new(Jobs {
-        waiting: all.into_iter().collect(),
+        waiting: waiting.into(),
         running: 0,
         cores: 0,
+        building: false,
         broken: false,
     });
     let (news, run) = (Condvar::new(), &run);
@@ -969,14 +1139,20 @@ fn side_by_side<J: Send, R: Send>(
                     if now.broken {
                         return;
                     }
-                    let fits = |job: &J| now.cores == 0 || now.cores + needs(job) <= cores;
+                    let fits = |job: &J| {
+                        let its = needs(job);
+                        let alone = !its.builds || !now.building || wrong!(BuildsMeet);
+                        alone
+                            && (its.cores == 0 || now.cores == 0 || now.cores + its.cores <= cores)
+                    };
                     let next = now.waiting.iter().position(fits);
                     if let Some(job) = next.and_then(|n| now.waiting.remove(n)) {
-                        let cores = needs(&job);
+                        let needs = needs(&job);
                         now.running += 1;
-                        now.cores += cores;
+                        now.cores += needs.cores;
+                        now.building |= needs.builds;
                         let (jobs, news) = (&jobs, &news);
-                        break (job, Place { jobs, news, cores });
+                        break (job, Place { jobs, news, needs });
                     }
                     if now.running == 0 {
                         return;
@@ -997,11 +1173,12 @@ fn side_by_side<J: Send, R: Send>(
 
 /// Tries every mistake that can show on `schedule.cpu`. First each test runs with nothing planted, and it must pass. If one doesn't,
 /// that is the end: whatever is wrong with it would be wrong with its mistakes too, and somebody waits for this answer. Then the
-/// mistakes are planted, each in the company in which its test has passed:
+/// mistakes are planted, each beside as many others as its test had when it passed:
 /// 1. Tests without a machine run side by side, on `schedule.workers` cores.
-/// 2. Tests with a machine run strictly one at a time.
-/// 3. Mistakes with [`Planted::only_waits`] only wait for a limit. They do so beside each other, on all cores
-///    but one.
+/// 2. Tests with a machine run `schedule.machines` at a time, and those in [`UNDISTURBED`] with nobody beside them.
+/// 3. Mistakes with [`Beside::Waits`] only wait for a limit. They do so beside each other, on all cores
+///    but one. Those with [`Beside::Builds`] only build, and do it there too, one at a time. If the program of such a
+///    test could start a machine, that is an error, and it runs with nobody beside it.
 ///
 /// # Panics
 /// If `run` does.
@@ -1023,6 +1200,7 @@ pub fn check_scheduled(
     }
 
     let mut states: Vec<MistakeState> = Vec::new();
+    let mut only_build = BTreeSet::new();
     let (mut without, mut alone, mut waiting) = (Lane::new(), Lane::new(), Lane::new());
     for mistake in all {
         let name = mistake.name;
@@ -1045,21 +1223,37 @@ pub fn check_scheduled(
                 continue;
             }
             ran_any = true;
-            let (lane, cores) = match ((schedule.is_vm)(test), mistake.only_waits) {
+            let has_machine = (schedule.is_vm)(test);
+            let (lane, cores) = match (has_machine, mistake.beside) {
                 (false, None) => (&mut without, 1),
+                (true, None) if is_undisturbed(test) => (&mut alone, schedule.machines.0),
                 (true, None) => (&mut alone, 1),
-                (true, Some(cores)) => (&mut waiting, cores),
-                (false, Some(_)) => {
+                (true, Some(Beside::Waits { cores })) => (&mut waiting, cores),
+                (false, Some(Beside::Builds { cores })) => {
+                    only_build.insert(name);
+                    (&mut waiting, cores)
+                }
+                (true, Some(Beside::Builds { cores })) if wrong!(ABuildMayHaveAMachine) => {
+                    (&mut waiting, cores)
+                }
+                (true, Some(Beside::Builds { .. })) => {
+                    let what = "should only build, and its program can start a machine";
+                    report.errors.push(format!("{name}: `{test}` {what}"));
+                    (&mut alone, schedule.machines.0)
+                }
+                (false, Some(Beside::Waits { .. })) => {
                     let what = "should wait beside other machines, and has none";
                     report.errors.push(format!("{name}: `{test}` {what}"));
                     (&mut without, 1)
                 }
             };
+            // One with a machine is an error, and has nobody beside it anyway.
+            let builds = !has_machine && matches!(mistake.beside, Some(Beside::Builds { .. }));
             let mistake = states.len();
             let one = Try {
                 mistake,
                 witness,
-                cores,
+                needs: Needs { cores, builds },
             };
             add_to(lane, test, one);
         }
@@ -1090,11 +1284,16 @@ pub fn check_scheduled(
     };
     // One core stays free for whoever has to look at a clock.
     let waiters = schedule.workers.saturating_sub(1).max(1);
+    let machines = if wrong!(OneMachineTooMany) {
+        schedule.machines.0 + 1
+    } else {
+        schedule.machines.0
+    };
     let phases = &mut report.phases;
 
     let started = Instant::now();
     let (without, first) = board.all_healthy(without, schedule.workers.max(1));
-    let (alone, second) = board.all_healthy(alone, 1);
+    let (alone, second) = board.all_healthy(alone, machines);
     let (waiting, third) = board.all_healthy(waiting, waiters);
     phases.healthy = started.elapsed();
     phases.healthy_runs = first + second + third;
@@ -1112,7 +1311,7 @@ pub fn check_scheduled(
     phases.non_vm_parallel = started.elapsed();
 
     let started = Instant::now();
-    let took = board.all_planted(alone, 1);
+    let took = board.all_planted(alone, machines);
     phases.vm_serial = started.elapsed();
     phases.vm_serial_runs = took.len();
     let slow = took.into_iter().filter(|(_, took)| *took > WAITS);
@@ -1130,7 +1329,7 @@ pub fn check_scheduled(
     }
     report.hardly_waited = longest
         .into_iter()
-        .filter(|(_, took)| *took < WAITS)
+        .filter(|(name, took)| *took < WAITS && !only_build.contains(name))
         .collect();
 
     let states = board.states.into_inner();
@@ -1179,7 +1378,9 @@ pub fn every_mistake() -> Vec<Planted> {
         carrick_cpu_arm64::mistakes::MISTAKES,
         carrick_cpu_model::mistakes::MISTAKES,
         carrick_cpu_x86::mistakes::MISTAKES,
+        carrick_d::mistakes::MISTAKES,
         carrick_files::mistakes::MISTAKES,
+        carrick_frames::mistakes::MISTAKES,
         carrick_guest_linux::mistakes::MISTAKES,
         carrick_hvf::mistakes::MISTAKES,
         carrick_kernel::mistakes::MISTAKES,
@@ -1192,6 +1393,7 @@ pub fn every_mistake() -> Vec<Planted> {
         carrick_machine::mistakes::MISTAKES,
         carrick_mem::mistakes::MISTAKES,
         carrick_oci::mistakes::MISTAKES,
+        carrick_pack::mistakes::MISTAKES,
         carrick_soft::mistakes::MISTAKES,
         carrick_soft_arm64::mistakes::MISTAKES,
         carrick_soft_x86::mistakes::MISTAKES,
@@ -1224,6 +1426,29 @@ const fn slow(first: &'static str, secs: u64) -> Slow {
         first,
         takes: Duration::from_secs(secs),
     }
+}
+/// The tests that may take longer than all others, and how many times as long. Each says what it took: AGENTS.md wants a warning at 60% of
+/// the limit, so a test belongs here once it comes near that and can't be made shorter.
+pub const LONGER: &[(&str, u32)] = &[
+    // It takes all of its 93,024 orders. On GitHub's machines that was 201 s, 241 s, and once not done after 300 s. On ours it's 228 s.
+    (
+        "carrick-guest-linux names::ships::a_name_beside_a_fork_elsewhere",
+        2,
+    ),
+];
+/// Those of `longer` that no mistake names any more.
+pub fn long_no_more(all: &[Planted], longer: &[(&str, u32)]) -> Vec<String> {
+    let is_named =
+        |test: &str| (all.iter()).any(|it| it.tests.iter().any(|named| named.test == test));
+    let gone = longer.iter().filter(|(test, _)| !is_named(test));
+    gone.map(|(test, _)| format!("`LONGER` has {test:?}, and no mistake names that test"))
+        .collect()
+}
+/// How long this test may take, if all others may take `usual`.
+pub fn limit_of(test: &str, usual: Duration) -> Duration {
+    let its = LONGER.iter().find(|(name, _)| *name == test);
+    its.filter(|_| !wrong!(NobodyMayTakeLonger))
+        .map_or(usual, |(_, times)| usual * *times)
 }
 /// The ones that take a quarter of a minute or more: what two runs took on average (#4994). A part that gets two of the first few
 /// ends last. The runner says how long they take now. An old number only makes the parts less even.
@@ -1472,12 +1697,13 @@ pub fn listed(all: &[Planted]) -> String {
         list: _,
         tests,
         only_on,
-        only_waits,
+        beside,
     } in all
     {
         let only = only_on.map_or(String::new(), |only| format!(" (only on {only})"));
-        let waits = only_waits.map_or(String::new(), |cores| {
-            format!(" (only waits, {cores} busy)")
+        let waits = beside.map_or(String::new(), |why| match why {
+            Beside::Waits { cores } => format!(" (only waits, {cores} busy)"),
+            Beside::Builds { cores } => format!(" (only builds, {cores} busy)"),
         });
         lines.extend(tests.iter().map(
             |Witness {
@@ -1866,6 +2092,58 @@ pub fn check_pack_wiring(workflow: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// The workspace files that the mistakes runner reads before deciding what to run.
+pub struct OwnFiles {
+    pub have_a_list: BTreeSet<String>,
+    pub steps: String,
+    pub night: String,
+    pub tests: Vec<crate::sources::Test>,
+    pub tree: Option<crate::reach::Tree>,
+}
+
+/// Reads our own workspace files, naming the failing file and reason instead of panicking.
+///
+/// # Errors
+/// Returns an error naming the failing file or directory and the OS reason.
+pub fn read_own_files(root: &Path, need_tree: bool) -> Result<OwnFiles, String> {
+    use std::fs;
+    let read_text =
+        |path: &Path| fs::read_to_string(path).map_err(|why| format!("{}: {why}", path.display()));
+    let has_a_list =
+        |src: &Path| src.join("mistakes.rs").exists() || src.join("mistakes/mod.rs").exists();
+    let mut have_a_list = BTreeSet::new();
+    for dir in ["crates", "third_party"] {
+        let folder = root.join(dir);
+        let entries =
+            fs::read_dir(&folder).map_err(|why| format!("{}: {why}", folder.display()))?;
+        for entry in entries {
+            let entry = entry.map_err(|why| format!("{}: {why}", folder.display()))?;
+            if has_a_list(&entry.path().join("src")) {
+                let name = entry.file_name().into_string().map_err(|raw| {
+                    format!(
+                        "{}: crate name is not UTF-8 ({raw:?})",
+                        entry.path().display()
+                    )
+                })?;
+                have_a_list.insert(name);
+            }
+        }
+    }
+    let steps = read_text(&root.join(".github/workflows/checks.yml"))?;
+    let night = read_text(&root.join(".github/workflows/night.yml"))?;
+    let tests = crate::sources::tests_in(root).map_err(|why| why.to_string())?;
+    let tree = need_tree
+        .then(|| crate::reach::Tree::read(root).map_err(|why| why.to_string()))
+        .transpose()?;
+    Ok(OwnFiles {
+        have_a_list,
+        steps,
+        night,
+        tests,
+        tree,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2010,6 +2288,44 @@ mod tests {
         assert!(
             tampered_extra.contains("digest mismatch"),
             "{tampered_extra}"
+        );
+    }
+
+    /// No mistake: error-message quality when the mistakes runner cannot read our own files.
+    #[test]
+    fn unreadable_own_files_return_an_error_naming_the_file() {
+        use std::fs;
+        let root = crate::folder::Folder::new("mistakes-own-files").expect("a folder");
+        let err = match read_own_files(&root, false) {
+            Ok(_) => panic!("missing crates folder must fail"),
+            Err(err) => err,
+        };
+        assert!(
+            err.contains("crates"),
+            "error should name the missing crates folder, got: {err}"
+        );
+
+        fs::create_dir_all(root.join("crates")).expect("mkdir crates");
+        fs::create_dir_all(root.join("third_party")).expect("mkdir third_party");
+        let err = match read_own_files(&root, false) {
+            Ok(_) => panic!("missing checks.yml must fail"),
+            Err(err) => err,
+        };
+        assert!(
+            err.contains("checks.yml"),
+            "error should name checks.yml, got: {err}"
+        );
+
+        fs::create_dir_all(root.join(".github/workflows")).expect("mkdir workflows");
+        fs::write(root.join(".github/workflows/checks.yml"), "").expect("write checks.yml");
+        fs::write(root.join(".github/workflows/night.yml"), "").expect("write night.yml");
+        let err = match read_own_files(&root, true) {
+            Ok(_) => panic!("missing scripts folder for Tree::read must fail"),
+            Err(err) => err,
+        };
+        assert!(
+            err.contains("scripts"),
+            "error should name the missing scripts folder, got: {err}"
         );
     }
 }

@@ -46,6 +46,7 @@ scenarios! {
     a_wake_of_one_beside_a_time = a_wake_of_one_beside_a_time::<SHIPS>, Some(2);
     a_refused_move_gives_its_turns_back = a_refused_move_gives_its_turns_back::<SHIPS>, Some(2);
     a_walk_keeps_the_turn_to_its_end = a_walk_keeps_the_turn_to_its_end::<SHIPS>, Some(1);
+    a_wake_at_two_begins_once = a_wake_at_two_begins_once::<SHIPS>, Some(1);
 }
 
 /// Three numbers, by the names that their sleepers have.
@@ -546,6 +547,40 @@ fn a_walk_keeps_the_turn_to_its_end<const SHIPS: bool>() {
     );
     it.wakes_as(2, OTHER, Bits::ALL, u32::MAX);
     for s in all {
+        assert_eq!(join(s), Slept::Woken);
+    }
+}
+/// Two sleep at the first key, so a wake at two needs more than one hold before it comes to the second key. Somebody begins to sleep there
+/// meanwhile. It came after the wake, so nobody wakes it.
+fn a_wake_at_two_begins_once<const SHIPS: bool>() {
+    let it = Memory::<SHIPS>::new();
+    let Some(both) = it.two_sleep((Bits::ALL, FOREVER), Bits::ALL) else {
+        return;
+    };
+    let has_begun = Arc::new(AtomicU32::new(0));
+    let later = go!([it, has_begun] {
+        let is_later = has_begun.load(Acquire) == 1;
+        is_later.then(|| it.sleeps_at(3, THERE, 0, Bits::ALL, SOON))
+    });
+    let how = WakeTwo {
+        first: HERE,
+        second: THERE,
+        wakes_first: HowMany::ALL,
+        wakes_second: HowMany::ALL,
+    };
+    let begins = || {
+        has_begun.store(1, Release);
+        Ok::<_, Infallible>(true)
+    };
+    let Ok(HowMany(woken)) = (it.table).wake_at_two(&mut top(), &it.me(2), &how, begins);
+    it.world.tick();
+    let later = join(later);
+    assert!(
+        matches!(later, None | Some(Slept::TooLong)),
+        "it came after the wake: {later:?}"
+    );
+    assert_eq!(woken, 2, "those who slept before");
+    for s in both {
         assert_eq!(join(s), Slept::Woken);
     }
 }

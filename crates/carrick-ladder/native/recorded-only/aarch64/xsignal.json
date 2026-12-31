@@ -1,0 +1,39 @@
+{
+  "program": "xsignal",
+  "arch": "aarch64",
+  "program_sha256": "8460be12cbfe8041b6c3fee5d20dac25844e18e5a46e72e5c8792f57fa1152bf",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 178,
+  "stdout_sha256": "f8c1c16b961f73ef8c413ced27ac900fa2fe05e304b5de9bb4cb6ebb1679187d",
+  "stdout": "parent kill without SA_RESTART\n  read ret -4\n  signal 10\n  code 0\n  pid_eq_parent 1\nparent kill with SA_RESTART\n  read ret 8\n  read val 42\n  signal 10\n  code 0\n  pid_eq_parent 1\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "bea352d11b6e4909cb7e98e625601c533d7336fbaf45e8d521e0daaba3d0c34c",
+    "noticed": [
+      56,
+      57,
+      59,
+      63,
+      64,
+      124,
+      129,
+      134,
+      135,
+      173,
+      220,
+      222,
+      260
+    ],
+    "unnoticed": []
+  }
+}

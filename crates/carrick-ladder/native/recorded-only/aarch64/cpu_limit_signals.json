@@ -1,0 +1,45 @@
+{
+  "program": "cpu_limit_signals",
+  "arch": "aarch64",
+  "program_sha256": "65d7fb32bf29ddc41e1535e9099567a0a0a2cc98dd50a1ed695b7e9466bedc1e",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 299,
+  "stdout_sha256": "95026347946c74c4c12d7bda36a4f313b5687b758541705ab21295487305339e",
+  "stdout": "SIGXCPU delivered to unblocked main while worker blocks\n  suspend_ret -4\n  sig 24\n  code 128\n  tid_is_main 1\n  soft 2\n  hard 3\nSIGXCPU blocked, soft=1 hard=2\n  end 9\n  seconds 2\nSIGXCPU blocked, soft=1 hard=3, unblocked at 1.3s\n  pending 1\n  before 0\n  after 1\n  sig 24\n  code 128\n  soft 2\n  hard 3\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "f7fc961cc24e0ea625cb056a2925dc21780672f3938b6c12258b3a61a88ce885",
+    "noticed": [
+      24,
+      57,
+      59,
+      63,
+      64,
+      98,
+      102,
+      103,
+      124,
+      133,
+      134,
+      135,
+      136,
+      167,
+      178,
+      220,
+      222,
+      260,
+      261
+    ],
+    "unnoticed": []
+  }
+}

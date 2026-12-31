@@ -116,7 +116,9 @@ pub(crate) fn says_farewell<S: Sys>(me: &LinuxThread<S>, how: &mut Leaves<'_, '_
 /// fault on the head or a lock word also ends the walk immediately (matching Linux
 /// `robust_ends-lists`). On [`AccessError::NoMemory`] at an entry or lock word, the process is
 /// marked out-of-memory and the walk continues (to the next entry or to `pending`) so
-/// shared-memory waiters on already-mapped pages are still woken.
+/// shared-memory waiters on already-mapped pages are still woken. The same goes for
+/// [`AccessError::Killed`]: here it means that the thread's memory ends as a whole, and only a page
+/// that isn't there can't be had any more.
 fn walk_robust_list<S: Sys>(me: &LinuxThread<S>, how: &mut Leaves<'_, '_, S>) {
     let keep = match how {
         Leaves::ForAnotherProgram(_, _) => wrong!(ARobustListStays),
@@ -144,6 +146,7 @@ fn walk_robust_list<S: Sys>(me: &LinuxThread<S>, how: &mut Leaves<'_, '_, S>) {
             how.has_no_memory();
             return;
         }
+        // Its memory ends, and that page can't be had any more.
         Err(AccessError::Fault { .. } | AccessError::Killed(_)) => return,
     };
     let offset = list.offset();
@@ -185,6 +188,7 @@ fn walk_robust_list<S: Sys>(me: &LinuxThread<S>, how: &mut Leaves<'_, '_, S>) {
                 how.has_no_memory();
                 break;
             }
+            Err(AccessError::Killed(_)) if !wrong!(NoMemoryEndsTheWalk) => break,
             Err(AccessError::Fault { .. } | AccessError::Killed(_)) => {
                 if wrong!(UnreadableNextStillMarksPending) {
                     break;
@@ -216,7 +220,8 @@ fn handle_listed<S: Sys>(
             how.has_no_memory();
             !wrong!(NoMemoryEndsTheWalk)
         }
-        Err(AccessError::Fault { .. } | AccessError::Killed(_)) => false,
+        Err(AccessError::Killed(_)) => !wrong!(NoMemoryEndsTheWalk),
+        Err(AccessError::Fault { .. }) => false,
     }
 }
 

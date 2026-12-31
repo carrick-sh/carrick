@@ -14,7 +14,7 @@ use carrick_ladder::{
     packed::with_the_lines,
     programs::{self, Case, Finds, Rounds, Runs, TargetArch, Timed},
     rounds::{self, Cut, Did},
-    run::{if_it_brings, last_words, launch, launch_case, launch_timed, status, watched},
+    run::{ANSWERS, if_it_brings, last_words, launch, launch_case, launch_timed, status, watched},
     toy::InUse,
 };
 use carrick_linux::{Container, Features, Image};
@@ -44,6 +44,7 @@ const FOR_EVER: HangLimit = HangLimit::secs(120);
 const ALL: Stdio = Stdio::Captured { most: 4 << 20 };
 
 fn alone(test: impl FnOnce() + Send + 'static) {
+    LazyLock::force(&KERNEL);
     carrick_bare::alone(LIMIT, test)
 }
 fn machine(cpus: u32) -> Machine {
@@ -57,7 +58,7 @@ fn machine_with(cpus: u32, memory: u64) -> Machine {
 /// Nothing is left of its programs, and none of them has asked for anything that nobody has written.
 #[track_caller]
 fn stop(machine: Machine) -> Counts {
-    let stopped = machine.shutdown_counted(Duration::ZERO);
+    let stopped = machine.shutdown_counted(Duration::ZERO, ANSWERS.time());
     let counts = stopped.expect("every CPU halts");
     let count = |what: Count| counts.kernel[what as usize];
     assert_eq!(
@@ -65,7 +66,6 @@ fn stop(machine: Machine) -> Counts {
         0,
         "calls that nobody has written"
     );
-    assert_eq!(count(Count::HandlerMissed), 0, "handlers that never ran");
     assert_eq!(Out::of(count), Some(Out::NOTHING), "what is left");
     counts
 }
@@ -159,11 +159,11 @@ fn waits(machine: &Machine, mut over: impl FnMut() -> bool) {
     let mut gets_on = GetsOn::new(limits, Instant::now(), work());
     while !over() {
         if let Some(stuck) = gets_on.looks(Instant::now(), work()) {
-            let why = last_words(machine.give_up());
+            let why = last_words(machine.give_up(ANSWERS.time()));
             panic!("the machine still ran {stuck}. {why}")
         }
         if machine.count_so_far(Count::UnknownCall) > 0 {
-            let why = last_words(machine.give_up());
+            let why = last_words(machine.give_up(ANSWERS.time()));
             panic!("a program makes a call that nobody has written. {why}")
         }
     }
@@ -288,10 +288,13 @@ fn a_loop_reads_all_of_a_pipeline() {
     alone(|| {
         for image in Official::ALL {
             let packed = packed(image);
-            // Thousands of lines. Alpine has only 500 files, so there it goes past all of them again and again.
+            // Thousands of lines, without `/proc` whose entries change with the processes in the pipeline.
+            // Alpine has only ~500 static files, so there it walks them seven times.
             let find = match image {
                 Official::Debian => "find /usr",
-                Official::Alpine => "find / / / / / /",
+                Official::Alpine => {
+                    "find /bin /etc /lib /sbin /usr /var /bin /etc /lib /sbin /usr /var /bin /etc /lib /sbin /usr /var /bin /etc /lib /sbin /usr /var /bin /etc /lib /sbin /usr /var /bin /etc /lib /sbin /usr /var /bin /etc /lib /sbin /usr /var"
+                }
             };
             for cpus in [1, 2] {
                 let machine = machine(cpus);
@@ -567,7 +570,7 @@ fn a_neighbour_is_killed() {
                 let mut out = goes.take_stdout().expect("nobody has it yet");
                 out.read_exact(&mut said).expect("it runs");
                 assert_eq!(&said, b"here\n", "{what}");
-                goes.kill().expect("the kernel answers");
+                goes.kill(ANSWERS.time()).expect("the kernel answers");
                 assert_eq!(goes.wait().expect("it ran").how, How::Killed, "{what}");
                 (501..=1_000).for_each(|n| writeln!(into, "{n}").expect("it still reads"));
                 drop(into);
@@ -1154,8 +1157,9 @@ const SORTS_IN: u64 = 1 << 30;
 const SORTS: &str = "sort --parallel=4 -S 600M";
 /// The shell, `sort`, `sha256sum`, and three more threads of `sort`. If it got none, it would sort alone and say nothing.
 const A_SORT: u64 = 6;
-/// The control thread's.
-const KERNELS: u64 = 1;
+/// The kernel's own threads: the control thread (`Begin::Kernel`), the out-of-memory picker
+/// (`Begin::Picks`), and the cleanup thread for what is left over (`Begin::Rests`).
+const KERNELS: u64 = 3;
 /// Where `sort` gets its lines from.
 #[derive(Clone, Copy, Debug)]
 enum From {

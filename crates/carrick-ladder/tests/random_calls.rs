@@ -525,6 +525,7 @@ fn fixed_seeds_match_linux() {
         static KERNEL: LazyLock<Vec<u8>> =
             LazyLock::new(|| build_kernel("carrick-ladder", "kernel-test"));
 
+        LazyLock::force(&KERNEL);
         alone(HangLimit::secs(180), || {
             let sys = carrick::System::from_kernel_file(KERNEL.clone());
             let machine = carrick::Machine::builder(sys)

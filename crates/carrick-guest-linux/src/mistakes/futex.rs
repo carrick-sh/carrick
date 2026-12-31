@@ -9,7 +9,8 @@ carrick_wire::mistakes! {
     NobodyLooksForTheNumber => ["carrick-ladder cases_that_run_already" says "futex: not as on Linux"];
     /// Somebody is moved to another number, and its call comes back at once, though nobody has woken it.
     AMovedOneIsLetGo => ["carrick-ladder futexes::a_moved_sleeper_sleeps_on"
-        says "a moved sleeper sleeps on until somebody wakes it"];
+        says "a moved sleeper sleeps on until somebody wakes it",
+        "carrick-ladder s5_ends_as_on_linux" says "a sleeper isn't moved"];
     /// A private wake reaches whoever sleeps at the same address, in any process of any container.
     APrivateKeyForgetsWhose => ["carrick-ladder another_container_ends_and_leaves_nothing"
         says "what is in use after a container beside another one, and before it, on 1 CPUs (waits, killed: false)"];

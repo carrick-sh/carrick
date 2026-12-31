@@ -108,6 +108,7 @@ unsafe impl Platform for Os {
     fn time_was_set(_: &Timers<Self>, _: AlarmIs) {
         unreachable!("nobody has a deadline")
     }
+    fn pauses_in_a_wait(_: &mut At<'_, ChangeL>) {}
     fn try_again(_: u32) -> bool {
         unreachable!("nobody wants a sleeping lock")
     }
@@ -255,4 +256,17 @@ fn a_taker_may_be_gone_before_its_errand_has_returned() {
         drain();
         gone.store(true, Release)
     })
+}
+
+/// Nothing is left on the list, but somebody has asked for the end of it, and that has yet to come. So the CPU isn't done: whoever waits for what
+/// it says there would wait for ever.
+#[test]
+fn a_list_is_over_once_its_end_has_come() {
+    let list = DrainList::new();
+    assert!(list.is_over(), "a new list");
+    assert!(list.at_the_end(|_| ()), "nobody has asked before");
+    assert!(!list.is_over(), "its end has yet to come");
+    assert!(!list.is_over(), "a look has taken it away");
+    assert!(list.is_the_end(), "the caller does it now");
+    assert!(list.is_over(), "all is done");
 }

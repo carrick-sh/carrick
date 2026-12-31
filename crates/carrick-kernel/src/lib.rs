@@ -4,13 +4,16 @@
 #![cfg_attr(not(any(test, feature = "model")), no_std)]
 
 mod audit;
+mod bells;
 mod boot;
 mod clock_page;
 mod container;
 mod control;
+mod description;
 mod drain;
 mod fork;
 mod halt;
+mod hidden;
 mod host;
 mod idle;
 mod job;
@@ -23,17 +26,21 @@ pub mod model;
 /// The model compiles Linux's family, which knows this crate by its name.
 #[cfg(test)]
 extern crate self as carrick_kernel;
+pub mod lookout;
 mod panic;
+mod picker;
 pub mod pipe;
 mod process;
 mod random;
 mod role;
 mod sched;
+pub mod shown;
 mod sleepers;
 mod stream;
 mod thread;
 mod time;
 mod trace;
+mod turn;
 mod waiting;
 mod worked;
 
@@ -42,9 +49,11 @@ pub use boot::*;
 pub use clock_page::{ClockFace, ClockMemory, ClockPage, ClockPages, Halves, Shows};
 pub use container::*;
 pub use control::ROOM as COMMAND_ROOM;
+pub use description::Description;
 pub use drain::*;
 pub use fork::*;
 pub use halt::*;
+pub use hidden::*;
 pub use host::*;
 pub use idle::*;
 pub use kernel_file::file;

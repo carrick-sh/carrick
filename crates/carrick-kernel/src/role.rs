@@ -1,16 +1,16 @@
 //! What a personality supplies. Each thread and each process carries its own object, so two kinds
 //! run side by side, and there is no "which kind" to ask.
 use crate::{
-    AllIdle, ClockFace, ClockPage, ClockPages, Cx, Exiting, Finding, LastOut, Secret, StallReport,
-    Stream, random::Random,
+    AllIdle, ClockFace, ClockPage, ClockPages, Cx, Exiting, Finding, Hidden, LastOut, Secret,
+    StallReport, Stream, random::Random, shown::Rests,
 };
-use carrick_arch::{Access, Trap, UserFault, UserVa};
-use carrick_mem::{Bytes, ImageBytes, Ref, Sys, TakeError};
+use carrick_arch::{Access, Cause, Trap, UserFault, UserVa};
+use carrick_mem::{Bytes, ImageBytes, NoAccess, Ref, Sys, TakeError};
 use carrick_sync::{Alerts, At, Top};
 use carrick_wire::{
     Atomics, Cursor, End, MAX_PERSONALITIES, PersonalityName, StartError, must, wrong,
 };
-use core::num::NonZeroU64;
+use core::{any::Any, num::NonZeroU64};
 
 pub trait ThreadRole<S: Sys>: Send + Sync {
     /// The first thread of a launch is there, and will load its program next. That may take long, because [`load`](Self::load)
@@ -18,12 +18,12 @@ pub trait ThreadRole<S: Sys>: Send + Sync {
     /// [`process`](Cx::process) and its [`thread`](Cx::thread) here. For a copy, [`ForkReady::commit`](crate::ForkReady::commit)
     /// gives out both.
     fn begins(&self, _: &mut Cx<'_, S>) {}
-    /// Puts the program of a launch into its process, on the first thread, which then enters user mode. Only that one's role is
-    /// ever asked. If nothing may run, it says why.
+    /// Puts a program into its new process, on the first thread, which then enters user mode. Only that one's role is
+    /// ever asked. If nothing may run, it says why. The bytes that say what to load are gone once it is over.
     ///
     /// The vector state and the thread pointer are those after a reset when this begins, and the program begins with whatever
     /// [`Cx::extra`] makes of them here.
-    fn load(&self, cx: &mut Cx<'_, S>, what: &Launch<S>) -> Result<(), StartError>;
+    fn load(&self, cx: &mut Cx<'_, S>, payload: &Bytes<S>) -> Result<(), StartError>;
     /// Every call from every thread comes here (DOOR). `imm` is the number in the instruction.
     ///
     /// Bare: the number in the CPU's instruction, which Linux never looks at.
@@ -60,8 +60,25 @@ pub trait ThreadRole<S: Sys>: Send + Sync {
     fn repost_signals(&self, _at: &mut At<'_, carrick_sync::Drain>, _thread: &crate::Thread<S>) {}
 }
 
+/// What a process's **hidden thread** does. Each process has one at most, from the moment that [`Cx::hidden_one`] first asks for it. It goes on with
+/// something for the program after a call has returned.
+///
+/// No program sees it: it has no number of a personality's, never runs the program, and isn't in [`Kernel::threads_now`](crate::Kernel::threads_now).
+/// But it's a thread of its process. It has the memory, its stack and its time count there, and a kill reaches it like any other. The process ends
+/// once the last thread of the *program* has gone, and this one goes then too. An `exec` ends it, and the child of a fork has none.
+///
+/// **Nobody ends one thread of a program alone.** Only its process ends a thread: all of them, or all but the one that wants to be alone. Each time
+/// the hidden one goes too. So a call that has to go needn't ask whether the hidden thread goes on without it. Whoever changes that rule has to say
+/// what then becomes of what such a call has begun here.
+pub trait HiddenRole<S: Sys>: Any + Send + Sync {
+    /// All that it ever does. It comes back once the thread has been killed, and not before. By then it has let go of all that it had for the
+    /// program, a part at a time if that is much. The role itself goes later, with the thread's record. It tells the program nothing more: that may have ended.
+    fn lives(&self, cx: &mut Hidden<'_, S>);
+}
+
 pub trait ProcessRole<S: Sys>: Send + Sync {
-    /// Runs once, on the last thread out.
+    /// Runs once, on the last thread out. That may be the [hidden one](HiddenRole), which no other role has ever seen. So this asks nothing about
+    /// the thread that it runs on.
     ///
     /// The process's streams go here. The object may stay for a while, and as long as it has an input, that looks as if a program outside
     /// of the job read from it. So the job would be over without a word of the host about its last `Recv`.
@@ -177,15 +194,21 @@ struct Kind<S: Sys> {
 pub struct Kinds<S: Sys> {
     kinds: [Option<Kind<S>>; MAX_PERSONALITIES],
     random: &'static Random<S>,
+    rests: &'static Rests<S>,
     /// Bare: so many ticks has a second.
     hz: NonZeroU64,
 }
 impl<S: Sys> Kinds<S> {
     /// Bare: so many ticks has a second.
-    pub(crate) fn new(random: &'static Random<S>, hz: NonZeroU64) -> Self {
+    pub(crate) fn new(
+        random: &'static Random<S>,
+        rests: &'static Rests<S>,
+        hz: NonZeroU64,
+    ) -> Self {
         Kinds {
             kinds: [const { None }; MAX_PERSONALITIES],
             random,
+            rests,
             hz,
         }
     }
@@ -199,6 +222,10 @@ impl<S: Sys> Kinds<S> {
         let mut bytes = [0; 16];
         self.random.fill(at, &mut bytes);
         Secret::new(must(Cursor::new(&bytes).take(), "as long as both numbers"))
+    }
+    /// Where those are left who wait for something that has changed at a drain point: see [`Rests`]. A kernel has one, and a thread for it.
+    pub fn rests(&self) -> &'static Rests<S> {
+        self.rests
     }
     pub(crate) fn find(&self, name: PersonalityName) -> Option<&'static dyn Personality<S>> {
         let mut kinds = self.kinds.iter().flatten();
@@ -218,8 +245,14 @@ impl<S: Sys> Kinds<S> {
     /// (STACK).
     #[inline(never)]
     pub fn link<P: Linked<S>>(&mut self, at: &mut At<'_, Top>) -> Result<(), TakeError> {
-        let made = P::make(self, at);
+        let made = self.makes::<P>(at);
         self.keep(at, made)
+    }
+    /// A function of its own for the same reason as [`keep`](Self::keep). Otherwise it depends on the optimizer how often [`link`](Self::link)
+    /// has room for a whole personality.
+    #[inline(never)]
+    fn makes<P: Linked<S>>(&self, at: &mut At<'_, Top>) -> Result<P, TakeError> {
+        P::make(self, at)
     }
     /// Keeps it for ever. Whoever launches a program finds it by its [`NAME`](Named::NAME).
     pub fn add<P: Personality<S> + Named + 'static>(
@@ -250,8 +283,8 @@ impl<S: Sys> Kinds<S> {
     }
 }
 
+/// What a launch asks a personality for: [`Personality::admit`].
 pub struct Launch<S: Sys> {
-    pub personality: PersonalityName,
     /// Only the personality reads it. It's gone once the program has loaded, unless a role keeps it.
     pub payload: Ref<Bytes<S>>,
     /// Standard input, output and error. `None` is an output that nobody wants. A program that writes there
@@ -288,17 +321,19 @@ impl LeftAt {
 /// A fault that the core couldn't resolve.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Trouble {
-    /// Nothing is mapped there, or the mapping doesn't allow it.
     Memory {
         va: UserVa,
         access: Access,
+        why: NoAccess,
+        cause: Cause,
     },
     /// It may do that there, but what is mapped has no such page: [`TouchError::PastTheEnd`](carrick_mem::TouchError).
     PastTheEnd {
         va: UserVa,
         access: Access,
+        cause: Cause,
     },
-    Cpu(UserFault),
+    Cpu(UserFault, Cause),
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Ask {

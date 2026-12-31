@@ -4,13 +4,16 @@
 //! All threads of a process run `toy_keeps` with one stack. That does no harm, because each does all it does in its first call, and
 //! the one that needs two has the stack to itself by then.
 use super::*;
-use carrick_kernel::SiblingReady;
+use carrick_arch::UserVa;
+use carrick_kernel::{Hidden, HiddenRole, SiblingReady, ThreadId};
 use carrick_ladder::{
     hoard::{ENOUGH, Free, Hoard, SIZES},
     toy::{EXIT, PASS, ToyRegs},
 };
-use carrick_mem::{Goes, Space};
+use carrick_mem::{Goes, NoFork, Space, Transfer, UserRange};
 use carrick_sync::{FamilyL, Killed, Prompt};
+use carrick_wire::Racy;
+use core::any::Any;
 
 /// Runs the row, if it's one of these.
 pub(super) fn row(row: &mut Row<'_, '_, '_>, test: &str) -> bool {
@@ -51,9 +54,67 @@ pub(super) fn row(row: &mut Row<'_, '_, '_>, test: &str) -> bool {
             assert_eq!(row.end_of(&process), WELL, "how the maker left");
             round_done()
         }
+        "a_hidden_thread_goes_after_the_last_one" => {
+            hidden_ones_go(row, Crews::HasAHiddenOne, THREE)
+        }
+        "a_hidden_thread_and_a_kill_after_the_last_farewell" => {
+            for _ in 0..rounds() {
+                let process = launch(row, Crews::HasAHiddenOneAndIsKilledLate, 0);
+                row.wait_for_turn(FIRST);
+                process.end(row.at, Kill::Asked);
+                ARE_THERE.store(1, Release);
+                assert_eq!(row.end_of(&process), THREE, "it had ended before that");
+                row.give_turn_to(NOBODYS);
+                nobody_is_hidden();
+                round_done()
+            }
+        }
+        "a_kill_ends_a_hidden_thread_that_works" => {
+            for _ in 0..rounds() {
+                let process = launch(row, Crews::HasABusyHiddenOne, 0);
+                row.wait_for_turn(FIRST);
+                process.end(row.at, Kill::Asked);
+                assert_eq!(row.end_of(&process), KILLED, "how the process ended");
+                row.give_turn_to(NOBODYS);
+                nobody_is_hidden();
+                round_done()
+            }
+        }
+        "nobody_counts_a_hidden_thread" => hidden_ones_go(row, Crews::CountsThreads, WELL),
+        "an_exec_ends_a_hidden_thread" => hidden_ones_go(row, Crews::ExecsWithAHiddenOne, WELL),
+        "a_child_has_no_hidden_thread" => hidden_ones_go(row, Crews::ForksWithAHiddenOne, WELL),
+        "two_threads_want_the_first_hidden_one" => {
+            hidden_ones_go(row, Crews::BothWantAHiddenOne, WELL)
+        }
+        "a_hidden_thread_without_memory_never_was" => {
+            let process = launch(row, Crews::HasNoMemoryForAHiddenOne, 0);
+            assert_eq!(row.end_of(&process), WELL, "how the maker left");
+            nobody_is_hidden();
+            round_done()
+        }
+        "a_hidden_thread_comes_and_goes_2000_times" => {
+            let process = launch(row, Crews::HasManyHiddenOnes, 0);
+            assert_eq!(row.end_of(&process), WELL, "how the maker left");
+            nobody_is_hidden()
+        }
         _ => return false,
     }
     true
+}
+/// Each round is a process with a hidden thread, which goes with it, or before.
+fn hidden_ones_go(row: &mut Row<'_, '_, '_>, does: Crews, end: End) {
+    for _ in 0..rounds() {
+        let process = launch(row, does, 0);
+        assert_eq!(row.end_of(&process), end, "how the process ended");
+        nobody_is_hidden();
+        round_done()
+    }
+}
+/// How many hidden threads there are, from the first step of what they do to the last.
+static HIDDEN: AtomicU32 = AtomicU32::new(0);
+fn nobody_is_hidden() {
+    let left = HIDDEN.load(Acquire);
+    assert_eq!(left, 0, "a process has ended, and its hidden thread hasn't")
 }
 /// `how` is for those that do more than one thing.
 fn launch(row: &mut Row<'_, '_, '_>, does: Crews, how: u32) -> Ref<Process<Machine>> {
@@ -225,6 +286,15 @@ enum Crews {
     IsAloneBesideALateOne,
     GivesUp,
     HasNoMemory,
+    HasAHiddenOne,
+    HasAHiddenOneAndIsKilledLate,
+    HasABusyHiddenOne,
+    CountsThreads,
+    ExecsWithAHiddenOne,
+    ForksWithAHiddenOne,
+    BothWantAHiddenOne,
+    HasNoMemoryForAHiddenOne,
+    HasManyHiddenOnes,
     /// These are never the first of a launch. This one looks for its number.
     HasANumber,
     Second,
@@ -237,6 +307,8 @@ enum Crews {
     EndsAll,
     /// It never gets that far.
     IsNeverThere,
+    IsAChildWithAHiddenOne,
+    WantsAHiddenOneToo,
 }
 impl Crews {
     fn read(payload: &[u8]) -> Option<(Crews, u32)> {
@@ -251,6 +323,15 @@ impl Crews {
             Crews::IsAloneBesideALateOne,
             Crews::GivesUp,
             Crews::HasNoMemory,
+            Crews::HasAHiddenOne,
+            Crews::HasAHiddenOneAndIsKilledLate,
+            Crews::HasABusyHiddenOne,
+            Crews::CountsThreads,
+            Crews::ExecsWithAHiddenOne,
+            Crews::ForksWithAHiddenOne,
+            Crews::BothWantAHiddenOne,
+            Crews::HasNoMemoryForAHiddenOne,
+            Crews::HasManyHiddenOnes,
         ];
         let mut payload = Cursor::new(payload);
         let (what, how) = (payload.take::<u32>(), payload.take::<u32>());
@@ -262,6 +343,7 @@ impl Crews {
 pub(super) struct Crew {
     threads: Pool<CrewThread>,
     processes: Pool<CrewProcess>,
+    hidden: Pool<CrewHidden>,
     family: Locked<Family, FamilyL, Machine>,
 }
 /// Whoever comes is there before anybody else gets this lock.
@@ -275,6 +357,7 @@ impl Crew {
         Crew {
             threads: Pool::new::<Machine>(),
             processes: Pool::new::<Machine>(),
+            hidden: Pool::new::<Machine>(),
             family: Locked::new(Family),
         }
     }
@@ -542,6 +625,168 @@ impl CrewThread {
         }
         self.sleeps(cx)
     }
+    /// This process's hidden thread, which begins here if there is none.
+    fn hidden_one(&self, cx: &mut Cx<'_, Machine>) -> Result<Ref<Thread<Machine>>, NoFork> {
+        let pool = &self.crew.hidden;
+        cx.hidden_one(|at, _| {
+            let asked = Gate::new(Errands::default());
+            let role = Ref::new(at, pool, CrewHidden { asked })?;
+            Ok(as_dyn!(role, dyn HiddenRole<Machine>))
+        })
+    }
+    /// The same, and it has just done something, so it's there.
+    fn has_a_hidden_one(&self, cx: &mut Cx<'_, Machine>) -> ThreadId {
+        let hidden = self.hidden_one(cx).expect("memory for a hidden thread");
+        errands(&hidden).with(&mut cx.at, |errands, _| errands.asked += 1);
+        let done = errands(&hidden).wait(&mut cx.at, &cx.me, For::TheProgram, Until::default());
+        assert!(matches!(done, Ok(())), "nobody ends it: {done:?}");
+        hidden.id()
+    }
+    /// It's alone, and so its hidden thread has gone.
+    fn loses_its_hidden_one(&self, cx: &mut Cx<'_, Machine>) {
+        let sole = cx.narrow().expect("nobody ends it");
+        nobody_is_hidden();
+        cx.reopen(sole)
+    }
+    fn execs_with_a_hidden_one(&self, cx: &mut Cx<'_, Machine>) {
+        let first = self.has_a_hidden_one(cx);
+        let new = Space::new(&mut cx.at).expect("memory for a space");
+        let sole = cx.narrow().expect("nobody ends it");
+        nobody_is_hidden();
+        let old = cx.commit_space(&sole, new);
+        match load_code(cx, toy!("toy_keeps")) {
+            Ok(()) => {}
+            Err(why) => panic!("no program: {why:?}"),
+        }
+        cx.reopen(sole);
+        old.release(&mut cx.at);
+        let second = self.has_a_hidden_one(cx);
+        assert_ne!(
+            first, second,
+            "a new program has the old one's hidden thread"
+        );
+        assert_eq!(HIDDEN.load(Acquire), 1, "so many hidden threads has it");
+        cx.end_thread(WELL)
+    }
+    /// The parent stays until the child has gone, so the two hidden threads are there at once.
+    fn forks_with_a_hidden_one(&self, cx: &mut Cx<'_, Machine>) {
+        self.has_a_hidden_one(cx);
+        let child = (self.crew).roles(&mut cx.at, Crews::IsAChildWithAHiddenOne, 0);
+        let child = child.expect("memory for a child");
+        let ready = cx.fork(child, |_| Goes::Too, |_| {});
+        let ready = ready.expect("memory for a child");
+        let family = &self.crew.family;
+        let made = family.with(&mut cx.at, |_, at| {
+            ready.commit(at, |_| Ok::<_, Killed>(()))
+        });
+        let process = made.expect("nobody ends it").process;
+        let end = process.closed(&mut cx.at, &cx.me, Until::default());
+        assert_eq!(end.expect("nobody ends it"), WELL, "how the child ended");
+        assert_eq!(HIDDEN.load(Acquire), 1, "the parent still has its own");
+        cx.end_thread(WELL)
+    }
+    fn is_a_child_with_a_hidden_one(&self, cx: &mut Cx<'_, Machine>) {
+        assert_eq!(HIDDEN.load(Acquire), 1, "a fork has made a hidden thread");
+        self.has_a_hidden_one(cx);
+        assert_eq!(HIDDEN.load(Acquire), 2, "a child has one of its own");
+        cx.end_thread(WELL)
+    }
+    /// Both ask once each has a CPU, and they go together. The first to do so asks whether there is one or two.
+    fn both_want_a_hidden_one(&self, cx: &mut Cx<'_, Machine>) {
+        if self.does == Crews::BothWantAHiddenOne {
+            WANTED.store(0, Relaxed);
+            self.adds(cx, Crews::WantsAHiddenOneToo)
+        }
+        assert!(come_until(too_late()), "{ONE_WAITS}");
+        let ThreadId(mine) = self.has_a_hidden_one(cx);
+        let other = WANTED.swap(mine, AcqRel);
+        assert!(
+            other == 0 || other == mine,
+            "a process has two hidden threads"
+        );
+        cx.end_thread(WELL)
+    }
+    /// Whatever is missing, nothing has begun, and the next one finds that there is none yet.
+    fn has_no_memory_for_a_hidden_one(&self, cx: &mut Cx<'_, Machine>) {
+        let mut all = Hoard::<Machine>::new(&mut cx.at, record().ram_len);
+        let (mut places, mut frames) = (0_u64, 0);
+        all.leave(&mut cx.at, Free::Apart(frames), Some(0), None);
+        while self.hidden_or_fail(cx).is_some() {
+            frames += 1;
+            all.leave(&mut cx.at, Free::Apart(frames), Some(0), None)
+        }
+        for frames in 0..=frames {
+            for size in 0..SIZES {
+                for few in 0..ENOUGH {
+                    all.leave(&mut cx.at, Free::Apart(frames), Some(1), Some((size, few)));
+                    let Some(place) = self.hidden_or_fail(cx) else {
+                        break;
+                    };
+                    places |= 1 << place
+                }
+            }
+        }
+        shared().out[1].store(places.count_ones().into(), Relaxed);
+        assert_eq!(
+            places.count_ones(),
+            places.trailing_ones(),
+            "a hidden thread has failed at these places: {places:b}"
+        );
+        all.give_back(&mut cx.at);
+        cx.end_thread(WELL)
+    }
+    /// If it fails, says at which place: how much it had got by then.
+    fn hidden_or_fail(&self, cx: &mut Cx<'_, Machine>) -> Option<u64> {
+        let got = || total(Count::PieceOut) + total(Count::FrameOut);
+        let before = got();
+        // Those that the hoard has are out too.
+        let stacks = || left(Count::StackOut, Count::StackBack);
+        let stacks_before = stacks();
+        match self.hidden_one(cx) {
+            Ok(hidden) => {
+                drop(hidden);
+                self.loses_its_hidden_one(cx);
+                // It gives all of it back a moment later, and the hoard wants it.
+                // If that was on this CPU, it does so at a drain point.
+                while stacks() > stacks_before {
+                    cx.breathe().expect("nobody ends it")
+                }
+                None
+            }
+            Err(NoFork::NoMemory) => {
+                nobody_is_hidden();
+                Some(got() - before)
+            }
+            Err(NoFork::Killed(_)) => unreachable!("nobody kills it"),
+        }
+    }
+    /// After 2,000 of them just as much is in use as after 100, and so as after 1,000.
+    fn has_many_hidden_ones(&self, cx: &mut Cx<'_, Machine>) {
+        let out = || {
+            [
+                left(Count::FrameOut, Count::FrameBack),
+                left(Count::PieceOut, Count::PieceBack),
+                left(Count::StackOut, Count::StackBack),
+            ]
+        };
+        let mut earlier = None;
+        for n in 1..=rounds() {
+            self.has_a_hidden_one(cx);
+            self.loses_its_hidden_one(cx);
+            round_done();
+            if n.is_multiple_of(100) {
+                cx.breathe().expect("nobody ends it");
+                // The last one's stack is on its way, and so is its record.
+                let other = 1 - Cpu::cpu().id.0;
+                spin_until(|| last_event(other) == Event::Idle as u32);
+                cx.breathe().expect("nobody ends it");
+                let now = out();
+                let before = *earlier.get_or_insert(now);
+                assert_eq!(now, before, "frames, pieces and stacks that are out")
+            }
+        }
+        cx.end_thread(WELL)
+    }
     fn sleeps(&self, cx: &mut Cx<'_, Machine>) {
         ARE_THERE.fetch_add(1, AcqRel);
         let killed = turn().wait(&mut cx.at, &cx.me, NOBODYS + 1, Until::default());
@@ -557,6 +802,84 @@ fn thread_pointer(extra: &mut <Cpu as Arch>::Extra) -> &mut u64 {
 fn thread_pointer(extra: &mut <Cpu as Arch>::Extra) -> &mut u64 {
     &mut extra.tpidr
 }
+/// The first of two threads that has its hidden one leaves the number of that here.
+static WANTED: AtomicU64 = AtomicU64::new(0);
+
+/// What a hidden thread of these rows does: it sleeps until somebody asks it for something.
+struct CrewHidden {
+    asked: Gate<Errands, ObjectL, Machine>,
+}
+#[derive(Default)]
+struct Errands {
+    /// Bare: a count of errands, and so is the next one.
+    asked: u32,
+    done: u32,
+    /// The next one goes on until a kill.
+    is_long: bool,
+}
+/// Who waits.
+#[derive(Clone, Copy, Debug)]
+enum For {
+    TheHiddenOne,
+    /// Until all is done.
+    TheProgram,
+}
+impl State for Errands {
+    type Shared = ();
+    type Want = For;
+    type Got = ();
+    const NAME: &'static str = "what a hidden thread is asked for";
+    fn ready(&self, _: &(), who: &For) -> bool {
+        let is_done = self.asked == self.done;
+        match who {
+            For::TheHiddenOne => !is_done,
+            For::TheProgram => is_done,
+        }
+    }
+    fn take(&mut self, _: &(), _: &For) {}
+}
+fn errands(of: &Thread<Machine>) -> &Gate<Errands, ObjectL, Machine> {
+    let role: &dyn Any = of.hidden_role().expect("it's hidden");
+    let role: &CrewHidden = role.downcast_ref().expect("these rows have made it");
+    &role.asked
+}
+impl Pooled for CrewHidden {
+    fn last(&mut self, _: &mut At<'_, Drain>) {}
+}
+impl HiddenRole<Machine> for CrewHidden {
+    fn lives(&self, cx: &mut Hidden<'_, Machine>) {
+        HIDDEN.fetch_add(1, AcqRel);
+        while (self.asked)
+            .wait(&mut cx.at, &cx.me, For::TheHiddenOne, Until::default())
+            .is_ok()
+        {
+            if self.asked.with(&mut cx.at, |errands, _| errands.is_long) {
+                turn().with(&mut cx.at, |turn, _| turn.0 = FIRST);
+                loop {
+                    let knows = cx.me.word().alive().is_err();
+                    if cx.breathe().is_err() {
+                        break;
+                    }
+                    assert!(!knows, "the hidden thread of a killed program goes on")
+                }
+                break;
+            }
+            let mut byte = [0];
+            #[expect(clippy::disallowed_methods, reason = "there is no program's call here")]
+            let begin = UserRange::new(UserVa::LOWEST.get(), 1).expect("the program's code");
+            let got = Transfer::new(&cx.space, begin).get(&mut cx.at, &cx.me, &Racy::of(&mut byte));
+            // Whoever is killed in there leaves without an answer.
+            if got.is_ok() {
+                let [first, ..] = toy!("toy_keeps") else {
+                    unreachable!("it isn't empty")
+                };
+                assert_eq!(byte[0], *first, "it has its program's memory");
+                self.asked.with(&mut cx.at, |errands, _| errands.done += 1)
+            }
+        }
+        HIDDEN.fetch_sub(1, AcqRel);
+    }
+}
 impl Pooled for CrewThread {
     fn last(&mut self, _: &mut At<'_, Drain>) {
         if self.does == Crews::IsNeverThere {
@@ -565,7 +888,7 @@ impl Pooled for CrewThread {
     }
 }
 impl ThreadRole<Machine> for CrewThread {
-    fn load(&self, cx: &mut Cx<'_, Machine>, _: &Launch<Machine>) -> Result<(), StartError> {
+    fn load(&self, cx: &mut Cx<'_, Machine>, _: &Bytes<Machine>) -> Result<(), StartError> {
         load_code(cx, toy!("toy_keeps"))
     }
     fn syscall(&self, cx: &mut Cx<'_, Machine>, _: u16) {
@@ -621,6 +944,35 @@ impl ThreadRole<Machine> for CrewThread {
             Crews::LeavesAtOnce => cx.end_thread(THREE),
             Crews::EndsAll => cx.end_process(SEVEN),
             Crews::IsNeverThere => panic!("a thread runs that nobody has committed"),
+            Crews::HasAHiddenOne | Crews::HasAHiddenOneAndIsKilledLate => {
+                self.has_a_hidden_one(cx);
+                cx.end_thread(THREE)
+            }
+            Crews::HasABusyHiddenOne => {
+                let hidden = self.hidden_one(cx).expect("memory for a hidden thread");
+                errands(&hidden).with(&mut cx.at, |errands, _| {
+                    errands.is_long = true;
+                    errands.asked = 1
+                });
+                self.sleeps(cx)
+            }
+            Crews::CountsThreads => {
+                // Those of earlier rounds go a moment after their processes.
+                let kernel = cx.kernel();
+                spin_until(|| kernel.threads_now() == 1);
+                self.has_a_hidden_one(cx);
+                let now = kernel.threads_now();
+                assert_eq!(now, 1, "so many threads have programs");
+                cx.end_thread(WELL)
+            }
+            Crews::ExecsWithAHiddenOne => self.execs_with_a_hidden_one(cx),
+            Crews::ForksWithAHiddenOne => self.forks_with_a_hidden_one(cx),
+            Crews::IsAChildWithAHiddenOne => self.is_a_child_with_a_hidden_one(cx),
+            Crews::BothWantAHiddenOne | Crews::WantsAHiddenOneToo => {
+                self.both_want_a_hidden_one(cx)
+            }
+            Crews::HasNoMemoryForAHiddenOne => self.has_no_memory_for_a_hidden_one(cx),
+            Crews::HasManyHiddenOnes => self.has_many_hidden_ones(cx),
         }
     }
     fn trouble(&self, _: &mut Cx<'_, Machine>, trouble: Trouble) {
@@ -632,7 +984,7 @@ impl ThreadRole<Machine> for CrewThread {
     fn ending(&self, exiting: &mut Exiting<'_, Machine>) {
         match self.does {
             Crews::Two | Crews::Second => self.says_farewell(),
-            Crews::IsKilledLate => {
+            Crews::IsKilledLate | Crews::HasAHiddenOneAndIsKilledLate => {
                 turn().with(&mut exiting.at(), |turn, _| turn.0 = FIRST);
                 while ARE_THERE.load(Acquire) == 0 {
                     spin_loop()
@@ -652,7 +1004,17 @@ impl ThreadRole<Machine> for CrewThread {
             | Crews::Computes
             | Crews::LeavesAtOnce
             | Crews::EndsAll
-            | Crews::IsNeverThere => {}
+            | Crews::IsNeverThere
+            | Crews::HasAHiddenOne
+            | Crews::HasABusyHiddenOne
+            | Crews::CountsThreads
+            | Crews::ExecsWithAHiddenOne
+            | Crews::ForksWithAHiddenOne
+            | Crews::IsAChildWithAHiddenOne
+            | Crews::BothWantAHiddenOne
+            | Crews::WantsAHiddenOneToo
+            | Crews::HasNoMemoryForAHiddenOne
+            | Crews::HasManyHiddenOnes => {}
         }
     }
 }

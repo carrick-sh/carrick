@@ -27,6 +27,12 @@ crate::mistakes! {
     StumblesNowhere => [
         "carrick-ladder memory_may_run_out_anywhere" says "again at Clone: it has no place where memory may run out",
         "carrick-ladder every_wait_may_take_a_while" says "has no place where a wait may take a while"];
+    /// Whatever a thread has taken since its errand began counts as taken for the page that it needs now.
+    APageBeginsWithItsErrand => [
+        "carrick-ladder a_handlers_frame_may_lack_either_page" says "things had come for a page"];
+    /// The next page that a thread needs begins with the unused frames of the one before it.
+    UnusedCountsForTheNextPage => [
+        "carrick-ladder an_unused_frame_counts_for_its_own_page" says "the second page alone"];
     /// The kernel never finds the places of a program again. So whoever tries them one after another tries only a launch's.
     OnlyLaunchesStumble => [
         "carrick-ladder memory_may_run_out_anywhere" says "again at Clone: it got there, and nothing has happened",
@@ -190,7 +196,7 @@ crate::mistakes! {
     /// A folder can be in itself, or in one that is in it. Whoever goes up from it never arrives.
     AnyFolderIsAbove => [
         "carrick-wire a_folder_is_in_one_before_it" says "is in folder",
-        "carrick-linux whatever_is_damaged_has_an_answer" says "never gets to the root"];
+        "carrick-pack whatever_is_damaged_has_an_answer" says "never gets to the root"];
     /// Whoever goes up arrives at a folder that nobody can name.
     AFolderNeedsNoName => ["carrick-wire a_folder_is_in_one_before_it" says "is called"];
     /// Every path begins at something that has no names in it.
@@ -200,7 +206,7 @@ crate::mistakes! {
     /// A program gets a name that is a path, and it may lead out of the folder.
     ANameMayHaveASlash => [
         "carrick-wire a_name_is_one_step" says "HasSlash",
-        "carrick-linux whatever_is_damaged_has_an_answer" says "a slash in a name"];
+        "carrick-pack whatever_is_damaged_has_an_answer" says "a slash in a name"];
     /// The head says how much text there is, and nobody asks whether that's right.
     AnyTextIsLongEnough => ["carrick-wire a_damaged_head_is_refused" says "word 8 "];
     /// An image is longer than all that a machine keeps for images, and nobody hears of it before it's mapped.

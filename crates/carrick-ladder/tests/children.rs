@@ -17,7 +17,7 @@ use carrick_ladder::{
     packed::ForCarrick,
     programs::{self, Case, TargetArch},
     rounds::{self, Cuts, Did, cut_of},
-    run::{launch, launch_case, launch_timed, status, watched},
+    run::{ANSWERS, beside_the_code, launch, launch_case, launch_timed, status, watched},
     times::MEMORY,
     toy::{InUse, WAS_APART},
 };
@@ -53,13 +53,15 @@ fn alone_for(limit: HangLimit, test: impl FnOnce() + Send + 'static) {
 }
 fn machine(cpus: u32, memory: u64) -> Machine {
     let kernel = System::from_kernel_file(KERNEL.clone());
-    let machine = Machine::builder(kernel).cpus(cpus).memory(memory);
+    let machine = Machine::builder(kernel)
+        .cpus(cpus)
+        .memory(beside_the_code(memory));
     watched(machine.start(LIMIT.time() / 2).expect("a machine"))
 }
 /// Nothing is left of its programs, or the kernel doesn't halt with `DONE`, and then this fails.
 #[track_caller]
 fn stop(machine: Machine) -> Counts {
-    let stopped = machine.shutdown_counted(Duration::ZERO);
+    let stopped = machine.shutdown_counted(Duration::ZERO, ANSWERS.time());
     let counts = stopped.expect("every CPU halts");
     tells_nobody_twice(&counts);
     counts
@@ -130,7 +132,7 @@ fn does_as(
                 let mut latest = Meetings::default();
                 latest.look(machine);
                 let (last, limit) = (latest.last_words(places), HANGS.time());
-                let (name, cpus) = (case.name, machine.give_up());
+                let (name, cpus) = (case.name, machine.give_up(ANSWERS.time()));
                 panic!("{name} hasn't ended after {limit:?}\n{last}{cpus}")
             }
             Err(RecvTimeoutError::Disconnected) => panic!("nobody waits for it any more"),
@@ -402,6 +404,7 @@ fn programs_that_only_need_children() {
 fn each_timed_program_runs() {
     alone(|| {
         let (mut others, mut with_threads) = (Vec::new(), Vec::new());
+        let mut with_events = Vec::new();
         for timed in programs::TIMED {
             if timed.ours().is_none() || timed.rounds.is_none() {
                 continue;
@@ -421,6 +424,10 @@ fn each_timed_program_runs() {
             let end = status(output.end);
             assert_eq!(end, RecordStatus::Exited(0), "{}", few.name);
             let says = String::from_utf8_lossy(&output.stdout.bytes);
+            if timed.events.is_some() {
+                assert_eq!(says, programs::Events::says(rounds), "{}", few.name);
+                with_events.push(few.name)
+            }
             match (timed.memory, timed.beside, timed.threads) {
                 (Some(memory), _, _) => {
                     assert_eq!(says, programs::forks_says(5, memory), "{}", few.name)
@@ -433,10 +440,21 @@ fn each_timed_program_runs() {
                     assert_eq!(says, want, "{}", few.name);
                     with_threads.push(few.name)
                 }
+                (None, None, None) if timed.events.is_some() => (),
                 (None, None, None) => others.push(few.name),
             }
             stop(machine);
         }
+        let want = [
+            "events-signals",
+            "events-set",
+            "events-timer",
+            "events-cpu-time",
+            "events-beside-work",
+            "events-beside-looks",
+            "events-long-beside-looks",
+        ];
+        assert_eq!(with_events, want);
         assert_eq!(others, ["forks", "pingpong", "rewrite", "starts"]);
         let want = [
             "contended",
@@ -581,7 +599,6 @@ fn bytes_alone_exact_counts() {
             Count::Reply,
             Count::Wake,
             Count::UnknownCall,
-            Count::HandlerMissed,
             Count::FrameUnused,
         ] {
             assert_eq!(diff(zero), 0, "{zero:?} must stay 0 per round");
@@ -753,11 +770,11 @@ fn thousand() {
     })
 }
 fn has_all_its_calls(counts: &Counts) {
-    assert_eq!(gaps(counts), [0, 0], "it asks for what nobody has written")
+    assert_eq!(gaps(counts), 0, "it asks for what nobody has written")
 }
-/// Calls that aren't written, and handlers that should have run.
-fn gaps(counts: &Counts) -> [u64; 2] {
-    [Count::UnknownCall, Count::HandlerMissed].map(|what| counts.kernel[what as usize])
+/// Calls that aren't written.
+fn gaps(counts: &Counts) -> u64 {
+    counts.kernel[Count::UnknownCall as usize]
 }
 
 /// Where the program has its calls. It says so itself.
@@ -887,7 +904,7 @@ fn programs_from_the_manuals() {
             for &cpus in counts_of_cpus {
                 let counts = as_on_linux_with(cpus, 128 << 20, case);
                 let (name, without) = (case.name, programs::does_without(case, host()));
-                assert_eq!(gaps(&counts), [without, 0], "what {name} does without")
+                assert_eq!(gaps(&counts), without, "what {name} does without")
             }
         }
     })
@@ -1125,7 +1142,7 @@ fn an_input_comes_through_a_named_pipe() {
                 output.expect("it runs")
             }
             Err(RecvTimeoutError::Timeout) => {
-                let cpus = machine.give_up();
+                let cpus = machine.give_up(ANSWERS.time());
                 let _ = waits.join();
                 panic!("{why} after {limit:?}\n{cpus}")
             }
@@ -1194,7 +1211,7 @@ fn an_input_comes_through_a_named_pipe() {
                     Ok(line) if line == "none 0" => break,
                     Ok(_) => {}
                     Err(_) => {
-                        let cpus = machine.give_up();
+                        let cpus = machine.give_up(ANSWERS.time());
                         panic!(
                             "reads_input didn't reach `none 0` before closing the named pipe\n{cpus}"
                         );
@@ -1221,7 +1238,7 @@ fn an_input_comes_through_a_named_pipe() {
                     }
                     Err(RecvTimeoutError::Disconnected) => break,
                     Err(RecvTimeoutError::Timeout) => {
-                        let cpus = machine.give_up();
+                        let cpus = machine.give_up(ANSWERS.time());
                         panic!(
                             "a program waiting on a named pipe didn't hear the named pipe's end after {WAIT:?}\n{cpus}"
                         );
@@ -1350,7 +1367,7 @@ fn a_terminal_where_nobody_types() {
         let machine = machine(2, 64 << 20);
         let killed = machine.run(reads(Stdin::Inherit)).expect("a launch");
         killed.loaded().expect("it starts");
-        killed.kill().expect("the kernel answers");
+        killed.kill(ANSWERS.time()).expect("the kernel answers");
         assert_eq!(killed.wait().expect("it runs").how, How::Killed);
         types.write_all(b"typed\n").expect("a terminal");
         let mut next = machine
@@ -1400,7 +1417,7 @@ fn an_input_that_never_comes() {
         for _ in 0..50 {
             let (running, writes) = reads_a_pipe(&machine);
             running.loaded().expect("it starts");
-            running.kill().expect("the kernel answers");
+            running.kill(ANSWERS.time()).expect("the kernel answers");
             let end = running.wait().expect("it runs");
             assert_eq!(end.how, How::Killed);
             nobody_reads(writes);
@@ -1482,12 +1499,17 @@ impl Parent {
         assert_eq!((end.how, end.code, rest), (How::Exited, 0, 256 << 10))
     }
 }
-/// Each way to end, for no children, for some, and for twice as many.
-const WAYS: [[[&str; 2]; 3]; 9] = [
+/// A way to end, for no children, for some, and for twice as many.
+type Way = [[&'static str; 2]; 3];
+/// For the children of a `fork`.
+const WAYS: [Way; 4] = [
     [["exit", "0"], ["exit", "1000"], ["exit", "2000"]],
     [["orphan", "0"], ["orphan", "1000"], ["orphan", "2000"]],
     [["exec", "0"], ["exec", "1000"], ["exec", "2000"]],
     [["kill", "0"], ["kill", "1000"], ["kill", "2000"]],
+];
+/// For those of a `clone`, which have their parent's memory, or for which it waits.
+const WAYS_OF_A_CLONE: [Way; 5] = [
     [
         ["beside-exit", "0"],
         ["beside-exit", "1000"],
@@ -1523,12 +1545,22 @@ const WAYS: [[[&str; 2]; 3]; 9] = [
 ///
 /// All of that is counted while the parents live. Once one has ended, whatever a child had left with it would have gone too,
 /// and nobody would see it.
+///
+/// The ways of a `clone` have a test of their own, and so a limit of their own. All nine together came near one on a slow arm64 machine.
 #[test]
 fn nothing_is_left_after_two_thousand_children() {
+    nothing_is_left_after(&WAYS)
+}
+/// The same for the children of a `clone`.
+#[test]
+fn nothing_is_left_after_two_thousand_clones() {
+    nothing_is_left_after(&WAYS_OF_A_CLONE)
+}
+fn nothing_is_left_after(ways: &'static [Way]) {
     alone(|| {
         for (cpus, way) in [1, 4]
             .into_iter()
-            .flat_map(|cpus| WAYS.iter().map(move |way| (cpus, way)))
+            .flat_map(|cpus| ways.iter().map(move |way| (cpus, way)))
         {
             let machine = machine(cpus, 64 << 20);
             let mut before = in_use(&machine);
@@ -1745,7 +1777,7 @@ fn another_container_ends_and_leaves_nothing() {
             ] {
                 let (a, input) = reads_much(&machine, how);
                 let want = if is_killed {
-                    a.kill().expect("the kernel answers");
+                    a.kill(ANSWERS.time()).expect("the kernel answers");
                     How::Killed
                 } else {
                     drop(input);
@@ -1899,7 +1931,7 @@ fn kernel_memory_comes_back() {
                     panic!("{why:?}: {pipes} pipes on {cpus} CPUs: {end:?} {count:?}")
                 }
                 assert_eq!(&said, b"taken\n");
-                running.kill().expect("it is still there");
+                running.kill(ANSWERS.time()).expect("it is still there");
                 assert_eq!(running.wait().expect("it ends").how, How::Killed);
                 let after = count(&machine);
                 let missing = before.free.saturating_sub(after.free);
@@ -1949,9 +1981,14 @@ struct Rounds {
     /// What the clock may change.
     cuts: Cuts,
 }
-/// So often is a CPU given to a thread, whatever `costs` does. That's three times for the kernel's own thread, which begins, hears
-/// `Launch`, and hears `Stop`, and once for the program, which begins. There are no other threads and no other commands.
-const TURNS_OF_A_LAUNCH: i64 = 4;
+/// So often is a CPU given to a thread, whatever `costs` does. That's three times for the kernel's first thread, which begins, hears
+/// `Launch`, and hears `Stop`, once for the one that picks who ends when memory runs out, which begins and then only waits, and once for the
+/// program, which begins. Nobody else has a turn, but for
+/// [the thread below](TURNS_FOR_THE_RESTS), and there are no other commands.
+const TURNS_OF_A_LAUNCH: i64 = 5;
+/// And so often to the kernel's thread for the `Rests` (`shown.rs`): once as the machine begins, and once as it stops, so that the thread can end.
+/// It has nothing to do with a launch, and between those two it sleeps, unless somebody has left it something.
+const TURNS_FOR_THE_RESTS: i64 = 2;
 impl Rounds {
     /// `shared` says what so many rounds have to copy, how many rights come back, and at how many pages two writers may meet: see [`Work`].
     ///
@@ -2057,7 +2094,7 @@ impl Rounds {
     /// many shows, for both.
     #[track_caller]
     fn cost_at_most(&self, name: &str, once: i64, most: i64) {
-        let once = TURNS_OF_A_LAUNCH + once;
+        let once = TURNS_OF_A_LAUNCH + TURNS_FOR_THE_RESTS + once;
         self.did_at_most(name, &[Count::Switch, Count::Wake], once, most)
     }
     /// The machine has done each of these so often at most in each round, and so much more outside of them. A cut may cost more, and a CPU is
@@ -2110,9 +2147,8 @@ impl Rounds {
 /// How often a CPU calls the host is exactly 0 on one CPU only. As a program starts and ends, two requests may go together, and on
 /// two CPUs that depends on who is faster. There [`tells_nobody_twice`] has the limit: a call needs a request, and no round makes
 /// one.
-const NEVER: [(Count, i64); 5] = [
+const NEVER: [(Count, i64); 4] = [
     (Count::UnknownCall, 0),
-    (Count::HandlerMissed, 0),
     (Count::FrameUnused, 0),
     (Count::Request, 0),
     (Count::Reply, 0),
@@ -2390,6 +2426,39 @@ fn a_pipe_costs_exactly_this() {
                     "{name}: Alarm={alarms} should stay well below Switch={switches}"
                 );
             }
+        }
+    })
+}
+/// The same if the other process waits for its byte at an epoll set. One of what is in there has something, and nobody asks the others: with 10 and
+/// with 1,000 it costs exactly the same.
+#[test]
+fn an_event_costs_exactly_this() {
+    let cost = [
+        // As for a pipe alone, and the other process also waits at the set: one more call, which copies one event out.
+        (Count::Call, 5),
+        (Count::Copy, 5),
+        (Count::FrameOut, 2),
+        (Count::FrameBack, 2),
+        (Count::Fault, 0),
+        (Count::Flush, 0),
+        (Count::RightBack, 0),
+        (Count::PageCopied, 0),
+        (Count::ListCopied, 0),
+        (Count::StackOut, 0),
+        (Count::StackBack, 0),
+    ];
+    const TURNS: Turns = Turns {
+        alone: 2,
+        // Whoever is woken at the set may find that the writer isn't quite done with the pipe, as at the pipe itself.
+        most: 2 * SLEEPS_FOR_A_BYTE,
+        once: 3,
+    };
+    alone(move || {
+        for (cpus, watched) in [(1, 10), (1, 1_000), (2, 10), (2, 1_000)] {
+            let rounds = Rounds::of(cpus, "epoll", &[watched], rounds::OF_A_PIPE, |_| ONE_FORK);
+            let name = format!("epoll with {watched} on {cpus} CPUs");
+            rounds.each_cost(&name, &cost);
+            rounds.on(cpus, &name, TURNS)
         }
     })
 }

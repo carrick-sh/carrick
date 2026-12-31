@@ -1,0 +1,40 @@
+{
+  "program": "sigunblockpending",
+  "arch": "aarch64",
+  "program_sha256": "6b0d44f8e1b274c7e02c4411f03d018a70881d6f1cecc8c6cc16a53e48c7c482",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 33,
+  "stdout_sha256": "5359eaa2c4454b6b4373ba9ae6fac5fdae13dad52a6232d73b2b09e55fccc90e",
+  "stdout": "sigunblockpending=OK one-of-each\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "18766ab5b056e46a2e4e9b138139a6e968c7b4c0a52de7ed5ac8c312b804d30c",
+    "noticed": [
+      25,
+      59,
+      63,
+      64,
+      73,
+      96,
+      130,
+      134,
+      135,
+      136,
+      222,
+      226
+    ],
+    "unnoticed": [
+      132
+    ]
+  }
+}

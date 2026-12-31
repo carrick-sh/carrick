@@ -29,6 +29,11 @@ pub const SIZES: usize = 7;
 /// More pieces than a launch or a fork needs of any size. If there were too few, a test could never take away the last ones that
 /// somebody asks for.
 pub const ENOUGH: usize = 32;
+static ZEROS: [u8; PAGE] = [0; PAGE];
+/// Whether its page begins with it, and has others too. As long as a hoard has that one, the page isn't whole, and stays with the heap.
+fn is_first<S: Sys>(piece: &Bytes<S>, size: usize) -> bool {
+    64 << size < PAGE && piece.as_ptr().addr().is_multiple_of(PAGE)
+}
 impl<S: Sys> Hoard<S> {
     /// Of a machine that has so many bytes.
     pub fn new(at: &mut At<'_, Top>, ram: u64) -> Hoard<S> {
@@ -53,6 +58,21 @@ impl<S: Sys> Hoard<S> {
         }
         all
     }
+    /// It gets enough pieces of each size. Otherwise it has only those that somebody before left spare, and gets the others while tries
+    /// fail. A program that doesn't make all tries itself has to begin with this: how many are spare then isn't always the same.
+    pub fn stocks_up(&mut self, at: &mut At<'_, Top>) {
+        for (size, pieces) in self.pieces.iter_mut().enumerate() {
+            while pieces.len() < ENOUGH {
+                let piece = Bytes::new(at, &ZEROS[..64 << size]).expect("room for a piece");
+                let to = if is_first(&piece, size) {
+                    &mut self.firsts
+                } else {
+                    &mut *pieces
+                };
+                to.push(piece).ok().expect("room")
+            }
+        }
+    }
     /// Takes all that there is, and then leaves just so much: these frames, these spare stacks, and enough pieces of
     /// all sizes but one. Without a number, the spare stacks stay where they
     /// are. Only a test in which some CPU is busy until [`give_back`](Hoard::give_back) may take them: the idle
@@ -64,7 +84,6 @@ impl<S: Sys> Hoard<S> {
         stacks: Option<usize>,
         short: Option<(usize, usize)>,
     ) {
-        static ZEROS: [u8; PAGE] = [0; PAGE];
         let memory = S::memory();
         self.take_frames(at);
         // Without a frame, nobody can make a new stack or a new piece.
@@ -82,7 +101,7 @@ impl<S: Sys> Hoard<S> {
             while left > 0
                 && let Some(piece) = pieces.pop()
             {
-                if 64 << size < PAGE && piece.as_ptr().addr().is_multiple_of(PAGE) {
+                if is_first(&piece, size) {
                     self.firsts.push(piece).ok().expect("room")
                 } else {
                     drop(piece);

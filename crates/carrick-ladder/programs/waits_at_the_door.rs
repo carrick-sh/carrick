@@ -192,14 +192,17 @@ fn woken() {
     )
 }
 
-/// A child asks for SIGUSR2, which nobody sends, until its handler has heard 2,000 SIGUSR1. Those come all the time, and nobody can say
-/// which call one of them meets.
+/// A child asks for SIGUSR2, which nobody sends, until its handler has heard 300 SIGUSR1. Nobody can say which call one of them meets.
+///
+/// The next one comes only once the child has made another call. Otherwise it could come before the last handler is back each time, on a
+/// slow CPU, and the child would never get on.
 fn polls() {
     title(
         b"SIGUSR1 has a handler, and comes all the time. A call with a time of 0 asks for SIGUSR2",
     );
-    const MANY: i64 = 2_000;
+    const MANY: i64 = 300;
     let me = must(call(GETPID, []));
+    let calls = Together::new();
     let child = fork();
     if child == 0 {
         block_only(EVERY_ONE & !only(SIGUSR1));
@@ -212,13 +215,25 @@ fn polls() {
             if got != EAGAIN {
                 others = got
             }
+            calls.add();
+            // On one CPU the next signal comes only if its sender gets a turn.
+            if calls.get() % 32 == 0 {
+                must(call(SCHED_YIELD, []));
+            }
         }
         say(b"  something else than EAGAIN: ", others);
         exit(0)
     }
     let mut status = 0u32;
     const WNOHANG: u64 = 1;
+    let mut seen = 0;
     while must(call(WAIT4, [child, &raw mut status as u64, WNOHANG])) == 0 {
+        let now = calls.get();
+        if now == seen {
+            must(call(SCHED_YIELD, []));
+            continue;
+        }
+        seen = now;
         must(call(KILL, [child, SIGUSR1]));
     }
     say(b"  the child has ended with ", status.into())

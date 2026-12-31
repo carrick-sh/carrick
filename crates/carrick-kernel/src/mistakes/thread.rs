@@ -5,7 +5,8 @@ carrick_wire::mistakes! {
         "carrick-ladder a_stop_before_a_child_has_a_thread"
             says "STACK: the threads don't have the stacks that are out",
         "carrick-kernel model::forks::ships::a_kill_of_the_parent"
-            says "what is out"];
+            says "what is out",
+        "carrick-ladder an_inside_launch_without_memory_leaves_nothing" says "a spare stack is still there"];
     /// A thread is made, and never comes into the run queue.
     NewThreadIsntQueued => [
         "carrick-ladder a_thread_is_whole_on_the_next_cpu"
@@ -54,17 +55,14 @@ carrick_wire::mistakes! {
     /// A program touches a page that its file doesn't have, and hears that nothing is mapped there.
     TheEndIsAFault => ["carrick-guest-linux memory::tests::behind_the_end_is_sigbus" says "2 1 Load(268447744)"];
     /// There is no memory for a program's page, and the program hears that it has made a mistake.
-    NoMemoryIsAFault => ["carrick-ladder no_memory_for_a_page_ends_the_program"
-        says "how: Faulted"];
+    NoMemoryIsAFault => ["carrick-ladder memory_may_run_out_anywhere"
+        says "again at Fault: nobody has said that this may come of it"];
     /// There is no memory for a page of one process, and every other in its container ends with it.
     NoMemoryEndsTheContainer => ["carrick-ladder memory_may_run_out_anywhere"
         says "again at Fault: nobody has said that this may come of it"];
     /// There is no memory for a program's page, and it goes on without a word. It comes back to that page at once, and finds some.
     NoMemoryEndsNobody => ["carrick-ladder memory_may_run_out_anywhere"
         says "again at Fault: nobody has said that this may come of it"];
-    /// Whoever ends for want of memory asks for some on its way out. It would stand in line behind those that wait for its end.
-    AnEndTakesMemory => ["carrick-ladder one_cpu_is_enough_for_an_end"
-        says "PAGE: a program that ends for want of memory asks for more"];
     /// Somebody else has ended the process first, and the kernel doesn't say that a want of memory came second.
     NobodySaysItCameSecond => ["carrick-ladder a_signal_may_come_before_the_end"
         says "nobody has said that this may come of it"];
@@ -148,8 +146,6 @@ carrick_wire::mistakes! {
         says "the waiter ran before the end was over"];
     /// A swap through the frame that comes too late says that it's done, so a leaving thread takes the lock for marked.
     ALostSwapSaysItsDone => ["carrick-kernel thread::tests::a_swap_that_comes_too_late_says_so" says "it says that it has swapped"];
-    /// A program that was refused memory hears so again before anybody looks whether the page is there.
-    ARefusedOneIsTurnedAway => ["carrick-ladder robust::a_refused_program_marks_what_is_there" says "a child without memory is killed, and the first one hears so"];
     /// A record that goes on in the next page is read only to the end of its first one.
     ARecordEndsWithItsPage => ["carrick-ladder robust::a_list_across_two_pages_takes_no_memory" says "a child without memory is killed, and the first one hears so"];
     /// A lock is marked through its page's frame, and nothing is written there.

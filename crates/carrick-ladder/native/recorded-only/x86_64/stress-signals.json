@@ -1,0 +1,29 @@
+{
+  "program": "stress",
+  "arch": "x86_64",
+  "program_sha256": "8c435c809753d8c205865e1a1aba593634018800bcf8b942a0140684171810ee",
+  "args": [
+    "1",
+    "40",
+    "4",
+    "S3"
+  ],
+  "brings": {
+    "stress": "8c435c809753d8c205865e1a1aba593634018800bcf8b942a0140684171810ee"
+  },
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 717,
+  "stdout_sha256": "ad012a2b94e84063f7ce55522ed480c33e8daf4e7502a22de4b406b1ec38ef9b",
+  "stdout": "groups: 1\nseed 1, round 0\nseed 1, round 1\nseed 1, round 2\nseed 1, round 3\nseed 1, round 4\nseed 1, round 5\nseed 1, round 6\nseed 1, round 7\nseed 1, round 8\nseed 1, round 9\nseed 1, round 10\nseed 1, round 11\nseed 1, round 12\nseed 1, round 13\nseed 1, round 14\nseed 1, round 15\nseed 1, round 16\nseed 1, round 17\nseed 1, round 18\nseed 1, round 19\nseed 1, round 20\nseed 1, round 21\nseed 1, round 22\nseed 1, round 23\nseed 1, round 24\nseed 1, round 25\nseed 1, round 26\nseed 1, round 27\nseed 1, round 28\nseed 1, round 29\nseed 1, round 30\nseed 1, round 31\nseed 1, round 32\nseed 1, round 33\nseed 1, round 34\nseed 1, round 35\nseed 1, round 36\nseed 1, round 37\nseed 1, round 38\nseed 1, round 39\nrounds, and each was as on Linux: 40\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": ""
+}

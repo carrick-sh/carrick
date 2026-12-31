@@ -5,12 +5,12 @@
 )]
 use crate::{
     Sys, TakeError,
-    frames::on_its_way,
+    frames::{Need, on_its_way},
     heap::Size,
     live::{Ends, Links, List, Live, Real, Way},
 };
 use carrick_arch::PAGE;
-use carrick_sync::{At, ChangeL, Drain, Errand, Hears, Keep, Locked, MayAllocate};
+use carrick_sync::{At, ChangeL, Drain, Errand, Keep, Locked, MayAllocate};
 use carrick_wire::{check, must, order, stop, wrong};
 use core::{
     alloc::Layout,
@@ -178,6 +178,24 @@ impl<T: ?Sized> Ref<T> {
         was_last
     }
 }
+impl<T: Pooled> Ref<T> {
+    /// One more count, for somebody who knows where the object is and has none. `None` if the last one has gone: then it ends, or is about to.
+    ///
+    /// # Safety
+    /// `at` is the value of an object of a [`Pool`], and that object's [`last`](Pooled::last) isn't over before this is.
+    pub unsafe fn if_it_lives(at: NonNull<T>) -> Option<Ref<T>> {
+        // SAFETY: the caller's: it is the value of an `Inner`.
+        let inner = unsafe { at.byte_sub(offset_of!(Inner<T>, value)) }.cast::<Inner<T>>();
+        // SAFETY: the caller's. Its memory is there until `last` is over.
+        let count = unsafe { &(*inner.as_ptr()).count };
+        one_more_if_any(count).then_some(Ref(inner))
+    }
+}
+/// Whoever had the last one has let go for good, so nobody may count it again.
+fn one_more_if_any(count: &AtomicUsize) -> bool {
+    let more = |n| (n != 0 || wrong!(WalkFindsTheDead)).then_some(n + 1);
+    count.fetch_update(Relaxed, Relaxed, more).is_ok()
+}
 impl<T: ?Sized> Drop for Ref<T> {
     fn drop(&mut self) {
         // SAFETY: it's being dropped.
@@ -254,7 +272,7 @@ impl Common {
                 let memory = S::memory();
                 Ok(memory
                     .heap
-                    .take(at, &memory.frames, size, Hears::EachKill)?
+                    .take(at, &memory.frames, size, Need::CanDoWithout)?
                     .into_raw())
             },
             give: |at, piece, size| {
@@ -302,6 +320,9 @@ struct Listed<T> {
     inner: Inner<T>,
 }
 impl<T: Pooled> Pool<T> {
+    /// How large a piece of the heap one of them has, in a pool [with a list](Pool::listed). That is a count of bytes, and all that it has in front of
+    /// it is in there.
+    pub const EACH_LISTED: usize = Self::size_with_links().bytes();
     /// It allocates nothing yet. Only [`live`](Pool::live) knows anything of its objects.
     pub const fn new<S: Sys>() -> Pool<T> {
         let size = const { Self::size::<Inner<T>>() };
@@ -368,9 +389,7 @@ impl<T: Pooled> Pool<T> {
         });
         let live = |links: NonNull<Links>| {
             // SAFETY: the object behind these links. It can't end while it is in the list, whose lock is held.
-            let count = unsafe { &(*links.add(1).cast::<Inner<T>>().as_ptr()).count };
-            let more = |n| (n != 0 || wrong!(WalkFindsTheDead)).then_some(n + 1);
-            count.fetch_update(Relaxed, Relaxed, more).is_ok()
+            one_more_if_any(unsafe { &(*links.add(1).cast::<Inner<T>>().as_ptr()).count })
         };
         let next = list.next(at, way, last, &live)?;
         // SAFETY: as above, and `live` has just counted this `Ref`.

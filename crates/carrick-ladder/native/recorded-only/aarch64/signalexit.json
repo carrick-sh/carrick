@@ -1,0 +1,41 @@
+{
+  "program": "signalexit",
+  "arch": "aarch64",
+  "program_sha256": "56782e98bdfd130b22a7e58a63fcb0cc93be964bc1a20533760695957913f278",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "82a048a5ce8a36b72f160408000b0dbd2aec9b8fe6b99f8ff531811a8f6fcf50",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 168,
+  "stdout_sha256": "0b2dd129db65b9b4bf3f2fb39c31ab485bb1cd66ee965576b8f138b61aa3ba96",
+  "stdout": "sigterm_wifsignaled=true\nsigterm_wtermsig_matches=true\nsigkill_wifsignaled=true\nsigkill_wtermsig_matches=true\nclean_exit_not_signalled=true\nclean_exit_status_zero=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "201fbf95977ecc497dbb8a78b785b4154b8eefd7e580d243791a83be03417ffe",
+    "noticed": [
+      64,
+      73,
+      129,
+      134,
+      220,
+      222,
+      226,
+      260
+    ],
+    "unnoticed": [
+      96,
+      101,
+      132,
+      135,
+      214,
+      215
+    ]
+  }
+}

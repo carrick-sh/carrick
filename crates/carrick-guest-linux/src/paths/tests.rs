@@ -1400,3 +1400,44 @@ fn a_gone_made_up_folder_refuses_every_walk() {
         },
     );
 }
+
+#[test]
+fn walk_way_records_too_long_without_failing() {
+    const DEEP: usize = 2050;
+    let folder = |depth: usize| format!("dd{}", "/d".repeat(depth - 1));
+    let mut tree: Tree = (1..=DEEP)
+        .map(|depth| (folder(depth), Is::Folder))
+        .collect();
+    // Depth 2046: folder path is 4093 bytes (4094 with NUL), so adding "/prog" crosses 4096 in build_way.
+    tree.insert(format!("{}/prog", folder(2046)), Is::File);
+    // Depth 2050: folder path itself exceeds 4096 in way_to.
+    tree.insert(format!("{}/prog", folder(DEEP)), Is::File);
+    in_the_kernel(
+        "paths::tests::walk_way_records_too_long_without_failing",
+        |by| {
+            let mounts = root_of(&tree, |_| 0o755);
+            let root = mounts.root();
+            let mut here = root.clone();
+            for depth in 1..=DEEP {
+                let name = if depth == 1 { "dd" } else { "d" };
+                here = by.below(&mounts, &here, name);
+                if depth != 2046 && depth != DEEP {
+                    continue;
+                }
+                let loc = Location {
+                    root: root.clone(),
+                    folder: here.clone(),
+                };
+                let rel = by.path("./prog");
+                let mut exe = None;
+                let got = walk_way(by, &mounts, loc, &rel, Last::Follow, &mut exe);
+                let found = got.expect("walk_way must succeed on >4096 byte path");
+                assert!(found.there.is_some(), "file at depth {depth} must be found");
+                assert!(
+                    matches!(exe, Some(crate::about::ExePath::TooLong)),
+                    "depth {depth} must record ExePath::TooLong"
+                );
+            }
+        },
+    );
+}

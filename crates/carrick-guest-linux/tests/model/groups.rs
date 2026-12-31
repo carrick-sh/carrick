@@ -101,7 +101,7 @@ fn a_signal_to_a_group<const SHIPS: bool>() {
         for number in 2..=2 + there {
             let pid = Pid::new(number).expect("a number");
             let got = its.waits(cx, Whom::One(pid), WaitOptions::from_arg(0).expect("none"));
-            let of_it = Got::Child(pid, Status::Signalled(Signal::SIGQUIT), used_by(pid));
+            let of_it = Got::Child(pid, Status::Signalled(Signal::SIGQUIT).into(), used_by(pid));
             assert_eq!(got, of_it, "how each of the group has ended")
         }
         leaves(cx, its)

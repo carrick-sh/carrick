@@ -4,12 +4,18 @@
 //! The memory is `carrick-mem`'s own. No program has a page, but in the one scenario that says so: [`have_pages`].
 use super::platform::{Loom, Seat, cpu, join, top};
 use crate::{
-    Add, CpuSet, Cx, Ground, Kernel, Owners, Process, Requests, Scheduler, ThisCpu, Thread,
-    ThreadId, drain_here, time::Times, trace::count,
+    Add, CpuSet, Cx, Ground, HowOften, Kernel, Owners, Process, Requests, Scheduler, Switches,
+    ThisCpu, Thread, ThreadId, Usage, Used, drain_here,
+    process::{Got, Want},
+    sched::Where,
+    time::Times,
+    trace::count,
 };
 use carrick_arch::*;
-use carrick_mem::{Memory, Note, Pocket, PocketSize, Ref, Sys};
-use carrick_sync::{Alerts, Apart, At, ChangeL, Current, Drain, Keep, MembersL, SpinLock, Word};
+use carrick_mem::{Memory, Pocket, PocketSize, Ref, Sys};
+use carrick_sync::{
+    Alerts, Apart, At, ChangeL, Current, Drain, Keep, MembersL, SpinLock, WhichWork, Word,
+};
 use carrick_wire::{Atomics, Count, Reply, Request, Seed, SlotId, SlotTable, TraceRing, WallClock};
 use loom::{
     sync::atomic::{AtomicBool as LoomBool, AtomicU32, fence},
@@ -85,6 +91,35 @@ std::thread_local! {
     static STACK_OF: RefCell<Vec<(*const Seat, KernelStack)>> = const { RefCell::new(Vec::new()) };
     /// Threads that have started, the oldest first, and the CPU that has started each. Each is a count on a [`Thread`].
     static STARTED: RefCell<VecDeque<(usize, NonNull<()>)>> = const { RefCell::new(VecDeque::new()) };
+    /// What every CPU's counter says. It goes on only when a scenario says so.
+    static NOW: Cell<Ticks> = const { Cell::new(Ticks(0)) };
+    /// So much every process has used, and all of it was its program's own time.
+    static WORKED: Cell<Ticks> = const { Cell::new(Ticks(0)) };
+}
+/// It's so late at least, on every CPU. A second is one tick.
+pub fn it_is(now: Ticks) {
+    NOW.set(NOW.get().max(now))
+}
+/// So much every process has used at least, and this CPU has looked how much this one has. Whoever waited for that is granted. No CPU looks by itself
+/// here: `bells.rs` has that.
+pub fn has_worked<const SHIPS: bool>(process: &Process<Loom<SHIPS>>, used: Ticks) {
+    WORKED.set(WORKED.get().max(used));
+    for of in [WhichWork::All, WhichWork::Program] {
+        let _next = process.bells.gate(of).has_used(&mut top(), used);
+    }
+}
+fn all_that_is_used() -> Usage {
+    Usage {
+        time: Used {
+            program: WORKED.get(),
+            kernel: Ticks(0),
+        },
+        faults: HowOften(0),
+        switches: Switches {
+            slept: HowOften(0),
+            gave_way: HowOften(0),
+        },
+    }
 }
 /// Simulated `CpuHead::pending` wake bit and thread handle per CPU for `Cpu::wake`.
 struct WakeLines {
@@ -115,12 +150,14 @@ impl WakeLines {
 }
 loom::thread_local! {
     static HERE: Cell<usize> = Cell::new(0);
+    /// What this CPU's alarm is set to. It never rings by itself: [`the_alarm_rings`].
+    static ALARM: Cell<Option<Ticks>> = Cell::new(None);
+    /// It has rung, and this CPU hasn't seen to it.
+    static HAS_RUNG: Cell<bool> = Cell::new(false);
     /// The thread that this CPU runs.
     static RUNS: Cell<Option<ThreadId>> = Cell::new(None);
     /// This CPU's thread, for whoever waits for memory. Null if the scenario doesn't say.
     static ME: Cell<*const ()> = Cell::new(null());
-    /// Its note, if it sees to a page fault. Then its program ends unless there is memory.
-    static NOTE: Cell<*const ()> = Cell::new(null());
     static ON_COUNT: Cell<Option<fn(Count)>> = Cell::new(None);
     static ON_PAUSE: Cell<Option<fn()>> = Cell::new(None);
     static ON_CLAIM: Cell<Option<fn()>> = Cell::new(None);
@@ -177,6 +214,8 @@ pub fn start_with<const SHIPS: bool>(frames: usize, kinds: Add<Loom<SHIPS>>) {
     STACK_OF.take();
     PAGES_OF.set([None; STACKS]);
     STARTED.take();
+    NOW.set(Ticks(0));
+    WORKED.set(Ticks(0));
     HAVE_PAGES.store(false, Relaxed);
     // SAFETY: the last order is over, and nobody uses its RAM any more.
     unsafe { RAM.at().write_bytes(0, USED.swap(0, Relaxed) * PAGE) };
@@ -198,16 +237,18 @@ pub fn start_with<const SHIPS: bool>(frames: usize, kinds: Add<Loom<SHIPS>>) {
             prepare,
             may_run: may_run::<SHIPS>,
             unused_stack,
-            give_way: |_| unreachable!("nobody here has a turn to give"),
+            give_way: |_, _| unreachable!("nobody here has a turn to give"),
             cpus: |_| CpuSet::only(CpuId(0)),
             inherits: |_, _, _| (),
             allowed: |_, _| CpuSet::only(CpuId(0)),
             restrict: |_, _, _| unreachable!("nobody is moved here"),
             restrict_me: |_, _| unreachable!("nobody is moved here"),
             leaves: |_, _, _| unreachable!("nobody is moved here"),
-            usage: |_, _| unreachable!("nobody here asks for the time"),
+            usage: |_, _| all_that_is_used(),
             usage_of: |_, _| unreachable!("nobody here asks for the time"),
             last_usage: |_, _| unreachable!("nobody here asks for the time"),
+            // No CPU looks by itself here: `has_worked`.
+            sets_goal: |_, _, _, _| (),
             usage_here: || unreachable!("nobody here asks for the time"),
             #[cfg(carrick_planted)]
             turns_for_nothing: |_, _| unreachable!("nobody here has a turn to give"),
@@ -217,7 +258,6 @@ pub fn start_with<const SHIPS: bool>(frames: usize, kinds: Add<Loom<SHIPS>>) {
             checks: None,
         }
     };
-    // Nobody here asks what time it is.
     let times = Times {
         hz: NonZeroU64::MIN,
         wall: WALL.all(),
@@ -296,10 +336,6 @@ fn sit_down<const SHIPS: bool>(cpu: usize) {
 pub fn runs<const SHIPS: bool>(me: Current<'static, Loom<SHIPS>>) {
     ME.with(|this| this.set(ptr::from_ref(me.word()).cast()))
 }
-/// It sees to a page fault from now on, and this is its note.
-pub fn faults<const SHIPS: bool>(note: &'static Note<Loom<SHIPS>>) {
-    NOTE.with(|this| this.set(ptr::from_ref(note).cast()))
-}
 /// Called on this CPU whenever `Sys::count` runs.
 pub fn on_count(f: Option<fn(Count)>) {
     ON_COUNT.with(|slot| slot.set(f))
@@ -338,9 +374,16 @@ pub fn register_wake() {
         let _ = slot.set(current());
     }
 }
+/// It's as late as this CPU's alarm is set to, and the alarm rings. It says when that is, or `None` if it isn't set.
+pub fn the_alarm_rings() -> Option<Ticks> {
+    let when = ALARM.with(Cell::take)?;
+    it_is(when);
+    HAS_RUNG.with(|rings| rings.set(true));
+    Some(when)
+}
 /// The real [`ThisCpu::catch_up`] on this CPU.
 pub fn catches_up<const SHIPS: bool>() {
-    ThisCpu::<Loom<SHIPS>>::mine().catch_up(&mut top().lend());
+    ThisCpu::<Loom<SHIPS>>::mine().catch_up(&mut top().lend(), Where::InTheKernel);
 }
 /// Parks this CPU until somebody wakes it (`Arch::idle`). The note of that stays, for [`catches_up`].
 pub fn idle_until_wake() {
@@ -397,7 +440,11 @@ pub fn has_come_to<S: Sys>(step: u32) {
 }
 /// This CPU does nothing before that.
 pub fn wait_for<const SHIPS: bool>(step: u32) {
-    while home::<Loom<SHIPS>>().step.load(Acquire) < step {
+    waits_until::<Loom<SHIPS>>(step)
+}
+/// The same, for a personality.
+pub fn waits_until<S: Sys>(step: u32) {
+    while home::<S>().step.load(Acquire) < step {
         park()
     }
 }
@@ -492,9 +539,22 @@ pub fn is_empty<const SHIPS: bool>(process: &Process<Loom<SHIPS>>) -> bool {
     let census = &process.container().census;
     census.try_now(&mut top(), &()).is_some()
 }
+/// How it has ended, once its last thread has left.
+pub fn has_closed<const SHIPS: bool>(process: &Process<Loom<SHIPS>>) -> Option<carrick_wire::End> {
+    match process.members.try_now(&mut top(), &Want::Closed)? {
+        Got::Closed(end) => Some(end),
+        Got::Sole(_) | Got::Loaded(_) => panic!("it asked for the end"),
+    }
+}
 /// Nobody has ended this thread.
 pub fn goes_on<const SHIPS: bool>(thread: &Thread<Loom<SHIPS>>) -> bool {
     thread.word().alive().is_ok()
+}
+/// A thread on its way out does nothing before it's told to look. It never looks again, so the alert is gone.
+pub fn waits_until_told<S: Sys>(thread: &Thread<S>) {
+    while thread.word().take_attention() == Alerts::NONE {
+        yield_now()
+    }
 }
 /// Whether this thread has something to look for. It has not from now on.
 pub fn takes_attention<const SHIPS: bool>(thread: &Thread<Loom<SHIPS>>) -> bool {
@@ -525,21 +585,34 @@ pub fn nothing_is_left<const SHIPS: bool>() {
     let check = unsafe { home.memory.check(&mut top().lend()) };
     assert_eq!(check, Ok(()), "what memory says");
 }
+std::thread_local! {
+    /// Loom runs all its threads on one, so this is the whole machine's.
+    static STEPS: Cell<u64> = const { Cell::new(0) };
+}
+/// How many steps through lists all CPUs have made in all orders until now.
+pub fn steps() -> u64 {
+    STEPS.get()
+}
+/// How many pieces of the heap, frames and stacks somebody has taken in this order. Some may be back.
+pub fn taken() -> [u64; 3] {
+    [Count::PieceOut, Count::FrameOut, Count::StackOut].map(all)
+}
 /// How many pieces of the heap, frames and stacks somebody has.
 fn out() -> [u64; 3] {
-    let all = |what: Count| -> u64 {
-        let one = |cpu| {
-            // SAFETY: inside `RINGS`, and all its uses are atomic.
-            let ring = unsafe { RINGS.at().cast::<TraceRing>().add(cpu).as_ref() };
-            ring.counts[what as usize].load(Relaxed)
-        };
-        (0..CPUS).map(one).sum()
-    };
     [
         all(Count::PieceOut).wrapping_sub(all(Count::PieceBack)),
         all(Count::FrameOut).wrapping_sub(all(Count::FrameBack)),
         all(Count::StackOut).wrapping_sub(all(Count::StackBack)),
     ]
+}
+/// How often that has happened in this order, on all CPUs together.
+fn all(what: Count) -> u64 {
+    let one = |cpu| {
+        // SAFETY: inside `RINGS`, and all its uses are atomic.
+        let ring = unsafe { RINGS.at().cast::<TraceRing>().add(cpu).as_ref() };
+        ring.counts[what as usize].load(Relaxed)
+    };
+    (0..CPUS).map(one).sum()
 }
 
 fn prepare(seat: &Seat, stack: KernelStack) {
@@ -573,6 +646,9 @@ impl<const SHIPS: bool> Sys for Loom<SHIPS> {
     fn memory() -> &'static Memory<Self> {
         &home().memory
     }
+    fn step() {
+        STEPS.set(STEPS.get() + 1)
+    }
     fn count(what: Count) {
         count::<Self>(what);
         if let Some(f) = ON_COUNT.with(Cell::get) {
@@ -586,14 +662,11 @@ impl<const SHIPS: bool> Sys for Loom<SHIPS> {
             f();
         }
     }
-    fn with_me<R>(f: impl FnOnce(&Current<'_, Self>, Option<&Note<Self>>) -> R) -> Option<R> {
+    fn with_me<R>(f: impl FnOnce(&Current<'_, Self>) -> R) -> Option<R> {
         let me = ME.with(Cell::get).cast::<Word<Self>>();
         // SAFETY: `runs` got it from this CPU's thread, for ever, and of this order's type.
         let me = unsafe { Current::new(me.as_ref()?) };
-        // SAFETY: as above, from `faults`.
-        Some(f(&me, unsafe {
-            NOTE.with(Cell::get).cast::<Note<Self>>().as_ref()
-        }))
+        Some(f(&me))
     }
     fn before_claim() {
         home::<Self>()
@@ -623,9 +696,13 @@ impl<const SHIPS: bool> Sys for Loom<SHIPS> {
     /// Of loom's own, so it tries what may come in between.
     fn take_pending() -> u32 {
         let wakes = WAKES.with_borrow(|w| w.clone()).expect("WAKES initialized");
-        wakes.pending[HERE.with(Cell::get)]
+        let woken: u32 = wakes.pending[HERE.with(Cell::get)]
             .swap(false, SeqCst)
-            .into()
+            .into();
+        match HAS_RUNG.with(|rings| rings.replace(false)) {
+            true => woken | CpuHead::ALARM,
+            false => woken,
+        }
     }
     fn pocket_size() -> PocketSize {
         home::<Self>().pocket.get()
@@ -656,6 +733,9 @@ impl UserRegs for Regs {
     }
     fn call_words(&self) -> (u64, [u64; 6]) {
         (0, [0; 6])
+    }
+    fn mark(&self) -> Mark {
+        Mark::of(&[])
     }
 }
 /// The frame's number is behind [`Pte::BITS`], and what kind of entry it is in the lowest of those. No program here runs any code.
@@ -709,8 +789,8 @@ unsafe impl Arch for Cpu {
     type Pte = Pte;
     type Root = ();
     type Flush = Nobody;
-    fn enter_user(_: &mut Regs) -> Trap {
-        Trap::Syscall { imm: 0 }
+    fn enter_user(_: &mut Regs) -> Left {
+        Left::without_a_fault(Trap::Syscall { imm: 0 })
     }
     fn save_extra(_: &mut ()) {}
     fn load_extra(_: &()) {}
@@ -776,11 +856,12 @@ unsafe impl Arch for Cpu {
         // SAFETY: inside `RAM`.
         unsafe { RAM.at().add(number * PAGE) }
     }
-    unsafe fn read_user(_: *mut u8, _: UserVa, _: usize) -> usize {
-        unreachable!("{NOT_HERE}")
+    /// This CPU has no entry for any page, so it refuses the first byte. The kernel then copies through the page's own frame.
+    unsafe fn read_user(_: *mut u8, _: UserVa, len: usize) -> usize {
+        len
     }
-    unsafe fn write_user(_: UserVa, _: *const u8, _: usize) -> usize {
-        unreachable!("{NOT_HERE}")
+    unsafe fn write_user(_: UserVa, _: *const u8, len: usize) -> usize {
+        len
     }
     unsafe fn write_user_bytes(_: UserVa, _: &[u8]) -> usize {
         unreachable!("{NOT_HERE}")
@@ -792,10 +873,10 @@ unsafe impl Arch for Cpu {
         &HEADS[HERE.with(Cell::get)]
     }
     fn now() -> Ticks {
-        Ticks(0)
+        NOW.get()
     }
-    fn alarm(_: Option<Ticks>) {
-        unreachable!("nobody waits for a time here")
+    fn alarm(when: Option<Ticks>) {
+        ALARM.with(|alarm| alarm.set(when))
     }
     fn idle() {
         unreachable!("a CPU stops when it has nothing to do")

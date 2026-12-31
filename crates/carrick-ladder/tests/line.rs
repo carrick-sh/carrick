@@ -15,7 +15,7 @@ use carrick_bare::{HangLimit, build_kernel, step};
 use carrick_elf::{Elf, Segment, SegmentKind};
 use carrick_ladder::{
     programs::{TOY as PROGRAMS, TargetArch, committed_bytes},
-    run::{until, watched, within},
+    run::{ANSWERS, until, watched, within},
     toy::{AGAIN, MAX_CODE, TOY, TOY_WITH_A_CLOCK},
 };
 use carrick_linux::{About, Contents, Gid, Image, Mode, Packer, TreePath, Uid, WallTime};
@@ -106,7 +106,7 @@ const KILLED: End = End {
 /// Nothing is left of its programs, or the kernel doesn't halt with `DONE`, and then this fails.
 fn stop(machine: Machine) -> Counts {
     machine
-        .shutdown_counted(Duration::ZERO)
+        .shutdown_counted(Duration::ZERO, ANSWERS.time())
         .expect("both CPUs halt")
 }
 /// How many frames, pieces of the heap and kernel stacks are still out in the end.
@@ -298,7 +298,7 @@ fn an_image_comes_while_programs_run() {
             let output = running.expect("a launch").wait_with_output();
             is(&output.expect("it ends").stdout.bytes, text.as_bytes());
         }
-        computes.kill().expect("the kernel hears it");
+        computes.kill(ANSWERS.time()).expect("the kernel hears it");
         assert_eq!(computes.wait().expect("it was running"), KILLED);
         assert_eq!(left(&stop(machine)), NOTHING);
     })
@@ -445,7 +445,7 @@ fn a_closed_host_end_is_an_error_and_no_hang() {
         drop(running);
         // Longer than the test has. At the end of this time the kernel kills the program, and nobody would see that it hangs.
         let counts = machine
-            .shutdown_counted(LIMIT.time() * 100)
+            .shutdown_counted(LIMIT.time() * 100, ANSWERS.time())
             .expect("both CPUs halt");
         assert_eq!(left(&counts), NOTHING);
     })
@@ -480,7 +480,7 @@ fn a_kill_ends_any_program() {
             let all = busy(&machine);
             let late = machine.run(program("toy_hello")).expect("a launch");
             for running in all.iter().chain([&late]) {
-                running.kill().expect("the kernel hears it");
+                running.kill(ANSWERS.time()).expect("the kernel hears it");
             }
             for running in all {
                 let output = running.wait_with_output().expect("it was running");
@@ -588,7 +588,7 @@ fn kill_then_wait_with_unread_output() {
             let machine = machine();
             let (running, mut reader) = full(&machine, "toy_endless");
             has_more_than_fits(&machine, &reader);
-            running.kill().expect("the kernel hears it");
+            running.kill(ANSWERS.time()).expect("the kernel hears it");
             assert_eq!(running.wait().expect("it was running"), KILLED);
             let output = running.wait_with_output().expect("it was running");
             assert!(output.stdout.cut, "nobody says that it is cut");
@@ -649,7 +649,7 @@ fn a_kill_beside_a_reader() {
                 got
             });
             is_reading.recv().expect("it gets there");
-            running.kill().expect("the kernel hears it");
+            running.kill(ANSWERS.time()).expect("the kernel hears it");
             if stands_still {
                 running.wait().expect("it was running");
             }
@@ -742,12 +742,14 @@ fn whoever_gives_up_hears_how_it_stood() {
         )]
         thread::sleep(time);
         let mut all = Vec::new();
-        machine.watched().gives_up(|said| all.push(said));
+        machine
+            .watched()
+            .gives_up(ANSWERS.time(), |said| all.push(said));
         let Ok([stood, cpus]) = <[_; 2]>::try_from(all) else {
             panic!("it says two things")
         };
         let times = time..begin.elapsed();
-        let wreck = machine.give_up().to_string();
+        let wreck = machine.give_up(ANSWERS.time()).to_string();
         Heard {
             stood,
             cpus,
@@ -837,12 +839,19 @@ fn whoever_gives_up_hears_how_it_stood() {
 fn a_kill_for_a_program_that_is_over() {
     alone(|| {
         let machine = machine();
-        let running = machine.run(program("toy_hello")).expect("a launch");
-        assert_eq!(running.wait().expect("it ends"), EXITED);
-        running.kill().expect("it's over already");
+        // One for each. The board remembers a kill, so a second one for the same program says nothing new.
+        let [first, second] = [(); 2].map(|()| {
+            let running = machine.run(program("toy_hello")).expect("a launch");
+            assert_eq!(running.wait().expect("it ends"), EXITED);
+            running
+        });
+        first.kill(ANSWERS.time()).expect("it's over already");
         assert_eq!(left(&stop(machine)), NOTHING);
-        running.kill().expect("it's over already");
-        assert_eq!(running.wait().expect("it has ended"), EXITED);
+        // There is no kernel any more that could answer.
+        second.kill(ANSWERS.time()).expect("it's over already");
+        for running in [first, second] {
+            assert_eq!(running.wait().expect("it has ended"), EXITED);
+        }
     })
 }
 /// The machine is to stop once its program has ended, and that never does.
@@ -854,14 +863,16 @@ fn a_kill_ends_the_grace() {
         // Or the kill may come first on a busy machine, and then it never started.
         running.loaded().expect("it has loaded");
         let other = machine.clone();
-        let stops = thread::spawn(|| machine.shutdown_counted(LIMIT.time() * 100));
+        let stops = thread::spawn(|| machine.shutdown_counted(LIMIT.time() * 100, ANSWERS.time()));
         // The kernel never sees this one, but the machine says when it takes no more.
         let too_long = || LaunchSpec::new(TOY, vec![0; 1 << 20]);
         until(&other, within(LIMIT.time() / 2), || {
             matches!(other.run(too_long()), Err(Error::Stopped))
         })
         .expect("it takes no more");
-        running.kill().expect("it can still be killed");
+        running
+            .kill(ANSWERS.time())
+            .expect("it can still be killed");
         let counts = stops.join().expect("no panic").expect("both CPUs halt");
         assert_eq!(left(&counts), NOTHING);
         assert_eq!(running.wait().expect("it has loaded"), KILLED);
@@ -960,7 +971,7 @@ fn a_storm_on_more_cpus_than_the_host_has() {
         storm(|which, n| in_a_storm(&machine, which, n));
         // Whoever has lost its reader may still run, and has to end by itself.
         let counts = machine
-            .shutdown_counted(LIMIT.time() * 100)
+            .shutdown_counted(LIMIT.time() * 100, ANSWERS.time())
             .expect("every CPU halts");
         assert_eq!(left(&counts), NOTHING);
     })
@@ -1017,9 +1028,8 @@ fn in_a_storm(machine: &Machine, which: usize, n: usize) -> bool {
         output => output.expect("it ends"),
     };
     let (end, bytes) = (output.end, output.stdout.bytes);
-    // Or it began, and there was nothing left at the first touch of a page. Then it hasn't run either. Only this one
-    // touches new pages once it has loaded.
-    if which == 1 && end.how == How::OutOfMemory {
+    // Or it was the largest one as somebody touched a page and nothing was left. Then it hasn't run to its end either.
+    if end.how == How::OutOfMemory {
         return false;
     }
     match which {
@@ -1212,7 +1222,7 @@ fn a_failed_start_doesnt_stand_in_line_behind_other_streams() {
                 .expect("launch waiting")
         });
         says_hello(&machine);
-        killed.kill().expect("kill waiting");
+        killed.kill(ANSWERS.time()).expect("kill waiting");
         let got = killed.wait();
         assert!(
             matches!(got, Err(Error::NotStarted(StartError::Killed))),
@@ -1252,7 +1262,7 @@ fn a_program_runs_beside_five_spinners_on_two_cpus() {
             says_hello(&machine);
         }
         for s in spinners {
-            s.kill().expect("the kernel hears it");
+            s.kill(ANSWERS.time()).expect("the kernel hears it");
             assert_eq!(s.wait().expect("it was running"), KILLED);
         }
         assert_eq!(left(&stop(machine)), NOTHING);

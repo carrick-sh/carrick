@@ -15,12 +15,45 @@ pub struct Tally<S: Sys> {
     walk: S::U64,
     /// What that walk has found of this container so far. Only the walk itself writes to these two.
     sum: S::U64,
+    /// So many small things it has of which a container may have only so many.
+    ones: S::U64,
+}
+/// One of them. It counts until it goes.
+pub struct OneOf<S: Sys>(Ref<Tally<S>>);
+impl<S: Sys> Drop for OneOf<S> {
+    fn drop(&mut self) {
+        if !wrong!(OneOfThemStaysCounted) {
+            self.0.ones.sub(1, Relaxed);
+        }
+    }
 }
 impl<S: Sys> Tally<S> {
+    /// `None` if the container has `most` of them already. Two CPUs never get the last one both.
+    ///
+    /// Bare: a count of whatever they are.
+    pub fn one_more(this: &Ref<Self>, most: usize) -> Option<OneOf<S>> {
+        let mut now = this.ones.load(Relaxed);
+        while index(now) < most {
+            if wrong!(TwoGetTheLastOne) {
+                this.ones.add(1, Relaxed);
+                return Some(OneOf(this.clone()));
+            }
+            match this.ones.cas(now, now.wrapping_add(1), Relaxed, Relaxed) {
+                Ok(_) => return Some(OneOf(this.clone())),
+                Err(newer) => now = newer,
+            }
+        }
+        None
+    }
     pub fn new<H: MayAllocate>(at: &mut At<'_, H>) -> Result<Ref<Tally<S>>, TakeError> {
         let none_yet = Nr::new::<S>();
-        let [held, walk, sum] = [0, none_yet.0, 0].map(S::U64::new);
-        let tally = Tally { held, walk, sum };
+        let [held, walk, sum, ones] = [0, none_yet.0, 0, 0].map(S::U64::new);
+        let tally = Tally {
+            held,
+            walk,
+            sum,
+            ones,
+        };
         Ref::new(at, &S::memory().tallies, tally)
     }
     /// How many frames are held beside the memories. It may be old as soon as this has answered.
@@ -29,23 +62,25 @@ impl<S: Sys> Tally<S> {
     }
 }
 
-/// How many frames are held for each container: its programs' memories with their page tables, its threads' stacks, and what its pipes
-/// hold. **One walk over all memories finds that for all containers.**
+/// How many frames are held for each container: its programs' memories with their page tables, its shared memory, its threads' stacks, and
+/// what its pipes hold. **One walk over all memories finds that for all containers.**
 ///
-/// A page counts in each memory whose [lists name it](crate::Space::holds). So one that a fork has left with two programs counts twice until one of
-/// them lets go of it, and shared memory counts for each that has touched it, but not at all once nobody has it mapped. So the sum may be
-/// larger than what would come back if all of a container's programs ended, and it isn't a size to charge anybody for.
+/// A page counts in each memory whose lists name it. So one that a fork has left with two programs counts twice until one of them lets go of
+/// it. Shared memory [counts once](crate::MemObject::zeros), as long as it's there, whoever has touched it. So the sum may be larger than what
+/// would come back if all of a container's programs ended, and it isn't a size to charge anybody for.
 ///
-/// **It may also be smaller, in two ways.** A page that is held and that no list names is in no sum. That has to be counted before anybody
-/// chooses by the sum. And the walk isn't one moment, as below. The small records in the kernel's heap don't count either.
+/// **This tells which container uses the most.** How large one memory is beside the others of its container is
+/// [another number](crate::Space::holds), which has shared memory in it. Those of all its memories aren't this sum.
 ///
-/// **Each memory is met exactly once, whoever has it.** It counts for the container that it was [made for](crate::Space::new_for), and all programs
+/// It may also be smaller, because the walk isn't one moment, as below. The small records in the kernel's heap don't count.
+///
+/// **Each memory is met at most once, whoever has it.** It counts for the container that it was [made for](crate::Space::new_for), and all programs
 /// that ever share it are in that one: a fork hands that on, and an `execve` makes a new memory for the same container. The walk goes from
 /// the newest one to the oldest, so it meets none that was made after it began, and comes to an end.
 ///
 /// **Nobody stands still meanwhile.** Each memory says what it held as it was asked. What a program touches after that isn't in the sum, and
-/// neither is a memory that was made after the walk began. If a program forks and ends while the walk is under way, the sum may have neither
-/// its memory nor its child's.
+/// neither is a memory that was made after the walk began. Whoever chooses by the sums walks again if a memory has lost its last program
+/// meanwhile ([`who_ends`](crate::Memory::who_ends)).
 ///
 /// There is one walk at a time, because each container has one place for its sum.
 pub struct Walk<S: Sys> {
@@ -80,6 +115,9 @@ impl<S: Sys> Walk<S> {
         }
     }
     /// Asks one more memory. False if there is none, and then the walk is over.
+    ///
+    /// The one that it asked before may have ended, and then this let go of it last. So its frames may be on this CPU's list, and whoever
+    /// walks gives them back before it waits for anybody.
     pub fn goes_on(&mut self, at: &mut At<'_, Drain>) -> bool {
         let spaces = &S::memory().spaces;
         let last = match &self.next {
@@ -97,7 +135,7 @@ impl<S: Sys> Walk<S> {
             return false;
         };
         if let Some(tally) = space.is_for() {
-            self.meets(tally, space.holds())
+            self.meets(tally, space.holds_unshared())
         }
         self.next = if wrong!(OnlyTheNewestIsAsked) {
             Next::Nobody
@@ -141,6 +179,10 @@ impl<S: Sys> Pooled for Tally<S> {
         check(
             self.held() == Pages(0),
             "a container's frames are held by nobody",
+        );
+        check(
+            self.ones.load(Relaxed) == 0,
+            "a container has gone, and something still counts for it",
         )
     }
 }

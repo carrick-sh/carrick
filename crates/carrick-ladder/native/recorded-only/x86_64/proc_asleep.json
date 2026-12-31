@@ -1,0 +1,41 @@
+{
+  "program": "proc_asleep",
+  "arch": "x86_64",
+  "program_sha256": "facd95066707916d6cadf53ac976d2a1590dc7399ce39b104d0c43f362b8e14b",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 627,
+  "stdout_sha256": "6dd5d64c2be79e10417fa31dde68ab934c639d9f4ef63c32eb33bd5edbe0a89a",
+  "stdout": "a parent waits for its vfork\n  its child looks\n    stat says D 1\n    status says D (disk sleep) 1\n  it has a signal with a handler\n    stat says D 1\n    status says D (disk sleep) 1\n    so many has it heard 0\n  so many has it heard 1\na child sleeps in a call that a signal ends\n  read\n    stat says S 1\n    status says S (sleeping) 1\n    stopped: stat says T 1\n    status says T (stopped) 1\n  futex\n    stat says S 1\n    status says S (sleeping) 1\n    stopped: stat says T 1\n    status says T (stopped) 1\n  rt_sigsuspend\n    stat says S 1\n    status says S (sleeping) 1\n    stopped: stat says T 1\n    status says T (stopped) 1\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "61f209af81604a6998c70bdc63dd897611f6545cf9148be498cc940258a1e187",
+    "noticed": [
+      0,
+      1,
+      3,
+      9,
+      13,
+      14,
+      24,
+      39,
+      56,
+      61,
+      62,
+      130,
+      202,
+      257,
+      293
+    ],
+    "unnoticed": []
+  }
+}

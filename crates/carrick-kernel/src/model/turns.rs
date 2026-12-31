@@ -5,7 +5,7 @@
 //! of the queue the rules about that are checked: [`RunQueue::check_nobody_is_left`] and [`RunQueue::check_its_wait`].
 //!
 //! **What it can't see:** how long a slice is, and what a CPU does between two looks at the queue. An alarm that is set always rings.
-use crate::sched::{Joins, PutAction, Question, Rest, RunQueue, Seat, Wakes};
+use crate::sched::{Arrival, Goes, Joins, PutAction, Question, Rest, RunQueue, Seat, Wakes};
 use carrick_wire::CpuId;
 use loom::{
     sync::{
@@ -42,6 +42,8 @@ carrick_model::scenarios! {
     a_cpu_runs_out_of_work_beside_a_debt = idle_beside_debt, Some(1);
     the_owed_one_is_moved = owed_is_moved, Some(1);
     the_owed_one_may_run_on_two_of_three = owed_for_two_of_three, Some(1);
+    an_arrival_beside_a_turn_that_has_just_begun = arrival_beside_a_new_turn, Some(2);
+    a_kill_beside_a_turn_that_has_just_begun = kill_beside_a_new_turn, Some(1);
 }
 
 const BOTH: u64 = 0b11;
@@ -56,6 +58,8 @@ enum Until {
     Moved,
     /// So many programs have had a turn.
     HadATurn(usize),
+    /// The same, and it gets on in each turn only once an alarm has rung: `turn.rs`.
+    GetsOnLate(usize),
     /// It runs once and never gives way before ending (checks that a late interrupt doesn't end its turn).
     NoSpuriousYield,
     /// First it wakes the next `who` programs of the list, in one call, and then `HadATurn`.
@@ -188,7 +192,7 @@ impl<const CPUS: usize> Machine<CPUS> {
         }
         // The arrivals above have interrupted a CPU, and it has looked since.
         for (id, n) in running.iter().enumerate() {
-            assert!(self.looks(*n, id) == Look::Stays { alarm: false })
+            assert!(self.looks(*n, id, Arrival::MayEndIt) == Look::Stays { alarm: false })
         }
         let enough = Some(self.programs.len());
         self.memory.lock().unwrap().enough = enough.filter(|_| calls.is_none());
@@ -306,26 +310,39 @@ impl<const CPUS: usize> Machine<CPUS> {
         before
     }
     /// The last look before the program. Says whether it leaves, or whether its CPU sets an alarm.
-    fn looks(&self, n: usize, id: usize) -> Look {
+    fn looks(&self, n: usize, id: usize, arrival: Arrival) -> Look {
         let seat = &self.programs[n].seat;
         let cpu = CpuId(id as u32);
         let pays = self.hold(|queue| {
             let may_stay = queue.may_run_on(seat, cpu) && !queue.others_wait_for(cpu);
+            if arrival == Arrival::HasToWait
+                && let Goes::StaysForNow(pays) = queue.goes(cpu, seat, arrival)
+            {
+                assert!(
+                    !queue.a_prompt_one_is_first(cpu),
+                    "a killed thread waits for somebody else's turn"
+                );
+                assert!(
+                    queue.needs_alarm(cpu),
+                    "a thread waits, and nobody comes for it"
+                );
+                return Some((pays, true));
+            }
             let pays = queue.leaves(cpu, seat);
             assert!(
                 pays.is_some() || !may_stay,
                 "a program leaves its CPU for the one that it has woken"
             );
-            pays
+            pays.map(|pays| (pays, false))
         });
         match pays {
             None => Look::Leaves,
-            Some(PutAction::Wake(other)) => {
+            Some((PutAction::Wake(other), waits)) => {
                 self.wake(other);
-                Look::Stays { alarm: false }
+                Look::Stays { alarm: waits }
             }
-            Some(pays) => Look::Stays {
-                alarm: pays == PutAction::ArmOwnSlice,
+            Some((pays, waits)) => Look::Stays {
+                alarm: waits || pays == PutAction::ArmOwnSlice,
             },
         }
     }
@@ -441,11 +458,18 @@ impl<const CPUS: usize> Machine<CPUS> {
                 self.memory_changed();
                 return false;
             }
-            Until::Moved | Until::HadATurn(_) | Until::NoSpuriousYield | Until::HasWoken { .. } => {
-                Before::default()
-            }
+            Until::Moved
+            | Until::HadATurn(_)
+            | Until::GetsOnLate(_)
+            | Until::NoSpuriousYield
+            | Until::HasWoken { .. } => Before::default(),
         };
         alarm |= set;
+        let mut arrival = if matches!(program.until, Until::GetsOnLate(_)) {
+            Arrival::HasToWait
+        } else {
+            Arrival::MayEndIt
+        };
         let gives_way = loop {
             // Each turn has at least one step, however short a slice is.
             let ends = if program.killed.load(SeqCst) || self.memory.lock().unwrap().is_over() {
@@ -458,7 +482,7 @@ impl<const CPUS: usize> Machine<CPUS> {
                         let queue = self.queue.lock().unwrap();
                         moved && queue.may_run_on(&program.seat, CpuId(id as u32))
                     }
-                    Until::HasWoken { all, .. } | Until::HadATurn(all) => {
+                    Until::HasWoken { all, .. } | Until::HadATurn(all) | Until::GetsOnLate(all) => {
                         self.memory.lock().unwrap().had_a_turn >= all
                     }
                     Until::WakesAndSleeps | Until::WakesTwoAndSleeps => unreachable!("it sleeps"),
@@ -466,7 +490,9 @@ impl<const CPUS: usize> Machine<CPUS> {
                         // Must finish its turn even if a late interrupt arrives while nobody waits.
                         let moved = self.memory.lock().unwrap().moved;
                         if moved {
-                            if self.hears(id) && self.looks(n, id) == Look::Leaves {
+                            if self.hears(id)
+                                && self.looks(n, id, Arrival::MayEndIt) == Look::Leaves
+                            {
                                 self.memory.lock().unwrap().spurious_yields += 1;
                                 break true;
                             }
@@ -488,7 +514,7 @@ impl<const CPUS: usize> Machine<CPUS> {
             }
             // `may_go_on`: the last look before the program.
             if self.hears(id) || alarm {
-                match self.looks(n, id) {
+                match self.looks(n, id, mem::replace(&mut arrival, Arrival::MayEndIt)) {
                     Look::Leaves => {
                         // Or two programs could take turns for ever, and no other CPU would come.
                         yield_now();
@@ -560,6 +586,26 @@ fn arrival_beside_slices_end() {
         let alarm_thread = spawn(move || trigger.wake(CpuId(0)));
         machine.queue(1);
         alarm_thread.join().unwrap()
+    })
+}
+/// A thread arrives for CPU 0 just as a program has got that, and has done nothing yet. The program keeps it until the CPU's alarm has rung, and
+/// the alarm is always set.
+fn arrival_beside_a_new_turn() {
+    let machine =
+        Machine::<2>::new(&[(ONLY_0, Until::GetsOnLate(2)), (ONLY_0, Until::HadATurn(2))]);
+    machine.whole(|| {
+        machine.queue(0);
+        machine.queue(1)
+    })
+}
+/// The same, and the one that arrives is killed. It's the next one then, whatever the program has done.
+fn kill_beside_a_new_turn() {
+    let machine =
+        Machine::<2>::new(&[(ONLY_0, Until::GetsOnLate(2)), (ONLY_0, Until::HadATurn(2))]);
+    machine.whole(|| {
+        machine.queue(0);
+        machine.queue(1);
+        machine.kill(1)
     })
 }
 /// A thread bound to CPU 1 is killed concurrently with being moved to CPU 0 while a program computes on CPU 1.

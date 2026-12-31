@@ -1,0 +1,39 @@
+{
+  "program": "selfraise",
+  "arch": "x86_64",
+  "program_sha256": "a344fa8713ea83aefee909c25edbaf3f8b6a8cf1c87ab3c6e471add4ac8b74e3",
+  "kernel": "7.0.0-1020-azure",
+  "taken": {
+    "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
+    "runs": 20
+  },
+  "status": {
+    "kind": "exited",
+    "code": 0
+  },
+  "stdout_bytes": 15,
+  "stdout_sha256": "58daa23032db30b4570f44a49b83293a367c6a9606fd0f4edad31ec6b63b36ab",
+  "stdout": "delivered=true\n",
+  "stderr_bytes": 0,
+  "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "stderr": "",
+  "refused": {
+    "by_sha256": "aa633311cbd45417526ee9a121e94e35574a5dfbb2149106aec8726f5ce66310",
+    "noticed": [
+      1,
+      7,
+      9,
+      10,
+      13,
+      158,
+      200,
+      218
+    ],
+    "unnoticed": [
+      11,
+      12,
+      14,
+      131
+    ]
+  }
+}

@@ -8,7 +8,12 @@ pub const PROGRAM: Program = Program::manual(
             ..Facts::of(Case::plain("rt_sigaction"))
         },
         Facts {
-            due: Due::With(Slice(5)),
+            due: Due::AlreadyIn(Slice(5)),
+            after: After::ends(
+                &[exits(0), exits(1)],
+                "it says how each child has ended, and goes on",
+            ),
+            may_never_end: Some("it waits for a signal from a child, or for a byte from one"),
             ..Facts::of(Case {
                 name: "rt_sigaction-children",
                 args: &["children"],
@@ -24,7 +29,11 @@ pub const PROGRAM: Program = Program::manual(
             })
         },
         Facts {
-            due: Due::With(Slice(5)),
+            due: Due::AlreadyIn(Slice(5)),
+            after: After::ends(
+                &[exits(0), exits(1)],
+                "it says how each child has ended, and goes on",
+            ),
             ..Facts::of(Case {
                 name: "rt_sigaction-fault",
                 args: &["fault"],
@@ -49,7 +58,11 @@ pub const PROGRAM: Program = Program::manual(
             })
         },
         Facts {
-            due: Due::With(Slice(5)),
+            due: Due::AlreadyIn(Slice(5)),
+            after: After::ends(
+                &[exits(0), exits(1)],
+                "it says how each child has ended, and goes on",
+            ),
             otherwise_on_arm64: Some(
                 "Linux tells what the CPU has found wrong, and each has its own way to say that. On arm64 a division by 0 is no mistake",
             ),
