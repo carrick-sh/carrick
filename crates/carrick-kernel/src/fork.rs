@@ -9,7 +9,7 @@
 //! | it is in the container, and will run | the same call, and so in the same hold | this step sees it, or the child is there and hears it too |
 //! | its family knows it | the personality, in the same hold | it finds both |
 use crate::{
-    Begin, Copied, Cx, Description, Process, Program, Role, Roles, Thread, ThreadId, ThreadRole,
+    Begin, Copied, Cx, Description, Process, Program, Role, Roles, Thread, ThreadRole,
     container::Places,
     process::{PlaceOfOne, ProcessId},
 };
