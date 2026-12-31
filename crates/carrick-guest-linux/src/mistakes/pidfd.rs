@@ -11,13 +11,13 @@ carrick_wire::mistakes! {
     /// `PIDFD_NONBLOCK` was asked for, and `F_GETFL` doesn't have it.
     APidfdForgetsItsFlag => ["carrick-ladder pidfds::a_descriptor_that_never_waits" says "nobody has come to place 0"];
     /// A new program has a descriptor that nobody has told it of.
-    APidfdStaysAtAnExec => ["carrick-ladder cases_that_run_already" says "pidfd_open: not as on Linux"];
+    APidfdStaysAtAnExec => ["carrick-ladder cases_that_run_already_n_z" says "pidfd_open: not as on Linux"];
     /// `clone` can't write where the descriptor goes, and makes the child all the same.
-    ABadPlaceForAPidfdWillDo => ["carrick-ladder cases_that_run_already" says "clone-pidfd: not as on Linux"];
+    ABadPlaceForAPidfdWillDo => ["carrick-ladder cases_that_run_already_a_m" says "clone-pidfd: not as on Linux"];
     /// There is no number for the descriptor, so there is no child. But its own number is never free again.
-    NoRoomForAPidfdKeepsTheNumber => ["carrick-ladder cases_that_run_already" says "clone-pidfd: "];
+    NoRoomForAPidfdKeepsTheNumber => ["carrick-ladder cases_that_run_already_a_m" says "clone-pidfd: "];
     /// What is told with a signal names another signal.
-    ItMayNameAnotherSignal => ["carrick-ladder cases_that_run_already" says "pidfd_open-signals: not as on Linux"];
+    ItMayNameAnotherSignal => ["carrick-ladder cases_that_run_already_n_z" says "pidfd_open-signals: not as on Linux"];
     /// A `waitid` for a child that lives sleeps, though its descriptor says that it never waits.
     AWaitMindsNoPidfdsFlag => ["carrick-ladder pidfds::a_descriptor_that_never_waits" says "nobody has come to place 0"];
 }

@@ -106,10 +106,11 @@ fn n12_ends_as_on_linux() {
     alone("N12", 12)
 }
 /// It asks the kernel, and is no witness for a planted mistake. Which sleeps hit the same thread each time depends on how fast the CPU is: with
-/// `AnArrivalEndsAnyTurn`, 3 of these 50 lengths did so on one machine, and none on another. The tests in `turns` make that arrival happen.
+/// `AnArrivalEndsAnyTurn`, 3 of 50 lengths did so on one machine, and none on another. The tests in `turns` make that arrival happen. Only one
+/// round of ten plays.
 #[test]
 fn n13_ends_as_on_linux() {
-    alone("N13", 50)
+    alone("N13", 500)
 }
 /// One child ends too early and says nothing, and its parent ignores its children. So nobody hears of its end by itself.
 #[test]
