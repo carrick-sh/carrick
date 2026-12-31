@@ -4,28 +4,28 @@
 //! `ITIMER_REAL` without truncation.
 
 use conformance_probes::must;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 fn main() {
     unsafe {
         let t0 = Instant::now();
         let r0 = libc::alarm(300);
         let r1 = libc::alarm(0);
-        let dt1 = t0.elapsed().as_secs() as u32;
+        let dt1 = (t0.elapsed() + Duration::from_millis(500)).as_secs() as u32;
 
         let big = (u32::MAX / 4) as libc::c_uint;
         let t1 = Instant::now();
         let r2 = libc::alarm(big);
         let r3 = libc::alarm(0);
-        let dt2 = t1.elapsed().as_secs() as u32;
+        let dt2 = (t1.elapsed() + Duration::from_millis(500)).as_secs() as u32;
 
         println!("fresh_alarm_returns_zero={}", r0 == 0);
         println!(
             "cancel_returns_remaining={}",
-            r1 <= 300 && 300 - r1 <= dt1 + 1
+            r1 <= 300 && 300 - r1 <= dt1
         );
         println!("big_alarm_returns_zero={}", r2 == 0);
-        println!("big_cancel_exact={}", r3 <= big && big - r3 <= dt2 + 1);
+        println!("big_cancel_exact={}", r3 <= big && big - r3 <= dt2);
     }
     setitimer_roundtrip();
 }
