@@ -1239,7 +1239,7 @@ Other `/proc` files opened by probes outside 5.10's current scope (no code here)
 
 **Exact counts,** beside slice 2's: a signal with a handler to a waiting thread: 1 wake, and the calls, faults and copies of `to_and_fro`; `poll` on something ready: no request, no wake; an event in a set with 10 and with 1,000 watched ones: the same numbers (`an_event_costs_exactly_this`); a timerfd that nobody reads: one interrupt. Whoever measures first writes the number into `DESIGN.md`.
 
-**Timed:** how many rounds of the stress in a minute, and `to_and_fro`, each at most twice Docker's time, and nothing over four times. **`bytes-8-alone`, `shells-8` and `reads-8`** with 8 CPUs are each under four times: that is #5401's, and is measured again when the slice ends. Go's allocation benchmark is here too, because Go's runtime ends itself without `epoll_create1`. It is static, and interrupts its own threads with signals, so it's a good first program from outside for 5.3 and 5.7. On arm64 it needs the page for the way back, which is there.
+**Timed:** how many rounds of the stress in a minute, and `to_and_fro`, each at most twice Docker's time. Whatever takes over four times gets an issue with its number, and doesn't keep the slice open. **`bytes-8-alone`, `shells-8` and `reads-8`** with 8 CPUs are each under four times: that is #5401's, and is measured again when the slice ends. Go's allocation benchmark is here too, because Go's runtime ends itself without `epoll_create1`. It is static, and interrupts its own threads with signals, so it's a good first program from outside for 5.3 and 5.7. On arm64 it needs the page for the way back, which is there.
 
 ## 4. What must be decided or measured first
 
@@ -1398,7 +1398,7 @@ The list of #5400, which is fixed. The slice closes when
 - the stress runs 30 minutes on KVM and on a Mac, with twice as many threads as CPUs, and no failure is unexplained,
 - the slice's programs agree with their records, with an `UnknownCall` count of 0,
 - the matrix of stops, `killpgz`, and the fork storm under a 1 ms timer pass,
-- `bytes-8-alone`, `shells-8` and `reads-8` each take less than four times Docker's time with 8 CPUs, and nothing else takes more,
+- `bytes-8-alone`, `shells-8` and `reads-8` each take less than four times Docker's time with 8 CPUs, and whatever else takes more has an issue with its number (owner, 2026-12-31),
 - the exact counts hold, and an event costs the same with 10 and with 1,000 watched descriptors,
 - the models hold in every order that they try, and each planted mistake is found by the test that it names,
 - no `todo!` names a piece of this slice,
