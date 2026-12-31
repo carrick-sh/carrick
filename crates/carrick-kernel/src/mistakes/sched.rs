@@ -61,6 +61,24 @@ carrick_wire::mistakes! {
             says "CPU 0 has set its alarm, and Some(CpuId(0)) has a waiter",
         "carrick-ladder a_cpu_wakes_just_as_the_last_one_goes_to_sleep"
             says "every thread sleeps, and the test isn't over"];
+    /// A CPU has nobody to run and sleeps, though more are due at its clock than one hold has let go.
+    ACpuSleepsWithARest => [
+        "carrick-kernel model::rests::many::a_cpu_with_nobody_to_run_goes_on"
+            says "this CPU sleeps, and one is due",
+        "carrick-kernel model::rests::ships::a_cpu_with_nobody_to_run_goes_on"
+            says "this CPU sleeps, and one is due"];
+    /// A program has the CPU, and nobody sets the alarm for those who are due and still wait.
+    ARestSetsNoAlarm => [
+        "carrick-kernel model::rests::many::a_program_runs_between_two_portions"
+            says "when the CPU goes on with the rest",
+        "carrick-kernel model::rests::ships::a_program_runs_between_two_portions"
+            says "when the CPU goes on with the rest"];
+    /// One portion comes after the other, and no program has the CPU in between.
+    ARestHasNoPause => [
+        "carrick-kernel model::rests::many::a_program_runs_between_two_portions"
+            says "the program has time for itself",
+        "carrick-kernel model::rests::ships::a_program_runs_between_two_portions"
+            says "the program has time for itself"];
     /// An idle CPU's alarm is set, and somebody there waits for an earlier time.
     KeepsTheLaterAlarm => ["carrick-ladder an_earlier_time_moves_the_alarm"
         says "TIME: a CPU goes to sleep, and its alarm comes too late"];

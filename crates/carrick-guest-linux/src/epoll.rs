@@ -308,7 +308,7 @@ fn watchable<S: Sys>(file: &OpenFile<S>) -> Result<Result<Side<S>, Early>, Errno
     match file.what() {
         What::Reading(end) => Ok(Ok(end.side())),
         What::Writing(end) => Ok(Ok(end.side())),
-        What::Counter(_) | What::Set(_) | What::Input(_) | What::Output(_) => {
+        What::Counter(_) | What::Signals(_) | What::Set(_) | What::Input(_) | What::Output(_) => {
             Ok(Err(Early::Unwritten))
         }
         What::Null(_) | What::File(..) | What::Folder(..) => Err(Errno::EPERM),
@@ -340,7 +340,7 @@ pub(crate) fn epoll_wait<S: Sys>(
 where
     <S::A as Arch>::Regs: LinuxRegs,
 {
-    let how_long = Waits::from_now(cx, args.time.read(), InAStop::GoesOn);
+    let how_long = Waits::from_now(cx, args.time.read(), InAStop::Ends);
     hears(cx, me, args.events.read(), args.set.read(), how_long, None)
 }
 /// epoll_pwait(2). The set of signals comes first, as in `ppoll`: how long it is (EINVAL), and then where (EFAULT). Without one nobody looks at its
@@ -358,7 +358,7 @@ where
         args.mask_len.read()?;
         meanwhile = Some(mask.get(cx)?)
     }
-    let how_long = Waits::from_now(cx, args.time.read(), InAStop::GoesOn);
+    let how_long = Waits::from_now(cx, args.time.read(), InAStop::Ends);
     let events = args.events.read();
     hears(cx, me, events, args.set.read(), how_long, meanwhile)
 }

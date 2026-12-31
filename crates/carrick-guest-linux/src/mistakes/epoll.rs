@@ -11,6 +11,8 @@ carrick_wire::mistakes! {
     AnEventIsLostByABadAddress => ["carrick-ladder cases_that_run_already" says "epoll_line-hole: not as on Linux"];
     /// Some events are there already, and then comes a place without memory. The program hears EFAULT, and not of those.
     AHoleHidesWhatWasTold => ["carrick-ladder cases_that_run_already" says "epoll_line-hole: not as on Linux"];
+    /// A process stops while its thread waits for a set, and once it goes on the call waits on, as `poll` does.
+    AStopEndsNoWaitForASet => ["carrick-ladder epolls::a_stop_ends_a_wait_for_a_set" says "and a byte comes meanwhile: false"];
     /// `epoll_pwait` with no time to wait runs a handler that only its set of signals lets through, as `ppoll` does.
     ALookAtASetHearsASignal => ["carrick-ladder cases_that_run_already" says "epoll-signals: not as on Linux"];
 }

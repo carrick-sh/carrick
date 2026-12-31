@@ -69,7 +69,7 @@ Not in it: N6 (memory after N and 2N rounds), because the runner checks that aro
 - **Threads and signals are together already** (#5190). Each thread has its own mask, waiting signals and taken signal. A signal to the process goes to the first thread in the order of the process that lets it through. If that one blocks it, sleeps under another mask or ends, a *walk* tells the others, 64 looks for each hold. The first draft's counters `open`, its `answers_for` and its `settle` have no place in this, and are gone. Its law stays, and 5.3 has to show it.
 - **The lock is split** (#5401). An object's lock (`ObjectL`, and a node's) is now one of its own, and all other spinlocks are the kernel's one lock. The types already refuse the wrong order: *whoever holds an object's lock can't take the kernel's any more, nor a second object's.* That decided two ranks of 5.F, below.
 - **A gate can have a rule for who goes out of turn, and a wake can say "over"** (`State::is_over`). So a wake of one looks at few.
-- **A clock's queue is still one list in order.** A new time walks past the others. Slice 4 left the tree out until a program asks for it, and here every `timerfd` has a place too (section 4, item 3).
+- **A clock's queue is a list in order, and a tree says where a new one stands.** Slice 4 left the tree out until something asks for it. The wall clock's gate does (5.W): thousands may sleep there until the same day, and each hold has its limit. Every `timerfd` has a place in such a queue too (section 4, item 3).
 - **A wall clock that is set wakes its sleepers.** A time on it isn't turned into ticks once and for all, as the first draft had it. A sleeper stands at `wall_waiters`, hears of a new setting, and reckons again. A timer has to do the same (5.8).
 - **Time slices are there,** so a program that computes loses its CPU, and `alone_means_no_alarm` holds. A timer must not make an alarm for every CPU.
 - **Every wait on a sleeping lock is by turns** (`Mutex` and its `Wants`), and long holds are cut by a budget of steps. A look through a list whose length a program chooses is cut the same way: `poll` over 10,000 descriptors, and an epoll set's end.
@@ -115,7 +115,7 @@ Not in it: N6 (memory after N and 2N rounds), because the runner checks that aro
 | **5.7** | *`epoll.rs`*, `descriptors.rs` | *`carrick-kernel/src/lookout.rs`*, `carrick-kernel/src/pipe.rs`; *`carrick-linux-abi/src/epoll.rs`* |
 | **5.W** | `sleep.rs`, `futex.rs` | `carrick-kernel/src/time.rs`, `carrick-sync/src/gate.rs` |
 | **5.8** | *`timers.rs`*, `sleep.rs` | `carrick-kernel/src/{time,sched}.rs`; *`carrick-linux-abi/src/itimer.rs`* |
-| **5.9** | *`signalfd.rs`, `pidfd.rs`* | – |
+| **5.9** | *`signalfd.rs`, `news.rs`, `pidfd.rs`* | – |
 | **5.10** | *`proc.rs`* | – |
 
 `door.rs`, `linux.rs` and `call.rs` get every call of this slice from 5.F, and nobody edits them afterwards but for 5.2's one arm. As before, the exceptions are a line each in `Cargo.toml`, `layers.rs`, a crate's `mistakes.rs` and the ladder's lists.
@@ -1188,14 +1188,14 @@ The order is the family's lock, `AtWork`'s, a gate's (as a clock's), and the run
 
 ### 5.9 Signals and processes as descriptors
 
-*Files:* `signalfd.rs`, `pidfd.rs` (new). Calls: `signalfd4`, `signalfd`, `pidfd_open`, `pidfd_send_signal`, and `CLONE_PIDFD` and `P_PIDFD` in the calls that are there. **Processes as descriptors come in one piece:** all four ways to get or use one.
+*Files:* `signalfd.rs`, `news.rs`, `pidfd.rs` (new). Calls: `signalfd4`, `signalfd`, `pidfd_open`, `pidfd_send_signal`, and `CLONE_PIDFD` and `P_PIDFD` in the calls that are there. **Processes as descriptors come in one piece:** all four ways to get or use one.
 
-- **A signalfd is a mask, not a mailbox** (signalfd(2)). Who reads gets *its own* signals: a child that has inherited one reads the child's. An epoll set reports those of the thread that added it *(record: `signalfd`)*. So there are marks in two places: one gate for the thread's own signals, and one for those of the process. Each is made when somebody watches it first, and changes in the same hold as its set. Whoever polls a signalfd waits at both, and an epoll item has a node in each. So here an item has two nodes, and not the one of the sketch in 5.7. So a signal for the process changes one gate, once, and nobody goes through the threads. The gate lets go of those whose mask has the signal, 64 in one hold.
+- **A signalfd is a mask, not a mailbox** (signalfd(2)). Who reads gets *its own* signals: a child that has inherited one reads the child's. An epoll set reports those of the thread that added it *(record: `signalfd`)*. Each process has one gate for this, and it only counts. Whatever comes to the process or to one of its threads counts one up there, in the hold in which it begins to wait, and so does a new set, at the gate of whoever sets it. Whoever watches reads the count, then the set, then looks, and sleeps until the count is higher. A wake says only "look again". So nobody has to know which signal goes to whom. The gate is made at the first look, so a process without a signalfd has none.
 - **It takes a signal as `rt_sigtimedwait` does,** so both are one function. Ignored signals come too, if they are held back *(record)*.
 - **A pidfd is an open file with a reference to the family's `Member`,** never a number. It's readable once the process has ended. Then a signal still answers 0. After somebody has waited for it, it's ESRCH *(record: `pidfd`)*, though the number may belong to somebody new. **This is what N9 wants for programs.**
 - **It closes at an `execve`.** Its `read` is EINVAL *(record)*.
 
-**It needs a page** for these two gates, who changes them and in which hold. *Model:* `signals`, with a watcher of each. *Tests:* `signalfd4`, `signalfdread`, `clone3pidfdsig`, `clone3signalflight`, `eventfdsignalmatrix`. *Planted:* `ASignalfdReadsItsMakers`, `APidfdIsANumber`, `TheHandlerRunsAndItIsRead`.
+**It has a page** (#5400). That had two gates, one for the process and one for each thread. One is enough: a watcher looks anew after each wake in any case. It wakes once more for a signal to another thread, and in return a signal counts at one place. All that sleep there wake in one hold, as at an eventfd. *Model:* `signalfds`. *Tests:* `signalfd4`, `signalfdread`, `clone3pidfdsig`, `clone3signalflight`, `eventfdsignalmatrix`. *Planted:* `ASignalComesUnshown`, `ANewSetTellsNobody`, `TheSetIsReadBeforeTheCount`, `ASignalIsReadAndStays`, `APidfdIsANumber`.
 
 ### 5.10 The files under `/proc` that the list opens
 
@@ -1232,7 +1232,7 @@ Other `/proc` files opened by probes outside 5.10's current scope (no code here)
 3. **All together,** in pull requests for a short while with a printed seed, at night for 30 minutes with a new one, on each kind of CPU.
 4. **Before and after:** N and 2N rounds leave the same memory behind (N6), the idle check finds nothing, and the `UnknownCall` count is 0.
 
-**Exact counts,** beside slice 2's: a signal with a handler to a waiting thread: 1 wake, and the calls, faults and copies of `to_and_fro`; `poll` on something ready: no request, no wake; an event in a set with 10 and with 1,000 watched ones: the same numbers; a timerfd that nobody reads: one interrupt. Whoever measures first writes the number into `DESIGN.md`.
+**Exact counts,** beside slice 2's: a signal with a handler to a waiting thread: 1 wake, and the calls, faults and copies of `to_and_fro`; `poll` on something ready: no request, no wake; an event in a set with 10 and with 1,000 watched ones: the same numbers (`an_event_costs_exactly_this`); a timerfd that nobody reads: one interrupt. Whoever measures first writes the number into `DESIGN.md`.
 
 **Timed:** how many rounds of the stress in a minute, and `to_and_fro`, each at most twice Docker's time, and nothing over four times. **`bytes-8-alone`, `shells-8` and `reads-8`** with 8 CPUs are each under four times: that is #5401's, and is measured again when the slice ends. Go's allocation benchmark is here too, because Go's runtime ends itself without `epoll_create1`. It is static, and interrupts its own threads with signals, so it's a good first program from outside for 5.3 and 5.7. On arm64 it needs the page for the way back, which is there.
 
@@ -1242,7 +1242,12 @@ Other `/proc` files opened by probes outside 5.10's current scope (no code here)
 
 **2. How long is the walk that finds a thread for a signal?** Count the looks and the holds with 1,000 threads of which only the last takes it, and time one `kill`. *If it's too long,* each signal remembers who took it last, and that one is asked right after the first thread. **Measured** on KVM with two CPUs, 2,000 times each, on 2026-12-29: 16 holds, and one `kill` takes 64 to 68 µs. With 2 or 100 threads it takes 17 to 23 µs. In Docker it is 3 to 5 µs, however many threads there are. So a walk past 1,000 threads costs about 48 µs. Nobody has timed a hold: 48 µs for 16 of them would be 3 µs each. **It stays so until a program needs it.** To remember who took a signal last would change who gets one that several could take, and that must not change for speed.
 
-**3. Many times at once.** A clock's queue is a list, and a new time looks for its place from the back. 10,000 timers that are set again and again walk in one hold of the lock. *My choice:* build 5.8 on the list, with a test that counts the looks for 1,000 and for 10,000 `timerfd`. If a hold is over its 6,000 steps, the tree of #5168 comes back, with this test as its reason. Its places may not all lie on stacks: a `Node` has one too.
+**3. Many times at once: decided.** A clock's queue stays a list, and all that walks along it stays as it was. Beside it there is a tree through the same places *(code: `carrick-sync/src/tree.rs`)*. It answers one question: behind whom does this time stand? Among equal times that is the last one, so whoever came first goes first.
+
+- **Both of its sides are nearly as high as each other** (an AVL tree). Among 7,000 a new time looks at 18, whatever the times are, and at one more to see whether it's the first. Without it 7,000 looks were in one hold, and 6,000 steps are allowed.
+- **It lies in the places themselves,** so nobody needs memory to join. Only a state whose queue has an order has it: `Shared` says so (`InOrder`). A place at any other gate stays as small as it was. That matters, because thousands of streams each have one.
+- **Only `insert` and `unlink` change it,** under the gate's lock. So it has no order of its own to go wrong. In a test build the check at the end of a hold walks through both and compares them (I17).
+- **Whether an object stands in this queue** isn't asked of the tree: the queue's number says so ([#5557](https://github.com/carrick-sh/carrick/issues/5557)).
 
 **4. Very short timers.** Processes set the shortest timers and always take them: what is left of a CPU for others? If it's less than their share, an interval gets a floor, and `docs/linux.md` says which.
 

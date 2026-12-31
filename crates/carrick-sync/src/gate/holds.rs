@@ -126,7 +126,7 @@ fn each_wait_holds_a_lock_so_often() {
 
     let time_is_up = || {
         let clock: &'static Timers<Counts> = Counts::clock();
-        clock.tick(&mut top(), Ticks(5));
+        assert_eq!(clock.tick(&mut top(), Ticks(5)), NextTime::Nobody);
     };
     let n = holds(time_is_up, |me| {
         assert!(matches!(

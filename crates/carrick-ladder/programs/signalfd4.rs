@@ -316,6 +316,8 @@ fn reads() {
     say(b"    comes ", next(one));
     title(b"somebody writes there");
     say(b"  write ", call(WRITE, [one, place, LEN]));
+    const WRITEV: u64 = number(20, 66);
+    say(b"  writev, bad list ", call(WRITEV, [one, NOWHERE, 1]));
     title(b"another way to take it");
     send(SIGUSR1);
     let set = EVERY_ONE;

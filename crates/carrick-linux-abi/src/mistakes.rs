@@ -5,6 +5,10 @@ carrick_wire::mistakes! {
         says "the program goes to 0xffff800000000000"];
     /// A program adds 2^64 - 1 to an eventfd's number, and doesn't hear that nobody can.
     AllOnesCanBeAdded => ["carrick-linux-abi what_is_in_an_eventfd" says "all ones"];
+    /// `signalfd4` takes a flag that nobody has given a meaning.
+    SignalfdTakesAnyFlag => ["carrick-linux-abi what_signalfd4_takes" says "0x1"];
+    /// A signal comes from `sigqueue`, and whoever reads it from a signalfd doesn't hear its value.
+    ASignalfdForgetsTheValue => ["carrick-linux-abi what_a_signalfd_says" says "SIGUSR1, -60"];
     /// `eventfd2` takes a flag that nobody has given a meaning.
     EventfdTakesAnyFlag => ["carrick-linux-abi what_eventfd2_takes" says "0x2"];
     /// A container's program begins at the root, whatever the image says.
