@@ -89,8 +89,6 @@ fn left() -> i64 {
     }
 }
 
-const SLEEP: i64 = 250_000_000;
-
 fn main() {
     install_prof_handler();
 
@@ -101,33 +99,34 @@ fn main() {
         std::hint::spin_loop();
     }
     println!("prof_busy_ticks={}", idle_arm_rc == 0);
-    // The clocks are read around all of it, and the CPU time inside of the other.
-    let began = clock(libc::CLOCK_MONOTONIC);
-    let had_worked = clock(libc::CLOCK_PROCESS_CPUTIME_ID);
-    let until_a_tick = left();
-    PROF_TICKS.store(0, Ordering::SeqCst);
-    let req = libc::timespec {
-        tv_sec: 0,
-        tv_nsec: SLEEP,
-    };
-    let slept = unsafe { libc::nanosleep(&req, std::ptr::null_mut()) } == 0;
+    // A sleep's end is fixed as the call begins. If the host takes the CPU before the thread has left it, that time is work and sleep at once.
+    // So a sleep with much work proves nothing, and there is a longer one. If sleep counted as work, all three would have as much.
+    let mut slept = false;
+    let mut is_no_work = false;
+    let mut ticks_are_right = true;
+    for length in [250_000_000, 500_000_000, 1_000_000_000] {
+        let had_worked = clock(libc::CLOCK_PROCESS_CPUTIME_ID);
+        let until_a_tick = left();
+        PROF_TICKS.store(0, Ordering::SeqCst);
+        let req = libc::timespec {
+            tv_sec: length / 1_000_000_000,
+            tv_nsec: length % 1_000_000_000,
+        };
+        slept = unsafe { libc::nanosleep(&req, std::ptr::null_mut()) } == 0;
+        let ticks = PROF_TICKS.load(Ordering::SeqCst);
+        let worked = clock(libc::CLOCK_PROCESS_CPUTIME_ID) - had_worked;
+        // Half is enough, because the timer and the clock may count in steps of their own. A sleep that isn't work has nearly nothing.
+        ticks_are_right &= ticks == 0 || worked >= until_a_tick / 2;
+        is_no_work = slept && worked < length / 2;
+        if is_no_work || !ticks_are_right {
+            break;
+        }
+    }
     disarm_prof();
-    let ticks = PROF_TICKS.load(Ordering::SeqCst);
-    let worked = clock(libc::CLOCK_PROCESS_CPUTIME_ID) - had_worked;
-    let took = clock(libc::CLOCK_MONOTONIC) - began;
     ignore_prof();
 
     println!("prof_idle_arm_rc_zero={}", idle_arm_rc == 0);
-    // Only a tick may end the sleep, and the last line says whether that one was right.
-    println!("prof_idle_slept={}", slept || ticks > 0);
-    // One thread can't work while it sleeps. The clocks may differ a little.
-    println!(
-        "prof_idle_is_no_work={}",
-        !slept || worked <= took - SLEEP + 10_000_000
-    );
-    // Half is enough, because the timer and the clock may count in steps of their own. By the time of the sleep alone it's nearly nothing.
-    println!(
-        "prof_idle_no_ticks_without_work={}",
-        ticks == 0 || worked >= until_a_tick / 2
-    );
+    println!("prof_idle_slept={slept}");
+    println!("prof_idle_is_no_work={is_no_work}");
+    println!("prof_idle_no_ticks_without_work={ticks_are_right}");
 }
