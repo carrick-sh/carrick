@@ -101,6 +101,20 @@ fn main() {
         std::hint::spin_loop();
     }
     println!("prof_busy_ticks={}", idle_arm_rc == 0);
+    // Only for a measurement. 40 sleeps, and the numbers of each in which work and sleep are more than the time.
+    for n in 0..40 {
+        let began = clock(libc::CLOCK_MONOTONIC);
+        let had_worked = clock(libc::CLOCK_PROCESS_CPUTIME_ID);
+        let req = libc::timespec { tv_sec: 0, tv_nsec: SLEEP };
+        let before = clock(libc::CLOCK_MONOTONIC);
+        let slept = unsafe { libc::nanosleep(&req, std::ptr::null_mut()) } == 0;
+        let after = clock(libc::CLOCK_MONOTONIC);
+        let worked = clock(libc::CLOCK_PROCESS_CPUTIME_ID) - had_worked;
+        let took = clock(libc::CLOCK_MONOTONIC) - began;
+        if slept && worked > took - SLEEP + 1_000_000 {
+            println!("sleep {n}: worked {} us, took {} us, the call alone {} us, both too much by {} us", worked / 1000, took / 1000, (after - before) / 1000, (worked - (took - SLEEP)) / 1000);
+        }
+    }
     // The clocks are read around all of it, and the CPU time inside of the other.
     let began = clock(libc::CLOCK_MONOTONIC);
     let had_worked = clock(libc::CLOCK_PROCESS_CPUTIME_ID);

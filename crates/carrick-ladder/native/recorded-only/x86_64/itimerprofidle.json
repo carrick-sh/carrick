@@ -1,7 +1,7 @@
 {
   "program": "itimerprofidle",
   "arch": "x86_64",
-  "program_sha256": "1a52915e6003912ba850a68334384f97e9a911a996a0fb9b87a68a7257cc81a5",
+  "program_sha256": "bf9d0a7111729e98e065e5f58583406f4f354f898c961b2669f6a65f3450a614",
   "kernel": "7.0.0-1020-azure",
   "taken": {
     "runner_sha256": "3bc39ca691b8aaed11ebdcb1d2e470383ebcf5e9cdfd68a9a036381d93f429c3",
